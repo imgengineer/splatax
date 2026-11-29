@@ -24,6 +24,8 @@ approximate reciprocals of the SSIM denominators instead of the source's
 divisions, which changes the gradient by ~1e-6 relative.
 """
 
+import functools
+
 import chex
 import cuda.bindings.driver as cuda
 import cutlass
@@ -352,30 +354,40 @@ def _fused_loss_and_grad_with_scale(
     return loss, gradient, scale
 
 
-def _fused_loss(
-    prediction: chex.Array, target: chex.Array, *, with_scale: bool
-) -> tuple[chex.Array, chex.Array, chex.Array]:
+@functools.lru_cache(maxsize=128)
+def _get_fused_loss_call(
+    width: int,
+    height: int,
+    uint8_target: bool,
+    with_scale: bool,
+):
     from cutlass.jax import cutlass_call
 
-    height, width, channels = prediction.shape
-    if channels != 3 or target.shape != prediction.shape:
-        raise ValueError("L1+SSIM expects matching HWC RGB images")
     blocks = -(-width // _TILE_W) * -(-height // _TILE_H)
-    # CuTe byte tensors expose signless i8; dispatch with the JAX dtype and
-    # explicitly cast byte reads to Uint8 before normalizing them.
-    call = cutlass_call(
+    return cutlass_call(
         _launch,
         compile_key=_launch,
         output_shape_dtype=(
             jax.ShapeDtypeStruct((blocks,), jnp.float32),
-            jax.ShapeDtypeStruct((prediction.size,), jnp.float32),
+            jax.ShapeDtypeStruct((width * height * 3,), jnp.float32),
             jax.ShapeDtypeStruct((blocks if with_scale else 1,), jnp.float32),
         ),
         use_static_tensors=True,
         width=width,
         height=height,
-        uint8_target=target.dtype == jnp.uint8,
+        uint8_target=uint8_target,
         with_scale=with_scale,
     )
+
+
+def _fused_loss(
+    prediction: chex.Array, target: chex.Array, *, with_scale: bool
+) -> tuple[chex.Array, chex.Array, chex.Array]:
+    height, width, channels = prediction.shape
+    if channels != 3 or target.shape != prediction.shape:
+        raise ValueError("L1+SSIM expects matching HWC RGB images")
+    # CuTe byte tensors expose signless i8; dispatch with the JAX dtype and
+    # explicitly cast byte reads to Uint8 before normalizing them.
+    call = _get_fused_loss_call(width, height, target.dtype == jnp.uint8, with_scale)
     block_loss, gradient, block_scale = call(prediction.reshape(-1), target.reshape(-1))
     return jnp.sum(block_loss) / prediction.size, gradient.reshape(prediction.shape), block_scale

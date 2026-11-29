@@ -1,0 +1,78 @@
+"""Optional capacity bucketing to minimize XLA JIT recompilation during dynamic densification.
+
+Variable-length [..., N, ...] splat arrays are transparently padded to the next
+bucket capacity (e.g., powers of 2 or fixed step sizes) with invisible dummy
+slots (opacity logit = -100, scale = -10). After JIT forward/backward, gradients
+are sliced back to exact length N so DefaultStrategy / MCMCStrategy see exact
+variable-length gsplat arrays while compiled steps are reused across densifications.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping
+
+import jax.numpy as jnp
+from jax import Array
+
+
+def bucket_capacity(n: int, *, min_bucket: int = 1024, step: int | None = None) -> int:
+    """Round Gaussian count `n` up to the next JIT cache bucket."""
+    if n <= 0:
+        return min_bucket
+    if step is not None and step > 0:
+        return max(min_bucket, ((n + step - 1) // step) * step)
+    cap = max(min_bucket, 1)
+    while cap < n:
+        cap *= 2
+    return cap
+
+
+@dataclass(frozen=True)
+class BucketedSplats:
+    padded: dict[str, Array]
+    n_active: int
+    capacity: int
+
+
+def pad_splats_to_bucket(
+    splats: Mapping[str, Array],
+    *,
+    min_bucket: int = 1024,
+    step: int | None = None,
+) -> BucketedSplats:
+    """Pad raw pre-activation splat dict to a static bucket capacity with invisible tail slots."""
+    means = splats["means"]
+    n = int(means.shape[0])
+    cap = bucket_capacity(n, min_bucket=min_bucket, step=step)
+    pad = cap - n
+    if pad == 0:
+        return BucketedSplats(padded=dict(splats), n_active=n, capacity=cap)
+
+    padded: dict[str, Array] = {}
+    for name, arr in splats.items():
+        pad_width = ((0, pad),) + ((0, 0),) * (arr.ndim - 1)
+        if name == "opacities":
+            # Sigmoid(-100) == 0 -> completely culled in projection
+            padded[name] = jnp.pad(arr, pad_width, constant_values=-100.0)
+        elif name == "quats":
+            tail = jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0, 0.0], dtype=arr.dtype), (pad, 4))
+            padded[name] = jnp.concatenate([arr, tail], axis=0)
+        elif name == "scales":
+            padded[name] = jnp.pad(arr, pad_width, constant_values=-10.0)
+        else:
+            padded[name] = jnp.pad(arr, pad_width, constant_values=0.0)
+    return BucketedSplats(padded=padded, n_active=n, capacity=cap)
+
+
+def unpad_grads_from_bucket(grads: Mapping[str, Array], n_active: int) -> dict[str, Array]:
+    """Slice bucketed gradients back to the exact active Gaussian count `n_active`."""
+    return {name: arr[:n_active] for name, arr in grads.items()}
+
+
+__all__ = [
+    "BucketedSplats",
+    "bucket_capacity",
+    "pad_splats_to_bucket",
+    "unpad_grads_from_bucket",
+]

@@ -15,6 +15,8 @@ significant first:
 Entries past pair_count are neither read nor written.
 """
 
+import functools
+
 import chex
 import cuda.bindings.driver as cuda
 import cutlass
@@ -281,6 +283,22 @@ def _sort_pass(
     ).launch(grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)
 
 
+@cute.kernel
+def _fill_tail_kernel(
+    sorted_keys: cute.Tensor,
+    sorted_values: cute.Tensor,
+    pair_count: cute.Tensor,
+    max_pairs: int,
+):
+    tid, _, _ = cute.arch.thread_idx()
+    block, _, _ = cute.arch.block_idx()
+    count = _pair_count(pair_count, max_pairs)
+    base = count + block * _THREADS + tid
+    if base < max_pairs:
+        sorted_keys[base] = cutlass.Uint32(0xFFFFFFFF)
+        sorted_values[base] = cutlass.Int32(-1)
+
+
 @cute.jit
 def launch_sort_pairs(
     stream: cuda.CUstream,
@@ -297,6 +315,7 @@ def launch_sort_pairs(
     max_pairs: int,
     passes: cutlass.Constexpr,
     digit_bits: cutlass.Constexpr,
+    fill_tail: cutlass.Constexpr = False,
 ):
     """Stably sort the first pair_count (key, value) pairs by key."""
     max_blocks = (max_pairs + _BLOCK_PAIRS - 1) // _BLOCK_PAIRS
@@ -320,28 +339,29 @@ def launch_sort_pairs(
             digit_bits,
         )
         source = target
+    if cutlass.const_expr(fill_tail):
+        _fill_tail_kernel(sorted_keys, sorted_values, pair_count, max_pairs).launch(
+            grid=[(max_pairs + _THREADS - 1) // _THREADS, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+        )
 
 
-def sort_pairs_by_tile(
-    tile_ids: chex.Array, gaussian_ids: chex.Array, pair_count: chex.Array, num_tiles: int
-) -> tuple[chex.Array, chex.Array]:
-    """Stably sort the first pair_count pairs (clamped to the arena) by tile id.
-
-    Tile ids must lie below num_tiles. Entries past the pairs are undefined.
-    """
+@functools.lru_cache(maxsize=256)
+def _get_sort_call(
+    max_pairs: int, key_dtype, val_dtype, passes: int, digit_bits: int, fill_tail: bool
+):
     from cutlass.jax import cutlass_call
 
-    max_pairs = tile_ids.shape[0]
-    passes, digit_bits = digit_plan(num_tiles)
     max_blocks = -(-max_pairs // _BLOCK_PAIRS)
-    call = cutlass_call(
+    return cutlass_call(
         launch_sort_pairs,
         compile_key=launch_sort_pairs,
         output_shape_dtype=(
-            jax.ShapeDtypeStruct(tile_ids.shape, tile_ids.dtype),
-            jax.ShapeDtypeStruct(gaussian_ids.shape, gaussian_ids.dtype),
-            jax.ShapeDtypeStruct(tile_ids.shape if passes > 1 else (1,), tile_ids.dtype),
-            jax.ShapeDtypeStruct(gaussian_ids.shape if passes > 1 else (1,), gaussian_ids.dtype),
+            jax.ShapeDtypeStruct((max_pairs,), key_dtype),
+            jax.ShapeDtypeStruct((max_pairs,), val_dtype),
+            jax.ShapeDtypeStruct((max_pairs if passes > 1 else 1,), key_dtype),
+            jax.ShapeDtypeStruct((max_pairs if passes > 1 else 1,), val_dtype),
             jax.ShapeDtypeStruct(((1 << digit_bits) * max_blocks,), jnp.int32),
             jax.ShapeDtypeStruct((1 << digit_bits,), jnp.int32),
         ),
@@ -349,6 +369,27 @@ def sort_pairs_by_tile(
         max_pairs=max_pairs,
         passes=passes,
         digit_bits=digit_bits,
+        fill_tail=fill_tail,
+    )
+
+
+def sort_pairs_by_tile(
+    tile_ids: chex.Array,
+    gaussian_ids: chex.Array,
+    pair_count: chex.Array,
+    num_tiles: int,
+    *,
+    fill_tail: bool = False,
+) -> tuple[chex.Array, chex.Array]:
+    """Stably sort the first pair_count pairs (clamped to the arena) by tile id.
+
+    Tile ids must lie below num_tiles. When ``fill_tail=True``, entries in
+    ``[pair_count, max_pairs)`` are filled with ``(0xFFFFFFFF, -1)``.
+    """
+    max_pairs = int(tile_ids.shape[0])
+    passes, digit_bits = digit_plan(num_tiles)
+    call = _get_sort_call(
+        max_pairs, tile_ids.dtype, gaussian_ids.dtype, passes, digit_bits, bool(fill_tail)
     )
     sorted_tiles, sorted_ids, *_ = call(
         tile_ids, gaussian_ids, jnp.asarray(pair_count, jnp.int32).reshape(1)

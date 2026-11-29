@@ -7,8 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 from PIL import Image
 
-from ..data import Frame
-from ..scene.camera import Camera
+from ..data import ColmapCamera, Frame
 
 
 def _records(path: Path):
@@ -25,7 +24,11 @@ def _sparse_dir(scene_dir: Path) -> Path:
 
 
 def _scaled_intrinsics(
-    model: str, width: int, height: int, params: tuple[float, ...] | list[float], downsample: int
+    model: str,
+    width: int,
+    height: int,
+    params: tuple[float, ...] | list[float],
+    downsample: int,
 ):
     if model == "PINHOLE":
         fx, fy, cx, cy = params
@@ -37,14 +40,26 @@ def _scaled_intrinsics(
     new_width = max(1, round(width / downsample))
     new_height = max(1, round(height / downsample))
     scale_x, scale_y = new_width / width, new_height / height
-    return (new_width, new_height, fx * scale_x, fy * scale_y, cx * scale_x, cy * scale_y)
+    return (
+        new_width,
+        new_height,
+        fx * scale_x,
+        fy * scale_y,
+        cx * scale_x,
+        cy * scale_y,
+    )
 
 
 def _frame(
-    scene_dir: Path, name: str, qvec, tvec, camera_id: int, intrinsics: dict[int, tuple]
+    scene_dir: Path,
+    name: str,
+    qvec,
+    tvec,
+    camera_id: int,
+    intrinsics: dict[int, tuple],
 ) -> Frame:
     width, height, fx, fy, cx, cy = intrinsics[camera_id]
-    camera = Camera.from_colmap(qvec, tvec, fx, fy, cx, cy, width, height)
+    camera = ColmapCamera.from_colmap(qvec, tvec, fx, fy, cx, cy, width, height)
     return Frame(scene_dir / "images" / name, camera)
 
 
@@ -76,7 +91,12 @@ def load_colmap_text(scene_dir: str | Path, downsample: int = 1) -> list[Frame]:
     intrinsics = {}
     for line in _records(sparse / "cameras.txt"):
         parts = line.split()
-        camera_id, model, width, height = int(parts[0]), parts[1], int(parts[2]), int(parts[3])
+        camera_id, model, width, height = (
+            int(parts[0]),
+            parts[1],
+            int(parts[2]),
+            int(parts[3]),
+        )
         params = [float(x) for x in parts[4:]]
         intrinsics[camera_id] = _scaled_intrinsics(model, width, height, params, downsample)
     lines = [
@@ -162,7 +182,12 @@ def load_colmap_images(
             cy=camera.cy * sy,
         )
         result.append(
-            replace(frame, image_path=path, camera=camera, resample=Image.Resampling.BICUBIC)
+            replace(
+                frame,
+                image_path=path,
+                camera=camera,
+                resample=Image.Resampling.BICUBIC,
+            )
         )
     return result
 

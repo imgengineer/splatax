@@ -1,0 +1,232 @@
+"""Tests for jaxgs.sensors (cameras, distortions, rolling shutter, Jacobians, LiDAR, frames)."""
+
+from __future__ import annotations
+
+import math
+
+import jax
+import jax.numpy as jnp
+
+from jaxgs.sensors import functional as SF
+from jaxgs.sensors.models import (
+    BivariateWindshieldDistortion,
+    CameraModel,
+    DynamicPose,
+    FThetaProjection,
+    ImageFrame,
+    LidarFrame,
+    LidarModel,
+    NoExternalDistortion,
+    OpenCVFisheyeProjection,
+    OpenCVPinholeProjection,
+    Pose,
+    ReferencePolynomial,
+    RowOffsetStructuredSpinningLidarProjection,
+    ShutterType,
+    SpinningDirection,
+    from_components,
+)
+
+
+def _identity_pose() -> Pose:
+    return Pose(
+        translation=jnp.zeros((3,), dtype=jnp.float32),
+        rotation=jnp.array([1.0, 0.0, 0.0, 0.0], dtype=jnp.float32),
+    )
+
+
+def test_opencv_pinhole_roundtrip_jacobians_shutter_and_transform():
+    proj = OpenCVPinholeProjection(
+        focal_length=jnp.array([500.0, 500.0], dtype=jnp.float32),
+        principal_point=jnp.array([320.0, 240.0], dtype=jnp.float32),
+        radial_coeffs=jnp.array([-0.05, 0.01, 0.0, 0.0, 0.0, 0.0], dtype=jnp.float32),
+        tangential_coeffs=jnp.array([0.001, -0.001], dtype=jnp.float32),
+        thin_prism_coeffs=jnp.zeros((4,), dtype=jnp.float32),
+        resolution=(640, 480),
+    )
+    cam = CameraModel(
+        projection=proj,
+        external_distortion=NoExternalDistortion(),
+        resolution=(640, 480),
+        shutter_type=ShutterType.ROLLING_TOP_TO_BOTTOM,
+    )
+
+    rays = jnp.array([[0.0, 0.0, 1.0], [0.2, -0.1, 1.0], [-0.15, 0.12, 1.0]], dtype=jnp.float32)
+    rays = rays / jnp.linalg.norm(rays, axis=-1, keepdims=True)
+    res = cam.camera_rays_to_image_points(rays, return_jacobians=True)
+    assert res.image_points.shape == (3, 2)
+    assert bool(jnp.all(res.valid_flag))
+    assert res.jacobians is not None and res.jacobians.shape == (3, 2, 3)
+
+    # Backproject roundtrip
+    rays_rt = cam.image_points_to_camera_rays(res.image_points)
+    assert jnp.allclose(rays_rt, rays, atol=1e-4)
+
+    # World points projection with rolling shutter
+    p0 = _identity_pose()
+    p1 = Pose(
+        translation=jnp.array([0.1, 0.0, 0.0], dtype=jnp.float32),
+        rotation=jnp.array([1.0, 0.0, 0.0, 0.0], dtype=jnp.float32),
+    )
+    dyn = DynamicPose(start_pose=p0, end_pose=p1)
+    world_pts = jnp.array([[0.0, 0.0, 5.0], [0.5, -0.3, 4.0], [0.0, 0.0, -2.0]], dtype=jnp.float32)
+
+    proj_sh = cam.world_points_to_image_points_shutter_pose(
+        world_pts,
+        dyn,
+        start_timestamp_us=1000,
+        end_timestamp_us=2000,
+        return_T_sensor_world=True,
+        return_valid_flag=True,
+        return_valid_indices=True,
+        return_timestamps=True,
+    )
+    assert proj_sh.image_points.shape == (2, 2)  # 3rd point is behind camera
+    assert proj_sh.T_sensor_world.shape == (2, 4, 4)
+    assert proj_sh.valid_indices.shape == (2,)
+    assert proj_sh.timestamps_us.shape == (2,)
+
+    # World rays roundtrip
+    wr = cam.image_points_to_world_rays_shutter_pose(
+        proj_sh.image_points,
+        dyn,
+        start_timestamp_us=1000,
+        end_timestamp_us=2000,
+        return_T_sensor_world=True,
+        return_timestamps=True,
+    )
+    assert wr.world_rays.shape == (2, 6)
+
+    # Transform (half scale)
+    cam_half = cam.transform(0.5)
+    assert cam_half.resolution == (320, 240)
+    assert jnp.allclose(cam_half.projection.focal_length, proj.focal_length * 0.5)
+
+    # ImageFrame
+    frame = ImageFrame(
+        frame_id="cam0",
+        camera_model=cam,
+        pose=dyn,
+        timestamp_start_us=1000,
+        timestamp_end_us=2000,
+        image=jnp.zeros((480, 640, 3), dtype=jnp.float32),
+    )
+    assert frame.is_rolling_shutter and frame.frame_duration_us == 1000
+    assert (frame.height, frame.width, frame.channels) == (480, 640, 3)
+
+
+def test_ftheta_fisheye_and_windshield_distortion_roundtrip_and_grads():
+    # FTheta projection (FORWARD ref) + identity windshield
+    ft = FThetaProjection(
+        principal_point=jnp.array([160.0, 120.0], dtype=jnp.float32),
+        fw_poly=jnp.array([0.0, 200.0, 0.0, 5.0, 0.0, 0.0], dtype=jnp.float32),
+        bw_poly=jnp.array([0.0, 1.0 / 200.0, 0.0, 0.0, 0.0, 0.0], dtype=jnp.float32),
+        A=jnp.array([1.0, 0.0, 0.0, 1.0], dtype=jnp.float32),
+        resolution=(320, 240),
+        reference_polynomial=ReferencePolynomial.FORWARD,
+        fw_poly_degree=3,
+        bw_poly_degree=1,
+        newton_iterations=5,
+        max_angle=math.pi / 2.0,
+    )
+    assert jnp.allclose(ft.Ainv, jnp.array([1.0, 0.0, 0.0, 1.0]), atol=1e-6)
+    ft_scaled = ft.transform((0.5, 0.5), (0.0, 0.0), (160, 120))
+    assert ft_scaled.resolution == (160, 120)
+
+    ws = from_components(
+        h_poly=jnp.array([0.0, 1.0, 0.0], dtype=jnp.float32),
+        v_poly=jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32),
+        h_poly_inv=jnp.array([0.0, 1.0, 0.0], dtype=jnp.float32),
+        v_poly_inv=jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32),
+        reference_polynomial=ReferencePolynomial.FORWARD,
+    )
+    assert isinstance(ws, BivariateWindshieldDistortion)
+    assert ws.distortion_coeffs.shape == (42,)
+
+    rays = jnp.array([[0.1, -0.1, 1.0], [-0.2, 0.15, 1.0]], dtype=jnp.float32)
+    rays = rays / jnp.linalg.norm(rays, axis=-1, keepdims=True)
+    ft_res = SF.camera_rays_to_image_points(rays, ft, ws)
+    assert bool(jnp.all(ft_res.valid_flag))
+    rays_rt = SF.image_points_to_camera_rays(ft_res.image_points, ft, ws)
+    assert jnp.allclose(rays_rt, rays, atol=1e-4)
+
+    # OpenCV Fisheye
+    fe = OpenCVFisheyeProjection(
+        principal_point=jnp.array([160.0, 120.0], dtype=jnp.float32),
+        focal_length=jnp.array([180.0, 180.0], dtype=jnp.float32),
+        forward_poly=jnp.array([0.02, -0.005, 0.0, 0.0], dtype=jnp.float32),
+        approx_backward_factor=jnp.array([1.0], dtype=jnp.float32),
+        resolution=(320, 240),
+        newton_iterations=8,
+    )
+    fe_res = SF.camera_rays_to_image_points(rays, fe, NoExternalDistortion())
+    fe_rt = SF.image_points_to_camera_rays(fe_res.image_points, fe, NoExternalDistortion())
+    assert jnp.allclose(fe_rt, rays, atol=1e-4)
+    fe_t = fe.transform((0.5, 0.5), (0.0, 0.0), (160, 120))
+    assert fe_t.resolution == (160, 120)
+
+    # Autodiff through FTheta + windshield
+    g_rays = jax.grad(
+        lambda r: jnp.sum(SF.camera_rays_to_image_points(r, ft, ws).image_points ** 2)
+    )(rays)
+    assert jnp.all(jnp.isfinite(g_rays))
+
+
+def test_lidar_model_and_frames():
+    row_elev = jnp.linspace(0.25, -0.25, 8, dtype=jnp.float32)
+    col_az = jnp.linspace(0.5, -0.5, 16, dtype=jnp.float32)
+    proj = RowOffsetStructuredSpinningLidarProjection(
+        row_elevations_rad=row_elev,
+        column_azimuths_rad=col_az,
+        row_azimuth_offsets_rad=jnp.zeros((0,), dtype=jnp.float32),
+        fov_vert_start_rad=0.25,
+        fov_vert_span_rad=0.5,
+        fov_horiz_start_rad=0.5,
+        fov_horiz_span_rad=1.0,
+        spinning_direction=SpinningDirection.CLOCKWISE,
+        has_row_offsets=False,
+    )
+    lidar = LidarModel(proj)
+    assert (lidar.n_rows, lidar.n_columns, lidar.n_elements) == (8, 16, 128)
+
+    dyn = DynamicPose.from_static_pose(_identity_pose())
+    rays_ret = lidar.elements_to_world_rays_shutter_pose(
+        None, dyn, start_timestamp_us=0, end_timestamp_us=100_000, return_timestamps=True
+    )
+    assert rays_ret.world_rays.shape == (128, 6)
+    assert rays_ret.timestamps_us.shape == (128,)
+
+    # Inverse-project points along generated rays back to sensor angles
+    world_pts = rays_ret.world_rays[:16, :3] + rays_ret.world_rays[:16, 3:] * 10.0
+    inv_ret = lidar.world_points_to_sensor_angles_shutter_pose(
+        world_pts, dyn, return_valid_flag=True, return_T_sensor_world=True
+    )
+    assert bool(jnp.all(inv_ret.valid_flag))
+    assert inv_ret.sensor_angles.shape == (16, 2)
+    assert inv_ret.T_sensor_world.shape == (16, 4, 4)
+
+    # Dense and sparse LidarFrame
+    dense_frame = LidarFrame(
+        frame_id="l_dense",
+        lidar_model=lidar,
+        pose=dyn,
+        timestamp_start_us=0,
+        timestamp_end_us=100_000,
+        distance_m=jnp.ones((8, 16, 2), dtype=jnp.float32),
+        intensity=jnp.ones((8, 16, 2), dtype=jnp.float32),
+    )
+    assert dense_frame.is_dense and dense_frame.n_points == 128 and dense_frame.max_returns == 2
+
+    sparse_frame = LidarFrame(
+        frame_id="l_sparse",
+        lidar_model=lidar,
+        pose=dyn,
+        timestamp_start_us=0,
+        timestamp_end_us=100_000,
+        distance_m=jnp.ones((10, 1), dtype=jnp.float32),
+        intensity=jnp.ones((10, 1), dtype=jnp.float32),
+        model_element=jnp.zeros((10, 2), dtype=jnp.int32),
+        optional_properties={"elongation": jnp.zeros((10, 1), dtype=jnp.float32)},
+    )
+    assert sparse_frame.is_sparse and sparse_frame.n_points == 10
+    assert "elongation" in sparse_frame.optional_properties

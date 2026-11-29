@@ -1,0 +1,149 @@
+"""3DGS-MCMC densification & relocation strategy matching gsplat.strategy.mcmc."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, MutableMapping
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax import Array
+
+from .base import Strategy
+from .ops import (
+    DEFAULT_MCMC_OPACITY_K,
+    DEFAULT_MCMC_OPACITY_T,
+    _unwrap,
+    inject_noise_to_position,
+    relocate,
+    sample_add,
+)
+
+
+def _build_binoms(n_max: int = 51) -> Array:
+    table = np.zeros((n_max, n_max), dtype=np.float32)
+    for n in range(n_max):
+        for k in range(n + 1):
+            table[n, k] = float(math.comb(n, k))
+    return jnp.asarray(table, dtype=jnp.float32)
+
+
+@dataclass
+class MCMCStrategy(Strategy):
+    """3DGS as Markov Chain Monte Carlo (Kheradmand et al., 2024)."""
+
+    cap_max: int = 1_000_000
+    noise_lr: float = 5e5
+    refine_start_iter: int = 500
+    refine_stop_iter: int = 25_000
+    noise_injection_stop_iter: int = -1
+    refine_every: int = 100
+    min_opacity: float = 0.005
+    verbose: bool = False
+    noise_opacity_t: float = DEFAULT_MCMC_OPACITY_T
+    noise_opacity_k: float = DEFAULT_MCMC_OPACITY_K
+
+    def initialize_state(self) -> dict[str, Any]:
+        return {"binoms": _build_binoms(51)}
+
+    def check_sanity(
+        self,
+        params: MutableMapping[str, Any],
+        optimizers: MutableMapping[str, Any],
+    ) -> None:
+        super().check_sanity(params, optimizers)
+        for key in ("means", "scales", "quats", "opacities"):
+            if key not in params:
+                raise ValueError(f"MCMCStrategy requires {key!r} in params")
+
+    def _relocate_gs(
+        self,
+        params: MutableMapping[str, Any],
+        optimizers: MutableMapping[str, Any],
+        binoms: Array,
+        state: dict[str, Any],
+        scene: Any | None = None,
+    ) -> int:
+        dead_mask = jax.nn.sigmoid(_unwrap(params["opacities"]).reshape(-1)) <= self.min_opacity
+        n_dead = int(jnp.sum(dead_mask))
+        if n_dead > 0:
+            relocate(
+                params,
+                optimizers,
+                state=state,
+                mask=dead_mask,
+                binoms=binoms,
+                min_opacity=self.min_opacity,
+                scene=scene,
+            )
+        return n_dead
+
+    def _add_new_gs(
+        self,
+        params: MutableMapping[str, Any],
+        optimizers: MutableMapping[str, Any],
+        binoms: Array,
+        state: dict[str, Any],
+        scene: Any | None = None,
+    ) -> int:
+        current_n = int(_unwrap(params["means"]).shape[0])
+        n_target = min(self.cap_max, int(1.05 * current_n))
+        n_gs = max(0, n_target - current_n)
+        if n_gs > 0:
+            sample_add(
+                params,
+                optimizers,
+                state=state,
+                n=n_gs,
+                binoms=binoms,
+                min_opacity=self.min_opacity,
+                scene=scene,
+            )
+        return n_gs
+
+    def step_post_backward(
+        self,
+        params: MutableMapping[str, Any],
+        optimizers: MutableMapping[str, Any],
+        state: dict[str, Any],
+        step: int,
+        info: dict[str, Any],
+        lr: float,
+        scene: Any | None = None,
+    ) -> None:
+        del info
+        binoms = state["binoms"]
+        if (
+            step < self.refine_stop_iter
+            and step > self.refine_start_iter
+            and step % self.refine_every == 0
+        ):
+            n_relocated = self._relocate_gs(params, optimizers, binoms, state, scene=scene)
+            n_added = self._add_new_gs(params, optimizers, binoms, state, scene=scene)
+            if self.verbose:
+                n_now = int(_unwrap(params["means"]).shape[0])
+                print(
+                    f"Step {step}: relocated {n_relocated}, added {n_added}. "
+                    f"Now having {n_now} GSs.",
+                    flush=True,
+                )
+
+        noise_stop = (
+            float(self.noise_injection_stop_iter)
+            if self.noise_injection_stop_iter >= 0
+            else float("inf")
+        )
+        if step < noise_stop:
+            inject_noise_to_position(
+                params,
+                optimizers,
+                state=state,
+                noise_scale=float(lr) * self.noise_lr,
+                t=self.noise_opacity_t,
+                k=self.noise_opacity_k,
+            )
+
+
+__all__ = ["MCMCStrategy"]

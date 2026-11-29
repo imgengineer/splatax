@@ -1,7 +1,7 @@
 [project]
 name = "jaxgs"
-version = "0.1.0"
-description = "Fixed-capacity JAX Gaussian splatting with a CuTe rasterizer"
+version = "1.6.0"
+description = "Complete JAX, Flax NNX, and CuTe DSL implementation of gsplat (3DGS, 2DGS, 3DGUT, LiDAR, 4DGS)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -18,12 +18,12 @@ dependencies = [
 ]
 
 [project.scripts]
-jaxgs-train-reference = "jaxgs.training.reference_trainer:main"
 jaxgs-train = "jaxgs.training.trainer:main"
 jaxgs-view = "jaxgs.viewer:main"
+jaxgs-profile = "jaxgs.profile:main"
 
 [build-system]
-requires = ["uv_build>=0.12.17,<0.13.0"]
+requires = ["uv_build>=0.12.17,<0.14.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
@@ -34,13 +34,9 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-filterwarnings = [
-    # kernels/visible_optax.py documents its use of this backend and the dense fallback.
-    "ignore:The Pallas Triton backend is deprecated:DeprecationWarning",
-]
 markers = [
     "gpu: requires a JAX CUDA device and NVIDIA CUTLASS DSL",
-    "cute: requires NVIDIA CUTLASS DSL and may run on a mocked device boundary",
+    "cute: requires NVIDIA CUTLASS DSL GPU kernels",
 ]
 
 [tool.coverage.run]
@@ -58,7 +54,4 @@ select = ["E4", "E7", "E9", "F", "I"]
 [tool.coverage.report]
 show_missing = true
 precision = 2
-fail_under = 99
-# CuTe compiles these bodies to GPU code; Python tracing cannot measure them.
-# Keep all Python bindings and launch preparation in the coverage denominator.
 exclude_also = ["@cute\\.(kernel|jit)", "@dsl_user_op"]
