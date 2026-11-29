@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from ._constants import get_backend
+from ._ops import _use_cute
 
 ENFORCE_CONTRACTS: bool = (
     os.environ.get("GSPLAT_ENFORCE_CONTRACTS") == "1" or os.environ.get("PYTHONOPTIMIZE") == "0"
@@ -138,15 +138,7 @@ def _cached_ssim_window(window_size: int, channel: int) -> np.ndarray:
 
 
 def _use_cute_fused_ssim(x1: Array, window_size: int) -> bool:
-    if window_size != 11 or x1.dtype != jnp.float32 or x1.ndim != 4 or x1.shape[1] != 3:
-        return False
-    if get_backend() == "jax" or jax.default_backend() != "gpu":
-        return False
-    try:
-        import cutlass.jax  # noqa: F401
-    except ImportError:
-        return False
-    return True
+    return window_size == 11 and x1.ndim == 4 and x1.shape[1] == 3 and _use_cute(x1.dtype)
 
 
 def ssim_loss(img1: Array, img2: Array, window_size: int = 11) -> Array:
@@ -203,8 +195,7 @@ def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 
         abs(ssim_lambda - 0.2) < 1e-7
         and pred.ndim == 3
         and pred.shape[-1] == 3
-        and get_backend() != "jax"
-        and jax.default_backend() == "gpu"
+        and _use_cute(pred.dtype)
     ):
         return _fused_l1_ssim_cute_op(pred, target)
 

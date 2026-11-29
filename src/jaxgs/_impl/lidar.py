@@ -9,8 +9,8 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from ._constants import ANGLE_TO_PIXEL_SCALING_FACTOR, bits_for_count
-from ._lidar import (
+from .._constants import ANGLE_TO_PIXEL_SCALING_FACTOR, bits_for_count
+from .._lidar import (
     LidarTiling,
     RowOffsetStructuredSpinningLidarModelParametersExt,
     SpinningDirection,

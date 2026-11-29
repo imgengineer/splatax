@@ -21,11 +21,15 @@ from ._cameras import (
     create_camera_model,
 )
 from ._constants import get_backend
-from ._jax_impl import (
+from ._impl import (
     _build_sparse_tile_layout,
+    _eval3d_rays,
     _fully_fused_projection,
+    _fully_fused_projection_2dgs,
+    _fully_fused_projection_with_ut,
     _isect_offset_encode,
     _isect_tiles,
+    _isect_tiles_lidar,
     _isect_tiles_sparse,
     _proj,
     _rasterize_contributing_gaussian_ids,
@@ -33,7 +37,10 @@ from ._jax_impl import (
     _rasterize_num_contributing_gaussians,
     _rasterize_num_contributing_gaussians_sparse,
     _rasterize_to_indices_in_range,
+    _rasterize_to_indices_in_range_2dgs,
     _rasterize_to_pixels,
+    _rasterize_to_pixels_2dgs,
+    _rasterize_to_pixels_eval3d_extra,
     _rasterize_to_pixels_sparse,
     _rasterize_top_contributing_gaussian_ids,
     _rasterize_top_contributing_gaussian_ids_sparse,
@@ -42,16 +49,9 @@ from ._jax_impl import (
     _spherical_harmonics_l1_plus,
     _world_to_cam,
     accumulate,
-)
-from ._jax_impl_2dgs import (
-    _fully_fused_projection_2dgs,
-    _rasterize_to_indices_in_range_2dgs,
-    _rasterize_to_pixels_2dgs,
     accumulate_2dgs,
+    accumulate_eval3d,
 )
-from ._jax_impl_eval3d import _rasterize_to_pixels_eval3d_extra, accumulate_eval3d
-from ._jax_impl_lidar import _isect_tiles_lidar
-from ._jax_impl_ut import _fully_fused_projection_with_ut
 from ._lidar import (
     FOV,
     LidarTiling,
@@ -854,8 +854,6 @@ def rasterize_to_pixels_eval3d_extra(
                 return_last_ids=return_last_ids,
                 pinhole_cam=pinhole_cam,
             )
-
-        from ._jax_impl_eval3d import _eval3d_rays
 
         ray_o, ray_d, ray_valid = _eval3d_rays(
             viewmats,

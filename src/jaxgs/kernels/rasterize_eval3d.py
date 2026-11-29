@@ -19,9 +19,7 @@ from .._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
-from .rasterize import _warp_sum
-
-_NEG_HALF_LOG2E = -0.7213475204444817
+from ._common import _NEG_HALF_LOG2E, _warp_sum
 
 
 @cute.kernel

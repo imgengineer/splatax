@@ -19,27 +19,7 @@ from .._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
-
-_NEG_LOG2E = -1.4426950408889634
-
-
-@cute.jit
-def _warp_sum(value):
-    value += cute.arch.shuffle_sync_down(value, 16)
-    value += cute.arch.shuffle_sync_down(value, 8)
-    value += cute.arch.shuffle_sync_down(value, 4)
-    value += cute.arch.shuffle_sync_down(value, 2)
-    value += cute.arch.shuffle_sync_down(value, 1)
-    return value
-
-
-@cute.kernel
-def _zero_buf(buf: cute.Tensor, count: int):
-    tid, _, _ = cute.arch.thread_idx()
-    bidx, _, _ = cute.arch.block_idx()
-    i = bidx * 256 + tid
-    if i < count:
-        buf[i] = cute.Float32(0.0)
+from ._common import _NEG_LOG2E, _warp_sum
 
 
 @cute.kernel

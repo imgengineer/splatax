@@ -471,7 +471,7 @@ def test_full_jit_all_pipelines():
 def test_cute_2dgs_parity_fwd_bwd():
     if not _has_cute_gpu():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
-    from jaxgs._jax_impl_2dgs import _fully_fused_projection_2dgs, _rasterize_to_pixels_2dgs
+    from jaxgs._impl.rasterize_2dgs import _fully_fused_projection_2dgs, _rasterize_to_pixels_2dgs
     from jaxgs.kernels.rasterize_2dgs import rasterize_2dgs_cute
 
     means, quats, scales, opas, colors, vm, K = _sample_scene(48, 64, 64, seed=11)
@@ -563,7 +563,7 @@ def test_cute_2dgs_parity_fwd_bwd():
 def test_cute_eval3d_parity_fwd_bwd():
     if not _has_cute_gpu():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
-    from jaxgs._jax_impl_eval3d import _eval3d_rays, _rasterize_to_pixels_eval3d_extra
+    from jaxgs._impl.rasterize_eval3d import _eval3d_rays, _rasterize_to_pixels_eval3d_extra
     from jaxgs.kernels.rasterize_eval3d import rasterize_eval3d_cute
 
     means, quats, scales, opas, colors, vm, K = _sample_scene(48, 64, 64, seed=19)
@@ -690,7 +690,8 @@ def test_cute_eval3d_parity_fwd_bwd():
 def test_cute_projection_and_sh_parity_fwd_bwd():
     if not _has_cute_gpu():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
-    from jaxgs._jax_impl import _fully_fused_projection, _spherical_harmonics
+    from jaxgs._impl.projection import _fully_fused_projection
+    from jaxgs._impl.sh import _spherical_harmonics
     from jaxgs._math import _quat_scale_to_covar_preci
     from jaxgs.kernels.projection import fully_fused_projection_cute
     from jaxgs.kernels.sh import spherical_harmonics_cute

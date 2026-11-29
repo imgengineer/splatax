@@ -14,7 +14,7 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
-from .rasterize import _warp_sum, _zero_buf
+from ._common import _warp_sum, _zero_buf
 
 
 @cute.kernel

@@ -33,8 +33,7 @@ from ._cameras import (
     RollingShutterType,
     UnscentedTransformParameters,
 )
-from ._jax_impl import accumulate
-from ._jax_impl_2dgs import accumulate_2dgs
+from ._impl import accumulate, accumulate_2dgs
 from ._lidar import (
     FOV,
     LidarTiling,

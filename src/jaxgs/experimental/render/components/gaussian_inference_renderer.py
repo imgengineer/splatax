@@ -14,42 +14,11 @@ from jax import Array
 from jaxgs.scene import GaussianInferenceScene, SHCompressionMode
 
 from .._sh_codec import compress_sh3
+from .._validation import RENDERER_UNSUPPORTED_KWARGS, normalize_single_camera_matrix
 from ..functional.gaussian_inference import _render_inference_rgbt_f16
 from ..types import RenderReturn
 
-_RENDERER_UNSUPPORTED_KWARGS = frozenset(
-    {
-        "with_ut",
-        "with_eval3d",
-        "absgrad",
-        "sparse_grad",
-        "distributed",
-        "packed",
-        "segmented",
-        "return_normals",
-        "covars",
-        "rays",
-        "radial_coeffs",
-        "tangential_coeffs",
-        "thin_prism_coeffs",
-        "ftheta_coeffs",
-        "lidar_coeffs",
-        "external_distortion_coeffs",
-        "rolling_shutter",
-        "viewmats_rs",
-        "extra_signals",
-        "extra_signals_sh_degree",
-        "rasterize_mode",
-        "channel_chunk",
-        "global_z_order",
-        "ut_params",
-        "colors",
-        "render_mode",
-        "camera_model",
-        "backgrounds",
-        "sh_compression_mode",
-    }
-)
+_RENDERER_UNSUPPORTED_KWARGS = RENDERER_UNSUPPORTED_KWARGS
 
 
 class GaussianInferenceRenderer:
@@ -260,35 +229,13 @@ class GaussianInferenceRenderer:
 
     @staticmethod
     def _normalize_viewmat(viewmat: Optional[Array], viewmats: Optional[Array]) -> Array:
-        if viewmat is not None and viewmats is not None:
-            raise RuntimeError("pass exactly one of viewmat or viewmats, not both")
-        if viewmat is None and viewmats is None:
-            raise RuntimeError("pass exactly one of viewmat or viewmats")
-        if viewmats is not None:
-            arr = jnp.asarray(viewmats)
-            if arr.shape[0] > 1:
-                raise RuntimeError(
-                    f"Inference branch supports single camera (leading dim == 1); "
-                    f"got viewmats with leading dim {arr.shape[0]}"
-                )
-            return arr[0]
-        return jnp.asarray(viewmat)
+        return normalize_single_camera_matrix(
+            viewmat, viewmats, single_name="viewmat", batched_name="viewmats"
+        )
 
     @staticmethod
     def _normalize_K(K: Optional[Array], Ks: Optional[Array]) -> Array:
-        if K is not None and Ks is not None:
-            raise RuntimeError("pass exactly one of K or Ks, not both")
-        if K is None and Ks is None:
-            raise RuntimeError("pass exactly one of K or Ks")
-        if Ks is not None:
-            arr = jnp.asarray(Ks)
-            if arr.shape[0] > 1:
-                raise RuntimeError(
-                    f"Inference branch supports single camera (leading dim == 1); "
-                    f"got Ks with leading dim {arr.shape[0]}"
-                )
-            return arr[0]
-        return jnp.asarray(K)
+        return normalize_single_camera_matrix(K, Ks, single_name="K", batched_name="Ks")
 
     @staticmethod
     def _validate_half4_out_buffer(out: RenderReturn, height: int, width: int) -> None:

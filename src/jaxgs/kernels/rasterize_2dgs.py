@@ -20,9 +20,7 @@ from .._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
-from .rasterize import _warp_sum, _zero_buf
-
-_NEG_LOG2E = -1.4426950408889634
+from ._common import _NEG_LOG2E, _warp_sum, _zero_buf
 
 
 @cute.kernel

@@ -21,7 +21,7 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MAX_ALPHA, SH_C0, TRANSMITTANCE_THRESHOLD
-from .sh import (
+from ._common import (
     _C1,
     _C2_0,
     _C2_2,
@@ -33,9 +33,8 @@ from .sh import (
     _C3_2B,
     _C3_3A,
     _C3_3B,
+    _NEG_HALF_LOG2E,
 )
-
-_NEG_HALF_LOG2E = -0.7213475204444817
 
 
 @cute.jit

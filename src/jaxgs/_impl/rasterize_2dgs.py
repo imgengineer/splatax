@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from ._constants import (
+from .._constants import (
     ALPHA_THRESHOLD,
     FILTER_INV_SQUARE_2DGS,
     GAUSSIAN_EXTEND,
@@ -17,7 +17,7 @@ from ._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
-from ._math import _quat_to_rotmat
+from .._math import _quat_to_rotmat
 
 
 def _fully_fused_projection_2dgs(

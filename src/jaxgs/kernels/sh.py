@@ -14,28 +14,29 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from .._constants import SH_C0
-from .rasterize import _warp_sum, _zero_buf
-
-# Real SH basis constants matching _jax_impl.py & gsplat CUDA
-_C1 = 0.48860251190292
-_C2_0 = 1.092548430592079
-_C2_2 = 0.9461746957575601
-_C2_2B = 0.3153915652525201
-_C2_4 = 0.5462742152960395
-_C3_0 = -0.5900435899266435
-_C3_1 = 1.445305721320277
-_C3_2A = -2.285228997322329
-_C3_2B = 0.4570457994644658
-_C3_3A = 1.865881662950577
-_C3_3B = 1.119528997770346
-_C4_0 = 0.6258357354491763
-_C4_1 = -1.770130769779931
-_C4_2A = 3.31161143515146
-_C4_2B = 0.47308734787878
-_C4_3A = -4.683325804901025
-_C4_3B = 2.007139630671868
-_C4_4A = 1.984313483298443
-_C4_4B = 1.006230589874905
+from ._common import (
+    _C1,
+    _C2_0,
+    _C2_2,
+    _C2_2B,
+    _C2_4,
+    _C3_0,
+    _C3_1,
+    _C3_2A,
+    _C3_2B,
+    _C3_3A,
+    _C3_3B,
+    _C4_0,
+    _C4_1,
+    _C4_2A,
+    _C4_2B,
+    _C4_3A,
+    _C4_3B,
+    _C4_4A,
+    _C4_4B,
+    _warp_sum,
+    _zero_buf,
+)
 
 
 @cute.kernel
@@ -1358,7 +1359,7 @@ def spherical_harmonics_cute(
     clamp_rgb: bool = False,
 ) -> Array:
     """CuTe GPU Spherical Harmonics evaluation with fused view-dir & optional split (sh0, shN)."""
-    from .._jax_impl import _sh_view_dirs
+    from .._impl.sh import _sh_view_dirs
 
     if not 0 <= degrees_to_use <= 4:
         raise ValueError(f"degrees_to_use must be in [0, 4], got {degrees_to_use}")

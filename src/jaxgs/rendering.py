@@ -172,82 +172,34 @@ def _scatter_distributed_dense(
     return jnp.transpose(exchanged, perm).reshape(local_c, world_size * local_n, *tail)
 
 
-@trace_function("render")
-@capture_inputs(envvar="GSPLAT_INPUT_CAPTURE_RASTERIZATION")
-def rasterization(
+def _validate_rasterization_args(
+    *,
     means: Array,
-    quats: Array | None,
-    scales: Array | None,
-    opacities: Array,
-    colors: Array | None,
-    viewmats: Array,
-    Ks: Array,
     width: int,
     height: int,
-    near_plane: float = 0.01,
-    far_plane: float = 1e10,
-    radius_clip: float = 0.0,
-    eps2d: float = 0.3,
-    sh_degree: int | None = None,
-    packed: bool = True,
-    tile_size: int | None = None,
-    backgrounds: Array | None = None,
-    render_mode: RenderMode = "RGB",
-    sparse_grad: bool = False,
-    absgrad: bool = False,
-    rasterize_mode: RasterizeMode = "classic",
-    channel_chunk: int = 32,
-    distributed: bool = False,
-    camera_model: CameraModel = "pinhole",
-    segmented: bool = False,
-    covars: Array | None = None,
-    with_ut: bool = False,
-    with_eval3d: bool = False,
-    return_normals: bool = False,
-    global_z_order: bool = True,
-    rays: Array | None = None,
-    radial_coeffs: Array | None = None,
-    tangential_coeffs: Array | None = None,
-    thin_prism_coeffs: Array | None = None,
-    ftheta_coeffs: FThetaCameraDistortionParameters | None = None,
-    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt | None = None,
-    external_distortion_coeffs: ExternalDistortionModelParameters | None = None,
-    rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
-    viewmats_rs: Array | None = None,
-    ut_params: UnscentedTransformParameters | None = None,
-    extra_signals: Array | None = None,
-    extra_signals_sh_degree: int | None = None,
-    renderer_config: RendererConfig | None = None,
-    *,
-    max_isects: int | None = None,
-    means2d_grad_carrier: Array | None = None,
-    distributed_axis_name: str | None = None,
-) -> tuple[Array, Array, dict[str, Any]]:
-    """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization."""
-    means = jnp.asarray(means)
-    viewmats = jnp.asarray(viewmats)
-    Ks = jnp.asarray(Ks)
-    opacities = jnp.asarray(opacities)
-    if quats is not None:
-        quats = jnp.asarray(quats)
-    if scales is not None:
-        scales = jnp.asarray(scales)
-    if colors is not None:
-        if isinstance(colors, tuple):
-            colors = (jnp.asarray(colors[0]), jnp.asarray(colors[1]))
-        else:
-            colors = jnp.asarray(colors)
-    if extra_signals is not None:
-        extra_signals = jnp.asarray(extra_signals)
-
-    if lidar_coeffs is not None:
-        width = lidar_coeffs.n_columns
-        height = lidar_coeffs.n_rows
-
-    rc = RendererConfig_MixedBatch() if renderer_config is None else renderer_config
-    rc_type = _validate_renderer_config(rc)
-
-    # Validation matching gsplat's Rendering.cpp
+    tile_size: int | None,
+    packed: bool,
+    sparse_grad: bool,
+    rasterize_mode: RasterizeMode,
+    render_mode: RenderMode,
+    distributed: bool,
+    camera_model: CameraModel,
+    covars: Array | None,
+    with_ut: bool,
+    with_eval3d: bool,
+    return_normals: bool,
+    global_z_order: bool,
+    rays: Array | None,
+    radial_coeffs: Array | None,
+    tangential_coeffs: Array | None,
+    thin_prism_coeffs: Array | None,
+    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt | None,
+    external_distortion_coeffs: ExternalDistortionModelParameters | None,
+    rolling_shutter: RollingShutterType,
+    viewmats_rs: Array | None,
+    rc: RendererConfig,
+) -> int:
+    """Validate rasterization contracts matching gsplat's Rendering.cpp and resolve tile_size."""
     if distributed:
         if means.ndim != 2:
             raise ValueError("distributed=True requires unbatched means [N, 3]")
@@ -309,31 +261,47 @@ def rasterization(
         raise ValueError(f"Eval3D supports tile_size in {{8, 16}}, got {resolved_tile_size}")
     if not with_eval3d and resolved_tile_size not in (4, 8, 16):
         raise ValueError(f"3DGS supports tile_size in {{4, 8, 16}}, got {resolved_tile_size}")
+    return resolved_tile_size
 
-    batch_shape = means.shape[:-2]
-    B = int(math.prod(batch_shape)) if batch_shape else 1
-    N = int(means.shape[-2])
-    local_C = int(viewmats.shape[-3])
-    C = local_C
-    n_imgs = B * local_C
-    calc_comp = rasterize_mode == "antialiased"
 
-    # Seam A (distributed): all-gather cameras across ranks so each rank projects
-    # its local Gaussians against every rank's cameras.
-    dist_axis: str | None = None
-    world_size = 1
-    proj_viewmats = viewmats
-    proj_Ks = Ks
-    effective_packed = packed
-    if distributed:
-        dist_axis, world_size = _resolve_distributed_axis(distributed_axis_name)
-        if world_size > 1 and dist_axis is not None:
-            proj_viewmats = jax.lax.all_gather(viewmats, axis_name=dist_axis, tiled=True)
-            proj_Ks = jax.lax.all_gather(Ks, axis_name=dist_axis, tiled=True)
-            C = int(proj_viewmats.shape[-3])
-            effective_packed = False
-
-    # 1. Projection
+def _project_gaussians(
+    *,
+    means: Array,
+    quats: Array | None,
+    scales: Array | None,
+    covars: Array | None,
+    opacities: Array,
+    proj_viewmats: Array,
+    proj_Ks: Array,
+    width: int,
+    height: int,
+    batch_shape: tuple[int, ...],
+    B: int,
+    C: int,
+    N: int,
+    eps2d: float,
+    near_plane: float,
+    far_plane: float,
+    radius_clip: float,
+    effective_packed: bool,
+    sparse_grad: bool,
+    calc_comp: bool,
+    camera_model: CameraModel,
+    with_ut: bool,
+    ut_params: UnscentedTransformParameters | None,
+    radial_coeffs: Array | None,
+    tangential_coeffs: Array | None,
+    thin_prism_coeffs: Array | None,
+    ftheta_coeffs: FThetaCameraDistortionParameters | None,
+    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt | None,
+    external_distortion_coeffs: ExternalDistortionModelParameters | None,
+    rolling_shutter: RollingShutterType,
+    viewmats_rs: Array | None,
+    global_z_order: bool,
+    absgrad: bool,
+    means2d_grad_carrier: Array | None,
+):
+    """Run 3DGS or UT projection, apply compensation opacities, and attach grad carriers."""
     if with_ut:
         radii, means2d, depths, conics, compensations = fully_fused_projection_with_ut(
             means,
@@ -421,34 +389,56 @@ def rasterization(
     if compensations is not None:
         proj_opacities = proj_opacities * compensations
 
-    # Optional JAX means2d gradient hook (signed grad when absgrad=False; absgrad via carrier when True)
     abs_carrier = None
     if means2d_grad_carrier is not None:
+        carrier = (
+            means2d_grad_carrier.reshape(B, C, N, 2)[batch_ids, camera_ids, gaussian_ids]
+            if effective_packed
+            else means2d_grad_carrier
+        )
         if absgrad:
-            if effective_packed:
-                assert batch_ids is not None and camera_ids is not None and gaussian_ids is not None
-                abs_carrier = means2d_grad_carrier.reshape(B, C, N, 2)[
-                    batch_ids, camera_ids, gaussian_ids
-                ]
-            else:
-                abs_carrier = means2d_grad_carrier
+            abs_carrier = carrier
         else:
-            if effective_packed:
-                assert batch_ids is not None and camera_ids is not None and gaussian_ids is not None
-                means2d = (
-                    means2d
-                    + means2d_grad_carrier.reshape(B, C, N, 2)[batch_ids, camera_ids, gaussian_ids]
-                )
-            else:
-                means2d = means2d + means2d_grad_carrier
+            means2d = means2d + carrier
 
-    # 2. Feature assembly
-    valid_gauss = jnp.all(radii > 0, axis=-1)
+    return (
+        batch_ids,
+        camera_ids,
+        gaussian_ids,
+        radii,
+        means2d,
+        depths,
+        conics,
+        proj_opacities,
+        abs_carrier,
+    )
+
+
+def _assemble_render_features(
+    *,
+    means: Array,
+    proj_viewmats: Array,
+    viewmats_rs: Array | None,
+    colors: Array | tuple[Array, Array] | None,
+    sh_degree: int | None,
+    extra_signals: Array | None,
+    extra_signals_sh_degree: int | None,
+    depths: Array,
+    valid_gauss: Array,
+    render_mode: RenderMode,
+    batch_shape: tuple[int, ...],
+    C: int,
+    N: int,
+    effective_packed: bool,
+    batch_ids: Array | None,
+    camera_ids: Array | None,
+    gaussian_ids: Array | None,
+) -> tuple[Array, int, int]:
+    """Assemble color, extra_signals, and depth channels into a single feature tensor."""
     feat_parts: list[Array] = []
     has_color = render_mode_has_color(render_mode)
     has_depth = render_mode_has_depth_channel(render_mode)
     has_hit = render_mode_has_hit_distance(render_mode)
-    has_exp_depth = render_mode_has_expected_depth(render_mode)
 
     color_dim = 0
     if has_color:
@@ -494,19 +484,20 @@ def rasterization(
                 if (effective_packed and gaussian_ids is not None)
                 else extra_signals
             )
-            ex_eval = spherical_harmonics(
-                extra_signals_sh_degree,
-                means,
-                proj_viewmats,
-                ex_coeffs,
-                masks=valid_gauss,
-                batch_ids=batch_ids,
-                camera_ids=camera_ids,
-                gaussian_ids=gaussian_ids,
-                viewmats_rs=viewmats_rs,
+            ex_eval = (
+                spherical_harmonics(
+                    extra_signals_sh_degree,
+                    means,
+                    proj_viewmats,
+                    ex_coeffs,
+                    masks=valid_gauss,
+                    batch_ids=batch_ids,
+                    camera_ids=camera_ids,
+                    gaussian_ids=gaussian_ids,
+                    viewmats_rs=viewmats_rs,
+                )
+                + 0.5
             )
-            # Upstream gsplat adds +0.5 WITHOUT clamping for extra_signals SH!
-            ex_eval = ex_eval + 0.5
         else:
             ex_eval = _normalize_feature_layout(
                 extra_signals,
@@ -522,18 +513,243 @@ def rasterization(
         feat_parts.append(ex_eval)
 
     if has_depth:
-        depth_feat = jnp.zeros_like(depths)[..., None] if has_hit else depths[..., None]
-        feat_parts.append(depth_feat)
+        feat_parts.append(jnp.zeros_like(depths)[..., None] if has_hit else depths[..., None])
 
     features = feat_parts[0] if len(feat_parts) == 1 else jnp.concatenate(feat_parts, axis=-1)
+    return features, color_dim, extra_dim
+
+
+def _pad_background(backgrounds: Array | None, total_ch: int, dtype) -> Array | None:
+    if backgrounds is None:
+        return None
+    bg_arr = jnp.asarray(backgrounds, dtype=dtype)
+    if bg_arr.shape[-1] < total_ch:
+        pad_ch = total_ch - bg_arr.shape[-1]
+        return jnp.concatenate(
+            [bg_arr, jnp.zeros((*bg_arr.shape[:-1], pad_ch), dtype=bg_arr.dtype)], axis=-1
+        )
+    return bg_arr
+
+
+def _slice_rendered_outputs(
+    rendered_all: Array,
+    render_alphas: Array,
+    *,
+    render_mode: RenderMode,
+    color_dim: int,
+    extra_dim: int,
+    has_extra: bool,
+) -> tuple[Array, Array | None]:
+    out_parts: list[Array] = []
+    if render_mode_has_color(render_mode):
+        out_parts.append(rendered_all[..., :color_dim])
+    render_extra = rendered_all[..., color_dim : color_dim + extra_dim] if has_extra else None
+    if render_mode_has_depth_channel(render_mode):
+        r_depth = rendered_all[..., -1:]
+        if render_mode_has_expected_depth(render_mode):
+            r_depth = r_depth / jnp.maximum(render_alphas, 1e-10)
+        out_parts.append(r_depth)
+    render_colors = jnp.concatenate(out_parts, axis=-1) if len(out_parts) > 1 else out_parts[0]
+    return render_colors, render_extra
+
+
+@trace_function("render")
+@capture_inputs(envvar="GSPLAT_INPUT_CAPTURE_RASTERIZATION")
+def rasterization(
+    means: Array,
+    quats: Array | None,
+    scales: Array | None,
+    opacities: Array,
+    colors: Array | None,
+    viewmats: Array,
+    Ks: Array,
+    width: int,
+    height: int,
+    near_plane: float = 0.01,
+    far_plane: float = 1e10,
+    radius_clip: float = 0.0,
+    eps2d: float = 0.3,
+    sh_degree: int | None = None,
+    packed: bool = True,
+    tile_size: int | None = None,
+    backgrounds: Array | None = None,
+    render_mode: RenderMode = "RGB",
+    sparse_grad: bool = False,
+    absgrad: bool = False,
+    rasterize_mode: RasterizeMode = "classic",
+    channel_chunk: int = 32,
+    distributed: bool = False,
+    camera_model: CameraModel = "pinhole",
+    segmented: bool = False,
+    covars: Array | None = None,
+    with_ut: bool = False,
+    with_eval3d: bool = False,
+    return_normals: bool = False,
+    global_z_order: bool = True,
+    rays: Array | None = None,
+    radial_coeffs: Array | None = None,
+    tangential_coeffs: Array | None = None,
+    thin_prism_coeffs: Array | None = None,
+    ftheta_coeffs: FThetaCameraDistortionParameters | None = None,
+    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt | None = None,
+    external_distortion_coeffs: ExternalDistortionModelParameters | None = None,
+    rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
+    viewmats_rs: Array | None = None,
+    ut_params: UnscentedTransformParameters | None = None,
+    extra_signals: Array | None = None,
+    extra_signals_sh_degree: int | None = None,
+    renderer_config: RendererConfig | None = None,
+    *,
+    max_isects: int | None = None,
+    means2d_grad_carrier: Array | None = None,
+    distributed_axis_name: str | None = None,
+) -> tuple[Array, Array, dict[str, Any]]:
+    """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization."""
+    means = jnp.asarray(means)
+    viewmats = jnp.asarray(viewmats)
+    Ks = jnp.asarray(Ks)
+    opacities = jnp.asarray(opacities)
+    quats = None if quats is None else jnp.asarray(quats)
+    scales = None if scales is None else jnp.asarray(scales)
+    if colors is not None:
+        colors = (
+            (jnp.asarray(colors[0]), jnp.asarray(colors[1]))
+            if isinstance(colors, tuple)
+            else jnp.asarray(colors)
+        )
+    extra_signals = None if extra_signals is None else jnp.asarray(extra_signals)
+
+    if lidar_coeffs is not None:
+        width = lidar_coeffs.n_columns
+        height = lidar_coeffs.n_rows
+
+    rc = RendererConfig_MixedBatch() if renderer_config is None else renderer_config
+    rc_type = _validate_renderer_config(rc)
+    resolved_tile_size = _validate_rasterization_args(
+        means=means,
+        width=width,
+        height=height,
+        tile_size=tile_size,
+        packed=packed,
+        sparse_grad=sparse_grad,
+        rasterize_mode=rasterize_mode,
+        render_mode=render_mode,
+        distributed=distributed,
+        camera_model=camera_model,
+        covars=covars,
+        with_ut=with_ut,
+        with_eval3d=with_eval3d,
+        return_normals=return_normals,
+        global_z_order=global_z_order,
+        rays=rays,
+        radial_coeffs=radial_coeffs,
+        tangential_coeffs=tangential_coeffs,
+        thin_prism_coeffs=thin_prism_coeffs,
+        lidar_coeffs=lidar_coeffs,
+        external_distortion_coeffs=external_distortion_coeffs,
+        rolling_shutter=rolling_shutter,
+        viewmats_rs=viewmats_rs,
+        rc=rc,
+    )
+
+    batch_shape = means.shape[:-2]
+    B = int(math.prod(batch_shape)) if batch_shape else 1
+    N = int(means.shape[-2])
+    local_C = int(viewmats.shape[-3])
+    C = local_C
+    n_imgs = B * local_C
+    calc_comp = rasterize_mode == "antialiased"
+
+    # Seam A (distributed): all-gather cameras across ranks
+    dist_axis: str | None = None
+    world_size = 1
+    proj_viewmats, proj_Ks, effective_packed = viewmats, Ks, packed
+    if distributed:
+        dist_axis, world_size = _resolve_distributed_axis(distributed_axis_name)
+        if world_size > 1 and dist_axis is not None:
+            proj_viewmats = jax.lax.all_gather(viewmats, axis_name=dist_axis, tiled=True)
+            proj_Ks = jax.lax.all_gather(Ks, axis_name=dist_axis, tiled=True)
+            C = int(proj_viewmats.shape[-3])
+            effective_packed = False
+
+    # 1. Projection
+    (
+        batch_ids,
+        camera_ids,
+        gaussian_ids,
+        radii,
+        means2d,
+        depths,
+        conics,
+        proj_opacities,
+        abs_carrier,
+    ) = _project_gaussians(
+        means=means,
+        quats=quats,
+        scales=scales,
+        covars=covars,
+        opacities=opacities,
+        proj_viewmats=proj_viewmats,
+        proj_Ks=proj_Ks,
+        width=width,
+        height=height,
+        batch_shape=batch_shape,
+        B=B,
+        C=C,
+        N=N,
+        eps2d=eps2d,
+        near_plane=near_plane,
+        far_plane=far_plane,
+        radius_clip=radius_clip,
+        effective_packed=effective_packed,
+        sparse_grad=sparse_grad,
+        calc_comp=calc_comp,
+        camera_model=camera_model,
+        with_ut=with_ut,
+        ut_params=ut_params,
+        radial_coeffs=radial_coeffs,
+        tangential_coeffs=tangential_coeffs,
+        thin_prism_coeffs=thin_prism_coeffs,
+        ftheta_coeffs=ftheta_coeffs,
+        lidar_coeffs=lidar_coeffs,
+        external_distortion_coeffs=external_distortion_coeffs,
+        rolling_shutter=rolling_shutter,
+        viewmats_rs=viewmats_rs,
+        global_z_order=global_z_order,
+        absgrad=absgrad,
+        means2d_grad_carrier=means2d_grad_carrier,
+    )
+
+    # 2. Feature assembly
+    features, color_dim, extra_dim = _assemble_render_features(
+        means=means,
+        proj_viewmats=proj_viewmats,
+        viewmats_rs=viewmats_rs,
+        colors=colors,
+        sh_degree=sh_degree,
+        extra_signals=extra_signals,
+        extra_signals_sh_degree=extra_signals_sh_degree,
+        depths=depths,
+        valid_gauss=jnp.all(radii > 0, axis=-1),
+        render_mode=render_mode,
+        batch_shape=batch_shape,
+        C=C,
+        N=N,
+        effective_packed=effective_packed,
+        batch_ids=batch_ids,
+        camera_ids=camera_ids,
+        gaussian_ids=gaussian_ids,
+    )
     total_ch = int(features.shape[-1])
 
     # Capture rank-local pre-scatter metadata (matches upstream Rendering.cpp)
-    meta_radii = radii
-    meta_means2d = means2d
-    meta_depths = depths
-    meta_conics = conics
-    meta_opacities = proj_opacities
+    meta_radii, meta_means2d, meta_depths, meta_conics, meta_opacities = (
+        radii,
+        means2d,
+        depths,
+        conics,
+        proj_opacities,
+    )
 
     # Seam B (distributed): all-to-all scatter projected Gaussians to camera-owning ranks
     if distributed and world_size > 1 and dist_axis is not None:
@@ -549,17 +765,7 @@ def rasterization(
             abs_carrier = _scatter_distributed_dense(abs_carrier, world_size, local_C, N, dist_axis)
         C = local_C
 
-    bg_full = None
-    if backgrounds is not None:
-        bg_arr = jnp.asarray(backgrounds, dtype=features.dtype)
-        # Pad background with zeros for extra_signals and/or depth channel if needed
-        if bg_arr.shape[-1] < total_ch:
-            pad_ch = total_ch - bg_arr.shape[-1]
-            bg_full = jnp.concatenate(
-                [bg_arr, jnp.zeros((*bg_arr.shape[:-1], pad_ch), dtype=bg_arr.dtype)], axis=-1
-            )
-        else:
-            bg_full = bg_arr
+    bg_full = _pad_background(backgrounds, total_ch, features.dtype)
 
     # 3. Tile intersection & offset encoding
     if lidar_coeffs is not None:
@@ -603,6 +809,7 @@ def rasterization(
     )
 
     # 4. Chunked rasterization
+    has_hit = render_mode_has_hit_distance(render_mode)
     rendered_chunks: list[Array] = []
     render_alphas = None
     render_normals = None
@@ -667,21 +874,21 @@ def rasterization(
             render_alphas = r_a
 
     assert render_alphas is not None
-    rendered_all = jnp.concatenate(rendered_chunks, axis=-1)
+    rendered_all = (
+        rendered_chunks[0]
+        if len(rendered_chunks) == 1
+        else jnp.concatenate(rendered_chunks, axis=-1)
+    )
 
     # 5. Slice outputs & normalize expected depth
-    out_parts: list[Array] = []
-    if has_color:
-        out_parts.append(rendered_all[..., :color_dim])
-    render_extra = (
-        rendered_all[..., color_dim : color_dim + extra_dim] if extra_signals is not None else None
+    render_colors, render_extra = _slice_rendered_outputs(
+        rendered_all,
+        render_alphas,
+        render_mode=render_mode,
+        color_dim=color_dim,
+        extra_dim=extra_dim,
+        has_extra=extra_signals is not None,
     )
-    if has_depth:
-        r_depth = rendered_all[..., -1:]
-        if has_exp_depth:
-            r_depth = r_depth / jnp.maximum(render_alphas, 1e-10)
-        out_parts.append(r_depth)
-    render_colors = jnp.concatenate(out_parts, axis=-1) if len(out_parts) > 1 else out_parts[0]
 
     meta: dict[str, Any] = {
         "batch_ids": batch_ids,

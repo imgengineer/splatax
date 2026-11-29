@@ -16,37 +16,10 @@ from jaxgs.rendering import rasterization
 from jaxgs.scene import GaussianInferenceScene, SHCompressionMode
 
 from .._sh_codec import compress_sh3, decompress_sh3
+from .._validation import INFERENCE_UNSUPPORTED_FEATURES, normalize_single_camera_matrix
 from ..types import RenderReturn
 
-_INFERENCE_UNSUPPORTED_FEATURES = frozenset(
-    {
-        "with_ut",
-        "with_eval3d",
-        "absgrad",
-        "sparse_grad",
-        "distributed",
-        "packed",
-        "segmented",
-        "return_normals",
-        "covars",
-        "rays",
-        "radial_coeffs",
-        "tangential_coeffs",
-        "thin_prism_coeffs",
-        "ftheta_coeffs",
-        "lidar_coeffs",
-        "external_distortion_coeffs",
-        "rolling_shutter",
-        "viewmats_rs",
-        "extra_signals",
-        "extra_signals_sh_degree",
-        "rasterize_mode",
-        "channel_chunk",
-        "global_z_order",
-        "ut_params",
-        "colors",
-    }
-)
+_INFERENCE_UNSUPPORTED_FEATURES = INFERENCE_UNSUPPORTED_FEATURES
 
 _INFERENCE_ACCEPTED_KWARGS = frozenset(
     {
@@ -415,41 +388,18 @@ def _validate_inference_request(request: dict[str, Any]) -> dict[str, Any]:
 def _normalize_cameras(
     kwargs: dict[str, Any],
 ) -> tuple[Array, Array, dict[str, Any]]:
-    viewmat_val = kwargs.get("viewmat")
-    viewmats_val = kwargs.get("viewmats")
-    K_val = kwargs.get("K")
-    Ks_val = kwargs.get("Ks")
-
-    if viewmat_val is not None and viewmats_val is not None:
-        raise RuntimeError("pass exactly one of viewmat or viewmats, not both")
-    if viewmat_val is None and viewmats_val is None:
-        raise RuntimeError("pass exactly one of viewmat or viewmats")
-    if viewmats_val is not None:
-        vm_arr = jnp.asarray(viewmats_val)
-        if vm_arr.shape[0] > 1:
-            raise RuntimeError(
-                f"Inference branch supports single camera (leading dim == 1); "
-                f"got viewmats with leading dim {vm_arr.shape[0]}"
-            )
-        viewmat = vm_arr[0]
-    else:
-        viewmat = jnp.asarray(viewmat_val)
-
-    if K_val is not None and Ks_val is not None:
-        raise RuntimeError("pass exactly one of K or Ks, not both")
-    if K_val is None and Ks_val is None:
-        raise RuntimeError("pass exactly one of K or Ks")
-    if Ks_val is not None:
-        ks_arr = jnp.asarray(Ks_val)
-        if ks_arr.shape[0] > 1:
-            raise RuntimeError(
-                f"Inference branch supports single camera (leading dim == 1); "
-                f"got Ks with leading dim {ks_arr.shape[0]}"
-            )
-        K = ks_arr[0]
-    else:
-        K = jnp.asarray(K_val)
-
+    viewmat = normalize_single_camera_matrix(
+        kwargs.get("viewmat"),
+        kwargs.get("viewmats"),
+        single_name="viewmat",
+        batched_name="viewmats",
+    )
+    K = normalize_single_camera_matrix(
+        kwargs.get("K"),
+        kwargs.get("Ks"),
+        single_name="K",
+        batched_name="Ks",
+    )
     cleaned = {k: v for k, v in kwargs.items() if k not in ("viewmat", "viewmats", "K", "Ks")}
     return viewmat, K, cleaned
 
