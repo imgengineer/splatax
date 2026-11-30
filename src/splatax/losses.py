@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from ._ops import _use_cute
+from ._ops import _use_cute, _use_pallas
 
 ENFORCE_CONTRACTS: bool = (
     os.environ.get("GSPLAT_ENFORCE_CONTRACTS") == "1" or os.environ.get("PYTHONOPTIMIZE") == "0"
@@ -178,10 +178,33 @@ def _fused_l1_ssim_cute_bwd(grad: Array, g: Array) -> tuple[Array, None]:
 _fused_l1_ssim_cute_op.defvjp(_fused_l1_ssim_cute_fwd, _fused_l1_ssim_cute_bwd)
 
 
+@jax.custom_vjp
+def _fused_l1_ssim_pallas_op(p: Array, t: Array) -> Array:
+    from .pallas.fused_loss import fused_loss_and_grad_pallas
+
+    loss, _ = fused_loss_and_grad_pallas(p, t)
+    return loss
+
+
+def _fused_l1_ssim_pallas_fwd(p: Array, t: Array) -> tuple[Array, Array]:
+    from .pallas.fused_loss import fused_loss_and_grad_pallas
+
+    loss, grad = fused_loss_and_grad_pallas(p, t)
+    return loss, grad
+
+
+def _fused_l1_ssim_pallas_bwd(grad: Array, g: Array) -> tuple[Array, None]:
+    return g * grad, None
+
+
+_fused_l1_ssim_pallas_op.defvjp(_fused_l1_ssim_pallas_fwd, _fused_l1_ssim_pallas_bwd)
+
+
 def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 0.2) -> Array:
     """Fast (1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM) on HWC [H, W, 3] or [B, H, W, 3].
 
-    Uses the CuTe fused L1+SSIM kernel when ssim_lambda == 0.2 on float32 CUDA.
+    Uses the CuTe fused L1+SSIM kernel when available, falls back to the Pallas GPU kernel,
+    then pure JAX.
     """
     pred = jnp.asarray(pred_hwc, dtype=jnp.float32)
     target = jnp.asarray(target_hwc)
@@ -191,13 +214,11 @@ def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 
             for i in range(pred.shape[0])
         ]
         return jnp.mean(jnp.stack(losses))
-    if (
-        abs(ssim_lambda - 0.2) < 1e-7
-        and pred.ndim == 3
-        and pred.shape[-1] == 3
-        and _use_cute(pred.dtype)
-    ):
-        return _fused_l1_ssim_cute_op(pred, target)
+    if abs(ssim_lambda - 0.2) < 1e-7 and pred.ndim == 3 and pred.shape[-1] == 3:
+        if _use_cute(pred.dtype):
+            return _fused_l1_ssim_cute_op(pred, target)
+        if _use_pallas(pred.dtype):
+            return _fused_l1_ssim_pallas_op(pred, target)
 
     t_f = (
         target.astype(jnp.float32) / 255.0

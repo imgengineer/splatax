@@ -12,9 +12,11 @@ FILTER_INV_SQUARE_2DGS: float = 2.0
 ANGLE_TO_PIXEL_SCALING_FACTOR: float = 1024.0
 SH_C0: float = 0.28209479177387814
 
-# Backend selection: "auto" uses CuTe GPU kernels on CUDA when supported,
-# falling back to pure JAX on CPU or unsupported dtypes/modes.
-# Set SPLATAX_BACKEND=jax to force pure JAX or SPLATAX_BACKEND=cute to force CuTe.
+# Backend selection priority: CuTe DSL -> Pallas GPU -> pure JAX.
+#   SPLATAX_BACKEND=auto   (default): CuTe on CUDA if available, else Pallas on GPU, else pure JAX
+#   SPLATAX_BACKEND=cute   : force CuTe DSL GPU kernels (errors if CUDA/CUTLASS unavailable)
+#   SPLATAX_BACKEND=pallas : force Pallas GPU fallback kernels (errors if Pallas GPU unavailable)
+#   SPLATAX_BACKEND=jax    : force pure-JAX reference implementation everywhere
 DEFAULT_BACKEND_ENV = "SPLATAX_BACKEND"
 
 

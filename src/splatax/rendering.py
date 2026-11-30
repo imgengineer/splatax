@@ -20,6 +20,7 @@ from ._cameras import (
 from ._lidar import RowOffsetStructuredSpinningLidarModelParametersExt
 from ._ops import (
     _use_cute,
+    _use_pallas,
     fully_fused_projection,
     fully_fused_projection_2dgs,
     fully_fused_projection_with_ut,
@@ -789,9 +790,18 @@ def rasterization(
         tile_width = math.ceil(width / resolved_tile_size)
         tile_height = math.ceil(height / resolved_tile_size)
         can_skip_tail = (
-            _use_cute(features.dtype)
-            and resolved_tile_size <= 16
-            and min(total_ch, channel_chunk) <= 64
+            (
+                (
+                    _use_cute(features.dtype)
+                    and resolved_tile_size <= 16
+                    and min(total_ch, channel_chunk) <= 64
+                )
+                or (
+                    _use_pallas(features.dtype)
+                    and resolved_tile_size in (4, 8, 16)
+                    and min(total_ch, channel_chunk) <= 16
+                )
+            )
             and not bool(jax.config.jax_enable_x64)
             and (not with_eval3d or N > 0)
         )
@@ -1033,11 +1043,9 @@ def rasterization_2dgs(
     c_dim_2d = int(colors[0].shape[-1]) if isinstance(colors, tuple) else int(colors.shape[-1])
     feat_cdim_2d = (c_dim_2d if has_color else 0) + (1 if has_depth else 0)
     can_skip_tail_2d = (
-        _use_cute(means.dtype)
-        and tile_size <= 16
-        and feat_cdim_2d <= 64
-        and not bool(jax.config.jax_enable_x64)
-    )
+        (_use_cute(means.dtype) and tile_size <= 16 and feat_cdim_2d <= 64)
+        or (_use_pallas(means.dtype) and tile_size in (4, 8, 16) and feat_cdim_2d <= 16)
+    ) and not bool(jax.config.jax_enable_x64)
     tiles_per_gauss, isect_ids, flatten_ids, pair_count_2d = isect_tiles(
         jax.lax.stop_gradient(means2d),
         radii,

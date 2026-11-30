@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+import functools
+from typing import Any, Callable, Literal
 
 import jax
 import jax.numpy as jnp
@@ -28,7 +29,7 @@ def build_compiled_train_step(
     need_radii_stat: bool,
     use_g2d_grad: bool,
     is_bucketed: bool,
-    use_fused6: bool,
+    fused6_backend: Literal["none", "cute", "pallas"],
     opt_hparams: tuple[tuple[str, float, float, float], ...],
 ):
     """Build a `@jax.jit` render + loss + SelectiveAdam + stats training step."""
@@ -42,7 +43,7 @@ def build_compiled_train_step(
         else (0.9, 0.999, 1e-15)
     )
 
-    @jax.jit
+    @functools.partial(jax.jit, donate_argnums=(0, 1, 2, 7, 8, 9))
     def _compiled_step(
         params: dict[str, Array],
         exp_avgs: dict[str, Array],
@@ -109,15 +110,18 @@ def build_compiled_train_step(
         new_params = dict(params)
         new_exp_avgs = dict(exp_avgs)
         new_exp_avg_sqs = dict(exp_avg_sqs)
-        if use_fused6:
-            from ..kernels.selective_adam import selective_adam_fused6_cute
+        if fused6_backend != "none":
+            if fused6_backend == "cute":
+                from ..kernels.selective_adam import selective_adam_fused6_cute as _fused6_fn
+            else:
+                from ..pallas.selective_adam import selective_adam_fused6_pallas as _fused6_fn
 
             p_tup = tuple(params[k] for k in names_6)
             g_tup = tuple(param_grads[k].astype(params[k].dtype) for k in names_6)
             m_tup = tuple(exp_avgs[k] for k in names_6)
             v_tup = tuple(exp_avg_sqs[k] for k in names_6)
             lr_vec = jnp.stack([lrs[k] for k in names_6])
-            p_out, m_out, v_out = selective_adam_fused6_cute(
+            p_out, m_out, v_out = _fused6_fn(
                 p_tup, g_tup, m_tup, v_tup, vis, lr_vec, shared_b1, shared_b2, shared_eps
             )
             for idx_k, k_name in enumerate(names_6):

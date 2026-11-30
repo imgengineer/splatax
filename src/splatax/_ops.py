@@ -73,15 +73,46 @@ def _cute_available() -> bool:
     return True
 
 
+@functools.cache
+def _pallas_available() -> bool:
+    if jax.default_backend() != "gpu":
+        return False
+    try:
+        from jax.experimental import pallas as pl  # noqa: F401
+        from jax.experimental.pallas import triton as plgpu  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def _use_cute(dtype=jnp.float32) -> bool:
     backend = get_backend()
-    if backend == "jax":
+    if backend in ("jax", "pallas"):
         return False
     if backend == "cute":
         if not _cute_available():
             raise RuntimeError("SPLATAX_BACKEND=cute requested, but CUDA/CUTLASS is unavailable")
         return True
+    if backend != "auto":
+        raise ValueError(
+            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'cute', 'pallas', 'jax'."
+        )
     return _cute_available() and dtype == jnp.float32
+
+
+def _use_pallas(dtype=jnp.float32) -> bool:
+    backend = get_backend()
+    if backend in ("jax", "cute"):
+        return False
+    if backend == "pallas":
+        if not _pallas_available():
+            raise RuntimeError("SPLATAX_BACKEND=pallas requested, but Pallas GPU is unavailable")
+        return dtype == jnp.float32
+    if backend != "auto":
+        raise ValueError(
+            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'cute', 'pallas', 'jax'."
+        )
+    return (not _cute_available()) and _pallas_available() and dtype == jnp.float32
 
 
 # Feature availability flags matching gsplat
@@ -201,15 +232,30 @@ def spherical_harmonics(
         coeffs_arg = coeffs_arr
         c_dtype = coeffs_arr.dtype
         c_dim = int(coeffs_arr.shape[-1])
-    if (
-        _use_cute(c_dtype)
-        and 0 <= degrees_to_use <= 4
+    sh_supported = (
+        0 <= degrees_to_use <= 4
         and c_dim <= 16
         and (gaussian_ids is not None or means.shape[:-2] == viewmats.shape[:-3])
-    ):
+    )
+    if _use_cute(c_dtype) and sh_supported:
         from .kernels.sh import spherical_harmonics_cute
 
         return spherical_harmonics_cute(
+            degrees_to_use,
+            means,
+            viewmats,
+            coeffs_arg,
+            masks=masks,
+            batch_ids=batch_ids,
+            camera_ids=camera_ids,
+            gaussian_ids=gaussian_ids,
+            viewmats_rs=viewmats_rs,
+            clamp_rgb=clamp_rgb,
+        )
+    if _use_pallas(c_dtype) and sh_supported:
+        from .pallas.sh import spherical_harmonics_pallas
+
+        return spherical_harmonics_pallas(
             degrees_to_use,
             means,
             viewmats,
@@ -295,9 +341,8 @@ def fully_fused_projection(
     Ks = jnp.asarray(Ks)
     opacities = None if opacities is None else jnp.asarray(opacities)
 
-    if (
-        _use_cute(means.dtype)
-        and not packed
+    proj_supported = (
+        not packed
         and camera_model in ("pinhole", "ortho")
         and means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
         and (
@@ -309,10 +354,31 @@ def fully_fused_projection(
                 and scales.shape[:-2] == means.shape[:-2]
             )
         )
-    ):
+    )
+    if _use_cute(means.dtype) and proj_supported:
         from .kernels.projection import fully_fused_projection_cute
 
         return fully_fused_projection_cute(
+            means,
+            covars,
+            quats,
+            scales,
+            viewmats,
+            Ks,
+            width,
+            height,
+            eps2d=eps2d,
+            near_plane=near_plane,
+            far_plane=far_plane,
+            radius_clip=radius_clip,
+            calc_compensations=calc_compensations,
+            camera_model=camera_model,
+            opacities=opacities,
+        )
+    if _use_pallas(means.dtype) and proj_supported:
+        from .pallas.projection import fully_fused_projection_pallas
+
+        return fully_fused_projection_pallas(
             means,
             covars,
             quats,
@@ -383,9 +449,8 @@ def fully_fused_projection_with_ut(
     opacities = None if opacities is None else jnp.asarray(opacities)
     viewmats = jnp.asarray(viewmats)
     Ks = jnp.asarray(Ks)
-    if (
-        _use_cute(means.dtype)
-        and camera_model == "pinhole"
+    ut_supported = (
+        camera_model == "pinhole"
         and radial_coeffs is None
         and tangential_coeffs is None
         and thin_prism_coeffs is None
@@ -398,11 +463,37 @@ def fully_fused_projection_with_ut(
         and quats.shape[:-2] == means.shape[:-2]
         and scales.shape[:-2] == means.shape[:-2]
         and (opacities is None or opacities.shape[:-1] == means.shape[:-2])
-    ):
+    )
+    if _use_cute(means.dtype) and ut_supported:
         from .kernels.projection_ut import fully_fused_projection_ut_pinhole_cute
 
         ut = UnscentedTransformParameters() if ut_params is None else ut_params
         return fully_fused_projection_ut_pinhole_cute(
+            means,
+            quats,
+            scales,
+            opacities,
+            viewmats,
+            Ks,
+            width,
+            height,
+            eps2d=eps2d,
+            near_plane=near_plane,
+            far_plane=far_plane,
+            radius_clip=radius_clip,
+            calc_compensations=calc_compensations,
+            ut_alpha=float(ut.alpha),
+            ut_beta=float(ut.beta),
+            ut_kappa=float(ut.kappa),
+            margin_factor=float(ut.in_image_margin_factor),
+            require_all_valid=bool(ut.require_all_sigma_points_valid),
+            global_z_order=global_z_order,
+        )
+    if _use_pallas(means.dtype) and ut_supported:
+        from .pallas.projection import fully_fused_projection_ut_pinhole_pallas
+
+        ut = UnscentedTransformParameters() if ut_params is None else ut_params
+        return fully_fused_projection_ut_pinhole_pallas(
             means,
             quats,
             scales,
@@ -472,16 +563,31 @@ def fully_fused_projection_2dgs(
     scales = jnp.asarray(scales)
     viewmats = jnp.asarray(viewmats)
     Ks = jnp.asarray(Ks)
-    if (
-        _use_cute(means.dtype)
-        and not packed
+    proj2d_supported = (
+        not packed
         and means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
         and quats.shape[:-2] == means.shape[:-2]
         and scales.shape[:-2] == means.shape[:-2]
-    ):
+    )
+    if _use_cute(means.dtype) and proj2d_supported:
         from .kernels.projection_2dgs import fully_fused_projection_2dgs_cute
 
         return fully_fused_projection_2dgs_cute(
+            means,
+            quats,
+            scales,
+            viewmats,
+            Ks,
+            width,
+            height,
+            near_plane=near_plane,
+            far_plane=far_plane,
+            radius_clip=radius_clip,
+        )
+    if _use_pallas(means.dtype) and proj2d_supported:
+        from .pallas.projection import fully_fused_projection_2dgs_pallas
+
+        return fully_fused_projection_2dgs_pallas(
             means,
             quats,
             scales,
@@ -537,6 +643,26 @@ def isect_tiles(
         from .kernels.isect import isect_tiles_cute
 
         return isect_tiles_cute(
+            means2d,
+            radii,
+            depths,
+            tile_size,
+            tile_width,
+            tile_height,
+            sort=sort,
+            packed=packed,
+            n_images=n_images,
+            image_ids=image_ids,
+            conics=conics,
+            opacities=opacities,
+            max_isects=max_isects,
+            skip_tail=_skip_tail,
+            return_pair_count=_return_pair_count,
+        )
+    if _use_pallas(depths.dtype):
+        from .pallas.isect import isect_tiles_pallas
+
+        return isect_tiles_pallas(
             means2d,
             radii,
             depths,
@@ -616,6 +742,12 @@ def isect_offset_encode(
         return isect_offset_encode_cute(
             isect_ids, n_images, tile_width, tile_height, pair_count=_pair_count
         )
+    if _use_pallas(jnp.float32):
+        from .pallas.isect import isect_offset_encode_pallas
+
+        return isect_offset_encode_pallas(
+            isect_ids, n_images, tile_width, tile_height, pair_count=_pair_count
+        )
     return _isect_offset_encode(isect_ids, n_images, tile_width, tile_height)
 
 
@@ -686,6 +818,25 @@ def rasterize_to_pixels(
         from .kernels.rasterize import rasterize_3dgs_cute
 
         return rasterize_3dgs_cute(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+            backgrounds=backgrounds,
+            masks=masks,
+            absgrad=absgrad,
+            absgrad_carrier=absgrad_carrier,
+            pair_count=_pair_count,
+        )
+    if _use_pallas(colors.dtype) and tile_size in (4, 8, 16) and cdim <= 16:
+        from .pallas.rasterize import rasterize_3dgs_pallas
+
+        return rasterize_3dgs_pallas(
             means2d,
             conics,
             colors,
@@ -808,15 +959,28 @@ def rasterize_to_pixels_eval3d_extra(
     viewmats = jnp.asarray(viewmats)
     Ks = jnp.asarray(Ks)
     cdim = int(colors.shape[-1])
-    if (
+    use_cute_eval3d = (
         _use_cute(colors.dtype)
         and tile_size <= 16
         and cdim <= 64
         and camera_model != "lidar"
         and lidar_coeffs is None
         and int(means.shape[-2]) > 0
-    ):
-        from .kernels.rasterize_eval3d import rasterize_eval3d_cute
+    )
+    use_pallas_eval3d = (
+        not use_cute_eval3d
+        and _use_pallas(colors.dtype)
+        and tile_size in (4, 8, 16)
+        and cdim <= 16
+        and camera_model != "lidar"
+        and lidar_coeffs is None
+        and int(means.shape[-2]) > 0
+    )
+    if use_cute_eval3d or use_pallas_eval3d:
+        if use_cute_eval3d:
+            from .kernels.rasterize_eval3d import rasterize_eval3d_cute as _eval3d_gpu_fn
+        else:
+            from .pallas.rasterize_eval3d import rasterize_eval3d_pallas as _eval3d_gpu_fn
 
         use_pinhole_inline = (
             camera_model == "pinhole"
@@ -847,7 +1011,7 @@ def rasterize_to_pixels_eval3d_extra(
                 ],
                 axis=-1,
             )
-            return rasterize_eval3d_cute(
+            return _eval3d_gpu_fn(
                 means,
                 quats,
                 scales,
@@ -887,7 +1051,7 @@ def rasterize_to_pixels_eval3d_extra(
             rolling_shutter,
             viewmats_rs,
         )
-        return rasterize_eval3d_cute(
+        return _eval3d_gpu_fn(
             means,
             quats,
             scales,
@@ -1040,6 +1204,27 @@ def rasterize_to_pixels_2dgs(
         from .kernels.rasterize_2dgs import rasterize_2dgs_cute
 
         return rasterize_2dgs_cute(
+            means2d,
+            ray_transforms,
+            colors,
+            opacities,
+            normals,
+            densify,
+            image_width,
+            image_height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+            backgrounds=backgrounds,
+            masks=masks,
+            absgrad=absgrad,
+            distloss=distloss,
+            pair_count=_pair_count,
+        )
+    if _use_pallas(colors.dtype) and tile_size in (4, 8, 16) and cdim <= 16:
+        from .pallas.rasterize_2dgs import rasterize_2dgs_pallas
+
+        return rasterize_2dgs_pallas(
             means2d,
             ray_transforms,
             colors,
@@ -1334,7 +1519,7 @@ def adam(
 ) -> tuple[Array, Array, Array]:
     """Functional selective Adam step (returns updated (param, exp_avg, exp_avg_sq)).
 
-    Uses CuTe GPU kernel when available on float32 CUDA; pure JAX otherwise.
+    Uses CuTe GPU kernel when available, falls back to Pallas GPU kernel, then pure JAX.
     """
     param = jnp.asarray(param)
     param_grad = jnp.asarray(param_grad, dtype=param.dtype)
@@ -1344,6 +1529,10 @@ def adam(
         from .kernels.selective_adam import selective_adam_cute
 
         return selective_adam_cute(param, param_grad, exp_avg, exp_avg_sq, valid, lr, b1, b2, eps)
+    if _use_pallas(param.dtype):
+        from .pallas.selective_adam import selective_adam_pallas
+
+        return selective_adam_pallas(param, param_grad, exp_avg, exp_avg_sq, valid, lr, b1, b2, eps)
     m_new = b1 * exp_avg + (1.0 - b1) * param_grad
     v_new = b2 * exp_avg_sq + (1.0 - b2) * (param_grad * param_grad)
     p_new = param - lr * m_new / (jnp.sqrt(v_new) + eps)

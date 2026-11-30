@@ -157,24 +157,6 @@ def _selective_adam_fused6_kernel(
     v5: cute.Tensor,
     valid: cute.Tensor,
     lrs: cute.Tensor,  # [6] f32
-    op0: cute.Tensor,
-    om0: cute.Tensor,
-    ov0: cute.Tensor,
-    op1: cute.Tensor,
-    om1: cute.Tensor,
-    ov1: cute.Tensor,
-    op2: cute.Tensor,
-    om2: cute.Tensor,
-    ov2: cute.Tensor,
-    op3: cute.Tensor,
-    om3: cute.Tensor,
-    ov3: cute.Tensor,
-    op4: cute.Tensor,
-    om4: cute.Tensor,
-    ov4: cute.Tensor,
-    op5: cute.Tensor,
-    om5: cute.Tensor,
-    ov5: cute.Tensor,
     e0: int,
     e1: int,
     e2: int,
@@ -204,100 +186,58 @@ def _selective_adam_fused6_kernel(
         one_m_b1 = cute.Float32(1.0) - b1
         one_m_b2 = cute.Float32(1.0) - b2
         if idx < o1:
-            pv = p0[idx]
-            mv_old = m0[idx]
-            vv_old = v0[idx]
             if valid[idx // d0] != 0:
                 gv = g0[idx]
-                mv = b1 * mv_old + one_m_b1 * gv
-                vv = b2 * vv_old + one_m_b2 * gv * gv
-                op0[idx] = pv - lrs[0] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                om0[idx] = mv
-                ov0[idx] = vv
-            else:
-                op0[idx] = pv
-                om0[idx] = mv_old
-                ov0[idx] = vv_old
+                mv = b1 * m0[idx] + one_m_b1 * gv
+                vv = b2 * v0[idx] + one_m_b2 * gv * gv
+                p0[idx] = p0[idx] - lrs[0] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+                m0[idx] = mv
+                v0[idx] = vv
         elif idx < o2:
             j = idx - o1
-            pv = p1[j]
-            mv_old = m1[j]
-            vv_old = v1[j]
             if valid[j // d1] != 0:
                 gv = g1[j]
-                mv = b1 * mv_old + one_m_b1 * gv
-                vv = b2 * vv_old + one_m_b2 * gv * gv
-                op1[j] = pv - lrs[1] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                om1[j] = mv
-                ov1[j] = vv
-            else:
-                op1[j] = pv
-                om1[j] = mv_old
-                ov1[j] = vv_old
+                mv = b1 * m1[j] + one_m_b1 * gv
+                vv = b2 * v1[j] + one_m_b2 * gv * gv
+                p1[j] = p1[j] - lrs[1] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+                m1[j] = mv
+                v1[j] = vv
         elif idx < o3:
             j = idx - o2
-            pv = p2[j]
-            mv_old = m2[j]
-            vv_old = v2[j]
             if valid[j // d2] != 0:
                 gv = g2[j]
-                mv = b1 * mv_old + one_m_b1 * gv
-                vv = b2 * vv_old + one_m_b2 * gv * gv
-                op2[j] = pv - lrs[2] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                om2[j] = mv
-                ov2[j] = vv
-            else:
-                op2[j] = pv
-                om2[j] = mv_old
-                ov2[j] = vv_old
+                mv = b1 * m2[j] + one_m_b1 * gv
+                vv = b2 * v2[j] + one_m_b2 * gv * gv
+                p2[j] = p2[j] - lrs[2] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+                m2[j] = mv
+                v2[j] = vv
         elif idx < o4:
             j = idx - o3
-            pv = p3[j]
-            mv_old = m3[j]
-            vv_old = v3[j]
             if valid[j // d3] != 0:
                 gv = g3[j]
-                mv = b1 * mv_old + one_m_b1 * gv
-                vv = b2 * vv_old + one_m_b2 * gv * gv
-                op3[j] = pv - lrs[3] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                om3[j] = mv
-                ov3[j] = vv
-            else:
-                op3[j] = pv
-                om3[j] = mv_old
-                ov3[j] = vv_old
+                mv = b1 * m3[j] + one_m_b1 * gv
+                vv = b2 * v3[j] + one_m_b2 * gv * gv
+                p3[j] = p3[j] - lrs[3] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+                m3[j] = mv
+                v3[j] = vv
         elif idx < o5:
             j = idx - o4
-            pv = p4[j]
-            mv_old = m4[j]
-            vv_old = v4[j]
             if valid[j // d4] != 0:
                 gv = g4[j]
-                mv = b1 * mv_old + one_m_b1 * gv
-                vv = b2 * vv_old + one_m_b2 * gv * gv
-                op4[j] = pv - lrs[4] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                om4[j] = mv
-                ov4[j] = vv
-            else:
-                op4[j] = pv
-                om4[j] = mv_old
-                ov4[j] = vv_old
+                mv = b1 * m4[j] + one_m_b1 * gv
+                vv = b2 * v4[j] + one_m_b2 * gv * gv
+                p4[j] = p4[j] - lrs[4] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+                m4[j] = mv
+                v4[j] = vv
         else:
             j = idx - o5
-            pv = p5[j]
-            mv_old = m5[j]
-            vv_old = v5[j]
             if valid[j // d5] != 0:
                 gv = g5[j]
-                mv = b1 * mv_old + one_m_b1 * gv
-                vv = b2 * vv_old + one_m_b2 * gv * gv
-                op5[j] = pv - lrs[5] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                om5[j] = mv
-                ov5[j] = vv
-            else:
-                op5[j] = pv
-                om5[j] = mv_old
-                ov5[j] = vv_old
+                mv = b1 * m5[j] + one_m_b1 * gv
+                vv = b2 * v5[j] + one_m_b2 * gv * gv
+                p5[j] = p5[j] - lrs[5] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+                m5[j] = mv
+                v5[j] = vv
 
 
 @cute.jit
@@ -329,24 +269,6 @@ def launch_selective_adam_fused6(
     v5: cute.Tensor,
     valid: cute.Tensor,
     lrs: cute.Tensor,
-    op0: cute.Tensor,
-    om0: cute.Tensor,
-    ov0: cute.Tensor,
-    op1: cute.Tensor,
-    om1: cute.Tensor,
-    ov1: cute.Tensor,
-    op2: cute.Tensor,
-    om2: cute.Tensor,
-    ov2: cute.Tensor,
-    op3: cute.Tensor,
-    om3: cute.Tensor,
-    ov3: cute.Tensor,
-    op4: cute.Tensor,
-    om4: cute.Tensor,
-    ov4: cute.Tensor,
-    op5: cute.Tensor,
-    om5: cute.Tensor,
-    ov5: cute.Tensor,
     *,
     e0: int,
     e1: int,
@@ -399,24 +321,6 @@ def launch_selective_adam_fused6(
             cute.make_tensor(v5.iterator, l5),
             valid,
             lrs,
-            cute.make_tensor(op0.iterator, l0),
-            cute.make_tensor(om0.iterator, l0),
-            cute.make_tensor(ov0.iterator, l0),
-            cute.make_tensor(op1.iterator, l1),
-            cute.make_tensor(om1.iterator, l1),
-            cute.make_tensor(ov1.iterator, l1),
-            cute.make_tensor(op2.iterator, l2),
-            cute.make_tensor(om2.iterator, l2),
-            cute.make_tensor(ov2.iterator, l2),
-            cute.make_tensor(op3.iterator, l3),
-            cute.make_tensor(om3.iterator, l3),
-            cute.make_tensor(ov3.iterator, l3),
-            cute.make_tensor(op4.iterator, l4),
-            cute.make_tensor(om4.iterator, l4),
-            cute.make_tensor(ov4.iterator, l4),
-            cute.make_tensor(op5.iterator, l5),
-            cute.make_tensor(om5.iterator, l5),
-            cute.make_tensor(ov5.iterator, l5),
             e0,
             e1,
             e2,
@@ -451,12 +355,16 @@ def _get_selective_adam_fused6_call(
         for sh, e in zip(shapes, es)
         for _ in range(3)
     )
-    # Out-of-place outputs avoid XLA CopyInsertion inserting 24+ full-tensor
-    # memcpy128 kernels around aliased FFI custom-calls on donated inputs.
+    aliases = {}
+    for k in range(6):
+        aliases[4 * k] = 3 * k
+        aliases[4 * k + 2] = 3 * k + 1
+        aliases[4 * k + 3] = 3 * k + 2
     return cutlass_call(
         launch_selective_adam_fused6,
         compile_key=launch_selective_adam_fused6,
         output_shape_dtype=out_specs,
+        input_output_aliases=aliases,
         use_static_tensors=True,
         e0=es[0],
         e1=es[1],
@@ -491,7 +399,7 @@ def selective_adam_fused6_cute(
     tuple[Array, ...],
     tuple[Array, ...],
 ]:
-    """Fused single-launch CuTe SelectiveAdam for all 6 splat parameter tensors."""
+    """Fused single-launch in-place CuTe SelectiveAdam for all 6 splat parameter tensors."""
     n_rows = max(int(params[0].shape[0]), 1)
     shapes = tuple(tuple(int(x) for x in p.shape) for p in params)
     es = tuple(int(p.size) for p in params)
@@ -500,8 +408,14 @@ def selective_adam_fused6_cute(
     flat_args = []
     for p, g, m, v in zip(params, grads, exp_avgs, exp_avg_sqs):
         if p.size == 0:
-            z = jnp.zeros((1,), dtype=jnp.float32)
-            flat_args.extend((z, z, z, z))
+            flat_args.extend(
+                (
+                    jnp.zeros((1,), dtype=jnp.float32),
+                    jnp.zeros((1,), dtype=jnp.float32),
+                    jnp.zeros((1,), dtype=jnp.float32),
+                    jnp.zeros((1,), dtype=jnp.float32),
+                )
+            )
         else:
             flat_args.extend(
                 (

@@ -17,7 +17,7 @@ import numpy as np
 from flax import nnx
 from jax import Array
 
-from .._ops import _use_cute
+from .._ops import _use_cute, _use_pallas
 from ..data import Frame
 from ..exporter import export_splats
 from ..init_utils import knn_scale_init
@@ -151,6 +151,9 @@ class Trainer:
         self.stage = Stage()
         self.stage.add_scene(self.scene, self._render_splats)
         self._jit_step_cache: dict[tuple[Any, ...], Any] = {}
+        self._lr_cache: dict[str, tuple[float, Array]] = {}
+        self._n_scalar_cache: tuple[int, Array] | None = None
+        self._owned_param_ids: set[int] = set()
 
     def _get_jit_step(
         self,
@@ -166,10 +169,15 @@ class Trainer:
         is_bucketed: bool,
         opt_hparams: tuple[tuple[str, float, float, float], ...],
     ):
-        use_fused6 = (
-            _use_cute(jnp.float32)
-            and len(opt_hparams) == 6
-            and len({(b1, b2, eps) for _, b1, b2, eps in opt_hparams}) == 1
+        use_cute_f32 = _use_cute(jnp.float32)
+        use_pallas_f32 = _use_pallas(jnp.float32)
+        can_fuse6 = (
+            len(opt_hparams) == 6 and len({(b1, b2, eps) for _, b1, b2, eps in opt_hparams}) == 1
+        )
+        fused6_backend: Literal["none", "cute", "pallas"] = (
+            "cute"
+            if (can_fuse6 and use_cute_f32)
+            else ("pallas" if (can_fuse6 and use_pallas_f32) else "none")
         )
         key = (
             cap,
@@ -181,7 +189,9 @@ class Trainer:
             need_radii_stat,
             use_g2d_grad,
             is_bucketed,
-            use_fused6,
+            use_cute_f32,
+            use_pallas_f32,
+            fused6_backend,
             opt_hparams,
         )
         fn = self._jit_step_cache.get(key)
@@ -201,7 +211,7 @@ class Trainer:
                 need_radii_stat=need_radii_stat,
                 use_g2d_grad=use_g2d_grad,
                 is_bucketed=is_bucketed,
-                use_fused6=use_fused6,
+                fused6_backend=fused6_backend,
                 opt_hparams=opt_hparams,
             )
             self._jit_step_cache[key] = fn
@@ -317,7 +327,14 @@ class Trainer:
                 st = opt._ensure_state(p, raw_params[name])
                 exp_avgs[name] = st["exp_avg"]
                 exp_avg_sqs[name] = st["exp_avg_sq"]
-                lrs[name] = jnp.asarray(group["lr"], dtype=jnp.float32)
+                lr_val = float(group["lr"])
+                cached_lr = self._lr_cache.get(name)
+                if cached_lr is None or cached_lr[0] != lr_val:
+                    lr_arr = jnp.asarray(lr_val, dtype=jnp.float32)
+                    self._lr_cache[name] = (lr_val, lr_arr)
+                else:
+                    lr_arr = cached_lr[1]
+                lrs[name] = lr_arr
                 b1, b2 = group["betas"]
                 opt_hparams_list.append((name, float(b1), float(b2), float(group["eps"])))
 
@@ -379,7 +396,13 @@ class Trainer:
                     if need_radii_stat:
                         radii_in = jnp.pad(radii_in, ((0, pad),), constant_values=0.0)
             else:
-                params_in, m_in, v_in = raw_params, exp_avgs, exp_avg_sqs
+                # Copy any un-owned external param array once so donate_argnums never
+                # frees a caller-retained input buffer (e.g. pts passed to init).
+                owned = self._owned_param_ids
+                params_in = {
+                    k: (arr if id(arr) in owned else arr.copy()) for k, arr in raw_params.items()
+                }
+                m_in, v_in = exp_avgs, exp_avg_sqs
 
             compiled_step = self._get_jit_step(
                 cap=cap,
@@ -393,6 +416,9 @@ class Trainer:
                 is_bucketed=is_bucketed,
                 opt_hparams=tuple(opt_hparams_list),
             )
+            if self._n_scalar_cache is None or self._n_scalar_cache[0] != n:
+                self._n_scalar_cache = (n, jnp.asarray(n, dtype=jnp.int32))
+            n_arr = self._n_scalar_cache[1]
             (
                 loss,
                 new_params,
@@ -412,7 +438,7 @@ class Trainer:
                 grad2d_in,
                 count_in,
                 radii_in,
-                jnp.asarray(n, dtype=jnp.int32),
+                n_arr,
             )
 
             for name, opt in self.optimizers.items():
@@ -429,6 +455,7 @@ class Trainer:
                     st["exp_avg"] = new_exp_avgs[name]
                     st["exp_avg_sq"] = new_exp_avg_sqs[name]
                     opt._set_value(p, new_params[name])
+            self._owned_param_ids = {id(v) for v in new_params.values()} if pad == 0 else set()
 
             if is_default:
                 if update_default_stats:
