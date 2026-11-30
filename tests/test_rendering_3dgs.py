@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from jaxgs import (
+from splatax import (
     RendererConfig,
     RendererConfig_MixedBatch,
     RendererConfig_ParallelBatch,
@@ -26,7 +26,7 @@ from jaxgs import (
     spherical_harmonics_l1_plus,
     world_to_cam,
 )
-from jaxgs.training import BucketedSplats, pad_splats_to_bucket, unpad_grads_from_bucket
+from splatax.training import BucketedSplats, pad_splats_to_bucket, unpad_grads_from_bucket
 
 
 def _make_scene(N: int = 48, C: int = 2, sh_degree: int = 3, seed: int = 0):
@@ -98,7 +98,7 @@ def test_cute_vs_jax_3dgs_parity(packed, absgrad, monkeypatch):
     bg = jnp.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], dtype=jnp.float32)
 
     def run_backend(backend_name: str):
-        monkeypatch.setenv("JAXGS_BACKEND", backend_name)
+        monkeypatch.setenv("SPLATAX_BACKEND", backend_name)
         carrier = jnp.zeros((2, 40, 2), dtype=jnp.float32) if not packed else None
 
         def loss_fn(m, q, s, o, c, car):

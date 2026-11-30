@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright 2024 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
-# SPDX-FileCopyrightText: Copyright (c) 2026 jax-gs contributors.
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
 """Standalone Flax NNX implementation of 3D and CP-decomposed 4D Bilateral Grids.

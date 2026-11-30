@@ -1,15 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-FileCopyrightText: Copyright (c) 2026 jax-gs contributors.
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
 """Render a Gaussian scene from multiple viewpoints using Stage + GaussianInferenceRenderer.
 
 Demonstrates:
 1. Loading a PLY file, ``.npz`` checkpoint, or built-in synthetic test scene into
-   :class:`jaxgs.scene.GaussianScene` + :class:`jaxgs.stage.Stage`.
-2. Packing into :class:`jaxgs.experimental.GaussianInferenceScene` with SH3
+   :class:`splatax.scene.GaussianScene` + :class:`splatax.stage.Stage`.
+2. Packing into :class:`splatax.experimental.GaussianInferenceScene` with SH3
    compression modes (``"none"``, ``"32b"``, ``"16b"``) and rendering with
-   :class:`jaxgs.experimental.GaussianInferenceRenderer`.
+   :class:`splatax.experimental.GaussianInferenceRenderer`.
 
 Usage:
     uv run python examples/sample_inference.py --output_dir results/inference_demo
@@ -29,10 +29,10 @@ import numpy as np
 from flax import nnx
 from PIL import Image
 
-import jaxgs.experimental as experimental
-from jaxgs import load_ply_to_splats, rasterization
-from jaxgs.scene import GaussianScene
-from jaxgs.stage import Stage
+import splatax.experimental as experimental
+from splatax import load_ply_to_splats, rasterization
+from splatax.scene import GaussianScene
+from splatax.stage import Stage
 
 
 def _make_synthetic_scene(num_gaussians: int = 2000, sh_degree: int = 3, seed: int = 42):

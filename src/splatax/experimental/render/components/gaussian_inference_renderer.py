@@ -1,0 +1,250 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Stateful Gaussian Inference renderer component."""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+import jax
+import jax.numpy as jnp
+from jax import Array
+
+from splatax.scene import GaussianInferenceScene, SHCompressionMode
+
+from .._sh_codec import compress_sh3
+from .._validation import RENDERER_UNSUPPORTED_KWARGS, normalize_single_camera_matrix
+from ..functional.gaussian_inference import _render_inference_rgbt_f16
+from ..types import RenderReturn
+
+_RENDERER_UNSUPPORTED_KWARGS = RENDERER_UNSUPPORTED_KWARGS
+
+
+class GaussianInferenceRenderer:
+    """Stateful Inference renderer returning ``[1, H, W, 4]`` float16 RGBT frames.
+
+    Channel 3 is transmittance ``T = 1 - alpha``, matching ``gsplat``'s native
+    ``GaussianInferenceRenderer``.
+    """
+
+    def __init__(self, scene: Any, *, tile_size: int = 8) -> None:
+        if not isinstance(scene, GaussianInferenceScene):
+            raise TypeError(
+                f"GaussianInferenceRenderer requires a GaussianInferenceScene; "
+                f"got {type(scene).__name__}"
+            )
+        if scene.is_empty():
+            raise ValueError(
+                "GaussianInferenceScene has been released and contains no packed "
+                "tensors. Did you forget to rebuild the snapshot?"
+            )
+        if tile_size not in (8, 16):
+            raise ValueError(f"tile_size must be 8 or 16; got {tile_size}")
+
+        self._scene: Optional[GaussianInferenceScene] = scene
+        self._num_gaussians: int = int(scene.num_gaussians)
+        self._tile_size: int = int(tile_size)
+        self._released: bool = False
+        self._jit_cache: dict[tuple[Any, ...], Any] = {}
+        self._sh_compressed: Optional[tuple[Array, Array]] = None
+        if scene.sh_degree == 3 and scene.sh_compression_mode is not SHCompressionMode.NONE:
+            opacities = scene.qso_packed[:, 7].astype(jnp.float32)
+            self._sh_compressed = compress_sh3(
+                scene.colors_packed.reshape((-1, 16, 3)),
+                opacities,
+                scene.sh_compression_mode,
+            )
+
+    def _get_compiled(
+        self,
+        width: int,
+        height: int,
+        tile_size: int,
+        eff_sh_degree: int,
+        has_bg: bool,
+        near_plane: float,
+        far_plane: float,
+        radius_clip: float,
+        eps2d: float,
+    ):
+        key = (
+            width,
+            height,
+            tile_size,
+            eff_sh_degree,
+            has_bg,
+            near_plane,
+            far_plane,
+            radius_clip,
+            eps2d,
+        )
+        fn = self._jit_cache.get(key)
+        if fn is None:
+            scene = self._scene
+            assert scene is not None
+            scene_sh = int(scene.sh_degree)
+            comp_mode = scene.sh_compression_mode
+
+            @jax.jit
+            def _impl(
+                means_planar: Array,
+                qso_packed: Array,
+                colors_packed: Array,
+                viewmat: Array,
+                K: Array,
+                bg: Optional[Array],
+                sh_compressed: Optional[tuple[Array, Array]],
+            ) -> Array:
+                return _render_inference_rgbt_f16(
+                    means_planar,
+                    qso_packed,
+                    colors_packed,
+                    viewmat,
+                    K,
+                    width,
+                    height,
+                    scene_sh,
+                    eff_sh_degree,
+                    tile_size,
+                    near_plane,
+                    far_plane,
+                    radius_clip,
+                    eps2d,
+                    comp_mode,
+                    bg,
+                    sh_compressed=sh_compressed,
+                )
+
+            fn = _impl
+            self._jit_cache[key] = fn
+        return fn
+
+    def render(
+        self,
+        *,
+        viewmat: Optional[Array] = None,
+        viewmats: Optional[Array] = None,
+        K: Optional[Array] = None,
+        Ks: Optional[Array] = None,
+        width: int,
+        height: int,
+        tile_size: Optional[int] = None,
+        near_plane: float = 0.01,
+        far_plane: float = 1e10,
+        radius_clip: float = 0.0,
+        eps2d: float = 0.3,
+        background: Optional[Array] = None,
+        sh_degree: Optional[int] = None,
+        out: Optional[RenderReturn] = None,
+        **kwargs: Any,
+    ) -> RenderReturn:
+        if self._released or self._scene is None:
+            raise RuntimeError("GaussianInferenceRenderer has been released; cannot render")
+        if self._scene.num_gaussians != self._num_gaussians:
+            raise RuntimeError(
+                f"Scene was mutated after renderer creation "
+                f"(scene has {self._scene.num_gaussians} Gaussians, "
+                f"renderer was built for {self._num_gaussians}). "
+                "Create a new GaussianInferenceRenderer after modifying the scene."
+            )
+
+        for key in kwargs:
+            if key in _RENDERER_UNSUPPORTED_KWARGS:
+                raise TypeError(f"GaussianInferenceRenderer.render() does not support {key}")
+            raise TypeError(
+                f"GaussianInferenceRenderer.render() got unexpected keyword argument '{key}'"
+            )
+
+        viewmat_t = self._normalize_viewmat(viewmat, viewmats)
+        K_t = self._normalize_K(K, Ks)
+
+        effective_tile_size = tile_size if tile_size is not None else self._tile_size
+        if effective_tile_size not in (8, 16):
+            raise ValueError(f"tile_size must be 8 or 16; got {effective_tile_size}")
+
+        effective_sh_degree = (
+            int(sh_degree) if sh_degree is not None else int(self._scene.sh_degree)
+        )
+
+        if out is not None:
+            self._validate_half4_out_buffer(out, height, width)
+
+        bg_arr = jnp.asarray(background, dtype=jnp.float32) if background is not None else None
+        fn = self._get_compiled(
+            int(width),
+            int(height),
+            int(effective_tile_size),
+            effective_sh_degree,
+            bg_arr is not None,
+            float(near_plane),
+            float(far_plane),
+            float(radius_clip),
+            float(eps2d),
+        )
+        rgbt = fn(
+            self._scene.means_planar,
+            self._scene.qso_packed,
+            self._scene.colors_packed,
+            viewmat_t,
+            K_t,
+            bg_arr,
+            self._sh_compressed,
+        )
+
+        metadata = {"format": "RGBT", "channels": "RGBT"}
+        if out is None:
+            return RenderReturn(frame=rgbt, metadata=metadata)
+        out.frame = rgbt
+        out.metadata.clear()
+        out.metadata.update(metadata)
+        return out
+
+    def release(self) -> None:
+        self._released = True
+        self._scene = None
+        self._num_gaussians = 0
+        self._sh_compressed = None
+        self._jit_cache.clear()
+
+    @property
+    def is_released(self) -> bool:
+        return self._released
+
+    @property
+    def num_gaussians(self) -> int:
+        return 0 if self._released else self._num_gaussians
+
+    def __del__(self) -> None:
+        try:
+            self.release()
+        except Exception:
+            pass
+
+    def __enter__(self) -> GaussianInferenceRenderer:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.release()
+
+    @staticmethod
+    def _normalize_viewmat(viewmat: Optional[Array], viewmats: Optional[Array]) -> Array:
+        return normalize_single_camera_matrix(
+            viewmat, viewmats, single_name="viewmat", batched_name="viewmats"
+        )
+
+    @staticmethod
+    def _normalize_K(K: Optional[Array], Ks: Optional[Array]) -> Array:
+        return normalize_single_camera_matrix(K, Ks, single_name="K", batched_name="Ks")
+
+    @staticmethod
+    def _validate_half4_out_buffer(out: RenderReturn, height: int, width: int) -> None:
+        frame = out.frame
+        if frame.shape != (1, height, width, 4) or frame.dtype != jnp.float16:
+            raise RuntimeError(
+                f"out.frame expected shape [1, {height}, {width}, 4], dtype float16; "
+                f"got shape {list(frame.shape)}, dtype {frame.dtype}"
+            )
+
+
+__all__ = ["GaussianInferenceRenderer"]

@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from jaxgs import (
+from splatax import (
     accumulate_2dgs,
     fully_fused_projection_2dgs,
     isect_offset_encode,

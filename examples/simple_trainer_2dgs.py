@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright 2024 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
-# SPDX-FileCopyrightText: Copyright (c) 2026 jax-gs contributors.
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
 """2D Gaussian Splatting (2DGS) trainer in JAX + Flax NNX (port of simple_trainer_2dgs.py).
@@ -25,10 +25,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jaxgs import DefaultStrategy, SelectiveAdam, export_splats, rasterization_2dgs
-from jaxgs.io_manager.colmap import load_colmap_images, load_colmap_points
-from jaxgs.losses import fused_l1_ssim_loss, ssim_loss
-from jaxgs.training.trainer import create_splats_from_points
+from splatax import DefaultStrategy, SelectiveAdam, export_splats, rasterization_2dgs
+from splatax.io_manager.colmap import load_colmap_images, load_colmap_points
+from splatax.losses import fused_l1_ssim_loss, ssim_loss
+from splatax.training.trainer import create_splats_from_points
 
 
 @dataclass

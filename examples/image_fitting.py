@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright 2024 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
-# SPDX-FileCopyrightText: Copyright (c) 2026 jax-gs contributors.
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fit random 3D or 2D Gaussians to a single 2D image using jaxgs + Optax.
+"""Fit random 3D or 2D Gaussians to a single 2D image using splatax + Optax.
 
 Usage:
     uv run python examples/image_fitting.py --iterations 200 --num_points 5000
@@ -23,8 +23,8 @@ import numpy as np
 import optax
 from PIL import Image
 
-from jaxgs import rasterization, rasterization_2dgs
-from jaxgs.losses import mse_loss
+from splatax import rasterization, rasterization_2dgs
+from splatax.losses import mse_loss
 
 
 class SimpleTrainer:
@@ -191,7 +191,7 @@ def make_default_target(height: int = 256, width: int = 256) -> jax.Array:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fit Gaussians to a 2D image with jaxgs.")
+    parser = argparse.ArgumentParser(description="Fit Gaussians to a 2D image with splatax.")
     parser.add_argument("--height", type=int, default=256)
     parser.add_argument("--width", type=int, default=256)
     parser.add_argument("--num_points", type=int, default=10000)

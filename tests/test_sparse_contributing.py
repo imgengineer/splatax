@@ -5,7 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from jaxgs import (
+from splatax import (
     build_sparse_tile_layout,
     fully_fused_projection,
     fully_fused_projection_2dgs,

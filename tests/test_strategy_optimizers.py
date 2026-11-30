@@ -7,10 +7,10 @@ import jax.numpy as jnp
 import pytest
 from flax import nnx
 
-from jaxgs import DefaultStrategy, MCMCStrategy, SelectiveAdam, adam, compute_relocation
-from jaxgs.optimizers import selective_adam
-from jaxgs.scene import GaussianScene
-from jaxgs.training import TwoStageScheduler
+from splatax import DefaultStrategy, MCMCStrategy, SelectiveAdam, adam, compute_relocation
+from splatax.optimizers import selective_adam
+from splatax.scene import GaussianScene
+from splatax.training import TwoStageScheduler
 
 
 def test_compute_relocation_values():
@@ -42,10 +42,10 @@ def test_selective_adam_cute_vs_jax_and_optax(monkeypatch):
     m0 = jnp.zeros_like(p0)
     v0 = jnp.zeros_like(p0)
 
-    monkeypatch.setenv("JAXGS_BACKEND", "jax")
+    monkeypatch.setenv("SPLATAX_BACKEND", "jax")
     p_jax, m_jax, v_jax = adam(p0, g, m0, v0, vis, lr=1e-2, b1=0.9, b2=0.999, eps=1e-8)
 
-    monkeypatch.setenv("JAXGS_BACKEND", "cute")
+    monkeypatch.setenv("SPLATAX_BACKEND", "cute")
     p_cute, m_cute, v_cute = adam(p0, g, m0, v0, vis, lr=1e-2, b1=0.9, b2=0.999, eps=1e-8)
 
     assert jnp.allclose(p_cute, p_jax, atol=1e-5)

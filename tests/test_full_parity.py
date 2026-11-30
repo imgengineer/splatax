@@ -15,13 +15,13 @@ import numpy as np
 import pytest
 from flax import nnx
 
-import jaxgs
-import jaxgs.cuda as jaxgs_cuda
-import jaxgs.cuda._wrapper as jaxgs_cuda_wrapper
-import jaxgs.experimental as experimental
-import jaxgs.experimental.render.functional as exp_func
-import jaxgs.sensors.models.cameras as cam_models
-from jaxgs import (
+import splatax
+import splatax.cuda as splatax_cuda
+import splatax.cuda._wrapper as splatax_cuda_wrapper
+import splatax.experimental as experimental
+import splatax.experimental.render.functional as exp_func
+import splatax.sensors.models.cameras as cam_models
+from splatax import (
     RowOffsetStructuredSpinningLidarModelParameters,
     RowOffsetStructuredSpinningLidarModelParametersExt,
     SpinningDirection,
@@ -44,8 +44,8 @@ from jaxgs import (
     rasterize_top_contributing_gaussian_ids,
     rasterize_top_contributing_gaussian_ids_sparse,
 )
-from jaxgs.experimental.render._sh_codec import compress_sh3, decompress_sh3
-from jaxgs.scene import GaussianInferenceScene, GaussianScene, SHCompressionMode
+from splatax.experimental.render._sh_codec import compress_sh3, decompress_sh3
+from splatax.scene import GaussianInferenceScene, GaussianScene, SHCompressionMode
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -90,7 +90,7 @@ def test_subpackage_and_cuda_shim_api_parity():
         "rasterize_gaussian_inference_scene",
         "render_scene",
     ):
-        assert hasattr(experimental, name), f"Missing jaxgs.experimental.{name}"
+        assert hasattr(experimental, name), f"Missing splatax.experimental.{name}"
     assert hasattr(exp_func, "RenderReturn")
 
     for name in (
@@ -100,12 +100,12 @@ def test_subpackage_and_cuda_shim_api_parity():
         "WorldPointsToPixelsReturn",
         "WorldRaysReturn",
     ):
-        assert hasattr(cam_models, name), f"Missing jaxgs.sensors.models.cameras.{name}"
+        assert hasattr(cam_models, name), f"Missing splatax.sensors.models.cameras.{name}"
 
-    assert hasattr(jaxgs_cuda, "_wrapper")
-    assert jaxgs_cuda_wrapper.fully_fused_projection is jaxgs.fully_fused_projection
-    assert jaxgs_cuda_wrapper.rasterize_to_pixels is jaxgs.rasterize_to_pixels
-    assert jaxgs_cuda_wrapper.spherical_harmonics is jaxgs.spherical_harmonics
+    assert hasattr(splatax_cuda, "_wrapper")
+    assert splatax_cuda_wrapper.fully_fused_projection is splatax.fully_fused_projection
+    assert splatax_cuda_wrapper.rasterize_to_pixels is splatax.rasterize_to_pixels
+    assert splatax_cuda_wrapper.spherical_harmonics is splatax.spherical_harmonics
 
     # depth_ratio on rasterization_2dgs_inria_wrapper & return_normals on rasterize_to_pixels_eval3d
     means, quats, scales, opas, colors, vm, K = _sample_scene(24, 32, 32)
@@ -122,7 +122,7 @@ def test_subpackage_and_cuda_shim_api_parity():
     assert med0.shape == med1.shape == (1, 32, 32, 1)
     del nor1, snor1, dist0, dist1
 
-    radii, m2d, depths, conics, _ = jaxgs.fully_fused_projection(
+    radii, m2d, depths, conics, _ = splatax.fully_fused_projection(
         means, None, quats, scales, vm, K, 32, 32
     )
     t_w, t_h = 2, 2
@@ -230,7 +230,7 @@ def test_distributed_multidevice_forward_and_backward():
     script = """
 import jax
 import jax.numpy as jnp
-from jaxgs import rasterization
+from splatax import rasterization
 
 assert len(jax.devices()) == 2
 key = jax.random.PRNGKey(0)
@@ -342,7 +342,7 @@ def test_full_jit_all_pipelines():
 
     @jax.jit
     def jit_sparse_and_queries(m, q, s, o, c):
-        radii, m2d, depths, conics, _ = jaxgs.fully_fused_projection(m, None, q, s, vm, K, 48, 48)
+        radii, m2d, depths, conics, _ = splatax.fully_fused_projection(m, None, q, s, vm, K, 48, 48)
         n_t, isect_ids, fids = isect_tiles(m2d, radii, depths, 16, 3, 3)
         offsets = isect_offset_encode(isect_ids, 1, 3, 3)
         del n_t
@@ -471,8 +471,8 @@ def test_full_jit_all_pipelines():
 def test_cute_2dgs_parity_fwd_bwd():
     if not _has_cute_gpu():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
-    from jaxgs._impl.rasterize_2dgs import _fully_fused_projection_2dgs, _rasterize_to_pixels_2dgs
-    from jaxgs.kernels.rasterize_2dgs import rasterize_2dgs_cute
+    from splatax._impl.rasterize_2dgs import _fully_fused_projection_2dgs, _rasterize_to_pixels_2dgs
+    from splatax.kernels.rasterize_2dgs import rasterize_2dgs_cute
 
     means, quats, scales, opas, colors, vm, K = _sample_scene(48, 64, 64, seed=11)
     radii, m2d, depths, rt, normals = _fully_fused_projection_2dgs(
@@ -563,11 +563,11 @@ def test_cute_2dgs_parity_fwd_bwd():
 def test_cute_eval3d_parity_fwd_bwd():
     if not _has_cute_gpu():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
-    from jaxgs._impl.rasterize_eval3d import _eval3d_rays, _rasterize_to_pixels_eval3d_extra
-    from jaxgs.kernels.rasterize_eval3d import rasterize_eval3d_cute
+    from splatax._impl.rasterize_eval3d import _eval3d_rays, _rasterize_to_pixels_eval3d_extra
+    from splatax.kernels.rasterize_eval3d import rasterize_eval3d_cute
 
     means, quats, scales, opas, colors, vm, K = _sample_scene(48, 64, 64, seed=19)
-    radii, m2d, depths, _, _ = jaxgs.fully_fused_projection_with_ut(
+    radii, m2d, depths, _, _ = splatax.fully_fused_projection_with_ut(
         means, quats, scales, opas, vm, K, 64, 64
     )
     _, isect_ids, fids = isect_tiles(m2d, radii, depths, 16, 4, 4)
@@ -586,7 +586,7 @@ def test_cute_eval3d_parity_fwd_bwd():
         None,
         None,
         None,
-        jaxgs.RollingShutterType.GLOBAL,
+        splatax.RollingShutterType.GLOBAL,
         None,
     )
 
@@ -690,11 +690,11 @@ def test_cute_eval3d_parity_fwd_bwd():
 def test_cute_projection_and_sh_parity_fwd_bwd():
     if not _has_cute_gpu():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
-    from jaxgs._impl.projection import _fully_fused_projection
-    from jaxgs._impl.sh import _spherical_harmonics
-    from jaxgs._math import _quat_scale_to_covar_preci
-    from jaxgs.kernels.projection import fully_fused_projection_cute
-    from jaxgs.kernels.sh import spherical_harmonics_cute
+    from splatax._impl.projection import _fully_fused_projection
+    from splatax._impl.sh import _spherical_harmonics
+    from splatax._math import _quat_scale_to_covar_preci
+    from splatax.kernels.projection import fully_fused_projection_cute
+    from splatax.kernels.sh import spherical_harmonics_cute
 
     key = jax.random.PRNGKey(33)
     B, C, N, W, H = 2, 3, 40, 96, 64
@@ -878,7 +878,7 @@ def test_examples_smoke(tmp_path: Path):
     assert m_inf["sh_bytes_per_gaussian"] <= 32.1
 
     spl = _synthetic_splats(num_points=64)
-    cam = jaxgs.data.ColmapCamera(
+    cam = splatax.data.ColmapCamera(
         world_to_camera=np.eye(4, dtype=np.float32)
         + np.array([[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 3.2], [0, 0, 0, 0]], dtype=np.float32),
         fx=48.0,

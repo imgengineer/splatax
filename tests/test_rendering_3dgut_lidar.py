@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from jaxgs import (
+from splatax import (
     BivariateWindshieldModelParameters,
     FThetaCameraDistortionParameters,
     FThetaPolynomialType,

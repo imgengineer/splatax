@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from jaxgs import (
+from splatax import (
     FusedGaussianLosses,
     create_ssim_window,
     depth_l1_loss,
@@ -27,8 +27,8 @@ from jaxgs import (
     torch_ssim_loss,
     total_variation_loss,
 )
-from jaxgs.losses import LinearLambdaScheduler
-from jaxgs.regularizers import (
+from splatax.losses import LinearLambdaScheduler
+from splatax.regularizers import (
     compute_tv_loss_targeted,
     create_invisible_mask,
     dilate_mask,
@@ -94,10 +94,10 @@ def test_fused_l1_ssim_cute_vs_jax(monkeypatch):
     pred = jax.random.uniform(k1, (48, 64, 3), dtype=jnp.float32)
     target = jax.random.uniform(k2, (48, 64, 3), dtype=jnp.float32)
 
-    monkeypatch.setenv("JAXGS_BACKEND", "jax")
+    monkeypatch.setenv("SPLATAX_BACKEND", "jax")
     v_jax, g_jax = jax.value_and_grad(fused_l1_ssim_loss)(pred, target, ssim_lambda=0.2)
 
-    monkeypatch.setenv("JAXGS_BACKEND", "cute")
+    monkeypatch.setenv("SPLATAX_BACKEND", "cute")
     v_cute, g_cute = jax.value_and_grad(fused_l1_ssim_loss)(pred, target, ssim_lambda=0.2)
 
     assert jnp.allclose(v_cute, v_jax, atol=2e-3, rtol=2e-2)

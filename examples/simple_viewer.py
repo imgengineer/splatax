@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright 2024-2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
-# SPDX-FileCopyrightText: Copyright (c) 2026 jax-gs contributors.
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
 """Interactive Viser viewer for 3DGS, 2DGS, 3DGUT, and compressed Inference scenes.
@@ -29,11 +29,11 @@ import numpy as np
 import viser
 from flax import nnx
 
-import jaxgs.experimental as experimental
-from jaxgs import load_ply_to_splats, rasterization, rasterization_2dgs
-from jaxgs.data import ColmapCamera
-from jaxgs.scene import GaussianScene
-from jaxgs.viewer import RESOLUTIONS, initial_view, view_camera
+import splatax.experimental as experimental
+from splatax import load_ply_to_splats, rasterization, rasterization_2dgs
+from splatax.data import ColmapCamera
+from splatax.scene import GaussianScene
+from splatax.viewer import RESOLUTIONS, initial_view, view_camera
 
 ViewerMode = Literal["3dgs", "2dgs", "3dgut", "inference"]
 
@@ -194,7 +194,7 @@ class UnifiedViewerRenderer:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Interactive jaxgs Viser viewer.")
+    parser = argparse.ArgumentParser(description="Interactive splatax Viser viewer.")
     parser.add_argument("--ply", type=Path, default=None)
     parser.add_argument("--ckpt", type=Path, default=None)
     parser.add_argument("--scene", type=Path, default=None, help="Optional COLMAP scene dir")
@@ -245,7 +245,7 @@ def main() -> None:
             dirty.set()
 
     print(
-        f"jaxgs viewer ({args.mode}, {renderer.num_gaussians} Gaussians) "
+        f"splatax viewer ({args.mode}, {renderer.num_gaussians} Gaussians) "
         f"listening on http://{args.host}:{args.port}"
     )
     try:

@@ -1,4 +1,4 @@
-"""Tests for jaxgs.geometry (xyzw quaternions and SE(3) poses/trajectories) and _math."""
+"""Tests for splatax.geometry (xyzw quaternions and SE(3) poses/trajectories) and _math."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jaxgs._math import SafeNormalize, compute_inverse_polynomial, safe_normalize
-from jaxgs.geometry.functional import pose as geom_pose
-from jaxgs.geometry.functional import quaternion as geom_quat
+from splatax._math import SafeNormalize, compute_inverse_polynomial, safe_normalize
+from splatax.geometry.functional import pose as geom_pose
+from splatax.geometry.functional import quaternion as geom_quat
 
 
 def _rand_quat_xyzw(key: jax.Array, shape: tuple[int, ...]) -> jax.Array:

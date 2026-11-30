@@ -1,16 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-FileCopyrightText: Copyright (c) 2026 jax-gs contributors.
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
 """Dynamic 4DGS surgical scene trainer in JAX + Flax NNX.
 
 Port of upstream ``examples/dynamic_surgical_trainer.py`` (G-SHARP recipe) wiring:
-- :func:`jaxgs.init_utils.multi_frame_depth_unprojection` & ``knn_scale_init``
-- :class:`jaxgs.contrib.dynamic.HexPlaneField` + ``DeformNetwork``
-- :class:`jaxgs.contrib.dynamic.DynamicStrategy`
-- :class:`jaxgs.training.TwoStageScheduler` (coarse static -> fine dynamic)
-- :mod:`jaxgs.losses` (``masked_l1``, ``masked_ssim``, ``binocular_disparity_l1``,
-  ``pearson_depth_loss``) and :mod:`jaxgs.regularizers` / ``contrib.dynamic`` TV &
+- :func:`splatax.init_utils.multi_frame_depth_unprojection` & ``knn_scale_init``
+- :class:`splatax.contrib.dynamic.HexPlaneField` + ``DeformNetwork``
+- :class:`splatax.contrib.dynamic.DynamicStrategy`
+- :class:`splatax.training.TwoStageScheduler` (coarse static -> fine dynamic)
+- :mod:`splatax.losses` (``masked_l1``, ``masked_ssim``, ``binocular_disparity_l1``,
+  ``pearson_depth_loss``) and :mod:`splatax.regularizers` / ``contrib.dynamic`` TV &
   temporal smoothness regularizers.
 
 Usage:
@@ -30,8 +30,8 @@ import jax.numpy as jnp
 import optax
 from flax import nnx
 
-from jaxgs import SelectiveAdam, rasterization
-from jaxgs.contrib.dynamic import (
+from splatax import SelectiveAdam, rasterization
+from splatax.contrib.dynamic import (
     DeformNetwork,
     DynamicStrategy,
     HexPlaneField,
@@ -39,15 +39,15 @@ from jaxgs.contrib.dynamic import (
     time_l1,
     time_smoothness,
 )
-from jaxgs.init_utils import knn_scale_init, multi_frame_depth_unprojection
-from jaxgs.losses import (
+from splatax.init_utils import knn_scale_init, multi_frame_depth_unprojection
+from splatax.losses import (
     binocular_disparity_l1,
     masked_l1,
     masked_ssim,
     pearson_depth_loss,
 )
-from jaxgs.regularizers import compute_tv_loss_targeted
-from jaxgs.training import TwoStageScheduler
+from splatax.regularizers import compute_tv_loss_targeted
+from splatax.training import TwoStageScheduler
 
 
 @dataclass

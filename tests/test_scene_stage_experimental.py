@@ -1,4 +1,4 @@
-"""Tests for jaxgs.scene, jaxgs.stage, and jaxgs.experimental.render."""
+"""Tests for splatax.scene, splatax.stage, and splatax.experimental.render."""
 
 from __future__ import annotations
 
@@ -7,15 +7,15 @@ import jax.numpy as jnp
 import pytest
 from flax import nnx
 
-from jaxgs.experimental.render import (
+from splatax.experimental.render import (
     GaussianInferenceRenderer,
     RenderReturn,
     rasterize_gaussian_inference_scene,
     render_scene,
 )
-from jaxgs.rendering import rasterization
-from jaxgs.scene import GaussianInferenceScene, GaussianScene, SHCompressionMode
-from jaxgs.stage import Stage
+from splatax.rendering import rasterization
+from splatax.scene import GaussianInferenceScene, GaussianScene, SHCompressionMode
+from splatax.stage import Stage
 
 
 def _make_raw_splats(N: int = 20, sh_degree: int = 3, seed: int = 80):

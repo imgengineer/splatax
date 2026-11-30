@@ -7,24 +7,24 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
-from jaxgs import (
+from splatax import (
     PngCompression,
     color_correct_affine,
     color_correct_quadratic,
     export_splats,
     load_ply_to_splats,
 )
-from jaxgs.contrib.dynamic import (
+from splatax.contrib.dynamic import (
     DeformationTable,
     DeformNetwork,
     DynamicStrategy,
     HexPlaneField,
     hexplane_regularization,
 )
-from jaxgs.init_utils import knn_scale_init, multi_frame_depth_unprojection
-from jaxgs.optimizers import SelectiveAdam
-from jaxgs.training import TrainConfig, Trainer, create_splats_from_points
-from jaxgs.utils import (
+from splatax.init_utils import knn_scale_init, multi_frame_depth_unprojection
+from splatax.optimizers import SelectiveAdam
+from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax.utils import (
     depth_to_normal,
     depth_to_points,
     get_projection_matrix,
@@ -32,7 +32,7 @@ from jaxgs.utils import (
     log_transform,
     normalized_quat_to_rotmat,
 )
-from jaxgs.viewer import SplatViewRenderer, initial_view, view_camera
+from splatax.viewer import SplatViewRenderer, initial_view, view_camera
 
 
 def test_exporter_and_load_ply_roundtrip(tmp_path):

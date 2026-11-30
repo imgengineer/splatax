@@ -1,34 +1,35 @@
-# jaxgs
+# splatax
 
 **A high-performance JAX, Flax NNX, and NVIDIA CUTLASS CuTe DSL implementation of [gsplat](https://github.com/nerfstudio-project/gsplat) (v1.6.0).**
 
-`jaxgs` provides drop-in API parity with `gsplat` across **3DGS**, **2DGS**, **3DGUT / Eval3D**, **spinning LiDAR**, **distributed multi-GPU rendering**, **compressed inference**, and **dynamic 4DGS** — powered by custom CuTe DSL GPU kernels under `@jax.jit` with exact pure-JAX fallbacks for CPU and portable execution.
+`splatax` provides drop-in API parity with `gsplat` across **3DGS**, **2DGS**, **3DGUT / Eval3D**, **spinning LiDAR**, **distributed multi-GPU rendering**, **compressed inference**, and **dynamic 4DGS** — powered by custom CuTe DSL GPU kernels under `@jax.jit` with exact pure-JAX fallbacks for CPU and portable execution.
 
 ---
 
 ## Highlights
 
-- **Drop-in `gsplat 1.6.0` API** — `rasterization`, `rasterization_2dgs`, `fully_fused_projection*`, `spherical_harmonics`, `isect_tiles`, `DefaultStrategy`, `MCMCStrategy`, `SelectiveAdam`, `Stage`, `GaussianScene`, `GaussianInferenceRenderer`, and a `jaxgs.cuda` compatibility shim.
+- **Drop-in `gsplat 1.6.0` API** — `rasterization`, `rasterization_2dgs`, `fully_fused_projection*`, `spherical_harmonics`, `isect_tiles`, `DefaultStrategy`, `MCMCStrategy`, `SelectiveAdam`, `Stage`, `GaussianScene`, `GaussianInferenceRenderer`, and a `splatax.cuda` compatibility shim.
 - **Custom CuTe DSL GPU Kernel Suite** — Hand-tuned forward & analytical backward kernels for 3DGS/2DGS/UT projection, tiled rasterization, Eval3D inline-ray rendering, split-SH evaluation, AccuTile intersection + radix sorting, fused L1+SSIM loss, 6-tensor fused `SelectiveAdam`, and zero-unpack FP16/32B/16B inference.
 - **Strict Numerical Parity** — `6.3e-8` RGB MAE and `1.1e-9` alpha MAE vs. upstream `gsplat 1.6.0` (300k Gaussians @ 720p), with all parameter gradients matching within `~1e-5` relative error.
-- **Full `@jax.jit` & Pure-JAX Portability** — Switch backends transparently via `JAXGS_BACKEND=auto|cute|jax`; every primitive runs on both CUDA GPUs and CPUs.
+- **Full `@jax.jit` & Pure-JAX Portability** — Switch backends transparently via `SPLATAX_BACKEND=auto|cute|jax`; every primitive runs on both CUDA GPUs and CPUs.
 
 ---
 
 ## Performance (RTX 5090)
 
-Measured on identical scenes (`SH degree=3`, `tile_size=16`, steady-state wall time) comparing upstream **`gsplat 1.6.0`** (PyTorch 2.15 + CUDA 13.2) against **`jaxgs`** (`@jax.jit` + CuTe DSL):
+Measured on identical scenes (`SH degree=3`, `tile_size=16`, steady-state wall time) comparing upstream **`gsplat 1.6.0`** (PyTorch 2.15 + CUDA 13.2) against **`splatax`** (`@jax.jit` + CuTe DSL):
 
 ### Rendering & Training
 
-| Benchmark | `gsplat 1.6.0` (unpacked) | `gsplat 1.6.0` (packed) | `jaxgs` (`@jax.jit`) | Speedup vs. `gsplat` |
+| Benchmark | `gsplat 1.6.0` (unpacked) | `gsplat 1.6.0` (packed) | `splatax` (`@jax.jit`) | Speedup vs. `gsplat` |
 | :--- | ---: | ---: | ---: | ---: |
-| `100k` 800×600 · 3DGS fwd / fwd+bwd | 2.63 / 3.30 ms | 4.94 / 5.73 ms | **0.27 / 0.97 ms** | **9.7× / 3.4×** |
-| `100k` 800×600 · 2DGS fwd / fwd+bwd | 5.04 / 5.96 ms | — | **0.38 / 1.30 ms** | **13.2× / 4.6×** |
-| `100k` 800×600 · 3DGUT+Eval3D fwd / fwd+bwd | 2.74 / 5.93 ms | — | **0.68 / 1.80 ms** | **4.1× / 3.3×** |
-| `300k` 1280×720 · 3DGS fwd / fwd+bwd | 2.84 / 4.06 ms | 5.19 / 6.62 ms | **0.47 / 1.61 ms** | **6.1× / 2.5×** |
-| `300k` 1280×720 · Train Step (L1 + SelectiveAdam) | 6.95 ms | 9.49 ms | **2.18 ms** (459 step/s) | **3.2×** |
-| `1M` 1920×1080 · 3DGS fwd / fwd+bwd | 4.27 / 11.65 ms | 6.86 / 14.84 ms | **1.23 / 3.37 ms** | **3.5× / 3.5×** |
+| `100k` 800×600 · 3DGS fwd / fwd+bwd | 2.63 / 3.30 ms | 4.94 / 5.73 ms | **0.25 / 0.87 ms** | **10.3× / 3.8×** |
+| `100k` 800×600 · 2DGS fwd / fwd+bwd | 5.04 / 5.96 ms | — | **0.37 / 1.16 ms** | **13.7× / 5.1×** |
+| `100k` 800×600 · 3DGUT+Eval3D fwd / fwd+bwd | 2.74 / 5.93 ms | — | **0.64 / 1.77 ms** | **4.3× / 3.4×** |
+| `300k` 1280×720 · 3DGS fwd / fwd+bwd | 2.84 / 4.06 ms | 5.19 / 6.62 ms | **0.41 / 1.45 ms** | **6.9× / 2.8×** |
+| `300k` 1280×720 · Train Step (L1 + SelectiveAdam) | 6.95 ms | 9.49 ms | **1.80 ms** (557 step/s) | **3.9×** |
+| `300k` 1280×720 · Full `Trainer` (L1 + SSIM + Strategy) | — | — | **1.96 ms** (510 step/s) | — |
+| `1M` 1920×1080 · 3DGS fwd / fwd+bwd | 4.27 / 11.65 ms | 6.86 / 14.84 ms | **1.09 / 3.08 ms** | **3.9× / 3.8×** |
 
 ### Zero-Unpack Compressed Inference (`GaussianInferenceRenderer` → FP16 RGBT)
 
@@ -36,9 +37,9 @@ Reads planar FP32 means, packed FP16 `(quat, scale, opacity)`, and native FP16 /
 
 | Scene & Resolution | `none` (FP16 SH3) | `32b` (32 B/Gaussian) | `16b` (16 B/Gaussian) |
 | :--- | ---: | ---: | ---: |
-| `300k` · 1280×720 (`tile_size=16`) | 0.425 ms (2,353 FPS) | 0.414 ms (2,417 FPS) | **0.412 ms (2,426 FPS)** |
-| `300k` · 1920×1080 (`tile_size=16`) | 0.619 ms (1,616 FPS) | 0.610 ms (1,639 FPS) | **0.607 ms (1,649 FPS)** |
-| `1M` · 1920×1080 (`tile_size=16`) | 1.142 ms (876 FPS) | 1.116 ms (896 FPS) | **1.101 ms (908 FPS)** |
+| `300k` · 1280×720 (`tile_size=16`) | 0.392 ms (2,553 FPS) | 0.379 ms (2,637 FPS) | **0.378 ms (2,643 FPS)** |
+| `300k` · 1920×1080 (`tile_size=16`) | 0.590 ms (1,696 FPS) | 0.581 ms (1,722 FPS) | **0.578 ms (1,729 FPS)** |
+| `1M` · 1920×1080 (`tile_size=16`) | 1.009 ms (991 FPS) | 0.971 ms (1,030 FPS) | **0.964 ms (1,037 FPS)** |
 
 ---
 
@@ -46,10 +47,10 @@ Reads planar FP32 means, packed FP16 `(quat, scale, opacity)`, and native FP16 /
 
 | Layer | Modules | Key Capabilities |
 | :--- | :--- | :--- |
-| **Core Rendering** | `jaxgs.rendering`, `jaxgs._ops`, `jaxgs.cuda` | 3DGS, 2DGS (normals, median depth, distortion loss), 3DGUT / Eval3D (pinhole, ortho, fisheye, F-Theta, windshield distortion, rolling shutter), spinning LiDAR, multi-GPU `distributed=True`, sparse & contributing-Gaussian queries |
-| **CuTe GPU Kernels** | `jaxgs.kernels` | Fused 3DGS/2DGS/UT projection, split-SH (deg 0–4), AccuTile + radix pair sort, tiled 3DGS/2DGS/Eval3D rasterizers, fused L1+SSIM, fused 6-tensor `SelectiveAdam`, zero-unpack inference |
-| **Training Stack** | `jaxgs.training`, `jaxgs.strategy`, `jaxgs.optimizers`, `jaxgs.losses` | Flax NNX `Trainer` with buffer donation & capacity bucketing (`BucketedSplats`), `DefaultStrategy`, `MCMCStrategy`, Optax/stateful `SelectiveAdam`, losses, regularizers, schedulers |
-| **Modular Scene & Ecosystem** | `jaxgs.scene`, `jaxgs.stage`, `jaxgs.sensors`, `jaxgs.geometry`, `jaxgs.experimental`, `jaxgs.contrib.dynamic` | `GaussianScene` & `Stage`, `GaussianInferenceScene` / `GaussianInferenceRenderer` (32B & 16B YCoCg SH3), SE(3) geometry & camera/LiDAR sensors, PLY/SPLAT/PNG export & compression, Viser viewer, 4DGS (`HexPlaneField`, `DeformNetwork`, `DynamicStrategy`) |
+| **Core Rendering** | `splatax.rendering`, `splatax._ops`, `splatax.cuda` | 3DGS, 2DGS (normals, median depth, distortion loss), 3DGUT / Eval3D (pinhole, ortho, fisheye, F-Theta, windshield distortion, rolling shutter), spinning LiDAR, multi-GPU `distributed=True`, sparse & contributing-Gaussian queries |
+| **CuTe GPU Kernels** | `splatax.kernels` | Fused 3DGS/2DGS/UT projection, split-SH (deg 0–4), AccuTile + radix pair sort, tiled 3DGS/2DGS/Eval3D rasterizers, fused L1+SSIM, fused 6-tensor `SelectiveAdam`, zero-unpack inference |
+| **Training Stack** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses` | Flax NNX `Trainer` with zero-copy fused `SelectiveAdam` & capacity bucketing (`BucketedSplats`), `DefaultStrategy`, `MCMCStrategy`, Optax/stateful `SelectiveAdam`, losses, regularizers, schedulers |
+| **Modular Scene & Ecosystem** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic` | `GaussianScene` & `Stage`, `GaussianInferenceScene` / `GaussianInferenceRenderer` (32B & 16B YCoCg SH3), SE(3) geometry & camera/LiDAR sensors, PLY/SPLAT/PNG export & compression, Viser viewer, 4DGS (`HexPlaneField`, `DeformNetwork`, `DynamicStrategy`) |
 
 ---
 
@@ -58,8 +59,8 @@ Reads planar FP32 means, packed FP16 `(quat, scale, opacity)`, and native FP16 /
 Requires **Python 3.12+** and **CUDA 13** (for GPU CuTe kernels; CPU-only execution works via `JAX_PLATFORMS=cpu`).
 
 ```bash
-git clone https://github.com/imgengineer/jax-gs.git
-cd jax-gs
+git clone https://github.com/imgengineer/splatax.git
+cd splatax
 uv sync --group dev
 ```
 
@@ -72,7 +73,7 @@ uv sync --group dev
 ```python
 import jax
 import jax.numpy as jnp
-from jaxgs import rasterization
+from splatax import rasterization
 
 @jax.jit
 def render(means, quats, scales, opacities, colors, viewmats, Ks):
@@ -95,8 +96,8 @@ def render(means, quats, scales, opacities, colors, viewmats, Ks):
 ### 2. Zero-Unpack Compressed Inference
 
 ```python
-from jaxgs.scene import GaussianInferenceScene
-from jaxgs.experimental.render import GaussianInferenceRenderer
+from splatax.scene import GaussianInferenceScene
+from splatax.experimental.render import GaussianInferenceRenderer
 
 inf_scene = GaussianInferenceScene.from_gaussian_tensors(
     means=means, quats=quats, scales=scales, opacities=opacities,
@@ -111,8 +112,8 @@ with GaussianInferenceRenderer(inf_scene, tile_size=16) as renderer:
 
 ```bash
 # Built-in CLI tools
-uv run jaxgs-train /path/to/colmap --mode 3dgs --strategy default --output splats.ply
-uv run jaxgs-view splats.ply --scene /path/to/colmap
+uv run splatax-train /path/to/colmap --mode 3dgs --strategy default --output splats.ply
+uv run splatax-view splats.ply --scene /path/to/colmap
 
 # Self-contained examples (work with synthetic fallbacks or real COLMAP/PLY datasets)
 uv run python examples/image_fitting.py --model_type 3dgs
@@ -126,7 +127,7 @@ uv run python examples/dynamic_surgical_trainer.py --coarse_steps 50 --fine_step
 
 ## Backend Selection & Testing
 
-Control execution backend via `JAXGS_BACKEND`:
+Control execution backend via `SPLATAX_BACKEND`:
 - `auto` *(default)*: uses CuTe DSL GPU kernels on CUDA for float32/inference workloads and pure JAX otherwise.
 - `cute`: forces CuTe DSL kernels (errors if CUDA/CUTLASS is unavailable).
 - `jax`: forces the pure-JAX reference implementation everywhere.

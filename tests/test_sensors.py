@@ -1,4 +1,4 @@
-"""Tests for jaxgs.sensors (cameras, distortions, rolling shutter, Jacobians, LiDAR, frames)."""
+"""Tests for splatax.sensors (cameras, distortions, rolling shutter, Jacobians, LiDAR, frames)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import math
 import jax
 import jax.numpy as jnp
 
-from jaxgs.sensors import functional as SF
-from jaxgs.sensors.models import (
+from splatax.sensors import functional as SF
+from splatax.sensors.models import (
     BivariateWindshieldDistortion,
     CameraModel,
     DynamicPose,

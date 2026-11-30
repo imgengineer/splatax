@@ -1,5 +1,5 @@
 [project]
-name = "jaxgs"
+name = "splatax"
 version = "1.6.0"
 description = "Complete JAX, Flax NNX, and CuTe DSL implementation of gsplat (3DGS, 2DGS, 3DGUT, LiDAR, 4DGS)"
 readme = "README.md"
@@ -18,9 +18,9 @@ dependencies = [
 ]
 
 [project.scripts]
-jaxgs-train = "jaxgs.training.trainer:main"
-jaxgs-view = "jaxgs.viewer:main"
-jaxgs-profile = "jaxgs.profile:main"
+splatax-train = "splatax.training.trainer:main"
+splatax-view = "splatax.viewer:main"
+splatax-profile = "splatax.profile:main"
 
 [build-system]
 requires = ["uv_build>=0.12.17,<0.14.0"]
@@ -41,7 +41,7 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["jaxgs"]
+source = ["splatax"]
 
 [tool.ruff]
 target-version = "py312"

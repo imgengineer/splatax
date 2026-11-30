@@ -541,51 +541,6 @@ with-cuda = [
 ]
 
 [[package]]
-name = "jaxgs"
-version = "1.6.0"
-source = { editable = "." }
-dependencies = [
-    { name = "chex" },
-    { name = "flax" },
-    { name = "grain" },
-    { name = "jax", extra = ["cuda13"] },
-    { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
-    { name = "optax" },
-    { name = "pillow" },
-    { name = "plyfile" },
-    { name = "scipy" },
-    { name = "viser" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "pytest-cov" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "chex", specifier = ">=0.1.92" },
-    { name = "flax", specifier = ">=0.12.10" },
-    { name = "grain", specifier = ">=0.2.18" },
-    { name = "jax", extras = ["cuda13"], specifier = ">=0.11.2" },
-    { name = "nvidia-cutlass-dsl", extras = ["cu13"], specifier = ">=4.8.0" },
-    { name = "optax", specifier = ">=0.2.8" },
-    { name = "pillow", specifier = ">=12.3.0" },
-    { name = "plyfile", specifier = ">=1.1.5" },
-    { name = "scipy", specifier = ">=1.18.1" },
-    { name = "viser", specifier = ">=1.1.1" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=9.1.1" },
-    { name = "pytest-cov", specifier = ">=7.1.0" },
-    { name = "ruff", specifier = ">=0.16.9" },
-]
-
-[[package]]
 name = "jaxlib"
 version = "0.11.2"
 source = { registry = "https://pypi.org/simple" }
@@ -1649,6 +1604,51 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/fc/53/016a4132161e1ac0b75385c1f61dbd96c0dff57ad2bb09e6e1653cfd7513/simplejson-4.1.2-cp314-cp314t-win32.whl", hash = "sha256:14a6a1fd97aeb7ebc54773bd0d195b480e946b9a915ebd163671744a387abee6", size = 91670, upload-time = "2026-08-27T00:37:54.503Z" },
     { url = "https://files.pythonhosted.org/packages/da/b2/6911f3b7d82f641b7050190cc64dbae6dcc1148bb02f7212b26f6119f0c2/simplejson-4.1.2-cp314-cp314t-win_amd64.whl", hash = "sha256:e933a481b825bac33fb274de49e1574f805f48442198e06b1f2c3b4cbde40350", size = 94267, upload-time = "2026-08-27T00:37:55.836Z" },
     { url = "https://files.pythonhosted.org/packages/95/e2/7f47df8fbd3d9c35902b76c242e21759a27d6e8c030c901c4f0ad93dd10b/simplejson-4.1.2-py3-none-any.whl", hash = "sha256:93f95f6769f37f4c3763666950b23bf9b9230b60bf1d718845e92db2ebcbf32d", size = 71116, upload-time = "2026-08-27T00:38:26.256Z" },
+]
+
+[[package]]
+name = "splatax"
+version = "1.6.0"
+source = { editable = "." }
+dependencies = [
+    { name = "chex" },
+    { name = "flax" },
+    { name = "grain" },
+    { name = "jax", extra = ["cuda13"] },
+    { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
+    { name = "optax" },
+    { name = "pillow" },
+    { name = "plyfile" },
+    { name = "scipy" },
+    { name = "viser" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "pytest-cov" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "chex", specifier = ">=0.1.92" },
+    { name = "flax", specifier = ">=0.12.10" },
+    { name = "grain", specifier = ">=0.2.18" },
+    { name = "jax", extras = ["cuda13"], specifier = ">=0.11.2" },
+    { name = "nvidia-cutlass-dsl", extras = ["cu13"], specifier = ">=4.8.0" },
+    { name = "optax", specifier = ">=0.2.8" },
+    { name = "pillow", specifier = ">=12.3.0" },
+    { name = "plyfile", specifier = ">=1.1.5" },
+    { name = "scipy", specifier = ">=1.18.1" },
+    { name = "viser", specifier = ">=1.1.1" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=9.1.1" },
+    { name = "pytest-cov", specifier = ">=7.1.0" },
+    { name = "ruff", specifier = ">=0.16.9" },
 ]
 
 [[package]]

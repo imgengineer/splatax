@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright 2024 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
-# SPDX-FileCopyrightText: Copyright (c) 2026 jax-gs contributors.
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
 """3DGS & 3DGUT multi-view trainer in JAX + Flax NNX (port of gsplat simple_trainer.py).
@@ -41,7 +41,7 @@ if str(_EXAMPLES_DIR) not in sys.path:
 from lib_bilagrid import BilateralGrid  # noqa: E402
 from lib_bilagrid import slice as bilagrid_slice  # noqa: E402
 
-from jaxgs import (  # noqa: E402
+from splatax import (  # noqa: E402
     DefaultStrategy,
     MCMCStrategy,
     PngCompression,
@@ -49,14 +49,14 @@ from jaxgs import (  # noqa: E402
     export_splats,
     rasterization,
 )
-from jaxgs.io_manager.colmap import load_colmap_images, load_colmap_points  # noqa: E402
-from jaxgs.losses import (  # noqa: E402
+from splatax.io_manager.colmap import load_colmap_images, load_colmap_points  # noqa: E402
+from splatax.losses import (  # noqa: E402
     fused_l1_ssim_loss,
     opacity_reg_loss,
     scale_reg_loss,
     ssim_loss,
 )
-from jaxgs.training.trainer import create_splats_from_points  # noqa: E402
+from splatax.training.trainer import create_splats_from_points  # noqa: E402
 
 
 @dataclass
