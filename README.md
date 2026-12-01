@@ -9,11 +9,11 @@
 **基于 JAX、Flax NNX、NVIDIA CUTLASS CuTe DSL 与 Pallas Mosaic GPU 的高性能 [gsplat](https://github.com/nerfstudio-project/gsplat) (v1.6.0) 完整实现。**
 
 <p>
-  <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white">
-  <img alt="JAX 0.12.1+" src="https://img.shields.io/badge/JAX-0.12.1%2B-009688?style=flat-square">
-  <img alt="CuTe DSL 4.8+" src="https://img.shields.io/badge/CuTe%20DSL-4.8%2B%20(CUDA%2013)-76B900?style=flat-square&logo=nvidia&logoColor=white">
-  <img alt="Pallas Mosaic GPU" src="https://img.shields.io/badge/Pallas-Mosaic%20GPU-4F46E5?style=flat-square">
-  <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-2563EB?style=flat-square">
+  <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2E5A84?style=flat-square&labelColor=0F172A">
+  <img alt="JAX 0.12.1+" src="https://img.shields.io/badge/JAX-0.12.1%2B-334155?style=flat-square&labelColor=0F172A">
+  <img alt="CuTe DSL 4.8+" src="https://img.shields.io/badge/CuTe%20DSL-4.8%2B%20(CUDA%2013)-2E5A84?style=flat-square&labelColor=0F172A">
+  <img alt="Pallas Mosaic GPU" src="https://img.shields.io/badge/Pallas-Mosaic%20GPU-334155?style=flat-square&labelColor=0F172A">
+  <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square&labelColor=0F172A">
 </p>
 
 **简体中文** | [English](README_EN.md)
