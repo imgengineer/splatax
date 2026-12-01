@@ -1,7 +1,7 @@
 [project]
 name = "splatax"
 version = "1.6.0"
-description = "Complete JAX, Flax NNX, and CuTe DSL implementation of gsplat (3DGS, 2DGS, 3DGUT, LiDAR, 4DGS)"
+description = "Complete JAX, Flax NNX, CuTe DSL, and Pallas Mosaic GPU implementation of gsplat (2DGS, 3DGS, 3DGUT, 4DGS, LiDAR)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

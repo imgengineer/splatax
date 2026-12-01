@@ -22,7 +22,7 @@
 
 ---
 
-`splatax` 与上游 `gsplat 1.6.0` 保持直接替换级 API 一致性，全面覆盖 **3DGS**、**2DGS**、**3DGUT / Eval3D**、**旋转机械激光雷达（Spinning LiDAR）**、**多卡分布式渲染**、**零解包压缩推理** 与 **动态 4DGS** —— 底层通过 `@jax.jit` 统一调度定制 **CuTe DSL** 与 **Pallas Mosaic GPU** 高性能核函数，并提供精确的纯 JAX 参考后端用于 CPU 与跨平台可移植执行。
+`splatax` 与上游 `gsplat 1.6.0` 保持直接替换级 API 一致性，全面覆盖 **2DGS**、**3DGS**、**3DGUT / Eval3D**、**动态 4DGS** 与 **旋转激光雷达（Spinning LiDAR）**，并原生支持 **多卡分布式渲染** 与 **零解包压缩推理** —— 底层通过 `@jax.jit` 统一调度定制 **CuTe DSL** 与 **Pallas Mosaic GPU** 高性能核函数，并提供精确的纯 JAX 参考后端用于 CPU 与跨平台可移植执行。
 
 ---
 
@@ -31,7 +31,7 @@
 - **对齐 `gsplat 1.6.0` 的完整 API** — 提供 `rasterization`、`rasterization_2dgs`、`fully_fused_projection*`、`spherical_harmonics`、`isect_tiles`、`DefaultStrategy`、`MCMCStrategy`、`SelectiveAdam`、`Stage`、`GaussianScene`、`GaussianInferenceRenderer`、`splatax.profile` 以及 `splatax.cuda` 兼容垫片层。
 - **三层执行后端调度（`CuTe DSL → Pallas Mosaic GPU → Pure JAX`）** — 可通过环境变量 `SPLATAX_BACKEND=auto|cute|pallas|jax` 精确控制：
   - **Priority 1 — CuTe DSL（`splatax.kernels`，`nvidia-cutlass-dsl >= 4.8.0`）**：涵盖 AoS 属性打包、双缓冲 `cp.async` 异步预取、多像素（`2×2` quad / 单线程双像素）光栅化器与 `half2` warp 级归约 + 并行 SMEM 梯度回写、32 行合并访存球谐评估、128-bit 向量化基数排序（Radix Pair Sort）、80 寄存器流式 L1+SSIM 损失、6 张量融合 `SelectiveAdam` 训练尾部内核，以及零解包 FP16 / 32B / 16B 压缩推理。
-  - **Priority 2 — Pallas Mosaic GPU（`splatax.pallas`，基于 `jax.experimental.pallas.mosaic_gpu`）**：完整实现投影、SH、AccuTile Tile 相交与排序、分块预取流水化 3DGS/2DGS/Eval3D 光栅化器、融合 L1+SSIM 与融合 `SelectiveAdam` 的前向及解析反向 GPU 回退套件。
+  - **Priority 2 — Pallas Mosaic GPU（`splatax.pallas`，基于 `jax.experimental.pallas.mosaic_gpu`）**：完整实现投影、SH、AccuTile Tile 相交与排序、分块预取流水化 2DGS/3DGS/Eval3D 光栅化器、融合 L1+SSIM 与融合 `SelectiveAdam` 的前向及解析反向 GPU 回退套件。
   - **Priority 3 — Pure JAX（`splatax._impl`）**：与参考实现逐项对齐的纯 JAX 后端，支持 CPU、双精度 `float64` 及非 CUDA 环境。
 - **零拷贝 `@jax.jit` 训练闭环** — `Trainer` 借助 `donate_argnums` 实现参数与优化器动量就地更新（`ENTRY_copy=0`），结合容量分桶（`use_bucketing=True`）与可见性门控 SH/优化器执行，显著降低步间显存与编译抖动。
 - **严格数值等价性** — 相比上游 `gsplat 1.6.0`（300k 高斯 @ 720p），前向 RGB MAE 为 `6.3e-8`、Alpha MAE 为 `1.1e-9`，并持续在 CuTe DSL、Pallas Mosaic GPU 与纯 JAX 三套后端间交叉验证通过。
@@ -46,10 +46,10 @@
 
 | 模式与场景规模 | 训练阶段 | CuTe DSL (`min / med`) | Pallas Mosaic GPU (`min / med`) | CuTe 吞吐 (`med`) |
 | :--- | :--- | ---: | ---: | ---: |
-| `3dgs`（300k 高斯点） | `step=6` (SH0) | `1.699 / 1.737 ms` | `1.915 / 2.060 ms` | **576 step/s** |
-| `3dgs`（300k 高斯点） | `step=3001` (SH3 稳态) | **`1.547 / 1.602 ms`** | `1.677 / 1.777 ms` | **624 step/s** |
 | `2dgs`（100k 高斯面元） | `step=6` (SH0) | `2.728 / 2.801 ms` | `3.377 / 3.457 ms` | **357 step/s** |
 | `2dgs`（100k 高斯面元） | `step=3001` (SH3 稳态) | `2.800 / 2.878 ms` | `3.219 / 3.311 ms` | **348 step/s** |
+| `3dgs`（300k 高斯点） | `step=6` (SH0) | `1.699 / 1.737 ms` | `1.915 / 2.060 ms` | **576 step/s** |
+| `3dgs`（300k 高斯点） | `step=3001` (SH3 稳态) | **`1.547 / 1.602 ms`** | `1.677 / 1.777 ms` | **624 step/s** |
 | `3dgut / Eval3D`（100k 高斯点） | `step=6` (SH0) | `2.550 / 2.616 ms` | `3.525 / 3.652 ms` | **382 step/s** |
 | `3dgut / Eval3D`（100k 高斯点） | `step=3001` (SH3 稳态) | **`2.333 / 2.431 ms`** | `3.185 / 3.325 ms` | **411 step/s** |
 
@@ -80,9 +80,9 @@
 
 | 分层 | 核心模块 | 主要能力 |
 | :--- | :--- | :--- |
-| **核心渲染与参考实现** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 3DGS、2DGS（法线、中值深度、畸变损失）、3DGUT / Eval3D（针孔、正交、鱼眼、F-Theta、风挡畸变、卷帘快门）、旋转 LiDAR、多卡 `distributed=True`、稀疏与贡献高斯索引查询 |
-| **CuTe DSL GPU 核函数** | `splatax.kernels` | 第一优先级 GPU 后端：3DGS/2DGS/UT 融合投影、分阶 SH (0–4)、AccuTile + 向量化基数排序、3DGS/2DGS/Eval3D 分块光栅化器、融合 L1+SSIM、6 张量融合 `SelectiveAdam`、零解包压缩推理 |
-| **Pallas Mosaic GPU 回退层** | `splatax.pallas` (`_mgpu.py`) | 基于 `jax.experimental.pallas.mosaic_gpu` 的第二优先级 GPU 后端：覆盖投影、SH、AccuTile 相交与排序、分块预取流水化 3DGS/2DGS/Eval3D 光栅化器、融合 L1+SSIM 与 `SelectiveAdam` 的完整前/反向实现 |
+| **核心渲染与参考实现** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 2DGS（法线、中值深度、畸变损失）、3DGS、3DGUT / Eval3D（针孔、正交、鱼眼、F-Theta、风挡畸变、卷帘快门）、旋转 LiDAR、多卡 `distributed=True`、稀疏与贡献高斯索引查询 |
+| **CuTe DSL GPU 核函数** | `splatax.kernels` | 第一优先级 GPU 后端：2DGS/3DGS/UT 融合投影、分阶 SH (0–4)、AccuTile + 向量化基数排序、2DGS/3DGS/Eval3D 分块光栅化器、融合 L1+SSIM、6 张量融合 `SelectiveAdam`、零解包压缩推理 |
+| **Pallas Mosaic GPU 回退层** | `splatax.pallas` (`_mgpu.py`) | 基于 `jax.experimental.pallas.mosaic_gpu` 的第二优先级 GPU 后端：覆盖投影、SH、AccuTile 相交与排序、分块预取流水化 2DGS/3DGS/Eval3D 光栅化器、融合 L1+SSIM 与 `SelectiveAdam` 的完整前/反向实现 |
 | **训练与优化器栈** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses` | Flax NNX 零拷贝 `Trainer`、容量分桶（`BucketedSplats`）、`DefaultStrategy`、`MCMCStrategy`、Optax 风格 `SelectiveAdam`、`orbax-checkpoint` 检查点与 `grain` 数据管道 |
 | **场景、传感器与扩展生态** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` 与 `Stage`、`GaussianInferenceScene` / `GaussianInferenceRenderer`（32B & 16B YCoCg SH3）、SE(3) 几何与相机/LiDAR 模型、PLY/SPLAT/PNG 导出与压缩、Viser 交互可视化、动态 4DGS（`HexPlaneField`、`DeformNetwork`、`DynamicStrategy`） |
 

@@ -22,7 +22,7 @@
 
 ---
 
-`splatax` provides drop-in API parity with `gsplat 1.6.0` across **3DGS**, **2DGS**, **3DGUT / Eval3D**, **spinning LiDAR**, **distributed multi-GPU rendering**, **zero-unpack compressed inference**, and **dynamic 4DGS** — powered by custom **CuTe DSL** and **Pallas Mosaic GPU** kernels under `@jax.jit`, with exact pure-JAX fallbacks for CPU and portable execution.
+`splatax` provides drop-in API parity with `gsplat 1.6.0` across **2DGS**, **3DGS**, **3DGUT / Eval3D**, **dynamic 4DGS**, and **spinning LiDAR**, with native support for **distributed multi-GPU rendering** and **zero-unpack compressed inference** — powered by custom **CuTe DSL** and **Pallas Mosaic GPU** kernels under `@jax.jit`, with exact pure-JAX fallbacks for CPU and portable execution.
 
 ---
 
@@ -31,7 +31,7 @@
 - **Drop-in `gsplat 1.6.0` API Parity** — `rasterization`, `rasterization_2dgs`, `fully_fused_projection*`, `spherical_harmonics`, `isect_tiles`, `DefaultStrategy`, `MCMCStrategy`, `SelectiveAdam`, `Stage`, `GaussianScene`, `GaussianInferenceRenderer`, `splatax.profile`, and a `splatax.cuda` compatibility shim.
 - **3-Tier Backend Dispatch (`CuTe DSL → Pallas Mosaic GPU → Pure JAX`)** — Configurable via `SPLATAX_BACKEND=auto|cute|pallas|jax`:
   - **Priority 1 — CuTe DSL (`splatax.kernels`, `nvidia-cutlass-dsl >= 4.8.0`)**: AoS attribute packing, double-buffered `cp.async`, multi-pixel (`2×2` quad / 2-pix-per-lane) rasterizers with `half2` warp reductions and parallel SMEM gradient flush, 32-row coalesced SH evaluation, 128-bit vectorized radix pair sort, 80-register streaming L1+SSIM loss, 6-tensor fused `SelectiveAdam` trainer tail, and zero-unpack FP16/32B/16B inference.
-  - **Priority 2 — Pallas Mosaic GPU (`splatax.pallas`, `jax.experimental.pallas.mosaic_gpu`)**: Complete forward and analytical backward GPU fallback suite covering projection, SH, AccuTile intersection/sorting, chunked-prefetch 3DGS/2DGS/Eval3D rasterizers, fused L1+SSIM, and fused `SelectiveAdam`.
+  - **Priority 2 — Pallas Mosaic GPU (`splatax.pallas`, `jax.experimental.pallas.mosaic_gpu`)**: Complete forward and analytical backward GPU fallback suite covering projection, SH, AccuTile intersection/sorting, chunked-prefetch 2DGS/3DGS/Eval3D rasterizers, fused L1+SSIM, and fused `SelectiveAdam`.
   - **Priority 3 — Pure JAX (`splatax._impl`)**: Exact portable reference implementation for CPU execution, `float64`, and non-CUDA targets.
 - **Zero-Copy `@jax.jit` Training Loop** — `Trainer` uses `donate_argnums` for in-place optimizer and state updates (`ENTRY_copy=0`), capacity bucketing (`use_bucketing=True`), and visibility-gated SH / optimizer execution.
 - **Strict Numerical Parity** — `6.3e-8` RGB MAE and `1.1e-9` alpha MAE vs. upstream `gsplat 1.6.0` (300k Gaussians @ 720p), cross-verified across CuTe DSL, Pallas Mosaic GPU, and pure JAX.
@@ -46,10 +46,10 @@ Measured on an idle RTX 5090 (`Python 3.12`, `jax[cuda13] >= 0.12.1`, `flax >= 0
 
 | Mode & Scene | Step | CuTe DSL (`min / med`) | Pallas Mosaic GPU (`min / med`) | CuTe Throughput (`med`) |
 | :--- | :--- | ---: | ---: | ---: |
-| `3dgs` (300k Gaussians) | `step=6` (SH0) | `1.699 / 1.737 ms` | `1.915 / 2.060 ms` | **576 step/s** |
-| `3dgs` (300k Gaussians) | `step=3001` (SH3) | **`1.547 / 1.602 ms`** | `1.677 / 1.777 ms` | **624 step/s** |
 | `2dgs` (100k Gaussians) | `step=6` (SH0) | `2.728 / 2.801 ms` | `3.377 / 3.457 ms` | **357 step/s** |
 | `2dgs` (100k Gaussians) | `step=3001` (SH3) | `2.800 / 2.878 ms` | `3.219 / 3.311 ms` | **348 step/s** |
+| `3dgs` (300k Gaussians) | `step=6` (SH0) | `1.699 / 1.737 ms` | `1.915 / 2.060 ms` | **576 step/s** |
+| `3dgs` (300k Gaussians) | `step=3001` (SH3) | **`1.547 / 1.602 ms`** | `1.677 / 1.777 ms` | **624 step/s** |
 | `3dgut / Eval3D` (100k Gaussians) | `step=6` (SH0) | `2.550 / 2.616 ms` | `3.525 / 3.652 ms` | **382 step/s** |
 | `3dgut / Eval3D` (100k Gaussians) | `step=3001` (SH3) | **`2.333 / 2.431 ms`** | `3.185 / 3.325 ms` | **411 step/s** |
 
@@ -80,9 +80,9 @@ Reads planar FP32 means, packed FP16 `(quat, scale, opacity)`, and native FP16 /
 
 | Layer | Modules | Key Capabilities |
 | :--- | :--- | :--- |
-| **Core Rendering & Reference** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 3DGS, 2DGS (normals, median depth, distortion loss), 3DGUT / Eval3D (pinhole, ortho, fisheye, F-Theta, windshield distortion, rolling shutter), spinning LiDAR, multi-GPU `distributed=True`, sparse & contributing-Gaussian queries |
-| **CuTe DSL GPU Kernels** | `splatax.kernels` | Priority-1 GPU backend: fused 3DGS/2DGS/UT projection, split-SH (deg 0–4), AccuTile + vectorized radix pair sort, tiled 3DGS/2DGS/Eval3D rasterizers, fused L1+SSIM, fused 6-tensor `SelectiveAdam`, zero-unpack inference |
-| **Pallas Mosaic GPU Fallback** | `splatax.pallas` (`_mgpu.py`) | Priority-2 GPU fallback built on `jax.experimental.pallas.mosaic_gpu`: full forward & analytical backward kernels for projection, SH, AccuTile intersection/sorting, chunked-prefetch 3DGS/2DGS/Eval3D rasterizers, fused L1+SSIM, and `SelectiveAdam` |
+| **Core Rendering & Reference** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 2DGS (normals, median depth, distortion loss), 3DGS, 3DGUT / Eval3D (pinhole, ortho, fisheye, F-Theta, windshield distortion, rolling shutter), spinning LiDAR, multi-GPU `distributed=True`, sparse & contributing-Gaussian queries |
+| **CuTe DSL GPU Kernels** | `splatax.kernels` | Priority-1 GPU backend: fused 2DGS/3DGS/UT projection, split-SH (deg 0–4), AccuTile + vectorized radix pair sort, tiled 2DGS/3DGS/Eval3D rasterizers, fused L1+SSIM, fused 6-tensor `SelectiveAdam`, zero-unpack inference |
+| **Pallas Mosaic GPU Fallback** | `splatax.pallas` (`_mgpu.py`) | Priority-2 GPU fallback built on `jax.experimental.pallas.mosaic_gpu`: full forward & analytical backward kernels for projection, SH, AccuTile intersection/sorting, chunked-prefetch 2DGS/3DGS/Eval3D rasterizers, fused L1+SSIM, and `SelectiveAdam` |
 | **Training & Optimization Stack** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses` | Flax NNX `Trainer` with zero-copy fused `SelectiveAdam` & capacity bucketing (`BucketedSplats`), `DefaultStrategy`, `MCMCStrategy`, Optax/stateful `SelectiveAdam`, `orbax-checkpoint` & `grain` data loading, regularizers, schedulers |
 | **Scene, Sensors & Ecosystem** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` & `Stage`, `GaussianInferenceScene` / `GaussianInferenceRenderer` (32B & 16B YCoCg SH3), SE(3) geometry & camera/LiDAR sensors, PLY/SPLAT/PNG export & compression, Viser interactive viewer, 4DGS (`HexPlaneField`, `DeformNetwork`, `DynamicStrategy`) |
 
