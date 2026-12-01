@@ -133,7 +133,7 @@ def _eval3d_splat_response(
     valid = (t_hit >= 0.0) & (alpha >= ALPHA_THRESHOLD)
 
     hit_vec = scale * (grd * t_hit[..., None])
-    hit_dist = jnp.linalg.norm(hit_vec, axis=-1)
+    hit_dist = jnp.sqrt(jnp.maximum(jnp.sum(hit_vec * hit_vec, axis=-1), 1e-24))
 
     # World-space canonical normal = 3rd column of R(q), flipped to face incoming ray
     n = rot[..., :, 2]
@@ -449,13 +449,15 @@ def _rasterize_to_pixels_eval3d_extra(
             jnp.zeros((B * N + 1, 3), dtype=dtype),
             jnp.zeros((n_imgs * N + 1, D), dtype=dtype),
             jnp.zeros((n_imgs * N + 1,), dtype=dtype),
+            jnp.zeros_like(ro_a),
+            jnp.zeros_like(rd_a),
         )
 
         def cond(c):
             return c[0] < max_steps
 
         def body(c):
-            step, T, buf_c, buf_n, vm, vq, vs, vcol, vop = c
+            step, T, buf_c, buf_n, vm, vq, vs, vcol, vop, vro, vrd = c
             idx = pix_last_abs - step
             in_r = (pix_last_abs >= pix_starts) & (idx >= pix_starts)
             raw_g = safe_fids[jnp.where(in_r, idx, n_isects)]
@@ -493,7 +495,7 @@ def _rasterize_to_pixels_eval3d_extra(
             v_nvec = jnp.where(valid[..., None] & return_normals, fac[..., None] * v_rnor, 0.0)
 
             _, vjp_fn = jax.vjp(_splat_outputs, m_g, q_g, s_g, opa_g, ro_a, rd_a)
-            gm_g, gq_g, gs_g, gopa_g, _, _ = vjp_fn((va_term, v_hd, v_nvec))
+            gm_g, gq_g, gs_g, gopa_g, gro_g, grd_g = vjp_fn((va_term, v_hd, v_nvec))
 
             g_col = fac[..., None] * v_rgb
             if use_hit_distance:
@@ -506,6 +508,8 @@ def _rasterize_to_pixels_eval3d_extra(
             vs = vs.at[bn_slot].add(gs_g.reshape(-1, 3))
             vcol = vcol.at[in_slot].add(g_col.reshape(-1, D))
             vop = vop.at[in_slot].add(gopa_g.reshape(-1))
+            vro = vro + gro_g
+            vrd = vrd + grd_g
 
             return (
                 step + 1,
@@ -517,9 +521,11 @@ def _rasterize_to_pixels_eval3d_extra(
                 vs,
                 vcol,
                 vop,
+                vro,
+                vrd,
             )
 
-        _, _, _, _, vm, vq, vs, vcol, vop = jax.lax.while_loop(cond, body, init)
+        _, _, _, _, vm, vq, vs, vcol, vop, vro, vrd = jax.lax.while_loop(cond, body, init)
         return (
             vm[: B * N].reshape(B, N, 3),
             vq[: B * N].reshape(B, N, 4),
@@ -529,8 +535,8 @@ def _rasterize_to_pixels_eval3d_extra(
             v_bg,
             None,
             None,
-            jnp.zeros_like(ro_a),
-            jnp.zeros_like(rd_a),
+            vro,
+            vrd,
             None,
             None,
         )

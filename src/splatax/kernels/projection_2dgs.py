@@ -24,11 +24,17 @@ def _proj_2dgs_fwd_kernel(
     scales: cute.Tensor,  # [B * N * 3]
     viewmats: cute.Tensor,  # [B * C * 16]
     Ks: cute.Tensor,  # [B * C * 9]
-    out_radii: cute.Tensor,  # [B * C * N * 2] i32
-    out_means2d: cute.Tensor,  # [B * C * N * 2] f32
-    out_depths: cute.Tensor,  # [B * C * N] f32
-    out_rt: cute.Tensor,  # [B * C * N * 9] f32
-    out_normals: cute.Tensor,  # [B * C * N * 3] f32
+    in_vis: cute.Tensor,  # [B * C * N] i8 if packed_mode == 2 else [1]
+    in_slots: cute.Tensor,  # [B * C * N] i32 if packed_mode == 2 else [1]
+    out_vis: cute.Tensor,  # [B * C * N] i8 if packed_mode == 1 else [1]
+    out_b: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
+    out_c: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
+    out_g: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
+    out_radii: cute.Tensor,  # [out_n * 2] i32
+    out_means2d: cute.Tensor,  # [out_n * 2] f32
+    out_depths: cute.Tensor,  # [out_n] f32
+    out_rt: cute.Tensor,  # [out_n * 9] f32
+    out_normals: cute.Tensor,  # [out_n * 3] f32
     n_total: int,
     n_cams: int,
     n_gauss: int,
@@ -37,11 +43,16 @@ def _proj_2dgs_fwd_kernel(
     near_plane: float,
     far_plane: float,
     radius_clip: float,
+    packed_mode: cutlass.Constexpr,  # 0: dense, 1: vis-probe, 2: packed emit
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     idx = bidx * 256 + tid
-    if idx < n_total:
+    run_entry = idx < n_total
+    if cutlass.const_expr(packed_mode == 2):
+        if run_entry:
+            run_entry = in_vis[idx] != 0
+    if run_entry:
         bc = idx // n_gauss
         b = bc // n_cams
         n = idx % n_gauss
@@ -179,7 +190,32 @@ def _proj_2dgs_fwd_kernel(
             else:
                 valid = False
 
-        if valid:
+        if cutlass.const_expr(packed_mode == 1):
+            out_vis[idx] = cutlass.Int8(1) if valid else cutlass.Int8(0)
+        elif cutlass.const_expr(packed_mode == 2):
+            slot = in_slots[idx] - cutlass.Int32(1)
+            out_b[slot] = b
+            out_c[slot] = bc % n_cams
+            out_g[slot] = n
+            out_radii[slot * 2] = rx
+            out_radii[slot * 2 + 1] = ry
+            out_means2d[slot * 2] = mean_x
+            out_means2d[slot * 2 + 1] = mean_y
+            out_depths[slot] = mc2
+            rb = slot * 9
+            out_rt[rb] = M00
+            out_rt[rb + 1] = M01
+            out_rt[rb + 2] = M02
+            out_rt[rb + 3] = M10
+            out_rt[rb + 4] = M11
+            out_rt[rb + 5] = M12
+            out_rt[rb + 6] = M20
+            out_rt[rb + 7] = M21
+            out_rt[rb + 8] = M22
+            out_normals[slot * 3] = nor0
+            out_normals[slot * 3 + 1] = nor1
+            out_normals[slot * 3 + 2] = nor2
+        elif valid:
             out_radii[idx * 2] = rx
             out_radii[idx * 2 + 1] = ry
             out_means2d[idx * 2] = mean_x
@@ -220,6 +256,9 @@ def _proj_2dgs_bwd_kernel(
     scales: cute.Tensor,
     viewmats: cute.Tensor,
     Ks: cute.Tensor,
+    b_ids: cute.Tensor,
+    c_ids: cute.Tensor,
+    g_ids: cute.Tensor,
     radii: cute.Tensor,
     ray_transforms: cute.Tensor,
     means2d: cute.Tensor,
@@ -236,6 +275,7 @@ def _proj_2dgs_bwd_kernel(
     n_gauss: int,
     single_cam: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
+    packed: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -251,9 +291,14 @@ def _proj_2dgs_bwd_kernel(
         if bidx == 0 and tid == 0:
             g_viewmats[0] = cute.Float32(0.0)
 
-    first_bc = (bidx * 256) // n_gauss
+    first_idx = bidx * 256
     last_idx = cute.min(bidx * 256 + 255, n_total - 1)
-    last_bc = last_idx // n_gauss
+    if cutlass.const_expr(packed):
+        first_bc = b_ids[first_idx] * n_cams + c_ids[first_idx]
+        last_bc = b_ids[last_idx] * n_cams + c_ids[last_idx]
+    else:
+        first_bc = first_idx // n_gauss
+        last_bc = last_idx // n_gauss
     same_bc = first_bc == last_bc
 
     vr00 = cute.Float32(0.0)
@@ -272,9 +317,14 @@ def _proj_2dgs_bwd_kernel(
     vm_b = cutlass.Int32(0)
 
     if idx < n_total:
-        bc = idx // n_gauss
-        b = bc // n_cams
-        n = idx % n_gauss
+        if cutlass.const_expr(packed):
+            b = b_ids[idx]
+            bc = b * n_cams + c_ids[idx]
+            n = g_ids[idx]
+        else:
+            bc = idx // n_gauss
+            b = bc // n_cams
+            n = idx % n_gauss
         bn = b * n_gauss + n
         if radii[idx * 2] > 0 and radii[idx * 2 + 1] > 0:
             active = True
@@ -527,7 +577,7 @@ def _proj_2dgs_bwd_kernel(
                 cute.arch.atomic_add(g_scales.iterator + bn * 3, gsx)
                 cute.arch.atomic_add(g_scales.iterator + bn * 3 + 1, gsy)
         else:
-            if cutlass.const_expr(single_cam):
+            if cutlass.const_expr((not packed) and single_cam):
                 z0 = cute.Float32(0.0)
                 g_means[bn * 3] = z0
                 g_means[bn * 3 + 1] = z0
@@ -600,6 +650,12 @@ def launch_proj_2dgs_fwd(
     scales: cute.Tensor,
     viewmats: cute.Tensor,
     Ks: cute.Tensor,
+    in_vis: cute.Tensor,
+    in_slots: cute.Tensor,
+    out_vis: cute.Tensor,
+    out_b: cute.Tensor,
+    out_c: cute.Tensor,
+    out_g: cute.Tensor,
     out_radii: cute.Tensor,
     out_means2d: cute.Tensor,
     out_depths: cute.Tensor,
@@ -614,6 +670,7 @@ def launch_proj_2dgs_fwd(
     near_plane: float,
     far_plane: float,
     radius_clip: float,
+    packed_mode: cutlass.Constexpr,
 ):
     if n_total > 0:
         _proj_2dgs_fwd_kernel(
@@ -622,6 +679,12 @@ def launch_proj_2dgs_fwd(
             scales,
             viewmats,
             Ks,
+            in_vis,
+            in_slots,
+            out_vis,
+            out_b,
+            out_c,
+            out_g,
             out_radii,
             out_means2d,
             out_depths,
@@ -635,6 +698,7 @@ def launch_proj_2dgs_fwd(
             near_plane,
             far_plane,
             radius_clip,
+            packed_mode,
         ).launch(grid=[(n_total + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
@@ -646,6 +710,9 @@ def launch_proj_2dgs_bwd(
     scales: cute.Tensor,
     viewmats: cute.Tensor,
     Ks: cute.Tensor,
+    b_ids: cute.Tensor,
+    c_ids: cute.Tensor,
+    g_ids: cute.Tensor,
     radii: cute.Tensor,
     ray_transforms: cute.Tensor,
     means2d: cute.Tensor,
@@ -665,8 +732,9 @@ def launch_proj_2dgs_bwd(
     n_gauss: int,
     single_cam: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
+    packed: cutlass.Constexpr,
 ):
-    if cutlass.const_expr(not single_cam):
+    if cutlass.const_expr(packed or not single_cam):
         _zero_buf(g_means, bn_count * 3).launch(
             grid=[(bn_count * 3 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
         )
@@ -689,6 +757,9 @@ def launch_proj_2dgs_bwd(
             scales,
             viewmats,
             Ks,
+            b_ids,
+            c_ids,
+            g_ids,
             radii,
             ray_transforms,
             means2d,
@@ -705,6 +776,7 @@ def launch_proj_2dgs_bwd(
             n_gauss,
             single_cam,
             compute_cam_grad,
+            packed,
         ).launch(grid=[(n_total + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
@@ -718,18 +790,28 @@ def _get_proj_2dgs_fwd_call(
     near_plane: float,
     far_plane: float,
     radius_clip: float,
+    packed_mode: int = 0,
+    out_n: int = 0,
 ):
     from cutlass.jax import cutlass_call
 
+    n_o = n_total if packed_mode == 0 else max(out_n, 1)
+    vis_n = n_total if packed_mode == 1 else 1
+    bcg_n = n_o if packed_mode == 2 else 1
+    geom_n = 1 if packed_mode == 1 else n_o
     return cutlass_call(
         launch_proj_2dgs_fwd,
         compile_key=launch_proj_2dgs_fwd,
         output_shape_dtype=(
-            jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
-            jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
-            jax.ShapeDtypeStruct((n_total,), jnp.float32),
-            jax.ShapeDtypeStruct((n_total * 9,), jnp.float32),
-            jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((vis_n,), jnp.int8),
+            jax.ShapeDtypeStruct((bcg_n,), jnp.int32),
+            jax.ShapeDtypeStruct((bcg_n,), jnp.int32),
+            jax.ShapeDtypeStruct((bcg_n,), jnp.int32),
+            jax.ShapeDtypeStruct((geom_n * 2,), jnp.int32),
+            jax.ShapeDtypeStruct((geom_n * 2,), jnp.float32),
+            jax.ShapeDtypeStruct((geom_n,), jnp.float32),
+            jax.ShapeDtypeStruct((geom_n * 9,), jnp.float32),
+            jax.ShapeDtypeStruct((geom_n * 3,), jnp.float32),
         ),
         use_static_tensors=True,
         n_total=n_total,
@@ -740,6 +822,7 @@ def _get_proj_2dgs_fwd_call(
         near_plane=near_plane,
         far_plane=far_plane,
         radius_clip=radius_clip,
+        packed_mode=packed_mode,
     )
 
 
@@ -752,6 +835,7 @@ def _get_proj_2dgs_bwd_call(
     n_gauss: int,
     single_cam: bool,
     compute_cam_grad: bool,
+    packed: bool = False,
 ):
     from cutlass.jax import cutlass_call
 
@@ -773,6 +857,7 @@ def _get_proj_2dgs_bwd_call(
         n_gauss=n_gauss,
         single_cam=single_cam,
         compute_cam_grad=compute_cam_grad,
+        packed=packed,
     )
 
 
@@ -795,8 +880,13 @@ def _proj_2dgs_cute_op(
 ):
     del compute_cam_grad
     n_total = B * C * N
-    fwd = _get_proj_2dgs_fwd_call(n_total, C, N, width, height, near_plane, far_plane, radius_clip)
-    return fwd(m_f, q_f, s_f, vm_f, k_f)
+    fwd = _get_proj_2dgs_fwd_call(
+        n_total, C, N, width, height, near_plane, far_plane, radius_clip, 0, n_total
+    )
+    d_i8 = jnp.zeros((1,), dtype=jnp.int8)
+    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
+    _, _, _, _, radii, m2d, depths, rt, normals = fwd(m_f, q_f, s_f, vm_f, k_f, d_i8, d_i32)
+    return radii, m2d, depths, rt, normals
 
 
 def _proj_2dgs_cute_fwd(
@@ -843,14 +933,18 @@ def _proj_2dgs_cute_bwd(
     _, v_m2d, v_dep, v_rt, v_nor = g_out
     n_total = B * C * N
     bwd = _get_proj_2dgs_bwd_call(
-        n_total, max(B * N, 1), max(B * C, 1), C, N, C == 1, compute_cam_grad
+        n_total, max(B * N, 1), max(B * C, 1), C, N, C == 1, compute_cam_grad, False
     )
+    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
     gm, gq, gs, gvm = bwd(
         m_f,
         q_f,
         s_f,
         vm_f,
         k_f,
+        d_i32,
+        d_i32,
+        d_i32,
         radii,
         rt,
         m2d,
@@ -866,6 +960,112 @@ def _proj_2dgs_cute_bwd(
 _proj_2dgs_cute_op.defvjp(_proj_2dgs_cute_fwd, _proj_2dgs_cute_bwd)
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(7, 17)))
+def _proj_2dgs_packed_op(
+    m_f,
+    q_f,
+    s_f,
+    vm_f,
+    k_f,
+    vis_a,
+    slots_a,
+    B: int,
+    C: int,
+    N: int,
+    width: int,
+    height: int,
+    near_plane: float,
+    far_plane: float,
+    radius_clip: float,
+    nnz: int,
+    compute_cam_grad: bool,
+):
+    del compute_cam_grad
+    n_total = B * C * N
+    fwd = _get_proj_2dgs_fwd_call(
+        n_total, C, N, width, height, near_plane, far_plane, radius_clip, 2, nnz
+    )
+    _, b_ids, c_ids, g_ids, radii, m2d, depths, rt, normals = fwd(
+        m_f, q_f, s_f, vm_f, k_f, vis_a, slots_a
+    )
+    return b_ids, c_ids, g_ids, radii, m2d, depths, rt, normals
+
+
+def _proj_2dgs_packed_fwd(
+    m_f,
+    q_f,
+    s_f,
+    vm_f,
+    k_f,
+    vis_a,
+    slots_a,
+    B,
+    C,
+    N,
+    width,
+    height,
+    near_plane,
+    far_plane,
+    radius_clip,
+    nnz,
+    compute_cam_grad,
+):
+    out = _proj_2dgs_packed_op(
+        m_f,
+        q_f,
+        s_f,
+        vm_f,
+        k_f,
+        vis_a,
+        slots_a,
+        B,
+        C,
+        N,
+        width,
+        height,
+        near_plane,
+        far_plane,
+        radius_clip,
+        nnz,
+        compute_cam_grad,
+    )
+    b_ids, c_ids, g_ids, radii, m2d, _, rt, _ = out
+    return out, (m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, radii, rt, m2d)
+
+
+def _proj_2dgs_packed_bwd(
+    B, C, N, width, height, near_plane, far_plane, radius_clip, nnz, compute_cam_grad, res, g_out
+):
+    del width, height, near_plane, far_plane, radius_clip
+    m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, radii, rt, m2d = res
+    _, _, _, _, v_m2d, v_dep, v_rt, v_nor = g_out
+    bwd = _get_proj_2dgs_bwd_call(
+        nnz, max(B * N, 1), max(B * C, 1), C, N, C == 1, compute_cam_grad, True
+    )
+    gm, gq, gs, gvm = bwd(
+        m_f,
+        q_f,
+        s_f,
+        vm_f,
+        k_f,
+        b_ids,
+        c_ids,
+        g_ids,
+        radii,
+        rt,
+        m2d,
+        v_m2d.astype(jnp.float32).reshape(-1),
+        v_dep.astype(jnp.float32).reshape(-1),
+        v_rt.astype(jnp.float32).reshape(-1),
+        v_nor.astype(jnp.float32).reshape(-1),
+    )
+    gvm_ret = gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_f.shape)
+    return gm, gq, gs, gvm_ret, jnp.zeros_like(k_f), None, None
+
+
+_proj_2dgs_packed_op.defvjp(_proj_2dgs_packed_fwd, _proj_2dgs_packed_bwd)
+
+
 def fully_fused_projection_2dgs_cute(
     means: Array,
     quats: Array,
@@ -878,14 +1078,27 @@ def fully_fused_projection_2dgs_cute(
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
     compute_cam_grad: bool = True,
-) -> tuple[Array, Array, Array, Array, Array]:
-    """CuTe GPU fused 2DGS projection with exact analytical custom_vjp."""
+    packed: bool = False,
+):
+    """CuTe GPU fused 2DGS dense or packed projection with exact analytical custom_vjp."""
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
     C = int(viewmats.shape[-3])
     out_prefix = (*batch_shape, C, N)
     if B * C * N == 0:
+        if packed:
+            return (
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((B * C + 1,), dtype=jnp.int32),
+                jnp.zeros((0, 2), dtype=jnp.int32),
+                jnp.zeros((0, 2), dtype=jnp.float32),
+                jnp.zeros((0,), dtype=jnp.float32),
+                jnp.zeros((0, 3, 3), dtype=jnp.float32),
+                jnp.zeros((0, 3), dtype=jnp.float32),
+            )
         return (
             jnp.zeros((*out_prefix, 2), dtype=jnp.int32),
             jnp.zeros((*out_prefix, 2), dtype=jnp.float32),
@@ -894,12 +1107,89 @@ def fully_fused_projection_2dgs_cute(
             jnp.zeros((*out_prefix, 3), dtype=jnp.float32),
         )
 
+    m_f = means.astype(jnp.float32).reshape(-1)
+    q_f = quats.astype(jnp.float32).reshape(-1)
+    s_f = scales.astype(jnp.float32).reshape(-1)
+    vm_f = viewmats.astype(jnp.float32).reshape(-1)
+    k_f = jax.lax.stop_gradient(Ks.astype(jnp.float32).reshape(-1))
+
+    if packed:
+        n_total = B * C * N
+        vis_call = _get_proj_2dgs_fwd_call(
+            n_total,
+            C,
+            N,
+            int(width),
+            int(height),
+            float(near_plane),
+            float(far_plane),
+            float(radius_clip),
+            1,
+            1,
+        )
+        d_i8 = jnp.zeros((1,), dtype=jnp.int8)
+        d_i32 = jnp.zeros((1,), dtype=jnp.int32)
+        vis_u8 = vis_call(
+            jax.lax.stop_gradient(m_f),
+            jax.lax.stop_gradient(q_f),
+            jax.lax.stop_gradient(s_f),
+            jax.lax.stop_gradient(vm_f),
+            k_f,
+            d_i8,
+            d_i32,
+        )[0]
+        slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
+        indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
+        nnz = int(slots[-1])
+        if nnz == 0:
+            return (
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                indptr,
+                jnp.zeros((0, 2), dtype=jnp.int32),
+                jnp.zeros((0, 2), dtype=jnp.float32),
+                jnp.zeros((0,), dtype=jnp.float32),
+                jnp.zeros((0, 3, 3), dtype=jnp.float32),
+                jnp.zeros((0, 3), dtype=jnp.float32),
+            )
+        b_ids, c_ids, g_ids, radii, m2d, depths, rt, normals = _proj_2dgs_packed_op(
+            m_f,
+            q_f,
+            s_f,
+            vm_f,
+            k_f,
+            vis_u8,
+            slots,
+            B,
+            C,
+            N,
+            int(width),
+            int(height),
+            float(near_plane),
+            float(far_plane),
+            float(radius_clip),
+            nnz,
+            bool(compute_cam_grad),
+        )
+        return (
+            b_ids,
+            c_ids,
+            g_ids,
+            indptr,
+            radii.reshape(nnz, 2),
+            m2d.reshape(nnz, 2),
+            depths.reshape(nnz),
+            rt.reshape(nnz, 3, 3),
+            normals.reshape(nnz, 3),
+        )
+
     radii, m2d, depths, rt, normals = _proj_2dgs_cute_op(
-        means.astype(jnp.float32).reshape(-1),
-        quats.astype(jnp.float32).reshape(-1),
-        scales.astype(jnp.float32).reshape(-1),
-        viewmats.astype(jnp.float32).reshape(-1),
-        Ks.astype(jnp.float32).reshape(-1),
+        m_f,
+        q_f,
+        s_f,
+        vm_f,
+        k_f,
         B,
         C,
         N,

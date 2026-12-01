@@ -127,7 +127,7 @@ def _sh_fwd_kernel(
             for d in cutlass.range_constexpr(cdim):
                 acc = cute.Float32(0.0)
                 for k in cutlass.range_constexpr(num_bases):
-                    acc = acc + bv[k] * coeffs[base_c + k * cdim + d]
+                    acc = acc + bv[k] * cute.Float32(coeffs[base_c + k * cdim + d])
                 out[idx * cdim + d] = acc
 
 
@@ -239,7 +239,7 @@ def _sh_bwd_kernel(
                     bvk = bv[k]
                     for d in cutlass.range_constexpr(cdim):
                         vo = vo_reg[d]
-                        s_vb = s_vb + vo * coeffs[base_c + k * cdim + d]
+                        s_vb = s_vb + vo * cute.Float32(coeffs[base_c + k * cdim + d])
                         gc_val = vo * bvk
                         if cutlass.const_expr(direct_coeff_store):
                             g_coeffs[base_c + k * cdim + d] = gc_val
@@ -548,7 +548,7 @@ def _sh_cute_bwd(
         direct_coeff_store,
     )
     gd, gc = bwd(d_flat, c_flat, m_arg, v_out.astype(jnp.float32).reshape(-1))
-    return gd, gc[:c_total_elems], None
+    return gd, gc[:c_total_elems].astype(c_flat.dtype), None
 
 
 _sh_cute_op.defvjp(_sh_cute_fwd, _sh_cute_bwd)
@@ -662,10 +662,10 @@ def _sh_dense_fwd_kernel(
                 base_0 = c_idx * cdim
                 base_n = c_idx * k_stride * cdim
                 for d in cutlass.range_constexpr(cdim):
-                    acc = bv[0] * c0[base_0 + d]
+                    acc = bv[0] * cute.Float32(c0[base_0 + d])
                     if cutlass.const_expr(degree >= 1):
                         for k in cutlass.range_constexpr(1, num_bases):
-                            acc = acc + bv[k] * cN[base_n + (k - 1) * cdim + d]
+                            acc = acc + bv[k] * cute.Float32(cN[base_n + (k - 1) * cdim + d])
                     if cutlass.const_expr(clamp_rgb):
                         acc = cute.max(acc + cute.Float32(0.5), cute.Float32(0.0))
                     out[idx * cdim + d] = acc
@@ -674,7 +674,7 @@ def _sh_dense_fwd_kernel(
                 for d in cutlass.range_constexpr(cdim):
                     acc = cute.Float32(0.0)
                     for k in cutlass.range_constexpr(num_bases):
-                        acc = acc + bv[k] * c0[base_c + k * cdim + d]
+                        acc = acc + bv[k] * cute.Float32(c0[base_c + k * cdim + d])
                     if cutlass.const_expr(clamp_rgb):
                         acc = cute.max(acc + cute.Float32(0.5), cute.Float32(0.0))
                     out[idx * cdim + d] = acc
@@ -863,7 +863,7 @@ def _sh_dense_bwd_kernel(
                     s_vb0 = cute.Float32(0.0)
                     for d in cutlass.range_constexpr(cdim):
                         vo = vo_reg[d]
-                        s_vb0 = s_vb0 + vo * c0[base_0 + d]
+                        s_vb0 = s_vb0 + vo * cute.Float32(c0[base_0 + d])
                         gc_val = vo * bv[0]
                         if cutlass.const_expr(zero_direct_c0):
                             gc0_reg[d] = gc_val
@@ -880,7 +880,7 @@ def _sh_dense_bwd_kernel(
                             off_k = base_n + (k - 1) * cdim
                             for d in cutlass.range_constexpr(cdim):
                                 vo = vo_reg[d]
-                                s_vb = s_vb + vo * cN[off_k + d]
+                                s_vb = s_vb + vo * cute.Float32(cN[off_k + d])
                                 if cutlass.const_expr(not skip_shN_grad):
                                     gc_val = vo * bv[k]
                                     if cutlass.const_expr(direct_coeff_store):
@@ -896,7 +896,7 @@ def _sh_dense_bwd_kernel(
                         bvk = bv[k]
                         for d in cutlass.range_constexpr(cdim):
                             vo = vo_reg[d]
-                            s_vb = s_vb + vo * c0[base_c + k * cdim + d]
+                            s_vb = s_vb + vo * cute.Float32(c0[base_c + k * cdim + d])
                             gc_val = vo * bvk
                             if cutlass.const_expr(direct_coeff_store):
                                 g_c0[base_c + k * cdim + d] = gc_val
@@ -1135,10 +1135,15 @@ def _sh_dense_fwd_coalesced_kernel(
             r = k // row_elems
             col = k - r * row_elems
             if s_active[r] != 0 and col < active_elems:
-                src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
-                s_c[r * sm_stride + col] = cute.arch.load(
-                    src_ptr + base_e + k, cutlass.Float32, cop="cs"
-                )
+                if cutlass.const_expr(c0.element_type == cutlass.Float32):
+                    src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
+                    s_c[r * sm_stride + col] = cute.arch.load(
+                        src_ptr + base_e + k, cutlass.Float32, cop="cs"
+                    )
+                else:
+                    s_c[r * sm_stride + col] = cute.Float32(
+                        cN[base_e + k] if cutlass.const_expr(split_sh) else c0[base_e + k]
+                    )
             k += 256
         cute.arch.sync_threads()
 
@@ -1149,7 +1154,7 @@ def _sh_dense_fwd_coalesced_kernel(
             bv_b = r * num_bases
             sc_b = r * sm_stride + d
             if cutlass.const_expr(split_sh):
-                acc = s_bv[bv_b] * c0[(g_base + r) * cdim + d]
+                acc = s_bv[bv_b] * cute.Float32(c0[(g_base + r) * cdim + d])
                 for kb in cutlass.range_constexpr(1, num_bases):
                     acc = acc + s_bv[bv_b + kb] * s_c[sc_b + (kb - 1) * cdim]
             else:
@@ -1327,10 +1332,15 @@ def _sh_dense_bwd_coalesced_kernel(
             r_k = k // row_elems
             col = k - r_k * row_elems
             if s_has_vo[r_k] != 0 and col < active_elems:
-                src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
-                s_c[r_k * sm_stride + col] = cute.arch.load(
-                    src_ptr + base_e + k, cutlass.Float32, cop="cs"
-                )
+                if cutlass.const_expr(c0.element_type == cutlass.Float32):
+                    src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
+                    s_c[r_k * sm_stride + col] = cute.arch.load(
+                        src_ptr + base_e + k, cutlass.Float32, cop="cs"
+                    )
+                else:
+                    s_c[r_k * sm_stride + col] = cute.Float32(
+                        cN[base_e + k] if cutlass.const_expr(split_sh) else c0[base_e + k]
+                    )
                 if cutlass.const_expr(need_bv):
                     band = col // cdim
                     d_k = col - band * cdim
@@ -1934,11 +1944,11 @@ def _sh_dense_cute_bwd(
         else jnp.broadcast_to(jnp.float32(0.0), ocam_flat.shape)
     )
     gcn_ret = (
-        gcn
+        gcn.astype(cn_flat.dtype)
         if (split_sh and not skip_shN_grad)
-        else jnp.broadcast_to(jnp.float32(0.0), cn_flat.shape)
+        else jnp.broadcast_to(jnp.asarray(0.0, dtype=cn_flat.dtype), cn_flat.shape)
     )
-    return gm_ret, go_ret, gc0, gcn_ret, None
+    return gm_ret, go_ret, gc0.astype(c0_flat.dtype), gcn_ret, None
 
 
 _sh_dense_cute_op.defvjp(_sh_dense_cute_fwd, _sh_dense_cute_bwd)
@@ -2041,17 +2051,25 @@ def spherical_harmonics_cute(
         ocam_flat = o_cam.astype(jnp.float32).reshape(-1)
         if is_split:
             sh0, shN = coeffs
-            c0_flat = sh0.astype(jnp.float32).reshape(-1)
+            c_dtype = (
+                sh0.dtype
+                if sh0.dtype == shN.dtype and sh0.dtype in (jnp.float32, jnp.float16, jnp.bfloat16)
+                else jnp.float32
+            )
+            c0_flat = sh0.astype(c_dtype).reshape(-1)
             cn_flat = (
-                shN.astype(jnp.float32).reshape(-1)
-                if shN.size > 0
-                else jnp.zeros((1,), dtype=jnp.float32)
+                shN.astype(c_dtype).reshape(-1) if shN.size > 0 else jnp.zeros((1,), dtype=c_dtype)
             )
             c0_elems = max(int(c0_flat.size), 1)
             cn_elems = max(int(cn_flat.size), 1)
         else:
-            c0_flat = coeffs.astype(jnp.float32).reshape(-1)
-            cn_flat = jnp.zeros((1,), dtype=jnp.float32)
+            c_dtype = (
+                coeffs.dtype
+                if coeffs.dtype in (jnp.float32, jnp.float16, jnp.bfloat16)
+                else jnp.float32
+            )
+            c0_flat = coeffs.astype(c_dtype).reshape(-1)
+            cn_flat = jnp.zeros((1,), dtype=c_dtype)
             c0_elems = max(int(c0_flat.size), 1)
             cn_elems = 1
 
@@ -2135,9 +2153,14 @@ def spherical_harmonics_cute(
         or (coeff_mode == 2 and m_count == n_gauss)
     )
 
+    c_dtype = (
+        coeffs_arr.dtype
+        if coeffs_arr.dtype in (jnp.float32, jnp.float16, jnp.bfloat16)
+        else jnp.float32
+    )
     out_flat = _sh_cute_op(
         dirs.astype(jnp.float32).reshape(-1),
-        coeffs_arr.astype(jnp.float32).reshape(-1),
+        coeffs_arr.astype(c_dtype).reshape(-1),
         mask_arg,
         m_count,
         c_total_elems,

@@ -11,6 +11,11 @@ from jax import Array
 
 from .._ops import adam as _selective_adam_op
 from ..losses import fused_l1_ssim_loss, opacity_reg_loss, scale_reg_loss
+from ..strategy.ops import (
+    DEFAULT_MCMC_OPACITY_K,
+    DEFAULT_MCMC_OPACITY_T,
+    _inject_noise_means,
+)
 
 _CANON_6 = ("means", "scales", "quats", "opacities", "sh0", "shN")
 
@@ -35,8 +40,11 @@ def build_compiled_train_step(
     is_bucketed: bool,
     fused6_backend: Literal["none", "cute", "pallas"],
     opt_hparams: tuple[tuple[str, float, float, float], ...],
+    enable_mcmc_noise: bool = False,
+    mcmc_noise_t: float = DEFAULT_MCMC_OPACITY_T,
+    mcmc_noise_k: float = DEFAULT_MCMC_OPACITY_K,
 ):
-    """Build a `@jax.jit` render + loss + SelectiveAdam + stats training step."""
+    """Build a `@jax.jit` render + loss + SelectiveAdam + stats/MCMC-noise training step."""
     scale_x = float(width) / 2.0 * float(c)
     scale_y = float(height) / 2.0 * float(c)
     inv_max_wh = 1.0 / float(max(width, height))
@@ -54,8 +62,41 @@ def build_compiled_train_step(
         and 0 <= sh_degree <= 4
     )
 
-    @functools.partial(jax.jit, donate_argnums=(0, 1, 2, 7, 8, 9))
-    def _compiled_step(
+    def _apply_mcmc_noise(
+        new_params: dict[str, Array],
+        active_mask: Array | None,
+        mcmc_noise_scale: Array,
+        mcmc_rng_key: Array,
+    ) -> tuple[dict[str, Array], Array]:
+        def _do_noise(operand):
+            m_cur, key_cur = operand
+            next_key, subkey = jax.random.split(key_cur)
+            m_noisy = _inject_noise_means(
+                m_cur,
+                new_params["scales"],
+                new_params["quats"],
+                new_params["opacities"],
+                subkey,
+                mcmc_noise_scale,
+                t=mcmc_noise_t,
+                k=mcmc_noise_k,
+                active_mask=active_mask,
+            )
+            return m_noisy, next_key
+
+        def _skip_noise(operand):
+            return operand
+
+        new_means, new_key = jax.lax.cond(
+            mcmc_noise_scale > 0.0,
+            _do_noise,
+            _skip_noise,
+            (new_params["means"], mcmc_rng_key),
+        )
+        new_params["means"] = new_means
+        return new_params, new_key
+
+    def _step_body(
         params: dict[str, Array],
         exp_avgs: dict[str, Array],
         exp_avg_sqs: dict[str, Array],
@@ -67,6 +108,8 @@ def build_compiled_train_step(
         count: Array,
         radii_stat: Array,
         n_active: Array,
+        mcmc_noise_scale: Array | None = None,
+        mcmc_rng_key: Array | None = None,
     ):
         carrier = None if is_2dgs else jnp.zeros((c, cap, 2), dtype=jnp.float32)
         grad2d_carrier = jnp.zeros((c, cap, 2), dtype=jnp.float32) if is_2dgs else None
@@ -226,6 +269,21 @@ def build_compiled_train_step(
                 new_params[k_name] = p_out[idx_k]
                 new_exp_avgs[k_name] = m_out[idx_k]
                 new_exp_avg_sqs[k_name] = v_out[idx_k]
+            if enable_mcmc_noise:
+                assert mcmc_noise_scale is not None and mcmc_rng_key is not None
+                new_params, new_rng_key = _apply_mcmc_noise(
+                    new_params, active_mask, mcmc_noise_scale, mcmc_rng_key
+                )
+                return (
+                    loss,
+                    new_params,
+                    new_exp_avgs,
+                    new_exp_avg_sqs,
+                    new_grad2d,
+                    new_count,
+                    new_radii_stat,
+                    new_rng_key,
+                )
             return (
                 loss,
                 new_params,
@@ -343,6 +401,22 @@ def build_compiled_train_step(
                 rad_2d = jnp.where(sel_2d, jnp.max(radii_f.reshape(-1, cap, 2), axis=-1), 0.0)
                 new_radii_stat = jnp.maximum(radii_stat, jnp.max(rad_2d, axis=0) * inv_max_wh)
 
+        if enable_mcmc_noise:
+            assert mcmc_noise_scale is not None and mcmc_rng_key is not None
+            new_params, new_rng_key = _apply_mcmc_noise(
+                new_params, active_mask, mcmc_noise_scale, mcmc_rng_key
+            )
+            return (
+                loss,
+                new_params,
+                new_exp_avgs,
+                new_exp_avg_sqs,
+                new_grad2d,
+                new_count,
+                new_radii_stat,
+                new_rng_key,
+            )
+
         return (
             loss,
             new_params,
@@ -351,6 +425,70 @@ def build_compiled_train_step(
             new_grad2d,
             new_count,
             new_radii_stat,
+        )
+
+    if enable_mcmc_noise:
+
+        @functools.partial(jax.jit, donate_argnums=(0, 1, 2, 7, 8, 9))
+        def _compiled_step_mcmc(
+            params: dict[str, Array],
+            exp_avgs: dict[str, Array],
+            exp_avg_sqs: dict[str, Array],
+            lrs: dict[str, Array],
+            viewmats: Array,
+            Ks: Array,
+            target_rgb: Array,
+            grad2d: Array,
+            count: Array,
+            radii_stat: Array,
+            n_active: Array,
+            mcmc_noise_scale: Array,
+            mcmc_rng_key: Array,
+        ):
+            return _step_body(
+                params,
+                exp_avgs,
+                exp_avg_sqs,
+                lrs,
+                viewmats,
+                Ks,
+                target_rgb,
+                grad2d,
+                count,
+                radii_stat,
+                n_active,
+                mcmc_noise_scale,
+                mcmc_rng_key,
+            )
+
+        return _compiled_step_mcmc
+
+    @functools.partial(jax.jit, donate_argnums=(0, 1, 2, 7, 8, 9))
+    def _compiled_step(
+        params: dict[str, Array],
+        exp_avgs: dict[str, Array],
+        exp_avg_sqs: dict[str, Array],
+        lrs: dict[str, Array],
+        viewmats: Array,
+        Ks: Array,
+        target_rgb: Array,
+        grad2d: Array,
+        count: Array,
+        radii_stat: Array,
+        n_active: Array,
+    ):
+        return _step_body(
+            params,
+            exp_avgs,
+            exp_avg_sqs,
+            lrs,
+            viewmats,
+            Ks,
+            target_rgb,
+            grad2d,
+            count,
+            radii_stat,
+            n_active,
         )
 
     return _compiled_step

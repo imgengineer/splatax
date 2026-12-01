@@ -239,7 +239,11 @@ def spherical_harmonics(
         and c_dim <= 16
         and (gaussian_ids is not None or means.shape[:-2] == viewmats.shape[:-3])
     )
-    if _use_cute(c_dtype) and sh_supported:
+    sh_cute_dtype_ok = _use_cute(means.dtype) and (
+        c_dtype in (jnp.float32, jnp.float16, jnp.bfloat16)
+        and (not isinstance(coeffs_arg, tuple) or coeffs_arg[0].dtype == coeffs_arg[1].dtype)
+    )
+    if sh_cute_dtype_ok and sh_supported:
         from .kernels.sh import spherical_harmonics_cute
 
         return spherical_harmonics_cute(
@@ -355,9 +359,8 @@ def fully_fused_projection(
     Ks = jnp.asarray(Ks)
     opacities = None if opacities is None else jnp.asarray(opacities)
 
-    proj_supported = (
-        not packed
-        and camera_model in ("pinhole", "ortho")
+    proj_base_supported = (
+        camera_model in ("pinhole", "ortho")
         and means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
         and (
             (covars is not None and covars.shape[: len(means.shape[:-2])] == means.shape[:-2])
@@ -369,7 +372,7 @@ def fully_fused_projection(
             )
         )
     )
-    if _use_cute(means.dtype) and proj_supported:
+    if _use_cute(means.dtype) and proj_base_supported:
         from .kernels.projection import fully_fused_projection_cute
 
         return fully_fused_projection_cute(
@@ -389,8 +392,9 @@ def fully_fused_projection(
             camera_model=camera_model,
             opacities=opacities,
             compute_cam_grad=_compute_cam_grad,
+            packed=packed,
         )
-    if _use_pallas(means.dtype) and proj_supported:
+    if _use_pallas(means.dtype) and (not packed) and proj_base_supported:
         from .pallas.projection import fully_fused_projection_pallas
 
         return fully_fused_projection_pallas(
@@ -466,7 +470,13 @@ def fully_fused_projection_with_ut(
     opacities = None if opacities is None else jnp.asarray(opacities)
     viewmats = jnp.asarray(viewmats)
     Ks = jnp.asarray(Ks)
-    ut_supported = (
+    batch_match = (
+        means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
+        and quats.shape[:-2] == means.shape[:-2]
+        and scales.shape[:-2] == means.shape[:-2]
+        and (opacities is None or opacities.shape[:-1] == means.shape[:-2])
+    )
+    ut_pinhole_fast = (
         camera_model == "pinhole"
         and radial_coeffs is None
         and tangential_coeffs is None
@@ -476,12 +486,9 @@ def fully_fused_projection_with_ut(
         and external_distortion_coeffs is None
         and RollingShutterType(rolling_shutter) == RollingShutterType.GLOBAL
         and viewmats_rs is None
-        and means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
-        and quats.shape[:-2] == means.shape[:-2]
-        and scales.shape[:-2] == means.shape[:-2]
-        and (opacities is None or opacities.shape[:-1] == means.shape[:-2])
+        and batch_match
     )
-    if _use_cute(means.dtype) and ut_supported:
+    if _use_cute(means.dtype) and ut_pinhole_fast:
         from .kernels.projection_ut import fully_fused_projection_ut_pinhole_cute
 
         ut = UnscentedTransformParameters() if ut_params is None else ut_params
@@ -506,7 +513,41 @@ def fully_fused_projection_with_ut(
             require_all_valid=bool(ut.require_all_sigma_points_valid),
             global_z_order=global_z_order,
         )
-    if _use_pallas(means.dtype) and ut_supported:
+    if _use_cute(means.dtype) and batch_match:
+        from .kernels.projection_ut import fully_fused_projection_ut_cute
+
+        ut = UnscentedTransformParameters() if ut_params is None else ut_params
+        return fully_fused_projection_ut_cute(
+            means,
+            quats,
+            scales,
+            opacities,
+            viewmats,
+            Ks,
+            width,
+            height,
+            eps2d=eps2d,
+            near_plane=near_plane,
+            far_plane=far_plane,
+            radius_clip=radius_clip,
+            calc_compensations=calc_compensations,
+            camera_model=camera_model,
+            radial_coeffs=radial_coeffs,
+            tangential_coeffs=tangential_coeffs,
+            thin_prism_coeffs=thin_prism_coeffs,
+            ftheta_coeffs=ftheta_coeffs,
+            lidar_coeffs=lidar_coeffs,
+            external_distortion_coeffs=external_distortion_coeffs,
+            rolling_shutter=rolling_shutter,
+            viewmats_rs=viewmats_rs,
+            ut_alpha=float(ut.alpha),
+            ut_beta=float(ut.beta),
+            ut_kappa=float(ut.kappa),
+            margin_factor=float(ut.in_image_margin_factor),
+            require_all_valid=bool(ut.require_all_sigma_points_valid),
+            global_z_order=global_z_order,
+        )
+    if _use_pallas(means.dtype) and ut_pinhole_fast:
         from .pallas.projection import fully_fused_projection_ut_pinhole_pallas
 
         ut = UnscentedTransformParameters() if ut_params is None else ut_params
@@ -582,13 +623,12 @@ def fully_fused_projection_2dgs(
     scales = jnp.asarray(scales)
     viewmats = jnp.asarray(viewmats)
     Ks = jnp.asarray(Ks)
-    proj2d_supported = (
-        not packed
-        and means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
+    proj2d_base_supported = (
+        means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
         and quats.shape[:-2] == means.shape[:-2]
         and scales.shape[:-2] == means.shape[:-2]
     )
-    if _use_cute(means.dtype) and proj2d_supported:
+    if _use_cute(means.dtype) and proj2d_base_supported:
         from .kernels.projection_2dgs import fully_fused_projection_2dgs_cute
 
         return fully_fused_projection_2dgs_cute(
@@ -603,8 +643,9 @@ def fully_fused_projection_2dgs(
             far_plane=far_plane,
             radius_clip=radius_clip,
             compute_cam_grad=_compute_cam_grad,
+            packed=packed,
         )
-    if _use_pallas(means.dtype) and proj2d_supported:
+    if _use_pallas(means.dtype) and (not packed) and proj2d_base_supported:
         from .pallas.projection import fully_fused_projection_2dgs_pallas
 
         return fully_fused_projection_2dgs_pallas(
@@ -719,7 +760,8 @@ def isect_tiles(
         max_isects=max_isects,
     )
     if _return_pair_count:
-        return (*res, None)
+        pair_count = jnp.sum(res[2] >= 0, dtype=jnp.int32).reshape(1)
+        return (*res, pair_count)
     return res
 
 
@@ -734,8 +776,29 @@ def isect_tiles_lidar(
     n_images: int | None = None,
     image_ids: Array | None = None,
     gaussian_ids: Array | None = None,
-) -> tuple[Array, Array, Array]:
-    return _isect_tiles_lidar(
+    *,
+    max_isects: int | None = None,
+    _skip_tail: bool = False,
+    _return_pair_count: bool = False,
+):
+    depths = jnp.asarray(depths)
+    if _use_cute(depths.dtype):
+        from .kernels.lidar import isect_tiles_lidar_cute
+
+        return isect_tiles_lidar_cute(
+            lidar,
+            means2d,
+            radii,
+            depths,
+            sort=sort,
+            packed=packed,
+            n_images=n_images,
+            image_ids=image_ids,
+            max_isects=max_isects,
+            skip_tail=_skip_tail,
+            return_pair_count=_return_pair_count,
+        )
+    res = _isect_tiles_lidar(
         lidar,
         means2d,
         radii,
@@ -746,7 +809,12 @@ def isect_tiles_lidar(
         n_images=n_images,
         image_ids=image_ids,
         gaussian_ids=gaussian_ids,
+        max_isects=max_isects,
     )
+    if _return_pair_count:
+        pair_count = jnp.sum(res[2] >= 0, dtype=jnp.int32).reshape(1)
+        return (*res, pair_count)
+    return res
 
 
 def isect_offset_encode(
@@ -798,6 +866,24 @@ def isect_tiles_sparse(
     tile_height: int,
     image_ids: Array | None = None,
 ) -> tuple[Array, Array]:
+    means2d = jnp.asarray(means2d)
+    radii = jnp.asarray(radii)
+    depths = jnp.asarray(depths)
+    if _use_cute(depths.dtype):
+        from .kernels.sparse import isect_tiles_sparse_cute
+
+        return isect_tiles_sparse_cute(
+            means2d,
+            radii,
+            depths,
+            tile_mask,
+            active_tiles,
+            n_images,
+            tile_size,
+            tile_width,
+            tile_height,
+            image_ids=image_ids,
+        )
     return _isect_tiles_sparse(
         means2d,
         radii,
@@ -917,11 +1003,41 @@ def rasterize_to_pixels_sparse(
     packed: bool = False,
     absgrad: bool = False,
 ) -> tuple[Array, Array]:
+    means2d = jnp.asarray(means2d)
+    conics = jnp.asarray(conics)
+    colors = jnp.asarray(colors)
+    opacities = jnp.asarray(opacities)
+    cdim = int(colors.shape[-1])
+    if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
+        from .kernels.sparse import rasterize_to_pixels_sparse_cute
+
+        return rasterize_to_pixels_sparse_cute(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            image_ids,
+            active_tiles,
+            tile_offsets,
+            flatten_ids,
+            tile_pixel_mask,
+            tile_pixel_cumsum,
+            pixel_map,
+            image_width,
+            image_height,
+            tile_size,
+            tile_width,
+            tile_height,
+            backgrounds=backgrounds,
+            masks=masks,
+            packed=packed,
+            absgrad=absgrad,
+        )
     return _rasterize_to_pixels_sparse(
-        jnp.asarray(means2d),
-        jnp.asarray(conics),
-        jnp.asarray(colors),
-        jnp.asarray(opacities),
+        means2d,
+        conics,
+        colors,
+        opacities,
         image_ids,
         active_tiles,
         tile_offsets,
@@ -975,6 +1091,7 @@ def rasterize_to_pixels_eval3d_extra(
     unsafe_masked_tile_outputs: bool = False,
     *,
     _pair_count: Array | None = None,
+    _compute_cam_grad: bool = True,
 ):
     means = jnp.asarray(means)
     quats = jnp.asarray(quats)
@@ -984,6 +1101,54 @@ def rasterize_to_pixels_eval3d_extra(
     viewmats = jnp.asarray(viewmats)
     Ks = jnp.asarray(Ks)
     cdim = int(colors.shape[-1])
+    if (
+        _use_cute(colors.dtype)
+        and camera_model == "lidar"
+        and lidar_coeffs is not None
+        and cdim <= 64
+        and int(means.shape[-2]) > 0
+    ):
+        from .kernels.lidar import rasterize_eval3d_lidar_cute
+
+        ray_o, ray_d, ray_valid = _eval3d_rays(
+            viewmats,
+            Ks,
+            image_width,
+            image_height,
+            camera_model,
+            rays,
+            radial_coeffs,
+            tangential_coeffs,
+            thin_prism_coeffs,
+            ftheta_coeffs,
+            lidar_coeffs,
+            external_distortion_coeffs,
+            rolling_shutter,
+            viewmats_rs,
+        )
+        return rasterize_eval3d_lidar_cute(
+            means,
+            quats,
+            scales,
+            colors,
+            opacities,
+            ray_o,
+            ray_d,
+            ray_valid,
+            lidar_coeffs,
+            image_width,
+            image_height,
+            isect_offsets,
+            flatten_ids,
+            backgrounds=backgrounds,
+            masks=masks,
+            use_hit_distance=use_hit_distance,
+            return_normals=return_normals,
+            return_sample_counts=return_sample_counts,
+            return_last_ids=return_last_ids,
+            pair_count=_pair_count,
+            compute_ray_grad=(_compute_cam_grad or rays is not None),
+        )
     use_cute_eval3d = (
         _use_cute(colors.dtype)
         and tile_size <= 16
@@ -1058,6 +1223,7 @@ def rasterize_to_pixels_eval3d_extra(
                 return_last_ids=return_last_ids,
                 pinhole_cam=pinhole_cam,
                 pair_count=_pair_count,
+                **({"compute_ray_grad": bool(_compute_cam_grad)} if use_cute_eval3d else {}),
             )
 
         ray_o, ray_d, ray_valid = _eval3d_rays(
@@ -1097,6 +1263,11 @@ def rasterize_to_pixels_eval3d_extra(
             return_sample_counts=return_sample_counts,
             return_last_ids=return_last_ids,
             pair_count=_pair_count,
+            **(
+                {"compute_ray_grad": bool(_compute_cam_grad or rays is not None)}
+                if use_cute_eval3d
+                else {}
+            ),
         )
     return _rasterize_to_pixels_eval3d_extra(
         means,
@@ -1300,6 +1471,23 @@ def rasterize_to_indices_in_range(
     isect_offsets: Array,
     flatten_ids: Array,
 ) -> tuple[Array, Array, Array]:
+    means2d = jnp.asarray(means2d)
+    if _use_cute(means2d.dtype) and tile_size <= 16:
+        from .kernels.sparse import rasterize_to_indices_in_range_cute
+
+        return rasterize_to_indices_in_range_cute(
+            range_start,
+            range_end,
+            transmittances,
+            means2d,
+            conics,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+        )
     return _rasterize_to_indices_in_range(
         range_start,
         range_end,
@@ -1328,6 +1516,23 @@ def rasterize_to_indices_in_range_2dgs(
     isect_offsets: Array,
     flatten_ids: Array,
 ) -> tuple[Array, Array, Array]:
+    means2d = jnp.asarray(means2d)
+    if _use_cute(means2d.dtype) and tile_size <= 16:
+        from .kernels.sparse import rasterize_to_indices_in_range_2dgs_cute
+
+        return rasterize_to_indices_in_range_2dgs_cute(
+            range_start,
+            range_end,
+            transmittances,
+            means2d,
+            ray_transforms,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+        )
     return _rasterize_to_indices_in_range_2dgs(
         range_start,
         range_end,
@@ -1354,6 +1559,21 @@ def rasterize_num_contributing_gaussians(
     flatten_ids: Array,
     packed: bool = False,
 ) -> tuple[Array, Array]:
+    means2d = jnp.asarray(means2d)
+    if _use_cute(means2d.dtype) and tile_size <= 16:
+        from .kernels.sparse import rasterize_num_contributing_gaussians_cute
+
+        return rasterize_num_contributing_gaussians_cute(
+            means2d,
+            conics,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            tile_offsets,
+            flatten_ids,
+            packed=packed,
+        )
     return _rasterize_num_contributing_gaussians(
         means2d,
         conics,
@@ -1384,6 +1604,27 @@ def rasterize_num_contributing_gaussians_sparse(
     tile_height: int,
     packed: bool = False,
 ) -> tuple[Array, Array]:
+    means2d = jnp.asarray(means2d)
+    if _use_cute(means2d.dtype) and tile_size <= 16:
+        from .kernels.sparse import rasterize_num_contributing_gaussians_sparse_cute
+
+        return rasterize_num_contributing_gaussians_sparse_cute(
+            means2d,
+            conics,
+            opacities,
+            active_tiles,
+            tile_offsets,
+            flatten_ids,
+            tile_pixel_mask,
+            tile_pixel_cumsum,
+            pixel_map,
+            image_width,
+            image_height,
+            tile_size,
+            tile_width,
+            tile_height,
+            packed=packed,
+        )
     return _rasterize_num_contributing_gaussians_sparse(
         means2d,
         conics,
@@ -1415,6 +1656,22 @@ def rasterize_contributing_gaussian_ids(
     num_contributing_gaussians: Array,
     packed: bool = False,
 ) -> tuple[Array, Array]:
+    means2d = jnp.asarray(means2d)
+    if _use_cute(means2d.dtype) and tile_size <= 16:
+        from .kernels.sparse import rasterize_contributing_gaussian_ids_cute
+
+        return rasterize_contributing_gaussian_ids_cute(
+            means2d,
+            conics,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            tile_offsets,
+            flatten_ids,
+            num_contributing_gaussians,
+            packed=packed,
+        )
     return _rasterize_contributing_gaussian_ids(
         means2d,
         conics,
@@ -1447,6 +1704,28 @@ def rasterize_contributing_gaussian_ids_sparse(
     tile_height: int,
     packed: bool = False,
 ) -> tuple[Array, Array]:
+    means2d = jnp.asarray(means2d)
+    if _use_cute(means2d.dtype) and tile_size <= 16:
+        from .kernels.sparse import rasterize_contributing_gaussian_ids_sparse_cute
+
+        return rasterize_contributing_gaussian_ids_sparse_cute(
+            means2d,
+            conics,
+            opacities,
+            active_tiles,
+            tile_offsets,
+            flatten_ids,
+            tile_pixel_mask,
+            tile_pixel_cumsum,
+            pixel_map,
+            num_contributing_gaussians,
+            image_width,
+            image_height,
+            tile_size,
+            tile_width,
+            tile_height,
+            packed=packed,
+        )
     return _rasterize_contributing_gaussian_ids_sparse(
         means2d,
         conics,
@@ -1479,6 +1758,22 @@ def rasterize_top_contributing_gaussian_ids(
     num_depth_samples: int,
     packed: bool = False,
 ) -> tuple[Array, Array]:
+    means2d = jnp.asarray(means2d)
+    if _use_cute(means2d.dtype) and tile_size <= 16 and num_depth_samples <= 32:
+        from .kernels.sparse import rasterize_top_contributing_gaussian_ids_cute
+
+        return rasterize_top_contributing_gaussian_ids_cute(
+            means2d,
+            conics,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            tile_offsets,
+            flatten_ids,
+            num_depth_samples,
+            packed=packed,
+        )
     return _rasterize_top_contributing_gaussian_ids(
         means2d,
         conics,
@@ -1511,6 +1806,28 @@ def rasterize_top_contributing_gaussian_ids_sparse(
     tile_height: int,
     packed: bool = False,
 ) -> tuple[Array, Array]:
+    means2d = jnp.asarray(means2d)
+    if _use_cute(means2d.dtype) and tile_size <= 16 and num_depth_samples <= 32:
+        from .kernels.sparse import rasterize_top_contributing_gaussian_ids_sparse_cute
+
+        return rasterize_top_contributing_gaussian_ids_sparse_cute(
+            means2d,
+            conics,
+            opacities,
+            active_tiles,
+            tile_offsets,
+            flatten_ids,
+            tile_pixel_mask,
+            tile_pixel_cumsum,
+            pixel_map,
+            num_depth_samples,
+            image_width,
+            image_height,
+            tile_size,
+            tile_width,
+            tile_height,
+            packed=packed,
+        )
     return _rasterize_top_contributing_gaussian_ids_sparse(
         means2d,
         conics,

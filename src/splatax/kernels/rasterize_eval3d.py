@@ -39,9 +39,9 @@ def _should_use_aos_eval3d(
     n_isects: int,
     save_bwd_state: bool,
 ) -> bool:
-    """Gate precomputed AoS packing for 16x16 Eval3D tiles with cdim <= 4."""
+    """Gate precomputed AoS packing for 8x8 and 16x16 Eval3D tiles with cdim <= 4."""
     return (
-        tile_size == 16
+        tile_size in (8, 16)
         and cdim <= 4
         and bn_count > 0
         and in_count > 0
@@ -91,6 +91,53 @@ def _flush_4w_field(
     )
     if v != 0.0:
         _red_add_gpu(ptr_out, v)
+
+
+@cute.jit
+def _flush_pinhole_cam_grad_warp(
+    g_ro: cute.Tensor,
+    cam_base,
+    lane,
+    gp0,
+    gp1,
+    gp2,
+    gp3,
+    gp4,
+    gp5,
+    gp6,
+    gp7,
+    gp8,
+    gp9,
+    gp10,
+    gp11,
+    gp12,
+    gp13,
+    gp14,
+    gp15,
+):
+    """Warp-reduce and emit 16 pinhole_cam gradients via red.gpu."""
+    vals = [
+        gp0,
+        gp1,
+        gp2,
+        gp3,
+        gp4,
+        gp5,
+        gp6,
+        gp7,
+        gp8,
+        gp9,
+        gp10,
+        gp11,
+        gp12,
+        gp13,
+        gp14,
+        gp15,
+    ]
+    for j in cutlass.range_constexpr(16):
+        s = _warp_sum(vals[j])
+        if lane == 0 and s != cute.Float32(0.0):
+            _red_add_gpu(g_ro.iterator + cam_base + j, s)
 
 
 @cute.kernel
@@ -240,6 +287,7 @@ def _forward_eval3d_multipix_kernel(
     n_images: int,
     width: int,
     height: int,
+    tile_size: cutlass.Constexpr,
     tiles_x: int,
     tiles_y: int,
     n_isects: int,
@@ -253,12 +301,13 @@ def _forward_eval3d_multipix_kernel(
     save_bwd_state: cutlass.Constexpr,
     fwd_stride: cutlass.Constexpr,
 ):
-    """4-warp 2-pixel/lane 16x16 Eval3D forward kernel with double-buffered cp.async AoS."""
+    """1-warp (8x8) or 4-warp (16x16) 2-pixel/lane Eval3D fwd with double-buffered cp.async AoS."""
     tid, _, _ = cute.arch.thread_idx()
     tile_global, _, _ = cute.arch.block_idx()
     lane = tid % 32
     warp = tid // 32
 
+    n_warps: cutlass.Constexpr = 4 if tile_size == 16 else 1
     fwd_batch: cutlass.Constexpr = 32
     n_vecs: cutlass.Constexpr = fwd_stride // 4
     n_col_stored: cutlass.Constexpr = cdim - 1 if use_hit_distance else cdim
@@ -293,8 +342,8 @@ def _forward_eval3d_multipix_kernel(
         cutlass.Float32, cute.make_layout(2 * fwd_batch * fwd_stride), byte_alignment=16
     )
 
-    px = tx * 16 + (warp & 1) * 8 + (lane & 7)
-    py0 = ty * 16 + (warp >> 1) * 8 + (lane >> 3) * 2
+    px = tx * tile_size + (warp & 1) * 8 + (lane & 7)
+    py0 = ty * tile_size + (warp >> 1) * 8 + (lane >> 3) * 2
 
     in_img_a = cute.make_rmem_tensor(2, cutlass.Int32)
     done_a = cute.make_rmem_tensor(2, cutlass.Int32)
@@ -399,7 +448,7 @@ def _forward_eval3d_multipix_kernel(
                 sm0 = lane * fwd_stride
                 gf0 = fg0 * fwd_stride
                 for v in cutlass.range_constexpr(n_vecs):
-                    if v % 4 == warp:
+                    if v % n_warps == warp:
                         _cp_async_16(
                             s_fwd.iterator + sm0 + v * 4,
                             packed_fwd.iterator + gf0 + v * 4,
@@ -428,7 +477,7 @@ def _forward_eval3d_multipix_kernel(
                         sm_n = (nxt_off + lane) * fwd_stride
                         gf_n = fg_n * fwd_stride
                         for v in cutlass.range_constexpr(n_vecs):
-                            if v % 4 == warp:
+                            if v % n_warps == warp:
                                 _cp_async_16(
                                     s_fwd.iterator + sm_n + v * 4,
                                     packed_fwd.iterator + gf_n + v * 4,
@@ -1081,6 +1130,8 @@ def _backward_eval3d_kernel(
     g_colors: cute.Tensor,
     g_opacities: cute.Tensor,
     g_bg: cute.Tensor,
+    g_ro: cute.Tensor,
+    g_rd: cute.Tensor,
     n_images: int,
     n_cameras: int,
     n_gauss_per_batch: int,
@@ -1097,6 +1148,7 @@ def _backward_eval3d_kernel(
     return_normals: cutlass.Constexpr,
     pinhole_inline: cutlass.Constexpr,
     block_sz: cutlass.Constexpr,
+    compute_ray_grad: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     tile_global, _, _ = cute.arch.block_idx()
@@ -1159,6 +1211,12 @@ def _backward_eval3d_kernel(
     buf_n0 = cute.Float32(0.0)
     buf_n1 = cute.Float32(0.0)
     buf_n2 = cute.Float32(0.0)
+    gro_acc0 = cute.Float32(0.0)
+    gro_acc1 = cute.Float32(0.0)
+    gro_acc2 = cute.Float32(0.0)
+    grd_acc0 = cute.Float32(0.0)
+    grd_acc1 = cute.Float32(0.0)
+    grd_acc2 = cute.Float32(0.0)
 
     vr = cute.make_rmem_tensor(cdim, cutlass.Float32)
     buf = cute.make_rmem_tensor(cdim, cutlass.Float32)
@@ -1501,6 +1559,14 @@ def _backward_eval3d_kernel(
                         gm1 = -(r10 * vrtd0 + r11 * vrtd1 + r12 * vrtd2)
                         gm2 = -(r20 * vrtd0 + r21 * vrtd1 + r22 * vrtd2)
 
+                        if cutlass.const_expr(compute_ray_grad):
+                            gro_acc0 = gro_acc0 - gm0
+                            gro_acc1 = gro_acc1 - gm1
+                            gro_acc2 = gro_acc2 - gm2
+                            grd_acc0 = grd_acc0 + (r00 * vrtr0 + r01 * vrtr1 + r02 * vrtr2)
+                            grd_acc1 = grd_acc1 + (r10 * vrtr0 + r11 * vrtr1 + r12 * vrtr2)
+                            grd_acc2 = grd_acc2 + (r20 * vrtr0 + r21 * vrtr1 + r22 * vrtr2)
+
                         vr00 = d0 * vrtd0 + rd0 * vrtr0
                         vr01 = d0 * vrtd1 + rd0 * vrtr1
                         vr02 = d0 * vrtd2 + rd0 * vrtr2
@@ -1598,6 +1664,99 @@ def _backward_eval3d_kernel(
         cute.arch.sync_threads()
         chunk_end = chunk_start
 
+    if cutlass.const_expr(compute_ray_grad):
+        if cutlass.const_expr(pinhole_inline):
+            gp0 = cute.Float32(0.0)
+            gp1 = cute.Float32(0.0)
+            gp2 = cute.Float32(0.0)
+            gp3 = cute.Float32(0.0)
+            gp4 = cute.Float32(0.0)
+            gp5 = cute.Float32(0.0)
+            gp6 = cute.Float32(0.0)
+            gp7 = cute.Float32(0.0)
+            gp8 = cute.Float32(0.0)
+            gp9 = cute.Float32(0.0)
+            gp10 = cute.Float32(0.0)
+            gp11 = cute.Float32(0.0)
+            gp12 = cute.Float32(0.0)
+            gp13 = cute.Float32(0.0)
+            gp14 = cute.Float32(0.0)
+            gp15 = cute.Float32(0.0)
+            if in_image and pix_ray_ok:
+                cb = img_id * 16
+                inv_fx_c = ray_o[cb + 12]
+                inv_fy_c = ray_o[cb + 13]
+                cx_c = ray_o[cb + 14]
+                cy_c = ray_o[cb + 15]
+                dx_p = cute.Float32(px) + cute.Float32(0.5) - cx_c
+                dy_p = cute.Float32(py) + cute.Float32(0.5) - cy_c
+                u0 = dx_p * inv_fx_c
+                u1 = dy_p * inv_fy_c
+                inv_d = cute.rsqrt(u0 * u0 + u1 * u1 + cute.Float32(1.0))
+                dc0 = u0 * inv_d
+                dc1 = u1 * inv_d
+                dc2 = inv_d
+                cr0_c = ray_o[cb + 3]
+                cr1_c = ray_o[cb + 4]
+                cr2_c = ray_o[cb + 5]
+                cr3_c = ray_o[cb + 6]
+                cr4_c = ray_o[cb + 7]
+                cr5_c = ray_o[cb + 8]
+                cr6_c = ray_o[cb + 9]
+                cr7_c = ray_o[cb + 10]
+                cr8_c = ray_o[cb + 11]
+                gp0 = gro_acc0
+                gp1 = gro_acc1
+                gp2 = gro_acc2
+                gp3 = grd_acc0 * dc0
+                gp4 = grd_acc0 * dc1
+                gp5 = grd_acc0 * dc2
+                gp6 = grd_acc1 * dc0
+                gp7 = grd_acc1 * dc1
+                gp8 = grd_acc1 * dc2
+                gp9 = grd_acc2 * dc0
+                gp10 = grd_acc2 * dc1
+                gp11 = grd_acc2 * dc2
+                g_dc0 = cr0_c * grd_acc0 + cr3_c * grd_acc1 + cr6_c * grd_acc2
+                g_dc1 = cr1_c * grd_acc0 + cr4_c * grd_acc1 + cr7_c * grd_acc2
+                g_dc2 = cr2_c * grd_acc0 + cr5_c * grd_acc1 + cr8_c * grd_acc2
+                dot_gdc = g_dc0 * dc0 + g_dc1 * dc1 + g_dc2 * dc2
+                g_u0 = (g_dc0 - dot_gdc * dc0) * inv_d
+                g_u1 = (g_dc1 - dot_gdc * dc1) * inv_d
+                gp12 = g_u0 * dx_p
+                gp13 = g_u1 * dy_p
+                gp14 = -g_u0 * inv_fx_c
+                gp15 = -g_u1 * inv_fy_c
+            _flush_pinhole_cam_grad_warp(
+                g_ro,
+                img_id * 16,
+                lane,
+                gp0,
+                gp1,
+                gp2,
+                gp3,
+                gp4,
+                gp5,
+                gp6,
+                gp7,
+                gp8,
+                gp9,
+                gp10,
+                gp11,
+                gp12,
+                gp13,
+                gp14,
+                gp15,
+            )
+        else:
+            if in_image and pix_ray_ok:
+                g_ro[pix_idx * 3] = gro_acc0
+                g_ro[pix_idx * 3 + 1] = gro_acc1
+                g_ro[pix_idx * 3 + 2] = gro_acc2
+                g_rd[pix_idx * 3] = grd_acc0
+                g_rd[pix_idx * 3 + 1] = grd_acc1
+                g_rd[pix_idx * 3 + 2] = grd_acc2
+
 
 @cute.kernel
 def _backward_eval3d_fused_kernel(
@@ -1621,10 +1780,13 @@ def _backward_eval3d_fused_kernel(
     g_colors: cute.Tensor,
     g_opacities: cute.Tensor,
     g_bg: cute.Tensor,
+    g_ro: cute.Tensor,
+    g_rd: cute.Tensor,
     n_cameras: int,
     n_gauss_per_batch: int,
     width: int,
     height: int,
+    tile_size: cutlass.Constexpr,
     tiles_x: int,
     tiles_y: int,
     cdim: cutlass.Constexpr,
@@ -1634,13 +1796,15 @@ def _backward_eval3d_fused_kernel(
     return_normals: cutlass.Constexpr,
     pinhole_inline: cutlass.Constexpr,
     fwd_stride: cutlass.Constexpr,
+    compute_ray_grad: cutlass.Constexpr,
 ):
-    """4-warp 2-pixel/lane 16x16 Eval3D bwd: double-buffered cp.async AoS + SMEM warp-merge."""
+    """1-warp (8x8) or 4-warp (16x16) 2-pixel/lane Eval3D bwd: cp.async AoS + SMEM warp-merge."""
     tid, _, _ = cute.arch.thread_idx()
     tile_global, _, _ = cute.arch.block_idx()
     lane = tid % 32
     warp = tid // 32
 
+    n_warps: cutlass.Constexpr = 4 if tile_size == 16 else 1
     chunk_sz: cutlass.Constexpr = 32
     n_vecs_fwd: cutlass.Constexpr = fwd_stride // 4
     n_col_stored: cutlass.Constexpr = cdim - 1 if use_hit_distance else cdim
@@ -1658,12 +1822,14 @@ def _backward_eval3d_fused_kernel(
         cutlass.Float32, cute.make_layout(2 * chunk_sz * 16), byte_alignment=16
     )
     s_wgrad = smem.allocate_tensor(
-        cutlass.Float32, cute.make_layout(4 * chunk_sz * n_fields), byte_alignment=16
+        cutlass.Float32, cute.make_layout(n_warps * chunk_sz * n_fields), byte_alignment=16
     )
-    s_whit = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4 * chunk_sz), byte_alignment=16)
-    s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4))
+    s_whit = smem.allocate_tensor(
+        cutlass.Int32, cute.make_layout(n_warps * chunk_sz), byte_alignment=16
+    )
+    s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(n_warps))
 
-    # Block has 128 threads == 4 * chunk_sz; cleared before the pre-chunk sync_threads().
+    # Block has n_warps * 32 == n_warps * chunk_sz threads; cleared before pre-chunk sync_threads().
     s_whit[tid] = cutlass.Int32(0)
 
     num_tiles_per_img = tiles_x * tiles_y
@@ -1740,9 +1906,17 @@ def _backward_eval3d_fused_kernel(
     bn2_a = cute.make_rmem_tensor(rn_sz, cutlass.Float32)
     vr = cute.make_rmem_tensor((2, cdim), cutlass.Float32)
     buf = cute.make_rmem_tensor((2, cdim), cutlass.Float32)
+    rg_sz: cutlass.Constexpr = 2 if compute_ray_grad else 1
+    gro_acc0_a = cute.make_rmem_tensor(rg_sz, cutlass.Float32)
+    gro_acc1_a = cute.make_rmem_tensor(rg_sz, cutlass.Float32)
+    gro_acc2_a = cute.make_rmem_tensor(rg_sz, cutlass.Float32)
+    grd_acc0_a = cute.make_rmem_tensor(rg_sz, cutlass.Float32)
+    grd_acc1_a = cute.make_rmem_tensor(rg_sz, cutlass.Float32)
+    grd_acc2_a = cute.make_rmem_tensor(rg_sz, cutlass.Float32)
+    pix_ok_a = cute.make_rmem_tensor(rg_sz, cutlass.Int32)
 
-    px = tx * 16 + (warp & 1) * 8 + (lane & 7)
-    py0 = ty * 16 + (warp >> 1) * 8 + (lane >> 3) * 2
+    px = tx * tile_size + (warp & 1) * 8 + (lane & 7)
+    py0 = ty * tile_size + (warp >> 1) * 8 + (lane >> 3) * 2
 
     my_max = cutlass.Int32(-1)
     for p in cutlass.range_constexpr(2):
@@ -1754,6 +1928,14 @@ def _backward_eval3d_fused_kernel(
         rd0_a[p] = cute.Float32(0.0)
         rd1_a[p] = cute.Float32(0.0)
         rd2_a[p] = cute.Float32(1.0)
+        if cutlass.const_expr(compute_ray_grad):
+            gro_acc0_a[p] = cute.Float32(0.0)
+            gro_acc1_a[p] = cute.Float32(0.0)
+            gro_acc2_a[p] = cute.Float32(0.0)
+            grd_acc0_a[p] = cute.Float32(0.0)
+            grd_acc1_a[p] = cute.Float32(0.0)
+            grd_acc2_a[p] = cute.Float32(0.0)
+            pix_ok_a[p] = cutlass.Int32(0)
         if cutlass.const_expr(not pinhole_inline):
             ro0_a[p] = cute.Float32(0.0)
             ro1_a[p] = cute.Float32(0.0)
@@ -1782,6 +1964,8 @@ def _backward_eval3d_fused_kernel(
             tf_vabg_a[p] = tf * (v_alpha[pix_idx] - bg_dot)
             ray_ok_b = True if cutlass.const_expr(pinhole_inline) else (ray_valid[pix_idx] != 0)
             if tile_enabled and ray_ok_b:
+                if cutlass.const_expr(compute_ray_grad):
+                    pix_ok_a[p] = cutlass.Int32(1)
                 ll = last_local_buf[pix_idx]
                 last_a[p] = ll
                 my_max = cute.max(my_max, ll)
@@ -1814,10 +1998,13 @@ def _backward_eval3d_fused_kernel(
                 _red_add_gpu(g_bg.iterator + img_id * cdim + c, bg_grad)
 
     warp_max = cute.arch.warp_redux_sync(my_max, "max")
-    if lane == 0:
-        s_wmax[warp] = warp_max
-    cute.arch.sync_threads()
-    block_max = cute.max(cute.max(s_wmax[0], s_wmax[1]), cute.max(s_wmax[2], s_wmax[3]))
+    if cutlass.const_expr(n_warps == 1):
+        block_max = warp_max
+    else:
+        if lane == 0:
+            s_wmax[warp] = warp_max
+        cute.arch.sync_threads()
+        block_max = cute.max(cute.max(s_wmax[0], s_wmax[1]), cute.max(s_wmax[2], s_wmax[3]))
 
     gc_local = cute.make_rmem_tensor(max(n_col_stored, 1), cutlass.Float32)
 
@@ -1841,15 +2028,17 @@ def _backward_eval3d_fused_kernel(
                 sm_f0 = lane * fwd_stride
                 gf0 = fg0 * fwd_stride
                 for v in cutlass.range_constexpr(n_vecs_fwd):
-                    if v % 4 == warp:
+                    if v % n_warps == warp:
                         _cp_async_16(
                             s_fwd.iterator + sm_f0 + v * 4,
                             packed_fwd.iterator + gf0 + v * 4,
                         )
-                _cp_async_16(
-                    s_bwd.iterator + lane * 16 + warp * 4,
-                    packed_bwd.iterator + bg0 * 16 + warp * 4,
-                )
+                for vb in cutlass.range_constexpr(4):
+                    if vb % n_warps == warp:
+                        _cp_async_16(
+                            s_bwd.iterator + lane * 16 + vb * 4,
+                            packed_bwd.iterator + bg0 * 16 + vb * 4,
+                        )
         cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
@@ -1879,15 +2068,17 @@ def _backward_eval3d_fused_kernel(
                         sm_fn = (nxt_off + lane) * fwd_stride
                         gf_n = fg_n * fwd_stride
                         for v in cutlass.range_constexpr(n_vecs_fwd):
-                            if v % 4 == warp:
+                            if v % n_warps == warp:
                                 _cp_async_16(
                                     s_fwd.iterator + sm_fn + v * 4,
                                     packed_fwd.iterator + gf_n + v * 4,
                                 )
-                        _cp_async_16(
-                            s_bwd.iterator + (nxt_off + lane) * 16 + warp * 4,
-                            packed_bwd.iterator + bg_n * 16 + warp * 4,
-                        )
+                        for vb in cutlass.range_constexpr(4):
+                            if vb % n_warps == warp:
+                                _cp_async_16(
+                                    s_bwd.iterator + (nxt_off + lane) * 16 + vb * 4,
+                                    packed_bwd.iterator + bg_n * 16 + vb * 4,
+                                )
                 cute.arch.cp_async_commit_group()
 
             cur_off = cur * chunk_sz
@@ -2110,6 +2301,26 @@ def _backward_eval3d_fused_kernel(
                                             v_grdr1 = (v_grd1 - dot_vg * grd1) * grd_inv
                                             v_grdr2 = (v_grd2 - dot_vg * grd2) * grd_inv
 
+                                            if cutlass.const_expr(compute_ray_grad):
+                                                gro_acc0_a[p] = gro_acc0_a[p] + (
+                                                    rs00 * v_gro0 + rs10 * v_gro1 + rs20 * v_gro2
+                                                )
+                                                gro_acc1_a[p] = gro_acc1_a[p] + (
+                                                    rs01 * v_gro0 + rs11 * v_gro1 + rs21 * v_gro2
+                                                )
+                                                gro_acc2_a[p] = gro_acc2_a[p] + (
+                                                    rs02 * v_gro0 + rs12 * v_gro1 + rs22 * v_gro2
+                                                )
+                                                grd_acc0_a[p] = grd_acc0_a[p] + (
+                                                    rs00 * v_grdr0 + rs10 * v_grdr1 + rs20 * v_grdr2
+                                                )
+                                                grd_acc1_a[p] = grd_acc1_a[p] + (
+                                                    rs01 * v_grdr0 + rs11 * v_grdr1 + rs21 * v_grdr2
+                                                )
+                                                grd_acc2_a[p] = grd_acc2_a[p] + (
+                                                    rs02 * v_grdr0 + rs12 * v_grdr1 + rs22 * v_grdr2
+                                                )
+
                                             acc_vgro0 = acc_vgro0 + v_gro0
                                             acc_vgro1 = acc_vgro1 + v_gro1
                                             acc_vgro2 = acc_vgro2 + v_gro2
@@ -2282,179 +2493,206 @@ def _backward_eval3d_fused_kernel(
             cute.arch.sync_threads()
 
             if lane < chunk_len:
-                h0 = s_whit[lane]
-                h1 = s_whit[chunk_sz + lane]
-                h2 = s_whit[2 * chunk_sz + lane]
-                h3 = s_whit[3 * chunk_sz + lane]
-                if h0 != 0 or h1 != 0 or h2 != 0 or h3 != 0:
-                    fg_out = s_fgid[cur_off + lane]
-                    if fg_out >= 0:
-                        bg_out = s_bgid[cur_off + lane]
-                        w0 = lane * n_fields
-                        w1 = (chunk_sz + lane) * n_fields
-                        w2 = (2 * chunk_sz + lane) * n_fields
-                        w3 = (3 * chunk_sz + lane) * n_fields
-                        if warp == 0:
-                            _flush_4w_field(
-                                g_means.iterator + bg_out * 3,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                0,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                            _flush_4w_field(
-                                g_means.iterator + bg_out * 3 + 1,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                1,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                            _flush_4w_field(
-                                g_means.iterator + bg_out * 3 + 2,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                2,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                            _flush_4w_field(
-                                g_opacities.iterator + fg_out,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                10,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                        elif warp == 1:
-                            _flush_4w_field(
-                                g_quats.iterator + bg_out * 4,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                3,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                            _flush_4w_field(
-                                g_quats.iterator + bg_out * 4 + 1,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                4,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                            _flush_4w_field(
-                                g_quats.iterator + bg_out * 4 + 2,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                5,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                            _flush_4w_field(
-                                g_quats.iterator + bg_out * 4 + 3,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                6,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                        elif warp == 2:
-                            _flush_4w_field(
-                                g_scales.iterator + bg_out * 3,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                7,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                            _flush_4w_field(
-                                g_scales.iterator + bg_out * 3 + 1,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                8,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                            _flush_4w_field(
-                                g_scales.iterator + bg_out * 3 + 2,
-                                s_wgrad,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                9,
-                                h0,
-                                h1,
-                                h2,
-                                h3,
-                            )
-                        else:
+                if cutlass.const_expr(n_warps == 1):
+                    h0 = s_whit[lane]
+                    if h0 != 0:
+                        fg_out = s_fgid[cur_off + lane]
+                        if fg_out >= 0:
+                            bg_out = s_bgid[cur_off + lane]
+                            w0 = lane * n_fields
+                            for f_m in cutlass.range_constexpr(3):
+                                v = s_wgrad[w0 + f_m]
+                                if v != cute.Float32(0.0):
+                                    _red_add_gpu(g_means.iterator + bg_out * 3 + f_m, v)
+                            for f_q in cutlass.range_constexpr(4):
+                                v = s_wgrad[w0 + 3 + f_q]
+                                if v != cute.Float32(0.0):
+                                    _red_add_gpu(g_quats.iterator + bg_out * 4 + f_q, v)
+                            for f_s in cutlass.range_constexpr(3):
+                                v = s_wgrad[w0 + 7 + f_s]
+                                if v != cute.Float32(0.0):
+                                    _red_add_gpu(g_scales.iterator + bg_out * 3 + f_s, v)
+                            v_op = s_wgrad[w0 + 10]
+                            if v_op != cute.Float32(0.0):
+                                _red_add_gpu(g_opacities.iterator + fg_out, v_op)
                             for c in cutlass.range_constexpr(n_col_stored):
+                                v_c = s_wgrad[w0 + 11 + c]
+                                if v_c != cute.Float32(0.0):
+                                    _red_add_gpu(g_colors.iterator + fg_out * cdim + c, v_c)
+                else:
+                    h0 = s_whit[lane]
+                    h1 = s_whit[chunk_sz + lane]
+                    h2 = s_whit[2 * chunk_sz + lane]
+                    h3 = s_whit[3 * chunk_sz + lane]
+                    if h0 != 0 or h1 != 0 or h2 != 0 or h3 != 0:
+                        fg_out = s_fgid[cur_off + lane]
+                        if fg_out >= 0:
+                            bg_out = s_bgid[cur_off + lane]
+                            w0 = lane * n_fields
+                            w1 = (chunk_sz + lane) * n_fields
+                            w2 = (2 * chunk_sz + lane) * n_fields
+                            w3 = (3 * chunk_sz + lane) * n_fields
+                            if warp == 0:
                                 _flush_4w_field(
-                                    g_colors.iterator + fg_out * cdim + c,
+                                    g_means.iterator + bg_out * 3,
                                     s_wgrad,
                                     w0,
                                     w1,
                                     w2,
                                     w3,
-                                    11 + c,
+                                    0,
                                     h0,
                                     h1,
                                     h2,
                                     h3,
                                 )
+                                _flush_4w_field(
+                                    g_means.iterator + bg_out * 3 + 1,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    1,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+                                _flush_4w_field(
+                                    g_means.iterator + bg_out * 3 + 2,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    2,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+                                _flush_4w_field(
+                                    g_opacities.iterator + fg_out,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    10,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+                            elif warp == 1:
+                                _flush_4w_field(
+                                    g_quats.iterator + bg_out * 4,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    3,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+                                _flush_4w_field(
+                                    g_quats.iterator + bg_out * 4 + 1,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    4,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+                                _flush_4w_field(
+                                    g_quats.iterator + bg_out * 4 + 2,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    5,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+                                _flush_4w_field(
+                                    g_quats.iterator + bg_out * 4 + 3,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    6,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+                            elif warp == 2:
+                                _flush_4w_field(
+                                    g_scales.iterator + bg_out * 3,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    7,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+                                _flush_4w_field(
+                                    g_scales.iterator + bg_out * 3 + 1,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    8,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+                                _flush_4w_field(
+                                    g_scales.iterator + bg_out * 3 + 2,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    9,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+                            else:
+                                for c in cutlass.range_constexpr(n_col_stored):
+                                    _flush_4w_field(
+                                        g_colors.iterator + fg_out * cdim + c,
+                                        s_wgrad,
+                                        w0,
+                                        w1,
+                                        w2,
+                                        w3,
+                                        11 + c,
+                                        h0,
+                                        h1,
+                                        h2,
+                                        h3,
+                                    )
 
             if has_next:
                 cute.arch.sync_threads()
@@ -2465,6 +2703,95 @@ def _backward_eval3d_fused_kernel(
             chunk_end = next_end
             chunk_start = next_start
             chunk_len = next_len
+
+    if cutlass.const_expr(compute_ray_grad):
+        if cutlass.const_expr(pinhole_inline):
+            gp0 = cute.Float32(0.0)
+            gp1 = cute.Float32(0.0)
+            gp2 = cute.Float32(0.0)
+            gp3 = cute.Float32(0.0)
+            gp4 = cute.Float32(0.0)
+            gp5 = cute.Float32(0.0)
+            gp6 = cute.Float32(0.0)
+            gp7 = cute.Float32(0.0)
+            gp8 = cute.Float32(0.0)
+            gp9 = cute.Float32(0.0)
+            gp10 = cute.Float32(0.0)
+            gp11 = cute.Float32(0.0)
+            gp12 = cute.Float32(0.0)
+            gp13 = cute.Float32(0.0)
+            gp14 = cute.Float32(0.0)
+            gp15 = cute.Float32(0.0)
+            for p in cutlass.range_constexpr(2):
+                if pix_ok_a[p] != 0:
+                    py = py0 + p
+                    dx_p = cute.Float32(px) + cute.Float32(0.5) - cx_c
+                    dy_p = cute.Float32(py) + cute.Float32(0.5) - cy_c
+                    u0 = dx_p * inv_fx
+                    u1 = dy_p * inv_fy
+                    inv_d = cute.rsqrt(u0 * u0 + u1 * u1 + cute.Float32(1.0))
+                    dc0 = u0 * inv_d
+                    dc1 = u1 * inv_d
+                    dc2 = inv_d
+                    go0 = gro_acc0_a[p]
+                    go1 = gro_acc1_a[p]
+                    go2 = gro_acc2_a[p]
+                    gd0 = grd_acc0_a[p]
+                    gd1 = grd_acc1_a[p]
+                    gd2 = grd_acc2_a[p]
+                    gp0 = gp0 + go0
+                    gp1 = gp1 + go1
+                    gp2 = gp2 + go2
+                    gp3 = gp3 + gd0 * dc0
+                    gp4 = gp4 + gd0 * dc1
+                    gp5 = gp5 + gd0 * dc2
+                    gp6 = gp6 + gd1 * dc0
+                    gp7 = gp7 + gd1 * dc1
+                    gp8 = gp8 + gd1 * dc2
+                    gp9 = gp9 + gd2 * dc0
+                    gp10 = gp10 + gd2 * dc1
+                    gp11 = gp11 + gd2 * dc2
+                    g_dc0 = cr0 * gd0 + cr3 * gd1 + cr6 * gd2
+                    g_dc1 = cr1 * gd0 + cr4 * gd1 + cr7 * gd2
+                    g_dc2 = cr2 * gd0 + cr5 * gd1 + cr8 * gd2
+                    dot_gdc = g_dc0 * dc0 + g_dc1 * dc1 + g_dc2 * dc2
+                    g_u0 = (g_dc0 - dot_gdc * dc0) * inv_d
+                    g_u1 = (g_dc1 - dot_gdc * dc1) * inv_d
+                    gp12 = gp12 + g_u0 * dx_p
+                    gp13 = gp13 + g_u1 * dy_p
+                    gp14 = gp14 - g_u0 * inv_fx
+                    gp15 = gp15 - g_u1 * inv_fy
+            _flush_pinhole_cam_grad_warp(
+                g_ro,
+                img_id * 16,
+                lane,
+                gp0,
+                gp1,
+                gp2,
+                gp3,
+                gp4,
+                gp5,
+                gp6,
+                gp7,
+                gp8,
+                gp9,
+                gp10,
+                gp11,
+                gp12,
+                gp13,
+                gp14,
+                gp15,
+            )
+        else:
+            for p in cutlass.range_constexpr(2):
+                if pix_ok_a[p] != 0:
+                    pix_idx = (img_id * height + (py0 + p)) * width + px
+                    g_ro[pix_idx * 3] = gro_acc0_a[p]
+                    g_ro[pix_idx * 3 + 1] = gro_acc1_a[p]
+                    g_ro[pix_idx * 3 + 2] = gro_acc2_a[p]
+                    g_rd[pix_idx * 3] = grd_acc0_a[p]
+                    g_rd[pix_idx * 3 + 1] = grd_acc1_a[p]
+                    g_rd[pix_idx * 3 + 2] = grd_acc2_a[p]
 
 
 @cute.jit
@@ -2533,6 +2860,7 @@ def launch_forward_eval3d(
             save_bwd_state,
             fwd_stride,
         ).launch(grid=[(in_count + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
+        aos_block: cutlass.Constexpr = 128 if tile_size == 16 else 32
         _forward_eval3d_multipix_kernel(
             out_packed_fwd,
             ray_o,
@@ -2552,6 +2880,7 @@ def launch_forward_eval3d(
             n_images,
             width,
             height,
+            tile_size,
             tiles_x,
             tiles_y,
             n_isects,
@@ -2564,7 +2893,7 @@ def launch_forward_eval3d(
             has_pair_count,
             save_bwd_state,
             fwd_stride,
-        ).launch(grid=[n_images * tiles_x * tiles_y, 1, 1], block=[128, 1, 1], stream=stream)
+        ).launch(grid=[n_images * tiles_x * tiles_y, 1, 1], block=[aos_block, 1, 1], stream=stream)
     else:
         block_sz: cutlass.Constexpr = max(32, min(256, tile_size * tile_size))
         _forward_eval3d_kernel(
@@ -2616,11 +2945,17 @@ def _zero_eval3d_grads_kernel(
     g_colors: cute.Tensor,
     g_opacities: cute.Tensor,
     g_bg: cute.Tensor,
+    g_ro: cute.Tensor,
+    g_rd: cute.Tensor,
     bn_count: int,
     in_count: int,
     bg_count: int,
+    ro_count: int,
+    rd_count: int,
     cdim: cutlass.Constexpr,
     has_bg: cutlass.Constexpr,
+    compute_ray_grad: cutlass.Constexpr,
+    pinhole_inline: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -2638,6 +2973,17 @@ def _zero_eval3d_grads_kernel(
     else:
         if i == 0:
             g_bg[0] = z
+    if cutlass.const_expr(compute_ray_grad):
+        _zero_vec4(g_ro, ro_count, i, z)
+        if cutlass.const_expr(not pinhole_inline):
+            _zero_vec4(g_rd, rd_count, i, z)
+        else:
+            if i == 0:
+                g_rd[0] = z
+    else:
+        if i == 0:
+            g_ro[0] = z
+            g_rd[0] = z
 
 
 @cute.jit
@@ -2668,6 +3014,8 @@ def launch_backward_eval3d(
     g_colors: cute.Tensor,
     g_opacities: cute.Tensor,
     g_bg: cute.Tensor,
+    g_ro: cute.Tensor,
+    g_rd: cute.Tensor,
     *,
     bn_count: int,
     in_count: int,
@@ -2688,9 +3036,17 @@ def launch_backward_eval3d(
     pinhole_inline: cutlass.Constexpr,
     use_aos: cutlass.Constexpr,
     fwd_stride: cutlass.Constexpr,
+    compute_ray_grad: cutlass.Constexpr,
 ):
     bg_z = n_images * cdim if cutlass.const_expr(has_bg) else 1
-    max_z = max(bn_count * 4, in_count * cdim, bg_z)
+    pixels = n_images * height * width
+    ro_z = (
+        (n_images * 16 if cutlass.const_expr(pinhole_inline) else max(pixels * 3, 1))
+        if cutlass.const_expr(compute_ray_grad)
+        else 1
+    )
+    rd_z = max(pixels * 3, 1) if cutlass.const_expr(compute_ray_grad and not pinhole_inline) else 1
+    max_z = max(bn_count * 4, in_count * cdim, bg_z, ro_z, rd_z)
     z_grid = max(((max_z + 3) // 4 + 255) // 256, 1)
     _zero_eval3d_grads_kernel(
         g_means,
@@ -2699,15 +3055,22 @@ def launch_backward_eval3d(
         g_colors,
         g_opacities,
         g_bg,
+        g_ro,
+        g_rd,
         bn_count,
         in_count,
         bg_z,
+        ro_z,
+        rd_z,
         cdim,
         has_bg,
+        compute_ray_grad,
+        pinhole_inline,
     ).launch(grid=[z_grid, 1, 1], block=[256, 1, 1], stream=stream)
 
     if n_isects > 0 or has_bg:
         if cutlass.const_expr(use_aos):
+            aos_block: cutlass.Constexpr = 128 if tile_size == 16 else 32
             _backward_eval3d_fused_kernel(
                 packed_fwd,
                 packed_bwd,
@@ -2729,10 +3092,13 @@ def launch_backward_eval3d(
                 g_colors,
                 g_opacities,
                 g_bg,
+                g_ro,
+                g_rd,
                 n_cameras,
                 n_gauss_per_batch,
                 width,
                 height,
+                tile_size,
                 tiles_x,
                 tiles_y,
                 cdim,
@@ -2742,7 +3108,10 @@ def launch_backward_eval3d(
                 return_normals,
                 pinhole_inline,
                 fwd_stride,
-            ).launch(grid=[n_images * tiles_x * tiles_y, 1, 1], block=[128, 1, 1], stream=stream)
+                compute_ray_grad,
+            ).launch(
+                grid=[n_images * tiles_x * tiles_y, 1, 1], block=[aos_block, 1, 1], stream=stream
+            )
         else:
             block_sz: cutlass.Constexpr = max(32, tile_size * tile_size)
             _backward_eval3d_kernel(
@@ -2769,6 +3138,8 @@ def launch_backward_eval3d(
                 g_colors,
                 g_opacities,
                 g_bg,
+                g_ro,
+                g_rd,
                 n_images,
                 n_cameras,
                 n_gauss_per_batch,
@@ -2785,6 +3156,7 @@ def launch_backward_eval3d(
                 return_normals,
                 pinhole_inline,
                 block_sz,
+                compute_ray_grad,
             ).launch(
                 grid=[n_images * tiles_x * tiles_y, 1, 1], block=[block_sz, 1, 1], stream=stream
             )
@@ -2874,11 +3246,17 @@ def _get_eval3d_bwd_call(
     use_hit_distance: bool,
     return_normals: bool,
     pinhole_inline: bool,
+    compute_ray_grad: bool,
 ):
     from cutlass.jax import cutlass_call
 
     bn_alloc = max(B * N, 1)
     in_alloc = max(n_imgs * N, 1)
+    pixels = n_imgs * height * width
+    ro_alloc = (
+        (max(n_imgs * 16, 1) if pinhole_inline else max(pixels * 3, 1)) if compute_ray_grad else 1
+    )
+    rd_alloc = max(pixels * 3, 1) if (compute_ray_grad and not pinhole_inline) else 1
     use_aos = _should_use_aos_eval3d(tile_size, cdim, B * N, n_imgs * N, n_isects, True)
     fwd_stride = _eval3d_fwd_stride(cdim, use_hit_distance, return_normals) if use_aos else 16
     return cutlass_call(
@@ -2891,6 +3269,8 @@ def _get_eval3d_bwd_call(
             jax.ShapeDtypeStruct((in_alloc * cdim,), jnp.float32),
             jax.ShapeDtypeStruct((in_alloc,), jnp.float32),
             jax.ShapeDtypeStruct((n_imgs * cdim if has_bg else 1,), jnp.float32),
+            jax.ShapeDtypeStruct((ro_alloc,), jnp.float32),
+            jax.ShapeDtypeStruct((rd_alloc,), jnp.float32),
         ),
         use_static_tensors=True,
         bn_count=bn_alloc,
@@ -2912,12 +3292,13 @@ def _get_eval3d_bwd_call(
         pinhole_inline=pinhole_inline,
         use_aos=use_aos,
         fwd_stride=fwd_stride,
+        compute_ray_grad=compute_ray_grad,
     )
 
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=(13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29),
+    nondiff_argnums=tuple(range(13, 31)),
 )
 def _eval3d_cute_op(
     m_bn,
@@ -2950,7 +3331,9 @@ def _eval3d_cute_op(
     return_normals: bool,
     pinhole_inline: bool,
     has_pair_count: bool,
+    compute_ray_grad: bool,
 ):
+    del compute_ray_grad
     fwd = _get_eval3d_fwd_call(
         B,
         n_imgs,
@@ -3026,7 +3409,9 @@ def _eval3d_cute_fwd(
     return_normals,
     pinhole_inline,
     has_pair_count,
+    compute_ray_grad,
 ):
+    del compute_ray_grad
     fwd = _get_eval3d_fwd_call(
         B,
         n_imgs,
@@ -3110,6 +3495,7 @@ def _eval3d_cute_bwd(
     return_normals,
     pinhole_inline,
     has_pair_count,
+    compute_ray_grad,
     res,
     cotangents,
 ):
@@ -3150,8 +3536,9 @@ def _eval3d_cute_bwd(
         use_hit_distance,
         return_normals,
         pinhole_inline,
+        compute_ray_grad,
     )
-    gm, gq, gs, gcol, gop, gbg = bwd(
+    gm, gq, gs, gcol, gop, gbg, gro, grd = bwd(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
         s_bn.reshape(-1),
@@ -3172,6 +3559,12 @@ def _eval3d_cute_bwd(
         v_alpha.astype(jnp.float32).reshape(-1),
         v_rnor.astype(jnp.float32).reshape(-1),
     )
+    if compute_ray_grad:
+        g_ro_out = gro[: ro_a.size]
+        g_rd_out = jnp.zeros_like(rd_a) if pinhole_inline else grd[: rd_a.size]
+    else:
+        g_ro_out = jnp.zeros_like(ro_a)
+        g_rd_out = jnp.zeros_like(rd_a)
     return (
         gm[: B * N * 3].reshape(B, N, 3),
         gq[: B * N * 4].reshape(B, N, 4),
@@ -3179,8 +3572,8 @@ def _eval3d_cute_bwd(
         gcol[: n_imgs * N * cdim].reshape(n_imgs * N, cdim),
         gop[: n_imgs * N],
         gbg if has_bg else jnp.zeros_like(bg),
-        jnp.zeros_like(ro_a),
-        jnp.zeros_like(rd_a),
+        g_ro_out,
+        g_rd_out,
         None,
         None,
         None,
@@ -3215,6 +3608,7 @@ def rasterize_eval3d_cute(
     pinhole_cam: Array | None = None,
     *,
     pair_count: Array | None = None,
+    compute_ray_grad: bool = True,
 ) -> tuple[Array, Array, Array | None, Array | None, Array | None]:
     """CuTe GPU Eval3D rasterizer with SMEM precompute, warp-vote skip, and exact custom_vjp."""
     batch_shape = means.shape[:-2]
@@ -3233,21 +3627,24 @@ def rasterize_eval3d_cute(
     opas_in = opacities.astype(jnp.float32).reshape(n_imgs * N)
     pinhole_inline = pinhole_cam is not None
     if pinhole_inline:
-        ro_1d = jax.lax.stop_gradient(pinhole_cam.astype(jnp.float32).reshape(-1))
+        ro_raw = pinhole_cam.astype(jnp.float32).reshape(-1)
+        ro_1d = ro_raw if compute_ray_grad else jax.lax.stop_gradient(ro_raw)
         rd_1d = jnp.zeros((1,), dtype=jnp.float32)
         rv_1d = jnp.zeros((1,), dtype=jnp.int8)
     else:
         assert ray_o is not None and ray_d is not None and ray_valid is not None
-        ro_1d = jax.lax.stop_gradient(
+        ro_raw = (
             jnp.broadcast_to(ray_o, (n_imgs, image_height, image_width, 3))
             .astype(jnp.float32)
             .reshape(-1)
         )
-        rd_1d = jax.lax.stop_gradient(
+        rd_raw = (
             jnp.broadcast_to(ray_d, (n_imgs, image_height, image_width, 3))
             .astype(jnp.float32)
             .reshape(-1)
         )
+        ro_1d = ro_raw if compute_ray_grad else jax.lax.stop_gradient(ro_raw)
+        rd_1d = rd_raw if compute_ray_grad else jax.lax.stop_gradient(rd_raw)
         rv_1d = jax.lax.stop_gradient(
             jnp.broadcast_to(ray_valid, (n_imgs, image_height, image_width))
             .astype(jnp.int8)
@@ -3311,6 +3708,7 @@ def rasterize_eval3d_cute(
         return_normals,
         pinhole_inline,
         has_pc,
+        bool(compute_ray_grad),
     )
     out_shape = (*batch_shape, C, image_height, image_width)
     return (

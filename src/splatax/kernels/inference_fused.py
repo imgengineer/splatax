@@ -975,4 +975,434 @@ def infer_rasterize_rgbt_f16_cute(
     return rgbt.reshape(1, image_height, image_width, 4)
 
 
-__all__ = ["infer_proj_sh_cute", "infer_rasterize_rgbt_f16_cute"]
+@cute.jit
+def _subtile_min_sigma(
+    mx: cute.Float32,
+    my: cute.Float32,
+    c0: cute.Float32,
+    c1: cute.Float32,
+    c2: cute.Float32,
+    x_min: cute.Float32,
+    x_max: cute.Float32,
+    y_min: cute.Float32,
+    y_max: cute.Float32,
+) -> cute.Float32:
+    """Exact minimum of convex quadratic 0.5*(c0*dx^2 + c2*dy^2) + c1*dx*dy over [x_min,x_max]x[y_min,y_max]."""
+    zero = cute.Float32(0.0)
+    half = cute.Float32(0.5)
+    min_s = cute.Float32(1e30)
+    if mx >= x_min and mx <= x_max and my >= y_min and my <= y_max:
+        min_s = zero
+    else:
+        inv_c0 = cute.Float32(1.0) / cute.max(c0, cute.Float32(1e-12))
+        inv_c2 = cute.Float32(1.0) / cute.max(c2, cute.Float32(1e-12))
+
+        # Left edge x = x_min
+        dx_l = mx - x_min
+        py_l = cute.min(y_max, cute.max(y_min, my + (c1 * inv_c2) * dx_l))
+        dy_l = my - py_l
+        min_s = cute.min(min_s, half * (c0 * dx_l * dx_l + c2 * dy_l * dy_l) + c1 * dx_l * dy_l)
+
+        # Right edge x = x_max
+        dx_r = mx - x_max
+        py_r = cute.min(y_max, cute.max(y_min, my + (c1 * inv_c2) * dx_r))
+        dy_r = my - py_r
+        min_s = cute.min(min_s, half * (c0 * dx_r * dx_r + c2 * dy_r * dy_r) + c1 * dx_r * dy_r)
+
+        # Top edge y = y_min
+        dy_t = my - y_min
+        px_t = cute.min(x_max, cute.max(x_min, mx + (c1 * inv_c0) * dy_t))
+        dx_t = mx - px_t
+        min_s = cute.min(min_s, half * (c0 * dx_t * dx_t + c2 * dy_t * dy_t) + c1 * dx_t * dy_t)
+
+        # Bottom edge y = y_max
+        dy_b = my - y_max
+        px_b = cute.min(x_max, cute.max(x_min, mx + (c1 * inv_c0) * dy_b))
+        dx_b = mx - px_b
+        min_s = cute.min(min_s, half * (c0 * dx_b * dx_b + c2 * dy_b * dy_b) + c1 * dx_b * dy_b)
+    return min_s
+
+
+@cute.kernel
+def _infer_rast_macro16_kernel(
+    means2d: cute.Tensor,  # [N * 2] f32
+    conics: cute.Tensor,  # [N * 3] f32
+    colors: cute.Tensor,  # [N * 3] f32
+    opacities: cute.Tensor,  # [N] f32
+    offsets: cute.Tensor,  # [MH * MW] i32 (16x16 macro-tile offsets)
+    flatten_ids: cute.Tensor,  # [n_isects] i32
+    background: cute.Tensor,  # [3] f32 (or [1])
+    pair_count: cute.Tensor,  # [1] i32
+    out_rgbt: cute.Tensor,  # [H * W * 4] f16 (when output_rgbt_f16) or [1]
+    out_rgb: cute.Tensor,  # [H * W * 3] f32 (when not output_rgbt_f16) or [1]
+    out_alpha: cute.Tensor,  # [H * W] f32 (when not output_rgbt_f16) or [1]
+    width: int,
+    height: int,
+    macro_x: int,
+    macro_y: int,
+    n_isects: int,
+    has_bg: cutlass.Constexpr,
+    has_pair_count: cutlass.Constexpr,
+    output_rgbt_f16: cutlass.Constexpr,
+):
+    """HiGS two-level 16x16 macro-tile -> 4x(8x8 sub-tile) inference rasterizer (4 warps, 2 pix/lane)."""
+    tid, _, _ = cute.arch.thread_idx()
+    macro_id, _, _ = cute.arch.block_idx()
+    lane = tid % 32
+    warp = tid // 32  # 0..3 -> 2x2 grid of 8x8 sub-tiles inside 16x16 macro-tile
+
+    num_macros = macro_x * macro_y
+    my_m = macro_id // macro_x
+    mx_m = macro_id - my_m * macro_x
+
+    start = cutlass.Int32(offsets[macro_id])
+    end = cutlass.Int32(n_isects)
+    if macro_id + 1 < num_macros:
+        end = cutlass.Int32(offsets[macro_id + 1])
+    elif cutlass.const_expr(has_pair_count):
+        end = cute.min(
+            cute.max(cutlass.Int32(pair_count[0]), cutlass.Int32(0)),
+            cutlass.Int32(n_isects),
+        )
+
+    fwd_batch: cutlass.Constexpr = 64
+    smem = SmemAllocator()
+    s_mx = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_my = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_c0 = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_c1 = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_c2 = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_op = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_r = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_g = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_b = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_submask = smem.allocate_tensor(cutlass.Int32, cute.make_layout(fwd_batch))
+    s_active = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2))
+
+    # Each warp owns one 8x8 sub-tile: 32 lanes x 2 pixels/lane
+    sub_x = warp & 1
+    sub_y = warp >> 1
+    px = mx_m * 16 + sub_x * 8 + (lane & 7)
+    py0 = my_m * 16 + sub_y * 8 + (lane >> 3) * 2
+    py1 = py0 + 1
+    in0 = px < width and py0 < height
+    in1 = px < width and py1 < height
+    px_f = cute.Float32(px) + cute.Float32(0.5)
+    py0_f = cute.Float32(py0) + cute.Float32(0.5)
+    py1_f = cute.Float32(py1) + cute.Float32(0.5)
+
+    acc_r0 = cute.Float32(0.0)
+    acc_g0 = cute.Float32(0.0)
+    acc_b0 = cute.Float32(0.0)
+    T0 = cute.Float32(1.0)
+    done0 = not in0
+
+    acc_r1 = cute.Float32(0.0)
+    acc_g1 = cute.Float32(0.0)
+    acc_b1 = cute.Float32(0.0)
+    T1 = cute.Float32(1.0)
+    done1 = not in1
+
+    # Macro-tile origin in pixel-center coordinates
+    base_x0 = cute.Float32(mx_m * 16) + cute.Float32(0.5)
+    base_y0 = cute.Float32(my_m * 16) + cute.Float32(0.5)
+    warp_bit = cutlass.Int32(1) << warp
+
+    batch_start = start
+    block_active = True
+    warp_active = cute.arch.vote_any_sync((not done0) or (not done1))
+    parity = cutlass.Int32(0)
+
+    while batch_start < end and block_active:
+        batch_len = cute.min(cutlass.Int32(fwd_batch), end - batch_start)
+        if tid == 0:
+            s_active[parity] = cutlass.Int32(0)
+        if tid < batch_len:
+            g = flatten_ids[batch_start + tid]
+            if g >= 0:
+                mx_g = means2d[g * 2]
+                my_g = means2d[g * 2 + 1]
+                c0_g = conics[g * 3]
+                c1_g = conics[g * 3 + 1]
+                c2_g = conics[g * 3 + 2]
+                op_g = opacities[g]
+                s_mx[tid] = mx_g
+                s_my[tid] = my_g
+                s_c0[tid] = c0_g
+                s_c1[tid] = c1_g
+                s_c2[tid] = c2_g
+                s_op[tid] = op_g
+                s_r[tid] = colors[g * 3]
+                s_g[tid] = colors[g * 3 + 1]
+                s_b[tid] = colors[g * 3 + 2]
+
+                # Tight exact conic culling against each of the 4 (8x8) sub-tiles
+                mask4 = cutlass.Int32(0)
+                if op_g >= cute.Float32(ALPHA_THRESHOLD):
+                    max_sig = cute.log2(op_g * cute.Float32(1.0 / ALPHA_THRESHOLD)) * cute.Float32(
+                        0.6931471805599453
+                    ) + cute.Float32(1e-3)
+                    for sb_i in cutlass.range_constexpr(4):
+                        sx_i: cutlass.Constexpr = sb_i & 1
+                        sy_i: cutlass.Constexpr = sb_i >> 1
+                        x_lo = base_x0 + cute.Float32(sx_i * 8)
+                        x_hi = x_lo + cute.Float32(7.0)
+                        y_lo = base_y0 + cute.Float32(sy_i * 8)
+                        y_hi = y_lo + cute.Float32(7.0)
+                        ms = _subtile_min_sigma(
+                            mx_g, my_g, c0_g, c1_g, c2_g, x_lo, x_hi, y_lo, y_hi
+                        )
+                        if ms <= max_sig:
+                            mask4 = mask4 | cutlass.Int32(1 << sb_i)
+                s_submask[tid] = mask4
+            else:
+                # Sentinel (-1): mark bit 4 (16) so warps terminate cleanly
+                s_submask[tid] = cutlass.Int32(16)
+        cute.arch.sync_threads()
+
+        if warp_active:
+            t_idx = cutlass.Int32(0)
+            while t_idx < batch_len and warp_active:
+                m_bits = s_submask[t_idx]
+                if (m_bits & cutlass.Int32(16)) != 0:
+                    done0 = True
+                    done1 = True
+                    warp_active = False
+                elif (m_bits & warp_bit) != 0:
+                    mx_k = s_mx[t_idx]
+                    my_k = s_my[t_idx]
+                    c0_k = s_c0[t_idx]
+                    c1_k = s_c1[t_idx]
+                    c2_k = s_c2[t_idx]
+                    op_k = s_op[t_idx]
+                    dx = mx_k - px_f
+                    c0_dx2 = cute.Float32(0.5) * c0_k * dx * dx
+                    c1_dx = c1_k * dx
+                    if not done0:
+                        dy0 = my_k - py0_f
+                        sig0 = c0_dx2 + (cute.Float32(0.5) * c2_k * dy0 + c1_dx) * dy0
+                        if sig0 >= cute.Float32(0.0):
+                            a0 = cute.min(
+                                cute.Float32(MAX_ALPHA),
+                                op_k * cute.exp2(sig0 * cute.Float32(_NEG_HALF_LOG2E * 2.0)),
+                            )
+                            if a0 >= cute.Float32(ALPHA_THRESHOLD):
+                                nT0 = T0 * (cute.Float32(1.0) - a0)
+                                if nT0 <= cute.Float32(TRANSMITTANCE_THRESHOLD):
+                                    done0 = True
+                                else:
+                                    v0 = a0 * T0
+                                    acc_r0 += s_r[t_idx] * v0
+                                    acc_g0 += s_g[t_idx] * v0
+                                    acc_b0 += s_b[t_idx] * v0
+                                    T0 = nT0
+                    if not done1:
+                        dy1 = my_k - py1_f
+                        sig1 = c0_dx2 + (cute.Float32(0.5) * c2_k * dy1 + c1_dx) * dy1
+                        if sig1 >= cute.Float32(0.0):
+                            a1 = cute.min(
+                                cute.Float32(MAX_ALPHA),
+                                op_k * cute.exp2(sig1 * cute.Float32(_NEG_HALF_LOG2E * 2.0)),
+                            )
+                            if a1 >= cute.Float32(ALPHA_THRESHOLD):
+                                nT1 = T1 * (cute.Float32(1.0) - a1)
+                                if nT1 <= cute.Float32(TRANSMITTANCE_THRESHOLD):
+                                    done1 = True
+                                else:
+                                    v1 = a1 * T1
+                                    acc_r1 += s_r[t_idx] * v1
+                                    acc_g1 += s_g[t_idx] * v1
+                                    acc_b1 += s_b[t_idx] * v1
+                                    T1 = nT1
+                t_idx += 1
+
+        warp_active = cute.arch.vote_any_sync((not done0) or (not done1))
+        if lane == 0 and warp_active:
+            s_active[parity] = cutlass.Int32(1)
+        cute.arch.sync_threads()
+        block_active = s_active[parity] != 0
+        parity = cutlass.Int32(1) - parity
+        batch_start += batch_len
+
+    if in0:
+        if cutlass.const_expr(has_bg):
+            acc_r0 += T0 * background[0]
+            acc_g0 += T0 * background[1]
+            acc_b0 += T0 * background[2]
+        p0 = py0 * width + px
+        if cutlass.const_expr(output_rgbt_f16):
+            out_rgbt[p0 * 4] = cutlass.Float16(acc_r0)
+            out_rgbt[p0 * 4 + 1] = cutlass.Float16(acc_g0)
+            out_rgbt[p0 * 4 + 2] = cutlass.Float16(acc_b0)
+            out_rgbt[p0 * 4 + 3] = cutlass.Float16(T0)
+        else:
+            out_rgb[p0 * 3] = acc_r0
+            out_rgb[p0 * 3 + 1] = acc_g0
+            out_rgb[p0 * 3 + 2] = acc_b0
+            out_alpha[p0] = cute.Float32(1.0) - T0
+    if in1:
+        if cutlass.const_expr(has_bg):
+            acc_r1 += T1 * background[0]
+            acc_g1 += T1 * background[1]
+            acc_b1 += T1 * background[2]
+        p1 = py1 * width + px
+        if cutlass.const_expr(output_rgbt_f16):
+            out_rgbt[p1 * 4] = cutlass.Float16(acc_r1)
+            out_rgbt[p1 * 4 + 1] = cutlass.Float16(acc_g1)
+            out_rgbt[p1 * 4 + 2] = cutlass.Float16(acc_b1)
+            out_rgbt[p1 * 4 + 3] = cutlass.Float16(T1)
+        else:
+            out_rgb[p1 * 3] = acc_r1
+            out_rgb[p1 * 3 + 1] = acc_g1
+            out_rgb[p1 * 3 + 2] = acc_b1
+            out_alpha[p1] = cute.Float32(1.0) - T1
+
+
+@cute.jit
+def launch_infer_rast_macro16(
+    stream: cuda.CUstream,
+    means2d: cute.Tensor,
+    conics: cute.Tensor,
+    colors: cute.Tensor,
+    opacities: cute.Tensor,
+    offsets: cute.Tensor,
+    flatten_ids: cute.Tensor,
+    background: cute.Tensor,
+    pair_count: cute.Tensor,
+    out_rgbt: cute.Tensor,
+    out_rgb: cute.Tensor,
+    out_alpha: cute.Tensor,
+    *,
+    width: int,
+    height: int,
+    macro_x: int,
+    macro_y: int,
+    n_isects: int,
+    has_bg: cutlass.Constexpr,
+    has_pair_count: cutlass.Constexpr,
+    output_rgbt_f16: cutlass.Constexpr,
+):
+    if macro_x * macro_y > 0:
+        _infer_rast_macro16_kernel(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            offsets,
+            flatten_ids,
+            background,
+            pair_count,
+            out_rgbt,
+            out_rgb,
+            out_alpha,
+            width,
+            height,
+            macro_x,
+            macro_y,
+            n_isects,
+            has_bg,
+            has_pair_count,
+            output_rgbt_f16,
+        ).launch(grid=[macro_x * macro_y, 1, 1], block=[128, 1, 1], stream=stream)
+
+
+@functools.lru_cache(maxsize=256)
+def _get_infer_rast_macro16_call(
+    width: int,
+    height: int,
+    macro_x: int,
+    macro_y: int,
+    n_isects: int,
+    has_bg: bool,
+    has_pair_count: bool,
+    output_rgbt_f16: bool,
+):
+    from cutlass.jax import cutlass_call
+
+    pixels = width * height
+    return cutlass_call(
+        launch_infer_rast_macro16,
+        compile_key=launch_infer_rast_macro16,
+        output_shape_dtype=(
+            jax.ShapeDtypeStruct((pixels * 4 if output_rgbt_f16 else 1,), jnp.float16),
+            jax.ShapeDtypeStruct((pixels * 3 if not output_rgbt_f16 else 1,), jnp.float32),
+            jax.ShapeDtypeStruct((pixels if not output_rgbt_f16 else 1,), jnp.float32),
+        ),
+        use_static_tensors=True,
+        width=width,
+        height=height,
+        macro_x=macro_x,
+        macro_y=macro_y,
+        n_isects=n_isects,
+        has_bg=has_bg,
+        has_pair_count=has_pair_count,
+        output_rgbt_f16=output_rgbt_f16,
+    )
+
+
+def infer_rasterize_macro16_cute(
+    means2d: Array,
+    conics: Array,
+    colors: Array,
+    opacities: Array,
+    image_width: int,
+    image_height: int,
+    macro_offsets: Array,
+    flatten_ids: Array,
+    background: Array | None = None,
+    *,
+    pair_count: Array | None = None,
+    output_rgbt_f16: bool = True,
+):
+    """HiGS two-level 16x16 macro-tile -> 4x(8x8 sub-tile) inference rasterizer."""
+    mh, mw = int(macro_offsets.shape[-2]), int(macro_offsets.shape[-1])
+    n_isects = int(flatten_ids.shape[0])
+    has_bg = background is not None
+    bg_arg = (
+        jnp.zeros((1,), dtype=jnp.float32)
+        if not has_bg
+        else background.astype(jnp.float32).reshape(-1)
+    )
+    fids_safe = (
+        jnp.zeros((1,), dtype=jnp.int32)
+        if n_isects == 0
+        else flatten_ids.astype(jnp.int32).reshape(-1)
+    )
+    has_pc = pair_count is not None
+    pc_arg = (
+        jnp.asarray(pair_count, dtype=jnp.int32).reshape(1)
+        if has_pc
+        else jnp.zeros((1,), dtype=jnp.int32)
+    )
+    call = _get_infer_rast_macro16_call(
+        int(image_width),
+        int(image_height),
+        mw,
+        mh,
+        n_isects,
+        has_bg,
+        has_pc,
+        bool(output_rgbt_f16),
+    )
+    rgbt, rgb, alpha = call(
+        means2d.astype(jnp.float32).reshape(-1),
+        conics.astype(jnp.float32).reshape(-1),
+        colors.astype(jnp.float32).reshape(-1),
+        opacities.astype(jnp.float32).reshape(-1),
+        macro_offsets.astype(jnp.int32).reshape(-1),
+        fids_safe,
+        bg_arg,
+        pc_arg,
+    )
+    if output_rgbt_f16:
+        return rgbt.reshape(1, image_height, image_width, 4)
+    return rgb.reshape(1, image_height, image_width, 3), alpha.reshape(
+        1, image_height, image_width, 1
+    )
+
+
+__all__ = [
+    "infer_proj_sh_cute",
+    "infer_rasterize_macro16_cute",
+    "infer_rasterize_rgbt_f16_cute",
+]

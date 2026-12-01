@@ -31,9 +31,9 @@
 对齐上游 `gsplat 1.6.0` 核心能力，并针对 JAX / XLA 与 CUDA 13 深度优化：
 
 - **NCore v4 数据集加载与自动驾驶训练器**：在 `splatax.io_manager` 中实现纯 NumPy/JAX + `grain` 的 `NCoreParser`、`NCoreDataset` 与 `load_ncore_lidar_gt`，支持 F-Theta / 鱼眼 / 针孔多相机、ego 与动态目标掩码及点云加载；[examples/simple_trainer.py](examples/simple_trainer.py) 接入 `--data_type ncore`，并新增多相机 + 原生 LiDAR 滚动快门渲染监督 + PandaSet NPZ 训练脚本 [examples/av_trainer.py](examples/av_trainer.py)（可选依赖通过 `uv sync --extra ncore` 安装）。
-- **零解包压缩推理渲染（HiGS 风格）**：在 `splatax.experimental` 提供 `GaussianInferenceScene` 与 `GaussianInferenceRenderer`，支持原生 FP16 / `32b` / `16b` YCoCg SH3 码流寄存器内零解包渲染并直接输出 FP16 RGBT，详情参见 [压缩推理渲染](#压缩推理渲染)。
+- **零解包压缩推理渲染（HiGS 风格）**：在 `splatax.experimental` 提供 `GaussianInferenceScene`（内置压缩码流缓存）与 `GaussianInferenceRenderer`（后端/精度感知 LRU JIT 缓存），支持原生 FP16 / `32b` / `16b` YCoCg SH3 码流寄存器内零解包渲染、`tile_size=8` 两级 `16×16` 宏瓦片 → `4×(8×8)` 子瓦片光栅化并直接输出 FP16 RGBT，详情参见 [压缩推理渲染](#压缩推理渲染)。
 - **三层 GPU/CPU 后端统一调度（`CuTe DSL → Pallas Mosaic GPU → Pure JAX`）**：
-  - **CuTe DSL（`splatax.kernels`）**：AoS 属性打包、双缓冲 `cp.async` 异步预取、`2×2` quad 多像素光栅化器与 `half2` warp 归约、32 行合并访存分阶球谐（SH 0–4）、AccuTile 精确椭圆裁剪、128-bit 向量化基数排序、80 寄存器流式融合 L1+SSIM 及 6 张量融合 `SelectiveAdam`。
+  - **CuTe DSL（`splatax.kernels`）**：AoS 属性打包、双缓冲 `cp.async` 异步预取、`2×2` quad 多像素光栅化器与 `half2` warp 归约、32 行合并访存分阶球谐（SH 0–4，支持原生 FP16/BF16 系数）、`packed=True` 3DGS/2DGS 两遍投影、全相机 3DGUT UT 投影（OpenCV 畸变/正交/鱼眼/F-Theta/外部风挡/卷帘快门）、原生旋转 LiDAR（`isect_tiles_lidar` / `rasterize_eval3d_lidar`）、Eval3D 相机/射线反向梯度与 `tile_size=8` 单 warp 路径、稀疏活跃瓦片与贡献高斯计数/ID/Top-K/索引核函数、AccuTile 精确椭圆裁剪、128-bit 向量化基数排序、80 寄存器流式融合 L1+SSIM 及 6 张量融合 `SelectiveAdam`。
   - **Pallas Mosaic GPU（`splatax.pallas`）**：基于 `jax.experimental.pallas.mosaic_gpu` 的完整前向与解析反向 GPU 回退套件。
   - **Pure JAX（`splatax._impl`）**：与参考实现逐项对齐的便携后端，原生支持 CPU 与 `float64`。
 - **全模态渲染与传感器库**：
@@ -42,7 +42,7 @@
   - **3DGUT / Eval3D**：支持针孔、正交、鱼眼、F-Theta、外部风挡畸变、卷帘快门、逐射线输入梯度与射线法线输出。
   - **动态 4DGS（G-SHARP）**：在 `splatax.contrib.dynamic` 提供 `HexPlaneField`、`DeformNetwork`、`DynamicStrategy` 与手术动态场景重建示例。
   - **旋转激光雷达（Spinning LiDAR）**：原生 `camera_model="lidar"` 滚动快门渲染、`RGB-Ed` / 命中距离模式与 `lidar_distance_loss`。
-- **零拷贝 `@jax.jit` 训练栈与工具链**：Flax NNX `Trainer`（`donate_argnums` 实现 `ENTRY_copy=0` 就地更新）、容量分桶 `BucketedSplats`、`DefaultStrategy`、`MCMCStrategy`（含 `inject_noise` / `relocation`）、`SelectiveAdam`、Bilateral Grid 外观补偿、`orbax-checkpoint` 检查点、SE(3) 融合几何算子、PLY/SPLAT/PNG 压缩导出、Viser 交互查看器与 `splatax.profile` 性能剖析工具。
+- **零拷贝 `@jax.jit` 训练栈与工具链**：Flax NNX `Trainer`（`donate_argnums` 实现 `ENTRY_copy=0` 就地更新、有界 LRU JIT 缓存与 `grain` 异步预取/非阻塞日志）、容量分桶 `BucketedSplats`（`DefaultStrategy` 与 `MCMCStrategy` 均支持非细化步零回刷融合，MCMC 噪声注入内联于 `@jax.jit`）、`SelectiveAdam`、Bilateral Grid 外观补偿、`orbax-checkpoint` 检查点、SE(3) 融合几何算子、PLY/SPLAT/PNG 压缩导出、Viser 交互查看器与 `splatax.profile` 性能剖析工具。
 
 ## 安装
 
@@ -199,7 +199,7 @@ uv run splatax-view /path/to/splats.ply --scene /path/to/colmap
 
 ## 压缩推理渲染
 
-`splatax` 在 `splatax.experimental` 中提供面向低延迟部署的纯推理渲染路径（参考 [HiGS](https://research.nvidia.com/labs/sil/projects/higs/) 思想）。推理管线将场景打包为平面化 FP32 坐标、紧凑 FP16 `(quat, scale, opacity)` 与原生 FP16 / `32b` / `16b` YCoCg SH3 码流，在 CuTe DSL 寄存器内完成零解包评估（跳过视锥外与低权重高斯的 SH 读取），并由光栅化器直接写出 FP16 RGBT 帧缓冲：
+`splatax` 在 `splatax.experimental` 中提供面向低延迟部署的纯推理渲染路径（参考 [HiGS](https://research.nvidia.com/labs/sil/projects/higs/) 思想）。推理管线将场景打包为平面化 FP32 坐标、紧凑 FP16 `(quat, scale, opacity)` 与可缓存的原生 FP16 / `32b` / `16b` YCoCg SH3 码流，在 CuTe DSL 寄存器内完成零解包评估（跳过视锥外与低权重高斯的 SH 读取），在 `tile_size=8` 下自动启用 `16×16` 宏瓦片 → `4×(8×8)` 子瓦片两级精确凸二次裁剪与分 warp 提前终止，并由光栅化器直接写出 FP16 RGBT 帧缓冲：
 
 ```python
 from splatax.scene import GaussianInferenceScene
@@ -232,16 +232,16 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 | 分层 | 核心模块 | 主要能力 |
 | :--- | :--- | :--- |
 | **核心渲染与参考实现** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 2DGS、3DGS、3DGUT / Eval3D、旋转 LiDAR、多卡 `distributed=True`、稀疏瓦片与贡献高斯 ID 查询、`gsplat.cuda` 兼容垫片层 |
-| **CuTe DSL GPU 核函数** | `splatax.kernels` | 第一优先级 GPU 后端：2DGS/3DGS/UT 融合投影、分阶 SH (0–4)、AccuTile + 向量化基数排序、分块光栅化器、融合 L1+SSIM、6 张量融合 `SelectiveAdam`、零解包压缩推理 |
+| **CuTe DSL GPU 核函数** | `splatax.kernels` | 第一优先级 GPU 后端：密集/`packed` 2DGS/3DGS 与全相机 UT 融合投影、FP32/FP16/BF16 分阶 SH (0–4)、AccuTile + 向量化基数排序、3DGS/2DGS/Eval3D/LiDAR/稀疏与贡献 ID 核函数、融合 L1+SSIM、6 张量融合 `SelectiveAdam`、HiGS 两级零解包压缩推理 |
 | **Pallas Mosaic GPU 回退层** | `splatax.pallas` | 基于 `jax.experimental.pallas.mosaic_gpu` 的第二优先级 GPU 后端：投影、SH、AccuTile 相交与排序、分块预取流水化光栅化器、融合 L1+SSIM 与 `SelectiveAdam` |
-| **训练、优化与数据管线** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses`, `splatax.io_manager` | Flax NNX 零拷贝 `Trainer`、容量分桶 `BucketedSplats`、`DefaultStrategy` / `MCMCStrategy`、`SelectiveAdam`、`orbax-checkpoint`、`grain`、COLMAP 与 NVIDIA NCore v4 数据加载 |
+| **训练、优化与数据管线** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses`, `splatax.io_manager` | Flax NNX 零拷贝 `Trainer`（LRU JIT 缓存 + 异步 `grain` 预取）、容量分桶 `BucketedSplats`（Default/MCMC 融合）、`SelectiveAdam`、`orbax-checkpoint`、COLMAP 与 NVIDIA NCore v4 数据加载 |
 | **场景、传感器与扩展生态** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`、`GaussianInferenceRenderer`、SE(3) 几何与相机/LiDAR 模型、PLY/SPLAT/PNG 导出与压缩、Viser 查看器、动态 4DGS（G-SHARP）与性能剖析 |
 
 ```bash
-# 全量 GPU + CuTe DSL + Pallas Mosaic GPU 测试套件（共 137 项）
+# 全量 GPU + CuTe DSL + Pallas Mosaic GPU 测试套件（共 224 项）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# 便携纯 CPU 测试子集（共 75 项）
+# 便携纯 CPU 测试子集（共 95 项）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 代码静态检查与格式化检查

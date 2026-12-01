@@ -98,6 +98,27 @@ def _resolve_color_mode(scene_sh_degree: int, sh_compression_mode: SHCompression
     )
 
 
+def _get_cached_sh_compressed(
+    scene: GaussianInferenceScene,
+) -> Optional[tuple[Array, Array]]:
+    """Return cached (packed_bits, decode_scales) for SH3 compressed scenes, caching on `scene`."""
+    if scene.sh_degree != 3 or scene.sh_compression_mode is SHCompressionMode.NONE:
+        return None
+    assert scene.colors_packed is not None and scene.qso_packed is not None
+    cache_key = (id(scene.colors_packed), id(scene.qso_packed), scene.sh_compression_mode)
+    cached = getattr(scene, "_sh_compressed_cache", None)
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
+    opacities = scene.qso_packed[:, 7].astype(jnp.float32)
+    comp = compress_sh3(
+        scene.colors_packed.reshape((-1, 16, 3)),
+        opacities,
+        scene.sh_compression_mode,
+    )
+    scene._sh_compressed_cache = (cache_key, comp)
+    return comp
+
+
 def _infer_cute_pipeline(
     means_planar: Array,
     qso_packed: Array,
@@ -119,7 +140,11 @@ def _infer_cute_pipeline(
     sh_compressed: Optional[tuple[Array, Array]] = None,
     output_rgbt_f16: bool = False,
 ):
-    from splatax.kernels.inference_fused import infer_proj_sh_cute, infer_rasterize_rgbt_f16_cute
+    from splatax.kernels.inference_fused import (
+        infer_proj_sh_cute,
+        infer_rasterize_macro16_cute,
+        infer_rasterize_rgbt_f16_cute,
+    )
 
     color_mode = _resolve_color_mode(scene_sh_degree, sh_compression_mode)
     comp = sh_compressed
@@ -144,9 +169,44 @@ def _infer_cute_pipeline(
         radius_clip=radius_clip,
         sh_compressed=comp,
     )
+    can_skip_tail = not bool(jax.config.jax_enable_x64)
+    bg = None if background is None else jnp.asarray(background, dtype=jnp.float32).reshape(1, 3)
+
+    if tile_size == 8:
+        # HiGS two-level macro-tile pipeline: coarse 16x16 isect/sort + 4-warp 8x8 sub-tile culling
+        mw = (width + 15) // 16
+        mh = (height + 15) // 16
+        _, isect_ids, flatten_ids, pair_count = isect_tiles(
+            means2d,
+            radii,
+            depths,
+            16,
+            mw,
+            mh,
+            sort=True,
+            packed=False,
+            conics=conics,
+            opacities=opacities,
+            _skip_tail=can_skip_tail,
+            _return_pair_count=True,
+        )
+        macro_offsets = isect_offset_encode(isect_ids, 1, mw, mh, _pair_count=pair_count)
+        return infer_rasterize_macro16_cute(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            width,
+            height,
+            macro_offsets,
+            flatten_ids,
+            background=bg,
+            pair_count=pair_count,
+            output_rgbt_f16=output_rgbt_f16,
+        )
+
     tw = (width + tile_size - 1) // tile_size
     th = (height + tile_size - 1) // tile_size
-    can_skip_tail = not bool(jax.config.jax_enable_x64)
     _, isect_ids, flatten_ids, pair_count = isect_tiles(
         means2d,
         radii,
@@ -162,7 +222,6 @@ def _infer_cute_pipeline(
         _return_pair_count=True,
     )
     offsets = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pair_count)
-    bg = None if background is None else jnp.asarray(background, dtype=jnp.float32).reshape(1, 3)
 
     if output_rgbt_f16:
         return infer_rasterize_rgbt_f16_cute(
@@ -455,6 +514,7 @@ def rasterize_gaussian_inference_scene(
     if out is not None:
         _validate_out_buffer(out, height, width)
 
+    sh_comp = _get_cached_sh_compressed(scene)
     renders, alphas = _render_inference_raw(
         scene.means_planar,
         scene.qso_packed,
@@ -472,6 +532,7 @@ def rasterize_gaussian_inference_scene(
         rest["eps2d"],
         scene.sh_compression_mode,
         rest["background"],
+        sh_compressed=sh_comp,
     )
 
     if out is None:

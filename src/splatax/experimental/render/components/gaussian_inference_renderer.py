@@ -5,17 +5,18 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
 from jax import Array
 
-from splatax.scene import GaussianInferenceScene, SHCompressionMode
+from splatax._ops import _use_cute, _use_pallas
+from splatax.scene import GaussianInferenceScene
 
-from .._sh_codec import compress_sh3
 from .._validation import RENDERER_UNSUPPORTED_KWARGS, normalize_single_camera_matrix
-from ..functional.gaussian_inference import _render_inference_rgbt_f16
+from ..functional.gaussian_inference import _get_cached_sh_compressed, _render_inference_rgbt_f16
 from ..types import RenderReturn
 
 _RENDERER_UNSUPPORTED_KWARGS = RENDERER_UNSUPPORTED_KWARGS
@@ -46,15 +47,9 @@ class GaussianInferenceRenderer:
         self._num_gaussians: int = int(scene.num_gaussians)
         self._tile_size: int = int(tile_size)
         self._released: bool = False
-        self._jit_cache: dict[tuple[Any, ...], Any] = {}
-        self._sh_compressed: Optional[tuple[Array, Array]] = None
-        if scene.sh_degree == 3 and scene.sh_compression_mode is not SHCompressionMode.NONE:
-            opacities = scene.qso_packed[:, 7].astype(jnp.float32)
-            self._sh_compressed = compress_sh3(
-                scene.colors_packed.reshape((-1, 16, 3)),
-                opacities,
-                scene.sh_compression_mode,
-            )
+        self._jit_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._jit_cache_maxsize: int = 32
+        self._sh_compressed: Optional[tuple[Array, Array]] = _get_cached_sh_compressed(scene)
 
     def _get_compiled(
         self,
@@ -68,6 +63,8 @@ class GaussianInferenceRenderer:
         radius_clip: float,
         eps2d: float,
     ):
+        use_cute_f32 = _use_cute(jnp.float32)
+        use_pallas_f32 = _use_pallas(jnp.float32)
         key = (
             width,
             height,
@@ -78,46 +75,55 @@ class GaussianInferenceRenderer:
             far_plane,
             radius_clip,
             eps2d,
+            use_cute_f32,
+            use_pallas_f32,
+            bool(jax.config.jax_enable_x64),
         )
         fn = self._jit_cache.get(key)
-        if fn is None:
-            scene = self._scene
-            assert scene is not None
-            scene_sh = int(scene.sh_degree)
-            comp_mode = scene.sh_compression_mode
+        if fn is not None:
+            self._jit_cache.move_to_end(key)
+            return fn
+        scene = self._scene
+        assert scene is not None
+        scene_sh = int(scene.sh_degree)
+        comp_mode = scene.sh_compression_mode
 
-            @jax.jit
-            def _impl(
-                means_planar: Array,
-                qso_packed: Array,
-                colors_packed: Array,
-                viewmat: Array,
-                K: Array,
-                bg: Optional[Array],
-                sh_compressed: Optional[tuple[Array, Array]],
-            ) -> Array:
-                return _render_inference_rgbt_f16(
-                    means_planar,
-                    qso_packed,
-                    colors_packed,
-                    viewmat,
-                    K,
-                    width,
-                    height,
-                    scene_sh,
-                    eff_sh_degree,
-                    tile_size,
-                    near_plane,
-                    far_plane,
-                    radius_clip,
-                    eps2d,
-                    comp_mode,
-                    bg,
-                    sh_compressed=sh_compressed,
-                )
+        @jax.jit
+        def _impl(
+            means_planar: Array,
+            qso_packed: Array,
+            colors_packed: Array,
+            viewmat: Array,
+            K: Array,
+            bg: Optional[Array],
+            sh_compressed: Optional[tuple[Array, Array]],
+        ) -> Array:
+            return _render_inference_rgbt_f16(
+                means_planar,
+                qso_packed,
+                colors_packed,
+                viewmat,
+                K,
+                width,
+                height,
+                scene_sh,
+                eff_sh_degree,
+                tile_size,
+                near_plane,
+                far_plane,
+                radius_clip,
+                eps2d,
+                comp_mode,
+                bg,
+                sh_compressed=sh_compressed,
+            )
 
-            fn = _impl
-            self._jit_cache[key] = fn
+        fn = _impl
+        self._jit_cache[key] = fn
+        while len(self._jit_cache) > self._jit_cache_maxsize:
+            _, evicted = self._jit_cache.popitem(last=False)
+            if hasattr(evicted, "clear_cache"):
+                evicted.clear_cache()
         return fn
 
     def render(

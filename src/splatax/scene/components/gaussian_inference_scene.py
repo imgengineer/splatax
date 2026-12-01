@@ -42,6 +42,7 @@ class GaussianInferenceScene(Scene):
         self.num_gaussians: int = 0
         self.component_names: list[str] = []
         self.component_index: Array = jnp.zeros((0,), dtype=_idx_dtype())
+        self._sh_compressed_cache: Optional[tuple[tuple[Any, ...], tuple[Array, Array]]] = None
 
     def is_empty(self) -> bool:
         return (
@@ -60,6 +61,7 @@ class GaussianInferenceScene(Scene):
         self.num_gaussians = 0
         self.component_names = []
         self.component_index = jnp.zeros((0,), dtype=_idx_dtype())
+        self._sh_compressed_cache = None
 
     def put(self, name: str, component: dict) -> None:
         if not name:
@@ -113,6 +115,7 @@ class GaussianInferenceScene(Scene):
                 axis=0,
             )
             self.num_gaussians += n_local
+        self._sh_compressed_cache = None
 
     @staticmethod
     def _validate_packed_component(

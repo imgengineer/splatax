@@ -805,7 +805,7 @@ def rasterization(
     if lidar_coeffs is not None:
         tile_width = lidar_coeffs.tiling.n_bins_azimuth
         tile_height = lidar_coeffs.tiling.n_bins_elevation
-        tiles_per_gauss, isect_ids, flatten_ids = isect_tiles_lidar(
+        tiles_per_gauss, isect_ids, flatten_ids, pair_count = isect_tiles_lidar(
             lidar_coeffs,
             jax.lax.stop_gradient(means2d),
             radii,
@@ -816,6 +816,8 @@ def rasterization(
             n_images=n_imgs if effective_packed else None,
             image_ids=(batch_ids * C + camera_ids) if effective_packed else None,
             gaussian_ids=gaussian_ids,
+            max_isects=max_isects,
+            _return_pair_count=True,
         )
     else:
         tile_width = math.ceil(width / resolved_tile_size)
@@ -906,6 +908,7 @@ def rasterization(
                 renderer_config=rc_type,
                 return_last_ids=False,
                 _pair_count=pair_count,
+                _compute_cam_grad=_compute_cam_grad,
             )
             if chunk_idx == 0 and return_normals:
                 render_normals = r_n

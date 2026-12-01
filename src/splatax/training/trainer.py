@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import math
 import warnings
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
@@ -19,7 +20,7 @@ from flax import nnx
 from jax import Array
 
 from .._ops import _use_cute, _use_pallas
-from ..data import Frame
+from ..data import Frame, image_dataset
 from ..exporter import export_splats
 from ..init_utils import knn_scale_init
 from ..io_manager.colmap import load_colmap_images, load_colmap_points
@@ -66,6 +67,7 @@ class TrainConfig:
     use_bucketing: bool = False
     bucket_min_size: int = 1024
     bucket_step: int | None = None
+    jit_cache_maxsize: int = 32
 
 
 def _rgb_to_sh0(rgb: Array) -> Array:
@@ -225,8 +227,10 @@ class Trainer:
 
         self.stage = Stage()
         self.stage.add_scene(self.scene, self._render_splats)
-        self._jit_step_cache: dict[tuple[Any, ...], Any] = {}
+        self._jit_step_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._lr_cache: dict[str, tuple[float, Array]] = {}
+        self._mcmc_scale_cache: tuple[float, Array] | None = None
+        self._zero_f32_scalar: Array = jnp.asarray(0.0, dtype=jnp.float32)
         self._n_scalar_cache: tuple[int, Array] | None = None
         self._owned_param_ids: set[int] = set()
         self._dummy_grad2d_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
@@ -288,6 +292,8 @@ class Trainer:
                 self.strategy_state["count"] = b["count"][:n]
                 if b["need_radii_stat"]:
                     self.strategy_state["radii"] = b["radii"][:n]
+            if b.get("has_mcmc_rng"):
+                self.strategy_state["_rng_key"] = b["mcmc_rng_key"]
             self._bucket_dirty = False
         finally:
             self._syncing_bucket = False
@@ -371,6 +377,9 @@ class Trainer:
         use_g2d_grad: bool,
         is_bucketed: bool,
         opt_hparams: tuple[tuple[str, float, float, float], ...],
+        enable_mcmc_noise: bool = False,
+        mcmc_noise_t: float = 0.005,
+        mcmc_noise_k: float = 100.0,
     ):
         use_cute_f32 = _use_cute(jnp.float32)
         use_pallas_f32 = _use_pallas(jnp.float32)
@@ -398,30 +407,44 @@ class Trainer:
             opt_hparams,
             float(self.cfg.normal_loss_weight),
             float(self.cfg.dist_loss_weight),
+            bool(enable_mcmc_noise),
+            float(mcmc_noise_t) if enable_mcmc_noise else 0.0,
+            float(mcmc_noise_k) if enable_mcmc_noise else 0.0,
         )
         fn = self._jit_step_cache.get(key)
-        if fn is None:
-            fn = build_compiled_train_step(
-                render_splats_fn=self._render_splats,
-                is_2dgs=(self.cfg.mode == "2dgs"),
-                cap=cap,
-                c=c,
-                height=height,
-                width=width,
-                sh_degree=sh_degree,
-                ssim_lambda=float(self.cfg.ssim_lambda),
-                opacity_reg=float(self.cfg.opacity_reg),
-                scale_reg=float(self.cfg.scale_reg),
-                normal_loss_weight=float(self.cfg.normal_loss_weight),
-                dist_loss_weight=float(self.cfg.dist_loss_weight),
-                update_default_stats=update_default_stats,
-                need_radii_stat=need_radii_stat,
-                use_g2d_grad=use_g2d_grad,
-                is_bucketed=is_bucketed,
-                fused6_backend=fused6_backend,
-                opt_hparams=opt_hparams,
-            )
-            self._jit_step_cache[key] = fn
+        if fn is not None:
+            self._jit_step_cache.move_to_end(key)
+            return fn
+        fn = build_compiled_train_step(
+            render_splats_fn=self._render_splats,
+            is_2dgs=(self.cfg.mode == "2dgs"),
+            cap=cap,
+            c=c,
+            height=height,
+            width=width,
+            sh_degree=sh_degree,
+            ssim_lambda=float(self.cfg.ssim_lambda),
+            opacity_reg=float(self.cfg.opacity_reg),
+            scale_reg=float(self.cfg.scale_reg),
+            normal_loss_weight=float(self.cfg.normal_loss_weight),
+            dist_loss_weight=float(self.cfg.dist_loss_weight),
+            update_default_stats=update_default_stats,
+            need_radii_stat=need_radii_stat,
+            use_g2d_grad=use_g2d_grad,
+            is_bucketed=is_bucketed,
+            fused6_backend=fused6_backend,
+            opt_hparams=opt_hparams,
+            enable_mcmc_noise=enable_mcmc_noise,
+            mcmc_noise_t=mcmc_noise_t,
+            mcmc_noise_k=mcmc_noise_k,
+        )
+        self._jit_step_cache[key] = fn
+        max_sz = int(self.cfg.jit_cache_maxsize)
+        if max_sz > 0:
+            while len(self._jit_step_cache) > max_sz:
+                _, evicted = self._jit_step_cache.popitem(last=False)
+                if hasattr(evicted, "clear_cache"):
+                    evicted.clear_cache()
         return fn
 
     def _render_splats(
@@ -623,9 +646,11 @@ class Trainer:
                 and b["cap"] == cap
                 and b["update_default_stats"] == update_default_stats
                 and b["need_radii_stat"] == need_radii_stat
+                and b.get("has_mcmc_rng", False) == is_mcmc
                 and b["param_ids"] == cur_param_ids
             )
 
+            mcmc_rng_in: Array | None = None
             if bucket_hit:
                 assert b is not None
                 self._bucket = None
@@ -635,6 +660,8 @@ class Trainer:
                 grad2d_in = b["grad2d"]
                 count_in = b["count"]
                 radii_in = b["radii"]
+                if is_mcmc:
+                    mcmc_rng_in = b["mcmc_rng_key"]
                 del b
             else:
                 if self._bucket is not None:
@@ -675,6 +702,10 @@ class Trainer:
                     count_in = self._take_dummy_stat("_dummy_count_1")
                     radii_in = self._take_dummy_stat("_dummy_radii_1")
 
+                if is_mcmc:
+                    cur_rng = self.strategy_state.get("_rng_key")
+                    mcmc_rng_in = jax.random.key(0) if cur_rng is None else cur_rng
+
                 if pad > 0:
                     params_in, m_in, v_in = self._pad_splats_and_moments(
                         raw_params, exp_avgs, exp_avg_sqs, pad
@@ -694,6 +725,29 @@ class Trainer:
                     }
                     m_in, v_in = exp_avgs, exp_avg_sqs
 
+            should_refine_mcmc = False
+            mcmc_noise_scale_arr: Array | None = None
+            if is_mcmc:
+                assert isinstance(self.strategy, MCMCStrategy)
+                should_refine_mcmc = (
+                    step < self.strategy.refine_stop_iter
+                    and step > self.strategy.refine_start_iter
+                    and step % self.strategy.refine_every == 0
+                )
+                noise_stop = (
+                    float(self.strategy.noise_injection_stop_iter)
+                    if self.strategy.noise_injection_stop_iter >= 0
+                    else float("inf")
+                )
+                if step < noise_stop and not should_refine_mcmc:
+                    lr_means_val = float(self.optimizers["means"].param_groups[0]["lr"])
+                    ns_val = lr_means_val * float(self.strategy.noise_lr)
+                    if self._mcmc_scale_cache is None or self._mcmc_scale_cache[0] != ns_val:
+                        self._mcmc_scale_cache = (ns_val, jnp.asarray(ns_val, dtype=jnp.float32))
+                    mcmc_noise_scale_arr = self._mcmc_scale_cache[1]
+                else:
+                    mcmc_noise_scale_arr = self._zero_f32_scalar
+
             compiled_step = self._get_jit_step(
                 cap=cap,
                 c=C,
@@ -705,31 +759,63 @@ class Trainer:
                 use_g2d_grad=use_g2d_grad,
                 is_bucketed=is_bucketed,
                 opt_hparams=tuple(opt_hparams_list),
+                enable_mcmc_noise=is_mcmc,
+                mcmc_noise_t=float(self.strategy.noise_opacity_t) if is_mcmc else 0.005,
+                mcmc_noise_k=float(self.strategy.noise_opacity_k) if is_mcmc else 100.0,
             )
             if self._n_scalar_cache is None or self._n_scalar_cache[0] != n:
                 self._n_scalar_cache = (n, jnp.asarray(n, dtype=jnp.int32))
             n_arr = self._n_scalar_cache[1]
-            (
-                loss,
-                new_params,
-                new_exp_avgs,
-                new_exp_avg_sqs,
-                new_grad2d,
-                new_count,
-                new_radii_stat,
-            ) = compiled_step(
-                params_in,
-                m_in,
-                v_in,
-                lrs,
-                viewmats,
-                Ks,
-                target_rgb,
-                grad2d_in,
-                count_in,
-                radii_in,
-                n_arr,
-            )
+
+            new_mcmc_rng: Array | None = None
+            if is_mcmc:
+                assert mcmc_noise_scale_arr is not None and mcmc_rng_in is not None
+                (
+                    loss,
+                    new_params,
+                    new_exp_avgs,
+                    new_exp_avg_sqs,
+                    new_grad2d,
+                    new_count,
+                    new_radii_stat,
+                    new_mcmc_rng,
+                ) = compiled_step(
+                    params_in,
+                    m_in,
+                    v_in,
+                    lrs,
+                    viewmats,
+                    Ks,
+                    target_rgb,
+                    grad2d_in,
+                    count_in,
+                    radii_in,
+                    n_arr,
+                    mcmc_noise_scale_arr,
+                    mcmc_rng_in,
+                )
+            else:
+                (
+                    loss,
+                    new_params,
+                    new_exp_avgs,
+                    new_exp_avg_sqs,
+                    new_grad2d,
+                    new_count,
+                    new_radii_stat,
+                ) = compiled_step(
+                    params_in,
+                    m_in,
+                    v_in,
+                    lrs,
+                    viewmats,
+                    Ks,
+                    target_rgb,
+                    grad2d_in,
+                    count_in,
+                    radii_in,
+                    n_arr,
+                )
 
             if pad > 0:
                 self._bucket = {
@@ -737,6 +823,8 @@ class Trainer:
                     "cap": cap,
                     "update_default_stats": update_default_stats,
                     "need_radii_stat": need_radii_stat,
+                    "has_mcmc_rng": is_mcmc,
+                    "mcmc_rng_key": new_mcmc_rng,
                     "param_ids": cur_param_ids,
                     "params": new_params,
                     "exp_avgs": new_exp_avgs,
@@ -800,7 +888,9 @@ class Trainer:
                                 )
                             self._attach_bucket_hooks()
                             n = self._raw_num_gaussians()
-                else:
+                elif should_refine_mcmc:
+                    # Only flush & drop bucket on periodic MCMC relocation/add steps;
+                    # non-refine steps already fused position noise injection inside JIT!
                     self._flush_and_drop_bucket()
                     lr_means = self.optimizers["means"].param_groups[0]["lr"]
                     self.strategy.step_post_backward(
@@ -892,17 +982,20 @@ class Trainer:
                     self._dummy_grad2d_1 = new_grad2d
                     self._dummy_count_1 = new_count
                     self._dummy_radii_1 = new_radii_stat
-                    lr_means = self.optimizers["means"].param_groups[0]["lr"]
-                    self.strategy.step_post_backward(
-                        self.scene.splats,
-                        self.optimizers,
-                        self.strategy_state,
-                        step,
-                        {},
-                        lr=lr_means,
-                        scene=self.scene,
-                    )
-                    n = self._raw_num_gaussians()
+                    if should_refine_mcmc:
+                        lr_means = self.optimizers["means"].param_groups[0]["lr"]
+                        self.strategy.step_post_backward(
+                            self.scene.splats,
+                            self.optimizers,
+                            self.strategy_state,
+                            step,
+                            {},
+                            lr=lr_means,
+                            scene=self.scene,
+                        )
+                        n = self._raw_num_gaussians()
+                    elif new_mcmc_rng is not None:
+                        self.strategy_state["_rng_key"] = new_mcmc_rng
 
             return {
                 "loss": float(loss) if sync_loss else loss,
@@ -997,7 +1090,7 @@ class Trainer:
             )
 
         return {
-            "loss": float(loss),
+            "loss": float(loss) if sync_loss else loss,
             "num_gaussians": self.scene.num_gaussians(),
         }
 
@@ -1027,9 +1120,12 @@ def train(
     config: Optional[TrainConfig] = None,
     *,
     output_ply: Optional[str | Path] = None,
+    log_every: int = 500,
 ) -> Trainer:
     """Train a Gaussian splat scene from COLMAP frames and initial points."""
     cfg = config or TrainConfig()
+    if not frames:
+        raise ValueError("frames must be non-empty")
     cam_centers = np.stack([f.camera.center for f in frames], axis=0)
     scene_scale = max(
         float(np.linalg.norm(cam_centers - cam_centers.mean(axis=0), axis=-1).max()),
@@ -1043,19 +1139,32 @@ def train(
         init_scale=cfg.init_scale,
     )
     trainer = Trainer(scene, cfg, scene_scale=scene_scale)
-    rng = np.random.default_rng(cfg.seed)
+    if cfg.max_steps > 0:
+        rng = np.random.default_rng(cfg.seed)
+        schedule = rng.integers(0, len(frames), size=cfg.max_steps)
+        viewmats_dev = [jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32) for f in frames]
+        Ks_dev = [jnp.asarray(f.camera.K[None], dtype=jnp.float32) for f in frames]
+        scheduled_frames = [frames[int(i)] for i in schedule]
+        rgb_iter = iter(image_dataset(scheduled_frames))
+        inv_255 = np.float32(1.0 / 255.0)
 
-    for step in range(cfg.max_steps):
-        frame = frames[int(rng.integers(0, len(frames)))]
-        target = frame.load_image()[None]
-        viewmats = jnp.asarray(frame.camera.viewmat[None], dtype=jnp.float32)
-        Ks = jnp.asarray(frame.camera.K[None], dtype=jnp.float32)
-        metrics = trainer.train_step(step, viewmats, Ks, target)
-        if step % 500 == 0 or step == cfg.max_steps - 1:
-            print(
-                f"step={step} loss={metrics['loss']:.4f} gaussians={metrics['num_gaussians']}",
-                flush=True,
+        for step, frame_idx in enumerate(schedule):
+            rgb_u8 = next(rgb_iter)
+            target = jnp.asarray(rgb_u8, dtype=jnp.float32)[None] * inv_255
+            f_i = int(frame_idx)
+            should_log = (log_every > 0 and step % log_every == 0) or step == cfg.max_steps - 1
+            metrics = trainer.train_step(
+                step,
+                viewmats_dev[f_i],
+                Ks_dev[f_i],
+                target,
+                sync_loss=should_log,
             )
+            if should_log:
+                print(
+                    f"step={step} loss={metrics['loss']:.4f} gaussians={metrics['num_gaussians']}",
+                    flush=True,
+                )
 
     if output_ply is not None:
         trainer.export(output_ply)

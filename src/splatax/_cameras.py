@@ -30,7 +30,6 @@ from ._math import (
     _quat_slerp,
     _rotmat_to_quat,
     _safe_normalize,
-    _solve_cubic_smallest_positive_root,
 )
 
 CameraModel = Literal["pinhole", "ortho", "fisheye", "ftheta", "lidar"]
@@ -610,43 +609,58 @@ class OpenCVFisheyeCameraModel(_BaseCamera):
 
     @staticmethod
     def _compute_max_angle(Ks: Array, radial: Array, width: int, height: int) -> Array:
-        # Compute per-camera max_angle safely even under jit using numpy when concrete else pi/2 fallback
-        try:
-            k_np = np.asarray(radial, dtype=np.float64)
-            fx_np = np.asarray(Ks[..., 0, 0], dtype=np.float64)
-            fy_np = np.asarray(Ks[..., 1, 1], dtype=np.float64)
-            cx_np = np.asarray(Ks[..., 0, 2], dtype=np.float64)
-            cy_np = np.asarray(Ks[..., 1, 2], dtype=np.float64)
-        except Exception:
-            return jnp.full(Ks.shape[:-2], math.pi * 0.5, dtype=Ks.dtype)
-        shape = fx_np.shape
-        out = np.empty(shape, dtype=np.float64)
-        it = np.nditer(fx_np, flags=["multi_index"])
-        while not it.finished:
-            idx = it.multi_index
-            k1, k2, k3, k4 = k_np[idx]
-            fx, fy, cx, cy = fx_np[idx], fy_np[idx], cx_np[idx], cy_np[idx]
-            max_x = max(cx, width - cx)
-            max_y = max(cy, height - cy)
-            diag = math.hypot(max_x, max_y)
-            bound = max(diag / max(abs(fx), 1e-8), diag / max(abs(fy), 1e-8), math.pi * 0.5)
-            if abs(k4) < 1e-10:
-                root_t2 = _solve_cubic_smallest_positive_root(7.0 * k3, 5.0 * k2, 3.0 * k1, 1.0)
-                root = math.sqrt(root_t2) if math.isfinite(root_t2) else math.pi
-            else:
-                # 20-iter Newton for f'(theta) = 0 starting at 1.57
-                t = 1.57
-                for _ in range(20):
-                    t2 = t * t
-                    val = 1.0 + t2 * (3.0 * k1 + t2 * (5.0 * k2 + t2 * (7.0 * k3 + t2 * 9.0 * k4)))
-                    dval = t * (6.0 * k1 + t2 * (20.0 * k2 + t2 * (42.0 * k3 + t2 * 72.0 * k4)))
-                    if abs(dval) < 1e-12:
-                        break
-                    t -= val / dval
-                root = t if t > 0.0 else math.pi
-            out[idx] = min(root, bound)
-            it.iternext()
-        return jnp.asarray(out, dtype=Ks.dtype)
+        """Pure-JAX exact smallest positive root of f'(theta) = 0, clamped to diag FOV."""
+        dtype = Ks.dtype
+        fx = Ks[..., 0, 0].astype(jnp.float32)
+        fy = Ks[..., 1, 1].astype(jnp.float32)
+        cx = Ks[..., 0, 2].astype(jnp.float32)
+        cy = Ks[..., 1, 2].astype(jnp.float32)
+        max_x = jnp.maximum(cx, float(width) - cx)
+        max_y = jnp.maximum(cy, float(height) - cy)
+        diag = jnp.hypot(max_x, max_y)
+        bound = jnp.maximum(
+            jnp.maximum(
+                diag / jnp.maximum(jnp.abs(fx), 1e-8),
+                diag / jnp.maximum(jnp.abs(fy), 1e-8),
+            ),
+            math.pi * 0.5,
+        )
+
+        k1 = radial[..., 0].astype(jnp.float32)
+        k2 = radial[..., 1].astype(jnp.float32)
+        k3 = radial[..., 2].astype(jnp.float32)
+        k4 = radial[..., 3].astype(jnp.float32)
+
+        def _fprime(t: Array) -> Array:
+            t2 = t * t
+            return 1.0 + t2 * (
+                3.0 * k1[..., None]
+                + t2 * (5.0 * k2[..., None] + t2 * (7.0 * k3[..., None] + t2 * 9.0 * k4[..., None]))
+            )
+
+        # Coarse bracket on [0, pi] to isolate the smallest positive root of f'(theta) = 0.
+        n_grid = 65
+        grid = jnp.linspace(0.0, math.pi, n_grid, dtype=jnp.float32)
+        vals = _fprime(grid)  # [..., 65]
+        neg = vals <= 0.0
+        has_root = jnp.any(neg, axis=-1)
+        first_idx = jnp.argmax(neg, axis=-1)  # 0 when no root; >= 1 when root exists since f'(0)=1
+        hi_idx = jnp.maximum(first_idx, 1)
+        lo = grid[hi_idx - 1]
+        hi = grid[hi_idx]
+
+        def _fprime_scalar(t: Array) -> Array:
+            t2 = t * t
+            return 1.0 + t2 * (3.0 * k1 + t2 * (5.0 * k2 + t2 * (7.0 * k3 + t2 * 9.0 * k4)))
+
+        for _ in range(24):
+            mid = 0.5 * (lo + hi)
+            is_pos = _fprime_scalar(mid) > 0.0
+            lo = jnp.where(is_pos, mid, lo)
+            hi = jnp.where(is_pos, hi, mid)
+
+        root = jnp.where(has_root, 0.5 * (lo + hi), math.pi)
+        return jnp.minimum(root, bound).astype(dtype)
 
     def camera_ray_to_image_point(self, cam_pts: Array, margin_factor: float = 0.0):
         pts = distort_camera_ray(cam_pts, self.external_distortion, inverse=False)

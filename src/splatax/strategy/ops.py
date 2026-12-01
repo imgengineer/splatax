@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Any, Callable, MutableMapping
 
 import jax
@@ -329,6 +330,56 @@ def sample_add(
         scene.on_sample_add(sampled_idxs)
 
 
+def _inject_noise_means(
+    means: Array,
+    log_scales: Array,
+    quats: Array,
+    opacities_logit: Array,
+    rng_key: Array,
+    noise_scale: float | Array,
+    *,
+    t: float = DEFAULT_MCMC_OPACITY_T,
+    k: float = DEFAULT_MCMC_OPACITY_K,
+    active_mask: Array | None = None,
+) -> Array:
+    """Compute MCMC SGLD covariance-scaled noisy means without materializing `[N, 3, 3]` covar."""
+    opas = jax.nn.sigmoid(opacities_logit.reshape(-1))
+    scales = jnp.exp(log_scales)
+    rot = normalized_quat_to_rotmat(quats)  # [N, 3, 3]
+    w = jax.nn.sigmoid(-float(k) * (opas - float(t))) * jnp.asarray(noise_scale, dtype=means.dtype)
+    eps = jax.random.normal(rng_key, means.shape, dtype=means.dtype)
+    # Sigma @ (w * eps) = R @ diag(s^2) @ R^T @ (w * eps)
+    v_local = jnp.einsum("nji,nj->ni", rot, w[:, None] * eps)
+    delta = jnp.einsum("nij,nj->ni", rot, (scales * scales) * v_local)
+    if active_mask is not None:
+        delta = jnp.where(active_mask[:, None], delta, jnp.zeros((), dtype=means.dtype))
+    return means + delta
+
+
+@functools.partial(jax.jit, static_argnames=("t", "k"))
+def _inject_noise_means_jit(
+    means: Array,
+    log_scales: Array,
+    quats: Array,
+    opacities_logit: Array,
+    rng_key: Array,
+    noise_scale: Array,
+    *,
+    t: float = DEFAULT_MCMC_OPACITY_T,
+    k: float = DEFAULT_MCMC_OPACITY_K,
+) -> Array:
+    return _inject_noise_means(
+        means,
+        log_scales,
+        quats,
+        opacities_logit,
+        rng_key,
+        noise_scale,
+        t=t,
+        k=k,
+    )
+
+
 def inject_noise_to_position(
     params: MutableMapping[str, Any],
     optimizers: MutableMapping[str, Any],
@@ -350,19 +401,17 @@ def inject_noise_to_position(
 
     means_p = params["means"]
     means = _unwrap(means_p)
-    opas = jax.nn.sigmoid(_unwrap(params["opacities"]).reshape(-1))
-    scales = jnp.exp(_unwrap(params["scales"]))
-    quats = _unwrap(params["quats"])
-    rot = normalized_quat_to_rotmat(quats)  # [N, 3, 3]
-    # Sigma = R @ diag(s^2) @ R^T
-    rs = rot * scales[:, None, :]
-    covar = jnp.einsum("nij,nkj->nik", rs, rs)
-
-    w = jax.nn.sigmoid(-float(k) * (opas - float(t))) * float(scale_val)
     rng_key = _next_rng_key(state, key)
-    eps = jax.random.normal(rng_key, means.shape, dtype=means.dtype)
-    delta = jnp.einsum("nij,nj->ni", covar, w[:, None] * eps)
-    new_means = means + delta
+    new_means = _inject_noise_means_jit(
+        means,
+        _unwrap(params["scales"]),
+        _unwrap(params["quats"]),
+        _unwrap(params["opacities"]),
+        rng_key,
+        jnp.asarray(scale_val, dtype=means.dtype),
+        t=float(t),
+        k=float(k),
+    )
     if isinstance(means_p, nnx.Variable):
         means_p.set_value(new_means)
     else:
