@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" role="img" aria-label="splatax logo">
+  <defs>
+    <linearGradient id="bgGrad" x1="16" y1="20" x2="136" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120" />
+      <stop offset="55%" stop-color="#111C3A" />
+      <stop offset="100%" stop-color="#172554" />
+    </linearGradient>
+
+    <radialGradient id="splatPurple" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#D8B4FE" stop-opacity="0.92" />
+      <stop offset="45%" stop-color="#A855F7" stop-opacity="0.68" />
+      <stop offset="100%" stop-color="#7E22CE" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="splatBlue" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.95" />
+      <stop offset="50%" stop-color="#3B82F6" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#1D4ED8" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="splatCyan" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#A7F3D0" stop-opacity="0.96" />
+      <stop offset="42%" stop-color="#06B6D4" stop-opacity="0.78" />
+      <stop offset="78%" stop-color="#10B981" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#047857" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1" />
+      <stop offset="45%" stop-color="#E0F2FE" stop-opacity="0.85" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="axGrad" x1="335" y1="40" x2="435" y2="105" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4" />
+      <stop offset="52%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </linearGradient>
+
+    <clipPath id="emblemClip">
+      <rect x="16" y="20" width="120" height="120" rx="28" />
+    </clipPath>
+  </defs>
+
+  <!-- Emblem Container -->
+  <rect x="16" y="20" width="120" height="120" rx="28" fill="url(#bgGrad)" />
+
+  <g clip-path="url(#emblemClip)">
+    <!-- Subtle Coordinate Crosshair & Reference Axis Ticks -->
+    <g stroke="#38BDF8" stroke-opacity="0.16" stroke-width="1">
+      <line x1="76" y1="28" x2="76" y2="132" />
+      <line x1="24" y1="80" x2="128" y2="80" />
+      <line x1="72" y1="48" x2="80" y2="48" />
+      <line x1="72" y1="112" x2="80" y2="112" />
+      <line x1="44" y1="76" x2="44" y2="84" />
+      <line x1="108" y1="76" x2="108" y2="84" />
+    </g>
+
+    <!-- Back Layer: Magenta-Violet Anisotropic Gaussian Splat -->
+    <g transform="translate(88 64) rotate(-32)">
+      <ellipse cx="0" cy="0" rx="46" ry="22" fill="url(#splatPurple)" />
+      <ellipse cx="0" cy="0" rx="34" ry="15" fill="none" stroke="#C084FC" stroke-opacity="0.32" stroke-width="1" stroke-dasharray="4 3" />
+    </g>
+
+    <!-- Mid Layer: Electric-Blue Anisotropic Gaussian Splat -->
+    <g transform="translate(65 92) rotate(24)">
+      <ellipse cx="0" cy="0" rx="48" ry="23" fill="url(#splatBlue)" />
+      <ellipse cx="0" cy="0" rx="35" ry="16" fill="none" stroke="#60A5FA" stroke-opacity="0.38" stroke-width="1.1" />
+    </g>
+
+    <!-- Front Layer: Cyan-Emerald Anisotropic Gaussian Splat -->
+    <g transform="translate(76 80) rotate(-18)">
+      <ellipse cx="0" cy="0" rx="44" ry="19" fill="url(#splatCyan)" />
+      <ellipse cx="0" cy="0" rx="33" ry="13.5" fill="none" stroke="#67E8F9" stroke-opacity="0.65" stroke-width="1.35" />
+      <ellipse cx="0" cy="0" rx="19" ry="7.8" fill="none" stroke="#A7F3D0" stroke-opacity="0.55" stroke-width="1" />
+    </g>
+
+    <!-- Center Highlight & Sample Points -->
+    <circle cx="76" cy="80" r="14" fill="url(#coreGlow)" />
+    <circle cx="76" cy="80" r="3.2" fill="#FFFFFF" />
+    <circle cx="98" cy="58" r="2" fill="#E9D5FF" fill-opacity="0.85" />
+    <circle cx="53" cy="98" r="2" fill="#BAE6FD" fill-opacity="0.85" />
+  </g>
+
+  <!-- Subtle Inner Glow Border -->
+  <rect x="17" y="21" width="118" height="118" rx="27" fill="none" stroke="#38BDF8" stroke-opacity="0.22" stroke-width="1.5" />
+
+  <!-- Wordmark -->
+  <text x="160" y="95" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="70" font-weight="800" letter-spacing="-2.5">
+    <tspan fill="#0F172A">splat</tspan><tspan fill="url(#axGrad)">ax</tspan>
+  </text>
+
+  <!-- Subtitle -->
+  <text x="162" y="126" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" letter-spacing="2.2" fill="#475569">
+    JAX · FLAX NNX · CUTE DSL · MOSAIC GPU
+  </text>
+</svg>
