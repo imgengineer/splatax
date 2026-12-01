@@ -116,7 +116,7 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
             (
                 jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32),
                 jnp.asarray(f.camera.K[None], dtype=jnp.float32),
-                jnp.asarray(f.image[None], dtype=jnp.float32),
+                f.load_image()[None],
             )
             for f in frames
         ]
@@ -224,9 +224,16 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
 
         last_loss = float(loss)
         if (step + 1) % max(cfg.log_every, 1) == 0 or step == 0 or step == cfg.max_steps - 1:
-            mse = float(jnp.mean((jnp.clip(rgb_pred, 0.0, 1.0) - target_rgb) ** 2))
+            rgb_clip = jnp.clip(rgb_pred, 0.0, 1.0)
+            mse = float(jnp.mean((rgb_clip - target_rgb) ** 2))
             last_psnr = -10.0 * math.log10(max(mse, 1e-10))
-            last_ssim = float(1.0 - ssim_loss(jnp.clip(rgb_pred, 0.0, 1.0), target_rgb))
+            last_ssim = float(
+                1.0
+                - ssim_loss(
+                    jnp.moveaxis(rgb_clip, -1, 1),
+                    jnp.moveaxis(target_rgb, -1, 1),
+                )
+            )
             print(
                 f"2DGS Step {step + 1:5d}/{cfg.max_steps} | N={scene.num_gaussians():7d} | "
                 f"Loss={last_loss:.4f} | PSNR={last_psnr:.2f} dB | SSIM={last_ssim:.4f}"

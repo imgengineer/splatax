@@ -17,7 +17,7 @@ from .._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
-from .._math import _quat_to_rotmat
+from .._math import _normalize_backgrounds, _normalize_tile_masks, _quat_to_rotmat
 
 
 def _fully_fused_projection_2dgs(
@@ -279,19 +279,33 @@ def _rasterize_to_pixels_2dgs(
     batch_img_shape = offsets_shape[:-2]
     n_imgs = int(math.prod(batch_img_shape)) if batch_img_shape else 1
     D = colors.shape[-1]
-    dtype = colors.dtype
+    dtype = jnp.result_type(
+        colors.dtype, means2d.dtype, ray_transforms.dtype, opacities.dtype, normals.dtype
+    )
 
-    m2d_flat = means2d.reshape(-1, 2)
-    rt_flat = ray_transforms.reshape(-1, 3, 3)
-    col_flat = colors.reshape(-1, D)
-    opa_flat = opacities.reshape(-1)
-    nor_flat = normals.reshape(-1, 3)
-    den_flat = densify.reshape(-1, 2)
+    m2d_flat = means2d.astype(dtype).reshape(-1, 2)
+    rt_flat = ray_transforms.astype(dtype).reshape(-1, 3, 3)
+    col_flat = colors.astype(dtype).reshape(-1, D)
+    opa_flat = opacities.astype(dtype).reshape(-1)
+    nor_flat = normals.astype(dtype).reshape(-1, 3)
+    den_flat = densify.astype(dtype).reshape(-1, 2)
     M_cnt = m2d_flat.shape[0]
     offsets_3d = isect_offsets.reshape(n_imgs, TH, TW)
     has_bg = backgrounds is not None
-    bg_arg = jnp.zeros((n_imgs, D), dtype=dtype) if not has_bg else backgrounds.reshape(n_imgs, D)
-    masks_3d = None if masks is None else masks.reshape(n_imgs, TH, TW)
+    bg_arg = (
+        jnp.zeros((n_imgs, D), dtype=dtype)
+        if not has_bg
+        else _normalize_backgrounds(backgrounds, batch_img_shape, n_imgs, D, dtype).reshape(
+            n_imgs, D
+        )
+    )
+    masks_3d = (
+        None
+        if masks is None
+        else _normalize_tile_masks(masks, batch_img_shape, n_imgs, TH, TW, jnp.bool_).reshape(
+            n_imgs, TH, TW
+        )
+    )
     n_isects = flatten_ids.shape[0]
 
     masks_arg = jnp.zeros((1,), dtype=jnp.bool_) if masks_3d is None else masks_3d
@@ -593,6 +607,8 @@ def _rasterize_to_indices_in_range_2dgs(
                         px_f, py_f = px + 0.5, py + 0.5
                         for idx in range(bs, be):
                             g = int(fids[idx])
+                            if g < 0:
+                                continue
                             M = rt[g]
                             hu = px_f * M[2] - M[0]
                             hv = py_f * M[2] - M[1]

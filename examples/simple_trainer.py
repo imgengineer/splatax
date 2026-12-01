@@ -184,7 +184,7 @@ def _load_dataset(cfg: Config):
     for f in frames:
         vm = jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32)
         K = jnp.asarray(f.camera.K[None], dtype=jnp.float32)
-        img = jnp.asarray(f.image[None], dtype=jnp.float32)
+        img = f.load_image()[None]
         views.append((vm, K, img))
         cam_centers.append(np.asarray(f.camera.center, dtype=np.float32))
     centers = np.stack(cam_centers, axis=0)
@@ -271,7 +271,7 @@ def run_training(cfg: Config) -> dict[str, float]:
             extra_rast_kwargs["viewmats_rs"] = viewmats_rs
 
         raw_params = {k: v.get_value() for k, v in scene.splats.items()}
-        carrier = jnp.zeros((1, n, 2), dtype=jnp.float32) if not effective_packed else None
+        carrier = jnp.zeros((1, n, 2), dtype=jnp.float32)
         bil_graphdef, bil_state = (
             nnx.split(bil_grids, nnx.Param) if bil_grids is not None else (None, None)
         )
@@ -335,7 +335,7 @@ def run_training(cfg: Config) -> dict[str, float]:
 
         radii = info.get("radii")
         if radii is not None:
-            if effective_packed and "gaussian_ids" in info:
+            if effective_packed and info.get("gaussian_ids") is not None:
                 vis = jnp.zeros((n,), dtype=jnp.bool_).at[info["gaussian_ids"]].set(True)
             else:
                 vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
@@ -371,9 +371,16 @@ def run_training(cfg: Config) -> dict[str, float]:
 
         last_loss = float(loss)
         if (step + 1) % max(cfg.log_every, 1) == 0 or step == 0 or step == cfg.max_steps - 1:
-            mse = float(jnp.mean((jnp.clip(pred, 0.0, 1.0) - target_rgb) ** 2))
+            pred_clip = jnp.clip(pred, 0.0, 1.0)
+            mse = float(jnp.mean((pred_clip - target_rgb) ** 2))
             last_psnr = -10.0 * math.log10(max(mse, 1e-10))
-            last_ssim = float(1.0 - ssim_loss(jnp.clip(pred, 0.0, 1.0), target_rgb))
+            last_ssim = float(
+                1.0
+                - ssim_loss(
+                    jnp.moveaxis(pred_clip, -1, 1),
+                    jnp.moveaxis(target_rgb, -1, 1),
+                )
+            )
             print(
                 f"Step {step + 1:5d}/{cfg.max_steps} | N={scene.num_gaussians():7d} | "
                 f"Loss={last_loss:.4f} | PSNR={last_psnr:.2f} dB | SSIM={last_ssim:.4f}"

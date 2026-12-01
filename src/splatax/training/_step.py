@@ -27,6 +27,8 @@ def build_compiled_train_step(
     ssim_lambda: float,
     opacity_reg: float,
     scale_reg: float,
+    normal_loss_weight: float = 0.0,
+    dist_loss_weight: float = 0.0,
     update_default_stats: bool,
     need_radii_stat: bool,
     use_g2d_grad: bool,
@@ -122,10 +124,17 @@ def build_compiled_train_step(
                     _compute_cam_grad=False,
                     _has_alpha_grad=False,
                     _means_sh=m_sh,
+                    _skip_isect_tail=True,
                 )
-                renders = out[0]
+                renders = out[0][..., :3]
                 info = out[-1]
                 loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
+                if is_2dgs:
+                    if normal_loss_weight > 0.0 and out[3] is not None:
+                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3]), axis=-1)
+                        loss = loss + normal_loss_weight * jnp.mean(1.0 - n_dot)
+                    if dist_loss_weight > 0.0 and out[4] is not None:
+                        loss = loss + dist_loss_weight * jnp.mean(out[4])
                 if opacity_reg > 0.0:
                     if active_mask is not None:
                         op_sum = jnp.sum(jnp.where(active_mask, op_act, 0.0))
@@ -239,10 +248,17 @@ def build_compiled_train_step(
                 gradient_2dgs_carrier=c_g2d,
                 _compute_cam_grad=False,
                 _has_alpha_grad=False,
+                _skip_isect_tail=True,
             )
-            renders = out[0]
+            renders = out[0][..., :3]
             info = out[-1]
             loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
+            if is_2dgs:
+                if normal_loss_weight > 0.0 and out[3] is not None:
+                    n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3]), axis=-1)
+                    loss = loss + normal_loss_weight * jnp.mean(1.0 - n_dot)
+                if dist_loss_weight > 0.0 and out[4] is not None:
+                    loss = loss + dist_loss_weight * jnp.mean(out[4])
             if opacity_reg > 0.0:
                 if active_mask is not None:
                     op_sum = jnp.sum(

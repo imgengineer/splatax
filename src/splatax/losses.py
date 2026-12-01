@@ -137,14 +137,10 @@ def _cached_ssim_window(window_size: int, channel: int) -> np.ndarray:
     ).copy()
 
 
-def _use_cute_fused_ssim(x1: Array, window_size: int) -> bool:
-    return window_size == 11 and x1.ndim == 4 and x1.shape[1] == 3 and _use_cute(x1.dtype)
-
-
 def ssim_loss(img1: Array, img2: Array, window_size: int = 11) -> Array:
     """Scalar structural dissimilarity loss 1 - mean(SSIM) on NCHW [B, C, H, W] images.
 
-    Uses CuTe fused 11x11 SSIM+L1 kernel automatically on GPU when applicable.
+    For GPU-fused 11x11 L1+SSIM on HWC images, use :func:`fused_l1_ssim_loss`.
     """
     x1 = jnp.asarray(img1)
     x2 = jnp.asarray(img2, dtype=x1.dtype)
@@ -253,7 +249,7 @@ def masked_l1(pred: Array, gt: Array, mask: Array) -> Array:
 
 
 def masked_ssim(pred: Array, gt: Array, mask: Array) -> Array:
-    """SSIM loss evaluated on masked images (pred * mask, gt * mask)."""
+    """SSIM loss on NCHW [B, C, H, W] or CHW [C, H, W] masked images (pred * mask, gt * mask)."""
     p = jnp.asarray(pred)
     g = jnp.asarray(gt, dtype=p.dtype)
     if p.shape != g.shape:
@@ -451,7 +447,9 @@ def identity_distance(grid: Array, num_rows: int = 3, num_cols: int = 4) -> Arra
         (1, num_rows, num_cols) + (1,) * len(spatial)
     )
     diff = mat - eye
-    return jnp.sqrt(jnp.sum(diff * diff, axis=(1, 2)))
+    sq = jnp.sum(diff * diff, axis=(1, 2))
+    safe_sq = jnp.where(sq > 0.0, sq, 1.0)
+    return jnp.where(sq > 0.0, jnp.sqrt(safe_sq), 0.0)
 
 
 def total_variation_temporal(x: Array, loss_mask: Array) -> Array:

@@ -117,6 +117,26 @@ def _resolve_tile_size(tile_size: int | None, with_eval3d: bool, width: int, hei
     return 16
 
 
+def _gather_packed_sh(
+    coeffs: Array | tuple[Array, Array],
+    batch_shape: tuple[int, ...],
+    C: int,
+    N: int,
+    batch_ids: Array | None,
+    camera_ids: Array | None,
+    gaussian_ids: Array,
+) -> Array:
+    """Gather packed SH coefficients supporting arbitrary leading ``batch_shape``."""
+    arr = jnp.concatenate([coeffs[0], coeffs[1]], axis=-2) if isinstance(coeffs, tuple) else coeffs
+    B = int(math.prod(batch_shape)) if batch_shape else 1
+    K, D = int(arr.shape[-2]), int(arr.shape[-1])
+    if arr.ndim == len(batch_shape) + 4 and batch_ids is not None and camera_ids is not None:
+        return arr.reshape(B, C, N, K, D)[batch_ids, camera_ids, gaussian_ids]
+    if batch_ids is not None:
+        return arr.reshape(B, N, K, D)[batch_ids, gaussian_ids]
+    return arr[gaussian_ids]
+
+
 def _normalize_feature_layout(
     feats: Array,
     batch_shape: tuple[int, ...],
@@ -451,18 +471,11 @@ def _assemble_render_features(
         if colors is None:
             raise ValueError(f"colors must be provided for render_mode={render_mode!r}")
         if sh_degree is not None:
-            if isinstance(colors, tuple):
-                sh_coeffs: Any = (
-                    jnp.concatenate([colors[0], colors[1]], axis=-2)[gaussian_ids]
-                    if (effective_packed and gaussian_ids is not None)
-                    else colors
-                )
-            else:
-                sh_coeffs = (
-                    colors[gaussian_ids]
-                    if (effective_packed and gaussian_ids is not None)
-                    else colors
-                )
+            sh_coeffs: Any = (
+                _gather_packed_sh(colors, batch_shape, C, N, batch_ids, camera_ids, gaussian_ids)
+                if (effective_packed and gaussian_ids is not None)
+                else colors
+            )
             c_eval = spherical_harmonics(
                 sh_degree,
                 means,
@@ -488,7 +501,9 @@ def _assemble_render_features(
     if extra_signals is not None:
         if extra_signals_sh_degree is not None:
             ex_coeffs = (
-                extra_signals[gaussian_ids]
+                _gather_packed_sh(
+                    extra_signals, batch_shape, C, N, batch_ids, camera_ids, gaussian_ids
+                )
                 if (effective_packed and gaussian_ids is not None)
                 else extra_signals
             )
@@ -616,6 +631,7 @@ def rasterization(
     _compute_cam_grad: bool = True,
     _has_alpha_grad: bool = True,
     _means_sh: Array | None = None,
+    _skip_isect_tail: bool = False,
 ) -> tuple[Array, Array, dict[str, Any]]:
     """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization."""
     means = jnp.asarray(means)
@@ -805,14 +821,17 @@ def rasterization(
         tile_width = math.ceil(width / resolved_tile_size)
         tile_height = math.ceil(height / resolved_tile_size)
         can_skip_tail = (
-            (
+            _skip_isect_tail
+            and (
                 (
                     _use_cute(features.dtype)
+                    and _use_cute(depths.dtype)
                     and resolved_tile_size <= 16
                     and min(total_ch, channel_chunk) <= 64
                 )
                 or (
                     _use_pallas(features.dtype)
+                    and _use_pallas(depths.dtype)
                     and resolved_tile_size in (4, 8, 16)
                     and min(total_ch, channel_chunk) <= 16
                 )
@@ -906,8 +925,8 @@ def rasterization(
                 flatten_ids,
                 backgrounds=bg_chunk,
                 packed=effective_packed,
-                absgrad=absgrad and is_last_chunk,
-                absgrad_carrier=abs_carrier if is_last_chunk else None,
+                absgrad=absgrad,
+                absgrad_carrier=abs_carrier,
                 _pair_count=pair_count,
                 _has_alpha_grad=eff_alpha_grad,
             )
@@ -953,6 +972,8 @@ def rasterization(
         "n_batches": B,
         "n_cameras": C,
     }
+    if pair_count is not None:
+        meta["pair_count"] = pair_count
     if render_extra is not None:
         meta["render_extra_signals"] = render_extra
     if return_normals and render_normals is not None:
@@ -988,6 +1009,7 @@ def rasterization_2dgs(
     _skip_shN_grad: bool = False,
     _compute_cam_grad: bool = True,
     _means_sh: Array | None = None,
+    _skip_isect_tail: bool = False,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
@@ -1062,43 +1084,13 @@ def rasterization_2dgs(
     else:
         densify = jnp.zeros_like(means2d)
 
-    tile_width = math.ceil(width / tile_size)
-    tile_height = math.ceil(height / tile_size)
-    c_dim_2d = int(colors[0].shape[-1]) if isinstance(colors, tuple) else int(colors.shape[-1])
-    feat_cdim_2d = (c_dim_2d if has_color else 0) + (1 if has_depth else 0)
-    can_skip_tail_2d = (
-        (_use_cute(means.dtype) and tile_size <= 16 and feat_cdim_2d <= 64)
-        or (_use_pallas(means.dtype) and tile_size in (4, 8, 16) and feat_cdim_2d <= 16)
-    ) and not bool(jax.config.jax_enable_x64)
-    tiles_per_gauss, isect_ids, flatten_ids, pair_count_2d = isect_tiles(
-        jax.lax.stop_gradient(means2d),
-        radii,
-        jax.lax.stop_gradient(depths),
-        tile_size,
-        tile_width,
-        tile_height,
-        sort=True,
-        packed=packed,
-        n_images=n_imgs if packed else None,
-        image_ids=(batch_ids * C + camera_ids) if packed else None,
-        gaussian_ids=gaussian_ids,
-        _skip_tail=can_skip_tail_2d,
-        _return_pair_count=True,
-    )
-    isect_offsets = isect_offset_encode(
-        isect_ids, n_imgs, tile_width, tile_height, _pair_count=pair_count_2d
-    ).reshape(*batch_shape, C, tile_height, tile_width)
-
     valid_gauss = jnp.all(radii > 0, axis=-1)
     if sh_degree is not None:
-        if isinstance(colors, tuple):
-            sh_coeffs_2d: Any = (
-                jnp.concatenate([colors[0], colors[1]], axis=-2)[gaussian_ids]
-                if (packed and gaussian_ids is not None)
-                else colors
-            )
-        else:
-            sh_coeffs_2d = colors[gaussian_ids] if (packed and gaussian_ids is not None) else colors
+        sh_coeffs_2d: Any = (
+            _gather_packed_sh(colors, batch_shape, C, N, batch_ids, camera_ids, gaussian_ids)
+            if (packed and gaussian_ids is not None)
+            else colors
+        )
         c_eval = spherical_harmonics(
             sh_degree,
             means if _means_sh is None else _means_sh,
@@ -1123,6 +1115,46 @@ def rasterization_2dgs(
         features = depths[..., None]
     else:
         features = c_eval
+
+    tile_width = math.ceil(width / tile_size)
+    tile_height = math.ceil(height / tile_size)
+    feat_cdim_2d = int(features.shape[-1])
+    can_skip_tail_2d = (
+        _skip_isect_tail
+        and (
+            (
+                _use_cute(features.dtype)
+                and _use_cute(depths.dtype)
+                and tile_size <= 16
+                and feat_cdim_2d <= 64
+            )
+            or (
+                _use_pallas(features.dtype)
+                and _use_pallas(depths.dtype)
+                and tile_size in (4, 8, 16)
+                and feat_cdim_2d <= 16
+            )
+        )
+        and not bool(jax.config.jax_enable_x64)
+    )
+    tiles_per_gauss, isect_ids, flatten_ids, pair_count_2d = isect_tiles(
+        jax.lax.stop_gradient(means2d),
+        radii,
+        jax.lax.stop_gradient(depths),
+        tile_size,
+        tile_width,
+        tile_height,
+        sort=True,
+        packed=packed,
+        n_images=n_imgs if packed else None,
+        image_ids=(batch_ids * C + camera_ids) if packed else None,
+        gaussian_ids=gaussian_ids,
+        _skip_tail=can_skip_tail_2d,
+        _return_pair_count=True,
+    )
+    isect_offsets = isect_offset_encode(
+        isect_ids, n_imgs, tile_width, tile_height, _pair_count=pair_count_2d
+    ).reshape(*batch_shape, C, tile_height, tile_width)
 
     bg_full = None
     if backgrounds is not None:
@@ -1201,6 +1233,8 @@ def rasterization_2dgs(
         "render_distort": render_distort,
         "gradient_2dgs": densify,
     }
+    if pair_count_2d is not None:
+        meta["pair_count"] = pair_count_2d
     return (
         render_colors,
         render_alphas,

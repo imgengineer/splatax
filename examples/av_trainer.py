@@ -862,7 +862,7 @@ def train(
         n_curr = int(splats["means"].get_value().shape[0])
         radii = info.get("radii")
         if radii is not None:
-            if "gaussian_ids" in info:
+            if info.get("gaussian_ids") is not None:
                 vis = jnp.zeros((n_curr,), dtype=jnp.bool_).at[info["gaussian_ids"]].set(True)
             else:
                 vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)

@@ -23,6 +23,17 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 profiler: dict[str, float] = {}
 
 
+@jax.jit
+def _device_sync_op(x: jax.Array) -> jax.Array:
+    return x + jnp.int32(1)
+
+
+def _sync_device() -> None:
+    """Block until prior queued JAX device computations and effects complete."""
+    jax.effects_barrier()
+    jax.block_until_ready(_device_sync_op(jnp.zeros((), dtype=jnp.int32)))
+
+
 class timeit:
     """Synchronized JAX wall-clock timer (context manager & decorator) gated by TIMEIT=1."""
 
@@ -33,21 +44,28 @@ class timeit:
 
     def __enter__(self) -> timeit:
         if self.enabled:
-            jax.effects_barrier()
+            _sync_device()
             self._start = perf_counter()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if self.enabled:
-            jax.effects_barrier()
+            _sync_device()
             elapsed = perf_counter() - self._start
             profiler[self.name] = profiler.get(self.name, 0.0) + elapsed
 
     def __call__(self, fn: _F) -> _F:
         @functools.wraps(fn)
         def wrapped(*args, **kwargs):
-            with self:
+            if not self.enabled:
                 return fn(*args, **kwargs)
+            _sync_device()
+            start = perf_counter()
+            res = fn(*args, **kwargs)
+            jax.block_until_ready(res)
+            _sync_device()
+            profiler[self.name] = profiler.get(self.name, 0.0) + (perf_counter() - start)
+            return res
 
         return wrapped  # type: ignore[return-value]
 
@@ -134,6 +152,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--grad", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jit", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--2dgs", dest="use_2dgs", action="store_true")
     parser.add_argument("--describe", action="store_true")
     args = parser.parse_args(argv)
@@ -150,28 +169,36 @@ def main(argv: list[str] | None = None) -> None:
 
     op = rasterization_2dgs if args.use_2dgs else rasterization
 
-    def _run():
-        if args.grad:
-            grad_keys = [
-                k for k in ("means", "quats", "scales", "opacities", "colors") if k in inputs
-            ]
+    array_keys = [k for k, v in inputs.items() if isinstance(v, jax.Array)]
+    static_kwargs = {k: v for k, v in inputs.items() if k not in array_keys}
+    array_inputs = {k: inputs[k] for k in array_keys}
+    grad_keys = [k for k in ("means", "quats", "scales", "opacities", "colors") if k in inputs]
 
-            def loss_fn(params):
-                merged = {**inputs, **params}
-                out = op(**merged)
+    def _run_arrays(arr_dict: dict[str, jax.Array]):
+        if args.grad:
+            params = {k: arr_dict[k] for k in grad_keys if k in arr_dict}
+            other = {k: v for k, v in arr_dict.items() if k not in params}
+
+            def loss_fn(p):
+                out = op(**static_kwargs, **other, **p)
                 return jnp.sum(out[0])
 
-            params = {k: inputs[k] for k in grad_keys}
             return jax.value_and_grad(loss_fn)(params)
-        return op(**inputs)
+        return op(**static_kwargs, **arr_dict)
 
-    for _ in range(args.warmup):
-        jax.block_until_ready(_run())
+    run_fn = jax.jit(_run_arrays) if args.jit else _run_arrays
+    try:
+        for _ in range(args.warmup):
+            jax.block_until_ready(run_fn(array_inputs))
+    except jax.errors.ConcretizationTypeError:
+        run_fn = _run_arrays
+        for _ in range(args.warmup):
+            jax.block_until_ready(run_fn(array_inputs))
 
     start = perf_counter()
     for i in range(args.iterations):
         with trace_range("iteration", payload=i):
-            jax.block_until_ready(_run())
+            jax.block_until_ready(run_fn(array_inputs))
     elapsed = (perf_counter() - start) * 1000.0 / max(args.iterations, 1)
     print(f"Mean latency over {args.iterations} iters (grad={args.grad}): {elapsed:.3f} ms")
 

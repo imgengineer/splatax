@@ -70,7 +70,7 @@ def selective_adam(
             SelectiveAdamState(
                 exp_avg=treedef.unflatten(out_m),
                 exp_avg_sq=treedef.unflatten(out_v),
-                step=state.step,
+                step=state.step + jnp.int32(1),
             ),
         )
 
@@ -182,6 +182,7 @@ class SelectiveAdam:
                 float(b2),
                 float(group["eps"]),
             )
+            st["step"] = st["step"] + jnp.float32(1.0)
             st["exp_avg"] = m_new
             st["exp_avg_sq"] = v_new
             new_p = self._set_value(p, p_new)

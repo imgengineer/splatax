@@ -290,7 +290,11 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
             mask_3c = gt_mask[..., None]
             l_photo = cfg.lambda_l1 * masked_l1(
                 pred_rgb, gt_rgb, mask_3c
-            ) + cfg.lambda_ssim * masked_ssim(pred_rgb, gt_rgb, mask_3c)
+            ) + cfg.lambda_ssim * masked_ssim(
+                jnp.moveaxis(pred_rgb, -1, 0),
+                jnp.moveaxis(gt_rgb, -1, 0),
+                jnp.moveaxis(mask_3c, -1, 0),
+            )
             if cfg.depth_mode == "binocular":
                 l_depth = binocular_disparity_l1(pred_depth, gt_depth, gt_mask)
             else:

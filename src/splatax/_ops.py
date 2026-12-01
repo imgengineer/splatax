@@ -92,7 +92,7 @@ def _use_cute(dtype=jnp.float32) -> bool:
     if backend == "cute":
         if not _cute_available():
             raise RuntimeError("SPLATAX_BACKEND=cute requested, but CUDA/CUTLASS is unavailable")
-        return True
+        return dtype == jnp.float32
     if backend != "auto":
         raise ValueError(
             f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'cute', 'pallas', 'jax'."

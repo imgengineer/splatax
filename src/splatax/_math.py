@@ -330,3 +330,38 @@ def _solve_cubic_smallest_positive_root(a: float, b: float, c: float, d: float) 
     roots = np.roots(coeffs[nz[0] :])
     real_pos = [float(r.real) for r in roots if abs(r.imag) < 1e-7 and r.real > 0.0]
     return min(real_pos) if real_pos else math.inf
+
+
+def _normalize_backgrounds(
+    backgrounds: Array,
+    batch_img_shape: tuple[int, ...],
+    n_imgs: int,
+    channels: int,
+    dtype,
+) -> Array:
+    """Validate and broadcast ``backgrounds`` to ``(*batch_img_shape, channels)``."""
+    bg = jnp.asarray(backgrounds, dtype=dtype)
+    target_shape = (*batch_img_shape, channels)
+    if bg.shape == target_shape:
+        return bg
+    if bg.ndim == 2 and bg.shape == (n_imgs, channels):
+        return bg.reshape(target_shape)
+    return jnp.broadcast_to(bg, target_shape)
+
+
+def _normalize_tile_masks(
+    masks: Array,
+    batch_img_shape: tuple[int, ...],
+    n_imgs: int,
+    tile_height: int,
+    tile_width: int,
+    dtype,
+) -> Array:
+    """Validate and broadcast tile ``masks`` to ``(*batch_img_shape, tile_height, tile_width)``."""
+    msk = jnp.asarray(masks, dtype=dtype)
+    target_shape = (*batch_img_shape, tile_height, tile_width)
+    if msk.shape == target_shape:
+        return msk
+    if msk.ndim == 3 and msk.shape == (n_imgs, tile_height, tile_width):
+        return msk.reshape(target_shape)
+    return jnp.broadcast_to(msk, target_shape)

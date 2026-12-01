@@ -96,6 +96,8 @@ class DeformNetwork(nnx.Module):
         d_means = self.pos_head(h).astype(means_a.dtype)
         d_quats = self.quat_head(h).astype(quats_a.dtype)
         d_opacities = self.opacity_head(h).astype(opacities_a.dtype)
+        if opacities_a.ndim == 1:
+            d_opacities = d_opacities.squeeze(-1)
         return means_a + d_means, quats_a + d_quats, opacities_a + d_opacities
 
     def __call__(
@@ -142,5 +144,5 @@ class DeformationTable:
             raise ValueError(f"DeformationTable.split: factor must be >= 1, got {factor}.")
         idx = jnp.asarray(indices)
         keep = jnp.ones(self.mask.shape[0], dtype=jnp.bool_).at[idx].set(False)
-        children = jnp.repeat(self.mask[idx], factor)
+        children = jnp.tile(self.mask[idx], factor)
         self.mask = jnp.concatenate([self.mask[keep], children], axis=0)

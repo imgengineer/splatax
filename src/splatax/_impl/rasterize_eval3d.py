@@ -24,7 +24,12 @@ from .._constants import (
     TRANSMITTANCE_THRESHOLD,
 )
 from .._lidar import RowOffsetStructuredSpinningLidarModelParametersExt
-from .._math import _quat_to_rotmat, _safe_normalize
+from .._math import (
+    _normalize_backgrounds,
+    _normalize_tile_masks,
+    _quat_to_rotmat,
+    _safe_normalize,
+)
 
 
 def _eval3d_rays(
@@ -179,7 +184,7 @@ def _rasterize_to_pixels_eval3d_extra(
     n_imgs = B * C
     TH, TW = isect_offsets.shape[-2], isect_offsets.shape[-1]
     D = colors.shape[-1]
-    dtype = colors.dtype
+    dtype = jnp.result_type(colors.dtype, means.dtype, quats.dtype, scales.dtype, opacities.dtype)
     n_isects = flatten_ids.shape[0]
 
     ray_o, ray_d, ray_valid = _eval3d_rays(
@@ -199,15 +204,27 @@ def _rasterize_to_pixels_eval3d_extra(
         viewmats_rs,
     )
 
-    means_bn = means.reshape(B, N, 3)
-    quats_bn = quats.reshape(B, N, 4)
-    scales_bn = scales.reshape(B, N, 3)
-    colors_in = colors.reshape(n_imgs * N, D)
-    opacities_in = opacities.reshape(n_imgs * N)
+    means_bn = means.astype(dtype).reshape(B, N, 3)
+    quats_bn = quats.astype(dtype).reshape(B, N, 4)
+    scales_bn = scales.astype(dtype).reshape(B, N, 3)
+    colors_in = colors.astype(dtype).reshape(n_imgs * N, D)
+    opacities_in = opacities.astype(dtype).reshape(n_imgs * N)
     offsets_3d = isect_offsets.reshape(n_imgs, TH, TW)
     has_bg = backgrounds is not None
-    bg_arg = jnp.zeros((n_imgs, D), dtype=dtype) if not has_bg else backgrounds.reshape(n_imgs, D)
-    masks_3d = None if masks is None else masks.reshape(n_imgs, TH, TW)
+    bg_arg = (
+        jnp.zeros((n_imgs, D), dtype=dtype)
+        if not has_bg
+        else _normalize_backgrounds(backgrounds, (*batch_shape, C), n_imgs, D, dtype).reshape(
+            n_imgs, D
+        )
+    )
+    masks_3d = (
+        None
+        if masks is None
+        else _normalize_tile_masks(masks, (*batch_shape, C), n_imgs, TH, TW, jnp.bool_).reshape(
+            n_imgs, TH, TW
+        )
+    )
 
     has_mask = masks_3d is not None
     masks_arg = jnp.zeros((1,), dtype=jnp.bool_) if not has_mask else masks_3d

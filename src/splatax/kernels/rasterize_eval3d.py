@@ -19,6 +19,7 @@ from .._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
+from .._math import _normalize_backgrounds, _normalize_tile_masks
 from . import half2
 from ._common import (
     _NEG_HALF_LOG2E,
@@ -3262,11 +3263,15 @@ def rasterize_eval3d_cute(
     bg_arg = (
         jnp.zeros((1,), dtype=jnp.float32)
         if not has_bg
-        else backgrounds.astype(jnp.float32).reshape(-1)
+        else _normalize_backgrounds(backgrounds, (*batch_shape, C), n_imgs, D, jnp.float32).reshape(
+            -1
+        )
     )
     has_mask = masks is not None
     mask_arg = (
-        jnp.zeros((1,), dtype=jnp.int8) if not has_mask else masks.astype(jnp.int8).reshape(-1)
+        jnp.zeros((1,), dtype=jnp.int8)
+        if not has_mask
+        else _normalize_tile_masks(masks, (*batch_shape, C), n_imgs, TH, TW, jnp.int8).reshape(-1)
     )
     has_pc = pair_count is not None
     pc_arg = (

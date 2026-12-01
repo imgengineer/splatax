@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
@@ -51,6 +52,8 @@ class TrainConfig:
     ssim_lambda: float = 0.2
     opacity_reg: float = 0.0
     scale_reg: float = 0.0
+    normal_loss_weight: float = 0.0
+    dist_loss_weight: float = 0.0
     strategy: Literal["default", "mcmc"] = "default"
     mode: Literal["3dgs", "2dgs", "3dgut"] = "3dgs"
     packed: bool = False
@@ -199,7 +202,20 @@ class Trainer:
         if self.cfg.strategy == "mcmc":
             self.strategy = MCMCStrategy(cap_max=self.cfg.cap_max, verbose=False)
         else:
-            self.strategy = DefaultStrategy(absgrad=self.cfg.absgrad, verbose=False)
+            if self.cfg.mode == "3dgut":
+                warnings.warn(
+                    "TrainConfig(mode='3dgut', strategy='default'): 3DGUT (with_eval3d=True) "
+                    "does not backpropagate through means2d, so DefaultStrategy will not densify. "
+                    "Use strategy='mcmc' for 3DGUT training.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            key_for_grad = "gradient_2dgs" if self.cfg.mode == "2dgs" else "means2d"
+            self.strategy = DefaultStrategy(
+                absgrad=self.cfg.absgrad,
+                key_for_gradient=key_for_grad,
+                verbose=False,
+            )
         self.strategy.check_sanity(self.scene.splats, self.optimizers)
         self.strategy_state = (
             self.strategy.initialize_state()
@@ -380,6 +396,8 @@ class Trainer:
             use_pallas_f32,
             fused6_backend,
             opt_hparams,
+            float(self.cfg.normal_loss_weight),
+            float(self.cfg.dist_loss_weight),
         )
         fn = self._jit_step_cache.get(key)
         if fn is None:
@@ -394,6 +412,8 @@ class Trainer:
                 ssim_lambda=float(self.cfg.ssim_lambda),
                 opacity_reg=float(self.cfg.opacity_reg),
                 scale_reg=float(self.cfg.scale_reg),
+                normal_loss_weight=float(self.cfg.normal_loss_weight),
+                dist_loss_weight=float(self.cfg.dist_loss_weight),
                 update_default_stats=update_default_stats,
                 need_radii_stat=need_radii_stat,
                 use_g2d_grad=use_g2d_grad,
@@ -421,6 +441,7 @@ class Trainer:
         _compute_cam_grad: bool = True,
         _has_alpha_grad: bool = True,
         _means_sh: Optional[Array] = None,
+        _skip_isect_tail: bool = False,
     ):
         if splats is self.scene.splats and self._bucket_dirty and not self._syncing_bucket:
             self._flush_bucket()
@@ -459,6 +480,7 @@ class Trainer:
         colors: Any = (sh0, shN) if not self.cfg.packed else jnp.concatenate([sh0, shN], axis=1)
 
         if self.cfg.mode == "2dgs":
+            need_2dgs_geom = self.cfg.normal_loss_weight > 0.0 or self.cfg.dist_loss_weight > 0.0
             return rasterization_2dgs(
                 means=means,
                 quats=quats,
@@ -470,13 +492,16 @@ class Trainer:
                 width=width,
                 height=height,
                 sh_degree=sh_degree,
+                render_mode="RGB+ED" if need_2dgs_geom else "RGB",
                 packed=self.cfg.packed,
                 absgrad=self.cfg.absgrad,
+                distloss=(self.cfg.dist_loss_weight > 0.0),
                 tile_size=self.cfg.tile_size,
                 gradient_2dgs_carrier=gradient_2dgs_carrier,
                 _skip_shN_grad=_skip_shN_grad,
                 _compute_cam_grad=_compute_cam_grad,
                 _means_sh=_means_sh,
+                _skip_isect_tail=_skip_isect_tail,
             )
 
         return rasterization(
@@ -501,6 +526,7 @@ class Trainer:
             _compute_cam_grad=_compute_cam_grad,
             _has_alpha_grad=_has_alpha_grad,
             _means_sh=_means_sh,
+            _skip_isect_tail=_skip_isect_tail,
         )
 
     def _take_dummy_stat(self, attr: str) -> Array:
@@ -797,7 +823,12 @@ class Trainer:
                     st = opt.state[opt._param_key(p)]
                     st["exp_avg"] = new_exp_avgs[name]
                     st["exp_avg_sq"] = new_exp_avg_sqs[name]
-                    opt._set_value(p, new_params[name])
+                    updated_p = opt._set_value(p, new_params[name])
+                    if updated_p is not p:
+                        old_key = opt._param_key(p)
+                        group["params"][0] = updated_p
+                        opt.state[opt._param_key(updated_p)] = opt.state.pop(old_key)
+                        self.scene.splats[name] = updated_p
                 self._owned_param_ids = {id(v) for v in new_params.values()}
 
                 if is_default:
@@ -882,15 +913,9 @@ class Trainer:
             self._flush_and_drop_bucket()
             n = self._raw_num_gaussians()
         raw_params = {k: v.get_value() for k, v in self.scene.splats.items()}
-        carrier = (
-            jnp.zeros((C, n, 2), dtype=jnp.float32)
-            if (self.cfg.mode != "2dgs" and not self.cfg.packed)
-            else None
-        )
+        carrier = jnp.zeros((C, n, 2), dtype=jnp.float32) if self.cfg.mode != "2dgs" else None
         grad2d_carrier = (
-            jnp.zeros((C, n, 2), dtype=jnp.float32)
-            if (self.cfg.mode == "2dgs" and not self.cfg.packed)
-            else None
+            jnp.zeros((C, n, 2), dtype=jnp.float32) if self.cfg.mode == "2dgs" else None
         )
 
         def _loss_fn(p_dict, c_m2d, c_g2d):
@@ -904,9 +929,15 @@ class Trainer:
                 means2d_grad_carrier=c_m2d,
                 gradient_2dgs_carrier=c_g2d,
             )
-            renders = out[0]
+            renders = out[0][..., :3]
             info = out[-1]
             loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=self.cfg.ssim_lambda)
+            if self.cfg.mode == "2dgs":
+                if self.cfg.normal_loss_weight > 0.0 and out[3] is not None:
+                    n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3]), axis=-1)
+                    loss = loss + self.cfg.normal_loss_weight * jnp.mean(1.0 - n_dot)
+                if self.cfg.dist_loss_weight > 0.0 and out[4] is not None:
+                    loss = loss + self.cfg.dist_loss_weight * jnp.mean(out[4])
             if self.cfg.opacity_reg > 0.0:
                 loss = loss + self.cfg.opacity_reg * opacity_reg_loss(p_dict["opacities"])
             if self.cfg.scale_reg > 0.0:
@@ -932,7 +963,7 @@ class Trainer:
         # Visibility mask for SelectiveAdam
         radii = info.get("radii")
         if radii is not None:
-            if self.cfg.packed and "gaussian_ids" in info:
+            if self.cfg.packed and info.get("gaussian_ids") is not None:
                 vis = jnp.zeros((n,), dtype=jnp.bool_).at[info["gaussian_ids"]].set(True)
             else:
                 vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)

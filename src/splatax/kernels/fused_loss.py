@@ -399,8 +399,11 @@ def _fused_loss(
     height, width, channels = prediction.shape
     if channels != 3 or target.shape != prediction.shape:
         raise ValueError("L1+SSIM expects matching HWC RGB images")
+    prediction = jnp.asarray(prediction, dtype=jnp.float32)
+    is_u8 = target.dtype == jnp.uint8
+    target_in = target if is_u8 else jnp.asarray(target, dtype=jnp.float32)
     # CuTe byte tensors expose signless i8; dispatch with the JAX dtype and
     # explicitly cast byte reads to Uint8 before normalizing them.
-    call = _get_fused_loss_call(width, height, target.dtype == jnp.uint8, with_scale)
-    block_loss, gradient, block_scale = call(prediction.reshape(-1), target.reshape(-1))
+    call = _get_fused_loss_call(width, height, is_u8, with_scale)
+    block_loss, gradient, block_scale = call(prediction.reshape(-1), target_in.reshape(-1))
     return jnp.sum(block_loss) / prediction.size, gradient.reshape(prediction.shape), block_scale
