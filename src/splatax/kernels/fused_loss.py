@@ -104,7 +104,7 @@ def _copy_tiles(image, target, tiles, tid, x0, y0, c, width, height, uint8_targe
             if cutlass.const_expr(uint8_target):
                 value = cute.Float32(0)
                 if size != 0:
-                    value = cute.Float32(cutlass.Uint8(target[p])) * (1.0 / 255)
+                    value = cute.Float32(cutlass.Uint8(target[p])) * cute.Float32(1.0 / 255.0)
                 tiles[1, r, col] = value
             else:
                 _copy_async(
@@ -180,32 +180,25 @@ def _loss(
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
         if tid < _IMAGE_H * row_groups:
-            xs = cute.make_rmem_tensor(_ROW_SUMS + _TAPS - 1, cutlass.Float32)
-            ys = cute.make_rmem_tensor(_ROW_SUMS + _TAPS - 1, cutlass.Float32)
+            rsums = cute.make_rmem_tensor((5, _ROW_SUMS), cutlass.Float32)
+            rsums.fill(0)
             for i in cutlass.range_constexpr(_ROW_SUMS + _TAPS - 1):
-                xs[i] = tiles[0, sum_row, sum_col + i]
-                ys[i] = tiles[1, sum_row, sum_col + i]
+                a = tiles[0, sum_row, sum_col + i]
+                b = tiles[1, sum_row, sum_col + i]
+                a2 = a * a
+                b2 = b * b
+                ab = a * b
+                for o in cutlass.range_constexpr(_ROW_SUMS):
+                    if cutlass.const_expr(0 <= i - o < _TAPS):
+                        w = _GAUSS[i - o]
+                        rsums[0, o] += a * w
+                        rsums[1, o] += a2 * w
+                        rsums[2, o] += b * w
+                        rsums[3, o] += b2 * w
+                        rsums[4, o] += ab * w
             for o in cutlass.range_constexpr(_ROW_SUMS):
-                sx, sx2, sy, sy2, sxy = (
-                    cute.Float32(0),
-                    cute.Float32(0),
-                    cute.Float32(0),
-                    cute.Float32(0),
-                    cute.Float32(0),
-                )
-                for d in cutlass.range_constexpr(_TAPS):
-                    w = _GAUSS[d]
-                    a, b = xs[o + d], ys[o + d]
-                    sx += a * w
-                    sx2 += a * a * w
-                    sy += b * w
-                    sy2 += b * b * w
-                    sxy += a * b * w
-                row_sums[0, sum_row, sum_col + o] = sx
-                row_sums[1, sum_row, sum_col + o] = sx2
-                row_sums[2, sum_row, sum_col + o] = sy
-                row_sums[3, sum_row, sum_col + o] = sy2
-                row_sums[4, sum_row, sum_col + o] = sxy
+                for q in cutlass.range_constexpr(5):
+                    row_sums[q, sum_row, sum_col + o] = rsums[q, o]
         if tid < stat_tasks:
             for r in cutlass.range_constexpr(_COLUMN_SUMS):
                 if stat_row + r < _STAT_H:
@@ -220,7 +213,7 @@ def _loss(
             sums = cute.make_rmem_tensor((5, _COLUMN_SUMS), cutlass.Float32)
             sums.fill(0)
             for i in cutlass.range_constexpr(_COLUMN_SUMS + _TAPS - 1):
-                if stat_row + i < _IMAGE_H:
+                if cutlass.const_expr(i < _TAPS) or stat_row + i < _IMAGE_H:
                     for q in cutlass.range_constexpr(5):
                         value = row_sums[q, stat_row + i, stat_col]
                         for r in cutlass.range_constexpr(_COLUMN_SUMS):
@@ -240,12 +233,13 @@ def _loss(
                     if gx >= 0 and gx < width and gy >= 0 and gy < height:
                         weight = -0.2 / (width * height * 3)
                         inv_a, inv_b = cute.arch.rcp_approx(a), cute.arch.rcp_approx(b)
-                        ssim = cc * dd * inv_a * inv_b
-                        p0 = (
-                            2.0 * my * (dd - cc) * inv_a * inv_b + 2.0 * mx * ssim * (inv_b - inv_a)
-                        ) * weight
-                        p1 = -ssim * inv_b * weight
-                        p2 = 2.0 * cc * inv_a * inv_b * weight
+                        inv_ab = inv_a * inv_b
+                        ssim = cc * dd * inv_ab
+                        w_ab = inv_ab * weight
+                        w_ssim = ssim * weight
+                        p0 = 2.0 * my * (dd - cc) * w_ab + 2.0 * mx * w_ssim * (inv_b - inv_a)
+                        p1 = -w_ssim * inv_b
+                        p2 = 2.0 * cc * w_ab
                         if (
                             stat_row + r >= _RADIUS
                             and stat_row + r < _RADIUS + _TILE_H
@@ -259,25 +253,42 @@ def _loss(
                     partials[2, stat_row + r, stat_col] = p2
         cute.arch.sync_threads()
         if tid < _STAT_H * blur_groups:
-            for k in cutlass.range_constexpr(3):
-                values = cute.make_rmem_tensor(_ROW_PARTIALS + _TAPS - 1, cutlass.Float32)
-                for i in cutlass.range_constexpr(_ROW_PARTIALS + _TAPS - 1):
-                    values[i] = partials[k, blur_row, blur_col + i]
+            bsums = cute.make_rmem_tensor((3, _ROW_PARTIALS), cutlass.Float32)
+            bsums.fill(0)
+            for i in cutlass.range_constexpr(_ROW_PARTIALS + _TAPS - 1):
+                p0_v = partials[0, blur_row, blur_col + i]
+                p1_v = partials[1, blur_row, blur_col + i]
+                p2_v = partials[2, blur_row, blur_col + i]
                 for o in cutlass.range_constexpr(_ROW_PARTIALS):
-                    v = cute.Float32(0)
-                    for d in cutlass.range_constexpr(_TAPS):
-                        v += values[o + d] * _GAUSS[d]
-                    blurred[k, blur_row, blur_col + o] = v
+                    if cutlass.const_expr(0 <= i - o < _TAPS):
+                        w = _GAUSS[i - o]
+                        bsums[0, o] += p0_v * w
+                        bsums[1, o] += p1_v * w
+                        bsums[2, o] += p2_v * w
+            for o in cutlass.range_constexpr(_ROW_PARTIALS):
+                for k in cutlass.range_constexpr(3):
+                    blurred[k, blur_row, blur_col + o] = bsums[k, o]
         cute.arch.sync_threads()
         # The partials are consumed: start the next channel's tiles.
         if c < 2:
             _copy_tiles(image, target, tiles, tid, x0, y0, c + 1, width, height, uint8_target)
+        s0_a = cute.make_rmem_tensor(_COLUMN_PARTIALS, cutlass.Float32)
+        s1_a = cute.make_rmem_tensor(_COLUMN_PARTIALS, cutlass.Float32)
+        s2_a = cute.make_rmem_tensor(_COLUMN_PARTIALS, cutlass.Float32)
+        s0_a.fill(0)
+        s1_a.fill(0)
+        s2_a.fill(0)
+        for i in cutlass.range_constexpr(_COLUMN_PARTIALS + _TAPS - 1):
+            b0 = blurred[0, out_row + i, out_col]
+            b1 = blurred[1, out_row + i, out_col]
+            b2 = blurred[2, out_row + i, out_col]
+            for r in cutlass.range_constexpr(_COLUMN_PARTIALS):
+                if cutlass.const_expr(0 <= i - r < _TAPS):
+                    w = _GAUSS[i - r]
+                    s0_a[r] += b0 * w
+                    s1_a[r] += b1 * w
+                    s2_a[r] += b2 * w
         for r in cutlass.range_constexpr(_COLUMN_PARTIALS):
-            s0, s1, s2 = cute.Float32(0), cute.Float32(0), cute.Float32(0)
-            for d in cutlass.range_constexpr(_TAPS):
-                s0 += blurred[0, out_row + r + d, out_col] * _GAUSS[d]
-                s1 += blurred[1, out_row + r + d, out_col] * _GAUSS[d]
-                s2 += blurred[2, out_row + r + d, out_col] * _GAUSS[d]
             px, py = x0 + out_col, y0 + out_row + r
             if px < width and py < height:
                 a, b = out_pixels[0, r], out_pixels[1, r]
@@ -286,7 +297,9 @@ def _loss(
                     sign = 1.0
                 elif a < b:
                     sign = -1.0
-                value = s0 + 2.0 * a * s1 + b * s2 + 0.8 * sign / (width * height * 3)
+                value = (
+                    s0_a[r] + 2.0 * a * s1_a[r] + b * s2_a[r] + 0.8 * sign / (width * height * 3)
+                )
                 gradient[(py * width + px) * 3 + c] = value
                 if cutlass.const_expr(with_scale):
                     # Positive float bits sort by magnitude; NaNs stay above infinity.
@@ -302,13 +315,13 @@ def _loss(
     cute.arch.sync_threads()
     if tid == 0:
         total = cute.Float32(0)
-        for w in cutlass.range_constexpr(_THREADS // 32):
-            total += warp_loss[w]
+        for w_i in cutlass.range_constexpr(_THREADS // 32):
+            total += warp_loss[w_i]
         block = by * ((width + _TILE_W - 1) // _TILE_W) + bx
         block_loss[block] = total
         if cutlass.const_expr(with_scale):
-            for w in cutlass.range_constexpr(_THREADS // 32):
-                scale_bits = cute.max(scale_bits, warp_scale[w])
+            for w_i in cutlass.range_constexpr(_THREADS // 32):
+                scale_bits = cute.max(scale_bits, warp_scale[w_i])
             block_scale[block] = h.bits_float(scale_bits)
 
 

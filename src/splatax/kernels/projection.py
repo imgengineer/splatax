@@ -277,6 +277,7 @@ def _proj_3dgs_bwd_kernel(
     calc_comp: cutlass.Constexpr,
     is_ortho: cutlass.Constexpr,
     single_cam: cutlass.Constexpr,
+    compute_cam_grad: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -284,10 +285,16 @@ def _proj_3dgs_bwd_kernel(
     lane = tid % 32
     warp = tid // 32
 
-    vm_smem = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout(8 * 12))
+    vm_smem = SmemAllocator().allocate_tensor(
+        cutlass.Float32, cute.make_layout(8 * 12 if compute_cam_grad else 1)
+    )
     first_bc = (bidx * 256) // n_gauss
     last_bc = cute.min(bidx * 256 + 255, n_total - 1) // n_gauss
     same_bc = first_bc == last_bc
+
+    if cutlass.const_expr(not compute_cam_grad):
+        if bidx == 0 and tid == 0:
+            g_viewmats[0] = cute.Float32(0.0)
 
     vr00 = cute.Float32(0.0)
     vr01 = cute.Float32(0.0)
@@ -572,19 +579,20 @@ def _proj_3dgs_bwd_kernel(
                 cute.arch.atomic_add(g_means.iterator + bn * 3 + 1, vmy)
                 cute.arch.atomic_add(g_means.iterator + bn * 3 + 2, vmz)
 
-            # v_R from mean_c + cov_c: 2 * v_cov_c @ R @ cov_w = 2 * v_cov_c @ A
-            vr00 = vtx * mx + cute.Float32(2.0) * (vcc00 * a00 + vcc01 * a10 + vcc02 * a20)
-            vr01 = vtx * my + cute.Float32(2.0) * (vcc00 * a01 + vcc01 * a11 + vcc02 * a21)
-            vr02 = vtx * mz + cute.Float32(2.0) * (vcc00 * a02 + vcc01 * a12 + vcc02 * a22)
-            vt0 = vtx
-            vr10 = vty * mx + cute.Float32(2.0) * (vcc01 * a00 + vcc11 * a10 + vcc12 * a20)
-            vr11 = vty * my + cute.Float32(2.0) * (vcc01 * a01 + vcc11 * a11 + vcc12 * a21)
-            vr12 = vty * mz + cute.Float32(2.0) * (vcc01 * a02 + vcc11 * a12 + vcc12 * a22)
-            vt1 = vty
-            vr20 = vtz * mx + cute.Float32(2.0) * (vcc02 * a00 + vcc12 * a10 + vcc22 * a20)
-            vr21 = vtz * my + cute.Float32(2.0) * (vcc02 * a01 + vcc12 * a11 + vcc22 * a21)
-            vr22 = vtz * mz + cute.Float32(2.0) * (vcc02 * a02 + vcc12 * a12 + vcc22 * a22)
-            vt2 = vtz
+            if cutlass.const_expr(compute_cam_grad):
+                # v_R from mean_c + cov_c: 2 * v_cov_c @ R @ cov_w = 2 * v_cov_c @ A
+                vr00 = vtx * mx + cute.Float32(2.0) * (vcc00 * a00 + vcc01 * a10 + vcc02 * a20)
+                vr01 = vtx * my + cute.Float32(2.0) * (vcc00 * a01 + vcc01 * a11 + vcc02 * a21)
+                vr02 = vtx * mz + cute.Float32(2.0) * (vcc00 * a02 + vcc01 * a12 + vcc02 * a22)
+                vt0 = vtx
+                vr10 = vty * mx + cute.Float32(2.0) * (vcc01 * a00 + vcc11 * a10 + vcc12 * a20)
+                vr11 = vty * my + cute.Float32(2.0) * (vcc01 * a01 + vcc11 * a11 + vcc12 * a21)
+                vr12 = vty * mz + cute.Float32(2.0) * (vcc01 * a02 + vcc11 * a12 + vcc12 * a22)
+                vt1 = vty
+                vr20 = vtz * mx + cute.Float32(2.0) * (vcc02 * a00 + vcc12 * a10 + vcc22 * a20)
+                vr21 = vtz * my + cute.Float32(2.0) * (vcc02 * a01 + vcc12 * a11 + vcc22 * a21)
+                vr22 = vtz * mz + cute.Float32(2.0) * (vcc02 * a02 + vcc12 * a12 + vcc22 * a22)
+                vt2 = vtz
 
             # v_cov_w = R^T @ v_cov_c @ R (symmetric)
             p00 = R00 * vcc00 + R10 * vcc01 + R20 * vcc02
@@ -728,53 +736,54 @@ def _proj_3dgs_bwd_kernel(
                 g_quats[idx * 4 + 3] = cute.Float32(0.0)
 
     # Block-reduced g_viewmats accumulation (256x fewer global atomics!)
-    if same_bc:
-        vr00 = _warp_sum(vr00)
-        vr01 = _warp_sum(vr01)
-        vr02 = _warp_sum(vr02)
-        vt0 = _warp_sum(vt0)
-        vr10 = _warp_sum(vr10)
-        vr11 = _warp_sum(vr11)
-        vr12 = _warp_sum(vr12)
-        vt1 = _warp_sum(vt1)
-        vr20 = _warp_sum(vr20)
-        vr21 = _warp_sum(vr21)
-        vr22 = _warp_sum(vr22)
-        vt2 = _warp_sum(vt2)
-        if lane == 0:
-            w_off = warp * 12
-            vm_smem[w_off] = vr00
-            vm_smem[w_off + 1] = vr01
-            vm_smem[w_off + 2] = vr02
-            vm_smem[w_off + 3] = vt0
-            vm_smem[w_off + 4] = vr10
-            vm_smem[w_off + 5] = vr11
-            vm_smem[w_off + 6] = vr12
-            vm_smem[w_off + 7] = vt1
-            vm_smem[w_off + 8] = vr20
-            vm_smem[w_off + 9] = vr21
-            vm_smem[w_off + 10] = vr22
-            vm_smem[w_off + 11] = vt2
-        cute.arch.sync_threads()
-        if tid < 12:
-            acc = cute.Float32(0.0)
-            for w_i in cutlass.range_constexpr(8):
-                acc = acc + vm_smem[w_i * 12 + tid]
-            if acc != 0.0:
-                cute.arch.atomic_add(g_viewmats.iterator + first_bc * 16 + tid, acc)
-    elif active:
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b, vr00)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 1, vr01)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 2, vr02)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 3, vt0)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 4, vr10)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 5, vr11)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 6, vr12)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 7, vt1)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 8, vr20)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 9, vr21)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 10, vr22)
-        cute.arch.atomic_add(g_viewmats.iterator + vm_b + 11, vt2)
+    if cutlass.const_expr(compute_cam_grad):
+        if same_bc:
+            vr00 = _warp_sum(vr00)
+            vr01 = _warp_sum(vr01)
+            vr02 = _warp_sum(vr02)
+            vt0 = _warp_sum(vt0)
+            vr10 = _warp_sum(vr10)
+            vr11 = _warp_sum(vr11)
+            vr12 = _warp_sum(vr12)
+            vt1 = _warp_sum(vt1)
+            vr20 = _warp_sum(vr20)
+            vr21 = _warp_sum(vr21)
+            vr22 = _warp_sum(vr22)
+            vt2 = _warp_sum(vt2)
+            if lane == 0:
+                w_off = warp * 12
+                vm_smem[w_off] = vr00
+                vm_smem[w_off + 1] = vr01
+                vm_smem[w_off + 2] = vr02
+                vm_smem[w_off + 3] = vt0
+                vm_smem[w_off + 4] = vr10
+                vm_smem[w_off + 5] = vr11
+                vm_smem[w_off + 6] = vr12
+                vm_smem[w_off + 7] = vt1
+                vm_smem[w_off + 8] = vr20
+                vm_smem[w_off + 9] = vr21
+                vm_smem[w_off + 10] = vr22
+                vm_smem[w_off + 11] = vt2
+            cute.arch.sync_threads()
+            if tid < 12:
+                acc = cute.Float32(0.0)
+                for w_i in cutlass.range_constexpr(8):
+                    acc = acc + vm_smem[w_i * 12 + tid]
+                if acc != 0.0:
+                    cute.arch.atomic_add(g_viewmats.iterator + first_bc * 16 + tid, acc)
+        elif active:
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b, vr00)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 1, vr01)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 2, vr02)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 3, vt0)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 4, vr10)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 5, vr11)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 6, vr12)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 7, vt1)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 8, vr20)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 9, vr21)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 10, vr22)
+            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 11, vt2)
 
 
 @cute.jit
@@ -871,6 +880,7 @@ def launch_proj_3dgs_bwd(
     calc_comp: cutlass.Constexpr,
     is_ortho: cutlass.Constexpr,
     single_cam: cutlass.Constexpr,
+    compute_cam_grad: cutlass.Constexpr,
 ):
     bn_z = max(bn_count, 1)
     bc_z = max(bc_count, 1)
@@ -898,9 +908,12 @@ def launch_proj_3dgs_bwd(
         _zero_buf(g_scales, 1).launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream)
     else:
         _zero_buf(g_covars, 1).launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream)
-    _zero_buf(g_viewmats, bc_z * 16).launch(
-        grid=[(bc_z * 16 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-    )
+    if cutlass.const_expr(compute_cam_grad):
+        _zero_buf(g_viewmats, bc_z * 16).launch(
+            grid=[(bc_z * 16 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
+        )
+    elif n_total == 0:
+        _zero_buf(g_viewmats, 1).launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream)
     if n_total > 0:
         _proj_3dgs_bwd_kernel(
             means,
@@ -931,6 +944,7 @@ def launch_proj_3dgs_bwd(
             calc_comp,
             is_ortho,
             single_cam,
+            compute_cam_grad,
         ).launch(grid=[(n_total + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
@@ -993,11 +1007,13 @@ def _get_proj_bwd_call(
     calc_comp: bool,
     is_ortho: bool,
     single_cam: bool,
+    compute_cam_grad: bool,
 ):
     from cutlass.jax import cutlass_call
 
     bn_alloc = max(bn_count, 1)
     bc_alloc = max(bc_count, 1)
+    gvm_alloc = bc_alloc * 16 if compute_cam_grad else 1
     return cutlass_call(
         launch_proj_3dgs_bwd,
         compile_key=launch_proj_3dgs_bwd,
@@ -1006,7 +1022,7 @@ def _get_proj_bwd_call(
             jax.ShapeDtypeStruct((bn_alloc * 4 if not use_covars else 1,), jnp.float32),
             jax.ShapeDtypeStruct((bn_alloc * 3 if not use_covars else 1,), jnp.float32),
             jax.ShapeDtypeStruct((bn_alloc * 6 if use_covars else 1,), jnp.float32),
-            jax.ShapeDtypeStruct((bc_alloc * 16,), jnp.float32),
+            jax.ShapeDtypeStruct((gvm_alloc,), jnp.float32),
         ),
         use_static_tensors=True,
         bn_count=bn_count,
@@ -1021,12 +1037,13 @@ def _get_proj_bwd_call(
         calc_comp=calc_comp,
         is_ortho=is_ortho,
         single_cam=single_cam,
+        compute_cam_grad=compute_cam_grad,
     )
 
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21),
+    nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22),
 )
 def _proj_3dgs_op(
     m_a,
@@ -1051,8 +1068,9 @@ def _proj_3dgs_op(
     is_ortho: bool,
     single_cam: bool,
     n_total: int,
+    compute_cam_grad: bool,
 ):
-    del B, single_cam
+    del B, single_cam, compute_cam_grad
     fwd = _get_proj_fwd_call(
         n_total,
         C,
@@ -1094,6 +1112,7 @@ def _proj_3dgs_fwd(
     is_ortho,
     single_cam,
     n_total,
+    compute_cam_grad,
 ):
     r, m2d, d, con, comp = _proj_3dgs_op(
         m_a,
@@ -1118,6 +1137,7 @@ def _proj_3dgs_fwd(
         is_ortho,
         single_cam,
         n_total,
+        compute_cam_grad,
     )
     return (r, m2d, d, con, comp), (m_a, q_a, s_a, cov_a, vm_a, ks_a, opa_a, r, con, comp)
 
@@ -1138,6 +1158,7 @@ def _proj_3dgs_bwd(
     is_ortho,
     single_cam,
     n_total,
+    compute_cam_grad,
     res,
     cotangents,
 ):
@@ -1157,6 +1178,7 @@ def _proj_3dgs_bwd(
         calc_comp,
         is_ortho,
         single_cam,
+        compute_cam_grad,
     )
     gm, gq, gs, gcov, gvm = bwd(
         m_a,
@@ -1173,7 +1195,8 @@ def _proj_3dgs_bwd(
         vcon.astype(jnp.float32),
         vcomp.astype(jnp.float32),
     )
-    return gm, gq, gs, gcov, gvm, jnp.zeros_like(ks_a), jnp.zeros_like(opa_a)
+    gvm_ret = gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_a.shape)
+    return gm, gq, gs, gcov, gvm_ret, jnp.zeros_like(ks_a), jnp.zeros_like(opa_a)
 
 
 _proj_3dgs_op.defvjp(_proj_3dgs_fwd, _proj_3dgs_bwd)
@@ -1195,6 +1218,7 @@ def fully_fused_projection_cute(
     calc_compensations: bool = False,
     camera_model: str = "pinhole",
     opacities: Array | None = None,
+    compute_cam_grad: bool = True,
 ) -> tuple[Array, Array, Array, Array, Array | None]:
     """CuTe GPU fused 3DGS dense projection with exact analytical custom_vjp."""
     batch_shape = means.shape[:-2]
@@ -1273,6 +1297,7 @@ def fully_fused_projection_cute(
         is_ortho,
         single_cam,
         n_total,
+        bool(compute_cam_grad),
     )
     out_b = (*batch_shape, C, N)
     return (

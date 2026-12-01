@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import cutlass
 import cutlass.cute as cute
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
 
 # Fast exp2-based Gaussian evaluation constants
 _NEG_LOG2E = -1.4426950408889634
@@ -51,6 +55,130 @@ def _zero_buf(buf: cute.Tensor, count: int):
         buf[i] = cute.Float32(0.0)
 
 
+@dsl_user_op
+def _cp_async_16(destination, source, *, loc=None, ip=None):
+    """cp.async of 16 bytes (4 float32s) from global to shared memory cached at all levels (.ca)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int32(destination.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(source.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.ca.shared.global [$0], [$1], 16;",
+        "r,l",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_16_cg(destination, source, *, loc=None, ip=None):
+    """cp.async of 16 bytes (4 float32s) from global to shared memory bypassing L1 (.cg)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int32(destination.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(source.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global [$0], [$1], 16;",
+        "r,l",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _syncthreads_or(pred, *, loc=None, ip=None):
+    """CTA-wide barrier returning Int32(1) iff any thread passes a nonzero predicate."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            cutlass.Int32.mlir_type,
+            [cutlass.Int32(pred).ir_value(loc=loc, ip=ip)],
+            "{ .reg .pred p0, p1; setp.ne.s32 p0, $1, 0; bar.red.or.pred p1, 0, p0; selp.s32 $0, 1, 0, p1; }",
+            "=r,r",
+            has_side_effects=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_v4_f32(ptr, v0, v1, v2, v3, *, loc=None, ip=None):
+    """Store 4 float32s (16 bytes) to global memory using a single 128-bit st.global.v4.f32."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_v4_i32(ptr, *, loc=None, ip=None):
+    """Load 4 32-bit integers (16 bytes) via a single 128-bit ld.global.v4.b32."""
+    i32_ty = cutlass.Int32.mlir_type
+    st_ty = ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Int32(llvm.extractvalue(i32_ty, res, [0], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(i32_ty, res, [1], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(i32_ty, res, [2], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(i32_ty, res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_v4_i32(ptr, v0, v1, v2, v3, *, loc=None, ip=None):
+    """Store 4 32-bit integers (16 bytes) to global memory using st.global.v4.b32."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def _red_add_gpu(ptr, val):
+    """Fire-and-forget GPU-scope relaxed float32 atomic reduction to global memory."""
+    cute.arch.red(ptr, val, op="add", dtype="f32", sem="relaxed", scope="gpu")
+
+
+@cute.jit
+def _red_add_cta(ptr, val):
+    """Fire-and-forget CTA-scope relaxed float32 atomic reduction to shared memory."""
+    cute.arch.red(ptr, val, op="add", dtype="f32", sem="relaxed", scope="cta")
+
+
 __all__ = [
     "_C1",
     "_C2_0",
@@ -73,6 +201,13 @@ __all__ = [
     "_C4_4B",
     "_NEG_HALF_LOG2E",
     "_NEG_LOG2E",
+    "_cp_async_16",
+    "_cp_async_16_cg",
+    "_ld_global_v4_i32",
+    "_red_add_cta",
+    "_red_add_gpu",
+    "_st_global_v4_f32",
+    "_st_global_v4_i32",
     "_warp_sum",
     "_zero_buf",
 ]

@@ -1,4 +1,4 @@
-"""CuTe DSL selective Adam kernel matching gsplat's AdamCUDA.cu."""
+"""CuTe DSL selective Adam kernels (single-tensor, fused-6, forward prep, and trainer tail)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,141 @@ import cutlass
 import cutlass.cute as cute
 import jax
 import jax.numpy as jnp
+from cutlass.memory import SmemAllocator
 from jax import Array
+
+from .._constants import SH_C0
+from ._common import (
+    _C1,
+    _C2_0,
+    _C2_2,
+    _C2_2B,
+    _C2_4,
+    _C3_0,
+    _C3_1,
+    _C3_2A,
+    _C3_2B,
+    _C3_3A,
+    _C3_3B,
+    _C4_0,
+    _C4_1,
+    _C4_2A,
+    _C4_2B,
+    _C4_3A,
+    _C4_3B,
+    _C4_4A,
+    _C4_4B,
+)
+
+_INV_SH_C0 = 1.0 / SH_C0
+
+
+@cute.jit
+def _adam_update_elem(
+    p: cute.Tensor,
+    m: cute.Tensor,
+    v: cute.Tensor,
+    idx,
+    gv: cute.Float32,
+    lr_val: cute.Float32,
+    b1: float,
+    b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
+    eps: float,
+):
+    mv = b1 * m[idx] + one_m_b1 * gv
+    vv = b2 * v[idx] + one_m_b2 * gv * gv
+    p[idx] = p[idx] - lr_val * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+    m[idx] = mv
+    v[idx] = vv
+
+
+@cute.jit
+def _adam_update_elem_cs(
+    p: cute.Tensor,
+    m: cute.Tensor,
+    v: cute.Tensor,
+    idx,
+    gv: cute.Float32,
+    lr_val: cute.Float32,
+    b1: float,
+    b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
+    eps: float,
+):
+    pv = cute.arch.load(p.iterator + idx, cutlass.Float32, cop="cs")
+    m_old = cute.arch.load(m.iterator + idx, cutlass.Float32, cop="cs")
+    v_old = cute.arch.load(v.iterator + idx, cutlass.Float32, cop="cs")
+    mv = b1 * m_old + one_m_b1 * gv
+    vv = b2 * v_old + one_m_b2 * gv * gv
+    pv_new = pv - lr_val * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+    cute.arch.store(p.iterator + idx, pv_new, cop="cs")
+    cute.arch.store(m.iterator + idx, mv, cop="cs")
+    cute.arch.store(v.iterator + idx, vv, cop="cs")
+
+
+@cute.jit
+def _compute_sh_bases_from_dir(
+    dx: cute.Float32,
+    dy: cute.Float32,
+    dz: cute.Float32,
+    bv: cute.Tensor,
+    degree: cutlass.Constexpr,
+):
+    """Compute real SH bases bv[1..(degree+1)^2-1] from an unnormalized view vector."""
+    n2 = dx * dx + dy * dy + dz * dz
+    inv_n = cute.rsqrt(n2) if n2 > cute.Float32(1e-24) else cute.Float32(0.0)
+    x = dx * inv_n
+    y = dy * inv_n
+    z = dz * inv_n
+    bv[1] = cute.Float32(-_C1) * y
+    bv[2] = cute.Float32(_C1) * z
+    bv[3] = cute.Float32(-_C1) * x
+    if cutlass.const_expr(degree >= 2):
+        xx = x * x
+        yy = y * y
+        zz = z * z
+        xy = x * y
+        yz = y * z
+        xz = x * z
+        c1 = xx - yy
+        s1 = cute.Float32(2.0) * xy
+        bv[4] = cute.Float32(_C2_0) * xy
+        bv[5] = cute.Float32(-_C2_0) * yz
+        bv[6] = cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B)
+        bv[7] = cute.Float32(-_C2_0) * xz
+        bv[8] = cute.Float32(_C2_4) * c1
+        if cutlass.const_expr(degree >= 3):
+            c2 = x * c1 - y * s1
+            s2 = x * s1 + y * c1
+            bv[9] = cute.Float32(_C3_0) * s2
+            bv[10] = cute.Float32(_C3_1) * z * s1
+            bv[11] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * y
+            bv[12] = z * (cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B))
+            bv[13] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * x
+            bv[14] = cute.Float32(_C3_1) * z * c1
+            bv[15] = cute.Float32(_C3_0) * c2
+            if cutlass.const_expr(degree >= 4):
+                c3 = x * c2 - y * s2
+                s3 = x * s2 + y * c2
+                bv[16] = cute.Float32(_C4_0) * s3
+                bv[17] = cute.Float32(_C4_1) * z * s2
+                bv[18] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * s1
+                bv[19] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * y
+                bv[20] = cute.Float32(_C4_4A) * zz * (
+                    cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B)
+                ) - cute.Float32(_C4_4B) * (cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B))
+                bv[21] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * x
+                bv[22] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * c1
+                bv[23] = cute.Float32(_C4_1) * z * c2
+                bv[24] = cute.Float32(_C4_0) * c3
+
+
+# ---------------------------------------------------------------------------
+# 1. Single-tensor SelectiveAdam (element-parallel for small rows, warp-row >= 16)
+# ---------------------------------------------------------------------------
 
 
 @cute.kernel
@@ -21,9 +155,11 @@ def _selective_adam_kernel(
     valid: cute.Tensor,
     lr_t: cute.Tensor,
     n_elems: int,
-    row_dim: int,
+    row_dim: cutlass.Constexpr,
     b1: float,
     b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
     eps: float,
     has_valid: cutlass.Constexpr,
 ):
@@ -36,11 +172,52 @@ def _selective_adam_kernel(
             active = valid[idx // row_dim] != 0
         if active:
             g = grad[idx]
-            m = b1 * exp_avg[idx] + (1.0 - b1) * g
-            v = b2 * exp_avg_sq[idx] + (1.0 - b2) * g * g
+            m = b1 * exp_avg[idx] + one_m_b1 * g
+            v = b2 * exp_avg_sq[idx] + one_m_b2 * g * g
             param[idx] = param[idx] - lr_t[0] * m / (cute.sqrt(v) + eps)
             exp_avg[idx] = m
             exp_avg_sq[idx] = v
+
+
+@cute.kernel
+def _selective_adam_warprow_kernel(
+    param: cute.Tensor,
+    grad: cute.Tensor,
+    exp_avg: cute.Tensor,
+    exp_avg_sq: cute.Tensor,
+    valid: cute.Tensor,
+    lr_t: cute.Tensor,
+    n_rows: int,
+    row_dim: cutlass.Constexpr,
+    b1: float,
+    b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
+    eps: float,
+    has_valid: cutlass.Constexpr,
+):
+    tid, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    lane = tid & 31
+    warp = tid >> 5
+    g_row = bidx * 8 + warp
+    if g_row < n_rows:
+        active = True
+        if cutlass.const_expr(has_valid):
+            active = valid[g_row] != 0
+        if active:
+            lr_val = lr_t[0]
+            row_off = g_row * row_dim
+            j = lane
+            while j < row_dim:
+                idx = row_off + j
+                gv = grad[idx]
+                mv = b1 * exp_avg[idx] + one_m_b1 * gv
+                vv = b2 * exp_avg_sq[idx] + one_m_b2 * gv * gv
+                param[idx] = param[idx] - lr_val * mv / (cute.sqrt(vv) + eps)
+                exp_avg[idx] = mv
+                exp_avg_sq[idx] = vv
+                j += 32
 
 
 @cute.jit
@@ -54,20 +231,55 @@ def launch_selective_adam(
     lr_t: cute.Tensor,
     *,
     n_elems: int,
-    row_dim: int,
+    n_rows: int,
+    row_dim: cutlass.Constexpr,
     b1: float,
     b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
     eps: float,
     has_valid: cutlass.Constexpr,
 ):
-    _selective_adam_kernel(
-        param, grad, exp_avg, exp_avg_sq, valid, lr_t, n_elems, row_dim, b1, b2, eps, has_valid
-    ).launch(grid=[(n_elems + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
+    if cutlass.const_expr(row_dim >= 16):
+        _selective_adam_warprow_kernel(
+            param,
+            grad,
+            exp_avg,
+            exp_avg_sq,
+            valid,
+            lr_t,
+            n_rows,
+            row_dim,
+            b1,
+            b2,
+            one_m_b1,
+            one_m_b2,
+            eps,
+            has_valid,
+        ).launch(grid=[(n_rows + 7) // 8, 1, 1], block=[256, 1, 1], stream=stream)
+    else:
+        _selective_adam_kernel(
+            param,
+            grad,
+            exp_avg,
+            exp_avg_sq,
+            valid,
+            lr_t,
+            n_elems,
+            row_dim,
+            b1,
+            b2,
+            one_m_b1,
+            one_m_b2,
+            eps,
+            has_valid,
+        ).launch(grid=[(n_elems + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
 @functools.lru_cache(maxsize=256)
 def _get_selective_adam_call(
     n_elems: int,
+    n_rows: int,
     row_dim: int,
     b1: float,
     b2: float,
@@ -87,9 +299,12 @@ def _get_selective_adam_call(
         input_output_aliases={0: 0, 2: 1, 3: 2},
         use_static_tensors=True,
         n_elems=n_elems,
+        n_rows=n_rows,
         row_dim=row_dim,
         b1=b1,
         b2=b2,
+        one_m_b1=float(1.0 - b1),
+        one_m_b2=float(1.0 - b2),
         eps=eps,
         has_valid=has_valid,
     )
@@ -117,7 +332,9 @@ def selective_adam_cute(
         jnp.zeros((1,), dtype=jnp.int8) if not has_valid else valid.astype(jnp.int8).reshape(-1)
     )
     lr_arr = jnp.asarray(lr, dtype=jnp.float32).reshape(1)
-    call = _get_selective_adam_call(n_elems, row_dim, float(b1), float(b2), float(eps), has_valid)
+    call = _get_selective_adam_call(
+        n_elems, n_rows, row_dim, float(b1), float(b2), float(eps), has_valid
+    )
     p_out, m_out, v_out = call(
         param.astype(jnp.float32).reshape(-1),
         param_grad.astype(jnp.float32).reshape(-1),
@@ -127,6 +344,53 @@ def selective_adam_cute(
         lr_arr,
     )
     return p_out.reshape(param.shape), m_out.reshape(exp_avg.shape), v_out.reshape(exp_avg_sq.shape)
+
+
+# ---------------------------------------------------------------------------
+# 2. General 6-tensor fused SelectiveAdam (CTA-per-32-rows + warp-row for >8D)
+# ---------------------------------------------------------------------------
+
+
+@cute.jit
+def _fused6_update_tensor(
+    p: cute.Tensor,
+    g: cute.Tensor,
+    m: cute.Tensor,
+    v: cute.Tensor,
+    s_vis: cute.Tensor,
+    lr_val: cute.Float32,
+    g_base,
+    b1: float,
+    b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
+    eps: float,
+    e_val: cutlass.Constexpr,
+    d_val: cutlass.Constexpr,
+    tid,
+    lane,
+    warp,
+):
+    if cutlass.const_expr(e_val > 0):
+        if cutlass.const_expr(d_val <= 8):
+            total_t = 32 * d_val
+            if tid < total_t:
+                r = tid // d_val
+                if s_vis[r] != 0:
+                    idx = g_base * d_val + tid
+                    _adam_update_elem(p, m, v, idx, g[idx], lr_val, b1, b2, one_m_b1, one_m_b2, eps)
+        else:
+            for step in cutlass.range_constexpr(4):
+                r = warp + step * 8
+                if s_vis[r] != 0:
+                    row_off = (g_base + r) * d_val
+                    j = lane
+                    while j < d_val:
+                        idx = row_off + j
+                        _adam_update_elem_cs(
+                            p, m, v, idx, g[idx], lr_val, b1, b2, one_m_b1, one_m_b2, eps
+                        )
+                        j += 32
 
 
 @cute.kernel
@@ -157,12 +421,13 @@ def _selective_adam_fused6_kernel(
     v5: cute.Tensor,
     valid: cute.Tensor,
     lrs: cute.Tensor,  # [6] f32
-    e0: int,
-    e1: int,
-    e2: int,
-    e3: int,
-    e4: int,
-    e5: int,
+    n_rows: int,
+    e0: cutlass.Constexpr,
+    e1: cutlass.Constexpr,
+    e2: cutlass.Constexpr,
+    e3: cutlass.Constexpr,
+    e4: cutlass.Constexpr,
+    e5: cutlass.Constexpr,
     d0: cutlass.Constexpr,
     d1: cutlass.Constexpr,
     d2: cutlass.Constexpr,
@@ -171,73 +436,144 @@ def _selective_adam_fused6_kernel(
     d5: cutlass.Constexpr,
     b1: float,
     b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
     eps: float,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
-    idx = bidx * 256 + tid
-    o1 = e0
-    o2 = o1 + e1
-    o3 = o2 + e2
-    o4 = o3 + e3
-    o5 = o4 + e4
-    total = o5 + e5
-    if idx < total:
-        one_m_b1 = cute.Float32(1.0) - b1
-        one_m_b2 = cute.Float32(1.0) - b2
-        if idx < o1:
-            if valid[idx // d0] != 0:
-                gv = g0[idx]
-                mv = b1 * m0[idx] + one_m_b1 * gv
-                vv = b2 * v0[idx] + one_m_b2 * gv * gv
-                p0[idx] = p0[idx] - lrs[0] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                m0[idx] = mv
-                v0[idx] = vv
-        elif idx < o2:
-            j = idx - o1
-            if valid[j // d1] != 0:
-                gv = g1[j]
-                mv = b1 * m1[j] + one_m_b1 * gv
-                vv = b2 * v1[j] + one_m_b2 * gv * gv
-                p1[j] = p1[j] - lrs[1] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                m1[j] = mv
-                v1[j] = vv
-        elif idx < o3:
-            j = idx - o2
-            if valid[j // d2] != 0:
-                gv = g2[j]
-                mv = b1 * m2[j] + one_m_b1 * gv
-                vv = b2 * v2[j] + one_m_b2 * gv * gv
-                p2[j] = p2[j] - lrs[2] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                m2[j] = mv
-                v2[j] = vv
-        elif idx < o4:
-            j = idx - o3
-            if valid[j // d3] != 0:
-                gv = g3[j]
-                mv = b1 * m3[j] + one_m_b1 * gv
-                vv = b2 * v3[j] + one_m_b2 * gv * gv
-                p3[j] = p3[j] - lrs[3] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                m3[j] = mv
-                v3[j] = vv
-        elif idx < o5:
-            j = idx - o4
-            if valid[j // d4] != 0:
-                gv = g4[j]
-                mv = b1 * m4[j] + one_m_b1 * gv
-                vv = b2 * v4[j] + one_m_b2 * gv * gv
-                p4[j] = p4[j] - lrs[4] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                m4[j] = mv
-                v4[j] = vv
-        else:
-            j = idx - o5
-            if valid[j // d5] != 0:
-                gv = g5[j]
-                mv = b1 * m5[j] + one_m_b1 * gv
-                vv = b2 * v5[j] + one_m_b2 * gv * gv
-                p5[j] = p5[j] - lrs[5] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                m5[j] = mv
-                v5[j] = vv
+    lane = tid & 31
+    warp = tid >> 5
+    g_base = bidx * 32
+
+    smem = SmemAllocator()
+    s_vis = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32))
+    s_any = smem.allocate_tensor(cutlass.Int32, cute.make_layout(1))
+
+    if tid < 32:
+        g = g_base + tid
+        vis_i = cutlass.Int32(1) if (g < n_rows and valid[g] != 0) else cutlass.Int32(0)
+        s_vis[tid] = vis_i
+        any_v = cute.arch.vote_any_sync(vis_i != 0)
+        if tid == 0:
+            s_any[0] = cutlass.Int32(1) if any_v else cutlass.Int32(0)
+    cute.arch.sync_threads()
+
+    if s_any[0] != 0:
+        _fused6_update_tensor(
+            p0,
+            g0,
+            m0,
+            v0,
+            s_vis,
+            lrs[0],
+            g_base,
+            b1,
+            b2,
+            one_m_b1,
+            one_m_b2,
+            eps,
+            e0,
+            d0,
+            tid,
+            lane,
+            warp,
+        )
+        _fused6_update_tensor(
+            p1,
+            g1,
+            m1,
+            v1,
+            s_vis,
+            lrs[1],
+            g_base,
+            b1,
+            b2,
+            one_m_b1,
+            one_m_b2,
+            eps,
+            e1,
+            d1,
+            tid,
+            lane,
+            warp,
+        )
+        _fused6_update_tensor(
+            p2,
+            g2,
+            m2,
+            v2,
+            s_vis,
+            lrs[2],
+            g_base,
+            b1,
+            b2,
+            one_m_b1,
+            one_m_b2,
+            eps,
+            e2,
+            d2,
+            tid,
+            lane,
+            warp,
+        )
+        _fused6_update_tensor(
+            p3,
+            g3,
+            m3,
+            v3,
+            s_vis,
+            lrs[3],
+            g_base,
+            b1,
+            b2,
+            one_m_b1,
+            one_m_b2,
+            eps,
+            e3,
+            d3,
+            tid,
+            lane,
+            warp,
+        )
+        _fused6_update_tensor(
+            p4,
+            g4,
+            m4,
+            v4,
+            s_vis,
+            lrs[4],
+            g_base,
+            b1,
+            b2,
+            one_m_b1,
+            one_m_b2,
+            eps,
+            e4,
+            d4,
+            tid,
+            lane,
+            warp,
+        )
+        _fused6_update_tensor(
+            p5,
+            g5,
+            m5,
+            v5,
+            s_vis,
+            lrs[5],
+            g_base,
+            b1,
+            b2,
+            one_m_b1,
+            one_m_b2,
+            eps,
+            e5,
+            d5,
+            tid,
+            lane,
+            warp,
+        )
 
 
 @cute.jit
@@ -270,12 +606,13 @@ def launch_selective_adam_fused6(
     valid: cute.Tensor,
     lrs: cute.Tensor,
     *,
-    e0: int,
-    e1: int,
-    e2: int,
-    e3: int,
-    e4: int,
-    e5: int,
+    n_rows: int,
+    e0: cutlass.Constexpr,
+    e1: cutlass.Constexpr,
+    e2: cutlass.Constexpr,
+    e3: cutlass.Constexpr,
+    e4: cutlass.Constexpr,
+    e5: cutlass.Constexpr,
     d0: cutlass.Constexpr,
     d1: cutlass.Constexpr,
     d2: cutlass.Constexpr,
@@ -284,16 +621,18 @@ def launch_selective_adam_fused6(
     d5: cutlass.Constexpr,
     b1: float,
     b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
     eps: float,
 ):
     total = e0 + e1 + e2 + e3 + e4 + e5
-    if total > 0:
-        l0 = cute.make_layout(e0)
-        l1 = cute.make_layout(e1)
-        l2 = cute.make_layout(e2)
-        l3 = cute.make_layout(e3)
-        l4 = cute.make_layout(e4)
-        l5 = cute.make_layout(e5)
+    if total > 0 and n_rows > 0:
+        l0 = cute.make_layout(max(e0, 1))
+        l1 = cute.make_layout(max(e1, 1))
+        l2 = cute.make_layout(max(e2, 1))
+        l3 = cute.make_layout(max(e3, 1))
+        l4 = cute.make_layout(max(e4, 1))
+        l5 = cute.make_layout(max(e5, 1))
         _selective_adam_fused6_kernel(
             cute.make_tensor(p0.iterator, l0),
             cute.make_tensor(g0.iterator, l0),
@@ -321,6 +660,7 @@ def launch_selective_adam_fused6(
             cute.make_tensor(v5.iterator, l5),
             valid,
             lrs,
+            n_rows,
             e0,
             e1,
             e2,
@@ -335,13 +675,16 @@ def launch_selective_adam_fused6(
             d5,
             b1,
             b2,
+            one_m_b1,
+            one_m_b2,
             eps,
-        ).launch(grid=[(total + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
+        ).launch(grid=[(n_rows + 31) // 32, 1, 1], block=[256, 1, 1], stream=stream)
 
 
 @functools.lru_cache(maxsize=256)
 def _get_selective_adam_fused6_call(
     shapes: tuple[tuple[int, ...], ...],
+    n_rows: int,
     es: tuple[int, ...],
     ds: tuple[int, ...],
     b1: float,
@@ -350,22 +693,23 @@ def _get_selective_adam_fused6_call(
 ):
     from cutlass.jax import cutlass_call
 
-    out_specs = tuple(
-        jax.ShapeDtypeStruct(sh if e > 0 else (1,), jnp.float32)
-        for sh, e in zip(shapes, es)
-        for _ in range(3)
-    )
-    aliases = {}
-    for k in range(6):
-        aliases[4 * k] = 3 * k
-        aliases[4 * k + 2] = 3 * k + 1
-        aliases[4 * k + 3] = 3 * k + 2
+    out_specs_list = []
+    aliases: dict[int, int] = {}
+    out_idx = 0
+    for k, (sh, e) in enumerate(zip(shapes, es)):
+        if e > 0:
+            out_specs_list.extend(jax.ShapeDtypeStruct(sh, jnp.float32) for _ in range(3))
+            aliases[4 * k] = out_idx
+            aliases[4 * k + 2] = out_idx + 1
+            aliases[4 * k + 3] = out_idx + 2
+            out_idx += 3
     return cutlass_call(
         launch_selective_adam_fused6,
         compile_key=launch_selective_adam_fused6,
-        output_shape_dtype=out_specs,
+        output_shape_dtype=tuple(out_specs_list),
         input_output_aliases=aliases,
         use_static_tensors=True,
+        n_rows=n_rows,
         e0=es[0],
         e1=es[1],
         e2=es[2],
@@ -380,6 +724,8 @@ def _get_selective_adam_fused6_call(
         d5=ds[5],
         b1=b1,
         b2=b2,
+        one_m_b1=float(1.0 - b1),
+        one_m_b2=float(1.0 - b2),
         eps=eps,
     )
 
@@ -400,11 +746,13 @@ def selective_adam_fused6_cute(
     tuple[Array, ...],
 ]:
     """Fused single-launch in-place CuTe SelectiveAdam for all 6 splat parameter tensors."""
-    n_rows = max(int(params[0].shape[0]), 1)
-    shapes = tuple(tuple(int(x) for x in p.shape) for p in params)
+    n_rows = int(params[0].shape[0])
     es = tuple(int(p.size) for p in params)
-    ds = tuple(max(e // n_rows, 1) for e in es)
-    call = _get_selective_adam_fused6_call(shapes, es, ds, float(b1), float(b2), float(eps))
+    if n_rows == 0 or sum(es) == 0:
+        return params, exp_avgs, exp_avg_sqs
+    shapes = tuple(tuple(int(x) for x in p.shape) for p in params)
+    ds = tuple(max(e // max(n_rows, 1), 1) for e in es)
+    call = _get_selective_adam_fused6_call(shapes, n_rows, es, ds, float(b1), float(b2), float(eps))
     flat_args = []
     for p, g, m, v in zip(params, grads, exp_avgs, exp_avg_sqs):
         if p.size == 0:
@@ -429,13 +777,695 @@ def selective_adam_fused6_cute(
     flat_args.append(jnp.asarray(lrs, dtype=jnp.float32).reshape(6))
     outs = call(*flat_args)
     p_outs, m_outs, v_outs = [], [], []
+    out_idx = 0
     for k, (p, m, v) in enumerate(zip(params, exp_avgs, exp_avg_sqs)):
         if p.size == 0:
             p_outs.append(p)
             m_outs.append(m)
             v_outs.append(v)
         else:
-            p_outs.append(outs[3 * k])
-            m_outs.append(outs[3 * k + 1])
-            v_outs.append(outs[3 * k + 2])
+            p_outs.append(outs[out_idx])
+            m_outs.append(outs[out_idx + 1])
+            v_outs.append(outs[out_idx + 2])
+            out_idx += 3
     return tuple(p_outs), tuple(m_outs), tuple(v_outs)
+
+
+# ---------------------------------------------------------------------------
+# 3. Fused forward prep: exp(scales) + sigmoid(opacities)
+# ---------------------------------------------------------------------------
+
+
+@cute.kernel
+def _prep_scales_opacities_kernel(
+    scales_raw: cute.Tensor,
+    opacities_raw: cute.Tensor,
+    scales_act: cute.Tensor,
+    opacities_act: cute.Tensor,
+    n_rows: int,
+):
+    tid, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    i = bidx * 256 + tid
+    if i < n_rows:
+        b3 = i * 3
+        scales_act[b3] = cute.exp(scales_raw[b3])
+        scales_act[b3 + 1] = cute.exp(scales_raw[b3 + 1])
+        scales_act[b3 + 2] = cute.exp(scales_raw[b3 + 2])
+        op = opacities_raw[i]
+        if op >= cute.Float32(0.0):
+            opacities_act[i] = cute.Float32(1.0) / (cute.Float32(1.0) + cute.exp(-op))
+        else:
+            ex = cute.exp(op)
+            opacities_act[i] = ex / (cute.Float32(1.0) + ex)
+
+
+@cute.jit
+def launch_prep_scales_opacities(
+    stream: cuda.CUstream,
+    scales_raw: cute.Tensor,
+    opacities_raw: cute.Tensor,
+    scales_act: cute.Tensor,
+    opacities_act: cute.Tensor,
+    *,
+    n_rows: int,
+):
+    if n_rows > 0:
+        l_s = cute.make_layout(n_rows * 3)
+        l_o = cute.make_layout(n_rows)
+        _prep_scales_opacities_kernel(
+            cute.make_tensor(scales_raw.iterator, l_s),
+            cute.make_tensor(opacities_raw.iterator, l_o),
+            cute.make_tensor(scales_act.iterator, l_s),
+            cute.make_tensor(opacities_act.iterator, l_o),
+            n_rows,
+        ).launch(grid=[(n_rows + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
+
+
+@functools.lru_cache(maxsize=256)
+def _get_prep_scales_opacities_call(
+    scales_shape: tuple[int, ...],
+    opacities_shape: tuple[int, ...],
+    n_rows: int,
+):
+    from cutlass.jax import cutlass_call
+
+    return cutlass_call(
+        launch_prep_scales_opacities,
+        compile_key=launch_prep_scales_opacities,
+        output_shape_dtype=(
+            jax.ShapeDtypeStruct(scales_shape, jnp.float32),
+            jax.ShapeDtypeStruct(opacities_shape, jnp.float32),
+        ),
+        use_static_tensors=True,
+        n_rows=n_rows,
+    )
+
+
+def prep_scales_opacities_cute(scales_raw: Array, opacities_raw: Array) -> tuple[Array, Array]:
+    """Compute ``(exp(scales_raw), sigmoid(opacities_raw))`` in a single CuTe kernel launch."""
+    n_rows = int(opacities_raw.size)
+    if n_rows == 0:
+        return jnp.exp(scales_raw), jax.nn.sigmoid(opacities_raw)
+    sc = scales_raw if scales_raw.dtype == jnp.float32 else scales_raw.astype(jnp.float32)
+    op = opacities_raw if opacities_raw.dtype == jnp.float32 else opacities_raw.astype(jnp.float32)
+    call = _get_prep_scales_opacities_call(
+        tuple(int(x) for x in sc.shape),
+        tuple(int(x) for x in op.shape),
+        n_rows,
+    )
+    return call(sc, op)
+
+
+# ---------------------------------------------------------------------------
+# 4. Fused Trainer tail: vis + stats + exp/sigmoid bwd + SH-N bwd + SelectiveAdam
+# ---------------------------------------------------------------------------
+
+
+@cute.kernel
+def _selective_adam_trainer_tail_kernel(
+    p_means: cute.Tensor,
+    g_means: cute.Tensor,
+    m_means: cute.Tensor,
+    v_means: cute.Tensor,
+    p_scales: cute.Tensor,
+    g_scales: cute.Tensor,
+    m_scales: cute.Tensor,
+    v_scales: cute.Tensor,
+    p_quats: cute.Tensor,
+    g_quats: cute.Tensor,
+    m_quats: cute.Tensor,
+    v_quats: cute.Tensor,
+    p_opa: cute.Tensor,
+    g_opa: cute.Tensor,
+    m_opa: cute.Tensor,
+    v_opa: cute.Tensor,
+    p_sh0: cute.Tensor,
+    g_sh0: cute.Tensor,
+    m_sh0: cute.Tensor,
+    v_sh0: cute.Tensor,
+    p_shN: cute.Tensor,
+    g_shN: cute.Tensor,
+    m_shN: cute.Tensor,
+    v_shN: cute.Tensor,
+    scales_act: cute.Tensor,
+    opa_act: cute.Tensor,
+    radii: cute.Tensor,
+    o_cam_plus: cute.Tensor,
+    raw_2d: cute.Tensor,
+    grad2d: cute.Tensor,
+    count: cute.Tensor,
+    radii_stat: cute.Tensor,
+    n_active: cute.Tensor,
+    lrs: cute.Tensor,
+    g_means_extra: cute.Tensor,
+    n_rows: int,
+    d_shN: cutlass.Constexpr,
+    sh_degree: cutlass.Constexpr,
+    active_bands: cutlass.Constexpr,
+    b1: float,
+    b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
+    eps: float,
+    scale_x: float,
+    scale_y: float,
+    inv_max_wh: float,
+    apply_exp_sigmoid: cutlass.Constexpr,
+    fuse_shN: cutlass.Constexpr,
+    fuse_stats: cutlass.Constexpr,
+    need_radii_stat: cutlass.Constexpr,
+    is_bucketed: cutlass.Constexpr,
+    has_means_extra: cutlass.Constexpr,
+):
+    tid, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    g_base = bidx * 32
+
+    active_elems: cutlass.Constexpr = active_bands * 3
+    need_shn_recon: cutlass.Constexpr = fuse_shN and (d_shN > 0) and (active_bands > 0)
+
+    smem = SmemAllocator()
+    s_vis = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32))
+    s_any = smem.allocate_tensor(cutlass.Int32, cute.make_layout(1))
+    s_has_vo = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32 if need_shn_recon else 1))
+    s_means = smem.allocate_tensor(cutlass.Float32, cute.make_layout(96 if need_shn_recon else 1))
+    s_vo = smem.allocate_tensor(cutlass.Float32, cute.make_layout(96 if need_shn_recon else 1))
+    s_bv = smem.allocate_tensor(
+        cutlass.Float32, cute.make_layout(32 * active_bands if need_shn_recon else 1)
+    )
+
+    # 1. Visibility + DefaultStrategy stats (warp 0 handles all 32 rows coalesced)
+    if tid < 32:
+        g = g_base + tid
+        vis_i = cutlass.Int32(0)
+        in_act = g < n_rows
+        if cutlass.const_expr(is_bucketed):
+            in_act = in_act and (g < n_active[0])
+        if in_act:
+            rx = radii[g * 2]
+            ry = radii[g * 2 + 1]
+            if rx > 0 and ry > 0:
+                vis_i = cutlass.Int32(1)
+                if cutlass.const_expr(fuse_stats):
+                    gx = raw_2d[g * 2] * scale_x
+                    gy = raw_2d[g * 2 + 1] * scale_y
+                    grad2d[g] = grad2d[g] + cute.sqrt(gx * gx + gy * gy)
+                    count[g] = count[g] + cute.Float32(1.0)
+                    if cutlass.const_expr(need_radii_stat):
+                        rmax = cute.Float32(cute.max(rx, ry)) * inv_max_wh
+                        radii_stat[g] = cute.max(radii_stat[g], rmax)
+        s_vis[tid] = vis_i
+        any_v = cute.arch.vote_any_sync(vis_i != 0)
+        if tid == 0:
+            s_any[0] = cutlass.Int32(1) if any_v else cutlass.Int32(0)
+    cute.arch.sync_threads()
+
+    if s_any[0] != 0:
+        # 2. Pass 1: means (96) + scales (96) + opacities (32) across 224 threads
+        if tid < 96:
+            r = tid // 3
+            if s_vis[r] != 0:
+                idx = g_base * 3 + tid
+                pv = p_means[idx]
+                if cutlass.const_expr(need_shn_recon):
+                    s_means[tid] = pv
+                gv = g_means[idx]
+                if cutlass.const_expr(has_means_extra):
+                    gv = gv + g_means_extra[idx]
+                mv = b1 * m_means[idx] + one_m_b1 * gv
+                vv = b2 * v_means[idx] + one_m_b2 * gv * gv
+                p_means[idx] = pv - lrs[0] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+                m_means[idx] = mv
+                v_means[idx] = vv
+        elif tid < 192:
+            t = tid - 96
+            r = t // 3
+            if s_vis[r] != 0:
+                idx = g_base * 3 + t
+                gv = g_scales[idx]
+                if cutlass.const_expr(apply_exp_sigmoid):
+                    gv = gv * scales_act[idx]
+                _adam_update_elem(
+                    p_scales, m_scales, v_scales, idx, gv, lrs[1], b1, b2, one_m_b1, one_m_b2, eps
+                )
+        elif tid < 224:
+            r = tid - 192
+            if s_vis[r] != 0:
+                idx = g_base + r
+                gv = g_opa[idx]
+                if cutlass.const_expr(apply_exp_sigmoid):
+                    oa = opa_act[idx]
+                    gv = gv * oa * (cute.Float32(1.0) - oa)
+                _adam_update_elem(
+                    p_opa, m_opa, v_opa, idx, gv, lrs[3], b1, b2, one_m_b1, one_m_b2, eps
+                )
+
+        # 3. Pass 2: quats (128) + sh0 (96) across 224 threads
+        if tid < 128:
+            r = tid >> 2
+            if s_vis[r] != 0:
+                idx = g_base * 4 + tid
+                _adam_update_elem(
+                    p_quats,
+                    m_quats,
+                    v_quats,
+                    idx,
+                    g_quats[idx],
+                    lrs[2],
+                    b1,
+                    b2,
+                    one_m_b1,
+                    one_m_b2,
+                    eps,
+                )
+        elif tid < 224:
+            t = tid - 128
+            r = t // 3
+            if s_vis[r] != 0:
+                idx = g_base * 3 + t
+                gv = g_sh0[idx]
+                if cutlass.const_expr(need_shn_recon):
+                    s_vo[t] = gv * cute.Float32(_INV_SH_C0)
+                _adam_update_elem(
+                    p_sh0, m_sh0, v_sh0, idx, gv, lrs[4], b1, b2, one_m_b1, one_m_b2, eps
+                )
+
+        # 4. Pass 3: coalesced linear shN update (with optional SH-N reconstruction)
+        if cutlass.const_expr(d_shN > 0):
+            if cutlass.const_expr(need_shn_recon):
+                cute.arch.sync_threads()
+                if tid < 32:
+                    s_has_vo[tid] = cutlass.Int32(0)
+                    if s_vis[tid] != 0:
+                        vo0 = s_vo[tid * 3]
+                        vo1 = s_vo[tid * 3 + 1]
+                        vo2 = s_vo[tid * 3 + 2]
+                        if vo0 != 0.0 or vo1 != 0.0 or vo2 != 0.0:
+                            s_has_vo[tid] = cutlass.Int32(1)
+                            ocx = o_cam_plus[0]
+                            ocy = o_cam_plus[1]
+                            ocz = o_cam_plus[2]
+                            dx = s_means[tid * 3] + ocx
+                            dy = s_means[tid * 3 + 1] + ocy
+                            dz = s_means[tid * 3 + 2] + ocz
+                            num_bases: cutlass.Constexpr = (sh_degree + 1) * (sh_degree + 1)
+                            bv = cute.make_rmem_tensor(num_bases, cutlass.Float32)
+                            _compute_sh_bases_from_dir(dx, dy, dz, bv, sh_degree)
+                            bv_sm_base = tid * active_bands
+                            for k_b in cutlass.range_constexpr(1, active_bands + 1):
+                                s_bv[bv_sm_base + (k_b - 1)] = bv[k_b]
+                cute.arch.sync_threads()
+
+            lr_shn = lrs[5]
+            block_rows = cute.min(cutlass.Int32(32), n_rows - g_base)
+            block_elems = block_rows * d_shN
+            base_off = g_base * d_shN
+            k = tid
+            while k < block_elems:
+                r = k // d_shN
+                if s_vis[r] != 0:
+                    idx = base_off + k
+                    gv = cute.Float32(0.0)
+                    if cutlass.const_expr(need_shn_recon):
+                        if s_has_vo[r] != 0:
+                            col = k - r * d_shN
+                            if col < active_elems:
+                                band = col // 3
+                                ch = col - band * 3
+                                gv = s_bv[r * active_bands + band] * s_vo[r * 3 + ch]
+                    elif cutlass.const_expr(not fuse_shN):
+                        gv = g_shN[idx]
+                    _adam_update_elem_cs(
+                        p_shN, m_shN, v_shN, idx, gv, lr_shn, b1, b2, one_m_b1, one_m_b2, eps
+                    )
+                k += 256
+
+
+@cute.jit
+def launch_selective_adam_trainer_tail(
+    stream: cuda.CUstream,
+    p_means: cute.Tensor,
+    g_means: cute.Tensor,
+    m_means: cute.Tensor,
+    v_means: cute.Tensor,
+    p_scales: cute.Tensor,
+    g_scales: cute.Tensor,
+    m_scales: cute.Tensor,
+    v_scales: cute.Tensor,
+    p_quats: cute.Tensor,
+    g_quats: cute.Tensor,
+    m_quats: cute.Tensor,
+    v_quats: cute.Tensor,
+    p_opa: cute.Tensor,
+    g_opa: cute.Tensor,
+    m_opa: cute.Tensor,
+    v_opa: cute.Tensor,
+    p_sh0: cute.Tensor,
+    g_sh0: cute.Tensor,
+    m_sh0: cute.Tensor,
+    v_sh0: cute.Tensor,
+    p_shN: cute.Tensor,
+    g_shN: cute.Tensor,
+    m_shN: cute.Tensor,
+    v_shN: cute.Tensor,
+    scales_act: cute.Tensor,
+    opa_act: cute.Tensor,
+    radii: cute.Tensor,
+    o_cam_plus: cute.Tensor,
+    raw_2d: cute.Tensor,
+    grad2d: cute.Tensor,
+    count: cute.Tensor,
+    radii_stat: cute.Tensor,
+    n_active: cute.Tensor,
+    lrs: cute.Tensor,
+    g_means_extra: cute.Tensor,
+    *,
+    n_rows: int,
+    d_shN: cutlass.Constexpr,
+    sh_degree: cutlass.Constexpr,
+    active_bands: cutlass.Constexpr,
+    b1: float,
+    b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
+    eps: float,
+    scale_x: float,
+    scale_y: float,
+    inv_max_wh: float,
+    apply_exp_sigmoid: cutlass.Constexpr,
+    fuse_shN: cutlass.Constexpr,
+    fuse_stats: cutlass.Constexpr,
+    need_radii_stat: cutlass.Constexpr,
+    is_bucketed: cutlass.Constexpr,
+    has_means_extra: cutlass.Constexpr,
+):
+    if n_rows > 0:
+        l_r3 = cute.make_layout(n_rows * 3)
+        l_r4 = cute.make_layout(n_rows * 4)
+        l_r1 = cute.make_layout(n_rows)
+        l_r2 = cute.make_layout(n_rows * 2)
+        l_rn = cute.make_layout(max(n_rows * d_shN, 1))
+        l_sa = cute.make_layout(n_rows * 3 if apply_exp_sigmoid else 1)
+        l_oa = cute.make_layout(n_rows if apply_exp_sigmoid else 1)
+        l_r2d = cute.make_layout(n_rows * 2 if fuse_stats else 1)
+        l_st = cute.make_layout(n_rows if fuse_stats else 1)
+        l_rs = cute.make_layout(n_rows if (fuse_stats and need_radii_stat) else 1)
+        l_gn = cute.make_layout(max(n_rows * d_shN, 1) if (d_shN > 0 and not fuse_shN) else 1)
+        l_gm_ex = cute.make_layout(n_rows * 3 if has_means_extra else 1)
+        _selective_adam_trainer_tail_kernel(
+            cute.make_tensor(p_means.iterator, l_r3),
+            cute.make_tensor(g_means.iterator, l_r3),
+            cute.make_tensor(m_means.iterator, l_r3),
+            cute.make_tensor(v_means.iterator, l_r3),
+            cute.make_tensor(p_scales.iterator, l_r3),
+            cute.make_tensor(g_scales.iterator, l_r3),
+            cute.make_tensor(m_scales.iterator, l_r3),
+            cute.make_tensor(v_scales.iterator, l_r3),
+            cute.make_tensor(p_quats.iterator, l_r4),
+            cute.make_tensor(g_quats.iterator, l_r4),
+            cute.make_tensor(m_quats.iterator, l_r4),
+            cute.make_tensor(v_quats.iterator, l_r4),
+            cute.make_tensor(p_opa.iterator, l_r1),
+            cute.make_tensor(g_opa.iterator, l_r1),
+            cute.make_tensor(m_opa.iterator, l_r1),
+            cute.make_tensor(v_opa.iterator, l_r1),
+            cute.make_tensor(p_sh0.iterator, l_r3),
+            cute.make_tensor(g_sh0.iterator, l_r3),
+            cute.make_tensor(m_sh0.iterator, l_r3),
+            cute.make_tensor(v_sh0.iterator, l_r3),
+            cute.make_tensor(p_shN.iterator, l_rn),
+            cute.make_tensor(g_shN.iterator, l_gn),
+            cute.make_tensor(m_shN.iterator, l_rn),
+            cute.make_tensor(v_shN.iterator, l_rn),
+            cute.make_tensor(scales_act.iterator, l_sa),
+            cute.make_tensor(opa_act.iterator, l_oa),
+            cute.make_tensor(radii.iterator, l_r2),
+            o_cam_plus,
+            cute.make_tensor(raw_2d.iterator, l_r2d),
+            cute.make_tensor(grad2d.iterator, l_st),
+            cute.make_tensor(count.iterator, l_st),
+            cute.make_tensor(radii_stat.iterator, l_rs),
+            n_active,
+            lrs,
+            cute.make_tensor(g_means_extra.iterator, l_gm_ex),
+            n_rows,
+            d_shN,
+            sh_degree,
+            active_bands,
+            b1,
+            b2,
+            one_m_b1,
+            one_m_b2,
+            eps,
+            scale_x,
+            scale_y,
+            inv_max_wh,
+            apply_exp_sigmoid,
+            fuse_shN,
+            fuse_stats,
+            need_radii_stat,
+            is_bucketed,
+            has_means_extra,
+        ).launch(grid=[(n_rows + 31) // 32, 1, 1], block=[256, 1, 1], stream=stream)
+
+
+@functools.lru_cache(maxsize=256)
+def _get_trainer_tail_call(
+    shapes: tuple[tuple[int, ...], ...],
+    n_rows: int,
+    d_shN: int,
+    sh_degree: int,
+    active_bands: int,
+    b1: float,
+    b2: float,
+    eps: float,
+    scale_x: float,
+    scale_y: float,
+    inv_max_wh: float,
+    apply_exp_sigmoid: bool,
+    fuse_shN: bool,
+    fuse_stats: bool,
+    need_radii_stat: bool,
+    is_bucketed: bool,
+    has_means_extra: bool,
+):
+    from cutlass.jax import cutlass_call
+
+    has_shN = d_shN > 0
+    out_specs_list = []
+    aliases: dict[int, int] = {}
+    out_idx = 0
+
+    for k in range(5):
+        sh = shapes[k]
+        out_specs_list.extend(jax.ShapeDtypeStruct(sh, jnp.float32) for _ in range(3))
+        aliases[4 * k] = out_idx
+        aliases[4 * k + 2] = out_idx + 1
+        aliases[4 * k + 3] = out_idx + 2
+        out_idx += 3
+
+    if has_shN:
+        sh = shapes[5]
+        out_specs_list.extend(jax.ShapeDtypeStruct(sh, jnp.float32) for _ in range(3))
+        aliases[20] = out_idx
+        aliases[22] = out_idx + 1
+        aliases[23] = out_idx + 2
+        out_idx += 3
+
+    if fuse_stats:
+        out_specs_list.append(jax.ShapeDtypeStruct((n_rows,), jnp.float32))
+        aliases[29] = out_idx
+        out_idx += 1
+        out_specs_list.append(jax.ShapeDtypeStruct((n_rows,), jnp.float32))
+        aliases[30] = out_idx
+        out_idx += 1
+        if need_radii_stat:
+            out_specs_list.append(jax.ShapeDtypeStruct((n_rows,), jnp.float32))
+            aliases[31] = out_idx
+            out_idx += 1
+
+    return cutlass_call(
+        launch_selective_adam_trainer_tail,
+        compile_key=launch_selective_adam_trainer_tail,
+        output_shape_dtype=tuple(out_specs_list),
+        input_output_aliases=aliases,
+        use_static_tensors=True,
+        n_rows=n_rows,
+        d_shN=d_shN,
+        sh_degree=sh_degree,
+        active_bands=active_bands,
+        b1=b1,
+        b2=b2,
+        one_m_b1=float(1.0 - b1),
+        one_m_b2=float(1.0 - b2),
+        eps=eps,
+        scale_x=scale_x,
+        scale_y=scale_y,
+        inv_max_wh=inv_max_wh,
+        apply_exp_sigmoid=apply_exp_sigmoid,
+        fuse_shN=fuse_shN,
+        fuse_stats=fuse_stats,
+        need_radii_stat=need_radii_stat,
+        is_bucketed=is_bucketed,
+        has_means_extra=has_means_extra,
+    )
+
+
+def selective_adam_trainer_tail_cute(
+    params: tuple[Array, Array, Array, Array, Array, Array],
+    grads: tuple[Array, Array, Array, Array, Array, Array],
+    exp_avgs: tuple[Array, Array, Array, Array, Array, Array],
+    exp_avg_sqs: tuple[Array, Array, Array, Array, Array, Array],
+    *,
+    scales_act: Array,
+    opacities_act: Array,
+    radii: Array,
+    o_cam_plus: Array,
+    raw_2d: Array,
+    grad2d: Array,
+    count: Array,
+    radii_stat: Array,
+    n_active: Array,
+    lrs: Array,
+    sh_degree: int,
+    b1: float,
+    b2: float,
+    eps: float,
+    scale_x: float,
+    scale_y: float,
+    inv_max_wh: float,
+    apply_exp_sigmoid: bool = True,
+    fuse_shN: bool = True,
+    fuse_stats: bool = True,
+    need_radii_stat: bool = False,
+    is_bucketed: bool = False,
+    g_means_extra: Array | None = None,
+) -> tuple[
+    tuple[Array, Array, Array, Array, Array, Array],
+    tuple[Array, Array, Array, Array, Array, Array],
+    tuple[Array, Array, Array, Array, Array, Array],
+    Array,
+    Array,
+    Array,
+]:
+    """Single-launch fused trainer tail: vis + stats + exp/sigmoid bwd + SH-N bwd + SelectiveAdam."""
+    n_rows = int(params[0].shape[0])
+    if n_rows == 0:
+        return params, exp_avgs, exp_avg_sqs, grad2d, count, radii_stat
+    shapes = tuple(tuple(int(x) for x in p.shape) for p in params)
+    d_shN = int(params[5].size) // max(n_rows, 1)
+    active_bands = min((sh_degree + 1) ** 2 - 1, d_shN // 3)
+    has_means_extra = g_means_extra is not None
+    call = _get_trainer_tail_call(
+        shapes,
+        n_rows,
+        d_shN,
+        int(sh_degree),
+        int(active_bands),
+        float(b1),
+        float(b2),
+        float(eps),
+        float(scale_x),
+        float(scale_y),
+        float(inv_max_wh),
+        bool(apply_exp_sigmoid),
+        bool(fuse_shN),
+        bool(fuse_stats),
+        bool(need_radii_stat),
+        bool(is_bucketed),
+        bool(has_means_extra),
+    )
+
+    dummy1 = jnp.zeros((1,), dtype=jnp.float32)
+    args: list[Array] = []
+    for k, (p, g, m, v) in enumerate(zip(params, grads, exp_avgs, exp_avg_sqs)):
+        if k == 5 and d_shN == 0:
+            args.extend((dummy1, dummy1, dummy1, dummy1))
+        else:
+            g_arg = (
+                dummy1
+                if (k == 5 and fuse_shN)
+                else (g if g.dtype == jnp.float32 else g.astype(jnp.float32))
+            )
+            args.extend(
+                (
+                    p if p.dtype == jnp.float32 else p.astype(jnp.float32),
+                    g_arg,
+                    m if m.dtype == jnp.float32 else m.astype(jnp.float32),
+                    v if v.dtype == jnp.float32 else v.astype(jnp.float32),
+                )
+            )
+    args.append(
+        (scales_act if scales_act.dtype == jnp.float32 else scales_act.astype(jnp.float32))
+        if apply_exp_sigmoid
+        else dummy1
+    )
+    args.append(
+        (opacities_act if opacities_act.dtype == jnp.float32 else opacities_act.astype(jnp.float32))
+        if apply_exp_sigmoid
+        else dummy1
+    )
+    args.append(radii if radii.dtype == jnp.int32 else radii.astype(jnp.int32))
+    args.append(o_cam_plus.astype(jnp.float32).reshape(3))
+    args.append(
+        (raw_2d if raw_2d.dtype == jnp.float32 else raw_2d.astype(jnp.float32))
+        if fuse_stats
+        else dummy1
+    )
+    args.append(
+        (grad2d if grad2d.dtype == jnp.float32 else grad2d.astype(jnp.float32))
+        if fuse_stats
+        else dummy1
+    )
+    args.append(
+        (count if count.dtype == jnp.float32 else count.astype(jnp.float32))
+        if fuse_stats
+        else dummy1
+    )
+    args.append(
+        (radii_stat if radii_stat.dtype == jnp.float32 else radii_stat.astype(jnp.float32))
+        if (fuse_stats and need_radii_stat)
+        else dummy1
+    )
+    args.append(jnp.asarray(n_active, dtype=jnp.int32).reshape(1))
+    args.append(jnp.asarray(lrs, dtype=jnp.float32).reshape(6))
+    args.append(
+        (
+            g_means_extra
+            if g_means_extra.dtype == jnp.float32
+            else g_means_extra.astype(jnp.float32)
+        ).reshape(-1)
+        if g_means_extra is not None
+        else dummy1
+    )
+
+    outs = call(*args)
+    p_outs, m_outs, v_outs = [], [], []
+    out_idx = 0
+    for k in range(6):
+        if k == 5 and d_shN == 0:
+            p_outs.append(params[5])
+            m_outs.append(exp_avgs[5])
+            v_outs.append(exp_avg_sqs[5])
+        else:
+            p_outs.append(outs[out_idx])
+            m_outs.append(outs[out_idx + 1])
+            v_outs.append(outs[out_idx + 2])
+            out_idx += 3
+    if fuse_stats:
+        new_grad2d = outs[out_idx]
+        new_count = outs[out_idx + 1]
+        new_rstat = outs[out_idx + 2] if need_radii_stat else radii_stat
+    else:
+        new_grad2d = grad2d
+        new_count = count
+        new_rstat = radii_stat
+    return (
+        tuple(p_outs),  # type: ignore[return-value]
+        tuple(m_outs),  # type: ignore[return-value]
+        tuple(v_outs),  # type: ignore[return-value]
+        new_grad2d,
+        new_count,
+        new_rstat,
+    )

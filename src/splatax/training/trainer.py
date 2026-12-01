@@ -9,7 +9,7 @@ import argparse
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 import jax
 import jax.numpy as jnp
@@ -111,6 +111,65 @@ def create_splats_from_points(
     )
 
 
+class _BucketSyncDict(dict):
+    """Dict wrapper that flushes or invalidates Trainer's persistent bucket on access."""
+
+    def __init__(
+        self,
+        *args: Any,
+        on_read: Callable[[], None],
+        on_write: Callable[[], None],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_read = on_read
+        self._on_write = on_write
+
+    def __getitem__(self, key: Any) -> Any:
+        self._on_read()
+        return super().__getitem__(key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        self._on_read()
+        return super().get(key, default)
+
+    def items(self):  # type: ignore[override]
+        self._on_read()
+        return super().items()
+
+    def values(self):  # type: ignore[override]
+        self._on_read()
+        return super().values()
+
+    def copy(self) -> dict[Any, Any]:
+        self._on_read()
+        return dict(super().items())
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._on_write()
+        super().__setitem__(key, value)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        self._on_write()
+        super().update(*args, **kwargs)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        self._on_write()
+        return super().setdefault(key, default)
+
+    def pop(self, *args: Any) -> Any:
+        self._on_write()
+        return super().pop(*args)
+
+    def popitem(self) -> tuple[Any, Any]:
+        self._on_write()
+        return super().popitem()
+
+    def clear(self) -> None:
+        self._on_write()
+        super().clear()
+
+
 class Trainer:
     """End-to-end Flax NNX Gaussian Splatting trainer using ``Stage`` & ``Strategy``."""
 
@@ -154,6 +213,134 @@ class Trainer:
         self._lr_cache: dict[str, tuple[float, Array]] = {}
         self._n_scalar_cache: tuple[int, Array] | None = None
         self._owned_param_ids: set[int] = set()
+        self._dummy_grad2d_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
+        self._dummy_count_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
+        self._dummy_radii_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
+        self._bucket: dict[str, Any] | None = None
+        self._bucket_dirty: bool = False
+        self._syncing_bucket: bool = False
+        self._hooked_param_ids: set[int] = set()
+        if self.cfg.use_bucketing:
+            self._attach_bucket_hooks()
+
+    def _raw_num_gaussians(self) -> int:
+        means_entry = self.scene.splats["means"]
+        return (
+            int(means_entry.get_raw_value().shape[0])
+            if isinstance(means_entry, nnx.Variable)
+            else int(jnp.asarray(means_entry).shape[0])
+        )
+
+    def _on_bucket_read(self) -> None:
+        if self._bucket_dirty and not self._syncing_bucket:
+            self._flush_bucket()
+
+    def _on_bucket_write(self) -> None:
+        if not self._syncing_bucket:
+            self._flush_and_drop_bucket()
+
+    def _invalidate_bucket(self) -> None:
+        self._bucket = None
+        self._bucket_dirty = False
+
+    def _flush_bucket(self) -> None:
+        if not self._bucket_dirty or self._bucket is None or self._syncing_bucket:
+            return
+        self._syncing_bucket = True
+        try:
+            b = self._bucket
+            n = int(b["n"])
+            new_params = b["params"]
+            new_m = b["exp_avgs"]
+            new_v = b["exp_avg_sqs"]
+            for name, opt in self.optimizers.items():
+                if name not in new_params:
+                    continue
+                p = opt.param_groups[0]["params"][0]
+                st = opt.state[opt._param_key(p)]
+                st["exp_avg"] = new_m[name][:n]
+                st["exp_avg_sq"] = new_v[name][:n]
+                new_p = opt._set_value(p, new_params[name][:n])
+                if new_p is not p:
+                    old_key = opt._param_key(p)
+                    opt.param_groups[0]["params"][0] = new_p
+                    opt.state[opt._param_key(new_p)] = opt.state.pop(old_key)
+                    if name in self.scene.splats:
+                        self.scene.splats[name] = new_p
+            if b["update_default_stats"]:
+                self.strategy_state["grad2d"] = b["grad2d"][:n]
+                self.strategy_state["count"] = b["count"][:n]
+                if b["need_radii_stat"]:
+                    self.strategy_state["radii"] = b["radii"][:n]
+            self._bucket_dirty = False
+        finally:
+            self._syncing_bucket = False
+
+    def _flush_and_drop_bucket(self) -> None:
+        self._flush_bucket()
+        self._invalidate_bucket()
+
+    def sync_bucket(self) -> None:
+        """Synchronize any buffered bucketed state back into ``scene``, ``optimizers``, and ``strategy_state``."""
+        self._flush_bucket()
+
+    @staticmethod
+    def _chain_var_hook(existing: Any, new_hook: Callable[[Any, Any], Any]) -> Any:
+        if existing is None:
+            return new_hook
+        if isinstance(existing, tuple):
+            return (*existing, new_hook)
+        return (existing, new_hook)
+
+    def _attach_bucket_hooks(self) -> None:
+        if not isinstance(self.strategy_state, _BucketSyncDict):
+            self.strategy_state = _BucketSyncDict(
+                self.strategy_state,
+                on_read=self._on_bucket_read,
+                on_write=self._on_bucket_write,
+            )
+        for name, opt in self.optimizers.items():
+            if name not in self.scene.splats:
+                continue
+            group = opt.param_groups[0]
+            p = group["params"][0]
+            raw_val = p.get_raw_value() if isinstance(p, nnx.Variable) else jnp.asarray(p)
+            st = opt._ensure_state(p, raw_val)
+            p_key = opt._param_key(p)
+            if not isinstance(st, _BucketSyncDict):
+                opt.state[p_key] = _BucketSyncDict(
+                    st,
+                    on_read=self._on_bucket_read,
+                    on_write=self._on_bucket_write,
+                )
+            if isinstance(p, nnx.Variable) and id(p) not in self._hooked_param_ids:
+                meta = p._var_metadata
+                if meta is None:
+                    meta = {}
+                    p._var_metadata = meta
+
+                def _on_get(var: Any, val: Any, *, _tr: Trainer = self) -> Any:
+                    if _tr._bucket_dirty and not _tr._syncing_bucket:
+                        _tr._flush_bucket()
+                        return var.get_raw_value()
+                    return val
+
+                def _on_set(var: Any, val: Any, *, _tr: Trainer = self) -> Any:
+                    del var
+                    if not _tr._syncing_bucket:
+                        _tr._flush_and_drop_bucket()
+                    return val
+
+                # Prepend read hook so we flush before any user hook inspects val;
+                # run write hook before overwriting so other dirty fields are saved first.
+                prev_get = meta.get("on_get_value")
+                meta["on_get_value"] = (
+                    (_on_get, prev_get)
+                    if (prev_get is not None and not isinstance(prev_get, tuple))
+                    else ((_on_get, *prev_get) if isinstance(prev_get, tuple) else _on_get)
+                )
+                meta["on_set_value"] = self._chain_var_hook(meta.get("on_set_value"), _on_set)
+                self._hooked_param_ids.add(id(p))
 
     def _get_jit_step(
         self,
@@ -228,7 +415,15 @@ class Trainer:
         sh_degree: int,
         means2d_grad_carrier: Optional[Array] = None,
         gradient_2dgs_carrier: Optional[Array] = None,
+        scales_activated: Optional[Array] = None,
+        opacities_activated: Optional[Array] = None,
+        _skip_shN_grad: bool = False,
+        _compute_cam_grad: bool = True,
+        _has_alpha_grad: bool = True,
+        _means_sh: Optional[Array] = None,
     ):
+        if splats is self.scene.splats and self._bucket_dirty and not self._syncing_bucket:
+            self._flush_bucket()
         means = (
             splats["means"].get_value()
             if isinstance(splats["means"], nnx.Variable)
@@ -239,16 +434,22 @@ class Trainer:
             if isinstance(splats["quats"], nnx.Variable)
             else splats["quats"]
         )
-        scales = jnp.exp(
-            splats["scales"].get_value()
-            if isinstance(splats["scales"], nnx.Variable)
-            else splats["scales"]
-        )
-        opacities = jax.nn.sigmoid(
-            splats["opacities"].get_value()
-            if isinstance(splats["opacities"], nnx.Variable)
-            else splats["opacities"]
-        )
+        if scales_activated is not None:
+            scales = scales_activated
+        else:
+            scales = jnp.exp(
+                splats["scales"].get_value()
+                if isinstance(splats["scales"], nnx.Variable)
+                else splats["scales"]
+            )
+        if opacities_activated is not None:
+            opacities = opacities_activated
+        else:
+            opacities = jax.nn.sigmoid(
+                splats["opacities"].get_value()
+                if isinstance(splats["opacities"], nnx.Variable)
+                else splats["opacities"]
+            )
         sh0 = (
             splats["sh0"].get_value() if isinstance(splats["sh0"], nnx.Variable) else splats["sh0"]
         )
@@ -273,6 +474,9 @@ class Trainer:
                 absgrad=self.cfg.absgrad,
                 tile_size=self.cfg.tile_size,
                 gradient_2dgs_carrier=gradient_2dgs_carrier,
+                _skip_shN_grad=_skip_shN_grad,
+                _compute_cam_grad=_compute_cam_grad,
+                _means_sh=_means_sh,
             )
 
         return rasterization(
@@ -293,7 +497,48 @@ class Trainer:
             with_ut=(self.cfg.mode == "3dgut"),
             with_eval3d=(self.cfg.mode == "3dgut"),
             means2d_grad_carrier=means2d_grad_carrier,
+            _skip_shN_grad=_skip_shN_grad,
+            _compute_cam_grad=_compute_cam_grad,
+            _has_alpha_grad=_has_alpha_grad,
+            _means_sh=_means_sh,
         )
+
+    def _take_dummy_stat(self, attr: str) -> Array:
+        buf = getattr(self, attr)
+        if buf is None:
+            return jnp.zeros((1,), dtype=jnp.float32)
+        setattr(self, attr, None)
+        return buf
+
+    @staticmethod
+    def _pad_splats_and_moments(
+        raw_params: dict[str, Array],
+        exp_avgs: dict[str, Array],
+        exp_avg_sqs: dict[str, Array],
+        pad: int,
+    ) -> tuple[dict[str, Array], dict[str, Array], dict[str, Array]]:
+        padded_params: dict[str, Array] = {}
+        padded_m: dict[str, Array] = {}
+        padded_v: dict[str, Array] = {}
+        for k_name, arr in raw_params.items():
+            pw = ((0, pad),) + ((0, 0),) * (arr.ndim - 1)
+            if k_name == "means":
+                padded_params[k_name] = jnp.pad(arr, pw, constant_values=1e12)
+            elif k_name == "opacities":
+                padded_params[k_name] = jnp.pad(arr, pw, constant_values=-100.0)
+            elif k_name == "scales":
+                padded_params[k_name] = jnp.pad(arr, pw, constant_values=-10.0)
+            elif k_name == "quats":
+                q_tail = jnp.broadcast_to(
+                    jnp.array([1.0, 0.0, 0.0, 0.0], dtype=arr.dtype), (pad, 4)
+                )
+                padded_params[k_name] = jnp.concatenate([arr, q_tail], axis=0)
+            else:
+                padded_params[k_name] = jnp.pad(arr, pw, constant_values=0.0)
+            if k_name in exp_avgs:
+                padded_m[k_name] = jnp.pad(exp_avgs[k_name], pw, constant_values=0.0)
+                padded_v[k_name] = jnp.pad(exp_avg_sqs[k_name], pw, constant_values=0.0)
+        return padded_params, padded_m, padded_v
 
     def train_step(
         self,
@@ -307,26 +552,19 @@ class Trainer:
         """Run one forward + backward + optimizer + densification step."""
         height, width = int(target_rgb.shape[-3]), int(target_rgb.shape[-2])
         sh_degree = min(step // max(self.cfg.sh_degree_interval, 1), self.cfg.sh_degree)
-        n = self.scene.num_gaussians()
+        n = self._raw_num_gaussians()
         C = int(viewmats.shape[0])
 
         is_default = type(self.strategy) is DefaultStrategy
         is_mcmc = type(self.strategy) is MCMCStrategy
 
         if self.cfg.use_jit and not self.cfg.packed and (is_default or is_mcmc):
-            raw_params = {k: v.get_value() for k, v in self.scene.splats.items()}
-            exp_avgs: dict[str, Array] = {}
-            exp_avg_sqs: dict[str, Array] = {}
             lrs: dict[str, Array] = {}
             opt_hparams_list: list[tuple[str, float, float, float]] = []
             for name, opt in self.optimizers.items():
-                if name not in raw_params:
+                if name not in self.scene.splats:
                     continue
                 group = opt.param_groups[0]
-                p = group["params"][0]
-                st = opt._ensure_state(p, raw_params[name])
-                exp_avgs[name] = st["exp_avg"]
-                exp_avg_sqs[name] = st["exp_avg_sq"]
                 lr_val = float(group["lr"])
                 cached_lr = self._lr_cache.get(name)
                 if cached_lr is None or cached_lr[0] != lr_val:
@@ -341,24 +579,6 @@ class Trainer:
             update_default_stats = is_default and step < self.strategy.refine_stop_iter
             need_radii_stat = update_default_stats and self.strategy.refine_scale2d_stop_iter > 0
             use_g2d_grad = is_default and self.cfg.mode == "2dgs"
-            if update_default_stats:
-                if self.strategy_state["grad2d"] is None:
-                    self.strategy_state["grad2d"] = jnp.zeros((n,), dtype=jnp.float32)
-                if self.strategy_state["count"] is None:
-                    self.strategy_state["count"] = jnp.zeros((n,), dtype=jnp.float32)
-                if need_radii_stat and self.strategy_state.get("radii") is None:
-                    self.strategy_state["radii"] = jnp.zeros((n,), dtype=jnp.float32)
-                grad2d_in = self.strategy_state["grad2d"]
-                count_in = self.strategy_state["count"]
-                radii_in = (
-                    self.strategy_state["radii"]
-                    if need_radii_stat
-                    else jnp.zeros((1,), dtype=jnp.float32)
-                )
-            else:
-                grad2d_in = jnp.zeros((1,), dtype=jnp.float32)
-                count_in = jnp.zeros((1,), dtype=jnp.float32)
-                radii_in = jnp.zeros((1,), dtype=jnp.float32)
 
             cap = (
                 bucket_capacity(n, min_bucket=self.cfg.bucket_min_size, step=self.cfg.bucket_step)
@@ -367,42 +587,86 @@ class Trainer:
             )
             pad = cap - n
             is_bucketed = self.cfg.use_bucketing
-            if pad > 0:
-                padded_params: dict[str, Array] = {}
-                padded_m: dict[str, Array] = {}
-                padded_v: dict[str, Array] = {}
-                for k_name, arr in raw_params.items():
-                    pw = ((0, pad),) + ((0, 0),) * (arr.ndim - 1)
-                    if k_name == "means":
-                        padded_params[k_name] = jnp.pad(arr, pw, constant_values=1e12)
-                    elif k_name == "opacities":
-                        padded_params[k_name] = jnp.pad(arr, pw, constant_values=-100.0)
-                    elif k_name == "scales":
-                        padded_params[k_name] = jnp.pad(arr, pw, constant_values=-10.0)
-                    elif k_name == "quats":
-                        q_tail = jnp.broadcast_to(
-                            jnp.array([1.0, 0.0, 0.0, 0.0], dtype=arr.dtype), (pad, 4)
-                        )
-                        padded_params[k_name] = jnp.concatenate([arr, q_tail], axis=0)
-                    else:
-                        padded_params[k_name] = jnp.pad(arr, pw, constant_values=0.0)
-                    if k_name in exp_avgs:
-                        padded_m[k_name] = jnp.pad(exp_avgs[k_name], pw, constant_values=0.0)
-                        padded_v[k_name] = jnp.pad(exp_avg_sqs[k_name], pw, constant_values=0.0)
-                params_in, m_in, v_in = padded_params, padded_m, padded_v
-                if update_default_stats:
-                    grad2d_in = jnp.pad(grad2d_in, ((0, pad),), constant_values=0.0)
-                    count_in = jnp.pad(count_in, ((0, pad),), constant_values=0.0)
-                    if need_radii_stat:
-                        radii_in = jnp.pad(radii_in, ((0, pad),), constant_values=0.0)
+            cur_param_ids = {k: id(v) for k, v in self.scene.splats.items()} if pad > 0 else {}
+
+            b = self._bucket
+            bucket_hit = (
+                pad > 0
+                and b is not None
+                and b["n"] == n
+                and b["cap"] == cap
+                and b["update_default_stats"] == update_default_stats
+                and b["need_radii_stat"] == need_radii_stat
+                and b["param_ids"] == cur_param_ids
+            )
+
+            if bucket_hit:
+                assert b is not None
+                self._bucket = None
+                params_in = b["params"]
+                m_in = b["exp_avgs"]
+                v_in = b["exp_avg_sqs"]
+                grad2d_in = b["grad2d"]
+                count_in = b["count"]
+                radii_in = b["radii"]
+                del b
             else:
-                # Copy any un-owned external param array once so donate_argnums never
-                # frees a caller-retained input buffer (e.g. pts passed to init).
-                owned = self._owned_param_ids
-                params_in = {
-                    k: (arr if id(arr) in owned else arr.copy()) for k, arr in raw_params.items()
+                if self._bucket is not None:
+                    self._flush_and_drop_bucket()
+                if is_bucketed:
+                    self._attach_bucket_hooks()
+
+                raw_params = {
+                    k: (v.get_value() if isinstance(v, nnx.Variable) else jnp.asarray(v))
+                    for k, v in self.scene.splats.items()
                 }
-                m_in, v_in = exp_avgs, exp_avg_sqs
+                exp_avgs: dict[str, Array] = {}
+                exp_avg_sqs: dict[str, Array] = {}
+                for name, opt in self.optimizers.items():
+                    if name not in raw_params:
+                        continue
+                    p = opt.param_groups[0]["params"][0]
+                    st = opt._ensure_state(p, raw_params[name])
+                    exp_avgs[name] = st["exp_avg"]
+                    exp_avg_sqs[name] = st["exp_avg_sq"]
+
+                if update_default_stats:
+                    if self.strategy_state["grad2d"] is None:
+                        self.strategy_state["grad2d"] = jnp.zeros((n,), dtype=jnp.float32)
+                    if self.strategy_state["count"] is None:
+                        self.strategy_state["count"] = jnp.zeros((n,), dtype=jnp.float32)
+                    if need_radii_stat and self.strategy_state.get("radii") is None:
+                        self.strategy_state["radii"] = jnp.zeros((n,), dtype=jnp.float32)
+                    grad2d_in = self.strategy_state["grad2d"]
+                    count_in = self.strategy_state["count"]
+                    radii_in = (
+                        self.strategy_state["radii"]
+                        if need_radii_stat
+                        else self._take_dummy_stat("_dummy_radii_1")
+                    )
+                else:
+                    grad2d_in = self._take_dummy_stat("_dummy_grad2d_1")
+                    count_in = self._take_dummy_stat("_dummy_count_1")
+                    radii_in = self._take_dummy_stat("_dummy_radii_1")
+
+                if pad > 0:
+                    params_in, m_in, v_in = self._pad_splats_and_moments(
+                        raw_params, exp_avgs, exp_avg_sqs, pad
+                    )
+                    if update_default_stats:
+                        grad2d_in = jnp.pad(grad2d_in, ((0, pad),), constant_values=0.0)
+                        count_in = jnp.pad(count_in, ((0, pad),), constant_values=0.0)
+                        if need_radii_stat:
+                            radii_in = jnp.pad(radii_in, ((0, pad),), constant_values=0.0)
+                else:
+                    # Copy any un-owned external param array once so donate_argnums never
+                    # frees a caller-retained input buffer (e.g. pts passed to init).
+                    owned = self._owned_param_ids
+                    params_in = {
+                        k: (arr if id(arr) in owned else arr.copy())
+                        for k, arr in raw_params.items()
+                    }
+                    m_in, v_in = exp_avgs, exp_avg_sqs
 
             compiled_step = self._get_jit_step(
                 cap=cap,
@@ -441,89 +705,182 @@ class Trainer:
                 n_arr,
             )
 
-            for name, opt in self.optimizers.items():
-                if name not in new_params:
-                    continue
-                group = opt.param_groups[0]
-                p = group["params"][0]
-                st = opt.state[opt._param_key(p)]
-                if pad > 0:
-                    st["exp_avg"] = new_exp_avgs[name][:n]
-                    st["exp_avg_sq"] = new_exp_avg_sqs[name][:n]
-                    opt._set_value(p, new_params[name][:n])
+            if pad > 0:
+                self._bucket = {
+                    "n": n,
+                    "cap": cap,
+                    "update_default_stats": update_default_stats,
+                    "need_radii_stat": need_radii_stat,
+                    "param_ids": cur_param_ids,
+                    "params": new_params,
+                    "exp_avgs": new_exp_avgs,
+                    "exp_avg_sqs": new_exp_avg_sqs,
+                    "grad2d": new_grad2d,
+                    "count": new_count,
+                    "radii": new_radii_stat,
+                }
+                self._bucket_dirty = True
+                self._owned_param_ids = set()
+
+                if is_default:
+                    if update_default_stats:
+                        should_refine = (
+                            step > self.strategy.refine_start_iter
+                            and step % self.strategy.refine_every == 0
+                            and step % self.strategy.reset_every
+                            >= self.strategy.pause_refine_after_reset
+                        )
+                        should_reset = step % self.strategy.reset_every == 0 and step > 0
+                        if should_refine or should_reset:
+                            self._flush_and_drop_bucket()
+                            if should_refine:
+                                n_dupli, n_split = self.strategy._grow_gs(
+                                    self.scene.splats,
+                                    self.optimizers,
+                                    self.strategy_state,
+                                    step,
+                                    scene=self.scene,
+                                )
+                                n_prune = self.strategy._prune_gs(
+                                    self.scene.splats,
+                                    self.optimizers,
+                                    self.strategy_state,
+                                    step,
+                                    scene=self.scene,
+                                )
+                                if self.strategy.verbose:
+                                    n_now = self.scene.num_gaussians()
+                                    print(
+                                        f"Step {step}: {n_dupli} duplicated, {n_split} split, "
+                                        f"{n_prune} pruned. Now having {n_now} GSs.",
+                                        flush=True,
+                                    )
+                                self.strategy_state["grad2d"] = jnp.zeros_like(
+                                    self.strategy_state["grad2d"]
+                                )
+                                self.strategy_state["count"] = jnp.zeros_like(
+                                    self.strategy_state["count"]
+                                )
+                                if self.strategy.refine_scale2d_stop_iter > 0:
+                                    self.strategy_state["radii"] = jnp.zeros_like(
+                                        self.strategy_state["radii"]
+                                    )
+                            if should_reset:
+                                reset_opa(
+                                    self.scene.splats,
+                                    self.optimizers,
+                                    self.strategy_state,
+                                    value=self.strategy.prune_opa * 2.0,
+                                )
+                            self._attach_bucket_hooks()
+                            n = self._raw_num_gaussians()
                 else:
+                    self._flush_and_drop_bucket()
+                    lr_means = self.optimizers["means"].param_groups[0]["lr"]
+                    self.strategy.step_post_backward(
+                        self.scene.splats,
+                        self.optimizers,
+                        self.strategy_state,
+                        step,
+                        {},
+                        lr=lr_means,
+                        scene=self.scene,
+                    )
+                    self._attach_bucket_hooks()
+                    n = self._raw_num_gaussians()
+            else:
+                for name, opt in self.optimizers.items():
+                    if name not in new_params:
+                        continue
+                    group = opt.param_groups[0]
+                    p = group["params"][0]
+                    st = opt.state[opt._param_key(p)]
                     st["exp_avg"] = new_exp_avgs[name]
                     st["exp_avg_sq"] = new_exp_avg_sqs[name]
                     opt._set_value(p, new_params[name])
-            self._owned_param_ids = {id(v) for v in new_params.values()} if pad == 0 else set()
+                self._owned_param_ids = {id(v) for v in new_params.values()}
 
-            if is_default:
-                if update_default_stats:
-                    self.strategy_state["grad2d"] = new_grad2d[:n] if pad > 0 else new_grad2d
-                    self.strategy_state["count"] = new_count[:n] if pad > 0 else new_count
-                    if need_radii_stat:
-                        self.strategy_state["radii"] = (
-                            new_radii_stat[:n] if pad > 0 else new_radii_stat
-                        )
-                    if (
-                        step > self.strategy.refine_start_iter
-                        and step % self.strategy.refine_every == 0
-                        and step % self.strategy.reset_every
-                        >= self.strategy.pause_refine_after_reset
-                    ):
-                        n_dupli, n_split = self.strategy._grow_gs(
-                            self.scene.splats,
-                            self.optimizers,
-                            self.strategy_state,
-                            step,
-                            scene=self.scene,
-                        )
-                        n_prune = self.strategy._prune_gs(
-                            self.scene.splats,
-                            self.optimizers,
-                            self.strategy_state,
-                            step,
-                            scene=self.scene,
-                        )
-                        if self.strategy.verbose:
-                            n_now = self.scene.num_gaussians()
-                            print(
-                                f"Step {step}: {n_dupli} duplicated, {n_split} split, "
-                                f"{n_prune} pruned. Now having {n_now} GSs.",
-                                flush=True,
+                if is_default:
+                    if update_default_stats:
+                        self.strategy_state["grad2d"] = new_grad2d
+                        self.strategy_state["count"] = new_count
+                        if need_radii_stat:
+                            self.strategy_state["radii"] = new_radii_stat
+                        else:
+                            self._dummy_radii_1 = new_radii_stat
+                        if (
+                            step > self.strategy.refine_start_iter
+                            and step % self.strategy.refine_every == 0
+                            and step % self.strategy.reset_every
+                            >= self.strategy.pause_refine_after_reset
+                        ):
+                            n_dupli, n_split = self.strategy._grow_gs(
+                                self.scene.splats,
+                                self.optimizers,
+                                self.strategy_state,
+                                step,
+                                scene=self.scene,
                             )
-                        self.strategy_state["grad2d"] = jnp.zeros_like(
-                            self.strategy_state["grad2d"]
-                        )
-                        self.strategy_state["count"] = jnp.zeros_like(self.strategy_state["count"])
-                        if self.strategy.refine_scale2d_stop_iter > 0:
-                            self.strategy_state["radii"] = jnp.zeros_like(
-                                self.strategy_state["radii"]
+                            n_prune = self.strategy._prune_gs(
+                                self.scene.splats,
+                                self.optimizers,
+                                self.strategy_state,
+                                step,
+                                scene=self.scene,
                             )
-                    if step % self.strategy.reset_every == 0 and step > 0:
-                        reset_opa(
-                            self.scene.splats,
-                            self.optimizers,
-                            self.strategy_state,
-                            value=self.strategy.prune_opa * 2.0,
-                        )
-            else:
-                lr_means = self.optimizers["means"].param_groups[0]["lr"]
-                self.strategy.step_post_backward(
-                    self.scene.splats,
-                    self.optimizers,
-                    self.strategy_state,
-                    step,
-                    {},
-                    lr=lr_means,
-                    scene=self.scene,
-                )
+                            if self.strategy.verbose:
+                                n_now = self.scene.num_gaussians()
+                                print(
+                                    f"Step {step}: {n_dupli} duplicated, {n_split} split, "
+                                    f"{n_prune} pruned. Now having {n_now} GSs.",
+                                    flush=True,
+                                )
+                            self.strategy_state["grad2d"] = jnp.zeros_like(
+                                self.strategy_state["grad2d"]
+                            )
+                            self.strategy_state["count"] = jnp.zeros_like(
+                                self.strategy_state["count"]
+                            )
+                            if self.strategy.refine_scale2d_stop_iter > 0:
+                                self.strategy_state["radii"] = jnp.zeros_like(
+                                    self.strategy_state["radii"]
+                                )
+                        if step % self.strategy.reset_every == 0 and step > 0:
+                            reset_opa(
+                                self.scene.splats,
+                                self.optimizers,
+                                self.strategy_state,
+                                value=self.strategy.prune_opa * 2.0,
+                            )
+                        n = self._raw_num_gaussians()
+                    else:
+                        self._dummy_grad2d_1 = new_grad2d
+                        self._dummy_count_1 = new_count
+                        self._dummy_radii_1 = new_radii_stat
+                else:
+                    self._dummy_grad2d_1 = new_grad2d
+                    self._dummy_count_1 = new_count
+                    self._dummy_radii_1 = new_radii_stat
+                    lr_means = self.optimizers["means"].param_groups[0]["lr"]
+                    self.strategy.step_post_backward(
+                        self.scene.splats,
+                        self.optimizers,
+                        self.strategy_state,
+                        step,
+                        {},
+                        lr=lr_means,
+                        scene=self.scene,
+                    )
+                    n = self._raw_num_gaussians()
 
             return {
                 "loss": float(loss) if sync_loss else loss,
-                "num_gaussians": self.scene.num_gaussians(),
+                "num_gaussians": n,
             }
 
+        if self._bucket is not None:
+            self._flush_and_drop_bucket()
+            n = self._raw_num_gaussians()
         raw_params = {k: v.get_value() for k, v in self.scene.splats.items()}
         carrier = (
             jnp.zeros((C, n, 2), dtype=jnp.float32)
@@ -618,6 +975,7 @@ class Trainer:
         path: str | Path,
         format: Literal["ply", "splat", "ply_compressed"] = "ply",
     ) -> bytes:
+        self._flush_bucket()
         s = self.scene.splats
         return export_splats(
             means=s["means"].get_value(),

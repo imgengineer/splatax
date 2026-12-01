@@ -145,7 +145,7 @@ def _rasterize_3dgs_bwd_core(
         z_con = jnp.zeros_like(conics)
         z_col = jnp.zeros_like(colors)
         z_opa = jnp.zeros_like(opacities)
-        z_bg = jnp.zeros_like(backgrounds) if backgrounds is not None else None
+        z_bg = jnp.sum(final_T[..., None] * v_rgb, axis=(1, 2)) if backgrounds is not None else None
         z_abs = jnp.zeros_like(means2d) if compute_absgrad else None
         return z_m2d, z_con, z_col, z_opa, z_bg, z_abs
 

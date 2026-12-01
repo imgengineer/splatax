@@ -79,7 +79,7 @@ def _pallas_available() -> bool:
         return False
     try:
         from jax.experimental import pallas as pl  # noqa: F401
-        from jax.experimental.pallas import triton as plgpu  # noqa: F401
+        from jax.experimental.pallas import mosaic_gpu as plgpu  # noqa: F401
     except ImportError:
         return False
     return True
@@ -218,6 +218,8 @@ def spherical_harmonics(
     viewmats_rs: Array | None = None,
     *,
     clamp_rgb: bool = False,
+    _skip_shN_grad: bool = False,
+    _compute_cam_grad: bool = True,
 ) -> Array:
     means = jnp.asarray(means)
     viewmats = jnp.asarray(viewmats)
@@ -251,6 +253,8 @@ def spherical_harmonics(
             gaussian_ids=gaussian_ids,
             viewmats_rs=viewmats_rs,
             clamp_rgb=clamp_rgb,
+            skip_shN_grad=_skip_shN_grad,
+            compute_cam_grad=_compute_cam_grad,
         )
     if _use_pallas(c_dtype) and sh_supported:
         from .pallas.sh import spherical_harmonics_pallas
@@ -266,22 +270,30 @@ def spherical_harmonics(
             gaussian_ids=gaussian_ids,
             viewmats_rs=viewmats_rs,
             clamp_rgb=clamp_rgb,
+            skip_shN_grad=_skip_shN_grad,
+            compute_cam_grad=_compute_cam_grad,
         )
     coeffs_flat = (
         jnp.concatenate([coeffs_arg[0], coeffs_arg[1]], axis=-2)
         if isinstance(coeffs_arg, tuple)
         else coeffs_arg
     )
+    vm_fb = viewmats if _compute_cam_grad else jax.lax.stop_gradient(viewmats)
+    vm_rs_fb = (
+        viewmats_rs
+        if (viewmats_rs is None or _compute_cam_grad)
+        else jax.lax.stop_gradient(viewmats_rs)
+    )
     out = _spherical_harmonics(
         degrees_to_use,
         means,
-        viewmats,
+        vm_fb,
         coeffs_flat,
         masks=masks,
         batch_ids=batch_ids,
         camera_ids=camera_ids,
         gaussian_ids=gaussian_ids,
-        viewmats_rs=viewmats_rs,
+        viewmats_rs=vm_rs_fb,
     )
     return jnp.maximum(out + 0.5, 0.0) if clamp_rgb else out
 
@@ -332,6 +344,8 @@ def fully_fused_projection(
     calc_compensations: bool = False,
     camera_model: CameraModel = "pinhole",
     opacities: Array | None = None,
+    *,
+    _compute_cam_grad: bool = True,
 ):
     means = jnp.asarray(means)
     covars = None if covars is None else jnp.asarray(covars)
@@ -374,6 +388,7 @@ def fully_fused_projection(
             calc_compensations=calc_compensations,
             camera_model=camera_model,
             opacities=opacities,
+            compute_cam_grad=_compute_cam_grad,
         )
     if _use_pallas(means.dtype) and proj_supported:
         from .pallas.projection import fully_fused_projection_pallas
@@ -394,14 +409,16 @@ def fully_fused_projection(
             calc_compensations=calc_compensations,
             camera_model=camera_model,
             opacities=opacities,
+            compute_cam_grad=_compute_cam_grad,
         )
 
+    vm_fb = viewmats if _compute_cam_grad else jax.lax.stop_gradient(viewmats)
     return _fully_fused_projection(
         means,
         covars,
         quats,
         scales,
-        viewmats,
+        vm_fb,
         Ks,
         width,
         height,
@@ -557,6 +574,8 @@ def fully_fused_projection_2dgs(
     radius_clip: float = 0.0,
     packed: bool = False,
     sparse_grad: bool = False,
+    *,
+    _compute_cam_grad: bool = True,
 ):
     means = jnp.asarray(means)
     quats = jnp.asarray(quats)
@@ -583,6 +602,7 @@ def fully_fused_projection_2dgs(
             near_plane=near_plane,
             far_plane=far_plane,
             radius_clip=radius_clip,
+            compute_cam_grad=_compute_cam_grad,
         )
     if _use_pallas(means.dtype) and proj2d_supported:
         from .pallas.projection import fully_fused_projection_2dgs_pallas
@@ -598,12 +618,14 @@ def fully_fused_projection_2dgs(
             near_plane=near_plane,
             far_plane=far_plane,
             radius_clip=radius_clip,
+            compute_cam_grad=_compute_cam_grad,
         )
+    vm_fb = viewmats if _compute_cam_grad else jax.lax.stop_gradient(viewmats)
     return _fully_fused_projection_2dgs(
         means,
         quats,
         scales,
-        viewmats,
+        vm_fb,
         Ks,
         width,
         height,
@@ -807,6 +829,7 @@ def rasterize_to_pixels(
     *,
     absgrad_carrier: Array | None = None,
     _pair_count: Array | None = None,
+    _has_alpha_grad: bool = True,
 ) -> tuple[Array, Array]:
     means2d = jnp.asarray(means2d)
     conics = jnp.asarray(conics)
@@ -832,6 +855,7 @@ def rasterize_to_pixels(
             absgrad=absgrad,
             absgrad_carrier=absgrad_carrier,
             pair_count=_pair_count,
+            has_alpha_grad=_has_alpha_grad,
         )
     if _use_pallas(colors.dtype) and tile_size in (4, 8, 16) and cdim <= 16:
         from .pallas.rasterize import rasterize_3dgs_pallas
@@ -851,6 +875,7 @@ def rasterize_to_pixels(
             absgrad=absgrad,
             absgrad_carrier=absgrad_carrier,
             pair_count=_pair_count,
+            has_alpha_grad=_has_alpha_grad,
         )
     return _rasterize_to_pixels(
         means2d,

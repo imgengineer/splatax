@@ -302,6 +302,7 @@ def _project_gaussians(
     global_z_order: bool,
     absgrad: bool,
     means2d_grad_carrier: Array | None,
+    compute_cam_grad: bool = True,
 ):
     """Run 3DGS or UT projection, apply compensation opacities, and attach grad carriers."""
     if with_ut:
@@ -369,6 +370,7 @@ def _project_gaussians(
             calc_compensations=calc_comp,
             camera_model=camera_model,
             opacities=opacities,
+            _compute_cam_grad=compute_cam_grad,
         )
         if effective_packed:
             (
@@ -435,6 +437,8 @@ def _assemble_render_features(
     batch_ids: Array | None,
     camera_ids: Array | None,
     gaussian_ids: Array | None,
+    skip_shN_grad: bool = False,
+    compute_cam_grad: bool = True,
 ) -> tuple[Array, int, int]:
     """Assemble color, extra_signals, and depth channels into a single feature tensor."""
     feat_parts: list[Array] = []
@@ -470,6 +474,8 @@ def _assemble_render_features(
                 gaussian_ids=gaussian_ids,
                 viewmats_rs=viewmats_rs,
                 clamp_rgb=True,
+                _skip_shN_grad=skip_shN_grad,
+                _compute_cam_grad=compute_cam_grad,
             )
         else:
             c_eval = _normalize_feature_layout(
@@ -497,6 +503,7 @@ def _assemble_render_features(
                     camera_ids=camera_ids,
                     gaussian_ids=gaussian_ids,
                     viewmats_rs=viewmats_rs,
+                    _compute_cam_grad=compute_cam_grad,
                 )
                 + 0.5
             )
@@ -605,9 +612,14 @@ def rasterization(
     max_isects: int | None = None,
     means2d_grad_carrier: Array | None = None,
     distributed_axis_name: str | None = None,
+    _skip_shN_grad: bool = False,
+    _compute_cam_grad: bool = True,
+    _has_alpha_grad: bool = True,
+    _means_sh: Array | None = None,
 ) -> tuple[Array, Array, dict[str, Any]]:
     """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization."""
     means = jnp.asarray(means)
+    _means_sh = None if _means_sh is None else jnp.asarray(_means_sh)
     viewmats = jnp.asarray(viewmats)
     Ks = jnp.asarray(Ks)
     opacities = jnp.asarray(opacities)
@@ -720,11 +732,12 @@ def rasterization(
         global_z_order=global_z_order,
         absgrad=absgrad,
         means2d_grad_carrier=means2d_grad_carrier,
+        compute_cam_grad=_compute_cam_grad,
     )
 
     # 2. Feature assembly
     features, color_dim, extra_dim = _assemble_render_features(
-        means=means,
+        means=(means if _means_sh is None else _means_sh),
         proj_viewmats=proj_viewmats,
         viewmats_rs=viewmats_rs,
         colors=colors,
@@ -741,6 +754,8 @@ def rasterization(
         batch_ids=batch_ids,
         camera_ids=camera_ids,
         gaussian_ids=gaussian_ids,
+        skip_shN_grad=_skip_shN_grad,
+        compute_cam_grad=_compute_cam_grad,
     )
     total_ch = int(features.shape[-1])
 
@@ -876,6 +891,9 @@ def rasterization(
             if chunk_idx == 0 and return_normals:
                 render_normals = r_n
         else:
+            eff_alpha_grad = (_has_alpha_grad or render_mode_has_expected_depth(render_mode)) and (
+                chunk_idx == 0
+            )
             r_c, r_a = rasterize_to_pixels(
                 means2d,
                 conics,
@@ -891,6 +909,7 @@ def rasterization(
                 absgrad=absgrad and is_last_chunk,
                 absgrad_carrier=abs_carrier if is_last_chunk else None,
                 _pair_count=pair_count,
+                _has_alpha_grad=eff_alpha_grad,
             )
         rendered_chunks.append(r_c)
         if chunk_idx == 0:
@@ -966,9 +985,13 @@ def rasterization_2dgs(
     depth_mode: Literal["expected", "median"] = "expected",
     *,
     gradient_2dgs_carrier: Array | None = None,
+    _skip_shN_grad: bool = False,
+    _compute_cam_grad: bool = True,
+    _means_sh: Array | None = None,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
+    _means_sh = None if _means_sh is None else jnp.asarray(_means_sh)
     quats = jnp.asarray(quats)
     scales = jnp.asarray(scales)
     opacities = jnp.asarray(opacities)
@@ -1005,6 +1028,7 @@ def rasterization_2dgs(
         radius_clip=radius_clip,
         packed=packed,
         sparse_grad=sparse_grad,
+        _compute_cam_grad=_compute_cam_grad,
     )
     if packed:
         (
@@ -1077,7 +1101,7 @@ def rasterization_2dgs(
             sh_coeffs_2d = colors[gaussian_ids] if (packed and gaussian_ids is not None) else colors
         c_eval = spherical_harmonics(
             sh_degree,
-            means,
+            means if _means_sh is None else _means_sh,
             viewmats,
             sh_coeffs_2d,
             masks=valid_gauss,
@@ -1085,6 +1109,8 @@ def rasterization_2dgs(
             camera_ids=camera_ids,
             gaussian_ids=gaussian_ids,
             clamp_rgb=True,
+            _skip_shN_grad=_skip_shN_grad,
+            _compute_cam_grad=_compute_cam_grad,
         )
     else:
         c_eval = _normalize_feature_layout(

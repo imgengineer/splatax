@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from flax import nnx
 
@@ -171,3 +172,100 @@ def test_mcmc_strategy_relocate_add_noise_and_scheduler():
     assert s10.stage == "fine" and s10.frame_index == 0 and s10.shuffle
     s13 = sched.step(13, num_frames=5)
     assert s13.stage == "fine" and s13.frame_index == 3 and s13.shuffle
+
+
+def _jax_selective_adam_ref(
+    param: jax.Array,
+    grad: jax.Array,
+    exp_avg: jax.Array,
+    exp_avg_sq: jax.Array,
+    valid: jax.Array | None,
+    lr: float,
+    b1: float = 0.9,
+    b2: float = 0.999,
+    eps: float = 1e-15,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Pure JAX SelectiveAdam reference for one leaf."""
+    if param.size == 0:
+        return param, exp_avg, exp_avg_sq
+    m_new = b1 * exp_avg + (1.0 - b1) * grad
+    v_new = b2 * exp_avg_sq + (1.0 - b2) * (grad * grad)
+    p_new = param - lr * m_new / (jnp.sqrt(v_new) + eps)
+    if valid is not None:
+        mask = jnp.asarray(valid, dtype=jnp.bool_).reshape((-1,) + (1,) * (param.ndim - 1))
+        return (
+            jnp.where(mask, p_new, param),
+            jnp.where(mask, m_new, exp_avg),
+            jnp.where(mask, v_new, exp_avg_sq),
+        )
+    return p_new, m_new, v_new
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("shape_tail", [(), (3,), (4,), (15, 3), (24, 3)])
+def test_selective_adam_cute_warp_row_and_scalar(shape_tail):
+    """CuTe SelectiveAdam matches pure JAX across scalar (<16) and warp-row (>=16) paths."""
+    from splatax.kernels.selective_adam import selective_adam_cute
+
+    rng = np.random.default_rng(7 + len(shape_tail) + (shape_tail[0] if shape_tail else 1))
+    n = 259
+    shape = (n,) + shape_tail
+    p0 = jnp.asarray(rng.standard_normal(shape), dtype=jnp.float32)
+    g = jnp.asarray(rng.standard_normal(shape) * 0.1, dtype=jnp.float32)
+    m0 = jnp.asarray(rng.standard_normal(shape) * 0.05, dtype=jnp.float32)
+    v0 = jnp.asarray(rng.uniform(0.0, 0.02, size=shape), dtype=jnp.float32)
+    lr, b1, b2, eps = 2e-3, 0.9, 0.999, 1e-8
+
+    vis_half = jnp.asarray(rng.uniform(0.0, 1.0, size=(n,)) > 0.5, dtype=jnp.bool_)
+    vis_none = jnp.zeros((n,), dtype=jnp.bool_)
+    vis_all = jnp.ones((n,), dtype=jnp.bool_)
+
+    for valid in (vis_half, vis_none, vis_all, None):
+        pc, mc, vc = selective_adam_cute(p0, g, m0, v0, valid, lr, b1, b2, eps)
+        pr, mr, vr = _jax_selective_adam_ref(p0, g, m0, v0, valid, lr, b1, b2, eps)
+        assert float(jnp.max(jnp.abs(pc - pr))) < 1e-5
+        assert float(jnp.max(jnp.abs(mc - mr))) < 1e-5
+        assert float(jnp.max(jnp.abs(vc - vr))) < 1e-5
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("shN_tail", [(0, 3), (3,), (15, 3), (24, 3)])
+@pytest.mark.parametrize("vis_mode", ["half", "zero", "all"])
+def test_selective_adam_fused6_cute_parity(shN_tail, vis_mode):
+    """Fused 6-tensor CuTe SelectiveAdam matches pure JAX including empty shN and all vis modes."""
+    from splatax.kernels.selective_adam import selective_adam_fused6_cute
+
+    rng = np.random.default_rng(19 + (shN_tail[0] if shN_tail else 0))
+    n = 261
+    shapes = (
+        (n, 3),
+        (n, 3),
+        (n, 4),
+        (n, 3),
+        (n, 3),
+        (n,) + shN_tail,
+    )
+    params = tuple(jnp.asarray(rng.standard_normal(s), dtype=jnp.float32) for s in shapes)
+    grads = tuple(jnp.asarray(rng.standard_normal(s) * 0.1, dtype=jnp.float32) for s in shapes)
+    ms = tuple(jnp.asarray(rng.standard_normal(s) * 0.05, dtype=jnp.float32) for s in shapes)
+    vs = tuple(jnp.asarray(rng.uniform(0.0, 0.02, size=s), dtype=jnp.float32) for s in shapes)
+    lrs = jnp.array([1.6e-4, 5e-3, 5e-2, 1e-3, 2.5e-3, 1.25e-4], dtype=jnp.float32)
+    b1, b2, eps = 0.9, 0.999, 1e-15
+
+    if vis_mode == "half":
+        valid = jnp.asarray(rng.uniform(0.0, 1.0, size=(n,)) > 0.5, dtype=jnp.bool_)
+    elif vis_mode == "zero":
+        valid = jnp.zeros((n,), dtype=jnp.bool_)
+    else:
+        valid = jnp.ones((n,), dtype=jnp.bool_)
+
+    p_c, m_c, v_c = selective_adam_fused6_cute(params, grads, ms, vs, valid, lrs, b1, b2, eps)
+    for k in range(6):
+        pr, mr, vr = _jax_selective_adam_ref(
+            params[k], grads[k], ms[k], vs[k], valid, float(lrs[k]), b1, b2, eps
+        )
+        assert p_c[k].shape == pr.shape
+        if pr.size > 0:
+            assert float(jnp.max(jnp.abs(p_c[k] - pr))) < 1e-5
+            assert float(jnp.max(jnp.abs(m_c[k] - mr))) < 1e-5
+            assert float(jnp.max(jnp.abs(v_c[k] - vr))) < 1e-5

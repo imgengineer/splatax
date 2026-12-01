@@ -1,0 +1,1415 @@
+"""Shared Pallas Mosaic GPU primitives, OOB-safe GMEM access, SMEM helpers & aliased dispatch."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax import Array
+from jax.experimental import pallas as pl
+from jax.experimental.mosaic import gpu as mgpu
+from jax.experimental.pallas import mosaic_gpu as plgpu
+from jaxlib.mlir import ir
+from jaxlib.mlir.dialects import arith, llvm, scf
+from jaxlib.mlir.dialects import gpu as gpu_d
+from jaxlib.mlir.dialects import math as math_d
+from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import vector as vec_d
+
+_GRID_AXIS_NAMES = ("gx", "gy", "gz")
+_REF_RO = plgpu.RefType(write=False)
+_REF_WO = plgpu.RefType(read=False)
+_REF_RW = plgpu.RefType()
+
+
+def _scalar_from_reg(reg: ir.Value) -> ir.Value:
+    if isinstance(reg.type, ir.VectorType):
+        return vec_d.extract(reg, static_position=[0], dynamic_position=[])
+    return reg
+
+
+def _reg_from_scalar(val: ir.Value) -> ir.Value:
+    return vec_d.broadcast(ir.VectorType.get([1], val.type), val)
+
+
+def _extract_splat(fa: Any) -> ir.Value:
+    return _scalar_from_reg(fa.registers.item() if hasattr(fa, "registers") else fa)
+
+
+def _is_signed_dtype(dtype: Any) -> bool | None:
+    if jnp.issubdtype(dtype, jnp.integer):
+        return bool(jnp.issubdtype(dtype, jnp.signedinteger))
+    return None
+
+
+def _upcast_loaded_val(val: ir.Value, src_dtype: Any, upcast_i8_to_i32: bool) -> ir.Value:
+    if upcast_i8_to_i32 and src_dtype == jnp.int8:
+        return arith.extsi(ir.IntegerType.get_signless(32), val)
+    if upcast_i8_to_i32 and src_dtype == jnp.uint8:
+        return arith.extui(ir.IntegerType.get_signless(32), val)
+    return val
+
+
+def mgpu_program_id(axis: int) -> Array:
+    """Return block index along grid axis ``axis`` (0, 1, or 2)."""
+    return jax.lax.axis_index(_GRID_AXIS_NAMES[axis])
+
+
+def mgpu_arange(n: int, dtype: Any = jnp.int32) -> Array:
+    """Return 1D warpgroup-strided ``[0, ..., n - 1]`` where ``n`` is a multiple of 128."""
+    if n < 128 or n % 128 != 0:
+        raise ValueError(f"mgpu_arange expects n >= 128 and divisible by 128, got {n}")
+    return plgpu.broadcasted_iota(dtype, (n,), 0, layout=plgpu.Layout.WG_STRIDED((n,), vec_size=1))
+
+
+def mgpu_full(n: int, val: Any, dtype: Any = jnp.float32) -> Array:
+    """Return 1D warpgroup-strided constant array of length ``n``."""
+    return plgpu.layout_cast(
+        jnp.full((n,), val, dtype=dtype), plgpu.Layout.WG_STRIDED((n,), vec_size=1)
+    )
+
+
+def mgpu_zeros(n: int, dtype: Any = jnp.float32) -> Array:
+    """Return 1D warpgroup-strided zero array of length ``n``."""
+    return mgpu_full(n, 0, dtype)
+
+
+def mgpu_zero_buffers(sizes: Sequence[int]) -> tuple[Array, ...]:
+    """Allocate and zero-initialize multiple 1D ``float32`` buffers in a single kernel."""
+    sizes_t = tuple(int(s) for s in sizes)
+    if not sizes_t:
+        return ()
+    max_sz = max(sizes_t)
+    block = 128
+    unroll = 4
+    step = block * unroll
+
+    def kernel(*out_refs):
+        pid = mgpu_program_id(0)
+        base = pid * jnp.int32(step) + mgpu_arange(block, jnp.int32)
+        z = mgpu_zeros(block, jnp.float32)
+        for ref, sz in zip(out_refs, sizes_t, strict=True):
+            sz_i32 = jnp.int32(sz)
+            for u in range(unroll):
+                if u * block < sz:
+                    offs = base + jnp.int32(u * block)
+                    mgpu_store(ref, offs, z, mask=(offs < sz_i32))
+
+    res = mgpu_call(
+        kernel,
+        out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for sz in sizes_t),
+        grid=(pl.cdiv(max_sz, step),),
+    )()
+    return (res,) if not isinstance(res, tuple) else tuple(res)
+
+
+def mgpu_barrier() -> None:
+    """Synchronize all 128 CUDA threads in the current warpgroup CTA."""
+
+    @plgpu.inline_mgpu(arg_types=(), return_type=())
+    def _bar(ctx):
+        del ctx
+        gpu_d.barrier()
+
+    _bar()
+
+
+def mgpu_load(
+    ref: Any,
+    idx: Array,
+    mask: Array | None = None,
+    other: Any = 0.0,
+    *,
+    upcast_i8_to_i32: bool = False,
+) -> Array:
+    """OOB-safe GMEM load supporting scalar or 1D ``WG_STRIDED`` vector indices."""
+    ref_dtype = ref.dtype
+    out_dtype = (
+        jnp.int32 if (upcast_i8_to_i32 and ref_dtype in (jnp.int8, jnp.uint8)) else ref_dtype
+    )
+    oth_arr = jnp.asarray(other, dtype=out_dtype)
+
+    if idx.shape == ():
+        if mask is None and not (upcast_i8_to_i32 and ref_dtype in (jnp.int8, jnp.uint8)):
+            return ref[idx]
+        arg_types: tuple[Any, ...] = (_REF_RO, plgpu.Layout.WG_SPLAT, plgpu.Layout.WG_SPLAT)
+        if mask is not None:
+            arg_types = (*arg_types, plgpu.Layout.WG_SPLAT)
+
+        def _sload(ctx, m_ref, idx_fa, oth_fa, mask_fa=None):
+            del ctx
+            idx_ty = ir.IndexType.get()
+            i_val = arith.index_cast(idx_ty, _extract_splat(idx_fa))
+            o_val = _extract_splat(oth_fa)
+            if mask_fa is None:
+                v = _upcast_loaded_val(memref_d.load(m_ref, [i_val]), ref_dtype, upcast_i8_to_i32)
+            else:
+                if_op = scf.IfOp(_extract_splat(mask_fa), [o_val.type], has_else=True)
+                with ir.InsertionPoint(if_op.then_block):
+                    ld = _upcast_loaded_val(
+                        memref_d.load(m_ref, [i_val]), ref_dtype, upcast_i8_to_i32
+                    )
+                    scf.yield_([ld])
+                with ir.InsertionPoint(if_op.else_block):
+                    scf.yield_([o_val])
+                v = if_op.results[0]
+            return mgpu.FragmentedArray.splat(v, shape=(), is_signed=_is_signed_dtype(out_dtype))
+
+        op = plgpu.inline_mgpu(
+            arg_types=arg_types,
+            return_type=plgpu.ShapeDtypeStruct((), out_dtype, plgpu.Layout.WG_SPLAT),
+        )(_sload)
+        return (
+            op(ref, idx, oth_arr)
+            if mask is None
+            else op(ref, idx, oth_arr, jnp.asarray(mask, jnp.bool_))
+        )
+
+    shape = idx.shape
+    layout = plgpu.Layout.WG_STRIDED(shape, vec_size=1)
+    idx_c = plgpu.layout_cast(idx, layout)
+    has_mask = mask is not None
+    if has_mask:
+        mask_b = jnp.broadcast_to(jnp.asarray(mask, dtype=jnp.bool_), shape)
+        mask_c = plgpu.layout_cast(mask_b, layout)
+        arg_types = (_REF_RO, layout, plgpu.Layout.WG_SPLAT, layout)
+    else:
+        arg_types = (_REF_RO, layout, plgpu.Layout.WG_SPLAT)
+
+    def _vload(ctx, m_ref, idx_fa, oth_fa, mask_fa=None):
+        del ctx
+        idx_ty = ir.IndexType.get()
+        o_val = _extract_splat(oth_fa)
+        flat_idx = idx_fa.registers.ravel()
+        out_regs = np.empty(idx_fa.registers.shape, dtype=object)
+        out_flat = out_regs.ravel()
+        if mask_fa is None:
+            for k in range(len(flat_idx)):
+                i_val = arith.index_cast(idx_ty, _scalar_from_reg(flat_idx[k]))
+                ld = _upcast_loaded_val(memref_d.load(m_ref, [i_val]), ref_dtype, upcast_i8_to_i32)
+                out_flat[k] = _reg_from_scalar(ld)
+        else:
+            flat_msk = mask_fa.registers.ravel()
+            for k in range(len(flat_idx)):
+                i_val = arith.index_cast(idx_ty, _scalar_from_reg(flat_idx[k]))
+                m_val = _scalar_from_reg(flat_msk[k])
+                if_op = scf.IfOp(m_val, [o_val.type], has_else=True)
+                with ir.InsertionPoint(if_op.then_block):
+                    ld = _upcast_loaded_val(
+                        memref_d.load(m_ref, [i_val]), ref_dtype, upcast_i8_to_i32
+                    )
+                    scf.yield_([ld])
+                with ir.InsertionPoint(if_op.else_block):
+                    scf.yield_([o_val])
+                out_flat[k] = _reg_from_scalar(if_op.results[0])
+        return mgpu.FragmentedArray(
+            _registers=out_regs,
+            _layout=mgpu.WGStridedFragLayout(shape, vec_size=1),
+            _is_signed=_is_signed_dtype(out_dtype),
+        )
+
+    op = plgpu.inline_mgpu(
+        arg_types=arg_types,
+        return_type=plgpu.ShapeDtypeStruct(shape, out_dtype, layout),
+    )(_vload)
+    return op(ref, idx_c, oth_arr, mask_c) if has_mask else op(ref, idx_c, oth_arr)
+
+
+def mgpu_load_u8_as_f32(
+    ref: Any, idx: Array, mask: Array | None = None, scale: float = 1.0
+) -> Array:
+    """Load ``uint8`` elements, convert to ``float32`` * ``scale`` inside inline MLIR."""
+    shape = idx.shape
+    layout = plgpu.Layout.WG_STRIDED(shape, vec_size=1)
+    idx_c = plgpu.layout_cast(idx, layout)
+    has_mask = mask is not None
+    if has_mask:
+        mask_c = plgpu.layout_cast(jnp.broadcast_to(jnp.asarray(mask, jnp.bool_), shape), layout)
+        arg_types = (_REF_RO, layout, plgpu.Layout.WG_SPLAT, layout)
+    else:
+        arg_types = (_REF_RO, layout, plgpu.Layout.WG_SPLAT)
+    scale_arr = jnp.float32(scale)
+
+    def _vload_u8(ctx, m_ref, idx_fa, scale_fa, mask_fa=None):
+        del ctx
+        idx_ty = ir.IndexType.get()
+        i32 = ir.IntegerType.get_signless(32)
+        f32 = ir.F32Type.get()
+        sc_val = _extract_splat(scale_fa)
+        z_val = arith.constant(f32, 0.0)
+        flat_idx = idx_fa.registers.ravel()
+        out_regs = np.empty(idx_fa.registers.shape, dtype=object)
+        out_flat = out_regs.ravel()
+        if mask_fa is None:
+            for k in range(len(flat_idx)):
+                i_val = arith.index_cast(idx_ty, _scalar_from_reg(flat_idx[k]))
+                u8v = memref_d.load(m_ref, [i_val])
+                fv = arith.mulf(arith.sitofp(f32, arith.extui(i32, u8v)), sc_val)
+                out_flat[k] = _reg_from_scalar(fv)
+        else:
+            flat_msk = mask_fa.registers.ravel()
+            for k in range(len(flat_idx)):
+                i_val = arith.index_cast(idx_ty, _scalar_from_reg(flat_idx[k]))
+                m_val = _scalar_from_reg(flat_msk[k])
+                if_op = scf.IfOp(m_val, [f32], has_else=True)
+                with ir.InsertionPoint(if_op.then_block):
+                    u8v = memref_d.load(m_ref, [i_val])
+                    fv = arith.mulf(arith.sitofp(f32, arith.extui(i32, u8v)), sc_val)
+                    scf.yield_([fv])
+                with ir.InsertionPoint(if_op.else_block):
+                    scf.yield_([z_val])
+                out_flat[k] = _reg_from_scalar(if_op.results[0])
+        return mgpu.FragmentedArray(
+            _registers=out_regs,
+            _layout=mgpu.WGStridedFragLayout(shape, vec_size=1),
+            _is_signed=None,
+        )
+
+    op = plgpu.inline_mgpu(
+        arg_types=arg_types,
+        return_type=plgpu.ShapeDtypeStruct(shape, jnp.float32, layout),
+    )(_vload_u8)
+    return op(ref, idx_c, scale_arr, mask_c) if has_mask else op(ref, idx_c, scale_arr)
+
+
+def mgpu_store(ref: Any, idx: Array, val: Array, mask: Array | None = None) -> None:
+    """OOB-safe GMEM store supporting scalar or 1D ``WG_STRIDED`` vector indices & int8 trunc."""
+    ref_dtype = ref.dtype
+    val_arr = jnp.asarray(
+        val, dtype=(jnp.int32 if ref_dtype in (jnp.int8, jnp.uint8) else ref_dtype)
+    )
+
+    def _maybe_trunc(s_val: ir.Value, m_ref: ir.Value) -> ir.Value:
+        mem_el_ty = ir.MemRefType(m_ref.type).element_type
+        if s_val.type != mem_el_ty:
+            return arith.trunci(mem_el_ty, s_val)
+        return s_val
+
+    if idx.shape == ():
+        arg_types: tuple[Any, ...] = (_REF_WO, plgpu.Layout.WG_SPLAT, plgpu.Layout.WG_SPLAT)
+        if mask is not None:
+            arg_types = (*arg_types, plgpu.Layout.WG_SPLAT)
+
+        def _sstore(ctx, m_ref, idx_fa, val_fa, mask_fa=None):
+            del ctx
+            idx_ty = ir.IndexType.get()
+            is_t0 = mgpu.single_thread_predicate()
+            cond = is_t0 if mask_fa is None else arith.andi(is_t0, _extract_splat(mask_fa))
+            if_op = scf.IfOp(cond)
+            with ir.InsertionPoint(if_op.then_block):
+                i_val = arith.index_cast(idx_ty, _extract_splat(idx_fa))
+                memref_d.store(_maybe_trunc(_extract_splat(val_fa), m_ref), m_ref, [i_val])
+                scf.yield_([])
+
+        op = plgpu.inline_mgpu(arg_types=arg_types, return_type=())(_sstore)
+        if mask is None:
+            op(ref, idx, val_arr)
+        else:
+            op(ref, idx, val_arr, jnp.asarray(mask, jnp.bool_))
+        return
+
+    shape = idx.shape
+    layout = plgpu.Layout.WG_STRIDED(shape, vec_size=1)
+    idx_c = plgpu.layout_cast(idx, layout)
+    val_c = plgpu.layout_cast(jnp.broadcast_to(val_arr, shape), layout)
+    has_mask = mask is not None
+    if has_mask:
+        mask_c = plgpu.layout_cast(jnp.broadcast_to(jnp.asarray(mask, jnp.bool_), shape), layout)
+        arg_types = (_REF_WO, layout, layout, layout)
+    else:
+        arg_types = (_REF_WO, layout, layout)
+
+    def _vstore(ctx, m_ref, idx_fa, val_fa, mask_fa=None):
+        del ctx
+        idx_ty = ir.IndexType.get()
+        flat_idx = idx_fa.registers.ravel()
+        flat_val = val_fa.registers.ravel()
+        if mask_fa is None:
+            for k in range(len(flat_idx)):
+                i_val = arith.index_cast(idx_ty, _scalar_from_reg(flat_idx[k]))
+                memref_d.store(_maybe_trunc(_scalar_from_reg(flat_val[k]), m_ref), m_ref, [i_val])
+        else:
+            flat_msk = mask_fa.registers.ravel()
+            for k in range(len(flat_idx)):
+                if_op = scf.IfOp(_scalar_from_reg(flat_msk[k]))
+                with ir.InsertionPoint(if_op.then_block):
+                    i_val = arith.index_cast(idx_ty, _scalar_from_reg(flat_idx[k]))
+                    memref_d.store(
+                        _maybe_trunc(_scalar_from_reg(flat_val[k]), m_ref), m_ref, [i_val]
+                    )
+                    scf.yield_([])
+
+    op = plgpu.inline_mgpu(arg_types=arg_types, return_type=())(_vstore)
+    if has_mask:
+        op(ref, idx_c, val_c, mask_c)
+    else:
+        op(ref, idx_c, val_c)
+
+
+def _emit_atomic_add_elem(m_ref: ir.Value, idx_i32: ir.Value, val_s: ir.Value, is_f32: bool):
+    if is_f32:
+        i64 = ir.IntegerType.get_signless(64)
+        f32 = ir.F32Type.get()
+        base_ptr = mgpu.utils.memref_ptr(m_ref)
+        idx64 = arith.extsi(i64, idx_i32)
+        ptr = llvm.getelementptr(
+            base_ptr.type, base_ptr, [idx64], [-2147483648], f32, llvm.GEPNoWrapFlags.none
+        )
+        llvm.inline_asm(
+            ir.Type.parse("!llvm.void"),
+            [ptr, val_s],
+            "red.relaxed.gpu.global.add.f32 [$0], $1;",
+            "l,f",
+            has_side_effects=True,
+        )
+    else:
+        i_val = arith.index_cast(ir.IndexType.get(), idx_i32)
+        memref_d.atomic_rmw(arith.AtomicRMWKind.addi, val_s, m_ref, [i_val])
+
+
+def mgpu_atomic_add(ref: Any, idx: Array, val: Array, mask: Array | None = None) -> None:
+    """Emit relaxed GPU global reduction atomic (``red.relaxed.gpu`` for f32, ``atomic_rmw`` for i32)."""
+    dtype = ref.dtype
+    if dtype not in (jnp.float32, jnp.int32, jnp.uint32):
+        raise TypeError(f"mgpu_atomic_add supports float32/int32/uint32, got {dtype}")
+    is_f32 = dtype == jnp.float32
+    val_arr = jnp.asarray(val, dtype=dtype)
+
+    if idx.shape == ():
+        arg_types: tuple[Any, ...] = (_REF_RW, plgpu.Layout.WG_SPLAT, plgpu.Layout.WG_SPLAT)
+        if mask is not None:
+            arg_types = (*arg_types, plgpu.Layout.WG_SPLAT)
+
+        def _satomic(ctx, m_ref, idx_fa, val_fa, mask_fa=None):
+            del ctx
+            is_t0 = mgpu.single_thread_predicate()
+            cond = is_t0 if mask_fa is None else arith.andi(is_t0, _extract_splat(mask_fa))
+            if_op = scf.IfOp(cond)
+            with ir.InsertionPoint(if_op.then_block):
+                _emit_atomic_add_elem(m_ref, _extract_splat(idx_fa), _extract_splat(val_fa), is_f32)
+                scf.yield_([])
+
+        op = plgpu.inline_mgpu(arg_types=arg_types, return_type=())(_satomic)
+        if mask is None:
+            op(ref, idx, val_arr)
+        else:
+            op(ref, idx, val_arr, jnp.asarray(mask, jnp.bool_))
+        return
+
+    shape = idx.shape
+    layout = plgpu.Layout.WG_STRIDED(shape, vec_size=1)
+    idx_c = plgpu.layout_cast(idx, layout)
+    val_c = plgpu.layout_cast(jnp.broadcast_to(val_arr, shape), layout)
+    has_mask = mask is not None
+    if has_mask:
+        mask_c = plgpu.layout_cast(jnp.broadcast_to(jnp.asarray(mask, jnp.bool_), shape), layout)
+        arg_types = (_REF_RW, layout, layout, layout)
+    else:
+        arg_types = (_REF_RW, layout, layout)
+
+    def _vatomic(ctx, m_ref, idx_fa, val_fa, mask_fa=None):
+        del ctx
+        flat_idx = idx_fa.registers.ravel()
+        flat_val = val_fa.registers.ravel()
+        if mask_fa is None:
+            for k in range(len(flat_idx)):
+                _emit_atomic_add_elem(
+                    m_ref,
+                    _scalar_from_reg(flat_idx[k]),
+                    _scalar_from_reg(flat_val[k]),
+                    is_f32,
+                )
+        else:
+            flat_msk = mask_fa.registers.ravel()
+            for k in range(len(flat_idx)):
+                if_op = scf.IfOp(_scalar_from_reg(flat_msk[k]))
+                with ir.InsertionPoint(if_op.then_block):
+                    _emit_atomic_add_elem(
+                        m_ref,
+                        _scalar_from_reg(flat_idx[k]),
+                        _scalar_from_reg(flat_val[k]),
+                        is_f32,
+                    )
+                    scf.yield_([])
+
+    op = plgpu.inline_mgpu(arg_types=arg_types, return_type=())(_vatomic)
+    if has_mask:
+        op(ref, idx_c, val_c, mask_c)
+    else:
+        op(ref, idx_c, val_c)
+
+
+def mgpu_call(
+    kernel_fn: Callable[..., None],
+    *,
+    out_shape: jax.ShapeDtypeStruct | Sequence[jax.ShapeDtypeStruct],
+    grid: tuple[int, ...],
+    input_output_aliases: dict[int, int] | None = None,
+    scratch_types: Sequence[Any] | tuple[Any, ...] = (),
+) -> Callable[..., Any]:
+    """Launch a Mosaic GPU kernel matching ``pl.pallas_call`` semantics + zero-copy aliases."""
+    is_single_out = not isinstance(out_shape, (tuple, list))
+    out_specs = [out_shape] if is_single_out else list(out_shape)
+    grid_names = _GRID_AXIS_NAMES[: len(grid)]
+    scratch_tuple = tuple(scratch_types)
+    aliases = dict(input_output_aliases) if input_output_aliases else {}
+
+    def caller(*args: Array) -> Any:
+        if not aliases:
+            out_type_arg: Any = out_specs[0] if is_single_out else tuple(out_specs)
+            kwargs: dict[str, Any] = {}
+            if scratch_tuple:
+                kwargs["scratch_types"] = scratch_tuple
+            res = plgpu.kernel(
+                kernel_fn,
+                out_type=out_type_arg,
+                grid=grid,
+                grid_names=grid_names,
+                **kwargs,
+            )(*args)
+            if not is_single_out and len(out_specs) == 1 and not isinstance(res, tuple):
+                return (res,)
+            return res
+
+        alias_out_to_in = {v: k for k, v in aliases.items()}
+        alias_in_indices = sorted(aliases.keys())
+        ro_indices = [i for i in range(len(args)) if i not in aliases]
+        unaliased_out_indices = [j for j in range(len(out_specs)) if j not in alias_out_to_in]
+
+        state_init = [args[i] for i in alias_in_indices] + [
+            jnp.zeros(out_specs[j].shape, dtype=out_specs[j].dtype) for j in unaliased_out_indices
+        ]
+        n_alias = len(alias_in_indices)
+        alias_pos = {in_idx: pos for pos, in_idx in enumerate(alias_in_indices)}
+        unaliased_pos = {
+            out_idx: n_alias + pos for pos, out_idx in enumerate(unaliased_out_indices)
+        }
+        ro_args = [args[i] for i in ro_indices]
+
+        def state_body(state_refs):
+            def _wrapped(*k_refs):
+                ro_refs = k_refs[: len(ro_indices)]
+                scratch_refs = k_refs[len(ro_indices) :]
+                in_map = {idx: r for idx, r in zip(ro_indices, ro_refs)}
+                for in_idx, pos in alias_pos.items():
+                    in_map[in_idx] = state_refs[pos]
+                full_in_refs = [in_map[i] for i in range(len(args))]
+                full_out_refs = [
+                    state_refs[alias_pos[alias_out_to_in[j]]]
+                    if j in alias_out_to_in
+                    else state_refs[unaliased_pos[j]]
+                    for j in range(len(out_specs))
+                ]
+                kernel_fn(*full_in_refs, *full_out_refs, *scratch_refs)
+
+            kwargs: dict[str, Any] = {}
+            if scratch_tuple:
+                kwargs["scratch_types"] = scratch_tuple
+            plgpu.kernel(
+                _wrapped,
+                out_type=(),
+                grid=grid,
+                grid_names=grid_names,
+                **kwargs,
+            )(*ro_args)
+
+        out_state = pl.run_state(state_body)(state_init)
+        results = [
+            out_state[alias_pos[alias_out_to_in[j]]]
+            if j in alias_out_to_in
+            else out_state[unaliased_pos[j]]
+            for j in range(len(out_specs))
+        ]
+        return results[0] if is_single_out else tuple(results)
+
+    return caller
+
+
+def mgpu_smem_load_scalar(s_ref: Any, idx: Any) -> Array:
+    """Load a single scalar from 1D SMEM ref at ``idx``."""
+    out_dtype = s_ref.dtype
+    idx_arr = jnp.asarray(idx, dtype=jnp.int32)
+
+    @plgpu.inline_mgpu(
+        arg_types=(_REF_RO, plgpu.Layout.WG_SPLAT),
+        return_type=plgpu.ShapeDtypeStruct((), out_dtype, plgpu.Layout.WG_SPLAT),
+    )
+    def _sload(ctx, sr, idx_fa):
+        del ctx
+        i_val = arith.index_cast(ir.IndexType.get(), _extract_splat(idx_fa))
+        val = memref_d.load(sr, [i_val])
+        return mgpu.FragmentedArray.splat(val, shape=(), is_signed=_is_signed_dtype(out_dtype))
+
+    return _sload(s_ref, idx_arr)
+
+
+def mgpu_smem_store_pack(s_ref: Any, slot: Any, chunk_sz: int, vals: Sequence[Array]) -> None:
+    """Store ``vals[r]`` to ``s_ref[r * chunk_sz + slot]`` from a single thread."""
+    if not vals:
+        return
+    val_dtype = s_ref.dtype
+    slot_arr = jnp.asarray(slot, dtype=jnp.int32)
+    val_arrs = [jnp.asarray(v, dtype=val_dtype) for v in vals]
+    arg_types = (
+        _REF_WO,
+        plgpu.Layout.WG_SPLAT,
+        *((plgpu.Layout.WG_SPLAT,) * len(val_arrs)),
+    )
+
+    @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+    def _spack(ctx, sr, slot_fa, *val_fas):
+        del ctx
+        idx_ty = ir.IndexType.get()
+        is_t0 = mgpu.single_thread_predicate()
+        if_op = scf.IfOp(is_t0)
+        with ir.InsertionPoint(if_op.then_block):
+            slot_idx = arith.index_cast(idx_ty, _extract_splat(slot_fa))
+            for r, v_fa in enumerate(val_fas):
+                off = (
+                    slot_idx
+                    if r == 0
+                    else arith.addi(arith.constant(idx_ty, r * chunk_sz), slot_idx)
+                )
+                memref_d.store(_extract_splat(v_fa), sr, [off])
+            scf.yield_([])
+
+    _spack(s_ref, slot_arr, *val_arrs)
+
+
+def _dedup_refs(specs: Sequence[tuple[Any, ...]], ref_pos: int) -> tuple[list[Any], list[int]]:
+    unique_refs: list[Any] = []
+    ref_to_idx: dict[int, int] = {}
+    mapped: list[int] = []
+    for sp in specs:
+        r = sp[ref_pos]
+        rid = id(r)
+        if rid not in ref_to_idx:
+            ref_to_idx[rid] = len(unique_refs)
+            unique_refs.append(r)
+        mapped.append(ref_to_idx[rid])
+    return unique_refs, mapped
+
+
+def mgpu_prefetch_chunk_to_smem(
+    fid_ref: Any,
+    s_idx: Any,
+    s_attr: Any,
+    *,
+    base_step: Array,
+    start: Array,
+    end_or_last: Array,
+    chunk_sz: int,
+    reverse: bool,
+    field_specs: Sequence[tuple[bool, Any, int, int, float]],
+    s_grad: Any = None,
+    n_grad_rows: int = 0,
+    grad_warps: int = 1,
+    b_offset: Array | None = None,
+    mod_n_gauss: int | None = None,
+) -> None:
+    """Cooperatively prefetch up to ``chunk_sz`` Gaussian records from GMEM into packed SMEM."""
+    if chunk_sz <= 0 or chunk_sz > 128:
+        raise ValueError(f"chunk_sz must be in [1, 128], got {chunk_sz}")
+    if grad_warps not in (1, 4):
+        raise ValueError(f"grad_warps must be 1 or 4, got {grad_warps}")
+    if grad_warps == 4 and chunk_sz > 32:
+        raise ValueError(f"grad_warps=4 requires chunk_sz <= 32, got {chunk_sz}")
+    unique_refs, ref_indices = _dedup_refs(field_specs, 1)
+    has_idx2 = mod_n_gauss is not None
+    has_grad = s_grad is not None and n_grad_rows > 0
+
+    scalar_args: list[Array] = [
+        jnp.asarray(base_step, dtype=jnp.int32),
+        jnp.asarray(start, dtype=jnp.int32),
+        jnp.asarray(end_or_last, dtype=jnp.int32),
+    ]
+    if has_idx2:
+        scalar_args.append(jnp.asarray(0 if b_offset is None else b_offset, dtype=jnp.int32))
+
+    ref_args: list[Any] = [fid_ref, s_idx, s_attr, *unique_refs]
+    ref_arg_types: list[Any] = [_REF_RO, _REF_WO, _REF_WO, *([_REF_RO] * len(unique_refs))]
+    if has_grad:
+        ref_args.append(s_grad)
+        ref_arg_types.append(_REF_WO)
+
+    arg_types = (
+        *ref_arg_types,
+        *((plgpu.Layout.WG_SPLAT,) * len(scalar_args)),
+    )
+
+    @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+    def _prefetch(ctx, *ir_args):
+        del ctx
+        n_refs = len(ref_args)
+        refs_ir = ir_args[:n_refs]
+        scalars_ir = ir_args[n_refs:]
+        fid_ir, sidx_ir, sattr_ir = refs_ir[0], refs_ir[1], refs_ir[2]
+        g_refs_ir = refs_ir[3 : 3 + len(unique_refs)]
+        sgrad_ir = refs_ir[-1] if has_grad else None
+
+        base_v = _extract_splat(scalars_ir[0])
+        start_v = _extract_splat(scalars_ir[1])
+        bound_v = _extract_splat(scalars_ir[2])
+        boff_v = _extract_splat(scalars_ir[3]) if has_idx2 else None
+
+        idx_ty = ir.IndexType.get()
+        i32 = ir.IntegerType.get_signless(32)
+        f32 = ir.F32Type.get()
+        tid = gpu_d.thread_id(gpu_d.Dimension.x)
+        tid_i32 = arith.index_cast(i32, tid)
+        c_chunk = arith.constant(idx_ty, chunk_sz)
+        c0_i32 = arith.constant(i32, 0)
+        cneg1_i32 = arith.constant(i32, -1)
+        c0_f32 = arith.constant(f32, 0.0)
+
+        if_active = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid, c_chunk))
+        with ir.InsertionPoint(if_active.then_block):
+            if reverse:
+                step = arith.subi(base_v, tid_i32)
+                g_pos = arith.addi(start_v, step)
+                valid = arith.andi(
+                    arith.cmpi(arith.CmpIPredicate.sge, step, c0_i32),
+                    arith.cmpi(arith.CmpIPredicate.sle, g_pos, bound_v),
+                )
+            else:
+                g_pos = arith.addi(base_v, tid_i32)
+                valid = arith.cmpi(arith.CmpIPredicate.slt, g_pos, bound_v)
+
+            if_valid = scf.IfOp(valid, [i32], has_else=True)
+            with ir.InsertionPoint(if_valid.then_block):
+                loaded_gid = memref_d.load(fid_ir, [arith.index_cast(idx_ty, g_pos)])
+                scf.yield_([loaded_gid])
+            with ir.InsertionPoint(if_valid.else_block):
+                scf.yield_([cneg1_i32])
+            gid = if_valid.results[0]
+            memref_d.store(gid, sidx_ir, [tid])
+
+            gid_ok = arith.cmpi(arith.CmpIPredicate.sge, gid, c0_i32)
+            idx_tys = [i32] if has_idx2 else []
+            res_tys = [*idx_tys, *([f32] * len(field_specs))]
+            if_ok = scf.IfOp(gid_ok, res_tys, has_else=True)
+            with ir.InsertionPoint(if_ok.then_block):
+                yield_vals: list[ir.Value] = []
+                gid_idx = arith.index_cast(idx_ty, gid)
+                idx2_idx = None
+                if has_idx2:
+                    assert mod_n_gauss is not None and boff_v is not None
+                    mod_c = arith.constant(i32, mod_n_gauss)
+                    idx2_v = arith.addi(boff_v, arith.remsi(gid, mod_c))
+                    idx2_idx = arith.index_cast(idx_ty, idx2_v)
+                    yield_vals.append(idx2_v)
+                for row, (use_idx2, _, stride, offset, _) in enumerate(field_specs):
+                    base_idx = idx2_idx if use_idx2 else gid_idx
+                    assert base_idx is not None
+                    g_off = (
+                        base_idx
+                        if stride == 1
+                        else arith.muli(base_idx, arith.constant(idx_ty, stride))
+                    )
+                    if offset != 0:
+                        g_off = arith.addi(g_off, arith.constant(idx_ty, offset))
+                    yield_vals.append(memref_d.load(g_refs_ir[ref_indices[row]], [g_off]))
+                scf.yield_(yield_vals)
+            with ir.InsertionPoint(if_ok.else_block):
+                else_vals: list[ir.Value] = [c0_i32] if has_idx2 else []
+                for _, _, _, _, default_val in field_specs:
+                    else_vals.append(
+                        c0_f32 if default_val == 0.0 else arith.constant(f32, float(default_val))
+                    )
+                scf.yield_(else_vals)
+
+            res_idx = 0
+            if has_idx2:
+                memref_d.store(if_ok.results[0], sidx_ir, [arith.addi(c_chunk, tid)])
+                res_idx = 1
+            for row in range(len(field_specs)):
+                s_off = tid if row == 0 else arith.addi(arith.constant(idx_ty, row * chunk_sz), tid)
+                memref_d.store(if_ok.results[res_idx + row], sattr_ir, [s_off])
+
+            if has_grad and grad_warps == 1:
+                assert sgrad_ir is not None
+                for row in range(n_grad_rows):
+                    s_off = (
+                        tid if row == 0 else arith.addi(arith.constant(idx_ty, row * chunk_sz), tid)
+                    )
+                    memref_d.store(c0_f32, sgrad_ir, [s_off])
+            scf.yield_([])
+        if has_grad and grad_warps == 4:
+            assert sgrad_ir is not None
+            lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
+            warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
+            lane_idx = arith.index_cast(idx_ty, lane_i32)
+            base_w = arith.addi(arith.muli(arith.index_cast(idx_ty, warp_i32), c_chunk), lane_idx)
+            cond_z = (
+                arith.constant(ir.IntegerType.get_signless(1), 1)
+                if chunk_sz == 32
+                else arith.cmpi(arith.CmpIPredicate.ult, lane_idx, c_chunk)
+            )
+            if_z = scf.IfOp(cond_z)
+            with ir.InsertionPoint(if_z.then_block):
+                row_stride = 4 * chunk_sz
+                for row in range(n_grad_rows):
+                    s_off = (
+                        base_w
+                        if row == 0
+                        else arith.addi(arith.constant(idx_ty, row * row_stride), base_w)
+                    )
+                    memref_d.store(c0_f32, sgrad_ir, [s_off])
+                scf.yield_([])
+        gpu_d.barrier()
+
+    _prefetch(*ref_args, *scalar_args)
+
+
+def mgpu_flush_smem_atomics(
+    s_idx: Any,
+    s_grad: Any,
+    *,
+    chunk_sz: int,
+    flush_specs: Sequence[tuple[int, bool, Any, int, int]],
+    grad_warps: int = 1,
+) -> None:
+    """Flush accumulated per-Gaussian SMEM gradients to GMEM with global relaxed atomics."""
+    if chunk_sz <= 0 or chunk_sz > 128:
+        raise ValueError(f"chunk_sz must be in [1, 128], got {chunk_sz}")
+    if grad_warps not in (1, 4):
+        raise ValueError(f"grad_warps must be 1 or 4, got {grad_warps}")
+    if grad_warps == 4 and chunk_sz > 32:
+        raise ValueError(f"grad_warps=4 requires chunk_sz <= 32, got {chunk_sz}")
+    if not flush_specs:
+        return
+    unique_refs, ref_indices = _dedup_refs(flush_specs, 2)
+    need_idx2 = any(sp[1] for sp in flush_specs)
+    ref_args: list[Any] = [s_idx, s_grad, *unique_refs]
+
+    @plgpu.inline_mgpu(
+        arg_types=(_REF_RO, _REF_RO, *([_REF_RW] * len(unique_refs))),
+        return_type=(),
+    )
+    def _flush(ctx, *ir_args):
+        del ctx
+        sidx_ir, sgrad_ir = ir_args[0], ir_args[1]
+        g_refs_ir = ir_args[2:]
+
+        gpu_d.barrier()
+        idx_ty = ir.IndexType.get()
+        i32 = ir.IntegerType.get_signless(32)
+        f32 = ir.F32Type.get()
+        tid = gpu_d.thread_id(gpu_d.Dimension.x)
+        c_chunk = arith.constant(idx_ty, chunk_sz)
+        c0_i32 = arith.constant(i32, 0)
+        c0_f32 = arith.constant(f32, 0.0)
+
+        def _flush_item(
+            idx_f: int,
+            sp: tuple[int, bool, Any, int, int],
+            gid: ir.Value,
+            idx2: Any,
+            lane_idx: ir.Value,
+        ):
+            row, use_idx2, _, stride, offset = sp
+            if grad_warps == 1:
+                s_off = (
+                    lane_idx
+                    if row == 0
+                    else arith.addi(arith.constant(idx_ty, row * chunk_sz), lane_idx)
+                )
+                v = memref_d.load(sgrad_ir, [s_off])
+            else:
+                row_base = row * 4 * chunk_sz
+                v = memref_d.load(
+                    sgrad_ir,
+                    [
+                        lane_idx
+                        if row_base == 0
+                        else arith.addi(arith.constant(idx_ty, row_base), lane_idx)
+                    ],
+                )
+                for w in range(1, 4):
+                    s_off = arith.addi(arith.constant(idx_ty, row_base + w * chunk_sz), lane_idx)
+                    v = arith.addf(v, memref_d.load(sgrad_ir, [s_off]))
+            if_nz = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, v, c0_f32))
+            with ir.InsertionPoint(if_nz.then_block):
+                base_i32 = idx2 if use_idx2 else gid
+                assert base_i32 is not None
+                g_off = (
+                    base_i32 if stride == 1 else arith.muli(base_i32, arith.constant(i32, stride))
+                )
+                if offset != 0:
+                    g_off = arith.addi(g_off, arith.constant(i32, offset))
+                _emit_atomic_add_elem(g_refs_ir[ref_indices[idx_f]], g_off, v, is_f32=True)
+                scf.yield_([])
+
+        if grad_warps == 1:
+            if_active = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid, c_chunk))
+            with ir.InsertionPoint(if_active.then_block):
+                gid = memref_d.load(sidx_ir, [tid])
+                if_ok = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, gid, c0_i32))
+                with ir.InsertionPoint(if_ok.then_block):
+                    idx2 = memref_d.load(sidx_ir, [arith.addi(c_chunk, tid)]) if need_idx2 else None
+                    for idx_f, sp in enumerate(flush_specs):
+                        _flush_item(idx_f, sp, gid, idx2, tid)
+                    scf.yield_([])
+                scf.yield_([])
+        else:
+            tid_i32 = arith.index_cast(i32, tid)
+            lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
+            warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
+            lane_idx = arith.index_cast(idx_ty, lane_i32)
+            if_active = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, lane_idx, c_chunk))
+            with ir.InsertionPoint(if_active.then_block):
+                gid = memref_d.load(sidx_ir, [lane_idx])
+                if_ok = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, gid, c0_i32))
+                with ir.InsertionPoint(if_ok.then_block):
+                    idx2 = (
+                        memref_d.load(sidx_ir, [arith.addi(c_chunk, lane_idx)])
+                        if need_idx2
+                        else None
+                    )
+                    for w_id in range(4):
+                        specs_w = [
+                            (idx_f, flush_specs[idx_f])
+                            for idx_f in range(w_id, len(flush_specs), 4)
+                        ]
+                        if specs_w:
+                            if_w = scf.IfOp(
+                                arith.cmpi(
+                                    arith.CmpIPredicate.eq, warp_i32, arith.constant(i32, w_id)
+                                )
+                            )
+                            with ir.InsertionPoint(if_w.then_block):
+                                for idx_f, sp in specs_w:
+                                    _flush_item(idx_f, sp, gid, idx2, lane_idx)
+                                scf.yield_([])
+                    scf.yield_([])
+                scf.yield_([])
+        gpu_d.barrier()
+
+    _flush(*ref_args)
+
+
+def mgpu_any_cta(cond: Array) -> Array:
+    """Reduce a 1D ``WG_STRIDED`` boolean vector across the warpgroup via ``bar.red.or.pred``."""
+    cond_b = jnp.asarray(cond, dtype=jnp.bool_)
+    if cond_b.shape == ():
+        return cond_b
+    layout = plgpu.Layout.WG_STRIDED(cond_b.shape, vec_size=1)
+    cond_c = plgpu.layout_cast(cond_b, layout)
+
+    @plgpu.inline_mgpu(
+        arg_types=(layout,),
+        return_type=plgpu.ShapeDtypeStruct((), jnp.bool_, plgpu.Layout.WG_SPLAT),
+    )
+    def _any(ctx, cond_fa):
+        del ctx
+        flat = cond_fa.registers.ravel()
+        c = _scalar_from_reg(flat[0])
+        for k in range(1, len(flat)):
+            c = arith.ori(c, _scalar_from_reg(flat[k]))
+        res_b = _ptx_bar_red_or(c)
+        return mgpu.FragmentedArray.splat(res_b, shape=(), is_signed=False)
+
+    return _any(cond_c)
+
+
+def mgpu_warp_reduce_store_pack(
+    s_grad: Any,
+    slot: Any,
+    chunk_sz: int,
+    vals: Sequence[Array],
+    active_mask: Array | None = None,
+) -> None:
+    """Warp-shuffle sum 1D ``WG_STRIDED`` vectors and store per-warp results into SMEM."""
+    if not vals:
+        return
+    if chunk_sz <= 0 or chunk_sz > 32:
+        raise ValueError(
+            f"mgpu_warp_reduce_store_pack requires chunk_sz in [1, 32], got {chunk_sz}"
+        )
+    shape = vals[0].shape
+    layout = plgpu.Layout.WG_STRIDED(shape, vec_size=1)
+    slot_arr = jnp.asarray(slot, dtype=jnp.int32)
+    val_arrs = [plgpu.layout_cast(jnp.asarray(v, dtype=jnp.float32), layout) for v in vals]
+    has_mask = active_mask is not None
+    if has_mask:
+        mask_arr = plgpu.layout_cast(
+            jnp.broadcast_to(jnp.asarray(active_mask, jnp.bool_), shape), layout
+        )
+        arg_types = (
+            _REF_WO,
+            plgpu.Layout.WG_SPLAT,
+            layout,
+            *((layout,) * len(val_arrs)),
+        )
+    else:
+        arg_types = (
+            _REF_WO,
+            plgpu.Layout.WG_SPLAT,
+            *((layout,) * len(val_arrs)),
+        )
+
+    @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+    def _wpack(ctx, sg_ir, slot_fa, *rest_fas):
+        del ctx
+        if has_mask:
+            mask_fa = rest_fas[0]
+            val_fas = rest_fas[1:]
+        else:
+            mask_fa = None
+            val_fas = rest_fas
+
+        idx_ty = ir.IndexType.get()
+        i1 = ir.IntegerType.get_signless(1)
+        i32 = ir.IntegerType.get_signless(32)
+        tid = gpu_d.thread_id(gpu_d.Dimension.x)
+        tid_i32 = arith.index_cast(i32, tid)
+        lane = arith.andi(tid_i32, arith.constant(i32, 31))
+        warp = arith.shrui(tid_i32, arith.constant(i32, 5))
+        is_l0 = arith.cmpi(arith.CmpIPredicate.eq, lane, arith.constant(i32, 0))
+        base_slot = arith.addi(
+            arith.muli(arith.index_cast(idx_ty, warp), arith.constant(idx_ty, chunk_sz)),
+            arith.index_cast(idx_ty, _extract_splat(slot_fa)),
+        )
+
+        def _emit_body():
+            row_stride = 4 * chunk_sz
+            for r, v_fa in enumerate(val_fas):
+                flat_v = v_fa.registers.ravel()
+                acc = _scalar_from_reg(flat_v[0])
+                for k in range(1, len(flat_v)):
+                    acc = arith.addf(acc, _scalar_from_reg(flat_v[k]))
+                for delta in (16, 8, 4, 2, 1):
+                    acc = arith.addf(acc, mgpu.utils.shfl_bfly(acc, delta))
+                if_l0 = scf.IfOp(is_l0)
+                with ir.InsertionPoint(if_l0.then_block):
+                    off = (
+                        base_slot
+                        if r == 0
+                        else arith.addi(arith.constant(idx_ty, r * row_stride), base_slot)
+                    )
+                    memref_d.store(acc, sg_ir, [off])
+                    scf.yield_([])
+
+        if mask_fa is not None:
+            flat_m = mask_fa.registers.ravel()
+            m_or = _scalar_from_reg(flat_m[0])
+            for k in range(1, len(flat_m)):
+                m_or = arith.ori(m_or, _scalar_from_reg(flat_m[k]))
+            warp_any = mgpu.utils.inline_ptx(
+                "vote.sync.any.pred $0, $1, 0xffffffff;",
+                m_or,
+                result_types=i1,
+                has_side_effects=True,
+                convergent=True,
+            )
+            if_wa = scf.IfOp(warp_any)
+            with ir.InsertionPoint(if_wa.then_block):
+                _emit_body()
+                scf.yield_([])
+        else:
+            _emit_body()
+
+    if has_mask:
+        _wpack(s_grad, slot_arr, mask_arr, *val_arrs)
+    else:
+        _wpack(s_grad, slot_arr, *val_arrs)
+
+
+def _mgpu_unary_math(x: Array, op_fn: Callable[[ir.Value], ir.Value]) -> Array:
+    x_f32 = x if x.dtype == jnp.float32 else x.astype(jnp.float32)
+    shape = x_f32.shape
+    if shape == ():
+
+        @plgpu.inline_mgpu(
+            arg_types=(plgpu.Layout.WG_SPLAT,),
+            return_type=plgpu.ShapeDtypeStruct((), jnp.float32, plgpu.Layout.WG_SPLAT),
+        )
+        def _su(ctx, fa):
+            del ctx
+            return mgpu.FragmentedArray.splat(op_fn(_extract_splat(fa)), shape=(), is_signed=None)
+
+        return _su(x_f32)
+
+    layout = plgpu.Layout.WG_STRIDED(shape, vec_size=1)
+    xc = plgpu.layout_cast(x_f32, layout)
+
+    @plgpu.inline_mgpu(
+        arg_types=(layout,),
+        return_type=plgpu.ShapeDtypeStruct(shape, jnp.float32, layout),
+    )
+    def _vu(ctx, fa):
+        del ctx
+        flat = fa.registers.ravel()
+        out = np.empty(fa.registers.shape, dtype=object)
+        out_flat = out.ravel()
+        for k in range(len(flat)):
+            out_flat[k] = _reg_from_scalar(op_fn(_scalar_from_reg(flat[k])))
+        return mgpu.FragmentedArray(
+            _registers=out,
+            _layout=mgpu.WGStridedFragLayout(shape, vec_size=1),
+            _is_signed=None,
+        )
+
+    return _vu(xc)
+
+
+def mgpu_floor(x: Array) -> Array:
+    """Elementwise ``floor`` for ``float32`` scalars or 1D ``WG_STRIDED`` arrays."""
+    return _mgpu_unary_math(x, math_d.floor)
+
+
+def mgpu_ceil(x: Array) -> Array:
+    """Elementwise ``ceil`` for ``float32`` scalars or 1D ``WG_STRIDED`` arrays."""
+    return _mgpu_unary_math(x, math_d.ceil)
+
+
+def _ptx_ex2_approx(val: ir.Value) -> ir.Value:
+    """Emit fast hardware approximate base-2 exponential ``ex2.approx.ftz.f32``."""
+    return mgpu.utils.inline_ptx("ex2.approx.ftz.f32 $0, $1;", val, result_types=ir.F32Type.get())
+
+
+def _ptx_rcp_approx(val: ir.Value) -> ir.Value:
+    """Emit fast hardware approximate reciprocal ``rcp.approx.ftz.f32``."""
+    return mgpu.utils.inline_ptx("rcp.approx.ftz.f32 $0, $1;", val, result_types=ir.F32Type.get())
+
+
+def _ptx_rsqrt_approx(val: ir.Value) -> ir.Value:
+    """Emit fast hardware approximate reciprocal square root ``rsqrt.approx.ftz.f32``."""
+    return mgpu.utils.inline_ptx("rsqrt.approx.ftz.f32 $0, $1;", val, result_types=ir.F32Type.get())
+
+
+def _ptx_abs(val: ir.Value) -> ir.Value:
+    """Emit hardware ``abs.f32``."""
+    return mgpu.utils.inline_ptx("abs.f32 $0, $1;", val, result_types=ir.F32Type.get())
+
+
+def _ptx_shfl_bfly_i32(val: ir.Value, delta: int) -> ir.Value:
+    """Emit full-warp butterfly shuffle on a 32-bit integer."""
+    return mgpu.utils.inline_ptx(
+        f"shfl.sync.bfly.b32 $0, $1, {delta}, 31, 0xffffffff;",
+        val,
+        result_types=ir.IntegerType.get_signless(32),
+        has_side_effects=True,
+        convergent=True,
+    )
+
+
+def _ptx_vote_any(pred: ir.Value) -> ir.Value:
+    """Emit full-warp ``vote.sync.any.pred`` reduction returning ``i1``."""
+    return mgpu.utils.inline_ptx(
+        "vote.sync.any.pred $0, $1, 0xffffffff;",
+        pred,
+        result_types=ir.IntegerType.get_signless(1),
+        has_side_effects=True,
+        convergent=True,
+    )
+
+
+def _ptx_bar_red_or(pred: ir.Value) -> ir.Value:
+    """Emit CTA-wide 128-thread barrier + OR predicate reduction via ``bar.red.or.pred``."""
+    return mgpu.utils.inline_ptx(
+        f"bar.red.or.pred $0, $1, {mgpu.utils.WARPGROUP_SIZE}, $2;",
+        mgpu.utils.warpgroup_barrier_idx(sync=False),
+        pred,
+        result_types=ir.IntegerType.get_signless(1),
+        has_side_effects=True,
+        convergent=True,
+    )
+
+
+def _ptx_cp_async_16(
+    s_ir: ir.Value, s_off_idx: ir.Value, g_ir: ir.Value, g_off_i64: ir.Value
+) -> None:
+    """Emit non-blocking 16-byte async copy from global memory to shared memory (``cp.async.ca``)."""
+    i32 = ir.IntegerType.get_signless(32)
+    i64 = ir.IntegerType.get_signless(64)
+    f32 = ir.F32Type.get()
+    s_base = mgpu.utils.memref_ptr(s_ir)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    s_ptr = llvm.getelementptr(
+        s_base.type,
+        s_base,
+        [arith.index_cast(i64, s_off_idx)],
+        [-2147483648],
+        f32,
+        llvm.GEPNoWrapFlags.none,
+    )
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], f32, llvm.GEPNoWrapFlags.none
+    )
+    s_addr32 = llvm.ptrtoint(i32, s_ptr)
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [s_addr32, g_ptr],
+        "cp.async.ca.shared.global [$0], [$1], 16;",
+        "r,l",
+        has_side_effects=True,
+    )
+
+
+def _ptx_cp_async_commit() -> None:
+    """Commit all previously issued ``cp.async`` operations into a group."""
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [],
+        "cp.async.commit_group;",
+        "",
+        has_side_effects=True,
+    )
+
+
+def _ptx_cp_async_wait_all() -> None:
+    """Wait until all committed ``cp.async`` groups complete."""
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [],
+        "cp.async.wait_group 0;",
+        "",
+        has_side_effects=True,
+    )
+
+
+def _mlir_reduce_bg_and_last(
+    *,
+    pix_lasts: Sequence[ir.Value],
+    pix_tfs: Sequence[ir.Value],
+    pix_vrs: Sequence[Sequence[ir.Value]],
+    bg_ir: ir.Value,
+    g_bg_ir: ir.Value | None,
+    s_wbg_ir: ir.Value | None,
+    s_wmax_ir: ir.Value,
+    img_id: ir.Value,
+    tid: ir.Value,
+    tid_i32: ir.Value,
+    warp_idx: ir.Value,
+    is_l0: ir.Value,
+    cdim: int,
+    has_bg: bool,
+    n_isects: int,
+) -> tuple[list[ir.Value], ir.Value | None, ir.Value | None]:
+    """Compute per-pixel bg_dot, CTA-reduce g_bg atomics, and return (bg_dots, warp_max, block_max)."""
+    idx_ty = ir.IndexType.get()
+    i32 = ir.IntegerType.get_signless(32)
+    f32 = ir.F32Type.get()
+    c0_f32 = arith.constant(f32, 0.0)
+    bg_dots = [c0_f32, c0_f32]
+    bg_base_i32: ir.Value | None = None
+    if has_bg:
+        assert g_bg_ir is not None and s_wbg_ir is not None
+        bg_base_i32 = img_id if cdim == 1 else arith.muli(img_id, arith.constant(i32, cdim))
+        bg_base_idx = arith.index_cast(idx_ty, bg_base_i32)
+        for c in range(cdim):
+            bg_c = memref_d.load(
+                bg_ir,
+                [bg_base_idx if c == 0 else arith.addi(bg_base_idx, arith.constant(idx_ty, c))],
+            )
+            bg_dots[0] = arith.addf(bg_dots[0], arith.mulf(bg_c, pix_vrs[0][c]))
+            bg_dots[1] = arith.addf(bg_dots[1], arith.mulf(bg_c, pix_vrs[1][c]))
+            wbg = arith.addf(
+                arith.mulf(pix_tfs[0], pix_vrs[0][c]),
+                arith.mulf(pix_tfs[1], pix_vrs[1][c]),
+            )
+            for delta in (16, 8, 4, 2, 1):
+                wbg = arith.addf(wbg, mgpu.utils.shfl_bfly(wbg, delta))
+            if_l0_bg = scf.IfOp(is_l0)
+            with ir.InsertionPoint(if_l0_bg.then_block):
+                w_off = warp_idx if c == 0 else arith.addi(arith.constant(idx_ty, c * 4), warp_idx)
+                memref_d.store(wbg, s_wbg_ir, [w_off])
+                scf.yield_([])
+
+    warp_max: ir.Value | None = None
+    if n_isects > 0:
+        my_max = arith.select(
+            arith.cmpi(arith.CmpIPredicate.sgt, pix_lasts[0], pix_lasts[1]),
+            pix_lasts[0],
+            pix_lasts[1],
+        )
+        for delta in (16, 8, 4, 2, 1):
+            other_m = _ptx_shfl_bfly_i32(my_max, delta)
+            my_max = arith.select(
+                arith.cmpi(arith.CmpIPredicate.sgt, my_max, other_m), my_max, other_m
+            )
+        if_l0_mx = scf.IfOp(is_l0)
+        with ir.InsertionPoint(if_l0_mx.then_block):
+            memref_d.store(my_max, s_wmax_ir, [warp_idx])
+            scf.yield_([])
+        warp_max = my_max
+
+    if has_bg or n_isects > 0:
+        gpu_d.barrier()
+
+    if has_bg:
+        assert g_bg_ir is not None and s_wbg_ir is not None and bg_base_i32 is not None
+        if_bg_ch = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tid_i32, arith.constant(i32, cdim)))
+        with ir.InsertionPoint(if_bg_ch.then_block):
+            ch_base = arith.muli(tid, arith.constant(idx_ty, 4))
+            bg_sum = memref_d.load(s_wbg_ir, [ch_base])
+            for w in range(1, 4):
+                bg_sum = arith.addf(
+                    bg_sum,
+                    memref_d.load(s_wbg_ir, [arith.addi(ch_base, arith.constant(idx_ty, w))]),
+                )
+            if_nz_bg = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, bg_sum, c0_f32))
+            with ir.InsertionPoint(if_nz_bg.then_block):
+                _emit_atomic_add_elem(g_bg_ir, arith.addi(bg_base_i32, tid_i32), bg_sum, True)
+                scf.yield_([])
+            scf.yield_([])
+
+    block_max_last: ir.Value | None = None
+    if n_isects > 0:
+        block_max_last = memref_d.load(s_wmax_ir, [arith.constant(idx_ty, 0)])
+        for w in range(1, 4):
+            wm = memref_d.load(s_wmax_ir, [arith.constant(idx_ty, w)])
+            block_max_last = arith.select(
+                arith.cmpi(arith.CmpIPredicate.sgt, block_max_last, wm), block_max_last, wm
+            )
+
+    return bg_dots, warp_max, block_max_last
+
+
+def _mlir_warp_reduce_and_store_chunk(
+    any_p: ir.Value,
+    grads: Sequence[ir.Value],
+    s_grad_ir: ir.Value,
+    s_whit_ir: ir.Value,
+    warp_idx: ir.Value,
+    k_idx: ir.Value,
+    is_l0: ir.Value,
+    chunk_sz: int,
+    c1_i32: ir.Value,
+) -> None:
+    """Warp-vote, reduce each gradient sequentially via shfl_bfly, and store lane-0 SMEM slot."""
+    idx_ty = ir.IndexType.get()
+    n_fields = len(grads)
+    warp_any = _ptx_vote_any(any_p)
+    if_wh = scf.IfOp(warp_any)
+    with ir.InsertionPoint(if_wh.then_block):
+        c_chunk = arith.constant(idx_ty, chunk_sz)
+        w_f_base = arith.muli(warp_idx, arith.constant(idx_ty, n_fields))
+        for f_i in range(n_fields):
+            acc_f = grads[f_i]
+            for delta in (16, 8, 4, 2, 1):
+                acc_f = arith.addf(acc_f, mgpu.utils.shfl_bfly(acc_f, delta))
+            if_st0 = scf.IfOp(is_l0)
+            with ir.InsertionPoint(if_st0.then_block):
+                row_idx = (
+                    w_f_base if f_i == 0 else arith.addi(w_f_base, arith.constant(idx_ty, f_i))
+                )
+                memref_d.store(acc_f, s_grad_ir, [arith.addi(arith.muli(row_idx, c_chunk), k_idx)])
+                scf.yield_([])
+        if_wh0 = scf.IfOp(is_l0)
+        with ir.InsertionPoint(if_wh0.then_block):
+            memref_d.store(c1_i32, s_whit_ir, [arith.addi(arith.muli(warp_idx, c_chunk), k_idx)])
+            scf.yield_([])
+        scf.yield_([])
+
+
+def _mlir_flush_chunk_grads(
+    s_idx_ir: ir.Value,
+    s_grad_ir: ir.Value,
+    s_whit_ir: ir.Value,
+    flush_targets: Sequence[tuple[bool, ir.Value, int, int]],
+    warp: ir.Value,
+    lane_idx: ir.Value,
+    chunk_sz: int,
+    need_idx2: bool = False,
+) -> None:
+    """Barrier, merge warp SMEM gradients for hit chunk entries, flush relaxed atomics, barrier."""
+    gpu_d.barrier()
+    idx_ty = ir.IndexType.get()
+    i32 = ir.IntegerType.get_signless(32)
+    f32 = ir.F32Type.get()
+    c0_i32 = arith.constant(i32, 0)
+    c0_f32 = arith.constant(f32, 0.0)
+    n_fields = len(flush_targets)
+
+    g_flush = memref_d.load(s_idx_ir, [lane_idx])
+    if_gfl = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, g_flush, c0_i32))
+    with ir.InsertionPoint(if_gfl.then_block):
+        g_idx2 = (
+            memref_d.load(s_idx_ir, [arith.addi(arith.constant(idx_ty, chunk_sz), lane_idx)])
+            if need_idx2
+            else g_flush
+        )
+        hs = [
+            memref_d.load(
+                s_whit_ir,
+                [
+                    lane_idx
+                    if w == 0
+                    else arith.addi(arith.constant(idx_ty, w * chunk_sz), lane_idx)
+                ],
+            )
+            for w in range(4)
+        ]
+        any_h = arith.ori(arith.ori(hs[0], hs[1]), arith.ori(hs[2], hs[3]))
+        if_any_h = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, any_h, c0_i32))
+        with ir.InsertionPoint(if_any_h.then_block):
+            h_bools = [arith.cmpi(arith.CmpIPredicate.ne, h_w, c0_i32) for h_w in hs]
+            for grp in range(4):
+                fields_grp = [f for f in range(grp, n_fields, 4)]
+                if not fields_grp:
+                    continue
+                if_grp = scf.IfOp(
+                    arith.cmpi(arith.CmpIPredicate.eq, warp, arith.constant(i32, grp))
+                )
+                with ir.InsertionPoint(if_grp.then_block):
+                    for f_idx in fields_grp:
+                        use_idx2, t_ref, stride, offset = flush_targets[f_idx]
+                        acc = c0_f32
+                        for w in range(4):
+                            s_off = arith.addi(
+                                arith.constant(idx_ty, (w * n_fields + f_idx) * chunk_sz),
+                                lane_idx,
+                            )
+                            if_hw = scf.IfOp(h_bools[w], [f32], has_else=True)
+                            with ir.InsertionPoint(if_hw.then_block):
+                                scf.yield_([arith.addf(acc, memref_d.load(s_grad_ir, [s_off]))])
+                            with ir.InsertionPoint(if_hw.else_block):
+                                scf.yield_([acc])
+                            acc = if_hw.results[0]
+                        if_nz = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f32))
+                        with ir.InsertionPoint(if_nz.then_block):
+                            g_base = g_idx2 if use_idx2 else g_flush
+                            base_i32 = (
+                                g_base
+                                if stride == 1
+                                else arith.muli(g_base, arith.constant(i32, stride))
+                            )
+                            out_i32 = (
+                                base_i32
+                                if offset == 0
+                                else arith.addi(base_i32, arith.constant(i32, offset))
+                            )
+                            _emit_atomic_add_elem(t_ref, out_i32, acc, True)
+                            scf.yield_([])
+                    scf.yield_([])
+            scf.yield_([])
+        scf.yield_([])
+    gpu_d.barrier()
+
+
+__all__ = [
+    "mgpu_any_cta",
+    "mgpu_arange",
+    "mgpu_atomic_add",
+    "mgpu_barrier",
+    "mgpu_call",
+    "mgpu_ceil",
+    "mgpu_floor",
+    "mgpu_flush_smem_atomics",
+    "mgpu_full",
+    "mgpu_load",
+    "mgpu_load_u8_as_f32",
+    "mgpu_prefetch_chunk_to_smem",
+    "mgpu_program_id",
+    "mgpu_smem_load_scalar",
+    "mgpu_smem_store_pack",
+    "mgpu_store",
+    "mgpu_warp_reduce_store_pack",
+    "mgpu_zero_buffers",
+    "mgpu_zeros",
+]

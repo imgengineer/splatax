@@ -1,4 +1,4 @@
-"""Pallas-Triton GPU fallback kernels for splatax (Priority 2 after CuTe DSL)."""
+"""Pallas Mosaic GPU fallback kernels for splatax (Priority 2 after CuTe DSL)."""
 
 from __future__ import annotations
 
@@ -9,11 +9,13 @@ _EXPORTS = {
     "fully_fused_projection_pallas": ".projection",
     "fully_fused_projection_2dgs_pallas": ".projection",
     "fully_fused_projection_ut_pinhole_pallas": ".projection",
+    "prep_scales_opacities_pallas": ".selective_adam",
     "rasterize_3dgs_pallas": ".rasterize",
     "rasterize_2dgs_pallas": ".rasterize_2dgs",
     "rasterize_eval3d_pallas": ".rasterize_eval3d",
     "selective_adam_pallas": ".selective_adam",
     "selective_adam_fused6_pallas": ".selective_adam",
+    "selective_adam_trainer_tail_pallas": ".selective_adam",
     "spherical_harmonics_pallas": ".sh",
 }
 

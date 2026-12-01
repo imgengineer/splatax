@@ -12,6 +12,8 @@ from jax import Array
 from .._ops import adam as _selective_adam_op
 from ..losses import fused_l1_ssim_loss, opacity_reg_loss, scale_reg_loss
 
+_CANON_6 = ("means", "scales", "quats", "opacities", "sh0", "shN")
+
 
 def build_compiled_train_step(
     *,
@@ -42,6 +44,13 @@ def build_compiled_train_step(
         if opt_hparams
         else (0.9, 0.999, 1e-15)
     )
+    can_fuse_tail = (
+        fused6_backend in ("cute", "pallas")
+        and c == 1
+        and cap > 0
+        and set(names_6) == set(_CANON_6)
+        and 0 <= sh_degree <= 4
+    )
 
     @functools.partial(jax.jit, donate_argnums=(0, 1, 2, 7, 8, 9))
     def _compiled_step(
@@ -61,6 +70,163 @@ def build_compiled_train_step(
         grad2d_carrier = jnp.zeros((c, cap, 2), dtype=jnp.float32) if is_2dgs else None
         active_mask = (jnp.arange(cap, dtype=jnp.int32) < n_active) if is_bucketed else None
 
+        shN_dim = int(params["shN"].size) // max(cap, 1) if "shN" in params else 0
+        sh0_dim = int(params["sh0"].size) // max(cap, 1) if "sh0" in params else 0
+        use_fused_tail = (
+            can_fuse_tail
+            and sh0_dim == 3
+            and shN_dim <= 72
+            and shN_dim % 3 == 0
+            and ((sh_degree + 1) ** 2 - 1) * 3 <= shN_dim
+        )
+
+        if use_fused_tail:
+            if fused6_backend == "cute":
+                from ..kernels.selective_adam import (
+                    prep_scales_opacities_cute as _prep_fn,
+                )
+                from ..kernels.selective_adam import (
+                    selective_adam_trainer_tail_cute as _tail_fn,
+                )
+            else:
+                from ..pallas.selective_adam import (
+                    prep_scales_opacities_pallas as _prep_fn,
+                )
+                from ..pallas.selective_adam import (
+                    selective_adam_trainer_tail_pallas as _tail_fn,
+                )
+
+            scales_act, opacities_act = _prep_fn(params["scales"], params["opacities"])
+            fuse_shN = shN_dim > 0
+            split_means_sh = sh_degree > 0
+            p_sub = {
+                "means": params["means"],
+                "quats": params["quats"],
+                "sh0": params["sh0"],
+                "shN": params["shN"],
+            }
+
+            def _loss_fn_fused(p_dict, sc_act, op_act, c_m2d, c_g2d, m_sh=None):
+                out = render_splats_fn(
+                    splats=p_dict,
+                    viewmats=viewmats,
+                    Ks=Ks,
+                    width=width,
+                    height=height,
+                    sh_degree=sh_degree,
+                    means2d_grad_carrier=c_m2d,
+                    gradient_2dgs_carrier=c_g2d,
+                    scales_activated=sc_act,
+                    opacities_activated=op_act,
+                    _skip_shN_grad=fuse_shN,
+                    _compute_cam_grad=False,
+                    _has_alpha_grad=False,
+                    _means_sh=m_sh,
+                )
+                renders = out[0]
+                info = out[-1]
+                loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
+                if opacity_reg > 0.0:
+                    if active_mask is not None:
+                        op_sum = jnp.sum(jnp.where(active_mask, op_act, 0.0))
+                        loss = loss + opacity_reg * (
+                            op_sum / jnp.maximum(n_active.astype(jnp.float32), 1.0)
+                        )
+                    else:
+                        loss = loss + opacity_reg * jnp.mean(op_act)
+                if scale_reg > 0.0:
+                    if active_mask is not None:
+                        sc_sum = jnp.sum(jnp.where(active_mask[:, None], sc_act, 0.0))
+                        loss = loss + scale_reg * (
+                            sc_sum / jnp.maximum(3.0 * n_active.astype(jnp.float32), 1.0)
+                        )
+                    else:
+                        loss = loss + scale_reg * jnp.mean(sc_act)
+                return loss, info["radii"]
+
+            if split_means_sh:
+                (
+                    (loss, radii),
+                    (sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad, g_means_sh),
+                ) = jax.value_and_grad(_loss_fn_fused, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
+                    p_sub, scales_act, opacities_act, carrier, grad2d_carrier, params["means"]
+                )
+                g_means_extra = g_means_sh.astype(params["means"].dtype)
+            else:
+                (loss, radii), (sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad) = (
+                    jax.value_and_grad(_loss_fn_fused, argnums=(0, 1, 2, 3, 4), has_aux=True)(
+                        p_sub, scales_act, opacities_act, carrier, grad2d_carrier
+                    )
+                )
+                g_means_extra = None
+
+            vm0 = viewmats.reshape(-1, 4, 4)[0]
+            o_cam_plus = jnp.einsum(
+                "ji,j->i", vm0[:3, :3], vm0[:3, 3], precision=jax.lax.Precision.HIGHEST
+            ).astype(jnp.float32)
+            raw_2d = (
+                (g2d_grad if (use_g2d_grad and g2d_grad is not None) else m2d_grad)
+                if update_default_stats
+                else jnp.zeros((1,), dtype=jnp.float32)
+            )
+            p_tup = tuple(params[k] for k in _CANON_6)
+            g_tup = (
+                sub_grads["means"].astype(params["means"].dtype),
+                g_scales_act.astype(params["scales"].dtype),
+                sub_grads["quats"].astype(params["quats"].dtype),
+                g_opacities_act.astype(params["opacities"].dtype),
+                sub_grads["sh0"].astype(params["sh0"].dtype),
+                sub_grads["shN"].astype(params["shN"].dtype),
+            )
+            m_tup = tuple(exp_avgs[k] for k in _CANON_6)
+            v_tup = tuple(exp_avg_sqs[k] for k in _CANON_6)
+            lr_vec = jnp.stack([lrs[k] for k in _CANON_6])
+            p_out, m_out, v_out, new_grad2d, new_count, new_radii_stat = _tail_fn(
+                p_tup,  # type: ignore[arg-type]
+                g_tup,
+                m_tup,  # type: ignore[arg-type]
+                v_tup,  # type: ignore[arg-type]
+                scales_act=scales_act,
+                opacities_act=opacities_act,
+                radii=radii,
+                o_cam_plus=o_cam_plus,
+                raw_2d=raw_2d,
+                grad2d=grad2d,
+                count=count,
+                radii_stat=radii_stat,
+                n_active=n_active,
+                lrs=lr_vec,
+                sh_degree=sh_degree,
+                b1=shared_b1,
+                b2=shared_b2,
+                eps=shared_eps,
+                scale_x=scale_x,
+                scale_y=scale_y,
+                inv_max_wh=inv_max_wh,
+                apply_exp_sigmoid=True,
+                fuse_shN=fuse_shN,
+                fuse_stats=update_default_stats,
+                need_radii_stat=need_radii_stat,
+                is_bucketed=is_bucketed,
+                g_means_extra=g_means_extra,
+            )
+            new_params = dict(params)
+            new_exp_avgs = dict(exp_avgs)
+            new_exp_avg_sqs = dict(exp_avg_sqs)
+            for idx_k, k_name in enumerate(_CANON_6):
+                new_params[k_name] = p_out[idx_k]
+                new_exp_avgs[k_name] = m_out[idx_k]
+                new_exp_avg_sqs[k_name] = v_out[idx_k]
+            return (
+                loss,
+                new_params,
+                new_exp_avgs,
+                new_exp_avg_sqs,
+                new_grad2d,
+                new_count,
+                new_radii_stat,
+            )
+
         def _loss_fn(p_dict, c_m2d, c_g2d):
             out = render_splats_fn(
                 splats=p_dict,
@@ -71,6 +237,8 @@ def build_compiled_train_step(
                 sh_degree=sh_degree,
                 means2d_grad_carrier=c_m2d,
                 gradient_2dgs_carrier=c_g2d,
+                _compute_cam_grad=False,
+                _has_alpha_grad=False,
             )
             renders = out[0]
             info = out[-1]

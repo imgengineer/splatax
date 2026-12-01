@@ -291,3 +291,109 @@ def test_primitives_accumulate_jit_and_bucketed_splats():
     cfg_m = RendererConfig_MixedBatch()
     cfg_p = RendererConfig_ParallelBatch()
     assert isinstance(cfg_m, RendererConfig) and isinstance(cfg_p, RendererConfig)
+
+
+@pytest.mark.gpu
+def test_cute_3dgs_edge_case_parity(monkeypatch):
+    import numpy as np
+
+    from splatax._ops import _rasterize_to_pixels as _rasterize_to_pixels_jax
+
+    monkeypatch.setenv("SPLATAX_BACKEND", "cute")
+
+    def _rel_l2(a, b):
+        a64 = np.asarray(a, dtype=np.float64).ravel()
+        b64 = np.asarray(b, dtype=np.float64).ravel()
+        denom = max(float(np.linalg.norm(b64)), 1e-8)
+        return float(np.linalg.norm(a64 - b64) / denom)
+
+    cases = [
+        # (C, W, H, tile_size, cdim, absgrad, has_bg, has_mask, empty)
+        (1, 64, 48, 16, 1, False, True, False, False),
+        (1, 64, 48, 16, 2, True, False, True, False),
+        (2, 70, 50, 16, 3, True, True, True, False),
+        (1, 64, 48, 16, 4, True, True, True, False),
+        (1, 64, 48, 16, 7, True, True, False, False),
+        (1, 64, 48, 8, 3, True, True, True, False),
+        (1, 64, 48, 4, 3, False, False, False, False),
+        (1, 64, 48, 32, 3, True, True, True, False),
+        (1, 64, 48, 16, 3, True, True, False, True),
+    ]
+
+    for idx, (C, width, height, ts, cdim, absgrad, has_bg, has_mask, empty) in enumerate(cases):
+        means, quats, scales, opacities, _, viewmats, Ks = _make_scene(
+            N=64, C=C, sh_degree=0, seed=idx
+        )
+        rad, means2d, depths, conics, _ = fully_fused_projection(
+            means, None, quats, scales, viewmats, Ks, width, height, opacities=opacities
+        )
+        col = jax.random.uniform(
+            jax.random.key(100 + idx), (C, 64, cdim), minval=0.05, maxval=0.95, dtype=jnp.float32
+        )
+        opa_b = jnp.broadcast_to(opacities[None], (C, 64))
+        tw = (width + ts - 1) // ts
+        th = (height + ts - 1) // ts
+        if empty:
+            offsets = jnp.zeros((C, th, tw), dtype=jnp.int32)
+            flatten_ids = jnp.zeros((0,), dtype=jnp.int32)
+        else:
+            _, isect_ids, flatten_ids = isect_tiles(means2d, rad, depths, ts, tw, th)
+            offsets = isect_offset_encode(isect_ids, C, tw, th)
+
+        bg = (
+            jax.random.uniform(jax.random.key(200 + idx), (C, cdim), dtype=jnp.float32)
+            if has_bg
+            else None
+        )
+        masks = (
+            jax.random.uniform(jax.random.key(300 + idx), (C, th, tw), dtype=jnp.float32) > 0.25
+            if has_mask
+            else None
+        )
+        carrier = jnp.zeros_like(means2d) if absgrad else None
+
+        def run_eval(fn):
+            def loss_fn(m2d, con, c, opa, bg_in, car):
+                r, a = fn(
+                    m2d,
+                    con,
+                    c,
+                    opa,
+                    width,
+                    height,
+                    ts,
+                    offsets,
+                    flatten_ids,
+                    backgrounds=bg_in,
+                    masks=masks,
+                    absgrad=absgrad,
+                    absgrad_carrier=car,
+                )
+                return jnp.sum(r) + 0.5 * jnp.sum(a)
+
+            argnums = (0, 1, 2, 3) + ((4,) if has_bg else ()) + ((5,) if absgrad else ())
+            r, a = fn(
+                means2d,
+                conics,
+                col,
+                opa_b,
+                width,
+                height,
+                ts,
+                offsets,
+                flatten_ids,
+                backgrounds=bg,
+                masks=masks,
+                absgrad=absgrad,
+                absgrad_carrier=carrier,
+            )
+            grads = jax.grad(loss_fn, argnums=argnums)(means2d, conics, col, opa_b, bg, carrier)
+            return r, a, grads
+
+        rc, ac, gc = jax.jit(lambda: run_eval(rasterize_to_pixels))()
+        rj, aj, gj = jax.jit(lambda: run_eval(_rasterize_to_pixels_jax))()
+        assert _rel_l2(rc, rj) < 5e-5, f"case {idx} rgb rel_l2={_rel_l2(rc, rj)}"
+        assert _rel_l2(ac, aj) < 5e-5, f"case {idx} alpha rel_l2={_rel_l2(ac, aj)}"
+        for g_idx, (g_cute, g_jax) in enumerate(zip(gc, gj)):
+            err = _rel_l2(g_cute, g_jax)
+            assert err < 5e-5, f"case {idx} grad[{g_idx}] rel_l2={err}"

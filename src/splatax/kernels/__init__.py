@@ -15,8 +15,10 @@ _EXPORTS = {
     "rasterize_3dgs_cute": ".rasterize",
     "rasterize_2dgs_cute": ".rasterize_2dgs",
     "rasterize_eval3d_cute": ".rasterize_eval3d",
+    "prep_scales_opacities_cute": ".selective_adam",
     "selective_adam_cute": ".selective_adam",
     "selective_adam_fused6_cute": ".selective_adam",
+    "selective_adam_trainer_tail_cute": ".selective_adam",
     "spherical_harmonics_cute": ".sh",
 }
 

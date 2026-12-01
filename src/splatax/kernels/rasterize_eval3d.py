@@ -1,4 +1,4 @@
-"""CuTe DSL Eval3D world-space ray-Gaussian rasterizer with SMEM precompute & warp-vote skip."""
+"""CuTe DSL Eval3D world-space ray-Gaussian rasterizer with AoS cp.async & SMEM warp-merge."""
 
 from __future__ import annotations
 
@@ -19,7 +19,547 @@ from .._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
-from ._common import _NEG_HALF_LOG2E, _warp_sum
+from . import half2
+from ._common import (
+    _NEG_HALF_LOG2E,
+    _cp_async_16,
+    _red_add_gpu,
+    _st_global_v4_f32,
+    _syncthreads_or,
+    _warp_sum,
+)
+
+
+def _should_use_aos_eval3d(
+    tile_size: int,
+    cdim: int,
+    bn_count: int,
+    in_count: int,
+    n_isects: int,
+    save_bwd_state: bool,
+) -> bool:
+    """Gate precomputed AoS packing for 16x16 Eval3D tiles with cdim <= 4."""
+    return (
+        tile_size == 16
+        and cdim <= 4
+        and bn_count > 0
+        and in_count > 0
+        and n_isects > 0
+        and (save_bwd_state or n_isects >= 2 * in_count)
+    )
+
+
+def _eval3d_fwd_stride(cdim: int, use_hit_distance: bool, return_normals: bool) -> int:
+    """16B-aligned float32 stride for precomputed Eval3D forward AoS tuples."""
+    n_col = cdim - 1 if use_hit_distance else cdim
+    raw = 13 + n_col + (3 if return_normals else 0) + (3 if use_hit_distance else 0)
+    return ((raw + 3) // 4) * 4
+
+
+@cute.jit
+def _zero_vec4(buf: cute.Tensor, total_elems: int, i, z: cute.Float32):
+    """Zero 4 float32s with st.global.v4.f32, falling back to scalar stores on tail."""
+    base = i * 4
+    if base + 3 < total_elems:
+        _st_global_v4_f32(buf.iterator + base, z, z, z, z)
+    elif base < total_elems:
+        for k in range(base, total_elems):
+            buf[k] = z
+
+
+@cute.jit
+def _flush_4w_field(
+    ptr_out,
+    s_wgrad: cute.Tensor,
+    w0,
+    w1,
+    w2,
+    w3,
+    f_idx: cutlass.Constexpr,
+    h0,
+    h1,
+    h2,
+    h3,
+):
+    """Combine 4 per-warp SMEM gradient slots for one field and emit red.gpu if nonzero."""
+    v = (
+        (s_wgrad[w0 + f_idx] if h0 != 0 else cute.Float32(0.0))
+        + (s_wgrad[w1 + f_idx] if h1 != 0 else cute.Float32(0.0))
+        + (s_wgrad[w2 + f_idx] if h2 != 0 else cute.Float32(0.0))
+        + (s_wgrad[w3 + f_idx] if h3 != 0 else cute.Float32(0.0))
+    )
+    if v != 0.0:
+        _red_add_gpu(ptr_out, v)
+
+
+@cute.kernel
+def _pack_aos_eval3d_kernel(
+    means: cute.Tensor,
+    quats: cute.Tensor,
+    scales: cute.Tensor,
+    colors: cute.Tensor,
+    opacities: cute.Tensor,
+    ray_o: cute.Tensor,
+    packed_fwd: cute.Tensor,
+    packed_bwd: cute.Tensor,
+    in_count: int,
+    n_cameras: int,
+    n_gauss_per_batch: int,
+    cdim: cutlass.Constexpr,
+    use_hit_distance: cutlass.Constexpr,
+    return_normals: cutlass.Constexpr,
+    pinhole_inline: cutlass.Constexpr,
+    save_bwd_state: cutlass.Constexpr,
+    fwd_stride: cutlass.Constexpr,
+):
+    """Precompute R(q), inv_s, R^T*inv_s, pinhole gro and pack 16B-aligned Eval3D AoS tuples."""
+    tid, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    i = bidx * 256 + tid
+    if i < in_count:
+        img_id = i // n_gauss_per_batch
+        g_local = i % n_gauss_per_batch
+        b_idx = img_id // n_cameras
+        cam_local = img_id % n_cameras
+        bg_idx = b_idx * n_gauss_per_batch + g_local
+
+        qw = quats[bg_idx * 4]
+        qx = quats[bg_idx * 4 + 1]
+        qy = quats[bg_idx * 4 + 2]
+        qz = quats[bg_idx * 4 + 3]
+        qn_inv = cute.rsqrt(
+            cute.arch.fmax(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12))
+        )
+        w = qw * qn_inv
+        x = qx * qn_inv
+        y = qy * qn_inv
+        z = qz * qn_inv
+        r00 = cute.Float32(1.0) - cute.Float32(2.0) * (y * y + z * z)
+        r01 = cute.Float32(2.0) * (x * y - w * z)
+        r02 = cute.Float32(2.0) * (x * z + w * y)
+        r10 = cute.Float32(2.0) * (x * y + w * z)
+        r11 = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + z * z)
+        r12 = cute.Float32(2.0) * (y * z - w * x)
+        r20 = cute.Float32(2.0) * (x * z - w * y)
+        r21 = cute.Float32(2.0) * (y * z + w * x)
+        r22 = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + y * y)
+
+        s0 = scales[bg_idx * 3]
+        s1 = scales[bg_idx * 3 + 1]
+        s2 = scales[bg_idx * 3 + 2]
+        is0 = cute.arch.rcp_approx(cute.arch.fmax(s0, cute.Float32(1e-8)))
+        is1 = cute.arch.rcp_approx(cute.arch.fmax(s1, cute.Float32(1e-8)))
+        is2 = cute.arch.rcp_approx(cute.arch.fmax(s2, cute.Float32(1e-8)))
+        rs00 = r00 * is0
+        rs01 = r10 * is0
+        rs02 = r20 * is0
+        rs10 = r01 * is1
+        rs11 = r11 * is1
+        rs12 = r21 * is1
+        rs20 = r02 * is2
+        rs21 = r12 * is2
+        rs22 = r22 * is2
+
+        m0 = means[bg_idx * 3]
+        m1 = means[bg_idx * 3 + 1]
+        m2 = means[bg_idx * 3 + 2]
+        if cutlass.const_expr(pinhole_inline):
+            cb = img_id * 16
+            dm0 = ray_o[cb] - m0
+            dm1 = ray_o[cb + 1] - m1
+            dm2 = ray_o[cb + 2] - m2
+            p9 = rs00 * dm0 + rs01 * dm1 + rs02 * dm2
+            p10 = rs10 * dm0 + rs11 * dm1 + rs12 * dm2
+            p11 = rs20 * dm0 + rs21 * dm1 + rs22 * dm2
+        else:
+            p9 = m0
+            p10 = m1
+            p11 = m2
+
+        base = i * fwd_stride
+        _st_global_v4_f32(packed_fwd.iterator + base, rs00, rs01, rs02, rs10)
+        _st_global_v4_f32(packed_fwd.iterator + base + 4, rs11, rs12, rs20, rs21)
+        _st_global_v4_f32(packed_fwd.iterator + base + 8, rs22, p9, p10, p11)
+
+        n_col_stored: cutlass.Constexpr = cdim - 1 if use_hit_distance else cdim
+        tail_vals = [opacities[i]]
+        for c in cutlass.range_constexpr(n_col_stored):
+            tail_vals.append(colors[i * cdim + c])
+        if cutlass.const_expr(return_normals):
+            tail_vals.append(r02)
+            tail_vals.append(r12)
+            tail_vals.append(r22)
+        if cutlass.const_expr(use_hit_distance):
+            tail_vals.append(s0)
+            tail_vals.append(s1)
+            tail_vals.append(s2)
+        for _ in cutlass.range_constexpr(len(tail_vals), fwd_stride - 12):
+            tail_vals.append(cute.Float32(0.0))
+        for v in cutlass.range_constexpr((fwd_stride - 12) // 4):
+            _st_global_v4_f32(
+                packed_fwd.iterator + base + 12 + v * 4,
+                tail_vals[v * 4],
+                tail_vals[v * 4 + 1],
+                tail_vals[v * 4 + 2],
+                tail_vals[v * 4 + 3],
+            )
+
+        if cutlass.const_expr(save_bwd_state):
+            if cam_local == 0:
+                bb = bg_idx * 16
+                _st_global_v4_f32(packed_bwd.iterator + bb, m0, m1, m2, qn_inv)
+                _st_global_v4_f32(packed_bwd.iterator + bb + 4, w, x, y, z)
+                _st_global_v4_f32(packed_bwd.iterator + bb + 8, s0, s1, s2, is0)
+                _st_global_v4_f32(
+                    packed_bwd.iterator + bb + 12,
+                    is1,
+                    is2,
+                    cute.Float32(0.0),
+                    cute.Float32(0.0),
+                )
+
+
+@cute.kernel
+def _forward_eval3d_multipix_kernel(
+    packed_fwd: cute.Tensor,
+    ray_o: cute.Tensor,
+    ray_d: cute.Tensor,
+    ray_valid: cute.Tensor,
+    offsets: cute.Tensor,
+    flatten_ids: cute.Tensor,
+    backgrounds: cute.Tensor,
+    masks: cute.Tensor,
+    pair_count: cute.Tensor,
+    out_rgb: cute.Tensor,
+    out_alpha: cute.Tensor,
+    out_normals: cute.Tensor,
+    out_final_t: cute.Tensor,
+    out_last_local: cute.Tensor,
+    out_counts: cute.Tensor,
+    n_images: int,
+    width: int,
+    height: int,
+    tiles_x: int,
+    tiles_y: int,
+    n_isects: int,
+    cdim: cutlass.Constexpr,
+    has_bg: cutlass.Constexpr,
+    has_mask: cutlass.Constexpr,
+    use_hit_distance: cutlass.Constexpr,
+    return_normals: cutlass.Constexpr,
+    pinhole_inline: cutlass.Constexpr,
+    has_pair_count: cutlass.Constexpr,
+    save_bwd_state: cutlass.Constexpr,
+    fwd_stride: cutlass.Constexpr,
+):
+    """4-warp 2-pixel/lane 16x16 Eval3D forward kernel with double-buffered cp.async AoS."""
+    tid, _, _ = cute.arch.thread_idx()
+    tile_global, _, _ = cute.arch.block_idx()
+    lane = tid % 32
+    warp = tid // 32
+
+    fwd_batch: cutlass.Constexpr = 32
+    n_vecs: cutlass.Constexpr = fwd_stride // 4
+    n_col_stored: cutlass.Constexpr = cdim - 1 if use_hit_distance else cdim
+    nor_off: cutlass.Constexpr = 13 + n_col_stored
+    sc_off: cutlass.Constexpr = nor_off + (3 if return_normals else 0)
+
+    num_tiles_per_img = tiles_x * tiles_y
+    img_id = tile_global // num_tiles_per_img
+    tile_local = tile_global % num_tiles_per_img
+    ty = tile_local // tiles_x
+    tx = tile_local % tiles_x
+
+    tile_enabled = True
+    if cutlass.const_expr(has_mask):
+        tile_enabled = masks[tile_global] != 0
+
+    start = cutlass.Int32(offsets[tile_global])
+    end = cutlass.Int32(n_isects)
+    if tile_global + 1 < n_images * num_tiles_per_img:
+        end = cutlass.Int32(offsets[tile_global + 1])
+    elif cutlass.const_expr(has_pair_count):
+        end = cute.min(
+            cute.max(cutlass.Int32(pair_count[0]), cutlass.Int32(0)),
+            cutlass.Int32(n_isects),
+        )
+    if not tile_enabled:
+        end = start
+
+    smem = SmemAllocator()
+    s_fgid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2 * fwd_batch), byte_alignment=16)
+    s_fwd = smem.allocate_tensor(
+        cutlass.Float32, cute.make_layout(2 * fwd_batch * fwd_stride), byte_alignment=16
+    )
+
+    px = tx * 16 + (warp & 1) * 8 + (lane & 7)
+    py0 = ty * 16 + (warp >> 1) * 8 + (lane >> 3) * 2
+
+    in_img_a = cute.make_rmem_tensor(2, cutlass.Int32)
+    done_a = cute.make_rmem_tensor(2, cutlass.Int32)
+    last_a = cute.make_rmem_tensor(2, cutlass.Int32)
+    cnt_a = cute.make_rmem_tensor(2, cutlass.Int32)
+    T_a = cute.make_rmem_tensor(2, cutlass.Float32)
+    rd0_a = cute.make_rmem_tensor(2, cutlass.Float32)
+    rd1_a = cute.make_rmem_tensor(2, cutlass.Float32)
+    rd2_a = cute.make_rmem_tensor(2, cutlass.Float32)
+    ro_sz: cutlass.Constexpr = 1 if pinhole_inline else 2
+    ro0_a = cute.make_rmem_tensor(ro_sz, cutlass.Float32)
+    ro1_a = cute.make_rmem_tensor(ro_sz, cutlass.Float32)
+    ro2_a = cute.make_rmem_tensor(ro_sz, cutlass.Float32)
+    acc = cute.make_rmem_tensor((2, cdim), cutlass.Float32)
+    rn_sz: cutlass.Constexpr = 2 if return_normals else 1
+    n_acc0_a = cute.make_rmem_tensor(rn_sz, cutlass.Float32)
+    n_acc1_a = cute.make_rmem_tensor(rn_sz, cutlass.Float32)
+    n_acc2_a = cute.make_rmem_tensor(rn_sz, cutlass.Float32)
+
+    cr0 = cute.Float32(0.0)
+    cr1 = cute.Float32(0.0)
+    cr2 = cute.Float32(0.0)
+    cr3 = cute.Float32(0.0)
+    cr4 = cute.Float32(0.0)
+    cr5 = cute.Float32(0.0)
+    cr6 = cute.Float32(0.0)
+    cr7 = cute.Float32(0.0)
+    cr8 = cute.Float32(0.0)
+    inv_fx = cute.Float32(0.0)
+    inv_fy = cute.Float32(0.0)
+    cx_c = cute.Float32(0.0)
+    cy_c = cute.Float32(0.0)
+    if cutlass.const_expr(pinhole_inline):
+        cb = img_id * 16
+        cr0 = ray_o[cb + 3]
+        cr1 = ray_o[cb + 4]
+        cr2 = ray_o[cb + 5]
+        cr3 = ray_o[cb + 6]
+        cr4 = ray_o[cb + 7]
+        cr5 = ray_o[cb + 8]
+        cr6 = ray_o[cb + 9]
+        cr7 = ray_o[cb + 10]
+        cr8 = ray_o[cb + 11]
+        inv_fx = ray_o[cb + 12]
+        inv_fy = ray_o[cb + 13]
+        cx_c = ray_o[cb + 14]
+        cy_c = ray_o[cb + 15]
+
+    for p in cutlass.range_constexpr(2):
+        py = py0 + p
+        in_img = px < width and py < height
+        in_img_a[p] = cutlass.Int32(1) if in_img else cutlass.Int32(0)
+        T_a[p] = cute.Float32(1.0)
+        last_a[p] = cutlass.Int32(-1)
+        cnt_a[p] = cutlass.Int32(0)
+        for c in cutlass.range_constexpr(cdim):
+            acc[p, c] = cute.Float32(0.0)
+        if cutlass.const_expr(return_normals):
+            n_acc0_a[p] = cute.Float32(0.0)
+            n_acc1_a[p] = cute.Float32(0.0)
+            n_acc2_a[p] = cute.Float32(0.0)
+        if in_img:
+            pix_idx = (img_id * height + py) * width + px
+            if cutlass.const_expr(pinhole_inline):
+                dc0 = (cute.Float32(px) + cute.Float32(0.5) - cx_c) * inv_fx
+                dc1 = (cute.Float32(py) + cute.Float32(0.5) - cy_c) * inv_fy
+                inv_d = cute.rsqrt(dc0 * dc0 + dc1 * dc1 + cute.Float32(1.0))
+                dc0 = dc0 * inv_d
+                dc1 = dc1 * inv_d
+                dc2 = inv_d
+                rd0_a[p] = cr0 * dc0 + cr1 * dc1 + cr2 * dc2
+                rd1_a[p] = cr3 * dc0 + cr4 * dc1 + cr5 * dc2
+                rd2_a[p] = cr6 * dc0 + cr7 * dc1 + cr8 * dc2
+                done_a[p] = cutlass.Int32(0)
+            else:
+                ro0_a[p] = ray_o[pix_idx * 3]
+                ro1_a[p] = ray_o[pix_idx * 3 + 1]
+                ro2_a[p] = ray_o[pix_idx * 3 + 2]
+                rd0_a[p] = ray_d[pix_idx * 3]
+                rd1_a[p] = ray_d[pix_idx * 3 + 1]
+                rd2_a[p] = ray_d[pix_idx * 3 + 2]
+                done_a[p] = cutlass.Int32(0) if (ray_valid[pix_idx] != 0) else cutlass.Int32(1)
+        else:
+            done_a[p] = cutlass.Int32(1)
+            rd0_a[p] = cute.Float32(0.0)
+            rd1_a[p] = cute.Float32(0.0)
+            rd2_a[p] = cute.Float32(1.0)
+            if cutlass.const_expr(not pinhole_inline):
+                ro0_a[p] = cute.Float32(0.0)
+                ro1_a[p] = cute.Float32(0.0)
+                ro2_a[p] = cute.Float32(0.0)
+
+    batch_start = start
+    if batch_start < end:
+        cur = cutlass.Int32(0)
+        batch_len = cute.min(cutlass.Int32(fwd_batch), end - batch_start)
+        if lane < batch_len:
+            fg0 = flatten_ids[batch_start + lane]
+            if warp == 0:
+                s_fgid[lane] = fg0
+            if fg0 >= 0:
+                sm0 = lane * fwd_stride
+                gf0 = fg0 * fwd_stride
+                for v in cutlass.range_constexpr(n_vecs):
+                    if v % 4 == warp:
+                        _cp_async_16(
+                            s_fwd.iterator + sm0 + v * 4,
+                            packed_fwd.iterator + gf0 + v * 4,
+                        )
+        cute.arch.cp_async_commit_group()
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.sync_threads()
+
+        block_active = True
+        while batch_start < end and block_active:
+            nxt = cutlass.Int32(1) - cur
+            next_start = batch_start + fwd_batch
+            has_next = next_start < end
+            next_len = (
+                cute.min(cutlass.Int32(fwd_batch), end - next_start)
+                if has_next
+                else cutlass.Int32(0)
+            )
+            if has_next:
+                nxt_off = nxt * fwd_batch
+                if lane < next_len:
+                    fg_n = flatten_ids[next_start + lane]
+                    if warp == 0:
+                        s_fgid[nxt_off + lane] = fg_n
+                    if fg_n >= 0:
+                        sm_n = (nxt_off + lane) * fwd_stride
+                        gf_n = fg_n * fwd_stride
+                        for v in cutlass.range_constexpr(n_vecs):
+                            if v % 4 == warp:
+                                _cp_async_16(
+                                    s_fwd.iterator + sm_n + v * 4,
+                                    packed_fwd.iterator + gf_n + v * 4,
+                                )
+                cute.arch.cp_async_commit_group()
+
+            cur_off = cur * fwd_batch
+            if done_a[0] == 0 or done_a[1] == 0:
+                k = cutlass.Int32(0)
+                while k < batch_len and (done_a[0] == 0 or done_a[1] == 0):
+                    flat_g = s_fgid[cur_off + k]
+                    if flat_g < 0:
+                        done_a[0] = cutlass.Int32(1)
+                        done_a[1] = cutlass.Int32(1)
+                    else:
+                        sb = (cur_off + k) * fwd_stride
+                        rs00 = s_fwd[sb]
+                        rs01 = s_fwd[sb + 1]
+                        rs02 = s_fwd[sb + 2]
+                        rs10 = s_fwd[sb + 3]
+                        rs11 = s_fwd[sb + 4]
+                        rs12 = s_fwd[sb + 5]
+                        rs20 = s_fwd[sb + 6]
+                        rs21 = s_fwd[sb + 7]
+                        rs22 = s_fwd[sb + 8]
+                        p9 = s_fwd[sb + 9]
+                        p10 = s_fwd[sb + 10]
+                        p11 = s_fwd[sb + 11]
+                        op = s_fwd[sb + 12]
+
+                        for p in cutlass.range_constexpr(2):
+                            if done_a[p] == 0:
+                                rd0 = rd0_a[p]
+                                rd1 = rd1_a[p]
+                                rd2 = rd2_a[p]
+                                if cutlass.const_expr(pinhole_inline):
+                                    gro0 = p9
+                                    gro1 = p10
+                                    gro2 = p11
+                                else:
+                                    d0 = ro0_a[p] - p9
+                                    d1 = ro1_a[p] - p10
+                                    d2_v = ro2_a[p] - p11
+                                    gro0 = rs00 * d0 + rs01 * d1 + rs02 * d2_v
+                                    gro1 = rs10 * d0 + rs11 * d1 + rs12 * d2_v
+                                    gro2 = rs20 * d0 + rs21 * d1 + rs22 * d2_v
+
+                                grd_r0 = rs00 * rd0 + rs01 * rd1 + rs02 * rd2
+                                grd_r1 = rs10 * rd0 + rs11 * rd1 + rs12 * rd2
+                                grd_r2 = rs20 * rd0 + rs21 * rd1 + rs22 * rd2
+                                grd_inv = cute.rsqrt(
+                                    cute.arch.fmax(
+                                        grd_r0 * grd_r0 + grd_r1 * grd_r1 + grd_r2 * grd_r2,
+                                        cute.Float32(1e-16),
+                                    )
+                                )
+                                grd0 = grd_r0 * grd_inv
+                                grd1 = grd_r1 * grd_inv
+                                grd2 = grd_r2 * grd_inv
+                                t_hit = -(grd0 * gro0 + grd1 * gro1 + grd2 * gro2)
+                                if t_hit >= cute.Float32(0.0):
+                                    cx = grd1 * gro2 - grd2 * gro1
+                                    cy = grd2 * gro0 - grd0 * gro2
+                                    cz = grd0 * gro1 - grd1 * gro0
+                                    dist2 = cx * cx + cy * cy + cz * cz
+                                    alpha = cute.arch.fmin(
+                                        cute.Float32(MAX_ALPHA),
+                                        op * cute.exp2(cute.Float32(_NEG_HALF_LOG2E) * dist2),
+                                    )
+                                    if alpha >= cute.Float32(ALPHA_THRESHOLD):
+                                        next_T = T_a[p] * (cute.Float32(1.0) - alpha)
+                                        if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
+                                            done_a[p] = cutlass.Int32(1)
+                                        else:
+                                            fac = alpha * T_a[p]
+                                            hd = cute.Float32(0.0)
+                                            if cutlass.const_expr(use_hit_distance):
+                                                hv0 = s_fwd[sb + sc_off] * grd0 * t_hit
+                                                hv1 = s_fwd[sb + sc_off + 1] * grd1 * t_hit
+                                                hv2 = s_fwd[sb + sc_off + 2] * grd2 * t_hit
+                                                hd = cute.sqrt(hv0 * hv0 + hv1 * hv1 + hv2 * hv2)
+                                            for c in cutlass.range_constexpr(cdim):
+                                                if cutlass.const_expr(
+                                                    use_hit_distance and c == cdim - 1
+                                                ):
+                                                    acc[p, c] = acc[p, c] + fac * hd
+                                                else:
+                                                    acc[p, c] = acc[p, c] + fac * s_fwd[sb + 13 + c]
+                                            if cutlass.const_expr(return_normals):
+                                                nr02 = s_fwd[sb + nor_off]
+                                                nr12 = s_fwd[sb + nor_off + 1]
+                                                nr22 = s_fwd[sb + nor_off + 2]
+                                                n_dot = nr02 * rd0 + nr12 * rd1 + nr22 * rd2
+                                                sign_n = (
+                                                    cute.Float32(-1.0)
+                                                    if n_dot > cute.Float32(0.0)
+                                                    else cute.Float32(1.0)
+                                                )
+                                                n_acc0_a[p] = n_acc0_a[p] + fac * (sign_n * nr02)
+                                                n_acc1_a[p] = n_acc1_a[p] + fac * (sign_n * nr12)
+                                                n_acc2_a[p] = n_acc2_a[p] + fac * (sign_n * nr22)
+                                            T_a[p] = next_T
+                                            last_a[p] = (batch_start - start) + k
+                                            cnt_a[p] = cnt_a[p] + 1
+                    k += 1
+
+            if has_next:
+                cute.arch.cp_async_wait_group(0)
+            any_alive = cutlass.Int32(1) if (done_a[0] == 0 or done_a[1] == 0) else cutlass.Int32(0)
+            block_active = _syncthreads_or(any_alive) != cutlass.Int32(0)
+            cur = nxt
+            batch_start = next_start
+            batch_len = next_len
+
+    for p in cutlass.range_constexpr(2):
+        if in_img_a[p] != 0:
+            pix_idx = (img_id * height + (py0 + p)) * width + px
+            tp = T_a[p]
+            for c in cutlass.range_constexpr(cdim):
+                val = acc[p, c]
+                if cutlass.const_expr(has_bg):
+                    val = val + tp * backgrounds[img_id * cdim + c]
+                out_rgb[pix_idx * cdim + c] = val
+            out_alpha[pix_idx] = cute.Float32(1.0) - tp
+            if cutlass.const_expr(return_normals):
+                out_normals[pix_idx * 3] = n_acc0_a[p]
+                out_normals[pix_idx * 3 + 1] = n_acc1_a[p]
+                out_normals[pix_idx * 3 + 2] = n_acc2_a[p]
+            if cutlass.const_expr(save_bwd_state):
+                out_final_t[pix_idx] = tp
+            out_last_local[pix_idx] = last_a[p]
+            out_counts[pix_idx] = cnt_a[p]
 
 
 @cute.kernel
@@ -113,7 +653,6 @@ def _forward_eval3d_kernel(
         s_col = smem.allocate_tensor(
             cutlass.Float32, cute.make_layout(fwd_batch * cdim if cache_col else 1)
         )
-        s_active = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2))
 
         in_tile = tid < pixels_per_tile
         if cutlass.const_expr(tile_size == 16):
@@ -177,11 +716,8 @@ def _forward_eval3d_kernel(
 
         batch_start = start
         block_active = True
-        parity = cutlass.Int32(0)
         while batch_start < end and block_active:
             batch_len = cute.min(cutlass.Int32(fwd_batch), end - batch_start)
-            if tid == 0:
-                s_active[parity] = cutlass.Int32(0)
             if tid < batch_len:
                 flat_g = flatten_ids[batch_start + tid]
                 s_fgid[tid] = flat_g
@@ -192,7 +728,7 @@ def _forward_eval3d_kernel(
                     qy = quats[bg_idx * 4 + 2]
                     qz = quats[bg_idx * 4 + 3]
                     qn_inv = cute.rsqrt(
-                        cute.max(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12))
+                        cute.arch.fmax(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12))
                     )
                     w = qw * qn_inv
                     x = qx * qn_inv
@@ -211,9 +747,9 @@ def _forward_eval3d_kernel(
                     s0 = scales[bg_idx * 3]
                     s1 = scales[bg_idx * 3 + 1]
                     s2 = scales[bg_idx * 3 + 2]
-                    is0 = cute.arch.rcp_approx(cute.max(s0, cute.Float32(1e-8)))
-                    is1 = cute.arch.rcp_approx(cute.max(s1, cute.Float32(1e-8)))
-                    is2 = cute.arch.rcp_approx(cute.max(s2, cute.Float32(1e-8)))
+                    is0 = cute.arch.rcp_approx(cute.arch.fmax(s0, cute.Float32(1e-8)))
+                    is1 = cute.arch.rcp_approx(cute.arch.fmax(s1, cute.Float32(1e-8)))
+                    is2 = cute.arch.rcp_approx(cute.arch.fmax(s2, cute.Float32(1e-8)))
                     rs00 = r00 * is0
                     rs01 = r10 * is0
                     rs02 = r20 * is0
@@ -296,7 +832,7 @@ def _forward_eval3d_kernel(
                         grd_r1 = rs10 * rd0 + rs11 * rd1 + rs12 * rd2
                         grd_r2 = rs20 * rd0 + rs21 * rd1 + rs22 * rd2
                         grd_inv = cute.rsqrt(
-                            cute.max(
+                            cute.arch.fmax(
                                 grd_r0 * grd_r0 + grd_r1 * grd_r1 + grd_r2 * grd_r2,
                                 cute.Float32(1e-16),
                             )
@@ -311,7 +847,7 @@ def _forward_eval3d_kernel(
                             cy = grd2 * gro0 - grd0 * gro2
                             cz = grd0 * gro1 - grd1 * gro0
                             dist2 = cx * cx + cy * cy + cz * cz
-                            alpha = cute.min(
+                            alpha = cute.arch.fmin(
                                 cute.Float32(MAX_ALPHA),
                                 s_op[k] * cute.exp2(cute.Float32(_NEG_HALF_LOG2E) * dist2),
                             )
@@ -350,12 +886,9 @@ def _forward_eval3d_kernel(
                                     cnt = cnt + 1
                     k += 1
 
-            any_w = cute.arch.vote_any_sync(not done)
-            if lane == 0 and any_w:
-                s_active[parity] = cutlass.Int32(1)
-            cute.arch.sync_threads()
-            block_active = s_active[parity] != 0
-            parity = cutlass.Int32(1) - parity
+            block_active = _syncthreads_or(
+                cutlass.Int32(0) if done else cutlass.Int32(1)
+            ) != cutlass.Int32(0)
             batch_start += fwd_batch
 
         if in_image:
@@ -570,13 +1103,20 @@ def _backward_eval3d_kernel(
     warp = tid // 32
     n_warps = block_sz // 32
 
-    # Precompute R(q), inv_s, means, opacities in SMEM once per 256-Gaussian chunk
+    # Precompute R(q), inv_s, scales, quats, means, opacities (+ colors) in SMEM per chunk
+    chunk_sz: cutlass.Constexpr = 64 if block_sz >= 64 else block_sz
+    cache_col: cutlass.Constexpr = cdim <= 16
     smem = SmemAllocator()
-    s_fgid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(block_sz))
-    s_m = smem.allocate_tensor(cutlass.Float32, cute.make_layout(block_sz * 3))
-    s_r = smem.allocate_tensor(cutlass.Float32, cute.make_layout(block_sz * 9))
-    s_is = smem.allocate_tensor(cutlass.Float32, cute.make_layout(block_sz * 3))
-    s_op = smem.allocate_tensor(cutlass.Float32, cute.make_layout(block_sz))
+    s_fgid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(chunk_sz))
+    s_m = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 3))
+    s_r = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 9))
+    s_is = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 3))
+    s_s = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 3))
+    s_q = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 5))
+    s_op = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz))
+    s_col = smem.allocate_tensor(
+        cutlass.Float32, cute.make_layout(chunk_sz * cdim if cache_col else 1)
+    )
     s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(8))
 
     num_tiles_per_img = tiles_x * tiles_y
@@ -669,7 +1209,7 @@ def _backward_eval3d_kernel(
             bg_grad = T_final * vr[c] if in_image else cute.Float32(0.0)
             bg_grad = _warp_sum(bg_grad)
             if lane == 0 and bg_grad != 0.0:
-                cute.arch.atomic_add(g_bg.iterator + img_id * cdim + c, bg_grad)
+                _red_add_gpu(g_bg.iterator + img_id * cdim + c, bg_grad)
 
     warp_max_last = cute.arch.warp_redux_sync(my_last, "max")
     if lane == 0:
@@ -682,7 +1222,7 @@ def _backward_eval3d_kernel(
     T = T_final
     chunk_end = block_max_last + 1
     while chunk_end > 0:
-        chunk_start = cute.max(cutlass.Int32(0), chunk_end - block_sz)
+        chunk_start = cute.max(cutlass.Int32(0), chunk_end - chunk_sz)
         chunk_len = chunk_end - chunk_start
         if tid < chunk_len:
             flat_g = flatten_ids[start + chunk_start + tid]
@@ -694,12 +1234,17 @@ def _backward_eval3d_kernel(
                 qy = quats[bg_idx * 4 + 2]
                 qz = quats[bg_idx * 4 + 3]
                 qn_inv = cute.rsqrt(
-                    cute.max(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12))
+                    cute.arch.fmax(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12))
                 )
                 w = qw * qn_inv
                 x = qx * qn_inv
                 y = qy * qn_inv
                 z = qz * qn_inv
+                s_q[tid * 5] = w
+                s_q[tid * 5 + 1] = x
+                s_q[tid * 5 + 2] = y
+                s_q[tid * 5 + 3] = z
+                s_q[tid * 5 + 4] = qn_inv
                 rb = tid * 9
                 s_r[rb] = cute.Float32(1.0) - cute.Float32(2.0) * (y * y + z * z)
                 s_r[rb + 1] = cute.Float32(2.0) * (x * y - w * z)
@@ -710,17 +1255,24 @@ def _backward_eval3d_kernel(
                 s_r[rb + 6] = cute.Float32(2.0) * (x * z - w * y)
                 s_r[rb + 7] = cute.Float32(2.0) * (y * z + w * x)
                 s_r[rb + 8] = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + y * y)
-                s_is[tid * 3] = cute.Float32(1.0) / cute.max(scales[bg_idx * 3], cute.Float32(1e-8))
-                s_is[tid * 3 + 1] = cute.Float32(1.0) / cute.max(
-                    scales[bg_idx * 3 + 1], cute.Float32(1e-8)
-                )
-                s_is[tid * 3 + 2] = cute.Float32(1.0) / cute.max(
-                    scales[bg_idx * 3 + 2], cute.Float32(1e-8)
-                )
+                s0 = scales[bg_idx * 3]
+                s1 = scales[bg_idx * 3 + 1]
+                s2 = scales[bg_idx * 3 + 2]
+                s_s[tid * 3] = s0
+                s_s[tid * 3 + 1] = s1
+                s_s[tid * 3 + 2] = s2
+                s_is[tid * 3] = cute.arch.rcp_approx(cute.arch.fmax(s0, cute.Float32(1e-8)))
+                s_is[tid * 3 + 1] = cute.arch.rcp_approx(cute.arch.fmax(s1, cute.Float32(1e-8)))
+                s_is[tid * 3 + 2] = cute.arch.rcp_approx(cute.arch.fmax(s2, cute.Float32(1e-8)))
                 s_m[tid * 3] = means[bg_idx * 3]
                 s_m[tid * 3 + 1] = means[bg_idx * 3 + 1]
                 s_m[tid * 3 + 2] = means[bg_idx * 3 + 2]
                 s_op[tid] = opacities[flat_g]
+                if cutlass.const_expr(cache_col):
+                    gc_b = flat_g * cdim
+                    sc_b = tid * cdim
+                    for c in cutlass.range_constexpr(cdim):
+                        s_col[sc_b + c] = colors[gc_b + c]
         cute.arch.sync_threads()
 
         if chunk_start <= warp_max_last:
@@ -774,7 +1326,7 @@ def _backward_eval3d_kernel(
                     grd_r1 = (r01 * rd0 + r11 * rd1 + r21 * rd2) * is1
                     grd_r2 = (r02 * rd0 + r12 * rd1 + r22 * rd2) * is2
                     grd_inv = cute.rsqrt(
-                        cute.max(
+                        cute.arch.fmax(
                             grd_r0 * grd_r0 + grd_r1 * grd_r1 + grd_r2 * grd_r2,
                             cute.Float32(1e-16),
                         )
@@ -790,11 +1342,11 @@ def _backward_eval3d_kernel(
                         dist2 = cx * cx + cy * cy + cz * cz
                         vis = cute.exp2(cute.Float32(_NEG_HALF_LOG2E) * dist2)
                         raw_alpha = s_op[k] * vis
-                        alpha = cute.min(cute.Float32(MAX_ALPHA), raw_alpha)
+                        alpha = cute.arch.fmin(cute.Float32(MAX_ALPHA), raw_alpha)
                         if alpha >= cute.Float32(ALPHA_THRESHOLD):
                             hit = True
 
-                # Skip ALL backward math, 14 warp reductions, and 14 atomics if 0 lanes hit!
+                # Skip ALL backward math, warp reductions, and atomics if 0 lanes hit!
                 if cute.arch.vote_any_sync(hit):
                     bg_idx = b_idx * n_gauss_per_batch + (flat_g % n_gauss_per_batch)
                     gm0 = cute.Float32(0.0)
@@ -826,23 +1378,19 @@ def _backward_eval3d_kernel(
                         is0 = s_is[k * 3]
                         is1 = s_is[k * 3 + 1]
                         is2 = s_is[k * 3 + 2]
-                        s0 = scales[bg_idx * 3]
-                        s1 = scales[bg_idx * 3 + 1]
-                        s2 = scales[bg_idx * 3 + 2]
-                        qw = quats[bg_idx * 4]
-                        qx = quats[bg_idx * 4 + 1]
-                        qy = quats[bg_idx * 4 + 2]
-                        qz = quats[bg_idx * 4 + 3]
-                        q_inv = cute.rsqrt(
-                            cute.max(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12))
-                        )
-                        w = qw * q_inv
-                        x = qx * q_inv
-                        y = qy * q_inv
-                        z = qz * q_inv
+                        s0 = s_s[k * 3]
+                        s1 = s_s[k * 3 + 1]
+                        s2 = s_s[k * 3 + 2]
+                        w = s_q[k * 5]
+                        x = s_q[k * 5 + 1]
+                        y = s_q[k * 5 + 2]
+                        z = s_q[k * 5 + 3]
+                        q_inv = s_q[k * 5 + 4]
 
                         ra = cute.arch.rcp_approx(
-                            cute.max(cute.Float32(MIN_ONE_MINUS_ALPHA), cute.Float32(1.0) - alpha)
+                            cute.arch.fmax(
+                                cute.Float32(MIN_ONE_MINUS_ALPHA), cute.Float32(1.0) - alpha
+                            )
                         )
                         T_b = T * ra
                         fac = alpha * T_b
@@ -862,7 +1410,11 @@ def _backward_eval3d_kernel(
                                 va_term += (hd * T_b - buf[c] * ra) * vr[c]
                                 buf[c] += hd * fac
                             else:
-                                col_c = colors[flat_g * cdim + c]
+                                col_c = (
+                                    s_col[k * cdim + c]
+                                    if cutlass.const_expr(cache_col)
+                                    else colors[flat_g * cdim + c]
+                                )
                                 gc_local[c] = fac * vr[c]
                                 va_term += (col_c * T_b - buf[c] * ra) * vr[c]
                                 buf[c] += col_c * fac
@@ -907,7 +1459,7 @@ def _backward_eval3d_kernel(
                         if cutlass.const_expr(use_hit_distance):
                             v_hd = fac * vr[cdim - 1]
                             if hd > cute.Float32(1e-12):
-                                inv_hd = v_hd / hd
+                                inv_hd = v_hd * cute.arch.rcp_approx(hd)
                                 vhv0 = hv0 * inv_hd
                                 vhv1 = hv1 * inv_hd
                                 vhv2 = hv2 * inv_hd
@@ -1016,32 +1568,30 @@ def _backward_eval3d_kernel(
                         gc_local[c] = _warp_sum(gc_local[c])
                     if lane == 0:
                         if gm0 != 0.0:
-                            cute.arch.atomic_add(g_means.iterator + bg_idx * 3, gm0)
+                            _red_add_gpu(g_means.iterator + bg_idx * 3, gm0)
                         if gm1 != 0.0:
-                            cute.arch.atomic_add(g_means.iterator + bg_idx * 3 + 1, gm1)
+                            _red_add_gpu(g_means.iterator + bg_idx * 3 + 1, gm1)
                         if gm2 != 0.0:
-                            cute.arch.atomic_add(g_means.iterator + bg_idx * 3 + 2, gm2)
+                            _red_add_gpu(g_means.iterator + bg_idx * 3 + 2, gm2)
                         if gq0 != 0.0:
-                            cute.arch.atomic_add(g_quats.iterator + bg_idx * 4, gq0)
+                            _red_add_gpu(g_quats.iterator + bg_idx * 4, gq0)
                         if gq1 != 0.0:
-                            cute.arch.atomic_add(g_quats.iterator + bg_idx * 4 + 1, gq1)
+                            _red_add_gpu(g_quats.iterator + bg_idx * 4 + 1, gq1)
                         if gq2 != 0.0:
-                            cute.arch.atomic_add(g_quats.iterator + bg_idx * 4 + 2, gq2)
+                            _red_add_gpu(g_quats.iterator + bg_idx * 4 + 2, gq2)
                         if gq3 != 0.0:
-                            cute.arch.atomic_add(g_quats.iterator + bg_idx * 4 + 3, gq3)
+                            _red_add_gpu(g_quats.iterator + bg_idx * 4 + 3, gq3)
                         if gs0 != 0.0:
-                            cute.arch.atomic_add(g_scales.iterator + bg_idx * 3, gs0)
+                            _red_add_gpu(g_scales.iterator + bg_idx * 3, gs0)
                         if gs1 != 0.0:
-                            cute.arch.atomic_add(g_scales.iterator + bg_idx * 3 + 1, gs1)
+                            _red_add_gpu(g_scales.iterator + bg_idx * 3 + 1, gs1)
                         if gs2 != 0.0:
-                            cute.arch.atomic_add(g_scales.iterator + bg_idx * 3 + 2, gs2)
+                            _red_add_gpu(g_scales.iterator + bg_idx * 3 + 2, gs2)
                         if g_op != 0.0:
-                            cute.arch.atomic_add(g_opacities.iterator + flat_g, g_op)
+                            _red_add_gpu(g_opacities.iterator + flat_g, g_op)
                         for c in cutlass.range_constexpr(cdim):
                             if gc_local[c] != 0.0:
-                                cute.arch.atomic_add(
-                                    g_colors.iterator + flat_g * cdim + c, gc_local[c]
-                                )
+                                _red_add_gpu(g_colors.iterator + flat_g * cdim + c, gc_local[c])
                 k -= 1
 
         cute.arch.sync_threads()
@@ -1049,12 +1599,9 @@ def _backward_eval3d_kernel(
 
 
 @cute.kernel
-def _backward_eval3d_multipix_kernel(
-    means: cute.Tensor,
-    quats: cute.Tensor,
-    scales: cute.Tensor,
-    colors: cute.Tensor,
-    opacities: cute.Tensor,
+def _backward_eval3d_fused_kernel(
+    packed_fwd: cute.Tensor,
+    packed_bwd: cute.Tensor,
     ray_o: cute.Tensor,
     ray_d: cute.Tensor,
     ray_valid: cute.Tensor,
@@ -1073,44 +1620,50 @@ def _backward_eval3d_multipix_kernel(
     g_colors: cute.Tensor,
     g_opacities: cute.Tensor,
     g_bg: cute.Tensor,
-    n_images: int,
     n_cameras: int,
     n_gauss_per_batch: int,
     width: int,
     height: int,
     tiles_x: int,
     tiles_y: int,
-    n_isects: int,
     cdim: cutlass.Constexpr,
     has_bg: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
     use_hit_distance: cutlass.Constexpr,
     return_normals: cutlass.Constexpr,
     pinhole_inline: cutlass.Constexpr,
-    n_warps: cutlass.Constexpr,
-    pix_per_thr: cutlass.Constexpr,
+    fwd_stride: cutlass.Constexpr,
 ):
-    """Multi-pixel 16x16 Eval3D backward: full SMEM cache + precomputed R_s/gro + 4x fewer atomics."""
+    """4-warp 2-pixel/lane 16x16 Eval3D bwd: double-buffered cp.async AoS + SMEM warp-merge."""
     tid, _, _ = cute.arch.thread_idx()
     tile_global, _, _ = cute.arch.block_idx()
     lane = tid % 32
     warp = tid // 32
-    chunk_sz: cutlass.Constexpr = 64
+
+    chunk_sz: cutlass.Constexpr = 32
+    n_vecs_fwd: cutlass.Constexpr = fwd_stride // 4
+    n_col_stored: cutlass.Constexpr = cdim - 1 if use_hit_distance else cdim
+    nor_off: cutlass.Constexpr = 13 + n_col_stored
+    sc_off: cutlass.Constexpr = nor_off + (3 if return_normals else 0)
+    n_fields: cutlass.Constexpr = 11 + n_col_stored
 
     smem = SmemAllocator()
-    s_fgid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(chunk_sz))
-    s_m = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 3))
-    s_r = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 9))
-    s_rs = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 9))
-    s_is = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 3))
-    s_s = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 3))
-    s_q = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 5))
-    s_gro = smem.allocate_tensor(
-        cutlass.Float32, cute.make_layout(chunk_sz * 3 if pinhole_inline else 1)
+    s_fgid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2 * chunk_sz), byte_alignment=16)
+    s_bgid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2 * chunk_sz), byte_alignment=16)
+    s_fwd = smem.allocate_tensor(
+        cutlass.Float32, cute.make_layout(2 * chunk_sz * fwd_stride), byte_alignment=16
     )
-    s_op = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz))
-    s_col = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * cdim))
-    s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(8))
+    s_bwd = smem.allocate_tensor(
+        cutlass.Float32, cute.make_layout(2 * chunk_sz * 16), byte_alignment=16
+    )
+    s_wgrad = smem.allocate_tensor(
+        cutlass.Float32, cute.make_layout(4 * chunk_sz * n_fields), byte_alignment=16
+    )
+    s_whit = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4 * chunk_sz), byte_alignment=16)
+    s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4))
+
+    # Block has 128 threads == 4 * chunk_sz; cleared before the pre-chunk sync_threads().
+    s_whit[tid] = cutlass.Int32(0)
 
     num_tiles_per_img = tiles_x * tiles_y
     img_id = tile_global // num_tiles_per_img
@@ -1127,58 +1680,83 @@ def _backward_eval3d_multipix_kernel(
     cam_o0 = cute.Float32(0.0)
     cam_o1 = cute.Float32(0.0)
     cam_o2 = cute.Float32(0.0)
+    cr0 = cute.Float32(0.0)
+    cr1 = cute.Float32(0.0)
+    cr2 = cute.Float32(0.0)
+    cr3 = cute.Float32(0.0)
+    cr4 = cute.Float32(0.0)
+    cr5 = cute.Float32(0.0)
+    cr6 = cute.Float32(0.0)
+    cr7 = cute.Float32(0.0)
+    cr8 = cute.Float32(0.0)
+    inv_fx = cute.Float32(0.0)
+    inv_fy = cute.Float32(0.0)
+    cx_c = cute.Float32(0.0)
+    cy_c = cute.Float32(0.0)
     if cutlass.const_expr(pinhole_inline):
         cb = img_id * 16
         cam_o0 = ray_o[cb]
         cam_o1 = ray_o[cb + 1]
         cam_o2 = ray_o[cb + 2]
+        cr0 = ray_o[cb + 3]
+        cr1 = ray_o[cb + 4]
+        cr2 = ray_o[cb + 5]
+        cr3 = ray_o[cb + 6]
+        cr4 = ray_o[cb + 7]
+        cr5 = ray_o[cb + 8]
+        cr6 = ray_o[cb + 9]
+        cr7 = ray_o[cb + 10]
+        cr8 = ray_o[cb + 11]
+        inv_fx = ray_o[cb + 12]
+        inv_fy = ray_o[cb + 13]
+        cx_c = ray_o[cb + 14]
+        cy_c = ray_o[cb + 15]
 
-    bg_reg = cute.make_rmem_tensor(cdim, cutlass.Float32)
-    bg_acc = cute.make_rmem_tensor(cdim, cutlass.Float32)
-    for c in cutlass.range_constexpr(cdim):
-        bg_acc[c] = cute.Float32(0.0)
-        if cutlass.const_expr(has_bg):
+    bg_sz: cutlass.Constexpr = cdim if has_bg else 1
+    bg_reg = cute.make_rmem_tensor(bg_sz, cutlass.Float32)
+    bg_acc = cute.make_rmem_tensor(bg_sz, cutlass.Float32)
+    if cutlass.const_expr(has_bg):
+        for c in cutlass.range_constexpr(cdim):
             bg_reg[c] = backgrounds[img_id * cdim + c]
+            bg_acc[c] = cute.Float32(0.0)
 
-    ok_a = cute.make_rmem_tensor(pix_per_thr, cutlass.Int32)
-    last_a = cute.make_rmem_tensor(pix_per_thr, cutlass.Int32)
-    Tf_a = cute.make_rmem_tensor(pix_per_thr, cutlass.Float32)
-    T_a = cute.make_rmem_tensor(pix_per_thr, cutlass.Float32)
-    va_bg_a = cute.make_rmem_tensor(pix_per_thr, cutlass.Float32)
-    rd0_a = cute.make_rmem_tensor(pix_per_thr, cutlass.Float32)
-    rd1_a = cute.make_rmem_tensor(pix_per_thr, cutlass.Float32)
-    rd2_a = cute.make_rmem_tensor(pix_per_thr, cutlass.Float32)
-    ro_sz: cutlass.Constexpr = 1 if pinhole_inline else pix_per_thr
+    last_a = cute.make_rmem_tensor(2, cutlass.Int32)
+    T_a = cute.make_rmem_tensor(2, cutlass.Float32)
+    tf_vabg_a = cute.make_rmem_tensor(2, cutlass.Float32)
+    rd0_a = cute.make_rmem_tensor(2, cutlass.Float32)
+    rd1_a = cute.make_rmem_tensor(2, cutlass.Float32)
+    rd2_a = cute.make_rmem_tensor(2, cutlass.Float32)
+    ro_sz: cutlass.Constexpr = 1 if pinhole_inline else 2
     ro0_a = cute.make_rmem_tensor(ro_sz, cutlass.Float32)
     ro1_a = cute.make_rmem_tensor(ro_sz, cutlass.Float32)
     ro2_a = cute.make_rmem_tensor(ro_sz, cutlass.Float32)
-    rn_sz: cutlass.Constexpr = pix_per_thr if return_normals else 1
+    rn_sz: cutlass.Constexpr = 2 if return_normals else 1
     vn0_a = cute.make_rmem_tensor(rn_sz, cutlass.Float32)
     vn1_a = cute.make_rmem_tensor(rn_sz, cutlass.Float32)
     vn2_a = cute.make_rmem_tensor(rn_sz, cutlass.Float32)
     bn0_a = cute.make_rmem_tensor(rn_sz, cutlass.Float32)
     bn1_a = cute.make_rmem_tensor(rn_sz, cutlass.Float32)
     bn2_a = cute.make_rmem_tensor(rn_sz, cutlass.Float32)
-    vr = cute.make_rmem_tensor((pix_per_thr, cdim), cutlass.Float32)
-    buf = cute.make_rmem_tensor((pix_per_thr, cdim), cutlass.Float32)
+    vr = cute.make_rmem_tensor((2, cdim), cutlass.Float32)
+    buf = cute.make_rmem_tensor((2, cdim), cutlass.Float32)
+
+    px = tx * 16 + (warp & 1) * 8 + (lane & 7)
+    py0 = ty * 16 + (warp >> 1) * 8 + (lane >> 3) * 2
 
     my_max = cutlass.Int32(-1)
-    for p in cutlass.range_constexpr(pix_per_thr):
-        if cutlass.const_expr(pix_per_thr == 2):
-            px = tx * 16 + (warp & 1) * 8 + (lane & 7)
-            py = ty * 16 + (warp >> 1) * 8 + (lane >> 3) * 2 + p
-        else:
-            px = tx * 16 + (lane & 7) * 2 + (p & 1)
-            py = ty * 16 + warp * 8 + (lane >> 3) * 2 + (p >> 1)
+    for p in cutlass.range_constexpr(2):
+        py = py0 + p
         in_img = px < width and py < height
-        ok_a[p] = cutlass.Int32(0)
         last_a[p] = cutlass.Int32(-1)
-        Tf_a[p] = cute.Float32(1.0)
         T_a[p] = cute.Float32(1.0)
-        va_bg_a[p] = cute.Float32(0.0)
+        tf_vabg_a[p] = cute.Float32(0.0)
         rd0_a[p] = cute.Float32(0.0)
         rd1_a[p] = cute.Float32(0.0)
         rd2_a[p] = cute.Float32(1.0)
+        if cutlass.const_expr(not pinhole_inline):
+            ro0_a[p] = cute.Float32(0.0)
+            ro1_a[p] = cute.Float32(0.0)
+            ro2_a[p] = cute.Float32(0.0)
         for c in cutlass.range_constexpr(cdim):
             vr[p, c] = cute.Float32(0.0)
             buf[p, c] = cute.Float32(0.0)
@@ -1192,7 +1770,6 @@ def _backward_eval3d_multipix_kernel(
         if in_img:
             pix_idx = (img_id * height + py) * width + px
             tf = final_t[pix_idx]
-            Tf_a[p] = tf
             T_a[p] = tf
             bg_dot = cute.Float32(0.0)
             for c in cutlass.range_constexpr(cdim):
@@ -1201,24 +1778,22 @@ def _backward_eval3d_multipix_kernel(
                 if cutlass.const_expr(has_bg):
                     bg_dot = bg_dot + bg_reg[c] * g_c
                     bg_acc[c] = bg_acc[c] + tf * g_c
-            va_bg_a[p] = v_alpha[pix_idx] - bg_dot
+            tf_vabg_a[p] = tf * (v_alpha[pix_idx] - bg_dot)
             ray_ok_b = True if cutlass.const_expr(pinhole_inline) else (ray_valid[pix_idx] != 0)
             if tile_enabled and ray_ok_b:
-                ok_a[p] = cutlass.Int32(1)
                 ll = last_local_buf[pix_idx]
                 last_a[p] = ll
                 my_max = cute.max(my_max, ll)
                 if cutlass.const_expr(pinhole_inline):
-                    cb = img_id * 16
-                    dc0 = (cute.Float32(px) + cute.Float32(0.5) - ray_o[cb + 14]) * ray_o[cb + 12]
-                    dc1 = (cute.Float32(py) + cute.Float32(0.5) - ray_o[cb + 15]) * ray_o[cb + 13]
+                    dc0 = (cute.Float32(px) + cute.Float32(0.5) - cx_c) * inv_fx
+                    dc1 = (cute.Float32(py) + cute.Float32(0.5) - cy_c) * inv_fy
                     inv_d = cute.rsqrt(dc0 * dc0 + dc1 * dc1 + cute.Float32(1.0))
                     dc0 = dc0 * inv_d
                     dc1 = dc1 * inv_d
                     dc2 = inv_d
-                    rd0_a[p] = ray_o[cb + 3] * dc0 + ray_o[cb + 4] * dc1 + ray_o[cb + 5] * dc2
-                    rd1_a[p] = ray_o[cb + 6] * dc0 + ray_o[cb + 7] * dc1 + ray_o[cb + 8] * dc2
-                    rd2_a[p] = ray_o[cb + 9] * dc0 + ray_o[cb + 10] * dc1 + ray_o[cb + 11] * dc2
+                    rd0_a[p] = cr0 * dc0 + cr1 * dc1 + cr2 * dc2
+                    rd1_a[p] = cr3 * dc0 + cr4 * dc1 + cr5 * dc2
+                    rd2_a[p] = cr6 * dc0 + cr7 * dc1 + cr8 * dc2
                 else:
                     ro0_a[p] = ray_o[pix_idx * 3]
                     ro1_a[p] = ray_o[pix_idx * 3 + 1]
@@ -1235,444 +1810,660 @@ def _backward_eval3d_multipix_kernel(
         for c in cutlass.range_constexpr(cdim):
             bg_grad = _warp_sum(bg_acc[c])
             if lane == 0 and bg_grad != 0.0:
-                cute.arch.atomic_add(g_bg.iterator + img_id * cdim + c, bg_grad)
+                _red_add_gpu(g_bg.iterator + img_id * cdim + c, bg_grad)
 
     warp_max = cute.arch.warp_redux_sync(my_max, "max")
     if lane == 0:
         s_wmax[warp] = warp_max
     cute.arch.sync_threads()
-    block_max = cutlass.Int32(-1)
-    for w_i in cutlass.range_constexpr(n_warps):
-        block_max = cute.max(block_max, s_wmax[w_i])
+    block_max = cute.max(cute.max(s_wmax[0], s_wmax[1]), cute.max(s_wmax[2], s_wmax[3]))
 
-    col_reg = cute.make_rmem_tensor(cdim, cutlass.Float32)
-    gc_local = cute.make_rmem_tensor(cdim, cutlass.Float32)
+    gc_local = cute.make_rmem_tensor(max(n_col_stored, 1), cutlass.Float32)
 
     chunk_end = block_max + 1
-    while chunk_end > 0:
+    if chunk_end > 0:
+        cur = cutlass.Int32(0)
         chunk_start = cute.max(cutlass.Int32(0), chunk_end - chunk_sz)
         chunk_len = chunk_end - chunk_start
-        if tid < chunk_len:
-            flat_g = flatten_ids[start + chunk_start + tid]
-            s_fgid[tid] = flat_g
-            if flat_g >= 0:
-                bg_idx = b_idx * n_gauss_per_batch + (flat_g % n_gauss_per_batch)
-                qw = quats[bg_idx * 4]
-                qx = quats[bg_idx * 4 + 1]
-                qy = quats[bg_idx * 4 + 2]
-                qz = quats[bg_idx * 4 + 3]
-                qn_inv = cute.rsqrt(
-                    cute.max(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12))
+
+        if lane < chunk_len:
+            fg0 = flatten_ids[start + chunk_start + lane]
+            bg0 = (
+                b_idx * n_gauss_per_batch + (fg0 % n_gauss_per_batch)
+                if fg0 >= 0
+                else cutlass.Int32(0)
+            )
+            if warp == 0:
+                s_fgid[lane] = fg0
+                s_bgid[lane] = bg0
+            if fg0 >= 0:
+                sm_f0 = lane * fwd_stride
+                gf0 = fg0 * fwd_stride
+                for v in cutlass.range_constexpr(n_vecs_fwd):
+                    if v % 4 == warp:
+                        _cp_async_16(
+                            s_fwd.iterator + sm_f0 + v * 4,
+                            packed_fwd.iterator + gf0 + v * 4,
+                        )
+                _cp_async_16(
+                    s_bwd.iterator + lane * 16 + warp * 4,
+                    packed_bwd.iterator + bg0 * 16 + warp * 4,
                 )
-                w = qw * qn_inv
-                x = qx * qn_inv
-                y = qy * qn_inv
-                z = qz * qn_inv
-                s_q[tid * 5] = w
-                s_q[tid * 5 + 1] = x
-                s_q[tid * 5 + 2] = y
-                s_q[tid * 5 + 3] = z
-                s_q[tid * 5 + 4] = qn_inv
-                r00 = cute.Float32(1.0) - cute.Float32(2.0) * (y * y + z * z)
-                r01 = cute.Float32(2.0) * (x * y - w * z)
-                r02 = cute.Float32(2.0) * (x * z + w * y)
-                r10 = cute.Float32(2.0) * (x * y + w * z)
-                r11 = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + z * z)
-                r12 = cute.Float32(2.0) * (y * z - w * x)
-                r20 = cute.Float32(2.0) * (x * z - w * y)
-                r21 = cute.Float32(2.0) * (y * z + w * x)
-                r22 = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + y * y)
-                rb = tid * 9
-                s_r[rb] = r00
-                s_r[rb + 1] = r01
-                s_r[rb + 2] = r02
-                s_r[rb + 3] = r10
-                s_r[rb + 4] = r11
-                s_r[rb + 5] = r12
-                s_r[rb + 6] = r20
-                s_r[rb + 7] = r21
-                s_r[rb + 8] = r22
-                s0 = scales[bg_idx * 3]
-                s1 = scales[bg_idx * 3 + 1]
-                s2 = scales[bg_idx * 3 + 2]
-                s_s[tid * 3] = s0
-                s_s[tid * 3 + 1] = s1
-                s_s[tid * 3 + 2] = s2
-                is0 = cute.arch.rcp_approx(cute.max(s0, cute.Float32(1e-8)))
-                is1 = cute.arch.rcp_approx(cute.max(s1, cute.Float32(1e-8)))
-                is2 = cute.arch.rcp_approx(cute.max(s2, cute.Float32(1e-8)))
-                s_is[tid * 3] = is0
-                s_is[tid * 3 + 1] = is1
-                s_is[tid * 3 + 2] = is2
-                rs00 = r00 * is0
-                rs01 = r10 * is0
-                rs02 = r20 * is0
-                rs10 = r01 * is1
-                rs11 = r11 * is1
-                rs12 = r21 * is1
-                rs20 = r02 * is2
-                rs21 = r12 * is2
-                rs22 = r22 * is2
-                s_rs[rb] = rs00
-                s_rs[rb + 1] = rs01
-                s_rs[rb + 2] = rs02
-                s_rs[rb + 3] = rs10
-                s_rs[rb + 4] = rs11
-                s_rs[rb + 5] = rs12
-                s_rs[rb + 6] = rs20
-                s_rs[rb + 7] = rs21
-                s_rs[rb + 8] = rs22
-                m0 = means[bg_idx * 3]
-                m1 = means[bg_idx * 3 + 1]
-                m2 = means[bg_idx * 3 + 2]
-                s_m[tid * 3] = m0
-                s_m[tid * 3 + 1] = m1
-                s_m[tid * 3 + 2] = m2
-                if cutlass.const_expr(pinhole_inline):
-                    dm0 = cam_o0 - m0
-                    dm1 = cam_o1 - m1
-                    dm2 = cam_o2 - m2
-                    s_gro[tid * 3] = rs00 * dm0 + rs01 * dm1 + rs02 * dm2
-                    s_gro[tid * 3 + 1] = rs10 * dm0 + rs11 * dm1 + rs12 * dm2
-                    s_gro[tid * 3 + 2] = rs20 * dm0 + rs21 * dm1 + rs22 * dm2
-                s_op[tid] = opacities[flat_g]
-                gc_b = flat_g * cdim
-                sc_b = tid * cdim
-                for c in cutlass.range_constexpr(cdim):
-                    s_col[sc_b + c] = colors[gc_b + c]
+        cute.arch.cp_async_commit_group()
+        cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
 
-        if chunk_start <= warp_max:
-            k = cute.min(chunk_len - 1, warp_max - chunk_start)
-            while k >= 0:
-                step = chunk_start + k
-                flat_g = s_fgid[k]
-                if flat_g >= 0:
-                    rb = k * 9
-                    rs00 = s_rs[rb]
-                    rs01 = s_rs[rb + 1]
-                    rs02 = s_rs[rb + 2]
-                    rs10 = s_rs[rb + 3]
-                    rs11 = s_rs[rb + 4]
-                    rs12 = s_rs[rb + 5]
-                    rs20 = s_rs[rb + 6]
-                    rs21 = s_rs[rb + 7]
-                    rs22 = s_rs[rb + 8]
-                    op = s_op[k]
-                    m0 = s_m[k * 3]
-                    m1 = s_m[k * 3 + 1]
-                    m2 = s_m[k * 3 + 2]
-                    gro_c0 = (
-                        s_gro[k * 3] if cutlass.const_expr(pinhole_inline) else cute.Float32(0.0)
-                    )
-                    gro_c1 = (
-                        s_gro[k * 3 + 1]
-                        if cutlass.const_expr(pinhole_inline)
-                        else cute.Float32(0.0)
-                    )
-                    gro_c2 = (
-                        s_gro[k * 3 + 2]
-                        if cutlass.const_expr(pinhole_inline)
-                        else cute.Float32(0.0)
-                    )
-                    sc_b = k * cdim
-                    for c in cutlass.range_constexpr(cdim):
-                        col_reg[c] = s_col[sc_b + c]
-                        gc_local[c] = cute.Float32(0.0)
-                    gm0 = cute.Float32(0.0)
-                    gm1 = cute.Float32(0.0)
-                    gm2 = cute.Float32(0.0)
-                    gq0 = cute.Float32(0.0)
-                    gq1 = cute.Float32(0.0)
-                    gq2 = cute.Float32(0.0)
-                    gq3 = cute.Float32(0.0)
-                    gs0 = cute.Float32(0.0)
-                    gs1 = cute.Float32(0.0)
-                    gs2 = cute.Float32(0.0)
-                    g_op = cute.Float32(0.0)
-                    any_p = False
+        while chunk_end > 0:
+            nxt = cutlass.Int32(1) - cur
+            next_end = chunk_start
+            has_next = next_end > 0
+            next_start = (
+                cute.max(cutlass.Int32(0), next_end - chunk_sz) if has_next else cutlass.Int32(0)
+            )
+            next_len = next_end - next_start if has_next else cutlass.Int32(0)
 
-                    for p in cutlass.range_constexpr(pix_per_thr):
-                        if ok_a[p] != 0 and step <= last_a[p]:
-                            rd0 = rd0_a[p]
-                            rd1 = rd1_a[p]
-                            rd2 = rd2_a[p]
-                            if cutlass.const_expr(pinhole_inline):
-                                d0 = cam_o0 - m0
-                                d1 = cam_o1 - m1
-                                d2_v = cam_o2 - m2
-                                gro0 = gro_c0
-                                gro1 = gro_c1
-                                gro2 = gro_c2
-                            else:
-                                d0 = ro0_a[p] - m0
-                                d1 = ro1_a[p] - m1
-                                d2_v = ro2_a[p] - m2
-                                gro0 = rs00 * d0 + rs01 * d1 + rs02 * d2_v
-                                gro1 = rs10 * d0 + rs11 * d1 + rs12 * d2_v
-                                gro2 = rs20 * d0 + rs21 * d1 + rs22 * d2_v
-                            grd_r0 = rs00 * rd0 + rs01 * rd1 + rs02 * rd2
-                            grd_r1 = rs10 * rd0 + rs11 * rd1 + rs12 * rd2
-                            grd_r2 = rs20 * rd0 + rs21 * rd1 + rs22 * rd2
-                            grd_inv = cute.rsqrt(
-                                cute.max(
-                                    grd_r0 * grd_r0 + grd_r1 * grd_r1 + grd_r2 * grd_r2,
-                                    cute.Float32(1e-16),
+            if has_next:
+                nxt_off = nxt * chunk_sz
+                if lane < next_len:
+                    fg_n = flatten_ids[start + next_start + lane]
+                    bg_n = (
+                        b_idx * n_gauss_per_batch + (fg_n % n_gauss_per_batch)
+                        if fg_n >= 0
+                        else cutlass.Int32(0)
+                    )
+                    if warp == 0:
+                        s_fgid[nxt_off + lane] = fg_n
+                        s_bgid[nxt_off + lane] = bg_n
+                    if fg_n >= 0:
+                        sm_fn = (nxt_off + lane) * fwd_stride
+                        gf_n = fg_n * fwd_stride
+                        for v in cutlass.range_constexpr(n_vecs_fwd):
+                            if v % 4 == warp:
+                                _cp_async_16(
+                                    s_fwd.iterator + sm_fn + v * 4,
+                                    packed_fwd.iterator + gf_n + v * 4,
                                 )
-                            )
-                            grd0 = grd_r0 * grd_inv
-                            grd1 = grd_r1 * grd_inv
-                            grd2 = grd_r2 * grd_inv
-                            t_hit = -(grd0 * gro0 + grd1 * gro1 + grd2 * gro2)
-                            if t_hit >= cute.Float32(0.0):
-                                cx = grd1 * gro2 - grd2 * gro1
-                                cy = grd2 * gro0 - grd0 * gro2
-                                cz = grd0 * gro1 - grd1 * gro0
-                                dist2 = cx * cx + cy * cy + cz * cz
-                                vis = cute.exp2(cute.Float32(_NEG_HALF_LOG2E) * dist2)
-                                raw_a = op * vis
-                                alpha = cute.min(cute.Float32(MAX_ALPHA), raw_a)
-                                if alpha >= cute.Float32(ALPHA_THRESHOLD):
-                                    any_p = True
-                                    r00 = s_r[rb]
-                                    r01 = s_r[rb + 1]
-                                    r02 = s_r[rb + 2]
-                                    r10 = s_r[rb + 3]
-                                    r11 = s_r[rb + 4]
-                                    r12 = s_r[rb + 5]
-                                    r20 = s_r[rb + 6]
-                                    r21 = s_r[rb + 7]
-                                    r22 = s_r[rb + 8]
-                                    is0 = s_is[k * 3]
-                                    is1 = s_is[k * 3 + 1]
-                                    is2 = s_is[k * 3 + 2]
-                                    s0 = s_s[k * 3]
-                                    s1 = s_s[k * 3 + 1]
-                                    s2 = s_s[k * 3 + 2]
-                                    w = s_q[k * 5]
-                                    x = s_q[k * 5 + 1]
-                                    y = s_q[k * 5 + 2]
-                                    z = s_q[k * 5 + 3]
-                                    q_inv = s_q[k * 5 + 4]
+                        _cp_async_16(
+                            s_bwd.iterator + (nxt_off + lane) * 16 + warp * 4,
+                            packed_bwd.iterator + bg_n * 16 + warp * 4,
+                        )
+                cute.arch.cp_async_commit_group()
 
-                                    ra = cute.arch.rcp_approx(
-                                        cute.max(
-                                            cute.Float32(MIN_ONE_MINUS_ALPHA),
-                                            cute.Float32(1.0) - alpha,
+            cur_off = cur * chunk_sz
+            if chunk_start <= warp_max:
+                k = cute.min(chunk_len - 1, warp_max - chunk_start)
+                while k >= 0:
+                    step = chunk_start + k
+                    flat_g = s_fgid[cur_off + k]
+                    if flat_g >= 0:
+                        gm0 = cute.Float32(0.0)
+                        gm1 = cute.Float32(0.0)
+                        gm2 = cute.Float32(0.0)
+                        gq0 = cute.Float32(0.0)
+                        gq1 = cute.Float32(0.0)
+                        gq2 = cute.Float32(0.0)
+                        gq3 = cute.Float32(0.0)
+                        gs0 = cute.Float32(0.0)
+                        gs1 = cute.Float32(0.0)
+                        gs2 = cute.Float32(0.0)
+                        g_op = cute.Float32(0.0)
+                        for c in cutlass.range_constexpr(n_col_stored):
+                            gc_local[c] = cute.Float32(0.0)
+                        any_p = False
+
+                        if step <= last_a[0] or step <= last_a[1]:
+                            sb = (cur_off + k) * fwd_stride
+                            rs00 = s_fwd[sb]
+                            rs01 = s_fwd[sb + 1]
+                            rs02 = s_fwd[sb + 2]
+                            rs10 = s_fwd[sb + 3]
+                            rs11 = s_fwd[sb + 4]
+                            rs12 = s_fwd[sb + 5]
+                            rs20 = s_fwd[sb + 6]
+                            rs21 = s_fwd[sb + 7]
+                            rs22 = s_fwd[sb + 8]
+                            p9 = s_fwd[sb + 9]
+                            p10 = s_fwd[sb + 10]
+                            p11 = s_fwd[sb + 11]
+                            op = s_fwd[sb + 12]
+
+                            acc_vgro0 = cute.Float32(0.0)
+                            acc_vgro1 = cute.Float32(0.0)
+                            acc_vgro2 = cute.Float32(0.0)
+                            acc_gs_raw0 = cute.Float32(0.0)
+                            acc_gs_raw1 = cute.Float32(0.0)
+                            acc_gs_raw2 = cute.Float32(0.0)
+                            gs_hd0 = cute.Float32(0.0)
+                            gs_hd1 = cute.Float32(0.0)
+                            gs_hd2 = cute.Float32(0.0)
+                            avr00 = cute.Float32(0.0)
+                            avr01 = cute.Float32(0.0)
+                            avr02 = cute.Float32(0.0)
+                            avr10 = cute.Float32(0.0)
+                            avr11 = cute.Float32(0.0)
+                            avr12 = cute.Float32(0.0)
+                            avr20 = cute.Float32(0.0)
+                            avr21 = cute.Float32(0.0)
+                            avr22 = cute.Float32(0.0)
+                            avn0 = cute.Float32(0.0)
+                            avn1 = cute.Float32(0.0)
+                            avn2 = cute.Float32(0.0)
+
+                            for p in cutlass.range_constexpr(2):
+                                if step <= last_a[p]:
+                                    rd0 = rd0_a[p]
+                                    rd1 = rd1_a[p]
+                                    rd2 = rd2_a[p]
+                                    d0 = cute.Float32(0.0)
+                                    d1 = cute.Float32(0.0)
+                                    d2_v = cute.Float32(0.0)
+                                    if cutlass.const_expr(pinhole_inline):
+                                        gro0 = p9
+                                        gro1 = p10
+                                        gro2 = p11
+                                    else:
+                                        d0 = ro0_a[p] - p9
+                                        d1 = ro1_a[p] - p10
+                                        d2_v = ro2_a[p] - p11
+                                        gro0 = rs00 * d0 + rs01 * d1 + rs02 * d2_v
+                                        gro1 = rs10 * d0 + rs11 * d1 + rs12 * d2_v
+                                        gro2 = rs20 * d0 + rs21 * d1 + rs22 * d2_v
+                                    grd_r0 = rs00 * rd0 + rs01 * rd1 + rs02 * rd2
+                                    grd_r1 = rs10 * rd0 + rs11 * rd1 + rs12 * rd2
+                                    grd_r2 = rs20 * rd0 + rs21 * rd1 + rs22 * rd2
+                                    grd_inv = cute.rsqrt(
+                                        cute.arch.fmax(
+                                            grd_r0 * grd_r0 + grd_r1 * grd_r1 + grd_r2 * grd_r2,
+                                            cute.Float32(1e-16),
                                         )
                                     )
-                                    T_b = T_a[p] * ra
-                                    T_a[p] = T_b
-                                    fac = alpha * T_b
-                                    va_term = Tf_a[p] * ra * va_bg_a[p]
-                                    hd = cute.Float32(0.0)
-                                    hv0 = cute.Float32(0.0)
-                                    hv1 = cute.Float32(0.0)
-                                    hv2 = cute.Float32(0.0)
-                                    for c in cutlass.range_constexpr(cdim):
-                                        vc = vr[p, c]
-                                        if cutlass.const_expr(use_hit_distance and c == cdim - 1):
-                                            hv0 = s0 * grd0 * t_hit
-                                            hv1 = s1 * grd1 * t_hit
-                                            hv2 = s2 * grd2 * t_hit
-                                            hd = cute.sqrt(hv0 * hv0 + hv1 * hv1 + hv2 * hv2)
-                                            va_term = va_term + (hd * T_b - buf[p, c] * ra) * vc
-                                            buf[p, c] = buf[p, c] + hd * fac
-                                        else:
-                                            cc = col_reg[c]
-                                            gc_local[c] = gc_local[c] + fac * vc
-                                            va_term = va_term + (cc * T_b - buf[p, c] * ra) * vc
-                                            buf[p, c] = buf[p, c] + cc * fac
-
-                                    sign_n = cute.Float32(1.0)
-                                    if cutlass.const_expr(return_normals):
-                                        n_dot = r02 * rd0 + r12 * rd1 + r22 * rd2
-                                        if n_dot > cute.Float32(0.0):
-                                            sign_n = cute.Float32(-1.0)
-                                        nv0 = sign_n * r02
-                                        nv1 = sign_n * r12
-                                        nv2 = sign_n * r22
-                                        va_term = va_term + (
-                                            (nv0 * T_b - bn0_a[p] * ra) * vn0_a[p]
-                                            + (nv1 * T_b - bn1_a[p] * ra) * vn1_a[p]
-                                            + (nv2 * T_b - bn2_a[p] * ra) * vn2_a[p]
-                                        )
-                                        bn0_a[p] = bn0_a[p] + nv0 * fac
-                                        bn1_a[p] = bn1_a[p] + nv1 * fac
-                                        bn2_a[p] = bn2_a[p] + nv2 * fac
-
-                                    v_grd0 = cute.Float32(0.0)
-                                    v_grd1 = cute.Float32(0.0)
-                                    v_grd2 = cute.Float32(0.0)
-                                    v_gro0 = cute.Float32(0.0)
-                                    v_gro1 = cute.Float32(0.0)
-                                    v_gro2 = cute.Float32(0.0)
-                                    if raw_a <= cute.Float32(MAX_ALPHA):
-                                        g_op = g_op + vis * va_term
-                                        v_d2 = cute.Float32(-0.5) * raw_a * va_term
-                                        vcx = cute.Float32(2.0) * v_d2 * cx
-                                        vcy = cute.Float32(2.0) * v_d2 * cy
-                                        vcz = cute.Float32(2.0) * v_d2 * cz
-                                        v_grd0 = gro1 * vcz - gro2 * vcy
-                                        v_grd1 = gro2 * vcx - gro0 * vcz
-                                        v_grd2 = gro0 * vcy - gro1 * vcx
-                                        v_gro0 = vcy * grd2 - vcz * grd1
-                                        v_gro1 = vcz * grd0 - vcx * grd2
-                                        v_gro2 = vcx * grd1 - vcy * grd0
-
-                                    if cutlass.const_expr(use_hit_distance):
-                                        v_hd = fac * vr[p, cdim - 1]
-                                        if hd > cute.Float32(1e-12):
-                                            inv_hd = v_hd * cute.arch.rcp_approx(hd)
-                                            vhv0 = hv0 * inv_hd
-                                            vhv1 = hv1 * inv_hd
-                                            vhv2 = hv2 * inv_hd
-                                            gs0 = gs0 + vhv0 * grd0 * t_hit
-                                            gs1 = gs1 + vhv1 * grd1 * t_hit
-                                            gs2 = gs2 + vhv2 * grd2 * t_hit
-                                            v_grd0 = v_grd0 + vhv0 * s0 * t_hit
-                                            v_grd1 = v_grd1 + vhv1 * s1 * t_hit
-                                            v_grd2 = v_grd2 + vhv2 * s2 * t_hit
-                                            v_thit = (
-                                                vhv0 * s0 * grd0
-                                                + vhv1 * s1 * grd1
-                                                + vhv2 * s2 * grd2
+                                    grd0 = grd_r0 * grd_inv
+                                    grd1 = grd_r1 * grd_inv
+                                    grd2 = grd_r2 * grd_inv
+                                    t_hit = -(grd0 * gro0 + grd1 * gro1 + grd2 * gro2)
+                                    if t_hit >= cute.Float32(0.0):
+                                        cx = grd1 * gro2 - grd2 * gro1
+                                        cy = grd2 * gro0 - grd0 * gro2
+                                        cz = grd0 * gro1 - grd1 * gro0
+                                        dist2 = cx * cx + cy * cy + cz * cz
+                                        vis = cute.exp2(cute.Float32(_NEG_HALF_LOG2E) * dist2)
+                                        raw_a = op * vis
+                                        alpha = cute.arch.fmin(cute.Float32(MAX_ALPHA), raw_a)
+                                        if alpha >= cute.Float32(ALPHA_THRESHOLD):
+                                            any_p = True
+                                            ra = cute.arch.rcp_approx(
+                                                cute.arch.fmax(
+                                                    cute.Float32(MIN_ONE_MINUS_ALPHA),
+                                                    cute.Float32(1.0) - alpha,
+                                                )
                                             )
-                                            v_grd0 = v_grd0 - v_thit * gro0
-                                            v_grd1 = v_grd1 - v_thit * gro1
-                                            v_grd2 = v_grd2 - v_thit * gro2
-                                            v_gro0 = v_gro0 - v_thit * grd0
-                                            v_gro1 = v_gro1 - v_thit * grd1
-                                            v_gro2 = v_gro2 - v_thit * grd2
+                                            T_b = T_a[p] * ra
+                                            T_a[p] = T_b
+                                            fac = alpha * T_b
+                                            va_term = tf_vabg_a[p] * ra
 
-                                    dot_vg = v_grd0 * grd0 + v_grd1 * grd1 + v_grd2 * grd2
-                                    v_grdr0 = (v_grd0 - dot_vg * grd0) * grd_inv
-                                    v_grdr1 = (v_grd1 - dot_vg * grd1) * grd_inv
-                                    v_grdr2 = (v_grd2 - dot_vg * grd2) * grd_inv
+                                            hd = cute.Float32(0.0)
+                                            hv0 = cute.Float32(0.0)
+                                            hv1 = cute.Float32(0.0)
+                                            hv2 = cute.Float32(0.0)
+                                            s0_h = cute.Float32(0.0)
+                                            s1_h = cute.Float32(0.0)
+                                            s2_h = cute.Float32(0.0)
+                                            if cutlass.const_expr(use_hit_distance):
+                                                s0_h = s_fwd[sb + sc_off]
+                                                s1_h = s_fwd[sb + sc_off + 1]
+                                                s2_h = s_fwd[sb + sc_off + 2]
+                                                hv0 = s0_h * grd0 * t_hit
+                                                hv1 = s1_h * grd1 * t_hit
+                                                hv2 = s2_h * grd2 * t_hit
+                                                hd = cute.sqrt(hv0 * hv0 + hv1 * hv1 + hv2 * hv2)
 
-                                    if s0 > cute.Float32(1e-8):
-                                        gs0 = gs0 - (v_gro0 * gro0 + v_grdr0 * grd_r0) * is0
-                                    if s1 > cute.Float32(1e-8):
-                                        gs1 = gs1 - (v_gro1 * gro1 + v_grdr1 * grd_r1) * is1
-                                    if s2 > cute.Float32(1e-8):
-                                        gs2 = gs2 - (v_gro2 * gro2 + v_grdr2 * grd_r2) * is2
+                                            for c in cutlass.range_constexpr(cdim):
+                                                vc = vr[p, c]
+                                                if cutlass.const_expr(
+                                                    use_hit_distance and c == cdim - 1
+                                                ):
+                                                    va_term = (
+                                                        va_term + (hd * T_b - buf[p, c] * ra) * vc
+                                                    )
+                                                    buf[p, c] = buf[p, c] + hd * fac
+                                                else:
+                                                    cc = s_fwd[sb + 13 + c]
+                                                    gc_local[c] = gc_local[c] + fac * vc
+                                                    va_term = (
+                                                        va_term + (cc * T_b - buf[p, c] * ra) * vc
+                                                    )
+                                                    buf[p, c] = buf[p, c] + cc * fac
 
-                                    vrtd0 = v_gro0 * is0
-                                    vrtd1 = v_gro1 * is1
-                                    vrtd2 = v_gro2 * is2
-                                    vrtr0 = v_grdr0 * is0
-                                    vrtr1 = v_grdr1 * is1
-                                    vrtr2 = v_grdr2 * is2
+                                            if cutlass.const_expr(return_normals):
+                                                nr02 = s_fwd[sb + nor_off]
+                                                nr12 = s_fwd[sb + nor_off + 1]
+                                                nr22 = s_fwd[sb + nor_off + 2]
+                                                n_dot = nr02 * rd0 + nr12 * rd1 + nr22 * rd2
+                                                sign_n = (
+                                                    cute.Float32(-1.0)
+                                                    if n_dot > cute.Float32(0.0)
+                                                    else cute.Float32(1.0)
+                                                )
+                                                nv0 = sign_n * nr02
+                                                nv1 = sign_n * nr12
+                                                nv2 = sign_n * nr22
+                                                va_term = va_term + (
+                                                    (nv0 * T_b - bn0_a[p] * ra) * vn0_a[p]
+                                                    + (nv1 * T_b - bn1_a[p] * ra) * vn1_a[p]
+                                                    + (nv2 * T_b - bn2_a[p] * ra) * vn2_a[p]
+                                                )
+                                                bn0_a[p] = bn0_a[p] + nv0 * fac
+                                                bn1_a[p] = bn1_a[p] + nv1 * fac
+                                                bn2_a[p] = bn2_a[p] + nv2 * fac
+                                                avn0 = avn0 + sign_n * fac * vn0_a[p]
+                                                avn1 = avn1 + sign_n * fac * vn1_a[p]
+                                                avn2 = avn2 + sign_n * fac * vn2_a[p]
 
-                                    gm0 = gm0 - (r00 * vrtd0 + r01 * vrtd1 + r02 * vrtd2)
-                                    gm1 = gm1 - (r10 * vrtd0 + r11 * vrtd1 + r12 * vrtd2)
-                                    gm2 = gm2 - (r20 * vrtd0 + r21 * vrtd1 + r22 * vrtd2)
+                                            v_grd0 = cute.Float32(0.0)
+                                            v_grd1 = cute.Float32(0.0)
+                                            v_grd2 = cute.Float32(0.0)
+                                            v_gro0 = cute.Float32(0.0)
+                                            v_gro1 = cute.Float32(0.0)
+                                            v_gro2 = cute.Float32(0.0)
+                                            if raw_a <= cute.Float32(MAX_ALPHA):
+                                                g_op = g_op + vis * va_term
+                                                v_d2 = cute.Float32(-0.5) * raw_a * va_term
+                                                vcx = cute.Float32(2.0) * v_d2 * cx
+                                                vcy = cute.Float32(2.0) * v_d2 * cy
+                                                vcz = cute.Float32(2.0) * v_d2 * cz
+                                                v_grd0 = gro1 * vcz - gro2 * vcy
+                                                v_grd1 = gro2 * vcx - gro0 * vcz
+                                                v_grd2 = gro0 * vcy - gro1 * vcx
+                                                v_gro0 = vcy * grd2 - vcz * grd1
+                                                v_gro1 = vcz * grd0 - vcx * grd2
+                                                v_gro2 = vcx * grd1 - vcy * grd0
 
-                                    vr00 = d0 * vrtd0 + rd0 * vrtr0
-                                    vr01 = d0 * vrtd1 + rd0 * vrtr1
-                                    vr02 = d0 * vrtd2 + rd0 * vrtr2
-                                    vr10 = d1 * vrtd0 + rd1 * vrtr0
-                                    vr11 = d1 * vrtd1 + rd1 * vrtr1
-                                    vr12 = d1 * vrtd2 + rd1 * vrtr2
-                                    vr20 = d2_v * vrtd0 + rd2 * vrtr0
-                                    vr21 = d2_v * vrtd1 + rd2 * vrtr1
-                                    vr22 = d2_v * vrtd2 + rd2 * vrtr2
-                                    if cutlass.const_expr(return_normals):
-                                        vr02 = vr02 + sign_n * fac * vn0_a[p]
-                                        vr12 = vr12 + sign_n * fac * vn1_a[p]
-                                        vr22 = vr22 + sign_n * fac * vn2_a[p]
+                                            if cutlass.const_expr(use_hit_distance):
+                                                v_hd = fac * vr[p, cdim - 1]
+                                                if hd > cute.Float32(1e-12):
+                                                    inv_hd = v_hd * cute.arch.rcp_approx(hd)
+                                                    vhv0 = hv0 * inv_hd
+                                                    vhv1 = hv1 * inv_hd
+                                                    vhv2 = hv2 * inv_hd
+                                                    gs_hd0 = gs_hd0 + vhv0 * grd0 * t_hit
+                                                    gs_hd1 = gs_hd1 + vhv1 * grd1 * t_hit
+                                                    gs_hd2 = gs_hd2 + vhv2 * grd2 * t_hit
+                                                    v_grd0 = v_grd0 + vhv0 * s0_h * t_hit
+                                                    v_grd1 = v_grd1 + vhv1 * s1_h * t_hit
+                                                    v_grd2 = v_grd2 + vhv2 * s2_h * t_hit
+                                                    v_thit = (
+                                                        vhv0 * s0_h * grd0
+                                                        + vhv1 * s1_h * grd1
+                                                        + vhv2 * s2_h * grd2
+                                                    )
+                                                    v_grd0 = v_grd0 - v_thit * gro0
+                                                    v_grd1 = v_grd1 - v_thit * gro1
+                                                    v_grd2 = v_grd2 - v_thit * gro2
+                                                    v_gro0 = v_gro0 - v_thit * grd0
+                                                    v_gro1 = v_gro1 - v_thit * grd1
+                                                    v_gro2 = v_gro2 - v_thit * grd2
 
-                                    vw = cute.Float32(2.0) * (
-                                        -z * vr01
-                                        + y * vr02
-                                        + z * vr10
-                                        - x * vr12
-                                        - y * vr20
-                                        + x * vr21
-                                    )
-                                    vx = cute.Float32(2.0) * (
-                                        y * vr01
-                                        + z * vr02
-                                        + y * vr10
-                                        - cute.Float32(2.0) * x * vr11
-                                        - w * vr12
-                                        + z * vr20
-                                        + w * vr21
-                                        - cute.Float32(2.0) * x * vr22
-                                    )
-                                    vy = cute.Float32(2.0) * (
-                                        -cute.Float32(2.0) * y * vr00
-                                        + x * vr01
-                                        + w * vr02
-                                        + x * vr10
-                                        + z * vr12
-                                        - w * vr20
-                                        + z * vr21
-                                        - cute.Float32(2.0) * y * vr22
-                                    )
-                                    vz = cute.Float32(2.0) * (
-                                        -cute.Float32(2.0) * z * vr00
-                                        - w * vr01
-                                        + x * vr02
-                                        + w * vr10
-                                        - cute.Float32(2.0) * z * vr11
-                                        + y * vr12
-                                        + x * vr20
-                                        + y * vr21
-                                    )
-                                    dot_vq = vw * w + vx * x + vy * y + vz * z
-                                    gq0 = gq0 + (vw - dot_vq * w) * q_inv
-                                    gq1 = gq1 + (vx - dot_vq * x) * q_inv
-                                    gq2 = gq2 + (vy - dot_vq * y) * q_inv
-                                    gq3 = gq3 + (vz - dot_vq * z) * q_inv
+                                            dot_vg = v_grd0 * grd0 + v_grd1 * grd1 + v_grd2 * grd2
+                                            v_grdr0 = (v_grd0 - dot_vg * grd0) * grd_inv
+                                            v_grdr1 = (v_grd1 - dot_vg * grd1) * grd_inv
+                                            v_grdr2 = (v_grd2 - dot_vg * grd2) * grd_inv
 
-                    if cute.arch.vote_any_sync(any_p):
-                        bg_idx = b_idx * n_gauss_per_batch + (flat_g % n_gauss_per_batch)
-                        gm0 = _warp_sum(gm0)
-                        gm1 = _warp_sum(gm1)
-                        gm2 = _warp_sum(gm2)
-                        gq0 = _warp_sum(gq0)
-                        gq1 = _warp_sum(gq1)
-                        gq2 = _warp_sum(gq2)
-                        gq3 = _warp_sum(gq3)
-                        gs0 = _warp_sum(gs0)
-                        gs1 = _warp_sum(gs1)
-                        gs2 = _warp_sum(gs2)
-                        g_op = _warp_sum(g_op)
-                        for c in cutlass.range_constexpr(cdim):
-                            gc_local[c] = _warp_sum(gc_local[c])
-                        if lane == 0:
-                            if gm0 != 0.0:
-                                cute.arch.atomic_add(g_means.iterator + bg_idx * 3, gm0)
-                            if gm1 != 0.0:
-                                cute.arch.atomic_add(g_means.iterator + bg_idx * 3 + 1, gm1)
-                            if gm2 != 0.0:
-                                cute.arch.atomic_add(g_means.iterator + bg_idx * 3 + 2, gm2)
-                            if gq0 != 0.0:
-                                cute.arch.atomic_add(g_quats.iterator + bg_idx * 4, gq0)
-                            if gq1 != 0.0:
-                                cute.arch.atomic_add(g_quats.iterator + bg_idx * 4 + 1, gq1)
-                            if gq2 != 0.0:
-                                cute.arch.atomic_add(g_quats.iterator + bg_idx * 4 + 2, gq2)
-                            if gq3 != 0.0:
-                                cute.arch.atomic_add(g_quats.iterator + bg_idx * 4 + 3, gq3)
-                            if gs0 != 0.0:
-                                cute.arch.atomic_add(g_scales.iterator + bg_idx * 3, gs0)
-                            if gs1 != 0.0:
-                                cute.arch.atomic_add(g_scales.iterator + bg_idx * 3 + 1, gs1)
-                            if gs2 != 0.0:
-                                cute.arch.atomic_add(g_scales.iterator + bg_idx * 3 + 2, gs2)
-                            if g_op != 0.0:
-                                cute.arch.atomic_add(g_opacities.iterator + flat_g, g_op)
-                            for c in cutlass.range_constexpr(cdim):
-                                if gc_local[c] != 0.0:
-                                    cute.arch.atomic_add(
-                                        g_colors.iterator + flat_g * cdim + c, gc_local[c]
-                                    )
-                k -= 1
+                                            acc_vgro0 = acc_vgro0 + v_gro0
+                                            acc_vgro1 = acc_vgro1 + v_gro1
+                                            acc_vgro2 = acc_vgro2 + v_gro2
+                                            acc_gs_raw0 = (
+                                                acc_gs_raw0 + v_gro0 * gro0 + v_grdr0 * grd_r0
+                                            )
+                                            acc_gs_raw1 = (
+                                                acc_gs_raw1 + v_gro1 * gro1 + v_grdr1 * grd_r1
+                                            )
+                                            acc_gs_raw2 = (
+                                                acc_gs_raw2 + v_gro2 * gro2 + v_grdr2 * grd_r2
+                                            )
+                                            if cutlass.const_expr(pinhole_inline):
+                                                avr00 = avr00 + rd0 * v_grdr0
+                                                avr01 = avr01 + rd0 * v_grdr1
+                                                avr02 = avr02 + rd0 * v_grdr2
+                                                avr10 = avr10 + rd1 * v_grdr0
+                                                avr11 = avr11 + rd1 * v_grdr1
+                                                avr12 = avr12 + rd1 * v_grdr2
+                                                avr20 = avr20 + rd2 * v_grdr0
+                                                avr21 = avr21 + rd2 * v_grdr1
+                                                avr22 = avr22 + rd2 * v_grdr2
+                                            else:
+                                                avr00 = avr00 + d0 * v_gro0 + rd0 * v_grdr0
+                                                avr01 = avr01 + d0 * v_gro1 + rd0 * v_grdr1
+                                                avr02 = avr02 + d0 * v_gro2 + rd0 * v_grdr2
+                                                avr10 = avr10 + d1 * v_gro0 + rd1 * v_grdr0
+                                                avr11 = avr11 + d1 * v_gro1 + rd1 * v_grdr1
+                                                avr12 = avr12 + d1 * v_gro2 + rd1 * v_grdr2
+                                                avr20 = avr20 + d2_v * v_gro0 + rd2 * v_grdr0
+                                                avr21 = avr21 + d2_v * v_gro1 + rd2 * v_grdr1
+                                                avr22 = avr22 + d2_v * v_gro2 + rd2 * v_grdr2
 
-        cute.arch.sync_threads()
-        chunk_end = chunk_start
+                            if any_p:
+                                bb = (cur_off + k) * 16
+                                m0 = s_bwd[bb]
+                                m1 = s_bwd[bb + 1]
+                                m2 = s_bwd[bb + 2]
+                                q_inv = s_bwd[bb + 3]
+                                w = s_bwd[bb + 4]
+                                x = s_bwd[bb + 5]
+                                y = s_bwd[bb + 6]
+                                z = s_bwd[bb + 7]
+                                s0 = s_bwd[bb + 8]
+                                s1 = s_bwd[bb + 9]
+                                s2 = s_bwd[bb + 10]
+                                is0 = s_bwd[bb + 11]
+                                is1 = s_bwd[bb + 12]
+                                is2 = s_bwd[bb + 13]
+
+                                r00 = cute.Float32(1.0) - cute.Float32(2.0) * (y * y + z * z)
+                                r01 = cute.Float32(2.0) * (x * y - w * z)
+                                r02 = cute.Float32(2.0) * (x * z + w * y)
+                                r10 = cute.Float32(2.0) * (x * y + w * z)
+                                r11 = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + z * z)
+                                r12 = cute.Float32(2.0) * (y * z - w * x)
+                                r20 = cute.Float32(2.0) * (x * z - w * y)
+                                r21 = cute.Float32(2.0) * (y * z + w * x)
+                                r22 = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + y * y)
+
+                                gs0 = gs_hd0 - (
+                                    acc_gs_raw0 * is0
+                                    if s0 > cute.Float32(1e-8)
+                                    else cute.Float32(0.0)
+                                )
+                                gs1 = gs_hd1 - (
+                                    acc_gs_raw1 * is1
+                                    if s1 > cute.Float32(1e-8)
+                                    else cute.Float32(0.0)
+                                )
+                                gs2 = gs_hd2 - (
+                                    acc_gs_raw2 * is2
+                                    if s2 > cute.Float32(1e-8)
+                                    else cute.Float32(0.0)
+                                )
+
+                                vrtd0 = acc_vgro0 * is0
+                                vrtd1 = acc_vgro1 * is1
+                                vrtd2 = acc_vgro2 * is2
+                                gm0 = -(r00 * vrtd0 + r01 * vrtd1 + r02 * vrtd2)
+                                gm1 = -(r10 * vrtd0 + r11 * vrtd1 + r12 * vrtd2)
+                                gm2 = -(r20 * vrtd0 + r21 * vrtd1 + r22 * vrtd2)
+
+                                if cutlass.const_expr(pinhole_inline):
+                                    dm0 = cam_o0 - m0
+                                    dm1 = cam_o1 - m1
+                                    dm2 = cam_o2 - m2
+                                    vr00 = dm0 * vrtd0 + avr00 * is0
+                                    vr01 = dm0 * vrtd1 + avr01 * is1
+                                    vr02 = dm0 * vrtd2 + avr02 * is2
+                                    vr10 = dm1 * vrtd0 + avr10 * is0
+                                    vr11 = dm1 * vrtd1 + avr11 * is1
+                                    vr12 = dm1 * vrtd2 + avr12 * is2
+                                    vr20 = dm2 * vrtd0 + avr20 * is0
+                                    vr21 = dm2 * vrtd1 + avr21 * is1
+                                    vr22 = dm2 * vrtd2 + avr22 * is2
+                                else:
+                                    vr00 = avr00 * is0
+                                    vr01 = avr01 * is1
+                                    vr02 = avr02 * is2
+                                    vr10 = avr10 * is0
+                                    vr11 = avr11 * is1
+                                    vr12 = avr12 * is2
+                                    vr20 = avr20 * is0
+                                    vr21 = avr21 * is1
+                                    vr22 = avr22 * is2
+
+                                if cutlass.const_expr(return_normals):
+                                    vr02 = vr02 + avn0
+                                    vr12 = vr12 + avn1
+                                    vr22 = vr22 + avn2
+
+                                vw = cute.Float32(2.0) * (
+                                    -z * vr01 + y * vr02 + z * vr10 - x * vr12 - y * vr20 + x * vr21
+                                )
+                                vx = cute.Float32(2.0) * (
+                                    y * vr01
+                                    + z * vr02
+                                    + y * vr10
+                                    - cute.Float32(2.0) * x * vr11
+                                    - w * vr12
+                                    + z * vr20
+                                    + w * vr21
+                                    - cute.Float32(2.0) * x * vr22
+                                )
+                                vy = cute.Float32(2.0) * (
+                                    -cute.Float32(2.0) * y * vr00
+                                    + x * vr01
+                                    + w * vr02
+                                    + x * vr10
+                                    + z * vr12
+                                    - w * vr20
+                                    + z * vr21
+                                    - cute.Float32(2.0) * y * vr22
+                                )
+                                vz = cute.Float32(2.0) * (
+                                    -cute.Float32(2.0) * z * vr00
+                                    - w * vr01
+                                    + x * vr02
+                                    + w * vr10
+                                    - cute.Float32(2.0) * z * vr11
+                                    + y * vr12
+                                    + x * vr20
+                                    + y * vr21
+                                )
+                                dot_vq = vw * w + vx * x + vy * y + vz * z
+                                gq0 = (vw - dot_vq * w) * q_inv
+                                gq1 = (vx - dot_vq * x) * q_inv
+                                gq2 = (vy - dot_vq * y) * q_inv
+                                gq3 = (vz - dot_vq * z) * q_inv
+
+                        if cute.arch.vote_any_sync(any_p):
+                            vals = [gm0, gm1, gm2, gq0, gq1, gq2, gq3, gs0, gs1, gs2, g_op]
+                            for c in cutlass.range_constexpr(n_col_stored):
+                                vals.append(gc_local[c])
+                            for _ in cutlass.range_constexpr(n_fields, 16):
+                                vals.append(cute.Float32(0.0))
+                            red_v = half2.warp_sums(vals, lane)
+                            wslot = warp * chunk_sz + k
+                            if lane == 0:
+                                s_whit[wslot] = cutlass.Int32(1)
+                            if (lane & 1) == 0:
+                                f_idx = lane >> 1
+                                if f_idx < n_fields:
+                                    s_wgrad[wslot * n_fields + f_idx] = red_v
+                    k -= 1
+
+            if has_next:
+                cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_threads()
+
+            if lane < chunk_len:
+                h0 = s_whit[lane]
+                h1 = s_whit[chunk_sz + lane]
+                h2 = s_whit[2 * chunk_sz + lane]
+                h3 = s_whit[3 * chunk_sz + lane]
+                if h0 != 0 or h1 != 0 or h2 != 0 or h3 != 0:
+                    fg_out = s_fgid[cur_off + lane]
+                    if fg_out >= 0:
+                        bg_out = s_bgid[cur_off + lane]
+                        w0 = lane * n_fields
+                        w1 = (chunk_sz + lane) * n_fields
+                        w2 = (2 * chunk_sz + lane) * n_fields
+                        w3 = (3 * chunk_sz + lane) * n_fields
+                        if warp == 0:
+                            _flush_4w_field(
+                                g_means.iterator + bg_out * 3,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                0,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                            _flush_4w_field(
+                                g_means.iterator + bg_out * 3 + 1,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                1,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                            _flush_4w_field(
+                                g_means.iterator + bg_out * 3 + 2,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                2,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                            _flush_4w_field(
+                                g_opacities.iterator + fg_out,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                10,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                        elif warp == 1:
+                            _flush_4w_field(
+                                g_quats.iterator + bg_out * 4,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                3,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                            _flush_4w_field(
+                                g_quats.iterator + bg_out * 4 + 1,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                4,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                            _flush_4w_field(
+                                g_quats.iterator + bg_out * 4 + 2,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                5,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                            _flush_4w_field(
+                                g_quats.iterator + bg_out * 4 + 3,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                6,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                        elif warp == 2:
+                            _flush_4w_field(
+                                g_scales.iterator + bg_out * 3,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                7,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                            _flush_4w_field(
+                                g_scales.iterator + bg_out * 3 + 1,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                8,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                            _flush_4w_field(
+                                g_scales.iterator + bg_out * 3 + 2,
+                                s_wgrad,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                9,
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                        else:
+                            for c in cutlass.range_constexpr(n_col_stored):
+                                _flush_4w_field(
+                                    g_colors.iterator + fg_out * cdim + c,
+                                    s_wgrad,
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    11 + c,
+                                    h0,
+                                    h1,
+                                    h2,
+                                    h3,
+                                )
+
+            if has_next:
+                cute.arch.sync_threads()
+                s_whit[tid] = cutlass.Int32(0)
+                cute.arch.sync_warp()
+
+            cur = nxt
+            chunk_end = next_end
+            chunk_start = next_start
+            chunk_len = next_len
 
 
 @cute.jit
@@ -1697,6 +2488,8 @@ def launch_forward_eval3d(
     out_final_t: cute.Tensor,
     out_last_local: cute.Tensor,
     out_counts: cute.Tensor,
+    out_packed_fwd: cute.Tensor,
+    out_packed_bwd: cute.Tensor,
     *,
     n_images: int,
     n_cameras: int,
@@ -1715,47 +2508,103 @@ def launch_forward_eval3d(
     pinhole_inline: cutlass.Constexpr,
     has_pair_count: cutlass.Constexpr,
     save_bwd_state: cutlass.Constexpr,
+    use_aos: cutlass.Constexpr,
+    fwd_stride: cutlass.Constexpr,
 ):
-    block_sz: cutlass.Constexpr = max(32, min(256, tile_size * tile_size))
-    _forward_eval3d_kernel(
-        means,
-        quats,
-        scales,
-        colors,
-        opacities,
-        ray_o,
-        ray_d,
-        ray_valid,
-        offsets,
-        flatten_ids,
-        backgrounds,
-        masks,
-        pair_count,
-        out_rgb,
-        out_alpha,
-        out_normals,
-        out_final_t,
-        out_last_local,
-        out_counts,
-        n_images,
-        n_cameras,
-        n_gauss_per_batch,
-        width,
-        height,
-        tile_size,
-        tiles_x,
-        tiles_y,
-        n_isects,
-        cdim,
-        has_bg,
-        has_mask,
-        use_hit_distance,
-        return_normals,
-        pinhole_inline,
-        has_pair_count,
-        save_bwd_state,
-        block_sz,
-    ).launch(grid=[n_images * tiles_x * tiles_y, 1, 1], block=[block_sz, 1, 1], stream=stream)
+    in_count = n_images * n_gauss_per_batch
+    if cutlass.const_expr(use_aos) and in_count > 0 and n_isects > 0:
+        _pack_aos_eval3d_kernel(
+            means,
+            quats,
+            scales,
+            colors,
+            opacities,
+            ray_o,
+            out_packed_fwd,
+            out_packed_bwd,
+            in_count,
+            n_cameras,
+            n_gauss_per_batch,
+            cdim,
+            use_hit_distance,
+            return_normals,
+            pinhole_inline,
+            save_bwd_state,
+            fwd_stride,
+        ).launch(grid=[(in_count + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
+        _forward_eval3d_multipix_kernel(
+            out_packed_fwd,
+            ray_o,
+            ray_d,
+            ray_valid,
+            offsets,
+            flatten_ids,
+            backgrounds,
+            masks,
+            pair_count,
+            out_rgb,
+            out_alpha,
+            out_normals,
+            out_final_t,
+            out_last_local,
+            out_counts,
+            n_images,
+            width,
+            height,
+            tiles_x,
+            tiles_y,
+            n_isects,
+            cdim,
+            has_bg,
+            has_mask,
+            use_hit_distance,
+            return_normals,
+            pinhole_inline,
+            has_pair_count,
+            save_bwd_state,
+            fwd_stride,
+        ).launch(grid=[n_images * tiles_x * tiles_y, 1, 1], block=[128, 1, 1], stream=stream)
+    else:
+        block_sz: cutlass.Constexpr = max(32, min(256, tile_size * tile_size))
+        _forward_eval3d_kernel(
+            means,
+            quats,
+            scales,
+            colors,
+            opacities,
+            ray_o,
+            ray_d,
+            ray_valid,
+            offsets,
+            flatten_ids,
+            backgrounds,
+            masks,
+            pair_count,
+            out_rgb,
+            out_alpha,
+            out_normals,
+            out_final_t,
+            out_last_local,
+            out_counts,
+            n_images,
+            n_cameras,
+            n_gauss_per_batch,
+            width,
+            height,
+            tile_size,
+            tiles_x,
+            tiles_y,
+            n_isects,
+            cdim,
+            has_bg,
+            has_mask,
+            use_hit_distance,
+            return_normals,
+            pinhole_inline,
+            has_pair_count,
+            save_bwd_state,
+            block_sz,
+        ).launch(grid=[n_images * tiles_x * tiles_y, 1, 1], block=[block_sz, 1, 1], stream=stream)
 
 
 @cute.kernel
@@ -1774,29 +2623,19 @@ def _zero_eval3d_grads_kernel(
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
-    idx = bidx * 256 + tid
+    i = bidx * 256 + tid
     z = cute.Float32(0.0)
-    if idx < bn_count:
-        g_means[idx * 3] = z
-        g_means[idx * 3 + 1] = z
-        g_means[idx * 3 + 2] = z
-        g_quats[idx * 4] = z
-        g_quats[idx * 4 + 1] = z
-        g_quats[idx * 4 + 2] = z
-        g_quats[idx * 4 + 3] = z
-        g_scales[idx * 3] = z
-        g_scales[idx * 3 + 1] = z
-        g_scales[idx * 3 + 2] = z
-    if idx < in_count:
-        g_opacities[idx] = z
-        base = idx * cdim
-        for c in cutlass.range_constexpr(cdim):
-            g_colors[base + c] = z
+    if bn_count > 0:
+        _zero_vec4(g_means, bn_count * 3, i, z)
+        _zero_vec4(g_quats, bn_count * 4, i, z)
+        _zero_vec4(g_scales, bn_count * 3, i, z)
+    if in_count > 0:
+        _zero_vec4(g_opacities, in_count, i, z)
+        _zero_vec4(g_colors, in_count * cdim, i, z)
     if cutlass.const_expr(has_bg):
-        if idx < bg_count:
-            g_bg[idx] = z
+        _zero_vec4(g_bg, bg_count, i, z)
     else:
-        if idx == 0:
+        if i == 0:
             g_bg[0] = z
 
 
@@ -1808,6 +2647,8 @@ def launch_backward_eval3d(
     scales: cute.Tensor,
     colors: cute.Tensor,
     opacities: cute.Tensor,
+    packed_fwd: cute.Tensor,
+    packed_bwd: cute.Tensor,
     ray_o: cute.Tensor,
     ray_d: cute.Tensor,
     ray_valid: cute.Tensor,
@@ -1844,9 +2685,12 @@ def launch_backward_eval3d(
     use_hit_distance: cutlass.Constexpr,
     return_normals: cutlass.Constexpr,
     pinhole_inline: cutlass.Constexpr,
+    use_aos: cutlass.Constexpr,
+    fwd_stride: cutlass.Constexpr,
 ):
     bg_z = n_images * cdim if cutlass.const_expr(has_bg) else 1
-    z_grid = (bn_count + in_count + bg_z + 255) // 256
+    max_z = max(bn_count * 4, in_count * cdim, bg_z)
+    z_grid = max(((max_z + 3) // 4 + 255) // 256, 1)
     _zero_eval3d_grads_kernel(
         g_means,
         g_quats,
@@ -1861,16 +2705,11 @@ def launch_backward_eval3d(
         has_bg,
     ).launch(grid=[z_grid, 1, 1], block=[256, 1, 1], stream=stream)
 
-    if n_isects > 0:
-        if cutlass.const_expr(tile_size == 16 and cdim <= 4):
-            n_w: cutlass.Constexpr = 4
-            ppt: cutlass.Constexpr = 2
-            _backward_eval3d_multipix_kernel(
-                means,
-                quats,
-                scales,
-                colors,
-                opacities,
+    if n_isects > 0 or has_bg:
+        if cutlass.const_expr(use_aos):
+            _backward_eval3d_fused_kernel(
+                packed_fwd,
+                packed_bwd,
                 ray_o,
                 ray_d,
                 ray_valid,
@@ -1889,25 +2728,20 @@ def launch_backward_eval3d(
                 g_colors,
                 g_opacities,
                 g_bg,
-                n_images,
                 n_cameras,
                 n_gauss_per_batch,
                 width,
                 height,
                 tiles_x,
                 tiles_y,
-                n_isects,
                 cdim,
                 has_bg,
                 has_mask,
                 use_hit_distance,
                 return_normals,
                 pinhole_inline,
-                n_w,
-                ppt,
-            ).launch(
-                grid=[n_images * tiles_x * tiles_y, 1, 1], block=[n_w * 32, 1, 1], stream=stream
-            )
+                fwd_stride,
+            ).launch(grid=[n_images * tiles_x * tiles_y, 1, 1], block=[128, 1, 1], stream=stream)
         else:
             block_sz: cutlass.Constexpr = max(32, tile_size * tile_size)
             _backward_eval3d_kernel(
@@ -1957,6 +2791,7 @@ def launch_backward_eval3d(
 
 @functools.lru_cache(maxsize=256)
 def _get_eval3d_fwd_call(
+    B: int,
     n_imgs: int,
     C: int,
     N: int,
@@ -1978,6 +2813,12 @@ def _get_eval3d_fwd_call(
     from cutlass.jax import cutlass_call
 
     pixels = n_imgs * height * width
+    bn_count = B * N
+    in_count = n_imgs * N
+    use_aos = _should_use_aos_eval3d(tile_size, cdim, bn_count, in_count, n_isects, save_bwd_state)
+    fwd_stride = _eval3d_fwd_stride(cdim, use_hit_distance, return_normals) if use_aos else 16
+    packed_fwd_elems = in_count * fwd_stride if use_aos else 1
+    packed_bwd_elems = bn_count * 16 if (use_aos and save_bwd_state) else 1
     return cutlass_call(
         launch_forward_eval3d,
         compile_key=launch_forward_eval3d,
@@ -1988,6 +2829,8 @@ def _get_eval3d_fwd_call(
             jax.ShapeDtypeStruct((pixels if save_bwd_state else 1,), jnp.float32),
             jax.ShapeDtypeStruct((pixels,), jnp.int32),
             jax.ShapeDtypeStruct((pixels,), jnp.int32),
+            jax.ShapeDtypeStruct((packed_fwd_elems,), jnp.float32),
+            jax.ShapeDtypeStruct((packed_bwd_elems,), jnp.float32),
         ),
         use_static_tensors=True,
         n_images=n_imgs,
@@ -2007,6 +2850,8 @@ def _get_eval3d_fwd_call(
         pinhole_inline=pinhole_inline,
         has_pair_count=has_pair_count,
         save_bwd_state=save_bwd_state,
+        use_aos=use_aos,
+        fwd_stride=fwd_stride,
     )
 
 
@@ -2033,6 +2878,8 @@ def _get_eval3d_bwd_call(
 
     bn_alloc = max(B * N, 1)
     in_alloc = max(n_imgs * N, 1)
+    use_aos = _should_use_aos_eval3d(tile_size, cdim, B * N, n_imgs * N, n_isects, True)
+    fwd_stride = _eval3d_fwd_stride(cdim, use_hit_distance, return_normals) if use_aos else 16
     return cutlass_call(
         launch_backward_eval3d,
         compile_key=launch_backward_eval3d,
@@ -2062,6 +2909,8 @@ def _get_eval3d_bwd_call(
         use_hit_distance=use_hit_distance,
         return_normals=return_normals,
         pinhole_inline=pinhole_inline,
+        use_aos=use_aos,
+        fwd_stride=fwd_stride,
     )
 
 
@@ -2101,8 +2950,8 @@ def _eval3d_cute_op(
     pinhole_inline: bool,
     has_pair_count: bool,
 ):
-    del B
     fwd = _get_eval3d_fwd_call(
+        B,
         n_imgs,
         C,
         N,
@@ -2121,7 +2970,7 @@ def _eval3d_cute_op(
         has_pair_count,
         False,
     )
-    rgb, alpha, rnor, _, last_local, cnt = fwd(
+    rgb, alpha, rnor, _, last_local, cnt, _, _ = fwd(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
         s_bn.reshape(-1),
@@ -2177,8 +3026,8 @@ def _eval3d_cute_fwd(
     pinhole_inline,
     has_pair_count,
 ):
-    del B
     fwd = _get_eval3d_fwd_call(
+        B,
         n_imgs,
         C,
         N,
@@ -2197,7 +3046,7 @@ def _eval3d_cute_fwd(
         has_pair_count,
         True,
     )
-    rgb, alpha, rnor, final_t, last_local, cnt = fwd(
+    rgb, alpha, rnor, final_t, last_local, cnt, packed_fwd, packed_bwd = fwd(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
         s_bn.reshape(-1),
@@ -2212,6 +3061,14 @@ def _eval3d_cute_fwd(
         msk_a,
         pc_a,
     )
+    use_aos = _should_use_aos_eval3d(tile_size, cdim, B * N, n_imgs * N, n_isects, True)
+    dummy1 = jnp.zeros((1,), dtype=jnp.float32)
+    if use_aos:
+        saved_soa = (dummy1, dummy1, dummy1, dummy1, dummy1)
+    else:
+        saved_soa = (m_bn, q_bn, s_bn, col_in, opa_in)
+        packed_fwd = dummy1
+        packed_bwd = dummy1
     return (
         rgb.reshape(n_imgs, height, width, cdim),
         alpha.reshape(n_imgs, height, width, 1),
@@ -2219,11 +3076,9 @@ def _eval3d_cute_fwd(
         last_local,
         cnt,
     ), (
-        m_bn,
-        q_bn,
-        s_bn,
-        col_in,
-        opa_in,
+        *saved_soa,
+        packed_fwd,
+        packed_bwd,
         bg,
         ro_a,
         rd_a,
@@ -2264,6 +3119,8 @@ def _eval3d_cute_bwd(
         s_bn,
         col_in,
         opa_in,
+        packed_fwd,
+        packed_bwd,
         bg,
         ro_a,
         rd_a,
@@ -2299,6 +3156,8 @@ def _eval3d_cute_bwd(
         s_bn.reshape(-1),
         col_in.reshape(-1),
         opa_in.reshape(-1),
+        packed_fwd,
+        packed_bwd,
         ro_a,
         rd_a,
         rv_a,
