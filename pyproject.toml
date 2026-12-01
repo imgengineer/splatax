@@ -20,6 +20,15 @@ dependencies = [
     "viser>=1.1.1",
 ]
 
+[project.optional-dependencies]
+ncore = [
+    "universal-pathlib",
+    "zarr<3",
+    "cbor2",
+    "simplejpeg",
+    "dataclasses-json",
+]
+
 [project.scripts]
 splatax-train = "splatax.training.trainer:main"
 splatax-view = "splatax.viewer:main"

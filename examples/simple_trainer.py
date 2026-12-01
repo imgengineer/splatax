@@ -5,16 +5,19 @@
 """3DGS & 3DGUT multi-view trainer in JAX + Flax NNX (port of gsplat simple_trainer.py).
 
 Supports:
-- COLMAP datasets (``--data_dir``) OR a built-in synthetic multi-view scene when
-  ``--data_dir`` is omitted.
+- COLMAP datasets (``--data_type colmap --data_dir ...``), NVIDIA NCore v4
+  captures (``--data_type ncore --data_dir /path/to/sequence.json``), OR a
+  built-in synthetic multi-view scene when ``--data_dir`` is omitted.
 - ``DefaultStrategy`` and ``MCMCStrategy`` with ``SelectiveAdam``.
-- Classic 3DGS (``--with_ut`` off) and 3DGUT / Eval3D (``--with_ut --with_eval3d``).
+- Classic 3DGS (``--with_ut`` off) and 3DGUT / Eval3D (``--with_ut --with_eval3d``;
+  auto-enabled for NCore FTheta/Fisheye/distorted cameras).
 - Optional per-view 3D Bilateral Grid (``--use_bilateral_grid``) via ``examples/lib_bilagrid.py``.
 - Optional ``PngCompression`` export and ``.ply`` / ``.npz`` checkpoint saving.
 
 Usage:
     uv run python examples/simple_trainer.py --max_steps 100
     uv run python examples/simple_trainer.py --data_dir data/garden --strategy mcmc --max_steps 30000
+    uv run python examples/simple_trainer.py --data_type ncore --data_dir seq.json --ncore_camera_ids camera_front --with_ut --with_eval3d
     uv run python examples/simple_trainer.py --with_ut --with_eval3d --use_bilateral_grid
 """
 
@@ -24,7 +27,7 @@ import argparse
 import math
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -50,6 +53,7 @@ from splatax import (  # noqa: E402
     rasterization,
 )
 from splatax.io_manager.colmap import load_colmap_images, load_colmap_points  # noqa: E402
+from splatax.io_manager.ncore import CameraRenderData, NCoreDataset, NCoreParser  # noqa: E402
 from splatax.losses import (  # noqa: E402
     fused_l1_ssim_loss,
     opacity_reg_loss,
@@ -61,9 +65,18 @@ from splatax.training.trainer import create_splats_from_points  # noqa: E402
 
 @dataclass
 class Config:
+    data_type: Literal["colmap", "ncore"] = "colmap"
     data_dir: Path | None = None
     images: str = "images"
     resolution: int = 4
+    data_factor: float = 1.0
+    ncore_camera_ids: list[str] = field(default_factory=list)
+    ncore_lidar_ids: list[str] = field(default_factory=list)
+    ncore_seek_offset_sec: float | None = None
+    ncore_duration_sec: float | None = None
+    ncore_max_lidar_points: int = 500_000
+    ncore_normalize_world_space: bool = False
+    ncore_rolling_shutter: bool = False
     result_dir: Path = Path("results/simple_trainer")
     max_steps: int = 1000
     sh_degree: int = 3
@@ -142,7 +155,28 @@ def _make_synthetic_dataset(
 
 def _load_dataset(cfg: Config):
     if cfg.data_dir is None:
-        return _make_synthetic_dataset(seed=cfg.seed)
+        views, pts, cols, scale = _make_synthetic_dataset(seed=cfg.seed)
+        return views, None, None, pts, cols, scale
+
+    if cfg.data_type == "ncore":
+        parser = NCoreParser(
+            meta_json_path=cfg.data_dir,
+            factor=1.0 / cfg.data_factor if cfg.data_factor > 1 else 1.0,
+            camera_ids=cfg.ncore_camera_ids or None,
+            lidar_ids=cfg.ncore_lidar_ids or None,
+            seek_offset_sec=cfg.ncore_seek_offset_sec,
+            duration_sec=cfg.ncore_duration_sec,
+            max_lidar_points=cfg.ncore_max_lidar_points,
+            normalize_world_space=cfg.ncore_normalize_world_space,
+            seed=cfg.seed,
+        )
+        trainset = NCoreDataset(parser, split="train", normalize_image=True)
+        cam_data = [parser.camera_render_data[cid] for cid in parser.camera_ids]
+        pts = jnp.asarray(parser.points, dtype=jnp.float32)
+        cols = jnp.asarray(parser.points_rgb, dtype=jnp.float32) / 255.0
+        scene_scale = max(parser.scene_scale * 1.1, 1.0)
+        return None, trainset, cam_data, pts, cols, scene_scale
+
     frames = load_colmap_images(cfg.data_dir, cfg.images, resolution=cfg.resolution)
     pts, cols = load_colmap_points(cfg.data_dir)
     views = []
@@ -155,11 +189,12 @@ def _load_dataset(cfg: Config):
         cam_centers.append(np.asarray(f.camera.center, dtype=np.float32))
     centers = np.stack(cam_centers, axis=0)
     scene_scale = max(float(np.linalg.norm(centers - centers.mean(axis=0), axis=-1).max()), 1.0)
-    return views, jnp.asarray(pts), jnp.asarray(cols), scene_scale
+    return views, None, None, jnp.asarray(pts), jnp.asarray(cols), scene_scale
 
 
 def run_training(cfg: Config) -> dict[str, float]:
-    views, init_pts, init_rgb, scene_scale = _load_dataset(cfg)
+    views, ncore_trainset, ncore_cam_data, init_pts, init_rgb, scene_scale = _load_dataset(cfg)
+    num_views = len(ncore_trainset) if ncore_trainset is not None else len(views)
     scene = create_splats_from_points(
         init_pts,
         init_rgb,
@@ -192,7 +227,7 @@ def run_training(cfg: Config) -> dict[str, float]:
         else strategy.initialize_state(scene_scale=scene_scale)
     )
 
-    bil_grids = BilateralGrid(num=len(views)) if cfg.use_bilateral_grid else None
+    bil_grids = BilateralGrid(num=num_views) if cfg.use_bilateral_grid else None
     bil_opt = nnx.Optimizer(bil_grids, optax.adam(2e-3), wrt=nnx.Param) if bil_grids else None
 
     t0 = time.perf_counter()
@@ -201,14 +236,42 @@ def run_training(cfg: Config) -> dict[str, float]:
     last_ssim = 0.0
 
     for step in range(cfg.max_steps):
-        view_idx = step % len(views)
-        viewmats, Ks, target_rgb = views[view_idx]
+        view_idx = step % num_views
+        cam_render: CameraRenderData | None = None
+        viewmats_rs = None
+        valid_mask = None
+        if ncore_trainset is not None:
+            sample = ncore_trainset[view_idx]
+            viewmats = jnp.asarray(sample["viewmat"][None], dtype=jnp.float32)
+            Ks = jnp.asarray(sample["K"][None], dtype=jnp.float32)
+            target_rgb = jnp.asarray(sample["image"][None], dtype=jnp.float32)
+            if "mask" in sample:
+                valid_mask = jnp.asarray(sample["mask"][None], dtype=jnp.bool_)
+            assert ncore_cam_data is not None
+            cam_render = ncore_cam_data[sample["camera_idx"]]
+            if cfg.ncore_rolling_shutter:
+                viewmats_rs = jnp.asarray(sample["viewmat_end"][None], dtype=jnp.float32)
+        else:
+            assert views is not None
+            viewmats, Ks, target_rgb = views[view_idx]
+
         height, width = int(target_rgb.shape[1]), int(target_rgb.shape[2])
         sh_degree = min(step // max(cfg.sh_degree_interval, 1), cfg.sh_degree)
         n = scene.num_gaussians()
 
+        extra_rast_kwargs = (
+            cam_render.to_rasterization_kwargs(use_rolling_shutter=cfg.ncore_rolling_shutter)
+            if cam_render is not None
+            else {}
+        )
+        use_ut = cfg.with_ut or (cam_render is not None and cam_render.requires_ut)
+        use_eval3d = cfg.with_eval3d or (cam_render is not None and cam_render.requires_ut)
+        effective_packed = cfg.packed and not (use_ut or use_eval3d)
+        if viewmats_rs is not None:
+            extra_rast_kwargs["viewmats_rs"] = viewmats_rs
+
         raw_params = {k: v.get_value() for k, v in scene.splats.items()}
-        carrier = jnp.zeros((1, n, 2), dtype=jnp.float32) if not cfg.packed else None
+        carrier = jnp.zeros((1, n, 2), dtype=jnp.float32) if not effective_packed else None
         bil_graphdef, bil_state = (
             nnx.split(bil_grids, nnx.Param) if bil_grids is not None else (None, None)
         )
@@ -233,14 +296,16 @@ def run_training(cfg: Config) -> dict[str, float]:
                 width=width,
                 height=height,
                 sh_degree=sh_degree,
-                packed=cfg.packed,
+                packed=effective_packed,
                 absgrad=cfg.absgrad,
-                rasterize_mode="antialiased" if cfg.antialiased else "classic",
-                with_ut=cfg.with_ut,
-                with_eval3d=cfg.with_eval3d,
+                rasterize_mode="antialiased" if (cfg.antialiased and not use_ut) else "classic",
+                with_ut=use_ut,
+                with_eval3d=use_eval3d,
                 means2d_grad_carrier=c_m2d,
+                **extra_rast_kwargs,
             )
             pred = renders
+            target = target_rgb
             tv = jnp.zeros((), dtype=jnp.float32)
             if bil_graphdef is not None and b_state is not None:
                 bg_mod = nnx.merge(bil_graphdef, b_state)
@@ -249,7 +314,10 @@ def run_training(cfg: Config) -> dict[str, float]:
                 )
                 pred = sliced["rgb"][None]
                 tv = cfg.bilateral_grid_tv_weight * bg_mod.tv_loss()
-            loss = fused_l1_ssim_loss(pred, target_rgb, ssim_lambda=cfg.ssim_lambda) + tv
+            if valid_mask is not None:
+                pred = jnp.where(valid_mask[..., None], pred, 0.0)
+                target = jnp.where(valid_mask[..., None], target, 0.0)
+            loss = fused_l1_ssim_loss(pred, target, ssim_lambda=cfg.ssim_lambda) + tv
             if cfg.opacity_reg > 0.0:
                 loss = loss + cfg.opacity_reg * opacity_reg_loss(p_dict["opacities"])
             if cfg.scale_reg > 0.0:
@@ -267,7 +335,7 @@ def run_training(cfg: Config) -> dict[str, float]:
 
         radii = info.get("radii")
         if radii is not None:
-            if cfg.packed and "gaussian_ids" in info:
+            if effective_packed and "gaussian_ids" in info:
                 vis = jnp.zeros((n,), dtype=jnp.bool_).at[info["gaussian_ids"]].set(True)
             else:
                 vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
@@ -297,7 +365,7 @@ def run_training(cfg: Config) -> dict[str, float]:
                 strategy_state,
                 step,
                 info,
-                packed=cfg.packed,
+                packed=effective_packed,
                 scene=scene,
             )
 
@@ -340,9 +408,18 @@ def run_training(cfg: Config) -> dict[str, float]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="3DGS / 3DGUT trainer in JAX + Flax NNX.")
+    parser.add_argument("--data_type", choices=["colmap", "ncore"], default="colmap")
     parser.add_argument("--data_dir", type=Path, default=None)
     parser.add_argument("--images", type=str, default="images")
     parser.add_argument("--resolution", type=int, default=4)
+    parser.add_argument("--data_factor", type=float, default=1.0)
+    parser.add_argument("--ncore_camera_ids", nargs="*", default=[])
+    parser.add_argument("--ncore_lidar_ids", nargs="*", default=[])
+    parser.add_argument("--ncore_seek_offset_sec", type=float, default=None)
+    parser.add_argument("--ncore_duration_sec", type=float, default=None)
+    parser.add_argument("--ncore_max_lidar_points", type=int, default=500_000)
+    parser.add_argument("--ncore_normalize_world_space", action="store_true")
+    parser.add_argument("--ncore_rolling_shutter", action="store_true")
     parser.add_argument("--result_dir", type=Path, default=Path("results/simple_trainer"))
     parser.add_argument("--max_steps", type=int, default=200)
     parser.add_argument("--sh_degree", type=int, default=3)

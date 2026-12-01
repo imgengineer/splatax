@@ -343,7 +343,11 @@ def _masked_lidar_loss(
         return jnp.mean(_apply_loss_fn(loss_fn, p_flat, g_flat))
     m = jnp.asarray(valid_mask).reshape(-1).astype(jnp.bool_)
     cnt = jnp.sum(m)
-    elem = jnp.where(m, _apply_loss_fn(loss_fn, p_flat, g_flat), 0.0)
+    # Sanitize masked-out targets/predictions before differentiation so NaN
+    # placeholders on invalid LiDAR rays never poison reverse-mode gradients.
+    p_safe = jnp.where(m, p_flat, 0.0)
+    g_safe = jnp.where(m, g_flat, 0.0)
+    elem = jnp.where(m, _apply_loss_fn(loss_fn, p_safe, g_safe), 0.0)
     return jnp.where(cnt > 0, jnp.sum(elem) / jnp.maximum(cnt, 1), jnp.sum(p_flat) * 0.0)
 
 
