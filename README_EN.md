@@ -204,4 +204,4 @@ uv run ruff check src tests examples && uv run ruff format --check src tests exa
 
 ## License & Acknowledgments
 
-Licensed under **Apache-2.0**. Incorporates portions derived from upstream [gsplat](https://github.com/nerfstudio-project/gsplat) (Apache-2.0) and LiteGS `fused_ssim` (MIT).
+Licensed under **[Apache-2.0](LICENSE)**. Incorporates portions derived from upstream [gsplat](https://github.com/nerfstudio-project/gsplat) (Apache-2.0) and LiteGS `fused_ssim` (MIT).

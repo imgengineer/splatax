@@ -3,6 +3,8 @@ name = "splatax"
 version = "1.6.0"
 description = "Complete JAX, Flax NNX, CuTe DSL, and Pallas Mosaic GPU implementation of gsplat (2DGS, 3DGS, 3DGUT, 4DGS, LiDAR)"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "chex>=0.1.92",
