@@ -26,7 +26,7 @@
 
 ## News
 
-### v1.6.0
+### v0.1.0
 
 Full feature parity with upstream `gsplat 1.6.0`, engineered for JAX / XLA and CUDA 13:
 
