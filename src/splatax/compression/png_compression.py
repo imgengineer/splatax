@@ -227,35 +227,58 @@ def _decompress_npz(compress_dir: str, param_name: str, meta: Dict[str, Any]) ->
 
 
 def _fit_kmeans(
-    x: np.ndarray, n_clusters: int, max_iter: int = 15, seed: int = 0
+    x: np.ndarray,
+    n_clusters: int,
+    max_iter: int = 15,
+    seed: int = 0,
+    max_work_bytes: int = 16 * 1024 * 1024,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Deterministic Lloyd/mini-batch K-means in pure NumPy (no TorchPQ dep)."""
+    """Memory-bounded Mini-Batch L1 (Manhattan) K-means using ``scipy.spatial.distance.cdist``.
+
+    Avoids materializing 3D ``(B, K, D)`` broadcast tensors (which previously exceeded
+    1.5 GB for SH3 ``D=45`` on million-point scenes): ``cdist`` computes Manhattan
+    distances directly in C with O(pts_chunk * cent_chunk) peak working memory bounded
+    by ``max_work_bytes`` (default 16 MiB).
+    """
+    from scipy.spatial.distance import cdist
+
+    x = np.ascontiguousarray(x, dtype=np.float32)
     n_samples, dim = x.shape
     k = min(int(n_clusters), n_samples)
-    rng = np.random.default_rng(seed)
-    init_idx = rng.choice(n_samples, size=k, replace=False)
-    centroids = x[init_idx].copy()
-
-    batch_size = min(n_samples, 8192)
-    chunk_c = min(k, 1024)
-
-    def _assign(pts: np.ndarray) -> np.ndarray:
-        best_dist = np.full(pts.shape[0], np.inf, dtype=np.float32)
-        best_lbl = np.zeros(pts.shape[0], dtype=np.int32)
-        for c0 in range(0, k, chunk_c):
-            c_slice = centroids[c0 : c0 + chunk_c]
-            # L1 (Manhattan) distance matching upstream torchpq distance="manhattan"
-            dists = np.sum(np.abs(pts[:, None, :] - c_slice[None, :, :]), axis=-1)
-            local_idx = np.argmin(dists, axis=1)
-            local_min = dists[np.arange(pts.shape[0]), local_idx]
-            better = local_min < best_dist
-            best_dist = np.where(better, local_min, best_dist)
-            best_lbl = np.where(better, c0 + local_idx, best_lbl)
-        return best_lbl
-
     if k == n_samples:
         return np.arange(n_samples, dtype=np.uint16), x.copy()
 
+    rng = np.random.default_rng(seed)
+    init_idx = rng.choice(n_samples, size=k, replace=False)
+    centroids = np.ascontiguousarray(x[init_idx].copy(), dtype=np.float32)
+
+    # cdist returns float64 (8 bytes/entry); keep (pts_chunk * cent_chunk * 8) <= max_work_bytes.
+    pts_chunk = min(n_samples, 512)
+    cent_chunk = max(1, min(k, max_work_bytes // max(8 * pts_chunk, 1)))
+    batch_size = min(n_samples, max(pts_chunk * 8, 4096))
+
+    def _assign(pts: np.ndarray) -> np.ndarray:
+        n_pts = pts.shape[0]
+        labels_out = np.empty(n_pts, dtype=np.int32)
+        for p0 in range(0, n_pts, pts_chunk):
+            p1 = min(p0 + pts_chunk, n_pts)
+            p_blk = pts[p0:p1]
+            best_dist = np.full(p1 - p0, np.inf, dtype=np.float64)
+            best_lbl = np.zeros(p1 - p0, dtype=np.int32)
+            for c0 in range(0, k, cent_chunk):
+                c_slice = centroids[c0 : c0 + cent_chunk]
+                # L1 (Manhattan) distance in C with zero 3D [B, K, D] allocation
+                dists = cdist(p_blk, c_slice, metric="cityblock")
+                local_idx = np.argmin(dists, axis=1)
+                local_min = dists[np.arange(p1 - p0), local_idx]
+                better = local_min < best_dist
+                best_dist = np.where(better, local_min, best_dist)
+                best_lbl = np.where(better, c0 + local_idx, best_lbl)
+            labels_out[p0:p1] = best_lbl
+        return labels_out
+
+    # Sculley online Mini-Batch K-means updates preserve unvisited centroids on large N
+    running_counts = np.zeros(k, dtype=np.float64)
     for _ in range(max_iter):
         if n_samples > batch_size:
             b_idx = rng.choice(n_samples, size=batch_size, replace=False)
@@ -263,13 +286,19 @@ def _fit_kmeans(
         else:
             pts = x
         lbls = _assign(pts)
-        counts = np.bincount(lbls, minlength=k).astype(np.float32)
-        sums = np.zeros((k, dim), dtype=np.float32)
-        np.add.at(sums, lbls, pts)
+        counts = np.bincount(lbls, minlength=k).astype(np.float64)
         non_empty = counts > 0
-        centroids[non_empty] = sums[non_empty] / counts[non_empty, None]
+        if np.any(non_empty):
+            sums = np.zeros((k, dim), dtype=np.float64)
+            np.add.at(sums, lbls, pts)
+            running_counts[non_empty] += counts[non_empty]
+            eta = (counts[non_empty] / running_counts[non_empty])[:, None]
+            batch_means = sums[non_empty] / counts[non_empty, None]
+            centroids[non_empty] = ((1.0 - eta) * centroids[non_empty] + eta * batch_means).astype(
+                np.float32
+            )
 
-    # Final full assignment in chunks
+    # Final full assignment in bounded memory chunks
     labels = np.empty(n_samples, dtype=np.int32)
     for start in range(0, n_samples, batch_size):
         end = min(start + batch_size, n_samples)

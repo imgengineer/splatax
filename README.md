@@ -38,7 +38,7 @@
   - **Pure JAX（`splatax._impl`）**：与参考实现逐项对齐的便携后端，原生支持 CPU 与 `float64`。
 - **全模态渲染与传感器库**：
   - **2DGS**：`rasterization_2dgs`（表面法线、中值深度、畸变损失）。
-  - **3DGS**：密集与稀疏活跃瓦片光栅化、Gaussian ID / 像素贡献计数 / Top-K 贡献者查询、以及 `distributed=True` 多卡分布式渲染。
+  - **3DGS**：密集与稀疏活跃瓦片光栅化、Gaussian ID / 像素贡献计数 / Top-K 贡献者查询，以及 `distributed=True` 多卡/多进程分布式渲染（含可微变长 `all_to_all_tensor_list`、多进程 `cli` 及 `cutlass_call` `vmap`/`shard_map` 支持）。
   - **3DGUT / Eval3D**：支持针孔、正交、鱼眼、F-Theta、外部风挡畸变、卷帘快门、逐射线输入梯度与射线法线输出。
   - **动态 4DGS（G-SHARP）**：在 `splatax.contrib.dynamic` 提供 `HexPlaneField`、`DeformNetwork`、`DynamicStrategy` 与手术动态场景重建示例。
   - **旋转激光雷达（Spinning LiDAR）**：原生 `camera_model="lidar"` 滚动快门渲染、`RGB-Ed` / 命中距离模式与 `lidar_distance_loss`。
@@ -48,8 +48,8 @@
 
 **环境要求**：
 - **Python**：`>= 3.12`
-- **GPU 环境**：CUDA 13，自动安装 `jax[cuda13]>=0.12.1`、`flax>=0.12.12`、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 与 `nvidia-cutlass-dsl[cu13]>=4.8.0`
-- **纯 CPU 运行**：支持通过 `JAX_PLATFORMS=cpu` 在无 GPU 环境下运行（自动调度至 Pure JAX 参考后端）
+- **跨平台默认安装（CPU / macOS / 便携环境）**：核心依赖仅需 `jax>=0.12.1`、`flax>=0.12.12`、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等纯 Python/JAX 组件，可在无 GPU 环境下直接安装并调度至 Pure JAX 参考后端
+- **GPU 加速环境**：通过可选 extra 按需安装 CUDA 13（`--extra cuda13`，含 `jax[cuda13]` + `nvidia-cutlass-dsl[cu13]>=4.8.0`）或 CUDA 12（`--extra cuda12`，含 `jax[cuda12]`）
 
 推荐通过 [uv](https://docs.astral.sh/uv/) 从源码安装：
 
@@ -57,22 +57,25 @@
 git clone https://github.com/imgengineer/splatax.git
 cd splatax
 
-# 安装核心运行依赖
+# 安装便携核心依赖（CPU / macOS）
 uv sync
 
-# 可选：安装 NVIDIA NCore v4 数据加载依赖
-uv sync --extra ncore
+# NVIDIA GPU（CUDA 13 + CuTe DSL + Pallas Mosaic GPU）
+uv sync --extra cuda13
 
-# 可选：安装测试与代码检查开发依赖 (pytest, pytest-cov, ruff)
-uv sync --group dev
+# NVIDIA GPU（CUDA 12）
+uv sync --extra cuda12
+
+# 可选：叠加 NVIDIA NCore v4 数据加载依赖或开发测试依赖
+uv sync --extra cuda13 --extra ncore --group dev
 ```
 
 也可以直接使用 `pip` 进行可编辑安装：
 
 ```bash
-pip install -e .
-# 如需 NCore v4 支持
-pip install -e ".[ncore]"
+pip install -e .                  # 便携 CPU / macOS
+pip install -e ".[cuda13]"        # CUDA 13 + CuTe DSL
+pip install -e ".[cuda13,ncore]"  # CUDA 13 + NCore v4
 ```
 
 通过环境变量 `SPLATAX_BACKEND` 控制运行时执行后端：
@@ -244,10 +247,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 | **场景、传感器与扩展生态** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`、`GaussianInferenceRenderer`、SE(3) 几何与相机/LiDAR 模型、PLY/SPLAT/PNG 导出与压缩、Viser 查看器、动态 4DGS（G-SHARP）与性能剖析 |
 
 ```bash
-# 全量 GPU + CuTe DSL + Pallas Mosaic GPU 测试套件（共 246 项，含多步收敛回归测试）
-XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
+# 全量 GPU + CuTe DSL + Pallas Mosaic GPU 测试套件（共 254 项，含多步收敛与分布式/vmap/shard_map 回归）
+XLA_PYTHON_CLIENT_PREALLOCATE=false uv run --extra cuda13 pytest tests -q
 
-# 便携纯 CPU 测试子集（共 113 项）
+# 便携纯 CPU 测试子集（共 120 项，GitHub Actions CI 默认运行）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 代码静态检查与格式化检查

@@ -776,6 +776,7 @@ def rasterization(
     total_ch = int(features.shape[-1])
 
     # Capture rank-local pre-scatter metadata (matches upstream Rendering.cpp)
+    meta_n_cameras = C
     meta_radii, meta_means2d, meta_depths, meta_conics, meta_opacities = (
         radii,
         means2d,
@@ -973,8 +974,11 @@ def rasterization(
         "height": height,
         "tile_size": resolved_tile_size,
         "n_batches": B,
-        "n_cameras": C,
+        "n_cameras": meta_n_cameras,
     }
+    if distributed and world_size > 1:
+        meta["n_local_cameras"] = local_C
+        meta["world_size"] = world_size
     if pair_count is not None:
         meta["pair_count"] = pair_count
     if render_extra is not None:

@@ -1,0 +1,404 @@
+"""P3 tests: variable-length distributed collectives, multi-process CLI, cutlass vmap/shard_map, K-means memory, compressed PLY reload, and packaging."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tomllib
+import tracemalloc
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.sharding import PartitionSpec as P
+
+from splatax import (
+    PngCompression,
+    export_splats,
+    load_ply_to_splats,
+    rasterization,
+    rasterization_2dgs,
+)
+from splatax._ops import _cute_available
+from splatax.compression.png_compression import _fit_kmeans
+from splatax.distributed import cli, create_device_mesh
+from splatax.exporter import (
+    pack_8888,
+    pack_111011,
+    pack_rotation,
+    sort_centers,
+    unpack_8888,
+    unpack_111011,
+    unpack_rotation,
+)
+
+
+def _mp_cli_worker(local_rank: int, world_rank: int, world_size: int, out_dir: str) -> None:
+    p = Path(out_dir) / f"rank_{world_rank}.txt"
+    p.write_text(f"{local_rank},{world_rank},{world_size}\n", encoding="utf-8")
+
+
+def test_variable_length_all_to_all_tensor_list_fwd_and_bwd():
+    """Differentiable variable-length all_to_all_tensor_list across 2 devices with unequal splits."""
+    script = """
+import jax
+import jax.numpy as jnp
+from splatax.distributed import all_to_all_tensor_list
+
+assert len(jax.devices()) == 2
+
+# Rank 0 has [1, 2, 3, 4] with splits=[3, 1] -> sends [1,2,3] to r0, [4] to r1
+# Rank 1 has [5, 6, 7, 8] with splits=[1, 3] -> sends [5] to r0, [6,7,8] to r1
+# Expected on Rank 0: [1, 2, 3, 5] (4 elems); on Rank 1: [4, 6, 7, 8] (4 elems)
+x_sh = jnp.array([
+    [[1.0, 10.0], [2.0, 20.0], [3.0, 30.0], [4.0, 40.0]],
+    [[5.0, 50.0], [6.0, 60.0], [7.0, 70.0], [8.0, 80.0]],
+], dtype=jnp.float32)
+y_sh = jnp.array([[100.0, 200.0, 300.0, 400.0], [500.0, 600.0, 700.0, 800.0]], dtype=jnp.float32)
+splits_sh = jnp.array([[3, 1], [1, 3]], dtype=jnp.int32)
+weights_sh = jnp.array([
+    [1.0, 2.0, 3.0, 4.0],
+    [5.0, 6.0, 7.0, 8.0],
+], dtype=jnp.float32)
+
+def step(x, y, sp, w):
+    def _loss(x_, y_):
+        out_x, out_y = all_to_all_tensor_list(
+            2, [x_, y_], sp, axis_name="dp", max_chunk=3, output_size=4
+        )
+        return jnp.sum(out_x * w[:, None]) + jnp.sum(out_y * w), (out_x, out_y)
+    (l, (ox, oy)), (gx, gy) = jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True)(x, y)
+    return ox, oy, gx, gy
+
+ox, oy, gx, gy = jax.pmap(step, axis_name="dp")(x_sh, y_sh, splits_sh, weights_sh)
+
+# Check exact forward values
+assert jnp.allclose(ox[0, :, 0], jnp.array([1.0, 2.0, 3.0, 5.0]))
+assert jnp.allclose(ox[1, :, 0], jnp.array([4.0, 6.0, 7.0, 8.0]))
+assert jnp.allclose(oy[0], jnp.array([100.0, 200.0, 300.0, 500.0]))
+assert jnp.allclose(oy[1], jnp.array([400.0, 600.0, 700.0, 800.0]))
+
+# Check exact backward gradients routed back to sender positions!
+# Rank 0 inputs [0,1,2] went to r0 slots [0,1,2] (weights 1,2,3); input [3] went to r1 slot [0] (weight 5)
+assert jnp.allclose(gy[0], jnp.array([1.0, 2.0, 3.0, 5.0]))
+# Rank 1 input [0] went to r0 slot [3] (weight 4); inputs [1,2,3] went to r1 slots [1,2,3] (weights 6,7,8)
+assert jnp.allclose(gy[1], jnp.array([4.0, 6.0, 7.0, 8.0]))
+assert jnp.allclose(gx[0, :, 0], jnp.array([1.0, 2.0, 3.0, 5.0]))
+assert jnp.allclose(gx[1, :, 0], jnp.array([4.0, 6.0, 7.0, 8.0]))
+print("VAR_A2A_OK")
+"""
+    env = os.environ.copy()
+    env["JAX_PLATFORMS"] = "cpu"
+    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "VAR_A2A_OK" in proc.stdout
+
+
+def test_distributed_meta_n_cameras_matches_global_cameras():
+    """distributed=True must set meta['n_cameras'] == meta['radii'].shape[0] == C_global."""
+    script = """
+import jax
+import jax.numpy as jnp
+from splatax import rasterization
+
+assert len(jax.devices()) == 2
+key = jax.random.PRNGKey(7)
+N, C, W, H = 32, 4, 32, 32
+k1, k2, k3, k4, k5 = jax.random.split(key, 5)
+means = jax.random.uniform(k1, (N, 3), minval=-0.5, maxval=0.5).at[:, 2].set(3.0)
+quats = jax.random.normal(k2, (N, 4))
+quats = quats / jnp.linalg.norm(quats, axis=-1, keepdims=True)
+scales = jax.random.uniform(k3, (N, 3), minval=0.04, maxval=0.08)
+opas = jax.random.uniform(k4, (N,), minval=0.5, maxval=0.9)
+colors = jax.random.uniform(k5, (N, 3), minval=0.1, maxval=0.9)
+vms = jnp.broadcast_to(jnp.eye(4, dtype=jnp.float32), (C, 4, 4))
+Ks = jnp.broadcast_to(jnp.array([[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]], dtype=jnp.float32), (C, 3, 3))
+
+def run_rank(m, q, s, o, c, vm, K):
+    rgb, alp, meta = rasterization(
+        m, q, s, o, c, vm, K, W, H, packed=False, distributed=True, distributed_axis_name="dp"
+    )
+    assert meta["n_cameras"] == 4, f"Expected global n_cameras=4, got {meta['n_cameras']}"
+    assert meta["n_local_cameras"] == 2
+    assert meta["world_size"] == 2
+    assert meta["radii"].shape[0] == meta["n_cameras"]
+    assert meta["means2d"].shape[0] == meta["n_cameras"]
+    return rgb
+
+out = jax.pmap(run_rank, axis_name="dp")(
+    means.reshape(2, N // 2, 3),
+    quats.reshape(2, N // 2, 4),
+    scales.reshape(2, N // 2, 3),
+    opas.reshape(2, N // 2),
+    colors.reshape(2, N // 2, 3),
+    vms.reshape(2, C // 2, 4, 4),
+    Ks.reshape(2, C // 2, 3, 3),
+)
+assert out.shape == (2, 2, H, W, 3)
+print("META_NCAM_OK")
+"""
+    env = os.environ.copy()
+    env["JAX_PLATFORMS"] = "cpu"
+    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "META_NCAM_OK" in proc.stdout
+
+
+def test_distributed_cli_multiprocess_spawn(tmp_path: Path):
+    """cli(..., num_processes=2, spawn=True) spawns 2 real JAX distributed processes."""
+    script = f"""
+import os
+os.environ["JAX_PLATFORMS"] = "cpu"
+from pathlib import Path
+from splatax.distributed import cli
+
+def worker(local_rank, world_rank, world_size, out_dir):
+    (Path(out_dir) / f"rank_{{world_rank}}.txt").write_text(f"{{local_rank}},{{world_rank}},{{world_size}}")
+
+if __name__ == "__main__":
+    ok = cli(worker, {str(tmp_path)!r}, num_processes=2, spawn=True)
+    assert ok
+"""
+    script_path = tmp_path / "run_mp_cli.py"
+    script_path.write_text(script, encoding="utf-8")
+    env = os.environ.copy()
+    env["JAX_PLATFORMS"] = "cpu"
+    proc = subprocess.run(
+        [sys.executable, str(script_path)], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert (tmp_path / "rank_0.txt").read_text().strip() == "0,0,2"
+    assert (tmp_path / "rank_1.txt").read_text().strip() == "0,1,2"
+
+    # Single-process passthrough also works cleanly
+    seen = []
+    assert cli(lambda lr, wr, ws, a: seen.append((lr, wr, ws, a)), "payload") is True
+    assert len(seen) == 1 and seen[0][3] == "payload"
+
+
+def test_kmeans_memory_bounded_and_png_compression(tmp_path: Path):
+    """cdist-based _fit_kmeans stays under strict memory budget even for high-dim SH3 (D=45)."""
+    rng = np.random.default_rng(12)
+    n, dim = 12_000, 45
+    x = rng.standard_normal((n, dim)).astype(np.float32) * 0.25
+
+    tracemalloc.start()
+    labels, centroids = _fit_kmeans(
+        x, n_clusters=128, max_iter=5, seed=0, max_work_bytes=4 * 1024 * 1024
+    )
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert labels.shape == (n,) and labels.dtype == np.uint16
+    assert centroids.shape == (128, dim)
+    assert int(labels.max()) < 128
+    # Previously (8192 * 1024 * 45 * 4 = 1.5 GB); must stay tiny (< 48 MiB even with overhead).
+    assert peak_bytes < 48 * 1024 * 1024, f"Peak K-means RAM too high: {peak_bytes / 1e6:.1f} MB"
+
+    # End-to-end PngCompression round-trip
+    n_sq = 64  # 8x8
+    splats = {
+        "means": jnp.asarray(rng.uniform(-1.0, 1.0, (n_sq, 3)), dtype=jnp.float32),
+        "scales": jnp.asarray(rng.uniform(-3.0, -0.5, (n_sq, 3)), dtype=jnp.float32),
+        "quats": jnp.asarray(rng.standard_normal((n_sq, 4)), dtype=jnp.float32),
+        "opacities": jnp.asarray(rng.uniform(-2.0, 2.0, (n_sq,)), dtype=jnp.float32),
+        "sh0": jnp.asarray(rng.uniform(-1.0, 1.0, (n_sq, 1, 3)), dtype=jnp.float32),
+        "shN": jnp.asarray(rng.uniform(-0.3, 0.3, (n_sq, 15, 3)), dtype=jnp.float32),
+    }
+    comp_dir = tmp_path / "png_comp"
+    comp = PngCompression(use_sort=True, verbose=False)
+    comp.compress(str(comp_dir), splats)
+    restored = comp.decompress(str(comp_dir))
+    for k, v in splats.items():
+        assert restored[k].shape == v.shape
+        assert bool(jnp.all(jnp.isfinite(restored[k])))
+
+
+@pytest.mark.parametrize("k_shn", [15, 0])
+def test_compressed_ply_export_and_load_roundtrip(tmp_path: Path, k_shn: int):
+    """load_ply_to_splats decodes PlayCanvas/SuperSplat compressed PLY accurately."""
+    rng = np.random.default_rng(404 + k_shn)
+    n = 300  # Spans 2 chunks (256 + 44)
+    means = rng.uniform(-2.0, 2.0, size=(n, 3)).astype(np.float32)
+    scales = rng.uniform(-4.0, 0.5, size=(n, 3)).astype(np.float32)
+    quats = rng.standard_normal((n, 4)).astype(np.float32)
+    quats /= np.linalg.norm(quats, axis=-1, keepdims=True)
+    # Keep all opacities above threshold so every splat survives export
+    opacities = rng.uniform(-1.5, 3.0, size=(n,)).astype(np.float32)
+    sh0 = rng.uniform(-1.0, 1.0, size=(n, 1, 3)).astype(np.float32)
+    shN = rng.uniform(-1.5, 1.5, size=(n, k_shn, 3)).astype(np.float32)
+
+    # Bit-level pack/unpack helpers
+    u11 = pack_111011(
+        np.array([0.0, 0.5, 1.0]), np.array([0.25, 0.5, 0.75]), np.array([1.0, 0.0, 0.5])
+    )
+    np.testing.assert_allclose(
+        unpack_111011(u11),
+        np.array([[0.0, 0.25, 1.0], [0.5, 0.5, 0.0], [1.0, 0.75, 0.5]], dtype=np.float32),
+        atol=1e-3,
+    )
+    u8 = pack_8888(np.array([0.2]), np.array([0.4]), np.array([0.6]), np.array([0.8]))
+    np.testing.assert_allclose(
+        unpack_8888(u8), np.array([[0.2, 0.4, 0.6, 0.8]], np.float32), atol=5e-3
+    )
+    q_rt = unpack_rotation(pack_rotation(quats))
+    dots = np.abs(np.sum(q_rt * quats, axis=-1))
+    assert float(dots.min()) > 0.999
+
+    ply_path = tmp_path / f"scene_comp_{k_shn}.ply"
+    export_splats(
+        means=means,
+        scales=scales,
+        quats=quats,
+        opacities=opacities,
+        sh0=sh0,
+        shN=shN,
+        format="ply_compressed",
+        save_to=str(ply_path),
+    )
+    loaded = load_ply_to_splats(str(ply_path))
+
+    # Compressed PLY sorts splats by Morton code
+    order = np.asarray(sort_centers(means, np.arange(n)), dtype=np.int64)
+    np.testing.assert_allclose(np.asarray(loaded["means"]), means[order], atol=1e-2)
+    np.testing.assert_allclose(np.asarray(loaded["scales"]), scales[order], atol=1e-2)
+    q_dots = np.abs(np.sum(np.asarray(loaded["quats"]) * quats[order], axis=-1))
+    assert float(q_dots.min()) > 0.999
+    # Opacity quantized to 8-bit sigmoid
+    sig_orig = 1.0 / (1.0 + np.exp(-opacities[order]))
+    sig_load = 1.0 / (1.0 + np.exp(-np.asarray(loaded["opacities"])))
+    np.testing.assert_allclose(sig_load, sig_orig, atol=1e-2)
+    np.testing.assert_allclose(np.asarray(loaded["sh0"]), sh0[order], atol=3e-2)
+    assert loaded["shN"].shape == (n, k_shn, 3)
+    if k_shn > 0:
+        np.testing.assert_allclose(np.asarray(loaded["shN"]), shN[order], atol=5e-2)
+
+
+def test_pyproject_portable_dependencies_and_ci_workflow():
+    """Core dependencies stay portable (no CUDA 13/CUTLASS); PyPI metadata & CI workflow present."""
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    proj = pyproj["project"]
+    core_deps = proj["dependencies"]
+    assert any(d.startswith("jax>=") for d in core_deps)
+    assert not any("cuda" in d.lower() or "cutlass" in d.lower() for d in core_deps)
+
+    opt = proj["optional-dependencies"]
+    assert "cuda13" in opt and "cuda12" in opt and "ncore" in opt
+    assert any("nvidia-cutlass-dsl" in d for d in opt["cuda13"])
+    assert (
+        proj.get("authors")
+        and proj.get("classifiers")
+        and proj.get("urls")
+        and proj.get("keywords")
+    )
+
+    ci_yml = repo_root / ".github" / "workflows" / "ci.yml"
+    assert ci_yml.exists()
+    ci_text = ci_yml.read_text(encoding="utf-8")
+    assert "ruff check" in ci_text and "pytest" in ci_text and "uv build" in ci_text
+
+
+@pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.skipif(not _cute_available(), reason="CuTe GPU backend required")
+def test_cutlass_call_shard_map_vma_and_vmap_gpu():
+    """CuTe GPU kernels support jax.shard_map(check_vma=True) and jax.vmap (fwd + bwd)."""
+    N, C, W, H = 32, 2, 32, 32
+    key = jax.random.PRNGKey(9)
+    k1, k2, k3, k4, k5 = jax.random.split(key, 5)
+    means = jax.random.uniform(k1, (N, 3), minval=-0.5, maxval=0.5).at[:, 2].set(3.0)
+    quats = jax.random.normal(k2, (N, 4))
+    quats = quats / jnp.linalg.norm(quats, axis=-1, keepdims=True)
+    scales = jax.random.uniform(k3, (N, 3), minval=0.04, maxval=0.08)
+    opas = jax.random.uniform(k4, (N,), minval=0.5, maxval=0.9)
+    sh = jax.random.uniform(k5, (N, 4, 3), minval=-0.3, maxval=0.3)
+    vms = jnp.broadcast_to(jnp.eye(4, dtype=jnp.float32), (C, 4, 4))
+    Ks = jnp.broadcast_to(
+        jnp.array([[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]], dtype=jnp.float32),
+        (C, 3, 3),
+    )
+
+    def _ref_loss(m, q, s, o, c, vm, K):
+        return jnp.sum(rasterization(m, q, s, o, c, vm, K, W, H, sh_degree=1, packed=False)[0])
+
+    ref_val, ref_grads = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3, 4)))(
+        means, quats, scales, opas, sh, vms, Ks
+    )
+
+    # 1. shard_map with check_vma=True (default) + distributed=True
+    mesh = create_device_mesh("dp")
+
+    def _dist_step(m, q, s, o, c, vm, K):
+        loss, grads = jax.value_and_grad(
+            lambda m_, q_, s_, o_, c_: jnp.sum(
+                rasterization(
+                    m_,
+                    q_,
+                    s_,
+                    o_,
+                    c_,
+                    vm,
+                    K,
+                    W,
+                    H,
+                    sh_degree=1,
+                    packed=False,
+                    distributed=True,
+                    distributed_axis_name="dp",
+                )[0]
+            ),
+            argnums=(0, 1, 2, 3, 4),
+        )(m, q, s, o, c)
+        return jax.lax.psum(loss, "dp"), grads
+
+    @jax.jit
+    def _sharded(m, q, s, o, c, vm, K):
+        return jax.shard_map(
+            _dist_step,
+            mesh=mesh,
+            in_specs=(P("dp"), P("dp"), P("dp"), P("dp"), P("dp"), P("dp"), P("dp")),
+            out_specs=(P(), (P("dp"), P("dp"), P("dp"), P("dp"), P("dp"))),
+        )(m, q, s, o, c, vm, K)
+
+    s_val, s_grads = _sharded(means, quats, scales, opas, sh, vms, Ks)
+    np.testing.assert_allclose(float(s_val), float(ref_val), rtol=1e-4, atol=1e-4)
+    for sg, rg in zip(s_grads, ref_grads):
+        np.testing.assert_allclose(np.asarray(sg), np.asarray(rg), rtol=1e-3, atol=1e-3)
+
+    # 2. vmap(value_and_grad) on GPU for 3DGS and 2DGS
+    B = 2
+    v_val, v_grads = jax.jit(jax.vmap(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3, 4))))(
+        jnp.broadcast_to(means[None], (B, N, 3)),
+        jnp.broadcast_to(quats[None], (B, N, 4)),
+        jnp.broadcast_to(scales[None], (B, N, 3)),
+        jnp.broadcast_to(opas[None], (B, N)),
+        jnp.broadcast_to(sh[None], (B, N, 4, 3)),
+        jnp.broadcast_to(vms[None], (B, C, 4, 4)),
+        jnp.broadcast_to(Ks[None], (B, C, 3, 3)),
+    )
+    np.testing.assert_allclose(
+        np.asarray(v_val), np.full((B,), float(ref_val)), rtol=1e-4, atol=1e-4
+    )
+    for vg, rg in zip(v_grads, ref_grads):
+        np.testing.assert_allclose(np.asarray(vg[0]), np.asarray(rg), rtol=1e-3, atol=1e-3)
+
+    def _loss_2d(m, q, s, o, c, vm, K):
+        return jnp.sum(rasterization_2dgs(m, q, s, o, c, vm, K, W, H, sh_degree=1, packed=False)[0])
+
+    v2_val, v2_grads = jax.jit(jax.vmap(jax.value_and_grad(_loss_2d, argnums=(0, 1, 2, 3, 4))))(
+        jnp.broadcast_to(means[None], (B, N, 3)),
+        jnp.broadcast_to(quats[None], (B, N, 4)),
+        jnp.broadcast_to(scales[None], (B, N, 3)),
+        jnp.broadcast_to(opas[None], (B, N)),
+        jnp.broadcast_to(sh[None], (B, N, 4, 3)),
+        jnp.broadcast_to(vms[None], (B, C, 4, 4)),
+        jnp.broadcast_to(Ks[None], (B, C, 3, 3)),
+    )
+    assert bool(jnp.all(jnp.isfinite(v2_val)))
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in v2_grads)

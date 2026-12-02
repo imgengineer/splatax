@@ -6,12 +6,41 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
+authors = [
+    { name = "ImgEngineer", email = "214266631+imgengineer@users.noreply.github.com" },
+]
+keywords = [
+    "gaussian-splatting",
+    "3dgs",
+    "2dgs",
+    "3dgut",
+    "4dgs",
+    "lidar",
+    "jax",
+    "flax",
+    "nnx",
+    "cutlass",
+    "cute-dsl",
+    "pallas",
+    "differentiable-rendering",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Graphics :: 3D Rendering",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
 dependencies = [
     "chex>=0.1.92",
     "flax>=0.12.12",
     "grain>=0.2.19",
-    "jax[cuda13]>=0.12.1",
-    "nvidia-cutlass-dsl[cu13]>=4.8.0",
+    "jax>=0.12.1",
     "optax>=0.2.8",
     "orbax-checkpoint>=0.12.12",
     "pillow>=12.3.0",
@@ -20,7 +49,20 @@ dependencies = [
     "viser>=1.1.1",
 ]
 
+[project.urls]
+Homepage = "https://github.com/imgengineer/splatax"
+Repository = "https://github.com/imgengineer/splatax"
+Issues = "https://github.com/imgengineer/splatax/issues"
+Documentation = "https://github.com/imgengineer/splatax#readme"
+
 [project.optional-dependencies]
+cuda13 = [
+    "jax[cuda13]>=0.12.1",
+    "nvidia-cutlass-dsl[cu13]>=4.8.0",
+]
+cuda12 = [
+    "jax[cuda12]>=0.12.1",
+]
 ncore = [
     "universal-pathlib",
     "zarr<3",
@@ -43,6 +85,14 @@ dev = [
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.16.9",
+]
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "cuda12" },
+        { extra = "cuda13" },
+    ],
 ]
 
 [tool.pytest.ini_options]

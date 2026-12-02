@@ -10,12 +10,13 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import nnx
 from jax import Array
 
 from ..losses import total_variation_loss
 
-_RGB2GRAY_WEIGHT = jnp.array([0.299, 0.587, 0.114], dtype=jnp.float32)
+_RGB2GRAY_WEIGHT = np.array([0.299, 0.587, 0.114], dtype=np.float32)
 
 
 def exponential_lr_decay(

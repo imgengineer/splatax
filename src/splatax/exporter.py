@@ -298,8 +298,153 @@ def splat2ply_bytes(
     return buffer.getvalue()
 
 
+def unpack_111011(packed: np.ndarray) -> np.ndarray:
+    """Inverse of :func:`pack_111011`: unpack 32-bit uint into ``(..., 3)`` floats in ``[0, 1]``."""
+    u = np.asarray(packed, dtype=np.uint32)
+    x = ((u >> np.uint32(21)) & np.uint32(0x7FF)).astype(np.float32) / np.float32(2047.0)
+    y = ((u >> np.uint32(11)) & np.uint32(0x3FF)).astype(np.float32) / np.float32(1023.0)
+    z = (u & np.uint32(0x7FF)).astype(np.float32) / np.float32(2047.0)
+    return np.stack([x, y, z], axis=-1)
+
+
+def unpack_8888(packed: np.ndarray) -> np.ndarray:
+    """Inverse of :func:`pack_8888`: unpack 32-bit uint into ``(..., 4)`` floats in ``[0, 1]``."""
+    u = np.asarray(packed, dtype=np.uint32)
+    x = ((u >> np.uint32(24)) & np.uint32(0xFF)).astype(np.float32) / np.float32(255.0)
+    y = ((u >> np.uint32(16)) & np.uint32(0xFF)).astype(np.float32) / np.float32(255.0)
+    z = ((u >> np.uint32(8)) & np.uint32(0xFF)).astype(np.float32) / np.float32(255.0)
+    w = (u & np.uint32(0xFF)).astype(np.float32) / np.float32(255.0)
+    return np.stack([x, y, z, w], axis=-1)
+
+
+def unpack_rotation(packed: np.ndarray) -> np.ndarray:
+    """Inverse of :func:`pack_rotation`: unpack 32-bit uint into unit ``(N, 4)`` quaternions."""
+    u = np.asarray(packed, dtype=np.uint32)
+    n = int(u.shape[0])
+    if n == 0:
+        return np.zeros((0, 4), dtype=np.float32)
+    largest = ((u >> np.uint32(30)) & np.uint32(0x3)).astype(np.int64)
+    p0 = ((u >> np.uint32(20)) & np.uint32(0x3FF)).astype(np.float64) / 1023.0
+    p1 = ((u >> np.uint32(10)) & np.uint32(0x3FF)).astype(np.float64) / 1023.0
+    p2 = (u & np.uint32(0x3FF)).astype(np.float64) / 1023.0
+
+    inv_scale = math.sqrt(2.0)
+    c = np.stack([(p0 - 0.5) * inv_scale, (p1 - 0.5) * inv_scale, (p2 - 0.5) * inv_scale], axis=-1)
+    c_max = np.sqrt(np.maximum(0.0, 1.0 - np.sum(c * c, axis=-1)))
+
+    precomputed = np.array([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]], dtype=np.int64)
+    q = np.empty((n, 4), dtype=np.float64)
+    rows = np.arange(n, dtype=np.int64)
+    q[rows[:, None], precomputed[largest]] = c
+    q[rows, largest] = c_max
+    norms = np.linalg.norm(q, axis=-1, keepdims=True)
+    q = q / np.where(norms > 1e-12, norms, 1.0)
+    return q.astype(np.float32)
+
+
+def _load_compressed_ply(ply: Any, chunk_max_size: int = 256) -> dict[str, Array]:
+    """Decode PlayCanvas / SuperSplat compressed PLY elements into standard splat tensors."""
+    chunk_el = ply["chunk"]
+    vertex_el = ply["vertex"]
+    n_splats = len(vertex_el)
+    n_chunks = len(chunk_el)
+
+    sh_names: list[str] = []
+    if "sh" in ply:
+        sh_el = ply["sh"]
+        sh_names = sorted(
+            (p.name for p in sh_el.properties if p.name.startswith("f_rest_")),
+            key=lambda s: int(s.split("_")[-1]),
+        )
+    else:
+        sh_el = None
+
+    if n_splats == 0 or n_chunks == 0:
+        k_minus_1 = len(sh_names) // 3 if sh_names else 0
+        return {
+            "means": jnp.zeros((0, 3), dtype=jnp.float32),
+            "scales": jnp.zeros((0, 3), dtype=jnp.float32),
+            "quats": jnp.zeros((0, 4), dtype=jnp.float32),
+            "opacities": jnp.zeros((0,), dtype=jnp.float32),
+            "sh0": jnp.zeros((0, 1, 3), dtype=jnp.float32),
+            "shN": jnp.zeros((0, k_minus_1, 3), dtype=jnp.float32),
+        }
+
+    def _chunk_vec(prefix: str) -> np.ndarray:
+        return np.stack(
+            [
+                np.asarray(chunk_el[f"{prefix}_x"], dtype=np.float32),
+                np.asarray(chunk_el[f"{prefix}_y"], dtype=np.float32),
+                np.asarray(chunk_el[f"{prefix}_z"], dtype=np.float32),
+            ],
+            axis=1,
+        )
+
+    min_means = _chunk_vec("min")
+    max_means = _chunk_vec("max")
+    min_scales = _chunk_vec("min_scale")
+    max_scales = _chunk_vec("max_scale")
+    min_colors = np.stack(
+        [
+            np.asarray(chunk_el["min_r"], dtype=np.float32),
+            np.asarray(chunk_el["min_g"], dtype=np.float32),
+            np.asarray(chunk_el["min_b"], dtype=np.float32),
+        ],
+        axis=1,
+    )
+    max_colors = np.stack(
+        [
+            np.asarray(chunk_el["max_r"], dtype=np.float32),
+            np.asarray(chunk_el["max_g"], dtype=np.float32),
+            np.asarray(chunk_el["max_b"], dtype=np.float32),
+        ],
+        axis=1,
+    )
+
+    chunk_idx = np.minimum(np.arange(n_splats, dtype=np.int64) // chunk_max_size, n_chunks - 1)
+
+    norm_pos = unpack_111011(np.asarray(vertex_el["packed_position"], dtype=np.uint32))
+    means = min_means[chunk_idx] + norm_pos * (max_means[chunk_idx] - min_means[chunk_idx])
+
+    quats = unpack_rotation(np.asarray(vertex_el["packed_rotation"], dtype=np.uint32))
+
+    norm_scales = unpack_111011(np.asarray(vertex_el["packed_scale"], dtype=np.uint32))
+    scales = min_scales[chunk_idx] + norm_scales * (max_scales[chunk_idx] - min_scales[chunk_idx])
+
+    rgba = unpack_8888(np.asarray(vertex_el["packed_color"], dtype=np.uint32))
+    colors = min_colors[chunk_idx] + rgba[:, :3] * (max_colors[chunk_idx] - min_colors[chunk_idx])
+    sh0 = (colors - np.float32(0.5)) / np.float32(0.28209479177387814)
+
+    sig_opa = np.clip(rgba[:, 3], 1e-6, 1.0 - 1e-6)
+    opacities = np.log(sig_opa / (1.0 - sig_opa)).astype(np.float32)
+
+    if sh_el is not None and sh_names:
+        if len(sh_names) % 3 != 0:
+            raise ValueError(
+                f"Compressed PLY f_rest property count ({len(sh_names)}) is not a multiple of 3."
+            )
+        f_rest_u8 = np.stack(
+            [np.asarray(sh_el[name], dtype=np.float32) for name in sh_names], axis=1
+        )
+        # Inverse of trunc((shN / 8.0 + 0.5) * 256.0) using bin center (u8 + 0.5) / 256.0
+        f_rest_f = ((f_rest_u8 + 0.5) / 256.0 - 0.5) * 8.0
+        k_minus_1 = len(sh_names) // 3
+        f_rest = f_rest_f.reshape(n_splats, 3, k_minus_1).swapaxes(1, 2)
+    else:
+        f_rest = np.zeros((n_splats, 0, 3), dtype=np.float32)
+
+    return {
+        "means": jnp.asarray(np.ascontiguousarray(means, dtype=np.float32)),
+        "scales": jnp.asarray(np.ascontiguousarray(scales, dtype=np.float32)),
+        "quats": jnp.asarray(np.ascontiguousarray(quats, dtype=np.float32)),
+        "opacities": jnp.asarray(np.ascontiguousarray(opacities, dtype=np.float32)),
+        "sh0": jnp.asarray(np.ascontiguousarray(sh0[:, None, :], dtype=np.float32)),
+        "shN": jnp.asarray(np.ascontiguousarray(f_rest, dtype=np.float32)),
+    }
+
+
 def load_ply_to_splats(path: str) -> dict[str, Array]:
-    """Read a standard 3D Gaussian Splatting PLY file into splat arrays.
+    """Read a standard or PlayCanvas-compressed 3D Gaussian Splatting PLY file.
 
     Returns dict with float32 JAX arrays:
         ``means (N, 3)``, ``scales (N, 3)``, ``quats (N, 4)``,
@@ -308,7 +453,12 @@ def load_ply_to_splats(path: str) -> dict[str, Array]:
     from plyfile import PlyData
 
     ply = PlyData.read(str(path))
-    vertex = ply.elements[0]
+    if "chunk" in ply and "vertex" in ply:
+        v_props = {p.name for p in ply["vertex"].properties}
+        if "packed_position" in v_props:
+            return _load_compressed_ply(ply)
+
+    vertex = ply["vertex"] if "vertex" in ply else ply.elements[0]
     n_splats = len(vertex)
 
     means = np.stack(
@@ -488,4 +638,7 @@ __all__ = [
     "splat2ply_bytes",
     "splat2ply_bytes_compressed",
     "splat2splat_bytes",
+    "unpack_111011",
+    "unpack_8888",
+    "unpack_rotation",
 ]

@@ -1649,7 +1649,7 @@ def _rast3d_cute_bwd(
         gcol.reshape(m_alloc, cdim),
         gop.reshape(m_alloc),
         gbg if has_bg else jnp.zeros_like(bg),
-        gabs.reshape(m_alloc, 2) if has_carrier else jnp.zeros((m_alloc, 2), dtype=jnp.float32),
+        gabs.reshape(m_alloc, 2) if has_carrier else jnp.zeros_like(gm.reshape(m_alloc, 2)),
         None,
         None,
         None,

@@ -179,6 +179,81 @@ def _red_add_cta(ptr, val):
     cute.arch.red(ptr, val, op="add", dtype="f32", sem="relaxed", scope="cta")
 
 
+_CUTLASS_JAX_RULES_INSTALLED = False
+
+
+def install_cutlass_jax_rules() -> bool:
+    """Register ``jax.vmap`` and ``jax.shard_map`` VMA rules on ``cutlass_call_inner_p``.
+
+    NVIDIA CUTLASS DSL 4.8 leaves ``cutlass_call_inner_p`` with a stub vmap rule
+    that raises ``NotImplementedError`` and an abstract_eval that drops JAX 0.12
+    varying manual axis types (breaking ``custom_vjp`` inside ``jax.shard_map``).
+    This idempotent hook installs:
+    1. VMA-preserving ``abstract_eval`` propagating the union of input varying axes.
+    2. A sequential ``jax.lax.scan`` batching rule enabling ``jax.vmap`` (fwd + bwd).
+    """
+    global _CUTLASS_JAX_RULES_INSTALLED
+    if _CUTLASS_JAX_RULES_INSTALLED:
+        return True
+    try:
+        import jax
+        from cutlass.jax import primitive as cprim
+        from jax._src import core as jax_core
+        from jax._src.interpreters import batching
+    except Exception:
+        return False
+
+    prim = getattr(cprim, "cutlass_call_inner_p", None)
+    if prim is None:
+        return False
+
+    def _vma_abstract_eval(*avals_in, output_shape_dtype_flat, **__):
+        varying = frozenset().union(*(a.mat.varying for a in avals_in if hasattr(a, "mat")))
+        if varying:
+            sharding = next(
+                (
+                    a.sharding
+                    for a in avals_in
+                    if hasattr(a, "sharding") and not a.sharding.mesh.empty
+                ),
+                jax_core.get_cur_mesh_sharding(),
+            )
+            mat = jax_core.ManualAxisType(varying=varying)
+            return [
+                jax_core.ShapedArray(x.shape, x.dtype, sharding=sharding, manual_axis_type=mat)
+                for x in output_shape_dtype_flat
+            ]
+        return [jax_core.ShapedArray(x.shape, x.dtype) for x in output_shape_dtype_flat]
+
+    def _cutlass_vmap_rule(vector_arg_values, batch_axes, **params):
+        axis_size = next(
+            arg.shape[bdim] for arg, bdim in zip(vector_arg_values, batch_axes) if bdim is not None
+        )
+        moved_args = [
+            arg if bdim is None else batching.moveaxis(arg, bdim, 0)
+            for arg, bdim in zip(vector_arg_values, batch_axes)
+        ]
+        mapped_flags = [bdim is not None for bdim in batch_axes]
+        mapped_only = [a for a, m in zip(moved_args, mapped_flags) if m]
+
+        def _scan_body(_, xs):
+            it = iter(xs)
+            sl_args = [next(it) if m else a for a, m in zip(moved_args, mapped_flags)]
+            outs = prim.bind(*sl_args, **params)
+            return None, outs
+
+        _, stacked_outs = jax.lax.scan(_scan_body, None, mapped_only, length=axis_size)
+        return stacked_outs, [0] * len(stacked_outs)
+
+    prim.def_abstract_eval(_vma_abstract_eval)
+    batching.primitive_batchers[prim] = _cutlass_vmap_rule
+    _CUTLASS_JAX_RULES_INSTALLED = True
+    return True
+
+
+install_cutlass_jax_rules()
+
+
 __all__ = [
     "_C1",
     "_C2_0",
@@ -210,4 +285,5 @@ __all__ = [
     "_st_global_v4_i32",
     "_warp_sum",
     "_zero_buf",
+    "install_cutlass_jax_rules",
 ]

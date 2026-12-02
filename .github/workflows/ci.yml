@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint & Format (Ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+      - name: Ruff check
+        run: uv run --no-sync ruff check src tests examples
+      - name: Ruff format check
+        run: uv run --no-sync ruff format --check src tests examples
+
+  cpu-tests:
+    name: Portable CPU Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+      - name: Install portable CPU + dev dependencies
+        run: uv sync --frozen --group dev
+      - name: Run portable CPU pytest subset
+        env:
+          JAX_PLATFORMS: cpu
+        run: uv run --no-sync pytest tests -m "not gpu and not cute" -q
+
+  build:
+    name: Package Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Verify artifacts
+        run: ls -lh dist/

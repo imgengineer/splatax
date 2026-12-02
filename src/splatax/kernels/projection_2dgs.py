@@ -953,7 +953,7 @@ def _proj_2dgs_cute_bwd(
         v_rt.astype(jnp.float32).reshape(-1),
         v_nor.astype(jnp.float32).reshape(-1),
     )
-    gvm_ret = gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_f.shape)
+    gvm_ret = gvm if compute_cam_grad else jnp.zeros_like(vm_f)
     return gm, gq, gs, gvm_ret, jnp.zeros_like(k_f)
 
 
@@ -1059,7 +1059,7 @@ def _proj_2dgs_packed_bwd(
         v_rt.astype(jnp.float32).reshape(-1),
         v_nor.astype(jnp.float32).reshape(-1),
     )
-    gvm_ret = gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_f.shape)
+    gvm_ret = gvm if compute_cam_grad else jnp.zeros_like(vm_f)
     return gm, gq, gs, gvm_ret, jnp.zeros_like(k_f), None, None
 
 

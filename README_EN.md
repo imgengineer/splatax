@@ -38,7 +38,7 @@ Full feature parity with upstream `gsplat 1.6.0`, engineered for JAX / XLA and C
   - **Pure JAX (`splatax._impl`)**: Portable exact reference backend supporting CPU execution and `float64`.
 - **Full Modality & Sensor Coverage**:
   - **2DGS**: `rasterization_2dgs` with surface normals, median depth, and distortion loss.
-  - **3DGS**: Dense and sparse active-tile rasterization, Gaussian ID / per-pixel count / top-contributor queries, and `distributed=True` multi-GPU rendering.
+  - **3DGS**: Dense and sparse active-tile rasterization, Gaussian ID / per-pixel count / top-contributor queries, and `distributed=True` multi-GPU / multi-process rendering (differentiable variable-length `all_to_all_tensor_list`, multi-process `cli`, and `cutlass_call` `vmap`/`shard_map` support).
   - **3DGUT / Eval3D**: Pinhole, orthographic, fisheye, F-Theta, external windshield distortion, rolling shutter, per-ray gradients, and ray-normal outputs.
   - **Dynamic 4DGS (G-SHARP)**: `HexPlaneField`, `DeformNetwork`, `DynamicStrategy`, and dynamic surgical-scene reconstruction under `splatax.contrib.dynamic`.
   - **Spinning LiDAR**: Native `camera_model="lidar"` rolling-shutter rendering, `RGB-Ed` / hit-distance modes, and `lidar_distance_loss`.
@@ -48,8 +48,8 @@ Full feature parity with upstream `gsplat 1.6.0`, engineered for JAX / XLA and C
 
 **Requirements**:
 - **Python**: `>= 3.12`
-- **GPU Stack**: CUDA 13 with `jax[cuda13]>=0.12.1`, `flax>=0.12.12`, `grain>=0.2.19`, `orbax-checkpoint>=0.12.12`, and `nvidia-cutlass-dsl[cu13]>=4.8.0`
-- **CPU-Only Execution**: Supported via `JAX_PLATFORMS=cpu` (dispatches to the Pure JAX reference backend)
+- **Portable Core (CPU / macOS)**: Core dependencies require only portable `jax>=0.12.1`, `flax>=0.12.12`, `grain>=0.2.19`, `orbax-checkpoint>=0.12.12`, etc. (dispatches to the Pure JAX reference backend)
+- **GPU Acceleration**: Opt-in extras for CUDA 13 (`--extra cuda13`, installing `jax[cuda13]` + `nvidia-cutlass-dsl[cu13]>=4.8.0`) or CUDA 12 (`--extra cuda12`, installing `jax[cuda12]`)
 
 Installing from source with [uv](https://docs.astral.sh/uv/) is recommended:
 
@@ -57,22 +57,25 @@ Installing from source with [uv](https://docs.astral.sh/uv/) is recommended:
 git clone https://github.com/imgengineer/splatax.git
 cd splatax
 
-# Install core runtime dependencies
+# Portable core dependencies (CPU / macOS)
 uv sync
 
-# Optional: install NVIDIA NCore v4 dataset dependencies
-uv sync --extra ncore
+# NVIDIA GPU (CUDA 13 + CuTe DSL + Pallas Mosaic GPU)
+uv sync --extra cuda13
 
-# Optional: install dev & test dependencies (pytest, pytest-cov, ruff)
-uv sync --group dev
+# NVIDIA GPU (CUDA 12)
+uv sync --extra cuda12
+
+# Optional: combine with NVIDIA NCore v4 dataset support and dev tools
+uv sync --extra cuda13 --extra ncore --group dev
 ```
 
 Alternatively, install in editable mode with `pip`:
 
 ```bash
-pip install -e .
-# With NCore v4 support
-pip install -e ".[ncore]"
+pip install -e .                  # Portable CPU / macOS
+pip install -e ".[cuda13]"        # CUDA 13 + CuTe DSL
+pip install -e ".[cuda13,ncore]"  # CUDA 13 + NCore v4
 ```
 
 Control the active execution backend at runtime via `SPLATAX_BACKEND`:
@@ -244,10 +247,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 | **Scene, Sensors & Ecosystem** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`, `GaussianInferenceRenderer`, SE(3) geometry & camera/LiDAR models, PLY/SPLAT/PNG export & compression, Viser viewer, 4DGS (G-SHARP), and profiler |
 
 ```bash
-# Full GPU + CuTe DSL + Pallas Mosaic GPU test suite (246 tests, incl. convergence regressions)
-XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
+# Full GPU + CuTe DSL + Pallas Mosaic GPU test suite (254 tests, incl. convergence & distributed/vmap/shard_map)
+XLA_PYTHON_CLIENT_PREALLOCATE=false uv run --extra cuda13 pytest tests -q
 
-# Portable CPU test subset (113 tests)
+# Portable CPU test subset (120 tests, run by GitHub Actions CI)
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # Lint & formatting check

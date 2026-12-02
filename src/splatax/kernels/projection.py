@@ -1283,8 +1283,11 @@ def _proj_3dgs_bwd(
         vcon.astype(jnp.float32),
         vcomp.astype(jnp.float32),
     )
-    gvm_ret = gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_a.shape)
-    return gm, gq, gs, gcov, gvm_ret, jnp.zeros_like(ks_a), jnp.zeros_like(opa_a)
+    gq_ret = jnp.zeros_like(q_a) if use_covars else gq
+    gs_ret = jnp.zeros_like(s_a) if use_covars else gs
+    gcov_ret = gcov if use_covars else jnp.zeros_like(cov_a)
+    gvm_ret = gvm if compute_cam_grad else jnp.zeros_like(vm_a)
+    return gm, gq_ret, gs_ret, gcov_ret, gvm_ret, jnp.zeros_like(ks_a), jnp.zeros_like(opa_a)
 
 
 _proj_3dgs_op.defvjp(_proj_3dgs_fwd, _proj_3dgs_bwd)
@@ -1474,8 +1477,21 @@ def _proj_3dgs_packed_bwd(
         vcon.astype(jnp.float32),
         vcomp.astype(jnp.float32),
     )
-    gvm_ret = gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_a.shape)
-    return gm, gq, gs, gcov, gvm_ret, jnp.zeros_like(ks_a), jnp.zeros_like(opa_a), None, None
+    gq_ret = jnp.zeros_like(q_a) if use_covars else gq
+    gs_ret = jnp.zeros_like(s_a) if use_covars else gs
+    gcov_ret = gcov if use_covars else jnp.zeros_like(cov_a)
+    gvm_ret = gvm if compute_cam_grad else jnp.zeros_like(vm_a)
+    return (
+        gm,
+        gq_ret,
+        gs_ret,
+        gcov_ret,
+        gvm_ret,
+        jnp.zeros_like(ks_a),
+        jnp.zeros_like(opa_a),
+        None,
+        None,
+    )
 
 
 _proj_3dgs_packed_op.defvjp(_proj_3dgs_packed_fwd, _proj_3dgs_packed_bwd)

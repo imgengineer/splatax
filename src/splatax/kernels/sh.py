@@ -1937,16 +1937,10 @@ def _sh_dense_cute_bwd(
         saved_out,
         v_out.astype(jnp.float32).reshape(-1),
     )
-    gm_ret = gm if degree >= 1 else jnp.broadcast_to(jnp.float32(0.0), m_flat.shape)
-    go_ret = (
-        go
-        if (degree >= 1 and compute_cam_grad)
-        else jnp.broadcast_to(jnp.float32(0.0), ocam_flat.shape)
-    )
+    gm_ret = gm if degree >= 1 else jnp.zeros_like(m_flat)
+    go_ret = go if (degree >= 1 and compute_cam_grad) else jnp.zeros_like(ocam_flat)
     gcn_ret = (
-        gcn.astype(cn_flat.dtype)
-        if (split_sh and not skip_shN_grad)
-        else jnp.broadcast_to(jnp.asarray(0.0, dtype=cn_flat.dtype), cn_flat.shape)
+        gcn.astype(cn_flat.dtype) if (split_sh and not skip_shN_grad) else jnp.zeros_like(cn_flat)
     )
     return gm_ret, go_ret, gc0.astype(c0_flat.dtype), gcn_ret, None
 
