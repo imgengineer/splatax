@@ -167,6 +167,57 @@ def _st_global_v4_i32(ptr, v0, v1, v2, v3, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _st_global_u64(ptr, lo_u32, hi_u32, *, loc=None, ip=None):
+    """Store two uint32 values (8 bytes, e.g. 4x fp16) via a single 64-bit st.global.v2.b32."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(lo_u32).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(hi_u32).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v2.b32 [$0], {$1, $2};",
+        "l,r,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def _zero_vec4(buf: cute.Tensor, total_elems: int, i, z: cute.Float32):
+    """Zero 4 float32s with st.global.v4.f32, falling back to scalar stores on tail."""
+    base = i * 4
+    if base + 3 < total_elems:
+        _st_global_v4_f32(buf.iterator + base, z, z, z, z)
+    elif base < total_elems:
+        for k in range(base, total_elems):
+            buf[k] = z
+
+
+@cute.jit
+def _fill_vec4_f32(buf: cute.Tensor, total_elems: int, i, val: cute.Float32):
+    """Fill 4 float32s with st.global.v4.f32, falling back to scalar stores on tail."""
+    base = i * 4
+    if base + 3 < total_elems:
+        _st_global_v4_f32(buf.iterator + base, val, val, val, val)
+    elif base < total_elems:
+        for k in range(base, total_elems):
+            buf[k] = val
+
+
+@cute.jit
+def _fill_vec4_i32(buf: cute.Tensor, total_elems: int, i, val: cutlass.Int32):
+    """Fill 4 int32s with st.global.v4.b32, falling back to scalar stores on tail."""
+    base = i * 4
+    if base + 3 < total_elems:
+        _st_global_v4_i32(buf.iterator + base, val, val, val, val)
+    elif base < total_elems:
+        for k in range(base, total_elems):
+            buf[k] = val
+
+
 @cute.jit
 def _red_add_gpu(ptr, val):
     """Fire-and-forget GPU-scope relaxed float32 atomic reduction to global memory."""
@@ -278,12 +329,17 @@ __all__ = [
     "_NEG_LOG2E",
     "_cp_async_16",
     "_cp_async_16_cg",
+    "_fill_vec4_f32",
+    "_fill_vec4_i32",
     "_ld_global_v4_i32",
     "_red_add_cta",
     "_red_add_gpu",
+    "_st_global_u64",
     "_st_global_v4_f32",
     "_st_global_v4_i32",
+    "_syncthreads_or",
     "_warp_sum",
     "_zero_buf",
+    "_zero_vec4",
     "install_cutlass_jax_rules",
 ]

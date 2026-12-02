@@ -73,15 +73,16 @@ def _adam_update_elem_cs(
     one_m_b2: float,
     eps: float,
 ):
-    pv = cute.arch.load(p.iterator + idx, cutlass.Float32, cop="cs")
     m_old = cute.arch.load(m.iterator + idx, cutlass.Float32, cop="cs")
     v_old = cute.arch.load(v.iterator + idx, cutlass.Float32, cop="cs")
-    mv = b1 * m_old + one_m_b1 * gv
-    vv = b2 * v_old + one_m_b2 * gv * gv
-    pv_new = pv - lr_val * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-    cute.arch.store(p.iterator + idx, pv_new, cop="cs")
-    cute.arch.store(m.iterator + idx, mv, cop="cs")
-    cute.arch.store(v.iterator + idx, vv, cop="cs")
+    if gv != cute.Float32(0.0) or m_old != cute.Float32(0.0) or v_old != cute.Float32(0.0):
+        pv = cute.arch.load(p.iterator + idx, cutlass.Float32, cop="cs")
+        mv = b1 * m_old + one_m_b1 * gv
+        vv = b2 * v_old + one_m_b2 * gv * gv
+        pv_new = pv - lr_val * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+        cute.arch.store(p.iterator + idx, pv_new, cop="cs")
+        cute.arch.store(m.iterator + idx, mv, cop="cs")
+        cute.arch.store(v.iterator + idx, vv, cop="cs")
 
 
 @cute.jit
@@ -211,12 +212,10 @@ def _selective_adam_warprow_kernel(
             j = lane
             while j < row_dim:
                 idx = row_off + j
-                gv = grad[idx]
-                mv = b1 * exp_avg[idx] + one_m_b1 * gv
-                vv = b2 * exp_avg_sq[idx] + one_m_b2 * gv * gv
-                param[idx] = param[idx] - lr_val * mv / (cute.sqrt(vv) + eps)
-                exp_avg[idx] = mv
-                exp_avg_sq[idx] = vv
+                gv = cute.arch.load(grad.iterator + idx, cutlass.Float32, cop="cs")
+                _adam_update_elem_cs(
+                    param, exp_avg, exp_avg_sq, idx, gv, lr_val, b1, b2, one_m_b1, one_m_b2, eps
+                )
                 j += 32
 
 

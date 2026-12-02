@@ -14,7 +14,8 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from .._constants import GAUSSIAN_EXTEND
-from ._common import _warp_sum, _zero_buf
+from ._common import _warp_sum, _zero_vec4
+from .isect import _bucket_pairs
 
 
 @cute.kernel
@@ -326,7 +327,58 @@ def _proj_2dgs_bwd_kernel(
             b = bc // n_cams
             n = idx % n_gauss
         bn = b * n_gauss + n
+        has_grad = False
+        vmx = cute.Float32(0.0)
+        vmy = cute.Float32(0.0)
+        vdep = cute.Float32(0.0)
+        vM00 = cute.Float32(0.0)
+        vM01 = cute.Float32(0.0)
+        vM02 = cute.Float32(0.0)
+        vM10 = cute.Float32(0.0)
+        vM11 = cute.Float32(0.0)
+        vM12 = cute.Float32(0.0)
+        vM20 = cute.Float32(0.0)
+        vM21 = cute.Float32(0.0)
+        vM22 = cute.Float32(0.0)
+        vn_in0 = cute.Float32(0.0)
+        vn_in1 = cute.Float32(0.0)
+        vn_in2 = cute.Float32(0.0)
+        rb = idx * 9
         if radii[idx * 2] > 0 and radii[idx * 2 + 1] > 0:
+            vmx = v_means2d[idx * 2]
+            vmy = v_means2d[idx * 2 + 1]
+            vdep = v_depths[idx]
+            vM00 = v_rt[rb]
+            vM01 = v_rt[rb + 1]
+            vM02 = v_rt[rb + 2]
+            vM10 = v_rt[rb + 3]
+            vM11 = v_rt[rb + 4]
+            vM12 = v_rt[rb + 5]
+            vM20 = v_rt[rb + 6]
+            vM21 = v_rt[rb + 7]
+            vM22 = v_rt[rb + 8]
+            vn_in0 = v_normals[idx * 3]
+            vn_in1 = v_normals[idx * 3 + 1]
+            vn_in2 = v_normals[idx * 3 + 2]
+            grad_mag = (
+                cute.abs(vmx)
+                + cute.abs(vmy)
+                + cute.abs(vdep)
+                + cute.abs(vM00)
+                + cute.abs(vM01)
+                + cute.abs(vM02)
+                + cute.abs(vM10)
+                + cute.abs(vM11)
+                + cute.abs(vM12)
+                + cute.abs(vM20)
+                + cute.abs(vM21)
+                + cute.abs(vM22)
+                + cute.abs(vn_in0)
+                + cute.abs(vn_in1)
+                + cute.abs(vn_in2)
+            )
+            has_grad = grad_mag != cute.Float32(0.0)
+        if has_grad:
             active = True
             vm_b = bc * 16
             R00 = viewmats[vm_b]
@@ -387,7 +439,6 @@ def _proj_2dgs_bwd_kernel(
             dot_view = -(n0 * mc0 + n1 * mc1 + n2 * mc2)
             sgn = cute.Float32(-1.0) if dot_view <= cute.Float32(0.0) else cute.Float32(1.0)
 
-            rb = idx * 9
             M00 = ray_transforms[rb]
             M01 = ray_transforms[rb + 1]
             M02 = ray_transforms[rb + 2]
@@ -398,19 +449,7 @@ def _proj_2dgs_bwd_kernel(
             M21 = ray_transforms[rb + 7]
             M22 = ray_transforms[rb + 8]
 
-            vM00 = v_rt[rb]
-            vM01 = v_rt[rb + 1]
-            vM02 = v_rt[rb + 2]
-            vM10 = v_rt[rb + 3]
-            vM11 = v_rt[rb + 4]
-            vM12 = v_rt[rb + 5]
-            vM20 = v_rt[rb + 6]
-            vM21 = v_rt[rb + 7]
-            vM22 = v_rt[rb + 8]
-
             # 1. v_means2d -> v_M
-            vmx = v_means2d[idx * 2]
-            vmy = v_means2d[idx * 2 + 1]
             mean_x = means2d[idx * 2]
             mean_y = means2d[idx * 2 + 1]
             d = M20 * M20 + M21 * M21 - M22 * M22
@@ -462,12 +501,12 @@ def _proj_2dgs_bwd_kernel(
 
             vmc0 = k00 * vM02 + k10 * vM12 + k20 * vM22
             vmc1 = k01 * vM02 + k11 * vM12 + k21 * vM22
-            vmc2 = k02 * vM02 + k12 * vM12 + k22 * vM22 + v_depths[idx]
+            vmc2 = k02 * vM02 + k12 * vM12 + k22 * vM22 + vdep
 
             # 3. v_normals -> v_n_raw (col 2 of v_RS_c)
-            vn0 = sgn * v_normals[idx * 3]
-            vn1 = sgn * v_normals[idx * 3 + 1]
-            vn2 = sgn * v_normals[idx * 3 + 2]
+            vn0 = sgn * vn_in0
+            vn1 = sgn * vn_in1
+            vn2 = sgn * vn_in2
 
             # 4. v_means, v_viewmats, v_RS_w = R_cw^T @ v_RS_c
             gmx = R00 * vmc0 + R10 * vmc1 + R20 * vmc2
@@ -702,6 +741,31 @@ def launch_proj_2dgs_fwd(
         ).launch(grid=[(n_total + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
+@cute.kernel
+def _zero_proj2d_grads_kernel(
+    g_means: cute.Tensor,
+    g_quats: cute.Tensor,
+    g_scales: cute.Tensor,
+    g_viewmats: cute.Tensor,
+    bn_count: int,
+    bc_count: int,
+    zero_geom: cutlass.Constexpr,
+    compute_cam_grad: cutlass.Constexpr,
+):
+    tid, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    i = bidx * 256 + tid
+    z = cute.Float32(0.0)
+    if cutlass.const_expr(zero_geom):
+        _zero_vec4(g_means, bn_count * 3, i, z)
+        _zero_vec4(g_quats, bn_count * 4, i, z)
+        _zero_vec4(g_scales, bn_count * 3, i, z)
+    if cutlass.const_expr(compute_cam_grad):
+        _zero_vec4(g_viewmats, bc_count * 16, i, z)
+    elif i == 0:
+        g_viewmats[0] = z
+
+
 @cute.jit
 def launch_proj_2dgs_bwd(
     stream: cuda.CUstream,
@@ -734,22 +798,24 @@ def launch_proj_2dgs_bwd(
     compute_cam_grad: cutlass.Constexpr,
     packed: cutlass.Constexpr,
 ):
-    if cutlass.const_expr(packed or not single_cam):
-        _zero_buf(g_means, bn_count * 3).launch(
-            grid=[(bn_count * 3 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _zero_buf(g_quats, bn_count * 4).launch(
-            grid=[(bn_count * 4 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _zero_buf(g_scales, bn_count * 3).launch(
-            grid=[(bn_count * 3 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-    if cutlass.const_expr(compute_cam_grad):
-        _zero_buf(g_viewmats, bc_count * 16).launch(
-            grid=[(bc_count * 16 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-    elif n_total == 0:
-        _zero_buf(g_viewmats, 1).launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream)
+    zero_geom: cutlass.Constexpr = packed or not single_cam
+    if cutlass.const_expr(zero_geom or compute_cam_grad) or n_total == 0:
+        max_z = 1
+        if cutlass.const_expr(zero_geom):
+            max_z = max(max_z, bn_count * 4)
+        if cutlass.const_expr(compute_cam_grad):
+            max_z = max(max_z, bc_count * 16)
+        z_vec4 = (max_z + 3) // 4
+        _zero_proj2d_grads_kernel(
+            g_means,
+            g_quats,
+            g_scales,
+            g_viewmats,
+            bn_count,
+            bc_count,
+            zero_geom,
+            compute_cam_grad,
+        ).launch(grid=[(z_vec4 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
     if n_total > 0:
         _proj_2dgs_bwd_kernel(
             means,
@@ -982,13 +1048,23 @@ def _proj_2dgs_packed_op(
 ):
     del compute_cam_grad
     n_total = B * C * N
+    alloc_nnz = _bucket_pairs(nnz)
     fwd = _get_proj_2dgs_fwd_call(
-        n_total, C, N, width, height, near_plane, far_plane, radius_clip, 2, nnz
+        n_total, C, N, width, height, near_plane, far_plane, radius_clip, 2, alloc_nnz
     )
     _, b_ids, c_ids, g_ids, radii, m2d, depths, rt, normals = fwd(
         m_f, q_f, s_f, vm_f, k_f, vis_a, slots_a
     )
-    return b_ids, c_ids, g_ids, radii, m2d, depths, rt, normals
+    return (
+        b_ids[:nnz],
+        c_ids[:nnz],
+        g_ids[:nnz],
+        radii[: nnz * 2],
+        m2d[: nnz * 2],
+        depths[:nnz],
+        rt[: nnz * 9],
+        normals[: nnz * 3],
+    )
 
 
 def _proj_2dgs_packed_fwd(
@@ -1039,8 +1115,26 @@ def _proj_2dgs_packed_bwd(
     del width, height, near_plane, far_plane, radius_clip
     m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, radii, rt, m2d = res
     _, _, _, _, v_m2d, v_dep, v_rt, v_nor = g_out
+    alloc_nnz = _bucket_pairs(nnz)
+    pad = alloc_nnz - nnz
+    vm2d_f = v_m2d.astype(jnp.float32).reshape(-1)
+    vdep_f = v_dep.astype(jnp.float32).reshape(-1)
+    vrt_f = v_rt.astype(jnp.float32).reshape(-1)
+    vnor_f = v_nor.astype(jnp.float32).reshape(-1)
+    if pad > 0:
+        id_pad_mode = "edge" if nnz > 0 else "constant"
+        b_ids = jnp.pad(b_ids, (0, pad), mode=id_pad_mode)
+        c_ids = jnp.pad(c_ids, (0, pad), mode=id_pad_mode)
+        g_ids = jnp.pad(g_ids, (0, pad))
+        radii = jnp.pad(radii, (0, pad * 2))
+        rt = jnp.pad(rt, (0, pad * 9))
+        m2d = jnp.pad(m2d, (0, pad * 2))
+        vm2d_f = jnp.pad(vm2d_f, (0, pad * 2))
+        vdep_f = jnp.pad(vdep_f, (0, pad))
+        vrt_f = jnp.pad(vrt_f, (0, pad * 9))
+        vnor_f = jnp.pad(vnor_f, (0, pad * 3))
     bwd = _get_proj_2dgs_bwd_call(
-        nnz, max(B * N, 1), max(B * C, 1), C, N, C == 1, compute_cam_grad, True
+        alloc_nnz, max(B * N, 1), max(B * C, 1), C, N, C == 1, compute_cam_grad, True
     )
     gm, gq, gs, gvm = bwd(
         m_f,
@@ -1054,10 +1148,10 @@ def _proj_2dgs_packed_bwd(
         radii,
         rt,
         m2d,
-        v_m2d.astype(jnp.float32).reshape(-1),
-        v_dep.astype(jnp.float32).reshape(-1),
-        v_rt.astype(jnp.float32).reshape(-1),
-        v_nor.astype(jnp.float32).reshape(-1),
+        vm2d_f,
+        vdep_f,
+        vrt_f,
+        vnor_f,
     )
     gvm_ret = gvm if compute_cam_grad else jnp.zeros_like(vm_f)
     return gm, gq, gs, gvm_ret, jnp.zeros_like(k_f), None, None

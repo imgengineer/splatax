@@ -28,6 +28,7 @@ from ._common import (
     _st_global_v4_f32,
     _syncthreads_or,
     _warp_sum,
+    _zero_vec4,
 )
 
 
@@ -149,17 +150,6 @@ def _flush_3dgs_wgrad_to_global(
             _flush_warp_wgrad_field(
                 g_absgrad.iterator + g_out * 2 + 1, s_wgrad, w0, w1, 7 + cdim, h0, h1
             )
-
-
-@cute.jit
-def _zero_vec4(buf: cute.Tensor, total_elems: int, i, z: cute.Float32):
-    """Zero 4 float32s with st.global.v4.f32, falling back to scalar stores on tail."""
-    base = i * 4
-    if base + 3 < total_elems:
-        _st_global_v4_f32(buf.iterator + base, z, z, z, z)
-    elif base < total_elems:
-        for k in range(base, total_elems):
-            buf[k] = z
 
 
 @cute.kernel
@@ -840,6 +830,7 @@ def _backward_3dgs_fused_kernel(
     chunk_sz: cutlass.Constexpr = 32
     n_vecs: cutlass.Constexpr = aos_stride // 4
     n_fields: cutlass.Constexpr = 6 + cdim + (2 if compute_absgrad else 0)
+    wgrad_stride: cutlass.Constexpr = n_fields | 1
 
     smem = SmemAllocator()
     s_gid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2 * chunk_sz), byte_alignment=16)
@@ -847,7 +838,7 @@ def _backward_3dgs_fused_kernel(
         cutlass.Float32, cute.make_layout(2 * chunk_sz * aos_stride), byte_alignment=16
     )
     s_wgrad = smem.allocate_tensor(
-        cutlass.Float32, cute.make_layout(2 * chunk_sz * n_fields), byte_alignment=16
+        cutlass.Float32, cute.make_layout(2 * chunk_sz * wgrad_stride), byte_alignment=16
     )
     s_whit = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2 * chunk_sz), byte_alignment=16)
     s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2))
@@ -994,17 +985,8 @@ def _backward_3dgs_fused_kernel(
                     step = chunk_start + k
                     g = s_gid[cur_off + k]
                     if g >= 0:
-                        sb = (cur_off + k) * aos_stride
-                        dpx0 = s_aos[sb] - px0_f
-                        dpy0 = s_aos[sb + 1] - py0_f
-                        c0 = s_aos[sb + 2]
-                        c1 = s_aos[sb + 3]
-                        c2 = s_aos[sb + 4]
-                        op = s_aos[sb + 5]
                         for c in cutlass.range_constexpr(cdim):
-                            col_reg[c] = s_aos[sb + 6 + c]
                             gc_local[c] = cute.Float32(0.0)
-
                         g_mx = cute.Float32(0.0)
                         g_my = cute.Float32(0.0)
                         g_ax = cute.Float32(0.0)
@@ -1014,6 +996,16 @@ def _backward_3dgs_fused_kernel(
                         g_c2 = cute.Float32(0.0)
                         g_op = cute.Float32(0.0)
                         any_p = False
+
+                        sb = (cur_off + k) * aos_stride
+                        dpx0 = s_aos[sb] - px0_f
+                        dpy0 = s_aos[sb + 1] - py0_f
+                        c0 = s_aos[sb + 2]
+                        c1 = s_aos[sb + 3]
+                        c2 = s_aos[sb + 4]
+                        op = s_aos[sb + 5]
+                        for c in cutlass.range_constexpr(cdim):
+                            col_reg[c] = s_aos[sb + 6 + c]
 
                         dx0 = dpx0
                         dx1 = dpx0 - cute.Float32(1.0)
@@ -1091,7 +1083,7 @@ def _backward_3dgs_fused_kernel(
                             if (lane & lane_mask) == 0:
                                 f_idx = lane >> shift_k
                                 if f_idx < n_fields:
-                                    s_wgrad[wslot * n_fields + f_idx] = red_v
+                                    s_wgrad[wslot * wgrad_stride + f_idx] = red_v
                     k -= 1
 
             if has_next:
@@ -1108,8 +1100,8 @@ def _backward_3dgs_fused_kernel(
                             _flush_3dgs_wgrad_to_global(
                                 g_out,
                                 s_wgrad,
-                                lane * n_fields,
-                                (chunk_sz + lane) * n_fields,
+                                lane * wgrad_stride,
+                                (chunk_sz + lane) * wgrad_stride,
                                 h0,
                                 h1,
                                 g_means2d,
@@ -1125,8 +1117,8 @@ def _backward_3dgs_fused_kernel(
                             _flush_3dgs_wgrad_to_global(
                                 g_out,
                                 s_wgrad,
-                                lane * n_fields,
-                                (chunk_sz + lane) * n_fields,
+                                lane * wgrad_stride,
+                                (chunk_sz + lane) * wgrad_stride,
                                 h0,
                                 h1,
                                 g_means2d,
@@ -1649,7 +1641,7 @@ def _rast3d_cute_bwd(
         gcol.reshape(m_alloc, cdim),
         gop.reshape(m_alloc),
         gbg if has_bg else jnp.zeros_like(bg),
-        gabs.reshape(m_alloc, 2) if has_carrier else jnp.zeros_like(gm.reshape(m_alloc, 2)),
+        gabs.reshape(m_alloc, 2) if has_carrier else jnp.zeros((1, 2), dtype=jnp.float32),
         None,
         None,
         None,
@@ -1724,12 +1716,8 @@ def rasterize_3dgs_cute(
     has_carrier = absgrad and absgrad_carrier is not None
     carrier_arg = (
         jnp.zeros((1, 2), dtype=jnp.float32)
-        if M == 0
-        else (
-            jnp.zeros_like(m2d_safe)
-            if not has_carrier
-            else absgrad_carrier.astype(jnp.float32).reshape(-1, 2)
-        )
+        if (M == 0 or not has_carrier)
+        else absgrad_carrier.astype(jnp.float32).reshape(-1, 2)
     )
     has_pc = pair_count is not None
     pc_arg = (

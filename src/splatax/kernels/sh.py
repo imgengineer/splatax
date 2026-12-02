@@ -35,7 +35,7 @@ from ._common import (
     _C4_4A,
     _C4_4B,
     _warp_sum,
-    _zero_buf,
+    _zero_vec4,
 )
 
 
@@ -352,6 +352,23 @@ def launch_sh_fwd(
         ).launch(grid=[(m_count + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
+@cute.kernel
+def _zero_sh_bwd_kernel(
+    g_coeffs: cute.Tensor,
+    g_dirs: cute.Tensor,
+    n_coeffs: int,
+    n_dirs: int,
+    zero_dirs: cutlass.Constexpr,
+):
+    tid, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    i = bidx * 256 + tid
+    z = cute.Float32(0.0)
+    _zero_vec4(g_coeffs, n_coeffs, i, z)
+    if cutlass.const_expr(zero_dirs):
+        _zero_vec4(g_dirs, n_dirs, i, z)
+
+
 @cute.jit
 def launch_sh_bwd(
     stream: cuda.CUstream,
@@ -374,14 +391,13 @@ def launch_sh_bwd(
     direct_coeff_store: cutlass.Constexpr,
 ):
     c_z = max(c_total_elems, 1)
-    _zero_buf(g_coeffs, c_z).launch(
-        grid=[(c_z + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
+    d_z = m_count * 3
+    max_n = max(c_z, d_z)
+    n_v4 = (max_n + 3) // 4
+    _zero_sh_bwd_kernel(g_coeffs, g_dirs, c_z, d_z, m_count > 0).launch(
+        grid=[(n_v4 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
     )
     if m_count > 0:
-        d_z = m_count * 3
-        _zero_buf(g_dirs, d_z).launch(
-            grid=[(d_z + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
         _sh_bwd_kernel(
             dirs,
             coeffs,
@@ -1523,6 +1539,35 @@ def launch_sh_dense_fwd(
             ).launch(grid=[(m_count + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
+@cute.kernel
+def _zero_sh_dense_bwd_kernel(
+    g_means: cute.Tensor,
+    g_o_cam: cute.Tensor,
+    g_c0: cute.Tensor,
+    g_cN: cute.Tensor,
+    n_means: int,
+    n_ocam: int,
+    n_c0: int,
+    n_cN: int,
+    z_means: cutlass.Constexpr,
+    z_ocam: cutlass.Constexpr,
+    z_c0: cutlass.Constexpr,
+    z_cN: cutlass.Constexpr,
+):
+    tid, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    i = bidx * 256 + tid
+    z = cute.Float32(0.0)
+    if cutlass.const_expr(z_means):
+        _zero_vec4(g_means, n_means, i, z)
+    if cutlass.const_expr(z_ocam):
+        _zero_vec4(g_o_cam, n_ocam, i, z)
+    if cutlass.const_expr(z_c0):
+        _zero_vec4(g_c0, n_c0, i, z)
+    if cutlass.const_expr(z_cN):
+        _zero_vec4(g_cN, n_cN, i, z)
+
+
 @cute.jit
 def launch_sh_dense_bwd(
     stream: cuda.CUstream,
@@ -1561,26 +1606,16 @@ def launch_sh_dense_bwd(
     zero_direct_cN: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
 ):
-    need_goc = degree >= 1 and compute_cam_grad
+    need_goc: cutlass.Constexpr = degree >= 1 and compute_cam_grad
     if m_count == 0:
-        gm_z = bn_elems if need_means_grad else 1
-        _zero_buf(g_means, gm_z).launch(
-            grid=[(gm_z + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _zero_buf(g_o_cam, bc_elems if need_goc else 1).launch(
-            grid=[((bc_elems if need_goc else 1) + 255) // 256, 1, 1],
-            block=[256, 1, 1],
-            stream=stream,
-        )
-        _zero_buf(g_c0, c0_elems).launch(
-            grid=[(c0_elems + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        if cutlass.const_expr(split_sh and not skip_shN_grad):
-            _zero_buf(g_cN, cn_elems).launch(
-                grid=[(cn_elems + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-            )
-        else:
-            _zero_buf(g_cN, 1).launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream)
+        gm_z = bn_elems if cutlass.const_expr(need_means_grad) else 1
+        goc_z = bc_elems if cutlass.const_expr(need_goc) else 1
+        cn_z = cn_elems if cutlass.const_expr(split_sh and not skip_shN_grad) else 1
+        max_n = max(gm_z, goc_z, c0_elems, cn_z)
+        n_v4 = (max_n + 3) // 4
+        _zero_sh_dense_bwd_kernel(
+            g_means, g_o_cam, g_c0, g_cN, gm_z, goc_z, c0_elems, cn_z, True, True, True, True
+        ).launch(grid=[(n_v4 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
     else:
         use_coalesced_bwd: cutlass.Constexpr = (
             degree >= 1
@@ -1598,9 +1633,21 @@ def launch_sh_dense_bwd(
         )
         if cutlass.const_expr(use_coalesced_bwd) and full_dst_matches:
             if cutlass.const_expr(need_goc):
-                _zero_buf(g_o_cam, bc_elems).launch(
-                    grid=[(bc_elems + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-                )
+                n_v4 = (bc_elems + 3) // 4
+                _zero_sh_dense_bwd_kernel(
+                    g_means,
+                    g_o_cam,
+                    g_c0,
+                    g_cN,
+                    0,
+                    bc_elems,
+                    0,
+                    0,
+                    False,
+                    True,
+                    False,
+                    False,
+                ).launch(grid=[(n_v4 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
             _sh_dense_bwd_coalesced_kernel(
                 means,
                 o_cam,
@@ -1625,22 +1672,33 @@ def launch_sh_dense_bwd(
                 compute_cam_grad,
             ).launch(grid=[(m_count + 31) // 32, 1, 1], block=[256, 1, 1], stream=stream)
         else:
-            if cutlass.const_expr(need_means_grad and not zero_direct_means):
-                _zero_buf(g_means, bn_elems).launch(
-                    grid=[(bn_elems + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
+            zm: cutlass.Constexpr = need_means_grad and not zero_direct_means
+            zo: cutlass.Constexpr = need_goc
+            zc0: cutlass.Constexpr = not zero_direct_c0
+            zcn: cutlass.Constexpr = not zero_direct_cN
+            if cutlass.const_expr(zm or zo or zc0 or zcn):
+                max_n = max(
+                    bn_elems if cutlass.const_expr(zm) else 0,
+                    bc_elems if cutlass.const_expr(zo) else 0,
+                    c0_elems if cutlass.const_expr(zc0) else 0,
+                    cn_elems if cutlass.const_expr(zcn) else 0,
                 )
-            if cutlass.const_expr(need_goc):
-                _zero_buf(g_o_cam, bc_elems).launch(
-                    grid=[(bc_elems + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-                )
-            if cutlass.const_expr(not zero_direct_c0):
-                _zero_buf(g_c0, c0_elems).launch(
-                    grid=[(c0_elems + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-                )
-            if cutlass.const_expr(not zero_direct_cN):
-                _zero_buf(g_cN, cn_elems).launch(
-                    grid=[(cn_elems + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-                )
+                if max_n > 0:
+                    n_v4 = (max_n + 3) // 4
+                    _zero_sh_dense_bwd_kernel(
+                        g_means,
+                        g_o_cam,
+                        g_c0,
+                        g_cN,
+                        bn_elems,
+                        bc_elems,
+                        c0_elems,
+                        cn_elems,
+                        zm,
+                        zo,
+                        zc0,
+                        zcn,
+                    ).launch(grid=[(n_v4 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
             _sh_dense_bwd_kernel(
                 means,
                 o_cam,

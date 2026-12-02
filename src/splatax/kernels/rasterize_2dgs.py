@@ -29,6 +29,7 @@ from ._common import (
     _st_global_v4_f32,
     _syncthreads_or,
     _warp_sum,
+    _zero_vec4,
 )
 
 
@@ -47,17 +48,6 @@ def _should_use_aos_2dgs(
         and n_isects > 0
         and (save_bwd_state or n_isects >= 2 * m_count)
     )
-
-
-@cute.jit
-def _zero_vec4(buf: cute.Tensor, total_elems: int, i, z: cute.Float32):
-    """Zero 4 float32s with st.global.v4.f32, falling back to scalar stores on tail."""
-    base = i * 4
-    if base + 3 < total_elems:
-        _st_global_v4_f32(buf.iterator + base, z, z, z, z)
-    elif base < total_elems:
-        for k in range(base, total_elems):
-            buf[k] = z
 
 
 @cute.jit
@@ -96,6 +86,7 @@ def _pack_aos_2dgs_kernel(
     n_gauss: int,
     cdim: cutlass.Constexpr,
     aos_stride: cutlass.Constexpr,
+    precompute_cofactors: cutlass.Constexpr,
 ):
     """Pack SoA 2DGS attributes into 16B-aligned AoS tuples (16 or 20 float32s per Gaussian)."""
     tid, _, _ = cute.arch.thread_idx()
@@ -105,27 +96,59 @@ def _pack_aos_2dgs_kernel(
         base = i * aos_stride
         gm_b = i * 9
         gc_b = i * cdim
-        _st_global_v4_f32(
-            packed_attrs.iterator + base,
-            ray_transforms[gm_b],
-            ray_transforms[gm_b + 1],
-            ray_transforms[gm_b + 2],
-            ray_transforms[gm_b + 3],
-        )
-        _st_global_v4_f32(
-            packed_attrs.iterator + base + 4,
-            ray_transforms[gm_b + 4],
-            ray_transforms[gm_b + 5],
-            ray_transforms[gm_b + 6],
-            ray_transforms[gm_b + 7],
-        )
-        _st_global_v4_f32(
-            packed_attrs.iterator + base + 8,
-            ray_transforms[gm_b + 8],
-            means2d[i * 2],
-            means2d[i * 2 + 1],
-            opacities[i],
-        )
+        if cutlass.const_expr(precompute_cofactors):
+            m00 = ray_transforms[gm_b]
+            m01 = ray_transforms[gm_b + 1]
+            m02 = ray_transforms[gm_b + 2]
+            m10 = ray_transforms[gm_b + 3]
+            m11 = ray_transforms[gm_b + 4]
+            m12 = ray_transforms[gm_b + 5]
+            m20 = ray_transforms[gm_b + 6]
+            m21 = ray_transforms[gm_b + 7]
+            m22 = ray_transforms[gm_b + 8]
+            _st_global_v4_f32(
+                packed_attrs.iterator + base,
+                m01 * m12 - m02 * m11,
+                m02 * m10 - m00 * m12,
+                m00 * m11 - m01 * m10,
+                m11 * m22 - m12 * m21,
+            )
+            _st_global_v4_f32(
+                packed_attrs.iterator + base + 4,
+                m12 * m20 - m10 * m22,
+                m10 * m21 - m11 * m20,
+                m21 * m02 - m22 * m01,
+                m22 * m00 - m20 * m02,
+            )
+            _st_global_v4_f32(
+                packed_attrs.iterator + base + 8,
+                m20 * m01 - m21 * m00,
+                means2d[i * 2],
+                means2d[i * 2 + 1],
+                opacities[i],
+            )
+        else:
+            _st_global_v4_f32(
+                packed_attrs.iterator + base,
+                ray_transforms[gm_b],
+                ray_transforms[gm_b + 1],
+                ray_transforms[gm_b + 2],
+                ray_transforms[gm_b + 3],
+            )
+            _st_global_v4_f32(
+                packed_attrs.iterator + base + 4,
+                ray_transforms[gm_b + 4],
+                ray_transforms[gm_b + 5],
+                ray_transforms[gm_b + 6],
+                ray_transforms[gm_b + 7],
+            )
+            _st_global_v4_f32(
+                packed_attrs.iterator + base + 8,
+                ray_transforms[gm_b + 8],
+                means2d[i * 2],
+                means2d[i * 2 + 1],
+                opacities[i],
+            )
         _st_global_v4_f32(
             packed_attrs.iterator + base + 12,
             normals[i * 3],
@@ -337,37 +360,57 @@ def _forward_2dgs_multipix_kernel(
                         done_a[1] = cutlass.Int32(1)
                     else:
                         sb = (cur_off + k) * aos_stride
-                        m00 = s_aos[sb]
-                        m01 = s_aos[sb + 1]
-                        m02 = s_aos[sb + 2]
-                        m10 = s_aos[sb + 3]
-                        m11 = s_aos[sb + 4]
-                        m12 = s_aos[sb + 5]
-                        m20 = s_aos[sb + 6]
-                        m21 = s_aos[sb + 7]
-                        m22 = s_aos[sb + 8]
                         mx = s_aos[sb + 9]
                         my = s_aos[sb + 10]
                         op = s_aos[sb + 11]
-
-                        hu0 = px_f * m20 - m00
-                        hu1 = px_f * m21 - m01
-                        hu2 = px_f * m22 - m02
                         dx = mx - px_f
                         dx2 = dx * dx
-                        hv0_0 = py0_f * m20 - m10
-                        hv1_0 = py0_f * m21 - m11
-                        hv2_0 = py0_f * m22 - m12
+
+                        if cutlass.const_expr(not save_bwd_state):
+                            c00 = s_aos[sb]
+                            c01 = s_aos[sb + 1]
+                            c02 = s_aos[sb + 2]
+                            c10 = s_aos[sb + 3]
+                            c11 = s_aos[sb + 4]
+                            c12 = s_aos[sb + 5]
+                            c20 = s_aos[sb + 6]
+                            c21 = s_aos[sb + 7]
+                            c22 = s_aos[sb + 8]
+                            zx0 = c00 + px_f * c10 + py0_f * c20
+                            zy0 = c01 + px_f * c11 + py0_f * c21
+                            zz0 = c02 + px_f * c12 + py0_f * c22
+                            dzx = c20
+                            dzy = c21
+                            dzz = c22
+                        else:
+                            m00 = s_aos[sb]
+                            m01 = s_aos[sb + 1]
+                            m02 = s_aos[sb + 2]
+                            m10 = s_aos[sb + 3]
+                            m11 = s_aos[sb + 4]
+                            m12 = s_aos[sb + 5]
+                            m20 = s_aos[sb + 6]
+                            m21 = s_aos[sb + 7]
+                            m22 = s_aos[sb + 8]
+                            hu0 = px_f * m20 - m00
+                            hu1 = px_f * m21 - m01
+                            hu2 = px_f * m22 - m02
+                            hv0 = py0_f * m20 - m10
+                            hv1 = py0_f * m21 - m11
+                            hv2 = py0_f * m22 - m12
+                            zx0 = hu1 * hv2 - hu2 * hv1
+                            zy0 = hu2 * hv0 - hu0 * hv2
+                            zz0 = hu0 * hv1 - hu1 * hv0
+                            dzx = hu1 * m22 - hu2 * m21
+                            dzy = hu2 * m20 - hu0 * m22
+                            dzz = hu0 * m21 - hu1 * m20
 
                         for p in cutlass.range_constexpr(2):
                             if done_a[p] == 0:
                                 py_f = py0_f + cute.Float32(float(p))
-                                hv0 = hv0_0 if cutlass.const_expr(p == 0) else (hv0_0 + m20)
-                                hv1 = hv1_0 if cutlass.const_expr(p == 0) else (hv1_0 + m21)
-                                hv2 = hv2_0 if cutlass.const_expr(p == 0) else (hv2_0 + m22)
-                                zx = hu1 * hv2 - hu2 * hv1
-                                zy = hu2 * hv0 - hu0 * hv2
-                                zz = hu0 * hv1 - hu1 * hv0
+                                zx = zx0 if cutlass.const_expr(p == 0) else (zx0 + dzx)
+                                zy = zy0 if cutlass.const_expr(p == 0) else (zy0 + dzy)
+                                zz = zz0 if cutlass.const_expr(p == 0) else (zz0 + dzz)
                                 if cute.abs(zz) > cute.Float32(1e-12):
                                     inv_zz = cute.Float32(1.0) / zz
                                     u = zx * inv_zz
@@ -874,9 +917,10 @@ def _backward_2dgs_kernel(
     if in_image:
         my_last = last_local_buf[pix_idx] if tile_enabled else cutlass.Int32(-1)
         T_final = final_t[pix_idx]
-        accum_wz = accum_wz_buf[pix_idx]
         v_a = v_alpha[pix_idx]
-        v_d = v_dist[pix_idx]
+        if cutlass.const_expr(distloss):
+            accum_wz = accum_wz_buf[pix_idx]
+            v_d = v_dist[pix_idx]
         vn0 = v_rnor[pix_idx * 3]
         vn1 = v_rnor[pix_idx * 3 + 1]
         vn2 = v_rnor[pix_idx * 3 + 2]
@@ -1184,6 +1228,7 @@ def _backward_2dgs_fused_kernel(
     chunk_sz: cutlass.Constexpr = 32
     n_vecs: cutlass.Constexpr = aos_stride // 4
     n_fields: cutlass.Constexpr = 17 + cdim
+    wgrad_stride: cutlass.Constexpr = n_fields | 1
 
     smem = SmemAllocator()
     s_gid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2 * chunk_sz), byte_alignment=16)
@@ -1191,7 +1236,7 @@ def _backward_2dgs_fused_kernel(
         cutlass.Float32, cute.make_layout(2 * chunk_sz * aos_stride), byte_alignment=16
     )
     s_wgrad = smem.allocate_tensor(
-        cutlass.Float32, cute.make_layout(4 * chunk_sz * n_fields), byte_alignment=16
+        cutlass.Float32, cute.make_layout(4 * chunk_sz * wgrad_stride), byte_alignment=16
     )
     s_whit = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4 * chunk_sz), byte_alignment=16)
     s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4))
@@ -1570,11 +1615,11 @@ def _backward_2dgs_fused_kernel(
                             if lane == 0:
                                 s_whit[wslot] = cutlass.Int32(1)
                             if (lane & 1) == 0:
-                                s_wgrad[wslot * n_fields + (lane >> 1)] = red_a
+                                s_wgrad[wslot * wgrad_stride + (lane >> 1)] = red_a
                             if (lane & 3) == 0:
                                 f_b = 16 + (lane >> 2)
                                 if f_b < n_fields:
-                                    s_wgrad[wslot * n_fields + f_b] = red_b
+                                    s_wgrad[wslot * wgrad_stride + f_b] = red_b
                     k -= 1
 
             if has_next:
@@ -1589,10 +1634,10 @@ def _backward_2dgs_fused_kernel(
                 if h0 != 0 or h1 != 0 or h2 != 0 or h3 != 0:
                     g_out = s_gid[cur_off + lane]
                     if g_out >= 0:
-                        w0 = lane * n_fields
-                        w1 = (chunk_sz + lane) * n_fields
-                        w2 = (2 * chunk_sz + lane) * n_fields
-                        w3 = (3 * chunk_sz + lane) * n_fields
+                        w0 = lane * wgrad_stride
+                        w1 = (chunk_sz + lane) * wgrad_stride
+                        w2 = (2 * chunk_sz + lane) * wgrad_stride
+                        w3 = (3 * chunk_sz + lane) * wgrad_stride
                         if warp == 0:
                             _flush_4w_field(
                                 g_means2d.iterator + g_out * 2,
@@ -1819,6 +1864,7 @@ def launch_forward_2dgs(
             n_gauss,
             cdim,
             aos_stride,
+            not save_bwd_state,
         ).launch(grid=[(n_gauss + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
         _forward_2dgs_multipix_kernel(
             out_packed,

@@ -1019,17 +1019,7 @@ def _proj_ut_general_kernel(
         n = idx % n_gauss
         bn = b * n_gauss + n
 
-        qw = quats[bn * 4]
-        qx = quats[bn * 4 + 1]
-        qy = quats[bn * 4 + 2]
-        qz = quats[bn * 4 + 3]
-        q2 = qw * qw + qx * qx + qy * qy + qz * qz
-        sx = scales[bn * 3]
-        sy = scales[bn * 3 + 1]
-        sz = scales[bn * 3 + 2]
         eps_f = cute.Float32(1.1920929e-7)
-        valid = q2 > eps_f and sx > eps_f and sy > eps_f and sz > eps_f
-
         rx = cutlass.Int32(0)
         ry = cutlass.Int32(0)
         mx2 = cute.Float32(0.0)
@@ -1040,86 +1030,51 @@ def _proj_ut_general_kernel(
         con2 = cute.Float32(0.0)
         comp_val = cute.Float32(0.0)
 
+        mx = means[bn * 3]
+        my = means[bn * 3 + 1]
+        mz = means[bn * 3 + 2]
+
+        # Center camera-space coordinates via pose_mid for early depth culling
+        pb = bc * 7
+        mt0 = pose_mid[pb]
+        mt1 = pose_mid[pb + 1]
+        mt2 = pose_mid[pb + 2]
+        mqw = pose_mid[pb + 3]
+        mqx = pose_mid[pb + 4]
+        mqy = pose_mid[pb + 5]
+        mqz = pose_mid[pb + 6]
+        mc0, mc1, mc2 = _quat_rotate_cute(mqw, mqx, mqy, mqz, mx, my, mz)
+        mc0 = mc0 + mt0
+        mc1 = mc1 + mt1
+        mc2 = mc2 + mt2
+
+        radial_dist = cute.sqrt(mc0 * mc0 + mc1 * mc1 + mc2 * mc2)
+        use_radial_cull: cutlass.Constexpr = (not global_z_order) and (
+            cam_mode == _CAM_LIDAR or cam_mode == _CAM_FTHETA
+        )
+        cull_depth = radial_dist if cutlass.const_expr(use_radial_cull) else mc2
+        depth_out = mc2 if cutlass.const_expr(global_z_order) else radial_dist
+
+        valid = cull_depth >= near_plane and cull_depth <= far_plane
         if valid:
-            mx = means[bn * 3]
-            my = means[bn * 3 + 1]
-            mz = means[bn * 3 + 2]
-
-            # Center camera-space coordinates via pose_mid for depth & culling
-            pb = bc * 7
-            mt0 = pose_mid[pb]
-            mt1 = pose_mid[pb + 1]
-            mt2 = pose_mid[pb + 2]
-            mqw = pose_mid[pb + 3]
-            mqx = pose_mid[pb + 4]
-            mqy = pose_mid[pb + 5]
-            mqz = pose_mid[pb + 6]
-            mc0, mc1, mc2 = _quat_rotate_cute(mqw, mqx, mqy, mqz, mx, my, mz)
-            mc0 = mc0 + mt0
-            mc1 = mc1 + mt1
-            mc2 = mc2 + mt2
-
-            radial_dist = cute.sqrt(mc0 * mc0 + mc1 * mc1 + mc2 * mc2)
-            use_radial_cull: cutlass.Constexpr = (not global_z_order) and (
-                cam_mode == _CAM_LIDAR or cam_mode == _CAM_FTHETA
-            )
-            cull_depth = radial_dist if cutlass.const_expr(use_radial_cull) else mc2
-            depth_out = mc2 if cutlass.const_expr(global_z_order) else radial_dist
-
-            if cull_depth < near_plane or cull_depth > far_plane:
-                valid = False
-            else:
+            qw = quats[bn * 4]
+            qx = quats[bn * 4 + 1]
+            qy = quats[bn * 4 + 2]
+            qz = quats[bn * 4 + 3]
+            q2 = qw * qw + qx * qx + qy * qy + qz * qz
+            sx = scales[bn * 3]
+            sy = scales[bn * 3 + 1]
+            sz = scales[bn * 3 + 2]
+            valid = q2 > eps_f and sx > eps_f and sy > eps_f and sz > eps_f
+            if valid:
                 q_inv = cute.rsqrt(q2)
                 w = qw * q_inv
                 x = qx * q_inv
                 y = qy * q_inv
                 z = qz * q_inv
-                r00 = cute.Float32(1.0) - cute.Float32(2.0) * (y * y + z * z)
-                r01 = cute.Float32(2.0) * (x * y - w * z)
-                r02 = cute.Float32(2.0) * (x * z + w * y)
-                r10 = cute.Float32(2.0) * (x * y + w * z)
-                r11 = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + z * z)
-                r12 = cute.Float32(2.0) * (y * z - w * x)
-                r20 = cute.Float32(2.0) * (x * z - w * y)
-                r21 = cute.Float32(2.0) * (y * z + w * x)
-                r22 = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + y * y)
-
                 s0 = sqrt_d_lam * sx
                 s1 = sqrt_d_lam * sy
                 s2 = sqrt_d_lam * sz
-                d0x = r00 * s0
-                d0y = r10 * s0
-                d0z = r20 * s0
-                d1x = r01 * s1
-                d1y = r11 * s1
-                d1z = r21 * s1
-                d2x = r02 * s2
-                d2y = r12 * s2
-                d2z = r22 * s2
-
-                p0t0 = pose0[pb]
-                p0t1 = pose0[pb + 1]
-                p0t2 = pose0[pb + 2]
-                p0qw = pose0[pb + 3]
-                p0qx = pose0[pb + 4]
-                p0qy = pose0[pb + 5]
-                p0qz = pose0[pb + 6]
-
-                p1t0 = cute.Float32(0.0)
-                p1t1 = cute.Float32(0.0)
-                p1t2 = cute.Float32(0.0)
-                p1qw = cute.Float32(1.0)
-                p1qx = cute.Float32(0.0)
-                p1qy = cute.Float32(0.0)
-                p1qz = cute.Float32(0.0)
-                if cutlass.const_expr(has_rs):
-                    p1t0 = pose1[pb]
-                    p1t1 = pose1[pb + 1]
-                    p1t2 = pose1[pb + 2]
-                    p1qw = pose1[pb + 3]
-                    p1qx = pose1[pb + 4]
-                    p1qy = pose1[pb + 5]
-                    p1qz = pose1[pb + 6]
 
                 cam_base = bc * 16
                 wf = cute.Float32(width)
@@ -1133,41 +1088,73 @@ def _proj_ut_general_kernel(
                 pv = cute.make_rmem_tensor(7, cutlass.Float32)
                 n_valid_pts = cutlass.Int32(0)
 
-                for s_idx in cutlass.range_constexpr(7):
-                    wx = mx
-                    wy = my
-                    wz = mz
-                    if cutlass.const_expr(s_idx == 1):
-                        wx = mx + d0x
-                        wy = my + d0y
-                        wz = mz + d0z
-                    elif cutlass.const_expr(s_idx == 2):
-                        wx = mx + d1x
-                        wy = my + d1y
-                        wz = mz + d1z
-                    elif cutlass.const_expr(s_idx == 3):
-                        wx = mx + d2x
-                        wy = my + d2y
-                        wz = mz + d2z
-                    elif cutlass.const_expr(s_idx == 4):
-                        wx = mx - d0x
-                        wy = my - d0y
-                        wz = mz - d0z
-                    elif cutlass.const_expr(s_idx == 5):
-                        wx = mx - d1x
-                        wy = my - d1y
-                        wz = mz - d1z
-                    elif cutlass.const_expr(s_idx == 6):
-                        wx = mx - d2x
-                        wy = my - d2y
-                        wz = mz - d2z
+                if cutlass.const_expr(not has_rs):
+                    # Compose q_cam = mq * q in 16 FLOPs (avoids 3-7 quaternion rotations
+                    # and keeps only 1 delta column live per +/- conjugate pair)
+                    qcw = mqw * w - mqx * x - mqy * y - mqz * z
+                    qcx = mqw * x + mqx * w + mqy * z - mqz * y
+                    qcy = mqw * y - mqx * z + mqy * w + mqz * x
+                    qcz = mqw * z + mqx * y - mqy * x + mqz * w
 
-                    if cutlass.const_expr(not has_rs):
-                        cx_p, cy_p, cz_p = _quat_rotate_cute(p0qw, p0qx, p0qy, p0qz, wx, wy, wz)
+                    dx_c = cute.Float32(0.0)
+                    dy_c = cute.Float32(0.0)
+                    dz_c = cute.Float32(0.0)
+                    for step_i in cutlass.range_constexpr(7):
+                        if cutlass.const_expr(step_i == 0):
+                            c0x = mc0
+                            c0y = mc1
+                            c0z = mc2
+                            slot: cutlass.Constexpr = 0
+                        elif cutlass.const_expr(step_i == 1):
+                            dx_c = (
+                                cute.Float32(1.0) - cute.Float32(2.0) * (qcy * qcy + qcz * qcz)
+                            ) * s0
+                            dy_c = cute.Float32(2.0) * (qcx * qcy + qcw * qcz) * s0
+                            dz_c = cute.Float32(2.0) * (qcx * qcz - qcw * qcy) * s0
+                            c0x = mc0 + dx_c
+                            c0y = mc1 + dy_c
+                            c0z = mc2 + dz_c
+                            slot = 1
+                        elif cutlass.const_expr(step_i == 2):
+                            c0x = mc0 - dx_c
+                            c0y = mc1 - dy_c
+                            c0z = mc2 - dz_c
+                            slot = 4
+                        elif cutlass.const_expr(step_i == 3):
+                            dx_c = cute.Float32(2.0) * (qcx * qcy - qcw * qcz) * s1
+                            dy_c = (
+                                cute.Float32(1.0) - cute.Float32(2.0) * (qcx * qcx + qcz * qcz)
+                            ) * s1
+                            dz_c = cute.Float32(2.0) * (qcy * qcz + qcw * qcx) * s1
+                            c0x = mc0 + dx_c
+                            c0y = mc1 + dy_c
+                            c0z = mc2 + dz_c
+                            slot = 2
+                        elif cutlass.const_expr(step_i == 4):
+                            c0x = mc0 - dx_c
+                            c0y = mc1 - dy_c
+                            c0z = mc2 - dz_c
+                            slot = 5
+                        elif cutlass.const_expr(step_i == 5):
+                            dx_c = cute.Float32(2.0) * (qcx * qcz + qcw * qcy) * s2
+                            dy_c = cute.Float32(2.0) * (qcy * qcz - qcw * qcx) * s2
+                            dz_c = (
+                                cute.Float32(1.0) - cute.Float32(2.0) * (qcx * qcx + qcy * qcy)
+                            ) * s2
+                            c0x = mc0 + dx_c
+                            c0y = mc1 + dy_c
+                            c0z = mc2 + dz_c
+                            slot = 3
+                        else:
+                            c0x = mc0 - dx_c
+                            c0y = mc1 - dy_c
+                            c0z = mc2 - dz_c
+                            slot = 6
+
                         u_s, v_s, ok_s = _project_cam_pt_cute(
-                            cx_p + p0t0,
-                            cy_p + p0t1,
-                            cz_p + p0t2,
+                            c0x,
+                            c0y,
+                            c0z,
                             cam_params,
                             cam_base,
                             extra_params,
@@ -1185,12 +1172,151 @@ def _proj_ut_general_kernel(
                             lidar_h_ccw,
                             lidar_v_ccw,
                         )
-                    else:
-                        c0x, c0y, c0z = _quat_rotate_cute(p0qw, p0qx, p0qy, p0qz, wx, wy, wz)
+                        if ok_s:
+                            pu[slot] = u_s
+                            pv[slot] = v_s
+                            n_valid_pts += 1
+                        else:
+                            pu[slot] = cute.Float32(0.0)
+                            pv[slot] = cute.Float32(0.0)
+                else:
+                    r00 = cute.Float32(1.0) - cute.Float32(2.0) * (y * y + z * z)
+                    r01 = cute.Float32(2.0) * (x * y - w * z)
+                    r02 = cute.Float32(2.0) * (x * z + w * y)
+                    r10 = cute.Float32(2.0) * (x * y + w * z)
+                    r11 = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + z * z)
+                    r12 = cute.Float32(2.0) * (y * z - w * x)
+                    r20 = cute.Float32(2.0) * (x * z - w * y)
+                    r21 = cute.Float32(2.0) * (y * z + w * x)
+                    r22 = cute.Float32(1.0) - cute.Float32(2.0) * (x * x + y * y)
+
+                    d0x = r00 * s0
+                    d0y = r10 * s0
+                    d0z = r20 * s0
+                    d1x = r01 * s1
+                    d1y = r11 * s1
+                    d1z = r21 * s1
+                    d2x = r02 * s2
+                    d2y = r12 * s2
+                    d2z = r22 * s2
+
+                    p0t0 = pose0[pb]
+                    p0t1 = pose0[pb + 1]
+                    p0t2 = pose0[pb + 2]
+                    p0qw = pose0[pb + 3]
+                    p0qx = pose0[pb + 4]
+                    p0qy = pose0[pb + 5]
+                    p0qz = pose0[pb + 6]
+                    p1t0 = pose1[pb]
+                    p1t1 = pose1[pb + 1]
+                    p1t2 = pose1[pb + 2]
+                    p1qw = pose1[pb + 3]
+                    p1qx = pose1[pb + 4]
+                    p1qy = pose1[pb + 5]
+                    p1qz = pose1[pb + 6]
+
+                    c0_mx, c0_my, c0_mz = _quat_rotate_cute(p0qw, p0qx, p0qy, p0qz, mx, my, mz)
+                    c0_mx = c0_mx + p0t0
+                    c0_my = c0_my + p0t1
+                    c0_mz = c0_mz + p0t2
+                    c0_d0x, c0_d0y, c0_d0z = _quat_rotate_cute(
+                        p0qw, p0qx, p0qy, p0qz, d0x, d0y, d0z
+                    )
+                    c0_d1x, c0_d1y, c0_d1z = _quat_rotate_cute(
+                        p0qw, p0qx, p0qy, p0qz, d1x, d1y, d1z
+                    )
+                    c0_d2x, c0_d2y, c0_d2z = _quat_rotate_cute(
+                        p0qw, p0qx, p0qy, p0qz, d2x, d2y, d2z
+                    )
+                    c1_mx, c1_my, c1_mz = _quat_rotate_cute(p1qw, p1qx, p1qy, p1qz, mx, my, mz)
+                    c1_mx = c1_mx + p1t0
+                    c1_my = c1_my + p1t1
+                    c1_mz = c1_mz + p1t2
+                    c1_d0x, c1_d0y, c1_d0z = _quat_rotate_cute(
+                        p1qw, p1qx, p1qy, p1qz, d0x, d0y, d0z
+                    )
+                    c1_d1x, c1_d1y, c1_d1z = _quat_rotate_cute(
+                        p1qw, p1qx, p1qy, p1qz, d1x, d1y, d1z
+                    )
+                    c1_d2x, c1_d2y, c1_d2z = _quat_rotate_cute(
+                        p1qw, p1qx, p1qy, p1qz, d2x, d2y, d2z
+                    )
+
+                    for s_idx in cutlass.range_constexpr(7):
+                        wx = mx
+                        wy = my
+                        wz = mz
+                        c0x = c0_mx
+                        c0y = c0_my
+                        c0z = c0_mz
+                        c1x = c1_mx
+                        c1y = c1_my
+                        c1z = c1_mz
+                        if cutlass.const_expr(s_idx == 1):
+                            wx = mx + d0x
+                            wy = my + d0y
+                            wz = mz + d0z
+                            c0x = c0_mx + c0_d0x
+                            c0y = c0_my + c0_d0y
+                            c0z = c0_mz + c0_d0z
+                            c1x = c1_mx + c1_d0x
+                            c1y = c1_my + c1_d0y
+                            c1z = c1_mz + c1_d0z
+                        elif cutlass.const_expr(s_idx == 2):
+                            wx = mx + d1x
+                            wy = my + d1y
+                            wz = mz + d1z
+                            c0x = c0_mx + c0_d1x
+                            c0y = c0_my + c0_d1y
+                            c0z = c0_mz + c0_d1z
+                            c1x = c1_mx + c1_d1x
+                            c1y = c1_my + c1_d1y
+                            c1z = c1_mz + c1_d1z
+                        elif cutlass.const_expr(s_idx == 3):
+                            wx = mx + d2x
+                            wy = my + d2y
+                            wz = mz + d2z
+                            c0x = c0_mx + c0_d2x
+                            c0y = c0_my + c0_d2y
+                            c0z = c0_mz + c0_d2z
+                            c1x = c1_mx + c1_d2x
+                            c1y = c1_my + c1_d2y
+                            c1z = c1_mz + c1_d2z
+                        elif cutlass.const_expr(s_idx == 4):
+                            wx = mx - d0x
+                            wy = my - d0y
+                            wz = mz - d0z
+                            c0x = c0_mx - c0_d0x
+                            c0y = c0_my - c0_d0y
+                            c0z = c0_mz - c0_d0z
+                            c1x = c1_mx - c1_d0x
+                            c1y = c1_my - c1_d0y
+                            c1z = c1_mz - c1_d0z
+                        elif cutlass.const_expr(s_idx == 5):
+                            wx = mx - d1x
+                            wy = my - d1y
+                            wz = mz - d1z
+                            c0x = c0_mx - c0_d1x
+                            c0y = c0_my - c0_d1y
+                            c0z = c0_mz - c0_d1z
+                            c1x = c1_mx - c1_d1x
+                            c1y = c1_my - c1_d1y
+                            c1z = c1_mz - c1_d1z
+                        elif cutlass.const_expr(s_idx == 6):
+                            wx = mx - d2x
+                            wy = my - d2y
+                            wz = mz - d2z
+                            c0x = c0_mx - c0_d2x
+                            c0y = c0_my - c0_d2y
+                            c0z = c0_mz - c0_d2z
+                            c1x = c1_mx - c1_d2x
+                            c1y = c1_my - c1_d2y
+                            c1z = c1_mz - c1_d2z
+
                         u0, v0, ok0 = _project_cam_pt_cute(
-                            c0x + p0t0,
-                            c0y + p0t1,
-                            c0z + p0t2,
+                            c0x,
+                            c0y,
+                            c0z,
                             cam_params,
                             cam_base,
                             extra_params,
@@ -1208,11 +1334,10 @@ def _proj_ut_general_kernel(
                             lidar_h_ccw,
                             lidar_v_ccw,
                         )
-                        c1x, c1y, c1z = _quat_rotate_cute(p1qw, p1qx, p1qy, p1qz, wx, wy, wz)
                         u1, v1, ok1 = _project_cam_pt_cute(
-                            c1x + p1t0,
-                            c1y + p1t1,
-                            c1z + p1t2,
+                            c1x,
+                            c1y,
+                            c1z,
                             cam_params,
                             cam_base,
                             extra_params,
@@ -1235,7 +1360,10 @@ def _proj_ut_general_kernel(
                         any_ok = ok0 or ok1
                         last_ok = any_ok
                         if any_ok:
-                            for _rs_it in range(10):
+                            prev_tau = cute.Float32(-1.0)
+                            rs_it = cutlass.Int32(0)
+                            rs_done = False
+                            while rs_it < cutlass.Int32(10) and not rs_done:
                                 tau = _relative_time_cute(
                                     u_cur,
                                     v_cur,
@@ -1250,50 +1378,58 @@ def _proj_ut_general_kernel(
                                     lidar_h_map,
                                     lidar_w_map,
                                 )
-                                omt = cute.Float32(1.0) - tau
-                                tt0 = omt * p0t0 + tau * p1t0
-                                tt1 = omt * p0t1 + tau * p1t1
-                                tt2 = omt * p0t2 + tau * p1t2
-                                tqw, tqx, tqy, tqz = _quat_slerp_cute(
-                                    p0qw, p0qx, p0qy, p0qz, p1qw, p1qx, p1qy, p1qz, tau
-                                )
-                                ctx, cty, ctz = _quat_rotate_cute(tqw, tqx, tqy, tqz, wx, wy, wz)
-                                un, vn, okn = _project_cam_pt_cute(
-                                    ctx + tt0,
-                                    cty + tt1,
-                                    ctz + tt2,
-                                    cam_params,
-                                    cam_base,
-                                    extra_params,
-                                    ext_coeffs,
-                                    x_lo,
-                                    x_hi,
-                                    y_lo,
-                                    y_hi,
-                                    margin_factor,
-                                    cam_mode,
-                                    has_ext_dist,
-                                    ext_h_order,
-                                    ext_v_order,
-                                    ftheta_ref_poly,
-                                    lidar_h_ccw,
-                                    lidar_v_ccw,
-                                )
-                                if okn:
-                                    u_cur = un
-                                    v_cur = vn
-                                last_ok = okn
+                                if rs_it > cutlass.Int32(0) and cute.abs(
+                                    tau - prev_tau
+                                ) < cute.Float32(1e-6):
+                                    rs_done = True
+                                else:
+                                    prev_tau = tau
+                                    omt = cute.Float32(1.0) - tau
+                                    tt0 = omt * p0t0 + tau * p1t0
+                                    tt1 = omt * p0t1 + tau * p1t1
+                                    tt2 = omt * p0t2 + tau * p1t2
+                                    tqw, tqx, tqy, tqz = _quat_slerp_cute(
+                                        p0qw, p0qx, p0qy, p0qz, p1qw, p1qx, p1qy, p1qz, tau
+                                    )
+                                    ctx, cty, ctz = _quat_rotate_cute(
+                                        tqw, tqx, tqy, tqz, wx, wy, wz
+                                    )
+                                    un, vn, okn = _project_cam_pt_cute(
+                                        ctx + tt0,
+                                        cty + tt1,
+                                        ctz + tt2,
+                                        cam_params,
+                                        cam_base,
+                                        extra_params,
+                                        ext_coeffs,
+                                        x_lo,
+                                        x_hi,
+                                        y_lo,
+                                        y_hi,
+                                        margin_factor,
+                                        cam_mode,
+                                        has_ext_dist,
+                                        ext_h_order,
+                                        ext_v_order,
+                                        ftheta_ref_poly,
+                                        lidar_h_ccw,
+                                        lidar_v_ccw,
+                                    )
+                                    last_ok = okn
+                                    if okn:
+                                        u_cur = un
+                                        v_cur = vn
+                                    else:
+                                        rs_done = True
+                                rs_it += cutlass.Int32(1)
                         ok_s = any_ok and last_ok
-                        u_s = u_cur if ok_s else cute.Float32(0.0)
-                        v_s = v_cur if ok_s else cute.Float32(0.0)
-
-                    if ok_s:
-                        pu[s_idx] = u_s
-                        pv[s_idx] = v_s
-                        n_valid_pts += 1
-                    else:
-                        pu[s_idx] = cute.Float32(0.0)
-                        pv[s_idx] = cute.Float32(0.0)
+                        if ok_s:
+                            pu[s_idx] = u_cur
+                            pv[s_idx] = v_cur
+                            n_valid_pts += 1
+                        else:
+                            pu[s_idx] = cute.Float32(0.0)
+                            pv[s_idx] = cute.Float32(0.0)
 
                 if cutlass.const_expr(require_all_valid):
                     valid = n_valid_pts == 7

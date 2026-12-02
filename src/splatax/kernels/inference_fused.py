@@ -21,6 +21,7 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MAX_ALPHA, SH_C0, TRANSMITTANCE_THRESHOLD
+from . import half2
 from ._common import (
     _C1,
     _C2_0,
@@ -34,25 +35,15 @@ from ._common import (
     _C3_3A,
     _C3_3B,
     _NEG_HALF_LOG2E,
+    _st_global_u64,
+    _syncthreads_or,
 )
 
 
 @cute.jit
 def _f16_bits_to_f32(h: cutlass.Uint32) -> cute.Float32:
-    """Exact IEEE-754 binary16 uint16 bit-pattern -> float32 decode for finite values."""
-    sign = (h >> cutlass.Uint32(15)) & cutlass.Uint32(1)
-    exp_i = (h >> cutlass.Uint32(10)) & cutlass.Uint32(0x1F)
-    mant = h & cutlass.Uint32(0x3FF)
-    val = cute.Float32(0.0)
-    if exp_i == cutlass.Uint32(0):
-        val = cute.Float32(mant) * cute.Float32(5.960464477539063e-8)
-    else:
-        val = (cute.Float32(1.0) + cute.Float32(mant) * cute.Float32(0.0009765625)) * cute.exp2(
-            cute.Float32(exp_i) - cute.Float32(15.0)
-        )
-    if sign != cutlass.Uint32(0):
-        val = -val
-    return val
+    """1-cycle hardware PTX cvt.f32.f16 binary16 uint16 bit-pattern -> float32 decode."""
+    return half2.get(h, False)
 
 
 @cute.jit
@@ -625,7 +616,6 @@ def _infer_rast_rgbt_f16_kernel(
     s_g = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
     s_b = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
     s_ok = smem.allocate_tensor(cutlass.Int32, cute.make_layout(fwd_batch))
-    s_active = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2))
 
     in_tile = tid < pixels_per_tile
     if cutlass.const_expr(tile_size == 16):
@@ -647,11 +637,8 @@ def _infer_rast_rgbt_f16_kernel(
 
     batch_start = start
     block_active = True
-    parity = cutlass.Int32(0)
     while batch_start < end and block_active:
         batch_len = cute.min(cutlass.Int32(fwd_batch), end - batch_start)
-        if tid == 0:
-            s_active[parity] = cutlass.Int32(0)
         load_idx = tid
         while load_idx < batch_len:
             g = flatten_ids[batch_start + load_idx]
@@ -700,12 +687,9 @@ def _infer_rast_rgbt_f16_kernel(
                                 T = next_T
                 t_idx += 1
 
-        any_w = cute.arch.vote_any_sync(not done)
-        if lane == 0 and any_w:
-            s_active[parity] = cutlass.Int32(1)
-        cute.arch.sync_threads()
-        block_active = s_active[parity] != 0
-        parity = cutlass.Int32(1) - parity
+        block_active = _syncthreads_or(
+            cutlass.Int32(0) if done else cutlass.Int32(1)
+        ) != cutlass.Int32(0)
         batch_start += batch_len
 
     if in_image:
@@ -714,10 +698,11 @@ def _infer_rast_rgbt_f16_kernel(
             acc_g += T * background[1]
             acc_b += T * background[2]
         out_base = (py * width + px) * 4
-        out_rgbt[out_base] = cutlass.Float16(acc_r)
-        out_rgbt[out_base + 1] = cutlass.Float16(acc_g)
-        out_rgbt[out_base + 2] = cutlass.Float16(acc_b)
-        out_rgbt[out_base + 3] = cutlass.Float16(T)
+        _st_global_u64(
+            out_rgbt.iterator + out_base,
+            half2.pack(acc_r, acc_g),
+            half2.pack(acc_b, T),
+        )
 
 
 @cute.jit
@@ -1008,6 +993,8 @@ def _subtile_min_sigma(
     c0: cute.Float32,
     c1: cute.Float32,
     c2: cute.Float32,
+    c1_inv_c0: cute.Float32,
+    c1_inv_c2: cute.Float32,
     x_min: cute.Float32,
     x_max: cute.Float32,
     y_min: cute.Float32,
@@ -1020,30 +1007,27 @@ def _subtile_min_sigma(
     if mx >= x_min and mx <= x_max and my >= y_min and my <= y_max:
         min_s = zero
     else:
-        inv_c0 = cute.Float32(1.0) / cute.max(c0, cute.Float32(1e-12))
-        inv_c2 = cute.Float32(1.0) / cute.max(c2, cute.Float32(1e-12))
-
         # Left edge x = x_min
         dx_l = mx - x_min
-        py_l = cute.min(y_max, cute.max(y_min, my + (c1 * inv_c2) * dx_l))
+        py_l = cute.min(y_max, cute.max(y_min, my + c1_inv_c2 * dx_l))
         dy_l = my - py_l
         min_s = cute.min(min_s, half * (c0 * dx_l * dx_l + c2 * dy_l * dy_l) + c1 * dx_l * dy_l)
 
         # Right edge x = x_max
         dx_r = mx - x_max
-        py_r = cute.min(y_max, cute.max(y_min, my + (c1 * inv_c2) * dx_r))
+        py_r = cute.min(y_max, cute.max(y_min, my + c1_inv_c2 * dx_r))
         dy_r = my - py_r
         min_s = cute.min(min_s, half * (c0 * dx_r * dx_r + c2 * dy_r * dy_r) + c1 * dx_r * dy_r)
 
         # Top edge y = y_min
         dy_t = my - y_min
-        px_t = cute.min(x_max, cute.max(x_min, mx + (c1 * inv_c0) * dy_t))
+        px_t = cute.min(x_max, cute.max(x_min, mx + c1_inv_c0 * dy_t))
         dx_t = mx - px_t
         min_s = cute.min(min_s, half * (c0 * dx_t * dx_t + c2 * dy_t * dy_t) + c1 * dx_t * dy_t)
 
         # Bottom edge y = y_max
         dy_b = my - y_max
-        px_b = cute.min(x_max, cute.max(x_min, mx + (c1 * inv_c0) * dy_b))
+        px_b = cute.min(x_max, cute.max(x_min, mx + c1_inv_c0 * dy_b))
         dx_b = mx - px_b
         min_s = cute.min(min_s, half * (c0 * dx_b * dx_b + c2 * dy_b * dy_b) + c1 * dx_b * dy_b)
     return min_s
@@ -1103,7 +1087,6 @@ def _infer_rast_macro16_kernel(
     s_g = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
     s_b = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
     s_submask = smem.allocate_tensor(cutlass.Int32, cute.make_layout(fwd_batch))
-    s_active = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2))
 
     # Each warp owns one 8x8 sub-tile: 32 lanes x 2 pixels/lane
     sub_x = warp & 1
@@ -1137,12 +1120,9 @@ def _infer_rast_macro16_kernel(
     batch_start = start
     block_active = True
     warp_active = cute.arch.vote_any_sync((not done0) or (not done1))
-    parity = cutlass.Int32(0)
 
     while batch_start < end and block_active:
         batch_len = cute.min(cutlass.Int32(fwd_batch), end - batch_start)
-        if tid == 0:
-            s_active[parity] = cutlass.Int32(0)
         if tid < batch_len:
             g = flatten_ids[batch_start + tid]
             if g >= 0:
@@ -1168,6 +1148,8 @@ def _infer_rast_macro16_kernel(
                     max_sig = cute.log2(op_g * cute.Float32(1.0 / ALPHA_THRESHOLD)) * cute.Float32(
                         0.6931471805599453
                     ) + cute.Float32(1e-3)
+                    c1_inv_c0 = c1_g * cute.arch.rcp_approx(cute.max(c0_g, cute.Float32(1e-12)))
+                    c1_inv_c2 = c1_g * cute.arch.rcp_approx(cute.max(c2_g, cute.Float32(1e-12)))
                     for sb_i in cutlass.range_constexpr(4):
                         sx_i: cutlass.Constexpr = sb_i & 1
                         sy_i: cutlass.Constexpr = sb_i >> 1
@@ -1176,7 +1158,17 @@ def _infer_rast_macro16_kernel(
                         y_lo = base_y0 + cute.Float32(sy_i * 8)
                         y_hi = y_lo + cute.Float32(7.0)
                         ms = _subtile_min_sigma(
-                            mx_g, my_g, c0_g, c1_g, c2_g, x_lo, x_hi, y_lo, y_hi
+                            mx_g,
+                            my_g,
+                            c0_g,
+                            c1_g,
+                            c2_g,
+                            c1_inv_c0,
+                            c1_inv_c2,
+                            x_lo,
+                            x_hi,
+                            y_lo,
+                            y_hi,
                         )
                         if ms <= max_sig:
                             mask4 = mask4 | cutlass.Int32(1 << sb_i)
@@ -1242,12 +1234,11 @@ def _infer_rast_macro16_kernel(
                                     T1 = nT1
                 t_idx += 1
 
-        warp_active = cute.arch.vote_any_sync((not done0) or (not done1))
-        if lane == 0 and warp_active:
-            s_active[parity] = cutlass.Int32(1)
-        cute.arch.sync_threads()
-        block_active = s_active[parity] != 0
-        parity = cutlass.Int32(1) - parity
+        alive_pix = (not done0) or (not done1)
+        warp_active = cute.arch.vote_any_sync(alive_pix)
+        block_active = _syncthreads_or(
+            cutlass.Int32(1) if alive_pix else cutlass.Int32(0)
+        ) != cutlass.Int32(0)
         batch_start += batch_len
 
     if in0:
@@ -1257,10 +1248,11 @@ def _infer_rast_macro16_kernel(
             acc_b0 += T0 * background[2]
         p0 = py0 * width + px
         if cutlass.const_expr(output_rgbt_f16):
-            out_rgbt[p0 * 4] = cutlass.Float16(acc_r0)
-            out_rgbt[p0 * 4 + 1] = cutlass.Float16(acc_g0)
-            out_rgbt[p0 * 4 + 2] = cutlass.Float16(acc_b0)
-            out_rgbt[p0 * 4 + 3] = cutlass.Float16(T0)
+            _st_global_u64(
+                out_rgbt.iterator + p0 * 4,
+                half2.pack(acc_r0, acc_g0),
+                half2.pack(acc_b0, T0),
+            )
         else:
             out_rgb[p0 * 3] = acc_r0
             out_rgb[p0 * 3 + 1] = acc_g0
@@ -1273,10 +1265,11 @@ def _infer_rast_macro16_kernel(
             acc_b1 += T1 * background[2]
         p1 = py1 * width + px
         if cutlass.const_expr(output_rgbt_f16):
-            out_rgbt[p1 * 4] = cutlass.Float16(acc_r1)
-            out_rgbt[p1 * 4 + 1] = cutlass.Float16(acc_g1)
-            out_rgbt[p1 * 4 + 2] = cutlass.Float16(acc_b1)
-            out_rgbt[p1 * 4 + 3] = cutlass.Float16(T1)
+            _st_global_u64(
+                out_rgbt.iterator + p1 * 4,
+                half2.pack(acc_r1, acc_g1),
+                half2.pack(acc_b1, T1),
+            )
         else:
             out_rgb[p1 * 3] = acc_r1
             out_rgb[p1 * 3 + 1] = acc_g1

@@ -24,7 +24,15 @@ from .._constants import (
 )
 from .._lidar import RowOffsetStructuredSpinningLidarModelParametersExt, SpinningDirection
 from .._math import _normalize_backgrounds, _normalize_tile_masks
-from ._common import _NEG_HALF_LOG2E, _red_add_gpu, _syncthreads_or, _warp_sum, _zero_buf
+from ._common import (
+    _NEG_HALF_LOG2E,
+    _fill_vec4_f32,
+    _fill_vec4_i32,
+    _red_add_gpu,
+    _syncthreads_or,
+    _warp_sum,
+    _zero_vec4,
+)
 from .isect import _bucket_pairs
 from .pair_sort import sort_pairs_by_tile
 
@@ -637,21 +645,67 @@ def isect_tiles_lidar_cute(
 
 
 @cute.kernel
-def _fill_f32_buf(buf: cute.Tensor, count: int, val: float):
+def _init_lidar_fwd_kernel(
+    out_rgb: cute.Tensor,
+    out_alpha: cute.Tensor,
+    out_final_t: cute.Tensor,
+    out_last_local: cute.Tensor,
+    out_counts: cute.Tensor,
+    out_normals: cute.Tensor,
+    n_rgb: int,
+    n_pix: int,
+    n_nor: int,
+    return_normals: cutlass.Constexpr,
+):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     i = bidx * 256 + tid
-    if i < count:
-        buf[i] = cute.Float32(val)
+    z_f = cute.Float32(0.0)
+    one_f = cute.Float32(1.0)
+    neg1_i = cutlass.Int32(-1)
+    zero_i = cutlass.Int32(0)
+    _zero_vec4(out_rgb, n_rgb, i, z_f)
+    _zero_vec4(out_alpha, n_pix, i, z_f)
+    _fill_vec4_f32(out_final_t, n_pix, i, one_f)
+    _fill_vec4_i32(out_last_local, n_pix, i, neg1_i)
+    _fill_vec4_i32(out_counts, n_pix, i, zero_i)
+    if cutlass.const_expr(return_normals):
+        _zero_vec4(out_normals, n_nor, i, z_f)
 
 
 @cute.kernel
-def _fill_i32_buf(buf: cute.Tensor, count: int, val: int):
+def _zero_lidar_bwd_grads_kernel(
+    out_gm: cute.Tensor,
+    out_gq: cute.Tensor,
+    out_gs: cute.Tensor,
+    out_gcol: cute.Tensor,
+    out_gop: cute.Tensor,
+    out_gbg: cute.Tensor,
+    out_gro: cute.Tensor,
+    out_grd: cute.Tensor,
+    n_bn3: int,
+    n_bn4: int,
+    n_gcol: int,
+    n_gop: int,
+    n_gbg: int,
+    n_ray3: int,
+    has_bg: cutlass.Constexpr,
+    compute_ray_grad: cutlass.Constexpr,
+):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     i = bidx * 256 + tid
-    if i < count:
-        buf[i] = cutlass.Int32(val)
+    z = cute.Float32(0.0)
+    _zero_vec4(out_gm, n_bn3, i, z)
+    _zero_vec4(out_gq, n_bn4, i, z)
+    _zero_vec4(out_gs, n_bn3, i, z)
+    _zero_vec4(out_gcol, n_gcol, i, z)
+    _zero_vec4(out_gop, n_gop, i, z)
+    if cutlass.const_expr(has_bg):
+        _zero_vec4(out_gbg, n_gbg, i, z)
+    if cutlass.const_expr(compute_ray_grad):
+        _zero_vec4(out_gro, n_ray3, i, z)
+        _zero_vec4(out_grd, n_ray3, i, z)
 
 
 @cute.kernel
@@ -694,7 +748,7 @@ def _eval3d_lidar_fwd_kernel(
     tid, _, _ = cute.arch.thread_idx()
     tile_global, _, _ = cute.arch.block_idx()
 
-    fwd_batch: cutlass.Constexpr = 64
+    fwd_batch: cutlass.Constexpr = 128 if cdim <= 8 else 64
     cache_col: cutlass.Constexpr = cdim <= 16
     smem = SmemAllocator()
     s_fgid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(fwd_batch))
@@ -942,7 +996,7 @@ def _eval3d_lidar_fwd_kernel(
                     out_normals[pix_idx * 3 + 2] = n_acc2
 
             cute.arch.sync_threads()
-            stripe += cutlass.Int32(128)
+            stripe += cutlass.Int32(256)
 
 
 @cute.kernel
@@ -992,7 +1046,7 @@ def _eval3d_lidar_bwd_kernel(
     lane = tid & 31
     warp = tid >> 5
 
-    bwd_batch: cutlass.Constexpr = 32
+    bwd_batch: cutlass.Constexpr = 64
     cache_col: cutlass.Constexpr = cdim <= 16
     smem = SmemAllocator()
     s_fgid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(bwd_batch))
@@ -1005,7 +1059,7 @@ def _eval3d_lidar_bwd_kernel(
     s_col = smem.allocate_tensor(
         cutlass.Float32, cute.make_layout(bwd_batch * cdim if cache_col else 1)
     )
-    s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4))
+    s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(8))
 
     img_id = tile_global // n_tiles_per_img
     b_idx = img_id // n_cameras
@@ -1092,23 +1146,15 @@ def _eval3d_lidar_bwd_kernel(
                     if lane == 0 and bg_sum != cute.Float32(0.0):
                         _red_add_gpu(out_gbg.iterator + (img_id * cdim + c), bg_sum)
 
-            # CTA-wide max last_loc
-            w_max = last_loc if active_pix else cutlass.Int32(-1)
-            for off_sh in cutlass.range_constexpr(5):
-                other = cute.arch.shuffle_sync_down(w_max, 16 >> off_sh)
-                if other > w_max:
-                    w_max = other
+            # CTA-wide max last_loc (8 warps for block=256)
+            w_max = cute.arch.warp_redux_sync(last_loc if active_pix else cutlass.Int32(-1), "max")
             if lane == 0:
                 s_wmax[warp] = w_max
             cute.arch.sync_threads()
 
-            tile_max = s_wmax[0]
-            if s_wmax[1] > tile_max:
-                tile_max = s_wmax[1]
-            if s_wmax[2] > tile_max:
-                tile_max = s_wmax[2]
-            if s_wmax[3] > tile_max:
-                tile_max = s_wmax[3]
+            tile_max = cutlass.Int32(-1)
+            for w_i in cutlass.range_constexpr(8):
+                tile_max = cute.max(tile_max, s_wmax[w_i])
 
             T = T_final
             chunk_end = tile_max + cutlass.Int32(1)
@@ -1170,7 +1216,11 @@ def _eval3d_lidar_bwd_kernel(
                                 s_col[tid * cdim + c] = colors[flat_g * cdim + c]
                 cute.arch.sync_threads()
 
-                k = chunk_len - cutlass.Int32(1)
+                k = (
+                    cute.min(chunk_len - cutlass.Int32(1), w_max - chunk_start)
+                    if chunk_start <= w_max
+                    else cutlass.Int32(-1)
+                )
                 while k >= cutlass.Int32(0):
                     flat_g = s_fgid[k]
                     loc_idx = chunk_start + k
@@ -1195,8 +1245,20 @@ def _eval3d_lidar_bwd_kernel(
                     cx = cute.Float32(0.0)
                     cy = cute.Float32(0.0)
                     cz = cute.Float32(0.0)
+                    r00 = cute.Float32(0.0)
+                    r01 = cute.Float32(0.0)
+                    r02 = cute.Float32(0.0)
+                    r10 = cute.Float32(0.0)
+                    r11 = cute.Float32(0.0)
+                    r12 = cute.Float32(0.0)
+                    r20 = cute.Float32(0.0)
+                    r21 = cute.Float32(0.0)
+                    r22 = cute.Float32(0.0)
+                    is0 = cute.Float32(0.0)
+                    is1 = cute.Float32(0.0)
+                    is2 = cute.Float32(0.0)
 
-                    if active_pix and loc_idx <= last_loc and flat_g >= cutlass.Int32(0):
+                    if flat_g >= cutlass.Int32(0):
                         rb = k * 9
                         r00 = s_r[rb]
                         r01 = s_r[rb + 1]
@@ -1210,35 +1272,36 @@ def _eval3d_lidar_bwd_kernel(
                         is0 = s_is[k * 3]
                         is1 = s_is[k * 3 + 1]
                         is2 = s_is[k * 3 + 2]
-                        d0 = ro0 - s_m[k * 3]
-                        d1 = ro1 - s_m[k * 3 + 1]
-                        d2_v = ro2 - s_m[k * 3 + 2]
-                        gro0 = (r00 * d0 + r10 * d1 + r20 * d2_v) * is0
-                        gro1 = (r01 * d0 + r11 * d1 + r21 * d2_v) * is1
-                        gro2 = (r02 * d0 + r12 * d1 + r22 * d2_v) * is2
-                        grd_r0 = (r00 * rd0 + r10 * rd1 + r20 * rd2) * is0
-                        grd_r1 = (r01 * rd0 + r11 * rd1 + r21 * rd2) * is1
-                        grd_r2 = (r02 * rd0 + r12 * rd1 + r22 * rd2) * is2
-                        grd_inv = cute.rsqrt(
-                            cute.arch.fmax(
-                                grd_r0 * grd_r0 + grd_r1 * grd_r1 + grd_r2 * grd_r2,
-                                cute.Float32(1e-16),
+                        if active_pix and loc_idx <= last_loc:
+                            d0 = ro0 - s_m[k * 3]
+                            d1 = ro1 - s_m[k * 3 + 1]
+                            d2_v = ro2 - s_m[k * 3 + 2]
+                            gro0 = (r00 * d0 + r10 * d1 + r20 * d2_v) * is0
+                            gro1 = (r01 * d0 + r11 * d1 + r21 * d2_v) * is1
+                            gro2 = (r02 * d0 + r12 * d1 + r22 * d2_v) * is2
+                            grd_r0 = (r00 * rd0 + r10 * rd1 + r20 * rd2) * is0
+                            grd_r1 = (r01 * rd0 + r11 * rd1 + r21 * rd2) * is1
+                            grd_r2 = (r02 * rd0 + r12 * rd1 + r22 * rd2) * is2
+                            grd_inv = cute.rsqrt(
+                                cute.arch.fmax(
+                                    grd_r0 * grd_r0 + grd_r1 * grd_r1 + grd_r2 * grd_r2,
+                                    cute.Float32(1e-16),
+                                )
                             )
-                        )
-                        grd0 = grd_r0 * grd_inv
-                        grd1 = grd_r1 * grd_inv
-                        grd2 = grd_r2 * grd_inv
-                        t_hit = -(grd0 * gro0 + grd1 * gro1 + grd2 * gro2)
-                        if t_hit >= cute.Float32(0.0):
-                            cx = grd1 * gro2 - grd2 * gro1
-                            cy = grd2 * gro0 - grd0 * gro2
-                            cz = grd0 * gro1 - grd1 * gro0
-                            dist2 = cx * cx + cy * cy + cz * cz
-                            vis = cute.exp2(cute.Float32(_NEG_HALF_LOG2E) * dist2)
-                            raw_alpha = s_op[k] * vis
-                            alpha = cute.arch.fmin(cute.Float32(MAX_ALPHA), raw_alpha)
-                            if alpha >= cute.Float32(ALPHA_THRESHOLD):
-                                hit = True
+                            grd0 = grd_r0 * grd_inv
+                            grd1 = grd_r1 * grd_inv
+                            grd2 = grd_r2 * grd_inv
+                            t_hit = -(grd0 * gro0 + grd1 * gro1 + grd2 * gro2)
+                            if t_hit >= cute.Float32(0.0):
+                                cx = grd1 * gro2 - grd2 * gro1
+                                cy = grd2 * gro0 - grd0 * gro2
+                                cz = grd0 * gro1 - grd1 * gro0
+                                dist2 = cx * cx + cy * cy + cz * cz
+                                vis = cute.exp2(cute.Float32(_NEG_HALF_LOG2E) * dist2)
+                                raw_alpha = s_op[k] * vis
+                                alpha = cute.arch.fmin(cute.Float32(MAX_ALPHA), raw_alpha)
+                                if alpha >= cute.Float32(ALPHA_THRESHOLD):
+                                    hit = True
 
                     if cute.arch.vote_any_sync(hit):
                         bg_idx = b_idx * n_gauss_per_batch + (flat_g % n_gauss_per_batch)
@@ -1258,19 +1321,6 @@ def _eval3d_lidar_bwd_kernel(
                             gc_local[c] = cute.Float32(0.0)
 
                         if hit:
-                            rb = k * 9
-                            r00 = s_r[rb]
-                            r01 = s_r[rb + 1]
-                            r02 = s_r[rb + 2]
-                            r10 = s_r[rb + 3]
-                            r11 = s_r[rb + 4]
-                            r12 = s_r[rb + 5]
-                            r20 = s_r[rb + 6]
-                            r21 = s_r[rb + 7]
-                            r22 = s_r[rb + 8]
-                            is0 = s_is[k * 3]
-                            is1 = s_is[k * 3 + 1]
-                            is2 = s_is[k * 3 + 2]
                             s0 = s_s[k * 3]
                             s1 = s_s[k * 3 + 1]
                             s2 = s_s[k * 3 + 2]
@@ -1509,7 +1559,7 @@ def _eval3d_lidar_bwd_kernel(
                     out_grd[pix_idx * 3 + 2] = grd_acc2
 
             cute.arch.sync_threads()
-            stripe += cutlass.Int32(128)
+            stripe += cutlass.Int32(256)
 
 
 @cute.jit
@@ -1553,25 +1603,22 @@ def _launch_eval3d_lidar_fwd(
 ):
     n_pix = n_images * height * width
     if n_pix > 0:
-        _zero_buf(out_rgb, n_pix * cdim).launch(
-            grid=[(n_pix * cdim + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _zero_buf(out_alpha, n_pix).launch(
-            grid=[(n_pix + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _fill_f32_buf(out_final_t, n_pix, 1.0).launch(
-            grid=[(n_pix + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _fill_i32_buf(out_last_local, n_pix, -1).launch(
-            grid=[(n_pix + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _fill_i32_buf(out_counts, n_pix, 0).launch(
-            grid=[(n_pix + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        if cutlass.const_expr(return_normals):
-            _zero_buf(out_normals, n_pix * 3).launch(
-                grid=[(n_pix * 3 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-            )
+        n_rgb = n_pix * cdim
+        n_nor = n_pix * 3 if cutlass.const_expr(return_normals) else 0
+        max_n = max(n_rgb, n_pix, n_nor)
+        n_v4 = (max_n + 3) // 4
+        _init_lidar_fwd_kernel(
+            out_rgb,
+            out_alpha,
+            out_final_t,
+            out_last_local,
+            out_counts,
+            out_normals,
+            n_rgb,
+            n_pix,
+            n_nor,
+            return_normals,
+        ).launch(grid=[(n_v4 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
     n_blocks = n_images * n_tiles_per_img
     if n_blocks > 0:
         _eval3d_lidar_fwd_kernel(
@@ -1609,7 +1656,7 @@ def _launch_eval3d_lidar_fwd(
             use_hit_distance,
             return_normals,
             has_pair_count,
-        ).launch(grid=[n_blocks, 1, 1], block=[128, 1, 1], stream=stream)
+        ).launch(grid=[n_blocks, 1, 1], block=[256, 1, 1], stream=stream)
 
 
 @cute.jit
@@ -1660,34 +1707,33 @@ def _launch_eval3d_lidar_bwd(
     bn = n_batches * n_gauss_per_batch
     in_c = n_images * n_gauss_per_batch
     n_pix = n_images * height * width
-    if bn > 0:
-        _zero_buf(out_gm, bn * 3).launch(
-            grid=[(bn * 3 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _zero_buf(out_gq, bn * 4).launch(
-            grid=[(bn * 4 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _zero_buf(out_gs, bn * 3).launch(
-            grid=[(bn * 3 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-    if in_c > 0:
-        _zero_buf(out_gcol, in_c * cdim).launch(
-            grid=[(in_c * cdim + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _zero_buf(out_gop, in_c).launch(
-            grid=[(in_c + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-    if cutlass.const_expr(has_bg):
-        _zero_buf(out_gbg, n_images * cdim).launch(
-            grid=[(n_images * cdim + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-    if cutlass.const_expr(compute_ray_grad) and n_pix > 0:
-        _zero_buf(out_gro, n_pix * 3).launch(
-            grid=[(n_pix * 3 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
-        _zero_buf(out_grd, n_pix * 3).launch(
-            grid=[(n_pix * 3 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
+    n_bn3 = bn * 3
+    n_bn4 = bn * 4
+    n_gcol = in_c * cdim
+    n_gop = in_c
+    n_gbg = n_images * cdim if cutlass.const_expr(has_bg) else 0
+    n_ray3 = n_pix * 3 if cutlass.const_expr(compute_ray_grad) else 0
+    max_n = max(n_bn4, n_gcol, n_gop, n_gbg, n_ray3)
+    if max_n > 0:
+        n_v4 = (max_n + 3) // 4
+        _zero_lidar_bwd_grads_kernel(
+            out_gm,
+            out_gq,
+            out_gs,
+            out_gcol,
+            out_gop,
+            out_gbg,
+            out_gro,
+            out_grd,
+            n_bn3,
+            n_bn4,
+            n_gcol,
+            n_gop,
+            n_gbg,
+            n_ray3,
+            has_bg,
+            compute_ray_grad,
+        ).launch(grid=[(n_v4 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
     n_blocks = n_images * n_tiles_per_img
     if n_blocks > 0:
         _eval3d_lidar_bwd_kernel(
@@ -1730,7 +1776,7 @@ def _launch_eval3d_lidar_bwd(
             use_hit_distance,
             return_normals,
             compute_ray_grad,
-        ).launch(grid=[n_blocks, 1, 1], block=[128, 1, 1], stream=stream)
+        ).launch(grid=[n_blocks, 1, 1], block=[256, 1, 1], stream=stream)
 
 
 @functools.lru_cache(maxsize=128)
