@@ -90,27 +90,44 @@ def knn_scale_init(
     eps: float = 1e-7,
     chunk_size: int = 1024,
 ) -> Array:
-    """Chunked exact Euclidean kNN log RMS scale initialization: (N, 3) -> (N,)."""
-    xyz = jnp.asarray(xyz, dtype=jnp.float32)
-    n = xyz.shape[0]
+    """Exact Euclidean kNN log RMS scale initialization: (N, 3) -> (N,)."""
+    n = int(xyz.shape[0])
     if n <= k:
         raise ValueError(f"Number of points ({n}) must be greater than k ({k})")
 
+    # Fast O(N log N) host KD-tree path when not under JAX tracing: zero GPU peak VRAM.
+    if not isinstance(xyz, jax.core.Tracer):
+        try:
+            from scipy.spatial import cKDTree
+
+            pts_np = np.asarray(xyz, dtype=np.float32)
+            tree = cKDTree(pts_np)
+            dists, _ = tree.query(pts_np, k=k + 1, workers=-1)
+            knn_d = np.asarray(dists[:, 1:], dtype=np.float64)
+            rms = np.sqrt(np.mean(knn_d * knn_d, axis=-1))
+            out_np = np.log(np.maximum(rms, float(eps))).astype(np.float32)
+            return jnp.asarray(out_np, dtype=jnp.float32)
+        except Exception:
+            pass
+
+    xyz_j = jnp.asarray(xyz, dtype=jnp.float32)
+    # Bound pairwise matrix to <= ~16 MB per chunk so GPU fallback never spikes VRAM.
+    eff_chunk = max(1, min(int(chunk_size), max(64, 4_000_000 // max(n, 1))))
+    pts_norm2 = jnp.sum(xyz_j * xyz_j, axis=-1)
+
     @jax.jit
-    def _chunk_knn(chunk: Array, all_pts: Array) -> Array:
-        # Pairwise squared Euclidean distances: ||a - b||^2
-        diff = chunk[:, None, :] - all_pts[None, :, :]
-        dist2 = jnp.sum(diff * diff, axis=-1)
-        # top_k largest on negated dist2 yields k+1 smallest squared distances
+    def _chunk_knn(chunk: Array, all_pts: Array, all_norm2: Array) -> Array:
+        c_norm2 = jnp.sum(chunk * chunk, axis=-1, keepdims=True)
+        dist2 = jnp.maximum(c_norm2 + all_norm2[None, :] - 2.0 * (chunk @ all_pts.T), 0.0)
         neg_top, _ = jax.lax.top_k(-dist2, k + 1)
         knn_dist2 = jnp.maximum(-neg_top[:, 1:], 0.0)
         rms = jnp.sqrt(jnp.mean(knn_dist2, axis=-1))
         return jnp.log(jnp.maximum(rms, eps))
 
     chunks = []
-    for start in range(0, n, chunk_size):
-        end = min(start + chunk_size, n)
-        chunks.append(_chunk_knn(xyz[start:end], xyz))
+    for start in range(0, n, eff_chunk):
+        end = min(start + eff_chunk, n)
+        chunks.append(_chunk_knn(xyz_j[start:end], xyz_j, pts_norm2))
     return jnp.concatenate(chunks, axis=0)
 
 

@@ -743,6 +743,134 @@ def _gpu_gather_bucket_moment(arr: Array, src_idx: Array, keep_mom: Array) -> Ar
     return jnp.where(k_mask, gathered, jnp.asarray(0.0, dtype=arr.dtype))
 
 
+def plan_mcmc_refine_host(
+    scales_np: np.ndarray,
+    opacities_np: np.ndarray,
+    binoms_np: np.ndarray,
+    *,
+    cap_max: int,
+    min_opacity: float,
+    state: MutableMapping[str, Any],
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    int,
+    int,
+    dict[str, Any],
+]:
+    """Compute host MCMC relocate + sample_add plan using only scales & opacities (~2.2% of bytes).
+
+    Returns ``(new_scales, new_opacities, src_idx_param, src_idx_mom, keep_mom, n_reloc, n_add, events)``
+    matching ``relocate`` + ``sample_add`` bit-for-bit including RNG consumption order.
+    """
+    n_init = int(scales_np.shape[0])
+    scales_cur = scales_np.copy()
+    opas_cur = opacities_np.copy()
+    src_idx_p = np.arange(n_init, dtype=np.int32)
+    src_idx_m = np.arange(n_init, dtype=np.int32)
+    keep_mom = np.ones((n_init,), dtype=np.bool_)
+    events: dict[str, Any] = {}
+    n_reloc = 0
+    n_add = 0
+
+    # 1. Relocate dead Gaussians
+    opas_act = _np_sigmoid(opas_cur)
+    dead_mask = opas_act.reshape(-1) <= min_opacity
+    dead_np = np.flatnonzero(dead_mask)
+    alive_np = np.flatnonzero(~dead_mask)
+    n_dead = int(dead_np.shape[0])
+    if n_dead > 0 and int(alive_np.shape[0]) > 0:
+        n_reloc = n_dead
+        scales_act = np.exp(scales_cur.astype(np.float32))
+        rng_key = _next_rng_key(state)
+        sampled_rel = _multinomial_sample_np(
+            opas_act[alive_np].reshape(-1), n_dead, replacement=True, key=rng_key
+        )
+        sampled_np = alive_np[sampled_rel]
+        counts = np.bincount(sampled_np, minlength=n_init)
+        ratios = counts[sampled_np] + 1
+        new_opa, new_scales = _np_compute_relocation(
+            opas_act[sampled_np],
+            scales_act[sampled_np],
+            ratios,
+            binoms_np,
+            min_opacity=min_opacity,
+        )
+        new_opa_logit = _np_logit(new_opa).astype(opas_cur.dtype)
+        new_log_scales = np.log(np.maximum(new_scales, np.float32(1e-8))).astype(scales_cur.dtype)
+        opas_cur[sampled_np] = new_opa_logit
+        opas_cur[dead_np] = new_opa_logit
+        scales_cur[sampled_np] = new_log_scales
+        scales_cur[dead_np] = new_log_scales
+        src_idx_p[dead_np] = src_idx_p[sampled_np]
+        keep_mom[sampled_np] = False
+        events["relocate"] = (dead_np, sampled_np)
+
+    # 2. Sample-add new Gaussians up to cap_max
+    n_target = min(int(cap_max), int(1.05 * n_init))
+    n_gs = max(0, n_target - n_init)
+    if n_gs > 0:
+        n_add = n_gs
+        opas_act2 = _np_sigmoid(opas_cur)
+        scales_act2 = np.exp(scales_cur.astype(np.float32))
+        rng_key2 = _next_rng_key(state)
+        sampled2_np = _multinomial_sample_np(
+            opas_act2.reshape(-1), n_gs, replacement=True, key=rng_key2
+        )
+        counts2 = np.bincount(sampled2_np, minlength=n_init)
+        ratios2 = counts2[sampled2_np] + 1
+        new_opa2, new_scales2 = _np_compute_relocation(
+            opas_act2[sampled2_np],
+            scales_act2[sampled2_np],
+            ratios2,
+            binoms_np,
+            min_opacity=min_opacity,
+        )
+        new_opa_logit2 = _np_logit(new_opa2).astype(opas_cur.dtype)
+        new_log_scales2 = np.log(np.maximum(new_scales2, np.float32(1e-8))).astype(scales_cur.dtype)
+        opas_cur[sampled2_np] = new_opa_logit2
+        scales_cur[sampled2_np] = new_log_scales2
+        opas_cur = _np_duplicate_arr(opas_cur, sampled2_np)
+        scales_cur = _np_duplicate_arr(scales_cur, sampled2_np)
+        src_idx_p = _np_duplicate_arr(src_idx_p, sampled2_np)
+        src_idx_m = _np_append_zeros(src_idx_m, n_gs)
+        keep_mom = _np_append_zeros(keep_mom, n_gs)
+        events["sample_add"] = sampled2_np
+
+    return scales_cur, opas_cur, src_idx_p, src_idx_m, keep_mom, n_reloc, n_add, events
+
+
+@functools.partial(jax.jit, static_argnames=("t", "k"))
+def _inject_noise_means_bucket_jit(
+    means: Array,
+    log_scales: Array,
+    quats: Array,
+    opacities_logit: Array,
+    rng_key: Array,
+    noise_scale: Array,
+    n_active: Array,
+    *,
+    t: float = DEFAULT_MCMC_OPACITY_T,
+    k: float = DEFAULT_MCMC_OPACITY_K,
+) -> Array:
+    """Apply MCMC SGLD noise on a bucketed means tensor while keeping padded tail untouched."""
+    active_mask = jnp.arange(means.shape[0], dtype=jnp.int32) < n_active
+    return _inject_noise_means(
+        means,
+        log_scales,
+        quats,
+        opacities_logit,
+        rng_key,
+        noise_scale,
+        t=t,
+        k=k,
+        active_mask=active_mask,
+    )
+
+
 def relocate(
     params: MutableMapping[str, Any],
     optimizers: MutableMapping[str, Any],

@@ -40,6 +40,7 @@ def build_compiled_train_step(
     is_bucketed: bool,
     fused6_backend: Literal["none", "cute", "pallas"],
     opt_hparams: tuple[tuple[str, float, float, float], ...],
+    max_isects: int | None = None,
     enable_mcmc_noise: bool = False,
     mcmc_noise_t: float = DEFAULT_MCMC_OPACITY_T,
     mcmc_noise_k: float = DEFAULT_MCMC_OPACITY_K,
@@ -152,6 +153,7 @@ def build_compiled_train_step(
             }
 
             def _loss_fn_fused(p_dict, sc_act, op_act, c_m2d, c_g2d, m_sh=None):
+                need_2d_geom = is_2dgs and (normal_loss_weight > 0.0 or dist_loss_weight > 0.0)
                 out = render_splats_fn(
                     splats=p_dict,
                     viewmats=viewmats,
@@ -163,6 +165,9 @@ def build_compiled_train_step(
                     gradient_2dgs_carrier=c_g2d,
                     scales_activated=sc_act,
                     opacities_activated=op_act,
+                    render_mode_override=("RGB+ED" if need_2d_geom else "RGB") if is_2dgs else None,
+                    distloss_override=(dist_loss_weight > 0.0) if is_2dgs else None,
+                    max_isects=max_isects,
                     _skip_shN_grad=fuse_shN,
                     _compute_cam_grad=False,
                     _has_alpha_grad=False,
@@ -174,7 +179,8 @@ def build_compiled_train_step(
                 loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
                 if is_2dgs:
                     if normal_loss_weight > 0.0 and out[3] is not None:
-                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3]), axis=-1)
+                        n_depth = out[3] * out[1][0] if out[3].ndim == 3 else out[3] * out[1]
+                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(n_depth), axis=-1)
                         loss = loss + normal_loss_weight * jnp.mean(1.0 - n_dot)
                     if dist_loss_weight > 0.0 and out[4] is not None:
                         loss = loss + dist_loss_weight * jnp.mean(out[4])
@@ -194,21 +200,28 @@ def build_compiled_train_step(
                         )
                     else:
                         loss = loss + scale_reg * jnp.mean(sc_act)
-                return loss, info["radii"]
+                pc = info.get("pair_count")
+                pc_arr = (
+                    jnp.asarray(pc, dtype=jnp.int32).reshape(1)
+                    if pc is not None
+                    else jnp.zeros((1,), dtype=jnp.int32)
+                )
+                return loss, (info["radii"], pc_arr)
 
             if split_means_sh:
                 (
-                    (loss, radii),
+                    (loss, (radii, pair_count_out)),
                     (sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad, g_means_sh),
                 ) = jax.value_and_grad(_loss_fn_fused, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
                     p_sub, scales_act, opacities_act, carrier, grad2d_carrier, params["means"]
                 )
                 g_means_extra = g_means_sh.astype(params["means"].dtype)
             else:
-                (loss, radii), (sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad) = (
-                    jax.value_and_grad(_loss_fn_fused, argnums=(0, 1, 2, 3, 4), has_aux=True)(
-                        p_sub, scales_act, opacities_act, carrier, grad2d_carrier
-                    )
+                (
+                    (loss, (radii, pair_count_out)),
+                    (sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad),
+                ) = jax.value_and_grad(_loss_fn_fused, argnums=(0, 1, 2, 3, 4), has_aux=True)(
+                    p_sub, scales_act, opacities_act, carrier, grad2d_carrier
                 )
                 g_means_extra = None
 
@@ -283,6 +296,7 @@ def build_compiled_train_step(
                     new_count,
                     new_radii_stat,
                     new_rng_key,
+                    pair_count_out,
                 )
             return (
                 loss,
@@ -292,9 +306,11 @@ def build_compiled_train_step(
                 new_grad2d,
                 new_count,
                 new_radii_stat,
+                pair_count_out,
             )
 
         def _loss_fn(p_dict, c_m2d, c_g2d):
+            need_2d_geom = is_2dgs and (normal_loss_weight > 0.0 or dist_loss_weight > 0.0)
             out = render_splats_fn(
                 splats=p_dict,
                 viewmats=viewmats,
@@ -304,6 +320,9 @@ def build_compiled_train_step(
                 sh_degree=sh_degree,
                 means2d_grad_carrier=c_m2d,
                 gradient_2dgs_carrier=c_g2d,
+                render_mode_override=("RGB+ED" if need_2d_geom else "RGB") if is_2dgs else None,
+                distloss_override=(dist_loss_weight > 0.0) if is_2dgs else None,
+                max_isects=max_isects,
                 _compute_cam_grad=False,
                 _has_alpha_grad=False,
                 _skip_isect_tail=True,
@@ -313,7 +332,8 @@ def build_compiled_train_step(
             loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
             if is_2dgs:
                 if normal_loss_weight > 0.0 and out[3] is not None:
-                    n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3]), axis=-1)
+                    n_depth = out[3] * out[1][0] if out[3].ndim == 3 else out[3] * out[1]
+                    n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(n_depth), axis=-1)
                     loss = loss + normal_loss_weight * jnp.mean(1.0 - n_dot)
                 if dist_loss_weight > 0.0 and out[4] is not None:
                     loss = loss + dist_loss_weight * jnp.mean(out[4])
@@ -337,9 +357,15 @@ def build_compiled_train_step(
                     )
                 else:
                     loss = loss + scale_reg * scale_reg_loss(p_dict["scales"])
-            return loss, info["radii"]
+            pc = info.get("pair_count")
+            pc_arr = (
+                jnp.asarray(pc, dtype=jnp.int32).reshape(1)
+                if pc is not None
+                else jnp.zeros((1,), dtype=jnp.int32)
+            )
+            return loss, (info["radii"], pc_arr)
 
-        (loss, radii), (param_grads, m2d_grad, g2d_grad) = jax.value_and_grad(
+        (loss, (radii, pair_count_out)), (param_grads, m2d_grad, g2d_grad) = jax.value_and_grad(
             _loss_fn, argnums=(0, 1, 2), has_aux=True
         )(params, carrier, grad2d_carrier)
 
@@ -415,6 +441,7 @@ def build_compiled_train_step(
                 new_count,
                 new_radii_stat,
                 new_rng_key,
+                pair_count_out,
             )
 
         return (
@@ -425,6 +452,7 @@ def build_compiled_train_step(
             new_grad2d,
             new_count,
             new_radii_stat,
+            pair_count_out,
         )
 
     if enable_mcmc_noise:

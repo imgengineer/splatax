@@ -138,22 +138,22 @@ def test_trainer_mcmc_bucketing_fused_zero_flush_and_parity(mode: str):
         tail_means = np.asarray(tr_b._bucket["params"]["means"][73:])
         np.testing.assert_array_equal(tail_means, np.full((128 - 73, 3), 1e12, dtype=np.float32))
 
-    # Step 4: refine step -> flushes & drops bucket ONCE for relocate + sample_add
+    # Step 4: refine step -> in-bucket GPU gather refine with ZERO full bucket flush-and-drop
     m_b4 = tr_b.train_step(4, viewmats, Ks, tgt)
     m_u4 = tr_u.train_step(4, viewmats, Ks, tgt)
     np.testing.assert_allclose(m_b4["loss"], m_u4["loss"], atol=1e-4, rtol=1e-4)
-    assert len(flush_drop_calls) == 1, (
-        f"Expected exactly 1 flush on refine step 4, got {len(flush_drop_calls)}"
+    assert len(flush_drop_calls) == 0, (
+        f"Expected 0 full bucket flushes on in-bucket MCMC refine step 4, got {len(flush_drop_calls)}"
     )
     assert m_b4["num_gaussians"] == m_u4["num_gaussians"]
     assert m_b4["num_gaussians"] > 73
 
-    # Step 5: non-refine again -> rebuilds bucket once without extra flush-drop
+    # Step 5: non-refine again -> keeps bucket hot with zero flush-drop
     m_b5 = tr_b.train_step(5, viewmats, Ks, tgt)
     m_u5 = tr_u.train_step(5, viewmats, Ks, tgt)
     np.testing.assert_allclose(m_b5["loss"], m_u5["loss"], atol=5e-4, rtol=5e-4)
     assert tr_b._bucket is not None
-    assert len(flush_drop_calls) == 1
+    assert len(flush_drop_calls) == 0
 
     # Sync bucket and verify full parameter + RNG parity
     tr_b.sync_bucket()

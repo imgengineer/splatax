@@ -17,15 +17,24 @@ from jax import Array
 
 
 def bucket_capacity(n: int, *, min_bucket: int = 1024, step: int | None = None) -> int:
-    """Round Gaussian count `n` up to the next JIT cache bucket."""
+    """Round Gaussian count `n` up to the next JIT cache bucket.
+
+    Uses powers of 2 up to 65,536 and quarter-octave steps (1.0, 1.25, 1.5, 1.75 * 2^k)
+    above 65,536 so large scenes waste at most <= 25% padding while keeping JIT cache tiny.
+    """
     if n <= 0:
         return min_bucket
     if step is not None and step > 0:
         return max(min_bucket, ((n + step - 1) // step) * step)
-    cap = max(min_bucket, 1)
-    while cap < n:
-        cap *= 2
-    return cap
+    floor = max(min_bucket, 1)
+    if n <= floor:
+        return floor
+    if n <= 65_536:
+        return 1 << (n - 1).bit_length()
+    lo = 1 << ((n - 1).bit_length() - 1)
+    quarter = lo >> 2
+    cap = ((n + quarter - 1) // quarter) * quarter
+    return max(floor, cap)
 
 
 @dataclass(frozen=True)

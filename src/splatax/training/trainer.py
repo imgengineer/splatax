@@ -48,10 +48,12 @@ from ..strategy.ops import (
     _array_device,
     _gpu_gather_bucket_moment,
     _gpu_gather_bucket_param,
+    _inject_noise_means_bucket_jit,
     _key_seed,
     _next_rng_key,
     _put_on_device,
     plan_default_refine_host,
+    plan_mcmc_refine_host,
 )
 from ._step import build_compiled_train_step
 from .bucket import bucket_capacity
@@ -117,7 +119,11 @@ class TrainConfig:
     opacity_reg: float = 0.0
     scale_reg: float = 0.0
     normal_loss_weight: float = 0.0
+    normal_start_iter: int = 0
     dist_loss_weight: float = 0.0
+    dist_start_iter: int = 0
+    near_plane: float | None = None
+    far_plane: float | None = None
     depth_loss: bool = False
     depth_lambda: float = 1e-2
     pose_opt: bool = False
@@ -144,6 +150,7 @@ class TrainConfig:
     bucket_min_size: int = 1024
     bucket_step: int | None = None
     jit_cache_maxsize: int = 32
+    adaptive_max_isects: bool = True
 
 
 def _rgb_to_sh0(rgb: Array) -> Array:
@@ -366,6 +373,7 @@ class Trainer:
         self._syncing_bucket: bool = False
         self._hooked_param_ids: set[int] = set()
         self._lpips_fn: LPIPS | None = None
+        self._max_isects_cap: int = 0
         if self.cfg.use_bucketing:
             self._attach_bucket_hooks()
 
@@ -506,6 +514,14 @@ class Trainer:
                 meta["on_set_value"] = self._chain_var_hook(meta.get("on_set_value"), _on_set)
                 self._hooked_param_ids.add(id(p))
 
+    @staticmethod
+    def _bucket_pair_cap(n: int) -> int:
+        if n <= 1024:
+            return 1024
+        bit = 1 << (n - 1).bit_length()
+        half = (bit >> 1) + (bit >> 2)
+        return half if n <= half else bit
+
     def _get_jit_step(
         self,
         *,
@@ -519,6 +535,9 @@ class Trainer:
         use_g2d_grad: bool,
         is_bucketed: bool,
         opt_hparams: tuple[tuple[str, float, float, float], ...],
+        normal_loss_weight: float = 0.0,
+        dist_loss_weight: float = 0.0,
+        max_isects: int | None = None,
         enable_mcmc_noise: bool = False,
         mcmc_noise_t: float = 0.005,
         mcmc_noise_k: float = 100.0,
@@ -547,8 +566,9 @@ class Trainer:
             use_pallas_f32,
             fused6_backend,
             opt_hparams,
-            float(self.cfg.normal_loss_weight),
-            float(self.cfg.dist_loss_weight),
+            float(normal_loss_weight),
+            float(dist_loss_weight),
+            max_isects,
             bool(enable_mcmc_noise),
             float(mcmc_noise_t) if enable_mcmc_noise else 0.0,
             float(mcmc_noise_k) if enable_mcmc_noise else 0.0,
@@ -568,14 +588,15 @@ class Trainer:
             ssim_lambda=float(self.cfg.ssim_lambda),
             opacity_reg=float(self.cfg.opacity_reg),
             scale_reg=float(self.cfg.scale_reg),
-            normal_loss_weight=float(self.cfg.normal_loss_weight),
-            dist_loss_weight=float(self.cfg.dist_loss_weight),
+            normal_loss_weight=float(normal_loss_weight),
+            dist_loss_weight=float(dist_loss_weight),
             update_default_stats=update_default_stats,
             need_radii_stat=need_radii_stat,
             use_g2d_grad=use_g2d_grad,
             is_bucketed=is_bucketed,
             fused6_backend=fused6_backend,
             opt_hparams=opt_hparams,
+            max_isects=max_isects,
             enable_mcmc_noise=enable_mcmc_noise,
             mcmc_noise_t=mcmc_noise_t,
             mcmc_noise_k=mcmc_noise_k,
@@ -603,6 +624,8 @@ class Trainer:
         scales_activated: Optional[Array] = None,
         opacities_activated: Optional[Array] = None,
         render_mode_override: Optional[str] = None,
+        distloss_override: Optional[bool] = None,
+        max_isects: Optional[int] = None,
         camera_model: str = "pinhole",
         radial_coeffs: Optional[Array] = None,
         tangential_coeffs: Optional[Array] = None,
@@ -651,6 +674,13 @@ class Trainer:
         if self.cfg.mode == "2dgs":
             need_2dgs_geom = self.cfg.normal_loss_weight > 0.0 or self.cfg.dist_loss_weight > 0.0
             rmode_2d = render_mode_override or ("RGB+ED" if need_2dgs_geom else "RGB")
+            use_dist_2d = (
+                bool(distloss_override)
+                if distloss_override is not None
+                else (self.cfg.dist_loss_weight > 0.0)
+            )
+            near_2d = 0.2 if self.cfg.near_plane is None else float(self.cfg.near_plane)
+            far_2d = 200.0 if self.cfg.far_plane is None else float(self.cfg.far_plane)
             return rasterization_2dgs(
                 means=means,
                 quats=quats,
@@ -661,12 +691,15 @@ class Trainer:
                 Ks=Ks,
                 width=width,
                 height=height,
+                near_plane=near_2d,
+                far_plane=far_2d,
                 sh_degree=sh_degree,
                 render_mode=rmode_2d,  # type: ignore[arg-type]
                 packed=self.cfg.packed,
                 absgrad=self.cfg.absgrad,
-                distloss=(self.cfg.dist_loss_weight > 0.0),
+                distloss=use_dist_2d,
                 tile_size=self.cfg.tile_size,
+                max_isects=max_isects,
                 gradient_2dgs_carrier=gradient_2dgs_carrier,
                 _skip_shN_grad=_skip_shN_grad,
                 _compute_cam_grad=_compute_cam_grad,
@@ -678,6 +711,8 @@ class Trainer:
             camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
         )
         use_ut = (self.cfg.mode == "3dgut") or has_non_pinhole
+        near_3d = 0.01 if self.cfg.near_plane is None else float(self.cfg.near_plane)
+        far_3d = 1e10 if self.cfg.far_plane is None else float(self.cfg.far_plane)
         return rasterization(
             means=means,
             quats=quats,
@@ -688,11 +723,14 @@ class Trainer:
             Ks=Ks,
             width=width,
             height=height,
+            near_plane=near_3d,
+            far_plane=far_3d,
             sh_degree=sh_degree,
             render_mode=render_mode_override or "RGB",  # type: ignore[arg-type]
             packed=self.cfg.packed,
             absgrad=self.cfg.absgrad,
             tile_size=self.cfg.tile_size,
+            max_isects=max_isects,
             rasterize_mode="antialiased" if self.cfg.antialiased else "classic",
             with_ut=use_ut,
             with_eval3d=use_ut,
@@ -1109,6 +1147,7 @@ class Trainer:
 
             should_refine_mcmc = False
             mcmc_noise_scale_arr: Array | None = None
+            mcmc_noise_stop = float("inf")
             if is_mcmc:
                 assert isinstance(self.strategy, MCMCStrategy)
                 should_refine_mcmc = (
@@ -1116,12 +1155,12 @@ class Trainer:
                     and step > self.strategy.refine_start_iter
                     and step % self.strategy.refine_every == 0
                 )
-                noise_stop = (
+                mcmc_noise_stop = (
                     float(self.strategy.noise_injection_stop_iter)
                     if self.strategy.noise_injection_stop_iter >= 0
                     else float("inf")
                 )
-                if step < noise_stop and not should_refine_mcmc:
+                if step < mcmc_noise_stop and not should_refine_mcmc:
                     lr_means_val = float(self.optimizers["means"].param_groups[0]["lr"])
                     ns_val = lr_means_val * float(self.strategy.noise_lr)
                     if self._mcmc_scale_cache is None or self._mcmc_scale_cache[0] != ns_val:
@@ -1129,6 +1168,36 @@ class Trainer:
                     mcmc_noise_scale_arr = self._mcmc_scale_cache[1]
                 else:
                     mcmc_noise_scale_arr = self._zero_f32_scalar
+
+            eff_normal_w = (
+                float(self.cfg.normal_loss_weight)
+                if (
+                    self.cfg.normal_loss_weight > 0.0
+                    and (self.cfg.normal_start_iter <= 0 or step > self.cfg.normal_start_iter)
+                )
+                else 0.0
+            )
+            eff_dist_w = (
+                float(self.cfg.dist_loss_weight)
+                if (
+                    self.cfg.dist_loss_weight > 0.0
+                    and (self.cfg.dist_start_iter <= 0 or step > self.cfg.dist_start_iter)
+                )
+                else 0.0
+            )
+
+            max_isects_for_step: int | None = None
+            max_isects_upper = 0
+            if self.cfg.adaptive_max_isects and cap > 8192:
+                tile_sz = int(self.cfg.tile_size)
+                tw = math.ceil(width / tile_sz)
+                th = math.ceil(height / tile_sz)
+                default_per_g = 64 if tile_sz <= 8 else 32
+                max_isects_upper = min(cap * C * tw * th, max(cap * C * default_per_g, 8192))
+                init_per_g = 8 if self.cfg.mode == "2dgs" else 4
+                base_isects = max(cap * C * init_per_g, 1_048_576)
+                cand_isects = self._bucket_pair_cap(max(base_isects, self._max_isects_cap))
+                max_isects_for_step = min(cand_isects, max_isects_upper)
 
             compiled_step = self._get_jit_step(
                 cap=cap,
@@ -1141,6 +1210,9 @@ class Trainer:
                 use_g2d_grad=use_g2d_grad,
                 is_bucketed=is_bucketed,
                 opt_hparams=tuple(opt_hparams_list),
+                normal_loss_weight=eff_normal_w,
+                dist_loss_weight=eff_dist_w,
+                max_isects=max_isects_for_step,
                 enable_mcmc_noise=is_mcmc,
                 mcmc_noise_t=float(self.strategy.noise_opacity_t) if is_mcmc else 0.005,
                 mcmc_noise_k=float(self.strategy.noise_opacity_k) if is_mcmc else 100.0,
@@ -1161,6 +1233,7 @@ class Trainer:
                     new_count,
                     new_radii_stat,
                     new_mcmc_rng,
+                    pair_count_out,
                 ) = compiled_step(
                     params_in,
                     m_in,
@@ -1185,6 +1258,7 @@ class Trainer:
                     new_grad2d,
                     new_count,
                     new_radii_stat,
+                    pair_count_out,
                 ) = compiled_step(
                     params_in,
                     m_in,
@@ -1198,6 +1272,28 @@ class Trainer:
                     radii_in,
                     n_arr,
                 )
+
+            if max_isects_for_step is not None and max_isects_for_step < max_isects_upper:
+                should_check_pc = (
+                    sync_loss
+                    or step < 20
+                    or (step < 500 and step % 50 == 0)
+                    or step % 500 == 0
+                    or should_refine_mcmc
+                    or (
+                        is_default
+                        and update_default_stats
+                        and step > self.strategy.refine_start_iter
+                        and step % self.strategy.refine_every == 0
+                    )
+                )
+                if should_check_pc:
+                    pc_val = int(pair_count_out[0])
+                    if pc_val >= int(0.75 * max_isects_for_step):
+                        self._max_isects_cap = min(
+                            self._bucket_pair_cap(max(pc_val * 2, int(max_isects_for_step * 1.5))),
+                            max_isects_upper,
+                        )
 
             if pad > 0:
                 should_refine_default = False
@@ -1431,6 +1527,187 @@ class Trainer:
                         self._owned_param_ids = owned_new
                         self._attach_bucket_hooks()
                     n = n_new
+                elif should_refine_mcmc:
+                    # Hybrid GPU-gather MCMC refine: D2H only scales & opacities (~2.2% of bytes),
+                    # compute relocate + sample_add index plan on host, then gather remaining
+                    # params & Adam moments on GPU one tensor at a time (zero full flush / VRAM doubling).
+                    assert isinstance(self.strategy, MCMCStrategy)
+                    dev_b = _array_device(new_params["means"])
+                    scales_np = np.asarray(new_params.pop("scales"))[:n].copy()
+                    opas_np = np.asarray(new_params.pop("opacities"))[:n].copy()
+
+                    self._syncing_bucket = True
+                    try:
+                        if new_mcmc_rng is not None:
+                            self.strategy_state["_rng_key"] = new_mcmc_rng
+                        binoms_np = np.asarray(self.strategy_state["binoms"], dtype=np.float32)
+                        (
+                            scales_new,
+                            opas_new,
+                            src_idx_p_np,
+                            src_idx_m_np,
+                            keep_mom_np,
+                            n_reloc,
+                            n_add,
+                            events,
+                        ) = plan_mcmc_refine_host(
+                            scales_np,
+                            opas_np,
+                            binoms_np,
+                            cap_max=self.strategy.cap_max,
+                            min_opacity=self.strategy.min_opacity,
+                            state=self.strategy_state,
+                        )
+                        post_rng_key = self.strategy_state.get("_rng_key")
+                    finally:
+                        self._syncing_bucket = False
+                    del scales_np, opas_np
+
+                    if "relocate" in events and hasattr(self.scene, "on_relocate"):
+                        dead_ev, samp_ev = events["relocate"]
+                        self.scene.on_relocate(
+                            jnp.asarray(dead_ev, dtype=jnp.int32),
+                            jnp.asarray(samp_ev, dtype=jnp.int32),
+                        )
+                    if "sample_add" in events and hasattr(self.scene, "on_sample_add"):
+                        self.scene.on_sample_add(jnp.asarray(events["sample_add"], dtype=jnp.int32))
+
+                    n_new = int(scales_new.shape[0])
+                    if self.strategy.verbose:
+                        print(
+                            f"Step {step}: relocated {n_reloc}, added {n_add}. "
+                            f"Now having {n_new} GSs.",
+                            flush=True,
+                        )
+                    next_cap = bucket_capacity(
+                        n_new,
+                        min_bucket=self.cfg.bucket_min_size,
+                        step=self.cfg.bucket_step,
+                    )
+                    next_pad = next_cap - n_new
+
+                    src_idx_p_pad = np.zeros((next_cap,), dtype=np.int32)
+                    src_idx_m_pad = np.zeros((next_cap,), dtype=np.int32)
+                    valid_pad = np.zeros((next_cap,), dtype=np.bool_)
+                    keep_mom_pad = np.zeros((next_cap,), dtype=np.bool_)
+                    if n_new > 0:
+                        src_idx_p_pad[:n_new] = src_idx_p_np
+                        src_idx_m_pad[:n_new] = src_idx_m_np
+                        valid_pad[:n_new] = True
+                        keep_mom_pad[:n_new] = keep_mom_np
+                    src_idx_p_dev = _put_on_device(src_idx_p_pad, dev_b)
+                    src_idx_m_dev = _put_on_device(src_idx_m_pad, dev_b)
+                    valid_dev = _put_on_device(valid_pad, dev_b)
+                    keep_mom_dev = _put_on_device(keep_mom_pad, dev_b)
+                    del (
+                        src_idx_p_np,
+                        src_idx_m_np,
+                        keep_mom_np,
+                        src_idx_p_pad,
+                        src_idx_m_pad,
+                        valid_pad,
+                        keep_mom_pad,
+                    )
+
+                    b_params: dict[str, Array] = {
+                        "scales": _put_on_device(
+                            self._pad_param_host("scales", scales_new, next_cap), dev_b
+                        ),
+                        "opacities": _put_on_device(
+                            self._pad_param_host("opacities", opas_new, next_cap), dev_b
+                        ),
+                    }
+                    del scales_new, opas_new
+                    for k_name in list(new_params.keys()):
+                        old_arr = new_params.pop(k_name)
+                        b_params[k_name] = _gpu_gather_bucket_param(
+                            old_arr, src_idx_p_dev, valid_dev, pad_kind=k_name
+                        )
+                        del old_arr
+                    del src_idx_p_dev, valid_dev
+
+                    b_m: dict[str, Array] = {}
+                    b_v: dict[str, Array] = {}
+                    for k_name in list(new_exp_avgs.keys()):
+                        old_m = new_exp_avgs.pop(k_name)
+                        old_v = new_exp_avg_sqs.pop(k_name)
+                        b_m[k_name] = _gpu_gather_bucket_moment(old_m, src_idx_m_dev, keep_mom_dev)
+                        del old_m
+                        b_v[k_name] = _gpu_gather_bucket_moment(old_v, src_idx_m_dev, keep_mom_dev)
+                        del old_v
+                    del src_idx_m_dev, keep_mom_dev
+
+                    if step < mcmc_noise_stop:
+                        lr_means_val = float(self.optimizers["means"].param_groups[0]["lr"])
+                        ns_val = lr_means_val * float(self.strategy.noise_lr)
+                        self._syncing_bucket = True
+                        try:
+                            noise_subkey = _next_rng_key(self.strategy_state)
+                            post_rng_key = self.strategy_state.get("_rng_key")
+                        finally:
+                            self._syncing_bucket = False
+                        b_params["means"] = _inject_noise_means_bucket_jit(
+                            b_params["means"],
+                            b_params["scales"],
+                            b_params["quats"],
+                            b_params["opacities"],
+                            noise_subkey,
+                            jnp.asarray(ns_val, dtype=b_params["means"].dtype),
+                            jnp.asarray(n_new, dtype=jnp.int32),
+                            t=float(self.strategy.noise_opacity_t),
+                            k=float(self.strategy.noise_opacity_k),
+                        )
+
+                    if next_pad > 0:
+                        self._bucket = {
+                            "n": n_new,
+                            "cap": next_cap,
+                            "update_default_stats": update_default_stats,
+                            "need_radii_stat": need_radii_stat,
+                            "has_mcmc_rng": True,
+                            "mcmc_rng_key": post_rng_key,
+                            "param_ids": cur_param_ids,
+                            "params": b_params,
+                            "exp_avgs": b_m,
+                            "exp_avg_sqs": b_v,
+                            "grad2d": new_grad2d,
+                            "count": new_count,
+                            "radii": new_radii_stat,
+                        }
+                        self._bucket_dirty = True
+                        self._owned_param_ids = set()
+                    else:
+                        self._bucket = None
+                        self._bucket_dirty = False
+                        owned_new: set[int] = set()
+                        self._syncing_bucket = True
+                        try:
+                            for name, opt in self.optimizers.items():
+                                if name not in b_params:
+                                    continue
+                                p = opt.param_groups[0]["params"][0]
+                                st = opt.state[opt._param_key(p)]
+                                st["exp_avg"] = b_m.pop(name)
+                                st["exp_avg_sq"] = b_v.pop(name)
+                                val_dev = b_params.pop(name)
+                                owned_new.add(id(val_dev))
+                                new_p = opt._set_value(p, val_dev)
+                                if new_p is not p:
+                                    old_key = opt._param_key(p)
+                                    opt.param_groups[0]["params"][0] = new_p
+                                    opt.state[opt._param_key(new_p)] = opt.state.pop(old_key)
+                                    if name in self.scene.splats:
+                                        self.scene.splats[name] = new_p
+                            if post_rng_key is not None:
+                                self.strategy_state["_rng_key"] = post_rng_key
+                        finally:
+                            self._syncing_bucket = False
+                        self._dummy_grad2d_1 = new_grad2d
+                        self._dummy_count_1 = new_count
+                        self._dummy_radii_1 = new_radii_stat
+                        self._owned_param_ids = owned_new
+                        self._attach_bucket_hooks()
+                    n = n_new
                 else:
                     self._bucket = {
                         "n": n,
@@ -1449,23 +1726,6 @@ class Trainer:
                     }
                     self._bucket_dirty = True
                     self._owned_param_ids = set()
-
-                    if should_refine_mcmc:
-                        # Only flush & drop bucket on periodic MCMC relocation/add steps;
-                        # non-refine steps already fused position noise injection inside JIT!
-                        self._flush_and_drop_bucket()
-                        lr_means = self.optimizers["means"].param_groups[0]["lr"]
-                        self.strategy.step_post_backward(
-                            self.scene.splats,
-                            self.optimizers,
-                            self.strategy_state,
-                            step,
-                            {},
-                            lr=lr_means,
-                            scene=self.scene,
-                        )
-                        self._attach_bucket_hooks()
-                        n = self._raw_num_gaussians()
             else:
                 for name, opt in self.optimizers.items():
                     if name not in new_params:

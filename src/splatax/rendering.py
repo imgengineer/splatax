@@ -1012,6 +1012,7 @@ def rasterization_2dgs(
     distloss: bool = False,
     depth_mode: Literal["expected", "median"] = "expected",
     *,
+    max_isects: int | None = None,
     gradient_2dgs_carrier: Array | None = None,
     _skip_shN_grad: bool = False,
     _compute_cam_grad: bool = True,
@@ -1156,6 +1157,7 @@ def rasterization_2dgs(
         n_images=n_imgs if packed else None,
         image_ids=(batch_ids * C + camera_ids) if packed else None,
         gaussian_ids=gaussian_ids,
+        max_isects=max_isects,
         _skip_tail=can_skip_tail_2d,
         _return_pair_count=True,
     )
