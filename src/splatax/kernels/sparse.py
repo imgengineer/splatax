@@ -20,6 +20,7 @@ from .._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
+from .._math import _normalize_backgrounds, _normalize_tile_masks
 from ._common import _red_add_gpu, _syncthreads_or, _warp_sum, _zero_buf
 from .pair_sort import sort_pairs_by_tile
 
@@ -126,7 +127,7 @@ def _isect_sparse_emit_kernel(
                     while tx < tx1:
                         at_idx = tile_to_at[row_t + tx]
                         if at_idx >= 0:
-                            if pos < alloc:
+                            if pos >= cutlass.Int32(0) and pos < alloc:
                                 out_tile_keys[pos] = cutlass.Uint32(at_idx)
                                 out_fids[pos] = cutlass.Int32(i)
                             pos += 1
@@ -306,8 +307,7 @@ def isect_tiles_sparse_cute(
         M, n_gauss_per_img, int(tile_size), int(tile_width), int(tile_height), packed
     )(m2d.reshape(-1), rad.reshape(-1), img_arg, tile_to_at)[:M]
 
-    depth_u32 = jax.lax.bitcast_convert_type(dep, jnp.uint32)
-    order = jnp.argsort(depth_u32, stable=True).astype(jnp.int32)
+    order = jnp.argsort(dep, stable=True).astype(jnp.int32)
     counts_ord = counts[order]
     cum_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
     offsets_ord = cum_ord - counts_ord
@@ -316,12 +316,16 @@ def isect_tiles_sparse_cute(
     is_traced = isinstance(cum_ord, jax.core.Tracer)
     if max_isects is not None:
         alloc = int(max_isects)
+        if alloc <= 0:
+            return jnp.zeros((at + 1,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.int32)
     elif is_traced:
         alloc = min(M * at, 4_000_000)
     else:
         alloc = int(pair_count)
         if alloc == 0:
             return jnp.zeros((at + 1,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.int32)
+
+    clamped_pair_count = jnp.minimum(pair_count, jnp.int32(alloc))
 
     tkeys, fids = _get_isect_sparse_emit_call(
         M, n_gauss_per_img, int(tile_size), int(tile_width), int(tile_height), alloc, packed
@@ -330,7 +334,7 @@ def isect_tiles_sparse_cute(
     fids = fids[:alloc]
 
     s_tkeys, s_fids = sort_pairs_by_tile(
-        tkeys, fids, pair_count, at, fill_tail=is_traced or (max_isects is not None)
+        tkeys, fids, clamped_pair_count, at, fill_tail=is_traced or (max_isects is not None)
     )
     query = jnp.arange(at + 1, dtype=jnp.uint32)
     sparse_offsets = jnp.searchsorted(s_tkeys, query, side="left").astype(jnp.int32)
@@ -369,6 +373,7 @@ def _decode_active_tile_pits(
             bit = (word >> cutlass.Uint32(b_i)) & cutlass.Uint32(1)
             if bit != cutlass.Uint32(0):
                 is_set = cutlass.Int32(1)
+    s_pits[tid] = cutlass.Int32(0)
     s_scan_a[tid] = is_set
     cute.arch.sync_threads()
 
@@ -423,6 +428,8 @@ def _sparse_rast_fwd_kernel(
     cdim: cutlass.Constexpr,
     has_bg: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
+    bg_shared: cutlass.Constexpr,
+    mask_shared: cutlass.Constexpr,
     save_bwd: cutlass.Constexpr,
     n_words: cutlass.Constexpr,
     word_bits: cutlass.Constexpr,
@@ -468,7 +475,9 @@ def _sparse_rast_fwd_kernel(
 
             enabled = True
             if cutlass.const_expr(has_mask):
-                enabled = masks[tile_id] != 0
+                mask_idx = rem if cutlass.const_expr(mask_shared) else tile_id
+                enabled = masks[mask_idx] != 0
+            bg_img = cutlass.Int32(0) if cutlass.const_expr(bg_shared) else img_id
 
             start = tile_offsets[at_idx]
             end = tile_offsets[at_idx + 1] if enabled else start
@@ -550,7 +559,7 @@ def _sparse_rast_fwd_kernel(
                 for c in cutlass.range_constexpr(cdim):
                     v = acc[c]
                     if cutlass.const_expr(has_bg):
-                        v = v + T * backgrounds[img_id * cdim + c]
+                        v = v + T * backgrounds[bg_img * cdim + c]
                     out_rgb[orig_p * cdim + c] = v
                 out_alpha[orig_p] = cute.Float32(1.0) - T
                 if cutlass.const_expr(save_bwd):
@@ -588,6 +597,8 @@ def _sparse_rast_bwd_kernel(
     cdim: cutlass.Constexpr,
     has_bg: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
+    bg_shared: cutlass.Constexpr,
+    mask_shared: cutlass.Constexpr,
     n_words: cutlass.Constexpr,
     word_bits: cutlass.Constexpr,
 ):
@@ -635,7 +646,9 @@ def _sparse_rast_bwd_kernel(
 
             enabled = True
             if cutlass.const_expr(has_mask):
-                enabled = masks[tile_id] != 0
+                mask_idx = rem if cutlass.const_expr(mask_shared) else tile_id
+                enabled = masks[mask_idx] != 0
+            bg_img = cutlass.Int32(0) if cutlass.const_expr(bg_shared) else img_id
 
             start = tile_offsets[at_idx]
             active_pix = tid < n_pix
@@ -667,7 +680,7 @@ def _sparse_rast_bwd_kernel(
                     gc = v_rgb[orig_p * cdim + c]
                     vr[c] = gc
                     if cutlass.const_expr(has_bg):
-                        bg_dot = bg_dot + backgrounds[img_id * cdim + c] * gc
+                        bg_dot = bg_dot + backgrounds[bg_img * cdim + c] * gc
                 if enabled:
                     my_last = last_local_buf[orig_p]
 
@@ -675,7 +688,7 @@ def _sparse_rast_bwd_kernel(
                 for c in cutlass.range_constexpr(cdim):
                     bg_g = _warp_sum(T_final * vr[c] if active_pix else cute.Float32(0.0))
                     if lane == 0 and bg_g != cute.Float32(0.0):
-                        _red_add_gpu(g_bg.iterator + img_id * cdim + c, bg_g)
+                        _red_add_gpu(g_bg.iterator + bg_img * cdim + c, bg_g)
 
             w_max = cute.arch.warp_redux_sync(my_last, "max")
             if lane == 0:
@@ -808,6 +821,7 @@ def _launch_sparse_rast_fwd(
     out_final_t: cute.Tensor,
     out_last_local: cute.Tensor,
     *,
+    n_pix: int,
     n_at: int,
     tile_size: cutlass.Constexpr,
     tile_width: int,
@@ -816,10 +830,19 @@ def _launch_sparse_rast_fwd(
     cdim: cutlass.Constexpr,
     has_bg: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
+    bg_shared: cutlass.Constexpr,
+    mask_shared: cutlass.Constexpr,
     save_bwd: cutlass.Constexpr,
     n_words: cutlass.Constexpr,
     word_bits: cutlass.Constexpr,
 ):
+    if n_pix > 0:
+        _zero_buf(out_rgb, n_pix * cdim).launch(
+            grid=[(n_pix * cdim + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
+        )
+        _zero_buf(out_alpha, n_pix).launch(
+            grid=[(n_pix + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
+        )
     if n_at > 0:
         _sparse_rast_fwd_kernel(
             means2d,
@@ -845,6 +868,8 @@ def _launch_sparse_rast_fwd(
             cdim,
             has_bg,
             has_mask,
+            bg_shared,
+            mask_shared,
             save_bwd,
             n_words,
             word_bits,
@@ -886,6 +911,8 @@ def _launch_sparse_rast_bwd(
     cdim: cutlass.Constexpr,
     has_bg: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
+    bg_shared: cutlass.Constexpr,
+    mask_shared: cutlass.Constexpr,
     n_words: cutlass.Constexpr,
     word_bits: cutlass.Constexpr,
 ):
@@ -934,6 +961,8 @@ def _launch_sparse_rast_bwd(
             cdim,
             has_bg,
             has_mask,
+            bg_shared,
+            mask_shared,
             n_words,
             word_bits,
         ).launch(grid=[n_at, 1, 1], block=[256, 1, 1], stream=stream)
@@ -950,6 +979,8 @@ def _get_sparse_rast_fwd_call(
     cdim: int,
     has_bg: bool,
     has_mask: bool,
+    bg_shared: bool,
+    mask_shared: bool,
     save_bwd: bool,
     n_words: int,
     word_bits: int,
@@ -966,6 +997,7 @@ def _get_sparse_rast_fwd_call(
             jax.ShapeDtypeStruct((max(n_pix, 1) if save_bwd else 1,), jnp.int32),
         ),
         use_static_tensors=True,
+        n_pix=n_pix,
         n_at=n_at,
         tile_size=tile_size,
         tile_width=tile_width,
@@ -974,6 +1006,8 @@ def _get_sparse_rast_fwd_call(
         cdim=cdim,
         has_bg=has_bg,
         has_mask=has_mask,
+        bg_shared=bg_shared,
+        mask_shared=mask_shared,
         save_bwd=save_bwd,
         n_words=n_words,
         word_bits=word_bits,
@@ -992,6 +1026,8 @@ def _get_sparse_rast_bwd_call(
     cdim: int,
     has_bg: bool,
     has_mask: bool,
+    bg_shared: bool,
+    mask_shared: bool,
     n_words: int,
     word_bits: int,
 ):
@@ -1018,12 +1054,14 @@ def _get_sparse_rast_bwd_call(
         cdim=cdim,
         has_bg=has_bg,
         has_mask=has_mask,
+        bg_shared=bg_shared,
+        mask_shared=mask_shared,
         n_words=n_words,
         word_bits=word_bits,
     )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(12, 25)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(12, 27)))
 def _sparse_rast_cute_op(
     m2d,
     con,
@@ -1048,12 +1086,27 @@ def _sparse_rast_cute_op(
     cdim: int,
     has_bg: bool,
     has_mask: bool,
+    bg_shared: bool,
+    mask_shared: bool,
     n_words: int,
     word_bits: int,
 ):
     del M, bg_elems
     fwd = _get_sparse_rast_fwd_call(
-        P, AT, tile_size, tw, th, n_isects, cdim, has_bg, has_mask, False, n_words, word_bits
+        P,
+        AT,
+        tile_size,
+        tw,
+        th,
+        n_isects,
+        cdim,
+        has_bg,
+        has_mask,
+        bg_shared,
+        mask_shared,
+        False,
+        n_words,
+        word_bits,
     )
     rgb, alpha, _, _ = fwd(
         m2d, con, col, opa, bg, msk, active_tiles, tile_offsets, fids, tpm, tpc, pmap
@@ -1085,12 +1138,27 @@ def _sparse_rast_cute_fwd(
     cdim,
     has_bg,
     has_mask,
+    bg_shared,
+    mask_shared,
     n_words,
     word_bits,
 ):
     del M, bg_elems
     fwd = _get_sparse_rast_fwd_call(
-        P, AT, tile_size, tw, th, n_isects, cdim, has_bg, has_mask, True, n_words, word_bits
+        P,
+        AT,
+        tile_size,
+        tw,
+        th,
+        n_isects,
+        cdim,
+        has_bg,
+        has_mask,
+        bg_shared,
+        mask_shared,
+        True,
+        n_words,
+        word_bits,
     )
     rgb, alpha, fT, last_local = fwd(
         m2d, con, col, opa, bg, msk, active_tiles, tile_offsets, fids, tpm, tpc, pmap
@@ -1125,6 +1193,8 @@ def _sparse_rast_cute_bwd(
     cdim,
     has_bg,
     has_mask,
+    bg_shared,
+    mask_shared,
     n_words,
     word_bits,
     res,
@@ -1134,7 +1204,20 @@ def _sparse_rast_cute_bwd(
     m2d, con, col, opa, bg, msk, active_tiles, tile_offsets, fids, tpm, tpc, pmap, fT, last_l = res
     v_rgb, v_alpha = cotangents
     bwd = _get_sparse_rast_bwd_call(
-        M, bg_elems, AT, tile_size, tw, th, n_isects, cdim, has_bg, has_mask, n_words, word_bits
+        M,
+        bg_elems,
+        AT,
+        tile_size,
+        tw,
+        th,
+        n_isects,
+        cdim,
+        has_bg,
+        has_mask,
+        bg_shared,
+        mask_shared,
+        n_words,
+        word_bits,
     )
     gm, gcon, gcol, gop, gbg = bwd(
         m2d,
@@ -1155,10 +1238,10 @@ def _sparse_rast_cute_bwd(
         v_alpha.astype(jnp.float32).reshape(-1),
     )
     return (
-        gm[: M * 2],
-        gcon[: M * 3],
-        gcol[: M * cdim],
-        gop[:M],
+        gm[: m2d.size],
+        gcon[: con.size],
+        gcol[: col.size],
+        gop[: opa.size],
         gbg[: bg.size] if has_bg else jnp.zeros_like(bg),
         None,
         None,
@@ -1196,43 +1279,77 @@ def rasterize_to_pixels_sparse_cute(
     absgrad: bool = False,
 ) -> tuple[Array, Array]:
     """CuTe GPU differentiable sparse-pixel 3DGS rasterizer returning ([P, D], [P, 1])."""
-    del image_ids, image_width, image_height, packed, absgrad
+    del image_ids, image_width, image_height, absgrad
     P = int(pixel_map.shape[0])
     D = int(colors.shape[-1])
-    if P == 0:
-        return jnp.zeros((0, D), dtype=jnp.float32), jnp.zeros((0, 1), dtype=jnp.float32)
+    AT = int(active_tiles.shape[0])
+    if P == 0 or AT == 0:
+        return jnp.zeros((P, D), dtype=jnp.float32), jnp.zeros((P, 1), dtype=jnp.float32)
 
     m2d_f = means2d.astype(jnp.float32).reshape(-1)
     con_f = conics.astype(jnp.float32).reshape(-1)
     col_f = colors.astype(jnp.float32).reshape(-1)
     opa_f = opacities.astype(jnp.float32).reshape(-1)
     M = int(opa_f.shape[0])
-    AT = int(active_tiles.shape[0])
+    m_alloc = max(M, 1)
+    m2d_safe = jnp.zeros((2,), dtype=jnp.float32) if M == 0 else m2d_f
+    con_safe = jnp.zeros((3,), dtype=jnp.float32) if M == 0 else con_f
+    col_safe = jnp.zeros((D,), dtype=jnp.float32) if M == 0 else col_f
+    opa_safe = jnp.zeros((1,), dtype=jnp.float32) if M == 0 else opa_f
     n_isects = int(flatten_ids.shape[0])
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
         if n_isects == 0
         else flatten_ids.astype(jnp.int32).reshape(-1)
     )
+
     has_bg = backgrounds is not None
-    bg_arg = (
-        jnp.zeros((1,), dtype=jnp.float32)
-        if not has_bg
-        else backgrounds.astype(jnp.float32).reshape(-1)
-    )
-    bg_elems = int(bg_arg.size) if has_bg else 1
     has_mask = masks is not None
-    msk_arg = (
-        jnp.zeros((1,), dtype=jnp.int8) if not has_mask else masks.astype(jnp.int8).reshape(-1)
-    )
+    bg_shared = False
+    mask_shared = False
+    if not packed and means2d.ndim >= 3:
+        batch_img_shape = means2d.shape[:-2]
+        n_imgs = int(math.prod(batch_img_shape))
+        bg_arg = (
+            jnp.zeros((1,), dtype=jnp.float32)
+            if not has_bg
+            else _normalize_backgrounds(
+                backgrounds, batch_img_shape, n_imgs, D, jnp.float32
+            ).reshape(-1)
+        )
+        msk_arg = (
+            jnp.zeros((1,), dtype=jnp.int8)
+            if not has_mask
+            else _normalize_tile_masks(
+                masks, batch_img_shape, n_imgs, int(tile_height), int(tile_width), jnp.int8
+            ).reshape(-1)
+        )
+    else:
+        if not has_bg:
+            bg_arg = jnp.zeros((1,), dtype=jnp.float32)
+        elif backgrounds.ndim == 1 or int(math.prod(backgrounds.shape[:-1])) == 1:
+            bg_shared = True
+            bg_arg = backgrounds.astype(jnp.float32).reshape(D)
+        else:
+            bg_arg = backgrounds.astype(jnp.float32).reshape(-1)
+
+        if not has_mask:
+            msk_arg = jnp.zeros((1,), dtype=jnp.int8)
+        elif masks.ndim == 2 or int(math.prod(masks.shape[:-2])) == 1:
+            mask_shared = True
+            msk_arg = masks.astype(jnp.int8).reshape(int(tile_height) * int(tile_width))
+        else:
+            msk_arg = masks.astype(jnp.int8).reshape(-1)
+
+    bg_elems = int(bg_arg.size) if has_bg else 1
     word_bits = 64 if tile_pixel_mask.dtype == jnp.uint64 else 32
     n_words = int(tile_pixel_mask.shape[-1])
 
     return _sparse_rast_cute_op(
-        m2d_f,
-        con_f,
-        col_f,
-        opa_f,
+        m2d_safe,
+        con_safe,
+        col_safe,
+        opa_safe,
         bg_arg,
         msk_arg,
         active_tiles.astype(jnp.int32).reshape(-1),
@@ -1241,7 +1358,7 @@ def rasterize_to_pixels_sparse_cute(
         tile_pixel_mask.reshape(-1),
         tile_pixel_cumsum.astype(jnp.int32).reshape(-1),
         pixel_map.astype(jnp.int32).reshape(-1),
-        M,
+        m_alloc,
         P,
         AT,
         bg_elems,
@@ -1252,6 +1369,8 @@ def rasterize_to_pixels_sparse_cute(
         D,
         has_bg,
         has_mask,
+        bg_shared,
+        mask_shared,
         n_words,
         word_bits,
     )
@@ -1658,7 +1777,7 @@ def _launch_contrib_dense(
     mode: cutlass.Constexpr,
     modulo_n_gauss: cutlass.Constexpr,
 ):
-    block_sz: cutlass.Constexpr = max(32, tile_size * tile_size)
+    block_sz: cutlass.Constexpr = ((tile_size * tile_size + 31) // 32) * 32
     if n_images * tiles_x * tiles_y > 0:
         _contrib_dense_kernel(
             means2d,
@@ -1824,6 +1943,21 @@ def _get_contrib_sparse_call(
     )
 
 
+def _safe_contrib_inputs(means2d: Array, conics: Array, opacities: Array):
+    m = int(opacities.size)
+    if m == 0:
+        return (
+            jnp.zeros((2,), dtype=jnp.float32),
+            jnp.zeros((3,), dtype=jnp.float32),
+            jnp.zeros((1,), dtype=jnp.float32),
+        )
+    return (
+        means2d.astype(jnp.float32).reshape(-1),
+        conics.astype(jnp.float32).reshape(-1),
+        opacities.astype(jnp.float32).reshape(-1),
+    )
+
+
 def rasterize_num_contributing_gaussians_cute(
     means2d: Array,
     conics: Array,
@@ -1840,12 +1974,16 @@ def rasterize_num_contributing_gaussians_cute(
     batch_shape = offsets.shape[:-2]
     TH, TW = int(offsets.shape[-2]), int(offsets.shape[-1])
     n_imgs = int(math.prod(batch_shape)) if batch_shape else 1
+    if n_imgs == 0 or int(image_width) == 0 or int(image_height) == 0 or TH == 0 or TW == 0:
+        out_shape = (*batch_shape, int(image_height), int(image_width))
+        return jnp.zeros(out_shape, dtype=jnp.int32), jnp.zeros(out_shape, dtype=jnp.float32)
     n_isects = int(flatten_ids.shape[0])
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
         if n_isects == 0
         else flatten_ids.astype(jnp.int32).reshape(-1)
     )
+    m2d_s, con_s, opa_s = _safe_contrib_inputs(means2d, conics, opacities)
     cnt, alp, _, _ = _get_contrib_dense_call(
         n_imgs,
         int(image_width),
@@ -1859,9 +1997,9 @@ def rasterize_num_contributing_gaussians_cute(
         0,
         False,
     )(
-        means2d.astype(jnp.float32).reshape(-1),
-        conics.astype(jnp.float32).reshape(-1),
-        opacities.astype(jnp.float32).reshape(-1),
+        m2d_s,
+        con_s,
+        opa_s,
         offsets.reshape(-1),
         fids_safe,
     )
@@ -1896,16 +2034,24 @@ def rasterize_contributing_gaussian_ids_cute(
         K = min(int(opacities.shape[-1]) if not packed else int(opacities.size), n_isects)
     else:
         K = int(jnp.max(num_contributing_gaussians))
-    if K == 0:
+    if (
+        K == 0
+        or n_imgs == 0
+        or int(image_width) == 0
+        or int(image_height) == 0
+        or TH == 0
+        or TW == 0
+    ):
         return (
-            jnp.zeros((*batch_shape, int(image_height), int(image_width), 0), dtype=jnp.int32),
-            jnp.zeros((*batch_shape, int(image_height), int(image_width), 0), dtype=jnp.float32),
+            jnp.zeros((*batch_shape, int(image_height), int(image_width), K), dtype=jnp.int32),
+            jnp.zeros((*batch_shape, int(image_height), int(image_width), K), dtype=jnp.float32),
         )
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
         if n_isects == 0
         else flatten_ids.astype(jnp.int32).reshape(-1)
     )
+    m2d_s, con_s, opa_s = _safe_contrib_inputs(means2d, conics, opacities)
     _, _, ids, ws = _get_contrib_dense_call(
         n_imgs,
         int(image_width),
@@ -1919,9 +2065,9 @@ def rasterize_contributing_gaussian_ids_cute(
         1,
         not packed,
     )(
-        means2d.astype(jnp.float32).reshape(-1),
-        conics.astype(jnp.float32).reshape(-1),
-        opacities.astype(jnp.float32).reshape(-1),
+        m2d_s,
+        con_s,
+        opa_s,
         offsets.reshape(-1),
         fids_safe,
     )
@@ -1951,16 +2097,28 @@ def rasterize_top_contributing_gaussian_ids_cute(
     n_isects = int(flatten_ids.shape[0])
     n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
     S = int(num_depth_samples)
-    if S <= 0:
+    if (
+        S <= 0
+        or n_imgs == 0
+        or int(image_width) == 0
+        or int(image_height) == 0
+        or TH == 0
+        or TW == 0
+    ):
         return (
-            jnp.zeros((*batch_shape, int(image_height), int(image_width), 0), dtype=jnp.int32),
-            jnp.zeros((*batch_shape, int(image_height), int(image_width), 0), dtype=jnp.float32),
+            jnp.zeros(
+                (*batch_shape, int(image_height), int(image_width), max(S, 0)), dtype=jnp.int32
+            ),
+            jnp.zeros(
+                (*batch_shape, int(image_height), int(image_width), max(S, 0)), dtype=jnp.float32
+            ),
         )
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
         if n_isects == 0
         else flatten_ids.astype(jnp.int32).reshape(-1)
     )
+    m2d_s, con_s, opa_s = _safe_contrib_inputs(means2d, conics, opacities)
     _, _, ids, ws = _get_contrib_dense_call(
         n_imgs,
         int(image_width),
@@ -1974,9 +2132,9 @@ def rasterize_top_contributing_gaussian_ids_cute(
         2,
         not packed,
     )(
-        means2d.astype(jnp.float32).reshape(-1),
-        conics.astype(jnp.float32).reshape(-1),
-        opacities.astype(jnp.float32).reshape(-1),
+        m2d_s,
+        con_s,
+        opa_s,
         offsets.reshape(-1),
         fids_safe,
     )
@@ -2006,15 +2164,16 @@ def rasterize_num_contributing_gaussians_sparse_cute(
 ) -> tuple[Array, Array]:
     del image_width, image_height, packed
     P = int(pixel_map.shape[0])
-    if P == 0:
-        return jnp.zeros((0,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.float32)
     AT = int(active_tiles.shape[0])
+    if P == 0 or AT == 0:
+        return jnp.zeros((P,), dtype=jnp.int32), jnp.zeros((P,), dtype=jnp.float32)
     n_isects = int(flatten_ids.shape[0])
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
         if n_isects == 0
         else flatten_ids.astype(jnp.int32).reshape(-1)
     )
+    m2d_s, con_s, opa_s = _safe_contrib_inputs(means2d, conics, opacities)
     word_bits = 64 if tile_pixel_mask.dtype == jnp.uint64 else 32
     n_words = int(tile_pixel_mask.shape[-1])
     cnt, alp, _, _ = _get_contrib_sparse_call(
@@ -2031,9 +2190,9 @@ def rasterize_num_contributing_gaussians_sparse_cute(
         n_words,
         word_bits,
     )(
-        means2d.astype(jnp.float32).reshape(-1),
-        conics.astype(jnp.float32).reshape(-1),
-        opacities.astype(jnp.float32).reshape(-1),
+        m2d_s,
+        con_s,
+        opa_s,
         active_tiles.astype(jnp.int32).reshape(-1),
         tile_offsets.astype(jnp.int32).reshape(-1),
         fids_safe,
@@ -2064,22 +2223,23 @@ def rasterize_contributing_gaussian_ids_sparse_cute(
 ) -> tuple[Array, Array]:
     del image_width, image_height
     P = int(pixel_map.shape[0])
+    AT = int(active_tiles.shape[0])
     if P == 0:
         return jnp.zeros((0, 0), dtype=jnp.int32), jnp.zeros((0, 0), dtype=jnp.float32)
-    AT = int(active_tiles.shape[0])
     n_isects = int(flatten_ids.shape[0])
     n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
     if isinstance(num_contributing_gaussians, jax.core.Tracer):
         K = min(int(opacities.shape[-1]) if not packed else int(opacities.size), n_isects)
     else:
         K = int(jnp.max(num_contributing_gaussians))
-    if K == 0:
-        return jnp.zeros((P, 0), dtype=jnp.int32), jnp.zeros((P, 0), dtype=jnp.float32)
+    if K == 0 or AT == 0:
+        return jnp.full((P, K), -1, dtype=jnp.int32), jnp.zeros((P, K), dtype=jnp.float32)
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
         if n_isects == 0
         else flatten_ids.astype(jnp.int32).reshape(-1)
     )
+    m2d_s, con_s, opa_s = _safe_contrib_inputs(means2d, conics, opacities)
     word_bits = 64 if tile_pixel_mask.dtype == jnp.uint64 else 32
     n_words = int(tile_pixel_mask.shape[-1])
     _, _, ids, ws = _get_contrib_sparse_call(
@@ -2096,9 +2256,9 @@ def rasterize_contributing_gaussian_ids_sparse_cute(
         n_words,
         word_bits,
     )(
-        means2d.astype(jnp.float32).reshape(-1),
-        conics.astype(jnp.float32).reshape(-1),
-        opacities.astype(jnp.float32).reshape(-1),
+        m2d_s,
+        con_s,
+        opa_s,
         active_tiles.astype(jnp.int32).reshape(-1),
         tile_offsets.astype(jnp.int32).reshape(-1),
         fids_safe,
@@ -2130,11 +2290,13 @@ def rasterize_top_contributing_gaussian_ids_sparse_cute(
     del image_width, image_height
     P = int(pixel_map.shape[0])
     S = int(num_depth_samples)
+    AT = int(active_tiles.shape[0])
     if P == 0 or S <= 0:
         return jnp.zeros((P, max(S, 0)), dtype=jnp.int32), jnp.zeros(
             (P, max(S, 0)), dtype=jnp.float32
         )
-    AT = int(active_tiles.shape[0])
+    if AT == 0:
+        return jnp.full((P, S), -1, dtype=jnp.int32), jnp.zeros((P, S), dtype=jnp.float32)
     n_isects = int(flatten_ids.shape[0])
     n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
     fids_safe = (
@@ -2142,6 +2304,7 @@ def rasterize_top_contributing_gaussian_ids_sparse_cute(
         if n_isects == 0
         else flatten_ids.astype(jnp.int32).reshape(-1)
     )
+    m2d_s, con_s, opa_s = _safe_contrib_inputs(means2d, conics, opacities)
     word_bits = 64 if tile_pixel_mask.dtype == jnp.uint64 else 32
     n_words = int(tile_pixel_mask.shape[-1])
     _, _, ids, ws = _get_contrib_sparse_call(
@@ -2158,9 +2321,9 @@ def rasterize_top_contributing_gaussian_ids_sparse_cute(
         n_words,
         word_bits,
     )(
-        means2d.astype(jnp.float32).reshape(-1),
-        conics.astype(jnp.float32).reshape(-1),
-        opacities.astype(jnp.float32).reshape(-1),
+        m2d_s,
+        con_s,
+        opa_s,
         active_tiles.astype(jnp.int32).reshape(-1),
         tile_offsets.astype(jnp.int32).reshape(-1),
         fids_safe,
@@ -2220,9 +2383,9 @@ def _indices_in_range_kernel(
     in_img = in_tile and (px < width) and (py < height)
     pt_idx = tile_global * pixels_per_tile + tid
 
-    t_start = offsets[tile_global]
+    t_start = cute.min(cute.max(offsets[tile_global], cutlass.Int32(0)), cutlass.Int32(n_isects))
     t_end = (
-        offsets[tile_global + 1]
+        cute.min(offsets[tile_global + 1], cutlass.Int32(n_isects))
         if tile_global + 1 < n_images * num_tiles
         else cutlass.Int32(n_isects)
     )
@@ -2336,7 +2499,7 @@ def _launch_indices_in_range(
     is_2dgs: cutlass.Constexpr,
     emit: cutlass.Constexpr,
 ):
-    block_sz: cutlass.Constexpr = max(32, tile_size * tile_size)
+    block_sz: cutlass.Constexpr = ((tile_size * tile_size + 31) // 32) * 32
     if n_images * tiles_x * tiles_y > 0:
         _indices_in_range_kernel(
             transmittances,
@@ -2428,7 +2591,16 @@ def _rasterize_to_indices_in_range_cute_impl(
     TH, TW = int(offsets.shape[-2]), int(offsets.shape[-1])
     n_imgs = int(math.prod(offsets.shape[:-2])) if offsets.ndim > 2 else 1
     n_isects = int(flatten_ids.shape[0])
-    if n_imgs == 0 or n_isects == 0 or range_end <= range_start:
+    if (
+        n_imgs == 0
+        or int(image_width) == 0
+        or int(image_height) == 0
+        or TH == 0
+        or TW == 0
+        or n_isects == 0
+        or range_end <= range_start
+        or int(opacities.size) == 0
+    ):
         z = jnp.zeros((0,), dtype=jnp.int32)
         return z, z, z
 
@@ -2457,6 +2629,10 @@ def _rasterize_to_indices_in_range_cute_impl(
     n_slots = n_imgs * TH * TW * int(tile_size) * int(tile_size)
     counts = counts[:n_slots]
     cum = jnp.cumsum(counts, dtype=jnp.int32)
+    if isinstance(cum, jax.core.Tracer):
+        raise ValueError(
+            "rasterize_to_indices_in_range has a data-dependent output shape and cannot be traced inside jax.jit"
+        )
     total = int(cum[-1])
     if total == 0:
         z = jnp.zeros((0,), dtype=jnp.int32)

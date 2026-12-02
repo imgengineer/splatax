@@ -102,7 +102,12 @@ def _isect_tiles(
     use_accutile = conics is not None and opacities is not None
     num_tiles = tile_width * tile_height
     tile_n_bits = bits_for_count(num_tiles)
-    depth_u32 = jax.lax.bitcast_convert_type(dep, jnp.uint32)
+    raw_dep_u32 = jax.lax.bitcast_convert_type(dep, jnp.uint32)
+    depth_u32 = raw_dep_u32 ^ jnp.where(
+        (raw_dep_u32 >> jnp.uint32(31)) != jnp.uint32(0),
+        jnp.uint32(0xFFFFFFFF),
+        jnp.uint32(0x80000000),
+    )
 
     valid = (rad[:, 0] > 0) & (rad[:, 1] > 0)
     rf = rad.astype(jnp.float32)
@@ -128,6 +133,12 @@ def _isect_tiles(
     is_padded = max_isects is not None or is_traced
     if max_isects is not None:
         alloc = int(max_isects)
+        if alloc <= 0:
+            return (
+                aabb_counts.reshape(orig_shape),
+                jnp.zeros((0,), dtype=key_dtype),
+                jnp.zeros((0,), dtype=jnp.int32),
+            )
     elif is_traced:
         alloc = min(m_entries * num_tiles, max(m_entries * 64, 4096))
     else:
@@ -369,6 +380,8 @@ def _isect_tiles_sparse(
     is_traced = isinstance(cum, jax.core.Tracer)
     if max_isects is not None:
         alloc = int(max_isects)
+        if alloc <= 0:
+            return jnp.zeros((at + 1,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.int32)
     elif is_traced:
         alloc = n_isects
     else:

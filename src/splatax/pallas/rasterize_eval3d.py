@@ -3399,9 +3399,564 @@ def _backward_eval3d_pallas(
     return gm, gq, gs, gcol, gop, gbg
 
 
+def _backward_eval3d_ray_grads_pallas(
+    m_1d: Array,
+    q_1d: Array,
+    s_1d: Array,
+    col_1d: Array,
+    opa_1d: Array,
+    ro_1d: Array,
+    rd_1d: Array,
+    rv_1d: Array,
+    off_1d: Array,
+    fid_1d: Array,
+    bg_1d: Array,
+    msk_1d: Array,
+    ft_1d: Array,
+    ll_1d: Array,
+    v_rgb_1d: Array,
+    v_alpha_1d: Array,
+    v_rnor_1d: Array,
+    *,
+    n_imgs: int,
+    C: int,
+    N: int,
+    width: int,
+    height: int,
+    tile_size: int,
+    tw: int,
+    th: int,
+    n_isects: int,
+    cdim: int,
+    has_bg: bool,
+    has_mask: bool,
+    use_hit_distance: bool,
+    return_normals: bool,
+    pinhole_inline: bool,
+) -> tuple[Array, Array]:
+    """Dedicated Pallas kernel for Eval3D camera/ray gradients (DCE'd when unused)."""
+    if n_isects == 0:
+        return jnp.zeros_like(ro_1d), jnp.zeros_like(rd_1d)
+
+    num_tiles_per_img = tw * th
+    total_tiles = n_imgs * num_tiles_per_img
+    target_w = 16
+    sub_h, sub_w, subs_y, subs_x = _subtile_shape(tile_size, 8, target_w)
+    subs_per_tile = subs_y * subs_x
+    n_pix = sub_h * sub_w
+    vec_n = max(128, ((n_pix + 127) // 128) * 128)
+    chunk_sz = _BWD_CHUNK_EVAL3D
+    prefetch_col = cdim <= 8
+    ro_sz = int(ro_1d.size)
+    rd_sz = int(rd_1d.size)
+    zero_bufs = (
+        mgpu_zero_buffers([ro_sz, rd_sz])
+        if pinhole_inline
+        else [
+            jnp.zeros((ro_sz,), dtype=jnp.float32),
+            jnp.zeros((rd_sz,), dtype=jnp.float32),
+        ]
+    )
+    n_ro = 17
+
+    def kernel(*k_args):
+        (
+            m_ref,
+            q_ref,
+            s_ref,
+            col_ref,
+            opa_ref,
+            ro_ref,
+            rd_ref,
+            rv_ref,
+            off_ref,
+            fid_ref,
+            bg_ref,
+            msk_ref,
+            ft_ref,
+            ll_ref,
+            vrgb_ref,
+            va_ref,
+            vnor_ref,
+        ) = k_args[:n_ro]
+        g_ro_ref, g_rd_ref = k_args[n_ro + 2 : n_ro + 4]
+        s_idx_ref, s_attr_ref = k_args[n_ro + 4 :]
+
+        tile_global = mgpu_program_id(0)
+        sub_id = mgpu_program_id(1)
+        sub_y = sub_id // jnp.int32(subs_x)
+        sub_x = sub_id % jnp.int32(subs_x)
+        img_id = tile_global // jnp.int32(num_tiles_per_img)
+        b_idx = img_id // jnp.int32(C)
+        tile_local = tile_global % jnp.int32(num_tiles_per_img)
+        ty = tile_local // jnp.int32(tw)
+        tx = tile_local % jnp.int32(tw)
+
+        idx_flat = mgpu_arange(vec_n, jnp.int32)
+        ly = idx_flat // jnp.int32(sub_w)
+        lx = idx_flat % jnp.int32(sub_w)
+        ys = ty * jnp.int32(tile_size) + sub_y * jnp.int32(sub_h) + ly
+        xs = tx * jnp.int32(tile_size) + sub_x * jnp.int32(sub_w) + lx
+        in_img = (idx_flat < jnp.int32(n_pix)) & (ys < jnp.int32(height)) & (xs < jnp.int32(width))
+        pix_idx = (img_id * jnp.int32(height) + ys) * jnp.int32(width) + xs
+
+        ro0, ro1, ro2, rd0, rd1, rd2, r_ok = _load_rays(
+            ro_ref, rd_ref, rv_ref, img_id, xs, ys, pix_idx, in_img, pinhole_inline
+        )
+
+        start = off_ref[tile_global]
+        my_last = mgpu_load(ll_ref, pix_idx, mask=r_ok, other=jnp.int32(-1))
+        if has_mask:
+            msk_ok = mgpu_load(msk_ref, tile_global, upcast_i8_to_i32=True) != jnp.int32(0)
+            my_last = lax.cond(
+                msk_ok,
+                lambda x: x,
+                lambda _: mgpu_full(vec_n, jnp.int32(-1), jnp.int32),
+                my_last,
+            )
+        T_final = mgpu_load(ft_ref, pix_idx, mask=in_img, other=jnp.float32(1.0))
+        v_a = mgpu_load(va_ref, pix_idx, mask=in_img, other=jnp.float32(0.0))
+        vr = tuple(
+            mgpu_load(
+                vrgb_ref,
+                pix_idx * jnp.int32(cdim) + jnp.int32(c),
+                mask=in_img,
+                other=jnp.float32(0.0),
+            )
+            for c in range(cdim)
+        )
+        z1d = mgpu_zeros(vec_n, jnp.float32)
+        if return_normals:
+            vn0 = mgpu_load(vnor_ref, pix_idx * jnp.int32(3), mask=in_img, other=jnp.float32(0.0))
+            vn1 = mgpu_load(
+                vnor_ref, pix_idx * jnp.int32(3) + jnp.int32(1), mask=in_img, other=jnp.float32(0.0)
+            )
+            vn2 = mgpu_load(
+                vnor_ref, pix_idx * jnp.int32(3) + jnp.int32(2), mask=in_img, other=jnp.float32(0.0)
+            )
+            bn_init = z1d
+        else:
+            vn0 = vn1 = vn2 = jnp.float32(0.0)
+            bn_init = jnp.float32(0.0)
+
+        bg_dot = z1d
+        if has_bg:
+            for c in range(cdim):
+                bg_c = bg_ref[img_id * jnp.int32(cdim) + jnp.int32(c)]
+                bg_dot = bg_dot + bg_c * vr[c]
+        tf_vabg = T_final * (v_a - bg_dot) if has_bg else T_final * v_a
+
+        bwd_fields: list[tuple[bool, object, int, int, float]] = [
+            (True, m_ref, 3, 0, 0.0),
+            (True, m_ref, 3, 1, 0.0),
+            (True, m_ref, 3, 2, 0.0),
+            (True, q_ref, 4, 0, 1.0),
+            (True, q_ref, 4, 1, 0.0),
+            (True, q_ref, 4, 2, 0.0),
+            (True, q_ref, 4, 3, 0.0),
+            (True, s_ref, 3, 0, 1.0),
+            (True, s_ref, 3, 1, 1.0),
+            (True, s_ref, 3, 2, 1.0),
+            (False, opa_ref, 1, 0, 0.0),
+        ]
+        col_row: list[int] = []
+        if prefetch_col:
+            for c in range(cdim):
+                if not (use_hit_distance and c == cdim - 1):
+                    col_row.append(len(bwd_fields))
+                    bwd_fields.append((False, col_ref, cdim, c, 0.0))
+                else:
+                    col_row.append(-1)
+
+        block_max_last = jnp.max(my_last)
+        buf0 = tuple(z1d for _ in range(cdim))
+        last_isect = max(n_isects - 1, 0)
+
+        def cond(carry):
+            return carry[0] >= jnp.int32(0)
+
+        def body(carry):
+            base_step, T, buf, bn0, bn1, bn2, gro_a0, gro_a1, gro_a2, grd_a0, grd_a1, grd_a2 = carry
+            mgpu_prefetch_chunk_to_smem(
+                fid_ref,
+                s_idx_ref,
+                s_attr_ref,
+                base_step=base_step,
+                start=start,
+                end_or_last=jnp.int32(last_isect),
+                chunk_sz=chunk_sz,
+                reverse=True,
+                field_specs=bwd_fields,
+                s_grad=None,
+                n_grad_rows=0,
+                grad_warps=4,
+                b_offset=b_idx * jnp.int32(N),
+                mod_n_gauss=N,
+            )
+
+            def inner(k, st):
+                T_s, buf_s, bn0_s, bn1_s, bn2_s, roa0, roa1, roa2, rda0, rda1, rda2 = st
+                step = base_step - jnp.int32(k)
+                k_i32 = jnp.int32(k)
+                flat_g = mgpu_smem_load_scalar(s_idx_ref, k_i32)
+                fg = jnp.maximum(flat_g, jnp.int32(0))
+
+                qw = mgpu_smem_load_scalar(s_attr_ref, jnp.int32(3 * chunk_sz) + k_i32)
+                qx = mgpu_smem_load_scalar(s_attr_ref, jnp.int32(4 * chunk_sz) + k_i32)
+                qy = mgpu_smem_load_scalar(s_attr_ref, jnp.int32(5 * chunk_sz) + k_i32)
+                qz = mgpu_smem_load_scalar(s_attr_ref, jnp.int32(6 * chunk_sz) + k_i32)
+                _, _, _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_rot(
+                    qw, qx, qy, qz
+                )
+                s0 = mgpu_smem_load_scalar(s_attr_ref, jnp.int32(7 * chunk_sz) + k_i32)
+                s1 = mgpu_smem_load_scalar(s_attr_ref, jnp.int32(8 * chunk_sz) + k_i32)
+                s2 = mgpu_smem_load_scalar(s_attr_ref, jnp.int32(9 * chunk_sz) + k_i32)
+                is0 = jnp.float32(1.0) / jnp.maximum(s0, jnp.float32(1e-8))
+                is1 = jnp.float32(1.0) / jnp.maximum(s1, jnp.float32(1e-8))
+                is2 = jnp.float32(1.0) / jnp.maximum(s2, jnp.float32(1e-8))
+                rs00, rs10, rs20 = r00 * is0, r10 * is0, r20 * is0
+                rs01, rs11, rs21 = r01 * is1, r11 * is1, r21 * is1
+                rs02, rs12, rs22 = r02 * is2, r12 * is2, r22 * is2
+
+                mx = mgpu_smem_load_scalar(s_attr_ref, k_i32)
+                my = mgpu_smem_load_scalar(s_attr_ref, jnp.int32(chunk_sz) + k_i32)
+                mz = mgpu_smem_load_scalar(s_attr_ref, jnp.int32(2 * chunk_sz) + k_i32)
+                d0 = ro0 - mx
+                d1 = ro1 - my
+                d2_v = ro2 - mz
+
+                gro0 = rs00 * d0 + rs10 * d1 + rs20 * d2_v
+                gro1 = rs01 * d0 + rs11 * d1 + rs21 * d2_v
+                gro2 = rs02 * d0 + rs12 * d1 + rs22 * d2_v
+                grd_r0 = rs00 * rd0 + rs10 * rd1 + rs20 * rd2
+                grd_r1 = rs01 * rd0 + rs11 * rd1 + rs21 * rd2
+                grd_r2 = rs02 * rd0 + rs12 * rd1 + rs22 * rd2
+                grd_inv = lax.rsqrt(
+                    jnp.maximum(
+                        grd_r0 * grd_r0 + grd_r1 * grd_r1 + grd_r2 * grd_r2, jnp.float32(1e-16)
+                    )
+                )
+                grd0 = grd_r0 * grd_inv
+                grd1 = grd_r1 * grd_inv
+                grd2 = grd_r2 * grd_inv
+                t_hit = jnp.float32(0.0) - (grd0 * gro0 + grd1 * gro1 + grd2 * gro2)
+
+                cx = grd1 * gro2 - grd2 * gro1
+                cy = grd2 * gro0 - grd0 * gro2
+                cz = grd0 * gro1 - grd1 * gro0
+                dist2 = cx * cx + cy * cy + cz * cz
+                vis = jnp.exp2(jnp.float32(_NEG_HALF_LOG2E) * dist2)
+                op = mgpu_smem_load_scalar(s_attr_ref, jnp.int32(10 * chunk_sz) + k_i32)
+                raw_alpha = op * vis
+                alpha = jnp.minimum(jnp.float32(MAX_ALPHA), raw_alpha)
+                hit = (
+                    (flat_g >= jnp.int32(0))
+                    & r_ok
+                    & (step <= my_last)
+                    & (t_hit >= jnp.float32(0.0))
+                    & (alpha >= jnp.float32(ALPHA_THRESHOLD))
+                )
+                any_hit = mgpu_any_cta(hit)
+
+                def _do_hit(_):
+                    ra = jnp.float32(1.0) / jnp.maximum(
+                        jnp.float32(MIN_ONE_MINUS_ALPHA), jnp.float32(1.0) - alpha
+                    )
+                    T_b = jnp.where(hit, T_s * ra, T_s)
+                    fac = jnp.where(hit, alpha * T_b, jnp.float32(0.0))
+                    va_term = tf_vabg * ra
+                    base_c = fg * jnp.int32(cdim)
+                    buf_list = []
+                    hv0 = hv1 = hv2 = hd = z1d
+                    for c in range(cdim):
+                        if use_hit_distance and c == cdim - 1:
+                            hv0 = s0 * grd0 * t_hit
+                            hv1 = s1 * grd1 * t_hit
+                            hv2 = s2 * grd2 * t_hit
+                            hd = jnp.sqrt(hv0 * hv0 + hv1 * hv1 + hv2 * hv2)
+                            va_term = va_term + (hd * T_b - buf_s[c] * ra) * vr[c]
+                            buf_list.append(buf_s[c] + hd * fac)
+                        else:
+                            col_c = (
+                                mgpu_smem_load_scalar(
+                                    s_attr_ref, jnp.int32(col_row[c] * chunk_sz) + k_i32
+                                )
+                                if prefetch_col
+                                else col_ref[base_c + jnp.int32(c)]
+                            )
+                            va_term = va_term + (col_c * T_b - buf_s[c] * ra) * vr[c]
+                            buf_list.append(buf_s[c] + col_c * fac)
+
+                    if return_normals:
+                        n_dot = r02 * rd0 + r12 * rd1 + r22 * rd2
+                        sign_n = jnp.where(
+                            n_dot > jnp.float32(0.0), jnp.float32(-1.0), jnp.float32(1.0)
+                        )
+                        nv0 = sign_n * r02
+                        nv1 = sign_n * r12
+                        nv2 = sign_n * r22
+                        va_term = (
+                            va_term
+                            + (nv0 * T_b - bn0_s * ra) * vn0
+                            + (nv1 * T_b - bn1_s * ra) * vn1
+                            + (nv2 * T_b - bn2_s * ra) * vn2
+                        )
+                        bn0_n = bn0_s + nv0 * fac
+                        bn1_n = bn1_s + nv1 * fac
+                        bn2_n = bn2_s + nv2 * fac
+                    else:
+                        bn0_n, bn1_n, bn2_n = bn0_s, bn1_s, bn2_s
+
+                    unclamped = hit & (raw_alpha <= jnp.float32(MAX_ALPHA))
+                    va_m = jnp.where(unclamped, va_term, jnp.float32(0.0))
+                    v_d2 = jnp.float32(-0.5) * raw_alpha * va_m
+                    vcx = jnp.float32(2.0) * v_d2 * cx
+                    vcy = jnp.float32(2.0) * v_d2 * cy
+                    vcz = jnp.float32(2.0) * v_d2 * cz
+                    v_grd0 = gro1 * vcz - gro2 * vcy
+                    v_grd1 = gro2 * vcx - gro0 * vcz
+                    v_grd2 = gro0 * vcy - gro1 * vcx
+                    v_gro0 = vcy * grd2 - vcz * grd1
+                    v_gro1 = vcz * grd0 - vcx * grd2
+                    v_gro2 = vcx * grd1 - vcy * grd0
+
+                    if use_hit_distance:
+                        v_hd = fac * vr[cdim - 1]
+                        hd_ok = hd > jnp.float32(1e-12)
+                        inv_hd = jnp.where(
+                            hd_ok,
+                            v_hd / jnp.where(hd_ok, hd, jnp.float32(1.0)),
+                            jnp.float32(0.0),
+                        )
+                        vhv0 = hv0 * inv_hd
+                        vhv1 = hv1 * inv_hd
+                        vhv2 = hv2 * inv_hd
+                        v_grd0 = v_grd0 + vhv0 * s0 * t_hit
+                        v_grd1 = v_grd1 + vhv1 * s1 * t_hit
+                        v_grd2 = v_grd2 + vhv2 * s2 * t_hit
+                        v_thit = vhv0 * s0 * grd0 + vhv1 * s1 * grd1 + vhv2 * s2 * grd2
+                        v_grd0 = v_grd0 - v_thit * gro0
+                        v_grd1 = v_grd1 - v_thit * gro1
+                        v_grd2 = v_grd2 - v_thit * gro2
+                        v_gro0 = v_gro0 - v_thit * grd0
+                        v_gro1 = v_gro1 - v_thit * grd1
+                        v_gro2 = v_gro2 - v_thit * grd2
+
+                    dot_vg = v_grd0 * grd0 + v_grd1 * grd1 + v_grd2 * grd2
+                    v_grdr0 = (v_grd0 - dot_vg * grd0) * grd_inv
+                    v_grdr1 = (v_grd1 - dot_vg * grd1) * grd_inv
+                    v_grdr2 = (v_grd2 - dot_vg * grd2) * grd_inv
+
+                    vrtr0 = v_grdr0 * is0
+                    vrtr1 = v_grdr1 * is1
+                    vrtr2 = v_grdr2 * is2
+                    vrtd0 = v_gro0 * is0
+                    vrtd1 = v_gro1 * is1
+                    vrtd2 = v_gro2 * is2
+
+                    gro_p0 = jnp.where(
+                        hit, r00 * vrtd0 + r01 * vrtd1 + r02 * vrtd2, jnp.float32(0.0)
+                    )
+                    gro_p1 = jnp.where(
+                        hit, r10 * vrtd0 + r11 * vrtd1 + r12 * vrtd2, jnp.float32(0.0)
+                    )
+                    gro_p2 = jnp.where(
+                        hit, r20 * vrtd0 + r21 * vrtd1 + r22 * vrtd2, jnp.float32(0.0)
+                    )
+                    grd_p0 = jnp.where(
+                        hit, r00 * vrtr0 + r01 * vrtr1 + r02 * vrtr2, jnp.float32(0.0)
+                    )
+                    grd_p1 = jnp.where(
+                        hit, r10 * vrtr0 + r11 * vrtr1 + r12 * vrtr2, jnp.float32(0.0)
+                    )
+                    grd_p2 = jnp.where(
+                        hit, r20 * vrtr0 + r21 * vrtr1 + r22 * vrtr2, jnp.float32(0.0)
+                    )
+
+                    return (
+                        T_b,
+                        tuple(buf_list),
+                        bn0_n,
+                        bn1_n,
+                        bn2_n,
+                        roa0 + gro_p0,
+                        roa1 + gro_p1,
+                        roa2 + gro_p2,
+                        rda0 + grd_p0,
+                        rda1 + grd_p1,
+                        rda2 + grd_p2,
+                    )
+
+                return lax.cond(any_hit, _do_hit, lambda _: st, None)
+
+            T_n, buf_n, bn0_n, bn1_n, bn2_n, ra0, ra1, ra2, da0, da1, da2 = lax.fori_loop(
+                0,
+                chunk_sz,
+                inner,
+                (T, buf, bn0, bn1, bn2, gro_a0, gro_a1, gro_a2, grd_a0, grd_a1, grd_a2),
+            )
+            return (
+                base_step - jnp.int32(chunk_sz),
+                T_n,
+                buf_n,
+                bn0_n,
+                bn1_n,
+                bn2_n,
+                ra0,
+                ra1,
+                ra2,
+                da0,
+                da1,
+                da2,
+            )
+
+        out_carry = lax.while_loop(
+            cond,
+            body,
+            (
+                block_max_last,
+                T_final,
+                buf0,
+                bn_init,
+                bn_init,
+                bn_init,
+                z1d,
+                z1d,
+                z1d,
+                z1d,
+                z1d,
+                z1d,
+            ),
+        )
+        gro_acc0, gro_acc1, gro_acc2, grd_acc0, grd_acc1, grd_acc2 = out_carry[6:12]
+        valid_out = in_img & r_ok
+        if pinhole_inline:
+            cb = img_id * jnp.int32(16)
+            inv_fx_c = ro_ref[cb + jnp.int32(12)]
+            inv_fy_c = ro_ref[cb + jnp.int32(13)]
+            cx_c = ro_ref[cb + jnp.int32(14)]
+            cy_c = ro_ref[cb + jnp.int32(15)]
+            dx_p = xs.astype(jnp.float32) + jnp.float32(0.5) - cx_c
+            dy_p = ys.astype(jnp.float32) + jnp.float32(0.5) - cy_c
+            u0 = dx_p * inv_fx_c
+            u1 = dy_p * inv_fy_c
+            inv_d = lax.rsqrt(u0 * u0 + u1 * u1 + jnp.float32(1.0))
+            dc0 = u0 * inv_d
+            dc1 = u1 * inv_d
+            dc2 = inv_d
+            cr0_c = ro_ref[cb + jnp.int32(3)]
+            cr1_c = ro_ref[cb + jnp.int32(4)]
+            cr2_c = ro_ref[cb + jnp.int32(5)]
+            cr3_c = ro_ref[cb + jnp.int32(6)]
+            cr4_c = ro_ref[cb + jnp.int32(7)]
+            cr5_c = ro_ref[cb + jnp.int32(8)]
+            cr6_c = ro_ref[cb + jnp.int32(9)]
+            cr7_c = ro_ref[cb + jnp.int32(10)]
+            cr8_c = ro_ref[cb + jnp.int32(11)]
+            g_dc0 = cr0_c * grd_acc0 + cr3_c * grd_acc1 + cr6_c * grd_acc2
+            g_dc1 = cr1_c * grd_acc0 + cr4_c * grd_acc1 + cr7_c * grd_acc2
+            g_dc2 = cr2_c * grd_acc0 + cr5_c * grd_acc1 + cr8_c * grd_acc2
+            dot_gdc = g_dc0 * dc0 + g_dc1 * dc1 + g_dc2 * dc2
+            g_u0 = (g_dc0 - dot_gdc * dc0) * inv_d
+            g_u1 = (g_dc1 - dot_gdc * dc1) * inv_d
+            gp_vals = (
+                gro_acc0,
+                gro_acc1,
+                gro_acc2,
+                grd_acc0 * dc0,
+                grd_acc0 * dc1,
+                grd_acc0 * dc2,
+                grd_acc1 * dc0,
+                grd_acc1 * dc1,
+                grd_acc1 * dc2,
+                grd_acc2 * dc0,
+                grd_acc2 * dc1,
+                grd_acc2 * dc2,
+                g_u0 * dx_p,
+                g_u1 * dy_p,
+                jnp.float32(-1.0) * g_u0 * inv_fx_c,
+                jnp.float32(-1.0) * g_u1 * inv_fy_c,
+            )
+            for idx_p, gv in enumerate(gp_vals):
+                s_val = jnp.sum(jnp.where(valid_out, gv, jnp.float32(0.0)))
+                mgpu_atomic_add(
+                    g_ro_ref, cb + jnp.int32(idx_p), s_val, mask=(s_val != jnp.float32(0.0))
+                )
+        else:
+            mgpu_store(
+                g_ro_ref, pix_idx * jnp.int32(3), jnp.where(valid_out, gro_acc0, z1d), mask=in_img
+            )
+            mgpu_store(
+                g_ro_ref,
+                pix_idx * jnp.int32(3) + jnp.int32(1),
+                jnp.where(valid_out, gro_acc1, z1d),
+                mask=in_img,
+            )
+            mgpu_store(
+                g_ro_ref,
+                pix_idx * jnp.int32(3) + jnp.int32(2),
+                jnp.where(valid_out, gro_acc2, z1d),
+                mask=in_img,
+            )
+            mgpu_store(
+                g_rd_ref, pix_idx * jnp.int32(3), jnp.where(valid_out, grd_acc0, z1d), mask=in_img
+            )
+            mgpu_store(
+                g_rd_ref,
+                pix_idx * jnp.int32(3) + jnp.int32(1),
+                jnp.where(valid_out, grd_acc1, z1d),
+                mask=in_img,
+            )
+            mgpu_store(
+                g_rd_ref,
+                pix_idx * jnp.int32(3) + jnp.int32(2),
+                jnp.where(valid_out, grd_acc2, z1d),
+                mask=in_img,
+            )
+
+    n_attr = 11 + (
+        len([x for x in range(cdim) if not (use_hit_distance and x == cdim - 1)])
+        if prefetch_col
+        else 0
+    )
+    res_rg = mgpu_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((ro_sz,), jnp.float32),
+            jax.ShapeDtypeStruct((rd_sz,), jnp.float32),
+        ),
+        grid=(total_tiles, subs_per_tile),
+        input_output_aliases={n_ro: 0, n_ro + 1: 1},
+        scratch_types=(
+            plgpu.SMEM((2 * chunk_sz,), jnp.int32),
+            plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),
+        ),
+    )(
+        m_1d,
+        q_1d,
+        s_1d,
+        col_1d,
+        opa_1d,
+        ro_1d,
+        rd_1d,
+        rv_1d,
+        off_1d,
+        fid_1d,
+        bg_1d,
+        msk_1d,
+        ft_1d,
+        ll_1d,
+        v_rgb_1d,
+        v_alpha_1d,
+        v_rnor_1d,
+        *zero_bufs,
+    )
+    return res_rg[0], res_rg[1]
+
+
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=(13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29),
+    nondiff_argnums=(13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30),
 )
 def _eval3d_pallas_op(
     m_bn,
@@ -3434,8 +3989,9 @@ def _eval3d_pallas_op(
     return_normals: bool,
     pinhole_inline: bool,
     has_pair_count: bool,
+    compute_ray_grad: bool,
 ):
-    del B
+    del B, compute_ray_grad
     rgb, alpha, rnor, _, last_local, cnt = _forward_eval3d_pallas(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
@@ -3508,8 +4064,9 @@ def _eval3d_pallas_fwd(
     return_normals,
     pinhole_inline,
     has_pair_count,
+    compute_ray_grad,
 ):
-    del B
+    del B, compute_ray_grad
     rgb, alpha, rnor, final_t, last_local, cnt = _forward_eval3d_pallas(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
@@ -3584,6 +4141,7 @@ def _eval3d_pallas_bwd(
     return_normals,
     pinhole_inline,
     has_pair_count,
+    compute_ray_grad,
     res,
     cotangents,
 ):
@@ -3605,6 +4163,9 @@ def _eval3d_pallas_bwd(
         last_local,
     ) = res
     v_rgb, v_alpha, v_rnor, _, _ = cotangents
+    v_rgb_f = v_rgb.astype(jnp.float32).reshape(-1)
+    v_alpha_f = v_alpha.astype(jnp.float32).reshape(-1)
+    v_rnor_f = v_rnor.astype(jnp.float32).reshape(-1)
     gm, gq, gs, gcol, gop, gbg = _backward_eval3d_pallas(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
@@ -3620,9 +4181,9 @@ def _eval3d_pallas_bwd(
         msk_a,
         final_t,
         last_local,
-        v_rgb.astype(jnp.float32).reshape(-1),
-        v_alpha.astype(jnp.float32).reshape(-1),
-        v_rnor.astype(jnp.float32).reshape(-1),
+        v_rgb_f,
+        v_alpha_f,
+        v_rnor_f,
         B=B,
         n_imgs=n_imgs,
         C=C,
@@ -3640,6 +4201,44 @@ def _eval3d_pallas_bwd(
         return_normals=return_normals,
         pinhole_inline=pinhole_inline,
     )
+    if compute_ray_grad:
+        g_ro, g_rd = _backward_eval3d_ray_grads_pallas(
+            m_bn.reshape(-1),
+            q_bn.reshape(-1),
+            s_bn.reshape(-1),
+            col_in.reshape(-1),
+            opa_in.reshape(-1),
+            ro_a,
+            rd_a,
+            rv_a,
+            off_a,
+            fid_a,
+            bg,
+            msk_a,
+            final_t,
+            last_local,
+            v_rgb_f,
+            v_alpha_f,
+            v_rnor_f,
+            n_imgs=n_imgs,
+            C=C,
+            N=N,
+            width=width,
+            height=height,
+            tile_size=tile_size,
+            tw=tw,
+            th=th,
+            n_isects=n_isects,
+            cdim=cdim,
+            has_bg=has_bg,
+            has_mask=has_mask,
+            use_hit_distance=use_hit_distance,
+            return_normals=return_normals,
+            pinhole_inline=pinhole_inline,
+        )
+    else:
+        g_ro = jnp.zeros_like(ro_a)
+        g_rd = jnp.zeros_like(rd_a)
     return (
         gm[: B * N * 3].reshape(B, N, 3),
         gq[: B * N * 4].reshape(B, N, 4),
@@ -3647,8 +4246,8 @@ def _eval3d_pallas_bwd(
         gcol[: n_imgs * N * cdim].reshape(n_imgs * N, cdim),
         gop[: n_imgs * N],
         gbg if has_bg else jnp.zeros_like(bg),
-        jnp.zeros_like(ro_a),
-        jnp.zeros_like(rd_a),
+        g_ro,
+        g_rd,
         None,
         None,
         None,
@@ -3683,6 +4282,7 @@ def rasterize_eval3d_pallas(
     pinhole_cam: Array | None = None,
     *,
     pair_count: Array | None = None,
+    compute_ray_grad: bool = False,
 ) -> tuple[Array, Array, Array | None, Array | None, Array | None]:
     """Pallas Mosaic GPU Eval3D ray-Gaussian rasterizer with exact custom_vjp."""
     batch_shape = means.shape[:-2]
@@ -3693,6 +4293,17 @@ def rasterize_eval3d_pallas(
     n_imgs = B * C
     D = int(colors.shape[-1])
     n_isects = int(flatten_ids.shape[0])
+    out_shape = (*batch_shape, C, image_height, image_width)
+    if n_imgs == 0 or image_width == 0 or image_height == 0 or TH == 0 or TW == 0:
+        return (
+            jnp.zeros((*out_shape, D), dtype=jnp.float32),
+            jnp.zeros((*out_shape, 1), dtype=jnp.float32),
+            jnp.zeros((*out_shape, 3), dtype=jnp.float32) if return_normals else None,
+            jnp.zeros((n_imgs * image_height * image_width,), dtype=jnp.int32)
+            if return_last_ids
+            else None,
+            jnp.zeros(out_shape, dtype=jnp.int32) if return_sample_counts else None,
+        )
 
     means_bn = means.astype(jnp.float32).reshape(B, N, 3)
     quats_bn = quats.astype(jnp.float32).reshape(B, N, 4)
@@ -3701,21 +4312,24 @@ def rasterize_eval3d_pallas(
     opas_in = opacities.astype(jnp.float32).reshape(n_imgs * N)
     pinhole_inline = pinhole_cam is not None
     if pinhole_inline:
-        ro_1d = jax.lax.stop_gradient(pinhole_cam.astype(jnp.float32).reshape(-1))
+        ro_raw = pinhole_cam.astype(jnp.float32).reshape(-1)
+        ro_1d = ro_raw if compute_ray_grad else jax.lax.stop_gradient(ro_raw)
         rd_1d = jnp.zeros((1,), dtype=jnp.float32)
         rv_1d = jnp.zeros((1,), dtype=jnp.int8)
     else:
         assert ray_o is not None and ray_d is not None and ray_valid is not None
-        ro_1d = jax.lax.stop_gradient(
+        ro_raw = (
             jnp.broadcast_to(ray_o, (n_imgs, image_height, image_width, 3))
             .astype(jnp.float32)
             .reshape(-1)
         )
-        rd_1d = jax.lax.stop_gradient(
+        rd_raw = (
             jnp.broadcast_to(ray_d, (n_imgs, image_height, image_width, 3))
             .astype(jnp.float32)
             .reshape(-1)
         )
+        ro_1d = ro_raw if compute_ray_grad else jax.lax.stop_gradient(ro_raw)
+        rd_1d = rd_raw if compute_ray_grad else jax.lax.stop_gradient(rd_raw)
         rv_1d = jax.lax.stop_gradient(
             jnp.broadcast_to(ray_valid, (n_imgs, image_height, image_width))
             .astype(jnp.int8)
@@ -3779,6 +4393,7 @@ def rasterize_eval3d_pallas(
         return_normals,
         pinhole_inline,
         has_pc,
+        bool(compute_ray_grad),
     )
     out_shape = (*batch_shape, C, image_height, image_width)
     return (

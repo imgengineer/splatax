@@ -265,7 +265,7 @@ def _proj_ut_pinhole_kernel(
                             eff_op = opacities[bn]
                             if cutlass.const_expr(calc_comp):
                                 eff_op = eff_op * comp_val
-                            if eff_op < cute.Float32(ALPHA_THRESHOLD):
+                            if not (eff_op >= cute.Float32(ALPHA_THRESHOLD)):
                                 valid = False
                             else:
                                 extend = cute.min(
@@ -498,8 +498,11 @@ def fully_fused_projection_ut_pinhole_cute(
     op_arg = (
         jnp.zeros((1,), dtype=jnp.float32)
         if not has_op
-        else jax.lax.stop_gradient(opacities.astype(jnp.float32).reshape(-1))
+        else jax.lax.stop_gradient(
+            jnp.broadcast_to(opacities, (*batch_shape, N)).astype(jnp.float32).reshape(-1)
+        )
     )
+    ks_bcast = jnp.broadcast_to(Ks, (*batch_shape, C, 3, 3))
     call = _get_proj_ut_pinhole_call(
         n_total,
         C,
@@ -526,7 +529,7 @@ def fully_fused_projection_ut_pinhole_cute(
         jax.lax.stop_gradient(scales.astype(jnp.float32).reshape(-1)),
         op_arg,
         jax.lax.stop_gradient(viewmats.astype(jnp.float32).reshape(-1)),
-        jax.lax.stop_gradient(Ks.astype(jnp.float32).reshape(-1)),
+        jax.lax.stop_gradient(ks_bcast.astype(jnp.float32).reshape(-1)),
     )
     return (
         radii.reshape(*out_prefix, 2),
@@ -1338,7 +1341,7 @@ def _proj_ut_general_kernel(
                             eff_op = opacities[bn]
                             if cutlass.const_expr(calc_comp):
                                 eff_op = eff_op * comp_val
-                            if eff_op < cute.Float32(ALPHA_THRESHOLD):
+                            if not (eff_op >= cute.Float32(ALPHA_THRESHOLD)):
                                 valid = False
                             else:
                                 extend = cute.min(

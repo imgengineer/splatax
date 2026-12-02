@@ -2700,6 +2700,15 @@ def rasterize_2dgs_pallas(
     D = int(colors.shape[-1])
     M = int(opacities.size)
     n_isects = int(flatten_ids.shape[0])
+    if n_imgs == 0 or image_width == 0 or image_height == 0 or TH == 0 or TW == 0:
+        out_hw = (*batch_img_shape, image_height, image_width)
+        return (
+            jnp.zeros((*out_hw, D), dtype=jnp.float32),
+            jnp.zeros((*out_hw, 1), dtype=jnp.float32),
+            jnp.zeros((*out_hw, 3), dtype=jnp.float32),
+            jnp.zeros((*out_hw, 1), dtype=jnp.float32),
+            jnp.zeros((*out_hw, 1), dtype=jnp.float32),
+        )
 
     m2d_flat = means2d.astype(jnp.float32).reshape(-1, 2)
     rt_flat = ray_transforms.astype(jnp.float32).reshape(-1, 3, 3)

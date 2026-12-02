@@ -825,7 +825,7 @@ def _backward_2dgs_kernel(
     s_col = smem.allocate_tensor(
         cutlass.Float32, cute.make_layout(block_sz * cdim if cache_col else 1)
     )
-    s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(8))
+    s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(max(n_warps, 1)))
 
     num_tiles_per_img = tiles_x * tiles_y
     img_id = tile_global // num_tiles_per_img
@@ -1850,7 +1850,7 @@ def launch_forward_2dgs(
             aos_stride,
         ).launch(grid=[n_images * tiles_x * tiles_y, 1, 1], block=[128, 1, 1], stream=stream)
     else:
-        block_sz: cutlass.Constexpr = max(32, min(256, tile_size * tile_size))
+        block_sz: cutlass.Constexpr = min(256, ((tile_size * tile_size + 31) // 32) * 32)
         _forward_2dgs_kernel(
             means2d,
             ray_transforms,
@@ -1983,7 +1983,7 @@ def launch_backward_2dgs(
                 aos_stride,
             ).launch(grid=[n_images * tiles_x * tiles_y, 1, 1], block=[128, 1, 1], stream=stream)
         else:
-            block_sz: cutlass.Constexpr = max(32, tile_size * tile_size)
+            block_sz: cutlass.Constexpr = ((tile_size * tile_size + 31) // 32) * 32
             _backward_2dgs_kernel(
                 means2d,
                 ray_transforms,
@@ -2401,6 +2401,15 @@ def rasterize_2dgs_cute(
     D = int(colors.shape[-1])
     M = int(opacities.size)
     n_isects = int(flatten_ids.shape[0])
+    if n_imgs == 0 or image_width == 0 or image_height == 0 or TH == 0 or TW == 0:
+        out_hw = (*batch_img_shape, image_height, image_width)
+        return (
+            jnp.zeros((*out_hw, D), dtype=jnp.float32),
+            jnp.zeros((*out_hw, 1), dtype=jnp.float32),
+            jnp.zeros((*out_hw, 3), dtype=jnp.float32),
+            jnp.zeros((*out_hw, 1), dtype=jnp.float32),
+            jnp.zeros((*out_hw, 1), dtype=jnp.float32),
+        )
 
     m2d_flat = means2d.astype(jnp.float32).reshape(-1, 2)
     rt_flat = ray_transforms.astype(jnp.float32).reshape(-1, 3, 3)

@@ -117,7 +117,7 @@ def _accutile_process(
                     if cutlass.const_expr(emit):
                         for v in range(first, end):
                             slot = offset + count + (v - first)
-                            if slot < max_pairs:
+                            if slot >= 0 and slot < max_pairs:
                                 tid = u * tile_width + v if is_y else v * tile_width + u
                                 out_tile_keys[slot] = prefix | cutlass.Uint32(tid)
                                 out_fids[slot] = flat_id
@@ -264,7 +264,7 @@ def _emit_tiles_kernel(
                 slot = offset
                 for ty in range(y0, y1):
                     for tx in range(x0, x1):
-                        if slot < max_pairs:
+                        if slot >= 0 and slot < max_pairs:
                             tile_id = ty * tile_width + tx
                             out_tile_keys[slot] = prefix | cutlass.Uint32(tile_id)
                             out_fids[slot] = i
@@ -315,7 +315,7 @@ def _isect_offset_encode_kernel(
                 cutlass.Int32(n_isects),
             )
         while lo < hi:
-            mid = (lo + hi) >> cutlass.Int32(1)
+            mid = lo + ((hi - lo) >> cutlass.Int32(1))
             if cutlass.const_expr(is_i64):
                 k_mid = cutlass.Uint32(cutlass.Uint64(isect_ids[mid]) >> cutlass.Uint64(32))
             else:
@@ -586,12 +586,11 @@ def isect_tiles_cute(
         if return_pair_count:
             return (*res_empty, jnp.zeros((1,), dtype=jnp.int32))
         return res_empty
+    if packed:
+        if n_images is None or image_ids is None:
+            raise ValueError("packed=True requires n_images and image_ids")
     n_gauss_per_img = 1 if packed else int(depths.shape[-1])
-    n_imgs_total = (
-        int(n_images)
-        if (packed and n_images is not None)
-        else (1 if packed else max(n_entries // max(n_gauss_per_img, 1), 1))
-    )
+    n_imgs_total = int(n_images) if packed else max(n_entries // max(n_gauss_per_img, 1), 1)
     use_accutile = conics is not None and opacities is not None
     tile_n_bits = bits_for_count(tile_width * tile_height)
     num_tile_keys = max(n_imgs_total << tile_n_bits, 1)
@@ -657,6 +656,17 @@ def isect_tiles_cute(
             is_padded = alloc_pairs > total_isects
     else:
         alloc_pairs = int(max_isects)
+        if alloc_pairs <= 0:
+            res_empty = (
+                counts.reshape(orig_shape),
+                jnp.zeros((0,), dtype=key_dtype),
+                jnp.zeros((0,), dtype=jnp.int32),
+            )
+            if return_pair_count:
+                return (*res_empty, jnp.zeros((1,), dtype=jnp.int32))
+            return res_empty
+
+    clamped_pair_count = jnp.minimum(pair_count, jnp.int32(alloc_pairs))
 
     emit_call = _get_emit_call(
         n_entries,
@@ -683,14 +693,19 @@ def isect_tiles_cute(
         tile_keys, flatten_ids = sort_pairs_by_tile(
             tile_keys,
             flatten_ids,
-            pair_count,
+            clamped_pair_count,
             num_tile_keys,
             fill_tail=need_fill_tail,
         )
     elif sort:
-        depth_keys = jax.lax.bitcast_convert_type(dep_1d[jnp.maximum(flatten_ids, 0)], jnp.uint32)
+        raw_u32 = jax.lax.bitcast_convert_type(dep_1d[jnp.maximum(flatten_ids, 0)], jnp.uint32)
+        depth_keys = raw_u32 ^ jnp.where(
+            (raw_u32 >> jnp.uint32(31)) != jnp.uint32(0),
+            jnp.uint32(0xFFFFFFFF),
+            jnp.uint32(0x80000000),
+        )
         if is_padded:
-            valid_pair = jnp.arange(alloc_pairs, dtype=jnp.int32) < pair_count
+            valid_pair = jnp.arange(alloc_pairs, dtype=jnp.int32) < clamped_pair_count
             tile_keys = jnp.where(valid_pair, tile_keys, jnp.uint32(0xFFFFFFFF))
             depth_keys = jnp.where(valid_pair, depth_keys, jnp.uint32(0xFFFFFFFF))
             flatten_ids = jnp.where(valid_pair, flatten_ids, jnp.int32(-1))
@@ -698,7 +713,7 @@ def isect_tiles_cute(
             (tile_keys, depth_keys, flatten_ids), num_keys=2, is_stable=True
         )
     elif is_padded and slice_exact is None:
-        valid_pair = jnp.arange(alloc_pairs, dtype=jnp.int32) < pair_count
+        valid_pair = jnp.arange(alloc_pairs, dtype=jnp.int32) < clamped_pair_count
         tile_keys = jnp.where(valid_pair, tile_keys, jnp.uint32(0xFFFFFFFF))
         flatten_ids = jnp.where(valid_pair, flatten_ids, jnp.int32(-1))
 
@@ -714,7 +729,7 @@ def isect_tiles_cute(
     else:
         isect_ids = tile_keys
     if return_pair_count:
-        return counts.reshape(orig_shape), isect_ids, flatten_ids, pair_count.reshape(1)
+        return counts.reshape(orig_shape), isect_ids, flatten_ids, clamped_pair_count.reshape(1)
     return counts.reshape(orig_shape), isect_ids, flatten_ids
 
 

@@ -569,6 +569,8 @@ def _backward_3dgs_pallas_fused(
                             with ir.InsertionPoint(if_issue.then_block):
                                 _issue_rev_aos_chunk(nxt_buf, next_step)
                                 scf.yield_([])
+                            # Ensure all 128 lanes finish clearing s_whit_ir before lane 0 writes in k_loop
+                            gpu_d.barrier()
                             cur_off_idx = arith.index_cast(idx_ty, arith.muli(cur_buf, c32_i32))
                         else:
                             assert s_attr_ir is not None
@@ -2688,6 +2690,11 @@ def rasterize_3dgs_pallas(
     D = int(colors.shape[-1])
     M = int(opacities.size)
     n_isects = int(flatten_ids.shape[0])
+    if n_imgs == 0 or image_width == 0 or image_height == 0 or TH == 0 or TW == 0:
+        return (
+            jnp.zeros((*batch_img_shape, image_height, image_width, D), dtype=jnp.float32),
+            jnp.zeros((*batch_img_shape, image_height, image_width, 1), dtype=jnp.float32),
+        )
 
     m2d_flat = means2d.astype(jnp.float32).reshape(-1, 2)
     con_flat = conics.astype(jnp.float32).reshape(-1, 3)

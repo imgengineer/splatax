@@ -259,7 +259,12 @@ def _sh_dense_fwd_pallas(
                     mgpu_load(m_ref, bn * jnp.int32(3) + jnp.int32(2), mask=vis, other=0.0)
                     - oc_ref[bc * jnp.int32(3) + jnp.int32(2)]
                 )
-                inv_n = lax.rsqrt(jnp.maximum(dx * dx + dy * dy + dz * dz, jnp.float32(1e-12)))
+                r2 = dx * dx + dy * dy + dz * dz
+                inv_n = jnp.where(
+                    r2 > jnp.float32(1e-24),
+                    lax.rsqrt(jnp.maximum(r2, jnp.float32(1e-24))),
+                    jnp.float32(0.0),
+                )
                 x, y, z = dx * inv_n, dy * inv_n, dz * inv_n
             else:
                 x = mgpu_zeros(block, jnp.float32)
@@ -468,7 +473,11 @@ def _sh_dense_bwd_pallas(
                     - oc_ref[bc * jnp.int32(3) + jnp.int32(2)]
                 )
                 r2 = dx * dx + dy * dy + dz * dz
-                inv_n = lax.rsqrt(jnp.maximum(r2, jnp.float32(1e-12)))
+                inv_n = jnp.where(
+                    r2 > jnp.float32(1e-24),
+                    lax.rsqrt(jnp.maximum(r2, jnp.float32(1e-24))),
+                    jnp.float32(0.0),
+                )
                 x, y, z = dx * inv_n, dy * inv_n, dz * inv_n
             else:
                 inv_n = mgpu_zeros(block, jnp.float32)
@@ -813,13 +822,15 @@ def spherical_harmonics_pallas(
         out_batch_shape = (*batch_shape, n_cams, n_gauss)
         if is_split:
             sh0, shN = coeffs[0], coeffs[1]
+            c_lead_ok = int(sh0.shape[-2]) == 1
             k_stride = int(sh0.shape[-2]) + int(shN.shape[-2])
             cdim = int(sh0.shape[-1])
-            c_ndim = sh0.ndim
+            c_lead = sh0.shape[:-2]
         else:
+            c_lead_ok = True
             k_stride = int(coeffs.shape[-2])
             cdim = int(coeffs.shape[-1])
-            c_ndim = coeffs.ndim
+            c_lead = coeffs.shape[:-2]
         if k_stride < num_bases:
             raise ValueError(
                 f"coeffs needs at least {num_bases} bases for degree {degrees_to_use}, "
@@ -828,81 +839,95 @@ def spherical_harmonics_pallas(
         if B * n_cams * n_gauss == 0:
             return jnp.zeros((*out_batch_shape, cdim), dtype=jnp.float32)
 
-        if c_ndim == len(out_batch_shape) + 2:
-            coeff_mode = 0
-        elif c_ndim == len(batch_shape) + 3:
-            coeff_mode = 1
-        else:
-            coeff_mode = 2
-        direct_coeff_store = (
-            coeff_mode == 0
-            or (coeff_mode == 1 and n_cams == 1)
-            or (coeff_mode == 2 and B * n_cams == 1)
-        )
-
-        vm_o = viewmats if compute_cam_grad else jax.lax.stop_gradient(viewmats)
-        R = vm_o[..., :3, :3].astype(jnp.float32)
-        t = vm_o[..., :3, 3].astype(jnp.float32)
-        ocam = -jnp.einsum("...ji,...j->...i", R, t)
-
-        m_flat = means.astype(jnp.float32).reshape(-1)
-        oc_flat = ocam.astype(jnp.float32).reshape(-1)
-        has_mask = masks is not None
-        mask_arg = (
-            jnp.zeros((1,), dtype=jnp.int8)
-            if not has_mask
-            else jnp.broadcast_to(masks, out_batch_shape).astype(jnp.int8).reshape(-1)
-        )
-        if is_split:
-            c0_flat = coeffs[0].astype(jnp.float32).reshape(-1)
-            cN_flat = (
-                coeffs[1].astype(jnp.float32).reshape(-1)
-                if coeffs[1].size > 0
-                else jnp.zeros((1,), dtype=jnp.float32)
+        coeff_mode: int | None = None
+        if c_lead_ok:
+            if c_lead == out_batch_shape:
+                coeff_mode = 0
+            elif c_lead == (*batch_shape, n_gauss) or (
+                len(c_lead) == len(out_batch_shape)
+                and c_lead[:-2] == batch_shape
+                and c_lead[-2] == 1
+                and c_lead[-1] == n_gauss
+            ):
+                coeff_mode = 1
+            elif c_lead == (n_gauss,) or (
+                len(c_lead) >= 1 and all(d == 1 for d in c_lead[:-1]) and c_lead[-1] == n_gauss
+            ):
+                coeff_mode = 2
+        if coeff_mode is not None:
+            direct_coeff_store = (
+                coeff_mode == 0
+                or (coeff_mode == 1 and n_cams == 1)
+                or (coeff_mode == 2 and B * n_cams == 1)
             )
-            c0_elems = max(int(c0_flat.size), 1)
-            cN_elems = max(int(cN_flat.size), 1)
-        else:
-            c0_flat = coeffs.astype(jnp.float32).reshape(-1)
-            cN_flat = jnp.zeros((1,), dtype=jnp.float32)
-            c0_elems = max(int(c0_flat.size), 1)
-            cN_elems = 1
 
-        out_flat = _sh_dense_pallas_op(
-            m_flat,
-            oc_flat,
-            c0_flat,
-            cN_flat,
-            mask_arg,
-            B,
-            n_cams,
-            n_gauss,
-            max(int(m_flat.size), 1),
-            max(int(oc_flat.size), 1),
-            c0_elems,
-            cN_elems,
-            k_stride,
-            degrees_to_use,
-            cdim,
-            coeff_mode,
-            has_mask,
-            direct_coeff_store,
-            n_cams == 1,
-            is_split,
-            clamp_rgb,
-            bool(skip_shN_grad and is_split),
-            bool(compute_cam_grad),
-        )
-        return out_flat.reshape(*out_batch_shape, cdim)
+            vm_o = viewmats if compute_cam_grad else jax.lax.stop_gradient(viewmats)
+            R = vm_o[..., :3, :3].astype(jnp.float32)
+            t = vm_o[..., :3, 3].astype(jnp.float32)
+            ocam = -jnp.einsum("...ji,...j->...i", R, t)
 
-    # Packed / rolling-shutter fallback via exact JAX implementation
+            m_flat = means.astype(jnp.float32).reshape(-1)
+            oc_flat = ocam.astype(jnp.float32).reshape(-1)
+            has_mask = masks is not None
+            mask_arg = (
+                jnp.zeros((1,), dtype=jnp.int8)
+                if not has_mask
+                else jnp.broadcast_to(masks, out_batch_shape).astype(jnp.int8).reshape(-1)
+            )
+            if is_split:
+                c0_flat = coeffs[0].astype(jnp.float32).reshape(-1)
+                cN_flat = (
+                    coeffs[1].astype(jnp.float32).reshape(-1)
+                    if coeffs[1].size > 0
+                    else jnp.zeros((1,), dtype=jnp.float32)
+                )
+                c0_elems = max(int(c0_flat.size), 1)
+                cN_elems = max(int(cN_flat.size), 1)
+            else:
+                c0_flat = coeffs.astype(jnp.float32).reshape(-1)
+                cN_flat = jnp.zeros((1,), dtype=jnp.float32)
+                c0_elems = max(int(c0_flat.size), 1)
+                cN_elems = 1
+
+            out_flat = _sh_dense_pallas_op(
+                m_flat,
+                oc_flat,
+                c0_flat,
+                cN_flat,
+                mask_arg,
+                B,
+                n_cams,
+                n_gauss,
+                max(int(m_flat.size), 1),
+                max(int(oc_flat.size), 1),
+                c0_elems,
+                cN_elems,
+                k_stride,
+                degrees_to_use,
+                cdim,
+                coeff_mode,
+                has_mask,
+                direct_coeff_store,
+                n_cams == 1,
+                is_split,
+                clamp_rgb,
+                bool(skip_shN_grad and is_split),
+                bool(compute_cam_grad),
+            )
+            return out_flat.reshape(*out_batch_shape, cdim)
+
+    # Packed / rolling-shutter / non-contiguous broadcast fallback via exact JAX implementation
     vm_fb = viewmats if compute_cam_grad else jax.lax.stop_gradient(viewmats)
     vm_rs_fb = (
         viewmats_rs
         if (viewmats_rs is None or compute_cam_grad)
         else jax.lax.stop_gradient(viewmats_rs)
     )
-    coeffs_flat = jnp.concatenate([coeffs[0], coeffs[1]], axis=-2) if is_split else coeffs
+    if is_split:
+        shN_fb = jax.lax.stop_gradient(coeffs[1]) if skip_shN_grad else coeffs[1]
+        coeffs_flat = jnp.concatenate([coeffs[0], shN_fb], axis=-2)
+    else:
+        coeffs_flat = coeffs
     out = _spherical_harmonics(
         degrees_to_use,
         means,

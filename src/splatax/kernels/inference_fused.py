@@ -121,7 +121,7 @@ def _infer_proj_sh_kernel(
         mz = means_planar[2 * n_gauss + i]
 
         tz = R20 * mx + R21 * my + R22 * mz + t2
-        valid = tz >= near_plane and tz <= far_plane
+        valid = tz > cute.Float32(0.0) and tz >= near_plane and tz <= far_plane
 
         rx_i = cutlass.Int32(0)
         ry_i = cutlass.Int32(0)
@@ -196,7 +196,8 @@ def _infer_proj_sh_kernel(
                 cx = K_mat[2]
                 cy = K_mat[5]
 
-                rz = cute.Float32(1.0) / tz
+                safe_tz = tz if cute.abs(tz) > cute.Float32(1e-8) else cute.Float32(1e-8)
+                rz = cute.Float32(1.0) / safe_tz
                 rz2 = rz * rz
                 wf = cute.Float32(width)
                 hf = cute.Float32(height)
@@ -651,21 +652,23 @@ def _infer_rast_rgbt_f16_kernel(
         batch_len = cute.min(cutlass.Int32(fwd_batch), end - batch_start)
         if tid == 0:
             s_active[parity] = cutlass.Int32(0)
-        if tid < batch_len:
-            g = flatten_ids[batch_start + tid]
+        load_idx = tid
+        while load_idx < batch_len:
+            g = flatten_ids[batch_start + load_idx]
             if g >= 0:
-                s_ok[tid] = cutlass.Int32(1)
-                s_mx[tid] = means2d[g * 2]
-                s_my[tid] = means2d[g * 2 + 1]
-                s_c0[tid] = conics[g * 3]
-                s_c1[tid] = conics[g * 3 + 1]
-                s_c2[tid] = conics[g * 3 + 2]
-                s_op[tid] = opacities[g]
-                s_r[tid] = colors[g * 3]
-                s_g[tid] = colors[g * 3 + 1]
-                s_b[tid] = colors[g * 3 + 2]
+                s_ok[load_idx] = cutlass.Int32(1)
+                s_mx[load_idx] = means2d[g * 2]
+                s_my[load_idx] = means2d[g * 2 + 1]
+                s_c0[load_idx] = conics[g * 3]
+                s_c1[load_idx] = conics[g * 3 + 1]
+                s_c2[load_idx] = conics[g * 3 + 2]
+                s_op[load_idx] = opacities[g]
+                s_r[load_idx] = colors[g * 3]
+                s_g[load_idx] = colors[g * 3 + 1]
+                s_b[load_idx] = colors[g * 3 + 2]
             else:
-                s_ok[tid] = cutlass.Int32(0)
+                s_ok[load_idx] = cutlass.Int32(0)
+            load_idx += block_sz
         cute.arch.sync_threads()
 
         if not done:
@@ -739,7 +742,7 @@ def launch_infer_rast_rgbt_f16(
     has_bg: cutlass.Constexpr,
     has_pair_count: cutlass.Constexpr,
 ):
-    block_sz: cutlass.Constexpr = tile_size * tile_size
+    block_sz: cutlass.Constexpr = min(256, ((tile_size * tile_size + 31) // 32) * 32)
     _infer_rast_rgbt_f16_kernel(
         means2d,
         conics,
@@ -935,11 +938,34 @@ def infer_rasterize_rgbt_f16_cute(
     """Direct-to-FP16 RGBT forward-only 3DGS rasterizer for GaussianInferenceRenderer."""
     th, tw = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
     n_isects = int(flatten_ids.shape[0])
+    if image_width == 0 or image_height == 0 or th == 0 or tw == 0:
+        return jnp.zeros((1, image_height, image_width, 4), dtype=jnp.float16)
+    n_gauss = int(opacities.size)
     has_bg = background is not None
     bg_arg = (
         jnp.zeros((1,), dtype=jnp.float32)
         if not has_bg
         else background.astype(jnp.float32).reshape(-1)
+    )
+    m2d_safe = (
+        jnp.zeros((2,), dtype=jnp.float32)
+        if n_gauss == 0
+        else means2d.astype(jnp.float32).reshape(-1)
+    )
+    con_safe = (
+        jnp.zeros((3,), dtype=jnp.float32)
+        if n_gauss == 0
+        else conics.astype(jnp.float32).reshape(-1)
+    )
+    col_safe = (
+        jnp.zeros((3,), dtype=jnp.float32)
+        if n_gauss == 0
+        else colors.astype(jnp.float32).reshape(-1)
+    )
+    opa_safe = (
+        jnp.zeros((1,), dtype=jnp.float32)
+        if n_gauss == 0
+        else opacities.astype(jnp.float32).reshape(-1)
     )
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
@@ -963,10 +989,10 @@ def infer_rasterize_rgbt_f16_cute(
         has_pc,
     )
     rgbt = call(
-        means2d.astype(jnp.float32).reshape(-1),
-        conics.astype(jnp.float32).reshape(-1),
-        colors.astype(jnp.float32).reshape(-1),
-        opacities.astype(jnp.float32).reshape(-1),
+        m2d_safe,
+        con_safe,
+        col_safe,
+        opa_safe,
         isect_offsets.astype(jnp.int32).reshape(-1),
         fids_safe,
         bg_arg,
@@ -1357,11 +1383,39 @@ def infer_rasterize_macro16_cute(
     """HiGS two-level 16x16 macro-tile -> 4x(8x8 sub-tile) inference rasterizer."""
     mh, mw = int(macro_offsets.shape[-2]), int(macro_offsets.shape[-1])
     n_isects = int(flatten_ids.shape[0])
+    if image_width == 0 or image_height == 0 or mh == 0 or mw == 0:
+        if output_rgbt_f16:
+            return jnp.zeros((1, image_height, image_width, 4), dtype=jnp.float16)
+        return (
+            jnp.zeros((1, image_height, image_width, 3), dtype=jnp.float32),
+            jnp.zeros((1, image_height, image_width, 1), dtype=jnp.float32),
+        )
+    n_gauss = int(opacities.size)
     has_bg = background is not None
     bg_arg = (
         jnp.zeros((1,), dtype=jnp.float32)
         if not has_bg
         else background.astype(jnp.float32).reshape(-1)
+    )
+    m2d_safe = (
+        jnp.zeros((2,), dtype=jnp.float32)
+        if n_gauss == 0
+        else means2d.astype(jnp.float32).reshape(-1)
+    )
+    con_safe = (
+        jnp.zeros((3,), dtype=jnp.float32)
+        if n_gauss == 0
+        else conics.astype(jnp.float32).reshape(-1)
+    )
+    col_safe = (
+        jnp.zeros((3,), dtype=jnp.float32)
+        if n_gauss == 0
+        else colors.astype(jnp.float32).reshape(-1)
+    )
+    opa_safe = (
+        jnp.zeros((1,), dtype=jnp.float32)
+        if n_gauss == 0
+        else opacities.astype(jnp.float32).reshape(-1)
     )
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
@@ -1385,10 +1439,10 @@ def infer_rasterize_macro16_cute(
         bool(output_rgbt_f16),
     )
     rgbt, rgb, alpha = call(
-        means2d.astype(jnp.float32).reshape(-1),
-        conics.astype(jnp.float32).reshape(-1),
-        colors.astype(jnp.float32).reshape(-1),
-        opacities.astype(jnp.float32).reshape(-1),
+        m2d_safe,
+        con_safe,
+        col_safe,
+        opa_safe,
         macro_offsets.astype(jnp.int32).reshape(-1),
         fids_safe,
         bg_arg,

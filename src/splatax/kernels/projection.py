@@ -1551,7 +1551,9 @@ def fully_fused_projection_cute(
 
     means_1d = means.astype(jnp.float32).reshape(-1)
     vm_1d = viewmats.astype(jnp.float32).reshape(-1)
-    ks_1d = jax.lax.stop_gradient(Ks.astype(jnp.float32).reshape(-1))
+    ks_1d = jax.lax.stop_gradient(
+        jnp.broadcast_to(Ks, (*batch_shape, C, 3, 3)).astype(jnp.float32).reshape(-1)
+    )
     opa_1d = jax.lax.stop_gradient(
         jnp.zeros((1,), dtype=jnp.float32)
         if not has_opa
@@ -1615,6 +1617,11 @@ def fully_fused_projection_cute(
         )[0]
         slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
         indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
+        if isinstance(slots, jax.core.Tracer):
+            raise ValueError(
+                "fully_fused_projection(..., packed=True) has data-dependent output length "
+                "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
+            )
         nnz = int(slots[-1])
         if nnz == 0:
             return (

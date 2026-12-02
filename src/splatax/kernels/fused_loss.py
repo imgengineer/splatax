@@ -400,6 +400,12 @@ def _fused_loss(
     if channels != 3 or target.shape != prediction.shape:
         raise ValueError("L1+SSIM expects matching HWC RGB images")
     prediction = jnp.asarray(prediction, dtype=jnp.float32)
+    if height == 0 or width == 0:
+        return (
+            jnp.zeros((), dtype=jnp.float32),
+            jnp.zeros_like(prediction),
+            jnp.zeros((1,), dtype=jnp.float32),
+        )
     is_u8 = target.dtype == jnp.uint8
     target_in = target if is_u8 else jnp.asarray(target, dtype=jnp.float32)
     # CuTe byte tensors expose signless i8; dispatch with the JAX dtype and

@@ -588,7 +588,7 @@ def _backward_3dgs_kernel(
     s_col = smem.allocate_tensor(
         cutlass.Float32, cute.make_layout(block_sz * cdim if cache_col else 1)
     )
-    s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(8))
+    s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(max(n_warps, 1)))
 
     num_tiles_per_img = tiles_x * tiles_y
     img_id = tile_global // num_tiles_per_img
@@ -1187,7 +1187,7 @@ def launch_forward_3dgs(
         _pack_aos_3dgs_kernel(
             means2d, conics, colors, opacities, out_packed, n_gauss, cdim, aos_stride
         ).launch(grid=[(n_gauss + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
-    block_sz: cutlass.Constexpr = max(32, min(256, tile_size * tile_size))
+    block_sz: cutlass.Constexpr = min(256, ((tile_size * tile_size + 31) // 32) * 32)
     _forward_3dgs_kernel(
         means2d,
         conics,
@@ -1313,7 +1313,7 @@ def launch_backward_3dgs(
                 stream=stream,
             )
         else:
-            block_sz: cutlass.Constexpr = max(32, tile_size * tile_size)
+            block_sz: cutlass.Constexpr = ((tile_size * tile_size + 31) // 32) * 32
             _backward_3dgs_kernel(
                 means2d,
                 conics,
@@ -1439,7 +1439,7 @@ def _get_rast3d_bwd_call(
             jax.ShapeDtypeStruct((m_alloc * 2 if has_carrier else 1,), jnp.float32),
         ),
         use_static_tensors=True,
-        n_gauss=m_alloc if m_count > 0 else 0,
+        n_gauss=m_alloc,
         n_images=n_imgs,
         width=width,
         height=height,
@@ -1685,6 +1685,11 @@ def rasterize_3dgs_cute(
     D = int(colors.shape[-1])
     M = int(opacities.size)
     n_isects = int(flatten_ids.shape[0])
+    if n_imgs == 0 or image_width == 0 or image_height == 0 or TH == 0 or TW == 0:
+        return (
+            jnp.zeros((*batch_img_shape, image_height, image_width, D), dtype=jnp.float32),
+            jnp.zeros((*batch_img_shape, image_height, image_width, 1), dtype=jnp.float32),
+        )
 
     m2d_flat = means2d.astype(jnp.float32).reshape(-1, 2)
     con_flat = conics.astype(jnp.float32).reshape(-1, 3)

@@ -1683,7 +1683,9 @@ def fully_fused_projection_ut_pinhole_pallas(
     op_arg = (
         jnp.zeros((1,), dtype=jnp.float32)
         if not has_opa
-        else jax.lax.stop_gradient(opacities.astype(jnp.float32).reshape(-1))
+        else jax.lax.stop_gradient(
+            jnp.broadcast_to(opacities, (*batch_shape, N)).astype(jnp.float32).reshape(-1)
+        )
     )
     block = 128
 

@@ -1111,7 +1111,9 @@ def fully_fused_projection_2dgs_cute(
     q_f = quats.astype(jnp.float32).reshape(-1)
     s_f = scales.astype(jnp.float32).reshape(-1)
     vm_f = viewmats.astype(jnp.float32).reshape(-1)
-    k_f = jax.lax.stop_gradient(Ks.astype(jnp.float32).reshape(-1))
+    k_f = jax.lax.stop_gradient(
+        jnp.broadcast_to(Ks, (*batch_shape, C, 3, 3)).astype(jnp.float32).reshape(-1)
+    )
 
     if packed:
         n_total = B * C * N
@@ -1140,6 +1142,11 @@ def fully_fused_projection_2dgs_cute(
         )[0]
         slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
         indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
+        if isinstance(slots, jax.core.Tracer):
+            raise ValueError(
+                "fully_fused_projection_2dgs(..., packed=True) has data-dependent output length "
+                "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
+            )
         nnz = int(slots[-1])
         if nnz == 0:
             return (

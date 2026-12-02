@@ -1189,6 +1189,17 @@ def isect_tiles_pallas(
             is_padded = alloc_pairs > total_isects
     else:
         alloc_pairs = int(max_isects)
+        if alloc_pairs <= 0:
+            res_empty = (
+                counts.reshape(orig_shape),
+                jnp.zeros((0,), dtype=key_dtype),
+                jnp.zeros((0,), dtype=jnp.int32),
+            )
+            if return_pair_count:
+                return (*res_empty, jnp.zeros((1,), dtype=jnp.int32))
+            return res_empty
+
+    clamped_pair_count = jnp.minimum(pair_count, jnp.int32(alloc_pairs))
 
     tile_keys, flatten_ids = _emit_tiles_pallas(
         m2d_1d,
@@ -1211,21 +1222,19 @@ def isect_tiles_pallas(
         use_accutile=use_accutile,
     )
 
-    use_dynamic_radix = (
-        use_depth_first and is_padded and alloc_pairs >= 16384 and num_tile_keys <= (1 << 24)
-    )
+    use_dynamic_radix = use_depth_first and alloc_pairs >= 16384 and num_tile_keys <= (1 << 24)
     if use_dynamic_radix:
         tile_keys, flatten_ids = _radix_sort_pairs_pallas(
-            tile_keys, flatten_ids, pair_count, alloc_pairs, num_tile_keys
+            tile_keys, flatten_ids, clamped_pair_count, alloc_pairs, num_tile_keys
         )
-        if not skip_tail:
+        if is_padded and not skip_tail:
             tile_keys, flatten_ids = _fill_tail_pallas(
-                tile_keys, flatten_ids, pair_count, alloc_pairs
+                tile_keys, flatten_ids, clamped_pair_count, alloc_pairs
             )
     else:
         if is_padded and (sort or not skip_tail):
             tile_keys, flatten_ids = _fill_tail_pallas(
-                tile_keys, flatten_ids, pair_count, alloc_pairs
+                tile_keys, flatten_ids, clamped_pair_count, alloc_pairs
             )
 
         if use_depth_first:
@@ -1233,8 +1242,11 @@ def isect_tiles_pallas(
                 (tile_keys, flatten_ids), num_keys=1, is_stable=True
             )
         elif sort:
-            depth_keys = jax.lax.bitcast_convert_type(
-                dep_1d[jnp.maximum(flatten_ids, 0)], jnp.uint32
+            raw_u32 = jax.lax.bitcast_convert_type(dep_1d[jnp.maximum(flatten_ids, 0)], jnp.uint32)
+            depth_keys = raw_u32 ^ jnp.where(
+                (raw_u32 >> jnp.uint32(31)) != jnp.uint32(0),
+                jnp.uint32(0xFFFFFFFF),
+                jnp.uint32(0x80000000),
             )
             if is_padded:
                 depth_keys = jnp.where(flatten_ids >= 0, depth_keys, jnp.uint32(0xFFFFFFFF))
@@ -1255,7 +1267,7 @@ def isect_tiles_pallas(
         isect_ids = tile_keys
 
     if return_pair_count:
-        return counts.reshape(orig_shape), isect_ids, flatten_ids, pair_count.reshape(1)
+        return counts.reshape(orig_shape), isect_ids, flatten_ids, clamped_pair_count.reshape(1)
     return counts.reshape(orig_shape), isect_ids, flatten_ids
 
 

@@ -343,7 +343,11 @@ def selective_adam_cute(
         valid_arg,
         lr_arr,
     )
-    return p_out.reshape(param.shape), m_out.reshape(exp_avg.shape), v_out.reshape(exp_avg_sq.shape)
+    return (
+        p_out.reshape(param.shape).astype(param.dtype),
+        m_out.reshape(exp_avg.shape).astype(exp_avg.dtype),
+        v_out.reshape(exp_avg_sq.shape).astype(exp_avg_sq.dtype),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -784,9 +788,9 @@ def selective_adam_fused6_cute(
             m_outs.append(m)
             v_outs.append(v)
         else:
-            p_outs.append(outs[out_idx])
-            m_outs.append(outs[out_idx + 1])
-            v_outs.append(outs[out_idx + 2])
+            p_outs.append(outs[out_idx].astype(p.dtype))
+            m_outs.append(outs[out_idx + 1].astype(m.dtype))
+            v_outs.append(outs[out_idx + 2].astype(v.dtype))
             out_idx += 3
     return tuple(p_outs), tuple(m_outs), tuple(v_outs)
 
@@ -1449,9 +1453,9 @@ def selective_adam_trainer_tail_cute(
             m_outs.append(exp_avgs[5])
             v_outs.append(exp_avg_sqs[5])
         else:
-            p_outs.append(outs[out_idx])
-            m_outs.append(outs[out_idx + 1])
-            v_outs.append(outs[out_idx + 2])
+            p_outs.append(outs[out_idx].astype(params[k].dtype))
+            m_outs.append(outs[out_idx + 1].astype(exp_avgs[k].dtype))
+            v_outs.append(outs[out_idx + 2].astype(exp_avg_sqs[k].dtype))
             out_idx += 3
     if fuse_stats:
         new_grad2d = outs[out_idx]

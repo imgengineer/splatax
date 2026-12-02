@@ -62,11 +62,14 @@ def lidar_sample_tileid(
     tiling: LidarTiling = lidar.tiling
     az = angles_rad[..., 0]
     el = angles_rad[..., 1]
-    if lidar.spinning_direction == SpinningDirection.COUNTER_CLOCKWISE:
+    if lidar.fov_horiz_rad.direction == SpinningDirection.COUNTER_CLOCKWISE:
         rel_az = jnp.mod(az - lidar.fov_horiz_rad.start, 2.0 * math.pi)
     else:
         rel_az = jnp.mod(lidar.fov_horiz_rad.start - az, 2.0 * math.pi)
-    rel_el = jnp.mod(lidar.fov_vert_rad.start - el, 2.0 * math.pi)
+    if lidar.fov_vert_rad.direction == SpinningDirection.COUNTER_CLOCKWISE:
+        rel_el = jnp.mod(el - lidar.fov_vert_rad.start, 2.0 * math.pi)
+    else:
+        rel_el = jnp.mod(lidar.fov_vert_rad.start - el, 2.0 * math.pi)
     valid = (rel_az <= lidar.fov_horiz_rad.span) & (rel_el <= lidar.fov_vert_rad.span)
 
     res_el = tiling.cdf_resolution_elevation
@@ -143,7 +146,12 @@ def _isect_tiles_lidar(
     fov_el_span_s = max(float(lidar.fov_vert_rad.span) * scale, 1e-6)
     num_tiles = n_az * n_el
     tile_n_bits = bits_for_count(num_tiles)
-    depth_u32 = jax.lax.bitcast_convert_type(dep, jnp.uint32)
+    raw_dep_u32 = jax.lax.bitcast_convert_type(dep, jnp.uint32)
+    depth_u32 = raw_dep_u32 ^ jnp.where(
+        (raw_dep_u32 >> jnp.uint32(31)) != jnp.uint32(0),
+        jnp.uint32(0xFFFFFFFF),
+        jnp.uint32(0x80000000),
+    )
 
     valid = (rad[:, 0] > 0) & (rad[:, 1] > 0)
     az_s = m2d[:, 0]
@@ -151,11 +159,15 @@ def _isect_tiles_lidar(
     rx = rad[:, 0].astype(jnp.float32)
     ry = rad[:, 1].astype(jnp.float32)
 
-    if lidar.spinning_direction == SpinningDirection.COUNTER_CLOCKWISE:
+    if lidar.fov_horiz_rad.direction == SpinningDirection.COUNTER_CLOCKWISE:
         rel_az = jnp.mod(az_s - float(lidar.fov_horiz_rad.start) * scale, two_pi_s)
     else:
         rel_az = jnp.mod(float(lidar.fov_horiz_rad.start) * scale - az_s, two_pi_s)
-    rel_el = jnp.mod(float(lidar.fov_vert_rad.start) * scale - el_s, two_pi_s)
+    if lidar.fov_vert_rad.direction == SpinningDirection.COUNTER_CLOCKWISE:
+        rel_el = jnp.mod(el_s - float(lidar.fov_vert_rad.start) * scale, two_pi_s)
+    else:
+        rel_el = jnp.mod(float(lidar.fov_vert_rad.start) * scale - el_s, two_pi_s)
+    rel_el = jnp.where(rel_el > two_pi_s - ry, rel_el - two_pi_s, rel_el)
 
     el_beg = jnp.maximum(0.0, rel_el - ry)
     el_end = jnp.minimum(fov_el_span_s, rel_el + ry)
@@ -240,6 +252,12 @@ def _isect_tiles_lidar(
             alloc = total
     else:
         alloc = int(max_isects)
+        if alloc <= 0:
+            return (
+                tiles_per_gauss.reshape(orig_shape),
+                jnp.zeros((0,), dtype=key_dtype),
+                jnp.zeros((0,), dtype=jnp.int32),
+            )
 
     # Compact per-Gaussian hit tile indices via cumsum rank lookup
     slots = jnp.arange(alloc, dtype=jnp.int32)

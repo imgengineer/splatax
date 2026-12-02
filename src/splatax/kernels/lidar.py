@@ -100,6 +100,7 @@ def _lidar_isect_count_kernel(
     fov_el_start_s: float,
     fov_el_span_s: float,
     is_ccw: cutlass.Constexpr,
+    el_ccw: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -127,7 +128,12 @@ def _lidar_isect_count_kernel(
                 az_s - fov_az_start_s if cutlass.const_expr(is_ccw) else fov_az_start_s - az_s,
                 two_pi_s,
             )
-            rel_el = _pos_mod_f32(fov_el_start_s - el_s, two_pi_s)
+            rel_el = _pos_mod_f32(
+                el_s - fov_el_start_s if cutlass.const_expr(el_ccw) else fov_el_start_s - el_s,
+                two_pi_s,
+            )
+            if rel_el > two_pi_s - ry:
+                rel_el = rel_el - two_pi_s
 
             el_beg = cute.max(zero, rel_el - ry)
             el_end = cute.min(fov_el_span_s, rel_el + ry)
@@ -273,12 +279,12 @@ def _lidar_isect_emit_kernel(
             for el_i in range(el_b, el_e):
                 row_base = el_i * n_az
                 for az_i in range(a0_b, a0_e):
-                    if slot < alloc_pairs:
+                    if slot >= cutlass.Int32(0) and slot < alloc_pairs:
                         out_keys[slot] = img_prefix | cutlass.Uint32(row_base + az_i)
                         out_fids[slot] = cutlass.Int32(g)
                     slot += 1
                 for az_i in range(a1_b, a1_e):
-                    if slot < alloc_pairs:
+                    if slot >= cutlass.Int32(0) and slot < alloc_pairs:
                         out_keys[slot] = img_prefix | cutlass.Uint32(row_base + az_i)
                         out_fids[slot] = cutlass.Int32(g)
                     slot += 1
@@ -304,6 +310,7 @@ def _launch_lidar_count(
     fov_el_start_s: float,
     fov_el_span_s: float,
     is_ccw: cutlass.Constexpr,
+    el_ccw: cutlass.Constexpr,
 ):
     if m_entries > 0:
         _lidar_isect_count_kernel(
@@ -323,6 +330,7 @@ def _launch_lidar_count(
             fov_el_start_s,
             fov_el_span_s,
             is_ccw,
+            el_ccw,
         ).launch(grid=[(m_entries + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
@@ -376,6 +384,7 @@ def _get_lidar_count_call(
     fov_el_start_s: float,
     fov_el_span_s: float,
     is_ccw: bool,
+    el_ccw: bool,
 ):
     from cutlass.jax import cutlass_call
 
@@ -397,6 +406,7 @@ def _get_lidar_count_call(
         fov_el_start_s=fov_el_start_s,
         fov_el_span_s=fov_el_span_s,
         is_ccw=is_ccw,
+        el_ccw=el_ccw,
     )
 
 
@@ -488,7 +498,8 @@ def isect_tiles_lidar_cute(
     fov_az_span_s = max(float(lidar.fov_horiz_rad.span) * scale, 1e-6)
     fov_el_start_s = float(lidar.fov_vert_rad.start) * scale
     fov_el_span_s = max(float(lidar.fov_vert_rad.span) * scale, 1e-6)
-    is_ccw = lidar.spinning_direction == SpinningDirection.COUNTER_CLOCKWISE
+    is_ccw = lidar.fov_horiz_rad.direction == SpinningDirection.COUNTER_CLOCKWISE
+    el_ccw = lidar.fov_vert_rad.direction == SpinningDirection.COUNTER_CLOCKWISE
 
     count_call = _get_lidar_count_call(
         m_entries,
@@ -501,6 +512,7 @@ def isect_tiles_lidar_cute(
         fov_el_start_s,
         fov_el_span_s,
         is_ccw,
+        el_ccw,
     )
     counts, bounds = count_call(m2d_1d, rad_1d, cdf_el, cdf_mask)
 
@@ -510,8 +522,7 @@ def isect_tiles_lidar_cute(
     use_radix = bool(sort) and (not x64) and (num_tile_keys <= 16_777_216)
 
     if use_radix:
-        depth_u32 = jax.lax.bitcast_convert_type(dep_1d, jnp.uint32)
-        order = jnp.argsort(depth_u32, stable=True).astype(jnp.int32)
+        order = jnp.argsort(dep_1d, stable=True).astype(jnp.int32)
         counts_ord = counts[order]
     else:
         order = jnp.zeros((1,), dtype=jnp.int32)
@@ -542,6 +553,17 @@ def isect_tiles_lidar_cute(
             is_padded = alloc_pairs > total
     else:
         alloc_pairs = int(max_isects)
+        if alloc_pairs <= 0:
+            res_zero = (
+                counts.reshape(orig_shape),
+                jnp.zeros((0,), dtype=key_dtype),
+                jnp.zeros((0,), dtype=jnp.int32),
+            )
+            if return_pair_count:
+                return (*res_zero, jnp.zeros((1,), dtype=jnp.int32))
+            return res_zero
+
+    clamped_pair_count = jnp.minimum(pair_count, jnp.int32(alloc_pairs))
 
     emit_call = _get_lidar_emit_call(
         m_entries,
@@ -554,21 +576,29 @@ def isect_tiles_lidar_cute(
     )
     tile_keys, flatten_ids = emit_call(bounds, img_1d, order, counts_ord, end_offsets_ord)
 
+    def _sortable_depth_u32(d: Array) -> Array:
+        raw = jax.lax.bitcast_convert_type(d.astype(jnp.float32), jnp.uint32)
+        return raw ^ jnp.where(
+            (raw >> jnp.uint32(31)) != jnp.uint32(0),
+            jnp.uint32(0xFFFFFFFF),
+            jnp.uint32(0x80000000),
+        )
+
     if use_radix:
         need_fill_tail = is_padded and slice_exact is None and not (skip_tail and not x64)
         tile_keys, flatten_ids = sort_pairs_by_tile(
             tile_keys,
             flatten_ids,
-            pair_count,
+            clamped_pair_count,
             num_tile_keys,
             fill_tail=need_fill_tail,
         )
     elif sort:
         slots = jnp.arange(alloc_pairs, dtype=jnp.int32)
-        in_range = slots < pair_count
+        in_range = slots < clamped_pair_count
         tile_keys = jnp.where(in_range, tile_keys, jnp.uint32(0xFFFFFFFF))
         flatten_ids = jnp.where(in_range, flatten_ids, jnp.int32(-1))
-        depth_u32 = jax.lax.bitcast_convert_type(dep_1d, jnp.uint32)
+        depth_u32 = _sortable_depth_u32(dep_1d)
         safe_g = jnp.maximum(flatten_ids, 0)
         depth_keys = jnp.where(in_range, depth_u32[safe_g], jnp.uint32(0xFFFFFFFF))
         tile_keys, depth_keys, flatten_ids = jax.lax.sort(
@@ -580,11 +610,11 @@ def isect_tiles_lidar_cute(
             )
     else:
         slots = jnp.arange(alloc_pairs, dtype=jnp.int32)
-        in_range = slots < pair_count
+        in_range = slots < clamped_pair_count
         tile_keys = jnp.where(in_range, tile_keys, jnp.uint32(0xFFFFFFFF))
         flatten_ids = jnp.where(in_range, flatten_ids, jnp.int32(-1))
         if x64:
-            depth_u32 = jax.lax.bitcast_convert_type(dep_1d, jnp.uint32)
+            depth_u32 = _sortable_depth_u32(dep_1d)
             safe_g = jnp.maximum(flatten_ids, 0)
             depth_keys = jnp.where(in_range, depth_u32[safe_g], jnp.uint32(0xFFFFFFFF))
             tile_keys = (tile_keys.astype(jnp.int64) << jnp.int64(32)) | depth_keys.astype(
@@ -597,7 +627,7 @@ def isect_tiles_lidar_cute(
 
     res = (counts.reshape(orig_shape), tile_keys, flatten_ids)
     if return_pair_count:
-        return (*res, pair_count.reshape(1))
+        return (*res, clamped_pair_count.reshape(1))
     return res
 
 
@@ -693,12 +723,18 @@ def _eval3d_lidar_fwd_kernel(
         if cutlass.const_expr(has_mask):
             tile_enabled = masks[tile_global] != 0
 
-        start = cutlass.Int32(offsets[tile_global])
-        total_isects = pair_count[0] if cutlass.const_expr(has_pair_count) else n_isects
+        total_isects = (
+            cute.min(cute.max(pair_count[0], cutlass.Int32(0)), cutlass.Int32(n_isects))
+            if cutlass.const_expr(has_pair_count)
+            else cutlass.Int32(n_isects)
+        )
+        start = cute.min(
+            cute.max(cutlass.Int32(offsets[tile_global]), cutlass.Int32(0)), total_isects
+        )
         end = (
-            cutlass.Int32(offsets[tile_global + 1])
+            cute.min(cutlass.Int32(offsets[tile_global + 1]), total_isects)
             if (tile_global + 1 < n_images * n_tiles_per_img)
-            else cutlass.Int32(total_isects)
+            else total_isects
         )
         if not tile_enabled or end < start:
             end = start
@@ -1028,6 +1064,12 @@ def _eval3d_lidar_bwd_kernel(
                 px = tiles_to_elems[e_idx * 2]
                 py = tiles_to_elems[e_idx * 2 + 1]
                 pix_idx = (img_id * height + py) * width + px
+                T_final = final_t[pix_idx]
+                for c in cutlass.range_constexpr(cdim):
+                    v_c = v_rgb[pix_idx * cdim + c]
+                    vr[c] = v_c
+                    if cutlass.const_expr(has_bg):
+                        bg_dot += bg_reg[c] * v_c
                 if ray_valid[pix_idx] != 0 and tile_enabled:
                     active_pix = True
                     ro0 = ray_o[pix_idx * 3]
@@ -1036,14 +1078,8 @@ def _eval3d_lidar_bwd_kernel(
                     rd0 = ray_d[pix_idx * 3]
                     rd1 = ray_d[pix_idx * 3 + 1]
                     rd2 = ray_d[pix_idx * 3 + 2]
-                    T_final = final_t[pix_idx]
                     last_loc = last_local_buf[pix_idx]
                     v_a = v_alpha[pix_idx]
-                    for c in cutlass.range_constexpr(cdim):
-                        v_c = v_rgb[pix_idx * cdim + c]
-                        vr[c] = v_c
-                        if cutlass.const_expr(has_bg):
-                            bg_dot += bg_reg[c] * v_c
                     if cutlass.const_expr(return_normals):
                         vn0 = v_normals[pix_idx * 3]
                         vn1 = v_normals[pix_idx * 3 + 1]
@@ -1051,7 +1087,7 @@ def _eval3d_lidar_bwd_kernel(
 
             if cutlass.const_expr(has_bg):
                 for c in cutlass.range_constexpr(cdim):
-                    bg_contrib = T_final * vr[c] if active_pix else cute.Float32(0.0)
+                    bg_contrib = T_final * vr[c] if in_elem else cute.Float32(0.0)
                     bg_sum = _warp_sum(bg_contrib)
                     if lane == 0 and bg_sum != cute.Float32(0.0):
                         _red_add_gpu(out_gbg.iterator + (img_id * cdim + c), bg_sum)
@@ -2083,6 +2119,15 @@ def rasterize_eval3d_lidar_cute(
     n_tiles_per_img = TH * TW
     D = int(colors.shape[-1])
     n_isects = int(flatten_ids.shape[0])
+    out_shape = (*batch_shape, C, image_height, image_width)
+    if n_imgs == 0 or image_width == 0 or image_height == 0 or n_tiles_per_img == 0:
+        return (
+            jnp.zeros((*out_shape, D), dtype=jnp.float32),
+            jnp.zeros((*out_shape, 1), dtype=jnp.float32),
+            jnp.full(out_shape, -1, dtype=jnp.int32) if return_last_ids else None,
+            jnp.zeros(out_shape, dtype=jnp.int32) if return_sample_counts else None,
+            jnp.zeros((*out_shape, 3), dtype=jnp.float32) if return_normals else None,
+        )
 
     means_bn = means.astype(jnp.float32).reshape(B, N, 3)
     quats_bn = quats.astype(jnp.float32).reshape(B, N, 4)

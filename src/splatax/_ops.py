@@ -260,7 +260,12 @@ def spherical_harmonics(
             skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
         )
-    if _use_pallas(c_dtype) and sh_supported:
+    sh_pallas_dtype_ok = (
+        _use_pallas(means.dtype)
+        and _use_pallas(c_dtype)
+        and (not isinstance(coeffs_arg, tuple) or coeffs_arg[0].dtype == coeffs_arg[1].dtype)
+    )
+    if sh_pallas_dtype_ok and sh_supported:
         from .pallas.sh import spherical_harmonics_pallas
 
         return spherical_harmonics_pallas(
@@ -865,6 +870,8 @@ def isect_tiles_sparse(
     tile_width: int,
     tile_height: int,
     image_ids: Array | None = None,
+    *,
+    max_isects: int | None = None,
 ) -> tuple[Array, Array]:
     means2d = jnp.asarray(means2d)
     radii = jnp.asarray(radii)
@@ -883,6 +890,7 @@ def isect_tiles_sparse(
             tile_width,
             tile_height,
             image_ids=image_ids,
+            max_isects=max_isects,
         )
     return _isect_tiles_sparse(
         means2d,
@@ -895,6 +903,7 @@ def isect_tiles_sparse(
         tile_width,
         tile_height,
         image_ids=image_ids,
+        max_isects=max_isects,
     )
 
 
@@ -1110,9 +1119,15 @@ def rasterize_to_pixels_eval3d_extra(
     ):
         from .kernels.lidar import rasterize_eval3d_lidar_cute
 
+        cam_prefix = (*means.shape[:-2], int(isect_offsets.shape[-3]))
+        vm_b = jnp.broadcast_to(viewmats, (*cam_prefix, 4, 4))
+        k_b = jnp.broadcast_to(Ks, (*cam_prefix, 3, 3))
+        vm_rs_b = (
+            None if viewmats_rs is None else jnp.broadcast_to(viewmats_rs, (*cam_prefix, 4, 4))
+        )
         ray_o, ray_d, ray_valid = _eval3d_rays(
-            viewmats,
-            Ks,
+            vm_b,
+            k_b,
             image_width,
             image_height,
             camera_model,
@@ -1124,7 +1139,7 @@ def rasterize_to_pixels_eval3d_extra(
             lidar_coeffs,
             external_distortion_coeffs,
             rolling_shutter,
-            viewmats_rs,
+            vm_rs_b,
         )
         return rasterize_eval3d_lidar_cute(
             means,
@@ -1223,12 +1238,18 @@ def rasterize_to_pixels_eval3d_extra(
                 return_last_ids=return_last_ids,
                 pinhole_cam=pinhole_cam,
                 pair_count=_pair_count,
-                **({"compute_ray_grad": bool(_compute_cam_grad)} if use_cute_eval3d else {}),
+                compute_ray_grad=bool(_compute_cam_grad),
             )
 
+        cam_prefix = (*means.shape[:-2], int(isect_offsets.shape[-3]))
+        vm_b = jnp.broadcast_to(viewmats, (*cam_prefix, 4, 4))
+        k_b = jnp.broadcast_to(Ks, (*cam_prefix, 3, 3))
+        vm_rs_b = (
+            None if viewmats_rs is None else jnp.broadcast_to(viewmats_rs, (*cam_prefix, 4, 4))
+        )
         ray_o, ray_d, ray_valid = _eval3d_rays(
-            viewmats,
-            Ks,
+            vm_b,
+            k_b,
             image_width,
             image_height,
             camera_model,
@@ -1240,7 +1261,7 @@ def rasterize_to_pixels_eval3d_extra(
             lidar_coeffs,
             external_distortion_coeffs,
             rolling_shutter,
-            viewmats_rs,
+            vm_rs_b,
         )
         return _eval3d_gpu_fn(
             means,
@@ -1263,20 +1284,23 @@ def rasterize_to_pixels_eval3d_extra(
             return_sample_counts=return_sample_counts,
             return_last_ids=return_last_ids,
             pair_count=_pair_count,
-            **(
-                {"compute_ray_grad": bool(_compute_cam_grad or rays is not None)}
-                if use_cute_eval3d
-                else {}
-            ),
+            compute_ray_grad=bool(_compute_cam_grad or rays is not None),
         )
+    cam_prefix = (*means.shape[:-2], int(isect_offsets.shape[-3]))
+    vm_b = jnp.broadcast_to(viewmats, (*cam_prefix, 4, 4))
+    k_b = jnp.broadcast_to(Ks, (*cam_prefix, 3, 3))
+    vm_rs_b = None if viewmats_rs is None else jnp.broadcast_to(viewmats_rs, (*cam_prefix, 4, 4))
+    vm_fb = vm_b if _compute_cam_grad else jax.lax.stop_gradient(vm_b)
+    k_fb = k_b if _compute_cam_grad else jax.lax.stop_gradient(k_b)
+    vm_rs_fb = vm_rs_b if (vm_rs_b is None or _compute_cam_grad) else jax.lax.stop_gradient(vm_rs_b)
     return _rasterize_to_pixels_eval3d_extra(
         means,
         quats,
         scales,
         colors,
         opacities,
-        viewmats,
-        Ks,
+        vm_fb,
+        k_fb,
         image_width,
         image_height,
         tile_size,
@@ -1294,7 +1318,7 @@ def rasterize_to_pixels_eval3d_extra(
         lidar_coeffs=lidar_coeffs,
         external_distortion_coeffs=external_distortion_coeffs,
         rolling_shutter=rolling_shutter,
-        viewmats_rs=viewmats_rs,
+        viewmats_rs=vm_rs_fb,
         return_sample_counts=return_sample_counts,
         use_hit_distance=use_hit_distance,
         return_normals=return_normals,

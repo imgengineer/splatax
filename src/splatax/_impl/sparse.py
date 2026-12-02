@@ -14,6 +14,7 @@ from .._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
+from .._math import _normalize_backgrounds, _normalize_tile_masks
 
 
 def _rasterize_to_pixels_sparse(
@@ -39,12 +40,47 @@ def _rasterize_to_pixels_sparse(
     absgrad: bool = False,
 ) -> tuple[Array, Array]:
     """Differentiable sparse-pixel 3DGS rasterizer returning ([P, D], [P, 1])."""
-    del packed, absgrad
+    del absgrad
     P = int(pixel_map.shape[0])
     D = colors.shape[-1]
     dtype = colors.dtype
-    if P == 0:
-        return jnp.zeros((0, D), dtype=dtype), jnp.zeros((0, 1), dtype=dtype)
+    AT = int(active_tiles.shape[0])
+    if P == 0 or AT == 0:
+        return jnp.zeros((P, D), dtype=dtype), jnp.zeros((P, 1), dtype=dtype)
+
+    if not packed and means2d.ndim >= 3:
+        batch_img_shape = means2d.shape[:-2]
+        n_imgs = int(math.prod(batch_img_shape))
+        masks_norm = (
+            None
+            if masks is None
+            else _normalize_tile_masks(
+                masks, batch_img_shape, n_imgs, tile_height, tile_width, jnp.bool_
+            ).reshape(n_imgs, tile_height, tile_width)
+        )
+        bg_shared = False
+        bg_arg = (
+            jnp.zeros((1, D), dtype=dtype)
+            if backgrounds is None
+            else _normalize_backgrounds(backgrounds, batch_img_shape, n_imgs, D, dtype).reshape(
+                n_imgs, D
+            )
+        )
+    else:
+        masks_norm = (
+            None
+            if masks is None
+            else jnp.asarray(masks, dtype=jnp.bool_).reshape(-1, tile_height, tile_width)
+        )
+        if backgrounds is None:
+            bg_shared = False
+            bg_arg = jnp.zeros((1, D), dtype=dtype)
+        elif backgrounds.ndim == 1 or int(math.prod(backgrounds.shape[:-1])) == 1:
+            bg_shared = True
+            bg_arg = backgrounds.astype(dtype).reshape(1, D)
+        else:
+            bg_shared = False
+            bg_arg = backgrounds.astype(dtype).reshape(-1, D)
 
     # Reconstruct (row, col, img, start, end) per original pixel purely in JAX (JIT-compatible)
     orig_rows, orig_cols, orig_imgs, orig_starts, orig_ends = _decode_sparse_pixels_jax(
@@ -56,7 +92,7 @@ def _rasterize_to_pixels_sparse(
         tile_size,
         tile_width,
         tile_height,
-        masks=masks,
+        masks=masks_norm,
     )
 
     m2d_flat = means2d.reshape(-1, 2)
@@ -66,7 +102,7 @@ def _rasterize_to_pixels_sparse(
     M = m2d_flat.shape[0]
     n_isects = flatten_ids.shape[0]
     has_bg = backgrounds is not None
-    bg_arg = jnp.zeros((1, D), dtype=dtype) if not has_bg else backgrounds.reshape(-1, D)
+    bg_imgs = jnp.zeros_like(orig_imgs) if bg_shared else orig_imgs
 
     @jax.custom_vjp
     def _sparse_rast(m2d, con, col, opa, bg):
@@ -121,7 +157,7 @@ def _rasterize_to_pixels_sparse(
             return acc, 1.0 - fT, fT, last_id
 
         rgb, alpha, _, _ = jax.vmap(one_pixel)(
-            orig_rows, orig_cols, orig_imgs, orig_starts, orig_ends
+            orig_rows, orig_cols, bg_imgs, orig_starts, orig_ends
         )
         return rgb, alpha[:, None]
 
@@ -177,7 +213,7 @@ def _rasterize_to_pixels_sparse(
             return acc, 1.0 - fT, fT, last_id
 
         rgb, alpha, fT, last_id = jax.vmap(one_pixel)(
-            orig_rows, orig_cols, orig_imgs, orig_starts, orig_ends
+            orig_rows, orig_cols, bg_imgs, orig_starts, orig_ends
         )
         return (rgb, alpha[:, None]), (m2d, con, col, opa, bg, fT, last_id)
 
@@ -196,8 +232,8 @@ def _rasterize_to_pixels_sparse(
         px_f = orig_cols.astype(dtype) + 0.5
         py_f = orig_rows.astype(dtype) + 0.5
         if has_bg:
-            v_bg = jnp.zeros_like(bg).at[orig_imgs].add(fT[:, None] * v_rgb)
-            bg_dot = jnp.sum(bg[orig_imgs] * v_rgb, axis=-1)
+            v_bg = jnp.zeros_like(bg).at[bg_imgs].add(fT[:, None] * v_rgb)
+            bg_dot = jnp.sum(bg[bg_imgs] * v_rgb, axis=-1)
         else:
             v_bg = jnp.zeros_like(bg)
             bg_dot = jnp.zeros((P,), dtype=dtype)
@@ -312,7 +348,8 @@ def _decode_sparse_pixels_jax(
     sorted_starts = t_off[t_idx]
     sorted_ends = t_off[t_idx + 1]
     if masks is not None:
-        enabled = masks[sorted_imgs, ty, tx]
+        m_img = jnp.zeros_like(sorted_imgs) if masks.shape[0] == 1 else sorted_imgs
+        enabled = masks[m_img, ty, tx]
         sorted_ends = jnp.where(enabled, sorted_ends, sorted_starts)
 
     inv_pmap = jnp.zeros((P,), dtype=jnp.int32).at[pmap].set(s_idx)
