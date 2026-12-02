@@ -12,6 +12,7 @@ from . import (
     geometry,
     io_manager,
     losses,
+    metrics,
     optimizers,
     profile,
     regularizers,
@@ -108,6 +109,7 @@ from .losses import (
     total_variation_loss,
 )
 from .losses_fused import FusedGaussianLosses
+from .metrics import LPIPS, compute_image_metrics, lpips, psnr, ssim
 from .optimizers import SelectiveAdam, selective_adam
 from .relocation import compute_relocation
 from .rendering import (
@@ -133,6 +135,7 @@ __all__ = [
     "geometry",
     "io_manager",
     "losses",
+    "metrics",
     "optimizers",
     "profile",
     "regularizers",
@@ -146,6 +149,11 @@ __all__ = [
     # Core gsplat top-level exports
     "color_correct_affine",
     "color_correct_quadratic",
+    "LPIPS",
+    "compute_image_metrics",
+    "lpips",
+    "psnr",
+    "ssim",
     "PngCompression",
     "sort_splats",
     "DefaultStrategy",

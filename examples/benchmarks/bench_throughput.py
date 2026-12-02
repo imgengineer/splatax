@@ -1,0 +1,401 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Reproducible GPU/CPU throughput benchmark suite for splatax.
+
+Reproduces the README microbenchmarks, end-to-end ``Trainer`` step latencies,
+and zero-unpack compressed inference FPS (``none`` / ``32b`` / ``16b``,
+``tile_size=16`` and HiGS two-level ``tile_size=8``), outputting both Markdown
+tables and optional JSON reports.
+
+Usage:
+    # Quick sanity benchmark (~10s)
+    uv run python examples/benchmarks/bench_throughput.py --quick
+
+    # Full README-scale benchmark (300k/1M Gaussians @ 720p/1080p)
+    uv run python examples/benchmarks/bench_throughput.py --output-json results/bench_throughput.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from splatax import (
+    fully_fused_projection,
+    fused_l1_ssim_loss,
+    isect_offset_encode,
+    isect_tiles,
+    rasterize_to_pixels,
+    spherical_harmonics,
+)
+from splatax._ops import _cute_available, _pallas_available
+from splatax.experimental.render import GaussianInferenceRenderer
+from splatax.scene import GaussianInferenceScene
+from splatax.training import TrainConfig, Trainer, create_splats_from_points
+
+
+@contextlib.contextmanager
+def _use_backend(name: str):
+    prev = os.environ.get("SPLATAX_BACKEND")
+    os.environ["SPLATAX_BACKEND"] = name
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("SPLATAX_BACKEND", None)
+        else:
+            os.environ["SPLATAX_BACKEND"] = prev
+
+
+def _time_fn(fn, *, warmup: int = 3, iters: int = 10) -> dict[str, float]:
+    for _ in range(warmup):
+        out = fn()
+        jax.block_until_ready(out)
+    times_ms: list[float] = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        out = fn()
+        jax.block_until_ready(out)
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+    arr = np.asarray(times_ms, dtype=np.float64)
+    return {
+        "min_ms": float(np.min(arr)),
+        "median_ms": float(np.median(arr)),
+        "mean_ms": float(np.mean(arr)),
+    }
+
+
+def _make_random_scene(n: int, width: int, height: int, seed: int = 0):
+    rng = np.random.default_rng(seed)
+    means = jnp.asarray(rng.uniform(-1.5, 1.5, size=(n, 3)), dtype=jnp.float32)
+    means = means.at[:, 2].set(jnp.asarray(rng.uniform(2.0, 6.0, size=(n,)), dtype=jnp.float32))
+    quats = jnp.asarray(rng.standard_normal((n, 4)), dtype=jnp.float32)
+    quats = quats / jnp.maximum(jnp.linalg.norm(quats, axis=-1, keepdims=True), 1e-8)
+    scales = jnp.asarray(rng.uniform(0.01, 0.04, size=(n, 3)), dtype=jnp.float32)
+    opacities = jnp.asarray(rng.uniform(0.2, 0.95, size=(n,)), dtype=jnp.float32)
+    sh = jnp.asarray(rng.uniform(-0.2, 0.2, size=(n, 16, 3)), dtype=jnp.float32)
+    sh = sh.at[:, 0, :].set(jnp.asarray(rng.uniform(0.1, 0.9, size=(n, 3)), dtype=jnp.float32))
+    viewmat = jnp.eye(4, dtype=jnp.float32)[None]
+    focal = 0.8 * float(width)
+    K = jnp.array(
+        [[[focal, 0.0, width / 2.0], [0.0, focal, height / 2.0], [0.0, 0.0, 1.0]]],
+        dtype=jnp.float32,
+    )
+    target = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, height, width, 3)), dtype=jnp.float32)
+    return means, quats, scales, opacities, sh, viewmat, K, target
+
+
+def bench_kernels(
+    *,
+    backends: list[str],
+    quick: bool,
+    warmup: int,
+    iters: int,
+) -> list[dict[str, Any]]:
+    n = 16_384 if quick else 300_000
+    W, H = (256, 144) if quick else (1280, 720)
+    means, quats, scales, opacities, sh, viewmat, K, target = _make_random_scene(n, W, H, seed=7)
+    sh0, shN = sh[:, :1, :], sh[:, 1:, :]
+    pred_hwc = target[0]
+    tgt_hwc = jnp.clip(target[0] + 0.05, 0.0, 1.0)
+    rows: list[dict[str, Any]] = []
+
+    for backend in backends:
+        with _use_backend(backend):
+            # 1. SH3 forward + backward
+            @jax.jit
+            def _sh_fwd(m, vm, s0, sN):
+                return spherical_harmonics(3, m, vm, (s0, sN))
+
+            @jax.jit
+            def _sh_fwd_bwd(m, vm, s0, sN):
+                return jax.value_and_grad(
+                    lambda a, b, c: jnp.sum(spherical_harmonics(3, a, vm, (b, c))),
+                    argnums=(0, 1, 2),
+                )(m, s0, sN)
+
+            t_sh_f = _time_fn(lambda: _sh_fwd(means, viewmat, sh0, shN), warmup=warmup, iters=iters)
+            t_sh_fb = _time_fn(
+                lambda: _sh_fwd_bwd(means, viewmat, sh0, shN), warmup=warmup, iters=iters
+            )
+            rows.append(
+                {
+                    "suite": "kernels",
+                    "op": f"SH3 ({n})",
+                    "backend": backend,
+                    "fwd_ms": t_sh_f["median_ms"],
+                    "fwd_bwd_ms": t_sh_fb["median_ms"],
+                }
+            )
+
+            # 2. 3DGS Rasterizer forward + backward
+            radii, m2d, depths, conics, _ = fully_fused_projection(
+                means, None, quats, scales, viewmat, K, W, H, packed=False
+            )
+            _, isect_ids, flatten_ids = isect_tiles(
+                m2d, radii, depths, 16, (W + 15) // 16, (H + 15) // 16, packed=False
+            )
+            offsets = isect_offset_encode(isect_ids, 1, (W + 15) // 16, (H + 15) // 16)
+            cols = spherical_harmonics(3, means, viewmat, (sh0, shN))
+            opas_c = opacities[None]
+            jax.block_until_ready((offsets, flatten_ids, cols))
+
+            @jax.jit
+            def _rast_fwd(xy, con, c, o):
+                return rasterize_to_pixels(xy, con, c, o, W, H, 16, offsets, flatten_ids)
+
+            @jax.jit
+            def _rast_fb(xy, con, c, o):
+                return jax.value_and_grad(
+                    lambda a, b, col, op: jnp.sum(
+                        rasterize_to_pixels(a, b, col, op, W, H, 16, offsets, flatten_ids)[0]
+                    ),
+                    argnums=(0, 1, 2, 3),
+                )(xy, con, c, o)
+
+            t_rf = _time_fn(
+                lambda: _rast_fwd(m2d, conics, cols, opas_c), warmup=warmup, iters=iters
+            )
+            t_rfb = _time_fn(
+                lambda: _rast_fb(m2d, conics, cols, opas_c), warmup=warmup, iters=iters
+            )
+            rows.append(
+                {
+                    "suite": "kernels",
+                    "op": f"3DGS Rasterizer ({n} @ {W}x{H})",
+                    "backend": backend,
+                    "fwd_ms": t_rf["median_ms"],
+                    "fwd_bwd_ms": t_rfb["median_ms"],
+                }
+            )
+
+            # 3. Fused L1+SSIM
+            @jax.jit
+            def _loss_fb(p, t):
+                return jax.value_and_grad(lambda x: fused_l1_ssim_loss(x, t, 0.2))(p)
+
+            t_loss = _time_fn(lambda: _loss_fb(pred_hwc, tgt_hwc), warmup=warmup, iters=iters)
+            rows.append(
+                {
+                    "suite": "kernels",
+                    "op": f"Fused L1+SSIM ({W}x{H})",
+                    "backend": backend,
+                    "fwd_ms": float("nan"),
+                    "fwd_bwd_ms": t_loss["median_ms"],
+                }
+            )
+    return rows
+
+
+def bench_trainer(
+    *,
+    backends: list[str],
+    quick: bool,
+    warmup: int,
+    iters: int,
+) -> list[dict[str, Any]]:
+    W, H = (256, 144) if quick else (1280, 720)
+    configs = (
+        [("3dgs", 8_192, "default"), ("2dgs", 4_096, "default"), ("3dgut", 4_096, "mcmc")]
+        if quick
+        else [
+            ("3dgs", 300_000, "default"),
+            ("2dgs", 100_000, "default"),
+            ("3dgut", 100_000, "mcmc"),
+        ]
+    )
+    rows: list[dict[str, Any]] = []
+    for mode, n, strat in configs:
+        means, _, _, _, sh, viewmat, K, target = _make_random_scene(n, W, H, seed=11)
+        cols = jnp.clip(sh[:, 0, :], 0.0, 1.0)
+        for backend in backends:
+            with _use_backend(backend):
+                scene = create_splats_from_points(means, cols, sh_degree=3)
+                cfg = TrainConfig(
+                    mode=mode,  # type: ignore[arg-type]
+                    strategy=strat,  # type: ignore[arg-type]
+                    sh_degree=3,
+                    max_steps=5000,
+                    use_bucketing=True,
+                )
+                tr = Trainer(scene, cfg)
+                # Steady-state SH3 step (avoid refine cadence)
+                step_idx = 3001
+                for _ in range(warmup):
+                    tr.train_step(step_idx, viewmat, K, target, sync_loss=True)
+                times_ms = []
+                for _ in range(iters):
+                    t0 = time.perf_counter()
+                    tr.train_step(step_idx, viewmat, K, target, sync_loss=True)
+                    times_ms.append((time.perf_counter() - t0) * 1000.0)
+                arr = np.asarray(times_ms, dtype=np.float64)
+                med = float(np.median(arr))
+                rows.append(
+                    {
+                        "suite": "trainer",
+                        "mode": f"{mode} ({n} @ {W}x{H}, {strat})",
+                        "backend": backend,
+                        "min_ms": float(np.min(arr)),
+                        "median_ms": med,
+                        "steps_per_sec": 1000.0 / max(med, 1e-9),
+                    }
+                )
+    return rows
+
+
+def bench_inference(*, quick: bool, warmup: int, iters: int) -> list[dict[str, Any]]:
+    cases = (
+        [(16_384, 256, 144, 16), (16_384, 256, 144, 8)]
+        if quick
+        else [
+            (300_000, 1280, 720, 16),
+            (300_000, 1920, 1080, 16),
+            (300_000, 1280, 720, 8),
+        ]
+    )
+    rows: list[dict[str, Any]] = []
+    for n, W, H, ts in cases:
+        means, quats, scales, opacities, sh, viewmat, K, _ = _make_random_scene(n, W, H, seed=23)
+        for comp in ("none", "32b", "16b"):
+            inf_scene = GaussianInferenceScene.from_gaussian_tensors(
+                means=means,
+                quats=quats,
+                scales=scales,
+                opacities=opacities,
+                colors=sh,
+                sh_degree=3,
+                sh_compression=comp,  # type: ignore[arg-type]
+                id=f"bench_{comp}",
+            )
+            with GaussianInferenceRenderer(inf_scene, tile_size=ts) as renderer:
+                stats = _time_fn(
+                    lambda: renderer.render(viewmat=viewmat, K=K, width=W, height=H).frame,
+                    warmup=warmup,
+                    iters=iters,
+                )
+            med = stats["median_ms"]
+            rows.append(
+                {
+                    "suite": "inference",
+                    "case": f"{n} @ {W}x{H} (ts={ts})",
+                    "compression": comp,
+                    "min_ms": stats["min_ms"],
+                    "median_ms": med,
+                    "fps": 1000.0 / max(med, 1e-9),
+                }
+            )
+    return rows
+
+
+def _format_markdown(results: dict[str, list[dict[str, Any]]]) -> str:
+    lines: list[str] = []
+    if results.get("kernels"):
+        lines.append("### Core Kernels")
+        lines.append("| Op | Backend | Fwd (ms) | Fwd+Bwd (ms) |")
+        lines.append("| :--- | :--- | ---: | ---: |")
+        for r in results["kernels"]:
+            fwd = "—" if np.isnan(r["fwd_ms"]) else f"{r['fwd_ms']:.3f}"
+            lines.append(f"| {r['op']} | `{r['backend']}` | {fwd} | {r['fwd_bwd_ms']:.3f} |")
+        lines.append("")
+    if results.get("trainer"):
+        lines.append("### End-to-End Trainer")
+        lines.append("| Workload | Backend | Min (ms) | Median (ms) | Throughput (step/s) |")
+        lines.append("| :--- | :--- | ---: | ---: | ---: |")
+        for r in results["trainer"]:
+            lines.append(
+                f"| {r['mode']} | `{r['backend']}` | {r['min_ms']:.3f} | "
+                f"{r['median_ms']:.3f} | {r['steps_per_sec']:.1f} |"
+            )
+        lines.append("")
+    if results.get("inference"):
+        lines.append("### Compressed Inference Rendering")
+        lines.append("| Workload | Compression | Min (ms) | Median (ms) | FPS |")
+        lines.append("| :--- | :--- | ---: | ---: | ---: |")
+        for r in results["inference"]:
+            lines.append(
+                f"| {r['case']} | `{r['compression']}` | {r['min_ms']:.3f} | "
+                f"{r['median_ms']:.3f} | {r['fps']:.1f} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def run_benchmark(
+    *,
+    suites: list[str],
+    backends: list[str] | None = None,
+    quick: bool = False,
+    warmup: int = 2,
+    iters: int = 8,
+    output_json: Path | None = None,
+) -> dict[str, Any]:
+    if backends is None:
+        detected: list[str] = []
+        if _cute_available():
+            detected.append("cute")
+        if _pallas_available():
+            detected.append("pallas")
+        backends = detected or ["jax"]
+
+    report: dict[str, Any] = {
+        "device": str(jax.devices()[0]),
+        "backends": backends,
+        "quick": quick,
+        "results": {},
+    }
+    if "kernels" in suites:
+        report["results"]["kernels"] = bench_kernels(
+            backends=backends, quick=quick, warmup=warmup, iters=iters
+        )
+    if "trainer" in suites:
+        report["results"]["trainer"] = bench_trainer(
+            backends=backends, quick=quick, warmup=warmup, iters=iters
+        )
+    if "inference" in suites:
+        report["results"]["inference"] = bench_inference(quick=quick, warmup=warmup, iters=iters)
+
+    md = _format_markdown(report["results"])
+    print(f"Device: {report['device']}\n")
+    print(md)
+    if output_json is not None:
+        output_json.parent.mkdir(parents=True, exist_ok=True)
+        output_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Reproducible throughput benchmarks for splatax.")
+    parser.add_argument(
+        "--suites",
+        nargs="+",
+        choices=("kernels", "trainer", "inference"),
+        default=["kernels", "trainer", "inference"],
+    )
+    parser.add_argument("--backends", nargs="+", choices=("cute", "pallas", "jax"), default=None)
+    parser.add_argument("--quick", action="store_true", help="Run small/fast sanity benchmark.")
+    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--iters", type=int, default=8)
+    parser.add_argument("--output-json", type=Path, default=None)
+    args = parser.parse_args(argv)
+    run_benchmark(
+        suites=args.suites,
+        backends=args.backends,
+        quick=args.quick,
+        warmup=args.warmup,
+        iters=args.iters,
+        output_json=args.output_json,
+    )
+
+
+if __name__ == "__main__":
+    main()

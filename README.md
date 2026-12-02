@@ -42,7 +42,7 @@
   - **3DGUT / Eval3D**：支持针孔、正交、鱼眼、F-Theta、外部风挡畸变、卷帘快门、逐射线输入梯度与射线法线输出。
   - **动态 4DGS（G-SHARP）**：在 `splatax.contrib.dynamic` 提供 `HexPlaneField`、`DeformNetwork`、`DynamicStrategy` 与手术动态场景重建示例。
   - **旋转激光雷达（Spinning LiDAR）**：原生 `camera_model="lidar"` 滚动快门渲染、`RGB-Ed` / 命中距离模式与 `lidar_distance_loss`。
-- **零拷贝 `@jax.jit` 训练栈与工具链**：Flax NNX `Trainer`（`donate_argnums` 实现 `ENTRY_copy=0` 就地更新、有界 LRU JIT 缓存与 `grain` 异步预取/非阻塞日志）、容量分桶 `BucketedSplats`（`DefaultStrategy` 与 `MCMCStrategy` 均支持非细化步零回刷融合，MCMC 噪声注入内联于 `@jax.jit`）、`SelectiveAdam`、Bilateral Grid 外观补偿、`orbax-checkpoint` 检查点、SE(3) 融合几何算子、PLY/SPLAT/PNG 压缩导出、Viser 交互查看器与 `splatax.profile` 性能剖析工具。
+- **零拷贝 `@jax.jit` 训练栈、评估与工具链**：Flax NNX `Trainer`（`donate_argnums` 实现 `ENTRY_copy=0` 就地更新、有界 LRU JIT 缓存、`grain` 异步预取/非阻塞日志、`means_lr` 指数衰减、`pose_opt` 相机位姿优化、`BilateralGrid` / `PPISP` 外观补偿、稀疏深度监督、验证集 PSNR/SSIM/LPIPS 评估及真 `orbax-checkpoint` 断点保存/恢复）、容量分桶 `BucketedSplats`（`DefaultStrategy` 与 `MCMCStrategy` 非细化步零回刷融合）、全模型 COLMAP（`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`/`OPENCV_FISHEYE`/`FULL_OPENCV` 去畸变、场景归一化、train/val 划分与稀疏深度）与 EndoNeRF 加载器、`SelectiveAdam`、SE(3) 融合几何算子、PLY/SPLAT/PNG 压缩导出、Viser 交互查看器、`splatax.profile` 及可复现基准套件（[examples/benchmarks/](examples/benchmarks/)）。
 
 ## 安装
 
@@ -109,11 +109,16 @@ pip install -e ".[ncore]"
 | `Fused L1+SSIM`（`720p`, `f32 / u8`）· `med` | `0.107 / 0.111 ms` | `0.136 / 0.151 ms` | 80 寄存器、零 spill、流式 SMEM 计算 |
 | `Fused L1+SSIM`（`1080p`, `f32 / u8`）· `med` | `0.207 / 0.208 ms` | `0.277 / 0.292 ms` | 支持核函数内直接归一化 `uint8` 图像 |
 
-快速运行训练评估与内置性能剖析：
+快速运行训练评估、可复现基准测试与内置性能剖析：
 
 ```bash
-# COLMAP 数据集训练并导出 PLY
-uv run splatax-train /path/to/colmap --mode 3dgs --strategy default --output splats.ply
+# COLMAP 数据集训练（含场景归一化、验证集划分、指数衰减、Orbax 断点与 PLY 导出）
+uv run splatax-train /path/to/colmap --mode 3dgs --strategy mcmc --normalize --test-every 8 \
+  --means-lr-final 1.6e-6 --checkpoint-dir results/ckpts --output splats.ply
+
+# 可复现吞吐 / 推理微基准与 Mip-NeRF 360 数据集评估基准
+uv run python examples/benchmarks/bench_throughput.py --quick
+uv run python examples/benchmarks/bench_dataset.py --synthetic --steps 200
 
 # 查看内置性能剖析工具选项
 uv run splatax-profile --help
@@ -166,7 +171,8 @@ stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_r
 - **[2DGS 表面面元训练](examples/simple_trainer_2dgs.py)**：面向几何表面重建的 2DGS 训练管线。
 - **[NCore v4 与自动驾驶多相机 / LiDAR 训练](examples/av_trainer.py)**：支持 NCore v4 F-Theta 3DGUT 多相机、原生 LiDAR 滚动快门距离监督（`--lidar-render`）、天空与动态掩码、MCMC、PandaSet NPZ 以及检查点评估（`--ckpt`）；也可在 [examples/simple_trainer.py](examples/simple_trainer.py) 中通过 `--data_type ncore` 加载 NCore 场景。
 - **[2D 图像高斯拟合](examples/image_fitting.py)**：使用 3DGS 或 2DGS 拟合单张二维图像。
-- **[动态 4DGS 手术场景重建（G-SHARP）](examples/dynamic_surgical_trainer.py)**：粗-精两阶段时空形变场训练。
+- **[动态 4DGS 手术场景重建（G-SHARP）](examples/dynamic_surgical_trainer.py)**：支持真实 EndoNeRF（`--data_dir`）与合成回退的粗-精两阶段时空形变场训练。
+- **[可复现吞吐与数据集基准套件](examples/benchmarks/)**：包含 [bench_throughput.py](examples/benchmarks/bench_throughput.py)（核函数 / Trainer / 压缩推理微基准）与 [bench_dataset.py](examples/benchmarks/bench_dataset.py)（Mip-NeRF 360 / COLMAP 多场景 PSNR/SSIM/LPIPS 与 Orbax 断点基准）。
 - **[压缩推理渲染示例](examples/sample_inference.py)**：演示 `Stage`、`GaussianInferenceScene` 与 `GaussianInferenceRenderer` 的 `none` / `32b` / `16b` SH3 推理。
 - **[交互式 Viser 可视化查看器](examples/simple_viewer.py)**：统一支持 `3dgs`、`2dgs`、`3dgut` 与 `inference` 四种实时渲染模式。
 
@@ -234,14 +240,14 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 | **核心渲染与参考实现** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 2DGS、3DGS、3DGUT / Eval3D、旋转 LiDAR、多卡 `distributed=True`、稀疏瓦片与贡献高斯 ID 查询、`gsplat.cuda` 兼容垫片层 |
 | **CuTe DSL GPU 核函数** | `splatax.kernels` | 第一优先级 GPU 后端：密集/`packed` 2DGS/3DGS 与全相机 UT 融合投影、FP32/FP16/BF16 分阶 SH (0–4)、AccuTile + 向量化基数排序、3DGS/2DGS/Eval3D/LiDAR/稀疏与贡献 ID 核函数、融合 L1+SSIM、6 张量融合 `SelectiveAdam`、HiGS 两级零解包压缩推理 |
 | **Pallas Mosaic GPU 回退层** | `splatax.pallas` | 基于 `jax.experimental.pallas.mosaic_gpu` 的第二优先级 GPU 后端：投影、SH、AccuTile 相交与排序、分块预取流水化光栅化器、融合 L1+SSIM 与 `SelectiveAdam` |
-| **训练、优化与数据管线** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses`, `splatax.io_manager` | Flax NNX 零拷贝 `Trainer`（LRU JIT 缓存 + 异步 `grain` 预取）、容量分桶 `BucketedSplats`（Default/MCMC 融合）、`SelectiveAdam`、`orbax-checkpoint`、COLMAP 与 NVIDIA NCore v4 数据加载 |
+| **训练、优化与数据管线** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses`, `splatax.metrics`, `splatax.io_manager` | Flax NNX 零拷贝 `Trainer`（LRU JIT 缓存、异步 `grain`、`means_lr` 衰减、`pose_opt`、`BilateralGrid`/`PPISP`、PSNR/SSIM/LPIPS 评估、Orbax 断点）、容量分桶 `BucketedSplats`、全模型 COLMAP / EndoNeRF / NVIDIA NCore v4 加载 |
 | **场景、传感器与扩展生态** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`、`GaussianInferenceRenderer`、SE(3) 几何与相机/LiDAR 模型、PLY/SPLAT/PNG 导出与压缩、Viser 查看器、动态 4DGS（G-SHARP）与性能剖析 |
 
 ```bash
-# 全量 GPU + CuTe DSL + Pallas Mosaic GPU 测试套件（共 224 项）
+# 全量 GPU + CuTe DSL + Pallas Mosaic GPU 测试套件（共 246 项，含多步收敛回归测试）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# 便携纯 CPU 测试子集（共 95 项）
+# 便携纯 CPU 测试子集（共 113 项）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 代码静态检查与格式化检查

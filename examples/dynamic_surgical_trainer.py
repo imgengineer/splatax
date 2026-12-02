@@ -23,10 +23,12 @@ import argparse
 import math
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 from flax import nnx
 
@@ -40,6 +42,7 @@ from splatax.contrib.dynamic import (
     time_smoothness,
 )
 from splatax.init_utils import knn_scale_init, multi_frame_depth_unprojection
+from splatax.io_manager.endonerf import DatasetType, EndoNeRFDataset, EndoNeRFParser
 from splatax.losses import (
     binocular_disparity_l1,
     masked_l1,
@@ -52,6 +55,10 @@ from splatax.training import TwoStageScheduler
 
 @dataclass
 class Config:
+    data_dir: Path | None = None
+    dataset_type: DatasetType = "endonerf"
+    test_every: int = 8
+    max_frames: int = 0
     coarse_steps: int = 10
     fine_steps: int = 20
     num_frames: int = 6
@@ -118,21 +125,50 @@ def _make_synthetic_endoscopic_sequence(num_frames: int, height: int, width: int
         Ks.append(K)
 
     del key
+    viewmats = jnp.broadcast_to(viewmat[None], (num_frames, 4, 4))
+    times = jnp.arange(num_frames, dtype=jnp.float32) / float(max(num_frames, 1))
     return (
         jnp.stack(images, axis=0),  # (T, H, W, 3)
         jnp.stack(depths, axis=0),  # (T, H, W)
         jnp.stack(masks, axis=0),  # (T, H, W)
         jnp.stack(c2ws, axis=0),  # (T, 4, 4)
         jnp.stack(Ks, axis=0),  # (T, 3, 3)
-        viewmat,
+        viewmats,  # (T, 4, 4)
+        times,  # (T,)
     )
+
+
+def _load_endonerf_sequence(cfg: Config):
+    """Load real EndoNeRF capture via :class:`EndoNeRFParser` & :class:`EndoNeRFDataset`."""
+    assert cfg.data_dir is not None
+    parser = EndoNeRFParser(
+        data_dir=cfg.data_dir,
+        dataset_type=cfg.dataset_type,
+        test_every=cfg.test_every,
+    )
+    dataset = EndoNeRFDataset(parser, split="train")
+    n_load = len(dataset) if cfg.max_frames <= 0 else min(len(dataset), cfg.max_frames)
+    if n_load == 0:
+        raise ValueError(f"EndoNeRF train split at {cfg.data_dir} is empty.")
+    samples = [dataset[i] for i in range(n_load)]
+    images = jnp.asarray(np.stack([s["image"] for s in samples], axis=0), dtype=jnp.float32)
+    depths = jnp.asarray(np.stack([s["depth"] for s in samples], axis=0), dtype=jnp.float32)
+    masks = jnp.asarray(np.stack([s["mask"] > 0.5 for s in samples], axis=0), dtype=jnp.bool_)
+    c2ws = jnp.asarray(np.stack([s["camtoworld"] for s in samples], axis=0), dtype=jnp.float32)
+    viewmats = jnp.asarray(np.stack([s["viewmat"] for s in samples], axis=0), dtype=jnp.float32)
+    Ks = jnp.asarray(np.stack([s["K"] for s in samples], axis=0), dtype=jnp.float32)
+    times = jnp.asarray(np.array([float(s["time"]) for s in samples], dtype=np.float32))
+    return images, depths, masks, c2ws, Ks, viewmats, times
 
 
 def build_components(cfg: Config):
     """Build splats, HexPlaneField, DeformNetwork, optimizers, DynamicStrategy, and scheduler."""
-    images, depths, masks, c2ws, Ks, viewmat = _make_synthetic_endoscopic_sequence(
-        cfg.num_frames, cfg.height, cfg.width, seed=cfg.seed
-    )
+    if cfg.data_dir is not None:
+        images, depths, masks, c2ws, Ks, viewmats, times = _load_endonerf_sequence(cfg)
+    else:
+        images, depths, masks, c2ws, Ks, viewmats, times = _make_synthetic_endoscopic_sequence(
+            cfg.num_frames, cfg.height, cfg.width, seed=cfg.seed
+        )
     pts, cols = multi_frame_depth_unprojection(
         images=images,
         depths=depths,
@@ -199,7 +235,7 @@ def build_components(cfg: Config):
     scheduler = TwoStageScheduler(coarse_steps=cfg.coarse_steps, fine_steps=cfg.fine_steps)
 
     return {
-        "data": (images, depths, masks, Ks, viewmat),
+        "data": (images, depths, masks, Ks, viewmats, times),
         "params": params,
         "hexplane": hexplane,
         "deform_net": deform_net,
@@ -214,7 +250,7 @@ def build_components(cfg: Config):
 
 def run_dynamic_training(cfg: Config) -> dict[str, float]:
     bundle = build_components(cfg)
-    images, depths, masks, Ks, viewmat = bundle["data"]
+    images, depths, masks, Ks, viewmats, times = bundle["data"]
     params = bundle["params"]
     hexplane: HexPlaneField = bundle["hexplane"]
     deform_net: DeformNetwork = bundle["deform_net"]
@@ -235,13 +271,14 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
         fi = sched.frame_index
         t_val = jnp.full(
             (params["means"].get_value().shape[0], 1),
-            float(fi) / max(num_frames - 1, 1),
+            float(times[fi]),
             dtype=jnp.float32,
         )
         gt_rgb = images[fi]
         gt_depth = depths[fi]
         gt_mask = masks[fi]
         K = Ks[fi]
+        viewmat = viewmats[fi]
         H, W = int(gt_rgb.shape[0]), int(gt_rgb.shape[1])
         n = int(params["means"].get_value().shape[0])
 
@@ -340,6 +377,12 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Dynamic 4DGS surgical trainer in JAX + Flax NNX.")
+    parser.add_argument(
+        "--data_dir", type=Path, default=None, help="Path to EndoNeRF capture directory."
+    )
+    parser.add_argument("--dataset_type", choices=["endonerf", "scared"], default="endonerf")
+    parser.add_argument("--test_every", type=int, default=8)
+    parser.add_argument("--max_frames", type=int, default=0, help="Cap frames loaded (0 = all).")
     parser.add_argument("--coarse_steps", type=int, default=10)
     parser.add_argument("--fine_steps", type=int, default=20)
     parser.add_argument("--num_frames", type=int, default=6)

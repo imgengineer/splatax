@@ -7,15 +7,17 @@ from __future__ import annotations
 
 import argparse
 import math
+import time
 import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Literal, Optional, Sequence
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 from flax import nnx
 from jax import Array
 
@@ -23,8 +25,20 @@ from .._ops import _use_cute, _use_pallas
 from ..data import Frame, image_dataset
 from ..exporter import export_splats
 from ..init_utils import knn_scale_init
-from ..io_manager.colmap import load_colmap_images, load_colmap_points
-from ..losses import fused_l1_ssim_loss, opacity_reg_loss, scale_reg_loss
+from ..io_manager.colmap import (
+    ColmapDataset,
+    ColmapParser,
+    load_colmap_images,
+    load_colmap_points,
+)
+from ..losses import (
+    depth_l1_loss,
+    fused_l1_ssim_loss,
+    opacity_reg_loss,
+    scale_reg_loss,
+    total_variation_loss,
+)
+from ..metrics import LPIPS, compute_image_metrics
 from ..optimizers import SelectiveAdam
 from ..rendering import rasterization, rasterization_2dgs
 from ..scene import GaussianScene
@@ -33,6 +47,44 @@ from ..strategy import DefaultStrategy, MCMCStrategy
 from ..strategy.ops import reset_opa
 from ._step import build_compiled_train_step
 from .bucket import bucket_capacity
+from .checkpoint import (
+    _restore_optax_adam_state,
+)
+from .checkpoint import (
+    load_checkpoint as _load_orbax_checkpoint,
+)
+from .checkpoint import (
+    save_checkpoint as _save_orbax_checkpoint,
+)
+from .modules import (
+    PPISP,
+    BilateralGrid,
+    CameraOptModule,
+    PPISPConfig,
+    apply_bilateral_grid,
+    apply_pose_deltas_to_viewmats,
+    apply_ppisp,
+    exponential_lr_decay,
+    ppisp_regularization_loss,
+)
+
+
+def _sample_depth_at_points(depth_map: Array, points_2d: Array) -> Array:
+    """Differentiable bilinear sampling of ``depth_map [H, W]`` at ``points_2d [M, 2]`` ``(u, v)``."""
+    h, w = int(depth_map.shape[0]), int(depth_map.shape[1])
+    u = jnp.clip(points_2d[:, 0], 0.0, float(max(w - 1, 0)))
+    v = jnp.clip(points_2d[:, 1], 0.0, float(max(h - 1, 0)))
+    u0 = jnp.floor(u).astype(jnp.int32)
+    v0 = jnp.floor(v).astype(jnp.int32)
+    u1 = jnp.minimum(u0 + 1, w - 1)
+    v1 = jnp.minimum(v0 + 1, h - 1)
+    wu = u - u0.astype(jnp.float32)
+    wv = v - v0.astype(jnp.float32)
+    d00 = depth_map[v0, u0]
+    d01 = depth_map[v0, u1]
+    d10 = depth_map[v1, u0]
+    d11 = depth_map[v1, u1]
+    return (1.0 - wv) * ((1.0 - wu) * d00 + wu * d01) + wv * ((1.0 - wu) * d10 + wu * d11)
 
 
 @dataclass
@@ -45,6 +97,9 @@ class TrainConfig:
     init_opacity: float = 0.1
     init_scale: float = 1.0
     means_lr: float = 1.6e-4
+    means_lr_final: float | None = None
+    means_lr_delay_steps: int = 0
+    means_lr_delay_mult: float = 1.0
     scales_lr: float = 5e-3
     opacities_lr: float = 5e-2
     quats_lr: float = 1e-3
@@ -55,6 +110,19 @@ class TrainConfig:
     scale_reg: float = 0.0
     normal_loss_weight: float = 0.0
     dist_loss_weight: float = 0.0
+    depth_loss: bool = False
+    depth_lambda: float = 1e-2
+    pose_opt: bool = False
+    pose_opt_lr: float = 1e-5
+    pose_opt_reg: float = 1e-6
+    post_processing: Literal["none", "bilateral_grid", "ppisp"] = "none"
+    bilateral_grid_shape: tuple[int, int, int] = (16, 16, 8)
+    bilateral_grid_lr: float = 2e-3
+    bilateral_grid_tv_weight: float = 10.0
+    ppisp_lr: float = 2e-3
+    ppisp_reg_weight: float = 1.0
+    lpips_net: Literal["alex", "vgg"] = "alex"
+    eval_color_correct: bool = False
     strategy: Literal["default", "mcmc"] = "default"
     mode: Literal["3dgs", "2dgs", "3dgut"] = "3dgs"
     packed: bool = False
@@ -183,13 +251,25 @@ class Trainer:
         scene: GaussianScene,
         config: Optional[TrainConfig] = None,
         scene_scale: float = 1.0,
+        *,
+        num_views: int = 1,
+        num_cameras: int = 1,
     ) -> None:
         self.scene = scene
         self.cfg = config or TrainConfig()
         self.scene_scale = float(scene_scale)
+        self.num_views = max(int(num_views), 1)
+        self.num_cameras = max(int(num_cameras), 1)
+        self._base_means_lr = float(self.cfg.means_lr) * self.scene_scale
+        self._final_means_lr = (
+            float(self.cfg.means_lr_final) * self.scene_scale
+            if self.cfg.means_lr_final is not None
+            else None
+        )
+        self.last_eval_metrics: dict[str, float] | None = None
 
         lr_map = {
-            "means": self.cfg.means_lr * self.scene_scale,
+            "means": self._base_means_lr,
             "scales": self.cfg.scales_lr,
             "quats": self.cfg.quats_lr,
             "opacities": self.cfg.opacities_lr,
@@ -200,6 +280,43 @@ class Trainer:
             name: SelectiveAdam([param], lr=lr_map.get(name, 1e-3), eps=1e-15)
             for name, param in self.scene.splats.items()
         }
+
+        self.pose_module: CameraOptModule | None = None
+        self._pose_tx: optax.GradientTransformation | None = None
+        self._pose_opt_state: Any = None
+        if self.cfg.pose_opt:
+            self.pose_module = CameraOptModule(num_views=self.num_views)
+            self._pose_tx = optax.adamw(
+                learning_rate=float(self.cfg.pose_opt_lr),
+                weight_decay=float(self.cfg.pose_opt_reg),
+                eps=1e-15,
+            )
+            self._pose_opt_state = self._pose_tx.init(self.pose_module.embeds.get_value())
+
+        self.bilateral_grid: BilateralGrid | None = None
+        self.ppisp: PPISP | None = None
+        self._post_tx: optax.GradientTransformation | None = None
+        self._post_opt_state: Any = None
+        if self.cfg.post_processing == "bilateral_grid":
+            gx, gy, gw = self.cfg.bilateral_grid_shape
+            self.bilateral_grid = BilateralGrid(
+                num_views=self.num_views, grid_X=gx, grid_Y=gy, grid_W=gw
+            )
+            self._post_tx = optax.adam(learning_rate=float(self.cfg.bilateral_grid_lr), eps=1e-15)
+            self._post_opt_state = self._post_tx.init(self.bilateral_grid.grids.get_value())
+        elif self.cfg.post_processing == "ppisp":
+            self.ppisp = PPISP(
+                num_cameras=self.num_cameras,
+                num_frames=self.num_views,
+                config=PPISPConfig(),
+            )
+            self._post_tx = optax.adam(learning_rate=float(self.cfg.ppisp_lr), eps=1e-15)
+            self._post_opt_state = self._post_tx.init(self.ppisp.param_dict())
+        elif self.cfg.post_processing != "none":
+            raise ValueError(
+                f"Unknown post_processing {self.cfg.post_processing!r}; "
+                "expected 'none', 'bilateral_grid', or 'ppisp'."
+            )
 
         if self.cfg.strategy == "mcmc":
             self.strategy = MCMCStrategy(cap_max=self.cfg.cap_max, verbose=False)
@@ -240,8 +357,22 @@ class Trainer:
         self._bucket_dirty: bool = False
         self._syncing_bucket: bool = False
         self._hooked_param_ids: set[int] = set()
+        self._lpips_fn: LPIPS | None = None
         if self.cfg.use_bucketing:
             self._attach_bucket_hooks()
+
+    def current_means_lr(self, step: int) -> float:
+        """Compute current learning rate for ``means`` (with optional exponential decay)."""
+        if self._final_means_lr is None:
+            return self._base_means_lr
+        return exponential_lr_decay(
+            step=step,
+            lr_init=self._base_means_lr,
+            lr_final=self._final_means_lr,
+            max_steps=max(self.cfg.max_steps, 1),
+            lr_delay_steps=self.cfg.means_lr_delay_steps,
+            lr_delay_mult=self.cfg.means_lr_delay_mult,
+        )
 
     def _raw_num_gaussians(self) -> int:
         means_entry = self.scene.splats["means"]
@@ -460,6 +591,10 @@ class Trainer:
         gradient_2dgs_carrier: Optional[Array] = None,
         scales_activated: Optional[Array] = None,
         opacities_activated: Optional[Array] = None,
+        render_mode_override: Optional[str] = None,
+        camera_model: str = "pinhole",
+        radial_coeffs: Optional[Array] = None,
+        tangential_coeffs: Optional[Array] = None,
         _skip_shN_grad: bool = False,
         _compute_cam_grad: bool = True,
         _has_alpha_grad: bool = True,
@@ -504,6 +639,7 @@ class Trainer:
 
         if self.cfg.mode == "2dgs":
             need_2dgs_geom = self.cfg.normal_loss_weight > 0.0 or self.cfg.dist_loss_weight > 0.0
+            rmode_2d = render_mode_override or ("RGB+ED" if need_2dgs_geom else "RGB")
             return rasterization_2dgs(
                 means=means,
                 quats=quats,
@@ -515,7 +651,7 @@ class Trainer:
                 width=width,
                 height=height,
                 sh_degree=sh_degree,
-                render_mode="RGB+ED" if need_2dgs_geom else "RGB",
+                render_mode=rmode_2d,  # type: ignore[arg-type]
                 packed=self.cfg.packed,
                 absgrad=self.cfg.absgrad,
                 distloss=(self.cfg.dist_loss_weight > 0.0),
@@ -527,6 +663,10 @@ class Trainer:
                 _skip_isect_tail=_skip_isect_tail,
             )
 
+        has_non_pinhole = (
+            camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
+        )
+        use_ut = (self.cfg.mode == "3dgut") or has_non_pinhole
         return rasterization(
             means=means,
             quats=quats,
@@ -538,12 +678,16 @@ class Trainer:
             width=width,
             height=height,
             sh_degree=sh_degree,
+            render_mode=render_mode_override or "RGB",  # type: ignore[arg-type]
             packed=self.cfg.packed,
             absgrad=self.cfg.absgrad,
             tile_size=self.cfg.tile_size,
             rasterize_mode="antialiased" if self.cfg.antialiased else "classic",
-            with_ut=(self.cfg.mode == "3dgut"),
-            with_eval3d=(self.cfg.mode == "3dgut"),
+            with_ut=use_ut,
+            with_eval3d=use_ut,
+            camera_model=camera_model,  # type: ignore[arg-type]
+            radial_coeffs=radial_coeffs,
+            tangential_coeffs=tangential_coeffs,
             means2d_grad_carrier=means2d_grad_carrier,
             _skip_shN_grad=_skip_shN_grad,
             _compute_cam_grad=_compute_cam_grad,
@@ -589,6 +733,143 @@ class Trainer:
                 padded_v[k_name] = jnp.pad(exp_avg_sqs[k_name], pw, constant_values=0.0)
         return padded_params, padded_m, padded_v
 
+    def _cache_put_jit(self, key: tuple[Any, ...], fn: Any) -> Any:
+        self._jit_step_cache[key] = fn
+        max_sz = int(self.cfg.jit_cache_maxsize)
+        if max_sz > 0:
+            while len(self._jit_step_cache) > max_sz:
+                _, evicted = self._jit_step_cache.popitem(last=False)
+                if hasattr(evicted, "clear_cache"):
+                    evicted.clear_cache()
+        return fn
+
+    def _get_aux_jit_fn(
+        self,
+        *,
+        n: int,
+        c: int,
+        height: int,
+        width: int,
+        sh_degree: int,
+        camera_model: str,
+        has_radial: bool,
+        has_tangential: bool,
+        use_pose_opt: bool,
+        post_mode: Literal["none", "bilateral_grid", "ppisp"],
+        depth_m: int,
+    ):
+        key = (
+            "aux",
+            n,
+            c,
+            height,
+            width,
+            sh_degree,
+            camera_model,
+            has_radial,
+            has_tangential,
+            use_pose_opt,
+            post_mode,
+            depth_m,
+            _use_cute(jnp.float32),
+            _use_pallas(jnp.float32),
+            float(self.cfg.normal_loss_weight),
+            float(self.cfg.dist_loss_weight),
+            float(self.cfg.depth_lambda) if depth_m > 0 else 0.0,
+        )
+        fn = self._jit_step_cache.get(key)
+        if fn is not None:
+            self._jit_step_cache.move_to_end(key)
+            return fn
+
+        is_2dgs = self.cfg.mode == "2dgs"
+        ssim_lambda = float(self.cfg.ssim_lambda)
+        opacity_reg = float(self.cfg.opacity_reg)
+        scale_reg = float(self.cfg.scale_reg)
+        normal_w = float(self.cfg.normal_loss_weight)
+        dist_w = float(self.cfg.dist_loss_weight)
+        depth_w = float(self.cfg.depth_lambda)
+        bg_tv_w = float(self.cfg.bilateral_grid_tv_weight)
+        ppisp_reg_w = float(self.cfg.ppisp_reg_weight)
+        ppisp_cfg = self.ppisp.config if self.ppisp is not None else PPISPConfig()
+        scene_scale = self.scene_scale
+
+        @jax.jit
+        def _aux_val_and_grad(
+            p_dict,
+            c_m2d,
+            c_g2d,
+            pose_embeds,
+            post_params,
+            viewmats,
+            Ks,
+            target_rgb,
+            image_ids,
+            camera_ids,
+            radial_coeffs,
+            tangential_coeffs,
+            depth_points,
+            depth_values,
+        ):
+            def _loss_fn(p_d, cm, cg, pe, pp):
+                vm_eff = (
+                    apply_pose_deltas_to_viewmats(pe, viewmats, image_ids)
+                    if use_pose_opt
+                    else viewmats
+                )
+                out = self._render_splats(
+                    splats=p_d,
+                    viewmats=vm_eff,
+                    Ks=Ks,
+                    width=width,
+                    height=height,
+                    sh_degree=sh_degree,
+                    means2d_grad_carrier=cm,
+                    gradient_2dgs_carrier=cg,
+                    render_mode_override="RGB+ED" if depth_m > 0 else None,
+                    camera_model=camera_model,
+                    radial_coeffs=radial_coeffs if has_radial else None,
+                    tangential_coeffs=tangential_coeffs if has_tangential else None,
+                    _compute_cam_grad=use_pose_opt,
+                    _has_alpha_grad=False,
+                    _skip_isect_tail=True,
+                )
+                renders = out[0][..., :3]
+                info = out[-1]
+                if post_mode == "bilateral_grid":
+                    renders = apply_bilateral_grid(pp, renders, image_ids)
+                elif post_mode == "ppisp":
+                    renders = apply_ppisp(pp, renders, image_ids, camera_ids)
+
+                loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
+                if is_2dgs:
+                    if normal_w > 0.0 and out[3] is not None:
+                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3]), axis=-1)
+                        loss = loss + normal_w * jnp.mean(1.0 - n_dot)
+                    if dist_w > 0.0 and out[4] is not None:
+                        loss = loss + dist_w * jnp.mean(out[4])
+                if depth_m > 0:
+                    pred_depth = out[0][0, ..., 3]
+                    sampled = _sample_depth_at_points(pred_depth, depth_points)
+                    loss = loss + depth_w * depth_l1_loss(
+                        sampled, depth_values, scene_scale=scene_scale
+                    )
+                if post_mode == "bilateral_grid" and bg_tv_w > 0.0:
+                    loss = loss + bg_tv_w * total_variation_loss(pp)
+                elif post_mode == "ppisp" and ppisp_reg_w > 0.0:
+                    loss = loss + ppisp_reg_w * ppisp_regularization_loss(pp, ppisp_cfg)
+                if opacity_reg > 0.0:
+                    loss = loss + opacity_reg * opacity_reg_loss(p_d["opacities"])
+                if scale_reg > 0.0:
+                    loss = loss + scale_reg * scale_reg_loss(p_d["scales"])
+                return loss, info["radii"]
+
+            return jax.value_and_grad(_loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True)(
+                p_dict, c_m2d, c_g2d, pose_embeds, post_params
+            )
+
+        return self._cache_put_jit(key, _aux_val_and_grad)
+
     def train_step(
         self,
         step: int,
@@ -597,6 +878,13 @@ class Trainer:
         target_rgb: Array,
         *,
         sync_loss: bool = True,
+        image_ids: Optional[Array] = None,
+        camera_ids: Optional[Array] = None,
+        depth_points: Optional[Array] = None,
+        depth_values: Optional[Array] = None,
+        camera_model: str = "pinhole",
+        radial_coeffs: Optional[Array] = None,
+        tangential_coeffs: Optional[Array] = None,
     ) -> dict[str, Any]:
         """Run one forward + backward + optimizer + densification step."""
         height, width = int(target_rgb.shape[-3]), int(target_rgb.shape[-2])
@@ -604,10 +892,28 @@ class Trainer:
         n = self._raw_num_gaussians()
         C = int(viewmats.shape[0])
 
+        if self._final_means_lr is not None and "means" in self.optimizers:
+            self.optimizers["means"].param_groups[0]["lr"] = self.current_means_lr(step)
+
         is_default = type(self.strategy) is DefaultStrategy
         is_mcmc = type(self.strategy) is MCMCStrategy
+        has_depth = (
+            self.cfg.depth_loss
+            and depth_points is not None
+            and depth_values is not None
+            and int(depth_points.shape[0]) > 0
+        )
+        has_aux = (
+            self.pose_module is not None
+            or self.bilateral_grid is not None
+            or self.ppisp is not None
+            or has_depth
+            or camera_model != "pinhole"
+            or radial_coeffs is not None
+            or tangential_coeffs is not None
+        )
 
-        if self.cfg.use_jit and not self.cfg.packed and (is_default or is_mcmc):
+        if self.cfg.use_jit and not self.cfg.packed and not has_aux and (is_default or is_mcmc):
             lrs: dict[str, Array] = {}
             opt_hparams_list: list[tuple[str, float, float, float]] = []
             for name, opt in self.optimizers.items():
@@ -1010,36 +1316,154 @@ class Trainer:
         grad2d_carrier = (
             jnp.zeros((C, n, 2), dtype=jnp.float32) if self.cfg.mode == "2dgs" else None
         )
+        use_pose_opt = self.pose_module is not None
+        post_mode: Literal["none", "bilateral_grid", "ppisp"] = self.cfg.post_processing
+        img_ids_arr = (
+            jnp.asarray(image_ids, dtype=jnp.int32).reshape(C)
+            if image_ids is not None
+            else jnp.zeros((C,), dtype=jnp.int32)
+        )
+        cam_ids_arr = (
+            jnp.asarray(camera_ids, dtype=jnp.int32).reshape(C)
+            if camera_ids is not None
+            else jnp.zeros((C,), dtype=jnp.int32)
+        )
+        pose_embeds_val = (
+            self.pose_module.embeds.get_value()
+            if self.pose_module is not None
+            else jnp.zeros((1, 9), dtype=jnp.float32)
+        )
+        if post_mode == "bilateral_grid" and self.bilateral_grid is not None:
+            post_params_val: Any = self.bilateral_grid.grids.get_value()
+        elif post_mode == "ppisp" and self.ppisp is not None:
+            post_params_val = self.ppisp.param_dict()
+        else:
+            post_params_val = jnp.zeros((1,), dtype=jnp.float32)
 
-        def _loss_fn(p_dict, c_m2d, c_g2d):
-            out = self._render_splats(
-                splats=p_dict,
-                viewmats=viewmats,
-                Ks=Ks,
-                width=width,
+        depth_m = int(depth_points.shape[0]) if has_depth and depth_points is not None else 0
+        dp_arr = (
+            jnp.asarray(depth_points, dtype=jnp.float32)
+            if has_depth and depth_points is not None
+            else jnp.zeros((0, 2), dtype=jnp.float32)
+        )
+        dv_arr = (
+            jnp.asarray(depth_values, dtype=jnp.float32)
+            if has_depth and depth_values is not None
+            else jnp.zeros((0,), dtype=jnp.float32)
+        )
+        rad_arr = (
+            jnp.asarray(radial_coeffs, dtype=jnp.float32)
+            if radial_coeffs is not None
+            else jnp.zeros((1,), dtype=jnp.float32)
+        )
+        tan_arr = (
+            jnp.asarray(tangential_coeffs, dtype=jnp.float32)
+            if tangential_coeffs is not None
+            else jnp.zeros((1,), dtype=jnp.float32)
+        )
+
+        if self.cfg.use_jit and not self.cfg.packed:
+            aux_fn = self._get_aux_jit_fn(
+                n=n,
+                c=C,
                 height=height,
+                width=width,
                 sh_degree=sh_degree,
-                means2d_grad_carrier=c_m2d,
-                gradient_2dgs_carrier=c_g2d,
+                camera_model=camera_model,
+                has_radial=(radial_coeffs is not None),
+                has_tangential=(tangential_coeffs is not None),
+                use_pose_opt=use_pose_opt,
+                post_mode=post_mode,
+                depth_m=depth_m,
             )
-            renders = out[0][..., :3]
-            info = out[-1]
-            loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=self.cfg.ssim_lambda)
-            if self.cfg.mode == "2dgs":
-                if self.cfg.normal_loss_weight > 0.0 and out[3] is not None:
-                    n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3]), axis=-1)
-                    loss = loss + self.cfg.normal_loss_weight * jnp.mean(1.0 - n_dot)
-                if self.cfg.dist_loss_weight > 0.0 and out[4] is not None:
-                    loss = loss + self.cfg.dist_loss_weight * jnp.mean(out[4])
-            if self.cfg.opacity_reg > 0.0:
-                loss = loss + self.cfg.opacity_reg * opacity_reg_loss(p_dict["opacities"])
-            if self.cfg.scale_reg > 0.0:
-                loss = loss + self.cfg.scale_reg * scale_reg_loss(p_dict["scales"])
-            return loss, info
+            (loss, radii_out), (param_grads, m2d_grad, g2d_grad, pose_grad, post_grad) = aux_fn(
+                raw_params,
+                carrier,
+                grad2d_carrier,
+                pose_embeds_val,
+                post_params_val,
+                viewmats,
+                Ks,
+                target_rgb,
+                img_ids_arr,
+                cam_ids_arr,
+                rad_arr,
+                tan_arr,
+                dp_arr,
+                dv_arr,
+            )
+            info: dict[str, Any] = {
+                "radii": radii_out,
+                "width": width,
+                "height": height,
+                "n_cameras": C,
+                "means2d": carrier,
+                "gradient_2dgs": grad2d_carrier,
+            }
+        else:
+            ppisp_cfg = self.ppisp.config if self.ppisp is not None else PPISPConfig()
 
-        (loss, info), (param_grads, m2d_grad, g2d_grad) = jax.value_and_grad(
-            _loss_fn, argnums=(0, 1, 2), has_aux=True
-        )(raw_params, carrier, grad2d_carrier)
+            def _loss_fn(p_dict, c_m2d, c_g2d, pe, pp):
+                vm_eff = (
+                    apply_pose_deltas_to_viewmats(pe, viewmats, img_ids_arr)
+                    if use_pose_opt
+                    else viewmats
+                )
+                out = self._render_splats(
+                    splats=p_dict,
+                    viewmats=vm_eff,
+                    Ks=Ks,
+                    width=width,
+                    height=height,
+                    sh_degree=sh_degree,
+                    means2d_grad_carrier=c_m2d,
+                    gradient_2dgs_carrier=c_g2d,
+                    render_mode_override="RGB+ED" if has_depth else None,
+                    camera_model=camera_model,
+                    radial_coeffs=radial_coeffs,
+                    tangential_coeffs=tangential_coeffs,
+                    _compute_cam_grad=use_pose_opt,
+                )
+                renders = out[0][..., :3]
+                out_info = out[-1]
+                if post_mode == "bilateral_grid":
+                    renders = apply_bilateral_grid(pp, renders, img_ids_arr)
+                elif post_mode == "ppisp":
+                    renders = apply_ppisp(pp, renders, img_ids_arr, cam_ids_arr)
+                loss_val = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=self.cfg.ssim_lambda)
+                if self.cfg.mode == "2dgs":
+                    if self.cfg.normal_loss_weight > 0.0 and out[3] is not None:
+                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3]), axis=-1)
+                        loss_val = loss_val + self.cfg.normal_loss_weight * jnp.mean(1.0 - n_dot)
+                    if self.cfg.dist_loss_weight > 0.0 and out[4] is not None:
+                        loss_val = loss_val + self.cfg.dist_loss_weight * jnp.mean(out[4])
+                if has_depth:
+                    pred_depth = out[0][0, ..., 3]
+                    sampled = _sample_depth_at_points(pred_depth, dp_arr)
+                    loss_val = loss_val + self.cfg.depth_lambda * depth_l1_loss(
+                        sampled, dv_arr, scene_scale=self.scene_scale
+                    )
+                if post_mode == "bilateral_grid" and self.cfg.bilateral_grid_tv_weight > 0.0:
+                    loss_val = loss_val + self.cfg.bilateral_grid_tv_weight * total_variation_loss(
+                        pp
+                    )
+                elif post_mode == "ppisp" and self.cfg.ppisp_reg_weight > 0.0:
+                    loss_val = loss_val + self.cfg.ppisp_reg_weight * ppisp_regularization_loss(
+                        pp, ppisp_cfg
+                    )
+                if self.cfg.opacity_reg > 0.0:
+                    loss_val = loss_val + self.cfg.opacity_reg * opacity_reg_loss(
+                        p_dict["opacities"]
+                    )
+                if self.cfg.scale_reg > 0.0:
+                    loss_val = loss_val + self.cfg.scale_reg * scale_reg_loss(p_dict["scales"])
+                return loss_val, out_info
+
+            (loss, info), (param_grads, m2d_grad, g2d_grad, pose_grad, post_grad) = (
+                jax.value_and_grad(_loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True)(
+                    raw_params, carrier, grad2d_carrier, pose_embeds_val, post_params_val
+                )
+            )
 
         if m2d_grad is not None:
             if self.cfg.absgrad:
@@ -1066,6 +1490,27 @@ class Trainer:
         for name, opt in self.optimizers.items():
             if name in param_grads:
                 opt.step(visibility=vis, grads=param_grads[name])
+
+        if use_pose_opt and self.pose_module is not None and self._pose_tx is not None:
+            updates, self._pose_opt_state = self._pose_tx.update(
+                pose_grad, self._pose_opt_state, pose_embeds_val
+            )
+            self.pose_module.embeds.set_value(optax.apply_updates(pose_embeds_val, updates))
+
+        if (
+            post_mode == "bilateral_grid"
+            and self.bilateral_grid is not None
+            and self._post_tx is not None
+        ):
+            updates, self._post_opt_state = self._post_tx.update(
+                post_grad, self._post_opt_state, post_params_val
+            )
+            self.bilateral_grid.grids.set_value(optax.apply_updates(post_params_val, updates))
+        elif post_mode == "ppisp" and self.ppisp is not None and self._post_tx is not None:
+            updates, self._post_opt_state = self._post_tx.update(
+                post_grad, self._post_opt_state, post_params_val
+            )
+            self.ppisp.set_param_dict(optax.apply_updates(post_params_val, updates))
 
         if isinstance(self.strategy, MCMCStrategy):
             lr_means = self.optimizers["means"].param_groups[0]["lr"]
@@ -1094,6 +1539,182 @@ class Trainer:
             "num_gaussians": self.scene.num_gaussians(),
         }
 
+    def evaluate(
+        self,
+        val_frames: Sequence[Frame],
+        *,
+        sh_degree: int | None = None,
+        color_correct: bool | None = None,
+        lpips_fn: LPIPS | None = None,
+    ) -> dict[str, float]:
+        """Evaluate rendered novel views on ``val_frames`` using PSNR, SSIM, and LPIPS."""
+        if not val_frames:
+            raise ValueError("val_frames must be non-empty")
+        self._flush_bucket()
+        deg = self.cfg.sh_degree if sh_degree is None else int(sh_degree)
+        do_cc = self.cfg.eval_color_correct if color_correct is None else bool(color_correct)
+        if lpips_fn is not None:
+            lp = lpips_fn
+        else:
+            if self._lpips_fn is None:
+                self._lpips_fn = LPIPS(net=self.cfg.lpips_net)
+            lp = self._lpips_fn
+
+        totals: dict[str, float] = {"psnr": 0.0, "ssim": 0.0, "lpips": 0.0}
+        if do_cc:
+            totals.update({"cc_psnr": 0.0, "cc_ssim": 0.0, "cc_lpips": 0.0})
+        render_ms_total = 0.0
+
+        for frame in val_frames:
+            cam = frame.camera
+            vm = jnp.asarray(cam.viewmat[None], dtype=jnp.float32)
+            K = jnp.asarray(cam.K[None], dtype=jnp.float32)
+            rad = (
+                jnp.asarray(cam.radial_coeffs[None], dtype=jnp.float32)
+                if cam.radial_coeffs is not None
+                else None
+            )
+            tan = (
+                jnp.asarray(cam.tangential_coeffs[None], dtype=jnp.float32)
+                if cam.tangential_coeffs is not None
+                else None
+            )
+            t0 = time.perf_counter()
+            out = self._render_splats(
+                splats=self.scene.splats,
+                viewmats=vm,
+                Ks=K,
+                width=cam.width,
+                height=cam.height,
+                sh_degree=deg,
+                camera_model=cam.camera_model,
+                radial_coeffs=rad,
+                tangential_coeffs=tan,
+                _compute_cam_grad=False,
+                _has_alpha_grad=False,
+            )
+            pred = jnp.clip(out[0][0, ..., :3], 0.0, 1.0)
+            jax.block_until_ready(pred)
+            render_ms_total += (time.perf_counter() - t0) * 1000.0
+
+            gt = frame.load_image()
+            m = compute_image_metrics(pred, gt, color_correct=do_cc, lpips_fn=lp)
+            for k in totals:
+                totals[k] += m[k]
+
+        n_val = float(len(val_frames))
+        result = {k: v / n_val for k, v in totals.items()}
+        result["render_time_ms"] = render_ms_total / n_val
+        result["num_frames"] = n_val
+        result["num_gaussians"] = float(self.scene.num_gaussians())
+        self.last_eval_metrics = result
+        return result
+
+    def save_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        step: int = 0,
+        overwrite: bool = True,
+    ) -> Path:
+        """Persist full training state (splats, moments, strategy, aux modules) via Orbax."""
+        self._flush_bucket()
+        aux_state: dict[str, Any] = {}
+        if self.pose_module is not None:
+            aux_state["pose_opt"] = {
+                "params": {"embeds": self.pose_module.embeds.get_value()},
+                "opt_state": self._pose_opt_state,
+            }
+        if self.bilateral_grid is not None:
+            aux_state["bilateral_grid"] = {
+                "params": {"grids": self.bilateral_grid.grids.get_value()},
+                "opt_state": self._post_opt_state,
+            }
+        if self.ppisp is not None:
+            aux_state["ppisp"] = {
+                "params": self.ppisp.param_dict(),
+                "opt_state": self._post_opt_state,
+            }
+        return _save_orbax_checkpoint(
+            path,
+            splats=self.scene.splats,
+            step=step,
+            optimizers=self.optimizers,
+            strategy_state=dict(self.strategy_state),
+            aux_state=aux_state or None,
+            metadata={
+                "scene_scale": self.scene_scale,
+                "num_views": self.num_views,
+                "num_cameras": self.num_cameras,
+                "config": self.cfg,
+            },
+            overwrite=overwrite,
+        )
+
+    def load_checkpoint(self, path: str | Path) -> int:
+        """Restore full training state from an Orbax checkpoint and return its saved ``step``."""
+        self._invalidate_bucket()
+        ckpt = _load_orbax_checkpoint(path)
+        saved_splats: dict[str, Array] = ckpt["splats"]
+        saved_m: dict[str, Array] = ckpt["opt_exp_avg"]
+        saved_v: dict[str, Array] = ckpt["opt_exp_avg_sq"]
+        saved_lrs: dict[str, float] = ckpt["opt_lrs"]
+
+        self._syncing_bucket = True
+        try:
+            for name, arr in saved_splats.items():
+                if name in self.scene.splats:
+                    entry = self.scene.splats[name]
+                    if isinstance(entry, nnx.Variable):
+                        entry.set_value(arr)
+                    else:
+                        self.scene.splats[name] = arr
+                if name in self.optimizers:
+                    opt = self.optimizers[name]
+                    group = opt.param_groups[0]
+                    p = group["params"][0]
+                    if name in saved_lrs:
+                        group["lr"] = float(saved_lrs[name])
+                    if not isinstance(p, nnx.Variable):
+                        old_key = opt._param_key(p)
+                        group["params"][0] = arr
+                        st = opt.state.pop(old_key, None) or {}
+                        opt.state[opt._param_key(arr)] = st
+                        p = arr
+                    st = opt._ensure_state(p, arr)
+                    st["exp_avg"] = saved_m[name] if name in saved_m else jnp.zeros_like(arr)
+                    st["exp_avg_sq"] = saved_v[name] if name in saved_v else jnp.zeros_like(arr)
+
+            self.strategy_state.clear()
+            self.strategy_state.update(ckpt["strategy_state"])
+
+            aux = ckpt.get("aux", {})
+            if "pose_opt" in aux and self.pose_module is not None:
+                self.pose_module.embeds.set_value(aux["pose_opt"]["params"]["embeds"])
+                if "opt_leaves" in aux["pose_opt"] and self._pose_opt_state is not None:
+                    self._pose_opt_state = _restore_optax_adam_state(
+                        self._pose_opt_state, aux["pose_opt"]["opt_leaves"]
+                    )
+            if "bilateral_grid" in aux and self.bilateral_grid is not None:
+                self.bilateral_grid.grids.set_value(aux["bilateral_grid"]["params"]["grids"])
+                if "opt_leaves" in aux["bilateral_grid"] and self._post_opt_state is not None:
+                    self._post_opt_state = _restore_optax_adam_state(
+                        self._post_opt_state, aux["bilateral_grid"]["opt_leaves"]
+                    )
+            if "ppisp" in aux and self.ppisp is not None:
+                self.ppisp.set_param_dict(aux["ppisp"]["params"])
+                if "opt_leaves" in aux["ppisp"] and self._post_opt_state is not None:
+                    self._post_opt_state = _restore_optax_adam_state(
+                        self._post_opt_state, aux["ppisp"]["opt_leaves"]
+                    )
+        finally:
+            self._syncing_bucket = False
+
+        self._owned_param_ids = set()
+        if self.cfg.use_bucketing:
+            self._attach_bucket_hooks()
+        return int(ckpt["step"])
+
     def export(
         self,
         path: str | Path,
@@ -1119,7 +1740,12 @@ def train(
     colors: Array,
     config: Optional[TrainConfig] = None,
     *,
+    val_frames: Optional[list[Frame]] = None,
     output_ply: Optional[str | Path] = None,
+    checkpoint_dir: Optional[str | Path] = None,
+    resume_from: Optional[str | Path] = None,
+    save_steps: Sequence[int] = (),
+    eval_steps: Sequence[int] = (),
     log_every: int = 500,
 ) -> Trainer:
     """Train a Gaussian splat scene from COLMAP frames and initial points."""
@@ -1138,31 +1764,99 @@ def train(
         init_opacity=cfg.init_opacity,
         init_scale=cfg.init_scale,
     )
-    trainer = Trainer(scene, cfg, scene_scale=scene_scale)
-    if cfg.max_steps > 0:
+    num_cameras = max((int(f.camera_idx) for f in frames), default=0) + 1
+    trainer = Trainer(
+        scene,
+        cfg,
+        scene_scale=scene_scale,
+        num_views=len(frames),
+        num_cameras=num_cameras,
+    )
+    start_step = 0
+    if resume_from is not None:
+        start_step = trainer.load_checkpoint(resume_from) + 1
+
+    save_set = set(int(s) for s in save_steps)
+    eval_set = set(int(s) for s in eval_steps)
+
+    if cfg.max_steps > start_step:
         rng = np.random.default_rng(cfg.seed)
         schedule = rng.integers(0, len(frames), size=cfg.max_steps)
         viewmats_dev = [jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32) for f in frames]
         Ks_dev = [jnp.asarray(f.camera.K[None], dtype=jnp.float32) for f in frames]
-        scheduled_frames = [frames[int(i)] for i in schedule]
+        rad_dev = [
+            (
+                jnp.asarray(f.camera.radial_coeffs[None], dtype=jnp.float32)
+                if f.camera.radial_coeffs is not None
+                else None
+            )
+            for f in frames
+        ]
+        tan_dev = [
+            (
+                jnp.asarray(f.camera.tangential_coeffs[None], dtype=jnp.float32)
+                if f.camera.tangential_coeffs is not None
+                else None
+            )
+            for f in frames
+        ]
+        img_ids_dev = [jnp.asarray([i], dtype=jnp.int32) for i in range(len(frames))]
+        cam_ids_dev = [jnp.asarray([int(f.camera_idx)], dtype=jnp.int32) for f in frames]
+        depth_pts_dev = [
+            (jnp.asarray(f.depth_points, dtype=jnp.float32) if f.depth_points is not None else None)
+            for f in frames
+        ]
+        depth_vals_dev = [
+            (jnp.asarray(f.depth_values, dtype=jnp.float32) if f.depth_values is not None else None)
+            for f in frames
+        ]
+
+        remaining_schedule = schedule[start_step:]
+        scheduled_frames = [frames[int(i)] for i in remaining_schedule]
         rgb_iter = iter(image_dataset(scheduled_frames))
         inv_255 = np.float32(1.0 / 255.0)
 
-        for step, frame_idx in enumerate(schedule):
+        need_view_ids = cfg.pose_opt or cfg.post_processing != "none"
+        for offset, frame_idx in enumerate(remaining_schedule):
+            step = start_step + offset
             rgb_u8 = next(rgb_iter)
             target = jnp.asarray(rgb_u8, dtype=jnp.float32)[None] * inv_255
             f_i = int(frame_idx)
+            frame_obj = frames[f_i]
             should_log = (log_every > 0 and step % log_every == 0) or step == cfg.max_steps - 1
+            step_kwargs: dict[str, Any] = {}
+            if need_view_ids:
+                step_kwargs["image_ids"] = img_ids_dev[f_i]
+                step_kwargs["camera_ids"] = cam_ids_dev[f_i]
+            if cfg.depth_loss and depth_pts_dev[f_i] is not None:
+                step_kwargs["depth_points"] = depth_pts_dev[f_i]
+                step_kwargs["depth_values"] = depth_vals_dev[f_i]
+            if frame_obj.camera.camera_model != "pinhole":
+                step_kwargs["camera_model"] = frame_obj.camera.camera_model
+            if rad_dev[f_i] is not None:
+                step_kwargs["radial_coeffs"] = rad_dev[f_i]
+            if tan_dev[f_i] is not None:
+                step_kwargs["tangential_coeffs"] = tan_dev[f_i]
             metrics = trainer.train_step(
                 step,
                 viewmats_dev[f_i],
                 Ks_dev[f_i],
                 target,
                 sync_loss=should_log,
+                **step_kwargs,
             )
             if should_log:
                 print(
                     f"step={step} loss={metrics['loss']:.4f} gaussians={metrics['num_gaussians']}",
+                    flush=True,
+                )
+            if checkpoint_dir is not None and (step + 1) in save_set:
+                trainer.save_checkpoint(Path(checkpoint_dir) / f"step_{step + 1:06d}", step=step)
+            if val_frames and (step + 1) in eval_set:
+                ev = trainer.evaluate(val_frames)
+                print(
+                    f"[eval step={step + 1}] PSNR={ev['psnr']:.2f} "
+                    f"SSIM={ev['ssim']:.4f} LPIPS={ev['lpips']:.4f}",
                     flush=True,
                 )
 
@@ -1176,20 +1870,79 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("scene", type=Path, help="COLMAP scene directory")
     parser.add_argument("--images", default="images")
     parser.add_argument("--resolution", type=int, default=-1)
+    parser.add_argument(
+        "--factor", type=int, default=None, help="COLMAP downscale factor (uses ColmapParser)"
+    )
+    parser.add_argument("--normalize", action="store_true", help="Normalize COLMAP world space")
+    parser.add_argument(
+        "--test-every", type=int, default=0, help="Hold out every N-th view for validation"
+    )
+    parser.add_argument(
+        "--no-undistort", action="store_true", help="Keep native distortion for 3DGUT"
+    )
     parser.add_argument("--steps", type=int, default=30_000)
     parser.add_argument("--mode", choices=("3dgs", "2dgs", "3dgut"), default="3dgs")
     parser.add_argument("--strategy", choices=("default", "mcmc"), default="default")
+    parser.add_argument("--means-lr-final", type=float, default=None)
+    parser.add_argument("--pose-opt", action="store_true")
+    parser.add_argument("--depth-loss", action="store_true")
+    parser.add_argument(
+        "--post-processing",
+        choices=("none", "bilateral_grid", "ppisp"),
+        default="none",
+    )
+    parser.add_argument("--checkpoint-dir", type=Path, default=None)
+    parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=Path("splats.ply"))
     args = parser.parse_args(argv)
 
-    frames = load_colmap_images(args.scene, args.images, resolution=args.resolution)
-    points, colors = load_colmap_points(args.scene)
+    val_frames: list[Frame] | None = None
+    if args.factor is not None or args.normalize or args.test_every > 0 or args.depth_loss:
+        colmap_parser = ColmapParser(
+            args.scene,
+            factor=args.factor or 1,
+            normalize=args.normalize,
+            test_every=max(args.test_every, 1) if args.test_every > 0 else 8,
+            undistort=not args.no_undistort,
+            images_dir=args.images if args.images != "images" else None,
+        )
+        split_train: Literal["train", "all"] = "train" if args.test_every > 0 else "all"
+        frames = ColmapDataset(
+            colmap_parser, split=split_train, load_depths=args.depth_loss
+        ).to_frames()
+        if args.test_every > 0:
+            val_frames = ColmapDataset(colmap_parser, split="val").to_frames()
+        points = jnp.asarray(colmap_parser.points, dtype=jnp.float32)
+        colors = jnp.asarray(colmap_parser.points_rgb, dtype=jnp.float32) / 255.0
+    else:
+        frames = load_colmap_images(
+            args.scene, args.images, resolution=args.resolution, undistort=not args.no_undistort
+        )
+        points, colors = load_colmap_points(args.scene)
+
     cfg = TrainConfig(
         max_steps=args.steps,
         mode=args.mode,
         strategy=args.strategy,
+        means_lr_final=args.means_lr_final,
+        pose_opt=args.pose_opt,
+        depth_loss=args.depth_loss,
+        post_processing=args.post_processing,
     )
-    train(frames, points, colors, cfg, output_ply=args.output)
+    save_steps = (args.steps,) if args.checkpoint_dir is not None else ()
+    eval_steps = (args.steps,) if val_frames else ()
+    train(
+        frames,
+        points,
+        colors,
+        cfg,
+        val_frames=val_frames,
+        output_ply=args.output,
+        checkpoint_dir=args.checkpoint_dir,
+        resume_from=args.resume_from,
+        save_steps=save_steps,
+        eval_steps=eval_steps,
+    )
 
 
 __all__ = ["TrainConfig", "Trainer", "create_splats_from_points", "main", "train"]

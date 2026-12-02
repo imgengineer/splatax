@@ -1,0 +1,625 @@
+"""P2 tests: COLMAP all-camera/normalize/depth, EndoNeRF, Orbax checkpoints, metrics, pose/appearance opt, benchmarks."""
+
+from __future__ import annotations
+
+import math
+import struct
+import sys
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from PIL import Image
+
+from splatax import LPIPS, compute_image_metrics, lpips, psnr, rasterization, ssim
+from splatax.data import ColmapCamera, Frame
+from splatax.io_manager import (
+    ColmapDataset,
+    ColmapParser,
+    EndoNeRFDataset,
+    EndoNeRFParser,
+    compute_undistort_maps,
+    load_colmap_binary,
+    load_colmap_text,
+)
+from splatax.training import (
+    TrainConfig,
+    Trainer,
+    create_splats_from_points,
+    exponential_lr_decay,
+    train,
+)
+
+_EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
+_BENCH_DIR = _EXAMPLES_DIR / "benchmarks"
+for _p in (_EXAMPLES_DIR, _BENCH_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import bench_dataset  # noqa: E402
+import bench_throughput  # noqa: E402
+import dynamic_surgical_trainer  # noqa: E402
+
+
+def _write_dummy_rgb(path: Path, width: int, height: int, seed: int = 0) -> None:
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    img = np.stack(
+        [
+            (xx / max(width - 1, 1)) * 200.0 + rng.uniform(0, 20, size=(height, width)),
+            (yy / max(height - 1, 1)) * 200.0 + rng.uniform(0, 20, size=(height, width)),
+            np.full((height, width), 120.0, dtype=np.float32),
+        ],
+        axis=-1,
+    )
+    Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)).save(path)
+
+
+def _write_colmap_binary_scene(
+    root: Path,
+    cameras: list[tuple[int, int, int, int, tuple[float, ...]]],
+    images: list[tuple[int, tuple[float, ...], tuple[float, ...], int, str]],
+    points: list[
+        tuple[int, tuple[float, float, float], tuple[int, int, int], list[tuple[int, int]]]
+    ],
+) -> None:
+    (root / "images").mkdir(parents=True, exist_ok=True)
+    sparse = root / "sparse" / "0"
+    sparse.mkdir(parents=True, exist_ok=True)
+
+    with (sparse / "cameras.bin").open("wb") as fid:
+        fid.write(struct.pack("<Q", len(cameras)))
+        for cid, model_id, w, h, params in cameras:
+            fid.write(struct.pack("<iiQQ", cid, model_id, w, h))
+            fid.write(struct.pack("<" + "d" * len(params), *params))
+
+    with (sparse / "images.bin").open("wb") as fid:
+        fid.write(struct.pack("<Q", len(images)))
+        for img_id, qvec, tvec, cid, name in images:
+            fid.write(struct.pack("<idddddddi", img_id, *qvec, *tvec, cid))
+            fid.write(name.encode("utf-8") + b"\0")
+            fid.write(struct.pack("<Q", 0))
+
+    with (sparse / "points3D.bin").open("wb") as fid:
+        fid.write(struct.pack("<Q", len(points)))
+        for pid, xyz, rgb, track in points:
+            fid.write(struct.pack("<QdddBBBd", pid, *xyz, *rgb, 0.25))
+            fid.write(struct.pack("<Q", len(track)))
+            for img_id, pt2d_idx in track:
+                fid.write(struct.pack("<ii", img_id, pt2d_idx))
+
+
+@pytest.mark.parametrize(
+    "model_id,model_name,params,expected_cam_model",
+    [
+        (0, "SIMPLE_PINHOLE", (48.0, 24.0, 16.0), "pinhole"),
+        (1, "PINHOLE", (48.0, 50.0, 24.0, 16.0), "pinhole"),
+        (2, "SIMPLE_RADIAL", (48.0, 24.0, 16.0, -0.05), "pinhole"),
+        (3, "RADIAL", (48.0, 24.0, 16.0, -0.04, 0.01), "pinhole"),
+        (4, "OPENCV", (48.0, 50.0, 24.0, 16.0, -0.04, 0.01, 0.001, -0.001), "pinhole"),
+        (5, "OPENCV_FISHEYE", (36.0, 36.0, 24.0, 16.0, -0.02, 0.005, 0.0, 0.0), "fisheye"),
+        (
+            6,
+            "FULL_OPENCV",
+            (48.0, 50.0, 24.0, 16.0, -0.03, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            "pinhole",
+        ),
+    ],
+)
+def test_colmap_all_camera_models_txt_and_bin_and_undistort(
+    tmp_path: Path,
+    model_id: int,
+    model_name: str,
+    params: tuple[float, ...],
+    expected_cam_model: str,
+):
+    w, h = 48, 32
+    # Binary scene
+    bin_dir = tmp_path / f"bin_{model_name}"
+    _write_colmap_binary_scene(
+        bin_dir,
+        cameras=[(1, model_id, w, h, params)],
+        images=[(1, (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 3.0), 1, "img_0.png")],
+        points=[(1, (0.0, 0.0, 0.0), (128, 128, 128), [(1, 0)])],
+    )
+    _write_dummy_rgb(bin_dir / "images" / "img_0.png", w, h, seed=model_id)
+
+    # Text scene
+    txt_dir = tmp_path / f"txt_{model_name}"
+    (txt_dir / "images").mkdir(parents=True)
+    (txt_dir / "sparse" / "0").mkdir(parents=True)
+    _write_dummy_rgb(txt_dir / "images" / "img_0.png", w, h, seed=model_id)
+    p_str = " ".join(str(x) for x in params)
+    (txt_dir / "sparse" / "0" / "cameras.txt").write_text(f"1 {model_name} {w} {h} {p_str}\n")
+    (txt_dir / "sparse" / "0" / "images.txt").write_text("1 1 0 0 0 0 0 3 1 img_0.png\n\n")
+    (txt_dir / "sparse" / "0" / "points3D.txt").write_text("1 0 0 0 128 128 128 0.2 1 0\n")
+
+    frames_bin = load_colmap_binary(bin_dir, undistort=False)
+    frames_txt = load_colmap_text(txt_dir, undistort=False)
+    assert len(frames_bin) == 1 and len(frames_txt) == 1
+    assert frames_bin[0].camera.camera_model == expected_cam_model
+    assert frames_txt[0].camera.camera_model == expected_cam_model
+    assert frames_bin[0].camera.colmap_model == model_name
+    np.testing.assert_allclose(frames_bin[0].camera.K, frames_txt[0].camera.K, atol=1e-5)
+
+    # Parser with undistortion=True must produce pinhole cameras & valid decoded images
+    parser_u = ColmapParser(bin_dir, factor=1, normalize=False, test_every=8, undistort=True)
+    ds_u = ColmapDataset(parser_u, split="all")
+    sample = ds_u[0]
+    assert sample["camera_model"] == "pinhole"
+    assert sample["image"].shape[:2] == (parser_u.imsize_dict[1][1], parser_u.imsize_dict[1][0])
+    assert sample["image"].shape[2] == 3
+    assert np.all(np.isfinite(sample["image"]))
+
+    # Direct compute_undistort_maps sanity on identity distortion
+    mapx, mapy, K_u, roi, mask = compute_undistort_maps(
+        frames_bin[0].camera.K, w, h, "pinhole", None, None
+    )
+    assert roi == (0, 0, w, h) and mask is None
+    np.testing.assert_allclose(K_u, frames_bin[0].camera.K, atol=1e-6)
+    assert mapx.shape == (h, w) and mapy.shape == (h, w)
+
+
+def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
+    scene_dir = bench_dataset.build_synthetic_colmap_scene(
+        tmp_path / "syn", num_views=12, width=48, height=48, num_gt_splats=40, seed=5
+    )
+    parser = ColmapParser(scene_dir, factor=1, normalize=True, test_every=4, undistort=True)
+    assert parser.transform.shape == (4, 4)
+    assert not np.allclose(parser.transform, np.eye(4))
+    assert parser.scene_scale > 0.0
+
+    ds_train = ColmapDataset(parser, split="train", load_depths=True)
+    ds_val = ColmapDataset(parser, split="val", load_depths=False)
+    ds_all = ColmapDataset(parser, split="all")
+    assert len(ds_train) == 9
+    assert len(ds_val) == 3
+    assert len(ds_all) == 12
+
+    s0 = ds_train[0]
+    assert s0["points"].ndim == 2 and s0["points"].shape[1] == 2
+    assert s0["depths"].ndim == 1 and s0["depths"].shape[0] == s0["points"].shape[0]
+    assert s0["depths"].shape[0] > 0
+    assert np.all(s0["depths"] > 0.0)
+    assert np.all((s0["points"][:, 0] >= 0.0) & (s0["points"][:, 0] < 48.0))
+    assert np.all((s0["points"][:, 1] >= 0.0) & (s0["points"][:, 1] < 48.0))
+
+    frames = ds_train.to_frames()
+    assert len(frames) == 9
+    assert frames[0].depth_points is not None and frames[0].depth_values is not None
+
+
+def test_endonerf_parser_dataset_and_dynamic_surgical_trainer(tmp_path: Path):
+    endo_dir = tmp_path / "endonerf_sample"
+    for sub in ("images", "depth", "masks"):
+        (endo_dir / sub).mkdir(parents=True)
+
+    n_frames, H, W = 6, 32, 32
+    focal = 36.0
+    poses_bounds = np.zeros((n_frames, 17), dtype=np.float32)
+    for i in range(n_frames):
+        # LLFF 3x4 pose [down, right, back | t]
+        c2w_llff = np.array(
+            [
+                [0.0, 1.0, 0.0, 0.05 * i],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, -2.5],
+            ],
+            dtype=np.float32,
+        )
+        hwf = np.array([[H], [W], [focal]], dtype=np.float32)
+        poses_bounds[i, :15] = np.concatenate([c2w_llff, hwf], axis=1).reshape(-1)
+        poses_bounds[i, 15:] = [0.5, 5.0]
+
+        _write_dummy_rgb(endo_dir / "images" / f"{i:06d}.png", W, H, seed=i)
+        depth_u8 = np.full((H, W), 3, dtype=np.uint8)
+        Image.fromarray(depth_u8).save(endo_dir / "depth" / f"{i:06d}.png")
+        # On-disk: 255 = tool (bottom-right), 0 = tissue
+        mask_u8 = np.zeros((H, W), dtype=np.uint8)
+        mask_u8[24:, 24:] = 255
+        Image.fromarray(mask_u8).save(endo_dir / "masks" / f"{i:06d}.png")
+
+    np.save(endo_dir / "poses_bounds.npy", poses_bounds)
+
+    # SCARED stub must raise NotImplementedError
+    with pytest.raises(NotImplementedError):
+        EndoNeRFParser(endo_dir, dataset_type="scared")
+
+    parser = EndoNeRFParser(endo_dir, dataset_type="endonerf", test_every=3)
+    assert parser.height == H and parser.width == W and abs(parser.focal - focal) < 1e-5
+    assert parser.test_idxs == [1, 4]
+    assert parser.train_idxs == [0, 2, 3, 5]
+
+    ds_train = EndoNeRFDataset(parser, split="train")
+    item0 = ds_train[0]
+    assert item0["image"].shape == (H, W, 3)
+    assert item0["depth"].shape == (H, W)
+    # Inverted tissue-include mask: tool region = 0, tissue region = 1
+    assert float(item0["mask"][0, 0]) == 1.0
+    assert float(item0["mask"][28, 28]) == 0.0
+
+    # Non-binary mask rejected
+    bad_dir = tmp_path / "endonerf_bad"
+    for sub in ("images", "depth", "masks"):
+        (bad_dir / sub).mkdir(parents=True)
+    np.save(bad_dir / "poses_bounds.npy", poses_bounds[:1])
+    _write_dummy_rgb(bad_dir / "images" / "000000.png", W, H, seed=0)
+    Image.fromarray(np.full((H, W), 2, dtype=np.uint8)).save(bad_dir / "depth" / "000000.png")
+    Image.fromarray(np.full((H, W), 127, dtype=np.uint8)).save(bad_dir / "masks" / "000000.png")
+    with pytest.raises(ValueError, match="binary"):
+        EndoNeRFParser(bad_dir)
+
+    # End-to-end dynamic_surgical_trainer on real EndoNeRF directory
+    res = dynamic_surgical_trainer.run_dynamic_training(
+        dynamic_surgical_trainer.Config(
+            data_dir=endo_dir,
+            coarse_steps=2,
+            fine_steps=2,
+            init_max_points=64,
+            log_every=10,
+        )
+    )
+    assert math.isfinite(res["loss"]) and res["num_gaussians"] > 0
+
+
+def test_means_lr_exponential_decay_zero_recompilation():
+    lr0 = exponential_lr_decay(0, 1.6e-4, 1.6e-6, 1000)
+    lr_mid = exponential_lr_decay(500, 1.6e-4, 1.6e-6, 1000)
+    lr_end = exponential_lr_decay(1000, 1.6e-4, 1.6e-6, 1000)
+    assert math.isclose(lr0, 1.6e-4, rel_tol=1e-6)
+    assert math.isclose(lr_mid, 1.6e-5, rel_tol=1e-6)
+    assert math.isclose(lr_end, 1.6e-6, rel_tol=1e-6)
+
+    rng = np.random.default_rng(7)
+    pts = jnp.asarray(rng.uniform(-0.5, 0.5, size=(32, 3)), dtype=jnp.float32)
+    pts = pts.at[:, 2].set(3.0)
+    cols = jnp.asarray(rng.uniform(0.1, 0.9, size=(32, 3)), dtype=jnp.float32)
+    scene = create_splats_from_points(pts, cols, sh_degree=1)
+    cfg = TrainConfig(
+        max_steps=10,
+        sh_degree=1,
+        sh_degree_interval=100,
+        means_lr=1.6e-4,
+        means_lr_final=1.6e-6,
+        use_bucketing=True,
+        bucket_min_size=64,
+    )
+    tr = Trainer(scene, cfg, scene_scale=2.0)
+    vm = jnp.eye(4, dtype=jnp.float32)[None]
+    K = jnp.array([[[48.0, 0.0, 16.0], [0.0, 48.0, 16.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
+    tgt = jnp.full((1, 32, 32, 3), 0.5, dtype=jnp.float32)
+
+    lrs_seen = []
+    for s in range(5):
+        tr.train_step(s, vm, K, tgt)
+        lrs_seen.append(float(tr.optimizers["means"].param_groups[0]["lr"]))
+    assert lrs_seen[0] > lrs_seen[2] > lrs_seen[4]
+    assert math.isclose(lrs_seen[0], 3.2e-4, rel_tol=1e-5)
+    # Updating dynamic scalar LR must NOT trigger XLA recompilation!
+    assert len(tr._jit_step_cache) == 1
+
+
+@pytest.mark.parametrize("strategy", ["default", "mcmc"])
+def test_orbax_checkpoint_save_and_resume_exact_parity(tmp_path: Path, strategy: str):
+    rng = np.random.default_rng(123)
+    pts = jnp.asarray(rng.uniform(-0.5, 0.5, size=(48, 3)), dtype=jnp.float32)
+    pts = pts.at[:, 2].set(jnp.asarray(rng.uniform(2.5, 4.0, size=(48,)), dtype=jnp.float32))
+    cols = jnp.asarray(rng.uniform(0.1, 0.9, size=(48, 3)), dtype=jnp.float32)
+    vm = jnp.eye(4, dtype=jnp.float32)[None]
+    K = jnp.array([[[48.0, 0.0, 16.0], [0.0, 48.0, 16.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
+    tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 32, 32, 3)), dtype=jnp.float32)
+
+    cfg = TrainConfig(
+        max_steps=10,
+        sh_degree=1,
+        strategy=strategy,  # type: ignore[arg-type]
+        means_lr_final=1.6e-5,
+        use_bucketing=True,
+        bucket_min_size=64,
+    )
+    tr_cont = Trainer(create_splats_from_points(pts, cols, sh_degree=1), cfg)
+    tr_split = Trainer(create_splats_from_points(pts, cols, sh_degree=1), cfg)
+
+    for s in range(3):
+        tr_cont.train_step(s, vm, K, tgt)
+        tr_split.train_step(s, vm, K, tgt)
+
+    ckpt_path = tmp_path / f"orbax_{strategy}"
+    tr_split.save_checkpoint(ckpt_path, step=2)
+
+    # Restore into a fresh trainer initialized with DIFFERENT Gaussian count (16 vs 48)
+    tr_resumed = Trainer(create_splats_from_points(pts[:16], cols[:16], sh_degree=1), cfg)
+    loaded_step = tr_resumed.load_checkpoint(ckpt_path)
+    assert loaded_step == 2
+    assert tr_resumed.scene.num_gaussians() == 48
+
+    for s in range(3, 6):
+        m_c = tr_cont.train_step(s, vm, K, tgt)
+        m_r = tr_resumed.train_step(s, vm, K, tgt)
+        np.testing.assert_allclose(m_r["loss"], m_c["loss"], atol=1e-5, rtol=1e-5)
+
+    tr_cont.sync_bucket()
+    tr_resumed.sync_bucket()
+    for k in ("means", "scales", "quats", "opacities", "sh0", "shN"):
+        np.testing.assert_allclose(
+            np.asarray(tr_resumed.scene.splats[k].get_value()),
+            np.asarray(tr_cont.scene.splats[k].get_value()),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+
+def test_metrics_psnr_ssim_lpips_and_trainer_evaluate(tmp_path: Path):
+    rng = np.random.default_rng(77)
+    img = jnp.asarray(rng.uniform(0.1, 0.9, size=(32, 32, 3)), dtype=jnp.float32)
+    noisy_small = jnp.clip(
+        img + jnp.asarray(rng.normal(0.0, 0.03, img.shape), jnp.float32), 0.0, 1.0
+    )
+    noisy_large = jnp.clip(
+        img + jnp.asarray(rng.normal(0.0, 0.18, img.shape), jnp.float32), 0.0, 1.0
+    )
+
+    # Exact identity properties
+    assert float(psnr(img, img)) >= 99.0
+    assert abs(float(ssim(img, img)) - 1.0) < 1e-5
+    for net in ("alex", "vgg"):
+        d0 = float(lpips(img, img, net=net))  # type: ignore[arg-type]
+        d1 = float(lpips(img, noisy_small, net=net))  # type: ignore[arg-type]
+        d2 = float(lpips(img, noisy_large, net=net))  # type: ignore[arg-type]
+        d1_sym = float(lpips(noisy_small, img, net=net))  # type: ignore[arg-type]
+        assert d0 == pytest.approx(0.0, abs=1e-6)
+        assert abs(d1 - d1_sym) < 1e-6
+        assert 0.0 < d1 < d2
+
+    # Smooth differentiability under jax.grad
+    g = jax.grad(lambda x: lpips(x, noisy_small, net="alex"))(img)
+    assert bool(jnp.all(jnp.isfinite(g))) and float(jnp.linalg.norm(g)) > 0.0
+
+    # Color-corrected metrics
+    shifted = jnp.clip(img * 0.7 + 0.1, 0.0, 1.0)
+    m_cc = compute_image_metrics(shifted, img, color_correct=True, lpips_fn=LPIPS("alex"))
+    assert m_cc["cc_psnr"] > m_cc["psnr"] + 5.0
+    assert m_cc["cc_lpips"] < m_cc["lpips"]
+
+    # Trainer.evaluate
+    img_path = tmp_path / "val.png"
+    Image.fromarray(np.clip(np.rint(np.asarray(img) * 255.0), 0, 255).astype(np.uint8)).save(
+        img_path
+    )
+    cam = ColmapCamera(np.eye(4, dtype=np.float32), 40.0, 40.0, 16.0, 16.0, 32, 32)
+    pts = jnp.array(
+        [[0.0, 0.0, 3.0], [0.2, -0.1, 3.2], [-0.2, 0.2, 2.8], [0.1, 0.1, 3.1]], jnp.float32
+    )
+    cols = jnp.full((4, 3), 0.5, dtype=jnp.float32)
+    tr = Trainer(create_splats_from_points(pts, cols, sh_degree=1), TrainConfig(sh_degree=1))
+    ev = tr.evaluate([Frame(img_path, cam)], color_correct=True)
+    for k in ("psnr", "ssim", "lpips", "cc_psnr", "cc_ssim", "cc_lpips", "render_time_ms"):
+        assert k in ev and math.isfinite(ev[k])
+
+
+def test_trainer_pose_opt_recovers_perturbed_extrinsics():
+    # Ground-truth Gaussian cluster rendered from known camera
+    key = jax.random.PRNGKey(31)
+    k1, k2, k3 = jax.random.split(key, 3)
+    n = 36
+    gt_means = jax.random.uniform(k1, (n, 3), minval=-0.6, maxval=0.6)
+    gt_means = gt_means.at[:, 2].set(jax.random.uniform(k2, (n,), minval=1.5, maxval=4.8))
+    gt_cols = jax.random.uniform(k3, (n, 3), minval=0.1, maxval=0.9)
+    scene = create_splats_from_points(
+        gt_means, gt_cols, sh_degree=0, init_opacity=0.85, init_scale=1.2
+    )
+    W, H = 48, 48
+    K = jnp.array([[[56.0, 0.0, 24.0], [0.0, 56.0, 24.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
+    vm_gt = jnp.eye(4, dtype=jnp.float32)[None]
+
+    # Render exact GT target
+    gt_rgb, _, _ = rasterization(
+        scene.splats["means"].get_value(),
+        scene.splats["quats"].get_value(),
+        jnp.exp(scene.splats["scales"].get_value()),
+        jax.nn.sigmoid(scene.splats["opacities"].get_value()),
+        (scene.splats["sh0"].get_value(), scene.splats["shN"].get_value()),
+        vm_gt,
+        K,
+        W,
+        H,
+        sh_degree=0,
+        packed=False,
+    )
+
+    # Perturb camera translation so loss is initially high, freeze splats with lr=0
+    vm_noisy = vm_gt.at[0, 0, 3].set(0.18).at[0, 1, 3].set(-0.12)
+    cfg = TrainConfig(
+        max_steps=60,
+        sh_degree=0,
+        means_lr=0.0,
+        scales_lr=0.0,
+        quats_lr=0.0,
+        opacities_lr=0.0,
+        sh0_lr=0.0,
+        shN_lr=0.0,
+        pose_opt=True,
+        pose_opt_lr=2.5e-2,
+        pose_opt_reg=0.0,
+    )
+    tr = Trainer(scene, cfg, num_views=1)
+    idx0 = jnp.array([0], dtype=jnp.int32)
+    err_before = float(jnp.linalg.norm(vm_noisy[0, :3, 3] - vm_gt[0, :3, 3]))
+    losses = []
+    for s in range(55):
+        m = tr.train_step(s, vm_noisy, K, gt_rgb, image_ids=idx0)
+        losses.append(float(m["loss"]))
+
+    assert tr.pose_module is not None
+    vm_recovered = tr.pose_module.apply_to_viewmats(vm_noisy, idx0)
+    err_after = float(jnp.linalg.norm(vm_recovered[0, :3, 3] - vm_gt[0, :3, 3]))
+    assert losses[-1] < losses[0] * 0.35
+    assert err_after < err_before * 0.5
+
+
+@pytest.mark.parametrize("post_mode", ["bilateral_grid", "ppisp"])
+def test_trainer_bilateral_grid_and_ppisp_compensate_color_shift(tmp_path: Path, post_mode: str):
+    key = jax.random.PRNGKey(88)
+    k1, k2, k3 = jax.random.split(key, 3)
+    n = 32
+    pts = jax.random.uniform(k1, (n, 3), minval=-0.5, maxval=0.5)
+    pts = pts.at[:, 2].set(jax.random.uniform(k2, (n,), minval=2.5, maxval=3.5))
+    cols = jax.random.uniform(k3, (n, 3), minval=0.2, maxval=0.8)
+    scene = create_splats_from_points(pts, cols, sh_degree=0, init_opacity=0.85, init_scale=1.3)
+    W, H = 40, 40
+    K = jnp.array([[[48.0, 0.0, 20.0], [0.0, 48.0, 20.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
+    vm = jnp.eye(4, dtype=jnp.float32)[None]
+
+    base_rgb, _, _ = rasterization(
+        scene.splats["means"].get_value(),
+        scene.splats["quats"].get_value(),
+        jnp.exp(scene.splats["scales"].get_value()),
+        jax.nn.sigmoid(scene.splats["opacities"].get_value()),
+        (scene.splats["sh0"].get_value(), scene.splats["shN"].get_value()),
+        vm,
+        K,
+        W,
+        H,
+        sh_degree=0,
+        packed=False,
+    )
+    # Apply global exposure + channel tint to simulate uncalibrated camera view
+    shifted_target = jnp.clip(
+        base_rgb * jnp.array([1.35, 0.85, 0.70], dtype=jnp.float32) + 0.05, 0.0, 1.0
+    )
+
+    cfg = TrainConfig(
+        max_steps=30,
+        sh_degree=0,
+        means_lr=0.0,
+        scales_lr=0.0,
+        quats_lr=0.0,
+        opacities_lr=0.0,
+        sh0_lr=0.0,
+        shN_lr=0.0,
+        post_processing=post_mode,  # type: ignore[arg-type]
+        bilateral_grid_lr=2e-2,
+        bilateral_grid_tv_weight=0.5,
+        ppisp_lr=3e-2,
+        ppisp_reg_weight=1e-3,
+    )
+    tr = Trainer(scene, cfg, num_views=1, num_cameras=1)
+    idx0 = jnp.array([0], dtype=jnp.int32)
+    losses = [
+        float(tr.train_step(s, vm, K, shifted_target, image_ids=idx0, camera_ids=idx0)["loss"])
+        for s in range(25)
+    ]
+    assert losses[-1] < losses[0] * 0.45
+
+    # Verify Orbax checkpoint round-trip preserves auxiliary module state
+    ckpt = tmp_path / f"ckpt_{post_mode}"
+    tr.save_checkpoint(ckpt, step=24)
+    tr2 = Trainer(
+        create_splats_from_points(pts, cols, sh_degree=0), cfg, num_views=1, num_cameras=1
+    )
+    assert tr2.load_checkpoint(ckpt) == 24
+    l_after = float(
+        tr2.train_step(25, vm, K, shifted_target, image_ids=idx0, camera_ids=idx0)["loss"]
+    )
+    assert math.isfinite(l_after) and l_after < losses[0] * 0.5
+
+
+def test_trainer_sparse_depth_loss_and_train_resume(tmp_path: Path):
+    syn_dir = bench_dataset.build_synthetic_colmap_scene(
+        tmp_path / "syn_depth", num_views=8, width=32, height=32, num_gt_splats=28, seed=19
+    )
+    parser = ColmapParser(syn_dir, factor=1, normalize=True, test_every=4)
+    train_frames = ColmapDataset(parser, split="train", load_depths=True).to_frames()
+    val_frames = ColmapDataset(parser, split="val").to_frames()
+    pts = jnp.asarray(parser.points, dtype=jnp.float32)
+    cols = jnp.asarray(parser.points_rgb, dtype=jnp.float32) / 255.0
+
+    ckpt_dir = tmp_path / "ckpts"
+    cfg = TrainConfig(
+        max_steps=4,
+        sh_degree=1,
+        depth_loss=True,
+        depth_lambda=0.05,
+        means_lr_final=1.6e-5,
+    )
+    tr1 = train(
+        train_frames,
+        pts,
+        cols,
+        cfg,
+        val_frames=val_frames,
+        checkpoint_dir=ckpt_dir,
+        save_steps=(4,),
+        eval_steps=(4,),
+        log_every=2,
+    )
+    assert (ckpt_dir / "step_000004" / "metadata.json").exists()
+    assert tr1.last_eval_metrics is not None and math.isfinite(tr1.last_eval_metrics["psnr"])
+
+    # Resume for 2 more steps from Orbax checkpoint
+    cfg2 = TrainConfig(
+        max_steps=6,
+        sh_degree=1,
+        depth_loss=True,
+        depth_lambda=0.05,
+        means_lr_final=1.6e-5,
+    )
+    tr2 = train(
+        train_frames,
+        pts,
+        cols,
+        cfg2,
+        val_frames=val_frames,
+        resume_from=ckpt_dir / "step_000004",
+        eval_steps=(6,),
+        log_every=2,
+    )
+    assert tr2.last_eval_metrics is not None and math.isfinite(tr2.last_eval_metrics["lpips"])
+
+
+def test_benchmarks_cli_smoke(tmp_path: Path):
+    res_dir = tmp_path / "bench_ds"
+    rows = bench_dataset.main(
+        [
+            "--synthetic",
+            "--steps",
+            "6",
+            "--sh-degree",
+            "1",
+            "--result-dir",
+            str(res_dir),
+        ]
+    )
+    assert len(rows) == 1
+    assert (res_dir / "summary.json").exists()
+    assert (res_dir / "summary.md").exists()
+    assert (res_dir / "synthetic" / "ckpts" / "step_000006" / "metadata.json").exists()
+
+    # Eval-only reload from Orbax checkpoint
+    rows_eval = bench_dataset.main(
+        [
+            "--synthetic",
+            "--steps",
+            "6",
+            "--sh-degree",
+            "1",
+            "--result-dir",
+            str(res_dir),
+            "--eval-only",
+        ]
+    )
+    assert math.isfinite(rows_eval[0]["psnr"])
+
+    # Throughput quick smoke (kernels suite, 1 iter)
+    out_json = tmp_path / "throughput.json"
+    report = bench_throughput.run_benchmark(
+        suites=["kernels"],
+        backends=["jax"],
+        quick=True,
+        warmup=1,
+        iters=1,
+        output_json=out_json,
+    )
+    assert out_json.exists() and len(report["results"]["kernels"]) == 3

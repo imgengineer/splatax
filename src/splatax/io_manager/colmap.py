@@ -1,16 +1,75 @@
+"""COLMAP scene, camera, sparse point-cloud, and sparse depth loader.
+
+Supports both binary (``.bin``) and text (``.txt``) COLMAP reconstructions with
+zero ``pycolmap`` or OpenCV dependencies across all standard camera models:
+``SIMPLE_PINHOLE``, ``PINHOLE``, ``SIMPLE_RADIAL``, ``RADIAL``, ``OPENCV``,
+``OPENCV_FISHEYE``, and ``FULL_OPENCV``.
+"""
+
+from __future__ import annotations
+
 import struct
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO, Literal
 
 import jax.numpy as jnp
 import numpy as np
 from PIL import Image
 
-from ..data import ColmapCamera, Frame
+from ..data import ColmapCamera, Frame, _qvec_to_rotmat, remap_image_bilinear
+from .normalize import (
+    align_principal_axes,
+    similarity_from_cameras,
+    transform_cameras,
+    transform_points,
+)
+
+# COLMAP binary camera model ID -> (model_name, num_params)
+_COLMAP_MODEL_BY_ID: dict[int, tuple[str, int]] = {
+    0: ("SIMPLE_PINHOLE", 3),
+    1: ("PINHOLE", 4),
+    2: ("SIMPLE_RADIAL", 4),
+    3: ("RADIAL", 5),
+    4: ("OPENCV", 8),
+    5: ("OPENCV_FISHEYE", 8),
+    6: ("FULL_OPENCV", 12),
+}
 
 
-def _records(path: Path):
+@dataclass(frozen=True)
+class _ParsedCamera:
+    camera_id: int
+    colmap_model: str
+    camera_model: str  # "pinhole" or "fisheye"
+    width: int
+    height: int
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    radial_coeffs: np.ndarray | None
+    tangential_coeffs: np.ndarray | None
+
+    @property
+    def has_distortion(self) -> bool:
+        has_r = self.radial_coeffs is not None and bool(np.any(self.radial_coeffs != 0.0))
+        has_t = self.tangential_coeffs is not None and bool(np.any(self.tangential_coeffs != 0.0))
+        return has_r or has_t or self.camera_model == "fisheye"
+
+    @property
+    def K(self) -> np.ndarray:
+        return np.array(
+            [
+                [self.fx, 0.0, self.cx],
+                [0.0, self.fy, self.cy],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+
+
+def _records(path: Path) -> list[str]:
     return [
         line.strip()
         for line in path.read_text().splitlines()
@@ -23,44 +82,148 @@ def _sparse_dir(scene_dir: Path) -> Path:
     return sparse if sparse.exists() else scene_dir / "sparse"
 
 
-def _scaled_intrinsics(
+def _parse_camera_params(
+    camera_id: int,
     model: str,
     width: int,
     height: int,
     params: tuple[float, ...] | list[float],
-    downsample: int,
-):
-    if model == "PINHOLE":
-        fx, fy, cx, cy = params
-    elif model == "SIMPLE_PINHOLE":
-        focal, cx, cy = params
-        fx = fy = focal
+    downsample: float = 1.0,
+) -> _ParsedCamera:
+    model = str(model).upper()
+    p = [float(x) for x in params]
+    radial: np.ndarray | None = None
+    tangential: np.ndarray | None = None
+    camera_model = "pinhole"
+
+    if model == "SIMPLE_PINHOLE":
+        fx = fy = p[0]
+        cx, cy = p[1], p[2]
+    elif model == "PINHOLE":
+        fx, fy, cx, cy = p[0], p[1], p[2], p[3]
+    elif model == "SIMPLE_RADIAL":
+        fx = fy = p[0]
+        cx, cy = p[1], p[2]
+        radial = np.array([p[3], 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        tangential = np.zeros((2,), dtype=np.float32)
+    elif model == "RADIAL":
+        fx = fy = p[0]
+        cx, cy = p[1], p[2]
+        radial = np.array([p[3], p[4], 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        tangential = np.zeros((2,), dtype=np.float32)
+    elif model == "OPENCV":
+        fx, fy, cx, cy = p[0], p[1], p[2], p[3]
+        radial = np.array([p[4], p[5], 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        tangential = np.array([p[6], p[7]], dtype=np.float32)
+    elif model == "OPENCV_FISHEYE":
+        fx, fy, cx, cy = p[0], p[1], p[2], p[3]
+        radial = np.array([p[4], p[5], p[6], p[7]], dtype=np.float32)
+        tangential = None
+        camera_model = "fisheye"
+    elif model == "FULL_OPENCV":
+        fx, fy, cx, cy = p[0], p[1], p[2], p[3]
+        radial = np.array([p[4], p[5], p[8], p[9], p[10], p[11]], dtype=np.float32)
+        tangential = np.array([p[6], p[7]], dtype=np.float32)
     else:
-        raise ValueError(f"use an undistorted PINHOLE model, got {model}")
+        raise ValueError(
+            f"Unsupported COLMAP camera model {model!r}. Supported: "
+            "SIMPLE_PINHOLE, PINHOLE, SIMPLE_RADIAL, RADIAL, OPENCV, OPENCV_FISHEYE, FULL_OPENCV."
+        )
+
     new_width = max(1, round(width / downsample))
     new_height = max(1, round(height / downsample))
     scale_x, scale_y = new_width / width, new_height / height
-    return (
-        new_width,
-        new_height,
-        fx * scale_x,
-        fy * scale_y,
-        cx * scale_x,
-        cy * scale_y,
+    return _ParsedCamera(
+        camera_id=int(camera_id),
+        colmap_model=model,
+        camera_model=camera_model,
+        width=new_width,
+        height=new_height,
+        fx=fx * scale_x,
+        fy=fy * scale_y,
+        cx=cx * scale_x,
+        cy=cy * scale_y,
+        radial_coeffs=radial,
+        tangential_coeffs=tangential,
     )
 
 
-def _frame(
-    scene_dir: Path,
-    name: str,
-    qvec,
-    tvec,
-    camera_id: int,
-    intrinsics: dict[int, tuple],
-) -> Frame:
-    width, height, fx, fy, cx, cy = intrinsics[camera_id]
-    camera = ColmapCamera.from_colmap(qvec, tvec, fx, fy, cx, cy, width, height)
-    return Frame(scene_dir / "images" / name, camera)
+def compute_undistort_maps(
+    K: np.ndarray,
+    width: int,
+    height: int,
+    camera_model: str,
+    radial_coeffs: np.ndarray | None = None,
+    tangential_coeffs: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int], np.ndarray | None]:
+    """Compute pure-NumPy undistortion remap tables, updated ``K``, ROI, and valid mask.
+
+    Supports OpenCV perspective radial/tangential models (``SIMPLE_RADIAL``,
+    ``RADIAL``, ``OPENCV``, ``FULL_OPENCV``) and equidistant fisheye
+    (``OPENCV_FISHEYE``).
+
+    Returns:
+        ``(mapx, mapy, K_undist, roi, mask)`` where ``roi = (x, y, w, h)`` and
+        ``mask`` is ``(h, w)`` bool (or ``None`` when every pixel in ROI is valid).
+    """
+    K = np.asarray(K, dtype=np.float64)
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    grid_x, grid_y = np.meshgrid(
+        np.arange(width, dtype=np.float64),
+        np.arange(height, dtype=np.float64),
+        indexing="xy",
+    )
+    x = (grid_x - cx) / max(fx, 1e-12)
+    y = (grid_y - cy) / max(fy, 1e-12)
+
+    if camera_model == "fisheye":
+        r = np.hypot(x, y)
+        theta = np.arctan(r)
+        t2 = theta * theta
+        k = np.zeros((4,), dtype=np.float64)
+        if radial_coeffs is not None:
+            rc = np.asarray(radial_coeffs, dtype=np.float64).reshape(-1)
+            k[: min(len(rc), 4)] = rc[: min(len(rc), 4)]
+        theta_d = theta * (1.0 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))))
+        scale = np.where(r > 1e-12, theta_d / np.where(r > 1e-12, r, 1.0), 1.0)
+        xd = x * scale
+        yd = y * scale
+    else:
+        r2 = x * x + y * y
+        r4 = r2 * r2
+        r6 = r4 * r2
+        k = np.zeros((6,), dtype=np.float64)
+        if radial_coeffs is not None:
+            rc = np.asarray(radial_coeffs, dtype=np.float64).reshape(-1)
+            k[: min(len(rc), 6)] = rc[: min(len(rc), 6)]
+        p = np.zeros((2,), dtype=np.float64)
+        if tangential_coeffs is not None:
+            tc = np.asarray(tangential_coeffs, dtype=np.float64).reshape(-1)
+            p[: min(len(tc), 2)] = tc[: min(len(tc), 2)]
+        num = 1.0 + k[0] * r2 + k[1] * r4 + k[2] * r6
+        den = 1.0 + k[3] * r2 + k[4] * r4 + k[5] * r6
+        radial = num / np.where(np.abs(den) > 1e-12, den, 1.0)
+        xd = x * radial + 2.0 * p[0] * x * y + p[1] * (r2 + 2.0 * x * x)
+        yd = y * radial + p[0] * (r2 + 2.0 * y * y) + 2.0 * p[1] * x * y
+
+    mapx = (fx * xd + cx).astype(np.float32)
+    mapy = (fy * yd + cy).astype(np.float32)
+
+    valid = (mapx >= 0.0) & (mapx <= float(width - 1)) & (mapy >= 0.0) & (mapy <= float(height - 1))
+    if np.any(valid):
+        ys, xs = np.nonzero(valid)
+        x_min, x_max = int(xs.min()), int(xs.max()) + 1
+        y_min, y_max = int(ys.min()), int(ys.max()) + 1
+    else:
+        x_min, x_max, y_min, y_max = 0, width, 0, height
+
+    roi = (x_min, y_min, x_max - x_min, y_max - y_min)
+    K_undist = K.copy()
+    K_undist[0, 2] -= float(x_min)
+    K_undist[1, 2] -= float(y_min)
+    roi_mask = valid[y_min:y_max, x_min:x_max]
+    mask = None if bool(np.all(roi_mask)) else roi_mask.astype(np.bool_)
+    return mapx, mapy, K_undist, roi, mask
 
 
 def _read(fid: BinaryIO, fmt: str):
@@ -82,87 +245,291 @@ def _read_name(fid: BinaryIO) -> str:
         chars.extend(char)
 
 
-def load_colmap_text(scene_dir: str | Path, downsample: int = 1) -> list[Frame]:
-    """Load undistorted COLMAP text cameras/images and their RGB files."""
-    if downsample < 1:
-        raise ValueError("downsample must be at least 1")
-    scene_dir = Path(scene_dir)
-    sparse = _sparse_dir(scene_dir)
-    intrinsics = {}
-    for line in _records(sparse / "cameras.txt"):
+def _read_cameras_text(path: Path, downsample: float = 1.0) -> dict[int, _ParsedCamera]:
+    cameras: dict[int, _ParsedCamera] = {}
+    for line in _records(path):
         parts = line.split()
-        camera_id, model, width, height = (
-            int(parts[0]),
-            parts[1],
-            int(parts[2]),
-            int(parts[3]),
-        )
+        camera_id, model, width, height = int(parts[0]), parts[1], int(parts[2]), int(parts[3])
         params = [float(x) for x in parts[4:]]
-        intrinsics[camera_id] = _scaled_intrinsics(model, width, height, params, downsample)
+        cameras[camera_id] = _parse_camera_params(
+            camera_id, model, width, height, params, downsample
+        )
+    return cameras
+
+
+def _read_cameras_binary(path: Path, downsample: float = 1.0) -> dict[int, _ParsedCamera]:
+    cameras: dict[int, _ParsedCamera] = {}
+    with path.open("rb") as fid:
+        for _ in range(_read(fid, "Q")[0]):
+            camera_id, model_id, width, height = _read(fid, "iiQQ")
+            if model_id not in _COLMAP_MODEL_BY_ID:
+                raise ValueError(f"camera {camera_id}: unsupported COLMAP model ID {model_id}")
+            model, n_params = _COLMAP_MODEL_BY_ID[model_id]
+            params = _read(fid, "d" * n_params)
+            cameras[camera_id] = _parse_camera_params(
+                camera_id, model, width, height, params, downsample
+            )
+    return cameras
+
+
+def _read_images_text(
+    path: Path,
+) -> list[tuple[int, str, np.ndarray, np.ndarray, int, list[int]]]:
+    """Return list of ``(image_id, name, qvec, tvec, camera_id, point3d_ids)``."""
     lines = [
-        line.strip()
-        for line in (sparse / "images.txt").read_text().splitlines()
-        if not line.lstrip().startswith("#")
+        line.strip() for line in path.read_text().splitlines() if not line.lstrip().startswith("#")
     ]
     if len(lines) % 2:
         raise ValueError("COLMAP images.txt must contain two lines per image")
-    frames = []
-    for line in lines[::2]:
-        parts = line.split(maxsplit=9)
-        qvec = [float(x) for x in parts[1:5]]
-        tvec = [float(x) for x in parts[5:8]]
-        frames.append(_frame(scene_dir, parts[9], qvec, tvec, int(parts[8]), intrinsics))
-    return sorted(frames, key=lambda frame: frame.image_path.name)
+    out: list[tuple[int, str, np.ndarray, np.ndarray, int, list[int]]] = []
+    for i in range(0, len(lines), 2):
+        header = lines[i]
+        if not header:
+            continue
+        parts = header.split(maxsplit=9)
+        image_id = int(parts[0])
+        qvec = np.array([float(x) for x in parts[1:5]], dtype=np.float64)
+        tvec = np.array([float(x) for x in parts[5:8]], dtype=np.float64)
+        camera_id = int(parts[8])
+        name = parts[9]
+        p2d_tokens = lines[i + 1].split() if i + 1 < len(lines) else []
+        p3d_ids: list[int] = []
+        for k in range(2, len(p2d_tokens), 3):
+            pid = int(p2d_tokens[k])
+            if pid >= 0:
+                p3d_ids.append(pid)
+        out.append((image_id, name, qvec, tvec, camera_id, p3d_ids))
+    return out
 
 
-def load_colmap_binary(scene_dir: str | Path, downsample: int = 1) -> list[Frame]:
-    """Load undistorted COLMAP binary cameras and registered images."""
+def _read_images_binary(
+    path: Path,
+) -> list[tuple[int, str, np.ndarray, np.ndarray, int, list[int]]]:
+    """Return list of ``(image_id, name, qvec, tvec, camera_id, point3d_ids)``."""
+    out: list[tuple[int, str, np.ndarray, np.ndarray, int, list[int]]] = []
+    p2d_struct = struct.Struct("<ddq")
+    with path.open("rb") as fid:
+        for _ in range(_read(fid, "Q")[0]):
+            record = _read(fid, "idddddddi")
+            image_id = int(record[0])
+            qvec = np.array(record[1:5], dtype=np.float64)
+            tvec = np.array(record[5:8], dtype=np.float64)
+            camera_id = int(record[8])
+            name = _read_name(fid)
+            n_pts2d = int(_read(fid, "Q")[0])
+            raw_pts = fid.read(24 * n_pts2d)
+            if len(raw_pts) != 24 * n_pts2d:
+                raise ValueError("truncated COLMAP images.bin point2D records")
+            p3d_ids: list[int] = []
+            for _, _, pid in p2d_struct.iter_unpack(raw_pts):
+                if pid >= 0:
+                    p3d_ids.append(int(pid))
+            out.append((image_id, name, qvec, tvec, camera_id, p3d_ids))
+    return out
+
+
+def _read_points3d_full(
+    sparse: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, list[int]]]:
+    """Read ``(point_ids, xyz, rgb_u8, errors, image_id -> [point_idx])`` from points3D."""
+    binary = sparse / "points3D.bin"
+    text = sparse / "points3D.txt"
+    image_to_pt_indices: dict[int, list[int]] = {}
+    if binary.exists():
+        track_struct = struct.Struct("<ii")
+        with binary.open("rb") as fid:
+            count = int(_read(fid, "Q")[0])
+            point_ids = np.empty((count,), dtype=np.int64)
+            xyz = np.empty((count, 3), dtype=np.float32)
+            rgb = np.empty((count, 3), dtype=np.uint8)
+            errs = np.empty((count,), dtype=np.float32)
+            for idx in range(count):
+                rec = _read(fid, "QdddBBBd")
+                point_ids[idx] = int(rec[0])
+                xyz[idx] = rec[1:4]
+                rgb[idx] = rec[4:7]
+                errs[idx] = float(rec[7])
+                track_len = int(_read(fid, "Q")[0])
+                raw_track = fid.read(8 * track_len)
+                if len(raw_track) != 8 * track_len:
+                    raise ValueError("truncated COLMAP points3D.bin track")
+                for img_id, _ in track_struct.iter_unpack(raw_track):
+                    image_to_pt_indices.setdefault(int(img_id), []).append(idx)
+        return point_ids, xyz, rgb, errs, image_to_pt_indices
+
+    if text.exists():
+        records = _records(text)
+        count = len(records)
+        point_ids = np.empty((count,), dtype=np.int64)
+        xyz = np.empty((count, 3), dtype=np.float32)
+        rgb = np.empty((count, 3), dtype=np.uint8)
+        errs = np.empty((count,), dtype=np.float32)
+        for idx, line in enumerate(records):
+            parts = line.split()
+            point_ids[idx] = int(parts[0])
+            xyz[idx] = (float(parts[1]), float(parts[2]), float(parts[3]))
+            rgb[idx] = (int(parts[4]), int(parts[5]), int(parts[6]))
+            errs[idx] = float(parts[7])
+            for k in range(8, len(parts) - 1, 2):
+                img_id = int(parts[k])
+                image_to_pt_indices.setdefault(img_id, []).append(idx)
+        return point_ids, xyz, rgb, errs, image_to_pt_indices
+
+    return (
+        np.zeros((0,), dtype=np.int64),
+        np.zeros((0, 3), dtype=np.float32),
+        np.zeros((0, 3), dtype=np.uint8),
+        np.zeros((0,), dtype=np.float32),
+        {},
+    )
+
+
+def _parsed_cam_to_frame(
+    scene_dir: Path,
+    name: str,
+    qvec: np.ndarray,
+    tvec: np.ndarray,
+    cam: _ParsedCamera,
+    *,
+    image_id: int = 0,
+    camera_idx: int = 0,
+    undistort: bool = False,
+) -> Frame:
+    width, height = cam.width, cam.height
+    fx, fy, cx, cy = cam.fx, cam.fy, cam.cx, cam.cy
+    camera_model = cam.camera_model
+    radial = cam.radial_coeffs
+    tangential = cam.tangential_coeffs
+    undistort_maps = None
+    mask = None
+    if undistort and cam.has_distortion:
+        mapx, mapy, K_u, roi, mask = compute_undistort_maps(
+            cam.K, width, height, cam.camera_model, cam.radial_coeffs, cam.tangential_coeffs
+        )
+        fx, fy, cx, cy = float(K_u[0, 0]), float(K_u[1, 1]), float(K_u[0, 2]), float(K_u[1, 2])
+        width, height = int(roi[2]), int(roi[3])
+        camera_model = "pinhole"
+        radial = None
+        tangential = None
+        undistort_maps = (mapx, mapy, roi)
+    camera = ColmapCamera.from_colmap(
+        qvec,
+        tvec,
+        fx,
+        fy,
+        cx,
+        cy,
+        width,
+        height,
+        camera_model=camera_model,
+        colmap_model=cam.colmap_model,
+        radial_coeffs=radial,
+        tangential_coeffs=tangential,
+        camera_id=cam.camera_id,
+    )
+    return Frame(
+        image_path=scene_dir / "images" / name,
+        camera=camera,
+        image_id=image_id,
+        camera_idx=camera_idx,
+        mask=mask,
+        undistort_maps=undistort_maps,
+    )
+
+
+def load_colmap_text(
+    scene_dir: str | Path,
+    downsample: int = 1,
+    *,
+    undistort: bool = False,
+) -> list[Frame]:
+    """Load COLMAP text cameras/images across pinhole, radial, OpenCV, and fisheye models."""
     if downsample < 1:
         raise ValueError("downsample must be at least 1")
     scene_dir = Path(scene_dir)
     sparse = _sparse_dir(scene_dir)
-    model_info = {0: ("SIMPLE_PINHOLE", 3), 1: ("PINHOLE", 4)}
-    intrinsics = {}
-    with (sparse / "cameras.bin").open("rb") as fid:
-        for _ in range(_read(fid, "Q")[0]):
-            camera_id, model_id, width, height = _read(fid, "iiQQ")
-            if model_id not in model_info:
-                raise ValueError(
-                    f"camera {camera_id}: unsupported COLMAP model ID {model_id}; undistort first"
-                )
-            model, n_params = model_info[model_id]
-            params = _read(fid, "d" * n_params)
-            intrinsics[camera_id] = _scaled_intrinsics(model, width, height, params, downsample)
-
-    frames = []
-    with (sparse / "images.bin").open("rb") as fid:
-        for _ in range(_read(fid, "Q")[0]):
-            record = _read(fid, "idddddddi")
-            name = _read_name(fid)
-            fid.seek(24 * _read(fid, "Q")[0], 1)
-            frames.append(_frame(scene_dir, name, record[1:5], record[5:8], record[8], intrinsics))
-    return sorted(frames, key=lambda frame: frame.image_path.name)
+    cameras = _read_cameras_text(sparse / "cameras.txt", downsample=float(downsample))
+    cam_id_to_idx = {cid: idx for idx, cid in enumerate(sorted(cameras))}
+    images = _read_images_text(sparse / "images.txt")
+    frames = [
+        _parsed_cam_to_frame(
+            scene_dir,
+            name,
+            qvec,
+            tvec,
+            cameras[cam_id],
+            camera_idx=cam_id_to_idx[cam_id],
+            undistort=undistort,
+        )
+        for _, name, qvec, tvec, cam_id, _ in images
+    ]
+    frames = sorted(frames, key=lambda frame: frame.image_path.name)
+    return [replace(f, image_id=idx) for idx, f in enumerate(frames)]
 
 
-def load_colmap(scene_dir: str | Path, downsample: int = 1) -> list[Frame]:
+def load_colmap_binary(
+    scene_dir: str | Path,
+    downsample: int = 1,
+    *,
+    undistort: bool = False,
+) -> list[Frame]:
+    """Load COLMAP binary cameras and registered images across all supported models."""
+    if downsample < 1:
+        raise ValueError("downsample must be at least 1")
+    scene_dir = Path(scene_dir)
+    sparse = _sparse_dir(scene_dir)
+    cameras = _read_cameras_binary(sparse / "cameras.bin", downsample=float(downsample))
+    cam_id_to_idx = {cid: idx for idx, cid in enumerate(sorted(cameras))}
+    images = _read_images_binary(sparse / "images.bin")
+    frames = [
+        _parsed_cam_to_frame(
+            scene_dir,
+            name,
+            qvec,
+            tvec,
+            cameras[cam_id],
+            camera_idx=cam_id_to_idx[cam_id],
+            undistort=undistort,
+        )
+        for _, name, qvec, tvec, cam_id, _ in images
+    ]
+    frames = sorted(frames, key=lambda frame: frame.image_path.name)
+    return [replace(f, image_id=idx) for idx, f in enumerate(frames)]
+
+
+def load_colmap(
+    scene_dir: str | Path,
+    downsample: int = 1,
+    *,
+    undistort: bool = False,
+) -> list[Frame]:
     sparse = _sparse_dir(Path(scene_dir))
     if (sparse / "cameras.bin").exists() and (sparse / "images.bin").exists():
-        return load_colmap_binary(scene_dir, downsample)
-    return load_colmap_text(scene_dir, downsample)
+        return load_colmap_binary(scene_dir, downsample, undistort=undistort)
+    return load_colmap_text(scene_dir, downsample, undistort=undistort)
 
 
 def load_colmap_images(
-    scene_dir: str | Path, images: str = "images", *, resolution: int = 1
+    scene_dir: str | Path,
+    images: str = "images",
+    *,
+    resolution: int = 1,
+    undistort: bool = False,
 ) -> list[Frame]:
     """Use image dimensions and the native training resolution convention."""
     if resolution != -1 and resolution <= 0:
         raise ValueError("resolution must be -1 or positive")
     scene_dir = Path(scene_dir)
     result = []
-    for frame in load_colmap(scene_dir):
+    for frame in load_colmap(scene_dir, undistort=undistort):
         path = scene_dir / images / frame.image_path.relative_to(scene_dir / "images")
         with Image.open(path) as image:
-            width, height = image.size
+            raw_w, raw_h = image.size
+        if frame.undistort_maps is not None:
+            _, _, roi = frame.undistort_maps
+            width, height = int(roi[2]), int(roi[3])
+        else:
+            width, height = raw_w, raw_h
         if resolution in (1, 2, 4, 8):
             width, height = round(width / resolution), round(height / resolution)
         else:
@@ -195,31 +562,346 @@ def load_colmap_images(
 def load_colmap_points(scene_dir: str | Path) -> tuple[jnp.ndarray, jnp.ndarray]:
     scene_dir = Path(scene_dir)
     sparse = _sparse_dir(scene_dir)
-    binary = sparse / "points3D.bin"
-    if binary.exists():
-        with binary.open("rb") as fid:
-            count = _read(fid, "Q")[0]
-            xyz = np.empty((count, 3), dtype=np.float32)
-            rgb = np.empty((count, 3), dtype=np.float32)
-            for index in range(count):
-                record = _read(fid, "QdddBBBd")
-                xyz[index] = record[1:4]
-                rgb[index] = (
-                    record[4] / 255.0,
-                    record[5] / 255.0,
-                    record[6] / 255.0,
+    _, xyz, rgb_u8, _, _ = _read_points3d_full(sparse)
+    return jnp.asarray(xyz, dtype=jnp.float32), jnp.asarray(
+        rgb_u8.astype(np.float32) / 255.0, dtype=jnp.float32
+    )
+
+
+class ColmapParser:
+    """Full COLMAP parser matching upstream ``gsplat/examples/datasets/colmap.py:Parser``.
+
+    Features:
+    - Binary (``.bin``) and text (``.txt``) COLMAP reconstructions with zero ``pycolmap``/OpenCV deps.
+    - All standard camera models: ``SIMPLE_PINHOLE``, ``PINHOLE``, ``SIMPLE_RADIAL``,
+      ``RADIAL``, ``OPENCV``, ``OPENCV_FISHEYE``, ``FULL_OPENCV``.
+    - Optional undistortion (``undistort=True`` for classic 3DGS/2DGS) or native
+      distortion coefficient retention (``undistort=False`` for 3DGUT/Eval3D).
+    - Optional world-space normalization (camera similarity + PCA + Z-up orientation).
+    - Sparse 3D point cloud + per-image visible 3D point index mapping for depth supervision.
+    """
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        factor: int = 1,
+        normalize: bool = False,
+        test_every: int = 8,
+        undistort: bool = True,
+        images_dir: str | None = None,
+    ) -> None:
+        if factor < 1:
+            raise ValueError(f"factor must be >= 1, got {factor}")
+        if test_every < 1:
+            raise ValueError(f"test_every must be >= 1, got {test_every}")
+
+        self.data_dir = Path(data_dir)
+        self.factor = int(factor)
+        self.normalize = bool(normalize)
+        self.test_every = int(test_every)
+        self.undistort = bool(undistort)
+
+        sparse = _sparse_dir(self.data_dir)
+        if not sparse.exists():
+            raise FileNotFoundError(f"COLMAP sparse directory not found: {sparse}")
+
+        if (sparse / "cameras.bin").exists() and (sparse / "images.bin").exists():
+            cameras = _read_cameras_binary(sparse / "cameras.bin", downsample=float(factor))
+            raw_images = _read_images_binary(sparse / "images.bin")
+        else:
+            cameras = _read_cameras_text(sparse / "cameras.txt", downsample=float(factor))
+            raw_images = _read_images_text(sparse / "images.txt")
+
+        if not raw_images:
+            raise ValueError("No registered images found in COLMAP reconstruction.")
+
+        # Sort by image name for reproducible train/val splits matching Nerfstudio/gsplat.
+        raw_images.sort(key=lambda item: item[1])
+
+        image_ids_colmap: list[int] = []
+        image_names: list[str] = []
+        camera_ids: list[int] = []
+        w2c_list: list[np.ndarray] = []
+        img_p3d_fallback: dict[int, list[int]] = {}
+        for img_id, name, qvec, tvec, cam_id, p3d_ids in raw_images:
+            if cam_id not in cameras:
+                raise KeyError(f"Image {name!r} references missing camera_id={cam_id}")
+            w2c = np.eye(4, dtype=np.float64)
+            w2c[:3, :3] = _qvec_to_rotmat(qvec).astype(np.float64)
+            w2c[:3, 3] = tvec.astype(np.float64)
+            w2c_list.append(w2c)
+            image_ids_colmap.append(img_id)
+            image_names.append(name)
+            camera_ids.append(cam_id)
+            img_p3d_fallback[img_id] = p3d_ids
+
+        w2c_mats = np.stack(w2c_list, axis=0)
+        camtoworlds = np.linalg.inv(w2c_mats)
+
+        # Resolve image folder (supports pre-downsampled `images_{factor}` or fallback `images`).
+        if images_dir is not None:
+            img_root = self.data_dir / images_dir
+        elif factor > 1 and (self.data_dir / f"images_{factor}").exists():
+            img_root = self.data_dir / f"images_{factor}"
+        else:
+            img_root = self.data_dir / "images"
+        if not img_root.exists():
+            raise FileNotFoundError(f"COLMAP image directory not found: {img_root}")
+
+        image_paths: list[Path] = []
+        for name in image_names:
+            cand = img_root / name
+            if not cand.exists():
+                # Pre-downsampled folders often convert .jpg -> .png
+                png_cand = cand.with_suffix(".png")
+                cand = png_cand if png_cand.exists() else (self.data_dir / "images" / name)
+            image_paths.append(cand)
+
+        # Build per-camera intrinsic / distortion / undistortion tables.
+        Ks_dict: dict[int, np.ndarray] = {}
+        imsize_dict: dict[int, tuple[int, int]] = {}
+        camtype_dict: dict[int, str] = {}
+        colmap_model_dict: dict[int, str] = {}
+        radial_coeffs_dict: dict[int, np.ndarray | None] = {}
+        tangential_coeffs_dict: dict[int, np.ndarray | None] = {}
+        mask_dict: dict[int, np.ndarray | None] = {}
+        undistort_maps_dict: dict[
+            int, tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]] | None
+        ] = {}
+
+        # Match actual on-disk image dimensions if pre-downsampled images differ from `width/factor`.
+        with Image.open(image_paths[0]) as probe:
+            actual_w, actual_h = probe.size
+        ref_cam = cameras[camera_ids[0]]
+        using_pre_downsampled = img_root != (self.data_dir / "images")
+        s_w = (actual_w / ref_cam.width) if using_pre_downsampled else 1.0
+        s_h = (actual_h / ref_cam.height) if using_pre_downsampled else 1.0
+
+        for cid, cam in cameras.items():
+            w = max(1, round(cam.width * s_w))
+            h = max(1, round(cam.height * s_h))
+            K = cam.K.copy()
+            K[0, :] *= w / cam.width
+            K[1, :] *= h / cam.height
+            colmap_model_dict[cid] = cam.colmap_model
+            if self.undistort and cam.has_distortion:
+                mapx, mapy, K_u, roi, mask = compute_undistort_maps(
+                    K, w, h, cam.camera_model, cam.radial_coeffs, cam.tangential_coeffs
                 )
-                fid.seek(8 * _read(fid, "Q")[0], 1)
-    else:
-        records = _records(sparse / "points3D.txt")
-        xyz = np.empty((len(records), 3), dtype=np.float32)
-        rgb = np.empty((len(records), 3), dtype=np.float32)
-        for index, line in enumerate(records):
-            parts = line.split()
-            xyz[index] = parts[1:4]
-            rgb[index] = (
-                int(parts[4]) / 255.0,
-                int(parts[5]) / 255.0,
-                int(parts[6]) / 255.0,
-            )
-    return jnp.asarray(xyz), jnp.asarray(rgb)
+                Ks_dict[cid] = K_u
+                imsize_dict[cid] = (int(roi[2]), int(roi[3]))
+                camtype_dict[cid] = "pinhole"
+                radial_coeffs_dict[cid] = None
+                tangential_coeffs_dict[cid] = None
+                mask_dict[cid] = mask
+                undistort_maps_dict[cid] = (mapx, mapy, roi)
+            else:
+                Ks_dict[cid] = K
+                imsize_dict[cid] = (w, h)
+                camtype_dict[cid] = cam.camera_model
+                radial_coeffs_dict[cid] = cam.radial_coeffs
+                tangential_coeffs_dict[cid] = cam.tangential_coeffs
+                mask_dict[cid] = None
+                undistort_maps_dict[cid] = None
+
+        # Read sparse 3D points & per-image visibility indices.
+        point_ids, points, points_rgb, points_err, img_to_pt_idx = _read_points3d_full(sparse)
+        pid_to_idx = {int(pid): idx for idx, pid in enumerate(point_ids.tolist())}
+        point_indices: dict[str, np.ndarray] = {}
+        for img_id, name in zip(image_ids_colmap, image_names):
+            idxs = img_to_pt_idx.get(img_id)
+            if not idxs:
+                idxs = [
+                    pid_to_idx[pid] for pid in img_p3d_fallback.get(img_id, []) if pid in pid_to_idx
+                ]
+            point_indices[name] = np.asarray(idxs, dtype=np.int32)
+
+        # World-space normalization (matches gsplat/examples/datasets/colmap.py).
+        if self.normalize:
+            T1 = similarity_from_cameras(camtoworlds)
+            camtoworlds = transform_cameras(T1, camtoworlds)
+            transform = T1
+            if points.shape[0] >= 3:
+                pts64 = transform_points(T1, points.astype(np.float64))
+                T2 = align_principal_axes(pts64)
+                camtoworlds = transform_cameras(T2, camtoworlds)
+                pts64 = transform_points(T2, pts64)
+                transform = T2 @ transform
+                if np.median(pts64[:, 2]) > np.mean(pts64[:, 2]):
+                    T3 = np.diag([1.0, -1.0, -1.0, 1.0])
+                    camtoworlds = transform_cameras(T3, camtoworlds)
+                    pts64 = transform_points(T3, pts64)
+                    transform = T3 @ transform
+                points = pts64.astype(np.float32)
+            elif points.shape[0] > 0:
+                points = transform_points(T1, points.astype(np.float64)).astype(np.float32)
+        else:
+            transform = np.eye(4, dtype=np.float64)
+
+        camtoworlds_f32 = camtoworlds.astype(np.float32)
+        worldtocams_f32 = np.linalg.inv(camtoworlds).astype(np.float32)
+
+        unique_cids = sorted(set(camera_ids))
+        camera_id_to_idx = {cid: idx for idx, cid in enumerate(unique_cids)}
+        camera_indices = [camera_id_to_idx[cid] for cid in camera_ids]
+
+        cam_locs = camtoworlds[:, :3, 3]
+        scene_center = np.mean(cam_locs, axis=0)
+        dists = np.linalg.norm(cam_locs - scene_center, axis=1)
+        scene_scale = max(float(np.max(dists)), 1e-6) if len(dists) > 1 else 1.0
+
+        self.image_names = image_names
+        self.image_paths = image_paths
+        self.camtoworlds = camtoworlds_f32
+        self.worldtocams = worldtocams_f32
+        self.camera_ids = camera_ids
+        self.camera_id_to_idx = camera_id_to_idx
+        self.camera_indices = camera_indices
+        self.num_cameras = len(unique_cids)
+        self.Ks_dict = Ks_dict
+        self.imsize_dict = imsize_dict
+        self.camtype_dict = camtype_dict
+        self.colmap_model_dict = colmap_model_dict
+        self.radial_coeffs_dict = radial_coeffs_dict
+        self.tangential_coeffs_dict = tangential_coeffs_dict
+        self.mask_dict = mask_dict
+        self.undistort_maps_dict = undistort_maps_dict
+        self.points = points
+        self.points_rgb = points_rgb
+        self.points_err = points_err
+        self.point_indices = point_indices
+        self.transform = transform
+        self.scene_scale = scene_scale
+
+    def project_sparse_depths(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        """Project visible 3D SfM points into image ``index`` -> ``(points_2d [M,2], depths [M])``."""
+        name = self.image_names[index]
+        pt_idxs = self.point_indices.get(name)
+        if pt_idxs is None or len(pt_idxs) == 0 or self.points.shape[0] == 0:
+            return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+        cid = self.camera_ids[index]
+        K = self.Ks_dict[cid].astype(np.float64)
+        w, h = self.imsize_dict[cid]
+        w2c = self.worldtocams[index].astype(np.float64)
+        pts_w = self.points[pt_idxs].astype(np.float64)
+        pts_c = (w2c[:3, :3] @ pts_w.T + w2c[:3, 3:4]).T
+        depths = pts_c[:, 2]
+        valid_z = depths > 1e-6
+        pts_c = pts_c[valid_z]
+        depths = depths[valid_z]
+        if len(depths) == 0:
+            return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+        proj = (K @ pts_c.T).T
+        uv = proj[:, :2] / proj[:, 2:3]
+        in_bounds = (
+            (uv[:, 0] >= 0.0) & (uv[:, 0] < float(w)) & (uv[:, 1] >= 0.0) & (uv[:, 1] < float(h))
+        )
+        return uv[in_bounds].astype(np.float32), depths[in_bounds].astype(np.float32)
+
+
+class ColmapDataset:
+    """Train/val/all view over :class:`ColmapParser` with optional sparse depth points."""
+
+    def __init__(
+        self,
+        parser: ColmapParser,
+        split: Literal["train", "val", "all"] = "train",
+        *,
+        load_depths: bool = False,
+        normalize_image: bool = True,
+    ) -> None:
+        self.parser = parser
+        self.split = split
+        self.load_depths = bool(load_depths)
+        self.normalize_image = bool(normalize_image)
+        n = len(parser.image_names)
+        all_idx = np.arange(n, dtype=np.int32)
+        if split == "all":
+            self.indices = all_idx
+        elif split == "train":
+            self.indices = all_idx[all_idx % parser.test_every != 0]
+        elif split == "val":
+            self.indices = all_idx[all_idx % parser.test_every == 0]
+        else:
+            raise ValueError(f"Unknown split {split!r}; expected 'train', 'val', or 'all'")
+
+    def __len__(self) -> int:
+        return int(len(self.indices))
+
+    def _build_frame(self, item: int, include_depths: bool) -> Frame:
+        idx = int(self.indices[item])
+        cid = self.parser.camera_ids[idx]
+        K = self.parser.Ks_dict[cid]
+        w, h = self.parser.imsize_dict[cid]
+        cam = ColmapCamera(
+            world_to_camera=self.parser.worldtocams[idx],
+            fx=float(K[0, 0]),
+            fy=float(K[1, 1]),
+            cx=float(K[0, 2]),
+            cy=float(K[1, 2]),
+            width=int(w),
+            height=int(h),
+            camera_model=self.parser.camtype_dict[cid],
+            colmap_model=self.parser.colmap_model_dict[cid],
+            radial_coeffs=self.parser.radial_coeffs_dict[cid],
+            tangential_coeffs=self.parser.tangential_coeffs_dict[cid],
+            camera_id=int(cid),
+        )
+        d_pts, d_vals = (None, None)
+        if include_depths:
+            d_pts, d_vals = self.parser.project_sparse_depths(idx)
+        return Frame(
+            image_path=self.parser.image_paths[idx],
+            camera=cam,
+            resample=Image.Resampling.BICUBIC,
+            image_id=int(item),
+            camera_idx=int(self.parser.camera_indices[idx]),
+            mask=self.parser.mask_dict[cid],
+            undistort_maps=self.parser.undistort_maps_dict[cid],
+            depth_points=d_pts,
+            depth_values=d_vals,
+        )
+
+    def to_frames(self, *, load_depths: bool | None = None) -> list[Frame]:
+        """Materialize :class:`Frame` objects directly usable by ``Trainer`` / ``train()``."""
+        inc_d = self.load_depths if load_depths is None else bool(load_depths)
+        return [self._build_frame(i, include_depths=inc_d) for i in range(len(self))]
+
+    def __getitem__(self, item: int) -> dict[str, Any]:
+        frame = self._build_frame(item, include_depths=self.load_depths)
+        img_u8 = frame.load_rgb()
+        img = (img_u8.astype(np.float32) / 255.0) if self.normalize_image else img_u8
+        idx = int(self.indices[item])
+        out: dict[str, Any] = {
+            "image": img,
+            "K": frame.camera.K,
+            "camtoworld": self.parser.camtoworlds[idx],
+            "viewmat": frame.camera.viewmat,
+            "image_id": int(item),
+            "camera_idx": int(frame.camera_idx),
+            "camera_model": frame.camera.camera_model,
+        }
+        if frame.camera.radial_coeffs is not None:
+            out["radial_coeffs"] = frame.camera.radial_coeffs
+        if frame.camera.tangential_coeffs is not None:
+            out["tangential_coeffs"] = frame.camera.tangential_coeffs
+        if frame.mask is not None:
+            out["mask"] = frame.mask
+        if self.load_depths:
+            assert frame.depth_points is not None and frame.depth_values is not None
+            out["points"] = frame.depth_points
+            out["depths"] = frame.depth_values
+        return out
+
+
+__all__ = [
+    "ColmapDataset",
+    "ColmapParser",
+    "compute_undistort_maps",
+    "load_colmap",
+    "load_colmap_binary",
+    "load_colmap_images",
+    "load_colmap_points",
+    "load_colmap_text",
+    "remap_image_bilinear",
+]
