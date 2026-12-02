@@ -48,8 +48,8 @@ Full feature parity with upstream `gsplat 1.6.0`, engineered for JAX / XLA and C
 
 **Requirements**:
 - **Python**: `>= 3.12`
-- **Portable Core (CPU / macOS)**: Core dependencies require only portable `jax>=0.12.1`, `flax>=0.12.12`, `grain>=0.2.19`, `orbax-checkpoint>=0.12.12`, etc. (dispatches to the Pure JAX reference backend)
-- **GPU Acceleration**: Opt-in extras for CUDA 13 (`--extra cuda13`, installing `jax[cuda13]` + `nvidia-cutlass-dsl[cu13]>=4.8.0`) or CUDA 12 (`--extra cuda12`, installing `jax[cuda12]`)
+- **Default GPU Stack (Linux + CUDA 13)**: Installs `jax[cuda13]>=0.12.1` and `nvidia-cutlass-dsl[cu13]>=4.8.0` by default (enabling both CuTe DSL and Pallas Mosaic GPU backends), alongside `flax>=0.12.12`, `grain>=0.2.19`, and `orbax-checkpoint>=0.12.12`
+- **CPU / Non-Linux Fallback**: macOS automatically resolves CPU `jax` (Pure JAX backend); CPU-only Linux machines without an NVIDIA GPU can either run with `JAX_PLATFORMS=cpu` or install without CUDA wheels as noted below
 
 Installing from source with [uv](https://docs.astral.sh/uv/) is recommended:
 
@@ -57,26 +57,22 @@ Installing from source with [uv](https://docs.astral.sh/uv/) is recommended:
 git clone https://github.com/imgengineer/splatax.git
 cd splatax
 
-# Portable core dependencies (CPU / macOS)
+# Default install (CUDA 13 + CuTe DSL + Pallas Mosaic GPU)
 uv sync
 
-# NVIDIA GPU (CUDA 13 + CuTe DSL + Pallas Mosaic GPU)
-uv sync --extra cuda13
-
-# NVIDIA GPU (CUDA 12)
-uv sync --extra cuda12
-
-# Optional: combine with NVIDIA NCore v4 dataset support and dev tools
-uv sync --extra cuda13 --extra ncore --group dev
+# Optional: include NVIDIA NCore v4 dataset support and dev tools
+uv sync --extra ncore --group dev
 ```
 
 Alternatively, install in editable mode with `pip`:
 
 ```bash
-pip install -e .                  # Portable CPU / macOS
-pip install -e ".[cuda13]"        # CUDA 13 + CuTe DSL
-pip install -e ".[cuda13,ncore]"  # CUDA 13 + NCore v4
+pip install -e .           # Default install (CUDA 13 + CuTe DSL)
+pip install -e ".[ncore]"  # With NVIDIA NCore v4 support
 ```
+
+> **CPU-only Linux (special install)**: To skip CUDA 13 wheels on CPU-only Linux machines:
+> `pip install chex flax grain jax optax orbax-checkpoint pillow plyfile scipy viser && pip install --no-deps -e .`
 
 Control the active execution backend at runtime via `SPLATAX_BACKEND`:
 - `auto` *(default)*: uses CuTe DSL GPU kernels on CUDA when available, falls back to Pallas Mosaic GPU when CUTLASS is unavailable, and uses Pure JAX otherwise (CPU, `float64`, or specialized modes).
@@ -248,9 +244,9 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 
 ```bash
 # Full GPU + CuTe DSL + Pallas Mosaic GPU test suite (262 tests, incl. convergence, example smoke & distributed/vmap/shard_map)
-XLA_PYTHON_CLIENT_PREALLOCATE=false uv run --extra cuda13 pytest tests -q
+XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# Portable CPU test subset (127 tests, 0 skipped, run by GitHub Actions CI)
+# CPU fallback test subset (127 tests, 0 skipped, run by GitHub Actions CI)
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # Lint & formatting check

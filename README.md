@@ -48,8 +48,8 @@
 
 **环境要求**：
 - **Python**：`>= 3.12`
-- **跨平台默认安装（CPU / macOS / 便携环境）**：核心依赖仅需 `jax>=0.12.1`、`flax>=0.12.12`、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等纯 Python/JAX 组件，可在无 GPU 环境下直接安装并调度至 Pure JAX 参考后端
-- **GPU 加速环境**：通过可选 extra 按需安装 CUDA 13（`--extra cuda13`，含 `jax[cuda13]` + `nvidia-cutlass-dsl[cu13]>=4.8.0`）或 CUDA 12（`--extra cuda12`，含 `jax[cuda12]`）
+- **默认 GPU 加速环境（Linux + CUDA 13）**：默认直接安装 `jax[cuda13]>=0.12.1` 与 `nvidia-cutlass-dsl[cu13]>=4.8.0`（完整启用 CuTe DSL 与 Pallas Mosaic GPU 后端），以及 `flax>=0.12.12`、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等组件
+- **特殊无 GPU 环境（CPU / macOS）**：macOS 安装时自动选择 CPU `jax`（运行 Pure JAX 后端）；无 GPU 的 Linux 机器可按下方说明以 `--no-deps` 安装 CPU 版本，或通过 `JAX_PLATFORMS=cpu` 强制运行于 CPU
 
 推荐通过 [uv](https://docs.astral.sh/uv/) 从源码安装：
 
@@ -57,26 +57,22 @@
 git clone https://github.com/imgengineer/splatax.git
 cd splatax
 
-# 安装便携核心依赖（CPU / macOS）
+# 默认安装（CUDA 13 + CuTe DSL + Pallas Mosaic GPU）
 uv sync
 
-# NVIDIA GPU（CUDA 13 + CuTe DSL + Pallas Mosaic GPU）
-uv sync --extra cuda13
-
-# NVIDIA GPU（CUDA 12）
-uv sync --extra cuda12
-
-# 可选：叠加 NVIDIA NCore v4 数据加载依赖或开发测试依赖
-uv sync --extra cuda13 --extra ncore --group dev
+# 可选：附加 NVIDIA NCore v4 数据加载依赖或开发测试依赖
+uv sync --extra ncore --group dev
 ```
 
 也可以直接使用 `pip` 进行可编辑安装：
 
 ```bash
-pip install -e .                  # 便携 CPU / macOS
-pip install -e ".[cuda13]"        # CUDA 13 + CuTe DSL
-pip install -e ".[cuda13,ncore]"  # CUDA 13 + NCore v4
+pip install -e .           # 默认安装（CUDA 13 + CuTe DSL）
+pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 ```
+
+> **无 GPU 的纯 CPU Linux 环境（特殊安装）**：若需跳过 CUDA 13 依赖包，可直接安装纯 CPU 核心依赖：
+> `pip install chex flax grain jax optax orbax-checkpoint pillow plyfile scipy viser && pip install --no-deps -e .`
 
 通过环境变量 `SPLATAX_BACKEND` 控制运行时执行后端：
 - `auto` *（默认）*：CUDA 下优先使用 CuTe DSL 核函数；不可用时自动回退至 Pallas Mosaic GPU；CPU、`float64` 或特化模式使用 Pure JAX。
@@ -248,9 +244,9 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 
 ```bash
 # 全量 GPU + CuTe DSL + Pallas Mosaic GPU 测试套件（共 262 项，含多步收敛、端到端示例冒烟与分布式/vmap/shard_map 回归）
-XLA_PYTHON_CLIENT_PREALLOCATE=false uv run --extra cuda13 pytest tests -q
+XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# 便携纯 CPU 测试子集（共 127 项，零跳过，GitHub Actions CI 默认运行）
+# 纯 CPU 测试子集（共 127 项，零跳过，GitHub Actions CI 默认运行）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 代码静态检查与格式化检查

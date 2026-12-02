@@ -40,7 +40,9 @@ dependencies = [
     "chex>=0.1.92",
     "flax>=0.12.12",
     "grain>=0.2.19",
-    "jax>=0.12.1",
+    "jax[cuda13]>=0.12.1; sys_platform == 'linux'",
+    "jax>=0.12.1; sys_platform != 'linux'",
+    "nvidia-cutlass-dsl[cu13]>=4.8.0; sys_platform == 'linux'",
     "optax>=0.2.8",
     "orbax-checkpoint>=0.12.12",
     "pillow>=12.3.0",
@@ -57,13 +59,6 @@ Documentation = "https://github.com/imgengineer/splatax#readme"
 Changelog = "https://github.com/imgengineer/splatax/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-cuda13 = [
-    "jax[cuda13]>=0.12.1",
-    "nvidia-cutlass-dsl[cu13]>=4.8.0",
-]
-cuda12 = [
-    "jax[cuda12]>=0.12.1",
-]
 ncore = [
     "universal-pathlib",
     "zarr<3",
@@ -86,14 +81,6 @@ dev = [
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.16.9",
-]
-
-[tool.uv]
-conflicts = [
-    [
-        { extra = "cuda12" },
-        { extra = "cuda13" },
-    ],
 ]
 
 [tool.pytest.ini_options]

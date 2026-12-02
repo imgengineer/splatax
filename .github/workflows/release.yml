@@ -8,7 +8,7 @@ on:
 
 jobs:
   verify:
-    name: Verify Tag, Lint & Portable CPU Tests
+    name: Verify Tag, Lint & CPU Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,13 +31,31 @@ jobs:
           assert pkg_ver == tag_ver, f"Tag v{tag_ver} != pyproject.toml version {pkg_ver}"
           print(f"Verified release version: {pkg_ver}")
           PY
-      - name: Install portable CPU + dev dependencies
-        run: uv sync --frozen --group dev
-      - name: Ruff check & format check
+      - name: Check uv.lock, Ruff check & format check
         run: |
-          uv run --no-sync ruff check src tests examples
-          uv run --no-sync ruff format --check src tests examples
-      - name: Run portable CPU pytest subset
+          uv lock --check
+          uvx ruff check src tests examples
+          uvx ruff format --check src tests examples
+      - name: Install CPU-only environment (skipping CUDA wheels on CPU runner)
+        run: |
+          uv venv --python 3.12
+          python3 - <<'PY'
+          import subprocess, tomllib
+          data = tomllib.load(open("pyproject.toml", "rb"))
+          deps = []
+          for raw in data["project"]["dependencies"]:
+              base = raw.split(";", 1)[0].strip()
+              if base.startswith("nvidia-cutlass-dsl"):
+                  continue
+              if base.startswith("jax[cuda"):
+                  base = "jax" + base[base.index("]") + 1:]
+              if base not in deps:
+                  deps.append(base)
+          deps.extend(data["dependency-groups"]["dev"])
+          subprocess.check_call(["uv", "pip", "install", *deps])
+          subprocess.check_call(["uv", "pip", "install", "--no-deps", "-e", "."])
+          PY
+      - name: Run CPU pytest subset
         env:
           JAX_PLATFORMS: cpu
         run: uv run --no-sync pytest tests -m "not gpu and not cute" -q

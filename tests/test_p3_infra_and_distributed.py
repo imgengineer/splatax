@@ -280,17 +280,19 @@ def test_compressed_ply_export_and_load_roundtrip(tmp_path: Path, k_shn: int):
 
 
 def test_pyproject_portable_dependencies_and_ci_workflow():
-    """Core dependencies stay portable (no CUDA 13/CUTLASS); PyPI metadata & CI workflow present."""
+    """Default Linux deps include CUDA 13 + CuTe DSL with non-Linux CPU fallback; PyPI metadata & CI present."""
     repo_root = Path(__file__).resolve().parents[1]
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     proj = pyproj["project"]
     core_deps = proj["dependencies"]
-    assert any(d.startswith("jax>=") for d in core_deps)
-    assert not any("cuda" in d.lower() or "cutlass" in d.lower() for d in core_deps)
+    assert any("jax[cuda13]" in d and "sys_platform == 'linux'" in d for d in core_deps)
+    assert any(
+        "nvidia-cutlass-dsl[cu13]" in d and "sys_platform == 'linux'" in d for d in core_deps
+    )
+    assert any(d.startswith("jax>=") and "sys_platform != 'linux'" in d for d in core_deps)
 
     opt = proj["optional-dependencies"]
-    assert "cuda13" in opt and "cuda12" in opt and "ncore" in opt
-    assert any("nvidia-cutlass-dsl" in d for d in opt["cuda13"])
+    assert "ncore" in opt
     assert (
         proj.get("authors")
         and proj.get("classifiers")

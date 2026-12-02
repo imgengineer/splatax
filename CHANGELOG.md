@@ -29,6 +29,6 @@ Initial public release of `splatax` with drop-in [`gsplat 1.6.0`](https://github
 - **Export, Compression & Tooling**: PLY (uncompressed & compressed decode via `load_ply_to_splats`), SPLAT, memory-bounded `PngCompression`, interactive Viser viewer (`splatax-view`), `splatax-profile`, and reproducible benchmark scripts (`examples/benchmarks/`).
 
 ### Packaging & CI
-- Portable core dependency set (`uv sync` / `pip install splatax`) with opt-in `[cuda13]`, `[cuda12]`, and `[ncore]` extras.
+- Default Linux CUDA 13 + CuTe DSL dependency stack (`uv sync` / `pip install splatax`), automatic CPU `jax` fallback on non-Linux platforms, and optional `[ncore]` extra.
 - Clean zero-XLA-init `import splatax` compatible with `jax.distributed.initialize()`.
-- GitHub Actions CI (Ruff lint/format, portable CPU test suite, wheel/sdist build check) and OIDC Trusted Publishing release workflow.
+- GitHub Actions CI (Ruff lint/format, `uv lock --check`, CPU fallback test suite, wheel/sdist build check) and OIDC Trusted Publishing release workflow.
