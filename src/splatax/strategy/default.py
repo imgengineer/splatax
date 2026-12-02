@@ -5,12 +5,26 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, MutableMapping
 
-import jax
 import jax.numpy as jnp
+import numpy as np
+from flax import nnx
 from jax import Array
 
 from .base import Strategy
-from .ops import _unwrap, duplicate, remove, reset_opa, split
+from .ops import (
+    _array_device,
+    _is_per_gaussian_state_tensor,
+    _key_seed,
+    _next_rng_key,
+    _np_sigmoid,
+    _put_on_device,
+    _unwrap,
+    duplicate,
+    refine_default_host_arrays,
+    remove,
+    reset_opa,
+    split,
+)
 
 
 @dataclass
@@ -157,22 +171,23 @@ class DefaultStrategy(Strategy):
         step: int,
         scene: Any | None = None,
     ) -> tuple[int, int]:
-        count = jnp.maximum(state["count"], 1.0)
-        grads = state["grad2d"] / count
-        is_grad_high = grads > self.grow_grad2d
-        max_scale = jnp.max(jnp.exp(_unwrap(params["scales"])), axis=-1)
+        count_np = np.maximum(np.asarray(state["count"], dtype=np.float32), np.float32(1.0))
+        grads_np = np.asarray(state["grad2d"], dtype=np.float32) / count_np
+        is_grad_high = grads_np > self.grow_grad2d
+        max_scale = np.max(np.exp(np.asarray(_unwrap(params["scales"]), dtype=np.float32)), axis=-1)
         is_small = max_scale <= self.grow_scale3d * state["scene_scale"]
         is_dupli = is_grad_high & is_small
-        n_dupli = int(jnp.sum(is_dupli))
+        n_dupli = int(np.count_nonzero(is_dupli))
 
         is_split = is_grad_high & (~is_small)
         if step < self.refine_scale2d_stop_iter:
-            is_split = is_split | (state["radii"] > self.grow_scale2d)
-        n_split = int(jnp.sum(is_split))
+            is_split = is_split | (np.asarray(state["radii"], dtype=np.float32) > self.grow_scale2d)
+        n_split = int(np.count_nonzero(is_split))
 
         if n_dupli > 0:
             duplicate(params, optimizers, state, mask=is_dupli, scene=scene)
-        is_split = jnp.concatenate([is_split, jnp.zeros((n_dupli,), dtype=jnp.bool_)], axis=0)
+        if n_dupli > 0:
+            is_split = np.concatenate([is_split, np.zeros((n_dupli,), dtype=np.bool_)], axis=0)
         if n_split > 0:
             split(
                 params,
@@ -192,19 +207,123 @@ class DefaultStrategy(Strategy):
         step: int,
         scene: Any | None = None,
     ) -> int:
-        is_prune = jax.nn.sigmoid(_unwrap(params["opacities"]).reshape(-1)) < self.prune_opa
+        is_prune = (
+            _np_sigmoid(np.asarray(_unwrap(params["opacities"]), dtype=np.float32).reshape(-1))
+            < self.prune_opa
+        )
         if step > self.reset_every:
             is_too_big = (
-                jnp.max(jnp.exp(_unwrap(params["scales"])), axis=-1)
+                np.max(np.exp(np.asarray(_unwrap(params["scales"]), dtype=np.float32)), axis=-1)
                 > self.prune_scale3d * state["scene_scale"]
             )
             if step < self.refine_scale2d_stop_iter:
-                is_too_big = is_too_big | (state["radii"] > self.prune_scale2d)
+                is_too_big = is_too_big | (
+                    np.asarray(state["radii"], dtype=np.float32) > self.prune_scale2d
+                )
             is_prune = is_prune | is_too_big
-        n_prune = int(jnp.sum(is_prune))
+        n_prune = int(np.count_nonzero(is_prune))
         if n_prune > 0:
             remove(params, optimizers, state, mask=is_prune, scene=scene)
         return n_prune
+
+    def _refine_and_reset_fused(
+        self,
+        params: MutableMapping[str, Any],
+        optimizers: MutableMapping[str, Any],
+        state: dict[str, Any],
+        step: int,
+        *,
+        should_refine: bool,
+        should_reset: bool,
+        scene: Any | None = None,
+    ) -> tuple[int, int, int]:
+        """Single D2H -> host NumPy refine/prune/reset -> single H2D (zero XLA compiles)."""
+        if should_reset and not should_refine:
+            reset_opa(params, optimizers, state, value=self.prune_opa * 2.0)
+            return 0, 0, 0
+
+        dev = _array_device(_unwrap(params["means"]))
+        p_np: dict[str, np.ndarray] = {}
+        m_np: dict[str, np.ndarray] = {}
+        v_np: dict[str, np.ndarray] = {}
+        for name, old_p in params.items():
+            p_np[name] = np.asarray(_unwrap(old_p))
+            opt = optimizers.get(name)
+            if opt is not None and hasattr(opt, "state"):
+                st = opt.state.get(id(old_p))
+                if st is not None:
+                    if "exp_avg" in st and st["exp_avg"] is not None:
+                        m_np[name] = np.asarray(st["exp_avg"])
+                    if "exp_avg_sq" in st and st["exp_avg_sq"] is not None:
+                        v_np[name] = np.asarray(st["exp_avg_sq"])
+        n_expected = int(p_np["means"].shape[0])
+        s_np: dict[str, np.ndarray] = {}
+        for k, v in state.items():
+            if _is_per_gaussian_state_tensor(k, v, expected_n=n_expected):
+                s_np[k] = np.asarray(v)
+
+        rng_seed = _key_seed(_next_rng_key(state)) if should_refine else 0
+        p_new, m_new, v_new, s_new, n_dupli, n_split, n_prune, events = refine_default_host_arrays(
+            p_np,
+            m_np,
+            v_np,
+            s_np,
+            scene_scale=float(state["scene_scale"]),
+            step=step,
+            should_refine=should_refine,
+            should_reset=should_reset,
+            grow_grad2d=self.grow_grad2d,
+            grow_scale3d=self.grow_scale3d,
+            grow_scale2d=self.grow_scale2d,
+            prune_opa=self.prune_opa,
+            prune_scale3d=self.prune_scale3d,
+            prune_scale2d=self.prune_scale2d,
+            refine_scale2d_stop_iter=self.refine_scale2d_stop_iter,
+            reset_every=self.reset_every,
+            revised_opacity=self.revised_opacity,
+            rng_seed=rng_seed,
+        )
+
+        for name in list(params.keys()):
+            old_p = params[name]
+            new_val = _put_on_device(p_new[name], dev)
+            if isinstance(old_p, nnx.Variable):
+                old_p.set_value(new_val)
+                new_p = old_p
+            else:
+                params[name] = new_val
+                new_p = new_val
+            opt = optimizers.get(name)
+            if opt is not None:
+                old_key = id(old_p)
+                new_key = id(new_p)
+                if hasattr(opt, "state"):
+                    st = opt.state.pop(old_key, None)
+                    if st is not None:
+                        if name in m_new:
+                            st["exp_avg"] = _put_on_device(m_new[name], dev)
+                        if name in v_new:
+                            st["exp_avg_sq"] = _put_on_device(v_new[name], dev)
+                        opt.state[new_key] = st
+                if hasattr(opt, "param_groups"):
+                    for group in opt.param_groups:
+                        group["params"] = [new_p]
+
+        for k, arr_np in s_new.items():
+            state[k] = _put_on_device(arr_np, dev)
+
+        if scene is not None:
+            if "duplicate" in events and hasattr(scene, "on_duplicate"):
+                scene.on_duplicate(jnp.asarray(events["duplicate"], dtype=jnp.int32))
+            if "split" in events and hasattr(scene, "on_split"):
+                sel_s, rest_s = events["split"]
+                scene.on_split(
+                    jnp.asarray(sel_s, dtype=jnp.int32), jnp.asarray(rest_s, dtype=jnp.int32)
+                )
+            if "remove" in events and hasattr(scene, "on_remove"):
+                scene.on_remove(jnp.asarray(events["remove"], dtype=jnp.bool_))
+
+        return n_dupli, n_split, n_prune
 
     def step_post_backward(
         self,
@@ -219,26 +338,29 @@ class DefaultStrategy(Strategy):
         if step >= self.refine_stop_iter:
             return
         self._update_state(params, state, info, packed=packed)
-        if (
+        should_refine = (
             step > self.refine_start_iter
             and step % self.refine_every == 0
             and step % self.reset_every >= self.pause_refine_after_reset
-        ):
-            n_dupli, n_split = self._grow_gs(params, optimizers, state, step, scene=scene)
-            n_prune = self._prune_gs(params, optimizers, state, step, scene=scene)
-            if self.verbose:
+        )
+        should_reset = step % self.reset_every == 0 and step > 0
+        if should_refine or should_reset:
+            n_dupli, n_split, n_prune = self._refine_and_reset_fused(
+                params,
+                optimizers,
+                state,
+                step,
+                should_refine=should_refine,
+                should_reset=should_reset,
+                scene=scene,
+            )
+            if should_refine and self.verbose:
                 n_now = int(_unwrap(params["means"]).shape[0])
                 print(
                     f"Step {step}: {n_dupli} duplicated, {n_split} split, "
                     f"{n_prune} pruned. Now having {n_now} GSs.",
                     flush=True,
                 )
-            state["grad2d"] = jnp.zeros_like(state["grad2d"])
-            state["count"] = jnp.zeros_like(state["count"])
-            if self.refine_scale2d_stop_iter > 0:
-                state["radii"] = jnp.zeros_like(state["radii"])
-        if step % self.reset_every == 0 and step > 0:
-            reset_opa(params, optimizers, state, value=self.prune_opa * 2.0)
 
 
 __all__ = ["DefaultStrategy"]

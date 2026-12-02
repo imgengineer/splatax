@@ -7,6 +7,7 @@ from typing import Any, Mapping
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import nnx
 from jax import Array
 
@@ -203,60 +204,81 @@ class GaussianScene(Scene, nnx.Module):
         scene.validate()
         return scene
 
-    def _cat_signal(self, indices: Array) -> None:
-        idx = jnp.asarray(indices)
+    @staticmethod
+    def _put_like(arr_np: np.ndarray, ref: Array) -> Array:
+        arr_c = np.ascontiguousarray(arr_np)
+        try:
+            devs = ref.devices()
+            if len(devs) == 1:
+                return jax.device_put(arr_c, next(iter(devs)))
+        except Exception:
+            pass
+        return jnp.asarray(arr_c)
+
+    def _cat_signal(self, idx_np: np.ndarray) -> None:
         for key, value in self.signal.items():
-            self.signal[key] = jnp.concatenate([value, value[idx]], axis=0)
+            v_np = np.asarray(value)
+            self.signal[key] = self._put_like(np.concatenate([v_np, v_np[idx_np]], axis=0), value)
 
     def on_duplicate(self, sel: Array) -> None:
-        idx = jnp.asarray(sel)
-        self.component_index = jnp.concatenate(
-            [self.component_index, self.component_index[idx]], axis=0
+        idx_np = np.asarray(sel, dtype=np.intp)
+        ci_np = np.asarray(self.component_index)
+        self.component_index = self._put_like(
+            np.concatenate([ci_np, ci_np[idx_np]], axis=0), self.component_index
         )
-        self._cat_signal(idx)
+        if self.signal:
+            self._cat_signal(idx_np)
 
     def on_split(self, sel: Array, rest: Array) -> None:
-        sel_i = jnp.asarray(sel)
-        rest_i = jnp.asarray(rest)
-        self.component_index = jnp.concatenate(
-            [
-                self.component_index[rest_i],
-                self.component_index[sel_i],
-                self.component_index[sel_i],
-            ],
-            axis=0,
+        sel_np = np.asarray(sel, dtype=np.intp)
+        rest_np = np.asarray(rest, dtype=np.intp)
+        ci_np = np.asarray(self.component_index)
+        ci_sel = ci_np[sel_np]
+        self.component_index = self._put_like(
+            np.concatenate([ci_np[rest_np], ci_sel, ci_sel], axis=0), self.component_index
         )
         for key, value in self.signal.items():
-            self.signal[key] = jnp.concatenate(
-                [value[rest_i], value[sel_i], value[sel_i]],
-                axis=0,
+            v_np = np.asarray(value)
+            v_sel = v_np[sel_np]
+            self.signal[key] = self._put_like(
+                np.concatenate([v_np[rest_np], v_sel, v_sel], axis=0), value
             )
 
     def on_remove(self, remove_mask: Array) -> None:
-        keep = ~jnp.asarray(remove_mask, dtype=jnp.bool_)
-        self.component_index = self.component_index[keep]
+        keep_np = ~np.asarray(remove_mask, dtype=np.bool_)
+        ci_np = np.asarray(self.component_index)
+        self.component_index = self._put_like(ci_np[keep_np], self.component_index)
         for key, value in self.signal.items():
-            self.signal[key] = value[keep]
+            v_np = np.asarray(value)
+            self.signal[key] = self._put_like(v_np[keep_np], value)
 
     def on_relocate(self, dead_indices: Array, sampled_indices: Array) -> None:
-        dead_i = jnp.asarray(dead_indices)
-        samp_i = jnp.asarray(sampled_indices)
-        self.component_index = self.component_index.at[dead_i].set(self.component_index[samp_i])
+        dead_np = np.asarray(dead_indices, dtype=np.intp)
+        samp_np = np.asarray(sampled_indices, dtype=np.intp)
+        ci_np = np.asarray(self.component_index).copy()
+        ci_np[dead_np] = ci_np[samp_np]
+        self.component_index = self._put_like(ci_np, self.component_index)
         for key, value in self.signal.items():
-            self.signal[key] = value.at[dead_i].set(value[samp_i])
+            v_np = np.asarray(value).copy()
+            v_np[dead_np] = v_np[samp_np]
+            self.signal[key] = self._put_like(v_np, value)
 
     def on_sample_add(self, sampled_indices: Array) -> None:
-        idx = jnp.asarray(sampled_indices)
-        self.component_index = jnp.concatenate(
-            [self.component_index, self.component_index[idx]], axis=0
+        idx_np = np.asarray(sampled_indices, dtype=np.intp)
+        ci_np = np.asarray(self.component_index)
+        self.component_index = self._put_like(
+            np.concatenate([ci_np, ci_np[idx_np]], axis=0), self.component_index
         )
-        self._cat_signal(idx)
+        if self.signal:
+            self._cat_signal(idx_np)
 
     def on_permute(self, order: Array) -> None:
-        ord_i = jnp.asarray(order)
-        self.component_index = self.component_index[ord_i]
+        ord_np = np.asarray(order, dtype=np.intp)
+        ci_np = np.asarray(self.component_index)
+        self.component_index = self._put_like(ci_np[ord_np], self.component_index)
         for key, value in self.signal.items():
-            self.signal[key] = value[ord_i]
+            v_np = np.asarray(value)
+            self.signal[key] = self._put_like(v_np[ord_np], value)
 
 
 __all__ = ["GaussianScene"]
