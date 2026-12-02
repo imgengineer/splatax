@@ -9,9 +9,18 @@ import jax
 import jax.numpy as jnp
 from jax import Array, lax
 from jax.experimental import pallas as pl
+from jax.experimental.mosaic import gpu as mgpu
+from jax.experimental.pallas import mosaic_gpu as plgpu
+from jaxlib.mlir import ir
+from jaxlib.mlir.dialects import arith, scf
+from jaxlib.mlir.dialects import gpu as gpu_d
+from jaxlib.mlir.dialects import memref as memref_d
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ._mgpu import (
+    _emit_atomic_add_elem,
+    _extract_splat,
+    _scalar_from_reg,
     mgpu_arange,
     mgpu_atomic_add,
     mgpu_call,
@@ -25,6 +34,101 @@ from ._mgpu import (
 )
 
 _LN2: float = 0.6931471805599453
+_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
+
+
+def _mgpu_reduce_add_cam12(
+    gvm_ref,
+    vb: Array,
+    act: Array,
+    vr_list: tuple[Array, ...],
+    s_cam_ref,
+) -> None:
+    """Single-barrier 17-shuffle CTA reduction + parallel atomic_add for 12 camera-grad terms."""
+    layout = plgpu.Layout.WG_STRIDED((128,), vec_size=1)
+    act_c = plgpu.layout_cast(act.astype(jnp.int32), layout)
+    vrs_c = tuple(plgpu.layout_cast(v.astype(jnp.float32), layout) for v in vr_list)
+    vb_s = jnp.asarray(vb, dtype=jnp.int32)
+
+    @plgpu.inline_mgpu(
+        arg_types=(
+            plgpu.RefType(),
+            plgpu.RefType(),
+            plgpu.Layout.WG_SPLAT,
+            layout,
+            *((layout,) * 12),
+        ),
+        return_type=(),
+    )
+    def _red12(ctx, gvm_ir, scam_ir, vb_fa, act_fa, *vr_fas):
+        del ctx
+        idx_ty = ir.IndexType.get()
+        i32 = ir.IntegerType.get_signless(32)
+        f32 = ir.F32Type.get()
+        c0_i32 = arith.constant(i32, 0)
+        c1_i32 = arith.constant(i32, 1)
+        c0_f32 = arith.constant(f32, 0.0)
+
+        tid = gpu_d.thread_id(gpu_d.Dimension.x)
+        tid_i32 = arith.index_cast(i32, tid)
+        warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
+        lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
+        vb_v = _extract_splat(vb_fa)
+
+        is_act = arith.cmpi(
+            arith.CmpIPredicate.ne, _scalar_from_reg(act_fa.registers.ravel()[0]), c0_i32
+        )
+        level: list[ir.Value] = [
+            arith.select(is_act, _scalar_from_reg(vf.registers.ravel()[0]), c0_f32) for vf in vr_fas
+        ] + [c0_f32] * 4  # pad 12 -> 16 for butterfly-packed warp_sums (17 shuffles total!)
+
+        for step in range(5):
+            bit = 4 - step
+            delta = 1 << bit
+            if step < 4:
+                half = len(level) // 2
+                shifted = lane_i32 if bit == 0 else arith.shrui(lane_i32, arith.constant(i32, bit))
+                upper = arith.cmpi(arith.CmpIPredicate.ne, arith.andi(shifted, c1_i32), c0_i32)
+                merged: list[ir.Value] = []
+                for j in range(half):
+                    a_v, b_v = level[j], level[j + half]
+                    keep = arith.select(upper, b_v, a_v)
+                    send = arith.select(upper, a_v, b_v)
+                    merged.append(arith.addf(keep, mgpu.utils.shfl_bfly(send, delta)))
+                level = merged
+            else:
+                level = [arith.addf(level[0], mgpu.utils.shfl_bfly(level[0], delta))]
+
+        # Lanes 2*k (k=0..11) hold warp sum of vr_list[k] -> store to s_cam[warp*12 + k]
+        k_i32 = arith.shrui(lane_i32, c1_i32)
+        do_st = arith.andi(
+            arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane_i32, c1_i32), c0_i32),
+            arith.cmpi(arith.CmpIPredicate.slt, k_i32, arith.constant(i32, 12)),
+        )
+        if_st = scf.IfOp(do_st)
+        with ir.InsertionPoint(if_st.then_block):
+            s_off = arith.addi(
+                arith.muli(arith.index_cast(idx_ty, warp_i32), arith.constant(idx_ty, 12)),
+                arith.index_cast(idx_ty, k_i32),
+            )
+            memref_d.store(level[0], scam_ir, [s_off])
+            scf.yield_([])
+        gpu_d.barrier()
+
+        if_fl = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tid_i32, arith.constant(i32, 12)))
+        with ir.InsertionPoint(if_fl.then_block):
+            acc = memref_d.load(scam_ir, [tid])
+            for w in range(1, 4):
+                acc = arith.addf(
+                    acc, memref_d.load(scam_ir, [arith.addi(arith.constant(idx_ty, w * 12), tid)])
+                )
+            if_nz = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f32))
+            with ir.InsertionPoint(if_nz.then_block):
+                _emit_atomic_add_elem(gvm_ir, arith.addi(vb_v, tid_i32), acc, True)
+                scf.yield_([])
+            scf.yield_([])
+
+    _red12(gvm_ref, s_cam_ref, vb_s, act_c, *vrs_c)
 
 
 def _quat_to_rot_vec(qw, qx, qy, qz):
@@ -143,44 +247,45 @@ def _proj_3dgs_fwd_pallas(
         tx = R00 * mx + R01 * my + R02 * mz + t0
         ty = R10 * mx + R11 * my + R12 * mz + t1
         tz = R20 * mx + R21 * my + R22 * mz + t2
+        in_z = in_b & (tz >= jnp.float32(near_plane)) & (tz <= jnp.float32(far_plane))
 
         if use_covars:
-            s00 = mgpu_load(cov_ref, bn * jnp.int32(6), mask=in_b, other=jnp.float32(0.0))
+            s00 = mgpu_load(cov_ref, bn * jnp.int32(6), mask=in_z, other=jnp.float32(0.0))
             s01 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(1), mask=in_b, other=jnp.float32(0.0)
+                cov_ref, bn * jnp.int32(6) + jnp.int32(1), mask=in_z, other=jnp.float32(0.0)
             )
             s02 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(2), mask=in_b, other=jnp.float32(0.0)
+                cov_ref, bn * jnp.int32(6) + jnp.int32(2), mask=in_z, other=jnp.float32(0.0)
             )
             s11 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(3), mask=in_b, other=jnp.float32(0.0)
+                cov_ref, bn * jnp.int32(6) + jnp.int32(3), mask=in_z, other=jnp.float32(0.0)
             )
             s12 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(4), mask=in_b, other=jnp.float32(0.0)
+                cov_ref, bn * jnp.int32(6) + jnp.int32(4), mask=in_z, other=jnp.float32(0.0)
             )
             s22 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(5), mask=in_b, other=jnp.float32(0.0)
+                cov_ref, bn * jnp.int32(6) + jnp.int32(5), mask=in_z, other=jnp.float32(0.0)
             )
         else:
-            qw = mgpu_load(q_ref, bn * jnp.int32(4), mask=in_b, other=jnp.float32(1.0))
+            qw = mgpu_load(q_ref, bn * jnp.int32(4), mask=in_z, other=jnp.float32(1.0))
             qx = mgpu_load(
-                q_ref, bn * jnp.int32(4) + jnp.int32(1), mask=in_b, other=jnp.float32(0.0)
+                q_ref, bn * jnp.int32(4) + jnp.int32(1), mask=in_z, other=jnp.float32(0.0)
             )
             qy = mgpu_load(
-                q_ref, bn * jnp.int32(4) + jnp.int32(2), mask=in_b, other=jnp.float32(0.0)
+                q_ref, bn * jnp.int32(4) + jnp.int32(2), mask=in_z, other=jnp.float32(0.0)
             )
             qz = mgpu_load(
-                q_ref, bn * jnp.int32(4) + jnp.int32(3), mask=in_b, other=jnp.float32(0.0)
+                q_ref, bn * jnp.int32(4) + jnp.int32(3), mask=in_z, other=jnp.float32(0.0)
             )
             _, _, _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_rot_vec(
                 qw, qx, qy, qz
             )
-            sx = mgpu_load(s_ref, bn * jnp.int32(3), mask=in_b, other=jnp.float32(0.0))
+            sx = mgpu_load(s_ref, bn * jnp.int32(3), mask=in_z, other=jnp.float32(0.0))
             sy = mgpu_load(
-                s_ref, bn * jnp.int32(3) + jnp.int32(1), mask=in_b, other=jnp.float32(0.0)
+                s_ref, bn * jnp.int32(3) + jnp.int32(1), mask=in_z, other=jnp.float32(0.0)
             )
             sz = mgpu_load(
-                s_ref, bn * jnp.int32(3) + jnp.int32(2), mask=in_b, other=jnp.float32(0.0)
+                s_ref, bn * jnp.int32(3) + jnp.int32(2), mask=in_z, other=jnp.float32(0.0)
             )
             m00, m01, m02 = r00 * sx, r01 * sy, r02 * sz
             m10, m11, m12 = r10 * sx, r11 * sy, r12 * sz
@@ -252,14 +357,11 @@ def _proj_3dgs_fwd_pallas(
         c11 = v11 + jnp.float32(eps2d)
         det_blur = c00 * c11 - c01 * c01
 
-        valid = (
-            in_b
-            & (det_blur > jnp.float32(0.0))
-            & (tz >= jnp.float32(near_plane))
-            & (tz <= jnp.float32(far_plane))
-        )
+        valid = in_z & (det_blur > jnp.float32(0.0))
         inv_det = jnp.where(
-            valid, jnp.float32(1.0) / jnp.where(valid, det_blur, jnp.float32(1.0)), jnp.float32(0.0)
+            valid,
+            jnp.float32(1.0) / jnp.where(valid, det_blur, jnp.float32(1.0)),
+            jnp.float32(0.0),
         )
         if calc_comp:
             ratio = jnp.where(valid, det_orig * inv_det, jnp.float32(0.0))
@@ -269,7 +371,7 @@ def _proj_3dgs_fwd_pallas(
 
         ext = mgpu_full(block, jnp.float32(GAUSSIAN_EXTEND), jnp.float32)
         if has_opa:
-            opac = mgpu_load(op_ref, bn, mask=in_b, other=jnp.float32(0.0))
+            opac = mgpu_load(op_ref, bn, mask=in_z, other=jnp.float32(0.0))
             if calc_comp:
                 opac = opac * comp
             valid = valid & (opac >= jnp.float32(ALPHA_THRESHOLD))
@@ -329,6 +431,7 @@ def _proj_3dgs_fwd_pallas(
             jax.ShapeDtypeStruct((n_total if calc_comp else 1,), jnp.float32),
         ),
         grid=(B * C, pl.cdiv(N, block)),
+        compiler_params=_NO_REDUCE,
     )(means_1d, quats_1d, scales_1d, covars_1d, vm_1d, k_1d, opa_1d)
 
 
@@ -372,7 +475,6 @@ def _proj_3dgs_bwd_pallas(
     if compute_cam_grad:
         out_specs.append(("gvm", bc_count * 16))
 
-    all_direct = single_cam and not compute_cam_grad
     ro_args = (
         means_1d,
         quats_1d,
@@ -390,7 +492,17 @@ def _proj_3dgs_bwd_pallas(
     )
     n_ro = len(ro_args)
     n_out = len(out_specs)
-    zero_bufs = () if all_direct else mgpu_zero_buffers([sz for _, sz in out_specs])
+    # Only zero buffers that actually use atomics (gvm always; gm/gq/gs/gcov only when C > 1)!
+    zero_out_indices = [
+        i for i, (name, _) in enumerate(out_specs) if (name == "gvm" or not single_cam)
+    ]
+    zero_bufs = (
+        mgpu_zero_buffers([out_specs[i][1] for i in zero_out_indices]) if zero_out_indices else ()
+    )
+    n_zb = len(zero_bufs)
+    aliases = (
+        {n_ro + k: out_i for k, out_i in enumerate(zero_out_indices)} if zero_out_indices else None
+    )
 
     def kernel(*k_args):
         (
@@ -408,7 +520,8 @@ def _proj_3dgs_bwd_pallas(
             vcon_r,
             vcmp_r,
         ) = k_args[:n_ro]
-        out_refs = k_args[n_ro:] if all_direct else k_args[n_ro + n_out :]
+        out_refs = k_args[n_ro + n_zb : n_ro + n_zb + n_out]
+        s_cam_ref = k_args[n_ro + n_zb + n_out] if compute_cam_grad else None
         out_map = {name: ref for (name, _), ref in zip(out_specs, out_refs, strict=True)}
         gm_ref = out_map["gm"]
         gq_ref = out_map.get("gq")
@@ -425,7 +538,31 @@ def _proj_3dgs_bwd_pallas(
 
         rx = mgpu_load(rad_ref, idx * jnp.int32(2), mask=in_b, other=jnp.int32(0))
         ry = mgpu_load(rad_ref, idx * jnp.int32(2) + jnp.int32(1), mask=in_b, other=jnp.int32(0))
-        act = in_b & (rx > 0) & (ry > 0)
+        vis = in_b & (rx > 0) & (ry > 0)
+
+        vc0 = mgpu_load(vcon_r, idx * jnp.int32(3), mask=vis, other=jnp.float32(0.0))
+        vc1 = jnp.float32(0.5) * mgpu_load(
+            vcon_r, idx * jnp.int32(3) + jnp.int32(1), mask=vis, other=jnp.float32(0.0)
+        )
+        vc2 = mgpu_load(vcon_r, idx * jnp.int32(3) + jnp.int32(2), mask=vis, other=jnp.float32(0.0))
+        vu = mgpu_load(vm2d_r, idx * jnp.int32(2), mask=vis, other=jnp.float32(0.0))
+        vv = mgpu_load(vm2d_r, idx * jnp.int32(2) + jnp.int32(1), mask=vis, other=jnp.float32(0.0))
+        vtz_in = mgpu_load(vdep_r, idx, mask=vis, other=jnp.float32(0.0))
+        v_comp = (
+            mgpu_load(vcmp_r, idx, mask=vis, other=jnp.float32(0.0))
+            if calc_comp
+            else mgpu_zeros(block, jnp.float32)
+        )
+        cot_mag = (
+            jnp.abs(vc0)
+            + jnp.abs(vc1)
+            + jnp.abs(vc2)
+            + jnp.abs(vu)
+            + jnp.abs(vv)
+            + jnp.abs(vtz_in)
+            + jnp.abs(v_comp)
+        )
+        act = vis & (cot_mag > jnp.float32(0.0))
 
         vb = bc * jnp.int32(16)
         R00, R01, R02, t0 = vm_ref[vb], vm_ref[vb + 1], vm_ref[vb + 2], vm_ref[vb + 3]
@@ -552,11 +689,6 @@ def _proj_3dgs_bwd_pallas(
         c0 = mgpu_load(con_ref, idx * jnp.int32(3), mask=act, other=jnp.float32(0.0))
         c1 = mgpu_load(con_ref, idx * jnp.int32(3) + jnp.int32(1), mask=act, other=jnp.float32(0.0))
         c2 = mgpu_load(con_ref, idx * jnp.int32(3) + jnp.int32(2), mask=act, other=jnp.float32(0.0))
-        vc0 = mgpu_load(vcon_r, idx * jnp.int32(3), mask=act, other=jnp.float32(0.0))
-        vc1 = jnp.float32(0.5) * mgpu_load(
-            vcon_r, idx * jnp.int32(3) + jnp.int32(1), mask=act, other=jnp.float32(0.0)
-        )
-        vc2 = mgpu_load(vcon_r, idx * jnp.int32(3) + jnp.int32(2), mask=act, other=jnp.float32(0.0))
         t00 = c0 * vc0 + c1 * vc1
         t01 = c0 * vc1 + c1 * vc2
         t10 = c1 * vc0 + c2 * vc1
@@ -567,7 +699,6 @@ def _proj_3dgs_bwd_pallas(
 
         if calc_comp:
             comp_v = mgpu_load(cmp_ref, idx, mask=act, other=jnp.float32(0.0))
-            v_comp = mgpu_load(vcmp_r, idx, mask=act, other=jnp.float32(0.0))
             c00_b = v00 + jnp.float32(eps2d)
             c11_b = v11 + jnp.float32(eps2d)
             det_b = c00_b * c11_b - v01 * v01
@@ -610,9 +741,7 @@ def _proj_3dgs_bwd_pallas(
         vj11 = jnp.float32(2.0) * (v_cov2d_01 * b01 + v_cov2d_11 * b11)
         vj12 = jnp.float32(2.0) * (v_cov2d_01 * b02 + v_cov2d_11 * b12)
 
-        vu = mgpu_load(vm2d_r, idx * jnp.int32(2), mask=act, other=jnp.float32(0.0))
-        vv = mgpu_load(vm2d_r, idx * jnp.int32(2) + jnp.int32(1), mask=act, other=jnp.float32(0.0))
-        vtz = mgpu_load(vdep_r, idx, mask=act, other=jnp.float32(0.0))
+        vtz = vtz_in
         if is_ortho:
             vtx = fx * vu
             vty = fy * vv
@@ -643,8 +772,8 @@ def _proj_3dgs_bwd_pallas(
             mgpu_atomic_add(gm_ref, bn * jnp.int32(3) + jnp.int32(1), vmy, mask=act)
             mgpu_atomic_add(gm_ref, bn * jnp.int32(3) + jnp.int32(2), vmz, mask=act)
 
+        f2 = jnp.float32(2.0)
         if compute_cam_grad:
-            f2 = jnp.float32(2.0)
             vr_list = (
                 vtx * mx + f2 * (vcc00 * a00 + vcc01 * a10 + vcc02 * a20),
                 vtx * my + f2 * (vcc00 * a01 + vcc01 * a11 + vcc02 * a21),
@@ -659,11 +788,7 @@ def _proj_3dgs_bwd_pallas(
                 vtz * mz + f2 * (vcc02 * a02 + vcc12 * a12 + vcc22 * a22),
                 vtz,
             )
-            for k_i in range(12):
-                s_val = jnp.sum(jnp.where(act, vr_list[k_i], z0))
-                mgpu_atomic_add(gvm_ref, vb + jnp.int32(k_i), s_val, mask=(s_val != z0))
-        else:
-            f2 = jnp.float32(2.0)
+            _mgpu_reduce_add_cam12(gvm_ref, vb, act, vr_list, s_cam_ref)
 
         p00 = R00 * vcc00 + R10 * vcc01 + R20 * vcc02
         p01 = R00 * vcc01 + R10 * vcc11 + R20 * vcc12
@@ -745,7 +870,10 @@ def _proj_3dgs_bwd_pallas(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
         grid=(B * C, pl.cdiv(N, block)),
-        input_output_aliases=None if all_direct else {n_ro + i: i for i in range(n_out)},
+        input_output_aliases=aliases,
+        scratch_types=(plgpu.SMEM((4 * 12,), jnp.float32),) if compute_cam_grad else (),
+        uninit_outputs=True,
+        compiler_params=_NO_REDUCE,
     )(*ro_args, *zero_bufs)
     res_t = tuple(res) if isinstance(res, (tuple, list)) else (res,)
     out_vals = {name: arr for (name, _), arr in zip(out_specs, res_t, strict=True)}
@@ -1069,16 +1197,17 @@ def _proj_2dgs_fwd_pallas(
         mc0 = R00 * mx + R01 * my + R02 * mz + t0
         mc1 = R10 * mx + R11 * my + R12 * mz + t1
         mc2 = R20 * mx + R21 * my + R22 * mz + t2
+        in_z = in_b & (mc2 > jnp.float32(near_plane)) & (mc2 < jnp.float32(far_plane))
 
-        qw = mgpu_load(q_ref, bn * jnp.int32(4), mask=in_b, other=jnp.float32(1.0))
-        qx = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(1), mask=in_b, other=jnp.float32(0.0))
-        qy = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(2), mask=in_b, other=jnp.float32(0.0))
-        qz = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(3), mask=in_b, other=jnp.float32(0.0))
+        qw = mgpu_load(q_ref, bn * jnp.int32(4), mask=in_z, other=jnp.float32(1.0))
+        qx = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(1), mask=in_z, other=jnp.float32(0.0))
+        qy = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(2), mask=in_z, other=jnp.float32(0.0))
+        qz = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(3), mask=in_z, other=jnp.float32(0.0))
         _, _, _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_rot_vec(
             qw, qx, qy, qz
         )
-        sx = mgpu_load(s_ref, bn * jnp.int32(3), mask=in_b, other=jnp.float32(0.0))
-        sy = mgpu_load(s_ref, bn * jnp.int32(3) + jnp.int32(1), mask=in_b, other=jnp.float32(0.0))
+        sx = mgpu_load(s_ref, bn * jnp.int32(3), mask=in_z, other=jnp.float32(0.0))
+        sy = mgpu_load(s_ref, bn * jnp.int32(3) + jnp.int32(1), mask=in_z, other=jnp.float32(0.0))
 
         w00, w01, w02 = r00 * sx, r01 * sy, r02
         w10, w11, w12 = r10 * sx, r11 * sy, r12
@@ -1129,9 +1258,7 @@ def _proj_2dgs_fwd_pallas(
         ryf = mgpu_ceil(jnp.float32(GAUSSIAN_EXTEND) * jnp.sqrt(jnp.maximum(jnp.float32(1e-4), hy)))
 
         valid = (
-            in_b
-            & (mc2 > jnp.float32(near_plane))
-            & (mc2 < jnp.float32(far_plane))
+            in_z
             & d_ok
             & ((rxf > jnp.float32(radius_clip)) | (ryf > jnp.float32(radius_clip)))
             & (mean_x + rxf > jnp.float32(0.0))
@@ -1177,6 +1304,7 @@ def _proj_2dgs_fwd_pallas(
             jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
         ),
         grid=(B * C, pl.cdiv(N, block)),
+        compiler_params=_NO_REDUCE,
     )(m_f, q_f, s_f, vm_f, k_f)
 
 
@@ -1211,11 +1339,19 @@ def _proj_2dgs_bwd_pallas(
     ]
     if compute_cam_grad:
         out_specs.append(("gvm", bc_count * 16))
-    all_direct = single_cam and not compute_cam_grad
     ro_args = (m_f, q_f, s_f, vm_f, k_f, rad_f, rt_f, m2d_f, v_m2d_f, v_dep_f, v_rt_f, v_nor_f)
     n_ro = len(ro_args)
     n_out = len(out_specs)
-    zero_bufs = () if all_direct else mgpu_zero_buffers([sz for _, sz in out_specs])
+    zero_out_indices = [
+        i for i, (name, _) in enumerate(out_specs) if (name == "gvm" or not single_cam)
+    ]
+    zero_bufs = (
+        mgpu_zero_buffers([out_specs[i][1] for i in zero_out_indices]) if zero_out_indices else ()
+    )
+    n_zb = len(zero_bufs)
+    aliases = (
+        {n_ro + k: out_i for k, out_i in enumerate(zero_out_indices)} if zero_out_indices else None
+    )
 
     def kernel(*k_args):
         (
@@ -1232,7 +1368,8 @@ def _proj_2dgs_bwd_pallas(
             vrt_r,
             vnor_r,
         ) = k_args[:n_ro]
-        out_refs = k_args[n_ro:] if all_direct else k_args[n_ro + n_out :]
+        out_refs = k_args[n_ro + n_zb : n_ro + n_zb + n_out]
+        s_cam_ref = k_args[n_ro + n_zb + n_out] if compute_cam_grad else None
         g_refs = {name: ref for (name, _), ref in zip(out_specs, out_refs, strict=True)}
         gm_ref = g_refs["gm"]
         gq_ref = g_refs["gq"]
@@ -1383,9 +1520,7 @@ def _proj_2dgs_bwd_pallas(
                 vmc2 * mz + vu2 * w20 + vv2 * w21 + vn2 * w22,
                 vmc2,
             )
-            for k_i in range(12):
-                s_val = jnp.sum(jnp.where(act, vr_list[k_i], z0))
-                mgpu_atomic_add(gvm_ref, vb + jnp.int32(k_i), s_val, mask=(s_val != z0))
+            _mgpu_reduce_add_cam12(gvm_ref, vb, act, vr_list, s_cam_ref)
 
         vw00 = R00 * vu0 + R10 * vu1 + R20 * vu2
         vw10 = R01 * vu0 + R11 * vu1 + R21 * vu2
@@ -1448,7 +1583,10 @@ def _proj_2dgs_bwd_pallas(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
         grid=(B * C, pl.cdiv(N, block)),
-        input_output_aliases=None if all_direct else {n_ro + i: i for i in range(n_out)},
+        input_output_aliases=aliases,
+        scratch_types=(plgpu.SMEM((4 * 12,), jnp.float32),) if compute_cam_grad else (),
+        uninit_outputs=True,
+        compiler_params=_NO_REDUCE,
     )(*ro_args, *zero_bufs)
     res_t = tuple(res) if isinstance(res, (tuple, list)) else (res,)
     out_vals = {name: arr for (name, _), arr in zip(out_specs, res_t, strict=True)}
@@ -1698,17 +1836,6 @@ def fully_fused_projection_ut_pinhole_pallas(
         idx = bc * jnp.int32(N) + n
         bn = b_idx * jnp.int32(N) + n
 
-        qw = mgpu_load(q_ref, bn * jnp.int32(4), mask=in_b, other=jnp.float32(1.0))
-        qx = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(1), mask=in_b, other=jnp.float32(0.0))
-        qy = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(2), mask=in_b, other=jnp.float32(0.0))
-        qz = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(3), mask=in_b, other=jnp.float32(0.0))
-        q2 = qw * qw + qx * qx + qy * qy + qz * qz
-        sx = mgpu_load(s_ref, bn * jnp.int32(3), mask=in_b, other=jnp.float32(0.0))
-        sy = mgpu_load(s_ref, bn * jnp.int32(3) + jnp.int32(1), mask=in_b, other=jnp.float32(0.0))
-        sz = mgpu_load(s_ref, bn * jnp.int32(3) + jnp.int32(2), mask=in_b, other=jnp.float32(0.0))
-        eps_f = jnp.float32(1.1920929e-7)
-        valid = in_b & (q2 > eps_f) & (sx > eps_f) & (sy > eps_f) & (sz > eps_f)
-
         vb = bc * jnp.int32(16)
         R00, R01, R02, t0 = vm_ref[vb], vm_ref[vb + 1], vm_ref[vb + 2], vm_ref[vb + 3]
         R10, R11, R12, t1 = vm_ref[vb + 4], vm_ref[vb + 5], vm_ref[vb + 6], vm_ref[vb + 7]
@@ -1720,7 +1847,18 @@ def fully_fused_projection_ut_pinhole_pallas(
         mc0 = R00 * mx + R01 * my + R02 * mz + t0
         mc1 = R10 * mx + R11 * my + R12 * mz + t1
         mc2 = R20 * mx + R21 * my + R22 * mz + t2
-        valid = valid & (mc2 >= jnp.float32(near_plane)) & (mc2 <= jnp.float32(far_plane))
+        in_z = in_b & (mc2 >= jnp.float32(near_plane)) & (mc2 <= jnp.float32(far_plane))
+
+        qw = mgpu_load(q_ref, bn * jnp.int32(4), mask=in_z, other=jnp.float32(1.0))
+        qx = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(1), mask=in_z, other=jnp.float32(0.0))
+        qy = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(2), mask=in_z, other=jnp.float32(0.0))
+        qz = mgpu_load(q_ref, bn * jnp.int32(4) + jnp.int32(3), mask=in_z, other=jnp.float32(0.0))
+        q2 = qw * qw + qx * qx + qy * qy + qz * qz
+        sx = mgpu_load(s_ref, bn * jnp.int32(3), mask=in_z, other=jnp.float32(0.0))
+        sy = mgpu_load(s_ref, bn * jnp.int32(3) + jnp.int32(1), mask=in_z, other=jnp.float32(0.0))
+        sz = mgpu_load(s_ref, bn * jnp.int32(3) + jnp.int32(2), mask=in_z, other=jnp.float32(0.0))
+        eps_f = jnp.float32(1.1920929e-7)
+        valid = in_z & (q2 > eps_f) & (sx > eps_f) & (sy > eps_f) & (sz > eps_f)
 
         depth_out = mc2 if global_z_order else jnp.sqrt(mc0 * mc0 + mc1 * mc1 + mc2 * mc2)
         _, _, _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_rot_vec(
@@ -1813,7 +1951,7 @@ def fully_fused_projection_ut_pinhole_pallas(
 
         extend = mgpu_full(block, jnp.float32(GAUSSIAN_EXTEND), jnp.float32)
         if has_opa:
-            eff_op = mgpu_load(op_ref, bn, mask=in_b, other=z0)
+            eff_op = mgpu_load(op_ref, bn, mask=in_z, other=z0)
             if calc_compensations:
                 eff_op = eff_op * comp_val
             valid = valid & (eff_op >= jnp.float32(ALPHA_THRESHOLD))
@@ -1869,6 +2007,7 @@ def fully_fused_projection_ut_pinhole_pallas(
             jax.ShapeDtypeStruct((n_total if calc_compensations else 1,), jnp.float32),
         ),
         grid=(B * C, pl.cdiv(N, block)),
+        compiler_params=_NO_REDUCE,
     )(
         jax.lax.stop_gradient(means.astype(jnp.float32).reshape(-1)),
         jax.lax.stop_gradient(quats.astype(jnp.float32).reshape(-1)),

@@ -11,9 +11,19 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, scf
 from jaxlib.mlir.dialects import gpu as gpu_d
+from jaxlib.mlir.dialects import math as math_d
 from jaxlib.mlir.dialects import memref as memref_d
 
-from ._mgpu import _extract_splat, mgpu_call, mgpu_program_id
+from ._mgpu import (
+    _extract_splat,
+    _ptx_abs,
+    _ptx_cp_async_4,
+    _ptx_cp_async_commit,
+    _ptx_cp_async_wait_all,
+    _ptx_rcp_approx,
+    mgpu_call,
+    mgpu_program_id,
+)
 
 _GAUSS = (
     0.001028380123898387,
@@ -34,12 +44,12 @@ _TILE_W, _TILE_H = 32, 16
 _STAT_W, _STAT_H = _TILE_W + 2 * _RADIUS, _TILE_H + 2 * _RADIUS  # 42, 26
 _IMAGE_W, _IMAGE_H = _STAT_W + 2 * _RADIUS, _STAT_H + 2 * _RADIUS  # 52, 36
 _BLUR_STRIDE = _TILE_W + 1  # 33 (bank-conflict padded)
-_THREADS = 128
-_WARPS = _THREADS // 32  # 4
+_THREADS = 256
+_WARPS = _THREADS // 32  # 8
 _ROW_SUMS = 6
 _COLUMN_SUMS = 5
 _ROW_PARTIALS = 4
-_COLUMN_PARTIALS = 4
+_COLUMN_PARTIALS = 2
 
 
 def _single_pass_fused_loss_pallas(
@@ -49,7 +59,7 @@ def _single_pass_fused_loss_pallas(
     width: int,
     uint8_target: bool,
 ) -> tuple[Array, Array]:
-    """Single-pass 32x16 SMEM-resident L1+SSIM forward loss and image gradient."""
+    """Single-pass 256-thread 32x16 SMEM-resident L1+SSIM forward loss and image gradient."""
     gx_tiles = pl.cdiv(width, _TILE_W)
     gy_tiles = pl.cdiv(height, _TILE_H)
     image_size = _IMAGE_H * _IMAGE_W  # 1872
@@ -60,18 +70,21 @@ def _single_pass_fused_loss_pallas(
     second_elems = max(5 * rsum_size, 3 * blur_size)  # 7560
 
     row_groups = _STAT_W // _ROW_SUMS  # 7
-    n_rsum_tasks = _IMAGE_H * row_groups  # 252
+    n_rsum_tasks = _IMAGE_H * row_groups  # 252 <= 256
     col_groups = (_STAT_H + _COLUMN_SUMS - 1) // _COLUMN_SUMS  # 6
-    n_stat_tasks = _STAT_W * col_groups  # 252
+    n_stat_tasks = _STAT_W * col_groups  # 252 <= 256
     blur_groups = _TILE_W // _ROW_PARTIALS  # 8
-    n_blur_tasks = _STAT_H * blur_groups  # 208
+    n_blur_tasks = _STAT_H * blur_groups  # 208 <= 256
+    copy_rows = _THREADS // _IMAGE_W  # 4
+    copy_threads = copy_rows * _IMAGE_W  # 208
+    copy_iters = _IMAGE_H // copy_rows  # 9 (exact: 4 * 9 = 36)
 
     weight_ssim_py = -0.2 / float(width * height * 3)
     l1_scale_py = 0.8 / float(width * height * 3)
 
     def kernel(p_ref, t_ref, bloss_ref, grad_ref, first_sm, second_sm, wloss_sm):
-        bx_arg = mgpu_program_id(0)
-        by_arg = mgpu_program_id(1)
+        by_arg = mgpu_program_id(0)
+        bx_arg = mgpu_program_id(1)
 
         @plgpu.inline_mgpu(
             arg_types=(
@@ -91,6 +104,7 @@ def _single_pass_fused_loss_pallas(
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
+            i64 = ir.IntegerType.get_signless(64)
             f32 = ir.F32Type.get()
 
             tid = gpu_d.thread_id(gpu_d.Dimension.x)
@@ -101,7 +115,10 @@ def _single_pass_fused_loss_pallas(
             lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
 
             c0_i32 = arith.constant(i32, 0)
+            c1_i32 = arith.constant(i32, 1)
+            c2_i32 = arith.constant(i32, 2)
             c3_i32 = arith.constant(i32, 3)
+            c4_i32 = arith.constant(i32, 4)
             c_w = arith.constant(i32, width)
             c_h = arith.constant(i32, height)
             c_gx_tiles = arith.constant(i32, gx_tiles)
@@ -121,145 +138,214 @@ def _single_pass_fused_loss_pallas(
             c_u8s = arith.constant(f32, 1.0 / 255.0)
             gauss_c = [arith.constant(f32, g) for g in _GAUSS]
 
-            out_col_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
-            out_row_base_i32 = arith.muli(warp_i32, arith.constant(i32, _COLUMN_PARTIALS))
+            # Keep only loop-carried / shared scalars outside ch_loop to minimize live registers.
+            c_img_w = arith.constant(i32, _IMAGE_W)
+            c_img_sz_idx = arith.constant(idx_ty, image_size)
 
-            ch_loop = scf.ForOp(c0_i32, c3_i32, arith.constant(i32, 1), [c0_f32])
+            def _emit_copy_tiles(c_val: ir.Value) -> None:
+                do_copy = arith.cmpi(
+                    arith.CmpIPredicate.ult, tid_i32, arith.constant(i32, copy_threads)
+                )
+                if_cp = scf.IfOp(do_copy)
+                with ir.InsertionPoint(if_cp.then_block):
+                    col_ld = arith.remui(tid_i32, c_img_w)
+                    r0_ld = arith.divui(tid_i32, c_img_w)
+                    gx_ld = arith.addi(x0, arith.subi(col_ld, arith.constant(i32, 2 * _RADIUS)))
+                    in_x_ld = arith.andi(
+                        arith.cmpi(arith.CmpIPredicate.sge, gx_ld, c0_i32),
+                        arith.cmpi(arith.CmpIPredicate.slt, gx_ld, c_w),
+                    )
+                    for step_r in range(copy_iters):
+                        r_v = (
+                            r0_ld
+                            if step_r == 0
+                            else arith.addi(r0_ld, arith.constant(i32, step_r * copy_rows))
+                        )
+                        gy_ld = arith.addi(y0, arith.subi(r_v, arith.constant(i32, 2 * _RADIUS)))
+                        in_xy = arith.andi(
+                            in_x_ld,
+                            arith.andi(
+                                arith.cmpi(arith.CmpIPredicate.sge, gy_ld, c0_i32),
+                                arith.cmpi(arith.CmpIPredicate.slt, gy_ld, c_h),
+                            ),
+                        )
+                        p_valid = arith.addi(
+                            arith.muli(arith.addi(arith.muli(gy_ld, c_w), gx_ld), c3_i32), c_val
+                        )
+                        p_safe = arith.select(in_xy, p_valid, c_val)
+                        p_i64 = arith.extsi(i64, p_safe)
+                        sz_i32 = arith.select(in_xy, c4_i32, c0_i32)
+                        s_off = arith.index_cast(
+                            idx_ty, arith.addi(arith.muli(r_v, c_img_w), col_ld)
+                        )
+                        _ptx_cp_async_4(s_first, s_off, pr, p_i64, sz_i32)
+                        s_off_t = arith.addi(c_img_sz_idx, s_off)
+                        if uint8_target:
+                            if_u8 = scf.IfOp(in_xy, [f32], has_else=True)
+                            with ir.InsertionPoint(if_u8.then_block):
+                                u8v = memref_d.load(tr, [arith.index_cast(idx_ty, p_valid)])
+                                scf.yield_(
+                                    [arith.mulf(arith.uitofp(f32, arith.extui(i32, u8v)), c_u8s)]
+                                )
+                            with ir.InsertionPoint(if_u8.else_block):
+                                scf.yield_([c0_f32])
+                            memref_d.store(if_u8.results[0], s_first, [s_off_t])
+                        else:
+                            _ptx_cp_async_4(s_first, s_off_t, tr, p_i64, sz_i32)
+                    scf.yield_([])
+                _ptx_cp_async_commit()
+
+            # Prefetch channel 0 before entering the 3-channel loop.
+            _emit_copy_tiles(c0_i32)
+
+            ch_loop = scf.ForOp(c0_i32, c3_i32, c1_i32, [c0_f32])
             with ir.InsertionPoint(ch_loop.body):
                 c_ch = ch_loop.induction_variable
                 loss_acc = ch_loop.inner_iter_args[0]
 
-                # 1. Load 36x52 channel tiles (with 0-padding outside image) into s_first
-                ld_loop = scf.ForOp(
-                    tid_i32, arith.constant(i32, image_size), arith.constant(i32, _THREADS)
+                # 1. Wait for current channel's tile prefetch in s_first.
+                _ptx_cp_async_wait_all()
+                gpu_d.barrier()
+
+                # 2. Horizontal sums (36 x 42): 252 tasks in 1 wave; precompute a^2, b^2, a*b once!
+                if_rsum = scf.IfOp(
+                    arith.cmpi(arith.CmpIPredicate.ult, tid_i32, arith.constant(i32, n_rsum_tasks))
                 )
-                with ir.InsertionPoint(ld_loop.body):
-                    t_px = ld_loop.induction_variable
-                    r_ld = arith.divui(t_px, arith.constant(i32, _IMAGE_W))
-                    c_ld = arith.remui(t_px, arith.constant(i32, _IMAGE_W))
-                    gx_ld = arith.addi(x0, arith.subi(c_ld, arith.constant(i32, 2 * _RADIUS)))
-                    gy_ld = arith.addi(y0, arith.subi(r_ld, arith.constant(i32, 2 * _RADIUS)))
-                    in_x = arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sge, gx_ld, c0_i32),
-                        arith.cmpi(arith.CmpIPredicate.slt, gx_ld, c_w),
+                with ir.InsertionPoint(if_rsum.then_block):
+                    sum_row = arith.divui(tid_i32, arith.constant(i32, row_groups))
+                    sum_col = arith.muli(
+                        arith.remui(tid_i32, arith.constant(i32, row_groups)),
+                        arith.constant(i32, _ROW_SUMS),
                     )
-                    in_y = arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sge, gy_ld, c0_i32),
-                        arith.cmpi(arith.CmpIPredicate.slt, gy_ld, c_h),
-                    )
-                    if_ok = scf.IfOp(arith.andi(in_x, in_y), [f32, f32], has_else=True)
-                    with ir.InsertionPoint(if_ok.then_block):
-                        p_off = arith.addi(
-                            arith.muli(arith.addi(arith.muli(gy_ld, c_w), gx_ld), c3_i32), c_ch
-                        )
-                        p_idx = arith.index_cast(idx_ty, p_off)
-                        xv = memref_d.load(pr, [p_idx])
-                        if uint8_target:
-                            yv = arith.mulf(
-                                arith.uitofp(f32, arith.extui(i32, memref_d.load(tr, [p_idx]))),
-                                c_u8s,
-                            )
-                        else:
-                            yv = memref_d.load(tr, [p_idx])
-                        scf.yield_([xv, yv])
-                    with ir.InsertionPoint(if_ok.else_block):
-                        scf.yield_([c0_f32, c0_f32])
-                    t_idx = arith.index_cast(idx_ty, t_px)
-                    memref_d.store(if_ok.results[0], s_first, [t_idx])
-                    memref_d.store(
-                        if_ok.results[1],
-                        s_first,
-                        [arith.addi(arith.constant(idx_ty, image_size), t_idx)],
-                    )
-                    scf.yield_([])
-                gpu_d.barrier()
-
-                # 2. Horizontal sums (36 x 42): 252 tasks in 2 waves of 128 threads
-                for wave in range((n_rsum_tasks + _THREADS - 1) // _THREADS):
-                    task = arith.addi(arith.constant(i32, wave * _THREADS), tid_i32)
-                    in_tk = arith.cmpi(
-                        arith.CmpIPredicate.slt, task, arith.constant(i32, n_rsum_tasks)
-                    )
-                    if_rs = scf.IfOp(in_tk)
-                    with ir.InsertionPoint(if_rs.then_block):
-                        s_row = arith.divui(task, arith.constant(i32, row_groups))
-                        s_col = arith.muli(
-                            arith.remui(task, arith.constant(i32, row_groups)),
-                            arith.constant(i32, _ROW_SUMS),
-                        )
-                        base_src = arith.addi(
-                            arith.muli(s_row, arith.constant(i32, _IMAGE_W)), s_col
-                        )
-                        xs_arr = []
-                        ys_arr = []
-                        for i in range(_ROW_SUMS + _TAPS - 1):
-                            si = arith.index_cast(
-                                idx_ty, arith.addi(base_src, arith.constant(i32, i))
-                            )
-                            xs_arr.append(memref_d.load(s_first, [si]))
-                            ys_arr.append(
-                                memref_d.load(
-                                    s_first, [arith.addi(arith.constant(idx_ty, image_size), si)]
-                                )
-                            )
-                        base_dst = arith.addi(
-                            arith.muli(s_row, arith.constant(i32, _STAT_W)), s_col
-                        )
+                    row_base = arith.muli(sum_row, c_img_w)
+                    rsums = [[c0_f32] * _ROW_SUMS for _ in range(5)]
+                    for i in range(_ROW_SUMS + _TAPS - 1):
+                        col_i = arith.addi(sum_col, arith.constant(i32, i))
+                        off_a = arith.index_cast(idx_ty, arith.addi(row_base, col_i))
+                        av = memref_d.load(s_first, [off_a])
+                        bv = memref_d.load(s_first, [arith.addi(c_img_sz_idx, off_a)])
+                        a2 = arith.mulf(av, av)
+                        b2 = arith.mulf(bv, bv)
+                        ab = arith.mulf(av, bv)
                         for o in range(_ROW_SUMS):
-                            sx = sx2 = sy = sy2 = sxy = c0_f32
-                            for d in range(_TAPS):
-                                gw = gauss_c[d]
-                                ax = xs_arr[o + d]
-                                byv = ys_arr[o + d]
-                                sx = arith.addf(sx, arith.mulf(ax, gw))
-                                sx2 = arith.addf(sx2, arith.mulf(arith.mulf(ax, ax), gw))
-                                sy = arith.addf(sy, arith.mulf(byv, gw))
-                                sy2 = arith.addf(sy2, arith.mulf(arith.mulf(byv, byv), gw))
-                                sxy = arith.addf(sxy, arith.mulf(arith.mulf(ax, byv), gw))
-                            d_idx = arith.index_cast(
-                                idx_ty, arith.addi(base_dst, arith.constant(i32, o))
-                            )
-                            for q, val in enumerate((sx, sx2, sy, sy2, sxy)):
-                                memref_d.store(
-                                    val,
-                                    s_second,
-                                    [arith.addi(arith.constant(idx_ty, q * rsum_size), d_idx)],
-                                )
-                        scf.yield_([])
-
-                # 3. Cache the 4 output tile pixels per thread before overwriting s_first
-                out_xs: list[ir.Value] = []
-                out_ys: list[ir.Value] = []
-                for r in range(_COLUMN_PARTIALS):
-                    r_off = arith.addi(out_row_base_i32, arith.constant(i32, r + 2 * _RADIUS))
-                    c_off = arith.addi(out_col_i32, arith.constant(i32, 2 * _RADIUS))
-                    p_idx = arith.index_cast(
-                        idx_ty, arith.addi(arith.muli(r_off, arith.constant(i32, _IMAGE_W)), c_off)
-                    )
-                    out_xs.append(memref_d.load(s_first, [p_idx]))
-                    out_ys.append(
-                        memref_d.load(
-                            s_first, [arith.addi(arith.constant(idx_ty, image_size), p_idx)]
+                            tap = i - o
+                            if 0 <= tap < _TAPS:
+                                w = gauss_c[tap]
+                                rsums[0][o] = math_d.fma(av, w, rsums[0][o])
+                                rsums[1][o] = math_d.fma(a2, w, rsums[1][o])
+                                rsums[2][o] = math_d.fma(bv, w, rsums[2][o])
+                                rsums[3][o] = math_d.fma(b2, w, rsums[3][o])
+                                rsums[4][o] = math_d.fma(ab, w, rsums[4][o])
+                    rs_row_base = arith.muli(sum_row, arith.constant(i32, _STAT_W))
+                    for o in range(_ROW_SUMS):
+                        base_o = arith.index_cast(
+                            idx_ty,
+                            arith.addi(rs_row_base, arith.addi(sum_col, arith.constant(i32, o))),
                         )
+                        for q in range(5):
+                            q_off = (
+                                base_o
+                                if q == 0
+                                else arith.addi(arith.constant(idx_ty, q * rsum_size), base_o)
+                            )
+                            memref_d.store(rsums[q][o], s_second, [q_off])
+                    scf.yield_([])
+
+                # 3. Save pixels needed after s_first is overwritten by partials.
+                do_stat = arith.cmpi(
+                    arith.CmpIPredicate.ult, tid_i32, arith.constant(i32, n_stat_tasks)
+                )
+                stat_col = arith.remui(tid_i32, arith.constant(i32, _STAT_W))
+                stat_row = arith.muli(
+                    arith.divui(tid_i32, arith.constant(i32, _STAT_W)),
+                    arith.constant(i32, _COLUMN_SUMS),
+                )
+                if_spix = scf.IfOp(do_stat, [f32] * (2 * _COLUMN_SUMS), has_else=True)
+                with ir.InsertionPoint(if_spix.then_block):
+                    sp_vals: list[ir.Value] = []
+                    col_sh = arith.addi(stat_col, arith.constant(i32, _RADIUS))
+                    for r in range(_COLUMN_SUMS):
+                        row_r = arith.addi(stat_row, arith.constant(i32, r))
+                        if_r = scf.IfOp(
+                            arith.cmpi(
+                                arith.CmpIPredicate.slt, row_r, arith.constant(i32, _STAT_H)
+                            ),
+                            [f32, f32],
+                            has_else=True,
+                        )
+                        with ir.InsertionPoint(if_r.then_block):
+                            r_im = arith.addi(row_r, arith.constant(i32, _RADIUS))
+                            off_im = arith.index_cast(
+                                idx_ty, arith.addi(arith.muli(r_im, c_img_w), col_sh)
+                            )
+                            scf.yield_(
+                                [
+                                    memref_d.load(s_first, [off_im]),
+                                    memref_d.load(s_first, [arith.addi(c_img_sz_idx, off_im)]),
+                                ]
+                            )
+                        with ir.InsertionPoint(if_r.else_block):
+                            scf.yield_([c0_f32, c0_f32])
+                        sp_vals.extend(if_r.results)
+                    scf.yield_(sp_vals)
+                with ir.InsertionPoint(if_spix.else_block):
+                    scf.yield_([c0_f32] * (2 * _COLUMN_SUMS))
+                stat_pix = list(if_spix.results)
+
+                out_col = lane_i32
+                out_row = arith.muli(warp_i32, arith.constant(i32, _COLUMN_PARTIALS))
+                out_pix_a: list[ir.Value] = []
+                out_pix_b: list[ir.Value] = []
+                out_col_im = arith.addi(out_col, arith.constant(i32, 2 * _RADIUS))
+                for r in range(_COLUMN_PARTIALS):
+                    r_im = arith.addi(out_row, arith.constant(i32, r + 2 * _RADIUS))
+                    off_im = arith.index_cast(
+                        idx_ty, arith.addi(arith.muli(r_im, c_img_w), out_col_im)
                     )
+                    out_pix_a.append(memref_d.load(s_first, [off_im]))
+                    out_pix_b.append(memref_d.load(s_first, [arith.addi(c_img_sz_idx, off_im)]))
+
                 gpu_d.barrier()
 
-                # 4. Vertical window sums & SSIM partials (26 x 42): 252 tasks in 2 waves
-                for wave in range((n_stat_tasks + _THREADS - 1) // _THREADS):
-                    task = arith.addi(arith.constant(i32, wave * _THREADS), tid_i32)
-                    in_tk = arith.cmpi(
-                        arith.CmpIPredicate.slt, task, arith.constant(i32, n_stat_tasks)
+                # 4. Vertical window stats + SSIM partials & loss (252 tasks in 1 wave).
+                if_stat = scf.IfOp(do_stat, [f32], has_else=True)
+                with ir.InsertionPoint(if_stat.then_block):
+                    gx_st = arith.addi(x0, arith.subi(stat_col, arith.constant(i32, _RADIUS)))
+                    in_x_st = arith.andi(
+                        arith.cmpi(arith.CmpIPredicate.sge, gx_st, c0_i32),
+                        arith.cmpi(arith.CmpIPredicate.slt, gx_st, c_w),
                     )
-                    if_st = scf.IfOp(in_tk, [f32], has_else=True)
-                    with ir.InsertionPoint(if_st.then_block):
-                        st_col = arith.remui(task, arith.constant(i32, _STAT_W))
-                        st_row = arith.muli(
-                            arith.divui(task, arith.constant(i32, _STAT_W)),
-                            arith.constant(i32, _COLUMN_SUMS),
-                        )
-                        sums = [[c0_f32 for _ in range(_COLUMN_SUMS)] for _ in range(5)]
-                        for i in range(_COLUMN_SUMS + _TAPS - 1):
-                            row_i = arith.addi(st_row, arith.constant(i32, i))
+                    in_cx_st = arith.andi(
+                        arith.cmpi(arith.CmpIPredicate.sge, stat_col, arith.constant(i32, _RADIUS)),
+                        arith.cmpi(
+                            arith.CmpIPredicate.slt,
+                            stat_col,
+                            arith.constant(i32, _RADIUS + _TILE_W),
+                        ),
+                    )
+                    sums = [[c0_f32] * _COLUMN_SUMS for _ in range(5)]
+                    for i in range(_COLUMN_SUMS + _TAPS - 1):
+                        row_i = arith.addi(stat_row, arith.constant(i32, i))
+                        if i < _TAPS:
+                            # stat_row <= 25 guarantees row_i <= 35 < _IMAGE_H (36) statically!
+                            base_ri = arith.index_cast(
+                                idx_ty,
+                                arith.addi(
+                                    arith.muli(row_i, arith.constant(i32, _STAT_W)), stat_col
+                                ),
+                            )
+                            for q in range(5):
+                                q_off = (
+                                    base_ri
+                                    if q == 0
+                                    else arith.addi(arith.constant(idx_ty, q * rsum_size), base_ri)
+                                )
+                                val_q = memref_d.load(s_second, [q_off])
+                                for r in range(_COLUMN_SUMS):
+                                    tap = i - r
+                                    if 0 <= tap < _TAPS:
+                                        sums[q][r] = math_d.fma(val_q, gauss_c[tap], sums[q][r])
+                        else:
                             if_ri = scf.IfOp(
                                 arith.cmpi(
                                     arith.CmpIPredicate.slt, row_i, arith.constant(i32, _IMAGE_H)
@@ -268,10 +354,10 @@ def _single_pass_fused_loss_pallas(
                                 has_else=True,
                             )
                             with ir.InsertionPoint(if_ri.then_block):
-                                rs_off = arith.index_cast(
+                                base_ri = arith.index_cast(
                                     idx_ty,
                                     arith.addi(
-                                        arith.muli(row_i, arith.constant(i32, _STAT_W)), st_col
+                                        arith.muli(row_i, arith.constant(i32, _STAT_W)), stat_col
                                     ),
                                 )
                                 scf.yield_(
@@ -279,8 +365,10 @@ def _single_pass_fused_loss_pallas(
                                         memref_d.load(
                                             s_second,
                                             [
-                                                arith.addi(
-                                                    arith.constant(idx_ty, q * rsum_size), rs_off
+                                                base_ri
+                                                if q == 0
+                                                else arith.addi(
+                                                    arith.constant(idx_ty, q * rsum_size), base_ri
                                                 )
                                             ],
                                         )
@@ -289,256 +377,239 @@ def _single_pass_fused_loss_pallas(
                                 )
                             with ir.InsertionPoint(if_ri.else_block):
                                 scf.yield_([c0_f32] * 5)
-                            rvals = if_ri.results
-                            for r in range(_COLUMN_SUMS):
-                                if 0 <= i - r < _TAPS:
-                                    gw = gauss_c[i - r]
-                                    for q in range(5):
-                                        sums[q][r] = arith.addf(
-                                            sums[q][r], arith.mulf(rvals[q], gw)
-                                        )
+                            for q in range(5):
+                                val_q = if_ri.results[q]
+                                for r in range(_COLUMN_SUMS):
+                                    tap = i - r
+                                    if 0 <= tap < _TAPS:
+                                        sums[q][r] = math_d.fma(val_q, gauss_c[tap], sums[q][r])
 
-                        gx_st = arith.addi(x0, arith.subi(st_col, arith.constant(i32, _RADIUS)))
-                        in_gx = arith.andi(
-                            arith.cmpi(arith.CmpIPredicate.sge, gx_st, c0_i32),
-                            arith.cmpi(arith.CmpIPredicate.slt, gx_st, c_w),
-                        )
-                        in_tile_x = arith.andi(
+                    loss_st = loss_acc
+                    for r in range(_COLUMN_SUMS):
+                        row_r = arith.addi(stat_row, arith.constant(i32, r))
+                        if_r = scf.IfOp(
                             arith.cmpi(
-                                arith.CmpIPredicate.sge, st_col, arith.constant(i32, _RADIUS)
+                                arith.CmpIPredicate.slt, row_r, arith.constant(i32, _STAT_H)
                             ),
-                            arith.cmpi(
-                                arith.CmpIPredicate.slt,
-                                st_col,
-                                arith.constant(i32, _RADIUS + _TILE_W),
-                            ),
+                            [f32],
+                            has_else=True,
                         )
-
-                        ssim_loss_w = loss_acc if wave == 0 else c0_f32
-                        for r in range(_COLUMN_SUMS):
-                            sr_r = arith.addi(st_row, arith.constant(i32, r))
-                            if_sr = scf.IfOp(
-                                arith.cmpi(
-                                    arith.CmpIPredicate.slt, sr_r, arith.constant(i32, _STAT_H)
-                                ),
-                                [f32],
-                                has_else=True,
+                        with ir.InsertionPoint(if_r.then_block):
+                            mx, xx, my, yy, xy = (
+                                sums[0][r],
+                                sums[1][r],
+                                sums[2][r],
+                                sums[3][r],
+                                sums[4][r],
                             )
-                            with ir.InsertionPoint(if_sr.then_block):
-                                mx, xx, my, yy, xy = (sums[q][r] for q in range(5))
-                                gy_st = arith.addi(
-                                    y0, arith.subi(sr_r, arith.constant(i32, _RADIUS))
-                                )
-                                in_gy = arith.andi(
+                            mx2 = arith.mulf(mx, mx)
+                            my2 = arith.mulf(my, my)
+                            mxmy = arith.mulf(mx, my)
+                            a_d = arith.addf(arith.addf(mx2, my2), c_c1)
+                            b_d = arith.addf(
+                                arith.addf(arith.subf(xx, mx2), arith.subf(yy, my2)), c_c2
+                            )
+                            cc_n = arith.addf(arith.mulf(c2_f32, mxmy), c_c1)
+                            dd_n = arith.addf(arith.mulf(c2_f32, arith.subf(xy, mxmy)), c_c2)
+                            gy_st = arith.addi(y0, arith.subi(row_r, arith.constant(i32, _RADIUS)))
+                            in_im = arith.andi(
+                                in_x_st,
+                                arith.andi(
                                     arith.cmpi(arith.CmpIPredicate.sge, gy_st, c0_i32),
                                     arith.cmpi(arith.CmpIPredicate.slt, gy_st, c_h),
+                                ),
+                            )
+                            if_in = scf.IfOp(in_im, [f32, f32, f32, f32], has_else=True)
+                            with ir.InsertionPoint(if_in.then_block):
+                                inv_a = _ptx_rcp_approx(a_d)
+                                inv_b = _ptx_rcp_approx(b_d)
+                                inv_ab = arith.mulf(inv_a, inv_b)
+                                ssim_v = arith.mulf(arith.mulf(cc_n, dd_n), inv_ab)
+                                w_ab = arith.mulf(inv_ab, c_wt)
+                                w_ssim = arith.mulf(ssim_v, c_wt)
+                                p0 = arith.addf(
+                                    arith.mulf(
+                                        arith.mulf(arith.mulf(c2_f32, my), arith.subf(dd_n, cc_n)),
+                                        w_ab,
+                                    ),
+                                    arith.mulf(
+                                        arith.mulf(arith.mulf(c2_f32, mx), w_ssim),
+                                        arith.subf(inv_b, inv_a),
+                                    ),
                                 )
-                                if_img = scf.IfOp(
-                                    arith.andi(in_gx, in_gy),
-                                    [f32, f32, f32, f32],
-                                    has_else=True,
-                                )
-                                with ir.InsertionPoint(if_img.then_block):
-                                    mx2 = arith.mulf(mx, mx)
-                                    my2 = arith.mulf(my, my)
-                                    mxmy = arith.mulf(mx, my)
-                                    a = arith.addf(arith.addf(mx2, my2), c_c1)
-                                    b = arith.addf(
-                                        arith.addf(arith.subf(xx, mx2), arith.subf(yy, my2)), c_c2
-                                    )
-                                    cc = arith.addf(arith.mulf(c2_f32, mxmy), c_c1)
-                                    dd = arith.addf(arith.mulf(c2_f32, arith.subf(xy, mxmy)), c_c2)
-                                    inv_a = mgpu.utils.inline_ptx(
-                                        "rcp.approx.ftz.f32 $0, $1;", a, result_types=f32
-                                    )
-                                    inv_b = mgpu.utils.inline_ptx(
-                                        "rcp.approx.ftz.f32 $0, $1;", b, result_types=f32
-                                    )
-                                    inv_ab = arith.mulf(inv_a, inv_b)
-                                    ssim = arith.mulf(arith.mulf(cc, dd), inv_ab)
-                                    t0 = arith.mulf(
-                                        arith.mulf(c2_f32, my),
-                                        arith.mulf(arith.subf(dd, cc), inv_ab),
-                                    )
-                                    t1 = arith.mulf(
-                                        arith.mulf(c2_f32, mx),
-                                        arith.mulf(ssim, arith.subf(inv_b, inv_a)),
-                                    )
-                                    p0 = arith.mulf(arith.addf(t0, t1), c_wt)
-                                    p1 = arith.mulf(arith.negf(arith.mulf(ssim, inv_b)), c_wt)
-                                    p2 = arith.mulf(
-                                        arith.mulf(arith.mulf(c2_f32, cc), inv_ab), c_wt
-                                    )
-                                    in_tile_y = arith.andi(
+                                p1 = arith.mulf(arith.subf(c0_f32, w_ssim), inv_b)
+                                p2 = arith.mulf(arith.mulf(c2_f32, cc_n), w_ab)
+                                in_center = arith.andi(
+                                    in_cx_st,
+                                    arith.andi(
                                         arith.cmpi(
                                             arith.CmpIPredicate.sge,
-                                            sr_r,
+                                            row_r,
                                             arith.constant(i32, _RADIUS),
                                         ),
                                         arith.cmpi(
                                             arith.CmpIPredicate.slt,
-                                            sr_r,
+                                            row_r,
                                             arith.constant(i32, _RADIUS + _TILE_H),
                                         ),
-                                    )
-                                    l_inc = arith.select(
-                                        arith.andi(in_tile_x, in_tile_y),
-                                        arith.mulf(c02_f32, arith.subf(c1_f32, ssim)),
-                                        c0_f32,
-                                    )
-                                    scf.yield_([p0, p1, p2, l_inc])
-                                with ir.InsertionPoint(if_img.else_block):
-                                    scf.yield_([c0_f32, c0_f32, c0_f32, c0_f32])
-
-                                pt_idx = arith.index_cast(
-                                    idx_ty,
-                                    arith.addi(
-                                        arith.muli(sr_r, arith.constant(i32, _STAT_W)), st_col
                                     ),
                                 )
-                                for k in range(3):
-                                    memref_d.store(
-                                        if_img.results[k],
-                                        s_first,
-                                        [arith.addi(arith.constant(idx_ty, k * stat_size), pt_idx)],
+                                if_ctr = scf.IfOp(in_center, [f32], has_else=True)
+                                with ir.InsertionPoint(if_ctr.then_block):
+                                    l1_v = _ptx_abs(
+                                        arith.subf(stat_pix[2 * r], stat_pix[2 * r + 1])
                                     )
-                                scf.yield_([arith.addf(ssim_loss_w, if_img.results[3])])
-                            with ir.InsertionPoint(if_sr.else_block):
-                                scf.yield_([ssim_loss_w])
-                            ssim_loss_w = if_sr.results[0]
-                        scf.yield_([ssim_loss_w])
-                    with ir.InsertionPoint(if_st.else_block):
-                        scf.yield_([loss_acc if wave == 0 else c0_f32])
-                    loss_acc = (
-                        if_st.results[0] if wave == 0 else arith.addf(loss_acc, if_st.results[0])
-                    )
-                gpu_d.barrier()
+                                    pix_loss = arith.addf(
+                                        arith.mulf(c02_f32, arith.subf(c1_f32, ssim_v)),
+                                        arith.mulf(c08_f32, l1_v),
+                                    )
+                                    scf.yield_([arith.addf(loss_st, pix_loss)])
+                                with ir.InsertionPoint(if_ctr.else_block):
+                                    scf.yield_([loss_st])
+                                scf.yield_([p0, p1, p2, if_ctr.results[0]])
+                            with ir.InsertionPoint(if_in.else_block):
+                                scf.yield_([c0_f32, c0_f32, c0_f32, loss_st])
 
-                # 5. Horizontal partial blur (26 x 32): 208 tasks in 2 waves
-                for wave in range((n_blur_tasks + _THREADS - 1) // _THREADS):
-                    task = arith.addi(arith.constant(i32, wave * _THREADS), tid_i32)
-                    in_tk = arith.cmpi(
-                        arith.CmpIPredicate.slt, task, arith.constant(i32, n_blur_tasks)
-                    )
-                    if_bl = scf.IfOp(in_tk)
-                    with ir.InsertionPoint(if_bl.then_block):
-                        b_row = arith.divui(task, arith.constant(i32, blur_groups))
-                        b_col = arith.muli(
-                            arith.remui(task, arith.constant(i32, blur_groups)),
-                            arith.constant(i32, _ROW_PARTIALS),
-                        )
-                        p_src_base = arith.addi(
-                            arith.muli(b_row, arith.constant(i32, _STAT_W)), b_col
-                        )
-                        p_dst_base = arith.addi(
-                            arith.muli(b_row, arith.constant(i32, _BLUR_STRIDE)), b_col
-                        )
-                        for k in range(3):
-                            k_src = arith.constant(idx_ty, k * stat_size)
-                            k_dst = arith.constant(idx_ty, k * blur_size)
-                            vals = [
-                                memref_d.load(
-                                    s_first,
-                                    [
-                                        arith.addi(
-                                            k_src,
-                                            arith.index_cast(
-                                                idx_ty,
-                                                arith.addi(p_src_base, arith.constant(i32, i)),
-                                            ),
-                                        )
-                                    ],
-                                )
-                                for i in range(_ROW_PARTIALS + _TAPS - 1)
-                            ]
-                            for o in range(_ROW_PARTIALS):
-                                v = c0_f32
-                                for d in range(_TAPS):
-                                    v = arith.addf(v, arith.mulf(vals[o + d], gauss_c[d]))
-                                memref_d.store(
-                                    v,
-                                    s_second,
-                                    [
-                                        arith.addi(
-                                            k_dst,
-                                            arith.index_cast(
-                                                idx_ty,
-                                                arith.addi(p_dst_base, arith.constant(i32, o)),
-                                            ),
-                                        )
-                                    ],
-                                )
-                        scf.yield_([])
-                gpu_d.barrier()
-
-                # 6. Vertical partial blur + L1 loss + image gradient store (4 pixels / thread)
-                px_out = arith.addi(x0, out_col_i32)
-                in_px = arith.cmpi(arith.CmpIPredicate.slt, px_out, c_w)
-                for r in range(_COLUMN_PARTIALS):
-                    py_local = arith.addi(out_row_base_i32, arith.constant(i32, r))
-                    py_out = arith.addi(y0, py_local)
-                    in_py = arith.cmpi(arith.CmpIPredicate.slt, py_out, c_h)
-                    if_out = scf.IfOp(arith.andi(in_px, in_py), [f32], has_else=True)
-                    with ir.InsertionPoint(if_out.then_block):
-                        s0 = s1 = s2 = c0_f32
-                        for d in range(_TAPS):
-                            b_idx = arith.index_cast(
+                            p_off = arith.index_cast(
                                 idx_ty,
                                 arith.addi(
-                                    arith.muli(
-                                        arith.addi(py_local, arith.constant(i32, d)),
-                                        arith.constant(i32, _BLUR_STRIDE),
-                                    ),
-                                    out_col_i32,
+                                    arith.muli(row_r, arith.constant(i32, _STAT_W)), stat_col
                                 ),
                             )
-                            gw = gauss_c[d]
-                            s0 = arith.addf(
-                                s0,
-                                arith.mulf(memref_d.load(s_second, [b_idx]), gw),
+                            memref_d.store(if_in.results[0], s_first, [p_off])
+                            memref_d.store(
+                                if_in.results[1],
+                                s_first,
+                                [arith.addi(arith.constant(idx_ty, stat_size), p_off)],
                             )
-                            s1 = arith.addf(
-                                s1,
-                                arith.mulf(
-                                    memref_d.load(
-                                        s_second,
-                                        [arith.addi(arith.constant(idx_ty, blur_size), b_idx)],
-                                    ),
-                                    gw,
-                                ),
+                            memref_d.store(
+                                if_in.results[2],
+                                s_first,
+                                [arith.addi(arith.constant(idx_ty, 2 * stat_size), p_off)],
                             )
-                            s2 = arith.addf(
-                                s2,
-                                arith.mulf(
-                                    memref_d.load(
-                                        s_second,
-                                        [arith.addi(arith.constant(idx_ty, 2 * blur_size), b_idx)],
-                                    ),
-                                    gw,
-                                ),
-                            )
-                        ax_v, by_v = out_xs[r], out_ys[r]
-                        diff = arith.subf(ax_v, by_v)
-                        abs_d = mgpu.utils.inline_ptx("abs.f32 $0, $1;", diff, result_types=f32)
-                        gt = arith.cmpf(arith.CmpFPredicate.OGT, ax_v, by_v)
-                        lt = arith.cmpf(arith.CmpFPredicate.OLT, ax_v, by_v)
-                        sgn = arith.select(gt, c1_f32, arith.select(lt, cm1_f32, c0_f32))
-                        grad_v = arith.addf(
-                            arith.addf(s0, arith.mulf(arith.mulf(c2_f32, ax_v), s1)),
-                            arith.addf(arith.mulf(by_v, s2), arith.mulf(c_l1s, sgn)),
+                            scf.yield_([if_in.results[3]])
+                        with ir.InsertionPoint(if_r.else_block):
+                            scf.yield_([loss_st])
+                        loss_st = if_r.results[0]
+                    scf.yield_([loss_st])
+                with ir.InsertionPoint(if_stat.else_block):
+                    scf.yield_([loss_acc])
+                loss_next = if_stat.results[0]
+                gpu_d.barrier()
+
+                # 5. Horizontal blur of partials (26 x 32 -> 208 tasks in 1 wave).
+                if_blur = scf.IfOp(
+                    arith.cmpi(arith.CmpIPredicate.ult, tid_i32, arith.constant(i32, n_blur_tasks))
+                )
+                with ir.InsertionPoint(if_blur.then_block):
+                    blur_row = arith.divui(tid_i32, arith.constant(i32, blur_groups))
+                    blur_col = arith.muli(
+                        arith.remui(tid_i32, arith.constant(i32, blur_groups)),
+                        arith.constant(i32, _ROW_PARTIALS),
+                    )
+                    bsums = [[c0_f32] * _ROW_PARTIALS for _ in range(3)]
+                    p_row_base = arith.muli(blur_row, arith.constant(i32, _STAT_W))
+                    for i in range(_ROW_PARTIALS + _TAPS - 1):
+                        p_off = arith.index_cast(
+                            idx_ty,
+                            arith.addi(p_row_base, arith.addi(blur_col, arith.constant(i32, i))),
+                        )
+                        p0_v = memref_d.load(s_first, [p_off])
+                        p1_v = memref_d.load(
+                            s_first, [arith.addi(arith.constant(idx_ty, stat_size), p_off)]
+                        )
+                        p2_v = memref_d.load(
+                            s_first, [arith.addi(arith.constant(idx_ty, 2 * stat_size), p_off)]
+                        )
+                        for o in range(_ROW_PARTIALS):
+                            tap = i - o
+                            if 0 <= tap < _TAPS:
+                                w = gauss_c[tap]
+                                bsums[0][o] = math_d.fma(p0_v, w, bsums[0][o])
+                                bsums[1][o] = math_d.fma(p1_v, w, bsums[1][o])
+                                bsums[2][o] = math_d.fma(p2_v, w, bsums[2][o])
+                    bl_row_base = arith.muli(blur_row, arith.constant(i32, _BLUR_STRIDE))
+                    for o in range(_ROW_PARTIALS):
+                        b_off = arith.index_cast(
+                            idx_ty,
+                            arith.addi(bl_row_base, arith.addi(blur_col, arith.constant(i32, o))),
+                        )
+                        memref_d.store(bsums[0][o], s_second, [b_off])
+                        memref_d.store(
+                            bsums[1][o],
+                            s_second,
+                            [arith.addi(arith.constant(idx_ty, blur_size), b_off)],
+                        )
+                        memref_d.store(
+                            bsums[2][o],
+                            s_second,
+                            [arith.addi(arith.constant(idx_ty, 2 * blur_size), b_off)],
+                        )
+                    scf.yield_([])
+                gpu_d.barrier()
+
+                # Pipeline next channel's GMEM -> s_first prefetch concurrently with Stage 6!
+                if_nxt = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, c_ch, c2_i32))
+                with ir.InsertionPoint(if_nxt.then_block):
+                    _emit_copy_tiles(arith.addi(c_ch, c1_i32))
+                    scf.yield_([])
+
+                # 6. Streaming vertical blur of partials (12 unique rows = 36 SMEM loads/thread).
+                s0_a = [c0_f32] * _COLUMN_PARTIALS
+                s1_a = [c0_f32] * _COLUMN_PARTIALS
+                s2_a = [c0_f32] * _COLUMN_PARTIALS
+                c_bstride = arith.constant(i32, _BLUR_STRIDE)
+                for i in range(_COLUMN_PARTIALS + _TAPS - 1):
+                    row_b = arith.addi(out_row, arith.constant(i32, i))
+                    b_off = arith.index_cast(
+                        idx_ty, arith.addi(arith.muli(row_b, c_bstride), out_col)
+                    )
+                    b0 = memref_d.load(s_second, [b_off])
+                    b1 = memref_d.load(
+                        s_second, [arith.addi(arith.constant(idx_ty, blur_size), b_off)]
+                    )
+                    b2 = memref_d.load(
+                        s_second, [arith.addi(arith.constant(idx_ty, 2 * blur_size), b_off)]
+                    )
+                    for r in range(_COLUMN_PARTIALS):
+                        tap = i - r
+                        if 0 <= tap < _TAPS:
+                            w = gauss_c[tap]
+                            s0_a[r] = math_d.fma(b0, w, s0_a[r])
+                            s1_a[r] = math_d.fma(b1, w, s1_a[r])
+                            s2_a[r] = math_d.fma(b2, w, s2_a[r])
+
+                px_out = arith.addi(x0, out_col)
+                in_x_out = arith.cmpi(arith.CmpIPredicate.slt, px_out, c_w)
+                for r in range(_COLUMN_PARTIALS):
+                    py_out = arith.addi(y0, arith.addi(out_row, arith.constant(i32, r)))
+                    in_out = arith.andi(in_x_out, arith.cmpi(arith.CmpIPredicate.slt, py_out, c_h))
+                    if_wr = scf.IfOp(in_out)
+                    with ir.InsertionPoint(if_wr.then_block):
+                        av = out_pix_a[r]
+                        bv = out_pix_b[r]
+                        gt_s = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OGT, av, bv), c1_f32, c0_f32
+                        )
+                        sgn = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OLT, av, bv), cm1_f32, gt_s
+                        )
+                        g_val = arith.addf(
+                            arith.addf(
+                                arith.addf(s0_a[r], arith.mulf(arith.mulf(c2_f32, av), s1_a[r])),
+                                arith.mulf(bv, s2_a[r]),
+                            ),
+                            arith.mulf(c_l1s, sgn),
                         )
                         g_off = arith.addi(
                             arith.muli(arith.addi(arith.muli(py_out, c_w), px_out), c3_i32), c_ch
                         )
-                        memref_d.store(grad_v, gr, [arith.index_cast(idx_ty, g_off)])
-                        scf.yield_([arith.addf(loss_acc, arith.mulf(c08_f32, abs_d))])
-                    with ir.InsertionPoint(if_out.else_block):
-                        scf.yield_([loss_acc])
-                    loss_acc = if_out.results[0]
-                gpu_d.barrier()
-                scf.yield_([loss_acc])
+                        memref_d.store(g_val, gr, [arith.index_cast(idx_ty, g_off)])
+                        scf.yield_([])
 
-            # 7. Reduce per-tile loss across all 128 threads once
+                scf.yield_([loss_next])
+
+            # 7. Reduce loss across 256 threads (8 warps) -> block_loss[by * gx + bx]
             loss_sum = ch_loop.results[0]
             for delta in (16, 8, 4, 2, 1):
                 loss_sum = arith.addf(loss_sum, mgpu.utils.shfl_bfly(loss_sum, delta))
@@ -564,12 +635,14 @@ def _single_pass_fused_loss_pallas(
             jax.ShapeDtypeStruct((gx_tiles * gy_tiles,), jnp.float32),
             jax.ShapeDtypeStruct((height * width * 3,), jnp.float32),
         ),
-        grid=(gx_tiles, gy_tiles),
+        grid=(gy_tiles, gx_tiles),
         scratch_types=(
             plgpu.SMEM((first_elems,), jnp.float32),
             plgpu.SMEM((second_elems,), jnp.float32),
             plgpu.SMEM((_WARPS,), jnp.float32),
         ),
+        num_threads=2,
+        compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
     )(pred_1d, tgt_1d)
 
 

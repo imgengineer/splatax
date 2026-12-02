@@ -6,9 +6,8 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from jax import Array, lax
+from jax import Array
 from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, scf
@@ -18,37 +17,79 @@ from jaxlib.mlir.dialects import memref as memref_d
 
 from .._constants import SH_C0
 from ._mgpu import (
-    _extract_splat,
-    mgpu_any_cta,
-    mgpu_arange,
+    _ptx_abs,
+    _ptx_ld_global_cs_f32,
+    _ptx_rcp_approx,
+    _ptx_rsqrt_approx,
+    _ptx_st_global_cs_f32,
+    _ptx_vote_any,
     mgpu_call,
-    mgpu_load,
-    mgpu_program_id,
-    mgpu_store,
 )
-from .sh import (
-    _C1,
-    _C2_0,
-    _C2_2,
-    _C2_2B,
-    _C2_4,
-    _C3_0,
-    _C3_1,
-    _C3_2A,
-    _C3_2B,
-    _C3_3A,
-    _C3_3B,
-    _C4_0,
-    _C4_1,
-    _C4_2A,
-    _C4_2B,
-    _C4_3A,
-    _C4_3B,
-    _C4_4A,
-    _C4_4B,
-)
+from .sh import _mlir_sh_bases_eval
 
 _INV_SH_C0 = 1.0 / SH_C0
+_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
+
+
+def _mlir_adam_elem(
+    op_r: ir.Value,
+    om_r: ir.Value,
+    ov_r: ir.Value,
+    idx_v: ir.Value,
+    gv: ir.Value,
+    lr_val: ir.Value,
+    b1_c: ir.Value,
+    omb1_c: ir.Value,
+    b2_c: ir.Value,
+    omb2_c: ir.Value,
+    eps_c: ir.Value,
+    *,
+    cop_cs: bool = False,
+    skip_zero_state: bool = True,
+    need_p_ret: bool = False,
+) -> ir.Value | None:
+    """In-place Adam step with fast ``rcp.approx``, FMA, streaming ``cs`` & exact zero-state skip."""
+    f32 = ir.F32Type.get()
+    c0_f32 = arith.constant(f32, 0.0)
+
+    def _ld(r: ir.Value) -> ir.Value:
+        return _ptx_ld_global_cs_f32(r, idx_v) if cop_cs else memref_d.load(r, [idx_v])
+
+    def _st(v: ir.Value, r: ir.Value) -> None:
+        if cop_cs:
+            _ptx_st_global_cs_f32(v, r, idx_v)
+        else:
+            memref_d.store(v, r, [idx_v])
+
+    pv_pre = _ld(op_r) if need_p_ret else None
+    mv_old = _ld(om_r)
+    vv_old = _ld(ov_r)
+
+    def _emit_update() -> None:
+        pv = pv_pre if pv_pre is not None else _ld(op_r)
+        m_new = math_d.fma(omb1_c, gv, arith.mulf(b1_c, mv_old))
+        v_new = math_d.fma(omb2_c, arith.mulf(gv, gv), arith.mulf(b2_c, vv_old))
+        inv_den = _ptx_rcp_approx(arith.addf(math_d.sqrt(v_new), eps_c))
+        p_new = math_d.fma(arith.negf(arith.mulf(lr_val, m_new)), inv_den, pv)
+        _st(p_new, op_r)
+        _st(m_new, om_r)
+        _st(v_new, ov_r)
+
+    if skip_zero_state:
+        nz = arith.ori(
+            arith.ori(
+                arith.cmpf(arith.CmpFPredicate.UNE, gv, c0_f32),
+                arith.cmpf(arith.CmpFPredicate.UNE, mv_old, c0_f32),
+            ),
+            arith.cmpf(arith.CmpFPredicate.UNE, vv_old, c0_f32),
+        )
+        if_nz = scf.IfOp(nz)
+        with ir.InsertionPoint(if_nz.then_block):
+            _emit_update()
+            scf.yield_([])
+    else:
+        _emit_update()
+    return pv_pre
 
 
 def selective_adam_pallas(
@@ -62,13 +103,14 @@ def selective_adam_pallas(
     b2: float,
     eps: float,
 ) -> tuple[Array, Array, Array]:
-    """Run in-place aliased Mosaic GPU selective Adam update on a float32 tensor."""
+    """Run in-place aliased 256-thread Mosaic GPU selective Adam update on a float32 tensor."""
     n_rows = int(param.shape[0])
     n_elems = int(param.size)
     if n_elems == 0:
         return param, exp_avg, exp_avg_sq
     row_dim = n_elems // max(n_rows, 1)
     has_valid = valid is not None
+    use_cs = row_dim >= 16
     valid_arg = (
         jnp.zeros((1,), dtype=jnp.int8) if not has_valid else valid.astype(jnp.int8).reshape(-1)
     )
@@ -78,39 +120,82 @@ def selective_adam_pallas(
     om_b1_py = float(1.0 - b1)
     om_b2_py = float(1.0 - b2)
     eps_py = float(eps)
-    block = 128
+    block = 256
 
     def kernel(p_ref, g_ref, m_ref, v_ref, val_ref, lr_ref, op_ref, om_ref, ov_ref):
-        pid = mgpu_program_id(0)
-        offs = pid * jnp.int32(block) + mgpu_arange(block, dtype=jnp.int32)
-        in_b = offs < jnp.int32(n_elems)
-        if has_valid:
-            row = offs if row_dim == 1 else (offs // jnp.int32(row_dim))
-            act = in_b & (mgpu_load(val_ref, row, mask=in_b, other=0, upcast_i8_to_i32=True) != 0)
-            any_act = mgpu_any_cta(act)
-        else:
-            act = in_b
-            any_act = jnp.bool_(True)
+        del p_ref, m_ref, v_ref
 
-        def _do_update(_):
-            # Read & write aliased tensors solely via op_ref/om_ref/ov_ref to avoid noalias hazards.
-            p = mgpu_load(op_ref, offs, mask=act, other=0.0)
-            m = mgpu_load(om_ref, offs, mask=act, other=0.0)
-            v = mgpu_load(ov_ref, offs, mask=act, other=0.0)
-            g = mgpu_load(g_ref, offs, mask=act, other=0.0)
-            lr_s = lr_ref[0]
-            m_new = jnp.float32(b1_py) * m + jnp.float32(om_b1_py) * g
-            v_new = jnp.float32(b2_py) * v + jnp.float32(om_b2_py) * g * g
-            p_new = p - lr_s * m_new / (jnp.sqrt(v_new) + jnp.float32(eps_py))
-            mgpu_store(op_ref, offs, p_new, mask=act)
-            mgpu_store(om_ref, offs, m_new, mask=act)
-            mgpu_store(ov_ref, offs, v_new, mask=act)
-            return None
+        @plgpu.inline_mgpu(
+            arg_types=(
+                plgpu.RefType(write=False),
+                plgpu.RefType(write=False),
+                plgpu.RefType(write=False),
+                plgpu.RefType(),
+                plgpu.RefType(),
+                plgpu.RefType(),
+            ),
+            return_type=(),
+        )
+        def _run(ctx, gr, valr, lrr, opr, omr, ovr):
+            del ctx
+            idx_ty = ir.IndexType.get()
+            i1 = ir.IntegerType.get_signless(1)
+            i32 = ir.IntegerType.get_signless(32)
+            f32 = ir.F32Type.get()
+            tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
+            off = arith.addi(arith.muli(bid_i32, arith.constant(i32, block)), tid_i32)
+            in_b = arith.cmpi(arith.CmpIPredicate.slt, off, arith.constant(i32, n_elems))
+            if has_valid:
+                if_in = scf.IfOp(in_b, [i1], has_else=True)
+                with ir.InsertionPoint(if_in.then_block):
+                    row = off if row_dim == 1 else arith.divui(off, arith.constant(i32, row_dim))
+                    vv = memref_d.load(valr, [arith.index_cast(idx_ty, row)])
+                    scf.yield_(
+                        [
+                            arith.cmpi(
+                                arith.CmpIPredicate.ne,
+                                arith.extsi(i32, vv),
+                                arith.constant(i32, 0),
+                            )
+                        ]
+                    )
+                with ir.InsertionPoint(if_in.else_block):
+                    scf.yield_([arith.constant(i1, 0)])
+                act = if_in.results[0]
+            else:
+                act = in_b
 
-        if has_valid:
-            lax.cond(any_act, _do_update, lambda _: None, None)
-        else:
-            _do_update(None)
+            if_wa = scf.IfOp(_ptx_vote_any(act))
+            with ir.InsertionPoint(if_wa.then_block):
+                if_a = scf.IfOp(act)
+                with ir.InsertionPoint(if_a.then_block):
+                    off_idx = arith.index_cast(idx_ty, off)
+                    gv = (
+                        _ptx_ld_global_cs_f32(gr, off_idx)
+                        if use_cs
+                        else memref_d.load(gr, [off_idx])
+                    )
+                    lr_s = memref_d.load(lrr, [arith.constant(idx_ty, 0)])
+                    _mlir_adam_elem(
+                        opr,
+                        omr,
+                        ovr,
+                        off_idx,
+                        gv,
+                        lr_s,
+                        arith.constant(f32, b1_py),
+                        arith.constant(f32, om_b1_py),
+                        arith.constant(f32, b2_py),
+                        arith.constant(f32, om_b2_py),
+                        arith.constant(f32, eps_py),
+                        cop_cs=use_cs,
+                        skip_zero_state=True,
+                    )
+                    scf.yield_([])
+                scf.yield_([])
+
+        _run(g_ref, val_ref, lr_ref, op_ref, om_ref, ov_ref)
 
     op, om, ov = mgpu_call(
         kernel,
@@ -121,6 +206,8 @@ def selective_adam_pallas(
         ),
         grid=(pl.cdiv(n_elems, block),),
         input_output_aliases={0: 0, 2: 1, 3: 2},
+        num_threads=2,
+        compiler_params=_NO_REDUCE,
     )(
         param.astype(jnp.float32).reshape(-1),
         param_grad.astype(jnp.float32).reshape(-1),
@@ -147,7 +234,7 @@ def selective_adam_fused6_pallas(
     tuple[Array, Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array, Array],
 ]:
-    """Fused 6-tensor Mosaic GPU SelectiveAdam with flat coalesced CTAs & in-place aliasing."""
+    """Fused 6-tensor 256-thread Mosaic GPU SelectiveAdam with warp skip, cs streaming & aliasing."""
     n_rows = int(params[0].shape[0])
     if n_rows == 0:
         return params, exp_avgs, exp_avg_sqs
@@ -160,7 +247,7 @@ def selective_adam_fused6_pallas(
     shapes = tuple(p.shape for p in params)
     elems_act = tuple(int(params[i].size) for i in active_ids)
     cols_act = tuple(elems_act[s] // n_rows for s in range(k_act))
-    block = 128
+    block = 256
     blks_act = tuple(pl.cdiv(e, block) for e in elems_act)
     blk_starts: list[int] = [0]
     for b_cnt in blks_act:
@@ -187,58 +274,114 @@ def selective_adam_fused6_pallas(
         oms = refs[out_base + k_act : out_base + 2 * k_act]
         ovs = refs[out_base + 2 * k_act : out_base + 3 * k_act]
 
-        pid = mgpu_program_id(0)
+        arg_types = (
+            *(plgpu.RefType(write=False),) * k_act,
+            plgpu.RefType(write=False),
+            plgpu.RefType(write=False),
+            *(plgpu.RefType(),) * (3 * k_act),
+        )
 
-        def _update_slot(slot: int):
-            local_pid = pid - jnp.int32(blk_starts[slot])
-            e_dim = elems_act[slot]
-            c_dim = cols_act[slot]
-            orig_i = active_ids[slot]
-            offs = local_pid * jnp.int32(block) + mgpu_arange(block, dtype=jnp.int32)
-            in_b = offs < jnp.int32(e_dim)
-            if has_valid:
-                row = offs if c_dim == 1 else (offs // jnp.int32(c_dim))
-                act = in_b & (
-                    mgpu_load(val_ref, row, mask=in_b, other=0, upcast_i8_to_i32=True) != 0
+        @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+        def _run_fused6(ctx, *ir_args):
+            del ctx
+            g_irs = ir_args[:k_act]
+            val_ir = ir_args[k_act]
+            lrs_ir = ir_args[k_act + 1]
+            o_base = k_act + 2
+            op_irs = ir_args[o_base : o_base + k_act]
+            om_irs = ir_args[o_base + k_act : o_base + 2 * k_act]
+            ov_irs = ir_args[o_base + 2 * k_act : o_base + 3 * k_act]
+
+            idx_ty = ir.IndexType.get()
+            i1 = ir.IntegerType.get_signless(1)
+            i32 = ir.IntegerType.get_signless(32)
+            f32 = ir.F32Type.get()
+            tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
+            c0_i32 = arith.constant(i32, 0)
+            c0_i1 = arith.constant(i1, 0)
+            b1_c = arith.constant(f32, b1_py)
+            omb1_c = arith.constant(f32, om_b1_py)
+            b2_c = arith.constant(f32, b2_py)
+            omb2_c = arith.constant(f32, om_b2_py)
+            eps_c = arith.constant(f32, eps_py)
+
+            def _emit_slot(slot: int) -> None:
+                e_dim = elems_act[slot]
+                c_dim = cols_act[slot]
+                orig_i = active_ids[slot]
+                use_cs = c_dim >= 16
+                local_pid = (
+                    bid_i32
+                    if blk_starts[slot] == 0
+                    else arith.subi(bid_i32, arith.constant(i32, blk_starts[slot]))
                 )
-                any_act = mgpu_any_cta(act)
-            else:
-                act = in_b
-                any_act = jnp.bool_(True)
+                off = arith.addi(arith.muli(local_pid, arith.constant(i32, block)), tid_i32)
+                in_b = arith.cmpi(arith.CmpIPredicate.slt, off, arith.constant(i32, e_dim))
+                if has_valid:
+                    if_in = scf.IfOp(in_b, [i1], has_else=True)
+                    with ir.InsertionPoint(if_in.then_block):
+                        row = off if c_dim == 1 else arith.divui(off, arith.constant(i32, c_dim))
+                        vv = memref_d.load(val_ir, [arith.index_cast(idx_ty, row)])
+                        scf.yield_(
+                            [arith.cmpi(arith.CmpIPredicate.ne, arith.extsi(i32, vv), c0_i32)]
+                        )
+                    with ir.InsertionPoint(if_in.else_block):
+                        scf.yield_([c0_i1])
+                    act = if_in.results[0]
+                else:
+                    act = in_b
 
-            def _do_update(_):
-                # Read & write aliased tensors solely via ops/oms/ovs to avoid noalias hazards.
-                pv = mgpu_load(ops[slot], offs, mask=act, other=0.0)
-                mv = mgpu_load(oms[slot], offs, mask=act, other=0.0)
-                vv = mgpu_load(ovs[slot], offs, mask=act, other=0.0)
-                gv = mgpu_load(gs[slot], offs, mask=act, other=0.0)
-                lr_i = lrs_ref[orig_i]
-                m_new = jnp.float32(b1_py) * mv + jnp.float32(om_b1_py) * gv
-                v_new = jnp.float32(b2_py) * vv + jnp.float32(om_b2_py) * gv * gv
-                p_new = pv - lr_i * m_new / (jnp.sqrt(v_new) + jnp.float32(eps_py))
-                mgpu_store(ops[slot], offs, p_new, mask=act)
-                mgpu_store(oms[slot], offs, m_new, mask=act)
-                mgpu_store(ovs[slot], offs, v_new, mask=act)
-                return None
+                if_wa = scf.IfOp(_ptx_vote_any(act))
+                with ir.InsertionPoint(if_wa.then_block):
+                    if_a = scf.IfOp(act)
+                    with ir.InsertionPoint(if_a.then_block):
+                        off_idx = arith.index_cast(idx_ty, off)
+                        gv = (
+                            _ptx_ld_global_cs_f32(g_irs[slot], off_idx)
+                            if use_cs
+                            else memref_d.load(g_irs[slot], [off_idx])
+                        )
+                        lr_i = memref_d.load(lrs_ir, [arith.constant(idx_ty, orig_i)])
+                        _mlir_adam_elem(
+                            op_irs[slot],
+                            om_irs[slot],
+                            ov_irs[slot],
+                            off_idx,
+                            gv,
+                            lr_i,
+                            b1_c,
+                            omb1_c,
+                            b2_c,
+                            omb2_c,
+                            eps_c,
+                            cop_cs=use_cs,
+                            skip_zero_state=True,
+                        )
+                        scf.yield_([])
+                    scf.yield_([])
 
-            if has_valid:
-                lax.cond(any_act, _do_update, lambda _: None, None)
-            else:
-                _do_update(None)
-            return None
+            def _emit_dispatch(lo: int, hi: int) -> None:
+                if lo + 1 == hi:
+                    _emit_slot(lo)
+                    return
+                mid = (lo + hi) // 2
+                if_lt = scf.IfOp(
+                    arith.cmpi(
+                        arith.CmpIPredicate.slt, bid_i32, arith.constant(i32, blk_starts[mid])
+                    ),
+                    has_else=True,
+                )
+                with ir.InsertionPoint(if_lt.then_block):
+                    _emit_dispatch(lo, mid)
+                    scf.yield_([])
+                with ir.InsertionPoint(if_lt.else_block):
+                    _emit_dispatch(mid, hi)
+                    scf.yield_([])
 
-        def _dispatch(lo: int, hi: int):
-            if lo + 1 == hi:
-                return _update_slot(lo)
-            mid = (lo + hi) // 2
-            return lax.cond(
-                pid < jnp.int32(blk_starts[mid]),
-                lambda _: _dispatch(lo, mid),
-                lambda _: _dispatch(mid, hi),
-                None,
-            )
+            _emit_dispatch(0, k_act)
 
-        _dispatch(0, k_act)
+        _run_fused6(*gs, val_ref, lrs_ref, *ops, *oms, *ovs)
 
     out_specs = tuple(
         jax.ShapeDtypeStruct((elems_act[s],), jnp.float32) for _ in range(3) for s in range(k_act)
@@ -254,6 +397,8 @@ def selective_adam_fused6_pallas(
         out_shape=out_specs,
         grid=(total_blks,),
         input_output_aliases=aliases,
+        num_threads=2,
+        compiler_params=_NO_REDUCE,
     )(
         *(params[i].astype(jnp.float32).reshape(-1) for i in active_ids),
         *(grads[i].astype(jnp.float32).reshape(-1) for i in active_ids),
@@ -277,7 +422,7 @@ def selective_adam_fused6_pallas(
 
 
 def prep_scales_opacities_pallas(scales_raw: Array, opacities_raw: Array) -> tuple[Array, Array]:
-    """Compute ``(exp(scales_raw), sigmoid(opacities_raw))`` in a single Mosaic GPU kernel."""
+    """Compute ``(exp(scales_raw), sigmoid(opacities_raw))`` via coalesced 256-thread Mosaic GPU."""
     n_rows = int(opacities_raw.size)
     if n_rows == 0:
         return jnp.exp(scales_raw), jax.nn.sigmoid(opacities_raw)
@@ -288,161 +433,63 @@ def prep_scales_opacities_pallas(scales_raw: Array, opacities_raw: Array) -> tup
     op_flat = (
         opacities_raw if opacities_raw.dtype == jnp.float32 else opacities_raw.astype(jnp.float32)
     ).reshape(-1)
-    block = 128
+    n_sc = n_rows * 3
+    block = 256
 
     def kernel(sc_ref, op_ref, osc_ref, oop_ref):
-        pid = mgpu_program_id(0)
-        rows = pid * jnp.int32(block) + mgpu_arange(block, dtype=jnp.int32)
-        in_r = rows < jnp.int32(n_rows)
-        op = mgpu_load(op_ref, rows, mask=in_r, other=0.0)
-        op_pos = op >= jnp.float32(0.0)
-        e_m = jnp.exp(jnp.where(op_pos, -op, op))
-        sig = jnp.where(
-            op_pos, jnp.float32(1.0) / (jnp.float32(1.0) + e_m), e_m / (jnp.float32(1.0) + e_m)
+        @plgpu.inline_mgpu(
+            arg_types=(
+                plgpu.RefType(write=False),
+                plgpu.RefType(write=False),
+                plgpu.RefType(read=False),
+                plgpu.RefType(read=False),
+            ),
+            return_type=(),
         )
-        mgpu_store(oop_ref, rows, sig, mask=in_r)
-        for c in range(3):
-            sc_c = mgpu_load(sc_ref, rows * jnp.int32(3) + jnp.int32(c), mask=in_r, other=0.0)
-            mgpu_store(osc_ref, rows * jnp.int32(3) + jnp.int32(c), jnp.exp(sc_c), mask=in_r)
+        def _run_prep(ctx, scr, opr, oscr, oopr):
+            del ctx
+            idx_ty = ir.IndexType.get()
+            i32 = ir.IntegerType.get_signless(32)
+            f32 = ir.F32Type.get()
+            tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
+            g_i32 = arith.addi(arith.muli(bid_i32, arith.constant(i32, block)), tid_i32)
+
+            if_sc = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, g_i32, arith.constant(i32, n_sc)))
+            with ir.InsertionPoint(if_sc.then_block):
+                g_idx = arith.index_cast(idx_ty, g_i32)
+                memref_d.store(math_d.exp(memref_d.load(scr, [g_idx])), oscr, [g_idx])
+                scf.yield_([])
+
+            if_op = scf.IfOp(
+                arith.cmpi(arith.CmpIPredicate.slt, g_i32, arith.constant(i32, n_rows))
+            )
+            with ir.InsertionPoint(if_op.then_block):
+                g_idx = arith.index_cast(idx_ty, g_i32)
+                op = memref_d.load(opr, [g_idx])
+                c0_f = arith.constant(f32, 0.0)
+                c1_f = arith.constant(f32, 1.0)
+                e_m = math_d.exp(arith.negf(_ptx_abs(op)))
+                inv_d = _ptx_rcp_approx(arith.addf(c1_f, e_m))
+                sig = arith.select(
+                    arith.cmpf(arith.CmpFPredicate.OGE, op, c0_f), inv_d, arith.mulf(e_m, inv_d)
+                )
+                memref_d.store(sig, oopr, [g_idx])
+                scf.yield_([])
+
+        _run_prep(sc_ref, op_ref, osc_ref, oop_ref)
 
     osc, oop = mgpu_call(
         kernel,
         out_shape=(
-            jax.ShapeDtypeStruct((n_rows * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((n_sc,), jnp.float32),
             jax.ShapeDtypeStruct((n_rows,), jnp.float32),
         ),
-        grid=(pl.cdiv(n_rows, block),),
+        grid=(pl.cdiv(n_sc, block),),
+        num_threads=2,
+        compiler_params=_NO_REDUCE,
     )(sc_flat, op_flat)
     return osc.reshape(scales_raw.shape), oop.reshape(opacities_raw.shape)
-
-
-def _mlir_sh_bases(dx: ir.Value, dy: ir.Value, dz: ir.Value, degree: int) -> list[ir.Value]:
-    """Compute real SH bases ``bv[0..(degree+1)^2-1]`` in MLIR from an unnormalized direction."""
-    f32 = ir.F32Type.get()
-    c0 = arith.constant(f32, 0.0)
-    c2 = arith.constant(f32, 2.0)
-    n2 = arith.addf(
-        arith.addf(arith.mulf(dx, dx), arith.mulf(dy, dy)),
-        arith.mulf(dz, dz),
-    )
-    if_n = scf.IfOp(
-        arith.cmpf(arith.CmpFPredicate.OGT, n2, arith.constant(f32, 1e-24)),
-        [f32],
-        has_else=True,
-    )
-    with ir.InsertionPoint(if_n.then_block):
-        scf.yield_([math_d.rsqrt(n2)])
-    with ir.InsertionPoint(if_n.else_block):
-        scf.yield_([c0])
-    inv_n = if_n.results[0]
-    x = arith.mulf(dx, inv_n)
-    y = arith.mulf(dy, inv_n)
-    z = arith.mulf(dz, inv_n)
-
-    bv: list[ir.Value] = [c0] * ((degree + 1) ** 2)
-    bv[0] = arith.constant(f32, float(SH_C0))
-    if degree >= 1:
-        k_c1 = arith.constant(f32, float(_C1))
-        k_mc1 = arith.constant(f32, float(-_C1))
-        bv[1] = arith.mulf(k_mc1, y)
-        bv[2] = arith.mulf(k_c1, z)
-        bv[3] = arith.mulf(k_mc1, x)
-    if degree >= 2:
-        xx = arith.mulf(x, x)
-        yy = arith.mulf(y, y)
-        zz = arith.mulf(z, z)
-        xy = arith.mulf(x, y)
-        yz = arith.mulf(y, z)
-        xz = arith.mulf(x, z)
-        p1 = arith.subf(xx, yy)
-        s1 = arith.mulf(c2, xy)
-        k_c20 = arith.constant(f32, float(_C2_0))
-        k_mc20 = arith.constant(f32, float(-_C2_0))
-        z_c2 = arith.subf(
-            arith.mulf(arith.constant(f32, float(_C2_2)), zz),
-            arith.constant(f32, float(_C2_2B)),
-        )
-        bv[4] = arith.mulf(k_c20, xy)
-        bv[5] = arith.mulf(k_mc20, yz)
-        bv[6] = z_c2
-        bv[7] = arith.mulf(k_mc20, xz)
-        bv[8] = arith.mulf(arith.constant(f32, float(_C2_4)), p1)
-        if degree >= 3:
-            p2 = arith.subf(arith.mulf(x, p1), arith.mulf(y, s1))
-            s2 = arith.addf(arith.mulf(x, s1), arith.mulf(y, p1))
-            k_c30 = arith.constant(f32, float(_C3_0))
-            k_c31 = arith.constant(f32, float(_C3_1))
-            q32 = arith.addf(
-                arith.mulf(arith.constant(f32, float(_C3_2A)), zz),
-                arith.constant(f32, float(_C3_2B)),
-            )
-            q33 = arith.subf(
-                arith.mulf(arith.constant(f32, float(_C3_3A)), zz),
-                arith.constant(f32, float(_C3_3B)),
-            )
-            bv[9] = arith.mulf(k_c30, s2)
-            bv[10] = arith.mulf(k_c31, arith.mulf(z, s1))
-            bv[11] = arith.mulf(q32, y)
-            bv[12] = arith.mulf(z, q33)
-            bv[13] = arith.mulf(q32, x)
-            bv[14] = arith.mulf(k_c31, arith.mulf(z, p1))
-            bv[15] = arith.mulf(k_c30, p2)
-            if degree >= 4:
-                p3 = arith.subf(arith.mulf(x, p2), arith.mulf(y, s2))
-                s3 = arith.addf(arith.mulf(x, s2), arith.mulf(y, p2))
-                k_c40 = arith.constant(f32, float(_C4_0))
-                k_c41 = arith.constant(f32, float(_C4_1))
-                q42 = arith.subf(
-                    arith.mulf(arith.constant(f32, float(_C4_2A)), zz),
-                    arith.constant(f32, float(_C4_2B)),
-                )
-                q43 = arith.mulf(
-                    z,
-                    arith.addf(
-                        arith.mulf(arith.constant(f32, float(_C4_3A)), zz),
-                        arith.constant(f32, float(_C4_3B)),
-                    ),
-                )
-                bv[16] = arith.mulf(k_c40, s3)
-                bv[17] = arith.mulf(k_c41, arith.mulf(z, s2))
-                bv[18] = arith.mulf(q42, s1)
-                bv[19] = arith.mulf(q43, y)
-                bv[20] = arith.subf(
-                    arith.mulf(arith.constant(f32, float(_C4_4A)), arith.mulf(zz, q33)),
-                    arith.mulf(arith.constant(f32, float(_C4_4B)), z_c2),
-                )
-                bv[21] = arith.mulf(q43, x)
-                bv[22] = arith.mulf(q42, p1)
-                bv[23] = arith.mulf(k_c41, arith.mulf(z, p2))
-                bv[24] = arith.mulf(k_c40, p3)
-    return bv
-
-
-def _mlir_adam_elem(
-    op_r: ir.Value,
-    om_r: ir.Value,
-    ov_r: ir.Value,
-    idx_v: ir.Value,
-    gv: ir.Value,
-    lr_val: ir.Value,
-    b1_c: ir.Value,
-    omb1_c: ir.Value,
-    b2_c: ir.Value,
-    omb2_c: ir.Value,
-    eps_c: ir.Value,
-) -> ir.Value:
-    pv = memref_d.load(op_r, [idx_v])
-    mv_old = memref_d.load(om_r, [idx_v])
-    vv_old = memref_d.load(ov_r, [idx_v])
-    m_new = arith.addf(arith.mulf(b1_c, mv_old), arith.mulf(omb1_c, gv))
-    v_new = arith.addf(arith.mulf(b2_c, vv_old), arith.mulf(omb2_c, arith.mulf(gv, gv)))
-    p_new = arith.subf(
-        pv, arith.divf(arith.mulf(lr_val, m_new), arith.addf(math_d.sqrt(v_new), eps_c))
-    )
-    memref_d.store(p_new, op_r, [idx_v])
-    memref_d.store(m_new, om_r, [idx_v])
-    memref_d.store(v_new, ov_r, [idx_v])
-    return pv
 
 
 def selective_adam_trainer_tail_pallas(
@@ -482,7 +529,7 @@ def selective_adam_trainer_tail_pallas(
     Array,
     Array,
 ]:
-    """Single-launch Mosaic GPU trainer tail: 32-row coalesced vis + stats + SH-N bwd + Adam."""
+    """Single-launch 256-thread Mosaic GPU trainer tail: 2 parallel passes + compact s_bv SH-N."""
     n_rows = int(params[0].shape[0])
     if n_rows == 0:
         return params, exp_avgs, exp_avg_sqs, grad2d, count, radii_stat
@@ -493,6 +540,7 @@ def selective_adam_trainer_tail_pallas(
     num_shn_bands = d_shN // 3
     active_bands = min((sh_degree + 1) ** 2 - 1, num_shn_bands)
     active_elems = active_bands * 3
+    bv_stride = active_bands | 1
     need_shn_recon = bool(fuse_shN and has_shN and active_bands > 0)
     has_means_extra = g_means_extra is not None
     rows_per_cta = 32
@@ -504,8 +552,6 @@ def selective_adam_trainer_tail_pallas(
     eps_py = float(eps)
 
     def kernel(*refs):
-        # Inputs: 0..23=(p,g,m,v)*6, 24=sa, 25=oa, 26=rad, 27=ocp, 28=raw2d,
-        #         29=g2d, 30=cnt, 31=rstat, 32=n_act, 33=lrs, 34=gm_extra
         gs = [refs[4 * k + 1] for k in range(6)]
         sa_ref, oa_ref, rad_ref, ocp_ref, raw2d_ref = (
             refs[24],
@@ -534,13 +580,12 @@ def selective_adam_trainer_tail_pallas(
         else:
             og2d_ref = ocnt_ref = orstat_ref = None
         s_vis_ref = refs[cur]
-        cur += 1
+        s_any_ref = refs[cur + 1]
+        cur += 2
         if need_shn_recon:
-            s_has_vo_ref, s_means_ref, s_vo_ref, s_gshn_ref = refs[cur : cur + 4]
+            s_has_vo_ref, s_means_ref, s_vo_ref, s_bv_ref = refs[cur : cur + 4]
         else:
-            s_has_vo_ref = s_means_ref = s_vo_ref = s_gshn_ref = None
-
-        pid = mgpu_program_id(0)
+            s_has_vo_ref = s_means_ref = s_vo_ref = s_bv_ref = None
 
         active_refs: list[Any] = []
         active_ref_types: list[Any] = []
@@ -559,6 +604,7 @@ def selective_adam_trainer_tail_pallas(
         _add_ref("rad", rad_ref, writable=False)
         _add_ref("lrs", lrs_ref, writable=False)
         _add_ref("s_vis", s_vis_ref, writable=True)
+        _add_ref("s_any", s_any_ref, writable=True)
         if apply_exp_sigmoid:
             _add_ref("sa", sa_ref, writable=False)
             _add_ref("oa", oa_ref, writable=False)
@@ -583,16 +629,11 @@ def selective_adam_trainer_tail_pallas(
                 _add_ref("s_has_vo", s_has_vo_ref, writable=True)
                 _add_ref("s_means", s_means_ref, writable=True)
                 _add_ref("s_vo", s_vo_ref, writable=True)
-                _add_ref("s_gshn", s_gshn_ref, writable=True)
+                _add_ref("s_bv", s_bv_ref, writable=True)
 
-        @plgpu.inline_mgpu(
-            arg_types=(*active_ref_types, plgpu.Layout.WG_SPLAT),
-            return_type=(),
-        )
-        def _tail_mgpu(ctx, *ir_args):
+        @plgpu.inline_mgpu(arg_types=tuple(active_ref_types), return_type=())
+        def _tail_mgpu(ctx, *refs_ir):
             del ctx
-            refs_ir = ir_args[:-1]
-            pid_i32 = _extract_splat(ir_args[-1])
 
             def ir_r(name: str) -> ir.Value:
                 return refs_ir[ridx[name]]
@@ -604,11 +645,15 @@ def selective_adam_trainer_tail_pallas(
 
             tid = gpu_d.thread_id(gpu_d.Dimension.x)
             tid_i32 = arith.index_cast(i32, tid)
+            pid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
             c0_i1 = arith.constant(i1, 0)
             c0_i32 = arith.constant(i32, 0)
             c3_i32 = arith.constant(i32, 3)
             c32_i32 = arith.constant(i32, 32)
             c96_i32 = arith.constant(i32, 96)
+            c128_i32 = arith.constant(i32, 128)
+            c192_i32 = arith.constant(i32, 192)
+            c224_i32 = arith.constant(i32, 224)
             c0_idx = arith.constant(idx_ty, 0)
             c1_idx = arith.constant(idx_ty, 1)
             c2_idx = arith.constant(idx_ty, 2)
@@ -617,6 +662,7 @@ def selective_adam_trainer_tail_pallas(
             c5_idx = arith.constant(idx_ty, 5)
             c0_f32 = arith.constant(f32, 0.0)
             c1_f32 = arith.constant(f32, 1.0)
+            c_eps_n = arith.constant(f32, 1e-24)
 
             b1_c = arith.constant(f32, b1_py)
             omb1_c = arith.constant(f32, om_b1_py)
@@ -633,9 +679,7 @@ def selective_adam_trainer_tail_pallas(
             c_n_rows_i32 = arith.constant(i32, n_rows)
 
             # 1. Visibility + DefaultStrategy stats (warp 0 handles all 32 rows coalesced)
-            if_t32 = scf.IfOp(
-                arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32), [i1], has_else=True
-            )
+            if_t32 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32))
             with ir.InsertionPoint(if_t32.then_block):
                 g_i32 = arith.addi(g_base_i32, tid_i32)
                 in_act = arith.cmpi(arith.CmpIPredicate.slt, g_i32, c_n_rows_i32)
@@ -660,7 +704,7 @@ def selective_adam_trainer_tail_pallas(
                             cnt_r = ir_r("ocnt")
                             gx = arith.mulf(memref_d.load(r2_r, [g2_idx]), k_sx)
                             gy = arith.mulf(memref_d.load(r2_r, [arith.addi(g2_idx, c1_idx)]), k_sy)
-                            gnorm = math_d.sqrt(arith.addf(arith.mulf(gx, gx), arith.mulf(gy, gy)))
+                            gnorm = math_d.sqrt(math_d.fma(gy, gy, arith.mulf(gx, gx)))
                             memref_d.store(
                                 arith.addf(memref_d.load(g2d_r, [g_idx]), gnorm),
                                 g2d_r,
@@ -687,18 +731,13 @@ def selective_adam_trainer_tail_pallas(
                     scf.yield_([c0_i1])
                 v_out = if_in.results[0]
                 memref_d.store(arith.extui(i32, v_out), ir_r("s_vis"), [tid])
-                scf.yield_([v_out])
-            with ir.InsertionPoint(if_t32.else_block):
-                scf.yield_([c0_i1])
-
-            any_vis = mgpu.utils.inline_ptx(
-                f"bar.red.or.pred $0, $1, {mgpu.utils.WARPGROUP_SIZE}, $2;",
-                mgpu.utils.warpgroup_barrier_idx(sync=False),
-                if_t32.results[0],
-                result_types=i1,
-                has_side_effects=True,
-                convergent=True,
-            )
+                any_w = _ptx_vote_any(v_out)
+                if_l0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
+                with ir.InsertionPoint(if_l0.then_block):
+                    memref_d.store(arith.extui(i32, any_w), ir_r("s_any"), [c0_idx])
+                    scf.yield_([])
+                scf.yield_([])
+            gpu_d.barrier()
 
             s_vis_r = ir_r("s_vis")
             lrs_r = ir_r("lrs")
@@ -710,23 +749,20 @@ def selective_adam_trainer_tail_pallas(
                     c0_i32,
                 )
 
-            # 2. All-CTA coalesced linear passes
+            # 2. All-CTA 256-thread parallel passes (2 passes instead of 4 serial passes!)
+            any_vis = arith.cmpi(
+                arith.CmpIPredicate.ne, memref_d.load(ir_r("s_any"), [c0_idx]), c0_i32
+            )
             if_any = scf.IfOp(any_vis)
             with ir.InsertionPoint(if_any.then_block):
-                lr0 = memref_d.load(lrs_r, [c0_idx])
-                lr1 = memref_d.load(lrs_r, [c1_idx])
-                lr2 = memref_d.load(lrs_r, [c2_idx])
-                lr3 = memref_d.load(lrs_r, [c3_idx])
-                lr4 = memref_d.load(lrs_r, [c4_idx])
-
                 base_3 = arith.muli(g_base_idx, c3_idx)
                 base_4 = arith.muli(g_base_idx, c4_idx)
 
-                # Pass A: means (tid 0..95) + opacities (tid 96..127)
-                if_pa = scf.IfOp(
+                # Parallel Pass 1: means (0..95) + scales (96..191) + opacities (192..223)
+                if_p1_m = scf.IfOp(
                     arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c96_i32), has_else=True
                 )
-                with ir.InsertionPoint(if_pa.then_block):
+                with ir.InsertionPoint(if_p1_m.then_block):
                     r_m = arith.divui(tid_i32, c3_i32)
                     if_vm = scf.IfOp(_row_visible(r_m))
                     with ir.InsertionPoint(if_vm.then_block):
@@ -740,122 +776,146 @@ def selective_adam_trainer_tail_pallas(
                             ir_r("ov0"),
                             idx_m,
                             gv_m,
-                            lr0,
+                            memref_d.load(lrs_r, [c0_idx]),
                             b1_c,
                             omb1_c,
                             b2_c,
                             omb2_c,
                             eps_c,
+                            skip_zero_state=True,
+                            need_p_ret=need_shn_recon,
                         )
                         if need_shn_recon:
+                            assert pv_m is not None
                             memref_d.store(pv_m, ir_r("s_means"), [tid])
                         scf.yield_([])
                     scf.yield_([])
-                with ir.InsertionPoint(if_pa.else_block):
-                    r_o = arith.subi(tid_i32, c96_i32)
-                    if_vo = scf.IfOp(_row_visible(r_o))
-                    with ir.InsertionPoint(if_vo.then_block):
-                        idx_o = arith.addi(g_base_idx, arith.index_cast(idx_ty, r_o))
-                        gv_o = memref_d.load(ir_r("g3"), [idx_o])
-                        if apply_exp_sigmoid:
-                            oa_v = memref_d.load(ir_r("oa"), [idx_o])
-                            gv_o = arith.mulf(gv_o, arith.mulf(oa_v, arith.subf(c1_f32, oa_v)))
-                        _mlir_adam_elem(
-                            ir_r("op3"),
-                            ir_r("om3"),
-                            ir_r("ov3"),
-                            idx_o,
-                            gv_o,
-                            lr3,
-                            b1_c,
-                            omb1_c,
-                            b2_c,
-                            omb2_c,
-                            eps_c,
-                        )
-                        scf.yield_([])
-                    scf.yield_([])
-
-                # Pass B: scales (tid 0..95)
-                if_pb = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c96_i32))
-                with ir.InsertionPoint(if_pb.then_block):
-                    r_s = arith.divui(tid_i32, c3_i32)
-                    if_vs_p = scf.IfOp(_row_visible(r_s))
-                    with ir.InsertionPoint(if_vs_p.then_block):
-                        idx_s = arith.addi(base_3, tid)
-                        gv_s = memref_d.load(ir_r("g1"), [idx_s])
-                        if apply_exp_sigmoid:
-                            gv_s = arith.mulf(gv_s, memref_d.load(ir_r("sa"), [idx_s]))
-                        _mlir_adam_elem(
-                            ir_r("op1"),
-                            ir_r("om1"),
-                            ir_r("ov1"),
-                            idx_s,
-                            gv_s,
-                            lr1,
-                            b1_c,
-                            omb1_c,
-                            b2_c,
-                            omb2_c,
-                            eps_c,
-                        )
-                        scf.yield_([])
-                    scf.yield_([])
-
-                # Pass C: quats (all 128 threads)
-                r_q = arith.shrui(tid_i32, arith.constant(i32, 2))
-                if_vq = scf.IfOp(_row_visible(r_q))
-                with ir.InsertionPoint(if_vq.then_block):
-                    idx_q = arith.addi(base_4, tid)
-                    _mlir_adam_elem(
-                        ir_r("op2"),
-                        ir_r("om2"),
-                        ir_r("ov2"),
-                        idx_q,
-                        memref_d.load(ir_r("g2"), [idx_q]),
-                        lr2,
-                        b1_c,
-                        omb1_c,
-                        b2_c,
-                        omb2_c,
-                        eps_c,
+                with ir.InsertionPoint(if_p1_m.else_block):
+                    if_p1_s = scf.IfOp(
+                        arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c192_i32), has_else=True
                     )
+                    with ir.InsertionPoint(if_p1_s.then_block):
+                        loc_s = arith.subi(tid_i32, c96_i32)
+                        r_s = arith.divui(loc_s, c3_i32)
+                        if_vs_p = scf.IfOp(_row_visible(r_s))
+                        with ir.InsertionPoint(if_vs_p.then_block):
+                            idx_s = arith.addi(base_3, arith.index_cast(idx_ty, loc_s))
+                            gv_s = memref_d.load(ir_r("g1"), [idx_s])
+                            if apply_exp_sigmoid:
+                                gv_s = arith.mulf(gv_s, memref_d.load(ir_r("sa"), [idx_s]))
+                            _mlir_adam_elem(
+                                ir_r("op1"),
+                                ir_r("om1"),
+                                ir_r("ov1"),
+                                idx_s,
+                                gv_s,
+                                memref_d.load(lrs_r, [c1_idx]),
+                                b1_c,
+                                omb1_c,
+                                b2_c,
+                                omb2_c,
+                                eps_c,
+                                skip_zero_state=True,
+                            )
+                            scf.yield_([])
+                        scf.yield_([])
+                    with ir.InsertionPoint(if_p1_s.else_block):
+                        if_p1_o = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c224_i32))
+                        with ir.InsertionPoint(if_p1_o.then_block):
+                            r_o = arith.subi(tid_i32, c192_i32)
+                            if_vo = scf.IfOp(_row_visible(r_o))
+                            with ir.InsertionPoint(if_vo.then_block):
+                                idx_o = arith.addi(g_base_idx, arith.index_cast(idx_ty, r_o))
+                                gv_o = memref_d.load(ir_r("g3"), [idx_o])
+                                if apply_exp_sigmoid:
+                                    oa_v = memref_d.load(ir_r("oa"), [idx_o])
+                                    gv_o = arith.mulf(
+                                        gv_o, arith.mulf(oa_v, arith.subf(c1_f32, oa_v))
+                                    )
+                                _mlir_adam_elem(
+                                    ir_r("op3"),
+                                    ir_r("om3"),
+                                    ir_r("ov3"),
+                                    idx_o,
+                                    gv_o,
+                                    memref_d.load(lrs_r, [c3_idx]),
+                                    b1_c,
+                                    omb1_c,
+                                    b2_c,
+                                    omb2_c,
+                                    eps_c,
+                                    skip_zero_state=True,
+                                )
+                                scf.yield_([])
+                            scf.yield_([])
+                        scf.yield_([])
                     scf.yield_([])
 
-                # Pass D: sh0 (tid 0..95)
-                if_pd = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c96_i32))
-                with ir.InsertionPoint(if_pd.then_block):
-                    r_0 = arith.divui(tid_i32, c3_i32)
-                    if_v0 = scf.IfOp(_row_visible(r_0))
-                    with ir.InsertionPoint(if_v0.then_block):
-                        idx_0 = arith.addi(base_3, tid)
-                        gv_0 = memref_d.load(ir_r("g4"), [idx_0])
-                        if need_shn_recon:
-                            memref_d.store(arith.mulf(gv_0, k_inv_sh_c0), ir_r("s_vo"), [tid])
+                # Parallel Pass 2: quats (0..127) + sh0 (128..223)
+                if_p2 = scf.IfOp(
+                    arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c128_i32), has_else=True
+                )
+                with ir.InsertionPoint(if_p2.then_block):
+                    r_q = arith.shrui(tid_i32, arith.constant(i32, 2))
+                    if_vq = scf.IfOp(_row_visible(r_q))
+                    with ir.InsertionPoint(if_vq.then_block):
+                        idx_q = arith.addi(base_4, tid)
                         _mlir_adam_elem(
-                            ir_r("op4"),
-                            ir_r("om4"),
-                            ir_r("ov4"),
-                            idx_0,
-                            gv_0,
-                            lr4,
+                            ir_r("op2"),
+                            ir_r("om2"),
+                            ir_r("ov2"),
+                            idx_q,
+                            memref_d.load(ir_r("g2"), [idx_q]),
+                            memref_d.load(lrs_r, [c2_idx]),
                             b1_c,
                             omb1_c,
                             b2_c,
                             omb2_c,
                             eps_c,
+                            skip_zero_state=True,
                         )
                         scf.yield_([])
                     scf.yield_([])
+                with ir.InsertionPoint(if_p2.else_block):
+                    if_p2_0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c224_i32))
+                    with ir.InsertionPoint(if_p2_0.then_block):
+                        loc_0 = arith.subi(tid_i32, c128_i32)
+                        r_0 = arith.divui(loc_0, c3_i32)
+                        if_v0 = scf.IfOp(_row_visible(r_0))
+                        with ir.InsertionPoint(if_v0.then_block):
+                            loc_0_idx = arith.index_cast(idx_ty, loc_0)
+                            idx_0 = arith.addi(base_3, loc_0_idx)
+                            gv_0 = memref_d.load(ir_r("g4"), [idx_0])
+                            if need_shn_recon:
+                                memref_d.store(
+                                    arith.mulf(gv_0, k_inv_sh_c0), ir_r("s_vo"), [loc_0_idx]
+                                )
+                            _mlir_adam_elem(
+                                ir_r("op4"),
+                                ir_r("om4"),
+                                ir_r("ov4"),
+                                idx_0,
+                                gv_0,
+                                memref_d.load(lrs_r, [c4_idx]),
+                                b1_c,
+                                omb1_c,
+                                b2_c,
+                                omb2_c,
+                                eps_c,
+                                skip_zero_state=True,
+                            )
+                            scf.yield_([])
+                        scf.yield_([])
+                    scf.yield_([])
 
-                # 3. Pass E: coalesced linear shN update (with optional SH-N reconstruction)
+                # 3. Pass E: 256-thread coalesced streaming shN update with compact s_bv SMEM!
                 if has_shN:
                     if need_shn_recon:
                         gpu_d.barrier()
                         s_hvo_r = ir_r("s_has_vo")
                         s_mn_r = ir_r("s_means")
                         s_vo_r = ir_r("s_vo")
-                        s_gshn_r = ir_r("s_gshn")
+                        s_bv_r = ir_r("s_bv")
                         ocp_r = ir_r("ocp")
                         ocx = memref_d.load(ocp_r, [c0_idx])
                         ocy = memref_d.load(ocp_r, [c1_idx])
@@ -880,39 +940,36 @@ def selective_adam_trainer_tail_pallas(
                                 if_nz = scf.IfOp(nz_vo)
                                 with ir.InsertionPoint(if_nz.then_block):
                                     memref_d.store(arith.constant(i32, 1), s_hvo_r, [tid])
-                                    m0 = memref_d.load(s_mn_r, [row3_idx])
-                                    m1 = memref_d.load(s_mn_r, [arith.addi(row3_idx, c1_idx)])
-                                    m2 = memref_d.load(s_mn_r, [arith.addi(row3_idx, c2_idx)])
-                                    bv = _mlir_sh_bases(
-                                        arith.addf(m0, ocx),
-                                        arith.addf(m1, ocy),
-                                        arith.addf(m2, ocz),
+                                    dx = arith.addf(memref_d.load(s_mn_r, [row3_idx]), ocx)
+                                    dy = arith.addf(
+                                        memref_d.load(s_mn_r, [arith.addi(row3_idx, c1_idx)]), ocy
+                                    )
+                                    dz = arith.addf(
+                                        memref_d.load(s_mn_r, [arith.addi(row3_idx, c2_idx)]), ocz
+                                    )
+                                    r2 = math_d.fma(dz, dz, math_d.fma(dy, dy, arith.mulf(dx, dx)))
+                                    ok_n = arith.cmpf(arith.CmpFPredicate.OGT, r2, c_eps_n)
+                                    inv_n = arith.select(
+                                        ok_n,
+                                        _ptx_rsqrt_approx(arith.select(ok_n, r2, c_eps_n)),
+                                        c0_f32,
+                                    )
+                                    bv = _mlir_sh_bases_eval(
+                                        arith.mulf(dx, inv_n),
+                                        arith.mulf(dy, inv_n),
+                                        arith.mulf(dz, inv_n),
                                         sh_degree,
                                     )
-                                    sm_row_base = arith.muli(
-                                        tid, arith.constant(idx_ty, active_elems)
-                                    )
+                                    bv_row_base = arith.muli(tid, arith.constant(idx_ty, bv_stride))
                                     for k_b in range(1, active_bands + 1):
-                                        bvk = bv[k_b]
                                         sm_off = (
-                                            sm_row_base
+                                            bv_row_base
                                             if k_b == 1
                                             else arith.addi(
-                                                sm_row_base,
-                                                arith.constant(idx_ty, (k_b - 1) * 3),
+                                                bv_row_base, arith.constant(idx_ty, k_b - 1)
                                             )
                                         )
-                                        memref_d.store(arith.mulf(bvk, vo0), s_gshn_r, [sm_off])
-                                        memref_d.store(
-                                            arith.mulf(bvk, vo1),
-                                            s_gshn_r,
-                                            [arith.addi(sm_off, c1_idx)],
-                                        )
-                                        memref_d.store(
-                                            arith.mulf(bvk, vo2),
-                                            s_gshn_r,
-                                            [arith.addi(sm_off, c2_idx)],
-                                        )
+                                        memref_d.store(bv[k_b], s_bv_r, [sm_off])
                                     scf.yield_([])
                                 scf.yield_([])
                             scf.yield_([])
@@ -941,11 +998,10 @@ def selective_adam_trainer_tail_pallas(
                             g_idx_n = arith.addi(base_off, arith.index_cast(idx_ty, k_val))
                             if need_shn_recon:
                                 col_n = arith.subi(k_val, arith.muli(r_n, c_d_shn_i32))
+                                r_n_idx = arith.index_cast(idx_ty, r_n)
                                 has_v = arith.cmpi(
                                     arith.CmpIPredicate.ne,
-                                    memref_d.load(
-                                        ir_r("s_has_vo"), [arith.index_cast(idx_ty, r_n)]
-                                    ),
+                                    memref_d.load(ir_r("s_has_vo"), [r_n_idx]),
                                     c0_i32,
                                 )
                                 in_e = arith.cmpi(
@@ -955,21 +1011,30 @@ def selective_adam_trainer_tail_pallas(
                                 )
                                 if_gv = scf.IfOp(arith.andi(has_v, in_e), [f32], has_else=True)
                                 with ir.InsertionPoint(if_gv.then_block):
-                                    sm_idx = arith.addi(
-                                        arith.muli(
-                                            arith.index_cast(idx_ty, r_n),
-                                            arith.constant(idx_ty, active_elems),
-                                        ),
-                                        arith.index_cast(idx_ty, col_n),
+                                    band_n = arith.divui(col_n, c3_i32)
+                                    ch_n = arith.subi(col_n, arith.muli(band_n, c3_i32))
+                                    bv_off = arith.addi(
+                                        arith.muli(r_n_idx, arith.constant(idx_ty, bv_stride)),
+                                        arith.index_cast(idx_ty, band_n),
                                     )
-                                    scf.yield_([memref_d.load(ir_r("s_gshn"), [sm_idx])])
+                                    vo_off = arith.addi(
+                                        arith.muli(r_n_idx, c3_idx), arith.index_cast(idx_ty, ch_n)
+                                    )
+                                    scf.yield_(
+                                        [
+                                            arith.mulf(
+                                                memref_d.load(ir_r("s_bv"), [bv_off]),
+                                                memref_d.load(ir_r("s_vo"), [vo_off]),
+                                            )
+                                        ]
+                                    )
                                 with ir.InsertionPoint(if_gv.else_block):
                                     scf.yield_([c0_f32])
                                 gv_n = if_gv.results[0]
                             elif fuse_shN:
                                 gv_n = c0_f32
                             else:
-                                gv_n = memref_d.load(ir_r("g5"), [g_idx_n])
+                                gv_n = _ptx_ld_global_cs_f32(ir_r("g5"), g_idx_n)
                             _mlir_adam_elem(
                                 op5_r,
                                 om5_r,
@@ -982,21 +1047,26 @@ def selective_adam_trainer_tail_pallas(
                                 b2_c,
                                 omb2_c,
                                 eps_c,
+                                cop_cs=True,
+                                skip_zero_state=True,
                             )
                             scf.yield_([])
-                        scf.yield_([arith.addi(k_val, arith.constant(i32, 128))])
+                        scf.yield_([arith.addi(k_val, arith.constant(i32, 256))])
                 scf.yield_([])
 
-        _tail_mgpu(*active_refs, pid)
+        _tail_mgpu(*active_refs)
 
-    scratch_list: list[Any] = [plgpu.SMEM((rows_per_cta,), jnp.int32)]
+    scratch_list: list[Any] = [
+        plgpu.SMEM((rows_per_cta,), jnp.int32),
+        plgpu.SMEM((1,), jnp.int32),
+    ]
     if need_shn_recon:
         scratch_list.extend(
             (
                 plgpu.SMEM((rows_per_cta,), jnp.int32),
                 plgpu.SMEM((rows_per_cta * 3,), jnp.float32),
                 plgpu.SMEM((rows_per_cta * 3,), jnp.float32),
-                plgpu.SMEM((rows_per_cta * max(active_elems, 1),), jnp.float32),
+                plgpu.SMEM((rows_per_cta * bv_stride,), jnp.float32),
             )
         )
 
@@ -1106,6 +1176,8 @@ def selective_adam_trainer_tail_pallas(
         grid=(pl.cdiv(n_rows, rows_per_cta),),
         input_output_aliases=aliases,
         scratch_types=tuple(scratch_list),
+        num_threads=2,
+        compiler_params=_NO_REDUCE,
     )(*flat_args)
 
     p_outs, m_outs, v_outs = [], [], []

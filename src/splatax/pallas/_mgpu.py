@@ -78,30 +78,73 @@ def mgpu_zeros(n: int, dtype: Any = jnp.float32) -> Array:
 
 
 def mgpu_zero_buffers(sizes: Sequence[int]) -> tuple[Array, ...]:
-    """Allocate and zero-initialize multiple 1D ``float32`` buffers in a single kernel."""
+    """Allocate and zero-initialize multiple 1D ``float32`` buffers in a single v4 kernel."""
     sizes_t = tuple(int(s) for s in sizes)
     if not sizes_t:
         return ()
     max_sz = max(sizes_t)
-    block = 128
+    # 256 threads x 4 unroll x 4 floats (128-bit st.global.v4.f32) = 4096 floats/CTA
+    threads = 256
     unroll = 4
-    step = block * unroll
+    vec = 4
+    step = threads * unroll * vec
 
     def kernel(*out_refs):
-        pid = mgpu_program_id(0)
-        base = pid * jnp.int32(step) + mgpu_arange(block, jnp.int32)
-        z = mgpu_zeros(block, jnp.float32)
-        for ref, sz in zip(out_refs, sizes_t, strict=True):
-            sz_i32 = jnp.int32(sz)
-            for u in range(unroll):
-                if u * block < sz:
-                    offs = base + jnp.int32(u * block)
-                    mgpu_store(ref, offs, z, mask=(offs < sz_i32))
+        @plgpu.inline_mgpu(
+            arg_types=tuple(_REF_WO for _ in sizes_t),
+            return_type=(),
+        )
+        def _zero(ctx, *refs_ir):
+            del ctx
+            idx_ty = ir.IndexType.get()
+            i32 = ir.IntegerType.get_signless(32)
+            i64 = ir.IntegerType.get_signless(64)
+            f32 = ir.F32Type.get()
+            tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
+            base_v4 = arith.addi(
+                arith.muli(bid_i32, arith.constant(i32, threads * unroll)), tid_i32
+            )
+            z0 = arith.constant(f32, 0.0)
+            for ref_ir, sz in zip(refs_ir, sizes_t, strict=True):
+                n_v4 = sz // 4
+                tail_start = n_v4 * 4
+                if n_v4 > 0:
+                    c_nv4 = arith.constant(i32, n_v4)
+                    for u in range(unroll):
+                        if u * threads < n_v4:
+                            vi = (
+                                base_v4
+                                if u == 0
+                                else arith.addi(base_v4, arith.constant(i32, u * threads))
+                            )
+                            if_v = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, vi, c_nv4))
+                            with ir.InsertionPoint(if_v.then_block):
+                                elem_i64 = arith.extsi(i64, arith.shli(vi, arith.constant(i32, 2)))
+                                _ptx_st_global_v4_f32(z0, z0, z0, z0, ref_ir, elem_i64)
+                                scf.yield_([])
+                tail = sz - tail_start
+                if tail > 0:
+                    # Only CTA 0 lanes 0..tail-1 handle the 1..3 scalar tail elements.
+                    is_tail = arith.andi(
+                        arith.cmpi(arith.CmpIPredicate.eq, bid_i32, arith.constant(i32, 0)),
+                        arith.cmpi(arith.CmpIPredicate.slt, tid_i32, arith.constant(i32, tail)),
+                    )
+                    if_t = scf.IfOp(is_tail)
+                    with ir.InsertionPoint(if_t.then_block):
+                        t_idx = arith.index_cast(
+                            idx_ty, arith.addi(arith.constant(i32, tail_start), tid_i32)
+                        )
+                        memref_d.store(z0, ref_ir, [t_idx])
+                        scf.yield_([])
+
+        _zero(*out_refs)
 
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for sz in sizes_t),
-        grid=(pl.cdiv(max_sz, step),),
+        grid=(max(pl.cdiv(max_sz, step), 1),),
+        num_threads=2,
     )()
     return (res,) if not isinstance(res, tuple) else tuple(res)
 
@@ -449,6 +492,9 @@ def mgpu_call(
     grid: tuple[int, ...],
     input_output_aliases: dict[int, int] | None = None,
     scratch_types: Sequence[Any] | tuple[Any, ...] = (),
+    num_threads: int = 1,
+    uninit_outputs: bool = False,
+    compiler_params: Any = None,
 ) -> Callable[..., Any]:
     """Launch a Mosaic GPU kernel matching ``pl.pallas_call`` semantics + zero-copy aliases."""
     is_single_out = not isinstance(out_shape, (tuple, list))
@@ -456,11 +502,17 @@ def mgpu_call(
     grid_names = _GRID_AXIS_NAMES[: len(grid)]
     scratch_tuple = tuple(scratch_types)
     aliases = dict(input_output_aliases) if input_output_aliases else {}
+    wg_kwargs: dict[str, Any] = {}
+    if num_threads > 1:
+        wg_kwargs["num_threads"] = num_threads
+        wg_kwargs["thread_name"] = "wg"
+    if compiler_params is not None:
+        wg_kwargs["compiler_params"] = compiler_params
 
     def caller(*args: Array) -> Any:
         if not aliases:
             out_type_arg: Any = out_specs[0] if is_single_out else tuple(out_specs)
-            kwargs: dict[str, Any] = {}
+            kwargs: dict[str, Any] = dict(wg_kwargs)
             if scratch_tuple:
                 kwargs["scratch_types"] = scratch_tuple
             res = plgpu.kernel(
@@ -479,8 +531,9 @@ def mgpu_call(
         ro_indices = [i for i in range(len(args)) if i not in aliases]
         unaliased_out_indices = [j for j in range(len(out_specs)) if j not in alias_out_to_in]
 
+        alloc_fn = jax.lax.empty if uninit_outputs else jnp.zeros
         state_init = [args[i] for i in alias_in_indices] + [
-            jnp.zeros(out_specs[j].shape, dtype=out_specs[j].dtype) for j in unaliased_out_indices
+            alloc_fn(out_specs[j].shape, dtype=out_specs[j].dtype) for j in unaliased_out_indices
         ]
         n_alias = len(alias_in_indices)
         alias_pos = {in_idx: pos for pos, in_idx in enumerate(alias_in_indices)}
@@ -505,7 +558,7 @@ def mgpu_call(
                 ]
                 kernel_fn(*full_in_refs, *full_out_refs, *scratch_refs)
 
-            kwargs: dict[str, Any] = {}
+            kwargs: dict[str, Any] = dict(wg_kwargs)
             if scratch_tuple:
                 kwargs["scratch_types"] = scratch_tuple
             plgpu.kernel(
@@ -1120,6 +1173,28 @@ def _ptx_bar_red_or(pred: ir.Value) -> ir.Value:
     )
 
 
+def _ptx_bar_red_or_cta(pred: ir.Value) -> ir.Value:
+    """Emit whole-CTA barrier 0 + OR predicate reduction via ``bar.red.or.pred`` (any CTA size)."""
+    return mgpu.utils.inline_ptx(
+        "bar.red.or.pred $0, 0, $1;",
+        pred,
+        result_types=ir.IntegerType.get_signless(1),
+        has_side_effects=True,
+        convergent=True,
+    )
+
+
+def _ptx_bar_warp_sync() -> None:
+    """Emit full-warp synchronization barrier ``bar.warp.sync 0xffffffff``."""
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [],
+        "bar.warp.sync 0xffffffff;",
+        "",
+        has_side_effects=True,
+    )
+
+
 def _ptx_cp_async_16(
     s_ir: ir.Value, s_off_idx: ir.Value, g_ir: ir.Value, g_off_i64: ir.Value
 ) -> None:
@@ -1147,6 +1222,132 @@ def _ptx_cp_async_16(
         "cp.async.ca.shared.global [$0], [$1], 16;",
         "r,l",
         has_side_effects=True,
+    )
+
+
+def _ptx_cp_async_4(
+    s_ir: ir.Value,
+    s_off_idx: ir.Value,
+    g_ir: ir.Value,
+    g_off_i64: ir.Value,
+    src_size_i32: ir.Value,
+) -> None:
+    """Emit 4-byte async copy from global to shared memory; zero-fills when ``src_size == 0``."""
+    i32 = ir.IntegerType.get_signless(32)
+    i64 = ir.IntegerType.get_signless(64)
+    f32 = ir.F32Type.get()
+    s_base = mgpu.utils.memref_ptr(s_ir)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    s_ptr = llvm.getelementptr(
+        s_base.type,
+        s_base,
+        [arith.index_cast(i64, s_off_idx)],
+        [-2147483648],
+        f32,
+        llvm.GEPNoWrapFlags.none,
+    )
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], f32, llvm.GEPNoWrapFlags.none
+    )
+    s_addr32 = llvm.ptrtoint(i32, s_ptr)
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [s_addr32, g_ptr, src_size_i32],
+        "cp.async.ca.shared.global [$0], [$1], 4, $2;",
+        "r,l,r",
+        has_side_effects=True,
+    )
+
+
+def _ptx_ld_global_cs_f32(g_ir: ir.Value, g_off_idx: ir.Value) -> ir.Value:
+    """Emit streaming (evict-first) ``ld.global.cs.f32`` load."""
+    i64 = ir.IntegerType.get_signless(64)
+    f32 = ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [arith.index_cast(i64, g_off_idx)],
+        [-2147483648],
+        f32,
+        llvm.GEPNoWrapFlags.none,
+    )
+    return llvm.inline_asm(
+        f32,
+        [g_ptr],
+        "ld.global.cs.f32 $0, [$1];",
+        "=f,l",
+        has_side_effects=True,
+    )
+
+
+def _ptx_st_global_cs_f32(val: ir.Value, g_ir: ir.Value, g_off_idx: ir.Value) -> None:
+    """Emit streaming (evict-first) ``st.global.cs.f32`` store."""
+    i64 = ir.IntegerType.get_signless(64)
+    f32 = ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [arith.index_cast(i64, g_off_idx)],
+        [-2147483648],
+        f32,
+        llvm.GEPNoWrapFlags.none,
+    )
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [g_ptr, val],
+        "st.global.cs.f32 [$0], $1;",
+        "l,f",
+        has_side_effects=True,
+    )
+
+
+def _ptx_st_global_v4_f32(
+    v0: ir.Value,
+    v1: ir.Value,
+    v2: ir.Value,
+    v3: ir.Value,
+    g_ir: ir.Value,
+    g_off_i64: ir.Value,
+) -> None:
+    """Emit 16-byte aligned ``st.global.v4.f32`` vector store."""
+    f32 = ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], f32, llvm.GEPNoWrapFlags.none
+    )
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [g_ptr, v0, v1, v2, v3],
+        "st.global.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+    )
+
+
+def _ptx_ld_global_v4_i32(
+    g_ir: ir.Value, g_off_i64: ir.Value
+) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value]:
+    """Emit 16-byte aligned ``ld.global.v4.u32`` vector load returning 4 ``i32`` values."""
+    i32 = ir.IntegerType.get_signless(32)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
+    )
+    st_ty = ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [g_ptr],
+        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+    )
+    return (
+        llvm.extractvalue(i32, res, [0]),
+        llvm.extractvalue(i32, res, [1]),
+        llvm.extractvalue(i32, res, [2]),
+        llvm.extractvalue(i32, res, [3]),
     )
 
 
@@ -1268,6 +1469,195 @@ def _mlir_reduce_bg_and_last(
             )
 
     return bg_dots, warp_max, block_max_last
+
+
+def _mlir_warp_reduce_store_packed(
+    any_p: ir.Value,
+    grads: Sequence[ir.Value],
+    s_grad_ir: ir.Value,
+    s_whit_ir: ir.Value,
+    warp_idx: ir.Value,
+    lane_i32: ir.Value,
+    k_idx: ir.Value,
+    is_l0: ir.Value,
+    chunk_sz: int,
+    c1_i32: ir.Value,
+    grad_stride: int,
+    *,
+    whit_base: ir.Value | None = None,
+) -> None:
+    """Butterfly-packed warp sum of ``n_fields <= 32`` values with bank-conflict-free SMEM store.
+
+    Uses ``P + 4 - log2(P)`` shuffles (17 for 9..16 fields, 31 for 17..32 fields) vs
+    ``5 * n_fields`` (45..105 shuffles), and writes all reduced fields in parallel across lanes
+    to ``s_grad[((warp * chunk_sz + k) * grad_stride) + f]`` where ``grad_stride = n_fields | 1``.
+    """
+    idx_ty = ir.IndexType.get()
+    i32 = ir.IntegerType.get_signless(32)
+    f32 = ir.F32Type.get()
+    n_fields = len(grads)
+    assert 1 <= n_fields <= 32
+    p2 = 1 << (n_fields - 1).bit_length()
+    steps = p2.bit_length() - 1  # 0..5
+    shift_out = 5 - steps
+
+    warp_any = _ptx_vote_any(any_p)
+    if_wh = scf.IfOp(warp_any)
+    with ir.InsertionPoint(if_wh.then_block):
+        c0_i32 = arith.constant(i32, 0)
+        c1_bit = arith.constant(i32, 1)
+        c0_f32 = arith.constant(f32, 0.0)
+        level: list[ir.Value] = list(grads) + [c0_f32] * (p2 - n_fields)
+        for step in range(5):
+            bit = 4 - step
+            delta = 1 << bit
+            if step < steps:
+                half = len(level) // 2
+                shifted = lane_i32 if bit == 0 else arith.shrui(lane_i32, arith.constant(i32, bit))
+                upper = arith.cmpi(arith.CmpIPredicate.ne, arith.andi(shifted, c1_bit), c0_i32)
+                merged: list[ir.Value] = []
+                for j in range(half):
+                    a_v = level[j]
+                    b_v = level[j + half]
+                    keep = arith.select(upper, b_v, a_v)
+                    send = arith.select(upper, a_v, b_v)
+                    recv = mgpu.utils.shfl_bfly(send, delta)
+                    merged.append(arith.addf(keep, recv))
+                level = merged
+            else:
+                recv = mgpu.utils.shfl_bfly(level[0], delta)
+                level = [arith.addf(level[0], recv)]
+
+        final_val = level[0]
+        # Lane l holds sum of grads[l >> shift_out]; active store lanes have (l & ((1<<shift_out)-1)) == 0
+        if shift_out == 0:
+            f_i32 = lane_i32
+            do_st = arith.cmpi(arith.CmpIPredicate.slt, f_i32, arith.constant(i32, n_fields))
+        else:
+            f_i32 = arith.shrui(lane_i32, arith.constant(i32, shift_out))
+            low_mask = arith.constant(i32, (1 << shift_out) - 1)
+            do_st = arith.andi(
+                arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane_i32, low_mask), c0_i32),
+                arith.cmpi(arith.CmpIPredicate.slt, f_i32, arith.constant(i32, n_fields)),
+            )
+        if_st = scf.IfOp(do_st)
+        with ir.InsertionPoint(if_st.then_block):
+            wk_idx = arith.addi(arith.muli(warp_idx, arith.constant(idx_ty, chunk_sz)), k_idx)
+            s_off = arith.addi(
+                arith.muli(wk_idx, arith.constant(idx_ty, grad_stride)),
+                arith.index_cast(idx_ty, f_i32),
+            )
+            memref_d.store(final_val, s_grad_ir, [s_off])
+            scf.yield_([])
+        if_wh0 = scf.IfOp(is_l0)
+        with ir.InsertionPoint(if_wh0.then_block):
+            wh_off = arith.addi(arith.muli(warp_idx, arith.constant(idx_ty, chunk_sz)), k_idx)
+            if whit_base is not None:
+                wh_off = arith.addi(whit_base, wh_off)
+            memref_d.store(c1_i32, s_whit_ir, [wh_off])
+            scf.yield_([])
+        scf.yield_([])
+
+
+def _mlir_flush_chunk_grads_packed(
+    s_idx_ir: ir.Value,
+    s_grad_ir: ir.Value,
+    s_whit_ir: ir.Value,
+    flush_targets: Sequence[tuple[bool, ir.Value, int, int]],
+    warp: ir.Value,
+    lane_idx: ir.Value,
+    chunk_sz: int,
+    grad_stride: int,
+    *,
+    idx_slot_base: ir.Value | None = None,
+    whit_base: ir.Value | None = None,
+    need_idx2: bool = False,
+    idx2_stride: int | None = None,
+    trailing_barrier: bool = True,
+) -> None:
+    """Barrier, merge warp SMEM gradients from packed ``[4, chunk_sz, grad_stride]``, flush atomics."""
+    gpu_d.barrier()
+    idx_ty = ir.IndexType.get()
+    i32 = ir.IntegerType.get_signless(32)
+    f32 = ir.F32Type.get()
+    c0_i32 = arith.constant(i32, 0)
+    c0_f32 = arith.constant(f32, 0.0)
+    n_fields = len(flush_targets)
+
+    idx_slot = lane_idx if idx_slot_base is None else arith.addi(idx_slot_base, lane_idx)
+    g_flush = memref_d.load(s_idx_ir, [idx_slot])
+    if_gfl = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, g_flush, c0_i32))
+    with ir.InsertionPoint(if_gfl.then_block):
+        idx2_off = chunk_sz if idx2_stride is None else idx2_stride
+        g_idx2 = (
+            memref_d.load(s_idx_ir, [arith.addi(arith.constant(idx_ty, idx2_off), idx_slot)])
+            if need_idx2
+            else g_flush
+        )
+        wh_lane = lane_idx if whit_base is None else arith.addi(whit_base, lane_idx)
+        hs = [
+            memref_d.load(
+                s_whit_ir,
+                [wh_lane if w == 0 else arith.addi(arith.constant(idx_ty, w * chunk_sz), wh_lane)],
+            )
+            for w in range(4)
+        ]
+        any_h = arith.ori(arith.ori(hs[0], hs[1]), arith.ori(hs[2], hs[3]))
+        if_any_h = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, any_h, c0_i32))
+        with ir.InsertionPoint(if_any_h.then_block):
+            h_bools = [arith.cmpi(arith.CmpIPredicate.ne, h_w, c0_i32) for h_w in hs]
+            c_stride = arith.constant(idx_ty, grad_stride)
+            lane_stride = arith.muli(lane_idx, c_stride)
+            for grp in range(4):
+                fields_grp = [f for f in range(grp, n_fields, 4)]
+                if not fields_grp:
+                    continue
+                if_grp = scf.IfOp(
+                    arith.cmpi(arith.CmpIPredicate.eq, warp, arith.constant(i32, grp))
+                )
+                with ir.InsertionPoint(if_grp.then_block):
+                    for f_idx in fields_grp:
+                        use_idx2, t_ref, stride, offset = flush_targets[f_idx]
+                        acc = c0_f32
+                        f_base = (
+                            lane_stride
+                            if f_idx == 0
+                            else arith.addi(lane_stride, arith.constant(idx_ty, f_idx))
+                        )
+                        for w in range(4):
+                            s_off = (
+                                f_base
+                                if w == 0
+                                else arith.addi(
+                                    arith.constant(idx_ty, w * chunk_sz * grad_stride), f_base
+                                )
+                            )
+                            if_hw = scf.IfOp(h_bools[w], [f32], has_else=True)
+                            with ir.InsertionPoint(if_hw.then_block):
+                                scf.yield_([arith.addf(acc, memref_d.load(s_grad_ir, [s_off]))])
+                            with ir.InsertionPoint(if_hw.else_block):
+                                scf.yield_([acc])
+                            acc = if_hw.results[0]
+                        if_nz = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f32))
+                        with ir.InsertionPoint(if_nz.then_block):
+                            g_base = g_idx2 if use_idx2 else g_flush
+                            base_i32 = (
+                                g_base
+                                if stride == 1
+                                else arith.muli(g_base, arith.constant(i32, stride))
+                            )
+                            out_i32 = (
+                                base_i32
+                                if offset == 0
+                                else arith.addi(base_i32, arith.constant(i32, offset))
+                            )
+                            _emit_atomic_add_elem(t_ref, out_i32, acc, True)
+                            scf.yield_([])
+                    scf.yield_([])
+            scf.yield_([])
+        scf.yield_([])
+    if trailing_barrier:
+        gpu_d.barrier()
 
 
 def _mlir_warp_reduce_and_store_chunk(
