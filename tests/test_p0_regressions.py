@@ -537,6 +537,8 @@ def test_examples_colmap_loading_packed_and_ssim_layout(tmp_path):
     assert np.isfinite(res_4d["loss"])
 
 
+@pytest.mark.gpu
+@pytest.mark.cute
 def test_cute_backend_respects_float64_dtype(monkeypatch):
     if not _cute_available():
         pytest.skip("CUDA/CUTLASS unavailable")

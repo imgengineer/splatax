@@ -1,9 +1,9 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/splatax-logo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/splatax-logo.svg">
-  <img alt="splatax" src="assets/splatax-logo.svg" width="520">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/imgengineer/splatax/main/assets/splatax-logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/imgengineer/splatax/main/assets/splatax-logo.svg">
+  <img alt="splatax" src="https://raw.githubusercontent.com/imgengineer/splatax/main/assets/splatax-logo.svg" width="520">
 </picture>
 
 **An open-source JAX, Flax NNX, NVIDIA CUTLASS CuTe DSL, and Pallas Mosaic GPU library for Gaussian splatting with drop-in [gsplat](https://github.com/nerfstudio-project/gsplat) (v1.6.0) API parity.**
@@ -16,7 +16,7 @@
   <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square&labelColor=0F172A">
 </p>
 
-[简体中文](README.md) | **English**
+[简体中文](https://github.com/imgengineer/splatax/blob/main/README.md) | **English** | [Changelog](https://github.com/imgengineer/splatax/blob/main/CHANGELOG.md)
 
 </div>
 
@@ -30,7 +30,7 @@
 
 Full feature parity with upstream `gsplat 1.6.0`, engineered for JAX / XLA and CUDA 13:
 
-- **NCore v4 Capture Loading & Autonomous-Driving Trainer**: Pure NumPy/JAX + `grain` `NCoreParser`, `NCoreDataset`, and `load_ncore_lidar_gt` in `splatax.io_manager` supporting F-Theta, fisheye, and pinhole multi-camera rigs, ego/dynamic masks, and LiDAR point clouds. Integrated into [examples/simple_trainer.py](examples/simple_trainer.py) via `--data_type ncore`, alongside the new multi-camera + native rolling-shutter LiDAR rendering + PandaSet NPZ trainer [examples/av_trainer.py](examples/av_trainer.py) (optional extras via `uv sync --extra ncore`).
+- **NCore v4 Capture Loading & Autonomous-Driving Trainer**: Pure NumPy/JAX + `grain` `NCoreParser`, `NCoreDataset`, and `load_ncore_lidar_gt` in `splatax.io_manager` supporting F-Theta, fisheye, and pinhole multi-camera rigs, ego/dynamic masks, and LiDAR point clouds. Integrated into [examples/simple_trainer.py](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py) via `--data_type ncore`, alongside the new multi-camera + native rolling-shutter LiDAR rendering + PandaSet NPZ trainer [examples/av_trainer.py](https://github.com/imgengineer/splatax/blob/main/examples/av_trainer.py) (optional extras via `uv sync --extra ncore`).
 - **Zero-Unpack Compressed Inference Rendering (HiGS-style)**: `GaussianInferenceScene` (with cached SH3 compression) and `GaussianInferenceRenderer` (with backend/precision-aware LRU JIT cache) under `splatax.experimental` decode native FP16 / `32b` / `16b` YCoCg SH3 bitstreams directly in registers, support a two-level `16×16` macro-tile → `4×(8×8)` sub-tile rasterizer for `tile_size=8`, and emit FP16 RGBT frames. See [Inference Rendering](#inference-rendering) for details.
 - **3-Tier GPU/CPU Backend Dispatch (`CuTe DSL → Pallas Mosaic GPU → Pure JAX`)**:
   - **CuTe DSL (`splatax.kernels`)**: AoS attribute packing, double-buffered `cp.async` prefetching, `2×2` quad multi-pixel rasterizers with `half2` warp reductions, coalesced 32-row split-SH (degrees 0–4, native FP16/BF16 coefficients), 2-pass `packed=True` 3DGS/2DGS projection, general all-camera 3DGUT UT projection (OpenCV distortion, ortho, fisheye, F-Theta, external windshield, rolling shutter), native spinning LiDAR (`isect_tiles_lidar` / `rasterize_eval3d_lidar`), Eval3D camera/ray analytical backward + `tile_size=8` 1-warp AoS path, sparse tile / contributing-ID / Top-K / `indices_in_range` kernels, AccuTile conservative ellipse culling, 128-bit vectorized radix pair sort, 80-register streaming fused L1+SSIM, and 6-tensor fused `SelectiveAdam`.
@@ -42,7 +42,7 @@ Full feature parity with upstream `gsplat 1.6.0`, engineered for JAX / XLA and C
   - **3DGUT / Eval3D**: Pinhole, orthographic, fisheye, F-Theta, external windshield distortion, rolling shutter, per-ray gradients, and ray-normal outputs.
   - **Dynamic 4DGS (G-SHARP)**: `HexPlaneField`, `DeformNetwork`, `DynamicStrategy`, and dynamic surgical-scene reconstruction under `splatax.contrib.dynamic`.
   - **Spinning LiDAR**: Native `camera_model="lidar"` rolling-shutter rendering, `RGB-Ed` / hit-distance modes, and `lidar_distance_loss`.
-- **Zero-Copy `@jax.jit` Training, Evaluation & Tooling**: Flax NNX `Trainer` (`donate_argnums` with `ENTRY_copy=0`, bounded LRU JIT cache, async `grain` prefetch & non-blocking logging, exponential `means_lr` decay, SE(3) `pose_opt`, `BilateralGrid` / `PPISP` appearance compensation, sparse depth supervision, validation PSNR/SSIM/LPIPS evaluation, and `orbax-checkpoint` save/resume), capacity bucketing (`BucketedSplats` with zero-flush Default/MCMC fusion), full-model COLMAP (`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`/`OPENCV_FISHEYE`/`FULL_OPENCV` undistortion, scene normalization, train/val split & sparse depth) and EndoNeRF loaders, `SelectiveAdam`, fused SE(3) geometry ops, PLY/SPLAT/PNG compression & export, interactive Viser viewer, `splatax.profile`, and reproducible benchmark suite ([examples/benchmarks/](examples/benchmarks/)).
+- **Zero-Copy `@jax.jit` Training, Evaluation & Tooling**: Flax NNX `Trainer` (`donate_argnums` with `ENTRY_copy=0`, bounded LRU JIT cache, async `grain` prefetch & non-blocking logging, exponential `means_lr` decay, SE(3) `pose_opt`, `BilateralGrid` / `PPISP` appearance compensation, sparse depth supervision, validation PSNR/SSIM/LPIPS evaluation, and `orbax-checkpoint` save/resume), capacity bucketing (`BucketedSplats` with zero-flush Default/MCMC fusion), full-model COLMAP (`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`/`OPENCV_FISHEYE`/`FULL_OPENCV` undistortion, scene normalization, train/val split & sparse depth) and EndoNeRF loaders, `SelectiveAdam`, fused SE(3) geometry ops, PLY/SPLAT/PNG compression & export, interactive Viser viewer, `splatax.profile`, and reproducible benchmark suite ([examples/benchmarks/](https://github.com/imgengineer/splatax/tree/main/examples/benchmarks)).
 
 ## Installation
 
@@ -168,16 +168,16 @@ stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_r
 
 ## Examples
 
-We provide a collection of self-contained scripts under [`examples/`](examples/) (each supports real datasets and includes a zero-setup synthetic fallback when no dataset path is provided):
+We provide a collection of self-contained scripts under [`examples/`](https://github.com/imgengineer/splatax/tree/main/examples) (each supports real datasets and includes a zero-setup synthetic fallback when no dataset path is provided):
 
-- **[Train 3DGS / 3DGUT on a COLMAP capture](examples/simple_trainer.py)**: Supports `DefaultStrategy` / `MCMCStrategy`, Bilateral Grid appearance compensation, and PNG compression export.
-- **[Train 2DGS surfels for surface reconstruction](examples/simple_trainer_2dgs.py)**: 2D Gaussian splatting with normal consistency and distortion regularization.
-- **[Train on NCore v4 & Autonomous-Driving Captures](examples/av_trainer.py)**: Multi-camera F-Theta 3DGUT, native rolling-shutter LiDAR rendering supervision (`--lidar-render`), sky and dynamic-object masking, MCMC, PandaSet NPZ support, and checkpoint evaluation (`--ckpt`). NCore v4 captures are also supported directly in [examples/simple_trainer.py](examples/simple_trainer.py) via `--data_type ncore`.
-- **[Fit a 2D image with 3D/2D Gaussians](examples/image_fitting.py)**: Fast single-image Gaussian fitting demo.
-- **[Reconstruct dynamic 4DGS surgical scenes (G-SHARP)](examples/dynamic_surgical_trainer.py)**: Two-stage coarse-to-fine deformable Gaussian training supporting real EndoNeRF (`--data_dir`) captures and synthetic fallback.
-- **[Reproducible throughput & dataset benchmarks](examples/benchmarks/)**: [bench_throughput.py](examples/benchmarks/bench_throughput.py) (kernel / Trainer / compressed inference microbenchmarks) and [bench_dataset.py](examples/benchmarks/bench_dataset.py) (Mip-NeRF 360 / COLMAP multi-scene PSNR/SSIM/LPIPS & Orbax checkpoint runner).
-- **[Render with zero-unpack compressed inference](examples/sample_inference.py)**: Multi-view inference demo comparing `none`, `32b`, and `16b` SH3 compression via `Stage` + `GaussianInferenceRenderer`.
-- **[Inspect scenes interactively with Viser](examples/simple_viewer.py)**: Unified real-time viewer supporting `3dgs`, `2dgs`, `3dgut`, and `inference` modes.
+- **[Train 3DGS / 3DGUT on a COLMAP capture](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py)**: Supports `DefaultStrategy` / `MCMCStrategy`, Bilateral Grid appearance compensation, Orbax checkpoints, and PNG compression export.
+- **[Train 2DGS surfels for surface reconstruction](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer_2dgs.py)**: 2D Gaussian splatting with normal consistency and distortion regularization.
+- **[Train on NCore v4 & Autonomous-Driving Captures](https://github.com/imgengineer/splatax/blob/main/examples/av_trainer.py)**: Multi-camera F-Theta 3DGUT, native rolling-shutter LiDAR rendering supervision (`--lidar-render`), sky and dynamic-object masking, MCMC, PandaSet NPZ support, and checkpoint evaluation (`--ckpt`). NCore v4 captures are also supported directly in [examples/simple_trainer.py](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py) via `--data_type ncore`.
+- **[Fit a 2D image with 3D/2D Gaussians](https://github.com/imgengineer/splatax/blob/main/examples/image_fitting.py)**: Fast single-image Gaussian fitting demo.
+- **[Reconstruct dynamic 4DGS surgical scenes (G-SHARP)](https://github.com/imgengineer/splatax/blob/main/examples/dynamic_surgical_trainer.py)**: Two-stage coarse-to-fine deformable Gaussian training supporting real EndoNeRF (`--data_dir`) captures and synthetic fallback.
+- **[Reproducible throughput & dataset benchmarks](https://github.com/imgengineer/splatax/tree/main/examples/benchmarks)**: [bench_throughput.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_throughput.py) (kernel / Trainer / compressed inference microbenchmarks) and [bench_dataset.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_dataset.py) (Mip-NeRF 360 / COLMAP multi-scene PSNR/SSIM/LPIPS & Orbax checkpoint runner).
+- **[Render with zero-unpack compressed inference](https://github.com/imgengineer/splatax/blob/main/examples/sample_inference.py)**: Multi-view inference demo comparing `none`, `32b`, and `16b` SH3 compression via `Stage` + `GaussianInferenceRenderer`.
+- **[Inspect scenes interactively with Viser](https://github.com/imgengineer/splatax/blob/main/examples/simple_viewer.py)**: Unified real-time viewer supporting `3dgs`, `2dgs`, `3dgut`, and `inference` modes.
 
 ```bash
 # COLMAP 3DGS with Bilateral Grid
@@ -223,7 +223,7 @@ with GaussianInferenceRenderer(inf_scene, tile_size=16) as renderer:
     frame = renderer.render(viewmat=viewmat, K=K, width=1280, height=720).frame  # [1, H, W, 4] fp16 RGBT
 ```
 
-Run [examples/sample_inference.py](examples/sample_inference.py) for multi-view benchmarks, or launch [examples/simple_viewer.py](examples/simple_viewer.py) in inference mode with `--mode inference --sh_compression 32b`:
+Run [examples/sample_inference.py](https://github.com/imgengineer/splatax/blob/main/examples/sample_inference.py) for multi-view benchmarks, or launch [examples/simple_viewer.py](https://github.com/imgengineer/splatax/blob/main/examples/simple_viewer.py) in inference mode with `--mode inference --sh_compression 32b`:
 
 ```bash
 uv run python examples/sample_inference.py --sh_compression 32b
@@ -247,10 +247,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 | **Scene, Sensors & Ecosystem** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`, `GaussianInferenceRenderer`, SE(3) geometry & camera/LiDAR models, PLY/SPLAT/PNG export & compression, Viser viewer, 4DGS (G-SHARP), and profiler |
 
 ```bash
-# Full GPU + CuTe DSL + Pallas Mosaic GPU test suite (254 tests, incl. convergence & distributed/vmap/shard_map)
+# Full GPU + CuTe DSL + Pallas Mosaic GPU test suite (262 tests, incl. convergence, example smoke & distributed/vmap/shard_map)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run --extra cuda13 pytest tests -q
 
-# Portable CPU test subset (120 tests, run by GitHub Actions CI)
+# Portable CPU test subset (127 tests, 0 skipped, run by GitHub Actions CI)
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # Lint & formatting check
@@ -275,4 +275,4 @@ If you find `splatax` useful in your research or projects, please also consider 
 }
 ```
 
-Licensed under **[Apache-2.0](LICENSE)**. Incorporates portions derived from upstream [gsplat](https://github.com/nerfstudio-project/gsplat) (Apache-2.0) and LiteGS `fused_ssim` (MIT).
+Licensed under **[Apache-2.0](https://github.com/imgengineer/splatax/blob/main/LICENSE)**. Incorporates portions derived from upstream [gsplat](https://github.com/nerfstudio-project/gsplat) (Apache-2.0) and LiteGS `fused_ssim` (MIT).

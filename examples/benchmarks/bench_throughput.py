@@ -210,6 +210,7 @@ def bench_trainer(
         if quick
         else [
             ("3dgs", 300_000, "default"),
+            ("3dgs", 300_000, "mcmc"),
             ("2dgs", 100_000, "default"),
             ("3dgut", 100_000, "mcmc"),
         ]
@@ -261,6 +262,7 @@ def bench_inference(*, quick: bool, warmup: int, iters: int) -> list[dict[str, A
             (300_000, 1280, 720, 16),
             (300_000, 1920, 1080, 16),
             (300_000, 1280, 720, 8),
+            (300_000, 1920, 1080, 8),
         ]
     )
     rows: list[dict[str, Any]] = []

@@ -623,3 +623,113 @@ def test_benchmarks_cli_smoke(tmp_path: Path):
         output_json=out_json,
     )
     assert out_json.exists() and len(report["results"]["kernels"]) == 3
+
+
+def test_lpips_pretrained_alex_and_vgg_architectures_and_fallback_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import warnings
+
+    import splatax.metrics as metrics_mod
+
+    # Ensure isolated cache / env for deterministic test behavior
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "empty_cache"))
+    monkeypatch.delenv("SPLATAX_LPIPS_WEIGHTS", raising=False)
+    monkeypatch.delenv("SPLATAX_LPIPS_ALEX_WEIGHTS", raising=False)
+    monkeypatch.delenv("SPLATAX_LPIPS_VGG_WEIGHTS", raising=False)
+    metrics_mod._WARNED_FALLBACK_NETS.clear()
+
+    # 1. backend="pretrained" fails loudly when weights are absent
+    with pytest.raises(FileNotFoundError, match="Pretrained LPIPS"):
+        LPIPS("alex", backend="pretrained")
+
+    # 2. backend="auto" warns once and falls back to offline Gabor filterbank
+    with pytest.warns(UserWarning, match="offline Gabor filterbank"):
+        lp_auto = LPIPS("alex", backend="auto")
+    assert not lp_auto.is_pretrained and lp_auto.backend_name == "gabor"
+
+    # Second auto call for same net should NOT spam warnings
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        lp_auto2 = LPIPS("alex", backend="auto")
+    assert not rec and not lp_auto2.is_pretrained
+
+    # 3. backend="gabor" never warns
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        lp_gabor = LPIPS("vgg", backend="gabor")
+    assert not rec and not lp_gabor.is_pretrained
+
+    # 4. Exact Zhang et al. 5-stage AlexNet `.npz` (torchvision `features.*` + `lin*`)
+    rng = np.random.default_rng(101)
+    alex_shapes = [
+        (0, (8, 3, 11, 11)),
+        (3, (12, 8, 5, 5)),
+        (6, (16, 12, 3, 3)),
+        (8, (16, 16, 3, 3)),
+        (10, (16, 16, 3, 3)),
+    ]
+    alex_data: dict[str, np.ndarray] = {"arch": np.asarray("alex")}
+    for s_idx, (f_idx, shape) in enumerate(alex_shapes):
+        alex_data[f"features.{f_idx}.weight"] = rng.normal(0.0, 0.1, shape).astype(np.float32)
+        alex_data[f"features.{f_idx}.bias"] = np.zeros((shape[0],), dtype=np.float32)
+        alex_data[f"lin{s_idx}_weight"] = np.full((shape[0],), 0.25, dtype=np.float32)
+    alex_path = tmp_path / "lpips_alex.npz"
+    np.savez(str(alex_path), **alex_data)
+
+    # Mismatched arch rejected
+    with pytest.raises(ValueError, match="is for net='alex'"):
+        LPIPS("vgg", weights_path=alex_path)
+
+    # Env var auto-resolution loads pretrained AlexNet cleanly
+    monkeypatch.setenv("SPLATAX_LPIPS_ALEX_WEIGHTS", str(alex_path))
+    lp_alex = LPIPS("alex", backend="pretrained")
+    assert lp_alex.is_pretrained and lp_alex.backend_name == "pretrained"
+    assert len(lp_alex._stages) == 5
+    assert lp_alex._stages[1].pool_kernel == 3 and lp_alex._stages[1].pool_stride == 2
+    assert lp_alex._stages[2].pool_kernel == 3 and lp_alex._stages[2].pool_stride == 2
+
+    img = jnp.asarray(rng.uniform(0.1, 0.9, size=(64, 64, 3)), dtype=jnp.float32)
+    noisy = jnp.clip(img + jnp.asarray(rng.normal(0.0, 0.08, img.shape), jnp.float32), 0.0, 1.0)
+    assert float(lp_alex(img, img)) == pytest.approx(0.0, abs=1e-6)
+    d_alex = float(lp_alex(img, noisy))
+    assert d_alex > 0.0 and math.isfinite(d_alex)
+    g_alex = jax.grad(lambda x: lp_alex(x, noisy))(img)
+    assert bool(jnp.all(jnp.isfinite(g_alex))) and float(jnp.linalg.norm(g_alex)) > 0.0
+
+    # 5. Exact Zhang et al. 13-conv 5-stage VGG16 `.npz` (`lin{i}.model.1.weight` keys)
+    vgg_shapes = [
+        (0, (4, 3, 3, 3)),
+        (2, (4, 4, 3, 3)),
+        (5, (6, 4, 3, 3)),
+        (7, (6, 6, 3, 3)),
+        (10, (8, 6, 3, 3)),
+        (12, (8, 8, 3, 3)),
+        (14, (8, 8, 3, 3)),
+        (17, (8, 8, 3, 3)),
+        (19, (8, 8, 3, 3)),
+        (21, (8, 8, 3, 3)),
+        (24, (8, 8, 3, 3)),
+        (26, (8, 8, 3, 3)),
+        (28, (8, 8, 3, 3)),
+    ]
+    vgg_stage_out_ch = [4, 6, 8, 8, 8]
+    vgg_data: dict[str, np.ndarray] = {}
+    for f_idx, shape in vgg_shapes:
+        vgg_data[f"features.{f_idx}.weight"] = rng.normal(0.0, 0.1, shape).astype(np.float32)
+        vgg_data[f"features.{f_idx}.bias"] = np.zeros((shape[0],), dtype=np.float32)
+    for s_idx, ch in enumerate(vgg_stage_out_ch):
+        vgg_data[f"lin{s_idx}.model.1.weight"] = np.full((1, ch, 1, 1), 0.2, dtype=np.float32)
+    vgg_path = tmp_path / "lpips_vgg.npz"
+    np.savez(str(vgg_path), **vgg_data)
+
+    lp_vgg = LPIPS("vgg", weights_path=vgg_path, backend="pretrained")
+    assert lp_vgg.is_pretrained and len(lp_vgg._stages) == 5
+    assert [len(st.convs) for st in lp_vgg._stages] == [2, 2, 3, 3, 3]
+    assert lp_vgg._stages[0].pool_kernel is None
+    assert all(st.pool_kernel == 2 and st.pool_stride == 2 for st in lp_vgg._stages[1:])
+    assert float(lp_vgg(img, img)) == pytest.approx(0.0, abs=1e-6)
+    d_vgg = float(lp_vgg(img, noisy))
+    assert d_vgg > 0.0 and math.isfinite(d_vgg)
+    g_vgg = jax.grad(lambda x: lp_vgg(x, noisy))(img)
+    assert bool(jnp.all(jnp.isfinite(g_vgg))) and float(jnp.linalg.norm(g_vgg)) > 0.0

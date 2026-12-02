@@ -2,9 +2,9 @@
 name = "splatax"
 version = "1.6.0"
 description = "Complete JAX, Flax NNX, CuTe DSL, and Pallas Mosaic GPU implementation of gsplat (2DGS, 3DGS, 3DGUT, 4DGS, LiDAR)"
-readme = "README.md"
+readme = "README_EN.md"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "src/splatax/kernels/LICENSE.*"]
 requires-python = ">=3.12"
 authors = [
     { name = "ImgEngineer", email = "214266631+imgengineer@users.noreply.github.com" },
@@ -54,6 +54,7 @@ Homepage = "https://github.com/imgengineer/splatax"
 Repository = "https://github.com/imgengineer/splatax"
 Issues = "https://github.com/imgengineer/splatax/issues"
 Documentation = "https://github.com/imgengineer/splatax#readme"
+Changelog = "https://github.com/imgengineer/splatax/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 cuda13 = [

@@ -16,7 +16,7 @@
   <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square&labelColor=0F172A">
 </p>
 
-**简体中文** | [English](README_EN.md)
+**简体中文** | [English](README_EN.md) | [更新日志](CHANGELOG.md)
 
 </div>
 
@@ -170,7 +170,7 @@ stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_r
 
 我们在 [`examples/`](examples/) 目录下提供了一组开箱即用的自包含脚本（支持真实数据集或在省略数据路径时自动回退至合成场景）：
 
-- **[COLMAP 3DGS / 3DGUT 多视角训练](examples/simple_trainer.py)**：支持 `DefaultStrategy` / `MCMCStrategy`、Bilateral Grid 与 PNG 压缩导出。
+- **[COLMAP 3DGS / 3DGUT 多视角训练](examples/simple_trainer.py)**：支持全模型 `ColmapParser`、Bilateral Grid 外观补偿、指数学习率衰减、Orbax 断点续训、`DefaultStrategy` / `MCMCStrategy` 与 PNG 压缩导出。
 - **[2DGS 表面面元训练](examples/simple_trainer_2dgs.py)**：面向几何表面重建的 2DGS 训练管线。
 - **[NCore v4 与自动驾驶多相机 / LiDAR 训练](examples/av_trainer.py)**：支持 NCore v4 F-Theta 3DGUT 多相机、原生 LiDAR 滚动快门距离监督（`--lidar-render`）、天空与动态掩码、MCMC、PandaSet NPZ 以及检查点评估（`--ckpt`）；也可在 [examples/simple_trainer.py](examples/simple_trainer.py) 中通过 `--data_type ncore` 加载 NCore 场景。
 - **[2D 图像高斯拟合](examples/image_fitting.py)**：使用 3DGS 或 2DGS 拟合单张二维图像。
@@ -247,10 +247,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 | **场景、传感器与扩展生态** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`、`GaussianInferenceRenderer`、SE(3) 几何与相机/LiDAR 模型、PLY/SPLAT/PNG 导出与压缩、Viser 查看器、动态 4DGS（G-SHARP）与性能剖析 |
 
 ```bash
-# 全量 GPU + CuTe DSL + Pallas Mosaic GPU 测试套件（共 254 项，含多步收敛与分布式/vmap/shard_map 回归）
+# 全量 GPU + CuTe DSL + Pallas Mosaic GPU 测试套件（共 262 项，含多步收敛、端到端示例冒烟与分布式/vmap/shard_map 回归）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run --extra cuda13 pytest tests -q
 
-# 便携纯 CPU 测试子集（共 120 项，GitHub Actions CI 默认运行）
+# 便携纯 CPU 测试子集（共 127 项，零跳过，GitHub Actions CI 默认运行）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 代码静态检查与格式化检查
