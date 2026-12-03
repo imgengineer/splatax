@@ -19,8 +19,9 @@ from jax import Array
 def bucket_capacity(n: int, *, min_bucket: int = 1024, step: int | None = None) -> int:
     """Round Gaussian count `n` up to the next JIT cache bucket.
 
-    Uses powers of 2 up to 65,536 and quarter-octave steps (1.0, 1.25, 1.5, 1.75 * 2^k)
-    above 65,536 so large scenes waste at most <= 25% padding while keeping JIT cache tiny.
+    Uses powers of 2 up to 524,288 (eliminating frequent early-densification
+    recompilations while padding remains < 0.2 GB) and quarter-octave steps
+    (1.0, 1.25, 1.5, 1.75 * 2^k) above 524,288 so large scenes waste <= 25%.
     """
     if n <= 0:
         return min_bucket
@@ -29,7 +30,7 @@ def bucket_capacity(n: int, *, min_bucket: int = 1024, step: int | None = None) 
     floor = max(min_bucket, 1)
     if n <= floor:
         return floor
-    if n <= 65_536:
+    if n <= 524_288:
         return 1 << (n - 1).bit_length()
     lo = 1 << ((n - 1).bit_length() - 1)
     quarter = lo >> 2

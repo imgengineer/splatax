@@ -703,6 +703,7 @@ def isect_tiles(
     max_isects: int | None = None,
     _skip_tail: bool = False,
     _return_pair_count: bool = False,
+    _coalesced_emit: bool | None = None,
 ):
     means2d = jnp.asarray(means2d)
     radii = jnp.asarray(radii)
@@ -726,6 +727,7 @@ def isect_tiles(
             max_isects=max_isects,
             skip_tail=_skip_tail,
             return_pair_count=_return_pair_count,
+            coalesced_emit=_coalesced_emit,
         )
     if _use_pallas(depths.dtype):
         from .pallas.isect import isect_tiles_pallas

@@ -33,8 +33,6 @@ from ._common import (
     _C4_3B,
     _C4_4A,
     _C4_4B,
-    _ld_global_v4_f32_cs,
-    _st_global_v4_f32_cs,
 )
 
 _INV_SH_C0 = 1.0 / SH_C0
@@ -85,91 +83,6 @@ def _adam_update_elem_cs(
         cute.arch.store(p.iterator + idx, pv_new, cop="cs")
         cute.arch.store(m.iterator + idx, mv, cop="cs")
         cute.arch.store(v.iterator + idx, vv, cop="cs")
-
-
-@cute.jit
-def _adam_step_scalar(
-    pv: cute.Float32,
-    m_old: cute.Float32,
-    v_old: cute.Float32,
-    gv: cute.Float32,
-    lr_val: cute.Float32,
-    b1: float,
-    b2: float,
-    one_m_b1: float,
-    one_m_b2: float,
-    eps: float,
-):
-    p_new = pv
-    m_new = m_old
-    v_new = v_old
-    if gv != cute.Float32(0.0) or m_old != cute.Float32(0.0) or v_old != cute.Float32(0.0):
-        m_new = b1 * m_old + one_m_b1 * gv
-        v_new = b2 * v_old + one_m_b2 * gv * gv
-        p_new = pv - lr_val * m_new * cute.arch.rcp_approx(cute.sqrt(v_new) + eps)
-    return p_new, m_new, v_new
-
-
-@cute.jit
-def _adam_update_v4_cs(
-    p: cute.Tensor,
-    m: cute.Tensor,
-    v: cute.Tensor,
-    idx0,
-    gv0: cute.Float32,
-    gv1: cute.Float32,
-    gv2: cute.Float32,
-    gv3: cute.Float32,
-    lr_val: cute.Float32,
-    b1: float,
-    b2: float,
-    one_m_b1: float,
-    one_m_b2: float,
-    eps: float,
-):
-    m0, m1, m2, m3 = _ld_global_v4_f32_cs(m.iterator + idx0)
-    v0, v1, v2, v3 = _ld_global_v4_f32_cs(v.iterator + idx0)
-    any_nz = (
-        gv0 != cute.Float32(0.0)
-        or m0 != cute.Float32(0.0)
-        or v0 != cute.Float32(0.0)
-        or gv1 != cute.Float32(0.0)
-        or m1 != cute.Float32(0.0)
-        or v1 != cute.Float32(0.0)
-        or gv2 != cute.Float32(0.0)
-        or m2 != cute.Float32(0.0)
-        or v2 != cute.Float32(0.0)
-        or gv3 != cute.Float32(0.0)
-        or m3 != cute.Float32(0.0)
-        or v3 != cute.Float32(0.0)
-    )
-    if any_nz:
-        p0, p1, p2, p3 = _ld_global_v4_f32_cs(p.iterator + idx0)
-        p0, m0, v0 = _adam_step_scalar(p0, m0, v0, gv0, lr_val, b1, b2, one_m_b1, one_m_b2, eps)
-        p1, m1, v1 = _adam_step_scalar(p1, m1, v1, gv1, lr_val, b1, b2, one_m_b1, one_m_b2, eps)
-        p2, m2, v2 = _adam_step_scalar(p2, m2, v2, gv2, lr_val, b1, b2, one_m_b1, one_m_b2, eps)
-        p3, m3, v3 = _adam_step_scalar(p3, m3, v3, gv3, lr_val, b1, b2, one_m_b1, one_m_b2, eps)
-        _st_global_v4_f32_cs(p.iterator + idx0, p0, p1, p2, p3)
-        _st_global_v4_f32_cs(m.iterator + idx0, m0, m1, m2, m3)
-        _st_global_v4_f32_cs(v.iterator + idx0, v0, v1, v2, v3)
-
-
-@cute.jit
-def _recon_shn_gv(
-    s_has_vo: cute.Tensor,
-    s_bv: cute.Tensor,
-    s_vo: cute.Tensor,
-    r,
-    col,
-    active_bands: cutlass.Constexpr,
-    active_elems: cutlass.Constexpr,
-):
-    gv = cute.Float32(0.0)
-    if s_has_vo[r] != 0 and col < active_elems:
-        band = col // 3
-        ch = col - band * 3
-        gv = s_bv[r * active_bands + band] * s_vo[r * 3 + ch]
-    return gv
 
 
 @cute.jit
@@ -1040,8 +953,7 @@ def _selective_adam_trainer_tail_kernel(
 
     smem = SmemAllocator()
     s_vis = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32))
-    s_vis_rows = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32))
-    s_nvis = smem.allocate_tensor(cutlass.Int32, cute.make_layout(1))
+    s_any = smem.allocate_tensor(cutlass.Int32, cute.make_layout(1))
     s_has_vo = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32 if need_shn_recon else 1))
     s_means = smem.allocate_tensor(cutlass.Float32, cute.make_layout(96 if need_shn_recon else 1))
     s_vo = smem.allocate_tensor(cutlass.Float32, cute.make_layout(96 if need_shn_recon else 1))
@@ -1049,7 +961,7 @@ def _selective_adam_trainer_tail_kernel(
         cutlass.Float32, cute.make_layout(32 * active_bands if need_shn_recon else 1)
     )
 
-    # 1. Visibility + row compaction + DefaultStrategy stats (warp 0 handles all 32 rows coalesced)
+    # 1. Visibility + DefaultStrategy stats (warp 0 handles all 32 rows coalesced)
     if tid < 32:
         g = g_base + tid
         vis_i = cutlass.Int32(0)
@@ -1070,18 +982,13 @@ def _selective_adam_trainer_tail_kernel(
                         rmax = cute.Float32(cute.max(rx, ry)) * inv_max_wh
                         radii_stat[g] = cute.max(radii_stat[g], rmax)
         s_vis[tid] = vis_i
-        vis_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(vis_i != 0))
-        if vis_i != 0:
-            rank = cutlass.Int32(cute.arch.popc(vis_mask & cute.arch.lanemask_lt()))
-            s_vis_rows[rank] = tid
+        any_v = cute.arch.vote_any_sync(vis_i != 0)
         if tid == 0:
-            s_nvis[0] = cutlass.Int32(cute.arch.popc(vis_mask))
+            s_any[0] = cutlass.Int32(1) if any_v else cutlass.Int32(0)
     cute.arch.sync_threads()
 
-    n_vis = s_nvis[0]
-    if n_vis != 0:
-        # 2. Pass 1: means (96) + sh0 (96) + opacities (32) across 224 threads
-        #    Stages pre-update means and vo into SMEM so warp 7 can overlap SH basis in Pass 2.
+    if s_any[0] != 0:
+        # 2. Pass 1: means (96) + scales (96) + opacities (32) across 224 threads
         if tid < 96:
             r = tid // 3
             if s_vis[r] != 0:
@@ -1102,11 +1009,11 @@ def _selective_adam_trainer_tail_kernel(
             r = t // 3
             if s_vis[r] != 0:
                 idx = g_base * 3 + t
-                gv = g_sh0[idx]
-                if cutlass.const_expr(need_shn_recon):
-                    s_vo[t] = gv * cute.Float32(_INV_SH_C0)
+                gv = g_scales[idx]
+                if cutlass.const_expr(apply_exp_sigmoid):
+                    gv = gv * scales_act[idx]
                 _adam_update_elem(
-                    p_sh0, m_sh0, v_sh0, idx, gv, lrs[4], b1, b2, one_m_b1, one_m_b2, eps
+                    p_scales, m_scales, v_scales, idx, gv, lrs[1], b1, b2, one_m_b1, one_m_b2, eps
                 )
         elif tid < 224:
             r = tid - 192
@@ -1120,10 +1027,7 @@ def _selective_adam_trainer_tail_kernel(
                     p_opa, m_opa, v_opa, idx, gv, lrs[3], b1, b2, one_m_b1, one_m_b2, eps
                 )
 
-        if cutlass.const_expr(need_shn_recon):
-            cute.arch.sync_threads()
-
-        # 3. Pass 2: quats (128) + scales (96) + warp 7 SH-N basis reconstruction (32) in parallel
+        # 3. Pass 2: quats (128) + sh0 (96) across 224 threads
         if tid < 128:
             r = tid >> 2
             if s_vis[r] != 0:
@@ -1146,111 +1050,62 @@ def _selective_adam_trainer_tail_kernel(
             r = t // 3
             if s_vis[r] != 0:
                 idx = g_base * 3 + t
-                gv = g_scales[idx]
-                if cutlass.const_expr(apply_exp_sigmoid):
-                    gv = gv * scales_act[idx]
+                gv = g_sh0[idx]
+                if cutlass.const_expr(need_shn_recon):
+                    s_vo[t] = gv * cute.Float32(_INV_SH_C0)
                 _adam_update_elem(
-                    p_scales, m_scales, v_scales, idx, gv, lrs[1], b1, b2, one_m_b1, one_m_b2, eps
+                    p_sh0, m_sh0, v_sh0, idx, gv, lrs[4], b1, b2, one_m_b1, one_m_b2, eps
                 )
-        elif cutlass.const_expr(need_shn_recon):
-            r = tid - 224
-            s_has_vo[r] = cutlass.Int32(0)
-            if s_vis[r] != 0:
-                vo0 = s_vo[r * 3]
-                vo1 = s_vo[r * 3 + 1]
-                vo2 = s_vo[r * 3 + 2]
-                if vo0 != 0.0 or vo1 != 0.0 or vo2 != 0.0:
-                    s_has_vo[r] = cutlass.Int32(1)
-                    ocx = o_cam_plus[0]
-                    ocy = o_cam_plus[1]
-                    ocz = o_cam_plus[2]
-                    dx = s_means[r * 3] + ocx
-                    dy = s_means[r * 3 + 1] + ocy
-                    dz = s_means[r * 3 + 2] + ocz
-                    num_bases: cutlass.Constexpr = (sh_degree + 1) * (sh_degree + 1)
-                    bv = cute.make_rmem_tensor(num_bases, cutlass.Float32)
-                    _compute_sh_bases_from_dir(dx, dy, dz, bv, sh_degree)
-                    bv_sm_base = r * active_bands
-                    for k_b in cutlass.range_constexpr(1, active_bands + 1):
-                        s_bv[bv_sm_base + (k_b - 1)] = bv[k_b]
 
-        # 4. Pass 3: vectorized (all-visible) or row-compacted (sparse) streaming shN update
+        # 4. Pass 3: coalesced linear shN update (with optional SH-N reconstruction)
         if cutlass.const_expr(d_shN > 0):
             if cutlass.const_expr(need_shn_recon):
                 cute.arch.sync_threads()
+                if tid < 32:
+                    s_has_vo[tid] = cutlass.Int32(0)
+                    if s_vis[tid] != 0:
+                        vo0 = s_vo[tid * 3]
+                        vo1 = s_vo[tid * 3 + 1]
+                        vo2 = s_vo[tid * 3 + 2]
+                        if vo0 != 0.0 or vo1 != 0.0 or vo2 != 0.0:
+                            s_has_vo[tid] = cutlass.Int32(1)
+                            ocx = o_cam_plus[0]
+                            ocy = o_cam_plus[1]
+                            ocz = o_cam_plus[2]
+                            dx = s_means[tid * 3] + ocx
+                            dy = s_means[tid * 3 + 1] + ocy
+                            dz = s_means[tid * 3 + 2] + ocz
+                            num_bases: cutlass.Constexpr = (sh_degree + 1) * (sh_degree + 1)
+                            bv = cute.make_rmem_tensor(num_bases, cutlass.Float32)
+                            _compute_sh_bases_from_dir(dx, dy, dz, bv, sh_degree)
+                            bv_sm_base = tid * active_bands
+                            for k_b in cutlass.range_constexpr(1, active_bands + 1):
+                                s_bv[bv_sm_base + (k_b - 1)] = bv[k_b]
+                cute.arch.sync_threads()
 
             lr_shn = lrs[5]
+            block_rows = cute.min(cutlass.Int32(32), n_rows - g_base)
+            block_elems = block_rows * d_shN
             base_off = g_base * d_shN
-            if cutlass.const_expr(d_shN >= 4) and n_vis == 32:
-                block_vecs: cutlass.Constexpr = (32 * d_shN) // 4
-                v_i = tid
-                while v_i < block_vecs:
-                    k0 = v_i * 4
-                    idx0 = base_off + k0
-                    gv0 = cute.Float32(0.0)
-                    gv1 = cute.Float32(0.0)
-                    gv2 = cute.Float32(0.0)
-                    gv3 = cute.Float32(0.0)
-                    if cutlass.const_expr(need_shn_recon):
-                        r0 = k0 // d_shN
-                        c0 = k0 - r0 * d_shN
-                        c1_raw = c0 + 1
-                        r1 = r0 + 1 if c1_raw >= d_shN else r0
-                        c1 = c1_raw - d_shN if c1_raw >= d_shN else c1_raw
-                        c2_raw = c0 + 2
-                        r2 = r0 + 1 if c2_raw >= d_shN else r0
-                        c2 = c2_raw - d_shN if c2_raw >= d_shN else c2_raw
-                        c3_raw = c0 + 3
-                        r3 = r0 + 1 if c3_raw >= d_shN else r0
-                        c3 = c3_raw - d_shN if c3_raw >= d_shN else c3_raw
-                        gv0 = _recon_shn_gv(
-                            s_has_vo, s_bv, s_vo, r0, c0, active_bands, active_elems
-                        )
-                        gv1 = _recon_shn_gv(
-                            s_has_vo, s_bv, s_vo, r1, c1, active_bands, active_elems
-                        )
-                        gv2 = _recon_shn_gv(
-                            s_has_vo, s_bv, s_vo, r2, c2, active_bands, active_elems
-                        )
-                        gv3 = _recon_shn_gv(
-                            s_has_vo, s_bv, s_vo, r3, c3, active_bands, active_elems
-                        )
-                    elif cutlass.const_expr(not fuse_shN):
-                        gv0, gv1, gv2, gv3 = _ld_global_v4_f32_cs(g_shN.iterator + idx0)
-                    _adam_update_v4_cs(
-                        p_shN,
-                        m_shN,
-                        v_shN,
-                        idx0,
-                        gv0,
-                        gv1,
-                        gv2,
-                        gv3,
-                        lr_shn,
-                        b1,
-                        b2,
-                        one_m_b1,
-                        one_m_b2,
-                        eps,
-                    )
-                    v_i += 256
-            else:
-                total_vis = n_vis * d_shN
-                k = tid
-                while k < total_vis:
-                    vr = k // d_shN
-                    col = k - vr * d_shN
-                    r = s_vis_rows[vr]
-                    idx = base_off + r * d_shN + col
+            k = tid
+            while k < block_elems:
+                r = k // d_shN
+                if s_vis[r] != 0:
+                    idx = base_off + k
                     gv = cute.Float32(0.0)
                     if cutlass.const_expr(need_shn_recon):
-                        gv = _recon_shn_gv(s_has_vo, s_bv, s_vo, r, col, active_bands, active_elems)
+                        if s_has_vo[r] != 0:
+                            col = k - r * d_shN
+                            if col < active_elems:
+                                band = col // 3
+                                ch = col - band * 3
+                                gv = s_bv[r * active_bands + band] * s_vo[r * 3 + ch]
                     elif cutlass.const_expr(not fuse_shN):
                         gv = g_shN[idx]
                     _adam_update_elem_cs(
                         p_shN, m_shN, v_shN, idx, gv, lr_shn, b1, b2, one_m_b1, one_m_b2, eps
                     )
-                    k += 256
+                k += 256
 
 
 @cute.jit

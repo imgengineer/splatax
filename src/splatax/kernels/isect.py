@@ -526,9 +526,10 @@ def _emit_tiles_kernel(
                         out_fids[slot] = s_fids[w_sm + p]
                     p += 32
             else:
-                for q in cutlass.range_constexpr(4):
-                    l0: cutlass.Constexpr = q * 8
-                    l1: cutlass.Constexpr = l0 + 8
+                q = cutlass.Int32(0)
+                while q < 4:
+                    l0 = q * 8
+                    l1 = l0 + 8
                     q_act = (active_mask >> cutlass.Uint32(l0)) & cutlass.Uint32(0xFF)
                     if q_act != cutlass.Uint32(0):
                         q_start = cute.arch.shuffle_sync(offset, l0)
@@ -571,7 +572,7 @@ def _emit_tiles_kernel(
                                 while rem != cutlass.Uint32(0):
                                     lsb = rem & (cutlass.Uint32(0) - rem)
                                     bit = cutlass.Int32(cute.arch.popc(lsb - cutlass.Uint32(1)))
-                                    src_l = cutlass.Int32(l0) + bit
+                                    src_l = l0 + bit
                                     i_l = cute.arch.shuffle_sync(i_val, src_l)
                                     off_l = cute.arch.shuffle_sync(offset, src_l)
                                     if off_l < max_pairs:
@@ -599,6 +600,61 @@ def _emit_tiles_kernel(
                                             use_accutile,
                                         )
                                     rem = rem & (rem - cutlass.Uint32(1))
+                    q += 1
+
+
+@cute.kernel
+def _emit_tiles_accutile_kernel(
+    means2d: cute.Tensor,
+    conics: cute.Tensor,
+    opacities: cute.Tensor,
+    img_ids: cute.Tensor,
+    order: cute.Tensor,  # [n_entries] i32 (or [1] when ordered=False)
+    counts_ord: cute.Tensor,
+    end_offsets_ord: cute.Tensor,
+    out_tile_keys: cute.Tensor,
+    out_fids: cute.Tensor,
+    n_entries: int,
+    n_gauss_per_img: int,
+    packed: cutlass.Constexpr,
+    ordered: cutlass.Constexpr,
+    tile_size: int,
+    tile_width: int,
+    tile_height: int,
+    tile_n_bits: int,
+    max_pairs: int,
+):
+    """Lightweight 0-SMEM direct AccuTile emitter (fast compile + optimal for sparse 360° 3DGS)."""
+    tid, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    j = bidx * 256 + tid
+    if j < n_entries:
+        cnt = counts_ord[j]
+        if cnt > 0:
+            offset = end_offsets_ord[j] - cnt
+            i = order[j] if cutlass.const_expr(ordered) else j
+            img_id = (
+                cutlass.Int32(img_ids[i]) if cutlass.const_expr(packed) else (i // n_gauss_per_img)
+            )
+            _accutile_process(
+                means2d[i * 2],
+                means2d[i * 2 + 1],
+                conics[i * 3],
+                conics[i * 3 + 1],
+                conics[i * 3 + 2],
+                opacities[i],
+                img_id,
+                i,
+                offset,
+                tile_size,
+                tile_width,
+                tile_height,
+                tile_n_bits,
+                max_pairs,
+                out_tile_keys,
+                out_fids,
+                True,
+            )
 
 
 @cute.kernel
@@ -716,33 +772,56 @@ def launch_emit_tiles(
     max_pairs: int,
     use_accutile: cutlass.Constexpr,
     fill_tail: cutlass.Constexpr = False,
+    coalesced_emit: cutlass.Constexpr = False,
 ):
-    _emit_tiles_kernel(
-        means2d,
-        radii,
-        conics,
-        opacities,
-        img_ids,
-        order,
-        counts_ord,
-        end_offsets_ord,
-        out_tile_keys,
-        out_fids,
-        n_entries,
-        n_gauss_per_img,
-        packed,
-        ordered,
-        tile_size,
-        tile_width,
-        tile_height,
-        tile_n_bits,
-        max_pairs,
-        use_accutile,
-    ).launch(
-        grid=[(n_entries + _EMIT_THREADS - 1) // _EMIT_THREADS, 1, 1],
-        block=[_EMIT_THREADS, 1, 1],
-        stream=stream,
-    )
+    if cutlass.const_expr(use_accutile and not coalesced_emit):
+        _emit_tiles_accutile_kernel(
+            means2d,
+            conics,
+            opacities,
+            img_ids,
+            order,
+            counts_ord,
+            end_offsets_ord,
+            out_tile_keys,
+            out_fids,
+            n_entries,
+            n_gauss_per_img,
+            packed,
+            ordered,
+            tile_size,
+            tile_width,
+            tile_height,
+            tile_n_bits,
+            max_pairs,
+        ).launch(grid=[(n_entries + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
+    else:
+        _emit_tiles_kernel(
+            means2d,
+            radii,
+            conics,
+            opacities,
+            img_ids,
+            order,
+            counts_ord,
+            end_offsets_ord,
+            out_tile_keys,
+            out_fids,
+            n_entries,
+            n_gauss_per_img,
+            packed,
+            ordered,
+            tile_size,
+            tile_width,
+            tile_height,
+            tile_n_bits,
+            max_pairs,
+            use_accutile,
+        ).launch(
+            grid=[(n_entries + _EMIT_THREADS - 1) // _EMIT_THREADS, 1, 1],
+            block=[_EMIT_THREADS, 1, 1],
+            stream=stream,
+        )
     if cutlass.const_expr(fill_tail):
         _fill_unsorted_tail_kernel(out_tile_keys, out_fids, end_offsets_ord, max_pairs).launch(
             grid=[(max_pairs + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
@@ -811,6 +890,7 @@ def _get_emit_call(
     use_accutile: bool,
     fill_tail: bool,
     use_u16: bool = False,
+    coalesced_emit: bool = False,
 ):
     from cutlass.jax import cutlass_call
 
@@ -835,6 +915,7 @@ def _get_emit_call(
         max_pairs=alloc_pairs,
         use_accutile=use_accutile,
         fill_tail=fill_tail,
+        coalesced_emit=coalesced_emit,
     )
 
 
@@ -918,6 +999,7 @@ def isect_tiles_cute(
     max_isects: int | None = None,
     skip_tail: bool = False,
     return_pair_count: bool = False,
+    coalesced_emit: bool | None = None,
 ):
     """CuTe GPU tile intersection with depth-first O(N) CuTe radix sort."""
     x64 = bool(jax.config.jax_enable_x64)
@@ -1016,6 +1098,7 @@ def isect_tiles_cute(
     clamped_pair_count = jnp.minimum(pair_count, jnp.int32(alloc_pairs))
 
     use_u16 = (not x64) and skip_tail and use_radix and num_tile_keys <= 65534
+    eff_coalesced = (not use_accutile) if coalesced_emit is None else bool(coalesced_emit)
     emit_call = _get_emit_call(
         n_entries,
         n_gauss_per_img,
@@ -1029,6 +1112,7 @@ def isect_tiles_cute(
         use_accutile,
         fill_tail=False,
         use_u16=use_u16,
+        coalesced_emit=eff_coalesced,
     )
     tile_keys, flatten_ids = emit_call(
         m2d_1d, rad_1d, con_1d, opa_1d, img_1d, order, counts_ord, end_offsets_ord

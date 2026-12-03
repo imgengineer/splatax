@@ -926,6 +926,7 @@ def _backward_3dgs_fused_kernel(
     cute.arch.sync_threads()
     block_max = cute.max(s_wmax[0], s_wmax[1])
 
+    col_reg = cute.make_rmem_tensor(cdim, cutlass.Float32)
     gc_local = cute.make_rmem_tensor(cdim, cutlass.Float32)
 
     chunk_end = block_max + 1
@@ -997,91 +998,86 @@ def _backward_3dgs_fused_kernel(
                         g_op = cute.Float32(0.0)
                         any_p = False
 
-                        if (
-                            step <= last_arr[0]
-                            or step <= last_arr[1]
-                            or step <= last_arr[2]
-                            or step <= last_arr[3]
-                        ):
-                            sb = (cur_off + k) * aos_stride
-                            dpx0 = s_aos[sb] - px0_f
-                            dpy0 = s_aos[sb + 1] - py0_f
-                            c0 = s_aos[sb + 2]
-                            c1 = s_aos[sb + 3]
-                            c2 = s_aos[sb + 4]
-                            op = s_aos[sb + 5]
-                            dx0 = dpx0
-                            dx1 = dpx0 - cute.Float32(1.0)
-                            dy0 = dpy0
-                            dy1 = dpy0 - cute.Float32(1.0)
-                            tx0 = c0 * dx0 * dx0
-                            tx1 = c0 * dx1 * dx1
-                            ty0 = c2 * dy0 * dy0
-                            ty1 = c2 * dy1 * dy1
-                            c1_dy0 = c1 * dy0
-                            c1_dy1 = c1 * dy1
+                        sb = (cur_off + k) * aos_stride
+                        dpx0 = s_aos[sb] - px0_f
+                        dpy0 = s_aos[sb + 1] - py0_f
+                        c0 = s_aos[sb + 2]
+                        c1 = s_aos[sb + 3]
+                        c2 = s_aos[sb + 4]
+                        op = s_aos[sb + 5]
+                        for c in cutlass.range_constexpr(cdim):
+                            col_reg[c] = s_aos[sb + 6 + c]
 
-                            for p in cutlass.range_constexpr(4):
-                                if step <= last_arr[p]:
-                                    dx = dx1 if cutlass.const_expr((p & 1) != 0) else dx0
-                                    dy = dy1 if cutlass.const_expr((p >> 1) != 0) else dy0
-                                    tx_p = tx1 if cutlass.const_expr((p & 1) != 0) else tx0
-                                    ty_p = ty1 if cutlass.const_expr((p >> 1) != 0) else ty0
-                                    c1_dy_p = (
-                                        c1_dy1 if cutlass.const_expr((p >> 1) != 0) else c1_dy0
-                                    )
-                                    sigma = cute.Float32(0.5) * (tx_p + ty_p) + c1_dy_p * dx
-                                    if sigma >= cute.Float32(0.0):
-                                        vis = cute.exp2(cute.Float32(_NEG_LOG2E) * sigma)
-                                        raw_a = op * vis
-                                        alpha = cute.arch.fmin(cute.Float32(MAX_ALPHA), raw_a)
-                                        if alpha >= cute.Float32(ALPHA_THRESHOLD):
-                                            any_p = True
-                                            ra = cute.arch.rcp_approx(
-                                                cute.arch.fmax(
-                                                    cute.Float32(MIN_ONE_MINUS_ALPHA),
-                                                    cute.Float32(1.0) - alpha,
-                                                )
-                                            )
-                                            T_p = T_arr[p] * ra
-                                            T_arr[p] = T_p
-                                            fac = alpha * T_p
-                                            va_t = (
-                                                tf_vabg_arr[p] * ra
-                                                if cutlass.const_expr(use_tf_vabg)
-                                                else cute.Float32(0.0)
-                                            )
-                                            for c in cutlass.range_constexpr(cdim):
-                                                vc = vr[p, c]
-                                                cc = s_aos[sb + 6 + c]
-                                                gc_local[c] = gc_local[c] + fac * vc
-                                                va_t = va_t + (cc * T_p - buf[p, c] * ra) * vc
-                                                buf[p, c] = buf[p, c] + cc * fac
-                                            if raw_a <= cute.Float32(MAX_ALPHA):
-                                                v_sig = -raw_a * va_t
-                                                vx = v_sig * dx
-                                                vy = v_sig * dy
-                                                g_op = g_op + vis * va_t
-                                                g_c0 = g_c0 + vx * dx
-                                                g_c1 = g_c1 + vx * dy
-                                                g_c2 = g_c2 + vy * dy
-                                                if cutlass.const_expr(compute_absgrad):
-                                                    pmx = c0 * vx + c1 * vy
-                                                    pmy = c1 * vx + c2 * vy
-                                                    g_mx = g_mx + pmx
-                                                    g_my = g_my + pmy
-                                                    g_ax = g_ax + cute.abs(pmx)
-                                                    g_ay = g_ay + cute.abs(pmy)
-                                                else:
-                                                    g_mx = g_mx + vx
-                                                    g_my = g_my + vy
+                        dx0 = dpx0
+                        dx1 = dpx0 - cute.Float32(1.0)
+                        dy0 = dpy0
+                        dy1 = dpy0 - cute.Float32(1.0)
+                        tx0 = c0 * dx0 * dx0
+                        tx1 = c0 * dx1 * dx1
+                        ty0 = c2 * dy0 * dy0
+                        ty1 = c2 * dy1 * dy1
+                        c1_dy0 = c1 * dy0
+                        c1_dy1 = c1 * dy1
 
-                            if cutlass.const_expr(not compute_absgrad):
-                                if any_p:
-                                    vx_s = g_mx
-                                    vy_s = g_my
-                                    g_mx = c0 * vx_s + c1 * vy_s
-                                    g_my = c1 * vx_s + c2 * vy_s
+                        for p in cutlass.range_constexpr(4):
+                            if step <= last_arr[p]:
+                                dx = dx1 if cutlass.const_expr((p & 1) != 0) else dx0
+                                dy = dy1 if cutlass.const_expr((p >> 1) != 0) else dy0
+                                tx_p = tx1 if cutlass.const_expr((p & 1) != 0) else tx0
+                                ty_p = ty1 if cutlass.const_expr((p >> 1) != 0) else ty0
+                                c1_dy_p = c1_dy1 if cutlass.const_expr((p >> 1) != 0) else c1_dy0
+                                sigma = cute.Float32(0.5) * (tx_p + ty_p) + c1_dy_p * dx
+                                if sigma >= cute.Float32(0.0):
+                                    vis = cute.exp2(cute.Float32(_NEG_LOG2E) * sigma)
+                                    raw_a = op * vis
+                                    alpha = cute.arch.fmin(cute.Float32(MAX_ALPHA), raw_a)
+                                    if alpha >= cute.Float32(ALPHA_THRESHOLD):
+                                        any_p = True
+                                        ra = cute.arch.rcp_approx(
+                                            cute.arch.fmax(
+                                                cute.Float32(MIN_ONE_MINUS_ALPHA),
+                                                cute.Float32(1.0) - alpha,
+                                            )
+                                        )
+                                        T_p = T_arr[p] * ra
+                                        T_arr[p] = T_p
+                                        fac = alpha * T_p
+                                        va_t = (
+                                            tf_vabg_arr[p] * ra
+                                            if cutlass.const_expr(use_tf_vabg)
+                                            else cute.Float32(0.0)
+                                        )
+                                        for c in cutlass.range_constexpr(cdim):
+                                            vc = vr[p, c]
+                                            cc = col_reg[c]
+                                            gc_local[c] = gc_local[c] + fac * vc
+                                            va_t = va_t + (cc * T_p - buf[p, c] * ra) * vc
+                                            buf[p, c] = buf[p, c] + cc * fac
+                                        if raw_a <= cute.Float32(MAX_ALPHA):
+                                            v_sig = -raw_a * va_t
+                                            vx = v_sig * dx
+                                            vy = v_sig * dy
+                                            g_op = g_op + vis * va_t
+                                            g_c0 = g_c0 + vx * dx
+                                            g_c1 = g_c1 + vx * dy
+                                            g_c2 = g_c2 + vy * dy
+                                            if cutlass.const_expr(compute_absgrad):
+                                                pmx = c0 * vx + c1 * vy
+                                                pmy = c1 * vx + c2 * vy
+                                                g_mx = g_mx + pmx
+                                                g_my = g_my + pmy
+                                                g_ax = g_ax + cute.abs(pmx)
+                                                g_ay = g_ay + cute.abs(pmy)
+                                            else:
+                                                g_mx = g_mx + vx
+                                                g_my = g_my + vy
+
+                        if cutlass.const_expr(not compute_absgrad):
+                            if any_p:
+                                vx_s = g_mx
+                                vy_s = g_my
+                                g_mx = c0 * vx_s + c1 * vy_s
+                                g_my = c1 * vx_s + c2 * vy_s
 
                         if cute.arch.vote_any_sync(any_p):
                             n_pow2: cutlass.Constexpr = 8 if n_fields <= 8 else 16

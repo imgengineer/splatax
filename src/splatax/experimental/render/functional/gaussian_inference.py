@@ -193,6 +193,7 @@ def _infer_cute_pipeline(
             opacities=opacities,
             _skip_tail=can_skip_tail,
             _return_pair_count=True,
+            _coalesced_emit=True,
         )
         macro_offsets = isect_offset_encode(isect_ids, 1, mw, mh, _pair_count=pair_count)
         return infer_rasterize_macro16_cute(
@@ -225,6 +226,7 @@ def _infer_cute_pipeline(
         opacities=opacities,
         _skip_tail=can_skip_tail,
         _return_pair_count=True,
+        _coalesced_emit=True,
     )
     offsets = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pair_count)
 
