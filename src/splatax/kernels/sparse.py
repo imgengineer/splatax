@@ -224,6 +224,7 @@ def _get_isect_sparse_count_call(
         compile_key=_launch_isect_sparse_count,
         output_shape_dtype=jax.ShapeDtypeStruct((max(m_count, 1),), jnp.int32),
         use_static_tensors=True,
+        vmap_method="sequential",
         m_count=m_count,
         n_gauss_per_img=n_gauss_per_img,
         tile_size=tile_size,
@@ -253,6 +254,7 @@ def _get_isect_sparse_emit_call(
             jax.ShapeDtypeStruct((max(alloc, 1),), jnp.int32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         m_count=m_count,
         n_gauss_per_img=n_gauss_per_img,
         tile_size=tile_size,
@@ -492,8 +494,9 @@ def _sparse_rast_fwd_kernel(
             orig_p = cutlass.Int32(0)
             if active_pix:
                 pit = s_pits[tid]
-                py = ty * tile_size + (pit // tile_size)
-                px = tx * tile_size + (pit % tile_size)
+                ly = pit // tile_size
+                py = ty * tile_size + ly
+                px = tx * tile_size + (pit - ly * tile_size)
                 px_f = cute.Float32(px) + cute.Float32(0.5)
                 py_f = cute.Float32(py) + cute.Float32(0.5)
                 orig_p = pixel_map[prev_c + tid]
@@ -616,8 +619,8 @@ def _sparse_rast_bwd_kernel(
 ):
     tid, _, _ = cute.arch.thread_idx()
     at_idx, _, _ = cute.arch.block_idx()
-    lane = tid % 32
-    warp = tid // 32
+    lane = tid & 31
+    warp = tid >> 5
 
     cache_col: cutlass.Constexpr = cdim <= 16
     smem = SmemAllocator()
@@ -680,8 +683,9 @@ def _sparse_rast_bwd_kernel(
 
             if active_pix:
                 pit = s_pits[tid]
-                py = ty * tile_size + (pit // tile_size)
-                px = tx * tile_size + (pit % tile_size)
+                ly = pit // tile_size
+                py = ty * tile_size + ly
+                px = tx * tile_size + (pit - ly * tile_size)
                 px_f = cute.Float32(px) + cute.Float32(0.5)
                 py_f = cute.Float32(py) + cute.Float32(0.5)
                 orig_p = pixel_map[prev_c + tid]
@@ -1064,6 +1068,7 @@ def _get_sparse_rast_fwd_call(
             jax.ShapeDtypeStruct((max(n_pix, 1) if save_bwd else 1,), jnp.int32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         n_pix=n_pix,
         n_at=n_at,
         tile_size=tile_size,
@@ -1111,6 +1116,7 @@ def _get_sparse_rast_bwd_call(
             jax.ShapeDtypeStruct((max(bg_elems, 1),), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         m_count=m_count,
         bg_elems=bg_elems,
         n_at=n_at,
@@ -1490,8 +1496,9 @@ def _contrib_dense_kernel(
     ty = tile_local // tiles_x
     tx = tile_local - ty * tiles_x
 
-    px = tx * tile_size + (tid % tile_size)
-    py = ty * tile_size + (tid // tile_size)
+    ly = tid // tile_size
+    px = tx * tile_size + (tid - ly * tile_size)
+    py = ty * tile_size + ly
     in_img = (tid < tile_size * tile_size) and (px < width) and (py < height)
     pix_idx = (img_id * height + py) * width + px
     px_f = cute.Float32(px) + cute.Float32(0.5)
@@ -1564,7 +1571,7 @@ def _contrib_dense_kernel(
                                 if cutlass.const_expr(mode == 1):
                                     if cnt < k_cap:
                                         gid = (
-                                            (g % n_gauss)
+                                            (g - (g // n_gauss) * n_gauss)
                                             if cutlass.const_expr(modulo_n_gauss)
                                             else g
                                         )
@@ -1648,7 +1655,7 @@ def _contrib_dense_kernel(
             for s in cutlass.range_constexpr(k_cap):
                 raw_g = tk_ids[s]
                 out_ids[pix_idx * k_cap + s] = (
-                    (raw_g % n_gauss)
+                    (raw_g - (raw_g // n_gauss) * n_gauss)
                     if (cutlass.const_expr(modulo_n_gauss) and raw_g >= 0)
                     else raw_g
                 )
@@ -1724,8 +1731,9 @@ def _contrib_sparse_kernel(
             orig_p = cutlass.Int32(0)
             if active_pix:
                 pit = s_pits[tid]
-                py = ty * tile_size + (pit // tile_size)
-                px = tx * tile_size + (pit % tile_size)
+                ly = pit // tile_size
+                py = ty * tile_size + ly
+                px = tx * tile_size + (pit - ly * tile_size)
                 px_f = cute.Float32(px) + cute.Float32(0.5)
                 py_f = cute.Float32(py) + cute.Float32(0.5)
                 if cutlass.const_expr(mode == 1):
@@ -1796,7 +1804,7 @@ def _contrib_sparse_kernel(
                                         if cutlass.const_expr(mode == 1):
                                             if cnt < k_cap:
                                                 gid = (
-                                                    (g % n_gauss)
+                                                    (g - (g // n_gauss) * n_gauss)
                                                     if cutlass.const_expr(modulo_n_gauss)
                                                     else g
                                                 )
@@ -1880,7 +1888,7 @@ def _contrib_sparse_kernel(
                     for s in cutlass.range_constexpr(k_cap):
                         raw_g = tk_ids[s]
                         out_ids[op_out * k_cap + s] = (
-                            (raw_g % n_gauss)
+                            (raw_g - (raw_g // n_gauss) * n_gauss)
                             if (cutlass.const_expr(modulo_n_gauss) and raw_g >= 0)
                             else raw_g
                         )
@@ -2023,6 +2031,7 @@ def _get_contrib_dense_call(
             jax.ShapeDtypeStruct((max(pixels * k_cap, 1) if mode != 0 else 1,), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         n_images=n_images,
         width=width,
         height=height,
@@ -2064,6 +2073,7 @@ def _get_contrib_sparse_call(
             jax.ShapeDtypeStruct((max(n_pix * k_cap, 1) if mode != 0 else 1,), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         n_at=n_at,
         tile_size=tile_size,
         tiles_x=tiles_x,
@@ -2829,6 +2839,7 @@ def _get_indices_in_range_call(
             jax.ShapeDtypeStruct((o_n,), jnp.int32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         range_start=range_start,
         range_end=range_end,
         n_images=n_images,

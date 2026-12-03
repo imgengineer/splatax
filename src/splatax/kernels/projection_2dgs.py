@@ -56,7 +56,7 @@ def _proj_2dgs_fwd_kernel(
     if run_entry:
         bc = idx // n_gauss
         b = bc // n_cams
-        n = idx % n_gauss
+        n = idx - bc * n_gauss
         bn = b * n_gauss + n
 
         vm_b = bc * 16
@@ -196,7 +196,7 @@ def _proj_2dgs_fwd_kernel(
         elif cutlass.const_expr(packed_mode == 2):
             slot = in_slots[idx] - cutlass.Int32(1)
             out_b[slot] = b
-            out_c[slot] = bc % n_cams
+            out_c[slot] = bc - b * n_cams
             out_g[slot] = n
             out_radii[slot * 2] = rx
             out_radii[slot * 2 + 1] = ry
@@ -280,8 +280,8 @@ def _proj_2dgs_bwd_kernel(
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
-    lane = tid % 32
-    warp = tid // 32
+    lane = tid & 31
+    warp = tid >> 5
     idx = bidx * 256 + tid
 
     smem = SmemAllocator()
@@ -325,7 +325,7 @@ def _proj_2dgs_bwd_kernel(
         else:
             bc = idx // n_gauss
             b = bc // n_cams
-            n = idx % n_gauss
+            n = idx - bc * n_gauss
         bn = b * n_gauss + n
         has_grad = False
         vmx = cute.Float32(0.0)
@@ -880,6 +880,7 @@ def _get_proj_2dgs_fwd_call(
             jax.ShapeDtypeStruct((geom_n * 3,), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         n_total=n_total,
         n_cams=n_cams,
         n_gauss=n_gauss,
@@ -916,6 +917,7 @@ def _get_proj_2dgs_bwd_call(
             jax.ShapeDtypeStruct((gvm_alloc,), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         n_total=n_total,
         bn_count=bn_count,
         bc_count=bc_count,

@@ -48,7 +48,7 @@
 
 **环境要求**：
 - **Python**：`>= 3.12`
-- **默认 GPU 加速环境（Linux + CUDA 13）**：默认直接安装 `jax[cuda13]>=0.12.1` 与 `nvidia-cutlass-dsl[cu13]>=4.8.0`（完整启用 CuTe DSL 与 Pallas Mosaic GPU 后端），以及 `flax>=0.12.12`、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等组件
+- **默认 GPU 加速环境（Linux + CUDA 13）**：默认直接安装 `jax[cuda13]>=0.12.1` 与 `nvidia-cutlass-dsl[cu13]>=4.9.0`（完整启用 CuTe DSL 与 Pallas Mosaic GPU 后端），以及 `flax>=0.12.12`、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等组件
 - **特殊无 GPU 环境（CPU / macOS）**：macOS 安装时自动选择 CPU `jax`（运行 Pure JAX 后端）；无 GPU 的 Linux 机器可按下方说明以 `--no-deps` 安装 CPU 版本，或通过 `JAX_PLATFORMS=cpu` 强制运行于 CPU
 
 推荐通过 [uv](https://docs.astral.sh/uv/) 从源码安装：

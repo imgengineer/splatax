@@ -42,7 +42,7 @@ dependencies = [
     "grain>=0.2.19",
     "jax[cuda13]>=0.12.1; sys_platform == 'linux'",
     "jax>=0.12.1; sys_platform != 'linux'",
-    "nvidia-cutlass-dsl[cu13]>=4.8.0; sys_platform == 'linux'",
+    "nvidia-cutlass-dsl[cu13]>=4.9.0; sys_platform == 'linux'",
     "optax>=0.2.8",
     "orbax-checkpoint>=0.12.12",
     "pillow>=12.3.0",

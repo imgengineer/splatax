@@ -126,6 +126,90 @@ def _st_global_v4_f32(ptr, v0, v1, v2, v3, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _st_global_v4_f32_cs(ptr, v0, v1, v2, v3, *, loc=None, ip=None):
+    """Store 4 float32s (16 bytes) streamingly via st.global.cs.v4.f32."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_v4_f32(ptr, *, loc=None, ip=None):
+    """Load 4 float32s (16 bytes) via a single 128-bit ld.global.v4.f32."""
+    f32_ty = cutlass.Float32.mlir_type
+    st_ty = ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [1], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [2], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_v4_f32_cs(ptr, *, loc=None, ip=None):
+    """Load 4 float32s (16 bytes) streamingly via ld.global.cs.v4.f32."""
+    f32_ty = cutlass.Float32.mlir_type
+    st_ty = ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [1], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [2], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_v2_f32(ptr, *, loc=None, ip=None):
+    """Load 2 float32s (8 bytes) via a single 64-bit ld.global.v2.f32."""
+    f32_ty = cutlass.Float32.mlir_type
+    st_ty = ir.Type.parse("!llvm.struct<(f32, f32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+        "ld.global.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _ld_global_v4_i32(ptr, *, loc=None, ip=None):
     """Load 4 32-bit integers (16 bytes) via a single 128-bit ld.global.v4.b32."""
     i32_ty = cutlass.Int32.mlir_type
@@ -234,19 +318,25 @@ _CUTLASS_JAX_RULES_INSTALLED = False
 
 
 def install_cutlass_jax_rules() -> bool:
-    """Register ``jax.vmap`` and ``jax.shard_map`` VMA rules on ``cutlass_call_inner_p``.
+    """Register JAX 0.12 ``shard_map`` VMA propagation on ``cutlass_call_inner_p``.
 
-    NVIDIA CUTLASS DSL 4.8 leaves ``cutlass_call_inner_p`` with a stub vmap rule
-    that raises ``NotImplementedError`` and an abstract_eval that drops JAX 0.12
-    varying manual axis types (breaking ``custom_vjp`` inside ``jax.shard_map``).
-    This idempotent hook installs:
-    1. VMA-preserving ``abstract_eval`` propagating the union of input varying axes.
-    2. A sequential ``jax.lax.scan`` batching rule enabling ``jax.vmap`` (fwd + bwd).
+    NVIDIA CUTLASS DSL 4.9 adds native ``vmap_method`` batching and effectful
+    ``has_side_effect`` support on ``cutlass_call_inner_p``, but its abstract
+    eval still drops JAX 0.12 varying manual axis types (breaking ``custom_vjp``
+    inside ``jax.shard_map(check_vma=True)``).
+
+    This idempotent hook installs a VMA-preserving ``def_effectful_abstract_eval``
+    that preserves CUTLASS 4.9's ``_CUTLASS_CALL_EFFECT`` while propagating the
+    union of input varying manual axes. On CUTLASS DSL < 4.9 (where ``cutlass_call``
+    lacks ``vmap_method``), it also falls back to installing a sequential
+    ``jax.lax.scan`` batching rule.
     """
     global _CUTLASS_JAX_RULES_INSTALLED
     if _CUTLASS_JAX_RULES_INSTALLED:
         return True
     try:
+        import inspect
+
         import jax
         from cutlass.jax import primitive as cprim
         from jax._src import core as jax_core
@@ -258,7 +348,9 @@ def install_cutlass_jax_rules() -> bool:
     if prim is None:
         return False
 
-    def _vma_abstract_eval(*avals_in, output_shape_dtype_flat, **__):
+    side_effect_token = getattr(cprim, "_CUTLASS_CALL_EFFECT", None)
+
+    def _vma_abstract_eval(*avals_in, output_shape_dtype_flat, spec=None, **__):
         varying = frozenset().union(*(a.mat.varying for a in avals_in if hasattr(a, "mat")))
         if varying:
             sharding = next(
@@ -270,34 +362,54 @@ def install_cutlass_jax_rules() -> bool:
                 jax_core.get_cur_mesh_sharding(),
             )
             mat = jax_core.ManualAxisType(varying=varying)
-            return [
+            outputs = [
                 jax_core.ShapedArray(x.shape, x.dtype, sharding=sharding, manual_axis_type=mat)
                 for x in output_shape_dtype_flat
             ]
-        return [jax_core.ShapedArray(x.shape, x.dtype) for x in output_shape_dtype_flat]
-
-    def _cutlass_vmap_rule(vector_arg_values, batch_axes, **params):
-        axis_size = next(
-            arg.shape[bdim] for arg, bdim in zip(vector_arg_values, batch_axes) if bdim is not None
+        else:
+            outputs = [jax_core.ShapedArray(x.shape, x.dtype) for x in output_shape_dtype_flat]
+        effs = (
+            {side_effect_token}
+            if side_effect_token is not None and getattr(spec, "has_side_effect", False)
+            else set()
         )
-        moved_args = [
-            arg if bdim is None else batching.moveaxis(arg, bdim, 0)
-            for arg, bdim in zip(vector_arg_values, batch_axes)
-        ]
-        mapped_flags = [bdim is not None for bdim in batch_axes]
-        mapped_only = [a for a, m in zip(moved_args, mapped_flags) if m]
+        return outputs, effs
 
-        def _scan_body(_, xs):
-            it = iter(xs)
-            sl_args = [next(it) if m else a for a, m in zip(moved_args, mapped_flags)]
-            outs = prim.bind(*sl_args, **params)
-            return None, outs
+    prim.def_effectful_abstract_eval(_vma_abstract_eval)
 
-        _, stacked_outs = jax.lax.scan(_scan_body, None, mapped_only, length=axis_size)
-        return stacked_outs, [0] * len(stacked_outs)
+    # CUTLASS DSL >= 4.9 provides native vmap_method support on cutlass_call;
+    # only install the legacy batcher monkey-patch on older versions.
+    cutlass_call_fn = getattr(cprim, "cutlass_call", None)
+    has_native_vmap = (
+        cutlass_call_fn is not None
+        and "vmap_method" in inspect.signature(cutlass_call_fn).parameters
+    )
+    if not has_native_vmap:
 
-    prim.def_abstract_eval(_vma_abstract_eval)
-    batching.primitive_batchers[prim] = _cutlass_vmap_rule
+        def _cutlass_vmap_rule(vector_arg_values, batch_axes, **params):
+            axis_size = next(
+                arg.shape[bdim]
+                for arg, bdim in zip(vector_arg_values, batch_axes)
+                if bdim is not None
+            )
+            moved_args = [
+                arg if bdim is None else batching.moveaxis(arg, bdim, 0)
+                for arg, bdim in zip(vector_arg_values, batch_axes)
+            ]
+            mapped_flags = [bdim is not None for bdim in batch_axes]
+            mapped_only = [a for a, m in zip(moved_args, mapped_flags) if m]
+
+            def _scan_body(_, xs):
+                it = iter(xs)
+                sl_args = [next(it) if m else a for a, m in zip(moved_args, mapped_flags)]
+                outs = prim.bind(*sl_args, **params)
+                return None, outs
+
+            _, stacked_outs = jax.lax.scan(_scan_body, None, mapped_only, length=axis_size)
+            return stacked_outs, [0] * len(stacked_outs)
+
+        batching.primitive_batchers[prim] = _cutlass_vmap_rule
+
     _CUTLASS_JAX_RULES_INSTALLED = True
     return True
 

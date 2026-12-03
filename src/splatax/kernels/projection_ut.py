@@ -75,7 +75,7 @@ def _proj_ut_pinhole_kernel(
     if idx < n_total:
         bc = idx // n_gauss
         b = bc // n_cams
-        n = idx % n_gauss
+        n = idx - bc * n_gauss
         bn = b * n_gauss + n
 
         qw = quats[bn * 4]
@@ -427,6 +427,7 @@ def _get_proj_ut_pinhole_call(
             jax.ShapeDtypeStruct((n_total if calc_comp else 1,), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         n_total=n_total,
         n_cams=n_cams,
         n_gauss=n_gauss,
@@ -1016,7 +1017,7 @@ def _proj_ut_general_kernel(
     if idx < n_total:
         bc = idx // n_gauss
         b = bc // n_cams
-        n = idx % n_gauss
+        n = idx - bc * n_gauss
         bn = b * n_gauss + n
 
         eps_f = cute.Float32(1.1920929e-7)
@@ -1684,6 +1685,7 @@ def _get_proj_ut_general_call(
             jax.ShapeDtypeStruct((n_total if calc_comp else 1,), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         n_total=n_total,
         n_cams=n_cams,
         n_gauss=n_gauss,

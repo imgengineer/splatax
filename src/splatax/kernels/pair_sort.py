@@ -69,8 +69,18 @@ def _histogram(
             counters[tid] = cutlass.Int32(0)
         cute.arch.sync_threads()
 
+        is_u16: cutlass.Constexpr = keys.element_type in (cutlass.Uint16, cutlass.Int16)
         use_v4: cutlass.Constexpr = keys.element_type in (cutlass.Uint32, cutlass.Int32)
-        if use_v4 and first + _BLOCK_PAIRS <= count:
+        if is_u16 and first + _BLOCK_PAIRS <= count:
+            for k in cutlass.range_constexpr(_ITEMS // 8):
+                w0, w1, w2, w3 = _ld_global_v4_i32(keys.iterator + first + (k * _THREADS + tid) * 8)
+                for wv in (w0, w1, w2, w3):
+                    wu = cutlass.Uint32(wv)
+                    d0 = (cutlass.Int32(wu & cutlass.Uint32(0xFFFF)) >> shift) & mask
+                    d1 = (cutlass.Int32(wu >> cutlass.Uint32(16)) >> shift) & mask
+                    cute.arch.atomic_add(counters.iterator + d0, cutlass.Int32(1))
+                    cute.arch.atomic_add(counters.iterator + d1, cutlass.Int32(1))
+        elif use_v4 and first + _BLOCK_PAIRS <= count:
             for k in cutlass.range_constexpr(_ITEMS // 4):
                 k0, k1, k2, k3 = _ld_global_v4_i32(keys.iterator + first + (k * _THREADS + tid) * 4)
                 for kv in (k0, k1, k2, k3):
@@ -80,7 +90,10 @@ def _histogram(
             for k in cutlass.range_constexpr(_ITEMS):
                 i = first + k * _THREADS + tid
                 if i < count:
-                    digit = (cutlass.Int32(cutlass.Uint32(keys[i])) >> shift) & mask
+                    ku = cutlass.Uint32(keys[i])
+                    if cutlass.const_expr(is_u16):
+                        ku = ku & cutlass.Uint32(0xFFFF)
+                    digit = (cutlass.Int32(ku) >> shift) & mask
                     cute.arch.atomic_add(counters.iterator + digit, cutlass.Int32(1))
 
         cute.arch.sync_threads()
@@ -92,7 +105,7 @@ def _histogram(
 def _exclusive_scan(value, shared):
     """Block-wide exclusive scan of one value per thread; returns (prefix, total)."""
     tid, _, _ = cute.arch.thread_idx()
-    lane, warp = tid % 32, tid // 32
+    lane, warp = tid & 31, tid >> 5
     inclusive = value
     for level in cutlass.range_constexpr(5):
         neighbor = cute.arch.shuffle_sync_up(inclusive, 1 << level)
@@ -124,7 +137,7 @@ def _exclusive_scan(value, shared):
 def _exclusive_scan_2(val0, val1, shared0, shared1):
     """Fused block-wide exclusive scan of two values per thread using two CTA barriers."""
     tid, _, _ = cute.arch.thread_idx()
-    lane, warp = tid % 32, tid // 32
+    lane, warp = tid & 31, tid >> 5
     inc0 = val0
     inc1 = val1
     for level in cutlass.range_constexpr(5):
@@ -230,14 +243,14 @@ def _scatter(
     """Write the block's pairs to their stable positions for this digit."""
     tid, _, _ = cute.arch.thread_idx()
     block, _, _ = cute.arch.block_idx()
-    lane, warp = tid % 32, tid // 32
+    lane, warp = tid & 31, tid >> 5
     radix = 1 << digit_bits
     mask = radix - 1
     n_wc: cutlass.Constexpr = _WARPS * radix
     smem = SmemAllocator()
     shared = smem.allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
     shared_out = smem.allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
-    warp_counts = smem.allocate_tensor(cutlass.Int32, cute.make_layout(n_wc), byte_alignment=16)
+    warp_counts = smem.allocate_tensor(cutlass.Uint16, cute.make_layout(n_wc), byte_alignment=16)
     block_offsets = smem.allocate_tensor(cutlass.Int32, cute.make_layout(radix))
     out_minus_blk = smem.allocate_tensor(cutlass.Int32, cute.make_layout(radix))
     staged_keys = smem.allocate_tensor(
@@ -252,7 +265,7 @@ def _scatter(
         for idx in cutlass.range_constexpr((n_wc + _THREADS - 1) // _THREADS):
             pos = idx * _THREADS + tid
             if pos < n_wc:
-                warp_counts[pos] = cutlass.Int32(0)
+                warp_counts[pos] = cutlass.Uint16(0)
         cute.arch.sync_threads()
 
         own_keys = cute.make_rmem_tensor(_WARP_ROUNDS, keys.element_type)
@@ -262,6 +275,7 @@ def _scatter(
         below = cute.arch.lanemask_lt()
         w_off = warp * radix
         is_full = first + _BLOCK_PAIRS <= count
+        is_u16: cutlass.Constexpr = keys.element_type in (cutlass.Uint16, cutlass.Int16)
 
         if is_full:
             for r in cutlass.range_constexpr(_WARP_ROUNDS):
@@ -269,14 +283,19 @@ def _scatter(
                 k_val = keys[i]
                 own_keys[r] = k_val
                 own_values[r] = values[i]
-                digit = (cutlass.Int32(cutlass.Uint32(k_val)) >> shift) & mask
+                ku = cutlass.Uint32(k_val)
+                if cutlass.const_expr(is_u16):
+                    ku = ku & cutlass.Uint32(0xFFFF)
+                digit = (cutlass.Int32(ku) >> shift) & mask
                 digits[r] = digit
                 peers = cute.arch.match_sync(0xFFFFFFFF, digit, "any")
-                base = warp_counts[w_off + digit]
+                base = cutlass.Int32(warp_counts[w_off + digit])
                 ranks[r] = base + cutlass.Int32(cute.arch.popc(peers & below))
                 cute.arch.sync_warp()
                 if (peers & below) == 0:
-                    warp_counts[w_off + digit] = base + cutlass.Int32(cute.arch.popc(peers))
+                    warp_counts[w_off + digit] = cutlass.Uint16(
+                        base + cutlass.Int32(cute.arch.popc(peers))
+                    )
                 cute.arch.sync_warp()
         else:
             for r in cutlass.range_constexpr(_WARP_ROUNDS):
@@ -286,18 +305,23 @@ def _scatter(
                     k_val = keys[i]
                     own_keys[r] = k_val
                     own_values[r] = values[i]
-                    digit = (cutlass.Int32(cutlass.Uint32(k_val)) >> shift) & mask
+                    ku = cutlass.Uint32(k_val)
+                    if cutlass.const_expr(is_u16):
+                        ku = ku & cutlass.Uint32(0xFFFF)
+                    digit = (cutlass.Int32(ku) >> shift) & mask
                 digits[r] = digit
                 peers = cute.arch.match_sync(0xFFFFFFFF, digit, "any")
                 rank = cutlass.Int32(0)
                 base = cutlass.Int32(0)
                 if digit >= 0:
-                    base = warp_counts[w_off + digit]
+                    base = cutlass.Int32(warp_counts[w_off + digit])
                     rank = base + cutlass.Int32(cute.arch.popc(peers & below))
                 ranks[r] = rank
                 cute.arch.sync_warp()
                 if digit >= 0 and (peers & below) == 0:
-                    warp_counts[w_off + digit] = base + cutlass.Int32(cute.arch.popc(peers))
+                    warp_counts[w_off + digit] = cutlass.Uint16(
+                        base + cutlass.Int32(cute.arch.popc(peers))
+                    )
                 cute.arch.sync_warp()
         cute.arch.sync_threads()
 
@@ -306,8 +330,8 @@ def _scatter(
         glob_tot = cutlass.Int32(0)
         if tid < radix:
             for w in cutlass.range_constexpr(_WARPS):
-                pairs = warp_counts[w * radix + tid]
-                warp_counts[w * radix + tid] = total
+                pairs = cutlass.Int32(warp_counts[w * radix + tid])
+                warp_counts[w * radix + tid] = cutlass.Uint16(total)
                 total += pairs
             glob_tot = digit_totals[tid]
         p_blk, p_out = _exclusive_scan_2(total, glob_tot, shared, shared_out)
@@ -319,14 +343,17 @@ def _scatter(
         if is_full:
             for r in cutlass.range_constexpr(_WARP_ROUNDS):
                 d_r = digits[r]
-                slot = block_offsets[d_r] + warp_counts[w_off + d_r] + ranks[r]
+                slot = block_offsets[d_r] + cutlass.Int32(warp_counts[w_off + d_r]) + ranks[r]
                 staged_keys[slot] = own_keys[r]
                 staged_values[slot] = own_values[r]
             cute.arch.sync_threads()
             for k in cutlass.range_constexpr(_ITEMS):
                 slot = k * _THREADS + tid
                 key = staged_keys[slot]
-                d_s = (cutlass.Int32(cutlass.Uint32(key)) >> shift) & mask
+                ku = cutlass.Uint32(key)
+                if cutlass.const_expr(is_u16):
+                    ku = ku & cutlass.Uint32(0xFFFF)
+                d_s = (cutlass.Int32(ku) >> shift) & mask
                 position = out_minus_blk[d_s] + slot
                 sorted_keys[position] = key
                 sorted_values[position] = staged_values[slot]
@@ -334,7 +361,7 @@ def _scatter(
             for r in cutlass.range_constexpr(_WARP_ROUNDS):
                 d_r = digits[r]
                 if d_r >= 0:
-                    slot = block_offsets[d_r] + warp_counts[w_off + d_r] + ranks[r]
+                    slot = block_offsets[d_r] + cutlass.Int32(warp_counts[w_off + d_r]) + ranks[r]
                     staged_keys[slot] = own_keys[r]
                     staged_values[slot] = own_values[r]
             cute.arch.sync_threads()
@@ -343,7 +370,10 @@ def _scatter(
                 slot = k * _THREADS + tid
                 if slot < size:
                     key = staged_keys[slot]
-                    d_s = (cutlass.Int32(cutlass.Uint32(key)) >> shift) & mask
+                    ku = cutlass.Uint32(key)
+                    if cutlass.const_expr(is_u16):
+                        ku = ku & cutlass.Uint32(0xFFFF)
+                    d_s = (cutlass.Int32(ku) >> shift) & mask
                     position = out_minus_blk[d_s] + slot
                     sorted_keys[position] = key
                     sorted_values[position] = staged_values[slot]
@@ -398,7 +428,12 @@ def _fill_tail_kernel(
     count = _pair_count(pair_count, max_pairs)
     base = count + block * _THREADS + tid
     if base < max_pairs:
-        sorted_keys[base] = cutlass.Uint32(0xFFFFFFFF)
+        if cutlass.const_expr(sorted_keys.element_type == cutlass.Int16):
+            sorted_keys[base] = cutlass.Int16(-1)
+        elif cutlass.const_expr(sorted_keys.element_type == cutlass.Uint16):
+            sorted_keys[base] = cutlass.Uint16(0xFFFF)
+        else:
+            sorted_keys[base] = cutlass.Uint32(0xFFFFFFFF)
         sorted_values[base] = cutlass.Int32(-1)
 
 
@@ -472,6 +507,7 @@ def _get_sort_call(
             jax.ShapeDtypeStruct((1 << digit_bits,), jnp.int32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         max_pairs=max_pairs,
         passes=passes,
         digit_bits=digit_bits,

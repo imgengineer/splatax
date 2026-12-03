@@ -152,7 +152,8 @@ def _infer_cute_pipeline(
         opacities = qso_packed[:, 7].astype(jnp.float32)
         comp = compress_sh3(colors_packed.reshape((-1, 16, 3)), opacities, sh_compression_mode)
 
-    radii, means2d, depths, conics, opacities, colors = infer_proj_sh_cute(
+    use_fused_aos = output_rgbt_f16
+    radii, means2d, depths, conics, opacities, colors_or_aos = infer_proj_sh_cute(
         means_planar,
         qso_packed,
         colors_packed,
@@ -168,7 +169,10 @@ def _infer_cute_pipeline(
         far_plane=far_plane,
         radius_clip=radius_clip,
         sh_compressed=comp,
+        return_aos=use_fused_aos,
     )
+    colors = colors_or_aos
+    packed_aos = colors_or_aos if use_fused_aos else None
     can_skip_tail = not bool(jax.config.jax_enable_x64)
     bg = None if background is None else jnp.asarray(background, dtype=jnp.float32).reshape(1, 3)
 
@@ -203,6 +207,7 @@ def _infer_cute_pipeline(
             background=bg,
             pair_count=pair_count,
             output_rgbt_f16=output_rgbt_f16,
+            packed_aos=packed_aos,
         )
 
     tw = (width + tile_size - 1) // tile_size
@@ -236,6 +241,7 @@ def _infer_cute_pipeline(
             flatten_ids,
             background=bg,
             pair_count=pair_count,
+            packed_aos=packed_aos,
         )
     return rasterize_to_pixels(
         means2d,

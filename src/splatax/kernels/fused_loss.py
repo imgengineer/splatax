@@ -90,9 +90,9 @@ def _copy_tiles(image, target, tiles, tid, x0, y0, c, width, height, uint8_targe
     """Start copying channel c of the image and target tiles (zero padded)."""
     rows = _THREADS // _IMAGE_W
     if tid < rows * _IMAGE_W:
-        col = tid % _IMAGE_W
-        gx = x0 + col - 2 * _RADIUS
         r = tid // _IMAGE_W
+        col = tid - r * _IMAGE_W
+        gx = x0 + col - 2 * _RADIUS
         while r < _IMAGE_H:
             gy = y0 + r - 2 * _RADIUS
             p = cutlass.Int32(c)
@@ -164,11 +164,17 @@ def _loss(
     )
     # Each pass's first row and column for this thread.
     row_groups = _STAT_W // _ROW_SUMS
-    sum_row, sum_col = tid // row_groups, tid % row_groups * _ROW_SUMS
-    stat_col, stat_row = tid % _STAT_W, tid // _STAT_W * _COLUMN_SUMS
+    sum_row = tid // row_groups
+    sum_col = (tid - sum_row * row_groups) * _ROW_SUMS
+    stat_row_grp = tid // _STAT_W
+    stat_col = tid - stat_row_grp * _STAT_W
+    stat_row = stat_row_grp * _COLUMN_SUMS
     blur_groups = _TILE_W // _ROW_PARTIALS
-    blur_row, blur_col = tid // blur_groups, tid % blur_groups * _ROW_PARTIALS
-    out_col, out_row = tid % _TILE_W, tid // _TILE_W * _COLUMN_PARTIALS
+    blur_row = tid // blur_groups
+    blur_col = (tid - blur_row * blur_groups) * _ROW_PARTIALS
+    out_row_grp = tid // _TILE_W
+    out_col = tid - out_row_grp * _TILE_W
+    out_row = out_row_grp * _COLUMN_PARTIALS
     stat_tasks = _STAT_W * ((_STAT_H + _COLUMN_SUMS - 1) // _COLUMN_SUMS)
     # Pixel values needed after the image tiles are overwritten.
     stat_pixels = cute.make_rmem_tensor((2, _COLUMN_SUMS), cutlass.Float32)
@@ -306,12 +312,12 @@ def _loss(
                     scale_bits = cute.max(scale_bits, h.float_bits(value) & 0x7FFFFFFF)
     for level in cutlass.range_constexpr(5):
         loss += cute.arch.shuffle_sync_bfly(loss, 16 >> level)
-    if tid % 32 == 0:
-        warp_loss[tid // 32] = loss
+    if (tid & 31) == 0:
+        warp_loss[tid >> 5] = loss
     if cutlass.const_expr(with_scale):
         scale_bits = cute.arch.warp_redux_sync(scale_bits, "max")
-        if tid % 32 == 0:
-            warp_scale[tid // 32] = scale_bits
+        if (tid & 31) == 0:
+            warp_scale[tid >> 5] = scale_bits
     cute.arch.sync_threads()
     if tid == 0:
         total = cute.Float32(0)
@@ -386,6 +392,7 @@ def _get_fused_loss_call(
             jax.ShapeDtypeStruct((blocks if with_scale else 1,), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         width=width,
         height=height,
         uint8_target=uint8_target,

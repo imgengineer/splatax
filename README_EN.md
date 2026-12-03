@@ -48,7 +48,7 @@ Full feature parity with upstream `gsplat 1.6.0`, engineered for JAX / XLA and C
 
 **Requirements**:
 - **Python**: `>= 3.12`
-- **Default GPU Stack (Linux + CUDA 13)**: Installs `jax[cuda13]>=0.12.1` and `nvidia-cutlass-dsl[cu13]>=4.8.0` by default (enabling both CuTe DSL and Pallas Mosaic GPU backends), alongside `flax>=0.12.12`, `grain>=0.2.19`, and `orbax-checkpoint>=0.12.12`
+- **Default GPU Stack (Linux + CUDA 13)**: Installs `jax[cuda13]>=0.12.1` and `nvidia-cutlass-dsl[cu13]>=4.9.0` by default (enabling both CuTe DSL and Pallas Mosaic GPU backends), alongside `flax>=0.12.12`, `grain>=0.2.19`, and `orbax-checkpoint>=0.12.12`
 - **CPU / Non-Linux Fallback**: macOS automatically resolves CPU `jax` (Pure JAX backend); CPU-only Linux machines without an NVIDIA GPU can either run with `JAX_PLATFORMS=cpu` or install without CUDA wheels as noted below
 
 Installing from source with [uv](https://docs.astral.sh/uv/) is recommended:

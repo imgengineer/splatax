@@ -404,6 +404,7 @@ def _get_lidar_count_call(
             jax.ShapeDtypeStruct((m_entries * 6,), jnp.int32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         m_entries=m_entries,
         n_el=n_el,
         n_az=n_az,
@@ -438,6 +439,7 @@ def _get_lidar_emit_call(
             jax.ShapeDtypeStruct((alloc_pairs,), jnp.int32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         m_entries=m_entries,
         n_gauss_per_img=n_gauss_per_img,
         n_az=n_az,
@@ -767,7 +769,7 @@ def _eval3d_lidar_fwd_kernel(
 
     img_id = tile_global // n_tiles_per_img
     b_idx = img_id // n_cameras
-    local_tile = tile_global % n_tiles_per_img
+    local_tile = tile_global - img_id * n_tiles_per_img
 
     elem_offset = tiles_pack_info[local_tile * 2]
     elem_count = tiles_pack_info[local_tile * 2 + 1]
@@ -839,7 +841,9 @@ def _eval3d_lidar_fwd_kernel(
                     flat_g = flatten_ids[batch_start + tid]
                     s_fgid[tid] = flat_g
                     if flat_g >= cutlass.Int32(0):
-                        bg_idx = b_idx * n_gauss_per_batch + (flat_g % n_gauss_per_batch)
+                        bg_idx = b_idx * n_gauss_per_batch + (
+                            flat_g - (flat_g // n_gauss_per_batch) * n_gauss_per_batch
+                        )
                         qw = quats[bg_idx * 4]
                         qx = quats[bg_idx * 4 + 1]
                         qy = quats[bg_idx * 4 + 2]
@@ -1063,7 +1067,7 @@ def _eval3d_lidar_bwd_kernel(
 
     img_id = tile_global // n_tiles_per_img
     b_idx = img_id // n_cameras
-    local_tile = tile_global % n_tiles_per_img
+    local_tile = tile_global - img_id * n_tiles_per_img
 
     elem_offset = tiles_pack_info[local_tile * 2]
     elem_count = tiles_pack_info[local_tile * 2 + 1]
@@ -1165,7 +1169,9 @@ def _eval3d_lidar_bwd_kernel(
                     flat_g = flatten_ids[start + chunk_start + tid]
                     s_fgid[tid] = flat_g
                     if flat_g >= cutlass.Int32(0):
-                        bg_idx = b_idx * n_gauss_per_batch + (flat_g % n_gauss_per_batch)
+                        bg_idx = b_idx * n_gauss_per_batch + (
+                            flat_g - (flat_g // n_gauss_per_batch) * n_gauss_per_batch
+                        )
                         qw = quats[bg_idx * 4]
                         qx = quats[bg_idx * 4 + 1]
                         qy = quats[bg_idx * 4 + 2]
@@ -1304,7 +1310,9 @@ def _eval3d_lidar_bwd_kernel(
                                     hit = True
 
                     if cute.arch.vote_any_sync(hit):
-                        bg_idx = b_idx * n_gauss_per_batch + (flat_g % n_gauss_per_batch)
+                        bg_idx = b_idx * n_gauss_per_batch + (
+                            flat_g - (flat_g // n_gauss_per_batch) * n_gauss_per_batch
+                        )
                         gm0 = cute.Float32(0.0)
                         gm1 = cute.Float32(0.0)
                         gm2 = cute.Float32(0.0)
@@ -1810,6 +1818,7 @@ def _get_eval3d_lidar_fwd_call(
             jax.ShapeDtypeStruct((n_pix,), jnp.int32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         n_images=n_images,
         n_cameras=n_cameras,
         n_gauss_per_batch=n_gauss_per_batch,
@@ -1861,6 +1870,7 @@ def _get_eval3d_lidar_bwd_call(
             jax.ShapeDtypeStruct((n_pix * 3 if compute_ray_grad else 1,), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         n_batches=n_batches,
         n_images=n_images,
         n_cameras=n_cameras,

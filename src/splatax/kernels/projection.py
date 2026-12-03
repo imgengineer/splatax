@@ -63,7 +63,7 @@ def _proj_3dgs_fwd_kernel(
     if run_entry:
         bc = idx // n_gauss
         b = bc // n_cams
-        n = idx % n_gauss
+        n = idx - bc * n_gauss
         bn = b * n_gauss + n
 
         # Load viewmat [4, 4]
@@ -261,7 +261,7 @@ def _proj_3dgs_fwd_kernel(
         elif cutlass.const_expr(packed_mode == 2):
             slot = in_slots[idx] - cutlass.Int32(1)
             out_b[slot] = b
-            out_c[slot] = bc % n_cams
+            out_c[slot] = bc - b * n_cams
             out_g[slot] = n
             out_radii[slot * 2] = cutlass.Int32(rx)
             out_radii[slot * 2 + 1] = cutlass.Int32(ry)
@@ -336,8 +336,8 @@ def _proj_3dgs_bwd_kernel(
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     idx = bidx * 256 + tid
-    lane = tid % 32
-    warp = tid // 32
+    lane = tid & 31
+    warp = tid >> 5
 
     vm_smem = SmemAllocator().allocate_tensor(
         cutlass.Float32, cute.make_layout(8 * 12 if compute_cam_grad else 1)
@@ -409,7 +409,7 @@ def _proj_3dgs_bwd_kernel(
             else:
                 bc = idx // n_gauss
                 b = bc // n_cams
-                n = idx % n_gauss
+                n = idx - bc * n_gauss
             bn = b * n_gauss + n
             vm_b = bc * 16
             R00 = viewmats[vm_b]
@@ -1129,6 +1129,7 @@ def _get_proj_fwd_call(
             jax.ShapeDtypeStruct((geom_n if (calc_comp and packed_mode != 1) else 1,), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         n_total=n_total,
         n_cams=n_cams,
         n_gauss=n_gauss,
@@ -1179,6 +1180,7 @@ def _get_proj_bwd_call(
             jax.ShapeDtypeStruct((gvm_alloc,), jnp.float32),
         ),
         use_static_tensors=True,
+        vmap_method="sequential",
         bn_count=bn_count,
         bc_count=bc_count,
         n_total=n_total,
