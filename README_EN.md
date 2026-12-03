@@ -16,7 +16,7 @@
   <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square&labelColor=0F172A">
 </p>
 
-[简体中文](https://github.com/imgengineer/splatax/blob/main/README.md) | **English** | [Changelog](https://github.com/imgengineer/splatax/blob/main/CHANGELOG.md)
+[简体中文](https://github.com/imgengineer/splatax/blob/main/README.md) | **English** | [Mip-NeRF 360 Eval](https://github.com/imgengineer/splatax/blob/main/docs/eval.md) | [Changelog](https://github.com/imgengineer/splatax/blob/main/CHANGELOG.md)
 
 </div>
 
@@ -42,7 +42,7 @@ Full feature parity with upstream `gsplat 1.6.0`, engineered for JAX / XLA and C
   - **3DGUT / Eval3D**: Pinhole, orthographic, fisheye, F-Theta, external windshield distortion, rolling shutter, per-ray gradients, and ray-normal outputs.
   - **Dynamic 4DGS (G-SHARP)**: `HexPlaneField`, `DeformNetwork`, `DynamicStrategy`, and dynamic surgical-scene reconstruction under `splatax.contrib.dynamic`.
   - **Spinning LiDAR**: Native `camera_model="lidar"` rolling-shutter rendering, `RGB-Ed` / hit-distance modes, and `lidar_distance_loss`.
-- **Zero-Copy `@jax.jit` Training, Evaluation & Tooling**: Flax NNX `Trainer` (`donate_argnums` with `ENTRY_copy=0`, bounded LRU JIT cache, async `grain` prefetch & non-blocking logging, exponential `means_lr` decay, SE(3) `pose_opt`, `BilateralGrid` / `PPISP` appearance compensation, sparse depth supervision, validation PSNR/SSIM/LPIPS evaluation, and `orbax-checkpoint` save/resume), capacity bucketing (`BucketedSplats` with zero-flush Default/MCMC fusion), full-model COLMAP (`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`/`OPENCV_FISHEYE`/`FULL_OPENCV` undistortion, scene normalization, train/val split & sparse depth) and EndoNeRF loaders, `SelectiveAdam`, fused SE(3) geometry ops, PLY/SPLAT/PNG compression & export, interactive Viser viewer, `splatax.profile`, and reproducible benchmark suite ([examples/benchmarks/](https://github.com/imgengineer/splatax/tree/main/examples/benchmarks)).
+- **Zero-Copy `@jax.jit` Training, Evaluation & Tooling**: Flax NNX `Trainer` (`donate_argnums` with `ENTRY_copy=0`, bounded LRU JIT cache, async `grain` prefetch & non-blocking logging, exponential `means_lr` decay, SE(3) `pose_opt`, `BilateralGrid` / `PPISP` appearance compensation, sparse depth supervision, validation PSNR/SSIM/LPIPS evaluation, and `orbax-checkpoint` save/resume), quarter-octave capacity bucketing (`BucketedSplats` with in-bucket single-pass GPU gather densification for both `DefaultStrategy` and `MCMCStrategy` — zero XLA recompilation and zero VRAM doubling), adaptive `max_isects` intersection buffers, O(N log N) host `cKDTree` zero-GPU-spike scale initialization, full-model COLMAP (`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`/`OPENCV_FISHEYE`/`FULL_OPENCV` undistortion, scene normalization, train/val split & sparse depth) and EndoNeRF loaders, `SelectiveAdam`, fused SE(3) geometry ops, PLY/SPLAT/PNG compression & export, interactive Viser viewer, `splatax.profile`, and full reproducible Mip-NeRF 360 benchmark suite ([docs/eval.md](https://github.com/imgengineer/splatax/blob/main/docs/eval.md), [examples/benchmarks/](https://github.com/imgengineer/splatax/tree/main/examples/benchmarks)).
 
 ## Installation
 
@@ -86,6 +86,45 @@ Control the active execution backend at runtime via `SPLATAX_BACKEND`:
 
 Measured on an idle **NVIDIA RTX 5090 (`sm_120a`)** (`Python 3.12`, `jax[cuda13] >= 0.12.1`, `flax >= 0.12.12`, `nvidia-cutlass-dsl[cu13] >= 4.8.0`, `tile_size=16`, `SH degree=3`):
 
+### Mip-NeRF 360 End-to-End Evaluation (7-Scene Mean, Matching [gsplat eval.html](https://docs.gsplat.studio/main/tests/eval.html))
+
+Full reproduction across all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; pretrained AlexNet LPIPS, isolated train and eval processes). See **[docs/eval.md](https://github.com/imgengineer/splatax/blob/main/docs/eval.md)** for all **12 per-scene breakdown tables** and protocol details.
+
+#### 3DGS Default (7k & 30k)
+
+| Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ | #GS (M) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `inria-7k` *(TITAN RTX)* | 27.23 | 0.829 | 0.204 | 7.73 | 6m06s | 2.37 |
+| `gsplat-7k` *(TITAN RTX)* | 27.21 | 0.831 | 0.202 | 4.14 | 5m35s | 2.39 |
+| **`splatax-7k` *(RTX 5090)*** | **27.09** | **0.830** | **0.208** | **2.49** | **1m09s** | **2.21** |
+| `inria-30k` *(TITAN RTX)* | 28.95 | 0.870 | 0.138 | 8.95 | 37m13s | 3.19 |
+| `gsplat-30k (1 GPU)` *(TITAN RTX)* | 28.95 | 0.870 | 0.135 | 5.58 | 35m50s | 3.25 |
+| **`splatax-30k (1 GPU)` *(RTX 5090)*** | **29.03** | **0.871** | **0.141** | **3.17** | **3m52s** | **2.99** |
+
+#### Feature Ablation (30k, vs. Upstream A100 Baseline)
+
+| Feature | splatax PSNR | gsplat PSNR | splatax SSIM | gsplat SSIM | splatax LPIPS | gsplat LPIPS | splatax #GS | splatax Mem (GB) | gsplat Mem | splatax Time (min) | gsplat Time (A100) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **default settings** | **29.03** | 29.00 | **0.871** | 0.87 | **0.141** | 0.14 | 2,985,266 | **3.17** | 5.62 | **3.87** | 19.39 |
+| **absgrad** | **29.05** | 29.11 | **0.877** | 0.88 | **0.127** | 0.12 | 2,519,587 | **2.79** | 4.40 | **3.52** | 18.10 |
+| **antialiased** | **28.92** | 29.03 | **0.869** | 0.87 | **0.146** | 0.14 | 3,365,932 | **3.60** | 5.87 | **3.78** | 19.52 |
+| **mcmc (1 mill)** | **28.88** | 29.18 | **0.862** | 0.87 | **0.158** | 0.14 | 1,000,000 | **1.35** | 1.98 | **2.15** | 15.42 |
+| **mcmc (2 mill)** | **29.28** | 29.53 | **0.873** | 0.88 | **0.139** | 0.13 | 2,000,000 | **2.24** | 3.43 | **3.33** | 21.79 |
+| **mcmc (3 mill)** | **29.43** | 29.65 | **0.878** | 0.89 | **0.131** | 0.12 | 3,000,000 | **3.16** | 4.99 | **4.39** | 27.63 |
+| **absgrad & antialiased** | **29.13** | 29.14 | **0.878** | 0.88 | **0.128** | 0.13 | 2,825,278 | **3.14** | 4.57 | **3.58** | 18.43 |
+| **mcmc & antialiased** | **28.81** | 29.23 | **0.859** | 0.87 | **0.165** | 0.14 | 1,000,000 | **1.34** | 2.00 | **2.08** | 15.75 |
+
+#### 2DGS (30k, vs. Upstream RTX 4090 Baseline)
+
+| Configuration | Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| No Regularization | `inria-30k` *(RTX 4090)* | 28.73 | 0.860 | 0.148 | 3.73 | 22m16s |
+| No Regularization | `gsplat-30k` *(RTX 4090)* | 28.76 | 0.867 | 0.145 | 3.70 | 15m44s |
+| **No Regularization** | **`splatax-30k` *(RTX 5090)*** | **28.77** | **0.864** | **0.149** | **2.96** | **4m26s** |
+| Normal + Distortion Reg | `inria-30k` *(RTX 4090)* | 28.05 | 0.848 | 0.186 | 3.76 | 22m06s |
+| Normal + Distortion Reg | `gsplat-30k` *(RTX 4090)* | 27.80 | 0.842 | 0.169 | 3.61 | 16m44s |
+| **Normal + Distortion Reg** | **`splatax-30k` *(RTX 5090)*** | **28.50** | **0.861** | **0.152** | **3.14** | **4m42s** |
+
 ### End-to-End `Trainer` Single Step (L1 + SSIM + Fused 6-Tensor `SelectiveAdam` + Strategy Stats, 1280×720)
 
 | Mode & Scene | Step | CuTe DSL (`min / med`) | Pallas Mosaic GPU (`min / med`) | CuTe Throughput (`med`) |
@@ -115,9 +154,10 @@ Run standalone training evaluation, reproducible benchmarks, or built-in kernel 
 uv run splatax-train /path/to/colmap --mode 3dgs --strategy mcmc --normalize --test-every 8 \
   --means-lr-final 1.6e-6 --checkpoint-dir results/ckpts --output splats.ply
 
-# Reproducible throughput / inference benchmarks & Mip-NeRF 360 dataset benchmark runner
+# Reproducible throughput / inference benchmarks & full Mip-NeRF 360 evaluation suite
 uv run python examples/benchmarks/bench_throughput.py --quick
 uv run python examples/benchmarks/bench_dataset.py --synthetic --steps 200
+uv run python examples/benchmarks/eval_m360.py --mode run-configs --configs default --data-root /path/to/MipNerf360
 
 # Inspect built-in profiler CLI options
 uv run splatax-profile --help
@@ -171,7 +211,7 @@ We provide a collection of self-contained scripts under [`examples/`](https://gi
 - **[Train on NCore v4 & Autonomous-Driving Captures](https://github.com/imgengineer/splatax/blob/main/examples/av_trainer.py)**: Multi-camera F-Theta 3DGUT, native rolling-shutter LiDAR rendering supervision (`--lidar-render`), sky and dynamic-object masking, MCMC, PandaSet NPZ support, and checkpoint evaluation (`--ckpt`). NCore v4 captures are also supported directly in [examples/simple_trainer.py](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py) via `--data_type ncore`.
 - **[Fit a 2D image with 3D/2D Gaussians](https://github.com/imgengineer/splatax/blob/main/examples/image_fitting.py)**: Fast single-image Gaussian fitting demo.
 - **[Reconstruct dynamic 4DGS surgical scenes (G-SHARP)](https://github.com/imgengineer/splatax/blob/main/examples/dynamic_surgical_trainer.py)**: Two-stage coarse-to-fine deformable Gaussian training supporting real EndoNeRF (`--data_dir`) captures and synthetic fallback.
-- **[Reproducible throughput & dataset benchmarks](https://github.com/imgengineer/splatax/tree/main/examples/benchmarks)**: [bench_throughput.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_throughput.py) (kernel / Trainer / compressed inference microbenchmarks) and [bench_dataset.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_dataset.py) (Mip-NeRF 360 / COLMAP multi-scene PSNR/SSIM/LPIPS & Orbax checkpoint runner).
+- **[Reproducible throughput & dataset benchmarks](https://github.com/imgengineer/splatax/tree/main/examples/benchmarks)**: [bench_throughput.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_throughput.py) (kernel / Trainer / compressed inference microbenchmarks), [bench_dataset.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_dataset.py) (single/multi-scene COLMAP & Orbax checkpoint runner), and [eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) (one-command reproduction of all 70 Mip-NeRF 360 3DGS / Feature Ablation / 2DGS benchmark tables in [docs/eval.md](https://github.com/imgengineer/splatax/blob/main/docs/eval.md)).
 - **[Render with zero-unpack compressed inference](https://github.com/imgengineer/splatax/blob/main/examples/sample_inference.py)**: Multi-view inference demo comparing `none`, `32b`, and `16b` SH3 compression via `Stage` + `GaussianInferenceRenderer`.
 - **[Inspect scenes interactively with Viser](https://github.com/imgengineer/splatax/blob/main/examples/simple_viewer.py)**: Unified real-time viewer supporting `3dgs`, `2dgs`, `3dgut`, and `inference` modes.
 

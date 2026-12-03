@@ -4,7 +4,7 @@ All notable changes to `splatax` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - 2026-12-01
+## [0.1.0] - 2026-12-02
 
 Initial public release of `splatax` with drop-in [`gsplat 1.6.0`](https://github.com/nerfstudio-project/gsplat) API parity engineered for JAX, Flax NNX, NVIDIA CUTLASS CuTe DSL (CUDA 13), and Pallas Mosaic GPU.
 
@@ -23,10 +23,16 @@ Initial public release of `splatax` with drop-in [`gsplat 1.6.0`](https://github
 - **Pure JAX (`splatax._impl`)**: Portable exact reference backend supporting CPU execution and `float64`.
 
 ### Training, Data Loaders, Metrics & Checkpointing
-- **Flax NNX `Trainer` & `splatax-train` CLI**: Zero-copy `donate_argnums` step updates, bounded LRU JIT cache, async `grain` data prefetch and non-blocking logging, capacity bucketing (`BucketedSplats` with zero-flush Default & MCMC strategy fusion), exponential `means_lr` decay, SE(3) `CameraOptModule` (`pose_opt`), `BilateralGrid` and `PPISP` appearance compensation, sparse depth supervision, validation evaluation, and `orbax-checkpoint` save/resume persistence.
+- **Flax NNX `Trainer` & `splatax-train` CLI**: Zero-copy `donate_argnums` step updates, bounded LRU JIT cache, async `grain` data prefetch and non-blocking logging, exponential `means_lr` decay, SE(3) `CameraOptModule` (`pose_opt`), `BilateralGrid` and `PPISP` appearance compensation, sparse depth supervision, validation evaluation, and `orbax-checkpoint` save/resume persistence.
+- **Training Memory & Densification Optimizations**:
+  - Quarter-octave `BucketedSplats` capacity growth above 64k Gaussians, paired with in-bucket single-pass GPU gather densification for both `DefaultStrategy` and `MCMCStrategy` (eliminating XLA recompilation and peak VRAM doubling during refinement).
+  - Adaptive `max_isects` intersection buffer sizing replacing static worst-case preallocation.
+  - O(N log N) host `scipy.spatial.cKDTree` `knn_scale_init` eliminating multi-gigabyte GPU initialization memory spikes.
+  - Upstream-aligned 2DGS trainer defaults (`near_plane=0.2`, `far_plane=200.0`, delayed `normal_start_iter`/`dist_start_iter` schedules, detached alpha weighting).
 - **Dataset Loaders (`splatax.io_manager`)**: Full-model COLMAP `.txt`/`.bin` parser (`SIMPLE_PINHOLE`, `PINHOLE`, `SIMPLE_RADIAL`, `RADIAL`, `OPENCV`, `OPENCV_FISHEYE`, `FULL_OPENCV`) with pure-NumPy undistortion, scene normalization, train/val split, and sparse depth maps; `EndoNeRFParser`/`EndoNeRFDataset`; and NVIDIA NCore v4 (`NCoreParser`, `NCoreDataset`, `load_ncore_lidar_gt`).
 - **Evaluation Metrics (`splatax.metrics`)**: Pure-JAX `psnr`, `ssim`, `compute_image_metrics`, and `LPIPS` supporting standard Zhang et al. 5-stage AlexNet/VGG16 pretrained weights with explicit fallback notification for offline Gabor mode.
 - **Export, Compression & Tooling**: PLY (uncompressed & compressed decode via `load_ply_to_splats`), SPLAT, memory-bounded `PngCompression`, interactive Viser viewer (`splatax-view`), `splatax-profile`, and reproducible benchmark scripts (`examples/benchmarks/`).
+- **Mip-NeRF 360 End-to-End Evaluation (`docs/eval.md`, `examples/benchmarks/eval_m360.py`)**: Full 70-run reproduction of upstream `gsplat` `eval.html` tables (3DGS Default 7k/30k, 8-config Feature Ablation, and 2DGS No-Reg + Normal/Distortion Reg across all 7 scenes) with per-scene breakdowns and isolated train/eval scripts.
 
 ### Packaging & CI
 - Default Linux CUDA 13 + CuTe DSL dependency stack (`uv sync` / `pip install splatax`), automatic CPU `jax` fallback on non-Linux platforms, and optional `[ncore]` extra.

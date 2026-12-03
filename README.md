@@ -16,7 +16,7 @@
   <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square&labelColor=0F172A">
 </p>
 
-**简体中文** | [English](README_EN.md) | [更新日志](CHANGELOG.md)
+**简体中文** | [English](README_EN.md) | [Mip-NeRF 360 评测](docs/eval.md) | [更新日志](CHANGELOG.md)
 
 </div>
 
@@ -42,7 +42,7 @@
   - **3DGUT / Eval3D**：支持针孔、正交、鱼眼、F-Theta、外部风挡畸变、卷帘快门、逐射线输入梯度与射线法线输出。
   - **动态 4DGS（G-SHARP）**：在 `splatax.contrib.dynamic` 提供 `HexPlaneField`、`DeformNetwork`、`DynamicStrategy` 与手术动态场景重建示例。
   - **旋转激光雷达（Spinning LiDAR）**：原生 `camera_model="lidar"` 滚动快门渲染、`RGB-Ed` / 命中距离模式与 `lidar_distance_loss`。
-- **零拷贝 `@jax.jit` 训练栈、评估与工具链**：Flax NNX `Trainer`（`donate_argnums` 实现 `ENTRY_copy=0` 就地更新、有界 LRU JIT 缓存、`grain` 异步预取/非阻塞日志、`means_lr` 指数衰减、`pose_opt` 相机位姿优化、`BilateralGrid` / `PPISP` 外观补偿、稀疏深度监督、验证集 PSNR/SSIM/LPIPS 评估及真 `orbax-checkpoint` 断点保存/恢复）、容量分桶 `BucketedSplats`（`DefaultStrategy` 与 `MCMCStrategy` 非细化步零回刷融合）、全模型 COLMAP（`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`/`OPENCV_FISHEYE`/`FULL_OPENCV` 去畸变、场景归一化、train/val 划分与稀疏深度）与 EndoNeRF 加载器、`SelectiveAdam`、SE(3) 融合几何算子、PLY/SPLAT/PNG 压缩导出、Viser 交互查看器、`splatax.profile` 及可复现基准套件（[examples/benchmarks/](examples/benchmarks/)）。
+- **零拷贝 `@jax.jit` 训练栈、评估与工具链**：Flax NNX `Trainer`（`donate_argnums` 实现 `ENTRY_copy=0` 就地更新、有界 LRU JIT 缓存、`grain` 异步预取/非阻塞日志、`means_lr` 指数衰减、`pose_opt` 相机位姿优化、`BilateralGrid` / `PPISP` 外观补偿、稀疏深度监督、验证集 PSNR/SSIM/LPIPS 评估及真 `orbax-checkpoint` 断点保存/恢复）、四分频容量分桶 `BucketedSplats`（`DefaultStrategy` 与 `MCMCStrategy` 桶内 GPU 单次 gather 致密化、零 XLA 重编译与零显存翻倍）、自适应 `max_isects` 交集缓冲、O(N log N) `cKDTree` 零 GPU 显存尺度初始化、全模型 COLMAP（`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`/`OPENCV_FISHEYE`/`FULL_OPENCV` 去畸变、场景归一化、train/val 划分与稀疏深度）与 EndoNeRF 加载器、`SelectiveAdam`、SE(3) 融合几何算子、PLY/SPLAT/PNG 压缩导出、Viser 交互查看器、`splatax.profile` 及完整 Mip-NeRF 360 可复现基准套件（[docs/eval.md](docs/eval.md)、[examples/benchmarks/](examples/benchmarks/)）。
 
 ## 安装
 
@@ -86,6 +86,45 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 
 以下数据测自空闲 **NVIDIA RTX 5090 (`sm_120a`)**（`Python 3.12`、`jax[cuda13] >= 0.12.1`、`flax >= 0.12.12`、`nvidia-cutlass-dsl[cu13] >= 4.8.0`、`tile_size=16`、`SH degree=3`）：
 
+### Mip-NeRF 360 端到端基准（7 场景均值，对齐 [gsplat eval.html](https://docs.gsplat.studio/main/tests/eval.html)）
+
+完整复现上游 7 个标准场景（`bicycle`、`bonsai`、`counter`、`garden`、`kitchen`、`room`、`stump`；使用预训练 AlexNet LPIPS，训练与评估进程严格隔离）。全部 **12 张分场景明细表** 见 **[docs/eval.md](docs/eval.md)**。
+
+#### 3DGS Default（7k & 30k）
+
+| Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ | #GS (M) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `inria-7k` *(TITAN RTX)* | 27.23 | 0.829 | 0.204 | 7.73 | 6m06s | 2.37 |
+| `gsplat-7k` *(TITAN RTX)* | 27.21 | 0.831 | 0.202 | 4.14 | 5m35s | 2.39 |
+| **`splatax-7k` *(RTX 5090)*** | **27.09** | **0.830** | **0.208** | **2.49** | **1m09s** | **2.21** |
+| `inria-30k` *(TITAN RTX)* | 28.95 | 0.870 | 0.138 | 8.95 | 37m13s | 3.19 |
+| `gsplat-30k (1 GPU)` *(TITAN RTX)* | 28.95 | 0.870 | 0.135 | 5.58 | 35m50s | 3.25 |
+| **`splatax-30k (1 GPU)` *(RTX 5090)*** | **29.03** | **0.871** | **0.141** | **3.17** | **3m52s** | **2.99** |
+
+#### Feature Ablation（30k，对照上游 A100 基线）
+
+| Feature | splatax PSNR | gsplat PSNR | splatax SSIM | gsplat SSIM | splatax LPIPS | gsplat LPIPS | splatax #GS | splatax Mem (GB) | gsplat Mem | splatax Time (min) | gsplat Time (A100) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **default settings** | **29.03** | 29.00 | **0.871** | 0.87 | **0.141** | 0.14 | 2,985,266 | **3.17** | 5.62 | **3.87** | 19.39 |
+| **absgrad** | **29.05** | 29.11 | **0.877** | 0.88 | **0.127** | 0.12 | 2,519,587 | **2.79** | 4.40 | **3.52** | 18.10 |
+| **antialiased** | **28.92** | 29.03 | **0.869** | 0.87 | **0.146** | 0.14 | 3,365,932 | **3.60** | 5.87 | **3.78** | 19.52 |
+| **mcmc (1 mill)** | **28.88** | 29.18 | **0.862** | 0.87 | **0.158** | 0.14 | 1,000,000 | **1.35** | 1.98 | **2.15** | 15.42 |
+| **mcmc (2 mill)** | **29.28** | 29.53 | **0.873** | 0.88 | **0.139** | 0.13 | 2,000,000 | **2.24** | 3.43 | **3.33** | 21.79 |
+| **mcmc (3 mill)** | **29.43** | 29.65 | **0.878** | 0.89 | **0.131** | 0.12 | 3,000,000 | **3.16** | 4.99 | **4.39** | 27.63 |
+| **absgrad & antialiased** | **29.13** | 29.14 | **0.878** | 0.88 | **0.128** | 0.13 | 2,825,278 | **3.14** | 4.57 | **3.58** | 18.43 |
+| **mcmc & antialiased** | **28.81** | 29.23 | **0.859** | 0.87 | **0.165** | 0.14 | 1,000,000 | **1.34** | 2.00 | **2.08** | 15.75 |
+
+#### 2DGS（30k，对照上游 RTX 4090 基线）
+
+| Configuration | Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| No Regularization | `inria-30k` *(RTX 4090)* | 28.73 | 0.860 | 0.148 | 3.73 | 22m16s |
+| No Regularization | `gsplat-30k` *(RTX 4090)* | 28.76 | 0.867 | 0.145 | 3.70 | 15m44s |
+| **No Regularization** | **`splatax-30k` *(RTX 5090)*** | **28.77** | **0.864** | **0.149** | **2.96** | **4m26s** |
+| Normal + Distortion Reg | `inria-30k` *(RTX 4090)* | 28.05 | 0.848 | 0.186 | 3.76 | 22m06s |
+| Normal + Distortion Reg | `gsplat-30k` *(RTX 4090)* | 27.80 | 0.842 | 0.169 | 3.61 | 16m44s |
+| **Normal + Distortion Reg** | **`splatax-30k` *(RTX 5090)*** | **28.50** | **0.861** | **0.152** | **3.14** | **4m42s** |
+
 ### 端到端 `Trainer` 单步训练（L1 + SSIM + 融合 6 张量 `SelectiveAdam` + Strategy 统计，1280×720）
 
 | 模式与场景规模 | 训练阶段 | CuTe DSL (`min / med`) | Pallas Mosaic GPU (`min / med`) | CuTe 吞吐 (`med`) |
@@ -115,9 +154,10 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 uv run splatax-train /path/to/colmap --mode 3dgs --strategy mcmc --normalize --test-every 8 \
   --means-lr-final 1.6e-6 --checkpoint-dir results/ckpts --output splats.ply
 
-# 可复现吞吐 / 推理微基准与 Mip-NeRF 360 数据集评估基准
+# 可复现吞吐 / 推理微基准与完整 Mip-NeRF 360 评测套件
 uv run python examples/benchmarks/bench_throughput.py --quick
 uv run python examples/benchmarks/bench_dataset.py --synthetic --steps 200
+uv run python examples/benchmarks/eval_m360.py --mode run-configs --configs default --data-root /path/to/MipNerf360
 
 # 查看内置性能剖析工具选项
 uv run splatax-profile --help
@@ -171,7 +211,7 @@ stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_r
 - **[NCore v4 与自动驾驶多相机 / LiDAR 训练](examples/av_trainer.py)**：支持 NCore v4 F-Theta 3DGUT 多相机、原生 LiDAR 滚动快门距离监督（`--lidar-render`）、天空与动态掩码、MCMC、PandaSet NPZ 以及检查点评估（`--ckpt`）；也可在 [examples/simple_trainer.py](examples/simple_trainer.py) 中通过 `--data_type ncore` 加载 NCore 场景。
 - **[2D 图像高斯拟合](examples/image_fitting.py)**：使用 3DGS 或 2DGS 拟合单张二维图像。
 - **[动态 4DGS 手术场景重建（G-SHARP）](examples/dynamic_surgical_trainer.py)**：支持真实 EndoNeRF（`--data_dir`）与合成回退的粗-精两阶段时空形变场训练。
-- **[可复现吞吐与数据集基准套件](examples/benchmarks/)**：包含 [bench_throughput.py](examples/benchmarks/bench_throughput.py)（核函数 / Trainer / 压缩推理微基准）与 [bench_dataset.py](examples/benchmarks/bench_dataset.py)（Mip-NeRF 360 / COLMAP 多场景 PSNR/SSIM/LPIPS 与 Orbax 断点基准）。
+- **[可复现吞吐与数据集基准套件](examples/benchmarks/)**：包含 [bench_throughput.py](examples/benchmarks/bench_throughput.py)（核函数 / Trainer / 压缩推理微基准）、[bench_dataset.py](examples/benchmarks/bench_dataset.py)（单/多场景 COLMAP 与 Orbax 断点基准）与 [eval_m360.py](examples/benchmarks/eval_m360.py)（一键复现 [docs/eval.md](docs/eval.md) 全部 70 组 Mip-NeRF 360 3DGS/消融/2DGS 评测表）。
 - **[压缩推理渲染示例](examples/sample_inference.py)**：演示 `Stage`、`GaussianInferenceScene` 与 `GaussianInferenceRenderer` 的 `none` / `32b` / `16b` SH3 推理。
 - **[交互式 Viser 可视化查看器](examples/simple_viewer.py)**：统一支持 `3dgs`、`2dgs`、`3dgut` 与 `inference` 四种实时渲染模式。
 
