@@ -585,6 +585,7 @@ class ColmapParser:
     """Full COLMAP parser matching upstream ``gsplat/examples/datasets/colmap.py:Parser``.
 
     Features:
+
     - Binary (``.bin``) and text (``.txt``) COLMAP reconstructions with zero ``pycolmap``/OpenCV deps.
     - All standard camera models: ``SIMPLE_PINHOLE``, ``PINHOLE``, ``SIMPLE_RADIAL``,
       ``RADIAL``, ``OPENCV``, ``OPENCV_FISHEYE``, ``FULL_OPENCV``.

@@ -17,3 +17,4 @@ htmlcov/
 # Generated models, viewer captures and local run logs
 output/
 results/
+docs/_build/

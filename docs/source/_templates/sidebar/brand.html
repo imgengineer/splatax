@@ -1,0 +1,31 @@
+<a class="sidebar-brand{% if logo %} centered{% endif %}" href="{{ pathto(master_doc) }}">
+    {% block brand_content %}
+    {%- if logo_url %}
+    <div class="sidebar-logo-container">
+        <img class="sidebar-logo" src="{{ logo_url }}" alt="splatax logo" />
+    </div>
+    {%- endif %}
+    {%- if theme_light_logo and theme_dark_logo %}
+    <div class="sidebar-logo-container" style="margin: .5rem auto .5rem auto">
+        <img class="sidebar-logo only-light" src="{{ pathto('_static/' + theme_light_logo, 1) }}" alt="splatax" />
+        <img class="sidebar-logo only-dark" src="{{ pathto('_static/' + theme_dark_logo, 1) }}" alt="splatax" />
+    </div>
+    {%- endif %}
+    {% if not theme_sidebar_hide_name %}
+    <span class="sidebar-brand-text">{{ docstitle if docstitle else project }}</span>
+    {%- endif %}
+    {% endblock brand_content %}
+</a>
+
+<div style="padding: 0 1em 0.5em 1em; font-size: 0.85em; color: var(--color-sidebar-caption-text);">
+    <strong>Version:</strong> <em>{{ version }}</em>
+</div>
+
+<div style="text-align: left; padding: 0 1em 1em 1em;">
+    <a href="https://github.com/imgengineer/splatax"
+       target="_blank"
+       rel="noopener noreferrer"
+       style="display: inline-flex; align-items: center; gap: 0.4em; padding: 0.35em 0.75em; border-radius: 0.4rem; border: 1px solid var(--color-sidebar-background-border); background: var(--color-background-primary); color: var(--color-foreground-primary); text-decoration: none; font-size: 0.85em; font-weight: 600;">
+        GitHub &middot; imgengineer/splatax
+    </a>
+</div>

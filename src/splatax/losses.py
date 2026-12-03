@@ -19,7 +19,7 @@ ENFORCE_CONTRACTS: bool = (
 
 
 def l1_loss(pred: Array, target: Array) -> Array:
-    """Unreduced L1 loss |pred - target|."""
+    """Unreduced L1 loss ``|pred - target|``."""
     return jnp.abs(jnp.asarray(pred) - jnp.asarray(target))
 
 

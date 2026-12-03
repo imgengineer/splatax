@@ -133,6 +133,7 @@ def all_to_all_tensor_list(
     """Differentiable variable-length all-to-all over tensors sharing leading dimension ``N``.
 
     Supports arbitrary per-rank ``splits`` (differentiable through ``jax.lax.all_to_all``):
+
     - When all ranks share equal static splits and ``output_size`` is omitted, takes a
       zero-padding fast path.
     - Otherwise packs each rank's variable-length chunks into ``[world_size, cap_chunk, W]``,

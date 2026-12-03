@@ -1,0 +1,31 @@
+Migrate from ``diff-gaussian-rasterization``
+============================================
+
+.. currentmodule:: splatax
+
+``splatax`` provides compatibility wrappers matching the conventions of the original
+Inria `diff-gaussian-rasterization <https://github.com/graphdeco-inria/diff-gaussian-rasterization>`_
+backend, allowing existing research codebases to switch to JAX / CuTe DSL with minimal
+changes.
+
+Inria Compatibility Wrappers
+----------------------------
+
+* :func:`rasterization_inria_wrapper` — Accepts standard 3DGS inputs and aligns with the
+  ``diff-gaussian-rasterization`` projection and shading conventions while dispatching to
+  ``splatax``'s accelerated backend.
+* :func:`rasterization_2dgs_inria_wrapper` — Matching wrapper for 2D Gaussian Splatting
+  :cite:p:`huang20242dgs`.
+
+Benefits of Migrating to ``splatax``
+------------------------------------
+
+* **Up to 65% Lower Peak GPU Memory**: On Mip-NeRF 360 30k default settings, ``splatax``
+  peaks at **3.17 GB** mean VRAM compared to **8.95 GB** for Inria 3DGS (see
+  :doc:`../tests/eval`).
+* **Pure Python + JAX End-to-End**: No C++/NVCC wheel compilation required; kernels
+  compile via NVIDIA CUTLASS CuTe DSL or fall back cleanly to Pallas Mosaic GPU / CPU JAX.
+* **Extended Feature Set**: Native support for batched multi-camera rendering, packed
+  sparse intersections, N-D feature rendering, 3DGS-MCMC, AbsGS, Mip-Splatting
+  anti-aliasing, 3DGUT distorted/rolling-shutter cameras, spinning LiDAR, and multi-GPU
+  distributed rendering.

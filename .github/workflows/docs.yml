@@ -1,0 +1,75 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "src/**"
+      - "pyproject.toml"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Sphinx Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+      - name: Install CPU-only environment and docs dependencies
+        run: |
+          uv venv --python 3.12
+          python3 - <<'PY'
+          import subprocess, tomllib
+          data = tomllib.load(open("pyproject.toml", "rb"))
+          deps = []
+          for raw in data["project"]["dependencies"]:
+              base = raw.split(";", 1)[0].strip()
+              if base.startswith("nvidia-cutlass-dsl"):
+                  continue
+              if base.startswith("jax[cuda"):
+                  base = "jax" + base[base.index("]") + 1:]
+              if base not in deps:
+                  deps.append(base)
+          deps.extend(data["dependency-groups"]["docs"])
+          subprocess.check_call(["uv", "pip", "install", *deps])
+          subprocess.check_call(["uv", "pip", "install", "--no-deps", "-e", "."])
+          PY
+      - name: Build HTML documentation
+        env:
+          JAX_PLATFORMS: cpu
+        run: uv run --no-sync sphinx-build -b html docs/source docs/_build/html -W --keep-going
+      - name: Upload Pages artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/_build/html
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
