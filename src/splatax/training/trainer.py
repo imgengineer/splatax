@@ -22,7 +22,14 @@ from flax import nnx
 from jax import Array
 
 from .._ops import _use_cute, _use_pallas
-from ..data import Frame, image_dataset
+from ..data import (
+    DEFAULT_NUM_WORKERS,
+    Frame,
+    close_dataloader_iterator,
+    make_u8_to_f32_transfer,
+    parse_cache_images_arg,
+    training_frame_dataloader,
+)
 from ..exporter import export_splats
 from ..init_utils import knn_scale_init
 from ..io_manager.colmap import (
@@ -151,6 +158,8 @@ class TrainConfig:
     bucket_step: int | None = None
     jit_cache_maxsize: int = 32
     adaptive_max_isects: bool = True
+    cache_images: bool | Literal["auto"] = False
+    num_workers: int = DEFAULT_NUM_WORKERS
 
 
 def _rgb_to_sh0(rgb: Array) -> Array:
@@ -2275,8 +2284,6 @@ def train(
     eval_set = set(int(s) for s in eval_steps)
 
     if cfg.max_steps > start_step:
-        rng = np.random.default_rng(cfg.seed)
-        schedule = rng.integers(0, len(frames), size=cfg.max_steps)
         viewmats_dev = [jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32) for f in frames]
         Ks_dev = [jnp.asarray(f.camera.K[None], dtype=jnp.float32) for f in frames]
         rad_dev = [
@@ -2306,54 +2313,70 @@ def train(
             for f in frames
         ]
 
-        remaining_schedule = schedule[start_step:]
-        scheduled_frames = [frames[int(i)] for i in remaining_schedule]
-        rgb_iter = iter(image_dataset(scheduled_frames))
-        inv_255 = np.float32(1.0 / 255.0)
+        u8_to_f32 = make_u8_to_f32_transfer()
+        loader = training_frame_dataloader(
+            frames,
+            steps=cfg.max_steps,
+            seed=cfg.seed,
+            start_step=start_step,
+            shuffle=True,
+            cache_images=cfg.cache_images,
+            pin_memory=True,
+            worker_count=cfg.num_workers,
+        )
+        data_iter = iter(loader)
+        data_iter.start_prefetch()
 
         need_view_ids = cfg.pose_opt or cfg.post_processing != "none"
-        for offset, frame_idx in enumerate(remaining_schedule):
-            step = start_step + offset
-            rgb_u8 = next(rgb_iter)
-            target = jnp.asarray(rgb_u8, dtype=jnp.float32)[None] * inv_255
-            f_i = int(frame_idx)
-            frame_obj = frames[f_i]
-            should_log = (log_every > 0 and step % log_every == 0) or step == cfg.max_steps - 1
-            step_kwargs: dict[str, Any] = {}
-            if need_view_ids:
-                step_kwargs["image_ids"] = img_ids_dev[f_i]
-                step_kwargs["camera_ids"] = cam_ids_dev[f_i]
-            if cfg.depth_loss and depth_pts_dev[f_i] is not None:
-                step_kwargs["depth_points"] = depth_pts_dev[f_i]
-                step_kwargs["depth_values"] = depth_vals_dev[f_i]
-            if frame_obj.camera.camera_model != "pinhole":
-                step_kwargs["camera_model"] = frame_obj.camera.camera_model
-            if rad_dev[f_i] is not None:
-                step_kwargs["radial_coeffs"] = rad_dev[f_i]
-            if tan_dev[f_i] is not None:
-                step_kwargs["tangential_coeffs"] = tan_dev[f_i]
-            metrics = trainer.train_step(
-                step,
-                viewmats_dev[f_i],
-                Ks_dev[f_i],
-                target,
-                sync_loss=should_log,
-                **step_kwargs,
-            )
-            if should_log:
-                print(
-                    f"step={step} loss={metrics['loss']:.4f} gaussians={metrics['num_gaussians']}",
-                    flush=True,
+        completed = False
+        try:
+            for offset, (frame_idx, rgb_u8) in enumerate(data_iter):
+                step = start_step + offset
+                target = u8_to_f32(rgb_u8)
+                f_i = int(frame_idx)
+                frame_obj = frames[f_i]
+                should_log = (log_every > 0 and step % log_every == 0) or step == cfg.max_steps - 1
+                step_kwargs: dict[str, Any] = {}
+                if need_view_ids:
+                    step_kwargs["image_ids"] = img_ids_dev[f_i]
+                    step_kwargs["camera_ids"] = cam_ids_dev[f_i]
+                if cfg.depth_loss and depth_pts_dev[f_i] is not None:
+                    step_kwargs["depth_points"] = depth_pts_dev[f_i]
+                    step_kwargs["depth_values"] = depth_vals_dev[f_i]
+                if frame_obj.camera.camera_model != "pinhole":
+                    step_kwargs["camera_model"] = frame_obj.camera.camera_model
+                if rad_dev[f_i] is not None:
+                    step_kwargs["radial_coeffs"] = rad_dev[f_i]
+                if tan_dev[f_i] is not None:
+                    step_kwargs["tangential_coeffs"] = tan_dev[f_i]
+                metrics = trainer.train_step(
+                    step,
+                    viewmats_dev[f_i],
+                    Ks_dev[f_i],
+                    target,
+                    sync_loss=should_log,
+                    **step_kwargs,
                 )
-            if checkpoint_dir is not None and (step + 1) in save_set:
-                trainer.save_checkpoint(Path(checkpoint_dir) / f"step_{step + 1:06d}", step=step)
-            if val_frames and (step + 1) in eval_set:
-                ev = trainer.evaluate(val_frames)
-                print(
-                    f"[eval step={step + 1}] PSNR={ev['psnr']:.2f} "
-                    f"SSIM={ev['ssim']:.4f} LPIPS={ev['lpips']:.4f}",
-                    flush=True,
-                )
+                if should_log:
+                    print(
+                        f"step={step} loss={metrics['loss']:.4f} gaussians={metrics['num_gaussians']}",
+                        flush=True,
+                    )
+                if checkpoint_dir is not None and (step + 1) in save_set:
+                    trainer.save_checkpoint(
+                        Path(checkpoint_dir) / f"step_{step + 1:06d}", step=step
+                    )
+                if val_frames and (step + 1) in eval_set:
+                    ev = trainer.evaluate(val_frames)
+                    print(
+                        f"[eval step={step + 1}] PSNR={ev['psnr']:.2f} "
+                        f"SSIM={ev['ssim']:.4f} LPIPS={ev['lpips']:.4f}",
+                        flush=True,
+                    )
+            completed = True
+        finally:
+            if not completed:
+                close_dataloader_iterator(data_iter)
 
     if output_ply is not None:
         trainer.export(output_ply)
@@ -2385,6 +2408,19 @@ def main(argv: list[str] | None = None) -> None:
         "--post-processing",
         choices=("none", "bilateral_grid", "ppisp"),
         default="none",
+    )
+    parser.add_argument(
+        "--cache-images",
+        nargs="?",
+        const="true",
+        default="false",
+        help="Cache decoded uint8 training images in Host RAM / pinned_host (true/false/auto)",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=DEFAULT_NUM_WORKERS,
+        help="Number of Grain DataLoader worker processes when streaming from disk (default: 4)",
     )
     parser.add_argument("--checkpoint-dir", type=Path, default=None)
     parser.add_argument("--resume-from", type=Path, default=None)
@@ -2423,6 +2459,8 @@ def main(argv: list[str] | None = None) -> None:
         pose_opt=args.pose_opt,
         depth_loss=args.depth_loss,
         post_processing=args.post_processing,
+        cache_images=parse_cache_images_arg(args.cache_images),
+        num_workers=args.num_workers,
     )
     save_steps = (args.steps,) if args.checkpoint_dir is not None else ()
     eval_steps = (args.steps,) if val_frames else ()

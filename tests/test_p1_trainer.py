@@ -4,13 +4,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import grain
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from PIL import Image
 
-from splatax.data import ColmapCamera, Frame
+from splatax.data import (
+    DEFAULT_NUM_WORKERS,
+    ColmapCamera,
+    Frame,
+    make_u8_to_f32_transfer,
+    parse_cache_images_arg,
+    resolve_cache_images,
+    training_frame_dataloader,
+)
+from splatax.io_manager.colmap import ColmapDataset, ColmapParser
 from splatax.strategy.ops import (
     DEFAULT_MCMC_OPACITY_K,
     DEFAULT_MCMC_OPACITY_T,
@@ -247,3 +257,139 @@ def test_train_helper_uses_grain_and_async_sync_loss(tmp_path: Path, monkeypatch
     assert sync_flags == [True, False, False, False, True, True]
     assert trainer.scene.num_gaussians() == 24
     assert bool(jnp.all(jnp.isfinite(trainer.scene.splats["means"].get_value())))
+
+
+def _make_tiny_frames(
+    tmp_path: Path, count: int = 7, width: int = 24, height: int = 16
+) -> list[Frame]:
+    frames: list[Frame] = []
+    for i in range(count):
+        img_path = tmp_path / f"img_{i:02d}.png"
+        arr = np.zeros((height, width, 3), dtype=np.uint8)
+        arr[..., 0] = (i * 31 + 10) % 256
+        arr[..., 1] = (i * 53 + 20) % 256
+        arr[..., 2] = (i * 71 + 30) % 256
+        Image.fromarray(arr).save(img_path)
+        cam = ColmapCamera(
+            world_to_camera=np.eye(4, dtype=np.float32),
+            fx=32.0,
+            fy=32.0,
+            cx=width * 0.5,
+            cy=height * 0.5,
+            width=width,
+            height=height,
+        )
+        frames.append(Frame(image_path=img_path, camera=cam, image_id=i))
+    return frames
+
+
+def test_grain_index_sampler_dataloader_parity_resume_and_cache(tmp_path: Path):
+    """IndexSampler + DataLoader matches raw IndexSampler across w=4 disk, cache=True, and resume."""
+    assert DEFAULT_NUM_WORKERS == 4
+    assert TrainConfig().num_workers == 4
+    assert parse_cache_images_arg("true") is True
+    assert parse_cache_images_arg("false") is False
+    assert parse_cache_images_arg("auto") == "auto"
+    assert resolve_cache_images("auto", 1024, auto_max_bytes=2048) is True
+    assert resolve_cache_images("auto", 4096, auto_max_bytes=2048) is False
+
+    frames = _make_tiny_frames(tmp_path, count=7)
+    steps = 17
+    start_step = 9
+    raw_sampler = grain.samplers.IndexSampler(
+        num_records=len(frames), shuffle=True, seed=123, num_epochs=3
+    )
+    expected_idxs = [int(raw_sampler[i].record_key) for i in range(steps)]
+    u8_to_f32 = make_u8_to_f32_transfer()
+
+    # 1. Default streaming mode (cache_images=False, worker_count=4 multiprocessing)
+    dl_mp = training_frame_dataloader(frames, steps=steps, seed=123, cache_images=False)
+    assert dl_mp._multiprocessing_options.num_workers == 4
+    mp_items = list(dl_mp)
+    assert [idx for idx, _ in mp_items] == expected_idxs
+
+    # Exact resume parity with worker_count=4
+    dl_mp_res = training_frame_dataloader(
+        frames, steps=steps, start_step=start_step, seed=123, cache_images=False
+    )
+    res_mp_items = list(dl_mp_res)
+    assert [idx for idx, _ in res_mp_items] == expected_idxs[start_step:]
+
+    # 2. Cached Host RAM / pinned_host mode (in-process worker_count=0, zero IPC copy)
+    dl_cache = training_frame_dataloader(
+        frames, steps=steps, seed=123, cache_images=True, pin_memory=True
+    )
+    assert dl_cache._multiprocessing_options.num_workers == 0
+    cache_items = list(dl_cache)
+    assert [idx for idx, _ in cache_items] == expected_idxs
+
+    # Verify pixel & GPU u8->f32 transfer parity between disk mp and pinned_host cached modes
+    for (idx_mp, img_mp), (idx_c, img_c) in zip(mp_items, cache_items):
+        assert idx_mp == idx_c
+        np.testing.assert_array_equal(np.asarray(img_mp), np.asarray(img_c))
+        np.testing.assert_allclose(
+            np.asarray(u8_to_f32(img_mp)),
+            np.asarray(u8_to_f32(img_c)),
+            atol=1e-6,
+            rtol=1e-6,
+        )
+
+    # Exact resume parity in cached mode
+    dl_cache_res = training_frame_dataloader(
+        frames, steps=steps, start_step=start_step, seed=123, cache_images="auto"
+    )
+    assert [idx for idx, _ in dl_cache_res] == expected_idxs[start_step:]
+
+
+def test_colmap_dataset_preload_images_and_grain_dataloader(tmp_path: Path):
+    """ColmapDataset.preload_images + to_grain_dataloader parity across disk w=4 and cached modes."""
+    sparse = tmp_path / "sparse" / "0"
+    imgs = tmp_path / "images"
+    sparse.mkdir(parents=True)
+    imgs.mkdir(parents=True)
+    W, H, n_views = 20, 16, 6
+    (sparse / "cameras.txt").write_text(
+        f"1 PINHOLE {W} {H} 30.0 30.0 {W / 2} {H / 2}\n", encoding="utf-8"
+    )
+    img_lines = []
+    for i in range(n_views):
+        arr = np.full((H, W, 3), 25 + 35 * i, dtype=np.uint8)
+        name = f"img_{i:02d}.png"
+        Image.fromarray(arr).save(imgs / name)
+        img_lines.append(f"{i + 1} 1 0 0 0 {0.1 * i:.3f} 0 0 1 {name}\n0 0 -1\n")
+    (sparse / "images.txt").write_text("".join(img_lines), encoding="utf-8")
+    (sparse / "points3D.txt").write_text("1 0 0 3 128 128 128 0.1\n", encoding="utf-8")
+
+    parser = ColmapParser(tmp_path, factor=1, normalize=False, test_every=8)
+    ds_uncached = ColmapDataset(parser, split="all", normalize_image=True)
+    ds_cached = ColmapDataset(parser, split="all", normalize_image=True)
+    assert ds_cached.estimate_cache_bytes() == n_views * W * H * 3
+
+    # Uncached mp DataLoader (worker_count=4 default) with full metadata dicts
+    dl_mp = ds_uncached.to_grain_dataloader(
+        shuffle=True, seed=7, steps=11, cache_images=False, include_metadata=True
+    )
+    assert dl_mp._multiprocessing_options.num_workers == 4
+    samples_mp = list(dl_mp)
+    assert len(samples_mp) == 11
+
+    # Preload images (pinned_host on GPU) & verify __getitem__ parity + DataLoader parity
+    ds_cached.preload_images(num_workers=2, pin_memory=True)
+    assert ds_cached.images is not None and len(ds_cached.images) == n_views
+    if jax.devices()[0].platform == "gpu":
+        assert getattr(ds_cached.images[0].sharding, "memory_kind", None) == "pinned_host"
+    for i in range(n_views):
+        np.testing.assert_allclose(
+            np.asarray(ds_cached[i]["image"]),
+            np.asarray(ds_uncached[i]["image"]),
+            atol=1e-6,
+        )
+
+    dl_cached = ds_cached.to_grain_dataloader(
+        shuffle=True, seed=7, steps=11, cache_images=True, include_metadata=False
+    )
+    assert dl_cached._multiprocessing_options.num_workers == 0
+    pairs_cached = list(dl_cached)
+    assert [s["image_id"] for s in samples_mp] == [idx for idx, _ in pairs_cached]
+    for s_mp, (_, img_c) in zip(samples_mp, pairs_cached):
+        np.testing.assert_array_equal(np.asarray(s_mp["image"]), np.asarray(img_c))

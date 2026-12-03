@@ -9,15 +9,28 @@ zero ``pycolmap`` or OpenCV dependencies across all standard camera models:
 from __future__ import annotations
 
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
+import grain
+import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import Array
 from PIL import Image
 
-from ..data import ColmapCamera, Frame, _qvec_to_rotmat, remap_image_bilinear
+from ..data import (
+    DEFAULT_NUM_WORKERS,
+    ColmapCamera,
+    Frame,
+    _qvec_to_rotmat,
+    build_index_sampler,
+    pinned_host_sharding,
+    remap_image_bilinear,
+    resolve_cache_images,
+)
 from .normalize import (
     align_principal_axes,
     similarity_from_cameras,
@@ -799,6 +812,54 @@ class ColmapParser:
         return uv[in_bounds].astype(np.float32), depths[in_bounds].astype(np.float32)
 
 
+class _ColmapGrainDataSource:
+    """Picklable Grain ``RandomAccessDataSource`` for :class:`ColmapDataset`."""
+
+    def __init__(
+        self,
+        frames: list[Frame],
+        camtoworlds: list[np.ndarray],
+        *,
+        load_depths: bool = False,
+        include_metadata: bool = True,
+        cached_images: list[np.ndarray | Array] | None = None,
+    ) -> None:
+        self._frames = frames
+        self._camtoworlds = camtoworlds
+        self._load_depths = bool(load_depths)
+        self._include_metadata = bool(include_metadata)
+        self._cached_images = cached_images
+
+    def __len__(self) -> int:
+        return len(self._frames)
+
+    def __getitem__(self, record_key: int) -> Any:
+        i = int(record_key)
+        frame = self._frames[i]
+        img_u8 = self._cached_images[i] if self._cached_images is not None else frame.load_rgb()
+        if not self._include_metadata:
+            return (i, img_u8)
+        sample: dict[str, Any] = {
+            "image": img_u8,
+            "image_id": i,
+            "K": frame.camera.K,
+            "camtoworld": self._camtoworlds[i],
+            "viewmat": frame.camera.viewmat,
+            "camera_idx": int(frame.camera_idx),
+            "camera_model": frame.camera.camera_model,
+        }
+        if frame.camera.radial_coeffs is not None:
+            sample["radial_coeffs"] = frame.camera.radial_coeffs
+        if frame.camera.tangential_coeffs is not None:
+            sample["tangential_coeffs"] = frame.camera.tangential_coeffs
+        if frame.mask is not None:
+            sample["mask"] = frame.mask
+        if self._load_depths:
+            sample["points"] = frame.depth_points
+            sample["depths"] = frame.depth_values
+        return sample
+
+
 class ColmapDataset:
     """Train/val/all view over :class:`ColmapParser` with optional sparse depth points."""
 
@@ -814,6 +875,8 @@ class ColmapDataset:
         self.split = split
         self.load_depths = bool(load_depths)
         self.normalize_image = bool(normalize_image)
+        self.images: list[np.ndarray | Array] | None = None
+        self._images_pinned: bool = False
         n = len(parser.image_names)
         all_idx = np.arange(n, dtype=np.int32)
         if split == "all":
@@ -827,6 +890,53 @@ class ColmapDataset:
 
     def __len__(self) -> int:
         return int(len(self.indices))
+
+    def estimate_cache_bytes(self) -> int:
+        """Estimate Host RAM bytes needed to cache all decoded ``uint8`` images in this split."""
+        total = 0
+        for idx in self.indices:
+            cid = self.parser.camera_ids[int(idx)]
+            w, h = self.parser.imsize_dict[cid]
+            total += int(w) * int(h) * 3
+        return total
+
+    def preload_images(
+        self,
+        num_workers: int = 4,
+        *,
+        pin_memory: bool = False,
+        device: jax.Device | None = None,
+    ) -> None:
+        """Decode and undistort every image in this split once into compact ``uint8`` Host RAM.
+
+        Matches upstream ``gsplat``'s ``Dataset.preload_images(num_workers=4)``. When
+        ``pin_memory=True`` on CUDA GPUs, stores the decoded ``uint8`` buffers in
+        ``pinned_host`` memory (zero GPU VRAM, ~4-5x faster PCIe DMA).
+        """
+        if self.images is not None:
+            if pin_memory and not self._images_pinned:
+                pin_s, _ = pinned_host_sharding(device)
+                if pin_s is not None:
+                    self.images = [jax.device_put(np.asarray(arr), pin_s) for arr in self.images]
+                    self._images_pinned = True
+            return
+
+        frames = self.to_frames(load_depths=False)
+        workers = max(int(num_workers), 1)
+        if workers > 1 and len(frames) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(frames))) as pool:
+                decoded: list[np.ndarray] = list(pool.map(Frame.load_rgb, frames))
+        else:
+            decoded = [f.load_rgb() for f in frames]
+
+        if pin_memory:
+            pin_s, _ = pinned_host_sharding(device)
+            if pin_s is not None:
+                self.images = [jax.device_put(arr, pin_s) for arr in decoded]
+                self._images_pinned = True
+                return
+        self.images = decoded
+        self._images_pinned = False
 
     def _build_frame(self, item: int, include_depths: bool) -> Frame:
         idx = int(self.indices[item])
@@ -869,8 +979,17 @@ class ColmapDataset:
 
     def __getitem__(self, item: int) -> dict[str, Any]:
         frame = self._build_frame(item, include_depths=self.load_depths)
-        img_u8 = frame.load_rgb()
-        img = (img_u8.astype(np.float32) / 255.0) if self.normalize_image else img_u8
+        if self.images is not None:
+            img_raw = self.images[item]
+            if self.normalize_image:
+                img: np.ndarray | Array = np.asarray(img_raw, dtype=np.float32) * np.float32(
+                    1.0 / 255.0
+                )
+            else:
+                img = img_raw
+        else:
+            img_u8 = frame.load_rgb()
+            img = (img_u8.astype(np.float32) / 255.0) if self.normalize_image else img_u8
         idx = int(self.indices[item])
         out: dict[str, Any] = {
             "image": img,
@@ -892,6 +1011,122 @@ class ColmapDataset:
             out["points"] = frame.depth_points
             out["depths"] = frame.depth_values
         return out
+
+    def to_grain_dataloader(
+        self,
+        *,
+        shuffle: bool = False,
+        seed: int = 42,
+        steps: int | None = None,
+        start_step: int = 0,
+        cache_images: bool | Literal["auto"] = False,
+        pin_memory: bool = True,
+        worker_count: int = DEFAULT_NUM_WORKERS,
+        worker_buffer_size: int = 4,
+        num_threads: int = 2,
+        prefetch_buffer_size: int = 8,
+        shard_options: grain.sharding.ShardOptions | None = None,
+        include_metadata: bool = True,
+    ) -> grain.DataLoader:
+        """Build a Grain ``IndexSampler + DataLoader`` over this COLMAP split.
+
+        - With ``cache_images=False`` (default): streams from disk across ``worker_count``
+          (default ``4``) multiprocessing workers with bounded shared-memory prefetch, bypassing
+          the Python GIL while keeping Host RAM and GPU VRAM free of cached images.
+        - With ``cache_images=True`` (or ``"auto"`` under the byte budget, or after calling
+          :meth:`preload_images`): runs in-process (``worker_count=0``) over compact ``uint8``
+          Host RAM / ``pinned_host`` buffers with zero IPC copying.
+        - Pass ``include_metadata=False`` to yield lightweight ``(item_idx, rgb_u8)`` tuples
+          when cameras are pre-uploaded to the accelerator.
+        """
+        n = len(self)
+        if n == 0:
+            raise ValueError("Cannot create Grain DataLoader from an empty ColmapDataset split")
+        sampler, total_items, eff_shard = build_index_sampler(
+            n,
+            steps=steps,
+            start_step=start_step,
+            shuffle=shuffle,
+            seed=seed,
+            shard_options=shard_options,
+        )
+        frames = self.to_frames(load_depths=self.load_depths and include_metadata)
+        camtoworlds = [self.parser.camtoworlds[int(idx)] for idx in self.indices]
+        use_cache = (self.images is not None) or resolve_cache_images(
+            cache_images, self.estimate_cache_bytes()
+        )
+        read_opts = grain.ReadOptions(
+            num_threads=max(int(num_threads), 1),
+            prefetch_buffer_size=max(int(prefetch_buffer_size), 1),
+        )
+        if use_cache:
+            self.preload_images(
+                num_workers=max(int(worker_count), int(num_threads), 1),
+                pin_memory=pin_memory,
+            )
+            source = _ColmapGrainDataSource(
+                frames,
+                camtoworlds,
+                load_depths=self.load_depths,
+                include_metadata=include_metadata,
+                cached_images=self.images,
+            )
+            return grain.DataLoader(
+                data_source=source,
+                sampler=sampler,
+                worker_count=0,
+                shard_options=eff_shard,
+                read_options=read_opts,
+            )
+
+        eff_workers = min(max(int(worker_count), 0), total_items)
+        source = _ColmapGrainDataSource(
+            frames,
+            camtoworlds,
+            load_depths=self.load_depths,
+            include_metadata=include_metadata,
+            cached_images=None,
+        )
+        return grain.DataLoader(
+            data_source=source,
+            sampler=sampler,
+            worker_count=eff_workers,
+            worker_buffer_size=max(int(worker_buffer_size), 1),
+            shard_options=eff_shard,
+            read_options=read_opts,
+        )
+
+    def to_grain_dataset(
+        self,
+        *,
+        shuffle: bool = False,
+        seed: int = 42,
+        steps: int | None = None,
+        start_step: int = 0,
+        cache_images: bool | Literal["auto"] = False,
+        pin_memory: bool = True,
+        worker_count: int = DEFAULT_NUM_WORKERS,
+        worker_buffer_size: int = 4,
+        num_threads: int = 2,
+        prefetch_buffer_size: int = 8,
+        shard_options: grain.sharding.ShardOptions | None = None,
+        include_metadata: bool = True,
+    ) -> grain.DataLoader:
+        """Alias for :meth:`to_grain_dataloader` (consistent with ``NCoreDataset``)."""
+        return self.to_grain_dataloader(
+            shuffle=shuffle,
+            seed=seed,
+            steps=steps,
+            start_step=start_step,
+            cache_images=cache_images,
+            pin_memory=pin_memory,
+            worker_count=worker_count,
+            worker_buffer_size=worker_buffer_size,
+            num_threads=num_threads,
+            prefetch_buffer_size=prefetch_buffer_size,
+            shard_options=shard_options,
+            include_metadata=include_metadata,
+        )
 
 
 __all__ = [

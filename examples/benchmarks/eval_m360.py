@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 SCENES: list[str] = ["bicycle", "bonsai", "counter", "garden", "kitchen", "room", "stump"]
 SCENE_FACTORS: dict[str, int] = {
@@ -671,11 +671,13 @@ def run_train(
     *,
     max_steps: int = 30_000,
     seed: int = 42,
+    cache_images: bool | Literal["auto"] = False,
+    num_workers: int = 4,
 ) -> dict[str, Any]:
     import jax
     import jax.numpy as jnp
-    import numpy as np
 
+    from splatax.data import close_dataloader_iterator, make_u8_to_f32_transfer
     from splatax.io_manager.colmap import ColmapDataset, ColmapParser
     from splatax.strategy import DefaultStrategy
     from splatax.training.trainer import TrainConfig, Trainer, create_splats_from_points
@@ -693,19 +695,23 @@ def run_train(
     n_train = len(train_ds)
     n_val = len(val_ds)
 
-    train_imgs_u8: list[np.ndarray] = []
-    train_vms: list[jax.Array] = []
-    train_Ks: list[jax.Array] = []
-    for i in range(n_train):
-        item = train_ds[i]
-        img = np.asarray(item["image"], dtype=np.float32)
-        train_imgs_u8.append(np.clip(np.round(img * 255.0), 0, 255).astype(np.uint8))
-        vm = np.linalg.inv(np.asarray(item["camtoworld"], dtype=np.float64)).astype(np.float32)
-        train_vms.append(jnp.asarray(vm[None], dtype=jnp.float32))
-        train_Ks.append(
-            jnp.asarray(np.asarray(item["K"], dtype=np.float32)[None], dtype=jnp.float32)
-        )
-    h, w = int(train_imgs_u8[0].shape[0]), int(train_imgs_u8[0].shape[1])
+    train_frames = train_ds.to_frames(load_depths=False)
+    train_vms = [jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32) for f in train_frames]
+    train_Ks = [jnp.asarray(f.camera.K[None], dtype=jnp.float32) for f in train_frames]
+    h, w = int(train_frames[0].camera.height), int(train_frames[0].camera.width)
+
+    loader = train_ds.to_grain_dataloader(
+        shuffle=True,
+        seed=seed,
+        steps=max_steps,
+        cache_images=cache_images,
+        pin_memory=True,
+        worker_count=num_workers,
+        include_metadata=False,
+    )
+    data_iter = iter(loader)
+    data_iter.start_prefetch()
+    u8_to_f32 = make_u8_to_f32_transfer()
     load_s = time.perf_counter() - t_load0
 
     scene_scale = float(parser.scene_scale) * 1.1
@@ -748,19 +754,13 @@ def run_train(
         use_bucketing=True,
         bucket_min_size=1024,
         adaptive_max_isects=True,
+        cache_images=cache_images,
+        num_workers=num_workers,
     )
     trainer = Trainer(scene, cfg, scene_scale=scene_scale, num_views=n_train)
     if isinstance(trainer.strategy, DefaultStrategy):
         trainer.strategy.grow_grad2d = float(spec["grow_grad2d"])
         trainer.strategy.prune_opa = float(spec["prune_opa"])
-
-    @jax.jit
-    def _u8_to_f32(img_u8: jax.Array) -> jax.Array:
-        return img_u8.astype(jnp.float32) * (1.0 / 255.0)
-
-    rng = np.random.default_rng(seed)
-    perm = rng.permutation(n_train)
-    cursor = 0
 
     eval_steps = [s for s in spec["eval_steps"] if s <= max_steps]
     if max_steps not in eval_steps:
@@ -770,63 +770,64 @@ def run_train(
     gpu = jax.devices()[0]
     print(
         f"[TRAIN {config_name}/{scene_name}] mode={spec['mode']} strat={spec['strategy']} "
-        f"res={w}x{h} init_pts={parser.points.shape[0]} scale={scene_scale:.4f} preload={load_s:.1f}s",
+        f"res={w}x{h} init_pts={parser.points.shape[0]} scale={scene_scale:.4f} "
+        f"cache={cache_images} workers={num_workers} setup={load_s:.1f}s",
         flush=True,
     )
 
     t0 = time.perf_counter()
     paused_s = 0.0
     last_res: dict[str, Any] = {}
-    for step in range(max_steps):
-        if cursor >= n_train:
-            perm = rng.permutation(n_train)
-            cursor = 0
-        idx = int(perm[cursor])
-        cursor += 1
+    completed = False
+    try:
+        for step, (idx, rgb_u8) in enumerate(data_iter):
+            tgt = u8_to_f32(rgb_u8)
+            last_res = trainer.train_step(step, train_vms[idx], train_Ks[idx], tgt, sync_loss=False)
 
-        tgt = _u8_to_f32(jnp.asarray(train_imgs_u8[idx][None]))
-        last_res = trainer.train_step(step, train_vms[idx], train_Ks[idx], tgt, sync_loss=False)
+            if step in save_targets:
+                target_step = save_targets[step]
+                jax.block_until_ready(last_res["loss"])
+                elapsed_s = (time.perf_counter() - t0) - paused_s
+                peak_mem_gb = float(gpu.memory_stats()["peak_bytes_in_use"]) / (1024**3)
+                n_gs = int(last_res["num_gaussians"])
+                loss_val = float(last_res["loss"])
 
-        if step in save_targets:
-            target_step = save_targets[step]
-            jax.block_until_ready(last_res["loss"])
-            elapsed_s = (time.perf_counter() - t0) - paused_s
-            peak_mem_gb = float(gpu.memory_stats()["peak_bytes_in_use"]) / (1024**3)
-            n_gs = int(last_res["num_gaussians"])
-            loss_val = float(last_res["loss"])
+                t_save0 = time.perf_counter()
+                ckpt_path = scene_out / f"ckpt_{target_step}.npz"
+                _snapshot_active_splats(trainer, n_gs, ckpt_path)
+                save_dt = time.perf_counter() - t_save0
+                paused_s += save_dt
 
-            t_save0 = time.perf_counter()
-            ckpt_path = scene_out / f"ckpt_{target_step}.npz"
-            _snapshot_active_splats(trainer, n_gs, ckpt_path)
-            save_dt = time.perf_counter() - t_save0
-            paused_s += save_dt
-
-            key = f"{target_step // 1000}k" if target_step % 1000 == 0 else str(target_step)
-            checkpoints[key] = {
-                "step": target_step,
-                "train_time_s": elapsed_s,
-                "peak_mem_gb": peak_mem_gb,
-                "num_gs": n_gs,
-                "loss": loss_val,
-                "max_isects_cap": int(trainer._max_isects_cap),
-                "ckpt_path": str(ckpt_path),
-            }
-            print(
-                f"  [{config_name}/{scene_name} @ {key}] time={elapsed_s:.1f}s "
-                f"mem={peak_mem_gb:.2f}GB #GS={n_gs:,} isect_cap={trainer._max_isects_cap:,} "
-                f"loss={loss_val:.4f}",
-                flush=True,
-            )
-        elif (step + 1) % 10000 == 0:
-            jax.block_until_ready(last_res["loss"])
-            elapsed_s = (time.perf_counter() - t0) - paused_s
-            peak_mem_gb = float(gpu.memory_stats()["peak_bytes_in_use"]) / (1024**3)
-            print(
-                f"  [{config_name}/{scene_name} @ {step + 1:5d}] time={elapsed_s:.1f}s "
-                f"mem={peak_mem_gb:.2f}GB #GS={int(last_res['num_gaussians']):,} "
-                f"loss={float(last_res['loss']):.4f}",
-                flush=True,
-            )
+                key = f"{target_step // 1000}k" if target_step % 1000 == 0 else str(target_step)
+                checkpoints[key] = {
+                    "step": target_step,
+                    "train_time_s": elapsed_s,
+                    "peak_mem_gb": peak_mem_gb,
+                    "num_gs": n_gs,
+                    "loss": loss_val,
+                    "max_isects_cap": int(trainer._max_isects_cap),
+                    "ckpt_path": str(ckpt_path),
+                }
+                print(
+                    f"  [{config_name}/{scene_name} @ {key}] time={elapsed_s:.1f}s "
+                    f"mem={peak_mem_gb:.2f}GB #GS={n_gs:,} isect_cap={trainer._max_isects_cap:,} "
+                    f"loss={loss_val:.4f}",
+                    flush=True,
+                )
+            elif (step + 1) % 10000 == 0:
+                jax.block_until_ready(last_res["loss"])
+                elapsed_s = (time.perf_counter() - t0) - paused_s
+                peak_mem_gb = float(gpu.memory_stats()["peak_bytes_in_use"]) / (1024**3)
+                print(
+                    f"  [{config_name}/{scene_name} @ {step + 1:5d}] time={elapsed_s:.1f}s "
+                    f"mem={peak_mem_gb:.2f}GB #GS={int(last_res['num_gaussians']):,} "
+                    f"loss={float(last_res['loss']):.4f}",
+                    flush=True,
+                )
+        completed = True
+    finally:
+        if not completed:
+            close_dataloader_iterator(data_iter)
 
     train_stats = {
         "config": config_name,
@@ -841,6 +842,8 @@ def run_train(
         "n_val": n_val,
         "init_pts": int(parser.points.shape[0]),
         "scene_scale": scene_scale,
+        "cache_images": cache_images,
+        "num_workers": num_workers,
         "preload_s": load_s,
         "checkpoints": checkpoints,
     }
@@ -1217,11 +1220,28 @@ def main() -> None:
     ap.add_argument("--max-steps", type=int, default=30_000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument(
+        "--cache-images",
+        nargs="?",
+        const="true",
+        default="false",
+        help="Cache decoded uint8 images in Host RAM / pinned_host (true/false/auto)",
+    )
+    ap.add_argument(
+        "--num-workers",
+        type=int,
+        default=4,
+        help="Number of Grain DataLoader worker processes when streaming from disk (default: 4)",
+    )
+    ap.add_argument(
         "--lpips-backend", choices=["pretrained", "auto", "gabor"], default="pretrained"
     )
     ap.add_argument("--keep-ckpts", action="store_true")
     ap.add_argument("--skip-existing", action="store_true")
     args = ap.parse_args()
+
+    from splatax.data import parse_cache_images_arg
+
+    cache_images_val = parse_cache_images_arg(args.cache_images)
 
     if args.mode == "train":
         run_train(
@@ -1231,6 +1251,8 @@ def main() -> None:
             args.out_dir,
             max_steps=args.max_steps,
             seed=args.seed,
+            cache_images=cache_images_val,
+            num_workers=args.num_workers,
         )
     elif args.mode == "eval":
         run_eval(
@@ -1270,6 +1292,10 @@ def main() -> None:
                         str(args.max_steps),
                         "--seed",
                         str(args.seed),
+                        "--cache-images",
+                        str(args.cache_images),
+                        "--num-workers",
+                        str(args.num_workers),
                     ],
                     check=True,
                     env=env,

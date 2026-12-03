@@ -132,10 +132,21 @@ def test_example_simple_trainer_bilagrid_orbax_and_colmap_val_smoke(tmp_path: Pa
             means_lr_final=1.6e-5,
             resume_from=ckpt_dir / "step_000002",
             result_dir=tmp_path / "out2",
+            cache_images=True,
             log_every=1,
         )
     )
     assert math.isfinite(res2["loss"]) and res2["num_gaussians"] > 0
+
+    with pytest.raises(ValueError, match="cache_images"):
+        simple_trainer.run_training(
+            simple_trainer.Config(
+                data_type="ncore",
+                data_dir=tmp_path / "missing_seq.json",
+                cache_images=True,
+                max_steps=1,
+            )
+        )
 
 
 def test_example_simple_trainer_2dgs_and_dynamic_smoke(tmp_path: Path):

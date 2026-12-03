@@ -48,6 +48,13 @@ from splatax import (
     export_splats,
     rasterization,
 )
+from splatax.data import (
+    DEFAULT_NUM_WORKERS,
+    Frame,
+    close_dataloader_iterator,
+    make_u8_to_f32_transfer,
+    parse_cache_images_arg,
+)
 from splatax.io_manager.colmap import ColmapDataset, ColmapParser
 from splatax.io_manager.ncore import CameraRenderData, NCoreDataset, NCoreParser
 from splatax.losses import (
@@ -113,6 +120,8 @@ class Config:
     save_ply: bool = False
     log_every: int = 25
     seed: int = 42
+    cache_images: bool | Literal["auto"] = False
+    num_workers: int = DEFAULT_NUM_WORKERS
 
 
 def _make_synthetic_dataset(
@@ -164,9 +173,11 @@ def _make_synthetic_dataset(
 def _load_dataset(cfg: Config):
     if cfg.data_dir is None:
         views, pts, cols, scale = _make_synthetic_dataset(seed=cfg.seed)
-        return views, [], None, None, pts, cols, scale
+        return views, [], None, None, None, None, pts, cols, scale
 
     if cfg.data_type == "ncore":
+        if cfg.cache_images is not False:
+            raise ValueError("cache_images is not supported for data_type='ncore'.")
         parser = NCoreParser(
             meta_json_path=cfg.data_dir,
             factor=1.0 / cfg.data_factor if cfg.data_factor > 1 else 1.0,
@@ -183,7 +194,7 @@ def _load_dataset(cfg: Config):
         pts = jnp.asarray(parser.points, dtype=jnp.float32)
         cols = jnp.asarray(parser.points_rgb, dtype=jnp.float32) / 255.0
         scene_scale = max(parser.scene_scale * 1.1, 1.0)
-        return None, [], trainset, cam_data, pts, cols, scene_scale
+        return None, [], None, None, trainset, cam_data, pts, cols, scene_scale
 
     colmap_parser = ColmapParser(
         cfg.data_dir,
@@ -193,38 +204,44 @@ def _load_dataset(cfg: Config):
         images_dir=None if cfg.images == "images" else cfg.images,
     )
     use_split = cfg.test_every > 0 and len(colmap_parser.image_names) > 1
-    train_frames = ColmapDataset(colmap_parser, split="train" if use_split else "all").to_frames()
-    val_frames = ColmapDataset(colmap_parser, split="val").to_frames() if use_split else []
-
-    def _frames_to_views(frame_list):
-        out = []
-        for f in frame_list:
-            vm = jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32)
-            K = jnp.asarray(f.camera.K[None], dtype=jnp.float32)
-            img = f.load_image()[None]
-            mask = jnp.asarray(f.mask[None], dtype=jnp.bool_) if f.mask is not None else None
-            out.append((vm, K, img, mask))
-        return out
-
-    views = _frames_to_views(train_frames)
-    val_views = _frames_to_views(val_frames)
+    colmap_trainset = ColmapDataset(colmap_parser, split="train" if use_split else "all")
+    train_frames = colmap_trainset.to_frames(load_depths=False)
+    val_frames: list[Frame] = (
+        ColmapDataset(colmap_parser, split="val").to_frames(load_depths=False) if use_split else []
+    )
+    colmap_cameras = [
+        (
+            jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32),
+            jnp.asarray(f.camera.K[None], dtype=jnp.float32),
+            jnp.asarray(f.mask[None], dtype=jnp.bool_) if f.mask is not None else None,
+        )
+        for f in train_frames
+    ]
     pts = jnp.asarray(colmap_parser.points, dtype=jnp.float32)
     cols = jnp.asarray(colmap_parser.points_rgb, dtype=jnp.float32) / 255.0
     scene_scale = max(float(colmap_parser.scene_scale), 1.0)
-    return views, val_views, None, None, pts, cols, scene_scale
+    return None, val_frames, colmap_trainset, colmap_cameras, None, None, pts, cols, scene_scale
 
 
 def run_training(cfg: Config) -> dict[str, float]:
     (
         views,
-        val_views,
+        val_frames,
+        colmap_trainset,
+        colmap_cameras,
         ncore_trainset,
         ncore_cam_data,
         init_pts,
         init_rgb,
         scene_scale,
     ) = _load_dataset(cfg)
-    num_views = len(ncore_trainset) if ncore_trainset is not None else len(views)
+    if ncore_trainset is not None:
+        num_views = len(ncore_trainset)
+    elif colmap_trainset is not None:
+        num_views = len(colmap_trainset)
+    else:
+        assert views is not None
+        num_views = len(views)
     scene = create_splats_from_points(
         init_pts,
         init_rgb,
@@ -289,163 +306,194 @@ def run_training(cfg: Config) -> dict[str, float]:
             f"(start_step={start_step}, N={scene.num_gaussians()})"
         )
 
+    u8_to_f32 = make_u8_to_f32_transfer() if (colmap_trainset is not None or val_frames) else None
+    colmap_iter = None
+    if colmap_trainset is not None and cfg.max_steps > start_step:
+        colmap_loader = colmap_trainset.to_grain_dataloader(
+            shuffle=True,
+            seed=cfg.seed,
+            steps=cfg.max_steps,
+            start_step=start_step,
+            cache_images=cfg.cache_images,
+            pin_memory=True,
+            worker_count=cfg.num_workers,
+            include_metadata=False,
+        )
+        colmap_iter = iter(colmap_loader)
+        colmap_iter.start_prefetch()
+
     t0 = time.perf_counter()
     last_loss = 0.0
     last_psnr = 0.0
     last_ssim = 0.0
+    completed_loader = False
 
-    for step in range(start_step, cfg.max_steps):
-        if cfg.means_lr_final is not None:
-            optimizers["means"].param_groups[0]["lr"] = exponential_lr_decay(
-                step,
-                cfg.means_lr * scene_scale,
-                cfg.means_lr_final * scene_scale,
-                cfg.max_steps,
-            )
-
-        view_idx = step % num_views
-        cam_render: CameraRenderData | None = None
-        viewmats_rs = None
-        valid_mask = None
-        if ncore_trainset is not None:
-            sample = ncore_trainset[view_idx]
-            viewmats = jnp.asarray(sample["viewmat"][None], dtype=jnp.float32)
-            Ks = jnp.asarray(sample["K"][None], dtype=jnp.float32)
-            target_rgb = jnp.asarray(sample["image"][None], dtype=jnp.float32)
-            if "mask" in sample:
-                valid_mask = jnp.asarray(sample["mask"][None], dtype=jnp.bool_)
-            assert ncore_cam_data is not None
-            cam_render = ncore_cam_data[sample["camera_idx"]]
-            if cfg.ncore_rolling_shutter:
-                viewmats_rs = jnp.asarray(sample["viewmat_end"][None], dtype=jnp.float32)
-        else:
-            assert views is not None
-            viewmats, Ks, target_rgb, valid_mask = views[view_idx]
-
-        height, width = int(target_rgb.shape[1]), int(target_rgb.shape[2])
-        sh_degree = min(step // max(cfg.sh_degree_interval, 1), cfg.sh_degree)
-        n = scene.num_gaussians()
-
-        extra_rast_kwargs = (
-            cam_render.to_rasterization_kwargs(use_rolling_shutter=cfg.ncore_rolling_shutter)
-            if cam_render is not None
-            else {}
-        )
-        use_ut = cfg.with_ut or (cam_render is not None and cam_render.requires_ut)
-        use_eval3d = cfg.with_eval3d or (cam_render is not None and cam_render.requires_ut)
-        effective_packed = cfg.packed and not (use_ut or use_eval3d)
-        if viewmats_rs is not None:
-            extra_rast_kwargs["viewmats_rs"] = viewmats_rs
-
-        raw_params = {k: v.get_value() for k, v in scene.splats.items()}
-        carrier = jnp.zeros((1, n, 2), dtype=jnp.float32)
-        bil_graphdef, bil_state = (
-            nnx.split(bil_grids, nnx.Param) if bil_grids is not None else (None, None)
-        )
-
-        def _loss_fn(p_dict, c_m2d, b_state):
-            colors = jnp.concatenate([p_dict["sh0"], p_dict["shN"]], axis=1)
-            renders, _alphas, info = rasterization(
-                means=p_dict["means"],
-                quats=p_dict["quats"],
-                scales=jnp.exp(p_dict["scales"]),
-                opacities=jax.nn.sigmoid(p_dict["opacities"]),
-                colors=colors,
-                viewmats=viewmats,
-                Ks=Ks,
-                width=width,
-                height=height,
-                sh_degree=sh_degree,
-                packed=effective_packed,
-                absgrad=cfg.absgrad,
-                rasterize_mode="antialiased" if (cfg.antialiased and not use_ut) else "classic",
-                with_ut=use_ut,
-                with_eval3d=use_eval3d,
-                means2d_grad_carrier=c_m2d,
-                **extra_rast_kwargs,
-            )
-            pred = renders
-            target = target_rgb
-            tv = jnp.zeros((), dtype=jnp.float32)
-            if bil_graphdef is not None and b_state is not None:
-                bg_mod = nnx.merge(bil_graphdef, b_state)
-                pred = bg_mod(pred, jnp.array([view_idx], dtype=jnp.int32))
-                tv = cfg.bilateral_grid_tv_weight * bg_mod.tv_loss()
-            if valid_mask is not None:
-                pred = jnp.where(valid_mask[..., None], pred, 0.0)
-                target = jnp.where(valid_mask[..., None], target, 0.0)
-            loss = fused_l1_ssim_loss(pred, target, ssim_lambda=cfg.ssim_lambda) + tv
-            if cfg.opacity_reg > 0.0:
-                loss = loss + cfg.opacity_reg * opacity_reg_loss(p_dict["opacities"])
-            if cfg.scale_reg > 0.0:
-                loss = loss + cfg.scale_reg * scale_reg_loss(p_dict["scales"])
-            return loss, (info, pred)
-
-        (loss, (info, pred)), (p_grads, m2d_grad, b_grads) = jax.value_and_grad(
-            _loss_fn, argnums=(0, 1, 2), has_aux=True
-        )(raw_params, carrier, bil_state)
-
-        if m2d_grad is not None:
-            info["means2d_absgrad" if cfg.absgrad else "means2d_grad"] = m2d_grad
-
-        strategy.step_pre_backward(scene.splats, optimizers, strategy_state, step, info)
-
-        radii = info.get("radii")
-        if radii is not None:
-            if effective_packed and info.get("gaussian_ids") is not None:
-                vis = jnp.zeros((n,), dtype=jnp.bool_).at[info["gaussian_ids"]].set(True)
-            else:
-                vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
-        else:
-            vis = jnp.ones((n,), dtype=jnp.bool_)
-
-        for name, opt in optimizers.items():
-            opt.step(visibility=vis, grads=p_grads[name])
-
-        if bil_opt is not None and b_grads is not None:
-            bil_opt.update(bil_grids, b_grads)
-
-        if isinstance(strategy, MCMCStrategy):
-            strategy.step_post_backward(
-                scene.splats,
-                optimizers,
-                strategy_state,
-                step,
-                info,
-                lr=optimizers["means"].param_groups[0]["lr"],
-                scene=scene,
-            )
-        else:
-            strategy.step_post_backward(
-                scene.splats,
-                optimizers,
-                strategy_state,
-                step,
-                info,
-                packed=effective_packed,
-                scene=scene,
-            )
-
-        last_loss = float(loss)
-        if (
-            (step + 1) % max(cfg.log_every, 1) == 0
-            or step == start_step
-            or step == cfg.max_steps - 1
-        ):
-            pred_clip = jnp.clip(pred, 0.0, 1.0)
-            mse = float(jnp.mean((pred_clip - target_rgb) ** 2))
-            last_psnr = -10.0 * math.log10(max(mse, 1e-10))
-            last_ssim = float(
-                1.0
-                - ssim_loss(
-                    jnp.moveaxis(pred_clip, -1, 1),
-                    jnp.moveaxis(target_rgb, -1, 1),
+    try:
+        for step in range(start_step, cfg.max_steps):
+            if cfg.means_lr_final is not None:
+                optimizers["means"].param_groups[0]["lr"] = exponential_lr_decay(
+                    step,
+                    cfg.means_lr * scene_scale,
+                    cfg.means_lr_final * scene_scale,
+                    cfg.max_steps,
                 )
+
+            cam_render: CameraRenderData | None = None
+            viewmats_rs = None
+            valid_mask = None
+            if ncore_trainset is not None:
+                view_idx = step % num_views
+                sample = ncore_trainset[view_idx]
+                viewmats = jnp.asarray(sample["viewmat"][None], dtype=jnp.float32)
+                Ks = jnp.asarray(sample["K"][None], dtype=jnp.float32)
+                target_rgb = jnp.asarray(sample["image"][None], dtype=jnp.float32)
+                if "mask" in sample:
+                    valid_mask = jnp.asarray(sample["mask"][None], dtype=jnp.bool_)
+                assert ncore_cam_data is not None
+                cam_render = ncore_cam_data[sample["camera_idx"]]
+                if cfg.ncore_rolling_shutter:
+                    viewmats_rs = jnp.asarray(sample["viewmat_end"][None], dtype=jnp.float32)
+            elif colmap_iter is not None:
+                assert colmap_cameras is not None and u8_to_f32 is not None
+                view_idx, rgb_u8 = next(colmap_iter)
+                viewmats, Ks, valid_mask = colmap_cameras[int(view_idx)]
+                target_rgb = u8_to_f32(rgb_u8)
+            else:
+                assert views is not None
+                view_idx = step % num_views
+                viewmats, Ks, target_rgb, valid_mask = views[view_idx]
+
+            height, width = int(target_rgb.shape[1]), int(target_rgb.shape[2])
+            sh_degree = min(step // max(cfg.sh_degree_interval, 1), cfg.sh_degree)
+            n = scene.num_gaussians()
+
+            extra_rast_kwargs = (
+                cam_render.to_rasterization_kwargs(use_rolling_shutter=cfg.ncore_rolling_shutter)
+                if cam_render is not None
+                else {}
             )
-            print(
-                f"Step {step + 1:5d}/{cfg.max_steps} | N={scene.num_gaussians():7d} | "
-                f"Loss={last_loss:.4f} | PSNR={last_psnr:.2f} dB | SSIM={last_ssim:.4f}"
+            use_ut = cfg.with_ut or (cam_render is not None and cam_render.requires_ut)
+            use_eval3d = cfg.with_eval3d or (cam_render is not None and cam_render.requires_ut)
+            effective_packed = cfg.packed and not (use_ut or use_eval3d)
+            if viewmats_rs is not None:
+                extra_rast_kwargs["viewmats_rs"] = viewmats_rs
+
+            raw_params = {k: v.get_value() for k, v in scene.splats.items()}
+            carrier = jnp.zeros((1, n, 2), dtype=jnp.float32)
+            bil_graphdef, bil_state = (
+                nnx.split(bil_grids, nnx.Param) if bil_grids is not None else (None, None)
             )
+
+            def _loss_fn(p_dict, c_m2d, b_state):
+                colors = jnp.concatenate([p_dict["sh0"], p_dict["shN"]], axis=1)
+                renders, _alphas, info = rasterization(
+                    means=p_dict["means"],
+                    quats=p_dict["quats"],
+                    scales=jnp.exp(p_dict["scales"]),
+                    opacities=jax.nn.sigmoid(p_dict["opacities"]),
+                    colors=colors,
+                    viewmats=viewmats,
+                    Ks=Ks,
+                    width=width,
+                    height=height,
+                    sh_degree=sh_degree,
+                    packed=effective_packed,
+                    absgrad=cfg.absgrad,
+                    rasterize_mode="antialiased" if (cfg.antialiased and not use_ut) else "classic",
+                    with_ut=use_ut,
+                    with_eval3d=use_eval3d,
+                    means2d_grad_carrier=c_m2d,
+                    **extra_rast_kwargs,
+                )
+                pred = renders
+                target = target_rgb
+                tv = jnp.zeros((), dtype=jnp.float32)
+                if bil_graphdef is not None and b_state is not None:
+                    bg_mod = nnx.merge(bil_graphdef, b_state)
+                    pred = bg_mod(pred, jnp.array([view_idx], dtype=jnp.int32))
+                    tv = cfg.bilateral_grid_tv_weight * bg_mod.tv_loss()
+                if valid_mask is not None:
+                    pred = jnp.where(valid_mask[..., None], pred, 0.0)
+                    target = jnp.where(valid_mask[..., None], target, 0.0)
+                loss = fused_l1_ssim_loss(pred, target, ssim_lambda=cfg.ssim_lambda) + tv
+                if cfg.opacity_reg > 0.0:
+                    loss = loss + cfg.opacity_reg * opacity_reg_loss(p_dict["opacities"])
+                if cfg.scale_reg > 0.0:
+                    loss = loss + cfg.scale_reg * scale_reg_loss(p_dict["scales"])
+                return loss, (info, pred)
+
+            (loss, (info, pred)), (p_grads, m2d_grad, b_grads) = jax.value_and_grad(
+                _loss_fn, argnums=(0, 1, 2), has_aux=True
+            )(raw_params, carrier, bil_state)
+
+            if m2d_grad is not None:
+                info["means2d_absgrad" if cfg.absgrad else "means2d_grad"] = m2d_grad
+
+            strategy.step_pre_backward(scene.splats, optimizers, strategy_state, step, info)
+
+            radii = info.get("radii")
+            if radii is not None:
+                if effective_packed and info.get("gaussian_ids") is not None:
+                    vis = jnp.zeros((n,), dtype=jnp.bool_).at[info["gaussian_ids"]].set(True)
+                else:
+                    vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
+            else:
+                vis = jnp.ones((n,), dtype=jnp.bool_)
+
+            for name, opt in optimizers.items():
+                opt.step(visibility=vis, grads=p_grads[name])
+
+            if bil_opt is not None and b_grads is not None:
+                bil_opt.update(bil_grids, b_grads)
+
+            if isinstance(strategy, MCMCStrategy):
+                strategy.step_post_backward(
+                    scene.splats,
+                    optimizers,
+                    strategy_state,
+                    step,
+                    info,
+                    lr=optimizers["means"].param_groups[0]["lr"],
+                    scene=scene,
+                )
+            else:
+                strategy.step_post_backward(
+                    scene.splats,
+                    optimizers,
+                    strategy_state,
+                    step,
+                    info,
+                    packed=effective_packed,
+                    scene=scene,
+                )
+
+            last_loss = float(loss)
+            if (
+                (step + 1) % max(cfg.log_every, 1) == 0
+                or step == start_step
+                or step == cfg.max_steps - 1
+            ):
+                pred_clip = jnp.clip(pred, 0.0, 1.0)
+                mse = float(jnp.mean((pred_clip - target_rgb) ** 2))
+                last_psnr = -10.0 * math.log10(max(mse, 1e-10))
+                last_ssim = float(
+                    1.0
+                    - ssim_loss(
+                        jnp.moveaxis(pred_clip, -1, 1),
+                        jnp.moveaxis(target_rgb, -1, 1),
+                    )
+                )
+                print(
+                    f"Step {step + 1:5d}/{cfg.max_steps} | N={scene.num_gaussians():7d} | "
+                    f"Loss={last_loss:.4f} | PSNR={last_psnr:.2f} dB | SSIM={last_ssim:.4f}"
+                )
+        if colmap_iter is not None:
+            # Exhaust StopIteration so Grain's multiprocessing iterator shuts down cleanly.
+            next(colmap_iter, None)
+        completed_loader = True
+    finally:
+        if not completed_loader:
+            close_dataloader_iterator(colmap_iter)
 
     elapsed = time.perf_counter() - t0
     if cfg.checkpoint_dir is not None:
@@ -490,11 +538,15 @@ def run_training(cfg: Config) -> dict[str, float]:
         "num_gaussians": float(scene.num_gaussians()),
     }
 
-    if val_views:
+    if val_frames:
+        assert u8_to_f32 is not None
         val_psnrs: list[float] = []
         raw_params = {k: v.get_value() for k, v in scene.splats.items()}
         colors = jnp.concatenate([raw_params["sh0"], raw_params["shN"]], axis=1)
-        for vm, K, tgt, _ in val_views:
+        for f in val_frames:
+            vm = jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32)
+            K = jnp.asarray(f.camera.K[None], dtype=jnp.float32)
+            tgt = u8_to_f32(f.load_rgb())
             h, w = int(tgt.shape[1]), int(tgt.shape[2])
             pred_val, _, _ = rasterization(
                 means=raw_params["means"],
@@ -514,7 +566,7 @@ def run_training(cfg: Config) -> dict[str, float]:
             mse_v = float(jnp.mean((jnp.clip(pred_val, 0.0, 1.0) - tgt) ** 2))
             val_psnrs.append(-10.0 * math.log10(max(mse_v, 1e-10)))
         result["val_psnr"] = float(np.mean(val_psnrs))
-        print(f"Val ({len(val_views)} views) | PSNR={result['val_psnr']:.2f} dB")
+        print(f"Val ({len(val_frames)} views) | PSNR={result['val_psnr']:.2f} dB")
 
     print(f"Done in {elapsed:.2f}s | Final N={scene.num_gaussians()} | PSNR={last_psnr:.2f} dB")
     return result
@@ -553,8 +605,23 @@ def main() -> None:
     parser.add_argument("--save_ply", action="store_true")
     parser.add_argument("--log_every", type=int, default=25)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--cache_images",
+        nargs="?",
+        const="true",
+        default="false",
+        help="Cache decoded uint8 training images in Host RAM / pinned_host (true/false/auto)",
+    )
+    parser.add_argument(
+        "--num_workers",
+        type=int,
+        default=DEFAULT_NUM_WORKERS,
+        help="Number of Grain DataLoader worker processes when streaming from disk (default: 4)",
+    )
     args = parser.parse_args()
-    run_training(Config(**vars(args)))
+    cfg_kwargs = vars(args)
+    cfg_kwargs["cache_images"] = parse_cache_images_arg(cfg_kwargs["cache_images"])
+    run_training(Config(**cfg_kwargs))
 
 
 if __name__ == "__main__":
