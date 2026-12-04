@@ -24,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Documentation
 - Documented the `jax.jit` contract of the functional API (`packed=False`, static `max_isects`, overflow reporting) and corrected the migration guide, which claimed the default call works inside `@jax.jit`.
+- **Mip-NeRF 360 evaluation tables**: reran the 70-run suite at commit `e09678b` and regenerated the `splatax` rows of `docs/eval.md` and of both READMEs, which held the v0.1.0 numbers. On the 7-scene means, 30k training takes 21 to 29% less time in every configuration (3DGS default 232 s to 166 s, and 69 s to 38 s at 7k; `mcmc (1 mill)` 129 s to 93 s; 2DGS without regularization 266 s to 201 s) and peaks 2 to 10% lower in GPU memory. The PSNR means are within 0.1 dB of the v0.1.0 tables except `default` (29.03 to 28.82 dB) and `absgrad` (29.05 to 28.91 dB). Every cell is one run, and `docs/eval.md` now states the measured run-to-run variation: `default` / `kitchen`, 30.54 dB in the new table and 31.36 dB in the old one, gave 30.31 to 31.41 dB over 21 repeated runs.
 
 ## [0.1.0] - 2026-12-02
 

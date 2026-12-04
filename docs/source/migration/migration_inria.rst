@@ -21,7 +21,7 @@ Benefits of Migrating to ``splatax``
 ------------------------------------
 
 * **Up to 65% Lower Peak GPU Memory**: On Mip-NeRF 360 30k default settings, ``splatax``
-  peaks at **3.17 GB** mean VRAM compared to **8.95 GB** for Inria 3DGS (see
+  peaks at **3.11 GB** mean VRAM compared to **8.95 GB** for Inria 3DGS (see
   :doc:`../tests/eval`).
 * **Pure Python + JAX End-to-End**: No C++/NVCC wheel compilation required; kernels
   compile via NVIDIA CUTLASS CuTe DSL or fall back cleanly to Pallas Mosaic GPU / CPU JAX.
