@@ -183,6 +183,130 @@ def test_trainer_mcmc_bucketing_fused_zero_flush_and_parity(mode: str):
     )
 
 
+def _spy_calls(obj, name: str) -> list:
+    """Wrap ``obj.name`` so that the result of every call is recorded in the returned list."""
+    calls: list = []
+    orig = getattr(obj, name)
+
+    def _spy(*args, **kwargs):
+        calls.append(orig(*args, **kwargs))
+        return calls[-1]
+
+    setattr(obj, name, _spy)
+    return calls
+
+
+def _assert_splats_and_rng_match(tr_b: Trainer, tr_u: Trainer) -> None:
+    tr_b.sync_bucket()
+    for k in ("means", "scales", "quats", "opacities", "sh0", "shN"):
+        np.testing.assert_allclose(
+            np.asarray(tr_b.scene.splats[k].get_value()),
+            np.asarray(tr_u.scene.splats[k].get_value()),
+            atol=2e-3,
+            rtol=2e-3,
+            err_msg=f"Exactly full bucket vs unbucketed mismatch on {k}",
+        )
+    assert bool(
+        jnp.array_equal(
+            jax.random.key_data(tr_b.strategy_state["_rng_key"]),
+            jax.random.key_data(tr_u.strategy_state["_rng_key"]),
+        )
+    )
+
+
+def test_trainer_mcmc_exactly_full_bucket_stays_resident_and_matches_unbucketed():
+    """A count that exactly fills its bucket keeps the in-bucket refine (no host fallback)."""
+    n0, cap = 61, 64
+    pts, cols, scales, quats, viewmats, Ks, tgt = _make_trainer_inputs(n=n0, seed=515)
+    # Twelve faint Gaussians (opacity 0.018): alive at the default min_opacity, dead once it is
+    # raised to 0.05. The tiny opacity learning rate keeps them there until the second refine.
+    opacities = jnp.asarray(np.where(np.arange(n0) < 12, -4.0, 0.0), dtype=jnp.float32)
+    common = dict(
+        mode="3dgs",
+        strategy="mcmc",
+        sh_degree=2,
+        opacities_lr=1e-4,
+        opacity_reg=0.01,
+        scale_reg=0.01,
+        use_jit=True,
+        packed=False,
+        tile_size=16,
+        cap_max=cap,
+    )
+    trainers = []
+    for bucket_kw in ({"use_bucketing": True, "bucket_min_size": cap}, {"use_bucketing": False}):
+        scene = _build_scene(pts, cols, scales, quats, sh_degree=2)
+        scene.splats["opacities"].set_value(opacities)
+        tr = Trainer(scene, TrainConfig(**common, **bucket_kw))  # type: ignore[arg-type]
+        tr.strategy.refine_start_iter = 1
+        tr.strategy.refine_every = 4
+        tr.strategy.refine_stop_iter = 10
+        trainers.append(tr)
+    tr_b, tr_u = trainers
+    host_refines = _spy_calls(tr_b.strategy, "step_post_backward")
+    bucket_builds = _spy_calls(tr_b, "_pad_splats_and_moments")
+
+    def _num_faint_unbucketed() -> int:
+        opa = jax.nn.sigmoid(tr_u.scene.splats["opacities"].get_value())
+        return int(jnp.sum(opa < 0.03))
+
+    # Step 4 grows 61 -> 64 (the bucket becomes exactly full); step 8 relocates while it is full.
+    for step in range(10):
+        if step == 8:
+            assert _num_faint_unbucketed() >= 12
+            for tr in (tr_b, tr_u):
+                tr.strategy.min_opacity = 0.05
+        m_b = tr_b.train_step(step, viewmats, Ks, tgt)
+        m_u = tr_u.train_step(step, viewmats, Ks, tgt)
+        np.testing.assert_allclose(m_b["loss"], m_u["loss"], atol=5e-4, rtol=5e-4)
+        assert m_b["num_gaussians"] == m_u["num_gaussians"] == (n0 if step < 4 else cap)
+        assert tr_b._bucket is not None and tr_b._bucket["cap"] == cap, f"bucket lost at {step}"
+        if step == 8:
+            assert _num_faint_unbucketed() == 0, "the faint Gaussians were not relocated"
+    assert not host_refines, "exactly full bucket fell back to the strategy's host refine"
+    assert len(bucket_builds) == 1, "the bucket was rebuilt from the scene"
+    _assert_splats_and_rng_match(tr_b, tr_u)
+
+
+def test_trainer_default_exactly_full_bucket_refines_in_bucket_and_matches_unbucketed():
+    """A scene that starts exactly at a bucket capacity trains and densifies in the bucket."""
+    n0 = 64
+    pts, cols, scales, quats, viewmats, Ks, tgt = _make_trainer_inputs(n=n0, seed=616)
+    common = dict(
+        mode="3dgs",
+        strategy="default",
+        sh_degree=2,
+        use_jit=True,
+        packed=False,
+        tile_size=16,
+    )
+    trainers = []
+    for bucket_kw in ({"use_bucketing": True, "bucket_min_size": n0}, {"use_bucketing": False}):
+        scene = _build_scene(pts, cols, scales, quats, sh_degree=2)
+        tr = Trainer(scene, TrainConfig(**common, **bucket_kw))  # type: ignore[arg-type]
+        tr.strategy.refine_start_iter = 1
+        tr.strategy.refine_every = 4
+        tr.strategy.grow_grad2d = 1e-6
+        trainers.append(tr)
+    tr_b, tr_u = trainers
+    host_refines = _spy_calls(tr_b.strategy, "_refine_and_reset_fused")
+    bucket_builds = _spy_calls(tr_b, "_pad_splats_and_moments")
+
+    # Steps 0..3 run exactly full (64 of 64); step 4 densifies out of that bucket.
+    for step in range(6):
+        m_b = tr_b.train_step(step, viewmats, Ks, tgt)
+        m_u = tr_u.train_step(step, viewmats, Ks, tgt)
+        np.testing.assert_allclose(m_b["loss"], m_u["loss"], atol=5e-4, rtol=5e-4)
+        assert m_b["num_gaussians"] == m_u["num_gaussians"]
+        assert tr_b._bucket is not None, f"bucket lost at {step}"
+        if step < 4:
+            assert tr_b._bucket["n"] == tr_b._bucket["cap"] == n0
+    assert m_b["num_gaussians"] > n0
+    assert not host_refines, "exactly full bucket fell back to the strategy's host refine"
+    assert len(bucket_builds) == 1, "the bucket was rebuilt from the scene"
+    _assert_splats_and_rng_match(tr_b, tr_u)
+
+
 def test_trainer_bounded_lru_jit_step_cache():
     """_jit_step_cache enforces jit_cache_maxsize with LRU eviction."""
     pts, cols, scales, quats, viewmats, Ks, _ = _make_trainer_inputs(n=32, seed=606)

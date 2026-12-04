@@ -1060,11 +1060,13 @@ class Trainer:
             )
             pad = cap - n
             is_bucketed = self.cfg.use_bucketing
-            cur_param_ids = {k: id(v) for k, v in self.scene.splats.items()} if pad > 0 else {}
+            # The bucket is used whenever bucketing is on, also when the count exactly fills it
+            # (pad == 0): only the bucket path refines on device.
+            cur_param_ids = {k: id(v) for k, v in self.scene.splats.items()} if is_bucketed else {}
 
             b = self._bucket
             bucket_base_hit = (
-                pad > 0
+                is_bucketed
                 and b is not None
                 and b["n"] == n
                 and b["cap"] == cap
@@ -1165,7 +1167,7 @@ class Trainer:
                     cur_rng = self.strategy_state.get("_rng_key")
                     mcmc_rng_in = jax.random.key(0) if cur_rng is None else cur_rng
 
-                if pad > 0:
+                if is_bucketed:
                     params_in, m_in, v_in = self._pad_splats_and_moments(
                         raw_params, exp_avgs, exp_avg_sqs, pad
                     )
@@ -1342,7 +1344,7 @@ class Trainer:
                         max_isects_upper,
                     )
 
-            if pad > 0:
+            if is_bucketed:
                 should_refine_default = False
                 should_reset_default = False
                 if is_default and update_default_stats:
@@ -1455,7 +1457,6 @@ class Trainer:
                         min_bucket=self.cfg.bucket_min_size,
                         step=self.cfg.bucket_step,
                     )
-                    next_pad = next_cap - n_new
 
                     src_idx_pad = np.zeros((next_cap,), dtype=np.int32)
                     valid_pad = np.zeros((next_cap,), dtype=np.bool_)
@@ -1522,57 +1523,23 @@ class Trainer:
                             else self._take_dummy_stat("_dummy_radii_1")
                         )
 
-                    if next_pad > 0:
-                        self._bucket = {
-                            "n": n_new,
-                            "cap": next_cap,
-                            "update_default_stats": update_default_stats,
-                            "need_radii_stat": need_radii_stat,
-                            "has_mcmc_rng": False,
-                            "mcmc_rng_key": None,
-                            "param_ids": cur_param_ids,
-                            "params": b_params,
-                            "exp_avgs": b_m,
-                            "exp_avg_sqs": b_v,
-                            "grad2d": b_grad2d,
-                            "count": b_count,
-                            "radii": b_radii,
-                        }
-                        self._bucket_dirty = True
-                        self._owned_param_ids = set()
-                    else:
-                        # Exact bucket boundary (next_pad == 0): store directly in scene/optimizers
-                        self._bucket = None
-                        self._bucket_dirty = False
-                        owned_new: set[int] = set()
-                        self._syncing_bucket = True
-                        try:
-                            for name, opt in self.optimizers.items():
-                                if name not in b_params:
-                                    continue
-                                p = opt.param_groups[0]["params"][0]
-                                st = opt.state[opt._param_key(p)]
-                                st["exp_avg"] = b_m.pop(name)
-                                st["exp_avg_sq"] = b_v.pop(name)
-                                val_dev = b_params.pop(name)
-                                owned_new.add(id(val_dev))
-                                new_p = opt._set_value(p, val_dev)
-                                if new_p is not p:
-                                    old_key = opt._param_key(p)
-                                    opt.param_groups[0]["params"][0] = new_p
-                                    opt.state[opt._param_key(new_p)] = opt.state.pop(old_key)
-                                    if name in self.scene.splats:
-                                        self.scene.splats[name] = new_p
-                            self.strategy_state["grad2d"] = b_grad2d
-                            self.strategy_state["count"] = b_count
-                            if need_radii_stat:
-                                self.strategy_state["radii"] = b_radii
-                            elif radii_dummy is not None:
-                                self._dummy_radii_1 = radii_dummy
-                        finally:
-                            self._syncing_bucket = False
-                        self._owned_param_ids = owned_new
-                        self._attach_bucket_hooks()
+                    self._bucket = {
+                        "n": n_new,
+                        "cap": next_cap,
+                        "update_default_stats": update_default_stats,
+                        "need_radii_stat": need_radii_stat,
+                        "has_mcmc_rng": False,
+                        "mcmc_rng_key": None,
+                        "param_ids": cur_param_ids,
+                        "params": b_params,
+                        "exp_avgs": b_m,
+                        "exp_avg_sqs": b_v,
+                        "grad2d": b_grad2d,
+                        "count": b_count,
+                        "radii": b_radii,
+                    }
+                    self._bucket_dirty = True
+                    self._owned_param_ids = set()
                     n = n_new
                 elif should_refine_mcmc:
                     # Hybrid GPU-gather MCMC refine: D2H only scales & opacities (~2.2% of bytes),
@@ -1631,7 +1598,6 @@ class Trainer:
                         min_bucket=self.cfg.bucket_min_size,
                         step=self.cfg.bucket_step,
                     )
-                    next_pad = next_cap - n_new
 
                     src_idx_p_pad = np.zeros((next_cap,), dtype=np.int32)
                     src_idx_m_pad = np.zeros((next_cap,), dtype=np.int32)
@@ -1705,55 +1671,23 @@ class Trainer:
                             k=float(self.strategy.noise_opacity_k),
                         )
 
-                    if next_pad > 0:
-                        self._bucket = {
-                            "n": n_new,
-                            "cap": next_cap,
-                            "update_default_stats": update_default_stats,
-                            "need_radii_stat": need_radii_stat,
-                            "has_mcmc_rng": True,
-                            "mcmc_rng_key": post_rng_key,
-                            "param_ids": cur_param_ids,
-                            "params": b_params,
-                            "exp_avgs": b_m,
-                            "exp_avg_sqs": b_v,
-                            "grad2d": new_grad2d,
-                            "count": new_count,
-                            "radii": new_radii_stat,
-                        }
-                        self._bucket_dirty = True
-                        self._owned_param_ids = set()
-                    else:
-                        self._bucket = None
-                        self._bucket_dirty = False
-                        owned_new: set[int] = set()
-                        self._syncing_bucket = True
-                        try:
-                            for name, opt in self.optimizers.items():
-                                if name not in b_params:
-                                    continue
-                                p = opt.param_groups[0]["params"][0]
-                                st = opt.state[opt._param_key(p)]
-                                st["exp_avg"] = b_m.pop(name)
-                                st["exp_avg_sq"] = b_v.pop(name)
-                                val_dev = b_params.pop(name)
-                                owned_new.add(id(val_dev))
-                                new_p = opt._set_value(p, val_dev)
-                                if new_p is not p:
-                                    old_key = opt._param_key(p)
-                                    opt.param_groups[0]["params"][0] = new_p
-                                    opt.state[opt._param_key(new_p)] = opt.state.pop(old_key)
-                                    if name in self.scene.splats:
-                                        self.scene.splats[name] = new_p
-                            if post_rng_key is not None:
-                                self.strategy_state["_rng_key"] = post_rng_key
-                        finally:
-                            self._syncing_bucket = False
-                        self._dummy_grad2d_1 = new_grad2d
-                        self._dummy_count_1 = new_count
-                        self._dummy_radii_1 = new_radii_stat
-                        self._owned_param_ids = owned_new
-                        self._attach_bucket_hooks()
+                    self._bucket = {
+                        "n": n_new,
+                        "cap": next_cap,
+                        "update_default_stats": update_default_stats,
+                        "need_radii_stat": need_radii_stat,
+                        "has_mcmc_rng": True,
+                        "mcmc_rng_key": post_rng_key,
+                        "param_ids": cur_param_ids,
+                        "params": b_params,
+                        "exp_avgs": b_m,
+                        "exp_avg_sqs": b_v,
+                        "grad2d": new_grad2d,
+                        "count": new_count,
+                        "radii": new_radii_stat,
+                    }
+                    self._bucket_dirty = True
+                    self._owned_param_ids = set()
                     n = n_new
                 else:
                     self._bucket = {
