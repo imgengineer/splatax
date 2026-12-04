@@ -37,6 +37,7 @@ from splatax import (
     rasterize_top_contributing_gaussian_ids_sparse,
     spherical_harmonics,
 )
+from splatax._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND
 from splatax._ops import (
     _cute_available,
     _pallas_available,
@@ -587,6 +588,83 @@ def test_isect_tiles_negative_depth_and_bounds(backend: str):
         with backend_override("cute"):
             with pytest.raises(ValueError, match="packed=True"):
                 isect_tiles(m2d[0], rad[0], dep[0], 8, 2, 2, packed=True)
+
+
+def _knife_edge_gaussians(edge: str, end: str, bases: int, steps: int, tile_size: int):
+    """Ellipses whose AccuTile range changes by one tile within a run of consecutive floats.
+
+    Each of the ``bases`` ellipses is repeated ``steps`` times, with its mean stepping
+    through consecutive float32 values around the point where one end of its chord on a
+    tile line (the image edge it crosses, or an interior line) lies on a crossing tile line.
+    """
+    rng = np.random.default_rng(0)
+    s_u, s_v = rng.uniform(4.0, 25.0, bases), rng.uniform(25.0, 90.0, bases)
+    ang = rng.uniform(-0.3, 0.3, bases)
+    cos, sin = np.cos(ang), np.sin(ang)
+    cuu = cos * cos * s_u * s_u + sin * sin * s_v * s_v
+    cuv = cos * sin * (s_u * s_u - s_v * s_v)
+    cvv = sin * sin * s_u * s_u + cos * cos * s_v * s_v
+    det = cuu * cvv - cuv * cuv
+    a, b, c = (x.astype(np.float32) for x in (cvv / det, -cuv / det, cuu / det))
+    opac = rng.uniform(0.3, 1.0, bases).astype(np.float32)
+    lo, hi = (300.0, 700.0) if edge == "interior" else (-12.0, -1.0)
+    mean_u = rng.uniform(lo, hi, bases).astype(np.float32)
+    a64, b64, c64, pu = (x.astype(np.float64) for x in (a, b, c, mean_u - np.float32(0.5)))
+    line = (np.floor(pu / tile_size) + 1.0) * tile_size if edge == "interior" else 0.0
+    t = np.minimum(GAUSSIAN_EXTEND**2, 2.0 * np.log(opac.astype(np.float64) / ALPHA_THRESHOLD))
+    root = np.sqrt(np.maximum((b64 * b64 - a64 * c64) * (line - pu) ** 2 + t * c64, 0.0))
+    chord_end = (-b64 * (line - pu) + (root if end == "max" else -root)) / c64
+    mean_v0 = (tile_size * rng.integers(20, 40, bases) - chord_end + 0.5).astype(np.float32)
+    offsets = np.arange(-(steps // 2), steps - steps // 2, dtype=np.int32)
+    mean_v = (mean_v0.view(np.int32)[:, None] + offsets).view(np.float32).reshape(-1)
+    means2d, conics = np.stack([np.repeat(mean_u, steps), mean_v], -1), np.stack([a, b, c], -1)
+    if edge == "top":  # the same ellipses with x and y swapped
+        means2d, conics = means2d[:, ::-1], conics[:, ::-1]
+    return means2d, np.repeat(conics, steps, 0), np.repeat(opac, steps)
+
+
+@pytest.mark.parametrize("backend", ["cute", "pallas"])
+def test_isect_tiles_accutile_emits_the_counted_pairs_at_tile_boundaries(backend: str):
+    """One kernel counts each Gaussian's tiles to size its slots, another fills them.
+
+    Where the second finds one tile fewer, a slot stays unwritten and the rasterizers
+    read a stale Gaussian id from it; one tile more overruns the next Gaussian's slots.
+    """
+    if backend == "cute" and not _HAS_CUTE:
+        pytest.skip("CuTe GPU required")
+    if backend == "pallas" and not _HAS_PALLAS:
+        pytest.skip("Pallas GPU required")
+
+    bases, steps = 256, 64
+    n = bases * steps
+    for coalesced in [False, True] if backend == "cute" else [None]:
+        for edge in ("left", "top", "interior"):
+            for end in ("min", "max"):
+                means2d, conics, opac = _knife_edge_gaussians(edge, end, bases, steps, 16)
+                with backend_override(backend):
+                    counts, _, fids, pair_count = isect_tiles(
+                        jnp.asarray(means2d)[None],
+                        jnp.full((1, n, 2), 5, dtype=jnp.int32),
+                        jnp.linspace(1.0, 2.0, n, dtype=jnp.float32)[None],
+                        16,
+                        64,
+                        64,
+                        conics=jnp.asarray(conics)[None],
+                        opacities=jnp.asarray(opac)[None],
+                        max_isects=1 << 22,
+                        _skip_tail=True,
+                        _return_pair_count=True,
+                        _coalesced_emit=coalesced,
+                    )
+                case = f"{edge} edge, chord {end}, coalesced={coalesced}"
+                counts = np.asarray(counts).reshape(bases, steps)
+                # The sweeps only test anything if the tile range does change inside them.
+                assert (counts.min(axis=1) != counts.max(axis=1)).mean() > 0.5, case
+                fids = np.asarray(fids)[: int(pair_count[0])]
+                assert fids.size == counts.sum() and fids.min() >= 0 and fids.max() < n, case
+                np.testing.assert_array_equal(
+                    np.bincount(fids, minlength=n).reshape(bases, steps), counts, err_msg=case
+                )
 
 
 # ---------------------------------------------------------------------------

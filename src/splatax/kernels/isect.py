@@ -13,6 +13,7 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, bits_for_count
+from . import half2
 from .pair_sort import sort_pairs_by_tile
 
 
@@ -41,10 +42,20 @@ def _accutile_chord(px, py, a, b, c, disc, t, is_y, coord):
     if is_y:
         pu, pv, coeff = py, px, a
     delta = coord - pu
-    rad = cute.max(disc * delta * delta + t * coeff, cute.Float32(0.0))
+    # Explicitly rounded, like the discriminant: left to the compiler, each kernel fuses
+    # these products into the sums its own way, and the count and emit kernels then
+    # disagree on a tile range whose end lies within an ulp of a tile boundary.
+    rad = cute.max(
+        half2.ffma(delta, half2.fmul(disc, delta), half2.fmul(t, coeff)), cute.Float32(0.0)
+    )
     root = cute.sqrt(rad)
-    mid = -b * delta
-    return (mid - root) / coeff + pv, (mid + root) / coeff + pv
+    mid = half2.fmul(-b, delta)
+    return half2.fsub(mid, root) / coeff + pv, half2.fadd(mid, root) / coeff + pv
+
+
+@cute.jit
+def _accutile_disc(a, b, c):
+    return half2.fsub(half2.fmul(b, b), half2.fmul(a, c))
 
 
 @cute.jit
@@ -67,7 +78,7 @@ def _accutile_process(
     out_fids,
     emit: cutlass.Constexpr,
 ):
-    disc = b * b - a * c
+    disc = _accutile_disc(a, b, c)
     count = cutlass.Int32(0)
     if disc < 0.0 and a > 0.0 and c > 0.0 and opacity >= cute.Float32(ALPHA_THRESHOLD):
         t = cute.min(
@@ -322,7 +333,7 @@ def _emit_one_coop(
         b = conics[i_l * 3 + 1]
         c = conics[i_l * 3 + 2]
         op = opacities[i_l]
-        disc = b * b - a * c
+        disc = _accutile_disc(a, b, c)
         if disc < 0.0 and a > 0.0 and c > 0.0 and op >= cute.Float32(ALPHA_THRESHOLD):
             t = cute.min(
                 cute.Float32(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND),
