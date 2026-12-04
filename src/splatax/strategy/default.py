@@ -16,6 +16,7 @@ from .ops import (
     _is_per_gaussian_state_tensor,
     _key_seed,
     _next_rng_key,
+    _np_max_scale,
     _np_sigmoid,
     _put_on_device,
     _unwrap,
@@ -174,7 +175,7 @@ class DefaultStrategy(Strategy):
         count_np = np.maximum(np.asarray(state["count"], dtype=np.float32), np.float32(1.0))
         grads_np = np.asarray(state["grad2d"], dtype=np.float32) / count_np
         is_grad_high = grads_np > self.grow_grad2d
-        max_scale = np.max(np.exp(np.asarray(_unwrap(params["scales"]), dtype=np.float32)), axis=-1)
+        max_scale = _np_max_scale(_unwrap(params["scales"]))
         is_small = max_scale <= self.grow_scale3d * state["scene_scale"]
         is_dupli = is_grad_high & is_small
         n_dupli = int(np.count_nonzero(is_dupli))
@@ -212,9 +213,8 @@ class DefaultStrategy(Strategy):
             < self.prune_opa
         )
         if step > self.reset_every:
-            is_too_big = (
-                np.max(np.exp(np.asarray(_unwrap(params["scales"]), dtype=np.float32)), axis=-1)
-                > self.prune_scale3d * state["scene_scale"]
+            is_too_big = _np_max_scale(_unwrap(params["scales"])) > (
+                self.prune_scale3d * state["scene_scale"]
             )
             if step < self.refine_scale2d_stop_iter:
                 is_too_big = is_too_big | (

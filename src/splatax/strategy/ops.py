@@ -82,6 +82,19 @@ def _np_logit(x: np.ndarray) -> np.ndarray:
     return np.log(xc / (1.0 - xc)).astype(np.float32)
 
 
+def _np_max_scale(log_scales: np.ndarray) -> np.ndarray:
+    """Largest activated scale per Gaussian: ``np.max(np.exp(log_scales), axis=-1)``.
+
+    Folds the trailing axis column by column: NumPy's reduction over a short trailing axis
+    is ~20x slower (110 ms vs 6 ms at 4.6M Gaussians) and the result is bit-identical.
+    """
+    s = np.exp(np.asarray(log_scales, dtype=np.float32))
+    out = s[..., 0]
+    for i in range(1, s.shape[-1]):
+        out = np.maximum(out, s[..., i])
+    return out
+
+
 def _np_quat_to_rotmat(quats: np.ndarray) -> np.ndarray:
     """Convert wxyz quaternions ``[M, 4]`` to rotation matrices ``[M, 3, 3]`` in NumPy."""
     q = np.asarray(quats, dtype=np.float32)
@@ -451,7 +464,7 @@ def refine_default_host_arrays(
         count = np.maximum(s_cur["count"], np.float32(1.0))
         grads = s_cur["grad2d"] / count
         is_grad_high = grads > grow_grad2d
-        max_scale = np.max(np.exp(p_cur["scales"].astype(np.float32)), axis=-1)
+        max_scale = _np_max_scale(p_cur["scales"])
         is_small = max_scale <= grow_scale3d * scene_scale
         is_dupli = is_grad_high & is_small
         dupli_sel = np.flatnonzero(is_dupli)
@@ -529,10 +542,7 @@ def refine_default_host_arrays(
         # 3. Prune
         is_prune = _np_sigmoid(p_cur["opacities"].reshape(-1)) < prune_opa
         if step > reset_every:
-            is_too_big = (
-                np.max(np.exp(p_cur["scales"].astype(np.float32)), axis=-1)
-                > prune_scale3d * scene_scale
-            )
+            is_too_big = _np_max_scale(p_cur["scales"]) > prune_scale3d * scene_scale
             if step < refine_scale2d_stop_iter and "radii" in s_cur:
                 is_too_big = is_too_big | (s_cur["radii"] > prune_scale2d)
             is_prune = is_prune | is_too_big
@@ -618,7 +628,7 @@ def plan_default_refine_host(
     count = np.maximum(count_np, np.float32(1.0))
     grads = grad2d_np / count
     is_grad_high = grads > grow_grad2d
-    max_scale = np.max(np.exp(scales_cur.astype(np.float32)), axis=-1)
+    max_scale = _np_max_scale(scales_cur)
     is_small = max_scale <= grow_scale3d * scene_scale
     is_dupli = is_grad_high & is_small
     dupli_sel = np.flatnonzero(is_dupli)
@@ -693,9 +703,7 @@ def plan_default_refine_host(
     # 3. Prune
     is_prune = _np_sigmoid(opas_cur.reshape(-1)) < prune_opa
     if step > reset_every:
-        is_too_big = (
-            np.max(np.exp(scales_cur.astype(np.float32)), axis=-1) > prune_scale3d * scene_scale
-        )
+        is_too_big = _np_max_scale(scales_cur) > prune_scale3d * scene_scale
         if step < refine_scale2d_stop_iter and radii_cur is not None:
             is_too_big = is_too_big | (radii_cur > prune_scale2d)
         is_prune = is_prune | is_too_big

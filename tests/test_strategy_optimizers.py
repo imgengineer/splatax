@@ -86,6 +86,22 @@ def _make_splats_and_opts(N: int = 32):
     return scene, opts
 
 
+@pytest.mark.parametrize("n_cols", [1, 2, 3])
+def test_np_max_scale_is_bit_identical_to_trailing_axis_max(n_cols):
+    from splatax.strategy.ops import _np_max_scale
+
+    log_scales = np.random.default_rng(0).normal(-4.0, 3.0, size=(4099, n_cols)).astype(np.float32)
+    log_scales[7, 0] = np.nan
+    log_scales[8, -1] = np.nan
+    log_scales[9, 0] = np.inf
+    log_scales[10] = -np.inf
+    got = _np_max_scale(log_scales)
+    assert got.dtype == np.float32
+    np.testing.assert_array_equal(got, np.max(np.exp(log_scales), axis=-1))
+    # Device arrays are accepted directly (the non-bucketed DefaultStrategy path passes them).
+    np.testing.assert_array_equal(_np_max_scale(jnp.asarray(log_scales)), got)
+
+
 def test_default_strategy_densify_prune_reset():
     scene, opts = _make_splats_and_opts(N=20)
     # Make a few small high-grad (duplicate), big high-grad (split), and low-opacity (prune)

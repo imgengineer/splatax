@@ -12,6 +12,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`splatax-view`**: a view that overflows the arena is re-rendered with a larger one instead of dropping Gaussians.
 - **`packed=True` under tracing**: the pure-JAX and Pallas backends now raise the same actionable `ValueError` as CuTe (`pass packed=False inside @jax.jit`) instead of a `ConcretizationTypeError`.
 
+### Performance
+- **Default densification on the host**: the host-side refine (`refine_default_host_arrays`, `DefaultStrategy`) took each Gaussian's largest scale with `np.max(np.exp(scales), axis=-1)`, which NumPy reduces at about 20 ns per row over a short trailing axis (roughly 200 ms per refine at 4.6M Gaussians). The trailing axis is now folded column by column with bit-identical results.
+- **`examples/benchmarks/eval_m360.py`**: MCMC runs start one capacity bucket below the one that holds `cap_max`, and 3DGS default-strategy runs start at `2**20`, which skips the early bucket changes (each recompiles the CuTe kernels, about 2.5 s) without changing the final bucket.
+
 ### Documentation
 - Documented the `jax.jit` contract of the functional API (`packed=False`, static `max_isects`, overflow reporting) and corrected the migration guide, which claimed the default call works inside `@jax.jit`.
 

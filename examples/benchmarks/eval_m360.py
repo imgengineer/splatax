@@ -680,6 +680,7 @@ def run_train(
     from splatax.data import close_dataloader_iterator, make_u8_to_f32_transfer
     from splatax.io_manager.colmap import ColmapDataset, ColmapParser
     from splatax.strategy import DefaultStrategy
+    from splatax.training import bucket_capacity
     from splatax.training.trainer import TrainConfig, Trainer, create_splats_from_points
 
     spec = CONFIGS[config_name]
@@ -723,6 +724,20 @@ def run_train(
         init_scale=float(spec["init_scale"]),
         scene_id=scene_name,
     )
+    # Every change of capacity bucket recompiles the CuTe kernels (~2.5 s), so skip the early ones
+    # where that leaves the reported peak memory alone. MCMC grows to exactly cap_max: start one
+    # bucket below the final one (for 1M/2M/3M that is the bucket holding 85% of cap_max). Starting
+    # in the final bucket saves one more change, but then every growth refine reallocates
+    # full-capacity arrays and the allocator's peak rises (1.30 -> 1.34 GB on garden at 1M). 3DGS
+    # default densification reaches the 2**20 bucket on every scene (smallest measured: absgrad
+    # counter, 1.05M), so that floor leaves the final bucket unchanged. 2DGS scenes can end below
+    # it (counter: 0.74M) and keep the default.
+    if spec["strategy"] == "mcmc":
+        bucket_min_size = bucket_capacity(int(0.85 * spec["cap_max"]))
+    elif spec["mode"] == "3dgs":
+        bucket_min_size = 1 << 20
+    else:
+        bucket_min_size = 1024
     cfg = TrainConfig(
         max_steps=max_steps,
         sh_degree=3,
@@ -752,7 +767,7 @@ def run_train(
         seed=seed,
         use_jit=True,
         use_bucketing=True,
-        bucket_min_size=1024,
+        bucket_min_size=bucket_min_size,
         adaptive_max_isects=True,
         cache_images=cache_images,
         num_workers=num_workers,
