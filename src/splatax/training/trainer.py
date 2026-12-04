@@ -59,8 +59,8 @@ from ..strategy.ops import (
     _key_seed,
     _next_rng_key,
     _put_on_device,
-    plan_default_refine_host,
-    plan_mcmc_refine_host,
+    plan_default_refine_device,
+    plan_mcmc_refine_device,
 )
 from ._step import build_compiled_train_step
 from .bucket import bucket_capacity
@@ -1375,23 +1375,11 @@ class Trainer:
                         )
 
                 if should_refine_default:
-                    # Hybrid GPU-gather refine: D2H only small geometry/stat arrays (~8% of bytes),
-                    # compute single fused index plan on host, then gather sh0/shN/quats & all
-                    # 12 Adam moments directly on GPU one tensor at a time (zero VRAM doubling).
-                    dev_b = _array_device(new_params["means"])
-                    means_np = np.asarray(new_params.pop("means"))[:n].copy()
-                    scales_np = np.asarray(new_params.pop("scales"))[:n].copy()
-                    quats_np = np.asarray(new_params["quats"])[:n].copy()
-                    opas_np = np.asarray(new_params.pop("opacities"))[:n].copy()
-                    grad2d_np = np.asarray(new_grad2d)[:n].copy()
-                    count_np = np.asarray(new_count)[:n].copy()
-                    radii_np: np.ndarray | None = None
-                    radii_dummy: Array | None = None
-                    if need_radii_stat:
-                        radii_np = np.asarray(new_radii_stat)[:n].copy()
-                    else:
-                        radii_dummy = new_radii_stat
-                    del new_grad2d, new_count, new_radii_stat
+                    # Device refine: the per-row decisions, the gather index and the split
+                    # children are computed on device. The host reads back one byte per row
+                    # (counts, scene events) and draws the split noise. sh0/shN/quats and the
+                    # Adam moments are then gathered one tensor at a time (zero VRAM doubling).
+                    radii_dummy: Array | None = None if need_radii_stat else new_radii_stat
 
                     self._syncing_bucket = True
                     try:
@@ -1404,20 +1392,26 @@ class Trainer:
                         means_new,
                         scales_new,
                         opas_new,
-                        src_idx_np,
-                        keep_mom_np,
+                        src_idx_dev,
+                        valid_dev,
+                        keep_mom_dev,
+                        n_new,
                         n_dupli,
                         n_split,
                         n_prune,
                         events,
-                    ) = plan_default_refine_host(
-                        means_np,
-                        scales_np,
-                        quats_np,
-                        opas_np,
-                        grad2d_np,
-                        count_np,
-                        radii_np,
+                    ) = plan_default_refine_device(
+                        new_params.pop("means"),
+                        new_params.pop("scales"),
+                        new_params["quats"],
+                        new_params.pop("opacities"),
+                        new_grad2d,
+                        new_count,
+                        new_radii_stat if need_radii_stat else None,
+                        n,
+                        lambda m: bucket_capacity(
+                            m, min_bucket=self.cfg.bucket_min_size, step=self.cfg.bucket_step
+                        ),
                         scene_scale=scene_scale_val,
                         step=step,
                         should_reset=should_reset_default,
@@ -1432,7 +1426,8 @@ class Trainer:
                         revised_opacity=self.strategy.revised_opacity,
                         rng_seed=rng_seed,
                     )
-                    del means_np, scales_np, quats_np, opas_np, grad2d_np, count_np, radii_np
+                    del new_grad2d, new_count, new_radii_stat
+                    next_cap = int(src_idx_dev.shape[0])
 
                     if "duplicate" in events and hasattr(self.scene, "on_duplicate"):
                         self.scene.on_duplicate(jnp.asarray(events["duplicate"], dtype=jnp.int32))
@@ -1445,41 +1440,17 @@ class Trainer:
                     if "remove" in events and hasattr(self.scene, "on_remove"):
                         self.scene.on_remove(jnp.asarray(events["remove"], dtype=jnp.bool_))
 
-                    n_new = int(means_new.shape[0])
                     if self.strategy.verbose:
                         print(
                             f"Step {step}: {n_dupli} duplicated, {n_split} split, "
                             f"{n_prune} pruned. Now having {n_new} GSs.",
                             flush=True,
                         )
-                    next_cap = bucket_capacity(
-                        n_new,
-                        min_bucket=self.cfg.bucket_min_size,
-                        step=self.cfg.bucket_step,
-                    )
-
-                    src_idx_pad = np.zeros((next_cap,), dtype=np.int32)
-                    valid_pad = np.zeros((next_cap,), dtype=np.bool_)
-                    keep_mom_pad = np.zeros((next_cap,), dtype=np.bool_)
-                    if n_new > 0:
-                        src_idx_pad[:n_new] = src_idx_np
-                        valid_pad[:n_new] = True
-                        keep_mom_pad[:n_new] = keep_mom_np
-                    src_idx_dev = _put_on_device(src_idx_pad, dev_b)
-                    valid_dev = _put_on_device(valid_pad, dev_b)
-                    keep_mom_dev = _put_on_device(keep_mom_pad, dev_b)
-                    del src_idx_np, keep_mom_np, src_idx_pad, valid_pad, keep_mom_pad
 
                     b_params: dict[str, Array] = {
-                        "means": _put_on_device(
-                            self._pad_param_host("means", means_new, next_cap), dev_b
-                        ),
-                        "scales": _put_on_device(
-                            self._pad_param_host("scales", scales_new, next_cap), dev_b
-                        ),
-                        "opacities": _put_on_device(
-                            self._pad_param_host("opacities", opas_new, next_cap), dev_b
-                        ),
+                        "means": means_new,
+                        "scales": scales_new,
+                        "opacities": opas_new,
                     }
                     del means_new, scales_new, opas_new
                     for k_name in list(new_params.keys()):
@@ -1542,13 +1513,11 @@ class Trainer:
                     self._owned_param_ids = set()
                     n = n_new
                 elif should_refine_mcmc:
-                    # Hybrid GPU-gather MCMC refine: D2H only scales & opacities (~2.2% of bytes),
-                    # compute relocate + sample_add index plan on host, then gather remaining
-                    # params & Adam moments on GPU one tensor at a time (zero full flush / VRAM doubling).
+                    # Device MCMC refine: the host reads back the opacities and draws the samples
+                    # of relocate + sample_add; the scales, the opacities and the gather index
+                    # are computed on device. The remaining params & Adam moments are then
+                    # gathered one tensor at a time (zero full flush / VRAM doubling).
                     assert isinstance(self.strategy, MCMCStrategy)
-                    dev_b = _array_device(new_params["means"])
-                    scales_np = np.asarray(new_params.pop("scales"))[:n].copy()
-                    opas_np = np.asarray(new_params.pop("opacities"))[:n].copy()
 
                     self._syncing_bucket = True
                     try:
@@ -1558,16 +1527,22 @@ class Trainer:
                         (
                             scales_new,
                             opas_new,
-                            src_idx_p_np,
-                            src_idx_m_np,
-                            keep_mom_np,
+                            src_idx_p_dev,
+                            src_idx_m_dev,
+                            valid_dev,
+                            keep_mom_dev,
+                            n_new,
                             n_reloc,
                             n_add,
                             events,
-                        ) = plan_mcmc_refine_host(
-                            scales_np,
-                            opas_np,
+                        ) = plan_mcmc_refine_device(
+                            new_params.pop("scales"),
+                            new_params.pop("opacities"),
                             binoms_np,
+                            n,
+                            lambda m: bucket_capacity(
+                                m, min_bucket=self.cfg.bucket_min_size, step=self.cfg.bucket_step
+                            ),
                             cap_max=self.strategy.cap_max,
                             min_opacity=self.strategy.min_opacity,
                             state=self.strategy_state,
@@ -1575,7 +1550,7 @@ class Trainer:
                         post_rng_key = self.strategy_state.get("_rng_key")
                     finally:
                         self._syncing_bucket = False
-                    del scales_np, opas_np
+                    next_cap = int(src_idx_p_dev.shape[0])
 
                     if "relocate" in events and hasattr(self.scene, "on_relocate"):
                         dead_ev, samp_ev = events["relocate"]
@@ -1586,50 +1561,14 @@ class Trainer:
                     if "sample_add" in events and hasattr(self.scene, "on_sample_add"):
                         self.scene.on_sample_add(jnp.asarray(events["sample_add"], dtype=jnp.int32))
 
-                    n_new = int(scales_new.shape[0])
                     if self.strategy.verbose:
                         print(
                             f"Step {step}: relocated {n_reloc}, added {n_add}. "
                             f"Now having {n_new} GSs.",
                             flush=True,
                         )
-                    next_cap = bucket_capacity(
-                        n_new,
-                        min_bucket=self.cfg.bucket_min_size,
-                        step=self.cfg.bucket_step,
-                    )
 
-                    src_idx_p_pad = np.zeros((next_cap,), dtype=np.int32)
-                    src_idx_m_pad = np.zeros((next_cap,), dtype=np.int32)
-                    valid_pad = np.zeros((next_cap,), dtype=np.bool_)
-                    keep_mom_pad = np.zeros((next_cap,), dtype=np.bool_)
-                    if n_new > 0:
-                        src_idx_p_pad[:n_new] = src_idx_p_np
-                        src_idx_m_pad[:n_new] = src_idx_m_np
-                        valid_pad[:n_new] = True
-                        keep_mom_pad[:n_new] = keep_mom_np
-                    src_idx_p_dev = _put_on_device(src_idx_p_pad, dev_b)
-                    src_idx_m_dev = _put_on_device(src_idx_m_pad, dev_b)
-                    valid_dev = _put_on_device(valid_pad, dev_b)
-                    keep_mom_dev = _put_on_device(keep_mom_pad, dev_b)
-                    del (
-                        src_idx_p_np,
-                        src_idx_m_np,
-                        keep_mom_np,
-                        src_idx_p_pad,
-                        src_idx_m_pad,
-                        valid_pad,
-                        keep_mom_pad,
-                    )
-
-                    b_params: dict[str, Array] = {
-                        "scales": _put_on_device(
-                            self._pad_param_host("scales", scales_new, next_cap), dev_b
-                        ),
-                        "opacities": _put_on_device(
-                            self._pad_param_host("opacities", opas_new, next_cap), dev_b
-                        ),
-                    }
+                    b_params: dict[str, Array] = {"scales": scales_new, "opacities": opas_new}
                     del scales_new, opas_new
                     for k_name in list(new_params.keys()):
                         old_arr = new_params.pop(k_name)

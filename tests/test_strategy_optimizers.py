@@ -11,7 +11,7 @@ from flax import nnx
 from splatax import DefaultStrategy, MCMCStrategy, SelectiveAdam, adam, compute_relocation
 from splatax.optimizers import selective_adam
 from splatax.scene import GaussianScene
-from splatax.training import TwoStageScheduler
+from splatax.training import Trainer, TwoStageScheduler
 
 
 def test_compute_relocation_values():
@@ -100,6 +100,245 @@ def test_np_max_scale_is_bit_identical_to_trailing_axis_max(n_cols):
     np.testing.assert_array_equal(got, np.max(np.exp(log_scales), axis=-1))
     # Device arrays are accepted directly (the non-bucketed DefaultStrategy path passes them).
     np.testing.assert_array_equal(_np_max_scale(jnp.asarray(log_scales)), got)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        # Before the first opacity reset: growth by gradient, pruning by opacity only.
+        dict(step=700, revised_opacity=False, use_radii=False, should_reset=False),
+        # After it: oversized Gaussians are pruned too (a split parent can be too big, its children not).
+        dict(step=3500, revised_opacity=False, use_radii=False, should_reset=False),
+        # Screen-size growth and pruning, revised child opacity, refine and reset in the same step.
+        dict(step=3500, revised_opacity=True, use_radii=True, should_reset=True),
+        # The screen-size statistic exists but its window is over.
+        dict(step=9000, revised_opacity=True, use_radii=True, should_reset=False),
+        # Nothing to do: every row stays where it is.
+        dict(step=700, revised_opacity=False, use_radii=False, should_reset=False, idle=True),
+    ],
+)
+def test_default_refine_device_plan_matches_host_refine(case):
+    """The in-bucket device refine gives what ``refine_default_host_arrays`` gives on the host."""
+    from splatax.strategy.ops import (
+        _gpu_gather_bucket_moment,
+        _gpu_gather_bucket_param,
+        plan_default_refine_device,
+        refine_default_host_arrays,
+    )
+
+    rng = np.random.default_rng(11)
+    n, cap, spare = 700, 1024, 37
+    idle = case.get("idle", False)
+
+    def f32(a):
+        return np.asarray(a, dtype=np.float32)
+
+    params = {
+        "means": f32(rng.normal(size=(n, 3))),
+        "scales": f32(rng.normal(-3.0, 1.0, size=(n, 3))),
+        "quats": f32(rng.normal(size=(n, 4))),
+        "opacities": f32(rng.normal(-3.0, 2.5, size=(n,))),
+        "sh0": f32(rng.normal(size=(n, 1, 3))),
+        "shN": f32(rng.normal(size=(n, 8, 3))),
+    }
+    exp_avgs = {k: f32(rng.normal(size=v.shape)) for k, v in params.items()}
+    exp_avg_sqs = {k: f32(rng.uniform(size=v.shape)) for k, v in params.items()}
+    state = {
+        "grad2d": f32(rng.uniform(0.0, 4e-3, size=(n,))),
+        "count": f32(rng.integers(0, 6, size=(n,))),
+    }
+    if case["use_radii"]:
+        state["radii"] = f32(rng.uniform(0.0, 0.08, size=(n,)))
+    kw = dict(
+        scene_scale=1.3,
+        step=case["step"],
+        should_reset=case["should_reset"],
+        grow_grad2d=1.0 if idle else 2e-4,
+        grow_scale3d=0.04,
+        grow_scale2d=0.05,
+        prune_opa=0.0 if idle else 0.02,
+        prune_scale3d=0.12,
+        prune_scale2d=0.07,
+        refine_scale2d_stop_iter=5000 if case["use_radii"] else 0,
+        reset_every=3000,
+        revised_opacity=case["revised_opacity"],
+        rng_seed=1234,
+    )
+    p_ref, m_ref, v_ref, _, n_dupli, n_split, n_prune, ev_ref = refine_default_host_arrays(
+        params, exp_avgs, exp_avg_sqs, state, should_refine=True, **kw
+    )
+    n_ref = int(p_ref["means"].shape[0])
+    if idle:
+        assert (n_dupli, n_split, n_prune) == (0, 0, 0)
+    else:
+        assert min(n_dupli, n_split, n_prune) > 0
+        # Some children are dropped right away, some survive.
+        child_removed = ev_ref["remove"][-2 * n_split :]
+        assert child_removed.any() and not child_removed.all()
+
+    def bucket(a):
+        # Rows past n are inactive. They hold values that would be refined if they were read.
+        out = np.ones((cap, *a.shape[1:]), dtype=np.float32)
+        out[:n] = a
+        return jnp.asarray(out)
+
+    b_params = {k: bucket(v) for k, v in params.items()}
+    plan = plan_default_refine_device(
+        b_params["means"],
+        b_params["scales"],
+        b_params["quats"],
+        b_params["opacities"],
+        bucket(state["grad2d"]),
+        bucket(state["count"]),
+        bucket(state["radii"]) if "radii" in state else None,
+        n,
+        lambda m: m + spare,
+        **kw,
+    )
+    means, scales, opacities, src_idx, valid, keep_mom, *counts, events = plan
+    assert counts == [n_ref, n_dupli, n_split, n_prune]
+    assert src_idx.shape == (n_ref + spare,)
+
+    b_params.update(means=means, scales=scales, opacities=opacities)
+    for k in ("quats", "sh0", "shN"):
+        b_params[k] = _gpu_gather_bucket_param(b_params[k], src_idx, valid, pad_kind=k)
+    for k, got in b_params.items():
+        want = Trainer._pad_param_host(k, p_ref[k], n_ref + spare)
+        if k in ("means", "scales", "opacities"):
+            np.testing.assert_allclose(np.asarray(got), want, rtol=1e-5, atol=1e-5, err_msg=k)
+        else:
+            np.testing.assert_array_equal(np.asarray(got), want, err_msg=k)
+        if case["should_reset"] and k == "opacities":
+            continue  # a reset clears these moments, outside the plan
+        for mom, mom_ref in ((exp_avgs, m_ref), (exp_avg_sqs, v_ref)):
+            np.testing.assert_array_equal(
+                np.asarray(_gpu_gather_bucket_moment(bucket(mom[k]), src_idx, keep_mom)),
+                Trainer._pad_zeros_host(mom_ref[k], n_ref + spare),
+                err_msg=k,
+            )
+
+    assert set(events) == set(ev_ref)
+    if not idle:
+        np.testing.assert_array_equal(events["duplicate"], ev_ref["duplicate"])
+        np.testing.assert_array_equal(events["split"][0], ev_ref["split"][0])
+        np.testing.assert_array_equal(events["split"][1], ev_ref["split"][1])
+        np.testing.assert_array_equal(events["remove"], ev_ref["remove"])
+
+
+@pytest.mark.parametrize(
+    "n_dead,cap_max",
+    [(40, 2000), (40, 400), (0, 2000), (0, 400)],
+    ids=["relocate+add", "relocate", "add", "idle"],
+)
+def test_mcmc_refine_device_plan_matches_host_relocate_and_sample_add(n_dead, cap_max):
+    """The in-bucket MCMC refine gives what ``relocate`` + ``sample_add`` give on the host."""
+    from splatax.strategy.ops import (
+        _gpu_gather_bucket_moment,
+        _gpu_gather_bucket_param,
+        plan_mcmc_refine_device,
+        relocate,
+        sample_add,
+    )
+
+    rng = np.random.default_rng(23)
+    n, cap, spare, min_opacity = 400, 512, 21, 0.01
+
+    def f32(a):
+        return np.asarray(a, dtype=np.float32)
+
+    params = {
+        "means": f32(rng.normal(size=(n, 3))),
+        "scales": f32(rng.normal(-3.0, 1.0, size=(n, 3))),
+        "quats": f32(rng.normal(size=(n, 4))),
+        "opacities": f32(rng.normal(0.0, 1.5, size=(n,))),
+        "sh0": f32(rng.normal(size=(n, 1, 3))),
+        "shN": f32(rng.normal(size=(n, 8, 3))),
+    }
+    params["opacities"][rng.choice(n, size=n_dead, replace=False)] = -9.0
+    exp_avgs = {k: f32(rng.normal(size=v.shape)) for k, v in params.items()}
+    exp_avg_sqs = {k: f32(rng.uniform(size=v.shape)) for k, v in params.items()}
+    binoms = MCMCStrategy(cap_max=cap_max).initialize_state()["binoms"]
+    tags = jnp.arange(n, dtype=jnp.float32)
+
+    # Host reference: the strategy's ops on a scene with its optimizers.
+    scene = GaussianScene.from_splats(
+        {k: nnx.Param(jnp.asarray(v)) for k, v in params.items()}, id="main", signal={"tag": tags}
+    )
+    opts = {k: SelectiveAdam([v], lr=1e-3) for k, v in scene.splats.items()}
+    for k, opt in opts.items():
+        st = opt._ensure_state(scene.splats[k], scene.splats[k].get_value())
+        st["exp_avg"] = jnp.asarray(exp_avgs[k])
+        st["exp_avg_sq"] = jnp.asarray(exp_avg_sqs[k])
+    state_ref = {"_rng_key": jax.random.key(5)}
+    is_dead = jax.nn.sigmoid(jnp.asarray(params["opacities"])) <= min_opacity
+    assert int(jnp.sum(is_dead)) == n_dead
+    n_add = max(0, min(cap_max, int(1.05 * n)) - n)
+    relocate(scene.splats, opts, state_ref, is_dead, binoms, min_opacity, scene=scene)
+    sample_add(scene.splats, opts, state_ref, n_add, binoms, min_opacity, scene=scene)
+    n_ref = scene.num_gaussians()
+    assert n_ref == n + n_add
+
+    def bucket(a):
+        # Rows past n are inactive. They hold values that would be sampled if they were read.
+        out = np.ones((cap, *a.shape[1:]), dtype=np.float32)
+        out[:n] = a
+        return jnp.asarray(out)
+
+    state = {"_rng_key": jax.random.key(5)}
+    plan = plan_mcmc_refine_device(
+        bucket(params["scales"]),
+        bucket(params["opacities"]),
+        np.asarray(binoms),
+        n,
+        lambda m: m + spare,
+        cap_max=cap_max,
+        min_opacity=min_opacity,
+        state=state,
+    )
+    scales, opacities, src_idx_p, src_idx_m, valid, keep_mom, *counts, events = plan
+    assert counts == [n_ref, n_dead, n_add]
+    assert src_idx_p.shape == (n_ref + spare,)
+    assert bool(
+        jnp.array_equal(
+            jax.random.key_data(state["_rng_key"]), jax.random.key_data(state_ref["_rng_key"])
+        )
+    )
+
+    b_params = {"scales": scales, "opacities": opacities}
+    for k in ("means", "quats", "sh0", "shN"):
+        b_params[k] = _gpu_gather_bucket_param(bucket(params[k]), src_idx_p, valid, pad_kind=k)
+    for k, got in b_params.items():
+        want = Trainer._pad_param_host(k, np.asarray(scene.splats[k].get_value()), n_ref + spare)
+        if k in ("scales", "opacities"):
+            np.testing.assert_allclose(np.asarray(got), want, rtol=1e-5, atol=1e-5, err_msg=k)
+        else:
+            np.testing.assert_array_equal(np.asarray(got), want, err_msg=k)
+        st = opts[k].state[opts[k]._param_key(scene.splats[k])]
+        for mom, name in ((exp_avgs, "exp_avg"), (exp_avg_sqs, "exp_avg_sq")):
+            np.testing.assert_array_equal(
+                np.asarray(_gpu_gather_bucket_moment(bucket(mom[k]), src_idx_m, keep_mom)),
+                Trainer._pad_zeros_host(np.asarray(st[name]), n_ref + spare),
+                err_msg=k,
+            )
+
+    # The events drive the scene hooks: replayed on a fresh scene they give the same lineage.
+    assert set(events) == {k for k, m in (("relocate", n_dead), ("sample_add", n_add)) if m > 0}
+    replay = GaussianScene.from_splats(
+        {k: nnx.Param(jnp.asarray(v)) for k, v in params.items()}, id="main", signal={"tag": tags}
+    )
+    if n_dead > 0:
+        dead, sampled = events["relocate"]
+        assert len(np.unique(sampled)) < len(sampled), "no Gaussian was sampled twice"
+        replay.on_relocate(jnp.asarray(dead), jnp.asarray(sampled))
+    if n_add > 0:
+        if n_dead > 0:
+            relocated = np.concatenate(events["relocate"])
+            assert np.isin(events["sample_add"], relocated).any(), "growth missed the relocated"
+        replay.on_sample_add(jnp.asarray(events["sample_add"]))
+    np.testing.assert_array_equal(np.asarray(replay.signal["tag"]), np.asarray(scene.signal["tag"]))
+    np.testing.assert_array_equal(
+        np.asarray(src_idx_p)[:n_ref], np.asarray(scene.signal["tag"]).astype(np.int32)
+    )
 
 
 def test_default_strategy_densify_prune_reset():

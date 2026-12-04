@@ -307,6 +307,63 @@ def test_trainer_default_exactly_full_bucket_refines_in_bucket_and_matches_unbuc
     _assert_splats_and_rng_match(tr_b, tr_u)
 
 
+def test_trainer_default_bucketed_refines_match_unbucketed_host_refines():
+    """Growing, pruning, an opacity reset and the scene bookkeeping agree over three refines."""
+    n0 = 61
+    pts, cols, scales, quats, viewmats, Ks, tgt = _make_trainer_inputs(n=n0, seed=717)
+    common = dict(
+        mode="3dgs",
+        strategy="default",
+        sh_degree=2,
+        use_jit=True,
+        packed=False,
+        tile_size=16,
+    )
+    trainers = []
+    for bucket_kw in ({"use_bucketing": True, "bucket_min_size": 64}, {"use_bucketing": False}):
+        scene = _build_scene(pts, cols, scales, quats, sh_degree=2)
+        # Eight Gaussians far below prune_opa, and a tag per Gaussian for the scene hooks to carry.
+        opacities = scene.splats["opacities"].get_value()
+        scene.splats["opacities"].set_value(opacities.at[:8].set(-6.0))
+        scene.signal = {"tag": jnp.arange(n0, dtype=jnp.float32)}
+        tr = Trainer(scene, TrainConfig(**common, **bucket_kw))  # type: ignore[arg-type]
+        tr.strategy.refine_start_iter = 1
+        tr.strategy.refine_every = 3
+        tr.strategy.reset_every = 6
+        tr.strategy.refine_scale2d_stop_iter = 100  # the screen-size statistic takes part
+        tr.strategy.revised_opacity = True
+        tr.strategy.grow_grad2d = 1e-3
+        tr.strategy.grow_scale3d = 0.14  # duplicates below, splits above
+        tr.strategy.grow_scale2d = 0.16
+        tr.strategy.prune_opa = 0.08
+        tr.strategy.prune_scale3d = 0.17
+        tr.strategy.prune_scale2d = 0.13
+        trainers.append(tr)
+    tr_b, tr_u = trainers
+    bucket_host_refines = _spy_calls(tr_b.strategy, "_refine_and_reset_fused")
+    host_refines = _spy_calls(tr_u.strategy, "_refine_and_reset_fused")
+
+    # Refines at steps 3, 6 (together with the opacity reset) and 9 (oversized ones are pruned too).
+    for step in range(11):
+        m_b = tr_b.train_step(step, viewmats, Ks, tgt)
+        m_u = tr_u.train_step(step, viewmats, Ks, tgt)
+        np.testing.assert_allclose(m_b["loss"], m_u["loss"], atol=5e-4, rtol=5e-4)
+        assert m_b["num_gaussians"] == m_u["num_gaussians"], f"count differs at {step}"
+    # (n_dupli, n_split, n_prune) of the three host refines: each one duplicates and splits,
+    # the first prunes by opacity and the last by size.
+    assert len(host_refines) == 3
+    assert all(n_dupli > 0 and n_split > 0 for n_dupli, n_split, _ in host_refines)
+    assert host_refines[0][2] > 0 and host_refines[2][2] > 0
+    assert not bucket_host_refines, "the bucketed trainer fell back to the strategy's host refine"
+    _assert_splats_and_rng_match(tr_b, tr_u)
+    np.testing.assert_array_equal(
+        np.asarray(tr_b.scene.signal["tag"]), np.asarray(tr_u.scene.signal["tag"])
+    )
+    np.testing.assert_array_equal(
+        np.asarray(tr_b.scene.component_index), np.asarray(tr_u.scene.component_index)
+    )
+
+
 def test_trainer_bounded_lru_jit_step_cache():
     """_jit_step_cache enforces jit_cache_maxsize with LRU eviction."""
     pts, cols, scales, quats, viewmats, Ks, _ = _make_trainer_inputs(n=32, seed=606)
