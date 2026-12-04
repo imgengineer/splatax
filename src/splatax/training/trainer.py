@@ -699,6 +699,7 @@ class Trainer:
         _has_alpha_grad: bool = True,
         _means_sh: Optional[Array] = None,
         _skip_isect_tail: bool = False,
+        _defer_sh_bwd: bool = False,
     ):
         if splats is self.scene.splats and self._bucket_dirty and not self._syncing_bucket:
             self._flush_bucket()
@@ -770,6 +771,7 @@ class Trainer:
                 _compute_cam_grad=_compute_cam_grad,
                 _means_sh=_means_sh,
                 _skip_isect_tail=_skip_isect_tail,
+                _defer_sh_bwd=_defer_sh_bwd,
             )
 
         has_non_pinhole = (
@@ -808,6 +810,7 @@ class Trainer:
             _has_alpha_grad=_has_alpha_grad,
             _means_sh=_means_sh,
             _skip_isect_tail=_skip_isect_tail,
+            _defer_sh_bwd=_defer_sh_bwd,
         )
 
     def _take_dummy_stat(self, attr: str) -> Array:

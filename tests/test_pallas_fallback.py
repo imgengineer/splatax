@@ -1107,6 +1107,89 @@ def test_trainer_tail_g_means_extra_parity():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("sh_degree", [0, 1, 2, 3, 4])
+def test_trainer_tail_sh_backward_matches_the_separate_kernel(sh_degree: int):
+    """The CuTe tail, given dL/dcolors and the colors, does the SH backward pass itself."""
+    from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
+
+    rng = np.random.default_rng(4100 + sh_degree)
+    cap, n_act = 200, 157
+    n_bands = 24 if sh_degree == 4 else 15
+    shapes = ((cap, 3), (cap, 3), (cap, 4), (cap,), (cap, 1, 3), (cap, n_bands, 3))
+    params = [jnp.asarray(rng.standard_normal(s), dtype=jnp.float32) for s in shapes]
+    params[4] = params[4] - 0.5 / 0.2820948  # colors around zero: about half of them are clamped
+    params = tuple(params)
+    grads = tuple(jnp.asarray(rng.standard_normal(s) * 0.1, dtype=jnp.float32) for s in shapes)
+    ms = tuple(jnp.asarray(rng.standard_normal(s) * 0.05, dtype=jnp.float32) for s in shapes)
+    vs = tuple(jnp.asarray(rng.uniform(0.0, 0.02, size=s), dtype=jnp.float32) for s in shapes)
+    radii = jnp.asarray(rng.integers(0, 4, size=(cap, 2)), dtype=jnp.int32)
+    viewmat = np.eye(4, dtype=np.float32)
+    viewmat[:3, :3] = np.linalg.qr(rng.standard_normal((3, 3)))[0]
+    viewmat[:3, 3] = (0.2, -0.1, 2.5)
+    viewmats = jnp.asarray(viewmat[None])
+    # dL/dcolors: no gradient at all for some rows, none in single channels of others
+    v_colors = rng.standard_normal((cap, 3)).astype(np.float32)
+    v_colors[rng.random(cap) < 0.25] = 0.0
+    v_colors[rng.random((cap, 3)) < 0.1] = 0.0
+    v_colors = jnp.asarray(v_colors)
+
+    def colors_fn(means, sh0, shN):
+        return ops.spherical_harmonics(
+            sh_degree,
+            means,
+            viewmats,
+            (sh0, shN),
+            masks=jnp.all(radii > 0, axis=-1)[None],
+            clamp_rgb=True,
+            _skip_shN_grad=True,
+            _compute_cam_grad=False,
+        )
+
+    colors, vjp = jax.vjp(colors_fn, params[0], params[4], params[5])
+    clamped = np.asarray(colors[0] <= 0.0)[np.all(np.asarray(radii) > 0, axis=-1)]
+    assert 0.2 < clamped.mean() < 0.8, "the clamp mask is not exercised"
+    g_means_sh, g_sh0, _ = vjp(v_colors[None])
+    kw = dict(
+        scales_act=jnp.exp(params[1]),
+        opacities_act=jax.nn.sigmoid(params[3]),
+        radii=radii,
+        o_cam_plus=jnp.asarray(viewmat[:3, :3].T @ viewmat[:3, 3]),
+        raw_2d=jnp.asarray(rng.standard_normal((cap, 2)) * 0.1, dtype=jnp.float32),
+        grad2d=jnp.zeros((cap,), dtype=jnp.float32),
+        count=jnp.zeros((cap,), dtype=jnp.float32),
+        radii_stat=jnp.zeros((cap,), dtype=jnp.float32),
+        n_active=jnp.array([n_act], dtype=jnp.int32),
+        lrs=jnp.array([1.6e-4, 5e-3, 5e-2, 1e-3, 2.5e-3, 1.25e-4], dtype=jnp.float32),
+        sh_degree=sh_degree,
+        b1=0.9,
+        b2=0.999,
+        eps=1e-15,
+        scale_x=40.0,
+        scale_y=32.0,
+        inv_max_wh=1.0 / 80.0,
+        fuse_stats=False,
+        is_bucketed=True,
+    )
+    ref = selective_adam_trainer_tail_cute(
+        params,
+        (*grads[:4], g_sh0, grads[5]),
+        ms,
+        vs,
+        g_means_extra=g_means_sh if sh_degree > 0 else None,
+        **kw,
+    )
+    got = selective_adam_trainer_tail_cute(
+        params, (*grads[:4], v_colors[:, None, :], grads[5]), ms, vs, sh_colors=colors[0], **kw
+    )
+    assert float(jnp.max(jnp.abs(ref[0][0] - params[0]))) > 1e-5, "the means were not updated"
+    for grp in range(3):
+        for k in range(6):
+            np.testing.assert_allclose(
+                np.asarray(got[grp][k]), np.asarray(ref[grp][k]), rtol=1e-5, atol=1e-6
+            )
+
+
+@pytest.mark.gpu
 def test_pallas_radix_sort_all_bit_widths():
     """Pallas radix sort matches CuTe bit-for-bit across 1/2/3-pass tile counts, empty, and ties."""
     from splatax.kernels.isect import isect_tiles_cute

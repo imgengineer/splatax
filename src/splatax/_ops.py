@@ -220,6 +220,7 @@ def spherical_harmonics(
     clamp_rgb: bool = False,
     _skip_shN_grad: bool = False,
     _compute_cam_grad: bool = True,
+    _defer_bwd: bool = False,
 ) -> Array:
     means = jnp.asarray(means)
     viewmats = jnp.asarray(viewmats)
@@ -259,7 +260,10 @@ def spherical_harmonics(
             clamp_rgb=clamp_rgb,
             skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
+            defer_bwd=_defer_bwd,
         )
+    if _defer_bwd:
+        raise ValueError("_defer_bwd is only implemented by the CuTe backend")
     sh_pallas_dtype_ok = (
         _use_pallas(means.dtype)
         and _use_pallas(c_dtype)

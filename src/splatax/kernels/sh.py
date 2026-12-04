@@ -1946,7 +1946,7 @@ def _get_sh_dense_bwd_call(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22),
+    nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23),
 )
 def _sh_dense_cute_op(
     m_flat,
@@ -1972,6 +1972,7 @@ def _sh_dense_cute_op(
     clamp_rgb: bool,
     skip_shN_grad: bool,
     compute_cam_grad: bool,
+    defer_bwd: bool,
 ):
     del (
         bn_elems,
@@ -1980,6 +1981,7 @@ def _sh_dense_cute_op(
         cn_elems,
         skip_shN_grad,
         compute_cam_grad,
+        defer_bwd,
     )
     fwd = _get_sh_dense_fwd_call(
         m_count,
@@ -2022,6 +2024,7 @@ def _sh_dense_cute_fwd(
     clamp_rgb,
     skip_shN_grad,
     compute_cam_grad,
+    defer_bwd,
 ):
     out = _sh_dense_cute_op(
         m_flat,
@@ -2047,6 +2050,7 @@ def _sh_dense_cute_fwd(
         clamp_rgb,
         skip_shN_grad,
         compute_cam_grad,
+        defer_bwd,
     )
     saved_out = out if clamp_rgb else jnp.zeros((1,), dtype=jnp.float32)
     return out, (m_flat, ocam_flat, c0_flat, cn_flat, m_arg, saved_out)
@@ -2071,10 +2075,15 @@ def _sh_dense_cute_bwd(
     clamp_rgb,
     skip_shN_grad,
     compute_cam_grad,
+    defer_bwd,
     res,
     v_out,
 ):
     m_flat, ocam_flat, c0_flat, cn_flat, m_arg, saved_out = res
+    if defer_bwd:
+        # The caller does the backward pass itself (the trainer's fused tail kernel, which loads
+        # the coefficients anyway). It gets dL/dcolors in the place of the sh0 gradient.
+        return None, None, v_out.astype(c0_flat.dtype).reshape(c0_flat.shape), None, None
     bwd = _get_sh_dense_bwd_call(
         m_count,
         bn_elems,
@@ -2141,8 +2150,14 @@ def spherical_harmonics_cute(
     clamp_rgb: bool = False,
     skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
+    defer_bwd: bool = False,
 ) -> Array:
-    """CuTe GPU Spherical Harmonics evaluation with fused view-dir & optional split (sh0, shN)."""
+    """CuTe GPU Spherical Harmonics evaluation with fused view-dir & optional split (sh0, shN).
+
+    ``defer_bwd`` is for a caller that does the backward pass itself: the gradient w.r.t. ``sh0``
+    is then ``dL/dcolors`` as it arrives (no clamp mask, no SH factor), and the gradients w.r.t.
+    the means, the cameras and ``shN`` are zero. Only for split float32 coefficients of one camera.
+    """
     from .._impl.sh import _sh_view_dirs
 
     if not 0 <= degrees_to_use <= 4:
@@ -2243,6 +2258,16 @@ def spherical_harmonics_cute(
                 cn_flat = jnp.zeros((1,), dtype=c_dtype)
                 c0_elems = max(int(c0_flat.size), 1)
                 cn_elems = 1
+            if defer_bwd and not (
+                is_split
+                and c_dtype == jnp.float32
+                and n_cams == 1
+                and direct_coeff_store
+                and int(c0_flat.size) == m_count * cdim
+            ):
+                raise ValueError(
+                    "defer_bwd needs split float32 coefficients (sh0, shN) of a single camera"
+                )
 
             out_flat = _sh_dense_cute_op(
                 m_flat,
@@ -2268,10 +2293,13 @@ def spherical_harmonics_cute(
                 clamp_rgb,
                 bool(skip_shN_grad and is_split),
                 bool(compute_cam_grad),
+                bool(defer_bwd),
             )
             return out_flat.reshape(*out_batch_shape, cdim)
 
     # Packed / broadcast fallback path
+    if defer_bwd:
+        raise ValueError("defer_bwd is not supported for packed or broadcast inputs")
     vm_d = viewmats if compute_cam_grad else jax.lax.stop_gradient(viewmats)
     vm_rs_d = (
         viewmats_rs

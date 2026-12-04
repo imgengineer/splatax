@@ -86,6 +86,33 @@ def _adam_update_elem_cs(
 
 
 @cute.jit
+def _adam_update_elem_cs_pv(
+    p: cute.Tensor,
+    m: cute.Tensor,
+    v: cute.Tensor,
+    idx,
+    pv: cute.Float32,
+    gv: cute.Float32,
+    lr_val: cute.Float32,
+    b1: float,
+    b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
+    eps: float,
+):
+    """``_adam_update_elem_cs`` for a parameter value ``pv`` that the caller has already loaded."""
+    m_old = cute.arch.load(m.iterator + idx, cutlass.Float32, cop="cs")
+    v_old = cute.arch.load(v.iterator + idx, cutlass.Float32, cop="cs")
+    if gv != cute.Float32(0.0) or m_old != cute.Float32(0.0) or v_old != cute.Float32(0.0):
+        mv = b1 * m_old + one_m_b1 * gv
+        vv = b2 * v_old + one_m_b2 * gv * gv
+        pv_new = pv - lr_val * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+        cute.arch.store(p.iterator + idx, pv_new, cop="cs")
+        cute.arch.store(m.iterator + idx, mv, cop="cs")
+        cute.arch.store(v.iterator + idx, vv, cop="cs")
+
+
+@cute.jit
 def _compute_sh_bases_from_dir(
     dx: cute.Float32,
     dy: cute.Float32,
@@ -140,6 +167,90 @@ def _compute_sh_bases_from_dir(
                 bv[22] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * c1
                 bv[23] = cute.Float32(_C4_1) * z * c2
                 bv[24] = cute.Float32(_C4_0) * c3
+
+
+@cute.jit
+def _sh_dir_grad_from_vb(
+    x: cute.Float32,
+    y: cute.Float32,
+    z: cute.Float32,
+    vb: cute.Tensor,
+    g: cute.Tensor,
+    degree: cutlass.Constexpr,
+):
+    """Write to ``g[0..2]`` the gradient of ``sum_k vb[k] * Y_k`` (bands 1 and up) w.r.t. the
+    unit view direction ``(x, y, z)``. Same terms as the SH backward kernels of ``sh.py``."""
+    gx = cute.Float32(0.0)
+    gy = cute.Float32(0.0)
+    gz = cute.Float32(0.0)
+    gy += cute.Float32(-_C1) * vb[1]
+    gz += cute.Float32(_C1) * vb[2]
+    gx += cute.Float32(-_C1) * vb[3]
+    if cutlass.const_expr(degree >= 2):
+        xx = x * x
+        yy = y * y
+        zz = z * z
+        xy = x * y
+        yz = y * z
+        xz = x * z
+        c1 = xx - yy
+        s1 = cute.Float32(2.0) * xy
+        gx += cute.Float32(_C2_0) * y * vb[4]
+        gy += cute.Float32(_C2_0) * x * vb[4]
+        gy += cute.Float32(-_C2_0) * z * vb[5]
+        gz += cute.Float32(-_C2_0) * y * vb[5]
+        gz += cute.Float32(2.0 * _C2_2) * z * vb[6]
+        gx += cute.Float32(-_C2_0) * z * vb[7]
+        gz += cute.Float32(-_C2_0) * x * vb[7]
+        gx += cute.Float32(2.0 * _C2_4) * x * vb[8]
+        gy += cute.Float32(-2.0 * _C2_4) * y * vb[8]
+        if cutlass.const_expr(degree >= 3):
+            c2 = x * c1 - y * s1
+            s2 = x * s1 + y * c1
+            gx += cute.Float32(3.0 * _C3_0) * s1 * vb[9]
+            gy += cute.Float32(3.0 * _C3_0) * c1 * vb[9]
+            gx += cute.Float32(2.0 * _C3_1) * yz * vb[10]
+            gy += cute.Float32(2.0 * _C3_1) * xz * vb[10]
+            gz += cute.Float32(_C3_1) * s1 * vb[10]
+            gy += (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * vb[11]
+            gz += cute.Float32(2.0 * _C3_2A) * yz * vb[11]
+            gz += (cute.Float32(3.0 * _C3_3A) * zz - cute.Float32(_C3_3B)) * vb[12]
+            gx += (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * vb[13]
+            gz += cute.Float32(2.0 * _C3_2A) * xz * vb[13]
+            gx += cute.Float32(2.0 * _C3_1) * xz * vb[14]
+            gy += cute.Float32(-2.0 * _C3_1) * yz * vb[14]
+            gz += cute.Float32(_C3_1) * c1 * vb[14]
+            gx += cute.Float32(3.0 * _C3_0) * c1 * vb[15]
+            gy += cute.Float32(-3.0 * _C3_0) * s1 * vb[15]
+            if cutlass.const_expr(degree >= 4):
+                gx += cute.Float32(4.0 * _C4_0) * s2 * vb[16]
+                gy += cute.Float32(4.0 * _C4_0) * c2 * vb[16]
+                gx += cute.Float32(3.0 * _C4_1) * z * s1 * vb[17]
+                gy += cute.Float32(3.0 * _C4_1) * z * c1 * vb[17]
+                gz += cute.Float32(_C4_1) * s2 * vb[17]
+                f18 = cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)
+                gx += cute.Float32(2.0) * f18 * y * vb[18]
+                gy += cute.Float32(2.0) * f18 * x * vb[18]
+                gz += cute.Float32(2.0 * _C4_2A) * z * s1 * vb[18]
+                gy += z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * vb[19]
+                gz += (cute.Float32(3.0 * _C4_3A) * zz + cute.Float32(_C4_3B)) * y * vb[19]
+                gz += (
+                    cute.Float32(4.0 * _C4_4A * _C3_3A) * zz * z
+                    - cute.Float32(2.0 * (_C4_4A * _C3_3B + _C4_4B * _C2_2)) * z
+                ) * vb[20]
+                gx += z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * vb[21]
+                gz += (cute.Float32(3.0 * _C4_3A) * zz + cute.Float32(_C4_3B)) * x * vb[21]
+                gx += cute.Float32(2.0) * f18 * x * vb[22]
+                gy += cute.Float32(-2.0) * f18 * y * vb[22]
+                gz += cute.Float32(2.0 * _C4_2A) * z * c1 * vb[22]
+                gx += cute.Float32(3.0 * _C4_1) * z * c1 * vb[23]
+                gy += cute.Float32(-3.0 * _C4_1) * z * s1 * vb[23]
+                gz += cute.Float32(_C4_1) * c2 * vb[23]
+                gx += cute.Float32(4.0 * _C4_0) * c2 * vb[24]
+                gy += cute.Float32(-4.0 * _C4_0) * s2 * vb[24]
+    g[0] = gx
+    g[1] = gy
+    g[2] = gz
 
 
 # ---------------------------------------------------------------------------
@@ -925,6 +1036,7 @@ def _selective_adam_trainer_tail_kernel(
     n_active: cute.Tensor,
     lrs: cute.Tensor,
     g_means_extra: cute.Tensor,
+    sh_colors: cute.Tensor,
     n_rows: int,
     d_shN: cutlass.Constexpr,
     sh_degree: cutlass.Constexpr,
@@ -943,6 +1055,7 @@ def _selective_adam_trainer_tail_kernel(
     need_radii_stat: cutlass.Constexpr,
     is_bucketed: cutlass.Constexpr,
     has_means_extra: cutlass.Constexpr,
+    fuse_sh_bwd: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -950,6 +1063,12 @@ def _selective_adam_trainer_tail_kernel(
 
     active_elems: cutlass.Constexpr = active_bands * 3
     need_shn_recon: cutlass.Constexpr = fuse_shN and (d_shN > 0) and (active_bands > 0)
+    # With fuse_sh_bwd, g_sh0 holds dL/dcolor and the whole SH backward happens here: the clamp
+    # mask and the sh0 gradient, the shN gradient, and the gradient that reaches the means through
+    # the view direction. The last one needs every coefficient of a row, which the shN pass loads
+    # anyway, so the means are updated after it.
+    need_dir_grad: cutlass.Constexpr = fuse_sh_bwd and need_shn_recon
+    sm_stride: cutlass.Constexpr = active_elems | 1
 
     smem = SmemAllocator()
     s_vis = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32))
@@ -960,6 +1079,10 @@ def _selective_adam_trainer_tail_kernel(
     s_bv = smem.allocate_tensor(
         cutlass.Float32, cute.make_layout(32 * active_bands if need_shn_recon else 1)
     )
+    s_c = smem.allocate_tensor(
+        cutlass.Float32, cute.make_layout(32 * sm_stride if need_dir_grad else 1)
+    )
+    s_gm = smem.allocate_tensor(cutlass.Float32, cute.make_layout(96 if need_dir_grad else 1))
 
     # 1. Visibility + DefaultStrategy stats (warp 0 handles all 32 rows coalesced)
     if tid < 32:
@@ -989,6 +1112,10 @@ def _selective_adam_trainer_tail_kernel(
 
     if s_any[0] != 0:
         # 2. Pass 1: means (96) + scales (96) + opacities (32) across 224 threads
+        pv_mean = cute.Float32(0.0)
+        gv_mean = cute.Float32(0.0)
+        m_mean = cute.Float32(0.0)
+        v_mean = cute.Float32(0.0)
         if tid < 96:
             r = tid // 3
             if s_vis[r] != 0:
@@ -999,11 +1126,18 @@ def _selective_adam_trainer_tail_kernel(
                 gv = g_means[idx]
                 if cutlass.const_expr(has_means_extra):
                     gv = gv + g_means_extra[idx]
-                mv = b1 * m_means[idx] + one_m_b1 * gv
-                vv = b2 * v_means[idx] + one_m_b2 * gv * gv
-                p_means[idx] = pv - lrs[0] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-                m_means[idx] = mv
-                v_means[idx] = vv
+                if cutlass.const_expr(need_dir_grad):
+                    # Loaded here, finished in pass 4 once the view-direction gradient is known.
+                    pv_mean = pv
+                    gv_mean = gv
+                    m_mean = m_means[idx]
+                    v_mean = v_means[idx]
+                else:
+                    mv = b1 * m_means[idx] + one_m_b1 * gv
+                    vv = b2 * v_means[idx] + one_m_b2 * gv * gv
+                    p_means[idx] = pv - lrs[0] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+                    m_means[idx] = mv
+                    v_means[idx] = vv
         elif tid < 192:
             t = tid - 96
             r = t // 3
@@ -1051,7 +1185,13 @@ def _selective_adam_trainer_tail_kernel(
             if s_vis[r] != 0:
                 idx = g_base * 3 + t
                 gv = g_sh0[idx]
-                if cutlass.const_expr(need_shn_recon):
+                if cutlass.const_expr(fuse_sh_bwd):
+                    if sh_colors[idx] <= cute.Float32(0.0):
+                        gv = cute.Float32(0.0)
+                    if cutlass.const_expr(need_shn_recon):
+                        s_vo[t] = gv
+                    gv = gv * cute.Float32(SH_C0)
+                elif cutlass.const_expr(need_shn_recon):
                     s_vo[t] = gv * cute.Float32(_INV_SH_C0)
                 _adam_update_elem(
                     p_sh0, m_sh0, v_sh0, idx, gv, lrs[4], b1, b2, one_m_b1, one_m_b2, eps
@@ -1093,6 +1233,7 @@ def _selective_adam_trainer_tail_kernel(
                 if s_vis[r] != 0:
                     idx = base_off + k
                     gv = cute.Float32(0.0)
+                    staged = False
                     if cutlass.const_expr(need_shn_recon):
                         if s_has_vo[r] != 0:
                             col = k - r * d_shN
@@ -1100,12 +1241,82 @@ def _selective_adam_trainer_tail_kernel(
                                 band = col // 3
                                 ch = col - band * 3
                                 gv = s_bv[r * active_bands + band] * s_vo[r * 3 + ch]
+                                if cutlass.const_expr(need_dir_grad):
+                                    # The direction gradient needs the coefficient even where its
+                                    # own gradient and moments are zero.
+                                    pv_c = cute.arch.load(
+                                        p_shN.iterator + idx, cutlass.Float32, cop="cs"
+                                    )
+                                    s_c[r * sm_stride + col] = pv_c
+                                    _adam_update_elem_cs_pv(
+                                        p_shN,
+                                        m_shN,
+                                        v_shN,
+                                        idx,
+                                        pv_c,
+                                        gv,
+                                        lr_shn,
+                                        b1,
+                                        b2,
+                                        one_m_b1,
+                                        one_m_b2,
+                                        eps,
+                                    )
+                                    staged = True
                     elif cutlass.const_expr(not fuse_shN):
                         gv = g_shN[idx]
-                    _adam_update_elem_cs(
-                        p_shN, m_shN, v_shN, idx, gv, lr_shn, b1, b2, one_m_b1, one_m_b2, eps
-                    )
+                    if not staged:
+                        _adam_update_elem_cs(
+                            p_shN, m_shN, v_shN, idx, gv, lr_shn, b1, b2, one_m_b1, one_m_b2, eps
+                        )
                 k += 256
+
+        # 5. Pass 4: view-direction gradient of the staged rows (warp 0), then the means
+        if cutlass.const_expr(need_dir_grad):
+            cute.arch.sync_threads()
+            if tid < 32:
+                gm_x = cute.Float32(0.0)
+                gm_y = cute.Float32(0.0)
+                gm_z = cute.Float32(0.0)
+                if s_vis[tid] != 0:
+                    if s_has_vo[tid] != 0:
+                        dx = s_means[tid * 3] + o_cam_plus[0]
+                        dy = s_means[tid * 3 + 1] + o_cam_plus[1]
+                        dz = s_means[tid * 3 + 2] + o_cam_plus[2]
+                        n2 = dx * dx + dy * dy + dz * dz
+                        if n2 > cute.Float32(1e-24):
+                            inv_n = cute.rsqrt(n2)
+                            x = dx * inv_n
+                            y = dy * inv_n
+                            z = dz * inv_n
+                            n_bases: cutlass.Constexpr = active_bands + 1
+                            vb = cute.make_rmem_tensor(n_bases, cutlass.Float32)
+                            sc_b = tid * sm_stride
+                            for kb in cutlass.range_constexpr(1, n_bases):
+                                s_vb = cute.Float32(0.0)
+                                for d in cutlass.range_constexpr(3):
+                                    s_vb = s_vb + s_vo[tid * 3 + d] * s_c[sc_b + (kb - 1) * 3 + d]
+                                vb[kb] = s_vb
+                            g_dir = cute.make_rmem_tensor(3, cutlass.Float32)
+                            _sh_dir_grad_from_vb(x, y, z, vb, g_dir, sh_degree)
+                            dot_gd = g_dir[0] * x + g_dir[1] * y + g_dir[2] * z
+                            gm_x = (g_dir[0] - dot_gd * x) * inv_n
+                            gm_y = (g_dir[1] - dot_gd * y) * inv_n
+                            gm_z = (g_dir[2] - dot_gd * z) * inv_n
+                s_gm[tid * 3] = gm_x
+                s_gm[tid * 3 + 1] = gm_y
+                s_gm[tid * 3 + 2] = gm_z
+            cute.arch.sync_threads()
+            if tid < 96:
+                r = tid // 3
+                if s_vis[r] != 0:
+                    idx = g_base * 3 + tid
+                    gv = gv_mean + s_gm[tid]
+                    mv = b1 * m_mean + one_m_b1 * gv
+                    vv = b2 * v_mean + one_m_b2 * gv * gv
+                    p_means[idx] = pv_mean - lrs[0] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
+                    m_means[idx] = mv
+                    v_means[idx] = vv
 
 
 @cute.jit
@@ -1146,6 +1357,7 @@ def launch_selective_adam_trainer_tail(
     n_active: cute.Tensor,
     lrs: cute.Tensor,
     g_means_extra: cute.Tensor,
+    sh_colors: cute.Tensor,
     *,
     n_rows: int,
     d_shN: cutlass.Constexpr,
@@ -1165,6 +1377,7 @@ def launch_selective_adam_trainer_tail(
     need_radii_stat: cutlass.Constexpr,
     is_bucketed: cutlass.Constexpr,
     has_means_extra: cutlass.Constexpr,
+    fuse_sh_bwd: cutlass.Constexpr,
 ):
     if n_rows > 0:
         l_r3 = cute.make_layout(n_rows * 3)
@@ -1179,6 +1392,7 @@ def launch_selective_adam_trainer_tail(
         l_rs = cute.make_layout(n_rows if (fuse_stats and need_radii_stat) else 1)
         l_gn = cute.make_layout(max(n_rows * d_shN, 1) if (d_shN > 0 and not fuse_shN) else 1)
         l_gm_ex = cute.make_layout(n_rows * 3 if has_means_extra else 1)
+        l_col = cute.make_layout(n_rows * 3 if fuse_sh_bwd else 1)
         _selective_adam_trainer_tail_kernel(
             cute.make_tensor(p_means.iterator, l_r3),
             cute.make_tensor(g_means.iterator, l_r3),
@@ -1215,6 +1429,7 @@ def launch_selective_adam_trainer_tail(
             n_active,
             lrs,
             cute.make_tensor(g_means_extra.iterator, l_gm_ex),
+            cute.make_tensor(sh_colors.iterator, l_col),
             n_rows,
             d_shN,
             sh_degree,
@@ -1233,6 +1448,7 @@ def launch_selective_adam_trainer_tail(
             need_radii_stat,
             is_bucketed,
             has_means_extra,
+            fuse_sh_bwd,
         ).launch(grid=[(n_rows + 31) // 32, 1, 1], block=[256, 1, 1], stream=stream)
 
 
@@ -1255,6 +1471,7 @@ def _get_trainer_tail_call(
     need_radii_stat: bool,
     is_bucketed: bool,
     has_means_extra: bool,
+    fuse_sh_bwd: bool,
 ):
     from cutlass.jax import cutlass_call
 
@@ -1316,6 +1533,7 @@ def _get_trainer_tail_call(
         need_radii_stat=need_radii_stat,
         is_bucketed=is_bucketed,
         has_means_extra=has_means_extra,
+        fuse_sh_bwd=fuse_sh_bwd,
     )
 
 
@@ -1348,6 +1566,7 @@ def selective_adam_trainer_tail_cute(
     need_radii_stat: bool = False,
     is_bucketed: bool = False,
     g_means_extra: Array | None = None,
+    sh_colors: Array | None = None,
 ) -> tuple[
     tuple[Array, Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array, Array],
@@ -1356,7 +1575,12 @@ def selective_adam_trainer_tail_cute(
     Array,
     Array,
 ]:
-    """Single-launch fused trainer tail: vis + stats + exp/sigmoid bwd + SH-N bwd + SelectiveAdam."""
+    """Single-launch fused trainer tail: vis + stats + exp/sigmoid bwd + SH-N bwd + SelectiveAdam.
+
+    With ``sh_colors`` (the clamped colors the SH forward pass returned), the kernel does the whole
+    SH backward pass: ``grads[4]`` is then ``dL/dcolors`` instead of the ``sh0`` gradient, and
+    ``grads[0]`` must not contain the part that reaches the means through the view direction.
+    """
     n_rows = int(params[0].shape[0])
     if n_rows == 0:
         return params, exp_avgs, exp_avg_sqs, grad2d, count, radii_stat
@@ -1364,6 +1588,9 @@ def selective_adam_trainer_tail_cute(
     d_shN = int(params[5].size) // max(n_rows, 1)
     active_bands = min((sh_degree + 1) ** 2 - 1, d_shN // 3)
     has_means_extra = g_means_extra is not None
+    fuse_sh_bwd = sh_colors is not None
+    if fuse_sh_bwd and (has_means_extra or not (fuse_shN or d_shN == 0)):
+        raise ValueError("sh_colors needs fuse_shN=True and no g_means_extra")
     call = _get_trainer_tail_call(
         shapes,
         n_rows,
@@ -1382,6 +1609,7 @@ def selective_adam_trainer_tail_cute(
         bool(need_radii_stat),
         bool(is_bucketed),
         bool(has_means_extra),
+        bool(fuse_sh_bwd),
     )
 
     dummy1 = jnp.zeros((1,), dtype=jnp.float32)
@@ -1446,6 +1674,7 @@ def selective_adam_trainer_tail_cute(
         if g_means_extra is not None
         else dummy1
     )
+    args.append(sh_colors.astype(jnp.float32).reshape(-1) if sh_colors is not None else dummy1)
 
     outs = call(*args)
     p_outs, m_outs, v_outs = [], [], []

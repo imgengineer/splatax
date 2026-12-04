@@ -459,6 +459,7 @@ def _assemble_render_features(
     gaussian_ids: Array | None,
     skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
+    defer_sh_bwd: bool = False,
 ) -> tuple[Array, int, int]:
     """Assemble color, extra_signals, and depth channels into a single feature tensor."""
     feat_parts: list[Array] = []
@@ -489,6 +490,7 @@ def _assemble_render_features(
                 clamp_rgb=True,
                 _skip_shN_grad=skip_shN_grad,
                 _compute_cam_grad=compute_cam_grad,
+                _defer_bwd=defer_sh_bwd,
             )
         else:
             c_eval = _normalize_feature_layout(
@@ -632,6 +634,7 @@ def rasterization(
     _has_alpha_grad: bool = True,
     _means_sh: Array | None = None,
     _skip_isect_tail: bool = False,
+    _defer_sh_bwd: bool = False,
 ) -> tuple[Array, Array, dict[str, Any]]:
     """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization."""
     means = jnp.asarray(means)
@@ -772,8 +775,15 @@ def rasterization(
         gaussian_ids=gaussian_ids,
         skip_shN_grad=_skip_shN_grad,
         compute_cam_grad=_compute_cam_grad,
+        defer_sh_bwd=_defer_sh_bwd,
     )
     total_ch = int(features.shape[-1])
+    # The caller of a deferred SH backward pass needs the clamped colors for the clamp mask.
+    sh_colors = (
+        (features if color_dim == total_ch else features[..., :color_dim])
+        if _defer_sh_bwd
+        else None
+    )
 
     # Capture rank-local pre-scatter metadata (matches upstream Rendering.cpp)
     meta_n_cameras = C
@@ -999,6 +1009,8 @@ def rasterization(
         meta["pair_count"] = pair_count
     meta["max_isects_required"] = isect_required[0]
     meta["isect_overflow"] = isect_overflow[0]
+    if sh_colors is not None:
+        meta["sh_colors"] = sh_colors
     if render_extra is not None:
         meta["render_extra_signals"] = render_extra
     if return_normals and render_normals is not None:
@@ -1036,6 +1048,7 @@ def rasterization_2dgs(
     _compute_cam_grad: bool = True,
     _means_sh: Array | None = None,
     _skip_isect_tail: bool = False,
+    _defer_sh_bwd: bool = False,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
@@ -1129,6 +1142,7 @@ def rasterization_2dgs(
             clamp_rgb=True,
             _skip_shN_grad=_skip_shN_grad,
             _compute_cam_grad=_compute_cam_grad,
+            _defer_bwd=_defer_sh_bwd,
         )
     else:
         c_eval = _normalize_feature_layout(
@@ -1272,6 +1286,8 @@ def rasterization_2dgs(
         meta["pair_count"] = pair_count_2d
     meta["max_isects_required"] = isect_required[0]
     meta["isect_overflow"] = isect_overflow[0]
+    if _defer_sh_bwd:
+        meta["sh_colors"] = c_eval
     return (
         render_colors,
         render_alphas,

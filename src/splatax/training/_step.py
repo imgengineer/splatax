@@ -144,7 +144,15 @@ def build_compiled_train_step(
 
             scales_act, opacities_act = _prep_fn(params["scales"], params["opacities"])
             fuse_shN = shN_dim > 0
-            split_means_sh = sh_degree > 0
+            # The CuTe tail loads every shN coefficient it updates, so it can also do the SH
+            # backward pass. The SH op then only hands dL/dcolors through, and the separate
+            # backward kernel, which reads shN once more, is not launched.
+            fuse_sh_bwd = (
+                fuse_shN
+                and fused6_backend == "cute"
+                and all(params[k].dtype == jnp.float32 for k in ("means", "sh0", "shN"))
+            )
+            split_means_sh = sh_degree > 0 and not fuse_sh_bwd
             p_sub = {
                 "means": params["means"],
                 "quats": params["quats"],
@@ -173,6 +181,7 @@ def build_compiled_train_step(
                     _has_alpha_grad=False,
                     _means_sh=m_sh,
                     _skip_isect_tail=True,
+                    _defer_sh_bwd=fuse_sh_bwd,
                 )
                 renders = out[0][..., :3]
                 info = out[-1]
@@ -204,11 +213,11 @@ def build_compiled_train_step(
                 isect_stat = jnp.stack(
                     [info["max_isects_required"], info["isect_overflow"]]
                 ).astype(jnp.int32)
-                return loss, (info["radii"], isect_stat)
+                return loss, (info["radii"], isect_stat, info["sh_colors"] if fuse_sh_bwd else None)
 
             if split_means_sh:
                 (
-                    (loss, (radii, isect_stat)),
+                    (loss, (radii, isect_stat, sh_colors)),
                     (sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad, g_means_sh),
                 ) = jax.value_and_grad(_loss_fn_fused, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
                     p_sub, scales_act, opacities_act, carrier, grad2d_carrier, params["means"]
@@ -216,7 +225,7 @@ def build_compiled_train_step(
                 g_means_extra = g_means_sh.astype(params["means"].dtype)
             else:
                 (
-                    (loss, (radii, isect_stat)),
+                    (loss, (radii, isect_stat, sh_colors)),
                     (sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad),
                 ) = jax.value_and_grad(_loss_fn_fused, argnums=(0, 1, 2, 3, 4), has_aux=True)(
                     p_sub, scales_act, opacities_act, carrier, grad2d_carrier
@@ -272,6 +281,8 @@ def build_compiled_train_step(
                 need_radii_stat=need_radii_stat,
                 is_bucketed=is_bucketed,
                 g_means_extra=g_means_extra,
+                # With fuse_sh_bwd, sub_grads["sh0"] above is dL/dcolors.
+                **({"sh_colors": sh_colors} if fuse_sh_bwd else {}),
             )
             new_params = dict(params)
             new_exp_avgs = dict(exp_avgs)
