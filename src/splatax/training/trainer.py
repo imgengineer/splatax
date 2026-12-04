@@ -458,6 +458,31 @@ class Trainer:
         finally:
             self._syncing_bucket = False
 
+    def _release_synced_arrays(self, update_default_stats: bool, need_radii_stat: bool) -> None:
+        """Drop what ``_flush_bucket`` writes, once a step has made the bucket newer than it.
+
+        Reading a hooked parameter, an optimizer state or ``strategy_state`` flushes the bucket
+        first, so these arrays are not read again. Kept, they are a second copy of every parameter
+        and Adam moment on the device.
+        """
+        self._syncing_bucket = True
+        try:
+            for name, opt in self.optimizers.items():
+                p = opt.param_groups[0]["params"][0]
+                if name not in self.scene.splats or id(p) not in self._hooked_param_ids:
+                    continue
+                st = opt.state[opt._param_key(p)]
+                st["exp_avg"] = st["exp_avg"][:0]
+                st["exp_avg_sq"] = st["exp_avg_sq"][:0]
+                p.set_raw_value(p.get_raw_value()[:0])
+            if update_default_stats:
+                self.strategy_state["grad2d"] = None
+                self.strategy_state["count"] = None
+                if need_radii_stat:
+                    self.strategy_state["radii"] = None
+        finally:
+            self._syncing_bucket = False
+
     def _flush_and_drop_bucket(self) -> None:
         self._flush_bucket()
         self._invalidate_bucket()
@@ -1345,6 +1370,9 @@ class Trainer:
                     )
 
             if is_bucketed:
+                if not self._bucket_dirty:
+                    # The scene still holds its initial arrays or those of the last sync.
+                    self._release_synced_arrays(update_default_stats, need_radii_stat)
                 should_refine_default = False
                 should_reset_default = False
                 if is_default and update_default_stats:

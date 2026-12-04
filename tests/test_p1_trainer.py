@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 
 import grain
@@ -362,6 +363,64 @@ def test_trainer_default_bucketed_refines_match_unbucketed_host_refines():
     np.testing.assert_array_equal(
         np.asarray(tr_b.scene.component_index), np.asarray(tr_u.scene.component_index)
     )
+
+
+def _live_bytes() -> int:
+    """Bytes of every array that is alive on the default backend."""
+    gc.collect()
+    return sum(a.nbytes for a in jax.live_arrays())
+
+
+@pytest.mark.parametrize("strategy", ["default", "mcmc"])
+def test_trainer_bucketed_keeps_no_copy_of_the_state_next_to_the_bucket(strategy: str):
+    """While it trains, a bucketed trainer holds the bucket and no second copy of the state."""
+    base = _live_bytes()
+    n0 = 500
+    inputs = _make_trainer_inputs(n=n0, seed=818)
+    pts, cols, scales, quats, viewmats, Ks, tgt = inputs
+    cfg = TrainConfig(
+        mode="3dgs",
+        strategy=strategy,  # type: ignore[arg-type]
+        sh_degree=2,
+        use_jit=True,
+        packed=False,
+        tile_size=16,
+        use_bucketing=True,
+        bucket_min_size=64,
+        cap_max=3 * n0,
+    )
+    tr = Trainer(_build_scene(pts, cols, scales, quats, sh_degree=2), cfg)
+    tr.strategy.refine_start_iter = 1
+    tr.strategy.refine_every = 3
+    if strategy == "default":
+        tr.strategy.grow_grad2d = 1e-6
+
+    def bucket_and_rest() -> tuple[int, int]:
+        """Bytes of the bucket's parameters and moments, and of all else this test keeps alive."""
+        b = tr._bucket
+        bucket = sum(
+            a.nbytes for d in (b["params"], b["exp_avgs"], b["exp_avg_sqs"]) for a in d.values()
+        )
+        return bucket, _live_bytes() - base - sum(a.nbytes for a in inputs) - bucket
+
+    tr.train_step(0, viewmats, Ks, tgt)
+    bucket, rest = bucket_and_rest()
+    assert rest < 0.2 * bucket, "the initial arrays stayed next to the bucket"
+
+    for step in range(1, 6):
+        tr.train_step(step, viewmats, Ks, tgt)
+    tr.sync_bucket()
+    means = tr.scene.splats["means"].get_value()
+    means_np = np.asarray(means).copy()
+    bucket, rest = bucket_and_rest()
+    assert rest > 0.2 * bucket, "the measurement does not see the arrays of the sync"
+
+    metrics = tr.train_step(6, viewmats, Ks, tgt)  # a refine step
+    np.testing.assert_array_equal(np.asarray(means), means_np)  # an array handed out stays valid
+    del means
+    bucket, rest = bucket_and_rest()
+    assert rest < 0.2 * bucket, "the synced arrays stayed next to the bucket"
+    assert tr.scene.num_gaussians() == metrics["num_gaussians"]
 
 
 def test_trainer_bounded_lru_jit_step_cache():
