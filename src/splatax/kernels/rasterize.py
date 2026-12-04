@@ -187,6 +187,47 @@ def _zero_rast_grads_kernel(
             g_absgrad[0] = z
 
 
+# Margins that keep `_reaches_rect` conservative in float32.
+_CULL_Q_MAX = 1.0e4
+_CULL_SIGMA_REL = 4.0e-6
+_CULL_SIGMA_ABS = 1.0e-3
+_CULL_EXTENT_REL = 2.0e-3
+_CULL_EXTENT_ABS = 1.0e-3
+
+
+@cute.jit
+def _reaches_rect(mx, my, c0, c1, c2, op, cx, cy, hx: cutlass.Constexpr, hy: cutlass.Constexpr):
+    """Whether a Gaussian can be blended at a pixel centre within ``(cx +- hx, cy +- hy)``.
+
+    False only if the forward kernel skips the Gaussian at every such pixel, so leaving the
+    Gaussian out for these pixels does not change the image.
+
+    A pixel is blended where ``sigma <= s`` with ``s = ln(op / ALPHA_THRESHOLD)``. That is an
+    ellipse whose bounding box has the half extents ``sqrt(2 s c2 / det)`` and
+    ``sqrt(2 s c0 / det)``. The kernel computes ``sigma`` in float32 with a relative error of up
+    to about ``3e-6 q``, ``q = c0 c2 / det``, so ``s`` is widened by ``_CULL_SIGMA_REL * q``, and
+    the extents by more than the error of ``det``. A conic with ``q`` above ``_CULL_Q_MAX``, or
+    one that is not positive definite or not finite, always reaches.
+    """
+    cc = c0 * c2
+    det = cc - c1 * c1
+    inv = cute.Float32(1.0) / det
+    s2 = (
+        cute.Float32(2.0 * math.log(2.0)) * cute.log2(op * cute.Float32(1.0 / ALPHA_THRESHOLD))
+        + cute.Float32(2.0 * _CULL_SIGMA_ABS)
+    ) / (cute.Float32(1.0) - cute.Float32(_CULL_SIGMA_REL) * cc * inv)
+    rx = cute.sqrt(s2 * c2 * inv) * cute.Float32(1.0 + _CULL_EXTENT_REL) + cute.Float32(
+        hx + _CULL_EXTENT_ABS
+    )
+    ry = cute.sqrt(s2 * c0 * inv) * cute.Float32(1.0 + _CULL_EXTENT_REL) + cute.Float32(
+        hy + _CULL_EXTENT_ABS
+    )
+    miss = cc < cute.Float32(_CULL_Q_MAX) * det and (
+        s2 < cute.Float32(0.0) or cute.abs(mx - cx) > rx or cute.abs(my - cy) > ry
+    )
+    return not miss
+
+
 @cute.kernel
 def _forward_3dgs_kernel(
     means2d: cute.Tensor,  # [M * 2] f32
@@ -273,6 +314,10 @@ def _forward_3dgs_kernel(
             n_vecs: cutlass.Constexpr = aos_stride // 4
             n_warps_blk: cutlass.Constexpr = block_sz // 32
             warp_i = tid // 32
+            if cutlass.const_expr(tile_size == 16):
+                # Centre of the 8x4 pixel centres this warp shades.
+                rect_cx = cute.Float32(tx * 16 + (warp_i & 1) * 8) + cute.Float32(4.0)
+                rect_cy = cute.Float32(ty * 16 + (warp_i >> 1) * 4) + cute.Float32(2.0)
             s_gid = smem.allocate_tensor(
                 cutlass.Int32, cute.make_layout(2 * fwd_batch), byte_alignment=16
             )
@@ -341,39 +386,96 @@ def _forward_3dgs_kernel(
                         cute.arch.cp_async_commit_group()
 
                     cur_off = cur * fwd_batch
-                    if not done:
-                        k = cutlass.Int32(0)
-                        while k < batch_len and not done:
-                            g = s_gid[cur_off + k]
-                            if g < 0:
-                                done = True
-                            else:
-                                sb = (cur_off + k) * aos_stride
-                                dx = s_aos[sb] - px_f
-                                dy = s_aos[sb + 1] - py_f
-                                c0 = s_aos[sb + 2]
-                                c1 = s_aos[sb + 3]
-                                c2 = s_aos[sb + 4]
-                                op = s_aos[sb + 5]
-                                sigma = (
-                                    cute.Float32(0.5) * (c0 * dx * dx + c2 * dy * dy) + c1 * dx * dy
+                    if cutlass.const_expr(tile_size == 16):
+                        # Lane j decides for staged Gaussian j whether it reaches this warp's
+                        # pixels; each pixel then visits only the Gaussians that do.
+                        touch = False
+                        if lane < batch_len:
+                            touch = True
+                            if s_gid[cur_off + lane] >= 0:
+                                st = (cur_off + lane) * aos_stride
+                                touch = _reaches_rect(
+                                    s_aos[st],
+                                    s_aos[st + 1],
+                                    s_aos[st + 2],
+                                    s_aos[st + 3],
+                                    s_aos[st + 4],
+                                    s_aos[st + 5],
+                                    rect_cx,
+                                    rect_cy,
+                                    3.5,
+                                    1.5,
                                 )
-                                if sigma >= cute.Float32(0.0):
-                                    alpha = cute.arch.fmin(
-                                        cute.Float32(MAX_ALPHA),
-                                        op * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
+                        live = cutlass.Uint32(cute.arch.vote_ballot_sync(touch))
+                        if not done:
+                            while live != cutlass.Uint32(0) and not done:
+                                k = cutlass.Int32(cute.arch.clz(cute.arch.brev(live)))
+                                live = live & (live - cutlass.Uint32(1))
+                                g = s_gid[cur_off + k]
+                                if g < 0:
+                                    done = True
+                                else:
+                                    sb = (cur_off + k) * aos_stride
+                                    dx = s_aos[sb] - px_f
+                                    dy = s_aos[sb + 1] - py_f
+                                    c0 = s_aos[sb + 2]
+                                    c1 = s_aos[sb + 3]
+                                    c2 = s_aos[sb + 4]
+                                    op = s_aos[sb + 5]
+                                    sigma = (
+                                        cute.Float32(0.5) * (c0 * dx * dx + c2 * dy * dy)
+                                        + c1 * dx * dy
                                     )
-                                    if alpha >= cute.Float32(ALPHA_THRESHOLD):
-                                        next_T = T * (cute.Float32(1.0) - alpha)
-                                        if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
-                                            done = True
-                                        else:
-                                            fac = alpha * T
-                                            for c in cutlass.range_constexpr(cdim):
-                                                acc[c] = acc[c] + fac * s_aos[sb + 6 + c]
-                                            T = next_T
-                                            last_local = (batch_start - start) + k
-                            k += 1
+                                    if sigma >= cute.Float32(0.0):
+                                        alpha = cute.arch.fmin(
+                                            cute.Float32(MAX_ALPHA),
+                                            op * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
+                                        )
+                                        if alpha >= cute.Float32(ALPHA_THRESHOLD):
+                                            next_T = T * (cute.Float32(1.0) - alpha)
+                                            if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
+                                                done = True
+                                            else:
+                                                fac = alpha * T
+                                                for c in cutlass.range_constexpr(cdim):
+                                                    acc[c] = acc[c] + fac * s_aos[sb + 6 + c]
+                                                T = next_T
+                                                last_local = (batch_start - start) + k
+                    else:
+                        if not done:
+                            k = cutlass.Int32(0)
+                            while k < batch_len and not done:
+                                g = s_gid[cur_off + k]
+                                if g < 0:
+                                    done = True
+                                else:
+                                    sb = (cur_off + k) * aos_stride
+                                    dx = s_aos[sb] - px_f
+                                    dy = s_aos[sb + 1] - py_f
+                                    c0 = s_aos[sb + 2]
+                                    c1 = s_aos[sb + 3]
+                                    c2 = s_aos[sb + 4]
+                                    op = s_aos[sb + 5]
+                                    sigma = (
+                                        cute.Float32(0.5) * (c0 * dx * dx + c2 * dy * dy)
+                                        + c1 * dx * dy
+                                    )
+                                    if sigma >= cute.Float32(0.0):
+                                        alpha = cute.arch.fmin(
+                                            cute.Float32(MAX_ALPHA),
+                                            op * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
+                                        )
+                                        if alpha >= cute.Float32(ALPHA_THRESHOLD):
+                                            next_T = T * (cute.Float32(1.0) - alpha)
+                                            if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
+                                                done = True
+                                            else:
+                                                fac = alpha * T
+                                                for c in cutlass.range_constexpr(cdim):
+                                                    acc[c] = acc[c] + fac * s_aos[sb + 6 + c]
+                                                T = next_T
+                                                last_local = (batch_start - start) + k
+                                k += 1
 
                     if has_next:
                         cute.arch.cp_async_wait_group(0)

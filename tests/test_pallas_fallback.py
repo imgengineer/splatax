@@ -1315,6 +1315,89 @@ def test_cute_3dgs_aos_forward_determinism():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("seed", [730, 731])
+def test_cute_3dgs_aos_forward_culling_is_exact(seed: int):
+    """CuTe AoS forward, which skips Gaussians per warp, is bit-identical to the SoA forward."""
+    from splatax.kernels.rasterize import _should_use_aos, rasterize_3dgs_cute
+
+    rng = np.random.default_rng(seed)
+    m_cnt, w_px, h_px, ts = 3000, 96, 64, 16
+    tw, th = w_px // ts, h_px // ts
+    # Sizes from a twentieth of a pixel to the whole image, needles, opacities around the alpha
+    # threshold, means on pixel centres and pixel borders, and a few broken conics.
+    means = rng.uniform(-8.0, [w_px + 8.0, h_px + 8.0], size=(m_cnt, 2))
+    snap = rng.random(m_cnt) < 0.3
+    means[snap] = np.round(means[snap] * 2.0) / 2.0
+    major = np.exp(rng.uniform(np.log(0.05), np.log(60.0), size=m_cnt))
+    minor = np.maximum(major / np.exp(rng.uniform(0.0, np.log(1e3), size=m_cnt)), 1e-3)
+    ang = rng.uniform(0.0, np.pi, size=m_cnt)
+    c, s = np.cos(ang), np.sin(ang)
+    cxx = c * c * major**2 + s * s * minor**2
+    cxy = c * s * (major**2 - minor**2)
+    cyy = s * s * major**2 + c * c * minor**2
+    det = cxx * cyy - cxy * cxy
+    conics = np.stack([cyy / det, -cxy / det, cxx / det], axis=-1)
+    conics[:8] = [
+        [np.nan, 0.0, 1.0],
+        [np.inf, 0.0, 1.0],
+        [-1.0, 0.0, -1.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 1.0],
+        [1e30, 0.0, 1e30],
+        [1.0, 0.0, -1.0],
+        [1e-12, 0.0, 1.0],
+    ]
+    opac = np.where(
+        rng.random(m_cnt) < 0.5,
+        rng.uniform(0.8, 3.0, size=m_cnt) / 255.0,
+        rng.uniform(0.004, 0.3, size=m_cnt),
+    )
+    colors = rng.uniform(0.0, 1.0, size=(m_cnt, 3))
+
+    # Every tile lists, in index order, all Gaussians within four standard deviations of it.
+    reach = 4.0 * major + 2.0
+    reach[:8] = np.inf
+    lists = [
+        np.flatnonzero(
+            (means[:, 0] + reach > tx * ts)
+            & (means[:, 0] - reach < (tx + 1) * ts)
+            & (means[:, 1] + reach > ty * ts)
+            & (means[:, 1] - reach < (ty + 1) * ts)
+        )
+        for ty in range(th)
+        for tx in range(tw)
+    ]
+    sizes = np.asarray([len(ids) for ids in lists])
+    offs = jnp.asarray((np.cumsum(sizes) - sizes).reshape(1, th, tw), dtype=jnp.int32)
+    fids = jnp.asarray(np.concatenate(lists), dtype=jnp.int32)
+    n_isects = int(fids.shape[0])
+
+    def render(m_rows: int) -> tuple[np.ndarray, np.ndarray]:
+        """Rasterize with the Gaussian arrays padded to ``m_rows`` rows that no tile lists."""
+
+        def pad(arr: np.ndarray) -> jax.Array:
+            out = np.zeros((1, m_rows, *arr.shape[1:]), dtype=np.float32)
+            out[0, :m_cnt] = arr
+            return jnp.asarray(out)
+
+        rgb, alpha = jax.jit(
+            lambda: rasterize_3dgs_cute(
+                pad(means), pad(conics), pad(colors), pad(opac), w_px, h_px, ts, offs, fids
+            )
+        )()
+        return np.asarray(rgb), np.asarray(alpha)
+
+    # The forward pass takes the AoS kernel when the pairs are at least twice the Gaussians.
+    assert _should_use_aos(3, m_cnt, n_isects, False)
+    assert not _should_use_aos(3, n_isects, n_isects, False)
+    rgb_aos, alpha_aos = render(m_cnt)
+    rgb_soa, alpha_soa = render(n_isects)
+    assert float(alpha_aos.min()) > 0.5
+    assert np.array_equal(rgb_aos, rgb_soa)
+    assert np.array_equal(alpha_aos, alpha_soa)
+
+
+@pytest.mark.gpu
 def test_pallas_2dgs_fused_bwd_variants():
     """Fused MLIR 2DGS fwd+bwd matches CuTe across cdim=1..4, distloss, absgrad, and empty bg."""
     from splatax._ops import isect_offset_encode, isect_tiles
