@@ -200,6 +200,11 @@ def _fully_fused_projection(
     C = viewmats.shape[-3]
     N = means.shape[-2]
     valid_3d = valid.reshape(B, C, N)
+    if isinstance(valid_3d, jax.core.Tracer):
+        raise ValueError(
+            "fully_fused_projection(..., packed=True) has data-dependent output length "
+            "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
+        )
     b_idx, c_idx, g_idx = jnp.where(valid_3d)
     b_idx = b_idx.astype(jnp.int32)
     c_idx = c_idx.astype(jnp.int32)

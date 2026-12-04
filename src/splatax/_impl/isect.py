@@ -68,12 +68,20 @@ def _isect_tiles(
     opacities: Array | None = None,
     *,
     max_isects: int | None = None,
-) -> tuple[Array, Array, Array]:
+    return_required: bool = False,
+) -> tuple[Array, ...]:
     """Pure-JAX vectorized tile intersection (JIT/pmap-compatible, GPU+CPU, zero host NumPy)."""
     del segmented
     x64 = bool(jax.config.jax_enable_x64)
     key_dtype = jnp.int64 if x64 else jnp.uint32
     orig_shape = depths.shape
+
+    def _done(res, required, capacity: int):
+        # ``required`` is in ``max_isects`` units: the arena holds AABB candidate slots.
+        if not return_required:
+            return res
+        required = jnp.asarray(required, dtype=jnp.int32)
+        return (*res, required, required > capacity)
 
     if packed:
         if n_images is None or image_ids is None or gaussian_ids is None:
@@ -93,10 +101,14 @@ def _isect_tiles(
         img_ids = jnp.repeat(jnp.arange(n_imgs, dtype=jnp.uint32), n_gauss)
 
     if m_entries == 0:
-        return (
-            jnp.zeros(orig_shape, dtype=jnp.int32),
-            jnp.zeros((0,), dtype=key_dtype),
-            jnp.zeros((0,), dtype=jnp.int32),
+        return _done(
+            (
+                jnp.zeros(orig_shape, dtype=jnp.int32),
+                jnp.zeros((0,), dtype=key_dtype),
+                jnp.zeros((0,), dtype=jnp.int32),
+            ),
+            0,
+            0,
         )
 
     use_accutile = conics is not None and opacities is not None
@@ -134,20 +146,28 @@ def _isect_tiles(
     if max_isects is not None:
         alloc = int(max_isects)
         if alloc <= 0:
-            return (
-                aabb_counts.reshape(orig_shape),
-                jnp.zeros((0,), dtype=key_dtype),
-                jnp.zeros((0,), dtype=jnp.int32),
+            return _done(
+                (
+                    aabb_counts.reshape(orig_shape),
+                    jnp.zeros((0,), dtype=key_dtype),
+                    jnp.zeros((0,), dtype=jnp.int32),
+                ),
+                cum[-1],
+                0,
             )
     elif is_traced:
         alloc = min(m_entries * num_tiles, max(m_entries * 64, 4096))
     else:
         total = int(cum[-1])
         if total == 0:
-            return (
-                aabb_counts.reshape(orig_shape),
-                jnp.zeros((0,), dtype=key_dtype),
-                jnp.zeros((0,), dtype=jnp.int32),
+            return _done(
+                (
+                    aabb_counts.reshape(orig_shape),
+                    jnp.zeros((0,), dtype=key_dtype),
+                    jnp.zeros((0,), dtype=jnp.int32),
+                ),
+                0,
+                0,
             )
         alloc = total
 
@@ -205,7 +225,7 @@ def _isect_tiles(
         isect_out = (tile_keys.astype(jnp.int64) << jnp.int64(32)) | depth_keys.astype(jnp.int64)
     else:
         isect_out = tile_keys
-    return tiles_per_gauss.reshape(orig_shape), isect_out, flatten_ids
+    return _done((tiles_per_gauss.reshape(orig_shape), isect_out, flatten_ids), cum[-1], alloc)
 
 
 def _isect_offset_encode(

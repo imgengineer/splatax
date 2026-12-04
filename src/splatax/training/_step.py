@@ -200,17 +200,15 @@ def build_compiled_train_step(
                         )
                     else:
                         loss = loss + scale_reg * jnp.mean(sc_act)
-                pc = info.get("pair_count")
-                pc_arr = (
-                    jnp.asarray(pc, dtype=jnp.int32).reshape(1)
-                    if pc is not None
-                    else jnp.zeros((1,), dtype=jnp.int32)
-                )
-                return loss, (info["radii"], pc_arr)
+                # [pairs required, overflowed]: the Trainer sizes the pair arena from these.
+                isect_stat = jnp.stack(
+                    [info["max_isects_required"], info["isect_overflow"]]
+                ).astype(jnp.int32)
+                return loss, (info["radii"], isect_stat)
 
             if split_means_sh:
                 (
-                    (loss, (radii, pair_count_out)),
+                    (loss, (radii, isect_stat)),
                     (sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad, g_means_sh),
                 ) = jax.value_and_grad(_loss_fn_fused, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
                     p_sub, scales_act, opacities_act, carrier, grad2d_carrier, params["means"]
@@ -218,7 +216,7 @@ def build_compiled_train_step(
                 g_means_extra = g_means_sh.astype(params["means"].dtype)
             else:
                 (
-                    (loss, (radii, pair_count_out)),
+                    (loss, (radii, isect_stat)),
                     (sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad),
                 ) = jax.value_and_grad(_loss_fn_fused, argnums=(0, 1, 2, 3, 4), has_aux=True)(
                     p_sub, scales_act, opacities_act, carrier, grad2d_carrier
@@ -296,7 +294,7 @@ def build_compiled_train_step(
                     new_count,
                     new_radii_stat,
                     new_rng_key,
-                    pair_count_out,
+                    isect_stat,
                 )
             return (
                 loss,
@@ -306,7 +304,7 @@ def build_compiled_train_step(
                 new_grad2d,
                 new_count,
                 new_radii_stat,
-                pair_count_out,
+                isect_stat,
             )
 
         def _loss_fn(p_dict, c_m2d, c_g2d):
@@ -357,15 +355,13 @@ def build_compiled_train_step(
                     )
                 else:
                     loss = loss + scale_reg * scale_reg_loss(p_dict["scales"])
-            pc = info.get("pair_count")
-            pc_arr = (
-                jnp.asarray(pc, dtype=jnp.int32).reshape(1)
-                if pc is not None
-                else jnp.zeros((1,), dtype=jnp.int32)
+            # [pairs required, overflowed]: the Trainer sizes the pair arena from these.
+            isect_stat = jnp.stack([info["max_isects_required"], info["isect_overflow"]]).astype(
+                jnp.int32
             )
-            return loss, (info["radii"], pc_arr)
+            return loss, (info["radii"], isect_stat)
 
-        (loss, (radii, pair_count_out)), (param_grads, m2d_grad, g2d_grad) = jax.value_and_grad(
+        (loss, (radii, isect_stat)), (param_grads, m2d_grad, g2d_grad) = jax.value_and_grad(
             _loss_fn, argnums=(0, 1, 2), has_aux=True
         )(params, carrier, grad2d_carrier)
 
@@ -441,7 +437,7 @@ def build_compiled_train_step(
                 new_count,
                 new_radii_stat,
                 new_rng_key,
-                pair_count_out,
+                isect_stat,
             )
 
         return (
@@ -452,7 +448,7 @@ def build_compiled_train_step(
             new_grad2d,
             new_count,
             new_radii_stat,
-            pair_count_out,
+            isect_stat,
         )
 
     if enable_mcmc_noise:

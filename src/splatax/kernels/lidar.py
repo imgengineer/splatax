@@ -463,6 +463,7 @@ def isect_tiles_lidar_cute(
     max_isects: int | None = None,
     skip_tail: bool = False,
     return_pair_count: bool = False,
+    return_required: bool = False,
 ):
     """O(M + alloc) CuTe DSL GPU Spinning LiDAR tile intersection."""
     x64 = bool(jax.config.jax_enable_x64)
@@ -495,6 +496,8 @@ def isect_tiles_lidar_cute(
             jnp.zeros((0,), dtype=key_dtype),
             jnp.zeros((0,), dtype=jnp.int32),
         )
+        if return_required:
+            return (*res_empty, jnp.zeros((1,), dtype=jnp.int32), jnp.zeros((1,), dtype=jnp.int32))
         if return_pair_count:
             return (*res_empty, jnp.zeros((1,), dtype=jnp.int32))
         return res_empty
@@ -555,6 +558,12 @@ def isect_tiles_lidar_cute(
                     jnp.zeros((0,), dtype=key_dtype),
                     jnp.zeros((0,), dtype=jnp.int32),
                 )
+                if return_required:
+                    return (
+                        *res_zero,
+                        jnp.zeros((1,), dtype=jnp.int32),
+                        jnp.zeros((1,), dtype=jnp.int32),
+                    )
                 if return_pair_count:
                     return (*res_zero, jnp.zeros((1,), dtype=jnp.int32))
                 return res_zero
@@ -569,6 +578,8 @@ def isect_tiles_lidar_cute(
                 jnp.zeros((0,), dtype=key_dtype),
                 jnp.zeros((0,), dtype=jnp.int32),
             )
+            if return_required:
+                return (*res_zero, jnp.zeros((1,), dtype=jnp.int32), pair_count.reshape(1))
             if return_pair_count:
                 return (*res_zero, jnp.zeros((1,), dtype=jnp.int32))
             return res_zero
@@ -636,6 +647,9 @@ def isect_tiles_lidar_cute(
         flatten_ids = flatten_ids[:slice_exact]
 
     res = (counts.reshape(orig_shape), tile_keys, flatten_ids)
+    if return_required:
+        # Unclamped pair count == the ``max_isects`` this input needs to avoid truncation.
+        return (*res, clamped_pair_count.reshape(1), pair_count.reshape(1))
     if return_pair_count:
         return (*res, clamped_pair_count.reshape(1))
     return res

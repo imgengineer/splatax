@@ -806,7 +806,14 @@ def rasterization(
     if lidar_coeffs is not None:
         tile_width = lidar_coeffs.tiling.n_bins_azimuth
         tile_height = lidar_coeffs.tiling.n_bins_elevation
-        tiles_per_gauss, isect_ids, flatten_ids, pair_count = isect_tiles_lidar(
+        (
+            tiles_per_gauss,
+            isect_ids,
+            flatten_ids,
+            pair_count,
+            isect_required,
+            isect_overflow,
+        ) = isect_tiles_lidar(
             lidar_coeffs,
             jax.lax.stop_gradient(means2d),
             radii,
@@ -819,6 +826,7 @@ def rasterization(
             gaussian_ids=gaussian_ids,
             max_isects=max_isects,
             _return_pair_count=True,
+            _return_overflow=True,
         )
     else:
         tile_width = math.ceil(width / resolved_tile_size)
@@ -842,7 +850,14 @@ def rasterization(
             and not bool(jax.config.jax_enable_x64)
             and (not with_eval3d or N > 0)
         )
-        tiles_per_gauss, isect_ids, flatten_ids, pair_count = isect_tiles(
+        (
+            tiles_per_gauss,
+            isect_ids,
+            flatten_ids,
+            pair_count,
+            isect_required,
+            isect_overflow,
+        ) = isect_tiles(
             jax.lax.stop_gradient(means2d),
             radii,
             jax.lax.stop_gradient(depths),
@@ -860,6 +875,7 @@ def rasterization(
             max_isects=max_isects,
             _skip_tail=can_skip_tail,
             _return_pair_count=True,
+            _return_overflow=True,
         )
 
     isect_offsets = isect_offset_encode(
@@ -981,6 +997,8 @@ def rasterization(
         meta["world_size"] = world_size
     if pair_count is not None:
         meta["pair_count"] = pair_count
+    meta["max_isects_required"] = isect_required[0]
+    meta["isect_overflow"] = isect_overflow[0]
     if render_extra is not None:
         meta["render_extra_signals"] = render_extra
     if return_normals and render_normals is not None:
@@ -1145,7 +1163,14 @@ def rasterization_2dgs(
         )
         and not bool(jax.config.jax_enable_x64)
     )
-    tiles_per_gauss, isect_ids, flatten_ids, pair_count_2d = isect_tiles(
+    (
+        tiles_per_gauss,
+        isect_ids,
+        flatten_ids,
+        pair_count_2d,
+        isect_required,
+        isect_overflow,
+    ) = isect_tiles(
         jax.lax.stop_gradient(means2d),
         radii,
         jax.lax.stop_gradient(depths),
@@ -1160,6 +1185,7 @@ def rasterization_2dgs(
         max_isects=max_isects,
         _skip_tail=can_skip_tail_2d,
         _return_pair_count=True,
+        _return_overflow=True,
     )
     isect_offsets = isect_offset_encode(
         isect_ids, n_imgs, tile_width, tile_height, _pair_count=pair_count_2d
@@ -1244,6 +1270,8 @@ def rasterization_2dgs(
     }
     if pair_count_2d is not None:
         meta["pair_count"] = pair_count_2d
+    meta["max_isects_required"] = isect_required[0]
+    meta["isect_overflow"] = isect_overflow[0]
     return (
         render_colors,
         render_alphas,

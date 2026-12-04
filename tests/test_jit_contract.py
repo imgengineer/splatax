@@ -1,0 +1,267 @@
+"""``jax.jit`` contract of the functional API: pair-arena overflow reporting and ``packed``."""
+
+from __future__ import annotations
+
+import warnings
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from splatax import (
+    RowOffsetStructuredSpinningLidarModelParameters,
+    RowOffsetStructuredSpinningLidarModelParametersExt,
+    SpinningDirection,
+    compute_lidar_angles_to_columns_map,
+    compute_lidar_tiling,
+    rasterization,
+    rasterization_2dgs,
+)
+from splatax._ops import _cute_available, _pallas_available
+from splatax.data import ColmapCamera
+from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax.viewer import SplatViewRenderer
+
+W = H = 256
+FOCAL = 200.0
+
+
+def _available_backends() -> list[str]:
+    backends = ["jax"]
+    if _cute_available():
+        backends.append("cute")
+    if _pallas_available():
+        backends.append("pallas")
+    return backends
+
+
+def _scene(scales: tuple[float, float, float], n: int = 40, seed: int = 0) -> dict:
+    rng = np.random.default_rng(seed)
+    means = rng.uniform(-1.0, 1.0, (n, 3)).astype(np.float32)
+    means[:, 2] += 4.0
+    quats = rng.standard_normal((n, 4)).astype(np.float32)
+    quats /= np.linalg.norm(quats, axis=1, keepdims=True)
+    K = np.array([[FOCAL, 0.0, W / 2], [0.0, FOCAL, H / 2], [0.0, 0.0, 1.0]], np.float32)
+    return {
+        "means": jnp.asarray(means),
+        "quats": jnp.asarray(quats),
+        "scales": jnp.asarray(np.tile(np.asarray(scales, np.float32), (n, 1))),
+        "opacities": jnp.full((n,), 0.05, dtype=jnp.float32),
+        "colors": jnp.asarray(rng.uniform(0.0, 1.0, (n, 3)).astype(np.float32)),
+        "viewmats": jnp.eye(4, dtype=jnp.float32)[None],
+        "Ks": jnp.asarray(K)[None],
+    }
+
+
+# Every Gaussian covers all 256 tiles: 10,240 pairs, above each backend's static default arena.
+_HUGE = (3.0, 3.0, 3.0)
+# Thin rotated Gaussians: few pairs, and most bounding-box tiles miss the ellipse.
+_THIN = (0.4, 0.02, 0.02)
+
+
+def _render_fn(mode: str, max_isects: int | None = None):
+    fn = rasterization if mode == "3dgs" else rasterization_2dgs
+
+    def render(**scene):
+        out = fn(**scene, width=W, height=H, packed=False, max_isects=max_isects)
+        return out[0], out[1], out[-1]
+
+    return render
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+@pytest.mark.parametrize("mode", ["3dgs", "2dgs"])
+def test_jit_arena_overflow_is_reported_and_recoverable(monkeypatch, backend, mode):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    scene = _scene(_HUGE)
+    rgb_e, alpha_e, meta_e = _render_fn(mode)(**scene)
+    assert not bool(meta_e["isect_overflow"])
+
+    # Default static arena under jit is too small for this scene: the meta must say so.
+    _, alpha_j, meta_j = jax.jit(_render_fn(mode))(**scene)
+    assert bool(meta_j["isect_overflow"])
+    required = int(meta_j["max_isects_required"])
+    assert required > int(meta_j["pair_count"][0])
+    assert float(jnp.max(jnp.abs(alpha_j - alpha_e))) > 1e-2
+
+    # Re-tracing with the reported requirement reproduces the exact (eager) render.
+    rgb_f, alpha_f, meta_f = jax.jit(_render_fn(mode, max_isects=required))(**scene)
+    assert not bool(meta_f["isect_overflow"])
+    assert int(meta_f["max_isects_required"]) == required
+    np.testing.assert_allclose(np.asarray(rgb_f), np.asarray(rgb_e), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(alpha_f), np.asarray(alpha_e), atol=1e-5)
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+@pytest.mark.parametrize("mode", ["3dgs", "2dgs"])
+def test_jit_arena_no_false_overflow(monkeypatch, backend, mode):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    scene = _scene(_THIN)
+    rgb_e, alpha_e, _ = _render_fn(mode)(**scene)
+    rgb_j, alpha_j, meta_j = jax.jit(_render_fn(mode))(**scene)
+    assert not bool(meta_j["isect_overflow"])
+    assert int(meta_j["max_isects_required"]) >= int(meta_j["pair_count"][0]) > 0
+    np.testing.assert_allclose(np.asarray(rgb_j), np.asarray(rgb_e), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(alpha_j), np.asarray(alpha_e), atol=1e-5)
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_explicit_max_isects_overflow_is_reported_eagerly(monkeypatch, backend):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    scene = _scene(_THIN)
+    _, _, meta_ok = _render_fn("3dgs")(**scene)
+    required = int(meta_ok["max_isects_required"])
+    _, _, meta_small = _render_fn("3dgs", max_isects=required - 1)(**scene)
+    assert bool(meta_small["isect_overflow"])
+    assert int(meta_small["max_isects_required"]) == required
+    _, _, meta_fit = _render_fn("3dgs", max_isects=required)(**scene)
+    assert not bool(meta_fit["isect_overflow"])
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_lidar_arena_overflow_is_reported(monkeypatch, backend):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    n_rows, n_cols = 8, 16
+    lidar_params = RowOffsetStructuredSpinningLidarModelParameters(
+        row_elevations_rad=jnp.linspace(0.3, -0.3, n_rows, dtype=jnp.float32),
+        column_azimuths_rad=jnp.linspace(0.4, -0.4, n_cols, dtype=jnp.float32),
+        row_azimuth_offsets_rad=jnp.zeros((n_rows,), dtype=jnp.float32),
+        spinning_direction=SpinningDirection.CLOCKWISE,
+        spinning_frequency_hz=10.0,
+    )
+    lidar = RowOffsetStructuredSpinningLidarModelParametersExt(
+        params=lidar_params,
+        angles_to_columns_map=compute_lidar_angles_to_columns_map(lidar_params),
+        tiling=compute_lidar_tiling(lidar_params),
+    )
+    means = jnp.array(
+        [[5.0, 0.0, 0.0], [6.0, 0.5, 0.2], [4.5, -0.4, -0.1], [7.0, 0.1, 0.3]], dtype=jnp.float32
+    )
+
+    def render(max_isects=None):
+        return rasterization(
+            means=means,
+            quats=jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0, 0.0], dtype=jnp.float32), (4, 4)),
+            scales=jnp.full((4, 3), 0.35, dtype=jnp.float32),
+            opacities=jnp.full((4,), 0.8, dtype=jnp.float32),
+            colors=jnp.full((4, 3), 0.7, dtype=jnp.float32),
+            viewmats=jnp.eye(4, dtype=jnp.float32)[None],
+            Ks=jnp.eye(3, dtype=jnp.float32)[None],
+            width=n_cols,
+            height=n_rows,
+            packed=False,
+            with_ut=True,
+            with_eval3d=True,
+            camera_model="lidar",
+            lidar_coeffs=lidar,
+            render_mode="RGB-Ed",
+            max_isects=max_isects,
+        )[2]
+
+    meta_ok = render()
+    required = int(meta_ok["max_isects_required"])
+    assert required == int(jnp.sum(meta_ok["tiles_per_gauss"])) > 1
+    assert not bool(meta_ok["isect_overflow"])
+
+    meta_small = render(max_isects=required - 1)
+    assert bool(meta_small["isect_overflow"])
+    assert int(meta_small["max_isects_required"]) == required
+    assert not bool(render(max_isects=required)["isect_overflow"])
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+@pytest.mark.parametrize("mode", ["3dgs", "2dgs"])
+def test_packed_under_jit_raises_actionable_error(monkeypatch, backend, mode):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    scene = _scene(_THIN, n=8)
+    fn = rasterization if mode == "3dgs" else rasterization_2dgs
+
+    # Eager packed rendering keeps working ...
+    assert bool(jnp.all(jnp.isfinite(fn(**scene, width=W, height=H, packed=True)[0])))
+    # ... but its output length is data dependent, so tracing must fail with a clear message.
+    with pytest.raises(ValueError, match="packed=False"):
+        jax.jit(lambda **s: fn(**s, width=W, height=H, packed=True)[0])(**scene)
+
+
+def test_rasterization_default_packed_under_jit_raises_actionable_error(monkeypatch):
+    monkeypatch.setenv("SPLATAX_BACKEND", "jax")
+    scene = _scene(_THIN, n=8)
+    with pytest.raises(ValueError, match="packed=False"):
+        jax.jit(lambda **s: rasterization(**s, width=W, height=H)[0])(**scene)
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_viewer_grows_arena_instead_of_dropping_gaussians(monkeypatch, backend):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    scene = _scene(_HUGE)
+    n = int(scene["means"].shape[0])
+    _, alpha_ref, _ = _render_fn("3dgs")(**scene)
+    ref_u8 = np.clip(np.round(np.asarray(alpha_ref[0]) * 255.0), 0.0, 255.0)
+
+    opa = np.asarray(scene["opacities"])
+    renderer = SplatViewRenderer(
+        {
+            "means": scene["means"],
+            "quats": scene["quats"],
+            "scales": jnp.log(scene["scales"]),
+            "opacities": jnp.asarray(np.log(opa / (1.0 - opa))),
+            "sh0": jnp.zeros((n, 1, 3), dtype=jnp.float32),
+            "shN": jnp.zeros((n, 0, 3), dtype=jnp.float32),
+        }
+    )
+    camera = ColmapCamera(
+        world_to_camera=np.eye(4, dtype=np.float32),
+        fx=FOCAL,
+        fy=FOCAL,
+        cx=W / 2,
+        cy=H / 2,
+        width=W,
+        height=H,
+    )
+    img = renderer.render(camera, mode="Alpha")
+    assert img.shape == (H, W, 3) and img.dtype == np.uint8
+    np.testing.assert_allclose(img[..., :1].astype(np.float32), ref_u8, atol=1.0)
+
+
+def _huge_trainer(n: int, **cfg) -> Trainer:
+    scene = _scene(_HUGE, n=n)
+    splats = create_splats_from_points(scene["means"], scene["colors"], sh_degree=1)
+    splats.splats["scales"].set_value(jnp.log(scene["scales"]))
+    return Trainer(splats, TrainConfig(max_steps=4, sh_degree=1, **cfg), num_views=1)
+
+
+def _train_twice_expecting_one_overflow_warning(trainer: Trainer, **step_kwargs) -> None:
+    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
+    Ks = _scene(_HUGE, n=1)["Ks"]
+    target = jnp.full((1, H, W, 3), 0.5, dtype=jnp.float32)
+
+    # The first step runs on the default arena, overflows, and must say so ...
+    with pytest.warns(RuntimeWarning, match="max_isects"):
+        m0 = trainer.train_step(0, viewmats, Ks, target, **step_kwargs)
+    # ... after which the arena is large enough for the same view.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        m1 = trainer.train_step(1, viewmats, Ks, target, **step_kwargs)
+    assert np.isfinite(float(m0["loss"])) and np.isfinite(float(m1["loss"]))
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+@pytest.mark.parametrize("strategy", ["default", "mcmc"])
+def test_trainer_grows_arena_after_overflow(monkeypatch, backend, strategy):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    _train_twice_expecting_one_overflow_warning(_huge_trainer(40, strategy=strategy))
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_trainer_aux_path_grows_arena_after_overflow(monkeypatch, backend):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    _train_twice_expecting_one_overflow_warning(
+        _huge_trainer(40, pose_opt=True), image_ids=jnp.zeros((1,), dtype=jnp.int32)
+    )
+
+
+@pytest.mark.gpu
+def test_trainer_adaptive_arena_grows_past_static_default():
+    # cap > 8192 selects the adaptive arena, whose growth used to stop at the static default.
+    _train_twice_expecting_one_overflow_warning(_huge_trainer(9000))

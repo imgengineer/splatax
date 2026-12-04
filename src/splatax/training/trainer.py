@@ -383,6 +383,7 @@ class Trainer:
         self._hooked_param_ids: set[int] = set()
         self._lpips_fn: LPIPS | None = None
         self._max_isects_cap: int = 0
+        self._max_isects_demand: int = 0
         if self.cfg.use_bucketing:
             self._attach_bucket_hooks()
 
@@ -530,6 +531,36 @@ class Trainer:
         bit = 1 << (n - 1).bit_length()
         half = (bit >> 1) + (bit >> 2)
         return half if n <= half else bit
+
+    def _pair_arena_bounds(self, n_entries: int, width: int, height: int) -> tuple[int, int]:
+        """Static default and physical upper bound of the tile-Gaussian pair arena."""
+        tile_sz = int(self.cfg.tile_size)
+        bound = n_entries * math.ceil(width / tile_sz) * math.ceil(height / tile_sz)
+        default_per_g = 64 if tile_sz <= 8 else 32
+        return min(bound, max(n_entries * default_per_g, 8192)), bound
+
+    def _with_isect_demand(self, max_isects: int | None, static: int, bound: int) -> int | None:
+        """Lift ``max_isects`` to what an observed overflow required (never below ``static``)."""
+        if self._max_isects_demand <= 0:
+            return max_isects
+        return min(max(self._max_isects_demand, max_isects or static), bound)
+
+    def _note_isect_stat(self, isect_stat: Array, max_isects: int | None, bound: int) -> int:
+        """Record a pair-arena overflow reported by a jitted step; returns the pairs required."""
+        required, overflowed = (int(v) for v in np.asarray(isect_stat))
+        if overflowed:
+            self._max_isects_demand = max(
+                self._max_isects_demand, min(self._bucket_pair_cap(required * 2), bound)
+            )
+            arena = "the static default" if max_isects is None else f"max_isects={max_isects:,}"
+            warnings.warn(
+                f"Tile-Gaussian intersections overflowed {arena} ({required:,} required), so "
+                "recent training renders dropped Gaussians; growing max_isects to "
+                f"{self._max_isects_demand:,}.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        return required
 
     def _get_jit_step(
         self,
@@ -838,6 +869,7 @@ class Trainer:
         use_pose_opt: bool,
         post_mode: Literal["none", "bilateral_grid", "ppisp"],
         depth_m: int,
+        max_isects: int | None = None,
     ):
         key = (
             "aux",
@@ -857,6 +889,7 @@ class Trainer:
             float(self.cfg.normal_loss_weight),
             float(self.cfg.dist_loss_weight),
             float(self.cfg.depth_lambda) if depth_m > 0 else 0.0,
+            max_isects,
         )
         fn = self._jit_step_cache.get(key)
         if fn is not None:
@@ -908,6 +941,7 @@ class Trainer:
                     means2d_grad_carrier=cm,
                     gradient_2dgs_carrier=cg,
                     render_mode_override="RGB+ED" if depth_m > 0 else None,
+                    max_isects=max_isects,
                     camera_model=camera_model,
                     radial_coeffs=radial_coeffs if has_radial else None,
                     tangential_coeffs=tangential_coeffs if has_tangential else None,
@@ -943,7 +977,10 @@ class Trainer:
                     loss = loss + opacity_reg * opacity_reg_loss(p_d["opacities"])
                 if scale_reg > 0.0:
                     loss = loss + scale_reg * scale_reg_loss(p_d["scales"])
-                return loss, info["radii"]
+                isect_stat = jnp.stack(
+                    [info["max_isects_required"], info["isect_overflow"]]
+                ).astype(jnp.int32)
+                return loss, (info["radii"], isect_stat)
 
             return jax.value_and_grad(_loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True)(
                 p_dict, c_m2d, c_g2d, pose_embeds, post_params
@@ -1196,17 +1233,15 @@ class Trainer:
             )
 
             max_isects_for_step: int | None = None
-            max_isects_upper = 0
+            max_isects_upper, max_isects_bound = self._pair_arena_bounds(cap * C, width, height)
             if self.cfg.adaptive_max_isects and cap > 8192:
-                tile_sz = int(self.cfg.tile_size)
-                tw = math.ceil(width / tile_sz)
-                th = math.ceil(height / tile_sz)
-                default_per_g = 64 if tile_sz <= 8 else 32
-                max_isects_upper = min(cap * C * tw * th, max(cap * C * default_per_g, 8192))
                 init_per_g = 8 if self.cfg.mode == "2dgs" else 4
                 base_isects = max(cap * C * init_per_g, 1_048_576)
                 cand_isects = self._bucket_pair_cap(max(base_isects, self._max_isects_cap))
                 max_isects_for_step = min(cand_isects, max_isects_upper)
+            max_isects_for_step = self._with_isect_demand(
+                max_isects_for_step, max_isects_upper, max_isects_bound
+            )
 
             compiled_step = self._get_jit_step(
                 cap=cap,
@@ -1242,7 +1277,7 @@ class Trainer:
                     new_count,
                     new_radii_stat,
                     new_mcmc_rng,
-                    pair_count_out,
+                    isect_stat,
                 ) = compiled_step(
                     params_in,
                     m_in,
@@ -1267,7 +1302,7 @@ class Trainer:
                     new_grad2d,
                     new_count,
                     new_radii_stat,
-                    pair_count_out,
+                    isect_stat,
                 ) = compiled_step(
                     params_in,
                     m_in,
@@ -1282,27 +1317,30 @@ class Trainer:
                     n_arr,
                 )
 
-            if max_isects_for_step is not None and max_isects_for_step < max_isects_upper:
-                should_check_pc = (
-                    sync_loss
-                    or step < 20
-                    or (step < 500 and step % 50 == 0)
-                    or step % 500 == 0
-                    or should_refine_mcmc
-                    or (
-                        is_default
-                        and update_default_stats
-                        and step > self.strategy.refine_start_iter
-                        and step % self.strategy.refine_every == 0
-                    )
+            should_check_pc = (
+                sync_loss
+                or step < 20
+                or (step < 500 and step % 50 == 0)
+                or step % 500 == 0
+                or should_refine_mcmc
+                or (
+                    is_default
+                    and update_default_stats
+                    and step > self.strategy.refine_start_iter
+                    and step % self.strategy.refine_every == 0
                 )
-                if should_check_pc:
-                    pc_val = int(pair_count_out[0])
-                    if pc_val >= int(0.75 * max_isects_for_step):
-                        self._max_isects_cap = min(
-                            self._bucket_pair_cap(max(pc_val * 2, int(max_isects_for_step * 1.5))),
-                            max_isects_upper,
-                        )
+            )
+            if should_check_pc:
+                pc_val = self._note_isect_stat(isect_stat, max_isects_for_step, max_isects_bound)
+                if (
+                    max_isects_for_step is not None
+                    and max_isects_for_step < max_isects_upper
+                    and pc_val >= int(0.75 * max_isects_for_step)
+                ):
+                    self._max_isects_cap = min(
+                        self._bucket_pair_cap(max(pc_val * 2, int(max_isects_for_step * 1.5))),
+                        max_isects_upper,
+                    )
 
             if pad > 0:
                 should_refine_default = False
@@ -1867,6 +1905,8 @@ class Trainer:
         )
 
         if self.cfg.use_jit and not self.cfg.packed:
+            max_isects_static, max_isects_bound = self._pair_arena_bounds(n * C, width, height)
+            max_isects_aux = self._with_isect_demand(None, max_isects_static, max_isects_bound)
             aux_fn = self._get_aux_jit_fn(
                 n=n,
                 c=C,
@@ -1879,8 +1919,12 @@ class Trainer:
                 use_pose_opt=use_pose_opt,
                 post_mode=post_mode,
                 depth_m=depth_m,
+                max_isects=max_isects_aux,
             )
-            (loss, radii_out), (param_grads, m2d_grad, g2d_grad, pose_grad, post_grad) = aux_fn(
+            (
+                (loss, (radii_out, isect_stat)),
+                (param_grads, m2d_grad, g2d_grad, pose_grad, post_grad),
+            ) = aux_fn(
                 raw_params,
                 carrier,
                 grad2d_carrier,
@@ -1896,6 +1940,8 @@ class Trainer:
                 dp_arr,
                 dv_arr,
             )
+            if sync_loss or step < 20 or (step < 500 and step % 50 == 0) or step % 500 == 0:
+                self._note_isect_stat(isect_stat, max_isects_aux, max_isects_bound)
             info: dict[str, Any] = {
                 "radii": radii_out,
                 "width": width,

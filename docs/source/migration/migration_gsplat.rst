@@ -17,7 +17,8 @@ API Mapping at a Glance
      - Notes
    * - ``gsplat.rasterization(...)``
      - :func:`splatax.rasterization`
-     - Identical signature, works inside ``@jax.jit`` / ``jax.value_and_grad``
+     - Identical signature; pass ``packed=False`` inside ``@jax.jit`` /
+       ``jax.value_and_grad`` (see :ref:`jit-contract`)
    * - ``gsplat.rasterization_2dgs(...)``
      - :func:`splatax.rasterization_2dgs`
      - Full 2DGS surfels, normals, median depth, distortion loss

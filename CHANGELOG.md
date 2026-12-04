@@ -4,6 +4,17 @@ All notable changes to `splatax` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Silent truncation under `jax.jit`**: when a traced `rasterization` / `rasterization_2dgs` call needed more tile-Gaussian intersections than the static `max_isects` arena holds, the excess was dropped without any signal. `meta` now carries `isect_overflow` (bool) and `max_isects_required` (the `max_isects` that fits the input) on every backend, for dense and LiDAR tiling.
+- **`Trainer`**: arena growth is driven by the unclamped requirement, is no longer capped at the static default, also covers small scenes (`<= 8192` Gaussians), `adaptive_max_isects=False` and the pose / appearance / depth step, and emits a `RuntimeWarning` when an overflow is observed.
+- **`splatax-view`**: a view that overflows the arena is re-rendered with a larger one instead of dropping Gaussians.
+- **`packed=True` under tracing**: the pure-JAX and Pallas backends now raise the same actionable `ValueError` as CuTe (`pass packed=False inside @jax.jit`) instead of a `ConcretizationTypeError`.
+
+### Documentation
+- Documented the `jax.jit` contract of the functional API (`packed=False`, static `max_isects`, overflow reporting) and corrected the migration guide, which claimed the default call works inside `@jax.jit`.
+
 ## [0.1.0] - 2026-12-02
 
 Initial public release of `splatax` with drop-in [`gsplat 1.6.0`](https://github.com/nerfstudio-project/gsplat) API parity engineered for JAX, Flax NNX, NVIDIA CUTLASS CuTe DSL (CUDA 13), and Pallas Mosaic GPU.

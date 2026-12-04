@@ -999,6 +999,7 @@ def isect_tiles_cute(
     max_isects: int | None = None,
     skip_tail: bool = False,
     return_pair_count: bool = False,
+    return_required: bool = False,
     coalesced_emit: bool | None = None,
 ):
     """CuTe GPU tile intersection with depth-first O(N) CuTe radix sort."""
@@ -1012,6 +1013,8 @@ def isect_tiles_cute(
             jnp.zeros((0,), dtype=key_dtype),
             jnp.zeros((0,), dtype=jnp.int32),
         )
+        if return_required:
+            return (*res_empty, jnp.zeros((1,), dtype=jnp.int32), jnp.zeros((1,), dtype=jnp.int32))
         if return_pair_count:
             return (*res_empty, jnp.zeros((1,), dtype=jnp.int32))
         return res_empty
@@ -1075,6 +1078,12 @@ def isect_tiles_cute(
                     jnp.zeros((0,), dtype=key_dtype),
                     jnp.zeros((0,), dtype=jnp.int32),
                 )
+                if return_required:
+                    return (
+                        *res_zero,
+                        jnp.zeros((1,), dtype=jnp.int32),
+                        jnp.zeros((1,), dtype=jnp.int32),
+                    )
                 if return_pair_count:
                     return (*res_zero, jnp.zeros((1,), dtype=jnp.int32))
                 return res_zero
@@ -1091,6 +1100,8 @@ def isect_tiles_cute(
                 jnp.zeros((0,), dtype=key_dtype),
                 jnp.zeros((0,), dtype=jnp.int32),
             )
+            if return_required:
+                return (*res_empty, jnp.zeros((1,), dtype=jnp.int32), pair_count.reshape(1))
             if return_pair_count:
                 return (*res_empty, jnp.zeros((1,), dtype=jnp.int32))
             return res_empty
@@ -1161,6 +1172,15 @@ def isect_tiles_cute(
         isect_ids = (tile_keys.astype(jnp.int64) << jnp.int64(32)) | depth_keys.astype(jnp.int64)
     else:
         isect_ids = tile_keys
+    if return_required:
+        # Unclamped pair count == the ``max_isects`` this input needs to avoid truncation.
+        return (
+            counts.reshape(orig_shape),
+            isect_ids,
+            flatten_ids,
+            clamped_pair_count.reshape(1),
+            pair_count.reshape(1),
+        )
     if return_pair_count:
         return counts.reshape(orig_shape), isect_ids, flatten_ids, clamped_pair_count.reshape(1)
     return counts.reshape(orig_shape), isect_ids, flatten_ids

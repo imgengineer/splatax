@@ -703,15 +703,19 @@ def isect_tiles(
     max_isects: int | None = None,
     _skip_tail: bool = False,
     _return_pair_count: bool = False,
+    _return_overflow: bool = False,
     _coalesced_emit: bool | None = None,
 ):
+    # ``_return_overflow=True`` returns ``(tiles_per_gauss, isect_ids, flatten_ids, pair_count,
+    # required, overflow)``: ``required`` is the ``max_isects`` that holds every intersection of
+    # this input on the active backend, ``overflow`` whether the arena in use was smaller.
     means2d = jnp.asarray(means2d)
     radii = jnp.asarray(radii)
     depths = jnp.asarray(depths)
     if _use_cute(depths.dtype):
         from .kernels.isect import isect_tiles_cute
 
-        return isect_tiles_cute(
+        res = isect_tiles_cute(
             means2d,
             radii,
             depths,
@@ -727,12 +731,14 @@ def isect_tiles(
             max_isects=max_isects,
             skip_tail=_skip_tail,
             return_pair_count=_return_pair_count,
+            return_required=_return_overflow,
             coalesced_emit=_coalesced_emit,
         )
+        return (*res, res[4] > res[3]) if _return_overflow else res
     if _use_pallas(depths.dtype):
         from .pallas.isect import isect_tiles_pallas
 
-        return isect_tiles_pallas(
+        res = isect_tiles_pallas(
             means2d,
             radii,
             depths,
@@ -748,7 +754,9 @@ def isect_tiles(
             max_isects=max_isects,
             skip_tail=_skip_tail,
             return_pair_count=_return_pair_count,
+            return_required=_return_overflow,
         )
+        return (*res, res[4] > res[3]) if _return_overflow else res
     res = _isect_tiles(
         means2d,
         radii,
@@ -765,7 +773,11 @@ def isect_tiles(
         conics=conics,
         opacities=opacities,
         max_isects=max_isects,
+        return_required=_return_overflow,
     )
+    if _return_overflow:
+        pair_count = jnp.sum(res[2] >= 0, dtype=jnp.int32).reshape(1)
+        return (*res[:3], pair_count, res[3].reshape(1), res[4].reshape(1))
     if _return_pair_count:
         pair_count = jnp.sum(res[2] >= 0, dtype=jnp.int32).reshape(1)
         return (*res, pair_count)
@@ -787,12 +799,13 @@ def isect_tiles_lidar(
     max_isects: int | None = None,
     _skip_tail: bool = False,
     _return_pair_count: bool = False,
+    _return_overflow: bool = False,
 ):
     depths = jnp.asarray(depths)
     if _use_cute(depths.dtype):
         from .kernels.lidar import isect_tiles_lidar_cute
 
-        return isect_tiles_lidar_cute(
+        res = isect_tiles_lidar_cute(
             lidar,
             means2d,
             radii,
@@ -804,7 +817,9 @@ def isect_tiles_lidar(
             max_isects=max_isects,
             skip_tail=_skip_tail,
             return_pair_count=_return_pair_count,
+            return_required=_return_overflow,
         )
+        return (*res, res[4] > res[3]) if _return_overflow else res
     res = _isect_tiles_lidar(
         lidar,
         means2d,
@@ -818,6 +833,11 @@ def isect_tiles_lidar(
         gaussian_ids=gaussian_ids,
         max_isects=max_isects,
     )
+    if _return_overflow:
+        pair_count = jnp.sum(res[2] >= 0, dtype=jnp.int32).reshape(1)
+        # tiles_per_gauss is exact (never truncated) here, so its sum is the required arena.
+        required = jnp.sum(res[0], dtype=jnp.int32).reshape(1)
+        return (*res, pair_count, required, required > pair_count)
     if _return_pair_count:
         pair_count = jnp.sum(res[2] >= 0, dtype=jnp.int32).reshape(1)
         return (*res, pair_count)

@@ -39,6 +39,54 @@ the camera focal lengths.
 
 .. autofunction:: rasterization
 
+.. _jit-contract:
+
+Tracing with ``jax.jit``
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+:func:`rasterization` and :func:`rasterization_2dgs` can be traced by ``jax.jit``, alone or
+around ``jax.value_and_grad``, with two rules that follow from JAX requiring static shapes.
+
+**Pass** ``packed=False``. ``packed=True`` (the default of :func:`rasterization`, kept for
+``gsplat`` parity) returns only the visible Gaussians, so its output length depends on the
+data. It works eagerly; under tracing it raises a ``ValueError`` asking for ``packed=False``.
+
+**The tile-Gaussian intersection buffer has a static capacity.** Called eagerly with
+``max_isects=None``, the buffer is sized exactly. Under tracing its capacity is
+``max_isects``; left as ``None``, a backend heuristic allots 32 to 64 intersections per
+projected Gaussian (``min(M * tiles, max(32 * M, 8192))`` on the GPU kernels at
+``tile_size=16``, where ``M`` counts camera-Gaussian pairs). A view that needs more than
+the capacity cannot be rendered completely: the intersections that do not fit are dropped.
+The returned ``meta`` reports it:
+
+- ``meta["isect_overflow"]``: boolean scalar, ``True`` when intersections were dropped.
+- ``meta["max_isects_required"]``: integer scalar, the ``max_isects`` that holds every
+  intersection of this input on the active backend.
+- ``meta["pair_count"]``: the number of intersections actually rasterized.
+
+``max_isects`` is a static argument, so recovering means tracing again with a larger value:
+
+.. code-block:: python
+
+   def make_render(max_isects=None):
+       @jax.jit
+       def render(means, quats, scales, opacities, colors, viewmats, Ks):
+           return rasterization(
+               means, quats, scales, opacities, colors, viewmats, Ks, width, height,
+               packed=False, max_isects=max_isects,
+           )
+       return render
+
+   args = (means, quats, scales, opacities, colors, viewmats, Ks)
+   renders, alphas, meta = make_render()(*args)
+   if bool(meta["isect_overflow"]):
+       renders, alphas, meta = make_render(int(meta["max_isects_required"]))(*args)
+
+Reading the flag synchronizes with the device, so check it as often as your application can
+afford. :class:`splatax.training.Trainer` and the ``splatax-view`` viewer do this for you:
+both grow the buffer when a view overflows it, and the trainer emits a ``RuntimeWarning``
+because the steps since its previous check may have rendered without the dropped Gaussians.
+
 .. autoclass:: RendererConfig
 
 .. autoclass:: RendererConfig_MixedBatch

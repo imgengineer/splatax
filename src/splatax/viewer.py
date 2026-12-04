@@ -89,6 +89,7 @@ class SplatViewRenderer:
         self.sh_degree = int(math.isqrt(int(self.colors.shape[1]))) - 1
         self.num_gaussians = int(self.means.shape[0])
         self._jit_cache: dict[tuple[int, int, str], object] = {}
+        self._max_isects: int | None = None
 
     def _get_render_fn(self, width: int, height: int, mode: str):
         key = (width, height, mode)
@@ -96,10 +97,11 @@ class SplatViewRenderer:
         if fn is None:
             render_mode = "RGB+ED" if mode == "Expected Depth" else "RGB"
             sh_degree = self.sh_degree
+            max_isects = self._max_isects
 
             @jax.jit
             def _render_impl(means, quats, scales, opacities, colors, viewmats, Ks):
-                renders, alphas, _ = rasterization(
+                renders, alphas, meta = rasterization(
                     means=means,
                     quats=quats,
                     scales=scales,
@@ -112,6 +114,7 @@ class SplatViewRenderer:
                     sh_degree=sh_degree,
                     packed=False,
                     render_mode=render_mode,
+                    max_isects=max_isects,
                 )
                 if mode == "Alpha":
                     img = jnp.repeat(alphas[0], 3, axis=-1)
@@ -121,15 +124,16 @@ class SplatViewRenderer:
                     img = jnp.repeat(depth / d_max, 3, axis=-1)
                 else:
                     img = renders[0, :, :, :3]
-                return jnp.clip(jnp.round(img * 255.0), 0.0, 255.0).astype(jnp.uint8)
+                img_u8 = jnp.clip(jnp.round(img * 255.0), 0.0, 255.0).astype(jnp.uint8)
+                return img_u8, meta["max_isects_required"], meta["isect_overflow"]
 
             fn = _render_impl
             self._jit_cache[key] = fn
         return fn
 
     def render(self, camera: ColmapCamera, mode: str = "RGB") -> np.ndarray:
-        fn = self._get_render_fn(int(camera.width), int(camera.height), mode)
-        img_u8 = fn(
+        width, height = int(camera.width), int(camera.height)
+        args = (
             self.means,
             self.quats,
             self.scales,
@@ -138,6 +142,13 @@ class SplatViewRenderer:
             jnp.asarray(camera.viewmat[None], dtype=jnp.float32),
             jnp.asarray(camera.K[None], dtype=jnp.float32),
         )
+        img_u8, required, overflow = self._get_render_fn(width, height, mode)(*args)
+        if bool(overflow):
+            # This view needs more tile-Gaussian pairs than the static arena holds: grow it
+            # (power of two, to bound recompiles) and render again instead of dropping splats.
+            self._max_isects = 1 << (int(required) - 1).bit_length()
+            self._jit_cache.clear()
+            img_u8, _, _ = self._get_render_fn(width, height, mode)(*args)
         return np.asarray(jax.device_get(img_u8))
 
 
