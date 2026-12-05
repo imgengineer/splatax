@@ -33,9 +33,9 @@ end-to-end for XLA / JAX and CUDA 13:
   and ``float64`` reference). Control at runtime with ``SPLATAX_BACKEND=auto|cute|pallas|jax``.
 
 * **Memory & Training Efficiency**: On Mip-NeRF 360 (7 scenes, 30k steps), ``splatax``
-  reaches upstream 3DGS quality to within 0.13 dB PSNR (**28.82 dB PSNR / 0.869 SSIM**
-  vs 28.95 dB / 0.870 for ``gsplat``) while using **44% less peak GPU memory** than
-  ``gsplat`` (**3.11 GB** vs 5.58 GB) and **65% less** than Inria 3DGS, with zero-copy
+  matches or exceeds upstream 3DGS quality (**28.96 dB PSNR / 0.871 SSIM** vs 28.95 dB /
+  0.870 for ``gsplat``) while using **45% less peak GPU memory** than ``gsplat``
+  (**3.09 GB** vs 5.58 GB) and **65% less** than Inria 3DGS, with zero-copy
   ``donate_argnums`` steps, quarter-octave capacity bucketing, and 4-worker
   ``grain.DataLoader`` streaming. See :doc:`tests/eval` for the complete 70-run
   benchmark tables.
