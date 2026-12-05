@@ -1,23 +1,18 @@
-Fit a COLMAP Capture
-====================
+拟合 COLMAP 场景
+================
 
 .. currentmodule:: splatax
 
-``splatax`` provides both an easy-to-hack standalone training script
-(``examples/simple_trainer.py``) and the fused zero-copy CLI trainer
-(``splatax-train``) for reconstructing 3DGS, 2DGS, and 3DGUT scenes from COLMAP
-captures.
+``splatax`` 同时提供便于魔改的独立训练脚本（``examples/simple_trainer.py``）与融合零拷贝 CLI 训练器（``splatax-train``），用于从 COLMAP 数据集重建 3DGS、2DGS 与 3DGUT 场景。
 
-Quick Training with ``splatax-train``
--------------------------------------
+使用 ``splatax-train`` 快速训练
+-------------------------------
 
-``splatax-train`` runs the full compiled :class:`splatax.training.Trainer` with
-quarter-octave capacity bucketing, fused 6-tensor :class:`SelectiveAdam`, exponential
-``means_lr`` decay, optional Orbax checkpoints, and 4-worker Grain streaming:
+``splatax-train`` 运行完整的编译版 :class:`splatax.training.Trainer`，内置四分之一倍频容量分桶、融合 6 张量 :class:`SelectiveAdam`、``means_lr`` 指数衰减、可选 Orbax 检查点以及 4 进程 Grain 数据流：
 
 .. code-block:: bash
 
-   # 3DGS Default on a Mip-NeRF 360 scene (e.g., garden at 4x downscale)
+   # 在 Mip-NeRF 360 场景（如 garden 4x 下采样）上运行 3DGS Default
    uv run splatax-train /path/to/360_v2/garden \
        --factor 4 --normalize --test-every 8 \
        --mode 3dgs --strategy default \
@@ -26,70 +21,63 @@ quarter-octave capacity bucketing, fused 6-tensor :class:`SelectiveAdam`, expone
        --checkpoint-dir results/garden/ckpts \
        --output results/garden/splats.ply
 
-   # 3DGS-MCMC with appearance compensation (Bilateral Grid or PPISP) and pose opt
+   # 3DGS-MCMC + 外观补偿（Bilateral Grid 或 PPISP）+ 相机位姿优化
    uv run splatax-train /path/to/360_v2/garden \
        --factor 4 --normalize --test-every 8 \
        --strategy mcmc --post-processing bilateral_grid --pose-opt \
        --steps 30000 --output results/garden_mcmc.ply
 
-   # 2DGS surfel reconstruction
+   # 2DGS 面元重建
    uv run splatax-train /path/to/360_v2/garden \
        --factor 4 --normalize --test-every 8 \
        --mode 2dgs --steps 30000 --output results/garden_2dgs.ply
 
-Standalone ``examples/simple_trainer.py``
------------------------------------------
+独立研究脚本 ``examples/simple_trainer.py``
+-------------------------------------------
 
-For research prototyping (mirroring upstream ``gsplat/examples/simple_trainer.py``), run
-``examples/simple_trainer.py`` directly. Omitting ``--data_dir`` runs a self-contained
-synthetic multi-view scene:
+面向研究原型验证，可直接运行 ``examples/simple_trainer.py``；省略 ``--data_dir`` 时将自动运行内置合成多视角场景：
 
 .. code-block:: bash
 
-   # COLMAP scene with DefaultStrategy and Bilateral Grid
+   # COLMAP 场景 + DefaultStrategy + Bilateral Grid
    uv run python examples/simple_trainer.py \
        --data_dir /path/to/360_v2/garden --resolution 4 \
        --normalize --test_every 8 --max_steps 30000 \
        --means_lr_final 1.6e-6 --use_bilateral_grid \
        --result_dir results/garden --save_ply
 
-   # 3DGS-MCMC + PNG compression export + Orbax checkpoint save/resume
+   # 3DGS-MCMC + PNG 码本压缩导出 + Orbax 检查点保存
    uv run python examples/simple_trainer.py \
        --data_dir /path/to/360_v2/garden --resolution 4 \
        --strategy mcmc --normalize --test_every 8 --max_steps 30000 \
        --checkpoint_dir results/garden/ckpts --compress_png
 
-   # Resume from an Orbax checkpoint
+   # 从 Orbax 检查点断点续训
    uv run python examples/simple_trainer.py \
        --data_dir /path/to/360_v2/garden --resolution 4 \
        --resume_from results/garden/ckpts/step_007000 --max_steps 30000
 
-   # 2DGS standalone script (normal consistency + distortion regularization)
+   # 2DGS 独立训练脚本（含法线一致性与畸变正则）
    uv run python examples/simple_trainer_2dgs.py --max_steps 500
 
-Data Loading Options (Grain 4-Worker Streaming vs. Host Cache)
---------------------------------------------------------------
+数据加载模式（Grain 4 进程流式 vs 主机缓存）
+--------------------------------------------
 
-All COLMAP trainers use ``grain.samplers.IndexSampler`` + ``grain.DataLoader`` and
-default to **4 multiprocessing workers** with **zero image caching** in Host RAM or GPU
-VRAM:
+所有 COLMAP 训练器均基于 ``grain.samplers.IndexSampler`` + ``grain.DataLoader``，默认以 **4 个独立工作进程** 流式解码，**零 Host RAM 图像缓存、零 GPU VRAM 图像占用**：
 
-* ``--num-workers 4`` / ``--num_workers 4`` *(default)*: Streams and decodes images from
-  disk across 4 worker processes in parallel with GPU training.
-* ``--cache-images true`` / ``--cache_images true``: Pre-decodes compact ``uint8`` RGB
-  images into CUDA ``pinned_host`` memory (zero GPU VRAM) for repeated multi-epoch runs.
-* ``--cache-images auto``: Automatically caches in ``pinned_host`` when estimated decoded
-  size fits under ``DEFAULT_AUTO_CACHE_MAX_BYTES`` (4 GiB), otherwise streams from disk.
+* ``--num-workers 4`` / ``--num_workers 4`` *（默认）*：通过 4 个多进程 worker 与 GPU 训练并行地从磁盘流式解码图像。
+* ``--cache-images true`` / ``--cache_images true``：将紧凑 ``uint8`` RGB 图像预解码至 CUDA ``pinned_host`` 内存（零 GPU 显存），适合多轮重复读取。
+* ``--cache-images auto``：当预估解码大小不超过 ``DEFAULT_AUTO_CACHE_MAX_BYTES``\ （4 GiB）时自动缓存至 ``pinned_host``，否则回退为磁盘流式读取。
 
-Interactive Viewer
-------------------
+交互式实时预览
+--------------
 
-Inspect any exported ``.ply`` file in your browser with Viser:
+使用内置 Viser 查看器在浏览器中实时检查导出的 ``.ply`` 场景：
 
 .. code-block:: bash
 
    uv run splatax-view results/garden/splats.ply --scene /path/to/360_v2/garden
-   # Or via the standalone viewer script
+   # 或使用独立预览脚本
    uv run python examples/simple_viewer.py --ply results/garden/splats.ply --mode 3dgs
 
-See :doc:`../tests/eval` for full Mip-NeRF 360 7-scene accuracy, memory, and timing tables.
+完整 Mip-NeRF 360 七场景精度、显存与训练耗时表见 :doc:`../tests/eval`。

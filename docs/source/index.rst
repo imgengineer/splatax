@@ -13,89 +13,58 @@ splatax
    :align: center
    :alt: splatax
 
-Overview
---------
+概述
+----
 
-*splatax* is an open-source **JAX**, **Flax NNX**, **NVIDIA CUTLASS CuTe DSL**, and
-**Pallas Mosaic GPU** library for accelerated differentiable rasterization of Gaussians,
-providing drop-in `gsplat <https://github.com/nerfstudio-project/gsplat>`_ (v1.6.0)
-:cite:p:`ye2025gsplat` API parity across **2DGS**, **3DGS**, **3DGUT / Eval3D**,
-**dynamic 4DGS**, and **spinning LiDAR**.
+*splatax* 是一个基于 **JAX**、**Flax NNX**、**Pallas Mosaic GPU** 与 **NVIDIA CUTLASS CuTe DSL** 构建的开源可微高斯光栅化库，原生支持 **3DGS**、**2DGS**、**3DGUT / Eval3D**、**动态 4DGS** 与 **旋转激光雷达（Spinning LiDAR）**。
 
-Inspired by the SIGGRAPH paper *3D Gaussian Splatting for Real-Time Radiance Field
-Rendering* :cite:p:`kerbl3Dgaussians` and upstream *gsplat*, *splatax* is engineered
-end-to-end for XLA / JAX and CUDA 13:
+受 *3D Gaussian Splatting for Real-Time Radiance Field Rendering* :cite:p:`kerbl3Dgaussians` 与 *gsplat* :cite:p:`ye2025gsplat` 启发，*splatax* 面向 XLA / JAX 与 CUDA 13 进行了端到端重构与性能优化：
 
-* **Three-Tier Standalone Backend Dispatch under ``@jax.jit``**: Automatically selects
-  one complete backend by device architecture without cross-GPU per-op fallback:
-  **Pallas Mosaic GPU** (``splatax.pallas``, complete operator suite on Hopper/Blackwell
-  ``sm_90+``) → **CuTe DSL** (``splatax.kernels``, complete operator suite on pre-Hopper
-  NVIDIA GPUs) → **Pure JAX** (``splatax._impl``, CPU and ``float64`` reference). Control
-  at runtime with ``SPLATAX_BACKEND=auto|pallas|cute|jax``.
+* **三层独立后端调度**\ （``@jax.jit``）：按 GPU 架构自动选择单一完整后端，不做跨 GPU 后端的逐算子回退——**Pallas Mosaic GPU**\ （``splatax.pallas``，Hopper / Blackwell ``sm_90+`` 完整算子集）→ **CuTe DSL**\ （``splatax.kernels``，Hopper 之前 NVIDIA GPU 完整算子集）→ **纯 JAX**\ （``splatax._impl``，CPU 与 ``float64`` 参考实现）。运行时可通过环境变量 ``SPLATAX_BACKEND=auto|pallas|cute|jax`` 显式指定。
 
-* **Memory & Training Efficiency**: On Mip-NeRF 360 (7 scenes, 30k steps), ``splatax``
-  reproduces upstream 3DGS quality (**28.96 dB PSNR / 0.870 SSIM** vs 28.95 dB /
-  0.870 for ``gsplat``) while using **44% less peak GPU memory** than ``gsplat``
-  (**3.15 GB** vs 5.58 GB) and **65% less** than Inria 3DGS, finishing 30k steps in
-  **2m21s** (7k in **30.9 s**) with zero-copy ``donate_argnums`` steps, quarter-octave
-  capacity bucketing, on-device GPU densification, and 4-worker ``grain.DataLoader``
-  streaming. See :doc:`tests/eval` for the complete 70-run benchmark tables.
+* **显存与训练效率**：在 Mip-NeRF 360（7 场景、30k 步）上，``splatax`` 达到 **28.96 dB PSNR / 0.870 SSIM**，峰值显存仅 **3.15 GB**\ （相比 ``gsplat`` 的 5.58 GB 降低 **44%**，相比 Inria 3DGS 的 8.95 GB 降低 **65%**）。借助零拷贝 ``donate_argnums`` 训练步、四分之一倍频容量分桶、片上 GPU 致密化以及 4 进程 ``grain.DataLoader`` 流式加载，30k 步平均耗时 **2m21s**\ （7k 步仅 **30.9 s**）。完整 70 组评测数据见 :doc:`tests/eval`。
 
-* **Zero-Unpack Compressed Inference (1,200+ FPS)**: ``GaussianInferenceScene`` and
-  ``GaussianInferenceRenderer`` decode FP16 / ``32b`` / ``16b`` YCoCg SH3 bitstreams
-  directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL, reaching
-  **1,225–1,690 FPS** at 1M Gaussians @ 720p. See :doc:`examples/large_scale` and
-  :doc:`tests/profile`.
+* **零解包压缩推理（1,200+ FPS）**：``GaussianInferenceScene`` 与 ``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 与 CuTe DSL 上均可直接在 GPU 寄存器内解码 FP16 / ``32b`` / ``16b`` YCoCg SH3 比特流，在 100 万高斯 @ 720p 下达到 **1,225–1,690 FPS**。详见 :doc:`examples/large_scale` 与 :doc:`tests/profile`。
 
-* **Full Sensor & Modality Coverage**: Supports **3DGS** (:cite:p:`kerbl3Dgaussians`),
-  **2DGS** surfels (:cite:p:`huang20242dgs`), **AbsGS** (:cite:p:`ye2024absgs`),
-  **Mip-Splatting** anti-aliasing (:cite:p:`yu2024mipsplatting`), **3DGS-MCMC**
-  (:cite:p:`kheradmand2024mcmc`), **3DGUT / Eval3D** distorted & rolling-shutter cameras
-  (:cite:p:`wu20253dgut`), **spinning LiDAR**, **dynamic 4DGS**, and multi-GPU
-  ``distributed=True`` rasterization.
+* **全模态与传感器覆盖**：支持 **3DGS** :cite:p:`kerbl3Dgaussians`、**2DGS** 面元 :cite:p:`huang20242dgs`、**AbsGS** :cite:p:`ye2024absgs`、**Mip-Splatting** 抗锯齿 :cite:p:`yu2024mipsplatting`、**3DGS-MCMC** :cite:p:`kheradmand2024mcmc`、**3DGUT / Eval3D** 畸变与卷帘快门相机 :cite:p:`wu20253dgut`、**旋转激光雷达**、**动态 4DGS** 以及多卡 ``distributed=True`` 分布式渲染。
 
-Installation
-------------
+安装
+----
 
-*splatax* requires **Python >= 3.12**. On Linux with CUDA 13, installing with
-`uv <https://docs.astral.sh/uv/>`_ pulls ``jax[cuda13]>=0.12.1``,
-``nvidia-cutlass-dsl[cu13]>=4.9.0``, ``flax>=0.12.12``, ``grain>=0.2.19``, and
-``orbax-checkpoint>=0.12.12`` automatically:
+*splatax* 需要 **Python >= 3.12**。在配置 CUDA 13 的 Linux 环境中，使用 `uv <https://docs.astral.sh/uv/>`_ 会自动安装 ``jax[cuda13]>=0.12.1``、``nvidia-cutlass-dsl[cu13]>=4.9.0``、``flax>=0.12.12``、``grain>=0.2.19`` 与 ``orbax-checkpoint>=0.12.12``：
 
 .. code-block:: bash
 
    git clone https://github.com/imgengineer/splatax.git
    cd splatax
 
-   # Default install (CUDA 13 + CuTe DSL + Pallas Mosaic GPU)
+   # 默认安装（CUDA 13 + Pallas Mosaic GPU + CuTe DSL）
    uv sync
 
-   # Optional: include NVIDIA NCore v4 dataset support and dev tools
+   # 可选：安装 NVIDIA NCore v4 数据集支持与开发工具
    uv sync --extra ncore --group dev
 
-Alternatively, install in editable mode with ``pip``:
+也可使用 ``pip`` 以可编辑模式安装：
 
 .. code-block:: bash
 
-   pip install -e .           # Default install (CUDA 13 + CuTe DSL)
-   pip install -e ".[ncore]"  # With NVIDIA NCore v4 support
+   pip install -e .           # 默认安装（CUDA 13 + CuTe DSL）
+   pip install -e ".[ncore]"  # 包含 NVIDIA NCore v4 支持
 
 .. note::
 
-   **CPU-only Linux**: macOS resolves CPU ``jax`` automatically. On CPU-only Linux machines
-   without an NVIDIA GPU, install without CUDA wheels or force CPU at runtime via
-   ``JAX_PLATFORMS=cpu``:
+   **无 GPU 的 Linux 环境**：macOS 会自动解析 CPU 版 ``jax``；无 NVIDIA GPU 的 Linux 机器可跳过 CUDA 依赖，并在运行时通过 ``JAX_PLATFORMS=cpu`` 强制使用 CPU：
 
    .. code-block:: bash
 
       pip install chex flax grain jax optax orbax-checkpoint pillow plyfile scipy viser
       pip install --no-deps -e .
 
-Quickstart
-----------
+快速上手
+--------
 
-Differentiable Rasterization under ``@jax.jit``
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+在 ``@jax.jit`` 中调用可微光栅化
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. code-block:: python
 
@@ -109,7 +78,7 @@ Differentiable Rasterization under ``@jax.jit``
            quats=quats,          # [N, 4] wxyz
            scales=scales,        # [N, 3]
            opacities=opacities,  # [N]
-           colors=colors,        # [N, 3], [N, K, 3], or (sh0, shN)
+           colors=colors,        # [N, 3]、[N, K, 3] 或 (sh0, shN)
            viewmats=viewmats,    # [C, 4, 4] world-to-camera
            Ks=Ks,                # [C, 3, 3]
            width=1280,
@@ -119,11 +88,11 @@ Differentiable Rasterization under ``@jax.jit``
            render_mode="RGB+ED",
        )
 
-   # For 2DGS surfels call `rasterization_2dgs(...)`;
-   # for 3DGUT distorted / rolling-shutter cameras pass `with_ut=True, with_eval3d=True`.
+   # 2DGS 面元渲染可调用 `rasterization_2dgs(...)`；
+   # 3DGUT 畸变 / 卷帘快门相机可传入 `with_ut=True, with_eval3d=True`。
 
-Zero-Copy End-to-End Training with ``Trainer``
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+使用 ``Trainer`` 进行零拷贝端到端训练
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. code-block:: python
 
@@ -136,29 +105,27 @@ Zero-Copy End-to-End Training with ``Trainer``
        sh_degree=3,
        max_steps=30_000,
        use_bucketing=True,
-       cache_images=False,  # 4-worker Grain DataLoader streaming by default
+       cache_images=False,  # 默认使用 4 进程 Grain DataLoader 流式加载
        num_workers=4,
    )
    trainer = Trainer(scene, config=config)
    metrics = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_rgb)
 
-CLI Entrypoints
-^^^^^^^^^^^^^^^
+命令行入口
+^^^^^^^^^^
 
-Installing ``splatax`` provides three CLI commands out of the box:
+安装 ``splatax`` 后即提供三个内置 CLI 命令：
 
-* ``splatax-train`` — End-to-end COLMAP trainer (3DGS / 2DGS / 3DGUT, Default / MCMC,
-  Orbax checkpoints, PLY export, Grain 4-worker DataLoader).
-* ``splatax-view`` — Interactive real-time Viser viewer (``3dgs``, ``2dgs``, ``3dgut``,
-  and compressed ``inference`` modes).
-* ``splatax-profile`` — Kernel and end-to-end training profiler.
+* ``splatax-train`` —— 端到端 COLMAP 训练器（支持 3DGS / 2DGS / 3DGUT、Default / MCMC、Orbax 检查点、PLY 导出、Grain 4 进程数据流）。
+* ``splatax-view`` —— 交互式实时 Viser 浏览器可视化工具（支持 ``3dgs``、``2dgs``、``3dgut`` 及压缩 ``inference`` 模式）。
+* ``splatax-profile`` —— 算子与端到端训练性能分析工具。
 
-Contents
---------
+目录
+----
 
 .. toctree::
    :maxdepth: 1
-   :caption: Examples
+   :caption: 使用示例
 
    examples/colmap
    examples/image
@@ -168,13 +135,13 @@ Contents
 
 .. toctree::
    :maxdepth: 1
-   :caption: Conventions
+   :caption: 数据与架构约定
 
    conventions/data_conventions
 
 .. toctree::
    :maxdepth: 1
-   :caption: Python API
+   :caption: Python API 参考
 
    apis/rasterization
    apis/strategy
@@ -185,7 +152,7 @@ Contents
 
 .. toctree::
    :maxdepth: 1
-   :caption: Tests & Benchmarks
+   :caption: 评测与基准测试
 
    tests/eval
    tests/profile
@@ -193,13 +160,13 @@ Contents
 
 .. toctree::
    :maxdepth: 1
-   :caption: Migration
+   :caption: 迁移指南
 
    migration/migration_gsplat
    migration/migration_inria
 
-Citations
----------
+参考文献
+--------
 
 .. bibliography::
    :style: unsrt

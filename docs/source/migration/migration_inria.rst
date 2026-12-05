@@ -1,33 +1,19 @@
-Migrate from ``diff-gaussian-rasterization``
-============================================
+从 ``diff-gaussian-rasterization`` 迁移
+========================================
 
 .. currentmodule:: splatax
 
-``splatax`` provides compatibility wrappers matching the conventions of the original
-Inria `diff-gaussian-rasterization <https://github.com/graphdeco-inria/diff-gaussian-rasterization>`_
-backend, allowing existing research codebases to switch to JAX / CuTe DSL with minimal
-changes.
+``splatax`` 提供与原版 Inria `diff-gaussian-rasterization <https://github.com/graphdeco-inria/diff-gaussian-rasterization>`_ 约定兼容的封装接口，便于既有研究代码库以极低改动成本迁移至 JAX、Pallas Mosaic GPU 与 CuTe DSL。
 
-Inria Compatibility Wrappers
-----------------------------
+Inria 兼容封装函数
+------------------
 
-* :func:`rasterization_inria_wrapper` — Accepts standard 3DGS inputs and aligns with the
-  ``diff-gaussian-rasterization`` projection and shading conventions while dispatching to
-  ``splatax``'s accelerated backend.
-* :func:`rasterization_2dgs_inria_wrapper` — Matching wrapper for 2D Gaussian Splatting
-  :cite:p:`huang20242dgs`.
+* :func:`rasterization_inria_wrapper` —— 接收标准 3DGS 输入参数，遵循 ``diff-gaussian-rasterization`` 的投影与着色约定，底层调度至 ``splatax`` 加速后端。
+* :func:`rasterization_2dgs_inria_wrapper` —— 面向 2D Gaussian Splatting :cite:p:`huang20242dgs` 的对应封装接口。
 
-Benefits of Migrating to ``splatax``
-------------------------------------
+迁移至 ``splatax`` 的收益
+-------------------------
 
-* **Up to 65% Lower Peak GPU Memory**: On Mip-NeRF 360 30k default settings, ``splatax``
-  peaks at **3.15 GB** mean VRAM compared to **8.95 GB** for Inria 3DGS (see
-  :doc:`../tests/eval`).
-* **Pure Python + JAX End-to-End**: No C++/NVCC wheel compilation required; both
-  Pallas Mosaic GPU (selected on Hopper/Blackwell ``sm_90+``) and NVIDIA CUTLASS CuTe DSL
-  (selected on pre-Hopper GPUs) provide complete, standalone operator suites alongside
-  the Pure JAX CPU/``float64`` reference backend.
-* **Extended Feature Set**: Native support for batched multi-camera rendering, packed
-  sparse intersections, N-D feature rendering, 3DGS-MCMC, AbsGS, Mip-Splatting
-  anti-aliasing, 3DGUT distorted/rolling-shutter cameras, spinning LiDAR, and multi-GPU
-  distributed rendering.
+* **峰值显存最高降低 65%**：在 Mip-NeRF 360 默认 30k 步评测中，``splatax`` 平均峰值显存仅 **3.15 GB**，远低于 Inria 3DGS 的 **8.95 GB**\ （详见 :doc:`../tests/eval`）。
+* **纯 Python + JAX 端到端栈**：无需编译 C++ / NVCC 扩展轮子；Pallas Mosaic GPU（Hopper / Blackwell ``sm_90+`` 自动启用）与 NVIDIA CUTLASS CuTe DSL（更早 NVIDIA GPU 自动启用）各自提供完整独立算子集，并配套纯 JAX 的 CPU / ``float64`` 参考后端。
+* **更丰富的原生特性**：内置批量多相机渲染、稀疏打包相交、N 维特征渲染、3DGS-MCMC、AbsGS、Mip-Splatting 抗锯齿、3DGUT 畸变 / 卷帘快门相机、旋转激光雷达以及多卡分布式渲染。

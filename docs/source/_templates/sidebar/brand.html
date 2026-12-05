@@ -17,8 +17,26 @@
     {% endblock brand_content %}
 </a>
 
-<div style="padding: 0 1em 0.5em 1em; font-size: 0.85em; color: var(--color-sidebar-caption-text);">
+<div style="padding: 0 1em 0.4em 1em; font-size: 0.85em; color: var(--color-sidebar-caption-text);">
+    {% if doc_lang == 'en' %}
     <strong>Version:</strong> <em>{{ version }}</em>
+    {% else %}
+    <strong>版本：</strong> <em>{{ version }}</em>
+    {% endif %}
+</div>
+
+{%- set _static_prefix = pathto('_static', 1) -%}
+{%- set _root = _static_prefix[:-7] if _static_prefix.endswith('_static') else '' -%}
+<div style="padding: 0 1em 0.65em 1em; font-size: 0.85em; display: flex; align-items: center; gap: 0.45em; color: var(--color-sidebar-caption-text);">
+    {% if doc_lang == 'en' %}
+    <a href="{{ _root }}../{{ pagename }}.html" style="color: var(--color-foreground-primary); text-decoration: none;">简体中文</a>
+    <span>/</span>
+    <strong style="color: var(--color-brand-primary);">English</strong>
+    {% else %}
+    <strong style="color: var(--color-brand-primary);">简体中文</strong>
+    <span>/</span>
+    <a href="{{ _root }}en/{{ pagename }}.html" style="color: var(--color-foreground-primary); text-decoration: none;">English</a>
+    {% endif %}
 </div>
 
 <div style="text-align: left; padding: 0 1em 1em 1em;">

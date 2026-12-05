@@ -1,12 +1,10 @@
-Migrate from PyTorch ``gsplat``
-===============================
+从 PyTorch ``gsplat`` 迁移
+===========================
 
-``splatax`` is designed for **drop-in API parity** with upstream PyTorch
-`gsplat <https://github.com/nerfstudio-project/gsplat>`_ (v1.6.0) :cite:p:`ye2025gsplat`
-while adopting idiomatic JAX, Flax NNX, Orbax, and Grain primitives.
+``splatax`` 保持与 PyTorch `gsplat <https://github.com/nerfstudio-project/gsplat>`_ (v1.6.0) :cite:p:`ye2025gsplat` 高度一致的高层调用习惯，同时全面采用原生的 JAX、Flax NNX、Orbax 与 Grain 基础设施。
 
-API Mapping at a Glance
------------------------
+核心 API 对照表
+---------------
 
 .. list-table::
    :header-rows: 1
@@ -14,40 +12,36 @@ API Mapping at a Glance
 
    * - PyTorch ``gsplat``
      - JAX ``splatax``
-     - Notes
+     - 说明
    * - ``gsplat.rasterization(...)``
      - :func:`splatax.rasterization`
-     - Identical signature; pass ``packed=False`` inside ``@jax.jit`` /
-       ``jax.value_and_grad`` (see :ref:`jit-contract`)
+     - 签名兼容；在 ``@jax.jit`` / ``jax.value_and_grad`` 内传入 ``packed=False``\ （见 :ref:`jit-contract`）
    * - ``gsplat.rasterization_2dgs(...)``
      - :func:`splatax.rasterization_2dgs`
-     - Full 2DGS surfels, normals, median depth, distortion loss
+     - 完整支持 2DGS 面元、法线、中值深度与畸变正则损失
    * - ``torch.nn.ParameterDict``
      - ``GaussianScene.splats`` (``dict[str, nnx.Param]``)
-     - Updated in-place by strategies & ``Trainer``
+     - 由策略类与 ``Trainer`` 就地更新
    * - ``gsplat.DefaultStrategy`` / ``MCMCStrategy``
      - :class:`splatax.DefaultStrategy` / :class:`splatax.MCMCStrategy`
-     - Pass ``means2d_grad_carrier`` to capture screen-space gradients cleanly under JAX autodiff
+     - 传入 ``means2d_grad_carrier`` 以在 JAX 自动微分下无痛提取屏幕空间梯度
    * - ``gsplat.optimizers.SelectiveAdam``
      - :class:`splatax.SelectiveAdam`
-     - Visibility-gated sparse Adam (fused 6-tensor Pallas / CuTe kernel in ``Trainer``)
+     - 可见性门控稀疏 Adam（``Trainer`` 内使用融合 6 张量 Pallas / CuTe 算子）
    * - ``torch.utils.data.DataLoader(num_workers=4)``
      - :meth:`splatax.io_manager.ColmapDataset.to_grain_dataloader`
-     - ``grain.samplers.IndexSampler`` + ``grain.DataLoader(worker_count=4)`` with optional ``cache_images=True/"auto"`` (``pinned_host``)
+     - ``grain.samplers.IndexSampler`` + ``grain.DataLoader(worker_count=4)``，可选 ``cache_images=True/"auto"``\ （``pinned_host``）
    * - ``torch.save`` / ``torch.load``
      - :func:`splatax.training.save_checkpoint` / :func:`splatax.training.load_checkpoint`
-     - Async Orbax checkpoints with full optimizer & strategy state
+     - 异步 Orbax 检查点，完整保存优化器与策略状态
    * - ``gsplat.PngCompression``
      - :class:`splatax.PngCompression`
-     - Compatible PNG codebook compression & decompression
+     - 兼容的 PNG 码本压缩与解压
 
-Capturing ``means2d`` Gradients in JAX
---------------------------------------
+在 JAX 中捕获 ``means2d`` 梯度
+------------------------------
 
-Unlike PyTorch's ``tensor.retain_grad()``, JAX computes gradients functionally via
-``jax.value_and_grad``. To expose per-Gaussian 2D screen-space gradients for
-densification strategies, pass a zero-initialized ``means2d_grad_carrier`` (shape
-``[C, N, 2]``) to :func:`splatax.rasterization` and differentiate with respect to it:
+与 PyTorch 的 ``tensor.retain_grad()`` 不同，JAX 通过函数式 ``jax.value_and_grad`` 计算梯度。为向致密化策略暴露每个高斯的二维屏幕空间梯度，只需向 :func:`splatax.rasterization` 传入全零 ``means2d_grad_carrier``\ （形状 ``[C, N, 2]``）并对其求导：
 
 .. code-block:: python
 
@@ -65,6 +59,4 @@ densification strategies, pass a zero-initialized ``means2d_grad_carrier`` (shap
    )(params, carrier)
    info["means2d_grad"] = means2d_grad
 
-If you use :class:`splatax.training.Trainer`, this carrier, ``donate_argnums`` zero-copy
-buffer donation, quarter-octave capacity bucketing, and in-bucket GPU gather
-densification are all handled automatically.
+若直接使用 :class:`splatax.training.Trainer`，上述梯度载体、``donate_argnums`` 零拷贝缓冲区捐赠、四分之一倍频容量分桶与桶内单遍 GPU 致密化均会自动完成。

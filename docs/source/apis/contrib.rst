@@ -1,8 +1,8 @@
-Losses, Metrics, Dynamic 4DGS & Experimental
-============================================
+损失函数、图像指标、动态 4DGS 与实验性模块
+==========================================
 
-Losses & Regularizers
----------------------
+损失函数与正则项
+----------------
 
 .. currentmodule:: splatax.losses
 
@@ -30,8 +30,8 @@ Losses & Regularizers
 
 .. autofunction:: lidar_background_loss
 
-Image Metrics & Color Correction
---------------------------------
+图像评价指标与色彩校正
+----------------------
 
 .. currentmodule:: splatax.metrics
 
@@ -52,8 +52,8 @@ Image Metrics & Color Correction
 
 .. autofunction:: color_correct_quadratic
 
-Dynamic 4DGS (``splatax.contrib.dynamic``)
-------------------------------------------
+动态 4DGS（``splatax.contrib.dynamic``）
+----------------------------------------
 
 .. currentmodule:: splatax.contrib.dynamic
 
@@ -72,8 +72,8 @@ Dynamic 4DGS (``splatax.contrib.dynamic``)
 
 .. autofunction:: time_smoothness
 
-Zero-Unpack Compressed Inference (``splatax.experimental``)
------------------------------------------------------------
+零解包压缩推理（``splatax.experimental``）
+------------------------------------------
 
 .. currentmodule:: splatax.experimental
 
@@ -84,8 +84,8 @@ Zero-Unpack Compressed Inference (``splatax.experimental``)
 
 .. autofunction:: render_scene
 
-Multi-GPU Distributed Utilities (``splatax.distributed``)
----------------------------------------------------------
+多卡分布式工具（``splatax.distributed``）
+-----------------------------------------
 
 .. currentmodule:: splatax.distributed
 

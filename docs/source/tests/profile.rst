@@ -1,36 +1,23 @@
 .. _profiling:
 
-Profiling
-=========
+性能分析与微基准
+================
 
 .. currentmodule:: splatax
 
-``splatax`` is developed with efficiency in mind and exposes runtime options that trade off
-compilation time, memory footprint, and throughput without changing numerical results:
+``splatax`` 以高效执行为核心设计目标，并提供若干运行时选项，在不改变数值结果的前提下灵活权衡编译耗时、显存占用与吞吐量：
 
-- **``SPLATAX_BACKEND``**: Selects the execution backend (``auto`` | ``pallas`` | ``cute`` | ``jax``).
-  Both **Pallas Mosaic GPU** (``splatax.pallas``, default on Hopper/Blackwell ``sm_90+``) and
-  **CuTe DSL** (``splatax.kernels``, default on pre-Hopper NVIDIA GPUs) implement the complete
-  operator set with strict backend-level mutual exclusion under ``auto`` (no per-op cross-GPU fallback).
-- **``packed``**: If ``True``, intermediate projected tensors are compacted to visible
-  camera-Gaussian pairs, reducing memory on large multi-camera scenes at the cost of a small
-  two-pass overhead. Inside ``@jax.jit``, pass ``packed=False`` so all array shapes remain static.
-- **``use_bucketing``**: Enables quarter-octave capacity bucketing in :class:`splatax.training.Trainer`
-  with on-device GPU densification, eliminating per-refine XLA recompilation and peak VRAM spikes.
-- **``sh_compression``**: In :class:`splatax.scene.GaussianInferenceScene`, chooses between
-  uncompressed FP16 SH3 (``"none"``), 32-byte YCoCg (``"32b"``), and 16-byte YCoCg (``"16b"``)
-  decoded directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL.
+- ``SPLATAX_BACKEND``：选择执行后端（``auto`` | ``pallas`` | ``cute`` | ``jax``）。**Pallas Mosaic GPU**\ （``splatax.pallas``，Hopper / Blackwell ``sm_90+`` 默认）与 **CuTe DSL**\ （``splatax.kernels``，Hopper 之前 NVIDIA GPU 默认）各自实现完整算子集，``auto`` 模式下按架构严格二选一（不做跨 GPU 逐算子回退）。
+- ``packed``：设为 ``True`` 时将投影中间张量压缩为可见的相机-高斯配对，降低大批量多相机场景的显存占用，仅引入少量两遍扫描开销。在 ``@jax.jit`` 内请传入 ``packed=False`` 以保持静态张量形状。
+- ``use_bucketing``：在 :class:`splatax.training.Trainer` 中启用四分之一倍频容量分桶与片上 GPU 致密化，消除每次致密化导致的 XLA 重编译与峰值显存抖动。
+- ``sh_compression``：在 :class:`splatax.scene.GaussianInferenceScene` 中选择未压缩 FP16 SH3（``"none"``）、32 字节 YCoCg（``"32b"``）或 16 字节 YCoCg（``"16b"``），在 Pallas Mosaic GPU 与 CuTe DSL 算子中均直接于 GPU 寄存器内零解包解码。
 
-All profiling numbers below were measured on an idle **NVIDIA GeForce RTX 5090 (32 GB, ``sm_120a``)**
-at commit ``21cc8b2`` (``Python 3.12``, ``jax[cuda13] >= 0.12.1``, ``nvidia-cutlass-dsl[cu13] >= 4.9.0``,
-``SH degree=3``).
+以下所有性能数据均在空闲 **NVIDIA GeForce RTX 5090**\ （32 GB，``sm_120a``）上于提交 ``21cc8b2`` 实测（``Python 3.12``、``jax[cuda13] >= 0.12.1``、``nvidia-cutlass-dsl[cu13] >= 4.9.0``、``SH degree=3``）。
 
-End-to-End ``Trainer`` Step (1280×720)
+端到端 ``Trainer`` 训练步（1280×720）
 --------------------------------------
 
-Full compiled training step (projection, SH, AccuTile intersection & radix sort, forward + backward
-rasterization, fused L1+SSIM loss, fused 6-tensor ``SelectiveAdam`` with inline SH backward, and
-strategy statistics) with ``tile_size=16`` and ``use_bucketing=True``.
+完整编译训练步（投影、SH、AccuTile 相交与基数排序、前向 + 反向光栅化、融合 L1+SSIM 损失、融合 6 张量 ``SelectiveAdam`` 及内联 SH 反向、策略统计更新），配置 ``tile_size=16``、``use_bucketing=True``：
 
 .. code-block:: bash
 
@@ -40,46 +27,46 @@ strategy statistics) with ``tile_size=16`` and ``use_bucketing=True``.
    :header-rows: 1
    :widths: 28 16 20 20 16
 
-   * - Mode & Scene
-     - Step
+   * - 模式与场景
+     - 步数
      - Pallas Mosaic GPU (min / med)
      - CuTe DSL (min / med)
-     - Throughput (Pallas / CuTe)
-   * - ``2dgs`` (100k Gaussians)
+     - 吞吐量 (Pallas / CuTe)
+   * - ``2dgs``\ （100k 高斯）
      - ``step=6`` (SH0)
      - ``2.001 / 2.169 ms``
      - ``1.802 / 1.962 ms``
      - 461 / **510** step/s
-   * - ``2dgs`` (100k Gaussians)
+   * - ``2dgs``\ （100k 高斯）
      - ``step=3001`` (SH3)
      - ``2.079 / 2.145 ms``
      - ``1.859 / 2.030 ms``
      - 466 / **493** step/s
-   * - ``3dgs`` (300k Gaussians)
+   * - ``3dgs``\ （300k 高斯）
      - ``step=6`` (SH0)
      - ``1.506 / 1.576 ms``
      - ``1.453 / 1.493 ms``
      - 634 / **670** step/s
-   * - ``3dgs`` (300k Gaussians)
+   * - ``3dgs``\ （300k 高斯）
      - ``step=3001`` (SH3)
      - ``1.651 / 1.692 ms``
      - ``1.574 / 1.615 ms``
      - 591 / **619** step/s
-   * - ``3dgut / Eval3D`` (100k Gaussians)
+   * - ``3dgut / Eval3D``\ （100k 高斯）
      - ``step=6`` (SH0)
      - ``2.086 / 2.260 ms``
      - ``2.091 / 2.288 ms``
      - **442** / 437 step/s
-   * - ``3dgut / Eval3D`` (100k Gaussians)
+   * - ``3dgut / Eval3D``\ （100k 高斯）
      - ``step=3001`` (SH3)
      - ``2.156 / 2.346 ms``
      - ``2.172 / 2.306 ms``
      - 426 / **434** step/s
 
-Core Kernel Microbenchmarks
----------------------------
+核心算子微基准
+--------------
 
-Median latency at 300k Gaussians @ 1280×720 (4.17M tile-Gaussian intersections, ``tile_size=16``):
+300k 高斯 @ 1280×720（417 万瓦片-高斯相交对，``tile_size=16``）中位耗时：
 
 .. code-block:: bash
 
@@ -89,40 +76,39 @@ Median latency at 300k Gaussians @ 1280×720 (4.17M tile-Gaussian intersections,
    :header-rows: 1
    :widths: 36 18 18 28
 
-   * - Kernel & Workload
+   * - 算子与负载
      - Pallas Mosaic GPU
      - CuTe DSL
-     - Notes
+     - 说明
    * - ``SH3`` (300k) · fwd / fwd+bwd
      - **0.069 / 0.146 ms**
      - ``0.069 / 0.157 ms``
-     - Coalesced 32-row SMEM, split ``(sh0, shN)``
+     - 32 行合并 SMEM，拆分 ``(sh0, shN)``
    * - ``3DGS Rasterizer`` (300k @ 720p, c=3) · fwd / fwd+bwd
      - **0.172** / ``0.455 ms``
      - ``0.187`` / **0.436 ms**
-     - 4.17M pairs, per-warp culling + ``8x8`` quad bwd
+     - 417 万相交对，逐 warp 剔除 + ``8x8`` 反向
    * - ``3DGS Rasterizer`` (300k @ 720p, c=4) · fwd / fwd+bwd
      - **0.172 / 0.460 ms**
      - ``0.195 / 0.463 ms``
-     - 4-channel RGBA / RGB+D path
+     - 4 通道 RGBA / RGB+D 路径
    * - ``isect_tiles`` (300k @ 720p, 4.17M pairs) · med
      - ``0.265 ms``
      - **0.200 ms**
-     - AccuTile ellipse culling + radix pair sort
+     - AccuTile 椭圆剔除 + 基数排序
    * - ``Fused L1+SSIM`` (720p, f32 / u8) · med
      - ``0.115 / 0.116 ms``
      - **0.113 / 0.111 ms**
-     - Streaming SMEM, in-kernel ``uint8`` normalization
+     - 流式 SMEM，核内 ``uint8`` 归一化
    * - ``Fused L1+SSIM`` (1080p, f32 / u8) · med
      - ``0.204 / 0.204 ms``
      - **0.197 / 0.195 ms**
-     - Forward + analytical backward in one pass
+     - 单遍前向 + 解析反向
 
-Zero-Unpack Compressed Inference (FP16 RGBT)
---------------------------------------------
+零解包压缩推理（FP16 RGBT）
+---------------------------
 
-End-to-end ``GaussianInferenceRenderer.render`` latency and throughput (median over 25 iterations)
-across ``none`` (FP16 SH3), ``32b`` (32 B/Gaussian YCoCg), and ``16b`` (16 B/Gaussian YCoCg):
+``GaussianInferenceRenderer.render`` 端到端耗时与帧率（25 次迭代中位数），覆盖 ``none``\ （FP16 SH3）、``32b``\ （32 B/高斯 YCoCg）与 ``16b``\ （16 B/高斯 YCoCg）：
 
 .. code-block:: bash
 
@@ -132,8 +118,8 @@ across ``none`` (FP16 SH3), ``32b`` (32 B/Gaussian YCoCg), and ``16b`` (16 B/Gau
    :header-rows: 1
    :widths: 28 12 20 20 20
 
-   * - Scene & Resolution
-     - Backend
+   * - 场景与分辨率
+     - 后端
      - ``none`` (FP16 SH3)
      - ``32b`` (32 B/GS)
      - ``16b`` (16 B/GS)
@@ -188,17 +174,17 @@ across ``none`` (FP16 SH3), ``32b`` (32 B/Gaussian YCoCg), and ``16b`` (16 B/Gau
      - ``1.017 ms`` (983 FPS)
      - **0.997 ms (1,003 FPS)**
 
-Built-In Profiler & Runners
----------------------------
+内置分析工具与脚本
+------------------
 
 .. code-block:: bash
 
-   # Built-in kernel and step profiler
+   # 内置算子与训练步性能分析 CLI
    uv run splatax-profile --help
    uv run splatax-profile --backend pallas
 
-   # Quick throughput sanity benchmark (~10s)
+   # 快速吞吐冒烟测试（约 10 秒）
    uv run python examples/benchmarks/bench_throughput.py --quick
 
-   # Synthetic or COLMAP dataset end-to-end benchmark
+   # 合成场景或 COLMAP 数据集端到端基准
    uv run python examples/benchmarks/bench_dataset.py --synthetic --steps 200

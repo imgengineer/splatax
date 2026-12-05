@@ -1,28 +1,20 @@
-Rasterization
-=============
+光栅化（Rasterization）
+=======================
 
 .. currentmodule:: splatax
 
 3DGS
 ----
 
-Given a set of 3D Gaussians parameterized by means :math:`\mu \in \mathbb{R}^3`,
-covariances :math:`\Sigma \in \mathbb{R}^{3 \times 3}`, colors :math:`c`, and opacities
-:math:`o`, ``splatax`` projects each Gaussian onto the image plane to obtain 2D means
-:math:`\mu' \in \mathbb{R}^2` and 2D covariances :math:`\Sigma' \in \mathbb{R}^{2 \times 2}`,
-bins and sorts visible tile-Gaussian intersections by depth :math:`z`, and alpha-composites
-pixels per tile :cite:p:`kerbl3Dgaussians,zwicker2002ewa`.
+给定一组由中心 :math:`\mu \in \mathbb{R}^3`、协方差 :math:`\Sigma \in \mathbb{R}^{3 \times 3}`、颜色 :math:`c` 与不透明度 :math:`o` 参数化的三维高斯，``splatax`` 将每个高斯投影至像平面得到二维均值 :math:`\mu' \in \mathbb{R}^2` 与二维协方差 :math:`\Sigma' \in \mathbb{R}^{2 \times 2}`，按深度 :math:`z` 对可见的瓦片-高斯相交对分桶并排序，随后逐瓦片完成像素 Alpha 混合 :cite:p:`kerbl3Dgaussians,zwicker2002ewa`。
 
-Each 3D covariance is parameterized by a scaling matrix
-:math:`S = \text{diag}(\mathbf{s}) \in \mathbb{R}^{3 \times 3}` and a rotation matrix
-:math:`R \in SO(3)` represented by a unit quaternion :math:`q = (w, x, y, z)`:
+三维协方差由缩放矩阵 :math:`S = \text{diag}(\mathbf{s}) \in \mathbb{R}^{3 \times 3}` 与单位四元数 :math:`q = (w, x, y, z)` 表示的旋转矩阵 :math:`R \in SO(3)` 共同定义：
 
 .. math::
 
    \Sigma = R S S^T R^T
 
-The perspective projection Jacobian :math:`J` maps 3D camera-space covariances to 2D
-screen space:
+透视投影雅可比矩阵 :math:`J` 将相机空间下的三维协方差映射至二维屏幕空间：
 
 .. math::
 
@@ -34,37 +26,26 @@ screen space:
    \qquad
    \Sigma' = J W \Sigma W^T J^T
 
-where :math:`[W \mid t]` is the world-to-camera transformation and :math:`f_x, f_y` are
-the camera focal lengths.
+其中 :math:`[W \mid t]` 为世界到相机变换矩阵，:math:`f_x, f_y` 为相机焦距。
 
 .. autofunction:: rasterization
 
 .. _jit-contract:
 
-Tracing with ``jax.jit``
-^^^^^^^^^^^^^^^^^^^^^^^^
+在 ``jax.jit`` 中追踪编译
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
-:func:`rasterization` and :func:`rasterization_2dgs` can be traced by ``jax.jit``, alone or
-around ``jax.value_and_grad``, with two rules that follow from JAX requiring static shapes.
+:func:`rasterization` 与 :func:`rasterization_2dgs` 均支持被 ``jax.jit`` 单独追踪，或配合 ``jax.value_and_grad`` 一起追踪；受限于 JAX 静态形状约束，需遵守以下两条规则：
 
-**Pass** ``packed=False``. ``packed=True`` (the default of :func:`rasterization`, kept for
-``gsplat`` parity) returns only the visible Gaussians, so its output length depends on the
-data. It works eagerly; under tracing it raises a ``ValueError`` asking for ``packed=False``.
+**传入** ``packed=False``。``packed=True`` 仅返回可见高斯，输出长度依赖数据内容；它在即时执行（eager）模式下可用，但在 JIT 追踪下会抛出 ``ValueError`` 并提示传入 ``packed=False``。
 
-**The tile-Gaussian intersection buffer has a static capacity.** Called eagerly with
-``max_isects=None``, the buffer is sized exactly. Under tracing its capacity is
-``max_isects``; left as ``None``, a backend heuristic allots 32 to 64 intersections per
-projected Gaussian (``min(M * tiles, max(32 * M, 8192))`` on the GPU kernels at
-``tile_size=16``, where ``M`` counts camera-Gaussian pairs). A view that needs more than
-the capacity cannot be rendered completely: the intersections that do not fit are dropped.
-The returned ``meta`` reports it:
+**瓦片-高斯相交缓冲区具有静态容量。** 即时模式下传入 ``max_isects=None`` 会按实际相交数精确分配；而在 JIT 追踪下缓冲区容量由 ``max_isects`` 决定，若留空 ``None``，后端启发式会为每个投影高斯分配 32 至 64 个相交槽位（在 ``tile_size=16`` 的 GPU 算子上为 ``min(M * tiles, max(32 * M, 8192))``，其中 ``M`` 为相机-高斯配对数）。若某视角所需相交数超过该容量，超出部分将被丢弃，并由返回的 ``meta`` 报告：
 
-- ``meta["isect_overflow"]``: boolean scalar, ``True`` when intersections were dropped.
-- ``meta["max_isects_required"]``: integer scalar, the ``max_isects`` that holds every
-  intersection of this input on the active backend.
-- ``meta["pair_count"]``: the number of intersections actually rasterized.
+- ``meta["isect_overflow"]``：布尔标量，为 ``True`` 表示发生了相交丢弃。
+- ``meta["max_isects_required"]``：整数标量，表示在当前后端上完整容纳本帧全部相交所需的 ``max_isects``。
+- ``meta["pair_count"]``：实际参与光栅化的相交对数量。
 
-``max_isects`` is a static argument, so recovering means tracing again with a larger value:
+``max_isects`` 为静态参数，发生溢出后以更大的值重新追踪编译即可恢复：
 
 .. code-block:: python
 
@@ -82,10 +63,7 @@ The returned ``meta`` reports it:
    if bool(meta["isect_overflow"]):
        renders, alphas, meta = make_render(int(meta["max_isects_required"]))(*args)
 
-Reading the flag synchronizes with the device, so check it as often as your application can
-afford. :class:`splatax.training.Trainer` and the ``splatax-view`` viewer do this for you:
-both grow the buffer when a view overflows it, and the trainer emits a ``RuntimeWarning``
-because the steps since its previous check may have rendered without the dropped Gaussians.
+读取溢出标志会触发一次设备同步，可根据应用容忍度定期检查。:class:`splatax.training.Trainer` 与 ``splatax-view`` 已内置自动处理逻辑：检测到溢出时会自动扩容缓冲区，且 ``Trainer`` 会发出 ``RuntimeWarning`` 提示此前若干步可能丢弃了部分高斯。
 
 .. autoclass:: RendererConfig
 
@@ -96,10 +74,7 @@ because the steps since its previous check may have rendered without the dropped
 2DGS
 ----
 
-In 2D Gaussian Splatting :cite:p:`huang20242dgs`, each surfel is defined by a center
-:math:`\mu \in \mathbb{R}^3`, two principal tangent vectors forming the first two columns
-of :math:`R \in SO(3)`, and tangential scales :math:`S = \text{diag}(s_u, s_v, 0)`.
-Transforming from the local tangent plane :math:`(u, v)` to world space is given by:
+在 2D Gaussian Splatting :cite:p:`huang20242dgs` 中，每个面元（surfel）由中心 :math:`\mu \in \mathbb{R}^3`、旋转矩阵 :math:`R \in SO(3)` 的前两列（两个主切向量）以及切向缩放矩阵 :math:`S = \text{diag}(s_u, s_v, 0)` 定义。局部切平面 :math:`(u, v)` 到世界空间的变换矩阵为：
 
 .. math::
 
@@ -108,9 +83,7 @@ Transforming from the local tangent plane :math:`(u, v)` to world space is given
        0   & 1
    \end{bmatrix}
 
-Ray-splat intersection expresses pixel :math:`p = (x, y)` as the intersection of two
-homogeneous image planes :math:`h_x = (-1, 0, 0, x)^T` and :math:`h_y = (0, -1, 0, y)^T`
-mapped into local surfel coordinates via :math:`(W H)^{-1}`:
+射线-面元求交将像素 :math:`p = (x, y)` 表达为两个齐次像平面 :math:`h_x = (-1, 0, 0, x)^T` 与 :math:`h_y = (0, -1, 0, y)^T` 的交线，并通过 :math:`(W H)^{-1}` 映射至局部面元坐标系：
 
 .. math::
 
@@ -120,12 +93,10 @@ mapped into local surfel coordinates via :math:`(W H)^{-1}`:
 
 .. autofunction:: rasterization_2dgs
 
-3DGUT / Eval3D Camera & Sensor Parameters
------------------------------------------
+3DGUT / Eval3D 相机与传感器参数
+-------------------------------
 
-Passing ``with_ut=True, with_eval3d=True`` to :func:`rasterization` activates Unscented
-Transform projection and exact 3D Gaussian evaluation :cite:p:`wu20253dgut` for
-non-pinhole lenses, external windshield distortion, rolling shutter, and spinning LiDAR.
+向 :func:`rasterization` 传入 ``with_ut=True, with_eval3d=True`` 即可启用无迹变换（Unscented Transform）投影与精确三维高斯求值 :cite:p:`wu20253dgut`，支持非针孔镜头、挡风玻璃外部畸变、卷帘快门与旋转激光雷达。
 
 .. autoclass:: UnscentedTransformParameters
 
@@ -139,8 +110,8 @@ non-pinhole lenses, external windshield distortion, rolling shutter, and spinnin
 
 .. autoclass:: RollingShutterType
 
-Spinning LiDAR Parameters
--------------------------
+旋转激光雷达参数
+----------------
 
 .. autoclass:: FOV
 

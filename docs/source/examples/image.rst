@@ -1,38 +1,34 @@
-Fit a Single Image
-==================
+拟合单张图像
+============
 
 .. currentmodule:: splatax
 
-``examples/image_fitting.py`` demonstrates the minimal end-to-end differentiable rendering
-and optimization loop in ``splatax`` by fitting a set of 3D or 2D Gaussians to a single
-2D target image.
+``examples/image_fitting.py`` 展示了 ``splatax`` 最精简的端到端可微渲染与优化循环：通过一组 3D 或 2D 高斯拟合单张二维目标图像。
 
-Running the Example
--------------------
+运行示例
+--------
 
 .. code-block:: bash
 
-   # Fit a synthetic target image using 3DGS
+   # 使用 3DGS 拟合合成目标图像
    uv run python examples/image_fitting.py --model_type 3dgs --iterations 1000 --save_imgs
 
-   # Fit with 2DGS surfels
+   # 使用 2DGS 面元拟合
    uv run python examples/image_fitting.py --model_type 2dgs --iterations 1000 --save_imgs
 
-   # Fit a custom image file
+   # 拟合自定义本地图像
    uv run python examples/image_fitting.py \
        --img_path /path/to/image.png --num_points 50000 --iterations 1000
 
-What It Demonstrates
---------------------
+示例要点
+--------
 
-* Constructing Gaussian parameters (``means``, ``quats``, ``scales``, ``opacities``,
-  ``rgbs``) as JAX arrays.
-* Calling :func:`rasterization` (or :func:`rasterization_2dgs`) inside ``@jax.jit`` +
-  ``jax.value_and_grad``.
-* Optimizing directly with ``optax.adam`` and saving rendered snapshots / animated GIFs.
+* 以 JAX 数组构造高斯参数（``means``、``quats``、``scales``、``opacities``、``rgbs``）。
+* 在 ``@jax.jit`` 与 ``jax.value_and_grad`` 中直接调用 :func:`rasterization` 或 :func:`rasterization_2dgs`。
+* 使用 ``optax.adam`` 优化参数，并保存渲染快照或动图。
 
-Minimal Code Pattern
---------------------
+最小代码模式
+------------
 
 .. code-block:: python
 

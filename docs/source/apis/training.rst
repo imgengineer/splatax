@@ -1,13 +1,10 @@
-Training, Datasets & Grain Data Loading
-=======================================
+训练框架、数据集与 Grain 数据加载
+=================================
 
-This page documents the high-level Flax NNX training stack (:mod:`splatax.training`),
-scene containers (:mod:`splatax.scene`), dataset parsers (:mod:`splatax.io_manager`),
-and the unified ``grain.samplers.IndexSampler`` + ``grain.DataLoader`` pipeline
-(:mod:`splatax.data`).
+本页列出高层 Flax NNX 训练栈（:mod:`splatax.training`）、场景容器（:mod:`splatax.scene`）、数据集解析器（:mod:`splatax.io_manager`）以及统一的 ``grain.samplers.IndexSampler`` + ``grain.DataLoader`` 数据流管线（:mod:`splatax.data`）。
 
-Trainer & Auxiliary Modules
----------------------------
+Trainer 与辅助模块
+------------------
 
 .. currentmodule:: splatax.training
 
@@ -44,8 +41,8 @@ Trainer & Auxiliary Modules
 
 .. autofunction:: load_checkpoint
 
-Scene Containers
-----------------
+场景容器
+--------
 
 .. currentmodule:: splatax.scene
 
@@ -55,18 +52,12 @@ Scene Containers
 .. autoclass:: GaussianInferenceScene
    :members:
 
-Grain Data Loading & Memory Transfer
-------------------------------------
+Grain 数据加载与显存传输
+------------------------
 
 .. currentmodule:: splatax.data
 
-``splatax.data`` provides a unified Grain data pipeline combining
-``grain.samplers.IndexSampler`` (wrapped in :class:`OffsetIndexSampler` for arbitrary
-step counts and exact checkpoint resume) with ``grain.DataLoader``. By default
-(``cache_images=False``, ``worker_count=4``), images stream from disk across 4 worker
-processes via zero-copy shared memory; passing ``cache_images=True`` or ``"auto"``
-decodes compact ``uint8`` buffers into CUDA ``pinned_host`` memory (zero GPU VRAM) for
-in-process zero-copy access.
+``splatax.data`` 将 ``grain.samplers.IndexSampler``\ （通过 :class:`OffsetIndexSampler` 支持任意训练步数与精确断点续训）与 ``grain.DataLoader`` 整合为统一数据管线。默认配置（``cache_images=False``、``worker_count=4``）下由 4 个独立工作进程通过零拷贝共享内存从磁盘流式解码图像；传入 ``cache_images=True`` 或 ``"auto"`` 时可将紧凑 ``uint8`` 缓冲预解码至 CUDA ``pinned_host`` 内存（零 GPU 显存占用）供进程内直接读取。
 
 .. autoclass:: ColmapCamera
    :members:
@@ -95,8 +86,8 @@ in-process zero-copy access.
 
 .. autofunction:: parse_cache_images_arg
 
-Dataset Parsers & Loaders
--------------------------
+数据集解析器与加载器
+--------------------
 
 .. currentmodule:: splatax.io_manager
 
@@ -122,8 +113,8 @@ NVIDIA NCore v4
 
 .. autofunction:: load_ncore_lidar_gt
 
-EndoNeRF (Surgical 4DGS)
-^^^^^^^^^^^^^^^^^^^^^^^^
+EndoNeRF（动态手术 4DGS）
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. autoclass:: EndoNeRFParser
    :members:

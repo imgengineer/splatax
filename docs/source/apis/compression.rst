@@ -1,15 +1,12 @@
-Compression & Export
-====================
+压缩与导出
+==========
 
 .. currentmodule:: splatax
 
-``splatax`` provides compression and standard PLY / SPLAT export APIs matching upstream
-``gsplat``. Using :class:`PngCompression`, 1 million Gaussians (~236 MB uncompressed)
-compress to ~16.5 MB via Morton sorting (:func:`sort_splats`), K-means SH codebook
-quantization, and lossless 2D PNG packing.
+``splatax`` 提供高压缩比码本压缩与标准 PLY / SPLAT 导出接口。使用 :class:`PngCompression`，通过莫顿排序（:func:`sort_splats`）、K-means 球谐码本量化与无损二维 PNG 打包，100 万高斯（未压缩约 236 MB）可压缩至约 16.5 MB。
 
-Example Usage
--------------
+使用示例
+--------
 
 .. code-block:: python
 
@@ -24,12 +21,12 @@ Example Usage
        "shN": shN,             # [N, K-1, 3]
    }
 
-   # PNG compression
+   # PNG 码本压缩与解压
    compressor = PngCompression()
    compressor.compress("results/compressed", splats)
    splats_restored = compressor.decompress("results/compressed")
 
-   # Standard .ply or .splat export
+   # 导出标准 .ply 或 .splat 文件
    export_splats(
        means=splats["means"],
        scales=splats["scales"],
@@ -42,8 +39,8 @@ Example Usage
    )
    loaded = load_ply_to_splats("results/splats.ply")
 
-API Reference
--------------
+API 参考
+--------
 
 .. autoclass:: PngCompression
    :members:

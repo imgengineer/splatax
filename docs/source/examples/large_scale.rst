@@ -1,31 +1,20 @@
-Large-Scene & High-FPS Inference
-================================
+大规模场景与高帧率压缩推理
+==========================
 
 .. currentmodule:: splatax
 
-``splatax`` provides a dedicated low-latency inference rendering stack under
-:mod:`splatax.experimental` and :mod:`splatax.scene`, inspired by
-`HiGS (Hierarchically Tiled Gaussian Splatting) <https://research.nvidia.com/labs/sil/projects/higs/>`_.
+``splatax`` 在 :mod:`splatax.experimental` 与 :mod:`splatax.scene` 中提供了专用的低延迟推理渲染栈，设计灵感源自 `HiGS (Hierarchically Tiled Gaussian Splatting) <https://research.nvidia.com/labs/sil/projects/higs/>`_。
 
-Architecture Highlights
------------------------
+架构亮点
+--------
 
-* **Compact Planar + FP16 Packing**: :class:`splatax.scene.GaussianInferenceScene` packs
-  Gaussian attributes into planar FP32 ``means``, compact FP16 ``(quat, scale, opacity)``,
-  and cached SH3 bitstreams (``"none"`` FP16, ``"32b"``, or ``"16b"`` YCoCg).
-* **Zero-Unpack Register Decoding**: Both Pallas Mosaic GPU (``splatax.pallas.inference_fused``)
-  and CuTe DSL (``splatax.kernels.inference_fused``) decode compressed SH3 bitstreams directly
-  in GPU registers, skipping SH loads completely for frustum-culled Gaussians.
-* **Two-Level Hierarchical Culling**: With ``tile_size=8``, ``splatax`` activates a
-  two-level ``16x16`` macro-tile → ``4x(8x8)`` sub-tile exact convex quadratic culler
-  with per-warp early exit and emits FP16 RGBT frames directly.
-* **1,200+ FPS Throughput**: On an NVIDIA RTX 5090 at 1M Gaussians @ 720p in ``32b`` SH3 mode,
-  ``GaussianInferenceRenderer`` reaches **1,225 / 1,259 FPS** (``tile_size=16 / 8``) on Pallas
-  Mosaic GPU and **1,657 / 1,690 FPS** on CuTe DSL. See :doc:`../tests/profile` for the full
-  resolution and compression breakdown.
+* **紧凑平面化与 FP16 打包**：:class:`splatax.scene.GaussianInferenceScene` 将高斯属性组织为平面化 FP32 ``means``、紧凑 FP16 ``(quat, scale, opacity)`` 与缓存的 SH3 比特流（``"none"`` FP16、``"32b"`` 或 ``"16b"`` YCoCg）。
+* **零解包寄存器内解码**：Pallas Mosaic GPU（``splatax.pallas.inference_fused``）与 CuTe DSL（``splatax.kernels.inference_fused``）均直接在 GPU 寄存器内解码压缩 SH3 比特流，对视锥外被剔除的高斯完全跳过 SH 读取。
+* **两级分层剔除**：当 ``tile_size=8`` 时，启用 ``16x16`` 宏瓦片 → ``4x(8x8)`` 子瓦片的精确凸二次包络剔除与逐 warp 早退机制，并直接输出 FP16 RGBT 图像帧。
+* **1,200+ FPS 实时吞吐**：在 NVIDIA RTX 5090 上渲染 100 万高斯 @ 720p（``32b`` SH3 压缩），``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 上可达 **1,225 / 1,259 FPS**\ （``tile_size=16 / 8``），在 CuTe DSL 上可达 **1,657 / 1,690 FPS**。完整多分辨率与压缩档位实测数据见 :doc:`../tests/profile`。
 
-Python API Example
-------------------
+Python API 示例
+---------------
 
 .. code-block:: python
 
@@ -47,22 +36,19 @@ Python API Example
        ret = renderer.render(viewmat=viewmat, K=K, width=1280, height=720)
        frame_rgbt_fp16 = ret.frame  # [1, H, W, 4] float16 RGBT
 
-Running the Inference Demo & Real-Time Viewer
----------------------------------------------
+运行推理示例与实时查看器
+------------------------
 
 .. code-block:: bash
 
-   # Compare none / 32b / 16b SH3 compression quality and throughput
+   # 对比 none / 32b / 16b SH3 压缩画质与帧率
    uv run python examples/sample_inference.py --sh_compression 32b
 
-   # Launch the interactive Viser viewer in compressed inference mode
+   # 以压缩推理模式启动交互式 Viser 实时查看器
    uv run python examples/simple_viewer.py \
        --ply /path/to/splats.ply --mode inference --sh_compression 32b
 
-Multi-GPU Distributed Rendering
--------------------------------
+多卡分布式渲染
+--------------
 
-For scenes with tens of millions of Gaussians exceeding single-GPU memory, pass
-``distributed=True`` to :func:`rasterization` (see :mod:`splatax.distributed`) to shard
-Gaussians across JAX devices / processes with differentiable variable-length
-``all_to_all_tensor_list`` communication and ``radius_clip`` culling for distant splats.
+面对超过单卡显存的千万级高斯大场景，可向 :func:`rasterization` 传入 ``distributed=True``\ （详见 :mod:`splatax.distributed`），跨 JAX 设备 / 进程分片高斯，借助可微变长 ``all_to_all_tensor_list`` 通信与 ``radius_clip`` 远景剔除实现高效扩展。

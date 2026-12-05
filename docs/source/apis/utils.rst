@@ -1,12 +1,10 @@
-Low-Level Operators & Utils
-===========================
+底层算子与几何工具
+==================
 
-Below are the low-level differentiable primitives underlying :func:`splatax.rasterization`
-and :func:`splatax.rasterization_2dgs`, dispatching across standalone
-``Pallas Mosaic GPU (sm_90+) → CuTe DSL → Pure JAX`` backends under ``@jax.jit``.
+以下为支撑 :func:`splatax.rasterization` 与 :func:`splatax.rasterization_2dgs` 的底层可微原语，在 ``@jax.jit`` 下按 ``Pallas Mosaic GPU (sm_90+) → CuTe DSL → 纯 JAX`` 三层独立后端自动调度。
 
-3DGS Primitives
----------------
+3DGS 底层原语
+-------------
 
 .. currentmodule:: splatax
 
@@ -42,8 +40,8 @@ and :func:`splatax.rasterization_2dgs`, dispatching across standalone
 
 .. autofunction:: rasterization_inria_wrapper
 
-2DGS Primitives
----------------
+2DGS 底层原语
+-------------
 
 .. autofunction:: fully_fused_projection_2dgs
 
@@ -55,8 +53,8 @@ and :func:`splatax.rasterization_2dgs`, dispatching across standalone
 
 .. autofunction:: rasterization_2dgs_inria_wrapper
 
-3DGUT / Eval3D, Sparse & LiDAR Primitives
------------------------------------------
+3DGUT / Eval3D、稀疏与激光雷达原语
+----------------------------------
 
 .. autofunction:: fully_fused_projection_with_ut
 
@@ -76,8 +74,8 @@ and :func:`splatax.rasterization_2dgs`, dispatching across standalone
 
 .. autofunction:: isect_tiles_lidar
 
-Geometry & Utility Helpers
---------------------------
+几何与导出辅助函数
+------------------
 
 .. currentmodule:: splatax.utils
 

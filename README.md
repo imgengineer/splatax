@@ -6,12 +6,12 @@
   <img alt="splatax" src="assets/splatax-logo.svg" width="520">
 </picture>
 
-**基于 JAX、Flax NNX、NVIDIA CUTLASS CuTe DSL 与 Pallas Mosaic GPU 的开源高斯泼溅库，提供与 [gsplat](https://github.com/nerfstudio-project/gsplat) (v1.6.0) 对齐的完整 API。**
+**基于 JAX、Flax NNX、Pallas Mosaic GPU 与 NVIDIA CUTLASS CuTe DSL 的开源可微高斯泼溅库。**
 
 <p>
   <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2E5A84?style=flat-square&labelColor=0F172A">
   <img alt="JAX 0.12.1+" src="https://img.shields.io/badge/JAX-0.12.1%2B-334155?style=flat-square&labelColor=0F172A">
-  <img alt="CuTe DSL 4.8+" src="https://img.shields.io/badge/CuTe%20DSL-4.8%2B%20(CUDA%2013)-2E5A84?style=flat-square&labelColor=0F172A">
+  <img alt="CuTe DSL 4.9+" src="https://img.shields.io/badge/CuTe%20DSL-4.9%2B%20(CUDA%2013)-2E5A84?style=flat-square&labelColor=0F172A">
   <img alt="Pallas Mosaic GPU" src="https://img.shields.io/badge/Pallas-Mosaic%20GPU-334155?style=flat-square&labelColor=0F172A">
   <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square&labelColor=0F172A">
 </p>
@@ -22,20 +22,20 @@
 
 ---
 
-`splatax` 是一个面向 JAX 生态的高性能可微高斯泼溅（Gaussian Splatting）库，灵感源自 SIGGRAPH 论文 [3D Gaussian Splatting for Real-Time Rendering of Radiance Fields](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) 及上游 [gsplat](https://github.com/nerfstudio-project/gsplat)。它在保持与 `gsplat 1.6.0` 直接替换级 API 一致性的同时，完整覆盖 **2DGS**、**3DGS**、**3DGUT / Eval3D**、**动态 4DGS** 与 **旋转激光雷达（Spinning LiDAR）** 五大模态，底层通过 `@jax.jit` 统一调度定制 **CuTe DSL**、**Pallas Mosaic GPU** 与 **纯 JAX** 三层执行后端。
+`splatax` 是一个面向 JAX 生态的高性能可微高斯泼溅（Gaussian Splatting）库，灵感源自 SIGGRAPH 论文 [3D Gaussian Splatting for Real-Time Rendering of Radiance Fields](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) 与 [gsplat](https://github.com/nerfstudio-project/gsplat)。它提供兼容 `gsplat 1.6.0` 的函数式与训练 API，完整覆盖 **2DGS**、**3DGS**、**3DGUT / Eval3D**、**动态 4DGS** 与 **旋转激光雷达（Spinning LiDAR）** 五大模态，底层在 `@jax.jit` 下通过 **Pallas Mosaic GPU → CuTe DSL → Pure JAX** 三层独立后端统一执行。
 
 ## 更新动态
 
 ### v0.1.0
 
-对齐上游 `gsplat 1.6.0` 核心能力，并针对 JAX / XLA 与 CUDA 13 深度优化：
+面向 JAX / XLA 与 CUDA 13 深度优化的完整高斯泼溅工具栈：
 
 - **NCore v4 数据集加载与自动驾驶训练器**：在 `splatax.io_manager` 中实现纯 NumPy/JAX + `grain` 的 `NCoreParser`、`NCoreDataset` 与 `load_ncore_lidar_gt`，支持 F-Theta / 鱼眼 / 针孔多相机、ego 与动态目标掩码及点云加载；[examples/simple_trainer.py](examples/simple_trainer.py) 接入 `--data_type ncore`，并新增多相机 + 原生 LiDAR 滚动快门渲染监督 + PandaSet NPZ 训练脚本 [examples/av_trainer.py](examples/av_trainer.py)（可选依赖通过 `uv sync --extra ncore` 安装）。
 - **零解包压缩推理渲染（HiGS 风格）**：在 `splatax.experimental` 提供 `GaussianInferenceScene`（内置压缩码流缓存）与 `GaussianInferenceRenderer`（后端/精度感知 LRU JIT 缓存），支持原生 FP16 / `32b` / `16b` YCoCg SH3 码流寄存器内零解包渲染、`tile_size=8` 两级 `16×16` 宏瓦片 → `4×(8×8)` 子瓦片光栅化并直接输出 FP16 RGBT，详情参见 [压缩推理渲染](#压缩推理渲染)。
 - **三层 GPU/CPU 独立后端调度（`Pallas Mosaic GPU → CuTe DSL → Pure JAX`）**：Pallas Mosaic GPU 与 CuTe DSL 各自提供 **100% 完整且独立**的全算子实现，运行时按 GPU 架构做后端级互斥选择（不跨 GPU 后端逐算子回退）：
   - **Pallas Mosaic GPU（`splatax.pallas`）**：面向 Hopper（`sm_90a`）/ Blackwell（`sm_100a`、`sm_120a`）及以上新架构 GPU 的第一优先级完整后端，基于 `jax.experimental.pallas.mosaic_gpu` 原生实现全部算子：密集与两遍 `packed=True` 3DGS/2DGS 投影、全相机 3DGUT UT 投影（OpenCV/正交/鱼眼/F-Theta/外部风挡/卷帘快门）、FP32/FP16/BF16 分阶球谐（SH 0–4，支持密集/packed/卷帘快门）、AccuTile 精确椭圆裁剪与向量化基数排序、3DGS/2DGS/Eval3D（`tile_size <= 16`、`cdim <= 64`）及旋转 LiDAR 前后向光栅化、稀疏活跃瓦片与贡献高斯计数/ID/Top-K/索引核函数、融合 L1+SSIM、6 张量融合 `SelectiveAdam`（含融合 SH 反向）与 HiGS 两级零解包压缩推理。
   - **CuTe DSL（`splatax.kernels`）**：面向更广泛 NVIDIA GPU 架构（含 Ampere/Ada 等前 Hopper 架构）的第二优先级完整后端，同样具备 100% 对等算子覆盖与深度硬件优化（AoS 属性打包、双缓冲 `cp.async` 异步预取、4-warp `8×8` 光栅化器与 `half2` warp 归约、32 行合并访存分阶球谐、`packed=True` 3DGS/2DGS 投影、全相机 3DGUT UT、原生旋转 LiDAR、稀疏与贡献高斯核函数、80 寄存器流式融合 L1+SSIM、6 张量融合 `SelectiveAdam` 及零解包压缩推理）。
-  - **Pure JAX（`splatax._impl`）**：与参考实现逐项对齐的便携后端，原生支持 CPU 与 `float64`。
+  - **Pure JAX（`splatax._impl`）**：可移植参考后端，原生支持 CPU 与 `float64`。
 - **全模态渲染与传感器库**：
   - **2DGS**：`rasterization_2dgs`（表面法线、中值深度、畸变损失）。
   - **3DGS**：密集与稀疏活跃瓦片光栅化、Gaussian ID / 像素贡献计数 / Top-K 贡献者查询，以及 `distributed=True` 多卡/多进程分布式渲染（含可微变长 `all_to_all_tensor_list`、多进程 `cli` 及 `cutlass_call` `vmap`/`shard_map` 支持）。
@@ -86,9 +86,9 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 
 以下结果测自空闲 **NVIDIA GeForce RTX 5090 (`sm_120a`)**（commit `21cc8b2`，`Python 3.12`、`jax[cuda13] >= 0.12.1`、`flax >= 0.12.12`、`nvidia-cutlass-dsl[cu13] >= 4.9.0`、`tile_size=16`、`SH degree=3`）；Mip-NeRF 360 全量评测使用默认 `SPLATAX_BACKEND=auto`（**Pallas Mosaic GPU** 独立后端）：
 
-### Mip-NeRF 360 端到端评估（7 场景均值，对齐 [gsplat eval.html](https://docs.gsplat.studio/main/tests/eval.html)）
+### Mip-NeRF 360 端到端评估（7 场景均值）
 
-使用独立脚本 [examples/benchmarks/eval_m360.py](examples/benchmarks/eval_m360.py) 完整复现上游 7 个标准场景（`bicycle`、`bonsai`、`counter`、`garden`、`kitchen`、`room`、`stump`；预训练 AlexNet LPIPS，训练与评估进程严格隔离）。30k 3DGS 峰值显存较 `gsplat` 降低 **44%**、较 Inria 3DGS 降低 **65%**，70 组全量训练总耗时 **2.77 小时**；全部 **12 张分场景明细表** 见 **[docs/eval.md](docs/eval.md)**。
+使用独立脚本 [examples/benchmarks/eval_m360.py](examples/benchmarks/eval_m360.py) 在全部 7 个标准场景（`bicycle`、`bonsai`、`counter`、`garden`、`kitchen`、`room`、`stump`；预训练 AlexNet LPIPS，训练与评估进程严格隔离）上评测。30k 3DGS 峰值显存较 `gsplat` 降低 **44%**、较 Inria 3DGS 降低 **65%**，70 组全量训练总耗时 **2.77 小时**；全部 **12 张分场景明细表** 见 **[docs/eval.md](docs/eval.md)**。
 
 #### 3DGS Default（7k & 30k）
 

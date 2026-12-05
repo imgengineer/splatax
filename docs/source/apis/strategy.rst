@@ -1,14 +1,12 @@
-Densification & Optimizers
-==========================
+致密化策略与优化器
+==================
 
 .. currentmodule:: splatax
 
-In ``splatax``, Gaussian densification, pruning, and MCMC relocation are encapsulated in
-:class:`Strategy` objects with drop-in parity to upstream ``gsplat`` strategies, wired
-for **Flax NNX** ``nnx.Param`` dictionaries and visibility-gated :class:`SelectiveAdam`.
+在 ``splatax`` 中，高斯的致密化（复制 / 分裂）、剪枝与 MCMC 重定位统一封装在 :class:`Strategy` 对象内，原生适配 **Flax NNX** ``nnx.Param`` 字典与可见性门控优化器 :class:`SelectiveAdam`。
 
-Training Loop Pattern
----------------------
+训练循环调用模式
+----------------
 
 .. code-block:: python
 
@@ -26,7 +24,7 @@ Training Loop Pattern
    strategy_state = strategy.initialize_state(scene_scale=scene_scale)
 
    for step in range(30_000):
-       # Forward + backward with means2d gradient carrier
+       # 使用 means2d 梯度载体执行前向与反向计算
        raw_params = {k: v.get_value() for k, v in splats.items()}
        carrier = jnp.zeros((1, scene.num_gaussians(), 2), dtype=jnp.float32)
 
@@ -59,12 +57,9 @@ Training Loop Pattern
 
 .. note::
 
-   For maximum throughput on GPU (zero-copy ``donate_argnums`` + quarter-octave capacity
-   bucketing + in-bucket single-pass GPU gather densification + fused 6-tensor
-   ``SelectiveAdam``), prefer :class:`splatax.training.Trainer` documented in
-   :doc:`training`.
+   若追求最高 GPU 训练吞吐（零拷贝 ``donate_argnums`` + 四分之一倍频容量分桶 + 桶内单遍 GPU 聚集致密化 + 融合 6 张量 ``SelectiveAdam``），建议直接使用 :doc:`training` 中介绍的 :class:`splatax.training.Trainer`。
 
-Strategies
+致密化策略
 ----------
 
 .. autoclass:: Strategy
@@ -76,8 +71,8 @@ Strategies
 .. autoclass:: MCMCStrategy
    :members:
 
-Selective Adam & MCMC Relocation
---------------------------------
+Selective Adam 与 MCMC 重定位
+-----------------------------
 
 .. autoclass:: SelectiveAdam
    :members:

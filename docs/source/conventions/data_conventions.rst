@@ -1,18 +1,14 @@
-Data Conventions
-================
+数据与架构约定
+==============
 
 .. currentmodule:: splatax
 
-This page documents the coordinate, tensor layout, backend dispatch, and data-loading
-conventions used throughout ``splatax``. All geometric and mathematical conventions match
-upstream `gsplat <https://docs.gsplat.studio/main/conventions/data_conventions.html>`_.
+本页说明 ``splatax`` 贯穿始终的坐标系、张量布局、后端调度与数据加载约定。
 
-Rotation Convention
--------------------
+旋转表示约定
+------------
 
-Rotations are represented as 4-element unit quaternions in scalar-first order
-:math:`q = (w, x, y, z)` (unnormalized inputs are normalized internally by projection
-kernels). The corresponding :math:`3 \times 3` :math:`SO(3)` rotation matrix is:
+旋转采用标量在前的 4 元单位四元数 :math:`q = (w, x, y, z)` 表示（投影算子内部会自动归一化非单位输入）。其对应的 :math:`3 \times 3` :math:`SO(3)` 旋转矩阵为：
 
 .. math::
 
@@ -22,26 +18,21 @@ kernels). The corresponding :math:`3 \times 3` :math:`SO(3)` rotation matrix is:
        2(xz - wy)       & 2(yz + wx)       & 1 - 2(x^2 + y^2)
    \end{bmatrix}
 
-View Matrix & Camera Coordinates
---------------------------------
+视图矩阵与相机坐标系
+--------------------
 
-The **view matrix** ``viewmats`` (:math:`W \in \mathbb{R}^{4 \times 4}`) is the
-**world-to-camera** (``w2c``) rigid transformation mapping 3D world points
-:math:`(x, y, z)_{\text{world}}` into OpenCV camera coordinates
-:math:`(x, y, z)_{\text{cam}}` where:
+**视图矩阵** ``viewmats``\ （:math:`W \in \mathbb{R}^{4 \times 4}`）为 **世界到相机**\ （``w2c``）刚体变换，将世界坐标系下的三维点 :math:`(x, y, z)_{\text{world}}` 映射到 OpenCV 相机坐标系 :math:`(x, y, z)_{\text{cam}}`：
 
-* :math:`+X` points **right**,
-* :math:`+Y` points **down**,
-* :math:`+Z` points **forward** (positive depth in front of the camera).
+* :math:`+X` 指向 **右方**，
+* :math:`+Y` 指向 **下方**，
+* :math:`+Z` 指向 **前方**\ （相机正前方深度为正）。
 
-Note that :class:`splatax.io_manager.ColmapDataset` exposes both ``viewmat`` (``w2c``)
-and ``camtoworld`` (``c2w = inv(w2c)``) on every sample.
+:class:`splatax.io_manager.ColmapDataset` 的每个样本同时提供 ``viewmat``\ （``w2c``）与 ``camtoworld``\ （``c2w = inv(w2c)``）。
 
-Camera Intrinsics & Pixel Centers
----------------------------------
+相机内参与像素中心
+------------------
 
-Camera intrinsics ``Ks`` (:math:`[C, 3, 3]`) follow the standard upper-triangular pinhole
-convention:
+相机内参 ``Ks``\ （形状 ``[C, 3, 3]``）采用标准上三角针孔矩阵格式：
 
 .. math::
 
@@ -51,87 +42,64 @@ convention:
        0   & 0   & 1
    \end{bmatrix}
 
-Pixel centers sit at half-integer coordinates :math:`(u + 0.5, v + 0.5)` matching
-``gsplat`` and Inria 3DGS. Supported camera models include:
+像素中心位于半整数坐标 :math:`(u + 0.5, v + 0.5)`\ （标准 OpenCV / 3DGS 约定）。支持的相机与传感器模型包括：
 
-* ``"pinhole"`` (standard perspective + optional OpenCV radial/tangential distortion under 3DGUT),
-* ``"ortho"`` (orthographic projection),
-* ``"fisheye"`` (OpenCV equidistant fisheye),
-* ``"ftheta"`` (NVIDIA F-Theta polynomial distortion for autonomous driving),
-* ``"lidar"`` (row-offset structured spinning LiDAR with per-ray rolling shutter).
+* ``"pinhole"``：标准透视针孔模型（3DGUT 模式下可叠加 OpenCV 径向 / 切向畸变），
+* ``"ortho"``：正交投影，
+* ``"fisheye"``：OpenCV 等距鱼眼模型，
+* ``"ftheta"``：面向自动驾驶的 NVIDIA F-Theta 多项式畸变模型，
+* ``"lidar"``：带逐射线卷帘快门的行偏移结构化旋转激光雷达模型。
 
-Tensor Shapes: Unpacked vs. Packed
-----------------------------------
-
-* **Unpacked (``packed=False``, default)**: Intermediate projection outputs have dense
-  shape ``[..., C, N, ...]`` (camera batch :math:`C`, total Gaussians :math:`N`). Ideal
-  for single-view or small-batch training under ``@jax.jit`` with static shapes.
-* **Packed (``packed=True``)**: Projection outputs are compacted to ``[nnz, ...]`` visible
-  ``(camera, gaussian)`` pairs indexed by ``camera_ids`` and ``gaussian_ids``, drastically
-  reducing intermediate memory for large multi-camera batches.
-* **Colors & Spherical Harmonics**:
-
-  * Direct RGB / N-D features (``sh_degree=None``): ``[N, D]`` or ``[C, N, D]``.
-  * Spherical harmonics (``sh_degree=0..4``): ``[N, K, 3]`` with
-    :math:`K \ge (\text{sh\_degree} + 1)^2`, or a split tuple
-    ``(sh0, shN)`` where ``sh0`` is ``[N, 1, 3]`` and ``shN`` is ``[N, K-1, 3]``
-    (zero concatenation copy on the CuTe DSL fast path).
-
-* **Splats Parameter Dictionary**: Strategies (:class:`DefaultStrategy`,
-  :class:`MCMCStrategy`), :class:`splatax.training.Trainer`, and :class:`PngCompression`
-  operate on a mapping of ``flax.nnx.Param`` (or JAX ``Array``) with keys:
-
-  * ``means``: ``[N, 3]`` float32 3D centers,
-  * ``scales``: ``[N, 3]`` float32 **log-scales** (activated via ``jnp.exp`` before rendering),
-  * ``quats``: ``[N, 4]`` float32 ``wxyz`` quaternions,
-  * ``opacities``: ``[N]`` float32 **logit-opacities** (activated via ``jax.nn.sigmoid``),
-  * ``sh0``: ``[N, 1, 3]`` float32 DC SH coefficients,
-  * ``shN``: ``[N, (D+1)^2 - 1, 3]`` float32 higher-order SH coefficients.
-
-Three-Tier Execution Backend
+张量布局：Unpacked 与 Packed
 ----------------------------
 
-``splatax`` dispatches every differentiable operator through a three-tier backend stack
-controlled by the ``SPLATAX_BACKEND`` environment variable:
+* **Unpacked**\ （``packed=False``）：投影中间张量采用稠密形状 ``[..., C, N, ...]``\ （相机批量 :math:`C`、高斯总数 :math:`N`），形状完全静态，适合 ``@jax.jit`` 编译的单视角或小批量训练。
+* **Packed**\ （``packed=True``）：投影输出压缩为 ``[nnz, ...]`` 仅包含可见的 ``(camera, gaussian)`` 配对，由 ``camera_ids`` 与 ``gaussian_ids`` 索引，在大批量多相机渲染时可显著降低中间显存占用。
+* **颜色与球谐函数（SH）**：
+
+  * 直接 RGB / N 维特征（``sh_degree=None``）：``[N, D]`` 或 ``[C, N, D]``。
+  * 球谐系数（``sh_degree=0..4``）：``[N, K, 3]``\ （满足 :math:`K \ge (\text{sh\_degree} + 1)^2`），或拆分元组 ``(sh0, shN)``，其中 ``sh0`` 为 ``[N, 1, 3]``、``shN`` 为 ``[N, K-1, 3]``\ （在 Pallas Mosaic GPU 与 CuTe DSL 快速路径上零拼接拷贝）。
+
+* **高斯参数字典（Splats）**：致密化策略（:class:`DefaultStrategy`、:class:`MCMCStrategy`）、:class:`splatax.training.Trainer` 与 :class:`PngCompression` 均操作由 ``flax.nnx.Param``\ （或 JAX ``Array``）组成的字典，包含以下键：
+
+  * ``means``：``[N, 3]`` float32 三维中心坐标，
+  * ``scales``：``[N, 3]`` float32 **对数尺度**\ （渲染前经 ``jnp.exp`` 激活），
+  * ``quats``：``[N, 4]`` float32 ``wxyz`` 四元数，
+  * ``opacities``：``[N]`` float32 **logit 不透明度**\ （渲染前经 ``jax.nn.sigmoid`` 激活），
+  * ``sh0``：``[N, 1, 3]`` float32 0 阶 DC 球谐系数，
+  * ``shN``：``[N, (D+1)^2 - 1, 3]`` float32 高阶球谐系数。
+
+三层执行后端
+------------
+
+``splatax`` 通过环境变量 ``SPLATAX_BACKEND`` 控制全部可微算子的三层独立后端调度：
 
 .. list-table::
    :header-rows: 1
    :widths: 15 25 60
 
-   * - Value
-     - Backend
-     - Behavior
-   * - ``auto`` *(default)*
+   * - 取值
+     - 后端
+     - 行为说明
+   * - ``auto`` *（默认）*
      - Pallas → CuTe DSL → JAX
-     - Uses Pallas Mosaic GPU exclusively on Hopper/Blackwell (``sm_90+``) GPUs, CuTe DSL exclusively on pre-Hopper NVIDIA GPUs, and Pure JAX on CPU or ``float64`` (no per-op cross-GPU fallback; both GPU backends cover the complete operator set).
+     - 在 Hopper / Blackwell（``sm_90+``）GPU 上全部走 Pallas Mosaic GPU，在更早的 NVIDIA GPU 上全部走 CuTe DSL，在 CPU 或 ``float64`` 精度下走纯 JAX（不做逐算子跨 GPU 回退；两套 GPU 后端均实现完整算子集）。
    * - ``pallas``
      - JAX Pallas Mosaic GPU
-     - Forces Pallas Mosaic GPU kernels (``splatax.pallas``).
+     - 强制使用 Pallas Mosaic GPU 算子集（``splatax.pallas``）。
    * - ``cute``
      - NVIDIA CUTLASS CuTe DSL
-     - Forces CuTe DSL kernels (``splatax.kernels``) on CUDA GPUs.
+     - 在 CUDA GPU 上强制使用 CuTe DSL 算子集（``splatax.kernels``）。
    * - ``jax``
-     - Pure JAX Reference
-     - Portable XLA reference (``splatax._impl``), supports CPU and ``float64``.
+     - 纯 JAX 参考实现
+     - 跨平台 XLA 参考实现（``splatax._impl``），支持 CPU 与 ``float64``。
 
-Grain Data Loading & Memory Placement
--------------------------------------
+Grain 数据加载与显存放置
+------------------------
 
-Training data pipelines across :func:`splatax.data.training_frame_dataloader`,
-:meth:`splatax.io_manager.ColmapDataset.to_grain_dataloader`, ``Trainer``,
-``simple_trainer.py``, and ``eval_m360.py`` combine ``grain.samplers.IndexSampler``
-(wrapped with :class:`splatax.data.OffsetIndexSampler` for exact ``start_step`` resume)
-and ``grain.DataLoader``:
+:func:`splatax.data.training_frame_dataloader`、:meth:`splatax.io_manager.ColmapDataset.to_grain_dataloader`、``Trainer``、``simple_trainer.py`` 与 ``eval_m360.py`` 统一使用 ``grain.samplers.IndexSampler``\ （通过 :class:`splatax.data.OffsetIndexSampler` 支持任意 ``start_step`` 断点续训）搭配 ``grain.DataLoader``：
 
-* **Default streaming (``cache_images=False``, ``worker_count=4``)**: Decodes images
-  asynchronously across 4 worker processes via zero-copy shared memory, bypassing the
-  Python GIL with **zero Host RAM image cache** and **zero GPU VRAM** spent storing
-  dataset images.
-* **Optional host caching (``cache_images=True`` or ``"auto"``)**: Pre-decodes compact
-  ``uint8`` RGB buffers into ``pinned_host`` memory (zero GPU VRAM) and serves them
-  in-process (``worker_count=0``).
+* **默认流式加载**\ （``cache_images=False``，``worker_count=4``）：4 个独立工作进程通过零拷贝共享内存异步解码图像，绕开 Python GIL，**不占 Host RAM 图像缓存**，**不占 GPU VRAM**。
+* **可选主机缓存**\ （``cache_images=True`` 或 ``"auto"``）：将紧凑的 ``uint8`` RGB 缓冲区预解码至 ``pinned_host`` 内存（零 GPU 显存占用），进程内直接读取（``worker_count=0``）。
 
-In both modes the image reaches the GPU as ``uint8`` and becomes ``float32 / 255`` there
-(:func:`splatax.data.make_u8_to_f32_transfer`). The training loops read the loader through
-:func:`splatax.data.prefetch_to_device`, which issues each image's copy one step early: the
-copy then runs while the GPU computes the previous step instead of between two steps.
+两种模式下图像均以 ``uint8`` 传至 GPU，在设备端再转换为 ``float32 / 255``\ （:func:`splatax.data.make_u8_to_f32_transfer`）。训练循环通过 :func:`splatax.data.prefetch_to_device` 提前一步发起异步传输，使拷贝与上一步 GPU 计算重叠，避免步间等待。

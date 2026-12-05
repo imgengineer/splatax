@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Sphinx configuration for splatax documentation (Furo theme, matching docs.gsplat.studio)."""
+"""Sphinx configuration for splatax documentation (Simplified Chinese default)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ author = "splatax contributors"
 
 version = _splatax_version if _splatax_version.isalpha() else f"v{_splatax_version}"
 release = _splatax_version
+language = "zh_CN"
 
 # -- General configuration ---------------------------------------------------
 
@@ -79,11 +80,12 @@ autodoc_typehints = "description"
 autodoc_mock_imports = ["cutlass", "cuda", "ncore"]
 add_module_names = False
 
-# -- Options for HTML output (Furo, matching docs.gsplat.studio) -------------
+# -- Options for HTML output (Furo) ------------------------------------------
 
 html_theme = "furo"
 html_title = f"splatax {version}"
 html_static_path = ["assets"]
+html_context = {"doc_lang": "zh"}
 html_theme_options = {
     "light_logo": "splatax-logo.svg",
     "dark_logo": "splatax-logo-dark.svg",

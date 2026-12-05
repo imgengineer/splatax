@@ -1,30 +1,26 @@
-Autonomous Driving: NCore v4 & Spinning LiDAR
-=============================================
+自动驾驶：NCore v4 与旋转激光雷达
+=================================
 
 .. currentmodule:: splatax
 
-``splatax`` natively supports multi-camera autonomous driving captures with non-pinhole
-lenses (F-Theta, fisheye, OpenCV distortion), rolling shutter compensation, and spinning
-LiDAR supervision using **3DGUT / Eval3D** :cite:p:`wu20253dgut`.
+``splatax`` 基于 **3DGUT / Eval3D** :cite:p:`wu20253dgut` 原生支持多相机自动驾驶采集数据，涵盖非针孔镜头（F-Theta、鱼眼、OpenCV 畸变）、卷帘快门补偿以及旋转激光雷达（Spinning LiDAR）监督训练。
 
-Installing Optional NCore Dependencies
---------------------------------------
+安装可选 NCore 依赖
+-------------------
 
 .. code-block:: bash
 
    uv sync --extra ncore
-   # or: pip install -e ".[ncore]"
+   # 或：pip install -e ".[ncore]"
 
-Training with ``examples/av_trainer.py``
-----------------------------------------
+使用 ``examples/av_trainer.py`` 训练
+------------------------------------
 
-``examples/av_trainer.py`` trains multi-camera F-Theta 3DGUT scenes jointly with native
-rolling-shutter LiDAR rendering supervision (``--lidar-render``), sky and dynamic-object
-masking, 3DGS-MCMC, and PandaSet NPZ support:
+``examples/av_trainer.py`` 支持多相机 F-Theta 3DGUT 与原生卷帘快门 LiDAR 渲染联合监督（``--lidar-render``）、天空与动态目标掩码、3DGS-MCMC 以及 PandaSet NPZ 数据格式：
 
 .. code-block:: bash
 
-   # NCore v4 sequence with multi-camera F-Theta + spinning LiDAR supervision + MCMC
+   # NCore v4 序列：多相机 F-Theta + 旋转激光雷达渲染监督 + MCMC
    uv run python examples/av_trainer.py \
        --scene /path/to/ncore_scene/meta.json \
        --downscale 4 --max-steps 30000 \
@@ -32,16 +28,15 @@ masking, 3DGS-MCMC, and PandaSet NPZ support:
        --lidar-render --lidar-render-subsample 16 --lidar-render-weight 0.5 \
        --result-dir results/av_ncore
 
-   # Evaluate a saved checkpoint
+   # 评估已保存检查点
    uv run python examples/av_trainer.py \
        --scene /path/to/ncore_scene/meta.json \
        --ckpt results/av_ncore/ckpts/step_030000
 
-Training NCore v4 with ``examples/simple_trainer.py``
------------------------------------------------------
+使用 ``examples/simple_trainer.py`` 训练 NCore v4
+-------------------------------------------------
 
-``examples/simple_trainer.py`` also accepts ``--data_type ncore`` directly (automatically
-enabling 3DGUT / Eval3D for F-Theta and distorted cameras):
+``examples/simple_trainer.py`` 同样支持直接传入 ``--data_type ncore``\ （面对 F-Theta 与畸变相机时自动开启 3DGUT / Eval3D）：
 
 .. code-block:: bash
 
@@ -53,12 +48,10 @@ enabling 3DGUT / Eval3D for F-Theta and distorted cameras):
        --ncore_rolling_shutter \
        --max_steps 30000
 
-Native Spinning LiDAR Rendering API
------------------------------------
+原生旋转激光雷达渲染 API
+------------------------
 
-``splatax`` renders row-offset structured spinning LiDAR scans directly via
-:func:`rasterization` with ``camera_model="lidar"`` and
-:class:`RowOffsetStructuredSpinningLidarModelParametersExt`:
+在 :func:`rasterization` 中指定 ``camera_model="lidar"`` 并传入 :class:`RowOffsetStructuredSpinningLidarModelParametersExt`，即可直接渲染行偏移结构化旋转激光雷达扫描：
 
 .. code-block:: python
 

@@ -1,25 +1,28 @@
-# Evaluation
+**简体中文** | [English](eval_en.md)
+
+<!-- sphinx-start -->
+# 性能评估
 
 ## 3DGS
 
-Performance on [Mip-NeRF 360 Captures](https://jonbarron.info/mipnerf360/) (averaged over 7 scenes: `bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`):
+[Mip-NeRF 360](https://jonbarron.info/mipnerf360/) 7 场景均值（`bicycle`、`bonsai`、`counter`、`garden`、`kitchen`、`room`、`stump`）：
 
-| Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ | #GS (M) |
+| 方法 | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | 训练显存 (GB) ↓ | 训练耗时 ↓ | 高斯数 (M) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` *(TITAN RTX)* | 27.23 | 0.829 | 0.204 | 7.73 | 6m06s *(366 s)* | 2.37 |
 | `gsplat-7k` *(TITAN RTX)* | 27.21 | 0.831 | 0.202 | 4.14 | 5m35s *(335 s)* | 2.39 |
-| **`splatax-7k` *(RTX 5090, 1 GPU)*** | **27.11** | **0.830** | **0.209** | **2.34** | **0m31s *(30.9 s)*** | **2.24** |
+| **`splatax-7k` *(RTX 5090, 单卡)*** | **27.11** | **0.830** | **0.209** | **2.34** | **0m31s *(30.9 s)*** | **2.24** |
 | `inria-30k` *(TITAN RTX)* | 28.95 | 0.870 | 0.138 | 8.95 | 37m13s *(2233 s)* | 3.19 |
 | `gsplat-30k (1 GPU)` *(TITAN RTX)* | 28.95 | 0.870 | 0.135 | 5.58 | 35m50s *(2150 s)* | 3.25 |
 | **`splatax-30k (1 GPU)` *(RTX 5090)*** | **28.96** | **0.870** | **0.141** | **3.15** | **2m21s *(141.3 s)*** | **3.02** |
 
-This repo comes with a standalone script ([`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py)) that reproduces [Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) and upstream [`gsplat`](https://docs.gsplat.studio/main/tests/eval.html) with matching PSNR, SSIM, LPIPS, and converged Gaussian counts. Powered by `splatax`'s standalone Pallas Mosaic GPU kernels, zero-copy `donate_argnums` steps, and on-device bucketed densification, 30k training uses **44% less peak GPU memory** than `gsplat-30k` (`3.15 GB` vs `5.58 GB`, beating `gsplat` on all 7 scenes at both 7k and 30k) and **65% less** than `inria-30k`, while finishing in **2m21s** (`141.3 s`) with **1.98 ms/img** (310–939 FPS) validation rendering.
+本仓库提供独立评测脚本 [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py)，可完整复现 [Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) 在 PSNR、SSIM、LPIPS 与收敛高斯数上的表现。依托独立的 Pallas Mosaic GPU 核函数、零拷贝 `donate_argnums` 训练步与设备端分桶致密化，30k 步训练峰值显存较 `gsplat-30k` 降低 **44%**（`3.15 GB` vs `5.58 GB`，7k 与 30k 在全部 7 个场景上均更低）、较 `inria-30k` 降低 **65%**，单场景平均 **2m21s**（`141.3 s`）完成训练，验证集渲染速度达 **1.98 ms/张**（310–939 FPS）。
 
-### Feature Ablation
+### 特性消融实验
 
-Evaluation of features provided in `splatax` on Mip-NeRF 360 (30k steps, averaged over 7 scenes). We ablate default settings, `absgrad` (`grow_grad2d=0.0006`), `antialiased`, and `mcmc` (`init_opacity=0.5`, `init_scale=0.1`, `opacity_reg=0.01`, `scale_reg=0.01`). Upstream `gsplat` numbers were obtained on an NVIDIA A100; `splatax` numbers were obtained on an NVIDIA GeForce RTX 5090 (`SPLATAX_BACKEND=auto`, Pallas Mosaic GPU).
+在 Mip-NeRF 360（30k 步，7 场景均值）上对 `splatax` 提供的训练特性进行消融，覆盖默认配置、`absgrad`（`grow_grad2d=0.0006`）、`antialiased` 以及 `mcmc`（`init_opacity=0.5`、`init_scale=0.1`、`opacity_reg=0.01`、`scale_reg=0.01`）。参考 `gsplat` 数据测自 NVIDIA A100，`splatax` 数据测自 NVIDIA GeForce RTX 5090（`SPLATAX_BACKEND=auto`，Pallas Mosaic GPU）。
 
-| Feature | splatax PSNR | gsplat PSNR | splatax SSIM | gsplat SSIM | splatax LPIPS | gsplat LPIPS | splatax #GS | gsplat #GS | splatax Mem (GB) | gsplat Mem | splatax Time (min) | gsplat Time (A100 min) |
+| 特性配置 | splatax PSNR | gsplat PSNR | splatax SSIM | gsplat SSIM | splatax LPIPS | gsplat LPIPS | splatax 高斯数 | gsplat 高斯数 | splatax 显存 (GB) | gsplat 显存 | splatax 耗时 (min) | gsplat 耗时 (A100 min) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **default settings** | **28.96** | 29.00 | **0.870** | 0.87 | **0.141** | 0.14 | **3,018,111** | 3,237,318 | **3.15** | 5.62 | **2.35** | 19.39 |
 | **absgrad** | **29.10** | 29.11 | **0.878** | 0.88 | **0.126** | 0.12 | **2,534,872** | 2,465,986 | **2.67** | 4.40 | **2.15** | 18.10 |
@@ -30,13 +33,13 @@ Evaluation of features provided in `splatax` on Mip-NeRF 360 (30k steps, average
 | **absgrad & antialiased** | **29.14** | 29.14 | **0.878** | 0.88 | **0.127** | 0.13 | **2,824,633** | 2,563,156 | **2.99** | 4.57 | **2.17** | 18.43 |
 | **mcmc & antialiased** | **28.79** | 29.23 | **0.859** | 0.87 | **0.165** | 0.14 | **1,000,000** | 1,000,000 | **1.21** | 2.00 | **1.30** | 15.75 |
 
-Across all 8 rows, `splatax` uses **35–44% less peak GPU memory** than `gsplat` and trains **8.2–12.1× faster** than the A100 baseline. On `mcmc`, the fused `Trainer` uses visibility-gated `SelectiveAdam` by default, so `opacity_reg` / `scale_reg` decay applies only to Gaussians visible in the current camera frustum rather than all Gaussians as in dense `torch.optim.Adam`; this slightly slows background relocation on 360° outdoor captures (`-0.23` to `-0.29 dB` on 7-scene mean; indoor `bonsai` at 2M reaches `32.88 dB`).
+在全部 8 组配置中，`splatax` 的峰值显存较 `gsplat` 降低 **35–44%**，训练速度较 A100 基线快 **8.2–12.1×**。在 `mcmc` 模式下，融合 `Trainer` 默认使用可见性门控 `SelectiveAdam`，`opacity_reg` 与 `scale_reg` 衰减仅作用于当前相机视锥内可见的高斯而非全量高斯，因此在 360° 室外场景上背景重定位略慢（7 场景均值相差 `-0.23` 至 `-0.29 dB`；室内 `bonsai` 2M 达 `32.88 dB`）。
 
-### Trains Faster with Less GPU Memory
+### 更快的训练速度与更低显存
 
-#### Train Mem (GB) ↓
+#### 训练显存 (GB) ↓
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` | 7.86 | 7.61 | 6.47 | 8.99 | 8.08 | 7.88 | 7.23 | 7.73 |
 | `gsplat-7k` | 6.10 | 2.20 | 1.93 | 7.57 | 2.89 | 2.04 | 6.25 | 4.14 |
@@ -45,9 +48,9 @@ Across all 8 rows, `splatax` uses **35–44% less peak GPU memory** than `gsplat
 | `gsplat-30k` | 10.58 | 2.29 | 2.23 | 9.88 | 3.17 | 2.79 | 8.10 | 5.58 |
 | **`splatax-30k`** | **5.54** | **1.57** | **1.35** | **4.94** | **2.05** | **1.68** | **4.93** | **3.15** |
 
-#### Train Time (s) ↓
+#### 训练耗时 (s) ↓
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` | 336 | 340 | 364 | 427 | 436 | 336 | 321 | 365.7 |
 | `gsplat-7k` | 319 | 299 | 318 | 415 | 389 | 301 | 304 | 335.0 |
@@ -56,11 +59,11 @@ Across all 8 rows, `splatax` uses **35–44% less peak GPU memory** than `gsplat
 | `gsplat-30k` | 2964 | 1422 | 1621 | 3013 | 2020 | 1708 | 2299 | 2149.6 |
 | **`splatax-30k`** | **207.5** | **83.9** | **96.5** | **218.6** | **138.5** | **91.1** | **153.0** | **141.3** |
 
-### Reproduced Metrics
+### 复现指标明细
 
 #### PSNR ↑
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` | 23.59 | 29.75 | 27.21 | 26.13 | 29.02 | 29.26 | 25.64 | 27.23 |
 | `gsplat-7k` | 23.71 | 29.66 | 27.14 | 26.30 | 28.86 | 29.21 | 25.62 | 27.21 |
@@ -71,7 +74,7 @@ Across all 8 rows, `splatax` uses **35–44% less peak GPU memory** than `gsplat
 
 #### SSIM ↑
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` | 0.662 | 0.921 | 0.877 | 0.824 | 0.902 | 0.893 | 0.721 | 0.829 |
 | `gsplat-7k` | 0.668 | 0.922 | 0.878 | 0.833 | 0.902 | 0.893 | 0.720 | 0.831 |
@@ -82,7 +85,7 @@ Across all 8 rows, `splatax` uses **35–44% less peak GPU memory** than `gsplat
 
 #### LPIPS (alex) ↓
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` | 0.329 | 0.164 | 0.207 | 0.130 | 0.125 | 0.219 | 0.254 | 0.204 |
 | `gsplat-7k` | 0.324 | 0.162 | 0.206 | 0.123 | 0.127 | 0.217 | 0.253 | 0.202 |
@@ -91,9 +94,9 @@ Across all 8 rows, `splatax` uses **35–44% less peak GPU memory** than `gsplat
 | `gsplat-30k` | 0.172 | 0.132 | 0.154 | 0.075 | 0.094 | 0.164 | 0.153 | 0.135 |
 | **`splatax-30k`** | 0.186 | 0.136 | 0.156 | 0.080 | 0.097 | 0.176 | 0.160 | **0.141** |
 
-#### Number of GSs (M)
+#### 高斯数 (M)
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` | 3.57 | 1.16 | 1.01 | 4.33 | 1.63 | 1.11 | 3.75 | 2.37 |
 | `gsplat-7k` | 3.62 | 1.17 | 1.02 | 4.48 | 1.63 | 1.11 | 3.71 | 2.39 |
@@ -102,57 +105,57 @@ Across all 8 rows, `splatax` uses **35–44% less peak GPU memory** than `gsplat
 | `gsplat-30k` | 6.26 | 1.25 | 1.21 | 5.84 | 1.79 | 1.59 | 4.81 | 3.25 |
 | **`splatax-30k`** | 5.26 | 1.43 | 1.24 | 5.10 | 1.86 | 1.48 | 4.75 | **3.02** |
 
-> **Note**: Evaluations for `splatax` are conducted on a single **NVIDIA GeForce RTX 5090 (32 GB)** at commit `21cc8b2` using the default `SPLATAX_BACKEND=auto` (**Pallas Mosaic GPU** standalone backend on `sm_120a`, `use_jit=True`, `use_bucketing=True`, `adaptive_max_isects=True`). Dataset protocol matches upstream `gsplat/examples/benchmarks/basic.sh` and `mcmc.sh`: outdoor scenes (`bicycle`, `garden`, `stump`) at `factor=4`, indoor scenes (`bonsai`, `counter`, `kitchen`, `room`) at `factor=2`, `normalize=True`, `test_every=8`, `scene_scale = parser.scene_scale * 1.1`, `sh_degree=3`, `sh_degree_interval=1000`, `means_lr=1.6e-4 -> 1.6e-6`. Every scene runs in isolated `--mode train` and `--mode eval` subprocesses so `Train Mem` (`memory_stats()["peak_bytes_in_use"]`) and `Train Time` exclude validation and LPIPS overhead. LPIPS is evaluated with standard pretrained AlexNet weights (`LPIPS(net="alex", backend="pretrained")`, verified within `5.8e-5` of `torchmetrics.image.lpip.LearnedPerceptualImagePatchSimilarity(net_type="alex", normalize=True)`). Upstream `inria-*` and `gsplat-*` baselines are copied verbatim from [`gsplat` `eval.rst`](https://docs.gsplat.studio/main/tests/eval.html) (3DGS measured on TITAN RTX; Feature Ablation measured on A100).
+> **说明**：`splatax` 评测均在单卡 **NVIDIA GeForce RTX 5090 (32 GB)**、commit `21cc8b2` 上使用默认 `SPLATAX_BACKEND=auto`（`sm_120a` 上为独立 **Pallas Mosaic GPU** 后端，`use_jit=True`、`use_bucketing=True`、`adaptive_max_isects=True`）测得。数据集协议为室外场景（`bicycle`、`garden`、`stump`）4 倍降采样、室内场景（`bonsai`、`counter`、`kitchen`、`room`）2 倍降采样，`normalize=True`、`test_every=8`、`scene_scale = parser.scene_scale * 1.1`、`sh_degree=3`、`sh_degree_interval=1000`、`means_lr=1.6e-4 -> 1.6e-6`。每个场景的 `--mode train` 与 `--mode eval` 在独立子进程运行，确保训练显存（`memory_stats()["peak_bytes_in_use"]`）与训练耗时不受验证渲染与 LPIPS 影响。LPIPS 使用标准预训练 AlexNet 权重（`LPIPS(net="alex", backend="pretrained")`，与 `torchmetrics` AlexNet LPIPS 误差在 `5.8e-5` 以内）。参考 `inria-*` 与 `gsplat-*` 数据来自公开基准报告（3DGS 为 TITAN RTX；特性消融为 A100）。
 >
-> **Run-to-Run Variation**: Every cell is a single run (`seed=42`), and GPU training is not bit-reproducible. Repeated runs show tight repeatability on some scenes (`default` / `garden`: `27.24`–`27.31 dB` over 7 runs) and wider spread on others (`default` / `kitchen`: `30.31`–`31.41 dB` over 21 runs, median `31.14`; `absgrad` / `bonsai`: `31.07`–`32.08 dB` over 25 runs, median `31.75`). The `kitchen` value in the table above (`31.16 dB`) matches both `gsplat-30k` and the repeated-run median.
+> **重复运行波动**：表格中每个单元格为单次运行结果（`seed=42`），GPU 并行原子累加不保证逐位确定性。重复运行统计表明，部分场景方差极小（`default` / `garden` 7 次运行位于 `27.24`–`27.31 dB`），部分场景波动较宽（`default` / `kitchen` 21 次运行位于 `30.31`–`31.41 dB`，中位数 `31.14`；`absgrad` / `bonsai` 25 次运行位于 `31.07`–`32.08 dB`，中位数 `31.75`）。
 
 ---
 
 ## 2DGS
 
-Matches upstream `simple_trainer_2dgs.py` (`prune_opa=0.05`, `near_plane=0.2`, `far_plane=200.0`; regularized mode enables `normal_loss_weight=0.05` after step 7,000 and `dist_loss_weight=0.01` after step 3,000).
+评估配置采用 `prune_opa=0.05`、`near_plane=0.2`、`far_plane=200.0`；正则化模式在第 7,000 步后启用 `normal_loss_weight=0.05`，在第 3,000 步后启用 `dist_loss_weight=0.01`。
 
-### No Regularization
+### 无正则化
 
-Performance on [Mip-NeRF 360 Captures](https://jonbarron.info/mipnerf360/) (30k steps, averaged over 7 scenes):
+[Mip-NeRF 360](https://jonbarron.info/mipnerf360/) 7 场景均值（30k 步）：
 
-| Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ | #GS (M) |
+| 方法 | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | 训练显存 (GB) ↓ | 训练耗时 ↓ | 高斯数 (M) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-30k` *(RTX 4090)* | 28.73 | 0.860 | 0.148 | 3.73 | 22m16s *(1336 s)* | 1.93 |
-| `gsplat-30k` *(RTX 4090)* | 28.76 | 0.867 *(0.864 per-scene avg)* | 0.145 | 3.70 | 15m44s *(944 s)* | 1.90 |
+| `gsplat-30k` *(RTX 4090)* | 28.76 | 0.867 *(分场景均值 0.864)* | 0.145 | 3.70 | 15m44s *(944 s)* | 1.90 |
 | **`splatax-30k` *(RTX 5090)*** | **28.80** | **0.864** | **0.148** | **3.37** | **3m32s *(212.1 s)*** | **2.50** |
 
-### With Normal Consistency and Distortion Regularization
+### 法线一致性与畸变正则化
 
-| Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ | #GS (M) |
+| 方法 | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | 训练显存 (GB) ↓ | 训练耗时 ↓ | 高斯数 (M) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-30k` *(RTX 4090)* | 28.05 | 0.848 | 0.186 | 3.76 | 22m06s | — |
 | `gsplat-30k` *(RTX 4090)* | 27.80 | 0.842 | 0.169 | 3.61 | 16m44s | — |
 | **`splatax-30k` *(RTX 5090)*** | **28.48** | **0.861** | **0.152** | **2.90** | **3m36s *(216.2 s)*** | **2.38** |
 
-### Runtime and GPU Memory
+### 训练耗时与显存
 
-#### Train Mem (GB) ↓
+#### 训练显存 (GB) ↓
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-30k` | 6.74 | 2.27 | 2.06 | 4.79 | 2.25 | 2.40 | 5.58 | 3.73 |
 | `gsplat-30k` | 6.89 | 2.19 | 1.93 | 4.48 | 2.14 | 2.30 | 6.00 | 3.70 |
 | **`splatax-30k`** | **6.16** | 2.81 | **1.24** | **4.19** | 2.58 | **1.40** | **5.17** | **3.37** |
 
-#### Train Time (s) ↓
+#### 训练耗时 (s) ↓
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-30k` | 1463 | 1237 | 1318 | 1298 | 1422 | 1314 | 1252 | 1329.1 |
 | `gsplat-30k` | 1231 | 788 | 803 | 985 | 828 | 789 | 1057 | 925.9 |
 | **`splatax-30k`** | **463.2** | **125.5** | **126.6** | **279.9** | **148.9** | **133.5** | **207.1** | **212.1** |
 
-### Reproduced Metrics (2DGS No Regularization)
+### 复现指标明细（2DGS 无正则化）
 
 #### PSNR ↑
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-30k` | 24.92 | 31.87 | 28.78 | 26.88 | 31.08 | 31.21 | 26.36 | 28.73 |
 | `gsplat-30k` | 24.97 | 31.94 | 28.76 | 26.95 | 31.08 | 31.27 | 26.37 | 28.76 |
@@ -160,7 +163,7 @@ Performance on [Mip-NeRF 360 Captures](https://jonbarron.info/mipnerf360/) (30k 
 
 #### SSIM ↑
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-30k` | 0.741 | 0.937 | 0.899 | 0.847 | 0.921 | 0.914 | 0.760 | 0.860 |
 | `gsplat-30k` | 0.764 | 0.937 | 0.899 | 0.849 | 0.921 | 0.915 | 0.761 | 0.864 |
@@ -168,40 +171,40 @@ Performance on [Mip-NeRF 360 Captures](https://jonbarron.info/mipnerf360/) (30k 
 
 #### LPIPS (alex) ↓
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-30k` | 0.199 | 0.136 | 0.164 | 0.093 | 0.101 | 0.172 | 0.168 | 0.148 |
 | `gsplat-30k` | 0.189 | 0.134 | 0.162 | 0.091 | 0.101 | 0.169 | 0.166 | 0.145 |
 | **`splatax-30k`** | 0.187 | 0.139 | 0.170 | 0.089 | 0.108 | 0.176 | 0.169 | **0.148** |
 
-#### Number of GSs (M)
+#### 高斯数 (M)
 
-| Method | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | Mean |
+| 方法 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-30k` | 3.97 | 0.91 | 0.72 | 2.79 | 0.85 | 1.01 | 3.27 | 1.93 |
 | `gsplat-30k` | 3.88 | 0.92 | 0.73 | 2.49 | 0.87 | 1.03 | 3.40 | 1.90 |
 | **`splatax-30k`** | 5.90 | 1.02 | 0.74 | 3.68 | 0.90 | 1.03 | 4.22 | **2.50** |
 
-> **Note**: Upstream `inria-30k` and `gsplat-30k` 2DGS baselines were evaluated on an NVIDIA RTX 4090. `splatax-30k` 2DGS evaluations were conducted on an NVIDIA RTX 5090 at commit `21cc8b2` (`SPLATAX_BACKEND=auto`, Pallas Mosaic GPU); the complete 70-run suite across all 10 configurations takes **2.77 h** (`9,983 s`) of training time in total.
+> **说明**：参考 `inria-30k` 与 `gsplat-30k` 的 2DGS 数据测自 NVIDIA RTX 4090；`splatax-30k` 2DGS 测自 NVIDIA RTX 5090（commit `21cc8b2`，`SPLATAX_BACKEND=auto`，Pallas Mosaic GPU）。全套 10 组配置共 70 次 30k 训练总耗时为 **2.77 小时**（`9,983 s`）。
 
 ---
 
-## Reproducing These Results
+## 复现方式
 
-All tables above can be reproduced directly with [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py) (commit `21cc8b2`):
+以上全部表格均可由 [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py) 直接复现（commit `21cc8b2`）：
 
 ```bash
-# 1. Run 3DGS Default (7k & 30k across all 7 Mip-NeRF 360 scenes)
+# 1. 运行 3DGS Default（全部 7 个 Mip-NeRF 360 场景的 7k 与 30k）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run python examples/benchmarks/eval_m360.py \
   --mode run-configs --configs default \
   --data-root /path/to/MipNerf360 --out-dir results/m360_eval
 
-# 2. Run the entire 70-run suite (3DGS Default + 7 Feature Ablations + 2DGS No-Reg & Reg)
+# 2. 运行完整 70 组评测套件（3DGS Default + 7 组特性消融 + 2DGS 无正则/带正则）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run python examples/benchmarks/eval_m360.py \
   --mode run-configs --skip-existing \
   --data-root /path/to/MipNerf360 --out-dir results/m360_eval
 
-# 3. Print / regenerate Markdown tables from saved JSON stats
+# 3. 从已保存的 JSON 统计重新生成 Markdown 表格
 uv run python examples/benchmarks/eval_m360.py \
   --mode report --out-dir results/m360_eval
 ```

@@ -1,0 +1,94 @@
+Fit a COLMAP Capture
+====================
+
+.. currentmodule:: splatax
+
+``splatax`` provides both an easy-to-hack standalone training script
+(``examples/simple_trainer.py``) and the fused zero-copy CLI trainer
+(``splatax-train``) for reconstructing 3DGS, 2DGS, and 3DGUT scenes from COLMAP
+captures.
+
+Quick Training with ``splatax-train``
+-------------------------------------
+
+``splatax-train`` runs the full compiled :class:`splatax.training.Trainer` with
+quarter-octave capacity bucketing, fused 6-tensor :class:`SelectiveAdam`, exponential
+``means_lr`` decay, optional Orbax checkpoints, and 4-worker Grain streaming:
+
+.. code-block:: bash
+
+   # 3DGS Default on a Mip-NeRF 360 scene (e.g., garden at 4x downscale)
+   uv run splatax-train /path/to/360_v2/garden \
+       --factor 4 --normalize --test-every 8 \
+       --mode 3dgs --strategy default \
+       --means-lr-final 1.6e-6 \
+       --steps 30000 \
+       --checkpoint-dir results/garden/ckpts \
+       --output results/garden/splats.ply
+
+   # 3DGS-MCMC with appearance compensation (Bilateral Grid or PPISP) and pose opt
+   uv run splatax-train /path/to/360_v2/garden \
+       --factor 4 --normalize --test-every 8 \
+       --strategy mcmc --post-processing bilateral_grid --pose-opt \
+       --steps 30000 --output results/garden_mcmc.ply
+
+   # 2DGS surfel reconstruction
+   uv run splatax-train /path/to/360_v2/garden \
+       --factor 4 --normalize --test-every 8 \
+       --mode 2dgs --steps 30000 --output results/garden_2dgs.ply
+
+Standalone ``examples/simple_trainer.py``
+-----------------------------------------
+
+For research prototyping, run ``examples/simple_trainer.py`` directly. Omitting
+``--data_dir`` runs a self-contained synthetic multi-view scene:
+
+.. code-block:: bash
+
+   # COLMAP scene with DefaultStrategy and Bilateral Grid
+   uv run python examples/simple_trainer.py \
+       --data_dir /path/to/360_v2/garden --resolution 4 \
+       --normalize --test_every 8 --max_steps 30000 \
+       --means_lr_final 1.6e-6 --use_bilateral_grid \
+       --result_dir results/garden --save_ply
+
+   # 3DGS-MCMC + PNG compression export + Orbax checkpoint save/resume
+   uv run python examples/simple_trainer.py \
+       --data_dir /path/to/360_v2/garden --resolution 4 \
+       --strategy mcmc --normalize --test_every 8 --max_steps 30000 \
+       --checkpoint_dir results/garden/ckpts --compress_png
+
+   # Resume from an Orbax checkpoint
+   uv run python examples/simple_trainer.py \
+       --data_dir /path/to/360_v2/garden --resolution 4 \
+       --resume_from results/garden/ckpts/step_007000 --max_steps 30000
+
+   # 2DGS standalone script (normal consistency + distortion regularization)
+   uv run python examples/simple_trainer_2dgs.py --max_steps 500
+
+Data Loading Options (Grain 4-Worker Streaming vs. Host Cache)
+--------------------------------------------------------------
+
+All COLMAP trainers use ``grain.samplers.IndexSampler`` + ``grain.DataLoader`` and
+default to **4 multiprocessing workers** with **zero image caching** in Host RAM or GPU
+VRAM:
+
+* ``--num-workers 4`` / ``--num_workers 4`` *(default)*: Streams and decodes images from
+  disk across 4 worker processes in parallel with GPU training.
+* ``--cache-images true`` / ``--cache_images true``: Pre-decodes compact ``uint8`` RGB
+  images into CUDA ``pinned_host`` memory (zero GPU VRAM) for repeated multi-epoch runs.
+* ``--cache-images auto``: Automatically caches in ``pinned_host`` when estimated decoded
+  size fits under ``DEFAULT_AUTO_CACHE_MAX_BYTES`` (4 GiB), otherwise streams from disk.
+
+Interactive Viewer
+------------------
+
+Inspect any exported ``.ply`` file in your browser with Viser:
+
+.. code-block:: bash
+
+   uv run splatax-view results/garden/splats.ply --scene /path/to/360_v2/garden
+   # Or via the standalone viewer script
+   uv run python examples/simple_viewer.py --ply results/garden/splats.ply --mode 3dgs
+
+See :doc:`../tests/eval` for full Mip-NeRF 360 7-scene accuracy, memory, and timing tables.
