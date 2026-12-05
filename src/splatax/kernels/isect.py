@@ -14,7 +14,7 @@ from jax import Array
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, bits_for_count
 from . import half2
-from .pair_sort import sort_pairs_by_tile
+from .pair_sort import compact_sort_scan_by_depth, sort_pairs_by_tile
 
 
 def _bucket_pairs(n: int) -> int:
@@ -457,6 +457,7 @@ def _emit_tiles_kernel(
     order: cute.Tensor,  # [n_entries] i32 (or [1] when ordered=False)
     counts_ord: cute.Tensor,
     end_offsets_ord: cute.Tensor,
+    vis_count: cute.Tensor,  # [1] i32 (used when has_vis_count=True)
     out_tile_keys: cute.Tensor,
     out_fids: cute.Tensor,
     n_entries: int,
@@ -469,149 +470,156 @@ def _emit_tiles_kernel(
     tile_n_bits: int,
     max_pairs: int,
     use_accutile: cutlass.Constexpr,
+    has_vis_count: cutlass.Constexpr,
 ):
     """Warp-staged coalesced & large-Gaussian cooperative tile pair emitter."""
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
-    lane = tid & 31
-    warp = tid >> 5
-    j = bidx * _EMIT_THREADS + tid
-
-    smem = SmemAllocator()
-    s_keys = smem.allocate_tensor(
-        out_tile_keys.element_type,
-        cute.make_layout(_EMIT_WARPS * _EMIT_WCAP),
-        byte_alignment=16,
+    eff_n = (
+        cute.min(cute.max(vis_count[0], cutlass.Int32(0)), cutlass.Int32(n_entries))
+        if cutlass.const_expr(has_vis_count)
+        else cutlass.Int32(n_entries)
     )
-    s_fids = smem.allocate_tensor(
-        cutlass.Int32, cute.make_layout(_EMIT_WARPS * _EMIT_WCAP), byte_alignment=16
-    )
-    w_sm = warp * _EMIT_WCAP
+    if bidx * _EMIT_THREADS < eff_n:
+        lane = tid & 31
+        warp = tid >> 5
+        j = bidx * _EMIT_THREADS + tid
 
-    cnt = cutlass.Int32(0)
-    end_off = cutlass.Int32(0)
-    if j < n_entries:
-        cnt = counts_ord[j]
-        end_off = end_offsets_ord[j]
-    else:
-        end_off = end_offsets_ord[n_entries - 1]
-    offset = end_off - cnt
+        smem = SmemAllocator()
+        s_keys = smem.allocate_tensor(
+            out_tile_keys.element_type,
+            cute.make_layout(_EMIT_WARPS * _EMIT_WCAP),
+            byte_alignment=16,
+        )
+        s_fids = smem.allocate_tensor(
+            cutlass.Int32, cute.make_layout(_EMIT_WARPS * _EMIT_WCAP), byte_alignment=16
+        )
+        w_sm = warp * _EMIT_WCAP
 
-    active_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(cnt > 0))
-    if active_mask != cutlass.Uint32(0):
-        w_start = cute.arch.shuffle_sync(offset, 0)
-        w_end = cute.arch.shuffle_sync(end_off, 31)
-        w_total = w_end - w_start
-        if w_total > 0 and w_start < max_pairs:
-            i_val = cutlass.Int32(0)
-            if cnt > 0:
-                i_val = order[j] if cutlass.const_expr(ordered) else j
-            large_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(cnt > 32))
-            if large_mask == cutlass.Uint32(0) and w_total <= _EMIT_WCAP:
+        cnt = cutlass.Int32(0)
+        end_off = cutlass.Int32(0)
+        if j < eff_n:
+            cnt = counts_ord[j]
+            end_off = end_offsets_ord[j]
+        else:
+            end_off = end_offsets_ord[eff_n - 1]
+        offset = end_off - cnt
+
+        active_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(cnt > 0))
+        if active_mask != cutlass.Uint32(0):
+            w_start = cute.arch.shuffle_sync(offset, 0)
+            w_end = cute.arch.shuffle_sync(end_off, 31)
+            w_total = w_end - w_start
+            if w_total > 0 and w_start < max_pairs:
+                i_val = cutlass.Int32(0)
                 if cnt > 0:
-                    _emit_one_to_buf(
-                        means2d,
-                        radii,
-                        conics,
-                        opacities,
-                        img_ids,
-                        i_val,
-                        w_sm + (offset - w_start),
-                        w_sm + _EMIT_WCAP,
-                        s_keys,
-                        s_fids,
-                        n_gauss_per_img,
-                        packed,
-                        tile_size,
-                        tile_width,
-                        tile_height,
-                        tile_n_bits,
-                        use_accutile,
-                    )
-                cute.arch.sync_warp()
-                p = lane
-                while p < w_total:
-                    slot = w_start + p
-                    if slot >= 0 and slot < max_pairs:
-                        out_tile_keys[slot] = s_keys[w_sm + p]
-                        out_fids[slot] = s_fids[w_sm + p]
-                    p += 32
-            else:
-                q = cutlass.Int32(0)
-                while q < 4:
-                    l0 = q * 8
-                    l1 = l0 + 8
-                    q_act = (active_mask >> cutlass.Uint32(l0)) & cutlass.Uint32(0xFF)
-                    if q_act != cutlass.Uint32(0):
-                        q_start = cute.arch.shuffle_sync(offset, l0)
-                        q_end = cute.arch.shuffle_sync(end_off, l1 - 1)
-                        q_tot = q_end - q_start
-                        if q_tot > 0 and q_start < max_pairs:
-                            q_large = (large_mask >> cutlass.Uint32(l0)) & cutlass.Uint32(0xFF)
-                            if q_large == cutlass.Uint32(0):
-                                if lane >= l0 and lane < l1 and cnt > 0:
-                                    _emit_one_to_buf(
-                                        means2d,
-                                        radii,
-                                        conics,
-                                        opacities,
-                                        img_ids,
-                                        i_val,
-                                        w_sm + (offset - q_start),
-                                        w_sm + _EMIT_WCAP,
-                                        s_keys,
-                                        s_fids,
-                                        n_gauss_per_img,
-                                        packed,
-                                        tile_size,
-                                        tile_width,
-                                        tile_height,
-                                        tile_n_bits,
-                                        use_accutile,
-                                    )
-                                cute.arch.sync_warp()
-                                p = lane
-                                while p < q_tot:
-                                    slot = q_start + p
-                                    if slot >= 0 and slot < max_pairs:
-                                        out_tile_keys[slot] = s_keys[w_sm + p]
-                                        out_fids[slot] = s_fids[w_sm + p]
-                                    p += 32
-                                cute.arch.sync_warp()
-                            else:
-                                rem = q_act
-                                while rem != cutlass.Uint32(0):
-                                    lsb = rem & (cutlass.Uint32(0) - rem)
-                                    bit = cutlass.Int32(cute.arch.popc(lsb - cutlass.Uint32(1)))
-                                    src_l = l0 + bit
-                                    i_l = cute.arch.shuffle_sync(i_val, src_l)
-                                    off_l = cute.arch.shuffle_sync(offset, src_l)
-                                    if off_l < max_pairs:
-                                        _emit_one_coop(
+                    i_val = order[j] if cutlass.const_expr(ordered) else j
+                large_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(cnt > 32))
+                if large_mask == cutlass.Uint32(0) and w_total <= _EMIT_WCAP:
+                    if cnt > 0:
+                        _emit_one_to_buf(
+                            means2d,
+                            radii,
+                            conics,
+                            opacities,
+                            img_ids,
+                            i_val,
+                            w_sm + (offset - w_start),
+                            w_sm + _EMIT_WCAP,
+                            s_keys,
+                            s_fids,
+                            n_gauss_per_img,
+                            packed,
+                            tile_size,
+                            tile_width,
+                            tile_height,
+                            tile_n_bits,
+                            use_accutile,
+                        )
+                    cute.arch.sync_warp()
+                    p = lane
+                    while p < w_total:
+                        slot = w_start + p
+                        if slot >= 0 and slot < max_pairs:
+                            out_tile_keys[slot] = s_keys[w_sm + p]
+                            out_fids[slot] = s_fids[w_sm + p]
+                        p += 32
+                else:
+                    q = cutlass.Int32(0)
+                    while q < 4:
+                        l0 = q * 8
+                        l1 = l0 + 8
+                        q_act = (active_mask >> cutlass.Uint32(l0)) & cutlass.Uint32(0xFF)
+                        if q_act != cutlass.Uint32(0):
+                            q_start = cute.arch.shuffle_sync(offset, l0)
+                            q_end = cute.arch.shuffle_sync(end_off, l1 - 1)
+                            q_tot = q_end - q_start
+                            if q_tot > 0 and q_start < max_pairs:
+                                q_large = (large_mask >> cutlass.Uint32(l0)) & cutlass.Uint32(0xFF)
+                                if q_large == cutlass.Uint32(0):
+                                    if lane >= l0 and lane < l1 and cnt > 0:
+                                        _emit_one_to_buf(
                                             means2d,
                                             radii,
                                             conics,
                                             opacities,
                                             img_ids,
-                                            i_l,
-                                            off_l,
-                                            lane,
-                                            w_sm,
+                                            i_val,
+                                            w_sm + (offset - q_start),
+                                            w_sm + _EMIT_WCAP,
                                             s_keys,
                                             s_fids,
-                                            out_tile_keys,
-                                            out_fids,
                                             n_gauss_per_img,
                                             packed,
                                             tile_size,
                                             tile_width,
                                             tile_height,
                                             tile_n_bits,
-                                            max_pairs,
                                             use_accutile,
                                         )
-                                    rem = rem & (rem - cutlass.Uint32(1))
-                    q += 1
+                                    cute.arch.sync_warp()
+                                    p = lane
+                                    while p < q_tot:
+                                        slot = q_start + p
+                                        if slot >= 0 and slot < max_pairs:
+                                            out_tile_keys[slot] = s_keys[w_sm + p]
+                                            out_fids[slot] = s_fids[w_sm + p]
+                                        p += 32
+                                    cute.arch.sync_warp()
+                                else:
+                                    rem = q_act
+                                    while rem != cutlass.Uint32(0):
+                                        lsb = rem & (cutlass.Uint32(0) - rem)
+                                        bit = cutlass.Int32(cute.arch.popc(lsb - cutlass.Uint32(1)))
+                                        src_l = l0 + bit
+                                        i_l = cute.arch.shuffle_sync(i_val, src_l)
+                                        off_l = cute.arch.shuffle_sync(offset, src_l)
+                                        if off_l < max_pairs:
+                                            _emit_one_coop(
+                                                means2d,
+                                                radii,
+                                                conics,
+                                                opacities,
+                                                img_ids,
+                                                i_l,
+                                                off_l,
+                                                lane,
+                                                w_sm,
+                                                s_keys,
+                                                s_fids,
+                                                out_tile_keys,
+                                                out_fids,
+                                                n_gauss_per_img,
+                                                packed,
+                                                tile_size,
+                                                tile_width,
+                                                tile_height,
+                                                tile_n_bits,
+                                                max_pairs,
+                                                use_accutile,
+                                            )
+                                        rem = rem & (rem - cutlass.Uint32(1))
+                        q += 1
 
 
 @cute.kernel
@@ -623,6 +631,7 @@ def _emit_tiles_accutile_kernel(
     order: cute.Tensor,  # [n_entries] i32 (or [1] when ordered=False)
     counts_ord: cute.Tensor,
     end_offsets_ord: cute.Tensor,
+    vis_count: cute.Tensor,  # [1] i32 (used when has_vis_count=True)
     out_tile_keys: cute.Tensor,
     out_fids: cute.Tensor,
     n_entries: int,
@@ -634,28 +643,44 @@ def _emit_tiles_accutile_kernel(
     tile_height: int,
     tile_n_bits: int,
     max_pairs: int,
+    has_vis_count: cutlass.Constexpr,
 ):
-    """Lightweight 0-SMEM direct AccuTile emitter (fast compile + optimal for sparse 360° 3DGS)."""
+    """Zero-SMEM hybrid AccuTile emitter: direct per-thread (<32) + warp-coop coalesced (>=32)."""
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
-    j = bidx * 256 + tid
-    if j < n_entries:
-        cnt = counts_ord[j]
-        if cnt > 0:
-            offset = end_offsets_ord[j] - cnt
-            i = order[j] if cutlass.const_expr(ordered) else j
+    eff_n = (
+        cute.min(cute.max(vis_count[0], cutlass.Int32(0)), cutlass.Int32(n_entries))
+        if cutlass.const_expr(has_vis_count)
+        else cutlass.Int32(n_entries)
+    )
+    if bidx * 256 < eff_n:
+        lane = tid & 31
+        j = bidx * 256 + tid
+        cnt = cutlass.Int32(0)
+        offset = cutlass.Int32(0)
+        i_val = cutlass.Int32(0)
+        if j < eff_n:
+            cnt = counts_ord[j]
+            if cnt > 0:
+                offset = end_offsets_ord[j] - cnt
+                i_val = order[j] if cutlass.const_expr(ordered) else j
+
+        # Fast zero-SMEM per-thread path for small Gaussians (0 < cnt < 32).
+        if cnt > 0 and cnt < 32:
             img_id = (
-                cutlass.Int32(img_ids[i]) if cutlass.const_expr(packed) else (i // n_gauss_per_img)
+                cutlass.Int32(img_ids[i_val])
+                if cutlass.const_expr(packed)
+                else (i_val // n_gauss_per_img)
             )
             _accutile_process(
-                means2d[i * 2],
-                means2d[i * 2 + 1],
-                conics[i * 3],
-                conics[i * 3 + 1],
-                conics[i * 3 + 2],
-                opacities[i],
+                means2d[i_val * 2],
+                means2d[i_val * 2 + 1],
+                conics[i_val * 3],
+                conics[i_val * 3 + 1],
+                conics[i_val * 3 + 2],
+                opacities[i_val],
                 img_id,
-                i,
+                i_val,
                 offset,
                 tile_size,
                 tile_width,
@@ -666,6 +691,145 @@ def _emit_tiles_accutile_kernel(
                 out_fids,
                 True,
             )
+
+        # Zero-SMEM 32-lane warp-cooperative v-coalesced emit for giant Gaussians (cnt >= 32).
+        big_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(cnt >= 32))
+        while big_mask != cutlass.Uint32(0):
+            src_l = cutlass.Int32(cute.arch.clz(cute.arch.brev(big_mask)))
+            big_mask = big_mask & (big_mask - cutlass.Uint32(1))
+            i_l = cute.arch.shuffle_sync(i_val, src_l)
+            off_l = cute.arch.shuffle_sync(offset, src_l)
+            if off_l < max_pairs:
+                img_l = (
+                    cutlass.Int32(img_ids[i_l])
+                    if cutlass.const_expr(packed)
+                    else (i_l // n_gauss_per_img)
+                )
+                prefix_l = cutlass.Uint32(img_l) << cutlass.Uint32(tile_n_bits)
+                mx = means2d[i_l * 2]
+                my = means2d[i_l * 2 + 1]
+                a = conics[i_l * 3]
+                b = conics[i_l * 3 + 1]
+                c = conics[i_l * 3 + 2]
+                op = opacities[i_l]
+                disc = _accutile_disc(a, b, c)
+                if disc < 0.0 and a > 0.0 and c > 0.0 and op >= cute.Float32(ALPHA_THRESHOLD):
+                    t = cute.min(
+                        cute.Float32(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND),
+                        2.0 * cute.log(op / cute.Float32(ALPHA_THRESHOLD)),
+                    )
+                    if t > 0.0:
+                        px = mx - 0.5
+                        py = my - 0.5
+                        x_ext = cute.sqrt(cute.max(-t * c / disc, cute.Float32(0.0)))
+                        y_ext = cute.sqrt(cute.max(-t * a / disc, cute.Float32(0.0)))
+                        xmin, xmax = px - x_ext, px + x_ext
+                        ymin, ymax = py - y_ext, py + y_ext
+                        x0 = cute.max(
+                            0, cute.min(tile_width, cutlass.Int32(cute.floor(xmin / tile_size)))
+                        )
+                        x1 = cute.max(
+                            0,
+                            cute.min(
+                                tile_width,
+                                cutlass.Int32(cute.floor((xmax + tile_size) / tile_size)),
+                            ),
+                        )
+                        y0 = cute.max(
+                            0, cute.min(tile_height, cutlass.Int32(cute.floor(ymin / tile_size)))
+                        )
+                        y1 = cute.max(
+                            0,
+                            cute.min(
+                                tile_height,
+                                cutlass.Int32(cute.floor((ymax + tile_size) / tile_size)),
+                            ),
+                        )
+                        if x1 > x0 and y1 > y0:
+                            argmin_x = py + b * x_ext / c
+                            argmax_x = py - b * x_ext / c
+                            argmin_y = px + b * y_ext / a
+                            argmax_y = px - b * y_ext / a
+                            is_y = (y1 - y0) < (x1 - x0)
+                            u0, u1, v0, v1 = x0, x1, y0, y1
+                            bu_min, bu_max, bv_min, bv_max = xmin, xmax, ymin, ymax
+                            arg_min, arg_max = argmin_y, argmax_y
+                            if is_y:
+                                u0, u1, v0, v1 = y0, y1, x0, x1
+                                bu_min, bu_max, bv_min, bv_max = ymin, ymax, xmin, xmax
+                                arg_min, arg_max = argmin_x, argmax_x
+
+                            cur_off = off_l
+                            u_base = u0
+                            while u_base < u1:
+                                u = u_base + lane
+                                first_u = cutlass.Int32(0)
+                                len_u = cutlass.Int32(0)
+                                if u < u1:
+                                    line = cute.Float32(u * tile_size)
+                                    next_line = line + cute.Float32(tile_size)
+                                    lmin, lmax = bv_max, bv_min
+                                    if bu_min <= line and line <= bu_max:
+                                        lmin, lmax = _accutile_chord(
+                                            px, py, a, b, c, disc, t, is_y, line
+                                        )
+                                    umin, umax = bv_max, bv_min
+                                    if bu_min <= next_line and next_line <= bu_max:
+                                        umin, umax = _accutile_chord(
+                                            px, py, a, b, c, disc, t, is_y, next_line
+                                        )
+                                    emin = cute.min(lmin, umin)
+                                    emax = cute.max(lmax, umax)
+                                    if line <= arg_min and arg_min < next_line:
+                                        emin = bv_min
+                                    if line <= arg_max and arg_max < next_line:
+                                        emax = bv_max
+                                    first_u = cute.max(
+                                        v0,
+                                        cute.min(v1, cutlass.Int32(cute.floor(emin / tile_size))),
+                                    )
+                                    end_u = cute.min(
+                                        v1,
+                                        cute.max(
+                                            v0, cutlass.Int32(cute.floor(emax / tile_size) + 1)
+                                        ),
+                                    )
+                                    if end_u > first_u:
+                                        len_u = end_u - first_u
+
+                                inc_u = len_u
+                                for level in cutlass.range_constexpr(5):
+                                    nb = cute.arch.shuffle_sync_up(inc_u, 1 << level)
+                                    if lane >= (1 << level):
+                                        inc_u += nb
+                                pref_u = inc_u - len_u
+                                chunk_tot = cute.arch.shuffle_sync(inc_u, 31)
+
+                                u_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(len_u > 0))
+                                while u_mask != cutlass.Uint32(0):
+                                    ul = cutlass.Int32(cute.arch.clz(cute.arch.brev(u_mask)))
+                                    u_mask = u_mask & (u_mask - cutlass.Uint32(1))
+                                    u_cur = u_base + ul
+                                    fu = cute.arch.shuffle_sync(first_u, ul)
+                                    lu = cute.arch.shuffle_sync(len_u, ul)
+                                    pu = cute.arch.shuffle_sync(pref_u, ul)
+                                    base_s = cur_off + pu
+                                    p = lane
+                                    while p < lu:
+                                        slot = base_s + p
+                                        if slot >= 0 and slot < max_pairs:
+                                            v_cur = fu + p
+                                            tid_v = (
+                                                u_cur * tile_width + v_cur
+                                                if is_y
+                                                else v_cur * tile_width + u_cur
+                                            )
+                                            key_v = prefix_l | cutlass.Uint32(tid_v)
+                                            _store_tile_key(out_tile_keys, slot, key_v)
+                                            out_fids[slot] = i_l
+                                        p += 32
+                                cur_off += chunk_tot
+                                u_base += 32
 
 
 @cute.kernel
@@ -769,6 +933,7 @@ def launch_emit_tiles(
     order: cute.Tensor,
     counts_ord: cute.Tensor,
     end_offsets_ord: cute.Tensor,
+    vis_count: cute.Tensor,
     out_tile_keys: cute.Tensor,
     out_fids: cute.Tensor,
     *,
@@ -784,6 +949,7 @@ def launch_emit_tiles(
     use_accutile: cutlass.Constexpr,
     fill_tail: cutlass.Constexpr = False,
     coalesced_emit: cutlass.Constexpr = False,
+    has_vis_count: cutlass.Constexpr = False,
 ):
     if cutlass.const_expr(use_accutile and not coalesced_emit):
         _emit_tiles_accutile_kernel(
@@ -794,6 +960,7 @@ def launch_emit_tiles(
             order,
             counts_ord,
             end_offsets_ord,
+            vis_count,
             out_tile_keys,
             out_fids,
             n_entries,
@@ -805,6 +972,7 @@ def launch_emit_tiles(
             tile_height,
             tile_n_bits,
             max_pairs,
+            has_vis_count,
         ).launch(grid=[(n_entries + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
     else:
         _emit_tiles_kernel(
@@ -816,6 +984,7 @@ def launch_emit_tiles(
             order,
             counts_ord,
             end_offsets_ord,
+            vis_count,
             out_tile_keys,
             out_fids,
             n_entries,
@@ -828,6 +997,7 @@ def launch_emit_tiles(
             tile_n_bits,
             max_pairs,
             use_accutile,
+            has_vis_count,
         ).launch(
             grid=[(n_entries + _EMIT_THREADS - 1) // _EMIT_THREADS, 1, 1],
             block=[_EMIT_THREADS, 1, 1],
@@ -902,6 +1072,7 @@ def _get_emit_call(
     fill_tail: bool,
     use_u16: bool = False,
     coalesced_emit: bool = False,
+    has_vis_count: bool = False,
 ):
     from cutlass.jax import cutlass_call
 
@@ -927,6 +1098,7 @@ def _get_emit_call(
         use_accutile=use_accutile,
         fill_tail=fill_tail,
         coalesced_emit=coalesced_emit,
+        has_vis_count=has_vis_count,
     )
 
 
@@ -1056,21 +1228,22 @@ def isect_tiles_cute(
     count_call = _get_count_call(n_entries, tile_size, tile_width, tile_height, use_accutile)
     counts = count_call(m2d_1d, rad_1d, con_1d, opa_1d)
 
-    # Depth-first ordering: sorting N Gaussians by depth ONCE + stably radix-sorting
-    # the emitted pairs by tile_key is mathematically identical to 2-key (tile, depth)
-    # sorting while being >100x faster under @jax.jit.
+    # Depth-first ordering: compact visible (counts > 0), stably depth-sort only the
+    # visible entries via dynamic-count CuTe radix sort, and fuse counts gather + scan.
     use_radix = sort and num_tile_keys <= (1 << 24)
     if use_radix:
-        _, order = jax.lax.sort(
-            (dep_1d, jnp.arange(n_entries, dtype=jnp.int32)), num_keys=1, is_stable=True
+        order, counts_ord, end_offsets_ord, vis_count_arg, pair_count_1 = (
+            compact_sort_scan_by_depth(dep_1d, counts)
         )
-        counts_ord = counts[order]
+        pair_count = pair_count_1[0]
+        has_vis_count = True
     else:
         order = jnp.zeros((1,), dtype=jnp.int32)
         counts_ord = counts
-
-    end_offsets_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
-    pair_count = end_offsets_ord[-1]
+        end_offsets_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
+        pair_count = end_offsets_ord[-1]
+        vis_count_arg = jnp.zeros((1,), dtype=jnp.int32)
+        has_vis_count = False
 
     slice_exact: int | None = None
     is_padded = max_isects is not None
@@ -1135,9 +1308,10 @@ def isect_tiles_cute(
         fill_tail=False,
         use_u16=use_u16,
         coalesced_emit=eff_coalesced,
+        has_vis_count=has_vis_count,
     )
     tile_keys, flatten_ids = emit_call(
-        m2d_1d, rad_1d, con_1d, opa_1d, img_1d, order, counts_ord, end_offsets_ord
+        m2d_1d, rad_1d, con_1d, opa_1d, img_1d, order, counts_ord, end_offsets_ord, vis_count_arg
     )
 
     if use_radix:

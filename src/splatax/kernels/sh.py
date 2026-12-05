@@ -34,6 +34,7 @@ from ._common import (
     _C4_3B,
     _C4_4A,
     _C4_4B,
+    _fns_b32,
     _ld_global_v4_f32_cs,
     _warp_sum,
     _zero_vec4,
@@ -1063,9 +1064,11 @@ def _sh_dense_fwd_coalesced_kernel(
     split_sh: cutlass.Constexpr,
     clamp_rgb: cutlass.Constexpr,
 ):
-    """Coalesced 32-row SMEM SH forward avoiding strided DRAM coeff reads."""
+    """Coalesced 32-row SMEM SH forward: 1-barrier overlapped basis + streaming coeff load."""
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
+    lane = tid & 31
+    warp = tid >> 5
     g_base = bidx * 32
     block_rows = cute.min(cutlass.Int32(32), m_count - g_base)
 
@@ -1075,159 +1078,174 @@ def _sh_dense_fwd_coalesced_kernel(
     sm_stride: cutlass.Constexpr = active_elems | 1
 
     smem = SmemAllocator()
-    s_active = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32))
-    s_act_rows = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32))
-    s_nact = smem.allocate_tensor(cutlass.Int32, cute.make_layout(1))
     s_bv = smem.allocate_tensor(cutlass.Float32, cute.make_layout(32 * num_bases))
     s_c = smem.allocate_tensor(cutlass.Float32, cute.make_layout(32 * sm_stride), byte_alignment=16)
 
-    if tid < 32:
-        r = tid
-        idx = g_base + r
-        in_r = idx < m_count
-        active = False
-        if in_r:
-            active = (masks[idx] != 0) if cutlass.const_expr(has_mask) else True
-        s_active[r] = cutlass.Int32(1) if active else cutlass.Int32(0)
-        act_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(active))
-        if active:
-            rank = cutlass.Int32(cute.arch.popc(act_mask & cute.arch.lanemask_lt()))
-            s_act_rows[rank] = r
-            bc = idx // n_gauss
-            vx = means[idx * 3] + o_cam[bc * 3]
-            vy = means[idx * 3 + 1] + o_cam[bc * 3 + 1]
-            vz = means[idx * 3 + 2] + o_cam[bc * 3 + 2]
-            n2 = vx * vx + vy * vy + vz * vz
-            inv_n = cute.rsqrt(n2) if n2 > cute.Float32(1e-24) else cute.Float32(0.0)
-            x = vx * inv_n
-            y = vy * inv_n
-            z = vz * inv_n
-            bv_b = r * num_bases
-            s_bv[bv_b] = cute.Float32(SH_C0)
-            s_bv[bv_b + 1] = cute.Float32(-_C1) * y
-            s_bv[bv_b + 2] = cute.Float32(_C1) * z
-            s_bv[bv_b + 3] = cute.Float32(-_C1) * x
-            if cutlass.const_expr(degree >= 2):
-                xx = x * x
-                yy = y * y
-                zz = z * z
-                xy = x * y
-                yz = y * z
-                xz = x * z
-                c1 = xx - yy
-                s1 = cute.Float32(2.0) * xy
-                s_bv[bv_b + 4] = cute.Float32(_C2_0) * xy
-                s_bv[bv_b + 5] = cute.Float32(-_C2_0) * yz
-                s_bv[bv_b + 6] = cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B)
-                s_bv[bv_b + 7] = cute.Float32(-_C2_0) * xz
-                s_bv[bv_b + 8] = cute.Float32(_C2_4) * c1
-                if cutlass.const_expr(degree >= 3):
-                    c2 = x * c1 - y * s1
-                    s2 = x * s1 + y * c1
-                    s_bv[bv_b + 9] = cute.Float32(_C3_0) * s2
-                    s_bv[bv_b + 10] = cute.Float32(_C3_1) * z * s1
-                    s_bv[bv_b + 11] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * y
-                    s_bv[bv_b + 12] = z * (cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B))
-                    s_bv[bv_b + 13] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * x
-                    s_bv[bv_b + 14] = cute.Float32(_C3_1) * z * c1
-                    s_bv[bv_b + 15] = cute.Float32(_C3_0) * c2
-                    if cutlass.const_expr(degree >= 4):
-                        c3 = x * c2 - y * s2
-                        s3 = x * s2 + y * c2
-                        s_bv[bv_b + 16] = cute.Float32(_C4_0) * s3
-                        s_bv[bv_b + 17] = cute.Float32(_C4_1) * z * s2
-                        s_bv[bv_b + 18] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * s1
-                        s_bv[bv_b + 19] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * y
-                        s_bv[bv_b + 20] = cute.Float32(_C4_4A) * zz * (
-                            cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B)
-                        ) - cute.Float32(_C4_4B) * (cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B))
-                        s_bv[bv_b + 21] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * x
-                        s_bv[bv_b + 22] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * c1
-                        s_bv[bv_b + 23] = cute.Float32(_C4_1) * z * c2
-                        s_bv[bv_b + 24] = cute.Float32(_C4_0) * c3
-        if tid == 0:
-            s_nact[0] = cutlass.Int32(cute.arch.popc(act_mask))
-    cute.arch.sync_threads()
+    # Barrier-free per-warp visibility ballot (single 32B L1-broadcast sector when masked)
+    idx_l = g_base + lane
+    active_l = False
+    if idx_l < m_count:
+        active_l = (masks[idx_l] != 0) if cutlass.const_expr(has_mask) else True
+    act_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(active_l))
+    n_act = cutlass.Int32(cute.arch.popc(act_mask))
 
-    n_act = s_nact[0]
-    if n_act != 0:
-        base_e = g_base * row_elems
-        if (
-            cutlass.const_expr(
-                c0.element_type == cutlass.Float32 and active_elems == row_elems and row_elems >= 4
-            )
-            and block_rows == 32
-            and n_act >= 24
-        ):
-            src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
-            block_vecs: cutlass.Constexpr = (32 * row_elems) // 4
-            v_i = tid
-            while v_i < block_vecs:
-                k0 = v_i * 4
-                x0, x1, x2, x3 = _ld_global_v4_f32_cs(src_ptr + base_e + k0)
-                if cutlass.const_expr(sm_stride == row_elems):
-                    s_c[k0] = x0
-                    s_c[k0 + 1] = x1
-                    s_c[k0 + 2] = x2
-                    s_c[k0 + 3] = x3
-                else:
-                    r0 = k0 // row_elems
-                    c0_k = k0 - r0 * row_elems
-                    s_c[r0 * sm_stride + c0_k] = x0
-                    c1_raw = c0_k + 1
-                    r1 = r0 + 1 if c1_raw >= row_elems else r0
-                    c1_k = c1_raw - row_elems if c1_raw >= row_elems else c1_raw
-                    s_c[r1 * sm_stride + c1_k] = x1
-                    c2_raw = c0_k + 2
-                    r2 = r0 + 1 if c2_raw >= row_elems else r0
-                    c2_k = c2_raw - row_elems if c2_raw >= row_elems else c2_raw
-                    s_c[r2 * sm_stride + c2_k] = x2
-                    c3_raw = c0_k + 3
-                    r3 = r0 + 1 if c3_raw >= row_elems else r0
-                    c3_k = c3_raw - row_elems if c3_raw >= row_elems else c3_raw
-                    s_c[r3 * sm_stride + c3_k] = x3
-                v_i += 256
-        else:
-            total_act = n_act * active_elems
-            k = tid
-            while k < total_act:
-                vr = k // active_elems
-                col = k - vr * active_elems
-                r_a = s_act_rows[vr]
-                g_off = base_e + r_a * row_elems + col
-                if cutlass.const_expr(c0.element_type == cutlass.Float32):
-                    src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
-                    s_c[r_a * sm_stride + col] = cute.arch.load(
-                        src_ptr + g_off, cutlass.Float32, cop="cs"
-                    )
-                else:
-                    s_c[r_a * sm_stride + col] = cute.Float32(
-                        cN[g_off] if cutlass.const_expr(split_sh) else c0[g_off]
-                    )
-                k += 256
-        cute.arch.sync_threads()
-
-    if tid < block_rows * cdim:
-        r = tid // cdim
-        d = tid - r * cdim
-        if s_active[r] != 0:
-            bv_b = r * num_bases
-            sc_b = r * sm_stride + d
-            if cutlass.const_expr(split_sh):
-                acc = s_bv[bv_b] * cute.Float32(c0[(g_base + r) * cdim + d])
-                for kb in cutlass.range_constexpr(1, num_bases):
-                    acc = acc + s_bv[bv_b + kb] * s_c[sc_b + (kb - 1) * cdim]
-            else:
-                acc = cute.Float32(0.0)
-                for kb in cutlass.range_constexpr(num_bases):
-                    acc = acc + s_bv[bv_b + kb] * s_c[sc_b + kb * cdim]
-            if cutlass.const_expr(clamp_rgb):
-                acc = cute.arch.fmax(acc + cute.Float32(0.5), cute.Float32(0.0))
-            out[g_base * cdim + tid] = acc
-        else:
+    if n_act == 0:
+        if tid < block_rows * cdim:
             out[g_base * cdim + tid] = (
                 cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
             )
+    else:
+        # Overlap Warp 0 SH basis computation with Warps 1..7 streaming coefficient loads
+        if warp == 0:
+            if active_l:
+                bc = idx_l // n_gauss
+                vx = means[idx_l * 3] + o_cam[bc * 3]
+                vy = means[idx_l * 3 + 1] + o_cam[bc * 3 + 1]
+                vz = means[idx_l * 3 + 2] + o_cam[bc * 3 + 2]
+                n2 = vx * vx + vy * vy + vz * vz
+                inv_n = cute.rsqrt(n2) if n2 > cute.Float32(1e-24) else cute.Float32(0.0)
+                x = vx * inv_n
+                y = vy * inv_n
+                z = vz * inv_n
+                bv_b = lane * num_bases
+                s_bv[bv_b] = cute.Float32(SH_C0)
+                s_bv[bv_b + 1] = cute.Float32(-_C1) * y
+                s_bv[bv_b + 2] = cute.Float32(_C1) * z
+                s_bv[bv_b + 3] = cute.Float32(-_C1) * x
+                if cutlass.const_expr(degree >= 2):
+                    xx = x * x
+                    yy = y * y
+                    zz = z * z
+                    xy = x * y
+                    yz = y * z
+                    xz = x * z
+                    c1 = xx - yy
+                    s1 = cute.Float32(2.0) * xy
+                    s_bv[bv_b + 4] = cute.Float32(_C2_0) * xy
+                    s_bv[bv_b + 5] = cute.Float32(-_C2_0) * yz
+                    s_bv[bv_b + 6] = cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B)
+                    s_bv[bv_b + 7] = cute.Float32(-_C2_0) * xz
+                    s_bv[bv_b + 8] = cute.Float32(_C2_4) * c1
+                    if cutlass.const_expr(degree >= 3):
+                        c2 = x * c1 - y * s1
+                        s2 = x * s1 + y * c1
+                        s_bv[bv_b + 9] = cute.Float32(_C3_0) * s2
+                        s_bv[bv_b + 10] = cute.Float32(_C3_1) * z * s1
+                        s_bv[bv_b + 11] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * y
+                        s_bv[bv_b + 12] = z * (cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B))
+                        s_bv[bv_b + 13] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * x
+                        s_bv[bv_b + 14] = cute.Float32(_C3_1) * z * c1
+                        s_bv[bv_b + 15] = cute.Float32(_C3_0) * c2
+                        if cutlass.const_expr(degree >= 4):
+                            c3 = x * c2 - y * s2
+                            s3 = x * s2 + y * c2
+                            s_bv[bv_b + 16] = cute.Float32(_C4_0) * s3
+                            s_bv[bv_b + 17] = cute.Float32(_C4_1) * z * s2
+                            s_bv[bv_b + 18] = (
+                                cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)
+                            ) * s1
+                            s_bv[bv_b + 19] = (
+                                z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * y
+                            )
+                            s_bv[bv_b + 20] = cute.Float32(_C4_4A) * zz * (
+                                cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B)
+                            ) - cute.Float32(_C4_4B) * (
+                                cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B)
+                            )
+                            s_bv[bv_b + 21] = (
+                                z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * x
+                            )
+                            s_bv[bv_b + 22] = (
+                                cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)
+                            ) * c1
+                            s_bv[bv_b + 23] = cute.Float32(_C4_1) * z * c2
+                            s_bv[bv_b + 24] = cute.Float32(_C4_0) * c3
+        else:
+            t_ld = tid - 32
+            base_e = g_base * row_elems
+            if (
+                cutlass.const_expr(
+                    c0.element_type == cutlass.Float32
+                    and active_elems == row_elems
+                    and row_elems >= 4
+                )
+                and block_rows == 32
+                and n_act >= 24
+            ):
+                src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
+                block_vecs: cutlass.Constexpr = (32 * row_elems) // 4
+                v_i = t_ld
+                while v_i < block_vecs:
+                    k0 = v_i * 4
+                    x0, x1, x2, x3 = _ld_global_v4_f32_cs(src_ptr + base_e + k0)
+                    if cutlass.const_expr(sm_stride == row_elems):
+                        s_c[k0] = x0
+                        s_c[k0 + 1] = x1
+                        s_c[k0 + 2] = x2
+                        s_c[k0 + 3] = x3
+                    else:
+                        r0 = k0 // row_elems
+                        c0_k = k0 - r0 * row_elems
+                        s_c[r0 * sm_stride + c0_k] = x0
+                        c1_raw = c0_k + 1
+                        r1 = r0 + 1 if c1_raw >= row_elems else r0
+                        c1_k = c1_raw - row_elems if c1_raw >= row_elems else c1_raw
+                        s_c[r1 * sm_stride + c1_k] = x1
+                        c2_raw = c0_k + 2
+                        r2 = r0 + 1 if c2_raw >= row_elems else r0
+                        c2_k = c2_raw - row_elems if c2_raw >= row_elems else c2_raw
+                        s_c[r2 * sm_stride + c2_k] = x2
+                        c3_raw = c0_k + 3
+                        r3 = r0 + 1 if c3_raw >= row_elems else r0
+                        c3_k = c3_raw - row_elems if c3_raw >= row_elems else c3_raw
+                        s_c[r3 * sm_stride + c3_k] = x3
+                    v_i += 224
+            else:
+                total_act = n_act * active_elems
+                k = t_ld
+                while k < total_act:
+                    vr = k // active_elems
+                    col = k - vr * active_elems
+                    r_a = (
+                        _fns_b32(act_mask, cutlass.Uint32(0), vr + 1)
+                        if cutlass.const_expr(has_mask)
+                        else vr
+                    )
+                    g_off = base_e + r_a * row_elems + col
+                    if cutlass.const_expr(c0.element_type == cutlass.Float32):
+                        src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
+                        s_c[r_a * sm_stride + col] = cute.arch.load(
+                            src_ptr + g_off, cutlass.Float32, cop="cs"
+                        )
+                    else:
+                        s_c[r_a * sm_stride + col] = cute.Float32(
+                            cN[g_off] if cutlass.const_expr(split_sh) else c0[g_off]
+                        )
+                    k += 224
+
+        cute.arch.sync_threads()
+
+        if tid < block_rows * cdim:
+            r = tid // cdim
+            d = tid - r * cdim
+            if (act_mask & (cutlass.Uint32(1) << cutlass.Uint32(r))) != cutlass.Uint32(0):
+                bv_b = r * num_bases
+                sc_b = r * sm_stride + d
+                if cutlass.const_expr(split_sh):
+                    acc = s_bv[bv_b] * cute.Float32(c0[(g_base + r) * cdim + d])
+                    for kb in cutlass.range_constexpr(1, num_bases):
+                        acc = acc + s_bv[bv_b + kb] * s_c[sc_b + (kb - 1) * cdim]
+                else:
+                    acc = cute.Float32(0.0)
+                    for kb in cutlass.range_constexpr(num_bases):
+                        acc = acc + s_bv[bv_b + kb] * s_c[sc_b + kb * cdim]
+                if cutlass.const_expr(clamp_rgb):
+                    acc = cute.arch.fmax(acc + cute.Float32(0.5), cute.Float32(0.0))
+                out[g_base * cdim + tid] = acc
+            else:
+                out[g_base * cdim + tid] = (
+                    cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
+                )
 
 
 @cute.kernel

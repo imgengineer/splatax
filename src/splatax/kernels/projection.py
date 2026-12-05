@@ -14,7 +14,7 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
-from ._common import _warp_sum, _zero_vec4
+from ._common import _ld_global_v4_f32, _st_global_v4_f32, _warp_sum, _zero_vec4
 from .isect import _bucket_pairs
 
 
@@ -125,10 +125,7 @@ def _proj_3dgs_fwd_kernel(
                 s12 = covars[bn * 6 + 4]
                 s22 = covars[bn * 6 + 5]
             else:
-                qw = quats[bn * 4]
-                qx = quats[bn * 4 + 1]
-                qy = quats[bn * 4 + 2]
-                qz = quats[bn * 4 + 3]
+                qw, qx, qy, qz = _ld_global_v4_f32(quats.iterator + bn * 4)
                 q_inv = cute.rsqrt(
                     cute.max(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12))
                 )
@@ -273,28 +270,19 @@ def _proj_3dgs_fwd_kernel(
             out_conics[slot * 3 + 2] = c00 * inv_det
             if cutlass.const_expr(calc_comp):
                 out_comps[slot] = comp
-        elif valid:
-            out_radii[idx * 2] = cutlass.Int32(rx)
-            out_radii[idx * 2 + 1] = cutlass.Int32(ry)
-            out_means2d[idx * 2] = u2d
-            out_means2d[idx * 2 + 1] = v2d
-            out_depths[idx] = tz
-            out_conics[idx * 3] = c11 * inv_det
-            out_conics[idx * 3 + 1] = -c01 * inv_det
-            out_conics[idx * 3 + 2] = c00 * inv_det
-            if cutlass.const_expr(calc_comp):
-                out_comps[idx] = comp
         else:
-            out_radii[idx * 2] = cutlass.Int32(0)
-            out_radii[idx * 2 + 1] = cutlass.Int32(0)
-            out_means2d[idx * 2] = cute.Float32(0.0)
-            out_means2d[idx * 2 + 1] = cute.Float32(0.0)
-            out_depths[idx] = cute.Float32(0.0)
-            out_conics[idx * 3] = cute.Float32(0.0)
-            out_conics[idx * 3 + 1] = cute.Float32(0.0)
-            out_conics[idx * 3 + 2] = cute.Float32(0.0)
+            z0 = cute.Float32(0.0)
+            iz0 = cutlass.Int32(0)
+            out_radii[idx * 2] = cutlass.Int32(rx) if valid else iz0
+            out_radii[idx * 2 + 1] = cutlass.Int32(ry) if valid else iz0
+            out_means2d[idx * 2] = u2d if valid else z0
+            out_means2d[idx * 2 + 1] = v2d if valid else z0
+            out_depths[idx] = tz if valid else z0
+            out_conics[idx * 3] = (c11 * inv_det) if valid else z0
+            out_conics[idx * 3 + 1] = (-c01 * inv_det) if valid else z0
+            out_conics[idx * 3 + 2] = (c00 * inv_det) if valid else z0
             if cutlass.const_expr(calc_comp):
-                out_comps[idx] = cute.Float32(0.0)
+                out_comps[idx] = comp if valid else z0
 
 
 @cute.kernel
@@ -465,10 +453,7 @@ def _proj_3dgs_bwd_kernel(
                 s12 = covars[bn * 6 + 4]
                 s22 = covars[bn * 6 + 5]
             else:
-                qw = quats[bn * 4]
-                qx = quats[bn * 4 + 1]
-                qy = quats[bn * 4 + 2]
-                qz = quats[bn * 4 + 3]
+                qw, qx, qy, qz = _ld_global_v4_f32(quats.iterator + bn * 4)
                 q_inv = cute.rsqrt(
                     cute.max(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12))
                 )
@@ -796,10 +781,7 @@ def _proj_3dgs_bwd_kernel(
                     g_scales[bn * 3] = gsx
                     g_scales[bn * 3 + 1] = gsy
                     g_scales[bn * 3 + 2] = gsz
-                    g_quats[bn * 4] = gqw
-                    g_quats[bn * 4 + 1] = gqx
-                    g_quats[bn * 4 + 2] = gqy
-                    g_quats[bn * 4 + 3] = gqz
+                    _st_global_v4_f32(g_quats.iterator + bn * 4, gqw, gqx, gqy, gqz)
                 else:
                     cute.arch.atomic_add(g_scales.iterator + bn * 3, gsx)
                     cute.arch.atomic_add(g_scales.iterator + bn * 3 + 1, gsy)
@@ -816,13 +798,11 @@ def _proj_3dgs_bwd_kernel(
                 for k in cutlass.range_constexpr(6):
                     g_covars[idx * 6 + k] = cute.Float32(0.0)
             else:
-                g_scales[idx * 3] = cute.Float32(0.0)
-                g_scales[idx * 3 + 1] = cute.Float32(0.0)
-                g_scales[idx * 3 + 2] = cute.Float32(0.0)
-                g_quats[idx * 4] = cute.Float32(0.0)
-                g_quats[idx * 4 + 1] = cute.Float32(0.0)
-                g_quats[idx * 4 + 2] = cute.Float32(0.0)
-                g_quats[idx * 4 + 3] = cute.Float32(0.0)
+                z0 = cute.Float32(0.0)
+                g_scales[idx * 3] = z0
+                g_scales[idx * 3 + 1] = z0
+                g_scales[idx * 3 + 2] = z0
+                _st_global_v4_f32(g_quats.iterator + idx * 4, z0, z0, z0, z0)
 
     # Block-reduced g_viewmats accumulation (256x fewer global atomics!)
     if cutlass.const_expr(compute_cam_grad):

@@ -23,6 +23,8 @@ import cutlass
 import cutlass.cute as cute
 import jax
 import jax.numpy as jnp
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.memory import SmemAllocator
 
 from ._common import _ld_global_v4_i32, _st_global_v4_i32
@@ -84,7 +86,9 @@ def _histogram(
             for k in cutlass.range_constexpr(_ITEMS // 4):
                 k0, k1, k2, k3 = _ld_global_v4_i32(keys.iterator + first + (k * _THREADS + tid) * 4)
                 for kv in (k0, k1, k2, k3):
-                    digit = (cutlass.Int32(cutlass.Uint32(kv)) >> shift) & mask
+                    digit = cutlass.Int32(
+                        (cutlass.Uint32(kv) >> cutlass.Uint32(shift)) & cutlass.Uint32(mask)
+                    )
                     cute.arch.atomic_add(counters.iterator + digit, cutlass.Int32(1))
         else:
             for k in cutlass.range_constexpr(_ITEMS):
@@ -93,7 +97,7 @@ def _histogram(
                     ku = cutlass.Uint32(keys[i])
                     if cutlass.const_expr(is_u16):
                         ku = ku & cutlass.Uint32(0xFFFF)
-                    digit = (cutlass.Int32(ku) >> shift) & mask
+                    digit = cutlass.Int32((ku >> cutlass.Uint32(shift)) & cutlass.Uint32(mask))
                     cute.arch.atomic_add(counters.iterator + digit, cutlass.Int32(1))
 
         cute.arch.sync_threads()
@@ -286,7 +290,7 @@ def _scatter(
                 ku = cutlass.Uint32(k_val)
                 if cutlass.const_expr(is_u16):
                     ku = ku & cutlass.Uint32(0xFFFF)
-                digit = (cutlass.Int32(ku) >> shift) & mask
+                digit = cutlass.Int32((ku >> cutlass.Uint32(shift)) & cutlass.Uint32(mask))
                 digits[r] = digit
                 peers = cute.arch.match_sync(0xFFFFFFFF, digit, "any")
                 base = cutlass.Int32(warp_counts[w_off + digit])
@@ -308,7 +312,7 @@ def _scatter(
                     ku = cutlass.Uint32(k_val)
                     if cutlass.const_expr(is_u16):
                         ku = ku & cutlass.Uint32(0xFFFF)
-                    digit = (cutlass.Int32(ku) >> shift) & mask
+                    digit = cutlass.Int32((ku >> cutlass.Uint32(shift)) & cutlass.Uint32(mask))
                 digits[r] = digit
                 peers = cute.arch.match_sync(0xFFFFFFFF, digit, "any")
                 rank = cutlass.Int32(0)
@@ -353,7 +357,7 @@ def _scatter(
                 ku = cutlass.Uint32(key)
                 if cutlass.const_expr(is_u16):
                     ku = ku & cutlass.Uint32(0xFFFF)
-                d_s = (cutlass.Int32(ku) >> shift) & mask
+                d_s = cutlass.Int32((ku >> cutlass.Uint32(shift)) & cutlass.Uint32(mask))
                 position = out_minus_blk[d_s] + slot
                 sorted_keys[position] = key
                 sorted_values[position] = staged_values[slot]
@@ -373,7 +377,7 @@ def _scatter(
                     ku = cutlass.Uint32(key)
                     if cutlass.const_expr(is_u16):
                         ku = ku & cutlass.Uint32(0xFFFF)
-                    d_s = (cutlass.Int32(ku) >> shift) & mask
+                    d_s = cutlass.Int32((ku >> cutlass.Uint32(shift)) & cutlass.Uint32(mask))
                     position = out_minus_blk[d_s] + slot
                     sorted_keys[position] = key
                     sorted_values[position] = staged_values[slot]
@@ -537,3 +541,419 @@ def sort_pairs_by_tile(
         tile_ids, gaussian_ids, jnp.asarray(pair_count, jnp.int32).reshape(1)
     )
     return sorted_tiles, sorted_ids
+
+
+# ---------------------------------------------------------------------------
+# Visible-only stream compaction + dynamic-count float32 depth radix sort +
+# fused counts gather & inclusive scan (eliminates sorting/scanning culled GS).
+# ---------------------------------------------------------------------------
+
+
+@dsl_user_op
+def _float_to_sortable_u32(val, *, loc=None, ip=None):
+    """Order-preserving IEEE-754 float32 -> uint32 key (canonicalizing -0.0 to +0.0)."""
+    return cutlass.Uint32(
+        llvm.inline_asm(
+            cutlass.Uint32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f32 z; .reg .u32 u, m; .reg .pred p; "
+            "add.rn.f32 z, $1, 0f00000000; "
+            "mov.b32 u, z; "
+            "setp.lt.s32 p, u, 0; "
+            "selp.u32 m, 0xFFFFFFFF, 0x80000000, p; "
+            "xor.b32 $0, u, m; }",
+            "=r,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.kernel
+def _compact_vis_count_kernel(
+    counts: cute.Tensor,
+    block_vis_offsets: cute.Tensor,
+    n_entries: int,
+):
+    """Pass 1: count visible entries (counts[i] > 0) per 2048-element block."""
+    tid, _, _ = cute.arch.thread_idx()
+    block, _, _ = cute.arch.block_idx()
+    shared = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
+    first = block * _BLOCK_PAIRS
+    base = first + tid * _ITEMS
+    c_t = cutlass.Int32(0)
+    if first + _BLOCK_PAIRS <= n_entries:
+        c0, c1, c2, c3 = _ld_global_v4_i32(counts.iterator + base)
+        c4, c5, c6, c7 = _ld_global_v4_i32(counts.iterator + base + 4)
+        for cv in (c0, c1, c2, c3, c4, c5, c6, c7):
+            if cv > 0:
+                c_t += 1
+    else:
+        for k in cutlass.range_constexpr(_ITEMS):
+            idx = base + k
+            if idx < n_entries:
+                if counts[idx] > 0:
+                    c_t += 1
+    _, total = _exclusive_scan(c_t, shared)
+    if tid == 0:
+        block_vis_offsets[block] = total
+
+
+@cute.kernel
+def _scan_single_array_kernel(
+    arr: cute.Tensor,
+    total_out: cute.Tensor,
+    n_blocks: int,
+    write_end_sentinel: cutlass.Constexpr,
+):
+    """Single-block 4-wide vectorized exclusive prefix sum over a block-counts array."""
+    tid, _, _ = cute.arch.thread_idx()
+    shared = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
+    carry = cutlass.Int32(0)
+    start = cutlass.Int32(0)
+    while start < n_blocks:
+        b = start + tid * 4
+        v0 = cutlass.Int32(0)
+        v1 = cutlass.Int32(0)
+        v2 = cutlass.Int32(0)
+        v3 = cutlass.Int32(0)
+        full_v4 = b + 3 < n_blocks
+        if full_v4:
+            v0, v1, v2, v3 = _ld_global_v4_i32(arr.iterator + b)
+        else:
+            if b < n_blocks:
+                v0 = arr[b]
+            if b + 1 < n_blocks:
+                v1 = arr[b + 1]
+            if b + 2 < n_blocks:
+                v2 = arr[b + 2]
+        prefix, total = _exclusive_scan(v0 + v1 + v2 + v3, shared)
+        p0 = carry + prefix
+        p1 = p0 + v0
+        p2 = p1 + v1
+        p3 = p2 + v2
+        if full_v4:
+            _st_global_v4_i32(arr.iterator + b, p0, p1, p2, p3)
+        else:
+            if b < n_blocks:
+                arr[b] = p0
+            if b + 1 < n_blocks:
+                arr[b + 1] = p1
+            if b + 2 < n_blocks:
+                arr[b + 2] = p2
+        carry += total
+        start += _THREADS * 4
+        if start < n_blocks:
+            cute.arch.sync_threads()
+    if tid == 0:
+        total_out[0] = carry
+        if cutlass.const_expr(write_end_sentinel):
+            arr[n_blocks] = carry
+
+
+@cute.kernel
+def _compact_vis_scatter_kernel(
+    depths: cute.Tensor,
+    counts: cute.Tensor,
+    block_vis_offsets: cute.Tensor,
+    out_keys: cute.Tensor,
+    out_ids: cute.Tensor,
+    n_entries: int,
+):
+    """Pass 3: deterministically compact visible (sortable_depth_u32, orig_id) in ascending order."""
+    tid, _, _ = cute.arch.thread_idx()
+    block, _, _ = cute.arch.block_idx()
+    b_start = block_vis_offsets[block]
+    b_end = block_vis_offsets[block + 1]
+    if b_end > b_start:
+        shared = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
+        first = block * _BLOCK_PAIRS
+        base = first + tid * _ITEMS
+        mask = cutlass.Uint32(0)
+        if first + _BLOCK_PAIRS <= n_entries:
+            c0, c1, c2, c3 = _ld_global_v4_i32(counts.iterator + base)
+            c4, c5, c6, c7 = _ld_global_v4_i32(counts.iterator + base + 4)
+            if c0 > 0:
+                mask = mask | cutlass.Uint32(1)
+            if c1 > 0:
+                mask = mask | cutlass.Uint32(2)
+            if c2 > 0:
+                mask = mask | cutlass.Uint32(4)
+            if c3 > 0:
+                mask = mask | cutlass.Uint32(8)
+            if c4 > 0:
+                mask = mask | cutlass.Uint32(16)
+            if c5 > 0:
+                mask = mask | cutlass.Uint32(32)
+            if c6 > 0:
+                mask = mask | cutlass.Uint32(64)
+            if c7 > 0:
+                mask = mask | cutlass.Uint32(128)
+        else:
+            for k in cutlass.range_constexpr(_ITEMS):
+                idx = base + k
+                if idx < n_entries:
+                    if counts[idx] > 0:
+                        mask = mask | (cutlass.Uint32(1) << cutlass.Uint32(k))
+        c_t = cutlass.Int32(cute.arch.popc(mask))
+        prefix, _ = _exclusive_scan(c_t, shared)
+        if mask != cutlass.Uint32(0):
+            slot = b_start + prefix
+            for k in cutlass.range_constexpr(_ITEMS):
+                if (mask & (cutlass.Uint32(1) << cutlass.Uint32(k))) != cutlass.Uint32(0):
+                    idx = base + k
+                    out_keys[slot] = _float_to_sortable_u32(depths[idx])
+                    out_ids[slot] = idx
+                    slot += 1
+
+
+@cute.kernel
+def _gather_counts_block_sum_kernel(
+    counts: cute.Tensor,
+    sorted_ids: cute.Tensor,
+    vis_count: cute.Tensor,
+    counts_ord: cute.Tensor,
+    block_pair_sums: cute.Tensor,
+    n_entries: int,
+):
+    """Gather counts[sorted_ids[j]] for j < vis_count and compute per-block pair sums."""
+    tid, _, _ = cute.arch.thread_idx()
+    block, _, _ = cute.arch.block_idx()
+    vis_n = _pair_count(vis_count, n_entries)
+    first = block * _BLOCK_PAIRS
+    if first < vis_n:
+        shared = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
+        base = first + tid * _ITEMS
+        s_t = cutlass.Int32(0)
+        if first + _BLOCK_PAIRS <= vis_n:
+            g0, g1, g2, g3 = _ld_global_v4_i32(sorted_ids.iterator + base)
+            g4, g5, g6, g7 = _ld_global_v4_i32(sorted_ids.iterator + base + 4)
+            v0 = counts[g0]
+            v1 = counts[g1]
+            v2 = counts[g2]
+            v3 = counts[g3]
+            v4 = counts[g4]
+            v5 = counts[g5]
+            v6 = counts[g6]
+            v7 = counts[g7]
+            _st_global_v4_i32(counts_ord.iterator + base, v0, v1, v2, v3)
+            _st_global_v4_i32(counts_ord.iterator + base + 4, v4, v5, v6, v7)
+            s_t = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7
+        else:
+            for k in cutlass.range_constexpr(_ITEMS):
+                idx = base + k
+                if idx < vis_n:
+                    v = counts[sorted_ids[idx]]
+                    counts_ord[idx] = v
+                    s_t += v
+        _, total = _exclusive_scan(s_t, shared)
+        if tid == 0:
+            block_pair_sums[block] = total
+
+
+@cute.kernel
+def _scan_dynamic_pair_blocks_kernel(
+    block_pair_sums: cute.Tensor,
+    vis_count: cute.Tensor,
+    pair_count_out: cute.Tensor,
+    n_entries: int,
+):
+    """Single-block exclusive prefix sum over active vis_blocks of block_pair_sums."""
+    tid, _, _ = cute.arch.thread_idx()
+    shared = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
+    vis_n = _pair_count(vis_count, n_entries)
+    n_blocks = (vis_n + _BLOCK_PAIRS - 1) // _BLOCK_PAIRS
+    carry = cutlass.Int32(0)
+    start = cutlass.Int32(0)
+    while start < n_blocks:
+        b = start + tid * 4
+        v0 = cutlass.Int32(0)
+        v1 = cutlass.Int32(0)
+        v2 = cutlass.Int32(0)
+        v3 = cutlass.Int32(0)
+        full_v4 = b + 3 < n_blocks
+        if full_v4:
+            v0, v1, v2, v3 = _ld_global_v4_i32(block_pair_sums.iterator + b)
+        else:
+            if b < n_blocks:
+                v0 = block_pair_sums[b]
+            if b + 1 < n_blocks:
+                v1 = block_pair_sums[b + 1]
+            if b + 2 < n_blocks:
+                v2 = block_pair_sums[b + 2]
+        prefix, total = _exclusive_scan(v0 + v1 + v2 + v3, shared)
+        p0 = carry + prefix
+        p1 = p0 + v0
+        p2 = p1 + v1
+        p3 = p2 + v2
+        if full_v4:
+            _st_global_v4_i32(block_pair_sums.iterator + b, p0, p1, p2, p3)
+        else:
+            if b < n_blocks:
+                block_pair_sums[b] = p0
+            if b + 1 < n_blocks:
+                block_pair_sums[b + 1] = p1
+            if b + 2 < n_blocks:
+                block_pair_sums[b + 2] = p2
+        carry += total
+        start += _THREADS * 4
+        if start < n_blocks:
+            cute.arch.sync_threads()
+    if tid == 0:
+        pair_count_out[0] = carry
+
+
+@cute.kernel
+def _scan_counts_ord_kernel(
+    counts_ord: cute.Tensor,
+    block_pair_sums: cute.Tensor,
+    vis_count: cute.Tensor,
+    end_offsets_ord: cute.Tensor,
+    n_entries: int,
+):
+    """Compute inclusive prefix sum end_offsets_ord[j] for j < vis_count."""
+    tid, _, _ = cute.arch.thread_idx()
+    block, _, _ = cute.arch.block_idx()
+    vis_n = _pair_count(vis_count, n_entries)
+    first = block * _BLOCK_PAIRS
+    if first < vis_n:
+        shared = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
+        b_off = block_pair_sums[block]
+        base = first + tid * _ITEMS
+        if first + _BLOCK_PAIRS <= vis_n:
+            v0, v1, v2, v3 = _ld_global_v4_i32(counts_ord.iterator + base)
+            v4, v5, v6, v7 = _ld_global_v4_i32(counts_ord.iterator + base + 4)
+            prefix, _ = _exclusive_scan(v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7, shared)
+            p0 = b_off + prefix + v0
+            p1 = p0 + v1
+            p2 = p1 + v2
+            p3 = p2 + v3
+            p4 = p3 + v4
+            p5 = p4 + v5
+            p6 = p5 + v6
+            p7 = p6 + v7
+            _st_global_v4_i32(end_offsets_ord.iterator + base, p0, p1, p2, p3)
+            _st_global_v4_i32(end_offsets_ord.iterator + base + 4, p4, p5, p6, p7)
+        else:
+            vals = cute.make_rmem_tensor(_ITEMS, cutlass.Int32)
+            s_t = cutlass.Int32(0)
+            for k in cutlass.range_constexpr(_ITEMS):
+                idx = base + k
+                v = counts_ord[idx] if idx < vis_n else cutlass.Int32(0)
+                vals[k] = v
+                s_t += v
+            prefix, _ = _exclusive_scan(s_t, shared)
+            acc = b_off + prefix
+            for k in cutlass.range_constexpr(_ITEMS):
+                idx = base + k
+                if idx < vis_n:
+                    acc += vals[k]
+                    end_offsets_ord[idx] = acc
+
+
+@cute.jit
+def launch_compact_sort_scan_by_depth(
+    stream: cuda.CUstream,
+    depths: cute.Tensor,
+    counts: cute.Tensor,
+    order_vis: cute.Tensor,
+    counts_ord: cute.Tensor,
+    end_offsets_ord: cute.Tensor,
+    vis_count: cute.Tensor,
+    pair_count: cute.Tensor,
+    keys_a: cute.Tensor,
+    keys_b: cute.Tensor,
+    ids_b: cute.Tensor,
+    histograms: cute.Tensor,
+    digit_totals: cute.Tensor,
+    block_vis_offsets: cute.Tensor,
+    block_pair_sums: cute.Tensor,
+    *,
+    n_entries: int,
+):
+    """Compact visible entries, stably depth-sort only 0..vis_count-1, and gather+scan counts."""
+    max_blocks = (n_entries + _BLOCK_PAIRS - 1) // _BLOCK_PAIRS
+    hist_stride = (max_blocks + 3) & ~3
+
+    # 1. Deterministic visible stream compaction -> (keys_a, order_vis) [0..vis_count-1]
+    _compact_vis_count_kernel(counts, block_vis_offsets, n_entries).launch(
+        grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream
+    )
+    _scan_single_array_kernel(block_vis_offsets, vis_count, max_blocks, True).launch(
+        grid=[1, 1, 1], block=[_THREADS, 1, 1], stream=stream
+    )
+    _compact_vis_scatter_kernel(
+        depths, counts, block_vis_offsets, keys_a, order_vis, n_entries
+    ).launch(grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)
+
+    # 2. 4-pass 8-bit dynamic-count stable radix sort on [0..vis_count-1] -> (keys_a, order_vis)
+    source = (keys_a, order_vis)
+    for p in cutlass.range_constexpr(4):
+        target = (keys_b, ids_b) if cutlass.const_expr(p % 2 == 0) else (keys_a, order_vis)
+        _sort_pass(
+            stream,
+            *source,
+            *target,
+            vis_count,
+            histograms,
+            digit_totals,
+            n_entries,
+            max_blocks,
+            hist_stride,
+            p * 8,
+            8,
+        )
+        source = target
+
+    # 3. Fused gather counts[order_vis] + inclusive scan on [0..vis_count-1]
+    _gather_counts_block_sum_kernel(
+        counts, order_vis, vis_count, counts_ord, block_pair_sums, n_entries
+    ).launch(grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)
+    _scan_dynamic_pair_blocks_kernel(block_pair_sums, vis_count, pair_count, n_entries).launch(
+        grid=[1, 1, 1], block=[_THREADS, 1, 1], stream=stream
+    )
+    _scan_counts_ord_kernel(
+        counts_ord, block_pair_sums, vis_count, end_offsets_ord, n_entries
+    ).launch(grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)
+
+
+@functools.lru_cache(maxsize=256)
+def _get_compact_sort_scan_call(n_entries: int):
+    from cutlass.jax import cutlass_call
+
+    max_blocks = -(-n_entries // _BLOCK_PAIRS)
+    hist_stride = (max_blocks + 3) & ~3
+    blk_buf_len = ((max_blocks + 1) + 3) & ~3
+    return cutlass_call(
+        launch_compact_sort_scan_by_depth,
+        compile_key=launch_compact_sort_scan_by_depth,
+        output_shape_dtype=(
+            jax.ShapeDtypeStruct((n_entries,), jnp.int32),  # order_vis
+            jax.ShapeDtypeStruct((n_entries,), jnp.int32),  # counts_ord
+            jax.ShapeDtypeStruct((n_entries,), jnp.int32),  # end_offsets_ord
+            jax.ShapeDtypeStruct((1,), jnp.int32),  # vis_count
+            jax.ShapeDtypeStruct((1,), jnp.int32),  # pair_count
+            jax.ShapeDtypeStruct((n_entries,), jnp.uint32),  # keys_a
+            jax.ShapeDtypeStruct((n_entries,), jnp.uint32),  # keys_b
+            jax.ShapeDtypeStruct((n_entries,), jnp.int32),  # ids_b
+            jax.ShapeDtypeStruct((256 * hist_stride,), jnp.int32),  # histograms
+            jax.ShapeDtypeStruct((256,), jnp.int32),  # digit_totals
+            jax.ShapeDtypeStruct((blk_buf_len,), jnp.int32),  # block_vis_offsets
+            jax.ShapeDtypeStruct((blk_buf_len,), jnp.int32),  # block_pair_sums
+        ),
+        use_static_tensors=True,
+        vmap_method="sequential",
+        n_entries=n_entries,
+    )
+
+
+def compact_sort_scan_by_depth(
+    depths: chex.Array,
+    counts: chex.Array,
+) -> tuple[chex.Array, chex.Array, chex.Array, chex.Array, chex.Array]:
+    """Compact ``counts > 0``, stably depth-sort only visible rows, and scan ``counts_ord``."""
+    n_entries = int(depths.shape[0])
+    call = _get_compact_sort_scan_call(n_entries)
+    order_vis, counts_ord, end_offsets_ord, vis_count, pair_count, *_ = call(depths, counts)
+    return order_vis, counts_ord, end_offsets_ord, vis_count, pair_count

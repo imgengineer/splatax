@@ -33,6 +33,7 @@ from ._common import (
     _C4_3B,
     _C4_4A,
     _C4_4B,
+    _fns_b32,
 )
 
 _INV_SH_C0 = 1.0 / SH_C0
@@ -113,19 +114,14 @@ def _adam_update_elem_cs_pv(
 
 
 @cute.jit
-def _compute_sh_bases_from_dir(
-    dx: cute.Float32,
-    dy: cute.Float32,
-    dz: cute.Float32,
+def _compute_sh_bases_from_unit_dir(
+    x: cute.Float32,
+    y: cute.Float32,
+    z: cute.Float32,
     bv: cute.Tensor,
     degree: cutlass.Constexpr,
 ):
-    """Compute real SH bases bv[1..(degree+1)^2-1] from an unnormalized view vector."""
-    n2 = dx * dx + dy * dy + dz * dz
-    inv_n = cute.rsqrt(n2) if n2 > cute.Float32(1e-24) else cute.Float32(0.0)
-    x = dx * inv_n
-    y = dy * inv_n
-    z = dz * inv_n
+    """Compute real SH bases bv[1..(degree+1)^2-1] from a unit view direction (x, y, z)."""
     bv[1] = cute.Float32(-_C1) * y
     bv[2] = cute.Float32(_C1) * z
     bv[3] = cute.Float32(-_C1) * x
@@ -167,6 +163,20 @@ def _compute_sh_bases_from_dir(
                 bv[22] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * c1
                 bv[23] = cute.Float32(_C4_1) * z * c2
                 bv[24] = cute.Float32(_C4_0) * c3
+
+
+@cute.jit
+def _compute_sh_bases_from_dir(
+    dx: cute.Float32,
+    dy: cute.Float32,
+    dz: cute.Float32,
+    bv: cute.Tensor,
+    degree: cutlass.Constexpr,
+):
+    """Compute real SH bases bv[1..(degree+1)^2-1] from an unnormalized view vector."""
+    n2 = dx * dx + dy * dy + dz * dz
+    inv_n = cute.rsqrt(n2) if n2 > cute.Float32(1e-24) else cute.Float32(0.0)
+    _compute_sh_bases_from_unit_dir(dx * inv_n, dy * inv_n, dz * inv_n, bv, degree)
 
 
 @cute.jit
@@ -1059,6 +1069,7 @@ def _selective_adam_trainer_tail_kernel(
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
+    lane = tid & 31
     g_base = bidx * 32
 
     active_elems: cutlass.Constexpr = active_bands * 3
@@ -1071,54 +1082,43 @@ def _selective_adam_trainer_tail_kernel(
     sm_stride: cutlass.Constexpr = active_elems | 1
 
     smem = SmemAllocator()
-    s_vis = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32))
-    s_any = smem.allocate_tensor(cutlass.Int32, cute.make_layout(1))
     s_has_vo = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32 if need_shn_recon else 1))
     s_means = smem.allocate_tensor(cutlass.Float32, cute.make_layout(96 if need_shn_recon else 1))
     s_vo = smem.allocate_tensor(cutlass.Float32, cute.make_layout(96 if need_shn_recon else 1))
     s_bv = smem.allocate_tensor(
         cutlass.Float32, cute.make_layout(32 * active_bands if need_shn_recon else 1)
     )
+    s_dir = smem.allocate_tensor(cutlass.Float32, cute.make_layout(128 if need_dir_grad else 1))
     s_c = smem.allocate_tensor(
         cutlass.Float32, cute.make_layout(32 * sm_stride if need_dir_grad else 1)
     )
     s_gm = smem.allocate_tensor(cutlass.Float32, cute.make_layout(96 if need_dir_grad else 1))
 
-    # 1. Visibility + DefaultStrategy stats (warp 0 handles all 32 rows coalesced)
-    if tid < 32:
-        g = g_base + tid
-        vis_i = cutlass.Int32(0)
-        in_act = g < n_rows
-        if cutlass.const_expr(is_bucketed):
-            in_act = in_act and (g < n_active[0])
-        if in_act:
-            rx = radii[g * 2]
-            ry = radii[g * 2 + 1]
-            if rx > 0 and ry > 0:
-                vis_i = cutlass.Int32(1)
-                if cutlass.const_expr(fuse_stats):
-                    gx = raw_2d[g * 2] * scale_x
-                    gy = raw_2d[g * 2 + 1] * scale_y
-                    grad2d[g] = grad2d[g] + cute.sqrt(gx * gx + gy * gy)
-                    count[g] = count[g] + cute.Float32(1.0)
-                    if cutlass.const_expr(need_radii_stat):
-                        rmax = cute.Float32(cute.max(rx, ry)) * inv_max_wh
-                        radii_stat[g] = cute.max(radii_stat[g], rmax)
-        s_vis[tid] = vis_i
-        any_v = cute.arch.vote_any_sync(vis_i != 0)
-        if tid == 0:
-            s_any[0] = cutlass.Int32(1) if any_v else cutlass.Int32(0)
-    cute.arch.sync_threads()
+    # 1. Barrier-free per-warp visibility mask (2 L1-broadcast cache lines of radii)
+    g_l = g_base + lane
+    in_act_l = g_l < n_rows
+    if cutlass.const_expr(is_bucketed):
+        in_act_l = in_act_l and (g_l < n_active[0])
+    rx_l = cutlass.Int32(0)
+    ry_l = cutlass.Int32(0)
+    vis_l = False
+    if in_act_l:
+        rx_l = radii[g_l * 2]
+        ry_l = radii[g_l * 2 + 1]
+        vis_l = (rx_l > 0) and (ry_l > 0)
+    vis_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(vis_l))
 
-    if s_any[0] != 0:
-        # 2. Pass 1: means (96) + scales (96) + opacities (32) across 224 threads
+    if vis_mask != cutlass.Uint32(0):
+        n_act = cutlass.Int32(cute.arch.popc(vis_mask))
+
+        # 2. Pass 1 (all 8 warps): means (96) + sh0 (96) + opacities (32) + stats (32)
         pv_mean = cute.Float32(0.0)
         gv_mean = cute.Float32(0.0)
         m_mean = cute.Float32(0.0)
         v_mean = cute.Float32(0.0)
         if tid < 96:
             r = tid // 3
-            if s_vis[r] != 0:
+            if (vis_mask & (cutlass.Uint32(1) << cutlass.Uint32(r))) != cutlass.Uint32(0):
                 idx = g_base * 3 + tid
                 pv = p_means[idx]
                 if cutlass.const_expr(need_shn_recon):
@@ -1127,7 +1127,6 @@ def _selective_adam_trainer_tail_kernel(
                 if cutlass.const_expr(has_means_extra):
                     gv = gv + g_means_extra[idx]
                 if cutlass.const_expr(need_dir_grad):
-                    # Loaded here, finished in pass 4 once the view-direction gradient is known.
                     pv_mean = pv
                     gv_mean = gv
                     m_mean = m_means[idx]
@@ -1141,30 +1140,47 @@ def _selective_adam_trainer_tail_kernel(
         elif tid < 192:
             t = tid - 96
             r = t // 3
-            if s_vis[r] != 0:
+            if (vis_mask & (cutlass.Uint32(1) << cutlass.Uint32(r))) != cutlass.Uint32(0):
                 idx = g_base * 3 + t
-                gv = g_scales[idx]
-                if cutlass.const_expr(apply_exp_sigmoid):
-                    gv = gv * scales_act[idx]
+                gv = g_sh0[idx]
+                if cutlass.const_expr(fuse_sh_bwd):
+                    if sh_colors[idx] <= cute.Float32(0.0):
+                        gv = cute.Float32(0.0)
+                    if cutlass.const_expr(need_shn_recon):
+                        s_vo[t] = gv
+                    gv = gv * cute.Float32(SH_C0)
+                elif cutlass.const_expr(need_shn_recon):
+                    s_vo[t] = gv * cute.Float32(_INV_SH_C0)
                 _adam_update_elem(
-                    p_scales, m_scales, v_scales, idx, gv, lrs[1], b1, b2, one_m_b1, one_m_b2, eps
+                    p_sh0, m_sh0, v_sh0, idx, gv, lrs[4], b1, b2, one_m_b1, one_m_b2, eps
                 )
         elif tid < 224:
-            r = tid - 192
-            if s_vis[r] != 0:
-                idx = g_base + r
-                gv = g_opa[idx]
+            if vis_l:
+                gv = g_opa[g_l]
                 if cutlass.const_expr(apply_exp_sigmoid):
-                    oa = opa_act[idx]
+                    oa = opa_act[g_l]
                     gv = gv * oa * (cute.Float32(1.0) - oa)
                 _adam_update_elem(
-                    p_opa, m_opa, v_opa, idx, gv, lrs[3], b1, b2, one_m_b1, one_m_b2, eps
+                    p_opa, m_opa, v_opa, g_l, gv, lrs[3], b1, b2, one_m_b1, one_m_b2, eps
                 )
+        else:
+            if cutlass.const_expr(fuse_stats):
+                if vis_l:
+                    gx = raw_2d[g_l * 2] * scale_x
+                    gy = raw_2d[g_l * 2 + 1] * scale_y
+                    grad2d[g_l] = grad2d[g_l] + cute.sqrt(gx * gx + gy * gy)
+                    count[g_l] = count[g_l] + cute.Float32(1.0)
+                    if cutlass.const_expr(need_radii_stat):
+                        rmax = cute.Float32(cute.max(rx_l, ry_l)) * inv_max_wh
+                        radii_stat[g_l] = cute.max(radii_stat[g_l], rmax)
 
-        # 3. Pass 2: quats (128) + sh0 (96) across 224 threads
+        if cutlass.const_expr(need_shn_recon):
+            cute.arch.sync_threads()
+
+        # 3. Pass 2 (all 8 warps): quats (128) + scales (96) overlapped with SH basis (warp 7)
         if tid < 128:
             r = tid >> 2
-            if s_vis[r] != 0:
+            if (vis_mask & (cutlass.Uint32(1) << cutlass.Uint32(r))) != cutlass.Uint32(0):
                 idx = g_base * 4 + tid
                 _adam_update_elem(
                     p_quats,
@@ -1182,45 +1198,47 @@ def _selective_adam_trainer_tail_kernel(
         elif tid < 224:
             t = tid - 128
             r = t // 3
-            if s_vis[r] != 0:
+            if (vis_mask & (cutlass.Uint32(1) << cutlass.Uint32(r))) != cutlass.Uint32(0):
                 idx = g_base * 3 + t
-                gv = g_sh0[idx]
-                if cutlass.const_expr(fuse_sh_bwd):
-                    if sh_colors[idx] <= cute.Float32(0.0):
-                        gv = cute.Float32(0.0)
-                    if cutlass.const_expr(need_shn_recon):
-                        s_vo[t] = gv
-                    gv = gv * cute.Float32(SH_C0)
-                elif cutlass.const_expr(need_shn_recon):
-                    s_vo[t] = gv * cute.Float32(_INV_SH_C0)
+                gv = g_scales[idx]
+                if cutlass.const_expr(apply_exp_sigmoid):
+                    gv = gv * scales_act[idx]
                 _adam_update_elem(
-                    p_sh0, m_sh0, v_sh0, idx, gv, lrs[4], b1, b2, one_m_b1, one_m_b2, eps
+                    p_scales, m_scales, v_scales, idx, gv, lrs[1], b1, b2, one_m_b1, one_m_b2, eps
                 )
+        else:
+            if cutlass.const_expr(need_shn_recon):
+                s_has_vo[lane] = cutlass.Int32(0)
+                if vis_l:
+                    vo0 = s_vo[lane * 3]
+                    vo1 = s_vo[lane * 3 + 1]
+                    vo2 = s_vo[lane * 3 + 2]
+                    if vo0 != 0.0 or vo1 != 0.0 or vo2 != 0.0:
+                        s_has_vo[lane] = cutlass.Int32(1)
+                        dx = s_means[lane * 3] + o_cam_plus[0]
+                        dy = s_means[lane * 3 + 1] + o_cam_plus[1]
+                        dz = s_means[lane * 3 + 2] + o_cam_plus[2]
+                        n2 = dx * dx + dy * dy + dz * dz
+                        inv_n = cute.rsqrt(n2) if n2 > cute.Float32(1e-24) else cute.Float32(0.0)
+                        ux = dx * inv_n
+                        uy = dy * inv_n
+                        uz = dz * inv_n
+                        if cutlass.const_expr(need_dir_grad):
+                            db = lane * 4
+                            s_dir[db] = ux
+                            s_dir[db + 1] = uy
+                            s_dir[db + 2] = uz
+                            s_dir[db + 3] = inv_n
+                        num_bases: cutlass.Constexpr = (sh_degree + 1) * (sh_degree + 1)
+                        bv = cute.make_rmem_tensor(num_bases, cutlass.Float32)
+                        _compute_sh_bases_from_unit_dir(ux, uy, uz, bv, sh_degree)
+                        bv_sm_base = lane * active_bands
+                        for k_b in cutlass.range_constexpr(1, active_bands + 1):
+                            s_bv[bv_sm_base + (k_b - 1)] = bv[k_b]
 
-        # 4. Pass 3: coalesced linear shN update (with optional SH-N reconstruction)
+        # 4. Pass 3: contiguous 128B-aligned shN update gated by register vis_mask
         if cutlass.const_expr(d_shN > 0):
             if cutlass.const_expr(need_shn_recon):
-                cute.arch.sync_threads()
-                if tid < 32:
-                    s_has_vo[tid] = cutlass.Int32(0)
-                    if s_vis[tid] != 0:
-                        vo0 = s_vo[tid * 3]
-                        vo1 = s_vo[tid * 3 + 1]
-                        vo2 = s_vo[tid * 3 + 2]
-                        if vo0 != 0.0 or vo1 != 0.0 or vo2 != 0.0:
-                            s_has_vo[tid] = cutlass.Int32(1)
-                            ocx = o_cam_plus[0]
-                            ocy = o_cam_plus[1]
-                            ocz = o_cam_plus[2]
-                            dx = s_means[tid * 3] + ocx
-                            dy = s_means[tid * 3 + 1] + ocy
-                            dz = s_means[tid * 3 + 2] + ocz
-                            num_bases: cutlass.Constexpr = (sh_degree + 1) * (sh_degree + 1)
-                            bv = cute.make_rmem_tensor(num_bases, cutlass.Float32)
-                            _compute_sh_bases_from_dir(dx, dy, dz, bv, sh_degree)
-                            bv_sm_base = tid * active_bands
-                            for k_b in cutlass.range_constexpr(1, active_bands + 1):
-                                s_bv[bv_sm_base + (k_b - 1)] = bv[k_b]
                 cute.arch.sync_threads()
 
             lr_shn = lrs[5]
@@ -1230,7 +1248,7 @@ def _selective_adam_trainer_tail_kernel(
             k = tid
             while k < block_elems:
                 r = k // d_shN
-                if s_vis[r] != 0:
+                if (vis_mask & (cutlass.Uint32(1) << cutlass.Uint32(r))) != cutlass.Uint32(0):
                     idx = base_off + k
                     gv = cute.Float32(0.0)
                     staged = False
@@ -1242,8 +1260,6 @@ def _selective_adam_trainer_tail_kernel(
                                 ch = col - band * 3
                                 gv = s_bv[r * active_bands + band] * s_vo[r * 3 + ch]
                                 if cutlass.const_expr(need_dir_grad):
-                                    # The direction gradient needs the coefficient even where its
-                                    # own gradient and moments are zero.
                                     pv_c = cute.arch.load(
                                         p_shN.iterator + idx, cutlass.Float32, cop="cs"
                                     )
@@ -1271,45 +1287,44 @@ def _selective_adam_trainer_tail_kernel(
                         )
                 k += 256
 
-        # 5. Pass 4: view-direction gradient of the staged rows (warp 0), then the means
+        # 5. Pass 4: view-direction gradient of active rows (warp 0), then finish means
         if cutlass.const_expr(need_dir_grad):
             cute.arch.sync_threads()
-            if tid < 32:
+            if tid < n_act:
+                vr = tid
+                r = _fns_b32(vis_mask, cutlass.Uint32(0), vr + 1)
                 gm_x = cute.Float32(0.0)
                 gm_y = cute.Float32(0.0)
                 gm_z = cute.Float32(0.0)
-                if s_vis[tid] != 0:
-                    if s_has_vo[tid] != 0:
-                        dx = s_means[tid * 3] + o_cam_plus[0]
-                        dy = s_means[tid * 3 + 1] + o_cam_plus[1]
-                        dz = s_means[tid * 3 + 2] + o_cam_plus[2]
-                        n2 = dx * dx + dy * dy + dz * dz
-                        if n2 > cute.Float32(1e-24):
-                            inv_n = cute.rsqrt(n2)
-                            x = dx * inv_n
-                            y = dy * inv_n
-                            z = dz * inv_n
-                            n_bases: cutlass.Constexpr = active_bands + 1
-                            vb = cute.make_rmem_tensor(n_bases, cutlass.Float32)
-                            sc_b = tid * sm_stride
-                            for kb in cutlass.range_constexpr(1, n_bases):
-                                s_vb = cute.Float32(0.0)
-                                for d in cutlass.range_constexpr(3):
-                                    s_vb = s_vb + s_vo[tid * 3 + d] * s_c[sc_b + (kb - 1) * 3 + d]
-                                vb[kb] = s_vb
-                            g_dir = cute.make_rmem_tensor(3, cutlass.Float32)
-                            _sh_dir_grad_from_vb(x, y, z, vb, g_dir, sh_degree)
-                            dot_gd = g_dir[0] * x + g_dir[1] * y + g_dir[2] * z
-                            gm_x = (g_dir[0] - dot_gd * x) * inv_n
-                            gm_y = (g_dir[1] - dot_gd * y) * inv_n
-                            gm_z = (g_dir[2] - dot_gd * z) * inv_n
-                s_gm[tid * 3] = gm_x
-                s_gm[tid * 3 + 1] = gm_y
-                s_gm[tid * 3 + 2] = gm_z
+                if s_has_vo[r] != 0:
+                    db = r * 4
+                    inv_n = s_dir[db + 3]
+                    if inv_n > cute.Float32(0.0):
+                        x = s_dir[db]
+                        y = s_dir[db + 1]
+                        z = s_dir[db + 2]
+                        n_bases: cutlass.Constexpr = active_bands + 1
+                        vb = cute.make_rmem_tensor(n_bases, cutlass.Float32)
+                        sc_b = r * sm_stride
+                        vo0 = s_vo[r * 3]
+                        vo1 = s_vo[r * 3 + 1]
+                        vo2 = s_vo[r * 3 + 2]
+                        for kb in cutlass.range_constexpr(1, n_bases):
+                            c_off = sc_b + (kb - 1) * 3
+                            vb[kb] = vo0 * s_c[c_off] + vo1 * s_c[c_off + 1] + vo2 * s_c[c_off + 2]
+                        g_dir = cute.make_rmem_tensor(3, cutlass.Float32)
+                        _sh_dir_grad_from_vb(x, y, z, vb, g_dir, sh_degree)
+                        dot_gd = g_dir[0] * x + g_dir[1] * y + g_dir[2] * z
+                        gm_x = (g_dir[0] - dot_gd * x) * inv_n
+                        gm_y = (g_dir[1] - dot_gd * y) * inv_n
+                        gm_z = (g_dir[2] - dot_gd * z) * inv_n
+                s_gm[r * 3] = gm_x
+                s_gm[r * 3 + 1] = gm_y
+                s_gm[r * 3 + 2] = gm_z
             cute.arch.sync_threads()
             if tid < 96:
                 r = tid // 3
-                if s_vis[r] != 0:
+                if (vis_mask & (cutlass.Uint32(1) << cutlass.Uint32(r))) != cutlass.Uint32(0):
                     idx = g_base * 3 + tid
                     gv = gv_mean + s_gm[tid]
                     mv = b1 * m_mean + one_m_b1 * gv

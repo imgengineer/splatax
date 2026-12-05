@@ -414,8 +414,9 @@ def _forward_2dgs_multipix_kernel(
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
         if cutlass.const_expr(save_bwd_state):
-            if tid < batch_len and s_gid[tid] >= 0:
-                _aos_m_to_cofactors_inplace(s_aos, tid * aos_stride)
+            if tid < batch_len:
+                if s_gid[tid] >= 0:
+                    _aos_m_to_cofactors_inplace(s_aos, tid * aos_stride)
             cute.arch.sync_threads()
 
         block_active = True
@@ -534,8 +535,9 @@ def _forward_2dgs_multipix_kernel(
             if cutlass.const_expr(save_bwd_state):
                 if has_next and block_active:
                     nxt_off_c = nxt * fwd_batch
-                    if tid < next_len and s_gid[nxt_off_c + tid] >= 0:
-                        _aos_m_to_cofactors_inplace(s_aos, (nxt_off_c + tid) * aos_stride)
+                    if tid < next_len:
+                        if s_gid[nxt_off_c + tid] >= 0:
+                            _aos_m_to_cofactors_inplace(s_aos, (nxt_off_c + tid) * aos_stride)
                     cute.arch.sync_threads()
             cur = nxt
             batch_start = next_start
@@ -1323,14 +1325,18 @@ def _backward_2dgs_fused_kernel(
     s_aos = smem.allocate_tensor(
         cutlass.Float32, cute.make_layout(2 * chunk_sz * aos_stride), byte_alignment=16
     )
-    s_cof = smem.allocate_tensor(cutlass.Float32, cute.make_layout(chunk_sz * 9), byte_alignment=16)
+    s_cof = smem.allocate_tensor(
+        cutlass.Float32, cute.make_layout(2 * chunk_sz * 9), byte_alignment=16
+    )
     s_wgrad = smem.allocate_tensor(
         cutlass.Float32, cute.make_layout(4 * chunk_sz * wgrad_stride), byte_alignment=16
     )
-    s_whit = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4 * chunk_sz), byte_alignment=16)
+    s_whit = smem.allocate_tensor(
+        cutlass.Int32, cute.make_layout(2 * 4 * chunk_sz), byte_alignment=16
+    )
     s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4))
 
-    # Block has 128 threads == 4 * chunk_sz; cleared before the pre-chunk sync_threads().
+    # Block has 128 threads == 4 * chunk_sz; clear slot 0 before the pre-chunk sync_threads().
     s_whit[tid] = cutlass.Int32(0)
 
     num_tiles_per_img = tiles_x * tiles_y
@@ -1466,8 +1472,9 @@ def _backward_2dgs_fused_kernel(
         cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
-        if tid < chunk_len and s_gid[tid] >= 0:
-            _compute_cofactors_to_smem(s_aos, tid * aos_stride, s_cof, tid * 9)
+        if tid < chunk_len:
+            if s_gid[tid] >= 0:
+                _compute_cofactors_to_smem(s_aos, tid * aos_stride, s_cof, tid * 9)
         cute.arch.sync_threads()
 
         while chunk_end > 0:
@@ -1481,6 +1488,7 @@ def _backward_2dgs_fused_kernel(
 
             if has_next:
                 nxt_off = nxt * chunk_sz
+                s_whit[nxt * 128 + tid] = cutlass.Int32(0)
                 if lane < next_len:
                     g_n = flatten_ids[start + next_start + lane]
                     if warp == 0:
@@ -1497,6 +1505,8 @@ def _backward_2dgs_fused_kernel(
                 cute.arch.cp_async_commit_group()
 
             cur_off = cur * chunk_sz
+            cur_wh = cur * 128
+            cur_cof_base = cur * chunk_sz * 9
             if chunk_start <= warp_max:
                 k = cute.min(chunk_len - 1, warp_max - chunk_start)
                 while k >= 0:
@@ -1519,7 +1529,7 @@ def _backward_2dgs_fused_kernel(
 
                         if step <= last_a[0] or step <= last_a[1]:
                             sb = (cur_off + k) * aos_stride
-                            cb = k * 9
+                            cb = cur_cof_base + k * 9
                             mx = s_aos[sb + 9]
                             my = s_aos[sb + 10]
                             op = s_aos[sb + 11]
@@ -1722,7 +1732,7 @@ def _backward_2dgs_fused_kernel(
 
                             wslot = warp * chunk_sz + k
                             if lane == 0:
-                                s_whit[wslot] = cutlass.Int32(1)
+                                s_whit[cur_wh + wslot] = cutlass.Int32(1)
                             if (lane & 1) == 0:
                                 f_a = lane >> 1
                                 if f_a < n_fields:
@@ -1744,10 +1754,10 @@ def _backward_2dgs_fused_kernel(
             cute.arch.sync_threads()
 
             if lane < chunk_len:
-                h0 = s_whit[lane]
-                h1 = s_whit[chunk_sz + lane]
-                h2 = s_whit[2 * chunk_sz + lane]
-                h3 = s_whit[3 * chunk_sz + lane]
+                h0 = s_whit[cur_wh + lane]
+                h1 = s_whit[cur_wh + chunk_sz + lane]
+                h2 = s_whit[cur_wh + 2 * chunk_sz + lane]
+                h3 = s_whit[cur_wh + 3 * chunk_sz + lane]
                 if h0 != 0 or h1 != 0 or h2 != 0 or h3 != 0:
                     g_out = s_gid[cur_off + lane]
                     if g_out >= 0:
@@ -1881,13 +1891,16 @@ def _backward_2dgs_fused_kernel(
                                 )
 
             if has_next:
-                cute.arch.sync_threads()
-                s_whit[tid] = cutlass.Int32(0)
+                # Overlap next-chunk cofactor compute (warp 0) with flush above -> 2 barriers/chunk!
                 nxt_off_c = nxt * chunk_sz
-                if tid < next_len and s_gid[nxt_off_c + tid] >= 0:
-                    _compute_cofactors_to_smem(
-                        s_aos, (nxt_off_c + tid) * aos_stride, s_cof, tid * 9
-                    )
+                if tid < next_len:
+                    if s_gid[nxt_off_c + tid] >= 0:
+                        _compute_cofactors_to_smem(
+                            s_aos,
+                            (nxt_off_c + tid) * aos_stride,
+                            s_cof,
+                            (nxt * chunk_sz + tid) * 9,
+                        )
                 cute.arch.sync_threads()
 
             cur = nxt

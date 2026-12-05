@@ -90,6 +90,26 @@ def _cp_async_16_cg(destination, source, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _fns_b32(mask, base, offset, *, loc=None, ip=None):
+    """Find n-th set bit in 32-bit mask starting at base (PTX fns.b32, sm_70+)."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            cutlass.Int32.mlir_type,
+            [
+                cutlass.Uint32(mask).ir_value(loc=loc, ip=ip),
+                cutlass.Uint32(base).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(offset).ir_value(loc=loc, ip=ip),
+            ],
+            "fns.b32 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _syncthreads_or(pred, *, loc=None, ip=None):
     """CTA-wide barrier returning Int32(1) iff any thread passes a nonzero predicate."""
     return cutlass.Int32(
@@ -443,6 +463,7 @@ __all__ = [
     "_cp_async_16_cg",
     "_fill_vec4_f32",
     "_fill_vec4_i32",
+    "_fns_b32",
     "_ld_global_v4_i32",
     "_red_add_cta",
     "_red_add_gpu",

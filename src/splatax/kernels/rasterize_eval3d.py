@@ -1893,12 +1893,13 @@ def _backward_eval3d_fused_kernel(
     s_wgrad = smem.allocate_tensor(
         cutlass.Float32, cute.make_layout(n_warps * chunk_sz * wgrad_stride), byte_alignment=16
     )
+    n_whit_slot: cutlass.Constexpr = n_warps * chunk_sz
     s_whit = smem.allocate_tensor(
-        cutlass.Int32, cute.make_layout(n_warps * chunk_sz), byte_alignment=16
+        cutlass.Int32, cute.make_layout(2 * n_whit_slot), byte_alignment=16
     )
     s_wmax = smem.allocate_tensor(cutlass.Int32, cute.make_layout(n_warps))
 
-    # Block has n_warps * 32 == n_warps * chunk_sz threads; cleared before pre-chunk sync_threads().
+    # Block has n_warps * 32 == n_whit_slot threads; clear slot 0 before pre-chunk sync_threads().
     s_whit[tid] = cutlass.Int32(0)
 
     num_tiles_per_img = tiles_x * tiles_y
@@ -2088,6 +2089,7 @@ def _backward_eval3d_fused_kernel(
 
             if has_next:
                 nxt_off = nxt * chunk_sz
+                s_whit[nxt * n_whit_slot + tid] = cutlass.Int32(0)
                 if lane < next_len:
                     fg_n = flatten_ids[start + next_start + lane]
                     bg_n = (
@@ -2111,6 +2113,7 @@ def _backward_eval3d_fused_kernel(
                 cute.arch.cp_async_commit_group()
 
             cur_off = cur * chunk_sz
+            cur_wh = cur * n_whit_slot
             if chunk_start <= warp_max:
                 k = cute.min(chunk_len - 1, warp_max - chunk_start)
                 while k >= 0:
@@ -2398,7 +2401,7 @@ def _backward_eval3d_fused_kernel(
                             red_a = half2.warp_sums(vals_a, lane)
                             wslot = warp * chunk_sz + k
                             if lane == 0:
-                                s_whit[wslot] = cutlass.Int32(1)
+                                s_whit[cur_wh + wslot] = cutlass.Int32(1)
                             if (lane & 1) == 0:
                                 s_wgrad[wslot * wgrad_stride + (lane >> 1)] = red_a
 
@@ -2446,7 +2449,7 @@ def _backward_eval3d_fused_kernel(
 
             if lane < chunk_len:
                 if cutlass.const_expr(n_warps == 1):
-                    h0 = s_whit[lane]
+                    h0 = s_whit[cur_wh + lane]
                     if h0 != 0:
                         fg_out = s_fgid[cur_off + lane]
                         if fg_out >= 0:
@@ -2604,10 +2607,10 @@ def _backward_eval3d_fused_kernel(
                                 if v_c != cute.Float32(0.0):
                                     _red_add_gpu(g_colors.iterator + fg_out * cdim + c, v_c)
                 else:
-                    h0 = s_whit[lane]
-                    h1 = s_whit[chunk_sz + lane]
-                    h2 = s_whit[2 * chunk_sz + lane]
-                    h3 = s_whit[3 * chunk_sz + lane]
+                    h0 = s_whit[cur_wh + lane]
+                    h1 = s_whit[cur_wh + chunk_sz + lane]
+                    h2 = s_whit[cur_wh + 2 * chunk_sz + lane]
+                    h3 = s_whit[cur_wh + 3 * chunk_sz + lane]
                     if h0 != 0 or h1 != 0 or h2 != 0 or h3 != 0:
                         fg_out = s_fgid[cur_off + lane]
                         if fg_out >= 0:
@@ -2883,8 +2886,6 @@ def _backward_eval3d_fused_kernel(
 
             if has_next:
                 cute.arch.sync_threads()
-                s_whit[tid] = cutlass.Int32(0)
-                cute.arch.sync_warp()
 
             cur = nxt
             chunk_end = next_end
