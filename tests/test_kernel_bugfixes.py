@@ -1167,3 +1167,59 @@ def test_sparse_bugfixes():
                     0, 1, t, m2d[:1], con[:1], opas_cn[:1], W, H, ts, offs_1, fids_1
                 )
             )(trans)
+
+
+def test_cute_compact_sort_scan_by_depth_and_fill_tail():
+    """Verify CuTe compact_sort_scan_by_depth and single-pass sort_pairs_by_tile."""
+    if not _HAS_CUTE:
+        pytest.skip("CuTe GPU required")
+
+    from splatax.kernels.pair_sort import compact_sort_scan_by_depth, sort_pairs_by_tile
+
+    # Multi-block (> 2048) with negative depths, -0.0/+0.0 ties, zero counts, and tail block.
+    rng = np.random.default_rng(7)
+    n = 5137
+    depths_np = rng.uniform(-10.0, 20.0, size=(n,)).astype(np.float32)
+    depths_np[10:20] = np.float32(-0.0)
+    depths_np[20:30] = np.float32(0.0)
+    depths_np[100:120] = np.float32(3.5)
+    counts_np = np.where(rng.uniform(size=(n,)) < 0.4, rng.integers(1, 9, size=(n,)), 0).astype(
+        np.int32
+    )
+
+    order_vis, counts_ord, end_offsets, vis_count, pair_count = jax.jit(compact_sort_scan_by_depth)(
+        jnp.asarray(depths_np), jnp.asarray(counts_np)
+    )
+    vis_n = int(vis_count[0])
+    vis_idx = np.flatnonzero(counts_np > 0)
+    # Canonicalize -0.0 to +0.0 before stable argsort to match _float_to_sortable_u32
+    exp_order = vis_idx[np.argsort(depths_np[vis_idx] + np.float32(0.0), kind="stable")]
+    exp_counts = counts_np[exp_order]
+    exp_offsets = np.cumsum(exp_counts, dtype=np.int32)
+    assert vis_n == len(exp_order)
+    assert int(pair_count[0]) == int(exp_offsets[-1])
+    np.testing.assert_array_equal(np.asarray(order_vis)[:vis_n], exp_order)
+    np.testing.assert_array_equal(np.asarray(counts_ord)[:vis_n], exp_counts)
+    np.testing.assert_array_equal(np.asarray(end_offsets)[:vis_n], exp_offsets)
+
+    # All-zero counts edge case
+    _, _, _, z_vis, z_pairs = jax.jit(compact_sort_scan_by_depth)(
+        jnp.asarray(depths_np[:17]), jnp.zeros((17,), dtype=jnp.int32)
+    )
+    assert int(z_vis[0]) == 0 and int(z_pairs[0]) == 0
+
+    # Single-pass sort_pairs_by_tile with fill_tail=True (u16 and u32, 1/2/3 passes)
+    for dtype, num_tiles, sentinel in [
+        (jnp.uint16, 16, 0xFFFF),
+        (jnp.uint16, 4096, 0xFFFF),
+        (jnp.uint32, 70000, 0xFFFFFFFF),
+    ]:
+        keys = jnp.array([5, 2, 7, 1, 2, 9, 9], dtype=dtype)
+        vals = jnp.array([10, 20, 30, 40, 50, 60, 70], dtype=jnp.int32)
+        sk, sv = jax.jit(
+            lambda k, v: sort_pairs_by_tile(k, v, jnp.int32(5), num_tiles, fill_tail=True)
+        )(keys, vals)
+        np.testing.assert_array_equal(np.asarray(sk[:5]), np.array([1, 2, 2, 5, 7], dtype=dtype))
+        np.testing.assert_array_equal(np.asarray(sv[:5]), np.array([40, 20, 50, 10, 30]))
+        np.testing.assert_array_equal(np.asarray(sk[5:]), np.array([sentinel, sentinel]))
+        np.testing.assert_array_equal(np.asarray(sv[5:]), np.array([-1, -1]))

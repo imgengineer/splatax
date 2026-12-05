@@ -1228,15 +1228,26 @@ def isect_tiles_cute(
     count_call = _get_count_call(n_entries, tile_size, tile_width, tile_height, use_accutile)
     counts = count_call(m2d_1d, rad_1d, con_1d, opa_1d)
 
-    # Depth-first ordering: compact visible (counts > 0), stably depth-sort only the
-    # visible entries via dynamic-count CuTe radix sort, and fuse counts gather + scan.
+    # Depth-first ordering: for large scenes (>= 3M entries), visible-only compaction +
+    # dynamic-count CuTe depth radix sort saves 150-255 us/step over full-N CUB sort.
+    # For smaller/transient densification buckets (< 3M), precompiled XLA/CUB avoids
+    # ~650 ms of per-bucket CuTe compilation overhead.
     use_radix = sort and num_tile_keys <= (1 << 24)
-    if use_radix:
+    if use_radix and n_entries >= 3_000_000:
         order, counts_ord, end_offsets_ord, vis_count_arg, pair_count_1 = (
             compact_sort_scan_by_depth(dep_1d, counts)
         )
         pair_count = pair_count_1[0]
         has_vis_count = True
+    elif use_radix:
+        _, order = jax.lax.sort(
+            (dep_1d, jnp.arange(n_entries, dtype=jnp.int32)), num_keys=1, is_stable=True
+        )
+        counts_ord = counts[order]
+        end_offsets_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
+        pair_count = end_offsets_ord[-1]
+        vis_count_arg = jnp.zeros((1,), dtype=jnp.int32)
+        has_vis_count = False
     else:
         order = jnp.zeros((1,), dtype=jnp.int32)
         counts_ord = counts
