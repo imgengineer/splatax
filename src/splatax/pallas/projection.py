@@ -14,12 +14,20 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, scf
 from jaxlib.mlir.dialects import gpu as gpu_d
+from jaxlib.mlir.dialects import math as math_d
 from jaxlib.mlir.dialects import memref as memref_d
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ._mgpu import (
+    _REF_RO,
+    _REF_RW,
+    _REF_WO,
     _emit_atomic_add_elem,
     _extract_splat,
+    _ptx_abs,
+    _ptx_ld_global_v4_f32,
+    _ptx_rsqrt_approx,
+    _ptx_st_global_v4_f32,
     _scalar_from_reg,
     mgpu_arange,
     mgpu_atomic_add,
@@ -228,198 +236,388 @@ def _proj_3dgs_fwd_pallas(
         o_con,
         o_cmp,
     ):
-        bc = mgpu_program_id(0)
-        nb = mgpu_program_id(1)
-        b_idx = bc // jnp.int32(C)
-        n = nb * jnp.int32(block) + mgpu_arange(block, jnp.int32)
-        in_b = n < jnp.int32(N)
-        idx = bc * jnp.int32(N) + n
-        bn = b_idx * jnp.int32(N) + n
+        bc_arg = mgpu_program_id(0)
+        nb_arg = mgpu_program_id(1)
 
-        vb = bc * jnp.int32(16)
-        R00, R01, R02, t0 = vm_ref[vb], vm_ref[vb + 1], vm_ref[vb + 2], vm_ref[vb + 3]
-        R10, R11, R12, t1 = vm_ref[vb + 4], vm_ref[vb + 5], vm_ref[vb + 6], vm_ref[vb + 7]
-        R20, R21, R22, t2 = vm_ref[vb + 8], vm_ref[vb + 9], vm_ref[vb + 10], vm_ref[vb + 11]
-
-        mx = mgpu_load(m_ref, bn * jnp.int32(3), mask=in_b, other=jnp.float32(0.0))
-        my = mgpu_load(m_ref, bn * jnp.int32(3) + jnp.int32(1), mask=in_b, other=jnp.float32(0.0))
-        mz = mgpu_load(m_ref, bn * jnp.int32(3) + jnp.int32(2), mask=in_b, other=jnp.float32(0.0))
-        tx = R00 * mx + R01 * my + R02 * mz + t0
-        ty = R10 * mx + R11 * my + R12 * mz + t1
-        tz = R20 * mx + R21 * my + R22 * mz + t2
-        in_z = in_b & (tz >= jnp.float32(near_plane)) & (tz <= jnp.float32(far_plane))
-
-        if use_covars:
-            s00 = mgpu_load(cov_ref, bn * jnp.int32(6), mask=in_z, other=jnp.float32(0.0))
-            s01 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(1), mask=in_z, other=jnp.float32(0.0)
-            )
-            s02 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(2), mask=in_z, other=jnp.float32(0.0)
-            )
-            s11 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(3), mask=in_z, other=jnp.float32(0.0)
-            )
-            s12 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(4), mask=in_z, other=jnp.float32(0.0)
-            )
-            s22 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(5), mask=in_z, other=jnp.float32(0.0)
-            )
-        else:
-            qw = mgpu_load(q_ref, bn * jnp.int32(4), mask=in_z, other=jnp.float32(1.0))
-            qx = mgpu_load(
-                q_ref, bn * jnp.int32(4) + jnp.int32(1), mask=in_z, other=jnp.float32(0.0)
-            )
-            qy = mgpu_load(
-                q_ref, bn * jnp.int32(4) + jnp.int32(2), mask=in_z, other=jnp.float32(0.0)
-            )
-            qz = mgpu_load(
-                q_ref, bn * jnp.int32(4) + jnp.int32(3), mask=in_z, other=jnp.float32(0.0)
-            )
-            _, _, _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_rot_vec(
-                qw, qx, qy, qz
-            )
-            sx = mgpu_load(s_ref, bn * jnp.int32(3), mask=in_z, other=jnp.float32(0.0))
-            sy = mgpu_load(
-                s_ref, bn * jnp.int32(3) + jnp.int32(1), mask=in_z, other=jnp.float32(0.0)
-            )
-            sz = mgpu_load(
-                s_ref, bn * jnp.int32(3) + jnp.int32(2), mask=in_z, other=jnp.float32(0.0)
-            )
-            m00, m01, m02 = r00 * sx, r01 * sy, r02 * sz
-            m10, m11, m12 = r10 * sx, r11 * sy, r12 * sz
-            m20, m21, m22 = r20 * sx, r21 * sy, r22 * sz
-            s00 = m00 * m00 + m01 * m01 + m02 * m02
-            s01 = m00 * m10 + m01 * m11 + m02 * m12
-            s02 = m00 * m20 + m01 * m21 + m02 * m22
-            s11 = m10 * m10 + m11 * m11 + m12 * m12
-            s12 = m10 * m20 + m11 * m21 + m12 * m22
-            s22 = m20 * m20 + m21 * m21 + m22 * m22
-
-        a00 = R00 * s00 + R01 * s01 + R02 * s02
-        a01 = R00 * s01 + R01 * s11 + R02 * s12
-        a02 = R00 * s02 + R01 * s12 + R02 * s22
-        a10 = R10 * s00 + R11 * s01 + R12 * s02
-        a11 = R10 * s01 + R11 * s11 + R12 * s12
-        a12 = R10 * s02 + R11 * s12 + R12 * s22
-        a20 = R20 * s00 + R21 * s01 + R22 * s02
-        a21 = R20 * s01 + R21 * s11 + R22 * s12
-        a22 = R20 * s02 + R21 * s12 + R22 * s22
-
-        cc00 = a00 * R00 + a01 * R01 + a02 * R02
-        cc01 = a00 * R10 + a01 * R11 + a02 * R12
-        cc02 = a00 * R20 + a01 * R21 + a02 * R22
-        cc11 = a10 * R10 + a11 * R11 + a12 * R12
-        cc12 = a10 * R20 + a11 * R21 + a12 * R22
-        cc22 = a20 * R20 + a21 * R21 + a22 * R22
-
-        kb = bc * jnp.int32(9)
-        fx, fy, cx, cy = k_ref[kb], k_ref[kb + 4], k_ref[kb + 2], k_ref[kb + 5]
-        if is_ortho:
-            u2d = fx * tx + cx
-            v2d = fy * ty + cy
-            j00 = fx
-            j02 = jnp.float32(0.0)
-            j11 = fy
-            j12 = jnp.float32(0.0)
-        else:
-            safe_tz = jnp.where(jnp.abs(tz) > jnp.float32(1e-8), tz, jnp.float32(1.0))
-            rz = jnp.float32(1.0) / safe_tz
-            rz2 = rz * rz
-            tan_fovx = jnp.float32(0.5 * width) / fx
-            tan_fovy = jnp.float32(0.5 * height) / fy
-            lim_xp = (jnp.float32(width) - cx) / fx + jnp.float32(0.3) * tan_fovx
-            lim_xn = cx / fx + jnp.float32(0.3) * tan_fovx
-            lim_yp = (jnp.float32(height) - cy) / fy + jnp.float32(0.3) * tan_fovy
-            lim_yn = cy / fy + jnp.float32(0.3) * tan_fovy
-            tx_c = tz * jnp.clip(tx * rz, jnp.float32(0.0) - lim_xn, lim_xp)
-            ty_c = tz * jnp.clip(ty * rz, jnp.float32(0.0) - lim_yn, lim_yp)
-            u2d = fx * tx * rz + cx
-            v2d = fy * ty * rz + cy
-            j00 = fx * rz
-            j02 = jnp.float32(-1.0) * fx * tx_c * rz2
-            j11 = fy * rz
-            j12 = jnp.float32(-1.0) * fy * ty_c * rz2
-
-        b00 = j00 * cc00 + j02 * cc02
-        b01 = j00 * cc01 + j02 * cc12
-        b02 = j00 * cc02 + j02 * cc22
-        b11 = j11 * cc11 + j12 * cc12
-        b12 = j11 * cc12 + j12 * cc22
-        v00 = b00 * j00 + b02 * j02
-        v01 = b01 * j11 + b02 * j12
-        v11 = b11 * j11 + b12 * j12
-
-        det_orig = v00 * v11 - v01 * v01
-        c00 = v00 + jnp.float32(eps2d)
-        c01 = v01
-        c11 = v11 + jnp.float32(eps2d)
-        det_blur = c00 * c11 - c01 * c01
-
-        valid = in_z & (det_blur > jnp.float32(0.0))
-        inv_det = jnp.where(
-            valid,
-            jnp.float32(1.0) / jnp.where(valid, det_blur, jnp.float32(1.0)),
-            jnp.float32(0.0),
+        @plgpu.inline_mgpu(
+            arg_types=(
+                *((_REF_RO,) * 7),
+                *((_REF_WO,) * 5),
+                plgpu.Layout.WG_SPLAT,
+                plgpu.Layout.WG_SPLAT,
+            ),
+            return_type=(),
         )
-        if calc_comp:
-            ratio = jnp.where(valid, det_orig * inv_det, jnp.float32(0.0))
-            comp = jnp.sqrt(jnp.maximum(jnp.float32(MIN_COMPENSATION * MIN_COMPENSATION), ratio))
-        else:
-            comp = mgpu_full(block, jnp.float32(1.0), jnp.float32)
+        def _run_fwd(
+            ctx,
+            m_ir,
+            q_ir,
+            s_ir,
+            cov_ir,
+            vm_ir,
+            k_ir,
+            op_ir,
+            rad_o,
+            m2d_o,
+            dep_o,
+            con_o,
+            cmp_o,
+            bc_fa,
+            nb_fa,
+        ):
+            del ctx
+            idx_ty = ir.IndexType.get()
+            i1 = ir.IntegerType.get_signless(1)
+            i32 = ir.IntegerType.get_signless(32)
+            i64 = ir.IntegerType.get_signless(64)
+            f32 = ir.F32Type.get()
 
-        ext = mgpu_full(block, jnp.float32(GAUSSIAN_EXTEND), jnp.float32)
-        if has_opa:
-            opac = mgpu_load(op_ref, bn, mask=in_z, other=jnp.float32(0.0))
-            if calc_comp:
-                opac = opac * comp
-            valid = valid & (opac >= jnp.float32(ALPHA_THRESHOLD))
-            safe_op = jnp.maximum(opac, jnp.float32(ALPHA_THRESHOLD))
-            ext = jnp.minimum(
-                jnp.float32(GAUSSIAN_EXTEND),
-                jnp.sqrt(jnp.float32(2.0) * jnp.log(safe_op / jnp.float32(ALPHA_THRESHOLD))),
-            )
+            tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            bc = _extract_splat(bc_fa)
+            nb = _extract_splat(nb_fa)
+            n_i32 = arith.addi(arith.muli(nb, arith.constant(i32, block)), tid_i32)
 
-        rx = mgpu_ceil(ext * jnp.sqrt(jnp.maximum(c00, jnp.float32(0.0))))
-        ry = mgpu_ceil(ext * jnp.sqrt(jnp.maximum(c11, jnp.float32(0.0))))
-        valid = (
-            valid
-            & ((rx > jnp.float32(radius_clip)) | (ry > jnp.float32(radius_clip)))
-            & (u2d + rx > jnp.float32(0.0))
-            & (u2d - rx < jnp.float32(width))
-            & (v2d + ry > jnp.float32(0.0))
-            & (v2d - ry < jnp.float32(height))
-        )
+            if_in = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, n_i32, arith.constant(i32, N)))
+            with ir.InsertionPoint(if_in.then_block):
+                c0_i1 = arith.constant(i1, 0)
+                c0_i32 = arith.constant(i32, 0)
+                c1_idx = arith.constant(idx_ty, 1)
+                c2_idx = arith.constant(idx_ty, 2)
+                c3_idx = arith.constant(idx_ty, 3)
+                c0_f = arith.constant(f32, 0.0)
+                c1_f = arith.constant(f32, 1.0)
+                c2_f = arith.constant(f32, 2.0)
+                cm2_f = arith.constant(f32, -2.0)
 
-        z0 = jnp.float32(0.0)
-        mgpu_store(
+                b_idx = arith.divui(bc, arith.constant(i32, C))
+                idx_i32 = arith.addi(arith.muli(bc, arith.constant(i32, N)), n_i32)
+                bn_i32 = arith.addi(arith.muli(b_idx, arith.constant(i32, N)), n_i32)
+                idx_i = arith.index_cast(idx_ty, idx_i32)
+                bn_i = arith.index_cast(idx_ty, bn_i32)
+
+                vb = arith.muli(arith.index_cast(idx_ty, bc), arith.constant(idx_ty, 16))
+                R00 = memref_d.load(vm_ir, [vb])
+                R01 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 1))])
+                R02 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 2))])
+                t0 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 3))])
+                R10 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 4))])
+                R11 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 5))])
+                R12 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 6))])
+                t1 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 7))])
+                R20 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 8))])
+                R21 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 9))])
+                R22 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 10))])
+                t2 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 11))])
+
+                bn3 = arith.muli(bn_i, c3_idx)
+                mx = memref_d.load(m_ir, [bn3])
+                my = memref_d.load(m_ir, [arith.addi(bn3, c1_idx)])
+                mz = memref_d.load(m_ir, [arith.addi(bn3, c2_idx)])
+                tx = math_d.fma(R00, mx, math_d.fma(R01, my, math_d.fma(R02, mz, t0)))
+                ty = math_d.fma(R10, mx, math_d.fma(R11, my, math_d.fma(R12, mz, t1)))
+                tz = math_d.fma(R20, mx, math_d.fma(R21, my, math_d.fma(R22, mz, t2)))
+
+                in_z = arith.andi(
+                    arith.cmpf(arith.CmpFPredicate.OGE, tz, arith.constant(f32, float(near_plane))),
+                    arith.cmpf(arith.CmpFPredicate.OLE, tz, arith.constant(f32, float(far_plane))),
+                )
+                if has_opa:
+                    if_op = scf.IfOp(in_z, [i1, f32], has_else=True)
+                    with ir.InsertionPoint(if_op.then_block):
+                        op_v = memref_d.load(op_ir, [bn_i])
+                        if eps2d >= 0.0:
+                            ok_op = arith.cmpf(
+                                arith.CmpFPredicate.OGE,
+                                op_v,
+                                arith.constant(f32, float(ALPHA_THRESHOLD)),
+                            )
+                        else:
+                            ok_op = arith.constant(i1, 1)
+                        scf.yield_([ok_op, op_v])
+                    with ir.InsertionPoint(if_op.else_block):
+                        scf.yield_([c0_i1, c0_f])
+                    valid0, raw_opac = if_op.results[0], if_op.results[1]
+                else:
+                    valid0, raw_opac = in_z, c1_f
+
+                res_tys = [i1, i32, i32, f32, f32, f32, f32, f32, f32]
+                if_v0 = scf.IfOp(valid0, res_tys, has_else=True)
+                with ir.InsertionPoint(if_v0.then_block):
+                    if use_covars:
+                        bn6 = arith.muli(bn_i, arith.constant(idx_ty, 6))
+                        s00 = memref_d.load(cov_ir, [bn6])
+                        s01 = memref_d.load(cov_ir, [arith.addi(bn6, c1_idx)])
+                        s02 = memref_d.load(cov_ir, [arith.addi(bn6, c2_idx)])
+                        s11 = memref_d.load(cov_ir, [arith.addi(bn6, c3_idx)])
+                        s12 = memref_d.load(cov_ir, [arith.addi(bn6, arith.constant(idx_ty, 4))])
+                        s22 = memref_d.load(cov_ir, [arith.addi(bn6, arith.constant(idx_ty, 5))])
+                    else:
+                        bn4_i64 = arith.muli(arith.extsi(i64, bn_i32), arith.constant(i64, 4))
+                        qw, qx, qy, qz = _ptx_ld_global_v4_f32(q_ir, bn4_i64)
+                        q_n2 = math_d.fma(
+                            qw, qw, math_d.fma(qx, qx, math_d.fma(qy, qy, arith.mulf(qz, qz)))
+                        )
+                        c_qeps = arith.constant(f32, 1e-12)
+                        q_inv = _ptx_rsqrt_approx(
+                            arith.select(
+                                arith.cmpf(arith.CmpFPredicate.OGT, q_n2, c_qeps), q_n2, c_qeps
+                            )
+                        )
+                        w, x, y, z = (
+                            arith.mulf(qw, q_inv),
+                            arith.mulf(qx, q_inv),
+                            arith.mulf(qy, q_inv),
+                            arith.mulf(qz, q_inv),
+                        )
+                        sx = memref_d.load(s_ir, [bn3])
+                        sy = memref_d.load(s_ir, [arith.addi(bn3, c1_idx)])
+                        sz = memref_d.load(s_ir, [arith.addi(bn3, c2_idx)])
+                        xx, yy, zz = arith.mulf(x, x), arith.mulf(y, y), arith.mulf(z, z)
+                        xy, xz, yz = arith.mulf(x, y), arith.mulf(x, z), arith.mulf(y, z)
+                        wx, wy, wz = arith.mulf(w, x), arith.mulf(w, y), arith.mulf(w, z)
+                        m00 = arith.mulf(math_d.fma(cm2_f, arith.addf(yy, zz), c1_f), sx)
+                        m01 = arith.mulf(arith.mulf(c2_f, arith.subf(xy, wz)), sy)
+                        m02 = arith.mulf(arith.mulf(c2_f, arith.addf(xz, wy)), sz)
+                        m10 = arith.mulf(arith.mulf(c2_f, arith.addf(xy, wz)), sx)
+                        m11 = arith.mulf(math_d.fma(cm2_f, arith.addf(xx, zz), c1_f), sy)
+                        m12 = arith.mulf(arith.mulf(c2_f, arith.subf(yz, wx)), sz)
+                        m20 = arith.mulf(arith.mulf(c2_f, arith.subf(xz, wy)), sx)
+                        m21 = arith.mulf(arith.mulf(c2_f, arith.addf(yz, wx)), sy)
+                        m22 = arith.mulf(math_d.fma(cm2_f, arith.addf(xx, yy), c1_f), sz)
+                        s00 = math_d.fma(m00, m00, math_d.fma(m01, m01, arith.mulf(m02, m02)))
+                        s01 = math_d.fma(m00, m10, math_d.fma(m01, m11, arith.mulf(m02, m12)))
+                        s02 = math_d.fma(m00, m20, math_d.fma(m01, m21, arith.mulf(m02, m22)))
+                        s11 = math_d.fma(m10, m10, math_d.fma(m11, m11, arith.mulf(m12, m12)))
+                        s12 = math_d.fma(m10, m20, math_d.fma(m11, m21, arith.mulf(m12, m22)))
+                        s22 = math_d.fma(m20, m20, math_d.fma(m21, m21, arith.mulf(m22, m22)))
+
+                    a00 = math_d.fma(R00, s00, math_d.fma(R01, s01, arith.mulf(R02, s02)))
+                    a01 = math_d.fma(R00, s01, math_d.fma(R01, s11, arith.mulf(R02, s12)))
+                    a02 = math_d.fma(R00, s02, math_d.fma(R01, s12, arith.mulf(R02, s22)))
+                    a10 = math_d.fma(R10, s00, math_d.fma(R11, s01, arith.mulf(R12, s02)))
+                    a11 = math_d.fma(R10, s01, math_d.fma(R11, s11, arith.mulf(R12, s12)))
+                    a12 = math_d.fma(R10, s02, math_d.fma(R11, s12, arith.mulf(R12, s22)))
+                    a20 = math_d.fma(R20, s00, math_d.fma(R21, s01, arith.mulf(R22, s02)))
+                    a21 = math_d.fma(R20, s01, math_d.fma(R21, s11, arith.mulf(R22, s12)))
+                    a22 = math_d.fma(R20, s02, math_d.fma(R21, s12, arith.mulf(R22, s22)))
+
+                    cc00 = math_d.fma(a00, R00, math_d.fma(a01, R01, arith.mulf(a02, R02)))
+                    cc01 = math_d.fma(a00, R10, math_d.fma(a01, R11, arith.mulf(a02, R12)))
+                    cc02 = math_d.fma(a00, R20, math_d.fma(a01, R21, arith.mulf(a02, R22)))
+                    cc11 = math_d.fma(a10, R10, math_d.fma(a11, R11, arith.mulf(a12, R12)))
+                    cc12 = math_d.fma(a10, R20, math_d.fma(a11, R21, arith.mulf(a12, R22)))
+                    cc22 = math_d.fma(a20, R20, math_d.fma(a21, R21, arith.mulf(a22, R22)))
+
+                    kb = arith.muli(arith.index_cast(idx_ty, bc), arith.constant(idx_ty, 9))
+                    fx = memref_d.load(k_ir, [kb])
+                    fy = memref_d.load(k_ir, [arith.addi(kb, arith.constant(idx_ty, 4))])
+                    cx = memref_d.load(k_ir, [arith.addi(kb, c2_idx)])
+                    cy = memref_d.load(k_ir, [arith.addi(kb, arith.constant(idx_ty, 5))])
+                    c_w_f = arith.constant(f32, float(width))
+                    c_h_f = arith.constant(f32, float(height))
+
+                    if is_ortho:
+                        u2d = math_d.fma(fx, tx, cx)
+                        v2d = math_d.fma(fy, ty, cy)
+                        j00, j02, j11, j12 = fx, c0_f, fy, c0_f
+                    else:
+                        safe_tz = arith.select(
+                            arith.cmpf(
+                                arith.CmpFPredicate.OGT, _ptx_abs(tz), arith.constant(f32, 1e-8)
+                            ),
+                            tz,
+                            c1_f,
+                        )
+                        rz = arith.divf(c1_f, safe_tz)
+                        rz2 = arith.mulf(rz, rz)
+                        inv_fx = arith.divf(c1_f, fx)
+                        inv_fy = arith.divf(c1_f, fy)
+                        tan_fovx = arith.mulf(arith.constant(f32, 0.5 * width), inv_fx)
+                        tan_fovy = arith.mulf(arith.constant(f32, 0.5 * height), inv_fy)
+                        c03_f = arith.constant(f32, 0.3)
+                        lim_xp = math_d.fma(
+                            c03_f, tan_fovx, arith.mulf(arith.subf(c_w_f, cx), inv_fx)
+                        )
+                        lim_xn = math_d.fma(c03_f, tan_fovx, arith.mulf(cx, inv_fx))
+                        lim_yp = math_d.fma(
+                            c03_f, tan_fovy, arith.mulf(arith.subf(c_h_f, cy), inv_fy)
+                        )
+                        lim_yn = math_d.fma(c03_f, tan_fovy, arith.mulf(cy, inv_fy))
+                        rx_r = arith.mulf(tx, rz)
+                        ry_r = arith.mulf(ty, rz)
+                        neg_lxn = arith.negf(lim_xn)
+                        neg_lyn = arith.negf(lim_yn)
+                        cl_x = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OGT, rx_r, neg_lxn), rx_r, neg_lxn
+                        )
+                        cl_x = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OLT, cl_x, lim_xp), cl_x, lim_xp
+                        )
+                        cl_y = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OGT, ry_r, neg_lyn), ry_r, neg_lyn
+                        )
+                        cl_y = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OLT, cl_y, lim_yp), cl_y, lim_yp
+                        )
+                        tx_c = arith.mulf(tz, cl_x)
+                        ty_c = arith.mulf(tz, cl_y)
+                        u2d = math_d.fma(fx, rx_r, cx)
+                        v2d = math_d.fma(fy, ry_r, cy)
+                        j00 = arith.mulf(fx, rz)
+                        j02 = arith.negf(arith.mulf(arith.mulf(fx, tx_c), rz2))
+                        j11 = arith.mulf(fy, rz)
+                        j12 = arith.negf(arith.mulf(arith.mulf(fy, ty_c), rz2))
+
+                    b00 = math_d.fma(j00, cc00, arith.mulf(j02, cc02))
+                    b01 = math_d.fma(j00, cc01, arith.mulf(j02, cc12))
+                    b02 = math_d.fma(j00, cc02, arith.mulf(j02, cc22))
+                    b11 = math_d.fma(j11, cc11, arith.mulf(j12, cc12))
+                    b12 = math_d.fma(j11, cc12, arith.mulf(j12, cc22))
+                    v00 = math_d.fma(b00, j00, arith.mulf(b02, j02))
+                    v01 = math_d.fma(b01, j11, arith.mulf(b02, j12))
+                    v11 = math_d.fma(b11, j11, arith.mulf(b12, j12))
+
+                    det_orig = math_d.fma(v00, v11, arith.negf(arith.mulf(v01, v01)))
+                    c_eps2d = arith.constant(f32, float(eps2d))
+                    c00 = arith.addf(v00, c_eps2d)
+                    c01 = v01
+                    c11 = arith.addf(v11, c_eps2d)
+                    det_blur = math_d.fma(c00, c11, arith.negf(arith.mulf(c01, c01)))
+                    val = arith.cmpf(arith.CmpFPredicate.OGT, det_blur, c0_f)
+                    inv_det = arith.select(
+                        val, arith.divf(c1_f, arith.select(val, det_blur, c1_f)), c0_f
+                    )
+                    if calc_comp:
+                        ratio = arith.select(val, arith.mulf(det_orig, inv_det), c0_f)
+                        c_mc2 = arith.constant(f32, float(MIN_COMPENSATION * MIN_COMPENSATION))
+                        comp = math_d.sqrt(
+                            arith.select(
+                                arith.cmpf(arith.CmpFPredicate.OGT, ratio, c_mc2), ratio, c_mc2
+                            )
+                        )
+                    else:
+                        comp = c1_f
+
+                    c_ext = arith.constant(f32, float(GAUSSIAN_EXTEND))
+                    if has_opa:
+                        opac = arith.mulf(raw_opac, comp) if calc_comp else raw_opac
+                        c_athr = arith.constant(f32, float(ALPHA_THRESHOLD))
+                        val = arith.andi(val, arith.cmpf(arith.CmpFPredicate.OGE, opac, c_athr))
+                        safe_op = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OGT, opac, c_athr), opac, c_athr
+                        )
+                        ext_c = math_d.sqrt(
+                            arith.mulf(
+                                c2_f,
+                                math_d.log(
+                                    arith.mulf(
+                                        safe_op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD))
+                                    )
+                                ),
+                            )
+                        )
+                        ext = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OLT, ext_c, c_ext), ext_c, c_ext
+                        )
+                    else:
+                        ext = c_ext
+
+                    rx_f = math_d.ceil(
+                        arith.mulf(
+                            ext,
+                            math_d.sqrt(
+                                arith.select(
+                                    arith.cmpf(arith.CmpFPredicate.OGT, c00, c0_f), c00, c0_f
+                                )
+                            ),
+                        )
+                    )
+                    ry_f = math_d.ceil(
+                        arith.mulf(
+                            ext,
+                            math_d.sqrt(
+                                arith.select(
+                                    arith.cmpf(arith.CmpFPredicate.OGT, c11, c0_f), c11, c0_f
+                                )
+                            ),
+                        )
+                    )
+                    c_rclip = arith.constant(f32, float(radius_clip))
+                    val = arith.andi(
+                        val,
+                        arith.andi(
+                            arith.ori(
+                                arith.cmpf(arith.CmpFPredicate.OGT, rx_f, c_rclip),
+                                arith.cmpf(arith.CmpFPredicate.OGT, ry_f, c_rclip),
+                            ),
+                            arith.andi(
+                                arith.andi(
+                                    arith.cmpf(
+                                        arith.CmpFPredicate.OGT, arith.addf(u2d, rx_f), c0_f
+                                    ),
+                                    arith.cmpf(
+                                        arith.CmpFPredicate.OLT, arith.subf(u2d, rx_f), c_w_f
+                                    ),
+                                ),
+                                arith.andi(
+                                    arith.cmpf(
+                                        arith.CmpFPredicate.OGT, arith.addf(v2d, ry_f), c0_f
+                                    ),
+                                    arith.cmpf(
+                                        arith.CmpFPredicate.OLT, arith.subf(v2d, ry_f), c_h_f
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )
+                    scf.yield_(
+                        [
+                            val,
+                            arith.fptosi(i32, rx_f),
+                            arith.fptosi(i32, ry_f),
+                            u2d,
+                            v2d,
+                            arith.mulf(c11, inv_det),
+                            arith.negf(arith.mulf(c01, inv_det)),
+                            arith.mulf(c00, inv_det),
+                            comp,
+                        ]
+                    )
+                with ir.InsertionPoint(if_v0.else_block):
+                    scf.yield_([c0_i1, c0_i32, c0_i32, c0_f, c0_f, c0_f, c0_f, c0_f, c0_f])
+
+                rv = list(if_v0.results)
+                v_ok = rv[0]
+                idx2 = arith.muli(idx_i, c2_idx)
+                idx3 = arith.muli(idx_i, c3_idx)
+                memref_d.store(arith.select(v_ok, rv[1], c0_i32), rad_o, [idx2])
+                memref_d.store(arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(idx2, c1_idx)])
+                memref_d.store(arith.select(v_ok, rv[3], c0_f), m2d_o, [idx2])
+                memref_d.store(arith.select(v_ok, rv[4], c0_f), m2d_o, [arith.addi(idx2, c1_idx)])
+                memref_d.store(arith.select(v_ok, tz, c0_f), dep_o, [idx_i])
+                memref_d.store(arith.select(v_ok, rv[5], c0_f), con_o, [idx3])
+                memref_d.store(arith.select(v_ok, rv[6], c0_f), con_o, [arith.addi(idx3, c1_idx)])
+                memref_d.store(arith.select(v_ok, rv[7], c0_f), con_o, [arith.addi(idx3, c2_idx)])
+                if calc_comp:
+                    memref_d.store(arith.select(v_ok, rv[8], c0_f), cmp_o, [idx_i])
+                scf.yield_([])
+
+        _run_fwd(
+            m_ref,
+            q_ref,
+            s_ref,
+            cov_ref,
+            vm_ref,
+            k_ref,
+            op_ref,
             o_rad,
-            idx * jnp.int32(2),
-            jnp.where(valid, rx.astype(jnp.int32), jnp.int32(0)),
-            mask=in_b,
-        )
-        mgpu_store(
-            o_rad,
-            idx * jnp.int32(2) + jnp.int32(1),
-            jnp.where(valid, ry.astype(jnp.int32), jnp.int32(0)),
-            mask=in_b,
-        )
-        mgpu_store(o_m2d, idx * jnp.int32(2), jnp.where(valid, u2d, z0), mask=in_b)
-        mgpu_store(o_m2d, idx * jnp.int32(2) + jnp.int32(1), jnp.where(valid, v2d, z0), mask=in_b)
-        mgpu_store(o_dep, idx, jnp.where(valid, tz, z0), mask=in_b)
-        mgpu_store(o_con, idx * jnp.int32(3), jnp.where(valid, c11 * inv_det, z0), mask=in_b)
-        mgpu_store(
+            o_m2d,
+            o_dep,
             o_con,
-            idx * jnp.int32(3) + jnp.int32(1),
-            jnp.where(valid, jnp.float32(-1.0) * c01 * inv_det, z0),
-            mask=in_b,
+            o_cmp,
+            bc_arg,
+            nb_arg,
         )
-        mgpu_store(
-            o_con, idx * jnp.int32(3) + jnp.int32(2), jnp.where(valid, c00 * inv_det, z0), mask=in_b
-        )
-        if calc_comp:
-            mgpu_store(o_cmp, idx, jnp.where(valid, comp, z0), mask=in_b)
 
     return mgpu_call(
         kernel,
@@ -431,6 +629,7 @@ def _proj_3dgs_fwd_pallas(
             jax.ShapeDtypeStruct((n_total if calc_comp else 1,), jnp.float32),
         ),
         grid=(B * C, pl.cdiv(N, block)),
+        num_threads=1,
         compiler_params=_NO_REDUCE,
     )(means_1d, quats_1d, scales_1d, covars_1d, vm_1d, k_1d, opa_1d)
 
@@ -464,7 +663,7 @@ def _proj_3dgs_bwd_pallas(
     bn_count = max(B * N, 1)
     bc_count = max(B * C, 1)
     single_cam = C == 1
-    block = 128
+    block = 256
 
     out_specs: list[tuple[str, int]] = [("gm", bn_count * 3)]
     if use_covars:
@@ -492,7 +691,6 @@ def _proj_3dgs_bwd_pallas(
     )
     n_ro = len(ro_args)
     n_out = len(out_specs)
-    # Only zero buffers that actually use atomics (gvm always; gm/gq/gs/gcov only when C > 1)!
     zero_out_indices = [
         i for i, (name, _) in enumerate(out_specs) if (name == "gvm" or not single_cam)
     ]
@@ -503,375 +701,859 @@ def _proj_3dgs_bwd_pallas(
     aliases = (
         {n_ro + k: out_i for k, out_i in enumerate(zero_out_indices)} if zero_out_indices else None
     )
+    aliased_out_set = set(zero_out_indices)
 
     def kernel(*k_args):
-        (
-            m_ref,
-            q_ref,
-            s_ref,
-            cov_ref,
-            vm_ref,
-            k_ref,
-            rad_ref,
-            con_ref,
-            cmp_ref,
-            vm2d_r,
-            vdep_r,
-            vcon_r,
-            vcmp_r,
-        ) = k_args[:n_ro]
+        ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro + n_zb : n_ro + n_zb + n_out]
-        s_cam_ref = k_args[n_ro + n_zb + n_out] if compute_cam_grad else None
-        out_map = {name: ref for (name, _), ref in zip(out_specs, out_refs, strict=True)}
-        gm_ref = out_map["gm"]
-        gq_ref = out_map.get("gq")
-        gs_ref = out_map.get("gs")
-        gcov_ref = out_map.get("gcov")
-        gvm_ref = out_map.get("gvm")
-        bc = mgpu_program_id(0)
-        nb = mgpu_program_id(1)
-        b_idx = bc // jnp.int32(C)
-        n = nb * jnp.int32(block) + mgpu_arange(block, jnp.int32)
-        in_b = n < jnp.int32(N)
-        idx = bc * jnp.int32(N) + n
-        bn = b_idx * jnp.int32(N) + n
+        s_cam_refs = k_args[n_ro + n_zb + n_out :]
+        bc_arg = mgpu_program_id(0)
+        nb_arg = mgpu_program_id(1)
 
-        rx = mgpu_load(rad_ref, idx * jnp.int32(2), mask=in_b, other=jnp.int32(0))
-        ry = mgpu_load(rad_ref, idx * jnp.int32(2) + jnp.int32(1), mask=in_b, other=jnp.int32(0))
-        vis = in_b & (rx > 0) & (ry > 0)
-
-        vc0 = mgpu_load(vcon_r, idx * jnp.int32(3), mask=vis, other=jnp.float32(0.0))
-        vc1 = jnp.float32(0.5) * mgpu_load(
-            vcon_r, idx * jnp.int32(3) + jnp.int32(1), mask=vis, other=jnp.float32(0.0)
+        out_arg_types = tuple(_REF_RW if i in aliased_out_set else _REF_WO for i in range(n_out))
+        arg_types: tuple[object, ...] = (
+            *((_REF_RO,) * n_ro),
+            *out_arg_types,
+            *((plgpu.RefType(),) * len(s_cam_refs)),
+            plgpu.Layout.WG_SPLAT,
+            plgpu.Layout.WG_SPLAT,
         )
-        vc2 = mgpu_load(vcon_r, idx * jnp.int32(3) + jnp.int32(2), mask=vis, other=jnp.float32(0.0))
-        vu = mgpu_load(vm2d_r, idx * jnp.int32(2), mask=vis, other=jnp.float32(0.0))
-        vv = mgpu_load(vm2d_r, idx * jnp.int32(2) + jnp.int32(1), mask=vis, other=jnp.float32(0.0))
-        vtz_in = mgpu_load(vdep_r, idx, mask=vis, other=jnp.float32(0.0))
-        v_comp = (
-            mgpu_load(vcmp_r, idx, mask=vis, other=jnp.float32(0.0))
-            if calc_comp
-            else mgpu_zeros(block, jnp.float32)
-        )
-        cot_mag = (
-            jnp.abs(vc0)
-            + jnp.abs(vc1)
-            + jnp.abs(vc2)
-            + jnp.abs(vu)
-            + jnp.abs(vv)
-            + jnp.abs(vtz_in)
-            + jnp.abs(v_comp)
-        )
-        act = vis & (cot_mag > jnp.float32(0.0))
 
-        vb = bc * jnp.int32(16)
-        R00, R01, R02, t0 = vm_ref[vb], vm_ref[vb + 1], vm_ref[vb + 2], vm_ref[vb + 3]
-        R10, R11, R12, t1 = vm_ref[vb + 4], vm_ref[vb + 5], vm_ref[vb + 6], vm_ref[vb + 7]
-        R20, R21, R22, t2 = vm_ref[vb + 8], vm_ref[vb + 9], vm_ref[vb + 10], vm_ref[vb + 11]
+        @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+        def _run_bwd(ctx, *ir_args):
+            del ctx
+            (
+                m_ir,
+                q_ir,
+                s_ir,
+                cov_ir,
+                vm_ir,
+                k_ir,
+                rad_ir,
+                con_ir,
+                cmp_ir,
+                vm2d_ir,
+                vdep_ir,
+                vcon_ir,
+                vcmp_ir,
+            ) = ir_args[:n_ro]
+            out_irs = ir_args[n_ro : n_ro + n_out]
+            out_map = {name: ref for (name, _), ref in zip(out_specs, out_irs, strict=True)}
+            gm_ir = out_map["gm"]
+            gq_ir = out_map.get("gq")
+            gs_ir = out_map.get("gs")
+            gcov_ir = out_map.get("gcov")
+            gvm_ir = out_map.get("gvm")
+            s_cam_ir = ir_args[n_ro + n_out] if compute_cam_grad else None
+            bc = _extract_splat(ir_args[-2])
+            nb = _extract_splat(ir_args[-1])
 
-        mx = mgpu_load(m_ref, bn * jnp.int32(3), mask=act, other=jnp.float32(0.0))
-        my = mgpu_load(m_ref, bn * jnp.int32(3) + jnp.int32(1), mask=act, other=jnp.float32(0.0))
-        mz = mgpu_load(m_ref, bn * jnp.int32(3) + jnp.int32(2), mask=act, other=jnp.float32(0.0))
-        tx = R00 * mx + R01 * my + R02 * mz + t0
-        ty = R10 * mx + R11 * my + R12 * mz + t1
-        tz = R20 * mx + R21 * my + R22 * mz + t2
+            idx_ty = ir.IndexType.get()
+            i1 = ir.IntegerType.get_signless(1)
+            i32 = ir.IntegerType.get_signless(32)
+            i64 = ir.IntegerType.get_signless(64)
+            f32 = ir.F32Type.get()
 
-        if use_covars:
-            s00 = mgpu_load(cov_ref, bn * jnp.int32(6), mask=act, other=jnp.float32(0.0))
-            s01 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(1), mask=act, other=jnp.float32(0.0)
-            )
-            s02 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(2), mask=act, other=jnp.float32(0.0)
-            )
-            s11 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(3), mask=act, other=jnp.float32(0.0)
-            )
-            s12 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(4), mask=act, other=jnp.float32(0.0)
-            )
-            s22 = mgpu_load(
-                cov_ref, bn * jnp.int32(6) + jnp.int32(5), mask=act, other=jnp.float32(0.0)
-            )
-            q_inv = w = x = y = z = sx = sy = sz = mgpu_zeros(block, jnp.float32)
-            q00 = q01 = q02 = q10 = q11 = q12 = q20 = q21 = q22 = q_inv
-            m00 = m01 = m02 = m10 = m11 = m12 = m20 = m21 = m22 = q_inv
-        else:
-            qw = mgpu_load(q_ref, bn * jnp.int32(4), mask=act, other=jnp.float32(1.0))
-            qx = mgpu_load(
-                q_ref, bn * jnp.int32(4) + jnp.int32(1), mask=act, other=jnp.float32(0.0)
-            )
-            qy = mgpu_load(
-                q_ref, bn * jnp.int32(4) + jnp.int32(2), mask=act, other=jnp.float32(0.0)
-            )
-            qz = mgpu_load(
-                q_ref, bn * jnp.int32(4) + jnp.int32(3), mask=act, other=jnp.float32(0.0)
-            )
-            q_inv, w, x, y, z, q00, q01, q02, q10, q11, q12, q20, q21, q22 = _quat_to_rot_vec(
-                qw, qx, qy, qz
-            )
-            sx = mgpu_load(s_ref, bn * jnp.int32(3), mask=act, other=jnp.float32(0.0))
-            sy = mgpu_load(
-                s_ref, bn * jnp.int32(3) + jnp.int32(1), mask=act, other=jnp.float32(0.0)
-            )
-            sz = mgpu_load(
-                s_ref, bn * jnp.int32(3) + jnp.int32(2), mask=act, other=jnp.float32(0.0)
-            )
-            m00, m01, m02 = q00 * sx, q01 * sy, q02 * sz
-            m10, m11, m12 = q10 * sx, q11 * sy, q12 * sz
-            m20, m21, m22 = q20 * sx, q21 * sy, q22 * sz
-            s00 = m00 * m00 + m01 * m01 + m02 * m02
-            s01 = m00 * m10 + m01 * m11 + m02 * m12
-            s02 = m00 * m20 + m01 * m21 + m02 * m22
-            s11 = m10 * m10 + m11 * m11 + m12 * m12
-            s12 = m10 * m20 + m11 * m21 + m12 * m22
-            s22 = m20 * m20 + m21 * m21 + m22 * m22
+            tid = gpu_d.thread_id(gpu_d.Dimension.x)
+            tid_i32 = arith.index_cast(i32, tid)
+            warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
+            lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
 
-        a00 = R00 * s00 + R01 * s01 + R02 * s02
-        a01 = R00 * s01 + R01 * s11 + R02 * s12
-        a02 = R00 * s02 + R01 * s12 + R02 * s22
-        a10 = R10 * s00 + R11 * s01 + R12 * s02
-        a11 = R10 * s01 + R11 * s11 + R12 * s12
-        a12 = R10 * s02 + R11 * s12 + R12 * s22
-        a20 = R20 * s00 + R21 * s01 + R22 * s02
-        a21 = R20 * s01 + R21 * s11 + R22 * s12
-        a22 = R20 * s02 + R21 * s12 + R22 * s22
+            c0_i1 = arith.constant(i1, 0)
+            c0_i32 = arith.constant(i32, 0)
+            c1_i32 = arith.constant(i32, 1)
+            c1_idx = arith.constant(idx_ty, 1)
+            c2_idx = arith.constant(idx_ty, 2)
+            c3_idx = arith.constant(idx_ty, 3)
+            c0_f = arith.constant(f32, 0.0)
+            c05_f = arith.constant(f32, 0.5)
+            c1_f = arith.constant(f32, 1.0)
+            c2_f = arith.constant(f32, 2.0)
+            cm2_f = arith.constant(f32, -2.0)
 
-        cc00 = a00 * R00 + a01 * R01 + a02 * R02
-        cc01 = a00 * R10 + a01 * R11 + a02 * R12
-        cc02 = a00 * R20 + a01 * R21 + a02 * R22
-        cc11 = a10 * R10 + a11 * R11 + a12 * R12
-        cc12 = a10 * R20 + a11 * R21 + a12 * R22
-        cc22 = a20 * R20 + a21 * R21 + a22 * R22
+            n_i32 = arith.addi(arith.muli(nb, arith.constant(i32, block)), tid_i32)
+            in_b = arith.cmpi(arith.CmpIPredicate.slt, n_i32, arith.constant(i32, N))
 
-        kb = bc * jnp.int32(9)
-        fx, fy, cx, cy = k_ref[kb], k_ref[kb + 4], k_ref[kb + 2], k_ref[kb + 5]
-        if is_ortho:
-            j00 = fx
-            j02 = jnp.float32(0.0)
-            j11 = fy
-            j12 = jnp.float32(0.0)
-            rz = rz2 = tx_c = ty_c = mgpu_zeros(block, jnp.float32)
-            tx_in = ty_in = mgpu_zeros(block, jnp.int32) == jnp.int32(0)
-        else:
-            safe_tz = jnp.where(jnp.abs(tz) > jnp.float32(1e-8), tz, jnp.float32(1.0))
-            rz = jnp.float32(1.0) / safe_tz
-            rz2 = rz * rz
-            tan_fovx = jnp.float32(0.5 * width) / fx
-            tan_fovy = jnp.float32(0.5 * height) / fy
-            lim_xp = (jnp.float32(width) - cx) / fx + jnp.float32(0.3) * tan_fovx
-            lim_xn = cx / fx + jnp.float32(0.3) * tan_fovx
-            lim_yp = (jnp.float32(height) - cy) / fy + jnp.float32(0.3) * tan_fovy
-            lim_yn = cy / fy + jnp.float32(0.3) * tan_fovy
-            rx_ratio = tx * rz
-            ry_ratio = ty * rz
-            neg_lxn = jnp.float32(0.0) - lim_xn
-            neg_lyn = jnp.float32(0.0) - lim_yn
-            tx_in = (rx_ratio >= neg_lxn) & (rx_ratio <= lim_xp)
-            ty_in = (ry_ratio >= neg_lyn) & (ry_ratio <= lim_yp)
-            tx_c = tz * jnp.clip(rx_ratio, neg_lxn, lim_xp)
-            ty_c = tz * jnp.clip(ry_ratio, neg_lyn, lim_yp)
-            j00 = fx * rz
-            j02 = jnp.float32(-1.0) * fx * tx_c * rz2
-            j11 = fy * rz
-            j12 = jnp.float32(-1.0) * fy * ty_c * rz2
+            cam_res_tys = [f32] * 12 if compute_cam_grad else []
+            if_in = scf.IfOp(in_b, cam_res_tys, has_else=compute_cam_grad)
+            with ir.InsertionPoint(if_in.then_block):
+                b_idx = arith.divui(bc, arith.constant(i32, C))
+                idx_i32 = arith.addi(arith.muli(bc, arith.constant(i32, N)), n_i32)
+                bn_i32 = arith.addi(arith.muli(b_idx, arith.constant(i32, N)), n_i32)
+                idx_i = arith.index_cast(idx_ty, idx_i32)
+                bn_i = arith.index_cast(idx_ty, bn_i32)
+                idx2 = arith.muli(idx_i, c2_idx)
+                rx = memref_d.load(rad_ir, [idx2])
+                ry = memref_d.load(rad_ir, [arith.addi(idx2, c1_idx)])
+                vis = arith.andi(
+                    arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
+                    arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
+                )
+                # Only load cotangents for visible Gaussians!
+                cot_tys = [i1, f32, f32, f32, f32, f32, f32, f32]
+                if_vis = scf.IfOp(vis, cot_tys, has_else=True)
+                with ir.InsertionPoint(if_vis.then_block):
+                    idx3 = arith.muli(idx_i, c3_idx)
+                    vc0 = memref_d.load(vcon_ir, [idx3])
+                    vc1 = arith.mulf(c05_f, memref_d.load(vcon_ir, [arith.addi(idx3, c1_idx)]))
+                    vc2 = memref_d.load(vcon_ir, [arith.addi(idx3, c2_idx)])
+                    vu = memref_d.load(vm2d_ir, [idx2])
+                    vv = memref_d.load(vm2d_ir, [arith.addi(idx2, c1_idx)])
+                    vtz_in = memref_d.load(vdep_ir, [idx_i])
+                    v_comp = memref_d.load(vcmp_ir, [idx_i]) if calc_comp else c0_f
+                    cmag = arith.addf(
+                        arith.addf(_ptx_abs(vc0), _ptx_abs(vc1)),
+                        arith.addf(
+                            arith.addf(_ptx_abs(vc2), _ptx_abs(vu)),
+                            arith.addf(_ptx_abs(vv), _ptx_abs(vtz_in)),
+                        ),
+                    )
+                    if calc_comp:
+                        cmag = arith.addf(cmag, _ptx_abs(v_comp))
+                    has_g = arith.cmpf(arith.CmpFPredicate.OGT, cmag, c0_f)
+                    scf.yield_([has_g, vc0, vc1, vc2, vu, vv, vtz_in, v_comp])
+                with ir.InsertionPoint(if_vis.else_block):
+                    scf.yield_([c0_i1, c0_f, c0_f, c0_f, c0_f, c0_f, c0_f, c0_f])
 
-        b00 = j00 * cc00 + j02 * cc02
-        b01 = j00 * cc01 + j02 * cc12
-        b02 = j00 * cc02 + j02 * cc22
-        b10 = j11 * cc01 + j12 * cc02
-        b11 = j11 * cc11 + j12 * cc12
-        b12 = j11 * cc12 + j12 * cc22
-        v00 = b00 * j00 + b02 * j02
-        v01 = b01 * j11 + b02 * j12
-        v11 = b11 * j11 + b12 * j12
+                act, vc0, vc1, vc2, vu, vv, vtz_in, v_comp = list(if_vis.results)
+                if_act = scf.IfOp(act, cam_res_tys, has_else=(single_cam or compute_cam_grad))
+                with ir.InsertionPoint(if_act.then_block):
+                    vb = arith.muli(arith.index_cast(idx_ty, bc), arith.constant(idx_ty, 16))
+                    R00 = memref_d.load(vm_ir, [vb])
+                    R01 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 1))])
+                    R02 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 2))])
+                    t0 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 3))])
+                    R10 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 4))])
+                    R11 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 5))])
+                    R12 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 6))])
+                    t1 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 7))])
+                    R20 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 8))])
+                    R21 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 9))])
+                    R22 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 10))])
+                    t2 = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 11))])
 
-        c0 = mgpu_load(con_ref, idx * jnp.int32(3), mask=act, other=jnp.float32(0.0))
-        c1 = mgpu_load(con_ref, idx * jnp.int32(3) + jnp.int32(1), mask=act, other=jnp.float32(0.0))
-        c2 = mgpu_load(con_ref, idx * jnp.int32(3) + jnp.int32(2), mask=act, other=jnp.float32(0.0))
-        t00 = c0 * vc0 + c1 * vc1
-        t01 = c0 * vc1 + c1 * vc2
-        t10 = c1 * vc0 + c2 * vc1
-        t11 = c1 * vc1 + c2 * vc2
-        v_cov2d_00 = jnp.float32(-1.0) * (t00 * c0 + t01 * c1)
-        v_cov2d_01 = jnp.float32(-1.0) * (t00 * c1 + t01 * c2)
-        v_cov2d_11 = jnp.float32(-1.0) * (t10 * c1 + t11 * c2)
+                    bn3 = arith.muli(bn_i, c3_idx)
+                    mx = memref_d.load(m_ir, [bn3])
+                    my = memref_d.load(m_ir, [arith.addi(bn3, c1_idx)])
+                    mz = memref_d.load(m_ir, [arith.addi(bn3, c2_idx)])
+                    tx = math_d.fma(R00, mx, math_d.fma(R01, my, math_d.fma(R02, mz, t0)))
+                    ty = math_d.fma(R10, mx, math_d.fma(R11, my, math_d.fma(R12, mz, t1)))
+                    tz = math_d.fma(R20, mx, math_d.fma(R21, my, math_d.fma(R22, mz, t2)))
 
-        if calc_comp:
-            comp_v = mgpu_load(cmp_ref, idx, mask=act, other=jnp.float32(0.0))
-            c00_b = v00 + jnp.float32(eps2d)
-            c11_b = v11 + jnp.float32(eps2d)
-            det_b = c00_b * c11_b - v01 * v01
-            det_o = v00 * v11 - v01 * v01
-            ratio = det_o / jnp.maximum(det_b, jnp.float32(1e-12))
-            cmp_ok = (ratio > jnp.float32(MIN_COMPENSATION * MIN_COMPENSATION)) & (
-                comp_v > jnp.float32(0.0)
-            )
-            v_ratio = jnp.where(
-                cmp_ok,
-                jnp.float32(0.5) * v_comp / jnp.where(cmp_ok, comp_v, jnp.float32(1.0)),
-                jnp.float32(0.0),
-            )
-            inv_db = jnp.where(
-                cmp_ok,
-                jnp.float32(1.0) / jnp.where(cmp_ok, det_b, jnp.float32(1.0)),
-                jnp.float32(0.0),
-            )
-            v_do = v_ratio * inv_db
-            v_db = jnp.float32(-1.0) * v_ratio * det_o * inv_db * inv_db
-            v_cov2d_00 = v_cov2d_00 + v_do * v11 + v_db * c11_b
-            v_cov2d_11 = v_cov2d_11 + v_do * v00 + v_db * c00_b
-            v_cov2d_01 = v_cov2d_01 - (v_do + v_db) * v01
+                    q_inv = w = x = y = z = sx = sy = sz = c0_f
+                    q00 = q01 = q02 = q10 = q11 = q12 = q20 = q21 = q22 = c0_f
+                    m00 = m01 = m02 = m10 = m11 = m12 = m20 = m21 = m22 = c0_f
+                    if use_covars:
+                        bn6 = arith.muli(bn_i, arith.constant(idx_ty, 6))
+                        s00 = memref_d.load(cov_ir, [bn6])
+                        s01 = memref_d.load(cov_ir, [arith.addi(bn6, c1_idx)])
+                        s02 = memref_d.load(cov_ir, [arith.addi(bn6, c2_idx)])
+                        s11 = memref_d.load(cov_ir, [arith.addi(bn6, c3_idx)])
+                        s12 = memref_d.load(cov_ir, [arith.addi(bn6, arith.constant(idx_ty, 4))])
+                        s22 = memref_d.load(cov_ir, [arith.addi(bn6, arith.constant(idx_ty, 5))])
+                    else:
+                        bn4_i64 = arith.muli(arith.extsi(i64, bn_i32), arith.constant(i64, 4))
+                        qw, qx, qy, qz = _ptx_ld_global_v4_f32(q_ir, bn4_i64)
+                        q_n2 = math_d.fma(
+                            qw, qw, math_d.fma(qx, qx, math_d.fma(qy, qy, arith.mulf(qz, qz)))
+                        )
+                        c_qeps = arith.constant(f32, 1e-12)
+                        q_inv = _ptx_rsqrt_approx(
+                            arith.select(
+                                arith.cmpf(arith.CmpFPredicate.OGT, q_n2, c_qeps), q_n2, c_qeps
+                            )
+                        )
+                        w, x, y, z = (
+                            arith.mulf(qw, q_inv),
+                            arith.mulf(qx, q_inv),
+                            arith.mulf(qy, q_inv),
+                            arith.mulf(qz, q_inv),
+                        )
+                        xx, yy, zz = arith.mulf(x, x), arith.mulf(y, y), arith.mulf(z, z)
+                        xy, xz, yz = arith.mulf(x, y), arith.mulf(x, z), arith.mulf(y, z)
+                        wx, wy, wz = arith.mulf(w, x), arith.mulf(w, y), arith.mulf(w, z)
+                        q00 = math_d.fma(cm2_f, arith.addf(yy, zz), c1_f)
+                        q01 = arith.mulf(c2_f, arith.subf(xy, wz))
+                        q02 = arith.mulf(c2_f, arith.addf(xz, wy))
+                        q10 = arith.mulf(c2_f, arith.addf(xy, wz))
+                        q11 = math_d.fma(cm2_f, arith.addf(xx, zz), c1_f)
+                        q12 = arith.mulf(c2_f, arith.subf(yz, wx))
+                        q20 = arith.mulf(c2_f, arith.subf(xz, wy))
+                        q21 = arith.mulf(c2_f, arith.addf(yz, wx))
+                        q22 = math_d.fma(cm2_f, arith.addf(xx, yy), c1_f)
+                        sx = memref_d.load(s_ir, [bn3])
+                        sy = memref_d.load(s_ir, [arith.addi(bn3, c1_idx)])
+                        sz = memref_d.load(s_ir, [arith.addi(bn3, c2_idx)])
+                        m00, m01, m02 = (
+                            arith.mulf(q00, sx),
+                            arith.mulf(q01, sy),
+                            arith.mulf(q02, sz),
+                        )
+                        m10, m11, m12 = (
+                            arith.mulf(q10, sx),
+                            arith.mulf(q11, sy),
+                            arith.mulf(q12, sz),
+                        )
+                        m20, m21, m22 = (
+                            arith.mulf(q20, sx),
+                            arith.mulf(q21, sy),
+                            arith.mulf(q22, sz),
+                        )
+                        s00 = math_d.fma(m00, m00, math_d.fma(m01, m01, arith.mulf(m02, m02)))
+                        s01 = math_d.fma(m00, m10, math_d.fma(m01, m11, arith.mulf(m02, m12)))
+                        s02 = math_d.fma(m00, m20, math_d.fma(m01, m21, arith.mulf(m02, m22)))
+                        s11 = math_d.fma(m10, m10, math_d.fma(m11, m11, arith.mulf(m12, m12)))
+                        s12 = math_d.fma(m10, m20, math_d.fma(m11, m21, arith.mulf(m12, m22)))
+                        s22 = math_d.fma(m20, m20, math_d.fma(m21, m21, arith.mulf(m22, m22)))
 
-        jt00 = j00 * v_cov2d_00
-        jt01 = j00 * v_cov2d_01
-        jt10 = j11 * v_cov2d_01
-        jt11 = j11 * v_cov2d_11
-        jt20 = j02 * v_cov2d_00 + j12 * v_cov2d_01
-        jt21 = j02 * v_cov2d_01 + j12 * v_cov2d_11
-        vcc00 = jt00 * j00
-        vcc01 = jt01 * j11
-        vcc02 = jt00 * j02 + jt01 * j12
-        vcc11 = jt11 * j11
-        vcc12 = jt10 * j02 + jt11 * j12
-        vcc22 = jt20 * j02 + jt21 * j12
+                    a00 = math_d.fma(R00, s00, math_d.fma(R01, s01, arith.mulf(R02, s02)))
+                    a01 = math_d.fma(R00, s01, math_d.fma(R01, s11, arith.mulf(R02, s12)))
+                    a02 = math_d.fma(R00, s02, math_d.fma(R01, s12, arith.mulf(R02, s22)))
+                    a10 = math_d.fma(R10, s00, math_d.fma(R11, s01, arith.mulf(R12, s02)))
+                    a11 = math_d.fma(R10, s01, math_d.fma(R11, s11, arith.mulf(R12, s12)))
+                    a12 = math_d.fma(R10, s02, math_d.fma(R11, s12, arith.mulf(R12, s22)))
+                    a20 = math_d.fma(R20, s00, math_d.fma(R21, s01, arith.mulf(R22, s02)))
+                    a21 = math_d.fma(R20, s01, math_d.fma(R21, s11, arith.mulf(R22, s12)))
+                    a22 = math_d.fma(R20, s02, math_d.fma(R21, s12, arith.mulf(R22, s22)))
 
-        vj00 = jnp.float32(2.0) * (v_cov2d_00 * b00 + v_cov2d_01 * b10)
-        vj02 = jnp.float32(2.0) * (v_cov2d_00 * b02 + v_cov2d_01 * b12)
-        vj11 = jnp.float32(2.0) * (v_cov2d_01 * b01 + v_cov2d_11 * b11)
-        vj12 = jnp.float32(2.0) * (v_cov2d_01 * b02 + v_cov2d_11 * b12)
+                    cc00 = math_d.fma(a00, R00, math_d.fma(a01, R01, arith.mulf(a02, R02)))
+                    cc01 = math_d.fma(a00, R10, math_d.fma(a01, R11, arith.mulf(a02, R12)))
+                    cc02 = math_d.fma(a00, R20, math_d.fma(a01, R21, arith.mulf(a02, R22)))
+                    cc11 = math_d.fma(a10, R10, math_d.fma(a11, R11, arith.mulf(a12, R12)))
+                    cc12 = math_d.fma(a10, R20, math_d.fma(a11, R21, arith.mulf(a12, R22)))
+                    cc22 = math_d.fma(a20, R20, math_d.fma(a21, R21, arith.mulf(a22, R22)))
 
-        vtz = vtz_in
-        if is_ortho:
-            vtx = fx * vu
-            vty = fy * vv
-        else:
-            v_txc = jnp.float32(-1.0) * fx * rz2 * vj02
-            v_tyc = jnp.float32(-1.0) * fy * rz2 * vj12
-            vtx = fx * rz * vu + jnp.where(tx_in, v_txc, jnp.float32(0.0))
-            vty = fy * rz * vv + jnp.where(ty_in, v_tyc, jnp.float32(0.0))
-            vtz = (
-                vtz
-                - (fx * tx * vu + fy * ty * vv) * rz2
-                - (fx * vj00 + fy * vj11) * rz2
-                + jnp.float32(2.0) * (fx * tx_c * vj02 + fy * ty_c * vj12) * rz2 * rz
-                + jnp.where(tx_in, jnp.float32(0.0), v_txc * (tx_c * rz))
-                + jnp.where(ty_in, jnp.float32(0.0), v_tyc * (ty_c * rz))
-            )
+                    kb = arith.muli(arith.index_cast(idx_ty, bc), arith.constant(idx_ty, 9))
+                    fx = memref_d.load(k_ir, [kb])
+                    fy = memref_d.load(k_ir, [arith.addi(kb, arith.constant(idx_ty, 4))])
+                    cx = memref_d.load(k_ir, [arith.addi(kb, c2_idx)])
+                    cy = memref_d.load(k_ir, [arith.addi(kb, arith.constant(idx_ty, 5))])
 
-        z0 = jnp.float32(0.0)
-        vmx = jnp.where(act, R00 * vtx + R10 * vty + R20 * vtz, z0)
-        vmy = jnp.where(act, R01 * vtx + R11 * vty + R21 * vtz, z0)
-        vmz = jnp.where(act, R02 * vtx + R12 * vty + R22 * vtz, z0)
-        if single_cam:
-            mgpu_store(gm_ref, bn * jnp.int32(3), vmx, mask=in_b)
-            mgpu_store(gm_ref, bn * jnp.int32(3) + jnp.int32(1), vmy, mask=in_b)
-            mgpu_store(gm_ref, bn * jnp.int32(3) + jnp.int32(2), vmz, mask=in_b)
-        else:
-            mgpu_atomic_add(gm_ref, bn * jnp.int32(3), vmx, mask=act)
-            mgpu_atomic_add(gm_ref, bn * jnp.int32(3) + jnp.int32(1), vmy, mask=act)
-            mgpu_atomic_add(gm_ref, bn * jnp.int32(3) + jnp.int32(2), vmz, mask=act)
+                    rz = rz2 = tx_c = ty_c = c0_f
+                    tx_in = ty_in = c0_i1
+                    if is_ortho:
+                        j00, j02, j11, j12 = fx, c0_f, fy, c0_f
+                    else:
+                        safe_tz = arith.select(
+                            arith.cmpf(
+                                arith.CmpFPredicate.OGT, _ptx_abs(tz), arith.constant(f32, 1e-8)
+                            ),
+                            tz,
+                            c1_f,
+                        )
+                        rz = arith.divf(c1_f, safe_tz)
+                        rz2 = arith.mulf(rz, rz)
+                        inv_fx = arith.divf(c1_f, fx)
+                        inv_fy = arith.divf(c1_f, fy)
+                        c_w_f = arith.constant(f32, float(width))
+                        c_h_f = arith.constant(f32, float(height))
+                        tan_fovx = arith.mulf(arith.constant(f32, 0.5 * width), inv_fx)
+                        tan_fovy = arith.mulf(arith.constant(f32, 0.5 * height), inv_fy)
+                        c03_f = arith.constant(f32, 0.3)
+                        lim_xp = math_d.fma(
+                            c03_f, tan_fovx, arith.mulf(arith.subf(c_w_f, cx), inv_fx)
+                        )
+                        lim_xn = math_d.fma(c03_f, tan_fovx, arith.mulf(cx, inv_fx))
+                        lim_yp = math_d.fma(
+                            c03_f, tan_fovy, arith.mulf(arith.subf(c_h_f, cy), inv_fy)
+                        )
+                        lim_yn = math_d.fma(c03_f, tan_fovy, arith.mulf(cy, inv_fy))
+                        rx_r = arith.mulf(tx, rz)
+                        ry_r = arith.mulf(ty, rz)
+                        neg_lxn = arith.negf(lim_xn)
+                        neg_lyn = arith.negf(lim_yn)
+                        tx_in = arith.andi(
+                            arith.cmpf(arith.CmpFPredicate.OGE, rx_r, neg_lxn),
+                            arith.cmpf(arith.CmpFPredicate.OLE, rx_r, lim_xp),
+                        )
+                        ty_in = arith.andi(
+                            arith.cmpf(arith.CmpFPredicate.OGE, ry_r, neg_lyn),
+                            arith.cmpf(arith.CmpFPredicate.OLE, ry_r, lim_yp),
+                        )
+                        cl_x = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OGT, rx_r, neg_lxn), rx_r, neg_lxn
+                        )
+                        cl_x = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OLT, cl_x, lim_xp), cl_x, lim_xp
+                        )
+                        cl_y = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OGT, ry_r, neg_lyn), ry_r, neg_lyn
+                        )
+                        cl_y = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OLT, cl_y, lim_yp), cl_y, lim_yp
+                        )
+                        tx_c = arith.mulf(tz, cl_x)
+                        ty_c = arith.mulf(tz, cl_y)
+                        j00 = arith.mulf(fx, rz)
+                        j02 = arith.negf(arith.mulf(arith.mulf(fx, tx_c), rz2))
+                        j11 = arith.mulf(fy, rz)
+                        j12 = arith.negf(arith.mulf(arith.mulf(fy, ty_c), rz2))
 
-        f2 = jnp.float32(2.0)
-        if compute_cam_grad:
-            vr_list = (
-                vtx * mx + f2 * (vcc00 * a00 + vcc01 * a10 + vcc02 * a20),
-                vtx * my + f2 * (vcc00 * a01 + vcc01 * a11 + vcc02 * a21),
-                vtx * mz + f2 * (vcc00 * a02 + vcc01 * a12 + vcc02 * a22),
-                vtx,
-                vty * mx + f2 * (vcc01 * a00 + vcc11 * a10 + vcc12 * a20),
-                vty * my + f2 * (vcc01 * a01 + vcc11 * a11 + vcc12 * a21),
-                vty * mz + f2 * (vcc01 * a02 + vcc11 * a12 + vcc12 * a22),
-                vty,
-                vtz * mx + f2 * (vcc02 * a00 + vcc12 * a10 + vcc22 * a20),
-                vtz * my + f2 * (vcc02 * a01 + vcc12 * a11 + vcc22 * a21),
-                vtz * mz + f2 * (vcc02 * a02 + vcc12 * a12 + vcc22 * a22),
-                vtz,
-            )
-            _mgpu_reduce_add_cam12(gvm_ref, vb, act, vr_list, s_cam_ref)
+                    b00 = math_d.fma(j00, cc00, arith.mulf(j02, cc02))
+                    b01 = math_d.fma(j00, cc01, arith.mulf(j02, cc12))
+                    b02 = math_d.fma(j00, cc02, arith.mulf(j02, cc22))
+                    b10 = math_d.fma(j11, cc01, arith.mulf(j12, cc02))
+                    b11 = math_d.fma(j11, cc11, arith.mulf(j12, cc12))
+                    b12 = math_d.fma(j11, cc12, arith.mulf(j12, cc22))
+                    v00 = math_d.fma(b00, j00, arith.mulf(b02, j02))
+                    v01 = math_d.fma(b01, j11, arith.mulf(b02, j12))
+                    v11 = math_d.fma(b11, j11, arith.mulf(b12, j12))
 
-        p00 = R00 * vcc00 + R10 * vcc01 + R20 * vcc02
-        p01 = R00 * vcc01 + R10 * vcc11 + R20 * vcc12
-        p02 = R00 * vcc02 + R10 * vcc12 + R20 * vcc22
-        p10 = R01 * vcc00 + R11 * vcc01 + R21 * vcc02
-        p11 = R01 * vcc01 + R11 * vcc11 + R21 * vcc12
-        p12 = R01 * vcc02 + R11 * vcc12 + R21 * vcc22
-        p20 = R02 * vcc00 + R12 * vcc01 + R22 * vcc02
-        p21 = R02 * vcc01 + R12 * vcc11 + R22 * vcc12
-        p22 = R02 * vcc02 + R12 * vcc12 + R22 * vcc22
+                    idx3 = arith.muli(idx_i, c3_idx)
+                    c0 = memref_d.load(con_ir, [idx3])
+                    c1 = memref_d.load(con_ir, [arith.addi(idx3, c1_idx)])
+                    c2 = memref_d.load(con_ir, [arith.addi(idx3, c2_idx)])
+                    t00 = math_d.fma(c0, vc0, arith.mulf(c1, vc1))
+                    t01 = math_d.fma(c0, vc1, arith.mulf(c1, vc2))
+                    t10 = math_d.fma(c1, vc0, arith.mulf(c2, vc1))
+                    t11 = math_d.fma(c1, vc1, arith.mulf(c2, vc2))
+                    v_cov2d_00 = arith.negf(math_d.fma(t00, c0, arith.mulf(t01, c1)))
+                    v_cov2d_01 = arith.negf(math_d.fma(t00, c1, arith.mulf(t01, c2)))
+                    v_cov2d_11 = arith.negf(math_d.fma(t10, c1, arith.mulf(t11, c2)))
 
-        vs00 = p00 * R00 + p01 * R10 + p02 * R20
-        vs01 = p00 * R01 + p01 * R11 + p02 * R21
-        vs02 = p00 * R02 + p01 * R12 + p02 * R22
-        vs11 = p10 * R01 + p11 * R11 + p12 * R21
-        vs12 = p10 * R02 + p11 * R12 + p12 * R22
-        vs22 = p20 * R02 + p21 * R12 + p22 * R22
+                    if calc_comp:
+                        comp_v = memref_d.load(cmp_ir, [idx_i])
+                        c_eps2d = arith.constant(f32, float(eps2d))
+                        c00_b = arith.addf(v00, c_eps2d)
+                        c11_b = arith.addf(v11, c_eps2d)
+                        det_b = math_d.fma(c00_b, c11_b, arith.negf(arith.mulf(v01, v01)))
+                        det_o = math_d.fma(v00, v11, arith.negf(arith.mulf(v01, v01)))
+                        c_de = arith.constant(f32, 1e-12)
+                        safe_db = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OGT, det_b, c_de), det_b, c_de
+                        )
+                        ratio = arith.divf(det_o, safe_db)
+                        cmp_ok = arith.andi(
+                            arith.cmpf(
+                                arith.CmpFPredicate.OGT,
+                                ratio,
+                                arith.constant(f32, float(MIN_COMPENSATION * MIN_COMPENSATION)),
+                            ),
+                            arith.cmpf(arith.CmpFPredicate.OGT, comp_v, c0_f),
+                        )
+                        v_ratio = arith.select(
+                            cmp_ok,
+                            arith.divf(
+                                arith.mulf(c05_f, v_comp), arith.select(cmp_ok, comp_v, c1_f)
+                            ),
+                            c0_f,
+                        )
+                        inv_db = arith.select(
+                            cmp_ok, arith.divf(c1_f, arith.select(cmp_ok, det_b, c1_f)), c0_f
+                        )
+                        v_do = arith.mulf(v_ratio, inv_db)
+                        v_db = arith.negf(
+                            arith.mulf(arith.mulf(v_ratio, det_o), arith.mulf(inv_db, inv_db))
+                        )
+                        v_cov2d_00 = math_d.fma(v_db, c11_b, math_d.fma(v_do, v11, v_cov2d_00))
+                        v_cov2d_11 = math_d.fma(v_db, c00_b, math_d.fma(v_do, v00, v_cov2d_11))
+                        v_cov2d_01 = math_d.fma(arith.negf(arith.addf(v_do, v_db)), v01, v_cov2d_01)
 
-        if use_covars:
-            gcov_vals = (vs00, f2 * vs01, f2 * vs02, vs11, f2 * vs12, vs22)
-            for k_i in range(6):
-                val = jnp.where(act, gcov_vals[k_i], z0)
-                if single_cam:
-                    mgpu_store(gcov_ref, bn * jnp.int32(6) + jnp.int32(k_i), val, mask=in_b)
-                else:
-                    mgpu_atomic_add(gcov_ref, bn * jnp.int32(6) + jnp.int32(k_i), val, mask=act)
-        else:
-            vm00 = f2 * (vs00 * m00 + vs01 * m10 + vs02 * m20)
-            vm01 = f2 * (vs00 * m01 + vs01 * m11 + vs02 * m21)
-            vm02 = f2 * (vs00 * m02 + vs01 * m12 + vs02 * m22)
-            vm10 = f2 * (vs01 * m00 + vs11 * m10 + vs12 * m20)
-            vm11 = f2 * (vs01 * m01 + vs11 * m11 + vs12 * m21)
-            vm12 = f2 * (vs01 * m02 + vs11 * m12 + vs12 * m22)
-            vm20 = f2 * (vs02 * m00 + vs12 * m10 + vs22 * m20)
-            vm21 = f2 * (vs02 * m01 + vs12 * m11 + vs22 * m21)
-            vm22 = f2 * (vs02 * m02 + vs12 * m12 + vs22 * m22)
+                    jt00 = arith.mulf(j00, v_cov2d_00)
+                    jt01 = arith.mulf(j00, v_cov2d_01)
+                    jt10 = arith.mulf(j11, v_cov2d_01)
+                    jt11 = arith.mulf(j11, v_cov2d_11)
+                    jt20 = math_d.fma(j02, v_cov2d_00, arith.mulf(j12, v_cov2d_01))
+                    jt21 = math_d.fma(j02, v_cov2d_01, arith.mulf(j12, v_cov2d_11))
+                    vcc00 = arith.mulf(jt00, j00)
+                    vcc01 = arith.mulf(jt01, j11)
+                    vcc02 = math_d.fma(jt00, j02, arith.mulf(jt01, j12))
+                    vcc11 = arith.mulf(jt11, j11)
+                    vcc12 = math_d.fma(jt10, j02, arith.mulf(jt11, j12))
+                    vcc22 = math_d.fma(jt20, j02, arith.mulf(jt21, j12))
 
-            gsx = jnp.where(act, vm00 * q00 + vm10 * q10 + vm20 * q20, z0)
-            gsy = jnp.where(act, vm01 * q01 + vm11 * q11 + vm21 * q21, z0)
-            gsz = jnp.where(act, vm02 * q02 + vm12 * q12 + vm22 * q22, z0)
-            gqw, gqx, gqy, gqz = _rot_grad_to_quat(
-                q_inv,
-                w,
-                x,
-                y,
-                z,
-                vm00 * sx,
-                vm01 * sy,
-                vm02 * sz,
-                vm10 * sx,
-                vm11 * sy,
-                vm12 * sz,
-                vm20 * sx,
-                vm21 * sy,
-                vm22 * sz,
-            )
-            gqw = jnp.where(act, gqw, z0)
-            gqx = jnp.where(act, gqx, z0)
-            gqy = jnp.where(act, gqy, z0)
-            gqz = jnp.where(act, gqz, z0)
-            if single_cam:
-                mgpu_store(gs_ref, bn * jnp.int32(3), gsx, mask=in_b)
-                mgpu_store(gs_ref, bn * jnp.int32(3) + jnp.int32(1), gsy, mask=in_b)
-                mgpu_store(gs_ref, bn * jnp.int32(3) + jnp.int32(2), gsz, mask=in_b)
-                mgpu_store(gq_ref, bn * jnp.int32(4), gqw, mask=in_b)
-                mgpu_store(gq_ref, bn * jnp.int32(4) + jnp.int32(1), gqx, mask=in_b)
-                mgpu_store(gq_ref, bn * jnp.int32(4) + jnp.int32(2), gqy, mask=in_b)
-                mgpu_store(gq_ref, bn * jnp.int32(4) + jnp.int32(3), gqz, mask=in_b)
-            else:
-                mgpu_atomic_add(gs_ref, bn * jnp.int32(3), gsx, mask=act)
-                mgpu_atomic_add(gs_ref, bn * jnp.int32(3) + jnp.int32(1), gsy, mask=act)
-                mgpu_atomic_add(gs_ref, bn * jnp.int32(3) + jnp.int32(2), gsz, mask=act)
-                mgpu_atomic_add(gq_ref, bn * jnp.int32(4), gqw, mask=act)
-                mgpu_atomic_add(gq_ref, bn * jnp.int32(4) + jnp.int32(1), gqx, mask=act)
-                mgpu_atomic_add(gq_ref, bn * jnp.int32(4) + jnp.int32(2), gqy, mask=act)
-                mgpu_atomic_add(gq_ref, bn * jnp.int32(4) + jnp.int32(3), gqz, mask=act)
+                    vj00 = arith.mulf(
+                        c2_f, math_d.fma(v_cov2d_00, b00, arith.mulf(v_cov2d_01, b10))
+                    )
+                    vj02 = arith.mulf(
+                        c2_f, math_d.fma(v_cov2d_00, b02, arith.mulf(v_cov2d_01, b12))
+                    )
+                    vj11 = arith.mulf(
+                        c2_f, math_d.fma(v_cov2d_01, b01, arith.mulf(v_cov2d_11, b11))
+                    )
+                    vj12 = arith.mulf(
+                        c2_f, math_d.fma(v_cov2d_01, b02, arith.mulf(v_cov2d_11, b12))
+                    )
+
+                    if is_ortho:
+                        vtx = arith.mulf(fx, vu)
+                        vty = arith.mulf(fy, vv)
+                        vtz = vtz_in
+                    else:
+                        v_txc = arith.negf(arith.mulf(arith.mulf(fx, rz2), vj02))
+                        v_tyc = arith.negf(arith.mulf(arith.mulf(fy, rz2), vj12))
+                        vtx = arith.addf(
+                            arith.mulf(arith.mulf(fx, rz), vu),
+                            arith.select(tx_in, v_txc, c0_f),
+                        )
+                        vty = arith.addf(
+                            arith.mulf(arith.mulf(fy, rz), vv),
+                            arith.select(ty_in, v_tyc, c0_f),
+                        )
+                        t_sub1 = arith.mulf(
+                            math_d.fma(fx, arith.mulf(tx, vu), arith.mulf(fy, arith.mulf(ty, vv))),
+                            rz2,
+                        )
+                        t_sub2 = arith.mulf(math_d.fma(fx, vj00, arith.mulf(fy, vj11)), rz2)
+                        t_add3 = arith.mulf(
+                            arith.mulf(
+                                c2_f,
+                                math_d.fma(
+                                    arith.mulf(fx, tx_c),
+                                    vj02,
+                                    arith.mulf(arith.mulf(fy, ty_c), vj12),
+                                ),
+                            ),
+                            arith.mulf(rz2, rz),
+                        )
+                        vtz = arith.addf(
+                            arith.subf(arith.subf(vtz_in, t_sub1), t_sub2),
+                            arith.addf(
+                                t_add3,
+                                arith.addf(
+                                    arith.select(
+                                        tx_in, c0_f, arith.mulf(v_txc, arith.mulf(tx_c, rz))
+                                    ),
+                                    arith.select(
+                                        ty_in, c0_f, arith.mulf(v_tyc, arith.mulf(ty_c, rz))
+                                    ),
+                                ),
+                            ),
+                        )
+
+                    vmx = math_d.fma(R00, vtx, math_d.fma(R10, vty, arith.mulf(R20, vtz)))
+                    vmy = math_d.fma(R01, vtx, math_d.fma(R11, vty, arith.mulf(R21, vtz)))
+                    vmz = math_d.fma(R02, vtx, math_d.fma(R12, vty, arith.mulf(R22, vtz)))
+                    if single_cam:
+                        memref_d.store(vmx, gm_ir, [bn3])
+                        memref_d.store(vmy, gm_ir, [arith.addi(bn3, c1_idx)])
+                        memref_d.store(vmz, gm_ir, [arith.addi(bn3, c2_idx)])
+                    else:
+                        bn3_i32 = arith.muli(bn_i32, arith.constant(i32, 3))
+                        _emit_atomic_add_elem(gm_ir, bn3_i32, vmx, True)
+                        _emit_atomic_add_elem(gm_ir, arith.addi(bn3_i32, c1_i32), vmy, True)
+                        _emit_atomic_add_elem(
+                            gm_ir, arith.addi(bn3_i32, arith.constant(i32, 2)), vmz, True
+                        )
+
+                    p00 = math_d.fma(R00, vcc00, math_d.fma(R10, vcc01, arith.mulf(R20, vcc02)))
+                    p01 = math_d.fma(R00, vcc01, math_d.fma(R10, vcc11, arith.mulf(R20, vcc12)))
+                    p02 = math_d.fma(R00, vcc02, math_d.fma(R10, vcc12, arith.mulf(R20, vcc22)))
+                    p10 = math_d.fma(R01, vcc00, math_d.fma(R11, vcc01, arith.mulf(R21, vcc02)))
+                    p11 = math_d.fma(R01, vcc01, math_d.fma(R11, vcc11, arith.mulf(R21, vcc12)))
+                    p12 = math_d.fma(R01, vcc02, math_d.fma(R11, vcc12, arith.mulf(R21, vcc22)))
+                    p20 = math_d.fma(R02, vcc00, math_d.fma(R12, vcc01, arith.mulf(R22, vcc02)))
+                    p21 = math_d.fma(R02, vcc01, math_d.fma(R12, vcc11, arith.mulf(R22, vcc12)))
+                    p22 = math_d.fma(R02, vcc02, math_d.fma(R12, vcc12, arith.mulf(R22, vcc22)))
+
+                    vs00 = math_d.fma(p00, R00, math_d.fma(p01, R10, arith.mulf(p02, R20)))
+                    vs01 = math_d.fma(p00, R01, math_d.fma(p01, R11, arith.mulf(p02, R21)))
+                    vs02 = math_d.fma(p00, R02, math_d.fma(p01, R12, arith.mulf(p02, R22)))
+                    vs11 = math_d.fma(p10, R01, math_d.fma(p11, R11, arith.mulf(p12, R21)))
+                    vs12 = math_d.fma(p10, R02, math_d.fma(p11, R12, arith.mulf(p12, R22)))
+                    vs22 = math_d.fma(p20, R02, math_d.fma(p21, R12, arith.mulf(p22, R22)))
+
+                    if use_covars:
+                        assert gcov_ir is not None
+                        gcv = (
+                            vs00,
+                            arith.mulf(c2_f, vs01),
+                            arith.mulf(c2_f, vs02),
+                            vs11,
+                            arith.mulf(c2_f, vs12),
+                            vs22,
+                        )
+                        if single_cam:
+                            bn6 = arith.muli(bn_i, arith.constant(idx_ty, 6))
+                            for ki in range(6):
+                                memref_d.store(
+                                    gcv[ki],
+                                    gcov_ir,
+                                    [
+                                        bn6
+                                        if ki == 0
+                                        else arith.addi(bn6, arith.constant(idx_ty, ki))
+                                    ],
+                                )
+                        else:
+                            bn6_i32 = arith.muli(bn_i32, arith.constant(i32, 6))
+                            for ki in range(6):
+                                _emit_atomic_add_elem(
+                                    gcov_ir,
+                                    bn6_i32
+                                    if ki == 0
+                                    else arith.addi(bn6_i32, arith.constant(i32, ki)),
+                                    gcv[ki],
+                                    True,
+                                )
+                    else:
+                        assert gs_ir is not None and gq_ir is not None
+                        vm00 = arith.mulf(
+                            c2_f,
+                            math_d.fma(vs00, m00, math_d.fma(vs01, m10, arith.mulf(vs02, m20))),
+                        )
+                        vm01 = arith.mulf(
+                            c2_f,
+                            math_d.fma(vs00, m01, math_d.fma(vs01, m11, arith.mulf(vs02, m21))),
+                        )
+                        vm02 = arith.mulf(
+                            c2_f,
+                            math_d.fma(vs00, m02, math_d.fma(vs01, m12, arith.mulf(vs02, m22))),
+                        )
+                        vm10 = arith.mulf(
+                            c2_f,
+                            math_d.fma(vs01, m00, math_d.fma(vs11, m10, arith.mulf(vs12, m20))),
+                        )
+                        vm11 = arith.mulf(
+                            c2_f,
+                            math_d.fma(vs01, m01, math_d.fma(vs11, m11, arith.mulf(vs12, m21))),
+                        )
+                        vm12 = arith.mulf(
+                            c2_f,
+                            math_d.fma(vs01, m02, math_d.fma(vs11, m12, arith.mulf(vs12, m22))),
+                        )
+                        vm20 = arith.mulf(
+                            c2_f,
+                            math_d.fma(vs02, m00, math_d.fma(vs12, m10, arith.mulf(vs22, m20))),
+                        )
+                        vm21 = arith.mulf(
+                            c2_f,
+                            math_d.fma(vs02, m01, math_d.fma(vs12, m11, arith.mulf(vs22, m21))),
+                        )
+                        vm22 = arith.mulf(
+                            c2_f,
+                            math_d.fma(vs02, m02, math_d.fma(vs12, m12, arith.mulf(vs22, m22))),
+                        )
+
+                        gsx = math_d.fma(vm00, q00, math_d.fma(vm10, q10, arith.mulf(vm20, q20)))
+                        gsy = math_d.fma(vm01, q01, math_d.fma(vm11, q11, arith.mulf(vm21, q21)))
+                        gsz = math_d.fma(vm02, q02, math_d.fma(vm12, q12, arith.mulf(vm22, q22)))
+
+                        vr00, vr01, vr02 = (
+                            arith.mulf(vm00, sx),
+                            arith.mulf(vm01, sy),
+                            arith.mulf(vm02, sz),
+                        )
+                        vr10, vr11, vr12 = (
+                            arith.mulf(vm10, sx),
+                            arith.mulf(vm11, sy),
+                            arith.mulf(vm12, sz),
+                        )
+                        vr20, vr21, vr22 = (
+                            arith.mulf(vm20, sx),
+                            arith.mulf(vm21, sy),
+                            arith.mulf(vm22, sz),
+                        )
+                        vw = arith.mulf(
+                            c2_f,
+                            math_d.fma(
+                                x,
+                                arith.subf(vr21, vr12),
+                                math_d.fma(
+                                    y,
+                                    arith.subf(vr02, vr20),
+                                    arith.mulf(z, arith.subf(vr10, vr01)),
+                                ),
+                            ),
+                        )
+                        vx = arith.mulf(
+                            c2_f,
+                            math_d.fma(
+                                cm2_f,
+                                arith.mulf(x, arith.addf(vr11, vr22)),
+                                math_d.fma(
+                                    y,
+                                    arith.addf(vr01, vr10),
+                                    math_d.fma(
+                                        z,
+                                        arith.addf(vr02, vr20),
+                                        arith.mulf(w, arith.subf(vr21, vr12)),
+                                    ),
+                                ),
+                            ),
+                        )
+                        vy = arith.mulf(
+                            c2_f,
+                            math_d.fma(
+                                cm2_f,
+                                arith.mulf(y, arith.addf(vr00, vr22)),
+                                math_d.fma(
+                                    x,
+                                    arith.addf(vr01, vr10),
+                                    math_d.fma(
+                                        z,
+                                        arith.addf(vr12, vr21),
+                                        arith.mulf(w, arith.subf(vr02, vr20)),
+                                    ),
+                                ),
+                            ),
+                        )
+                        vz = arith.mulf(
+                            c2_f,
+                            math_d.fma(
+                                cm2_f,
+                                arith.mulf(z, arith.addf(vr00, vr11)),
+                                math_d.fma(
+                                    x,
+                                    arith.addf(vr02, vr20),
+                                    math_d.fma(
+                                        y,
+                                        arith.addf(vr12, vr21),
+                                        arith.mulf(w, arith.subf(vr10, vr01)),
+                                    ),
+                                ),
+                            ),
+                        )
+                        dot_q = math_d.fma(
+                            vw, w, math_d.fma(vx, x, math_d.fma(vy, y, arith.mulf(vz, z)))
+                        )
+                        neg_dq = arith.negf(dot_q)
+                        gqw = arith.mulf(math_d.fma(neg_dq, w, vw), q_inv)
+                        gqx = arith.mulf(math_d.fma(neg_dq, x, vx), q_inv)
+                        gqy = arith.mulf(math_d.fma(neg_dq, y, vy), q_inv)
+                        gqz = arith.mulf(math_d.fma(neg_dq, z, vz), q_inv)
+
+                        if single_cam:
+                            memref_d.store(gsx, gs_ir, [bn3])
+                            memref_d.store(gsy, gs_ir, [arith.addi(bn3, c1_idx)])
+                            memref_d.store(gsz, gs_ir, [arith.addi(bn3, c2_idx)])
+                            bn4_i64 = arith.muli(arith.extsi(i64, bn_i32), arith.constant(i64, 4))
+                            _ptx_st_global_v4_f32(gqw, gqx, gqy, gqz, gq_ir, bn4_i64)
+                        else:
+                            bn3_i32 = arith.muli(bn_i32, arith.constant(i32, 3))
+                            _emit_atomic_add_elem(gs_ir, bn3_i32, gsx, True)
+                            _emit_atomic_add_elem(gs_ir, arith.addi(bn3_i32, c1_i32), gsy, True)
+                            _emit_atomic_add_elem(
+                                gs_ir, arith.addi(bn3_i32, arith.constant(i32, 2)), gsz, True
+                            )
+                            bn4_i32 = arith.muli(bn_i32, arith.constant(i32, 4))
+                            _emit_atomic_add_elem(gq_ir, bn4_i32, gqw, True)
+                            _emit_atomic_add_elem(gq_ir, arith.addi(bn4_i32, c1_i32), gqx, True)
+                            _emit_atomic_add_elem(
+                                gq_ir, arith.addi(bn4_i32, arith.constant(i32, 2)), gqy, True
+                            )
+                            _emit_atomic_add_elem(
+                                gq_ir, arith.addi(bn4_i32, arith.constant(i32, 3)), gqz, True
+                            )
+
+                    if compute_cam_grad:
+                        scf.yield_(
+                            [
+                                math_d.fma(
+                                    vtx,
+                                    mx,
+                                    arith.mulf(
+                                        c2_f,
+                                        math_d.fma(
+                                            vcc00,
+                                            a00,
+                                            math_d.fma(vcc01, a10, arith.mulf(vcc02, a20)),
+                                        ),
+                                    ),
+                                ),
+                                math_d.fma(
+                                    vtx,
+                                    my,
+                                    arith.mulf(
+                                        c2_f,
+                                        math_d.fma(
+                                            vcc00,
+                                            a01,
+                                            math_d.fma(vcc01, a11, arith.mulf(vcc02, a21)),
+                                        ),
+                                    ),
+                                ),
+                                math_d.fma(
+                                    vtx,
+                                    mz,
+                                    arith.mulf(
+                                        c2_f,
+                                        math_d.fma(
+                                            vcc00,
+                                            a02,
+                                            math_d.fma(vcc01, a12, arith.mulf(vcc02, a22)),
+                                        ),
+                                    ),
+                                ),
+                                vtx,
+                                math_d.fma(
+                                    vty,
+                                    mx,
+                                    arith.mulf(
+                                        c2_f,
+                                        math_d.fma(
+                                            vcc01,
+                                            a00,
+                                            math_d.fma(vcc11, a10, arith.mulf(vcc12, a20)),
+                                        ),
+                                    ),
+                                ),
+                                math_d.fma(
+                                    vty,
+                                    my,
+                                    arith.mulf(
+                                        c2_f,
+                                        math_d.fma(
+                                            vcc01,
+                                            a01,
+                                            math_d.fma(vcc11, a11, arith.mulf(vcc12, a21)),
+                                        ),
+                                    ),
+                                ),
+                                math_d.fma(
+                                    vty,
+                                    mz,
+                                    arith.mulf(
+                                        c2_f,
+                                        math_d.fma(
+                                            vcc01,
+                                            a02,
+                                            math_d.fma(vcc11, a12, arith.mulf(vcc12, a22)),
+                                        ),
+                                    ),
+                                ),
+                                vty,
+                                math_d.fma(
+                                    vtz,
+                                    mx,
+                                    arith.mulf(
+                                        c2_f,
+                                        math_d.fma(
+                                            vcc02,
+                                            a00,
+                                            math_d.fma(vcc12, a10, arith.mulf(vcc22, a20)),
+                                        ),
+                                    ),
+                                ),
+                                math_d.fma(
+                                    vtz,
+                                    my,
+                                    arith.mulf(
+                                        c2_f,
+                                        math_d.fma(
+                                            vcc02,
+                                            a01,
+                                            math_d.fma(vcc12, a11, arith.mulf(vcc22, a21)),
+                                        ),
+                                    ),
+                                ),
+                                math_d.fma(
+                                    vtz,
+                                    mz,
+                                    arith.mulf(
+                                        c2_f,
+                                        math_d.fma(
+                                            vcc02,
+                                            a02,
+                                            math_d.fma(vcc12, a12, arith.mulf(vcc22, a22)),
+                                        ),
+                                    ),
+                                ),
+                                vtz,
+                            ]
+                        )
+                    else:
+                        scf.yield_([])
+                if single_cam or compute_cam_grad:
+                    with ir.InsertionPoint(if_act.else_block):
+                        if single_cam:
+                            bn3 = arith.muli(bn_i, c3_idx)
+                            memref_d.store(c0_f, gm_ir, [bn3])
+                            memref_d.store(c0_f, gm_ir, [arith.addi(bn3, c1_idx)])
+                            memref_d.store(c0_f, gm_ir, [arith.addi(bn3, c2_idx)])
+                            if use_covars:
+                                assert gcov_ir is not None
+                                bn6 = arith.muli(bn_i, arith.constant(idx_ty, 6))
+                                for ki in range(6):
+                                    memref_d.store(
+                                        c0_f,
+                                        gcov_ir,
+                                        [
+                                            bn6
+                                            if ki == 0
+                                            else arith.addi(bn6, arith.constant(idx_ty, ki))
+                                        ],
+                                    )
+                            else:
+                                assert gs_ir is not None and gq_ir is not None
+                                memref_d.store(c0_f, gs_ir, [bn3])
+                                memref_d.store(c0_f, gs_ir, [arith.addi(bn3, c1_idx)])
+                                memref_d.store(c0_f, gs_ir, [arith.addi(bn3, c2_idx)])
+                                bn4_i64 = arith.muli(
+                                    arith.extsi(i64, bn_i32), arith.constant(i64, 4)
+                                )
+                                _ptx_st_global_v4_f32(c0_f, c0_f, c0_f, c0_f, gq_ir, bn4_i64)
+                        scf.yield_([c0_f] * 12 if compute_cam_grad else [])
+                scf.yield_(list(if_act.results) if compute_cam_grad else [])
+            if compute_cam_grad:
+                with ir.InsertionPoint(if_in.else_block):
+                    scf.yield_([c0_f] * 12)
+                assert s_cam_ir is not None and gvm_ir is not None
+                level: list[ir.Value] = list(if_in.results) + [c0_f] * 4
+                for step in range(5):
+                    bit = 4 - step
+                    delta = 1 << bit
+                    if step < 4:
+                        half = len(level) // 2
+                        shifted = (
+                            lane_i32
+                            if bit == 0
+                            else arith.shrui(lane_i32, arith.constant(i32, bit))
+                        )
+                        upper = arith.cmpi(
+                            arith.CmpIPredicate.ne, arith.andi(shifted, c1_i32), c0_i32
+                        )
+                        merged: list[ir.Value] = []
+                        for j in range(half):
+                            a_v, b_v = level[j], level[j + half]
+                            keep = arith.select(upper, b_v, a_v)
+                            send = arith.select(upper, a_v, b_v)
+                            merged.append(arith.addf(keep, mgpu.utils.shfl_bfly(send, delta)))
+                        level = merged
+                    else:
+                        level = [arith.addf(level[0], mgpu.utils.shfl_bfly(level[0], delta))]
+                k_i32 = arith.shrui(lane_i32, c1_i32)
+                do_st = arith.andi(
+                    arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane_i32, c1_i32), c0_i32),
+                    arith.cmpi(arith.CmpIPredicate.slt, k_i32, arith.constant(i32, 12)),
+                )
+                if_st = scf.IfOp(do_st)
+                with ir.InsertionPoint(if_st.then_block):
+                    s_off = arith.addi(
+                        arith.muli(arith.index_cast(idx_ty, warp_i32), arith.constant(idx_ty, 12)),
+                        arith.index_cast(idx_ty, k_i32),
+                    )
+                    memref_d.store(level[0], s_cam_ir, [s_off])
+                    scf.yield_([])
+                gpu_d.barrier()
+                if_fl = scf.IfOp(
+                    arith.cmpi(arith.CmpIPredicate.slt, tid_i32, arith.constant(i32, 12))
+                )
+                with ir.InsertionPoint(if_fl.then_block):
+                    acc = memref_d.load(s_cam_ir, [tid])
+                    for w in range(1, 8):
+                        acc = arith.addf(
+                            acc,
+                            memref_d.load(
+                                s_cam_ir, [arith.addi(arith.constant(idx_ty, w * 12), tid)]
+                            ),
+                        )
+                    if_nz = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f))
+                    with ir.InsertionPoint(if_nz.then_block):
+                        vb_i32 = arith.muli(bc, arith.constant(i32, 16))
+                        _emit_atomic_add_elem(gvm_ir, arith.addi(vb_i32, tid_i32), acc, True)
+                        scf.yield_([])
+                    scf.yield_([])
+
+        _run_bwd(*ro_refs, *out_refs, *s_cam_refs, bc_arg, nb_arg)
 
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
         grid=(B * C, pl.cdiv(N, block)),
         input_output_aliases=aliases,
-        scratch_types=(plgpu.SMEM((4 * 12,), jnp.float32),) if compute_cam_grad else (),
+        scratch_types=(plgpu.SMEM((8 * 12,), jnp.float32),) if compute_cam_grad else (),
+        num_threads=2,
         uninit_outputs=True,
         compiler_params=_NO_REDUCE,
     )(*ro_args, *zero_bufs)

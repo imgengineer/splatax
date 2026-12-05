@@ -144,12 +144,12 @@ def build_compiled_train_step(
 
             scales_act, opacities_act = _prep_fn(params["scales"], params["opacities"])
             fuse_shN = shN_dim > 0
-            # The CuTe tail loads every shN coefficient it updates, so it can also do the SH
-            # backward pass. The SH op then only hands dL/dcolors through, and the separate
-            # backward kernel, which reads shN once more, is not launched.
+            # The CuTe and Pallas tails load every shN coefficient they update, so they can also
+            # do the SH backward pass. The SH op then only hands dL/dcolors through, and the
+            # separate backward kernel, which reads shN once more, is not launched.
             fuse_sh_bwd = (
                 fuse_shN
-                and fused6_backend == "cute"
+                and fused6_backend in ("cute", "pallas")
                 and all(params[k].dtype == jnp.float32 for k in ("means", "sh0", "shN"))
             )
             split_means_sh = sh_degree > 0 and not fuse_sh_bwd

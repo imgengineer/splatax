@@ -77,7 +77,6 @@ def _single_pass_fused_loss_pallas(
     n_blur_tasks = _STAT_H * blur_groups  # 208 <= 256
     copy_rows = _THREADS // _IMAGE_W  # 4
     copy_threads = copy_rows * _IMAGE_W  # 208
-    copy_iters = _IMAGE_H // copy_rows  # 9 (exact: 4 * 9 = 36)
 
     weight_ssim_py = -0.2 / float(width * height * 3)
     l1_scale_py = 0.8 / float(width * height * 3)
@@ -155,12 +154,11 @@ def _single_pass_fused_loss_pallas(
                         arith.cmpi(arith.CmpIPredicate.sge, gx_ld, c0_i32),
                         arith.cmpi(arith.CmpIPredicate.slt, gx_ld, c_w),
                     )
-                    for step_r in range(copy_iters):
-                        r_v = (
-                            r0_ld
-                            if step_r == 0
-                            else arith.addi(r0_ld, arith.constant(i32, step_r * copy_rows))
-                        )
+                    r_loop = scf.ForOp(
+                        r0_ld, arith.constant(i32, _IMAGE_H), arith.constant(i32, copy_rows)
+                    )
+                    with ir.InsertionPoint(r_loop.body):
+                        r_v = r_loop.induction_variable
                         gy_ld = arith.addi(y0, arith.subi(r_v, arith.constant(i32, 2 * _RADIUS)))
                         in_xy = arith.andi(
                             in_x_ld,
@@ -192,6 +190,7 @@ def _single_pass_fused_loss_pallas(
                             memref_d.store(if_u8.results[0], s_first, [s_off_t])
                         else:
                             _ptx_cp_async_4(s_first, s_off_t, tr, p_i64, sz_i32)
+                        scf.yield_([])
                     scf.yield_([])
                 _ptx_cp_async_commit()
 
@@ -207,7 +206,7 @@ def _single_pass_fused_loss_pallas(
                 _ptx_cp_async_wait_all()
                 gpu_d.barrier()
 
-                # 2. Horizontal sums (36 x 42): 252 tasks in 1 wave; precompute a^2, b^2, a*b once!
+                # 2. Horizontal sums (36 x 42): 252 tasks, split into (a, a2) + (b, b2, ab) to cap regs.
                 if_rsum = scf.IfOp(
                     arith.cmpi(arith.CmpIPredicate.ult, tid_i32, arith.constant(i32, n_rsum_tasks))
                 )
@@ -218,40 +217,56 @@ def _single_pass_fused_loss_pallas(
                         arith.constant(i32, _ROW_SUMS),
                     )
                     row_base = arith.muli(sum_row, c_img_w)
-                    rsums = [[c0_f32] * _ROW_SUMS for _ in range(5)]
+                    rs_row_base = arith.muli(sum_row, arith.constant(i32, _STAT_W))
+                    rsums_a = [[c0_f32] * _ROW_SUMS for _ in range(2)]
+                    for i in range(_ROW_SUMS + _TAPS - 1):
+                        col_i = arith.addi(sum_col, arith.constant(i32, i))
+                        off_a = arith.index_cast(idx_ty, arith.addi(row_base, col_i))
+                        av = memref_d.load(s_first, [off_a])
+                        a2 = arith.mulf(av, av)
+                        for o in range(_ROW_SUMS):
+                            tap = i - o
+                            if 0 <= tap < _TAPS:
+                                w = gauss_c[tap]
+                                rsums_a[0][o] = math_d.fma(av, w, rsums_a[0][o])
+                                rsums_a[1][o] = math_d.fma(a2, w, rsums_a[1][o])
+                    for o in range(_ROW_SUMS):
+                        base_o = arith.index_cast(
+                            idx_ty,
+                            arith.addi(rs_row_base, arith.addi(sum_col, arith.constant(i32, o))),
+                        )
+                        memref_d.store(rsums_a[0][o], s_second, [base_o])
+                        memref_d.store(
+                            rsums_a[1][o],
+                            s_second,
+                            [arith.addi(arith.constant(idx_ty, rsum_size), base_o)],
+                        )
+                    rsums_b = [[c0_f32] * _ROW_SUMS for _ in range(3)]
                     for i in range(_ROW_SUMS + _TAPS - 1):
                         col_i = arith.addi(sum_col, arith.constant(i32, i))
                         off_a = arith.index_cast(idx_ty, arith.addi(row_base, col_i))
                         av = memref_d.load(s_first, [off_a])
                         bv = memref_d.load(s_first, [arith.addi(c_img_sz_idx, off_a)])
-                        a2 = arith.mulf(av, av)
                         b2 = arith.mulf(bv, bv)
                         ab = arith.mulf(av, bv)
                         for o in range(_ROW_SUMS):
                             tap = i - o
                             if 0 <= tap < _TAPS:
                                 w = gauss_c[tap]
-                                rsums[0][o] = math_d.fma(av, w, rsums[0][o])
-                                rsums[1][o] = math_d.fma(a2, w, rsums[1][o])
-                                rsums[2][o] = math_d.fma(bv, w, rsums[2][o])
-                                rsums[3][o] = math_d.fma(b2, w, rsums[3][o])
-                                rsums[4][o] = math_d.fma(ab, w, rsums[4][o])
-                    rs_row_base = arith.muli(sum_row, arith.constant(i32, _STAT_W))
+                                rsums_b[0][o] = math_d.fma(bv, w, rsums_b[0][o])
+                                rsums_b[1][o] = math_d.fma(b2, w, rsums_b[1][o])
+                                rsums_b[2][o] = math_d.fma(ab, w, rsums_b[2][o])
                     for o in range(_ROW_SUMS):
                         base_o = arith.index_cast(
                             idx_ty,
                             arith.addi(rs_row_base, arith.addi(sum_col, arith.constant(i32, o))),
                         )
-                        for q in range(5):
-                            q_off = (
-                                base_o
-                                if q == 0
-                                else arith.addi(arith.constant(idx_ty, q * rsum_size), base_o)
-                            )
-                            memref_d.store(rsums[q][o], s_second, [q_off])
+                        for q in range(3):
+                            q_off = arith.addi(arith.constant(idx_ty, (q + 2) * rsum_size), base_o)
+                            memref_d.store(rsums_b[q][o], s_second, [q_off])
                     scf.yield_([])
 
-                # 3. Save pixels needed after s_first is overwritten by partials.
+                # 3. Save only output-tile pixels (L1 loss + grad computed together in Stage 6!).
                 do_stat = arith.cmpi(
                     arith.CmpIPredicate.ult, tid_i32, arith.constant(i32, n_stat_tasks)
                 )
@@ -260,37 +275,6 @@ def _single_pass_fused_loss_pallas(
                     arith.divui(tid_i32, arith.constant(i32, _STAT_W)),
                     arith.constant(i32, _COLUMN_SUMS),
                 )
-                if_spix = scf.IfOp(do_stat, [f32] * (2 * _COLUMN_SUMS), has_else=True)
-                with ir.InsertionPoint(if_spix.then_block):
-                    sp_vals: list[ir.Value] = []
-                    col_sh = arith.addi(stat_col, arith.constant(i32, _RADIUS))
-                    for r in range(_COLUMN_SUMS):
-                        row_r = arith.addi(stat_row, arith.constant(i32, r))
-                        if_r = scf.IfOp(
-                            arith.cmpi(
-                                arith.CmpIPredicate.slt, row_r, arith.constant(i32, _STAT_H)
-                            ),
-                            [f32, f32],
-                            has_else=True,
-                        )
-                        with ir.InsertionPoint(if_r.then_block):
-                            r_im = arith.addi(row_r, arith.constant(i32, _RADIUS))
-                            off_im = arith.index_cast(
-                                idx_ty, arith.addi(arith.muli(r_im, c_img_w), col_sh)
-                            )
-                            scf.yield_(
-                                [
-                                    memref_d.load(s_first, [off_im]),
-                                    memref_d.load(s_first, [arith.addi(c_img_sz_idx, off_im)]),
-                                ]
-                            )
-                        with ir.InsertionPoint(if_r.else_block):
-                            scf.yield_([c0_f32, c0_f32])
-                        sp_vals.extend(if_r.results)
-                    scf.yield_(sp_vals)
-                with ir.InsertionPoint(if_spix.else_block):
-                    scf.yield_([c0_f32] * (2 * _COLUMN_SUMS))
-                stat_pix = list(if_spix.results)
 
                 out_col = lane_i32
                 out_row = arith.muli(warp_i32, arith.constant(i32, _COLUMN_PARTIALS))
@@ -456,13 +440,7 @@ def _single_pass_fused_loss_pallas(
                                 )
                                 if_ctr = scf.IfOp(in_center, [f32], has_else=True)
                                 with ir.InsertionPoint(if_ctr.then_block):
-                                    l1_v = _ptx_abs(
-                                        arith.subf(stat_pix[2 * r], stat_pix[2 * r + 1])
-                                    )
-                                    pix_loss = arith.addf(
-                                        arith.mulf(c02_f32, arith.subf(c1_f32, ssim_v)),
-                                        arith.mulf(c08_f32, l1_v),
-                                    )
+                                    pix_loss = arith.mulf(c02_f32, arith.subf(c1_f32, ssim_v))
                                     scf.yield_([arith.addf(loss_st, pix_loss)])
                                 with ir.InsertionPoint(if_ctr.else_block):
                                     scf.yield_([loss_st])
@@ -581,13 +559,15 @@ def _single_pass_fused_loss_pallas(
 
                 px_out = arith.addi(x0, out_col)
                 in_x_out = arith.cmpi(arith.CmpIPredicate.slt, px_out, c_w)
+                loss_ch_end = loss_next
                 for r in range(_COLUMN_PARTIALS):
                     py_out = arith.addi(y0, arith.addi(out_row, arith.constant(i32, r)))
                     in_out = arith.andi(in_x_out, arith.cmpi(arith.CmpIPredicate.slt, py_out, c_h))
-                    if_wr = scf.IfOp(in_out)
+                    if_wr = scf.IfOp(in_out, [f32], has_else=True)
                     with ir.InsertionPoint(if_wr.then_block):
                         av = out_pix_a[r]
                         bv = out_pix_b[r]
+                        l1_v = _ptx_abs(arith.subf(av, bv))
                         gt_s = arith.select(
                             arith.cmpf(arith.CmpFPredicate.OGT, av, bv), c1_f32, c0_f32
                         )
@@ -605,9 +585,12 @@ def _single_pass_fused_loss_pallas(
                             arith.muli(arith.addi(arith.muli(py_out, c_w), px_out), c3_i32), c_ch
                         )
                         memref_d.store(g_val, gr, [arith.index_cast(idx_ty, g_off)])
-                        scf.yield_([])
+                        scf.yield_([math_d.fma(c08_f32, l1_v, loss_ch_end)])
+                    with ir.InsertionPoint(if_wr.else_block):
+                        scf.yield_([loss_ch_end])
+                    loss_ch_end = if_wr.results[0]
 
-                scf.yield_([loss_next])
+                scf.yield_([loss_ch_end])
 
             # 7. Reduce loss across 256 threads (8 warps) -> block_loss[by * gx + bx]
             loss_sum = ch_loop.results[0]

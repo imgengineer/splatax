@@ -1134,6 +1134,11 @@ def _ptx_rsqrt_approx(val: ir.Value) -> ir.Value:
     return mgpu.utils.inline_ptx("rsqrt.approx.ftz.f32 $0, $1;", val, result_types=ir.F32Type.get())
 
 
+def _ptx_lg2_approx(val: ir.Value) -> ir.Value:
+    """Emit fast hardware approximate base-2 logarithm ``lg2.approx.ftz.f32``."""
+    return mgpu.utils.inline_ptx("lg2.approx.ftz.f32 $0, $1;", val, result_types=ir.F32Type.get())
+
+
 def _ptx_abs(val: ir.Value) -> ir.Value:
     """Emit hardware ``abs.f32``."""
     return mgpu.utils.inline_ptx("abs.f32 $0, $1;", val, result_types=ir.F32Type.get())
@@ -1150,6 +1155,30 @@ def _ptx_shfl_bfly_i32(val: ir.Value, delta: int) -> ir.Value:
     )
 
 
+def _ptx_shfl_idx_i32(val: ir.Value, src_lane: ir.Value) -> ir.Value:
+    """Emit full-warp indexed shuffle ``shfl.sync.idx.b32`` on an ``i32``."""
+    return mgpu.utils.inline_ptx(
+        "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
+        val,
+        src_lane,
+        result_types=ir.IntegerType.get_signless(32),
+        has_side_effects=True,
+        convergent=True,
+    )
+
+
+def _ptx_shfl_idx_f32(val: ir.Value, src_lane: ir.Value) -> ir.Value:
+    """Emit full-warp indexed shuffle ``shfl.sync.idx.b32`` on an ``f32``."""
+    return mgpu.utils.inline_ptx(
+        "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
+        val,
+        src_lane,
+        result_types=ir.F32Type.get(),
+        has_side_effects=True,
+        convergent=True,
+    )
+
+
 def _ptx_vote_any(pred: ir.Value) -> ir.Value:
     """Emit full-warp ``vote.sync.any.pred`` reduction returning ``i1``."""
     return mgpu.utils.inline_ptx(
@@ -1158,6 +1187,38 @@ def _ptx_vote_any(pred: ir.Value) -> ir.Value:
         result_types=ir.IntegerType.get_signless(1),
         has_side_effects=True,
         convergent=True,
+    )
+
+
+def _ptx_vote_ballot(pred: ir.Value) -> ir.Value:
+    """Emit full-warp ``vote.sync.ballot.b32`` returning 32-bit lane mask as ``i32``."""
+    return mgpu.utils.inline_ptx(
+        "vote.sync.ballot.b32 $0, $1, 0xffffffff;",
+        pred,
+        result_types=ir.IntegerType.get_signless(32),
+        has_side_effects=True,
+        convergent=True,
+    )
+
+
+def _ptx_popc(val: ir.Value) -> ir.Value:
+    """Emit hardware 32-bit population count ``popc.b32``."""
+    return mgpu.utils.inline_ptx(
+        "popc.b32 $0, $1;", val, result_types=ir.IntegerType.get_signless(32)
+    )
+
+
+def _ptx_clz(val: ir.Value) -> ir.Value:
+    """Emit hardware 32-bit count leading zeros ``clz.b32``."""
+    return mgpu.utils.inline_ptx(
+        "clz.b32 $0, $1;", val, result_types=ir.IntegerType.get_signless(32)
+    )
+
+
+def _ptx_brev(val: ir.Value) -> ir.Value:
+    """Emit hardware 32-bit bit reverse ``brev.b32``."""
+    return mgpu.utils.inline_ptx(
+        "brev.b32 $0, $1;", val, result_types=ir.IntegerType.get_signless(32)
     )
 
 
@@ -1334,6 +1395,79 @@ def _ptx_ld_global_v4_i32(
     g_base = mgpu.utils.memref_ptr(g_ir)
     g_ptr = llvm.getelementptr(
         g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
+    )
+    st_ty = ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [g_ptr],
+        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+    )
+    return (
+        llvm.extractvalue(i32, res, [0]),
+        llvm.extractvalue(i32, res, [1]),
+        llvm.extractvalue(i32, res, [2]),
+        llvm.extractvalue(i32, res, [3]),
+    )
+
+
+def _ptx_ld_global_v4_f32(
+    g_ir: ir.Value, g_off_i64: ir.Value, *, cop_cs: bool = False
+) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value]:
+    """Emit 16-byte aligned ``ld.global[.cs].v4.f32`` vector load returning 4 ``f32`` values."""
+    f32 = ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], f32, llvm.GEPNoWrapFlags.none
+    )
+    st_ty = ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>")
+    op = "ld.global.cs.v4.f32" if cop_cs else "ld.global.v4.f32"
+    res = llvm.inline_asm(
+        st_ty,
+        [g_ptr],
+        f"{op} {{$0, $1, $2, $3}}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+    )
+    return (
+        llvm.extractvalue(f32, res, [0]),
+        llvm.extractvalue(f32, res, [1]),
+        llvm.extractvalue(f32, res, [2]),
+        llvm.extractvalue(f32, res, [3]),
+    )
+
+
+def _ptx_ld_global_v2_f32(g_ir: ir.Value, g_off_i64: ir.Value) -> tuple[ir.Value, ir.Value]:
+    """Emit 8-byte aligned ``ld.global.v2.f32`` vector load returning 2 ``f32`` values."""
+    f32 = ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], f32, llvm.GEPNoWrapFlags.none
+    )
+    st_ty = ir.Type.parse("!llvm.struct<(f32, f32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [g_ptr],
+        "ld.global.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=True,
+    )
+    return (
+        llvm.extractvalue(f32, res, [0]),
+        llvm.extractvalue(f32, res, [1]),
+    )
+
+
+def _ptx_ld_global_v4_u16_as_i32(
+    g_ir: ir.Value, g_off_i64: ir.Value
+) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value]:
+    """Emit 16-byte aligned ``ld.global.v4.u32`` on a ``uint16`` memref (loads 8 u16s as 4 u32s)."""
+    i16 = ir.IntegerType.get_signless(16)
+    i32 = ir.IntegerType.get_signless(32)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], i16, llvm.GEPNoWrapFlags.none
     )
     st_ty = ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>")
     res = llvm.inline_asm(

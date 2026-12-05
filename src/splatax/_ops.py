@@ -262,8 +262,6 @@ def spherical_harmonics(
             compute_cam_grad=_compute_cam_grad,
             defer_bwd=_defer_bwd,
         )
-    if _defer_bwd:
-        raise ValueError("_defer_bwd is only implemented by the CuTe backend")
     sh_pallas_dtype_ok = (
         _use_pallas(means.dtype)
         and _use_pallas(c_dtype)
@@ -285,7 +283,10 @@ def spherical_harmonics(
             clamp_rgb=clamp_rgb,
             skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
+            defer_bwd=_defer_bwd,
         )
+    if _defer_bwd:
+        raise ValueError("_defer_bwd is only implemented by the CuTe and Pallas backends")
     coeffs_flat = (
         jnp.concatenate([coeffs_arg[0], coeffs_arg[1]], axis=-2)
         if isinstance(coeffs_arg, tuple)
