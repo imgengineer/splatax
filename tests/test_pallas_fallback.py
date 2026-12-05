@@ -1,4 +1,4 @@
-"""Tests for CuTe -> Pallas -> Pure JAX fallback dispatch and Pallas GPU parity."""
+"""Tests for Pallas -> CuTe -> Pure JAX fallback dispatch and Pallas GPU parity."""
 
 from __future__ import annotations
 
@@ -71,58 +71,102 @@ def _make_scene(seed: int = 0, n: int = 128, c: int = 2, sh_degree: int = 3):
 
 
 def test_backend_dispatch_priority(monkeypatch):
-    """Verify strict Priority 1 (CuTe) -> Priority 2 (Pallas) -> Priority 3 (JAX) dispatch."""
-    # Case 1: Both CuTe and Pallas available -> auto selects CuTe
+    """Verify strict backend-level selection: Pallas Mosaic GPU (sm_90+) -> CuTe DSL -> JAX."""
+    # Case 1: Both Pallas and CuTe available -> auto selects Pallas EXCLUSIVELY (no CuTe fallback)
+    monkeypatch.setattr(ops, "_pallas_available", lambda: True)
     monkeypatch.setattr(ops, "_cute_available", lambda: True)
-    monkeypatch.setattr(ops, "_pallas_available", lambda: True)
     with _backend_env("auto"):
-        assert ops._use_cute(jnp.float32) is True
-        assert ops._use_pallas(jnp.float32) is False
+        assert ops._use_pallas(jnp.float32) is True
+        assert ops._use_cute(jnp.float32) is False
+        assert ops._use_pallas(jnp.float64) is False
         assert ops._use_cute(jnp.float64) is False
-        assert ops._use_pallas(jnp.float64) is False
     with _backend_env("pallas"):
-        assert ops._use_cute(jnp.float32) is False
         assert ops._use_pallas(jnp.float32) is True
+        assert ops._use_cute(jnp.float32) is False
         assert ops._use_pallas(jnp.float64) is False
     with _backend_env("cute"):
+        assert ops._use_pallas(jnp.float32) is False
         assert ops._use_cute(jnp.float32) is True
-        assert ops._use_pallas(jnp.float32) is False
     with _backend_env("jax"):
-        assert ops._use_cute(jnp.float32) is False
         assert ops._use_pallas(jnp.float32) is False
-
-    # Case 2: CuTe unavailable, Pallas available -> auto falls back to Pallas
-    monkeypatch.setattr(ops, "_cute_available", lambda: False)
-    monkeypatch.setattr(ops, "_pallas_available", lambda: True)
-    with _backend_env("auto"):
         assert ops._use_cute(jnp.float32) is False
-        assert ops._use_pallas(jnp.float32) is True
-    with _backend_env("cute"):
-        with pytest.raises(RuntimeError, match="SPLATAX_BACKEND=cute"):
-            ops._use_cute(jnp.float32)
 
-    # Case 3: Neither CuTe nor Pallas available -> auto falls back to pure JAX
-    monkeypatch.setattr(ops, "_cute_available", lambda: False)
+    # Case 2: Pallas unavailable (e.g. pre-Hopper GPU), CuTe available -> auto falls back to CuTe
     monkeypatch.setattr(ops, "_pallas_available", lambda: False)
+    monkeypatch.setattr(ops, "_cute_available", lambda: True)
     with _backend_env("auto"):
-        assert ops._use_cute(jnp.float32) is False
         assert ops._use_pallas(jnp.float32) is False
+        assert ops._use_cute(jnp.float32) is True
     with _backend_env("pallas"):
         with pytest.raises(RuntimeError, match="SPLATAX_BACKEND=pallas"):
             ops._use_pallas(jnp.float32)
 
-    # Case 4: Invalid SPLATAX_BACKEND raises ValueError
+    # Case 3: CuTe unavailable, Pallas available -> auto uses Pallas
+    monkeypatch.setattr(ops, "_pallas_available", lambda: True)
+    monkeypatch.setattr(ops, "_cute_available", lambda: False)
+    with _backend_env("auto"):
+        assert ops._use_pallas(jnp.float32) is True
+        assert ops._use_cute(jnp.float32) is False
+    with _backend_env("cute"):
+        with pytest.raises(RuntimeError, match="SPLATAX_BACKEND=cute"):
+            ops._use_cute(jnp.float32)
+
+    # Case 4: Neither Pallas nor CuTe available -> auto falls back to pure JAX
+    monkeypatch.setattr(ops, "_pallas_available", lambda: False)
+    monkeypatch.setattr(ops, "_cute_available", lambda: False)
+    with _backend_env("auto"):
+        assert ops._use_pallas(jnp.float32) is False
+        assert ops._use_cute(jnp.float32) is False
+
+    # Case 5: Invalid SPLATAX_BACKEND raises ValueError
     with _backend_env("unknown_backend"):
         with pytest.raises(ValueError, match="Unknown SPLATAX_BACKEND"):
-            ops._use_cute(jnp.float32)
-        with pytest.raises(ValueError, match="Unknown SPLATAX_BACKEND"):
             ops._use_pallas(jnp.float32)
+        with pytest.raises(ValueError, match="Unknown SPLATAX_BACKEND"):
+            ops._use_cute(jnp.float32)
+
+
+def test_pallas_available_checks_compute_capability(monkeypatch):
+    """Pallas Mosaic GPU auto-selection requires Hopper (CC >= 9.0); older GPUs fall back to CuTe."""
+
+    class _FakeDev:
+        def __init__(self, cc: str):
+            self.compute_capability = cc
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    try:
+        ops._pallas_available.cache_clear()
+        monkeypatch.setattr(jax, "devices", lambda backend=None: [_FakeDev("8.9")])
+        assert ops._pallas_available() is False
+
+        ops._pallas_available.cache_clear()
+        monkeypatch.setattr(jax, "devices", lambda backend=None: [_FakeDev("8.0")])
+        assert ops._pallas_available() is False
+
+        ops._pallas_available.cache_clear()
+        monkeypatch.setattr(jax, "devices", lambda backend=None: [_FakeDev("9.0")])
+        assert ops._pallas_available() is True
+
+        ops._pallas_available.cache_clear()
+        monkeypatch.setattr(jax, "devices", lambda backend=None: [_FakeDev("12.0")])
+        assert ops._pallas_available() is True
+    finally:
+        ops._pallas_available.cache_clear()
 
 
 @pytest.mark.gpu
-def test_auto_fallback_cute_to_pallas_end_to_end(monkeypatch):
-    """When CuTe is unavailable under SPLATAX_BACKEND=auto, rendering falls back to Pallas."""
+def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
+    """Under SPLATAX_BACKEND=auto, Pallas runs completely without CuTe on sm_90+, else CuTe."""
+    import splatax.kernels.inference_fused as cute_infer
+    import splatax.kernels.projection as cute_proj
+    import splatax.kernels.projection_ut as cute_ut
+    import splatax.kernels.rasterize as cute_rast
+    import splatax.kernels.sparse as cute_sparse
+    import splatax.pallas.inference_fused as pl_infer
+    import splatax.pallas.projection as pl_proj
+    import splatax.pallas.projection_ut as pl_ut
     import splatax.pallas.rasterize as pl_rast
+    import splatax.pallas.sparse as pl_sparse
 
     means, quats, scales, opacities, coeffs, viewmats, Ks, bg = _make_scene(seed=7, n=96, c=1)
     width, height = 96, 80
@@ -152,28 +196,164 @@ def test_auto_fallback_cute_to_pallas_end_to_end(monkeypatch):
             means, quats, scales, opacities, coeffs, viewmats
         )
 
-    called = {"pallas_rasterize": 0}
-    orig_rast = pl_rast.rasterize_3dgs_pallas
+    called = {
+        "pallas_rasterize": 0,
+        "pallas_proj": 0,
+        "pallas_ut": 0,
+        "pallas_sparse": 0,
+        "pallas_infer": 0,
+        "cute_any": 0,
+    }
+    orig_pl_rast = pl_rast.rasterize_3dgs_pallas
+    orig_pl_proj = pl_proj.fully_fused_projection_pallas
+    orig_pl_ut = pl_ut.fully_fused_projection_ut_pallas
+    orig_pl_sparse = pl_sparse.rasterize_num_contributing_gaussians_pallas
+    orig_pl_infer = pl_infer.infer_proj_sh_pallas
 
-    def _spy(*args, **kwargs):
-        called["pallas_rasterize"] += 1
-        return orig_rast(*args, **kwargs)
+    orig_cu_rast = cute_rast.rasterize_3dgs_cute
+    orig_cu_proj = cute_proj.fully_fused_projection_cute
+    orig_cu_ut = cute_ut.fully_fused_projection_ut_cute
+    orig_cu_sparse = cute_sparse.rasterize_num_contributing_gaussians_cute
+    orig_cu_infer = cute_infer.infer_proj_sh_cute
 
-    monkeypatch.setattr(ops, "_cute_available", lambda: False)
-    monkeypatch.setattr(pl_rast, "rasterize_3dgs_pallas", _spy)
+    def _wrap(orig, key_name):
+        def _spy(*args, **kwargs):
+            called[key_name] += 1
+            return orig(*args, **kwargs)
+
+        return _spy
+
+    monkeypatch.setattr(pl_rast, "rasterize_3dgs_pallas", _wrap(orig_pl_rast, "pallas_rasterize"))
+    monkeypatch.setattr(
+        pl_proj, "fully_fused_projection_pallas", _wrap(orig_pl_proj, "pallas_proj")
+    )
+    monkeypatch.setattr(pl_ut, "fully_fused_projection_ut_pallas", _wrap(orig_pl_ut, "pallas_ut"))
+    monkeypatch.setattr(
+        pl_sparse,
+        "rasterize_num_contributing_gaussians_pallas",
+        _wrap(orig_pl_sparse, "pallas_sparse"),
+    )
+    monkeypatch.setattr(pl_infer, "infer_proj_sh_pallas", _wrap(orig_pl_infer, "pallas_infer"))
+
+    monkeypatch.setattr(cute_rast, "rasterize_3dgs_cute", _wrap(orig_cu_rast, "cute_any"))
+    monkeypatch.setattr(cute_proj, "fully_fused_projection_cute", _wrap(orig_cu_proj, "cute_any"))
+    monkeypatch.setattr(cute_ut, "fully_fused_projection_ut_cute", _wrap(orig_cu_ut, "cute_any"))
+    monkeypatch.setattr(
+        cute_sparse,
+        "rasterize_num_contributing_gaussians_cute",
+        _wrap(orig_cu_sparse, "cute_any"),
+    )
+    monkeypatch.setattr(cute_infer, "infer_proj_sh_cute", _wrap(orig_cu_infer, "cute_any"))
+
+    # 1. Both available -> auto runs ALL ops exclusively on Pallas with ZERO CuTe calls
     with _backend_env("auto"):
-        assert ops._use_cute(jnp.float32) is False
-        assert ops._use_pallas(jnp.float32) is True
         (lp, (rp, ap)), gp = jax.value_and_grad(_run, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
             means, quats, scales, opacities, coeffs, viewmats
         )
+        # Packed 3DGS + FP16 SH
+        rasterization(
+            means,
+            quats,
+            scales,
+            opacities,
+            coeffs.astype(jnp.float16),
+            viewmats,
+            Ks,
+            width,
+            height,
+            sh_degree=3,
+            packed=True,
+            tile_size=16,
+            backgrounds=bg,
+        )
+        # Non-pinhole (fisheye) general UT
+        ops.fully_fused_projection_with_ut(
+            means,
+            quats,
+            scales,
+            opacities,
+            viewmats,
+            Ks,
+            width,
+            height,
+            camera_model="fisheye",
+            ut_params=UnscentedTransformParameters(),
+        )
+        # High-channel (cdim=32) + non-power-of-two low-level tile_size=12 + contributing query
+        feats32 = jnp.ones((96, 32), dtype=jnp.float32)
+        rasterization(
+            means,
+            quats,
+            scales,
+            opacities,
+            feats32,
+            viewmats,
+            Ks,
+            width,
+            height,
+            sh_degree=None,
+            packed=False,
+            tile_size=16,
+        )
+        rad_q, m2d_q, dep_q, con_q, _ = ops.fully_fused_projection(
+            means, None, quats, scales, viewmats, Ks, width, height
+        )
+        _, isect_12, fids_12 = ops.isect_tiles(m2d_q, rad_q, dep_q, 12, 8, 7)
+        offs_12 = ops.isect_offset_encode(isect_12, 1, 8, 7)
+        ops.rasterize_to_pixels(
+            m2d_q,
+            con_q,
+            jnp.broadcast_to(feats32, (1, 96, 32)),
+            jnp.broadcast_to(opacities, (1, 96)),
+            width,
+            height,
+            12,
+            offs_12,
+            fids_12,
+        )
+        _, isect_q, fids_q = ops.isect_tiles(m2d_q, rad_q, dep_q, 16, 6, 5)
+        offs_q = ops.isect_offset_encode(isect_q, 1, 6, 5)
+        ops.rasterize_num_contributing_gaussians(
+            m2d_q, con_q, jnp.broadcast_to(opacities, (1, 96)), width, height, 16, offs_q, fids_q
+        )
+        # Fused inference renderer
+        inf_scene = GaussianInferenceScene.from_gaussian_tensors(
+            means=means,
+            quats=quats,
+            scales=scales,
+            opacities=opacities,
+            colors=coeffs,
+            sh_degree=3,
+            sh_compression="32b",
+            id="auto_inf",
+        )
+        renderer = GaussianInferenceRenderer(inf_scene)
+        _ = renderer.render(viewmat=viewmats[0], K=Ks[0], width=width, height=height, tile_size=8)
 
-    assert called["pallas_rasterize"] == 1
+    assert called["pallas_rasterize"] >= 3
+    assert called["pallas_proj"] >= 4
+    assert called["pallas_ut"] == 1
+    assert called["pallas_sparse"] == 1
+    assert called["pallas_infer"] == 1
+    assert called["cute_any"] == 0
     assert abs(float(lc) - float(lp)) / max(abs(float(lc)), 1.0) < 1e-5
     assert _rel_l2(rp, rc) < 1e-5
     assert _rel_l2(ap, ac) < 1e-5
     for g_p, g_c in zip(gp, gc):
         assert _rel_l2(g_p, g_c) < 2e-5
+
+    # 2. Pallas unavailable (e.g. pre-Hopper GPU) -> auto falls back cleanly & completely to CuTe
+    pallas_before = sum(v for k, v in called.items() if k.startswith("pallas_"))
+    monkeypatch.setattr(ops, "_pallas_available", lambda: False)
+    with _backend_env("auto"):
+        (l2, (r2, a2)), _ = jax.value_and_grad(_run, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
+            means, quats, scales, opacities, coeffs, viewmats
+        )
+    pallas_after = sum(v for k, v in called.items() if k.startswith("pallas_"))
+    assert pallas_after == pallas_before
+    assert called["cute_any"] >= 2
+    assert _rel_l2(r2, rc) < 1e-5
+    assert _rel_l2(a2, ac) < 1e-5
 
 
 @pytest.mark.gpu

@@ -12,10 +12,14 @@ FILTER_INV_SQUARE_2DGS: float = 2.0
 ANGLE_TO_PIXEL_SCALING_FACTOR: float = 1024.0
 SH_C0: float = 0.28209479177387814
 
-# Backend selection priority: CuTe DSL -> Pallas GPU -> pure JAX.
-#   SPLATAX_BACKEND=auto   (default): CuTe on CUDA if available, else Pallas on GPU, else pure JAX
+# Backend selection priority: Pallas Mosaic GPU (sm_90+) -> CuTe DSL -> pure JAX.
+# Pallas Mosaic GPU and CuTe DSL are each complete, standalone GPU backends; under
+# SPLATAX_BACKEND=auto, backend selection is strictly mutually exclusive (no cross-GPU
+# per-op fallback):
+#   SPLATAX_BACKEND=auto   (default): Pallas Mosaic GPU exclusively on Hopper/Blackwell (sm_90+),
+#                                     CuTe DSL exclusively on pre-Hopper GPUs, else pure JAX
+#   SPLATAX_BACKEND=pallas : force Pallas Mosaic GPU kernels (errors if Pallas GPU unavailable)
 #   SPLATAX_BACKEND=cute   : force CuTe DSL GPU kernels (errors if CUDA/CUTLASS unavailable)
-#   SPLATAX_BACKEND=pallas : force Pallas GPU fallback kernels (errors if Pallas GPU unavailable)
 #   SPLATAX_BACKEND=jax    : force pure-JAX reference implementation everywhere
 DEFAULT_BACKEND_ENV = "SPLATAX_BACKEND"
 

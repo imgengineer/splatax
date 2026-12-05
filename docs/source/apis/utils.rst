@@ -2,8 +2,8 @@ Low-Level Operators & Utils
 ===========================
 
 Below are the low-level differentiable primitives underlying :func:`splatax.rasterization`
-and :func:`splatax.rasterization_2dgs`, all dispatching automatically across
-``CuTe DSL → Pallas Mosaic GPU → Pure JAX`` under ``@jax.jit``.
+and :func:`splatax.rasterization_2dgs`, dispatching across standalone
+``Pallas Mosaic GPU (sm_90+) → CuTe DSL → Pure JAX`` backends under ``@jax.jit``.
 
 3DGS Primitives
 ---------------

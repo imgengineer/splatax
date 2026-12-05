@@ -5,13 +5,19 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import jax
 import jax.numpy as jnp
 from jax import Array
 
-from splatax._ops import _use_cute, isect_offset_encode, isect_tiles, rasterize_to_pixels
+from splatax._ops import (
+    _use_cute,
+    _use_pallas,
+    isect_offset_encode,
+    isect_tiles,
+    rasterize_to_pixels,
+)
 from splatax.rendering import rasterization
 from splatax.scene import GaussianInferenceScene, SHCompressionMode
 
@@ -119,7 +125,7 @@ def _get_cached_sh_compressed(
     return comp
 
 
-def _infer_cute_pipeline(
+def _infer_gpu_pipeline(
     means_planar: Array,
     qso_packed: Array,
     colors_packed: Array,
@@ -137,14 +143,30 @@ def _infer_cute_pipeline(
     sh_compression_mode: SHCompressionMode,
     background: Optional[Array],
     *,
+    backend: Literal["pallas", "cute"],
     sh_compressed: Optional[tuple[Array, Array]] = None,
     output_rgbt_f16: bool = False,
 ):
-    from splatax.kernels.inference_fused import (
-        infer_proj_sh_cute,
-        infer_rasterize_macro16_cute,
-        infer_rasterize_rgbt_f16_cute,
-    )
+    if backend == "pallas":
+        from splatax.pallas.inference_fused import (
+            infer_proj_sh_pallas as _proj_sh_fn,
+        )
+        from splatax.pallas.inference_fused import (
+            infer_rasterize_macro16_pallas as _macro16_fn,
+        )
+        from splatax.pallas.inference_fused import (
+            infer_rasterize_rgbt_f16_pallas as _rgbt_f16_fn,
+        )
+    else:
+        from splatax.kernels.inference_fused import (
+            infer_proj_sh_cute as _proj_sh_fn,
+        )
+        from splatax.kernels.inference_fused import (
+            infer_rasterize_macro16_cute as _macro16_fn,
+        )
+        from splatax.kernels.inference_fused import (
+            infer_rasterize_rgbt_f16_cute as _rgbt_f16_fn,
+        )
 
     color_mode = _resolve_color_mode(scene_sh_degree, sh_compression_mode)
     comp = sh_compressed
@@ -153,7 +175,7 @@ def _infer_cute_pipeline(
         comp = compress_sh3(colors_packed.reshape((-1, 16, 3)), opacities, sh_compression_mode)
 
     use_fused_aos = output_rgbt_f16
-    radii, means2d, depths, conics, opacities, colors_or_aos = infer_proj_sh_cute(
+    radii, means2d, depths, conics, opacities, colors_or_aos = _proj_sh_fn(
         means_planar,
         qso_packed,
         colors_packed,
@@ -196,7 +218,7 @@ def _infer_cute_pipeline(
             _coalesced_emit=True,
         )
         macro_offsets = isect_offset_encode(isect_ids, 1, mw, mh, _pair_count=pair_count)
-        return infer_rasterize_macro16_cute(
+        return _macro16_fn(
             means2d,
             conics,
             colors,
@@ -231,7 +253,7 @@ def _infer_cute_pipeline(
     offsets = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pair_count)
 
     if output_rgbt_f16:
-        return infer_rasterize_rgbt_f16_cute(
+        return _rgbt_f16_fn(
             means2d,
             conics,
             colors,
@@ -281,8 +303,8 @@ def _render_inference_raw(
     *,
     sh_compressed: Optional[tuple[Array, Array]] = None,
 ) -> tuple[Array, Array]:
-    if _use_cute(jnp.float32) and tile_size in (8, 16):
-        return _infer_cute_pipeline(
+    if tile_size in (8, 16) and (_use_pallas(jnp.float32) or _use_cute(jnp.float32)):
+        return _infer_gpu_pipeline(
             means_planar,
             qso_packed,
             colors_packed,
@@ -299,6 +321,7 @@ def _render_inference_raw(
             eps2d,
             sh_compression_mode,
             background,
+            backend="pallas" if _use_pallas(jnp.float32) else "cute",
             sh_compressed=sh_compressed,
             output_rgbt_f16=False,
         )
@@ -365,8 +388,8 @@ def _render_inference_rgbt_f16(
     sh_compressed: Optional[tuple[Array, Array]] = None,
 ) -> Array:
     """Zero-unpack inference render returning ``[1, H, W, 4]`` float16 RGBT directly."""
-    if _use_cute(jnp.float32) and tile_size in (8, 16):
-        return _infer_cute_pipeline(
+    if tile_size in (8, 16) and (_use_pallas(jnp.float32) or _use_cute(jnp.float32)):
+        return _infer_gpu_pipeline(
             means_planar,
             qso_packed,
             colors_packed,
@@ -383,6 +406,7 @@ def _render_inference_rgbt_f16(
             eps2d,
             sh_compression_mode,
             background,
+            backend="pallas" if _use_pallas(jnp.float32) else "cute",
             sh_compressed=sh_compressed,
             output_rgbt_f16=True,
         )

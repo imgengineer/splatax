@@ -26,11 +26,12 @@ Inspired by the SIGGRAPH paper *3D Gaussian Splatting for Real-Time Radiance Fie
 Rendering* :cite:p:`kerbl3Dgaussians` and upstream *gsplat*, *splatax* is engineered
 end-to-end for XLA / JAX and CUDA 13:
 
-* **Three-Tier Backend Dispatch under ``@jax.jit``**: Automatically dispatches through
-  **CuTe DSL** (``splatax.kernels``, AoS packing, ``cp.async`` double-buffering, ``2x2``
-  quad rasterizers, 128-bit vectorized radix pair sort, 6-tensor fused ``SelectiveAdam``)
-  → **Pallas Mosaic GPU** (``splatax.pallas``) → **Pure JAX** (``splatax._impl``, CPU
-  and ``float64`` reference). Control at runtime with ``SPLATAX_BACKEND=auto|cute|pallas|jax``.
+* **Three-Tier Standalone Backend Dispatch under ``@jax.jit``**: Automatically selects
+  one complete backend by device architecture without cross-GPU per-op fallback:
+  **Pallas Mosaic GPU** (``splatax.pallas``, complete operator suite on Hopper/Blackwell
+  ``sm_90+``) → **CuTe DSL** (``splatax.kernels``, complete operator suite on pre-Hopper
+  NVIDIA GPUs) → **Pure JAX** (``splatax._impl``, CPU and ``float64`` reference). Control
+  at runtime with ``SPLATAX_BACKEND=auto|pallas|cute|jax``.
 
 * **Memory & Training Efficiency**: On Mip-NeRF 360 (7 scenes, 30k steps), ``splatax``
   matches or exceeds upstream 3DGS quality (**28.96 dB PSNR / 0.871 SSIM** vs 28.95 dB /

@@ -102,14 +102,14 @@ controlled by the ``SPLATAX_BACKEND`` environment variable:
      - Backend
      - Behavior
    * - ``auto`` *(default)*
-     - CuTe DSL → Pallas → JAX
-     - Uses CUTLASS CuTe DSL GPU kernels when available, falls back to Pallas Mosaic GPU if CUTLASS is unavailable, and uses Pure JAX on CPU, ``float64``, or unsupported custom modes.
-   * - ``cute``
-     - NVIDIA CUTLASS CuTe DSL
-     - Forces CuTe DSL kernels (``splatax.kernels``) on CUDA GPUs.
+     - Pallas → CuTe DSL → JAX
+     - Uses Pallas Mosaic GPU exclusively on Hopper/Blackwell (``sm_90+``) GPUs, CuTe DSL exclusively on pre-Hopper NVIDIA GPUs, and Pure JAX on CPU or ``float64`` (no per-op cross-GPU fallback; both GPU backends cover the complete operator set).
    * - ``pallas``
      - JAX Pallas Mosaic GPU
      - Forces Pallas Mosaic GPU kernels (``splatax.pallas``).
+   * - ``cute``
+     - NVIDIA CUTLASS CuTe DSL
+     - Forces CuTe DSL kernels (``splatax.kernels``) on CUDA GPUs.
    * - ``jax``
      - Pure JAX Reference
      - Portable XLA reference (``splatax._impl``), supports CPU and ``float64``.

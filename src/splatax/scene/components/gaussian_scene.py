@@ -220,7 +220,29 @@ class GaussianScene(Scene, nnx.Module):
             v_np = np.asarray(value)
             self.signal[key] = self._put_like(np.concatenate([v_np, v_np[idx_np]], axis=0), value)
 
+    def _is_trivial_topology(self) -> bool:
+        """True when there is at most one component and no per-Gaussian signal arrays."""
+        return len(self.component_names) <= 1 and not self.signal
+
+    def resize_trivial_topology(self, n_new: int) -> bool:
+        """Update ``component_index`` without host event replay for single-component scenes.
+
+        Uses host-zero + ``device_put`` rather than ``jnp.zeros((n_new,))`` so variable ``n_new``
+        values never trigger per-shape XLA compilations.
+        """
+        if type(self) is GaussianScene and self._is_trivial_topology():
+            if int(self.component_index.shape[0]) != n_new:
+                dtype = np.dtype(self.component_index.dtype)
+                self.component_index = self._put_like(
+                    np.zeros((n_new,), dtype=dtype), self.component_index
+                )
+            return True
+        return False
+
     def on_duplicate(self, sel: Array) -> None:
+        if self._is_trivial_topology():
+            self.resize_trivial_topology(int(self.component_index.shape[0]) + int(sel.shape[0]))
+            return
         idx_np = np.asarray(sel, dtype=np.intp)
         ci_np = np.asarray(self.component_index)
         self.component_index = self._put_like(
@@ -230,6 +252,9 @@ class GaussianScene(Scene, nnx.Module):
             self._cat_signal(idx_np)
 
     def on_split(self, sel: Array, rest: Array) -> None:
+        if self._is_trivial_topology():
+            self.resize_trivial_topology(int(rest.shape[0]) + 2 * int(sel.shape[0]))
+            return
         sel_np = np.asarray(sel, dtype=np.intp)
         rest_np = np.asarray(rest, dtype=np.intp)
         ci_np = np.asarray(self.component_index)
@@ -245,6 +270,9 @@ class GaussianScene(Scene, nnx.Module):
             )
 
     def on_remove(self, remove_mask: Array) -> None:
+        if self._is_trivial_topology():
+            self.resize_trivial_topology(int(remove_mask.shape[0]) - int(jnp.sum(remove_mask)))
+            return
         keep_np = ~np.asarray(remove_mask, dtype=np.bool_)
         ci_np = np.asarray(self.component_index)
         self.component_index = self._put_like(ci_np[keep_np], self.component_index)
@@ -253,6 +281,8 @@ class GaussianScene(Scene, nnx.Module):
             self.signal[key] = self._put_like(v_np[keep_np], value)
 
     def on_relocate(self, dead_indices: Array, sampled_indices: Array) -> None:
+        if self._is_trivial_topology():
+            return
         dead_np = np.asarray(dead_indices, dtype=np.intp)
         samp_np = np.asarray(sampled_indices, dtype=np.intp)
         ci_np = np.asarray(self.component_index).copy()
@@ -264,6 +294,11 @@ class GaussianScene(Scene, nnx.Module):
             self.signal[key] = self._put_like(v_np, value)
 
     def on_sample_add(self, sampled_indices: Array) -> None:
+        if self._is_trivial_topology():
+            self.resize_trivial_topology(
+                int(self.component_index.shape[0]) + int(sampled_indices.shape[0])
+            )
+            return
         idx_np = np.asarray(sampled_indices, dtype=np.intp)
         ci_np = np.asarray(self.component_index)
         self.component_index = self._put_like(
@@ -273,6 +308,8 @@ class GaussianScene(Scene, nnx.Module):
             self._cat_signal(idx_np)
 
     def on_permute(self, order: Array) -> None:
+        if self._is_trivial_topology():
+            return
         ord_np = np.asarray(order, dtype=np.intp)
         ci_np = np.asarray(self.component_index)
         self.component_index = self._put_like(ci_np[ord_np], self.component_index)

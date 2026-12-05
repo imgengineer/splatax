@@ -56,12 +56,15 @@ from ..strategy.ops import (
     _array_device,
     _gpu_gather_bucket_moment,
     _gpu_gather_bucket_param,
+    _gpu_mcmc_inplace_moment,
+    _gpu_mcmc_inplace_param,
+    _gpu_reset_bucket_opacity,
     _inject_noise_means_bucket_jit,
-    _key_seed,
     _next_rng_key,
     _put_on_device,
     plan_default_refine_device,
     plan_mcmc_refine_device,
+    plan_mcmc_refine_gpu,
 )
 from ._step import build_compiled_train_step
 from .bucket import bucket_capacity
@@ -422,6 +425,7 @@ class Trainer:
     def _invalidate_bucket(self) -> None:
         self._bucket = None
         self._bucket_dirty = False
+        self._trivial_ci_dirty = False
 
     def _flush_bucket(self) -> None:
         if not self._bucket_dirty or self._bucket is None or self._syncing_bucket:
@@ -455,6 +459,9 @@ class Trainer:
                     self.strategy_state["radii"] = _put_on_device(np.asarray(b["radii"])[:n], dev)
             if b.get("has_mcmc_rng"):
                 self.strategy_state["_rng_key"] = b["mcmc_rng_key"]
+            if getattr(self, "_trivial_ci_dirty", False):
+                self.scene.resize_trivial_topology(n)
+                self._trivial_ci_dirty = False
             self._bucket_dirty = False
         finally:
             self._syncing_bucket = False
@@ -608,15 +615,15 @@ class Trainer:
         mcmc_noise_t: float = 0.005,
         mcmc_noise_k: float = 100.0,
     ):
-        use_cute_f32 = _use_cute(jnp.float32)
         use_pallas_f32 = _use_pallas(jnp.float32)
+        use_cute_f32 = _use_cute(jnp.float32)
         can_fuse6 = (
             len(opt_hparams) == 6 and len({(b1, b2, eps) for _, b1, b2, eps in opt_hparams}) == 1
         )
-        fused6_backend: Literal["none", "cute", "pallas"] = (
-            "cute"
-            if (can_fuse6 and use_cute_f32)
-            else ("pallas" if (can_fuse6 and use_pallas_f32) else "none")
+        fused6_backend: Literal["none", "pallas", "cute"] = (
+            "pallas"
+            if (can_fuse6 and use_pallas_f32)
+            else ("cute" if (can_fuse6 and use_cute_f32) else "none")
         )
         key = (
             cap,
@@ -1082,18 +1089,28 @@ class Trainer:
             need_radii_stat = update_default_stats and self.strategy.refine_scale2d_stop_iter > 0
             use_g2d_grad = is_default and self.cfg.mode == "2dgs"
 
-            cap = (
-                bucket_capacity(n, min_bucket=self.cfg.bucket_min_size, step=self.cfg.bucket_step)
-                if self.cfg.use_bucketing
-                else n
-            )
+            b = self._bucket
+            if self.cfg.use_bucketing:
+                cap = bucket_capacity(
+                    n, min_bucket=self.cfg.bucket_min_size, step=self.cfg.bucket_step
+                )
+                if (
+                    b is not None
+                    and b["n"] == n
+                    and b["cap"] > cap
+                    and is_default
+                    and step < self.strategy.refine_stop_iter
+                    and n > b["cap"] // 2
+                ):
+                    cap = int(b["cap"])
+            else:
+                cap = n
             pad = cap - n
             is_bucketed = self.cfg.use_bucketing
             # The bucket is used whenever bucketing is on, also when the count exactly fills it
             # (pad == 0): only the bucket path refines on device.
             cur_param_ids = {k: id(v) for k, v in self.scene.splats.items()} if is_bucketed else {}
 
-            b = self._bucket
             bucket_base_hit = (
                 is_bucketed
                 and b is not None
@@ -1389,36 +1406,46 @@ class Trainer:
                     should_reset_default = step % self.strategy.reset_every == 0 and step > 0
 
                 if should_reset_default and not should_refine_default:
-                    dev_b = _array_device(new_params["means"])
                     v_clamped = max(1e-6, min(1.0 - 1e-6, float(self.strategy.prune_opa * 2.0)))
-                    max_logit = np.float32(np.log(v_clamped / (1.0 - v_clamped)))
-                    opa_np = np.asarray(new_params.pop("opacities")).copy()
-                    opa_np[:n] = np.minimum(opa_np[:n], max_logit)
-                    opa_np[n:] = -100.0
-                    new_params["opacities"] = _put_on_device(opa_np, dev_b)
+                    max_logit = jnp.asarray(
+                        np.log(v_clamped / (1.0 - v_clamped)), dtype=jnp.float32
+                    )
+                    new_params["opacities"] = _gpu_reset_bucket_opacity(
+                        new_params.pop("opacities"), jnp.asarray(n, dtype=jnp.int32), max_logit
+                    )
                     if "opacities" in new_exp_avgs:
-                        m_shape = new_exp_avgs.pop("opacities").shape
-                        v_shape = new_exp_avg_sqs.pop("opacities").shape
-                        new_exp_avgs["opacities"] = _put_on_device(
-                            np.zeros(m_shape, dtype=np.float32), dev_b
-                        )
-                        new_exp_avg_sqs["opacities"] = _put_on_device(
-                            np.zeros(v_shape, dtype=np.float32), dev_b
-                        )
+                        m_old = new_exp_avgs.pop("opacities")
+                        v_old = new_exp_avg_sqs.pop("opacities")
+                        m_shape, m_dtype = m_old.shape, m_old.dtype
+                        v_shape, v_dtype = v_old.shape, v_old.dtype
+                        del m_old, v_old
+                        new_exp_avgs["opacities"] = jnp.zeros(m_shape, dtype=m_dtype)
+                        new_exp_avg_sqs["opacities"] = jnp.zeros(v_shape, dtype=v_dtype)
 
                 if should_refine_default:
-                    # Device refine: the per-row decisions, the gather index and the split
-                    # children are computed on device. The host reads back one byte per row
-                    # (counts, scene events) and draws the split noise. sh0/shN/quats and the
-                    # Adam moments are then gathered one tensor at a time (zero VRAM doubling).
+                    # Device refine: for single-component scenes without signal arrays, keep
+                    # counts, split noise, and component_index updates entirely on device (12B D2H).
                     radii_dummy: Array | None = None if need_radii_stat else new_radii_stat
+                    trivial_scene = (
+                        type(self.scene) is GaussianScene and self.scene._is_trivial_topology()
+                    )
 
                     self._syncing_bucket = True
                     try:
                         scene_scale_val = float(self.strategy_state["scene_scale"])
-                        rng_seed = _key_seed(_next_rng_key(self.strategy_state))
+                        refine_rng_key = _next_rng_key(self.strategy_state)
                     finally:
                         self._syncing_bucket = False
+
+                    def _next_default_cap(m: int) -> int:
+                        req = bucket_capacity(
+                            m, min_bucket=self.cfg.bucket_min_size, step=self.cfg.bucket_step
+                        )
+                        # Hysteresis during active densification: avoid temporary post-reset
+                        # bucket shrink->re-grow bounces that recompile refine+train kernels.
+                        if step < self.strategy.refine_stop_iter and req < cap and m > cap // 2:
+                            return cap
+                        return req
 
                     (
                         means_new,
@@ -1441,9 +1468,7 @@ class Trainer:
                         new_count,
                         new_radii_stat if need_radii_stat else None,
                         n,
-                        lambda m: bucket_capacity(
-                            m, min_bucket=self.cfg.bucket_min_size, step=self.cfg.bucket_step
-                        ),
+                        _next_default_cap,
                         scene_scale=scene_scale_val,
                         step=step,
                         should_reset=should_reset_default,
@@ -1456,21 +1481,26 @@ class Trainer:
                         refine_scale2d_stop_iter=self.strategy.refine_scale2d_stop_iter,
                         reset_every=self.strategy.reset_every,
                         revised_opacity=self.strategy.revised_opacity,
-                        rng_seed=rng_seed,
+                        need_events=not trivial_scene,
+                        rng_key=refine_rng_key,
                     )
                     del new_grad2d, new_count, new_radii_stat
-                    next_cap = int(src_idx_dev.shape[0])
 
-                    if "duplicate" in events and hasattr(self.scene, "on_duplicate"):
-                        self.scene.on_duplicate(jnp.asarray(events["duplicate"], dtype=jnp.int32))
-                    if "split" in events and hasattr(self.scene, "on_split"):
-                        sel_s, rest_s = events["split"]
-                        self.scene.on_split(
-                            jnp.asarray(sel_s, dtype=jnp.int32),
-                            jnp.asarray(rest_s, dtype=jnp.int32),
-                        )
-                    if "remove" in events and hasattr(self.scene, "on_remove"):
-                        self.scene.on_remove(jnp.asarray(events["remove"], dtype=jnp.bool_))
+                    if trivial_scene:
+                        self._trivial_ci_dirty = True
+                    else:
+                        if "duplicate" in events and hasattr(self.scene, "on_duplicate"):
+                            self.scene.on_duplicate(
+                                jnp.asarray(events["duplicate"], dtype=jnp.int32)
+                            )
+                        if "split" in events and hasattr(self.scene, "on_split"):
+                            sel_s, rest_s = events["split"]
+                            self.scene.on_split(
+                                jnp.asarray(sel_s, dtype=jnp.int32),
+                                jnp.asarray(rest_s, dtype=jnp.int32),
+                            )
+                        if "remove" in events and hasattr(self.scene, "on_remove"):
+                            self.scene.on_remove(jnp.asarray(events["remove"], dtype=jnp.bool_))
 
                     if self.strategy.verbose:
                         print(
@@ -1479,41 +1509,55 @@ class Trainer:
                             flush=True,
                         )
 
-                    b_params: dict[str, Array] = {
-                        "means": means_new,
-                        "scales": scales_new,
-                        "opacities": opas_new,
-                    }
-                    del means_new, scales_new, opas_new
-                    for k_name in list(new_params.keys()):
-                        old_arr = new_params.pop(k_name)
-                        b_params[k_name] = _gpu_gather_bucket_param(
-                            old_arr, src_idx_dev, valid_dev, pad_kind=k_name
-                        )
-                        del old_arr
+                    if src_idx_dev is None:
+                        # Idle refine fast path: bucket capacity and all rows unchanged.
+                        next_cap = cap
+                        b_params = {
+                            **new_params,
+                            "means": means_new,
+                            "scales": scales_new,
+                            "opacities": opas_new,
+                        }
+                        b_m = new_exp_avgs
+                        b_v = new_exp_avg_sqs
+                        del means_new, scales_new, opas_new
+                    else:
+                        next_cap = int(src_idx_dev.shape[0])
+                        b_params = {
+                            "means": means_new,
+                            "scales": scales_new,
+                            "opacities": opas_new,
+                        }
+                        del means_new, scales_new, opas_new
+                        for k_name in list(new_params.keys()):
+                            old_arr = new_params.pop(k_name)
+                            b_params[k_name] = _gpu_gather_bucket_param(
+                                old_arr, src_idx_dev, valid_dev, pad_kind=k_name
+                            )
+                            del old_arr
 
-                    b_m: dict[str, Array] = {}
-                    b_v: dict[str, Array] = {}
-                    for k_name in list(new_exp_avgs.keys()):
-                        old_m = new_exp_avgs.pop(k_name)
-                        old_v = new_exp_avg_sqs.pop(k_name)
-                        if should_reset_default and k_name == "opacities":
-                            m_shape = (next_cap, *old_m.shape[1:])
-                            v_shape = (next_cap, *old_v.shape[1:])
-                            m_dtype, v_dtype = old_m.dtype, old_v.dtype
-                            del old_m, old_v
-                            b_m[k_name] = jnp.zeros(m_shape, dtype=m_dtype)
-                            b_v[k_name] = jnp.zeros(v_shape, dtype=v_dtype)
-                        else:
-                            b_m[k_name] = _gpu_gather_bucket_moment(
-                                old_m, src_idx_dev, keep_mom_dev
-                            )
-                            del old_m
-                            b_v[k_name] = _gpu_gather_bucket_moment(
-                                old_v, src_idx_dev, keep_mom_dev
-                            )
-                            del old_v
-                    del src_idx_dev, valid_dev, keep_mom_dev
+                        b_m = {}
+                        b_v = {}
+                        for k_name in list(new_exp_avgs.keys()):
+                            old_m = new_exp_avgs.pop(k_name)
+                            old_v = new_exp_avg_sqs.pop(k_name)
+                            if should_reset_default and k_name == "opacities":
+                                m_shape = (next_cap, *old_m.shape[1:])
+                                v_shape = (next_cap, *old_v.shape[1:])
+                                m_dtype, v_dtype = old_m.dtype, old_v.dtype
+                                del old_m, old_v
+                                b_m[k_name] = jnp.zeros(m_shape, dtype=m_dtype)
+                                b_v[k_name] = jnp.zeros(v_shape, dtype=v_dtype)
+                            else:
+                                b_m[k_name] = _gpu_gather_bucket_moment(
+                                    old_m, src_idx_dev, keep_mom_dev
+                                )
+                                del old_m
+                                b_v[k_name] = _gpu_gather_bucket_moment(
+                                    old_v, src_idx_dev, keep_mom_dev
+                                )
+                                del old_v
+                        del src_idx_dev, valid_dev, keep_mom_dev
 
                     b_grad2d = jnp.zeros((next_cap,), dtype=jnp.float32)
                     b_count = jnp.zeros((next_cap,), dtype=jnp.float32)
@@ -1545,81 +1589,209 @@ class Trainer:
                     self._owned_param_ids = set()
                     n = n_new
                 elif should_refine_mcmc:
-                    # Device MCMC refine: the host reads back the opacities and draws the samples
-                    # of relocate + sample_add; the scales, the opacities and the gather index
-                    # are computed on device. The remaining params & Adam moments are then
-                    # gathered one tensor at a time (zero full flush / VRAM doubling).
+                    # Device MCMC refine: for single-component scenes without signal arrays, run
+                    # 2-level GPU multinomial + relocation + donated in-place sparse scatter when
+                    # cap == next_cap (~100x less traffic and zero CPU rng.choice stall).
                     assert isinstance(self.strategy, MCMCStrategy)
+                    trivial_scene = (
+                        type(self.scene) is GaussianScene and self.scene._is_trivial_topology()
+                    )
 
-                    self._syncing_bucket = True
-                    try:
-                        if new_mcmc_rng is not None:
-                            self.strategy_state["_rng_key"] = new_mcmc_rng
-                        binoms_np = np.asarray(self.strategy_state["binoms"], dtype=np.float32)
-                        (
-                            scales_new,
-                            opas_new,
-                            src_idx_p_dev,
-                            src_idx_m_dev,
-                            valid_dev,
-                            keep_mom_dev,
-                            n_new,
-                            n_reloc,
-                            n_add,
-                            events,
-                        ) = plan_mcmc_refine_device(
-                            new_params.pop("scales"),
-                            new_params.pop("opacities"),
-                            binoms_np,
-                            n,
-                            lambda m: bucket_capacity(
-                                m, min_bucket=self.cfg.bucket_min_size, step=self.cfg.bucket_step
-                            ),
-                            cap_max=self.strategy.cap_max,
-                            min_opacity=self.strategy.min_opacity,
-                            state=self.strategy_state,
-                        )
-                        post_rng_key = self.strategy_state.get("_rng_key")
-                    finally:
-                        self._syncing_bucket = False
-                    next_cap = int(src_idx_p_dev.shape[0])
+                    if trivial_scene:
+                        self._syncing_bucket = True
+                        try:
+                            if new_mcmc_rng is not None:
+                                self.strategy_state["_rng_key"] = new_mcmc_rng
+                            cum_binoms = getattr(self, "_cum_binoms_dev", None)
+                            if cum_binoms is None:
+                                cum_binoms = jnp.cumsum(
+                                    jnp.asarray(self.strategy_state["binoms"], dtype=jnp.float32),
+                                    axis=0,
+                                )
+                                self._cum_binoms_dev = cum_binoms
+                            mode_m, arrs_m, n_new, n_reloc, n_add = plan_mcmc_refine_gpu(
+                                new_params.pop("scales"),
+                                new_params.pop("opacities"),
+                                cum_binoms,
+                                n,
+                                lambda m: bucket_capacity(
+                                    m,
+                                    min_bucket=self.cfg.bucket_min_size,
+                                    step=self.cfg.bucket_step,
+                                ),
+                                cap_max=self.strategy.cap_max,
+                                min_opacity=self.strategy.min_opacity,
+                                state=self.strategy_state,
+                            )
+                            post_rng_key = self.strategy_state.get("_rng_key")
+                        finally:
+                            self._syncing_bucket = False
 
-                    if "relocate" in events and hasattr(self.scene, "on_relocate"):
-                        dead_ev, samp_ev = events["relocate"]
-                        self.scene.on_relocate(
-                            jnp.asarray(dead_ev, dtype=jnp.int32),
-                            jnp.asarray(samp_ev, dtype=jnp.int32),
-                        )
-                    if "sample_add" in events and hasattr(self.scene, "on_sample_add"):
-                        self.scene.on_sample_add(jnp.asarray(events["sample_add"], dtype=jnp.int32))
+                        self._trivial_ci_dirty = True
+                        if self.strategy.verbose:
+                            print(
+                                f"Step {step}: relocated {n_reloc}, added {n_add}. "
+                                f"Now having {n_new} GSs.",
+                                flush=True,
+                            )
 
-                    if self.strategy.verbose:
-                        print(
-                            f"Step {step}: relocated {n_reloc}, added {n_add}. "
-                            f"Now having {n_new} GSs.",
-                            flush=True,
-                        )
+                        if mode_m == "idle":
+                            scales_new, opas_new = arrs_m
+                            next_cap = cap
+                            b_params = {**new_params, "scales": scales_new, "opacities": opas_new}
+                            b_m = new_exp_avgs
+                            b_v = new_exp_avg_sqs
+                        elif mode_m == "inplace":
+                            (
+                                scales_new,
+                                opas_new,
+                                dead_idx,
+                                sampled_idx,
+                                add_dst_idx,
+                                add_src_idx,
+                            ) = arrs_m
+                            next_cap = cap
+                            b_params = {"scales": scales_new, "opacities": opas_new}
+                            del scales_new, opas_new
+                            for k_name in list(new_params.keys()):
+                                old_arr = new_params.pop(k_name)
+                                b_params[k_name] = _gpu_mcmc_inplace_param(
+                                    old_arr, dead_idx, sampled_idx, add_dst_idx, add_src_idx
+                                )
+                                del old_arr
+                            del dead_idx, add_src_idx
 
-                    b_params: dict[str, Array] = {"scales": scales_new, "opacities": opas_new}
-                    del scales_new, opas_new
-                    for k_name in list(new_params.keys()):
-                        old_arr = new_params.pop(k_name)
-                        b_params[k_name] = _gpu_gather_bucket_param(
-                            old_arr, src_idx_p_dev, valid_dev, pad_kind=k_name
-                        )
-                        del old_arr
-                    del src_idx_p_dev, valid_dev
+                            b_m = {}
+                            b_v = {}
+                            for k_name in list(new_exp_avgs.keys()):
+                                old_m = new_exp_avgs.pop(k_name)
+                                old_v = new_exp_avg_sqs.pop(k_name)
+                                b_m[k_name] = _gpu_mcmc_inplace_moment(
+                                    old_m, sampled_idx, add_dst_idx
+                                )
+                                del old_m
+                                b_v[k_name] = _gpu_mcmc_inplace_moment(
+                                    old_v, sampled_idx, add_dst_idx
+                                )
+                                del old_v
+                            del sampled_idx, add_dst_idx
+                        else:
+                            (
+                                scales_new,
+                                opas_new,
+                                src_idx_p_dev,
+                                src_idx_m_dev,
+                                valid_dev,
+                                keep_mom_dev,
+                            ) = arrs_m
+                            next_cap = int(src_idx_p_dev.shape[0])
+                            b_params = {"scales": scales_new, "opacities": opas_new}
+                            del scales_new, opas_new
+                            for k_name in list(new_params.keys()):
+                                old_arr = new_params.pop(k_name)
+                                b_params[k_name] = _gpu_gather_bucket_param(
+                                    old_arr, src_idx_p_dev, valid_dev, pad_kind=k_name
+                                )
+                                del old_arr
+                            del src_idx_p_dev, valid_dev
 
-                    b_m: dict[str, Array] = {}
-                    b_v: dict[str, Array] = {}
-                    for k_name in list(new_exp_avgs.keys()):
-                        old_m = new_exp_avgs.pop(k_name)
-                        old_v = new_exp_avg_sqs.pop(k_name)
-                        b_m[k_name] = _gpu_gather_bucket_moment(old_m, src_idx_m_dev, keep_mom_dev)
-                        del old_m
-                        b_v[k_name] = _gpu_gather_bucket_moment(old_v, src_idx_m_dev, keep_mom_dev)
-                        del old_v
-                    del src_idx_m_dev, keep_mom_dev
+                            b_m = {}
+                            b_v = {}
+                            for k_name in list(new_exp_avgs.keys()):
+                                old_m = new_exp_avgs.pop(k_name)
+                                old_v = new_exp_avg_sqs.pop(k_name)
+                                b_m[k_name] = _gpu_gather_bucket_moment(
+                                    old_m, src_idx_m_dev, keep_mom_dev
+                                )
+                                del old_m
+                                b_v[k_name] = _gpu_gather_bucket_moment(
+                                    old_v, src_idx_m_dev, keep_mom_dev
+                                )
+                                del old_v
+                            del src_idx_m_dev, keep_mom_dev
+                    else:
+                        self._syncing_bucket = True
+                        try:
+                            if new_mcmc_rng is not None:
+                                self.strategy_state["_rng_key"] = new_mcmc_rng
+                            binoms_np = getattr(self, "_binoms_host_np", None)
+                            if binoms_np is None:
+                                binoms_np = np.asarray(
+                                    self.strategy_state["binoms"], dtype=np.float32
+                                )
+                                self._binoms_host_np = binoms_np
+                            (
+                                scales_new,
+                                opas_new,
+                                src_idx_p_dev,
+                                src_idx_m_dev,
+                                valid_dev,
+                                keep_mom_dev,
+                                n_new,
+                                n_reloc,
+                                n_add,
+                                events,
+                            ) = plan_mcmc_refine_device(
+                                new_params.pop("scales"),
+                                new_params.pop("opacities"),
+                                binoms_np,
+                                n,
+                                lambda m: bucket_capacity(
+                                    m,
+                                    min_bucket=self.cfg.bucket_min_size,
+                                    step=self.cfg.bucket_step,
+                                ),
+                                cap_max=self.strategy.cap_max,
+                                min_opacity=self.strategy.min_opacity,
+                                state=self.strategy_state,
+                            )
+                            post_rng_key = self.strategy_state.get("_rng_key")
+                        finally:
+                            self._syncing_bucket = False
+                        next_cap = int(src_idx_p_dev.shape[0])
+
+                        if "relocate" in events and hasattr(self.scene, "on_relocate"):
+                            dead_ev, samp_ev = events["relocate"]
+                            self.scene.on_relocate(
+                                jnp.asarray(dead_ev, dtype=jnp.int32),
+                                jnp.asarray(samp_ev, dtype=jnp.int32),
+                            )
+                        if "sample_add" in events and hasattr(self.scene, "on_sample_add"):
+                            self.scene.on_sample_add(
+                                jnp.asarray(events["sample_add"], dtype=jnp.int32)
+                            )
+
+                        if self.strategy.verbose:
+                            print(
+                                f"Step {step}: relocated {n_reloc}, added {n_add}. "
+                                f"Now having {n_new} GSs.",
+                                flush=True,
+                            )
+
+                        b_params = {"scales": scales_new, "opacities": opas_new}
+                        del scales_new, opas_new
+                        for k_name in list(new_params.keys()):
+                            old_arr = new_params.pop(k_name)
+                            b_params[k_name] = _gpu_gather_bucket_param(
+                                old_arr, src_idx_p_dev, valid_dev, pad_kind=k_name
+                            )
+                            del old_arr
+                        del src_idx_p_dev, valid_dev
+
+                        b_m = {}
+                        b_v = {}
+                        for k_name in list(new_exp_avgs.keys()):
+                            old_m = new_exp_avgs.pop(k_name)
+                            old_v = new_exp_avg_sqs.pop(k_name)
+                            b_m[k_name] = _gpu_gather_bucket_moment(
+                                old_m, src_idx_m_dev, keep_mom_dev
+                            )
+                            del old_m
+                            b_v[k_name] = _gpu_gather_bucket_moment(
+                                old_v, src_idx_m_dev, keep_mom_dev
+                            )
+                            del old_v
+                        del src_idx_m_dev, keep_mom_dev
 
                     if step < mcmc_noise_stop:
                         lr_means_val = float(self.optimizers["means"].param_groups[0]["lr"])

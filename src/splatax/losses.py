@@ -199,8 +199,7 @@ _fused_l1_ssim_pallas_op.defvjp(_fused_l1_ssim_pallas_fwd, _fused_l1_ssim_pallas
 def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 0.2) -> Array:
     """Fast (1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM) on HWC [H, W, 3] or [B, H, W, 3].
 
-    Uses the CuTe fused L1+SSIM kernel when available, falls back to the Pallas GPU kernel,
-    then pure JAX.
+    Uses Pallas Mosaic GPU on Hopper/Blackwell (sm_90+), CuTe DSL on pre-Hopper GPUs, or pure JAX.
     """
     pred = jnp.asarray(pred_hwc, dtype=jnp.float32)
     target = jnp.asarray(target_hwc)
@@ -211,10 +210,10 @@ def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 
         ]
         return jnp.mean(jnp.stack(losses))
     if abs(ssim_lambda - 0.2) < 1e-7 and pred.ndim == 3 and pred.shape[-1] == 3:
-        if _use_cute(pred.dtype):
-            return _fused_l1_ssim_cute_op(pred, target)
         if _use_pallas(pred.dtype):
             return _fused_l1_ssim_pallas_op(pred, target)
+        if _use_cute(pred.dtype):
+            return _fused_l1_ssim_cute_op(pred, target)
 
     t_f = (
         target.astype(jnp.float32) / 255.0

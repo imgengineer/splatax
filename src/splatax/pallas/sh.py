@@ -39,6 +39,8 @@ from ._mgpu import (
     mgpu_zeros,
 )
 
+_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
+
 _C1 = 0.48860251190292
 _C2_0 = 1.092548430592079
 _C2_2 = 0.9461746957575601
@@ -1817,6 +1819,339 @@ def _sh_dense_pallas_bwd(
 _sh_dense_pallas_op.defvjp(_sh_dense_pallas_fwd, _sh_dense_pallas_bwd)
 
 
+def _compute_o_cam(viewmats: Array, viewmats_rs: Array | None) -> Array:
+    p = jax.lax.Precision.HIGHEST
+    R = viewmats[..., :3, :3].astype(jnp.float32)
+    t = viewmats[..., :3, 3].astype(jnp.float32)
+    o_start = -jnp.einsum("...ji,...j->...i", R, t, precision=p)
+    if viewmats_rs is None:
+        return o_start
+    R_end = viewmats_rs[..., :3, :3].astype(jnp.float32)
+    t_end = viewmats_rs[..., :3, 3].astype(jnp.float32)
+    o_end = -jnp.einsum("...ji,...j->...i", R_end, t_end, precision=p)
+    return 0.5 * (o_start + o_end)
+
+
+def _sh_view_dirs(
+    means: Array,
+    viewmats: Array,
+    viewmats_rs: Array | None,
+    batch_ids: Array | None,
+    camera_ids: Array | None,
+    gaussian_ids: Array | None,
+) -> Array:
+    o_cam = _compute_o_cam(viewmats, viewmats_rs)
+    if gaussian_ids is not None:
+        g_idx = gaussian_ids.astype(jnp.int32)
+        c_idx = jnp.zeros_like(g_idx) if camera_ids is None else camera_ids.astype(jnp.int32)
+        b_idx = jnp.zeros_like(g_idx) if batch_ids is None else batch_ids.astype(jnp.int32)
+        m_flat = means.reshape((-1, means.shape[-2], 3))
+        o_flat = o_cam.reshape((-1, o_cam.shape[-2], 3))
+        return m_flat[b_idx, g_idx] - o_flat[b_idx, c_idx]
+    return means[..., None, :, :] - o_cam[..., :, None, :]
+
+
+def _sh_dirs_fwd_pallas(
+    dirs_1d: Array,
+    coeffs_1d: Array,
+    mask_1d: Array,
+    *,
+    m_count: int,
+    n_cams: int,
+    n_gauss: int,
+    k_stride: int,
+    deg: int,
+    cdim: int,
+    coeff_mode: int,
+    has_mask: bool,
+) -> Array:
+    num_bases = (deg + 1) ** 2
+    block = 128
+    n_blocks = pl.cdiv(m_count, block)
+    out_elems = m_count * cdim
+
+    def kernel(d_ref, c_ref, msk_ref, out_ref):
+        nb = mgpu_program_id(0)
+        idx = nb * jnp.int32(block) + mgpu_arange(block, dtype=jnp.int32)
+        in_b = idx < jnp.int32(m_count)
+        if has_mask:
+            vis = in_b & (mgpu_load(msk_ref, idx, mask=in_b, other=0, upcast_i8_to_i32=True) != 0)
+        else:
+            vis = in_b
+        z0 = jnp.float32(0.0)
+        if deg > 0:
+            dx = mgpu_load(d_ref, idx * jnp.int32(3), mask=vis, other=z0)
+            dy = mgpu_load(d_ref, idx * jnp.int32(3) + jnp.int32(1), mask=vis, other=z0)
+            dz = mgpu_load(d_ref, idx * jnp.int32(3) + jnp.int32(2), mask=vis, other=z0)
+            r2 = dx * dx + dy * dy + dz * dz
+            inv_n = jnp.where(
+                r2 > jnp.float32(1e-24),
+                lax.rsqrt(jnp.maximum(r2, jnp.float32(1e-24))),
+                z0,
+            )
+            x, y, z = dx * inv_n, dy * inv_n, dz * inv_n
+        else:
+            x = mgpu_zeros(block, jnp.float32)
+            y = x
+            z = x
+
+        bases, _, _, _ = _sh_bases_and_derivs(x, y, z, deg)
+        if coeff_mode == 0:
+            g_id = idx
+        elif coeff_mode == 1:
+            bc = idx // jnp.int32(n_gauss)
+            b_idx = bc // jnp.int32(n_cams)
+            n = idx - bc * jnp.int32(n_gauss)
+            g_id = b_idx * jnp.int32(n_gauss) + n
+        else:
+            g_id = idx % jnp.int32(n_gauss)
+
+        accs = [mgpu_zeros(block, jnp.float32) for _ in range(cdim)]
+        for k in range(num_bases):
+            bk = bases[k]
+            base_k = (g_id * jnp.int32(k_stride) + jnp.int32(k)) * jnp.int32(cdim)
+            for ch in range(cdim):
+                ck = mgpu_load(c_ref, base_k + jnp.int32(ch), mask=vis, other=z0)
+                accs[ch] = accs[ch] + bk * ck
+
+        out_base = idx * jnp.int32(cdim)
+        for ch in range(cdim):
+            mgpu_store(out_ref, out_base + jnp.int32(ch), jnp.where(vis, accs[ch], z0), mask=in_b)
+
+    return mgpu_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((out_elems,), jnp.float32),
+        grid=(n_blocks,),
+        compiler_params=_NO_REDUCE,
+    )(dirs_1d, coeffs_1d, mask_1d)
+
+
+def _sh_dirs_bwd_pallas(
+    dirs_1d: Array,
+    coeffs_1d: Array,
+    mask_1d: Array,
+    v_out_1d: Array,
+    *,
+    m_count: int,
+    c_total_elems: int,
+    n_cams: int,
+    n_gauss: int,
+    k_stride: int,
+    deg: int,
+    cdim: int,
+    coeff_mode: int,
+    has_mask: bool,
+    direct_coeff_store: bool,
+) -> tuple[Array, Array]:
+    num_bases = (deg + 1) ** 2
+    block = 128
+    n_blocks = pl.cdiv(m_count, block)
+    d_elems = max(m_count * 3, 1)
+    c_elems = max(c_total_elems, 1)
+
+    if direct_coeff_store and k_stride == num_bases and c_elems == m_count * k_stride * cdim:
+        zero_bufs: tuple[Array, ...] = ()
+        aliases: dict[int, int] | None = None
+    else:
+        zero_bufs = mgpu_zero_buffers([c_elems])
+        aliases = {4: 1}
+
+    def kernel(*k_args):
+        d_ref, c_ref, msk_ref, v_ref = k_args[:4]
+        off = 4 + len(zero_bufs)
+        gd_ref, gc_ref = k_args[off], k_args[off + 1]
+        nb = mgpu_program_id(0)
+        idx = nb * jnp.int32(block) + mgpu_arange(block, dtype=jnp.int32)
+        in_b = idx < jnp.int32(m_count)
+        if has_mask:
+            vis = in_b & (mgpu_load(msk_ref, idx, mask=in_b, other=0, upcast_i8_to_i32=True) != 0)
+        else:
+            vis = in_b
+        z0 = jnp.float32(0.0)
+        if deg > 0:
+            dx = mgpu_load(d_ref, idx * jnp.int32(3), mask=vis, other=z0)
+            dy = mgpu_load(d_ref, idx * jnp.int32(3) + jnp.int32(1), mask=vis, other=z0)
+            dz = mgpu_load(d_ref, idx * jnp.int32(3) + jnp.int32(2), mask=vis, other=z0)
+            r2 = dx * dx + dy * dy + dz * dz
+            inv_n = jnp.where(
+                r2 > jnp.float32(1e-24),
+                lax.rsqrt(jnp.maximum(r2, jnp.float32(1e-24))),
+                z0,
+            )
+            x, y, z = dx * inv_n, dy * inv_n, dz * inv_n
+        else:
+            x = mgpu_zeros(block, jnp.float32)
+            y = x
+            z = x
+            inv_n = x
+
+        bases, dbx, dby, dbz = _sh_bases_and_derivs(x, y, z, deg)
+        if coeff_mode == 0:
+            g_id = idx
+        elif coeff_mode == 1:
+            bc = idx // jnp.int32(n_gauss)
+            b_idx = bc // jnp.int32(n_cams)
+            n = idx - bc * jnp.int32(n_gauss)
+            g_id = b_idx * jnp.int32(n_gauss) + n
+        else:
+            g_id = idx % jnp.int32(n_gauss)
+
+        v_base = idx * jnp.int32(cdim)
+        v_chs = [
+            jnp.where(vis, mgpu_load(v_ref, v_base + jnp.int32(ch), mask=vis, other=z0), z0)
+            for ch in range(cdim)
+        ]
+
+        vgx = mgpu_zeros(block, jnp.float32)
+        vgy = vgx
+        vgz = vgx
+        for k in range(num_bases):
+            bk = bases[k]
+            base_k = (g_id * jnp.int32(k_stride) + jnp.int32(k)) * jnp.int32(cdim)
+            vc_sum = mgpu_zeros(block, jnp.float32)
+            for ch in range(cdim):
+                c_idx = base_k + jnp.int32(ch)
+                gk_val = jnp.where(vis, bk * v_chs[ch], z0)
+                if direct_coeff_store:
+                    mgpu_store(gc_ref, c_idx, gk_val, mask=in_b)
+                else:
+                    mgpu_atomic_add(gc_ref, c_idx, gk_val, mask=vis)
+                if deg > 0 and k > 0:
+                    ck = mgpu_load(c_ref, c_idx, mask=vis, other=z0)
+                    vc_sum = vc_sum + v_chs[ch] * ck
+            if deg > 0 and k > 0:
+                vgx = vgx + vc_sum * dbx[k]
+                vgy = vgy + vc_sum * dby[k]
+                vgz = vgz + vc_sum * dbz[k]
+
+        if deg > 0:
+            dot = vgx * x + vgy * y + vgz * z
+            gd0 = jnp.where(vis, (vgx - dot * x) * inv_n, z0)
+            gd1 = jnp.where(vis, (vgy - dot * y) * inv_n, z0)
+            gd2 = jnp.where(vis, (vgz - dot * z) * inv_n, z0)
+        else:
+            gd0 = mgpu_zeros(block, jnp.float32)
+            gd1 = gd0
+            gd2 = gd0
+        mgpu_store(gd_ref, idx * jnp.int32(3), gd0, mask=in_b)
+        mgpu_store(gd_ref, idx * jnp.int32(3) + jnp.int32(1), gd1, mask=in_b)
+        mgpu_store(gd_ref, idx * jnp.int32(3) + jnp.int32(2), gd2, mask=in_b)
+
+    return mgpu_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((d_elems,), jnp.float32),
+            jax.ShapeDtypeStruct((c_elems,), jnp.float32),
+        ),
+        grid=(n_blocks,),
+        input_output_aliases=aliases,
+        compiler_params=_NO_REDUCE,
+    )(dirs_1d, coeffs_1d, mask_1d, v_out_1d, *zero_bufs)
+
+
+@functools.partial(
+    jax.custom_vjp,
+    nondiff_argnums=(3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
+)
+def _sh_dirs_pallas_op(
+    dirs_1d,
+    coeffs_1d,
+    mask_1d,
+    m_count: int,
+    c_total_elems: int,
+    n_cams: int,
+    n_gauss: int,
+    k_stride: int,
+    deg: int,
+    cdim: int,
+    coeff_mode: int,
+    has_mask: bool,
+    direct_coeff_store: bool,
+):
+    del c_total_elems, direct_coeff_store
+    return _sh_dirs_fwd_pallas(
+        dirs_1d,
+        coeffs_1d,
+        mask_1d,
+        m_count=m_count,
+        n_cams=n_cams,
+        n_gauss=n_gauss,
+        k_stride=k_stride,
+        deg=deg,
+        cdim=cdim,
+        coeff_mode=coeff_mode,
+        has_mask=has_mask,
+    )
+
+
+def _sh_dirs_pallas_fwd(
+    dirs_1d,
+    coeffs_1d,
+    mask_1d,
+    m_count,
+    c_total_elems,
+    n_cams,
+    n_gauss,
+    k_stride,
+    deg,
+    cdim,
+    coeff_mode,
+    has_mask,
+    direct_coeff_store,
+):
+    out = _sh_dirs_fwd_pallas(
+        dirs_1d,
+        coeffs_1d,
+        mask_1d,
+        m_count=m_count,
+        n_cams=n_cams,
+        n_gauss=n_gauss,
+        k_stride=k_stride,
+        deg=deg,
+        cdim=cdim,
+        coeff_mode=coeff_mode,
+        has_mask=has_mask,
+    )
+    return out, (dirs_1d, coeffs_1d, mask_1d)
+
+
+def _sh_dirs_pallas_bwd(
+    m_count,
+    c_total_elems,
+    n_cams,
+    n_gauss,
+    k_stride,
+    deg,
+    cdim,
+    coeff_mode,
+    has_mask,
+    direct_coeff_store,
+    res,
+    v_out,
+):
+    dirs_1d, coeffs_1d, mask_1d = res
+    gd, gc = _sh_dirs_bwd_pallas(
+        dirs_1d,
+        coeffs_1d,
+        mask_1d,
+        v_out.astype(jnp.float32).reshape(-1),
+        m_count=m_count,
+        c_total_elems=c_total_elems,
+        n_cams=n_cams,
+        n_gauss=n_gauss,
+        k_stride=k_stride,
+        deg=deg,
+        cdim=cdim,
+        coeff_mode=coeff_mode,
+        has_mask=has_mask,
+        direct_coeff_store=direct_coeff_store,
+    )
+    return gd, gc, None
+
+
+_sh_dirs_pallas_op.defvjp(_sh_dirs_pallas_fwd, _sh_dirs_pallas_bwd)
+
+
 def spherical_harmonics_pallas(
     degrees_to_use: int,
     means: Array,
@@ -1833,14 +2168,14 @@ def spherical_harmonics_pallas(
     compute_cam_grad: bool = True,
     defer_bwd: bool = False,
 ) -> Array:
-    """Pallas Mosaic GPU spherical harmonics (degrees 0..4) matching spherical_harmonics_cute."""
-    from .._impl.sh import _spherical_harmonics
-
+    """Pallas Mosaic GPU spherical harmonics (degrees 0..4, FP32/FP16/BF16, dense & packed)."""
+    if not 0 <= degrees_to_use <= 4:
+        raise ValueError(f"degrees_to_use must be in [0, 4], got {degrees_to_use}")
     num_bases = (degrees_to_use + 1) ** 2
     is_split = isinstance(coeffs, tuple)
 
-    # Dense non-RS fast path (handles 99%+ of 3DGS / 2DGS / 3DGUT training & rendering)
-    if gaussian_ids is None and viewmats_rs is None and means.shape[:-2] == viewmats.shape[:-3]:
+    # Dense fast path (handles 3DGS / 2DGS / 3DGUT training, rendering, and rolling shutter)
+    if gaussian_ids is None and means.shape[:-2] == viewmats.shape[:-3]:
         batch_shape = means.shape[:-2]
         B = int(math.prod(batch_shape)) if batch_shape else 1
         n_cams = int(viewmats.shape[-3])
@@ -1852,11 +2187,13 @@ def spherical_harmonics_pallas(
             k_stride = int(sh0.shape[-2]) + int(shN.shape[-2])
             cdim = int(sh0.shape[-1])
             c_lead = sh0.shape[:-2]
+            c_dtype = sh0.dtype
         else:
             c_lead_ok = True
             k_stride = int(coeffs.shape[-2])
             cdim = int(coeffs.shape[-1])
             c_lead = coeffs.shape[:-2]
+            c_dtype = coeffs.dtype
         if k_stride < num_bases:
             raise ValueError(
                 f"coeffs needs at least {num_bases} bases for degree {degrees_to_use}, "
@@ -1888,9 +2225,12 @@ def spherical_harmonics_pallas(
             )
 
             vm_o = viewmats if compute_cam_grad else jax.lax.stop_gradient(viewmats)
-            R = vm_o[..., :3, :3].astype(jnp.float32)
-            t = vm_o[..., :3, 3].astype(jnp.float32)
-            ocam = -jnp.einsum("...ji,...j->...i", R, t)
+            vm_rs_o = (
+                viewmats_rs
+                if (viewmats_rs is None or compute_cam_grad)
+                else jax.lax.stop_gradient(viewmats_rs)
+            )
+            ocam = _compute_o_cam(vm_o, vm_rs_o)
 
             m_flat = means.astype(jnp.float32).reshape(-1)
             oc_flat = ocam.astype(jnp.float32).reshape(-1)
@@ -1916,6 +2256,7 @@ def spherical_harmonics_pallas(
                 cN_elems = 1
             if defer_bwd and not (
                 is_split
+                and c_dtype == jnp.float32
                 and n_cams == 1
                 and direct_coeff_store
                 and int(c0_flat.size) == B * n_cams * n_gauss * cdim
@@ -1952,31 +2293,76 @@ def spherical_harmonics_pallas(
             )
             return out_flat.reshape(*out_batch_shape, cdim)
 
-    # Packed / rolling-shutter / non-contiguous broadcast fallback via exact JAX implementation
+    # Packed / broadcast Pallas Mosaic GPU path
     if defer_bwd:
         raise ValueError("defer_bwd is not supported for packed or broadcast inputs")
-    vm_fb = viewmats if compute_cam_grad else jax.lax.stop_gradient(viewmats)
-    vm_rs_fb = (
+    vm_d = viewmats if compute_cam_grad else jax.lax.stop_gradient(viewmats)
+    vm_rs_d = (
         viewmats_rs
         if (viewmats_rs is None or compute_cam_grad)
         else jax.lax.stop_gradient(viewmats_rs)
     )
     if is_split:
-        shN_fb = jax.lax.stop_gradient(coeffs[1]) if skip_shN_grad else coeffs[1]
-        coeffs_flat = jnp.concatenate([coeffs[0], shN_fb], axis=-2)
+        shN_in = jax.lax.stop_gradient(coeffs[1]) if skip_shN_grad else coeffs[1]
+        coeffs_arr = jnp.concatenate([coeffs[0], shN_in], axis=-2)
     else:
-        coeffs_flat = coeffs
-    out = _spherical_harmonics(
-        degrees_to_use,
-        means,
-        vm_fb,
-        coeffs_flat,
-        masks=masks,
-        batch_ids=batch_ids,
-        camera_ids=camera_ids,
-        gaussian_ids=gaussian_ids,
-        viewmats_rs=vm_rs_fb,
+        coeffs_arr = coeffs
+    if coeffs_arr.shape[-2] < num_bases:
+        raise ValueError(
+            f"coeffs needs at least {num_bases} bases for degree {degrees_to_use}, "
+            f"got {coeffs_arr.shape[-2]}"
+        )
+
+    dirs = _sh_view_dirs(means, vm_d, vm_rs_d, batch_ids, camera_ids, gaussian_ids)
+    out_batch_shape = dirs.shape[:-1]
+    m_count = int(math.prod(out_batch_shape)) if out_batch_shape else 1
+    k_stride = int(coeffs_arr.shape[-2])
+    cdim = int(coeffs_arr.shape[-1])
+    if gaussian_ids is not None:
+        coeff_mode = 0
+        n_cams = 1
+        n_gauss = m_count
+    else:
+        n_cams = int(viewmats.shape[-3])
+        n_gauss = int(means.shape[-2])
+        if coeffs_arr.ndim == 3 and dirs.ndim >= 4:
+            coeff_mode = 2
+        elif coeffs_arr.ndim == dirs.ndim:
+            coeff_mode = 1
+        else:
+            coeff_mode = 0
+
+    if m_count == 0:
+        return jnp.zeros((*out_batch_shape, cdim), dtype=jnp.float32)
+
+    has_mask = masks is not None
+    mask_arg = (
+        jnp.zeros((1,), dtype=jnp.int8)
+        if not has_mask
+        else jnp.broadcast_to(masks, out_batch_shape).astype(jnp.int8).reshape(-1)
     )
+    c_total_elems = int(coeffs_arr.size)
+    direct_coeff_store = (
+        coeff_mode == 0
+        or (coeff_mode == 1 and n_cams == 1)
+        or (coeff_mode == 2 and m_count == n_gauss)
+    )
+    out_flat = _sh_dirs_pallas_op(
+        dirs.astype(jnp.float32).reshape(-1),
+        coeffs_arr.astype(jnp.float32).reshape(-1),
+        mask_arg,
+        m_count,
+        c_total_elems,
+        n_cams,
+        n_gauss,
+        k_stride,
+        degrees_to_use,
+        cdim,
+        coeff_mode,
+        has_mask,
+        direct_coeff_store,
+    )
+    out = out_flat.reshape(*out_batch_shape, cdim)
     return jnp.maximum(out + 0.5, 0.0) if clamp_rgb else out
 
 

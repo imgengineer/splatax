@@ -14,7 +14,6 @@ from .base import Strategy
 from .ops import (
     _array_device,
     _is_per_gaussian_state_tensor,
-    _key_seed,
     _next_rng_key,
     _np_max_scale,
     _np_sigmoid,
@@ -262,7 +261,7 @@ class DefaultStrategy(Strategy):
             if _is_per_gaussian_state_tensor(k, v, expected_n=n_expected):
                 s_np[k] = np.asarray(v)
 
-        rng_seed = _key_seed(_next_rng_key(state)) if should_refine else 0
+        refine_rng_key = _next_rng_key(state) if should_refine else None
         p_new, m_new, v_new, s_new, n_dupli, n_split, n_prune, events = refine_default_host_arrays(
             p_np,
             m_np,
@@ -281,7 +280,7 @@ class DefaultStrategy(Strategy):
             refine_scale2d_stop_iter=self.refine_scale2d_stop_iter,
             reset_every=self.reset_every,
             revised_opacity=self.revised_opacity,
-            rng_seed=rng_seed,
+            rng_key=refine_rng_key,
         )
 
         for name in list(params.keys()):

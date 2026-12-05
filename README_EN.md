@@ -22,7 +22,7 @@
 
 ---
 
-`splatax` is an open-source library for accelerated differentiable rasterization of Gaussians in JAX. Inspired by the SIGGRAPH paper [3D Gaussian Splatting for Real-Time Rendering of Radiance Fields](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) and upstream [gsplat](https://github.com/nerfstudio-project/gsplat), it provides drop-in `gsplat 1.6.0` API parity across **2DGS**, **3DGS**, **3DGUT / Eval3D**, **dynamic 4DGS**, and **spinning LiDAR** — dispatching seamlessly under `@jax.jit` across a three-tier **CuTe DSL → Pallas Mosaic GPU → Pure JAX** backend stack.
+`splatax` is an open-source library for accelerated differentiable rasterization of Gaussians in JAX. Inspired by the SIGGRAPH paper [3D Gaussian Splatting for Real-Time Rendering of Radiance Fields](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) and upstream [gsplat](https://github.com/nerfstudio-project/gsplat), it provides drop-in `gsplat 1.6.0` API parity across **2DGS**, **3DGS**, **3DGUT / Eval3D**, **dynamic 4DGS**, and **spinning LiDAR** — dispatching seamlessly under `@jax.jit` across a three-tier **Pallas Mosaic GPU → CuTe DSL → Pure JAX** backend stack.
 
 ## News
 
@@ -32,9 +32,9 @@ Full feature parity with upstream `gsplat 1.6.0`, engineered for JAX / XLA and C
 
 - **NCore v4 Capture Loading & Autonomous-Driving Trainer**: Pure NumPy/JAX + `grain` `NCoreParser`, `NCoreDataset`, and `load_ncore_lidar_gt` in `splatax.io_manager` supporting F-Theta, fisheye, and pinhole multi-camera rigs, ego/dynamic masks, and LiDAR point clouds. Integrated into [examples/simple_trainer.py](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py) via `--data_type ncore`, alongside the new multi-camera + native rolling-shutter LiDAR rendering + PandaSet NPZ trainer [examples/av_trainer.py](https://github.com/imgengineer/splatax/blob/main/examples/av_trainer.py) (optional extras via `uv sync --extra ncore`).
 - **Zero-Unpack Compressed Inference Rendering (HiGS-style)**: `GaussianInferenceScene` (with cached SH3 compression) and `GaussianInferenceRenderer` (with backend/precision-aware LRU JIT cache) under `splatax.experimental` decode native FP16 / `32b` / `16b` YCoCg SH3 bitstreams directly in registers, support a two-level `16×16` macro-tile → `4×(8×8)` sub-tile rasterizer for `tile_size=8`, and emit FP16 RGBT frames. See [Inference Rendering](#inference-rendering) for details.
-- **3-Tier GPU/CPU Backend Dispatch (`CuTe DSL → Pallas Mosaic GPU → Pure JAX`)**:
-  - **CuTe DSL (`splatax.kernels`)**: AoS attribute packing, double-buffered `cp.async` prefetching, `2×2` quad multi-pixel rasterizers with `half2` warp reductions, coalesced 32-row split-SH (degrees 0–4, native FP16/BF16 coefficients), 2-pass `packed=True` 3DGS/2DGS projection, general all-camera 3DGUT UT projection (OpenCV distortion, ortho, fisheye, F-Theta, external windshield, rolling shutter), native spinning LiDAR (`isect_tiles_lidar` / `rasterize_eval3d_lidar`), Eval3D camera/ray analytical backward + `tile_size=8` 1-warp AoS path, sparse tile / contributing-ID / Top-K / `indices_in_range` kernels, AccuTile conservative ellipse culling, 128-bit vectorized radix pair sort, 80-register streaming fused L1+SSIM, and 6-tensor fused `SelectiveAdam`.
-  - **Pallas Mosaic GPU (`splatax.pallas`)**: Complete forward and analytical backward GPU fallback suite built on `jax.experimental.pallas.mosaic_gpu`.
+- **3-Tier Standalone Backend Dispatch (`Pallas Mosaic GPU → CuTe DSL → Pure JAX`)**: Pallas Mosaic GPU and CuTe DSL are each **100% complete, standalone** GPU backends selected mutually exclusively by GPU architecture under `auto` (zero cross-GPU per-op fallback):
+  - **Pallas Mosaic GPU (`splatax.pallas`)**: Priority-1 complete GPU backend on Hopper (`sm_90a`) / Blackwell (`sm_100a`, `sm_120a`) and newer GPUs via `jax.experimental.pallas.mosaic_gpu`, natively covering every operator: dense & 2-pass `packed=True` 3DGS/2DGS projection, general all-camera 3DGUT UT projection (OpenCV/ortho/fisheye/F-Theta/external windshield/rolling shutter), FP32/FP16/BF16 split & packed SH (deg 0–4, rolling shutter), AccuTile conservative culling + radix sort, 3DGS/2DGS/Eval3D (`tile_size <= 16`, `cdim <= 64`) & spinning LiDAR forward/backward rasterizers, sparse active-tile & contributing-Gaussian count/ID/Top-K/index-range kernels, fused L1+SSIM, 6-tensor fused `SelectiveAdam` (with fused SH backward), and two-level HiGS zero-unpack compressed inference.
+  - **CuTe DSL (`splatax.kernels`)**: Priority-2 complete GPU backend supporting broader/older NVIDIA GPU architectures (Ampere/Ada) with 100% operator parity: AoS attribute packing, double-buffered `cp.async` prefetching, 4-warp `8×8` rasterizers with `half2` warp reductions, coalesced 32-row split-SH (deg 0–4, native FP16/BF16 coefficients), 2-pass `packed=True` 3DGS/2DGS projection, general all-camera 3DGUT UT projection, native spinning LiDAR, Eval3D camera/ray analytical backward, sparse/contributing-ID/Top-K/index-range kernels, AccuTile culling + radix sort, 80-register streaming fused L1+SSIM, 6-tensor fused `SelectiveAdam`, and zero-unpack compressed inference.
   - **Pure JAX (`splatax._impl`)**: Portable exact reference backend supporting CPU execution and `float64`.
 - **Full Modality & Sensor Coverage**:
   - **2DGS**: `rasterization_2dgs` with surface normals, median depth, and distortion loss.
@@ -74,10 +74,10 @@ pip install -e ".[ncore]"  # With NVIDIA NCore v4 support
 > **CPU-only Linux (special install)**: To skip CUDA 13 wheels on CPU-only Linux machines:
 > `pip install chex flax grain jax optax orbax-checkpoint pillow plyfile scipy viser && pip install --no-deps -e .`
 
-Control the active execution backend at runtime via `SPLATAX_BACKEND`:
-- `auto` *(default)*: uses CuTe DSL GPU kernels on CUDA when available, falls back to Pallas Mosaic GPU when CUTLASS is unavailable, and uses Pure JAX otherwise (CPU, `float64`, or specialized modes).
-- `cute`: forces CuTe DSL GPU kernels.
+Control the active execution backend at runtime via `SPLATAX_BACKEND` (Pallas Mosaic GPU and CuTe DSL each provide the complete operator set; `auto` selects one GPU backend exclusively without per-op cross-GPU fallback):
+- `auto` *(default)*: uses Pallas Mosaic GPU exclusively on Hopper/Blackwell (`sm_90+`) GPUs, CuTe DSL exclusively on pre-Hopper NVIDIA GPUs (`sm_8x`), and Pure JAX on CPU or `float64`.
 - `pallas`: forces Pallas Mosaic GPU kernels.
+- `cute`: forces CuTe DSL GPU kernels.
 - `jax`: forces the Pure JAX reference implementation everywhere.
 
 ## Evaluation & Benchmarks
@@ -277,8 +277,8 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 | Layer | Modules | Key Capabilities |
 | :--- | :--- | :--- |
 | **Core Rendering & Reference** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 2DGS, 3DGS, 3DGUT / Eval3D, spinning LiDAR, multi-GPU `distributed=True`, sparse tile & Gaussian ID queries, `gsplat.cuda` compatibility shim |
-| **CuTe DSL GPU Kernels** | `splatax.kernels` | Priority-1 GPU backend: dense/`packed` 2DGS/3DGS & all-camera UT projection, FP32/FP16/BF16 split-SH (deg 0–4), AccuTile + vectorized radix pair sort, 3DGS/2DGS/Eval3D/LiDAR/sparse & contributing-ID kernels, fused L1+SSIM, fused 6-tensor `SelectiveAdam`, two-level HiGS zero-unpack inference |
-| **Pallas Mosaic GPU Fallback** | `splatax.pallas` | Priority-2 GPU backend on `jax.experimental.pallas.mosaic_gpu`: full forward & analytical backward kernels for projection, SH, AccuTile intersection/sorting, chunked-prefetch rasterizers, fused L1+SSIM, and `SelectiveAdam` |
+| **Pallas Mosaic GPU Kernels** | `splatax.pallas` | Priority-1 complete GPU backend (Hopper / Blackwell `sm_90+`) on `jax.experimental.pallas.mosaic_gpu`: full standalone coverage across dense/`packed` 2DGS/3DGS & all-camera UT projection, FP32/FP16/BF16 SH, AccuTile + radix sort, 3DGS/2DGS/Eval3D/LiDAR/sparse & contributing-ID kernels, fused L1+SSIM, fused SH-bwd `SelectiveAdam`, and two-level HiGS zero-unpack inference |
+| **CuTe DSL GPU Kernels** | `splatax.kernels` | Priority-2 complete GPU backend (broader/older NVIDIA GPUs): 100% operator parity across dense/`packed` 2DGS/3DGS & all-camera UT projection, FP32/FP16/BF16 split-SH (deg 0–4), AccuTile + vectorized radix pair sort, 3DGS/2DGS/Eval3D/LiDAR/sparse & contributing-ID kernels, fused L1+SSIM, fused 6-tensor `SelectiveAdam`, and two-level HiGS zero-unpack inference |
 | **Training, Optimization & I/O** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses`, `splatax.metrics`, `splatax.io_manager` | Flax NNX zero-copy `Trainer` (LRU JIT cache, async `grain`, `means_lr` decay, `pose_opt`, `BilateralGrid`/`PPISP`, PSNR/SSIM/LPIPS eval, Orbax ckpts), `BucketedSplats`, full-model COLMAP / EndoNeRF / NVIDIA NCore v4 loaders |
 | **Scene, Sensors & Ecosystem** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`, `GaussianInferenceRenderer`, SE(3) geometry & camera/LiDAR models, PLY/SPLAT/PNG export & compression, Viser viewer, 4DGS (G-SHARP), and profiler |
 

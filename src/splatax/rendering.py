@@ -844,19 +844,11 @@ def rasterization(
         can_skip_tail = (
             _skip_isect_tail
             and (
-                (
-                    _use_cute(features.dtype)
-                    and _use_cute(depths.dtype)
-                    and resolved_tile_size <= 16
-                    and min(total_ch, channel_chunk) <= 64
-                )
-                or (
-                    _use_pallas(features.dtype)
-                    and _use_pallas(depths.dtype)
-                    and resolved_tile_size in (4, 8, 16)
-                    and min(total_ch, channel_chunk) <= 16
-                )
+                (_use_pallas(features.dtype) and _use_pallas(depths.dtype))
+                or (_use_cute(features.dtype) and _use_cute(depths.dtype))
             )
+            and resolved_tile_size <= 16
+            and min(total_ch, channel_chunk) <= 64
             and not bool(jax.config.jax_enable_x64)
             and (not with_eval3d or N > 0)
         )
@@ -1162,19 +1154,11 @@ def rasterization_2dgs(
     can_skip_tail_2d = (
         _skip_isect_tail
         and (
-            (
-                _use_cute(features.dtype)
-                and _use_cute(depths.dtype)
-                and tile_size <= 16
-                and feat_cdim_2d <= 64
-            )
-            or (
-                _use_pallas(features.dtype)
-                and _use_pallas(depths.dtype)
-                and tile_size in (4, 8, 16)
-                and feat_cdim_2d <= 16
-            )
+            (_use_pallas(features.dtype) and _use_pallas(depths.dtype))
+            or (_use_cute(features.dtype) and _use_cute(depths.dtype))
         )
+        and tile_size <= 16
+        and feat_cdim_2d <= 64
         and not bool(jax.config.jax_enable_x64)
     )
     (

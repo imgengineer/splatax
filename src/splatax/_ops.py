@@ -82,22 +82,19 @@ def _pallas_available() -> bool:
         from jax.experimental.pallas import mosaic_gpu as plgpu  # noqa: F401
     except ImportError:
         return False
+    # Mosaic GPU requires Hopper (sm_90a, compute capability >= 9.0) or newer
+    # (e.g. Blackwell sm_100a / sm_120a); older NVIDIA GPUs fall back to CuTe DSL.
+    try:
+        devs = jax.devices("gpu")
+        if devs:
+            cc = getattr(devs[0], "compute_capability", None)
+            if cc:
+                parts = tuple(int(p) for p in str(cc).split(".")[:2])
+                if parts < (9, 0):
+                    return False
+    except Exception:
+        pass
     return True
-
-
-def _use_cute(dtype=jnp.float32) -> bool:
-    backend = get_backend()
-    if backend in ("jax", "pallas"):
-        return False
-    if backend == "cute":
-        if not _cute_available():
-            raise RuntimeError("SPLATAX_BACKEND=cute requested, but CUDA/CUTLASS is unavailable")
-        return dtype == jnp.float32
-    if backend != "auto":
-        raise ValueError(
-            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'cute', 'pallas', 'jax'."
-        )
-    return _cute_available() and dtype == jnp.float32
 
 
 def _use_pallas(dtype=jnp.float32) -> bool:
@@ -110,9 +107,28 @@ def _use_pallas(dtype=jnp.float32) -> bool:
         return dtype == jnp.float32
     if backend != "auto":
         raise ValueError(
-            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'cute', 'pallas', 'jax'."
+            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'pallas', 'cute', 'jax'."
         )
-    return (not _cute_available()) and _pallas_available() and dtype == jnp.float32
+    return _pallas_available() and dtype == jnp.float32
+
+
+def _use_cute(dtype=jnp.float32) -> bool:
+    backend = get_backend()
+    if backend in ("jax", "pallas"):
+        return False
+    if backend == "cute":
+        if not _cute_available():
+            raise RuntimeError("SPLATAX_BACKEND=cute requested, but CUDA/CUTLASS is unavailable")
+        return dtype == jnp.float32
+    if backend != "auto":
+        raise ValueError(
+            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'pallas', 'cute', 'jax'."
+        )
+    # Backend-level mutual exclusion: when Pallas Mosaic GPU is available (Hopper/Blackwell
+    # sm_90+), auto selects Pallas exclusively across the entire operator set without per-op
+    # fallback to CuTe DSL. CuTe DSL is selected only when Pallas is unavailable (e.g. pre-Hopper
+    # GPUs) or when SPLATAX_BACKEND=cute is explicitly requested.
+    return (not _pallas_available()) and _cute_available() and dtype == jnp.float32
 
 
 # Feature availability flags matching gsplat
@@ -240,14 +256,13 @@ def spherical_harmonics(
         and c_dim <= 16
         and (gaussian_ids is not None or means.shape[:-2] == viewmats.shape[:-3])
     )
-    sh_cute_dtype_ok = _use_cute(means.dtype) and (
-        c_dtype in (jnp.float32, jnp.float16, jnp.bfloat16)
-        and (not isinstance(coeffs_arg, tuple) or coeffs_arg[0].dtype == coeffs_arg[1].dtype)
+    sh_dtype_ok = c_dtype in (jnp.float32, jnp.float16, jnp.bfloat16) and (
+        not isinstance(coeffs_arg, tuple) or coeffs_arg[0].dtype == coeffs_arg[1].dtype
     )
-    if sh_cute_dtype_ok and sh_supported:
-        from .kernels.sh import spherical_harmonics_cute
+    if _use_pallas(means.dtype) and sh_dtype_ok and sh_supported:
+        from .pallas.sh import spherical_harmonics_pallas
 
-        return spherical_harmonics_cute(
+        return spherical_harmonics_pallas(
             degrees_to_use,
             means,
             viewmats,
@@ -262,15 +277,10 @@ def spherical_harmonics(
             compute_cam_grad=_compute_cam_grad,
             defer_bwd=_defer_bwd,
         )
-    sh_pallas_dtype_ok = (
-        _use_pallas(means.dtype)
-        and _use_pallas(c_dtype)
-        and (not isinstance(coeffs_arg, tuple) or coeffs_arg[0].dtype == coeffs_arg[1].dtype)
-    )
-    if sh_pallas_dtype_ok and sh_supported:
-        from .pallas.sh import spherical_harmonics_pallas
+    if _use_cute(means.dtype) and sh_dtype_ok and sh_supported:
+        from .kernels.sh import spherical_harmonics_cute
 
-        return spherical_harmonics_pallas(
+        return spherical_harmonics_cute(
             degrees_to_use,
             means,
             viewmats,
@@ -382,6 +392,28 @@ def fully_fused_projection(
             )
         )
     )
+    if _use_pallas(means.dtype) and proj_base_supported:
+        from .pallas.projection import fully_fused_projection_pallas
+
+        return fully_fused_projection_pallas(
+            means,
+            covars,
+            quats,
+            scales,
+            viewmats,
+            Ks,
+            width,
+            height,
+            eps2d=eps2d,
+            near_plane=near_plane,
+            far_plane=far_plane,
+            radius_clip=radius_clip,
+            calc_compensations=calc_compensations,
+            camera_model=camera_model,
+            opacities=opacities,
+            compute_cam_grad=_compute_cam_grad,
+            packed=packed,
+        )
     if _use_cute(means.dtype) and proj_base_supported:
         from .kernels.projection import fully_fused_projection_cute
 
@@ -403,27 +435,6 @@ def fully_fused_projection(
             opacities=opacities,
             compute_cam_grad=_compute_cam_grad,
             packed=packed,
-        )
-    if _use_pallas(means.dtype) and (not packed) and proj_base_supported:
-        from .pallas.projection import fully_fused_projection_pallas
-
-        return fully_fused_projection_pallas(
-            means,
-            covars,
-            quats,
-            scales,
-            viewmats,
-            Ks,
-            width,
-            height,
-            eps2d=eps2d,
-            near_plane=near_plane,
-            far_plane=far_plane,
-            radius_clip=radius_clip,
-            calc_compensations=calc_compensations,
-            camera_model=camera_model,
-            opacities=opacities,
-            compute_cam_grad=_compute_cam_grad,
         )
 
     vm_fb = viewmats if _compute_cam_grad else jax.lax.stop_gradient(viewmats)
@@ -498,6 +509,31 @@ def fully_fused_projection_with_ut(
         and viewmats_rs is None
         and batch_match
     )
+    if _use_pallas(means.dtype) and ut_pinhole_fast:
+        from .pallas.projection import fully_fused_projection_ut_pinhole_pallas
+
+        ut = UnscentedTransformParameters() if ut_params is None else ut_params
+        return fully_fused_projection_ut_pinhole_pallas(
+            means,
+            quats,
+            scales,
+            opacities,
+            viewmats,
+            Ks,
+            width,
+            height,
+            eps2d=eps2d,
+            near_plane=near_plane,
+            far_plane=far_plane,
+            radius_clip=radius_clip,
+            calc_compensations=calc_compensations,
+            ut_alpha=float(ut.alpha),
+            ut_beta=float(ut.beta),
+            ut_kappa=float(ut.kappa),
+            margin_factor=float(ut.in_image_margin_factor),
+            require_all_valid=bool(ut.require_all_sigma_points_valid),
+            global_z_order=global_z_order,
+        )
     if _use_cute(means.dtype) and ut_pinhole_fast:
         from .kernels.projection_ut import fully_fused_projection_ut_pinhole_cute
 
@@ -516,6 +552,40 @@ def fully_fused_projection_with_ut(
             far_plane=far_plane,
             radius_clip=radius_clip,
             calc_compensations=calc_compensations,
+            ut_alpha=float(ut.alpha),
+            ut_beta=float(ut.beta),
+            ut_kappa=float(ut.kappa),
+            margin_factor=float(ut.in_image_margin_factor),
+            require_all_valid=bool(ut.require_all_sigma_points_valid),
+            global_z_order=global_z_order,
+        )
+    if _use_pallas(means.dtype) and batch_match:
+        from .pallas.projection_ut import fully_fused_projection_ut_pallas
+
+        ut = UnscentedTransformParameters() if ut_params is None else ut_params
+        return fully_fused_projection_ut_pallas(
+            means,
+            quats,
+            scales,
+            opacities,
+            viewmats,
+            Ks,
+            width,
+            height,
+            eps2d=eps2d,
+            near_plane=near_plane,
+            far_plane=far_plane,
+            radius_clip=radius_clip,
+            calc_compensations=calc_compensations,
+            camera_model=camera_model,
+            radial_coeffs=radial_coeffs,
+            tangential_coeffs=tangential_coeffs,
+            thin_prism_coeffs=thin_prism_coeffs,
+            ftheta_coeffs=ftheta_coeffs,
+            lidar_coeffs=lidar_coeffs,
+            external_distortion_coeffs=external_distortion_coeffs,
+            rolling_shutter=rolling_shutter,
+            viewmats_rs=viewmats_rs,
             ut_alpha=float(ut.alpha),
             ut_beta=float(ut.beta),
             ut_kappa=float(ut.kappa),
@@ -550,31 +620,6 @@ def fully_fused_projection_with_ut(
             external_distortion_coeffs=external_distortion_coeffs,
             rolling_shutter=rolling_shutter,
             viewmats_rs=viewmats_rs,
-            ut_alpha=float(ut.alpha),
-            ut_beta=float(ut.beta),
-            ut_kappa=float(ut.kappa),
-            margin_factor=float(ut.in_image_margin_factor),
-            require_all_valid=bool(ut.require_all_sigma_points_valid),
-            global_z_order=global_z_order,
-        )
-    if _use_pallas(means.dtype) and ut_pinhole_fast:
-        from .pallas.projection import fully_fused_projection_ut_pinhole_pallas
-
-        ut = UnscentedTransformParameters() if ut_params is None else ut_params
-        return fully_fused_projection_ut_pinhole_pallas(
-            means,
-            quats,
-            scales,
-            opacities,
-            viewmats,
-            Ks,
-            width,
-            height,
-            eps2d=eps2d,
-            near_plane=near_plane,
-            far_plane=far_plane,
-            radius_clip=radius_clip,
-            calc_compensations=calc_compensations,
             ut_alpha=float(ut.alpha),
             ut_beta=float(ut.beta),
             ut_kappa=float(ut.kappa),
@@ -638,6 +683,23 @@ def fully_fused_projection_2dgs(
         and quats.shape[:-2] == means.shape[:-2]
         and scales.shape[:-2] == means.shape[:-2]
     )
+    if _use_pallas(means.dtype) and proj2d_base_supported:
+        from .pallas.projection import fully_fused_projection_2dgs_pallas
+
+        return fully_fused_projection_2dgs_pallas(
+            means,
+            quats,
+            scales,
+            viewmats,
+            Ks,
+            width,
+            height,
+            near_plane=near_plane,
+            far_plane=far_plane,
+            radius_clip=radius_clip,
+            compute_cam_grad=_compute_cam_grad,
+            packed=packed,
+        )
     if _use_cute(means.dtype) and proj2d_base_supported:
         from .kernels.projection_2dgs import fully_fused_projection_2dgs_cute
 
@@ -654,22 +716,6 @@ def fully_fused_projection_2dgs(
             radius_clip=radius_clip,
             compute_cam_grad=_compute_cam_grad,
             packed=packed,
-        )
-    if _use_pallas(means.dtype) and (not packed) and proj2d_base_supported:
-        from .pallas.projection import fully_fused_projection_2dgs_pallas
-
-        return fully_fused_projection_2dgs_pallas(
-            means,
-            quats,
-            scales,
-            viewmats,
-            Ks,
-            width,
-            height,
-            near_plane=near_plane,
-            far_plane=far_plane,
-            radius_clip=radius_clip,
-            compute_cam_grad=_compute_cam_grad,
         )
     vm_fb = viewmats if _compute_cam_grad else jax.lax.stop_gradient(viewmats)
     return _fully_fused_projection_2dgs(
@@ -717,6 +763,28 @@ def isect_tiles(
     means2d = jnp.asarray(means2d)
     radii = jnp.asarray(radii)
     depths = jnp.asarray(depths)
+    if _use_pallas(depths.dtype):
+        from .pallas.isect import isect_tiles_pallas
+
+        res = isect_tiles_pallas(
+            means2d,
+            radii,
+            depths,
+            tile_size,
+            tile_width,
+            tile_height,
+            sort=sort,
+            packed=packed,
+            n_images=n_images,
+            image_ids=image_ids,
+            conics=conics,
+            opacities=opacities,
+            max_isects=max_isects,
+            skip_tail=_skip_tail,
+            return_pair_count=_return_pair_count,
+            return_required=_return_overflow,
+        )
+        return (*res, res[4] > res[3]) if _return_overflow else res
     if _use_cute(depths.dtype):
         from .kernels.isect import isect_tiles_cute
 
@@ -738,28 +806,6 @@ def isect_tiles(
             return_pair_count=_return_pair_count,
             return_required=_return_overflow,
             coalesced_emit=_coalesced_emit,
-        )
-        return (*res, res[4] > res[3]) if _return_overflow else res
-    if _use_pallas(depths.dtype):
-        from .pallas.isect import isect_tiles_pallas
-
-        res = isect_tiles_pallas(
-            means2d,
-            radii,
-            depths,
-            tile_size,
-            tile_width,
-            tile_height,
-            sort=sort,
-            packed=packed,
-            n_images=n_images,
-            image_ids=image_ids,
-            conics=conics,
-            opacities=opacities,
-            max_isects=max_isects,
-            skip_tail=_skip_tail,
-            return_pair_count=_return_pair_count,
-            return_required=_return_overflow,
         )
         return (*res, res[4] > res[3]) if _return_overflow else res
     res = _isect_tiles(
@@ -807,6 +853,24 @@ def isect_tiles_lidar(
     _return_overflow: bool = False,
 ):
     depths = jnp.asarray(depths)
+    if _use_pallas(depths.dtype):
+        from .pallas.lidar import isect_tiles_lidar_pallas
+
+        res = isect_tiles_lidar_pallas(
+            lidar,
+            means2d,
+            radii,
+            depths,
+            sort=sort,
+            packed=packed,
+            n_images=n_images,
+            image_ids=image_ids,
+            max_isects=max_isects,
+            skip_tail=_skip_tail,
+            return_pair_count=_return_pair_count,
+            return_required=_return_overflow,
+        )
+        return (*res, res[4] > res[3]) if _return_overflow else res
     if _use_cute(depths.dtype):
         from .kernels.lidar import isect_tiles_lidar_cute
 
@@ -858,16 +922,16 @@ def isect_offset_encode(
     _pair_count: Array | None = None,
 ) -> Array:
     isect_ids = jnp.asarray(isect_ids)
-    if _use_cute(jnp.float32):
-        from .kernels.isect import isect_offset_encode_cute
-
-        return isect_offset_encode_cute(
-            isect_ids, n_images, tile_width, tile_height, pair_count=_pair_count
-        )
     if _use_pallas(jnp.float32):
         from .pallas.isect import isect_offset_encode_pallas
 
         return isect_offset_encode_pallas(
+            isect_ids, n_images, tile_width, tile_height, pair_count=_pair_count
+        )
+    if _use_cute(jnp.float32):
+        from .kernels.isect import isect_offset_encode_cute
+
+        return isect_offset_encode_cute(
             isect_ids, n_images, tile_width, tile_height, pair_count=_pair_count
         )
     return _isect_offset_encode(isect_ids, n_images, tile_width, tile_height)
@@ -903,6 +967,22 @@ def isect_tiles_sparse(
     means2d = jnp.asarray(means2d)
     radii = jnp.asarray(radii)
     depths = jnp.asarray(depths)
+    if _use_pallas(depths.dtype):
+        from .pallas.sparse import isect_tiles_sparse_pallas
+
+        return isect_tiles_sparse_pallas(
+            means2d,
+            radii,
+            depths,
+            tile_mask,
+            active_tiles,
+            n_images,
+            tile_size,
+            tile_width,
+            tile_height,
+            image_ids=image_ids,
+            max_isects=max_isects,
+        )
     if _use_cute(depths.dtype):
         from .kernels.sparse import isect_tiles_sparse_cute
 
@@ -958,11 +1038,10 @@ def rasterize_to_pixels(
     colors = jnp.asarray(colors)
     opacities = jnp.asarray(opacities)
     cdim = int(colors.shape[-1])
-    # CuTe kernel supports float32 and tile_size <= 16 (block <= 256) and cdim <= 64
-    if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
-        from .kernels.rasterize import rasterize_3dgs_cute
+    if _use_pallas(colors.dtype) and tile_size <= 16 and cdim <= 64:
+        from .pallas.rasterize import rasterize_3dgs_pallas
 
-        return rasterize_3dgs_cute(
+        return rasterize_3dgs_pallas(
             means2d,
             conics,
             colors,
@@ -979,10 +1058,10 @@ def rasterize_to_pixels(
             pair_count=_pair_count,
             has_alpha_grad=_has_alpha_grad,
         )
-    if _use_pallas(colors.dtype) and tile_size in (4, 8, 16) and cdim <= 16:
-        from .pallas.rasterize import rasterize_3dgs_pallas
+    if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
+        from .kernels.rasterize import rasterize_3dgs_cute
 
-        return rasterize_3dgs_pallas(
+        return rasterize_3dgs_cute(
             means2d,
             conics,
             colors,
@@ -1044,6 +1123,31 @@ def rasterize_to_pixels_sparse(
     colors = jnp.asarray(colors)
     opacities = jnp.asarray(opacities)
     cdim = int(colors.shape[-1])
+    if _use_pallas(colors.dtype) and tile_size <= 16 and cdim <= 64:
+        from .pallas.sparse import rasterize_to_pixels_sparse_pallas
+
+        return rasterize_to_pixels_sparse_pallas(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            image_ids,
+            active_tiles,
+            tile_offsets,
+            flatten_ids,
+            tile_pixel_mask,
+            tile_pixel_cumsum,
+            pixel_map,
+            image_width,
+            image_height,
+            tile_size,
+            tile_width,
+            tile_height,
+            backgrounds=backgrounds,
+            masks=masks,
+            packed=packed,
+            absgrad=absgrad,
+        )
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
         from .kernels.sparse import rasterize_to_pixels_sparse_cute
 
@@ -1137,14 +1241,26 @@ def rasterize_to_pixels_eval3d_extra(
     viewmats = jnp.asarray(viewmats)
     Ks = jnp.asarray(Ks)
     cdim = int(colors.shape[-1])
-    if (
-        _use_cute(colors.dtype)
+    use_pallas_lidar = (
+        _use_pallas(colors.dtype)
         and camera_model == "lidar"
         and lidar_coeffs is not None
         and cdim <= 64
         and int(means.shape[-2]) > 0
-    ):
-        from .kernels.lidar import rasterize_eval3d_lidar_cute
+    )
+    use_cute_lidar = (
+        not use_pallas_lidar
+        and _use_cute(colors.dtype)
+        and camera_model == "lidar"
+        and lidar_coeffs is not None
+        and cdim <= 64
+        and int(means.shape[-2]) > 0
+    )
+    if use_pallas_lidar or use_cute_lidar:
+        if use_pallas_lidar:
+            from .pallas.lidar import rasterize_eval3d_lidar_pallas as _lidar_gpu_fn
+        else:
+            from .kernels.lidar import rasterize_eval3d_lidar_cute as _lidar_gpu_fn
 
         cam_prefix = (*means.shape[:-2], int(isect_offsets.shape[-3]))
         vm_b = jnp.broadcast_to(viewmats, (*cam_prefix, 4, 4))
@@ -1168,7 +1284,7 @@ def rasterize_to_pixels_eval3d_extra(
             rolling_shutter,
             vm_rs_b,
         )
-        return rasterize_eval3d_lidar_cute(
+        return _lidar_gpu_fn(
             means,
             quats,
             scales,
@@ -1191,28 +1307,28 @@ def rasterize_to_pixels_eval3d_extra(
             pair_count=_pair_count,
             compute_ray_grad=(_compute_cam_grad or rays is not None),
         )
-    use_cute_eval3d = (
-        _use_cute(colors.dtype)
+    use_pallas_eval3d = (
+        _use_pallas(colors.dtype)
         and tile_size <= 16
         and cdim <= 64
         and camera_model != "lidar"
         and lidar_coeffs is None
         and int(means.shape[-2]) > 0
     )
-    use_pallas_eval3d = (
-        not use_cute_eval3d
-        and _use_pallas(colors.dtype)
-        and tile_size in (4, 8, 16)
-        and cdim <= 16
+    use_cute_eval3d = (
+        not use_pallas_eval3d
+        and _use_cute(colors.dtype)
+        and tile_size <= 16
+        and cdim <= 64
         and camera_model != "lidar"
         and lidar_coeffs is None
         and int(means.shape[-2]) > 0
     )
-    if use_cute_eval3d or use_pallas_eval3d:
-        if use_cute_eval3d:
-            from .kernels.rasterize_eval3d import rasterize_eval3d_cute as _eval3d_gpu_fn
-        else:
+    if use_pallas_eval3d or use_cute_eval3d:
+        if use_pallas_eval3d:
             from .pallas.rasterize_eval3d import rasterize_eval3d_pallas as _eval3d_gpu_fn
+        else:
+            from .kernels.rasterize_eval3d import rasterize_eval3d_cute as _eval3d_gpu_fn
 
         use_pinhole_inline = (
             camera_model == "pinhole"
@@ -1447,10 +1563,10 @@ def rasterize_to_pixels_2dgs(
     normals = jnp.asarray(normals)
     densify = jnp.asarray(densify)
     cdim = int(colors.shape[-1])
-    if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
-        from .kernels.rasterize_2dgs import rasterize_2dgs_cute
+    if _use_pallas(colors.dtype) and tile_size <= 16 and cdim <= 64:
+        from .pallas.rasterize_2dgs import rasterize_2dgs_pallas
 
-        return rasterize_2dgs_cute(
+        return rasterize_2dgs_pallas(
             means2d,
             ray_transforms,
             colors,
@@ -1468,10 +1584,10 @@ def rasterize_to_pixels_2dgs(
             distloss=distloss,
             pair_count=_pair_count,
         )
-    if _use_pallas(colors.dtype) and tile_size in (4, 8, 16) and cdim <= 16:
-        from .pallas.rasterize_2dgs import rasterize_2dgs_pallas
+    if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
+        from .kernels.rasterize_2dgs import rasterize_2dgs_cute
 
-        return rasterize_2dgs_pallas(
+        return rasterize_2dgs_cute(
             means2d,
             ray_transforms,
             colors,
@@ -1523,6 +1639,22 @@ def rasterize_to_indices_in_range(
     flatten_ids: Array,
 ) -> tuple[Array, Array, Array]:
     means2d = jnp.asarray(means2d)
+    if _use_pallas(means2d.dtype) and tile_size <= 16:
+        from .pallas.sparse import rasterize_to_indices_in_range_pallas
+
+        return rasterize_to_indices_in_range_pallas(
+            range_start,
+            range_end,
+            transmittances,
+            means2d,
+            conics,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+        )
     if _use_cute(means2d.dtype) and tile_size <= 16:
         from .kernels.sparse import rasterize_to_indices_in_range_cute
 
@@ -1568,6 +1700,22 @@ def rasterize_to_indices_in_range_2dgs(
     flatten_ids: Array,
 ) -> tuple[Array, Array, Array]:
     means2d = jnp.asarray(means2d)
+    if _use_pallas(means2d.dtype) and tile_size <= 16:
+        from .pallas.sparse import rasterize_to_indices_in_range_2dgs_pallas
+
+        return rasterize_to_indices_in_range_2dgs_pallas(
+            range_start,
+            range_end,
+            transmittances,
+            means2d,
+            ray_transforms,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+        )
     if _use_cute(means2d.dtype) and tile_size <= 16:
         from .kernels.sparse import rasterize_to_indices_in_range_2dgs_cute
 
@@ -1611,6 +1759,20 @@ def rasterize_num_contributing_gaussians(
     packed: bool = False,
 ) -> tuple[Array, Array]:
     means2d = jnp.asarray(means2d)
+    if _use_pallas(means2d.dtype) and tile_size <= 16:
+        from .pallas.sparse import rasterize_num_contributing_gaussians_pallas
+
+        return rasterize_num_contributing_gaussians_pallas(
+            means2d,
+            conics,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            tile_offsets,
+            flatten_ids,
+            packed=packed,
+        )
     if _use_cute(means2d.dtype) and tile_size <= 16:
         from .kernels.sparse import rasterize_num_contributing_gaussians_cute
 
@@ -1656,6 +1818,26 @@ def rasterize_num_contributing_gaussians_sparse(
     packed: bool = False,
 ) -> tuple[Array, Array]:
     means2d = jnp.asarray(means2d)
+    if _use_pallas(means2d.dtype) and tile_size <= 16:
+        from .pallas.sparse import rasterize_num_contributing_gaussians_sparse_pallas
+
+        return rasterize_num_contributing_gaussians_sparse_pallas(
+            means2d,
+            conics,
+            opacities,
+            active_tiles,
+            tile_offsets,
+            flatten_ids,
+            tile_pixel_mask,
+            tile_pixel_cumsum,
+            pixel_map,
+            image_width,
+            image_height,
+            tile_size,
+            tile_width,
+            tile_height,
+            packed=packed,
+        )
     if _use_cute(means2d.dtype) and tile_size <= 16:
         from .kernels.sparse import rasterize_num_contributing_gaussians_sparse_cute
 
@@ -1708,6 +1890,21 @@ def rasterize_contributing_gaussian_ids(
     packed: bool = False,
 ) -> tuple[Array, Array]:
     means2d = jnp.asarray(means2d)
+    if _use_pallas(means2d.dtype) and tile_size <= 16:
+        from .pallas.sparse import rasterize_contributing_gaussian_ids_pallas
+
+        return rasterize_contributing_gaussian_ids_pallas(
+            means2d,
+            conics,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            tile_offsets,
+            flatten_ids,
+            num_contributing_gaussians,
+            packed=packed,
+        )
     if _use_cute(means2d.dtype) and tile_size <= 16:
         from .kernels.sparse import rasterize_contributing_gaussian_ids_cute
 
@@ -1756,6 +1953,27 @@ def rasterize_contributing_gaussian_ids_sparse(
     packed: bool = False,
 ) -> tuple[Array, Array]:
     means2d = jnp.asarray(means2d)
+    if _use_pallas(means2d.dtype) and tile_size <= 16:
+        from .pallas.sparse import rasterize_contributing_gaussian_ids_sparse_pallas
+
+        return rasterize_contributing_gaussian_ids_sparse_pallas(
+            means2d,
+            conics,
+            opacities,
+            active_tiles,
+            tile_offsets,
+            flatten_ids,
+            tile_pixel_mask,
+            tile_pixel_cumsum,
+            pixel_map,
+            num_contributing_gaussians,
+            image_width,
+            image_height,
+            tile_size,
+            tile_width,
+            tile_height,
+            packed=packed,
+        )
     if _use_cute(means2d.dtype) and tile_size <= 16:
         from .kernels.sparse import rasterize_contributing_gaussian_ids_sparse_cute
 
@@ -1810,6 +2028,21 @@ def rasterize_top_contributing_gaussian_ids(
     packed: bool = False,
 ) -> tuple[Array, Array]:
     means2d = jnp.asarray(means2d)
+    if _use_pallas(means2d.dtype) and tile_size <= 16:
+        from .pallas.sparse import rasterize_top_contributing_gaussian_ids_pallas
+
+        return rasterize_top_contributing_gaussian_ids_pallas(
+            means2d,
+            conics,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            tile_offsets,
+            flatten_ids,
+            num_depth_samples,
+            packed=packed,
+        )
     if _use_cute(means2d.dtype) and tile_size <= 16 and num_depth_samples <= 32:
         from .kernels.sparse import rasterize_top_contributing_gaussian_ids_cute
 
@@ -1858,6 +2091,27 @@ def rasterize_top_contributing_gaussian_ids_sparse(
     packed: bool = False,
 ) -> tuple[Array, Array]:
     means2d = jnp.asarray(means2d)
+    if _use_pallas(means2d.dtype) and tile_size <= 16:
+        from .pallas.sparse import rasterize_top_contributing_gaussian_ids_sparse_pallas
+
+        return rasterize_top_contributing_gaussian_ids_sparse_pallas(
+            means2d,
+            conics,
+            opacities,
+            active_tiles,
+            tile_offsets,
+            flatten_ids,
+            tile_pixel_mask,
+            tile_pixel_cumsum,
+            pixel_map,
+            num_depth_samples,
+            image_width,
+            image_height,
+            tile_size,
+            tile_width,
+            tile_height,
+            packed=packed,
+        )
     if _use_cute(means2d.dtype) and tile_size <= 16 and num_depth_samples <= 32:
         from .kernels.sparse import rasterize_top_contributing_gaussian_ids_sparse_cute
 
@@ -1912,20 +2166,20 @@ def adam(
 ) -> tuple[Array, Array, Array]:
     """Functional selective Adam step (returns updated (param, exp_avg, exp_avg_sq)).
 
-    Uses CuTe GPU kernel when available, falls back to Pallas GPU kernel, then pure JAX.
+    Uses Pallas Mosaic GPU on Hopper/Blackwell (sm_90+), CuTe DSL on pre-Hopper GPUs, or pure JAX.
     """
     param = jnp.asarray(param)
     param_grad = jnp.asarray(param_grad, dtype=param.dtype)
     exp_avg = jnp.asarray(exp_avg, dtype=param.dtype)
     exp_avg_sq = jnp.asarray(exp_avg_sq, dtype=param.dtype)
-    if _use_cute(param.dtype):
-        from .kernels.selective_adam import selective_adam_cute
-
-        return selective_adam_cute(param, param_grad, exp_avg, exp_avg_sq, valid, lr, b1, b2, eps)
     if _use_pallas(param.dtype):
         from .pallas.selective_adam import selective_adam_pallas
 
         return selective_adam_pallas(param, param_grad, exp_avg, exp_avg_sq, valid, lr, b1, b2, eps)
+    if _use_cute(param.dtype):
+        from .kernels.selective_adam import selective_adam_cute
+
+        return selective_adam_cute(param, param_grad, exp_avg, exp_avg_sq, valid, lr, b1, b2, eps)
     m_new = b1 * exp_avg + (1.0 - b1) * param_grad
     v_new = b2 * exp_avg_sq + (1.0 - b2) * (param_grad * param_grad)
     p_new = param - lr * m_new / (jnp.sqrt(v_new) + eps)

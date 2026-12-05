@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -218,56 +219,37 @@ def _proj_3dgs_fwd_pallas(
     calc_comp: bool,
     has_opa: bool,
     is_ortho: bool,
+    packed_mode: int = 0,
+    slots_1d: Array | None = None,
+    nnz: int = 0,
 ):
     n_total = B * C * N
     block = 128
+    slots_arg = jnp.zeros((1,), dtype=jnp.int32) if slots_1d is None else slots_1d
 
-    def kernel(
-        m_ref,
-        q_ref,
-        s_ref,
-        cov_ref,
-        vm_ref,
-        k_ref,
-        op_ref,
-        o_rad,
-        o_m2d,
-        o_dep,
-        o_con,
-        o_cmp,
-    ):
+    def kernel(*k_args):
+        m_ref, q_ref, s_ref, cov_ref, vm_ref, k_ref, op_ref, sl_ref = k_args[:8]
+        out_refs = k_args[8:]
         bc_arg = mgpu_program_id(0)
         nb_arg = mgpu_program_id(1)
 
         @plgpu.inline_mgpu(
             arg_types=(
-                *((_REF_RO,) * 7),
-                *((_REF_WO,) * 5),
+                *((_REF_RO,) * 8),
+                *((_REF_WO,) * len(out_refs)),
                 plgpu.Layout.WG_SPLAT,
                 plgpu.Layout.WG_SPLAT,
             ),
             return_type=(),
         )
-        def _run_fwd(
-            ctx,
-            m_ir,
-            q_ir,
-            s_ir,
-            cov_ir,
-            vm_ir,
-            k_ir,
-            op_ir,
-            rad_o,
-            m2d_o,
-            dep_o,
-            con_o,
-            cmp_o,
-            bc_fa,
-            nb_fa,
-        ):
+        def _run_fwd(ctx, *ir_args):
             del ctx
+            m_ir, q_ir, s_ir, cov_ir, vm_ir, k_ir, op_ir, sl_ir = ir_args[:8]
+            o_irs = ir_args[8:-2]
+            bc_fa, nb_fa = ir_args[-2], ir_args[-1]
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
+            i8 = ir.IntegerType.get_signless(8)
             i32 = ir.IntegerType.get_signless(32)
             i64 = ir.IntegerType.get_signless(64)
             f32 = ir.F32Type.get()
@@ -588,18 +570,58 @@ def _proj_3dgs_fwd_pallas(
 
                 rv = list(if_v0.results)
                 v_ok = rv[0]
-                idx2 = arith.muli(idx_i, c2_idx)
-                idx3 = arith.muli(idx_i, c3_idx)
-                memref_d.store(arith.select(v_ok, rv[1], c0_i32), rad_o, [idx2])
-                memref_d.store(arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(idx2, c1_idx)])
-                memref_d.store(arith.select(v_ok, rv[3], c0_f), m2d_o, [idx2])
-                memref_d.store(arith.select(v_ok, rv[4], c0_f), m2d_o, [arith.addi(idx2, c1_idx)])
-                memref_d.store(arith.select(v_ok, tz, c0_f), dep_o, [idx_i])
-                memref_d.store(arith.select(v_ok, rv[5], c0_f), con_o, [idx3])
-                memref_d.store(arith.select(v_ok, rv[6], c0_f), con_o, [arith.addi(idx3, c1_idx)])
-                memref_d.store(arith.select(v_ok, rv[7], c0_f), con_o, [arith.addi(idx3, c2_idx)])
-                if calc_comp:
-                    memref_d.store(arith.select(v_ok, rv[8], c0_f), cmp_o, [idx_i])
+                if packed_mode == 1:
+                    vis_o = o_irs[0]
+                    memref_d.store(
+                        arith.select(v_ok, arith.constant(i8, 1), arith.constant(i8, 0)),
+                        vis_o,
+                        [idx_i],
+                    )
+                elif packed_mode == 2:
+                    bids_o, cids_o, gids_o, rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs
+                    if_p = scf.IfOp(v_ok)
+                    with ir.InsertionPoint(if_p.then_block):
+                        slot_i32 = arith.subi(memref_d.load(sl_ir, [idx_i]), arith.constant(i32, 1))
+                        slot_i = arith.index_cast(idx_ty, slot_i32)
+                        s2 = arith.muli(slot_i, c2_idx)
+                        s3 = arith.muli(slot_i, c3_idx)
+                        c_idx_i32 = arith.subi(bc, arith.muli(b_idx, arith.constant(i32, C)))
+                        memref_d.store(b_idx, bids_o, [slot_i])
+                        memref_d.store(c_idx_i32, cids_o, [slot_i])
+                        memref_d.store(n_i32, gids_o, [slot_i])
+                        memref_d.store(rv[1], rad_o, [s2])
+                        memref_d.store(rv[2], rad_o, [arith.addi(s2, c1_idx)])
+                        memref_d.store(rv[3], m2d_o, [s2])
+                        memref_d.store(rv[4], m2d_o, [arith.addi(s2, c1_idx)])
+                        memref_d.store(tz, dep_o, [slot_i])
+                        memref_d.store(rv[5], con_o, [s3])
+                        memref_d.store(rv[6], con_o, [arith.addi(s3, c1_idx)])
+                        memref_d.store(rv[7], con_o, [arith.addi(s3, c2_idx)])
+                        if calc_comp:
+                            memref_d.store(rv[8], cmp_o, [slot_i])
+                        scf.yield_([])
+                else:
+                    rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs
+                    idx2 = arith.muli(idx_i, c2_idx)
+                    idx3 = arith.muli(idx_i, c3_idx)
+                    memref_d.store(arith.select(v_ok, rv[1], c0_i32), rad_o, [idx2])
+                    memref_d.store(
+                        arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(idx2, c1_idx)]
+                    )
+                    memref_d.store(arith.select(v_ok, rv[3], c0_f), m2d_o, [idx2])
+                    memref_d.store(
+                        arith.select(v_ok, rv[4], c0_f), m2d_o, [arith.addi(idx2, c1_idx)]
+                    )
+                    memref_d.store(arith.select(v_ok, tz, c0_f), dep_o, [idx_i])
+                    memref_d.store(arith.select(v_ok, rv[5], c0_f), con_o, [idx3])
+                    memref_d.store(
+                        arith.select(v_ok, rv[6], c0_f), con_o, [arith.addi(idx3, c1_idx)]
+                    )
+                    memref_d.store(
+                        arith.select(v_ok, rv[7], c0_f), con_o, [arith.addi(idx3, c2_idx)]
+                    )
+                    if calc_comp:
+                        memref_d.store(arith.select(v_ok, rv[8], c0_f), cmp_o, [idx_i])
                 scf.yield_([])
 
         _run_fwd(
@@ -610,28 +632,41 @@ def _proj_3dgs_fwd_pallas(
             vm_ref,
             k_ref,
             op_ref,
-            o_rad,
-            o_m2d,
-            o_dep,
-            o_con,
-            o_cmp,
+            sl_ref,
+            *out_refs,
             bc_arg,
             nb_arg,
         )
 
-    return mgpu_call(
-        kernel,
-        out_shape=(
+    if packed_mode == 1:
+        out_shape: Any = jax.ShapeDtypeStruct((n_total,), jnp.int8)
+    elif packed_mode == 2:
+        out_shape = (
+            jax.ShapeDtypeStruct((nnz,), jnp.int32),
+            jax.ShapeDtypeStruct((nnz,), jnp.int32),
+            jax.ShapeDtypeStruct((nnz,), jnp.int32),
+            jax.ShapeDtypeStruct((nnz * 2,), jnp.int32),
+            jax.ShapeDtypeStruct((nnz * 2,), jnp.float32),
+            jax.ShapeDtypeStruct((nnz,), jnp.float32),
+            jax.ShapeDtypeStruct((nnz * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((nnz if calc_comp else 1,), jnp.float32),
+        )
+    else:
+        out_shape = (
             jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
             jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
             jax.ShapeDtypeStruct((n_total,), jnp.float32),
             jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
             jax.ShapeDtypeStruct((n_total if calc_comp else 1,), jnp.float32),
-        ),
+        )
+
+    return mgpu_call(
+        kernel,
+        out_shape=out_shape,
         grid=(B * C, pl.cdiv(N, block)),
         num_threads=1,
         compiler_params=_NO_REDUCE,
-    )(means_1d, quats_1d, scales_1d, covars_1d, vm_1d, k_1d, opa_1d)
+    )(means_1d, quats_1d, scales_1d, covars_1d, vm_1d, k_1d, opa_1d, slots_arg)
 
 
 def _proj_3dgs_bwd_pallas(
@@ -659,10 +694,14 @@ def _proj_3dgs_bwd_pallas(
     calc_comp: bool,
     is_ortho: bool,
     compute_cam_grad: bool = True,
+    packed_ids: tuple[Array, Array, Array] | None = None,
+    nnz: int = 0,
 ):
     bn_count = max(B * N, 1)
     bc_count = max(B * C, 1)
-    single_cam = C == 1
+    is_packed = packed_ids is not None
+    single_cam = (C == 1) and (not is_packed)
+    use_smem_cam = compute_cam_grad and (not is_packed)
     block = 256
 
     out_specs: list[tuple[str, int]] = [("gm", bn_count * 3)]
@@ -674,6 +713,8 @@ def _proj_3dgs_bwd_pallas(
     if compute_cam_grad:
         out_specs.append(("gvm", bc_count * 16))
 
+    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
+    b_ids_a, c_ids_a, g_ids_a = packed_ids if packed_ids is not None else (d_i32, d_i32, d_i32)
     ro_args = (
         means_1d,
         quats_1d,
@@ -688,6 +729,9 @@ def _proj_3dgs_bwd_pallas(
         v_dep_1d,
         v_con_1d,
         v_cmp_1d,
+        b_ids_a,
+        c_ids_a,
+        g_ids_a,
     )
     n_ro = len(ro_args)
     n_out = len(out_specs)
@@ -736,6 +780,9 @@ def _proj_3dgs_bwd_pallas(
                 vdep_ir,
                 vcon_ir,
                 vcmp_ir,
+                bids_ir,
+                cids_ir,
+                gids_ir,
             ) = ir_args[:n_ro]
             out_irs = ir_args[n_ro : n_ro + n_out]
             out_map = {name: ref for (name, _), ref in zip(out_specs, out_irs, strict=True)}
@@ -744,8 +791,8 @@ def _proj_3dgs_bwd_pallas(
             gs_ir = out_map.get("gs")
             gcov_ir = out_map.get("gcov")
             gvm_ir = out_map.get("gvm")
-            s_cam_ir = ir_args[n_ro + n_out] if compute_cam_grad else None
-            bc = _extract_splat(ir_args[-2])
+            s_cam_ir = ir_args[n_ro + n_out] if use_smem_cam else None
+            bc_grid = _extract_splat(ir_args[-2])
             nb = _extract_splat(ir_args[-1])
 
             idx_ty = ir.IndexType.get()
@@ -771,16 +818,29 @@ def _proj_3dgs_bwd_pallas(
             c2_f = arith.constant(f32, 2.0)
             cm2_f = arith.constant(f32, -2.0)
 
-            n_i32 = arith.addi(arith.muli(nb, arith.constant(i32, block)), tid_i32)
-            in_b = arith.cmpi(arith.CmpIPredicate.slt, n_i32, arith.constant(i32, N))
+            elem_i32 = arith.addi(arith.muli(nb, arith.constant(i32, block)), tid_i32)
+            in_b = arith.cmpi(
+                arith.CmpIPredicate.slt, elem_i32, arith.constant(i32, nnz if is_packed else N)
+            )
 
-            cam_res_tys = [f32] * 12 if compute_cam_grad else []
-            if_in = scf.IfOp(in_b, cam_res_tys, has_else=compute_cam_grad)
+            cam_res_tys = [f32] * 12 if use_smem_cam else []
+            if_in = scf.IfOp(in_b, cam_res_tys, has_else=use_smem_cam)
             with ir.InsertionPoint(if_in.then_block):
-                b_idx = arith.divui(bc, arith.constant(i32, C))
-                idx_i32 = arith.addi(arith.muli(bc, arith.constant(i32, N)), n_i32)
-                bn_i32 = arith.addi(arith.muli(b_idx, arith.constant(i32, N)), n_i32)
-                idx_i = arith.index_cast(idx_ty, idx_i32)
+                if is_packed:
+                    idx_i32 = elem_i32
+                    idx_i = arith.index_cast(idx_ty, idx_i32)
+                    b_idx = memref_d.load(bids_ir, [idx_i])
+                    c_idx = memref_d.load(cids_ir, [idx_i])
+                    n_i32 = memref_d.load(gids_ir, [idx_i])
+                    bc = arith.addi(arith.muli(b_idx, arith.constant(i32, C)), c_idx)
+                    bn_i32 = arith.addi(arith.muli(b_idx, arith.constant(i32, N)), n_i32)
+                else:
+                    bc = bc_grid
+                    n_i32 = elem_i32
+                    b_idx = arith.divui(bc, arith.constant(i32, C))
+                    idx_i32 = arith.addi(arith.muli(bc, arith.constant(i32, N)), n_i32)
+                    bn_i32 = arith.addi(arith.muli(b_idx, arith.constant(i32, N)), n_i32)
+                    idx_i = arith.index_cast(idx_ty, idx_i32)
                 bn_i = arith.index_cast(idx_ty, bn_i32)
                 idx2 = arith.muli(idx_i, c2_idx)
                 rx = memref_d.load(rad_ir, [idx2])
@@ -816,7 +876,7 @@ def _proj_3dgs_bwd_pallas(
                     scf.yield_([c0_i1, c0_f, c0_f, c0_f, c0_f, c0_f, c0_f, c0_f])
 
                 act, vc0, vc1, vc2, vu, vv, vtz_in, v_comp = list(if_vis.results)
-                if_act = scf.IfOp(act, cam_res_tys, has_else=(single_cam or compute_cam_grad))
+                if_act = scf.IfOp(act, cam_res_tys, has_else=(single_cam or use_smem_cam))
                 with ir.InsertionPoint(if_act.then_block):
                     vb = arith.muli(arith.index_cast(idx_ty, bc), arith.constant(idx_ty, 16))
                     R00 = memref_d.load(vm_ir, [vb])
@@ -1337,124 +1397,137 @@ def _proj_3dgs_bwd_pallas(
                             )
 
                     if compute_cam_grad:
-                        scf.yield_(
-                            [
-                                math_d.fma(
-                                    vtx,
-                                    mx,
-                                    arith.mulf(
-                                        c2_f,
-                                        math_d.fma(
-                                            vcc00,
-                                            a00,
-                                            math_d.fma(vcc01, a10, arith.mulf(vcc02, a20)),
-                                        ),
-                                    ),
-                                ),
-                                math_d.fma(
-                                    vtx,
-                                    my,
-                                    arith.mulf(
-                                        c2_f,
-                                        math_d.fma(
-                                            vcc00,
-                                            a01,
-                                            math_d.fma(vcc01, a11, arith.mulf(vcc02, a21)),
-                                        ),
-                                    ),
-                                ),
-                                math_d.fma(
-                                    vtx,
-                                    mz,
-                                    arith.mulf(
-                                        c2_f,
-                                        math_d.fma(
-                                            vcc00,
-                                            a02,
-                                            math_d.fma(vcc01, a12, arith.mulf(vcc02, a22)),
-                                        ),
-                                    ),
-                                ),
+                        cam12_vals = [
+                            math_d.fma(
                                 vtx,
-                                math_d.fma(
-                                    vty,
-                                    mx,
-                                    arith.mulf(
-                                        c2_f,
-                                        math_d.fma(
-                                            vcc01,
-                                            a00,
-                                            math_d.fma(vcc11, a10, arith.mulf(vcc12, a20)),
-                                        ),
+                                mx,
+                                arith.mulf(
+                                    c2_f,
+                                    math_d.fma(
+                                        vcc00,
+                                        a00,
+                                        math_d.fma(vcc01, a10, arith.mulf(vcc02, a20)),
                                     ),
                                 ),
-                                math_d.fma(
-                                    vty,
-                                    my,
-                                    arith.mulf(
-                                        c2_f,
-                                        math_d.fma(
-                                            vcc01,
-                                            a01,
-                                            math_d.fma(vcc11, a11, arith.mulf(vcc12, a21)),
-                                        ),
+                            ),
+                            math_d.fma(
+                                vtx,
+                                my,
+                                arith.mulf(
+                                    c2_f,
+                                    math_d.fma(
+                                        vcc00,
+                                        a01,
+                                        math_d.fma(vcc01, a11, arith.mulf(vcc02, a21)),
                                     ),
                                 ),
-                                math_d.fma(
-                                    vty,
-                                    mz,
-                                    arith.mulf(
-                                        c2_f,
-                                        math_d.fma(
-                                            vcc01,
-                                            a02,
-                                            math_d.fma(vcc11, a12, arith.mulf(vcc12, a22)),
-                                        ),
+                            ),
+                            math_d.fma(
+                                vtx,
+                                mz,
+                                arith.mulf(
+                                    c2_f,
+                                    math_d.fma(
+                                        vcc00,
+                                        a02,
+                                        math_d.fma(vcc01, a12, arith.mulf(vcc02, a22)),
                                     ),
                                 ),
+                            ),
+                            vtx,
+                            math_d.fma(
                                 vty,
-                                math_d.fma(
-                                    vtz,
-                                    mx,
-                                    arith.mulf(
-                                        c2_f,
-                                        math_d.fma(
-                                            vcc02,
-                                            a00,
-                                            math_d.fma(vcc12, a10, arith.mulf(vcc22, a20)),
-                                        ),
+                                mx,
+                                arith.mulf(
+                                    c2_f,
+                                    math_d.fma(
+                                        vcc01,
+                                        a00,
+                                        math_d.fma(vcc11, a10, arith.mulf(vcc12, a20)),
                                     ),
                                 ),
-                                math_d.fma(
-                                    vtz,
-                                    my,
-                                    arith.mulf(
-                                        c2_f,
-                                        math_d.fma(
-                                            vcc02,
-                                            a01,
-                                            math_d.fma(vcc12, a11, arith.mulf(vcc22, a21)),
-                                        ),
+                            ),
+                            math_d.fma(
+                                vty,
+                                my,
+                                arith.mulf(
+                                    c2_f,
+                                    math_d.fma(
+                                        vcc01,
+                                        a01,
+                                        math_d.fma(vcc11, a11, arith.mulf(vcc12, a21)),
                                     ),
                                 ),
-                                math_d.fma(
-                                    vtz,
-                                    mz,
-                                    arith.mulf(
-                                        c2_f,
-                                        math_d.fma(
-                                            vcc02,
-                                            a02,
-                                            math_d.fma(vcc12, a12, arith.mulf(vcc22, a22)),
-                                        ),
+                            ),
+                            math_d.fma(
+                                vty,
+                                mz,
+                                arith.mulf(
+                                    c2_f,
+                                    math_d.fma(
+                                        vcc01,
+                                        a02,
+                                        math_d.fma(vcc11, a12, arith.mulf(vcc12, a22)),
                                     ),
                                 ),
+                            ),
+                            vty,
+                            math_d.fma(
                                 vtz,
-                            ]
-                        )
+                                mx,
+                                arith.mulf(
+                                    c2_f,
+                                    math_d.fma(
+                                        vcc02,
+                                        a00,
+                                        math_d.fma(vcc12, a10, arith.mulf(vcc22, a20)),
+                                    ),
+                                ),
+                            ),
+                            math_d.fma(
+                                vtz,
+                                my,
+                                arith.mulf(
+                                    c2_f,
+                                    math_d.fma(
+                                        vcc02,
+                                        a01,
+                                        math_d.fma(vcc12, a11, arith.mulf(vcc22, a21)),
+                                    ),
+                                ),
+                            ),
+                            math_d.fma(
+                                vtz,
+                                mz,
+                                arith.mulf(
+                                    c2_f,
+                                    math_d.fma(
+                                        vcc02,
+                                        a02,
+                                        math_d.fma(vcc12, a12, arith.mulf(vcc22, a22)),
+                                    ),
+                                ),
+                            ),
+                            vtz,
+                        ]
+                        if is_packed:
+                            assert gvm_ir is not None
+                            vb_i32 = arith.muli(bc, arith.constant(i32, 16))
+                            for ki in range(12):
+                                _emit_atomic_add_elem(
+                                    gvm_ir,
+                                    vb_i32
+                                    if ki == 0
+                                    else arith.addi(vb_i32, arith.constant(i32, ki)),
+                                    cam12_vals[ki],
+                                    True,
+                                )
+                            scf.yield_([])
+                        else:
+                            scf.yield_(cam12_vals)
                     else:
                         scf.yield_([])
-                if single_cam or compute_cam_grad:
+                if single_cam or use_smem_cam:
                     with ir.InsertionPoint(if_act.else_block):
                         if single_cam:
                             bn3 = arith.muli(bn_i, c3_idx)
@@ -1483,9 +1556,9 @@ def _proj_3dgs_bwd_pallas(
                                     arith.extsi(i64, bn_i32), arith.constant(i64, 4)
                                 )
                                 _ptx_st_global_v4_f32(c0_f, c0_f, c0_f, c0_f, gq_ir, bn4_i64)
-                        scf.yield_([c0_f] * 12 if compute_cam_grad else [])
-                scf.yield_(list(if_act.results) if compute_cam_grad else [])
-            if compute_cam_grad:
+                        scf.yield_([c0_f] * 12 if use_smem_cam else [])
+                scf.yield_(list(if_act.results) if use_smem_cam else [])
+            if use_smem_cam:
                 with ir.InsertionPoint(if_in.else_block):
                     scf.yield_([c0_f] * 12)
                 assert s_cam_ir is not None and gvm_ir is not None
@@ -1540,7 +1613,7 @@ def _proj_3dgs_bwd_pallas(
                         )
                     if_nz = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f))
                     with ir.InsertionPoint(if_nz.then_block):
-                        vb_i32 = arith.muli(bc, arith.constant(i32, 16))
+                        vb_i32 = arith.muli(bc_grid, arith.constant(i32, 16))
                         _emit_atomic_add_elem(gvm_ir, arith.addi(vb_i32, tid_i32), acc, True)
                         scf.yield_([])
                     scf.yield_([])
@@ -1550,9 +1623,9 @@ def _proj_3dgs_bwd_pallas(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
-        grid=(B * C, pl.cdiv(N, block)),
+        grid=(1, pl.cdiv(nnz, block)) if is_packed else (B * C, pl.cdiv(N, block)),
         input_output_aliases=aliases,
-        scratch_types=(plgpu.SMEM((8 * 12,), jnp.float32),) if compute_cam_grad else (),
+        scratch_types=(plgpu.SMEM((8 * 12,), jnp.float32),) if use_smem_cam else (),
         num_threads=2,
         uninit_outputs=True,
         compiler_params=_NO_REDUCE,
@@ -1732,6 +1805,184 @@ def _proj_3dgs_pallas_bwd(
 _proj_3dgs_pallas_op.defvjp(_proj_3dgs_pallas_fwd, _proj_3dgs_pallas_bwd)
 
 
+@functools.partial(
+    jax.custom_vjp,
+    nondiff_argnums=(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22),
+)
+def _proj_3dgs_packed_pallas_op(
+    m_f,
+    q_f,
+    s_f,
+    cov_f,
+    vm_f,
+    k_f,
+    op_f,
+    slots,
+    B: int,
+    C: int,
+    N: int,
+    nnz: int,
+    width: int,
+    height: int,
+    eps2d: float,
+    near_plane: float,
+    far_plane: float,
+    radius_clip: float,
+    use_covars: bool,
+    calc_comp: bool,
+    has_opa: bool,
+    is_ortho: bool,
+    compute_cam_grad: bool,
+):
+    del compute_cam_grad
+    return _proj_3dgs_fwd_pallas(
+        m_f,
+        q_f,
+        s_f,
+        cov_f,
+        vm_f,
+        k_f,
+        op_f,
+        B=B,
+        C=C,
+        N=N,
+        width=width,
+        height=height,
+        eps2d=eps2d,
+        near_plane=near_plane,
+        far_plane=far_plane,
+        radius_clip=radius_clip,
+        use_covars=use_covars,
+        calc_comp=calc_comp,
+        has_opa=has_opa,
+        is_ortho=is_ortho,
+        packed_mode=2,
+        slots_1d=slots,
+        nnz=nnz,
+    )
+
+
+def _proj_3dgs_packed_pallas_fwd(
+    m_f,
+    q_f,
+    s_f,
+    cov_f,
+    vm_f,
+    k_f,
+    op_f,
+    slots,
+    B,
+    C,
+    N,
+    nnz,
+    width,
+    height,
+    eps2d,
+    near_plane,
+    far_plane,
+    radius_clip,
+    use_covars,
+    calc_comp,
+    has_opa,
+    is_ortho,
+    compute_cam_grad,
+):
+    del compute_cam_grad
+    out = _proj_3dgs_fwd_pallas(
+        m_f,
+        q_f,
+        s_f,
+        cov_f,
+        vm_f,
+        k_f,
+        op_f,
+        B=B,
+        C=C,
+        N=N,
+        width=width,
+        height=height,
+        eps2d=eps2d,
+        near_plane=near_plane,
+        far_plane=far_plane,
+        radius_clip=radius_clip,
+        use_covars=use_covars,
+        calc_comp=calc_comp,
+        has_opa=has_opa,
+        is_ortho=is_ortho,
+        packed_mode=2,
+        slots_1d=slots,
+        nnz=nnz,
+    )
+    b_ids, c_ids, g_ids, rad, _m2d, _dep, con, cmp_ = out
+    return out, (m_f, q_f, s_f, cov_f, vm_f, k_f, b_ids, c_ids, g_ids, rad, con, cmp_)
+
+
+def _proj_3dgs_packed_pallas_bwd(
+    B,
+    C,
+    N,
+    nnz,
+    width,
+    height,
+    eps2d,
+    near_plane,
+    far_plane,
+    radius_clip,
+    use_covars,
+    calc_comp,
+    has_opa,
+    is_ortho,
+    compute_cam_grad,
+    res,
+    cotangents,
+):
+    del near_plane, far_plane, radius_clip
+    m_f, q_f, s_f, cov_f, vm_f, k_f, b_ids, c_ids, g_ids, rad, con, cmp_ = res
+    _, _, _, _, v_m2d, v_dep, v_con, v_cmp = cotangents
+    gm, gq, gs, gcov, gvm = _proj_3dgs_bwd_pallas(
+        m_f,
+        q_f,
+        s_f,
+        cov_f,
+        vm_f,
+        k_f,
+        rad,
+        con,
+        cmp_,
+        v_m2d.astype(jnp.float32).reshape(-1),
+        v_dep.astype(jnp.float32).reshape(-1),
+        v_con.astype(jnp.float32).reshape(-1),
+        v_cmp.astype(jnp.float32).reshape(-1),
+        B=B,
+        C=C,
+        N=N,
+        width=width,
+        height=height,
+        eps2d=eps2d,
+        use_covars=use_covars,
+        calc_comp=calc_comp,
+        is_ortho=is_ortho,
+        compute_cam_grad=compute_cam_grad,
+        packed_ids=(b_ids, c_ids, g_ids),
+        nnz=nnz,
+    )
+    return (
+        gm,
+        gq if not use_covars else jnp.broadcast_to(jnp.float32(0.0), q_f.shape),
+        gs if not use_covars else jnp.broadcast_to(jnp.float32(0.0), s_f.shape),
+        gcov if use_covars else jnp.broadcast_to(jnp.float32(0.0), cov_f.shape),
+        gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_f.shape),
+        jnp.broadcast_to(jnp.float32(0.0), k_f.shape),
+        jnp.broadcast_to(jnp.float32(0.0), (1,))
+        if not has_opa
+        else jnp.broadcast_to(jnp.float32(0.0), (B * N,)),
+        None,
+    )
+
+
+_proj_3dgs_packed_pallas_op.defvjp(_proj_3dgs_packed_pallas_fwd, _proj_3dgs_packed_pallas_bwd)
+
+
 def fully_fused_projection_pallas(
     means: Array,
     covars: Array | None,
@@ -1749,14 +2000,27 @@ def fully_fused_projection_pallas(
     camera_model: str = "pinhole",
     opacities: Array | None = None,
     compute_cam_grad: bool = True,
+    packed: bool = False,
 ):
-    """Pallas Mosaic GPU fused 3DGS projection matching fully_fused_projection_cute."""
+    """Pallas Mosaic GPU fused 3DGS projection (dense & packed) matching fully_fused_projection_cute."""
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
     C = int(viewmats.shape[-3])
     out_prefix = (*batch_shape, C, N)
     if B * C * N == 0:
+        if packed:
+            return (
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((B * C + 1,), dtype=jnp.int32),
+                jnp.zeros((0, 2), dtype=jnp.int32),
+                jnp.zeros((0, 2), dtype=jnp.float32),
+                jnp.zeros((0,), dtype=jnp.float32),
+                jnp.zeros((0, 3), dtype=jnp.float32),
+                jnp.zeros((0,), dtype=jnp.float32) if calc_compensations else None,
+            )
         return (
             jnp.zeros((*out_prefix, 2), dtype=jnp.int32),
             jnp.zeros((*out_prefix, 2), dtype=jnp.float32),
@@ -1802,6 +2066,87 @@ def fully_fused_projection_pallas(
             jnp.broadcast_to(opacities, (*batch_shape, N)).astype(jnp.float32).reshape(-1)
         )
     )
+
+    if packed:
+        vis_u8 = _proj_3dgs_fwd_pallas(
+            jax.lax.stop_gradient(m_f),
+            jax.lax.stop_gradient(q_f),
+            jax.lax.stop_gradient(s_f),
+            jax.lax.stop_gradient(cov_f),
+            jax.lax.stop_gradient(vm_f),
+            k_f,
+            op_f,
+            B=B,
+            C=C,
+            N=N,
+            width=int(width),
+            height=int(height),
+            eps2d=float(eps2d),
+            near_plane=float(near_plane),
+            far_plane=float(far_plane),
+            radius_clip=float(radius_clip),
+            use_covars=use_covars,
+            calc_comp=bool(calc_compensations),
+            has_opa=has_opa,
+            is_ortho=is_ortho,
+            packed_mode=1,
+        )
+        slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
+        indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
+        if isinstance(slots, jax.core.Tracer):
+            raise ValueError(
+                "fully_fused_projection(..., packed=True) has data-dependent output length "
+                "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
+            )
+        nnz = int(slots[-1])
+        if nnz == 0:
+            return (
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                indptr,
+                jnp.zeros((0, 2), dtype=jnp.int32),
+                jnp.zeros((0, 2), dtype=jnp.float32),
+                jnp.zeros((0,), dtype=jnp.float32),
+                jnp.zeros((0, 3), dtype=jnp.float32),
+                jnp.zeros((0,), dtype=jnp.float32) if calc_compensations else None,
+            )
+        b_ids, c_ids, g_ids, rad, m2d, dep, con, cmp_ = _proj_3dgs_packed_pallas_op(
+            m_f,
+            q_f,
+            s_f,
+            cov_f,
+            vm_f,
+            k_f,
+            op_f,
+            slots,
+            B,
+            C,
+            N,
+            nnz,
+            int(width),
+            int(height),
+            float(eps2d),
+            float(near_plane),
+            float(far_plane),
+            float(radius_clip),
+            use_covars,
+            bool(calc_compensations),
+            has_opa,
+            is_ortho,
+            bool(compute_cam_grad),
+        )
+        return (
+            b_ids,
+            c_ids,
+            g_ids,
+            indptr,
+            rad.reshape(nnz, 2),
+            m2d.reshape(nnz, 2),
+            dep.reshape(nnz),
+            con.reshape(nnz, 3),
+            cmp_.reshape(nnz) if calc_compensations else None,
+        )
 
     rad, m2d, dep, con, cmp_ = _proj_3dgs_pallas_op(
         m_f,
@@ -1855,11 +2200,17 @@ def _proj_2dgs_fwd_pallas(
     near_plane: float,
     far_plane: float,
     radius_clip: float,
+    packed_mode: int = 0,
+    slots_1d: Array | None = None,
+    nnz: int = 0,
 ):
     n_total = B * C * N
     block = 128
+    slots_arg = jnp.zeros((1,), dtype=jnp.int32) if slots_1d is None else slots_1d
 
-    def kernel(m_ref, q_ref, s_ref, vm_ref, k_ref, o_rad, o_m2d, o_dep, o_rt, o_nor):
+    def kernel(*k_args):
+        m_ref, q_ref, s_ref, vm_ref, k_ref, sl_ref = k_args[:6]
+        out_refs = k_args[6:]
         bc = mgpu_program_id(0)
         nb = mgpu_program_id(1)
         b_idx = bc // jnp.int32(C)
@@ -1950,44 +2301,92 @@ def _proj_2dgs_fwd_pallas(
         )
 
         z0 = jnp.float32(0.0)
-        mgpu_store(
-            o_rad,
-            idx * jnp.int32(2),
-            jnp.where(valid, rxf.astype(jnp.int32), jnp.int32(0)),
-            mask=in_b,
-        )
-        mgpu_store(
-            o_rad,
-            idx * jnp.int32(2) + jnp.int32(1),
-            jnp.where(valid, ryf.astype(jnp.int32), jnp.int32(0)),
-            mask=in_b,
-        )
-        mgpu_store(o_m2d, idx * jnp.int32(2), jnp.where(valid, mean_x, z0), mask=in_b)
-        mgpu_store(
-            o_m2d, idx * jnp.int32(2) + jnp.int32(1), jnp.where(valid, mean_y, z0), mask=in_b
-        )
-        mgpu_store(o_dep, idx, jnp.where(valid, mc2, z0), mask=in_b)
         ms = (M00, M01, M02, M10, M11, M12, M20, M21, M22)
-        for j in range(9):
+        if packed_mode == 1:
             mgpu_store(
-                o_rt, idx * jnp.int32(9) + jnp.int32(j), jnp.where(valid, ms[j], z0), mask=in_b
+                out_refs[0],
+                idx,
+                jnp.where(valid, jnp.int32(1), jnp.int32(0)).astype(jnp.int8),
+                mask=in_b,
             )
-        mgpu_store(o_nor, idx * jnp.int32(3), jnp.where(valid, nor0, z0), mask=in_b)
-        mgpu_store(o_nor, idx * jnp.int32(3) + jnp.int32(1), jnp.where(valid, nor1, z0), mask=in_b)
-        mgpu_store(o_nor, idx * jnp.int32(3) + jnp.int32(2), jnp.where(valid, nor2, z0), mask=in_b)
+        elif packed_mode == 2:
+            o_bids, o_cids, o_gids, o_rad, o_m2d, o_dep, o_rt, o_nor = out_refs
+            slot = mgpu_load(sl_ref, idx, mask=valid, other=jnp.int32(1)) - jnp.int32(1)
+            c_idx_v = bc - b_idx * jnp.int32(C)
+            b_vec = jnp.broadcast_to(b_idx, (block,))
+            c_vec = jnp.broadcast_to(c_idx_v, (block,))
+            mgpu_store(o_bids, slot, b_vec, mask=valid)
+            mgpu_store(o_cids, slot, c_vec, mask=valid)
+            mgpu_store(o_gids, slot, n, mask=valid)
+            mgpu_store(o_rad, slot * jnp.int32(2), rxf.astype(jnp.int32), mask=valid)
+            mgpu_store(o_rad, slot * jnp.int32(2) + jnp.int32(1), ryf.astype(jnp.int32), mask=valid)
+            mgpu_store(o_m2d, slot * jnp.int32(2), mean_x, mask=valid)
+            mgpu_store(o_m2d, slot * jnp.int32(2) + jnp.int32(1), mean_y, mask=valid)
+            mgpu_store(o_dep, slot, mc2, mask=valid)
+            for j in range(9):
+                mgpu_store(o_rt, slot * jnp.int32(9) + jnp.int32(j), ms[j], mask=valid)
+            mgpu_store(o_nor, slot * jnp.int32(3), nor0, mask=valid)
+            mgpu_store(o_nor, slot * jnp.int32(3) + jnp.int32(1), nor1, mask=valid)
+            mgpu_store(o_nor, slot * jnp.int32(3) + jnp.int32(2), nor2, mask=valid)
+        else:
+            o_rad, o_m2d, o_dep, o_rt, o_nor = out_refs
+            mgpu_store(
+                o_rad,
+                idx * jnp.int32(2),
+                jnp.where(valid, rxf.astype(jnp.int32), jnp.int32(0)),
+                mask=in_b,
+            )
+            mgpu_store(
+                o_rad,
+                idx * jnp.int32(2) + jnp.int32(1),
+                jnp.where(valid, ryf.astype(jnp.int32), jnp.int32(0)),
+                mask=in_b,
+            )
+            mgpu_store(o_m2d, idx * jnp.int32(2), jnp.where(valid, mean_x, z0), mask=in_b)
+            mgpu_store(
+                o_m2d, idx * jnp.int32(2) + jnp.int32(1), jnp.where(valid, mean_y, z0), mask=in_b
+            )
+            mgpu_store(o_dep, idx, jnp.where(valid, mc2, z0), mask=in_b)
+            for j in range(9):
+                mgpu_store(
+                    o_rt, idx * jnp.int32(9) + jnp.int32(j), jnp.where(valid, ms[j], z0), mask=in_b
+                )
+            mgpu_store(o_nor, idx * jnp.int32(3), jnp.where(valid, nor0, z0), mask=in_b)
+            mgpu_store(
+                o_nor, idx * jnp.int32(3) + jnp.int32(1), jnp.where(valid, nor1, z0), mask=in_b
+            )
+            mgpu_store(
+                o_nor, idx * jnp.int32(3) + jnp.int32(2), jnp.where(valid, nor2, z0), mask=in_b
+            )
 
-    return mgpu_call(
-        kernel,
-        out_shape=(
+    if packed_mode == 1:
+        out_shape: Any = jax.ShapeDtypeStruct((n_total,), jnp.int8)
+    elif packed_mode == 2:
+        out_shape = (
+            jax.ShapeDtypeStruct((nnz,), jnp.int32),
+            jax.ShapeDtypeStruct((nnz,), jnp.int32),
+            jax.ShapeDtypeStruct((nnz,), jnp.int32),
+            jax.ShapeDtypeStruct((nnz * 2,), jnp.int32),
+            jax.ShapeDtypeStruct((nnz * 2,), jnp.float32),
+            jax.ShapeDtypeStruct((nnz,), jnp.float32),
+            jax.ShapeDtypeStruct((nnz * 9,), jnp.float32),
+            jax.ShapeDtypeStruct((nnz * 3,), jnp.float32),
+        )
+    else:
+        out_shape = (
             jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
             jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
             jax.ShapeDtypeStruct((n_total,), jnp.float32),
             jax.ShapeDtypeStruct((n_total * 9,), jnp.float32),
             jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
-        ),
+        )
+
+    return mgpu_call(
+        kernel,
+        out_shape=out_shape,
         grid=(B * C, pl.cdiv(N, block)),
         compiler_params=_NO_REDUCE,
-    )(m_f, q_f, s_f, vm_f, k_f)
+    )(m_f, q_f, s_f, vm_f, k_f, slots_arg)
 
 
 def _proj_2dgs_bwd_pallas(
@@ -2008,10 +2407,14 @@ def _proj_2dgs_bwd_pallas(
     C: int,
     N: int,
     compute_cam_grad: bool = True,
+    packed_ids: tuple[Array, Array, Array] | None = None,
+    nnz: int = 0,
 ):
     bn_count = max(B * N, 1)
     bc_count = max(B * C, 1)
-    single_cam = C == 1
+    is_packed = packed_ids is not None
+    single_cam = (C == 1) and (not is_packed)
+    use_smem_cam = compute_cam_grad and (not is_packed)
     block = 128
 
     out_specs: list[tuple[str, int]] = [
@@ -2021,7 +2424,25 @@ def _proj_2dgs_bwd_pallas(
     ]
     if compute_cam_grad:
         out_specs.append(("gvm", bc_count * 16))
-    ro_args = (m_f, q_f, s_f, vm_f, k_f, rad_f, rt_f, m2d_f, v_m2d_f, v_dep_f, v_rt_f, v_nor_f)
+    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
+    b_ids_a, c_ids_a, g_ids_a = packed_ids if packed_ids is not None else (d_i32, d_i32, d_i32)
+    ro_args = (
+        m_f,
+        q_f,
+        s_f,
+        vm_f,
+        k_f,
+        rad_f,
+        rt_f,
+        m2d_f,
+        v_m2d_f,
+        v_dep_f,
+        v_rt_f,
+        v_nor_f,
+        b_ids_a,
+        c_ids_a,
+        g_ids_a,
+    )
     n_ro = len(ro_args)
     n_out = len(out_specs)
     zero_out_indices = [
@@ -2049,30 +2470,57 @@ def _proj_2dgs_bwd_pallas(
             vdep_r,
             vrt_r,
             vnor_r,
+            bids_r,
+            cids_r,
+            gids_r,
         ) = k_args[:n_ro]
         out_refs = k_args[n_ro + n_zb : n_ro + n_zb + n_out]
-        s_cam_ref = k_args[n_ro + n_zb + n_out] if compute_cam_grad else None
+        s_cam_ref = k_args[n_ro + n_zb + n_out] if use_smem_cam else None
         g_refs = {name: ref for (name, _), ref in zip(out_specs, out_refs, strict=True)}
         gm_ref = g_refs["gm"]
         gq_ref = g_refs["gq"]
         gs_ref = g_refs["gs"]
         gvm_ref = g_refs.get("gvm")
-        bc = mgpu_program_id(0)
-        nb = mgpu_program_id(1)
-        b_idx = bc // jnp.int32(C)
-        n = nb * jnp.int32(block) + mgpu_arange(block, jnp.int32)
-        in_b = n < jnp.int32(N)
-        idx = bc * jnp.int32(N) + n
-        bn = b_idx * jnp.int32(N) + n
+        if is_packed:
+            nb = mgpu_program_id(1)
+            idx = nb * jnp.int32(block) + mgpu_arange(block, jnp.int32)
+            in_b = idx < jnp.int32(nnz)
+            b_idx = mgpu_load(bids_r, idx, mask=in_b, other=jnp.int32(0))
+            c_idx = mgpu_load(cids_r, idx, mask=in_b, other=jnp.int32(0))
+            n = mgpu_load(gids_r, idx, mask=in_b, other=jnp.int32(0))
+            bc = b_idx * jnp.int32(C) + c_idx
+            bn = b_idx * jnp.int32(N) + n
+        else:
+            bc = mgpu_program_id(0)
+            nb = mgpu_program_id(1)
+            b_idx = bc // jnp.int32(C)
+            n = nb * jnp.int32(block) + mgpu_arange(block, jnp.int32)
+            in_b = n < jnp.int32(N)
+            idx = bc * jnp.int32(N) + n
+            bn = b_idx * jnp.int32(N) + n
 
         rx = mgpu_load(rad_ref, idx * jnp.int32(2), mask=in_b, other=jnp.int32(0))
         ry = mgpu_load(rad_ref, idx * jnp.int32(2) + jnp.int32(1), mask=in_b, other=jnp.int32(0))
         act = in_b & (rx > 0) & (ry > 0)
 
         vb = bc * jnp.int32(16)
-        R00, R01, R02, t0 = vm_ref[vb], vm_ref[vb + 1], vm_ref[vb + 2], vm_ref[vb + 3]
-        R10, R11, R12, t1 = vm_ref[vb + 4], vm_ref[vb + 5], vm_ref[vb + 6], vm_ref[vb + 7]
-        R20, R21, R22, t2 = vm_ref[vb + 8], vm_ref[vb + 9], vm_ref[vb + 10], vm_ref[vb + 11]
+        if is_packed:
+            R00 = mgpu_load(vm_ref, vb, mask=act, other=jnp.float32(0.0))
+            R01 = mgpu_load(vm_ref, vb + jnp.int32(1), mask=act, other=jnp.float32(0.0))
+            R02 = mgpu_load(vm_ref, vb + jnp.int32(2), mask=act, other=jnp.float32(0.0))
+            t0 = mgpu_load(vm_ref, vb + jnp.int32(3), mask=act, other=jnp.float32(0.0))
+            R10 = mgpu_load(vm_ref, vb + jnp.int32(4), mask=act, other=jnp.float32(0.0))
+            R11 = mgpu_load(vm_ref, vb + jnp.int32(5), mask=act, other=jnp.float32(0.0))
+            R12 = mgpu_load(vm_ref, vb + jnp.int32(6), mask=act, other=jnp.float32(0.0))
+            t1 = mgpu_load(vm_ref, vb + jnp.int32(7), mask=act, other=jnp.float32(0.0))
+            R20 = mgpu_load(vm_ref, vb + jnp.int32(8), mask=act, other=jnp.float32(0.0))
+            R21 = mgpu_load(vm_ref, vb + jnp.int32(9), mask=act, other=jnp.float32(0.0))
+            R22 = mgpu_load(vm_ref, vb + jnp.int32(10), mask=act, other=jnp.float32(0.0))
+            t2 = mgpu_load(vm_ref, vb + jnp.int32(11), mask=act, other=jnp.float32(0.0))
+        else:
+            R00, R01, R02, t0 = vm_ref[vb], vm_ref[vb + 1], vm_ref[vb + 2], vm_ref[vb + 3]
+            R10, R11, R12, t1 = vm_ref[vb + 4], vm_ref[vb + 5], vm_ref[vb + 6], vm_ref[vb + 7]
+            R20, R21, R22, t2 = vm_ref[vb + 8], vm_ref[vb + 9], vm_ref[vb + 10], vm_ref[vb + 11]
 
         mx = mgpu_load(m_ref, bn * jnp.int32(3), mask=act, other=jnp.float32(0.0))
         my = mgpu_load(m_ref, bn * jnp.int32(3) + jnp.int32(1), mask=act, other=jnp.float32(0.0))
@@ -2155,9 +2603,20 @@ def _proj_2dgs_bwd_pallas(
         )
 
         kb = bc * jnp.int32(9)
-        k00, k01, k02 = k_ref[kb], k_ref[kb + 1], k_ref[kb + 2]
-        k10, k11, k12 = k_ref[kb + 3], k_ref[kb + 4], k_ref[kb + 5]
-        k20, k21, k22 = k_ref[kb + 6], k_ref[kb + 7], k_ref[kb + 8]
+        if is_packed:
+            k00 = mgpu_load(k_ref, kb, mask=act, other=jnp.float32(0.0))
+            k01 = mgpu_load(k_ref, kb + jnp.int32(1), mask=act, other=jnp.float32(0.0))
+            k02 = mgpu_load(k_ref, kb + jnp.int32(2), mask=act, other=jnp.float32(0.0))
+            k10 = mgpu_load(k_ref, kb + jnp.int32(3), mask=act, other=jnp.float32(0.0))
+            k11 = mgpu_load(k_ref, kb + jnp.int32(4), mask=act, other=jnp.float32(0.0))
+            k12 = mgpu_load(k_ref, kb + jnp.int32(5), mask=act, other=jnp.float32(0.0))
+            k20 = mgpu_load(k_ref, kb + jnp.int32(6), mask=act, other=jnp.float32(0.0))
+            k21 = mgpu_load(k_ref, kb + jnp.int32(7), mask=act, other=jnp.float32(0.0))
+            k22 = mgpu_load(k_ref, kb + jnp.int32(8), mask=act, other=jnp.float32(0.0))
+        else:
+            k00, k01, k02 = k_ref[kb], k_ref[kb + 1], k_ref[kb + 2]
+            k10, k11, k12 = k_ref[kb + 3], k_ref[kb + 4], k_ref[kb + 5]
+            k20, k21, k22 = k_ref[kb + 6], k_ref[kb + 7], k_ref[kb + 8]
 
         vu0 = k00 * vM00 + k10 * vM10 + k20 * vM20
         vu1 = k01 * vM00 + k11 * vM10 + k21 * vM20
@@ -2202,7 +2661,11 @@ def _proj_2dgs_bwd_pallas(
                 vmc2 * mz + vu2 * w20 + vv2 * w21 + vn2 * w22,
                 vmc2,
             )
-            _mgpu_reduce_add_cam12(gvm_ref, vb, act, vr_list, s_cam_ref)
+            if is_packed:
+                for ki in range(12):
+                    mgpu_atomic_add(gvm_ref, vb + jnp.int32(ki), vr_list[ki], mask=act)
+            else:
+                _mgpu_reduce_add_cam12(gvm_ref, vb, act, vr_list, s_cam_ref)
 
         vw00 = R00 * vu0 + R10 * vu1 + R20 * vu2
         vw10 = R01 * vu0 + R11 * vu1 + R21 * vu2
@@ -2264,9 +2727,9 @@ def _proj_2dgs_bwd_pallas(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
-        grid=(B * C, pl.cdiv(N, block)),
+        grid=(1, pl.cdiv(nnz, block)) if is_packed else (B * C, pl.cdiv(N, block)),
         input_output_aliases=aliases,
-        scratch_types=(plgpu.SMEM((4 * 12,), jnp.float32),) if compute_cam_grad else (),
+        scratch_types=(plgpu.SMEM((4 * 12,), jnp.float32),) if use_smem_cam else (),
         uninit_outputs=True,
         compiler_params=_NO_REDUCE,
     )(*ro_args, *zero_bufs)
@@ -2396,6 +2859,137 @@ def _proj_2dgs_pallas_bwd(
 _proj_2dgs_pallas_op.defvjp(_proj_2dgs_pallas_fwd, _proj_2dgs_pallas_bwd)
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15))
+def _proj_2dgs_packed_pallas_op(
+    m_f,
+    q_f,
+    s_f,
+    vm_f,
+    k_f,
+    slots,
+    B: int,
+    C: int,
+    N: int,
+    nnz: int,
+    width: int,
+    height: int,
+    near_plane: float,
+    far_plane: float,
+    radius_clip: float,
+    compute_cam_grad: bool,
+):
+    del compute_cam_grad
+    return _proj_2dgs_fwd_pallas(
+        m_f,
+        q_f,
+        s_f,
+        vm_f,
+        k_f,
+        B=B,
+        C=C,
+        N=N,
+        width=width,
+        height=height,
+        near_plane=near_plane,
+        far_plane=far_plane,
+        radius_clip=radius_clip,
+        packed_mode=2,
+        slots_1d=slots,
+        nnz=nnz,
+    )
+
+
+def _proj_2dgs_packed_pallas_fwd(
+    m_f,
+    q_f,
+    s_f,
+    vm_f,
+    k_f,
+    slots,
+    B,
+    C,
+    N,
+    nnz,
+    width,
+    height,
+    near_plane,
+    far_plane,
+    radius_clip,
+    compute_cam_grad,
+):
+    del compute_cam_grad
+    out = _proj_2dgs_fwd_pallas(
+        m_f,
+        q_f,
+        s_f,
+        vm_f,
+        k_f,
+        B=B,
+        C=C,
+        N=N,
+        width=width,
+        height=height,
+        near_plane=near_plane,
+        far_plane=far_plane,
+        radius_clip=radius_clip,
+        packed_mode=2,
+        slots_1d=slots,
+        nnz=nnz,
+    )
+    b_ids, c_ids, g_ids, rad, m2d, _dep, rt, _nor = out
+    return out, (m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, rad, rt, m2d)
+
+
+def _proj_2dgs_packed_pallas_bwd(
+    B,
+    C,
+    N,
+    nnz,
+    width,
+    height,
+    near_plane,
+    far_plane,
+    radius_clip,
+    compute_cam_grad,
+    res,
+    cotangents,
+):
+    del width, height, near_plane, far_plane, radius_clip
+    m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, rad, rt, m2d = res
+    _, _, _, _, v_m2d, v_dep, v_rt, v_nor = cotangents
+    gm, gq, gs, gvm = _proj_2dgs_bwd_pallas(
+        m_f,
+        q_f,
+        s_f,
+        vm_f,
+        k_f,
+        rad,
+        rt,
+        m2d,
+        v_m2d.astype(jnp.float32).reshape(-1),
+        v_dep.astype(jnp.float32).reshape(-1),
+        v_rt.astype(jnp.float32).reshape(-1),
+        v_nor.astype(jnp.float32).reshape(-1),
+        B=B,
+        C=C,
+        N=N,
+        compute_cam_grad=compute_cam_grad,
+        packed_ids=(b_ids, c_ids, g_ids),
+        nnz=nnz,
+    )
+    return (
+        gm,
+        gq,
+        gs,
+        gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_f.shape),
+        jnp.broadcast_to(jnp.float32(0.0), k_f.shape),
+        None,
+    )
+
+
+_proj_2dgs_packed_pallas_op.defvjp(_proj_2dgs_packed_pallas_fwd, _proj_2dgs_packed_pallas_bwd)
+
+
 def fully_fused_projection_2dgs_pallas(
     means: Array,
     quats: Array,
@@ -2408,14 +3002,27 @@ def fully_fused_projection_2dgs_pallas(
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
     compute_cam_grad: bool = True,
-) -> tuple[Array, Array, Array, Array, Array]:
-    """Pallas Mosaic GPU fused 2DGS projection matching fully_fused_projection_2dgs_cute."""
+    packed: bool = False,
+):
+    """Pallas Mosaic GPU fused 2DGS projection (dense & packed) matching fully_fused_projection_2dgs_cute."""
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
     C = int(viewmats.shape[-3])
     out_prefix = (*batch_shape, C, N)
     if B * C * N == 0:
+        if packed:
+            return (
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((B * C + 1,), dtype=jnp.int32),
+                jnp.zeros((0, 2), dtype=jnp.int32),
+                jnp.zeros((0, 2), dtype=jnp.float32),
+                jnp.zeros((0,), dtype=jnp.float32),
+                jnp.zeros((0, 3, 3), dtype=jnp.float32),
+                jnp.zeros((0, 3), dtype=jnp.float32),
+            )
         return (
             jnp.zeros((*out_prefix, 2), dtype=jnp.int32),
             jnp.zeros((*out_prefix, 2), dtype=jnp.float32),
@@ -2424,12 +3031,85 @@ def fully_fused_projection_2dgs_pallas(
             jnp.zeros((*out_prefix, 3), dtype=jnp.float32),
         )
 
+    m_f = means.astype(jnp.float32).reshape(-1)
+    q_f = quats.astype(jnp.float32).reshape(-1)
+    s_f = scales.astype(jnp.float32).reshape(-1)
+    vm_f = viewmats.astype(jnp.float32).reshape(-1)
+    k_f = Ks.astype(jnp.float32).reshape(-1)
+
+    if packed:
+        vis_u8 = _proj_2dgs_fwd_pallas(
+            jax.lax.stop_gradient(m_f),
+            jax.lax.stop_gradient(q_f),
+            jax.lax.stop_gradient(s_f),
+            jax.lax.stop_gradient(vm_f),
+            k_f,
+            B=B,
+            C=C,
+            N=N,
+            width=int(width),
+            height=int(height),
+            near_plane=float(near_plane),
+            far_plane=float(far_plane),
+            radius_clip=float(radius_clip),
+            packed_mode=1,
+        )
+        slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
+        indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
+        if isinstance(slots, jax.core.Tracer):
+            raise ValueError(
+                "fully_fused_projection_2dgs(..., packed=True) has data-dependent output length "
+                "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
+            )
+        nnz = int(slots[-1])
+        if nnz == 0:
+            return (
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                jnp.zeros((0,), dtype=jnp.int32),
+                indptr,
+                jnp.zeros((0, 2), dtype=jnp.int32),
+                jnp.zeros((0, 2), dtype=jnp.float32),
+                jnp.zeros((0,), dtype=jnp.float32),
+                jnp.zeros((0, 3, 3), dtype=jnp.float32),
+                jnp.zeros((0, 3), dtype=jnp.float32),
+            )
+        b_ids, c_ids, g_ids, rad, m2d, dep, rt, nor = _proj_2dgs_packed_pallas_op(
+            m_f,
+            q_f,
+            s_f,
+            vm_f,
+            k_f,
+            slots,
+            B,
+            C,
+            N,
+            nnz,
+            int(width),
+            int(height),
+            float(near_plane),
+            float(far_plane),
+            float(radius_clip),
+            bool(compute_cam_grad),
+        )
+        return (
+            b_ids,
+            c_ids,
+            g_ids,
+            indptr,
+            rad.reshape(nnz, 2),
+            m2d.reshape(nnz, 2),
+            dep.reshape(nnz),
+            rt.reshape(nnz, 3, 3),
+            nor.reshape(nnz, 3),
+        )
+
     rad, m2d, dep, rt, nor = _proj_2dgs_pallas_op(
-        means.astype(jnp.float32).reshape(-1),
-        quats.astype(jnp.float32).reshape(-1),
-        scales.astype(jnp.float32).reshape(-1),
-        viewmats.astype(jnp.float32).reshape(-1),
-        Ks.astype(jnp.float32).reshape(-1),
+        m_f,
+        q_f,
+        s_f,
+        vm_f,
+        k_f,
         B,
         C,
         N,

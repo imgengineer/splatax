@@ -140,7 +140,12 @@ def _mlir_reaches_rect(
 def _subtile_shape(tile_size: int, target_h: int, target_w: int) -> tuple[int, int, int, int]:
     sub_h = min(tile_size, target_h)
     sub_w = min(tile_size, target_w)
-    return sub_h, sub_w, tile_size // sub_h, tile_size // sub_w
+    return (
+        sub_h,
+        sub_w,
+        (tile_size + sub_h - 1) // sub_h,
+        (tile_size + sub_w - 1) // sub_w,
+    )
 
 
 def _aos_stride_3dgs(cdim: int) -> int:
@@ -2154,9 +2159,17 @@ def _forward_3dgs_pallas(
         idx_flat = mgpu_arange(vec_n, jnp.int32)
         ly = idx_flat // jnp.int32(sub_w)
         lx = idx_flat % jnp.int32(sub_w)
-        ys = ty * jnp.int32(tile_size) + sub_y * jnp.int32(sub_h) + ly
-        xs = tx * jnp.int32(tile_size) + sub_x * jnp.int32(sub_w) + lx
-        in_img = (idx_flat < jnp.int32(n_pix)) & (ys < jnp.int32(height)) & (xs < jnp.int32(width))
+        tile_ly = sub_y * jnp.int32(sub_h) + ly
+        tile_lx = sub_x * jnp.int32(sub_w) + lx
+        ys = ty * jnp.int32(tile_size) + tile_ly
+        xs = tx * jnp.int32(tile_size) + tile_lx
+        in_img = (
+            (idx_flat < jnp.int32(n_pix))
+            & (tile_ly < jnp.int32(tile_size))
+            & (tile_lx < jnp.int32(tile_size))
+            & (ys < jnp.int32(height))
+            & (xs < jnp.int32(width))
+        )
         pix_idx = (img_id * jnp.int32(height) + ys) * jnp.int32(width) + xs
         px_f = xs.astype(jnp.float32) + jnp.float32(0.5)
         py_f = ys.astype(jnp.float32) + jnp.float32(0.5)
@@ -2417,9 +2430,17 @@ def _backward_3dgs_pallas(
         idx_flat = mgpu_arange(vec_n, jnp.int32)
         ly = idx_flat // jnp.int32(sub_w)
         lx = idx_flat % jnp.int32(sub_w)
-        ys = ty * jnp.int32(tile_size) + sub_y * jnp.int32(sub_h) + ly
-        xs = tx * jnp.int32(tile_size) + sub_x * jnp.int32(sub_w) + lx
-        in_img = (idx_flat < jnp.int32(n_pix)) & (ys < jnp.int32(height)) & (xs < jnp.int32(width))
+        tile_ly = sub_y * jnp.int32(sub_h) + ly
+        tile_lx = sub_x * jnp.int32(sub_w) + lx
+        ys = ty * jnp.int32(tile_size) + tile_ly
+        xs = tx * jnp.int32(tile_size) + tile_lx
+        in_img = (
+            (idx_flat < jnp.int32(n_pix))
+            & (tile_ly < jnp.int32(tile_size))
+            & (tile_lx < jnp.int32(tile_size))
+            & (ys < jnp.int32(height))
+            & (xs < jnp.int32(width))
+        )
         pix_idx = (img_id * jnp.int32(height) + ys) * jnp.int32(width) + xs
         px_f = xs.astype(jnp.float32) + jnp.float32(0.5)
         py_f = ys.astype(jnp.float32) + jnp.float32(0.5)

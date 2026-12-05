@@ -28,8 +28,47 @@ def _split_rng_key_jit(cur: Array) -> tuple[Array, Array]:
 
 
 @jax.jit
-def _rng_key_to_u32_jit(key: Array) -> Array:
-    return jax.random.bits(key, (), dtype=jnp.uint32)
+def _rng_key_to_u32x2_jit(key: Array) -> Array:
+    return jax.random.bits(key, (2,), dtype=jnp.uint32)
+
+
+_TF2X32_ROT = (13, 15, 26, 6, 17, 29, 16, 24)
+
+
+def _threefry2x32_16(k0: Any, k1: Any, x0: Any, x1: Any, xp: Any) -> tuple[Any, Any]:
+    """16-round pure-uint32 Threefry-2x32 counter PRNG (bit-identical in NumPy and JAX)."""
+    u32 = xp.uint32
+    k2 = k0 ^ k1 ^ u32(0x1BD11BDA)
+    ks = (k0, k1, k2)
+    x0 = x0 + k0
+    x1 = x1 + k1
+    for r in range(16):
+        rot = _TF2X32_ROT[r & 7]
+        x0 = x0 + x1
+        x1 = ((x1 << u32(rot)) | (x1 >> u32(32 - rot))) ^ x0
+        if (r & 3) == 3:
+            s = (r + 1) >> 2
+            x0 = x0 + ks[s % 3]
+            x1 = x1 + ks[(s + 1) % 3] + u32(s)
+    return x0, x1
+
+
+def _split_noise_3(k0: Any, k1: Any, parent_idx: Any, child_id: Any, xp: Any) -> Any:
+    """Zero-alloc counter-based N(0, 1) noise ``[..., 3]`` indexed by ``(parent_idx, child_id)``."""
+    u32, f32 = xp.uint32, xp.float32
+    c = (parent_idx.astype(u32) << u32(1)) | child_id.astype(u32)
+    r0, r1 = _threefry2x32_16(k0, k1, c, u32(0), xp)
+    r2, r3 = _threefry2x32_16(k0, k1, c, u32(1), xp)
+    inv = f32(2.0**-24)
+    u0 = ((r0 >> u32(8)).astype(f32) + f32(0.5)) * inv
+    u1 = ((r1 >> u32(8)).astype(f32) + f32(0.5)) * inv
+    u2 = ((r2 >> u32(8)).astype(f32) + f32(0.5)) * inv
+    u3 = ((r3 >> u32(8)).astype(f32) + f32(0.5)) * inv
+    two_pi = f32(2.0 * np.pi)
+    m0 = xp.sqrt(f32(-2.0) * xp.log(u0))
+    m1 = xp.sqrt(f32(-2.0) * xp.log(u2))
+    a0, a1 = two_pi * u1, two_pi * u3
+    return xp.stack([m0 * xp.cos(a0), m0 * xp.sin(a0), m1 * xp.cos(a1)], axis=-1)
 
 
 def _next_rng_key(state: MutableMapping[str, Any], key: Array | None = None) -> Array:
@@ -44,7 +83,7 @@ def _next_rng_key(state: MutableMapping[str, Any], key: Array | None = None) -> 
 
 
 def _key_seed(key: Array) -> int:
-    return int(_rng_key_to_u32_jit(key))
+    return int(_rng_key_to_u32x2_jit(key)[0])
 
 
 def _array_device(ref: Any) -> Any | None:
@@ -439,7 +478,8 @@ def refine_default_host_arrays(
     refine_scale2d_stop_iter: int,
     reset_every: int,
     revised_opacity: bool,
-    rng_seed: int,
+    rng_seed: int = 0,
+    rng_key: Array | None = None,
 ) -> tuple[
     dict[str, np.ndarray],
     dict[str, np.ndarray],
@@ -501,8 +541,11 @@ def refine_default_host_arrays(
 
             scales_sel = np.exp(p_cur["scales"][split_sel].astype(np.float32))
             rotmats = _np_quat_to_rotmat(p_cur["quats"][split_sel])
-            rng = np.random.default_rng(rng_seed)
-            z = rng.standard_normal((2, ns, 3)).astype(np.float32)
+            key_dev = jax.random.key(rng_seed) if rng_key is None else rng_key
+            kb = np.asarray(_rng_key_to_u32x2_jit(key_dev), dtype=np.uint32)
+            z0 = _split_noise_3(kb[0], kb[1], split_sel, np.zeros_like(split_sel), np)
+            z1 = _split_noise_3(kb[0], kb[1], split_sel, np.ones_like(split_sel), np)
+            z = np.stack([z0, z1], axis=0)
             samples = np.einsum("nij,bnj->bni", rotmats, scales_sel[None, :, :] * z, optimize=True)
             log_scales_child = np.log(scales_sel / np.float32(1.6)).astype(np.float32)
 
@@ -620,8 +663,8 @@ def _gpu_default_refine_code(
     prune_too_big: Array,
     *,
     revised_opacity: bool,
-) -> Array:
-    """Decide a DefaultStrategy refine per bucket row: a ``uint8`` code of ``_REFINE_*`` bits.
+) -> tuple[Array, Array]:
+    """Decide a DefaultStrategy refine per bucket row and return ``(code, [n_dupli, n_split, n_prune])``.
 
     Rows from ``n`` on are inactive and come out as pruned. The 3D scale thresholds are already
     multiplied by the scene scale, and ``radii`` is ``None`` outside the screen-size window.
@@ -645,13 +688,24 @@ def _gpu_default_refine_code(
     # A duplicate is pruned with its original, and the two children of a split row together.
     child_opa = _revised_split_opacity(opacities) if revised_opacity else opacities
     child_max_scale = jnp.max(jnp.exp(jnp.log(scale / 1.6)), axis=-1)
+    act_dupli = active & is_dupli
+    act_split = active & is_split
+    prune_self = is_prune(opacities, max_scale)
+    prune_child = is_prune(child_opa, child_max_scale)
     code = (
-        (active & is_dupli) * _REFINE_DUPLICATE
-        + (active & is_split) * _REFINE_SPLIT
-        + (is_prune(opacities, max_scale) | ~active) * _REFINE_PRUNE
-        + is_prune(child_opa, child_max_scale) * _REFINE_PRUNE_CHILD
+        act_dupli * _REFINE_DUPLICATE
+        + act_split * _REFINE_SPLIT
+        + (prune_self | ~active) * _REFINE_PRUNE
+        + prune_child * _REFINE_PRUNE_CHILD
     )
-    return code.astype(jnp.uint8)
+    n_dupli = jnp.sum(act_dupli, dtype=jnp.int32)
+    n_split = jnp.sum(act_split, dtype=jnp.int32)
+    n_prune = (
+        jnp.sum(prune_self & ~act_split & active, dtype=jnp.int32)
+        + jnp.sum(prune_self & act_dupli, dtype=jnp.int32)
+        + 2 * jnp.sum(act_split & prune_child, dtype=jnp.int32)
+    )
+    return code.astype(jnp.uint8), jnp.stack([n_dupli, n_split, n_prune])
 
 
 def _default_refine_events_host(
@@ -682,6 +736,22 @@ def _default_refine_events_host(
     return events, int(dupli_sel.size), int(split_sel.size), n_prune, child_pruned
 
 
+def _quat_rotate_vec(quats: Array, vecs: Array) -> Array:
+    """Rotate 3D vectors ``[N, 3]`` by wxyz quaternions ``[N, 4]`` without materializing 3x3 matrices."""
+    q = quats * jax.lax.rsqrt(jnp.maximum(jnp.sum(quats * quats, axis=-1, keepdims=True), 1e-16))
+    q_w = q[:, :1]
+    q_xyz = q[:, 1:]
+    t = 2.0 * jnp.cross(q_xyz, vecs)
+    return vecs + q_w * t + jnp.cross(q_xyz, t)
+
+
+@functools.partial(jax.jit, donate_argnums=(0,))
+def _gpu_reset_bucket_opacity(opas: Array, n: Array, max_logit: Array) -> Array:
+    """Clamp active opacity logits to ``<= max_logit`` and keep inactive tail at ``-100`` on GPU."""
+    active = jnp.arange(opas.shape[0], dtype=jnp.int32) < n
+    return jnp.where(active, jnp.minimum(opas, max_logit), jnp.asarray(-100.0, dtype=opas.dtype))
+
+
 @functools.partial(jax.jit, static_argnames=("next_cap", "revised_opacity"))
 def _gpu_default_refine_layout(
     code: Array,
@@ -689,19 +759,13 @@ def _gpu_default_refine_layout(
     scales: Array,
     quats: Array,
     opacities: Array,
-    split_noise: Array,
+    rng_key: Array,
     max_logit: Array,
     *,
     next_cap: int,
     revised_opacity: bool,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
-    """Lay a DefaultStrategy refine out in a bucket of ``next_cap`` rows.
-
-    The order is that of ``refine_default_host_arrays``: the kept rows that are not split, the
-    kept duplicates, then the first and the second child of every split row whose children are
-    kept. ``split_noise`` has one row per kept child, in that order. Returns ``(means, scales,
-    opacities, src_idx, valid, keep_mom)``.
-    """
+    """Lay a DefaultStrategy refine out in a bucket of ``next_cap`` rows with fused counter noise."""
     cap = code.shape[0]
     is_split = (code & _REFINE_SPLIT) != 0
     keep = (code & _REFINE_PRUNE) == 0
@@ -721,16 +785,20 @@ def _gpu_default_refine_layout(
     is_child = valid & (slot >= ends[1])
 
     mean, log_scale, opa = means[src_idx], scales[src_idx], opacities[src_idx]
+    # Zero-alloc counter-based noise fused elementwise; matches refine_default_host_arrays bit-for-bit.
+    kb = jax.random.bits(rng_key, (2,), dtype=jnp.uint32)
+    child_id = (slot >= ends[2]).astype(jnp.uint32)
+    noise = _split_noise_3(kb[0], kb[1], src_idx, child_id, jnp)
     scale = jnp.exp(log_scale)
-    noise = split_noise[jnp.clip(slot - ends[1], 0, split_noise.shape[0] - 1)]
-    offset = jnp.einsum("nij,nj->ni", normalized_quat_to_rotmat(quats[src_idx]), scale * noise)
+    offset = _quat_rotate_vec(quats[src_idx], scale * noise)
     if revised_opacity:
         opa = jnp.where(is_child, _revised_split_opacity(opa), opa)
+    log_1_6 = jnp.asarray(np.log(1.6), dtype=log_scale.dtype)
     # Inactive rows get the pad values of `_gpu_gather_bucket_param`.
     return (
         jnp.where(valid[:, None], jnp.where(is_child[:, None], mean + offset, mean), 1e12),
         jnp.where(
-            valid[:, None], jnp.where(is_child[:, None], jnp.log(scale / 1.6), log_scale), -10.0
+            valid[:, None], jnp.where(is_child[:, None], log_scale - log_1_6, log_scale), -10.0
         ),
         jnp.where(valid, jnp.minimum(opa, max_logit), -100.0),
         src_idx,
@@ -762,21 +830,31 @@ def plan_default_refine_device(
     refine_scale2d_stop_iter: int,
     reset_every: int,
     revised_opacity: bool,
-    rng_seed: int,
-) -> tuple[Array, Array, Array, Array, Array, Array, int, int, int, int, dict[str, Any]]:
+    rng_seed: int = 0,
+    need_events: bool = True,
+    rng_key: Array | None = None,
+) -> tuple[
+    Array,
+    Array,
+    Array,
+    Array | None,
+    Array | None,
+    Array | None,
+    int,
+    int,
+    int,
+    int,
+    dict[str, Any],
+]:
     """Refine a capacity bucket on device as ``refine_default_host_arrays`` refines host arrays.
 
-    Takes the bucket's arrays, of which ``n`` rows are active, and returns ``(new_means,
-    new_scales, new_opacities, src_idx, valid, keep_mom, n_new, n_dupli, n_split, n_prune,
-    events)`` for a bucket of ``capacity(n_new)`` rows. The other tensors follow with
-    ``_gpu_gather_bucket_param`` and ``_gpu_gather_bucket_moment``.
-
-    The host reads back one byte per row, for the counts and the scene events, and draws the
-    split noise from the NumPy stream of the host refine. The result is the host's up to
-    float32 rounding: a value within an ulp of a threshold can be decided the other way.
+    Split noise is generated on device with zero extra global buffer (matching
+    ``refine_default_host_arrays`` across any bucket capacity). When ``need_events=False``, avoids
+    transferring the per-Gaussian ``code`` array to host, skips host ``events`` construction, and
+    short-circuits idle refines (returning ``src_idx=None``).
     """
     use_radii = radii is not None and step < refine_scale2d_stop_iter
-    code = _gpu_default_refine_code(
+    code, counts_dev = _gpu_default_refine_code(
         scales,
         opacities,
         grad2d,
@@ -792,25 +870,50 @@ def plan_default_refine_device(
         step > reset_every,
         revised_opacity=revised_opacity,
     )
-    events, n_dupli, n_split, n_prune, child_pruned = _default_refine_events_host(
-        np.asarray(code)[:n]
-    )
-    n_new = n + n_dupli + n_split - n_prune
-
-    noise = np.random.default_rng(rng_seed).standard_normal((2, n_split, 3)).astype(np.float32)
-    noise = noise[:, ~child_pruned].reshape(-1, 3)
-
+    cap = int(means.shape[0])
     max_logit = np.inf
     if should_reset:
         v_clamped = max(1e-6, min(1.0 - 1e-6, float(prune_opa * 2.0)))
         max_logit = float(np.log(v_clamped / (1.0 - v_clamped)))
+
+    key_dev = jax.random.key(rng_seed) if rng_key is None else rng_key
+
+    if not need_events:
+        counts_np = np.asarray(counts_dev)
+        n_dupli, n_split, n_prune = int(counts_np[0]), int(counts_np[1]), int(counts_np[2])
+        n_new = n + n_dupli + n_split - n_prune
+        next_cap = capacity(n_new)
+        if (
+            n_dupli == 0
+            and n_split == 0
+            and n_prune == 0
+            and (not should_reset)
+            and next_cap == cap
+        ):
+            return means, scales, opacities, None, None, None, n_new, 0, 0, 0, {}
+        layout = _gpu_default_refine_layout(
+            code,
+            means,
+            scales,
+            quats,
+            opacities,
+            key_dev,
+            max_logit,
+            next_cap=next_cap,
+            revised_opacity=revised_opacity,
+        )
+        return (*layout, n_new, n_dupli, n_split, n_prune, {})
+
+    events, n_dupli, n_split, n_prune, _ = _default_refine_events_host(np.asarray(code)[:n])
+    n_new = n + n_dupli + n_split - n_prune
+
     layout = _gpu_default_refine_layout(
         code,
         means,
         scales,
         quats,
         opacities,
-        _put_like(_pad_plan_rows(noise), means),
+        key_dev,
         max_logit,
         next_cap=capacity(n_new),
         revised_opacity=revised_opacity,
@@ -819,8 +922,9 @@ def plan_default_refine_device(
 
 
 @functools.partial(jax.jit, static_argnames=("pad_kind",))
-def _gpu_gather_bucket_param(arr: Array, src_idx: Array, valid: Array, *, pad_kind: str) -> Array:
-    """Gather a parameter tensor along axis 0 on GPU and fill inactive tail slots."""
+def _gpu_gather_bucket_param_special(
+    arr: Array, src_idx: Array, valid: Array, *, pad_kind: str
+) -> Array:
     gathered = arr[src_idx]
     v_mask = valid.reshape((-1,) + (1,) * (arr.ndim - 1))
     if pad_kind == "quats":
@@ -829,11 +933,17 @@ def _gpu_gather_bucket_param(arr: Array, src_idx: Array, valid: Array, *, pad_ki
         pad_val = jnp.asarray(1e12, dtype=arr.dtype)
     elif pad_kind == "opacities":
         pad_val = jnp.asarray(-100.0, dtype=arr.dtype)
-    elif pad_kind == "scales":
-        pad_val = jnp.asarray(-10.0, dtype=arr.dtype)
     else:
-        pad_val = jnp.asarray(0.0, dtype=arr.dtype)
+        pad_val = jnp.asarray(-10.0, dtype=arr.dtype)
     return jnp.where(v_mask, gathered, pad_val)
+
+
+def _gpu_gather_bucket_param(arr: Array, src_idx: Array, valid: Array, *, pad_kind: str) -> Array:
+    """Gather a parameter tensor along axis 0 on GPU and fill inactive tail slots."""
+    if pad_kind in ("quats", "means", "opacities", "scales"):
+        return _gpu_gather_bucket_param_special(arr, src_idx, valid, pad_kind=pad_kind)
+    # Zero-padded params (sh0, shN, etc.) share the exact same JIT as Adam moments with zero copy.
+    return _gpu_gather_bucket_moment(arr, src_idx, valid)
 
 
 @jax.jit
@@ -937,18 +1047,19 @@ def plan_mcmc_refine_device(
         )
         return np.stack([_np_logit(new_opa), factor[:, 0]], axis=1)
 
-    # 1. Relocate dead Gaussians
+    # 1. Relocate dead Gaussians (uses the same 2-level device sampler as plan_mcmc_refine_gpu)
     act = _np_sigmoid(opas)
     is_dead = act <= min_opacity
     dead = np.flatnonzero(is_dead).astype(np.int32)
-    alive = np.flatnonzero(~is_dead).astype(np.int32)
+    alive_count = int(n - dead.size)
     n_reloc = 0
     reloc_idx = np.zeros((0, 2), dtype=np.int32)
     reloc_val = np.zeros((0, 2), dtype=np.float32)
-    if dead.size > 0 and alive.size > 0:
+    if dead.size > 0 and alive_count > 0:
         n_reloc = int(dead.size)
         rng_key = _next_rng_key(state)
-        sampled = alive[_multinomial_sample_np(act[alive], n_reloc, replacement=True, key=rng_key)]
+        weights_alive = np.where(is_dead, np.float32(0.0), act)
+        sampled = _multinomial_sample_2level_host(weights_alive, n_reloc, key=rng_key)
         reloc_idx = np.stack([dead, sampled], axis=1)
         reloc_val = relocation(act, sampled)
         opas[sampled] = reloc_val[:, 0]
@@ -962,7 +1073,7 @@ def plan_mcmc_refine_device(
     if n_add > 0:
         act = _np_sigmoid(opas)
         rng_key = _next_rng_key(state)
-        add_idx = _multinomial_sample_np(act, n_add, replacement=True, key=rng_key)
+        add_idx = _multinomial_sample_2level_host(act, n_add, key=rng_key)
         add_val = relocation(act, add_idx)
         events["sample_add"] = add_idx
 
@@ -979,6 +1090,420 @@ def plan_mcmc_refine_device(
         next_cap=capacity(n + n_add),
     )
     return (*layout, n + n_add, n_reloc, n_add, events)
+
+
+_MCMC_SAMPLE_BLOCK = 1024
+_MCMC_MIN_K = 65536
+
+
+def _pad_mcmc_k(n_items: int) -> int:
+    if n_items <= 0:
+        return 0
+    return max(_MCMC_MIN_K, 1 << (n_items - 1).bit_length())
+
+
+def _gpu_multinomial_sample_2level(
+    weights: Array, k_samples: int, rng_key: Array, n_active: Array
+) -> Array:
+    """Exact 2-level hierarchical float32 multinomial sampler (full 24-bit precision at 3M+)."""
+    cap = weights.shape[0]
+    n_blocks = (cap + _MCMC_SAMPLE_BLOCK - 1) // _MCMC_SAMPLE_BLOCK
+    pad = n_blocks * _MCMC_SAMPLE_BLOCK - cap
+    w_pad = jnp.pad(weights, (0, pad)) if pad > 0 else weights
+    w_2d = w_pad.reshape((n_blocks, _MCMC_SAMPLE_BLOCK))
+    in_cdf = jnp.cumsum(w_2d, axis=1)
+    blk_sums = in_cdf[:, -1]
+    blk_cdf = jnp.cumsum(blk_sums)
+    total = blk_cdf[-1]
+
+    k1, k2 = jax.random.split(rng_key)
+    u1 = jax.random.uniform(k1, (k_samples,), dtype=jnp.float32)
+    u2 = jax.random.uniform(k2, (k_samples,), dtype=jnp.float32)
+    t1 = jnp.minimum(u1 * total, jnp.nextafter(total, jnp.float32(0.0)))
+    b = jnp.clip(jnp.searchsorted(blk_cdf, t1, side="right"), 0, n_blocks - 1)
+    b_sum = blk_sums[b]
+    t2 = jnp.minimum(u2 * b_sum, jnp.nextafter(b_sum, jnp.float32(0.0)))
+
+    def _search_in_block(bi, t):
+        return jnp.searchsorted(in_cdf[bi], t, side="right")
+
+    off = jax.vmap(_search_in_block)(b, t2)
+    idx = jnp.clip(b * _MCMC_SAMPLE_BLOCK + off, 0, cap - 1).astype(jnp.int32)
+    uni = jax.random.randint(k1, (k_samples,), 0, jnp.maximum(n_active, 1), dtype=jnp.int32)
+    return jnp.where(total > 0.0, idx, uni)
+
+
+@functools.partial(jax.jit, static_argnames=("k_samples",))
+def _gpu_multinomial_sample_2level_jit(
+    weights: Array, rng_key: Array, n_active: Array, *, k_samples: int
+) -> Array:
+    return _gpu_multinomial_sample_2level(weights, k_samples, rng_key, n_active)
+
+
+def _multinomial_sample_2level_host(
+    weights_np: np.ndarray, n_items: int, *, key: Array
+) -> np.ndarray:
+    """Power-of-2 padded GPU 2-level multinomial sampler matching ``_gpu_mcmc_plan_*`` bit-for-bit."""
+    if n_items <= 0:
+        return np.zeros((0,), dtype=np.int32)
+    w = np.asarray(weights_np, dtype=np.float32).reshape(-1)
+    n_active = int(w.shape[0])
+    cap_pad = max(_MCMC_SAMPLE_BLOCK, 1 << (max(n_active, 1) - 1).bit_length())
+    w_pad = np.zeros((cap_pad,), dtype=np.float32)
+    w_pad[:n_active] = w
+    k_pad = _pad_mcmc_k(n_items)
+    idx = _gpu_multinomial_sample_2level_jit(
+        jnp.asarray(w_pad), key, jnp.int32(n_active), k_samples=k_pad
+    )
+    return np.asarray(idx)[:n_items].astype(np.int32, copy=False)
+
+
+def _gpu_relocation_params(
+    act_sampled: Array, ratios: Array, cum_binoms: Array, min_opacity: float | Array
+) -> tuple[Array, Array]:
+    """O(n) GPU relocation returning ``(new_opa_logit, scale_factor)`` for sampled Gaussians."""
+    n_max = int(cum_binoms.shape[0])
+    n_clamped = jnp.clip(ratios, 1, n_max)
+    eps = float(np.finfo(np.float32).eps)
+    new_opa = jnp.clip(
+        1.0
+        - jnp.power(
+            jnp.maximum(1.0 - act_sampled, jnp.float32(1e-12)),
+            1.0 / n_clamped.astype(jnp.float32),
+        ),
+        jnp.asarray(min_opacity, dtype=jnp.float32),
+        jnp.float32(1.0 - eps),
+    )
+
+    def _one_denom(n_val, o_val):
+        n_idx = n_val - 1
+
+        def body(k, carry):
+            acc, o_pow = carry
+            sign = jnp.where((k & 1) == 0, jnp.float32(1.0), jnp.float32(-1.0))
+            term = (
+                cum_binoms[n_idx, k] * (sign * jax.lax.rsqrt((k + 1).astype(jnp.float32))) * o_pow
+            )
+            return acc + term, o_pow * o_val
+
+        denom, _ = jax.lax.fori_loop(0, n_val, body, (jnp.float32(0.0), o_val))
+        return denom
+
+    denom = jax.vmap(_one_denom)(n_clamped, new_opa)
+    scale_factor = act_sampled / jnp.maximum(denom, jnp.float32(1e-12))
+    opa_c = jnp.clip(new_opa, jnp.float32(1e-6), jnp.float32(1.0 - 1e-6))
+    new_opa_logit = jnp.log(opa_c / (1.0 - opa_c))
+    return new_opa_logit, scale_factor
+
+
+@jax.jit
+def _gpu_mcmc_dead_counts(opacities: Array, n: Array, min_opacity: Array) -> Array:
+    """Return ``[n_dead, n_alive]`` on device (8B D2H)."""
+    active = jnp.arange(opacities.shape[0], dtype=jnp.int32) < n
+    is_dead = active & (jax.nn.sigmoid(opacities) <= min_opacity)
+    n_dead = jnp.sum(is_dead, dtype=jnp.int32)
+    return jnp.stack([n_dead, n - n_dead])
+
+
+@functools.partial(jax.jit, static_argnames=("k_reloc",), donate_argnums=(0, 1))
+def _gpu_mcmc_reloc_inplace(
+    scales: Array,
+    opacities: Array,
+    cum_binoms: Array,
+    n: Array,
+    min_opacity: Array,
+    reloc_rng_key: Array,
+    *,
+    k_reloc: int,
+) -> tuple[Array, Array, Array, Array]:
+    """On-device MCMC dead-Gaussian relocation updating ``scales`` and ``opacities`` in place."""
+    cap = scales.shape[0]
+    active = jnp.arange(cap, dtype=jnp.int32) < n
+    act = jax.nn.sigmoid(opacities)
+    is_dead = active & (act <= min_opacity)
+    pos = jnp.cumsum(is_dead, dtype=jnp.int32) - 1
+    dead_idx = (
+        jnp.full((k_reloc,), cap, dtype=jnp.int32)
+        .at[jnp.where(is_dead, pos, k_reloc)]
+        .set(jnp.arange(cap, dtype=jnp.int32), mode="drop")
+    )
+    valid_d = dead_idx < cap
+    sampled_raw = _gpu_multinomial_sample_2level(
+        jnp.where(active & ~is_dead, act, jnp.float32(0.0)), k_reloc, reloc_rng_key, n
+    )
+    sampled_idx = jnp.where(valid_d, sampled_raw, cap)
+    counts = jnp.zeros((cap,), dtype=jnp.int32).at[sampled_idx].add(1, mode="drop")
+    ratios = counts.at[sampled_idx].get(mode="clip") + 1
+    new_opa_logit, factor = _gpu_relocation_params(
+        act.at[sampled_idx].get(mode="clip"), ratios, cum_binoms, min_opacity
+    )
+    new_log_s = jnp.log(
+        jnp.maximum(jnp.exp(scales.at[sampled_idx].get(mode="clip")) * factor[:, None], 1e-8)
+    )
+    scales = (
+        scales.at[sampled_idx].set(new_log_s, mode="drop").at[dead_idx].set(new_log_s, mode="drop")
+    )
+    opacities = (
+        opacities.at[sampled_idx]
+        .set(new_opa_logit, mode="drop")
+        .at[dead_idx]
+        .set(new_opa_logit, mode="drop")
+    )
+    return scales, opacities, dead_idx, sampled_idx
+
+
+@functools.partial(jax.jit, static_argnames=("k_add",), donate_argnums=(0, 1))
+def _gpu_mcmc_add_inplace(
+    scales: Array,
+    opacities: Array,
+    cum_binoms: Array,
+    n: Array,
+    n_add: Array,
+    min_opacity: Array,
+    add_rng_key: Array,
+    *,
+    k_add: int,
+) -> tuple[Array, Array, Array, Array]:
+    """On-device MCMC growth updating ``scales`` and ``opacities`` in place within the bucket."""
+    cap = scales.shape[0]
+    active = jnp.arange(cap, dtype=jnp.int32) < n
+    act2 = jax.nn.sigmoid(opacities)
+    add_valid = jnp.arange(k_add, dtype=jnp.int32) < n_add
+    add_raw = _gpu_multinomial_sample_2level(
+        jnp.where(active, act2, jnp.float32(0.0)), k_add, add_rng_key, n
+    )
+    add_src_idx = jnp.where(add_valid, add_raw, cap)
+    add_dst_idx = jnp.where(add_valid, n + jnp.arange(k_add, dtype=jnp.int32), cap)
+    counts2 = jnp.zeros((cap,), dtype=jnp.int32).at[add_src_idx].add(1, mode="drop")
+    ratios2 = counts2.at[add_src_idx].get(mode="clip") + 1
+    new_opa_logit2, factor2 = _gpu_relocation_params(
+        act2.at[add_src_idx].get(mode="clip"), ratios2, cum_binoms, min_opacity
+    )
+    new_log_s2 = jnp.log(
+        jnp.maximum(jnp.exp(scales.at[add_src_idx].get(mode="clip")) * factor2[:, None], 1e-8)
+    )
+    scales = (
+        scales.at[add_src_idx]
+        .set(new_log_s2, mode="drop")
+        .at[add_dst_idx]
+        .set(new_log_s2, mode="drop")
+    )
+    opacities = (
+        opacities.at[add_src_idx]
+        .set(new_opa_logit2, mode="drop")
+        .at[add_dst_idx]
+        .set(new_opa_logit2, mode="drop")
+    )
+    return scales, opacities, add_dst_idx, add_src_idx
+
+
+@functools.partial(jax.jit, donate_argnums=(0,))
+def _gpu_scatter_copy_inplace(arr: Array, dst_idx: Array, src_idx: Array) -> Array:
+    """In-place sparse row copy ``arr[dst_idx] = arr[src_idx]`` (out-of-bounds dropped)."""
+    return arr.at[dst_idx].set(arr.at[src_idx].get(mode="clip"), mode="drop")
+
+
+@functools.partial(jax.jit, donate_argnums=(0,))
+def _gpu_scatter_zero_inplace(arr: Array, dst_idx: Array) -> Array:
+    """In-place sparse row zeroing ``arr[dst_idx] = 0`` (out-of-bounds dropped)."""
+    return arr.at[dst_idx].set(jnp.zeros((), dtype=arr.dtype), mode="drop")
+
+
+def _gpu_mcmc_inplace_param(
+    arr: Array,
+    dead_idx: Array | None,
+    sampled_idx: Array | None,
+    add_dst_idx: Array | None,
+    add_src_idx: Array | None,
+) -> Array:
+    """In-place sparse scatter for MCMC relocate + sample_add when ``cap == next_cap``."""
+    if dead_idx is not None and sampled_idx is not None:
+        arr = _gpu_scatter_copy_inplace(arr, dead_idx, sampled_idx)
+    if add_dst_idx is not None and add_src_idx is not None:
+        arr = _gpu_scatter_copy_inplace(arr, add_dst_idx, add_src_idx)
+    return arr
+
+
+def _gpu_mcmc_inplace_moment(
+    arr: Array,
+    sampled_idx: Array | None,
+    add_dst_idx: Array | None,
+) -> Array:
+    """In-place sparse zeroing of Adam moments for MCMC relocate + sample_add."""
+    if sampled_idx is not None:
+        arr = _gpu_scatter_zero_inplace(arr, sampled_idx)
+    if add_dst_idx is not None:
+        arr = _gpu_scatter_zero_inplace(arr, add_dst_idx)
+    return arr
+
+
+@functools.partial(jax.jit, static_argnames=("k_reloc", "k_add", "next_cap"))
+def _gpu_mcmc_plan_grow(
+    scales: Array,
+    opacities: Array,
+    cum_binoms: Array,
+    n: Array,
+    n_add: Array,
+    min_opacity: Array,
+    reloc_rng_key: Array,
+    add_rng_key: Array,
+    *,
+    k_reloc: int,
+    k_add: int,
+    next_cap: int,
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    """100% on-device MCMC relocate + sample_add when growing to ``next_cap != cap``."""
+    cap = scales.shape[0]
+    active = jnp.arange(cap, dtype=jnp.int32) < n
+
+    src_idx = jnp.arange(cap, dtype=jnp.int32)
+    keep_mom = jnp.ones((cap,), dtype=jnp.bool_)
+
+    if k_reloc > 0:
+        act = jax.nn.sigmoid(opacities)
+        is_dead = active & (act <= min_opacity)
+        pos = jnp.cumsum(is_dead, dtype=jnp.int32) - 1
+        dead_idx = (
+            jnp.full((k_reloc,), cap, dtype=jnp.int32)
+            .at[jnp.where(is_dead, pos, k_reloc)]
+            .set(jnp.arange(cap, dtype=jnp.int32), mode="drop")
+        )
+        valid_d = dead_idx < cap
+        sampled_raw = _gpu_multinomial_sample_2level(
+            jnp.where(active & ~is_dead, act, jnp.float32(0.0)), k_reloc, reloc_rng_key, n
+        )
+        sampled_idx = jnp.where(valid_d, sampled_raw, cap)
+        counts = jnp.zeros((cap,), dtype=jnp.int32).at[sampled_idx].add(1, mode="drop")
+        ratios = counts.at[sampled_idx].get(mode="clip") + 1
+        new_opa_logit, factor = _gpu_relocation_params(
+            act.at[sampled_idx].get(mode="clip"), ratios, cum_binoms, min_opacity
+        )
+        new_log_s = jnp.log(
+            jnp.maximum(jnp.exp(scales.at[sampled_idx].get(mode="clip")) * factor[:, None], 1e-8)
+        )
+        scales = (
+            scales.at[sampled_idx]
+            .set(new_log_s, mode="drop")
+            .at[dead_idx]
+            .set(new_log_s, mode="drop")
+        )
+        opacities = (
+            opacities.at[sampled_idx]
+            .set(new_opa_logit, mode="drop")
+            .at[dead_idx]
+            .set(new_opa_logit, mode="drop")
+        )
+        src_idx = src_idx.at[dead_idx].set(sampled_idx, mode="drop")
+        keep_mom = keep_mom.at[sampled_idx].set(False, mode="drop")
+
+    if k_add > 0:
+        act2 = jax.nn.sigmoid(opacities)
+        add_valid = jnp.arange(k_add, dtype=jnp.int32) < n_add
+        add_raw = _gpu_multinomial_sample_2level(
+            jnp.where(active, act2, jnp.float32(0.0)), k_add, add_rng_key, n
+        )
+        add_src_idx = jnp.where(add_valid, add_raw, cap)
+        counts2 = jnp.zeros((cap,), dtype=jnp.int32).at[add_src_idx].add(1, mode="drop")
+        ratios2 = counts2.at[add_src_idx].get(mode="clip") + 1
+        new_opa_logit2, factor2 = _gpu_relocation_params(
+            act2.at[add_src_idx].get(mode="clip"), ratios2, cum_binoms, min_opacity
+        )
+        new_log_s2 = jnp.log(
+            jnp.maximum(jnp.exp(scales.at[add_src_idx].get(mode="clip")) * factor2[:, None], 1e-8)
+        )
+        scales = scales.at[add_src_idx].set(new_log_s2, mode="drop")
+        opacities = opacities.at[add_src_idx].set(new_opa_logit2, mode="drop")
+    else:
+        add_src_idx = jnp.array([cap], dtype=jnp.int32)
+
+    slot = jnp.arange(next_cap, dtype=jnp.int32)
+    valid = slot < n + n_add
+    row = add_src_idx[jnp.clip(slot - n, 0, add_src_idx.shape[0] - 1)]
+    row = jnp.minimum(jnp.where(slot < n, slot, row), cap - 1)
+    return (
+        jnp.where(valid[:, None], scales[row], -10.0),
+        jnp.where(valid, opacities[row], -100.0),
+        src_idx[row],
+        jnp.minimum(slot, cap - 1),
+        valid,
+        keep_mom[row] & (slot < n),
+    )
+
+
+def plan_mcmc_refine_gpu(
+    scales: Array,
+    opacities: Array,
+    cum_binoms: Array,
+    n: int,
+    capacity: Callable[[int], int],
+    *,
+    cap_max: int,
+    min_opacity: float,
+    state: MutableMapping[str, Any],
+) -> tuple[str, tuple[Any, ...], int, int, int]:
+    """100% on-device MCMC refine for scenes without host topology hooks.
+
+    Returns ``(mode, arrays, n_new, n_reloc, n_add)`` where ``mode`` is one of:
+    - ``"idle"``: ``arrays = (scales, opacities)`` (no changes needed)
+    - ``"inplace"``: ``arrays = (scales, opacities, dead_idx, sampled_idx, add_dst_idx, add_src_idx)``
+      when ``next_cap == cap`` (remaining params/moments update in place via donated sparse scatter;
+      inactive index pairs are ``None`` so zero-work scatters are skipped and shapes never cross-multiply)
+    - ``"grow"``: ``arrays = (scales, opacities, src_idx_p, src_idx_m, valid, keep_mom)``
+      when ``next_cap != cap``
+    """
+    cap = int(scales.shape[0])
+    counts_np = np.asarray(_gpu_mcmc_dead_counts(opacities, n, min_opacity))
+    n_dead, n_alive = int(counts_np[0]), int(counts_np[1])
+    n_reloc = n_dead if (n_dead > 0 and n_alive > 0) else 0
+    n_add = max(0, min(int(cap_max), int(1.05 * n)) - n)
+    n_new = n + n_add
+    next_cap = capacity(n_new)
+
+    if n_reloc == 0 and n_add == 0 and next_cap == cap:
+        return "idle", (scales, opacities), n_new, 0, 0
+
+    k_reloc = _pad_mcmc_k(n_reloc)
+    k_add = _pad_mcmc_k(n_add)
+    if next_cap == cap:
+        dead_idx: Array | None = None
+        sampled_idx: Array | None = None
+        add_dst_idx: Array | None = None
+        add_src_idx: Array | None = None
+        if n_reloc > 0:
+            reloc_rng_key = _next_rng_key(state)
+            scales, opacities, dead_idx, sampled_idx = _gpu_mcmc_reloc_inplace(
+                scales, opacities, cum_binoms, n, min_opacity, reloc_rng_key, k_reloc=k_reloc
+            )
+        if n_add > 0:
+            add_rng_key = _next_rng_key(state)
+            scales, opacities, add_dst_idx, add_src_idx = _gpu_mcmc_add_inplace(
+                scales, opacities, cum_binoms, n, n_add, min_opacity, add_rng_key, k_add=k_add
+            )
+        return (
+            "inplace",
+            (scales, opacities, dead_idx, sampled_idx, add_dst_idx, add_src_idx),
+            n_new,
+            n_reloc,
+            n_add,
+        )
+
+    dummy_key = jax.random.key(0)
+    reloc_rng_key = _next_rng_key(state) if n_reloc > 0 else dummy_key
+    add_rng_key = _next_rng_key(state) if n_add > 0 else dummy_key
+    arrs = _gpu_mcmc_plan_grow(
+        scales,
+        opacities,
+        cum_binoms,
+        n,
+        n_add,
+        min_opacity,
+        reloc_rng_key,
+        add_rng_key,
+        k_reloc=k_reloc,
+        k_add=k_add,
+        next_cap=next_cap,
+    )
+    return "grow", arrs, n_new, n_reloc, n_add
 
 
 @functools.partial(jax.jit, static_argnames=("t", "k"))
@@ -1031,10 +1556,8 @@ def relocate(
     opacities_np = _np_sigmoid(np.asarray(_unwrap(params["opacities"])))
     scales_np = np.exp(np.asarray(_unwrap(params["scales"])).astype(np.float32))
     rng_key = _next_rng_key(state, key)
-    sampled_rel = _multinomial_sample_np(
-        opacities_np[alive_np].reshape(-1), n_dead, replacement=True, key=rng_key
-    )
-    sampled_np = alive_np[sampled_rel]
+    weights_alive = np.where(m_np, np.float32(0.0), opacities_np.reshape(-1))
+    sampled_np = _multinomial_sample_2level_host(weights_alive, n_dead, key=rng_key)
     n_total = int(opacities_np.shape[0])
     counts = np.bincount(sampled_np, minlength=n_total)
     ratios = counts[sampled_np] + 1
@@ -1095,7 +1618,7 @@ def sample_add(
     opacities_np = _np_sigmoid(np.asarray(_unwrap(params["opacities"])))
     scales_np = np.exp(np.asarray(_unwrap(params["scales"])).astype(np.float32))
     rng_key = _next_rng_key(state, key)
-    sampled_np = _multinomial_sample_np(opacities_np.reshape(-1), n, replacement=True, key=rng_key)
+    sampled_np = _multinomial_sample_2level_host(opacities_np.reshape(-1), n, key=rng_key)
     n_total = int(opacities_np.shape[0])
     counts = np.bincount(sampled_np, minlength=n_total)
     ratios = counts[sampled_np] + 1

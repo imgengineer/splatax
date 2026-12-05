@@ -269,7 +269,7 @@ def test_mcmc_refine_device_plan_matches_host_relocate_and_sample_add(n_dead, ca
         st = opt._ensure_state(scene.splats[k], scene.splats[k].get_value())
         st["exp_avg"] = jnp.asarray(exp_avgs[k])
         st["exp_avg_sq"] = jnp.asarray(exp_avg_sqs[k])
-    state_ref = {"_rng_key": jax.random.key(5)}
+    state_ref = {"_rng_key": jax.random.key(0)}
     is_dead = jax.nn.sigmoid(jnp.asarray(params["opacities"])) <= min_opacity
     assert int(jnp.sum(is_dead)) == n_dead
     n_add = max(0, min(cap_max, int(1.05 * n)) - n)
@@ -284,7 +284,7 @@ def test_mcmc_refine_device_plan_matches_host_relocate_and_sample_add(n_dead, ca
         out[:n] = a
         return jnp.asarray(out)
 
-    state = {"_rng_key": jax.random.key(5)}
+    state = {"_rng_key": jax.random.key(0)}
     plan = plan_mcmc_refine_device(
         bucket(params["scales"]),
         bucket(params["opacities"]),
@@ -524,3 +524,259 @@ def test_selective_adam_fused6_cute_parity(shN_tail, vis_mode):
             assert float(jnp.max(jnp.abs(p_c[k] - pr))) < 1e-5
             assert float(jnp.max(jnp.abs(m_c[k] - mr))) < 1e-5
             assert float(jnp.max(jnp.abs(v_c[k] - vr))) < 1e-5
+
+
+@pytest.mark.parametrize("idle", [False, True], ids=["active_overlap", "idle"])
+def test_default_refine_device_no_events_and_idle_short_circuit(idle):
+    """``need_events=False`` matches ``need_events=True`` bit-for-bit and short-circuits idle."""
+    from splatax.strategy.ops import (
+        _gpu_reset_bucket_opacity,
+        plan_default_refine_device,
+    )
+
+    rng = np.random.default_rng(77)
+    n, cap = 512, 640
+    means = jnp.asarray(rng.normal(size=(cap, 3)), dtype=jnp.float32)
+    scales = jnp.asarray(rng.normal(-3.5, 1.2, size=(cap, 3)), dtype=jnp.float32)
+    quats = jnp.asarray(rng.normal(size=(cap, 4)), dtype=jnp.float32)
+    opas = jnp.asarray(rng.normal(-1.0, 2.5, size=(cap,)), dtype=jnp.float32)
+    grad2d = jnp.asarray(rng.uniform(0.0, 5e-3, size=(cap,)), dtype=jnp.float32)
+    count = jnp.asarray(rng.integers(1, 5, size=(cap,)), dtype=jnp.float32)
+    # Include radii > grow_scale2d so some small high-grad rows overlap is_dupli & is_split.
+    radii = jnp.asarray(rng.uniform(0.0, 0.12, size=(cap,)), dtype=jnp.float32)
+
+    kw = dict(
+        scene_scale=1.2,
+        step=3500,
+        should_reset=False if idle else True,
+        grow_grad2d=10.0 if idle else 2e-4,
+        grow_scale3d=0.04,
+        grow_scale2d=10.0 if idle else 0.05,
+        prune_opa=0.0 if idle else 0.02,
+        prune_scale3d=1e6 if idle else 0.12,
+        prune_scale2d=1e6 if idle else 0.08,
+        refine_scale2d_stop_iter=5000,
+        reset_every=3000,
+        revised_opacity=True,
+        rng_key=jax.random.key(99),
+    )
+    cap_fn = (lambda _m: cap) if idle else (lambda m: m + 31)
+    res_ev = plan_default_refine_device(
+        means, scales, quats, opas, grad2d, count, radii, n, cap_fn, need_events=True, **kw
+    )
+    res_fast = plan_default_refine_device(
+        means, scales, quats, opas, grad2d, count, radii, n, cap_fn, need_events=False, **kw
+    )
+    assert res_fast[6:10] == res_ev[6:10]
+    assert res_fast[10] == {}
+    if idle:
+        assert res_fast[3] is None and res_fast[4] is None and res_fast[5] is None
+        np.testing.assert_array_equal(np.asarray(res_fast[0]), np.asarray(means))
+    else:
+        for i in range(6):
+            np.testing.assert_array_equal(np.asarray(res_fast[i]), np.asarray(res_ev[i]))
+
+    # Also verify donated GPU opacity-only reset keeps padded tail at -100.
+    opas_reset = _gpu_reset_bucket_opacity(opas.copy(), jnp.int32(n), jnp.float32(-2.0))
+    got_r = np.asarray(opas_reset)
+    np.testing.assert_allclose(got_r[:n], np.minimum(np.asarray(opas)[:n], -2.0))
+    np.testing.assert_array_equal(got_r[n:], np.full((cap - n,), -100.0, dtype=np.float32))
+
+
+def test_gpu_multinomial_sample_2level_exactness_and_distribution():
+    """2-level GPU multinomial never samples dead/zero rows, is cap-invariant, and matches weights."""
+    from splatax.strategy.ops import _gpu_multinomial_sample_2level
+
+    rng = np.random.default_rng(101)
+    n = 2500
+    w = rng.uniform(0.01, 1.0, size=(n,)).astype(np.float32)
+    dead_mask = (np.arange(n) % 3 == 0) | (np.arange(n) > 2100)
+    w[dead_mask] = 0.0
+    key = jax.random.key(314)
+
+    # Bit-exact across cap sizes crossing 1024-block boundaries and varying k_samples
+    s_ref = np.asarray(_gpu_multinomial_sample_2level(jnp.asarray(w), 4096, key, jnp.int32(n)))
+    assert not np.any(dead_mask[s_ref]), "Zero-weight/dead row was sampled!"
+    for cap in (3072, 8192):
+        w_pad = np.zeros((cap,), dtype=np.float32)
+        w_pad[:n] = w
+        s_pad = np.asarray(
+            _gpu_multinomial_sample_2level(jnp.asarray(w_pad), 16384, key, jnp.int32(n))
+        )[:4096]
+        np.testing.assert_array_equal(s_pad, s_ref)
+
+    # Single nonzero element at index n - 1
+    w_single = np.zeros((3000,), dtype=np.float32)
+    w_single[2999] = 1.0
+    s_single = np.asarray(
+        _gpu_multinomial_sample_2level(jnp.asarray(w_single), 512, key, jnp.int32(3000))
+    )
+    assert np.all(s_single == 2999)
+
+    # All-zero weights fallback stays within [0, n_active)
+    w_zero = np.zeros((2048,), dtype=np.float32)
+    s_zero = np.asarray(
+        _gpu_multinomial_sample_2level(jnp.asarray(w_zero), 256, key, jnp.int32(137))
+    )
+    assert np.all((s_zero >= 0) & (s_zero < 137))
+
+    # Distribution sanity check over 4 weighted buckets
+    w4 = jnp.array([0.1, 0.2, 0.3, 0.4], dtype=jnp.float32)
+    draws = np.asarray(_gpu_multinomial_sample_2level(w4, 40000, key, jnp.int32(4)))
+    freqs = np.bincount(draws, minlength=4) / 40000.0
+    np.testing.assert_allclose(freqs, [0.1, 0.2, 0.3, 0.4], atol=0.01)
+
+
+@pytest.mark.parametrize(
+    "n_dead,cap_max,grow",
+    [
+        (0, 400, False),
+        (40, 400, False),
+        (40, 2000, False),
+        (40, 2000, True),
+    ],
+    ids=["idle", "inplace_reloc", "inplace_reloc+add", "grow_reloc+add"],
+)
+def test_mcmc_refine_gpu_matches_host_across_modes(n_dead, cap_max, grow):
+    """``plan_mcmc_refine_gpu`` matches host ``relocate`` + ``sample_add`` across idle/inplace/grow."""
+    from splatax.strategy.ops import (
+        _gpu_gather_bucket_moment,
+        _gpu_gather_bucket_param,
+        _gpu_mcmc_inplace_moment,
+        _gpu_mcmc_inplace_param,
+        plan_mcmc_refine_gpu,
+        relocate,
+        sample_add,
+    )
+
+    rng = np.random.default_rng(29)
+    n, cap, min_opacity = 400, 512, 0.01
+    next_cap_target = 640 if grow else cap
+
+    def f32(a):
+        return np.asarray(a, dtype=np.float32)
+
+    params = {
+        "means": f32(rng.normal(size=(n, 3))),
+        "scales": f32(rng.normal(-3.0, 1.0, size=(n, 3))),
+        "quats": f32(rng.normal(size=(n, 4))),
+        "opacities": f32(rng.normal(0.0, 1.5, size=(n,))),
+        "sh0": f32(rng.normal(size=(n, 1, 3))),
+        "shN": f32(rng.normal(size=(n, 8, 3))),
+    }
+    if n_dead > 0:
+        params["opacities"][rng.choice(n, size=n_dead, replace=False)] = -9.0
+    exp_avgs = {k: f32(rng.normal(size=v.shape)) for k, v in params.items()}
+    exp_avg_sqs = {k: f32(rng.uniform(size=v.shape)) for k, v in params.items()}
+    binoms = MCMCStrategy(cap_max=cap_max).initialize_state()["binoms"]
+    cum_binoms = jnp.cumsum(jnp.asarray(binoms, dtype=jnp.float32), axis=0)
+
+    # Host reference
+    scene = GaussianScene.from_splats(
+        {k: nnx.Param(jnp.asarray(v)) for k, v in params.items()}, id="main"
+    )
+    opts = {k: SelectiveAdam([v], lr=1e-3) for k, v in scene.splats.items()}
+    for k, opt in opts.items():
+        st = opt._ensure_state(scene.splats[k], scene.splats[k].get_value())
+        st["exp_avg"] = jnp.asarray(exp_avgs[k])
+        st["exp_avg_sq"] = jnp.asarray(exp_avg_sqs[k])
+    state_ref = {"_rng_key": jax.random.key(0)}
+    is_dead = jax.nn.sigmoid(jnp.asarray(params["opacities"])) <= min_opacity
+    n_add = max(0, min(cap_max, int(1.05 * n)) - n)
+    relocate(scene.splats, opts, state_ref, is_dead, binoms, min_opacity, scene=scene)
+    sample_add(scene.splats, opts, state_ref, n_add, binoms, min_opacity, scene=scene)
+    n_ref = scene.num_gaussians()
+
+    # GPU bucket path
+    b_params = {k: jnp.asarray(Trainer._pad_param_host(k, v, cap)) for k, v in params.items()}
+    b_m = {k: jnp.asarray(Trainer._pad_zeros_host(v, cap)) for k, v in exp_avgs.items()}
+    b_v = {k: jnp.asarray(Trainer._pad_zeros_host(v, cap)) for k, v in exp_avg_sqs.items()}
+    state = {"_rng_key": jax.random.key(0)}
+
+    mode, arrs, n_new, got_reloc, got_add = plan_mcmc_refine_gpu(
+        b_params.pop("scales"),
+        b_params.pop("opacities"),
+        cum_binoms,
+        n,
+        lambda _m: next_cap_target,
+        cap_max=cap_max,
+        min_opacity=min_opacity,
+        state=state,
+    )
+    assert (n_new, got_reloc, got_add) == (n_ref, n_dead, n_add)
+    assert bool(
+        jnp.array_equal(
+            jax.random.key_data(state["_rng_key"]), jax.random.key_data(state_ref["_rng_key"])
+        )
+    )
+
+    if n_dead == 0 and n_add == 0 and not grow:
+        assert mode == "idle"
+        out_p = {**b_params, "scales": arrs[0], "opacities": arrs[1]}
+        out_m, out_v = b_m, b_v
+    elif not grow:
+        assert mode == "inplace"
+        sc, op, d_i, s_i, ad_i, as_i = arrs
+        out_p = {"scales": sc, "opacities": op}
+        for k in list(b_params.keys()):
+            out_p[k] = _gpu_mcmc_inplace_param(b_params.pop(k), d_i, s_i, ad_i, as_i)
+        out_m = {k: _gpu_mcmc_inplace_moment(b_m.pop(k), s_i, ad_i) for k in list(b_m.keys())}
+        out_v = {k: _gpu_mcmc_inplace_moment(b_v.pop(k), s_i, ad_i) for k in list(b_v.keys())}
+    else:
+        assert mode == "grow"
+        sc, op, src_p, src_m, valid, keep_mom = arrs
+        out_p = {"scales": sc, "opacities": op}
+        for k in list(b_params.keys()):
+            out_p[k] = _gpu_gather_bucket_param(b_params.pop(k), src_p, valid, pad_kind=k)
+        out_m = {
+            k: _gpu_gather_bucket_moment(b_m.pop(k), src_m, keep_mom) for k in list(b_m.keys())
+        }
+        out_v = {
+            k: _gpu_gather_bucket_moment(b_v.pop(k), src_m, keep_mom) for k in list(b_v.keys())
+        }
+
+    for k in params:
+        want = Trainer._pad_param_host(k, np.asarray(scene.splats[k].get_value()), next_cap_target)
+        if k in ("scales", "opacities"):
+            np.testing.assert_allclose(np.asarray(out_p[k]), want, rtol=1e-5, atol=1e-5, err_msg=k)
+        else:
+            np.testing.assert_array_equal(np.asarray(out_p[k]), want, err_msg=k)
+        st = opts[k].state[opts[k]._param_key(scene.splats[k])]
+        np.testing.assert_array_equal(
+            np.asarray(out_m[k]),
+            Trainer._pad_zeros_host(np.asarray(st["exp_avg"]), next_cap_target),
+            err_msg=f"{k}.exp_avg",
+        )
+        np.testing.assert_array_equal(
+            np.asarray(out_v[k]),
+            Trainer._pad_zeros_host(np.asarray(st["exp_avg_sq"]), next_cap_target),
+            err_msg=f"{k}.exp_avg_sq",
+        )
+
+
+def test_gaussian_scene_trivial_topology_fast_path():
+    """Single-component scenes without signal arrays update component_index directly on device."""
+    splats = {
+        "means": nnx.Param(jnp.zeros((16, 3), dtype=jnp.float32)),
+        "scales": nnx.Param(jnp.zeros((16, 3), dtype=jnp.float32)),
+        "quats": nnx.Param(jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0, 0.0]), (16, 4)).copy()),
+        "opacities": nnx.Param(jnp.zeros((16,), dtype=jnp.float32)),
+    }
+    scene = GaussianScene.from_splats(splats, id="main")
+    assert scene._is_trivial_topology()
+    scene.on_duplicate(jnp.array([0, 1, 2], dtype=jnp.int32))
+    assert scene.component_index.shape == (19,) and int(jnp.sum(scene.component_index)) == 0
+    scene.on_split(jnp.array([0, 1], dtype=jnp.int32), jnp.arange(2, 19, dtype=jnp.int32))
+    assert scene.component_index.shape == (21,) and int(jnp.sum(scene.component_index)) == 0
+    scene.on_remove(jnp.arange(21) < 5)
+    assert scene.component_index.shape == (16,) and int(jnp.sum(scene.component_index)) == 0
+    scene.on_sample_add(jnp.array([0, 2, 4], dtype=jnp.int32))
+    assert scene.component_index.shape == (19,) and int(jnp.sum(scene.component_index)) == 0
+    scene.on_relocate(jnp.array([0, 1], dtype=jnp.int32), jnp.array([2, 3], dtype=jnp.int32))
+    assert scene.component_index.shape == (19,)
+    scene.resize_trivial_topology(100)
+    assert scene.component_index.shape == (100,) and int(jnp.sum(scene.component_index)) == 0
+
+    # Adding a signal or a second component disables the trivial fast path.
+    scene.signal = {"tag": jnp.arange(100, dtype=jnp.float32)}
+    assert not scene._is_trivial_topology()
