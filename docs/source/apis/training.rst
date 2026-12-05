@@ -87,6 +87,8 @@ in-process zero-copy access.
 
 .. autofunction:: make_u8_to_f32_transfer
 
+.. autofunction:: prefetch_to_device
+
 .. autofunction:: pinned_host_sharding
 
 .. autofunction:: resolve_cache_images

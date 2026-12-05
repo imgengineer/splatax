@@ -28,6 +28,7 @@ from ..data import (
     close_dataloader_iterator,
     make_u8_to_f32_transfer,
     parse_cache_images_arg,
+    prefetch_to_device,
     training_frame_dataloader,
 )
 from ..exporter import export_splats
@@ -2280,7 +2281,7 @@ def train(
         need_view_ids = cfg.pose_opt or cfg.post_processing != "none"
         completed = False
         try:
-            for offset, (frame_idx, rgb_u8) in enumerate(data_iter):
+            for offset, (frame_idx, rgb_u8) in enumerate(prefetch_to_device(data_iter)):
                 step = start_step + offset
                 target = u8_to_f32(rgb_u8)
                 f_i = int(frame_idx)

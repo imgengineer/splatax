@@ -18,6 +18,8 @@ from splatax.data import (
     Frame,
     make_u8_to_f32_transfer,
     parse_cache_images_arg,
+    pinned_host_sharding,
+    prefetch_to_device,
     resolve_cache_images,
     training_frame_dataloader,
 )
@@ -579,6 +581,34 @@ def test_grain_index_sampler_dataloader_parity_resume_and_cache(tmp_path: Path):
         frames, steps=steps, start_step=start_step, seed=123, cache_images="auto"
     )
     assert [idx for idx, _ in dl_cache_res] == expected_idxs[start_step:]
+
+
+def test_prefetch_to_device_keeps_the_items_and_uploads_one_item_early():
+    """The loop gets the same images in the same order; on a GPU each one is uploaded, and
+    taken from the loader, one item before the loop asks for it."""
+    ahead = 0 if pinned_host_sharding()[1] is None else 1
+    rng = np.random.default_rng(0)
+    u8_to_f32 = make_u8_to_f32_transfer()
+
+    def counted(items, taken):
+        for item in items:
+            taken.append(item[0])
+            yield item
+
+    for count in (0, 1, 2, 5):
+        items = [(7 * i + 3, rng.integers(0, 256, (4, 6, 3), dtype=np.uint8)) for i in range(count)]
+        taken: list[int] = []
+        out = prefetch_to_device(counted(items, taken))
+        for position, (src_index, src_image) in enumerate(items, start=1):
+            index, image = next(out)
+            assert index == src_index
+            assert len(taken) == min(position + ahead, count)
+            assert isinstance(image, jax.Array) == bool(ahead)
+            np.testing.assert_array_equal(np.asarray(image), src_image)
+            np.testing.assert_array_equal(
+                np.asarray(u8_to_f32(image)), np.asarray(u8_to_f32(src_image))
+            )
+        assert next(out, None) is None
 
 
 def test_colmap_dataset_preload_images_and_grain_dataloader(tmp_path: Path):

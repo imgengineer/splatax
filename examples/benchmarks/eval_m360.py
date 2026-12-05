@@ -677,7 +677,11 @@ def run_train(
     import jax
     import jax.numpy as jnp
 
-    from splatax.data import close_dataloader_iterator, make_u8_to_f32_transfer
+    from splatax.data import (
+        close_dataloader_iterator,
+        make_u8_to_f32_transfer,
+        prefetch_to_device,
+    )
     from splatax.io_manager.colmap import ColmapDataset, ColmapParser
     from splatax.strategy import DefaultStrategy
     from splatax.training import bucket_capacity
@@ -795,7 +799,7 @@ def run_train(
     last_res: dict[str, Any] = {}
     completed = False
     try:
-        for step, (idx, rgb_u8) in enumerate(data_iter):
+        for step, (idx, rgb_u8) in enumerate(prefetch_to_device(data_iter)):
             tgt = u8_to_f32(rgb_u8)
             last_res = trainer.train_step(step, train_vms[idx], train_Ks[idx], tgt, sync_loss=False)
 

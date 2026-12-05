@@ -54,6 +54,7 @@ from splatax.data import (
     close_dataloader_iterator,
     make_u8_to_f32_transfer,
     parse_cache_images_arg,
+    prefetch_to_device,
 )
 from splatax.io_manager.colmap import ColmapDataset, ColmapParser
 from splatax.io_manager.ncore import CameraRenderData, NCoreDataset, NCoreParser
@@ -321,6 +322,7 @@ def run_training(cfg: Config) -> dict[str, float]:
         )
         colmap_iter = iter(colmap_loader)
         colmap_iter.start_prefetch()
+        colmap_items = prefetch_to_device(colmap_iter)
 
     t0 = time.perf_counter()
     last_loss = 0.0
@@ -355,7 +357,7 @@ def run_training(cfg: Config) -> dict[str, float]:
                     viewmats_rs = jnp.asarray(sample["viewmat_end"][None], dtype=jnp.float32)
             elif colmap_iter is not None:
                 assert colmap_cameras is not None and u8_to_f32 is not None
-                view_idx, rgb_u8 = next(colmap_iter)
+                view_idx, rgb_u8 = next(colmap_items)
                 viewmats, Ks, valid_mask = colmap_cameras[int(view_idx)]
                 target_rgb = u8_to_f32(rgb_u8)
             else:

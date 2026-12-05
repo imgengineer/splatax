@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import replace as _dc_replace
@@ -259,6 +260,31 @@ def make_u8_to_f32_transfer(
         return _u8_dev_to_f32(jnp.asarray(img_u8, dtype=jnp.uint8))
 
     return _transfer_fallback
+
+
+def prefetch_to_device(
+    items: Iterable[tuple[Any, np.ndarray | Array]],
+    device: jax.Device | None = None,
+) -> Iterator[tuple[Any, np.ndarray | Array]]:
+    """Yield ``(index, image)`` items with each image's copy to the GPU issued one item early.
+
+    XLA starts a host-to-device copy only after the work already queued on the device. Issued
+    right before the training step that uses the image, the copy runs between two steps while
+    the GPU computes nothing; issued one step earlier, it runs during the step in between.
+    The images come out as device arrays, which :func:`make_u8_to_f32_transfer` accepts.
+    Without a CUDA GPU the items pass through unchanged.
+    """
+    _, dev_s = pinned_host_sharding(device)
+    if dev_s is None:
+        yield from items
+        return
+    ahead = None
+    for index, image in items:
+        current, ahead = ahead, (index, jax.device_put(image, dev_s))
+        if current is not None:
+            yield current
+    if ahead is not None:
+        yield ahead
 
 
 def estimate_frames_cache_bytes(frames: list[Frame]) -> int:
@@ -599,6 +625,7 @@ __all__ = [
     "make_u8_to_f32_transfer",
     "parse_cache_images_arg",
     "pinned_host_sharding",
+    "prefetch_to_device",
     "preload_frames_rgb",
     "remap_image_bilinear",
     "resolve_cache_images",

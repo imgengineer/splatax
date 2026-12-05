@@ -129,5 +129,9 @@ and ``grain.DataLoader``:
   dataset images.
 * **Optional host caching (``cache_images=True`` or ``"auto"``)**: Pre-decodes compact
   ``uint8`` RGB buffers into ``pinned_host`` memory (zero GPU VRAM) and serves them
-  in-process (``worker_count=0``) with a single fused ``pinned_host -> device`` XLA
-  ``uint8 -> float32 / 255`` transfer (:func:`splatax.data.make_u8_to_f32_transfer`).
+  in-process (``worker_count=0``).
+
+In both modes the image reaches the GPU as ``uint8`` and becomes ``float32 / 255`` there
+(:func:`splatax.data.make_u8_to_f32_transfer`). The training loops read the loader through
+:func:`splatax.data.prefetch_to_device`, which issues each image's copy one step early: the
+copy then runs while the GPU computes the previous step instead of between two steps.
