@@ -34,17 +34,18 @@ end-to-end for XLA / JAX and CUDA 13:
   at runtime with ``SPLATAX_BACKEND=auto|pallas|cute|jax``.
 
 * **Memory & Training Efficiency**: On Mip-NeRF 360 (7 scenes, 30k steps), ``splatax``
-  matches or exceeds upstream 3DGS quality (**28.96 dB PSNR / 0.871 SSIM** vs 28.95 dB /
-  0.870 for ``gsplat``) while using **45% less peak GPU memory** than ``gsplat``
-  (**3.09 GB** vs 5.58 GB) and **65% less** than Inria 3DGS, with zero-copy
-  ``donate_argnums`` steps, quarter-octave capacity bucketing, and 4-worker
-  ``grain.DataLoader`` streaming. See :doc:`tests/eval` for the complete 70-run
-  benchmark tables.
+  reproduces upstream 3DGS quality (**28.96 dB PSNR / 0.870 SSIM** vs 28.95 dB /
+  0.870 for ``gsplat``) while using **44% less peak GPU memory** than ``gsplat``
+  (**3.15 GB** vs 5.58 GB) and **65% less** than Inria 3DGS, finishing 30k steps in
+  **2m21s** (7k in **30.9 s**) with zero-copy ``donate_argnums`` steps, quarter-octave
+  capacity bucketing, on-device GPU densification, and 4-worker ``grain.DataLoader``
+  streaming. See :doc:`tests/eval` for the complete 70-run benchmark tables.
 
-* **Zero-Unpack Compressed Inference (1,000+ FPS)**: ``GaussianInferenceScene`` and
+* **Zero-Unpack Compressed Inference (1,200+ FPS)**: ``GaussianInferenceScene`` and
   ``GaussianInferenceRenderer`` decode FP16 / ``32b`` / ``16b`` YCoCg SH3 bitstreams
-  directly in GPU registers, reaching **1,000+ FPS** at 1M Gaussians @ 720p. See
-  :doc:`examples/large_scale`.
+  directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL, reaching
+  **1,225–1,690 FPS** at 1M Gaussians @ 720p. See :doc:`examples/large_scale` and
+  :doc:`tests/profile`.
 
 * **Full Sensor & Modality Coverage**: Supports **3DGS** (:cite:p:`kerbl3Dgaussians`),
   **2DGS** surfels (:cite:p:`huang20242dgs`), **AbsGS** (:cite:p:`ye2024absgs`),

@@ -82,13 +82,13 @@ Control the active execution backend at runtime via `SPLATAX_BACKEND` (Pallas Mo
 
 ## Evaluation & Benchmarks
 
-`splatax` maintains strict numerical parity with upstream `gsplat 1.6.0`: **`6.3e-8` forward RGB MAE** and **`1.1e-9` alpha MAE** (300k Gaussians @ 720p), cross-verified across CuTe DSL, Pallas Mosaic GPU, and Pure JAX.
+`splatax` maintains strict numerical parity with upstream `gsplat 1.6.0`: **`6.3e-8` forward RGB MAE** and **`1.1e-9` alpha MAE** (300k Gaussians @ 720p), cross-verified across Pallas Mosaic GPU, CuTe DSL, and Pure JAX.
 
-Measured on an idle **NVIDIA RTX 5090 (`sm_120a`)** (`Python 3.12`, `jax[cuda13] >= 0.12.1`, `flax >= 0.12.12`, `nvidia-cutlass-dsl[cu13] >= 4.8.0`, `tile_size=16`, `SH degree=3`):
+Measured on an idle **NVIDIA GeForce RTX 5090 (`sm_120a`)** at commit `21cc8b2` (`Python 3.12`, `jax[cuda13] >= 0.12.1`, `flax >= 0.12.12`, `nvidia-cutlass-dsl[cu13] >= 4.9.0`, `tile_size=16`, `SH degree=3`). The Mip-NeRF 360 suite below runs with the default `SPLATAX_BACKEND=auto` (**Pallas Mosaic GPU** standalone backend):
 
 ### Mip-NeRF 360 End-to-End Evaluation (7-Scene Mean, Matching [gsplat eval.html](https://docs.gsplat.studio/main/tests/eval.html))
 
-Full reproduction across all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; pretrained AlexNet LPIPS, isolated train and eval processes). See **[docs/eval.md](https://github.com/imgengineer/splatax/blob/main/docs/eval.md)** for all **12 per-scene breakdown tables** and protocol details.
+Reproduced with [examples/benchmarks/eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) across all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; pretrained AlexNet LPIPS, isolated train and eval processes). 30k 3DGS training uses **44% less peak GPU memory** than `gsplat` and **65% less** than Inria 3DGS, completing all 70 runs in **2.77 h**. See **[docs/eval.md](https://github.com/imgengineer/splatax/blob/main/docs/eval.md)** for all **12 per-scene breakdown tables** and protocol details.
 
 #### 3DGS Default (7k & 30k)
 
@@ -96,23 +96,23 @@ Full reproduction across all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` *(TITAN RTX)* | 27.23 | 0.829 | 0.204 | 7.73 | 6m06s | 2.37 |
 | `gsplat-7k` *(TITAN RTX)* | 27.21 | 0.831 | 0.202 | 4.14 | 5m35s | 2.39 |
-| **`splatax-7k` *(RTX 5090)*** | **27.13** | **0.830** | **0.209** | **2.40** | **0m36s** | **2.24** |
+| **`splatax-7k` *(RTX 5090)*** | **27.11** | **0.830** | **0.209** | **2.34** | **0m31s** | **2.24** |
 | `inria-30k` *(TITAN RTX)* | 28.95 | 0.870 | 0.138 | 8.95 | 37m13s | 3.19 |
 | `gsplat-30k (1 GPU)` *(TITAN RTX)* | 28.95 | 0.870 | 0.135 | 5.58 | 35m50s | 3.25 |
-| **`splatax-30k (1 GPU)` *(RTX 5090)*** | **28.96** | **0.871** | **0.141** | **3.09** | **2m24s** | **3.02** |
+| **`splatax-30k (1 GPU)` *(RTX 5090)*** | **28.96** | **0.870** | **0.141** | **3.15** | **2m21s** | **3.02** |
 
 #### Feature Ablation (30k, vs. Upstream A100 Baseline)
 
 | Feature | splatax PSNR | gsplat PSNR | splatax SSIM | gsplat SSIM | splatax LPIPS | gsplat LPIPS | splatax #GS | splatax Mem (GB) | gsplat Mem | splatax Time (min) | gsplat Time (A100) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **default settings** | **28.96** | 29.00 | **0.871** | 0.87 | **0.141** | 0.14 | 3,022,100 | **3.09** | 5.62 | **2.40** | 19.39 |
-| **absgrad** | **28.99** | 29.11 | **0.878** | 0.88 | **0.127** | 0.12 | 2,532,949 | **2.71** | 4.40 | **2.17** | 18.10 |
-| **antialiased** | **29.00** | 29.03 | **0.870** | 0.87 | **0.144** | 0.14 | 3,421,939 | **3.56** | 5.87 | **2.31** | 19.52 |
-| **mcmc (1 mill)** | **28.90** | 29.18 | **0.862** | 0.87 | **0.158** | 0.14 | 1,000,000 | **1.24** | 1.98 | **1.36** | 15.42 |
-| **mcmc (2 mill)** | **29.26** | 29.53 | **0.873** | 0.88 | **0.139** | 0.13 | 2,000,000 | **2.17** | 3.43 | **2.15** | 21.79 |
-| **mcmc (3 mill)** | **29.45** | 29.65 | **0.877** | 0.89 | **0.131** | 0.12 | 3,000,000 | **3.07** | 4.99 | **2.91** | 27.63 |
-| **absgrad & antialiased** | **29.06** | 29.14 | **0.878** | 0.88 | **0.128** | 0.13 | 2,824,832 | **3.08** | 4.57 | **2.19** | 18.43 |
-| **mcmc & antialiased** | **28.78** | 29.23 | **0.859** | 0.87 | **0.165** | 0.14 | 1,000,000 | **1.25** | 2.00 | **1.29** | 15.75 |
+| **default settings** | **28.96** | 29.00 | **0.870** | 0.87 | **0.141** | 0.14 | 3,018,111 | **3.15** | 5.62 | **2.35** | 19.39 |
+| **absgrad** | **29.10** | 29.11 | **0.878** | 0.88 | **0.126** | 0.12 | 2,534,872 | **2.67** | 4.40 | **2.15** | 18.10 |
+| **antialiased** | **28.95** | 29.03 | **0.869** | 0.87 | **0.145** | 0.14 | 3,425,394 | **3.52** | 5.87 | **2.24** | 19.52 |
+| **mcmc (1 mill)** | **28.89** | 29.18 | **0.862** | 0.87 | **0.158** | 0.14 | 1,000,000 | **1.21** | 1.98 | **1.36** | 15.42 |
+| **mcmc (2 mill)** | **29.29** | 29.53 | **0.873** | 0.88 | **0.139** | 0.13 | 2,000,000 | **2.13** | 3.43 | **2.16** | 21.79 |
+| **mcmc (3 mill)** | **29.42** | 29.65 | **0.877** | 0.89 | **0.132** | 0.12 | 3,000,000 | **3.24** | 4.99 | **2.90** | 27.63 |
+| **absgrad & antialiased** | **29.14** | 29.14 | **0.878** | 0.88 | **0.127** | 0.13 | 2,824,633 | **2.99** | 4.57 | **2.17** | 18.43 |
+| **mcmc & antialiased** | **28.79** | 29.23 | **0.859** | 0.87 | **0.165** | 0.14 | 1,000,000 | **1.21** | 2.00 | **1.30** | 15.75 |
 
 #### 2DGS (30k, vs. Upstream RTX 4090 Baseline)
 
@@ -120,32 +120,32 @@ Full reproduction across all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | No Regularization | `inria-30k` *(RTX 4090)* | 28.73 | 0.860 | 0.148 | 3.73 | 22m16s |
 | No Regularization | `gsplat-30k` *(RTX 4090)* | 28.76 | 0.867 | 0.145 | 3.70 | 15m44s |
-| **No Regularization** | **`splatax-30k` *(RTX 5090)*** | **28.74** | **0.864** | **0.149** | **2.79** | **3m30s** |
+| **No Regularization** | **`splatax-30k` *(RTX 5090)*** | **28.80** | **0.864** | **0.148** | **3.37** | **3m32s** |
 | Normal + Distortion Reg | `inria-30k` *(RTX 4090)* | 28.05 | 0.848 | 0.186 | 3.76 | 22m06s |
 | Normal + Distortion Reg | `gsplat-30k` *(RTX 4090)* | 27.80 | 0.842 | 0.169 | 3.61 | 16m44s |
-| **Normal + Distortion Reg** | **`splatax-30k` *(RTX 5090)*** | **28.52** | **0.861** | **0.152** | **2.92** | **3m57s** |
+| **Normal + Distortion Reg** | **`splatax-30k` *(RTX 5090)*** | **28.48** | **0.861** | **0.152** | **2.90** | **3m36s** |
 
 ### End-to-End `Trainer` Single Step (L1 + SSIM + Fused 6-Tensor `SelectiveAdam` + Strategy Stats, 1280×720)
 
-| Mode & Scene | Step | CuTe DSL (`min / med`) | Pallas Mosaic GPU (`min / med`) | CuTe Throughput (`med`) |
+| Mode & Scene | Step | Pallas Mosaic GPU (`min / med`) | CuTe DSL (`min / med`) | Throughput (Pallas / CuTe `med`) |
 | :--- | :--- | ---: | ---: | ---: |
-| `2dgs` (100k Gaussians) | `step=6` (SH0) | `2.728 / 2.801 ms` | `3.377 / 3.457 ms` | **357 step/s** |
-| `2dgs` (100k Gaussians) | `step=3001` (SH3) | `2.800 / 2.878 ms` | `3.219 / 3.311 ms` | **348 step/s** |
-| `3dgs` (300k Gaussians) | `step=6` (SH0) | `1.699 / 1.737 ms` | `1.915 / 2.060 ms` | **576 step/s** |
-| `3dgs` (300k Gaussians) | `step=3001` (SH3) | **`1.547 / 1.602 ms`** | `1.677 / 1.777 ms` | **624 step/s** |
-| `3dgut / Eval3D` (100k Gaussians) | `step=6` (SH0) | `2.550 / 2.616 ms` | `3.525 / 3.652 ms` | **382 step/s** |
-| `3dgut / Eval3D` (100k Gaussians) | `step=3001` (SH3) | **`2.333 / 2.431 ms`** | `3.185 / 3.325 ms` | **411 step/s** |
+| `2dgs` (100k Gaussians) | `step=6` (SH0) | `2.001 / 2.169 ms` | **`1.802 / 1.962 ms`** | 461 / **510** step/s |
+| `2dgs` (100k Gaussians) | `step=3001` (SH3) | `2.079 / 2.145 ms` | **`1.859 / 2.030 ms`** | 466 / **493** step/s |
+| `3dgs` (300k Gaussians) | `step=6` (SH0) | `1.506 / 1.576 ms` | **`1.453 / 1.493 ms`** | 634 / **670** step/s |
+| `3dgs` (300k Gaussians) | `step=3001` (SH3) | `1.651 / 1.692 ms` | **`1.574 / 1.615 ms`** | 591 / **619** step/s |
+| `3dgut / Eval3D` (100k Gaussians) | `step=6` (SH0) | **`2.086 / 2.260 ms`** | `2.091 / 2.288 ms` | **442** / 437 step/s |
+| `3dgut / Eval3D` (100k Gaussians) | `step=3001` (SH3) | `2.156 / 2.346 ms` | **`2.172 / 2.306 ms`** | 426 / **434** step/s |
 
 ### Core Kernel Microbenchmarks (RTX 5090, Idle)
 
-| Kernel & Workload | CuTe DSL | Pallas Mosaic GPU | Notes |
+| Kernel & Workload | Pallas Mosaic GPU | CuTe DSL | Notes |
 | :--- | ---: | ---: | :--- |
-| `SH3` (`300k`) · fwd / fwd+bwd | `0.062 / 0.116 ms` | `0.050 / 0.204 ms` | Coalesced 32-row SMEM (`skip_shN=0.072 ms`) |
-| `3DGS Rasterizer` (`300k` @ 720p, `c=3`) · fwd / fwd+bwd | `0.205 / 0.532 ms` | `0.224 / 0.628 ms` | 4.28M intersections, 2×2 quad + `half2` |
-| `3DGS Rasterizer` (`300k` @ 720p, `c=4`) · fwd / fwd+bwd | `0.207 / 0.546 ms` | `0.228 / 0.677 ms` | 4-channel RGBA path |
-| `Radix Pair Sort` (`720p`, `4.28M / 4.5M`) · unif / clust8 | `0.105 / 0.089 ms` | — | 128-bit `v4` loads + 48-reg fused scatter |
-| `Fused L1+SSIM` (`720p`, `f32 / u8`) · med | `0.107 / 0.111 ms` | `0.136 / 0.151 ms` | 80 regs, 0 spill, streaming SMEM |
-| `Fused L1+SSIM` (`1080p`, `f32 / u8`) · med | `0.207 / 0.208 ms` | `0.277 / 0.292 ms` | In-kernel `uint8` normalization |
+| `SH3` (`300k`) · fwd / fwd+bwd | **`0.069 / 0.146 ms`** | `0.069 / 0.157 ms` | Coalesced 32-row SMEM, split `(sh0, shN)` |
+| `3DGS Rasterizer` (`300k` @ 720p, `c=3`) · fwd / fwd+bwd | **`0.172`** / `0.455 ms` | `0.187` / **`0.436 ms`** | 4.17M pairs, per-warp culling + `8×8` quad bwd |
+| `3DGS Rasterizer` (`300k` @ 720p, `c=4`) · fwd / fwd+bwd | **`0.172 / 0.460 ms`** | `0.195 / 0.463 ms` | 4-channel RGBA / RGB+D path |
+| `isect_tiles` (`300k` @ 720p, `4.17M` pairs) · med | `0.265 ms` | **`0.200 ms`** | AccuTile ellipse culling + radix pair sort |
+| `Fused L1+SSIM` (`720p`, `f32 / u8`) · med | `0.115 / 0.116 ms` | **`0.113 / 0.111 ms`** | Streaming SMEM, in-kernel `uint8` normalization |
+| `Fused L1+SSIM` (`1080p`, `f32 / u8`) · med | `0.204 / 0.204 ms` | **`0.197 / 0.195 ms`** | Fused forward + analytical backward |
 
 Run standalone training evaluation, reproducible benchmarks, or built-in kernel profiling:
 
@@ -244,7 +244,7 @@ uv run splatax-view /path/to/splats.ply --scene /path/to/colmap
 
 ## Inference Rendering
 
-`splatax` includes a low-latency inference-only rendering path under `splatax.experimental`, inspired by [HiGS (Hierarchically Tiled Gaussian Splatting)](https://research.nvidia.com/labs/sil/projects/higs/). Scene attributes are packed into planar FP32 means, compact FP16 `(quat, scale, opacity)`, and cached native FP16 / `32b` / `16b` YCoCg SH3 bitstreams decoded directly in registers inside the CuTe DSL kernels (skipping SH loads for culled Gaussians, activating two-level `16×16` macro-tile → `4×(8×8)` sub-tile exact convex quadratic culling with per-warp early exit for `tile_size=8`, and emitting FP16 RGBT directly):
+`splatax` includes a low-latency inference-only rendering path under `splatax.experimental`, inspired by [HiGS (Hierarchically Tiled Gaussian Splatting)](https://research.nvidia.com/labs/sil/projects/higs/). Scene attributes are packed into planar FP32 means, compact FP16 `(quat, scale, opacity)`, and cached native FP16 / `32b` / `16b` YCoCg SH3 bitstreams decoded directly in registers on both Pallas Mosaic GPU and CuTe DSL (skipping SH loads for culled Gaussians, activating two-level `16×16` macro-tile → `4×(8×8)` sub-tile exact convex quadratic culling with per-warp early exit for `tile_size=8`, and emitting FP16 RGBT directly):
 
 ```python
 from splatax.scene import GaussianInferenceScene
@@ -266,11 +266,16 @@ uv run python examples/sample_inference.py --sh_compression 32b
 uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inference --sh_compression 32b
 ```
 
-| Scene & Resolution (RTX 5090, `tile_size=16`) | `none` (FP16 SH3) | `32b` (32 B/Gaussian) | `16b` (16 B/Gaussian) |
-| :--- | ---: | ---: | ---: |
-| `300k` · 1280×720 | 0.392 ms (2,553 FPS) | 0.379 ms (2,637 FPS) | **0.378 ms (2,643 FPS)** |
-| `300k` · 1920×1080 | 0.590 ms (1,696 FPS) | 0.581 ms (1,722 FPS) | **0.578 ms (1,729 FPS)** |
-| `1M` · 1920×1080 | 1.009 ms (991 FPS) | 0.971 ms (1,030 FPS) | **0.964 ms (1,037 FPS)** |
+| Scene & Resolution (RTX 5090) | Backend | `none` (FP16 SH3) | `32b` (32 B/Gaussian) | `16b` (16 B/Gaussian) |
+| :--- | :--- | ---: | ---: | ---: |
+| `300k` · 1280×720 (`ts=16`) | `pallas` | 0.405 ms (2,472 FPS) | 0.394 ms (2,537 FPS) | 0.391 ms (2,556 FPS) |
+| `300k` · 1280×720 (`ts=16`) | `cute` | 0.370 ms (2,701 FPS) | 0.351 ms (2,849 FPS) | **0.350 ms (2,857 FPS)** |
+| `300k` · 1920×1080 (`ts=16`) | `pallas` | 0.590 ms (1,695 FPS) | 0.581 ms (1,722 FPS) | 0.579 ms (1,727 FPS) |
+| `300k` · 1920×1080 (`ts=16`) | `cute` | 0.516 ms (1,937 FPS) | 0.506 ms (1,975 FPS) | **0.497 ms (2,012 FPS)** |
+| `1M` · 1280×720 (`ts=8`) | `pallas` | 0.840 ms (1,191 FPS) | 0.794 ms (1,259 FPS) | 0.782 ms (1,279 FPS) |
+| `1M` · 1280×720 (`ts=8`) | `cute` | 0.622 ms (1,608 FPS) | 0.592 ms (1,690 FPS) | **0.578 ms (1,731 FPS)** |
+| `1M` · 1920×1080 (`ts=8`) | `pallas` | 1.311 ms (763 FPS) | 1.281 ms (781 FPS) | 1.279 ms (782 FPS) |
+| `1M` · 1920×1080 (`ts=8`) | `cute` | 1.048 ms (954 FPS) | 1.017 ms (983 FPS) | **0.997 ms (1,003 FPS)** |
 
 ## Architecture & Testing
 

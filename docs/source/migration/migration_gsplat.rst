@@ -30,7 +30,7 @@ API Mapping at a Glance
      - Pass ``means2d_grad_carrier`` to capture screen-space gradients cleanly under JAX autodiff
    * - ``gsplat.optimizers.SelectiveAdam``
      - :class:`splatax.SelectiveAdam`
-     - Visibility-gated sparse Adam (fused 6-tensor CuTe kernel in ``Trainer``)
+     - Visibility-gated sparse Adam (fused 6-tensor Pallas / CuTe kernel in ``Trainer``)
    * - ``torch.utils.data.DataLoader(num_workers=4)``
      - :meth:`splatax.io_manager.ColmapDataset.to_grain_dataloader`
      - ``grain.samplers.IndexSampler`` + ``grain.DataLoader(worker_count=4)`` with optional ``cache_images=True/"auto"`` (``pinned_host``)

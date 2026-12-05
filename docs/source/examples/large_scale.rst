@@ -13,14 +13,16 @@ Architecture Highlights
 * **Compact Planar + FP16 Packing**: :class:`splatax.scene.GaussianInferenceScene` packs
   Gaussian attributes into planar FP32 ``means``, compact FP16 ``(quat, scale, opacity)``,
   and cached SH3 bitstreams (``"none"`` FP16, ``"32b"``, or ``"16b"`` YCoCg).
-* **Zero-Unpack Register Decoding**: CuTe DSL kernels decode compressed SH3 directly in
-  GPU registers, skipping SH loads completely for frustum-culled Gaussians.
+* **Zero-Unpack Register Decoding**: Both Pallas Mosaic GPU (``splatax.pallas.inference_fused``)
+  and CuTe DSL (``splatax.kernels.inference_fused``) decode compressed SH3 bitstreams directly
+  in GPU registers, skipping SH loads completely for frustum-culled Gaussians.
 * **Two-Level Hierarchical Culling**: With ``tile_size=8``, ``splatax`` activates a
   two-level ``16x16`` macro-tile → ``4x(8x8)`` sub-tile exact convex quadratic culler
   with per-warp early exit and emits FP16 RGBT frames directly.
-* **1,000+ FPS Throughput**: On an NVIDIA RTX 5090 at 1M Gaussians @ 720p,
-  ``GaussianInferenceRenderer`` achieves **1,004 FPS** (``tile_size=16``) and
-  **1,080 FPS** (``tile_size=8``) in ``32b`` SH3 mode.
+* **1,200+ FPS Throughput**: On an NVIDIA RTX 5090 at 1M Gaussians @ 720p in ``32b`` SH3 mode,
+  ``GaussianInferenceRenderer`` reaches **1,225 / 1,259 FPS** (``tile_size=16 / 8``) on Pallas
+  Mosaic GPU and **1,657 / 1,690 FPS** on CuTe DSL. See :doc:`../tests/profile` for the full
+  resolution and compression breakdown.
 
 Python API Example
 ------------------
