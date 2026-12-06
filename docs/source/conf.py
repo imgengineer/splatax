@@ -84,6 +84,7 @@ add_module_names = False
 
 html_theme = "furo"
 html_title = f"splatax {version}"
+html_favicon = "assets/splatax-mark.svg"
 html_static_path = ["assets"]
 html_context = {"doc_lang": "zh"}
 html_theme_options = {
@@ -94,11 +95,11 @@ html_theme_options = {
     "source_branch": "main",
     "source_directory": "docs/source/",
     "light_css_variables": {
-        "color-brand-primary": "#2E5A84",
-        "color-brand-content": "#2E5A84",
+        "color-brand-primary": "#0284C7",
+        "color-brand-content": "#2563EB",
     },
     "dark_css_variables": {
-        "color-brand-primary": "#60A5FA",
+        "color-brand-primary": "#38BDF8",
         "color-brand-content": "#60A5FA",
     },
 }

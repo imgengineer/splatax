@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/splatax-logo-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/splatax-logo.svg">
-  <img alt="splatax" src="assets/splatax-logo.svg" width="520">
+  <img alt="splatax" src="assets/splatax-logo.svg" width="380">
 </picture>
 
 **基于 JAX、Flax NNX、Pallas Mosaic GPU 与 NVIDIA CUTLASS CuTe DSL 的开源可微高斯泼溅库。**

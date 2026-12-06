@@ -3,13 +3,13 @@ splatax
 
 .. image:: assets/splatax-logo.svg
    :class: only-light
-   :width: 520
+   :width: 380
    :align: center
    :alt: splatax
 
 .. image:: assets/splatax-logo-dark.svg
    :class: only-dark
-   :width: 520
+   :width: 380
    :align: center
    :alt: splatax
 

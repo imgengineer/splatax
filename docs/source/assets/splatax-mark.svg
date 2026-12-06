@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="splatax">
+  <title>splatax</title>
+  <defs>
+    <!-- Soft outer 3-sigma Gaussian falloff auras -->
+    <radialGradient id="sm_auraV" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#5B21B6" stop-opacity="0.22" />
+      <stop offset="62%" stop-color="#5B21B6" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#3730A3" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="sm_auraC" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.22" />
+      <stop offset="62%" stop-color="#38BDF8" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Back Anisotropic Gaussian Splat (Deep Indigo -> Violet) -->
+    <linearGradient id="sm_lobeIndigo" x1="10%" y1="90%" x2="90%" y2="10%">
+      <stop offset="0%" stop-color="#3730A3" stop-opacity="0.94" />
+      <stop offset="48%" stop-color="#5B21B6" stop-opacity="0.91" />
+      <stop offset="100%" stop-color="#9368F9" stop-opacity="0.88" />
+    </linearGradient>
+
+    <!-- Middle Anisotropic Gaussian Splat (Electric Azure -> Cobalt, crossing X) -->
+    <linearGradient id="sm_lobeAzure" x1="8%" y1="12%" x2="92%" y2="88%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.93" />
+      <stop offset="52%" stop-color="#2563EB" stop-opacity="0.89" />
+      <stop offset="100%" stop-color="#1D4ED8" stop-opacity="0.91" />
+    </linearGradient>
+
+    <!-- Front Volumetric Gaussian Lobe (Luminous Teal-Cyan with soft Gaussian edge) -->
+    <radialGradient id="sm_lobeCyan" cx="38%" cy="44%" r="60%" fx="32%" fy="38%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.96" />
+      <stop offset="54%" stop-color="#06B6D4" stop-opacity="0.84" />
+      <stop offset="86%" stop-color="#0284C7" stop-opacity="0.46" />
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Directional glass rim highlight (upper-left key light) -->
+    <linearGradient id="sm_glassRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.56" />
+      <stop offset="45%" stop-color="#E0F2FE" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06" />
+    </linearGradient>
+
+    <!-- Alpha-composited luminous intersection core (Gaussian mean mu) -->
+    <radialGradient id="sm_core" cx="46%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1" />
+      <stop offset="34%" stop-color="#ECFEFF" stop-opacity="0.92" />
+      <stop offset="68%" stop-color="#38BDF8" stop-opacity="0.38" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Wordmark 'ax' optical prism gradient -->
+    <linearGradient id="sm_axGrad" x1="0%" y1="12%" x2="100%" y2="88%">
+      <stop offset="0%" stop-color="#0D9488" />
+      <stop offset="46%" stop-color="#0284C7" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+  </defs>
+  <g transform="translate(60.00 60.00) scale(1.0800)">
+    <!-- Soft outer 3-sigma Gaussian radiance -->
+    <ellipse cx="-2" cy="2" rx="52" ry="30" transform="rotate(-38)" fill="url(#sm_auraV)" />
+    <ellipse cx="2" cy="-2" rx="52" ry="30" transform="rotate(38)" fill="url(#sm_auraC)" />
+
+    <!-- Back Anisotropic Gaussian Splat (Indigo-Violet, -38 deg) -->
+    <g transform="translate(-1.5 1.5) rotate(-38)">
+      <ellipse cx="0" cy="0" rx="44.5" ry="18.5" fill="url(#sm_lobeIndigo)" />
+      <ellipse cx="-3" cy="-2.5" rx="32" ry="10.5" fill="#DDD6FE" fill-opacity="0.16" />
+      <ellipse cx="0" cy="0" rx="43.8" ry="17.8" fill="none" stroke="url(#sm_glassRim)" stroke-width="0.9" />
+    </g>
+
+    <!-- Middle Anisotropic Gaussian Splat (Cobalt-Azure, +38 deg -> crisp JAX X crossing) -->
+    <g transform="translate(1.5 1) rotate(38)">
+      <ellipse cx="0" cy="0" rx="43.5" ry="18" fill="url(#sm_lobeAzure)" fill-opacity="0.87" />
+      <ellipse cx="0" cy="0" rx="42.8" ry="17.3" fill="none" stroke="url(#sm_glassRim)" stroke-width="1.05" />
+    </g>
+
+    <!-- Front Translucent Gaussian Lobe (Luminous Cyan-Teal volumetric depth accent) -->
+    <g transform="translate(3 -5.5) rotate(-17)">
+      <ellipse cx="0" cy="0" rx="31" ry="14" fill="url(#sm_lobeCyan)" />
+    </g>
+
+    <!-- Radiant Alpha-Composited Focal Core (Gaussian mean mu) -->
+    <g transform="translate(0 -0.5) rotate(-20)">
+      <ellipse cx="0" cy="0" rx="19.5" ry="14.5" fill="url(#sm_core)" />
+      <ellipse cx="-0.8" cy="-0.6" rx="7.6" ry="5.6" fill="#FFFFFF" fill-opacity="0.96" />
+    </g>
+  </g>
+</svg>

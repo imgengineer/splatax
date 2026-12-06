@@ -1,79 +1,102 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 152" width="640" height="152" role="img" aria-label="splatax logo">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 372 120" width="372" height="120" role="img" aria-label="splatax">
+  <title>splatax</title>
   <defs>
-    <clipPath id="emblemClip">
-      <polygon points="28,20 124,20 132,28 132,124 124,132 28,132 20,124 20,28" />
-    </clipPath>
+    <!-- Soft outer 3-sigma Gaussian falloff auras -->
+    <radialGradient id="sl_auraV" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#5B21B6" stop-opacity="0.15" />
+      <stop offset="62%" stop-color="#5B21B6" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#3730A3" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="sl_auraC" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.15" />
+      <stop offset="62%" stop-color="#0EA5E9" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Back Anisotropic Gaussian Splat (Deep Indigo -> Violet) -->
+    <linearGradient id="sl_lobeIndigo" x1="10%" y1="90%" x2="90%" y2="10%">
+      <stop offset="0%" stop-color="#3730A3" stop-opacity="0.94" />
+      <stop offset="48%" stop-color="#5B21B6" stop-opacity="0.91" />
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0.88" />
+    </linearGradient>
+
+    <!-- Middle Anisotropic Gaussian Splat (Electric Azure -> Cobalt, crossing X) -->
+    <linearGradient id="sl_lobeAzure" x1="8%" y1="12%" x2="92%" y2="88%">
+      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.93" />
+      <stop offset="52%" stop-color="#2563EB" stop-opacity="0.89" />
+      <stop offset="100%" stop-color="#1D4ED8" stop-opacity="0.91" />
+    </linearGradient>
+
+    <!-- Front Volumetric Gaussian Lobe (Luminous Teal-Cyan with soft Gaussian edge) -->
+    <radialGradient id="sl_lobeCyan" cx="38%" cy="44%" r="60%" fx="32%" fy="38%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.96" />
+      <stop offset="54%" stop-color="#06B6D4" stop-opacity="0.84" />
+      <stop offset="86%" stop-color="#0284C7" stop-opacity="0.46" />
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Directional glass rim highlight (upper-left key light) -->
+    <linearGradient id="sl_glassRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.60" />
+      <stop offset="45%" stop-color="#E0F2FE" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06" />
+    </linearGradient>
+
+    <!-- Alpha-composited luminous intersection core (Gaussian mean mu) -->
+    <radialGradient id="sl_core" cx="46%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1" />
+      <stop offset="34%" stop-color="#ECFEFF" stop-opacity="0.92" />
+      <stop offset="68%" stop-color="#38BDF8" stop-opacity="0.38" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Wordmark 'ax' optical prism gradient -->
+    <linearGradient id="sl_axGrad" x1="0%" y1="12%" x2="100%" y2="88%">
+      <stop offset="0%" stop-color="#0D9488" />
+      <stop offset="46%" stop-color="#0284C7" />
+      <stop offset="100%" stop-color="#4F46E5" />
+    </linearGradient>
   </defs>
+  <g transform="translate(56.00 60.00) scale(0.9800)">
+    <!-- Soft outer 3-sigma Gaussian radiance -->
+    <ellipse cx="-2" cy="2" rx="52" ry="30" transform="rotate(-38)" fill="url(#sl_auraV)" />
+    <ellipse cx="2" cy="-2" rx="52" ry="30" transform="rotate(38)" fill="url(#sl_auraC)" />
 
-  <!-- Chamfered Octagonal Optical Viewport -->
-  <polygon
-    points="28,20 124,20 132,28 132,124 124,132 28,132 20,124 20,28"
-    fill="#F8FAFC"
-    stroke="#CBD5E1"
-    stroke-width="1"
-  />
-
-  <g clip-path="url(#emblemClip)">
-    <!-- 4x4 Subtiled Rasterization Grid -->
-    <g stroke="#94A3B8" stroke-opacity="0.26" stroke-width="0.75">
-      <line x1="48" y1="20" x2="48" y2="132" />
-      <line x1="76" y1="20" x2="76" y2="132" />
-      <line x1="104" y1="20" x2="104" y2="132" />
-      <line x1="20" y1="48" x2="132" y2="48" />
-      <line x1="20" y1="76" x2="132" y2="76" />
-      <line x1="20" y1="104" x2="132" y2="104" />
+    <!-- Back Anisotropic Gaussian Splat (Indigo-Violet, -38 deg) -->
+    <g transform="translate(-1.5 1.5) rotate(-38)">
+      <ellipse cx="0" cy="0" rx="44.5" ry="18.5" fill="url(#sl_lobeIndigo)" />
+      <ellipse cx="-3" cy="-2.5" rx="32" ry="10.5" fill="#DDD6FE" fill-opacity="0.16" />
+      <ellipse cx="0" cy="0" rx="43.8" ry="17.8" fill="none" stroke="url(#sl_glassRim)" stroke-width="0.9" />
     </g>
 
-    <!-- Secondary Orthogonal Cross-Section Contours -->
-    <g transform="translate(76 76) rotate(54)">
-      <ellipse cx="0" cy="0" rx="34" ry="11" fill="none" stroke="#64748B" stroke-opacity="0.55" stroke-width="0.9" stroke-dasharray="3 3" />
-      <ellipse cx="0" cy="0" rx="21" ry="6.8" fill="none" stroke="#64748B" stroke-opacity="0.65" stroke-width="0.9" />
+    <!-- Middle Anisotropic Gaussian Splat (Cobalt-Azure, +38 deg -> crisp JAX X crossing) -->
+    <g transform="translate(1.5 1) rotate(38)">
+      <ellipse cx="0" cy="0" rx="43.5" ry="18" fill="url(#sl_lobeAzure)" fill-opacity="0.87" />
+      <ellipse cx="0" cy="0" rx="42.8" ry="17.3" fill="none" stroke="url(#sl_glassRim)" stroke-width="1.05" />
     </g>
 
-    <!-- Primary Projected Gaussian Iso-Contours (1-sigma / 2-sigma / 3-sigma) -->
-    <g transform="translate(76 76) rotate(-28)">
-      <ellipse cx="0" cy="0" rx="44" ry="20" fill="none" stroke="#475569" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4 3" />
-      <ellipse cx="0" cy="0" rx="31" ry="14" fill="#2E5A84" fill-opacity="0.08" stroke="#334155" stroke-width="1.3" />
-      <ellipse cx="0" cy="0" rx="17.5" ry="8" fill="#2E5A84" fill-opacity="0.11" stroke="#2E5A84" stroke-width="1.7" />
+    <!-- Front Translucent Gaussian Lobe (Luminous Cyan-Teal volumetric depth accent) -->
+    <g transform="translate(3 -5.5) rotate(-17)">
+      <ellipse cx="0" cy="0" rx="31" ry="14" fill="url(#sl_lobeCyan)" />
+    </g>
 
-      <!-- Principal Eigenvector Axes & Endpoint Markers -->
-      <line x1="-49" y1="0" x2="49" y2="0" stroke="#2E5A84" stroke-opacity="0.85" stroke-width="1.05" />
-      <line x1="0" y1="-25" x2="0" y2="25" stroke="#2E5A84" stroke-opacity="0.7" stroke-width="1.05" />
-      <rect x="-45.5" y="-1.5" width="3" height="3" fill="#2E5A84" />
-      <rect x="42.5" y="-1.5" width="3" height="3" fill="#2E5A84" />
+    <!-- Radiant Alpha-Composited Focal Core (Gaussian mean mu) -->
+    <g transform="translate(0 -0.5) rotate(-20)">
+      <ellipse cx="0" cy="0" rx="19.5" ry="14.5" fill="url(#sl_core)" />
+      <ellipse cx="-0.8" cy="-0.6" rx="7.6" ry="5.6" fill="#FFFFFF" fill-opacity="0.96" />
     </g>
   </g>
-
-  <!-- Crisp Diamond Mean Origin (mu) -->
-  <g transform="translate(76 76) rotate(45)">
-    <rect x="-2.5" y="-2.5" width="5" height="5" fill="#0B0F17" />
-    <circle cx="0" cy="0" r="1" fill="#F8FAFC" />
+  <!-- Vector Wordmark: splat -->
+  <g fill="#0F172A">
+    <path d="M139.88525390625 83.9521484375C149.99267578125 83.9521484375 157.02392578125 78.8984375 157.02392578125 71.17138671875C157.02392578125 65.4951171875 153.43505859375 62.1259765625 145.634765625 60.587890625L138.310546875 59.15966796875C135.34423828125 58.537109375 133.623046875 57.25537109375 133.623046875 55.27783203125C133.623046875 52.970703125 135.85693359375 51.17626953125 139.5556640625 51.17626953125C143.3642578125 51.17626953125 146.0009765625 53.4833984375 146.07421875 56.59619140625H156.07177734375C155.85205078125 48.53955078125 149.26025390625 43.5224609375 139.2626953125 43.5224609375C129.19189453125 43.5224609375 122.8564453125 48.3564453125 122.8564453125 55.6806640625C122.8564453125 61.6865234375 126.84814453125 65.4951171875 134.35546875 66.9599609375L141.13037109375 68.2783203125C144.27978515625 68.90087890625 146.1474609375 70.109375 146.1474609375 72.16015625C146.1474609375 74.54052734375 143.69384765625 76.22509765625 139.7021484375 76.22509765625C135.49072265625 76.22509765625 133.00048828125 74.2109375 132.59765625 70.841796875H121.9775390625C122.63671875 79.15478515625 129.85107421875 83.9521484375 139.88525390625 83.9521484375Z" />
+    <path d="M160.71005859375 98.3076171875H171.51328125V77.2138671875H171.62314453125C173.85703125 81.57177734375 177.77548828125 83.8056640625 182.8658203125 83.8056640625C192.9732421875 83.8056640625 199.60166015625 75.7490234375 199.60166015625 63.62744140625C199.60166015625 51.76220703125 192.8267578125 43.5224609375 182.9390625 43.5224609375C177.92197265625 43.5224609375 173.85703125 45.53662109375 171.47666015625 49.56494140625H171.366796875V44.328125H160.71005859375ZM180.0826171875 75.0166015625C174.62607421875 75.0166015625 171.0005859375 70.548828125 171.0005859375 63.62744140625C171.0005859375 56.74267578125 174.62607421875 52.23828125 180.0826171875 52.23828125C185.31943359375 52.23828125 188.7251953125 56.37646484375 188.7251953125 63.62744140625C188.7251953125 70.87841796875 185.31943359375 75.0166015625 180.0826171875 75.0166015625Z" />
+    <path d="M213.3375 28.4345703125H202.53427734375V83.0H213.3375Z" />
+    <path d="M230.00830078125 83.6591796875C235.94091796875 83.6591796875 239.2734375 81.3154296875 241.32421875 77.54345703125H241.470703125V83.0H252.017578125V56.779296875C252.017578125 48.5029296875 245.9384765625 43.5224609375 235.35498046875 43.5224609375C224.73486328125 43.5224609375 218.43603515625 48.576171875 217.9599609375 56.5595703125H228.10400390625C228.3603515625 53.59326171875 230.9970703125 51.54248046875 235.025390625 51.54248046875C238.98046875 51.54248046875 241.36083984375 53.52001953125 241.36083984375 56.37646484375V56.6328125C241.36083984375 59.123046875 238.87060546875 59.45263671875 231.802734375 60.1484375C223.74609375 60.880859375 216.71484375 63.37109375 216.71484375 72.0869140625C216.71484375 79.81396484375 222.28125 83.6591796875 230.00830078125 83.6591796875ZM233.01123046875 76.15185546875C229.3857421875 76.15185546875 227.0419921875 74.54052734375 227.0419921875 71.7939453125C227.0419921875 68.7177734375 229.9716796875 67.28955078125 233.67041015625 66.740234375C237.1494140625 66.19091796875 240.18896484375 65.67822265625 241.43408203125 64.982421875V68.8642578125C241.43408203125 73.0390625 238.21142578125 76.15185546875 233.01123046875 76.15185546875Z" />
+    <path d="M279.16376953125 44.328125H271.25361328125V33.78125H260.450390625V44.328125H253.7853515625V52.78759765625H260.450390625V72.74609375C260.450390625 79.77734375 264.36884765625 83.0 272.86494140625 83.0H279.16376953125V74.54052734375H275.0255859375C272.0958984375 74.54052734375 271.25361328125 73.6982421875 271.25361328125 71.0615234375V52.78759765625H279.16376953125Z" />
   </g>
-
-  <!-- Precision Corner Registration Brackets -->
-  <g fill="none" stroke="#0B0F17" stroke-width="1.5" stroke-linecap="square">
-    <path d="M 16 32 L 16 16 L 32 16" />
-    <path d="M 120 16 L 136 16 L 136 32" />
-    <path d="M 16 120 L 16 136 L 32 136" />
-    <path d="M 120 136 L 136 136 L 136 120" />
+  <!-- Vector Wordmark: ax -->
+  <g fill="url(#sl_axGrad)">
+    <path d="M294.38730468750003 83.6591796875C300.31992187500003 83.6591796875 303.65244140625003 81.3154296875 305.70322265625003 77.54345703125H305.84970703125003V83.0H316.39658203125003V56.779296875C316.39658203125003 48.5029296875 310.31748046875003 43.5224609375 299.73398437500003 43.5224609375C289.11386718750003 43.5224609375 282.81503906250003 48.576171875 282.33896484375003 56.5595703125H292.48300781250003C292.73935546875003 53.59326171875 295.37607421875003 51.54248046875 299.40439453125003 51.54248046875C303.35947265625003 51.54248046875 305.73984375000003 53.52001953125 305.73984375000003 56.37646484375V56.6328125C305.73984375000003 59.123046875 303.24960937500003 59.45263671875 296.18173828125003 60.1484375C288.12509765625003 60.880859375 281.09384765625003 63.37109375 281.09384765625003 72.0869140625C281.09384765625003 79.81396484375 286.66025390625003 83.6591796875 294.38730468750003 83.6591796875ZM297.39023437500003 76.15185546875C293.76474609375003 76.15185546875 291.42099609375003 74.54052734375 291.42099609375003 71.7939453125C291.42099609375003 68.7177734375 294.35068359375003 67.28955078125 298.04941406250003 66.740234375C301.52841796875003 66.19091796875 304.56796875000003 65.67822265625 305.81308593750003 64.982421875V68.8642578125C305.81308593750003 73.0390625 302.59042968750003 76.15185546875 297.39023437500003 76.15185546875Z" />
+    <path d="M318.01962890625003 83.0H329.81162109375003L333.76669921875003 77.0673828125C335.19492187500003 74.7236328125 336.47666015625003 72.599609375 337.79501953125003 70.43896484375C339.04013671875003 72.599609375 340.32187500000003 74.7236328125 341.71347656250003 77.0673828125L345.59531250000003 83.0H357.42392578125003L343.76425781250003 63.04150390625L356.80136718750003 44.328125H345.19248046875003L341.71347656250003 49.748046875C340.32187500000003 51.98193359375 339.11337890625003 54.0693359375 337.90488281250003 56.15673828125C336.69638671875003 54.0693359375 335.48789062500003 51.98193359375 334.16953125000003 49.748046875L330.76376953125003 44.328125H318.97177734375003L331.86240234375003 63.2978515625Z" />
   </g>
-
-  <!-- Architectural Wordmark -->
-  <text x="160" y="82" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="66" letter-spacing="-2.2">
-    <tspan font-weight="700" fill="#0B0F17">splat</tspan><tspan font-weight="400" fill="#2E5A84">ax</tspan>
-  </text>
-
-  <!-- Right-Aligned Mode Tag -->
-  <text x="616" y="82" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="500" letter-spacing="1.4" fill="#64748B">
-    2DGS · 3DGS · 3DGUT · 4DGS
-  </text>
-
-  <!-- Precision Divider Rule -->
-  <line x1="160" y1="100" x2="228" y2="100" stroke="#2E5A84" stroke-width="1.5" />
-  <line x1="228" y1="100" x2="616" y2="100" stroke="#CBD5E1" stroke-width="1" />
-
-  <!-- Engineering Spec Line -->
-  <text x="160" y="122" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" letter-spacing="2.2" fill="#475569">
-    JAX / FLAX NNX / CUTE DSL / MOSAIC GPU
-  </text>
 </svg>
