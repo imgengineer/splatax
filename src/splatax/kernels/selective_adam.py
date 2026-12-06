@@ -1066,6 +1066,8 @@ def _selective_adam_trainer_tail_kernel(
     is_bucketed: cutlass.Constexpr,
     has_means_extra: cutlass.Constexpr,
     fuse_sh_bwd: cutlass.Constexpr,
+    dense_scales: cutlass.Constexpr,
+    dense_opacities: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -1107,6 +1109,11 @@ def _selective_adam_trainer_tail_kernel(
         ry_l = radii[g_l * 2 + 1]
         vis_l = (rx_l > 0) and (ry_l > 0)
     vis_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(vis_l))
+    act_mask = (
+        cutlass.Uint32(cute.arch.vote_ballot_sync(in_act_l))
+        if cutlass.const_expr(dense_scales or dense_opacities)
+        else vis_mask
+    )
 
     if vis_mask != cutlass.Uint32(0):
         n_act = cutlass.Int32(cute.arch.popc(vis_mask))
@@ -1155,7 +1162,7 @@ def _selective_adam_trainer_tail_kernel(
                     p_sh0, m_sh0, v_sh0, idx, gv, lrs[4], b1, b2, one_m_b1, one_m_b2, eps
                 )
         elif tid < 224:
-            if vis_l:
+            if in_act_l if cutlass.const_expr(dense_opacities) else vis_l:
                 gv = g_opa[g_l]
                 if cutlass.const_expr(apply_exp_sigmoid):
                     oa = opa_act[g_l]
@@ -1198,7 +1205,8 @@ def _selective_adam_trainer_tail_kernel(
         elif tid < 224:
             t = tid - 128
             r = t // 3
-            if (vis_mask & (cutlass.Uint32(1) << cutlass.Uint32(r))) != cutlass.Uint32(0):
+            s_mask = act_mask if cutlass.const_expr(dense_scales) else vis_mask
+            if (s_mask & (cutlass.Uint32(1) << cutlass.Uint32(r))) != cutlass.Uint32(0):
                 idx = g_base * 3 + t
                 gv = g_scales[idx]
                 if cutlass.const_expr(apply_exp_sigmoid):
@@ -1332,6 +1340,39 @@ def _selective_adam_trainer_tail_kernel(
                     p_means[idx] = pv_mean - lrs[0] * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
                     m_means[idx] = mv
                     v_means[idx] = vv
+    elif cutlass.const_expr(dense_scales or dense_opacities):
+        if act_mask != cutlass.Uint32(0):
+            if tid < 96:
+                if cutlass.const_expr(dense_scales):
+                    r = tid // 3
+                    if (act_mask & (cutlass.Uint32(1) << cutlass.Uint32(r))) != cutlass.Uint32(0):
+                        idx = g_base * 3 + tid
+                        gv = g_scales[idx]
+                        if cutlass.const_expr(apply_exp_sigmoid):
+                            gv = gv * scales_act[idx]
+                        _adam_update_elem(
+                            p_scales,
+                            m_scales,
+                            v_scales,
+                            idx,
+                            gv,
+                            lrs[1],
+                            b1,
+                            b2,
+                            one_m_b1,
+                            one_m_b2,
+                            eps,
+                        )
+            elif tid < 128:
+                if cutlass.const_expr(dense_opacities):
+                    if in_act_l:
+                        gv = g_opa[g_l]
+                        if cutlass.const_expr(apply_exp_sigmoid):
+                            oa = opa_act[g_l]
+                            gv = gv * oa * (cute.Float32(1.0) - oa)
+                        _adam_update_elem(
+                            p_opa, m_opa, v_opa, g_l, gv, lrs[3], b1, b2, one_m_b1, one_m_b2, eps
+                        )
 
 
 @cute.jit
@@ -1393,6 +1434,8 @@ def launch_selective_adam_trainer_tail(
     is_bucketed: cutlass.Constexpr,
     has_means_extra: cutlass.Constexpr,
     fuse_sh_bwd: cutlass.Constexpr,
+    dense_scales: cutlass.Constexpr,
+    dense_opacities: cutlass.Constexpr,
 ):
     if n_rows > 0:
         l_r3 = cute.make_layout(n_rows * 3)
@@ -1464,6 +1507,8 @@ def launch_selective_adam_trainer_tail(
             is_bucketed,
             has_means_extra,
             fuse_sh_bwd,
+            dense_scales,
+            dense_opacities,
         ).launch(grid=[(n_rows + 31) // 32, 1, 1], block=[256, 1, 1], stream=stream)
 
 
@@ -1487,6 +1532,8 @@ def _get_trainer_tail_call(
     is_bucketed: bool,
     has_means_extra: bool,
     fuse_sh_bwd: bool,
+    dense_scales: bool = False,
+    dense_opacities: bool = False,
 ):
     from cutlass.jax import cutlass_call
 
@@ -1549,6 +1596,8 @@ def _get_trainer_tail_call(
         is_bucketed=is_bucketed,
         has_means_extra=has_means_extra,
         fuse_sh_bwd=fuse_sh_bwd,
+        dense_scales=dense_scales,
+        dense_opacities=dense_opacities,
     )
 
 
@@ -1582,6 +1631,8 @@ def selective_adam_trainer_tail_cute(
     is_bucketed: bool = False,
     g_means_extra: Array | None = None,
     sh_colors: Array | None = None,
+    dense_scales: bool = False,
+    dense_opacities: bool = False,
 ) -> tuple[
     tuple[Array, Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array, Array],
@@ -1625,6 +1676,8 @@ def selective_adam_trainer_tail_cute(
         bool(is_bucketed),
         bool(has_means_extra),
         bool(fuse_sh_bwd),
+        bool(dense_scales),
+        bool(dense_opacities),
     )
 
     dummy1 = jnp.zeros((1,), dtype=jnp.float32)

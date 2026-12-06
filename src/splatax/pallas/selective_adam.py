@@ -694,6 +694,8 @@ def selective_adam_trainer_tail_pallas(
     is_bucketed: bool = False,
     g_means_extra: Array | None = None,
     sh_colors: Array | None = None,
+    dense_scales: bool = False,
+    dense_opacities: bool = False,
 ) -> tuple[
     tuple[Array, Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array, Array],
@@ -719,6 +721,7 @@ def selective_adam_trainer_tail_pallas(
     fuse_sh_bwd = sh_colors is not None
     need_dir_grad = bool(fuse_sh_bwd and need_shn_recon)
     has_means_extra = g_means_extra is not None
+    has_dense_reg = bool(dense_scales or dense_opacities)
     rows_per_cta = 32
 
     b1_py = float(b1)
@@ -897,6 +900,7 @@ def selective_adam_trainer_tail_pallas(
                     scf.yield_([c0_i1])
                 v_out = if_in.results[0]
                 vmask = _ptx_vote_ballot(v_out)
+                amask = _ptx_vote_ballot(in_act) if has_dense_reg else None
                 below = arith.subi(arith.shli(c1_i32, tid_i32), c1_i32)
                 rank = _ptx_popc(arith.andi(vmask, below))
                 if_vr = scf.IfOp(v_out)
@@ -907,12 +911,15 @@ def selective_adam_trainer_tail_pallas(
                 with ir.InsertionPoint(if_l0.then_block):
                     memref_d.store(vmask, s_meta_r, [c0_idx])
                     memref_d.store(_ptx_popc(vmask), s_meta_r, [c1_idx])
+                    if amask is not None:
+                        memref_d.store(amask, s_meta_r, [c3_idx])
                     scf.yield_([])
                 scf.yield_([])
             gpu_d.barrier()
 
             vis_mask = memref_d.load(s_meta_r, [c0_idx])
             n_act_cta = memref_d.load(s_meta_r, [c1_idx])
+            act_mask = memref_d.load(s_meta_r, [c3_idx]) if has_dense_reg else vis_mask
 
             def _row_visible(row_i32: ir.Value) -> ir.Value:
                 return arith.cmpi(
@@ -921,11 +928,14 @@ def selective_adam_trainer_tail_pallas(
                     c0_i32,
                 )
 
-            if_any = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, vis_mask, c0_i32))
-            with ir.InsertionPoint(if_any.then_block):
-                base_3 = arith.muli(g_base_idx, c3_idx)
-                base_4 = arith.muli(g_base_idx, c4_idx)
+            def _row_active(row_i32: ir.Value) -> ir.Value:
+                return arith.cmpi(
+                    arith.CmpIPredicate.ne,
+                    arith.andi(arith.shrui(act_mask, row_i32), c1_i32),
+                    c0_i32,
+                )
 
+            def _emit_pass1(base_3_v: ir.Value, base_4_v: ir.Value) -> None:
                 # Parallel Pass 1 (ALL 256 threads busy!):
                 #   quats (0..127) + scales (128..223) + opacities (224..255)
                 if_p1_q = scf.IfOp(
@@ -935,7 +945,7 @@ def selective_adam_trainer_tail_pallas(
                     r_q = arith.shrui(tid_i32, arith.constant(i32, 2))
                     if_vq = scf.IfOp(_row_visible(r_q))
                     with ir.InsertionPoint(if_vq.then_block):
-                        idx_q = arith.addi(base_4, tid)
+                        idx_q = arith.addi(base_4_v, tid)
                         _mlir_adam_elem(
                             ir_r("op2"),
                             ir_r("om2"),
@@ -959,9 +969,11 @@ def selective_adam_trainer_tail_pallas(
                     with ir.InsertionPoint(if_p1_s.then_block):
                         loc_s = arith.subi(tid_i32, c128_i32)
                         r_s = arith.divui(loc_s, c3_i32)
-                        if_vs_p = scf.IfOp(_row_visible(r_s))
+                        if_vs_p = scf.IfOp(
+                            _row_active(r_s) if dense_scales else _row_visible(r_s)
+                        )
                         with ir.InsertionPoint(if_vs_p.then_block):
-                            idx_s = arith.addi(base_3, arith.index_cast(idx_ty, loc_s))
+                            idx_s = arith.addi(base_3_v, arith.index_cast(idx_ty, loc_s))
                             gv_s = memref_d.load(ir_r("g1"), [idx_s])
                             if apply_exp_sigmoid:
                                 gv_s = arith.mulf(gv_s, memref_d.load(ir_r("sa"), [idx_s]))
@@ -983,7 +995,9 @@ def selective_adam_trainer_tail_pallas(
                         scf.yield_([])
                     with ir.InsertionPoint(if_p1_s.else_block):
                         r_o = arith.subi(tid_i32, c224_i32)
-                        if_vo_p = scf.IfOp(_row_visible(r_o))
+                        if_vo_p = scf.IfOp(
+                            _row_active(r_o) if dense_opacities else _row_visible(r_o)
+                        )
                         with ir.InsertionPoint(if_vo_p.then_block):
                             idx_o = arith.addi(g_base_idx, arith.index_cast(idx_ty, r_o))
                             gv_o = memref_d.load(ir_r("g3"), [idx_o])
@@ -1007,6 +1021,18 @@ def selective_adam_trainer_tail_pallas(
                             scf.yield_([])
                         scf.yield_([])
                     scf.yield_([])
+
+            if has_dense_reg:
+                if_act_outer = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, act_mask, c0_i32))
+                with ir.InsertionPoint(if_act_outer.then_block):
+                    _emit_pass1(arith.muli(g_base_idx, c3_idx), arith.muli(g_base_idx, c4_idx))
+                    scf.yield_([])
+
+            if_any = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, vis_mask, c0_i32))
+            with ir.InsertionPoint(if_any.then_block):
+                base_3 = arith.muli(g_base_idx, c3_idx)
+                if not has_dense_reg:
+                    _emit_pass1(base_3, arith.muli(g_base_idx, c4_idx))
 
                 # Parallel Pass 2 (NO barrier needed after Pass 1!):
                 #   - tid 0..95:   sh0 Adam (+ clamp & store s_vo)
@@ -1569,7 +1595,7 @@ def selective_adam_trainer_tail_pallas(
 
     scratch_list: list[Any] = [
         plgpu.SMEM((rows_per_cta,), jnp.int32),
-        plgpu.SMEM((3,), jnp.int32),
+        plgpu.SMEM((4 if has_dense_reg else 3,), jnp.int32),
     ]
     if need_shn_recon:
         scratch_list.extend(

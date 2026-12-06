@@ -281,6 +281,8 @@ def build_compiled_train_step(
                 need_radii_stat=need_radii_stat,
                 is_bucketed=is_bucketed,
                 g_means_extra=g_means_extra,
+                dense_scales=(scale_reg > 0.0),
+                dense_opacities=(opacity_reg > 0.0),
                 # With fuse_sh_bwd, sub_grads["sh0"] above is dL/dcolors.
                 **({"sh_colors": sh_colors} if fuse_sh_bwd else {}),
             )
@@ -385,7 +387,8 @@ def build_compiled_train_step(
         new_params = dict(params)
         new_exp_avgs = dict(exp_avgs)
         new_exp_avg_sqs = dict(exp_avg_sqs)
-        if fused6_backend != "none":
+        has_dense_reg = (scale_reg > 0.0) or (opacity_reg > 0.0)
+        if fused6_backend != "none" and not has_dense_reg:
             if fused6_backend == "cute":
                 from ..kernels.selective_adam import selective_adam_fused6_cute as _fused6_fn
             else:
@@ -405,12 +408,20 @@ def build_compiled_train_step(
                 new_exp_avg_sqs[k_name] = v_out[idx_k]
         else:
             for name, b1, b2, eps in opt_hparams:
+                vis_k = (
+                    active_mask
+                    if (
+                        (name == "scales" and scale_reg > 0.0)
+                        or (name == "opacities" and opacity_reg > 0.0)
+                    )
+                    else vis
+                )
                 p_new, m_new, v_new = _selective_adam_op(
                     params[name],
                     param_grads[name].astype(params[name].dtype),
                     exp_avgs[name],
                     exp_avg_sqs[name],
-                    vis,
+                    vis_k,
                     lrs[name],
                     b1,
                     b2,

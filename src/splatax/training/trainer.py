@@ -126,6 +126,7 @@ class TrainConfig:
     quats_lr: float = 1e-3
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
+    adam_bias_correction: bool = True
     ssim_lambda: float = 0.2
     opacity_reg: float = 0.0
     scale_reg: float = 0.0
@@ -1070,11 +1071,18 @@ class Trainer:
         if self.cfg.use_jit and not self.cfg.packed and not has_aux and (is_default or is_mcmc):
             lrs: dict[str, Array] = {}
             opt_hparams_list: list[tuple[str, float, float, float]] = []
+            t_adam = max(int(step) + 1, 1)
             for name, opt in self.optimizers.items():
                 if name not in self.scene.splats:
                     continue
                 group = opt.param_groups[0]
+                b1, b2 = group["betas"]
+                b1_f, b2_f = float(b1), float(b2)
                 lr_val = float(group["lr"])
+                if self.cfg.adam_bias_correction:
+                    bc1 = 1.0 - (b1_f**t_adam)
+                    bc2 = 1.0 - (b2_f**t_adam)
+                    lr_val = lr_val * (math.sqrt(bc2) / bc1)
                 cached_lr = self._lr_cache.get(name)
                 if cached_lr is None or cached_lr[0] != lr_val:
                     lr_arr = jnp.asarray(lr_val, dtype=jnp.float32)
@@ -1082,8 +1090,7 @@ class Trainer:
                 else:
                     lr_arr = cached_lr[1]
                 lrs[name] = lr_arr
-                b1, b2 = group["betas"]
-                opt_hparams_list.append((name, float(b1), float(b2), float(group["eps"])))
+                opt_hparams_list.append((name, b1_f, b2_f, float(group["eps"])))
 
             update_default_stats = is_default and step < self.strategy.refine_stop_iter
             need_radii_stat = update_default_stats and self.strategy.refine_scale2d_stop_iter > 0
@@ -2114,9 +2121,28 @@ class Trainer:
         else:
             vis = jnp.ones((n,), dtype=jnp.bool_)
 
+        t_adam = max(int(step) + 1, 1)
         for name, opt in self.optimizers.items():
             if name in param_grads:
-                opt.step(visibility=vis, grads=param_grads[name])
+                vis_for_opt = (
+                    None
+                    if (
+                        (name == "opacities" and self.cfg.opacity_reg > 0.0)
+                        or (name == "scales" and self.cfg.scale_reg > 0.0)
+                    )
+                    else vis
+                )
+                group = opt.param_groups[0]
+                orig_lr = float(group["lr"])
+                if self.cfg.adam_bias_correction:
+                    b1_f, b2_f = float(group["betas"][0]), float(group["betas"][1])
+                    group["lr"] = orig_lr * (
+                        math.sqrt(1.0 - (b2_f**t_adam)) / (1.0 - (b1_f**t_adam))
+                    )
+                try:
+                    opt.step(visibility=vis_for_opt, grads=param_grads[name])
+                finally:
+                    group["lr"] = orig_lr
 
         if use_pose_opt and self.pose_module is not None and self._pose_tx is not None:
             updates, self._pose_opt_state = self._pose_tx.update(

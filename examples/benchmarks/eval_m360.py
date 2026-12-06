@@ -673,6 +673,7 @@ def run_train(
     seed: int = 42,
     cache_images: bool | Literal["auto"] = False,
     num_workers: int = 4,
+    prefer_png: bool = True,
 ) -> dict[str, Any]:
     import jax
     import jax.numpy as jnp
@@ -694,7 +695,9 @@ def run_train(
     scene_out.mkdir(parents=True, exist_ok=True)
 
     t_load0 = time.perf_counter()
-    parser = ColmapParser(str(scene_dir), factor=factor, normalize=True, test_every=8)
+    parser = ColmapParser(
+        str(scene_dir), factor=factor, normalize=True, test_every=8, prefer_png=prefer_png
+    )
     train_ds = ColmapDataset(parser, split="train")
     val_ds = ColmapDataset(parser, split="val")
     n_train = len(train_ds)
@@ -863,6 +866,7 @@ def run_train(
         "scene_scale": scene_scale,
         "cache_images": cache_images,
         "num_workers": num_workers,
+        "prefer_png": prefer_png,
         "preload_s": load_s,
         "checkpoints": checkpoints,
     }
@@ -895,7 +899,13 @@ def run_eval(
 
     lp = LPIPS(net="alex", backend=lpips_backend)  # type: ignore[arg-type]
 
-    parser = ColmapParser(str(data_root / scene_name), factor=factor, normalize=True, test_every=8)
+    parser = ColmapParser(
+        str(data_root / scene_name),
+        factor=factor,
+        normalize=True,
+        test_every=8,
+        prefer_png=bool(train_stats.get("prefer_png", True)),
+    )
     val_ds = ColmapDataset(parser, split="val")
     val_items = [val_ds[i] for i in range(len(val_ds))]
     h0, w0 = int(val_items[0]["image"].shape[0]), int(val_items[0]["image"].shape[1])
@@ -1256,6 +1266,11 @@ def main() -> None:
     )
     ap.add_argument("--keep-ckpts", action="store_true")
     ap.add_argument("--skip-existing", action="store_true")
+    ap.add_argument(
+        "--no-prefer-png",
+        action="store_true",
+        help="Use raw JPEG images_{factor} instead of gsplat-style lossless images_{factor}_png",
+    )
     args = ap.parse_args()
 
     from splatax.data import parse_cache_images_arg
@@ -1272,6 +1287,7 @@ def main() -> None:
             seed=args.seed,
             cache_images=cache_images_val,
             num_workers=args.num_workers,
+            prefer_png=not args.no_prefer_png,
         )
     elif args.mode == "eval":
         run_eval(
@@ -1315,6 +1331,7 @@ def main() -> None:
                         str(args.cache_images),
                         "--num-workers",
                         str(args.num_workers),
+                        *(["--no-prefer-png"] if args.no_prefer_png else []),
                     ],
                     check=True,
                     env=env,

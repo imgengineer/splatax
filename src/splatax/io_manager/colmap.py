@@ -581,6 +581,25 @@ def load_colmap_points(scene_dir: str | Path) -> tuple[jnp.ndarray, jnp.ndarray]
     )
 
 
+def _resize_image_folder_png(src_dir: Path, dst_dir: Path, factor: int) -> Path:
+    """Downscale RGB images from ``src_dir`` into lossless PNGs in ``dst_dir`` (matching gsplat)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src_path in sorted(p for p in src_dir.rglob("*") if p.is_file()):
+        rel = src_path.relative_to(src_dir)
+        dst_path = (dst_dir / rel).with_suffix(".png")
+        if dst_path.is_file():
+            continue
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        with Image.open(src_path) as img:
+            rgb = img.convert("RGB")
+            new_size = (
+                max(1, int(round(rgb.width / factor))),
+                max(1, int(round(rgb.height / factor))),
+            )
+            rgb.resize(new_size, Image.Resampling.BICUBIC).save(dst_path)
+    return dst_dir
+
+
 class ColmapParser:
     """Full COLMAP parser matching upstream ``gsplat/examples/datasets/colmap.py:Parser``.
 
@@ -603,6 +622,7 @@ class ColmapParser:
         test_every: int = 8,
         undistort: bool = True,
         images_dir: str | None = None,
+        prefer_png: bool = True,
     ) -> None:
         if factor < 1:
             raise ValueError(f"factor must be >= 1, got {factor}")
@@ -652,11 +672,29 @@ class ColmapParser:
         w2c_mats = np.stack(w2c_list, axis=0)
         camtoworlds = np.linalg.inv(w2c_mats)
 
-        # Resolve image folder (supports pre-downsampled `images_{factor}` or fallback `images`).
+        # Resolve image folder (matches gsplat: prefer lossless `images_{factor}_png` when
+        # `images_{factor}` contains JPEG downscales, falling back to `images_{factor}` / `images`).
         if images_dir is not None:
             img_root = self.data_dir / images_dir
-        elif factor > 1 and (self.data_dir / f"images_{factor}").exists():
-            img_root = self.data_dir / f"images_{factor}"
+        elif factor > 1:
+            png_dir = self.data_dir / f"images_{factor}_png"
+            fac_dir = self.data_dir / f"images_{factor}"
+            orig_dir = self.data_dir / "images"
+            if prefer_png and png_dir.exists() and any(png_dir.iterdir()):
+                img_root = png_dir
+            elif fac_dir.exists():
+                fac_files = sorted(p for p in fac_dir.rglob("*") if p.is_file())
+                if (
+                    prefer_png
+                    and fac_files
+                    and fac_files[0].suffix.lower() in {".jpg", ".jpeg"}
+                    and orig_dir.exists()
+                ):
+                    img_root = _resize_image_folder_png(orig_dir, png_dir, factor)
+                else:
+                    img_root = fac_dir
+            else:
+                img_root = orig_dir
         else:
             img_root = self.data_dir / "images"
         if not img_root.exists():

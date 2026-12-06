@@ -1012,6 +1012,65 @@ def test_trainer_tail_uses_pre_update_means():
 
 
 @pytest.mark.gpu
+def test_trainer_tail_dense_reg_pallas_matches_cute():
+    """dense_scales / dense_opacities update invisible active rows (incl. all-invisible CTAs)."""
+    from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
+    from splatax.pallas.selective_adam import selective_adam_trainer_tail_pallas
+
+    rng = np.random.default_rng(193)
+    cap, n_active = 96, 80
+    shapes = ((cap, 3), (cap, 3), (cap, 4), (cap,), (cap, 1, 3), (cap, 15, 3))
+    params = tuple(jnp.asarray(rng.standard_normal(s), dtype=jnp.float32) for s in shapes)
+    grads = tuple(jnp.asarray(rng.standard_normal(s) * 0.1, dtype=jnp.float32) for s in shapes)
+    ms = tuple(jnp.asarray(rng.standard_normal(s) * 0.05, dtype=jnp.float32) for s in shapes)
+    vs = tuple(jnp.asarray(rng.uniform(0.001, 0.02, size=s), dtype=jnp.float32) for s in shapes)
+    # CTA 0 (0..31): half visible; CTA 1 (32..63): ALL invisible (active); CTA 2 (64..95): partial active/padded.
+    radii_np = np.zeros((cap, 2), dtype=np.int32)
+    radii_np[:16] = 5
+    radii_np[64:70] = 3
+    kw = dict(
+        scales_act=jnp.exp(params[1]),
+        opacities_act=jax.nn.sigmoid(params[3]),
+        radii=jnp.asarray(radii_np),
+        o_cam_plus=jnp.array([0.0, 0.0, -3.0], dtype=jnp.float32),
+        raw_2d=jnp.ones((cap, 2), dtype=jnp.float32),
+        grad2d=jnp.zeros((cap,), dtype=jnp.float32),
+        count=jnp.zeros((cap,), dtype=jnp.float32),
+        radii_stat=jnp.zeros((cap,), dtype=jnp.float32),
+        n_active=jnp.array([n_active], dtype=jnp.int32),
+        lrs=jnp.array([1e-3, 5e-3, 1e-3, 5e-2, 2.5e-3, 1.25e-4], dtype=jnp.float32),
+        sh_degree=3,
+        b1=0.9,
+        b2=0.999,
+        eps=1e-15,
+        scale_x=40.0,
+        scale_y=32.0,
+        inv_max_wh=1.0 / 80.0,
+        apply_exp_sigmoid=True,
+        fuse_shN=True,
+        fuse_stats=False,
+        need_radii_stat=False,
+        is_bucketed=True,
+        dense_scales=True,
+        dense_opacities=True,
+    )
+    rc = selective_adam_trainer_tail_cute(params, grads, ms, vs, **kw)
+    rp = selective_adam_trainer_tail_pallas(params, grads, ms, vs, **kw)
+    for k in range(6):
+        np.testing.assert_allclose(np.asarray(rp[0][k]), np.asarray(rc[0][k]), atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(np.asarray(rp[1][k]), np.asarray(rc[1][k]), atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(np.asarray(rp[2][k]), np.asarray(rc[2][k]), atol=1e-5, rtol=1e-5)
+    # CTA 1 (32..63, all invisible but active): scales & opacities changed; means/quats/sh0/shN unchanged.
+    assert float(jnp.max(jnp.abs(rp[0][1][32:64] - params[1][32:64]))) > 1e-4
+    assert float(jnp.max(jnp.abs(rp[0][3][32:64] - params[3][32:64]))) > 1e-4
+    for k in (0, 2, 4, 5):
+        np.testing.assert_array_equal(np.asarray(rp[0][k][32:64]), np.asarray(params[k][32:64]))
+    # Inactive padded tail (80..96) must remain strictly untouched for ALL tensors.
+    for k in range(6):
+        np.testing.assert_array_equal(np.asarray(rp[0][k][n_active:]), np.asarray(params[k][n_active:]))
+
+
+@pytest.mark.gpu
 def test_trainer_persistent_bucket_lazy_sync_and_mutation():
     """Persistent bucket skips per-step pad/slice while honoring lazy read/write/refine sync."""
     rng = np.random.default_rng(142)

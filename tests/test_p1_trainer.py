@@ -663,3 +663,94 @@ def test_colmap_dataset_preload_images_and_grain_dataloader(tmp_path: Path):
     assert [s["image_id"] for s in samples_mp] == [idx for idx, _ in pairs_cached]
     for s_mp, (_, img_c) in zip(samples_mp, pairs_cached):
         np.testing.assert_array_equal(np.asarray(s_mp["image"]), np.asarray(img_c))
+
+
+def test_colmap_parser_prefer_png_downscale(tmp_path: Path):
+    """ColmapParser(prefer_png=True) creates/uses lossless images_{f}_png over JPEG images_{f}."""
+    sparse = tmp_path / "sparse" / "0"
+    imgs = tmp_path / "images"
+    imgs2 = tmp_path / "images_2"
+    sparse.mkdir(parents=True)
+    imgs.mkdir(parents=True)
+    imgs2.mkdir(parents=True)
+    W, H = 32, 24
+    (sparse / "cameras.txt").write_text(
+        f"1 PINHOLE {W} {H} 40.0 40.0 {W / 2} {H / 2}\n", encoding="utf-8"
+    )
+    arr = np.full((H, W, 3), 120, dtype=np.uint8)
+    Image.fromarray(arr).save(imgs / "frame_00.jpg", quality=95)
+    Image.fromarray(arr[::2, ::2]).save(imgs2 / "frame_00.jpg", quality=75)
+    (sparse / "images.txt").write_text("1 1 0 0 0 0 0 0 1 frame_00.jpg\n0 0 -1\n", encoding="utf-8")
+    (sparse / "points3D.txt").write_text("1 0 0 3 128 128 128 0.1\n", encoding="utf-8")
+
+    p_png = ColmapParser(tmp_path, factor=2, normalize=False, prefer_png=True)
+    assert p_png.image_paths[0].parent.name == "images_2_png"
+    assert p_png.image_paths[0].suffix == ".png"
+    assert p_png.imsize_dict[1] == (16, 12)
+
+    p_jpg = ColmapParser(tmp_path, factor=2, normalize=False, prefer_png=False)
+    assert p_jpg.image_paths[0].parent.name == "images_2"
+    assert p_jpg.image_paths[0].suffix == ".jpg"
+
+
+def test_trainer_reg_updates_invisible_gaussians_and_bias_correction():
+    """Regularized opacities/scales update invisible active Gaussians and match across modes."""
+    W, H = 32, 32
+    rng = np.random.default_rng(77)
+    n_vis, n_inv = 16, 16
+    n = n_vis + n_inv
+    pts = np.zeros((n, 3), dtype=np.float32)
+    pts[:n_vis, :2] = rng.uniform(-0.4, 0.4, size=(n_vis, 2))
+    pts[:n_vis, 2] = rng.uniform(2.5, 4.0, size=(n_vis,))
+    # Place second half strictly behind the camera (z < 0 -> radii == (0, 0)).
+    pts[n_vis:, :2] = rng.uniform(-0.4, 0.4, size=(n_inv, 2))
+    pts[n_vis:, 2] = rng.uniform(-6.0, -3.0, size=(n_inv,))
+    cols = rng.uniform(0.2, 0.8, size=(n, 3)).astype(np.float32)
+    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
+    Ks = jnp.array([[[40.0, 0.0, W / 2.0], [0.0, 40.0, H / 2.0], [0.0, 0.0, 1.0]]], jnp.float32)
+    target = jnp.full((1, H, W, 3), 0.5, dtype=jnp.float32)
+
+    def _run(use_jit: bool, use_bucketing: bool, bias_corr: bool):
+        scene = create_splats_from_points(
+            jnp.asarray(pts), jnp.asarray(cols), sh_degree=1, init_opacity=0.5, init_scale=0.1
+        )
+        init_opa = np.asarray(scene.splats["opacities"].get_value()).copy()
+        init_scl = np.asarray(scene.splats["scales"].get_value()).copy()
+        init_means = np.asarray(scene.splats["means"].get_value()).copy()
+        cfg = TrainConfig(
+            mode="3dgs",
+            strategy="mcmc",
+            sh_degree=1,
+            max_steps=100,
+            opacity_reg=0.05,
+            scale_reg=0.05,
+            adam_bias_correction=bias_corr,
+            use_jit=use_jit,
+            use_bucketing=use_bucketing,
+            bucket_min_size=64,
+            cap_max=64,
+        )
+        tr = Trainer(scene, cfg)
+        for s in range(3):
+            tr.train_step(s, viewmats, Ks, target, sync_loss=True)
+        out = {k: np.asarray(v.get_value()).copy() for k, v in scene.splats.items()}
+        return init_opa, init_scl, init_means, out
+
+    init_opa, init_scl, init_means, out_eager = _run(False, False, True)
+    _, _, _, out_jit = _run(True, False, True)
+    _, _, _, out_bkt = _run(True, True, True)
+    _, _, _, out_nobc = _run(True, True, False)
+
+    # Invisible Gaussians MUST decay in opacity and scale due to opacity_reg / scale_reg!
+    assert np.all(out_bkt["opacities"][n_vis:] < init_opa[n_vis:] - 1e-3)
+    assert np.all(out_bkt["scales"][n_vis:] < init_scl[n_vis:] - 1e-4)
+    # Invisible Gaussians keep unregularized sh0/quats untouched (means gets MCMC noise).
+    np.testing.assert_allclose(out_bkt["quats"][n_vis:], np.tile([1, 0, 0, 0], (n_inv, 1)), atol=0.0)
+    # Bias correction scales down early step magnitude relative to no-bias-correction.
+    assert np.mean(np.abs(out_bkt["opacities"][n_vis:] - init_opa[n_vis:])) < np.mean(
+        np.abs(out_nobc["opacities"][n_vis:] - init_opa[n_vis:])
+    )
+    # Eager, unbucketed JIT, and bucketed JIT agree closely across all params.
+    for k in ("scales", "opacities", "quats", "sh0", "shN"):
+        np.testing.assert_allclose(out_jit[k], out_eager[k], atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(out_bkt[k], out_eager[k], atol=1e-4, rtol=1e-4)
