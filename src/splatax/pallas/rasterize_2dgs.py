@@ -29,18 +29,26 @@ from ._mgpu import (
     _REF_RW,
     _REF_WO,
     _emit_atomic_add_elem,
+    _emit_atomic_add_v2_f32,
     _extract_splat,
     _mlir_reduce_bg_and_last,
     _mlir_warp_reduce_store_packed,
     _ptx_abs,
     _ptx_bar_red_or_cta,
     _ptx_cp_async_16,
+    _ptx_cp_async_16_u32,
     _ptx_cp_async_commit,
     _ptx_cp_async_wait_all,
     _ptx_ex2_approx,
+    _ptx_ld_shared_f32,
+    _ptx_ld_shared_i32,
     _ptx_rcp_approx,
     _ptx_st_global_v4_f32,
+    _ptx_st_shared_f32,
+    _ptx_st_shared_i32,
     _ptx_vote_any,
+    _smem_addr_u32,
+    _smem_base_u32,
     mgpu_any_cta,
     mgpu_arange,
     mgpu_atomic_add,
@@ -274,10 +282,27 @@ def _backward_2dgs_pallas_fused(
     nor_off = dx_off + (2 if absgrad else 0)
     n_fields = nor_off + (3 if has_normal_grad else 0)
     grad_stride = n_fields | 1
-    n_ro = 17
     n_grad_bufs = len(zero_sizes)
     last_isect = max(n_isects - 1, 0)
     n_vecs = aos_stride // 4
+
+    # Pass ONLY live read-only buffers to keep kernel parameter & 64-bit pointer pressure minimal.
+    ro_arrays: list[Array] = [off_1d, fid_1d, ft_1d, ll_1d, v_rgb_1d]
+    if use_aos:
+        ro_arrays.append(packed_1d)
+    else:
+        ro_arrays.extend((m2d_1d, rt_1d, col_1d, opa_1d, nor_1d))
+    if has_bg:
+        ro_arrays.append(bg_1d)
+    if has_mask:
+        ro_arrays.append(msk_1d)
+    if has_alpha_grad:
+        ro_arrays.append(v_alpha_1d)
+    if has_normal_grad:
+        ro_arrays.append(v_rnor_1d)
+    if distloss:
+        ro_arrays.extend((awz_1d, v_dist_1d))
+    n_ro = len(ro_arrays)
 
     def kernel(*k_args):
         ro_refs = k_args[:n_ro]
@@ -295,25 +320,33 @@ def _backward_2dgs_pallas_fused(
         @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
         def _run_bwd_2dgs(ctx, *ir_args):
             del ctx
-            (
-                m2d_ir,
-                rt_ir,
-                col_ir,
-                opa_ir,
-                nor_ir,
-                off_ir,
-                fid_ir,
-                bg_ir,
-                msk_ir,
-                ft_ir,
-                awz_ir,
-                ll_ir,
-                vrgb_ir,
-                va_ir,
-                vnor_ir,
-                vdist_ir,
-                packed_ir,
-            ) = ir_args[:n_ro]
+            off_ir, fid_ir, ft_ir, ll_ir, vrgb_ir = ir_args[:5]
+            ri = 5
+            if use_aos:
+                packed_ir = ir_args[ri]
+                m2d_ir = rt_ir = col_ir = opa_ir = nor_ir = None
+                ri += 1
+            else:
+                m2d_ir, rt_ir, col_ir, opa_ir, nor_ir = ir_args[ri : ri + 5]
+                packed_ir = None
+                ri += 5
+            bg_ir = ir_args[ri] if has_bg else None
+            if has_bg:
+                ri += 1
+            msk_ir = ir_args[ri] if has_mask else None
+            if has_mask:
+                ri += 1
+            va_ir = ir_args[ri] if has_alpha_grad else None
+            if has_alpha_grad:
+                ri += 1
+            vnor_ir = ir_args[ri] if has_normal_grad else None
+            if has_normal_grad:
+                ri += 1
+            if distloss:
+                awz_ir, vdist_ir = ir_args[ri], ir_args[ri + 1]
+            else:
+                awz_ir = vdist_ir = None
+
             g_out = ir_args[n_ro : n_ro + n_grad_bufs]
             g_m2d_ir, g_rt_ir, g_col_ir, g_opa_ir, g_nor_ir, g_den_ir = g_out[:6]
             g_bg_ir = g_out[6] if has_bg else None
@@ -338,7 +371,14 @@ def _backward_2dgs_pallas_fused(
             warp = arith.shrui(tid_i32, arith.constant(i32, 5))
             lane = arith.andi(tid_i32, arith.constant(i32, 31))
             warp_idx = arith.index_cast(idx_ty, warp)
-            lane_idx = arith.index_cast(idx_ty, lane)
+
+            # 32-bit SMEM base addresses: cuts 64-bit %rd pressure across cofactors/AoS/flush!
+            b_aos = _smem_base_u32(s_aos_ir) if s_aos_ir is not None else None
+            b_attr = _smem_base_u32(s_attr_ir) if s_attr_ir is not None else None
+            b_cof = _smem_base_u32(s_cof_ir)
+            b_idx = _smem_base_u32(s_idx_ir)
+            b_grad = _smem_base_u32(s_grad_ir)
+            b_whit = _smem_base_u32(s_whit_ir)
 
             c0_i1 = arith.constant(i1, 0)
             c1_i1 = arith.constant(i1, 1)
@@ -361,10 +401,12 @@ def _backward_2dgs_pallas_fused(
             c_flt_inv2 = arith.constant(f32, float(FILTER_INV_SQUARE_2DGS))
             c_zz_eps = arith.constant(f32, 1e-12)
 
-            img_id = arith.divui(tile_global, arith.constant(i32, num_tiles_per_img))
-            tile_local = arith.remui(tile_global, arith.constant(i32, num_tiles_per_img))
-            ty = arith.divui(tile_local, arith.constant(i32, tw))
-            tx = arith.remui(tile_local, arith.constant(i32, tw))
+            c_ntpi = arith.constant(i32, num_tiles_per_img)
+            img_id = arith.divui(tile_global, c_ntpi)
+            tile_local = arith.subi(tile_global, arith.muli(img_id, c_ntpi))
+            c_tw = arith.constant(i32, tw)
+            ty = arith.divui(tile_local, c_tw)
+            tx = arith.subi(tile_local, arith.muli(ty, c_tw))
 
             # Vertical 2-pixel pairing per lane so cofactor z(p=1) = z(p=0) + c2 with 3 adds.
             wx = arith.muli(arith.andi(warp, c1_i32), arith.constant(i32, 8))
@@ -405,6 +447,7 @@ def _backward_2dgs_pallas_fused(
             tile_idx = arith.index_cast(idx_ty, tile_global)
             start = memref_d.load(off_ir, [tile_idx])
             if has_mask:
+                assert msk_ir is not None
                 msk_raw = memref_d.load(msk_ir, [tile_idx])
                 if isinstance(msk_raw.type, ir.IntegerType) and msk_raw.type.width == 1:
                     msk_ok = msk_raw
@@ -432,8 +475,13 @@ def _backward_2dgs_pallas_fused(
                 with ir.InsertionPoint(if_in.then_block):
                     ml_p = memref_d.load(ll_ir, [pix_p])
                     tf_p = memref_d.load(ft_ir, [pix_p])
-                    va_list = [memref_d.load(va_ir, [pix_p])] if has_alpha_grad else []
+                    if has_alpha_grad:
+                        assert va_ir is not None
+                        va_list = [memref_d.load(va_ir, [pix_p])]
+                    else:
+                        va_list = []
                     if has_normal_grad:
+                        assert vnor_ir is not None
                         p3 = arith.muli(pix_p, arith.constant(idx_ty, 3))
                         vn_p = [
                             memref_d.load(vnor_ir, [p3]),
@@ -450,11 +498,11 @@ def _backward_2dgs_pallas_fused(
                         )
                         for c in range(cdim)
                     ]
-                    extra_dl = (
-                        [memref_d.load(awz_ir, [pix_p]), memref_d.load(vdist_ir, [pix_p])]
-                        if distloss
-                        else []
-                    )
+                    if distloss:
+                        assert awz_ir is not None and vdist_ir is not None
+                        extra_dl = [memref_d.load(awz_ir, [pix_p]), memref_d.load(vdist_ir, [pix_p])]
+                    else:
+                        extra_dl = []
                     scf.yield_([ml_p, tf_p, *va_list, *vn_p, *vr_p, *extra_dl])
                 with ir.InsertionPoint(if_in.else_block):
                     scf.yield_([cm1_i32, c1_f32, *([c0_f32] * n_f_pix)])
@@ -477,11 +525,7 @@ def _backward_2dgs_pallas_fused(
                     pix_awz.append(vals[ri_p])
                     pix_vd.append(vals[ri_p + 1])
 
-            my_pair_max = arith.select(
-                arith.cmpi(arith.CmpIPredicate.sgt, pix_lasts[0], pix_lasts[1]),
-                pix_lasts[0],
-                pix_lasts[1],
-            )
+            my_pair_max = arith.maxsi(pix_lasts[0], pix_lasts[1])
             is_l0 = arith.cmpi(arith.CmpIPredicate.eq, lane, c0_i32)
             bg_dots, warp_max, block_max_last = _mlir_reduce_bg_and_last(
                 pix_lasts=pix_lasts,
@@ -515,7 +559,7 @@ def _backward_2dgs_pallas_fused(
                 assert warp_max is not None and block_max_last is not None
 
                 def _issue_rev_aos_chunk(buf_slot: ir.Value, b_step_v: ir.Value) -> None:
-                    assert s_aos_ir is not None
+                    assert b_aos is not None and packed_ir is not None
                     buf_off = arith.muli(buf_slot, c32_i32)
                     p_step = arith.subi(b_step_v, lane)
                     g_pos = arith.addi(start, p_step)
@@ -529,34 +573,34 @@ def _backward_2dgs_pallas_fused(
                     with ir.InsertionPoint(if_pvalid.else_block):
                         scf.yield_([cm1_i32])
                     p_gid = if_pvalid.results[0]
-                    s_idx_off = arith.index_cast(idx_ty, arith.addi(buf_off, lane))
+                    s_idx_i32 = arith.addi(buf_off, lane)
                     is_w0 = arith.cmpi(arith.CmpIPredicate.eq, warp, c0_i32)
                     if_w0 = scf.IfOp(is_w0)
                     with ir.InsertionPoint(if_w0.then_block):
-                        memref_d.store(p_gid, s_idx_ir, [s_idx_off])
+                        _ptx_st_shared_i32(p_gid, _smem_addr_u32(b_idx, s_idx_i32))
                         scf.yield_([])
                     if_pg = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, p_gid, c0_i32))
                     with ir.InsertionPoint(if_pg.then_block):
-                        s_base = arith.muli(s_idx_off, arith.constant(idx_ty, aos_stride))
+                        s_base_u32 = _smem_addr_u32(
+                            b_aos, arith.muli(s_idx_i32, arith.constant(i32, aos_stride))
+                        )
                         g_base = arith.muli(
                             arith.extsi(i64, p_gid), arith.constant(i64, aos_stride)
                         )
-                        _ptx_cp_async_16(
-                            s_aos_ir,
-                            arith.addi(s_base, arith.muli(warp_idx, arith.constant(idx_ty, 4))),
+                        w4_i32 = arith.shli(warp, arith.constant(i32, 2))
+                        _ptx_cp_async_16_u32(
+                            _smem_addr_u32(s_base_u32, w4_i32),
                             packed_ir,
-                            arith.addi(
-                                g_base, arith.muli(arith.extsi(i64, warp), arith.constant(i64, 4))
-                            ),
+                            arith.addi(g_base, arith.extsi(i64, w4_i32)),
                         )
                         if n_vecs > 4:
                             if_v4 = scf.IfOp(is_w0)
                             with ir.InsertionPoint(if_v4.then_block):
-                                _ptx_cp_async_16(
-                                    s_aos_ir,
-                                    arith.addi(s_base, arith.constant(idx_ty, 16)),
+                                _ptx_cp_async_16_u32(
+                                    s_base_u32,
                                     packed_ir,
                                     arith.addi(g_base, arith.constant(i64, 16)),
+                                    16 * 4,
                                 )
                                 scf.yield_([])
                         scf.yield_([])
@@ -566,126 +610,74 @@ def _backward_2dgs_pallas_fused(
                     if_c = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tid_i32, c32_i32))
                     with ir.InsertionPoint(if_c.then_block):
                         if use_aos:
-                            assert s_aos_ir is not None
-                            slot_c = arith.index_cast(
-                                idx_ty, arith.addi(arith.muli(buf_slot, c32_i32), tid_i32)
-                            )
-                            g_c = memref_d.load(s_idx_ir, [slot_c])
+                            assert b_aos is not None
+                            slot_c = arith.addi(arith.muli(buf_slot, c32_i32), tid_i32)
+                            g_c = _ptx_ld_shared_i32(_smem_addr_u32(b_idx, slot_c))
                             if_gc = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, g_c, c0_i32))
                             with ir.InsertionPoint(if_gc.then_block):
-                                sb_c = arith.muli(slot_c, arith.constant(idx_ty, aos_stride))
-                                m_vals = [
-                                    memref_d.load(
-                                        s_aos_ir,
-                                        [
-                                            sb_c
-                                            if j == 0
-                                            else arith.addi(sb_c, arith.constant(idx_ty, j))
-                                        ],
-                                    )
-                                    for j in range(11)
-                                ]
+                                sb_c = _smem_addr_u32(
+                                    b_aos, arith.muli(slot_c, arith.constant(i32, aos_stride))
+                                )
+                                m_vals = [_ptx_ld_shared_f32(sb_c, j * 4) for j in range(11)]
                                 cofs = _mlir_compute_cofactors(*m_vals)
-                                cb_c = arith.muli(slot_c, arith.constant(idx_ty, 9))
+                                cb_c = _smem_addr_u32(
+                                    b_cof, arith.muli(slot_c, arith.constant(i32, 9))
+                                )
                                 for j in range(9):
-                                    memref_d.store(
-                                        cofs[j],
-                                        s_cof_ir,
-                                        [
-                                            cb_c
-                                            if j == 0
-                                            else arith.addi(cb_c, arith.constant(idx_ty, j))
-                                        ],
-                                    )
+                                    _ptx_st_shared_f32(cofs[j], cb_c, j * 4)
                                 scf.yield_([])
                         else:
-                            assert s_attr_ir is not None
-                            g_c = memref_d.load(s_idx_ir, [tid])
+                            assert b_attr is not None
+                            g_c = _ptx_ld_shared_i32(_smem_addr_u32(b_idx, tid_i32))
                             if_gc = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, g_c, c0_i32))
                             with ir.InsertionPoint(if_gc.then_block):
+                                sa_c = _smem_addr_u32(b_attr, tid_i32)
                                 m_vals = [
-                                    memref_d.load(
-                                        s_attr_ir,
-                                        [
-                                            tid
-                                            if j == 0
-                                            else arith.addi(
-                                                arith.constant(idx_ty, j * chunk_sz), tid
-                                            )
-                                        ],
-                                    )
-                                    for j in range(11)
+                                    _ptx_ld_shared_f32(sa_c, j * chunk_sz * 4) for j in range(11)
                                 ]
                                 cofs = _mlir_compute_cofactors(*m_vals)
-                                cb_c = arith.muli(tid, arith.constant(idx_ty, 9))
+                                cb_c = _smem_addr_u32(
+                                    b_cof, arith.muli(tid_i32, arith.constant(i32, 9))
+                                )
                                 for j in range(9):
-                                    memref_d.store(
-                                        cofs[j],
-                                        s_cof_ir,
-                                        [
-                                            cb_c
-                                            if j == 0
-                                            else arith.addi(cb_c, arith.constant(idx_ty, j))
-                                        ],
-                                    )
+                                    _ptx_st_shared_f32(cofs[j], cb_c, j * 4)
                                 scf.yield_([])
                         scf.yield_([])
 
                 def _flush_2dgs_chunk(
-                    cur_off_idx_v: ir.Value, cur_whit_base_v: ir.Value | None
+                    cur_off_i32_v: ir.Value, cur_whit_base_v: ir.Value | None
                 ) -> None:
-                    idx_slot = arith.addi(cur_off_idx_v, lane_idx) if use_aos else lane_idx
-                    g_flush = memref_d.load(s_idx_ir, [idx_slot])
+                    idx_slot = arith.addi(cur_off_i32_v, lane) if use_aos else lane
+                    g_flush = _ptx_ld_shared_i32(_smem_addr_u32(b_idx, idx_slot))
                     if_gfl = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, g_flush, c0_i32))
                     with ir.InsertionPoint(if_gfl.then_block):
                         wh_lane = (
-                            lane_idx
-                            if cur_whit_base_v is None
-                            else arith.addi(cur_whit_base_v, lane_idx)
+                            lane if cur_whit_base_v is None else arith.addi(cur_whit_base_v, lane)
                         )
-                        hs = [
-                            memref_d.load(
-                                s_whit_ir,
-                                [
-                                    wh_lane
-                                    if w == 0
-                                    else arith.addi(arith.constant(idx_ty, w * chunk_sz), wh_lane)
-                                ],
-                            )
-                            for w in range(4)
-                        ]
+                        sw_lane = _smem_addr_u32(b_whit, wh_lane)
+                        hs = [_ptx_ld_shared_i32(sw_lane, w * chunk_sz * 4) for w in range(4)]
                         any_h = arith.ori(arith.ori(hs[0], hs[1]), arith.ori(hs[2], hs[3]))
                         if_any_h = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, any_h, c0_i32))
                         with ir.InsertionPoint(if_any_h.then_block):
                             h_bools = [
                                 arith.cmpi(arith.CmpIPredicate.ne, h_w, c0_i32) for h_w in hs
                             ]
-                            lane_stride = arith.muli(lane_idx, arith.constant(idx_ty, grad_stride))
+                            sg_lane = _smem_addr_u32(
+                                b_grad, arith.muli(lane, arith.constant(i32, grad_stride))
+                            )
+                            w_stride_b = chunk_sz * grad_stride * 4
 
                             def _sum_4w(f_idx: int) -> ir.Value:
-                                acc = c0_f32
-                                f_base = (
-                                    lane_stride
-                                    if f_idx == 0
-                                    else arith.addi(lane_stride, arith.constant(idx_ty, f_idx))
+                                acc = arith.select(
+                                    h_bools[0], _ptx_ld_shared_f32(sg_lane, f_idx * 4), c0_f32
                                 )
-                                for w in range(4):
-                                    s_off = (
-                                        f_base
-                                        if w == 0
-                                        else arith.addi(
-                                            arith.constant(idx_ty, w * chunk_sz * grad_stride),
-                                            f_base,
-                                        )
+                                for w_i in range(1, 4):
+                                    wv = arith.select(
+                                        h_bools[w_i],
+                                        _ptx_ld_shared_f32(sg_lane, w_i * w_stride_b + f_idx * 4),
+                                        c0_f32,
                                     )
-                                    if_hw = scf.IfOp(h_bools[w], [f32], has_else=True)
-                                    with ir.InsertionPoint(if_hw.then_block):
-                                        scf.yield_(
-                                            [arith.addf(acc, memref_d.load(s_grad_ir, [s_off]))]
-                                        )
-                                    with ir.InsertionPoint(if_hw.else_block):
-                                        scf.yield_([acc])
-                                    acc = if_hw.results[0]
+                                    acc = arith.addf(acc, wv)
                                 return acc
 
                             def _emit_nz(
@@ -706,6 +698,21 @@ def _backward_2dgs_pallas_fused(
                                     _emit_atomic_add_elem(t_ref, out_i32, val, True)
                                     scf.yield_([])
 
+                            def _emit_nz_v2(
+                                t_ref: ir.Value, v0: ir.Value, v1: ir.Value
+                            ) -> None:
+                                if_nz2 = scf.IfOp(
+                                    arith.ori(
+                                        arith.cmpf(arith.CmpFPredicate.ONE, v0, c0_f32),
+                                        arith.cmpf(arith.CmpFPredicate.ONE, v1, c0_f32),
+                                    )
+                                )
+                                with ir.InsertionPoint(if_nz2.then_block):
+                                    _emit_atomic_add_v2_f32(
+                                        t_ref, arith.shli(g_flush, c1_i32), v0, v1
+                                    )
+                                    scf.yield_([])
+
                             def _flush_4w(
                                 t_ref: ir.Value, stride: int, offset: int, f_idx: int
                             ) -> None:
@@ -715,53 +722,26 @@ def _backward_2dgs_pallas_fused(
                             with ir.InsertionPoint(if_w0.then_block):
                                 mx_v = _sum_4w(0)
                                 my_v = _sum_4w(1)
-                                _emit_nz(g_m2d_ir, 2, 0, mx_v)
-                                _emit_nz(g_m2d_ir, 2, 1, my_v)
+                                _emit_nz_v2(g_m2d_ir, mx_v, my_v)
                                 _flush_4w(g_opa_ir, 1, 0, 2)
                                 if absgrad:
-                                    _flush_4w(g_den_ir, 2, 0, dx_off)
-                                    _flush_4w(g_den_ir, 2, 1, dx_off + 1)
+                                    _emit_nz_v2(g_den_ir, _sum_4w(dx_off), _sum_4w(dx_off + 1))
                                 else:
                                     if use_aos:
-                                        assert s_aos_ir is not None
-                                        sb_o = arith.muli(
-                                            idx_slot, arith.constant(idx_ty, aos_stride)
+                                        assert b_aos is not None
+                                        sb_o = _smem_addr_u32(
+                                            b_aos,
+                                            arith.muli(idx_slot, arith.constant(i32, aos_stride)),
                                         )
-                                        m20_o = memref_d.load(
-                                            s_aos_ir, [arith.addi(sb_o, arith.constant(idx_ty, 6))]
-                                        )
-                                        m21_o = memref_d.load(
-                                            s_aos_ir, [arith.addi(sb_o, arith.constant(idx_ty, 7))]
-                                        )
-                                        m22_o = memref_d.load(
-                                            s_aos_ir, [arith.addi(sb_o, arith.constant(idx_ty, 8))]
-                                        )
+                                        m20_o = _ptx_ld_shared_f32(sb_o, 6 * 4)
+                                        m21_o = _ptx_ld_shared_f32(sb_o, 7 * 4)
+                                        m22_o = _ptx_ld_shared_f32(sb_o, 8 * 4)
                                     else:
-                                        assert s_attr_ir is not None
-                                        m20_o = memref_d.load(
-                                            s_attr_ir,
-                                            [
-                                                arith.addi(
-                                                    arith.constant(idx_ty, 6 * chunk_sz), lane_idx
-                                                )
-                                            ],
-                                        )
-                                        m21_o = memref_d.load(
-                                            s_attr_ir,
-                                            [
-                                                arith.addi(
-                                                    arith.constant(idx_ty, 7 * chunk_sz), lane_idx
-                                                )
-                                            ],
-                                        )
-                                        m22_o = memref_d.load(
-                                            s_attr_ir,
-                                            [
-                                                arith.addi(
-                                                    arith.constant(idx_ty, 8 * chunk_sz), lane_idx
-                                                )
-                                            ],
-                                        )
+                                        assert b_attr is not None
+                                        sa_o = _smem_addr_u32(b_attr, lane)
+                                        m20_o = _ptx_ld_shared_f32(sa_o, 6 * chunk_sz * 4)
+                                        m21_o = _ptx_ld_shared_f32(sa_o, 7 * chunk_sz * 4)
+                                        m22_o = _ptx_ld_shared_f32(sa_o, 8 * chunk_sz * 4)
                                     dx_v = math_d.fma(
                                         _sum_4w(5),
                                         m22_o,
@@ -780,8 +760,7 @@ def _backward_2dgs_pallas_fused(
                                             math_d.fma(_sum_4w(6), m20_o, my_v),
                                         ),
                                     )
-                                    _emit_nz(g_den_ir, 2, 0, dx_v)
-                                    _emit_nz(g_den_ir, 2, 1, dy_v)
+                                    _emit_nz_v2(g_den_ir, dx_v, dy_v)
                                 scf.yield_([])
 
                             if_w1 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp, c1_i32))
@@ -855,23 +834,29 @@ def _backward_2dgs_pallas_fused(
                             if_issue = scf.IfOp(has_next)
                             with ir.InsertionPoint(if_issue.then_block):
                                 _issue_rev_aos_chunk(nxt_buf, next_step)
-                                nxt_wh_base = arith.index_cast(
-                                    idx_ty,
-                                    arith.muli(nxt_buf, arith.constant(i32, 4 * chunk_sz)),
+                                nxt_wh_i32 = arith.addi(
+                                    arith.muli(nxt_buf, arith.constant(i32, 4 * chunk_sz)), tid_i32
                                 )
-                                memref_d.store(c0_i32, s_whit_ir, [arith.addi(nxt_wh_base, tid)])
+                                _ptx_st_shared_i32(c0_i32, _smem_addr_u32(b_whit, nxt_wh_i32))
                                 scf.yield_([])
-                            cur_off_idx = arith.index_cast(idx_ty, arith.muli(cur_buf, c32_i32))
-                            cur_whit_base: ir.Value | None = arith.index_cast(
-                                idx_ty, arith.muli(cur_buf, arith.constant(i32, 4 * chunk_sz))
+                            cur_off_i32 = arith.muli(cur_buf, c32_i32)
+                            cur_whit_base_i32: ir.Value | None = arith.muli(
+                                cur_buf, arith.constant(i32, 4 * chunk_sz)
                             )
                         else:
-                            assert s_attr_ir is not None
-                            memref_d.store(c0_i32, s_whit_ir, [tid])
+                            assert (
+                                b_attr is not None
+                                and m2d_ir is not None
+                                and rt_ir is not None
+                                and col_ir is not None
+                                and opa_ir is not None
+                                and nor_ir is not None
+                            )
+                            _ptx_st_shared_i32(c0_i32, _smem_addr_u32(b_whit, tid_i32))
                             has_next = c0_i1
                             nxt_buf = c0_i32
-                            cur_off_idx = arith.constant(idx_ty, 0)
-                            cur_whit_base = None
+                            cur_off_i32 = c0_i32
+                            cur_whit_base_i32 = None
                             p_step = arith.subi(base_step, lane)
                             g_pos = arith.addi(start, p_step)
                             p_valid = arith.andi(
@@ -890,20 +875,14 @@ def _backward_2dgs_pallas_fused(
                             p_gid = if_pvalid.results[0]
                             p_gid_ok = arith.cmpi(arith.CmpIPredicate.sge, p_gid, c0_i32)
                             p_gid_idx = arith.index_cast(idx_ty, p_gid)
+                            sa_lane = _smem_addr_u32(b_attr, lane)
 
                             def _store_attr(row: int, val: ir.Value) -> None:
-                                s_off = (
-                                    lane_idx
-                                    if row == 0
-                                    else arith.addi(
-                                        arith.constant(idx_ty, row * chunk_sz), lane_idx
-                                    )
-                                )
-                                memref_d.store(val, s_attr_ir, [s_off])
+                                _ptx_st_shared_f32(val, sa_lane, row * chunk_sz * 4)
 
                             if_w0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp, c0_i32))
                             with ir.InsertionPoint(if_w0.then_block):
-                                memref_d.store(p_gid, s_idx_ir, [lane_idx])
+                                _ptx_st_shared_i32(p_gid, _smem_addr_u32(b_idx, lane))
                                 if_ld0 = scf.IfOp(p_gid_ok, [f32] * 5, has_else=True)
                                 with ir.InsertionPoint(if_ld0.then_block):
                                     g9 = arith.muli(p_gid_idx, arith.constant(idx_ty, 9))
@@ -1012,11 +991,10 @@ def _backward_2dgs_pallas_fused(
                             _compute_cof_chunk(c0_i32)
                             gpu_d.barrier()
 
-                        # 2. Inner reverse loop using SMEM cofactors + packed butterfly reduction
+                        # 2. Inner reverse loop using 32-bit SMEM cofactors + split-16 butterfly
                         in_tys = [f32] * st_f_cnt
-                        raw_low = arith.subi(base_step, arith.constant(i32, chunk_sz - 1))
-                        chunk_low = arith.select(
-                            arith.cmpi(arith.CmpIPredicate.sgt, raw_low, c0_i32), raw_low, c0_i32
+                        chunk_low = arith.maxsi(
+                            arith.subi(base_step, arith.constant(i32, chunk_sz - 1)), c0_i32
                         )
                         if_active_w = scf.IfOp(
                             arith.cmpi(arith.CmpIPredicate.sle, chunk_low, warp_max),
@@ -1024,23 +1002,14 @@ def _backward_2dgs_pallas_fused(
                             has_else=True,
                         )
                         with ir.InsertionPoint(if_active_w.then_block):
-                            raw_ks = arith.subi(base_step, warp_max)
-                            k_start = arith.select(
-                                arith.cmpi(arith.CmpIPredicate.sgt, raw_ks, c0_i32), raw_ks, c0_i32
-                            )
-                            raw_ke = arith.addi(base_step, c1_i32)
-                            k_end = arith.select(
-                                arith.cmpi(arith.CmpIPredicate.slt, raw_ke, c32_i32),
-                                raw_ke,
-                                c32_i32,
-                            )
+                            k_start = arith.maxsi(arith.subi(base_step, warp_max), c0_i32)
+                            k_end = arith.minsi(arith.addi(base_step, c1_i32), c32_i32)
                             k_loop = scf.ForOp(k_start, k_end, c1_i32, w_floats)
                             with ir.InsertionPoint(k_loop.body):
                                 k_i32 = k_loop.induction_variable
-                                k_idx = arith.index_cast(idx_ty, k_i32)
-                                slot_k = arith.addi(cur_off_idx, k_idx) if use_aos else k_idx
+                                slot_k = arith.addi(cur_off_i32, k_i32) if use_aos else k_i32
                                 k_st = list(k_loop.inner_iter_args)
-                                g_k = memref_d.load(s_idx_ir, [slot_k])
+                                g_k = _ptx_ld_shared_i32(_smem_addr_u32(b_idx, slot_k))
                                 if_gk = scf.IfOp(
                                     arith.cmpi(arith.CmpIPredicate.sge, g_k, c0_i32),
                                     in_tys,
@@ -1056,33 +1025,20 @@ def _backward_2dgs_pallas_fused(
                                     )
                                     with ir.InsertionPoint(if_pair.then_block):
                                         if use_aos:
-                                            assert s_aos_ir is not None
-                                            sb_k = arith.muli(
-                                                slot_k, arith.constant(idx_ty, aos_stride)
+                                            assert b_aos is not None
+                                            sb_k = _smem_addr_u32(
+                                                b_aos,
+                                                arith.muli(slot_k, arith.constant(i32, aos_stride)),
                                             )
 
                                             def _ld_attr(row: int) -> ir.Value:
-                                                off = (
-                                                    sb_k
-                                                    if row == 0
-                                                    else arith.addi(
-                                                        sb_k, arith.constant(idx_ty, row)
-                                                    )
-                                                )
-                                                return memref_d.load(s_aos_ir, [off])
+                                                return _ptx_ld_shared_f32(sb_k, row * 4)
                                         else:
-                                            assert s_attr_ir is not None
+                                            assert b_attr is not None
+                                            sa_k = _smem_addr_u32(b_attr, k_i32)
 
                                             def _ld_attr(row: int) -> ir.Value:
-                                                off = (
-                                                    k_idx
-                                                    if row == 0
-                                                    else arith.addi(
-                                                        arith.constant(idx_ty, row * chunk_sz),
-                                                        k_idx,
-                                                    )
-                                                )
-                                                return memref_d.load(s_attr_ir, [off])
+                                                return _ptx_ld_shared_f32(sa_k, row * chunk_sz * 4)
 
                                         off_s = 0
                                         t_pair = [k_st[off_s], k_st[off_s + 1]]
@@ -1114,36 +1070,37 @@ def _backward_2dgs_pallas_fused(
                                         dx2 = arith.mulf(dx, dx)
                                         dy0 = arith.subf(my, py0_f)
 
-                                        cb_k = arith.muli(slot_k, arith.constant(idx_ty, 9))
-                                        c00 = memref_d.load(s_cof_ir, [cb_k])
-                                        c01 = memref_d.load(
-                                            s_cof_ir, [arith.addi(cb_k, arith.constant(idx_ty, 1))]
-                                        )
-                                        c02 = memref_d.load(
-                                            s_cof_ir, [arith.addi(cb_k, arith.constant(idx_ty, 2))]
-                                        )
-                                        c10 = memref_d.load(
-                                            s_cof_ir, [arith.addi(cb_k, arith.constant(idx_ty, 3))]
-                                        )
-                                        c11 = memref_d.load(
-                                            s_cof_ir, [arith.addi(cb_k, arith.constant(idx_ty, 4))]
-                                        )
-                                        c12 = memref_d.load(
-                                            s_cof_ir, [arith.addi(cb_k, arith.constant(idx_ty, 5))]
-                                        )
-                                        c20 = memref_d.load(
-                                            s_cof_ir, [arith.addi(cb_k, arith.constant(idx_ty, 6))]
-                                        )
-                                        c21 = memref_d.load(
-                                            s_cof_ir, [arith.addi(cb_k, arith.constant(idx_ty, 7))]
-                                        )
-                                        c22 = memref_d.load(
-                                            s_cof_ir, [arith.addi(cb_k, arith.constant(idx_ty, 8))]
+                                        # Load cofactors inline so c00..c12 die immediately before p=0!
+                                        cb_k = _smem_addr_u32(
+                                            b_cof, arith.muli(slot_k, arith.constant(i32, 9))
                                         )
                                         neg_dy0 = arith.negf(dy0)
-                                        zx0 = math_d.fma(dx, c10, math_d.fma(neg_dy0, c20, c00))
-                                        zy0 = math_d.fma(dx, c11, math_d.fma(neg_dy0, c21, c01))
-                                        zz0 = math_d.fma(dx, c12, math_d.fma(neg_dy0, c22, c02))
+                                        c20 = _ptx_ld_shared_f32(cb_k, 6 * 4)
+                                        zx0 = math_d.fma(
+                                            dx,
+                                            _ptx_ld_shared_f32(cb_k, 3 * 4),
+                                            math_d.fma(neg_dy0, c20, _ptx_ld_shared_f32(cb_k, 0)),
+                                        )
+                                        c21 = _ptx_ld_shared_f32(cb_k, 7 * 4)
+                                        zy0 = math_d.fma(
+                                            dx,
+                                            _ptx_ld_shared_f32(cb_k, 4 * 4),
+                                            math_d.fma(neg_dy0, c21, _ptx_ld_shared_f32(cb_k, 4)),
+                                        )
+                                        c22 = _ptx_ld_shared_f32(cb_k, 8 * 4)
+                                        zz0 = math_d.fma(
+                                            dx,
+                                            _ptx_ld_shared_f32(cb_k, 5 * 4),
+                                            math_d.fma(neg_dy0, c22, _ptx_ld_shared_f32(cb_k, 8)),
+                                        )
+                                        z_ps = (
+                                            (zx0, zy0, zz0),
+                                            (
+                                                arith.addf(zx0, c20),
+                                                arith.addf(zy0, c21),
+                                                arith.addf(zz0, c22),
+                                            ),
+                                        )
 
                                         any_p = c0_i1
                                         grads = [c0_f32] * n_fields
@@ -1161,7 +1118,6 @@ def _backward_2dgs_pallas_fused(
                                             ),
                                         ]
                                         n_u3d_res = 11 + (2 if absgrad else 0)
-                                        n_geom_res = 12 + (2 if absgrad else 0)
 
                                         for p in range(2):
                                             cur_t = t_pair[p]
@@ -1172,480 +1128,349 @@ def _backward_2dgs_pallas_fused(
                                                 swz_pair[p],
                                                 bd_pair[p],
                                             )
-
-                                            def _unchanged() -> list[ir.Value]:
-                                                dl_v = [cur_sw, cur_swz, cur_bd] if distloss else []
-                                                return [
-                                                    any_p,
-                                                    cur_t,
-                                                    *cur_b,
-                                                    *cur_bn,
-                                                    *dl_v,
-                                                    *grads,
-                                                ]
-
-                                            if_step = scf.IfOp(
-                                                arith.cmpi(
-                                                    arith.CmpIPredicate.sle, step_k, pix_lasts[p]
-                                                ),
-                                                pix_state_tys,
-                                                has_else=True,
+                                            py_fp = py_fs[p]
+                                            zx, zy, zz = z_ps[p]
+                                            dy = dy0 if p == 0 else arith.subf(dy0, c1_f32)
+                                            zz_ok = arith.cmpf(
+                                                arith.CmpFPredicate.OGT, _ptx_abs(zz), c_zz_eps
                                             )
-                                            with ir.InsertionPoint(if_step.then_block):
-                                                py_fp = py_fs[p]
-                                                if p == 0:
-                                                    zx, zy, zz = zx0, zy0, zz0
-                                                    dy = dy0
-                                                else:
-                                                    zx = arith.addf(zx0, c20)
-                                                    zy = arith.addf(zy0, c21)
-                                                    zz = arith.addf(zz0, c22)
-                                                    dy = arith.subf(dy0, c1_f32)
-                                                if_zz = scf.IfOp(
+                                            inv_zz = _ptx_rcp_approx(
+                                                arith.select(zz_ok, zz, c1_f32)
+                                            )
+                                            u = arith.mulf(zx, inv_zz)
+                                            v = arith.mulf(zy, inv_zz)
+                                            gw_3d = math_d.fma(u, u, arith.mulf(v, v))
+                                            gw_2d = arith.mulf(
+                                                c_flt_inv2, math_d.fma(dy, dy, dx2)
+                                            )
+                                            use_3d = arith.cmpf(
+                                                arith.CmpFPredicate.OLE, gw_3d, gw_2d
+                                            )
+                                            sig = arith.mulf(
+                                                c05_f32, arith.select(use_3d, gw_3d, gw_2d)
+                                            )
+                                            vis = _ptx_ex2_approx(arith.mulf(c_neg_log2e, sig))
+                                            raw_a = arith.mulf(op, vis)
+                                            alpha = arith.select(
+                                                arith.cmpf(
+                                                    arith.CmpFPredicate.OLT, raw_a, c_max_alpha
+                                                ),
+                                                raw_a,
+                                                c_max_alpha,
+                                            )
+                                            hit_p = arith.andi(
+                                                arith.andi(
+                                                    arith.cmpi(
+                                                        arith.CmpIPredicate.sle,
+                                                        step_k,
+                                                        pix_lasts[p],
+                                                    ),
+                                                    zz_ok,
+                                                ),
+                                                arith.andi(
+                                                    arith.cmpf(
+                                                        arith.CmpFPredicate.OGE, sig, c0_f32
+                                                    ),
+                                                    arith.cmpf(
+                                                        arith.CmpFPredicate.OGE, alpha, c_alpha_thr
+                                                    ),
+                                                ),
+                                            )
+                                            if_hit = scf.IfOp(hit_p, pix_state_tys, has_else=True)
+                                            with ir.InsertionPoint(if_hit.then_block):
+                                                cols = [_ld_attr(15 + c) for c in range(cdim)]
+                                                one_m_a = arith.subf(c1_f32, alpha)
+                                                denom = arith.select(
                                                     arith.cmpf(
                                                         arith.CmpFPredicate.OGT,
-                                                        _ptx_abs(zz),
-                                                        c_zz_eps,
+                                                        c_min_oma,
+                                                        one_m_a,
                                                     ),
-                                                    pix_state_tys,
+                                                    c_min_oma,
+                                                    one_m_a,
+                                                )
+                                                ra = _ptx_rcp_approx(denom)
+                                                t_b = arith.mulf(cur_t, ra)
+                                                fac = arith.mulf(alpha, t_b)
+                                                va_t = (
+                                                    arith.mulf(tf_vabgs[p], ra)
+                                                    if need_tf_vabg
+                                                    else c0_f32
+                                                )
+
+                                                buf_new: list[ir.Value] = []
+                                                gcol_p: list[ir.Value] = []
+                                                for c in range(cdim):
+                                                    cc = cols[c]
+                                                    vc = pix_vrs[p][c]
+                                                    gcol_p.append(arith.mulf(fac, vc))
+                                                    va_t = math_d.fma(
+                                                        arith.subf(
+                                                            arith.mulf(cc, t_b),
+                                                            arith.mulf(cur_b[c], ra),
+                                                        ),
+                                                        vc,
+                                                        va_t,
+                                                    )
+                                                    buf_new.append(math_d.fma(cc, fac, cur_b[c]))
+
+                                                if has_normal_grad:
+                                                    nors = (
+                                                        _ld_attr(12),
+                                                        _ld_attr(13),
+                                                        _ld_attr(14),
+                                                    )
+                                                    gn_p = [
+                                                        arith.mulf(fac, pix_vns[p][j])
+                                                        for j in range(3)
+                                                    ]
+                                                    bn_new: list[ir.Value] = []
+                                                    for j in range(3):
+                                                        va_t = math_d.fma(
+                                                            arith.subf(
+                                                                arith.mulf(nors[j], t_b),
+                                                                arith.mulf(cur_bn[j], ra),
+                                                            ),
+                                                            pix_vns[p][j],
+                                                            va_t,
+                                                        )
+                                                        bn_new.append(
+                                                            math_d.fma(nors[j], fac, cur_bn[j])
+                                                        )
+                                                else:
+                                                    gn_p = []
+                                                    bn_new = []
+
+                                                if distloss:
+                                                    z_g = cols[cdim - 1]
+                                                    pref_w = arith.subf(c1_f32, t_b)
+                                                    pref_wz = arith.subf(
+                                                        arith.subf(pix_awz[p], cur_swz),
+                                                        arith.mulf(fac, z_g),
+                                                    )
+                                                    dD_dw = arith.mulf(
+                                                        c2_f32,
+                                                        arith.subf(
+                                                            arith.addf(
+                                                                arith.subf(
+                                                                    arith.mulf(z_g, pref_w),
+                                                                    pref_wz,
+                                                                ),
+                                                                cur_swz,
+                                                            ),
+                                                            arith.mulf(z_g, cur_sw),
+                                                        ),
+                                                    )
+                                                    dD_dz = arith.mulf(
+                                                        c2_f32,
+                                                        arith.mulf(
+                                                            fac, arith.subf(pref_w, cur_sw)
+                                                        ),
+                                                    )
+                                                    va_t = math_d.fma(
+                                                        pix_vd[p],
+                                                        arith.subf(
+                                                            arith.mulf(t_b, dD_dw),
+                                                            arith.mulf(ra, cur_bd),
+                                                        ),
+                                                        va_t,
+                                                    )
+                                                    gcol_p[cdim - 1] = math_d.fma(
+                                                        pix_vd[p], dD_dz, gcol_p[cdim - 1]
+                                                    )
+                                                    dl_new = [
+                                                        arith.addf(cur_sw, fac),
+                                                        math_d.fma(fac, z_g, cur_swz),
+                                                        math_d.fma(fac, dD_dw, cur_bd),
+                                                    ]
+                                                else:
+                                                    dl_new = []
+
+                                                unclamped = arith.cmpf(
+                                                    arith.CmpFPredicate.OLE, raw_a, c_max_alpha
+                                                )
+                                                va_m = arith.select(unclamped, va_t, c0_f32)
+                                                gop_p = arith.mulf(vis, va_m)
+                                                v_sigma = arith.mulf(
+                                                    cm1_f32, arith.mulf(raw_a, va_m)
+                                                )
+                                                if_u3d = scf.IfOp(
+                                                    arith.andi(unclamped, use_3d),
+                                                    [f32] * n_u3d_res,
                                                     has_else=True,
                                                 )
-                                                with ir.InsertionPoint(if_zz.then_block):
-                                                    inv_zz = _ptx_rcp_approx(zz)
-                                                    u = arith.mulf(zx, inv_zz)
-                                                    v = arith.mulf(zy, inv_zz)
-                                                    gw_3d = math_d.fma(u, u, arith.mulf(v, v))
-                                                    gw_2d = arith.mulf(
-                                                        c_flt_inv2, math_d.fma(dy, dy, dx2)
+                                                with ir.InsertionPoint(if_u3d.then_block):
+                                                    m20 = _ld_attr(6)
+                                                    m21 = _ld_attr(7)
+                                                    m22 = _ld_attr(8)
+                                                    hu0 = math_d.fma(
+                                                        px_f, m20, arith.negf(_ld_attr(0))
                                                     )
-                                                    use_3d = arith.cmpf(
-                                                        arith.CmpFPredicate.OLE, gw_3d, gw_2d
+                                                    hu1 = math_d.fma(
+                                                        px_f, m21, arith.negf(_ld_attr(1))
                                                     )
-                                                    sig = arith.mulf(
-                                                        c05_f32, arith.select(use_3d, gw_3d, gw_2d)
+                                                    hu2 = math_d.fma(
+                                                        px_f, m22, arith.negf(_ld_attr(2))
                                                     )
-                                                    if_sig = scf.IfOp(
-                                                        arith.cmpf(
-                                                            arith.CmpFPredicate.OGE, sig, c0_f32
+                                                    hv0 = math_d.fma(
+                                                        py_fp, m20, arith.negf(_ld_attr(3))
+                                                    )
+                                                    hv1 = math_d.fma(
+                                                        py_fp, m21, arith.negf(_ld_attr(4))
+                                                    )
+                                                    hv2 = math_d.fma(
+                                                        py_fp, m22, arith.negf(_ld_attr(5))
+                                                    )
+                                                    v_u = arith.mulf(v_sigma, u)
+                                                    v_v = arith.mulf(v_sigma, v)
+                                                    v_zx = arith.mulf(v_u, inv_zz)
+                                                    v_zy = arith.mulf(v_v, inv_zz)
+                                                    v_zz = arith.mulf(
+                                                        arith.negf(
+                                                            math_d.fma(v_u, u, arith.mulf(v_v, v))
                                                         ),
-                                                        pix_state_tys,
-                                                        has_else=True,
+                                                        inv_zz,
                                                     )
-                                                    with ir.InsertionPoint(if_sig.then_block):
-                                                        vis = _ptx_ex2_approx(
-                                                            arith.mulf(c_neg_log2e, sig)
-                                                        )
-                                                        raw_a = arith.mulf(op, vis)
-                                                        alpha = arith.select(
-                                                            arith.cmpf(
-                                                                arith.CmpFPredicate.OLT,
-                                                                raw_a,
-                                                                c_max_alpha,
+                                                    v_hu0 = math_d.fma(
+                                                        hv1, v_zz, arith.negf(arith.mulf(hv2, v_zy))
+                                                    )
+                                                    v_hu1 = math_d.fma(
+                                                        hv2, v_zx, arith.negf(arith.mulf(hv0, v_zz))
+                                                    )
+                                                    v_hu2 = math_d.fma(
+                                                        hv0, v_zy, arith.negf(arith.mulf(hv1, v_zx))
+                                                    )
+                                                    v_hv0 = math_d.fma(
+                                                        v_zy, hu2, arith.negf(arith.mulf(v_zz, hu1))
+                                                    )
+                                                    v_hv1 = math_d.fma(
+                                                        v_zz, hu0, arith.negf(arith.mulf(v_zx, hu2))
+                                                    )
+                                                    v_hv2 = math_d.fma(
+                                                        v_zx, hu1, arith.negf(arith.mulf(v_zy, hu0))
+                                                    )
+                                                    if absgrad:
+                                                        v_px = math_d.fma(
+                                                            v_hu2,
+                                                            m22,
+                                                            math_d.fma(
+                                                                v_hu0, m20, arith.mulf(v_hu1, m21)
                                                             ),
-                                                            raw_a,
-                                                            c_max_alpha,
                                                         )
-                                                        if_alpha = scf.IfOp(
-                                                            arith.cmpf(
-                                                                arith.CmpFPredicate.OGE,
-                                                                alpha,
-                                                                c_alpha_thr,
+                                                        v_py = math_d.fma(
+                                                            v_hv2,
+                                                            m22,
+                                                            math_d.fma(
+                                                                v_hv0, m20, arith.mulf(v_hv1, m21)
                                                             ),
-                                                            pix_state_tys,
-                                                            has_else=True,
                                                         )
-                                                        with ir.InsertionPoint(if_alpha.then_block):
-                                                            cols = [
-                                                                _ld_attr(15 + c)
-                                                                for c in range(cdim)
-                                                            ]
-                                                            one_m_a = arith.subf(c1_f32, alpha)
-                                                            denom = arith.select(
-                                                                arith.cmpf(
-                                                                    arith.CmpFPredicate.OGT,
-                                                                    c_min_oma,
-                                                                    one_m_a,
-                                                                ),
-                                                                c_min_oma,
-                                                                one_m_a,
-                                                            )
-                                                            ra = _ptx_rcp_approx(denom)
-                                                            t_b = arith.mulf(cur_t, ra)
-                                                            fac = arith.mulf(alpha, t_b)
-                                                            va_t = (
-                                                                arith.mulf(tf_vabgs[p], ra)
-                                                                if need_tf_vabg
-                                                                else c0_f32
-                                                            )
-
-                                                            buf_new: list[ir.Value] = []
-                                                            gcol_p: list[ir.Value] = []
-                                                            for c in range(cdim):
-                                                                cc = cols[c]
-                                                                vc = pix_vrs[p][c]
-                                                                gcol_p.append(arith.mulf(fac, vc))
-                                                                va_t = math_d.fma(
-                                                                    arith.subf(
-                                                                        arith.mulf(cc, t_b),
-                                                                        arith.mulf(cur_b[c], ra),
-                                                                    ),
-                                                                    vc,
-                                                                    va_t,
-                                                                )
-                                                                buf_new.append(
-                                                                    math_d.fma(cc, fac, cur_b[c])
-                                                                )
-
-                                                            if has_normal_grad:
-                                                                nors = (
-                                                                    _ld_attr(12),
-                                                                    _ld_attr(13),
-                                                                    _ld_attr(14),
-                                                                )
-                                                                gn_p = [
-                                                                    arith.mulf(fac, pix_vns[p][j])
-                                                                    for j in range(3)
-                                                                ]
-                                                                bn_new: list[ir.Value] = []
-                                                                for j in range(3):
-                                                                    va_t = math_d.fma(
-                                                                        arith.subf(
-                                                                            arith.mulf(
-                                                                                nors[j], t_b
-                                                                            ),
-                                                                            arith.mulf(
-                                                                                cur_bn[j], ra
-                                                                            ),
-                                                                        ),
-                                                                        pix_vns[p][j],
-                                                                        va_t,
-                                                                    )
-                                                                    bn_new.append(
-                                                                        math_d.fma(
-                                                                            nors[j], fac, cur_bn[j]
-                                                                        )
-                                                                    )
-                                                            else:
-                                                                gn_p = []
-                                                                bn_new = []
-
-                                                            if distloss:
-                                                                z_g = cols[cdim - 1]
-                                                                pref_w = arith.subf(c1_f32, t_b)
-                                                                pref_wz = arith.subf(
-                                                                    arith.subf(pix_awz[p], cur_swz),
-                                                                    arith.mulf(fac, z_g),
-                                                                )
-                                                                dD_dw = arith.mulf(
-                                                                    c2_f32,
-                                                                    arith.subf(
-                                                                        arith.addf(
-                                                                            arith.subf(
-                                                                                arith.mulf(
-                                                                                    z_g, pref_w
-                                                                                ),
-                                                                                pref_wz,
-                                                                            ),
-                                                                            cur_swz,
-                                                                        ),
-                                                                        arith.mulf(z_g, cur_sw),
-                                                                    ),
-                                                                )
-                                                                dD_dz = arith.mulf(
-                                                                    c2_f32,
-                                                                    arith.mulf(
-                                                                        fac,
-                                                                        arith.subf(pref_w, cur_sw),
-                                                                    ),
-                                                                )
-                                                                va_t = math_d.fma(
-                                                                    pix_vd[p],
-                                                                    arith.subf(
-                                                                        arith.mulf(t_b, dD_dw),
-                                                                        arith.mulf(ra, cur_bd),
-                                                                    ),
-                                                                    va_t,
-                                                                )
-                                                                gcol_p[cdim - 1] = math_d.fma(
-                                                                    pix_vd[p],
-                                                                    dD_dz,
-                                                                    gcol_p[cdim - 1],
-                                                                )
-                                                                dl_new = [
-                                                                    arith.addf(cur_sw, fac),
-                                                                    math_d.fma(fac, z_g, cur_swz),
-                                                                    math_d.fma(fac, dD_dw, cur_bd),
-                                                                ]
-                                                            else:
-                                                                dl_new = []
-
-                                                            unclamped = arith.cmpf(
-                                                                arith.CmpFPredicate.OLE,
-                                                                raw_a,
-                                                                c_max_alpha,
-                                                            )
-                                                            if_uncl = scf.IfOp(
-                                                                unclamped,
-                                                                [f32] * n_geom_res,
-                                                                has_else=True,
-                                                            )
-                                                            with ir.InsertionPoint(
-                                                                if_uncl.then_block
-                                                            ):
-                                                                gop_p = arith.mulf(vis, va_t)
-                                                                v_sigma = arith.mulf(
-                                                                    cm1_f32,
-                                                                    arith.mulf(raw_a, va_t),
-                                                                )
-                                                                if_u3d = scf.IfOp(
-                                                                    use_3d,
-                                                                    [f32] * n_u3d_res,
-                                                                    has_else=True,
-                                                                )
-                                                                with ir.InsertionPoint(
-                                                                    if_u3d.then_block
-                                                                ):
-                                                                    m00 = _ld_attr(0)
-                                                                    m01 = _ld_attr(1)
-                                                                    m02 = _ld_attr(2)
-                                                                    m10 = _ld_attr(3)
-                                                                    m11 = _ld_attr(4)
-                                                                    m12 = _ld_attr(5)
-                                                                    m20 = _ld_attr(6)
-                                                                    m21 = _ld_attr(7)
-                                                                    m22 = _ld_attr(8)
-                                                                    hu0 = math_d.fma(
-                                                                        px_f, m20, arith.negf(m00)
-                                                                    )
-                                                                    hu1 = math_d.fma(
-                                                                        px_f, m21, arith.negf(m01)
-                                                                    )
-                                                                    hu2 = math_d.fma(
-                                                                        px_f, m22, arith.negf(m02)
-                                                                    )
-                                                                    hv0 = math_d.fma(
-                                                                        py_fp, m20, arith.negf(m10)
-                                                                    )
-                                                                    hv1 = math_d.fma(
-                                                                        py_fp, m21, arith.negf(m11)
-                                                                    )
-                                                                    hv2 = math_d.fma(
-                                                                        py_fp, m22, arith.negf(m12)
-                                                                    )
-                                                                    v_u = arith.mulf(v_sigma, u)
-                                                                    v_v = arith.mulf(v_sigma, v)
-                                                                    v_zx = arith.mulf(v_u, inv_zz)
-                                                                    v_zy = arith.mulf(v_v, inv_zz)
-                                                                    v_zz = arith.mulf(
-                                                                        arith.negf(
-                                                                            math_d.fma(
-                                                                                v_u,
-                                                                                u,
-                                                                                arith.mulf(v_v, v),
-                                                                            )
-                                                                        ),
-                                                                        inv_zz,
-                                                                    )
-                                                                    v_hu0 = math_d.fma(
-                                                                        hv1,
-                                                                        v_zz,
-                                                                        arith.negf(
-                                                                            arith.mulf(hv2, v_zy)
-                                                                        ),
-                                                                    )
-                                                                    v_hu1 = math_d.fma(
-                                                                        hv2,
-                                                                        v_zx,
-                                                                        arith.negf(
-                                                                            arith.mulf(hv0, v_zz)
-                                                                        ),
-                                                                    )
-                                                                    v_hu2 = math_d.fma(
-                                                                        hv0,
-                                                                        v_zy,
-                                                                        arith.negf(
-                                                                            arith.mulf(hv1, v_zx)
-                                                                        ),
-                                                                    )
-                                                                    v_hv0 = math_d.fma(
-                                                                        v_zy,
-                                                                        hu2,
-                                                                        arith.negf(
-                                                                            arith.mulf(v_zz, hu1)
-                                                                        ),
-                                                                    )
-                                                                    v_hv1 = math_d.fma(
-                                                                        v_zz,
-                                                                        hu0,
-                                                                        arith.negf(
-                                                                            arith.mulf(v_zx, hu2)
-                                                                        ),
-                                                                    )
-                                                                    v_hv2 = math_d.fma(
-                                                                        v_zx,
-                                                                        hu1,
-                                                                        arith.negf(
-                                                                            arith.mulf(v_zy, hu0)
-                                                                        ),
-                                                                    )
-                                                                    grt0 = arith.negf(v_hu0)
-                                                                    grt1 = arith.negf(v_hu1)
-                                                                    grt2 = arith.negf(v_hu2)
-                                                                    grt3 = arith.negf(v_hv0)
-                                                                    grt4 = arith.negf(v_hv1)
-                                                                    grt5 = arith.negf(v_hv2)
-                                                                    grt6 = math_d.fma(
-                                                                        px_f,
-                                                                        v_hu0,
-                                                                        arith.mulf(py_fp, v_hv0),
-                                                                    )
-                                                                    grt7 = math_d.fma(
-                                                                        px_f,
-                                                                        v_hu1,
-                                                                        arith.mulf(py_fp, v_hv1),
-                                                                    )
-                                                                    grt8 = math_d.fma(
-                                                                        px_f,
-                                                                        v_hu2,
-                                                                        arith.mulf(py_fp, v_hv2),
-                                                                    )
-                                                                    if absgrad:
-                                                                        v_px = math_d.fma(
-                                                                            v_hu2,
-                                                                            m22,
-                                                                            math_d.fma(
-                                                                                v_hu0,
-                                                                                m20,
-                                                                                arith.mulf(
-                                                                                    v_hu1, m21
-                                                                                ),
-                                                                            ),
-                                                                        )
-                                                                        v_py = math_d.fma(
-                                                                            v_hv2,
-                                                                            m22,
-                                                                            math_d.fma(
-                                                                                v_hv0,
-                                                                                m20,
-                                                                                arith.mulf(
-                                                                                    v_hv1, m21
-                                                                                ),
-                                                                            ),
-                                                                        )
-                                                                        d_3d = [
-                                                                            _ptx_abs(
-                                                                                arith.negf(v_px)
-                                                                            ),
-                                                                            _ptx_abs(
-                                                                                arith.negf(v_py)
-                                                                            ),
-                                                                        ]
-                                                                    else:
-                                                                        d_3d = []
-                                                                    scf.yield_(
-                                                                        [
-                                                                            c0_f32,
-                                                                            c0_f32,
-                                                                            grt0,
-                                                                            grt1,
-                                                                            grt2,
-                                                                            grt3,
-                                                                            grt4,
-                                                                            grt5,
-                                                                            grt6,
-                                                                            grt7,
-                                                                            grt8,
-                                                                            *d_3d,
-                                                                        ]
-                                                                    )
-                                                                with ir.InsertionPoint(
-                                                                    if_u3d.else_block
-                                                                ):
-                                                                    vs_flt = arith.mulf(
-                                                                        v_sigma, c_flt_inv2
-                                                                    )
-                                                                    pmx = arith.mulf(vs_flt, dx)
-                                                                    pmy = arith.mulf(vs_flt, dy)
-                                                                    d_2d = (
-                                                                        [
-                                                                            _ptx_abs(pmx),
-                                                                            _ptx_abs(pmy),
-                                                                        ]
-                                                                        if absgrad
-                                                                        else []
-                                                                    )
-                                                                    scf.yield_(
-                                                                        [
-                                                                            pmx,
-                                                                            pmy,
-                                                                            *([c0_f32] * 9),
-                                                                            *d_2d,
-                                                                        ]
-                                                                    )
-                                                                u3r = list(if_u3d.results)
-                                                                scf.yield_(
-                                                                    [
-                                                                        u3r[0],
-                                                                        u3r[1],
-                                                                        gop_p,
-                                                                        *u3r[2:],
-                                                                    ]
-                                                                )
-                                                            with ir.InsertionPoint(
-                                                                if_uncl.else_block
-                                                            ):
-                                                                scf.yield_([c0_f32] * n_geom_res)
-
-                                                            gr_v = list(if_uncl.results)
-                                                            contrib = [
-                                                                *gr_v[:12],
-                                                                *gcol_p,
-                                                                *(gr_v[12:] if absgrad else []),
-                                                                *gn_p,
-                                                            ]
-                                                            new_grads = [
-                                                                arith.addf(grads[i], contrib[i])
-                                                                for i in range(n_fields)
-                                                            ]
-                                                            scf.yield_(
-                                                                [
-                                                                    c1_i1,
-                                                                    t_b,
-                                                                    *buf_new,
-                                                                    *bn_new,
-                                                                    *dl_new,
-                                                                    *new_grads,
-                                                                ]
-                                                            )
-                                                        with ir.InsertionPoint(if_alpha.else_block):
-                                                            scf.yield_(_unchanged())
-                                                        scf.yield_(list(if_alpha.results))
-                                                    with ir.InsertionPoint(if_sig.else_block):
-                                                        scf.yield_(_unchanged())
-                                                    scf.yield_(list(if_sig.results))
-                                                with ir.InsertionPoint(if_zz.else_block):
-                                                    scf.yield_(_unchanged())
-                                                scf.yield_(list(if_zz.results))
-                                            with ir.InsertionPoint(if_step.else_block):
-                                                scf.yield_(_unchanged())
-
-                                            pr = list(if_step.results)
-                                            ri = 0
-                                            any_p = pr[ri]
-                                            ri += 1
-                                            t_pair[p] = pr[ri]
-                                            ri += 1
-                                            b_pair[p] = pr[ri : ri + cdim]
-                                            ri += cdim
+                                                        d_3d = [
+                                                            _ptx_abs(arith.negf(v_px)),
+                                                            _ptx_abs(arith.negf(v_py)),
+                                                        ]
+                                                    else:
+                                                        d_3d = []
+                                                    scf.yield_(
+                                                        [
+                                                            c0_f32,
+                                                            c0_f32,
+                                                            arith.negf(v_hu0),
+                                                            arith.negf(v_hu1),
+                                                            arith.negf(v_hu2),
+                                                            arith.negf(v_hv0),
+                                                            arith.negf(v_hv1),
+                                                            arith.negf(v_hv2),
+                                                            math_d.fma(
+                                                                px_f,
+                                                                v_hu0,
+                                                                arith.mulf(py_fp, v_hv0),
+                                                            ),
+                                                            math_d.fma(
+                                                                px_f,
+                                                                v_hu1,
+                                                                arith.mulf(py_fp, v_hv1),
+                                                            ),
+                                                            math_d.fma(
+                                                                px_f,
+                                                                v_hu2,
+                                                                arith.mulf(py_fp, v_hv2),
+                                                            ),
+                                                            *d_3d,
+                                                        ]
+                                                    )
+                                                with ir.InsertionPoint(if_u3d.else_block):
+                                                    vs_flt = arith.mulf(v_sigma, c_flt_inv2)
+                                                    pmx = arith.mulf(vs_flt, dx)
+                                                    pmy = arith.mulf(vs_flt, dy)
+                                                    d_2d = (
+                                                        [_ptx_abs(pmx), _ptx_abs(pmy)]
+                                                        if absgrad
+                                                        else []
+                                                    )
+                                                    scf.yield_(
+                                                        [pmx, pmy, *([c0_f32] * 9), *d_2d]
+                                                    )
+                                                u3r = list(if_u3d.results)
+                                                contrib = [
+                                                    u3r[0],
+                                                    u3r[1],
+                                                    gop_p,
+                                                    *u3r[2:11],
+                                                    *gcol_p,
+                                                    *(u3r[11:] if absgrad else []),
+                                                    *gn_p,
+                                                ]
+                                                new_grads = (
+                                                    contrib
+                                                    if p == 0
+                                                    else [
+                                                        arith.addf(grads[i], contrib[i])
+                                                        for i in range(n_fields)
+                                                    ]
+                                                )
+                                                scf.yield_(
+                                                    [
+                                                        c1_i1,
+                                                        t_b,
+                                                        *buf_new,
+                                                        *bn_new,
+                                                        *dl_new,
+                                                        *new_grads,
+                                                    ]
+                                                )
+                                            with ir.InsertionPoint(if_hit.else_block):
+                                                dl_v = [cur_sw, cur_swz, cur_bd] if distloss else []
+                                                scf.yield_(
+                                                    [
+                                                        c0_i1 if p == 0 else any_p,
+                                                        cur_t,
+                                                        *cur_b,
+                                                        *cur_bn,
+                                                        *dl_v,
+                                                        *(
+                                                            [c0_f32] * n_fields
+                                                            if p == 0
+                                                            else grads
+                                                        ),
+                                                    ]
+                                                )
+                                            pr = list(if_hit.results)
+                                            ri_p = 0
+                                            any_p = pr[ri_p]
+                                            ri_p += 1
+                                            t_pair[p] = pr[ri_p]
+                                            ri_p += 1
+                                            b_pair[p] = pr[ri_p : ri_p + cdim]
+                                            ri_p += cdim
                                             if has_normal_grad:
-                                                bn_pair[p] = pr[ri : ri + 3]
-                                                ri += 3
+                                                bn_pair[p] = pr[ri_p : ri_p + 3]
+                                                ri_p += 3
                                             if distloss:
-                                                sw_pair[p] = pr[ri]
-                                                swz_pair[p] = pr[ri + 1]
-                                                bd_pair[p] = pr[ri + 2]
-                                                ri += 3
-                                            grads = pr[ri:]
+                                                sw_pair[p] = pr[ri_p]
+                                                swz_pair[p] = pr[ri_p + 1]
+                                                bd_pair[p] = pr[ri_p + 2]
+                                                ri_p += 3
+                                            grads = pr[ri_p:]
 
                                         bn_out = (
                                             [*bn_pair[0], *bn_pair[1]] if has_normal_grad else []
@@ -1686,14 +1511,16 @@ def _backward_2dgs_pallas_fused(
                                         grads_out,
                                         s_grad_ir,
                                         s_whit_ir,
-                                        warp_idx,
+                                        warp,
                                         lane,
-                                        k_idx,
+                                        k_i32,
                                         is_l0,
                                         chunk_sz,
                                         c1_i32,
                                         grad_stride,
-                                        whit_base=cur_whit_base,
+                                        whit_base=cur_whit_base_i32,
+                                        s_grad_u32=b_grad,
+                                        s_whit_u32=b_whit,
                                     )
                                     scf.yield_(k_st_out)
                                 with ir.InsertionPoint(if_gk.else_block):
@@ -1710,7 +1537,7 @@ def _backward_2dgs_pallas_fused(
                                 _ptx_cp_async_wait_all()
                                 scf.yield_([])
                         gpu_d.barrier()
-                        _flush_2dgs_chunk(cur_off_idx, cur_whit_base)
+                        _flush_2dgs_chunk(cur_off_i32, cur_whit_base_i32)
                         kr = list(if_active_w.results)
                         if use_aos:
                             if_cof = scf.IfOp(has_next)
@@ -1728,7 +1555,7 @@ def _backward_2dgs_pallas_fused(
                         arith.cmpi(arith.CmpIPredicate.sge, block_max_last, c0_i32)
                     )
                     with ir.InsertionPoint(if_has_work.then_block):
-                        memref_d.store(c0_i32, s_whit_ir, [tid])
+                        _ptx_st_shared_i32(c0_i32, _smem_addr_u32(b_whit, tid_i32))
                         _issue_rev_aos_chunk(c0_i32, block_max_last)
                         _ptx_cp_async_wait_all()
                         gpu_d.barrier()
@@ -1769,26 +1596,7 @@ def _backward_2dgs_pallas_fused(
         input_output_aliases={n_ro + i: i for i in range(n_grad_bufs)},
         scratch_types=tuple(scratch_list),
         compiler_params=_NO_REDUCE,
-    )(
-        m2d_1d,
-        rt_1d,
-        col_1d,
-        opa_1d,
-        nor_1d,
-        off_1d,
-        fid_1d,
-        bg_1d,
-        msk_1d,
-        ft_1d,
-        awz_1d,
-        ll_1d,
-        v_rgb_1d,
-        v_alpha_1d,
-        v_rnor_1d,
-        v_dist_1d,
-        packed_1d,
-        *zero_bufs,
-    )
+    )(*ro_arrays, *zero_bufs)
     gm, grt, gcol, gop, gnor, gden = res[:6]
     gbg = res[6] if has_bg else jnp.zeros((1,), dtype=jnp.float32)
     return gm, grt, gcol, gop, gnor, gden, gbg

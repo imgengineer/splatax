@@ -783,6 +783,7 @@ def isect_tiles(
             skip_tail=_skip_tail,
             return_pair_count=_return_pair_count,
             return_required=_return_overflow,
+            coalesced_emit=_coalesced_emit,
         )
         return (*res, res[4] > res[3]) if _return_overflow else res
     if _use_cute(depths.dtype):

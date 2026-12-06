@@ -17,12 +17,17 @@ from jaxlib.mlir.dialects import memref as memref_d
 
 from .._constants import SH_C0
 from ._mgpu import (
+    _is_blackwell,
     _ptx_abs,
     _ptx_ld_global_cs_f32,
+    _ptx_ld_global_v4_f32,
+    _ptx_ld_global_v8_f32,
     _ptx_popc,
     _ptx_rcp_approx,
     _ptx_rsqrt_approx,
     _ptx_st_global_cs_f32,
+    _ptx_st_global_cs_v4_f32,
+    _ptx_st_global_cs_v8_f32,
     _ptx_vote_any,
     _ptx_vote_ballot,
     mgpu_call,
@@ -95,6 +100,119 @@ def _mlir_adam_elem(
     return pv_pre
 
 
+def _mlir_adam_vec_dense(
+    g_r: ir.Value,
+    op_r: ir.Value,
+    om_r: ir.Value,
+    ov_r: ir.Value,
+    base_i32: ir.Value,
+    e_dim: int,
+    vec: int,
+    lr_val: ir.Value,
+    b1_c: ir.Value,
+    omb1_c: ir.Value,
+    b2_c: ir.Value,
+    omb2_c: ir.Value,
+    eps_c: ir.Value,
+) -> None:
+    """Vectorized 256-bit (Blackwell v8) / 128-bit (Hopper v4) dense SelectiveAdam chunk."""
+    assert vec in (4, 8)
+    idx_ty = ir.IndexType.get()
+    i32 = ir.IntegerType.get_signless(32)
+    i64 = ir.IntegerType.get_signless(64)
+    f32 = ir.F32Type.get()
+    c0_f32 = arith.constant(f32, 0.0)
+    c_edim = arith.constant(i32, e_dim)
+    stream_hint = ".L1::evict_first.L2::256B"
+
+    in_start = arith.cmpi(arith.CmpIPredicate.slt, base_i32, c_edim)
+    if_wa = scf.IfOp(_ptx_vote_any(in_start))
+    with ir.InsertionPoint(if_wa.then_block):
+        if_in = scf.IfOp(in_start)
+        with ir.InsertionPoint(if_in.then_block):
+            full_vec = arith.cmpi(
+                arith.CmpIPredicate.sle,
+                arith.addi(base_i32, arith.constant(i32, vec)),
+                c_edim,
+            )
+            if_fv = scf.IfOp(full_vec, has_else=True)
+            with ir.InsertionPoint(if_fv.then_block):
+                b_i64 = arith.extsi(i64, base_i32)
+                if vec == 8:
+                    gs = _ptx_ld_global_v8_f32(g_r, b_i64, cache_hint=stream_hint)
+                    ms = _ptx_ld_global_v8_f32(om_r, b_i64, cache_hint=stream_hint)
+                    vs = _ptx_ld_global_v8_f32(ov_r, b_i64, cache_hint=stream_hint)
+                else:
+                    gs = _ptx_ld_global_v4_f32(g_r, b_i64, cache_hint=stream_hint)
+                    ms = _ptx_ld_global_v4_f32(om_r, b_i64, cache_hint=stream_hint)
+                    vs = _ptx_ld_global_v4_f32(ov_r, b_i64, cache_hint=stream_hint)
+                nz_list = [
+                    arith.ori(
+                        arith.ori(
+                            arith.cmpf(arith.CmpFPredicate.UNE, gs[k], c0_f32),
+                            arith.cmpf(arith.CmpFPredicate.UNE, ms[k], c0_f32),
+                        ),
+                        arith.cmpf(arith.CmpFPredicate.UNE, vs[k], c0_f32),
+                    )
+                    for k in range(vec)
+                ]
+                any_nz = nz_list[0]
+                for k in range(1, vec):
+                    any_nz = arith.ori(any_nz, nz_list[k])
+                if_nz = scf.IfOp(any_nz)
+                with ir.InsertionPoint(if_nz.then_block):
+                    ps = (
+                        _ptx_ld_global_v8_f32(op_r, b_i64, cache_hint=stream_hint)
+                        if vec == 8
+                        else _ptx_ld_global_v4_f32(op_r, b_i64, cache_hint=stream_hint)
+                    )
+                    p_out, m_out, v_out = [], [], []
+                    for k in range(vec):
+                        m_new = math_d.fma(omb1_c, gs[k], arith.mulf(b1_c, ms[k]))
+                        v_new = math_d.fma(omb2_c, arith.mulf(gs[k], gs[k]), arith.mulf(b2_c, vs[k]))
+                        inv_den = _ptx_rcp_approx(arith.addf(math_d.sqrt(v_new), eps_c))
+                        p_new = math_d.fma(arith.negf(arith.mulf(lr_val, m_new)), inv_den, ps[k])
+                        p_out.append(arith.select(nz_list[k], p_new, ps[k]))
+                        m_out.append(arith.select(nz_list[k], m_new, ms[k]))
+                        v_out.append(arith.select(nz_list[k], v_new, vs[k]))
+                    if vec == 8:
+                        _ptx_st_global_cs_v8_f32(*p_out, op_r, b_i64)
+                        _ptx_st_global_cs_v8_f32(*m_out, om_r, b_i64)
+                        _ptx_st_global_cs_v8_f32(*v_out, ov_r, b_i64)
+                    else:
+                        _ptx_st_global_cs_v4_f32(*p_out, op_r, b_i64)
+                        _ptx_st_global_cs_v4_f32(*m_out, om_r, b_i64)
+                        _ptx_st_global_cs_v4_f32(*v_out, ov_r, b_i64)
+                    scf.yield_([])
+                scf.yield_([])
+            with ir.InsertionPoint(if_fv.else_block):
+                for k in range(vec):
+                    off_k = base_i32 if k == 0 else arith.addi(base_i32, arith.constant(i32, k))
+                    if_ak = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, off_k, c_edim))
+                    with ir.InsertionPoint(if_ak.then_block):
+                        idx_k = arith.index_cast(idx_ty, off_k)
+                        gv_k = _ptx_ld_global_cs_f32(g_r, idx_k)
+                        _mlir_adam_elem(
+                            op_r,
+                            om_r,
+                            ov_r,
+                            idx_k,
+                            gv_k,
+                            lr_val,
+                            b1_c,
+                            omb1_c,
+                            b2_c,
+                            omb2_c,
+                            eps_c,
+                            cop_cs=True,
+                            skip_zero_state=True,
+                        )
+                        scf.yield_([])
+                scf.yield_([])
+            scf.yield_([])
+        scf.yield_([])
+
+
 def selective_adam_pallas(
     param: Array,
     param_grad: Array,
@@ -114,6 +232,7 @@ def selective_adam_pallas(
     row_dim = n_elems // max(n_rows, 1)
     has_valid = valid is not None
     use_cs = row_dim >= 16
+    vec_w = (8 if _is_blackwell() else 4) if (not has_valid and n_elems >= 8) else 1
     valid_arg = (
         jnp.zeros((1,), dtype=jnp.int8) if not has_valid else valid.astype(jnp.int8).reshape(-1)
     )
@@ -124,6 +243,7 @@ def selective_adam_pallas(
     om_b2_py = float(1.0 - b2)
     eps_py = float(eps)
     block = 256
+    cta_elems = block * vec_w
 
     def kernel(p_ref, g_ref, m_ref, v_ref, val_ref, lr_ref, op_ref, om_ref, ov_ref):
         del p_ref, m_ref, v_ref
@@ -147,6 +267,28 @@ def selective_adam_pallas(
             f32 = ir.F32Type.get()
             tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
             bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
+            if vec_w > 1:
+                base_i32 = arith.addi(
+                    arith.muli(bid_i32, arith.constant(i32, cta_elems)),
+                    arith.muli(tid_i32, arith.constant(i32, vec_w)),
+                )
+                lr_s = memref_d.load(lrr, [arith.constant(idx_ty, 0)])
+                _mlir_adam_vec_dense(
+                    gr,
+                    opr,
+                    omr,
+                    ovr,
+                    base_i32,
+                    n_elems,
+                    vec_w,
+                    lr_s,
+                    arith.constant(f32, b1_py),
+                    arith.constant(f32, om_b1_py),
+                    arith.constant(f32, b2_py),
+                    arith.constant(f32, om_b2_py),
+                    arith.constant(f32, eps_py),
+                )
+                return
             off = arith.addi(arith.muli(bid_i32, arith.constant(i32, block)), tid_i32)
             in_b = arith.cmpi(arith.CmpIPredicate.slt, off, arith.constant(i32, n_elems))
             if has_valid:
@@ -207,7 +349,7 @@ def selective_adam_pallas(
             jax.ShapeDtypeStruct((n_elems,), jnp.float32),
             jax.ShapeDtypeStruct((n_elems,), jnp.float32),
         ),
-        grid=(pl.cdiv(n_elems, block),),
+        grid=(pl.cdiv(n_elems, cta_elems),),
         input_output_aliases={0: 0, 2: 1, 3: 2},
         num_threads=2,
         compiler_params=_NO_REDUCE,
@@ -250,14 +392,18 @@ def selective_adam_fused6_pallas(
     shapes = tuple(p.shape for p in params)
     elems_act = tuple(int(params[i].size) for i in active_ids)
     cols_act = tuple(elems_act[s] // n_rows for s in range(k_act))
+    has_valid = valid is not None
     block = 256
-    blks_act = tuple(pl.cdiv(e, block) for e in elems_act)
+    bw_vec = 8 if _is_blackwell() else 4
+    vecs_act = tuple(
+        bw_vec if (not has_valid and elems_act[s] >= 8) else 1 for s in range(k_act)
+    )
+    blks_act = tuple(pl.cdiv(elems_act[s], block * vecs_act[s]) for s in range(k_act))
     blk_starts: list[int] = [0]
     for b_cnt in blks_act:
         blk_starts.append(blk_starts[-1] + b_cnt)
     total_blks = blk_starts[-1]
 
-    has_valid = valid is not None
     valid_arg = (
         jnp.zeros((1,), dtype=jnp.int8) if not has_valid else valid.astype(jnp.int8).reshape(-1)
     )
@@ -312,6 +458,7 @@ def selective_adam_fused6_pallas(
             def _emit_slot(slot: int) -> None:
                 e_dim = elems_act[slot]
                 c_dim = cols_act[slot]
+                v_w = vecs_act[slot]
                 orig_i = active_ids[slot]
                 use_cs = c_dim >= 16
                 local_pid = (
@@ -319,6 +466,28 @@ def selective_adam_fused6_pallas(
                     if blk_starts[slot] == 0
                     else arith.subi(bid_i32, arith.constant(i32, blk_starts[slot]))
                 )
+                if v_w > 1:
+                    base_i32 = arith.addi(
+                        arith.muli(local_pid, arith.constant(i32, block * v_w)),
+                        arith.muli(tid_i32, arith.constant(i32, v_w)),
+                    )
+                    lr_i = memref_d.load(lrs_ir, [arith.constant(idx_ty, orig_i)])
+                    _mlir_adam_vec_dense(
+                        g_irs[slot],
+                        op_irs[slot],
+                        om_irs[slot],
+                        ov_irs[slot],
+                        base_i32,
+                        e_dim,
+                        v_w,
+                        lr_i,
+                        b1_c,
+                        omb1_c,
+                        b2_c,
+                        omb2_c,
+                        eps_c,
+                    )
+                    return
                 off = arith.addi(arith.muli(local_pid, arith.constant(i32, block)), tid_i32)
                 in_b = arith.cmpi(arith.CmpIPredicate.slt, off, arith.constant(i32, e_dim))
                 if has_valid:
