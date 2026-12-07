@@ -26,6 +26,13 @@
 
 ## News
 
+### v0.1.1
+
+- **Standalone Mutually Exclusive Backend Dispatch & Complete Pallas Backend**: Under `SPLATAX_BACKEND=auto`, Hopper/Blackwell GPUs (`sm_90+`) run exclusively on Pallas Mosaic GPU, pre-Hopper NVIDIA GPUs (`sm_8x`) on CuTe DSL, and CPU/`float64` on Pure JAX, with 100% operator parity and zero cross-GPU per-op fallback.
+- **Hopper / Blackwell Kernel Optimizations & On-Device Densification**: Pallas Mosaic GPU kernels adopt 32-bit shared-memory addressing, Blackwell 256-bit `v8` global loads/stores, `v2/v4` vectorized global atomic reductions, packed `f32x2` math, `ex2.approx.f16x2`, 1D TMA double buffering, and `st.bulk` zeroing; `DefaultStrategy` and `MCMCStrategy` densification run end-to-end on device (**29.2×–38.5×** faster). Steady-state RTX 5090 training steps run **3.55×–4.39×** faster than `gsplat 1.6.0`.
+- **Full 3DGS / MCMC Quality Parity with `gsplat 1.6.0`**: Defaults to lossless `images_{f}_png` downscaling, dense active-row optimizer updates for regularized `opacities`/`scales`, and `adam_bias_correction=True`. Across the same-GPU RTX 5090 70-run Mip-NeRF 360 suite, the 63 valid runs finish in **2.63 h vs 6.52 h (2.48× faster)** with up to **35.6%** lower peak VRAM, beating `gsplat 1.6.0` PSNR on 6/9 configs (`mcmc_3m` **29.97 dB**, `mcmc_antialiased` **+0.72 dB → 29.51 dB**) while converging cleanly on all 7 `2dgs_reg` scenes (**28.71 dB**).
+- **Reliability & Bilingual Docs**: Fixed silent `max_isects` truncation under `jax.jit`, duplicate bucketed device state copies, and CuTe AccuTile edge ULP disagreement; added Chinese-default + English bilingual Sphinx docs and redesigned SVG branding. See [CHANGELOG_EN.md](https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md) for full details.
+
 ### v0.1.0
 
 End-to-end differentiable Gaussian splatting stack engineered for JAX / XLA and CUDA 13:

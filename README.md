@@ -26,6 +26,13 @@
 
 ## 更新动态
 
+### v0.1.1
+
+- **独立互斥后端调度与 Pallas 全算子补齐**：Hopper/Blackwell（`sm_90+`）默认全程运行独立 Pallas Mosaic GPU 后端，前 Hopper NVIDIA GPU（`sm_8x`）全程运行 CuTe DSL，CPU/`float64` 运行 Pure JAX，无跨 GPU 后端逐算子回退。
+- **Hopper / Blackwell 硬件特性优化与全设备端致密化**：Pallas 核函数引入 32-bit 共享内存寻址、Blackwell `v8` 向量访存、`v2/v4` 向量化全局原子归约、打包 `f32x2`、`ex2.approx.f16x2`、TMA 1D 双缓冲与 `st.bulk` 清零；`DefaultStrategy` 与 `MCMCStrategy` 致密化全面迁至设备端（提速 **29.2×–38.5×**）；RTX 5090 稳态单步训练对比 `gsplat 1.6.0` 快 **3.55×–4.39×**。
+- **3DGS / MCMC 质量与 `gsplat 1.6.0` 全面对齐**：默认启用无损 `images_{f}_png` 降采样、正则化 `opacities`/`scales` 全量 active 行更新与 `adam_bias_correction=True`。同机 RTX 5090 全量 70 组 Mip-NeRF 360 评测中，63 组有效配置总纯训练耗时 **2.63 h vs 6.52 h（2.48× 加速）**，显存最高降 **35.6%**，6/9 组 PSNR 反超 `gsplat 1.6.0`（`mcmc_3m` **29.97 dB**，`mcmc_antialiased` **+0.72 dB → 29.51 dB**），`2dgs_reg` 全场景稳定收敛（**28.71 dB**）。
+- **稳定性与双语文档**：修复 `jax.jit` 下 `max_isects` 静默截断、分桶冗余设备副本与 CuTe AccuTile 边界 ULP 越界；新增默认简体中文 + 英文双语文档站点与全新 SVG 品牌 Logo。完整变更参见 [CHANGELOG.md](CHANGELOG.md)。
+
 ### v0.1.0
 
 面向 JAX / XLA 与 CUDA 13 深度优化的完整高斯泼溅工具栈：
