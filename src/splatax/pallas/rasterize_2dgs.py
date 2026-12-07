@@ -500,7 +500,10 @@ def _backward_2dgs_pallas_fused(
                     ]
                     if distloss:
                         assert awz_ir is not None and vdist_ir is not None
-                        extra_dl = [memref_d.load(awz_ir, [pix_p]), memref_d.load(vdist_ir, [pix_p])]
+                        extra_dl = [
+                            memref_d.load(awz_ir, [pix_p]),
+                            memref_d.load(vdist_ir, [pix_p]),
+                        ]
                     else:
                         extra_dl = []
                     scf.yield_([ml_p, tf_p, *va_list, *vn_p, *vr_p, *extra_dl])
@@ -698,9 +701,7 @@ def _backward_2dgs_pallas_fused(
                                     _emit_atomic_add_elem(t_ref, out_i32, val, True)
                                     scf.yield_([])
 
-                            def _emit_nz_v2(
-                                t_ref: ir.Value, v0: ir.Value, v1: ir.Value
-                            ) -> None:
+                            def _emit_nz_v2(t_ref: ir.Value, v0: ir.Value, v1: ir.Value) -> None:
                                 if_nz2 = scf.IfOp(
                                     arith.ori(
                                         arith.cmpf(arith.CmpFPredicate.ONE, v0, c0_f32),
@@ -1140,9 +1141,7 @@ def _backward_2dgs_pallas_fused(
                                             u = arith.mulf(zx, inv_zz)
                                             v = arith.mulf(zy, inv_zz)
                                             gw_3d = math_d.fma(u, u, arith.mulf(v, v))
-                                            gw_2d = arith.mulf(
-                                                c_flt_inv2, math_d.fma(dy, dy, dx2)
-                                            )
+                                            gw_2d = arith.mulf(c_flt_inv2, math_d.fma(dy, dy, dx2))
                                             use_3d = arith.cmpf(
                                                 arith.CmpFPredicate.OLE, gw_3d, gw_2d
                                             )
@@ -1263,9 +1262,7 @@ def _backward_2dgs_pallas_fused(
                                                     )
                                                     dD_dz = arith.mulf(
                                                         c2_f32,
-                                                        arith.mulf(
-                                                            fac, arith.subf(pref_w, cur_sw)
-                                                        ),
+                                                        arith.mulf(fac, arith.subf(pref_w, cur_sw)),
                                                     )
                                                     va_t = math_d.fma(
                                                         pix_vd[p],
@@ -1407,9 +1404,7 @@ def _backward_2dgs_pallas_fused(
                                                         if absgrad
                                                         else []
                                                     )
-                                                    scf.yield_(
-                                                        [pmx, pmy, *([c0_f32] * 9), *d_2d]
-                                                    )
+                                                    scf.yield_([pmx, pmy, *([c0_f32] * 9), *d_2d])
                                                 u3r = list(if_u3d.results)
                                                 contrib = [
                                                     u3r[0],
@@ -1447,11 +1442,7 @@ def _backward_2dgs_pallas_fused(
                                                         *cur_b,
                                                         *cur_bn,
                                                         *dl_v,
-                                                        *(
-                                                            [c0_f32] * n_fields
-                                                            if p == 0
-                                                            else grads
-                                                        ),
+                                                        *([c0_f32] * n_fields if p == 0 else grads),
                                                     ]
                                                 )
                                             pr = list(if_hit.results)

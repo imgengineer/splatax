@@ -745,7 +745,9 @@ def test_trainer_reg_updates_invisible_gaussians_and_bias_correction():
     assert np.all(out_bkt["opacities"][n_vis:] < init_opa[n_vis:] - 1e-3)
     assert np.all(out_bkt["scales"][n_vis:] < init_scl[n_vis:] - 1e-4)
     # Invisible Gaussians keep unregularized sh0/quats untouched (means gets MCMC noise).
-    np.testing.assert_allclose(out_bkt["quats"][n_vis:], np.tile([1, 0, 0, 0], (n_inv, 1)), atol=0.0)
+    np.testing.assert_allclose(
+        out_bkt["quats"][n_vis:], np.tile([1, 0, 0, 0], (n_inv, 1)), atol=0.0
+    )
     # Bias correction scales down early step magnitude relative to no-bias-correction.
     assert np.mean(np.abs(out_bkt["opacities"][n_vis:] - init_opa[n_vis:])) < np.mean(
         np.abs(out_nobc["opacities"][n_vis:] - init_opa[n_vis:])

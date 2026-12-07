@@ -264,7 +264,9 @@ def _single_pass_fused_loss_pallas(
                         arith.addi(out_col, arith.constant(i32, 2 * _RADIUS)),
                     ),
                 )
-                out_pix_a = [_ptx_ld_shared_f32(s_pix, r * _IMAGE_W * 4) for r in range(_COLUMN_PARTIALS)]
+                out_pix_a = [
+                    _ptx_ld_shared_f32(s_pix, r * _IMAGE_W * 4) for r in range(_COLUMN_PARTIALS)
+                ]
                 out_pix_b = [
                     _ptx_ld_shared_f32(s_pix, img_plane_b + r * _IMAGE_W * 4)
                     for r in range(_COLUMN_PARTIALS)
@@ -336,9 +338,7 @@ def _single_pass_fused_loss_pallas(
                         my2 = arith.mulf(my, my)
                         mxmy = arith.mulf(mx, my)
                         a_d = arith.addf(arith.addf(mx2, my2), c_c1)
-                        b_d = arith.addf(
-                            arith.addf(arith.subf(xx, mx2), arith.subf(yy, my2)), c_c2
-                        )
+                        b_d = arith.addf(arith.addf(arith.subf(xx, mx2), arith.subf(yy, my2)), c_c2)
                         cc_n = arith.addf(arith.mulf(c2_f32, mxmy), c_c1)
                         dd_n = arith.addf(arith.mulf(c2_f32, arith.subf(xy, mxmy)), c_c2)
                         inv_a = _ptx_rcp_approx(a_d)
@@ -393,9 +393,7 @@ def _single_pass_fused_loss_pallas(
                         pix_loss = arith.mulf(c02_f32, arith.subf(c1_f32, ssim_v))
                         loss_st = arith.addf(loss_st, arith.select(in_center, pix_loss, c0_f32))
                         r_b_off = r * _STAT_W * 4
-                        _ptx_st_shared_f32(
-                            arith.select(in_im, p0_raw, c0_f32), s_st_out, r_b_off
-                        )
+                        _ptx_st_shared_f32(arith.select(in_im, p0_raw, c0_f32), s_st_out, r_b_off)
                         _ptx_st_shared_f32(
                             arith.select(in_im, p1_raw, c0_f32),
                             s_st_out,

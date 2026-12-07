@@ -563,9 +563,7 @@ def _emit_tiles_pallas(
                     s_pos = arith.addi(w_sm_i32, p_v)
                     k_addr = _smem_addr_u32(sk_base, s_pos, key_shift)
                     kv = (
-                        _ptx_ld_shared_u16_as_i32(k_addr)
-                        if key_u16
-                        else _ptx_ld_shared_i32(k_addr)
+                        _ptx_ld_shared_u16_as_i32(k_addr) if key_u16 else _ptx_ld_shared_i32(k_addr)
                     )
                     fv = _ptx_ld_shared_i32(_smem_addr_u32(sf_base, s_pos, 2))
                     sl_idx = arith.index_cast(idx_ty, sl_v)
@@ -580,14 +578,10 @@ def _emit_tiles_pallas(
             else:
                 img_id = arith.divui(flat_id, arith.constant(i32, n_gauss_per_img))
             return (
-                img_id
-                if tile_n_bits == 0
-                else arith.shli(img_id, arith.constant(i32, tile_n_bits))
+                img_id if tile_n_bits == 0 else arith.shli(img_id, arith.constant(i32, tile_n_bits))
             )
 
-        def _emit_one_per_thread(
-            flat_id: ir.Value, base_slot: ir.Value, store_fn
-        ) -> None:
+        def _emit_one_per_thread(flat_id: ir.Value, base_slot: ir.Value, store_fn) -> None:
             prefix = _prefix_for_fid(flat_id)
             flat_idx = arith.index_cast(idx_ty, flat_id)
             f2 = arith.muli(flat_idx, c2_idx)
@@ -619,9 +613,7 @@ def _emit_tiles_pallas(
                     bv_max,
                     arg_min,
                     arg_max,
-                ) = _mlir_accutile_setup(
-                    mx, my, a, b, c, opa, tile_size, tile_width, tile_height
-                )
+                ) = _mlir_accutile_setup(mx, my, a, b, c, opa, tile_size, tile_width, tile_height)
                 if_v = scf.IfOp(valid)
                 with ir.InsertionPoint(if_v.then_block):
                     c_ts = arith.constant(f32, float(tile_size))
@@ -631,9 +623,7 @@ def _emit_tiles_pallas(
                         arith.cmpf(arith.CmpFPredicate.OLE, bu_min, line0),
                         arith.cmpf(arith.CmpFPredicate.OLE, line0, bu_max),
                     )
-                    cmin0, cmax0 = _mlir_accutile_chord(
-                        px, py, sa, sb, sc, sdisc, t, is_y, line0
-                    )
+                    cmin0, cmax0 = _mlir_accutile_chord(px, py, sa, sb, sc, sdisc, t, is_y, line0)
                     lmin0 = arith.select(in_ch0, cmin0, bv_max)
                     lmax0 = arith.select(in_ch0, cmax0, bv_min)
                     uw = scf.WhileOp(
@@ -723,36 +713,28 @@ def _emit_tiles_pallas(
                 ry = arith.sitofp(f32, memref_d.load(radr, [arith.addi(f2, c1_idx)]))
                 x0 = arith.minsi(
                     arith.maxsi(
-                        arith.fptosi(
-                            i32, math_d.floor(arith.mulf(arith.subf(mx, rx), c_inv_ts))
-                        ),
+                        arith.fptosi(i32, math_d.floor(arith.mulf(arith.subf(mx, rx), c_inv_ts))),
                         c0_i32,
                     ),
                     c_tw,
                 )
                 x1 = arith.minsi(
                     arith.maxsi(
-                        arith.fptosi(
-                            i32, math_d.ceil(arith.mulf(arith.addf(mx, rx), c_inv_ts))
-                        ),
+                        arith.fptosi(i32, math_d.ceil(arith.mulf(arith.addf(mx, rx), c_inv_ts))),
                         c0_i32,
                     ),
                     c_tw,
                 )
                 y0 = arith.minsi(
                     arith.maxsi(
-                        arith.fptosi(
-                            i32, math_d.floor(arith.mulf(arith.subf(my, ry), c_inv_ts))
-                        ),
+                        arith.fptosi(i32, math_d.floor(arith.mulf(arith.subf(my, ry), c_inv_ts))),
                         c0_i32,
                     ),
                     c_th,
                 )
                 y1 = arith.minsi(
                     arith.maxsi(
-                        arith.fptosi(
-                            i32, math_d.ceil(arith.mulf(arith.addf(my, ry), c_inv_ts))
-                        ),
+                        arith.fptosi(i32, math_d.ceil(arith.mulf(arith.addf(my, ry), c_inv_ts))),
                         c0_i32,
                     ),
                     c_th,
@@ -1015,7 +997,9 @@ def _emit_tiles_pallas(
                                         )
                                         scf.yield_([])
                                     scf.yield_([um_nxt])
-                            scf.yield_([arith.addi(u_base, c32_i32), arith.addi(cur_off, chunk_tot)])
+                            scf.yield_(
+                                [arith.addi(u_base, c32_i32), arith.addi(cur_off, chunk_tot)]
+                            )
                         scf.yield_([])
                 else:
                     b_rx = arith.sitofp(f32, memref_d.load(radr, [b_f2]))
@@ -1115,9 +1099,7 @@ def _emit_tiles_pallas(
                     with ir.InsertionPoint(if_id.else_block):
                         scf.yield_([c0_i32])
                     i_val = if_id.results[0]
-                    large_mask = _ptx_vote_ballot(
-                        arith.cmpi(arith.CmpIPredicate.sgt, cnt, c32_i32)
-                    )
+                    large_mask = _ptx_vote_ballot(arith.cmpi(arith.CmpIPredicate.sgt, cnt, c32_i32))
                     fast_warp = arith.andi(
                         arith.cmpi(arith.CmpIPredicate.eq, large_mask, c0_i32),
                         arith.cmpi(
@@ -1128,9 +1110,7 @@ def _emit_tiles_pallas(
                     with ir.InsertionPoint(if_fw.then_block):
                         if_c0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sgt, cnt, c0_i32))
                         with ir.InsertionPoint(if_c0.then_block):
-                            _emit_one_per_thread(
-                                i_val, arith.subi(offset, w_start), _store_smem_w
-                            )
+                            _emit_one_per_thread(i_val, arith.subi(offset, w_start), _store_smem_w)
                             scf.yield_([])
                         _flush_smem_to_gmem(w_start, w_total)
                         scf.yield_([])
@@ -1775,7 +1755,12 @@ def _radix_sort_pairs_pallas(
                                 scf.yield_(
                                     [
                                         memref_d.load(
-                                            hr, [arith.index_cast(idx_ty, arith.addi(row_base_i32, bk))]
+                                            hr,
+                                            [
+                                                arith.index_cast(
+                                                    idx_ty, arith.addi(row_base_i32, bk)
+                                                )
+                                            ],
                                         )
                                     ]
                                 )
@@ -1806,7 +1791,9 @@ def _radix_sort_pairs_pallas(
                             if_sk = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, bk, blocks))
                             with ir.InsertionPoint(if_sk.then_block):
                                 memref_d.store(
-                                    ps[k], hr, [arith.index_cast(idx_ty, arith.addi(row_base_i32, bk))]
+                                    ps[k],
+                                    hr,
+                                    [arith.index_cast(idx_ty, arith.addi(row_base_i32, bk))],
                                 )
                                 scf.yield_([])
                         scf.yield_([])
@@ -2096,7 +2083,9 @@ def _radix_sort_pairs_pallas(
                     if in_rad is not None:
                         if_so = scf.IfOp(in_rad)
                         with ir.InsertionPoint(if_so.then_block):
-                            _ptx_st_shared_u16_from_i32(pref_b, _smem_addr_u32(sbo_base, tid_i32, 1))
+                            _ptx_st_shared_u16_from_i32(
+                                pref_b, _smem_addr_u32(sbo_base, tid_i32, 1)
+                            )
                             h_idx = arith.addi(arith.muli(tid, c_hstride), bid)
                             om_val = arith.subi(
                                 arith.addi(pref_o, memref_d.load(bor, [h_idx])), pref_b
@@ -2106,9 +2095,7 @@ def _radix_sort_pairs_pallas(
                     else:
                         _ptx_st_shared_u16_from_i32(pref_b, _smem_addr_u32(sbo_base, tid_i32, 1))
                         h_idx = arith.addi(arith.muli(tid, c_hstride), bid)
-                        om_val = arith.subi(
-                            arith.addi(pref_o, memref_d.load(bor, [h_idx])), pref_b
-                        )
+                        om_val = arith.subi(arith.addi(pref_o, memref_d.load(bor, [h_idx])), pref_b)
                         _ptx_st_shared_i32(om_val, _smem_addr_u32(som_base, tid_i32, 2))
                     # Read own_vals from TMA-populated s_sv before barrier & Step 5 overwrite!
                     ssv_w_addr = _smem_addr_u32(ssv_base, warp_loc_lane, 2)
@@ -2397,7 +2384,10 @@ def _compact_vis_depth_pallas(
                 acc = c0_i32
                 for cv in (c0, c1, c2, c3, c4, c5, c6, c7):
                     acc = arith.addi(
-                        acc, arith.select(arith.cmpi(arith.CmpIPredicate.sgt, cv, c0_i32), c1_i32, c0_i32)
+                        acc,
+                        arith.select(
+                            arith.cmpi(arith.CmpIPredicate.sgt, cv, c0_i32), c1_i32, c0_i32
+                        ),
                     )
                 scf.yield_([acc])
             with ir.InsertionPoint(if_full.else_block):
@@ -2630,7 +2620,9 @@ def _gather_scan_counts_pallas(
                     c6 = memref_d.load(cntr, [arith.index_cast(idx_ty, o6)])
                     c7 = memref_d.load(cntr, [arith.index_cast(idx_ty, o7)])
                     _ptx_st_global_v4_i32(c0, c1, c2, c3, cor, b64)
-                    _ptx_st_global_v4_i32(c4, c5, c6, c7, cor, arith.addi(b64, arith.constant(i64, 4)))
+                    _ptx_st_global_v4_i32(
+                        c4, c5, c6, c7, cor, arith.addi(b64, arith.constant(i64, 4))
+                    )
                     s_lo = arith.addi(arith.addi(c0, c1), arith.addi(c2, c3))
                     s_hi = arith.addi(arith.addi(c4, c5), arith.addi(c6, c7))
                     scf.yield_([arith.addi(s_lo, s_hi)])
@@ -2739,7 +2731,9 @@ def _gather_scan_counts_pallas(
                     r6 = arith.addi(r5, v6)
                     r7 = arith.addi(r6, v7)
                     _ptx_st_global_v4_i32(r0, r1, r2, r3, eor, b64)
-                    _ptx_st_global_v4_i32(r4, r5, r6, r7, eor, arith.addi(b64, arith.constant(i64, 4)))
+                    _ptx_st_global_v4_i32(
+                        r4, r5, r6, r7, eor, arith.addi(b64, arith.constant(i64, 4))
+                    )
                     scf.yield_([])
                 with ir.InsertionPoint(if_full.else_block):
                     vals: list[ir.Value] = []

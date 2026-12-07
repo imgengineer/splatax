@@ -169,7 +169,9 @@ def _mlir_adam_vec_dense(
                     p_out, m_out, v_out = [], [], []
                     for k in range(vec):
                         m_new = math_d.fma(omb1_c, gs[k], arith.mulf(b1_c, ms[k]))
-                        v_new = math_d.fma(omb2_c, arith.mulf(gs[k], gs[k]), arith.mulf(b2_c, vs[k]))
+                        v_new = math_d.fma(
+                            omb2_c, arith.mulf(gs[k], gs[k]), arith.mulf(b2_c, vs[k])
+                        )
                         inv_den = _ptx_rcp_approx(arith.addf(math_d.sqrt(v_new), eps_c))
                         p_new = math_d.fma(arith.negf(arith.mulf(lr_val, m_new)), inv_den, ps[k])
                         p_out.append(arith.select(nz_list[k], p_new, ps[k]))
@@ -395,9 +397,7 @@ def selective_adam_fused6_pallas(
     has_valid = valid is not None
     block = 256
     bw_vec = 8 if _is_blackwell() else 4
-    vecs_act = tuple(
-        bw_vec if (not has_valid and elems_act[s] >= 8) else 1 for s in range(k_act)
-    )
+    vecs_act = tuple(bw_vec if (not has_valid and elems_act[s] >= 8) else 1 for s in range(k_act))
     blks_act = tuple(pl.cdiv(elems_act[s], block * vecs_act[s]) for s in range(k_act))
     blk_starts: list[int] = [0]
     for b_cnt in blks_act:
@@ -969,9 +969,7 @@ def selective_adam_trainer_tail_pallas(
                     with ir.InsertionPoint(if_p1_s.then_block):
                         loc_s = arith.subi(tid_i32, c128_i32)
                         r_s = arith.divui(loc_s, c3_i32)
-                        if_vs_p = scf.IfOp(
-                            _row_active(r_s) if dense_scales else _row_visible(r_s)
-                        )
+                        if_vs_p = scf.IfOp(_row_active(r_s) if dense_scales else _row_visible(r_s))
                         with ir.InsertionPoint(if_vs_p.then_block):
                             idx_s = arith.addi(base_3_v, arith.index_cast(idx_ty, loc_s))
                             gv_s = memref_d.load(ir_r("g1"), [idx_s])

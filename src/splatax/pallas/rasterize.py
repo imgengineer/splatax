@@ -864,7 +864,8 @@ def _backward_3dgs_pallas_fused(
                                     if use_aos:
                                         assert b_aos is not None
                                         sb_l = _smem_addr_u32(
-                                            b_aos, arith.muli(slot_l, arith.constant(i32, aos_stride))
+                                            b_aos,
+                                            arith.muli(slot_l, arith.constant(i32, aos_stride)),
                                         )
                                         mx_l = _ptx_ld_shared_f32(sb_l, 0)
                                         my_l = _ptx_ld_shared_f32(sb_l, 4)
@@ -942,7 +943,8 @@ def _backward_3dgs_pallas_fused(
                                     if use_aos:
                                         assert b_aos is not None
                                         sb_k = _smem_addr_u32(
-                                            b_aos, arith.muli(slot_k, arith.constant(i32, aos_stride))
+                                            b_aos,
+                                            arith.muli(slot_k, arith.constant(i32, aos_stride)),
                                         )
 
                                         def _ld_attr(row: int) -> ir.Value:
@@ -986,17 +988,13 @@ def _backward_3dgs_pallas_fused(
                                             dx_p,
                                             arith.mulf(
                                                 c05_f32,
-                                                math_d.fma(
-                                                    c0_attr, arith.mulf(dx_p, dx_p), t_yy
-                                                ),
+                                                math_d.fma(c0_attr, arith.mulf(dx_p, dx_p), t_yy),
                                             ),
                                         )
                                         vis_p = _ptx_ex2_approx(arith.mulf(c_neg_log2e, sig_p))
                                         ra_p = arith.mulf(op_attr, vis_p)
                                         a_p = arith.select(
-                                            arith.cmpf(
-                                                arith.CmpFPredicate.OLT, ra_p, c_max_alpha
-                                            ),
+                                            arith.cmpf(arith.CmpFPredicate.OLT, ra_p, c_max_alpha),
                                             ra_p,
                                             c_max_alpha,
                                         )
@@ -1005,9 +1003,7 @@ def _backward_3dgs_pallas_fused(
                                                 arith.CmpIPredicate.sle, step_k, pix_lasts[p]
                                             ),
                                             arith.andi(
-                                                arith.cmpf(
-                                                    arith.CmpFPredicate.OGE, sig_p, c0_f32
-                                                ),
+                                                arith.cmpf(arith.CmpFPredicate.OGE, sig_p, c0_f32),
                                                 arith.cmpf(
                                                     arith.CmpFPredicate.OGE, a_p, c_alpha_thr
                                                 ),
@@ -1048,18 +1044,14 @@ def _backward_3dgs_pallas_fused(
                                                     vr_c,
                                                     va_term,
                                                 )
-                                                buf_new.append(
-                                                    math_d.fma(col_c, fac, cur_b[c])
-                                                )
+                                                buf_new.append(math_d.fma(col_c, fac, cur_b[c]))
                                             unclamped = arith.cmpf(
                                                 arith.CmpFPredicate.OLE,
                                                 ra_p,
                                                 c_max_alpha,
                                             )
                                             va_m = arith.select(unclamped, va_term, c0_f32)
-                                            v_sigma = arith.mulf(
-                                                cm1_f32, arith.mulf(ra_p, va_m)
-                                            )
+                                            v_sigma = arith.mulf(cm1_f32, arith.mulf(ra_p, va_m))
                                             vx = arith.mulf(v_sigma, dx_p)
                                             vy = arith.mulf(v_sigma, dy)
                                             if compute_absgrad:
@@ -1072,9 +1064,7 @@ def _backward_3dgs_pallas_fused(
                                                 contrib: list[ir.Value] = [
                                                     gmx_p,
                                                     gmy_p,
-                                                    arith.mulf(
-                                                        c05_f32, arith.mulf(vx, dx_p)
-                                                    ),
+                                                    arith.mulf(c05_f32, arith.mulf(vx, dx_p)),
                                                     arith.mulf(vx, dy),
                                                     arith.mulf(c05_f32, arith.mulf(vy, dy)),
                                                     arith.mulf(vis_p, va_m),
@@ -1108,11 +1098,7 @@ def _backward_3dgs_pallas_fused(
                                                     c0_i1 if p == 0 else any_p,
                                                     cur_t,
                                                     *cur_b,
-                                                    *(
-                                                        [c0_f32] * n_fields
-                                                        if p == 0
-                                                        else grads
-                                                    ),
+                                                    *([c0_f32] * n_fields if p == 0 else grads),
                                                 ]
                                             )
                                         pr = list(if_hit.results)
@@ -1245,9 +1231,7 @@ def _backward_3dgs_pallas_fused(
                                             go = (
                                                 g_fl
                                                 if stride_g == 1
-                                                else arith.muli(
-                                                    g_fl, arith.constant(i32, stride_g)
-                                                )
+                                                else arith.muli(g_fl, arith.constant(i32, stride_g))
                                             )
                                             if off_g != 0:
                                                 go = arith.addi(go, arith.constant(i32, off_g))
@@ -1262,7 +1246,9 @@ def _backward_3dgs_pallas_fused(
                                             assert b_aos is not None
                                             sb_fl = _smem_addr_u32(
                                                 b_aos,
-                                                arith.muli(slot_fl, arith.constant(i32, aos_stride)),
+                                                arith.muli(
+                                                    slot_fl, arith.constant(i32, aos_stride)
+                                                ),
                                             )
                                             c0_f = _ptx_ld_shared_f32(sb_fl, 8)
                                             c1_f = _ptx_ld_shared_f32(sb_fl, 12)
@@ -2937,6 +2923,7 @@ def _rast3d_pallas_bwd(
         compute_absgrad=has_carrier,
         has_alpha_grad=eff_alpha_grad,
     )
+
     def _match_vma(arr: Array, tag: Array) -> Array:
         tgt = (
             tag.aval.mat.varying

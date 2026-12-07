@@ -1067,7 +1067,9 @@ def test_trainer_tail_dense_reg_pallas_matches_cute():
         np.testing.assert_array_equal(np.asarray(rp[0][k][32:64]), np.asarray(params[k][32:64]))
     # Inactive padded tail (80..96) must remain strictly untouched for ALL tensors.
     for k in range(6):
-        np.testing.assert_array_equal(np.asarray(rp[0][k][n_active:]), np.asarray(params[k][n_active:]))
+        np.testing.assert_array_equal(
+            np.asarray(rp[0][k][n_active:]), np.asarray(params[k][n_active:])
+        )
 
 
 @pytest.mark.gpu

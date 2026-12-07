@@ -1265,8 +1265,8 @@ def _backward_eval3d_pallas_fused(
                                 if pinhole_inline:
                                     assert pin_ro is not None
                                     if use_bw_v8:
-                                        m0, m1, m2, q_inv, qw, qx, qy, qz = (
-                                            _ptx_ld_global_v8_f32(pb_ir, bb_i64)
+                                        m0, m1, m2, q_inv, qw, qx, qy, qz = _ptx_ld_global_v8_f32(
+                                            pb_ir, bb_i64
                                         )
                                     else:
                                         m0, m1, m2, q_inv = _ptx_ld_global_v4_f32(pb_ir, bb_i64)
@@ -1833,9 +1833,7 @@ def _backward_eval3d_pallas_fused(
                                                 )
                                                 va_m = arith.select(unclamped, va_t, c0_f32)
                                                 gop_p = arith.mulf(vis, va_m)
-                                                v_d2 = arith.mulf(
-                                                    cm05_f32, arith.mulf(raw_a, va_m)
-                                                )
+                                                v_d2 = arith.mulf(cm05_f32, arith.mulf(raw_a, va_m))
                                                 vc_mul = arith.mulf(c2_f32, v_d2)
                                                 vcx = arith.mulf(vc_mul, cx)
                                                 vcy = arith.mulf(vc_mul, cy)
@@ -1954,9 +1952,7 @@ def _backward_eval3d_pallas_fused(
                                                             math_d.fma(
                                                                 rs10,
                                                                 v_gro1,
-                                                                math_d.fma(
-                                                                    rs20, v_gro2, cur_rg[0]
-                                                                ),
+                                                                math_d.fma(rs20, v_gro2, cur_rg[0]),
                                                             ),
                                                         ),
                                                         math_d.fma(
@@ -1965,9 +1961,7 @@ def _backward_eval3d_pallas_fused(
                                                             math_d.fma(
                                                                 rs11,
                                                                 v_gro1,
-                                                                math_d.fma(
-                                                                    rs21, v_gro2, cur_rg[1]
-                                                                ),
+                                                                math_d.fma(rs21, v_gro2, cur_rg[1]),
                                                             ),
                                                         ),
                                                         math_d.fma(
@@ -1976,9 +1970,7 @@ def _backward_eval3d_pallas_fused(
                                                             math_d.fma(
                                                                 rs12,
                                                                 v_gro1,
-                                                                math_d.fma(
-                                                                    rs22, v_gro2, cur_rg[2]
-                                                                ),
+                                                                math_d.fma(rs22, v_gro2, cur_rg[2]),
                                                             ),
                                                         ),
                                                         math_d.fma(
@@ -2371,7 +2363,9 @@ def _backward_eval3d_pallas_fused(
                         )
                         with ir.InsertionPoint(if_cam_st.then_block):
                             k_c_i32 = arith.shrui(lane, c1_i32)
-                            s_off_i32 = arith.addi(arith.shli(warp, arith.constant(i32, 4)), k_c_i32)
+                            s_off_i32 = arith.addi(
+                                arith.shli(warp, arith.constant(i32, 4)), k_c_i32
+                            )
                             _ptx_st_shared_f32(level[0], _smem_addr_u32(b_cam, s_off_i32))
                             scf.yield_([])
                         gpu_d.barrier()

@@ -115,9 +115,7 @@ def mgpu_zero_buffers(sizes: Sequence[int]) -> tuple[Array, ...]:
             f32 = ir.F32Type.get()
             tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
             bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
-            base_v = arith.addi(
-                arith.muli(bid_i32, arith.constant(i32, threads * unroll)), tid_i32
-            )
+            base_v = arith.addi(arith.muli(bid_i32, arith.constant(i32, threads * unroll)), tid_i32)
             z0 = arith.constant(f32, 0.0)
             for ref_ir, sz in zip(refs_ir, sizes_t, strict=True):
                 n_v = sz // vec
@@ -446,9 +444,7 @@ def _emit_atomic_add_elem(m_ref: ir.Value, idx_i32: ir.Value, val_s: ir.Value, i
         )
 
 
-def _emit_atomic_add_v2_f32(
-    m_ref: ir.Value, idx_i32: ir.Value, v0: ir.Value, v1: ir.Value
-) -> None:
+def _emit_atomic_add_v2_f32(m_ref: ir.Value, idx_i32: ir.Value, v0: ir.Value, v1: ir.Value) -> None:
     """Emit Hopper/Blackwell 64-bit vector ``red.relaxed.gpu.global.add.v2.f32``.
 
     Caller MUST guarantee ``idx_i32`` is even (8-byte aligned in ``m_ref``).
@@ -1347,35 +1343,19 @@ def _smem_addr_u32(base_u32: ir.Value, elem_off_i32: ir.Value, elem_shift: int =
 
 def _ptx_ld_shared_f32(addr_u32: ir.Value, byte_off: int = 0) -> ir.Value:
     """Load ``f32`` from 32-bit shared-memory address with optional constant byte offset."""
-    asm = (
-        "ld.shared.f32 $0, [$1];"
-        if byte_off == 0
-        else f"ld.shared.f32 $0, [$1+{byte_off}];"
-    )
-    return llvm.inline_asm(
-        ir.F32Type.get(), [addr_u32], asm, "=f,r", has_side_effects=True
-    )
+    asm = "ld.shared.f32 $0, [$1];" if byte_off == 0 else f"ld.shared.f32 $0, [$1+{byte_off}];"
+    return llvm.inline_asm(ir.F32Type.get(), [addr_u32], asm, "=f,r", has_side_effects=True)
 
 
 def _ptx_st_shared_f32(val: ir.Value, addr_u32: ir.Value, byte_off: int = 0) -> None:
     """Store ``f32`` to 32-bit shared-memory address with optional constant byte offset."""
-    asm = (
-        "st.shared.f32 [$0], $1;"
-        if byte_off == 0
-        else f"st.shared.f32 [$0+{byte_off}], $1;"
-    )
-    llvm.inline_asm(
-        ir.Type.parse("!llvm.void"), [addr_u32, val], asm, "r,f", has_side_effects=True
-    )
+    asm = "st.shared.f32 [$0], $1;" if byte_off == 0 else f"st.shared.f32 [$0+{byte_off}], $1;"
+    llvm.inline_asm(ir.Type.parse("!llvm.void"), [addr_u32, val], asm, "r,f", has_side_effects=True)
 
 
 def _ptx_ld_shared_i32(addr_u32: ir.Value, byte_off: int = 0) -> ir.Value:
     """Load ``i32`` from 32-bit shared-memory address with optional constant byte offset."""
-    asm = (
-        "ld.shared.u32 $0, [$1];"
-        if byte_off == 0
-        else f"ld.shared.u32 $0, [$1+{byte_off}];"
-    )
+    asm = "ld.shared.u32 $0, [$1];" if byte_off == 0 else f"ld.shared.u32 $0, [$1+{byte_off}];"
     return llvm.inline_asm(
         ir.IntegerType.get_signless(32), [addr_u32], asm, "=r,r", has_side_effects=True
     )
@@ -1383,23 +1363,13 @@ def _ptx_ld_shared_i32(addr_u32: ir.Value, byte_off: int = 0) -> ir.Value:
 
 def _ptx_st_shared_i32(val: ir.Value, addr_u32: ir.Value, byte_off: int = 0) -> None:
     """Store ``i32`` to 32-bit shared-memory address with optional constant byte offset."""
-    asm = (
-        "st.shared.u32 [$0], $1;"
-        if byte_off == 0
-        else f"st.shared.u32 [$0+{byte_off}], $1;"
-    )
-    llvm.inline_asm(
-        ir.Type.parse("!llvm.void"), [addr_u32, val], asm, "r,r", has_side_effects=True
-    )
+    asm = "st.shared.u32 [$0], $1;" if byte_off == 0 else f"st.shared.u32 [$0+{byte_off}], $1;"
+    llvm.inline_asm(ir.Type.parse("!llvm.void"), [addr_u32, val], asm, "r,r", has_side_effects=True)
 
 
 def _ptx_ld_shared_u16_as_i32(addr_u32: ir.Value, byte_off: int = 0) -> ir.Value:
     """Load zero-extended ``u16`` as ``i32`` from 32-bit SMEM address (no i16 register)."""
-    asm = (
-        "ld.shared.u16 $0, [$1];"
-        if byte_off == 0
-        else f"ld.shared.u16 $0, [$1+{byte_off}];"
-    )
+    asm = "ld.shared.u16 $0, [$1];" if byte_off == 0 else f"ld.shared.u16 $0, [$1+{byte_off}];"
     return llvm.inline_asm(
         ir.IntegerType.get_signless(32), [addr_u32], asm, "=r,r", has_side_effects=True
     )
@@ -1407,11 +1377,7 @@ def _ptx_ld_shared_u16_as_i32(addr_u32: ir.Value, byte_off: int = 0) -> ir.Value
 
 def _ptx_st_shared_u16_from_i32(val_i32: ir.Value, addr_u32: ir.Value, byte_off: int = 0) -> None:
     """Store low 16 bits of ``i32`` to 32-bit SMEM address (no i16 register)."""
-    asm = (
-        "st.shared.u16 [$0], $1;"
-        if byte_off == 0
-        else f"st.shared.u16 [$0+{byte_off}], $1;"
-    )
+    asm = "st.shared.u16 [$0], $1;" if byte_off == 0 else f"st.shared.u16 [$0+{byte_off}], $1;"
     llvm.inline_asm(
         ir.Type.parse("!llvm.void"), [addr_u32, val_i32], asm, "r,r", has_side_effects=True
     )
@@ -1974,7 +1940,12 @@ def _ptx_tma_1d_load_2buf(
         g0_base.type, g0_base, [g0_off_i64], [-2147483648], g0_elem_ty, llvm.GEPNoWrapFlags.none
     )
     tot_bytes = int(nbytes0) + (int(nbytes1) if s1_u32 is not None else 0)
-    if s1_u32 is not None and g1_ir is not None and g1_off_i64 is not None and g1_elem_ty is not None:
+    if (
+        s1_u32 is not None
+        and g1_ir is not None
+        and g1_off_i64 is not None
+        and g1_elem_ty is not None
+    ):
         g1_base = mgpu.utils.memref_ptr(g1_ir)
         g1_ptr = llvm.getelementptr(
             g1_base.type,
@@ -2340,9 +2311,7 @@ def _mlir_warp_reduce_store_packed(
             if isinstance(warp_idx.type, ir.IntegerType)
             else arith.index_cast(i32, warp_idx)
         )
-        k_i32 = (
-            k_idx if isinstance(k_idx.type, ir.IntegerType) else arith.index_cast(i32, k_idx)
-        )
+        k_i32 = k_idx if isinstance(k_idx.type, ir.IntegerType) else arith.index_cast(i32, k_idx)
         wk_i32 = arith.addi(arith.muli(warp_i32, arith.constant(i32, chunk_sz)), k_i32)
         row_u32 = _smem_addr_u32(sg_base, arith.muli(wk_i32, arith.constant(i32, grad_stride)), 2)
 
@@ -2411,9 +2380,7 @@ def _mlir_flush_chunk_grads_packed(
     sw_base = s_whit_u32 if s_whit_u32 is not None else _smem_base_u32(s_whit_ir)
 
     lane_i32 = (
-        lane_idx
-        if isinstance(lane_idx.type, ir.IntegerType)
-        else arith.index_cast(i32, lane_idx)
+        lane_idx if isinstance(lane_idx.type, ir.IntegerType) else arith.index_cast(i32, lane_idx)
     )
     if idx_slot_base is None:
         idx_slot = lane_i32

@@ -597,9 +597,7 @@ def _sh_dense_fwd_coalesced_pallas(
                             vi = wa4.arguments[0]
                             k0 = arith.shli(vi, arith.constant(i32, 2))
                             g_vec_off = arith.addi(base_e_i64, arith.extsi(i64, k0))
-                            v0, v1, v2, v3 = _ptx_ld_global_v4_f32(
-                                c_src, g_vec_off, cop_cs=True
-                            )
+                            v0, v1, v2, v3 = _ptx_ld_global_v4_f32(c_src, g_vec_off, cop_cs=True)
                             if flat_smem:
                                 _ptx_st_shared_v4_f32(v0, v1, v2, v3, _smem_addr_u32(b_sc, k0), 0)
                             else:
@@ -685,9 +683,7 @@ def _sh_dense_fwd_coalesced_pallas(
                 )
                 if_ao = scf.IfOp(row_vis, [f32], has_else=True)
                 with ir.InsertionPoint(if_ao.then_block):
-                    bv_u32 = _smem_addr_u32(
-                        b_sbv, arith.muli(r_o, arith.constant(i32, num_bases))
-                    )
+                    bv_u32 = _smem_addr_u32(b_sbv, arith.muli(r_o, arith.constant(i32, num_bases)))
                     sc_u32 = _smem_addr_u32(b_sc, arith.addi(arith.muli(r_o, c_sms_i32), d_o))
                     if is_split:
                         acc = arith.mulf(
@@ -1021,9 +1017,7 @@ def _sh_dense_bwd_coalesced_pallas(
                                 else arith.subi(col_k, arith.muli(kb_raw, c_cdim))
                             )
                             kb_i = arith.addi(kb_raw, c1_i32) if is_split else kb_raw
-                            bv_i = arith.addi(
-                                arith.muli(r_k, arith.constant(i32, num_bases)), kb_i
-                            )
+                            bv_i = arith.addi(arith.muli(r_k, arith.constant(i32, num_bases)), kb_i)
                             vo_i = arith.addi(arith.muli(r_k, c_cdim), d_k)
                             g_val = arith.mulf(
                                 _ptx_ld_shared_f32(_smem_addr_u32(b_sbv, bv_i)),

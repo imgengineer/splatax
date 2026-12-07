@@ -2531,9 +2531,7 @@ def infer_rasterize_rgbt_f16_pallas(
                                 h_off_idx = arith.constant(idx_ty, half_i * 32)
                                 if_wa = scf.IfOp(_ptx_vote_any(cur_st[0]), st_tys, has_else=True)
                                 with ir.InsertionPoint(if_wa.then_block):
-                                    kl_i32 = (
-                                        lane if half_i == 0 else arith.addi(h_off_i32, lane)
-                                    )
+                                    kl_i32 = lane if half_i == 0 else arith.addi(h_off_i32, lane)
                                     kl_idx = (
                                         lane_idx if half_i == 0 else arith.addi(h_off_idx, lane_idx)
                                     )
