@@ -32,19 +32,20 @@ end-to-end for XLA / JAX and CUDA 13:
   NVIDIA GPUs) → **Pure JAX** (``splatax._impl``, CPU and ``float64`` reference). Control
   at runtime with ``SPLATAX_BACKEND=auto|pallas|cute|jax``.
 
-* **Memory & Training Efficiency**: On Mip-NeRF 360 (7 scenes, 30k steps), ``splatax``
-  reproduces upstream 3DGS quality (**28.96 dB PSNR / 0.870 SSIM** vs 28.95 dB /
-  0.870 for ``gsplat``) while using **44% less peak GPU memory** than ``gsplat``
-  (**3.15 GB** vs 5.58 GB) and **65% less** than Inria 3DGS, finishing 30k steps in
-  **2m21s** (7k in **30.9 s**) with zero-copy ``donate_argnums`` steps, quarter-octave
-  capacity bucketing, on-device GPU densification, and 4-worker ``grain.DataLoader``
-  streaming. See :doc:`tests/eval` for the complete 70-run benchmark tables.
+* **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
+  30k steps, lossless PNG), ``splatax v0.1.1`` trains **2.48× faster overall** than upstream
+  ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam; **2.63 h vs. 6.52 h** across 63 valid
+  runs). Vanilla 3DGS reaches **29.20 dB PSNR / 0.879 SSIM** in **2m32s** (**2.63×**) at
+  **3.00 GB** peak VRAM (**35.0% less** than ``gsplat 1.6.0``'s 4.61 GB, **66% less** than
+  Inria 3DGS's 8.95 GB), while ``mcmc (3M)`` reaches **29.97 dB / 0.895 SSIM**. See
+  :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
 
-* **Zero-Unpack Compressed Inference (1,200+ FPS)**: ``GaussianInferenceScene`` and
+* **Zero-Unpack Compressed Inference (1,800+ FPS)**: ``GaussianInferenceScene`` and
   ``GaussianInferenceRenderer`` decode FP16 / ``32b`` / ``16b`` YCoCg SH3 bitstreams
   directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL, reaching
-  **1,225–1,690 FPS** at 1M Gaussians @ 720p. See :doc:`examples/large_scale` and
-  :doc:`tests/profile`.
+  **1,749–1,844 FPS** (Pallas) and **1,653–1,732 FPS** (CuTe) at 1M Gaussians @ 720p on
+  RTX 5090 (**3.7×** faster than ``gsplat 1.6.0`` ``rasterization()``). See
+  :doc:`examples/large_scale` and :doc:`tests/profile`.
 
 * **Full Sensor & Modality Coverage**: Supports **3DGS** (:cite:p:`kerbl3Dgaussians`),
   **2DGS** surfels (:cite:p:`huang20242dgs`), **AbsGS** (:cite:p:`ye2024absgs`),

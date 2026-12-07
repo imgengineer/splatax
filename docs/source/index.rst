@@ -22,9 +22,9 @@ splatax
 
 * **三层独立后端调度**\ （``@jax.jit``）：按 GPU 架构自动选择单一完整后端，不做跨 GPU 后端的逐算子回退——**Pallas Mosaic GPU**\ （``splatax.pallas``，Hopper / Blackwell ``sm_90+`` 完整算子集）→ **CuTe DSL**\ （``splatax.kernels``，Hopper 之前 NVIDIA GPU 完整算子集）→ **纯 JAX**\ （``splatax._impl``，CPU 与 ``float64`` 参考实现）。运行时可通过环境变量 ``SPLATAX_BACKEND=auto|pallas|cute|jax`` 显式指定。
 
-* **显存与训练效率**：在 Mip-NeRF 360（7 场景、30k 步）上，``splatax`` 达到 **28.96 dB PSNR / 0.870 SSIM**，峰值显存仅 **3.15 GB**\ （相比 ``gsplat`` 的 5.58 GB 降低 **44%**，相比 Inria 3DGS 的 8.95 GB 降低 **65%**）。借助零拷贝 ``donate_argnums`` 训练步、四分之一倍频容量分桶、片上 GPU 致密化以及 4 进程 ``grain.DataLoader`` 流式加载，30k 步平均耗时 **2m21s**\ （7k 步仅 **30.9 s**）。完整 70 组评测数据见 :doc:`tests/eval`。
+* **显存与训练效率**：在同一台 NVIDIA RTX 5090（Mip-NeRF 360，7 场景 30k 步、无损 PNG）上，``splatax v0.1.1`` 较上游 ``gsplat 1.6.0``\ （启用 ``fused-ssim`` 与 fused Adam）**总体快 2.48×**\ （63 组有效配置纯训练 **2.63 h vs 6.52 h**），默认 3DGS 达到 **29.20 dB PSNR / 0.879 SSIM**、耗时 **2m32s**\ （**2.63×**）、峰值显存仅 **3.00 GB**\ （较 ``gsplat 1.6.0`` 的 4.61 GB 降 **35.0%**，较 Inria 3DGS 的 8.95 GB 降 **66%**），``mcmc (3M)`` 达 **29.97 dB / 0.895 SSIM**。完整 140 组同卡对比见 :doc:`tests/eval`。
 
-* **零解包压缩推理（1,200+ FPS）**：``GaussianInferenceScene`` 与 ``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 与 CuTe DSL 上均可直接在 GPU 寄存器内解码 FP16 / ``32b`` / ``16b`` YCoCg SH3 比特流，在 100 万高斯 @ 720p 下达到 **1,225–1,690 FPS**。详见 :doc:`examples/large_scale` 与 :doc:`tests/profile`。
+* **零解包压缩推理（1,800+ FPS）**：``GaussianInferenceScene`` 与 ``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 与 CuTe DSL 上均可直接在 GPU 寄存器内解码 FP16 / ``32b`` / ``16b`` YCoCg SH3 比特流，在 RTX 5090 上 100 万高斯 @ 720p 下可达 **1,749–1,844 FPS**\ （Pallas）与 **1,653–1,732 FPS**\ （CuTe），较 ``gsplat 1.6.0`` ``rasterization()`` 快 **3.7×**。详见 :doc:`examples/large_scale` 与 :doc:`tests/profile`。
 
 * **全模态与传感器覆盖**：支持 **3DGS** :cite:p:`kerbl3Dgaussians`、**2DGS** 面元 :cite:p:`huang20242dgs`、**AbsGS** :cite:p:`ye2024absgs`、**Mip-Splatting** 抗锯齿 :cite:p:`yu2024mipsplatting`、**3DGS-MCMC** :cite:p:`kheradmand2024mcmc`、**3DGUT / Eval3D** 畸变与卷帘快门相机 :cite:p:`wu20253dgut`、**旋转激光雷达**、**动态 4DGS** 以及多卡 ``distributed=True`` 分布式渲染。
 
