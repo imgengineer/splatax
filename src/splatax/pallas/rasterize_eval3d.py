@@ -63,6 +63,7 @@ from ._mgpu import (
     mgpu_flush_smem_atomics,
     mgpu_full,
     mgpu_load,
+    mgpu_planar_snake_2d,
     mgpu_prefetch_chunk_to_smem,
     mgpu_program_id,
     mgpu_smem_load_scalar,
@@ -368,6 +369,8 @@ def _pack_aos_eval3d_pallas(
         grid=(pl.cdiv(in_count, 256),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m_1d, q_1d, s_1d, col_1d, opa_1d, ro_1d)
 
 
@@ -534,7 +537,17 @@ def _backward_eval3d_pallas_fused(
         ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro + n_alias : n_ro + n_alias + n_out]
         scratch_refs = k_args[n_ro + n_alias + n_out :]
-        tile_global_arg = mgpu_program_id(0)
+        raw_tg = mgpu_program_id(0)
+        if is_t8:
+            tile_global_arg = raw_tg
+        elif n_imgs == 1:
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
+            tile_global_arg = ty_s * jnp.int32(tw) + tx_s
+        else:
+            ntpi_c = jnp.int32(num_tiles_per_img)
+            img_s = raw_tg // ntpi_c
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
+            tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
 
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
@@ -2429,6 +2442,8 @@ def _backward_eval3d_pallas_fused(
         scratch_types=tuple(scratch_list),
         uninit_outputs=True,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(*ro_arrays, *zero_bufs)
     gm, gq, gs, gcol, gop = res[:5]
     cur_r = 5
@@ -2581,7 +2596,17 @@ def _forward_eval3d_pallas_fused(
         ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro : n_ro + n_out]
         scratch_refs = k_args[n_ro + n_out :]
-        tile_global_arg = mgpu_program_id(0)
+        raw_tg = mgpu_program_id(0)
+        if is_t8:
+            tile_global_arg = raw_tg
+        elif n_imgs == 1:
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
+            tile_global_arg = ty_s * jnp.int32(tw) + tx_s
+        else:
+            ntpi_c = jnp.int32(num_tiles_per_img)
+            img_s = raw_tg // ntpi_c
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
+            tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
 
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
@@ -3697,6 +3722,8 @@ def _forward_eval3d_pallas_fused(
         num_threads=1 if is_t8 else 2,
         uninit_outputs=True,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(*call_inputs)
 
 

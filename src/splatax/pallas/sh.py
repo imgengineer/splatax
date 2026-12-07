@@ -12,7 +12,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, scf
+from jaxlib.mlir.dialects import arith, llvm, scf
 from jaxlib.mlir.dialects import gpu as gpu_d
 from jaxlib.mlir.dialects import math as math_d
 from jaxlib.mlir.dialects import memref as memref_d
@@ -20,14 +20,19 @@ from jaxlib.mlir.dialects import memref as memref_d
 from .._constants import SH_C0
 from ._mgpu import (
     _emit_atomic_add_elem,
+    _is_blackwell,
+    _is_hopper_or_newer,
     _ptx_ld_global_cs_f32,
     _ptx_ld_global_v4_f32,
+    _ptx_ld_global_v8_f32,
     _ptx_ld_shared_f32,
+    _ptx_mbar_wait_parity,
     _ptx_popc,
     _ptx_rsqrt_approx,
     _ptx_st_global_cs_f32,
     _ptx_st_shared_f32,
     _ptx_st_shared_v4_f32,
+    _ptx_tma_1d_load_2buf,
     _ptx_vote_ballot,
     _smem_addr_u32,
     _smem_base_u32,
@@ -406,6 +411,43 @@ def _mlir_sh_deriv_accum(
     return vgx, vgy, vgz
 
 
+def _mlir_load_ocam(
+    ocr: ir.Value, bc_r: ir.Value, inline_vm: bool
+) -> tuple[ir.Value, ir.Value, ir.Value]:
+    """Load camera center ``o_cam`` either directly (stride 3) or as ``-R^T @ t`` from ``viewmats``."""
+    idx_ty = ir.IndexType.get()
+    i32 = ir.IntegerType.get_signless(32)
+    if not inline_vm:
+        oc_b = arith.index_cast(idx_ty, arith.muli(bc_r, arith.constant(i32, 3)))
+        return (
+            memref_d.load(ocr, [oc_b]),
+            memref_d.load(ocr, [arith.addi(oc_b, arith.constant(idx_ty, 1))]),
+            memref_d.load(ocr, [arith.addi(oc_b, arith.constant(idx_ty, 2))]),
+        )
+    vb = arith.index_cast(idx_ty, arith.shli(bc_r, arith.constant(i32, 4)))
+
+    def _lv(k: int) -> ir.Value:
+        return memref_d.load(ocr, [vb if k == 0 else arith.addi(vb, arith.constant(idx_ty, k))])
+
+    r00, r01, r02, t0 = _lv(0), _lv(1), _lv(2), _lv(3)
+    r10, r11, r12, t1 = _lv(4), _lv(5), _lv(6), _lv(7)
+    r20, r21, r22, t2 = _lv(8), _lv(9), _lv(10), _lv(11)
+    oc0 = arith.negf(math_d.fma(r00, t0, math_d.fma(r10, t1, arith.mulf(r20, t2))))
+    oc1 = arith.negf(math_d.fma(r01, t0, math_d.fma(r11, t1, arith.mulf(r21, t2))))
+    oc2 = arith.negf(math_d.fma(r02, t0, math_d.fma(r12, t1, arith.mulf(r22, t2))))
+    return oc0, oc1, oc2
+
+
+def _mlir_ptr_aligned_16(m_ref: ir.Value, align_bytes: int = 16) -> ir.Value:
+    i64 = ir.IntegerType.get_signless(64)
+    p_int = llvm.ptrtoint(i64, mgpu.utils.memref_ptr(m_ref))
+    return arith.cmpi(
+        arith.CmpIPredicate.eq,
+        arith.andi(p_int, arith.constant(i64, align_bytes - 1)),
+        arith.constant(i64, 0),
+    )
+
+
 def _sh_dense_fwd_coalesced_pallas(
     means_1d: Array,
     ocam_1d: Array,
@@ -422,8 +464,9 @@ def _sh_dense_fwd_coalesced_pallas(
     has_mask: bool,
     is_split: bool,
     clamp_rgb: bool,
+    inline_vm: bool = False,
 ) -> Array:
-    """Overlapped 256-thread 32-row SMEM SH forward with active-row compaction & v4 streaming."""
+    """Overlapped 32-row SMEM SH forward with 1D TMA bulk load (Hopper+) & active-row compaction."""
     m_count = B * C * N
     num_bases = (deg + 1) ** 2
     row_elems = ((k_stride - 1) if is_split else k_stride) * cdim
@@ -432,17 +475,25 @@ def _sh_dense_fwd_coalesced_pallas(
     out_elems = m_count * cdim
     exact_row_match = row_elems == active_elems
     flat_smem = exact_row_match and (sm_stride == row_elems)
+    # On Blackwell (sm_100+), 256-bit L2-cached ld.global.v8.f32 outperforms 1D TMA on 5.7 KB
+    # SH3 tiles (~10% lower warm-L2 latency, matching cold-L2) by avoiding mbarrier overhead.
+    use_bw_v8 = bool(_is_blackwell() and flat_smem and row_elems > 0 and (32 * row_elems) % 8 == 0)
+    can_tma = bool(flat_smem and row_elems > 0 and _is_hopper_or_newer() and not use_bw_v8)
+    # Single warpgroup (128t) raises Phase-3 active ratio to 96/128 = 75% and doubles TMA CTA concurrency.
+    n_wg = 1 if can_tma else 2
+    loader_threads = n_wg * 128 - 32
+    tile_bytes = 32 * row_elems * 4
 
-    def kernel(m_ref, oc_ref, c0_ref, cN_ref, msk_ref, out_ref, s_rows, s_meta, s_bv, s_c):
+    def kernel(m_ref, oc_ref, c0_ref, cN_ref, msk_ref, out_ref, s_rows, s_meta, s_bv, s_c, s_mbar):
         @plgpu.inline_mgpu(
             arg_types=(
                 *(plgpu.RefType(write=False),) * 5,
                 plgpu.RefType(read=False),
-                *(plgpu.RefType(),) * 4,
+                *(plgpu.RefType(),) * 5,
             ),
             return_type=(),
         )
-        def _run_fwd(ctx, mr, ocr, c0r, cnr, mskr, outr, srows, smeta, sbv, sc):
+        def _run_fwd(ctx, mr, ocr, c0r, cnr, mskr, outr, srows, smeta, sbv, sc, smbar):
             del ctx
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
@@ -473,6 +524,7 @@ def _sh_dense_fwd_coalesced_pallas(
             c_sms_i32 = arith.constant(i32, sm_stride)
             b_sbv = _smem_base_u32(sbv)
             b_sc = _smem_base_u32(sc)
+            b_mbar = _smem_base_u32(smbar)
 
             g_base = arith.muli(bid_i32, c32_i32)
             block_rows = arith.minsi(c32_i32, arith.subi(c_mcnt, g_base))
@@ -518,151 +570,245 @@ def _sh_dense_fwd_coalesced_pallas(
                 )
                 n_act = block_rows
 
+            def _emit_bases_w0() -> None:
+                if_in_act = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tid_i32, n_act))
+                with ir.InsertionPoint(if_in_act.then_block):
+                    r_i32 = memref_d.load(srows, [tid]) if has_mask else tid_i32
+                    idx_r = arith.addi(g_base, r_i32)
+                    if B * C == 1:
+                        bc_r = c0_i32
+                        bn_r = idx_r
+                    elif C == 1:
+                        bc_r = arith.divui(idx_r, c_N)
+                        bn_r = idx_r
+                    else:
+                        bc_r = arith.divui(idx_r, c_N)
+                        b_r = arith.divui(bc_r, c_C)
+                        n_r = arith.subi(idx_r, arith.muli(bc_r, c_N))
+                        bn_r = arith.addi(arith.muli(b_r, c_N), n_r)
+                    m_b = arith.index_cast(idx_ty, arith.muli(bn_r, c3_i32))
+                    oc0, oc1, oc2 = _mlir_load_ocam(ocr, bc_r, inline_vm)
+                    dx = arith.subf(memref_d.load(mr, [m_b]), oc0)
+                    dy = arith.subf(memref_d.load(mr, [arith.addi(m_b, c1_idx)]), oc1)
+                    dz = arith.subf(memref_d.load(mr, [arith.addi(m_b, c2_idx)]), oc2)
+                    r2 = math_d.fma(dz, dz, math_d.fma(dy, dy, arith.mulf(dx, dx)))
+                    ok_n = arith.cmpf(arith.CmpFPredicate.OGT, r2, c_eps)
+                    inv_n = arith.select(
+                        ok_n, _ptx_rsqrt_approx(arith.select(ok_n, r2, c_eps)), c0_f32
+                    )
+                    x = arith.mulf(dx, inv_n)
+                    y = arith.mulf(dy, inv_n)
+                    z = arith.mulf(dz, inv_n)
+                    bvs = _mlir_sh_bases_eval(x, y, z, deg)
+                    bv_u32 = _smem_addr_u32(
+                        b_sbv, arith.muli(r_i32, arith.constant(i32, num_bases))
+                    )
+                    for kb in range(num_bases):
+                        _ptx_st_shared_f32(bvs[kb], bv_u32, kb * 4)
+                    scf.yield_([])
+
             # Phase 2 (OVERLAPPED!):
-            #   - Warp 0 (tid 0..31): evaluates SH bases for compacted active rows -> s_bv
-            #   - Warps 1..7 (tid 32..255): streams coeffs into s_c via v4 (dense) or compacted loop
+            #   - Hopper+ flat_smem dense block: 1D TMA bulk loads s_c while Warp 0 computes s_bv!
+            #   - Otherwise: Warp 0 computes s_bv while remaining warps load cached v8/v4/compacted.
             any_v = arith.cmpi(arith.CmpIPredicate.ne, vis_mask, c0_i32)
             if_any = scf.IfOp(any_v)
             with ir.InsertionPoint(if_any.then_block):
-                if_w0b = scf.IfOp(
-                    arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32), has_else=True
+                c_src = cnr if is_split else c0r
+                base_e_i64 = arith.muli(arith.extsi(i64, g_base), arith.constant(i64, row_elems))
+                use_dense = arith.andi(
+                    arith.cmpi(arith.CmpIPredicate.eq, block_rows, c32_i32),
+                    arith.cmpi(arith.CmpIPredicate.sge, n_act, arith.constant(i32, 24)),
                 )
-                with ir.InsertionPoint(if_w0b.then_block):
-                    if_in_act = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tid_i32, n_act))
-                    with ir.InsertionPoint(if_in_act.then_block):
-                        r_i32 = memref_d.load(srows, [tid]) if has_mask else tid_i32
-                        idx_r = arith.addi(g_base, r_i32)
-                        if B * C == 1:
-                            bc_r = c0_i32
-                            bn_r = idx_r
-                        elif C == 1:
-                            bc_r = arith.divui(idx_r, c_N)
-                            bn_r = idx_r
-                        else:
-                            bc_r = arith.divui(idx_r, c_N)
-                            b_r = arith.divui(bc_r, c_C)
-                            n_r = arith.subi(idx_r, arith.muli(bc_r, c_N))
-                            bn_r = arith.addi(arith.muli(b_r, c_N), n_r)
-                        m_b = arith.index_cast(idx_ty, arith.muli(bn_r, c3_i32))
-                        oc_b = arith.index_cast(idx_ty, arith.muli(bc_r, c3_i32))
-                        dx = arith.subf(memref_d.load(mr, [m_b]), memref_d.load(ocr, [oc_b]))
-                        dy = arith.subf(
-                            memref_d.load(mr, [arith.addi(m_b, c1_idx)]),
-                            memref_d.load(ocr, [arith.addi(oc_b, c1_idx)]),
+                if can_tma:
+                    use_tma = arith.andi(use_dense, _mlir_ptr_aligned_16(c_src))
+                    if_tma = scf.IfOp(use_tma, has_else=True)
+                    with ir.InsertionPoint(if_tma.then_block):
+                        _ptx_tma_1d_load_2buf(
+                            tid_i32, b_mbar, b_sc, c_src, base_e_i64, tile_bytes, f32
                         )
-                        dz = arith.subf(
-                            memref_d.load(mr, [arith.addi(m_b, c2_idx)]),
-                            memref_d.load(ocr, [arith.addi(oc_b, c2_idx)]),
-                        )
-                        r2 = math_d.fma(dz, dz, math_d.fma(dy, dy, arith.mulf(dx, dx)))
-                        ok_n = arith.cmpf(arith.CmpFPredicate.OGT, r2, c_eps)
-                        inv_n = arith.select(
-                            ok_n, _ptx_rsqrt_approx(arith.select(ok_n, r2, c_eps)), c0_f32
-                        )
-                        x = arith.mulf(dx, inv_n)
-                        y = arith.mulf(dy, inv_n)
-                        z = arith.mulf(dz, inv_n)
-                        bvs = _mlir_sh_bases_eval(x, y, z, deg)
-                        bv_u32 = _smem_addr_u32(
-                            b_sbv, arith.muli(r_i32, arith.constant(i32, num_bases))
-                        )
-                        for kb in range(num_bases):
-                            _ptx_st_shared_f32(bvs[kb], bv_u32, kb * 4)
+                        if_w0t = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32))
+                        with ir.InsertionPoint(if_w0t.then_block):
+                            _emit_bases_w0()
+                            scf.yield_([])
+                        gpu_d.barrier()
+                        _ptx_mbar_wait_parity(b_mbar, 0)
                         scf.yield_([])
-                    scf.yield_([])
-                with ir.InsertionPoint(if_w0b.else_block):
-                    w_tid = arith.subi(tid_i32, c32_i32)  # 0..223 (7 warps)
-                    c_src = cnr if is_split else c0r
-                    base_e_i64 = arith.muli(
-                        arith.extsi(i64, g_base), arith.constant(i64, row_elems)
+                    with ir.InsertionPoint(if_tma.else_block):
+                        if_w0s = scf.IfOp(
+                            arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32), has_else=True
+                        )
+                        with ir.InsertionPoint(if_w0s.then_block):
+                            _emit_bases_w0()
+                            scf.yield_([])
+                        with ir.InsertionPoint(if_w0s.else_block):
+                            w_tid = arith.subi(tid_i32, c32_i32)
+                            total_act = arith.muli(n_act, c_act_e)
+                            base_e_idx = arith.index_cast(idx_ty, arith.muli(g_base, c_row_e))
+                            w_ld = scf.WhileOp([i32], [w_tid])
+                            wb = w_ld.before.blocks.append(i32)
+                            wa = w_ld.after.blocks.append(i32)
+                            with ir.InsertionPoint(wb):
+                                scf.ConditionOp(
+                                    arith.cmpi(arith.CmpIPredicate.slt, wb.arguments[0], total_act),
+                                    [wb.arguments[0]],
+                                )
+                            with ir.InsertionPoint(wa):
+                                k_v = wa.arguments[0]
+                                ai = arith.divui(k_v, c_act_e)
+                                col_k = arith.subi(k_v, arith.muli(ai, c_act_e))
+                                r_k = (
+                                    memref_d.load(srows, [arith.index_cast(idx_ty, ai)])
+                                    if has_mask
+                                    else ai
+                                )
+                                g_off = arith.addi(
+                                    base_e_idx,
+                                    arith.addi(
+                                        arith.muli(
+                                            arith.index_cast(idx_ty, r_k),
+                                            arith.constant(idx_ty, row_elems),
+                                        ),
+                                        arith.index_cast(idx_ty, col_k),
+                                    ),
+                                )
+                                val_c = memref_d.load(c_src, [g_off])
+                                s_off_i32 = arith.addi(arith.muli(r_k, c_sms_i32), col_k)
+                                _ptx_st_shared_f32(val_c, _smem_addr_u32(b_sc, s_off_i32))
+                                scf.yield_([arith.addi(k_v, arith.constant(i32, loader_threads))])
+                            scf.yield_([])
+                        gpu_d.barrier()
+                        scf.yield_([])
+                else:
+                    if_w0b = scf.IfOp(
+                        arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32), has_else=True
                     )
-                    # Fast 128-bit v4 .cs streaming when full 32-row block is >= 75% active.
-                    # Keeps all 7 warps (224 threads) saturated with MLP >= 1.6 on 1440-float tiles.
-                    use_vec = arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.eq, block_rows, c32_i32),
-                        arith.cmpi(arith.CmpIPredicate.sge, n_act, arith.constant(i32, 24)),
-                    )
-                    if_v4 = scf.IfOp(use_vec, has_else=True)
-                    with ir.InsertionPoint(if_v4.then_block):
-                        n_vec = arith.constant(i32, 8 * row_elems)  # (32 * row_elems) // 4
-                        w_v4 = scf.WhileOp([i32], [w_tid])
-                        wb4 = w_v4.before.blocks.append(i32)
-                        wa4 = w_v4.after.blocks.append(i32)
-                        with ir.InsertionPoint(wb4):
-                            scf.ConditionOp(
-                                arith.cmpi(arith.CmpIPredicate.slt, wb4.arguments[0], n_vec),
-                                [wb4.arguments[0]],
-                            )
-                        with ir.InsertionPoint(wa4):
-                            vi = wa4.arguments[0]
-                            k0 = arith.shli(vi, arith.constant(i32, 2))
-                            g_vec_off = arith.addi(base_e_i64, arith.extsi(i64, k0))
-                            v0, v1, v2, v3 = _ptx_ld_global_v4_f32(c_src, g_vec_off, cop_cs=True)
-                            if flat_smem:
-                                _ptx_st_shared_v4_f32(v0, v1, v2, v3, _smem_addr_u32(b_sc, k0), 0)
+                    with ir.InsertionPoint(if_w0b.then_block):
+                        _emit_bases_w0()
+                        scf.yield_([])
+                    with ir.InsertionPoint(if_w0b.else_block):
+                        w_tid = arith.subi(tid_i32, c32_i32)
+                        vec_align = 32 if (use_bw_v8 and flat_smem) else 16
+                        use_vec = arith.andi(use_dense, _mlir_ptr_aligned_16(c_src, vec_align))
+                        if_v4 = scf.IfOp(use_vec, has_else=True)
+                        with ir.InsertionPoint(if_v4.then_block):
+                            if use_bw_v8 and flat_smem:
+                                n_vec = arith.constant(i32, 4 * row_elems)
+                                w_v8 = scf.WhileOp([i32], [w_tid])
+                                wb8 = w_v8.before.blocks.append(i32)
+                                wa8 = w_v8.after.blocks.append(i32)
+                                with ir.InsertionPoint(wb8):
+                                    scf.ConditionOp(
+                                        arith.cmpi(
+                                            arith.CmpIPredicate.slt, wb8.arguments[0], n_vec
+                                        ),
+                                        [wb8.arguments[0]],
+                                    )
+                                with ir.InsertionPoint(wa8):
+                                    vi = wa8.arguments[0]
+                                    k0 = arith.shli(vi, arith.constant(i32, 3))
+                                    vs = _ptx_ld_global_v8_f32(
+                                        c_src, arith.addi(base_e_i64, arith.extsi(i64, k0))
+                                    )
+                                    sa = _smem_addr_u32(b_sc, k0)
+                                    _ptx_st_shared_v4_f32(*vs[:4], sa, 0)
+                                    _ptx_st_shared_v4_f32(*vs[4:], sa, 16)
+                                    scf.yield_(
+                                        [arith.addi(vi, arith.constant(i32, loader_threads))]
+                                    )
                             else:
-                                r_cur = arith.divui(k0, c_row_e)
-                                c_cur = arith.subi(k0, arith.muli(r_cur, c_row_e))
-                                s_off_i32 = arith.addi(arith.muli(r_cur, c_sms_i32), c_cur)
-                                c_pad_step = arith.constant(i32, sm_stride - row_elems + 1)
-                                for u_i, val_u in enumerate((v0, v1, v2, v3)):
-                                    if u_i > 0:
-                                        c_next = arith.addi(c_cur, c1_i32)
-                                        wrap = arith.cmpi(arith.CmpIPredicate.eq, c_next, c_row_e)
-                                        c_cur = arith.select(wrap, c0_i32, c_next)
-                                        s_off_i32 = arith.addi(
-                                            s_off_i32,
-                                            arith.select(wrap, c_pad_step, c1_i32),
+                                n_vec = arith.constant(i32, 8 * row_elems)
+                                w_v4 = scf.WhileOp([i32], [w_tid])
+                                wb4 = w_v4.before.blocks.append(i32)
+                                wa4 = w_v4.after.blocks.append(i32)
+                                with ir.InsertionPoint(wb4):
+                                    scf.ConditionOp(
+                                        arith.cmpi(
+                                            arith.CmpIPredicate.slt, wb4.arguments[0], n_vec
+                                        ),
+                                        [wb4.arguments[0]],
+                                    )
+                                with ir.InsertionPoint(wa4):
+                                    vi = wa4.arguments[0]
+                                    k0 = arith.shli(vi, arith.constant(i32, 2))
+                                    g_vec_off = arith.addi(base_e_i64, arith.extsi(i64, k0))
+                                    # Normal L2-cached wide load (avoids evicting SH tables on 96MB L2).
+                                    v0, v1, v2, v3 = _ptx_ld_global_v4_f32(c_src, g_vec_off)
+                                    if flat_smem:
+                                        _ptx_st_shared_v4_f32(
+                                            v0, v1, v2, v3, _smem_addr_u32(b_sc, k0), 0
                                         )
-                                    if exact_row_match:
-                                        _ptx_st_shared_f32(val_u, _smem_addr_u32(b_sc, s_off_i32))
                                     else:
-                                        if_col = scf.IfOp(
-                                            arith.cmpi(arith.CmpIPredicate.slt, c_cur, c_act_e)
-                                        )
-                                        with ir.InsertionPoint(if_col.then_block):
-                                            _ptx_st_shared_f32(
-                                                val_u, _smem_addr_u32(b_sc, s_off_i32)
-                                            )
-                                            scf.yield_([])
-                            scf.yield_([arith.addi(vi, arith.constant(i32, 224))])
+                                        r_cur = arith.divui(k0, c_row_e)
+                                        c_cur = arith.subi(k0, arith.muli(r_cur, c_row_e))
+                                        s_off_i32 = arith.addi(arith.muli(r_cur, c_sms_i32), c_cur)
+                                        c_pad_step = arith.constant(i32, sm_stride - row_elems + 1)
+                                        for u_i, val_u in enumerate((v0, v1, v2, v3)):
+                                            if u_i > 0:
+                                                c_next = arith.addi(c_cur, c1_i32)
+                                                wrap = arith.cmpi(
+                                                    arith.CmpIPredicate.eq, c_next, c_row_e
+                                                )
+                                                c_cur = arith.select(wrap, c0_i32, c_next)
+                                                s_off_i32 = arith.addi(
+                                                    s_off_i32,
+                                                    arith.select(wrap, c_pad_step, c1_i32),
+                                                )
+                                            if exact_row_match:
+                                                _ptx_st_shared_f32(
+                                                    val_u, _smem_addr_u32(b_sc, s_off_i32)
+                                                )
+                                            else:
+                                                if_col = scf.IfOp(
+                                                    arith.cmpi(
+                                                        arith.CmpIPredicate.slt, c_cur, c_act_e
+                                                    )
+                                                )
+                                                with ir.InsertionPoint(if_col.then_block):
+                                                    _ptx_st_shared_f32(
+                                                        val_u, _smem_addr_u32(b_sc, s_off_i32)
+                                                    )
+                                                    scf.yield_([])
+                                    scf.yield_(
+                                        [arith.addi(vi, arith.constant(i32, loader_threads))]
+                                    )
+                            scf.yield_([])
+                        with ir.InsertionPoint(if_v4.else_block):
+                            total_act = arith.muli(n_act, c_act_e)
+                            base_e_idx = arith.index_cast(idx_ty, arith.muli(g_base, c_row_e))
+                            w_ld = scf.WhileOp([i32], [w_tid])
+                            wb = w_ld.before.blocks.append(i32)
+                            wa = w_ld.after.blocks.append(i32)
+                            with ir.InsertionPoint(wb):
+                                scf.ConditionOp(
+                                    arith.cmpi(arith.CmpIPredicate.slt, wb.arguments[0], total_act),
+                                    [wb.arguments[0]],
+                                )
+                            with ir.InsertionPoint(wa):
+                                k_v = wa.arguments[0]
+                                ai = arith.divui(k_v, c_act_e)
+                                col_k = arith.subi(k_v, arith.muli(ai, c_act_e))
+                                r_k = (
+                                    memref_d.load(srows, [arith.index_cast(idx_ty, ai)])
+                                    if has_mask
+                                    else ai
+                                )
+                                g_off = arith.addi(
+                                    base_e_idx,
+                                    arith.addi(
+                                        arith.muli(
+                                            arith.index_cast(idx_ty, r_k),
+                                            arith.constant(idx_ty, row_elems),
+                                        ),
+                                        arith.index_cast(idx_ty, col_k),
+                                    ),
+                                )
+                                val_c = memref_d.load(c_src, [g_off])
+                                s_off_i32 = arith.addi(arith.muli(r_k, c_sms_i32), col_k)
+                                _ptx_st_shared_f32(val_c, _smem_addr_u32(b_sc, s_off_i32))
+                                scf.yield_([arith.addi(k_v, arith.constant(i32, loader_threads))])
+                            scf.yield_([])
                         scf.yield_([])
-                    with ir.InsertionPoint(if_v4.else_block):
-                        # Compacted active-row streaming: ZERO skipped rows & ZERO wasted loads!
-                        total_act = arith.muli(n_act, c_act_e)
-                        base_e_idx = arith.index_cast(idx_ty, arith.muli(g_base, c_row_e))
-                        w_ld = scf.WhileOp([i32], [w_tid])
-                        wb = w_ld.before.blocks.append(i32)
-                        wa = w_ld.after.blocks.append(i32)
-                        with ir.InsertionPoint(wb):
-                            scf.ConditionOp(
-                                arith.cmpi(arith.CmpIPredicate.slt, wb.arguments[0], total_act),
-                                [wb.arguments[0]],
-                            )
-                        with ir.InsertionPoint(wa):
-                            k_v = wa.arguments[0]
-                            ai = arith.divui(k_v, c_act_e)
-                            col_k = arith.subi(k_v, arith.muli(ai, c_act_e))
-                            r_k = (
-                                memref_d.load(srows, [arith.index_cast(idx_ty, ai)])
-                                if has_mask
-                                else ai
-                            )
-                            r_k_idx = arith.index_cast(idx_ty, r_k)
-                            col_idx = arith.index_cast(idx_ty, col_k)
-                            g_off = arith.addi(
-                                base_e_idx,
-                                arith.addi(
-                                    arith.muli(r_k_idx, arith.constant(idx_ty, row_elems)), col_idx
-                                ),
-                            )
-                            val_c = _ptx_ld_global_cs_f32(c_src, g_off)
-                            s_off_i32 = arith.addi(arith.muli(r_k, c_sms_i32), col_k)
-                            _ptx_st_shared_f32(val_c, _smem_addr_u32(b_sc, s_off_i32))
-                            scf.yield_([arith.addi(k_v, arith.constant(i32, 224))])
-                        scf.yield_([])
-                    scf.yield_([])
-                gpu_d.barrier()
+                    gpu_d.barrier()
                 scf.yield_([])
 
             # Phase 3: block_rows * cdim <= 128 threads compute dot products & coalesced store.
@@ -713,21 +859,24 @@ def _sh_dense_fwd_coalesced_pallas(
                 memref_d.store(if_ao.results[0], outr, [out_idx])
                 scf.yield_([])
 
-        _run_fwd(m_ref, oc_ref, c0_ref, cN_ref, msk_ref, out_ref, s_rows, s_meta, s_bv, s_c)
+        _run_fwd(m_ref, oc_ref, c0_ref, cN_ref, msk_ref, out_ref, s_rows, s_meta, s_bv, s_c, s_mbar)
 
     return mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((out_elems,), jnp.float32),
         grid=(pl.cdiv(m_count, 32),),
         scratch_types=(
-            plgpu.SMEM((32,), jnp.int32),
-            plgpu.SMEM((2,), jnp.int32),
+            plgpu.SMEM((32 if has_mask else 1,), jnp.int32),
+            plgpu.SMEM((2 if has_mask else 1,), jnp.int32),
             plgpu.SMEM((32 * num_bases,), jnp.float32),
             plgpu.SMEM((32 * sm_stride,), jnp.float32),
+            plgpu.SMEM((2,), jnp.int32),
         ),
-        num_threads=2,
+        num_threads=n_wg,
         uninit_outputs=True,
-        compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
+        compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(means_1d, ocam_1d, c0_1d, cN_1d, mask_1d)
 
 
@@ -755,8 +904,9 @@ def _sh_dense_bwd_coalesced_pallas(
     clamp_rgb: bool,
     skip_cn: bool,
     compute_cam_grad: bool,
+    inline_vm: bool = False,
 ) -> tuple[Array, Array, Array, Array]:
-    """Coalesced 256-thread 32-row SMEM SH backward with streaming cs stores & zero-free allocs."""
+    """Coalesced 256-thread 32-row SMEM SH backward (eliminates strided g_shN stores)."""
     m_count = B * C * N
     num_bases = (deg + 1) ** 2
     row_elems = ((k_stride - 1) if is_split else k_stride) * cdim
@@ -765,6 +915,8 @@ def _sh_dense_bwd_coalesced_pallas(
     need_goc = bool(compute_cam_grad)
     need_gcN = bool(is_split and (not skip_cn) and (k_stride > 1))
     need_bv = not (is_split and skip_cn)
+    exact_row_match_py = row_elems == active_elems
+    flat_smem_py = exact_row_match_py and (sm_stride == row_elems)
 
     out_specs: list[tuple[str, int]] = [("gc0", c0_elems), ("gm", m_elems)]
     if need_goc:
@@ -863,8 +1015,8 @@ def _sh_dense_bwd_coalesced_pallas(
             b_svo = _smem_base_u32(svo)
             b_sbv = _smem_base_u32(sbv)
             b_sc = _smem_base_u32(sc)
-            exact_row_match = row_elems == active_elems
-            flat_smem_b = exact_row_match and (sm_stride == row_elems)
+            exact_row_match = exact_row_match_py
+            flat_smem_b = flat_smem_py
 
             g_base = arith.muli(bid_i32, c32_i32)
             block_rows = arith.minsi(c32_i32, arith.subi(c_mcnt, g_base))
@@ -929,16 +1081,10 @@ def _sh_dense_bwd_coalesced_pallas(
                             _ptx_st_shared_f32(vo_vals[d], sv_u32, d * 4)
                     bc_r = c0_i32 if B == 1 else arith.divui(idx_r, c_N)
                     m_b = arith.index_cast(idx_ty, arith.muli(idx_r, c3_i32))
-                    oc_b = arith.index_cast(idx_ty, arith.muli(bc_r, c3_i32))
-                    dx = arith.subf(memref_d.load(mr, [m_b]), memref_d.load(ocr, [oc_b]))
-                    dy = arith.subf(
-                        memref_d.load(mr, [arith.addi(m_b, c1_idx)]),
-                        memref_d.load(ocr, [arith.addi(oc_b, c1_idx)]),
-                    )
-                    dz = arith.subf(
-                        memref_d.load(mr, [arith.addi(m_b, c2_idx)]),
-                        memref_d.load(ocr, [arith.addi(oc_b, c2_idx)]),
-                    )
+                    oc0, oc1, oc2 = _mlir_load_ocam(ocr, bc_r, inline_vm)
+                    dx = arith.subf(memref_d.load(mr, [m_b]), oc0)
+                    dy = arith.subf(memref_d.load(mr, [arith.addi(m_b, c1_idx)]), oc1)
+                    dz = arith.subf(memref_d.load(mr, [arith.addi(m_b, c2_idx)]), oc2)
                     r2 = math_d.fma(dz, dz, math_d.fma(dy, dy, arith.mulf(dx, dx)))
                     ok_n = arith.cmpf(arith.CmpFPredicate.OGT, r2, c_eps)
                     inv_n = arith.select(
@@ -968,14 +1114,16 @@ def _sh_dense_bwd_coalesced_pallas(
                 scf.yield_([c0_i1, c0_i32, c0_f32, c0_f32, c0_f32, c0_f32, *([c0_f32] * cdim)])
             gpu_d.barrier()
 
-            # Phase 2: All 256 threads stream cN/c0 into SMEM AND write gcN/gc0 coalesced (cs)!
+            # Phase 2: All 256 threads stream coalesced .cs loads of c_src into s_c and .cs stores
+            # of gc_dst (keeps all 256 threads active and avoids evicting shN from L2).
             vis_mask = memref_d.load(sany, [c0_idx])
             any_v = arith.cmpi(arith.CmpIPredicate.ne, vis_mask, c0_i32)
             need_p2 = arith.constant(i1, 1) if need_bv else any_v
+            c_src = cnr if is_split else c0r
+            gc_dst = gcnr if is_split else gc0r
+
             if_p2 = scf.IfOp(need_p2)
             with ir.InsertionPoint(if_p2.then_block):
-                c_src = cnr if is_split else c0r
-                gc_dst = gcnr if is_split else gc0r
                 total_e = arith.muli(block_rows, c_row_e)
                 base_e = arith.index_cast(idx_ty, arith.muli(g_base, c_row_e))
                 w_st = scf.WhileOp([i32], [tid_i32])
@@ -1038,7 +1186,7 @@ def _sh_dense_bwd_coalesced_pallas(
                 gpu_d.barrier()
                 scf.yield_([])
 
-            # Phase 3: Warp 0 computes g_means from SMEM s_c + reduces g_o_cam.
+            # Phase 3: Warp 0 computes g_means (and g_o_cam) directly from s_c.
             if_p3 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32))
             with ir.InsertionPoint(if_p3.then_block):
                 idx_r = arith.addi(g_base, tid_i32)
@@ -1164,7 +1312,9 @@ def _sh_dense_bwd_coalesced_pallas(
         ),
         num_threads=2,
         uninit_outputs=True,
-        compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
+        compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(*call_args)
     res_t = tuple(res) if isinstance(res, (tuple, list)) else (res,)
     out_map_r = {name: arr for (name, _), arr in zip(out_specs, res_t, strict=True)}
@@ -1192,6 +1342,7 @@ def _sh_dense_fwd_pallas(
     has_mask: bool,
     is_split: bool,
     clamp_rgb: bool,
+    inline_vm: bool = False,
 ) -> Array:
     if (
         deg >= 1
@@ -1214,6 +1365,7 @@ def _sh_dense_fwd_pallas(
             has_mask=has_mask,
             is_split=is_split,
             clamp_rgb=clamp_rgb,
+            inline_vm=inline_vm,
         )
     num_bases = (deg + 1) ** 2
     block = 128
@@ -1348,6 +1500,7 @@ def _sh_dense_bwd_pallas(
     clamp_rgb: bool,
     skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
+    inline_vm: bool = False,
 ) -> tuple[Array, Array, Array, Array]:
     skip_cn = bool(skip_shN_grad and is_split)
     if deg >= 1 and cdim <= 4 and k_stride <= 25 and direct_coeff_store and single_cam:
@@ -1374,6 +1527,7 @@ def _sh_dense_bwd_pallas(
             clamp_rgb=clamp_rgb,
             skip_cn=skip_cn,
             compute_cam_grad=compute_cam_grad,
+            inline_vm=inline_vm,
         )
     num_bases = (deg + 1) ** 2
     block = 128
@@ -1630,7 +1784,7 @@ def _sh_dense_bwd_pallas(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23),
+    nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24),
 )
 def _sh_dense_pallas_op(
     m_flat,
@@ -1657,6 +1811,7 @@ def _sh_dense_pallas_op(
     skip_shN_grad: bool,
     compute_cam_grad: bool,
     defer_bwd: bool,
+    inline_vm: bool,
 ):
     del (
         m_elems,
@@ -1685,6 +1840,7 @@ def _sh_dense_pallas_op(
         has_mask=has_mask,
         is_split=is_split,
         clamp_rgb=clamp_rgb,
+        inline_vm=inline_vm,
     )
 
 
@@ -1713,6 +1869,7 @@ def _sh_dense_pallas_fwd(
     skip_shN_grad,
     compute_cam_grad,
     defer_bwd,
+    inline_vm,
 ):
     del (
         m_elems,
@@ -1740,6 +1897,7 @@ def _sh_dense_pallas_fwd(
         has_mask=has_mask,
         is_split=is_split,
         clamp_rgb=clamp_rgb,
+        inline_vm=inline_vm,
     )
     if defer_bwd:
         z1 = jnp.zeros((1,), dtype=jnp.float32)
@@ -1774,13 +1932,14 @@ def _sh_dense_pallas_bwd(
     skip_shN_grad,
     compute_cam_grad,
     defer_bwd,
+    inline_vm,
     res,
     v_out,
 ):
     if defer_bwd:
         return (
             jnp.broadcast_to(jnp.float32(0.0), (m_elems,)),
-            jnp.broadcast_to(jnp.float32(0.0), (oc_elems,)),
+            jnp.broadcast_to(jnp.float32(0.0), (max(B * C * 16, 1) if inline_vm else oc_elems,)),
             v_out.astype(jnp.float32).reshape(-1),
             jnp.broadcast_to(jnp.float32(0.0), (cN_elems,)),
             None,
@@ -1812,8 +1971,22 @@ def _sh_dense_pallas_bwd(
         clamp_rgb=clamp_rgb,
         skip_shN_grad=skip_shN_grad,
         compute_cam_grad=compute_cam_grad,
+        inline_vm=inline_vm,
     )
-    goc_ret = jnp.broadcast_to(jnp.float32(0.0), oc_flat.shape) if not compute_cam_grad else goc
+    if not compute_cam_grad:
+        goc_ret = jnp.broadcast_to(jnp.float32(0.0), oc_flat.shape)
+    elif inline_vm:
+        # Exact VJP of o_cam = -R^T @ t back into flattened (B*C, 4, 4) viewmats.
+        vm_b = oc_flat.reshape(B * C, 4, 4)
+        goc_b = goc.reshape(B * C, 3)
+        R_b = vm_b[:, :3, :3]
+        t_b = vm_b[:, :3, 3]
+        g_R = -t_b[:, :, None] * goc_b[:, None, :]
+        g_t = -jnp.einsum("bij,bj->bi", R_b, goc_b, precision=jax.lax.Precision.HIGHEST)
+        g_vm = jnp.zeros_like(vm_b).at[:, :3, :3].set(g_R).at[:, :3, 3].set(g_t)
+        goc_ret = g_vm.reshape(-1)
+    else:
+        goc_ret = goc
     gcN_ret = (
         jnp.broadcast_to(jnp.float32(0.0), cN_flat.shape) if (skip_shN_grad and is_split) else gcN
     )
@@ -2234,10 +2407,23 @@ def spherical_harmonics_pallas(
                 if (viewmats_rs is None or compute_cam_grad)
                 else jax.lax.stop_gradient(viewmats_rs)
             )
-            ocam = _compute_o_cam(vm_o, vm_rs_o)
+            inline_vm = bool(
+                viewmats_rs is None
+                and degrees_to_use >= 1
+                and cdim <= 4
+                and k_stride <= 25
+                and direct_coeff_store
+                and n_cams == 1
+            )
+            if inline_vm:
+                oc_flat = vm_o.astype(jnp.float32).reshape(-1)
+                oc_grad_elems = max(B * n_cams * 3, 1)
+            else:
+                ocam = _compute_o_cam(vm_o, vm_rs_o)
+                oc_flat = ocam.astype(jnp.float32).reshape(-1)
+                oc_grad_elems = max(int(oc_flat.size), 1)
 
             m_flat = means.astype(jnp.float32).reshape(-1)
-            oc_flat = ocam.astype(jnp.float32).reshape(-1)
             has_mask = masks is not None
             mask_arg = (
                 jnp.zeros((1,), dtype=jnp.int8)
@@ -2279,7 +2465,7 @@ def spherical_harmonics_pallas(
                 n_cams,
                 n_gauss,
                 max(int(m_flat.size), 1),
-                max(int(oc_flat.size), 1),
+                oc_grad_elems,
                 c0_elems,
                 cN_elems,
                 k_stride,
@@ -2294,6 +2480,7 @@ def spherical_harmonics_pallas(
                 bool(skip_shN_grad and is_split),
                 bool(compute_cam_grad),
                 bool(defer_bwd),
+                inline_vm,
             )
             return out_flat.reshape(*out_batch_shape, cdim)
 

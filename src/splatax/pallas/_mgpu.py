@@ -59,6 +59,23 @@ def mgpu_program_id(axis: int) -> Array:
     return jax.lax.axis_index(_GRID_AXIS_NAMES[axis])
 
 
+def mgpu_planar_snake_2d(
+    lin_idx: Array,
+    height_tiles: int,
+    width_tiles: int,
+    *,
+    tile_width: int = 8,
+) -> tuple[Array, Array]:
+    """Map linear tile index to L2-friendly ``(ty, tx)`` via ``plgpu.planar_snake``."""
+    th = int(height_tiles)
+    tw = int(width_tiles)
+    if th <= 1 or tw <= 1:
+        tw_c = jnp.int32(max(tw, 1))
+        return lin_idx // tw_c, lin_idx % tw_c
+    band = min(int(tile_width), tw)
+    return plgpu.planar_snake(lin_idx, (th, tw), minor_dim=1, tile_width=band)
+
+
 def mgpu_arange(n: int, dtype: Any = jnp.int32) -> Array:
     """Return 1D warpgroup-strided ``[0, ..., n - 1]`` where ``n`` is a multiple of 128."""
     if n < 128 or n % 128 != 0:
@@ -76,6 +93,16 @@ def mgpu_full(n: int, val: Any, dtype: Any = jnp.float32) -> Array:
 def mgpu_zeros(n: int, dtype: Any = jnp.float32) -> Array:
     """Return 1D warpgroup-strided zero array of length ``n``."""
     return mgpu_full(n, 0, dtype)
+
+
+@functools.lru_cache(maxsize=1)
+def _is_hopper_or_newer() -> bool:
+    """Return True when targeting NVIDIA Hopper or newer (``sm_90+``)."""
+    try:
+        arch_major, _ = mgpu.utils._infer_arch()
+        return int(arch_major) >= 9
+    except Exception:
+        return False
 
 
 @functools.lru_cache(maxsize=1)
@@ -164,6 +191,7 @@ def mgpu_zero_buffers(sizes: Sequence[int]) -> tuple[Array, ...]:
         grid=(max(pl.cdiv(max_sz, step), 1),),
         num_threads=2,
         compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
+        pdl_launch=True,
     )()
     return (res,) if not isinstance(res, tuple) else tuple(res)
 
@@ -575,8 +603,15 @@ def mgpu_call(
     num_threads: int = 1,
     uninit_outputs: bool = False,
     compiler_params: Any = None,
+    pdl_wait: bool = False,
+    pdl_launch: bool = False,
 ) -> Callable[..., Any]:
-    """Launch a Mosaic GPU kernel matching ``pl.pallas_call`` semantics + zero-copy aliases."""
+    """Launch a Mosaic GPU kernel matching ``pl.pallas_call`` semantics + zero-copy aliases.
+
+    When ``pdl_wait`` / ``pdl_launch`` is set on Hopper+ (``sm_90+``), inserts Pallas
+    Programmatic Dependent Launch (PDL) ``griddepcontrol`` instructions so XLA/CUDA
+    attaches ``mosaic_gpu.uses_pdl`` and overlaps dependent kernel launches with tail CTAs.
+    """
     is_single_out = not isinstance(out_shape, (tuple, list))
     out_specs = [out_shape] if is_single_out else list(out_shape)
     grid_names = _GRID_AXIS_NAMES[: len(grid)]
@@ -588,6 +623,21 @@ def mgpu_call(
         wg_kwargs["thread_name"] = "wg"
     if compiler_params is not None:
         wg_kwargs["compiler_params"] = compiler_params
+    use_pdl_wait = bool(pdl_wait and _is_hopper_or_newer())
+    use_pdl_launch = bool(pdl_launch and _is_hopper_or_newer())
+    if use_pdl_wait or use_pdl_launch:
+        _orig_kernel_fn = kernel_fn
+
+        def _pdl_kernel_fn(*k_refs):
+            if use_pdl_wait:
+                plgpu.griddepcontrol_wait()
+            _orig_kernel_fn(*k_refs)
+            if use_pdl_launch:
+                plgpu.griddepcontrol_launch_dependents()
+
+        eff_kernel_fn = _pdl_kernel_fn
+    else:
+        eff_kernel_fn = kernel_fn
 
     def caller(*args: Array) -> Any:
         if not aliases:
@@ -596,7 +646,7 @@ def mgpu_call(
             if scratch_tuple:
                 kwargs["scratch_types"] = scratch_tuple
             res = plgpu.kernel(
-                kernel_fn,
+                eff_kernel_fn,
                 out_type=out_type_arg,
                 grid=grid,
                 grid_names=grid_names,
@@ -636,7 +686,7 @@ def mgpu_call(
                     else state_refs[unaliased_pos[j]]
                     for j in range(len(out_specs))
                 ]
-                kernel_fn(*full_in_refs, *full_out_refs, *scratch_refs)
+                eff_kernel_fn(*full_in_refs, *full_out_refs, *scratch_refs)
 
             kwargs: dict[str, Any] = dict(wg_kwargs)
             if scratch_tuple:
@@ -1214,6 +1264,11 @@ def _ptx_rsqrt_approx(val: ir.Value) -> ir.Value:
     return mgpu.utils.inline_ptx("rsqrt.approx.ftz.f32 $0, $1;", val, result_types=ir.F32Type.get())
 
 
+def _ptx_sqrt_approx(val: ir.Value) -> ir.Value:
+    """Emit single-instruction SFU approximate square root ``sqrt.approx.f32``."""
+    return mgpu.utils.inline_ptx("sqrt.approx.f32 $0, $1;", val, result_types=ir.F32Type.get())
+
+
 def _ptx_lg2_approx(val: ir.Value) -> ir.Value:
     """Emit fast hardware approximate base-2 logarithm ``lg2.approx.ftz.f32``."""
     return mgpu.utils.inline_ptx("lg2.approx.ftz.f32 $0, $1;", val, result_types=ir.F32Type.get())
@@ -1594,6 +1649,48 @@ def _ptx_st_global_v4_f32(
         [g_ptr, v0, v1, v2, v3],
         "st.global.v4.f32 [$0], {$1, $2, $3, $4};",
         "l,f,f,f,f",
+        has_side_effects=True,
+    )
+
+
+def _ptx_st_global_v2_f32(
+    v0: ir.Value,
+    v1: ir.Value,
+    g_ir: ir.Value,
+    g_off_i64: ir.Value,
+) -> None:
+    """Emit 8-byte aligned ``st.global.v2.f32`` store."""
+    f32 = ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], f32, llvm.GEPNoWrapFlags.none
+    )
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [g_ptr, v0, v1],
+        "st.global.v2.f32 [$0], {$1, $2};",
+        "l,f,f",
+        has_side_effects=True,
+    )
+
+
+def _ptx_st_global_v2_i32(
+    v0: ir.Value,
+    v1: ir.Value,
+    g_ir: ir.Value,
+    g_off_i64: ir.Value,
+) -> None:
+    """Emit 8-byte aligned ``st.global.v2.b32`` store."""
+    i32 = ir.IntegerType.get_signless(32)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
+    )
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [g_ptr, v0, v1],
+        "st.global.v2.b32 [$0], {$1, $2};",
+        "l,r,r",
         has_side_effects=True,
     )
 

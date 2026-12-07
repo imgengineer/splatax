@@ -30,17 +30,22 @@ from ._mgpu import (
     _REF_RW,
     _REF_WO,
     _emit_atomic_add_elem,
+    _extract_splat,
     _ptx_bar_red_or_cta,
     _ptx_bar_warp_sync,
     _ptx_brev,
     _ptx_clz,
     _ptx_ex2_approx,
+    _ptx_ld_global_v2_f32,
     _ptx_popc,
+    _ptx_rcp_approx,
     _ptx_shfl_bfly_i32,
     _ptx_shfl_idx_i32,
     _ptx_vote_any,
     _ptx_vote_ballot,
     mgpu_call,
+    mgpu_planar_snake_2d,
+    mgpu_program_id,
     mgpu_zero_buffers,
 )
 from .isect import _bucket_pairs, _fill_tail_pallas, _radix_sort_pairs_pallas
@@ -299,7 +304,10 @@ def _isect_sparse_count_pallas(
         out_shape=jax.ShapeDtypeStruct((m_count,), jnp.int32),
         grid=(pl.cdiv(m_count, block),),
         num_threads=2,
+        uninit_outputs=True,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m2d_1d, rad_1d, img_1d, tile_to_at)
 
 
@@ -450,6 +458,8 @@ def _isect_sparse_emit_pallas(
         grid=(pl.cdiv(m_count, block),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m2d_1d, rad_1d, img_1d, tile_to_at, order, offsets_ord)
 
 
@@ -826,13 +836,15 @@ def _sparse_rast_fwd_pallas(
                                 if_g = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, g, c0_i32))
                                 with ir.InsertionPoint(if_g.then_block):
                                     gi = arith.index_cast(idx_ty, g)
-                                    g2 = arith.muli(gi, arith.constant(idx_ty, 2))
+                                    i64_ty = ir.IntegerType.get_signless(64)
+                                    g2_i64 = arith.shli(
+                                        arith.extsi(i64_ty, g), arith.constant(i64_ty, 1)
+                                    )
                                     g3 = arith.muli(gi, arith.constant(idx_ty, 3))
-                                    memref_d.store(memref_d.load(m2r, [g2]), s_attr, [tid_idx])
+                                    m2x, m2y = _ptx_ld_global_v2_f32(m2r, g2_i64)
+                                    memref_d.store(m2x, s_attr, [tid_idx])
                                     memref_d.store(
-                                        memref_d.load(
-                                            m2r, [arith.addi(g2, arith.constant(idx_ty, 1))]
-                                        ),
+                                        m2y,
                                         s_attr,
                                         [arith.addi(arith.constant(idx_ty, batch_sz), tid_idx)],
                                     )
@@ -1148,6 +1160,8 @@ def _sparse_rast_fwd_pallas(
         ),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(
         m2d_1d,
         con_1d,
@@ -1457,13 +1471,15 @@ def _sparse_rast_bwd_pallas(
                                 if_g = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, g, c0_i32))
                                 with ir.InsertionPoint(if_g.then_block):
                                     gi = arith.index_cast(idx_ty, g)
-                                    g2 = arith.muli(gi, arith.constant(idx_ty, 2))
+                                    i64_ty = ir.IntegerType.get_signless(64)
+                                    g2_i64 = arith.shli(
+                                        arith.extsi(i64_ty, g), arith.constant(i64_ty, 1)
+                                    )
                                     g3 = arith.muli(gi, arith.constant(idx_ty, 3))
-                                    memref_d.store(memref_d.load(m2r, [g2]), s_attr, [tid_idx])
+                                    m2x, m2y = _ptx_ld_global_v2_f32(m2r, g2_i64)
+                                    memref_d.store(m2x, s_attr, [tid_idx])
                                     memref_d.store(
-                                        memref_d.load(
-                                            m2r, [arith.addi(g2, arith.constant(idx_ty, 1))]
-                                        ),
+                                        m2y,
                                         s_attr,
                                         [arith.addi(arith.constant(idx_ty, batch_sz), tid_idx)],
                                     )
@@ -1650,7 +1666,7 @@ def _sparse_rast_bwd_pallas(
                                                 oma_raw,
                                                 c_min_oma,
                                             )
-                                            ra = arith.divf(c1_f, oma)
+                                            ra = _ptx_rcp_approx(oma)
                                             t_b = arith.mulf(cur_t, ra)
                                             fac = arith.mulf(alpha, t_b)
                                             va_term = arith.mulf(tf_vabg, ra)
@@ -1834,6 +1850,8 @@ def _sparse_rast_bwd_pallas(
         ),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(
         m2d_1d,
         con_1d,
@@ -2420,6 +2438,16 @@ def _contrib_dense_pallas(
         s_gid_ref,
         s_attr_ref,
     ):
+        raw_tg = mgpu_program_id(0)
+        if n_images == 1:
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, tiles_y, tiles_x, tile_width=8)
+            tile_global_arg = ty_s * jnp.int32(tiles_x) + tx_s
+        else:
+            ntpi_c = jnp.int32(tiles_x * tiles_y)
+            img_s = raw_tg // ntpi_c
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, tiles_y, tiles_x, tile_width=8)
+            tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tiles_x) + tx_s
+
         @plgpu.inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 5,
@@ -2429,10 +2457,13 @@ def _contrib_dense_pallas(
                 _REF_RW if use_gmem_topk else _REF_WO,
                 _REF_RW,
                 _REF_RW,
+                plgpu.Layout.WG_SPLAT,
             ),
             return_type=(),
         )
-        def _run(ctx, m2r, conr, opar, offr, fidr, ocntr, oalpr, oidr, owr, s_gid, s_attr):
+        def _run(
+            ctx, m2r, conr, opar, offr, fidr, ocntr, oalpr, oidr, owr, s_gid, s_attr, tile_g_fa
+        ):
             del ctx
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
@@ -2440,9 +2471,9 @@ def _contrib_dense_pallas(
             f32 = ir.F32Type.get()
 
             tid_idx = gpu_d.thread_id(gpu_d.Dimension.x)
-            tile_idx = gpu_d.block_id(gpu_d.Dimension.x)
+            tile_global = _extract_splat(tile_g_fa)
+            tile_idx = arith.index_cast(idx_ty, tile_global)
             tid_i32 = arith.index_cast(i32, tid_idx)
-            tile_global = arith.index_cast(i32, tile_idx)
 
             c0_i1 = arith.constant(i1, 0)
             c1_i1 = arith.constant(i1, 1)
@@ -2546,11 +2577,13 @@ def _contrib_dense_pallas(
                         if_g = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, g, c0_i32))
                         with ir.InsertionPoint(if_g.then_block):
                             gi = arith.index_cast(idx_ty, g)
-                            g2 = arith.muli(gi, arith.constant(idx_ty, 2))
+                            i64_ty = ir.IntegerType.get_signless(64)
+                            g2_i64 = arith.shli(arith.extsi(i64_ty, g), arith.constant(i64_ty, 1))
                             g3 = arith.muli(gi, arith.constant(idx_ty, 3))
-                            memref_d.store(memref_d.load(m2r, [g2]), s_attr, [tid_idx])
+                            m2x, m2y = _ptx_ld_global_v2_f32(m2r, g2_i64)
+                            memref_d.store(m2x, s_attr, [tid_idx])
                             memref_d.store(
-                                memref_d.load(m2r, [arith.addi(g2, arith.constant(idx_ty, 1))]),
+                                m2y,
                                 s_attr,
                                 [arith.addi(arith.constant(idx_ty, block_sz), tid_idx)],
                             )
@@ -2753,6 +2786,7 @@ def _contrib_dense_pallas(
             ow_ref,
             s_gid_ref,
             s_attr_ref,
+            tile_global_arg,
         )
 
     return mgpu_call(
@@ -2770,6 +2804,8 @@ def _contrib_dense_pallas(
         ),
         num_threads=num_threads,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m2d_1d, con_1d, opa_1d, offsets_1d, fids_1d)
 
 
@@ -3006,13 +3042,15 @@ def _contrib_sparse_pallas(
                                 if_g = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, g, c0_i32))
                                 with ir.InsertionPoint(if_g.then_block):
                                     gi = arith.index_cast(idx_ty, g)
-                                    g2 = arith.muli(gi, arith.constant(idx_ty, 2))
+                                    i64_ty = ir.IntegerType.get_signless(64)
+                                    g2_i64 = arith.shli(
+                                        arith.extsi(i64_ty, g), arith.constant(i64_ty, 1)
+                                    )
                                     g3 = arith.muli(gi, arith.constant(idx_ty, 3))
-                                    memref_d.store(memref_d.load(m2r, [g2]), s_attr, [tid_idx])
+                                    m2x, m2y = _ptx_ld_global_v2_f32(m2r, g2_i64)
+                                    memref_d.store(m2x, s_attr, [tid_idx])
                                     memref_d.store(
-                                        memref_d.load(
-                                            m2r, [arith.addi(g2, arith.constant(idx_ty, 1))]
-                                        ),
+                                        m2y,
                                         s_attr,
                                         [arith.addi(arith.constant(idx_ty, batch_sz), tid_idx)],
                                     )
@@ -3273,6 +3311,8 @@ def _contrib_sparse_pallas(
         ),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(
         m2d_1d,
         con_1d,
@@ -4327,6 +4367,8 @@ def _indices_in_range_pass_pallas(
         ),
         num_threads=num_threads,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(t_1d, m2d_1d, geom_1d, opa_1d, off_1d, fid_1d, pix_off_1d)
 
 

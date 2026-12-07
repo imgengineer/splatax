@@ -355,6 +355,8 @@ def selective_adam_pallas(
         input_output_aliases={0: 0, 2: 1, 3: 2},
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(
         param.astype(jnp.float32).reshape(-1),
         param_grad.astype(jnp.float32).reshape(-1),
@@ -571,6 +573,8 @@ def selective_adam_fused6_pallas(
         input_output_aliases=aliases,
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(
         *(params[i].astype(jnp.float32).reshape(-1) for i in active_ids),
         *(grads[i].astype(jnp.float32).reshape(-1) for i in active_ids),
@@ -660,6 +664,8 @@ def prep_scales_opacities_pallas(scales_raw: Array, opacities_raw: Array) -> tup
         grid=(pl.cdiv(n_sc, block),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(sc_flat, op_flat)
     return osc.reshape(scales_raw.shape), oop.reshape(opacities_raw.shape)
 
@@ -1725,6 +1731,8 @@ def selective_adam_trainer_tail_pallas(
         scratch_types=tuple(scratch_list),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(*flat_args)
 
     p_outs, m_outs, v_outs = [], [], []

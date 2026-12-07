@@ -31,6 +31,7 @@ from ._mgpu import (
     _emit_atomic_add_elem,
     _emit_atomic_add_v2_f32,
     _extract_splat,
+    _is_blackwell,
     _mlir_flush_chunk_grads_packed,
     _mlir_warp_reduce_store_packed,
     _ptx_abs,
@@ -42,13 +43,16 @@ from ._mgpu import (
     _ptx_cp_async_commit,
     _ptx_cp_async_wait_all,
     _ptx_ex2_approx,
+    _ptx_ld_global_v2_f32,
     _ptx_ld_shared_f32,
     _ptx_ld_shared_i32,
     _ptx_ld_shared_v4_f32,
     _ptx_lg2_approx,
     _ptx_rcp_approx,
     _ptx_redux_max_s32,
+    _ptx_sqrt_approx,
     _ptx_st_global_v4_f32,
+    _ptx_st_global_v8_f32,
     _ptx_st_shared_f32,
     _ptx_st_shared_i32,
     _ptx_vote_any,
@@ -62,6 +66,7 @@ from ._mgpu import (
     mgpu_flush_smem_atomics,
     mgpu_full,
     mgpu_load,
+    mgpu_planar_snake_2d,
     mgpu_prefetch_chunk_to_smem,
     mgpu_program_id,
     mgpu_smem_load_scalar,
@@ -107,21 +112,23 @@ def _mlir_reaches_rect(
 
     cc = arith.mulf(c0, c2)
     det = arith.subf(cc, arith.mulf(c1, c1))
-    inv = arith.divf(c1_f, det)
+    # Conservative culling already carries 2e-3 relative margin >> 1-ULP SFU approx error.
+    inv = _ptx_rcp_approx(det)
     s2_num = math_d.fma(
         arith.constant(f32, float(2.0 * math.log(2.0))),
         _ptx_lg2_approx(arith.mulf(op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD)))),
         arith.constant(f32, float(2.0 * _CULL_SIGMA_ABS)),
     )
     s2_den = math_d.fma(arith.constant(f32, float(-_CULL_SIGMA_REL)), arith.mulf(cc, inv), c1_f)
-    s2 = arith.divf(s2_num, s2_den)
+    s2 = arith.mulf(s2_num, _ptx_rcp_approx(s2_den))
+    s2_inv = arith.mulf(s2, inv)
     rx = math_d.fma(
-        math_d.sqrt(arith.mulf(arith.mulf(s2, c2), inv)),
+        _ptx_sqrt_approx(arith.mulf(s2_inv, c2)),
         arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
         arith.constant(f32, float(hx + _CULL_EXTENT_ABS)),
     )
     ry = math_d.fma(
-        math_d.sqrt(arith.mulf(arith.mulf(s2, c0), inv)),
+        _ptx_sqrt_approx(arith.mulf(s2_inv, c0)),
         arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
         arith.constant(f32, float(hy + _CULL_EXTENT_ABS)),
     )
@@ -188,6 +195,8 @@ def _pack_aos_3dgs_pallas(
     if m_count <= 0:
         return jnp.zeros((1,), dtype=jnp.float32)
 
+    use_bw_v8 = bool(_is_blackwell() and aos_stride % 8 == 0)
+
     def kernel(m2d_ref, con_ref, col_ref, opa_ref, out_ref):
         block_id_arg = mgpu_program_id(0)
 
@@ -218,13 +227,12 @@ def _pack_aos_3dgs_pallas(
             if_in = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, i_i32, c_m))
             with ir.InsertionPoint(if_in.then_block):
                 gi = arith.index_cast(idx_ty, i_i32)
-                g2 = arith.muli(gi, arith.constant(idx_ty, 2))
+                g2_i64 = arith.shli(arith.extsi(i64, i_i32), arith.constant(i64, 1))
                 gb_i64 = arith.muli(arith.extsi(i64, i_i32), arith.constant(i64, aos_stride))
                 g3 = arith.muli(gi, arith.constant(idx_ty, 3))
                 gc = gi if cdim == 1 else arith.muli(gi, arith.constant(idx_ty, cdim))
 
-                mx = memref_d.load(m2d_ir, [g2])
-                my = memref_d.load(m2d_ir, [arith.addi(g2, arith.constant(idx_ty, 1))])
+                mx, my = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
                 c0 = memref_d.load(con_ir, [g3])
                 c1 = memref_d.load(con_ir, [arith.addi(g3, arith.constant(idx_ty, 1))])
                 c2 = memref_d.load(con_ir, [arith.addi(g3, arith.constant(idx_ty, 2))])
@@ -238,18 +246,25 @@ def _pack_aos_3dgs_pallas(
                 vals: list[ir.Value] = [mx, my, c0, c1, c2, op, *cols]
                 while len(vals) < aos_stride:
                     vals.append(c0_f32)
-                for v_i in range(aos_stride // 4):
-                    off_i64 = (
-                        gb_i64 if v_i == 0 else arith.addi(gb_i64, arith.constant(i64, v_i * 4))
-                    )
-                    _ptx_st_global_v4_f32(
-                        vals[v_i * 4],
-                        vals[v_i * 4 + 1],
-                        vals[v_i * 4 + 2],
-                        vals[v_i * 4 + 3],
-                        out_ir,
-                        off_i64,
-                    )
+                if use_bw_v8:
+                    for v_i in range(aos_stride // 8):
+                        off_i64 = (
+                            gb_i64 if v_i == 0 else arith.addi(gb_i64, arith.constant(i64, v_i * 8))
+                        )
+                        _ptx_st_global_v8_f32(*vals[v_i * 8 : v_i * 8 + 8], out_ir, off_i64)
+                else:
+                    for v_i in range(aos_stride // 4):
+                        off_i64 = (
+                            gb_i64 if v_i == 0 else arith.addi(gb_i64, arith.constant(i64, v_i * 4))
+                        )
+                        _ptx_st_global_v4_f32(
+                            vals[v_i * 4],
+                            vals[v_i * 4 + 1],
+                            vals[v_i * 4 + 2],
+                            vals[v_i * 4 + 3],
+                            out_ir,
+                            off_i64,
+                        )
                 scf.yield_([])
 
         _pack(m2d_ref, con_ref, col_ref, opa_ref, out_ref, block_id_arg)
@@ -260,6 +275,8 @@ def _pack_aos_3dgs_pallas(
         grid=(pl.cdiv(m_count, 256),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m2d_1d, con_1d, col_1d, opa_1d)
 
 
@@ -323,7 +340,15 @@ def _backward_3dgs_pallas_fused(
         ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro + n_grad_bufs : n_ro + 2 * n_grad_bufs]
         scratch_refs = k_args[n_ro + 2 * n_grad_bufs :]
-        tile_global_arg = mgpu_program_id(0)
+        raw_tg = mgpu_program_id(0)
+        if n_imgs == 1:
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
+            tile_global_arg = ty_s * jnp.int32(tw) + tx_s
+        else:
+            ntpi_c = jnp.int32(num_tiles_per_img)
+            img_s = raw_tg // ntpi_c
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
+            tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
 
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
@@ -963,7 +988,10 @@ def _backward_3dgs_pallas_fused(
                                     c2_attr = _ld_attr(4)
                                     op_attr = _ld_attr(5)
                                     dy = arith.subf(my, py_f)
-                                    t_yy = arith.mulf(c2_attr, arith.mulf(dy, dy))
+                                    half_tyy = arith.mulf(
+                                        arith.mulf(c05_f32, c2_attr), arith.mulf(dy, dy)
+                                    )
+                                    half_c0 = arith.mulf(c05_f32, c0_attr)
                                     c1_dy = arith.mulf(c1_attr, dy)
                                     dx0 = arith.subf(mx, px0_f)
                                     dx_ps = (dx0, arith.subf(dx0, c1_f32))
@@ -984,12 +1012,7 @@ def _backward_3dgs_pallas_fused(
                                         cur_b = b_pair[p]
                                         dx_p = dx_ps[p]
                                         sig_p = math_d.fma(
-                                            c1_dy,
-                                            dx_p,
-                                            arith.mulf(
-                                                c05_f32,
-                                                math_d.fma(c0_attr, arith.mulf(dx_p, dx_p), t_yy),
-                                            ),
+                                            math_d.fma(half_c0, dx_p, c1_dy), dx_p, half_tyy
                                         )
                                         vis_p = _ptx_ex2_approx(arith.mulf(c_neg_log2e, sig_p))
                                         ra_p = arith.mulf(op_attr, vis_p)
@@ -1367,6 +1390,8 @@ def _backward_3dgs_pallas_fused(
         input_output_aliases={n_ro + i: i for i in range(n_grad_bufs)},
         scratch_types=tuple(scratch_list),
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(*ro_arrays, *zero_bufs)
     gm, gc, gcol, gop = res[:4]
     cur_r = 4
@@ -1418,7 +1443,15 @@ def _forward_3dgs_pallas_fused(
         ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro : n_ro + n_wo]
         scratch_refs = k_args[n_ro + n_wo :]
-        tile_global_arg = mgpu_program_id(0)
+        raw_tg = mgpu_program_id(0)
+        if n_imgs == 1:
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
+            tile_global_arg = ty_s * jnp.int32(tw) + tx_s
+        else:
+            ntpi_c = jnp.int32(num_tiles_per_img)
+            img_s = raw_tg // ntpi_c
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
+            tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
 
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
@@ -2035,6 +2068,8 @@ def _forward_3dgs_pallas_fused(
         scratch_types=scratch_types,
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m2d_1d, con_1d, col_1d, opa_1d, off_1d, fid_1d, bg_1d, msk_1d, pc_1d, packed_1d)
 
 

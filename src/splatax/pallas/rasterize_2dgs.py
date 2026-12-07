@@ -31,6 +31,7 @@ from ._mgpu import (
     _emit_atomic_add_elem,
     _emit_atomic_add_v2_f32,
     _extract_splat,
+    _is_blackwell,
     _mlir_reduce_bg_and_last,
     _mlir_warp_reduce_store_packed,
     _ptx_abs,
@@ -40,10 +41,12 @@ from ._mgpu import (
     _ptx_cp_async_commit,
     _ptx_cp_async_wait_all,
     _ptx_ex2_approx,
+    _ptx_ld_global_v2_f32,
     _ptx_ld_shared_f32,
     _ptx_ld_shared_i32,
     _ptx_rcp_approx,
     _ptx_st_global_v4_f32,
+    _ptx_st_global_v8_f32,
     _ptx_st_shared_f32,
     _ptx_st_shared_i32,
     _ptx_vote_any,
@@ -56,6 +59,7 @@ from ._mgpu import (
     mgpu_flush_smem_atomics,
     mgpu_full,
     mgpu_load,
+    mgpu_planar_snake_2d,
     mgpu_prefetch_chunk_to_smem,
     mgpu_program_id,
     mgpu_smem_load_scalar,
@@ -149,6 +153,8 @@ def _pack_aos_2dgs_pallas(
     if m_count <= 0:
         return jnp.zeros((1,), dtype=jnp.float32)
 
+    use_bw_v8 = bool(_is_blackwell() and aos_stride % 8 == 0)
+
     def kernel(m2d_ref, rt_ref, col_ref, opa_ref, nor_ref, out_ref):
         block_id_arg = mgpu_program_id(0)
 
@@ -175,7 +181,7 @@ def _pack_aos_2dgs_pallas(
                 gi = arith.index_cast(idx_ty, i_i32)
                 gb_i64 = arith.muli(arith.extsi(i64, i_i32), arith.constant(i64, aos_stride))
                 g9 = arith.muli(gi, arith.constant(idx_ty, 9))
-                g2 = arith.muli(gi, arith.constant(idx_ty, 2))
+                g2_i64 = arith.shli(arith.extsi(i64, i_i32), arith.constant(i64, 1))
                 g3 = arith.muli(gi, arith.constant(idx_ty, 3))
                 gc = gi if cdim == 1 else arith.muli(gi, arith.constant(idx_ty, cdim))
 
@@ -185,8 +191,7 @@ def _pack_aos_2dgs_pallas(
                     )
                     for j in range(9)
                 ]
-                mx_v = memref_d.load(m2d_ir, [g2])
-                my_v = memref_d.load(m2d_ir, [arith.addi(g2, arith.constant(idx_ty, 1))])
+                mx_v, my_v = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
                 vals: list[ir.Value] = (
                     list(_mlir_compute_cofactors(*rt_vals, mx_v, my_v))
                     if precompute_cofactors
@@ -210,18 +215,25 @@ def _pack_aos_2dgs_pallas(
                     )
                 while len(vals) < aos_stride:
                     vals.append(c0_f32)
-                for v_i in range(aos_stride // 4):
-                    off_i64 = (
-                        gb_i64 if v_i == 0 else arith.addi(gb_i64, arith.constant(i64, v_i * 4))
-                    )
-                    _ptx_st_global_v4_f32(
-                        vals[v_i * 4],
-                        vals[v_i * 4 + 1],
-                        vals[v_i * 4 + 2],
-                        vals[v_i * 4 + 3],
-                        out_ir,
-                        off_i64,
-                    )
+                if use_bw_v8:
+                    for v_i in range(aos_stride // 8):
+                        off_i64 = (
+                            gb_i64 if v_i == 0 else arith.addi(gb_i64, arith.constant(i64, v_i * 8))
+                        )
+                        _ptx_st_global_v8_f32(*vals[v_i * 8 : v_i * 8 + 8], out_ir, off_i64)
+                else:
+                    for v_i in range(aos_stride // 4):
+                        off_i64 = (
+                            gb_i64 if v_i == 0 else arith.addi(gb_i64, arith.constant(i64, v_i * 4))
+                        )
+                        _ptx_st_global_v4_f32(
+                            vals[v_i * 4],
+                            vals[v_i * 4 + 1],
+                            vals[v_i * 4 + 2],
+                            vals[v_i * 4 + 3],
+                            out_ir,
+                            off_i64,
+                        )
                 scf.yield_([])
 
         _pack(m2d_ref, rt_ref, col_ref, opa_ref, nor_ref, out_ref, block_id_arg)
@@ -232,6 +244,8 @@ def _pack_aos_2dgs_pallas(
         grid=(pl.cdiv(m_count, 256),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m2d_1d, rt_1d, col_1d, opa_1d, nor_1d)
 
 
@@ -308,7 +322,15 @@ def _backward_2dgs_pallas_fused(
         ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro + n_grad_bufs : n_ro + 2 * n_grad_bufs]
         scratch_refs = k_args[n_ro + 2 * n_grad_bufs :]
-        tile_global_arg = mgpu_program_id(0)
+        raw_tg = mgpu_program_id(0)
+        if n_imgs == 1:
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
+            tile_global_arg = ty_s * jnp.int32(tw) + tx_s
+        else:
+            ntpi_c = jnp.int32(num_tiles_per_img)
+            img_s = raw_tg // ntpi_c
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
+            tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
 
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
@@ -1587,6 +1609,8 @@ def _backward_2dgs_pallas_fused(
         input_output_aliases={n_ro + i: i for i in range(n_grad_bufs)},
         scratch_types=tuple(scratch_list),
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(*ro_arrays, *zero_bufs)
     gm, grt, gcol, gop, gnor, gden = res[:6]
     gbg = res[6] if has_bg else jnp.zeros((1,), dtype=jnp.float32)
@@ -1637,7 +1661,15 @@ def _forward_2dgs_pallas_fused(
         ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro : n_ro + n_out]
         scratch_refs = k_args[n_ro + n_out :]
-        tile_global_arg = mgpu_program_id(0)
+        raw_tg = mgpu_program_id(0)
+        if n_imgs == 1:
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
+            tile_global_arg = ty_s * jnp.int32(tw) + tx_s
+        else:
+            ntpi_c = jnp.int32(num_tiles_per_img)
+            img_s = raw_tg // ntpi_c
+            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
+            tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
 
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
@@ -2413,6 +2445,8 @@ def _forward_2dgs_pallas_fused(
         scratch_types=scratch_types,
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m2d_1d, rt_1d, col_1d, opa_1d, nor_1d, off_1d, fid_1d, bg_1d, msk_1d, pc_1d, packed_1d)
 
 

@@ -16,17 +16,19 @@ from jaxlib.mlir.dialects import memref as memref_d
 
 from ._mgpu import (
     _emit_atomic_add_elem,
+    _extract_splat,
     _ptx_abs,
     _ptx_cp_async_4_u32,
     _ptx_cp_async_commit,
     _ptx_cp_async_wait_all,
     _ptx_ld_shared_f32,
     _ptx_rcp_approx,
-    _ptx_st_global_cs_f32,
     _ptx_st_shared_f32,
     _smem_addr_u32,
     _smem_base_u32,
     mgpu_call,
+    mgpu_planar_snake_2d,
+    mgpu_program_id,
 )
 
 _GAUSS = (
@@ -88,6 +90,8 @@ def _single_pass_fused_loss_pallas(
 
     def kernel(p_ref, t_ref, l_in_ref, loss_ref, grad_ref, first_sm, second_sm, wloss_sm):
         del l_in_ref
+        # 2D L2-friendly snake tiling across (gy_tiles, gx_tiles) maximizes 20-row halo reuse.
+        by_arg, bx_arg = mgpu_planar_snake_2d(mgpu_program_id(0), gy_tiles, gx_tiles, tile_width=8)
 
         @plgpu.inline_mgpu(
             arg_types=(
@@ -98,10 +102,12 @@ def _single_pass_fused_loss_pallas(
                 plgpu.RefType(),
                 plgpu.RefType(),
                 plgpu.RefType(),
+                plgpu.Layout.WG_SPLAT,
+                plgpu.Layout.WG_SPLAT,
             ),
             return_type=(),
         )
-        def _run_loss(ctx, pr, tr, loss_r, gr, s_first, s_second, s_wl):
+        def _run_loss(ctx, pr, tr, loss_r, gr, s_first, s_second, s_wl, bx_fa, by_fa):
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
@@ -109,8 +115,8 @@ def _single_pass_fused_loss_pallas(
             f32 = ir.F32Type.get()
 
             tid = gpu_d.thread_id(gpu_d.Dimension.x)
-            bx = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
-            by = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.y))
+            bx = _extract_splat(bx_fa)
+            by = _extract_splat(by_fa)
             tid_i32 = arith.index_cast(i32, tid)
             warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
             lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
@@ -339,19 +345,17 @@ def _single_pass_fused_loss_pallas(
                         mxmy = arith.mulf(mx, my)
                         a_d = arith.addf(arith.addf(mx2, my2), c_c1)
                         b_d = arith.addf(arith.addf(arith.subf(xx, mx2), arith.subf(yy, my2)), c_c2)
-                        cc_n = arith.addf(arith.mulf(c2_f32, mxmy), c_c1)
-                        dd_n = arith.addf(arith.mulf(c2_f32, arith.subf(xy, mxmy)), c_c2)
+                        cc_n = math_d.fma(c2_f32, mxmy, c_c1)
+                        dd_n = math_d.fma(c2_f32, arith.subf(xy, mxmy), c_c2)
                         inv_a = _ptx_rcp_approx(a_d)
                         inv_b = _ptx_rcp_approx(b_d)
                         inv_ab = arith.mulf(inv_a, inv_b)
                         ssim_v = arith.mulf(arith.mulf(cc_n, dd_n), inv_ab)
                         w_ab = arith.mulf(inv_ab, c_wt)
                         w_ssim = arith.mulf(ssim_v, c_wt)
-                        p0_raw = arith.addf(
-                            arith.mulf(
-                                arith.mulf(arith.mulf(c2_f32, my), arith.subf(dd_n, cc_n)),
-                                w_ab,
-                            ),
+                        p0_raw = math_d.fma(
+                            arith.mulf(arith.mulf(c2_f32, my), arith.subf(dd_n, cc_n)),
+                            w_ab,
                             arith.mulf(
                                 arith.mulf(arith.mulf(c2_f32, mx), w_ssim),
                                 arith.subf(inv_b, inv_a),
@@ -486,17 +490,20 @@ def _single_pass_fused_loss_pallas(
                         sgn = arith.select(
                             arith.cmpf(arith.CmpFPredicate.OLT, av, bv), cm1_f32, gt_s
                         )
-                        g_val = arith.addf(
-                            arith.addf(
-                                arith.addf(s0_a[r], arith.mulf(arith.mulf(c2_f32, av), s1_a[r])),
-                                arith.mulf(bv, s2_a[r]),
+                        g_val = math_d.fma(
+                            c_l1s,
+                            sgn,
+                            math_d.fma(
+                                bv,
+                                s2_a[r],
+                                math_d.fma(arith.mulf(c2_f32, av), s1_a[r], s0_a[r]),
                             ),
-                            arith.mulf(c_l1s, sgn),
                         )
                         g_off = arith.addi(
                             arith.muli(arith.addi(arith.muli(py_out, c_w), px_out), c3_i32), c_ch
                         )
-                        _ptx_st_global_cs_f32(g_val, gr, arith.index_cast(idx_ty, g_off))
+                        # Keep image grad write-back cached in L2 for immediate rasterize_bwd read.
+                        memref_d.store(g_val, gr, [arith.index_cast(idx_ty, g_off)])
                         scf.yield_([math_d.fma(c08_f32, l1_v, loss_ch_end)])
                     with ir.InsertionPoint(if_wr.else_block):
                         scf.yield_([loss_ch_end])
@@ -521,7 +528,7 @@ def _single_pass_fused_loss_pallas(
                 _emit_atomic_add_elem(loss_r, c0_i32, arith.mulf(tot, c_invs), True)
                 scf.yield_([])
 
-        _run_loss(p_ref, t_ref, loss_ref, grad_ref, first_sm, second_sm, wloss_sm)
+        _run_loss(p_ref, t_ref, loss_ref, grad_ref, first_sm, second_sm, wloss_sm, bx_arg, by_arg)
 
     return mgpu_call(
         kernel,
@@ -529,7 +536,7 @@ def _single_pass_fused_loss_pallas(
             jax.ShapeDtypeStruct((1,), jnp.float32),
             jax.ShapeDtypeStruct((height * width * 3,), jnp.float32),
         ),
-        grid=(gy_tiles, gx_tiles),
+        grid=(gy_tiles * gx_tiles,),
         input_output_aliases={2: 0},
         uninit_outputs=True,
         scratch_types=(
@@ -539,6 +546,8 @@ def _single_pass_fused_loss_pallas(
         ),
         num_threads=2,
         compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
+        pdl_wait=True,
+        pdl_launch=True,
     )(pred_1d, tgt_1d, loss_zero)
 
 

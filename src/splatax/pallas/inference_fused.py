@@ -51,6 +51,7 @@ from ._mgpu import (
     _ptx_lg2_approx,
     _ptx_rcp_approx,
     _ptx_rsqrt_approx,
+    _ptx_sqrt_approx,
     _ptx_st_global_cs_v8_f32,
     _ptx_st_global_v4_f32,
     _ptx_st_global_v8_f32,
@@ -60,6 +61,7 @@ from ._mgpu import (
     _smem_addr_u32,
     _smem_base_u32,
     mgpu_call,
+    mgpu_planar_snake_2d,
     mgpu_program_id,
 )
 
@@ -371,21 +373,23 @@ def _mlir_reaches_rect(
 
     cc = arith.mulf(c0, c2)
     det = arith.subf(cc, arith.mulf(c1, c1))
-    inv = arith.divf(c1_f, det)
+    # Conservative culling already carries 2e-3 relative margin >> 1-ULP SFU approx error.
+    inv = _ptx_rcp_approx(det)
     s2_num = math_d.fma(
         arith.constant(f32, float(2.0 * math.log(2.0))),
         _ptx_lg2_approx(arith.mulf(op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD)))),
         arith.constant(f32, float(2.0 * _CULL_SIGMA_ABS)),
     )
     s2_den = math_d.fma(arith.constant(f32, float(-_CULL_SIGMA_REL)), arith.mulf(cc, inv), c1_f)
-    s2 = arith.divf(s2_num, s2_den)
+    s2 = arith.mulf(s2_num, _ptx_rcp_approx(s2_den))
+    s2_inv = arith.mulf(s2, inv)
     rx = math_d.fma(
-        math_d.sqrt(arith.mulf(arith.mulf(s2, c2), inv)),
+        _ptx_sqrt_approx(arith.mulf(s2_inv, c2)),
         arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
         arith.constant(f32, float(hx + _CULL_EXTENT_ABS)),
     )
     ry = math_d.fma(
-        math_d.sqrt(arith.mulf(arith.mulf(s2, c0), inv)),
+        _ptx_sqrt_approx(arith.mulf(s2_inv, c0)),
         arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
         arith.constant(f32, float(hy + _CULL_EXTENT_ABS)),
     )
@@ -807,13 +811,15 @@ def infer_proj_sh_pallas(
                         rz2 = arith.mulf(rz, rz)
                         wf = arith.constant(f32, float(width_i))
                         hf = arith.constant(f32, float(height_i))
-                        tan_fovx = arith.divf(arith.constant(f32, 0.5 * width_i), fx)
-                        tan_fovy = arith.divf(arith.constant(f32, 0.5 * height_i), fy)
+                        inv_fx = arith.divf(c1_f, fx)
+                        inv_fy = arith.divf(c1_f, fy)
+                        tan_fovx = arith.mulf(arith.constant(f32, 0.5 * width_i), inv_fx)
+                        tan_fovy = arith.mulf(arith.constant(f32, 0.5 * height_i), inv_fy)
                         c03_f = arith.constant(f32, 0.3)
-                        lim_xp = math_d.fma(c03_f, tan_fovx, arith.divf(arith.subf(wf, cx), fx))
-                        lim_xn = math_d.fma(c03_f, tan_fovx, arith.divf(cx, fx))
-                        lim_yp = math_d.fma(c03_f, tan_fovy, arith.divf(arith.subf(hf, cy), fy))
-                        lim_yn = math_d.fma(c03_f, tan_fovy, arith.divf(cy, fy))
+                        lim_xp = math_d.fma(c03_f, tan_fovx, arith.mulf(arith.subf(wf, cx), inv_fx))
+                        lim_xn = math_d.fma(c03_f, tan_fovx, arith.mulf(cx, inv_fx))
+                        lim_yp = math_d.fma(c03_f, tan_fovy, arith.mulf(arith.subf(hf, cy), inv_fy))
+                        lim_yn = math_d.fma(c03_f, tan_fovy, arith.mulf(cy, inv_fy))
                         rx_r = arith.mulf(tx, rz)
                         ry_r = arith.mulf(ty, rz)
                         tx_c = arith.mulf(tz, _fmin(_fmax(rx_r, arith.negf(lim_xn)), lim_xp))
@@ -1296,6 +1302,7 @@ def infer_proj_sh_pallas(
         grid=(pl.cdiv(n_gauss, block),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_launch=True,
     )(means_1d, qso_1d, vm_1d, k_1d, *extra_in)
 
     return (
@@ -1399,8 +1406,8 @@ def infer_rasterize_macro16_pallas(
     if n_isects > 0:
         if use_aos:
             scratch_types: tuple[object, ...] = (
-                plgpu.SMEM((2 * 32,), jnp.int32),
-                plgpu.SMEM((2 * 32 * 8,), jnp.float32),
+                plgpu.SMEM((2 * 64,), jnp.int32),
+                plgpu.SMEM((2 * 64 * 8,), jnp.float32),
             )
         else:
             scratch_types = (
@@ -1414,7 +1421,8 @@ def infer_rasterize_macro16_pallas(
         in_refs = k_refs[:n_in]
         out_refs = k_refs[n_in : n_in + n_out]
         smem_refs = k_refs[n_in + n_out :]
-        macro_arg = mgpu_program_id(0)
+        my_s, mx_s = mgpu_planar_snake_2d(mgpu_program_id(0), mh, mw, tile_width=8)
+        macro_arg = my_s * jnp.int32(mw) + mx_s
 
         @plgpu.inline_mgpu(
             arg_types=(
@@ -1526,42 +1534,41 @@ def infer_rasterize_macro16_pallas(
                         s_gid_ir, s_aos_ir = smems_ir[0], smems_ir[1]
                         b_gid = _smem_base_u32(s_gid_ir)
                         b_aos = _smem_base_u32(s_aos_ir)
-                        c32_i32 = arith.constant(i32, 32)
+                        c64_i32 = arith.constant(i32, 64)
                         c8_i32 = arith.constant(i32, 8)
-                        w4_i32 = arith.shli(warp, arith.constant(i32, 2))
+                        half_w = arith.shrui(warp, c1_i32)
+                        vec_w = arith.andi(warp, c1_i32)
+                        vec4_i32 = arith.shli(vec_w, arith.constant(i32, 2))
+                        local_k_load = arith.addi(arith.shli(half_w, arith.constant(i32, 5)), lane)
 
                         def _issue_aos_chunk(buf_slot: ir.Value, b_start: ir.Value) -> None:
-                            buf_off = arith.muli(buf_slot, c32_i32)
-                            if_w2 = scf.IfOp(
-                                arith.cmpi(arith.CmpIPredicate.slt, warp, arith.constant(i32, 2))
-                            )
-                            with ir.InsertionPoint(if_w2.then_block):
-                                g_pos = arith.addi(b_start, lane)
-                                p_valid = arith.cmpi(arith.CmpIPredicate.slt, g_pos, end)
-                                if_pv = scf.IfOp(p_valid, [i32], has_else=True)
-                                with ir.InsertionPoint(if_pv.then_block):
-                                    scf.yield_(
-                                        [memref_d.load(fid_ir, [arith.index_cast(idx_ty, g_pos)])]
-                                    )
-                                with ir.InsertionPoint(if_pv.else_block):
-                                    scf.yield_([cm1_i32])
-                                p_gid = if_pv.results[0]
-                                s_slot_i32 = arith.addi(buf_off, lane)
-                                if_w0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp, c0_i32))
-                                with ir.InsertionPoint(if_w0.then_block):
-                                    _ptx_st_shared_i32(p_gid, _smem_addr_u32(b_gid, s_slot_i32, 2))
-                                    scf.yield_([])
-                                if_pg = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, p_gid, c0_i32))
-                                with ir.InsertionPoint(if_pg.then_block):
-                                    s_off_i32 = arith.addi(arith.muli(s_slot_i32, c8_i32), w4_i32)
-                                    g_off = arith.addi(
-                                        arith.muli(arith.extsi(i64, p_gid), arith.constant(i64, 8)),
-                                        arith.extsi(i64, w4_i32),
-                                    )
-                                    _ptx_cp_async_16_u32(
-                                        _smem_addr_u32(b_aos, s_off_i32, 2), aos_ir, g_off
-                                    )
-                                    scf.yield_([])
+                            # All 4 warps cooperate to load 64 x 32B AoS rows (halves CTA barriers!).
+                            buf_off = arith.muli(buf_slot, c64_i32)
+                            g_pos = arith.addi(b_start, local_k_load)
+                            p_valid = arith.cmpi(arith.CmpIPredicate.slt, g_pos, end)
+                            if_pv = scf.IfOp(p_valid, [i32], has_else=True)
+                            with ir.InsertionPoint(if_pv.then_block):
+                                scf.yield_(
+                                    [memref_d.load(fid_ir, [arith.index_cast(idx_ty, g_pos)])]
+                                )
+                            with ir.InsertionPoint(if_pv.else_block):
+                                scf.yield_([cm1_i32])
+                            p_gid = if_pv.results[0]
+                            s_slot_i32 = arith.addi(buf_off, local_k_load)
+                            if_v0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, vec_w, c0_i32))
+                            with ir.InsertionPoint(if_v0.then_block):
+                                _ptx_st_shared_i32(p_gid, _smem_addr_u32(b_gid, s_slot_i32, 2))
+                                scf.yield_([])
+                            if_pg = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, p_gid, c0_i32))
+                            with ir.InsertionPoint(if_pg.then_block):
+                                s_off_i32 = arith.addi(arith.muli(s_slot_i32, c8_i32), vec4_i32)
+                                g_off = arith.addi(
+                                    arith.muli(arith.extsi(i64, p_gid), arith.constant(i64, 8)),
+                                    arith.extsi(i64, vec4_i32),
+                                )
+                                _ptx_cp_async_16_u32(
+                                    _smem_addr_u32(b_aos, s_off_i32, 2), aos_ir, g_off
+                                )
                                 scf.yield_([])
                             _ptx_cp_async_commit()
 
@@ -1600,163 +1607,180 @@ def infer_rasterize_macro16_pallas(
                         with ir.InsertionPoint(w_after):
                             b_start = w_after.arguments[0]
                             cur_buf = w_after.arguments[1]
-                            wa_w = w_after.arguments[3]
-                            pstate_w = list(w_after.arguments[4:])
+                            wa_cur_h = w_after.arguments[3]
+                            pstate_cur_h = list(w_after.arguments[4:])
 
                             nxt_buf = arith.subi(c1_i32, cur_buf)
-                            next_start = arith.addi(b_start, c32_i32)
+                            next_start = arith.addi(b_start, c64_i32)
                             has_next = arith.cmpi(arith.CmpIPredicate.slt, next_start, end)
                             if_hn = scf.IfOp(has_next)
                             with ir.InsertionPoint(if_hn.then_block):
                                 _issue_aos_chunk(nxt_buf, next_start)
                                 scf.yield_([])
 
-                            cur_off_i32 = arith.muli(cur_buf, c32_i32)
-                            if_wa = scf.IfOp(wa_w, pix_tys, has_else=True)
-                            with ir.InsertionPoint(if_wa.then_block):
-                                slot_l_i32 = arith.addi(cur_off_i32, lane)
-                                g_c = _ptx_ld_shared_i32(_smem_addr_u32(b_gid, slot_l_i32, 2))
-                                is_sent = arith.cmpi(arith.CmpIPredicate.slt, g_c, c0_i32)
-                                if_ns = scf.IfOp(is_sent, [i1], has_else=True)
-                                with ir.InsertionPoint(if_ns.then_block):
-                                    scf.yield_([c0_i1])
-                                with ir.InsertionPoint(if_ns.else_block):
-                                    sb_c_u32 = _smem_addr_u32(
-                                        b_aos, arith.muli(slot_l_i32, c8_i32), 2
-                                    )
-                                    op_c = _ptx_ld_shared_f32(sb_c_u32, 20)
-                                    if_opc = scf.IfOp(
-                                        arith.cmpf(arith.CmpFPredicate.OGE, op_c, c_athr),
-                                        [i1],
-                                        has_else=True,
-                                    )
-                                    with ir.InsertionPoint(if_opc.then_block):
-                                        mx_c, my_c, c0_c, c1_c = _ptx_ld_shared_v4_f32(sb_c_u32, 0)
-                                        c2_c = _ptx_ld_shared_f32(sb_c_u32, 16)
-                                        max_sig = math_d.fma(
-                                            _ptx_lg2_approx(arith.mulf(op_c, c_inv_athr)),
-                                            c_ln2,
-                                            c_1e3,
-                                        )
-                                        c1_inv_c0 = arith.mulf(
-                                            c1_c, _ptx_rcp_approx(_fmax(c0_c, c_1e12))
-                                        )
-                                        c1_inv_c2 = arith.mulf(
-                                            c1_c, _ptx_rcp_approx(_fmax(c2_c, c_1e12))
-                                        )
-                                        ms = _mlir_subtile_min_sigma(
-                                            mx_c,
-                                            my_c,
-                                            c0_c,
-                                            c1_c,
-                                            c2_c,
-                                            c1_inv_c0,
-                                            c1_inv_c2,
-                                            my_x_lo,
-                                            my_x_hi,
-                                            my_y_lo,
-                                            my_y_hi,
-                                        )
-                                        scf.yield_(
-                                            [arith.cmpf(arith.CmpFPredicate.OLE, ms, max_sig)]
-                                        )
-                                    with ir.InsertionPoint(if_opc.else_block):
+                            cur_off_i32 = arith.muli(cur_buf, c64_i32)
+                            for half_i in range(2):
+                                h_base_i32 = (
+                                    cur_off_i32
+                                    if half_i == 0
+                                    else arith.addi(cur_off_i32, arith.constant(i32, 32))
+                                )
+                                if_wa = scf.IfOp(wa_cur_h, pix_tys, has_else=True)
+                                with ir.InsertionPoint(if_wa.then_block):
+                                    slot_l_i32 = arith.addi(h_base_i32, lane)
+                                    g_c = _ptx_ld_shared_i32(_smem_addr_u32(b_gid, slot_l_i32, 2))
+                                    is_sent = arith.cmpi(arith.CmpIPredicate.slt, g_c, c0_i32)
+                                    if_ns = scf.IfOp(is_sent, [i1], has_else=True)
+                                    with ir.InsertionPoint(if_ns.then_block):
                                         scf.yield_([c0_i1])
-                                    scf.yield_([if_opc.results[0]])
-
-                                sent_mask = _ptx_vote_ballot(is_sent)
-                                hit_mask = _ptx_vote_ballot(if_ns.results[0])
-                                pre_sent = arith.subi(
-                                    arith.andi(sent_mask, arith.subi(c0_i32, sent_mask)), c1_i32
-                                )
-                                hit_mask = arith.andi(hit_mask, pre_sent)
-
-                                k_tys = [i32, *pix_tys]
-                                k_loop = scf.WhileOp(k_tys, [hit_mask, *pstate_w])
-                                k_before = k_loop.before.blocks.append(*k_tys)
-                                with ir.InsertionPoint(k_before):
-                                    ka_any = _ptx_vote_any(
-                                        arith.ori(k_before.arguments[1], k_before.arguments[2])
-                                    )
-                                    scf.condition(
-                                        arith.andi(
-                                            arith.cmpi(
-                                                arith.CmpIPredicate.ne,
-                                                k_before.arguments[0],
-                                                c0_i32,
-                                            ),
-                                            ka_any,
-                                        ),
-                                        list(k_before.arguments),
-                                    )
-                                k_after = k_loop.after.blocks.append(*k_tys)
-                                with ir.InsertionPoint(k_after):
-                                    rem = k_after.arguments[0]
-                                    k_i32 = _ptx_clz(_ptx_brev(rem))
-                                    next_rem = arith.andi(rem, arith.subi(rem, c1_i32))
-                                    al0, al1, r0, g0, b0, T0, r1, g1, b1, T1 = list(
-                                        k_after.arguments[1:]
-                                    )
-                                    sb_u32 = _smem_addr_u32(
-                                        b_aos,
-                                        arith.muli(arith.addi(cur_off_i32, k_i32), c8_i32),
-                                        2,
-                                    )
-                                    mx_k, my_k, c0_k, c1_k = _ptx_ld_shared_v4_f32(sb_u32, 0)
-                                    c2_k, op_k, rg_f, b0_f = _ptx_ld_shared_v4_f32(sb_u32, 16)
-                                    dx = arith.subf(mx_k, px_f)
-                                    c0_dx2 = arith.mulf(arith.mulf(c05_f, c0_k), arith.mulf(dx, dx))
-                                    c1_dx = arith.mulf(c1_k, dx)
-
-                                    def _load_aos_rgb():
-                                        rg_u = arith.bitcast(i32, rg_f)
-                                        b0_u = arith.bitcast(i32, b0_f)
-                                        return (
-                                            _ptx_half2_get(rg_u, False),
-                                            _ptx_half2_get(rg_u, True),
-                                            _ptx_half2_get(b0_u, False),
+                                    with ir.InsertionPoint(if_ns.else_block):
+                                        sb_c_u32 = _smem_addr_u32(
+                                            b_aos, arith.muli(slot_l_i32, c8_i32), 2
                                         )
+                                        op_c = _ptx_ld_shared_f32(sb_c_u32, 20)
+                                        if_opc = scf.IfOp(
+                                            arith.cmpf(arith.CmpFPredicate.OGE, op_c, c_athr),
+                                            [i1],
+                                            has_else=True,
+                                        )
+                                        with ir.InsertionPoint(if_opc.then_block):
+                                            mx_c, my_c, c0_c, c1_c = _ptx_ld_shared_v4_f32(
+                                                sb_c_u32, 0
+                                            )
+                                            c2_c = _ptx_ld_shared_f32(sb_c_u32, 16)
+                                            max_sig = math_d.fma(
+                                                _ptx_lg2_approx(arith.mulf(op_c, c_inv_athr)),
+                                                c_ln2,
+                                                c_1e3,
+                                            )
+                                            c1_inv_c0 = arith.mulf(
+                                                c1_c, _ptx_rcp_approx(_fmax(c0_c, c_1e12))
+                                            )
+                                            c1_inv_c2 = arith.mulf(
+                                                c1_c, _ptx_rcp_approx(_fmax(c2_c, c_1e12))
+                                            )
+                                            ms = _mlir_subtile_min_sigma(
+                                                mx_c,
+                                                my_c,
+                                                c0_c,
+                                                c1_c,
+                                                c2_c,
+                                                c1_inv_c0,
+                                                c1_inv_c2,
+                                                my_x_lo,
+                                                my_x_hi,
+                                                my_y_lo,
+                                                my_y_hi,
+                                            )
+                                            scf.yield_(
+                                                [arith.cmpf(arith.CmpFPredicate.OLE, ms, max_sig)]
+                                            )
+                                        with ir.InsertionPoint(if_opc.else_block):
+                                            scf.yield_([c0_i1])
+                                        scf.yield_([if_opc.results[0]])
 
-                                    dy0 = arith.subf(my_k, py0_f)
-                                    sig0 = math_d.fma(
-                                        math_d.fma(arith.mulf(c05_f, c2_k), dy0, c1_dx), dy0, c0_dx2
+                                    sent_mask = _ptx_vote_ballot(is_sent)
+                                    hit_mask = _ptx_vote_ballot(if_ns.results[0])
+                                    pre_sent = arith.subi(
+                                        arith.andi(sent_mask, arith.subi(c0_i32, sent_mask)),
+                                        c1_i32,
                                     )
-                                    dy1 = arith.subf(my_k, py1_f)
-                                    sig1 = math_d.fma(
-                                        math_d.fma(arith.mulf(c05_f, c2_k), dy1, c1_dx), dy1, c0_dx2
-                                    )
-                                    p_res = _mlir_eval_pixel_pair(
-                                        al0,
-                                        r0,
-                                        g0,
-                                        b0,
-                                        T0,
-                                        sig0,
-                                        al1,
-                                        r1,
-                                        g1,
-                                        b1,
-                                        T1,
-                                        sig1,
-                                        op_k,
-                                        _load_aos_rgb,
-                                        use_f16x2=out_f16,
-                                    )
-                                    scf.yield_([next_rem, *p_res])
+                                    hit_mask = arith.andi(hit_mask, pre_sent)
 
-                                k_res = list(k_loop.results[1:])
-                                no_sent = arith.cmpi(arith.CmpIPredicate.eq, sent_mask, c0_i32)
-                                scf.yield_(
-                                    [
-                                        arith.andi(k_res[0], no_sent),
-                                        arith.andi(k_res[1], no_sent),
-                                        *k_res[2:],
-                                    ]
-                                )
-                            with ir.InsertionPoint(if_wa.else_block):
-                                scf.yield_(pstate_w)
+                                    k_tys = [i32, *pix_tys]
+                                    k_loop = scf.WhileOp(k_tys, [hit_mask, *pstate_cur_h])
+                                    k_before = k_loop.before.blocks.append(*k_tys)
+                                    with ir.InsertionPoint(k_before):
+                                        ka_any = _ptx_vote_any(
+                                            arith.ori(k_before.arguments[1], k_before.arguments[2])
+                                        )
+                                        scf.condition(
+                                            arith.andi(
+                                                arith.cmpi(
+                                                    arith.CmpIPredicate.ne,
+                                                    k_before.arguments[0],
+                                                    c0_i32,
+                                                ),
+                                                ka_any,
+                                            ),
+                                            list(k_before.arguments),
+                                        )
+                                    k_after = k_loop.after.blocks.append(*k_tys)
+                                    with ir.InsertionPoint(k_after):
+                                        rem = k_after.arguments[0]
+                                        k_i32 = _ptx_clz(_ptx_brev(rem))
+                                        next_rem = arith.andi(rem, arith.subi(rem, c1_i32))
+                                        al0, al1, r0, g0, b0, T0, r1, g1, b1, T1 = list(
+                                            k_after.arguments[1:]
+                                        )
+                                        sb_u32 = _smem_addr_u32(
+                                            b_aos,
+                                            arith.muli(arith.addi(h_base_i32, k_i32), c8_i32),
+                                            2,
+                                        )
+                                        mx_k, my_k, c0_k, c1_k = _ptx_ld_shared_v4_f32(sb_u32, 0)
+                                        c2_k, op_k, rg_f, b0_f = _ptx_ld_shared_v4_f32(sb_u32, 16)
+                                        dx = arith.subf(mx_k, px_f)
+                                        c0_dx2 = arith.mulf(
+                                            arith.mulf(c05_f, c0_k), arith.mulf(dx, dx)
+                                        )
+                                        c1_dx = arith.mulf(c1_k, dx)
+                                        half_c2 = arith.mulf(c05_f, c2_k)
 
-                            n_pstate = list(if_wa.results)
+                                        def _load_aos_rgb():
+                                            rg_u = arith.bitcast(i32, rg_f)
+                                            b0_u = arith.bitcast(i32, b0_f)
+                                            return (
+                                                _ptx_half2_get(rg_u, False),
+                                                _ptx_half2_get(rg_u, True),
+                                                _ptx_half2_get(b0_u, False),
+                                            )
+
+                                        dy0 = arith.subf(my_k, py0_f)
+                                        sig0 = math_d.fma(
+                                            math_d.fma(half_c2, dy0, c1_dx), dy0, c0_dx2
+                                        )
+                                        dy1 = arith.subf(dy0, c1_f)
+                                        sig1 = math_d.fma(
+                                            math_d.fma(half_c2, dy1, c1_dx), dy1, c0_dx2
+                                        )
+                                        p_res = _mlir_eval_pixel_pair(
+                                            al0,
+                                            r0,
+                                            g0,
+                                            b0,
+                                            T0,
+                                            sig0,
+                                            al1,
+                                            r1,
+                                            g1,
+                                            b1,
+                                            T1,
+                                            sig1,
+                                            op_k,
+                                            _load_aos_rgb,
+                                            use_f16x2=out_f16,
+                                        )
+                                        scf.yield_([next_rem, *p_res])
+
+                                    k_res = list(k_loop.results[1:])
+                                    no_sent = arith.cmpi(arith.CmpIPredicate.eq, sent_mask, c0_i32)
+                                    scf.yield_(
+                                        [
+                                            arith.andi(k_res[0], no_sent),
+                                            arith.andi(k_res[1], no_sent),
+                                            *k_res[2:],
+                                        ]
+                                    )
+                                with ir.InsertionPoint(if_wa.else_block):
+                                    scf.yield_(pstate_cur_h)
+                                pstate_cur_h = list(if_wa.results)
+                                if half_i == 0:
+                                    wa_cur_h = _ptx_vote_any(
+                                        arith.ori(pstate_cur_h[0], pstate_cur_h[1])
+                                    )
+
+                            n_pstate = pstate_cur_h
                             if_wait = scf.IfOp(has_next)
                             with ir.InsertionPoint(if_wait.then_block):
                                 _ptx_cp_async_wait_all()
@@ -2102,6 +2126,7 @@ def infer_rasterize_macro16_pallas(
         scratch_types=scratch_types,
         num_threads=1,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
     )(m2d_1d, con_1d, col_1d, opa_1d, aos_1d, off_1d, fid_1d, bg_1d, pc_1d)
 
     if out_f16:
@@ -2227,7 +2252,8 @@ def infer_rasterize_rgbt_f16_pallas(
         in_refs = k_refs[:n_in]
         out_ref = k_refs[n_in]
         smem_refs = k_refs[n_in + 1 :]
-        tile_arg = mgpu_program_id(0)
+        ty_s, tx_s = mgpu_planar_snake_2d(mgpu_program_id(0), th, tw, tile_width=8)
+        tile_arg = ty_s * jnp.int32(tw) + tx_s
 
         @plgpu.inline_mgpu(
             arg_types=(
@@ -3108,6 +3134,7 @@ def infer_rasterize_rgbt_f16_pallas(
         scratch_types=scratch_types,
         num_threads=num_threads,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
     )(m2d_1d, con_1d, col_1d, opa_1d, aos_1d, off_1d, fid_1d, bg_1d, pc_1d)
     return rgbt.reshape(1, height, width, 4)
 

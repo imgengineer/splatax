@@ -34,12 +34,15 @@ from ._mgpu import (
     _REF_WO,
     _emit_atomic_add_elem,
     _extract_splat,
+    _is_blackwell,
     _ptx_bar_red_or_cta,
     _ptx_ex2_approx,
+    _ptx_ld_global_v4_f32,
     _ptx_rcp_approx,
     _ptx_rsqrt_approx,
     _ptx_shfl_bfly_i32,
     _ptx_st_global_v4_f32,
+    _ptx_st_global_v8_f32,
     _ptx_vote_any,
     mgpu_call,
     mgpu_program_id,
@@ -80,8 +83,38 @@ def _ptx_st_global_v4_i32(
     )
 
 
-def _mlir_pos_mod_f32(x: ir.Value, period: ir.Value) -> ir.Value:
-    return arith.subf(x, arith.mulf(period, math_d.floor(arith.divf(x, period))))
+def _ptx_st_global_v8_i32(
+    v0: ir.Value,
+    v1: ir.Value,
+    v2: ir.Value,
+    v3: ir.Value,
+    v4: ir.Value,
+    v5: ir.Value,
+    v6: ir.Value,
+    v7: ir.Value,
+    g_ir: ir.Value,
+    g_off_i64: ir.Value,
+) -> None:
+    """Blackwell ``sm_100+`` 32-byte aligned ``st.global.v8.b32`` store for 8 ``i32`` values."""
+    i32 = ir.IntegerType.get_signless(32)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
+    )
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [g_ptr, v0, v1, v2, v3, v4, v5, v6, v7],
+        "st.global.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,r,r,r,r,r,r,r,r",
+        has_side_effects=True,
+    )
+
+
+def _mlir_pos_mod_f32(
+    x: ir.Value, period: ir.Value, inv_period: ir.Value | None = None
+) -> ir.Value:
+    q = arith.mulf(x, inv_period) if inv_period is not None else arith.divf(x, period)
+    return math_d.fma(arith.negf(period), math_d.floor(q), x)
 
 
 def _mlir_clamp_i32(v: ir.Value, lo: ir.Value, hi: ir.Value) -> ir.Value:
@@ -429,15 +462,16 @@ def _count_lidar_tiles_pallas(
             c_res_el_m1 = arith.constant(i32, res_el - 1)
             c_n_el = arith.constant(i32, n_el)
             c0_f = arith.constant(f32, 0.0)
-            c1_f = arith.constant(f32, 1.0)
-            c_two_pi_s = arith.constant(f32, float(_TWO_PI * ANGLE_TO_PIXEL_SCALING_FACTOR))
+            two_pi_s_val = float(_TWO_PI * ANGLE_TO_PIXEL_SCALING_FACTOR)
+            c_two_pi_s = arith.constant(f32, two_pi_s_val)
+            c_inv_two_pi_s = arith.constant(f32, 1.0 / two_pi_s_val)
             c_fov_az_start = arith.constant(f32, float(fov_az_start_s))
             c_fov_az_span = arith.constant(f32, float(fov_az_span_s))
             c_fov_el_start = arith.constant(f32, float(fov_el_start_s))
             c_fov_el_span = arith.constant(f32, float(fov_el_span_s))
             c_res_el_f = arith.constant(f32, float(res_el))
-            inv_el = arith.divf(c1_f, c_fov_el_span)
-            inv_az = arith.divf(c1_f, c_fov_az_span)
+            inv_el = arith.constant(f32, 1.0 / float(fov_el_span_s))
+            inv_az = arith.constant(f32, 1.0 / float(fov_az_span_s))
 
             if_in = scf.IfOp(
                 arith.cmpi(arith.CmpIPredicate.slt, g_i32, arith.constant(i32, m_entries))
@@ -469,8 +503,8 @@ def _count_lidar_tiles_pallas(
                         if el_ccw
                         else arith.subf(c_fov_el_start, el_s)
                     )
-                    rel_az = _mlir_pos_mod_f32(raw_az, c_two_pi_s)
-                    rel_el0 = _mlir_pos_mod_f32(raw_el, c_two_pi_s)
+                    rel_az = _mlir_pos_mod_f32(raw_az, c_two_pi_s, c_inv_two_pi_s)
+                    rel_el0 = _mlir_pos_mod_f32(raw_el, c_two_pi_s, c_inv_two_pi_s)
                     rel_el = arith.select(
                         arith.cmpf(arith.CmpFPredicate.OGT, rel_el0, arith.subf(c_two_pi_s, ry)),
                         arith.subf(rel_el0, c_two_pi_s),
@@ -632,7 +666,10 @@ def _count_lidar_tiles_pallas(
         ),
         grid=(pl.cdiv(m_entries, block),),
         num_threads=2,
+        uninit_outputs=True,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m2d_1d, rad_1d, cdf_el, cdf_mask)
 
 
@@ -745,6 +782,8 @@ def _emit_lidar_tiles_pallas(
         grid=(pl.cdiv(m_entries, block),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(bounds, img_1d, order, counts_ord, end_offsets_ord)
 
 
@@ -978,13 +1017,16 @@ def isect_tiles_lidar_pallas(
 def _init_lidar_fwd_pallas(
     n_pix: int, cdim: int, return_normals: bool
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
-    """Initialize all 6 forward LiDAR output buffers in a single v4 Mosaic GPU kernel."""
+    """Initialize all 6 forward LiDAR output buffers in a single v8/v4 Mosaic GPU kernel."""
     n_rgb = n_pix * cdim
     n_nor = n_pix * 3 if return_normals else 1
     max_sz = max(n_rgb, n_pix, n_nor)
     threads = 256
+    use_v8 = bool(_is_blackwell())
+    vec_w = 8 if use_v8 else 4
+    vec_shift = 3 if use_v8 else 2
     unroll = 4
-    step = threads * unroll * 4
+    step = threads * unroll * vec_w
 
     specs = (
         (n_rgb, "f32", 0.0),
@@ -1005,9 +1047,7 @@ def _init_lidar_fwd_pallas(
             f32 = ir.F32Type.get()
             tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
             bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
-            base_v4 = arith.addi(
-                arith.muli(bid_i32, arith.constant(i32, threads * unroll)), tid_i32
-            )
+            base_v = arith.addi(arith.muli(bid_i32, arith.constant(i32, threads * unroll)), tid_i32)
             c0_i32 = arith.constant(i32, 0)
 
             for ref_ir, (sz, kind, val) in zip(refs_ir, specs, strict=True):
@@ -1016,21 +1056,32 @@ def _init_lidar_fwd_pallas(
                     if kind == "f32"
                     else arith.constant(i32, int(val))
                 )
-                n_v4 = sz // 4
-                tail_start = n_v4 * 4
-                if n_v4 > 0:
-                    c_nv4 = arith.constant(i32, n_v4)
+                n_vec = sz // vec_w
+                tail_start = n_vec * vec_w
+                if n_vec > 0:
+                    c_nv = arith.constant(i32, n_vec)
                     for u in range(unroll):
-                        if u * threads < n_v4:
+                        if u * threads < n_vec:
                             vi = (
-                                base_v4
+                                base_v
                                 if u == 0
-                                else arith.addi(base_v4, arith.constant(i32, u * threads))
+                                else arith.addi(base_v, arith.constant(i32, u * threads))
                             )
-                            if_v = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, vi, c_nv4))
+                            if_v = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, vi, c_nv))
                             with ir.InsertionPoint(if_v.then_block):
-                                elem_i64 = arith.extsi(i64, arith.shli(vi, arith.constant(i32, 2)))
-                                if kind == "f32":
+                                elem_i64 = arith.shli(
+                                    arith.extsi(i64, vi), arith.constant(i64, vec_shift)
+                                )
+                                if use_v8:
+                                    if kind == "f32":
+                                        _ptx_st_global_v8_f32(
+                                            v_c, v_c, v_c, v_c, v_c, v_c, v_c, v_c, ref_ir, elem_i64
+                                        )
+                                    else:
+                                        _ptx_st_global_v8_i32(
+                                            v_c, v_c, v_c, v_c, v_c, v_c, v_c, v_c, ref_ir, elem_i64
+                                        )
+                                elif kind == "f32":
                                     _ptx_st_global_v4_f32(v_c, v_c, v_c, v_c, ref_ir, elem_i64)
                                 else:
                                     _ptx_st_global_v4_i32(v_c, v_c, v_c, v_c, ref_ir, elem_i64)
@@ -1063,7 +1114,9 @@ def _init_lidar_fwd_pallas(
         ),
         grid=(max(pl.cdiv(max_sz, step), 1),),
         num_threads=2,
+        uninit_outputs=True,
         compiler_params=_NO_REDUCE,
+        pdl_launch=True,
     )()
 
 
@@ -1333,24 +1386,16 @@ def _eval3d_lidar_fwd_pallas(
                                     arith.cmpi(arith.CmpIPredicate.sge, flat_g, c0_i32)
                                 )
                                 with ir.InsertionPoint(if_pg.then_block):
-                                    bg_idx = arith.index_cast(
-                                        idx_ty,
-                                        arith.addi(
-                                            b_off_i32,
-                                            arith.remui(flat_g, arith.constant(i32, N_safe)),
-                                        ),
+                                    bg_i32 = arith.addi(
+                                        b_off_i32,
+                                        arith.remui(flat_g, arith.constant(i32, N_safe)),
                                     )
-                                    g4 = arith.muli(bg_idx, arith.constant(idx_ty, 4))
-                                    qw = memref_d.load(q_ir, [g4])
-                                    qx = memref_d.load(
-                                        q_ir, [arith.addi(g4, arith.constant(idx_ty, 1))]
+                                    bg_idx = arith.index_cast(idx_ty, bg_i32)
+                                    i64 = ir.IntegerType.get_signless(64)
+                                    g4_i64 = arith.shli(
+                                        arith.extsi(i64, bg_i32), arith.constant(i64, 2)
                                     )
-                                    qy = memref_d.load(
-                                        q_ir, [arith.addi(g4, arith.constant(idx_ty, 2))]
-                                    )
-                                    qz = memref_d.load(
-                                        q_ir, [arith.addi(g4, arith.constant(idx_ty, 3))]
-                                    )
+                                    qw, qx, qy, qz = _ptx_ld_global_v4_f32(q_ir, g4_i64)
                                     _, _, _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = (
                                         _mlir_quat_to_rot(qw, qx, qy, qz)
                                     )
@@ -1755,6 +1800,8 @@ def _eval3d_lidar_fwd_pallas(
         ),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(
         m_1d,
         q_1d,
@@ -2217,24 +2264,16 @@ def _eval3d_lidar_bwd_pallas(
                             memref_d.store(flat_g, s_fgid_ir, [tid])
                             if_pg = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, flat_g, c0_i32))
                             with ir.InsertionPoint(if_pg.then_block):
-                                bg_idx = arith.index_cast(
-                                    idx_ty,
-                                    arith.addi(
-                                        b_off_i32,
-                                        arith.remui(flat_g, arith.constant(i32, N_safe)),
-                                    ),
+                                bg_i32 = arith.addi(
+                                    b_off_i32,
+                                    arith.remui(flat_g, arith.constant(i32, N_safe)),
                                 )
-                                g4 = arith.muli(bg_idx, arith.constant(idx_ty, 4))
-                                qw = memref_d.load(q_ir, [g4])
-                                qx = memref_d.load(
-                                    q_ir, [arith.addi(g4, arith.constant(idx_ty, 1))]
+                                bg_idx = arith.index_cast(idx_ty, bg_i32)
+                                i64 = ir.IntegerType.get_signless(64)
+                                g4_i64 = arith.shli(
+                                    arith.extsi(i64, bg_i32), arith.constant(i64, 2)
                                 )
-                                qy = memref_d.load(
-                                    q_ir, [arith.addi(g4, arith.constant(idx_ty, 2))]
-                                )
-                                qz = memref_d.load(
-                                    q_ir, [arith.addi(g4, arith.constant(idx_ty, 3))]
-                                )
+                                qw, qx, qy, qz = _ptx_ld_global_v4_f32(q_ir, g4_i64)
                                 q_inv, w, x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = (
                                     _mlir_quat_to_rot(qw, qx, qy, qz)
                                 )
@@ -3017,6 +3056,8 @@ def _eval3d_lidar_bwd_pallas(
         ),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(
         m_1d,
         q_1d,

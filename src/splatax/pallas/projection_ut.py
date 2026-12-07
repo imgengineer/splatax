@@ -42,12 +42,15 @@ from ._mgpu import (
     _extract_splat,
     _ptx_abs,
     _ptx_ld_global_v4_f32,
+    _ptx_st_global_v2_f32,
+    _ptx_st_global_v2_i32,
     mgpu_call,
     mgpu_program_id,
 )
 
 _LN2: float = 0.6931471805599453
 _TWO_PI: float = 6.283185307179586
+_INV_TWO_PI: float = 1.0 / _TWO_PI
 _EPS_F32: float = 1.1920929e-7
 
 _CAM_PINHOLE: int = 0
@@ -97,8 +100,10 @@ def _load_const_idx(ref_ir: ir.Value, off: int) -> ir.Value:
 
 
 def _mlir_pos_mod_2pi(x: ir.Value) -> ir.Value:
-    c_2pi = arith.constant(ir.F32Type.get(), _TWO_PI)
-    return arith.subf(x, arith.mulf(c_2pi, math_d.floor(arith.divf(x, c_2pi))))
+    f32 = ir.F32Type.get()
+    c_neg_2pi = arith.constant(f32, -_TWO_PI)
+    c_inv_2pi = arith.constant(f32, _INV_TWO_PI)
+    return math_d.fma(c_neg_2pi, math_d.floor(arith.mulf(x, c_inv_2pi)), x)
 
 
 def _mlir_quat_rotate(
@@ -112,16 +117,16 @@ def _mlir_quat_rotate(
 ) -> tuple[ir.Value, ir.Value, ir.Value]:
     """Rotate 3D vector v by unit quaternion (w, x, y, z)."""
     c2 = arith.constant(ir.F32Type.get(), 2.0)
-    ux = arith.subf(arith.mulf(qy, vz), arith.mulf(qz, vy))
-    uy = arith.subf(arith.mulf(qz, vx), arith.mulf(qx, vz))
-    uz = arith.subf(arith.mulf(qx, vy), arith.mulf(qy, vx))
-    uux = arith.subf(arith.mulf(qy, uz), arith.mulf(qz, uy))
-    uuy = arith.subf(arith.mulf(qz, ux), arith.mulf(qx, uz))
-    uuz = arith.subf(arith.mulf(qx, uy), arith.mulf(qy, ux))
+    ux = math_d.fma(qy, vz, arith.negf(arith.mulf(qz, vy)))
+    uy = math_d.fma(qz, vx, arith.negf(arith.mulf(qx, vz)))
+    uz = math_d.fma(qx, vy, arith.negf(arith.mulf(qy, vx)))
+    uux = math_d.fma(qy, uz, arith.negf(arith.mulf(qz, uy)))
+    uuy = math_d.fma(qz, ux, arith.negf(arith.mulf(qx, uz)))
+    uuz = math_d.fma(qx, uy, arith.negf(arith.mulf(qy, ux)))
     return (
-        arith.addf(vx, arith.mulf(c2, arith.addf(arith.mulf(qw, ux), uux))),
-        arith.addf(vy, arith.mulf(c2, arith.addf(arith.mulf(qw, uy), uuy))),
-        arith.addf(vz, arith.mulf(c2, arith.addf(arith.mulf(qw, uz), uuz))),
+        math_d.fma(c2, math_d.fma(qw, ux, uux), vx),
+        math_d.fma(c2, math_d.fma(qw, uy, uuy), vy),
+        math_d.fma(c2, math_d.fma(qw, uz, uuz), vz),
     )
 
 
@@ -213,10 +218,8 @@ def _mlir_eval_bivariate_poly(
         inner = _load_const_idx(ext_coeffs_ir, offset + start + length - 1)
         for j_step in range(length - 1):
             j = length - 2 - j_step
-            inner = arith.addf(
-                arith.mulf(inner, x), _load_const_idx(ext_coeffs_ir, offset + start + j)
-            )
-        acc = inner if acc is None else arith.addf(arith.mulf(acc, y), inner)
+            inner = math_d.fma(inner, x, _load_const_idx(ext_coeffs_ir, offset + start + j))
+        acc = inner if acc is None else math_d.fma(acc, y, inner)
     assert acc is not None
     return acc
 
@@ -235,15 +238,14 @@ def _mlir_distort_ext_ray(
     c1 = arith.constant(f32, 1.0)
     cm1 = arith.constant(f32, -1.0)
 
-    n2 = arith.addf(arith.addf(arith.mulf(x, x), arith.mulf(y, y)), arith.mulf(z, z))
-    norm = math_d.sqrt(n2)
+    n2 = math_d.fma(x, x, math_d.fma(y, y, arith.mulf(z, z)))
     if_ok = scf.IfOp(
-        arith.cmpf(arith.CmpFPredicate.OGE, norm, arith.constant(f32, 1e-6)),
+        arith.cmpf(arith.CmpFPredicate.OGE, n2, arith.constant(f32, 1e-12)),
         [f32, f32, f32],
         has_else=True,
     )
     with ir.InsertionPoint(if_ok.then_block):
-        inv_n = arith.divf(c1, norm)
+        inv_n = math_d.rsqrt(n2)
         ux = arith.mulf(x, inv_n)
         uy = arith.mulf(y, inv_n)
         uz = arith.mulf(z, inv_n)
@@ -657,17 +659,14 @@ def _mlir_project_cam_pt(
         return if_ang.results[0], if_ang.results[1], if_ang.results[2]
 
     # _CAM_LIDAR
-    n2 = arith.addf(
-        arith.addf(arith.mulf(px_c, px_c), arith.mulf(py_c, py_c)), arith.mulf(pz_c, pz_c)
-    )
-    r_norm = math_d.sqrt(n2)
+    n2 = math_d.fma(px_c, px_c, math_d.fma(py_c, py_c, arith.mulf(pz_c, pz_c)))
     if_rn = scf.IfOp(
-        arith.cmpf(arith.CmpFPredicate.OGT, r_norm, arith.constant(f32, 1e-8)),
+        arith.cmpf(arith.CmpFPredicate.OGT, n2, arith.constant(f32, 1e-16)),
         [f32, f32, i1],
         has_else=True,
     )
     with ir.InsertionPoint(if_rn.then_block):
-        inv_r = arith.divf(c1, r_norm)
+        inv_r = math_d.rsqrt(n2)
         ux = arith.mulf(px_c, inv_r)
         uy = arith.mulf(py_c, inv_r)
         uz = arith.mulf(pz_c, inv_r)
@@ -748,8 +747,12 @@ def _mlir_relative_time(
                 arith.subf(el, v_start) if lidar_v_ccw else arith.subf(v_start, el)
             )
             c_eps8 = arith.constant(f32, 1e-8)
-            d_el = _f32_max(arith.divf(v_span, arith.constant(f32, float(lidar_h_map))), c_eps8)
-            d_az = _f32_max(arith.divf(h_span, arith.constant(f32, float(lidar_w_map))), c_eps8)
+            d_el = _f32_max(
+                arith.mulf(v_span, arith.constant(f32, 1.0 / float(lidar_h_map))), c_eps8
+            )
+            d_az = _f32_max(
+                arith.mulf(h_span, arith.constant(f32, 1.0 / float(lidar_w_map))), c_eps8
+            )
             c05 = arith.constant(f32, 0.5)
             i_el_raw = arith.fptosi(i32, math_d.floor(arith.addf(arith.divf(rel_el, d_el), c05)))
             i_az_raw = arith.fptosi(i32, math_d.floor(arith.addf(arith.divf(rel_az, d_az), c05)))
@@ -769,21 +772,21 @@ def _mlir_relative_time(
     tau = arith.constant(f32, 0.5)
     if rs_mode == 0:
         if height > 1:
-            tau = arith.divf(math_d.floor(v), arith.constant(f32, float(height - 1)))
+            tau = arith.mulf(math_d.floor(v), arith.constant(f32, 1.0 / float(height - 1)))
     elif rs_mode == 1:
         if width > 1:
-            tau = arith.divf(math_d.floor(u), arith.constant(f32, float(width - 1)))
+            tau = arith.mulf(math_d.floor(u), arith.constant(f32, 1.0 / float(width - 1)))
     elif rs_mode == 2:
         if height > 1:
-            tau = arith.divf(
+            tau = arith.mulf(
                 arith.subf(arith.constant(f32, float(height)), math_d.ceil(v)),
-                arith.constant(f32, float(height - 1)),
+                arith.constant(f32, 1.0 / float(height - 1)),
             )
     elif rs_mode == 3:
         if width > 1:
-            tau = arith.divf(
+            tau = arith.mulf(
                 arith.subf(arith.constant(f32, float(width)), math_d.ceil(u)),
-                arith.constant(f32, float(width - 1)),
+                arith.constant(f32, 1.0 / float(width - 1)),
             )
     return _f32_clamp(tau, c0, c1)
 
@@ -1049,6 +1052,16 @@ def _proj_ut_general_pallas(
                             arith.cmpf(arith.CmpFPredicate.OGT, sz, c_eps),
                         ),
                     )
+                    op_raw_z = memref_d.load(op_ir, [bn_i]) if has_opacities else c1_f
+                    if has_opacities and not calc_comp:
+                        geom_ok = arith.andi(
+                            geom_ok,
+                            arith.cmpf(
+                                arith.CmpFPredicate.OGE,
+                                op_raw_z,
+                                arith.constant(f32, float(ALPHA_THRESHOLD)),
+                            ),
+                        )
                     if_g = scf.IfOp(geom_ok, res_tys, has_else=True)
                     with ir.InsertionPoint(if_g.then_block):
                         q_inv = math_d.rsqrt(q2)
@@ -1343,43 +1356,18 @@ def _proj_ut_general_pallas(
                             p1qy = _load_off(p1_ir, pb, 5)
                             p1qz = _load_off(p1_ir, pb, 6)
 
-                            c0_mx, c0_my, c0_mz = _mlir_quat_rotate(
-                                p0qw, p0qx, p0qy, p0qz, mx, my, mz
-                            )
-                            c0_mx = arith.addf(c0_mx, p0t0)
-                            c0_my = arith.addf(c0_my, p0t1)
-                            c0_mz = arith.addf(c0_mz, p0t2)
-                            c0_d0x, c0_d0y, c0_d0z = _mlir_quat_rotate(
-                                p0qw, p0qx, p0qy, p0qz, d0x, d0y, d0z
-                            )
-                            c0_d1x, c0_d1y, c0_d1z = _mlir_quat_rotate(
-                                p0qw, p0qx, p0qy, p0qz, d1x, d1y, d1z
-                            )
-                            c0_d2x, c0_d2y, c0_d2z = _mlir_quat_rotate(
-                                p0qw, p0qx, p0qy, p0qz, d2x, d2y, d2z
-                            )
-
-                            c1_mx, c1_my, c1_mz = _mlir_quat_rotate(
-                                p1qw, p1qx, p1qy, p1qz, mx, my, mz
-                            )
-                            c1_mx = arith.addf(c1_mx, p1t0)
-                            c1_my = arith.addf(c1_my, p1t1)
-                            c1_mz = arith.addf(c1_mz, p1t2)
-                            c1_d0x, c1_d0y, c1_d0z = _mlir_quat_rotate(
-                                p1qw, p1qx, p1qy, p1qz, d0x, d0y, d0z
-                            )
-                            c1_d1x, c1_d1y, c1_d1z = _mlir_quat_rotate(
-                                p1qw, p1qx, p1qy, p1qz, d1x, d1y, d1z
-                            )
-                            c1_d2x, c1_d2y, c1_d2z = _mlir_quat_rotate(
-                                p1qw, p1qx, p1qy, p1qz, d2x, d2y, d2z
-                            )
-
+                            # Rotate each sigma point on demand by pose0 (and by pose1 ONLY on
+                            # fallback) instead of holding 24 extra c0_*/c1_* floats across for_rs.
                             c10_i32 = arith.constant(i32, 10)
                             cm1_f = arith.constant(f32, -1.0)
                             c_tau_eps = arith.constant(f32, 1e-6)
 
-                            init_args = [c0_f] * 14 + [c0_i32]
+                            use_online_rs = require_all_valid
+                            init_args = (
+                                ([c0_f] * 7 + [c0_i32])
+                                if use_online_rs
+                                else ([c0_f] * 14 + [c0_i32])
+                            )
                             for_rs = scf.ForOp(
                                 arith.constant(idx_ty, 0),
                                 arith.constant(idx_ty, 7),
@@ -1388,28 +1376,15 @@ def _proj_ut_general_pallas(
                             )
                             with ir.InsertionPoint(for_rs.body):
                                 s_iv = for_rs.induction_variable
-                                cur_pu = list(for_rs.inner_iter_args[:7])
-                                cur_pv = list(for_rs.inner_iter_args[7:14])
-                                cur_nv = for_rs.inner_iter_args[14]
-
                                 wx, wy, wz = _select_sigma_point(
                                     s_iv, mx, my, mz, d0x, d0y, d0z, d1x, d1y, d1z, d2x, d2y, d2z
                                 )
-                                c0x, c0y, c0z = _select_sigma_point(
-                                    s_iv,
-                                    c0_mx,
-                                    c0_my,
-                                    c0_mz,
-                                    c0_d0x,
-                                    c0_d0y,
-                                    c0_d0z,
-                                    c0_d1x,
-                                    c0_d1y,
-                                    c0_d1z,
-                                    c0_d2x,
-                                    c0_d2y,
-                                    c0_d2z,
+                                r0x, r0y, r0z = _mlir_quat_rotate(
+                                    p0qw, p0qx, p0qy, p0qz, wx, wy, wz
                                 )
+                                c0x = arith.addf(r0x, p0t0)
+                                c0y = arith.addf(r0y, p0t1)
+                                c0z = arith.addf(r0z, p0t2)
 
                                 u0, v0, ok0 = _mlir_project_cam_pt(
                                     c0x,
@@ -1426,30 +1401,18 @@ def _proj_ut_general_pallas(
                                     margin_factor,
                                     **proj_kw,
                                 )
-                                # Only evaluate pose1 projection when pose0 failed (100% identical)
+                                # Only rotate & evaluate pose1 projection when pose0 failed.
                                 if_fb = scf.IfOp(ok0, [f32, f32, i1], has_else=True)
                                 with ir.InsertionPoint(if_fb.then_block):
                                     scf.yield_([u0, v0, c1_i1])
                                 with ir.InsertionPoint(if_fb.else_block):
-                                    c1x, c1y, c1z = _select_sigma_point(
-                                        s_iv,
-                                        c1_mx,
-                                        c1_my,
-                                        c1_mz,
-                                        c1_d0x,
-                                        c1_d0y,
-                                        c1_d0z,
-                                        c1_d1x,
-                                        c1_d1y,
-                                        c1_d1z,
-                                        c1_d2x,
-                                        c1_d2y,
-                                        c1_d2z,
+                                    r1x, r1y, r1z = _mlir_quat_rotate(
+                                        p1qw, p1qx, p1qy, p1qz, wx, wy, wz
                                     )
                                     u1, v1, ok1 = _mlir_project_cam_pt(
-                                        c1x,
-                                        c1y,
-                                        c1z,
+                                        arith.addf(r1x, p1t0),
+                                        arith.addf(r1y, p1t1),
+                                        arith.addf(r1z, p1t2),
                                         cp_ir,
                                         cam_base,
                                         ep_ir,
@@ -1577,20 +1540,57 @@ def _proj_ut_general_pallas(
                                     if_any.results[1],
                                     if_any.results[2],
                                 )
-                                nxt_pu = []
-                                nxt_pv = []
-                                for k_s in range(7):
-                                    eq_k = arith.cmpi(
-                                        arith.CmpIPredicate.eq, s_iv, arith.constant(idx_ty, k_s)
+                                if use_online_rs:
+                                    cu0, cv0, csdu, csdv, csdu2, csduv, csdv2, cur_nv = (
+                                        for_rs.inner_iter_args
                                     )
-                                    nxt_pu.append(arith.select(eq_k, u_v, cur_pu[k_s]))
-                                    nxt_pv.append(arith.select(eq_k, v_v, cur_pv[k_s]))
-                                nxt_nv = arith.addi(cur_nv, arith.extui(i32, ok_s))
-                                scf.yield_([*nxt_pu, *nxt_pv, nxt_nv])
+                                    is_s0 = arith.cmpi(
+                                        arith.CmpIPredicate.eq, s_iv, arith.constant(idx_ty, 0)
+                                    )
+                                    nu0 = arith.select(is_s0, u_v, cu0)
+                                    nv0 = arith.select(is_s0, v_v, cv0)
+                                    du = arith.select(is_s0, c0_f, arith.subf(u_v, cu0))
+                                    dv = arith.select(is_s0, c0_f, arith.subf(v_v, cv0))
+                                    scf.yield_(
+                                        [
+                                            nu0,
+                                            nv0,
+                                            arith.addf(csdu, du),
+                                            arith.addf(csdv, dv),
+                                            math_d.fma(du, du, csdu2),
+                                            math_d.fma(du, dv, csduv),
+                                            math_d.fma(dv, dv, csdv2),
+                                            arith.addi(cur_nv, arith.extui(i32, ok_s)),
+                                        ]
+                                    )
+                                else:
+                                    cur_pu = list(for_rs.inner_iter_args[:7])
+                                    cur_pv = list(for_rs.inner_iter_args[7:14])
+                                    cur_nv = for_rs.inner_iter_args[14]
+                                    nxt_pu = []
+                                    nxt_pv = []
+                                    for k_s in range(7):
+                                        eq_k = arith.cmpi(
+                                            arith.CmpIPredicate.eq,
+                                            s_iv,
+                                            arith.constant(idx_ty, k_s),
+                                        )
+                                        nxt_pu.append(arith.select(eq_k, u_v, cur_pu[k_s]))
+                                        nxt_pv.append(arith.select(eq_k, v_v, cur_pv[k_s]))
+                                    nxt_nv = arith.addi(cur_nv, arith.extui(i32, ok_s))
+                                    scf.yield_([*nxt_pu, *nxt_pv, nxt_nv])
 
-                            pu = list(for_rs.results[:7])
-                            pv = list(for_rs.results[7:14])
-                            n_valid_pts = for_rs.results[14]
+                            if use_online_rs:
+                                rs_u0, rs_v0, rs_sdu, rs_sdv, rs_sdu2, rs_sduv, rs_sdv2 = (
+                                    for_rs.results[:7]
+                                )
+                                n_valid_pts = for_rs.results[7]
+                                pu = []
+                                pv = []
+                            else:
+                                pu = list(for_rs.results[:7])
+                                pv = list(for_rs.results[7:14])
+                                n_valid_pts = for_rs.results[14]
 
                         ut_ok = (
                             arith.cmpi(arith.CmpIPredicate.eq, n_valid_pts, arith.constant(i32, 7))
@@ -1603,25 +1603,41 @@ def _proj_ut_general_pallas(
                             c_w0c = arith.constant(f32, float(w0_c))
                             c_wi = arith.constant(f32, float(wi))
 
-                            sum_u = pu[1]
-                            sum_v = pv[1]
-                            for k_s in range(2, 7):
-                                sum_u = arith.addf(sum_u, pu[k_s])
-                                sum_v = arith.addf(sum_v, pv[k_s])
-                            mx2 = arith.addf(arith.mulf(c_w0m, pu[0]), arith.mulf(c_wi, sum_u))
-                            my2 = arith.addf(arith.mulf(c_w0m, pv[0]), arith.mulf(c_wi, sum_v))
+                            if has_rs and require_all_valid:
+                                c_dm_w = arith.constant(f32, float(w0_c + 6.0 * wi - 2.0))
+                                dmu = arith.mulf(c_wi, rs_sdu)
+                                dmv = arith.mulf(c_wi, rs_sdv)
+                                mx2 = arith.addf(rs_u0, dmu)
+                                my2 = arith.addf(rs_v0, dmv)
+                                cov00 = math_d.fma(
+                                    c_dm_w, arith.mulf(dmu, dmu), arith.mulf(c_wi, rs_sdu2)
+                                )
+                                cov01 = math_d.fma(
+                                    c_dm_w, arith.mulf(dmu, dmv), arith.mulf(c_wi, rs_sduv)
+                                )
+                                cov11 = math_d.fma(
+                                    c_dm_w, arith.mulf(dmv, dmv), arith.mulf(c_wi, rs_sdv2)
+                                )
+                            else:
+                                sum_u = pu[1]
+                                sum_v = pv[1]
+                                for k_s in range(2, 7):
+                                    sum_u = arith.addf(sum_u, pu[k_s])
+                                    sum_v = arith.addf(sum_v, pv[k_s])
+                                mx2 = math_d.fma(c_w0m, pu[0], arith.mulf(c_wi, sum_u))
+                                my2 = math_d.fma(c_w0m, pv[0], arith.mulf(c_wi, sum_v))
 
-                            du0 = arith.subf(pu[0], mx2)
-                            dv0 = arith.subf(pv[0], my2)
-                            cov00 = arith.mulf(arith.mulf(c_w0c, du0), du0)
-                            cov01 = arith.mulf(arith.mulf(c_w0c, du0), dv0)
-                            cov11 = arith.mulf(arith.mulf(c_w0c, dv0), dv0)
-                            for k_s in range(1, 7):
-                                dus = arith.subf(pu[k_s], mx2)
-                                dvs = arith.subf(pv[k_s], my2)
-                                cov00 = arith.addf(cov00, arith.mulf(arith.mulf(c_wi, dus), dus))
-                                cov01 = arith.addf(cov01, arith.mulf(arith.mulf(c_wi, dus), dvs))
-                                cov11 = arith.addf(cov11, arith.mulf(arith.mulf(c_wi, dvs), dvs))
+                                du0 = arith.subf(pu[0], mx2)
+                                dv0 = arith.subf(pv[0], my2)
+                                cov00 = arith.mulf(arith.mulf(c_w0c, du0), du0)
+                                cov01 = arith.mulf(arith.mulf(c_w0c, du0), dv0)
+                                cov11 = arith.mulf(arith.mulf(c_w0c, dv0), dv0)
+                                for k_s in range(1, 7):
+                                    dus = arith.subf(pu[k_s], mx2)
+                                    dvs = arith.subf(pv[k_s], my2)
+                                    cov00 = math_d.fma(arith.mulf(c_wi, dus), dus, cov00)
+                                    cov01 = math_d.fma(arith.mulf(c_wi, dus), dvs, cov01)
+                                    cov11 = math_d.fma(arith.mulf(c_wi, dvs), dvs, cov11)
 
                             det_orig = arith.subf(
                                 arith.mulf(cov00, cov11), arith.mulf(cov01, cov01)
@@ -1657,9 +1673,9 @@ def _proj_ut_general_pallas(
 
                                 c_ext = arith.constant(f32, float(GAUSSIAN_EXTEND))
                                 if has_opacities:
-                                    eff_op = memref_d.load(op_ir, [bn_i])
-                                    if calc_comp:
-                                        eff_op = arith.mulf(eff_op, comp_val)
+                                    eff_op = (
+                                        arith.mulf(op_raw_z, comp_val) if calc_comp else op_raw_z
+                                    )
                                     c_athr = arith.constant(f32, float(ALPHA_THRESHOLD))
                                     op_ok = arith.cmpf(arith.CmpFPredicate.OGE, eff_op, c_athr)
                                     if_op = scf.IfOp(op_ok, [i1, f32], has_else=True)
@@ -1765,12 +1781,20 @@ def _proj_ut_general_pallas(
 
                 rv = list(if_z.results)
                 v_ok = rv[0]
-                idx2 = arith.muli(idx_i, c2_idx)
+                i2_i64 = arith.shli(arith.extsi(i64, idx_i32), arith.constant(i64, 1))
                 idx3 = arith.muli(idx_i, c3_idx)
-                memref_d.store(arith.select(v_ok, rv[1], c0_i32), rad_o, [idx2])
-                memref_d.store(arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(idx2, c1_idx)])
-                memref_d.store(arith.select(v_ok, rv[3], c0_f), m2d_o, [idx2])
-                memref_d.store(arith.select(v_ok, rv[4], c0_f), m2d_o, [arith.addi(idx2, c1_idx)])
+                _ptx_st_global_v2_i32(
+                    arith.select(v_ok, rv[1], c0_i32),
+                    arith.select(v_ok, rv[2], c0_i32),
+                    rad_o,
+                    i2_i64,
+                )
+                _ptx_st_global_v2_f32(
+                    arith.select(v_ok, rv[3], c0_f),
+                    arith.select(v_ok, rv[4], c0_f),
+                    m2d_o,
+                    i2_i64,
+                )
                 memref_d.store(arith.select(v_ok, depth_out, c0_f), dep_o, [idx_i])
                 memref_d.store(arith.select(v_ok, rv[5], c0_f), con_o, [idx3])
                 memref_d.store(arith.select(v_ok, rv[6], c0_f), con_o, [arith.addi(idx3, c1_idx)])
@@ -1811,7 +1835,10 @@ def _proj_ut_general_pallas(
         ),
         grid=grid,
         num_threads=2,
+        uninit_outputs=True,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(
         means_1d,
         quats_1d,

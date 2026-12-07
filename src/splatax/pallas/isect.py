@@ -428,6 +428,8 @@ def _count_tiles_pallas(
         grid=(pl.cdiv(n_entries, block),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m2d_1d, rad_1d, con_1d, opa_1d)
 
 
@@ -1327,6 +1329,8 @@ def _emit_tiles_pallas(
             ),
             num_threads=2,
             compiler_params=_NO_REDUCE,
+            pdl_wait=True,
+            pdl_launch=True,
         )(m2d_1d, rad_1d, con_1d, opa_1d, img_1d, order, counts_ord, end_offsets_ord, ac_in)
 
     def kernel(
@@ -1377,6 +1381,8 @@ def _emit_tiles_pallas(
         grid=(pl.cdiv(n_entries, block),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(m2d_1d, rad_1d, con_1d, opa_1d, img_1d, order, counts_ord, end_offsets_ord, ac_in)
 
 
@@ -1673,6 +1679,8 @@ def _radix_sort_pairs_pallas(
             scratch_types=(plgpu.SMEM((radix_r,), jnp.int32),),
             num_threads=2,
             compiler_params=_NO_REDUCE,
+            pdl_wait=True,
+            pdl_launch=True,
         )(k_in, pc_arr, shift_arr)
 
     def _scan_blocks_pass(histograms: Array) -> tuple[Array, Array]:
@@ -1817,6 +1825,8 @@ def _radix_sort_pairs_pallas(
             scratch_types=(plgpu.SMEM((warps + 1,), jnp.int32),),
             num_threads=2,
             compiler_params=_NO_REDUCE,
+            pdl_wait=True,
+            pdl_launch=True,
         )(histograms, pc_arr)
 
     def _scatter_pass(
@@ -2204,6 +2214,8 @@ def _radix_sort_pairs_pallas(
             ),
             num_threads=2,
             compiler_params=_NO_REDUCE,
+            pdl_wait=True,
+            pdl_launch=True,
         )(k_in, v_in, blk_offs, digit_totals, pc_arr, shift_arr)
 
     k, v = tile_keys, flatten_ids
@@ -2334,6 +2346,8 @@ def _scan_block_sums_pallas(
         scratch_types=(plgpu.SMEM((warps + 1,), jnp.int32),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(blk_arr, eff_n_arr)
     return blk_offs, total_1[0]
 
@@ -2427,6 +2441,8 @@ def _compact_vis_depth_pallas(
         scratch_types=(plgpu.SMEM((9,), jnp.int32),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(counts)
     blk_vis_offs, vis_count = _scan_block_sums_pallas(
         blk_vis, jnp.array([n_entries], dtype=jnp.int32), n_entries, chunk
@@ -2550,6 +2566,8 @@ def _compact_vis_depth_pallas(
         scratch_types=(plgpu.SMEM((9,), jnp.int32),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(counts, dep_1d, blk_vis_offs)
     return vis_keys, vis_ids, vis_count
 
@@ -2670,6 +2688,8 @@ def _gather_scan_counts_pallas(
         scratch_types=(plgpu.SMEM((9,), jnp.int32),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(counts, order, vc_arr)
     blk_offs, pair_count = _scan_block_sums_pallas(blk_sum, vc_arr, n_entries, chunk)
 
@@ -2775,6 +2795,8 @@ def _gather_scan_counts_pallas(
         scratch_types=(plgpu.SMEM((9,), jnp.int32),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(counts_ord, blk_offs, vc_arr)
     return counts_ord, end_offsets_ord, pair_count
 
@@ -2835,6 +2857,8 @@ def _fill_tail_pallas(
         input_output_aliases={0: 0, 1: 1},
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(tile_keys, flatten_ids, jnp.asarray(pair_count, jnp.int32).reshape(1))
 
 
@@ -2948,6 +2972,8 @@ def isect_offset_encode_pallas(
         grid=(pl.cdiv(total_tiles, block),),
         num_threads=2,
         compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
     )(ids_in, pc_in)
     return offsets.astype(out_dtype).reshape(n_images, tile_height, tile_width)
 
