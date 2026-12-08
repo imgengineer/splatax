@@ -3,7 +3,7 @@
 
 .. currentmodule:: splatax
 
-``splatax`` 提供高压缩比码本压缩与标准 PLY / SPLAT 导出接口。使用 :class:`PngCompression`，通过莫顿排序（:func:`sort_splats`）、K-means 球谐码本量化与无损二维 PNG 打包，100 万高斯（未压缩约 236 MB）可压缩至约 16.5 MB。
+``splatax`` 提供码本压缩与标准 PLY / SPLAT 导出接口。使用 :class:`PngCompression`，通过莫顿排序（:func:`sort_splats`）、K-means 球谐码本量化与无损二维 PNG 打包，100 万高斯（未压缩约 236 MB）可压缩至约 16.5 MB。
 
 使用示例
 --------

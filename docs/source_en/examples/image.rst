@@ -29,7 +29,7 @@ What It Demonstrates
   ``rgbs``) as JAX arrays.
 * Calling :func:`rasterization` (or :func:`rasterization_2dgs`) inside ``@jax.jit`` +
   ``jax.value_and_grad``.
-* Optimizing directly with ``optax.adam`` and saving rendered snapshots / animated GIFs.
+* Optimizing with ``optax.adam`` and saving rendered snapshots / animated GIFs.
 
 Minimal Code Pattern
 --------------------

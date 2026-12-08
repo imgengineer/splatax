@@ -57,7 +57,7 @@ Grain 数据加载与显存传输
 
 .. currentmodule:: splatax.data
 
-``splatax.data`` 将 ``grain.samplers.IndexSampler``\ （通过 :class:`OffsetIndexSampler` 支持任意训练步数与精确断点续训）与 ``grain.DataLoader`` 整合为统一数据管线。默认配置（``cache_images=False``、``worker_count=4``）下由 4 个独立工作进程通过零拷贝共享内存从磁盘流式解码图像；传入 ``cache_images=True`` 或 ``"auto"`` 时可将紧凑 ``uint8`` 缓冲预解码至 CUDA ``pinned_host`` 内存（零 GPU 显存占用）供进程内直接读取。
+``splatax.data`` 将 ``grain.samplers.IndexSampler``\ （通过 :class:`OffsetIndexSampler` 支持任意训练步数以及从检查点精确恢复训练）与 ``grain.DataLoader`` 整合为统一数据管线。默认配置（``cache_images=False``、``worker_count=4``）下由 4 个独立工作进程通过零拷贝共享内存从磁盘流式解码图像；传入 ``cache_images=True`` 或 ``"auto"`` 时可将紧凑 ``uint8`` 缓冲预解码至 CUDA ``pinned_host`` 内存（零 GPU 显存占用）供进程内零拷贝读取。
 
 .. autoclass:: ColmapCamera
    :members:

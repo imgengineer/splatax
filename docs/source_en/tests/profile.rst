@@ -6,7 +6,8 @@ Profiling
 .. currentmodule:: splatax
 
 ``splatax`` is developed with efficiency in mind and exposes runtime options that trade off
-compilation time, memory footprint, and throughput without changing numerical results:
+compilation time, memory footprint, and throughput. Apart from the quantized ``sh_compression``
+modes (``"32b"`` / ``"16b"``), these options do not change numerical results:
 
 - ``SPLATAX_BACKEND``: Selects the execution backend (``auto`` | ``pallas`` | ``cute`` | ``jax``).
   Both **Pallas Mosaic GPU** (``splatax.pallas``, default on Hopper/Blackwell ``sm_90+``) and
@@ -25,7 +26,7 @@ All profiling numbers below were measured on the **same idle NVIDIA GeForce RTX 
 ``sm_120a``) using identical NumPy RNG seeds (``7/11/19/23``; ``4,172,895`` vs. ``4,172,899``
 tile-Gaussian intersections; 5 warmup + median of 25 synchronized iterations), comparing
 ``splatax v0.1.1`` (commit ``c9c1c82``, ``Python 3.12``, ``jax[cuda13] >= 0.12.1``,
-``nvidia-cutlass-dsl[cu13] >= 4.9.0``) against upstream ``gsplat 1.6.0`` (commit ``512d366``,
+``nvidia-cutlass-dsl[cu13] >= 4.9.0``) against the baseline ``gsplat 1.6.0`` (commit ``512d366``,
 PyTorch ``2.15.0+cu132``, ``fused-ssim==1.0.0``, ``Adam(..., fused=True)``, ``packed=False``).
 
 End-to-End ``Trainer`` Step (1280×720)
@@ -88,11 +89,12 @@ strategy statistics) with ``tile_size=16`` and ``use_bucketing=True``.
 
 .. note::
 
-   At ``step=6`` (SH0), Adam bias correction enabled by default in ``v0.1.1`` (``t=7``) scales early
-   effective LR by ``~0.16×``, so synthetic Gaussians shrink more slowly during the 5 warmup steps
-   and retain more tile intersections. Steady-state ``step=3001`` (SH3) matches ``fd76720`` (3DGS
-   ``1.499`` vs. ``1.490 ms``), and after the Hopper/Blackwell kernel optimizations **Pallas Mosaic
-   GPU outperforms both CuTe DSL and gsplat 1.6.0 across every training step**.
+   At ``step=6`` (SH0), the Adam bias correction enabled by default in ``v0.1.1`` (``t=7``) scales
+   the early effective learning rate by ``~0.16×``, so synthetic Gaussians shrink more slowly during
+   the 5 warmup steps and retain more tile intersections. Steady-state ``step=3001`` (SH3) matches
+   ``fd76720`` (3DGS ``1.499`` vs. ``1.490 ms``). After the Hopper/Blackwell kernel optimizations,
+   **Pallas Mosaic GPU is faster than both CuTe DSL and gsplat 1.6.0 in every training-step
+   configuration in the table above**.
 
 Core Kernel Microbenchmarks
 ---------------------------
@@ -173,8 +175,8 @@ Zero-Unpack Compressed Inference (FP16 RGBT)
 
 End-to-end ``GaussianInferenceRenderer.render`` latency and throughput (median of 25 synchronized
 iterations) across ``none`` (FP16 SH3), ``32b`` (32 B/Gaussian YCoCg), and ``16b`` (16 B/Gaussian
-YCoCg), alongside upstream ``gsplat 1.6.0`` ``GaussianInferenceRenderer`` (JIT-compiled
-``gsplat_scene_cuda``) and reference ``rasterization()``:
+YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` (JIT-compiled
+``gsplat_scene_cuda``) and the reference ``rasterization()``:
 
 .. code-block:: bash
 
@@ -340,9 +342,11 @@ Built-In Profiler & Runners
 
 .. code-block:: bash
 
-   # Built-in kernel and step profiler
+   # Built-in replay profiler: re-runs captured rasterization() inputs on the backend selected by
+   # SPLATAX_BACKEND; --input is a .pkl written by rasterization() when
+   # GSPLAT_INPUT_CAPTURE_RASTERIZATION is set
    uv run splatax-profile --help
-   uv run splatax-profile --backend pallas
+   SPLATAX_BACKEND=pallas uv run splatax-profile --input /path/to/capture.pkl
 
    # Quick throughput sanity benchmark (~10s)
    uv run python examples/benchmarks/bench_throughput.py --quick

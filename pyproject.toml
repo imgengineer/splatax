@@ -1,7 +1,7 @@
 [project]
 name = "splatax"
 version = "0.1.1"
-description = "Complete JAX, Flax NNX, CuTe DSL, and Pallas Mosaic GPU implementation of gsplat (2DGS, 3DGS, 3DGUT, 4DGS, LiDAR)"
+description = "Differentiable Gaussian Splatting in JAX and Flax NNX with Pallas Mosaic GPU and CuTe DSL kernels and a gsplat-compatible API (2DGS, 3DGS, 3DGUT, 4DGS, LiDAR)"
 readme = "README_EN.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "src/splatax/kernels/LICENSE.*"]

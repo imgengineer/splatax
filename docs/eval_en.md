@@ -3,10 +3,10 @@
 <!-- sphinx-start -->
 # Evaluation
 
-This page reports the complete **140-run (70 runs per library)** controlled **same-GPU** [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) comparison between **`splatax v0.1.1`** (commit `c9c1c82` / tag `5057c42`, default `SPLATAX_BACKEND=auto` standalone **Pallas Mosaic GPU** backend) and upstream **`gsplat 1.6.0`** (`main` commit `512d366`, PyTorch `2.15.0+cu132` + CUDA `fused-ssim==1.0.0` + `Adam(..., fused=True)`) on an identical idle **NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)** under identical lossless `images_{f}_png` downscaling. Historical published reference baselines (TITAN RTX / RTX 4090, JPEG) are retained alongside for continuity.
+This page reports the complete **140-run (70 runs per library)** controlled **same-GPU** [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) comparison between **`splatax v0.1.1`** (measured at commit `c9c1c82`; tag `v0.1.1` points to commit `5057c42`; default `SPLATAX_BACKEND=auto`, i.e., the standalone **Pallas Mosaic GPU** backend) and the comparison baseline **`gsplat 1.6.0`** (`main` commit `512d366`, PyTorch `2.15.0+cu132` + CUDA `fused-ssim==1.0.0` + `Adam(..., fused=True)`) on an identical idle **NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)** under identical lossless `images_{f}_png` downscaling. Historical published reference baselines (TITAN RTX / RTX 4090, JPEG) are retained alongside for continuity.
 
 - **Total pure training time (63 valid 30k runs, 9×7)**: `gsplat 1.6.0` **6.52 h (391.0 min)** vs. `splatax v0.1.1` **2.63 h (157.8 min)** → **2.48× overall speedup** (all 70 `splatax` runs finish in **3.00 h / 180.2 min**).
-- **Quality & VRAM**: `splatax` **beats `gsplat 1.6.0` PSNR on 6 of 9 valid configs** (up to **+0.12 dB**), **matches or exceeds SSIM on all 9**, and lowers peak GPU memory by **6.3%–35.6%** on every config.
+- **Quality & VRAM**: `splatax` **achieves higher PSNR than `gsplat 1.6.0` on 6 of 9 valid configurations** (up to **+0.12 dB**), **matches or exceeds its SSIM on all 9**, and lowers peak GPU memory by **6.3%–35.6%** on every configuration.
 
 ## 3DGS
 
@@ -23,7 +23,7 @@ Performance on [Mip-NeRF 360 Captures](https://jonbarron.info/mipnerf360/) (aver
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.25** | **0.879** | **0.124** | 4.61 | 6m39s *(399.3 s)* | 3.08 | 6.52 |
 | **`splatax v0.1.1-30k` *(RTX 5090, PNG)*** | 29.20 | **0.879** | 0.130 | **3.00** *(-35.0%)* | **2m32s *(151.6 s, 2.63×)*** | 2.79 | **1.66** *(3.93×)* |
 
-This repo includes a standalone script ([`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py)) defaulting to lossless `PIL.Image.BICUBIC` `images_{f}_png` (pass `--no-prefer-png` for legacy JPEG runs). On the same RTX 5090, `splatax v0.1.1` trains **2.63× faster** than `gsplat 1.6.0` at 30k (`2m32s` vs. `6m39s`), uses **35.0% less peak GPU memory** (`3.00 GB` vs. `4.61 GB`, lower on all 7 scenes), and renders validation frames **3.93× faster** (**1.66 ms/img** / 602 FPS mean vs. `6.52 ms/img` / 153 FPS mean; up to 1,042 FPS on `bonsai`).
+This repository includes a standalone script ([`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py)) defaulting to lossless `PIL.Image.BICUBIC` `images_{f}_png` (pass `--no-prefer-png` for legacy JPEG runs). On the same RTX 5090, `splatax v0.1.1` trains **2.63× faster** than `gsplat 1.6.0` at 30k (`2m32s` vs. `6m39s`), uses **35.0% less peak GPU memory** (`3.00 GB` vs. `4.61 GB`, lower on all 7 scenes), and renders validation frames **3.93× faster** (**1.66 ms/img** / 602 FPS mean vs. `6.52 ms/img` / 153 FPS mean; up to 1,042 FPS on `bonsai`).
 
 ### Feature Ablation (Same-GPU RTX 5090 vs. `gsplat 1.6.0`)
 
@@ -42,7 +42,7 @@ Evaluation of all 8 3DGS configurations on Mip-NeRF 360 (30k steps, 7-scene mean
 
 Across all 8 3DGS configs on the same RTX 5090, `splatax v0.1.1` trains **2.31×–2.72× faster** and uses **6.3%–35.6% less peak VRAM** than `gsplat 1.6.0`, **exceeding PSNR on 6 of 8 configs** (`mcmc (3 mill)` reaches **29.97 dB / 0.895 SSIM**; `absgrad & antialiased` gains **+0.12 dB**) and **matching or exceeding SSIM on all 8**.
 
-### Trains Faster with Less GPU Memory (3DGS Default)
+### Training Memory and Time (3DGS Default)
 
 #### Train Mem (GB) ↓
 
@@ -104,7 +104,7 @@ Across all 8 3DGS configs on the same RTX 5090, `splatax v0.1.1` trains **2.31×
 | `gsplat 1.6.0-30k` | 6.05 | 1.22 | 1.18 | 5.01 | 1.77 | 1.56 | 4.75 | 3.08 |
 | **`splatax-30k`** | 4.94 | 1.39 | 1.16 | 4.33 | 1.72 | 1.38 | 4.63 | 2.79 |
 
-> **Protocol Note**: Both libraries run on an idle single **NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)** with `packed=False`, `cache_images=False`, `num_workers=4`, `seed=42`, outdoor `factor=4` / indoor `factor=2` lossless `PIL.Image.BICUBIC` `images_{f}_png`, `normalize=True`, `test_every=8`, `sh_degree=3`, `sh_degree_interval=1000`, `means_lr=1.6e-4 -> 1.6e-6`. `gsplat 1.6.0` (commit `512d366`) uses PyTorch `2.15.0+cu132`, compiled `sm_120` `fused-ssim==1.0.0` (commit `a7c48d6d`, reducing 720p SSIM from `1.23 ms` to `0.226 ms`), and `torch.optim.Adam(..., fused=True)`; `splatax v0.1.1` (commit `c9c1c82`) uses default `SPLATAX_BACKEND=auto` (standalone Pallas Mosaic GPU). Metrics are cross-checked on CPU against `torchmetrics` (`ΔPSNR < 6e-6 dB`, `ΔLPIPS_alex < 1e-8`, `ΔSSIM = +0.002`).
+> **Protocol Note**: Both libraries run on an idle single **NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)** with `packed=False`, `cache_images=False`, `num_workers=4`, `seed=42`, outdoor `factor=4` / indoor `factor=2` lossless `PIL.Image.BICUBIC` `images_{f}_png`, `normalize=True`, `test_every=8`, `sh_degree=3`, `sh_degree_interval=1000`, `means_lr=1.6e-4 -> 1.6e-6`. `gsplat 1.6.0` (commit `512d366`) uses PyTorch `2.15.0+cu132`, `fused-ssim==1.0.0` compiled locally for `sm_120` (commit `a7c48d6d`, reducing 720p SSIM from `1.23 ms` to `0.226 ms`), and `torch.optim.Adam(..., fused=True)`; `splatax v0.1.1` (commit `c9c1c82`) uses default `SPLATAX_BACKEND=auto` (standalone Pallas Mosaic GPU). Metrics are cross-checked on CPU against `torchmetrics` (`ΔPSNR < 6e-6 dB`, `ΔLPIPS_alex < 1e-8`, `ΔSSIM = +0.002`).
 >
 > **Run-to-Run Variation**: Every cell is a single run (`seed=42`); GPU atomic accumulation is not bit-deterministic.
 
@@ -132,7 +132,7 @@ Evaluated with `prune_opa=0.05`, `near_plane=0.2`, `far_plane=200.0`; regularize
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)*\* | 8.54\* | 0.022\* | 0.976\* | 1.61\* | 4m29s\* *(268.6 s)* | 0.85\* |
 | **`splatax v0.1.1-30k` *(RTX 5090, PNG)*** | **28.71** | **0.871** | **0.138** | **2.61** | **3m12s *(191.8 s)*** | 2.18 |
 
-> \* Upstream `gsplat 1.6.0` (`512d366`) `simple_trainer_2dgs.py` exhibits an upstream regression when `--normal_loss --dist_loss` is passed: all 7 scenes diverged to `5.70–11.41 dB` between steps 1,000–2,000 even while both `normal_lambda` and `dist_lambda` were still gated to `0.0`. Unregularized `2dgs_noreg` in the exact same environment converged normally to `29.04 dB`.
+> \* In `gsplat 1.6.0` (`512d366`), `simple_trainer_2dgs.py` exhibits a defect when `--normal_loss --dist_loss` is passed: all 7 scenes diverged to `5.70–11.41 dB` between steps 1,000–2,000 even while both `normal_lambda` and `dist_lambda` were still gated to `0.0`. Unregularized `2dgs_noreg` in the exact same environment converged normally on every scene (7-scene mean `29.04 dB`).
 
 ### 2DGS No-Regularization Per-Scene Breakdown (Same-GPU RTX 5090)
 
@@ -321,7 +321,7 @@ Evaluated with `prune_opa=0.05`, `near_plane=0.2`, `far_plane=200.0`; regularize
 
 ---
 
-## Improvement vs. Prior Baseline (`21cc8b2` JPG → `v0.1.1` PNG + Parity Fixes)
+## Comparison with the Prior Baseline (`21cc8b2` JPG → `v0.1.1` PNG + Parity Fixes)
 
 | Config | `21cc8b2` (JPG) PSNR / SSIM / LPIPS | **`v0.1.1` (PNG) PSNR / SSIM / LPIPS** | Δ PSNR | `21cc8b2` Mem | **`v0.1.1` Mem** | `21cc8b2` Time (s) | **`v0.1.1` Time (s)** |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -336,13 +336,13 @@ Evaluated with `prune_opa=0.05`, `near_plane=0.2`, `far_plane=200.0`; regularize
 | **2DGS (no reg.)** | 28.80 / 0.864 / 0.148 | **29.02 / 0.874 / 0.135** | **+0.22** | 3.37 GB | **2.54 GB** | 212.1 | 184.5 |
 | **2DGS (normal + dist. reg.)** | 28.48 / 0.861 / 0.152 | **28.71 / 0.871 / 0.138** | **+0.24** | 2.90 GB | **2.61 GB** | 216.2 | 191.8 |
 
-> With `cache_images=False` (`num_workers=4`), CPU-side decoding of lossless indoor `images_2_png` adds ~30–40 s compared with JPEG; heavy outdoor scenes (`bicycle` `207.5 -> 191.4 s`, `garden` `218.6 -> 196.1 s`) and 2DGS (`212.1 -> 184.5 s`) are strictly faster in `v0.1.1`, and every scene runs **2.2×–3.0× faster** than `gsplat 1.6.0` under the same PNG protocol.
+> With `cache_images=False` (`num_workers=4`), CPU-side decoding of lossless indoor `images_2_png` adds ~30–40 s compared with JPEG; heavy outdoor scenes (`bicycle` `207.5 -> 191.4 s`, `garden` `218.6 -> 196.1 s`) and 2DGS (`212.1 -> 184.5 s`) have lower absolute training times in `v0.1.1`, and under the same PNG protocol every scene runs **2.2×–3.1×** faster than with `gsplat 1.6.0` in the default configuration and **1.9×–2.8×** faster in 2DGS (no regularization).
 
 ---
 
 ## Reproducing These Results
 
-All `splatax` tables above can be reproduced directly with [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py) (`v0.1.1`):
+All `splatax` tables above can be reproduced with [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py) (`v0.1.1`):
 
 ```bash
 # 1. Run 3DGS Default (7k & 30k across all 7 Mip-NeRF 360 scenes; pass --no-prefer-png for legacy JPEG)

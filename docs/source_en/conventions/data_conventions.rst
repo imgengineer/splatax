@@ -62,12 +62,14 @@ OpenCV / 3DGS convention). Supported camera models include:
 Tensor Shapes: Unpacked vs. Packed
 ----------------------------------
 
-* **Unpacked** (``packed=False``, default): Intermediate projection outputs have dense
-  shape ``[..., C, N, ...]`` (camera batch :math:`C`, total Gaussians :math:`N`). Ideal
-  for single-view or small-batch training under ``@jax.jit`` with static shapes.
-* **Packed** (``packed=True``): Projection outputs are compacted to ``[nnz, ...]`` visible
-  ``(camera, gaussian)`` pairs indexed by ``camera_ids`` and ``gaussian_ids``, drastically
-  reducing intermediate memory for large multi-camera batches.
+* **Unpacked** (``packed=False``, the default of :func:`rasterization_2dgs` and
+  :class:`splatax.training.TrainConfig`): Intermediate projection outputs have dense
+  shape ``[..., C, N, ...]`` (camera batch :math:`C`, total Gaussians :math:`N`). This
+  layout suits single-view or small-batch training under ``@jax.jit`` with static shapes.
+* **Packed** (``packed=True``, the default of :func:`rasterization`): Projection outputs are
+  compacted to ``[nnz, ...]`` visible ``(camera, gaussian)`` pairs indexed by ``camera_ids``
+  and ``gaussian_ids``, significantly reducing intermediate memory for large multi-camera
+  batches.
 * **Colors & Spherical Harmonics**:
 
   * Direct RGB / N-D features (``sh_degree=None``): ``[N, D]`` or ``[C, N, D]``.

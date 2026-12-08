@@ -47,9 +47,9 @@ Tracing with ``jax.jit``
 :func:`rasterization` and :func:`rasterization_2dgs` can be traced by ``jax.jit``, alone or
 around ``jax.value_and_grad``, with two rules that follow from JAX requiring static shapes.
 
-**Pass** ``packed=False``. ``packed=True`` (the default of :func:`rasterization`, kept for
-``gsplat`` parity) returns only the visible Gaussians, so its output length depends on the
-data. It works eagerly; under tracing it raises a ``ValueError`` asking for ``packed=False``.
+**Pass** ``packed=False``. ``packed=True`` (the default of :func:`rasterization`, matching
+the ``gsplat 1.6.0`` API) returns only the visible Gaussians, so its output length depends on
+the data. It works eagerly; under tracing it raises a ``ValueError`` asking for ``packed=False``.
 
 **The tile-Gaussian intersection buffer has a static capacity.** Called eagerly with
 ``max_isects=None``, the buffer is sized exactly. Under tracing its capacity is
@@ -64,7 +64,7 @@ The returned ``meta`` reports it:
   intersection of this input on the active backend.
 - ``meta["pair_count"]``: the number of intersections actually rasterized.
 
-``max_isects`` is a static argument, so recovering means tracing again with a larger value:
+``max_isects`` is a static argument, so recovery requires tracing again with a larger value:
 
 .. code-block:: python
 
@@ -82,9 +82,9 @@ The returned ``meta`` reports it:
    if bool(meta["isect_overflow"]):
        renders, alphas, meta = make_render(int(meta["max_isects_required"]))(*args)
 
-Reading the flag synchronizes with the device, so check it as often as your application can
-afford. :class:`splatax.training.Trainer` and the ``splatax-view`` viewer do this for you:
-both grow the buffer when a view overflows it, and the trainer emits a ``RuntimeWarning``
+Reading the flag synchronizes with the device, so the check frequency should reflect the
+synchronization cost the application can tolerate. :class:`splatax.training.Trainer` and the
+``splatax-view`` viewer perform this check automatically: both grow the buffer when a view overflows it, and the trainer emits a ``RuntimeWarning``
 because the steps since its previous check may have rendered without the dropped Gaussians.
 
 .. autoclass:: RendererConfig

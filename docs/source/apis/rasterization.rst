@@ -37,9 +37,9 @@
 
 :func:`rasterization` 与 :func:`rasterization_2dgs` 均支持被 ``jax.jit`` 单独追踪，或配合 ``jax.value_and_grad`` 一起追踪；受限于 JAX 静态形状约束，需遵守以下两条规则：
 
-**传入** ``packed=False``。``packed=True`` 仅返回可见高斯，输出长度依赖数据内容；它在即时执行（eager）模式下可用，但在 JIT 追踪下会抛出 ``ValueError`` 并提示传入 ``packed=False``。
+**传入** ``packed=False``。``packed=True``\ （:func:`rasterization` 的默认值，与 ``gsplat 1.6.0`` 的 API 保持一致）仅返回可见高斯，输出长度依赖数据内容；它在即时执行（eager）模式下可用，但在 JIT 追踪下会抛出 ``ValueError`` 并提示传入 ``packed=False``。
 
-**瓦片-高斯相交缓冲区具有静态容量。** 即时模式下传入 ``max_isects=None`` 会按实际相交数精确分配；而在 JIT 追踪下缓冲区容量由 ``max_isects`` 决定，若留空 ``None``，后端启发式会为每个投影高斯分配 32 至 64 个相交槽位（在 ``tile_size=16`` 的 GPU 算子上为 ``min(M * tiles, max(32 * M, 8192))``，其中 ``M`` 为相机-高斯配对数）。若某视角所需相交数超过该容量，超出部分将被丢弃，并由返回的 ``meta`` 报告：
+**瓦片-高斯相交缓冲区具有静态容量。** 即时模式下传入 ``max_isects=None`` 会按实际相交数精确分配；而在 JIT 追踪下缓冲区容量由 ``max_isects`` 决定，若留空 ``None``，后端启发式会为每个投影高斯分配 32 至 64 个相交槽位（在 ``tile_size=16`` 的 GPU 核函数上为 ``min(M * tiles, max(32 * M, 8192))``，其中 ``M`` 为相机-高斯配对数）。若某视角所需相交数超过该容量，超出部分将被丢弃，并由返回的 ``meta`` 报告：
 
 - ``meta["isect_overflow"]``：布尔标量，为 ``True`` 表示发生了相交丢弃。
 - ``meta["max_isects_required"]``：整数标量，表示在当前后端上完整容纳本帧全部相交所需的 ``max_isects``。
@@ -96,7 +96,7 @@
 3DGUT / Eval3D 相机与传感器参数
 -------------------------------
 
-向 :func:`rasterization` 传入 ``with_ut=True, with_eval3d=True`` 即可启用无迹变换（Unscented Transform）投影与精确三维高斯求值 :cite:p:`wu20253dgut`，支持非针孔镜头、挡风玻璃外部畸变、卷帘快门与旋转激光雷达。
+向 :func:`rasterization` 传入 ``with_ut=True, with_eval3d=True`` 即可启用无迹变换（Unscented Transform）投影与精确三维高斯求值 :cite:p:`wu20253dgut`，支持非针孔镜头、挡风玻璃外部畸变、卷帘快门与旋转式激光雷达。
 
 .. autoclass:: UnscentedTransformParameters
 
@@ -110,8 +110,8 @@
 
 .. autoclass:: RollingShutterType
 
-旋转激光雷达参数
-----------------
+旋转式激光雷达参数
+------------------
 
 .. autoclass:: FOV
 

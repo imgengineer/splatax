@@ -8,46 +8,62 @@
 
 ## [Unreleased]
 
+### 性能优化
+- **Pallas Mosaic GPU 核函数：面向 Hopper / Blackwell 的 L2 局部性、占用率与 PDL 优化**（`87d041d`）：
+  - `_mgpu`：新增 `mgpu_planar_snake_2d` 瓦片调度、`mgpu_call` 中适用于 Hopper 及更新架构的 PDL（Programmatic Dependent Launch，`griddepcontrol`）封装、非 FTZ 的 `sqrt.approx`，以及 `v2` f32/i32 存储。
+  - 球谐函数：内联单相机情形的 `o_cam = -R^T @ t`；前向加载不再使用 evict-first `.cs` 提示，并优先采用 32 字节对齐的 Blackwell 256-bit `ld.global.v8.f32`（Hopper 回退为 128 线程 1D TMA）；反向保留 256 线程 `.cs` 流式加载。预热后 SH3 前向约加速 1.9×，前向 + 反向约加速 1.33×。
+  - 投影：将 2DGS 前向 / 反向与 UT 针孔投影分别融合为单个 `inline_mgpu` 核函数，加入提前裁剪与向量化加载 / 存储；通过统一相机参数外提及重算 `Q` 与 `P^T @ Sigma` 降低 3DGS 反向的寄存器压力（不求相机梯度时 72 → 64 个寄存器，求相机梯度时 91 → 88 个）。
+  - UT 投影：按需计算卷帘快门的 `pose0` / `pose1` 旋转，并在线累积平移后的 UT 矩（鱼眼 + 卷帘快门：120 → 104 个寄存器）；外提不透明度提前跳过判断，折叠常量除法，以 `rsqrt` 替代 `sqrt` + `divf`，并引入 FMA、`v2` 存储与 PDL。
+  - 光栅化器（3DGS、2DGS、Eval3D）、压缩推理与融合损失：引入 planar-snake 瓦片调度、PDL、Blackwell `v8` AoS 打包存储、`chunk=64` 的双缓冲 `macro16`、FMA、矩形裁剪中的近似 `rcp` / `sqrt`，以及驻留 L2 的融合损失梯度（3DGS 光栅化反向：72 → 68 个寄存器）。
+  - LiDAR、稀疏瓦片、瓦片相交与 `SelectiveAdam`：消除 LiDAR 中的 `divf` 常量，将 LiDAR 初始化升级为 Blackwell `v8` 访存、四元数预取升级为 `v4`，稀疏反向中的 `1/(1-alpha)` 改用 `rcp.approx`，稀疏 `means2d` 预取向量化为 `v2`，在密集贡献高斯查询中启用 planar-snake 调度，并启用 PDL。
+
+### 文档
+- 中英文 README、更新日志、Sphinx 文档与评测报告统一改为正式书面语，同步中英文内容并统一术语。
+- 明确 `splatax` 为独立实现，其公开 API 参考 `gsplat` 设计；文档将 `gsplat 1.6.0` 表述为 API 参考与性能对照基线，不再称其为上游项目。移除 README 中的“贡献、引用与开源许可”一节。
+- 更正测试数量（完整 GPU 测试套件 360 项；CPU 子集 192 项，其中 21 项仅限 GPU 的核函数回归测试在 CPU 上自动跳过）、3DGS 论文标题、README 中对 v0.1.0 后端优先级的描述、`splatax-profile` 的用法与用途、`splatax-view` 支持的显示模式、`rasterization()` 中 `packed` 参数的默认值、`examples/av_trainer.py --ckpt` 示例、`DeformNetwork` 的输出项、Grain 数据管线的适用范围、Orbax 检查点为同步保存、评测报告中的逐场景加速区间，并注明 `32b` / `16b` SH 压缩为有损量化；修复若干未能正确渲染的行内代码与粗体标记。
+
 ## [0.1.1] - 2026-12-06
 
 ### 变更
-- **后端级独立互斥调度（`Pallas Mosaic GPU (sm_90+) -> CuTe DSL -> Pure JAX`）与 Pallas 全算子补齐**：Pallas Mosaic GPU（`splatax.pallas`）与 CuTe DSL（`splatax.kernels`）各自成为 100% 完整的独立 GPU 后端。在 `SPLATAX_BACKEND=auto` 下按 GPU 架构严格互斥选择（不跨 GPU 后端逐算子回退）：Hopper/Blackwell GPU（`compute_capability >= 9.0`）全程使用 Pallas Mosaic GPU，前 Hopper NVIDIA GPU（`sm_8x`）全程使用 CuTe DSL，CPU 或 `float64` 使用 Pure JAX（`splatax._impl`）。补齐了全部原生 Pallas Mosaic GPU 核函数，包括 `pallas/sh.py`（FP16/BF16 系数、卷帘快门 `viewmats_rs`、packed/广播 SH）、`pallas/projection.py`（两遍 `packed=True` 3DGS 与 2DGS 投影及解析 VJP）、`pallas/rasterize*.py`（3DGS/2DGS/Eval3D 支持 `1 <= tile_size <= 16` 与 `cdim <= 64`）、`pallas/projection_ut.py`（全相机/畸变/LiDAR/卷帘快门 UT 投影）、`pallas/lidar.py`（`isect_tiles_lidar_pallas` 与 `rasterize_eval3d_lidar_pallas` 前后向）、`pallas/sparse.py`（全部 10 个稀疏瓦片、贡献高斯计数/ID、Top-K 与 `indices_in_range` 算子）以及 `pallas/inference_fused.py`（`infer_proj_sh_pallas`、`infer_rasterize_macro16_pallas`、`infer_rasterize_rgbt_f16_pallas`，接入 `gaussian_inference.py`）。同步更新 `_ops.py`、`rendering.py`、`losses.py`、`trainer.py`、回退测试与文档。
+- **后端级互斥调度（`Pallas Mosaic GPU (sm_90+) -> CuTe DSL -> Pure JAX`）与 Pallas 算子补齐**：Pallas Mosaic GPU（`splatax.pallas`）与 CuTe DSL（`splatax.kernels`）均成为覆盖全部算子的独立 GPU 后端。在 `SPLATAX_BACKEND=auto` 下按 GPU 架构互斥选择其一，两者之间不进行逐算子回退：Hopper/Blackwell GPU（`compute_capability >= 9.0`）统一使用 Pallas Mosaic GPU，Hopper 之前的 NVIDIA GPU（`sm_8x`）统一使用 CuTe DSL，CPU 或 `float64` 使用 Pure JAX（`splatax._impl`）。补齐全部原生 Pallas Mosaic GPU 核函数，包括 `pallas/sh.py`（FP16/BF16 系数、卷帘快门 `viewmats_rs`、packed/广播 SH）、`pallas/projection.py`（两遍 `packed=True` 3DGS 与 2DGS 投影及解析 VJP）、`pallas/rasterize*.py`（3DGS/2DGS/Eval3D 支持 `1 <= tile_size <= 16` 与 `cdim <= 64`）、`pallas/projection_ut.py`（全相机/畸变/LiDAR/卷帘快门 UT 投影）、`pallas/lidar.py`（`isect_tiles_lidar_pallas` 与 `rasterize_eval3d_lidar_pallas` 前后向）、`pallas/sparse.py`（全部 10 个稀疏瓦片、贡献高斯计数/ID、Top-K 与 `indices_in_range` 算子）以及 `pallas/inference_fused.py`（`infer_proj_sh_pallas`、`infer_rasterize_macro16_pallas`、`infer_rasterize_rgbt_f16_pallas`，接入 `gaussian_inference.py`）。同步更新 `_ops.py`、`rendering.py`、`losses.py`、`trainer.py`、回退测试与文档。
 
 ### 修复
 - **`jax.jit` 下静默截断修复**：当被追踪的 `rasterization` / `rasterization_2dgs` 所需瓦片-高斯交集数超过静态 `max_isects` 容量时，原先会静默丢弃超出部分。现已在全部后端的密集与 LiDAR 瓦片路径上通过 `meta["isect_overflow"]`（bool）与 `meta["max_isects_required"]`（完整容纳输入所需的 `max_isects`）显式上报。
 - **`Trainer` 交集缓冲扩容**：改为按未截断的实际需求扩容，不再受静态默认上限约束，同时覆盖小场景（`<= 8192` 高斯）、`adaptive_max_isects=False` 以及位姿/外观/深度训练步，并在检测到溢出时发出 `RuntimeWarning`。
 - **`splatax-view`**：发生交集缓冲溢出时自动以更大容量重绘，不再丢弃高斯。
-- **追踪模式下的 `packed=True`**：Pure JAX 与 Pallas 后端现在与 CuTe 一致，直接抛出明确的 `ValueError`（提示在 `@jax.jit` 内传入 `packed=False`），而非 `ConcretizationTypeError`。
+- **追踪模式下的 `packed=True`**：Pure JAX 与 Pallas 后端现与 CuTe 一致，抛出明确的 `ValueError`（提示在 `@jax.jit` 内传入 `packed=False`），而非 `ConcretizationTypeError`。
 - **`Trainer(use_bucketing=True)` 设备端重复状态副本**：训练运行在容量分桶上，先前场景、优化器与策略持有的原始数组会与分桶并存并在 `sync_bucket()`、`evaluate()`、`save_checkpoint()`、`export()` 或参数读取后常驻设备显存。后续训练步现会自动释放冗余副本：在 RTX 5090 Mip-NeRF 360 `garden` 上（7,000 步同步一次），下一步显存占用在 `mcmc_1m` 上从 `1.44 GB` 降至 `0.76 GB`，在 `default` 上从 `5.47 GB` 降至 `3.16 GB`（峰值从 `7.44 GB` 降至 `6.32 GB`）。`get_value()`、索引、优化器状态与 `strategy_state` 读取语义不变；仅跳过同步的 `Variable.get_raw_value()` 在训练期间返回空数组。
 - **CuTe AccuTile 瓦片相交越界访存修复**：计数核函数与发射核函数对椭圆弦长的乘加融合不同，导致跨越图像左/上边缘的高斯在瓦片边界 1 ULP 处可能相差 1 个瓦片，进而引发未写入槽位或越界覆盖（触发 `CUDA_ERROR_ILLEGAL_ADDRESS`）。现已对弦长与判别式显式采用舍入指令（`fma.rn` / `mul.rn`），确保两遍范围严格一致。
 - **3DGS / MCMC 训练质量与 `gsplat 1.6.0` 对齐**：
-  - `ColmapParser` 默认启用无损 `PIL.Image.BICUBIC` 降采样目录 `images_{factor}_png`（`prefer_png=True`），与上游 `gsplat 1.6.0` 保持一致；`examples/benchmarks/eval_m360.py` 新增 `--no-prefer-png` 参数用于复现旧 JPEG 评测。
-  - Pallas / CuTe `selective_adam_trainer_tail` 与 JIT 回退 / eager `Trainer` 路径在 `opacity_reg > 0` 或 `scale_reg > 0` 时对全部 active 行更新 `opacities` / `scales`（保持 `shN`/`means`/`quats`/`sh0` 的可见性门控），修复不可见高斯及 `antialiased` 预剔除高斯长期漏掉正则衰减导致的 MCMC relocation 停滞。
-  - `TrainConfig` 默认开启 `adam_bias_correction=True`（零额外开销的有效学习率标量，不改动 `mcmc_noise_scale`），消除早期训练步学习率过冲。
+  - `ColmapParser` 默认启用无损 `PIL.Image.BICUBIC` 降采样目录 `images_{factor}_png`（`prefer_png=True`），与 `gsplat 1.6.0` 保持一致；`examples/benchmarks/eval_m360.py` 新增 `--no-prefer-png` 参数用于复现旧 JPEG 评测。
+  - Pallas / CuTe `selective_adam_trainer_tail` 与 JIT 回退 / eager `Trainer` 路径在 `opacity_reg > 0` 或 `scale_reg > 0` 时对全部 active 行更新 `opacities` / `scales`（保持 `shN`/`means`/`quats`/`sh0` 的可见性门控），修复不可见高斯及被 `antialiased` 预剔除的高斯长期得不到正则化衰减、进而导致 MCMC 重定位停滞的问题。
+  - `TrainConfig` 默认开启 `adam_bias_correction=True`（以有效学习率缩放实现，无额外开销，且不改变 `mcmc_noise_scale`），消除训练初期的学习率过冲。
 
 ### 性能优化
-- **主机端 Default 致密化**：`refine_default_host_arrays` 将 `np.max(np.exp(scales), axis=-1)` 改为按列逐位等价折叠（4.6M 高斯下单次约 200 ms 开销大幅下降）。
-- **`examples/benchmarks/eval_m360.py` 初始分桶策略**：MCMC 从低于 `cap_max` 一档的容量桶起步，3DGS 默认策略从 `2**20` 起步，跳过早期分桶重编译且不改变最终分桶。
-- **`Trainer(use_bucketing=True)` 满桶保持**：当高斯数恰好填满容量桶（如 MCMC `cap_max = 2**20`）时保持常驻桶而不再退回主机路径，1M 高斯 MCMC refine 从 `174 ms` 降至 `32 ms`（`garden` 30k `116 s -> 86 s`，峰值显存 `1.79 -> 1.36 GB`）。
-- **设备端致密化规划**：`plan_default_refine_device` 与 `plan_mcmc_refine_device` 替代主机 NumPy 规划，5M 默认策略 refine 从 `342 ms` 降至 `43 ms`，1M MCMC 从 `34 ms` 降至 `16 ms`。
-- **CuTe 3DGS 前向 per-warp 裁剪**：在 `tile_size=16` AoS 路径上对每个 warp 的 `8×4` 像素块执行 float32 严格保守裁剪，图像逐位一致，前向指令数减少 38%–52%、耗时降低 23%–31%。
-- **SH 反向融合进 Adam 核函数**：编译态 `Trainer` 中 `SelectiveAdam` 直接接收 `dL/dcolors` 完成 clamp 掩码、`sh0`/`shN` 梯度与视角方向梯度，省去独立 SH 反向核函数启动与一次全量 `shN` 读取（1M 单步 `-6.1%`，5M `-5.4%`）。
-- **训练图像提前一步 H2D 预取**：新增 `splatax.data.prefetch_to_device`，将训练图像拷贝与上一步 GPU 计算重叠，消除步间空闲拷贝开销。
-- **Pallas Mosaic GPU 全量核函数优化**：将 SH 反向融合进 `SelectiveAdam`（`defer_bwd=True`）、SH 基函数计算与 `v4` 流式加载重叠、3DGS/2DGS/Eval3D 前向分块扩至 64（8-warp `cp.async` + per-warp 保守裁剪）、3DGS 反向 `8×8` 四象限裁剪与延迟累积（`84 -> 72` 寄存器）、2DGS 反向双缓冲 cofactor、Eval3D 四元数梯度外提、混合 warp 协作瓦片发射与 `uint16` 基数排序、`fused_loss` 峰值寄存器降至 128、3DGS 投影提前视锥/透明度裁剪与向量化写入。RTX 5090 单步中位耗时：1M MCMC `-18.5%`（`2.758 -> 2.248 ms`）、5.09M Default `-11.5%`（`8.489 -> 7.514 ms`）、2DGS `-18.3%`（`3.026 -> 2.472 ms`）、3DGUT `-14.8%`（`3.181 -> 2.710 ms`）。
-- **CuTe DSL 光栅化、可见压缩深度基数排序、SH、投影与 SelectiveAdam 优化**：3DGS 反向升级为 4-warp `8×8` 四象限布局（`78 -> 60` 寄存器，`-28.8%`）、前向扩至 `fwd_batch=64`、`>= 3M` 场景启用可见 `v4` 压缩与单二进制复用 8-bit 深度基数排序（5M 下 `409.4 -> 153.7 µs`，`-62.5%`）、`sort_pairs_by_tile` 复用编译产物（`505 -> 220 ms`）、零 SMEM 混合 AccuTile 发射、单 barrier 合并 SH 前向（`-14.2%`）及双缓冲 2DGS/Eval3D 反向。RTX 5090 单步中位耗时：1M MCMC `-14.4%`（`2.490 -> 2.131 ms`）、5.09M Default `-17.5%`（`8.591 -> 7.088 ms`）、2DGS `-5.2%`、3DGUT `-5.1%`。
+- **主机端 Default 致密化**：主机端 refine（`refine_default_host_arrays`，`DefaultStrategy`）此前使用 `np.max(np.exp(scales), axis=-1)` 计算每个高斯的最大尺度，NumPy 在较短的末轴上归约约需每行 20 ns（4.6M 高斯时每次 refine 约 200 ms）；现改为按列折叠末轴，结果逐位一致。
+- **`examples/benchmarks/eval_m360.py` 初始分桶策略**：MCMC 从低于 `cap_max` 一档的容量桶起步，3DGS 默认策略从 `2**20` 起步，跳过早期的分桶切换（每次切换都需重新编译核函数，约 2.5 s），且不改变最终分桶。
+- **`Trainer(use_bucketing=True)` 满桶保持**：当高斯数恰好填满容量桶（如 MCMC 的 `cap_max` 等于某一桶容量 `2**20`，或 `bucket_min_size == cap_max`）时，训练器此前会丢弃常驻桶，每次 refine 均经由策略的主机路径；现只要启用分桶即保持常驻桶。1M 高斯的 MCMC refine 从 `174 ms` 降至 `32 ms`；在 RTX 5090 上的 Mip-NeRF 360 `garden` 场景中（`cap_max = 2**20`），30k 训练从 `116 s` 降至 `86 s`，峰值显存从 `1.79 GB` 降至 `1.36 GB`，质量指标不变。
+- **`Trainer(use_bucketing=True)` 设备端致密化规划**：桶内 refine 此前需将均值、尺度、四元数、不透明度与致密化统计量拷回主机，并以 NumPy 完成规划。现 `DefaultStrategy` 的逐高斯决策、gather 索引与分裂子高斯均在设备端计算，主机仅回读每个高斯 1 字节（用于计数与场景钩子），分裂噪声仍取自与此前相同的 NumPy 随机流；`MCMCStrategy` 仍在主机端依据不透明度抽取重定位与增长样本（因此选中的高斯不变），尺度、不透明度与 gather 索引则在设备端更新。refine 单步耗时：5M 高斯（`default`）从 `342 ms` 降至 `43 ms`，1M 高斯（`mcmc`）从 `34 ms` 降至 `16 ms`。结合上述基准测试分桶策略，RTX 5090 上 Mip-NeRF 360 `garden` 场景的 `default` 训练在 7k 时从 `81 s` 降至 `60 s`、在 30k 时从 `334 s` 降至 `277 s`，`mcmc_1m` 从 `96 s` 降至 `82 s`，质量指标与峰值显存的变化均在运行间波动范围内。规划结果与主机规划在 float32 舍入范围内一致：与阈值相差不足 1 ULP 的值可能得到相反判定。`splatax.strategy.ops` 内部的 `plan_default_refine_host` 与 `plan_mcmc_refine_host` 由 `plan_default_refine_device` 与 `plan_mcmc_refine_device` 取代。
+- **CuTe 3DGS 前向光栅化器逐 warp 裁剪**：在训练路径（AoS 暂存，`tile_size=16`）上，每个 warp 负责着色瓦片内 `8×4` 的像素块。现每个 warp 先以高斯 alpha 可达混合阈值区域的包围盒测试全部已暂存的高斯，仅让通过测试的高斯参与其像素的计算。该测试在 float32 下是保守的，因此图像逐位一致。前向核函数在 1M 与 5M 高斯下分别减少 38% 与 52% 的执行指令，耗时分别降低 23% 与 31%。在 RTX 5090 上的 Mip-NeRF 360 `garden` 场景中，30k 训练 `mcmc_1m` 从 `81.6 s` 降至 `79.5 s`，`default` 从 `276 s` 降至 `269 s`，质量指标与峰值显存的变化均在运行间波动范围内。
+- **CuTe 训练步：SH 反向计算并入 Adam 核函数**：此前球谐函数的反向计算是独立的核函数，为求出经由视角方向传到均值的梯度，需要再次读取每个获得颜色梯度的高斯的全部 `shN` 系数，随后融合 Adam 核函数又为更新这些系数再读取一遍。现编译后的 `Trainer` 训练步中，Adam 核函数接收 `dL/dcolors` 并完成整个反向计算（clamp 掩码、`sh0` 与 `shN` 梯度、视角方向梯度），不再启动独立核函数。在同一保存的训练状态上，新旧代码单步结果之差不超过同一代码两次运行之差。单步耗时在 1M 高斯下降低 6.1%（`2.18 ms` → `2.05 ms`），在 5M 高斯下降低 5.4%（`8.35 ms` → `7.90 ms`）。在 RTX 5090 上的 Mip-NeRF 360 中，30k 训练在 `garden` 场景下 `mcmc_1m` 从 `79.9 s` 降至 `75.8 s`、`default` 从 `268.8 s` 降至 `254.5 s`，在 `bonsai` 场景下 `2dgs_noreg` 从 `138.0 s` 降至 `134.2 s`，质量指标与峰值显存的变化均在运行间波动范围内。
+- **训练循环：训练图像提前一步上传**：XLA 仅在设备上已排队的工作完成后才启动主机到设备的拷贝。此前训练循环在使用某张训练图像的训练步之前才发起其拷贝，因此拷贝发生在两个训练步之间，期间 GPU 处于空闲（1297×840 图像约 60 µs）。新增的 `splatax.data.prefetch_to_device` 封装数据迭代器，提前一项发起每张图像的拷贝，使其与上一训练步重叠执行。`train()`、`examples/simple_trainer.py` 与 `examples/benchmarks/eval_m360.py` 均已采用，图像内容与顺序不变。在 RTX 5090 上的 Mip-NeRF 360 `garden` 场景中，`mcmc_1m` 的 30k 训练从 `76.0 s` 降至 `75.3 s`（交替各运行三次，启用该改动的每次运行均快于未启用的每次运行）；`default` 一次运行耗时 `253.7 s`，对照组为 `255.0 s` 与 `255.5 s`，处于运行间波动范围内。
+- **Pallas Mosaic GPU 后端核函数优化**：将 SH 反向计算并入 `SelectiveAdam`（`splatax._ops.spherical_harmonics` 中的 `defer_bwd=True` 与 `splatax.training._step` 中的 `fuse_sh_bwd`）、SH 基函数计算与 `v4` 流式加载重叠、3DGS/2DGS/Eval3D 前向分块扩至 64（8-warp `cp.async` + per-warp 保守裁剪）、3DGS 反向 `8×8` 四象限裁剪与延迟累积（`84 -> 72` 寄存器）、2DGS 反向双缓冲 cofactor、Eval3D 四元数梯度外提、混合 warp 协作瓦片发射与 `uint16` 基数排序、`fused_loss` 峰值寄存器从 175 降至 128、3DGS 投影提前视锥/透明度裁剪与向量化写入。RTX 5090 单步中位耗时：1M MCMC `-18.5%`（`2.758 -> 2.248 ms`）、5.09M Default `-11.5%`（`8.489 -> 7.514 ms`）、2DGS `-18.3%`（`3.026 -> 2.472 ms`）、3DGUT `-14.8%`（`3.181 -> 2.710 ms`）。
+- **CuTe DSL 光栅化、可见压缩深度基数排序、SH、投影与 SelectiveAdam 优化**：3DGS 反向升级为 4-warp `8×8` 四象限布局（`78 -> 60` 寄存器，`-28.8%`）、前向扩至 `fwd_batch=64`、`>= 3M` 场景启用可见 `v4` 压缩与单二进制复用 8-bit 深度基数排序（5M 下 `409.4 -> 153.7 µs`，`-62.5%`）、`sort_pairs_by_tile` 复用编译产物（`505 -> 220 ms`）、零 SMEM 混合 AccuTile 发射、单 barrier 合并 SH 前向（`-14.2%`）及双缓冲 2DGS/Eval3D 反向。RTX 5090 单步中位耗时：1M MCMC `-14.4%`（`2.490 -> 2.131 ms`）、5.09M Default `-17.5%`（`8.591 -> 7.088 ms`）、2DGS `-5.2%`（`2.369 -> 2.245 ms`）、3DGUT `-5.1%`（`2.865 -> 2.718 ms`）；Mip-NeRF 360 `default/bicycle` 7k 训练从 `46.7 s` 降至 `40.3 s`。
 - **全设备端 Default & MCMC 致密化 + Pallas 大规模压缩深度排序**：
-  - **`DefaultStrategy` 致密化（4.5M 高斯 `182.1 -> 6.24 ms`，快 `29.2×`）**：融合计数输出（仅 12 B D2H）、`_quat_rotate_vec` 直接四元数旋转、零分配逐元素 Threefry-2x32-16 计数器噪声（分桶/非分桶逐位一致）、空闲 refine 短路与 donated 就地不透明度重置、共享零填充 gather JIT、单组件 `component_index` 延迟同步，以及活跃致密化阶段分桶缩容滞回。
-  - **`MCMCStrategy` 致密化（3M 高斯 `41.6 -> 1.08 ms`，快 `38.5×`）**：以两级分层 float32 GPU 多项式采样器 `_gpu_multinomial_sample_2level` 替代主机 float64 `rng.choice`（分桶/非分桶逐位一致）、设备端 O(n) `cum_binoms` 重定位，并在 `cap == next_cap` 时使用解耦的 donated 就地稀疏写入（`_MCMC_MIN_K=65536`）避免整桶 3.3 GB 复制。
+  - **`DefaultStrategy` 致密化（4.5M 高斯 `182.1 -> 6.24 ms`，加速 `29.2×`）**：融合计数输出（仅 12 B D2H）、`_quat_rotate_vec` 直接四元数旋转、零分配逐元素 Threefry-2x32-16 计数器噪声（分桶/非分桶逐位一致）、空闲 refine 短路与 donated 就地不透明度重置、共享零填充 gather JIT、单组件 `component_index` 延迟同步，以及活跃致密化阶段分桶缩容滞回。
+  - **`MCMCStrategy` 致密化（3M 高斯 `41.6 -> 1.08 ms`，加速 `38.5×`）**：以两级分层 float32 GPU 多项式采样器 `_gpu_multinomial_sample_2level` 替代主机 float64 `rng.choice`（分桶/非分桶逐位一致）、设备端 O(n) `cum_binoms` 重定位，并在 `cap == next_cap` 时使用解耦的 donated 就地稀疏写入（`_MCMC_MIN_K=65536`）避免整桶 3.3 GB 复制。
   - **Pallas `isect_tiles` 大规模压缩与共享 pass 基数排序**：统一动态 `shift_arr` 基数排序（1M 编译 `370 -> 269 ms`），并在 `>= 3M` 场景启用确定性两遍可见压缩、动态深度排序与活跃前缀和发射（5.24M 下 `0.852 -> 0.614 ms`，`-28%`）。
-- **Pallas Mosaic GPU Hopper / Blackwell（`sm_90a` / `sm_120a`）硬件特性优化**：在 `pallas/_mgpu.py` 与光栅化、瓦片相交排序、球谐、融合损失、`SelectiveAdam` 及零解包压缩推理核函数中引入 32-bit 共享内存寻址、Blackwell 256-bit `v8` 向量化全局访存、向量化全局原子归约（`red.relaxed.gpu.global.add.v2/v4.f32`）、打包 `f32x2` 算术、`ex2.approx.f16x2`、TMA 1D 双缓冲加载与 `st.bulk` 共享内存清零、`elect.sync` 与 `redux.sync.max.s32` 等原语。在 RTX 5090 同场景微基准（300k @ 720p，`4.17M` 交集）下，相比 `21cc8b2`：`isect_tiles` 提速 **1.35×**（`0.265 -> 0.196 ms`）、`Rasterize C=3 fwd+bwd` 提速 **1.15×**（`0.455 -> 0.397 ms`）、`3DGS 300k` 稳态单步降至 **`1.499 ms`**（对比 `gsplat 1.6.0` `5.328 ms` 快 **3.55×**），`2DGS 100k` 稳态快 **4.39×**，`3DGUT 100k` 稳态快 **3.57×**。
+  - **RTX 5090 端到端基准测试（`SPLATAX_BACKEND=auto` 优先使用 Pallas，对照 `6805475` 的 CuTe）**：`default/bicycle` 7k `43.4 -> 35.0 s`（`-19.4%`，`3.20 -> 3.07 GB`，`23.65 dB`），30k `206.9 -> 201.9 s`（`4.89 -> 4.81 GB`，`25.21 dB`）；`mcmc_1m/garden` 30k `67.0 -> 66.5 s`（`1.21 -> 1.15 GB`，`26.87 dB`）；`mcmc_3m/bicycle` 30k `139.7 -> 137.1 s`（`25.16 dB`）。
+- **Pallas Mosaic GPU Hopper / Blackwell（`sm_90a` / `sm_120a`）硬件特性优化**：在 `pallas/_mgpu.py` 与光栅化、瓦片相交排序、球谐、融合损失、`SelectiveAdam` 及零解包压缩推理核函数中引入 32-bit 共享内存寻址、Blackwell 256-bit `v8` 向量化全局访存、向量化全局原子归约（`red.relaxed.gpu.global.add.v2/v4.f32`）、打包 `f32x2` 算术、`ex2.approx.f16x2`、TMA 1D 双缓冲加载与 `st.bulk` 共享内存清零、`elect.sync` 与 `redux.sync.max.s32` 等原语。在 RTX 5090 上的同场景微基准测试（300k @ 720p，`4.17M` 交集）下，相比 `21cc8b2`：`isect_tiles` 加速 **1.35×**（`0.265 -> 0.196 ms`）、`Rasterize C=3 fwd+bwd` 加速 **1.15×**（`0.455 -> 0.397 ms`）、`3DGS 300k` 稳态单步降至 **`1.499 ms`**（相对 `gsplat 1.6.0` 的 `5.328 ms` 加速 **3.55×**），`2DGS 100k` 稳态加速 **4.39×**，`3DGUT 100k` 稳态加速 **3.57×**。
 
 ### 文档
 - **品牌视觉与 SVG Logo 重设计**：重绘 `assets/splatax-logo.svg`、`assets/splatax-logo-dark.svg` 与独立方形图标 `assets/splatax-mark.svg`，统一中英文 Sphinx Furo 主题配色与 `favicon`。
-- **同机 RTX 5090 70 组 Mip-NeRF 360 评测验证（对比 `gsplat 1.6.0` `512d366`）**：在相同无损 `images_{f}_png`、`fused-ssim==1.0.0` 与 fused Adam 协议下，9 组有效配置（63 次运行）总纯训练耗时 **2.63 h vs 6.52 h（2.48× 加速）**；6 组 PSNR 反超 `gsplat 1.6.0`（最高 **+0.12 dB**），全部 9 组 SSIM 持平或领先，相对 `21cc8b2` 全线提升 **+0.20 ~ +0.72 dB**（`mcmc_3m` **29.97 dB / 0.895 SSIM**，`mcmc_antialiased` **+0.72 dB → 29.51 dB**，`default` 30k **29.20 dB**、`2m32s` / **2.63×**、`3.00 GB` / **-35.0%**）；`2dgs_reg` 7 场景全部稳定收敛（**28.71 dB**，`3m12s`）。
+- **同一 RTX 5090 上的 70 组 Mip-NeRF 360 评测（对照 `gsplat 1.6.0` `512d366`）**：在相同的无损 `images_{f}_png`、`fused-ssim==1.0.0` 与 fused Adam 协议下，9 组有效配置（63 次运行）的纯训练总耗时为 **2.63 h，`gsplat 1.6.0` 为 6.52 h（加速 2.48×）**；6 组配置的 PSNR 高于 `gsplat 1.6.0`（最多高 **+0.12 dB**），全部 9 组的 SSIM 持平或更高；相对提交 `21cc8b2`，各配置 PSNR 提升 **+0.20 ~ +0.72 dB**（`mcmc_3m` 为 **29.97 dB / 0.895 SSIM**；`mcmc_antialiased` 提升 **+0.72 dB** 至 **29.51 dB**；`default` 30k 为 **29.20 dB**、`2m32s`（**2.63×**）、`3.00 GB`（**-35.0%**））；`2dgs_reg` 在全部 7 个场景上稳定收敛（**28.71 dB**，`3m12s`）。
 - **默认中文 + 中英双语文档体系**：将 `docs/eval.md`、`CHANGELOG.md` 与默认 Sphinx 文档站点（`docs/source/`，发布至根路径 `/`）设为简体中文，同时提供完整英文版（`docs/eval_en.md`、`CHANGELOG_EN.md`、`docs/source_en/`，发布至 `/en/`）及侧边栏同页语言切换。
-- 补充了函数式 API 的 `jax.jit` 追踪契约（`packed=False`、静态 `max_isects`、溢出上报）并修正迁移指南。
-- **Mip-NeRF 360 评测与性能剖析表（`21cc8b2`，独立 Pallas Mosaic GPU）**：在默认 `SPLATAX_BACKEND=auto`（RTX 5090 纯 Pallas Mosaic GPU）下重跑全部 70 组 Mip-NeRF 360 评测（总训练耗时 `2.83 h -> 2.77 h` / `9,983 s`）与 Pallas / CuTe 双后端算子、单步训练及压缩推理微基准。7 场景均值：`default` 7k 从 `36.1 s` 降至 `30.9 s`（`-14.4%`，7 场景全部更快，`2.34 GB`），30k 降至 `141.3 s`（`2m21s`，**28.96 dB PSNR / 0.870 SSIM**，`3.15 GB`，验证渲染 `1.98 ms/张`）；`absgrad` 达 **29.10 dB**（`2.15 min`），`absgrad & antialiased` 达 **29.14 dB**（`2.17 min`），`2dgs_noreg` 达 **28.80 dB**（`3m32s`），`2dgs_reg` 从 `237.4 s` 降至 `216.2 s`（`-8.9%`）。
-- **历史评测记录（`6805475` / `e09678b`）**：记录了 CuTe DSL 与分桶优化阶段在 RTX 5090 上的 70 组 Mip-NeRF 360 迭代结果（3DGS default 30k：`232 s -> 166.3 s -> 143.8 s -> 141.3 s`）。
+- 补充函数式 API 在 `jax.jit` 下的追踪约定（`packed=False`、静态 `max_isects`、溢出上报），并修正迁移指南中有关默认调用可在 `@jax.jit` 内运行的错误表述。
+- **Mip-NeRF 360 评测与性能剖析表（`21cc8b2`，独立 Pallas Mosaic GPU 后端）**：在默认 `SPLATAX_BACKEND=auto`（RTX 5090 上即 Pallas Mosaic GPU 后端）下重新运行全部 70 组 Mip-NeRF 360 评测（总训练耗时 `2.83 h -> 2.77 h` / `9,983 s`），以及 Pallas / CuTe 双后端的算子、单步训练与压缩推理微基准测试。7 个场景均值：`default` 7k 从 `36.1 s` 降至 `30.9 s`（`-14.4%`，7 个场景均有加速，峰值显存 `2.34 GB`），30k 从 `143.8 s` 降至 `141.3 s`（`2m21s`，**28.96 dB PSNR / 0.870 SSIM**，峰值显存 `3.15 GB`，验证渲染 `1.98 ms/张`）；`absgrad` 达 **29.10 dB**（`2.15 min`），`absgrad & antialiased` 达 **29.14 dB**（`2.17 min`），`2dgs_noreg` 达 **28.80 dB**（`3m32s`），`2dgs_reg` 从 `237.4 s` 降至 `216.2 s`（`-8.9%`）。
+- **Mip-NeRF 360 评测表（`6805475`）**：在 CuTe DSL 核函数与编译耗时优化之后，于 RTX 5090 上重新运行全部 70 组评测并重新生成评测表。全部 8 组 3DGS 配置的 30k 平均训练耗时降低 12.8%–14.1%（`default` `166.3 s -> 143.8 s` / `2m24s`，7k `37.6 s -> 36.1 s`）；`default` 30k 达到 **28.96 dB PSNR / 0.871 SSIM**，峰值显存 **3.09 GB**，验证渲染 `1.95 ms/张`。
+- **Mip-NeRF 360 评测表（`e09678b`）**：在提交 `e09678b` 上重新运行 70 组评测，并更新 `docs/eval.md` 与两份 README 中仍为 v0.1.0 数值的 `splatax` 行。7 个场景均值下，各配置 30k 训练耗时均降低 21%–29%（3DGS 默认配置 `232 s -> 166 s`，7k `69 s -> 38 s`；`mcmc (1 mill)` `129 s -> 93 s`；2DGS 无正则化 `266 s -> 201 s`），峰值显存降低 2%–10%。
 
 ## [0.1.0] - 2026-12-02
 
@@ -61,20 +77,25 @@
 - **动态 4DGS（G-SHARP）**：在 `splatax.contrib.dynamic` 提供 `HexPlaneField`、`DeformNetwork`、`DeformationTable` 与 `DynamicStrategy`。
 - **零解包压缩推理（HiGS 风格）**：`GaussianInferenceScene`（原生 FP16 / `32b` / `16b` YCoCg SH3 码流缓存）与 `GaussianInferenceRenderer`（后端/精度感知 LRU JIT 缓存、`tile_size=8` 两级 `16×16` → `4×(8×8)` 子瓦片裁剪、FP16 RGBT 输出）。
 
-### 三层执行后端栈（v0.1.0）
-- **CuTe DSL（`splatax.kernels`）**：CUDA 13 GPU 核函数，包含 AoS 打包、双缓冲 `cp.async` 预取、`2×2` quad 多像素光栅化与 `half2` warp 归约、32 行合并访存分阶 SH（0–4 阶，FP16/BF16）、AccuTile 保守椭圆裁剪、128-bit 向量化基数排序、80 寄存器流式融合 L1+SSIM 及 6 张量融合 `SelectiveAdam`。
+### 三层执行后端（`CuTe DSL → Pallas Mosaic GPU → Pure JAX`）
+- **CuTe DSL（`splatax.kernels`）**：第一优先级 CUDA 13 GPU 后端，包含 AoS 打包、双缓冲 `cp.async` 预取、`2×2` quad 多像素光栅化与 `half2` warp 归约、32 行合并访存分阶 SH（0–4 阶，FP16/BF16）、AccuTile 保守椭圆裁剪、128-bit 向量化基数排序、80 寄存器流式融合 L1+SSIM 及 6 张量融合 `SelectiveAdam`。
 - **JAX 变换集成**：在 `cutlass_call_inner_p` 上注册 `vmap` 与 `shard_map(check_vma=True)` 规则，并在 `splatax.distributed` 提供可微变长 `all_to_all_tensor_list` 与多进程 `cli` 启动器。
-- **Pallas Mosaic GPU（`splatax.pallas`）**：完整前向与解析反向 GPU 核函数。
-- **Pure JAX（`splatax._impl`）**：便携参考实现，支持 CPU 与 `float64`。
+- **Pallas Mosaic GPU（`splatax.pallas`）**：第二优先级 GPU 回退后端，提供完整的前向与解析反向核函数。
+- **Pure JAX（`splatax._impl`）**：可移植的参考实现，支持 CPU 与 `float64`。
 
-### 训练、数据加载、指标与断点
-- **Flax NNX `Trainer` 与 `splatax-train` CLI**：零拷贝 `donate_argnums` 更新、有界 LRU JIT 缓存、异步 `grain` 预取与非阻塞日志、`means_lr` 指数衰减、SE(3) `CameraOptModule`、`BilateralGrid` 与 `PPISP` 外观补偿、稀疏深度监督、验证评估及 `orbax-checkpoint` 断点续训。
-- **显存与致密化优化**：64k 以上启用四分频 `BucketedSplats` 容量分桶与桶内单遍 GPU gather 致密化、自适应 `max_isects` 交集缓冲、主机端 O(N log N) `cKDTree` 尺度初始化与 2DGS 训练默认配置。
-- **数据集加载器（`splatax.io_manager`）**：全模型 COLMAP `.txt`/`.bin` 解析器与去畸变/归一化、`EndoNeRFParser`/`EndoNeRFDataset` 及 NVIDIA NCore v4 加载器。
-- **评估指标（`splatax.metrics`）**：纯 JAX `psnr`、`ssim`、`compute_image_metrics` 及支持预训练 AlexNet/VGG16 权重的 `LPIPS`。
-- **导出、压缩与工具链**：PLY / SPLAT 导出与读取、`PngCompression`、Viser 交互查看器（`splatax-view`）、`splatax-profile` 及可复现基准套件（`examples/benchmarks/`）。
+### 训练、数据加载、评估指标与检查点
+- **Flax NNX `Trainer` 与 `splatax-train` CLI**：零拷贝 `donate_argnums` 更新、有界 LRU JIT 缓存、异步 `grain` 预取与非阻塞日志、`means_lr` 指数衰减、SE(3) `CameraOptModule`、`BilateralGrid` 与 `PPISP` 外观补偿、稀疏深度监督、验证集评估，以及基于 `orbax-checkpoint` 的检查点保存与恢复。
+- **训练显存与致密化优化**：
+  - 高斯数超过 64k 后按四分之一倍频程增长的 `BucketedSplats` 容量分桶，`DefaultStrategy` 与 `MCMCStrategy` 均在桶内以单遍 GPU gather 完成致密化（refine 期间无 XLA 重编译，峰值显存不翻倍）。
+  - 自适应 `max_isects` 交集缓冲，取代按最坏情况静态预分配。
+  - 主机端 O(N log N) `scipy.spatial.cKDTree` `knn_scale_init`，消除初始化阶段数 GB 的 GPU 显存峰值。
+  - 2DGS 训练默认配置（`near_plane=0.2`、`far_plane=200.0`、延后启用的 `normal_start_iter` / `dist_start_iter`、对 alpha 权重分离梯度）。
+- **数据集加载器（`splatax.io_manager`）**：全模型 COLMAP `.txt`/`.bin` 解析器（支持 `SIMPLE_PINHOLE`、`PINHOLE`、`SIMPLE_RADIAL`、`RADIAL`、`OPENCV`、`OPENCV_FISHEYE`、`FULL_OPENCV`），提供纯 NumPy 去畸变、场景归一化、train/val 划分与稀疏深度图；`EndoNeRFParser` / `EndoNeRFDataset`；以及 NVIDIA NCore v4 加载器（`NCoreParser`、`NCoreDataset`、`load_ncore_lidar_gt`）。
+- **评估指标（`splatax.metrics`）**：纯 JAX 实现的 `psnr`、`ssim`、`compute_image_metrics` 与 `LPIPS`（支持 Zhang 等人提出的标准 5 级 AlexNet / VGG16 预训练权重；离线使用 Gabor 模式时给出明确的回退提示）。
+- **导出、压缩与工具链**：PLY 导出与读取（经 `load_ply_to_splats` 解码未压缩与压缩 PLY）、SPLAT 导出、内存占用受限的 `PngCompression`、Viser 交互查看器（`splatax-view`）、`splatax-profile` 及可复现基准测试脚本（`examples/benchmarks/`）。
+- **Mip-NeRF 360 端到端评测（`docs/eval.md`、`examples/benchmarks/eval_m360.py`）**：完整的 70 组评测套件（3DGS 默认配置 7k / 30k、8 组特性消融，以及 2DGS 无正则化与法线 / 畸变正则化，覆盖全部 7 个场景），提供分场景明细与相互隔离的训练 / 评估脚本。
 
 ### 打包与 CI
 - Linux 默认 CUDA 13 + CuTe DSL 依赖栈（`uv sync` / `pip install splatax`），非 Linux 自动切换 CPU `jax`，可选 `[ncore]` 扩展。
-- 零 XLA 初始化的 `import splatax`，兼容 `jax.distributed.initialize()`。
+- `import splatax` 不触发 XLA 初始化，可与 `jax.distributed.initialize()` 配合使用。
 - GitHub Actions CI（Ruff 检查、`uv lock --check`、CPU 测试子集、wheel/sdist 构建）与 OIDC Trusted Publishing 发布流程。

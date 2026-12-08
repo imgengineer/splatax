@@ -3,7 +3,7 @@
 
 .. currentmodule:: splatax
 
-``splatax`` 同时提供便于魔改的独立训练脚本（``examples/simple_trainer.py``）与融合零拷贝 CLI 训练器（``splatax-train``），用于从 COLMAP 数据集重建 3DGS、2DGS 与 3DGUT 场景。
+``splatax`` 同时提供便于修改与扩展的独立训练脚本（``examples/simple_trainer.py``）与融合零拷贝 CLI 训练器（``splatax-train``），用于从 COLMAP 数据集重建 3DGS、2DGS 与 3DGUT 场景。
 
 使用 ``splatax-train`` 快速训练
 -------------------------------
@@ -35,7 +35,7 @@
 独立研究脚本 ``examples/simple_trainer.py``
 -------------------------------------------
 
-面向研究原型验证，可直接运行 ``examples/simple_trainer.py``；省略 ``--data_dir`` 时将自动运行内置合成多视角场景：
+面向研究原型验证，可运行 ``examples/simple_trainer.py``；省略 ``--data_dir`` 时将自动运行内置合成多视角场景：
 
 .. code-block:: bash
 
@@ -52,7 +52,7 @@
        --strategy mcmc --normalize --test_every 8 --max_steps 30000 \
        --checkpoint_dir results/garden/ckpts --compress_png
 
-   # 从 Orbax 检查点断点续训
+   # 从 Orbax 检查点恢复训练
    uv run python examples/simple_trainer.py \
        --data_dir /path/to/360_v2/garden --resolution 4 \
        --resume_from results/garden/ckpts/step_007000 --max_steps 30000
@@ -60,13 +60,13 @@
    # 2DGS 独立训练脚本（含法线一致性与畸变正则）
    uv run python examples/simple_trainer_2dgs.py --max_steps 500
 
-数据加载模式（Grain 4 进程流式 vs 主机缓存）
---------------------------------------------
+数据加载模式（Grain 4 进程流式读取与主机缓存）
+----------------------------------------------
 
-所有 COLMAP 训练器均基于 ``grain.samplers.IndexSampler`` + ``grain.DataLoader``，默认以 **4 个独立工作进程** 流式解码，**零 Host RAM 图像缓存、零 GPU VRAM 图像占用**：
+``splatax-train`` 与 ``examples/simple_trainer.py`` 均基于 ``grain.samplers.IndexSampler`` + ``grain.DataLoader``，默认以 **4 个独立工作进程** 流式解码图像，不在主机内存（Host RAM）或 GPU 显存中缓存图像：
 
-* ``--num-workers 4`` / ``--num_workers 4`` *（默认）*：通过 4 个多进程 worker 与 GPU 训练并行地从磁盘流式解码图像。
-* ``--cache-images true`` / ``--cache_images true``：将紧凑 ``uint8`` RGB 图像预解码至 CUDA ``pinned_host`` 内存（零 GPU 显存），适合多轮重复读取。
+* ``--num-workers 4`` / ``--num_workers 4`` *（默认）*：通过 4 个工作进程与 GPU 训练并行地从磁盘流式解码图像。
+* ``--cache-images true`` / ``--cache_images true``：将紧凑 ``uint8`` RGB 图像预解码至 CUDA ``pinned_host`` 内存（不占用 GPU 显存），适合多轮重复读取。
 * ``--cache-images auto``：当预估解码大小不超过 ``DEFAULT_AUTO_CACHE_MAX_BYTES``\ （4 GiB）时自动缓存至 ``pinned_host``，否则回退为磁盘流式读取。
 
 交互式实时预览

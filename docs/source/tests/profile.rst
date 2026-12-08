@@ -1,18 +1,18 @@
 .. _profiling:
 
-性能分析与微基准
-================
+性能剖析与微基准测试
+====================
 
 .. currentmodule:: splatax
 
-``splatax`` 以高效执行为核心设计目标，并提供若干运行时选项，在不改变数值结果的前提下灵活权衡编译耗时、显存占用与吞吐量：
+``splatax`` 以高效执行为核心设计目标，并提供若干运行时选项，用于权衡编译耗时、显存占用与吞吐量；除 ``sh_compression`` 的量化压缩模式（``"32b"`` / ``"16b"``）外，这些选项均不改变数值结果：
 
 - ``SPLATAX_BACKEND``：选择执行后端（``auto`` | ``pallas`` | ``cute`` | ``jax``）。**Pallas Mosaic GPU**\ （``splatax.pallas``，Hopper / Blackwell ``sm_90+`` 默认）与 **CuTe DSL**\ （``splatax.kernels``，Hopper 之前 NVIDIA GPU 默认）各自实现完整算子集，``auto`` 模式下按架构严格二选一（不做跨 GPU 逐算子回退）。
-- ``packed``：设为 ``True`` 时将投影中间张量压缩为可见的相机-高斯配对，降低大批量多相机场景的显存占用，仅引入少量两遍扫描开销。在 ``@jax.jit`` 内请传入 ``packed=False`` 以保持静态张量形状。
-- ``use_bucketing``：在 :class:`splatax.training.Trainer` 中启用四分之一倍频容量分桶与片上 GPU 致密化，消除每次致密化导致的 XLA 重编译与峰值显存抖动。
-- ``sh_compression``：在 :class:`splatax.scene.GaussianInferenceScene` 中选择未压缩 FP16 SH3（``"none"``）、32 字节 YCoCg（``"32b"``）或 16 字节 YCoCg（``"16b"``），在 Pallas Mosaic GPU 与 CuTe DSL 算子中均直接于 GPU 寄存器内零解包解码。
+- ``packed``：设为 ``True`` 时将投影中间张量压缩为可见的相机-高斯配对，降低大批量多相机场景的显存占用，仅引入少量两遍扫描开销。在 ``@jax.jit`` 内应传入 ``packed=False``，以保持静态张量形状。
+- ``use_bucketing``：在 :class:`splatax.training.Trainer` 中启用四分之一倍频容量分桶与 GPU 端致密化，消除每次致密化导致的 XLA 重编译与峰值显存抖动。
+- ``sh_compression``：在 :class:`splatax.scene.GaussianInferenceScene` 中选择未压缩 FP16 SH3（``"none"``）、32 字节 YCoCg（``"32b"``）或 16 字节 YCoCg（``"16b"``），在 Pallas Mosaic GPU 与 CuTe DSL 核函数中均于 GPU 寄存器内完成零解包解码。
 
-以下所有性能数据均在**同一空闲 NVIDIA GeForce RTX 5090**\ （32 GB，``sm_120a``）上使用完全相同的 NumPy 随机种子（``7/11/19/23``，``4,172,895`` vs ``4,172,899`` 相交对，5 次预热 + 25 次同步迭代中位数）实测对比：``splatax v0.1.1``（commit ``c9c1c82``，``Python 3.12``、``jax[cuda13] >= 0.12.1``、``nvidia-cutlass-dsl[cu13] >= 4.9.0``）vs 上游 ``gsplat 1.6.0``（commit ``512d366``，PyTorch ``2.15.0+cu132``、``fused-ssim==1.0.0``、``Adam(..., fused=True)``、``packed=False``）。
+以下所有性能数据均在\ **同一空闲 NVIDIA GeForce RTX 5090**\ （32 GB，``sm_120a``）上使用完全相同的 NumPy 随机种子（``7/11/19/23``，``4,172,895`` vs ``4,172,899`` 相交对，5 次预热 + 25 次同步迭代中位数）实测，对比对象为 ``splatax v0.1.1``\ （commit ``c9c1c82``，``Python 3.12``、``jax[cuda13] >= 0.12.1``、``nvidia-cutlass-dsl[cu13] >= 4.9.0``）与基线 ``gsplat 1.6.0``\ （commit ``512d366``，PyTorch ``2.15.0+cu132``、``fused-ssim==1.0.0``、``Adam(..., fused=True)``、``packed=False``）。
 
 端到端 ``Trainer`` 训练步（1280×720）
 --------------------------------------
@@ -72,10 +72,10 @@
 
 .. note::
 
-   在 ``step=6`` (SH0) 下，``v0.1.1`` 默认启用的 Adam 偏置校正（``t=7``）会将早期有效学习率缩放约 ``0.16×``，因此 5 步预热期间合成高斯收缩更慢、保留更多瓦片交点；稳态 ``step=3001`` (SH3) 下与 ``fd76720`` 保持一致（3DGS ``1.499`` vs ``1.490 ms``），且经 Hopper / Blackwell 优化后 **Pallas Mosaic GPU 在全部训练步上均领先 CuTe DSL 与 gsplat 1.6.0**。
+   在 ``step=6`` (SH0) 下，``v0.1.1`` 默认启用的 Adam 偏置校正（``t=7``）会将早期有效学习率缩放约 ``0.16×``，因此 5 步预热期间合成高斯收缩更慢、保留更多瓦片交点；稳态 ``step=3001`` (SH3) 下与 ``fd76720`` 保持一致（3DGS ``1.499`` vs ``1.490 ms``）。经 Hopper / Blackwell 优化后，**Pallas Mosaic GPU 在上表全部训练步配置下的耗时均低于 CuTe DSL 与 gsplat 1.6.0**。
 
-核心算子微基准
---------------
+主要核函数微基准测试
+--------------------
 
 300k 高斯 @ 1280×720（417 万瓦片-高斯相交对，``tile_size=16``）中位耗时：
 
@@ -151,7 +151,7 @@
 零解包压缩推理（FP16 RGBT）
 ---------------------------
 
-``GaussianInferenceRenderer.render`` 端到端耗时与帧率（25 次同步迭代中位数），覆盖 ``none``\ （FP16 SH3）、``32b``\ （32 B/高斯 YCoCg）与 ``16b``\ （16 B/高斯 YCoCg），并附上游 ``gsplat 1.6.0`` ``GaussianInferenceRenderer``（JIT 编译 ``gsplat_scene_cuda``）及常规 ``rasterization()`` 基线：
+``GaussianInferenceRenderer.render`` 端到端耗时与帧率（25 次同步迭代中位数），覆盖 ``none``\ （FP16 SH3）、``32b``\ （32 B/高斯 YCoCg）与 ``16b``\ （16 B/高斯 YCoCg），并附 ``gsplat 1.6.0`` 的 ``GaussianInferenceRenderer``\ （JIT 编译 ``gsplat_scene_cuda``）与常规 ``rasterization()`` 作为基线：
 
 .. code-block:: bash
 
@@ -312,17 +312,18 @@
      - **0.843 ms (1,186 FPS)**
      - —
 
-内置分析工具与脚本
-------------------
+内置性能剖析工具与脚本
+----------------------
 
 .. code-block:: bash
 
-   # 内置算子与训练步性能分析 CLI
+   # 内置性能剖析 CLI：重放已捕获的 rasterization() 输入，后端由 SPLATAX_BACKEND 选择；
+   # --input 为设置 GSPLAT_INPUT_CAPTURE_RASTERIZATION 后由 rasterization() 写出的 .pkl 文件
    uv run splatax-profile --help
-   uv run splatax-profile --backend pallas
+   SPLATAX_BACKEND=pallas uv run splatax-profile --input /path/to/capture.pkl
 
    # 快速吞吐冒烟测试（约 10 秒）
    uv run python examples/benchmarks/bench_throughput.py --quick
 
-   # 合成场景或 COLMAP 数据集端到端基准
+   # 合成场景或 COLMAP 数据集端到端基准测试
    uv run python examples/benchmarks/bench_dataset.py --synthetic --steps 200

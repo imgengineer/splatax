@@ -21,21 +21,24 @@ Overview
 Gaussians, supporting **3DGS**, **2DGS**, **3DGUT / Eval3D**, **dynamic 4DGS**, and
 **spinning LiDAR**.
 
-Inspired by *3D Gaussian Splatting for Real-Time Radiance Field Rendering*
-:cite:p:`kerbl3Dgaussians` and *gsplat* :cite:p:`ye2025gsplat`, *splatax* is engineered
-end-to-end for XLA / JAX and CUDA 13:
+*splatax* is an independent implementation, built on XLA / JAX and CUDA 13, of the method
+introduced in *3D Gaussian Splatting for Real-Time Radiance Field Rendering*
+:cite:p:`kerbl3Dgaussians`. Its public API is modeled on *gsplat* :cite:p:`ye2025gsplat`
+and is compatible with ``gsplat 1.6.0``. Key features:
 
 * **Three-Tier Standalone Backend Dispatch** (``@jax.jit``): Automatically selects
   one complete backend by device architecture without cross-GPU per-op fallback:
   **Pallas Mosaic GPU** (``splatax.pallas``, complete operator suite on Hopper/Blackwell
   ``sm_90+``) → **CuTe DSL** (``splatax.kernels``, complete operator suite on pre-Hopper
-  NVIDIA GPUs) → **Pure JAX** (``splatax._impl``, CPU and ``float64`` reference). Control
-  at runtime with ``SPLATAX_BACKEND=auto|pallas|cute|jax``.
+  NVIDIA GPUs) → **Pure JAX** (``splatax._impl``, CPU and ``float64`` reference). The
+  backend can be selected explicitly at runtime through the
+  ``SPLATAX_BACKEND=auto|pallas|cute|jax`` environment variable.
 
 * **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
-  30k steps, lossless PNG), ``splatax v0.1.1`` trains **2.48× faster overall** than upstream
-  ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam; **2.63 h vs. 6.52 h** across 63 valid
-  runs). Vanilla 3DGS reaches **29.20 dB PSNR / 0.879 SSIM** in **2m32s** (**2.63×**) at
+  30k steps, lossless PNG), ``splatax v0.1.1`` trains **2.48× faster overall** than
+  ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam; **2.63 h vs. 6.52 h** of pure
+  training time across 63 valid runs). The default 3DGS configuration reaches
+  **29.20 dB PSNR / 0.879 SSIM** in **2m32s** (**2.63×**) at
   **3.00 GB** peak VRAM (**35.0% less** than ``gsplat 1.6.0``'s 4.61 GB, **66% less** than
   Inria 3DGS's 8.95 GB), while ``mcmc (3M)`` reaches **29.97 dB / 0.895 SSIM**. See
   :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
@@ -47,7 +50,7 @@ end-to-end for XLA / JAX and CUDA 13:
   RTX 5090 (**3.7×** faster than ``gsplat 1.6.0`` ``rasterization()``). See
   :doc:`examples/large_scale` and :doc:`tests/profile`.
 
-* **Full Sensor & Modality Coverage**: Supports **3DGS** (:cite:p:`kerbl3Dgaussians`),
+* **Sensor & Modality Coverage**: Supports **3DGS** (:cite:p:`kerbl3Dgaussians`),
   **2DGS** surfels (:cite:p:`huang20242dgs`), **AbsGS** (:cite:p:`ye2024absgs`),
   **Mip-Splatting** anti-aliasing (:cite:p:`yu2024mipsplatting`), **3DGS-MCMC**
   (:cite:p:`kheradmand2024mcmc`), **3DGUT / Eval3D** distorted & rolling-shutter cameras
@@ -57,10 +60,10 @@ end-to-end for XLA / JAX and CUDA 13:
 Installation
 ------------
 
-*splatax* requires **Python >= 3.12**. On Linux with CUDA 13, installing with
-`uv <https://docs.astral.sh/uv/>`_ pulls ``jax[cuda13]>=0.12.1``,
+*splatax* requires **Python >= 3.12**. On Linux with CUDA 13,
+`uv <https://docs.astral.sh/uv/>`_ automatically installs ``jax[cuda13]>=0.12.1``,
 ``nvidia-cutlass-dsl[cu13]>=4.9.0``, ``flax>=0.12.12``, ``grain>=0.2.19``, and
-``orbax-checkpoint>=0.12.12`` automatically:
+``orbax-checkpoint>=0.12.12``:
 
 .. code-block:: bash
 
@@ -82,9 +85,9 @@ Alternatively, install in editable mode with ``pip``:
 
 .. note::
 
-   **CPU-only Linux**: macOS resolves CPU ``jax`` automatically. On CPU-only Linux machines
-   without an NVIDIA GPU, install without CUDA wheels or force CPU at runtime via
-   ``JAX_PLATFORMS=cpu``:
+   **CPU-only Linux**: macOS resolves CPU ``jax`` automatically. On Linux machines without
+   an NVIDIA GPU, the CUDA dependencies can be skipped, and ``JAX_PLATFORMS=cpu`` forces the
+   CPU platform at runtime:
 
    .. code-block:: bash
 
@@ -145,13 +148,16 @@ Zero-Copy End-to-End Training with ``Trainer``
 CLI Entrypoints
 ^^^^^^^^^^^^^^^
 
-Installing ``splatax`` provides three CLI commands out of the box:
+Installing ``splatax`` provides three CLI commands:
 
 * ``splatax-train`` — End-to-end COLMAP trainer (3DGS / 2DGS / 3DGUT, Default / MCMC,
   Orbax checkpoints, PLY export, Grain 4-worker DataLoader).
-* ``splatax-view`` — Interactive real-time Viser viewer (``3dgs``, ``2dgs``, ``3dgut``,
-  and compressed ``inference`` modes).
-* ``splatax-profile`` — Kernel and end-to-end training profiler.
+* ``splatax-view`` — Interactive real-time Viser viewer for 3DGS ``.ply`` models (RGB,
+  Expected Depth, and Alpha display modes); the ``3dgs``, ``2dgs``, ``3dgut``, and compressed
+  ``inference`` modes are provided by ``examples/simple_viewer.py``.
+* ``splatax-profile`` — Rasterization profiler that replays captured ``rasterization()`` /
+  ``rasterization_2dgs()`` inputs and reports the mean latency (backward pass included by
+  default).
 
 Contents
 --------

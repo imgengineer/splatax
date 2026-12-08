@@ -8,7 +8,7 @@
 旋转表示约定
 ------------
 
-旋转采用标量在前的 4 元单位四元数 :math:`q = (w, x, y, z)` 表示（投影算子内部会自动归一化非单位输入）。其对应的 :math:`3 \times 3` :math:`SO(3)` 旋转矩阵为：
+旋转采用标量在前的 4 元单位四元数 :math:`q = (w, x, y, z)` 表示（投影核函数内部会自动归一化非单位输入）。其对应的 :math:`3 \times 3` :math:`SO(3)` 旋转矩阵为：
 
 .. math::
 
@@ -48,13 +48,13 @@
 * ``"ortho"``：正交投影，
 * ``"fisheye"``：OpenCV 等距鱼眼模型，
 * ``"ftheta"``：面向自动驾驶的 NVIDIA F-Theta 多项式畸变模型，
-* ``"lidar"``：带逐射线卷帘快门的行偏移结构化旋转激光雷达模型。
+* ``"lidar"``：带逐射线卷帘快门的行偏移结构化旋转式激光雷达模型。
 
 张量布局：Unpacked 与 Packed
 ----------------------------
 
-* **Unpacked**\ （``packed=False``）：投影中间张量采用稠密形状 ``[..., C, N, ...]``\ （相机批量 :math:`C`、高斯总数 :math:`N`），形状完全静态，适合 ``@jax.jit`` 编译的单视角或小批量训练。
-* **Packed**\ （``packed=True``）：投影输出压缩为 ``[nnz, ...]`` 仅包含可见的 ``(camera, gaussian)`` 配对，由 ``camera_ids`` 与 ``gaussian_ids`` 索引，在大批量多相机渲染时可显著降低中间显存占用。
+* **Unpacked**\ （``packed=False``，:func:`rasterization_2dgs` 与 :class:`splatax.training.TrainConfig` 的默认值）：投影中间张量采用稠密形状 ``[..., C, N, ...]``\ （相机批量 :math:`C`、高斯总数 :math:`N`），形状完全静态，适合 ``@jax.jit`` 编译的单视角或小批量训练。
+* **Packed**\ （``packed=True``，:func:`rasterization` 的默认值）：投影输出压缩为 ``[nnz, ...]`` 仅包含可见的 ``(camera, gaussian)`` 配对，由 ``camera_ids`` 与 ``gaussian_ids`` 索引，在大批量多相机渲染时可显著降低中间显存占用。
 * **颜色与球谐函数（SH）**：
 
   * 直接 RGB / N 维特征（``sh_degree=None``）：``[N, D]`` 或 ``[C, N, D]``。
@@ -83,13 +83,13 @@
      - 行为说明
    * - ``auto`` *（默认）*
      - Pallas → CuTe DSL → JAX
-     - 在 Hopper / Blackwell（``sm_90+``）GPU 上全部走 Pallas Mosaic GPU，在更早的 NVIDIA GPU 上全部走 CuTe DSL，在 CPU 或 ``float64`` 精度下走纯 JAX（不做逐算子跨 GPU 回退；两套 GPU 后端均实现完整算子集）。
+     - 在 Hopper / Blackwell（``sm_90+``）GPU 上统一使用 Pallas Mosaic GPU，在更早的 NVIDIA GPU 上统一使用 CuTe DSL，在 CPU 或 ``float64`` 精度下使用纯 JAX（不进行逐算子跨 GPU 回退；两套 GPU 后端均实现完整算子集）。
    * - ``pallas``
      - JAX Pallas Mosaic GPU
-     - 强制使用 Pallas Mosaic GPU 算子集（``splatax.pallas``）。
+     - 强制使用 Pallas Mosaic GPU 核函数（``splatax.pallas``）。
    * - ``cute``
      - NVIDIA CUTLASS CuTe DSL
-     - 在 CUDA GPU 上强制使用 CuTe DSL 算子集（``splatax.kernels``）。
+     - 在 CUDA GPU 上强制使用 CuTe DSL 核函数（``splatax.kernels``）。
    * - ``jax``
      - 纯 JAX 参考实现
      - 跨平台 XLA 参考实现（``splatax._impl``），支持 CPU 与 ``float64``。
@@ -97,9 +97,9 @@
 Grain 数据加载与显存放置
 ------------------------
 
-:func:`splatax.data.training_frame_dataloader`、:meth:`splatax.io_manager.ColmapDataset.to_grain_dataloader`、``Trainer``、``simple_trainer.py`` 与 ``eval_m360.py`` 统一使用 ``grain.samplers.IndexSampler``\ （通过 :class:`splatax.data.OffsetIndexSampler` 支持任意 ``start_step`` 断点续训）搭配 ``grain.DataLoader``：
+:func:`splatax.data.training_frame_dataloader`、:meth:`splatax.io_manager.ColmapDataset.to_grain_dataloader`、``Trainer``、``simple_trainer.py`` 与 ``eval_m360.py`` 统一使用 ``grain.samplers.IndexSampler``\ （通过 :class:`splatax.data.OffsetIndexSampler` 支持从任意 ``start_step`` 精确恢复训练）搭配 ``grain.DataLoader``：
 
-* **默认流式加载**\ （``cache_images=False``，``worker_count=4``）：4 个独立工作进程通过零拷贝共享内存异步解码图像，绕开 Python GIL，**不占 Host RAM 图像缓存**，**不占 GPU VRAM**。
-* **可选主机缓存**\ （``cache_images=True`` 或 ``"auto"``）：将紧凑的 ``uint8`` RGB 缓冲区预解码至 ``pinned_host`` 内存（零 GPU 显存占用），进程内直接读取（``worker_count=0``）。
+* **默认流式加载**\ （``cache_images=False``，``worker_count=4``）：4 个独立工作进程通过零拷贝共享内存异步解码图像，绕开 Python GIL，**无需在主机内存中缓存图像**，**也不占用 GPU 显存**。
+* **可选主机缓存**\ （``cache_images=True`` 或 ``"auto"``）：将紧凑的 ``uint8`` RGB 缓冲区预解码至 ``pinned_host`` 内存（零 GPU 显存占用），并在进程内读取（``worker_count=0``）。
 
 两种模式下图像均以 ``uint8`` 传至 GPU，在设备端再转换为 ``float32 / 255``\ （:func:`splatax.data.make_u8_to_f32_transfer`）。训练循环通过 :func:`splatax.data.prefetch_to_device` 提前一步发起异步传输，使拷贝与上一步 GPU 计算重叠，避免步间等待。

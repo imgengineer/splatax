@@ -32,16 +32,16 @@ masking, 3DGS-MCMC, and PandaSet NPZ support:
        --lidar-render --lidar-render-subsample 16 --lidar-render-weight 0.5 \
        --result-dir results/av_ncore
 
-   # Evaluate a saved checkpoint
+   # Evaluate a saved checkpoint (--ckpt currently supports PandaSet NPZ scenes only)
    uv run python examples/av_trainer.py \
-       --scene /path/to/ncore_scene/meta.json \
-       --ckpt results/av_ncore/ckpts/step_030000
+       --scene /path/to/pandaset_scene.npz \
+       --ckpt results/av_pandaset/ckpts/ckpt_30000.npz
 
 Training NCore v4 with ``examples/simple_trainer.py``
 -----------------------------------------------------
 
-``examples/simple_trainer.py`` also accepts ``--data_type ncore`` directly (automatically
-enabling 3DGUT / Eval3D for F-Theta and distorted cameras):
+``examples/simple_trainer.py`` also accepts ``--data_type ncore`` (automatically enabling
+3DGUT / Eval3D for F-Theta and distorted cameras):
 
 .. code-block:: bash
 

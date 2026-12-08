@@ -20,13 +20,14 @@ Inria Compatibility Wrappers
 Benefits of Migrating to ``splatax``
 ------------------------------------
 
-* **Up to 66% Lower Peak GPU Memory**: On Mip-NeRF 360 30k default settings, ``splatax v0.1.1``
-  peaks at **3.00 GB** mean VRAM—**35.0% less** than same-GPU ``gsplat 1.6.0`` (4.61 GB) and
-  **66% less** than Inria 3DGS (8.95 GB; see :doc:`../tests/eval`).
-* **Pure Python + JAX End-to-End**: No C++/NVCC wheel compilation required; both
-  Pallas Mosaic GPU (selected on Hopper/Blackwell ``sm_90+``) and NVIDIA CUTLASS CuTe DSL
-  (selected on pre-Hopper GPUs) provide complete, standalone operator suites alongside
-  the Pure JAX CPU/``float64`` reference backend.
+* **Up to 66% Lower Peak GPU Memory**: On the Mip-NeRF 360 30k default-settings benchmark,
+  the mean peak GPU memory of ``splatax v0.1.1`` is **3.00 GB**, **35.0% lower** than
+  ``gsplat 1.6.0`` on the same GPU (4.61 GB) and **66% lower** than Inria 3DGS (8.95 GB;
+  see :doc:`../tests/eval`).
+* **Pure Python + JAX End-to-End**: No C++/NVCC extension compilation is required; both
+  Pallas Mosaic GPU (selected automatically on Hopper/Blackwell ``sm_90+``) and NVIDIA
+  CUTLASS CuTe DSL (selected automatically on pre-Hopper NVIDIA GPUs) provide complete,
+  standalone operator suites alongside the Pure JAX CPU/``float64`` reference backend.
 * **Extended Feature Set**: Native support for batched multi-camera rendering, packed
   sparse intersections, N-D feature rendering, 3DGS-MCMC, AbsGS, Mip-Splatting
   anti-aliasing, 3DGUT distorted/rolling-shutter cameras, spinning LiDAR, and multi-GPU

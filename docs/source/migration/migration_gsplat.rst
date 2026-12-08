@@ -1,7 +1,7 @@
 从 PyTorch ``gsplat`` 迁移
 ===========================
 
-``splatax`` 保持与 PyTorch `gsplat <https://github.com/nerfstudio-project/gsplat>`_ (v1.6.0) :cite:p:`ye2025gsplat` 高度一致的高层调用习惯，同时全面采用原生的 JAX、Flax NNX、Orbax 与 Grain 基础设施。
+``splatax`` 是基于 JAX、Flax NNX、Orbax 与 Grain 构建的独立实现，其公开 API 参照 PyTorch `gsplat <https://github.com/nerfstudio-project/gsplat>`_ :cite:p:`ye2025gsplat` 设计，与 ``gsplat 1.6.0`` 兼容。由于两者 API 兼容，迁移时高层调用方式基本保持不变，主要改动在于将 PyTorch 特有的用法替换为对应的 JAX 写法。
 
 核心 API 对照表
 ---------------
@@ -24,16 +24,16 @@
      - 由策略类与 ``Trainer`` 就地更新
    * - ``gsplat.DefaultStrategy`` / ``MCMCStrategy``
      - :class:`splatax.DefaultStrategy` / :class:`splatax.MCMCStrategy`
-     - 传入 ``means2d_grad_carrier`` 以在 JAX 自动微分下无痛提取屏幕空间梯度
+     - 传入 ``means2d_grad_carrier``，以便在 JAX 自动微分下提取屏幕空间梯度
    * - ``gsplat.optimizers.SelectiveAdam``
      - :class:`splatax.SelectiveAdam`
-     - 可见性门控稀疏 Adam（``Trainer`` 内使用融合 6 张量 Pallas / CuTe 算子）
+     - 可见性门控稀疏 Adam（``Trainer`` 内使用融合 6 张量 Pallas / CuTe 核函数）
    * - ``torch.utils.data.DataLoader(num_workers=4)``
      - :meth:`splatax.io_manager.ColmapDataset.to_grain_dataloader`
      - ``grain.samplers.IndexSampler`` + ``grain.DataLoader(worker_count=4)``，可选 ``cache_images=True/"auto"``\ （``pinned_host``）
    * - ``torch.save`` / ``torch.load``
      - :func:`splatax.training.save_checkpoint` / :func:`splatax.training.load_checkpoint`
-     - 异步 Orbax 检查点，完整保存优化器与策略状态
+     - 基于 Orbax 的检查点，完整保存优化器与策略状态
    * - ``gsplat.PngCompression``
      - :class:`splatax.PngCompression`
      - 兼容的 PNG 码本压缩与解压
@@ -41,7 +41,7 @@
 在 JAX 中捕获 ``means2d`` 梯度
 ------------------------------
 
-与 PyTorch 的 ``tensor.retain_grad()`` 不同，JAX 通过函数式 ``jax.value_and_grad`` 计算梯度。为向致密化策略暴露每个高斯的二维屏幕空间梯度，只需向 :func:`splatax.rasterization` 传入全零 ``means2d_grad_carrier``\ （形状 ``[C, N, 2]``）并对其求导：
+与 PyTorch 的 ``tensor.retain_grad()`` 不同，JAX 通过函数式 ``jax.value_and_grad`` 计算梯度。为向致密化策略暴露每个高斯的二维屏幕空间梯度，仅需向 :func:`splatax.rasterization` 传入全零 ``means2d_grad_carrier``\ （形状 ``[C, N, 2]``）并对其求导：
 
 .. code-block:: python
 
@@ -59,4 +59,4 @@
    )(params, carrier)
    info["means2d_grad"] = means2d_grad
 
-若直接使用 :class:`splatax.training.Trainer`，上述梯度载体、``donate_argnums`` 零拷贝缓冲区捐赠、四分之一倍频容量分桶与桶内单遍 GPU 致密化均会自动完成。
+若使用 :class:`splatax.training.Trainer`，上述梯度载体、``donate_argnums`` 零拷贝缓冲区捐赠、四分之一倍频容量分桶与桶内单遍 GPU 聚集致密化均由其自动完成。

@@ -1,9 +1,11 @@
 Migrate from PyTorch ``gsplat``
 ===============================
 
-``splatax`` is designed for **drop-in API parity** with upstream PyTorch
-`gsplat <https://github.com/nerfstudio-project/gsplat>`_ (v1.6.0) :cite:p:`ye2025gsplat`
-while adopting idiomatic JAX, Flax NNX, Orbax, and Grain primitives.
+``splatax`` is an independent implementation built on JAX, Flax NNX, Orbax, and Grain.
+Its public API is modeled on PyTorch `gsplat <https://github.com/nerfstudio-project/gsplat>`_
+:cite:p:`ye2025gsplat` and is compatible with ``gsplat 1.6.0``. Because the two libraries
+are API-compatible, high-level call patterns remain largely unchanged during migration; the
+main changes consist of replacing PyTorch-specific idioms with their JAX counterparts.
 
 API Mapping at a Glance
 -----------------------
@@ -17,7 +19,7 @@ API Mapping at a Glance
      - Notes
    * - ``gsplat.rasterization(...)``
      - :func:`splatax.rasterization`
-     - Identical signature; pass ``packed=False`` inside ``@jax.jit`` /
+     - Compatible signature; pass ``packed=False`` inside ``@jax.jit`` /
        ``jax.value_and_grad`` (see :ref:`jit-contract`)
    * - ``gsplat.rasterization_2dgs(...)``
      - :func:`splatax.rasterization_2dgs`
@@ -27,7 +29,7 @@ API Mapping at a Glance
      - Updated in-place by strategies & ``Trainer``
    * - ``gsplat.DefaultStrategy`` / ``MCMCStrategy``
      - :class:`splatax.DefaultStrategy` / :class:`splatax.MCMCStrategy`
-     - Pass ``means2d_grad_carrier`` to capture screen-space gradients cleanly under JAX autodiff
+     - Pass ``means2d_grad_carrier`` to capture screen-space gradients under JAX autodiff
    * - ``gsplat.optimizers.SelectiveAdam``
      - :class:`splatax.SelectiveAdam`
      - Visibility-gated sparse Adam (fused 6-tensor Pallas / CuTe kernel in ``Trainer``)
@@ -36,7 +38,7 @@ API Mapping at a Glance
      - ``grain.samplers.IndexSampler`` + ``grain.DataLoader(worker_count=4)`` with optional ``cache_images=True/"auto"`` (``pinned_host``)
    * - ``torch.save`` / ``torch.load``
      - :func:`splatax.training.save_checkpoint` / :func:`splatax.training.load_checkpoint`
-     - Async Orbax checkpoints with full optimizer & strategy state
+     - Orbax checkpoints with full optimizer and strategy state
    * - ``gsplat.PngCompression``
      - :class:`splatax.PngCompression`
      - Compatible PNG codebook compression & decompression
@@ -65,6 +67,6 @@ densification strategies, pass a zero-initialized ``means2d_grad_carrier`` (shap
    )(params, carrier)
    info["means2d_grad"] = means2d_grad
 
-If you use :class:`splatax.training.Trainer`, this carrier, ``donate_argnums`` zero-copy
-buffer donation, quarter-octave capacity bucketing, and in-bucket GPU gather
-densification are all handled automatically.
+When :class:`splatax.training.Trainer` is used, the gradient carrier, ``donate_argnums``
+zero-copy buffer donation, quarter-octave capacity bucketing, and in-bucket single-pass GPU
+gather densification are all handled automatically.

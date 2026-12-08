@@ -15,7 +15,7 @@ Key Components
   frames, stereo depth maps, and binary surgical-tool occlusion masks.
 * **Spatiotemporal Deformation Field** (:class:`splatax.contrib.dynamic.HexPlaneField`,
   :class:`splatax.contrib.dynamic.DeformNetwork`): Multi-resolution HexPlane encoding
-  predicting per-timestamp offsets for ``means``, ``scales``, and ``quats``.
+  predicting per-timestamp offsets for ``means``, ``quats``, and ``opacities``.
 * **Dynamic Strategy & Regularizers** (:class:`splatax.contrib.dynamic.DynamicStrategy`,
   :func:`splatax.contrib.dynamic.hexplane_regularization`,
   :func:`splatax.contrib.dynamic.plane_smoothness`,
@@ -26,7 +26,7 @@ Running the Example
 
 .. code-block:: bash
 
-   # Synthetic smoke run (no dataset required)
+   # Synthetic-scene smoke test (no external dataset required)
    uv run python examples/dynamic_surgical_trainer.py \
        --coarse_steps 50 --fine_steps 200
 

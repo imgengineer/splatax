@@ -24,7 +24,7 @@
 --------
 
 * 以 JAX 数组构造高斯参数（``means``、``quats``、``scales``、``opacities``、``rgbs``）。
-* 在 ``@jax.jit`` 与 ``jax.value_and_grad`` 中直接调用 :func:`rasterization` 或 :func:`rasterization_2dgs`。
+* 在 ``@jax.jit`` 与 ``jax.value_and_grad`` 中调用 :func:`rasterization` 或 :func:`rasterization_2dgs`。
 * 使用 ``optax.adam`` 优化参数，并保存渲染快照或动图。
 
 最小代码模式

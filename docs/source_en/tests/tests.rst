@@ -9,7 +9,8 @@ loaders, and validates numerical accuracy (**6.3e-8 forward RGB MAE** and
 Running the Test Suite
 ----------------------
 
-Install development dependencies (``pytest``, ``pytest-cov``, ``ruff``) and run ``pytest``:
+Install the development dependencies (``pytest``, ``pytest-cov``, ``ruff``), then run the tests and
+lint checks:
 
 .. code-block:: bash
 
@@ -33,7 +34,7 @@ Targeted Test Suites
    # Trainer bucketing, MCMC parity, Grain IndexSampler + DataLoader & resume tests
    uv run pytest tests/test_p1_trainer.py -v
 
-   # COLMAP all-camera models, EndoNeRF, Orbax checkpoints, pose/appearance opt
+   # All COLMAP camera models, EndoNeRF, Orbax checkpoints & pose/appearance optimization tests
    uv run pytest tests/test_p2_data_and_trainer.py -v
 
    # NVIDIA NCore v4, spinning LiDAR & av_trainer smoke tests

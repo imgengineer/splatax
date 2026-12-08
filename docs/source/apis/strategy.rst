@@ -57,7 +57,7 @@
 
 .. note::
 
-   若追求最高 GPU 训练吞吐（零拷贝 ``donate_argnums`` + 四分之一倍频容量分桶 + 桶内单遍 GPU 聚集致密化 + 融合 6 张量 ``SelectiveAdam``），建议直接使用 :doc:`training` 中介绍的 :class:`splatax.training.Trainer`。
+   若追求最高 GPU 训练吞吐（零拷贝 ``donate_argnums`` + 四分之一倍频容量分桶 + 桶内单遍 GPU 聚集致密化 + 融合 6 张量 ``SelectiveAdam``），建议使用 :doc:`training` 中介绍的 :class:`splatax.training.Trainer`。
 
 致密化策略
 ----------

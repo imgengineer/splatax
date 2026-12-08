@@ -3,8 +3,8 @@ Fit a COLMAP Capture
 
 .. currentmodule:: splatax
 
-``splatax`` provides both an easy-to-hack standalone training script
-(``examples/simple_trainer.py``) and the fused zero-copy CLI trainer
+``splatax`` provides both a standalone training script designed for easy modification and
+extension (``examples/simple_trainer.py``) and the fused zero-copy CLI trainer
 (``splatax-train``) for reconstructing 3DGS, 2DGS, and 3DGUT scenes from COLMAP
 captures.
 
@@ -26,7 +26,7 @@ quarter-octave capacity bucketing, fused 6-tensor :class:`SelectiveAdam`, expone
        --checkpoint-dir results/garden/ckpts \
        --output results/garden/splats.ply
 
-   # 3DGS-MCMC with appearance compensation (Bilateral Grid or PPISP) and pose opt
+   # 3DGS-MCMC with appearance compensation (Bilateral Grid or PPISP) and pose optimization
    uv run splatax-train /path/to/360_v2/garden \
        --factor 4 --normalize --test-every 8 \
        --strategy mcmc --post-processing bilateral_grid --pose-opt \
@@ -40,7 +40,7 @@ quarter-octave capacity bucketing, fused 6-tensor :class:`SelectiveAdam`, expone
 Standalone ``examples/simple_trainer.py``
 -----------------------------------------
 
-For research prototyping, run ``examples/simple_trainer.py`` directly. Omitting
+For research prototyping, run ``examples/simple_trainer.py``. Omitting
 ``--data_dir`` runs a self-contained synthetic multi-view scene:
 
 .. code-block:: bash
@@ -52,7 +52,7 @@ For research prototyping, run ``examples/simple_trainer.py`` directly. Omitting
        --means_lr_final 1.6e-6 --use_bilateral_grid \
        --result_dir results/garden --save_ply
 
-   # 3DGS-MCMC + PNG compression export + Orbax checkpoint save/resume
+   # 3DGS-MCMC + PNG compression export + Orbax checkpoint save
    uv run python examples/simple_trainer.py \
        --data_dir /path/to/360_v2/garden --resolution 4 \
        --strategy mcmc --normalize --test_every 8 --max_steps 30000 \
@@ -69,21 +69,22 @@ For research prototyping, run ``examples/simple_trainer.py`` directly. Omitting
 Data Loading Options (Grain 4-Worker Streaming vs. Host Cache)
 --------------------------------------------------------------
 
-All COLMAP trainers use ``grain.samplers.IndexSampler`` + ``grain.DataLoader`` and
-default to **4 multiprocessing workers** with **zero image caching** in Host RAM or GPU
-VRAM:
+``splatax-train`` and ``examples/simple_trainer.py`` both use
+``grain.samplers.IndexSampler`` + ``grain.DataLoader`` and default to **4 multiprocessing
+workers** that stream and decode images without caching them in Host RAM or GPU VRAM:
 
 * ``--num-workers 4`` / ``--num_workers 4`` *(default)*: Streams and decodes images from
   disk across 4 worker processes in parallel with GPU training.
 * ``--cache-images true`` / ``--cache_images true``: Pre-decodes compact ``uint8`` RGB
-  images into CUDA ``pinned_host`` memory (zero GPU VRAM) for repeated multi-epoch runs.
+  images into CUDA ``pinned_host`` memory (no GPU VRAM usage) for repeated multi-epoch runs.
 * ``--cache-images auto``: Automatically caches in ``pinned_host`` when estimated decoded
   size fits under ``DEFAULT_AUTO_CACHE_MAX_BYTES`` (4 GiB), otherwise streams from disk.
 
 Interactive Viewer
 ------------------
 
-Inspect any exported ``.ply`` file in your browser with Viser:
+Inspect an exported ``.ply`` scene in real time in a web browser with the built-in Viser
+viewer:
 
 .. code-block:: bash
 

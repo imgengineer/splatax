@@ -3,10 +3,10 @@
 <!-- sphinx-start -->
 # 性能评估
 
-本页记录 **`splatax v0.1.1`**（commit `c9c1c82` / tag `5057c42`，`SPLATAX_BACKEND=auto` 独立 **Pallas Mosaic GPU** 后端）与上游 **`gsplat 1.6.0`**（`main` commit `512d366`，PyTorch `2.15.0+cu132` + CUDA `fused-ssim==1.0.0` + `Adam(..., fused=True)`）在**同一台空闲 NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)**、**相同无损 `images_{f}_png` 降采样协议**下的全量 **140 组（各 70 组）** [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) 对比评测结果，并保留历史公开基线（TITAN RTX / RTX 4090，JPEG）供对照参考。
+本页记录 **`splatax v0.1.1`**（评测于 commit `c9c1c82`，tag `v0.1.1` 对应 commit `5057c42`；默认 `SPLATAX_BACKEND=auto`，即独立的 **Pallas Mosaic GPU** 后端）与对比基线 **`gsplat 1.6.0`**（`main` commit `512d366`，PyTorch `2.15.0+cu132` + CUDA `fused-ssim==1.0.0` + `Adam(..., fused=True)`）在**同一台空闲 NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)**、**相同无损 `images_{f}_png` 降采样协议**下的完整 **140 组（各 70 组）** [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) 对比评测结果，并保留历史公开基线（TITAN RTX / RTX 4090，JPEG）供对照参考。
 
 - **总体纯训练耗时（63 组有效 30k 运行，9×7）**：`gsplat 1.6.0` **6.52 小时（391.0 min）** vs `splatax v0.1.1` **2.63 小时（157.8 min）** → **2.48× 总体加速**（`splatax` 全部 70 组合计 **3.00 小时 / 180.2 min**）。
-- **质量与显存**：9 组有效配置中 **6 组 PSNR 反超 `gsplat 1.6.0`**（最高 **+0.12 dB**），**全部 9 组 SSIM 持平或领先**，峰值显存全面降低 **6.3%–35.6%**。
+- **质量与显存**：9 组有效配置中 **6 组 PSNR 高于 `gsplat 1.6.0`**（最高 **+0.12 dB**），**全部 9 组 SSIM 持平或领先**，各组配置的峰值显存均降低 **6.3%–35.6%**。
 
 ## 3DGS
 
@@ -23,11 +23,11 @@
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.25** | **0.879** | **0.124** | 4.61 | 6m39s *(399.3 s)* | 3.08 | 6.52 |
 | **`splatax v0.1.1-30k` *(RTX 5090, PNG)*** | 29.20 | **0.879** | 0.130 | **3.00** *(-35.0%)* | **2m32s *(151.6 s, 2.63×)*** | 2.79 | **1.66** *(3.93×)* |
 
-本仓库提供独立评测脚本 [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py)（默认无损 `PIL.Image.BICUBIC` `images_{f}_png`，可通过 `--no-prefer-png` 复现旧 JPEG 协议）。在同卡 RTX 5090 上，`splatax v0.1.1` 30k 步训练较 `gsplat 1.6.0` 快 **2.63×**（`2m32s` vs `6m39s`），峰值显存降低 **35.0%**（`3.00 GB` vs `4.61 GB`，7 场景全部更低），纯验证集渲染快 **3.93×**（**1.66 ms/张** / 602 FPS 均值 vs `6.52 ms/张` / 153 FPS 均值，`bonsai` 达 1,042 FPS）。
+本仓库提供独立评测脚本 [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py)（默认无损 `PIL.Image.BICUBIC` `images_{f}_png`，可通过 `--no-prefer-png` 复现旧 JPEG 协议）。在同一 RTX 5090 上，`splatax v0.1.1` 的 30k 步训练相对 `gsplat 1.6.0` 加速 **2.63×**（`2m32s` vs `6m39s`），峰值显存降低 **35.0%**（`3.00 GB` vs `4.61 GB`，7 个场景均更低），纯验证集渲染加速 **3.93×**（**1.66 ms/张** / 602 FPS 均值 vs `6.52 ms/张` / 153 FPS 均值，`bonsai` 达 1,042 FPS）。
 
-### 特性消融实验（同卡 RTX 5090，vs `gsplat 1.6.0`）
+### 特性消融实验（同一 RTX 5090，对比 `gsplat 1.6.0`）
 
-在 Mip-NeRF 360（30k 步，7 场景均值，相同无损 `images_{f}_png`）上对比全部 8 组 3DGS 训练特性，覆盖默认配置、`absgrad`（`grow_grad2d=0.0006`）、`antialiased` 以及 `mcmc`（`init_opacity=0.5`、`init_scale=0.1`、`opacity_reg=0.01`、`scale_reg=0.01`）：
+在 Mip-NeRF 360（30k 步，7 场景均值，相同无损 `images_{f}_png`）上对比全部 8 组 3DGS 特性配置，覆盖默认配置、`absgrad`（`grow_grad2d=0.0006`）、`antialiased` 以及 `mcmc`（`init_opacity=0.5`、`init_scale=0.1`、`opacity_reg=0.01`、`scale_reg=0.01`）：
 
 | 特性配置 | splatax PSNR | gsplat PSNR | splatax SSIM | gsplat SSIM | splatax LPIPS | gsplat LPIPS | splatax 高斯数 | gsplat 高斯数 | splatax 显存 (GB) | gsplat 显存 | splatax 耗时 (min) | gsplat 耗时 (min) | 加速比 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -40,9 +40,9 @@
 | **absgrad & antialiased** | **29.37** | 29.25 | **0.887** | 0.884 | 0.116 | **0.115** | 2,459,603 | 2,396,249 | **2.53** | 3.62 | **2.32** | 6.08 | **2.62×** |
 | **mcmc & antialiased** | **29.51** | 29.46 | **0.883** | 0.881 | 0.133 | **0.132** | 1,000,000 | 1,000,000 | **1.24** | 1.34 | **1.87** | 4.36 | **2.33×** |
 
-在全部 8 组 3DGS 配置中，`splatax v0.1.1` 较同卡 `gsplat 1.6.0` 训练快 **2.31×–2.72×**，峰值显存降低 **6.3%–35.6%**；其中 **6 组 PSNR 反超**（`mcmc (3 mill)` 达 **29.97 dB / 0.895 SSIM**，`absgrad & antialiased` 领先 **+0.12 dB**），**全部 8 组 SSIM 持平或领先**。
+在全部 8 组 3DGS 配置中，`splatax v0.1.1` 相对同一 GPU 上的 `gsplat 1.6.0` 训练加速 **2.31×–2.72×**，峰值显存降低 **6.3%–35.6%**；其中 **6 组 PSNR 高于 `gsplat 1.6.0`**（`mcmc (3 mill)` 达 **29.97 dB / 0.895 SSIM**，`absgrad & antialiased` 领先 **+0.12 dB**），**全部 8 组 SSIM 持平或领先**。
 
-### 更快的训练速度与更低显存（3DGS Default）
+### 训练显存与训练耗时（3DGS Default）
 
 #### 训练显存 (GB) ↓
 
@@ -66,7 +66,7 @@
 | `gsplat 1.6.0-30k` *(RTX 5090)* | 575.1 | 293.6 | 298.5 | 532.2 | 334.0 | 291.9 | 470.0 | 399.3 |
 | **`splatax-30k` *(RTX 5090)*** | **191.4** | **131.1** | **133.2** | **196.1** | **132.0** | **125.6** | **151.6** | **151.6** |
 
-### 复现指标明细（3DGS Default，同卡 RTX 5090 PNG）
+### 复现指标明细（3DGS Default，同一 RTX 5090，PNG）
 
 #### PSNR ↑
 
@@ -104,7 +104,7 @@
 | `gsplat 1.6.0-30k` | 6.05 | 1.22 | 1.18 | 5.01 | 1.77 | 1.56 | 4.75 | 3.08 |
 | **`splatax-30k`** | 4.94 | 1.39 | 1.16 | 4.33 | 1.72 | 1.38 | 4.63 | 2.79 |
 
-> **评测协议说明**：双方均在单卡空闲 **NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)** 上以 `packed=False`、`cache_images=False`、`num_workers=4`、`seed=42`、室外 4× / 室内 2× 无损 `PIL.Image.BICUBIC` `images_{f}_png` 运行，`normalize=True`、`test_every=8`、`sh_degree=3`、`sh_degree_interval=1000`、`means_lr=1.6e-4 -> 1.6e-6`。`gsplat 1.6.0`（commit `512d366`）使用 PyTorch `2.15.0+cu132`、为 `sm_120` 现场编译的 `fused-ssim==1.0.0`（commit `a7c48d6d`，720p SSIM 从 `1.23 ms` 降至 `0.226 ms`）与 `torch.optim.Adam(..., fused=True)`；`splatax v0.1.1`（commit `c9c1c82`）使用默认 `SPLATAX_BACKEND=auto`（独立 Pallas Mosaic GPU）。指标已在 CPU 上与 `torchmetrics` 交叉校验（PSNR 差 `< 6e-6 dB`、AlexNet LPIPS 差 `< 1e-8`、SSIM 差 `+0.002`）。
+> **评测协议说明**：双方均在单块空闲的 **NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)** 上以 `packed=False`、`cache_images=False`、`num_workers=4`、`seed=42`、室外 4× / 室内 2× 无损 `PIL.Image.BICUBIC` `images_{f}_png` 运行，`normalize=True`、`test_every=8`、`sh_degree=3`、`sh_degree_interval=1000`、`means_lr=1.6e-4 -> 1.6e-6`。`gsplat 1.6.0`（commit `512d366`）使用 PyTorch `2.15.0+cu132`、针对 `sm_120` 本地编译的 `fused-ssim==1.0.0`（commit `a7c48d6d`，720p SSIM 从 `1.23 ms` 降至 `0.226 ms`）与 `torch.optim.Adam(..., fused=True)`；`splatax v0.1.1`（commit `c9c1c82`）使用默认 `SPLATAX_BACKEND=auto`（独立 Pallas Mosaic GPU）。指标已在 CPU 上与 `torchmetrics` 交叉校验（PSNR 差 `< 6e-6 dB`、AlexNet LPIPS 差 `< 1e-8`、SSIM 差 `+0.002`）。
 >
 > **重复运行波动**：表格中每个单元格为单次运行结果（`seed=42`），GPU 并行原子累加不保证逐位确定性。
 
@@ -132,9 +132,9 @@
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)*\* | 8.54\* | 0.022\* | 0.976\* | 1.61\* | 4m29s\* *(268.6 s)* | 0.85\* |
 | **`splatax v0.1.1-30k` *(RTX 5090, PNG)*** | **28.71** | **0.871** | **0.138** | **2.61** | **3m12s *(191.8 s)*** | 2.18 |
 
-> \* 上游 `gsplat 1.6.0`（`512d366`）的 `simple_trainer_2dgs.py` 在传入 `--normal_loss --dist_loss` 时存在上游缺陷：全部 7 个场景均在 1,000–2,000 步间发散至 `5.70–11.41 dB`（此时 `normal_lambda` 与 `dist_lambda` 权重仍为 `0.0`）；同一环境下的 `2dgs_noreg` 全部正常收敛至 `29.04 dB`。
+> \* `gsplat 1.6.0`（`512d366`）的 `simple_trainer_2dgs.py` 在传入 `--normal_loss --dist_loss` 时存在缺陷：全部 7 个场景均在 1,000–2,000 步间发散至 `5.70–11.41 dB`（此时 `normal_lambda` 与 `dist_lambda` 权重仍为 `0.0`）；同一环境下的 `2dgs_noreg` 在全部场景上均正常收敛（7 场景均值 `29.04 dB`）。
 
-### 2DGS 无正则化分场景明细（同卡 RTX 5090）
+### 2DGS 无正则化分场景明细（同一 RTX 5090）
 
 #### 训练显存 (GB) ↓
 
@@ -178,7 +178,7 @@
 | `gsplat 1.6.0-30k` | 3.77 | 0.93 | 0.73 | 2.34 | 0.87 | 1.02 | 3.27 | 1.85 |
 | **`splatax-30k`** | 4.70 | 0.99 | 0.72 | 3.02 | 0.86 | 1.00 | 3.80 | 2.16 |
 
-### 2DGS 法线 + 畸变正则化分场景明细（同卡 RTX 5090）
+### 2DGS 法线 + 畸变正则化分场景明细（同一 RTX 5090）
 
 | 指标 | Bicycle | Bonsai | Counter | Garden | Kitchen | Room | Stump | 均值 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -192,7 +192,7 @@
 
 ---
 
-## 全部 10 组配置逐场景汇总（30k，同卡 RTX 5090）
+## 全部 10 组配置逐场景汇总（30k，同一 RTX 5090）
 
 ### PSNR (dB) ↑
 
@@ -336,16 +336,16 @@
 | **2DGS (no reg.)** | 28.80 / 0.864 / 0.148 | **29.02 / 0.874 / 0.135** | **+0.22** | 3.37 GB | **2.54 GB** | 212.1 | 184.5 |
 | **2DGS (normal + dist. reg.)** | 28.48 / 0.861 / 0.152 | **28.71 / 0.871 / 0.138** | **+0.24** | 2.90 GB | **2.61 GB** | 216.2 | 191.8 |
 
-> 在 `cache_images=False`（`num_workers=4`）下，流式解码室内无损 `images_2_png` 的 CPU 开销较旧 JPEG 多约 30–40 s；室外重场景（`bicycle` `207.5 -> 191.4 s`、`garden` `218.6 -> 196.1 s`）与 2DGS（`212.1 -> 184.5 s`）在 `v0.1.1` 中绝对耗时更低，且相对同协议 `gsplat 1.6.0` 全场景快 **2.2×–3.0×**。
+> 在 `cache_images=False`（`num_workers=4`）下，流式解码室内无损 `images_2_png` 的 CPU 开销较旧 JPEG 多约 30–40 s；大规模室外场景（`bicycle` `207.5 -> 191.4 s`、`garden` `218.6 -> 196.1 s`）与 2DGS（`212.1 -> 184.5 s`）在 `v0.1.1` 中绝对耗时更低；在同一协议下，默认配置各场景相对 `gsplat 1.6.0` 加速 **2.2×–3.1×**，2DGS（无正则化）各场景加速 **1.9×–2.8×**。
 
 ---
 
 ## 复现方式
 
-以上 `splatax` 全部表格均可由 [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py) 直接复现（`v0.1.1`）：
+以上 `splatax` 全部表格均可由 [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py) 复现（`v0.1.1`）：
 
 ```bash
-# 1. 运行 3DGS Default（全部 7 个 Mip-NeRF 360 场景的 7k 与 30k，默认无损 PNG；加 --no-prefer-png 复现旧 JPEG）
+# 1. 运行 3DGS Default（全部 7 个 Mip-NeRF 360 场景的 7k 与 30k，默认无损 PNG；添加 --no-prefer-png 可复现旧 JPEG 协议）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run python examples/benchmarks/eval_m360.py \
   --mode run-configs --configs default \
   --data-root /path/to/MipNerf360 --out-dir results/m360_eval

@@ -22,43 +22,44 @@
 
 ---
 
-`splatax` 是一个面向 JAX 生态的高性能可微高斯泼溅（Gaussian Splatting）库，灵感源自 SIGGRAPH 论文 [3D Gaussian Splatting for Real-Time Rendering of Radiance Fields](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) 与 [gsplat](https://github.com/nerfstudio-project/gsplat)。它提供兼容 `gsplat 1.6.0` 的函数式与训练 API，完整覆盖 **2DGS**、**3DGS**、**3DGUT / Eval3D**、**动态 4DGS** 与 **旋转激光雷达（Spinning LiDAR）** 五大模态，底层在 `@jax.jit` 下通过 **Pallas Mosaic GPU → CuTe DSL → Pure JAX** 三层独立后端统一执行。
+`splatax` 是面向 JAX 生态的高性能可微高斯泼溅（Gaussian Splatting）库，实现了 SIGGRAPH 2023 论文 [3D Gaussian Splatting for Real-Time Radiance Field Rendering](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) 提出的方法及其后续扩展。`splatax` 的底层实现完全独立，公开 API 参考 [gsplat](https://github.com/nerfstudio-project/gsplat) 设计，并与 `gsplat 1.6.0` 的函数式与训练接口保持兼容。本库支持 **2DGS**、**3DGS**、**3DGUT / Eval3D**、**动态 4DGS** 与 **旋转式激光雷达（Spinning LiDAR）** 五类模态，全部算子均可在 `@jax.jit` 下执行，并由 **Pallas Mosaic GPU → CuTe DSL → Pure JAX** 三层相互独立的后端提供实现。
 
 ## 更新动态
 
 ### v0.1.1
 
-- **独立互斥后端调度与 Pallas 全算子补齐**：Hopper/Blackwell（`sm_90+`）默认全程运行独立 Pallas Mosaic GPU 后端，前 Hopper NVIDIA GPU（`sm_8x`）全程运行 CuTe DSL，CPU/`float64` 运行 Pure JAX，无跨 GPU 后端逐算子回退。
-- **Hopper / Blackwell 硬件特性优化与全设备端致密化**：Pallas 核函数引入 32-bit 共享内存寻址、Blackwell `v8` 向量访存、`v2/v4` 向量化全局原子归约、打包 `f32x2`、`ex2.approx.f16x2`、TMA 1D 双缓冲与 `st.bulk` 清零；`DefaultStrategy` 与 `MCMCStrategy` 致密化全面迁至设备端（提速 **29.2×–38.5×**）；RTX 5090 稳态单步训练对比 `gsplat 1.6.0` 快 **3.55×–4.39×**。
-- **3DGS / MCMC 质量与 `gsplat 1.6.0` 全面对齐**：默认启用无损 `images_{f}_png` 降采样、正则化 `opacities`/`scales` 全量 active 行更新与 `adam_bias_correction=True`。同机 RTX 5090 全量 70 组 Mip-NeRF 360 评测中，63 组有效配置总纯训练耗时 **2.63 h vs 6.52 h（2.48× 加速）**，显存最高降 **35.6%**，6/9 组 PSNR 反超 `gsplat 1.6.0`（`mcmc_3m` **29.97 dB**，`mcmc_antialiased` **+0.72 dB → 29.51 dB**），`2dgs_reg` 全场景稳定收敛（**28.71 dB**）。
-- **稳定性与双语文档**：修复 `jax.jit` 下 `max_isects` 静默截断、分桶冗余设备副本与 CuTe AccuTile 边界 ULP 越界；新增默认简体中文 + 英文双语文档站点与全新 SVG 品牌 Logo。完整变更参见 [CHANGELOG.md](CHANGELOG.md)。
+- **后端级互斥调度与 Pallas 算子补齐**：Hopper/Blackwell（`sm_90+`）GPU 默认统一使用 Pallas Mosaic GPU 后端，Hopper 之前的 NVIDIA GPU（`sm_8x`）统一使用 CuTe DSL 后端，CPU 与 `float64` 使用 Pure JAX 后端；两套 GPU 后端均覆盖全部算子，彼此之间不进行逐算子回退。
+- **Hopper / Blackwell 硬件特性优化与设备端致密化**：Pallas 核函数引入 32-bit 共享内存寻址、Blackwell `v8` 向量访存、`v2/v4` 向量化全局原子归约、打包 `f32x2`、`ex2.approx.f16x2`、TMA 1D 双缓冲与 `st.bulk` 清零；`DefaultStrategy` 与 `MCMCStrategy` 的致密化完整迁移至设备端（加速 **29.2×–38.5×**）；在 RTX 5090 上，稳态单步训练相对 `gsplat 1.6.0` 加速 **3.55×–4.39×**。
+- **3DGS / MCMC 训练质量与 `gsplat 1.6.0` 对齐**：默认启用无损 `images_{f}_png` 降采样；启用不透明度或尺度正则化时，对全部活跃行更新 `opacities` / `scales`；默认开启 `adam_bias_correction=True`。在同一台 RTX 5090 上完成的 70 组 Mip-NeRF 360 评测中，9 组有效配置（共 63 次运行）的纯训练总耗时为 **2.63 h，`gsplat 1.6.0` 为 6.52 h（加速 2.48×）**，峰值显存最多降低 **35.6%**；9 组配置中有 6 组的 PSNR 高于 `gsplat 1.6.0`（`mcmc_3m` 为 **29.97 dB**；`mcmc_antialiased` 为 **29.51 dB**，较提交 `21cc8b2` 提升 0.72 dB）；`2dgs_reg` 在全部 7 个场景上稳定收敛（**28.71 dB**）。
+- **稳定性与双语文档**：修复 `jax.jit` 下 `max_isects` 静默截断、容量分桶的冗余设备副本，以及 CuTe AccuTile 在瓦片边界处 1 ULP 偏差导致的越界访存；新增以简体中文为默认语言的中英双语文档站点，并重新设计 SVG Logo。完整变更参见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### v0.1.0
 
-面向 JAX / XLA 与 CUDA 13 深度优化的完整高斯泼溅工具栈：
+首个公开版本，提供面向 JAX / XLA 与 CUDA 13 的完整高斯泼溅工具栈：
 
-- **NCore v4 数据集加载与自动驾驶训练器**：在 `splatax.io_manager` 中实现纯 NumPy/JAX + `grain` 的 `NCoreParser`、`NCoreDataset` 与 `load_ncore_lidar_gt`，支持 F-Theta / 鱼眼 / 针孔多相机、ego 与动态目标掩码及点云加载；[examples/simple_trainer.py](examples/simple_trainer.py) 接入 `--data_type ncore`，并新增多相机 + 原生 LiDAR 滚动快门渲染监督 + PandaSet NPZ 训练脚本 [examples/av_trainer.py](examples/av_trainer.py)（可选依赖通过 `uv sync --extra ncore` 安装）。
-- **零解包压缩推理渲染（HiGS 风格）**：在 `splatax.experimental` 提供 `GaussianInferenceScene`（内置压缩码流缓存）与 `GaussianInferenceRenderer`（后端/精度感知 LRU JIT 缓存），支持原生 FP16 / `32b` / `16b` YCoCg SH3 码流寄存器内零解包渲染、`tile_size=8` 两级 `16×16` 宏瓦片 → `4×(8×8)` 子瓦片光栅化并直接输出 FP16 RGBT，详情参见 [压缩推理渲染](#压缩推理渲染)。
-- **三层 GPU/CPU 独立后端调度（`Pallas Mosaic GPU → CuTe DSL → Pure JAX`）**：Pallas Mosaic GPU 与 CuTe DSL 各自提供 **100% 完整且独立**的全算子实现，运行时按 GPU 架构做后端级互斥选择（不跨 GPU 后端逐算子回退）：
-  - **Pallas Mosaic GPU（`splatax.pallas`）**：面向 Hopper（`sm_90a`）/ Blackwell（`sm_100a`、`sm_120a`）及以上新架构 GPU 的第一优先级完整后端，基于 `jax.experimental.pallas.mosaic_gpu` 原生实现全部算子：密集与两遍 `packed=True` 3DGS/2DGS 投影、全相机 3DGUT UT 投影（OpenCV/正交/鱼眼/F-Theta/外部风挡/卷帘快门）、FP32/FP16/BF16 分阶球谐（SH 0–4，支持密集/packed/卷帘快门）、AccuTile 精确椭圆裁剪与向量化基数排序、3DGS/2DGS/Eval3D（`tile_size <= 16`、`cdim <= 64`）及旋转 LiDAR 前后向光栅化、稀疏活跃瓦片与贡献高斯计数/ID/Top-K/索引核函数、融合 L1+SSIM、6 张量融合 `SelectiveAdam`（含融合 SH 反向）与 HiGS 两级零解包压缩推理。
-  - **CuTe DSL（`splatax.kernels`）**：面向更广泛 NVIDIA GPU 架构（含 Ampere/Ada 等前 Hopper 架构）的第二优先级完整后端，同样具备 100% 对等算子覆盖与深度硬件优化（AoS 属性打包、双缓冲 `cp.async` 异步预取、4-warp `8×8` 光栅化器与 `half2` warp 归约、32 行合并访存分阶球谐、`packed=True` 3DGS/2DGS 投影、全相机 3DGUT UT、原生旋转 LiDAR、稀疏与贡献高斯核函数、80 寄存器流式融合 L1+SSIM、6 张量融合 `SelectiveAdam` 及零解包压缩推理）。
-  - **Pure JAX（`splatax._impl`）**：可移植参考后端，原生支持 CPU 与 `float64`。
-- **全模态渲染与传感器库**：
+- **NCore v4 数据集加载与自动驾驶训练器**：在 `splatax.io_manager` 中基于 NumPy/JAX 与 `grain` 实现 `NCoreParser`、`NCoreDataset` 与 `load_ncore_lidar_gt`，支持 F-Theta / 鱼眼 / 针孔多相机、自车（ego）与动态目标掩码及点云加载；[examples/simple_trainer.py](examples/simple_trainer.py) 新增 `--data_type ncore`，并新增支持多相机、原生 LiDAR 卷帘快门渲染监督与 PandaSet NPZ 数据的训练脚本 [examples/av_trainer.py](examples/av_trainer.py)（可选依赖通过 `uv sync --extra ncore` 安装）。
+- **零解包压缩推理渲染（HiGS 风格）**：在 `splatax.experimental` 中提供 `GaussianInferenceScene`（内置压缩码流缓存）与 `GaussianInferenceRenderer`（按后端与精度区分的 LRU JIT 缓存），支持在寄存器内对原生 FP16 / `32b` / `16b` YCoCg SH3 码流进行零解包渲染；`tile_size=8` 时采用 `16×16` 宏瓦片 → `4×(8×8)` 子瓦片两级光栅化，并输出 FP16 RGBT 帧，详见[压缩推理渲染](#压缩推理渲染)。
+- **三层执行后端（`CuTe DSL → Pallas Mosaic GPU → Pure JAX`）**：
+  - **CuTe DSL（`splatax.kernels`）**：第一优先级 GPU 后端，包含 AoS 属性打包、双缓冲 `cp.async` 异步预取、`2×2` quad 多像素光栅化与 `half2` warp 归约、32 行合并访存分阶球谐（0–4 阶，FP16/BF16 系数）、AccuTile 保守椭圆裁剪、128-bit 向量化基数排序、80 寄存器流式融合 L1+SSIM 及 6 张量融合 `SelectiveAdam`。
+  - **Pallas Mosaic GPU（`splatax.pallas`）**：第二优先级 GPU 后端，在 CuTe DSL 不可用时启用，提供完整的前向与解析反向核函数。
+  - **Pure JAX（`splatax._impl`）**：可移植参考后端，支持 CPU 与 `float64`。
+  - 自 v0.1.1 起，调度方式改为按 GPU 架构互斥选择 Pallas Mosaic GPU 或 CuTe DSL，详见上文 v0.1.1 说明与[安装](#安装)一节。
+- **渲染模态与传感器支持**：
   - **2DGS**：`rasterization_2dgs`（表面法线、中值深度、畸变损失）。
   - **3DGS**：密集与稀疏活跃瓦片光栅化、Gaussian ID / 像素贡献计数 / Top-K 贡献者查询，以及 `distributed=True` 多卡/多进程分布式渲染（含可微变长 `all_to_all_tensor_list`、多进程 `cli` 及 `cutlass_call` `vmap`/`shard_map` 支持）。
   - **3DGUT / Eval3D**：支持针孔、正交、鱼眼、F-Theta、外部风挡畸变、卷帘快门、逐射线输入梯度与射线法线输出。
-  - **动态 4DGS（G-SHARP）**：在 `splatax.contrib.dynamic` 提供 `HexPlaneField`、`DeformNetwork`、`DynamicStrategy` 与手术动态场景重建示例。
-  - **旋转激光雷达（Spinning LiDAR）**：原生 `camera_model="lidar"` 滚动快门渲染、`RGB-Ed` / 命中距离模式与 `lidar_distance_loss`。
-- **零拷贝 `@jax.jit` 训练栈、评估与工具链**：Flax NNX `Trainer`（`donate_argnums` 实现 `ENTRY_copy=0` 就地更新、有界 LRU JIT 缓存、`grain` 异步预取/非阻塞日志、`means_lr` 指数衰减、`pose_opt` 相机位姿优化、`BilateralGrid` / `PPISP` 外观补偿、稀疏深度监督、验证集 PSNR/SSIM/LPIPS 评估及真 `orbax-checkpoint` 断点保存/恢复）、四分频容量分桶 `BucketedSplats`（`DefaultStrategy` 与 `MCMCStrategy` 桶内 GPU 单次 gather 致密化、零 XLA 重编译与零显存翻倍）、自适应 `max_isects` 交集缓冲、O(N log N) `cKDTree` 零 GPU 显存尺度初始化、全模型 COLMAP（`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`/`OPENCV_FISHEYE`/`FULL_OPENCV` 去畸变、场景归一化、train/val 划分与稀疏深度）与 EndoNeRF 加载器、`SelectiveAdam`、SE(3) 融合几何算子、PLY/SPLAT/PNG 压缩导出、Viser 交互查看器、`splatax.profile` 及完整 Mip-NeRF 360 可复现基准套件（[docs/eval.md](docs/eval.md)、[examples/benchmarks/](examples/benchmarks/)）。
+  - **动态 4DGS（G-SHARP）**：在 `splatax.contrib.dynamic` 中提供 `HexPlaneField`、`DeformNetwork`、`DynamicStrategy` 与手术动态场景重建示例。
+  - **旋转式激光雷达（Spinning LiDAR）**：原生 `camera_model="lidar"` 卷帘快门渲染、`RGB-Ed` / 命中距离模式与 `lidar_distance_loss`。
+- **零拷贝 `@jax.jit` 训练栈、评估与工具链**：Flax NNX `Trainer`（通过 `donate_argnums` 实现 `ENTRY_copy=0` 就地更新、有界 LRU JIT 缓存、`grain` 异步预取与非阻塞日志、`means_lr` 指数衰减、`pose_opt` 相机位姿优化、`BilateralGrid` / `PPISP` 外观补偿、稀疏深度监督、验证集 PSNR/SSIM/LPIPS 评估，以及基于 `orbax-checkpoint` 的检查点保存与恢复）、按四分之一倍频程增长的容量分桶 `BucketedSplats`（`DefaultStrategy` 与 `MCMCStrategy` 在桶内以单次 GPU gather 完成致密化，期间无 XLA 重编译且峰值显存不翻倍）、自适应 `max_isects` 交集缓冲、不占用 GPU 显存的 O(N log N) `cKDTree` 尺度初始化、全模型 COLMAP（`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`/`OPENCV_FISHEYE`/`FULL_OPENCV` 去畸变、场景归一化、train/val 划分与稀疏深度）与 EndoNeRF 加载器、`SelectiveAdam`、SE(3) 融合几何算子、PLY/SPLAT/PNG 压缩导出、Viser 交互查看器、`splatax.profile` 及可复现的 Mip-NeRF 360 基准测试套件（[docs/eval.md](docs/eval.md)、[examples/benchmarks/](examples/benchmarks/)）。
 
 ## 安装
 
 **环境要求**：
 - **Python**：`>= 3.12`
-- **默认 GPU 加速环境（Linux + CUDA 13）**：默认直接安装 `jax[cuda13]>=0.12.1` 与 `nvidia-cutlass-dsl[cu13]>=4.9.0`（完整启用 CuTe DSL 与 Pallas Mosaic GPU 后端），以及 `flax>=0.12.12`、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等组件
-- **特殊无 GPU 环境（CPU / macOS）**：macOS 安装时自动选择 CPU `jax`（运行 Pure JAX 后端）；无 GPU 的 Linux 机器可按下方说明以 `--no-deps` 安装 CPU 版本，或通过 `JAX_PLATFORMS=cpu` 强制运行于 CPU
+- **默认 GPU 加速环境（Linux + CUDA 13）**：默认安装 `jax[cuda13]>=0.12.1` 与 `nvidia-cutlass-dsl[cu13]>=4.9.0`（启用 CuTe DSL 与 Pallas Mosaic GPU 后端），以及 `flax>=0.12.12`、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等组件
+- **无 GPU 环境（CPU / macOS）**：在 macOS 上自动安装 CPU 版 `jax` 并使用 Pure JAX 后端；无 GPU 的 Linux 主机可按下文说明以 `--no-deps` 方式安装 CPU 版本，或通过 `JAX_PLATFORMS=cpu` 强制在 CPU 上运行
 
-推荐通过 [uv](https://docs.astral.sh/uv/) 从源码安装：
+推荐使用 [uv](https://docs.astral.sh/uv/) 从源码安装：
 
 ```bash
 git clone https://github.com/imgengineer/splatax.git
@@ -71,33 +72,33 @@ uv sync
 uv sync --extra ncore --group dev
 ```
 
-也可以直接使用 `pip` 进行可编辑安装：
+也可使用 `pip` 以可编辑模式安装：
 
 ```bash
-pip install -e .           # 默认安装（CUDA 13 + CuTe DSL）
+pip install -e .           # 默认安装（CUDA 13 + CuTe DSL + Pallas Mosaic GPU）
 pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 ```
 
-> **无 GPU 的纯 CPU Linux 环境（特殊安装）**：若需跳过 CUDA 13 依赖包，可直接安装纯 CPU 核心依赖：
+> **无 GPU 的 Linux 环境**：如需跳过 CUDA 13 相关依赖，可仅安装 CPU 版核心依赖：
 > `pip install chex flax grain jax optax orbax-checkpoint pillow plyfile scipy viser && pip install --no-deps -e .`
 
-通过环境变量 `SPLATAX_BACKEND` 控制运行时执行后端（Pallas Mosaic GPU 与 CuTe DSL 各自完整覆盖全部算子，`auto` 按设备架构严格互斥选择，不会在两套 GPU 后端之间逐算子回退）：
-- `auto` *（默认）*：在 Hopper/Blackwell（`sm_90+`）等新架构 GPU 上全程使用 Pallas Mosaic GPU；在旧架构 GPU（如 Ampere/Ada `sm_8x`）上全程使用 CuTe DSL；在 CPU 或 `float64` 精度下使用 Pure JAX。
+运行时后端由环境变量 `SPLATAX_BACKEND` 控制。Pallas Mosaic GPU 与 CuTe DSL 均完整覆盖全部算子；`auto` 模式按设备架构互斥选择其一，不会在两套 GPU 后端之间逐算子回退：
+- `auto` *（默认）*：在 Hopper/Blackwell（`sm_90+`）及更新架构的 GPU 上统一使用 Pallas Mosaic GPU；在更早架构的 GPU（如 Ampere/Ada `sm_8x`）上统一使用 CuTe DSL；在 CPU 上、`float64` 精度下，以及 GPU 核函数不支持的参数组合（如 `tile_size > 16`）下使用 Pure JAX。
 - `pallas`：强制使用 Pallas Mosaic GPU 核函数。
 - `cute`：强制使用 CuTe DSL GPU 核函数。
 - `jax`：全局强制使用 Pure JAX 参考后端。
 
 ## 性能基准与评估
 
-`splatax` 与上游 `gsplat 1.6.0` 保持严格数值等价：在 300k 高斯 @ 720p 场景下，前向 **RGB MAE 为 `6.3e-8`**、**Alpha MAE 为 `1.1e-9`**，并在 Pallas Mosaic GPU、CuTe DSL 与 Pure JAX 三套后端之间持续交叉验证。
+`splatax` 的渲染结果与 `gsplat 1.6.0` 保持数值一致：在 300k 高斯、720p 分辨率下，前向 **RGB MAE 为 `6.3e-8`**、**Alpha MAE 为 `1.1e-9`**；Pallas Mosaic GPU、CuTe DSL 与 Pure JAX 三套后端之间亦持续进行交叉验证。
 
-以下结果均在**同一台空闲 NVIDIA GeForce RTX 5090 (`sm_120a`)** 上同协议实测对比：**`splatax v0.1.1`**（commit `c9c1c82` / tag `5057c42`，`Python 3.12`、`jax[cuda13] >= 0.12.1`、`flax >= 0.12.12`、`nvidia-cutlass-dsl[cu13] >= 4.9.0`、默认 `SPLATAX_BACKEND=auto` 独立 **Pallas Mosaic GPU** 后端）vs 上游 **`gsplat 1.6.0`**（`main` commit `512d366`，PyTorch `2.15.0+cu132` + CUDA `fused-ssim==1.0.0` + `Adam(..., fused=True)`、`packed=False`、`cache_images=False`、`num_workers=4`、无损 `images_{f}_png`）：
+以下结果均在**同一台空闲的 NVIDIA GeForce RTX 5090**（`sm_120a`）上按相同协议测得。对比双方为 **`splatax v0.1.1`**（测试提交 `c9c1c82`，发布标签 `v0.1.1` 对应提交 `5057c42`；`Python 3.12`、`jax[cuda13] >= 0.12.1`、`flax >= 0.12.12`、`nvidia-cutlass-dsl[cu13] >= 4.9.0`，默认 `SPLATAX_BACKEND=auto`，即 **Pallas Mosaic GPU** 后端）与 **`gsplat 1.6.0`**（`main` 分支提交 `512d366`；PyTorch `2.15.0+cu132`、CUDA `fused-ssim==1.0.0`、`Adam(..., fused=True)`、`packed=False`、`cache_images=False`、`num_workers=4`、无损 `images_{f}_png`）：
 
-### Mip-NeRF 360 端到端评估（7 场景均值，同卡 RTX 5090）
+### Mip-NeRF 360 端到端评估（7 个场景均值，同一 RTX 5090）
 
-使用独立脚本 [examples/benchmarks/eval_m360.py](examples/benchmarks/eval_m360.py) 在全部 7 个标准场景（`bicycle`、`bonsai`、`counter`、`garden`、`kitchen`、`room`、`stump`；预训练 AlexNet LPIPS，训练与评估进程严格隔离）上完成 **140 组（双方各 70 组）**全量评测。63 组有效 30k 配置总纯训练耗时 **`2.63 h` vs `6.52 h`（总体 2.48× 加速）**（`splatax` 全部 70 组 `3.00 h`），30k 默认 3DGS 峰值显存较同卡 `gsplat 1.6.0` 降 **35.0%**、较 Inria 3DGS 降 **66%**；完整分场景明细表与协议说明见 **[docs/eval.md](docs/eval.md)**。
+评测使用独立脚本 [examples/benchmarks/eval_m360.py](examples/benchmarks/eval_m360.py)，覆盖全部 7 个标准场景（`bicycle`、`bonsai`、`counter`、`garden`、`kitchen`、`room`、`stump`；LPIPS 使用预训练 AlexNet，训练与评估在相互隔离的进程中执行），双方各运行 70 组，共 **140 组**。在 63 次有效的 30k 步运行中，纯训练总耗时为 **`2.63 h`，`gsplat 1.6.0` 为 `6.52 h`（总体加速 2.48×）**（`splatax` 全部 70 组共 `3.00 h`）；30k 步默认 3DGS 的峰值显存较 `gsplat 1.6.0` 降低 **35.0%**，较 Inria 3DGS 降低 **66%**。全部 10 组配置的分场景明细与评测协议见 **[docs/eval.md](docs/eval.md)**。
 
-#### 3DGS Default（7k & 30k）
+#### 3DGS 默认配置（7k 与 30k）
 
 | Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ | #GS (M) | Eval (ms/img) ↓ |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -108,7 +109,7 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.25** | **0.879** | **0.124** | 4.61 | 6m39s *(399.3 s)* | 3.08 | 6.52 |
 | **`splatax v0.1.1-30k` *(RTX 5090, PNG)*** | 29.20 | **0.879** | 0.130 | **3.00** *(-35.0%)* | **2m32s *(2.63×)*** | 2.79 | **1.66** *(3.93×)* |
 
-#### Feature Ablation（30k，同卡 RTX 5090 对照 `gsplat 1.6.0`）
+#### 特性消融（Feature Ablation，30k，同一 RTX 5090，对照 `gsplat 1.6.0`）
 
 | Feature | splatax PSNR | gsplat PSNR | splatax SSIM | gsplat SSIM | splatax LPIPS | gsplat LPIPS | splatax #GS | gsplat #GS | splatax Mem (GB) | gsplat Mem | splatax Time (min) | gsplat Time (min) | Speedup |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -121,7 +122,7 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 | **absgrad & antialiased** | **29.37** | 29.25 | **0.887** | 0.884 | 0.116 | **0.115** | 2,459,603 | 2,396,249 | **2.53** | 3.62 | **2.32** | 6.08 | **2.62×** |
 | **mcmc & antialiased** | **29.51** | 29.46 | **0.883** | 0.881 | 0.133 | **0.132** | 1,000,000 | 1,000,000 | **1.24** | 1.34 | **1.87** | 4.36 | **2.33×** |
 
-#### 2DGS（30k，同卡 RTX 5090 对照 `gsplat 1.6.0`）
+#### 2DGS（30k，同一 RTX 5090，对照 `gsplat 1.6.0`）
 
 | Configuration | Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -132,9 +133,9 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 | Normal + Distortion Reg | `gsplat 1.6.0-30k` *(RTX 5090, PNG)*\* | 8.54\* | 0.022\* | 0.976\* | 1.61\* | 4m29s\* |
 | **Normal + Distortion Reg** | **`splatax v0.1.1-30k` *(RTX 5090, PNG)*** | **28.71** | **0.871** | **0.138** | **2.61** | **3m12s *(191.8 s)*** |
 
-> \* 上游 `gsplat 1.6.0`（`512d366`）在开启 `--normal_loss --dist_loss` 时 7 个场景均于 1,000–2,000 步间发散至 `5.70–11.41 dB`（此时权重仍为 `0.0`），同环境 `2dgs_noreg` 正常收敛。
+> \* `gsplat 1.6.0`（`512d366`）在启用 `--normal_loss --dist_loss` 时，7 个场景均在第 1,000–2,000 步之间发散至 `5.70–11.41 dB`（此时两项损失的权重仍为 `0.0`）；相同环境下 `2dgs_noreg` 正常收敛。
 
-### 端到端 `Trainer` 单步训练（1280×720，同卡 RTX 5090）
+### 端到端 `Trainer` 单步训练耗时（1280×720，同一 RTX 5090）
 
 | 模式与场景规模 | 训练阶段 | `gsplat 1.6.0` (`med`) | Pallas `v0.1.1` (`min / med`) | CuTe `v0.1.1` (`med`) | Pallas 加速比 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -145,9 +146,9 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 | `3dgut / Eval3D`（100k） | `step=6` (SH0)\* | `7.362 ms` (136/s) | **`3.288 / 3.405 ms`** (294/s) | `3.688 ms` (271/s) | **2.16×** |
 | `3dgut / Eval3D`（100k） | `step=3001` (SH3 稳态) | `7.379 ms` (136/s) | **`1.927 / 2.069 ms`** (483/s) | `2.308 ms` (433/s) | **3.57×** |
 
-> \* `step=6` 下 `adam_bias_correction=True`（`t=7`）将早期 LR 缩放约 `0.16×`，预热期合成高斯收缩更慢、保留更多交点；稳态 `step=3001` 与 `fd76720` 一致（3DGS `1.499` vs `1.490 ms`）。
+> \* 在 `step=6` 时，`adam_bias_correction=True`（`t=7`）使早期有效学习率缩放约 `0.16×`，合成场景中的高斯在预热阶段收缩较慢，保留的相交对更多；稳态 `step=3001` 的结果与提交 `fd76720` 一致（3DGS：`1.499 ms` 对 `1.490 ms`）。
 
-### 核心算子微基准测试（300k @ 720p，`4.17M` 相交对，同卡 RTX 5090）
+### 核心算子微基准测试（300k 高斯、720p、`4.17M` 相交对，同一 RTX 5090）
 
 | 算子与工作负载 | `gsplat 1.6.0` | Pallas `v0.1.1` | CuTe `v0.1.1` | vs `gsplat 1.6` |
 | :--- | ---: | ---: | ---: | ---: |
@@ -158,10 +159,10 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 | `Fused L1+SSIM`（`720p`, `f32 / u8`）· `med` | `0.280 ms` / — | `0.111 / 0.110 ms` | **`0.106 / 0.103 ms`** | **2.53×** |
 | `Fused L1+SSIM`（`1080p`, `f32 / u8`）· `med` | `0.657 ms` / — | `0.194 / 0.197 ms` | **`0.190 / 0.188 ms`** | **3.38×** |
 
-快速运行训练评估、可复现基准测试与内置性能剖析：
+训练、可复现基准测试与内置性能剖析工具的运行方式如下：
 
 ```bash
-# COLMAP 数据集训练（含场景归一化、验证集划分、指数衰减、Orbax 断点与 PLY 导出）
+# COLMAP 数据集训练（场景归一化、验证集划分、学习率指数衰减、Orbax 检查点与 PLY 导出）
 uv run splatax-train /path/to/colmap --mode 3dgs --strategy mcmc --normalize --test-every 8 \
   --means-lr-final 1.6e-6 --checkpoint-dir results/ckpts --output splats.ply
 
@@ -215,26 +216,26 @@ stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_r
 
 ## 示例
 
-我们在 [`examples/`](examples/) 目录下提供了一组开箱即用的自包含脚本（支持真实数据集或在省略数据路径时自动回退至合成场景）：
+[`examples/`](examples/) 目录提供以下自包含示例脚本。各脚本均支持真实数据集；未指定数据路径时，自动使用合成场景：
 
-- **[COLMAP 3DGS / 3DGUT 多视角训练](examples/simple_trainer.py)**：支持全模型 `ColmapParser`、Bilateral Grid 外观补偿、指数学习率衰减、Orbax 断点续训、`DefaultStrategy` / `MCMCStrategy` 与 PNG 压缩导出。
-- **[2DGS 表面面元训练](examples/simple_trainer_2dgs.py)**：面向几何表面重建的 2DGS 训练管线。
-- **[NCore v4 与自动驾驶多相机 / LiDAR 训练](examples/av_trainer.py)**：支持 NCore v4 F-Theta 3DGUT 多相机、原生 LiDAR 滚动快门距离监督（`--lidar-render`）、天空与动态掩码、MCMC、PandaSet NPZ 以及检查点评估（`--ckpt`）；也可在 [examples/simple_trainer.py](examples/simple_trainer.py) 中通过 `--data_type ncore` 加载 NCore 场景。
-- **[2D 图像高斯拟合](examples/image_fitting.py)**：使用 3DGS 或 2DGS 拟合单张二维图像。
-- **[动态 4DGS 手术场景重建（G-SHARP）](examples/dynamic_surgical_trainer.py)**：支持真实 EndoNeRF（`--data_dir`）与合成回退的粗-精两阶段时空形变场训练。
-- **[可复现吞吐与数据集基准套件](examples/benchmarks/)**：包含 [bench_throughput.py](examples/benchmarks/bench_throughput.py)（核函数 / Trainer / 压缩推理微基准）、[bench_dataset.py](examples/benchmarks/bench_dataset.py)（单/多场景 COLMAP 与 Orbax 断点基准）与 [eval_m360.py](examples/benchmarks/eval_m360.py)（一键复现 [docs/eval.md](docs/eval.md) 全部 70 组 Mip-NeRF 360 3DGS/消融/2DGS 评测表）。
-- **[压缩推理渲染示例](examples/sample_inference.py)**：演示 `Stage`、`GaussianInferenceScene` 与 `GaussianInferenceRenderer` 的 `none` / `32b` / `16b` SH3 推理。
-- **[交互式 Viser 可视化查看器](examples/simple_viewer.py)**：统一支持 `3dgs`、`2dgs`、`3dgut` 与 `inference` 四种实时渲染模式。
+- **[COLMAP 3DGS / 3DGUT 多视角训练](examples/simple_trainer.py)**：支持全模型 `ColmapParser`、Bilateral Grid 外观补偿、学习率指数衰减、从 Orbax 检查点恢复训练、`DefaultStrategy` / `MCMCStrategy` 与 PNG 压缩导出。
+- **[2DGS 表面面元训练](examples/simple_trainer_2dgs.py)**：面向几何表面重建的 2DGS 训练流程，默认启用法线一致性损失与深度畸变正则化。
+- **[NCore v4 与自动驾驶多相机 / LiDAR 训练](examples/av_trainer.py)**：支持 NCore v4 F-Theta 3DGUT 多相机、原生 LiDAR 卷帘快门距离监督（`--lidar-render`）、天空与动态目标掩码、MCMC、PandaSet NPZ 数据以及基于检查点的评估（`--ckpt`）；也可在 [examples/simple_trainer.py](examples/simple_trainer.py) 中通过 `--data_type ncore` 加载 NCore 场景。
+- **[二维图像高斯拟合](examples/image_fitting.py)**：使用 3DGS 或 2DGS 拟合单张二维图像。
+- **[动态 4DGS 手术场景重建（G-SHARP）](examples/dynamic_surgical_trainer.py)**：基于时空形变场的粗-精两阶段训练，支持真实 EndoNeRF 数据（`--data_dir`），未指定时使用合成数据。
+- **[可复现吞吐与数据集基准测试](examples/benchmarks/)**：包含 [bench_throughput.py](examples/benchmarks/bench_throughput.py)（核函数、Trainer 与压缩推理微基准测试）、[bench_dataset.py](examples/benchmarks/bench_dataset.py)（单场景 / 多场景 COLMAP 与 Orbax 检查点基准测试）与 [eval_m360.py](examples/benchmarks/eval_m360.py)（用于完整复现 [docs/eval.md](docs/eval.md) 中全部 70 组 Mip-NeRF 360 3DGS / 消融 / 2DGS 评测表）。
+- **[压缩推理渲染示例](examples/sample_inference.py)**：基于 `Stage`、`GaussianInferenceScene` 与 `GaussianInferenceRenderer` 的多视角推理渲染，可通过 `--sh_compression` 选择 `none` / `32b` / `16b` SH3 压缩模式。
+- **[交互式 Viser 可视化查看器](examples/simple_viewer.py)**：支持 `3dgs`、`2dgs`、`3dgut` 与 `inference` 四种实时渲染模式。
 
 ```bash
 # COLMAP 3DGS / Bilateral Grid 训练
 uv run python examples/simple_trainer.py --max_steps 500 --use_bilateral_grid
 
-# 2DGS 训练 & 2D 图像拟合
+# 2DGS 训练与二维图像拟合
 uv run python examples/simple_trainer_2dgs.py --max_steps 500
 uv run python examples/image_fitting.py --model_type 3dgs
 
-# NCore v4 多相机 + 原生 LiDAR 渲染监督 + MCMC 自动驾驶训练
+# NCore v4 多相机、原生 LiDAR 渲染监督与 MCMC 自动驾驶场景训练
 uv run python examples/av_trainer.py \
   --scene /path/to/ncore_scene/meta.json \
   --downscale 4 --max-steps 30000 \
@@ -242,7 +243,7 @@ uv run python examples/av_trainer.py \
   --lidar-render --lidar-render-subsample 16 --lidar-render-weight 0.5 \
   --result-dir results/av_ncore
 
-# NCore v4 通过 simple_trainer.py 训练
+# 使用 simple_trainer.py 训练 NCore v4 场景
 uv run python examples/simple_trainer.py \
   --data_type ncore --data_dir /path/to/ncore_scene/meta.json \
   --ncore_camera_ids camera_front --with_ut --with_eval3d
@@ -255,7 +256,7 @@ uv run splatax-view /path/to/splats.ply --scene /path/to/colmap
 
 ## 压缩推理渲染
 
-`splatax` 在 `splatax.experimental` 中提供面向低延迟部署的纯推理渲染路径（参考 [HiGS](https://research.nvidia.com/labs/sil/projects/higs/) 思想）。推理管线将场景打包为平面化 FP32 坐标、紧凑 FP16 `(quat, scale, opacity)` 与可缓存的原生 FP16 / `32b` / `16b` YCoCg SH3 码流，在 Pallas Mosaic GPU 与 CuTe DSL 寄存器内直接完成零解包评估（跳过视锥外与低权重高斯的 SH 读取），在 `tile_size=8` 下自动启用 `16×16` 宏瓦片 → `4×(8×8)` 子瓦片两级精确凸二次裁剪与分 warp 提前终止，并由光栅化器直接写出 FP16 RGBT 帧缓冲：
+`splatax` 在 `splatax.experimental` 中提供面向低延迟部署的纯推理渲染路径，其设计参考了 [HiGS](https://research.nvidia.com/labs/sil/projects/higs/)。推理管线将场景打包为平面化 FP32 坐标、紧凑的 FP16 `(quat, scale, opacity)` 以及可缓存的原生 FP16 / `32b` / `16b` YCoCg SH3 码流；Pallas Mosaic GPU 与 CuTe DSL 核函数在寄存器内完成零解包求值，并跳过视锥外及低权重高斯的 SH 读取。当 `tile_size=8` 时，自动启用 `16×16` 宏瓦片 → `4×(8×8)` 子瓦片的两级精确凸二次裁剪与逐 warp 提前终止，光栅化器将结果写入 FP16 RGBT 帧缓冲：
 
 ```python
 from splatax.scene import GaussianInferenceScene
@@ -270,7 +271,7 @@ with GaussianInferenceRenderer(inf_scene, tile_size=16) as renderer:
     frame = renderer.render(viewmat=viewmat, K=K, width=1280, height=720).frame  # [1, H, W, 4] fp16 RGBT
 ```
 
-可通过 [examples/sample_inference.py](examples/sample_inference.py) 对比压缩模式，或在 [examples/simple_viewer.py](examples/simple_viewer.py) 中通过 `--mode inference --sh_compression 32b` 实时交互查看：
+可运行 [examples/sample_inference.py](examples/sample_inference.py)，通过 `--sh_compression` 选择压缩模式进行多视角渲染，或在 [examples/simple_viewer.py](examples/simple_viewer.py) 中使用 `--mode inference --sh_compression 32b` 进行实时交互查看：
 
 ```bash
 uv run python examples/sample_inference.py --sh_compression 32b
@@ -295,45 +296,25 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 | `1M` · 1920×1080 (`ts=8`) | `cute` | 1.077 ms (929 FPS) | 1.003 ms (998 FPS) | 1.041 ms (960 FPS) |
 | `1M` · 1920×1080 (`ts=8`) | `gsplat 1.6` | **0.898 ms (1,114 FPS)** | **0.856 ms (1,168 FPS)** | **0.843 ms (1,186 FPS)** |
 
-> 完整 8 组分辨率/`tile_size` 及 `gsplat 1.6.0` `rasterization()` 基线（`1M@1080p` `269 FPS`，`splatax` 快 **3.77×**）见 [docs/source/tests/profile.rst](docs/source/tests/profile.rst)。
+> 全部 8 组分辨率 / `tile_size` 组合的结果，以及 `gsplat 1.6.0` `rasterization()` 基线（`1M@1080p` 下为 `269 FPS`，`splatax` 加速 **3.77×**），见 [docs/source/tests/profile.rst](docs/source/tests/profile.rst)。
 
 ## 架构总览与测试
 
 | 分层 | 核心模块 | 主要能力 |
 | :--- | :--- | :--- |
-| **核心渲染与参考实现** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 2DGS、3DGS、3DGUT / Eval3D、旋转 LiDAR、多卡 `distributed=True`、稀疏瓦片与贡献高斯 ID 查询、`gsplat.cuda` 兼容垫片层 |
-| **Pallas Mosaic GPU 核函数** | `splatax.pallas` | 第一优先级完整 GPU 后端（Hopper / Blackwell `sm_90+`）：基于 `jax.experimental.pallas.mosaic_gpu` 独立覆盖全部算子（密集/`packed` 2DGS/3DGS 与全相机 UT 投影、FP32/FP16/BF16 SH、AccuTile + 基数排序、3DGS/2DGS/Eval3D/LiDAR/稀疏与贡献 ID 光栅化与查询、融合 L1+SSIM、融合 SH 反向 `SelectiveAdam` 及 HiGS 零解包压缩推理） |
-| **CuTe DSL GPU 核函数** | `splatax.kernels` | 第二优先级完整 GPU 后端（兼容前 Hopper 旧架构 GPU）：与 Pallas 100% 算子对等（密集/`packed` 2DGS/3DGS 与全相机 UT 融合投影、FP32/FP16/BF16 分阶 SH、AccuTile + 向量化基数排序、3DGS/2DGS/Eval3D/LiDAR/稀疏与贡献 ID 核函数、融合 L1+SSIM、6 张量融合 `SelectiveAdam`、HiGS 两级零解包压缩推理） |
-| **训练、优化与数据管线** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses`, `splatax.metrics`, `splatax.io_manager` | Flax NNX 零拷贝 `Trainer`（LRU JIT 缓存、异步 `grain`、`means_lr` 衰减、`pose_opt`、`BilateralGrid`/`PPISP`、PSNR/SSIM/LPIPS 评估、Orbax 断点）、容量分桶 `BucketedSplats`、全模型 COLMAP / EndoNeRF / NVIDIA NCore v4 加载 |
-| **场景、传感器与扩展生态** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`、`GaussianInferenceRenderer`、SE(3) 几何与相机/LiDAR 模型、PLY/SPLAT/PNG 导出与压缩、Viser 查看器、动态 4DGS（G-SHARP）与性能剖析 |
+| **核心渲染与参考实现** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 2DGS、3DGS、3DGUT / Eval3D、旋转式激光雷达、多卡 `distributed=True`、稀疏瓦片与贡献高斯 ID 查询，以及与 `gsplat.cuda` 接口兼容的 `splatax.cuda` 模块 |
+| **Pallas Mosaic GPU 核函数** | `splatax.pallas` | Hopper / Blackwell（`sm_90+`）GPU 上的默认后端：基于 `jax.experimental.pallas.mosaic_gpu` 实现全部算子（密集 / `packed` 2DGS/3DGS 与全相机 UT 投影、FP32/FP16/BF16 SH、AccuTile 与基数排序、3DGS/2DGS/Eval3D/LiDAR/稀疏瓦片光栅化与贡献高斯 ID 查询、融合 L1+SSIM、融合 SH 反向的 `SelectiveAdam`，以及 HiGS 风格零解包压缩推理） |
+| **CuTe DSL GPU 核函数** | `splatax.kernels` | Hopper 之前架构的 GPU 上的默认后端，算子覆盖与 Pallas 后端一致（密集 / `packed` 2DGS/3DGS 与全相机 UT 融合投影、FP32/FP16/BF16 分阶 SH、AccuTile 与向量化基数排序、3DGS/2DGS/Eval3D/LiDAR/稀疏瓦片与贡献高斯 ID 核函数、融合 L1+SSIM、6 张量融合 `SelectiveAdam`，以及 HiGS 风格两级零解包压缩推理） |
+| **训练、优化与数据管线** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses`, `splatax.metrics`, `splatax.io_manager` | Flax NNX 零拷贝 `Trainer`（LRU JIT 缓存、异步 `grain` 数据加载、`means_lr` 衰减、`pose_opt`、`BilateralGrid` / `PPISP`、PSNR/SSIM/LPIPS 评估、Orbax 检查点）、容量分桶 `BucketedSplats`，以及全模型 COLMAP / EndoNeRF / NVIDIA NCore v4 数据加载 |
+| **场景、传感器与扩展模块** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`、`GaussianInferenceRenderer`、SE(3) 几何与相机 / LiDAR 模型、PLY/SPLAT/PNG 导出与压缩、Viser 查看器、动态 4DGS（G-SHARP）与性能剖析 |
 
 ```bash
-# 全量 GPU + CuTe DSL + Pallas Mosaic GPU 测试套件（共 262 项，含多步收敛、端到端示例冒烟与分布式/vmap/shard_map 回归）
+# 完整测试套件（共 360 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# 纯 CPU 测试子集（共 127 项，零跳过，GitHub Actions CI 默认运行）
+# CPU 测试子集（共 192 项，GitHub Actions CI 默认运行；其中 21 项 GPU 核函数回归测试在 CPU 上自动跳过）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
-# 代码静态检查与格式化检查
+# 代码静态检查与格式检查
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
-
-## 贡献、引用与开源许可
-
-欢迎通过 Issue 与 Pull Request 反馈问题、提出建议或贡献代码。
-
-如果 `splatax` 对您的研究或工程项目有所帮助，也请同时引用上游 `gsplat` 论文：
-
-```bibtex
-@article{ye2025gsplat,
-  title={gsplat: An open-source library for Gaussian splatting},
-  author={Ye, Vickie and Li, Ruilong and Kerr, Justin and Turkulainen, Matias and Yi, Brent and Pan, Zhuoyang and Seiskari, Otto and Ye, Jianbo and Hu, Jeffrey and Tancik, Matthew and Angjoo Kanazawa},
-  journal={Journal of Machine Learning Research},
-  volume={26},
-  number={34},
-  pages={1--17},
-  year={2025}
-}
-```
-
-本项目基于 **[Apache-2.0](LICENSE)** 协议开源，部分设计与实现衍生自上游 [gsplat](https://github.com/nerfstudio-project/gsplat) (Apache-2.0) 与 LiteGS `fused_ssim` (MIT)。

@@ -27,13 +27,13 @@
 
 .. code-block:: bash
 
-   # Trainer 分桶、MCMC、Grain IndexSampler + DataLoader 与断点续训测试
+   # Trainer 分桶、MCMC 一致性、Grain IndexSampler + DataLoader 与恢复训练测试
    uv run pytest tests/test_p1_trainer.py -v
 
    # COLMAP 全相机模型、EndoNeRF、Orbax 检查点与位姿/外观优化测试
    uv run pytest tests/test_p2_data_and_trainer.py -v
 
-   # NVIDIA NCore v4、旋转激光雷达与 av_trainer 冒烟测试
+   # NVIDIA NCore v4、旋转式激光雷达（Spinning LiDAR）与 av_trainer 冒烟测试
    uv run pytest tests/test_ncore_io.py -v
 
    # 端到端示例脚本冒烟测试（3DGS、2DGS、4DGS、推理、simple_trainer）
