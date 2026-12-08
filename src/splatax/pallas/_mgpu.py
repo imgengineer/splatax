@@ -609,8 +609,13 @@ def mgpu_call(
     """Launch a Mosaic GPU kernel matching ``pl.pallas_call`` semantics + zero-copy aliases.
 
     When ``pdl_wait`` / ``pdl_launch`` is set on Hopper+ (``sm_90+``), inserts Pallas
-    Programmatic Dependent Launch (PDL) ``griddepcontrol`` instructions so XLA/CUDA
-    attaches ``mosaic_gpu.uses_pdl`` and overlaps dependent kernel launches with tail CTAs.
+    Programmatic Dependent Launch (PDL) ``griddepcontrol`` instructions at kernel entry:
+    ``griddepcontrol.wait`` first (this attaches ``mosaic_gpu.uses_pdl``, so XLA launches
+    the kernel programmatically), then ``griddepcontrol.launch_dependents`` before the
+    kernel body. The next PDL-launched kernel is therefore scheduled during this kernel's
+    last wave instead of after its final CTA exits. Kernel bodies must not write global
+    memory or read predecessor outputs before the wait; launch-only kernels (``pdl_launch``
+    without ``pdl_wait``) are not launched programmatically and keep full stream ordering.
     """
     is_single_out = not isinstance(out_shape, (tuple, list))
     out_specs = [out_shape] if is_single_out else list(out_shape)
@@ -631,9 +636,12 @@ def mgpu_call(
         def _pdl_kernel_fn(*k_refs):
             if use_pdl_wait:
                 plgpu.griddepcontrol_wait()
-            _orig_kernel_fn(*k_refs)
+            # Trigger before the body: the trigger fires only once every CTA of this grid
+            # has executed it, and dependents still block in their own wait until this grid
+            # completes and flushes memory, so data ordering is unchanged.
             if use_pdl_launch:
                 plgpu.griddepcontrol_launch_dependents()
+            _orig_kernel_fn(*k_refs)
 
         eff_kernel_fn = _pdl_kernel_fn
     else:
