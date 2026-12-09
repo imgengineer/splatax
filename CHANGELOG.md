@@ -27,7 +27,7 @@
   - LiDAR、稀疏瓦片、瓦片相交与 `SelectiveAdam`：消除 LiDAR 中的 `divf` 常量，将 LiDAR 初始化升级为 Blackwell `v8` 访存、四元数预取升级为 `v4`，稀疏反向中的 `1/(1-alpha)` 改用 `rcp.approx`，稀疏 `means2d` 预取向量化为 `v2`，在密集贡献高斯查询中启用 planar-snake 调度，并启用 PDL。
 
 ### 修复
-- **相机梯度与融合 L1+SSIM 损失值不再依赖原子加法的执行顺序。**3DGS 投影反向与 SH 反向改为按块写出相机梯度的部分和，融合损失核函数改为每个瓦片写出一份部分损失，再按固定顺序求和，与是否设置 `deterministic=True` 无关。packed 投影此前把每个高斯的相机梯度逐一原子加到同一个 float 上：30 万个高斯时，其相对 float64 参考值的误差为 5.4e-4，现为 7.2e-8。
+- **相机梯度与融合 L1+SSIM 损失值不再依赖原子加法的执行顺序**。3DGS 投影反向与 SH 反向改为按块写出相机梯度的部分和，融合损失核函数改为每个瓦片写出一份部分损失，再按固定顺序求和，与是否设置 `deterministic=True` 无关。packed 投影此前把每个高斯的相机梯度逐一原子加到同一个 float 上：30 万个高斯时，其相对 float64 参考值的误差为 5.4e-4，现为 7.2e-8。
 - **安装包不再附带仅限非商业用途的 LiteGS 许可证，所有 Python 源文件均已注明许可证**。`src/splatax/kernels/LICENSE.LiteGS` 已不覆盖任何现有代码：CuTe 融合 L1+SSIM 损失移植自 MIT 许可的 fused-ssim 核函数（AMD-Ecosystem 分支，提交 `d3213b4`），其许可声明保留在 `LICENSE.fused_ssim` 中；改编自 LiteGS 的代码已在 v0.1.0 之前移除。仓库中的所有 Python 文件现均带有 SPDX 版权与许可证声明；包含 `gsplat` 模块代码或文本的文件按 Apache-2.0 的要求保留相应模块的版权声明。
 
 ### 文档
