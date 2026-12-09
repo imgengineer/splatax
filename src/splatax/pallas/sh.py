@@ -22,6 +22,9 @@ from ._mgpu import (
     _emit_atomic_add_elem,
     _is_blackwell,
     _is_hopper_or_newer,
+    _ptx_cp_async_4_u32,
+    _ptx_cp_async_commit,
+    _ptx_cp_async_wait_all,
     _ptx_ld_global_cs_f32,
     _ptx_ld_global_v4_f32,
     _ptx_ld_global_v8_f32,
@@ -473,6 +476,8 @@ def _sh_dense_fwd_coalesced_pallas(
     row_elems = ((k_stride - 1) if is_split else k_stride) * cdim
     active_elems = ((num_bases - 1) if is_split else num_bases) * cdim
     sm_stride = active_elems | 1
+    # Odd s_bv row stride: rows map to distinct banks for the warp-0 stores and Phase-3 reads.
+    bv_stride = num_bases | 1
     out_elems = m_count * cdim
     exact_row_match = row_elems == active_elems
     flat_smem = exact_row_match and (sm_stride == row_elems)
@@ -509,6 +514,7 @@ def _sh_dense_fwd_coalesced_pallas(
             c0_i32 = arith.constant(i32, 0)
             c1_i32 = arith.constant(i32, 1)
             c3_i32 = arith.constant(i32, 3)
+            c4_i32 = arith.constant(i32, 4)
             c32_i32 = arith.constant(i32, 32)
             c0_idx = arith.constant(idx_ty, 0)
             c1_idx = arith.constant(idx_ty, 1)
@@ -523,12 +529,30 @@ def _sh_dense_fwd_coalesced_pallas(
             c_row_e = arith.constant(i32, row_elems)
             c_act_e = arith.constant(i32, active_elems)
             c_sms_i32 = arith.constant(i32, sm_stride)
+            c_bvs_i32 = arith.constant(i32, bv_stride)
             b_sbv = _smem_base_u32(sbv)
             b_sc = _smem_base_u32(sc)
             b_mbar = _smem_base_u32(smbar)
 
             g_base = arith.muli(bid_i32, c32_i32)
             block_rows = arith.minsi(c32_i32, arith.subi(c_mcnt, g_base))
+            n_out = arith.muli(block_rows, c_cdim)
+            out_idx = arith.index_cast(idx_ty, arith.addi(arith.muli(g_base, c_cdim), tid_i32))
+            # Split coefficients: every thread loads its Phase-3 sh0 coefficient here, so the load
+            # overlaps the mask and shN loads instead of following the last barrier. Threads
+            # without an output read element 0 and never use it, keeping the load unconditional.
+            c0_pre = (
+                memref_d.load(
+                    c0r,
+                    [
+                        arith.select(
+                            arith.cmpi(arith.CmpIPredicate.slt, tid_i32, n_out), out_idx, c0_idx
+                        )
+                    ],
+                )
+                if is_split
+                else None
+            )
 
             # Phase 1 (only when masked): Warp 0 loads masks, builds vis_mask & compacted s_rows.
             if has_mask:
@@ -601,9 +625,7 @@ def _sh_dense_fwd_coalesced_pallas(
                     y = arith.mulf(dy, inv_n)
                     z = arith.mulf(dz, inv_n)
                     bvs = _mlir_sh_bases_eval(x, y, z, deg)
-                    bv_u32 = _smem_addr_u32(
-                        b_sbv, arith.muli(r_i32, arith.constant(i32, num_bases))
-                    )
+                    bv_u32 = _smem_addr_u32(b_sbv, arith.muli(r_i32, c_bvs_i32))
                     for kb in range(num_bases):
                         _ptx_st_shared_f32(bvs[kb], bv_u32, kb * 4)
                     scf.yield_([])
@@ -672,10 +694,18 @@ def _sh_dense_fwd_coalesced_pallas(
                                         arith.index_cast(idx_ty, col_k),
                                     ),
                                 )
-                                val_c = memref_d.load(c_src, [g_off])
                                 s_off_i32 = arith.addi(arith.muli(r_k, c_sms_i32), col_k)
-                                _ptx_st_shared_f32(val_c, _smem_addr_u32(b_sc, s_off_i32))
+                                # Asynchronous 4-byte copy: the loop issues all of this thread's
+                                # copies without waiting on each load.
+                                _ptx_cp_async_4_u32(
+                                    _smem_addr_u32(b_sc, s_off_i32),
+                                    c_src,
+                                    arith.index_cast(i64, g_off),
+                                    c4_i32,
+                                )
                                 scf.yield_([arith.addi(k_v, arith.constant(i32, loader_threads))])
+                            _ptx_cp_async_commit()
+                            _ptx_cp_async_wait_all()
                             scf.yield_([])
                         gpu_d.barrier()
                         scf.yield_([])
@@ -803,22 +833,28 @@ def _sh_dense_fwd_coalesced_pallas(
                                         arith.index_cast(idx_ty, col_k),
                                     ),
                                 )
-                                val_c = memref_d.load(c_src, [g_off])
                                 s_off_i32 = arith.addi(arith.muli(r_k, c_sms_i32), col_k)
-                                _ptx_st_shared_f32(val_c, _smem_addr_u32(b_sc, s_off_i32))
+                                # Asynchronous 4-byte copy: the loop issues all of this thread's
+                                # copies without waiting on each load.
+                                _ptx_cp_async_4_u32(
+                                    _smem_addr_u32(b_sc, s_off_i32),
+                                    c_src,
+                                    arith.index_cast(i64, g_off),
+                                    c4_i32,
+                                )
                                 scf.yield_([arith.addi(k_v, arith.constant(i32, loader_threads))])
+                            _ptx_cp_async_commit()
+                            _ptx_cp_async_wait_all()
                             scf.yield_([])
                         scf.yield_([])
                     gpu_d.barrier()
                 scf.yield_([])
 
             # Phase 3: block_rows * cdim <= 128 threads compute dot products & coalesced store.
-            n_out = arith.muli(block_rows, c_cdim)
             if_out = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tid_i32, n_out))
             with ir.InsertionPoint(if_out.then_block):
                 r_o = tid_i32 if cdim == 1 else arith.divui(tid_i32, c_cdim)
                 d_o = c0_i32 if cdim == 1 else arith.subi(tid_i32, arith.muli(r_o, c_cdim))
-                out_idx = arith.index_cast(idx_ty, arith.addi(arith.muli(g_base, c_cdim), tid_i32))
                 row_vis = (
                     arith.cmpi(
                         arith.CmpIPredicate.ne,
@@ -830,12 +866,11 @@ def _sh_dense_fwd_coalesced_pallas(
                 )
                 if_ao = scf.IfOp(row_vis, [f32], has_else=True)
                 with ir.InsertionPoint(if_ao.then_block):
-                    bv_u32 = _smem_addr_u32(b_sbv, arith.muli(r_o, arith.constant(i32, num_bases)))
+                    bv_u32 = _smem_addr_u32(b_sbv, arith.muli(r_o, c_bvs_i32))
                     sc_u32 = _smem_addr_u32(b_sc, arith.addi(arith.muli(r_o, c_sms_i32), d_o))
                     if is_split:
-                        acc = arith.mulf(
-                            _ptx_ld_shared_f32(bv_u32, 0), memref_d.load(c0r, [out_idx])
-                        )
+                        assert c0_pre is not None
+                        acc = arith.mulf(_ptx_ld_shared_f32(bv_u32, 0), c0_pre)
                         for kb in range(1, num_bases):
                             b_v = _ptx_ld_shared_f32(bv_u32, kb * 4)
                             acc = math_d.fma(
@@ -869,7 +904,7 @@ def _sh_dense_fwd_coalesced_pallas(
         scratch_types=(
             plgpu.SMEM((32 if has_mask else 1,), jnp.int32),
             plgpu.SMEM((2 if has_mask else 1,), jnp.int32),
-            plgpu.SMEM((32 * num_bases,), jnp.float32),
+            plgpu.SMEM((32 * bv_stride,), jnp.float32),
             plgpu.SMEM((32 * sm_stride,), jnp.float32),
             plgpu.SMEM((2,), jnp.int32),
         ),
