@@ -8,6 +8,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from flax import nnx
 
 from splatax import (
@@ -199,6 +200,32 @@ def test_contrib_dynamic_4dgs():
     }
     strat.step_post_backward(params, opts, st, step=1, info=info)
     assert st["dynamic_mask"].shape[0] == params["means"].get_value().shape[0]
+
+
+def test_dynamic_strategy_rejects_dynamic_mask_of_wrong_length():
+    """A ``dynamic_mask`` sized by the default ``num_gaussians=0`` is rejected, not left stale."""
+    strat = DynamicStrategy(refine_start_iter=0, refine_stop_iter=10, refine_every=1, verbose=False)
+    params = {
+        "means": nnx.Param(jnp.zeros((12, 3), dtype=jnp.float32)),
+        "scales": nnx.Param(jnp.full((12, 3), -4.0, dtype=jnp.float32)),
+        "quats": nnx.Param(
+            jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0, 0.0], dtype=jnp.float32), (12, 4)).copy()
+        ),
+        "opacities": nnx.Param(jnp.full((12,), 1.0, dtype=jnp.float32)),
+    }
+    opts = {k: SelectiveAdam([v], lr=1e-3) for k, v in params.items()}
+    st = strat.initialize_state(scene_scale=1.0)
+    info = {
+        "means2d": jnp.zeros((1, 12, 2), dtype=jnp.float32),
+        "means2d_grad": jnp.full((1, 12, 2), 0.05, dtype=jnp.float32),
+        "radii": jnp.full((1, 12, 2), 5.0, dtype=jnp.float32),
+        "width": 32,
+        "height": 32,
+        "n_cameras": 1,
+    }
+    with pytest.raises(ValueError, match="num_gaussians=12"):
+        strat.step_post_backward(params, opts, st, step=1, info=info)
+    assert params["means"].get_value().shape[0] == 12
 
 
 def test_trainer_and_viewer_smoke(tmp_path):

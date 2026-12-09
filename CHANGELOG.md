@@ -30,6 +30,12 @@
 ### 修复
 - **相机梯度与融合 L1+SSIM 损失值不再依赖原子加法的执行顺序**。3DGS 投影反向与 SH 反向改为按块写出相机梯度的部分和，融合损失核函数改为每个瓦片写出一份部分损失，再按固定顺序求和，与是否设置 `deterministic=True` 无关。packed 投影此前把每个高斯的相机梯度逐一原子加到同一个 float 上：30 万个高斯时，其相对 float64 参考值的误差为 5.4e-4，现为 7.2e-8。packed 模式下，SH 求值对相机原点的梯度此前由 XLA scatter-add 累加，现同样按固定顺序求和。
 - **安装包不再附带仅限非商业用途的 LiteGS 许可证，所有 Python 源文件均已注明许可证**。`src/splatax/kernels/LICENSE.LiteGS` 已不覆盖任何现有代码：CuTe 融合 L1+SSIM 损失移植自 MIT 许可的 fused-ssim 核函数（AMD-Ecosystem 分支，提交 `d3213b4`），其许可声明保留在 `LICENSE.fused_ssim` 中；改编自 LiteGS 的代码已在 v0.1.0 之前移除。仓库中的所有 Python 文件现均带有 SPDX 版权与许可证声明；包含 `gsplat` 模块代码或文本的文件按 Apache-2.0 的要求保留相应模块的版权声明。
+- **`FusedGaussianLosses` 不再把 `(N, 1)` 的密度广播为 `(N, N)`**。传入可见性时，`(N, 1)` 形状的密度此前与 `(N,)` 形状的可见性相乘，得到 `(N, N)` 的结果；现按 `gaussian_density_reg` 的方式调整可见性的形状，结果保持 `(N, 1)`。
+- **`Strategy.check_sanity` 不再把冻结的 splat 视为可训练参数**。`GaussianScene.from_state_dict` 以 `nnx.BatchStat` 恢复的冻结 splat 此前被要求配备优化器；现与 gsplat 中 `requires_grad=False` 的参数一样，不应配备优化器。`GaussianScene.state_dict` 现也把带有 `requires_grad=False` 元数据的 `nnx.Param` 记为冻结。因此，场景含有冻结的 splat 时，`Trainer` 会在初始化时报错，而不再训练这些 splat。
+- **`GaussianScene` 的子类在致密化后不再出现 `component_index` 长度不符**。单组件场景的快速路径只适用于 `GaussianScene` 本身，子类的 `on_duplicate`、`on_split`、`on_remove` 与 `on_sample_add` 此前却直接返回，未调整 `component_index`，随后的 `validate()` 因而失败；现改为按通用路径处理。
+- **`DynamicStrategy` 在 `dynamic_mask` 的长度与高斯数量不符时报错**。以默认的 `num_gaussians=0` 调用 `initialize_state` 后，致密化此前会使 `dynamic_mask` 静默地与高斯失去对应；现 `step_post_backward` 抛出 `ValueError`，并给出应传入的 `num_gaussians`。
+- **`rasterize_to_indices_in_range` 与 `rasterize_to_indices_in_range_2dgs` 在 GPU 上接受任意大的 `range_end`**。Pallas 与 CuTe 后端此前以 32 位整数计算 `range_end * tile_size**2`，因此按 gsplat 文档与测试的用法传入 `2**30` 或 `10**10` 等值时，结果为空或被截断，部分取值还会导致越界读取；现于调用核函数前把区间限制在不改变结果的上界内。`range_start` 为负数时，各后端此前会读取前一个瓦片的数据，现抛出 `ValueError`。
+- `splatax.training.checkpoint.__all__` 不再导出私有函数 `_restore_optax_adam_state`。
 
 ### 文档
 - 中英文 README、更新日志、Sphinx 文档与评测报告统一改为正式书面语，同步中英文内容并统一术语。

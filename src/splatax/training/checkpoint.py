@@ -261,7 +261,6 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
 
 
 __all__ = [
-    "_restore_optax_adam_state",
     "load_checkpoint",
     "save_checkpoint",
 ]

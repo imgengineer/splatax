@@ -47,8 +47,9 @@ class DynamicStrategy(DefaultStrategy):
 
         ``"dynamic_mask"`` is a boolean array of shape ``(num_gaussians,)`` filled with
         ``init_dynamic``. ``num_gaussians`` must equal the current number of Gaussians,
-        because the strategy ops resize only state arrays of that length. ``device`` is
-        ignored. Call once before the training loop.
+        because the strategy ops resize only state arrays of that length; otherwise
+        :meth:`step_post_backward` raises ``ValueError``. ``device`` is ignored. Call once
+        before the training loop.
         """
         del device
         state = super().initialize_state(scene_scale=scene_scale)
@@ -89,6 +90,9 @@ class DynamicStrategy(DefaultStrategy):
         Raises:
             RuntimeError: If ``state`` has no ``"dynamic_mask"`` entry, that is, if it was not
                 created by :meth:`initialize_state`.
+            ValueError: If the length of ``"dynamic_mask"`` differs from the number of
+                Gaussians, for example because :meth:`initialize_state` was called without
+                ``num_gaussians``.
         """
         if "dynamic_mask" not in state:
             raise RuntimeError(
@@ -96,6 +100,13 @@ class DynamicStrategy(DefaultStrategy):
                 "initialize_state(...). Call "
                 "`state = strategy.initialize_state(scene_scale=..., "
                 "num_gaussians=N)` first."
+            )
+        n = int(jnp.shape(params["means"])[0])
+        if int(state["dynamic_mask"].shape[0]) != n:
+            raise ValueError(
+                f"state['dynamic_mask'] has {state['dynamic_mask'].shape[0]} entries, but there "
+                f"are {n} Gaussians. Create the state with "
+                f"`strategy.initialize_state(scene_scale=..., num_gaussians={n})`."
             )
         super().step_post_backward(
             params=params,

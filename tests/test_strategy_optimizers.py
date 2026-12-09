@@ -432,6 +432,45 @@ def test_mcmc_strategy_relocate_add_noise_and_scheduler():
     assert s13.stage == "fine" and s13.frame_index == 3 and s13.shuffle
 
 
+def test_check_sanity_skips_splats_restored_as_frozen():
+    scene, _ = _make_splats_and_opts(N=8)
+    strategy = DefaultStrategy(verbose=False)
+    restored = GaussianScene.from_state_dict(scene.state_dict())
+    strategy.check_sanity(
+        restored.splats, {k: SelectiveAdam([v], lr=1e-3) for k, v in restored.splats.items()}
+    )
+
+    # A splat that ``state_dict`` marks frozen comes back as ``nnx.BatchStat`` and, as in
+    # gsplat for ``requires_grad=False``, must not have an optimizer.
+    splats = dict(scene.splats.items())
+    splats["sh0"] = nnx.BatchStat(splats["sh0"].get_value())
+    state = GaussianScene.from_splats(splats, id="main").state_dict()
+    assert state["splats_requires_grad"]["sh0"] is False
+    frozen = GaussianScene.from_state_dict(state)
+    opts = {k: SelectiveAdam([v], lr=1e-3) for k, v in frozen.splats.items() if k != "sh0"}
+    strategy.check_sanity(frozen.splats, opts)
+    opts["sh0"] = SelectiveAdam([frozen.splats["sh0"]], lr=1e-3)
+    with pytest.raises(ValueError, match="do not match optimizers"):
+        strategy.check_sanity(frozen.splats, opts)
+
+
+def test_state_dict_keeps_splats_frozen_by_requires_grad_false():
+    scene, _ = _make_splats_and_opts(N=8)
+    splats = dict(scene.splats.items())
+    splats["sh0"] = nnx.Param(splats["sh0"].get_value(), requires_grad=False)
+    frozen_param = GaussianScene.from_splats(splats, id="main")
+    state = frozen_param.state_dict()
+    assert state["splats_requires_grad"]["sh0"] is False
+
+    # ``check_sanity`` accepts the same optimizers before and after the round trip.
+    strategy = DefaultStrategy(verbose=False)
+    opts = {k: SelectiveAdam([v], lr=1e-3) for k, v in splats.items() if k != "sh0"}
+    strategy.check_sanity(frozen_param.splats, opts)
+    restored = GaussianScene.from_state_dict(state)
+    opts = {k: SelectiveAdam([v], lr=1e-3) for k, v in restored.splats.items() if k != "sh0"}
+    strategy.check_sanity(restored.splats, opts)
+
+
 def _jax_selective_adam_ref(
     param: jax.Array,
     grad: jax.Array,
@@ -783,3 +822,27 @@ def test_gaussian_scene_trivial_topology_fast_path():
     # Adding a signal or a second component disables the trivial fast path.
     scene.signal = {"tag": jnp.arange(100, dtype=jnp.float32)}
     assert not scene._is_trivial_topology()
+
+
+def test_gaussian_scene_subclass_trivial_topology_hooks_resize_component_index():
+    """Subclasses do not take the fast path, so their hooks must replay the topology events."""
+
+    class SubScene(GaussianScene):
+        pass
+
+    splats = {
+        "means": nnx.Param(jnp.zeros((16, 3), dtype=jnp.float32)),
+        "scales": nnx.Param(jnp.zeros((16, 3), dtype=jnp.float32)),
+        "quats": nnx.Param(jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0, 0.0]), (16, 4)).copy()),
+        "opacities": nnx.Param(jnp.zeros((16,), dtype=jnp.float32)),
+    }
+    scene = SubScene.from_splats(splats, id="main")
+    assert scene._is_trivial_topology()
+    scene.on_duplicate(jnp.array([0, 1, 2], dtype=jnp.int32))
+    assert scene.component_index.shape == (19,) and int(jnp.sum(scene.component_index)) == 0
+    scene.on_split(jnp.array([0, 1], dtype=jnp.int32), jnp.arange(2, 19, dtype=jnp.int32))
+    assert scene.component_index.shape == (21,) and int(jnp.sum(scene.component_index)) == 0
+    scene.on_remove(jnp.arange(21) < 5)
+    assert scene.component_index.shape == (16,) and int(jnp.sum(scene.component_index)) == 0
+    scene.on_sample_add(jnp.array([0, 2, 4], dtype=jnp.int32))
+    assert scene.component_index.shape == (19,) and int(jnp.sum(scene.component_index)) == 0

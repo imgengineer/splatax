@@ -8,6 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from flax import nnx
+
 
 @dataclass
 class Strategy:
@@ -20,13 +22,17 @@ class Strategy:
     ) -> None:
         """Check that ``params`` and ``optimizers`` match; call once before the training loop.
 
-        Every trainable parameter must have an optimizer under the same key and vice versa; a
-        parameter counts as trainable unless it has a false ``requires_grad`` attribute. An
-        optimizer that exposes ``param_groups`` must have exactly one group. A mismatch raises
-        ``ValueError``.
+        Every trainable parameter must have an optimizer under the same key and vice versa. A
+        parameter counts as trainable unless it has a false ``requires_grad`` attribute or is an
+        ``nnx.Variable`` other than ``nnx.Param``, such as the ``nnx.BatchStat`` that
+        :meth:`~splatax.scene.GaussianScene.from_state_dict` restores for a splat whose
+        ``"splats_requires_grad"`` entry is ``False``. An optimizer that exposes ``param_groups``
+        must have exactly one group. A mismatch raises ``ValueError``.
         """
         trainable = set()
         for name, p in params.items():
+            if isinstance(p, nnx.Variable) and not isinstance(p, nnx.Param):
+                continue
             req = getattr(p, "requires_grad", True)
             if req:
                 trainable.add(name)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 from splatax import (
     build_sparse_tile_layout,
@@ -314,3 +315,18 @@ def test_rasterize_to_indices_in_range_3dgs_and_2dgs():
         0, 5, trans, m2, rt2, opacities, width, height, tile_size, off2, flat2
     )
     assert g2.shape == p2.shape == i2.shape
+
+
+def test_rasterize_to_indices_in_range_rejects_negative_range_start():
+    """A negative ``range_start`` made every backend read the entries of the preceding tile."""
+    trans = jnp.ones((1, 16, 16), dtype=jnp.float32)
+    m2d = jnp.zeros((1, 1, 2), dtype=jnp.float32)
+    opac = jnp.ones((1, 1), dtype=jnp.float32)
+    offs = jnp.zeros((1, 1, 1), dtype=jnp.int32)
+    ids = jnp.zeros((1,), dtype=jnp.int32)
+    conics = jnp.zeros((1, 1, 3), dtype=jnp.float32)
+    ray_tf = jnp.zeros((1, 1, 3, 3), dtype=jnp.float32)
+    with pytest.raises(ValueError, match="range_start must be >= 0"):
+        rasterize_to_indices_in_range(-1, 1, trans, m2d, conics, opac, 16, 16, 16, offs, ids)
+    with pytest.raises(ValueError, match="range_start must be >= 0"):
+        rasterize_to_indices_in_range_2dgs(-1, 1, trans, m2d, ray_tf, opac, 16, 16, 16, offs, ids)

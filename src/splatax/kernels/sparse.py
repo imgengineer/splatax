@@ -2891,6 +2891,13 @@ def _rasterize_to_indices_in_range_cute_impl(
         z = jnp.zeros((0,), dtype=jnp.int32)
         return z, z, z
 
+    # A tile holds at most n_isects intersections, so batches from ceil(n_isects / tile_size**2)
+    # on are empty. Clamping to that bound leaves the result unchanged and keeps the kernel's
+    # Int32 range arguments and range * tile_size**2 from wrapping for huge ranges.
+    max_batches = -(-n_isects // (int(tile_size) * int(tile_size)))
+    range_start = min(int(range_start), max_batches)
+    range_end = min(int(range_end), max_batches)
+
     t_f = jnp.asarray(transmittances, dtype=jnp.float32).reshape(-1)
     m_f = jnp.asarray(means2d, dtype=jnp.float32).reshape(-1)
     g_f = jnp.asarray(geom, dtype=jnp.float32).reshape(-1)

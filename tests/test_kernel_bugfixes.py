@@ -33,6 +33,7 @@ from splatax import (
     rasterize_num_contributing_gaussians,
     rasterize_num_contributing_gaussians_sparse,
     rasterize_to_indices_in_range,
+    rasterize_to_indices_in_range_2dgs,
     rasterize_to_pixels,
     rasterize_to_pixels_2dgs,
     rasterize_to_pixels_sparse,
@@ -1170,6 +1171,50 @@ def test_sparse_bugfixes():
                     0, 1, t, m2d[:1], con[:1], opas_cn[:1], W, H, ts, offs_1, fids_1
                 )
             )(trans)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["cute", "pallas"])
+def test_rasterize_to_indices_in_range_huge_range(backend: str):
+    """A huge range must not wrap the kernels' int32 offsets ``range * tile_size**2``."""
+    if backend == "cute" and not _HAS_CUTE:
+        pytest.skip("CuTe GPU required")
+    if backend == "pallas" and not _HAS_PALLAS:
+        pytest.skip("Pallas GPU required")
+
+    W, H, ts = 32, 32, 16
+    means, quats, scales, opacities, _, viewmats, Ks = _make_scene(seed=11, W=W, H=H)
+    trans = jnp.ones((1, H, W), dtype=jnp.float32)
+    with backend_override("jax"):
+        rad, m2d, dep, con, _ = fully_fused_projection(
+            means, None, quats, scales, viewmats, Ks, W, H
+        )
+        _, ids3, fids3 = isect_tiles(m2d, rad, dep, ts, 2, 2)
+        r2, m2, d2, rt2, _ = fully_fused_projection_2dgs(means, quats, scales, viewmats, Ks, W, H)
+        _, ids2, fids2 = isect_tiles(m2, r2, d2, ts, 2, 2)
+        offs3 = isect_offset_encode(ids3, 1, 2, 2)
+        offs2 = isect_offset_encode(ids2, 1, 2, 2)
+
+    def run(be: str, start: int, end: int):
+        with backend_override(be):
+            out3 = rasterize_to_indices_in_range(
+                start, end, trans, m2d, con, opacities[None], W, H, ts, offs3, fids3
+            )
+            out2 = rasterize_to_indices_in_range_2dgs(
+                start, end, trans, m2, rt2, opacities[None], W, H, ts, offs2, fids2
+            )
+        return [np.asarray(x) for x in (*out3, *out2)]
+
+    # With 24 Gaussians every tile fits in batch 0, so [0, 1) covers all intersections.
+    want = run("jax", 0, 1)
+    assert want[0].size > 0 and want[3].size > 0
+    # In int32, 2**30 * 16**2 wrapped to 0 and (2**23 + 1) * 16**2 to a negative offset, both
+    # giving empty output, and 10**10 did not fit the CuTe kernel's Int32 range argument.
+    for end in (2**30, 2**23 + 1, 10**10):
+        for got, ref in zip(run(backend, 0, end), want):
+            np.testing.assert_array_equal(got, ref)
+    # A wrapped range_start made the kernels read flatten_ids at negative offsets.
+    assert all(x.size == 0 for x in run(backend, 2**23 + 1, 2**23 + 3))
 
 
 def test_cute_compact_sort_scan_by_depth_and_fill_tail():

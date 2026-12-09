@@ -91,6 +91,17 @@ def test_photometric_depth_lidar_and_reg_losses():
     assert sched(0, 25) == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("density_shape", [(4,), (4, 1)])
+def test_fused_gaussian_losses_visibility_keeps_density_shape(density_shape):
+    densities = jnp.array([0.1, 0.2, 0.3, 0.4], dtype=jnp.float32).reshape(density_shape)
+    visibility = jnp.array([1.0, 0.0, 1.0, 0.0], dtype=jnp.float32)
+    scales = jnp.full((4, 3), 0.5, dtype=jnp.float32)
+    fused = FusedGaussianLosses()
+    _, l_d, _, _ = fused.forward(scales, densities, scales[:, 2], scales, scales, visibility)
+    assert l_d.shape == density_shape
+    assert jnp.allclose(l_d, gaussian_density_reg(densities, visibility=visibility))
+
+
 @pytest.mark.gpu
 def test_fused_l1_ssim_cute_vs_jax(monkeypatch):
     k1, k2 = jax.random.split(jax.random.key(71))

@@ -24,7 +24,7 @@ def _fused_gaussian_losses_impl(
     if visibility is not None:
         vis = visibility.reshape(-1)
         loss_scale = scales * vis[:, None]
-        loss_density = densities * vis
+        loss_density = densities * vis.reshape((-1,) + (1,) * (densities.ndim - 1))
     else:
         loss_scale = scales
         loss_density = densities
@@ -76,7 +76,7 @@ class FusedGaussianLosses(nnx.Module):
 
         Args:
             scales: Post-activation scales ``(N, 3)``.
-            densities: Post-activation densities (opacities) ``(N,)``.
+            densities: Post-activation densities (opacities) ``(N,)`` or ``(N, 1)``.
             z_scales: Per-Gaussian z-axis scales ``(N,)``.
             positions: Gaussian centers ``(N, 3)``.
             cuboid_dims: Full extents of the origin-centered bounding box, broadcastable to

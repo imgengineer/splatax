@@ -34,7 +34,8 @@ def _wrap_param(value: Any, requires_grad: bool = True) -> nnx.Variable:
 
 def _is_trainable(value: Any) -> bool:
     if isinstance(value, nnx.Param):
-        return True
+        # ``requires_grad=False`` metadata freezes a parameter, as in ``Strategy.check_sanity``.
+        return bool(getattr(value, "requires_grad", True))
     if isinstance(value, nnx.Variable):
         return False
     return True
@@ -190,7 +191,8 @@ class GaussianScene(Scene, nnx.Module):
 
         The dictionary holds the ``"id"``, copies of the ``"splats"`` and ``"signal"`` arrays,
         the ``"component_names"`` and ``"component_index"``, and ``"splats_requires_grad"``,
-        which is ``False`` for the splats held in an ``nnx.Variable`` other than ``nnx.Param``.
+        which is ``False`` for the splats held in an ``nnx.Variable`` other than ``nnx.Param``
+        and for those held in an ``nnx.Param`` with ``requires_grad=False`` metadata.
         """
         return {
             "id": self.id,
@@ -269,10 +271,18 @@ class GaussianScene(Scene, nnx.Module):
         return len(self.component_names) <= 1 and not self.signal
 
     def resize_trivial_topology(self, n_new: int) -> bool:
-        """Update ``component_index`` without host event replay for single-component scenes.
+        """Resize ``component_index`` to ``n_new`` rows without replaying the topology event.
 
-        Uses host-zero + ``device_put`` rather than ``jnp.zeros((n_new,))`` so variable ``n_new``
-        values never trigger per-shape XLA compilations.
+        Applies only to a scene of exact type :class:`GaussianScene` with at most one component
+        and no signal arrays; a subclass may keep further per-Gaussian state in its hooks and is
+        therefore excluded. The new array is built on the host and moved with ``device_put``
+        rather than created with ``jnp.zeros((n_new,))``, so that varying ``n_new`` does not
+        trigger an XLA compilation per shape.
+
+        Returns:
+            ``True`` if the scene qualified and ``component_index`` now has ``n_new`` rows;
+            ``False`` otherwise, in which case nothing was changed and the caller must replay
+            the event.
         """
         if type(self) is GaussianScene and self._is_trivial_topology():
             if int(self.component_index.shape[0]) != n_new:
@@ -285,8 +295,9 @@ class GaussianScene(Scene, nnx.Module):
 
     def on_duplicate(self, sel: Array) -> None:
         """Append copies of the ``component_index`` and ``signal`` rows ``sel``."""
-        if self._is_trivial_topology():
-            self.resize_trivial_topology(int(self.component_index.shape[0]) + int(sel.shape[0]))
+        if self._is_trivial_topology() and self.resize_trivial_topology(
+            int(self.component_index.shape[0]) + int(sel.shape[0])
+        ):
             return
         idx_np = np.asarray(sel, dtype=np.intp)
         ci_np = np.asarray(self.component_index)
@@ -298,8 +309,9 @@ class GaussianScene(Scene, nnx.Module):
 
     def on_split(self, sel: Array, rest: Array) -> None:
         """Rebuild ``component_index`` and ``signal`` as rows ``rest`` and two copies of ``sel``."""
-        if self._is_trivial_topology():
-            self.resize_trivial_topology(int(rest.shape[0]) + 2 * int(sel.shape[0]))
+        if self._is_trivial_topology() and self.resize_trivial_topology(
+            int(rest.shape[0]) + 2 * int(sel.shape[0])
+        ):
             return
         sel_np = np.asarray(sel, dtype=np.intp)
         rest_np = np.asarray(rest, dtype=np.intp)
@@ -317,8 +329,9 @@ class GaussianScene(Scene, nnx.Module):
 
     def on_remove(self, remove_mask: Array) -> None:
         """Drop the ``component_index`` and ``signal`` rows where ``remove_mask`` is ``True``."""
-        if self._is_trivial_topology():
-            self.resize_trivial_topology(int(remove_mask.shape[0]) - int(jnp.sum(remove_mask)))
+        if self._is_trivial_topology() and self.resize_trivial_topology(
+            int(remove_mask.shape[0]) - int(jnp.sum(remove_mask))
+        ):
             return
         keep_np = ~np.asarray(remove_mask, dtype=np.bool_)
         ci_np = np.asarray(self.component_index)
@@ -346,10 +359,9 @@ class GaussianScene(Scene, nnx.Module):
 
     def on_sample_add(self, sampled_indices: Array) -> None:
         """Append copies of the ``component_index`` and ``signal`` rows ``sampled_indices``."""
-        if self._is_trivial_topology():
-            self.resize_trivial_topology(
-                int(self.component_index.shape[0]) + int(sampled_indices.shape[0])
-            )
+        if self._is_trivial_topology() and self.resize_trivial_topology(
+            int(self.component_index.shape[0]) + int(sampled_indices.shape[0])
+        ):
             return
         idx_np = np.asarray(sampled_indices, dtype=np.intp)
         ci_np = np.asarray(self.component_index)

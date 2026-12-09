@@ -2360,8 +2360,9 @@ def rasterize_to_indices_in_range(
     arguments are static.
 
     Args:
-        range_start: First batch to process (inclusive).
-        range_end: End of the batch range (exclusive).
+        range_start: First batch to process (inclusive), ``>= 0``.
+        range_end: End of the batch range (exclusive). It may be arbitrarily large, so a
+            value such as ``2**31 - 1`` processes every batch from ``range_start`` on.
         transmittances: Transmittance of each pixel before batch ``range_start``,
             ``(..., C, image_height, image_width)``.
         means2d: Projected means in pixels, ``(..., C, N, 2)``.
@@ -2378,7 +2379,12 @@ def rasterize_to_indices_in_range(
         ``(gaussian_ids, pixel_ids, image_ids)``, three ``int32`` arrays of length ``M``.
         ``gaussian_ids`` index the flattened ``(..., C, N)`` arrays, ``pixel_ids`` are
         ``row * image_width + col`` and ``image_ids`` index the flattened image dimensions.
+
+    Raises:
+        ValueError: If ``range_start`` is negative.
     """
+    if range_start < 0:
+        raise ValueError(f"range_start must be >= 0, got {range_start}")
     means2d = jnp.asarray(means2d)
     if _use_pallas(means2d.dtype) and tile_size <= 16:
         from .pallas.sparse import rasterize_to_indices_in_range_pallas
@@ -2447,8 +2453,9 @@ def rasterize_to_indices_in_range_2dgs(
     cannot be traced under ``jax.jit``. Integer arguments are static.
 
     Args:
-        range_start: First batch to process (inclusive).
-        range_end: End of the batch range (exclusive).
+        range_start: First batch to process (inclusive), ``>= 0``.
+        range_end: End of the batch range (exclusive). It may be arbitrarily large, as in
+            :func:`rasterize_to_indices_in_range`.
         transmittances: Transmittance of each pixel before batch ``range_start``,
             ``(..., C, image_height, image_width)``.
         means2d: Projected centers in pixels, ``(..., C, N, 2)``.
@@ -2465,7 +2472,12 @@ def rasterize_to_indices_in_range_2dgs(
     Returns:
         ``(gaussian_ids, pixel_ids, image_ids)`` as described in
         :func:`rasterize_to_indices_in_range`.
+
+    Raises:
+        ValueError: If ``range_start`` is negative.
     """
+    if range_start < 0:
+        raise ValueError(f"range_start must be >= 0, got {range_start}")
     means2d = jnp.asarray(means2d)
     if _use_pallas(means2d.dtype) and tile_size <= 16:
         from .pallas.sparse import rasterize_to_indices_in_range_2dgs_pallas
