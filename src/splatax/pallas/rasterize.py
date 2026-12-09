@@ -46,6 +46,7 @@ from ._mgpu import (
     _ptx_ld_global_v2_f32,
     _ptx_ld_shared_f32,
     _ptx_ld_shared_i32,
+    _ptx_ld_shared_v2_f32,
     _ptx_ld_shared_v4_f32,
     _ptx_lg2_approx,
     _ptx_rcp_approx,
@@ -92,6 +93,48 @@ _CULL_EXTENT_REL: float = 2.0e-3
 _CULL_EXTENT_ABS: float = 1.0e-3
 
 
+def _mlir_cull_terms(
+    c0: ir.Value, c1: ir.Value, c2: ir.Value, op: ir.Value
+) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value]:
+    """Return ``(ex, ey, s2, pos_def)``, the Gaussian-only terms of the culling bound."""
+    f32 = ir.F32Type.get()
+    c0_f = arith.constant(f32, 0.0)
+    c1_f = arith.constant(f32, 1.0)
+
+    cc = arith.mulf(c0, c2)
+    det = arith.subf(cc, arith.mulf(c1, c1))
+    # Conservative culling already carries 2e-3 relative margin >> 1-ULP SFU approx error.
+    inv = _ptx_rcp_approx(det)
+    s2_num = math_d.fma(
+        arith.constant(f32, float(2.0 * math.log(2.0))),
+        _ptx_lg2_approx(arith.mulf(op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD)))),
+        arith.constant(f32, float(2.0 * _CULL_SIGMA_ABS)),
+    )
+    s2_den = math_d.fma(arith.constant(f32, float(-_CULL_SIGMA_REL)), arith.mulf(cc, inv), c1_f)
+    s2 = arith.mulf(s2_num, _ptx_rcp_approx(s2_den))
+    s2_inv = arith.mulf(s2, inv)
+    ex = _ptx_sqrt_approx(arith.mulf(s2_inv, c2))
+    ey = _ptx_sqrt_approx(arith.mulf(s2_inv, c0))
+    pos_def = arith.andi(
+        arith.andi(
+            arith.cmpf(arith.CmpFPredicate.OGT, c0, c0_f),
+            arith.cmpf(arith.CmpFPredicate.OGT, det, c0_f),
+        ),
+        arith.cmpf(arith.CmpFPredicate.OLT, cc, arith.mulf(arith.constant(f32, _CULL_Q_MAX), det)),
+    )
+    return ex, ey, s2, pos_def
+
+
+def _mlir_rect_reach(e: ir.Value, h: float) -> ir.Value:
+    """Return the culling half-extent along one axis for a rectangle of half-size ``h``."""
+    f32 = ir.F32Type.get()
+    return math_d.fma(
+        e,
+        arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
+        arith.constant(f32, float(h + _CULL_EXTENT_ABS)),
+    )
+
+
 def _mlir_reaches_rect(
     mx: ir.Value,
     my: ir.Value,
@@ -108,38 +151,11 @@ def _mlir_reaches_rect(
     f32 = ir.F32Type.get()
     i1 = ir.IntegerType.get_signless(1)
     c0_f = arith.constant(f32, 0.0)
-    c1_f = arith.constant(f32, 1.0)
     c1_i1 = arith.constant(i1, 1)
 
-    cc = arith.mulf(c0, c2)
-    det = arith.subf(cc, arith.mulf(c1, c1))
-    # Conservative culling already carries 2e-3 relative margin >> 1-ULP SFU approx error.
-    inv = _ptx_rcp_approx(det)
-    s2_num = math_d.fma(
-        arith.constant(f32, float(2.0 * math.log(2.0))),
-        _ptx_lg2_approx(arith.mulf(op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD)))),
-        arith.constant(f32, float(2.0 * _CULL_SIGMA_ABS)),
-    )
-    s2_den = math_d.fma(arith.constant(f32, float(-_CULL_SIGMA_REL)), arith.mulf(cc, inv), c1_f)
-    s2 = arith.mulf(s2_num, _ptx_rcp_approx(s2_den))
-    s2_inv = arith.mulf(s2, inv)
-    rx = math_d.fma(
-        _ptx_sqrt_approx(arith.mulf(s2_inv, c2)),
-        arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
-        arith.constant(f32, float(hx + _CULL_EXTENT_ABS)),
-    )
-    ry = math_d.fma(
-        _ptx_sqrt_approx(arith.mulf(s2_inv, c0)),
-        arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
-        arith.constant(f32, float(hy + _CULL_EXTENT_ABS)),
-    )
-    pos_def = arith.andi(
-        arith.andi(
-            arith.cmpf(arith.CmpFPredicate.OGT, c0, c0_f),
-            arith.cmpf(arith.CmpFPredicate.OGT, det, c0_f),
-        ),
-        arith.cmpf(arith.CmpFPredicate.OLT, cc, arith.mulf(arith.constant(f32, _CULL_Q_MAX), det)),
-    )
+    ex, ey, s2, pos_def = _mlir_cull_terms(c0, c1, c2, op)
+    rx = _mlir_rect_reach(ex, hx)
+    ry = _mlir_rect_reach(ey, hy)
     out_box = arith.ori(
         arith.ori(
             arith.cmpf(arith.CmpFPredicate.OLT, s2, c0_f),
@@ -152,6 +168,53 @@ def _mlir_reaches_rect(
         arith.andi(pos_def, out_box),
     )
     return arith.xori(miss, c1_i1)
+
+
+def _mlir_cull_extents(
+    c0: ir.Value, c1: ir.Value, c2: ir.Value, op: ir.Value
+) -> tuple[ir.Value, ir.Value]:
+    """Fold the culling terms into per-axis extents ``(ex, ey)`` for `_mlir_reaches_rect_ext`.
+
+    ``-inf`` marks a Gaussian that can never reach ``ALPHA_THRESHOLD``. ``+inf`` marks one that
+    the bound does not cover (conic not positive definite or too ill-conditioned), which must
+    never be culled.
+    """
+    f32 = ir.F32Type.get()
+    c0_f = arith.constant(f32, 0.0)
+    pos_inf = arith.constant(f32, math.inf)
+    neg_inf = arith.constant(f32, -math.inf)
+
+    ex, ey, s2, pos_def = _mlir_cull_terms(c0, c1, c2, op)
+    never = arith.ori(
+        arith.cmpf(arith.CmpFPredicate.OLE, op, c0_f),
+        arith.andi(pos_def, arith.cmpf(arith.CmpFPredicate.OLT, s2, c0_f)),
+    )
+    return (
+        arith.select(never, neg_inf, arith.select(pos_def, ex, pos_inf)),
+        arith.select(never, neg_inf, arith.select(pos_def, ey, pos_inf)),
+    )
+
+
+def _mlir_reaches_rect_ext(
+    mx: ir.Value,
+    my: ir.Value,
+    ex: ir.Value,
+    ey: ir.Value,
+    cx: ir.Value,
+    cy: ir.Value,
+    hx: float,
+    hy: float,
+) -> ir.Value:
+    """`_mlir_reaches_rect` from extents precomputed by `_mlir_cull_extents`.
+
+    The result matches `_mlir_reaches_rect` for every Gaussian with a finite mean.
+    """
+    i1 = ir.IntegerType.get_signless(1)
+    out_box = arith.ori(
+        arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(arith.subf(mx, cx)), _mlir_rect_reach(ex, hx)),
+        arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(arith.subf(my, cy)), _mlir_rect_reach(ey, hy)),
+    )
+    return arith.xori(out_box, arith.constant(i1, 1))
 
 
 def _subtile_shape(tile_size: int, target_h: int, target_w: int) -> tuple[int, int, int, int]:
@@ -167,6 +230,15 @@ def _subtile_shape(tile_size: int, target_h: int, target_w: int) -> tuple[int, i
 
 def _aos_stride_3dgs(cdim: int) -> int:
     return 8 if cdim <= 2 else (12 if cdim <= 4 else 16)
+
+
+def _aos_cull_ext_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
+    """Slot of the ``(ex, ey)`` culling extents in an AoS record, or None without two free slots.
+
+    The extents occupy the last two slots, so they are 8-byte aligned for ``ld.shared.v2``.
+    """
+    slot = aos_stride - 2
+    return slot if slot >= 6 + cdim else None
 
 
 def _should_use_aos_3dgs(
@@ -192,11 +264,16 @@ def _pack_aos_3dgs_pallas(
     cdim: int,
     aos_stride: int,
 ) -> Array:
-    """Pack SoA 3DGS attributes into 16B-aligned AoS tuples (8/12/16 f32s) via v4 stores."""
+    """Pack SoA 3DGS attributes into 16B-aligned AoS tuples (8/12/16 f32s) via v4 stores.
+
+    When `_aos_cull_ext_slot_3dgs` finds two free slots, they hold the culling extents from
+    `_mlir_cull_extents`, so the fused kernels cull without recomputing them per warp.
+    """
     if m_count <= 0:
         return jnp.zeros((1,), dtype=jnp.float32)
 
     use_bw_v8 = bool(_is_blackwell() and aos_stride % 8 == 0)
+    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride)
 
     def kernel(m2d_ref, con_ref, col_ref, opa_ref, out_ref):
         block_id_arg = mgpu_program_id(0)
@@ -247,6 +324,8 @@ def _pack_aos_3dgs_pallas(
                 vals: list[ir.Value] = [mx, my, c0, c1, c2, op, *cols]
                 while len(vals) < aos_stride:
                     vals.append(c0_f32)
+                if ext_slot is not None:
+                    vals[ext_slot], vals[ext_slot + 1] = _mlir_cull_extents(c0, c1, c2, op)
                 if use_bw_v8:
                     for v_i in range(aos_stride // 8):
                         off_i64 = (
@@ -319,9 +398,12 @@ def _backward_3dgs_pallas_fused(
     n_attr = 6 + cdim
     n_fields = 6 + cdim + (2 if compute_absgrad else 0)
     grad_stride = n_fields | 1
+    # 9..12 fields reduce cheaper as 8 + rest than padded to one 16-wide butterfly.
+    red_group_sz = 8 if 9 <= n_fields <= 12 else 16
     n_grad_bufs = len(zero_sizes)
     last_isect = max(n_isects - 1, 0)
     n_vecs = aos_stride // 4
+    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride) if use_aos else None
 
     # Pass ONLY live read-only buffers so unused 64-bit GMEM pointers never occupy kernel params/regs.
     ro_arrays: list[Array] = [off_1d, fid_1d, final_t_1d, last_local_1d, v_rgb_1d]
@@ -887,7 +969,18 @@ def _backward_3dgs_pallas_fused(
                                     has_else=True,
                                 )
                                 with ir.InsertionPoint(if_gl.then_block):
-                                    if use_aos:
+                                    if ext_slot is not None:
+                                        assert b_aos is not None
+                                        sb_l = _smem_addr_u32(
+                                            b_aos,
+                                            arith.muli(slot_l, arith.constant(i32, aos_stride)),
+                                        )
+                                        mx_l, my_l = _ptx_ld_shared_v2_f32(sb_l, 0)
+                                        ex_l, ey_l = _ptx_ld_shared_v2_f32(sb_l, ext_slot * 4)
+                                        reach_l = _mlir_reaches_rect_ext(
+                                            mx_l, my_l, ex_l, ey_l, w_cx, w_cy, 3.5, 3.5
+                                        )
+                                    elif use_aos:
                                         assert b_aos is not None
                                         sb_l = _smem_addr_u32(
                                             b_aos,
@@ -908,22 +1001,20 @@ def _backward_3dgs_pallas_fused(
                                         c1_l = _ptx_ld_shared_f32(sa_l, 3 * chunk_sz * 4)
                                         c2_l = _ptx_ld_shared_f32(sa_l, 4 * chunk_sz * 4)
                                         op_l = _ptx_ld_shared_f32(sa_l, 5 * chunk_sz * 4)
-                                    scf.yield_(
-                                        [
-                                            _mlir_reaches_rect(
-                                                mx_l,
-                                                my_l,
-                                                c0_l,
-                                                c1_l,
-                                                c2_l,
-                                                op_l,
-                                                w_cx,
-                                                w_cy,
-                                                3.5,
-                                                3.5,
-                                            )
-                                        ]
-                                    )
+                                    if ext_slot is None:
+                                        reach_l = _mlir_reaches_rect(
+                                            mx_l,
+                                            my_l,
+                                            c0_l,
+                                            c1_l,
+                                            c2_l,
+                                            op_l,
+                                            w_cx,
+                                            w_cy,
+                                            3.5,
+                                            3.5,
+                                        )
+                                    scf.yield_([reach_l])
                                 with ir.InsertionPoint(if_gl.else_block):
                                     scf.yield_([c0_i1])
                                 scf.yield_([if_gl.results[0]])
@@ -1174,6 +1265,7 @@ def _backward_3dgs_pallas_fused(
                                     whit_base=cur_whit_base_i32,
                                     s_grad_u32=b_grad,
                                     s_whit_u32=b_whit,
+                                    group_sz=red_group_sz,
                                 )
                                 scf.yield_([next_mask, t0_out, t1_out, *b0_out, *b1_out])
                             scf.yield_(list(k_loop.results[1:]))
@@ -1437,6 +1529,7 @@ def _forward_3dgs_pallas_fused(
     chunk_sz = _FWD_FUSED_AOS_CHUNK if use_aos else _FWD_FUSED_SOA_CHUNK
     n_attr = 6 + cdim
     n_vecs = aos_stride // 4
+    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride) if use_aos else None
     n_ro = 10
     n_wo = 4
 
@@ -1844,7 +1937,17 @@ def _forward_3dgs_pallas_fused(
                                     has_else=True,
                                 )
                                 with ir.InsertionPoint(if_gl.then_block):
-                                    if use_aos:
+                                    if ext_slot is not None:
+                                        assert b_aos_f is not None
+                                        sb_l_u32 = _smem_addr_u32(
+                                            b_aos_f, arith.muli(slot_l_i32, c_aos_str_i32)
+                                        )
+                                        mx_l, my_l = _ptx_ld_shared_v2_f32(sb_l_u32, 0)
+                                        ex_l, ey_l = _ptx_ld_shared_v2_f32(sb_l_u32, ext_slot * 4)
+                                        reach_l = _mlir_reaches_rect_ext(
+                                            mx_l, my_l, ex_l, ey_l, w_cx, w_cy, 3.5, 1.5
+                                        )
+                                    elif use_aos:
                                         assert b_aos_f is not None
                                         sb_l_u32 = _smem_addr_u32(
                                             b_aos_f, arith.muli(slot_l_i32, c_aos_str_i32)
@@ -1861,22 +1964,20 @@ def _forward_3dgs_pallas_fused(
                                         c1_l = _ptx_ld_shared_f32(sa_l_u32, 3 * chunk_sz * 4)
                                         c2_l = _ptx_ld_shared_f32(sa_l_u32, 4 * chunk_sz * 4)
                                         op_l = _ptx_ld_shared_f32(sa_l_u32, 5 * chunk_sz * 4)
-                                    scf.yield_(
-                                        [
-                                            _mlir_reaches_rect(
-                                                mx_l,
-                                                my_l,
-                                                c0_l,
-                                                c1_l,
-                                                c2_l,
-                                                op_l,
-                                                w_cx,
-                                                w_cy,
-                                                3.5,
-                                                1.5,
-                                            )
-                                        ]
-                                    )
+                                    if ext_slot is None:
+                                        reach_l = _mlir_reaches_rect(
+                                            mx_l,
+                                            my_l,
+                                            c0_l,
+                                            c1_l,
+                                            c2_l,
+                                            op_l,
+                                            w_cx,
+                                            w_cy,
+                                            3.5,
+                                            1.5,
+                                        )
+                                    scf.yield_([reach_l])
                                 with ir.InsertionPoint(if_gl.else_block):
                                     scf.yield_([c0_i1])
                                 hit_mask0 = _ptx_vote_ballot(if_gl.results[0])

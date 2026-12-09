@@ -1639,10 +1639,29 @@ def test_cute_3dgs_aos_forward_determinism():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["cute", "pallas"])
 @pytest.mark.parametrize("seed", [730, 731])
-def test_cute_3dgs_aos_forward_culling_is_exact(seed: int):
-    """CuTe AoS forward, which skips Gaussians per warp, is bit-identical to the SoA forward."""
-    from splatax.kernels.rasterize import _should_use_aos, rasterize_3dgs_cute
+def test_3dgs_aos_forward_culling_is_exact(seed: int, backend: str):
+    """The AoS forward, which skips Gaussians per warp, is bit-identical to the SoA forward.
+
+    The Pallas AoS forward culls with extents precomputed by the AoS pack kernel, while its SoA
+    forward computes them in every warp.
+    """
+    if backend == "cute":
+        from splatax.kernels.rasterize import _should_use_aos, rasterize_3dgs_cute
+
+        rasterize = rasterize_3dgs_cute
+
+        def uses_aos(m_rows: int, n_pairs: int) -> bool:
+            return _should_use_aos(3, m_rows, n_pairs, False)
+
+    else:
+        from splatax.pallas.rasterize import _should_use_aos_3dgs, rasterize_3dgs_pallas
+
+        rasterize = rasterize_3dgs_pallas
+
+        def uses_aos(m_rows: int, n_pairs: int) -> bool:
+            return _should_use_aos_3dgs(16, 3, m_rows, n_pairs, False)
 
     rng = np.random.default_rng(seed)
     m_cnt, w_px, h_px, ts = 3000, 96, 64, 16
@@ -1705,15 +1724,15 @@ def test_cute_3dgs_aos_forward_culling_is_exact(seed: int):
             return jnp.asarray(out)
 
         rgb, alpha = jax.jit(
-            lambda: rasterize_3dgs_cute(
+            lambda: rasterize(
                 pad(means), pad(conics), pad(colors), pad(opac), w_px, h_px, ts, offs, fids
             )
         )()
         return np.asarray(rgb), np.asarray(alpha)
 
     # The forward pass takes the AoS kernel when the pairs are at least twice the Gaussians.
-    assert _should_use_aos(3, m_cnt, n_isects, False)
-    assert not _should_use_aos(3, n_isects, n_isects, False)
+    assert uses_aos(m_cnt, n_isects)
+    assert not uses_aos(n_isects, n_isects)
     rgb_aos, alpha_aos = render(m_cnt)
     rgb_soa, alpha_soa = render(n_isects)
     assert float(alpha_aos.min()) > 0.5

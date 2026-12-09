@@ -1886,6 +1886,21 @@ def _ptx_ld_shared_v4_f32(
     )
 
 
+def _ptx_ld_shared_v2_f32(s_addr_u32: ir.Value, byte_off: int = 0) -> tuple[ir.Value, ir.Value]:
+    """Emit 8-byte aligned 32-bit SMEM ``ld.shared.v2.b32`` returning 2 ``f32``."""
+    f32 = ir.F32Type.get()
+    off_str = f"+{byte_off}" if byte_off else ""
+    st_ty = ir.Type.parse("!llvm.struct<(f32, f32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [s_addr_u32],
+        f"ld.shared.v2.b32 {{$0, $1}}, [$2{off_str}];",
+        "=f,=f,r",
+        has_side_effects=True,
+    )
+    return llvm.extractvalue(f32, res, [0]), llvm.extractvalue(f32, res, [1])
+
+
 def _ptx_st_shared_v4_f32(
     v0: ir.Value,
     v1: ir.Value,
