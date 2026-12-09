@@ -1,4 +1,4 @@
-"""Varying-manual-axes (VMA) typing for the Pallas and CuTe ``custom_vjp`` operators.
+"""Varying-manual-axes (VMA) typing for the ``custom_vjp`` operators of all three backends.
 
 Inside ``jax.shard_map(check_vma=True)`` every value records the mesh axes it varies over.
 Mosaic GPU kernel outputs record none, even when computed from per-device data, which
@@ -16,7 +16,7 @@ the inputs' varying axes, and each cotangent gets exactly the varying axes of it
 input. A cotangent is summed with ``jax.lax.psum`` over the axes it varies over but its
 input does not (the transpose of the implicit ``pvary``), for example for a background
 color shared by all devices. ``jax.lax.pcast(..., to="varying")`` changes only the type.
-When no input varies, which includes every call outside ``shard_map``, the wrappers add
+When nothing varies, which includes every call outside ``shard_map``, the wrappers add
 nothing to the traced program. Kernel launches inside an operator keep untyped values,
 because Mosaic GPU kernels do not accept references to varying arrays.
 
@@ -24,6 +24,14 @@ The CuTe operators use the same wrappers. ``splatax.kernels._common`` types the 
 ``cutlass_call`` like those of an ordinary primitive, but a backward kernel still returns a
 per-device cotangent for an input that is identical on every device, such as replicated
 Gaussians or a shared background. The wrappers add the ``psum`` that such a cotangent needs.
+
+The pure JAX backend (``splatax._impl``) uses the wrappers for the same reason. Its rules
+also close over arrays, such as the sparse tile layout, that can vary while every argument
+is identical on every device, so the wrappers also count the varying axes of the outputs
+and of each cotangent. JAX types the operations themselves, except that
+``jax.lax.while_loop`` requires the carry to keep its type: a carry initialized from
+constants is identical on every device, while the loop body mixes it with per-device
+values. ``vary_like`` gives the initial carry the varying axes of the loop's inputs.
 """
 
 from __future__ import annotations
@@ -60,13 +68,28 @@ def _union(arrays: list[Array]) -> frozenset:
     return frozenset().union(*map(_axes, arrays))
 
 
+def vary_like(tree: Any, *arrays: Array | None) -> Any:
+    """Type the leaves of ``tree`` as varying over every axis that ``tree`` or ``arrays`` vary over.
+
+    Pass a ``while_loop`` initial carry and the arrays the loop is computed from. Each carry
+    output depends on the carry, so it then has the same type as the carry input. ``None``
+    entries are skipped; when nothing varies, ``tree`` is returned unchanged.
+    """
+    axes = _union([*jax.tree.leaves(tree), *(a for a in arrays if a is not None)])
+    return jax.tree.map(lambda x: _vary(x, axes), tree) if axes else tree
+
+
 def vary_outputs(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Type the outputs of a primal function as varying like the union of its array inputs."""
+    """Type the outputs of a primal function as varying like the union of its array inputs.
+
+    The union also covers the outputs themselves, which vary over the axes of any varying
+    array that a pure JAX function closes over.
+    """
 
     @functools.wraps(fn)
     def wrapped(*args: Any) -> Any:
-        axes = _union(_array_args(args))
         out = fn(*args)
+        axes = _union([*_array_args(args), *jax.tree.leaves(out)])
         return jax.tree.map(lambda o: _vary(o, axes), out) if axes else out
 
     return wrapped
@@ -82,8 +105,8 @@ def vma_fwd(fwd: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(fwd)
     def wrapped(*args: Any) -> Any:
         arrays = _array_args(args)
-        axes = _union(arrays)
         out, res = fwd(*args)
+        axes = _union([*arrays, *jax.tree.leaves(out)])
         if not axes:
             return out, (res, None)
         out = jax.tree.map(lambda o: _vary(o, axes), out)
@@ -105,9 +128,10 @@ def vma_bwd(bwd: Callable[..., Any]) -> Callable[..., Any]:
         axes = _union(list(tags))
 
         def _match(g: Array, tag: Array) -> Array:
-            # A kernel output depends on every input, so it varies over all input axes.
+            # A kernel output depends on every input, so it varies over all input axes. A pure
+            # JAX cotangent can also vary over the axes of an array that the rule closes over.
             g = _vary(g, axes)
-            extra = axes - _axes(tag)
+            extra = _axes(g) - _axes(tag)
             return jax.lax.psum(g, tuple(extra)) if extra else g
 
         return tuple(None if g is None else _match(g, t) for g, t in zip(grads, tags, strict=True))

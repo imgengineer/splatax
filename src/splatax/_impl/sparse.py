@@ -15,6 +15,7 @@ from .._constants import (
     TRANSMITTANCE_THRESHOLD,
 )
 from .._math import _normalize_backgrounds, _normalize_tile_masks
+from ..pallas._vma import vary_like, vary_outputs, vma_bwd, vma_fwd
 
 
 def _rasterize_to_pixels_sparse(
@@ -105,6 +106,7 @@ def _rasterize_to_pixels_sparse(
     bg_imgs = jnp.zeros_like(orig_imgs) if bg_shared else orig_imgs
 
     @jax.custom_vjp
+    @vary_outputs
     def _sparse_rast(m2d, con, col, opa, bg):
         safe_m2d = jnp.concatenate([m2d, jnp.zeros((1, 2), dtype=dtype)], axis=0)
         safe_con = jnp.concatenate([con, jnp.zeros((1, 3), dtype=dtype)], axis=0)
@@ -142,16 +144,16 @@ def _rasterize_to_pixels_sparse(
                     jnp.where(take, idx, c[3]),
                 )
 
-            _, acc, fT, last_id = jax.lax.while_loop(
-                cond,
-                body,
-                (
-                    start,
-                    jnp.zeros((D,), dtype=dtype),
-                    jnp.asarray(1.0, dtype=dtype),
-                    jnp.asarray(-1, dtype=jnp.int32),
-                ),
+            init = (
+                start,
+                jnp.zeros((D,), dtype=dtype),
+                jnp.asarray(1.0, dtype=dtype),
+                jnp.asarray(-1, dtype=jnp.int32),
             )
+            init = vary_like(
+                init, end, px_f, py_f, safe_m2d, safe_con, safe_col, safe_opa, safe_fids
+            )
+            _, acc, fT, last_id = jax.lax.while_loop(cond, body, init)
             if has_bg:
                 acc = acc + fT * bg[img_i]
             return acc, 1.0 - fT, fT, last_id
@@ -198,16 +200,16 @@ def _rasterize_to_pixels_sparse(
                     jnp.where(take, idx, last_id),
                 )
 
-            _, acc, fT, last_id = jax.lax.while_loop(
-                cond,
-                body,
-                (
-                    start,
-                    jnp.zeros((D,), dtype=dtype),
-                    jnp.asarray(1.0, dtype=dtype),
-                    jnp.asarray(-1, dtype=jnp.int32),
-                ),
+            init = (
+                start,
+                jnp.zeros((D,), dtype=dtype),
+                jnp.asarray(1.0, dtype=dtype),
+                jnp.asarray(-1, dtype=jnp.int32),
             )
+            init = vary_like(
+                init, end, px_f, py_f, safe_m2d, safe_con, safe_col, safe_opa, safe_fids
+            )
+            _, acc, fT, last_id = jax.lax.while_loop(cond, body, init)
             if has_bg:
                 acc = acc + fT * bg[img_i]
             return acc, 1.0 - fT, fT, last_id
@@ -246,6 +248,9 @@ def _rasterize_to_pixels_sparse(
             jnp.zeros((M + 1, 3), dtype=dtype),
             jnp.zeros((M + 1, D), dtype=dtype),
             jnp.zeros((M + 1,), dtype=dtype),
+        )
+        init = vary_like(
+            init, *res, *cotangents, flatten_ids, orig_rows, orig_cols, orig_starts, bg_imgs
         )
 
         def cond(c):
@@ -293,7 +298,7 @@ def _rasterize_to_pixels_sparse(
         _, _, _, vm, vc, vcol, vop = jax.lax.while_loop(cond, body, init)
         return vm[:M], vc[:M], vcol[:M], vop[:M], v_bg
 
-    _sparse_rast.defvjp(_sparse_fwd, _sparse_bwd)
+    _sparse_rast.defvjp(vma_fwd(_sparse_fwd), vma_bwd(_sparse_bwd))
     return _sparse_rast(m2d_flat, con_flat, col_flat, opa_flat, bg_arg)
 
 
@@ -400,9 +405,9 @@ def _trace_num_contrib_pixel(
             jnp.where(take, cnt + 1, cnt),
         )
 
-    _, final_T, cnt = jax.lax.while_loop(
-        cond, body, (start, jnp.asarray(1.0, dtype=jnp.float32), jnp.asarray(0, dtype=jnp.int32))
-    )
+    init = (start, jnp.asarray(1.0, dtype=jnp.float32), jnp.asarray(0, dtype=jnp.int32))
+    init = vary_like(init, end, px_f, py_f, safe_m2d, safe_con, safe_opa, safe_fids)
+    _, final_T, cnt = jax.lax.while_loop(cond, body, init)
     return cnt, 1.0 - final_T
 
 
@@ -457,17 +462,15 @@ def _trace_contrib_ids_pixel(
     init_w = jnp.zeros((k_cap,), dtype=jnp.float32)
     if k_cap == 0:
         return init_ids, init_w
-    _, _, _, ids, ws = jax.lax.while_loop(
-        cond,
-        body,
-        (
-            start,
-            jnp.asarray(1.0, dtype=jnp.float32),
-            jnp.asarray(0, dtype=jnp.int32),
-            init_ids,
-            init_w,
-        ),
+    init = (
+        start,
+        jnp.asarray(1.0, dtype=jnp.float32),
+        jnp.asarray(0, dtype=jnp.int32),
+        init_ids,
+        init_w,
     )
+    init = vary_like(init, end, px_f, py_f, safe_m2d, safe_con, safe_opa, safe_fids)
+    _, _, _, ids, ws = jax.lax.while_loop(cond, body, init)
     return ids, ws
 
 
@@ -531,19 +534,17 @@ def _trace_top_k_pixel(
             ords,
         )
 
-    _, _, _, _, ids, ws, ords = jax.lax.while_loop(
-        cond,
-        body,
-        (
-            start,
-            jnp.asarray(1.0, dtype=jnp.float32),
-            jnp.asarray(0, dtype=jnp.int32),
-            jnp.asarray(0, dtype=jnp.int32),
-            init_ids,
-            init_w,
-            init_ord,
-        ),
+    init = (
+        start,
+        jnp.asarray(1.0, dtype=jnp.float32),
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
+        init_ids,
+        init_w,
+        init_ord,
     )
+    init = vary_like(init, end, px_f, py_f, safe_m2d, safe_con, safe_opa, safe_fids)
+    _, _, _, _, ids, ws, ords = jax.lax.while_loop(cond, body, init)
     order = jnp.argsort(ords, stable=True)
     return ids[order], ws[order]
 

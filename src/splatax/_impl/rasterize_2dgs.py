@@ -18,6 +18,7 @@ from .._constants import (
     TRANSMITTANCE_THRESHOLD,
 )
 from .._math import _normalize_backgrounds, _normalize_tile_masks, _quat_to_rotmat
+from ..pallas._vma import vary_like, vary_outputs, vma_bwd, vma_fwd
 
 
 def _fully_fused_projection_2dgs(
@@ -232,6 +233,9 @@ def _rasterize_2dgs_fwd_core(
             jnp.asarray(0.0, dtype=dtype),
             jnp.asarray(-1, dtype=jnp.int32),
         )
+        init = vary_like(
+            init, end, px_f, py_f, safe_m2d, safe_rt, safe_col, safe_opa, safe_nor, safe_fids
+        )
         _, pix_out, final_T, norm_out, distort, accum_wz, med_d, last_id = jax.lax.while_loop(
             cond_fn, body_fn, init
         )
@@ -317,6 +321,7 @@ def _rasterize_to_pixels_2dgs(
     has_mask = masks_3d is not None
 
     @jax.custom_vjp
+    @vary_outputs
     def _rast_2dgs(m2d, rt, col, opa, nor, den, bg, off_a, fid_a, msk_a):
         del den
         rgb, alpha, r_nor, distort, med, _, _, _ = _rasterize_2dgs_fwd_core(
@@ -441,6 +446,7 @@ def _rasterize_to_pixels_2dgs(
             jnp.zeros((M_cnt + 1, 3), dtype=dtype),
             jnp.zeros((M_cnt + 1, 2), dtype=dtype),  # v_densify
         )
+        init = vary_like(init, *res, *cotangents)
 
         def cond(c):
             return c[0] < max_steps
@@ -547,7 +553,7 @@ def _rasterize_to_pixels_2dgs(
             None,
         )
 
-    _rast_2dgs.defvjp(_fwd, _bwd)
+    _rast_2dgs.defvjp(vma_fwd(_fwd), vma_bwd(_bwd))
     rgb, alpha, r_nor, distort, med = _rast_2dgs(
         m2d_flat,
         rt_flat,

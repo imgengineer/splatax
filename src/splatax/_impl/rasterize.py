@@ -16,6 +16,7 @@ from .._constants import (
     TRANSMITTANCE_THRESHOLD,
 )
 from .._math import _normalize_backgrounds, _normalize_tile_masks
+from ..pallas._vma import vary_like, vary_outputs, vma_bwd, vma_fwd
 
 
 def _rasterize_3dgs_fwd_core(
@@ -89,6 +90,7 @@ def _rasterize_3dgs_fwd_core(
             jnp.asarray(1.0, dtype=dtype),
             jnp.asarray(-1, dtype=jnp.int32),
         )
+        init = vary_like(init, end, px_f, py_f, safe_m2d, safe_con, safe_col, safe_opa, safe_fids)
         _, pix_out, final_T, last_id = jax.lax.while_loop(cond_fn, body_fn, init)
         if backgrounds is not None:
             pix_out = pix_out + final_T * backgrounds[img_id]
@@ -191,6 +193,21 @@ def _rasterize_3dgs_bwd_core(
         jnp.zeros((M + 1, D), dtype=dtype),  # v_col
         jnp.zeros((M + 1,), dtype=dtype),  # v_opa
         jnp.zeros((M + 1, 2), dtype=dtype),  # v_abs
+    )
+    init_carry = vary_like(
+        init_carry,
+        means2d,
+        conics,
+        colors,
+        opacities,
+        isect_offsets,
+        flatten_ids,
+        backgrounds,
+        masks,
+        final_T,
+        last_id,
+        v_rgb,
+        v_alpha,
     )
 
     def cond_fn(carry):
@@ -313,6 +330,7 @@ def _rasterize_to_pixels(
     has_mask = masks_3d is not None
 
     @jax.custom_vjp
+    @vary_outputs
     def _rast(m2d, con, col, opa, bg, carrier, off_a, fid_a, msk_a):
         del carrier
         rgb, alpha, _, _ = _rasterize_3dgs_fwd_core(
@@ -380,7 +398,7 @@ def _rasterize_to_pixels(
             None,
         )
 
-    _rast.defvjp(_rast_fwd, _rast_bwd)
+    _rast.defvjp(vma_fwd(_rast_fwd), vma_bwd(_rast_bwd))
     rgb, alpha = _rast(
         m2d_flat,
         con_flat,

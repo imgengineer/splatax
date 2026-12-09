@@ -440,6 +440,149 @@ def test_shard_map_vma_gpu(monkeypatch, backend):
             np.testing.assert_allclose(np.asarray(dg), np.asarray(rg), rtol=1e-3, atol=1e-3)
 
 
+def test_shard_map_vma_jax_cpu():
+    """The pure JAX backend supports jax.shard_map(check_vma=True) (fwd + bwd) on 2 devices.
+
+    value_and_grad inside shard_map must match the unsharded computation for
+    ``distributed=True`` with every input sharded, and for data parallelism over cameras with
+    replicated Gaussians and one shared background, whose cotangents are summed over the
+    devices (3DGS, Eval3D and 2DGS). The sparse rasterizer runs with replicated 2D Gaussians
+    and a different pixel layout on each device.
+    """
+    script = """
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import PartitionSpec as P
+
+from splatax import rasterization, rasterization_2dgs
+from splatax._ops import (
+    build_sparse_tile_layout,
+    fully_fused_projection,
+    isect_tiles_sparse,
+    rasterize_to_pixels_sparse,
+)
+from splatax.distributed import create_device_mesh
+
+assert len(jax.devices()) == 2
+mesh = create_device_mesh("dp")
+V, I = P("dp"), P()
+
+N, C, W, H = 32, 2, 32, 32
+k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(9), 5)
+means = jax.random.uniform(k1, (N, 3), minval=-0.5, maxval=0.5).at[:, 2].set(3.0)
+quats = jax.random.normal(k2, (N, 4))
+quats = quats / jnp.linalg.norm(quats, axis=-1, keepdims=True)
+scales = jax.random.uniform(k3, (N, 3), minval=0.04, maxval=0.08)
+opas = jax.random.uniform(k4, (N,), minval=0.5, maxval=0.9)
+sh = jax.random.uniform(k5, (N, 4, 3), minval=-0.3, maxval=0.3)
+# The cameras differ, so a device that renders the wrong camera fails.
+vms = jnp.broadcast_to(jnp.eye(4, dtype=jnp.float32), (C, 4, 4)).at[1, 0, 3].set(0.05)
+Ks = jnp.broadcast_to(
+    jnp.array([[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]], dtype=jnp.float32),
+    (C, 3, 3),
+)
+bg = jnp.array([0.2, 0.4, 0.6], dtype=jnp.float32)
+
+
+def check(loss, args, specs, argnums, ref_loss=None):
+    ref_val, ref_grads = jax.jit(jax.value_and_grad(ref_loss or loss, argnums=argnums))(*args)
+
+    def step(*a):
+        val, grads = jax.value_and_grad(loss, argnums=argnums)(*a)
+        return jax.lax.psum(val, "dp"), grads
+
+    out_specs = (I, tuple(specs[i] for i in argnums))
+    val, grads = jax.jit(jax.shard_map(step, mesh=mesh, in_specs=specs, out_specs=out_specs))(*args)
+    np.testing.assert_allclose(float(val), float(ref_val), rtol=1e-5)
+    for g, rg in zip(grads, ref_grads, strict=True):
+        rg = np.asarray(rg)
+        assert np.any(rg != 0), "gradient not exercised"
+        # Two devices sum in another order (f32 rounding); a missing or an extra psum is off
+        # by the size of the gradient itself.
+        atol = 1e-4 * float(np.abs(rg).max()) + 1e-6
+        np.testing.assert_allclose(np.asarray(g), rg, rtol=1e-4, atol=atol)
+
+
+def render(m, q, s, o, c, vm, K, **kw):
+    return rasterization(m, q, s, o, c, vm, K, W, H, sh_degree=1, packed=False, **kw)[0]
+
+
+# Every input sharded; distributed=True exchanges the Gaussians with all_to_all.
+check(
+    lambda *a: jnp.sum(render(*a, distributed=True, distributed_axis_name="dp")),
+    (means, quats, scales, opas, sh, vms, Ks),
+    (V,) * 7,
+    (0, 1, 2, 3, 4),
+    ref_loss=lambda *a: jnp.sum(render(*a)),
+)
+
+# Data parallelism over cameras: replicated Gaussians and background (out_specs=P()).
+dp_args = (means, quats, scales, opas, sh, bg, vms, Ks)
+dp_specs = (I,) * 6 + (V, V)
+for kw in ({}, {"with_ut": True, "with_eval3d": True}):
+    check(
+        lambda m, q, s, o, c, b, vm, K, kw=kw: jnp.sum(
+            render(m, q, s, o, c, vm, K, backgrounds=b, **kw)
+        ),
+        dp_args,
+        dp_specs,
+        (0, 1, 2, 3, 4, 5, 6),
+    )
+check(
+    lambda m, q, s, o, c, b, vm, K: jnp.sum(
+        rasterization_2dgs(m, q, s, o, c, vm, K, W, H, sh_degree=1, packed=False, backgrounds=b)[0]
+    ),
+    dp_args,
+    dp_specs,
+    (0, 1, 2, 3, 4, 5, 6),
+)
+
+# Sparse: replicated 2D Gaussians, one pixel layout per device. The pixels of both layouts
+# fall in the same tiles, so the layouts have equal shapes and can be stacked and sharded.
+Ks48 = jnp.array([[48.0, 0.0, 24.0], [0.0, 48.0, 24.0], [0.0, 0.0, 1.0]], dtype=jnp.float32)
+radii, m2d, depths, con, _ = fully_fused_projection(
+    means, None, quats, scales, vms[:1], Ks48[None], 48, 48
+)
+img_ids = jnp.zeros((5,), dtype=jnp.int32)
+layouts = []
+for pix in (
+    [[10, 12], [20, 25], [30, 31], [40, 42], [24, 24]],
+    [[11, 13], [21, 24], [29, 30], [41, 43], [25, 23]],
+):
+    active, tile_mask, tpm, tpc, pmap = build_sparse_tile_layout(
+        jnp.array(pix, dtype=jnp.int32), img_ids, 1, 16, 3, 3
+    )
+    offsets, fids = isect_tiles_sparse(m2d, radii, depths, tile_mask, active, 1, 16, 3, 3)
+    layouts.append((active, offsets, fids, tpm, tpc, pmap))
+stacked = tuple(jnp.stack(xs) for xs in zip(*layouts, strict=True))
+
+
+def sparse_loss(m, c, col, o, *layout):
+    rgb, alpha = rasterize_to_pixels_sparse(
+        m, c, col, o, img_ids, *(x[0] for x in layout), 48, 48, 16, 3, 3
+    )
+    return jnp.sum(rgb) + jnp.sum(alpha)
+
+
+check(
+    sparse_loss,
+    (m2d, con, sh[None, :, 0, :] + 0.5, opas[None], *stacked),
+    (I,) * 4 + (V,) * 6,
+    (0, 1, 2, 3),
+    ref_loss=lambda *a: sum(sparse_loss(*a[:4], *(x[d : d + 1] for x in a[4:])) for d in range(2)),
+)
+print("JAX_VMA_OK")
+"""
+    env = os.environ.copy()
+    env["JAX_PLATFORMS"] = "cpu"
+    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
+    env["SPLATAX_BACKEND"] = "jax"
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "JAX_VMA_OK" in proc.stdout
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("backend", [pytest.param("cute", marks=pytest.mark.cute), "pallas"])
 def test_vmap_value_and_grad_gpu(monkeypatch, backend):

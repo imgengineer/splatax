@@ -30,6 +30,7 @@ from .._math import (
     _quat_to_rotmat,
     _safe_normalize,
 )
+from ..pallas._vma import vary_like, vary_outputs, vma_bwd, vma_fwd
 
 
 def _eval3d_rays(
@@ -312,6 +313,9 @@ def _rasterize_to_pixels_eval3d_extra(
                 jnp.asarray(-1, dtype=jnp.int32),
                 jnp.asarray(0, dtype=jnp.int32),
             )
+            init = vary_like(
+                init, start, end, ro, rd, m_bn, q_bn, s_bn, safe_col, safe_opa, safe_fids
+            )
             _, pix_out, final_T, norm_out, last_local, cnt = jax.lax.while_loop(
                 cond_fn, body_fn, init
             )
@@ -328,6 +332,7 @@ def _rasterize_to_pixels_eval3d_extra(
         )(img_ids, ys, xs)
 
     @jax.custom_vjp
+    @vary_outputs
     def _eval3d_diff(m_bn, q_bn, s_bn, col_in, opa_in, bg, off_a, fid_a, ro_a, rd_a, rv_a, msk_a):
         rgb, alpha, norm, _, last_local, cnt = _run_fwd(
             m_bn, q_bn, s_bn, col_in, opa_in, bg, off_a, fid_a, ro_a, rd_a, rv_a, msk_a
@@ -452,6 +457,7 @@ def _rasterize_to_pixels_eval3d_extra(
             jnp.zeros_like(ro_a),
             jnp.zeros_like(rd_a),
         )
+        init = vary_like(init, *res, *cotangents, ty_grid, tx_grid)
 
         def cond(c):
             return c[0] < max_steps
@@ -541,7 +547,7 @@ def _rasterize_to_pixels_eval3d_extra(
             None,
         )
 
-    _eval3d_diff.defvjp(_fwd, _bwd)
+    _eval3d_diff.defvjp(vma_fwd(_fwd), vma_bwd(_bwd))
     rgb, alpha, norm, last_local, cnt = _eval3d_diff(
         means_bn,
         quats_bn,

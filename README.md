@@ -309,10 +309,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 | **场景、传感器与扩展模块** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`、`GaussianInferenceRenderer`、SE(3) 几何与相机 / LiDAR 模型、PLY/SPLAT/PNG 导出与压缩、Viser 查看器、动态 4DGS（G-SHARP）与性能剖析 |
 
 ```bash
-# 完整测试套件（共 365 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
+# 完整测试套件（共 366 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU 测试子集（共 192 项，GitHub Actions CI 默认运行；其中 21 项 GPU 核函数回归测试在 CPU 上自动跳过）
+# CPU 测试子集（共 193 项，GitHub Actions CI 默认运行；其中 21 项 GPU 核函数回归测试在 CPU 上自动跳过）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 代码静态检查与格式检查
