@@ -104,23 +104,27 @@ modes, and the gradients of the two modes agree to within float32 rounding.
 The mode runs on the Pallas backend (float32 on GPUs of compute capability 9.0 or higher) and on
 the pure JAX backend on CPU. Its scope is as follows:
 
-- Each call renders one image (``B * C == 1``); with several images, the projection backward
-  accumulates the gradients of each Gaussian over the images with atomics.
-- ``with_ut``, ``with_eval3d``, ``absgrad``, ``sparse_grad`` and ``distributed`` raise
+- Each call renders the cameras of one scene, from inputs without leading batch dimensions (or
+  with a batch size of 1). With several cameras, the projection and the spherical-harmonics
+  evaluation run once per camera, so that the gradient terms of each Gaussian from different
+  cameras are added in a fixed order.
+- ``with_ut``, ``with_eval3d``, ``sparse_grad`` and ``distributed`` raise
   ``NotImplementedError``.
 - On the GPU, ``tile_size`` must be 16, and :func:`rasterize_to_pixels` accepts at most 8
   channels per call; :func:`rasterization` splits wider features into chunks of 8 channels.
 
 For C channels, the mode needs (8 + C) × 4 bytes of additional GPU memory per tile-Gaussian
-intersection, 44 bytes for RGB. In a training step with 300,000 Gaussians at 1280×720 on an
-RTX 5090, it adds about 8% of GPU time (1.30 ms to 1.41 ms per step).
+intersection, 44 bytes for RGB, and 8 bytes more with ``absgrad=True``. In a training step with
+300,000 Gaussians at 1280×720 on an RTX 5090, it adds about 8% of GPU time (1.30 ms to 1.41 ms
+per step).
 
 :class:`splatax.training.TrainConfig` exposes the mode as ``deterministic=True``. Training with
-it covers camera pose optimization (``pose_opt``) and the PPISP post-processing module, whose
-camera gradients and fused L1+SSIM loss values are summed in a fixed order in either mode. The
-bilateral grid (``post_processing='bilateral_grid'``) is not supported yet. On the GPU, the depth
-loss (``depth_loss``) additionally requires ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``, set
-before JAX starts, because its backward pass is an XLA scatter-add.
+it covers camera pose optimization (``pose_opt``), the PPISP post-processing module,
+``absgrad`` and steps with several cameras; camera gradients and fused L1+SSIM loss values are
+summed in a fixed order in either mode. The bilateral grid
+(``post_processing='bilateral_grid'``) is not supported yet. On the GPU, the depth loss
+(``depth_loss``) additionally requires ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``, set before
+JAX starts, because its backward pass is an XLA scatter-add.
 
 Bitwise reproducibility presumes the same code, the same compiled program and the same GPU
 model: another version of ``splatax``, JAX or XLA can change the order of floating-point

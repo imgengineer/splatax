@@ -2489,8 +2489,15 @@ def _mlir_flush_chunk_grads_packed(
     s_idx_u32: ir.Value | None = None,
     s_grad_u32: ir.Value | None = None,
     s_whit_u32: ir.Value | None = None,
+    det_rows: tuple[ir.Value, ir.Value, Callable[[], ir.Value]] | None = None,
 ) -> None:
-    """Barrier, merge warp SMEM gradients from packed ``[4, chunk_sz, grad_stride]``, flush atomics."""
+    """Barrier, merge warp SMEM gradients from packed ``[4, chunk_sz, grad_stride]``, flush atomics.
+
+    With ``det_rows = (rows, flags, row_fn)`` nothing is added atomically: field ``f`` of the
+    lane's Gaussian is stored at ``rows[row * len(flush_targets) + f]``, where ``row = row_fn()``
+    (evaluated only for valid slots), and warp 0 sets ``flags[row]``. The deterministic rasterizer
+    backward then sums the rows in a fixed order.
+    """
     gpu_d.barrier()
     i32 = ir.IntegerType.get_signless(32)
     f32 = ir.F32Type.get()
@@ -2535,6 +2542,11 @@ def _mlir_flush_chunk_grads_packed(
         any_h = arith.ori(arith.ori(hs[0], hs[1]), arith.ori(hs[2], hs[3]))
         if_any_h = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, any_h, c0_i32))
         with ir.InsertionPoint(if_any_h.then_block):
+            idx_ty = ir.IndexType.get()
+            row_i32 = row_base = None
+            if det_rows is not None:
+                row_i32 = det_rows[2]()
+                row_base = arith.muli(row_i32, arith.constant(i32, n_fields))
             h_bools = [arith.cmpi(arith.CmpIPredicate.ne, h_w, c0_i32) for h_w in hs]
             sg_lane_addr = _smem_addr_u32(
                 sg_base, arith.muli(lane_i32, arith.constant(i32, grad_stride)), 2
@@ -2561,6 +2573,11 @@ def _mlir_flush_chunk_grads_packed(
                             with ir.InsertionPoint(if_hw.else_block):
                                 scf.yield_([acc])
                             acc = if_hw.results[0]
+                        if det_rows is not None:
+                            assert row_base is not None
+                            slot = arith.addi(row_base, arith.constant(i32, f_idx))
+                            memref_d.store(acc, det_rows[0], [arith.index_cast(idx_ty, slot)])
+                            continue
                         if_nz = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f32))
                         with ir.InsertionPoint(if_nz.then_block):
                             g_base = g_idx2 if use_idx2 else g_flush
@@ -2576,6 +2593,13 @@ def _mlir_flush_chunk_grads_packed(
                             )
                             _emit_atomic_add_elem(t_ref, out_i32, acc, True)
                             scf.yield_([])
+                    if det_rows is not None and grp == 0:
+                        assert row_i32 is not None
+                        memref_d.store(
+                            arith.constant(f32, 1.0),
+                            det_rows[1],
+                            [arith.index_cast(idx_ty, row_i32)],
+                        )
                     scf.yield_([])
             scf.yield_([])
         scf.yield_([])

@@ -14,6 +14,7 @@ import numpy as np
 from flax import nnx
 from jax import Array
 
+from .._math import _take_fixed_order
 from ..losses import total_variation_loss
 
 _RGB2GRAY_WEIGHT = np.array([0.299, 0.587, 0.114], dtype=np.float32)
@@ -64,7 +65,7 @@ def apply_pose_deltas_to_viewmats(
     exact closed-form SE(3) inverse ``[[R^T, -R^T dx], [0, 1]]``.
     """
     idx = jnp.asarray(embed_ids, dtype=jnp.int32)
-    pose_deltas = embeds[idx]  # (..., 9)
+    pose_deltas = _take_fixed_order(embeds, idx)  # (..., 9)
     dx = pose_deltas[..., :3]
     drot = pose_deltas[..., 3:]
     identity_6d = jnp.array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=pose_deltas.dtype)
@@ -86,7 +87,7 @@ def apply_pose_deltas_to_camtoworlds(
 ) -> Array:
     """Apply per-view 9D pose deltas ``(dx[3], drot[6])`` to ``camtoworlds (..., 4, 4)``."""
     idx = jnp.asarray(embed_ids, dtype=jnp.int32)
-    pose_deltas = embeds[idx]
+    pose_deltas = _take_fixed_order(embeds, idx)
     dx = pose_deltas[..., :3]
     drot = pose_deltas[..., 3:]
     identity_6d = jnp.array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=pose_deltas.dtype)
@@ -248,7 +249,11 @@ def apply_ppisp(
     cam_idx = jnp.asarray(camera_ids, dtype=jnp.int32).reshape(B)
 
     # 1. Per-frame exposure gain: 2^(e)
-    exp_ev = jnp.clip(params["exposure"][img_idx], -4.0, 4.0)[:, None, None, None]
+    # The gathers below have fixed-order gradients: a batch often holds several images of one
+    # camera, and a gather's scatter-add gradient would add their terms in no fixed order.
+    exp_ev = jnp.clip(_take_fixed_order(params["exposure"], img_idx), -4.0, 4.0)[
+        :, None, None, None
+    ]
     x = x * jnp.exp2(exp_ev)
 
     # 2. Per-camera radial vignetting: 1 + v1*r^2 + v2*r^4 + v3*r^6
@@ -258,19 +263,20 @@ def apply_ppisp(
     r2 = (gx * gx + gy * gy)[None, :, :]  # (1, H, W)
     r4 = r2 * r2
     r6 = r4 * r2
-    vig_c = params["vignetting"][cam_idx]  # (B, 3)
+    vig_c = _take_fixed_order(params["vignetting"], cam_idx)  # (B, 3)
     vig = 1.0 + vig_c[:, 0:1, None] * r2 + vig_c[:, 1:2, None] * r4 + vig_c[:, 2:3, None] * r6
     vig = jnp.clip(vig, 0.1, 2.0)[..., None]
     x = x * vig
 
     # 3. Per-frame white-balance / 3x3 color correction matrix + bias
     eye3 = jnp.eye(3, dtype=jnp.float32)[None]
-    cm = eye3 + params["color_matrix_delta"][img_idx]  # (B, 3, 3)
-    cb = params["color_bias"][img_idx][:, None, None, :]  # (B, 1, 1, 3)
+    cm = eye3 + _take_fixed_order(params["color_matrix_delta"], img_idx)  # (B, 3, 3)
+    cb = _take_fixed_order(params["color_bias"], img_idx)[:, None, None, :]  # (B, 1, 1, 3)
     x = jnp.einsum("bij,bhwj->bhwi", cm, x) + cb
 
     # 4. Per-camera smooth CRF gamma curve: safe_pos(x) ** exp(gamma_delta)
-    gamma = jnp.exp(jnp.clip(params["crf_gamma_delta"][cam_idx], -1.0, 1.0))[:, None, None, :]
+    gamma_delta = _take_fixed_order(params["crf_gamma_delta"], cam_idx)
+    gamma = jnp.exp(jnp.clip(gamma_delta, -1.0, 1.0))[:, None, None, :]
     x_pos = jnp.clip(x, 0.0, 10.0)
     # Smooth power preserving exact identity when gamma == 1 and finite grad at 0
     eps = jnp.asarray(1e-6, dtype=jnp.float32)

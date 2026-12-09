@@ -302,15 +302,14 @@ class Trainer:
         self.scene = scene
         self.cfg = config or TrainConfig()
         if self.cfg.deterministic:
-            # absgrad, the bilateral grid, 2DGS and 3DGUT still accumulate gradients with float
-            # atomics or scatter-adds. The depth loss samples the rendered depth bilinearly, whose
+            # The bilateral grid, 2DGS and 3DGUT still accumulate gradients with float atomics
+            # or scatter-adds. The depth loss samples the rendered depth bilinearly, whose
             # backward is an XLA scatter-add: reproducible on CPU or with XLA's deterministic ops.
             depth_ok = jax.default_backend() == "cpu" or _xla_deterministic_ops_enabled()
             unsupported = [
                 name
                 for name, on in (
                     (f"mode={self.cfg.mode!r}", self.cfg.mode != "3dgs"),
-                    ("absgrad", self.cfg.absgrad),
                     (
                         "post_processing='bilateral_grid'",
                         self.cfg.post_processing == "bilateral_grid",
@@ -324,7 +323,7 @@ class Trainer:
             ]
             if unsupported:
                 raise ValueError(
-                    "TrainConfig(deterministic=True) supports 3DGS training without absgrad or "
+                    "TrainConfig(deterministic=True) supports 3DGS training without "
                     "post_processing='bilateral_grid'; on GPU, depth_loss also needs "
                     f"XLA_FLAGS=--xla_gpu_deterministic_ops=true; got {', '.join(unsupported)}"
                 )

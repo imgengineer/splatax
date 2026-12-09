@@ -21,7 +21,7 @@ from jaxlib.mlir.dialects import math as math_d
 from jaxlib.mlir.dialects import memref as memref_d
 
 from .._constants import SH_C0
-from .._math import _fixed_order_sum
+from .._math import _fixed_order_sum, _take_fixed_order
 from ._mgpu import (
     _emit_atomic_add_elem,
     _is_blackwell,
@@ -2068,8 +2068,11 @@ def _sh_view_dirs(
         c_idx = jnp.zeros_like(g_idx) if camera_ids is None else camera_ids.astype(jnp.int32)
         b_idx = jnp.zeros_like(g_idx) if batch_ids is None else batch_ids.astype(jnp.int32)
         m_flat = means.reshape((-1, means.shape[-2], 3))
-        o_flat = o_cam.reshape((-1, o_cam.shape[-2], 3))
-        return m_flat[b_idx, g_idx] - o_flat[b_idx, c_idx]
+        n_cams = int(o_cam.shape[-2])
+        # Every packed entry reads its camera's origin, so the gradient of a plain gather would
+        # be a scatter-add of all entries into a few rows, in no fixed order on GPU.
+        o_sel = _take_fixed_order(o_cam.reshape((-1, 3)), b_idx * n_cams + c_idx)
+        return m_flat[b_idx, g_idx] - o_sel
     return means[..., None, :, :] - o_cam[..., :, None, :]
 
 

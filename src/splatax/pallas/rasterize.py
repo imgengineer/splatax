@@ -426,8 +426,9 @@ def _backward_3dgs_pallas_fused(
     det = det_perm is not None  # rows mode; needs pairs, so ``n_isects > 0``
     det_bg = deterministic and has_bg
     if det:
-        assert deterministic and use_aos and not compute_absgrad
-    n_row = 6 + cdim
+        assert deterministic and use_aos
+    # Row layout = flush order: means2d (2), conic (3), opacity, colors (cdim)[, absgrad (2)].
+    n_row = 6 + cdim + (2 if compute_absgrad else 0)
     n_extra_out = 1 if det else 0  # the uninitialized rows buffer
     num_tiles_per_img = tw * th
     total_tiles = n_imgs * num_tiles_per_img
@@ -1327,6 +1328,12 @@ def _backward_3dgs_pallas_fused(
 
                         # 3. Barrier + bank-conflict-free packed SMEM flush to global atomics
                         if compute_absgrad:
+
+                            def _det_row(b_step_v: ir.Value = base_step) -> ir.Value:
+                                assert det_rows_ir is not None
+                                pos = arith.addi(start, arith.subi(b_step_v, lane))
+                                return memref_d.load(det_rows_ir, [arith.index_cast(idx_ty, pos)])
+
                             _mlir_flush_chunk_grads_packed(
                                 s_idx_ir,
                                 s_grad_ir,
@@ -1342,6 +1349,7 @@ def _backward_3dgs_pallas_fused(
                                 s_idx_u32=b_idx,
                                 s_grad_u32=b_grad,
                                 s_whit_u32=b_whit,
+                                det_rows=(rows_ir, flags_ir, _det_row) if det else None,
                             )
                         else:
                             # CTA-level flush applies linear c0/c1/c2 & 0.5* once per Gaussian!
@@ -1595,9 +1603,15 @@ def _backward_3dgs_pallas_fused(
     gabs = res[cur_r] if compute_absgrad else jnp.zeros((1,), dtype=jnp.float32)
     if det:
         assert det_perm is not None
-        gm, gc, gcol, gop = _det_reduce_rows_pallas(
-            res[n_grad_bufs], res[n_grad_bufs - 1], det_perm, gm, gc, gcol, gop, cdim=cdim
-        )
+        outs = [gm, gc, gcol, gop, *([gabs] if compute_absgrad else [])]
+        cols = [(0, 2, 0), (0, 2, 1), (1, 3, 0), (1, 3, 1), (1, 3, 2), (3, 1, 0)]
+        cols += [(2, cdim, c) for c in range(cdim)]
+        if compute_absgrad:
+            cols += [(4, 2, 0), (4, 2, 1)]
+        outs = _det_reduce_rows_pallas(res[n_grad_bufs], res[n_grad_bufs - 1], det_perm, outs, cols)
+        gm, gc, gcol, gop = outs[:4]
+        if compute_absgrad:
+            gabs = outs[4]
     if det_bg:
         bg_part = res[n_grad_bufs - 1 - int(det)].reshape(n_imgs, num_tiles_per_img, cdim)
         gbg = _fixed_order_sum(bg_part, axis=1).reshape(-1)
@@ -2535,24 +2549,22 @@ def _det_reduce_rows_pallas(
     rows_1d: Array,
     flags_1d: Array,
     perm: DetPerm,
-    gm: Array,
-    gc: Array,
-    gcol: Array,
-    gop: Array,
-    *,
-    cdim: int,
-) -> tuple[Array, Array, Array, Array]:
+    outs: list[Array],
+    cols: list[tuple[int, int, int]],
+) -> list[Array]:
     """Add each segment's flagged rows, in a fixed order, into the zero-initialized gradients.
 
-    ``_DET_GROUP`` lanes own one segment: lane ``s`` adds rows ``cum[i] + s``, ``+ _DET_GROUP``,
-    ... in order, and a fixed ``shfl.sync.down`` tree combines the lanes, so the sums do not
-    depend on scheduling. A row whose flag is zero was never written and is skipped. Gaussians
-    without a non-empty active segment keep their zero gradient.
+    A row holds ``len(cols)`` values. Column ``k``, with ``(i, stride, off) = cols[k]``, is added
+    into ``outs[i][g * stride + off]`` for the segment's Gaussian ``g``. ``_DET_GROUP`` lanes own
+    one segment: lane ``s`` adds the segment's rows ``s``, ``s + _DET_GROUP``, ... in order, and
+    a fixed ``shfl.sync.down`` tree combines the lanes, so the sums do not depend on scheduling.
+    A row whose flag is zero was never written and is skipped. Gaussians without a non-empty
+    active segment keep their zero gradient.
     """
-    n_row = 6 + cdim
+    n_row, n_out = len(cols), len(outs)
     n_seg = int(perm.ends.shape[0])
     if n_seg <= 0:
-        return gm, gc, gcol, gop
+        return list(outs)
     has_seg = perm.seg is not None
     group = _DET_GROUP
     segs_per_block = 256 // group
@@ -2561,11 +2573,11 @@ def _det_reduce_rows_pallas(
     n_in = len(in_arrays)
 
     def kernel(*refs):
-        in_refs, out_refs = refs[:n_in], refs[n_in + 4 : n_in + 8]
+        in_refs, out_refs = refs[:n_in], refs[n_in + n_out : n_in + 2 * n_out]
         bid_arg = mgpu_program_id(0)
 
         @plgpu.inline_mgpu(
-            arg_types=(*((_REF_RO,) * n_in), *((_REF_RW,) * 4), plgpu.Layout.WG_SPLAT),
+            arg_types=(*((_REF_RO,) * n_in), *((_REF_RW,) * n_out), plgpu.Layout.WG_SPLAT),
             return_type=(),
         )
         def _red(ctx, *ir_args):
@@ -2573,7 +2585,7 @@ def _det_reduce_rows_pallas(
             rows_ir, flags_ir, ends_ir = ir_args[:3]
             seg_ir = ir_args[3] if has_seg else None
             lim_ir = ir_args[n_in - 1]
-            gm_ir, gc_ir, gcol_ir, gop_ir = ir_args[n_in : n_in + 4]
+            out_irs = ir_args[n_in : n_in + n_out]
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
             f32 = ir.F32Type.get()
@@ -2661,33 +2673,27 @@ def _det_reduce_rows_pallas(
                 g = memref_d.load(seg_ir, [seg_c]) if seg_ir is not None else seg_c
                 gi = arith.index_cast(idx_ty, g) if seg_ir is not None else seg_c
 
-                def _st(ref: ir.Value, stride: int, off: int, val: ir.Value) -> None:
+                for val, (i, stride, off) in zip(acc, cols, strict=True):
                     ix = arith.muli(gi, arith.constant(idx_ty, stride)) if stride != 1 else gi
                     if off:
                         ix = arith.addi(ix, arith.constant(idx_ty, off))
-                    memref_d.store(val, ref, [ix])
-
-                _st(gm_ir, 2, 0, acc[0])
-                _st(gm_ir, 2, 1, acc[1])
-                for j in range(3):
-                    _st(gc_ir, 3, j, acc[2 + j])
-                _st(gop_ir, 1, 0, acc[5])
-                for c in range(cdim):
-                    _st(gcol_ir, cdim, c, acc[6 + c])
+                    memref_d.store(val, out_irs[i], [ix])
                 scf.yield_([])
 
         _red(*in_refs, *out_refs, bid_arg)
 
-    return mgpu_call(
-        kernel,
-        out_shape=tuple(jax.ShapeDtypeStruct(a.shape, jnp.float32) for a in (gm, gc, gcol, gop)),
-        grid=(pl.cdiv(n_seg, segs_per_block),),
-        num_threads=2,
-        input_output_aliases={n_in + i: i for i in range(4)},
-        compiler_params=_NO_REDUCE,
-        pdl_wait=True,
-        pdl_launch=True,
-    )(*in_arrays, gm, gc, gcol, gop)
+    return list(
+        mgpu_call(
+            kernel,
+            out_shape=tuple(jax.ShapeDtypeStruct(a.shape, jnp.float32) for a in outs),
+            grid=(pl.cdiv(n_seg, segs_per_block),),
+            num_threads=2,
+            input_output_aliases={n_in + i: i for i in range(n_out)},
+            compiler_params=_NO_REDUCE,
+            pdl_wait=True,
+            pdl_launch=True,
+        )(*in_arrays, *outs)
+    )
 
 
 def _det_perm_from_ids(
@@ -2757,11 +2763,10 @@ def _backward_3dgs_pallas(
     bg_alloc = n_imgs * cdim if has_bg else 1
     abs_alloc = m_alloc * 2 if compute_absgrad else 1
     fused = tile_size == 16 and cdim <= 8
-    if deterministic and (compute_absgrad or not fused):
+    if deterministic and not fused:
         raise NotImplementedError(
-            "deterministic rasterization supports 16x16 tiles, at most 8 channels per call "
-            f"and no absgrad; got tile_size={tile_size}, channels={cdim}, "
-            f"absgrad={compute_absgrad}"
+            "deterministic rasterization supports 16x16 tiles and at most 8 channels per call; "
+            f"got tile_size={tile_size}, channels={cdim}"
         )
 
     if n_isects == 0 and not has_bg:
@@ -3447,11 +3452,10 @@ def rasterize_3dgs_pallas(
     D = int(colors.shape[-1])
     M = int(opacities.size)
     n_isects = int(flatten_ids.shape[0])
-    if deterministic and (tile_size != 16 or D > 8 or (absgrad and absgrad_carrier is not None)):
+    if deterministic and (tile_size != 16 or D > 8):
         raise NotImplementedError(
             "rasterize_to_pixels(deterministic=True) on the Pallas backend supports "
-            f"tile_size=16, at most 8 channels and absgrad=False; got tile_size={tile_size}, "
-            f"channels={D}, absgrad={absgrad}"
+            f"tile_size=16 and at most 8 channels; got tile_size={tile_size}, channels={D}"
         )
     if n_imgs == 0 or image_width == 0 or image_height == 0 or TH == 0 or TW == 0:
         return (

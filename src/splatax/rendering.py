@@ -646,8 +646,8 @@ def rasterization(
 
     ``deterministic=True`` (a splatax extension) makes the gradients bitwise reproducible: the
     3DGS backward adds each Gaussian's per-tile gradients in a fixed order instead of with float
-    atomics. It renders one image per call and raises ``NotImplementedError`` for 3DGUT,
-    absgrad, sparse gradients and the distributed path.
+    atomics. It renders the cameras of one scene per call and raises ``NotImplementedError`` for
+    leading batch dimensions, 3DGUT, sparse gradients and the distributed path.
     """
     means = jnp.asarray(means)
     _means_sh = None if _means_sh is None else jnp.asarray(_means_sh)
@@ -705,23 +705,23 @@ def rasterization(
     n_imgs = B * local_C
     calc_comp = rasterize_mode == "antialiased"
     if deterministic:
-        # Several images per call, 3DGUT, absgrad, sparse gradients and the distributed path
-        # accumulate gradients with float atomics outside the 3DGS rasterizer.
+        # A batch of scenes, 3DGUT, sparse gradients and the distributed path accumulate
+        # gradients with float atomics outside the 3DGS rasterizer.
         unsupported = [
             name
             for name, on in (
                 ("with_ut", with_ut),
                 ("with_eval3d", with_eval3d),
-                ("absgrad", absgrad),
                 ("sparse_grad", sparse_grad),
                 ("distributed", distributed),
             )
             if on
         ]
-        if unsupported or n_imgs != 1:
+        if unsupported or B != 1:
             raise NotImplementedError(
-                "rasterization(deterministic=True) renders one image per call without with_ut, "
-                f"with_eval3d, absgrad, sparse_grad or distributed; got {n_imgs} images"
+                "rasterization(deterministic=True) renders the cameras of one scene per call, "
+                "without leading batch dimensions, with_ut, with_eval3d, sparse_grad or "
+                f"distributed; got batch shape {tuple(batch_shape)}"
                 + (f" and {', '.join(unsupported)}" if unsupported else "")
             )
         channel_chunk = min(channel_chunk, 8)  # every chunk takes the fused 3DGS backward
@@ -738,7 +738,125 @@ def rasterization(
             C = int(proj_viewmats.shape[-3])
             effective_packed = False
 
-    # 1. Projection
+    def _project_and_assemble(vms, ks, vms_rs, carrier, cols, extras, n_cams: int):
+        # 1. Projection
+        proj = _project_gaussians(
+            means=means,
+            quats=quats,
+            scales=scales,
+            covars=covars,
+            opacities=opacities,
+            proj_viewmats=vms,
+            proj_Ks=ks,
+            width=width,
+            height=height,
+            batch_shape=batch_shape,
+            B=B,
+            C=n_cams,
+            N=N,
+            eps2d=eps2d,
+            near_plane=near_plane,
+            far_plane=far_plane,
+            radius_clip=radius_clip,
+            effective_packed=effective_packed,
+            sparse_grad=sparse_grad,
+            calc_comp=calc_comp,
+            camera_model=camera_model,
+            with_ut=with_ut,
+            ut_params=ut_params,
+            radial_coeffs=radial_coeffs,
+            tangential_coeffs=tangential_coeffs,
+            thin_prism_coeffs=thin_prism_coeffs,
+            ftheta_coeffs=ftheta_coeffs,
+            lidar_coeffs=lidar_coeffs,
+            external_distortion_coeffs=external_distortion_coeffs,
+            rolling_shutter=rolling_shutter,
+            viewmats_rs=vms_rs,
+            global_z_order=global_z_order,
+            absgrad=absgrad,
+            means2d_grad_carrier=carrier,
+            compute_cam_grad=_compute_cam_grad,
+        )
+        b_ids, c_ids, g_ids, cam_radii, _, cam_depths = proj[:6]
+
+        # 2. Feature assembly
+        feats = _assemble_render_features(
+            means=(means if _means_sh is None else _means_sh),
+            proj_viewmats=vms,
+            viewmats_rs=vms_rs,
+            colors=cols,
+            sh_degree=sh_degree,
+            extra_signals=extras,
+            extra_signals_sh_degree=extra_signals_sh_degree,
+            depths=cam_depths,
+            valid_gauss=jnp.all(cam_radii > 0, axis=-1),
+            render_mode=render_mode,
+            batch_shape=batch_shape,
+            C=n_cams,
+            N=N,
+            effective_packed=effective_packed,
+            batch_ids=b_ids,
+            camera_ids=c_ids,
+            gaussian_ids=g_ids,
+            skip_shN_grad=_skip_shN_grad,
+            compute_cam_grad=_compute_cam_grad,
+            defer_sh_bwd=_defer_sh_bwd,
+        )
+        return proj, feats
+
+    if deterministic and C > 1:
+        # The projection and SH backward passes add a Gaussian's gradients from the cameras of
+        # one call with atomics. Projecting and shading each camera in a call of its own leaves
+        # one term per Gaussian there, and autodiff adds the cameras' terms in a fixed order.
+        cam_ax = len(batch_shape)  # camera axis of the dense arrays (one scene: B == 1)
+
+        def _cam(x, c: int, ndim: int):
+            """Camera ``c`` of ``x`` when ``x`` has a camera axis, i.e. ``ndim`` dimensions."""
+            if x is None:
+                return None
+            if isinstance(x, tuple):
+                return tuple(_cam(e, c, ndim) for e in x)
+            return jax.lax.slice_in_dim(x, c, c + 1, axis=cam_ax) if x.ndim == ndim else x
+
+        carrier_all = (
+            None
+            if means2d_grad_carrier is None
+            else jnp.asarray(means2d_grad_carrier).reshape(*batch_shape, C, N, 2)
+        )
+        col_ndim = cam_ax + (4 if sh_degree is not None else 3)
+        ext_ndim = cam_ax + (4 if extra_signals_sh_degree is not None else 3)
+        parts = [
+            _project_and_assemble(
+                _cam(proj_viewmats, c, cam_ax + 3),
+                _cam(proj_Ks, c, cam_ax + 3),
+                _cam(viewmats_rs, c, cam_ax + 3),
+                _cam(carrier_all, c, cam_ax + 3),
+                _cam(colors, c, col_ndim),
+                _cam(extra_signals, c, ext_ndim),
+                1,
+            )
+            for c in range(C)
+        ]
+        # Packed outputs list each camera's entries in turn, as one call orders them for B == 1.
+        cat_ax = 0 if effective_packed else cam_ax
+        proj_out = [
+            None if p0 is None else jnp.concatenate([p[i] for p, _ in parts], axis=cat_ax)
+            for i, p0 in enumerate(parts[0][0])
+        ]
+        if effective_packed:
+            proj_out[1] = jnp.concatenate([p[1] + c for c, (p, _) in enumerate(parts)])
+        features = jnp.concatenate([f[0] for _, f in parts], axis=cat_ax)
+        color_dim, extra_dim = parts[0][1][1:]
+    else:
+        proj_out, (features, color_dim, extra_dim) = _project_and_assemble(
+            proj_viewmats,
+            proj_Ks,
+            viewmats_rs,
+            means2d_grad_carrier,
+            colors,
+            extra_signals,
+            C,
+        )
     (
         batch_ids,
         camera_ids,
@@ -749,67 +867,7 @@ def rasterization(
         conics,
         proj_opacities,
         abs_carrier,
-    ) = _project_gaussians(
-        means=means,
-        quats=quats,
-        scales=scales,
-        covars=covars,
-        opacities=opacities,
-        proj_viewmats=proj_viewmats,
-        proj_Ks=proj_Ks,
-        width=width,
-        height=height,
-        batch_shape=batch_shape,
-        B=B,
-        C=C,
-        N=N,
-        eps2d=eps2d,
-        near_plane=near_plane,
-        far_plane=far_plane,
-        radius_clip=radius_clip,
-        effective_packed=effective_packed,
-        sparse_grad=sparse_grad,
-        calc_comp=calc_comp,
-        camera_model=camera_model,
-        with_ut=with_ut,
-        ut_params=ut_params,
-        radial_coeffs=radial_coeffs,
-        tangential_coeffs=tangential_coeffs,
-        thin_prism_coeffs=thin_prism_coeffs,
-        ftheta_coeffs=ftheta_coeffs,
-        lidar_coeffs=lidar_coeffs,
-        external_distortion_coeffs=external_distortion_coeffs,
-        rolling_shutter=rolling_shutter,
-        viewmats_rs=viewmats_rs,
-        global_z_order=global_z_order,
-        absgrad=absgrad,
-        means2d_grad_carrier=means2d_grad_carrier,
-        compute_cam_grad=_compute_cam_grad,
-    )
-
-    # 2. Feature assembly
-    features, color_dim, extra_dim = _assemble_render_features(
-        means=(means if _means_sh is None else _means_sh),
-        proj_viewmats=proj_viewmats,
-        viewmats_rs=viewmats_rs,
-        colors=colors,
-        sh_degree=sh_degree,
-        extra_signals=extra_signals,
-        extra_signals_sh_degree=extra_signals_sh_degree,
-        depths=depths,
-        valid_gauss=jnp.all(radii > 0, axis=-1),
-        render_mode=render_mode,
-        batch_shape=batch_shape,
-        C=C,
-        N=N,
-        effective_packed=effective_packed,
-        batch_ids=batch_ids,
-        camera_ids=camera_ids,
-        gaussian_ids=gaussian_ids,
-        skip_shN_grad=_skip_shN_grad,
-        compute_cam_grad=_compute_cam_grad,
-        defer_sh_bwd=_defer_sh_bwd,
-    )
+    ) = proj_out
     total_ch = int(features.shape[-1])
     # The caller of a deferred SH backward pass needs the clamped colors for the clamp mask.
     sh_colors = (

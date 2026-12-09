@@ -13,8 +13,9 @@
   - Pallas 光栅化反向不再使用浮点原子加法累加梯度。每个瓦片-高斯相交对将其梯度写入按高斯分段的缓冲区中的一行，再由归约核函数按固定顺序对各段求和；背景颜色梯度先逐瓦片求部分和，再按固定顺序求和。
   - 瓦片相交直接提供行布局，因为其基数排序以排序前的下标作为负载；未提供该布局时，光栅化器使用 XLA 构建。
   - 相同输入下，梯度与训练结果均逐位一致。在 RTX 5090 上以 1280×720 分辨率训练 30 万个高斯时，每个训练步的 GPU 时间增加约 8%（由 1.30 ms 增至 1.41 ms）。
-  - 在 `Trainer` 中，该模式覆盖相机位姿优化（`pose_opt`）与 PPISP 后处理模块；在 GPU 上，深度损失的反向传播是 XLA scatter-add，因此还需设置 `XLA_FLAGS=--xla_gpu_deterministic_ops=true`。
-  - 每次调用渲染多张图像、3DGUT、`absgrad`、`sparse_grad` 与 `distributed`，以及 `Trainer` 中的 2DGS 模式与双边网格暂不支持，会抛出异常。
+  - 在 `Trainer` 中，该模式覆盖相机位姿优化（`pose_opt`）、PPISP 后处理模块、`absgrad` 以及每步多个相机的训练；在 GPU 上，深度损失的反向传播是 XLA scatter-add，因此还需设置 `XLA_FLAGS=--xla_gpu_deterministic_ops=true`。
+  - 每次调用可渲染同一场景的多个相机：投影与 SH 求值逐相机执行，使每个高斯来自各相机的梯度按固定顺序相加。packed 模式下，`DefaultStrategy` 按相机累加二维梯度统计量；PPISP 参数与位姿嵌入在同一图像或相机于一个批次中出现多次时，也按固定顺序累加其梯度。
+  - 前导批次维度（一次调用渲染多个场景）、3DGUT、`sparse_grad` 与 `distributed`，以及 `Trainer` 中的 2DGS 模式与双边网格暂不支持，会抛出异常。
   - `test_orbax_checkpoint_save_and_resume_exact_parity` 改为在确定性模式下训练并逐位比较参数；此前该测试因原子加法的不确定性而间歇性失败。
 
 ### 性能优化
@@ -27,7 +28,7 @@
   - LiDAR、稀疏瓦片、瓦片相交与 `SelectiveAdam`：消除 LiDAR 中的 `divf` 常量，将 LiDAR 初始化升级为 Blackwell `v8` 访存、四元数预取升级为 `v4`，稀疏反向中的 `1/(1-alpha)` 改用 `rcp.approx`，稀疏 `means2d` 预取向量化为 `v2`，在密集贡献高斯查询中启用 planar-snake 调度，并启用 PDL。
 
 ### 修复
-- **相机梯度与融合 L1+SSIM 损失值不再依赖原子加法的执行顺序**。3DGS 投影反向与 SH 反向改为按块写出相机梯度的部分和，融合损失核函数改为每个瓦片写出一份部分损失，再按固定顺序求和，与是否设置 `deterministic=True` 无关。packed 投影此前把每个高斯的相机梯度逐一原子加到同一个 float 上：30 万个高斯时，其相对 float64 参考值的误差为 5.4e-4，现为 7.2e-8。
+- **相机梯度与融合 L1+SSIM 损失值不再依赖原子加法的执行顺序**。3DGS 投影反向与 SH 反向改为按块写出相机梯度的部分和，融合损失核函数改为每个瓦片写出一份部分损失，再按固定顺序求和，与是否设置 `deterministic=True` 无关。packed 投影此前把每个高斯的相机梯度逐一原子加到同一个 float 上：30 万个高斯时，其相对 float64 参考值的误差为 5.4e-4，现为 7.2e-8。packed 模式下，SH 求值对相机原点的梯度此前由 XLA scatter-add 累加，现同样按固定顺序求和。
 - **安装包不再附带仅限非商业用途的 LiteGS 许可证，所有 Python 源文件均已注明许可证**。`src/splatax/kernels/LICENSE.LiteGS` 已不覆盖任何现有代码：CuTe 融合 L1+SSIM 损失移植自 MIT 许可的 fused-ssim 核函数（AMD-Ecosystem 分支，提交 `d3213b4`），其许可声明保留在 `LICENSE.fused_ssim` 中；改编自 LiteGS 的代码已在 v0.1.0 之前移除。仓库中的所有 Python 文件现均带有 SPDX 版权与许可证声明；包含 `gsplat` 模块代码或文本的文件按 Apache-2.0 的要求保留相应模块的版权声明。
 
 ### 文档

@@ -29,6 +29,42 @@ def _fixed_order_sum(x: Array, axis: int) -> Array:
     return jax.lax.index_in_dim(x, 0, axis, keepdims=False)
 
 
+def _take_fixed_order(table: Array, idx: Array) -> Array:
+    """``table[idx]`` along the first axis, with a bitwise-reproducible gradient.
+
+    The gradient of a gather is a scatter-add, which on GPU adds the gradients of a row picked
+    more than once in no fixed order. Here each row adds its picks with ``_fixed_order_sum``.
+    The backward pass costs ``idx.size * table.size`` operations, so this is meant for small
+    batches of picks from small tables, such as per-image or per-camera parameters. Indices
+    follow NumPy-style indexing: negative ones count from the end, and out-of-range ones are
+    clamped, as ``table[idx]`` does in JAX.
+    """
+    n = table.shape[0]
+    idx = jnp.asarray(idx, dtype=jnp.int32)
+    return _take_rows_fixed_order(table, jnp.clip(jnp.where(idx < 0, idx + n, idx), 0, n - 1))
+
+
+@jax.custom_vjp
+def _take_rows_fixed_order(table: Array, idx: Array) -> Array:
+    return table[idx]
+
+
+def _take_rows_fixed_order_fwd(table: Array, idx: Array):
+    return table[idx], (table, idx)
+
+
+def _take_rows_fixed_order_bwd(res, g: Array):
+    table, idx = res
+    flat = idx.reshape(-1)
+    g_flat = g.reshape(flat.shape[0], 1, *table.shape[1:])
+    hit = flat[:, None] == jnp.arange(table.shape[0], dtype=flat.dtype)
+    hit = hit.reshape(*hit.shape, *([1] * (table.ndim - 1)))
+    return _fixed_order_sum(jnp.where(hit, g_flat, jnp.zeros_like(g_flat)), axis=0), None
+
+
+_take_rows_fixed_order.defvjp(_take_rows_fixed_order_fwd, _take_rows_fixed_order_bwd)
+
+
 def _numerically_stable_norm2(x: Array, y: Array) -> Array:
     """Compute sqrt(x^2 + y^2) without intermediate overflow/underflow."""
     abs_x = jnp.abs(x)
