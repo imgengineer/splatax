@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Two-stage coarse-to-fine training scheduler matching gsplat.training.schedulers."""
 
 from __future__ import annotations

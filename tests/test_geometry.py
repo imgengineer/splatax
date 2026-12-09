@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for splatax.geometry (xyzw quaternions and SE(3) poses/trajectories) and _math."""
 
 from __future__ import annotations

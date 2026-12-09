@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """COLMAP scene, camera, sparse point-cloud, and sparse depth loader.
 
 Supports both binary (``.bin``) and text (``.txt``) COLMAP reconstructions with

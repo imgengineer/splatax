@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for sparse tile rendering, contributing Gaussian queries, and index-range ops."""
 
 from __future__ import annotations

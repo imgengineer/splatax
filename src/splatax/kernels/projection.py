@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """CuTe DSL GPU Fused 3DGS Projection (pinhole & ortho) forward & backward kernels."""
 
 from __future__ import annotations

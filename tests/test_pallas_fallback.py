@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for Pallas -> CuTe -> Pure JAX fallback dispatch and Pallas GPU parity."""
 
 from __future__ import annotations

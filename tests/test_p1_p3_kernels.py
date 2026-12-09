@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """P1.3 GPU kernel & inference optimization tests (packed proj, FP16 SH, sparse/IDs, HiGS macro-tile)."""
 
 from __future__ import annotations

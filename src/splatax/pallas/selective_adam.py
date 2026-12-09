@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Pallas Mosaic GPU SelectiveAdam (single-tensor and fused 6-tensor + trainer tail) kernels."""
 
 from __future__ import annotations

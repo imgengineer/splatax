@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Stable radix sort of the emitted (tile, Gaussian) pairs by tile.
 
 The pair arena has a fixed capacity, but only its first pair_count entries

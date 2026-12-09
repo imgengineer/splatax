@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """``jax.jit`` contract of the functional API: pair-arena overflow reporting and ``packed``."""
 
 from __future__ import annotations

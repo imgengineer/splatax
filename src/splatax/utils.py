@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """General geometry, depth, and serialization helpers matching gsplat.utils."""
 
 from __future__ import annotations

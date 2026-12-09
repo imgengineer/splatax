@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Copyright 2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """CuTe DSL GPU tile intersection (AABB + AccuTile), depth-first radix sort & offset encode."""
 
 from __future__ import annotations

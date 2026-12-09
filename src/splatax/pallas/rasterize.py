@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Pallas Mosaic GPU 3DGS tile-sorted forward & analytical backward rasterizer."""
 
 from __future__ import annotations

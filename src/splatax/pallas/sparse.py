@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Pallas Mosaic GPU sparse rasterization, contributing-Gaussian queries, and index-range kernels."""
 
 from __future__ import annotations

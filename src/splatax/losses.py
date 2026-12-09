@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Loss functions, reductions, and schedulers matching gsplat.losses."""
 
 from __future__ import annotations

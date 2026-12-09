@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """XLA-fused Gaussian regularization losses as a Flax NNX Module matching gsplat.losses_fused."""
 
 from __future__ import annotations

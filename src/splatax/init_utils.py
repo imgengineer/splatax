@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """SfM-free Gaussian initialization utilities matching gsplat.init_utils."""
 
 from __future__ import annotations

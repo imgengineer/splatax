@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Browse a Gaussian PLY model with viser and the splatax rasterizer."""
 
 from __future__ import annotations

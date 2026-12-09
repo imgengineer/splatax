@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Pure-JAX implementations of gsplat 2DGS (surfel) projection and rasterization."""
 
 from __future__ import annotations

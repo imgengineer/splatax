@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """CuTe DSL GPU kernels for splatax (gsplat 1.6.0 exact semantics)."""
 
 from __future__ import annotations

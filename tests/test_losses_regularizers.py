@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for losses, fused_l1_ssim_loss (CuTe vs JAX), FusedGaussianLosses, and regularizers."""
 
 from __future__ import annotations

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """CuTe DSL GPU Spherical Harmonics (degrees 0..4) forward & backward kernels."""
 
 from __future__ import annotations

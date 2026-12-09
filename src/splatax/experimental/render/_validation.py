@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Shared request validation and single-camera normalization for inference renderers."""
 
 from __future__ import annotations

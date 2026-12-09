@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Quaternion operators in xyzw [qx, qy, qz, qw] convention matching gsplat.geometry."""
 
 from __future__ import annotations

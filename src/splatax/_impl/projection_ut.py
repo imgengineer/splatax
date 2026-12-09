@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Pure-JAX Unscented Transform (3DGUT) projection matching gsplat's _torch_impl_ut.py."""
 
 from __future__ import annotations

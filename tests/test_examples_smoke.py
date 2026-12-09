@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """End-to-end synthetic smoke tests for user-facing scripts under ``examples/``."""
 
 from __future__ import annotations

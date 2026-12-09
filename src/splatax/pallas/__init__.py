@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Pallas Mosaic GPU backend kernels for splatax (Priority 1 on Hopper/Blackwell sm_90+)."""
 
 from __future__ import annotations

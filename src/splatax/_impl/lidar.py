@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Pure-JAX LiDAR tile intersection matching gsplat.cuda._torch_impl_lidar."""
 
 from __future__ import annotations

@@ -28,6 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **Camera gradients and the fused L1+SSIM loss value no longer depend on the order of atomic additions.** The 3DGS projection backward and the SH backward write per-block partial sums of the camera gradients, and the fused loss kernel writes one partial loss per tile; the partials are then added in a fixed order, with or without `deterministic=True`. The packed projection previously added the camera gradient of every Gaussian atomically into a single float: for 300,000 Gaussians its relative error against a float64 reference was 5.4e-4, and is now 7.2e-8.
+- **The package no longer ships the non-commercial LiteGS license, and every Python source file now states its license.** `src/splatax/kernels/LICENSE.LiteGS` no longer covered any code: the CuTe fused L1+SSIM loss is a port of the MIT-licensed fused-ssim kernels (AMD-Ecosystem fork, commit `d3213b4`), whose notice remains in `LICENSE.fused_ssim`, and the code adapted from LiteGS was removed before v0.1.0. Every Python file in the repository now carries SPDX copyright and license headers; files that contain code or text from `gsplat` modules retain those modules' copyright notices, as Apache-2.0 requires.
 
 ### Documentation
 - Revised the Chinese and English READMEs, changelogs, Sphinx documentation, and evaluation reports for a formal written register, synchronized the two language editions, and unified the terminology.

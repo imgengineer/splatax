@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """P3 tests: variable-length distributed collectives, multi-process CLI, cutlass vmap/shard_map, K-means memory, compressed PLY reload, and packaging."""
 
 from __future__ import annotations

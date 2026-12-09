@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for 3DGS rendering: CuTe vs JAX parity, all RenderModes, absgrad, JIT, BucketedSplats."""
 
 from __future__ import annotations

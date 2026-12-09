@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Pure-JAX 3DGUT world-space ray-Gaussian (Eval3D) rasterizer with exact custom_vjp."""
 
 from __future__ import annotations

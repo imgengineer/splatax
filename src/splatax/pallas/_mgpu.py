@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Shared Pallas Mosaic GPU primitives, OOB-safe GMEM access, SMEM helpers & aliased dispatch."""
 
 from __future__ import annotations

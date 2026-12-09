@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """CuTe DSL selective Adam kernels (single-tensor, fused-6, forward prep, and trainer tail)."""
 
 from __future__ import annotations

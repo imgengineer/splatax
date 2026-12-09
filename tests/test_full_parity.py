@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Comprehensive parity tests for API exports, SH3 32B/16B codec, distributed
 rasterization, full @jax.jit compilation, CuTe GPU kernels, and JAX/NNX examples.
 """

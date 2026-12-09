@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Shared CuTe DSL primitives and mathematical constants used across GPU kernels."""
 
 from __future__ import annotations

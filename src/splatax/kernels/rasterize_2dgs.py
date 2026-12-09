@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """CuTe DSL 2DGS tile-sorted forward & backward surfel rasterizer with AoS cp.async."""
 
 from __future__ import annotations

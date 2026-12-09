@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for 2DGS projection, rasterization, normals, distloss finite-diff gradients, and accumulate_2dgs."""
 
 from __future__ import annotations

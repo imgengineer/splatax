@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """3DGS-MCMC densification & relocation strategy matching gsplat.strategy.mcmc."""
 
 from __future__ import annotations

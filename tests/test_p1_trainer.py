@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """P1.2 Trainer MCMC bucketing fusion, bounded JIT cache, and async Grain train() tests."""
 
 from __future__ import annotations

@@ -1,6 +1,12 @@
-"""CuTe port of LiteGS fused_ssim/ssim.cu's L1 + SSIM loss and image gradient.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2025 Rahul Goel and fused-ssim contributors
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0 AND MIT
 
-The source's MIT notice is in LICENSE.fused_ssim. Images use HWC layout.
+"""CuTe port of fused-ssim's fused L1 + SSIM loss and image gradient kernels.
+
+The source is the fusedl1ssim_loss kernels of ssim.cu in the AMD-Ecosystem fork
+of fused-ssim (branch moat-port, commit d3213b4). Its MIT notice is in
+LICENSE.fused_ssim. Images use HWC layout.
 
 The source runs two kernels: one writes per-pixel losses and SSIM partial
 derivatives, the other blurs those partials into the image gradient. Here one
@@ -361,7 +367,7 @@ def _launch(
 def fused_loss_and_grad(
     prediction: chex.Array, target: chex.Array
 ) -> tuple[chex.Array, chex.Array]:
-    """Mean LiteGS L1+SSIM and its image gradient (weight 0.2).
+    """Mean fused-ssim L1+SSIM loss and its image gradient (weight 0.2).
 
     Prediction is float32; target is normalized float32 or uint8 RGB.
     Uint8 targets are normalized while loading tiles, without a full-image

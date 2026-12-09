@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Regression tests covering P0 correctness fixes across optimizers, rendering, Trainer, and examples."""
 
 from __future__ import annotations

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Dataset utilities and COLMAP camera containers for splatax."""
 
 from __future__ import annotations

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Parameter/optimizer/state topology mutation ops matching gsplat.strategy.ops."""
 
 from __future__ import annotations

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Varying-manual-axes (VMA) typing for the ``custom_vjp`` operators of all three backends.
 
 Inside ``jax.shard_map(check_vma=True)`` every value records the mesh axes it varies over.

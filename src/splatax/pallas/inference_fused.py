@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Zero-unpack Pallas Mosaic GPU fused inference kernels for GaussianInferenceScene & Renderer.
 
 Implements the three fused inference operators using native Pallas Mosaic GPU inline MLIR/PTX:

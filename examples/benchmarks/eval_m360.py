@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Reproducible Mip-NeRF 360 evaluation suite matching gsplat's eval.html tables.
 
 Runs isolated train and eval subprocesses per scene across:

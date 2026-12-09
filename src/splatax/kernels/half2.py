@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """PTX half2 and explicitly rounded float32 operations used by the CuTe kernels."""
 
 import cutlass.cute as cute

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """SelectiveAdam matching gsplat.optimizers.SelectiveAdam (Optax + Flax NNX + CuTe)."""
 
 from __future__ import annotations

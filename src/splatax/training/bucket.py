@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Optional capacity bucketing to minimize XLA JIT recompilation during dynamic densification.
 
 Variable-length [..., N, ...] splat arrays are transparently padded to the next

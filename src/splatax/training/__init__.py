@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Training utilities, schedulers, capacity bucketing, checkpoints, and Flax NNX trainer."""
 
 from .bucket import (

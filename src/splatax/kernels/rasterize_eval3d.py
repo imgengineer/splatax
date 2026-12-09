@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """CuTe DSL Eval3D world-space ray-Gaussian rasterizer with AoS cp.async & SMEM warp-merge."""
 
 from __future__ import annotations

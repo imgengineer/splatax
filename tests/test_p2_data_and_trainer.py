@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
 """P2 tests: COLMAP all-camera/normalize/depth, EndoNeRF, Orbax checkpoints, metrics, pose/appearance opt, benchmarks."""
 
 from __future__ import annotations
