@@ -584,6 +584,92 @@ print("JAX_VMA_OK")
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.parametrize("first_call", ["3dgut", "fused_loss"])
+def test_cute_shard_map_vma_independent_of_import_order(first_call):
+    """CuTe kernel outputs vary over the mesh axis even in the first CuTe call of a process.
+
+    The cutlass_call typing rules are installed once per process, when a kernel module imports
+    ``splatax.kernels._common``. Each case starts a fresh interpreter whose first CuTe kernel
+    comes from a module that uses no helper from ``_common``: the 3DGUT projection, whose
+    outputs also feed tile intersection, or the fused L1+SSIM loss.
+    """
+    if not _cute_available():
+        pytest.skip("cute GPU backend required")
+    script = """
+import sys
+
+import jax
+import jax.numpy as jnp
+from jax.sharding import PartitionSpec as P
+
+from splatax import rasterization
+from splatax.distributed import create_device_mesh
+
+mesh = create_device_mesh("dp")
+untyped = []
+
+
+def check(tree):
+    untyped.extend(
+        jax.tree_util.keystr(path)
+        for path, x in jax.tree_util.tree_leaves_with_path(tree)
+        if isinstance(x, jax.Array) and "dp" not in jax.typeof(x).mat.varying
+    )
+
+
+if sys.argv[1] == "3dgut":
+    N, C, W, H = 32, 2, 32, 32
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(9), 5)
+    means = jax.random.uniform(k1, (N, 3), minval=-0.5, maxval=0.5).at[:, 2].set(3.0)
+    quats = jax.random.normal(k2, (N, 4))
+    quats = quats / jnp.linalg.norm(quats, axis=-1, keepdims=True)
+    scales = jax.random.uniform(k3, (N, 3), minval=0.04, maxval=0.08)
+    opas = jax.random.uniform(k4, (N,), minval=0.5, maxval=0.9)
+    sh = jax.random.uniform(k5, (N, 4, 3), minval=-0.3, maxval=0.3)
+    vms = jnp.broadcast_to(jnp.eye(4, dtype=jnp.float32), (C, 4, 4))
+    Ks = jnp.broadcast_to(
+        jnp.array([[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]], dtype=jnp.float32),
+        (C, 3, 3),
+    )
+    args = (means, quats, scales, opas, sh, vms, Ks)
+
+    def body(*a):
+        rgb, alpha, meta = rasterization(
+            *a, W, H, sh_degree=1, packed=False, with_ut=True, with_eval3d=True
+        )
+        check((rgb, alpha, meta))
+        return jax.lax.psum(jnp.sum(rgb), "dp")
+
+else:
+    from splatax.kernels.fused_loss import fused_loss_and_grad
+
+    k1, k2 = jax.random.split(jax.random.PRNGKey(0))
+    args = (jax.random.uniform(k1, (32, 32, 3)), jax.random.uniform(k2, (32, 32, 3)))
+
+    def body(p, t):
+        loss, grad = fused_loss_and_grad(p, t)
+        check((loss, grad))
+        return jax.lax.psum(loss, "dp")
+
+
+# Every input varies over "dp", so every output must too.
+specs = (P("dp"),) * len(args)
+jax.make_jaxpr(jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=P()))(*args)
+assert not untyped, f"outputs typed as identical on every device: {untyped}"
+print("CUTE_VMA_OK")
+"""
+    env = os.environ.copy()
+    env["SPLATAX_BACKEND"] = "cute"
+    env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+    proc = subprocess.run(
+        [sys.executable, "-c", script, first_call], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "CUTE_VMA_OK" in proc.stdout
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("backend", [pytest.param("cute", marks=pytest.mark.cute), "pallas"])
 def test_vmap_value_and_grad_gpu(monkeypatch, backend):
     """GPU kernels support jax.vmap(jax.value_and_grad(...)) for 3DGS and 2DGS."""

@@ -309,7 +309,7 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 | **Scene, Sensors & Extensions** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`, `GaussianInferenceRenderer`, SE(3) geometry & camera/LiDAR models, PLY/SPLAT/PNG export & compression, Viser viewer, dynamic 4DGS (G-SHARP), and profiling |
 
 ```bash
-# Full test suite (372 tests, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
+# Full test suite (374 tests, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
 # CPU test subset (193 tests, run by GitHub Actions CI; the 21 GPU kernel regression tests among them are skipped automatically on CPU)

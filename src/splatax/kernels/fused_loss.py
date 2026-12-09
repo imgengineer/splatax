@@ -37,6 +37,13 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.memory import SmemAllocator
 
 from . import half2 as h
+from ._common import install_cutlass_jax_rules
+
+# Install the JAX rules for cutlass_call before this module binds a kernel. Under
+# jax.shard_map, its outputs are otherwise typed as identical on every device. The other
+# kernel modules install them by importing helpers from _common; this one imports none.
+install_cutlass_jax_rules()
+
 
 _GAUSS = (
     0.001028380123898387,
