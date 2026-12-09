@@ -632,7 +632,7 @@ def _resize_image_folder_png(src_dir: Path, dst_dir: Path, factor: int) -> Path:
 
 
 class ColmapParser:
-    """Full COLMAP parser matching upstream ``gsplat/examples/datasets/colmap.py:Parser``.
+    """Full COLMAP parser matching ``gsplat/examples/datasets/colmap.py:Parser``.
 
     Features:
 
@@ -979,7 +979,7 @@ class ColmapDataset:
     ) -> None:
         """Decode and undistort every image in this split once into compact ``uint8`` Host RAM.
 
-        Matches upstream ``gsplat``'s ``Dataset.preload_images(num_workers=4)``. When
+        Matches ``gsplat``'s ``Dataset.preload_images(num_workers=4)``. When
         ``pin_memory=True`` on CUDA GPUs, stores the decoded ``uint8`` buffers in
         ``pinned_host`` memory (zero GPU VRAM, ~4-5x faster PCIe DMA).
         """

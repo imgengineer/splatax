@@ -4,7 +4,7 @@
 
 """NCore v4 dataset parser, Grain-compatible lazy dataset, and LiDAR GT loader.
 
-Mirrors upstream ``gsplat``'s ``examples/datasets/ncore.py`` and
+Mirrors ``gsplat``'s ``examples/datasets/ncore.py`` and
 ``examples/av_trainer.py`` LiDAR helpers while running natively on NumPy, JAX,
 PIL, and Grain with zero PyTorch or OpenCV dependencies. The NVIDIA ``ncore``
 SDK is imported lazily so ``splatax`` remains usable without it installed.
@@ -275,7 +275,7 @@ def _is_within_3d_bbox_np(points: np.ndarray, bbox: np.ndarray) -> np.ndarray:
 
 
 class NCoreParser:
-    """NCore v4 multi-sensor sequence parser matching upstream ``gsplat`` conventions.
+    """NCore v4 multi-sensor sequence parser matching ``gsplat`` conventions.
 
     Eagerly parses sequence metadata, sensor intrinsics, start/end camera poses,
     optional ego masks, point-cloud initialization points, and optional rigid
@@ -415,7 +415,7 @@ class NCoreParser:
         return out
 
     def _ncore_world_to_scene_poses(self, T_poses_world: np.ndarray) -> np.ndarray:
-        """Compatibility alias matching upstream ``gsplat``'s ``NCoreParser``."""
+        """Compatibility alias matching ``gsplat``'s ``NCoreParser``."""
         return self.world_to_scene_poses(T_poses_world, apply_normalization=False)
 
     # ------------------------------------------------------------------

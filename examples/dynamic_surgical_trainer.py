@@ -4,7 +4,7 @@
 
 """Dynamic 4DGS surgical scene trainer in JAX + Flax NNX.
 
-Port of upstream ``examples/dynamic_surgical_trainer.py`` (G-SHARP recipe) wiring:
+Port of ``gsplat/examples/dynamic_surgical_trainer.py`` (G-SHARP recipe) wiring:
 - :func:`splatax.init_utils.multi_frame_depth_unprojection` & ``knn_scale_init``
 - :class:`splatax.contrib.dynamic.HexPlaneField` + ``DeformNetwork``
 - :class:`splatax.contrib.dynamic.DynamicStrategy`

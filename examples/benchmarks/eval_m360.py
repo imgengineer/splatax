@@ -32,7 +32,7 @@ SCENE_FACTORS: dict[str, int] = {
     "stump": 4,
 }
 
-# Benchmark configurations matching upstream gsplat/docs/source/tests/eval.rst
+# Benchmark configurations matching gsplat/docs/source/tests/eval.rst
 CONFIGS: dict[str, dict[str, Any]] = {
     "default": {
         "label": "default settings",
@@ -226,7 +226,7 @@ CONFIGS: dict[str, dict[str, Any]] = {
     },
 }
 
-# Reference numbers from upstream gsplat docs/source/tests/eval.rst
+# Reference numbers from gsplat's docs/source/tests/eval.rst
 GSPLAT_REF_3DGS: dict[str, dict[str, dict[str, float]]] = {
     "mem_gb": {
         "inria-7k": {

@@ -4,7 +4,7 @@
 
 """Multi-camera autonomous driving trainer with splatax (JAX + Flax NNX).
 
-Port of upstream ``gsplat/examples/av_trainer.py`` supporting:
+Port of ``gsplat/examples/av_trainer.py`` supporting:
 - **NCore v4** multi-camera captures (FTheta / Fisheye / Pinhole with 3DGUT),
   ego/frame masking, optional rigid dynamic tracks, and native structured
   spinning LiDAR rendering supervision (``camera_model="lidar"`` with

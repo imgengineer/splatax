@@ -904,7 +904,7 @@ def rasterization(
         else None
     )
 
-    # Capture rank-local pre-scatter metadata (matches upstream Rendering.cpp)
+    # Capture rank-local pre-scatter metadata (matches gsplat's Rendering.cpp)
     meta_n_cameras = C
     meta_radii, meta_means2d, meta_depths, meta_conics, meta_opacities = (
         radii,

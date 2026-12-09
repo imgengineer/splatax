@@ -4,7 +4,7 @@
 
 """EndoNeRF surgical RGB-D + tool-mask dataset loader (pure NumPy / JAX).
 
-Faithful JAX / NumPy port of upstream ``gsplat/examples/datasets/endonerf.py``.
+Faithful JAX / NumPy port of ``gsplat/examples/datasets/endonerf.py``.
 Expected on-disk directory layout (``dataset_type="endonerf"``)::
 
     <data_dir>/

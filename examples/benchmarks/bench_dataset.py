@@ -3,7 +3,7 @@
 
 """Reproducible dataset evaluation benchmark runner (Mip-NeRF 360 / COLMAP / synthetic).
 
-Python counterpart to upstream ``gsplat/examples/benchmarks/{basic,mcmc,basic_2dgs,3dgut/mcmc}.sh``:
+Python counterpart to ``gsplat/examples/benchmarks/{basic,mcmc,basic_2dgs,3dgut/mcmc}.sh``:
 trains one or more COLMAP scenes across ``3dgs`` / ``2dgs`` / ``3dgut``, saves Orbax checkpoints,
 evaluates validation PSNR / SSIM / LPIPS (and optional color-corrected metrics), and writes
 per-scene JSON stats plus an aggregated Markdown summary table.

@@ -4,7 +4,7 @@
 
 """Interactive Viser viewer for 3DGS, 2DGS, 3DGUT, and compressed Inference scenes.
 
-Unifies upstream ``simple_viewer.py``, ``simple_viewer_2dgs.py``, and
+Unifies gsplat's ``simple_viewer.py``, ``simple_viewer_2dgs.py``, and
 ``simple_viewer_3dgut.py`` on JAX + CuTe DSL + Viser.
 
 Usage:

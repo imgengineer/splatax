@@ -197,7 +197,7 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
             rgb_pred = renders[..., :3]
             loss = fused_l1_ssim_loss(rgb_pred, target_rgb, ssim_lambda=cfg.ssim_lambda)
             if use_normal:
-                # 1 - dot(n_render, n_surf) matching upstream 2DGS normal consistency
+                # 1 - dot(n_render, n_surf) matching gsplat's 2DGS normal consistency
                 n_dot = jnp.sum(normals * jax.lax.stop_gradient(surf_normals), axis=-1)
                 loss = loss + cfg.normal_lambda * jnp.mean(1.0 - n_dot)
             if use_dist and render_distort is not None:

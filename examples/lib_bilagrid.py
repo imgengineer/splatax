@@ -4,7 +4,7 @@
 
 """Standalone Flax NNX implementation of 3D and CP-decomposed 4D Bilateral Grids.
 
-Faithful JAX / Flax NNX port of upstream ``gsplat/examples/lib_bilagrid.py``
+Faithful JAX / Flax NNX port of ``gsplat/examples/lib_bilagrid.py``
 (Bilateral Guided Radiance Field Processing), using pure-JAX trilinear / 1D
 interpolation with zero PyTorch or TensorLy dependencies.
 """
@@ -28,7 +28,7 @@ def color_affine_transform(affine_mats: Array, rgb: Array) -> Array:
 
 
 def total_variation_loss(x: Array) -> Array:
-    """Total variation loss on ``(B, C, ...)`` tensors matching upstream ``lib_bilagrid``."""
+    """Total variation loss on ``(B, C, ...)`` tensors matching gsplat's ``lib_bilagrid``."""
     if isinstance(x, nnx.Variable):
         x = x.get_value()
     x = jnp.asarray(x, dtype=jnp.float32)
@@ -193,7 +193,7 @@ class BilateralGrid(nnx.Module):
 
 
 def slice(bil_grids: BilateralGrid, xy: Array, rgb: Array, grid_idx: Array) -> dict[str, Array]:
-    """Slice ``BilateralGrid`` and apply the affine color transform (matching upstream API)."""
+    """Slice ``BilateralGrid`` and apply the affine color transform (matching gsplat's API)."""
     xy = jnp.asarray(xy, dtype=jnp.float32)
     rgb = jnp.asarray(rgb, dtype=jnp.float32)
     grid_idx = jnp.asarray(grid_idx, dtype=jnp.int32)

@@ -18,7 +18,7 @@ __all__ = ["HexPlaneField"]
 
 
 def _normalize_aabb(pts: Array, aabb: Array) -> Array:
-    """Linear remap of *pts* into ``[-1, 1]`` using the AABB (matching upstream)."""
+    """Linear remap of *pts* into ``[-1, 1]`` using the AABB (matching gsplat)."""
     return (pts - aabb[0]) * (2.0 / (aabb[1] - aabb[0])) - 1.0
 
 

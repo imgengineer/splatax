@@ -101,7 +101,7 @@ def torch_ssim_loss(
 ) -> Array:
     """Compute unreduced SSIM similarity map [B, C, H, W] (matching gsplat.losses.torch_ssim_loss).
 
-    Note: returns SSIM similarity in [-1, 1] (NOT 1 - SSIM), matching upstream gsplat.
+    Note: returns SSIM similarity in [-1, 1] (NOT 1 - SSIM), matching gsplat.
     """
     x1 = jnp.asarray(img1)
     x2 = jnp.asarray(img2, dtype=x1.dtype)
