@@ -1,7 +1,7 @@
 光栅化（Rasterization）
 =======================
 
-.. currentmodule:: splatax
+.. py:module:: splatax
 
 3DGS
 ----
@@ -129,6 +129,10 @@
 
 .. autoclass:: RollingShutterType
 
+.. autodata:: CameraModel
+
+.. autodata:: ExternalDistortionModelMeta
+
 旋转式激光雷达参数
 ------------------
 
@@ -145,3 +149,28 @@
 .. autofunction:: compute_lidar_tiling
 
 .. autofunction:: compute_lidar_angles_to_columns_map
+
+渲染模式
+--------
+
+:data:`RenderMode` 与 :data:`RasterizeMode` 分别列出 :func:`rasterization` 的 ``render_mode`` 与 ``rasterize_mode`` 参数可接受的取值。:mod:`splatax.rendering` 中的判定函数用于判断某一渲染模式产生哪些输出。
+
+.. autodata:: RenderMode
+
+.. autodata:: RasterizeMode
+
+.. py:module:: splatax.rendering
+
+.. autofunction:: render_mode_has_color
+
+.. autofunction:: render_mode_has_hit_distance
+
+.. autofunction:: render_mode_has_depth
+
+.. autofunction:: render_mode_has_expected_depth
+
+.. autofunction:: render_mode_has_depth_channel
+
+.. autofunction:: render_mode_has_only_depth_channel
+
+.. autofunction:: render_mode_has_only_color

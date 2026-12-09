@@ -1,6 +1,12 @@
 Densification & Optimizers
 ==========================
 
+.. py:module:: splatax.strategy
+
+.. py:module:: splatax.optimizers
+
+.. py:module:: splatax.relocation
+
 .. currentmodule:: splatax
 
 In ``splatax``, Gaussian densification, pruning, and MCMC relocation are encapsulated in
@@ -82,6 +88,39 @@ Selective Adam & MCMC Relocation
 .. autoclass:: SelectiveAdam
    :members:
 
+.. autoclass:: splatax.optimizers.selective_adam.SelectiveAdamState
+
 .. autofunction:: selective_adam
 
+.. autofunction:: adam
+
 .. autofunction:: compute_relocation
+
+Densification Operators
+-----------------------
+
+.. py:module:: splatax.strategy.ops
+
+:mod:`splatax.strategy.ops` contains the operators that :class:`~splatax.DefaultStrategy` and
+:class:`~splatax.MCMCStrategy` use to add, remove, and modify Gaussians together with their
+optimizer and strategy states.
+
+.. autodata:: DEFAULT_MCMC_OPACITY_T
+
+.. autodata:: DEFAULT_MCMC_OPACITY_K
+
+.. autofunction:: duplicate
+
+.. autofunction:: split
+
+.. autofunction:: remove
+
+.. autofunction:: reset_opa
+
+.. autofunction:: refine_default_host_arrays
+
+.. autofunction:: relocate
+
+.. autofunction:: sample_add
+
+.. autofunction:: inject_noise_to_position

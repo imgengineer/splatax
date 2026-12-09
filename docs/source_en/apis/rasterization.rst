@@ -1,7 +1,7 @@
 Rasterization
 =============
 
-.. currentmodule:: splatax
+.. py:module:: splatax
 
 3DGS
 ----
@@ -178,6 +178,10 @@ non-pinhole lenses, external windshield distortion, rolling shutter, and spinnin
 
 .. autoclass:: RollingShutterType
 
+.. autodata:: CameraModel
+
+.. autodata:: ExternalDistortionModelMeta
+
 Spinning LiDAR Parameters
 -------------------------
 
@@ -194,3 +198,30 @@ Spinning LiDAR Parameters
 .. autofunction:: compute_lidar_tiling
 
 .. autofunction:: compute_lidar_angles_to_columns_map
+
+Render Modes
+------------
+
+:data:`RenderMode` and :data:`RasterizeMode` list the accepted values of the ``render_mode`` and
+``rasterize_mode`` arguments of :func:`rasterization`. The predicates in
+:mod:`splatax.rendering` report which outputs a render mode produces.
+
+.. autodata:: RenderMode
+
+.. autodata:: RasterizeMode
+
+.. py:module:: splatax.rendering
+
+.. autofunction:: render_mode_has_color
+
+.. autofunction:: render_mode_has_hit_distance
+
+.. autofunction:: render_mode_has_depth
+
+.. autofunction:: render_mode_has_expected_depth
+
+.. autofunction:: render_mode_has_depth_channel
+
+.. autofunction:: render_mode_has_only_depth_channel
+
+.. autofunction:: render_mode_has_only_color

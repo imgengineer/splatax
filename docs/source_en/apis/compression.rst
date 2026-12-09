@@ -1,6 +1,8 @@
 Compression & Export
 ====================
 
+.. py:module:: splatax.compression
+
 .. currentmodule:: splatax
 
 ``splatax`` provides compression and standard PLY / SPLAT export APIs. Using
@@ -53,3 +55,40 @@ API Reference
 .. autofunction:: export_splats
 
 .. autofunction:: load_ply_to_splats
+
+Serialization Helpers
+---------------------
+
+.. py:module:: splatax.exporter
+
+:mod:`splatax.exporter` also provides the lower-level functions that serialize Gaussians to PLY,
+compressed PLY, and SPLAT byte streams, together with the Morton ordering and bit-packing helpers
+that these functions use.
+
+.. autofunction:: splat2ply_bytes
+
+.. autofunction:: splat2ply_bytes_compressed
+
+.. autofunction:: splat2splat_bytes
+
+.. autofunction:: sh2rgb
+
+.. autofunction:: part1by2_vec
+
+.. autofunction:: encode_morton3_vec
+
+.. autofunction:: sort_centers
+
+.. autofunction:: pack_unorm
+
+.. autofunction:: pack_111011
+
+.. autofunction:: unpack_111011
+
+.. autofunction:: pack_8888
+
+.. autofunction:: unpack_8888
+
+.. autofunction:: pack_rotation
+
+.. autofunction:: unpack_rotation

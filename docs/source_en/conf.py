@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+sys.path.insert(0, str(ROOT / "docs" / "_ext"))
 
 from splatax.version import __version__ as _splatax_version  # noqa: E402
 
@@ -42,6 +43,7 @@ extensions = [
     "sphinx_copybutton",
     "sphinx_design",
     "sphinxcontrib.bibtex",
+    "splatax_autodoc",
 ]
 
 source_suffix = {

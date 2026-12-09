@@ -1,6 +1,12 @@
 致密化策略与优化器
 ==================
 
+.. py:module:: splatax.strategy
+
+.. py:module:: splatax.optimizers
+
+.. py:module:: splatax.relocation
+
 .. currentmodule:: splatax
 
 在 ``splatax`` 中，高斯的致密化（复制 / 分裂）、剪枝与 MCMC 重定位统一封装在 :class:`Strategy` 对象内，原生适配 **Flax NNX** ``nnx.Param`` 字典与可见性门控优化器 :class:`SelectiveAdam`。
@@ -77,6 +83,37 @@ Selective Adam 与 MCMC 重定位
 .. autoclass:: SelectiveAdam
    :members:
 
+.. autoclass:: splatax.optimizers.selective_adam.SelectiveAdamState
+
 .. autofunction:: selective_adam
 
+.. autofunction:: adam
+
 .. autofunction:: compute_relocation
+
+致密化算子
+----------
+
+.. py:module:: splatax.strategy.ops
+
+:mod:`splatax.strategy.ops` 包含 :class:`~splatax.DefaultStrategy` 与 :class:`~splatax.MCMCStrategy` 用于新增、删除和修改高斯及其优化器状态与策略状态的算子。
+
+.. autodata:: DEFAULT_MCMC_OPACITY_T
+
+.. autodata:: DEFAULT_MCMC_OPACITY_K
+
+.. autofunction:: duplicate
+
+.. autofunction:: split
+
+.. autofunction:: remove
+
+.. autofunction:: reset_opa
+
+.. autofunction:: refine_default_host_arrays
+
+.. autofunction:: relocate
+
+.. autofunction:: sample_add
+
+.. autofunction:: inject_noise_to_position

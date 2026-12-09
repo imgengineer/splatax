@@ -1,6 +1,8 @@
 压缩与导出
 ==========
 
+.. py:module:: splatax.compression
+
 .. currentmodule:: splatax
 
 ``splatax`` 提供码本压缩与标准 PLY / SPLAT 导出接口。使用 :class:`PngCompression`，通过莫顿排序（:func:`sort_splats`）、K-means 球谐码本量化与无损二维 PNG 打包，100 万高斯（未压缩约 236 MB）可压缩至约 16.5 MB。
@@ -50,3 +52,38 @@ API 参考
 .. autofunction:: export_splats
 
 .. autofunction:: load_ply_to_splats
+
+序列化辅助函数
+--------------
+
+.. py:module:: splatax.exporter
+
+:mod:`splatax.exporter` 还提供将高斯序列化为 PLY、压缩 PLY 与 SPLAT 字节流的底层函数，以及这些函数所使用的莫顿排序与位打包辅助函数。
+
+.. autofunction:: splat2ply_bytes
+
+.. autofunction:: splat2ply_bytes_compressed
+
+.. autofunction:: splat2splat_bytes
+
+.. autofunction:: sh2rgb
+
+.. autofunction:: part1by2_vec
+
+.. autofunction:: encode_morton3_vec
+
+.. autofunction:: sort_centers
+
+.. autofunction:: pack_unorm
+
+.. autofunction:: pack_111011
+
+.. autofunction:: unpack_111011
+
+.. autofunction:: pack_8888
+
+.. autofunction:: unpack_8888
+
+.. autofunction:: pack_rotation
+
+.. autofunction:: unpack_rotation

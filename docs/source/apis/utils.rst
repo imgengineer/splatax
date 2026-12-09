@@ -77,9 +77,13 @@
 几何与导出辅助函数
 ------------------
 
-.. currentmodule:: splatax.utils
+.. py:module:: splatax.utils
 
 .. autofunction:: normalized_quat_to_rotmat
+
+.. autofunction:: log_transform
+
+.. autofunction:: inverse_log_transform
 
 .. autofunction:: depth_to_points
 
@@ -88,3 +92,53 @@
 .. autofunction:: get_projection_matrix
 
 .. autofunction:: save_ply
+
+包版本与功能标志
+----------------
+
+.. currentmodule:: splatax
+
+``__version__`` 为已安装包的版本字符串。``has_*`` 系列函数是为兼容 ``gsplat 1.6.0`` API 而保留的功能可用性标志，均返回 ``True``。
+
+.. autodata:: __version__
+
+.. autofunction:: has_2dgs
+
+.. autofunction:: has_3dgs
+
+.. autofunction:: has_3dgut
+
+.. autofunction:: has_adam
+
+.. autofunction:: has_camera_wrappers
+
+.. autofunction:: has_losses
+
+.. autofunction:: has_reloc
+
+性能剖析与追踪
+--------------
+
+:mod:`splatax.profile` 提供计时工具、输入捕获以及 ``splatax-profile`` 命令所使用的回放剖析器。:mod:`splatax.trace` 为剖析工具标记代码区间：:func:`~splatax.trace.trace_range` 与 :func:`~splatax.trace.trace_function` 同时开启 ``jax.named_scope`` 与一个 NVTX 区间，:func:`~splatax.trace.trace_push` 与 :func:`~splatax.trace.trace_pop` 仅开启或关闭一个 NVTX 区间。仅当已安装并启用 ``nvtx`` 包时才会产生 NVTX 区间。
+
+.. py:module:: splatax.profile
+
+.. autoclass:: ProfileWorkload
+
+.. autoclass:: timeit
+
+.. autodata:: profiler
+
+.. autofunction:: capture_inputs
+
+.. autofunction:: main
+
+.. py:module:: splatax.trace
+
+.. autofunction:: trace_push
+
+.. autofunction:: trace_pop
+
+.. autofunction:: trace_range
+
+.. autofunction:: trace_function

@@ -188,6 +188,8 @@ Contents
    apis/compression
    apis/contrib
    apis/utils
+   apis/sensors
+   apis/geometry
 
 .. toctree::
    :maxdepth: 1
