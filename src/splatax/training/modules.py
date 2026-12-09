@@ -110,23 +110,40 @@ class CameraOptModule(nnx.Module):
         self.embeds = nnx.Param(jnp.zeros((self.num_views, 9), dtype=jnp.float32))
 
     def zero_init(self) -> None:
+        """Reset all pose deltas to zero, so that the module applies the identity transform."""
         self.embeds.set_value(jnp.zeros((self.num_views, 9), dtype=jnp.float32))
 
     def random_init(self, std: float, key: Array) -> None:
+        """Draw all pose deltas from a normal distribution with standard deviation ``std``."""
         self.embeds.set_value(
             jax.random.normal(key, (self.num_views, 9), dtype=jnp.float32) * float(std)
         )
 
     def apply_to_viewmats(self, viewmats: Array, embed_ids: Array) -> Array:
+        """Apply the pose deltas of the views ``embed_ids`` to world-to-camera matrices.
+
+        ``viewmats`` has shape ``(..., 4, 4)`` and ``embed_ids`` the batch shape ``...``. The
+        result ``inv(delta) @ viewmats`` is the inverse of the corrected pose
+        ``camtoworlds @ delta``; see :func:`~splatax.training.apply_pose_deltas_to_viewmats`.
+        """
         return apply_pose_deltas_to_viewmats(self.embeds.get_value(), viewmats, embed_ids)
 
     def apply_to_camtoworlds(self, camtoworlds: Array, embed_ids: Array) -> Array:
+        """Apply the pose deltas of the views ``embed_ids`` to camera-to-world matrices.
+
+        ``camtoworlds`` has shape ``(..., 4, 4)`` and ``embed_ids`` the batch shape ``...``.
+        Returns ``camtoworlds @ delta``, where ``delta`` is the rigid transform built from
+        the translation in the first three entries of each embedding and the 6D rotation,
+        offset from the identity, in the last six; see
+        :func:`~splatax.training.apply_pose_deltas_to_camtoworlds`.
+        """
         return apply_pose_deltas_to_camtoworlds(self.embeds.get_value(), camtoworlds, embed_ids)
 
     def __call__(self, camtoworlds: Array, embed_ids: Array) -> Array:
         return self.apply_to_camtoworlds(camtoworlds, embed_ids)
 
     def reg_loss(self) -> Array:
+        """Return the mean of the squared pose deltas, ``mean(embeds ** 2)``."""
         e = self.embeds.get_value()
         return jnp.mean(e * e)
 
@@ -222,6 +239,11 @@ class BilateralGrid(nnx.Module):
         return apply_bilateral_grid(self.grids.get_value(), rgb, view_ids)
 
     def tv_loss(self) -> Array:
+        """Return the total variation of the grids.
+
+        The result is the mean squared difference between neighboring grid cells, summed over
+        the three grid axes; see :func:`~splatax.losses.total_variation_loss`.
+        """
         return total_variation_loss(self.grids.get_value())
 
 
@@ -322,6 +344,13 @@ class PPISP(nnx.Module):
         self.crf_gamma_delta = nnx.Param(jnp.zeros((self.num_cameras, 3), dtype=jnp.float32))
 
     def param_dict(self) -> dict[str, Array]:
+        """Return the current parameter values, keyed by parameter name.
+
+        The keys are ``exposure`` ``(num_frames,)``, ``vignetting`` ``(num_cameras, 3)``,
+        ``color_matrix_delta`` ``(num_frames, 3, 3)``, ``color_bias`` ``(num_frames, 3)`` and
+        ``crf_gamma_delta`` ``(num_cameras, 3)``, the layout that
+        :func:`~splatax.training.apply_ppisp` takes.
+        """
         return {
             "exposure": self.exposure.get_value(),
             "vignetting": self.vignetting.get_value(),
@@ -331,6 +360,7 @@ class PPISP(nnx.Module):
         }
 
     def set_param_dict(self, params: dict[str, Array]) -> None:
+        """Set all parameters from a dictionary with the keys of :meth:`param_dict`."""
         self.exposure.set_value(params["exposure"])
         self.vignetting.set_value(params["vignetting"])
         self.color_matrix_delta.set_value(params["color_matrix_delta"])
@@ -341,6 +371,11 @@ class PPISP(nnx.Module):
         return apply_ppisp(self.param_dict(), rgb, image_ids, camera_ids)
 
     def regularization_loss(self) -> Array:
+        """Return the quadratic regularization of the parameters, weighted by ``config``.
+
+        Each parameter contributes the mean of its squared values times its weight; see
+        :func:`~splatax.training.ppisp_regularization_loss`.
+        """
         return ppisp_regularization_loss(self.param_dict(), self.config)
 
 

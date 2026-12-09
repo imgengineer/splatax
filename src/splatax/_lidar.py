@@ -17,6 +17,12 @@ from jax import Array
 
 
 class SpinningDirection(Enum):
+    """Direction of rotation of a spinning LiDAR, also used as the orientation of a :class:`FOV`.
+
+    ``COUNTER_CLOCKWISE`` runs towards increasing angles (for azimuth, from ``+x`` towards
+    ``+y``) and ``CLOCKWISE`` towards decreasing angles.
+    """
+
     CLOCKWISE = 0
     COUNTER_CLOCKWISE = 1
 
@@ -69,6 +75,15 @@ def angle_range_wrap_around(
 
 @dataclass(frozen=True, kw_only=True)
 class FOV:
+    """Angular field of view: an interval of ``span`` radians that starts at ``start``.
+
+    Attributes:
+        start: Start angle in radians.
+        span: Angular extent in radians, ``2 * pi`` for a full revolution. A negative value
+            raises ``ValueError``.
+        direction: Direction in which the interval runs from ``start``.
+    """
+
     start: float
     span: float
     direction: SpinningDirection
@@ -79,6 +94,11 @@ class FOV:
 
     @property
     def end(self) -> float:
+        """End angle in radians, not wrapped into ``(-pi, pi]``.
+
+        Equal to ``start + span`` for a counter-clockwise and ``start - span`` for a clockwise
+        field of view.
+        """
         if self.direction == SpinningDirection.COUNTER_CLOCKWISE:
             return self.start + self.span
         return self.start - self.span
@@ -179,10 +199,12 @@ class RowOffsetStructuredSpinningLidarModelParameters(StructuredSpinningLidarMod
 
     @property
     def dtype(self):
+        """Data type of the angle arrays (``float32``)."""
         return self.row_elevations_rad.dtype
 
     @property
     def device(self):
+        """Set of devices holding ``row_elevations_rad``, as returned by ``jax.Array.devices()``."""
         return self.row_elevations_rad.devices()
 
     def create_elements(self) -> Array:
@@ -204,6 +226,28 @@ class RowOffsetStructuredSpinningLidarModelParameters(StructuredSpinningLidarMod
 
 @dataclass
 class LidarTiling:
+    """Angular tile layout of a spinning LiDAR, built by :func:`~splatax.compute_lidar_tiling`.
+
+    The fields of view are divided into ``n_bins_elevation`` by ``n_bins_azimuth`` tiles, with
+    angles measured from the start of each :class:`FOV` in its direction. Azimuth tiles have
+    equal widths. Elevation tile boundaries are placed by histogram equalization so that each
+    elevation band holds a similar number of rays.
+
+    Attributes:
+        n_bins_azimuth: Number of azimuth tiles.
+        n_bins_elevation: Number of elevation tiles.
+        cdf_elevation: ``(res_el + 1,)`` ``int32`` table that maps each of the ``res_el``
+            fine elevation bins to its elevation tile.
+        cdf_dense_ray_mask: ``(res_el + 1, res_az + 1)`` ``int32`` summed-area table of the
+            fine ``(elevation, azimuth)`` cells that contain at least one ray, with a leading row
+            and column of zeros.
+        tiles_pack_info: ``(n_bins_elevation * n_bins_azimuth, 2)`` ``int32``
+            ``[offset, count]`` of the rays of each tile in ``tiles_to_elements_map``, indexed
+            by ``tile_el * n_bins_azimuth + tile_az``.
+        tiles_to_elements_map: ``(n_rows * n_columns, 2)`` ``int32`` ``[column, row]`` indices
+            of all rays, grouped by tile.
+    """
+
     n_bins_azimuth: int
     n_bins_elevation: int
     cdf_elevation: Array  # [res_el + 1] int32
@@ -213,53 +257,79 @@ class LidarTiling:
 
     @property
     def cdf_resolution_elevation(self) -> int:
+        """Number of fine elevation bins ``res_el`` of ``cdf_dense_ray_mask``."""
         return int(self.cdf_dense_ray_mask.shape[-2]) - 1
 
     @property
     def cdf_resolution_azimuth(self) -> int:
+        """Number of fine azimuth bins ``res_az`` of ``cdf_dense_ray_mask``."""
         return int(self.cdf_dense_ray_mask.shape[-1]) - 1
 
 
 @dataclass
 class RowOffsetStructuredSpinningLidarModelParametersExt:
+    """Spinning LiDAR model together with the lookup tables used to render it.
+
+    Passed as ``lidar_coeffs`` to :func:`~splatax.rasterization` for ``camera_model="lidar"``.
+    Its properties return the attributes of ``params`` with the same names.
+
+    Attributes:
+        params: Sensor model.
+        angles_to_columns_map: ``(k * n_rows, k * n_columns)`` ``int32`` table that maps
+            ``(elevation, azimuth)`` samples, spaced uniformly over the field of view from its
+            start, to the nearest column; ``k`` is the ``resolution_factor`` of
+            :func:`~splatax.compute_lidar_angles_to_columns_map` (4 by default). The column
+            gives the relative time of a ray under a rolling shutter.
+        tiling: Tile layout built by :func:`~splatax.compute_lidar_tiling`.
+    """
+
     params: RowOffsetStructuredSpinningLidarModelParameters
     angles_to_columns_map: Array  # [k*n_rows, k*n_columns] int32
     tiling: LidarTiling
 
     @property
     def n_rows(self) -> int:
+        """Number of rows, one per elevation."""
         return self.params.n_rows
 
     @property
     def n_columns(self) -> int:
+        """Number of columns, one per azimuth sample of a row."""
         return self.params.n_columns
 
     @property
     def fov_vert_rad(self) -> FOV:
+        """Vertical field of view, in radians."""
         return self.params.fov_vert_rad
 
     @property
     def fov_horiz_rad(self) -> FOV:
+        """Horizontal field of view, in radians."""
         return self.params.fov_horiz_rad
 
     @property
     def fov_eps_rad(self) -> float:
+        """Angular tolerance of the field-of-view tests, in radians."""
         return self.params.fov_eps_rad
 
     @property
     def spinning_direction(self) -> SpinningDirection:
+        """Direction in which the sensor spins."""
         return self.params.spinning_direction
 
     @property
     def row_elevations_rad(self) -> Array:
+        """``(n_rows,)`` ``float32`` elevation of each row, in radians."""
         return self.params.row_elevations_rad
 
     @property
     def column_azimuths_rad(self) -> Array:
+        """``(n_columns,)`` ``float32`` azimuth of each column, in radians."""
         return self.params.column_azimuths_rad
 
     @property
     def row_azimuth_offsets_rad(self) -> Array:
+        """``(n_rows,)`` ``float32`` azimuth offset added to the columns of each row, in radians."""
         return self.params.row_azimuth_offsets_rad
 
 

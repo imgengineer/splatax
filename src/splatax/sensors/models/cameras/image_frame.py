@@ -37,21 +37,30 @@ class ImageFrame(Frame):
         self.image = img
 
     def forward(self, *args, **kwargs):
+        """Raise :exc:`NotImplementedError`.
+
+        ``ImageFrame`` has no forward computation. Calling the frame, which delegates to this
+        method, raises the same error.
+        """
         raise NotImplementedError("ImageFrame.forward() is not implemented")
 
     @property
     def height(self) -> int:
+        """Image height ``H`` in pixels."""
         return int(self.image.shape[0])
 
     @property
     def width(self) -> int:
+        """Image width ``W`` in pixels."""
         return int(self.image.shape[1])
 
     @property
     def channels(self) -> int:
+        """Number of image channels ``C``."""
         return int(self.image.shape[2])
 
 
+#: Image frames keyed by frame ID.
 ImageFrameGroup = dict[FrameId, ImageFrame]
 
 __all__ = ["ImageFrame", "ImageFrameGroup"]

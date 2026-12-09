@@ -22,6 +22,11 @@ class Scene(ABC):
 
     @property
     def id(self) -> str:
+        """Non-empty string that identifies the scene.
+
+        A :class:`~splatax.stage.Stage` registers scenes under this identifier. Assigning a
+        value that is not a non-empty string raises ``ValueError``.
+        """
         return self._id
 
     @id.setter
@@ -41,21 +46,53 @@ class Scene(ABC):
     # -- Topology hooks (no-op defaults) --
 
     def on_duplicate(self, sel: Array) -> None:
+        """Handle the duplication of the Gaussians at the indices ``sel``.
+
+        Called after copies of the rows ``sel`` have been appended, in that order, to the end
+        of the splat arrays. The default implementation does nothing.
+        """
         pass
 
     def on_split(self, sel: Array, rest: Array) -> None:
+        """Handle the split of the Gaussians at the indices ``sel``.
+
+        Called after the splat arrays have been rebuilt as the rows ``rest``, followed by the
+        first and then the second child of every row in ``sel``, each block in the order of
+        ``sel``. The default implementation does nothing.
+        """
         pass
 
     def on_remove(self, remove_mask: Array) -> None:
+        """Handle the removal of the Gaussians where ``remove_mask`` is ``True``.
+
+        ``remove_mask`` is a boolean array with one entry per Gaussian before the removal.
+        The default implementation does nothing.
+        """
         pass
 
     def on_relocate(self, dead_indices: Array, sampled_indices: Array) -> None:
+        """Handle an MCMC relocation of the Gaussians at the indices ``dead_indices``.
+
+        Called after row ``dead_indices[i]`` of the splat arrays has received a copy of row
+        ``sampled_indices[i]``; the number of Gaussians is unchanged. The default
+        implementation does nothing.
+        """
         pass
 
     def on_sample_add(self, sampled_indices: Array) -> None:
+        """Handle the MCMC addition of copies of the Gaussians at ``sampled_indices``.
+
+        Called after copies of the rows ``sampled_indices`` have been appended, in that order,
+        to the end of the splat arrays. The default implementation does nothing.
+        """
         pass
 
     def on_permute(self, order: Array) -> None:
+        """Handle a reordering of the Gaussians in which new row ``i`` is old row ``order[i]``.
+
+        The strategies and the trainer of splatax do not call this hook. The default
+        implementation does nothing.
+        """
         pass
 
 

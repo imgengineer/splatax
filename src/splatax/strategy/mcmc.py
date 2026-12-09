@@ -49,6 +49,12 @@ class MCMCStrategy(Strategy):
     noise_opacity_k: float = DEFAULT_MCMC_OPACITY_K
 
     def initialize_state(self) -> dict[str, Any]:
+        """Return the initial strategy state; call once before the training loop.
+
+        The state holds ``"binoms"``, a ``(51, 51)`` table whose entry ``[n, k]`` is the
+        binomial coefficient of ``n`` and ``k`` (zero for ``k > n``). The relocation and
+        growth steps of :meth:`step_post_backward` use it.
+        """
         return {"binoms": _build_binoms(51)}
 
     def check_sanity(
@@ -56,6 +62,12 @@ class MCMCStrategy(Strategy):
         params: MutableMapping[str, Any],
         optimizers: MutableMapping[str, Any],
     ) -> None:
+        """Check ``params`` and ``optimizers``; call once before the training loop.
+
+        In addition to the checks of the base class :class:`~splatax.Strategy`, ``params``
+        must contain ``means``, ``scales``, ``quats`` and ``opacities``. A failed check raises
+        ``ValueError``.
+        """
         super().check_sanity(params, optimizers)
         for key in ("means", "scales", "quats", "opacities"):
             if key not in params:
@@ -116,6 +128,23 @@ class MCMCStrategy(Strategy):
         lr: float,
         scene: Any | None = None,
     ) -> None:
+        """Periodically relocate and add Gaussians, and add noise to the means.
+
+        The training loop calls this hook once per step, after the optimizer step. Every
+        ``refine_every`` steps with ``refine_start_iter < step < refine_stop_iter``, the
+        Gaussians with an opacity of at most ``min_opacity`` are relocated by splitting live
+        Gaussians sampled in proportion to their opacity, and then the number of Gaussians
+        ``N`` grows to ``min(cap_max, int(1.05 * N))`` by splitting Gaussians sampled the same
+        way. At every step before ``noise_injection_stop_iter`` (at all steps when it is
+        negative), noise shaped by each Gaussian's covariance, scaled by ``lr * noise_lr`` and
+        gated by opacity through ``noise_opacity_t`` and ``noise_opacity_k`` is added to the
+        means. ``info`` is not used.
+
+        Args:
+            lr: Current learning rate of the ``means`` optimizer.
+            scene: Optional scene whose ``on_relocate`` and ``on_sample_add`` hooks are called
+                with the changes.
+        """
         del info
         binoms = state["binoms"]
         if (

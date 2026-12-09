@@ -15,11 +15,16 @@ class SHCompressionMode(IntEnum):
     PACKED_16B = 2  # [N, 48] float16 — flattened staging for 16B codec
 
 
+#: Map from the ``sh_compression`` strings ``"none"``, ``"32b"`` and ``"16b"`` accepted by
+#: :class:`~splatax.scene.GaussianInferenceScene` to :class:`~splatax.scene.SHCompressionMode`.
 SH_COMPRESSION_MAP = {
     "none": SHCompressionMode.NONE,
     "32b": SHCompressionMode.PACKED_32B,
     "16b": SHCompressionMode.PACKED_16B,
 }
+#: Frozen set of all :class:`~splatax.scene.SHCompressionMode` members, against which
+#: :func:`~splatax.scene.functional.pack_gaussian_inference_scene` validates its
+#: ``sh_compression_mode`` argument.
 SH_COMPRESSION_MODE_VALUES = frozenset(SHCompressionMode)
 
 __all__ = [

@@ -104,7 +104,7 @@ Package Version & Feature Flags
 feature availability flags kept for compatibility with the ``gsplat 1.6.0`` API; each returns
 ``True``.
 
-.. autodata:: __version__
+.. autodata:: splatax.version.__version__
 
 .. autofunction:: has_2dgs
 

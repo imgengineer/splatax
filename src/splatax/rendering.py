@@ -43,7 +43,16 @@ from .profile import capture_inputs
 from .trace import trace_function
 from .utils import depth_to_normal
 
+#: Render modes accepted by :func:`~splatax.rasterization`. ``"RGB"`` renders color, ``"D"``
+#: accumulated depth and ``"ED"`` expected depth, i.e. accumulated depth divided by the
+#: accumulated alpha. ``"d"`` and ``"Ed"`` render the accumulated and expected hit distance, the
+#: distance along each ray to the point of peak Gaussian response, and require
+#: ``with_eval3d=True``. ``"RGB+D"``, ``"RGB+ED"``, ``"RGB-d"`` and ``"RGB-Ed"`` append the depth
+#: or hit-distance channel after the color channels.
 RenderMode = Literal["RGB", "d", "Ed", "D", "ED", "RGB-d", "RGB-Ed", "RGB+D", "RGB+ED"]
+#: Rasterization modes accepted by :func:`~splatax.rasterization`. ``"antialiased"`` multiplies
+#: each projected opacity by a factor that compensates for the ``eps2d`` screen-space blur, and
+#: ``"classic"`` does not. 3DGUT rendering supports only ``"classic"``.
 RasterizeMode = Literal["classic", "antialiased"]
 
 
@@ -87,30 +96,49 @@ def _validate_renderer_config(renderer_config: RendererConfig) -> str:
 
 
 def render_mode_has_color(mode: RenderMode) -> bool:
+    """Return whether ``mode`` renders color.
+
+    This holds for ``"RGB"``, ``"RGB-d"``, ``"RGB-Ed"``, ``"RGB+D"`` and ``"RGB+ED"``.
+    """
     return mode in {"RGB", "RGB-d", "RGB-Ed", "RGB+D", "RGB+ED"}
 
 
 def render_mode_has_hit_distance(mode: RenderMode) -> bool:
+    """Return whether ``mode`` renders hit distance.
+
+    This holds for ``"d"``, ``"Ed"``, ``"RGB-d"`` and ``"RGB-Ed"``.
+    """
     return mode in {"d", "Ed", "RGB-d", "RGB-Ed"}
 
 
 def render_mode_has_depth(mode: RenderMode) -> bool:
+    """Return whether ``mode`` renders depth, not counting hit distance.
+
+    This holds for ``"D"``, ``"ED"``, ``"RGB+D"`` and ``"RGB+ED"``.
+    """
     return mode in {"D", "ED", "RGB+D", "RGB+ED"}
 
 
 def render_mode_has_expected_depth(mode: RenderMode) -> bool:
+    """Return whether ``mode`` divides its depth or hit-distance channel by the accumulated alpha.
+
+    This holds for ``"Ed"``, ``"ED"``, ``"RGB-Ed"`` and ``"RGB+ED"``.
+    """
     return mode in {"Ed", "ED", "RGB-Ed", "RGB+ED"}
 
 
 def render_mode_has_depth_channel(mode: RenderMode) -> bool:
+    """Return whether ``mode`` renders a depth or hit-distance channel."""
     return render_mode_has_depth(mode) or render_mode_has_hit_distance(mode)
 
 
 def render_mode_has_only_depth_channel(mode: RenderMode) -> bool:
+    """Return whether ``mode`` renders a depth or hit-distance channel without color."""
     return render_mode_has_depth_channel(mode) and not render_mode_has_color(mode)
 
 
 def render_mode_has_only_color(mode: RenderMode) -> bool:
+    """Return whether ``mode`` renders color without a depth or hit-distance channel."""
     return not render_mode_has_depth_channel(mode) and render_mode_has_color(mode)
 
 

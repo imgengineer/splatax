@@ -65,6 +65,20 @@ class DeformNetwork(nnx.Module):
         t: Array,
         plane_features: Array,
     ) -> Tuple[Array, Array, Array]:
+        """Add the predicted deltas to ``means``, ``quats`` and ``opacities``.
+
+        The ReLU MLP trunk maps ``plane_features`` ``(N, feature_dim)`` to hidden features,
+        and three linear heads predict deltas for ``means`` ``(N, 3)``, ``quats`` ``(N, 4)``
+        and ``opacities`` ``(N,)`` or ``(N, 1)``. The quaternions are not renormalized. ``t``
+        is not used; the deltas depend only on ``plane_features``.
+
+        Returns:
+            Tuple ``(means, quats, opacities)`` with the shapes and dtypes of the inputs.
+
+        Raises:
+            ValueError: If the inputs differ in their leading dimension or dtype, or the last
+                dimension of ``plane_features`` is not ``feature_dim``.
+        """
         del t
         means_a = jnp.asarray(means)
         quats_a = jnp.asarray(quats)
@@ -125,9 +139,16 @@ class DeformationTable:
         return int(self.mask.shape[0])
 
     def set_indices(self, indices: Array, value: bool = True) -> None:
+        """Set the entries of ``mask`` at ``indices`` to ``value``."""
         self.mask = self.mask.at[jnp.asarray(indices)].set(bool(value))
 
     def prune(self, keep_mask: Array) -> None:
+        """Keep only the entries where the boolean ``keep_mask`` is ``True``.
+
+        ``keep_mask`` marks the entries to keep, the complement of the mask passed to
+        :func:`~splatax.strategy.ops.remove`, and must have the shape of ``mask``; otherwise
+        ``ValueError`` is raised.
+        """
         km = jnp.asarray(keep_mask, dtype=jnp.bool_)
         if km.shape != self.mask.shape:
             raise ValueError(
@@ -137,10 +158,20 @@ class DeformationTable:
         self.mask = self.mask[km]
 
     def duplicate(self, indices: Array) -> None:
+        """Append copies of the entries at ``indices`` to the end of ``mask``.
+
+        This matches the layout produced by :func:`~splatax.strategy.ops.duplicate`.
+        """
         idx = jnp.asarray(indices)
         self.mask = jnp.concatenate([self.mask, self.mask[idx]], axis=0)
 
     def split(self, indices: Array, factor: int = 2) -> None:
+        """Replace the entries at ``indices`` by ``factor`` copies each.
+
+        The remaining entries come first, followed by ``factor`` blocks that each hold the
+        entries at ``indices`` in order; with ``factor=2`` this matches the layout produced by
+        :func:`~splatax.strategy.ops.split`. ``factor`` must be at least 1.
+        """
         if factor < 1:
             raise ValueError(f"DeformationTable.split: factor must be >= 1, got {factor}.")
         idx = jnp.asarray(indices)

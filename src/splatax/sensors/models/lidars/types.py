@@ -92,11 +92,14 @@ class RowOffsetStructuredSpinningLidarProjection:
         return cls(*children, *aux_data)
 
 
+#: Supported LiDAR projection classes.
 REGISTERED_LIDAR_PROJECTIONS = (RowOffsetStructuredSpinningLidarProjection,)
+#: Names of the classes in ``REGISTERED_LIDAR_PROJECTIONS``, in the same order.
 REGISTERED_LIDAR_PROJECTION_NAMES = ("RowOffsetStructuredSpinningLidarProjection",)
 
 
 def script_class_name(obj: object) -> str:
+    """Return the LiDAR projection class name, ``type(obj).__name__``."""
     return type(obj).__name__
 
 

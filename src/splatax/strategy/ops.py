@@ -16,7 +16,11 @@ from jax import Array
 
 from ..utils import normalized_quat_to_rotmat
 
+#: Default opacity threshold ``t`` of the gate ``sigmoid(-k * (opacity - t))`` that scales the
+#: MCMC position noise of each Gaussian; ``MCMCStrategy.noise_opacity_t`` defaults to it.
 DEFAULT_MCMC_OPACITY_T: float = 0.005
+#: Default steepness ``k`` of the gate ``sigmoid(-k * (opacity - t))`` that scales the MCMC
+#: position noise of each Gaussian; ``MCMCStrategy.noise_opacity_k`` defaults to it.
 DEFAULT_MCMC_OPACITY_K: float = 100.0
 
 

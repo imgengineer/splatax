@@ -519,6 +519,24 @@ def load_colmap(
     *,
     undistort: bool = False,
 ) -> list[Frame]:
+    """Load the frames of a COLMAP reconstruction from its binary or text model.
+
+    The model is read from ``sparse/0`` under ``scene_dir``, or from ``sparse`` if ``sparse/0``
+    does not exist. The binary model is used when both ``cameras.bin`` and ``images.bin`` exist,
+    and the text model otherwise; see :func:`load_colmap_binary` and :func:`load_colmap_text`.
+
+    Args:
+        scene_dir: Scene directory with the ``images`` folder and the sparse model.
+        downsample: Factor, at least 1, by which image sizes and intrinsics are divided. The
+            images are resized to the reduced size when they are loaded.
+        undistort: If ``True``, each camera with distortion is replaced by a pinhole camera and
+            its frames undistort their images when they are loaded. If ``False``, the
+            distortion coefficients are kept in the cameras.
+
+    Returns:
+        One :class:`~splatax.data.Frame` per registered image, sorted by image file name, with
+        ``image_id`` set to the position in this list.
+    """
     sparse = _sparse_dir(Path(scene_dir))
     if (sparse / "cameras.bin").exists() and (sparse / "images.bin").exists():
         return load_colmap_binary(scene_dir, downsample, undistort=undistort)
@@ -576,6 +594,16 @@ def load_colmap_images(
 
 
 def load_colmap_points(scene_dir: str | Path) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Load the sparse point cloud of a COLMAP reconstruction.
+
+    Reads ``points3D.bin``, or ``points3D.txt`` if the binary file does not exist, from the same
+    sparse model directory as :func:`load_colmap`.
+
+    Returns:
+        Tuple ``(points, colors)`` of ``(N, 3)`` ``float32`` positions in the COLMAP world frame
+        and ``(N, 3)`` ``float32`` RGB colors in ``[0, 1]``. Both are empty when neither file
+        exists.
+    """
     scene_dir = Path(scene_dir)
     sparse = _sparse_dir(scene_dir)
     _, xyz, rgb_u8, _, _ = _read_points3d_full(sparse)

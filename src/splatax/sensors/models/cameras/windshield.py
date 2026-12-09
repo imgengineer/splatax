@@ -11,7 +11,11 @@ from jax import Array
 
 from .types import BivariateWindshieldDistortion, ReferencePolynomial
 
+#: Maximum number of coefficients of the horizontal windshield polynomials ``h_poly`` and
+#: ``h_poly_inv`` (bivariate, degree at most 2).
 MAX_H_POLYNOMIAL_TERMS = 6
+#: Maximum number of coefficients of the vertical windshield polynomials ``v_poly`` and
+#: ``v_poly_inv`` (bivariate, degree at most 4).
 MAX_V_POLYNOMIAL_TERMS = 15
 
 

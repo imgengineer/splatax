@@ -9,6 +9,9 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+#: Absolute dot product of the normalized quaternions above which
+#: :func:`~splatax.geometry.functional.quat_slerp` uses normalized linear interpolation instead
+#: of spherical linear interpolation.
 SLERP_SMALL_ANGLE_DOT_THRESHOLD: float = 0.9995
 
 
@@ -165,7 +168,7 @@ def quat_from_axis_angle(axis: Array, angle: Array | float) -> Array:
 
 
 def quat_angular_distance(q1: Array, q2: Array) -> Array:
-    """Geodesic angular distance 2 * acos(clamp(|dot(q1n, q2n)|, 0, 1)) in radians."""
+    """Geodesic angular distance ``2 * acos(clamp(|dot(q1n, q2n)|, 0, 1))`` in radians."""
     q1 = _validate_quat(q1, "q1")
     q2 = _validate_quat(q2, "q2")
     _validate_same_batch(q1, q2, "q1", "q2")

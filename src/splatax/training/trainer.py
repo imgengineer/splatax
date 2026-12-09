@@ -2415,6 +2415,12 @@ class Trainer:
         path: str | Path,
         format: Literal["ply", "splat", "ply_compressed"] = "ply",
     ) -> bytes:
+        """Write the current splats to ``path`` in ``format`` and return the encoded bytes.
+
+        Buffered bucketed state is synchronized first, as in :meth:`sync_bucket`. The splats
+        must include ``sh0`` and ``shN``. The encoding is done by
+        :func:`~splatax.export_splats`, which omits Gaussians with non-finite values.
+        """
         self._flush_bucket()
         s = self.scene.splats
         return export_splats(
@@ -2575,6 +2581,15 @@ def train(
 
 
 def main(argv: list[str] | None = None) -> None:
+    """Run the ``splatax-train`` command-line trainer.
+
+    Parses ``argv`` (``sys.argv[1:]`` when ``None``), loads the COLMAP scene directory given as
+    the positional argument, builds a :class:`~splatax.training.TrainConfig` from the options
+    and calls :func:`~splatax.training.train`. The trained splats are written as PLY to
+    ``--output`` (``splats.ply`` by default). With ``--checkpoint-dir``, a checkpoint is saved
+    after the last step; with ``--test-every N``, every ``N``-th view is held out and evaluated
+    after the last step. ``splatax-train --help`` lists all options.
+    """
     parser = argparse.ArgumentParser(description="Train 3DGS/2DGS/3DGUT with splatax")
     parser.add_argument("scene", type=Path, help="COLMAP scene directory")
     parser.add_argument("--images", default="images")

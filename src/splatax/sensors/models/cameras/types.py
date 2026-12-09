@@ -14,7 +14,9 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+#: Maximum number of FTheta polynomial coefficients (length of ``fw_poly`` and ``bw_poly``).
 FTHETA_MAX_POLYNOMIAL_TERMS = 6
+#: Number of OpenCV fisheye forward-polynomial coefficients (length of ``forward_poly``).
 FISHEYE_MAX_FORWARD_POLY_TERMS = 4
 FTHETA_MAX_NEWTON_ITERATIONS = 32
 FISHEYE_MAX_NEWTON_ITERATIONS = 32
@@ -207,6 +209,7 @@ class FThetaProjection:
 
     @staticmethod
     def get_max_polynomial_terms() -> int:
+        """Return ``FTHETA_MAX_POLYNOMIAL_TERMS``, the length of ``fw_poly`` and ``bw_poly``."""
         return FTHETA_MAX_POLYNOMIAL_TERMS
 
     @property
@@ -316,6 +319,7 @@ class OpenCVFisheyeProjection:
 
     @staticmethod
     def get_max_forward_poly_terms() -> int:
+        """Return ``FISHEYE_MAX_FORWARD_POLY_TERMS``, the length of ``forward_poly``."""
         return FISHEYE_MAX_FORWARD_POLY_TERMS
 
     def transform(
@@ -401,20 +405,26 @@ class BivariateWindshieldDistortion:
         return cls(children[0], ref_poly, h_deg, v_deg)
 
 
+#: Type alias for the supported camera projections.
 CameraProjection = Union[OpenCVPinholeProjection, FThetaProjection, OpenCVFisheyeProjection]
+#: Type alias for the supported external distortions.
 ExternalDistortion = Union[NoExternalDistortion, BivariateWindshieldDistortion]
 
+#: Supported camera projection classes.
 REGISTERED_CAMERA_PROJECTIONS = (
     OpenCVPinholeProjection,
     FThetaProjection,
     OpenCVFisheyeProjection,
 )
+#: Supported external distortion classes.
 REGISTERED_DISTORTIONS = (NoExternalDistortion, BivariateWindshieldDistortion)
+#: Names of the classes in ``REGISTERED_CAMERA_PROJECTIONS``, in the same order.
 REGISTERED_CAMERA_PROJECTION_NAMES = (
     "OpenCVPinholeProjection",
     "FThetaProjection",
     "OpenCVFisheyeProjection",
 )
+#: Names of the classes in ``REGISTERED_DISTORTIONS``, in the same order.
 REGISTERED_DISTORTION_NAMES = (
     "NoExternalDistortion",
     "BivariateWindshieldDistortion",

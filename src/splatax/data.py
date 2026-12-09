@@ -21,7 +21,11 @@ from jax import Array
 from PIL import Image
 from scipy.ndimage import map_coordinates
 
+#: Byte budget of ``cache_images="auto"`` (4 GiB). Decoded ``uint8`` images are cached in host
+#: memory only when their estimated size does not exceed it.
 DEFAULT_AUTO_CACHE_MAX_BYTES = 4 * 1024**3  # 4 GiB decoded uint8 Host RAM cap for "auto"
+#: Default ``worker_count`` of the Grain data loaders, i.e. the number of worker processes
+#: that decode images streamed from disk.
 DEFAULT_NUM_WORKERS = 4
 
 
@@ -111,6 +115,13 @@ class ColmapCamera:
         tangential_coeffs: np.ndarray | None = None,
         camera_id: int = 0,
     ) -> ColmapCamera:
+        """Build a camera from a COLMAP image pose and camera intrinsics.
+
+        ``qvec`` (a ``wxyz`` quaternion, normalized here) and ``tvec`` are the world-to-camera
+        rotation and translation that COLMAP stores for each image; they form
+        ``world_to_camera``. The other arguments set the fields of the same name, with
+        distortion coefficients converted to ``float32`` arrays.
+        """
         w2c = np.eye(4, dtype=np.float32)
         w2c[:3, :3] = _qvec_to_rotmat(np.asarray(qvec, dtype=np.float64))
         w2c[:3, 3] = np.asarray(tvec, dtype=np.float32)
@@ -137,6 +148,7 @@ class ColmapCamera:
 
     @property
     def K(self) -> np.ndarray:
+        """``(3, 3)`` ``float32`` intrinsic matrix built from ``fx``, ``fy``, ``cx`` and ``cy``."""
         return np.array(
             [
                 [self.fx, 0.0, self.cx],
@@ -148,27 +160,56 @@ class ColmapCamera:
 
     @property
     def viewmat(self) -> np.ndarray:
+        """Alias of ``world_to_camera``, the ``(4, 4)`` world-to-camera matrix."""
         return self.world_to_camera
 
     @property
     def camtoworld(self) -> np.ndarray:
+        """``(4, 4)`` ``float32`` camera-to-world matrix, the inverse of ``world_to_camera``."""
         return np.linalg.inv(self.world_to_camera.astype(np.float64)).astype(np.float32)
 
     @property
     def center(self) -> np.ndarray:
+        """``(3,)`` camera center in world coordinates, ``-R.T @ t``.
+
+        ``R`` and ``t`` are the rotation and translation blocks of ``world_to_camera``.
+        """
         R = self.world_to_camera[:3, :3]
         t = self.world_to_camera[:3, 3]
         return -(R.T @ t)
 
     def replace(self, **kwargs) -> ColmapCamera:
+        """Return a copy with the given fields replaced, as with :func:`dataclasses.replace`."""
         return _dc_replace(self, **kwargs)
 
 
+#: Alias of :class:`ColmapCamera`.
 Camera = ColmapCamera
 
 
 @dataclass(frozen=True)
 class Frame:
+    """Posed image for training or evaluation: an image file on disk and its camera.
+
+    Attributes:
+        image_path: Path of the image file.
+        camera: Camera of the image. :meth:`load_rgb` resizes the decoded image to
+            ``camera.width`` by ``camera.height`` pixels when the sizes differ.
+        resample: PIL resampling filter that :meth:`load_rgb` uses to resize images.
+        image_id: Position of the frame in the list returned by its loader.
+        camera_idx: Zero-based index of the camera that took the image; the COLMAP loaders
+            number cameras in the order of their COLMAP camera IDs.
+        mask: Optional boolean mask, with the size of the undistortion ROI, that marks the
+            pixels whose source coordinates lie inside the distorted image; ``None`` when every
+            pixel does or no undistortion is applied. :meth:`load_rgb` does not apply it.
+        undistort_maps: Optional ``(mapx, mapy, roi)`` applied by :meth:`load_rgb`: ``float32``
+            source-pixel coordinate maps of the distorted image size, and the crop
+            ``roi = (x, y, w, h)`` taken from the remapped image.
+        depth_points: Optional ``(M, 2)`` ``float32`` pixel coordinates ``(u, v)`` of sparse
+            depth samples.
+        depth_values: Optional ``(M,)`` ``float32`` camera-space depths of ``depth_points``.
+    """
+
     image_path: Path
     camera: ColmapCamera
     resample: int = Image.Resampling.LANCZOS
@@ -202,6 +243,10 @@ class Frame:
             return np.asarray(image, dtype=np.uint8)
 
     def load_image(self) -> Array:
+        """Load the image as an ``(H, W, 3)`` ``float32`` JAX array with values in ``[0, 1]``.
+
+        Decodes the image with :meth:`load_rgb` and divides it by 255.
+        """
         return jnp.asarray(self.load_rgb().astype(np.float32) / 255.0)
 
 

@@ -53,6 +53,15 @@ class DefaultStrategy(Strategy):
     key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
 
     def initialize_state(self, scene_scale: float = 1.0) -> dict[str, Any]:
+        """Return the initial strategy state; call once before the training loop.
+
+        The state holds ``scene_scale``, which multiplies ``grow_scale3d`` and
+        ``prune_scale3d``, and the per-Gaussian statistics that :meth:`step_post_backward`
+        allocates on its first call and then accumulates: the screen-space gradient norms
+        ``"grad2d"``, the visibility counts ``"count"`` and, when
+        ``refine_scale2d_stop_iter > 0``, the largest 2D radii ``"radii"``, normalized by
+        ``max(width, height)``.
+        """
         state: dict[str, Any] = {
             "grad2d": None,
             "count": None,
@@ -67,6 +76,12 @@ class DefaultStrategy(Strategy):
         params: MutableMapping[str, Any],
         optimizers: MutableMapping[str, Any],
     ) -> None:
+        """Check ``params`` and ``optimizers``; call once before the training loop.
+
+        In addition to the checks of the base class :class:`~splatax.Strategy`, ``params``
+        must contain ``means``, ``scales``, ``quats`` and ``opacities``. A failed check raises
+        ``ValueError``.
+        """
         super().check_sanity(params, optimizers)
         for key in ("means", "scales", "quats", "opacities"):
             if key not in params:
@@ -80,6 +95,12 @@ class DefaultStrategy(Strategy):
         step: int,
         info: dict[str, Any],
     ) -> None:
+        """Check that ``info`` contains the ``key_for_gradient`` entry.
+
+        The training loop calls this hook once per step, after the gradients have been
+        computed and before the optimizer step. A missing entry raises ``KeyError``. If the
+        entry has a ``retain_grad`` method, the method is called; JAX arrays have none.
+        """
         del params, optimizers, state, step
         if self.key_for_gradient not in info:
             raise KeyError(f"Expected {self.key_for_gradient!r} in info")
@@ -349,6 +370,27 @@ class DefaultStrategy(Strategy):
         packed: bool = False,
         scene: Any | None = None,
     ) -> None:
+        """Accumulate gradient statistics and periodically densify, prune and reset opacities.
+
+        The training loop calls this hook once per step, after the optimizer step. From
+        ``refine_stop_iter`` on it does nothing. Before that, it adds the screen-space gradient
+        norms in ``info`` to ``state``. Every ``refine_every`` steps after
+        ``refine_start_iter``, except for ``pause_refine_after_reset`` steps from each opacity
+        reset, it duplicates small and splits large Gaussians whose average gradient exceeds
+        ``grow_grad2d``, prunes the Gaussians with an opacity below ``prune_opa`` and, after
+        ``reset_every`` steps, the oversized ones, and resets the statistics. Every
+        ``reset_every`` steps, it clamps the opacities to at most ``2 * prune_opa`` and zeroes
+        their optimizer moments.
+
+        Args:
+            info: Rasterization info with ``width``, ``height``, ``n_cameras``, ``radii`` and
+                the 2D gradient under ``<key_for_gradient>_grad``, or under
+                ``<key_for_gradient>_absgrad`` when ``absgrad`` is set; with ``packed``, also
+                ``gaussian_ids``.
+            packed: Whether ``info`` comes from packed rasterization.
+            scene: Optional scene whose ``on_duplicate``, ``on_split`` and ``on_remove`` hooks
+                are called with the changes.
+        """
         if step >= self.refine_stop_iter:
             return
         self._update_state(params, state, info, packed=packed)

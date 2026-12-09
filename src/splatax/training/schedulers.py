@@ -10,6 +10,14 @@ from dataclasses import dataclass
 
 @dataclass
 class TwoStageScheduleStep:
+    """Schedule entry returned by :meth:`TwoStageScheduler.step`.
+
+    Attributes:
+        stage: ``"coarse"`` or ``"fine"``.
+        frame_index: Index of the frame to train on at this step.
+        shuffle: ``False`` in the coarse stage and ``True`` in the fine stage.
+    """
+
     stage: str  # "coarse" or "fine"
     frame_index: int
     shuffle: bool
@@ -31,6 +39,17 @@ class TwoStageScheduler:
         self.coarse_frame_index = int(coarse_frame_index)
 
     def step(self, global_step: int, num_frames: int) -> TwoStageScheduleStep:
+        """Return the stage, frame index and shuffle flag for ``global_step``.
+
+        Steps before ``coarse_steps`` belong to the coarse stage and use
+        ``coarse_frame_index`` with ``shuffle=False``. Every later step belongs to the fine
+        stage, with frame index ``(global_step - coarse_steps) % num_frames`` and
+        ``shuffle=True``; ``fine_steps`` does not end the fine stage.
+
+        Raises:
+            ValueError: If ``global_step`` is negative, ``num_frames`` is not positive, or
+                ``coarse_frame_index`` is outside ``[0, num_frames)``.
+        """
         if global_step < 0:
             raise ValueError(f"global_step must be nonnegative, got {global_step}")
         if num_frames <= 0:

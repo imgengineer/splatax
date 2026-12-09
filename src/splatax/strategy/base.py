@@ -18,6 +18,13 @@ class Strategy:
         params: Mapping[str, Any],
         optimizers: Mapping[str, Any],
     ) -> None:
+        """Check that ``params`` and ``optimizers`` match; call once before the training loop.
+
+        Every trainable parameter must have an optimizer under the same key and vice versa; a
+        parameter counts as trainable unless it has a false ``requires_grad`` attribute. An
+        optimizer that exposes ``param_groups`` must have exactly one group. A mismatch raises
+        ``ValueError``.
+        """
         trainable = set()
         for name, p in params.items():
             req = getattr(p, "requires_grad", True)
@@ -34,9 +41,22 @@ class Strategy:
                 raise ValueError(f"Optimizer {name!r} must have exactly 1 param_group")
 
     def step_pre_backward(self, *args: Any, **kwargs: Any) -> None:
+        """Process the current training step before the optimizer step.
+
+        The training loop calls this hook once per step with
+        ``(params, optimizers, state, step, info)``, after the gradients have been computed and
+        before the optimizer step. The base implementation does nothing.
+        """
         pass
 
     def step_post_backward(self, *args: Any, **kwargs: Any) -> None:
+        """Process the current training step after the optimizer step.
+
+        The training loop calls this hook once per step with
+        ``(params, optimizers, state, step, info)`` and strategy-specific keyword arguments,
+        after the optimizer step. Subclasses densify, prune or relocate Gaussians here. The
+        base implementation does nothing.
+        """
         pass
 
 

@@ -43,6 +43,17 @@ def bucket_capacity(n: int, *, min_bucket: int = 1024, step: int | None = None) 
 
 @dataclass(frozen=True)
 class BucketedSplats:
+    """Splat arrays padded to a bucket capacity, as returned by :func:`pad_splats_to_bucket`.
+
+    Attributes:
+        padded: Splat arrays keyed by name, each padded along the leading axis to
+            ``capacity`` rows. The first ``n_active`` rows hold the input; the padding rows
+            are invisible, with an opacity logit of ``-100``, a log-scale of ``-10``, the
+            identity quaternion and zeros in all other arrays.
+        n_active: Number of real Gaussians, the leading dimension of the input ``means``.
+        capacity: Bucket capacity from :func:`bucket_capacity`; at least ``n_active``.
+    """
+
     padded: dict[str, Array]
     n_active: int
     capacity: int

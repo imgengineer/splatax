@@ -100,7 +100,7 @@
 
 ``__version__`` 为已安装包的版本字符串。``has_*`` 系列函数是为兼容 ``gsplat 1.6.0`` API 而保留的功能可用性标志，均返回 ``True``。
 
-.. autodata:: __version__
+.. autodata:: splatax.version.__version__
 
 .. autofunction:: has_2dgs
 

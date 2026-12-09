@@ -13,6 +13,7 @@ from flax import nnx
 
 from .pose import DynamicPose, Pose
 
+#: Frame identifier, an alias of ``str``.
 FrameId: TypeAlias = str
 
 

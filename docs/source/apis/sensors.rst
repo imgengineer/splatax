@@ -89,7 +89,7 @@
 
 .. autoclass:: ReferencePolynomial
 
-.. autodata:: CameraProjection
+.. autodata:: splatax.sensors.models.cameras.types.CameraProjection
 
 .. autoclass:: NoExternalDistortion
    :members:
@@ -97,7 +97,7 @@
 .. autoclass:: BivariateWindshieldDistortion
    :members:
 
-.. autodata:: ExternalDistortion
+.. autodata:: splatax.sensors.models.cameras.types.ExternalDistortion
 
 .. autofunction:: from_components
 
@@ -106,25 +106,25 @@
 .. autoclass:: ImageFrame
    :members:
 
-.. autodata:: ImageFrameGroup
+.. autodata:: splatax.sensors.models.cameras.image_frame.ImageFrameGroup
 
 .. py:module:: splatax.sensors.models.cameras
 
-.. autodata:: FTHETA_MAX_POLYNOMIAL_TERMS
+.. autodata:: splatax.sensors.models.cameras.types.FTHETA_MAX_POLYNOMIAL_TERMS
 
-.. autodata:: FISHEYE_MAX_FORWARD_POLY_TERMS
+.. autodata:: splatax.sensors.models.cameras.types.FISHEYE_MAX_FORWARD_POLY_TERMS
 
-.. autodata:: MAX_H_POLYNOMIAL_TERMS
+.. autodata:: splatax.sensors.models.cameras.windshield.MAX_H_POLYNOMIAL_TERMS
 
-.. autodata:: MAX_V_POLYNOMIAL_TERMS
+.. autodata:: splatax.sensors.models.cameras.windshield.MAX_V_POLYNOMIAL_TERMS
 
-.. autodata:: REGISTERED_CAMERA_PROJECTIONS
+.. autodata:: splatax.sensors.models.cameras.types.REGISTERED_CAMERA_PROJECTIONS
 
-.. autodata:: REGISTERED_CAMERA_PROJECTION_NAMES
+.. autodata:: splatax.sensors.models.cameras.types.REGISTERED_CAMERA_PROJECTION_NAMES
 
-.. autodata:: REGISTERED_DISTORTIONS
+.. autodata:: splatax.sensors.models.cameras.types.REGISTERED_DISTORTIONS
 
-.. autodata:: REGISTERED_DISTORTION_NAMES
+.. autodata:: splatax.sensors.models.cameras.types.REGISTERED_DISTORTION_NAMES
 
 .. autofunction:: script_class_name
 
@@ -144,13 +144,13 @@
 .. autoclass:: LidarFrame
    :members:
 
-.. autodata:: LidarFrameSet
+.. autodata:: splatax.sensors.models.lidars.lidar_frame.LidarFrameSet
 
 .. py:module:: splatax.sensors.models.lidars
 
-.. autodata:: REGISTERED_LIDAR_PROJECTIONS
+.. autodata:: splatax.sensors.models.lidars.types.REGISTERED_LIDAR_PROJECTIONS
 
-.. autodata:: REGISTERED_LIDAR_PROJECTION_NAMES
+.. autodata:: splatax.sensors.models.lidars.types.REGISTERED_LIDAR_PROJECTION_NAMES
 
 .. autofunction:: script_class_name
 
@@ -171,7 +171,7 @@
 .. autoclass:: Frame
    :members:
 
-.. autoclass:: FrameId
+.. autoclass:: splatax.sensors.models.common.frame.FrameId
 
 .. py:module:: splatax.sensors.models.common
 

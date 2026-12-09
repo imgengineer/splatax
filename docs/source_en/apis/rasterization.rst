@@ -206,15 +206,15 @@ Spinning LiDAR Parameters
 Render Modes
 ------------
 
+.. py:module:: splatax.rendering
+
 :data:`RenderMode` and :data:`RasterizeMode` list the accepted values of the ``render_mode`` and
-``rasterize_mode`` arguments of :func:`rasterization`. The predicates in
+``rasterize_mode`` arguments of :func:`~splatax.rasterization`. The predicates in
 :mod:`splatax.rendering` report which outputs a render mode produces.
 
 .. autodata:: RenderMode
 
 .. autodata:: RasterizeMode
-
-.. py:module:: splatax.rendering
 
 .. autofunction:: render_mode_has_color
 

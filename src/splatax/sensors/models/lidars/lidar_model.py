@@ -46,6 +46,7 @@ class LidarModel(nnx.Module):
 
     @property
     def projection(self) -> RowOffsetStructuredSpinningLidarProjection:
+        """Spinning-LiDAR projection passed at construction."""
         return self._projection
 
     def sensor_rays_to_sensor_angles(
@@ -55,6 +56,12 @@ class LidarModel(nnx.Module):
         normalized: bool = True,
         return_valid_flag: bool = False,
     ) -> SensorAnglesReturn:
+        """Convert sensor-frame rays ``(N, 3)`` to ``[elevation, azimuth]`` angles ``(N, 2)``.
+
+        Angles are in radians. The rays are normalized first if ``normalized=False``. With
+        ``return_valid_flag=True``, ``valid_flag`` marks the angles inside the field of view,
+        as computed by :meth:`valid_sensor_angles`. Returns a :class:`SensorAnglesReturn`.
+        """
         rays = jnp.asarray(sensor_rays)
         if not normalized:
             norm = jnp.maximum(jnp.linalg.norm(rays, axis=-1, keepdims=True), 1e-12)
@@ -69,6 +76,12 @@ class LidarModel(nnx.Module):
         *,
         return_valid_flag: bool = False,
     ) -> SensorRayReturn:
+        """Convert ``[elevation, azimuth]`` angles ``(N, 2)`` to unit sensor-frame rays ``(N, 3)``.
+
+        Angles are in radians. With ``return_valid_flag=True``, ``valid_flag`` marks the input
+        angles inside the field of view, as computed by :meth:`valid_sensor_angles`. Returns a
+        :class:`SensorRayReturn`.
+        """
         angles = jnp.asarray(sensor_angles)
         result = F.sensor_angles_to_sensor_rays(angles, allow_device_transfer=True)
         valid_flag = self._valid_sensor_angles(angles) if return_valid_flag else None
@@ -80,6 +93,14 @@ class LidarModel(nnx.Module):
         *,
         return_valid_flag: bool = False,
     ) -> SensorAnglesReturn:
+        """Look up ``[elevation, azimuth]`` angles for ``[row, column]`` elements ``(N, 2)``.
+
+        The elevation comes from the per-row table and the azimuth from the per-column table
+        of :attr:`projection`, plus the per-row azimuth offset, wrapped to ``[-pi, pi)``, when
+        the projection has row offsets. Elements with out-of-range indices get zero angles;
+        with ``return_valid_flag=True``, ``valid_flag`` marks the in-range elements. Returns a
+        :class:`SensorAnglesReturn`.
+        """
         return F.elements_to_sensor_angles(
             elements,
             self.projection,
@@ -88,10 +109,17 @@ class LidarModel(nnx.Module):
         )
 
     def elements_to_sensor_rays(self, elements: Array) -> Array:
+        """Convert ``[row, column]`` elements ``(N, 2)`` to unit sensor-frame rays ``(N, 3)``."""
         angles = self.elements_to_sensor_angles(elements).sensor_angles
         return self.sensor_angles_to_sensor_rays(angles).sensor_rays
 
     def elements_to_sensor_points(self, elements: Array, element_distances: Array) -> Array:
+        """Convert ``[row, column]`` elements ``(N, 2)`` to sensor-frame points ``(N, 3)``.
+
+        Each point is the unit sensor-frame ray of the element (see
+        :meth:`elements_to_sensor_rays`) scaled by its distance in ``element_distances``
+        ``(N,)``.
+        """
         sensor_rays = self.elements_to_sensor_rays(elements)
         return sensor_rays * jnp.asarray(element_distances)[..., None]
 
@@ -105,6 +133,20 @@ class LidarModel(nnx.Module):
         return_T_sensor_world: bool = False,
         return_timestamps: bool = False,
     ) -> WorldRaysReturn:
+        """Generate world rays ``(N, 6)`` for ``[row, column]`` elements with rolling shutter.
+
+        Each element uses ``dynamic_pose`` interpolated at its relative frame time
+        ``column / (n_columns - 1)``, or ``0`` for a single-column LiDAR. Each ray is packed as
+        ``[origin_xyz, direction_xyz]``. Timestamps are interpolated between
+        ``start_timestamp_us`` and ``end_timestamp_us`` at the same times; the two must be
+        given together, and the timestamps are ``0`` if both are ``None``. Returns a
+        :class:`WorldRaysReturn`.
+
+        Args:
+            elements: ``(N, 2)`` integer ``[row, column]`` indices, or ``None`` for all
+                ``n_rows * n_columns`` elements in row-major order.
+            dynamic_pose: Sensor-to-world pose at the start and end of the frame.
+        """
         return F.generate_spinning_lidar_rays(
             self.projection,
             elements,
@@ -133,6 +175,31 @@ class LidarModel(nnx.Module):
         return_timestamps: bool = False,
         return_all_projections: bool = False,
     ) -> WorldPointsToSensorAnglesReturn:
+        """Project world points ``(N, 3)`` to ``[elevation, azimuth]`` angles with rolling shutter.
+
+        The relative frame time of each point is solved by fixed-point iteration: starting from
+        ``initial_relative_time``, the point is transformed into the sensor frame with
+        ``dynamic_pose`` interpolated at the current time, and the time is updated from its
+        angles as in :meth:`sensor_angles_relative_frame_times`. The iteration is excluded
+        from differentiation; the final projection at the solved times is differentiable.
+
+        Points whose angles lie outside the field of view are invalid. Unless
+        ``return_all_projections=True``, ``sensor_angles``, ``T_sensor_world`` and
+        ``timestamps_us`` contain only the valid points, while ``valid_flag`` ``(N,)`` and
+        ``valid_indices`` always refer to all input points. Optional fields that are not
+        requested with the corresponding ``return_*`` flag are ``None``. Timestamps are
+        interpolated between ``start_timestamp_us`` and ``end_timestamp_us`` at the solved
+        times; the two must be given together, and the timestamps are ``0`` if both are
+        ``None``. Returns a :class:`WorldPointsToSensorAnglesReturn`.
+
+        Args:
+            max_iterations: Number of fixed-point iterations, from ``1`` to ``32``; there is
+                no early stopping.
+            stop_mean_relative_time_error: Ignored.
+            stop_delta_mean_relative_time_error: Ignored.
+            initial_relative_time: Relative frame time at which the iteration starts.
+            return_all_projections: Return all ``N`` points instead of only the valid ones.
+        """
         result = F.inverse_project_spinning_lidar(
             self.projection,
             world_points,
@@ -163,6 +230,14 @@ class LidarModel(nnx.Module):
         )
 
     def sensor_angles_relative_frame_times(self, sensor_angles: Array) -> Array:
+        """Compute the relative frame time of ``[elevation, azimuth]`` angles ``(N, 2)``.
+
+        The relative frame time is the normalized capture time of a point, from ``0`` at the
+        start pose to ``1`` at the end pose. Each angle pair is matched to the row with the
+        nearest elevation and then, after removing that row's azimuth offset if the projection
+        has row offsets, to the column with the nearest azimuth. The result ``(N,)`` is
+        ``column / (n_columns - 1)``, or ``0`` for a single-column LiDAR.
+        """
         proj = self.projection
         angles = jnp.asarray(sensor_angles)
         elevations = angles[:, 0]
@@ -209,9 +284,21 @@ class LidarModel(nnx.Module):
         )
 
     def valid_sensor_angles(self, sensor_angles: Array) -> Array:
+        """Test which ``[elevation, azimuth]`` angles ``(N, 2)`` lie inside the field of view.
+
+        The elevation must lie within ``fov_vert_span_rad`` below ``fov_vert_start_rad``, and
+        the azimuth within ``fov_horiz_span_rad`` of ``fov_horiz_start_rad`` in the spinning
+        direction, with a tolerance of ``2 * fov_eps_factor`` times the ``float32`` machine
+        epsilon. Returns an ``(N,)`` boolean mask.
+        """
         return self._valid_sensor_angles(sensor_angles)
 
     def forward(self, *args, **kwargs):
+        """Raise :exc:`NotImplementedError`.
+
+        ``LidarModel`` has no forward computation; call the projection methods, such as
+        :meth:`elements_to_world_rays_shutter_pose`, directly.
+        """
         raise NotImplementedError(
             "LidarModel.forward() is not implemented. Use projection methods like "
             "elements_to_world_rays_shutter_pose directly."
@@ -219,18 +306,22 @@ class LidarModel(nnx.Module):
 
     @property
     def n_rows(self) -> int:
+        """Number of LiDAR rows (length of ``row_elevations_rad``)."""
         return int(self.projection.row_elevations_rad.shape[0])
 
     @property
     def n_columns(self) -> int:
+        """Number of LiDAR columns (length of ``column_azimuths_rad``)."""
         return int(self.projection.column_azimuths_rad.shape[0])
 
     @property
     def n_elements(self) -> int:
+        """Total number of elements, ``n_rows * n_columns``."""
         return self.n_rows * self.n_columns
 
     @property
     def fov_vert(self) -> tuple[float, float]:
+        """Vertical field of view ``(start, span)`` in radians; ``start`` is the top edge."""
         return (
             self.projection.fov_vert_start_rad,
             self.projection.fov_vert_span_rad,
@@ -238,6 +329,10 @@ class LidarModel(nnx.Module):
 
     @property
     def fov_horiz(self) -> tuple[float, float]:
+        """Horizontal field of view ``(start, span)`` in radians.
+
+        The span is measured from ``start`` in the spinning direction.
+        """
         return (
             self.projection.fov_horiz_start_rad,
             self.projection.fov_horiz_span_rad,
@@ -245,6 +340,7 @@ class LidarModel(nnx.Module):
 
     @property
     def spinning_direction(self) -> SpinningDirection:
+        """Azimuth sweep direction of the LiDAR."""
         return SpinningDirection(int(self.projection.spinning_direction))
 
 

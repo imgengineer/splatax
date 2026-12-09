@@ -17,6 +17,9 @@ from jax import Array
 from ._ops import _use_cute, _use_pallas
 from .pallas._vma import vary_outputs, vma_bwd, vma_fwd
 
+#: Flag read from the environment at import time, ``True`` when ``GSPLAT_ENFORCE_CONTRACTS`` is
+#: ``"1"`` or ``PYTHONOPTIMIZE`` is ``"0"``. It is kept for compatibility with the gsplat 1.6.0
+#: API; splatax itself does not read it.
 ENFORCE_CONTRACTS: bool = (
     os.environ.get("GSPLAT_ENFORCE_CONTRACTS") == "1" or os.environ.get("PYTHONOPTIMIZE") == "0"
 )
@@ -271,7 +274,7 @@ def binocular_disparity_l1(
     mask: Array | None = None,
     eps: float = 1e-7,
 ) -> Array:
-    """Masked L1 on reciprocal depth where both |pred| > eps and |gt| > eps."""
+    """Masked L1 on reciprocal depth where both ``|pred| > eps`` and ``|gt| > eps``."""
     p = jnp.asarray(pred_depth)
     g = jnp.asarray(gt_depth, dtype=p.dtype)
     if p.shape != g.shape:
@@ -360,6 +363,25 @@ def lidar_distance_loss(
     valid_mask: Array | None = None,
     loss_fn: str | Callable[[Array, Array], Array] = "l1",
 ) -> Array:
+    """Compute the mean loss between predicted and ground-truth LiDAR distances.
+
+    Args:
+        pred_distance: Predicted distances of any shape.
+        gt_distance: Ground-truth distances with the shape of ``pred_distance``.
+        valid_mask: Optional mask with as many elements as ``pred_distance``. Only its nonzero
+            entries contribute. Masked-out predictions and targets are set to zero before
+            ``loss_fn`` is applied, so NaN placeholders in them do not produce NaN gradients.
+        loss_fn: Element-wise loss: ``"l1"``, ``"mse"``, ``"huber"``, ``"smooth_l1"``,
+            ``"bce"``, ``"bce_with_logits"``, ``"bce_clipped"``, or a callable
+            ``(pred, gt) -> loss``.
+
+    Returns:
+        Scalar mean of the element-wise loss over the valid entries (all entries without
+        ``valid_mask``), or zero when no entry is valid.
+
+    Raises:
+        ValueError: If the shapes differ or ``loss_fn`` is an unknown name.
+    """
     return _masked_lidar_loss(pred_distance, gt_distance, valid_mask, loss_fn)
 
 
@@ -369,6 +391,10 @@ def lidar_intensity_loss(
     valid_mask: Array | None = None,
     loss_fn: str | Callable[[Array, Array], Array] = "l1",
 ) -> Array:
+    """Compute the mean loss between predicted and ground-truth LiDAR intensities.
+
+    Masking, ``loss_fn`` and the reduction are as in :func:`lidar_distance_loss`.
+    """
     return _masked_lidar_loss(pred_intensity, gt_intensity, valid_mask, loss_fn)
 
 
@@ -378,6 +404,12 @@ def lidar_raydrop_loss(
     valid_mask: Array | None = None,
     loss_fn: str | Callable[[Array, Array], Array] = "bce_with_logits",
 ) -> Array:
+    """Compute the mean loss between predicted ray-drop logits and ground-truth ray-drop labels.
+
+    ``gt_raydrop`` is converted to ``float32``, so boolean labels are accepted. The default
+    ``loss_fn`` expects logits. Masking, ``loss_fn`` and the reduction are as in
+    :func:`lidar_distance_loss`.
+    """
     return _masked_lidar_loss(
         pred_raydrop, jnp.asarray(gt_raydrop, dtype=jnp.float32), valid_mask, loss_fn
     )
@@ -389,6 +421,12 @@ def lidar_background_loss(
     valid_mask: Array | None = None,
     loss_fn: str | Callable[[Array, Array], Array] = "bce",
 ) -> Array:
+    """Compute the mean loss between rendered opacity and a target derived from the background.
+
+    The target is 0 where ``background_mask`` is nonzero and 1 elsewhere. ``pred_opacity`` is
+    clipped to ``[0, 1]`` and compared with the target by binary cross-entropy by default.
+    Masking, ``loss_fn`` and the reduction are as in :func:`lidar_distance_loss`.
+    """
     p = jnp.clip(jnp.asarray(pred_opacity, dtype=jnp.float32), 0.0, 1.0)
     target = (~jnp.asarray(background_mask, dtype=jnp.bool_)).astype(jnp.float32)
     return _masked_lidar_loss(p, target, valid_mask, loss_fn)
@@ -417,6 +455,10 @@ def scale_reg_loss(log_scales: Array) -> Array:
 
 
 def depth_inverse_mse(pred: Array, target: Array, eps: float = 1e-6) -> Array:
+    """Compute the unreduced squared error between inverse depths.
+
+    Returns ``(1 / max(pred, eps) - 1 / max(target, eps))**2`` element-wise.
+    """
     p = jnp.maximum(jnp.asarray(pred), eps)
     t = jnp.maximum(jnp.asarray(target, dtype=p.dtype), eps)
     diff = (1.0 / p) - (1.0 / t)
@@ -424,6 +466,7 @@ def depth_inverse_mse(pred: Array, target: Array, eps: float = 1e-6) -> Array:
 
 
 def log_l1(pred: Array, target: Array) -> Array:
+    """Compute the unreduced logarithmic L1 loss ``log1p(|pred - target|)``."""
     return jnp.log1p(jnp.abs(jnp.asarray(pred) - jnp.asarray(target)))
 
 
@@ -437,15 +480,21 @@ def normal_cosine_loss(pred_normal: Array, gt_normal: Array) -> Array:
 
 
 def relu_sum(value: Array, eps: float) -> Array:
+    """Sum the amounts by which ``value`` exceeds ``eps``: ``sum(relu(value - eps))``."""
     return jnp.sum(jax.nn.relu(jnp.asarray(value) - eps))
 
 
 def weights_reg(weights_list: Sequence[Array], dim: int = 1) -> Array:
+    """Compute the mean squared L2 norm, taken along ``dim``, of a list of weight arrays.
+
+    The squared norms of all arrays in ``weights_list`` are concatenated along the first axis
+    and averaged into a scalar.
+    """
     return jnp.mean(jnp.concatenate([jnp.sum(jnp.asarray(w) ** 2, axis=dim) for w in weights_list]))
 
 
 def identity_distance(grid: Array, num_rows: int = 3, num_cols: int = 4) -> Array:
-    """Frobenius distance ||M - I_{r x c}||_F for bilateral grids (B, r*c, *S)."""
+    """Frobenius distance ``||M - I_{r x c}||_F`` for bilateral grids ``(B, r*c, *S)``."""
     g = jnp.asarray(grid)
     B = g.shape[0]
     spatial = g.shape[2:]
@@ -504,6 +553,15 @@ class LinearLambdaScheduler:
 
 
 def reduce_mean(value: Array, mask: Array | None = None) -> Array:
+    """Reduce ``value`` to its mean, optionally restricted by ``mask``.
+
+    With a mask, returns ``sum(value * mask) / max(sum(mask), 1)``, so integer mask values act
+    as weights. For a boolean mask of the shape of ``value``, this is the mean over the selected
+    entries, or zero when none is selected.
+
+    Raises:
+        ValueError: If ``mask`` has a floating-point dtype.
+    """
     v = jnp.asarray(value)
     if mask is None:
         return jnp.mean(v)
@@ -515,6 +573,13 @@ def reduce_mean(value: Array, mask: Array | None = None) -> Array:
 
 
 def reduce_quantile(value: Array, quantile: float) -> Array:
+    """Reduce ``value`` to the mean of its ``int(value.size * quantile)`` smallest entries.
+
+    Returns zero when that count is zero.
+
+    Raises:
+        ValueError: If ``quantile`` is not in ``(0, 1]``.
+    """
     if not (0.0 < quantile <= 1.0):
         raise ValueError(f"quantile must be in (0, 1], got {quantile}")
     flat = jnp.asarray(value).reshape(-1)
@@ -526,6 +591,7 @@ def reduce_quantile(value: Array, quantile: float) -> Array:
 
 
 def reduce_sum(value: Array) -> Array:
+    """Reduce ``value`` to the sum of its entries."""
     return jnp.sum(jnp.asarray(value))
 
 
@@ -553,13 +619,18 @@ def gaussian_z_scale_reg(z_scales: Array, threshold: float) -> Array:
 
 
 def out_of_bound_loss(positions: Array, cuboid_dims: Array) -> Array:
-    """Unreduced box out-of-bounds penalty relu(|positions| - cuboid_dims / 2)."""
+    """Unreduced box out-of-bounds penalty ``relu(|positions| - cuboid_dims / 2)``."""
     return jax.nn.relu(jnp.abs(jnp.asarray(positions)) - 0.5 * jnp.asarray(cuboid_dims))
 
 
 def bilateral_grid_drift_loss(
     grids: Sequence[Array], num_rows: int = 3, num_cols: int = 4
 ) -> Array:
+    """Compute the per-cell distance of bilateral grids from the identity transform.
+
+    Applies :func:`identity_distance` to each grid in ``grids`` and concatenates the flattened
+    results into one unreduced 1-D array, which is empty when ``grids`` is empty.
+    """
     if not grids:
         return jnp.zeros((0,), dtype=jnp.float32)
     return jnp.concatenate(

@@ -23,6 +23,8 @@ from .trace import trace_range
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
+#: Accumulated wall-clock time in seconds for each :class:`~splatax.profile.timeit` name. Only
+#: timers created while the ``TIMEIT`` environment variable is ``"1"`` add to it.
 profiler: dict[str, float] = {}
 
 
@@ -136,6 +138,24 @@ def capture_inputs(*, envvar: str) -> Callable[[_F], _F]:
 
 @dataclass
 class ProfileWorkload:
+    """Description of one profiling workload: an operator and the inputs to replay it with.
+
+    This is a plain data container; the replay command :func:`~splatax.profile.main` does not
+    use it.
+
+    Attributes:
+        name: Name of the workload.
+        operator_name: Name of the operator.
+        operator: Callable to profile.
+        replay_inputs: Arguments for ``operator``, keyed by parameter name.
+        losses: Names of the losses included in the workload; empty by default.
+        loss_contribution: Optional callable that computes a loss term from the output of
+            ``operator``; ``None`` by default.
+        expected_kernel_families: Names of the kernel families the workload is expected to
+            launch; empty by default.
+        notes: Free-form notes; empty by default.
+    """
+
     name: str
     operator_name: str
     operator: Callable[..., Any]

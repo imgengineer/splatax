@@ -67,6 +67,29 @@ class FusedGaussianLosses(nnx.Module):
         cuboid_dims: Array,
         visibility: Array | None = None,
     ) -> tuple[Array, Array, Array, Array]:
+        """Compute the four unreduced regularization terms; same as calling the module.
+
+        No gradient flows into ``cuboid_dims``. Unlike
+        :func:`~splatax.losses.gaussian_scale_reg` and
+        :func:`~splatax.losses.gaussian_density_reg`, no absolute value is taken, so the
+        first two terms match those functions only for non-negative inputs.
+
+        Args:
+            scales: Post-activation scales ``(N, 3)``.
+            densities: Post-activation densities (opacities) ``(N,)``.
+            z_scales: Per-Gaussian z-axis scales ``(N,)``.
+            positions: Gaussian centers ``(N, 3)``.
+            cuboid_dims: Full extents of the origin-centered bounding box, broadcastable to
+                ``positions``.
+            visibility: Optional per-Gaussian weights ``(N,)`` applied to ``scales`` and
+                ``densities``.
+
+        Returns:
+            Tuple ``(loss_scale, loss_density, loss_z_scale, loss_oob)``: ``scales`` and
+            ``densities`` multiplied by ``visibility`` (unchanged when it is ``None``),
+            ``relu(z_scales - z_scale_threshold)`` and
+            ``relu(abs(positions) - 0.5 * cuboid_dims)``.
+        """
         return self(scales, densities, z_scales, positions, cuboid_dims, visibility)
 
 

@@ -42,6 +42,16 @@ ExternalDistortionModelMeta = Literal["bivariate-windshield"]
 
 
 class RollingShutterType(IntEnum):
+    """Shutter model of a camera.
+
+    The ``ROLLING_*`` members expose the image line by line in the named direction: the relative
+    exposure time of a pixel grows linearly from 0 on the first line to 1 on the last, and its
+    pose is interpolated between ``viewmats`` (time 0) and ``viewmats_rs`` (time 1) of
+    :func:`~splatax.rasterization`. For ``camera_model="lidar"``, every ``ROLLING_*`` member
+    takes the time of a ray from its column instead. ``GLOBAL`` exposes every pixel with the
+    pose ``viewmats``.
+    """
+
     ROLLING_TOP_TO_BOTTOM = 0
     ROLLING_LEFT_TO_RIGHT = 1
     ROLLING_BOTTOM_TO_TOP = 2
@@ -50,6 +60,14 @@ class RollingShutterType(IntEnum):
 
 
 class FThetaPolynomialType(IntEnum):
+    """Reference polynomial of an FTheta camera model.
+
+    ``PIXELDIST_TO_ANGLE`` maps the radial pixel distance from the principal point to the angle
+    between the ray and the optical axis, and ``ANGLE_TO_PIXELDIST`` maps the angle to the
+    distance. The reference polynomial is evaluated directly; the opposite mapping inverts it
+    with Newton iterations that start from the other polynomial.
+    """
+
     PIXELDIST_TO_ANGLE = 0
     ANGLE_TO_PIXELDIST = 1
 
@@ -61,6 +79,24 @@ class ExternalDistortionReferencePolynomial(IntEnum):
 
 @dataclass
 class UnscentedTransformParameters:
+    """Parameters of the Unscented Transform projection of 3DGUT (``with_ut=True``).
+
+    Each Gaussian is represented by seven sigma points: its mean, and the mean plus and minus
+    ``alpha * sqrt(3 + kappa)`` times its scale along each principal axis. The weighted mean and
+    covariance of their projections give the 2D Gaussian. Construction raises ``ValueError``
+    unless ``alpha**2 * (3 + kappa)`` is positive.
+
+    Attributes:
+        alpha: Spread of the sigma points around the mean.
+        beta: Term added to the covariance weight of the central sigma point.
+        kappa: Secondary scaling parameter of the sigma-point spread.
+        in_image_margin_factor: Margin outside the image, as a fraction of the image width and
+            height (of the field-of-view spans for a LiDAR), within which a projected sigma
+            point still counts as valid.
+        require_all_sigma_points_valid: If ``True``, all sigma points of a Gaussian must project
+            validly for the Gaussian to be kept; if ``False``, at least one must.
+    """
+
     alpha: float = 0.1
     beta: float = 2.0
     kappa: float = 0.0
@@ -74,6 +110,24 @@ class UnscentedTransformParameters:
 
 @dataclass
 class FThetaCameraDistortionParameters:
+    """Lens parameters of an FTheta camera (``camera_model="ftheta"``).
+
+    The polynomials relate the angle ``theta`` between a ray and the optical axis, in radians, to
+    the radial pixel distance from the principal point, which is taken from ``Ks`` and shifted by
+    half a pixel. Their coefficients are in ascending order of power. A ray projects to the
+    principal point plus ``[[c, d], [e, 1]] @ (ox, oy)``, where ``(ox, oy)`` points along the
+    ``(x, y)`` components of the ray and has that distance as its length. Each polynomial must
+    have six coefficients and ``linear_cde`` three; other lengths raise ``ValueError``.
+
+    Attributes:
+        reference_poly: Polynomial that is evaluated directly; see :class:`FThetaPolynomialType`.
+        pixeldist_to_angle_poly: Six coefficients that map pixel distance to ``theta``.
+        angle_to_pixeldist_poly: Six coefficients that map ``theta`` to pixel distance.
+        max_angle: Largest ``theta`` in radians; projection marks points at or beyond it as
+            invalid.
+        linear_cde: Coefficients ``[c, d, e]`` of the linear term; ``[1, 0, 0]`` is the identity.
+    """
+
     reference_poly: FThetaPolynomialType = FThetaPolynomialType.PIXELDIST_TO_ANGLE
     pixeldist_to_angle_poly: Sequence[float] = field(default_factory=lambda: [0.0] * 6)
     angle_to_pixeldist_poly: Sequence[float] = field(default_factory=lambda: [0.0] * 6)
@@ -97,6 +151,29 @@ class ExternalDistortionModelParameters(ABC):
 
 @dataclass
 class BivariateWindshieldModelParameters(ExternalDistortionModelParameters):
+    """Windshield distortion of camera rays given by bivariate polynomials.
+
+    A unit ray ``r`` has the angles ``phi = asin(r_x)`` and ``theta = asin(r_y)``. A horizontal
+    and a vertical polynomial in ``(phi, theta)`` give the distorted angles ``phi_d`` and
+    ``theta_d``, and the distorted ray is ``(sin(phi_d), sin(theta_d), z)``, where ``z`` restores
+    unit length and keeps the sign of ``r_z``. The forward polynomials distort camera rays before
+    projection to the image; the inverse polynomials undistort rays cast from image points.
+
+    A polynomial of order ``n <= 5`` stores ``(n + 1) * (n + 2) / 2`` coefficients (1, 3, 6, 10, 15
+    or 21), grouped by ascending power of ``theta`` and ordered by ascending power of ``phi``
+    within each group: ``[1, phi, ..., phi**n, theta, phi * theta, ..., theta**n]``. The arrays
+    are converted to ``float32``; an array that is not 1-D or has another length raises
+    ``ValueError``.
+
+    Attributes:
+        horizontal_poly: Forward polynomial of ``phi_d``.
+        vertical_poly: Forward polynomial of ``theta_d``.
+        horizontal_poly_inverse: Inverse polynomial of ``phi_d``.
+        vertical_poly_inverse: Inverse polynomial of ``theta_d``.
+        reference_poly: ``FORWARD`` uses the polynomials as described; ``BACKWARD`` swaps the
+            forward and the inverse polynomials.
+    """
+
     MAX_ORDER: ClassVar[int] = 5
     MAX_COEFFS: ClassVar[int] = 21
 

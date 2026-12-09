@@ -46,6 +46,7 @@ class GaussianInferenceScene(Scene):
         self._sh_compressed_cache: Optional[tuple[tuple[Any, ...], tuple[Array, Array]]] = None
 
     def is_empty(self) -> bool:
+        """Return ``True`` if the scene holds no packed Gaussians, as after :meth:`release`."""
         return (
             self.means_planar is None
             or self.qso_packed is None
@@ -54,6 +55,10 @@ class GaussianInferenceScene(Scene):
         )
 
     def release(self) -> None:
+        """Drop the packed arrays and the component metadata, leaving the scene empty.
+
+        Components can be added again with :meth:`put`.
+        """
         self.means_planar = None
         self.qso_packed = None
         self.colors_packed = None
@@ -65,6 +70,22 @@ class GaussianInferenceScene(Scene):
         self._sh_compressed_cache = None
 
     def put(self, name: str, component: dict) -> None:
+        """Add a packed component to the scene.
+
+        ``component`` maps ``"means_planar"``, ``"qso_packed"`` and ``"colors_packed"`` to
+        arrays in the layout produced by
+        :func:`~splatax.scene.functional.pack_gaussian_inference_scene`, and ``"sh_degree"``
+        and ``"sh_compression_mode"`` to the values used for packing. Shapes and dtypes are
+        validated. A component added to a non-empty scene is concatenated to the existing
+        arrays and must have the same ``sh_degree`` and ``sh_compression_mode``.
+
+        Raises:
+            ValueError: If ``name`` is empty or already present, an array has the wrong shape,
+                or ``sh_degree`` or ``sh_compression_mode`` is invalid or differs from that of
+                the scene.
+            TypeError: If an array is not a ``jax.Array`` or has the wrong dtype, or
+                ``sh_compression_mode`` is not an ``SHCompressionMode``.
+        """
         if not name:
             raise ValueError("component name must not be empty")
         scene_empty = self.is_empty()
@@ -198,6 +219,18 @@ class GaussianInferenceScene(Scene):
         return n_local
 
     def get(self, component: str | int) -> dict:
+        """Return the packed arrays of one component, selected by name or index.
+
+        Returns:
+            Dictionary with the component ``"name"`` and ``"index"``, its boolean ``"mask"``
+            over all Gaussians, the parts of ``"means_planar"``, ``"qso_packed"`` and
+            ``"colors_packed"`` that belong to it, and the ``"sh_degree"`` and
+            ``"sh_compression_mode"`` of the scene.
+
+        Raises:
+            RuntimeError: If the scene is empty.
+            KeyError: If the component does not exist.
+        """
         if self.is_empty():
             raise RuntimeError(
                 "GaussianInferenceScene has been released and contains no packed tensors"

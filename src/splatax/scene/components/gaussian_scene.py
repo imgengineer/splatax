@@ -102,6 +102,14 @@ class GaussianScene(Scene, nnx.Module):
         id: str,
         signal: dict[str, Array] | None = None,
     ) -> GaussianScene:
+        """Create a scene with ``splats`` as its only component, named ``id`` like the scene.
+
+        Values that are not ``nnx.Variable`` instances are wrapped in ``nnx.Param``. The
+        optional ``signal`` arrays must have one row per Gaussian.
+
+        Raises:
+            ValueError: If ``splats`` has no ``"means"`` entry or the scene is inconsistent.
+        """
         if len(splats) == 0 or "means" not in splats:
             raise ValueError("from_splats requires a non-empty mapping containing 'means'")
         scene = cls(id)
@@ -111,6 +119,13 @@ class GaussianScene(Scene, nnx.Module):
         return scene
 
     def validate(self) -> None:
+        """Check the consistency of the scene and raise ``ValueError`` if it is violated.
+
+        A scene with splats must contain ``means``, ``scales``, ``quats`` and ``opacities``
+        and at least one component. Every splat and signal array must have one row per
+        Gaussian, and ``component_index`` must have shape ``(N,)`` and refer only to existing
+        components.
+        """
         required_keys = ("means", "scales", "quats", "opacities")
         missing = [key for key in required_keys if key not in self.splats]
         if len(self.splats) > 0 and missing:
@@ -133,6 +148,7 @@ class GaussianScene(Scene, nnx.Module):
                     raise ValueError("component_index refers to an unknown component")
 
     def num_gaussians(self) -> int:
+        """Return the number of Gaussians, the number of rows of ``means`` (``0`` if absent)."""
         if "means" not in self.splats:
             return 0
         return int(_unwrap(self.splats["means"]).shape[0])
@@ -148,6 +164,17 @@ class GaussianScene(Scene, nnx.Module):
             raise KeyError(f"Unknown component name: {component}") from exc
 
     def get(self, component: str | int) -> dict[str, object]:
+        """Return the Gaussians of one component, selected by name or index.
+
+        Returns:
+            Dictionary with the component ``"name"`` and ``"index"``, its boolean row
+            ``"mask"`` of shape ``(N,)``, and the ``"splats"`` and ``"signal"`` arrays
+            restricted to its rows. The splats are plain arrays, not ``nnx.Variable``
+            instances.
+
+        Raises:
+            KeyError: If the component does not exist.
+        """
         component_id = self._component_id(component)
         mask = self.component_index == component_id
         return {
@@ -159,6 +186,12 @@ class GaussianScene(Scene, nnx.Module):
         }
 
     def state_dict(self) -> dict[str, object]:
+        """Return a snapshot of the scene that :meth:`from_state_dict` restores.
+
+        The dictionary holds the ``"id"``, copies of the ``"splats"`` and ``"signal"`` arrays,
+        the ``"component_names"`` and ``"component_index"``, and ``"splats_requires_grad"``,
+        which is ``False`` for the splats held in an ``nnx.Variable`` other than ``nnx.Param``.
+        """
         return {
             "id": self.id,
             "splats": {
@@ -174,6 +207,16 @@ class GaussianScene(Scene, nnx.Module):
 
     @classmethod
     def from_state_dict(cls, state: dict[str, Any]) -> GaussianScene:
+        """Rebuild a scene from a dictionary produced by :meth:`state_dict`.
+
+        Each splat is copied and wrapped in ``nnx.Param``, or in ``nnx.BatchStat`` when
+        ``"splats_requires_grad"`` marks it ``False``. Without ``"component_names"`` and
+        ``"component_index"``, the splats form a single component named after ``"id"``; a
+        missing ``"signal"`` entry means no signal arrays. The result is validated.
+
+        Raises:
+            KeyError: If ``state`` has no ``"id"`` entry.
+        """
         if "id" not in state:
             raise KeyError("state_dict missing required 'id' entry")
 
@@ -241,6 +284,7 @@ class GaussianScene(Scene, nnx.Module):
         return False
 
     def on_duplicate(self, sel: Array) -> None:
+        """Append copies of the ``component_index`` and ``signal`` rows ``sel``."""
         if self._is_trivial_topology():
             self.resize_trivial_topology(int(self.component_index.shape[0]) + int(sel.shape[0]))
             return
@@ -253,6 +297,7 @@ class GaussianScene(Scene, nnx.Module):
             self._cat_signal(idx_np)
 
     def on_split(self, sel: Array, rest: Array) -> None:
+        """Rebuild ``component_index`` and ``signal`` as rows ``rest`` and two copies of ``sel``."""
         if self._is_trivial_topology():
             self.resize_trivial_topology(int(rest.shape[0]) + 2 * int(sel.shape[0]))
             return
@@ -271,6 +316,7 @@ class GaussianScene(Scene, nnx.Module):
             )
 
     def on_remove(self, remove_mask: Array) -> None:
+        """Drop the ``component_index`` and ``signal`` rows where ``remove_mask`` is ``True``."""
         if self._is_trivial_topology():
             self.resize_trivial_topology(int(remove_mask.shape[0]) - int(jnp.sum(remove_mask)))
             return
@@ -282,6 +328,10 @@ class GaussianScene(Scene, nnx.Module):
             self.signal[key] = self._put_like(v_np[keep_np], value)
 
     def on_relocate(self, dead_indices: Array, sampled_indices: Array) -> None:
+        """Copy the ``component_index`` and ``signal`` rows of the relocation sources.
+
+        Row ``dead_indices[i]`` receives the values of row ``sampled_indices[i]``.
+        """
         if self._is_trivial_topology():
             return
         dead_np = np.asarray(dead_indices, dtype=np.intp)
@@ -295,6 +345,7 @@ class GaussianScene(Scene, nnx.Module):
             self.signal[key] = self._put_like(v_np, value)
 
     def on_sample_add(self, sampled_indices: Array) -> None:
+        """Append copies of the ``component_index`` and ``signal`` rows ``sampled_indices``."""
         if self._is_trivial_topology():
             self.resize_trivial_topology(
                 int(self.component_index.shape[0]) + int(sampled_indices.shape[0])
@@ -309,6 +360,10 @@ class GaussianScene(Scene, nnx.Module):
             self._cat_signal(idx_np)
 
     def on_permute(self, order: Array) -> None:
+        """Reorder the ``component_index`` and ``signal`` rows by ``order``.
+
+        New row ``i`` is old row ``order[i]``.
+        """
         if self._is_trivial_topology():
             return
         ord_np = np.asarray(order, dtype=np.intp)

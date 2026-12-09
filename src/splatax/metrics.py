@@ -33,7 +33,11 @@ from jax import Array
 from .color_correct import color_correct_quadratic
 from .losses import _cached_ssim_window, torch_ssim_loss
 
+#: LPIPS backbones accepted by :class:`LPIPS`, either ``"alex"`` (AlexNet) or ``"vgg"`` (VGG16).
 LPIPSNet = Literal["alex", "vgg"]
+#: LPIPS backends accepted by :class:`LPIPS`. ``"pretrained"`` requires pretrained weights,
+#: ``"gabor"`` always uses the built-in Gabor filterbank, and ``"auto"`` uses pretrained weights
+#: when they are found and the Gabor filterbank otherwise.
 LPIPSBackend = Literal["auto", "pretrained", "gabor"]
 
 # Track one-time fallback warnings per backbone so evaluation loops stay quiet.

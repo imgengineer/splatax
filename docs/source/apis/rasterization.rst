@@ -153,13 +153,13 @@
 渲染模式
 --------
 
-:data:`RenderMode` 与 :data:`RasterizeMode` 分别列出 :func:`rasterization` 的 ``render_mode`` 与 ``rasterize_mode`` 参数可接受的取值。:mod:`splatax.rendering` 中的判定函数用于判断某一渲染模式产生哪些输出。
+.. py:module:: splatax.rendering
+
+:data:`RenderMode` 与 :data:`RasterizeMode` 分别列出 :func:`~splatax.rasterization` 的 ``render_mode`` 与 ``rasterize_mode`` 参数可接受的取值。:mod:`splatax.rendering` 中的判定函数用于判断某一渲染模式产生哪些输出。
 
 .. autodata:: RenderMode
 
 .. autodata:: RasterizeMode
-
-.. py:module:: splatax.rendering
 
 .. autofunction:: render_mode_has_color
 

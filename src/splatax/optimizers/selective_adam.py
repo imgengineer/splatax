@@ -17,6 +17,15 @@ from .._ops import adam as _selective_adam_op
 
 
 class SelectiveAdamState(NamedTuple):
+    """Optimizer state of the Optax transformation returned by :func:`~splatax.selective_adam`.
+
+    Attributes:
+        exp_avg: First-moment estimates, a pytree with the structure of the parameters.
+        exp_avg_sq: Second-moment estimates, with the same structure as ``exp_avg``.
+        step: Scalar ``int32`` count of the updates applied so far; a learning-rate schedule
+            is evaluated at this value.
+    """
+
     exp_avg: Any
     exp_avg_sq: Any
     step: Array

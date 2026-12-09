@@ -36,6 +36,21 @@ class FrameConversion:
         target_scale: float,
         target_axis: Sequence[int],
     ) -> FrameConversion:
+        """Build a conversion from a target origin, a uniform scale and an axis permutation.
+
+        A point ``p`` maps to ``target_scale * (p - target_origin)[target_axis]``.
+
+        Args:
+            target_origin: ``(3,)`` origin of the target frame in source coordinates.
+            target_scale: Positive scale factor applied after the origin shift.
+            target_axis: Permutation of ``(0, 1, 2)``; target axis ``i`` is source axis
+                ``target_axis[i]``. The permutation must be even, so that the axes keep their
+                handedness.
+
+        Raises:
+            ValueError: If ``target_axis`` does not have three distinct entries or is an odd
+                permutation, or if ``target_scale`` is negative.
+        """
         target_axis_list = list(target_axis)
         if len(np.unique(target_axis_list)) != 3 or len(target_axis_list) != 3:
             raise ValueError(f"target_axis must be a permutation of 3 axes, got {target_axis_list}")
@@ -47,11 +62,19 @@ class FrameConversion:
 
     @property
     def target_scale(self) -> float:
+        """Uniform scale factor of the conversion, ``1 / matrix[3, 3]``."""
         return 1.0 / float(self.matrix[3, 3])
 
     def get_transformation_matrices(
         self,
     ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+        """Return the ``(4, 4)`` matrices ``(T, S)`` that :meth:`transform_poses` applies.
+
+        ``T`` is ``matrix`` multiplied by :attr:`target_scale`, so that ``T[3, 3] = 1``; it
+        shifts the origin, permutes the axes and scales. ``S = diag(1 / s, 1 / s, 1 / s, 1)``
+        with ``s = target_scale`` removes the scale from the rotation block of a pose again.
+        Both are ``float32``.
+        """
         T = self.matrix.copy()
         T *= np.float32(self.target_scale)
         inv_s = float(self.matrix[3, 3])
@@ -60,6 +83,16 @@ class FrameConversion:
         return T, S
 
     def transform_poses(self, T_poses_source: np.ndarray) -> np.ndarray:
+        """Convert ``(..., 4, 4)`` homogeneous poses from the source to the target frame.
+
+        Computes ``T @ pose @ S`` with the matrices of :meth:`get_transformation_matrices`. The
+        rotation block is permuted like the axes and stays orthonormal; the translation is
+        shifted, permuted and scaled like a point.
+
+        Returns:
+            ``float32`` poses of shape ``(M, 4, 4)``, where ``M`` is the number of input poses,
+            with size-1 dimensions removed, so that a single pose gives ``(4, 4)``.
+        """
         T_poses = np.asarray(T_poses_source, dtype=np.float32).reshape((-1, 4, 4))
         T, S = self.get_transformation_matrices()
         T_poses = T @ T_poses @ S

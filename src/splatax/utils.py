@@ -23,12 +23,12 @@ def normalized_quat_to_rotmat(quat: Array) -> Array:
 
 
 def log_transform(x: Array) -> Array:
-    """Symmetric log compression sign(x) * log1p(|x|)."""
+    """Symmetric log compression ``sign(x) * log1p(|x|)``."""
     return jnp.sign(x) * jnp.log1p(jnp.abs(x))
 
 
 def inverse_log_transform(y: Array) -> Array:
-    """Inverse of log_transform: sign(y) * expm1(|y|)."""
+    """Inverse of log_transform: ``sign(y) * expm1(|y|)``."""
     return jnp.sign(y) * jnp.expm1(jnp.abs(y))
 
 

@@ -146,6 +146,33 @@ class GaussianInferenceRenderer:
         out: Optional[RenderReturn] = None,
         **kwargs: Any,
     ) -> RenderReturn:
+        """Render the scene from a single camera.
+
+        Exactly one of ``viewmat`` ``(4, 4)`` and ``viewmats`` ``(1, 4, 4)``, and exactly one
+        of ``K`` ``(3, 3)`` and ``Ks`` ``(1, 3, 3)``, must be given. ``tile_size`` (8 or 16)
+        overrides the value given at construction, ``sh_degree`` defaults to the SH degree of
+        the scene, and ``background`` is an optional RGB color. ``near_plane``,
+        ``far_plane``, ``radius_clip`` and ``eps2d`` have the same meaning as in
+        :func:`~splatax.rasterization`. The compiled function is cached for each combination
+        of image size and settings.
+
+        Args:
+            out: Optional result object to fill instead of creating a new one. Its ``frame``
+                must be a float16 array of shape ``(1, height, width, 4)``; its ``frame`` and
+                ``metadata`` are replaced and ``out`` is returned.
+
+        Returns:
+            :class:`~splatax.experimental.RenderReturn` whose ``frame`` is a float16 RGBT image
+            of shape ``(1, height, width, 4)``, with the transmittance ``1 - alpha`` in the
+            last channel.
+
+        Raises:
+            RuntimeError: If the renderer was released, the number of Gaussians in the scene
+                changed after construction, the camera arguments are invalid, or ``out`` has
+                the wrong shape or dtype.
+            TypeError: If an unsupported or unknown keyword argument is passed.
+            ValueError: If ``tile_size`` is not 8 or 16.
+        """
         if self._released or self._scene is None:
             raise RuntimeError("GaussianInferenceRenderer has been released; cannot render")
         if self._scene.num_gaussians != self._num_gaussians:
@@ -208,6 +235,11 @@ class GaussianInferenceRenderer:
         return out
 
     def release(self) -> None:
+        """Drop the references to the scene, the cached SH data and the compiled functions.
+
+        Later :meth:`render` calls raise ``RuntimeError``. Leaving a ``with`` block that uses
+        the renderer calls this method.
+        """
         self._released = True
         self._scene = None
         self._num_gaussians = 0
@@ -216,10 +248,12 @@ class GaussianInferenceRenderer:
 
     @property
     def is_released(self) -> bool:
+        """Whether :meth:`release` has been called."""
         return self._released
 
     @property
     def num_gaussians(self) -> int:
+        """Number of Gaussians the renderer was created for, or ``0`` after :meth:`release`."""
         return 0 if self._released else self._num_gaussians
 
     def __del__(self) -> None:

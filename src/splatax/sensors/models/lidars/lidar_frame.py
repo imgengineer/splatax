@@ -103,6 +103,12 @@ class LidarFrame(Frame):
                 self._optional_property_names.append(key)
 
     def forward(self, *args, **kwargs):
+        """Raise :exc:`NotImplementedError`.
+
+        ``LidarFrame`` has no forward computation; uses such as point-cloud generation or pose
+        optimization are left to the caller. Calling the frame, which delegates to this method,
+        raises the same error.
+        """
         raise NotImplementedError(
             "LidarFrame.forward() is not implemented. Specific use cases "
             "(e.g. point-cloud generation, pose optimization) are handled by callers."
@@ -110,27 +116,36 @@ class LidarFrame(Frame):
 
     @property
     def is_sparse(self) -> bool:
+        """Whether the observations are sparse ``(N, R)``, indexed by ``model_element``."""
         return self.model_element is not None
 
     @property
     def is_dense(self) -> bool:
+        """Whether the observations form a dense ``(H, W, R)`` grid without ``model_element``."""
         return self.model_element is None
 
     @property
     def n_points(self) -> int:
+        """Number of points, ``N`` for sparse and ``H * W`` for dense observations."""
         if self.is_sparse:
             return int(self.distance_m.shape[0])
         return int(self.distance_m.shape[0] * self.distance_m.shape[1])
 
     @property
     def max_returns(self) -> int:
+        """Maximum number of returns per point, ``R``."""
         return int(self.distance_m.shape[-1])
 
     @property
     def optional_properties(self) -> dict[str, Array]:
+        """Arrays passed as ``optional_properties`` at construction, keyed by name.
+
+        Each array is also available as an attribute of the frame.
+        """
         return {name: getattr(self, name) for name in self._optional_property_names}
 
 
+#: LiDAR frames keyed by frame ID.
 LidarFrameSet = dict[FrameId, LidarFrame]
 
 __all__ = ["LidarFrame", "LidarFrameSet"]

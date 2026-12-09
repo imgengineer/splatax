@@ -30,6 +30,10 @@ class DynamicStrategy(DefaultStrategy):
         params: MutableMapping[str, Any],
         optimizers: Dict[str, Any],
     ) -> None:
+        """Check ``params`` and ``optimizers`` as :class:`~splatax.DefaultStrategy` does.
+
+        Call once before the training loop. A failed check raises ``ValueError``.
+        """
         super().check_sanity(params, optimizers)
 
     def initialize_state(
@@ -39,6 +43,13 @@ class DynamicStrategy(DefaultStrategy):
         device: Optional[object] = None,
         init_dynamic: bool = True,
     ) -> Dict[str, Any]:
+        """Return the :class:`~splatax.DefaultStrategy` state plus a ``"dynamic_mask"`` entry.
+
+        ``"dynamic_mask"`` is a boolean array of shape ``(num_gaussians,)`` filled with
+        ``init_dynamic``. ``num_gaussians`` must equal the current number of Gaussians,
+        because the strategy ops resize only state arrays of that length. ``device`` is
+        ignored. Call once before the training loop.
+        """
         del device
         state = super().initialize_state(scene_scale=scene_scale)
         state["dynamic_mask"] = jnp.full((num_gaussians,), bool(init_dynamic), dtype=jnp.bool_)
@@ -52,6 +63,11 @@ class DynamicStrategy(DefaultStrategy):
         step: int,
         info: Dict[str, Any],
     ) -> None:
+        """Check that ``info`` contains the ``key_for_gradient`` entry.
+
+        Behaves as :class:`~splatax.DefaultStrategy` does. The training loop calls this hook
+        once per step, after the gradients have been computed and before the optimizer step.
+        """
         super().step_pre_backward(params, optimizers, state, step, info)
 
     def step_post_backward(
@@ -63,6 +79,17 @@ class DynamicStrategy(DefaultStrategy):
         info: Dict[str, Any],
         packed: bool = False,
     ) -> None:
+        """Run the :class:`~splatax.DefaultStrategy` update, keeping ``"dynamic_mask"`` aligned.
+
+        The training loop calls this hook once per step, after the optimizer step. The
+        ``"dynamic_mask"`` entry of ``state`` is duplicated, split and pruned together with the
+        Gaussians. This method has no ``scene`` argument, so no scene topology hooks are
+        called.
+
+        Raises:
+            RuntimeError: If ``state`` has no ``"dynamic_mask"`` entry, that is, if it was not
+                created by :meth:`initialize_state`.
+        """
         if "dynamic_mask" not in state:
             raise RuntimeError(
                 "DynamicStrategy.step_post_backward called before "
