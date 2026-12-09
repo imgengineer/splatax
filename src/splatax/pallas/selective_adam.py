@@ -54,9 +54,19 @@ def _mlir_adam_elem(
     cop_cs: bool = False,
     skip_zero_state: bool = True,
     need_p_ret: bool = False,
+    hoist_p: bool = False,
     pv_pre_val: ir.Value | None = None,
+    mv_pre_val: ir.Value | None = None,
+    vv_pre_val: ir.Value | None = None,
 ) -> ir.Value | None:
-    """In-place Adam step with fast ``rcp.approx``, FMA, streaming ``cs`` & exact zero-state skip."""
+    """In-place Adam step with fast ``rcp.approx``, FMA, streaming ``cs`` & exact zero-state skip.
+
+    By default the parameter is loaded inside the zero-state branch, so elements whose gradient
+    and moments are all zero cost no parameter read. ``hoist_p`` loads it together with the
+    moments instead, which removes a dependent global round trip where the update almost always
+    runs (visibility-gated rows). ``pv_pre_val`` / ``mv_pre_val`` / ``vv_pre_val`` supply values
+    that were already loaded (e.g. staged in SMEM); results are bit-identical either way.
+    """
     f32 = ir.F32Type.get()
     c0_f32 = arith.constant(f32, 0.0)
 
@@ -69,9 +79,11 @@ def _mlir_adam_elem(
         else:
             memref_d.store(v, r, [idx_v])
 
-    pv_pre = pv_pre_val if pv_pre_val is not None else (_ld(op_r) if need_p_ret else None)
-    mv_old = _ld(om_r)
-    vv_old = _ld(ov_r)
+    pv_pre = (
+        pv_pre_val if pv_pre_val is not None else (_ld(op_r) if (need_p_ret or hoist_p) else None)
+    )
+    mv_old = mv_pre_val if mv_pre_val is not None else _ld(om_r)
+    vv_old = vv_pre_val if vv_pre_val is not None else _ld(ov_r)
 
     def _emit_update() -> None:
         pv = pv_pre if pv_pre is not None else _ld(op_r)
@@ -729,6 +741,11 @@ def selective_adam_trainer_tail_pallas(
     has_means_extra = g_means_extra is not None
     has_dense_reg = bool(dense_scales or dense_opacities)
     rows_per_cta = 32
+    # Phase 4 (fused SH bwd) updates the means of the CTA's rows on warp 0 alone. Warps 5..7
+    # (96 threads) are idle in Pass 2, so they stage those 96 elements' gradient (+ extra
+    # gradient), moments and parameter in SMEM: [g0 | gm_ex? | m | v | p], 96 floats each.
+    mpre_n = rows_per_cta * 3
+    mpre_fields = 5 if has_means_extra else 4
 
     b1_py = float(b1)
     b2_py = float(b2)
@@ -767,13 +784,13 @@ def selective_adam_trainer_tail_pallas(
         s_rows_ref = refs[cur]
         s_meta_ref = refs[cur + 1]
         cur += 2
-        s_means_ref = s_vo_ref = s_bv_ref = s_dir_ref = s_c_ref = None
+        s_means_ref = s_vo_ref = s_bv_ref = s_dir_ref = s_c_ref = s_mpre_ref = None
         if need_shn_recon:
             s_vo_ref, s_bv_ref = refs[cur], refs[cur + 1]
             cur += 2
             if need_dir_grad:
-                s_dir_ref, s_c_ref = refs[cur], refs[cur + 1]
-                cur += 2
+                s_dir_ref, s_c_ref, s_mpre_ref = refs[cur], refs[cur + 1], refs[cur + 2]
+                cur += 3
             else:
                 s_means_ref = refs[cur]
                 cur += 1
@@ -824,6 +841,7 @@ def selective_adam_trainer_tail_pallas(
                 if need_dir_grad:
                     _add_ref("s_dir", s_dir_ref, writable=True)
                     _add_ref("s_c", s_c_ref, writable=True)
+                    _add_ref("s_mpre", s_mpre_ref, writable=True)
                 else:
                     _add_ref("s_means", s_means_ref, writable=True)
 
@@ -965,6 +983,7 @@ def selective_adam_trainer_tail_pallas(
                             omb2_c,
                             eps_c,
                             skip_zero_state=True,
+                            hoist_p=True,
                         )
                         scf.yield_([])
                     scf.yield_([])
@@ -994,6 +1013,7 @@ def selective_adam_trainer_tail_pallas(
                                 omb2_c,
                                 eps_c,
                                 skip_zero_state=True,
+                                hoist_p=True,
                             )
                             scf.yield_([])
                         scf.yield_([])
@@ -1021,6 +1041,7 @@ def selective_adam_trainer_tail_pallas(
                                 omb2_c,
                                 eps_c,
                                 skip_zero_state=True,
+                                hoist_p=True,
                             )
                             scf.yield_([])
                         scf.yield_([])
@@ -1075,6 +1096,7 @@ def selective_adam_trainer_tail_pallas(
                             omb2_c,
                             eps_c,
                             skip_zero_state=True,
+                            hoist_p=True,
                         )
                         scf.yield_([])
                     scf.yield_([])
@@ -1125,7 +1147,10 @@ def selective_adam_trainer_tail_pallas(
                         if need_dir_grad:
                             # Warp 4 (tid 128..159) evaluates SH bases & s_dir in parallel with sh0/stats!
                             # op0 (means) is read-only here because means Adam runs in Pass 4.
-                            if_w4 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c160_i32))
+                            if_w4 = scf.IfOp(
+                                arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c160_i32),
+                                has_else=True,
+                            )
                             with ir.InsertionPoint(if_w4.then_block):
                                 lane_r = arith.subi(tid_i32, c128_i32)
                                 lane_r_idx = arith.index_cast(idx_ty, lane_r)
@@ -1211,6 +1236,33 @@ def selective_adam_trainer_tail_pallas(
                                     memref_d.store(inv_n, s_dir_r, [arith.addi(d_base, c3_idx)])
                                     scf.yield_([])
                                 scf.yield_([])
+                            with ir.InsertionPoint(if_w4.else_block):
+                                # Warps 5..7 (tid 160..255): stage the means gradient, moments and
+                                # parameter of element (tid - 160) for Phase 4, which then reads them
+                                # from SMEM instead of waiting on global memory on warp 0 alone. The
+                                # barrier before Phase 3 orders these SMEM writes before Phase 4 reads.
+                                loc_p = arith.subi(tid_i32, c160_i32)
+                                if_vp = scf.IfOp(_row_visible(arith.divui(loc_p, c3_i32)))
+                                with ir.InsertionPoint(if_vp.then_block):
+                                    loc_p_idx = arith.index_cast(idx_ty, loc_p)
+                                    idx_p = arith.addi(base_3, loc_p_idx)
+                                    s_mp_r = ir_r("s_mpre")
+                                    mp_srcs = [ir_r("g0")]
+                                    if has_means_extra:
+                                        mp_srcs.append(ir_r("gm_ex"))
+                                    mp_srcs.extend((ir_r("om0"), ir_r("ov0"), ir_r("op0")))
+                                    mp_vals = [memref_d.load(r_src, [idx_p]) for r_src in mp_srcs]
+                                    for f_i, v_f in enumerate(mp_vals):
+                                        mp_off = (
+                                            loc_p_idx
+                                            if f_i == 0
+                                            else arith.addi(
+                                                loc_p_idx, arith.constant(idx_ty, f_i * mpre_n)
+                                            )
+                                        )
+                                        memref_d.store(v_f, s_mp_r, [mp_off])
+                                    scf.yield_([])
+                                scf.yield_([])
                         else:
                             if_p2_m = scf.IfOp(
                                 arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c224_i32)
@@ -1241,6 +1293,7 @@ def selective_adam_trainer_tail_pallas(
                                         eps_c,
                                         skip_zero_state=True,
                                         need_p_ret=need_shn_recon,
+                                        hoist_p=True,
                                     )
                                     if need_shn_recon:
                                         assert pv_m is not None
@@ -1562,21 +1615,34 @@ def selective_adam_trainer_tail_pallas(
                             gds = list(if_dir.results)
                             lr_m = memref_d.load(lrs_r, [c0_idx])
                             row3_g = arith.addi(base_3, arith.muli(tid, c3_idx))
-                            g0_r, op0_r, om0_r, ov0_r = (
-                                ir_r("g0"),
-                                ir_r("op0"),
-                                ir_r("om0"),
-                                ir_r("ov0"),
-                            )
+                            op0_r, om0_r, ov0_r = ir_r("op0"), ir_r("om0"), ir_r("ov0")
+                            s_mp_r = ir_r("s_mpre")
+                            e_base = arith.muli(tid, c3_idx)
+                            f_m = 2 if has_means_extra else 1
+
+                            def _mpre(f_i: int, e_idx: ir.Value) -> ir.Value:
+                                off = (
+                                    e_idx
+                                    if f_i == 0
+                                    else arith.addi(e_idx, arith.constant(idx_ty, f_i * mpre_n))
+                                )
+                                return memref_d.load(s_mp_r, [off])
+
                             for d_i in range(3):
                                 idx_m = (
                                     row3_g
                                     if d_i == 0
                                     else arith.addi(row3_g, arith.constant(idx_ty, d_i))
                                 )
-                                gv_m = arith.addf(memref_d.load(g0_r, [idx_m]), gds[d_i])
+                                e_idx = (
+                                    e_base
+                                    if d_i == 0
+                                    else arith.addi(e_base, arith.constant(idx_ty, d_i))
+                                )
+                                # Same association order as before: (g0 + view-dir grad) + extra.
+                                gv_m = arith.addf(_mpre(0, e_idx), gds[d_i])
                                 if has_means_extra:
-                                    gv_m = arith.addf(gv_m, memref_d.load(ir_r("gm_ex"), [idx_m]))
+                                    gv_m = arith.addf(gv_m, _mpre(1, e_idx))
                                 _mlir_adam_elem(
                                     op0_r,
                                     om0_r,
@@ -1590,6 +1656,9 @@ def selective_adam_trainer_tail_pallas(
                                     omb2_c,
                                     eps_c,
                                     skip_zero_state=True,
+                                    mv_pre_val=_mpre(f_m, e_idx),
+                                    vv_pre_val=_mpre(f_m + 1, e_idx),
+                                    pv_pre_val=_mpre(f_m + 2, e_idx),
                                 )
                             scf.yield_([])
                         scf.yield_([])
@@ -1613,6 +1682,7 @@ def selective_adam_trainer_tail_pallas(
                 (
                     plgpu.SMEM((rows_per_cta * 4,), jnp.float32),
                     plgpu.SMEM((rows_per_cta * c_stride,), jnp.float32),
+                    plgpu.SMEM((mpre_fields * mpre_n,), jnp.float32),
                 )
             )
         else:
