@@ -312,9 +312,14 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # 完整测试套件（共 408 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU 测试子集（共 215 项，GitHub Actions CI 默认运行；其中 21 项 GPU 核函数回归测试在 CPU 上自动跳过）
+# CPU 测试子集（共 215 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 21 项 GPU 核函数回归测试在 CPU 上自动跳过）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
+
+# 完整测试套件的语句与分支覆盖率（CPU 测试子集可附加相同参数）
+XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-branch
 
 # 代码静态检查与格式检查
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
+
+测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在提交 `844437a` 上，完整测试套件在 RTX 5090 上全部通过，总覆盖率为 82.46%（语句 85.09%，分支 68.29%）；CPU 测试子集的总覆盖率为 32.95%（语句 33.07%，分支 32.29%）。两者的差距主要来自 `splatax.pallas` 与 `splatax.kernels`：这两个包约占全部语句的 60%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。

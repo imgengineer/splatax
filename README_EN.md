@@ -312,9 +312,14 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # Full test suite (408 tests, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU test subset (215 tests, run by GitHub Actions CI; the 21 GPU kernel regression tests among them are skipped automatically on CPU)
+# CPU test subset (215 tests, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; the 21 GPU kernel regression tests among them are skipped automatically on CPU)
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
+
+# Statement and branch coverage of the full test suite (the same options apply to the CPU test subset)
+XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-branch
 
 # Static analysis and formatting check
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
+
+Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. At commit `844437a`, the full test suite passes on an RTX 5090 with a total coverage of 82.46% (statements 85.09%, branches 68.29%), and the CPU test subset reaches a total of 32.95% (statements 33.07%, branches 32.29%). The gap comes mainly from `splatax.pallas` and `splatax.kernels`: these two packages hold about 60% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.

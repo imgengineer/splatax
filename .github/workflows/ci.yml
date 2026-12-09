@@ -29,18 +29,25 @@ jobs:
         run: uvx ruff format --check src tests examples
 
   cpu-tests:
-    name: CPU Fallback Test Suite
+    name: CPU Fallback Test Suite (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    env:
+      # Overrides .python-version (3.12) so that `uv run` uses the matrix interpreter.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Set up Python 3.12
-        run: uv python install 3.12
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
       - name: Install CPU-only environment (skipping CUDA wheels on CPU runner)
         run: |
-          uv venv --python 3.12
+          uv venv --python ${{ matrix.python-version }}
           python3 - <<'PY'
           import subprocess, tomllib
           data = tomllib.load(open("pyproject.toml", "rb"))
@@ -57,10 +64,34 @@ jobs:
           subprocess.check_call(["uv", "pip", "install", *deps])
           subprocess.check_call(["uv", "pip", "install", "--no-deps", "-e", "."])
           PY
-      - name: Run CPU pytest subset
+      - name: Run CPU pytest subset with coverage
         env:
           JAX_PLATFORMS: cpu
-        run: uv run --no-sync pytest tests -m "not gpu and not cute" -q
+        run: >-
+          uv run --no-sync pytest tests -m "not gpu and not cute" -q
+          --cov=splatax --cov-branch --cov-report=xml --cov-report=html
+      - name: Publish coverage summary
+        run: |
+          {
+            echo "### CPU test coverage (Python ${{ matrix.python-version }})"
+            echo
+            echo "Coverage of \`splatax\` (statements and branches combined): **$(uv run --no-sync coverage report --format=total)%**"
+            echo
+            echo "The GPU kernels in \`splatax.pallas\` and \`splatax.kernels\` do not run on this CPU runner; the README reports the full-suite coverage measured on a GPU."
+            echo
+            echo "<details><summary>Per-file report</summary>"
+            echo
+            uv run --no-sync coverage report --format=markdown
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-cpu-py${{ matrix.python-version }}
+          path: |
+            coverage.xml
+            htmlcov/
 
   build:
     name: Package Build Check

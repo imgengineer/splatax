@@ -44,6 +44,10 @@
 - 明确 `splatax` 为独立实现，其公开 API 参考 `gsplat` 设计；文档将 `gsplat 1.6.0` 表述为 API 参考与性能对照基线，不再称其为上游项目。移除 README 中的“贡献、引用与开源许可”一节。
 - 更正测试数量（完整 GPU 测试套件 360 项；CPU 子集 192 项，其中 21 项仅限 GPU 的核函数回归测试在 CPU 上自动跳过）、3DGS 论文标题、README 中对 v0.1.0 后端优先级的描述、`splatax-profile` 的用法与用途、`splatax-view` 支持的显示模式、`rasterization()` 中 `packed` 参数的默认值、`examples/av_trainer.py --ckpt` 示例、`DeformNetwork` 的输出项、Grain 数据管线的适用范围、Orbax 检查点为同步保存、评测报告中的逐场景加速区间，并注明 `32b` / `16b` SH 压缩为有损量化；修复若干未能正确渲染的行内代码与粗体标记。
 
+### 打包与 CI
+- GitHub Actions CI 的 CPU 测试子集改为在 Python 3.12 与 3.13 上分别运行，并使用 `pytest-cov` 统计语句与分支覆盖率；覆盖率写入作业摘要（job summary），`coverage.xml` 与 HTML 报告以 artifact 形式上传。README 补充了完整测试套件与 CPU 测试子集的覆盖率。
+- PyPI 分类标签由 `Operating System :: OS Independent` 改为 `Operating System :: POSIX :: Linux`，与 CI 实际测试的平台一致。
+
 ## [0.1.1] - 2026-12-06
 
 ### 变更

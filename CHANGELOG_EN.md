@@ -44,6 +44,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Stated that `splatax` is an independent implementation whose public API is modeled on `gsplat`; the documentation now describes `gsplat 1.6.0` as the API reference and performance baseline rather than as an upstream project. Removed the "Development, Citation & License" section from the READMEs.
 - Corrected the test counts (360 tests in the full GPU suite; 192 in the CPU subset, of which 21 GPU-only kernel regression tests are skipped automatically on CPU), the title of the 3DGS paper, the backend priority described for v0.1.0 in the READMEs, the usage and purpose of `splatax-profile`, the display modes of `splatax-view`, the default of `packed` in `rasterization()`, the `examples/av_trainer.py --ckpt` example, the outputs of `DeformNetwork`, the scope of the Grain data pipeline, the synchronous behavior of Orbax checkpointing, and the per-scene speedup range in the evaluation report, and noted that the `32b` / `16b` SH compression modes are lossy; fixed several inline-code and bold spans that did not render correctly.
 
+### Packaging & CI
+- GitHub Actions CI now runs the CPU test subset on both Python 3.12 and 3.13 and measures statement and branch coverage with `pytest-cov`; the coverage is written to the job summary, and `coverage.xml` and an HTML report are uploaded as an artifact. The READMEs now report the coverage of the full test suite and of the CPU test subset.
+- The PyPI classifier `Operating System :: OS Independent` is replaced with `Operating System :: POSIX :: Linux`, the platform tested in CI.
+
 ## [0.1.1] - 2026-12-06
 
 ### Changed
