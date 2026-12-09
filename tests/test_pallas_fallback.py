@@ -1891,6 +1891,109 @@ def test_pallas_2dgs_fused_bwd_variants():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("seed", [750, 751])
+def test_pallas_2dgs_warp_culling_is_exact(seed: int, monkeypatch: pytest.MonkeyPatch):
+    """Per-warp culling in the fused 2DGS kernels never drops a contributing surfel.
+
+    With culling on and off, the forward outputs are bit-identical on the AoS and the SoA path,
+    and the gradients agree up to the summation order of the float atomics.
+    """
+    import splatax.pallas.rasterize_2dgs as r2d
+
+    rng = np.random.default_rng(seed)
+    m_cnt, w_px, h_px, ts, cdim = 1200, 96, 64, 16, 4
+    tw, th = w_px // ts, h_px // ts
+    k_mat = np.array([[70.0, 0.0, w_px / 2.0], [0.0, 70.0, h_px / 2.0], [0.0, 0.0, 1.0]])
+
+    def unit(v: np.ndarray) -> np.ndarray:
+        return v / np.linalg.norm(v, axis=-1, keepdims=True)
+
+    # Surfels from 0.15 to 6 units away, sizes over three orders of magnitude, a third of them
+    # within two degrees of edge-on, and opacities around the alpha threshold.
+    depth = np.exp(rng.uniform(np.log(0.15), np.log(6.0), m_cnt))
+    mean = np.stack(
+        [rng.uniform(-0.8, 0.8, m_cnt) * depth, rng.uniform(-0.6, 0.6, m_cnt) * depth, depth],
+        axis=-1,
+    )
+    view = unit(mean)
+    normal = unit(rng.normal(size=(m_cnt, 3)))
+    edge_on = rng.random(m_cnt) < 1.0 / 3.0
+    tilt = np.deg2rad(rng.uniform(0.0, 2.0, m_cnt))[:, None]
+    in_plane = unit(np.cross(view, rng.normal(size=(m_cnt, 3))))
+    normal[edge_on] = (np.cos(tilt) * in_plane + np.sin(tilt) * view)[edge_on]
+    t_u = unit(np.cross(normal, rng.normal(size=(m_cnt, 3))))
+    t_v = np.cross(normal, t_u)
+    s_uv = np.exp(rng.uniform(np.log(1e-3), np.log(0.6), size=(m_cnt, 2)))
+    rt = k_mat @ np.stack([s_uv[:, :1] * t_u, s_uv[:, 1:] * t_v, mean], axis=-1)
+    # A few broken ray transforms.
+    rt[0] = np.nan
+    rt[1] = np.inf
+    rt[2] = 0.0
+    rt[3] = np.outer([1.0, 2.0, 3.0], [1.0, -1.0, 40.0])
+    rt[4] *= 1e30
+    rt[5, :, 2] *= -1.0
+    # Projected centres as in fully_fused_projection_2dgs.
+    sign = np.array([1.0, 1.0, -1.0])
+    with np.errstate(all="ignore"):
+        dist = np.sum(sign * rt[:, 2] * rt[:, 2], axis=-1)
+        f = sign / np.where(np.abs(dist) > 1e-12, dist, 1.0)[:, None]
+        m2d = np.stack(
+            [np.sum(f * rt[:, 0] * rt[:, 2], -1), np.sum(f * rt[:, 1] * rt[:, 2], -1)], -1
+        )
+    opac = np.where(
+        rng.random(m_cnt) < 0.5,
+        rng.uniform(0.8, 3.0, m_cnt) / 255.0,
+        rng.uniform(0.02, 0.95, m_cnt),
+    )
+    colors = rng.uniform(0.0, 1.0, size=(m_cnt, cdim))
+
+    # Every tile lists every surfel, so the per-warp culling is the only filter.
+    n_isects = th * tw * m_cnt
+    offs = jnp.asarray((np.arange(th * tw) * m_cnt).reshape(1, th, tw), dtype=jnp.int32)
+    fids = jnp.asarray(np.tile(np.arange(m_cnt), th * tw), dtype=jnp.int32)
+    cts = tuple(
+        jnp.asarray(rng.normal(size=(1, h_px, w_px, c)), dtype=jnp.float32) for c in (cdim, 1, 3, 1)
+    ) + (jnp.zeros((1, h_px, w_px, 1), dtype=jnp.float32),)
+
+    def inputs(m_rows: int) -> tuple[jax.Array, ...]:
+        """Surfel arrays padded with ``m_rows - m_cnt`` rows that no tile lists."""
+
+        def pad(arr: np.ndarray) -> jax.Array:
+            out = np.zeros((1, m_rows, *arr.shape[1:]), dtype=np.float32)
+            out[0, :m_cnt] = arr
+            return jnp.asarray(out)
+
+        return pad(m2d), pad(rt), pad(colors), pad(opac), pad(normal), pad(np.zeros((m_cnt, 2)))
+
+    def render(*args: jax.Array) -> tuple[jax.Array, ...]:
+        return r2d.rasterize_2dgs_pallas(*args, w_px, h_px, ts, offs, fids, distloss=True)
+
+    def run(cull: bool) -> tuple[str, list[np.ndarray], list[np.ndarray]]:
+        monkeypatch.setattr(r2d, "_CULL_2DGS", cull)
+        hlo = jax.jit(lambda: render(*inputs(m_cnt))).lower().as_text()
+        # The forward pass takes the AoS kernel when the pairs are at least twice the surfels.
+        assert r2d._should_use_aos_2dgs(ts, cdim, m_cnt, n_isects, False)
+        assert not r2d._should_use_aos_2dgs(ts, cdim, n_isects, n_isects, False)
+        fwd = [
+            np.asarray(v)
+            for m_rows in (m_cnt, n_isects)
+            for v in jax.jit(lambda m=m_rows: render(*inputs(m)))()
+        ]
+        grads = jax.jit(lambda: jax.vjp(render, *inputs(m_cnt))[1](cts))()
+        return hlo, fwd, [np.asarray(g) for g in grads[:5]]
+
+    hlo_on, fwd_on, grads_on = run(True)
+    hlo_off, fwd_off, grads_off = run(False)
+    assert hlo_on != hlo_off  # the switch really rebuilt the kernels
+    assert float(fwd_off[1].max()) > 0.5
+    for got, ref in zip(fwd_on, fwd_off, strict=True):
+        assert np.array_equal(got, ref, equal_nan=True)
+    for got, ref in zip(grads_on, grads_off, strict=True):
+        scale = float(np.nanmax(np.abs(ref))) if np.isfinite(ref).any() else 1.0
+        np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5 * max(scale, 1.0))
+
+
+@pytest.mark.gpu
 def test_pallas_eval3d_fused_bwd_variants():
     """Fused MLIR Eval3D fwd+bwd matches CuTe across pinhole/dense rays, hit_dist, normals, bg."""
     from splatax._ops import isect_offset_encode, isect_tiles
