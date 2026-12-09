@@ -35,8 +35,11 @@ from ._mgpu import (
     _is_blackwell,
     _mlir_reduce_bg_and_last,
     _mlir_warp_reduce_store_packed,
+    _ptx_abs,
     _ptx_bar_red_or_cta,
     _ptx_bar_warp_sync,
+    _ptx_brev,
+    _ptx_clz,
     _ptx_cp_async_16,
     _ptx_cp_async_16_u32,
     _ptx_cp_async_commit,
@@ -47,6 +50,8 @@ from ._mgpu import (
     _ptx_ld_global_v8_f32,
     _ptx_ld_shared_f32,
     _ptx_ld_shared_i32,
+    _ptx_ld_shared_v4_f32,
+    _ptx_lg2_approx,
     _ptx_rcp_approx,
     _ptx_redux_max_s32,
     _ptx_rsqrt_approx,
@@ -54,6 +59,7 @@ from ._mgpu import (
     _ptx_st_shared_f32,
     _ptx_st_shared_i32,
     _ptx_vote_any,
+    _ptx_vote_ballot,
     _smem_addr_u32,
     _smem_base_u32,
     mgpu_any_cta,
@@ -449,6 +455,131 @@ def _mlir_gq_from_vr(
     )
 
 
+# Slack keeping `_mlir_eval3d_reaches_box` conservative against float32 rounding: relative slack on
+# every interval and product magnitude, and relative and absolute slack on the threshold.
+_CULL3D_REL: float = 1.0e-5
+_CULL3D_S2_REL: float = 1.0e-4
+_CULL3D_S2_ABS: float = 2.0e-3
+# Test hook: False makes the fused kernels visit every Gaussian of each chunk, as before culling.
+_CULL_EVAL3D: bool = True
+
+
+def _mlir_warp_box(
+    vecs: list[tuple[ir.Value, ir.Value, ir.Value]], valid: list[ir.Value]
+) -> tuple[list[ir.Value], list[ir.Value]]:
+    """Return ``(centre, radius)`` of the axis-aligned box that holds the valid ``vecs`` of a warp.
+
+    All 32 lanes must call this. Invalid entries are ignored, and a NaN entry makes the box NaN.
+    """
+    f32 = ir.F32Type.get()
+    pos_inf = arith.constant(f32, math.inf)
+    neg_inf = arith.constant(f32, -math.inf)
+    c05 = arith.constant(f32, 0.5)
+    rel = arith.constant(f32, _CULL3D_REL)
+    centre: list[ir.Value] = []
+    radius: list[ir.Value] = []
+    for comp in range(3):
+        lo, hi = pos_inf, neg_inf
+        for vec, ok in zip(vecs, valid, strict=True):
+            lo = arith.select(ok, arith.minimumf(lo, vec[comp]), lo)
+            hi = arith.select(ok, arith.maximumf(hi, vec[comp]), hi)
+        for delta in (16, 8, 4, 2, 1):
+            lo = arith.minimumf(lo, mgpu.utils.shfl_bfly(lo, delta))
+            hi = arith.maximumf(hi, mgpu.utils.shfl_bfly(hi, delta))
+        c = arith.mulf(c05, arith.addf(lo, hi))
+        r = arith.mulf(c05, arith.subf(hi, lo))
+        centre.append(c)
+        radius.append(math_d.fma(rel, arith.addf(_ptx_abs(c), r), r))
+    return centre, radius
+
+
+def _mlir_eval3d_reaches_box(
+    rs: list[ir.Value],
+    v: list[ir.Value],
+    op: ir.Value,
+    ro_box: tuple[list[ir.Value], list[ir.Value]] | None,
+    rd_box: tuple[list[ir.Value], list[ir.Value]],
+) -> ir.Value:
+    """Return ``i1``: False only if a Gaussian cannot reach ``alpha >= ALPHA_THRESHOLD`` on any ray
+    whose direction lies in ``rd_box`` and whose origin lies in ``ro_box``.
+
+    The kernels whiten each ray with ``RS = S^-1 R^T``: ``grd_r = RS @ rd``, and ``gro = v`` for
+    pinhole rays (``ro_box`` None) or ``gro = RS @ (ro - v)`` otherwise. They reach the threshold
+    only where ``|gro x grd_r|^2 / max(|grd_r|^2, 1e-16)`` is at most
+    ``2 ln(op / ALPHA_THRESHOLD)``. Over the boxes every component of ``grd_r``, ``gro`` and their
+    cross product lies in an interval, which bounds that ratio from below. The slack covers the
+    float32 rounding of the kernels and of this test, and NaN or infinite inputs never cull.
+    """
+    f32 = ir.F32Type.get()
+    i1 = ir.IntegerType.get_signless(1)
+    c0_f = arith.constant(f32, 0.0)
+    rel = arith.constant(f32, _CULL3D_REL)
+    a_rs = [_ptx_abs(x) for x in rs]
+
+    def _clamp0(x: ir.Value) -> ir.Value:
+        # NaN maps to 0, which is always a valid lower bound.
+        return arith.select(arith.cmpf(arith.CmpFPredicate.OGT, x, c0_f), x, c0_f)
+
+    def _rs_row(i: int, ctr: list[ir.Value], rad: list[ir.Value]) -> tuple[ir.Value, ir.Value]:
+        """Centre and half-width plus slack of ``(RS @ x)_i`` for ``x`` in ``ctr +- rad``."""
+        a0, a1, a2 = a_rs[3 * i], a_rs[3 * i + 1], a_rs[3 * i + 2]
+        mid = math_d.fma(
+            rs[3 * i], ctr[0], math_d.fma(rs[3 * i + 1], ctr[1], arith.mulf(rs[3 * i + 2], ctr[2]))
+        )
+        half = math_d.fma(a0, rad[0], math_d.fma(a1, rad[1], arith.mulf(a2, rad[2])))
+        size = arith.addf(
+            math_d.fma(
+                a0,
+                _ptx_abs(ctr[0]),
+                math_d.fma(a1, _ptx_abs(ctr[1]), arith.mulf(a2, _ptx_abs(ctr[2]))),
+            ),
+            half,
+        )
+        return mid, math_d.fma(rel, size, half)
+
+    rd_c, rd_r = rd_box
+    w = [_rs_row(i, rd_c, rd_r) for i in range(3)]
+    if ro_box is None:
+        # Pinhole rays: the kernels use the same whitened origin v, so it is exact.
+        g = [(v[i], c0_f) for i in range(3)]
+    else:
+        ro_c, ro_r = ro_box
+        d_c = [arith.subf(ro_c[j], v[j]) for j in range(3)]
+        g = [_rs_row(i, d_c, ro_r) for i in range(3)]
+    w_hi = [arith.addf(_ptx_abs(m), h) for m, h in w]
+    g_hi = [arith.addf(_ptx_abs(m), h) for m, h in g]
+
+    def _cross_lb(j: int, k: int) -> ir.Value:
+        """Lower bound of ``|g_j w_k - g_k w_j|`` over the boxes."""
+        (gj, gjh), (gk, gkh) = g[j], g[k]
+        (wj, wjh), (wk, wkh) = w[j], w[k]
+        mid = math_d.fma(gj, wk, arith.negf(arith.mulf(gk, wj)))
+        half = arith.addf(
+            math_d.fma(_ptx_abs(gj), wkh, arith.mulf(gjh, w_hi[k])),
+            math_d.fma(_ptx_abs(gk), wjh, arith.mulf(gkh, w_hi[j])),
+        )
+        size = math_d.fma(g_hi[j], w_hi[k], arith.mulf(g_hi[k], w_hi[j]))
+        return _clamp0(arith.subf(_ptx_abs(mid), math_d.fma(rel, size, half)))
+
+    lb = [_cross_lb(1, 2), _cross_lb(2, 0), _cross_lb(0, 1)]
+    num = math_d.fma(lb[0], lb[0], math_d.fma(lb[1], lb[1], arith.mulf(lb[2], lb[2])))
+    den = arith.maximumf(
+        math_d.fma(w_hi[0], w_hi[0], math_d.fma(w_hi[1], w_hi[1], arith.mulf(w_hi[2], w_hi[2]))),
+        arith.constant(f32, 1e-16),
+    )
+    s2 = arith.mulf(
+        arith.constant(f32, float(2.0 * math.log(2.0))),
+        _ptx_lg2_approx(arith.mulf(op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD)))),
+    )
+    s2_hi = math_d.fma(
+        s2,
+        arith.constant(f32, float(1.0 + _CULL3D_S2_REL)),
+        arith.constant(f32, float(_CULL3D_S2_ABS)),
+    )
+    miss = arith.cmpf(arith.CmpFPredicate.OGT, num, arith.mulf(s2_hi, den))
+    return arith.xori(miss, arith.constant(i1, 1))
+
+
 def _backward_eval3d_pallas_fused(
     packed_fwd_1d: Array,
     packed_bwd_1d: Array,
@@ -766,6 +897,12 @@ def _backward_eval3d_pallas_fused(
                     pix_ro.append((rr[0], rr[1], rr[2]))
                     pix_rd.append((rr[3], rr[4], rr[5]))
                     pix_rok.append(arith.andi(in_p, rr[6]))
+
+            # Ray boxes of this warp's pixels for the per-warp culling.
+            cull_rd_box = _mlir_warp_box(pix_rd, pix_rok) if _CULL_EVAL3D else None
+            cull_ro_box = (
+                _mlir_warp_box(pix_ro, pix_rok) if _CULL_EVAL3D and not pinhole_inline else None
+            )
 
             tile_idx = arith.index_cast(idx_ty, tile_global)
             start = memref_d.load(off_ir, [tile_idx])
@@ -1507,14 +1644,46 @@ def _backward_eval3d_pallas_fused(
                         with ir.InsertionPoint(if_active_w.then_block):
                             k_start = arith.maxsi(arith.subi(base_step, warp_max), c0_i32)
                             k_end = arith.minsi(arith.addi(base_step, c1_i32), c32_i32)
+                            # Each lane culls one Gaussian of the chunk against this warp's
+                            # rays, and the loop skips the ones that cannot reach them. As in the
+                            # 2DGS backward, the counter loop stays and the skip is a uniform test.
+                            slot_l = arith.addi(cur_off_i32, lane)
+                            g_l = _ptx_ld_shared_i32(_smem_addr_u32(b_sidx, slot_l))
+                            if _CULL_EVAL3D:
+                                assert cull_rd_box is not None
+                                sf_l = _smem_addr_u32(
+                                    b_fwd, arith.muli(slot_l, arith.constant(i32, fwd_stride))
+                                )
+                                cull_vals = [
+                                    x
+                                    for off in (0, 16, 32)
+                                    for x in _ptx_ld_shared_v4_f32(sf_l, off)
+                                ]
+                                reach_l = _mlir_eval3d_reaches_box(
+                                    cull_vals[:9],
+                                    cull_vals[9:12],
+                                    _ptx_ld_shared_f32(sf_l, 48),
+                                    cull_ro_box,
+                                    cull_rd_box,
+                                )
+                            else:
+                                reach_l = c1_i1
+                            k_mask = _ptx_vote_ballot(
+                                arith.andi(
+                                    arith.cmpi(arith.CmpIPredicate.sge, g_l, c0_i32), reach_l
+                                )
+                            )
                             k_loop = scf.ForOp(k_start, k_end, c1_i32, w_floats)
                             with ir.InsertionPoint(k_loop.body):
                                 k_i32 = k_loop.induction_variable
                                 slot_k = arith.addi(cur_off_i32, k_i32)
                                 k_st = list(k_loop.inner_iter_args)
-                                g_k = _ptx_ld_shared_i32(_smem_addr_u32(b_sidx, slot_k))
                                 if_gk = scf.IfOp(
-                                    arith.cmpi(arith.CmpIPredicate.sge, g_k, c0_i32),
+                                    arith.cmpi(
+                                        arith.CmpIPredicate.ne,
+                                        arith.andi(arith.shrui(k_mask, k_i32), c1_i32),
+                                        c0_i32,
+                                    ),
                                     in_tys,
                                     has_else=True,
                                 )
@@ -2824,6 +2993,12 @@ def _forward_eval3d_pallas_fused(
                     pix_rd.append((rr[3], rr[4], rr[5]))
                     pix_rok.append(arith.andi(in_p, rr[6]))
 
+            # Ray boxes of this warp's pixels for the per-warp culling.
+            cull_rd_box = _mlir_warp_box(pix_rd, pix_rok) if _CULL_EVAL3D else None
+            cull_ro_box = (
+                _mlir_warp_box(pix_ro, pix_rok) if _CULL_EVAL3D and not pinhole_inline else None
+            )
+
             tile_idx = arith.index_cast(idx_ty, tile_global)
             start = memref_d.load(off_ir, [tile_idx])
             next_tg = arith.addi(tile_global, c1_i32)
@@ -2881,26 +3056,110 @@ def _forward_eval3d_pallas_fused(
                 idx_ty, arith.muli(warp, arith.constant(i32, n_attr * chunk_sz))
             )
 
+            def _cull_masks(batch_len: ir.Value, cur_buf_off: ir.Value | None) -> list[ir.Value]:
+                """Ballots of the chunk entries 0-31 and 32-63 that may reach this warp's rays.
+
+                Invalid ids stay in the masks so that they still end the pixels, as before culling.
+                """
+                masks: list[ir.Value] = []
+                for half_i in range((chunk_sz + 31) // 32):
+                    k_l = lane if half_i == 0 else arith.addi(lane, arith.constant(i32, 32))
+                    # Lanes past a 16-entry chunk read a valid slot and are masked out below.
+                    k_a = (
+                        arith.andi(k_l, arith.constant(i32, chunk_sz - 1)) if chunk_sz < 32 else k_l
+                    )
+                    if use_aos:
+                        assert cur_buf_off is not None
+                        slot_l = arith.addi(cur_buf_off, k_a)
+                        g_l = memref_d.load(s_idx_ir, [arith.index_cast(idx_ty, slot_l)])
+                    elif is_t8:
+                        g_l = memref_d.load(
+                            s_idx_ir, [arith.index_cast(idx_ty, arith.addi(warp_idx_base_t8, k_a))]
+                        )
+                    else:
+                        g_l = memref_d.load(s_idx_ir, [arith.index_cast(idx_ty, k_a)])
+                    if _CULL_EVAL3D:
+                        assert cull_rd_box is not None
+                        if use_aos:
+                            sb_l = _smem_addr_u32(
+                                _smem_base_u32(s_attr_ir),
+                                arith.muli(slot_l, arith.constant(i32, fwd_stride)),
+                            )
+                            cull_vals = [
+                                x for off in (0, 16, 32) for x in _ptx_ld_shared_v4_f32(sb_l, off)
+                            ]
+                            cull_vals.append(_ptx_ld_shared_f32(sb_l, 48))
+                        else:
+                            a_base = arith.index_cast(idx_ty, k_a)
+                            if is_t8:
+                                a_base = arith.addi(warp_attr_base_t8, a_base)
+                            cull_vals = [
+                                memref_d.load(
+                                    s_attr_ir,
+                                    [
+                                        a_base
+                                        if f == 0
+                                        else arith.addi(
+                                            a_base, arith.constant(idx_ty, f * chunk_sz)
+                                        )
+                                    ],
+                                )
+                                for f in range(13)
+                            ]
+                        reach_l = _mlir_eval3d_reaches_box(
+                            cull_vals[:9], cull_vals[9:12], cull_vals[12], cull_ro_box, cull_rd_box
+                        )
+                    else:
+                        reach_l = c1_i1
+                    masks.append(
+                        _ptx_vote_ballot(
+                            arith.andi(
+                                arith.cmpi(arith.CmpIPredicate.slt, k_l, batch_len),
+                                arith.ori(
+                                    arith.cmpi(arith.CmpIPredicate.slt, g_l, c0_i32), reach_l
+                                ),
+                            )
+                        )
+                    )
+                if len(masks) == 1:
+                    masks.append(c0_i32)
+                return masks
+
             def _emit_k_loop(
                 st_in: list[ir.Value],
                 batch_len: ir.Value,
                 batch_off: ir.Value,
                 cur_buf_off: ir.Value | None,
             ) -> list[ir.Value]:
-                k_types = [i32, *all_state_tys]
-                k_loop = scf.WhileOp(k_types, [c0_i32, *st_in])
+                k_types = [i32, i32, *all_state_tys]
+                k_loop = scf.WhileOp(k_types, [*_cull_masks(batch_len, cur_buf_off), *st_in])
                 k_before = k_loop.before.blocks.append(*k_types)
                 with ir.InsertionPoint(k_before):
-                    k_cur = k_before.arguments[0]
-                    any_w = _ptx_vote_any(_thr_alive(list(k_before.arguments[1:])))
+                    any_w = _ptx_vote_any(_thr_alive(list(k_before.arguments[2:])))
                     scf.condition(
-                        arith.andi(arith.cmpi(arith.CmpIPredicate.slt, k_cur, batch_len), any_w),
+                        arith.andi(
+                            arith.cmpi(
+                                arith.CmpIPredicate.ne,
+                                arith.ori(k_before.arguments[0], k_before.arguments[1]),
+                                c0_i32,
+                            ),
+                            any_w,
+                        ),
                         list(k_before.arguments),
                     )
                 k_after = k_loop.after.blocks.append(*k_types)
                 with ir.InsertionPoint(k_after):
-                    k_cur = k_after.arguments[0]
-                    all_in = list(k_after.arguments[1:])
+                    m_lo, m_hi = k_after.arguments[0], k_after.arguments[1]
+                    lo_nz = arith.cmpi(arith.CmpIPredicate.ne, m_lo, c0_i32)
+                    m_cur = arith.select(lo_nz, m_lo, m_hi)
+                    k_bit = _ptx_clz(_ptx_brev(m_cur))
+                    k_cur = arith.select(lo_nz, k_bit, arith.addi(k_bit, arith.constant(i32, 32)))
+                    m_rest = arith.andi(m_cur, arith.subi(m_cur, c1_i32))
+                    next_masks = [
+                        arith.select(lo_nz, m_rest, m_lo),
+                        arith.select(lo_nz, m_hi, m_rest),
+                    ]
+                    all_in = list(k_after.arguments[2:])
                     p_states_in = [
                         all_in[p * pix_st_len : (p + 1) * pix_st_len] for p in range(n_pix)
                     ]
@@ -3155,8 +3414,8 @@ def _forward_eval3d_pallas_fused(
                             ps = p_states_in[p]
                             dead_out.extend([ps[0], ps[1], ps[2], c0_i1, *ps[4:]])
                         scf.yield_(dead_out)
-                    scf.yield_([arith.addi(k_cur, c1_i32), *list(if_gk.results)])
-                return list(k_loop.results[1:])
+                    scf.yield_([*next_masks, *list(if_gk.results)])
+                return list(k_loop.results[2:])
 
             if n_isects > 0:
                 init_active = (

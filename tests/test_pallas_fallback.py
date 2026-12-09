@@ -1994,6 +1994,123 @@ def test_pallas_2dgs_warp_culling_is_exact(seed: int, monkeypatch: pytest.Monkey
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("pinhole", [True, False])
+@pytest.mark.parametrize("ts", [8, 16])
+def test_pallas_eval3d_warp_culling_is_exact(
+    ts: int, pinhole: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """Per-warp culling in the fused Eval3D kernels never drops a contributing Gaussian.
+
+    With culling on and off, the forward outputs are bit-identical on the AoS and the SoA path,
+    and the gradients agree up to the summation order of the float atomics.
+    """
+    import splatax.pallas.rasterize_eval3d as r3d
+
+    rng = np.random.default_rng(760 + ts + int(pinhole))
+    n_pts, w_px, h_px, cdim, focal = 900, 64, 48, 3, 50.0
+    tw, th = w_px // ts, h_px // ts
+    # Gaussians from 0.2 to 6 units away, sizes over three orders of magnitude, a quarter of them
+    # needles, opacities around the alpha threshold, and a few broken ones.
+    depth = np.exp(rng.uniform(np.log(0.2), np.log(6.0), n_pts))
+    means = np.stack(
+        [rng.uniform(-0.7, 0.7, n_pts) * depth, rng.uniform(-0.5, 0.5, n_pts) * depth, depth], -1
+    )
+    quats = rng.normal(size=(n_pts, 4))
+    scales = np.exp(rng.uniform(np.log(1e-3), np.log(0.5), size=(n_pts, 3)))
+    scales[rng.random(n_pts) < 0.25, 1:] *= 1e-3
+    opac = np.where(
+        rng.random(n_pts) < 0.5,
+        rng.uniform(0.8, 3.0, n_pts) / 255.0,
+        rng.uniform(0.02, 0.95, n_pts),
+    )
+    means[0] = np.nan
+    means[1, 2] = -1.0
+    scales[2] = 0.0
+    scales[3] = np.inf
+    quats[4] = 0.0
+    colors = rng.uniform(0.0, 1.0, size=(n_pts, cdim))
+
+    if pinhole:
+        cam = np.zeros(16)
+        cam[3:12] = np.eye(3).reshape(-1)
+        cam[12:14] = 1.0 / focal
+        cam[14:16] = (w_px / 2.0, h_px / 2.0)
+        pin_cam = jnp.asarray(cam.reshape(1, 1, 16), dtype=jnp.float32)
+        rays: tuple[jax.Array | None, ...] = (None, None, None)
+    else:
+        # Per-pixel ray origins, as with a rolling shutter, and a few invalid rays.
+        pin_cam = None
+        yy, xx = np.mgrid[0:h_px, 0:w_px]
+        rd = np.stack(
+            [(xx + 0.5 - w_px / 2.0) / focal, (yy + 0.5 - h_px / 2.0) / focal, np.ones(xx.shape)],
+            axis=-1,
+        )
+        rd /= np.linalg.norm(rd, axis=-1, keepdims=True)
+        rays = (
+            jnp.asarray(rng.uniform(-0.02, 0.02, size=(1, h_px, w_px, 3)), dtype=jnp.float32),
+            jnp.asarray(rd[None], dtype=jnp.float32),
+            jnp.asarray(rng.random((1, h_px, w_px)) > 0.1),
+        )
+
+    # Every tile lists every Gaussian, so the per-warp culling is the only filter.
+    n_isects = th * tw * n_pts
+    offs = jnp.asarray((np.arange(th * tw) * n_pts).reshape(1, 1, th, tw), dtype=jnp.int32)
+    fids = jnp.asarray(np.tile(np.arange(n_pts), th * tw), dtype=jnp.int32)
+    cts = tuple(
+        jnp.asarray(rng.normal(size=(1, 1, h_px, w_px, c)), dtype=jnp.float32) for c in (cdim, 1, 3)
+    )
+
+    def inputs(m_rows: int) -> tuple[jax.Array, ...]:
+        """Gaussian arrays padded with ``m_rows - n_pts`` rows that no tile lists."""
+
+        def pad(arr: np.ndarray, n_lead: int) -> jax.Array:
+            out = np.zeros((*(1,) * n_lead, m_rows, *arr.shape[1:]), dtype=np.float32)
+            out[(0,) * n_lead + (slice(0, n_pts),)] = arr
+            return jnp.asarray(out)
+
+        return pad(means, 1), pad(quats, 1), pad(scales, 1), pad(colors, 2), pad(opac, 2)
+
+    def render(*args: jax.Array) -> tuple[jax.Array, ...]:
+        out = r3d.rasterize_eval3d_pallas(
+            *args,
+            *rays,
+            w_px,
+            h_px,
+            ts,
+            offs,
+            fids,
+            return_normals=True,
+            return_last_ids=False,
+            pinhole_cam=pin_cam,
+        )
+        return tuple(x for x in out if x is not None)
+
+    def run(cull: bool) -> tuple[str, list[np.ndarray], list[np.ndarray]]:
+        monkeypatch.setattr(r3d, "_CULL_EVAL3D", cull)
+        hlo = jax.jit(lambda: render(*inputs(n_pts))).lower().as_text()
+        # The forward pass takes the AoS kernel when the pairs are at least twice the Gaussians.
+        assert r3d._should_use_aos_eval3d(ts, cdim, n_pts, n_pts, n_isects, False)
+        assert not r3d._should_use_aos_eval3d(ts, cdim, n_isects, n_isects, n_isects, False)
+        fwd = [
+            np.asarray(v)
+            for m_rows in (n_pts, n_isects)
+            for v in jax.jit(lambda m=m_rows: render(*inputs(m)))()
+        ]
+        grads = jax.jit(lambda: jax.vjp(render, *inputs(n_pts))[1](cts))()
+        return hlo, fwd, [np.asarray(g) for g in grads]
+
+    hlo_on, fwd_on, grads_on = run(True)
+    hlo_off, fwd_off, grads_off = run(False)
+    assert hlo_on != hlo_off  # the switch really rebuilt the kernels
+    assert float(fwd_off[1].max()) > 0.5
+    for got, ref in zip(fwd_on, fwd_off, strict=True):
+        assert np.array_equal(got, ref, equal_nan=True)
+    for got, ref in zip(grads_on, grads_off, strict=True):
+        scale = float(np.nanmax(np.abs(ref))) if np.isfinite(ref).any() else 1.0
+        np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5 * max(scale, 1.0))
+
+
+@pytest.mark.gpu
 def test_pallas_eval3d_fused_bwd_variants():
     """Fused MLIR Eval3D fwd+bwd matches CuTe across pinhole/dense rays, hit_dist, normals, bg."""
     from splatax._ops import isect_offset_encode, isect_tiles
