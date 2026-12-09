@@ -157,6 +157,7 @@ class TrainConfig:
     tile_size: int = 16
     cap_max: int = 1_000_000
     seed: int = 42
+    deterministic: bool = False
     use_jit: bool = True
     use_bucketing: bool = False
     bucket_min_size: int = 1024
@@ -286,6 +287,27 @@ class Trainer:
     ) -> None:
         self.scene = scene
         self.cfg = config or TrainConfig()
+        if self.cfg.deterministic:
+            # These features still accumulate gradients with float atomics or scatter-adds.
+            unsupported = [
+                name
+                for name, on in (
+                    (f"mode={self.cfg.mode!r}", self.cfg.mode != "3dgs"),
+                    ("absgrad", self.cfg.absgrad),
+                    ("pose_opt", self.cfg.pose_opt),
+                    (
+                        f"post_processing={self.cfg.post_processing!r}",
+                        self.cfg.post_processing != "none",
+                    ),
+                    ("depth_loss", self.cfg.depth_loss),
+                )
+                if on
+            ]
+            if unsupported:
+                raise ValueError(
+                    "TrainConfig(deterministic=True) supports 3DGS training without absgrad, "
+                    f"pose_opt, post_processing or depth_loss; got {', '.join(unsupported)}"
+                )
         self.scene_scale = float(scene_scale)
         self.num_views = max(int(num_views), 1)
         self.num_cameras = max(int(num_cameras), 1)
@@ -814,6 +836,7 @@ class Trainer:
             radial_coeffs=radial_coeffs,
             tangential_coeffs=tangential_coeffs,
             means2d_grad_carrier=means2d_grad_carrier,
+            deterministic=self.cfg.deterministic,
             _skip_shN_grad=_skip_shN_grad,
             _compute_cam_grad=_compute_cam_grad,
             _has_alpha_grad=_has_alpha_grad,
@@ -2559,6 +2582,11 @@ def main(argv: list[str] | None = None) -> None:
         default="none",
     )
     parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Bitwise-reproducible 3DGS gradients (see TrainConfig.deterministic)",
+    )
+    parser.add_argument(
         "--cache-images",
         nargs="?",
         const="true",
@@ -2608,6 +2636,7 @@ def main(argv: list[str] | None = None) -> None:
         pose_opt=args.pose_opt,
         depth_loss=args.depth_loss,
         post_processing=args.post_processing,
+        deterministic=args.deterministic,
         cache_images=parse_cache_images_arg(args.cache_images),
         num_workers=args.num_workers,
     )

@@ -115,6 +115,7 @@ class Config:
     antialiased: bool = False
     with_ut: bool = False
     with_eval3d: bool = False
+    deterministic: bool = False
     use_bilateral_grid: bool = False
     bilateral_grid_tv_weight: float = 10.0
     compress_png: bool = False
@@ -225,6 +226,9 @@ def _load_dataset(cfg: Config):
 
 
 def run_training(cfg: Config) -> dict[str, float]:
+    if cfg.deterministic and cfg.use_bilateral_grid:
+        # The bilateral grid's backward scatter-adds every pixel's gradient into its cells.
+        raise ValueError("--deterministic does not support --use_bilateral_grid")
     (
         views,
         val_frames,
@@ -405,6 +409,7 @@ def run_training(cfg: Config) -> dict[str, float]:
                     with_ut=use_ut,
                     with_eval3d=use_eval3d,
                     means2d_grad_carrier=c_m2d,
+                    deterministic=cfg.deterministic,
                     **extra_rast_kwargs,
                 )
                 pred = renders
@@ -602,6 +607,11 @@ def main() -> None:
     parser.add_argument("--antialiased", action="store_true")
     parser.add_argument("--with_ut", action="store_true")
     parser.add_argument("--with_eval3d", action="store_true")
+    parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Bitwise-reproducible 3DGS gradients (rasterization(deterministic=True))",
+    )
     parser.add_argument("--use_bilateral_grid", action="store_true")
     parser.add_argument("--compress_png", action="store_true")
     parser.add_argument("--save_ply", action="store_true")

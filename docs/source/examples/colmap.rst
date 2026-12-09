@@ -32,6 +32,13 @@
        --factor 4 --normalize --test-every 8 \
        --mode 2dgs --steps 30000 --output results/garden_2dgs.ply
 
+   # 3DGS + 逐位可复现的梯度
+   uv run splatax-train /path/to/360_v2/garden \
+       --factor 4 --normalize --test-every 8 \
+       --deterministic --steps 30000 --output results/garden_det.ply
+
+使用 ``--deterministic``\ （``examples/simple_trainer.py`` 同样支持）时，在相同数据上的两次训练输出逐位相同的高斯参数，代价是每个训练步的 GPU 时间增加约 8%。该选项支持不带 ``--pose-opt``、``--depth-loss`` 与 ``--post-processing`` 的 3DGS 训练，适用范围详见 :ref:`deterministic-gradients`。
+
 独立研究脚本 ``examples/simple_trainer.py``
 -------------------------------------------
 

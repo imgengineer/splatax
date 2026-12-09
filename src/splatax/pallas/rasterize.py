@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -84,6 +85,24 @@ _FWD_FUSED_AOS_CHUNK: int = 64
 _FWD_FUSED_SOA_CHUNK: int = 64
 _BWD_CHUNK: int = 32
 _NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
+# Lanes that share one segment in the deterministic row reduction (a power of two <= 32).
+_DET_GROUP: int = 8
+
+
+class DetPerm(NamedTuple):
+    """Gaussian-major layout of the (tile, Gaussian) pairs for the deterministic backward.
+
+    Instead of adding each pair's gradients atomically, the backward writes them to row
+    ``rows[pos]`` of a buffer and sums every segment of rows in a fixed order: segment ``i`` is
+    ``[ends[i - 1], ends[i])`` (from 0 for ``i == 0``), both ends clamped to ``limits[1]``.
+    ``isect_tiles_pallas`` returns this layout for free; ``_det_perm_from_ids`` builds it.
+    """
+
+    rows: Array  # int32[n_isects]: row of the pair at sorted position ``pos``
+    ends: Array  # int32[n_seg]: inclusive prefix sum of the segment lengths
+    seg: Array | None  # int32[n_seg]: Gaussian of segment ``i``; ``None`` means Gaussian ``i``
+    limits: Array  # int32[2]: (active segments, rows); later segments and rows are ignored
+
 
 # Margins keeping `_mlir_reaches_rect` strictly conservative in float32 (matching CuTe).
 _CULL_Q_MAX: float = 1.0e4
@@ -390,8 +409,23 @@ def _backward_3dgs_pallas_fused(
     has_alpha_grad: bool,
     use_aos: bool,
     aos_stride: int,
+    deterministic: bool = False,
+    det_perm: DetPerm | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
-    """Fused MLIR 8x8 quadrant backward kernel with packed warp reduction & 2-barrier cp.async."""
+    """Fused MLIR 8x8 quadrant backward kernel with packed warp reduction & 2-barrier cp.async.
+
+    With ``deterministic`` the kernel adds no floats atomically. Each tile writes its background
+    partial sum to its own slot, and with ``det_perm`` each flush writes the pair's gradients to
+    row ``det_perm.rows[pos]`` and marks the row in a zero-initialized ``flags`` buffer. Both live
+    at the end of ``zero_bufs`` (``[..., bg partials, flags]``). ``_fixed_order_sum`` and
+    ``_det_reduce_rows_pallas`` then add them in an order that does not depend on scheduling.
+    """
+    det = det_perm is not None  # rows mode; needs pairs, so ``n_isects > 0``
+    det_bg = deterministic and has_bg
+    if det:
+        assert deterministic and use_aos and not compute_absgrad
+    n_row = 6 + cdim
+    n_extra_out = 1 if det else 0  # the uninitialized rows buffer
     num_tiles_per_img = tw * th
     total_tiles = n_imgs * num_tiles_per_img
     chunk_sz = _BWD_CHUNK
@@ -417,12 +451,15 @@ def _backward_3dgs_pallas_fused(
         ro_arrays.append(msk_1d)
     if has_alpha_grad:
         ro_arrays.append(v_alpha_1d)
+    if det:
+        assert det_perm is not None
+        ro_arrays.append(det_perm.rows)
     n_ro = len(ro_arrays)
 
     def kernel(*k_args):
         ro_refs = k_args[:n_ro]
-        out_refs = k_args[n_ro + n_grad_bufs : n_ro + 2 * n_grad_bufs]
-        scratch_refs = k_args[n_ro + 2 * n_grad_bufs :]
+        out_refs = k_args[n_ro + n_grad_bufs : n_ro + 2 * n_grad_bufs + n_extra_out]
+        scratch_refs = k_args[n_ro + 2 * n_grad_bufs + n_extra_out :]
         raw_tg = mgpu_program_id(0)
         if n_imgs == 1:
             ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
@@ -436,6 +473,7 @@ def _backward_3dgs_pallas_fused(
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
             *((_REF_RW,) * n_grad_bufs),
+            *((_REF_WO,) * n_extra_out),
             *((plgpu.RefType(),) * len(scratch_refs)),
             plgpu.Layout.WG_SPLAT,
         )
@@ -468,8 +506,13 @@ def _backward_3dgs_pallas_fused(
             if has_bg:
                 cur_o += 1
             g_abs_ir = g_out[cur_o] if compute_absgrad else None
+            # Deterministic mode: [..., bg partials (det_bg), flags (det)] + the rows output (det).
+            flags_ir = g_out[n_grad_bufs - 1] if det else None
+            bg_part_ir = g_out[n_grad_bufs - 1 - int(det)] if det_bg else None
+            rows_ir = ir_args[n_ro + n_grad_bufs] if det else None
+            det_rows_ir = ir_args[n_ro - 1] if det else None
 
-            smem_ir = ir_args[n_ro + n_grad_bufs : -1]
+            smem_ir = ir_args[n_ro + n_grad_bufs + n_extra_out : -1]
             if use_aos:
                 s_aos_ir, s_idx_ir, s_grad_ir, s_whit_ir, s_wmax_ir = smem_ir[:5]
                 s_attr_ir = None
@@ -665,9 +708,16 @@ def _backward_3dgs_pallas_fused(
                         bg_sum = arith.addf(bg_sum, _ptx_ld_shared_f32(ch_addr, w * 4))
                     if_nz_bg = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, bg_sum, c0_f32))
                     with ir.InsertionPoint(if_nz_bg.then_block):
-                        _emit_atomic_add_elem(
-                            g_bg_ir, arith.addi(bg_base_i32, tid_i32), bg_sum, True
-                        )
+                        if det_bg:
+                            assert bg_part_ir is not None
+                            slot_bg = arith.addi(
+                                arith.muli(tile_global, arith.constant(i32, cdim)), tid_i32
+                            )
+                            memref_d.store(bg_sum, bg_part_ir, [arith.index_cast(idx_ty, slot_bg)])
+                        else:
+                            _emit_atomic_add_elem(
+                                g_bg_ir, arith.addi(bg_base_i32, tid_i32), bg_sum, True
+                            )
                         scf.yield_([])
                     scf.yield_([])
 
@@ -1337,9 +1387,38 @@ def _backward_3dgs_pallas_fused(
                                             acc_v = arith.addf(acc_v, wv)
                                         return acc_v
 
+                                    if det:
+                                        # Every warp writes its fields of this pair's row.
+                                        assert det_rows_ir is not None and rows_ir is not None
+                                        g_pos_fl = arith.addi(start, arith.subi(base_step, lane))
+                                        q_fl = memref_d.load(
+                                            det_rows_ir, [arith.index_cast(idx_ty, g_pos_fl)]
+                                        )
+                                        q_row = arith.muli(q_fl, arith.constant(i32, n_row))
+
+                                    def _put_row(f_row: int, val_r: ir.Value) -> None:
+                                        memref_d.store(
+                                            val_r,
+                                            rows_ir,
+                                            [
+                                                arith.index_cast(
+                                                    idx_ty,
+                                                    arith.addi(q_row, arith.constant(i32, f_row)),
+                                                )
+                                            ],
+                                        )
+
                                     def _emit_nz(
                                         g_ref: ir.Value, stride_g: int, off_g: int, val_g: ir.Value
                                     ) -> None:
+                                        if det:
+                                            base_f = (
+                                                2
+                                                if g_ref is g_con_ir
+                                                else (5 if g_ref is g_opa_ir else 6)
+                                            )
+                                            _put_row(base_f + off_g, val_g)
+                                            return
                                         if_nz = scf.IfOp(
                                             arith.cmpf(arith.CmpFPredicate.ONE, val_g, c0_f32)
                                         )
@@ -1379,20 +1458,34 @@ def _backward_3dgs_pallas_fused(
                                         vy_f = _sum_4w(1)
                                         gmx = math_d.fma(c0_f, vx_f, arith.mulf(c1_f, vy_f))
                                         gmy = math_d.fma(c1_f, vx_f, arith.mulf(c2_f, vy_f))
-                                        if_m2d = scf.IfOp(
-                                            arith.ori(
-                                                arith.cmpf(arith.CmpFPredicate.ONE, gmx, c0_f32),
-                                                arith.cmpf(arith.CmpFPredicate.ONE, gmy, c0_f32),
+                                        if det:
+                                            assert flags_ir is not None
+                                            _put_row(0, gmx)
+                                            _put_row(1, gmy)
+                                            memref_d.store(
+                                                arith.constant(f32, 1.0),
+                                                flags_ir,
+                                                [arith.index_cast(idx_ty, q_fl)],
                                             )
-                                        )
-                                        with ir.InsertionPoint(if_m2d.then_block):
-                                            _emit_atomic_add_v2_f32(
-                                                g_m2d_ir,
-                                                arith.shli(g_fl, c1_i32),
-                                                gmx,
-                                                gmy,
+                                        else:
+                                            if_m2d = scf.IfOp(
+                                                arith.ori(
+                                                    arith.cmpf(
+                                                        arith.CmpFPredicate.ONE, gmx, c0_f32
+                                                    ),
+                                                    arith.cmpf(
+                                                        arith.CmpFPredicate.ONE, gmy, c0_f32
+                                                    ),
+                                                )
                                             )
-                                            scf.yield_([])
+                                            with ir.InsertionPoint(if_m2d.then_block):
+                                                _emit_atomic_add_v2_f32(
+                                                    g_m2d_ir,
+                                                    arith.shli(g_fl, c1_i32),
+                                                    gmx,
+                                                    gmy,
+                                                )
+                                                scf.yield_([])
                                         scf.yield_([])
 
                                     if_fw1 = scf.IfOp(
@@ -1476,12 +1569,17 @@ def _backward_3dgs_pallas_fused(
     if has_bg:
         scratch_list.append(plgpu.SMEM((4 * cdim,), jnp.float32))
 
+    rows_shape = (jax.ShapeDtypeStruct((n_isects * n_row,), jnp.float32),) if det else ()
     res = mgpu_call(
         kernel,
-        out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for sz in zero_sizes),
+        out_shape=(
+            *(jax.ShapeDtypeStruct((sz,), jnp.float32) for sz in zero_sizes),
+            *rows_shape,
+        ),
         grid=(total_tiles,),
         input_output_aliases={n_ro + i: i for i in range(n_grad_bufs)},
         scratch_types=tuple(scratch_list),
+        uninit_outputs=True,  # the rows buffer: the reduction reads only flagged rows
         compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
@@ -1492,6 +1590,14 @@ def _backward_3dgs_pallas_fused(
     if has_bg:
         cur_r += 1
     gabs = res[cur_r] if compute_absgrad else jnp.zeros((1,), dtype=jnp.float32)
+    if det:
+        assert det_perm is not None
+        gm, gc, gcol, gop = _det_reduce_rows_pallas(
+            res[n_grad_bufs], res[n_grad_bufs - 1], det_perm, gm, gc, gcol, gop, cdim=cdim
+        )
+    if det_bg:
+        bg_part = res[n_grad_bufs - 1 - int(det)].reshape(n_imgs, num_tiles_per_img, cdim)
+        gbg = _fixed_order_sum(bg_part, axis=1).reshape(-1)
     return gm, gc, gcol, gop, gbg, gabs
 
 
@@ -2422,6 +2528,207 @@ def _forward_3dgs_pallas(
     )(m2d_1d, con_1d, col_1d, opa_1d, off_1d, fid_1d, bg_1d, msk_1d, pc_1d)
 
 
+def _det_reduce_rows_pallas(
+    rows_1d: Array,
+    flags_1d: Array,
+    perm: DetPerm,
+    gm: Array,
+    gc: Array,
+    gcol: Array,
+    gop: Array,
+    *,
+    cdim: int,
+) -> tuple[Array, Array, Array, Array]:
+    """Add each segment's flagged rows, in a fixed order, into the zero-initialized gradients.
+
+    ``_DET_GROUP`` lanes own one segment: lane ``s`` adds rows ``cum[i] + s``, ``+ _DET_GROUP``,
+    ... in order, and a fixed ``shfl.sync.down`` tree combines the lanes, so the sums do not
+    depend on scheduling. A row whose flag is zero was never written and is skipped. Gaussians
+    without a non-empty active segment keep their zero gradient.
+    """
+    n_row = 6 + cdim
+    n_seg = int(perm.ends.shape[0])
+    if n_seg <= 0:
+        return gm, gc, gcol, gop
+    has_seg = perm.seg is not None
+    group = _DET_GROUP
+    segs_per_block = 256 // group
+    shfl_c = ((32 - group) << 8) | 31  # shuffle within aligned groups of ``group`` lanes
+    in_arrays = [rows_1d, flags_1d, perm.ends, *([perm.seg] if has_seg else []), perm.limits]
+    n_in = len(in_arrays)
+
+    def kernel(*refs):
+        in_refs, out_refs = refs[:n_in], refs[n_in + 4 : n_in + 8]
+        bid_arg = mgpu_program_id(0)
+
+        @plgpu.inline_mgpu(
+            arg_types=(*((_REF_RO,) * n_in), *((_REF_RW,) * 4), plgpu.Layout.WG_SPLAT),
+            return_type=(),
+        )
+        def _red(ctx, *ir_args):
+            del ctx
+            rows_ir, flags_ir, ends_ir = ir_args[:3]
+            seg_ir = ir_args[3] if has_seg else None
+            lim_ir = ir_args[n_in - 1]
+            gm_ir, gc_ir, gcol_ir, gop_ir = ir_args[n_in : n_in + 4]
+            idx_ty = ir.IndexType.get()
+            i32 = ir.IntegerType.get_signless(32)
+            f32 = ir.F32Type.get()
+            c0_i32 = arith.constant(i32, 0)
+            c1_i32 = arith.constant(i32, 1)
+            c0_f32 = arith.constant(f32, 0.0)
+            tid = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            sub = arith.andi(tid, arith.constant(i32, group - 1))
+            seg_i = arith.addi(
+                arith.muli(_extract_splat(ir_args[-1]), arith.constant(i32, segs_per_block)),
+                arith.shrui(tid, arith.constant(i32, group.bit_length() - 1)),
+            )
+            n_act = arith.minsi(
+                memref_d.load(lim_ir, [arith.constant(idx_ty, 0)]), arith.constant(i32, n_seg)
+            )
+            n_rows = memref_d.load(lim_ir, [arith.constant(idx_ty, 1)])
+            active = arith.cmpi(arith.CmpIPredicate.slt, seg_i, n_act)
+            seg_ci = arith.minsi(seg_i, arith.constant(i32, n_seg - 1))
+            seg_c = arith.index_cast(idx_ty, seg_ci)
+            prev_c = arith.index_cast(idx_ty, arith.maxsi(arith.subi(seg_ci, c1_i32), c0_i32))
+            has_prev = arith.andi(active, arith.cmpi(arith.CmpIPredicate.sgt, seg_i, c0_i32))
+            seg_s = arith.select(
+                has_prev, arith.minsi(memref_d.load(ends_ir, [prev_c]), n_rows), c0_i32
+            )
+            seg_e = arith.select(
+                active, arith.minsi(memref_d.load(ends_ir, [seg_c]), n_rows), c0_i32
+            )
+
+            loop = scf.ForOp(
+                arith.index_cast(idx_ty, arith.addi(seg_s, sub)),
+                arith.index_cast(idx_ty, seg_e),
+                arith.constant(idx_ty, group),
+                [c0_f32] * n_row,
+            )
+            with ir.InsertionPoint(loop.body):
+                r = loop.induction_variable
+                acc_in = list(loop.inner_iter_args)
+                written = arith.cmpf(arith.CmpFPredicate.ONE, memref_d.load(flags_ir, [r]), c0_f32)
+                if_w = scf.IfOp(written, [f32] * n_row, has_else=True)
+                with ir.InsertionPoint(if_w.then_block):
+                    base = arith.muli(r, arith.constant(idx_ty, n_row))
+                    scf.yield_(
+                        [
+                            arith.addf(
+                                acc_in[f],
+                                memref_d.load(
+                                    rows_ir,
+                                    [
+                                        base
+                                        if f == 0
+                                        else arith.addi(base, arith.constant(idx_ty, f))
+                                    ],
+                                ),
+                            )
+                            for f in range(n_row)
+                        ]
+                    )
+                with ir.InsertionPoint(if_w.else_block):
+                    scf.yield_(acc_in)
+                scf.yield_(list(if_w.results))
+            acc = list(loop.results)
+            delta = group // 2
+            while delta >= 1:
+                acc = [
+                    arith.addf(
+                        a,
+                        mgpu.utils.inline_ptx(
+                            f"shfl.sync.down.b32 $0, $1, {delta}, {shfl_c}, 0xffffffff;",
+                            a,
+                            result_types=f32,
+                            has_side_effects=True,
+                            convergent=True,
+                        ),
+                    )
+                    for a in acc
+                ]
+                delta //= 2
+
+            do_store = arith.andi(
+                arith.cmpi(arith.CmpIPredicate.eq, sub, c0_i32),
+                arith.cmpi(arith.CmpIPredicate.slt, seg_s, seg_e),
+            )
+            if_st = scf.IfOp(do_store)
+            with ir.InsertionPoint(if_st.then_block):
+                g = memref_d.load(seg_ir, [seg_c]) if seg_ir is not None else seg_c
+                gi = arith.index_cast(idx_ty, g) if seg_ir is not None else seg_c
+
+                def _st(ref: ir.Value, stride: int, off: int, val: ir.Value) -> None:
+                    ix = arith.muli(gi, arith.constant(idx_ty, stride)) if stride != 1 else gi
+                    if off:
+                        ix = arith.addi(ix, arith.constant(idx_ty, off))
+                    memref_d.store(val, ref, [ix])
+
+                _st(gm_ir, 2, 0, acc[0])
+                _st(gm_ir, 2, 1, acc[1])
+                for j in range(3):
+                    _st(gc_ir, 3, j, acc[2 + j])
+                _st(gop_ir, 1, 0, acc[5])
+                for c in range(cdim):
+                    _st(gcol_ir, cdim, c, acc[6 + c])
+                scf.yield_([])
+
+        _red(*in_refs, *out_refs, bid_arg)
+
+    return mgpu_call(
+        kernel,
+        out_shape=tuple(jax.ShapeDtypeStruct(a.shape, jnp.float32) for a in (gm, gc, gcol, gop)),
+        grid=(pl.cdiv(n_seg, segs_per_block),),
+        num_threads=2,
+        input_output_aliases={n_in + i: i for i in range(4)},
+        compiler_params=_NO_REDUCE,
+        pdl_wait=True,
+        pdl_launch=True,
+    )(*in_arrays, gm, gc, gcol, gop)
+
+
+def _fixed_order_sum(x: Array, axis: int) -> Array:
+    """Sum over ``axis`` with a fixed pairwise tree of elementwise adds (bitwise reproducible).
+
+    XLA may reduce a long axis with atomics, so its reductions can differ between runs.
+    """
+    while x.shape[axis] > 1:
+        if x.shape[axis] % 2:
+            x = jnp.concatenate([x, jnp.zeros_like(lax.slice_in_dim(x, 0, 1, axis=axis))], axis)
+        x = lax.slice_in_dim(x, 0, None, 2, axis) + lax.slice_in_dim(x, 1, None, 2, axis)
+    return lax.index_in_dim(x, 0, axis, keepdims=False)
+
+
+def _det_perm_from_ids(
+    fid_1d: Array, pc_1d: Array | None, *, n_isects: int, m_count: int
+) -> DetPerm:
+    """Build the deterministic row layout from sorted ``flatten_ids`` with XLA.
+
+    Segments follow Gaussian ids, and each segment keeps its pairs in sorted (tile) order. Used
+    when the caller has no layout from ``isect_tiles_pallas``. Pairs at or after ``pair_count``
+    (the unsorted tail of a padded arena) and negative ids are left out.
+    """
+    m_alloc = max(m_count, 1)
+    valid = fid_1d >= 0
+    if pc_1d is not None:
+        pc = jnp.clip(pc_1d.reshape(-1)[0], 0, n_isects)
+        valid = valid & (jnp.arange(n_isects, dtype=jnp.int32) < pc)
+    key = jnp.where(valid, fid_1d, m_alloc).astype(jnp.int32)
+    order = jnp.argsort(key, stable=True).astype(jnp.int32)
+    rows = (
+        jnp.zeros((n_isects,), jnp.int32)
+        .at[order]
+        .set(jnp.arange(n_isects, dtype=jnp.int32), unique_indices=True)
+    )
+    counts = jnp.zeros((m_alloc,), jnp.int32).at[key].add(1, mode="drop")
+    return DetPerm(
+        rows=rows,
+        ends=jnp.cumsum(counts, dtype=jnp.int32),
+        seg=None,
+        limits=jnp.array([m_alloc, n_isects], jnp.int32),
+    )
+
+
 def _backward_3dgs_pallas(
     m2d_1d: Array,
     con_1d: Array,
@@ -2452,10 +2759,19 @@ def _backward_3dgs_pallas(
     has_mask: bool,
     compute_absgrad: bool,
     has_alpha_grad: bool = True,
+    deterministic: bool = False,
+    det_perm: DetPerm | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
     abs_alloc = m_alloc * 2 if compute_absgrad else 1
+    fused = tile_size == 16 and cdim <= 8
+    if deterministic and (compute_absgrad or not fused):
+        raise NotImplementedError(
+            "deterministic rasterization supports 16x16 tiles, at most 8 channels per call "
+            f"and no absgrad; got tile_size={tile_size}, channels={cdim}, "
+            f"absgrad={compute_absgrad}"
+        )
 
     if n_isects == 0 and not has_bg:
         return (
@@ -2472,9 +2788,13 @@ def _backward_3dgs_pallas(
         zero_sizes.append(bg_alloc)
     if compute_absgrad:
         zero_sizes.append(abs_alloc)
+    if deterministic and has_bg:
+        zero_sizes.append(n_imgs * tw * th * cdim)  # per-tile background partial sums
+    if det_perm is not None:
+        zero_sizes.append(n_isects)  # row flags
     zero_bufs = mgpu_zero_buffers(zero_sizes)
 
-    if tile_size == 16 and cdim <= 8:
+    if fused:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
         return _backward_3dgs_pallas_fused(
             m2d_1d,
@@ -2505,6 +2825,8 @@ def _backward_3dgs_pallas(
             has_alpha_grad=has_alpha_grad,
             use_aos=use_aos,
             aos_stride=aos_stride,
+            deterministic=deterministic,
+            det_perm=det_perm,
         )
 
     num_tiles_per_img = tw * th
@@ -2809,10 +3131,7 @@ def _backward_3dgs_pallas(
     return gm, gc, gcol, gop, gbg, gabs
 
 
-@functools.partial(
-    jax.custom_vjp,
-    nondiff_argnums=(10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23),
-)
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(14, 30)))
 @vary_outputs
 def _rast3d_pallas_op(
     m2d,
@@ -2825,6 +3144,10 @@ def _rast3d_pallas_op(
     fid_a,
     msk_a,
     pc_a,
+    dp_rows,
+    dp_ends,
+    dp_seg,
+    dp_lim,
     m_count: int,
     n_imgs: int,
     width: int,
@@ -2839,8 +3162,11 @@ def _rast3d_pallas_op(
     has_carrier: bool,
     has_pair_count: bool,
     has_alpha_grad: bool,
+    deterministic: bool,
+    has_det_perm: bool,
 ):
-    del carrier, has_carrier, has_alpha_grad
+    del carrier, has_carrier, has_alpha_grad, deterministic, has_det_perm
+    del dp_rows, dp_ends, dp_seg, dp_lim
     m2d_1d = m2d.reshape(-1)
     con_1d = con.reshape(-1)
     col_1d = col.reshape(-1)
@@ -2903,6 +3229,10 @@ def _rast3d_pallas_fwd(
     fid_a,
     msk_a,
     pc_a,
+    dp_rows,
+    dp_ends,
+    dp_seg,
+    dp_lim,
     m_count,
     n_imgs,
     width,
@@ -2917,8 +3247,10 @@ def _rast3d_pallas_fwd(
     has_carrier,
     has_pair_count,
     has_alpha_grad,
+    deterministic,
+    has_det_perm,
 ):
-    del has_carrier, has_alpha_grad
+    del has_carrier, has_alpha_grad, deterministic, has_det_perm
     m2d = m2d.value
     con = con.value
     col = col.value
@@ -2929,6 +3261,7 @@ def _rast3d_pallas_fwd(
     fid_a = fid_a.value
     msk_a = msk_a.value
     pc_a = pc_a.value
+    dp = (dp_rows.value, dp_ends.value, dp_seg.value, dp_lim.value)
     m2d_1d = m2d.reshape(-1)
     con_1d = con.reshape(-1)
     col_1d = col.reshape(-1)
@@ -2990,6 +3323,8 @@ def _rast3d_pallas_fwd(
         msk_a,
         final_t,
         last_local,
+        pc_a,
+        *dp,
     )
 
 
@@ -3008,11 +3343,13 @@ def _rast3d_pallas_bwd(
     has_carrier,
     has_pair_count,
     has_alpha_grad,
+    deterministic,
+    has_det_perm,
     res,
     cotangents,
 ):
-    del has_pair_count
-    m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local = res
+    m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local, pc_a = res[:12]
+    dp_rows, dp_ends, dp_seg, dp_lim = res[12:]
     aos_stride = _aos_stride_3dgs(cdim)
     use_aos = _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
     v_rgb, v_alpha = cotangents
@@ -3029,6 +3366,15 @@ def _rast3d_pallas_bwd(
         else jnp.zeros((1,), dtype=jnp.float32)
     )
     m_alloc = max(m_count, 1)
+    det_perm: DetPerm | None = None
+    if deterministic and use_aos:  # ``use_aos`` implies pairs and Gaussians to sum over
+        det_perm = (
+            DetPerm(rows=dp_rows, ends=dp_ends, seg=dp_seg, limits=dp_lim)
+            if has_det_perm
+            else _det_perm_from_ids(
+                fid_a, pc_a if has_pair_count else None, n_isects=n_isects, m_count=m_count
+            )
+        )
     gm, gc, gcol, gop, gbg, gabs = _backward_3dgs_pallas(
         m2d.reshape(-1),
         con.reshape(-1),
@@ -3058,6 +3404,8 @@ def _rast3d_pallas_bwd(
         has_mask=has_mask,
         compute_absgrad=has_carrier,
         has_alpha_grad=eff_alpha_grad,
+        deterministic=deterministic,
+        det_perm=det_perm,
     )
     return (
         gm.reshape(m_alloc, 2),
@@ -3066,10 +3414,7 @@ def _rast3d_pallas_bwd(
         gop.reshape(m_alloc),
         gbg if has_bg else jnp.zeros_like(bg),
         gabs.reshape(m_alloc, 2) if has_carrier else jnp.zeros((m_alloc, 2), dtype=jnp.float32),
-        None,
-        None,
-        None,
-        None,
+        *((None,) * 8),
     )
 
 
@@ -3095,14 +3440,28 @@ def rasterize_3dgs_pallas(
     *,
     pair_count: Array | None = None,
     has_alpha_grad: bool = True,
+    deterministic: bool = False,
+    det_perm: DetPerm | None = None,
 ) -> tuple[Array, Array]:
-    """Pallas Mosaic GPU 3DGS tile-sorted rasterizer with exact custom_vjp."""
+    """Pallas Mosaic GPU 3DGS tile-sorted rasterizer with exact custom_vjp.
+
+    ``deterministic=True`` makes the backward bitwise reproducible: it sums each Gaussian's
+    per-tile gradients in a fixed order instead of adding them atomically. ``det_perm``, the
+    layout returned by ``isect_tiles_pallas(..., return_det_perm=True)`` for these
+    ``flatten_ids``, saves building it here.
+    """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
     n_imgs = int(math.prod(batch_img_shape)) if batch_img_shape else 1
     D = int(colors.shape[-1])
     M = int(opacities.size)
     n_isects = int(flatten_ids.shape[0])
+    if deterministic and (tile_size != 16 or D > 8 or (absgrad and absgrad_carrier is not None)):
+        raise NotImplementedError(
+            "rasterize_to_pixels(deterministic=True) on the Pallas backend supports "
+            f"tile_size=16, at most 8 channels and absgrad=False; got tile_size={tile_size}, "
+            f"channels={D}, absgrad={absgrad}"
+        )
     if n_imgs == 0 or image_width == 0 or image_height == 0 or TH == 0 or TW == 0:
         return (
             jnp.zeros((*batch_img_shape, image_height, image_width, D), dtype=jnp.float32),
@@ -3155,6 +3514,12 @@ def rasterize_3dgs_pallas(
         if has_pc
         else jnp.zeros((1,), dtype=jnp.int32)
     )
+    has_det_perm = deterministic and det_perm is not None and n_isects > 0 and M > 0
+    if has_det_perm:
+        assert det_perm is not None and det_perm.seg is not None
+        dp_args = (det_perm.rows, det_perm.ends, det_perm.seg, det_perm.limits)
+    else:
+        dp_args = (jnp.zeros((1,), dtype=jnp.int32),) * 4
 
     rgb, alpha = _rast3d_pallas_op(
         m2d_safe,
@@ -3167,6 +3532,7 @@ def rasterize_3dgs_pallas(
         fids_safe,
         mask_arg,
         pc_arg,
+        *dp_args,
         M,
         n_imgs,
         image_width,
@@ -3181,6 +3547,8 @@ def rasterize_3dgs_pallas(
         has_carrier,
         has_pc,
         bool(has_alpha_grad),
+        bool(deterministic),
+        has_det_perm,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),

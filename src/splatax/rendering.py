@@ -629,6 +629,7 @@ def rasterization(
     max_isects: int | None = None,
     means2d_grad_carrier: Array | None = None,
     distributed_axis_name: str | None = None,
+    deterministic: bool = False,
     _skip_shN_grad: bool = False,
     _compute_cam_grad: bool = True,
     _has_alpha_grad: bool = True,
@@ -636,7 +637,13 @@ def rasterization(
     _skip_isect_tail: bool = False,
     _defer_sh_bwd: bool = False,
 ) -> tuple[Array, Array, dict[str, Any]]:
-    """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization."""
+    """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization.
+
+    ``deterministic=True`` (a splatax extension) makes the gradients bitwise reproducible: the
+    3DGS backward adds each Gaussian's per-tile gradients in a fixed order instead of with float
+    atomics. It renders one image per call and raises ``NotImplementedError`` for 3DGUT,
+    absgrad, sparse gradients and the distributed path.
+    """
     means = jnp.asarray(means)
     _means_sh = None if _means_sh is None else jnp.asarray(_means_sh)
     viewmats = jnp.asarray(viewmats)
@@ -692,6 +699,27 @@ def rasterization(
     C = local_C
     n_imgs = B * local_C
     calc_comp = rasterize_mode == "antialiased"
+    if deterministic:
+        # Several images per call, 3DGUT, absgrad, sparse gradients and the distributed path
+        # accumulate gradients with float atomics outside the 3DGS rasterizer.
+        unsupported = [
+            name
+            for name, on in (
+                ("with_ut", with_ut),
+                ("with_eval3d", with_eval3d),
+                ("absgrad", absgrad),
+                ("sparse_grad", sparse_grad),
+                ("distributed", distributed),
+            )
+            if on
+        ]
+        if unsupported or n_imgs != 1:
+            raise NotImplementedError(
+                "rasterization(deterministic=True) renders one image per call without with_ut, "
+                f"with_eval3d, absgrad, sparse_grad or distributed; got {n_imgs} images"
+                + (f" and {', '.join(unsupported)}" if unsupported else "")
+            )
+        channel_chunk = min(channel_chunk, 8)  # every chunk takes the fused 3DGS backward
 
     # Seam A (distributed): all-gather cameras across ranks
     dist_axis: str | None = None
@@ -813,6 +841,7 @@ def rasterization(
 
     # 3. Tile intersection & offset encoding
     pair_count: Array | None = None
+    det_perm = None  # deterministic row layout of the pairs, when the isect backend provides it
     if lidar_coeffs is not None:
         tile_width = lidar_coeffs.tiling.n_bins_azimuth
         tile_height = lidar_coeffs.tiling.n_bins_elevation
@@ -852,14 +881,7 @@ def rasterization(
             and not bool(jax.config.jax_enable_x64)
             and (not with_eval3d or N > 0)
         )
-        (
-            tiles_per_gauss,
-            isect_ids,
-            flatten_ids,
-            pair_count,
-            isect_required,
-            isect_overflow,
-        ) = isect_tiles(
+        isect_res = isect_tiles(
             jax.lax.stop_gradient(means2d),
             radii,
             jax.lax.stop_gradient(depths),
@@ -878,7 +900,18 @@ def rasterization(
             _skip_tail=can_skip_tail,
             _return_pair_count=True,
             _return_overflow=True,
+            _return_det_perm=deterministic,
         )
+        if deterministic:
+            *isect_res, det_perm = isect_res
+        (
+            tiles_per_gauss,
+            isect_ids,
+            flatten_ids,
+            pair_count,
+            isect_required,
+            isect_overflow,
+        ) = isect_res
 
     isect_offsets = isect_offset_encode(
         isect_ids, n_imgs, tile_width, tile_height, _pair_count=pair_count
@@ -949,8 +982,10 @@ def rasterization(
                 packed=effective_packed,
                 absgrad=absgrad,
                 absgrad_carrier=abs_carrier,
+                deterministic=deterministic,
                 _pair_count=pair_count,
                 _has_alpha_grad=eff_alpha_grad,
+                _det_perm=det_perm,
             )
         rendered_chunks.append(r_c)
         if chunk_idx == 0:

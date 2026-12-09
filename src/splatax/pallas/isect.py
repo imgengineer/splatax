@@ -42,6 +42,7 @@ from ._mgpu import (
     _smem_base_u32,
     mgpu_call,
 )
+from .rasterize import DetPerm
 
 _NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 _EMIT_WCAP = 256
@@ -2997,8 +2998,19 @@ def isect_tiles_pallas(
     return_pair_count: bool = False,
     return_required: bool = False,
     coalesced_emit: bool | None = None,
+    return_det_perm: bool = False,
 ):
-    """Pallas Mosaic GPU tile intersection matching isect_tiles_cute semantics 1:1."""
+    """Pallas Mosaic GPU tile intersection matching isect_tiles_cute semantics 1:1.
+
+    ``return_det_perm=True`` appends the ``DetPerm`` row layout of the sorted pairs for the
+    deterministic rasterizer backward, or ``None`` without pairs or without a depth-first sort.
+    The pairs are emitted Gaussian-major in depth order before the stable sort by tile, so
+    sorting the pre-sort index as the payload gives the layout at the cost of one gather.
+    """
+
+    def _out(res: tuple, perm: DetPerm | None = None) -> tuple:
+        return (*res, perm) if return_det_perm else res
+
     x64 = bool(jax.config.jax_enable_x64)
     key_dtype = jnp.int64 if x64 else jnp.uint32
     orig_shape = depths.shape
@@ -3010,10 +3022,12 @@ def isect_tiles_pallas(
             jnp.zeros((0,), dtype=jnp.int32),
         )
         if return_required:
-            return (*res_empty, jnp.zeros((1,), dtype=jnp.int32), jnp.zeros((1,), dtype=jnp.int32))
+            return _out(
+                (*res_empty, jnp.zeros((1,), dtype=jnp.int32), jnp.zeros((1,), dtype=jnp.int32))
+            )
         if return_pair_count:
-            return (*res_empty, jnp.zeros((1,), dtype=jnp.int32))
-        return res_empty
+            return _out((*res_empty, jnp.zeros((1,), dtype=jnp.int32)))
+        return _out(res_empty)
 
     n_gauss_per_img = 1 if packed else int(depths.shape[-1])
     n_imgs_total = (
@@ -3104,14 +3118,16 @@ def isect_tiles_pallas(
                     jnp.zeros((0,), dtype=jnp.int32),
                 )
                 if return_required:
-                    return (
-                        *res_zero,
-                        jnp.zeros((1,), dtype=jnp.int32),
-                        jnp.zeros((1,), dtype=jnp.int32),
+                    return _out(
+                        (
+                            *res_zero,
+                            jnp.zeros((1,), dtype=jnp.int32),
+                            jnp.zeros((1,), dtype=jnp.int32),
+                        )
                     )
                 if return_pair_count:
-                    return (*res_zero, jnp.zeros((1,), dtype=jnp.int32))
-                return res_zero
+                    return _out((*res_zero, jnp.zeros((1,), dtype=jnp.int32)))
+                return _out(res_zero)
             alloc_pairs = _bucket_pairs(total_isects)
             slice_exact = total_isects
             is_padded = alloc_pairs > total_isects
@@ -3124,10 +3140,10 @@ def isect_tiles_pallas(
                 jnp.zeros((0,), dtype=jnp.int32),
             )
             if return_required:
-                return (*res_empty, jnp.zeros((1,), dtype=jnp.int32), pair_count.reshape(1))
+                return _out((*res_empty, jnp.zeros((1,), dtype=jnp.int32), pair_count.reshape(1)))
             if return_pair_count:
-                return (*res_empty, jnp.zeros((1,), dtype=jnp.int32))
-            return res_empty
+                return _out((*res_empty, jnp.zeros((1,), dtype=jnp.int32)))
+            return _out(res_empty)
 
     clamped_pair_count = jnp.minimum(pair_count, jnp.int32(alloc_pairs))
     use_dynamic_radix = use_depth_first and alloc_pairs >= 16384 and num_tile_keys <= (1 << 24)
@@ -3164,10 +3180,27 @@ def isect_tiles_pallas(
         active_count=active_count,
     )
 
+    want_perm = return_det_perm and use_depth_first
+    p_sorted: Array | None = None  # pre-sort (Gaussian-major) index of each sorted pair
     if use_dynamic_radix:
-        tile_keys, flatten_ids = _radix_sort_pairs_pallas(
-            tile_keys, flatten_ids, clamped_pair_count, alloc_pairs, num_tile_keys
-        )
+        if want_perm:
+            presort_fids = flatten_ids
+            tile_keys, p_sorted = _radix_sort_pairs_pallas(
+                tile_keys,
+                jnp.arange(alloc_pairs, dtype=jnp.int32),
+                clamped_pair_count,
+                alloc_pairs,
+                num_tile_keys,
+            )
+            flatten_ids = jnp.where(
+                jnp.arange(alloc_pairs, dtype=jnp.int32) < clamped_pair_count,
+                presort_fids[jnp.clip(p_sorted, 0, alloc_pairs - 1)],
+                -1,
+            )
+        else:
+            tile_keys, flatten_ids = _radix_sort_pairs_pallas(
+                tile_keys, flatten_ids, clamped_pair_count, alloc_pairs, num_tile_keys
+            )
         if is_padded and not skip_tail:
             tile_keys, flatten_ids = _fill_tail_pallas(
                 tile_keys, flatten_ids, clamped_pair_count, alloc_pairs
@@ -3178,7 +3211,12 @@ def isect_tiles_pallas(
                 tile_keys, flatten_ids, clamped_pair_count, alloc_pairs
             )
 
-        if use_depth_first:
+        if want_perm:
+            presort = jnp.arange(tile_keys.shape[0], dtype=jnp.int32)
+            tile_keys, flatten_ids, p_sorted = jax.lax.sort(
+                (tile_keys, flatten_ids, presort), num_keys=1, is_stable=True
+            )
+        elif use_depth_first:
             tile_keys, flatten_ids = jax.lax.sort(
                 (tile_keys, flatten_ids), num_keys=1, is_stable=True
             )
@@ -3198,6 +3236,24 @@ def isect_tiles_pallas(
     if slice_exact is not None:
         tile_keys = tile_keys[:slice_exact]
         flatten_ids = flatten_ids[:slice_exact]
+        if p_sorted is not None:
+            p_sorted = p_sorted[:slice_exact]
+
+    det_perm: DetPerm | None = None
+    if p_sorted is not None:
+        # Depth-ordered entry ``i`` emitted its pairs at ``[end_offsets_ord[i-1], end_offsets_ord[i])``
+        # (only the first ``active_count`` entries when compacted); pairs past the arena are dropped.
+        n_active = (
+            jnp.asarray(active_count, dtype=jnp.int32).reshape(1)
+            if active_count is not None
+            else jnp.full((1,), n_entries, dtype=jnp.int32)
+        )
+        det_perm = DetPerm(
+            rows=p_sorted,
+            ends=end_offsets_ord.astype(jnp.int32).reshape(-1),
+            seg=order.astype(jnp.int32).reshape(-1),
+            limits=jnp.concatenate([n_active, clamped_pair_count.astype(jnp.int32).reshape(1)]),
+        )
 
     if x64:
         depth_keys = jax.lax.bitcast_convert_type(dep_1d[jnp.maximum(flatten_ids, 0)], jnp.uint32)
@@ -3207,18 +3263,13 @@ def isect_tiles_pallas(
     else:
         isect_ids = tile_keys
 
+    base = (counts.reshape(orig_shape), isect_ids, flatten_ids)
     if return_required:
         # Unclamped pair count == the ``max_isects`` this input needs to avoid truncation.
-        return (
-            counts.reshape(orig_shape),
-            isect_ids,
-            flatten_ids,
-            clamped_pair_count.reshape(1),
-            pair_count.reshape(1),
-        )
+        return _out((*base, clamped_pair_count.reshape(1), pair_count.reshape(1)), det_perm)
     if return_pair_count:
-        return counts.reshape(orig_shape), isect_ids, flatten_ids, clamped_pair_count.reshape(1)
-    return counts.reshape(orig_shape), isect_ids, flatten_ids
+        return _out((*base, clamped_pair_count.reshape(1)), det_perm)
+    return _out(base, det_perm)
 
 
 __all__ = ["isect_offset_encode_pallas", "isect_tiles_pallas"]

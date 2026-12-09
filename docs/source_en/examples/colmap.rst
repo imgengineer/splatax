@@ -37,6 +37,16 @@ quarter-octave capacity bucketing, fused 6-tensor :class:`SelectiveAdam`, expone
        --factor 4 --normalize --test-every 8 \
        --mode 2dgs --steps 30000 --output results/garden_2dgs.ply
 
+   # 3DGS with bitwise-reproducible gradients
+   uv run splatax-train /path/to/360_v2/garden \
+       --factor 4 --normalize --test-every 8 \
+       --deterministic --steps 30000 --output results/garden_det.ply
+
+With ``--deterministic``, which ``examples/simple_trainer.py`` also accepts, two runs on the
+same data write bit-identical splats, at the cost of about 8% more GPU time per training step.
+The option supports 3DGS training without ``--pose-opt``, ``--depth-loss`` or
+``--post-processing``; :ref:`deterministic-gradients` describes its scope.
+
 Standalone ``examples/simple_trainer.py``
 -----------------------------------------
 

@@ -8,6 +8,14 @@
 
 ## [Unreleased]
 
+### 新增
+- **逐位可复现的 3DGS 梯度**：`rasterization()` 与 `rasterize_to_pixels()` 新增 `deterministic=True` 参数，`TrainConfig` 新增 `deterministic` 字段，`splatax-train` 与 `examples/simple_trainer.py` 新增 `--deterministic` 选项。
+  - Pallas 光栅化反向不再使用浮点原子加法累加梯度。每个瓦片-高斯相交对将其梯度写入按高斯分段的缓冲区中的一行，再由归约核函数按固定顺序对各段求和；背景颜色梯度先逐瓦片求部分和，再按固定顺序求和。
+  - 瓦片相交直接提供行布局，因为其基数排序以排序前的下标作为负载；未提供该布局时，光栅化器使用 XLA 构建。
+  - 相同输入下，梯度与训练结果均逐位一致。在 RTX 5090 上以 1280×720 分辨率训练 30 万个高斯时，每个训练步的 GPU 时间增加约 8%（由 1.30 ms 增至 1.41 ms）。
+  - 每次调用渲染多张图像、3DGUT、`absgrad`、`sparse_grad` 与 `distributed`，以及 `Trainer` 中的 2DGS 模式、`pose_opt`、后处理模块与深度损失暂不支持，会抛出异常。
+  - `test_orbax_checkpoint_save_and_resume_exact_parity` 改为在确定性模式下训练并逐位比较参数；此前该测试因原子加法的不确定性而间歇性失败。
+
 ### 性能优化
 - **Pallas Mosaic GPU 核函数：面向 Hopper / Blackwell 的 L2 局部性、占用率与 PDL 优化**（`87d041d`）：
   - `_mgpu`：新增 `mgpu_planar_snake_2d` 瓦片调度、`mgpu_call` 中适用于 Hopper 及更新架构的 PDL（Programmatic Dependent Launch，`griddepcontrol`）封装、非 FTZ 的 `sqrt.approx`，以及 `v2` f32/i32 存储。

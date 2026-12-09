@@ -8,6 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Bitwise-reproducible 3DGS gradients**: `rasterization()` and `rasterize_to_pixels()` accept `deterministic=True`, `TrainConfig` has a `deterministic` field, and `splatax-train` and `examples/simple_trainer.py` accept `--deterministic`.
+  - The Pallas rasterizer backward no longer accumulates gradients with floating-point atomics. Each tile-Gaussian intersection writes its gradients to one row of a buffer segmented by Gaussian, and a reduction kernel sums every segment in a fixed order; the background-color gradient is summed per tile and then in a fixed order.
+  - Tile intersection provides the row layout directly, because its radix sort carries the pre-sort index as the payload; without that layout, the rasterizer builds it with XLA.
+  - Gradients, and training runs, are bitwise identical for identical inputs. On an RTX 5090, a training step with 300,000 Gaussians at 1280×720 takes about 8% more GPU time (1.30 ms to 1.41 ms).
+  - Several images per call, 3DGUT, `absgrad`, `sparse_grad` and `distributed`, and in `Trainer` the 2DGS mode, `pose_opt`, the post-processing modules and the depth loss are not supported yet and raise an error.
+  - `test_orbax_checkpoint_save_and_resume_exact_parity` now trains in deterministic mode and compares the parameters bitwise; it previously failed intermittently because of the nondeterminism of the atomics.
+
 ### Performance
 - **Pallas Mosaic GPU kernels: L2 locality, occupancy, and programmatic dependent launch on Hopper / Blackwell** (`87d041d`):
   - `_mgpu`: added the `mgpu_planar_snake_2d` tile scheduler, a programmatic dependent launch (PDL, `griddepcontrol`) wrapper in `mgpu_call` for Hopper and newer GPUs, non-FTZ `sqrt.approx`, and `v2` f32/i32 stores.

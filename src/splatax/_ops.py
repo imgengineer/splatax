@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -110,6 +111,18 @@ def _use_pallas(dtype=jnp.float32) -> bool:
             f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'pallas', 'cute', 'jax'."
         )
     return _pallas_available() and dtype == jnp.float32
+
+
+def _require_deterministic_fallback(op: str) -> None:
+    """Raise unless a non-Pallas backend of ``op`` is bitwise reproducible (pure JAX on CPU).
+
+    The CuTe kernels and the GPU scatter-adds of the pure JAX backend add floats atomically.
+    """
+    if _use_cute() or jax.default_backend() != "cpu":
+        raise NotImplementedError(
+            f"{op}(deterministic=True) needs the Pallas backend (float32 on an sm_90+ GPU) or "
+            "the pure JAX backend on CPU"
+        )
 
 
 def _use_cute(dtype=jnp.float32) -> bool:
@@ -756,10 +769,13 @@ def isect_tiles(
     _return_pair_count: bool = False,
     _return_overflow: bool = False,
     _coalesced_emit: bool | None = None,
+    _return_det_perm: bool = False,
 ):
     # ``_return_overflow=True`` returns ``(tiles_per_gauss, isect_ids, flatten_ids, pair_count,
     # required, overflow)``: ``required`` is the ``max_isects`` that holds every intersection of
     # this input on the active backend, ``overflow`` whether the arena in use was smaller.
+    # ``_return_det_perm=True`` appends the ``DetPerm`` row layout for
+    # ``rasterize_to_pixels(deterministic=True)``, or ``None`` when the backend has none.
     means2d = jnp.asarray(means2d)
     radii = jnp.asarray(radii)
     depths = jnp.asarray(depths)
@@ -784,8 +800,12 @@ def isect_tiles(
             return_pair_count=_return_pair_count,
             return_required=_return_overflow,
             coalesced_emit=_coalesced_emit,
+            return_det_perm=_return_det_perm,
         )
-        return (*res, res[4] > res[3]) if _return_overflow else res
+        if _return_det_perm:
+            *res, perm = res
+        out = (*res, res[4] > res[3]) if _return_overflow else tuple(res)
+        return (*out, perm) if _return_det_perm else out
     if _use_cute(depths.dtype):
         from .kernels.isect import isect_tiles_cute
 
@@ -808,7 +828,8 @@ def isect_tiles(
             return_required=_return_overflow,
             coalesced_emit=_coalesced_emit,
         )
-        return (*res, res[4] > res[3]) if _return_overflow else res
+        out = (*res, res[4] > res[3]) if _return_overflow else res
+        return (*out, None) if _return_det_perm else out
     res = _isect_tiles(
         means2d,
         radii,
@@ -829,11 +850,13 @@ def isect_tiles(
     )
     if _return_overflow:
         pair_count = jnp.sum(res[2] >= 0, dtype=jnp.int32).reshape(1)
-        return (*res[:3], pair_count, res[3].reshape(1), res[4].reshape(1))
-    if _return_pair_count:
+        out = (*res[:3], pair_count, res[3].reshape(1), res[4].reshape(1))
+    elif _return_pair_count:
         pair_count = jnp.sum(res[2] >= 0, dtype=jnp.int32).reshape(1)
-        return (*res, pair_count)
-    return res
+        out = (*res, pair_count)
+    else:
+        out = res
+    return (*out, None) if _return_det_perm else out
 
 
 def isect_tiles_lidar(
@@ -1031,8 +1054,10 @@ def rasterize_to_pixels(
     absgrad: bool = False,
     *,
     absgrad_carrier: Array | None = None,
+    deterministic: bool = False,
     _pair_count: Array | None = None,
     _has_alpha_grad: bool = True,
+    _det_perm: Any = None,
 ) -> tuple[Array, Array]:
     means2d = jnp.asarray(means2d)
     conics = jnp.asarray(conics)
@@ -1058,7 +1083,11 @@ def rasterize_to_pixels(
             absgrad_carrier=absgrad_carrier,
             pair_count=_pair_count,
             has_alpha_grad=_has_alpha_grad,
+            deterministic=deterministic,
+            det_perm=_det_perm,
         )
+    if deterministic:
+        _require_deterministic_fallback("rasterize_to_pixels")
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
         from .kernels.rasterize import rasterize_3dgs_cute
 

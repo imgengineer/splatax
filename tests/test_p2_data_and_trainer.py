@@ -311,6 +311,8 @@ def test_orbax_checkpoint_save_and_resume_exact_parity(tmp_path: Path, strategy:
     K = jnp.array([[[48.0, 0.0, 16.0], [0.0, 48.0, 16.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
     tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 32, 32, 3)), dtype=jnp.float32)
 
+    # Atomic gradient accumulation would make the two trainers drift apart regardless of the
+    # checkpoint; with deterministic gradients the resumed run must match bit for bit.
     cfg = TrainConfig(
         max_steps=10,
         sh_degree=1,
@@ -318,6 +320,7 @@ def test_orbax_checkpoint_save_and_resume_exact_parity(tmp_path: Path, strategy:
         means_lr_final=1.6e-5,
         use_bucketing=True,
         bucket_min_size=64,
+        deterministic=True,
     )
     tr_cont = Trainer(create_splats_from_points(pts, cols, sh_degree=1), cfg)
     tr_split = Trainer(create_splats_from_points(pts, cols, sh_degree=1), cfg)
@@ -343,11 +346,10 @@ def test_orbax_checkpoint_save_and_resume_exact_parity(tmp_path: Path, strategy:
     tr_cont.sync_bucket()
     tr_resumed.sync_bucket()
     for k in ("means", "scales", "quats", "opacities", "sh0", "shN"):
-        np.testing.assert_allclose(
-            np.asarray(tr_resumed.scene.splats[k].get_value()),
-            np.asarray(tr_cont.scene.splats[k].get_value()),
-            atol=1e-5,
-            rtol=1e-5,
+        np.testing.assert_array_equal(
+            np.asarray(tr_resumed.scene.splats[k].get_value()).view(np.uint32),
+            np.asarray(tr_cont.scene.splats[k].get_value()).view(np.uint32),
+            err_msg=k,
         )
 
 

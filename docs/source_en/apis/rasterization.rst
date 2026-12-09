@@ -87,6 +87,41 @@ synchronization cost the application can tolerate. :class:`splatax.training.Trai
 ``splatax-view`` viewer perform this check automatically: both grow the buffer when a view overflows it, and the trainer emits a ``RuntimeWarning``
 because the steps since its previous check may have rendered without the dropped Gaussians.
 
+.. _deterministic-gradients:
+
+Bitwise-Reproducible Gradients
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+By default, the 3DGS backward pass adds each Gaussian's per-tile gradient contributions with
+floating-point atomics. The order of these additions depends on GPU scheduling, so two runs on
+identical inputs return gradients that differ in the last bits, and optimizers such as Adam
+amplify the differences over the course of training. With ``deterministic=True`` (a ``splatax``
+extension of :func:`rasterization` and :func:`rasterize_to_pixels`), each tile writes its
+contribution to a row of its own and the rows of each Gaussian are summed in a fixed order, so
+repeated runs return bitwise-identical gradients. The forward pass is deterministic in both
+modes, and the gradients of the two modes agree to within float32 rounding.
+
+The mode runs on the Pallas backend (float32 on GPUs of compute capability 9.0 or higher) and on
+the pure JAX backend on CPU. Its scope is as follows:
+
+- Each call renders one image (``B * C == 1``); with several images, the projection backward
+  accumulates the gradients of each Gaussian over the images with atomics.
+- ``with_ut``, ``with_eval3d``, ``absgrad``, ``sparse_grad`` and ``distributed`` raise
+  ``NotImplementedError``.
+- On the GPU, ``tile_size`` must be 16, and :func:`rasterize_to_pixels` accepts at most 8
+  channels per call; :func:`rasterization` splits wider features into chunks of 8 channels.
+
+For C channels, the mode needs (8 + C) × 4 bytes of additional GPU memory per tile-Gaussian
+intersection, 44 bytes for RGB. In a training step with 300,000 Gaussians at 1280×720 on an
+RTX 5090, it adds about 8% of GPU time (1.30 ms to 1.41 ms per step).
+:class:`splatax.training.TrainConfig` exposes it as ``deterministic=True``.
+
+Bitwise reproducibility presumes the same code, the same compiled program and the same GPU
+model: another version of ``splatax``, JAX or XLA can change the order of floating-point
+operations elsewhere in the program. The loss value reported by the fused L1+SSIM loss can still
+differ in the last bits between runs, because the kernel sums it with an atomic addition; its
+gradient, and therefore training, is not affected.
+
 .. autoclass:: RendererConfig
 
 .. autoclass:: RendererConfig_MixedBatch
