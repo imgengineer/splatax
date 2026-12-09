@@ -13,7 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - The Pallas rasterizer backward no longer accumulates gradients with floating-point atomics. Each tile-Gaussian intersection writes its gradients to one row of a buffer segmented by Gaussian, and a reduction kernel sums every segment in a fixed order; the background-color gradient is summed per tile and then in a fixed order.
   - Tile intersection provides the row layout directly, because its radix sort carries the pre-sort index as the payload; without that layout, the rasterizer builds it with XLA.
   - Gradients, and training runs, are bitwise identical for identical inputs. On an RTX 5090, a training step with 300,000 Gaussians at 1280×720 takes about 8% more GPU time (1.30 ms to 1.41 ms).
-  - Several images per call, 3DGUT, `absgrad`, `sparse_grad` and `distributed`, and in `Trainer` the 2DGS mode, `pose_opt`, the post-processing modules and the depth loss are not supported yet and raise an error.
+  - In `Trainer`, the mode covers camera pose optimization (`pose_opt`) and the PPISP post-processing module; on the GPU, the depth loss additionally requires `XLA_FLAGS=--xla_gpu_deterministic_ops=true`, because its backward pass is an XLA scatter-add.
+  - Several images per call, 3DGUT, `absgrad`, `sparse_grad` and `distributed`, and in `Trainer` the 2DGS mode and the bilateral grid are not supported yet and raise an error.
   - `test_orbax_checkpoint_save_and_resume_exact_parity` now trains in deterministic mode and compares the parameters bitwise; it previously failed intermittently because of the nondeterminism of the atomics.
 
 ### Performance
@@ -24,6 +25,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - UT projection: rolling-shutter `pose0` / `pose1` rotations are computed on demand and shifted UT moments are accumulated online (fisheye with rolling shutter: 120 → 104 registers); hoisted the opacity early skip, folded constant divisions, replaced `sqrt` + `divf` with `rsqrt`, and added FMA, `v2` stores, and PDL.
   - Rasterizers (3DGS, 2DGS, Eval3D), compressed inference, and the fused loss: added planar-snake tile scheduling, PDL, Blackwell `v8` AoS pack stores, double-buffered `macro16` with `chunk=64`, FMA, approximate `rcp` / `sqrt` in rectangle culling, and L2-resident fused-loss gradients (3DGS rasterizer backward: 72 → 68 registers).
   - LiDAR, sparse tiles, tile intersection, and `SelectiveAdam`: removed LiDAR `divf` constants, upgraded LiDAR initialization to Blackwell `v8` accesses and quaternion prefetching to `v4`, switched the sparse backward `1/(1-alpha)` to `rcp.approx`, vectorized the sparse `means2d` prefetch to `v2`, enabled planar-snake scheduling for dense contributing-Gaussian queries, and enabled PDL.
+
+### Fixed
+- **Camera gradients and the fused L1+SSIM loss value no longer depend on the order of atomic additions.** The 3DGS projection backward and the SH backward write per-block partial sums of the camera gradients, and the fused loss kernel writes one partial loss per tile; the partials are then added in a fixed order, with or without `deterministic=True`. The packed projection previously added the camera gradient of every Gaussian atomically into a single float: for 300,000 Gaussians its relative error against a float64 reference was 5.4e-4, and is now 7.2e-8.
 
 ### Documentation
 - Revised the Chinese and English READMEs, changelogs, Sphinx documentation, and evaluation reports for a formal written register, synchronized the two language editions, and unified the terminology.

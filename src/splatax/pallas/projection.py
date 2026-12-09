@@ -19,6 +19,7 @@ from jaxlib.mlir.dialects import math as math_d
 from jaxlib.mlir.dialects import memref as memref_d
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
+from .._math import _fixed_order_sum
 from ._mgpu import (
     _REF_RO,
     _REF_RW,
@@ -609,6 +610,7 @@ def _proj_3dgs_bwd_pallas(
     single_cam = (C == 1) and (not is_packed)
     use_smem_cam = compute_cam_grad and (not is_packed)
     block = 256
+    nb_count = pl.cdiv(N, block)  # blocks per camera of the non-packed grid
 
     out_specs: list[tuple[str, int]] = [("gm", bn_count * 3)]
     if use_covars:
@@ -617,7 +619,11 @@ def _proj_3dgs_bwd_pallas(
         out_specs.append(("gq", bn_count * 4))
         out_specs.append(("gs", bn_count * 3))
     if compute_cam_grad:
-        out_specs.append(("gvm", bc_count * 16))
+        # Camera gradients are summed over all Gaussians. Each block (or packed entry) writes its
+        # 12 terms to a slot of its own, and the slots are added in a fixed order after the
+        # kernel, so the result does not depend on scheduling as atomic adds would.
+        cam_slots = max(nnz, 1) if is_packed else bc_count * nb_count
+        out_specs.append(("gvm", cam_slots * 12))
 
     d_i32 = jnp.zeros((1,), dtype=jnp.int32)
     b_ids_a, c_ids_a, g_ids_a = packed_ids if packed_ids is not None else (d_i32, d_i32, d_i32)
@@ -1439,15 +1445,15 @@ def _proj_3dgs_bwd_pallas(
                         ]
                         if is_packed:
                             assert gvm_ir is not None
-                            vb_i32 = arith.muli(bc, arith.constant(i32, 16))
+                            eb_i32 = arith.muli(elem_i32, arith.constant(i32, 12))
                             for ki in range(12):
-                                _emit_atomic_add_elem(
-                                    gvm_ir,
-                                    vb_i32
+                                slot_ki = (
+                                    eb_i32
                                     if ki == 0
-                                    else arith.addi(vb_i32, arith.constant(i32, ki)),
-                                    cam12_vals[ki],
-                                    True,
+                                    else arith.addi(eb_i32, arith.constant(i32, ki))
+                                )
+                                memref_d.store(
+                                    cam12_vals[ki], gvm_ir, [arith.index_cast(idx_ty, slot_ki)]
                                 )
                             scf.yield_([])
                         else:
@@ -1538,11 +1544,9 @@ def _proj_3dgs_bwd_pallas(
                                 s_cam_ir, [arith.addi(arith.constant(idx_ty, w * 12), tid)]
                             ),
                         )
-                    if_nz = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f))
-                    with ir.InsertionPoint(if_nz.then_block):
-                        vb_i32 = arith.muli(bc_grid, arith.constant(i32, 16))
-                        _emit_atomic_add_elem(gvm_ir, arith.addi(vb_i32, tid_i32), acc, True)
-                        scf.yield_([])
+                    slot = arith.addi(arith.muli(bc_grid, arith.constant(i32, nb_count)), nb)
+                    slot_k = arith.addi(arith.muli(slot, arith.constant(i32, 12)), tid_i32)
+                    memref_d.store(acc, gvm_ir, [arith.index_cast(idx_ty, slot_k)])
                     scf.yield_([])
 
         _run_bwd(*ro_refs, *out_refs, *s_cam_refs, bc_arg, nb_arg)
@@ -1562,12 +1566,29 @@ def _proj_3dgs_bwd_pallas(
     res_t = tuple(res) if isinstance(res, (tuple, list)) else (res,)
     out_vals = {name: arr for (name, _), arr in zip(out_specs, res_t, strict=True)}
     z1 = jnp.zeros((1,), dtype=jnp.float32)
+    gvm = out_vals.get("gvm", z1)
+    if compute_cam_grad:
+        if is_packed:
+            # Entries of one camera are not contiguous in general: add each camera's slots.
+            part = gvm.reshape(-1, 12)[:nnz]
+            cam = (b_ids_a * C + c_ids_a).astype(jnp.int32)[:nnz]
+            gvm = jnp.stack(
+                [
+                    _fixed_order_sum(jnp.where((cam == c)[:, None], part, 0.0), axis=0)
+                    if nnz > 0
+                    else jnp.zeros((12,), jnp.float32)
+                    for c in range(bc_count)
+                ]
+            )
+        else:
+            gvm = _fixed_order_sum(gvm.reshape(bc_count, nb_count, 12), axis=1)
+        gvm = jnp.pad(gvm, ((0, 0), (0, 4))).reshape(-1)  # [B * C, 16], as before
     return (
         out_vals["gm"],
         out_vals.get("gq", z1),
         out_vals.get("gs", z1),
         out_vals.get("gcov", z1),
-        out_vals.get("gvm", z1),
+        gvm,
     )
 
 

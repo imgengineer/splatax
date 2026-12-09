@@ -114,13 +114,17 @@ the pure JAX backend on CPU. Its scope is as follows:
 For C channels, the mode needs (8 + C) × 4 bytes of additional GPU memory per tile-Gaussian
 intersection, 44 bytes for RGB. In a training step with 300,000 Gaussians at 1280×720 on an
 RTX 5090, it adds about 8% of GPU time (1.30 ms to 1.41 ms per step).
-:class:`splatax.training.TrainConfig` exposes it as ``deterministic=True``.
+
+:class:`splatax.training.TrainConfig` exposes the mode as ``deterministic=True``. Training with
+it covers camera pose optimization (``pose_opt``) and the PPISP post-processing module, whose
+camera gradients and fused L1+SSIM loss values are summed in a fixed order in either mode. The
+bilateral grid (``post_processing='bilateral_grid'``) is not supported yet. On the GPU, the depth
+loss (``depth_loss``) additionally requires ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``, set
+before JAX starts, because its backward pass is an XLA scatter-add.
 
 Bitwise reproducibility presumes the same code, the same compiled program and the same GPU
 model: another version of ``splatax``, JAX or XLA can change the order of floating-point
-operations elsewhere in the program. The loss value reported by the fused L1+SSIM loss can still
-differ in the last bits between runs, because the kernel sums it with an atomic addition; its
-gradient, and therefore training, is not affected.
+operations elsewhere in the program.
 
 .. autoclass:: RendererConfig
 

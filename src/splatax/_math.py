@@ -11,6 +11,21 @@ import numpy as np
 from jax import Array
 
 
+def _fixed_order_sum(x: Array, axis: int) -> Array:
+    """Sum over ``axis`` with a fixed pairwise tree of elementwise adds (bitwise reproducible).
+
+    XLA may reduce a long axis with atomics, so its reductions can differ between runs. The
+    kernels that accumulate per-block partial sums instead of adding them atomically reduce the
+    partials with this.
+    """
+    while x.shape[axis] > 1:
+        if x.shape[axis] % 2:
+            pad = jnp.zeros_like(jax.lax.slice_in_dim(x, 0, 1, axis=axis))
+            x = jnp.concatenate([x, pad], axis)
+        x = jax.lax.slice_in_dim(x, 0, None, 2, axis) + jax.lax.slice_in_dim(x, 1, None, 2, axis)
+    return jax.lax.index_in_dim(x, 0, axis, keepdims=False)
+
+
 def _numerically_stable_norm2(x: Array, y: Array) -> Array:
     """Compute sqrt(x^2 + y^2) without intermediate overflow/underflow."""
     abs_x = jnp.abs(x)

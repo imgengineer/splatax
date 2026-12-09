@@ -78,9 +78,11 @@
 - ``with_ut``、``with_eval3d``、``absgrad``、``sparse_grad`` 与 ``distributed`` 会抛出 ``NotImplementedError``。
 - 在 GPU 上，``tile_size`` 须为 16，且 :func:`rasterize_to_pixels` 每次调用最多接受 8 个通道；:func:`rasterization` 会将更宽的特征拆分为每块 8 个通道。
 
-对 C 个通道，该模式在每个瓦片-高斯相交对上额外占用 (8 + C) × 4 字节显存，RGB 时为 44 字节。在 RTX 5090 上以 1280×720 分辨率训练 30 万个高斯时，该模式使每个训练步的 GPU 时间增加约 8%（由 1.30 ms 增至 1.41 ms）。:class:`splatax.training.TrainConfig` 以 ``deterministic=True`` 提供该模式。
+对 C 个通道，该模式在每个瓦片-高斯相交对上额外占用 (8 + C) × 4 字节显存，RGB 时为 44 字节。在 RTX 5090 上以 1280×720 分辨率训练 30 万个高斯时，该模式使每个训练步的 GPU 时间增加约 8%（由 1.30 ms 增至 1.41 ms）。
 
-逐位复现以相同的代码、相同的编译结果与相同型号的 GPU 为前提：``splatax``、JAX 或 XLA 的版本不同，可能改变程序其他部分的浮点运算顺序。融合 L1+SSIM 损失报告的损失值在两次运行之间仍可能存在末位差异，因为其核函数使用原子加法求和；这不影响其梯度，因而不影响训练。
+:class:`splatax.training.TrainConfig` 以 ``deterministic=True`` 提供该模式。训练时该模式覆盖相机位姿优化（``pose_opt``）与 PPISP 后处理模块；相机梯度与融合 L1+SSIM 损失值在两种模式下均按固定顺序求和。双边网格（``post_processing='bilateral_grid'``）暂不支持。在 GPU 上，深度损失（``depth_loss``）的反向传播是 XLA scatter-add，因此还需在 JAX 启动前设置 ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``。
+
+逐位复现以相同的代码、相同的编译结果与相同型号的 GPU 为前提：``splatax``、JAX 或 XLA 的版本不同，可能改变程序其他部分的浮点运算顺序。
 
 .. autoclass:: RendererConfig
 

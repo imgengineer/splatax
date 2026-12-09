@@ -24,7 +24,7 @@ from .._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
-from .._math import _normalize_backgrounds, _normalize_tile_masks
+from .._math import _fixed_order_sum, _normalize_backgrounds, _normalize_tile_masks
 from ._mgpu import (
     _REF_RO,
     _REF_RW,
@@ -2685,18 +2685,6 @@ def _det_reduce_rows_pallas(
         pdl_wait=True,
         pdl_launch=True,
     )(*in_arrays, gm, gc, gcol, gop)
-
-
-def _fixed_order_sum(x: Array, axis: int) -> Array:
-    """Sum over ``axis`` with a fixed pairwise tree of elementwise adds (bitwise reproducible).
-
-    XLA may reduce a long axis with atomics, so its reductions can differ between runs.
-    """
-    while x.shape[axis] > 1:
-        if x.shape[axis] % 2:
-            x = jnp.concatenate([x, jnp.zeros_like(lax.slice_in_dim(x, 0, 1, axis=axis))], axis)
-        x = lax.slice_in_dim(x, 0, None, 2, axis) + lax.slice_in_dim(x, 1, None, 2, axis)
-    return lax.index_in_dim(x, 0, axis, keepdims=False)
 
 
 def _det_perm_from_ids(

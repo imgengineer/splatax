@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import functools
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -11,6 +15,7 @@ import pytest
 
 import splatax._ops as ops
 from splatax import fully_fused_projection, rasterization, rasterize_to_pixels
+from splatax.losses import fused_l1_ssim_loss
 from splatax.training import TrainConfig, Trainer, create_splats_from_points
 
 requires_pallas = pytest.mark.skipif(
@@ -178,7 +183,7 @@ def test_rasterization_deterministic_gradients(arena: int | None):
     _assert_close(g1, grad_atomic(*params))
 
 
-def test_deterministic_rejects_unsupported_configurations():
+def test_deterministic_rejects_unsupported_configurations(monkeypatch: pytest.MonkeyPatch):
     """Paths that still accumulate gradients atomically raise instead of running silently."""
     means, quats, scales, logit_opa, sh, viewmat, K = _scene(64, 32, 32, 2)
     opas = jax.nn.sigmoid(logit_opa)
@@ -214,18 +219,30 @@ def test_deterministic_rejects_unsupported_configurations():
             absgrad=True,
             deterministic=True,
         )
-    pts = means[:16]
-    for bad in ({"mode": "2dgs"}, {"absgrad": True}, {"pose_opt": True}, {"depth_loss": True}):
+    splats = create_splats_from_points(means[:16], jnp.full((16, 3), 0.5), sh_degree=1)
+
+    def make(**kw):
+        return Trainer(splats, TrainConfig(sh_degree=1, deterministic=True, **kw))
+
+    for bad in ({"mode": "2dgs"}, {"absgrad": True}, {"post_processing": "bilateral_grid"}):
         with pytest.raises(ValueError, match="deterministic=True"):
-            Trainer(
-                create_splats_from_points(pts, jnp.full((16, 3), 0.5), sh_degree=1),
-                TrainConfig(sh_degree=1, deterministic=True, **bad),
-            )
+            make(**bad)
+    make(pose_opt=True)
+    make(post_processing="ppisp")
+    # The depth loss needs XLA's deterministic scatter on GPU (XLA reads the flag at startup;
+    # the trainer only checks that it is set).
+    monkeypatch.setenv("XLA_FLAGS", "--xla_gpu_deterministic_ops=true")
+    make(depth_loss=True)
+    monkeypatch.delenv("XLA_FLAGS")
+    if jax.default_backend() == "cpu":
+        make(depth_loss=True)
+    else:
+        with pytest.raises(ValueError, match="xla_gpu_deterministic_ops"):
+            make(depth_loss=True)
 
 
-@pytest.mark.parametrize("strategy", ["default", "mcmc"])
-def test_trainer_deterministic_runs_are_bitwise_identical(strategy: str):
-    """Two trainers fed the same steps end with bit-identical parameters, through refinement."""
+def _train_twice(cfg_kw: dict, steps: int = 12, depth: bool = False):
+    """Train two identical trainers for ``steps`` steps; return both final parameter dicts."""
     rng = np.random.default_rng(123)
     pts = rng.uniform(-0.5, 0.5, size=(256, 3)).astype(np.float32)
     pts[:, 2] = rng.uniform(2.5, 4.0, size=256)
@@ -233,26 +250,86 @@ def test_trainer_deterministic_runs_are_bitwise_identical(strategy: str):
     vm = jnp.eye(4, dtype=jnp.float32)[None]
     K = jnp.array([[[64.0, 0.0, 24.0], [0.0, 64.0, 24.0], [0.0, 0.0, 1.0]]], jnp.float32)
     tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 48, 48, 3)), jnp.float32)
+    ids = jnp.zeros((1,), jnp.int32)
+    extra = {}
+    if depth:
+        extra = {
+            "depth_points": jnp.asarray(rng.uniform(0.0, 47.0, size=(64, 2)), jnp.float32),
+            "depth_values": jnp.asarray(rng.uniform(2.5, 4.0, size=(64,)), jnp.float32),
+        }
     cfg = TrainConfig(
-        max_steps=12,
+        max_steps=steps,
         sh_degree=1,
-        strategy=strategy,
-        deterministic=True,  # type: ignore[arg-type]
+        deterministic=True,
         cap_max=320,
         use_bucketing=True,
         bucket_min_size=64,
+        **cfg_kw,
     )
-    trainers = []
+    out = []
     for _ in range(2):
-        tr = Trainer(
-            create_splats_from_points(jnp.asarray(pts), jnp.asarray(cols), sh_degree=1), cfg
-        )
+        splats = create_splats_from_points(jnp.asarray(pts), jnp.asarray(cols), sh_degree=1)
+        tr = Trainer(splats, cfg)
         tr.strategy.refine_start_iter = 4
         tr.strategy.refine_every = 4
-        for s in range(12):
-            tr.train_step(s, vm, K, tgt)
+        for s in range(steps):
+            tr.train_step(s, vm, K, tgt, image_ids=ids, camera_ids=ids, **extra)
         tr.sync_bucket()
-        trainers.append(tr)
-    a, b = (tr.scene.splats for tr in trainers)
+        out.append({k: np.asarray(v.get_value()) for k, v in tr.scene.splats.items()})
+    return out
+
+
+@pytest.mark.parametrize(
+    "cfg_kw",
+    [
+        pytest.param({"strategy": "default"}, id="default"),
+        pytest.param({"strategy": "mcmc"}, id="mcmc"),
+        pytest.param({"pose_opt": True}, id="pose_opt"),
+        pytest.param({"pose_opt": True, "packed": True}, id="pose_opt-packed"),
+        pytest.param({"post_processing": "ppisp"}, id="ppisp"),
+    ],
+)
+def test_trainer_deterministic_runs_are_bitwise_identical(cfg_kw: dict):
+    """Two trainers fed the same steps end with bit-identical parameters, through refinement."""
+    a, b = _train_twice(cfg_kw)
     for k in ("means", "scales", "quats", "opacities", "sh0", "shN"):
-        np.testing.assert_array_equal(_bits(a[k].get_value()), _bits(b[k].get_value()), err_msg=k)
+        np.testing.assert_array_equal(_bits(a[k]), _bits(b[k]), err_msg=k)
+
+
+@pytest.mark.gpu
+@requires_pallas
+def test_trainer_depth_loss_reproducible_with_xla_deterministic_ops():
+    """With XLA's deterministic scatter, depth-supervised training repeats bit for bit.
+
+    XLA reads ``XLA_FLAGS`` once, when JAX starts, so the run happens in a fresh interpreter.
+    """
+    code = (
+        "import numpy as np\n"
+        "from test_deterministic import _bits, _train_twice\n"
+        "a, b = _train_twice({'depth_loss': True}, depth=True)\n"
+        "same = all(np.array_equal(_bits(a[k]), _bits(b[k])) for k in a)\n"
+        "print('IDENTICAL' if same else 'DIFFER')\n"
+    )
+    env = {**os.environ, "XLA_FLAGS": "--xla_gpu_deterministic_ops=true"}
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(Path(__file__).parent), env.get("PYTHONPATH", "")) if p
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=900
+    )
+    assert res.returncode == 0, res.stderr[-3000:]
+    assert res.stdout.strip().splitlines()[-1] == "IDENTICAL", res.stdout[-2000:]
+
+
+@pytest.mark.gpu
+@requires_pallas
+def test_fused_loss_value_is_reproducible():
+    """The fused L1+SSIM kernel sums its per-tile losses in a fixed order."""
+    rng = np.random.default_rng(5)
+    pred = jnp.asarray(rng.uniform(0.0, 1.0, size=(720, 1280, 3)), jnp.float32)
+    tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(720, 1280, 3)), jnp.float32)
+    loss = jax.jit(fused_l1_ssim_loss)
+    first = loss(pred, tgt)
+    for _ in range(3):
+        np.testing.assert_array_equal(_bits(first), _bits(loss(pred, tgt)))
+    assert np.isfinite(float(first))

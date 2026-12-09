@@ -18,6 +18,7 @@ from jaxlib.mlir.dialects import math as math_d
 from jaxlib.mlir.dialects import memref as memref_d
 
 from .._constants import SH_C0
+from .._math import _fixed_order_sum
 from ._mgpu import (
     _emit_atomic_add_elem,
     _is_blackwell,
@@ -954,17 +955,22 @@ def _sh_dense_bwd_coalesced_pallas(
     exact_row_match_py = row_elems == active_elems
     flat_smem_py = exact_row_match_py and (sm_stride == row_elems)
 
+    n_blk = pl.cdiv(m_count, 32)
+    # With B == 1, each 32-row block writes its camera-origin gradient to a slot of its own and the
+    # slots are added in a fixed order after the kernel (bitwise reproducible); otherwise goc is
+    # accumulated with atomics.
+    goc_elems = n_blk * 3 if B == 1 else oc_elems
     out_specs: list[tuple[str, int]] = [("gc0", c0_elems), ("gm", m_elems)]
     if need_goc:
-        out_specs.append(("goc", oc_elems))
+        out_specs.append(("goc", goc_elems))
     if need_gcN:
         out_specs.append(("gcN", cN_elems))
 
     ro_args = (means_1d, ocam_1d, c0_1d, cN_1d, mask_1d, fwd_out_1d, v_out_1d)
     n_ro = len(ro_args)
-    # Only goc uses atomics -> zero ONLY goc (3*B floats), leave gc0/gm/gcN uninitialized!
+    # Only goc needs zeros -> zero ONLY goc, leave gc0/gm/gcN uninitialized!
     if need_goc:
-        goc_zero = mgpu_zero_buffers([oc_elems])[0]
+        goc_zero = mgpu_zero_buffers([goc_elems])[0]
         goc_out_idx = next(i for i, (nm, _) in enumerate(out_specs) if nm == "goc")
         aliases: dict[int, int] | None = {n_ro: goc_out_idx}
         call_args = (*ro_args, goc_zero)
@@ -1265,7 +1271,7 @@ def _sh_dense_bwd_coalesced_pallas(
 
                 if gocr is not None:
                     if B == 1:
-                        # All 32 lanes belong to bc=0 -> 15 warp shuffles + 3 scalar atomics!
+                        # All 32 lanes belong to bc=0 -> 15 warp shuffles + this block's 3 slots.
                         go0 = arith.negf(gd0)
                         go1 = arith.negf(gd1)
                         go2 = arith.negf(gd2)
@@ -1275,11 +1281,12 @@ def _sh_dense_bwd_coalesced_pallas(
                             go2 = arith.addf(go2, mgpu.utils.shfl_bfly(go2, delta))
                         if_l0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
                         with ir.InsertionPoint(if_l0.then_block):
+                            slot0 = arith.muli(bid_i32, c3_i32)
                             for j, gv in enumerate((go0, go1, go2)):
-                                if_nz = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, gv, c0_f32))
-                                with ir.InsertionPoint(if_nz.then_block):
-                                    _emit_atomic_add_elem(gocr, arith.constant(i32, j), gv, True)
-                                    scf.yield_([])
+                                slot_j = (
+                                    slot0 if j == 0 else arith.addi(slot0, arith.constant(i32, j))
+                                )
+                                memref_d.store(gv, gocr, [arith.index_cast(idx_ty, slot_j)])
                             scf.yield_([])
                     else:
                         first_bc = arith.divui(g_base, c_N)
@@ -1358,6 +1365,8 @@ def _sh_dense_bwd_coalesced_pallas(
     goc_ret = out_map_r.get("goc")
     if goc_ret is None:
         goc_ret = jnp.zeros((oc_elems,), dtype=jnp.float32) if compute_cam_grad else z1
+    elif B == 1:
+        goc_ret = _fixed_order_sum(goc_ret.reshape(n_blk, 3), axis=0)
     return out_map_r["gm"], goc_ret, out_map_r["gc0"], out_map_r.get("gcN", z1)
 
 
@@ -1577,7 +1586,9 @@ def _sh_dense_bwd_pallas(
     if need_gm:
         out_specs.append(("gm", m_elems))
     if need_goc:
-        out_specs.append(("goc", oc_elems))
+        # Each block writes its camera-origin gradient to a slot of its own; the slots are added
+        # in a fixed order after the kernel (bitwise reproducible, unlike atomic adds).
+        out_specs.append(("goc", bc_total * n_blocks * 3))
     if need_gcN:
         out_specs.append(("gcN", cN_elems))
 
@@ -1783,19 +1794,10 @@ def _sh_dense_bwd_pallas(
                     goc0_s = jnp.float32(-1.0) * jnp.sum(gd0)
                     goc1_s = jnp.float32(-1.0) * jnp.sum(gd1)
                     goc2_s = jnp.float32(-1.0) * jnp.sum(gd2)
-                    mgpu_atomic_add(goc_ref, bc * jnp.int32(3), goc0_s, mask=(goc0_s != z0))
-                    mgpu_atomic_add(
-                        goc_ref,
-                        bc * jnp.int32(3) + jnp.int32(1),
-                        goc1_s,
-                        mask=(goc1_s != z0),
-                    )
-                    mgpu_atomic_add(
-                        goc_ref,
-                        bc * jnp.int32(3) + jnp.int32(2),
-                        goc2_s,
-                        mask=(goc2_s != z0),
-                    )
+                    slot = (bc * jnp.int32(n_blocks) + nb) * jnp.int32(3)
+                    mgpu_store(goc_ref, slot, goc0_s)
+                    mgpu_store(goc_ref, slot + jnp.int32(1), goc1_s)
+                    mgpu_store(goc_ref, slot + jnp.int32(2), goc2_s)
             return None
 
         lax.cond(any_act, _do_bwd, _do_zero_direct if all_direct else (lambda _: None), None)
@@ -1815,6 +1817,9 @@ def _sh_dense_bwd_pallas(
     goc_ret = out_map_r.get("goc")
     if goc_ret is None:
         goc_ret = jnp.zeros((oc_elems,), dtype=jnp.float32) if compute_cam_grad else z1
+    else:
+        goc_ret = _fixed_order_sum(goc_ret.reshape(bc_total, n_blocks, 3), axis=1).reshape(-1)
+        goc_ret = jnp.pad(goc_ret, (0, oc_elems - goc_ret.shape[0]))
     return gm_ret, goc_ret, out_map_r["gc0"], out_map_r.get("gcN", z1)
 
 

@@ -44,8 +44,10 @@ quarter-octave capacity bucketing, fused 6-tensor :class:`SelectiveAdam`, expone
 
 With ``--deterministic``, which ``examples/simple_trainer.py`` also accepts, two runs on the
 same data write bit-identical splats, at the cost of about 8% more GPU time per training step.
-The option supports 3DGS training without ``--pose-opt``, ``--depth-loss`` or
-``--post-processing``; :ref:`deterministic-gradients` describes its scope.
+The option supports 3DGS training, including ``--pose-opt`` and ``--post-processing ppisp``;
+``--post-processing bilateral_grid`` is not supported yet, and ``--depth-loss`` additionally
+requires ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``. :ref:`deterministic-gradients` describes
+its scope.
 
 Standalone ``examples/simple_trainer.py``
 -----------------------------------------

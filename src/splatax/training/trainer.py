@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import time
 import warnings
 from collections import OrderedDict
@@ -88,6 +89,19 @@ from .modules import (
     exponential_lr_decay,
     ppisp_regularization_loss,
 )
+
+
+def _xla_deterministic_ops_enabled() -> bool:
+    """Whether ``XLA_FLAGS`` turns on ``--xla_gpu_deterministic_ops`` (the last setting wins).
+
+    XLA reads the variable when JAX initializes its GPU backend, so it must be set before that.
+    """
+    enabled = False
+    for token in os.environ.get("XLA_FLAGS", "").split():
+        name, _, value = token.partition("=")
+        if name == "--xla_gpu_deterministic_ops":
+            enabled = value.lower() in ("", "true", "1")
+    return enabled
 
 
 def _sample_depth_at_points(depth_map: Array, points_2d: Array) -> Array:
@@ -288,25 +302,31 @@ class Trainer:
         self.scene = scene
         self.cfg = config or TrainConfig()
         if self.cfg.deterministic:
-            # These features still accumulate gradients with float atomics or scatter-adds.
+            # absgrad, the bilateral grid, 2DGS and 3DGUT still accumulate gradients with float
+            # atomics or scatter-adds. The depth loss samples the rendered depth bilinearly, whose
+            # backward is an XLA scatter-add: reproducible on CPU or with XLA's deterministic ops.
+            depth_ok = jax.default_backend() == "cpu" or _xla_deterministic_ops_enabled()
             unsupported = [
                 name
                 for name, on in (
                     (f"mode={self.cfg.mode!r}", self.cfg.mode != "3dgs"),
                     ("absgrad", self.cfg.absgrad),
-                    ("pose_opt", self.cfg.pose_opt),
                     (
-                        f"post_processing={self.cfg.post_processing!r}",
-                        self.cfg.post_processing != "none",
+                        "post_processing='bilateral_grid'",
+                        self.cfg.post_processing == "bilateral_grid",
                     ),
-                    ("depth_loss", self.cfg.depth_loss),
+                    (
+                        "depth_loss without XLA_FLAGS=--xla_gpu_deterministic_ops=true",
+                        self.cfg.depth_loss and not depth_ok,
+                    ),
                 )
                 if on
             ]
             if unsupported:
                 raise ValueError(
-                    "TrainConfig(deterministic=True) supports 3DGS training without absgrad, "
-                    f"pose_opt, post_processing or depth_loss; got {', '.join(unsupported)}"
+                    "TrainConfig(deterministic=True) supports 3DGS training without absgrad or "
+                    "post_processing='bilateral_grid'; on GPU, depth_loss also needs "
+                    f"XLA_FLAGS=--xla_gpu_deterministic_ops=true; got {', '.join(unsupported)}"
                 )
         self.scene_scale = float(scene_scale)
         self.num_views = max(int(num_views), 1)

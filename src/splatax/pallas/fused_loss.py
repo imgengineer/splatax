@@ -14,8 +14,8 @@ from jaxlib.mlir.dialects import gpu as gpu_d
 from jaxlib.mlir.dialects import math as math_d
 from jaxlib.mlir.dialects import memref as memref_d
 
+from .._math import _fixed_order_sum
 from ._mgpu import (
-    _emit_atomic_add_elem,
     _extract_splat,
     _ptx_abs,
     _ptx_cp_async_4_u32,
@@ -86,7 +86,7 @@ def _single_pass_fused_loss_pallas(
     weight_ssim_py = -0.2 / float(width * height * 3)
     l1_scale_py = 0.8 / float(width * height * 3)
     inv_size_py = 1.0 / float(width * height * 3)
-    loss_zero = jnp.zeros((1,), dtype=jnp.float32)
+    loss_zero = jnp.zeros((gy_tiles * gx_tiles,), dtype=jnp.float32)
 
     def kernel(p_ref, t_ref, l_in_ref, loss_ref, grad_ref, first_sm, second_sm, wloss_sm):
         del l_in_ref
@@ -525,15 +525,19 @@ def _single_pass_fused_loss_pallas(
                 tot = _ptx_ld_shared_f32(b_wl, 0)
                 for w in range(1, _WARPS):
                     tot = arith.addf(tot, _ptx_ld_shared_f32(b_wl, w * 4))
-                _emit_atomic_add_elem(loss_r, c0_i32, arith.mulf(tot, c_invs), True)
+                # One slot per tile, summed in a fixed order by the caller (reproducible loss).
+                tile_i = arith.addi(arith.muli(by, arith.constant(i32, gx_tiles)), bx)
+                memref_d.store(
+                    arith.mulf(tot, c_invs), loss_r, [arith.index_cast(ir.IndexType.get(), tile_i)]
+                )
                 scf.yield_([])
 
         _run_loss(p_ref, t_ref, loss_ref, grad_ref, first_sm, second_sm, wloss_sm, bx_arg, by_arg)
 
-    return mgpu_call(
+    loss_tiles, grad = mgpu_call(
         kernel,
         out_shape=(
-            jax.ShapeDtypeStruct((1,), jnp.float32),
+            jax.ShapeDtypeStruct((gy_tiles * gx_tiles,), jnp.float32),
             jax.ShapeDtypeStruct((height * width * 3,), jnp.float32),
         ),
         grid=(gy_tiles * gx_tiles,),
@@ -549,6 +553,7 @@ def _single_pass_fused_loss_pallas(
         pdl_wait=True,
         pdl_launch=True,
     )(pred_1d, tgt_1d, loss_zero)
+    return _fixed_order_sum(loss_tiles, axis=0).reshape(1), grad
 
 
 def fused_loss_and_grad_pallas(prediction: Array, target: Array) -> tuple[Array, Array]:
