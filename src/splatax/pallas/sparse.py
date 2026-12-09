@@ -48,6 +48,7 @@ from ._mgpu import (
     mgpu_program_id,
     mgpu_zero_buffers,
 )
+from ._vma import vary_outputs, vma_bwd, vma_fwd
 from .isect import _bucket_pairs, _fill_tail_pallas, _radix_sort_pairs_pallas
 
 _NEG_LOG2E: float = -1.4426950408889634
@@ -1874,6 +1875,7 @@ def _sparse_rast_bwd_pallas(
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(12, 26)))
+@vary_outputs
 def _sparse_rast_pallas_op(
     m2d,
     con,
@@ -2090,7 +2092,7 @@ def _sparse_rast_pallas_bwd(
     )
 
 
-_sparse_rast_pallas_op.defvjp(_sparse_rast_pallas_fwd, _sparse_rast_pallas_bwd)
+_sparse_rast_pallas_op.defvjp(vma_fwd(_sparse_rast_pallas_fwd), vma_bwd(_sparse_rast_pallas_bwd))
 
 
 def rasterize_to_pixels_sparse_pallas(

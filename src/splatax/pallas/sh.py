@@ -47,6 +47,7 @@ from ._mgpu import (
     mgpu_zero_buffers,
     mgpu_zeros,
 )
+from ._vma import vary_outputs, vma_bwd, vma_fwd
 
 _NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 
@@ -1786,6 +1787,7 @@ def _sh_dense_bwd_pallas(
     jax.custom_vjp,
     nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24),
 )
+@vary_outputs
 def _sh_dense_pallas_op(
     m_flat,
     oc_flat,
@@ -1993,7 +1995,7 @@ def _sh_dense_pallas_bwd(
     return gm, goc_ret, gc0, gcN_ret, None
 
 
-_sh_dense_pallas_op.defvjp(_sh_dense_pallas_fwd, _sh_dense_pallas_bwd)
+_sh_dense_pallas_op.defvjp(vma_fwd(_sh_dense_pallas_fwd), vma_bwd(_sh_dense_pallas_bwd))
 
 
 def _compute_o_cam(viewmats: Array, viewmats_rs: Array | None) -> Array:
@@ -2230,6 +2232,7 @@ def _sh_dirs_bwd_pallas(
     jax.custom_vjp,
     nondiff_argnums=(3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
 )
+@vary_outputs
 def _sh_dirs_pallas_op(
     dirs_1d,
     coeffs_1d,
@@ -2326,7 +2329,7 @@ def _sh_dirs_pallas_bwd(
     return gd, gc, None
 
 
-_sh_dirs_pallas_op.defvjp(_sh_dirs_pallas_fwd, _sh_dirs_pallas_bwd)
+_sh_dirs_pallas_op.defvjp(vma_fwd(_sh_dirs_pallas_fwd), vma_bwd(_sh_dirs_pallas_bwd))
 
 
 def spherical_harmonics_pallas(

@@ -75,6 +75,7 @@ from ._mgpu import (
     mgpu_zero_buffers,
     mgpu_zeros,
 )
+from ._vma import vary_outputs, vma_bwd, vma_fwd
 
 _NEG_LOG2E: float = -1.4426950408889634
 _FWD_CHUNK: int = 32
@@ -2711,6 +2712,7 @@ def _backward_3dgs_pallas(
     jax.custom_vjp,
     nondiff_argnums=(10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23),
 )
+@vary_outputs
 def _rast3d_pallas_op(
     m2d,
     con,
@@ -2872,7 +2874,6 @@ def _rast3d_pallas_fwd(
         save_bwd_state=True,
     )
     placeholder = jnp.zeros((1,), dtype=jnp.float32)
-    vma_tags = (m2d[:0], con[:0], col[:0], opa[:0], bg[:0], carrier[:0])
     return (
         rgb.reshape(n_imgs, height, width, cdim),
         alpha.reshape(n_imgs, height, width, 1),
@@ -2888,7 +2889,6 @@ def _rast3d_pallas_fwd(
         msk_a,
         final_t,
         last_local,
-        vma_tags,
     )
 
 
@@ -2911,7 +2911,7 @@ def _rast3d_pallas_bwd(
     cotangents,
 ):
     del has_pair_count
-    m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local, vma_tags = res
+    m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local = res
     aos_stride = _aos_stride_3dgs(cdim)
     use_aos = _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
     v_rgb, v_alpha = cotangents
@@ -2958,33 +2958,13 @@ def _rast3d_pallas_bwd(
         compute_absgrad=has_carrier,
         has_alpha_grad=eff_alpha_grad,
     )
-
-    def _match_vma(arr: Array, tag: Array) -> Array:
-        tgt = (
-            tag.aval.mat.varying
-            if hasattr(tag, "aval") and hasattr(tag.aval, "mat")
-            else frozenset()
-        )
-        if not tgt:
-            return arr
-        cur = (
-            arr.aval.mat.varying
-            if hasattr(arr, "aval") and hasattr(arr.aval, "mat")
-            else frozenset()
-        )
-        missing = tgt - cur
-        return jax.lax.pcast(arr, tuple(missing), to="varying") if missing else arr
-
-    outs_diff = (
+    return (
         gm.reshape(m_alloc, 2),
         gc.reshape(m_alloc, 3),
         gcol.reshape(m_alloc, cdim),
         gop.reshape(m_alloc),
         gbg if has_bg else jnp.zeros_like(bg),
         gabs.reshape(m_alloc, 2) if has_carrier else jnp.zeros((m_alloc, 2), dtype=jnp.float32),
-    )
-    return (
-        *(_match_vma(o, t) for o, t in zip(outs_diff, vma_tags, strict=True)),
         None,
         None,
         None,
@@ -2992,7 +2972,9 @@ def _rast3d_pallas_bwd(
     )
 
 
-_rast3d_pallas_op.defvjp(_rast3d_pallas_fwd, _rast3d_pallas_bwd, symbolic_zeros=True)
+_rast3d_pallas_op.defvjp(
+    vma_fwd(_rast3d_pallas_fwd), vma_bwd(_rast3d_pallas_bwd), symbolic_zeros=True
+)
 
 
 def rasterize_3dgs_pallas(

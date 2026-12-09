@@ -68,6 +68,7 @@ from ._mgpu import (
     mgpu_zero_buffers,
     mgpu_zeros,
 )
+from ._vma import vary_outputs, vma_bwd, vma_fwd
 
 _NEG_LOG2E: float = -1.4426950408889634
 _FWD_CHUNK_2DGS: int = 64
@@ -3348,6 +3349,7 @@ def _backward_2dgs_pallas(
     jax.custom_vjp,
     nondiff_argnums=(11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24),
 )
+@vary_outputs
 def _rast2d_pallas_op(
     m2d,
     rt,
@@ -3650,7 +3652,9 @@ def _rast2d_pallas_bwd(
     )
 
 
-_rast2d_pallas_op.defvjp(_rast2d_pallas_fwd, _rast2d_pallas_bwd, symbolic_zeros=True)
+_rast2d_pallas_op.defvjp(
+    vma_fwd(_rast2d_pallas_fwd), vma_bwd(_rast2d_pallas_bwd), symbolic_zeros=True
+)
 
 
 def rasterize_2dgs_pallas(

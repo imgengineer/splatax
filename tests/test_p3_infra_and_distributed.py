@@ -22,7 +22,7 @@ from splatax import (
     rasterization,
     rasterization_2dgs,
 )
-from splatax._ops import _cute_available
+from splatax._ops import _cute_available, _pallas_available
 from splatax.compression.png_compression import _fit_kmeans
 from splatax.distributed import cli, create_device_mesh
 from splatax.exporter import (
@@ -306,12 +306,17 @@ def test_pyproject_portable_dependencies_and_ci_workflow():
     assert "ruff check" in ci_text and "pytest" in ci_text and "uv build" in ci_text
 
 
-@pytest.mark.gpu
-@pytest.mark.cute
-@pytest.mark.skipif(not _cute_available(), reason="CuTe GPU backend required")
-def test_cutlass_call_shard_map_vma_and_vmap_gpu():
-    """CuTe GPU kernels support jax.shard_map(check_vma=True) and jax.vmap (fwd + bwd)."""
-    N, C, W, H = 32, 2, 32, 32
+def _use_gpu_backend(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    """Force ``SPLATAX_BACKEND`` (read on every dispatch), or skip if it is unavailable."""
+    available = _cute_available() if backend == "cute" else _pallas_available()
+    if not available:
+        pytest.skip(f"{backend} GPU backend required")
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+
+
+def _small_scene() -> tuple[jax.Array, ...]:
+    """32 Gaussians with SH degree 1 seen by 2 cameras at 32x32."""
+    N, C = 32, 2
     key = jax.random.PRNGKey(9)
     k1, k2, k3, k4, k5 = jax.random.split(key, 5)
     means = jax.random.uniform(k1, (N, 3), minval=-0.5, maxval=0.5).at[:, 2].set(3.0)
@@ -325,6 +330,16 @@ def test_cutlass_call_shard_map_vma_and_vmap_gpu():
         jnp.array([[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]], dtype=jnp.float32),
         (C, 3, 3),
     )
+    return means, quats, scales, opas, sh, vms, Ks
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", [pytest.param("cute", marks=pytest.mark.cute), "pallas"])
+def test_shard_map_vma_gpu(monkeypatch, backend):
+    """GPU kernels support jax.shard_map(check_vma=True) with distributed=True (fwd + bwd)."""
+    _use_gpu_backend(monkeypatch, backend)
+    means, quats, scales, opas, sh, vms, Ks = _small_scene()
+    W, H = 32, 32
 
     def _ref_loss(m, q, s, o, c, vm, K):
         return jnp.sum(rasterization(m, q, s, o, c, vm, K, W, H, sh_degree=1, packed=False)[0])
@@ -333,7 +348,7 @@ def test_cutlass_call_shard_map_vma_and_vmap_gpu():
         means, quats, scales, opas, sh, vms, Ks
     )
 
-    # 1. shard_map with check_vma=True (default) + distributed=True
+    # check_vma=True is the shard_map default.
     mesh = create_device_mesh("dp")
 
     def _dist_step(m, q, s, o, c, vm, K):
@@ -373,16 +388,37 @@ def test_cutlass_call_shard_map_vma_and_vmap_gpu():
     for sg, rg in zip(s_grads, ref_grads):
         np.testing.assert_allclose(np.asarray(sg), np.asarray(rg), rtol=1e-3, atol=1e-3)
 
-    # 2. vmap(value_and_grad) on GPU for 3DGS and 2DGS
-    B = 2
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("cute", marks=pytest.mark.cute),
+        pytest.param(
+            "pallas",
+            marks=pytest.mark.xfail(
+                raises=NotImplementedError,
+                strict=True,
+                reason="mgpu_call runs kernels with input_output_aliases through pl.run_state, "
+                "which has no vmap batching rule in JAX 0.12.1",
+            ),
+        ),
+    ],
+)
+def test_vmap_value_and_grad_gpu(monkeypatch, backend):
+    """GPU kernels support jax.vmap(jax.value_and_grad(...)) for 3DGS and 2DGS."""
+    _use_gpu_backend(monkeypatch, backend)
+    scene = _small_scene()
+    W, H, B = 32, 32, 2
+
+    def _ref_loss(m, q, s, o, c, vm, K):
+        return jnp.sum(rasterization(m, q, s, o, c, vm, K, W, H, sh_degree=1, packed=False)[0])
+
+    ref_val, ref_grads = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3, 4)))(*scene)
+    batched = [jnp.broadcast_to(x[None], (B, *x.shape)) for x in scene]
+
     v_val, v_grads = jax.jit(jax.vmap(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3, 4))))(
-        jnp.broadcast_to(means[None], (B, N, 3)),
-        jnp.broadcast_to(quats[None], (B, N, 4)),
-        jnp.broadcast_to(scales[None], (B, N, 3)),
-        jnp.broadcast_to(opas[None], (B, N)),
-        jnp.broadcast_to(sh[None], (B, N, 4, 3)),
-        jnp.broadcast_to(vms[None], (B, C, 4, 4)),
-        jnp.broadcast_to(Ks[None], (B, C, 3, 3)),
+        *batched
     )
     np.testing.assert_allclose(
         np.asarray(v_val), np.full((B,), float(ref_val)), rtol=1e-4, atol=1e-4
@@ -394,13 +430,7 @@ def test_cutlass_call_shard_map_vma_and_vmap_gpu():
         return jnp.sum(rasterization_2dgs(m, q, s, o, c, vm, K, W, H, sh_degree=1, packed=False)[0])
 
     v2_val, v2_grads = jax.jit(jax.vmap(jax.value_and_grad(_loss_2d, argnums=(0, 1, 2, 3, 4))))(
-        jnp.broadcast_to(means[None], (B, N, 3)),
-        jnp.broadcast_to(quats[None], (B, N, 4)),
-        jnp.broadcast_to(scales[None], (B, N, 3)),
-        jnp.broadcast_to(opas[None], (B, N)),
-        jnp.broadcast_to(sh[None], (B, N, 4, 3)),
-        jnp.broadcast_to(vms[None], (B, C, 4, 4)),
-        jnp.broadcast_to(Ks[None], (B, C, 3, 3)),
+        *batched
     )
     assert bool(jnp.all(jnp.isfinite(v2_val)))
     assert all(bool(jnp.all(jnp.isfinite(g))) for g in v2_grads)

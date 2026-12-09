@@ -48,6 +48,7 @@ from ._mgpu import (
     mgpu_program_id,
     mgpu_zero_buffers,
 )
+from ._vma import vary_outputs, vma_bwd, vma_fwd
 from .isect import _bucket_pairs, _fill_tail_pallas, _radix_sort_pairs_pallas
 
 _TWO_PI: float = 6.283185307179586
@@ -3086,6 +3087,7 @@ def _eval3d_lidar_bwd_pallas(
     jax.custom_vjp,
     nondiff_argnums=(15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29),
 )
+@vary_outputs
 def _eval3d_lidar_pallas_op(
     m_bn: Array,
     q_bn: Array,
@@ -3390,7 +3392,7 @@ def _eval3d_lidar_pallas_bwd(
 
 
 _eval3d_lidar_pallas_op.defvjp(
-    _eval3d_lidar_pallas_fwd, _eval3d_lidar_pallas_bwd, symbolic_zeros=True
+    vma_fwd(_eval3d_lidar_pallas_fwd), vma_bwd(_eval3d_lidar_pallas_bwd), symbolic_zeros=True
 )
 
 

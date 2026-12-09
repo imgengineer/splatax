@@ -72,6 +72,7 @@ from ._mgpu import (
     mgpu_zero_buffers,
     mgpu_zeros,
 )
+from ._vma import vary_outputs, vma_bwd, vma_fwd
 
 _NEG_HALF_LOG2E: float = -0.7213475204444817
 _FWD_CHUNK_EVAL3D: int = 64
@@ -5330,6 +5331,7 @@ def _backward_eval3d_ray_grads_pallas(
     jax.custom_vjp,
     nondiff_argnums=(13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30),
 )
+@vary_outputs
 def _eval3d_pallas_op(
     m_bn,
     q_bn,
@@ -5727,7 +5729,9 @@ def _eval3d_pallas_bwd(
     )
 
 
-_eval3d_pallas_op.defvjp(_eval3d_pallas_fwd, _eval3d_pallas_bwd, symbolic_zeros=True)
+_eval3d_pallas_op.defvjp(
+    vma_fwd(_eval3d_pallas_fwd), vma_bwd(_eval3d_pallas_bwd), symbolic_zeros=True
+)
 
 
 def rasterize_eval3d_pallas(

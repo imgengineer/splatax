@@ -36,6 +36,7 @@ from ._mgpu import (
     mgpu_program_id,
     mgpu_zero_buffers,
 )
+from ._vma import vary_outputs, vma_bwd, vma_fwd
 
 _LN2: float = 0.6931471805599453
 _NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
@@ -1574,6 +1575,7 @@ def _proj_3dgs_bwd_pallas(
     jax.custom_vjp,
     nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20),
 )
+@vary_outputs
 def _proj_3dgs_pallas_op(
     m_f,
     q_f,
@@ -1730,13 +1732,14 @@ def _proj_3dgs_pallas_bwd(
     )
 
 
-_proj_3dgs_pallas_op.defvjp(_proj_3dgs_pallas_fwd, _proj_3dgs_pallas_bwd)
+_proj_3dgs_pallas_op.defvjp(vma_fwd(_proj_3dgs_pallas_fwd), vma_bwd(_proj_3dgs_pallas_bwd))
 
 
 @functools.partial(
     jax.custom_vjp,
     nondiff_argnums=(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22),
 )
+@vary_outputs
 def _proj_3dgs_packed_pallas_op(
     m_f,
     q_f,
@@ -1908,7 +1911,9 @@ def _proj_3dgs_packed_pallas_bwd(
     )
 
 
-_proj_3dgs_packed_pallas_op.defvjp(_proj_3dgs_packed_pallas_fwd, _proj_3dgs_packed_pallas_bwd)
+_proj_3dgs_packed_pallas_op.defvjp(
+    vma_fwd(_proj_3dgs_packed_pallas_fwd), vma_bwd(_proj_3dgs_packed_pallas_bwd)
+)
 
 
 def fully_fused_projection_pallas(
@@ -3073,6 +3078,7 @@ def _proj_2dgs_bwd_pallas(
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13))
+@vary_outputs
 def _proj_2dgs_pallas_op(
     m_f,
     q_f,
@@ -3185,10 +3191,11 @@ def _proj_2dgs_pallas_bwd(
     )
 
 
-_proj_2dgs_pallas_op.defvjp(_proj_2dgs_pallas_fwd, _proj_2dgs_pallas_bwd)
+_proj_2dgs_pallas_op.defvjp(vma_fwd(_proj_2dgs_pallas_fwd), vma_bwd(_proj_2dgs_pallas_bwd))
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15))
+@vary_outputs
 def _proj_2dgs_packed_pallas_op(
     m_f,
     q_f,
@@ -3316,7 +3323,9 @@ def _proj_2dgs_packed_pallas_bwd(
     )
 
 
-_proj_2dgs_packed_pallas_op.defvjp(_proj_2dgs_packed_pallas_fwd, _proj_2dgs_packed_pallas_bwd)
+_proj_2dgs_packed_pallas_op.defvjp(
+    vma_fwd(_proj_2dgs_packed_pallas_fwd), vma_bwd(_proj_2dgs_packed_pallas_bwd)
+)
 
 
 def fully_fused_projection_2dgs_pallas(
