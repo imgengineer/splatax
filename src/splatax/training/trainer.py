@@ -2030,6 +2030,7 @@ class Trainer:
             else jnp.zeros((1,), dtype=jnp.float32)
         )
 
+        isect_check: tuple[Array, int | None, int] | None = None
         if self.cfg.use_jit and not self.cfg.packed:
             max_isects_static, max_isects_bound = self._pair_arena_bounds(n * C, width, height)
             max_isects_aux = self._with_isect_demand(None, max_isects_static, max_isects_bound)
@@ -2067,7 +2068,7 @@ class Trainer:
                 dv_arr,
             )
             if sync_loss or step < 20 or (step < 500 and step % 50 == 0) or step % 500 == 0:
-                self._note_isect_stat(isect_stat, max_isects_aux, max_isects_bound)
+                isect_check = (isect_stat, max_isects_aux, max_isects_bound)
             info: dict[str, Any] = {
                 "radii": radii_out,
                 "width": width,
@@ -2228,6 +2229,10 @@ class Trainer:
                 packed=self.cfg.packed,
                 scene=self.scene,
             )
+        if isect_check is not None:
+            # Read only now: reading right after the backward pass would keep the host from
+            # queueing the parameter updates that follow while the device is still busy.
+            self._note_isect_stat(*isect_check)
 
         return {
             "loss": float(loss) if sync_loss else loss,

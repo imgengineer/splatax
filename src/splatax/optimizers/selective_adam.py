@@ -13,7 +13,13 @@ import optax
 from flax import nnx
 from jax import Array
 
+from .._ops import _use_pallas
 from .._ops import adam as _selective_adam_op
+
+# Called eagerly, the Pallas kernel is traced, lowered and compiled again on every call; jitted,
+# it compiles once per shape. The CuTe and pure JAX paths do not recompile and stay eager, also
+# because the jitted pure JAX update rounds differently on XLA:CPU.
+_selective_adam_op_jit = jax.jit(_selective_adam_op, static_argnames=("b1", "b2", "eps"))
 
 
 class SelectiveAdamState(NamedTuple):
@@ -183,16 +189,17 @@ class SelectiveAdam:
             val = self._get_value(p)
             st = self._ensure_state(p, val)
             b1, b2 = group["betas"]
-            p_new, m_new, v_new = _selective_adam_op(
+            adam_op = _selective_adam_op_jit if _use_pallas(val.dtype) else _selective_adam_op
+            p_new, m_new, v_new = adam_op(
                 val,
                 jnp.asarray(g, dtype=val.dtype),
                 st["exp_avg"],
                 st["exp_avg_sq"],
                 visibility,
                 float(group["lr"]),
-                float(b1),
-                float(b2),
-                float(group["eps"]),
+                b1=float(b1),
+                b2=float(b2),
+                eps=float(group["eps"]),
             )
             st["step"] = st["step"] + jnp.float32(1.0)
             st["exp_avg"] = m_new
