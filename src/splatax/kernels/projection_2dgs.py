@@ -14,6 +14,7 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from .._constants import GAUSSIAN_EXTEND
+from ..pallas._vma import vary_outputs, vma_bwd, vma_fwd
 from ._common import _warp_sum, _zero_vec4
 from .isect import _bucket_pairs
 
@@ -930,6 +931,7 @@ def _get_proj_2dgs_bwd_call(
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13))
+@vary_outputs
 def _proj_2dgs_cute_op(
     m_f,
     q_f,
@@ -1025,10 +1027,11 @@ def _proj_2dgs_cute_bwd(
     return gm, gq, gs, gvm_ret, jnp.zeros_like(k_f)
 
 
-_proj_2dgs_cute_op.defvjp(_proj_2dgs_cute_fwd, _proj_2dgs_cute_bwd)
+_proj_2dgs_cute_op.defvjp(vma_fwd(_proj_2dgs_cute_fwd), vma_bwd(_proj_2dgs_cute_bwd))
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(7, 17)))
+@vary_outputs
 def _proj_2dgs_packed_op(
     m_f,
     q_f,
@@ -1159,7 +1162,7 @@ def _proj_2dgs_packed_bwd(
     return gm, gq, gs, gvm_ret, jnp.zeros_like(k_f), None, None
 
 
-_proj_2dgs_packed_op.defvjp(_proj_2dgs_packed_fwd, _proj_2dgs_packed_bwd)
+_proj_2dgs_packed_op.defvjp(vma_fwd(_proj_2dgs_packed_fwd), vma_bwd(_proj_2dgs_packed_bwd))
 
 
 def fully_fused_projection_2dgs_cute(

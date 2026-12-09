@@ -24,6 +24,7 @@ from .._constants import (
 )
 from .._lidar import RowOffsetStructuredSpinningLidarModelParametersExt, SpinningDirection
 from .._math import _normalize_backgrounds, _normalize_tile_masks
+from ..pallas._vma import vary_outputs, vma_bwd, vma_fwd
 from ._common import (
     _NEG_HALF_LOG2E,
     _fill_vec4_f32,
@@ -1905,6 +1906,7 @@ def _get_eval3d_lidar_bwd_call(
     jax.custom_vjp,
     nondiff_argnums=(15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29),
 )
+@vary_outputs
 def _eval3d_lidar_cute_op(
     m_bn: Array,
     q_bn: Array,
@@ -2152,7 +2154,7 @@ def _eval3d_lidar_cute_bwd(
     )
 
 
-_eval3d_lidar_cute_op.defvjp(_eval3d_lidar_cute_fwd, _eval3d_lidar_cute_bwd)
+_eval3d_lidar_cute_op.defvjp(vma_fwd(_eval3d_lidar_cute_fwd), vma_bwd(_eval3d_lidar_cute_bwd))
 
 
 def rasterize_eval3d_lidar_cute(

@@ -14,6 +14,7 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
+from ..pallas._vma import vary_outputs, vma_bwd, vma_fwd
 from ._common import _ld_global_v4_f32, _st_global_v4_f32, _warp_sum, _zero_vec4
 from .isect import _bucket_pairs
 
@@ -1182,6 +1183,7 @@ def _get_proj_bwd_call(
     jax.custom_vjp,
     nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22),
 )
+@vary_outputs
 def _proj_3dgs_op(
     m_a,
     q_a,
@@ -1349,10 +1351,11 @@ def _proj_3dgs_bwd(
     return gm, gq_ret, gs_ret, gcov_ret, gvm_ret, jnp.zeros_like(ks_a), jnp.zeros_like(opa_a)
 
 
-_proj_3dgs_op.defvjp(_proj_3dgs_fwd, _proj_3dgs_bwd)
+_proj_3dgs_op.defvjp(vma_fwd(_proj_3dgs_fwd), vma_bwd(_proj_3dgs_bwd))
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(9, 26)))
+@vary_outputs
 def _proj_3dgs_packed_op(
     m_a,
     q_a,
@@ -1583,7 +1586,7 @@ def _proj_3dgs_packed_bwd(
     )
 
 
-_proj_3dgs_packed_op.defvjp(_proj_3dgs_packed_fwd, _proj_3dgs_packed_bwd)
+_proj_3dgs_packed_op.defvjp(vma_fwd(_proj_3dgs_packed_fwd), vma_bwd(_proj_3dgs_packed_bwd))
 
 
 def fully_fused_projection_cute(

@@ -21,6 +21,7 @@ from .._constants import (
     TRANSMITTANCE_THRESHOLD,
 )
 from .._math import _normalize_backgrounds, _normalize_tile_masks
+from ..pallas._vma import vary_outputs, vma_bwd, vma_fwd
 from . import half2
 from ._common import (
     _NEG_LOG2E,
@@ -2292,6 +2293,7 @@ def _get_rast2d_bwd_call(
     jax.custom_vjp,
     nondiff_argnums=(11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24),
 )
+@vary_outputs
 def _rast2d_cute_op(
     m2d,
     rt,
@@ -2562,7 +2564,7 @@ def _rast2d_cute_bwd(
     )
 
 
-_rast2d_cute_op.defvjp(_rast2d_cute_fwd, _rast2d_cute_bwd, symbolic_zeros=True)
+_rast2d_cute_op.defvjp(vma_fwd(_rast2d_cute_fwd), vma_bwd(_rast2d_cute_bwd), symbolic_zeros=True)
 
 
 def rasterize_2dgs_cute(

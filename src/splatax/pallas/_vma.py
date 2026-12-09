@@ -1,4 +1,4 @@
-"""Varying-manual-axes (VMA) typing for the Pallas ``custom_vjp`` operators.
+"""Varying-manual-axes (VMA) typing for the Pallas and CuTe ``custom_vjp`` operators.
 
 Inside ``jax.shard_map(check_vma=True)`` every value records the mesh axes it varies over.
 Mosaic GPU kernel outputs record none, even when computed from per-device data, which
@@ -19,6 +19,11 @@ color shared by all devices. ``jax.lax.pcast(..., to="varying")`` changes only t
 When no input varies, which includes every call outside ``shard_map``, the wrappers add
 nothing to the traced program. Kernel launches inside an operator keep untyped values,
 because Mosaic GPU kernels do not accept references to varying arrays.
+
+The CuTe operators use the same wrappers. ``splatax.kernels._common`` types the outputs of
+``cutlass_call`` like those of an ordinary primitive, but a backward kernel still returns a
+per-device cotangent for an input that is identical on every device, such as replicated
+Gaussians or a shared background. The wrappers add the ``psum`` that such a cotangent needs.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from collections.abc import Callable
 from typing import Any
 
 import jax
+import numpy as np
 from jax import Array
 from jax.custom_derivatives import CustomVJPPrimal
 
@@ -43,8 +49,11 @@ def _vary(x: Array, axes: frozenset) -> Array:
 
 def _array_args(args: tuple[Any, ...]) -> list[Array]:
     # Forward rules registered with ``symbolic_zeros=True`` receive ``CustomVJPPrimal``s.
+    # A NumPy constant passed as a differentiable argument, such as a captured index array,
+    # arrives as an ``np.ndarray``. It must still be counted, so that the tags recorded by
+    # ``vma_fwd`` line up with the cotangents returned to ``vma_bwd``.
     values = (a.value if isinstance(a, CustomVJPPrimal) else a for a in args)
-    return [v for v in values if isinstance(v, jax.Array)]
+    return [v for v in values if isinstance(v, (jax.Array, np.ndarray))]
 
 
 def _union(arrays: list[Array]) -> frozenset:

@@ -12,6 +12,7 @@ import numpy as np
 from jax import Array
 
 from ._ops import _use_cute, _use_pallas
+from .pallas._vma import vary_outputs, vma_bwd, vma_fwd
 
 ENFORCE_CONTRACTS: bool = (
     os.environ.get("GSPLAT_ENFORCE_CONTRACTS") == "1" or os.environ.get("PYTHONOPTIMIZE") == "0"
@@ -153,6 +154,7 @@ def ssim_loss(img1: Array, img2: Array, window_size: int = 11) -> Array:
 
 
 @jax.custom_vjp
+@vary_outputs
 def _fused_l1_ssim_cute_op(p: Array, t: Array) -> Array:
     from .kernels.fused_loss import fused_loss_and_grad
 
@@ -171,10 +173,11 @@ def _fused_l1_ssim_cute_bwd(grad: Array, g: Array) -> tuple[Array, None]:
     return g * grad, None
 
 
-_fused_l1_ssim_cute_op.defvjp(_fused_l1_ssim_cute_fwd, _fused_l1_ssim_cute_bwd)
+_fused_l1_ssim_cute_op.defvjp(vma_fwd(_fused_l1_ssim_cute_fwd), vma_bwd(_fused_l1_ssim_cute_bwd))
 
 
 @jax.custom_vjp
+@vary_outputs
 def _fused_l1_ssim_pallas_op(p: Array, t: Array) -> Array:
     from .pallas.fused_loss import fused_loss_and_grad_pallas
 
@@ -193,7 +196,9 @@ def _fused_l1_ssim_pallas_bwd(grad: Array, g: Array) -> tuple[Array, None]:
     return g * grad, None
 
 
-_fused_l1_ssim_pallas_op.defvjp(_fused_l1_ssim_pallas_fwd, _fused_l1_ssim_pallas_bwd)
+_fused_l1_ssim_pallas_op.defvjp(
+    vma_fwd(_fused_l1_ssim_pallas_fwd), vma_bwd(_fused_l1_ssim_pallas_bwd)
+)
 
 
 def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 0.2) -> Array:

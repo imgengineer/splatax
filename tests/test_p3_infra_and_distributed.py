@@ -18,6 +18,7 @@ from jax.sharding import PartitionSpec as P
 from splatax import (
     PngCompression,
     export_splats,
+    fused_l1_ssim_loss,
     load_ply_to_splats,
     rasterization,
     rasterization_2dgs,
@@ -336,7 +337,11 @@ def _small_scene() -> tuple[jax.Array, ...]:
 @pytest.mark.gpu
 @pytest.mark.parametrize("backend", [pytest.param("cute", marks=pytest.mark.cute), "pallas"])
 def test_shard_map_vma_gpu(monkeypatch, backend):
-    """GPU kernels support jax.shard_map(check_vma=True) with distributed=True (fwd + bwd)."""
+    """GPU kernels support jax.shard_map(check_vma=True) (fwd + bwd).
+
+    Covers ``distributed=True`` with every input sharded, and data-parallel training in which
+    the Gaussians and the background are identical on every device.
+    """
     _use_gpu_backend(monkeypatch, backend)
     means, quats, scales, opas, sh, vms, Ks = _small_scene()
     W, H = 32, 32
@@ -387,6 +392,52 @@ def test_shard_map_vma_gpu(monkeypatch, backend):
     np.testing.assert_allclose(float(s_val), float(ref_val), rtol=1e-4, atol=1e-4)
     for sg, rg in zip(s_grads, ref_grads):
         np.testing.assert_allclose(np.asarray(sg), np.asarray(rg), rtol=1e-3, atol=1e-3)
+
+    # Data parallel: replicated Gaussians and one shared background color, sharded cameras
+    # and target images, and the fused L1+SSIM loss. The cotangents of the replicated inputs
+    # are summed over the devices, which out_specs=P() checks.
+    bg = jnp.array([0.2, 0.4, 0.6], dtype=jnp.float32)
+    targets = jax.random.uniform(jax.random.PRNGKey(3), (vms.shape[0], H, W, 3))
+    dp_args = (means, quats, scales, opas, sh, bg, vms, Ks, targets)
+    argnums = (0, 1, 2, 3, 4, 5)
+    for eval3d in (False, True):
+
+        def _dp_loss(m, q, s, o, c, b, vm, K, t, eval3d=eval3d):
+            renders = rasterization(
+                m,
+                q,
+                s,
+                o,
+                c,
+                vm,
+                K,
+                W,
+                H,
+                sh_degree=1,
+                packed=False,
+                backgrounds=b,
+                with_ut=eval3d,
+                with_eval3d=eval3d,
+            )[0]
+            return sum(fused_l1_ssim_loss(r, t_) for r, t_ in zip(renders, t, strict=True))
+
+        def _dp_step(*args, loss_fn=_dp_loss):
+            loss, grads = jax.value_and_grad(loss_fn, argnums=argnums)(*args)
+            return jax.lax.psum(loss, "dp"), grads
+
+        dp_ref_val, dp_ref_grads = jax.jit(jax.value_and_grad(_dp_loss, argnums=argnums))(*dp_args)
+        d_val, d_grads = jax.jit(
+            jax.shard_map(
+                _dp_step,
+                mesh=mesh,
+                in_specs=(P(),) * 6 + (P("dp"),) * 3,
+                out_specs=(P(), (P(),) * 6),
+            )
+        )(*dp_args)
+        np.testing.assert_allclose(float(d_val), float(dp_ref_val), rtol=1e-4, atol=1e-4)
+        assert bool(jnp.any(d_grads[5] != 0)), "the background gradient is not exercised"
+        for dg, rg in zip(d_grads, dp_ref_grads, strict=True):
+            np.testing.assert_allclose(np.asarray(dg), np.asarray(rg), rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.gpu

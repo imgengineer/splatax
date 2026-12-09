@@ -20,6 +20,7 @@ from .._constants import (
     TRANSMITTANCE_THRESHOLD,
 )
 from .._math import _normalize_backgrounds, _normalize_tile_masks
+from ..pallas._vma import vary_outputs, vma_bwd, vma_fwd
 from . import half2
 from ._common import (
     _NEG_HALF_LOG2E,
@@ -3512,6 +3513,7 @@ def _get_eval3d_bwd_call(
     jax.custom_vjp,
     nondiff_argnums=tuple(range(13, 31)),
 )
+@vary_outputs
 def _eval3d_cute_op(
     m_bn,
     q_bn,
@@ -3840,7 +3842,7 @@ def _eval3d_cute_bwd(
     )
 
 
-_eval3d_cute_op.defvjp(_eval3d_cute_fwd, _eval3d_cute_bwd, symbolic_zeros=True)
+_eval3d_cute_op.defvjp(vma_fwd(_eval3d_cute_fwd), vma_bwd(_eval3d_cute_bwd), symbolic_zeros=True)
 
 
 def rasterize_eval3d_cute(

@@ -14,6 +14,7 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from .._constants import SH_C0
+from ..pallas._vma import vary_outputs, vma_bwd, vma_fwd
 from ._common import (
     _C1,
     _C2_0,
@@ -487,6 +488,7 @@ def _get_sh_bwd_call(
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6, 7, 8, 9, 10, 11, 12))
+@vary_outputs
 def _sh_cute_op(
     d_flat,
     c_flat,
@@ -571,7 +573,7 @@ def _sh_cute_bwd(
     return gd, gc[:c_total_elems].astype(c_flat.dtype), None
 
 
-_sh_cute_op.defvjp(_sh_cute_fwd, _sh_cute_bwd)
+_sh_cute_op.defvjp(vma_fwd(_sh_cute_fwd), vma_bwd(_sh_cute_bwd))
 
 
 # ---------------------------------------------------------------------------
@@ -1966,6 +1968,7 @@ def _get_sh_dense_bwd_call(
     jax.custom_vjp,
     nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23),
 )
+@vary_outputs
 def _sh_dense_cute_op(
     m_flat,
     ocam_flat,
@@ -2139,7 +2142,7 @@ def _sh_dense_cute_bwd(
     return gm_ret, go_ret, gc0.astype(c0_flat.dtype), gcn_ret, None
 
 
-_sh_dense_cute_op.defvjp(_sh_dense_cute_fwd, _sh_dense_cute_bwd)
+_sh_dense_cute_op.defvjp(vma_fwd(_sh_dense_cute_fwd), vma_bwd(_sh_dense_cute_bwd))
 
 
 def _compute_o_cam(viewmats: Array, viewmats_rs: Array | None = None) -> Array:

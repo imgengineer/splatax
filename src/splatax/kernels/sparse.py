@@ -21,6 +21,7 @@ from .._constants import (
     TRANSMITTANCE_THRESHOLD,
 )
 from .._math import _normalize_backgrounds, _normalize_tile_masks
+from ..pallas._vma import vary_outputs, vma_bwd, vma_fwd
 from ._common import _red_add_gpu, _syncthreads_or, _warp_sum, _zero_vec4
 from .isect import _bucket_pairs
 from .pair_sort import sort_pairs_by_tile
@@ -1135,6 +1136,7 @@ def _get_sparse_rast_bwd_call(
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(12, 27)))
+@vary_outputs
 def _sparse_rast_cute_op(
     m2d,
     con,
@@ -1326,7 +1328,7 @@ def _sparse_rast_cute_bwd(
     )
 
 
-_sparse_rast_cute_op.defvjp(_sparse_rast_cute_fwd, _sparse_rast_cute_bwd)
+_sparse_rast_cute_op.defvjp(vma_fwd(_sparse_rast_cute_fwd), vma_bwd(_sparse_rast_cute_bwd))
 
 
 def rasterize_to_pixels_sparse_cute(
