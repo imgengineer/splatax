@@ -716,7 +716,7 @@ def mgpu_call(
         ]
         return results[0] if is_single_out else tuple(results)
 
-    return caller
+    return jax.custom_batching.sequential_vmap(caller)  # under vmap, launch once per element
 
 
 def mgpu_smem_load_scalar(s_ref: Any, idx: Any) -> Array:

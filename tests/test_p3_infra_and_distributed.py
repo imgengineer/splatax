@@ -315,10 +315,10 @@ def _use_gpu_backend(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
     monkeypatch.setenv("SPLATAX_BACKEND", backend)
 
 
-def _small_scene() -> tuple[jax.Array, ...]:
+def _small_scene(seed: int = 9) -> tuple[jax.Array, ...]:
     """32 Gaussians with SH degree 1 seen by 2 cameras at 32x32."""
     N, C = 32, 2
-    key = jax.random.PRNGKey(9)
+    key = jax.random.PRNGKey(seed)
     k1, k2, k3, k4, k5 = jax.random.split(key, 5)
     means = jax.random.uniform(k1, (N, 3), minval=-0.5, maxval=0.5).at[:, 2].set(3.0)
     quats = jax.random.normal(k2, (N, 4))
@@ -441,47 +441,29 @@ def test_shard_map_vma_gpu(monkeypatch, backend):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize(
-    "backend",
-    [
-        pytest.param("cute", marks=pytest.mark.cute),
-        pytest.param(
-            "pallas",
-            marks=pytest.mark.xfail(
-                raises=NotImplementedError,
-                strict=True,
-                reason="mgpu_call runs kernels with input_output_aliases through pl.run_state, "
-                "which has no vmap batching rule in JAX 0.12.1",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("backend", [pytest.param("cute", marks=pytest.mark.cute), "pallas"])
 def test_vmap_value_and_grad_gpu(monkeypatch, backend):
     """GPU kernels support jax.vmap(jax.value_and_grad(...)) for 3DGS and 2DGS."""
     _use_gpu_backend(monkeypatch, backend)
-    scene = _small_scene()
-    W, H, B = 32, 32, 2
+    W, H = 32, 32
+    # Batch elements differ in Gaussians and cameras, so a kernel that mixes them up fails.
+    scenes = []
+    for b, seed in enumerate((9, 10)):
+        means, quats, scales, opas, sh, vms, Ks = _small_scene(seed)
+        scenes.append((means, quats, scales, opas, sh, vms.at[:, 0, 3].set(0.05 * b), Ks))
+    batched = [jnp.stack(xs) for xs in zip(*scenes)]
 
-    def _ref_loss(m, q, s, o, c, vm, K):
+    def _loss_3d(m, q, s, o, c, vm, K):
         return jnp.sum(rasterization(m, q, s, o, c, vm, K, W, H, sh_degree=1, packed=False)[0])
-
-    ref_val, ref_grads = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3, 4)))(*scene)
-    batched = [jnp.broadcast_to(x[None], (B, *x.shape)) for x in scene]
-
-    v_val, v_grads = jax.jit(jax.vmap(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3, 4))))(
-        *batched
-    )
-    np.testing.assert_allclose(
-        np.asarray(v_val), np.full((B,), float(ref_val)), rtol=1e-4, atol=1e-4
-    )
-    for vg, rg in zip(v_grads, ref_grads):
-        np.testing.assert_allclose(np.asarray(vg[0]), np.asarray(rg), rtol=1e-3, atol=1e-3)
 
     def _loss_2d(m, q, s, o, c, vm, K):
         return jnp.sum(rasterization_2dgs(m, q, s, o, c, vm, K, W, H, sh_degree=1, packed=False)[0])
 
-    v2_val, v2_grads = jax.jit(jax.vmap(jax.value_and_grad(_loss_2d, argnums=(0, 1, 2, 3, 4))))(
-        *batched
-    )
-    assert bool(jnp.all(jnp.isfinite(v2_val)))
-    assert all(bool(jnp.all(jnp.isfinite(g))) for g in v2_grads)
+    for loss in (_loss_3d, _loss_2d):
+        vg_fn = jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4))
+        v_val, v_grads = jax.jit(jax.vmap(vg_fn))(*batched)
+        for b, scene in enumerate(scenes):
+            ref_val, ref_grads = jax.jit(vg_fn)(*scene)
+            np.testing.assert_allclose(float(v_val[b]), float(ref_val), rtol=1e-4, atol=1e-4)
+            for vg, rg in zip(v_grads, ref_grads):
+                np.testing.assert_allclose(np.asarray(vg[b]), np.asarray(rg), rtol=1e-3, atol=1e-3)
