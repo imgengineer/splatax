@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 from typing import Any
@@ -37,6 +38,9 @@ from ._mgpu import (
     _extract_splat,
     _is_blackwell,
     _mlir_reduce_bg_and_last,
+    _mlir_splitk_dispatch_bwd,
+    _mlir_splitk_load_planes,
+    _mlir_splitk_store_planes,
     _mlir_warp_reduce_store_packed,
     _ptx_abs,
     _ptx_bar_red_or_cta,
@@ -584,6 +588,32 @@ def _mlir_eval3d_reaches_box(
     return arith.xori(miss, arith.constant(i1, 1))
 
 
+_BWD_SPLIT_STRIDE: int = 256
+_BWD_MAX_CKPTS_CAP: int = 16_384
+
+
+def _bwd_split_max_ckpts(
+    tile_size: int,
+    cdim: int,
+    use_aos: bool,
+    pinhole_inline: bool,
+    compute_ray_grad: bool,
+    n_isects: int,
+) -> int:
+    """Return bounded interior checkpoint capacity for Split-K Eval3D backward (0 = disabled)."""
+    stride = _BWD_SPLIT_STRIDE
+    if (
+        stride <= 0
+        or (not use_aos)
+        or tile_size != 16
+        or cdim > 4
+        or (compute_ray_grad and not pinhole_inline)
+        or n_isects < 32 * stride
+    ):
+        return 0
+    return min(n_isects // stride, _BWD_MAX_CKPTS_CAP)
+
+
 def _backward_eval3d_pallas_fused(
     packed_fwd_1d: Array,
     packed_bwd_1d: Array,
@@ -622,6 +652,9 @@ def _backward_eval3d_pallas_fused(
     has_alpha_grad: bool = True,
     has_normal_grad: bool = True,
     tile_order_1d: Array | None = None,
+    split_state: tuple[Array, Array, Array, Array, Array, Array] | None = None,
+    split_max_ckpts: int = 0,
+    split_stride: int = _BWD_SPLIT_STRIDE,
 ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
     """Fused MLIR Eval3D backward: fwd-only AoS cp.async, flush-deferred gm/gq/gs & split-16 reduce."""
     is_t8 = tile_size == 8
@@ -646,6 +679,14 @@ def _backward_eval3d_pallas_fused(
         out_sizes.extend((pixels * 3, pixels * 3))
     n_out = len(out_sizes)
     last_isect = max(n_isects - 1, 0)
+    use_split = (
+        (not is_t8)
+        and (not direct_ray_out)
+        and split_state is not None
+        and split_max_ckpts > 0
+        and n_isects > 0
+    )
+    n_ck_ch = 1 + cdim + (3 if return_normals else 0)
 
     # Pass ONLY live read-only buffers to minimize kernel parameter & 64-bit pointer register pressure.
     ro_arrays: list[Array] = [
@@ -668,17 +709,33 @@ def _backward_eval3d_pallas_fused(
         ro_arrays.append(v_alpha_1d)
     if eff_normal_grad:
         ro_arrays.append(v_rnor_1d)
+    if use_split:
+        assert split_state is not None
+        out_rgb_s, out_nor_s, ck_cnt_s, ck_meta_s, ck_buf_s, tile_lseg_s = split_state
+        ro_arrays.extend((out_rgb_s, ck_cnt_s, ck_meta_s, ck_buf_s, tile_lseg_s))
+        if eff_normal_grad:
+            ro_arrays.append(out_nor_s)
     has_to = (not is_t8) and (tile_order_1d is not None)
     if has_to:
         assert tile_order_1d is not None
         ro_arrays.append(tile_order_1d)
     n_ro = len(ro_arrays)
+    grid_tiles = (
+        pl.cdiv(total_tiles, 4)
+        if is_t8
+        else ((split_max_ckpts + total_tiles) if use_split else total_tiles)
+    )
 
     def kernel(*k_args):
         ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro + n_alias : n_ro + n_alias + n_out]
         scratch_refs = k_args[n_ro + n_alias + n_out :]
-        raw_tg = mgpu_program_id(0)
+        raw_bid = mgpu_program_id(0)
+        raw_tg = (
+            jnp.maximum(raw_bid - jnp.int32(split_max_ckpts), jnp.int32(0))
+            if use_split
+            else raw_bid
+        )
         if has_to:
             tile_global_arg = jnp.int32(0)
         elif is_t8:
@@ -731,6 +788,17 @@ def _backward_eval3d_pallas_fused(
             if has_alpha_grad:
                 ri_ro += 1
             vnor_ir = ir_args[ri_ro] if eff_normal_grad else None
+            if eff_normal_grad:
+                ri_ro += 1
+            if use_split:
+                out_rgb_ro_ir, ckpt_cnt_ro_ir, ckpt_meta_ro_ir, ckpt_buf_ro_ir, tile_lseg_ro_ir = (
+                    ir_args[ri_ro : ri_ro + 5]
+                )
+                ri_ro += 5
+                out_nor_ro_ir = ir_args[ri_ro] if eff_normal_grad else None
+            else:
+                out_rgb_ro_ir = out_nor_ro_ir = None
+                ckpt_cnt_ro_ir = ckpt_meta_ro_ir = ckpt_buf_ro_ir = tile_lseg_ro_ir = None
 
             g_out = ir_args[n_ro : n_ro + n_out]
             g_m_ir, g_q_ir, g_s_ir, g_col_ir, g_opa_ir = g_out[:5]
@@ -755,17 +823,45 @@ def _backward_eval3d_pallas_fused(
                     cur_s += 1
                 s_cam_ir = smem_ir[cur_s] if (compute_ray_grad and pinhole_inline) else None
             to_ir = ir_args[n_ro - 1] if has_to else None
-            bid_val = (
-                memref_d.load(to_ir, [gpu_d.block_id(gpu_d.Dimension.x)])
-                if to_ir is not None
-                else _extract_splat(ir_args[-1])
-            )
 
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
             i32 = ir.IntegerType.get_signless(32)
             i64 = ir.IntegerType.get_signless(64)
             f32 = ir.F32Type.get()
+            c0_i32 = arith.constant(i32, 0)
+            cm1_i32 = arith.constant(i32, -1)
+            _cta_ir_stack = contextlib.ExitStack()
+            if use_split:
+                assert (
+                    ckpt_cnt_ro_ir is not None
+                    and ckpt_meta_ro_ir is not None
+                    and tile_lseg_ro_ir is not None
+                )
+                raw_bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
+                cta_active, bid_val, seg_start, seg_end, ckpt_slot = _mlir_splitk_dispatch_bwd(
+                    raw_bid_i32,
+                    to_ir,
+                    _extract_splat(ir_args[-1]),
+                    ckpt_cnt_ro_ir,
+                    ckpt_meta_ro_ir,
+                    tile_lseg_ro_ir,
+                    split_max_ckpts,
+                    split_stride,
+                    n_isects,
+                )
+                if_act_cta = scf.IfOp(cta_active)
+                _cta_ir_stack.enter_context(ir.InsertionPoint(if_act_cta.then_block))
+                _cta_ir_stack.callback(scf.yield_, [])
+            else:
+                bid_val = (
+                    memref_d.load(to_ir, [gpu_d.block_id(gpu_d.Dimension.x)])
+                    if to_ir is not None
+                    else _extract_splat(ir_args[-1])
+                )
+                seg_start = c0_i32
+                seg_end = arith.constant(i32, n_isects)
+                ckpt_slot = cm1_i32
             tid = gpu_d.thread_id(gpu_d.Dimension.x)
             tid_i32 = arith.index_cast(i32, tid)
             warp = arith.shrui(tid_i32, arith.constant(i32, 5))
@@ -1069,6 +1165,11 @@ def _backward_eval3d_pallas_fused(
                     cdim=cdim,
                     has_bg=has_bg,
                     n_isects=n_isects,
+                    emit_bg_atomic=(
+                        arith.cmpi(arith.CmpIPredicate.slt, ckpt_slot, c0_i32)
+                        if use_split
+                        else None
+                    ),
                 )
 
             tf_vabgs: list[ir.Value] = []
@@ -1163,7 +1264,9 @@ def _backward_eval3d_pallas_fused(
                     p_step = arith.subi(b_step_v, lane)
                     g_pos = arith.addi(start, p_step)
                     p_valid = arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sge, p_step, c0_i32),
+                        arith.cmpi(
+                            arith.CmpIPredicate.sge, p_step, seg_start if use_split else c0_i32
+                        ),
                         arith.cmpi(arith.CmpIPredicate.sle, g_pos, arith.constant(i32, last_isect)),
                     )
                     if_pvalid = scf.IfOp(p_valid, [i32], has_else=True)
@@ -1594,35 +1697,134 @@ def _backward_eval3d_pallas_fused(
                 n_rg_st = 12 if compute_ray_grad else 0
                 st_f_cnt = 2 + 2 * cdim + n_bn_st + n_rg_st
                 in_tys = [f32] * st_f_cnt
+                seg_top = (
+                    arith.minsi(block_max_last, arith.subi(seg_end, c1_i32))
+                    if use_split
+                    else block_max_last
+                )
+                seg_lo = seg_start if use_split else c0_i32
 
                 if_has_work = scf.IfOp(
-                    arith.cmpi(arith.CmpIPredicate.sge, block_max_last, c0_i32),
+                    arith.cmpi(arith.CmpIPredicate.sge, seg_top, seg_lo),
                     [f32] * n_rg_st if compute_ray_grad else [],
                     has_else=compute_ray_grad,
                 )
                 with ir.InsertionPoint(if_has_work.then_block):
                     if not is_t8:
                         _ptx_st_shared_i32(c0_i32, _smem_addr_u32(b_whit, tid_i32))
-                    _issue_rev_aos_chunk(c0_i32, block_max_last)
+                    _issue_rev_aos_chunk(c0_i32, seg_top)
                     _ptx_cp_async_wait_all()
                     if is_t8:
                         _ptx_bar_warp_sync()
                     else:
                         gpu_d.barrier()
 
+                    if use_split:
+                        assert out_rgb_ro_ir is not None and ckpt_buf_ro_ir is not None
+                        is_int_seg = arith.cmpi(arith.CmpIPredicate.sge, ckpt_slot, c0_i32)
+                        ch_want = [
+                            0,
+                            *range(1, 1 + cdim),
+                            *(range(1 + cdim, 4 + cdim) if eff_normal_grad else ()),
+                        ]
+                        lpix0 = arith.ori(
+                            arith.shli(arith.addi(wy, ly), arith.constant(i32, 4)),
+                            arith.addi(wx, lx0),
+                        )
+                        lpix1 = arith.addi(lpix0, c1_i32)
+                        p_in_cnt = len(ch_want)
+                        p_res: list[list[ir.Value]] = []
+                        for p, (pix_p, lpix_p) in enumerate(((pix0_idx, lpix0), (pix1_idx, lpix1))):
+                            need_ck = arith.andi(
+                                is_int_seg,
+                                arith.cmpi(arith.CmpIPredicate.sge, pix_lasts[p], seg_end),
+                            )
+                            if_cp = scf.IfOp(need_ck, [f32] * p_in_cnt, has_else=True)
+                            with ir.InsertionPoint(if_cp.then_block):
+                                loaded = _mlir_splitk_load_planes(
+                                    ckpt_buf_ro_ir, ckpt_slot, lpix_p, n_ck_ch, ch_want
+                                )
+                                ck_t = loaded[0]
+                                ck_acc = loaded[1 : 1 + cdim]
+                                ck_nor = loaded[1 + cdim :] if eff_normal_grad else []
+                                base_c = (
+                                    pix_p
+                                    if cdim == 1
+                                    else arith.muli(pix_p, arith.constant(idx_ty, cdim))
+                                )
+                                bg_base_c = (
+                                    arith.index_cast(
+                                        idx_ty,
+                                        img_id
+                                        if cdim == 1
+                                        else arith.muli(img_id, arith.constant(i32, cdim)),
+                                    )
+                                    if has_bg
+                                    else arith.constant(idx_ty, 0)
+                                )
+                                ib: list[ir.Value] = []
+                                for c in range(cdim):
+                                    out_c = memref_d.load(
+                                        out_rgb_ro_ir,
+                                        [
+                                            base_c
+                                            if c == 0
+                                            else arith.addi(base_c, arith.constant(idx_ty, c))
+                                        ],
+                                    )
+                                    if has_bg:
+                                        assert bg_ir is not None
+                                        bg_c = memref_d.load(
+                                            bg_ir,
+                                            [
+                                                bg_base_c
+                                                if c == 0
+                                                else arith.addi(
+                                                    bg_base_c, arith.constant(idx_ty, c)
+                                                )
+                                            ],
+                                        )
+                                        out_c = arith.subf(out_c, arith.mulf(pix_tfs[p], bg_c))
+                                    ib.append(arith.subf(out_c, ck_acc[c]))
+                                ibn: list[ir.Value] = []
+                                if eff_normal_grad:
+                                    assert out_nor_ro_ir is not None
+                                    p3 = arith.muli(pix_p, arith.constant(idx_ty, 3))
+                                    for j in range(3):
+                                        on_j = memref_d.load(
+                                            out_nor_ro_ir,
+                                            [
+                                                p3
+                                                if j == 0
+                                                else arith.addi(p3, arith.constant(idx_ty, j))
+                                            ],
+                                        )
+                                        ibn.append(arith.subf(on_j, ck_nor[j]))
+                                scf.yield_([ck_t, *ib, *ibn])
+                            with ir.InsertionPoint(if_cp.else_block):
+                                scf.yield_([pix_tfs[p], *([c0_f32] * (p_in_cnt - 1))])
+                            p_res.append(list(if_cp.results))
+                        init_floats: list[ir.Value] = [
+                            p_res[0][0],
+                            p_res[1][0],
+                            *p_res[0][1 : 1 + cdim],
+                            *p_res[1][1 : 1 + cdim],
+                        ]
+                        if eff_normal_grad:
+                            init_floats.extend(p_res[0][1 + cdim : 4 + cdim])
+                            init_floats.extend(p_res[1][1 + cdim : 4 + cdim])
+                        if compute_ray_grad:
+                            init_floats.extend([c0_f32] * n_rg_st)
+                    else:
+                        init_floats = [pix_tfs[0], pix_tfs[1], *([c0_f32] * (st_f_cnt - 2))]
+
                     iter_types = [i32, i32, *in_tys]
-                    init_vals = [
-                        block_max_last,
-                        c0_i32,
-                        pix_tfs[0],
-                        pix_tfs[1],
-                        *([c0_f32] * (st_f_cnt - 2)),
-                    ]
+                    init_vals = [seg_top, c0_i32, *init_floats]
                     w_loop = scf.WhileOp(iter_types, init_vals)
                     w_before = w_loop.before.blocks.append(*iter_types)
                     with ir.InsertionPoint(w_before):
                         scf.condition(
-                            arith.cmpi(arith.CmpIPredicate.sge, w_before.arguments[0], c0_i32),
+                            arith.cmpi(arith.CmpIPredicate.sge, w_before.arguments[0], seg_lo),
                             list(w_before.arguments),
                         )
                     w_after = w_loop.after.blocks.append(*iter_types)
@@ -1631,7 +1833,7 @@ def _backward_eval3d_pallas_fused(
                         cur_buf = w_after.arguments[1]
                         w_floats = list(w_after.arguments[2:])
                         next_step = arith.subi(base_step, c32_i32)
-                        has_next = arith.cmpi(arith.CmpIPredicate.sge, next_step, c0_i32)
+                        has_next = arith.cmpi(arith.CmpIPredicate.sge, next_step, seg_lo)
                         nxt_buf = arith.subi(c1_i32, cur_buf)
 
                         if is_t8:
@@ -1661,7 +1863,7 @@ def _backward_eval3d_pallas_fused(
                         )
 
                         chunk_low = arith.maxsi(
-                            arith.subi(base_step, arith.constant(i32, chunk_sz - 1)), c0_i32
+                            arith.subi(base_step, arith.constant(i32, chunk_sz - 1)), seg_lo
                         )
                         if_active_w = scf.IfOp(
                             arith.cmpi(arith.CmpIPredicate.sle, chunk_low, warp_max),
@@ -1670,7 +1872,9 @@ def _backward_eval3d_pallas_fused(
                         )
                         with ir.InsertionPoint(if_active_w.then_block):
                             k_start = arith.maxsi(arith.subi(base_step, warp_max), c0_i32)
-                            k_end = arith.minsi(arith.addi(base_step, c1_i32), c32_i32)
+                            k_end = arith.minsi(
+                                arith.addi(arith.subi(base_step, seg_lo), c1_i32), c32_i32
+                            )
                             # Each lane culls one Gaussian of the chunk against this warp's
                             # rays, and the loop skips the ones that cannot reach them. As in the
                             # 2DGS backward, the counter loop stays and the skip is a uniform test.
@@ -2608,6 +2812,8 @@ def _backward_eval3d_pallas_fused(
                                 memref_d.store(v_ro, g_ro_ir, [off_j])
                                 memref_d.store(v_rd, g_rd_ir, [off_j])
                             scf.yield_([])
+            if use_split:
+                _cta_ir_stack.close()
 
         _run_bwd_eval3d(*ro_refs, *out_refs, *scratch_refs, tile_global_arg)
 
@@ -2634,7 +2840,7 @@ def _backward_eval3d_pallas_fused(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for sz in out_sizes),
-        grid=(pl.cdiv(total_tiles, 4),) if is_t8 else (total_tiles,),
+        grid=(grid_tiles,),
         input_output_aliases={n_ro + i: i for i in range(n_alias)},
         scratch_types=tuple(scratch_list),
         uninit_outputs=True,
@@ -2769,7 +2975,9 @@ def _forward_eval3d_pallas_fused(
     fwd_stride: int,
     tile_size: int = 16,
     tile_order_1d: Array | None = None,
-) -> tuple[Array, Array, Array, Array, Array, Array]:
+    split_max_ckpts: int = 0,
+    split_stride: int = _BWD_SPLIT_STRIDE,
+) -> tuple[Array, ...]:
     """Fused Eval3D forward: 4x8x8/CTA (0 CTA barriers) or 256-thread 16x16 (cdim <= 4)."""
     is_t8 = tile_size == 8
     n_pix = 2 if is_t8 else 1
@@ -2781,6 +2989,10 @@ def _forward_eval3d_pallas_fused(
         if is_t8
         else (_FWD_CHUNK_EVAL3D if use_aos else _FWD_FUSED_SOA_CHUNK_EVAL3D)
     )
+    use_split = (not is_t8) and split_max_ckpts > 0 and use_aos and save_bwd_state and n_isects > 0
+    if use_split and (split_stride < chunk_sz or (split_stride & (split_stride - 1)) != 0):
+        raise ValueError(f"split_stride must be a power of two >= {chunk_sz}, got {split_stride}")
+    n_ck_ch = 1 + cdim + (3 if return_normals else 0)
 
     n_col_stored = cdim - 1 if use_hit_distance else cdim
     nor_off = 13 + n_col_stored
@@ -2790,12 +3002,13 @@ def _forward_eval3d_pallas_fused(
     base_ro = 9 if use_aos else 13
     has_to = (not is_t8) and (tile_order_1d is not None)
     n_ro = base_ro + int(has_to)
-    n_out = 6
+    n_alias = 1 if use_split else 0
+    n_out = 10 if use_split else 6
 
     def kernel(*k_args):
         ro_refs = k_args[:n_ro]
-        out_refs = k_args[n_ro : n_ro + n_out]
-        scratch_refs = k_args[n_ro + n_out :]
+        out_refs = k_args[n_ro + n_alias : n_ro + n_alias + n_out]
+        scratch_refs = k_args[n_ro + n_alias + n_out :]
         raw_tg = mgpu_program_id(0)
         if has_to:
             tile_global_arg = jnp.int32(0)
@@ -2821,9 +3034,12 @@ def _forward_eval3d_pallas_fused(
             ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
             tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
 
+        out_arg_types: tuple[object, ...] = (
+            (*((_REF_WO,) * 6), _REF_RW, _REF_WO, _REF_WO, _REF_WO) if use_split else (_REF_WO,) * 6
+        )
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
-            *((_REF_WO,) * n_out),
+            *out_arg_types,
             *((plgpu.RefType(),) * len(scratch_refs)),
             plgpu.Layout.WG_SPLAT,
         )
@@ -2852,10 +3068,14 @@ def _forward_eval3d_pallas_fused(
                 ) = ir_args[:base_ro]
                 pf_ir = None
             to_ir = ir_args[base_ro] if has_to else None
-            out_rgb_ir, out_alpha_ir, out_nor_ir, out_ft_ir, out_ll_ir, out_cnt_ir = ir_args[
-                n_ro : n_ro + n_out
-            ]
+            out_ir = ir_args[n_ro : n_ro + n_out]
+            out_rgb_ir, out_alpha_ir, out_nor_ir, out_ft_ir, out_ll_ir, out_cnt_ir = out_ir[:6]
+            if use_split:
+                ckpt_cnt_ir, ckpt_meta_ir, ckpt_buf_ir, tile_lseg_ir = out_ir[6:10]
+            else:
+                ckpt_cnt_ir = ckpt_meta_ir = ckpt_buf_ir = tile_lseg_ir = None
             s_idx_ir, s_attr_ir = ir_args[n_ro + n_out : n_ro + n_out + 2]
+            s_ckpt_ir = ir_args[n_ro + n_out + 2] if use_split else None
             bid_val = (
                 memref_d.load(to_ir, [gpu_d.block_id(gpu_d.Dimension.x)])
                 if to_ir is not None
@@ -2971,6 +3191,13 @@ def _forward_eval3d_pallas_fused(
                 ]
                 px_fs = [arith.addf(arith.sitofp(f32, px_i), c05_f32)]
                 py_f = arith.addf(arith.sitofp(f32, py_i), c05_f32)
+
+            if use_split:
+                assert s_ckpt_ir is not None
+                if_init_ls = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
+                with ir.InsertionPoint(if_init_ls.then_block):
+                    memref_d.store(c0_i32, s_ckpt_ir, [arith.constant(idx_ty, 1)])
+                    scf.yield_([])
 
             # Ray setup (shared pinhole cam or per-pixel dense rays)
             pin_ro: tuple[ir.Value, ir.Value, ir.Value] | None = None
@@ -3661,7 +3888,40 @@ def _forward_eval3d_pallas_fused(
                                     scf.yield_([_ptx_bar_red_or_cta(_thr_alive(k_res))])
                             with ir.InsertionPoint(if_hn.else_block):
                                 scf.yield_([c0_i1])
-                            scf.yield_([next_b_start, nxt_buf, if_hn.results[0], *k_res])
+                            next_active = if_hn.results[0]
+                            if use_split:
+                                assert (
+                                    ckpt_cnt_ir is not None
+                                    and ckpt_meta_ir is not None
+                                    and ckpt_buf_ir is not None
+                                    and s_ckpt_ir is not None
+                                )
+                                rel_next = arith.subi(next_b_start, start)
+                                at_bnd = arith.cmpi(
+                                    arith.CmpIPredicate.eq,
+                                    arith.andi(rel_next, arith.constant(i32, split_stride - 1)),
+                                    c0_i32,
+                                )
+                                ck_planes = [
+                                    k_res[0],
+                                    *k_res[4 : 4 + cdim],
+                                    *(k_res[4 + cdim : 4 + cdim + 3] if return_normals else ()),
+                                ]
+                                _mlir_splitk_store_planes(
+                                    arith.andi(arith.andi(has_next, next_active), at_bnd),
+                                    tile_global,
+                                    rel_next,
+                                    ck_planes,
+                                    ckpt_cnt_ir,
+                                    ckpt_meta_ir,
+                                    ckpt_buf_ir,
+                                    s_ckpt_ir,
+                                    tid_i32,
+                                    warp,
+                                    lane,
+                                    split_max_ckpts,
+                                )
+                            scf.yield_([next_b_start, nxt_buf, next_active, *k_res])
                         scf.yield_(list(w_loop.results[3:]))
                     else:
                         assert (
@@ -3956,6 +4216,17 @@ def _forward_eval3d_pallas_fused(
                     memref_d.store(cnt_f, out_cnt_ir, [pix_p])
                     scf.yield_([])
 
+            if use_split:
+                assert tile_lseg_ir is not None and s_ckpt_ir is not None
+                if_lseg = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
+                with ir.InsertionPoint(if_lseg.then_block):
+                    memref_d.store(
+                        memref_d.load(s_ckpt_ir, [arith.constant(idx_ty, 1)]),
+                        tile_lseg_ir,
+                        [arith.index_cast(idx_ty, tile_global)],
+                    )
+                    scf.yield_([])
+
             if not return_normals or not save_bwd_state:
                 is_t0 = arith.andi(
                     arith.cmpi(arith.CmpIPredicate.eq, bid_val, c0_i32),
@@ -3994,6 +4265,8 @@ def _forward_eval3d_pallas_fused(
     if has_to:
         assert tile_order_1d is not None
         call_inputs = (*call_inputs, tile_order_1d)
+    if use_split:
+        call_inputs = (*call_inputs, lax.optimization_barrier(jnp.zeros((1,), dtype=jnp.int32)))
     if is_t8:
         scratch_types = (
             (
@@ -4011,6 +4284,7 @@ def _forward_eval3d_pallas_fused(
             (
                 plgpu.SMEM((2 * chunk_sz,), jnp.int32),
                 plgpu.SMEM((2 * chunk_sz * fwd_stride,), jnp.float32),
+                *((plgpu.SMEM((2,), jnp.int32),) if use_split else ()),
             )
             if use_aos
             else (
@@ -4027,8 +4301,19 @@ def _forward_eval3d_pallas_fused(
             jax.ShapeDtypeStruct((pixels if save_bwd_state else 1,), jnp.float32),
             jax.ShapeDtypeStruct((pixels,), jnp.int32),
             jax.ShapeDtypeStruct((pixels,), jnp.int32),
+            *(
+                (
+                    jax.ShapeDtypeStruct((1,), jnp.int32),
+                    jax.ShapeDtypeStruct((split_max_ckpts * 2,), jnp.int32),
+                    jax.ShapeDtypeStruct((split_max_ckpts * n_ck_ch * 256,), jnp.float32),
+                    jax.ShapeDtypeStruct((total_tiles,), jnp.int32),
+                )
+                if use_split
+                else ()
+            ),
         ),
         grid=(pl.cdiv(total_tiles, 4),) if is_t8 else (total_tiles,),
+        input_output_aliases={n_ro: 6} if use_split else {},
         scratch_types=scratch_types,
         num_threads=1 if is_t8 else 2,
         uninit_outputs=True,
@@ -4074,6 +4359,8 @@ def _forward_eval3d_pallas(
     use_aos: bool = False,
     fwd_stride: int = 16,
     tile_order_1d: Array | None = None,
+    split_max_ckpts: int = 0,
+    split_stride: int = _BWD_SPLIT_STRIDE,
 ):
     if tile_size in (8, 16) and cdim <= 4:
         pf = packed_fwd_1d if packed_fwd_1d is not None else jnp.zeros((1,), dtype=jnp.float32)
@@ -4112,6 +4399,8 @@ def _forward_eval3d_pallas(
             fwd_stride=fwd_stride,
             tile_size=tile_size,
             tile_order_1d=tile_order_1d,
+            split_max_ckpts=split_max_ckpts,
+            split_stride=split_stride,
         )
     pixels = n_imgs * height * width
     num_tiles_per_img = tw * th
@@ -4443,6 +4732,9 @@ def _backward_eval3d_pallas(
     has_alpha_grad: bool = True,
     has_normal_grad: bool = True,
     tile_order_1d: Array | None = None,
+    split_state: tuple[Array, Array, Array, Array, Array, Array] | None = None,
+    split_max_ckpts: int = 0,
+    split_stride: int = _BWD_SPLIT_STRIDE,
 ):
     bn_alloc = max(B * N, 1)
     in_alloc = max(n_imgs * N, 1)
@@ -4530,6 +4822,9 @@ def _backward_eval3d_pallas(
             has_alpha_grad=has_alpha_grad,
             has_normal_grad=has_normal_grad,
             tile_order_1d=tile_order_1d,
+            split_state=split_state,
+            split_max_ckpts=split_max_ckpts,
+            split_stride=split_stride,
         )
 
     del packed_fwd_1d, packed_bwd_1d, fwd_stride
@@ -5801,7 +6096,6 @@ def _eval3d_pallas_fwd(
     has_pair_count,
     compute_ray_grad,
 ):
-    del compute_ray_grad
     m_bn = m_bn.value
     q_bn = q_bn.value
     s_bn = s_bn.value
@@ -5860,8 +6154,12 @@ def _eval3d_pallas_fwd(
         if use_lpt
         else None
     )
-    to_res = tile_order_1d if tile_order_1d is not None else jnp.zeros((1,), dtype=jnp.int32)
-    rgb, alpha, rnor, final_t, last_local, cnt = _forward_eval3d_pallas(
+    i32_dummy = jnp.zeros((1,), dtype=jnp.int32)
+    to_res = tile_order_1d if tile_order_1d is not None else i32_dummy
+    split_max_ckpts = _bwd_split_max_ckpts(
+        tile_size, cdim, use_aos, pinhole_inline, compute_ray_grad, n_isects
+    )
+    fwd_out = _forward_eval3d_pallas(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
         s_bn.reshape(-1),
@@ -5896,7 +6194,22 @@ def _eval3d_pallas_fwd(
         use_aos=use_aos,
         fwd_stride=fwd_stride,
         tile_order_1d=tile_order_1d if total_tiles >= 4096 else None,
+        split_max_ckpts=split_max_ckpts,
+        split_stride=_BWD_SPLIT_STRIDE,
     )
+    rgb, alpha, rnor, final_t, last_local, cnt = fwd_out[:6]
+    if split_max_ckpts > 0:
+        ckpt_cnt, ckpt_meta, ckpt_buf, tile_lseg = fwd_out[6:10]
+        split_res = (
+            rgb,
+            rnor if return_normals else placeholder,
+            ckpt_cnt,
+            ckpt_meta,
+            ckpt_buf,
+            tile_lseg,
+        )
+    else:
+        split_res = (placeholder, placeholder, i32_dummy, i32_dummy, placeholder, i32_dummy)
     saved_m = placeholder if use_aos else m_bn
     saved_q = placeholder if use_aos else q_bn
     saved_s = placeholder if use_aos else s_bn
@@ -5926,6 +6239,7 @@ def _eval3d_pallas_fwd(
         final_t,
         last_local,
         to_res,
+        *split_res,
     )
 
 
@@ -5970,7 +6284,8 @@ def _eval3d_pallas_bwd(
         final_t,
         last_local,
         to_v,
-    ) = res
+    ) = res[:17]
+    split_res = res[17:23]
     total_tiles = n_imgs * tw * th
     use_lpt = (
         tile_size == 16
@@ -6001,6 +6316,9 @@ def _eval3d_pallas_bwd(
     )
     fwd_stride = _eval3d_fwd_stride(cdim, use_hit_distance, return_normals)
     use_aos = _should_use_aos_eval3d(tile_size, cdim, B * N, n_imgs * N, n_isects, True)
+    split_max_ckpts = _bwd_split_max_ckpts(
+        tile_size, cdim, use_aos, pinhole_inline, compute_ray_grad, n_isects
+    )
     gm, gq, gs, gcol, gop, gbg, g_ro, g_rd = _backward_eval3d_pallas(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
@@ -6042,6 +6360,9 @@ def _eval3d_pallas_bwd(
         has_alpha_grad=has_alpha_grad,
         has_normal_grad=has_normal_grad,
         tile_order_1d=to_v if use_lpt else None,
+        split_state=split_res if split_max_ckpts > 0 else None,
+        split_max_ckpts=split_max_ckpts,
+        split_stride=_BWD_SPLIT_STRIDE,
     )
     if compute_ray_grad and g_ro is None:
         g_ro, g_rd = _backward_eval3d_ray_grads_pallas(

@@ -2472,6 +2472,7 @@ def _mlir_reduce_bg_and_last(
     cdim: int,
     has_bg: bool,
     n_isects: int,
+    emit_bg_atomic: ir.Value | None = None,
 ) -> tuple[list[ir.Value], ir.Value | None, ir.Value | None]:
     """Compute per-pixel bg_dot, CTA-reduce g_bg atomics, and return (bg_dots, warp_max, block_max)."""
     idx_ty = ir.IndexType.get()
@@ -2522,7 +2523,10 @@ def _mlir_reduce_bg_and_last(
 
     if has_bg:
         assert g_bg_ir is not None and s_wbg_ir is not None and bg_base_i32 is not None
-        if_bg_ch = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tid_i32, arith.constant(i32, cdim)))
+        bg_cond = arith.cmpi(arith.CmpIPredicate.slt, tid_i32, arith.constant(i32, cdim))
+        if emit_bg_atomic is not None:
+            bg_cond = arith.andi(bg_cond, emit_bg_atomic)
+        if_bg_ch = scf.IfOp(bg_cond)
         with ir.InsertionPoint(if_bg_ch.then_block):
             ch_base = arith.muli(tid, arith.constant(idx_ty, 4))
             bg_sum = memref_d.load(s_wbg_ir, [ch_base])
@@ -2547,6 +2551,141 @@ def _mlir_reduce_bg_and_last(
             )
 
     return bg_dots, warp_max, block_max_last
+
+
+def _mlir_splitk_store_planes(
+    want_ckpt: ir.Value,
+    tile_global: ir.Value,
+    rel_next: ir.Value,
+    planes: Sequence[ir.Value],
+    ckpt_cnt_ir: ir.Value,
+    ckpt_meta_ir: ir.Value,
+    ckpt_buf_ir: ir.Value,
+    s_ckpt_ir: ir.Value,
+    tid_i32: ir.Value,
+    warp: ir.Value,
+    lane: ir.Value,
+    split_max_ckpts: int,
+) -> None:
+    """Append a row-major 16x16 checkpoint slice for a 256-thread (8x4-warp) forward CTA."""
+    idx_ty = ir.IndexType.get()
+    i32 = ir.IntegerType.get_signless(32)
+    i64 = ir.IntegerType.get_signless(64)
+    c0_i32 = arith.constant(i32, 0)
+    c1_i32 = arith.constant(i32, 1)
+    n_ch = len(planes)
+    if_ck = scf.IfOp(want_ckpt)
+    with ir.InsertionPoint(if_ck.then_block):
+        is_t0 = arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32)
+        if_t0 = scf.IfOp(is_t0)
+        with ir.InsertionPoint(if_t0.then_block):
+            ci_0 = _ptx_atom_global_add_u32(ckpt_cnt_ir, arith.constant(i64, 0), c1_i32)
+            memref_d.store(ci_0, s_ckpt_ir, [arith.constant(idx_ty, 0)])
+            scf.yield_([])
+        gpu_d.barrier()
+        ci = memref_d.load(s_ckpt_ir, [arith.constant(idx_ty, 0)])
+        in_cap = arith.cmpi(arith.CmpIPredicate.ult, ci, arith.constant(i32, split_max_ckpts))
+        if_cap = scf.IfOp(in_cap)
+        with ir.InsertionPoint(if_cap.then_block):
+            ci64 = arith.extui(i64, ci)
+            if_m0 = scf.IfOp(is_t0)
+            with ir.InsertionPoint(if_m0.then_block):
+                _ptx_st_global_v2_i32(
+                    tile_global,
+                    rel_next,
+                    ckpt_meta_ir,
+                    arith.shli(ci64, arith.constant(i64, 1)),
+                )
+                memref_d.store(rel_next, s_ckpt_ir, [arith.constant(idx_ty, 1)])
+                scf.yield_([])
+            lx_tile = arith.ori(
+                arith.shli(arith.andi(warp, c1_i32), arith.constant(i32, 3)),
+                arith.andi(lane, arith.constant(i32, 7)),
+            )
+            ly_tile = arith.ori(
+                arith.shli(arith.shrui(warp, c1_i32), arith.constant(i32, 2)),
+                arith.shrui(lane, arith.constant(i32, 3)),
+            )
+            lpix64 = arith.extui(
+                i64, arith.ori(arith.shli(ly_tile, arith.constant(i32, 4)), lx_tile)
+            )
+            ci_base64 = arith.muli(ci64, arith.constant(i64, n_ch))
+            c8_i64 = arith.constant(i64, 8)
+            for ch, val in enumerate(planes):
+                slot64 = ci_base64 if ch == 0 else arith.addi(ci_base64, arith.constant(i64, ch))
+                off64 = arith.addi(arith.shli(slot64, c8_i64), lpix64)
+                memref_d.store(val, ckpt_buf_ir, [arith.index_cast(idx_ty, off64)])
+            scf.yield_([])
+        scf.yield_([])
+
+
+def _mlir_splitk_dispatch_bwd(
+    raw_bid_i32: ir.Value,
+    to_ir: ir.Value | None,
+    splat_tg: ir.Value,
+    ckpt_cnt_ro_ir: ir.Value,
+    ckpt_meta_ro_ir: ir.Value,
+    tile_lseg_ro_ir: ir.Value,
+    split_max_ckpts: int,
+    split_stride: int,
+    n_isects: int,
+) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value, ir.Value]:
+    """Dispatch fixed-length interior checkpoint segments ahead of variable-length tile tails."""
+    idx_ty = ir.IndexType.get()
+    i1 = ir.IntegerType.get_signless(1)
+    i32 = ir.IntegerType.get_signless(32)
+    i64 = ir.IntegerType.get_signless(64)
+    c1_i1 = arith.constant(i1, 1)
+    c0_i32 = arith.constant(i32, 0)
+    cm1_i32 = arith.constant(i32, -1)
+    c_max_ck = arith.constant(i32, split_max_ckpts)
+    is_interior = arith.cmpi(arith.CmpIPredicate.slt, raw_bid_i32, c_max_ck)
+    if_int = scf.IfOp(is_interior, [i1, i32, i32, i32, i32], has_else=True)
+    with ir.InsertionPoint(if_int.then_block):
+        ck_tot = arith.minui(memref_d.load(ckpt_cnt_ro_ir, [arith.constant(idx_ty, 0)]), c_max_ck)
+        ck_ok = arith.cmpi(arith.CmpIPredicate.ult, raw_bid_i32, ck_tot)
+        if_cok = scf.IfOp(ck_ok, [i32, i32], has_else=True)
+        with ir.InsertionPoint(if_cok.then_block):
+            ci2_i64 = arith.shli(arith.extui(i64, raw_bid_i32), arith.constant(i64, 1))
+            tg_c, se_c = _ptx_ld_global_v2_i32(ckpt_meta_ro_ir, ci2_i64)
+            scf.yield_([tg_c, se_c])
+        with ir.InsertionPoint(if_cok.else_block):
+            scf.yield_([c0_i32, c0_i32])
+        tg_ci, se_ci = if_cok.results[0], if_cok.results[1]
+        ss_ci = arith.subi(se_ci, arith.constant(i32, split_stride))
+        scf.yield_([ck_ok, tg_ci, ss_ci, se_ci, raw_bid_i32])
+    with ir.InsertionPoint(if_int.else_block):
+        t_ord = arith.subi(raw_bid_i32, c_max_ck)
+        tg_f = (
+            memref_d.load(to_ir, [arith.index_cast(idx_ty, t_ord)])
+            if to_ir is not None
+            else splat_tg
+        )
+        ss_f = memref_d.load(tile_lseg_ro_ir, [arith.index_cast(idx_ty, tg_f)])
+        scf.yield_([c1_i1, tg_f, ss_f, arith.constant(i32, n_isects), cm1_i32])
+    r = list(if_int.results)
+    return r[0], r[1], r[2], r[3], r[4]
+
+
+def _mlir_splitk_load_planes(
+    ckpt_buf_ir: ir.Value,
+    ckpt_slot: ir.Value,
+    lpix_i32: ir.Value,
+    n_ch: int,
+    ch_indices: Sequence[int],
+) -> list[ir.Value]:
+    """Load selected row-major checkpoint channel planes at ``lpix_i32`` in ``ckpt_slot``."""
+    idx_ty = ir.IndexType.get()
+    i64 = ir.IntegerType.get_signless(64)
+    ci_base64 = arith.muli(arith.extui(i64, ckpt_slot), arith.constant(i64, n_ch))
+    lpix64 = arith.extui(i64, lpix_i32)
+    c8_i64 = arith.constant(i64, 8)
+    out: list[ir.Value] = []
+    for ch in ch_indices:
+        slot64 = ci_base64 if ch == 0 else arith.addi(ci_base64, arith.constant(i64, ch))
+        off64 = arith.addi(arith.shli(slot64, c8_i64), lpix64)
+        out.append(memref_d.load(ckpt_buf_ir, [arith.index_cast(idx_ty, off64)]))
+    return out
 
 
 def _mlir_butterfly_warp_sums(vals: Sequence[ir.Value], lane_i32: ir.Value) -> tuple[ir.Value, int]:
