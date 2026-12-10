@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import math
 from abc import ABC, abstractmethod
 
 import jax
@@ -390,24 +389,6 @@ def _quat_scale_to_covar_preci(
                 axis=-1,
             )
     return covars, precis
-
-
-def _quat_scale_to_preci_half(quats: Array, scales: Array) -> Array:
-    """Compute half-precision matrix P = R @ diag(1 / s) so P^T @ (x - mu) maps to canonical space."""
-    rot = _quat_to_rotmat(quats)
-    return rot * (1.0 / scales)[..., None, :]
-
-
-def _solve_cubic_smallest_positive_root(a: float, b: float, c: float, d: float) -> float:
-    """Smallest positive real root of a*x^3 + b*x^2 + c*x + d = 0 (Cardano / numpy roots)."""
-    coeffs = np.array([a, b, c, d], dtype=np.float64)
-    # Strip leading zeros
-    nz = np.flatnonzero(np.abs(coeffs) > 1e-14)
-    if len(nz) == 0:
-        return math.inf
-    roots = np.roots(coeffs[nz[0] :])
-    real_pos = [float(r.real) for r in roots if abs(r.imag) < 1e-7 and r.real > 0.0]
-    return min(real_pos) if real_pos else math.inf
 
 
 def _normalize_backgrounds(

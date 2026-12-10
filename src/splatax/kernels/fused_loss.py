@@ -377,15 +377,6 @@ def fused_loss_and_grad(
     return loss, gradient
 
 
-def _fused_loss_and_grad_with_scale(
-    prediction: chex.Array, target: chex.Array
-) -> tuple[chex.Array, chex.Array, chex.Array]:
-    """Also reduce the packed rasterizer's gradient scale while writing gradients."""
-    loss, gradient, block_scale = _fused_loss(prediction, target, with_scale=True)
-    scale = jnp.maximum(jnp.max(block_scale), 1e-12).reshape(1)
-    return loss, gradient, scale
-
-
 @functools.lru_cache(maxsize=128)
 def _get_fused_loss_call(
     width: int,

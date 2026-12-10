@@ -169,20 +169,6 @@ def _compute_sh_bases_from_unit_dir(
 
 
 @cute.jit
-def _compute_sh_bases_from_dir(
-    dx: cute.Float32,
-    dy: cute.Float32,
-    dz: cute.Float32,
-    bv: cute.Tensor,
-    degree: cutlass.Constexpr,
-):
-    """Compute real SH bases bv[1..(degree+1)^2-1] from an unnormalized view vector."""
-    n2 = dx * dx + dy * dy + dz * dz
-    inv_n = cute.rsqrt(n2) if n2 > cute.Float32(1e-24) else cute.Float32(0.0)
-    _compute_sh_bases_from_unit_dir(dx * inv_n, dy * inv_n, dz * inv_n, bv, degree)
-
-
-@cute.jit
 def _sh_dir_grad_from_vb(
     x: cute.Float32,
     y: cute.Float32,

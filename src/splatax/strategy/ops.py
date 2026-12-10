@@ -206,28 +206,6 @@ def _np_compute_relocation(
     return new_opa.reshape(orig_opa_shape).astype(opacities.dtype), new_scales.astype(scales.dtype)
 
 
-def _multinomial_sample_np(
-    weights: np.ndarray, n: int, replacement: bool = True, *, key: Array
-) -> np.ndarray:
-    """Sample `n` indices proportional to nonnegative `weights` on host."""
-    w = np.asarray(weights, dtype=np.float64).reshape(-1)
-    total = float(np.sum(w))
-    if total <= 0.0:
-        probs = np.full(len(w), 1.0 / max(len(w), 1), dtype=np.float64)
-    else:
-        probs = w / total
-    rng = np.random.default_rng(_key_seed(key))
-    return rng.choice(len(w), size=n, replace=replacement, p=probs).astype(np.int32)
-
-
-def _multinomial_sample(weights: Array, n: int, replacement: bool = True, *, key: Array) -> Array:
-    """Sample `n` indices proportional to nonnegative `weights`."""
-    return _put_like(
-        _multinomial_sample_np(np.asarray(weights), n, replacement=replacement, key=key),
-        weights,
-    )
-
-
 def _update_param_with_optimizer(
     param_fn: Callable[[str, np.ndarray], np.ndarray],
     optimizer_fn: Callable[[str, np.ndarray], np.ndarray],

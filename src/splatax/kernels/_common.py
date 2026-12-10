@@ -149,26 +149,6 @@ def _st_global_v4_f32(ptr, v0, v1, v2, v3, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_global_v4_f32_cs(ptr, v0, v1, v2, v3, *, loc=None, ip=None):
-    """Store 4 float32s (16 bytes) streamingly via st.global.cs.v4.f32."""
-    llvm.inline_asm(
-        None,
-        [
-            cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(v2).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(v3).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.cs.v4.f32 [$0], {$1, $2, $3, $4};",
-        "l,f,f,f,f",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def _ld_global_v4_f32(ptr, *, loc=None, ip=None):
     """Load 4 float32s (16 bytes) via a single 128-bit ld.global.v4.f32."""
     f32_ty = cutlass.Float32.mlir_type

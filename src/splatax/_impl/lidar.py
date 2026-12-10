@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import math
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -14,16 +13,9 @@ from jax import Array
 
 from .._constants import ANGLE_TO_PIXEL_SCALING_FACTOR, bits_for_count
 from .._lidar import (
-    LidarTiling,
     RowOffsetStructuredSpinningLidarModelParametersExt,
     SpinningDirection,
 )
-
-
-class LidarSampleTileIdReturn(NamedTuple):
-    tile_ids_el: Array
-    tile_ids_az: Array
-    valid: Array
 
 
 def has_any_rays_in_tile(
@@ -55,41 +47,6 @@ def has_any_rays_in_tile(
     ):
         return bool(res)
     return res
-
-
-def lidar_sample_tileid(
-    angles_rad: Array,
-    lidar: RowOffsetStructuredSpinningLidarModelParametersExt,
-) -> LidarSampleTileIdReturn:
-    """Map [..., 2] (azimuth, elevation) angles in radians to coarse tile indices."""
-    tiling: LidarTiling = lidar.tiling
-    az = angles_rad[..., 0]
-    el = angles_rad[..., 1]
-    if lidar.fov_horiz_rad.direction == SpinningDirection.COUNTER_CLOCKWISE:
-        rel_az = jnp.mod(az - lidar.fov_horiz_rad.start, 2.0 * math.pi)
-    else:
-        rel_az = jnp.mod(lidar.fov_horiz_rad.start - az, 2.0 * math.pi)
-    if lidar.fov_vert_rad.direction == SpinningDirection.COUNTER_CLOCKWISE:
-        rel_el = jnp.mod(el - lidar.fov_vert_rad.start, 2.0 * math.pi)
-    else:
-        rel_el = jnp.mod(lidar.fov_vert_rad.start - el, 2.0 * math.pi)
-    valid = (rel_az <= lidar.fov_horiz_rad.span) & (rel_el <= lidar.fov_vert_rad.span)
-
-    res_el = tiling.cdf_resolution_elevation
-    fine_el = jnp.clip(
-        jnp.floor(rel_el / max(lidar.fov_vert_rad.span, 1e-8) * res_el).astype(jnp.int32),
-        0,
-        res_el - 1,
-    )
-    tile_el = jnp.clip(tiling.cdf_elevation[fine_el], 0, tiling.n_bins_elevation - 1)
-    tile_az = jnp.clip(
-        jnp.floor(rel_az / max(lidar.fov_horiz_rad.span, 1e-8) * tiling.n_bins_azimuth).astype(
-            jnp.int32
-        ),
-        0,
-        tiling.n_bins_azimuth - 1,
-    )
-    return LidarSampleTileIdReturn(tile_ids_el=tile_el, tile_ids_az=tile_az, valid=valid)
 
 
 def _isect_tiles_lidar(
