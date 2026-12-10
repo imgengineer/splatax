@@ -21,6 +21,8 @@ from jaxlib.mlir.dialects import memref as memref_d
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, bits_for_count
 from ._mgpu import (
     _is_blackwell,
+    _jax_ad,
+    _jax_core,
     _ptx_bar_warp_sync,
     _ptx_brev,
     _ptx_clz,
@@ -46,6 +48,7 @@ from ._mgpu import (
     _smem_base_u32,
     mgpu_call,
 )
+from ._vma import vary_like
 from .rasterize import DetPerm
 
 _NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
@@ -1553,10 +1556,11 @@ def _radix_sort_pairs_pallas(
     pc_arr = jnp.asarray(pair_count, dtype=jnp.int32).reshape(1)
     stream_hint = ".L1::evict_first.L2::256B"
 
-    def _hist_pass(k_in: Array, shift_arr: Array) -> Array:
-        def kernel(k_ref, pc_ref, sh_ref, h_ref, s_cnt_ref):
+    def _make_hist_fn():
+        def kernel(k0_ref, k1_ref, pc_ref, p_ref, h_ref, s_cnt_ref):
             @plgpu.inline_mgpu(
                 arg_types=(
+                    plgpu.RefType(write=False),
                     plgpu.RefType(write=False),
                     plgpu.RefType(write=False),
                     plgpu.RefType(write=False),
@@ -1565,7 +1569,7 @@ def _radix_sort_pairs_pallas(
                 ),
                 return_type=(),
             )
-            def _run_hist(ctx, kr, pcr, shr, hr, scnt):
+            def _run_hist(ctx, k0r, k1r, pcr, pr, hr, scnt):
                 del ctx
                 idx_ty = ir.IndexType.get()
                 i32 = ir.IntegerType.get_signless(32)
@@ -1579,7 +1583,12 @@ def _radix_sort_pairs_pallas(
                 c_rad_i32 = arith.constant(i32, radix_r)
                 c_mask_i32 = arith.constant(i32, radix_r - 1)
                 c_alloc = arith.constant(i32, alloc_pairs)
-                c_shift = memref_d.load(shr, [c0_idx])
+                p_val = memref_d.load(pr, [c0_idx])
+                c_shift = arith.muli(p_val, arith.constant(i32, digit_bits))
+                is_odd = arith.cmpi(
+                    arith.CmpIPredicate.ne, arith.andi(p_val, arith.constant(i32, 1)), c0_i32
+                )
+                kr = arith.select(is_odd, k1r, k0r)
                 c_hstride = arith.constant(idx_ty, hist_stride)
                 in_rad = (
                     None
@@ -1675,7 +1684,7 @@ def _radix_sort_pairs_pallas(
                         memref_d.store(_ptx_ld_shared_i32(scnt_tid_u32), hr, [out_i])
                     scf.yield_([])
 
-            _run_hist(k_ref, pc_ref, sh_ref, h_ref, s_cnt_ref)
+            _run_hist(k0_ref, k1_ref, pc_ref, p_ref, h_ref, s_cnt_ref)
 
         return mgpu_call(
             kernel,
@@ -1686,9 +1695,9 @@ def _radix_sort_pairs_pallas(
             compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
-        )(k_in, pc_arr, shift_arr)
+        )
 
-    def _scan_blocks_pass(histograms: Array) -> tuple[Array, Array]:
+    def _make_scan_blocks_fn():
         """In-place 4-wide v4 exclusive prefix scan over active blocks per digit."""
 
         def kernel(h_in_ref, pc_ref, h_out_ref, dt_ref, s_scan_ref):
@@ -1832,20 +1841,22 @@ def _radix_sort_pairs_pallas(
             compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
-        )(histograms, pc_arr)
+        )
 
-    def _scatter_pass(
-        k_in: Array, v_in: Array, blk_offs: Array, digit_totals: Array, shift_arr: Array
-    ) -> tuple[Array, Array]:
+    def _make_scatter_fn():
         def kernel(
-            k_ref,
-            v_ref,
+            k0_in,
+            v0_in,
+            k1_in,
+            v1_in,
             bo_ref,
             dt_ref,
             pc_ref,
-            sh_ref,
-            k_out,
-            v_out,
+            p_ref,
+            k0_out,
+            v0_out,
+            k1_out,
+            v1_out,
             s_sk_ref,
             s_sv_ref,
             s_mbar_ref,
@@ -1854,25 +1865,26 @@ def _radix_sort_pairs_pallas(
             s_bo_ref,
             s_om_ref,
         ):
+            del k0_in, v0_in, k1_in, v1_in
+
             @plgpu.inline_mgpu(
                 arg_types=(
-                    *(plgpu.RefType(write=False),) * 6,
-                    plgpu.RefType(read=False),
-                    plgpu.RefType(read=False),
+                    *(plgpu.RefType(),) * 4,
+                    *(plgpu.RefType(write=False),) * 4,
                     *(plgpu.RefType(),) * 7,
                 ),
                 return_type=(),
             )
             def _run_scatter(
                 ctx,
-                kr,
-                vr,
+                k0r,
+                v0r,
+                k1r,
+                v1r,
                 bor,
                 dtr,
                 pcr,
-                shr,
-                kout,
-                vout,
+                pr,
                 ssk,
                 ssv,
                 smbar,
@@ -1898,7 +1910,15 @@ def _radix_sort_pairs_pallas(
                 c_rad_i32 = arith.constant(i32, radix_r)
                 c_mask_i32 = arith.constant(i32, radix_r - 1)
                 c_alloc = arith.constant(i32, alloc_pairs)
-                c_shift = memref_d.load(shr, [c0_idx])
+                p_val = memref_d.load(pr, [c0_idx])
+                c_shift = arith.muli(p_val, arith.constant(i32, digit_bits))
+                is_odd = arith.cmpi(
+                    arith.CmpIPredicate.ne, arith.andi(p_val, arith.constant(i32, 1)), c0_i32
+                )
+                kr = arith.select(is_odd, k1r, k0r)
+                vr = arith.select(is_odd, v1r, v0r)
+                kout = arith.select(is_odd, k0r, k1r)
+                vout = arith.select(is_odd, v0r, v1r)
                 c_hstride = arith.constant(idx_ty, hist_stride)
                 warp_rad_i32 = arith.muli(warp_i32, c_rad_i32)
                 in_rad = (
@@ -2184,14 +2204,14 @@ def _radix_sort_pairs_pallas(
                     scf.yield_([])
 
             _run_scatter(
-                k_ref,
-                v_ref,
+                k0_out,
+                v0_out,
+                k1_out,
+                v1_out,
                 bo_ref,
                 dt_ref,
                 pc_ref,
-                sh_ref,
-                k_out,
-                v_out,
+                p_ref,
                 s_sk_ref,
                 s_sv_ref,
                 s_mbar_ref,
@@ -2206,8 +2226,12 @@ def _radix_sort_pairs_pallas(
             out_shape=(
                 jax.ShapeDtypeStruct((alloc_pairs,), key_dtype),
                 jax.ShapeDtypeStruct((alloc_pairs,), jnp.int32),
+                jax.ShapeDtypeStruct((alloc_pairs,), key_dtype),
+                jax.ShapeDtypeStruct((alloc_pairs,), jnp.int32),
             ),
             grid=(max_blocks,),
+            input_output_aliases={0: 0, 1: 1, 2: 2, 3: 3},
+            uninit_outputs=True,
             scratch_types=(
                 plgpu.SMEM((chunk,), key_dtype),
                 plgpu.SMEM((chunk,), jnp.int32),
@@ -2221,15 +2245,40 @@ def _radix_sort_pairs_pallas(
             compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
-        )(k_in, v_in, blk_offs, digit_totals, pc_arr, shift_arr)
+        )
 
-    k, v = tile_keys, flatten_ids
-    for p in range(n_passes):
-        sh_arr = jnp.array([p * digit_bits], dtype=jnp.int32)
-        h = _hist_pass(k, sh_arr)
-        blk_offs, digit_totals = _scan_blocks_pass(h)
-        k, v = _scatter_pass(k, v, blk_offs, digit_totals, sh_arr)
-    return k, v
+    hist_fn = _make_hist_fn()
+    scan_fn = _make_scan_blocks_fn()
+    scatter_fn = _make_scatter_fn()
+
+    def _run_pass(
+        p_idx: int | Array, carry: tuple[Array, Array, Array, Array]
+    ) -> tuple[Array, Array, Array, Array]:
+        k0, v0, k1, v1 = carry
+        p_arr = jnp.asarray(p_idx, dtype=jnp.int32).reshape(1)
+        h = hist_fn(k0, k1, pc_arr, p_arr)
+        blk_offs, digit_totals = scan_fn(h, pc_arr)
+        # Keep buffer tuple slots fixed across iterations (kernels flip src/dst by pass parity)
+        # so XLA CopyInsertion aliases both ping-pong buffers in place with zero D2D copies.
+        out = scatter_fn(k0, v0, k1, v1, blk_offs, digit_totals, pc_arr, p_arr)
+        return vary_like(out, k0, v0, k1, v1, pc_arr)
+
+    k_tmp = jax.lax.empty((alloc_pairs,), key_dtype)
+    v_tmp = jax.lax.empty((alloc_pairs,), jnp.int32)
+    carry: tuple[Array, Array, Array, Array] = (tile_keys, flatten_ids, k_tmp, v_tmp)
+    is_eager = isinstance(
+        _jax_core.trace_ctx.trace, (_jax_core.EvalTrace, _jax_ad.LinearizeTrace)
+    ) and not any(isinstance(a, jax.core.Tracer) for a in (tile_keys, flatten_ids, pc_arr))
+    if n_passes == 1 or is_eager:
+        # In eager mode each mgpu_call hits _EAGER_KERNEL_CACHE across passes; avoid building a
+        # fresh eager while primitive per invocation.
+        for p in range(n_passes):
+            carry = _run_pass(p, carry)
+    else:
+        # Under jit/tracing, emit one histogram/scan/scatter triplet regardless of n_passes.
+        carry = jax.lax.fori_loop(0, n_passes, _run_pass, vary_like(carry, pc_arr))
+    k0_f, v0_f, k1_f, v1_f = carry
+    return (k0_f, v0_f) if (n_passes % 2 == 0) else (k1_f, v1_f)
 
 
 def _scan_block_sums_pallas(

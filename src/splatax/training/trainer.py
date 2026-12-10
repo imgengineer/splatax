@@ -656,6 +656,8 @@ class Trainer:
         enable_mcmc_noise: bool = False,
         mcmc_noise_t: float = 0.005,
         mcmc_noise_k: float = 100.0,
+        aux_key: tuple[Any, ...] | None = None,
+        aux_config: dict[str, Any] | None = None,
     ):
         use_pallas_f32 = _use_pallas(jnp.float32)
         use_cute_f32 = _use_cute(jnp.float32)
@@ -687,6 +689,7 @@ class Trainer:
             bool(enable_mcmc_noise),
             float(mcmc_noise_t) if enable_mcmc_noise else 0.0,
             float(mcmc_noise_k) if enable_mcmc_noise else 0.0,
+            aux_key,
         )
         fn = self._jit_step_cache.get(key)
         if fn is not None:
@@ -715,6 +718,7 @@ class Trainer:
             enable_mcmc_noise=enable_mcmc_noise,
             mcmc_noise_t=mcmc_noise_t,
             mcmc_noise_k=mcmc_noise_k,
+            aux_config=aux_config,
         )
         self._jit_step_cache[key] = fn
         max_sz = int(self.cfg.jit_cache_maxsize)
@@ -1110,7 +1114,7 @@ class Trainer:
             or tangential_coeffs is not None
         )
 
-        if self.cfg.use_jit and not self.cfg.packed and not has_aux and (is_default or is_mcmc):
+        if self.cfg.use_jit and not self.cfg.packed and (is_default or is_mcmc):
             lrs: dict[str, Array] = {}
             opt_hparams_list: list[tuple[str, float, float, float]] = []
             t_adam = max(int(step) + 1, 1)
@@ -1340,6 +1344,122 @@ class Trainer:
                 max_isects_for_step, max_isects_upper, max_isects_bound
             )
 
+            aux_key: tuple[Any, ...] | None = None
+            aux_config: dict[str, Any] | None = None
+            aux_in: tuple[Any, ...] | None = None
+            post_mode: Literal["none", "bilateral_grid", "ppisp"] = self.cfg.post_processing
+            if has_aux:
+                use_pose_opt = self.pose_module is not None
+                has_radial = radial_coeffs is not None
+                has_tangential = tangential_coeffs is not None
+                depth_m = (
+                    int(depth_points.shape[0]) if has_depth and depth_points is not None else 0
+                )
+                ppisp_cfg = self.ppisp.config if self.ppisp is not None else None
+                ppisp_cfg_key = (
+                    (
+                        float(ppisp_cfg.exposure_reg),
+                        float(ppisp_cfg.vignetting_reg),
+                        float(ppisp_cfg.color_matrix_reg),
+                        float(ppisp_cfg.color_bias_reg),
+                        float(ppisp_cfg.crf_reg),
+                    )
+                    if (post_mode == "ppisp" and ppisp_cfg is not None)
+                    else None
+                )
+                bg_tv_w = (
+                    float(self.cfg.bilateral_grid_tv_weight)
+                    if post_mode == "bilateral_grid"
+                    else 0.0
+                )
+                ppisp_reg_w = float(self.cfg.ppisp_reg_weight) if post_mode == "ppisp" else 0.0
+                depth_w = float(self.cfg.depth_lambda) if depth_m > 0 else 0.0
+                scene_scale = self.scene_scale
+                pose_tx = self._pose_tx if use_pose_opt else None
+                post_tx = self._post_tx if post_mode != "none" else None
+                aux_key = (
+                    camera_model,
+                    has_radial,
+                    has_tangential,
+                    use_pose_opt,
+                    post_mode,
+                    depth_m,
+                    depth_w,
+                    bg_tv_w,
+                    ppisp_reg_w,
+                    ppisp_cfg_key,
+                    id(pose_tx) if pose_tx is not None else None,
+                    id(post_tx) if post_tx is not None else None,
+                )
+                aux_config = {
+                    "camera_model": camera_model,
+                    "has_radial": has_radial,
+                    "has_tangential": has_tangential,
+                    "use_pose_opt": use_pose_opt,
+                    "post_mode": post_mode,
+                    "depth_m": depth_m,
+                    "depth_lambda": depth_w,
+                    "depth_loss_fn": (
+                        lambda pd, dp, dv, sc=scene_scale: depth_l1_loss(
+                            _sample_depth_at_points(pd, dp), dv, scene_scale=sc
+                        )
+                    )
+                    if depth_m > 0
+                    else None,
+                    "bilateral_grid_tv_weight": bg_tv_w,
+                    "ppisp_reg_weight": ppisp_reg_w,
+                    "ppisp_cfg": ppisp_cfg,
+                    "pose_tx": pose_tx,
+                    "post_tx": post_tx,
+                }
+                img_ids_arr = (
+                    jnp.asarray(image_ids, dtype=jnp.int32).reshape(C)
+                    if image_ids is not None
+                    else jnp.zeros((C,), dtype=jnp.int32)
+                )
+                cam_ids_arr = (
+                    jnp.asarray(camera_ids, dtype=jnp.int32).reshape(C)
+                    if camera_ids is not None
+                    else jnp.zeros((C,), dtype=jnp.int32)
+                )
+                pose_embeds_val = (
+                    self.pose_module.embeds.get_value()
+                    if self.pose_module is not None
+                    else self._zero_f32_scalar
+                )
+                pose_state_val = (
+                    self._pose_opt_state if pose_tx is not None else self._zero_f32_scalar
+                )
+                if post_mode == "bilateral_grid" and self.bilateral_grid is not None:
+                    post_params_val: Any = self.bilateral_grid.grids.get_value()
+                elif post_mode == "ppisp" and self.ppisp is not None:
+                    post_params_val = self.ppisp.param_dict()
+                else:
+                    post_params_val = self._zero_f32_scalar
+                post_state_val = (
+                    self._post_opt_state if post_tx is not None else self._zero_f32_scalar
+                )
+                aux_in = (
+                    pose_embeds_val,
+                    pose_state_val,
+                    post_params_val,
+                    post_state_val,
+                    img_ids_arr,
+                    cam_ids_arr,
+                    jnp.asarray(radial_coeffs, dtype=jnp.float32)
+                    if has_radial
+                    else self._zero_f32_scalar,
+                    jnp.asarray(tangential_coeffs, dtype=jnp.float32)
+                    if has_tangential
+                    else self._zero_f32_scalar,
+                    jnp.asarray(depth_points, dtype=jnp.float32)
+                    if has_depth and depth_points is not None
+                    else self._zero_f32_scalar,
+                    jnp.asarray(depth_values, dtype=jnp.float32)
+                    if has_depth and depth_values is not None
+                    else self._zero_f32_scalar,
+                )
+
             compiled_step = self._get_jit_step(
                 cap=cap,
                 c=C,
@@ -1357,62 +1477,63 @@ class Trainer:
                 enable_mcmc_noise=is_mcmc,
                 mcmc_noise_t=float(self.strategy.noise_opacity_t) if is_mcmc else 0.005,
                 mcmc_noise_k=float(self.strategy.noise_opacity_k) if is_mcmc else 100.0,
+                aux_key=aux_key,
+                aux_config=aux_config,
             )
             if self._n_scalar_cache is None or self._n_scalar_cache[0] != n:
                 self._n_scalar_cache = (n, jnp.asarray(n, dtype=jnp.int32))
             n_arr = self._n_scalar_cache[1]
 
-            new_mcmc_rng: Array | None = None
+            extra_args: list[Any] = []
             if is_mcmc:
                 assert mcmc_noise_scale_arr is not None and mcmc_rng_in is not None
-                (
-                    loss,
-                    new_params,
-                    new_exp_avgs,
-                    new_exp_avg_sqs,
-                    new_grad2d,
-                    new_count,
-                    new_radii_stat,
-                    new_mcmc_rng,
-                    isect_stat,
-                ) = compiled_step(
-                    params_in,
-                    m_in,
-                    v_in,
-                    lrs,
-                    viewmats,
-                    Ks,
-                    target_rgb,
-                    grad2d_in,
-                    count_in,
-                    radii_in,
-                    n_arr,
-                    mcmc_noise_scale_arr,
-                    mcmc_rng_in,
-                )
-            else:
-                (
-                    loss,
-                    new_params,
-                    new_exp_avgs,
-                    new_exp_avg_sqs,
-                    new_grad2d,
-                    new_count,
-                    new_radii_stat,
-                    isect_stat,
-                ) = compiled_step(
-                    params_in,
-                    m_in,
-                    v_in,
-                    lrs,
-                    viewmats,
-                    Ks,
-                    target_rgb,
-                    grad2d_in,
-                    count_in,
-                    radii_in,
-                    n_arr,
-                )
+                extra_args.extend((mcmc_noise_scale_arr, mcmc_rng_in))
+            if has_aux:
+                extra_args.append(aux_in)
+            step_out = compiled_step(
+                params_in,
+                m_in,
+                v_in,
+                lrs,
+                viewmats,
+                Ks,
+                target_rgb,
+                grad2d_in,
+                count_in,
+                radii_in,
+                n_arr,
+                *extra_args,
+            )
+            (
+                loss,
+                new_params,
+                new_exp_avgs,
+                new_exp_avg_sqs,
+                new_grad2d,
+                new_count,
+                new_radii_stat,
+            ) = step_out[:7]
+            out_idx = 7
+            new_mcmc_rng: Array | None = None
+            if is_mcmc:
+                new_mcmc_rng = step_out[out_idx]
+                out_idx += 1
+            isect_stat = step_out[out_idx]
+            if has_aux:
+                new_pe, new_pe_st, new_pp, new_pp_st = step_out[out_idx + 1]
+                if self.pose_module is not None and self._pose_tx is not None:
+                    self.pose_module.embeds.set_value(new_pe)
+                    self._pose_opt_state = new_pe_st
+                if (
+                    post_mode == "bilateral_grid"
+                    and self.bilateral_grid is not None
+                    and self._post_tx is not None
+                ):
+                    self.bilateral_grid.grids.set_value(new_pp)
+                    self._post_opt_state = new_pp_st
+                elif post_mode == "ppisp" and self.ppisp is not None and self._post_tx is not None:
+                    self.ppisp.set_param_dict(new_pp)
+                    self._post_opt_state = new_pp_st
 
             should_check_pc = (
                 sync_loss
