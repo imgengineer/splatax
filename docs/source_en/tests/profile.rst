@@ -15,7 +15,10 @@ modes (``"32b"`` / ``"16b"``), these options do not change numerical results:
   operator set with strict backend-level mutual exclusion under ``auto`` (no per-op cross-GPU fallback).
 - ``packed``: If ``True``, intermediate projected tensors are compacted to visible
   camera-Gaussian pairs, reducing memory on large multi-camera scenes at the cost of a small
-  two-pass overhead. Inside ``@jax.jit``, pass ``packed=False`` so all array shapes remain static.
+  two-pass overhead. When calling ``rasterization()`` directly inside ``@jax.jit``, pass
+  ``packed=False`` so all array shapes remain static; in :class:`splatax.training.Trainer`
+  (``use_jit=True``, Pallas backend), ``nnz`` capacity is automatically bucketed to reuse compiled
+  training steps.
 - ``use_bucketing``: Enables quarter-octave capacity bucketing in :class:`splatax.training.Trainer`
   with on-device GPU densification, eliminating per-refine XLA recompilation and peak VRAM spikes.
 - ``sh_compression``: In :class:`splatax.scene.GaussianInferenceScene`, chooses between
@@ -24,10 +27,11 @@ modes (``"32b"`` / ``"16b"``), these options do not change numerical results:
 
 All profiling numbers below were measured on the **same idle NVIDIA GeForce RTX 5090** (32 GB,
 ``sm_120a``) using identical NumPy RNG seeds (``7/11/19/23``; ``4,172,895`` vs. ``4,172,899``
-tile-Gaussian intersections; 5 warmup + median of 25 synchronized iterations), comparing
-``splatax v0.1.1`` (commit ``c9c1c82``, ``Python 3.12``, ``jax[cuda13] >= 0.12.1``,
-``nvidia-cutlass-dsl[cu13] >= 4.9.0``) against the baseline ``gsplat 1.6.0`` (commit ``512d366``,
-PyTorch ``2.15.0+cu132``, ``fused-ssim==1.0.0``, ``Adam(..., fused=True)``, ``packed=False``).
+tile-Gaussian intersections; 5 warmup + median of 25 synchronized iterations), with ``splatax``
+recorded at commit ``7f8f1ab`` (post-``v0.1.1`` ``main``, ``Python 3.12``, ``jax[cuda13] >= 0.12.1``,
+``nvidia-cutlass-dsl[cu13] >= 4.9.0``) against the same-GPU baseline ``gsplat 1.6.0`` (commit
+``512d366``, PyTorch ``2.15.0+cu132``, ``fused-ssim==1.0.0``, ``Adam(..., fused=True)``,
+``packed=False``).
 
 End-to-End ``Trainer`` Step (1280×720)
 --------------------------------------
@@ -47,54 +51,57 @@ strategy statistics) with ``tile_size=16`` and ``use_bucketing=True``.
    * - Mode & Scene
      - Step
      - ``gsplat 1.6.0`` (med)
-     - Pallas ``v0.1.1`` (min / med)
-     - CuTe ``v0.1.1`` (med)
+     - Pallas (min / med)
+     - CuTe (med)
      - Speedup
    * - ``2dgs`` (100k)
      - ``step=6`` (SH0)
      - ``8.571 ms`` (117/s)
-     - **2.812 / 3.029 ms** (330/s)
-     - ``3.182 ms`` (314/s)
-     - **2.83×**
+     - **2.057 / 2.138 ms** (468/s)
+     - ``3.156 ms`` (317/s)
+     - **4.01×**
    * - ``2dgs`` (100k)
      - ``step=3001`` (SH3)
      - ``8.559 ms`` (117/s)
-     - **1.864 / 1.949 ms** (513/s)
-     - ``2.076 ms`` (482/s)
-     - **4.39×**
+     - **1.477 / 1.537 ms** (651/s)
+     - ``2.087 ms`` (479/s)
+     - **5.57×**
    * - ``3dgs`` (300k)
      - ``step=6`` (SH0)
      - ``5.295 ms`` (189/s)
-     - **1.667 / 1.741 ms** (574/s)
-     - ``1.879 ms`` (532/s)
-     - **3.04×**
+     - **1.669 / 1.716 ms** (583/s)
+     - ``1.931 ms`` (518/s)
+     - **3.09×**
    * - ``3dgs`` (300k)
      - ``step=3001`` (SH3)
      - ``5.328 ms`` (188/s)
-     - **1.449 / 1.499 ms** (667/s)
-     - ``1.549 ms`` (646/s)
-     - **3.55×**
+     - **1.509 / 1.543 ms** (648/s)
+     - ``1.628 ms`` (614/s)
+     - **3.45×**
    * - ``3dgut`` (100k)
      - ``step=6`` (SH0)
      - ``7.362 ms`` (136/s)
-     - **3.288 / 3.405 ms** (294/s)
-     - ``3.688 ms`` (271/s)
-     - **2.16×**
+     - **2.242 / 2.340 ms** (427/s)
+     - ``3.723 ms`` (269/s)
+     - **3.15×**
    * - ``3dgut`` (100k)
      - ``step=3001`` (SH3)
      - ``7.379 ms`` (136/s)
-     - **1.927 / 2.069 ms** (483/s)
-     - ``2.308 ms`` (433/s)
-     - **3.57×**
+     - **1.559 / 1.647 ms** (607/s)
+     - ``2.323 ms`` (430/s)
+     - **4.48×**
 
 .. note::
 
-   At ``step=6`` (SH0), the Adam bias correction enabled by default in ``v0.1.1`` (``t=7``) scales
-   the early effective learning rate by ``~0.16×``, so synthetic Gaussians shrink more slowly during
-   the 5 warmup steps and retain more tile intersections. Steady-state ``step=3001`` (SH3) matches
-   ``fd76720`` (3DGS ``1.499`` vs. ``1.490 ms``). After the Hopper/Blackwell kernel optimizations,
-   **Pallas Mosaic GPU is faster than both CuTe DSL and gsplat 1.6.0 in every training-step
-   configuration in the table above**.
+   At ``step=6`` (SH0), the Adam bias correction enabled by default (``t=7``) scales the early
+   effective learning rate by ``~0.16×``, so synthetic Gaussians shrink more slowly during the 5
+   warmup steps and retain more tile intersections. Relative to ``v0.1.1`` (``c9c1c82``), Pallas
+   Mosaic GPU delivers large gains on ``2dgs`` (``step=6`` ``3.029 → 2.138 ms``, ``step=3001``
+   ``1.949 → 1.537 ms``) and ``3dgut`` (``step=6`` ``3.405 → 2.340 ms``, ``step=3001``
+   ``2.069 → 1.647 ms``), **and is faster than both CuTe DSL and gsplat 1.6.0 in every
+   training-step configuration in the table above**. Auxiliary training paths as well as
+   ``bilateral_grid`` and ``ppisp`` post-processing also run inside the compiled training step with
+   fused Pallas kernels.
 
 Core Kernel Microbenchmarks
 ---------------------------
@@ -111,63 +118,63 @@ Median latency at 300k Gaussians @ 1280×720 (4.17M tile-Gaussian intersections,
 
    * - Kernel & Workload
      - ``gsplat 1.6.0``
-     - Pallas ``v0.1.1``
-     - CuTe ``v0.1.1``
+     - Pallas
+     - CuTe
      - vs ``1.6``
      - Notes
    * - ``SH3`` (300k) · fwd
      - **0.025 ms**
-     - ``0.065 ms``
-     - ``0.066 ms``
-     - 0.39×
+     - ``0.046 ms``
+     - ``0.068 ms``
+     - 0.55×
      - 32-row SMEM
    * - ``SH3`` (300k) · fwd+bwd
-     - **0.150 ms**
-     - ``0.154 ms``
-     - ``0.156 ms``
-     - 0.97×
+     - ``0.150 ms``
+     - **0.129 ms**
+     - ``0.159 ms``
+     - **1.16×**
      - Split ``(sh0, shN)``
    * - ``3DGS Rast`` (c=3) · fwd
      - ``0.204 ms``
-     - **0.150 ms**
-     - ``0.179 ms``
-     - **1.37×**
+     - **0.155 ms**
+     - ``0.188 ms``
+     - **1.32×**
      - Per-warp culling
    * - ``3DGS Rast`` (c=3) · fwd+bwd
      - ``1.141 ms``
-     - **0.397 ms**
-     - ``0.428 ms``
-     - **2.88×**
+     - **0.399 ms**
+     - ``0.440 ms``
+     - **2.86×**
      - ``8x8`` quad bwd
    * - ``3DGS Rast`` (c=4) · fwd
      - ``0.215 ms``
-     - **0.151 ms**
-     - ``0.186 ms``
-     - **1.43×**
+     - **0.159 ms**
+     - ``0.194 ms``
+     - **1.35×**
      - 4-ch RGBA/RGB+D
    * - ``3DGS Rast`` (c=4) · fwd+bwd
      - ``1.232 ms``
-     - **0.414 ms**
-     - ``0.455 ms``
-     - **2.98×**
+     - **0.411 ms**
+     - ``0.467 ms``
+     - **3.00×**
      - 4-ch fwd+bwd
    * - ``isect_tiles`` (4.17M pairs)
      - ``0.361 ms``
-     - ``0.196 ms``
-     - **0.194 ms**
-     - **1.84×**
+     - **0.201 ms**
+     - ``0.211 ms``
+     - **1.80×**
      - AccuTile + sort
    * - ``Fused L1+SSIM`` (720p, f32 / u8)
      - ``0.280 ms`` / —
-     - ``0.111 / 0.110 ms``
-     - **0.106 / 0.103 ms**
-     - **2.53×**
+     - **0.114 / 0.114 ms**
+     - ``0.124 / 0.122 ms``
+     - **2.45×**
      - In-kernel ``uint8``
    * - ``Fused L1+SSIM`` (1080p, f32 / u8)
      - ``0.657 ms`` / —
-     - ``0.194 / 0.197 ms``
-     - **0.190 / 0.188 ms**
-     - **3.38×**
+     - ``0.202`` / **0.206 ms**
+     - **0.201** / ``0.210 ms``
+     - **3.26×**
      - Single-pass fb
 
 Zero-Unpack Compressed Inference (FP16 RGBT)
@@ -194,33 +201,33 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - ``gsp rast()``
    * - ``300k`` · 1280×720 (``ts=16``)
      - ``pallas``
-     - **0.315 ms (3,171 FPS)**
-     - **0.310 ms (3,226 FPS)**
-     - **0.305 ms (3,278 FPS)**
+     - ``0.350 ms`` (2,856 FPS)
+     - **0.342 ms (2,927 FPS)**
+     - **0.333 ms (3,004 FPS)**
      - —
    * - ``300k`` · 1280×720 (``ts=16``)
      - ``cute``
-     - ``0.360 ms`` (2,778 FPS)
-     - ``0.347 ms`` (2,879 FPS)
-     - ``0.344 ms`` (2,907 FPS)
+     - ``0.363 ms`` (2,757 FPS)
+     - ``0.351 ms`` (2,846 FPS)
+     - ``0.352 ms`` (2,842 FPS)
      - —
    * - ``300k`` · 1280×720 (``ts=16``)
      - ``gsplat 1.6``
-     - ``0.347 ms`` (2,883 FPS)
+     - **0.347 ms (2,883 FPS)**
      - ``0.345 ms`` (2,899 FPS)
      - ``0.342 ms`` (2,925 FPS)
      - ``0.657 ms`` (1,522 FPS)
    * - ``300k`` · 1280×720 (``ts=8``)
      - ``pallas``
-     - ``0.303 ms`` (3,302 FPS)
-     - ``0.293 ms`` (3,408 FPS)
-     - ``0.288 ms`` (3,467 FPS)
+     - ``0.327 ms`` (3,058 FPS)
+     - ``0.320 ms`` (3,128 FPS)
+     - ``0.330 ms`` (3,026 FPS)
      - —
    * - ``300k`` · 1280×720 (``ts=8``)
      - ``cute``
-     - ``0.343 ms`` (2,912 FPS)
-     - ``0.331 ms`` (3,017 FPS)
-     - ``0.330 ms`` (3,028 FPS)
+     - ``0.354 ms`` (2,824 FPS)
+     - ``0.340 ms`` (2,941 FPS)
+     - ``0.334 ms`` (2,992 FPS)
      - —
    * - ``300k`` · 1280×720 (``ts=8``)
      - ``gsplat 1.6``
@@ -230,15 +237,15 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - —
    * - ``300k`` · 1920×1080 (``ts=16``)
      - ``pallas``
-     - ``0.454 ms`` (2,205 FPS)
-     - ``0.443 ms`` (2,256 FPS)
-     - ``0.440 ms`` (2,274 FPS)
+     - ``0.471 ms`` (2,124 FPS)
+     - ``0.462 ms`` (2,163 FPS)
+     - ``0.464 ms`` (2,156 FPS)
      - —
    * - ``300k`` · 1920×1080 (``ts=16``)
      - ``cute``
-     - ``0.507 ms`` (1,971 FPS)
-     - ``0.493 ms`` (2,028 FPS)
-     - ``0.497 ms`` (2,012 FPS)
+     - ``0.522 ms`` (1,915 FPS)
+     - ``0.497 ms`` (2,011 FPS)
+     - ``0.504 ms`` (1,986 FPS)
      - —
    * - ``300k`` · 1920×1080 (``ts=16``)
      - ``gsplat 1.6``
@@ -248,15 +255,15 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - ``1.127 ms`` (888 FPS)
    * - ``300k`` · 1920×1080 (``ts=8``)
      - ``pallas``
-     - ``0.422 ms`` (2,372 FPS)
-     - ``0.413 ms`` (2,420 FPS)
-     - ``0.414 ms`` (2,418 FPS)
+     - ``0.437 ms`` (2,288 FPS)
+     - ``0.439 ms`` (2,276 FPS)
+     - ``0.439 ms`` (2,278 FPS)
      - —
    * - ``300k`` · 1920×1080 (``ts=8``)
      - ``cute``
-     - ``0.487 ms`` (2,052 FPS)
+     - ``0.493 ms`` (2,030 FPS)
      - ``0.473 ms`` (2,113 FPS)
-     - ``0.469 ms`` (2,131 FPS)
+     - ``0.470 ms`` (2,128 FPS)
      - —
    * - ``300k`` · 1920×1080 (``ts=8``)
      - ``gsplat 1.6``
@@ -266,15 +273,15 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - —
    * - ``1M`` · 1280×720 (``ts=16``)
      - ``pallas``
-     - **0.609 ms (1,643 FPS)**
-     - **0.572 ms (1,749 FPS)**
-     - **0.560 ms (1,785 FPS)**
+     - **0.627 ms (1,596 FPS)**
+     - ``0.607 ms`` (1,648 FPS)
+     - **0.588 ms (1,700 FPS)**
      - —
    * - ``1M`` · 1280×720 (``ts=16``)
      - ``cute``
-     - ``0.647 ms`` (1,545 FPS)
-     - ``0.605 ms`` (1,653 FPS)
-     - ``0.603 ms`` (1,659 FPS)
+     - ``0.641 ms`` (1,560 FPS)
+     - **0.606 ms (1,651 FPS)**
+     - ``0.615 ms`` (1,627 FPS)
      - —
    * - ``1M`` · 1280×720 (``ts=16``)
      - ``gsplat 1.6``
@@ -284,51 +291,51 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - ``2.081 ms`` (480 FPS)
    * - ``1M`` · 1280×720 (``ts=8``)
      - ``pallas``
-     - **0.584 ms (1,712 FPS)**
-     - **0.555 ms (1,802 FPS)**
-     - **0.542 ms (1,844 FPS)**
+     - **0.620 ms (1,614 FPS)**
+     - ``0.592 ms`` (1,690 FPS)
+     - ``0.577 ms`` (1,733 FPS)
      - —
    * - ``1M`` · 1280×720 (``ts=8``)
      - ``cute``
-     - ``0.624 ms`` (1,601 FPS)
-     - ``0.590 ms`` (1,696 FPS)
-     - ``0.577 ms`` (1,732 FPS)
+     - ``0.628 ms`` (1,592 FPS)
+     - ``0.596 ms`` (1,679 FPS)
+     - ``0.583 ms`` (1,715 FPS)
      - —
    * - ``1M`` · 1280×720 (``ts=8``)
      - ``gsplat 1.6``
      - ``0.626 ms`` (1,598 FPS)
-     - ``0.580 ms`` (1,726 FPS)
-     - ``0.557 ms`` (1,794 FPS)
+     - **0.580 ms (1,726 FPS)**
+     - **0.557 ms (1,794 FPS)**
      - —
    * - ``1M`` · 1920×1080 (``ts=16``)
      - ``pallas``
-     - **1.020 ms (981 FPS)**
-     - **0.973 ms (1,028 FPS)**
-     - **0.987 ms (1,014 FPS)**
+     - ``1.061 ms`` (942 FPS)
+     - **0.983 ms (1,017 FPS)**
+     - **0.972 ms (1,029 FPS)**
      - —
    * - ``1M`` · 1920×1080 (``ts=16``)
      - ``cute``
-     - ``1.062 ms`` (942 FPS)
-     - ``1.089 ms`` (918 FPS)
-     - ``1.054 ms`` (949 FPS)
+     - ``1.104 ms`` (906 FPS)
+     - ``1.065 ms`` (939 FPS)
+     - ``1.064 ms`` (940 FPS)
      - —
    * - ``1M`` · 1920×1080 (``ts=16``)
      - ``gsplat 1.6``
-     - ``1.043 ms`` (959 FPS)
+     - **1.043 ms (959 FPS)**
      - ``1.001 ms`` (999 FPS)
      - ``0.998 ms`` (1,002 FPS)
      - ``3.720 ms`` (269 FPS)
    * - ``1M`` · 1920×1080 (``ts=8``)
      - ``pallas``
-     - ``0.984 ms`` (1,016 FPS)
-     - ``0.930 ms`` (1,075 FPS)
-     - ``0.967 ms`` (1,034 FPS)
+     - ``1.013 ms`` (987 FPS)
+     - ``1.003 ms`` (997 FPS)
+     - ``0.993 ms`` (1,007 FPS)
      - —
    * - ``1M`` · 1920×1080 (``ts=8``)
      - ``cute``
-     - ``1.077 ms`` (929 FPS)
-     - ``1.003 ms`` (998 FPS)
-     - ``1.041 ms`` (960 FPS)
+     - ``1.053 ms`` (949 FPS)
+     - ``1.016 ms`` (984 FPS)
+     - ``1.039 ms`` (963 FPS)
      - —
    * - ``1M`` · 1920×1080 (``ts=8``)
      - ``gsplat 1.6``
