@@ -6,8 +6,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
-from typing import Any, MutableMapping
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -59,8 +60,8 @@ class MCMCStrategy(Strategy):
 
     def check_sanity(
         self,
-        params: MutableMapping[str, Any],
-        optimizers: MutableMapping[str, Any],
+        params: Mapping[str, Any],
+        optimizers: Mapping[str, Any],
     ) -> None:
         """Check ``params`` and ``optimizers``; call once before the training loop.
 

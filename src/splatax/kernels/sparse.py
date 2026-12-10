@@ -3010,13 +3010,13 @@ def rasterize_to_indices_in_range_2dgs_cute(
 
 __all__ = [
     "isect_tiles_sparse_cute",
-    "rasterize_to_pixels_sparse_cute",
-    "rasterize_num_contributing_gaussians_cute",
-    "rasterize_num_contributing_gaussians_sparse_cute",
     "rasterize_contributing_gaussian_ids_cute",
     "rasterize_contributing_gaussian_ids_sparse_cute",
+    "rasterize_num_contributing_gaussians_cute",
+    "rasterize_num_contributing_gaussians_sparse_cute",
+    "rasterize_to_indices_in_range_2dgs_cute",
+    "rasterize_to_indices_in_range_cute",
+    "rasterize_to_pixels_sparse_cute",
     "rasterize_top_contributing_gaussian_ids_cute",
     "rasterize_top_contributing_gaussian_ids_sparse_cute",
-    "rasterize_to_indices_in_range_cute",
-    "rasterize_to_indices_in_range_2dgs_cute",
 ]

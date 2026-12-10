@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-from typing import Dict
-
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -15,7 +13,7 @@ from jax import Array
 from ..exporter import sort_centers
 
 
-def sort_splats(splats: Dict[str, Array], verbose: bool = True) -> Dict[str, Array]:
+def sort_splats(splats: dict[str, Array], verbose: bool = True) -> dict[str, Array]:
     """Sort splats onto a spatially coherent 2D grid.
 
     Uses Morton-curve spatial ordering folded onto a serpentine 2D grid so

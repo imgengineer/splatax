@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Any
 
 from jax import Array
 
@@ -36,7 +37,7 @@ class Scene(ABC):
         self._id = value
 
     @abstractmethod
-    def put(self, name: str, component: object) -> None:
+    def put(self, name: str, component: Any) -> None:
         """Add a named component to the scene."""
 
     @abstractmethod

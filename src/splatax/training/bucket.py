@@ -12,8 +12,8 @@ variable-length gsplat arrays while compiled steps are reused across densificati
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping
 
 import jax.numpy as jnp
 from jax import Array

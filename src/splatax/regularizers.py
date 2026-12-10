@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 import jax
 import jax.numpy as jnp
@@ -94,6 +94,6 @@ def create_invisible_mask(masks: Iterable[Array | str | Path]) -> Array:
 __all__ = [
     "ENFORCE_CONTRACTS",
     "compute_tv_loss_targeted",
-    "dilate_mask",
     "create_invisible_mask",
+    "dilate_mask",
 ]

@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Sequence
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import jax.numpy as jnp
 from flax import nnx
@@ -30,7 +31,7 @@ def _unwrap(p: Any) -> Array:
 
 
 def _second_difference_squared(planes: Sequence[Any]) -> Array:
-    total: Optional[Array] = None
+    total: Array | None = None
     first_dtype = jnp.float32
     for raw_p in planes:
         p = _unwrap(raw_p)
@@ -62,7 +63,7 @@ def time_smoothness(planes: Sequence[Any]) -> Array:
 
 def time_l1(planes: Sequence[Any]) -> Array:
     """L1 deviation from 1.0 on spatio-temporal planes."""
-    total: Optional[Array] = None
+    total: Array | None = None
     first_dtype = jnp.float32
     for raw_p in planes:
         p = _unwrap(raw_p)

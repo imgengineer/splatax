@@ -409,9 +409,9 @@ class PPISP(nnx.Module):
 
 
 __all__ = [
+    "PPISP",
     "BilateralGrid",
     "CameraOptModule",
-    "PPISP",
     "PPISPConfig",
     "apply_bilateral_grid",
     "apply_pose_deltas_to_camtoworlds",

@@ -958,6 +958,7 @@ def rasterization(
             abs_carrier = _scatter_distributed_dense(abs_carrier, world_size, local_C, N, dist_axis)
         C = local_C
 
+    assert depths is not None
     bg_full = _pad_background(backgrounds, total_ch, features.dtype)
 
     # 3. Tile intersection & offset encoding
@@ -983,7 +984,11 @@ def rasterization(
             segmented=segmented,
             packed=effective_packed,
             n_images=n_imgs if effective_packed else None,
-            image_ids=(batch_ids * C + camera_ids) if effective_packed else None,
+            image_ids=(
+                (batch_ids * C + camera_ids)
+                if (effective_packed and batch_ids is not None and camera_ids is not None)
+                else None
+            ),
             gaussian_ids=gaussian_ids,
             max_isects=max_isects,
             _return_pair_count=True,
@@ -1068,7 +1073,11 @@ def rasterization(
             segmented=segmented,
             packed=effective_packed,
             n_images=n_imgs if effective_packed else None,
-            image_ids=(batch_ids * C + camera_ids) if effective_packed else None,
+            image_ids=(
+                (batch_ids * C + camera_ids)
+                if (effective_packed and batch_ids is not None and camera_ids is not None)
+                else None
+            ),
             gaussian_ids=gaussian_ids,
             conics=isect_con,
             opacities=isect_opa,
@@ -1666,20 +1675,20 @@ def rasterization_2dgs_inria_wrapper(
 
 
 __all__ = [
-    "RenderMode",
     "RasterizeMode",
+    "RenderMode",
     "RendererConfig",
     "RendererConfig_MixedBatch",
     "RendererConfig_ParallelBatch",
-    "render_mode_has_color",
-    "render_mode_has_hit_distance",
-    "render_mode_has_depth",
-    "render_mode_has_expected_depth",
-    "render_mode_has_depth_channel",
-    "render_mode_has_only_depth_channel",
-    "render_mode_has_only_color",
     "rasterization",
     "rasterization_2dgs",
-    "rasterization_inria_wrapper",
     "rasterization_2dgs_inria_wrapper",
+    "rasterization_inria_wrapper",
+    "render_mode_has_color",
+    "render_mode_has_depth",
+    "render_mode_has_depth_channel",
+    "render_mode_has_expected_depth",
+    "render_mode_has_hit_distance",
+    "render_mode_has_only_color",
+    "render_mode_has_only_depth_channel",
 ]

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -55,8 +55,8 @@ def _unpack_inference_scene(
     sh_degree: int,
     sh_compression_mode: SHCompressionMode,
     *,
-    sh_compressed: Optional[tuple[Array, Array]] = None,
-) -> tuple[Array, Array, Array, Array, Array, Optional[int]]:
+    sh_compressed: tuple[Array, Array] | None = None,
+) -> tuple[Array, Array, Array, Array, Array, int | None]:
     means = means_planar.T  # [N, 3] float32
     qso = qso_packed.astype(jnp.float32)
     quats = qso[:, 0:4]
@@ -65,7 +65,7 @@ def _unpack_inference_scene(
 
     if sh_degree == -1:
         colors = colors_packed[:, :3].astype(jnp.float32)
-        eff_sh: Optional[int] = None
+        eff_sh: int | None = None
     elif sh_degree in (0, 1, 2):
         colors = colors_packed.astype(jnp.float32)
         eff_sh = sh_degree
@@ -107,11 +107,15 @@ def _resolve_color_mode(scene_sh_degree: int, sh_compression_mode: SHCompression
 
 def _get_cached_sh_compressed(
     scene: GaussianInferenceScene,
-) -> Optional[tuple[Array, Array]]:
+) -> tuple[Array, Array] | None:
     """Return cached (packed_bits, decode_scales) for SH3 compressed scenes, caching on `scene`."""
-    if scene.sh_degree != 3 or scene.sh_compression_mode is SHCompressionMode.NONE:
+    if scene.sh_degree != 3 or scene.sh_compression_mode in (None, SHCompressionMode.NONE):
         return None
-    assert scene.colors_packed is not None and scene.qso_packed is not None
+    assert (
+        scene.colors_packed is not None
+        and scene.qso_packed is not None
+        and scene.sh_compression_mode is not None
+    )
     cache_key = (id(scene.colors_packed), id(scene.qso_packed), scene.sh_compression_mode)
     cached = getattr(scene, "_sh_compressed_cache", None)
     if cached is not None and cached[0] == cache_key:
@@ -142,10 +146,10 @@ def _infer_gpu_pipeline(
     radius_clip: float,
     eps2d: float,
     sh_compression_mode: SHCompressionMode,
-    background: Optional[Array],
+    background: Array | None,
     *,
     backend: Literal["pallas", "cute"],
-    sh_compressed: Optional[tuple[Array, Array]] = None,
+    sh_compressed: tuple[Array, Array] | None = None,
     output_rgbt_f16: bool = False,
 ):
     if backend == "pallas":
@@ -300,9 +304,9 @@ def _render_inference_raw(
     radius_clip: float,
     eps2d: float,
     sh_compression_mode: SHCompressionMode,
-    background: Optional[Array],
+    background: Array | None,
     *,
-    sh_compressed: Optional[tuple[Array, Array]] = None,
+    sh_compressed: tuple[Array, Array] | None = None,
 ) -> tuple[Array, Array]:
     if tile_size in (8, 16) and (_use_pallas(jnp.float32) or _use_cute(jnp.float32)):
         return _infer_gpu_pipeline(
@@ -336,7 +340,7 @@ def _render_inference_raw(
         sh_compressed=sh_compressed,
     )
     if scene_sh is None:
-        sh_arg: Optional[int] = None
+        sh_arg: int | None = None
     else:
         sh_arg = min(int(effective_sh_degree), scene_sh)
 
@@ -384,9 +388,9 @@ def _render_inference_rgbt_f16(
     radius_clip: float,
     eps2d: float,
     sh_compression_mode: SHCompressionMode,
-    background: Optional[Array],
+    background: Array | None,
     *,
-    sh_compressed: Optional[tuple[Array, Array]] = None,
+    sh_compressed: tuple[Array, Array] | None = None,
 ) -> Array:
     """Zero-unpack inference render returning ``[1, H, W, 4]`` float16 RGBT directly."""
     if tile_size in (8, 16) and (_use_pallas(jnp.float32) or _use_cute(jnp.float32)):
@@ -519,7 +523,7 @@ def _validate_out_buffer(out: RenderReturn, height: int, width: int) -> None:
 def rasterize_gaussian_inference_scene(
     scene: GaussianInferenceScene,
     *,
-    out: Optional[RenderReturn] = None,
+    out: RenderReturn | None = None,
     **request: Any,
 ) -> RenderReturn:
     """Render a :class:`GaussianInferenceScene` (stateless float32 RGB + alpha path)."""
@@ -547,6 +551,7 @@ def rasterize_gaussian_inference_scene(
     if out is not None:
         _validate_out_buffer(out, height, width)
 
+    assert scene.sh_degree is not None and scene.sh_compression_mode is not None
     sh_comp = _get_cached_sh_compressed(scene)
     renders, alphas = _render_inference_raw(
         scene.means_planar,

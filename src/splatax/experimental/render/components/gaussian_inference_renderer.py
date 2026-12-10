@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Any, Optional
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -44,13 +44,13 @@ class GaussianInferenceRenderer:
         if tile_size not in (8, 16):
             raise ValueError(f"tile_size must be 8 or 16; got {tile_size}")
 
-        self._scene: Optional[GaussianInferenceScene] = scene
+        self._scene: GaussianInferenceScene | None = scene
         self._num_gaussians: int = int(scene.num_gaussians)
         self._tile_size: int = int(tile_size)
         self._released: bool = False
         self._jit_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._jit_cache_maxsize: int = 32
-        self._sh_compressed: Optional[tuple[Array, Array]] = _get_cached_sh_compressed(scene)
+        self._sh_compressed: tuple[Array, Array] | None = _get_cached_sh_compressed(scene)
 
     def _get_compiled(
         self,
@@ -85,7 +85,11 @@ class GaussianInferenceRenderer:
             self._jit_cache.move_to_end(key)
             return fn
         scene = self._scene
-        assert scene is not None
+        assert (
+            scene is not None
+            and scene.sh_degree is not None
+            and scene.sh_compression_mode is not None
+        )
         scene_sh = int(scene.sh_degree)
         comp_mode = scene.sh_compression_mode
 
@@ -96,8 +100,8 @@ class GaussianInferenceRenderer:
             colors_packed: Array,
             viewmat: Array,
             K: Array,
-            bg: Optional[Array],
-            sh_compressed: Optional[tuple[Array, Array]],
+            bg: Array | None,
+            sh_compressed: tuple[Array, Array] | None,
         ) -> Array:
             return _render_inference_rgbt_f16(
                 means_planar,
@@ -130,20 +134,20 @@ class GaussianInferenceRenderer:
     def render(
         self,
         *,
-        viewmat: Optional[Array] = None,
-        viewmats: Optional[Array] = None,
-        K: Optional[Array] = None,
-        Ks: Optional[Array] = None,
+        viewmat: Array | None = None,
+        viewmats: Array | None = None,
+        K: Array | None = None,
+        Ks: Array | None = None,
         width: int,
         height: int,
-        tile_size: Optional[int] = None,
+        tile_size: int | None = None,
         near_plane: float = 0.01,
         far_plane: float = 1e10,
         radius_clip: float = 0.0,
         eps2d: float = 0.3,
-        background: Optional[Array] = None,
-        sh_degree: Optional[int] = None,
-        out: Optional[RenderReturn] = None,
+        background: Array | None = None,
+        sh_degree: int | None = None,
+        out: RenderReturn | None = None,
         **kwargs: Any,
     ) -> RenderReturn:
         """Render the scene from a single camera.
@@ -197,6 +201,7 @@ class GaussianInferenceRenderer:
         if effective_tile_size not in (8, 16):
             raise ValueError(f"tile_size must be 8 or 16; got {effective_tile_size}")
 
+        assert self._scene.sh_degree is not None
         effective_sh_degree = (
             int(sh_degree) if sh_degree is not None else int(self._scene.sh_degree)
         )
@@ -269,13 +274,13 @@ class GaussianInferenceRenderer:
         self.release()
 
     @staticmethod
-    def _normalize_viewmat(viewmat: Optional[Array], viewmats: Optional[Array]) -> Array:
+    def _normalize_viewmat(viewmat: Array | None, viewmats: Array | None) -> Array:
         return normalize_single_camera_matrix(
             viewmat, viewmats, single_name="viewmat", batched_name="viewmats"
         )
 
     @staticmethod
-    def _normalize_K(K: Optional[Array], Ks: Optional[Array]) -> Array:
+    def _normalize_K(K: Array | None, Ks: Array | None) -> Array:
         return normalize_single_camera_matrix(K, Ks, single_name="K", batched_name="Ks")
 
     @staticmethod

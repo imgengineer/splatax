@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Union
 
 import jax
 import jax.numpy as jnp
@@ -406,9 +405,9 @@ class BivariateWindshieldDistortion:
 
 
 #: Type alias for the supported camera projections.
-CameraProjection = Union[OpenCVPinholeProjection, FThetaProjection, OpenCVFisheyeProjection]
+CameraProjection = OpenCVPinholeProjection | FThetaProjection | OpenCVFisheyeProjection
 #: Type alias for the supported external distortions.
-ExternalDistortion = Union[NoExternalDistortion, BivariateWindshieldDistortion]
+ExternalDistortion = NoExternalDistortion | BivariateWindshieldDistortion
 
 #: Supported camera projection classes.
 REGISTERED_CAMERA_PROJECTIONS = (
@@ -437,20 +436,20 @@ def script_class_name(obj: object) -> str:
 
 
 __all__ = [
+    "FISHEYE_MAX_FORWARD_POLY_TERMS",
+    "FTHETA_MAX_POLYNOMIAL_TERMS",
+    "REGISTERED_CAMERA_PROJECTIONS",
+    "REGISTERED_CAMERA_PROJECTION_NAMES",
+    "REGISTERED_DISTORTIONS",
+    "REGISTERED_DISTORTION_NAMES",
     "BivariateWindshieldDistortion",
     "CameraProjection",
     "ExternalDistortion",
-    "FISHEYE_MAX_FORWARD_POLY_TERMS",
-    "FTHETA_MAX_POLYNOMIAL_TERMS",
     "FThetaProjection",
     "NoExternalDistortion",
     "OpenCVFisheyeProjection",
     "OpenCVPinholeProjection",
     "ReferencePolynomial",
-    "REGISTERED_CAMERA_PROJECTIONS",
-    "REGISTERED_CAMERA_PROJECTION_NAMES",
-    "REGISTERED_DISTORTIONS",
-    "REGISTERED_DISTORTION_NAMES",
     "ShutterType",
     "script_class_name",
 ]

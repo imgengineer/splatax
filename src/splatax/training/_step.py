@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import functools
-from typing import Any, Callable, Literal
+from collections.abc import Callable
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -65,21 +66,21 @@ def build_compiled_train_step(
     and post-processing states) are fused into the same compiled step.
     """
     has_aux = aux_config is not None
-    aux_camera_model: str = str(aux_config["camera_model"]) if has_aux else "pinhole"
-    has_radial = bool(aux_config["has_radial"]) if has_aux else False
-    has_tangential = bool(aux_config["has_tangential"]) if has_aux else False
-    use_pose_opt = bool(aux_config["use_pose_opt"]) if has_aux else False
+    aux_camera_model: str = str(aux_config["camera_model"]) if aux_config is not None else "pinhole"
+    has_radial = bool(aux_config["has_radial"]) if aux_config is not None else False
+    has_tangential = bool(aux_config["has_tangential"]) if aux_config is not None else False
+    use_pose_opt = bool(aux_config["use_pose_opt"]) if aux_config is not None else False
     post_mode: Literal["none", "bilateral_grid", "ppisp"] = (
-        aux_config["post_mode"] if has_aux else "none"
+        aux_config["post_mode"] if aux_config is not None else "none"
     )
-    depth_m = int(aux_config["depth_m"]) if has_aux else 0
-    depth_w = float(aux_config["depth_lambda"]) if has_aux else 0.0
-    depth_loss_fn = aux_config["depth_loss_fn"] if has_aux else None
-    bg_tv_w = float(aux_config["bilateral_grid_tv_weight"]) if has_aux else 0.0
-    ppisp_reg_w = float(aux_config["ppisp_reg_weight"]) if has_aux else 0.0
-    ppisp_cfg = aux_config["ppisp_cfg"] if has_aux else None
-    pose_tx = aux_config["pose_tx"] if has_aux else None
-    post_tx = aux_config["post_tx"] if has_aux else None
+    depth_m = int(aux_config["depth_m"]) if aux_config is not None else 0
+    depth_w = float(aux_config["depth_lambda"]) if aux_config is not None else 0.0
+    depth_loss_fn = aux_config["depth_loss_fn"] if aux_config is not None else None
+    bg_tv_w = float(aux_config["bilateral_grid_tv_weight"]) if aux_config is not None else 0.0
+    ppisp_reg_w = float(aux_config["ppisp_reg_weight"]) if aux_config is not None else 0.0
+    ppisp_cfg = aux_config["ppisp_cfg"] if aux_config is not None else None
+    pose_tx = aux_config["pose_tx"] if aux_config is not None else None
+    post_tx = aux_config["post_tx"] if aux_config is not None else None
     update_pose = use_pose_opt and pose_tx is not None
     update_post = post_mode != "none" and post_tx is not None
 
@@ -234,10 +235,10 @@ def build_compiled_train_step(
         def _update_aux(pose_grad: Any, post_grad: Any) -> tuple[Any, Any, Any, Any]:
             new_pe, new_pe_st = pose_embeds, pose_opt_state
             new_pp, new_pp_st = post_params, post_opt_state
-            if update_pose:
+            if update_pose and pose_tx is not None:
                 updates, new_pe_st = pose_tx.update(pose_grad, pose_opt_state, pose_embeds)
                 new_pe = optax.apply_updates(pose_embeds, updates)
-            if update_post:
+            if update_post and post_tx is not None:
                 updates, new_pp_st = post_tx.update(post_grad, post_opt_state, post_params)
                 new_pp = optax.apply_updates(post_params, updates)
             return (new_pe, new_pe_st, new_pp, new_pp_st)

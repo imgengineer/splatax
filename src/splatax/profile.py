@@ -10,10 +10,11 @@ import functools
 import inspect
 import os
 import pickle
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Callable, TypeVar
+from typing import Any, TypeVar
 
 import jax
 import jax.numpy as jnp
@@ -226,4 +227,4 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Mean latency over {args.iterations} iters (grad={args.grad}): {elapsed:.3f} ms")
 
 
-__all__ = ["ProfileWorkload", "timeit", "profiler", "capture_inputs", "main"]
+__all__ = ["ProfileWorkload", "capture_inputs", "main", "profiler", "timeit"]

@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable, Dict
+from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
@@ -48,7 +49,7 @@ class PngCompression:
     verbose: bool = True
 
     def _get_compress_fn(self, param_name: str) -> Callable:
-        compress_fn_map = {
+        compress_fn_map: dict[str, Callable[..., Any]] = {
             "means": _compress_png_16bit,
             "scales": _compress_png,
             "quats": _compress_png,
@@ -69,10 +70,10 @@ class PngCompression:
         }
         return decompress_fn_map.get(param_name, _decompress_npz)
 
-    def compress(self, compress_dir: str, splats: Dict[str, Any]) -> None:
+    def compress(self, compress_dir: str, splats: dict[str, Any]) -> None:
         """Compress ``splats`` dictionary into ``compress_dir``."""
         os.makedirs(compress_dir, exist_ok=True)
-        work: Dict[str, Array] = {k: _unwrap(v) for k, v in splats.items()}
+        work: dict[str, Array] = {k: _unwrap(v) for k, v in splats.items()}
 
         work["means"] = log_transform(work["means"])
         q = work["quats"]
@@ -90,7 +91,7 @@ class PngCompression:
         if self.use_sort and n_sidelen > 0:
             work = sort_splats(work, verbose=self.verbose)
 
-        meta: Dict[str, Any] = {}
+        meta: dict[str, Any] = {}
         for param_name, arr in work.items():
             compress_fn = self._get_compress_fn(param_name)
             meta[param_name] = compress_fn(
@@ -104,12 +105,12 @@ class PngCompression:
         with open(os.path.join(compress_dir, "meta.json"), "w") as f:
             json.dump(meta, f)
 
-    def decompress(self, compress_dir: str) -> Dict[str, Array]:
+    def decompress(self, compress_dir: str) -> dict[str, Array]:
         """Decompress splats from ``compress_dir``."""
         with open(os.path.join(compress_dir, "meta.json"), "r") as f:
             meta = json.load(f)
 
-        splats: Dict[str, Array] = {}
+        splats: dict[str, Array] = {}
         for param_name, param_meta in meta.items():
             decompress_fn = self._get_decompress_fn(param_name)
             splats[param_name] = decompress_fn(compress_dir, param_name, param_meta)
@@ -119,7 +120,7 @@ class PngCompression:
         return splats
 
 
-def _crop_n_splats(splats: Dict[str, Array], n_crop: int) -> Dict[str, Array]:
+def _crop_n_splats(splats: dict[str, Array], n_crop: int) -> dict[str, Array]:
     opacities = splats["opacities"]
     keep_indices = jnp.argsort(-opacities)[:-n_crop]
     return {k: v[keep_indices] for k, v in splats.items()}
@@ -138,7 +139,7 @@ def _load_png(path: str) -> np.ndarray:
 
 def _compress_png(
     compress_dir: str, param_name: str, params: Array, n_sidelen: int, **kwargs
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     del kwargs
     if params.size == 0:
         return {"shape": list(params.shape), "dtype": _dtype_name(params)}
@@ -158,7 +159,7 @@ def _compress_png(
     }
 
 
-def _decompress_png(compress_dir: str, param_name: str, meta: Dict[str, Any]) -> Array:
+def _decompress_png(compress_dir: str, param_name: str, meta: dict[str, Any]) -> Array:
     if not all(meta["shape"]):
         return jnp.zeros(meta["shape"], dtype=_resolve_jnp_dtype(meta["dtype"]))
 
@@ -174,7 +175,7 @@ def _decompress_png(compress_dir: str, param_name: str, meta: Dict[str, Any]) ->
 
 def _compress_png_16bit(
     compress_dir: str, param_name: str, params: Array, n_sidelen: int, **kwargs
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     del kwargs
     if params.size == 0:
         return {"shape": list(params.shape), "dtype": _dtype_name(params)}
@@ -198,7 +199,7 @@ def _compress_png_16bit(
     }
 
 
-def _decompress_png_16bit(compress_dir: str, param_name: str, meta: Dict[str, Any]) -> Array:
+def _decompress_png_16bit(compress_dir: str, param_name: str, meta: dict[str, Any]) -> Array:
     if not all(meta["shape"]):
         return jnp.zeros(meta["shape"], dtype=_resolve_jnp_dtype(meta["dtype"]))
 
@@ -214,7 +215,7 @@ def _decompress_png_16bit(compress_dir: str, param_name: str, meta: Dict[str, An
     return jnp.asarray(grid.reshape(meta["shape"]), dtype=_resolve_jnp_dtype(meta["dtype"]))
 
 
-def _compress_npz(compress_dir: str, param_name: str, params: Array, **kwargs) -> Dict[str, Any]:
+def _compress_npz(compress_dir: str, param_name: str, params: Array, **kwargs) -> dict[str, Any]:
     del kwargs
     save_fp = os.path.join(compress_dir, f"{param_name}.npz")
     os.makedirs(os.path.dirname(save_fp), exist_ok=True)
@@ -222,7 +223,7 @@ def _compress_npz(compress_dir: str, param_name: str, params: Array, **kwargs) -
     return {"shape": list(params.shape), "dtype": _dtype_name(params)}
 
 
-def _decompress_npz(compress_dir: str, param_name: str, meta: Dict[str, Any]) -> Array:
+def _decompress_npz(compress_dir: str, param_name: str, meta: dict[str, Any]) -> Array:
     arr = np.load(os.path.join(compress_dir, f"{param_name}.npz"))["arr"]
     return jnp.asarray(arr.reshape(meta["shape"]), dtype=_resolve_jnp_dtype(meta["dtype"]))
 
@@ -316,7 +317,7 @@ def _compress_kmeans(
     eps: float = 1e-6,
     verbose: bool = True,
     **kwargs,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     del verbose, kwargs
     if params.size == 0:
         return {"shape": list(params.shape), "dtype": _dtype_name(params)}
@@ -348,7 +349,7 @@ def _compress_kmeans(
     }
 
 
-def _decompress_kmeans(compress_dir: str, param_name: str, meta: Dict[str, Any], **kwargs) -> Array:
+def _decompress_kmeans(compress_dir: str, param_name: str, meta: dict[str, Any], **kwargs) -> Array:
     del kwargs
     if not all(meta["shape"]):
         return jnp.zeros(meta["shape"], dtype=_resolve_jnp_dtype(meta["dtype"]))

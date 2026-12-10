@@ -327,7 +327,11 @@ def _rasterize_to_pixels(
     has_bg = bg_2d is not None
     bg_arg = jnp.zeros((n_imgs, D), dtype=dtype) if not has_bg else bg_2d
     has_carrier = absgrad and absgrad_carrier is not None
-    carrier_arg = jnp.zeros_like(m2d_flat) if not has_carrier else absgrad_carrier.reshape(-1, 2)
+    carrier_arg = (
+        absgrad_carrier.reshape(-1, 2)
+        if (absgrad and absgrad_carrier is not None)
+        else jnp.zeros_like(m2d_flat)
+    )
 
     masks_arg = jnp.zeros((1,), dtype=jnp.bool_) if masks_3d is None else masks_3d
     has_mask = masks_3d is not None

@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 import jax.numpy as jnp
 from jax import Array
 
@@ -51,8 +49,8 @@ RENDERER_UNSUPPORTED_KWARGS = INFERENCE_UNSUPPORTED_FEATURES | frozenset(
 
 
 def normalize_single_camera_matrix(
-    single: Optional[Array],
-    batched: Optional[Array],
+    single: Array | None,
+    batched: Array | None,
     *,
     single_name: str,
     batched_name: str,

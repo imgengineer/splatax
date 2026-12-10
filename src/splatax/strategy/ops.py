@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import functools
-from typing import Any, Callable, MutableMapping
+from collections.abc import Callable, MutableMapping
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -1726,14 +1727,14 @@ def inject_noise_to_position(
 
 
 __all__ = [
-    "DEFAULT_MCMC_OPACITY_T",
     "DEFAULT_MCMC_OPACITY_K",
+    "DEFAULT_MCMC_OPACITY_T",
     "duplicate",
-    "split",
-    "remove",
-    "reset_opa",
+    "inject_noise_to_position",
     "refine_default_host_arrays",
     "relocate",
+    "remove",
+    "reset_opa",
     "sample_add",
-    "inject_noise_to_position",
+    "split",
 ]

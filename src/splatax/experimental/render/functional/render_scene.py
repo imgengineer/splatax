@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 from splatax.scene import GaussianInferenceScene
 
@@ -17,7 +17,7 @@ from .gaussian_inference import rasterize_gaussian_inference_scene
 def render_scene(
     scene: Any,
     *,
-    out: Optional[RenderReturn] = None,
+    out: RenderReturn | None = None,
     **request: Any,
 ) -> RenderReturn:
     """Render a :class:`GaussianInferenceScene` and tag ``metadata['render_path'] = 'inference'``."""

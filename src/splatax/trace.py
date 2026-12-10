@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
-from contextlib import ContextDecorator, nullcontext
-from typing import Any, Callable, ContextManager, TypeVar
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ContextDecorator, nullcontext
+from typing import Any, TypeVar
 
 import jax
 
@@ -58,7 +59,7 @@ class _Trace(ContextDecorator):
             trace_pop()
 
 
-def trace_range(name: str, **kwargs: Any) -> ContextManager[None]:
+def trace_range(name: str, **kwargs: Any) -> AbstractContextManager[None]:
     """Return a context manager that marks a code region for profilers.
 
     Inside the region, ``jax.named_scope(name)`` is active and, as with :func:`trace_push`, an
@@ -80,4 +81,4 @@ def trace_function(name: str, **kwargs: Any) -> Callable[[_F], _F]:
     return _Trace(name, **kwargs)  # type: ignore[return-value]
 
 
-__all__ = ["trace_push", "trace_pop", "trace_range", "trace_function"]
+__all__ = ["trace_function", "trace_pop", "trace_push", "trace_range"]

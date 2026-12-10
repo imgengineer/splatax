@@ -70,4 +70,4 @@ def color_correct_affine(img: Array, ref: Array) -> Array:
     return corrected.reshape(img.shape)
 
 
-__all__ = ["color_correct_quadratic", "color_correct_affine"]
+__all__ = ["color_correct_affine", "color_correct_quadratic"]

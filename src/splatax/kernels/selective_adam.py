@@ -893,7 +893,7 @@ def selective_adam_fused6_cute(
     outs = call(*flat_args)
     p_outs, m_outs, v_outs = [], [], []
     out_idx = 0
-    for k, (p, m, v) in enumerate(zip(params, exp_avgs, exp_avg_sqs)):
+    for p, m, v in zip(params, exp_avgs, exp_avg_sqs):
         if p.size == 0:
             p_outs.append(p)
             m_outs.append(m)

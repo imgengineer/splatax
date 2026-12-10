@@ -16,9 +16,10 @@ Expected on-disk directory layout (``dataset_type="endonerf"``)::
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal
 
 import numpy as np
 from PIL import Image
@@ -94,7 +95,8 @@ class EndoNeRFParser:
         self.video_idxs = list(range(n))
 
     def _load_endonerf(self) -> None:
-        poses_bounds_path = self.data_dir / "poses_bounds.npy"
+        data_dir = Path(self.data_dir)
+        poses_bounds_path = data_dir / "poses_bounds.npy"
         if not poses_bounds_path.exists():
             raise FileNotFoundError(
                 f"EndoNeRFParser: missing poses_bounds.npy at {poses_bounds_path}."
@@ -130,9 +132,9 @@ class EndoNeRFParser:
         self.worldtocams = np.linalg.inv(c2w.astype(np.float64)).astype(np.float32)
         self.times = np.arange(n, dtype=np.float32) / float(n)
 
-        self.image_paths = sorted((self.data_dir / "images").glob("*.png"))
-        self.depth_paths = sorted((self.data_dir / "depth").glob("*.png"))
-        self.mask_paths = sorted((self.data_dir / "masks").glob("*.png"))
+        self.image_paths = sorted((data_dir / "images").glob("*.png"))
+        self.depth_paths = sorted((data_dir / "depth").glob("*.png"))
+        self.mask_paths = sorted((data_dir / "masks").glob("*.png"))
 
         for name, paths in (
             ("images", self.image_paths),

@@ -292,8 +292,9 @@ def _parse_pretrained_npz(
                     ps = int(data[ps_key]) if ps_key in keys else pk
                     if pk <= 0:
                         pk, ps = None, None
-                elif s_idx < len(default_spec) and default_spec[s_idx][0] is not None:
-                    pk, ps = default_spec[s_idx][0]
+                elif s_idx < len(default_spec):
+                    pool_default = default_spec[s_idx][0]
+                    pk, ps = pool_default if pool_default is not None else (None, None)
                 else:
                     pk, ps = None, None
                 lw = _read_lin_weight(data, s_idx, convs[-1].weight.shape[0])
@@ -316,7 +317,7 @@ def _parse_pretrained_npz(
                 w = np.asarray(data[f"conv{idx}_weight"], dtype=np.float32)
                 b = np.asarray(data[f"conv{idx}_bias"], dtype=np.float32)
                 stride = int(data[f"conv{idx}_stride"]) if f"conv{idx}_stride" in keys else 1
-                pad: int | Literal["SAME"] = (
+                pad_f3: int | Literal["SAME"] = (
                     int(data[f"conv{idx}_pad"]) if f"conv{idx}_pad" in keys else "SAME"
                 )
                 lw = _read_lin_weight(data, idx, w.shape[0])
@@ -324,7 +325,7 @@ def _parse_pretrained_npz(
                     _LPIPSStage(
                         pool_kernel=None,
                         pool_stride=None,
-                        convs=(_ConvOp(weight=w, bias=b, stride=stride, padding=pad),),
+                        convs=(_ConvOp(weight=w, bias=b, stride=stride, padding=pad_f3),),
                         lin_weight=lw,
                     )
                 )

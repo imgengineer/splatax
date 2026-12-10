@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from io import BytesIO
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 import jax.numpy as jnp
 import numpy as np
@@ -569,7 +569,7 @@ def export_splats(
     sh0: Array | np.ndarray,
     shN: Array | np.ndarray,
     format: Literal["ply", "splat", "ply_compressed"] = "ply",
-    save_to: Optional[str] = None,
+    save_to: str | None = None,
 ) -> bytes:
     """Export a Gaussian Splats model to bytes (``ply``, ``splat``, or ``ply_compressed``)."""
     means_np = _to_numpy(means, np.float32)
@@ -629,8 +629,8 @@ __all__ = [
     "encode_morton3_vec",
     "export_splats",
     "load_ply_to_splats",
-    "pack_111011",
     "pack_8888",
+    "pack_111011",
     "pack_rotation",
     "pack_unorm",
     "part1by2_vec",
@@ -639,7 +639,7 @@ __all__ = [
     "splat2ply_bytes",
     "splat2ply_bytes_compressed",
     "splat2splat_bytes",
-    "unpack_111011",
     "unpack_8888",
+    "unpack_111011",
     "unpack_rotation",
 ]

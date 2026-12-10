@@ -11,9 +11,10 @@ import os
 import time
 import warnings
 from collections import OrderedDict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional, Sequence
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -115,24 +116,24 @@ def _make_pure_render_splats_fn(
         width: int,
         height: int,
         sh_degree: int,
-        means2d_grad_carrier: Optional[Array] = None,
-        gradient_2dgs_carrier: Optional[Array] = None,
-        scales_activated: Optional[Array] = None,
-        opacities_activated: Optional[Array] = None,
-        render_mode_override: Optional[str] = None,
-        distloss_override: Optional[bool] = None,
-        max_isects: Optional[int] = None,
+        means2d_grad_carrier: Array | None = None,
+        gradient_2dgs_carrier: Array | None = None,
+        scales_activated: Array | None = None,
+        opacities_activated: Array | None = None,
+        render_mode_override: str | None = None,
+        distloss_override: bool | None = None,
+        max_isects: int | None = None,
         camera_model: str = "pinhole",
-        radial_coeffs: Optional[Array] = None,
-        tangential_coeffs: Optional[Array] = None,
+        radial_coeffs: Array | None = None,
+        tangential_coeffs: Array | None = None,
         _skip_shN_grad: bool = False,
         _compute_cam_grad: bool = True,
         _has_alpha_grad: bool = True,
-        _means_sh: Optional[Array] = None,
+        _means_sh: Array | None = None,
         _skip_isect_tail: bool = False,
         _defer_sh_bwd: bool = False,
         _packed_slots: tuple[Array, int] | None = None,
-        _active_sh_degree: Optional[Array] = None,
+        _active_sh_degree: Array | None = None,
     ):
         means = splats["means"]
         quats = splats["quats"]
@@ -422,7 +423,7 @@ class Trainer:
     def __init__(
         self,
         scene: GaussianScene,
-        config: Optional[TrainConfig] = None,
+        config: TrainConfig | None = None,
         scene_scale: float = 1.0,
         *,
         num_views: int = 1,
@@ -517,6 +518,7 @@ class Trainer:
                 "expected 'none', 'bilateral_grid', or 'ppisp'."
             )
 
+        self.strategy: MCMCStrategy | DefaultStrategy
         if self.cfg.strategy == "mcmc":
             self.strategy = MCMCStrategy(cap_max=self.cfg.cap_max, verbose=False)
         else:
@@ -528,7 +530,9 @@ class Trainer:
                     UserWarning,
                     stacklevel=2,
                 )
-            key_for_grad = "gradient_2dgs" if self.cfg.mode == "2dgs" else "means2d"
+            key_for_grad: Literal["means2d", "gradient_2dgs"] = (
+                "gradient_2dgs" if self.cfg.mode == "2dgs" else "means2d"
+            )
             self.strategy = DefaultStrategy(
                 absgrad=self.cfg.absgrad,
                 key_for_gradient=key_for_grad,
@@ -921,24 +925,24 @@ class Trainer:
         width: int,
         height: int,
         sh_degree: int,
-        means2d_grad_carrier: Optional[Array] = None,
-        gradient_2dgs_carrier: Optional[Array] = None,
-        scales_activated: Optional[Array] = None,
-        opacities_activated: Optional[Array] = None,
-        render_mode_override: Optional[str] = None,
-        distloss_override: Optional[bool] = None,
-        max_isects: Optional[int] = None,
+        means2d_grad_carrier: Array | None = None,
+        gradient_2dgs_carrier: Array | None = None,
+        scales_activated: Array | None = None,
+        opacities_activated: Array | None = None,
+        render_mode_override: str | None = None,
+        distloss_override: bool | None = None,
+        max_isects: int | None = None,
         camera_model: str = "pinhole",
-        radial_coeffs: Optional[Array] = None,
-        tangential_coeffs: Optional[Array] = None,
+        radial_coeffs: Array | None = None,
+        tangential_coeffs: Array | None = None,
         _skip_shN_grad: bool = False,
         _compute_cam_grad: bool = True,
         _has_alpha_grad: bool = True,
-        _means_sh: Optional[Array] = None,
+        _means_sh: Array | None = None,
         _skip_isect_tail: bool = False,
         _defer_sh_bwd: bool = False,
         _packed_slots: tuple[Array, int] | None = None,
-        _active_sh_degree: Optional[Array] = None,
+        _active_sh_degree: Array | None = None,
     ):
         if splats is self.scene.splats and self._bucket_dirty and not self._syncing_bucket:
             self._flush_bucket()
@@ -1367,13 +1371,13 @@ class Trainer:
         target_rgb: Array,
         *,
         sync_loss: bool = True,
-        image_ids: Optional[Array] = None,
-        camera_ids: Optional[Array] = None,
-        depth_points: Optional[Array] = None,
-        depth_values: Optional[Array] = None,
+        image_ids: Array | None = None,
+        camera_ids: Array | None = None,
+        depth_points: Array | None = None,
+        depth_values: Array | None = None,
         camera_model: str = "pinhole",
-        radial_coeffs: Optional[Array] = None,
-        tangential_coeffs: Optional[Array] = None,
+        radial_coeffs: Array | None = None,
+        tangential_coeffs: Array | None = None,
     ) -> dict[str, Any]:
         """Run one forward + backward + optimizer + densification step."""
         height, width = int(target_rgb.shape[-3]), int(target_rgb.shape[-2])
@@ -1426,8 +1430,14 @@ class Trainer:
                 lrs[name] = lr_arr
                 opt_hparams_list.append((name, b1_f, b2_f, float(group["eps"])))
 
-            update_default_stats = is_default and step < self.strategy.refine_stop_iter
-            need_radii_stat = update_default_stats and self.strategy.refine_scale2d_stop_iter > 0
+            update_default_stats = (
+                isinstance(self.strategy, DefaultStrategy) and step < self.strategy.refine_stop_iter
+            )
+            need_radii_stat = (
+                isinstance(self.strategy, DefaultStrategy)
+                and update_default_stats
+                and self.strategy.refine_scale2d_stop_iter > 0
+            )
             use_g2d_grad = is_default and self.cfg.mode == "2dgs"
 
             b = self._bucket
@@ -1635,7 +1645,7 @@ class Trainer:
             aux_key: tuple[Any, ...] | None = None
             aux_config: dict[str, Any] | None = None
             aux_in: tuple[Any, ...] | None = None
-            post_mode: Literal["none", "bilateral_grid", "ppisp"] = self.cfg.post_processing
+            post_mode = self.cfg.post_processing
             if has_aux:
                 use_pose_opt = self.pose_module is not None
                 has_radial = radial_coeffs is not None
@@ -1785,8 +1795,16 @@ class Trainer:
                 dist_loss_weight=eff_dist_w,
                 max_isects=max_isects_for_step,
                 enable_mcmc_noise=is_mcmc,
-                mcmc_noise_t=float(self.strategy.noise_opacity_t) if is_mcmc else 0.005,
-                mcmc_noise_k=float(self.strategy.noise_opacity_k) if is_mcmc else 100.0,
+                mcmc_noise_t=(
+                    float(self.strategy.noise_opacity_t)
+                    if is_mcmc and isinstance(self.strategy, MCMCStrategy)
+                    else 0.005
+                ),
+                mcmc_noise_k=(
+                    float(self.strategy.noise_opacity_k)
+                    if is_mcmc and isinstance(self.strategy, MCMCStrategy)
+                    else 100.0
+                ),
                 aux_key=aux_key,
                 aux_config=aux_config,
                 dynamic_sh_degree=can_dyn_sh,
@@ -1890,7 +1908,7 @@ class Trainer:
                     self._release_synced_arrays(update_default_stats, need_radii_stat)
                 should_refine_default = False
                 should_reset_default = False
-                if is_default and update_default_stats:
+                if isinstance(self.strategy, DefaultStrategy) and update_default_stats:
                     should_refine_default = (
                         step > self.strategy.refine_start_iter
                         and step % self.strategy.refine_every == 0
@@ -1899,7 +1917,11 @@ class Trainer:
                     )
                     should_reset_default = step % self.strategy.reset_every == 0 and step > 0
 
-                if should_reset_default and not should_refine_default:
+                if (
+                    isinstance(self.strategy, DefaultStrategy)
+                    and should_reset_default
+                    and not should_refine_default
+                ):
                     v_clamped = max(1e-6, min(1.0 - 1e-6, float(self.strategy.prune_opa * 2.0)))
                     max_logit = jnp.asarray(
                         np.log(v_clamped / (1.0 - v_clamped)), dtype=jnp.float32
@@ -1941,6 +1963,7 @@ class Trainer:
                             return cap
                         return req
 
+                    assert isinstance(self.strategy, DefaultStrategy)
                     (
                         means_new,
                         scales_new,
@@ -2369,6 +2392,7 @@ class Trainer:
                             self.strategy_state["radii"] = new_radii_stat
                         else:
                             self._dummy_radii_1 = new_radii_stat
+                        assert isinstance(self.strategy, DefaultStrategy)
                         should_refine = (
                             step > self.strategy.refine_start_iter
                             and step % self.strategy.refine_every == 0
@@ -2402,6 +2426,7 @@ class Trainer:
                     self._dummy_count_1 = new_count
                     self._dummy_radii_1 = new_radii_stat
                     if should_refine_mcmc:
+                        assert isinstance(self.strategy, MCMCStrategy)
                         lr_means = self.optimizers["means"].param_groups[0]["lr"]
                         self.strategy.step_post_backward(
                             self.scene.splats,
@@ -2430,7 +2455,7 @@ class Trainer:
             jnp.zeros((C, n, 2), dtype=jnp.float32) if self.cfg.mode == "2dgs" else None
         )
         use_pose_opt = self.pose_module is not None
-        post_mode: Literal["none", "bilateral_grid", "ppisp"] = self.cfg.post_processing
+        post_mode = self.cfg.post_processing
         img_ids_arr = (
             jnp.asarray(image_ids, dtype=jnp.int32).reshape(C)
             if image_ids is not None
@@ -2447,7 +2472,7 @@ class Trainer:
             else jnp.zeros((1, 9), dtype=jnp.float32)
         )
         if post_mode == "bilateral_grid" and self.bilateral_grid is not None:
-            post_params_val: Any = self.bilateral_grid.grids.get_value()
+            post_params_val = self.bilateral_grid.grids.get_value()
         elif post_mode == "ppisp" and self.ppisp is not None:
             post_params_val = self.ppisp.param_dict()
         else:
@@ -2937,12 +2962,12 @@ def train(
     frames: list[Frame],
     points: Array,
     colors: Array,
-    config: Optional[TrainConfig] = None,
+    config: TrainConfig | None = None,
     *,
-    val_frames: Optional[list[Frame]] = None,
-    output_ply: Optional[str | Path] = None,
-    checkpoint_dir: Optional[str | Path] = None,
-    resume_from: Optional[str | Path] = None,
+    val_frames: list[Frame] | None = None,
+    output_ply: str | Path | None = None,
+    checkpoint_dir: str | Path | None = None,
+    resume_from: str | Path | None = None,
     save_steps: Sequence[int] = (),
     eval_steps: Sequence[int] = (),
     log_every: int = 500,

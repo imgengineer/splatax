@@ -13,11 +13,11 @@ from .types import (
 )
 
 __all__ = [
+    "REGISTERED_LIDAR_PROJECTIONS",
+    "REGISTERED_LIDAR_PROJECTION_NAMES",
     "LidarFrame",
     "LidarFrameSet",
     "LidarModel",
-    "REGISTERED_LIDAR_PROJECTIONS",
-    "REGISTERED_LIDAR_PROJECTION_NAMES",
     "RowOffsetStructuredSpinningLidarProjection",
     "SpinningDirection",
     "script_class_name",

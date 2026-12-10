@@ -28,7 +28,7 @@ SH_COMPRESSION_MAP = {
 SH_COMPRESSION_MODE_VALUES = frozenset(SHCompressionMode)
 
 __all__ = [
-    "SHCompressionMode",
     "SH_COMPRESSION_MAP",
     "SH_COMPRESSION_MODE_VALUES",
+    "SHCompressionMode",
 ]

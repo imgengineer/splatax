@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
-
 import jax.numpy as jnp
 from flax import nnx
 from jax import Array
@@ -28,7 +26,7 @@ class DeformNetwork(nnx.Module):
         hidden_dim: int = 64,
         num_layers: int = 3,
         *,
-        rngs: Optional[nnx.Rngs] = None,
+        rngs: nnx.Rngs | None = None,
     ) -> None:
         if num_layers < 1:
             raise ValueError(f"num_layers must be >= 1, got {num_layers}.")
@@ -64,7 +62,7 @@ class DeformNetwork(nnx.Module):
         opacities: Array,
         t: Array,
         plane_features: Array,
-    ) -> Tuple[Array, Array, Array]:
+    ) -> tuple[Array, Array, Array]:
         """Add the predicted deltas to ``means``, ``quats`` and ``opacities``.
 
         The ReLU MLP trunk maps ``plane_features`` ``(N, feature_dim)`` to hidden features,
@@ -122,7 +120,7 @@ class DeformNetwork(nnx.Module):
         opacities: Array,
         t: Array,
         plane_features: Array,
-    ) -> Tuple[Array, Array, Array]:
+    ) -> tuple[Array, Array, Array]:
         return self.forward(means, quats, opacities, t, plane_features)
 
 

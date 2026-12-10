@@ -4549,13 +4549,13 @@ def rasterize_to_indices_in_range_2dgs_pallas(
 
 __all__ = [
     "isect_tiles_sparse_pallas",
-    "rasterize_to_pixels_sparse_pallas",
-    "rasterize_to_indices_in_range_pallas",
-    "rasterize_to_indices_in_range_2dgs_pallas",
-    "rasterize_num_contributing_gaussians_pallas",
-    "rasterize_num_contributing_gaussians_sparse_pallas",
     "rasterize_contributing_gaussian_ids_pallas",
     "rasterize_contributing_gaussian_ids_sparse_pallas",
+    "rasterize_num_contributing_gaussians_pallas",
+    "rasterize_num_contributing_gaussians_sparse_pallas",
+    "rasterize_to_indices_in_range_2dgs_pallas",
+    "rasterize_to_indices_in_range_pallas",
+    "rasterize_to_pixels_sparse_pallas",
     "rasterize_top_contributing_gaussian_ids_pallas",
     "rasterize_top_contributing_gaussian_ids_sparse_pallas",
 ]

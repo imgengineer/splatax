@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
-from typing import Any, Literal, MutableMapping
+from typing import Any, Literal
 
 import jax.numpy as jnp
 import numpy as np
@@ -73,8 +74,8 @@ class DefaultStrategy(Strategy):
 
     def check_sanity(
         self,
-        params: MutableMapping[str, Any],
-        optimizers: MutableMapping[str, Any],
+        params: Mapping[str, Any],
+        optimizers: Mapping[str, Any],
     ) -> None:
         """Check ``params`` and ``optimizers``; call once before the training loop.
 

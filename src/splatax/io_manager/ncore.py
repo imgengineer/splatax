@@ -17,8 +17,9 @@ import importlib
 import json
 import os
 import threading
+from collections.abc import Collection, Sequence
 from pathlib import Path
-from typing import Any, Collection, Literal, Sequence
+from typing import Any, Literal
 
 import grain
 import jax.numpy as jnp

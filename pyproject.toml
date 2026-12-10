@@ -108,9 +108,19 @@ line-length = 100
 src = ["src"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I"]
+select = ["B007", "E4", "E7", "E9", "F", "I", "RUF022", "UP006", "UP007", "UP035", "UP045"]
 
 [tool.coverage.report]
 show_missing = true
 precision = 2
 exclude_also = ["@cute\\.(kernel|jit)", "@dsl_user_op"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+follow_imports = "silent"
+exclude = ["^src/splatax/(pallas|kernels)/"]
+
+[[tool.mypy.overrides]]
+module = ["splatax.pallas.*", "splatax.kernels.*"]
+ignore_errors = true

@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, MutableMapping, Optional
+from collections.abc import Mapping, MutableMapping
+from typing import Any
 
 import jax.numpy as jnp
 
@@ -27,8 +28,8 @@ class DynamicStrategy(DefaultStrategy):
 
     def check_sanity(
         self,
-        params: MutableMapping[str, Any],
-        optimizers: Dict[str, Any],
+        params: Mapping[str, Any],
+        optimizers: Mapping[str, Any],
     ) -> None:
         """Check ``params`` and ``optimizers`` as :class:`~splatax.DefaultStrategy` does.
 
@@ -40,9 +41,9 @@ class DynamicStrategy(DefaultStrategy):
         self,
         scene_scale: float = 1.0,
         num_gaussians: int = 0,
-        device: Optional[object] = None,
+        device: object | None = None,
         init_dynamic: bool = True,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Return the :class:`~splatax.DefaultStrategy` state plus a ``"dynamic_mask"`` entry.
 
         ``"dynamic_mask"`` is a boolean array of shape ``(num_gaussians,)`` filled with
@@ -59,10 +60,10 @@ class DynamicStrategy(DefaultStrategy):
     def step_pre_backward(
         self,
         params: MutableMapping[str, Any],
-        optimizers: Dict[str, Any],
-        state: Dict[str, Any],
+        optimizers: MutableMapping[str, Any],
+        state: dict[str, Any],
         step: int,
-        info: Dict[str, Any],
+        info: dict[str, Any],
     ) -> None:
         """Check that ``info`` contains the ``key_for_gradient`` entry.
 
@@ -71,13 +72,13 @@ class DynamicStrategy(DefaultStrategy):
         """
         super().step_pre_backward(params, optimizers, state, step, info)
 
-    def step_post_backward(
+    def step_post_backward(  # type: ignore[override]
         self,
         params: MutableMapping[str, Any],
-        optimizers: Dict[str, Any],
-        state: Dict[str, Any],
+        optimizers: MutableMapping[str, Any],
+        state: dict[str, Any],
         step: int,
-        info: Dict[str, Any],
+        info: dict[str, Any],
         packed: bool = False,
     ) -> None:
         """Run the :class:`~splatax.DefaultStrategy` update, keeping ``"dynamic_mask"`` aligned.

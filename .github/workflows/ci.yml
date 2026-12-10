@@ -27,6 +27,8 @@ jobs:
         run: uvx ruff check src tests examples
       - name: Ruff format check
         run: uvx ruff format --check src tests examples
+      - name: Type check (mypy)
+        run: uvx mypy src/splatax
       - name: Verify SPDX license headers
         run: |
           python3 - <<'PY'

@@ -134,4 +134,4 @@ def knn_scale_init(
     return jnp.concatenate(chunks, axis=0)
 
 
-__all__ = ["multi_frame_depth_unprojection", "knn_scale_init"]
+__all__ = ["knn_scale_init", "multi_frame_depth_unprojection"]

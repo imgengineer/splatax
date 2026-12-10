@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from typing import Any, Optional
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -35,15 +35,15 @@ class GaussianInferenceScene(Scene):
 
     def __init__(self, id: str) -> None:
         super().__init__(id)
-        self.means_planar: Optional[Array] = None  # [3, N] float32
-        self.qso_packed: Optional[Array] = None  # [N, 8] float16
-        self.colors_packed: Optional[Array] = None  # varies by sh_degree
-        self.sh_degree: Optional[int] = None
-        self.sh_compression_mode: Optional[SHCompressionMode] = None
+        self.means_planar: Array | None = None  # [3, N] float32
+        self.qso_packed: Array | None = None  # [N, 8] float16
+        self.colors_packed: Array | None = None  # varies by sh_degree
+        self.sh_degree: int | None = None
+        self.sh_compression_mode: SHCompressionMode | None = None
         self.num_gaussians: int = 0
         self.component_names: list[str] = []
         self.component_index: Array = jnp.zeros((0,), dtype=_idx_dtype())
-        self._sh_compressed_cache: Optional[tuple[tuple[Any, ...], tuple[Array, Array]]] = None
+        self._sh_compressed_cache: tuple[tuple[Any, ...], tuple[Array, Array]] | None = None
 
     def is_empty(self) -> bool:
         """Return ``True`` if the scene holds no packed Gaussians, as after :meth:`release`."""
@@ -188,6 +188,7 @@ class GaussianInferenceScene(Scene):
                 f"got sh_degree={sh_degree}"
             )
 
+        expected_shape: tuple[int, ...]
         if sh_degree == -1:
             expected_shape = (n_local, 4)
             expected_dtype = jnp.float16
@@ -244,6 +245,11 @@ class GaussianInferenceScene(Scene):
                 raise KeyError(f"'{component}'")
             comp_id = self.component_names.index(component)
 
+        assert (
+            self.means_planar is not None
+            and self.qso_packed is not None
+            and self.colors_packed is not None
+        )
         mask = self.component_index == comp_id
         return {
             "name": self.component_names[comp_id],
@@ -324,7 +330,7 @@ class GaussianInferenceScene(Scene):
             basis_width = math.isqrt(K_sh)
             if basis_width * basis_width != K_sh:
                 raise ValueError(f"colors SH basis dimension must be a perfect square; got {K_sh}")
-            sh_degree_val: Optional[int] = basis_width - 1
+            sh_degree_val: int | None = basis_width - 1
         else:
             sh_degree_val = None
 
@@ -348,7 +354,7 @@ class GaussianInferenceScene(Scene):
         scales: Array,
         opacities: Array,
         colors: Array,
-        sh_degree: Optional[int],
+        sh_degree: int | None,
         sh_compression: str,
         *,
         id: str,
@@ -375,7 +381,7 @@ class GaussianInferenceScene(Scene):
         scales: Array,
         opacities: Array,
         colors: Array,
-        sh_degree: Optional[int],
+        sh_degree: int | None,
         sh_compression: str,
         id: str,
         skip_activation_checks: bool,

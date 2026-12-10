@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import itertools
-from typing import Optional, Sequence, Tuple
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -171,16 +171,16 @@ _DEFAULT_MULTIRES: tuple[int, ...] = (1, 2)
 class HexPlaneField(nnx.Module):
     """Multi-resolution 6-plane decomposition of a 4D ``(x, y, z, t)`` feature field."""
 
-    _SPATIAL_PLANE_IDXS: Tuple[int, ...] = (0, 1, 3)  # xy, xz, yz
-    _TEMPORAL_PLANE_IDXS: Tuple[int, ...] = (2, 4, 5)  # xt, yt, zt
+    _SPATIAL_PLANE_IDXS: tuple[int, ...] = (0, 1, 3)  # xy, xz, yz
+    _TEMPORAL_PLANE_IDXS: tuple[int, ...] = (2, 4, 5)  # xt, yt, zt
 
     def __init__(
         self,
         bounds: float = 1.6,
-        planes_config: Optional[dict] = None,
-        multires: Optional[Sequence[int]] = None,
+        planes_config: dict | None = None,
+        multires: Sequence[int] | None = None,
         *,
-        rngs: Optional[nnx.Rngs] = None,
+        rngs: nnx.Rngs | None = None,
     ) -> None:
         if rngs is None:
             rngs = nnx.Rngs(0)

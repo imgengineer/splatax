@@ -27,10 +27,10 @@ from .schedulers import TwoStageScheduler, TwoStageScheduleStep
 from .trainer import TrainConfig, Trainer, create_splats_from_points, train
 
 __all__ = [
+    "PPISP",
     "BilateralGrid",
     "BucketedSplats",
     "CameraOptModule",
-    "PPISP",
     "PPISPConfig",
     "TrainConfig",
     "Trainer",
