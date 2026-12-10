@@ -183,7 +183,9 @@ class LidarModel(nnx.Module):
         angles as in :meth:`sensor_angles_relative_frame_times`. The iteration is excluded
         from differentiation; the final projection at the solved times is differentiable.
 
-        Points whose angles lie outside the field of view are invalid. Unless
+        Points whose angles lie outside the field of view are invalid. The test is that of
+        :meth:`valid_sensor_angles` with the default ``fov_eps_factor`` of ``4``, whatever
+        factor the model was built with. Unless
         ``return_all_projections=True``, ``sensor_angles``, ``T_sensor_world`` and
         ``timestamps_us`` contain only the valid points, while ``valid_flag`` ``(N,)`` and
         ``valid_indices`` always refer to all input points. Optional fields that are not
@@ -277,10 +279,15 @@ class LidarModel(nnx.Module):
     def _valid_sensor_angles(self, sensor_angles: Array) -> Array:
         proj = self.projection
         rel = self._relative_sensor_angles(sensor_angles)
+        # An azimuth just before the start wraps to just below 2 * pi; accepting it within the
+        # tolerance keeps round-off from rejecting the first column.
         return (
             (rel[:, 0] >= -2.0 * self._fov_eps_rad)
             & (rel[:, 0] <= proj.fov_vert_span_rad + 2.0 * self._fov_eps_rad)
-            & (rel[:, 1] <= proj.fov_horiz_span_rad + 2.0 * self._fov_eps_rad)
+            & (
+                (rel[:, 1] <= proj.fov_horiz_span_rad + 2.0 * self._fov_eps_rad)
+                | (rel[:, 1] >= _TWO_PI - 2.0 * self._fov_eps_rad)
+            )
         )
 
     def valid_sensor_angles(self, sensor_angles: Array) -> Array:
@@ -288,8 +295,10 @@ class LidarModel(nnx.Module):
 
         The elevation must lie within ``fov_vert_span_rad`` below ``fov_vert_start_rad``, and
         the azimuth within ``fov_horiz_span_rad`` of ``fov_horiz_start_rad`` in the spinning
-        direction, with a tolerance of ``2 * fov_eps_factor`` times the ``float32`` machine
-        epsilon. Returns an ``(N,)`` boolean mask.
+        direction. Each of the four bounds, the start of the azimuth range included, has a
+        tolerance of ``2 * fov_eps_factor`` times the ``float32`` machine epsilon, so that
+        round-off does not reject the first or last row or column. Returns an ``(N,)`` boolean
+        mask.
         """
         return self._valid_sensor_angles(sensor_angles)
 

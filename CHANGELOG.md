@@ -37,6 +37,7 @@
 - **`DynamicStrategy` 在 `dynamic_mask` 的长度与高斯数量不符时报错**。以默认的 `num_gaussians=0` 调用 `initialize_state` 后，致密化此前会使 `dynamic_mask` 静默地与高斯失去对应；现 `step_post_backward` 抛出 `ValueError`，并给出应传入的 `num_gaussians`。
 - **`rasterize_to_indices_in_range` 与 `rasterize_to_indices_in_range_2dgs` 在 GPU 上接受任意大的 `range_end`**。Pallas 与 CuTe 后端此前以 32 位整数计算 `range_end * tile_size**2`，因此按 gsplat 文档与测试的用法传入 `2**30` 或 `10**10` 等值时，结果为空或被截断，部分取值还会导致越界读取；现于调用核函数前把区间限制在不改变结果的上界内。`range_start` 为负数时，各后端此前会读取前一个瓦片的数据，现抛出 `ValueError`。
 - `splatax.training.checkpoint.__all__` 不再导出私有函数 `_restore_optax_adam_state`。
+- **`LidarModel.valid_sensor_angles` 在方位角起点处同样留有容差**。模型层的视场检查此前只在另外三条边界上留有 `2 * fov_eps_factor` 倍 `float32` 机器精度的容差，舍入误差因此使传感器自身第 0 列的部分元素落在视场之外；现方位角起点也留有相同的容差。在默认的 `fov_eps_factor` 下，模型层与 `world_points_to_sensor_angles_shutter_pose` 所用的检查接受相同的角度。gsplat 1.6.0 的模型层检查在起点处不留容差。
 
 ### 文档
 - 中英文 README、更新日志、Sphinx 文档与评测报告统一改为正式书面语，同步中英文内容并统一术语。

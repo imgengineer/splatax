@@ -233,3 +233,46 @@ def test_lidar_model_and_frames():
     )
     assert sparse_frame.is_sparse and sparse_frame.n_points == 10
     assert "elongation" in sparse_frame.optional_properties
+
+
+def test_lidar_fov_tolerance_at_azimuth_start():
+    tol = 2.0 * 4.0 * float(jnp.finfo(jnp.float32).eps)  # default fov_eps_factor of 4
+    dyn = DynamicPose.from_static_pose(_identity_pose())
+    rows, cols = jnp.meshgrid(jnp.arange(8), jnp.arange(16), indexing="ij")
+    elements = jnp.stack([rows.ravel(), cols.ravel()], axis=-1).astype(jnp.int32)
+    for direction, h_start in (
+        (SpinningDirection.CLOCKWISE, 0.5),
+        (SpinningDirection.COUNTERCLOCKWISE, -0.5),
+    ):
+        sgn = 1.0 if direction == SpinningDirection.COUNTERCLOCKWISE else -1.0
+        proj = RowOffsetStructuredSpinningLidarProjection(
+            row_elevations_rad=jnp.linspace(0.25, -0.25, 8, dtype=jnp.float32),
+            column_azimuths_rad=jnp.linspace(h_start, h_start + sgn, 16, dtype=jnp.float32),
+            row_azimuth_offsets_rad=jnp.zeros((0,), dtype=jnp.float32),
+            fov_vert_start_rad=0.25,
+            fov_vert_span_rad=0.5,
+            fov_horiz_start_rad=h_start,
+            fov_horiz_span_rad=1.0,
+            spinning_direction=direction,
+            has_row_offsets=False,
+        )
+        lidar = LidarModel(proj)
+        # Round-off in the angle -> ray -> angle round trip used to place the first column just
+        # before the azimuth start, where the model rejected it.
+        rays = lidar.elements_to_sensor_rays(elements)
+        fwd = lidar.sensor_rays_to_sensor_angles(rays, return_valid_flag=True)
+        assert bool(jnp.all(fwd.valid_flag))
+        # The model and the inverse projection accept the same angles.
+        world = lidar.elements_to_world_rays_shutter_pose(elements, dyn).world_rays
+        points = world[:, :3] + world[:, 3:] * 10.0
+        inv = lidar.world_points_to_sensor_angles_shutter_pose(
+            points, dyn, return_valid_flag=True, return_all_projections=True
+        )
+        assert bool(jnp.all(inv.valid_flag))
+        assert bool(jnp.all(lidar.valid_sensor_angles(inv.sensor_angles)))
+        # Within the tolerance before the start an azimuth is inside the field of view, and
+        # well before it outside.
+        before = jnp.array(
+            [[0.0, h_start - sgn * 0.5 * tol], [0.0, h_start - sgn * 1e-3]], dtype=jnp.float32
+        )
+        assert lidar.valid_sensor_angles(before).tolist() == [True, False]

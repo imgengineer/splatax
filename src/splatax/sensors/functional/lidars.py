@@ -233,7 +233,14 @@ def inverse_project_spinning_lidar(
     return_timestamps: bool = False,
     allow_device_transfer: bool = False,
 ) -> WorldPointsToSensorAnglesReturn:
-    """Inverse-project ``(N, 3)`` world points to spinning-LiDAR ``[elevation, azimuth]``."""
+    """Inverse-project ``(N, 3)`` world points to spinning-LiDAR ``[elevation, azimuth]``.
+
+    ``valid_flag`` marks the solved angles inside the field of view. Each of the four bounds of
+    the field of view, the start of the azimuth range included, has a fixed tolerance of
+    ``8`` times the ``float32`` machine epsilon, which equals the tolerance of
+    :meth:`~splatax.sensors.models.LidarModel.valid_sensor_angles` at its default
+    ``fov_eps_factor`` of ``4``.
+    """
     del (
         allow_device_transfer,
         stop_mean_relative_time_error,
