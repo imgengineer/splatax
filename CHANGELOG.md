@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-10
+
 ### 新增
 - **逐位可复现的 3DGS 梯度**：`rasterization()` 与 `rasterize_to_pixels()` 新增 `deterministic=True` 参数，`TrainConfig` 新增 `deterministic` 字段，`splatax-train` 与 `examples/simple_trainer.py` 新增 `--deterministic` 选项。
   - Pallas 光栅化反向不再使用浮点原子加法累加梯度。每个瓦片-高斯相交对将其梯度写入按高斯分段的缓冲区中的一行，再由归约核函数按固定顺序对各段求和；背景颜色梯度先逐瓦片求部分和，再按固定顺序求和。
@@ -19,16 +21,23 @@
   - `test_orbax_checkpoint_save_and_resume_exact_parity` 改为在确定性模式下训练并逐位比较参数；此前该测试因原子加法的不确定性而间歇性失败。
 
 ### 性能优化
-- **Pallas Mosaic GPU 核函数：面向 Hopper / Blackwell 的 L2 局部性、占用率与 PDL 优化**（`87d041d`）：
+- **Pallas Mosaic GPU 核函数：面向 Hopper / Blackwell 的 L2 局部性、占用率与 PDL 优化**：
   - `_mgpu`：新增 `mgpu_planar_snake_2d` 瓦片调度、`mgpu_call` 中适用于 Hopper 及更新架构的 PDL（Programmatic Dependent Launch，`griddepcontrol`）封装、非 FTZ 的 `sqrt.approx`，以及 `v2` f32/i32 存储。
   - 球谐函数：内联单相机情形的 `o_cam = -R^T @ t`；前向加载不再使用 evict-first `.cs` 提示，并优先采用 32 字节对齐的 Blackwell 256-bit `ld.global.v8.f32`（Hopper 回退为 128 线程 1D TMA）；反向保留 256 线程 `.cs` 流式加载。预热后 SH3 前向约加速 1.9×，前向 + 反向约加速 1.33×。
   - 投影：将 2DGS 前向 / 反向与 UT 针孔投影分别融合为单个 `inline_mgpu` 核函数，加入提前裁剪与向量化加载 / 存储；通过统一相机参数外提及重算 `Q` 与 `P^T @ Sigma` 降低 3DGS 反向的寄存器压力（不求相机梯度时 72 → 64 个寄存器，求相机梯度时 91 → 88 个）。
   - UT 投影：按需计算卷帘快门的 `pose0` / `pose1` 旋转，并在线累积平移后的 UT 矩（鱼眼 + 卷帘快门：120 → 104 个寄存器）；外提不透明度提前跳过判断，折叠常量除法，以 `rsqrt` 替代 `sqrt` + `divf`，并引入 FMA、`v2` 存储与 PDL。
   - 光栅化器（3DGS、2DGS、Eval3D）、压缩推理与融合损失：引入 planar-snake 瓦片调度、PDL、Blackwell `v8` AoS 打包存储、`chunk=64` 的双缓冲 `macro16`、FMA、矩形裁剪中的近似 `rcp` / `sqrt`，以及驻留 L2 的融合损失梯度（3DGS 光栅化反向：72 → 68 个寄存器）。
   - LiDAR、稀疏瓦片、瓦片相交与 `SelectiveAdam`：消除 LiDAR 中的 `divf` 常量，将 LiDAR 初始化升级为 Blackwell `v8` 访存、四元数预取升级为 `v4`，稀疏反向中的 `1/(1-alpha)` 改用 `rcp.approx`，稀疏 `means2d` 预取向量化为 `v2`，在密集贡献高斯查询中启用 planar-snake 调度，并启用 PDL。
+- **Pallas Mosaic GPU 核函数进一步微调**：SH 前向新增 `cp.async` gather 与 `sh0` 预取；3DGS 投影预计算裁剪范围并拆分梯度 warp 归约；融合 2DGS 与 Eval3D 光栅化核函数引入逐 warp 裁剪；PDL `launch_dependents` 提前至 `griddepcontrol.wait` 之后立即触发；外提 `SelectiveAdam` 参数加载并在共享内存中暂存 Phase 4 均值。
+- **Pallas 编译耗时回退修复与 eager `mgpu_call` 缓存**：在 `_fixed_order_sum` 中每 3 层两两归约插入 `jax.lax.optimization_barrier`（结果逐位一致，消除 XLA 指数级树融合编译膨胀），并对顶层长度大于 8 的 eager 归约启用 JIT 封装；移除 CTA 无条件覆写槽位处的冗余输出预清零；仅在 `aliases` 非空时用 `sequential_vmap` 包装 `mgpu_call`；在 `mgpu_call` 中为具体数组的 eager 调用新增有界 LRU 缓存（`maxsize=256`）。
+- **零拷贝 `fori_loop` 基数排序核函数复用与融合辅助 `Trainer` 训练步**：`_radix_sort_pairs_pallas` 改用无交换 4-ref ping-pong carry（4 遍排序固定发射 3 个 custom call，3DGS 端到端含损失编译耗时降低约 20.7%）；在 `use_jit=True, packed=False` 下，将 `DefaultStrategy` / `MCMCStrategy` 启用 `bilateral_grid`、`ppisp`、`pose_opt`、`depth_loss` 或非针孔相机模型的辅助 `Trainer.train_step` 路径接入 `build_compiled_train_step`。
+- **融合 Pallas Mosaic GPU 后处理核函数（`bilateral_grid` 与 `ppisp`）**：新增 `splatax.pallas.post_process`，在 `bilateral_grid` 反向中以 warp 级活跃亮度切片归约（`redux.sync.or.b32` + `shfl_bfly`）消除 `L <= 16` 时的共享内存原子争用，并通过 `_fixed_order_sum` 提供逐位确定性的 FP32 `ppisp` 前/反向核函数。在 RTX 5090（300k 高斯 @ 1280×720）上，`Trainer` 端到端单步耗时：`bilateral_grid` 由 `3.405 ms` 降至 `1.492 ms`（**2.28×**），`ppisp` 由 `1.614 ms` 降至 `1.328 ms`（**1.22×**）。
+- **`packed=True` 模式的 `nnz` 容量分桶与 JIT 训练步**：Pallas 3DGS / 2DGS 投影新增 `count_only` 与 `packed_slots`（含尾部清零、`is_new` 相邻槽位守卫以及多相机 `deterministic=True` 下的逐相机槽位切片与形状校验），复用 `_get_aux_jit_fn` 与几何增长的 `nnz` 容量分桶。在 RTX 5090（300k 高斯 @ 1280×720、移动相机）上，packed 3DGS 中位单步耗时由约 `1,618.4 ms` 降至 `3.866 ms`（2DGS 为 `4.235 ms`）。
+- **`examples/simple_trainer.py` 非打包路径形状缓存 JIT**：为 `effective_packed=False` 新增容量为 8 的 LRU `jax.jit` 缓存，拆分 `(sh0, shN)` 颜色输入并支持 `max_isects` 溢出动态扩容（`--max_steps 100` 冷启动墙钟耗时由 `20.47 s` 降至 `1.92 s`，加速 **10.66×**）。
 - **`SelectiveAdam.step` 不再逐次重新编译 Pallas 核函数**：在 Pallas 后端上，`SelectiveAdam.step` 以 eager 方式调用 Pallas 核函数，每次调用都要重新追踪并编译该核函数，主机耗时约 13 ms。`Trainer` 的通用训练步（启用后处理、`pose_opt`、深度损失或非针孔相机模型等情形）与示例训练脚本每步对每个高斯参数各调用一次；对于六个参数，每步约有 80 ms 耗费在主机端。现改为经 `jax.jit` 缓存后调用，每种形状只编译一次；CuTe 与纯 JAX 后端不会逐次重新编译，仍以 eager 方式调用。通用训练步还将瓦片-高斯交集溢出标志的读取移至训练步末尾，使主机在设备执行前向与反向传播期间即可提交随后的参数更新。Adam 更新结果与此前逐位一致。在 RTX 5090 上以 1280×720 分辨率、启用双边网格训练 30 万个高斯时，每个训练步的主线程 CPU 时间由约 90 ms 降至约 3 ms；在 GPU 同时运行其他任务的条件下，每步墙钟时间由约 100 ms 降至约 12 ms。
 
 ### 修复
+- **`jax.vmap` 与 `shard_map(check_vma=True)` 兼容性**：修复 Pallas Mosaic GPU、CuTe DSL 与纯 JAX 三套后端在 `jax.vmap` 与 `shard_map(check_vma=True)` 变换下的多处兼容问题。
 - **相机梯度与融合 L1+SSIM 损失值不再依赖原子加法的执行顺序**。3DGS 投影反向与 SH 反向改为按块写出相机梯度的部分和，融合损失核函数改为每个瓦片写出一份部分损失，再按固定顺序求和，与是否设置 `deterministic=True` 无关。packed 投影此前把每个高斯的相机梯度逐一原子加到同一个 float 上：30 万个高斯时，其相对 float64 参考值的误差为 5.4e-4，现为 7.2e-8。packed 模式下，SH 求值对相机原点的梯度此前由 XLA scatter-add 累加，现同样按固定顺序求和。
 - **安装包不再附带仅限非商业用途的 LiteGS 许可证，所有 Python 源文件均已注明许可证**。`src/splatax/kernels/LICENSE.LiteGS` 已不覆盖任何现有代码：CuTe 融合 L1+SSIM 损失移植自 MIT 许可的 fused-ssim 核函数（AMD-Ecosystem 分支，提交 `d3213b4`），其许可声明保留在 `LICENSE.fused_ssim` 中；改编自 LiteGS 的代码已在 v0.1.0 之前移除。仓库中的所有 Python 文件现均带有 SPDX 版权与许可证声明；包含 `gsplat` 模块代码或文本的文件按 Apache-2.0 的要求保留相应模块的版权声明。
 - **`FusedGaussianLosses` 不再把 `(N, 1)` 的密度广播为 `(N, N)`**。传入可见性时，`(N, 1)` 形状的密度此前与 `(N,)` 形状的可见性相乘，得到 `(N, N)` 的结果；现按 `gaussian_density_reg` 的方式调整可见性的形状，结果保持 `(N, 1)`。
@@ -41,11 +50,14 @@
 
 ### 文档
 - 中英文 README、更新日志、Sphinx 文档与评测报告统一改为正式书面语，同步中英文内容并统一术语。
-- 明确 `splatax` 为独立实现，其公开 API 参考 `gsplat` 设计；文档将 `gsplat 1.6.0` 表述为 API 参考与性能对照基线，不再称其为上游项目。移除 README 中的“贡献、引用与开源许可”一节。
+- 明确 `splatax` 为独立实现，其公开 API 参考 `gsplat` 设计；文档将 `gsplat 1.6.0` 表述为 API 参考与性能对照基线，不再称其为上游项目。
+- 补齐公开 `__all__` 符号的 API 文档登记与 docstring（由 `tests/test_api_docs_coverage.py` 校验），并完善开源仓库规范文件（`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、`CITATION.cff`、GitHub Issue / PR 模板，以及中英双语 Sphinx 开发者与架构指南 `developer.rst`）；在 `pyproject.toml` 与中英文 README 中补充 GitHub Pages 在线文档、贡献指南、许可证、依赖透明度与引用链接。
+- 刷新 `v0.1.2` 在同一台 RTX 5090 上对照 `gsplat 1.6.0` 的微基准测试与完整 70 组 Mip-NeRF 360 评测结果：63 次有效 30k 运行纯训练总耗时 **2.57 h vs 6.52 h**（总体加速 **2.53×**）；默认 3DGS 为 `2m29s` / `2.99 GB`（`-35.1%` vs `gsplat 1.6.0`，`-67%` vs Inria 3DGS）/ `29.21 dB` / `0.879 SSIM`；`mcmc (3 mill)` 达 `29.99 dB` / `0.895 SSIM`；2DGS 无正则化由 `184.5 s` 提速至 `162.3 s`（相对 `gsplat 1.6.0` 加速 **2.75×**），带正则化由 `191.8 s` 提速至 `169.7 s`。
 - 更正测试数量（完整 GPU 测试套件 360 项；CPU 子集 192 项，其中 21 项仅限 GPU 的核函数回归测试在 CPU 上自动跳过）、3DGS 论文标题、README 中对 v0.1.0 后端优先级的描述、`splatax-profile` 的用法与用途、`splatax-view` 支持的显示模式、`rasterization()` 中 `packed` 参数的默认值、`examples/av_trainer.py --ckpt` 示例、`DeformNetwork` 的输出项、Grain 数据管线的适用范围、Orbax 检查点为同步保存、评测报告中的逐场景加速区间，并注明 `32b` / `16b` SH 压缩为有损量化；修复若干未能正确渲染的行内代码与粗体标记。
 
 ### 打包与 CI
 - GitHub Actions CI 的 CPU 测试子集改为在 Python 3.12 与 3.13 上分别运行，并使用 `pytest-cov` 统计语句与分支覆盖率；覆盖率写入作业摘要（job summary），`coverage.xml` 与 HTML 报告以 artifact 形式上传。README 补充了完整测试套件与 CPU 测试子集的覆盖率。
+- 在 GitHub Actions CI 中新增全部受追踪 Python 文件的 SPDX 许可证文件头校验，以及 `uv build` 产物的许可证随包与无杂项文件校验（禁止包含 `.git`、`__pycache__`、`.DS_Store`、`._*`）。
 - PyPI 分类标签由 `Operating System :: OS Independent` 改为 `Operating System :: POSIX :: Linux`，与 CI 实际测试的平台一致。
 
 ## [0.1.1] - 2026-12-06

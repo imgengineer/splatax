@@ -1,0 +1,81 @@
+cff-version: 1.2.0
+message: "If you use splatax in your research or software, please cite it using this metadata."
+title: "splatax: Differentiable Gaussian Splatting in JAX with Pallas Mosaic GPU and CuTe DSL Kernels"
+type: software
+version: "0.1.2"
+date-released: "2026-12-10"
+license: Apache-2.0
+repository-code: "https://github.com/imgengineer/splatax"
+url: "https://imgengineer.github.io/splatax/"
+abstract: >-
+  splatax is an open-source differentiable Gaussian splatting library for JAX and
+  Flax NNX supporting 3DGS, 2DGS, 3DGUT / Eval3D, dynamic 4DGS, and spinning
+  LiDAR. Its public API is compatible with gsplat 1.6.0, and every operator runs
+  under jax.jit across three mutually independent backends: Pallas Mosaic GPU
+  (Hopper/Blackwell), NVIDIA CUTLASS CuTe DSL (pre-Hopper NVIDIA GPUs), and a
+  portable Pure JAX reference backend for CPU and float64 execution.
+authors:
+  - name: "splatax contributors"
+    alias: "ImgEngineer"
+    email: "214266631+imgengineer@users.noreply.github.com"
+    website: "https://github.com/imgengineer/splatax"
+keywords:
+  - gaussian-splatting
+  - 3dgs
+  - 2dgs
+  - 3dgut
+  - 4dgs
+  - lidar
+  - jax
+  - flax
+  - pallas
+  - cutlass
+  - cute-dsl
+  - differentiable-rendering
+references:
+  - type: article
+    title: "3D Gaussian Splatting for Real-Time Radiance Field Rendering"
+    authors:
+      - family-names: "Kerbl"
+        given-names: "Bernhard"
+      - family-names: "Kopanas"
+        given-names: "Georgios"
+      - family-names: "Leimkühler"
+        given-names: "Thomas"
+      - family-names: "Drettakis"
+        given-names: "George"
+    journal: "ACM Transactions on Graphics"
+    volume: 42
+    issue: 4
+    year: 2023
+  - type: article
+    title: "gsplat: An Open-Source Library for Gaussian Splatting"
+    authors:
+      - family-names: "Ye"
+        given-names: "Vickie"
+      - family-names: "Li"
+        given-names: "Ruilong"
+      - family-names: "Kerr"
+        given-names: "Justin"
+      - family-names: "Turkulainen"
+        given-names: "Matias"
+      - family-names: "Yi"
+        given-names: "Brent"
+      - family-names: "Pan"
+        given-names: "Zhuoyang"
+      - family-names: "Seiskari"
+        given-names: "Otto"
+      - family-names: "Ye"
+        given-names: "Jianbo"
+      - family-names: "Hu"
+        given-names: "Jeffrey"
+      - family-names: "Tancik"
+        given-names: "Matthew"
+      - family-names: "Kanazawa"
+        given-names: "Angjoo"
+    journal: "Journal of Machine Learning Research"
+    volume: 26
+    issue: 34
+    start: 1
+    end: 17
+    year: 2025

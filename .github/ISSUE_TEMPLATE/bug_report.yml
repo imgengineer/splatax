@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report an unexpected error, numerical mismatch, or regression in splatax.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Concise summary of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducible Example
+      description: Self-contained script or command that triggers the issue (synthetic inputs preferred when possible).
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error Output / Traceback
+      render: text
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Execution Backend (`SPLATAX_BACKEND`)
+      options:
+        - auto
+        - pallas
+        - cute
+        - jax (CPU / float64)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - splatax version: 0.1.2
+        - OS: Ubuntu 24.04 (Linux x86_64)
+        - Python: 3.12.x
+        - JAX: 0.12.x
+        - CUDA / Driver:
+        - GPU model (or CPU):
+    validations:
+      required: true

@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation (English)
+    url: https://imgengineer.github.io/splatax/en/
+    about: Installation guides, tutorials, developer guide, benchmarks, and full API reference.
+  - name: 在线文档（简体中文）
+    url: https://imgengineer.github.io/splatax/
+    about: 安装指南、使用示例、开发者文档、评测报告与完整 API 参考。
+  - name: Contributing Guide
+    url: https://github.com/imgengineer/splatax/blob/main/CONTRIBUTING.md
+    about: Repository layout, coding standards, tests, and pull request workflow.

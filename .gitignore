@@ -18,3 +18,8 @@ htmlcov/
 output/
 results/
 docs/_build/
+
+# OS-generated metadata files
+.DS_Store
+._*
+Thumbs.db

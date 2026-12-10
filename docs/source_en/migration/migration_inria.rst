@@ -20,9 +20,9 @@ Inria Compatibility Wrappers
 Benefits of Migrating to ``splatax``
 ------------------------------------
 
-* **Up to 66% Lower Peak GPU Memory**: On the Mip-NeRF 360 30k default-settings benchmark,
-  the mean peak GPU memory of ``splatax v0.1.1`` is **3.00 GB**, **35.0% lower** than
-  ``gsplat 1.6.0`` on the same GPU (4.61 GB) and **66% lower** than Inria 3DGS (8.95 GB;
+* **Up to 67% Lower Peak GPU Memory**: On the Mip-NeRF 360 30k default-settings benchmark,
+  the mean peak GPU memory of ``splatax v0.1.2`` is **2.99 GB**, **35.1% lower** than
+  ``gsplat 1.6.0`` on the same GPU (4.61 GB) and **67% lower** than Inria 3DGS (8.95 GB;
   see :doc:`../tests/eval`).
 * **Pure Python + JAX End-to-End**: No C++/NVCC extension compilation is required; both
   Pallas Mosaic GPU (selected automatically on Hopper/Blackwell ``sm_90+``) and NVIDIA

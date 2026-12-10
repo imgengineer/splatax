@@ -27,6 +27,20 @@ jobs:
         run: uvx ruff check src tests examples
       - name: Ruff format check
         run: uvx ruff format --check src tests examples
+      - name: Verify SPDX license headers
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess, sys
+          files = subprocess.check_output(["git", "ls-files", "*.py"], text=True).splitlines()
+          missing = [
+              f for f in files
+              if "SPDX-License-Identifier" not in pathlib.Path(f).read_text(encoding="utf-8")[:400]
+          ]
+          if missing:
+              print("Missing SPDX-License-Identifier header:", *missing, sep="\n  ", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified SPDX headers on {len(files)} Python files.")
+          PY
 
   cpu-tests:
     name: CPU Fallback Test Suite (Python ${{ matrix.python-version }})
@@ -104,4 +118,29 @@ jobs:
       - name: Build sdist and wheel
         run: uv build
       - name: Verify artifacts
-        run: ls -lh dist/
+        run: |
+          ls -lh dist/
+          python3 - <<'PY'
+          import glob, pathlib, sys, tarfile, zipfile
+          sdists = glob.glob("dist/*.tar.gz")
+          wheels = glob.glob("dist/*.whl")
+          assert len(sdists) == 1 and len(wheels) == 1, (sdists, wheels)
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+          rel = [n.split("/", 1)[1] for n in names if "/" in n]
+          for req in ("LICENSE", "src/splatax/kernels/LICENSE.fused_ssim"):
+              assert req in rel, f"Missing {req} in {sdists[0]}"
+          bad = [
+              n for n in names
+              if any(p in (".git", "__pycache__", ".DS_Store") or p.startswith("._") for p in pathlib.PurePosixPath(n).parts)
+          ]
+          assert not bad, f"Unexpected extraneous files in sdist: {bad}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              wnames = zf.namelist()
+          wbad = [
+              n for n in wnames
+              if any(p in (".git", "__pycache__", ".DS_Store") or p.startswith("._") for p in pathlib.PurePosixPath(n).parts)
+          ]
+          assert not wbad, f"Unexpected extraneous files in wheel: {wbad}"
+          print(f"Verified clean artifacts: {len(names)} sdist entries, {len(wnames)} wheel entries.")
+          PY

@@ -35,19 +35,19 @@ and is compatible with ``gsplat 1.6.0``. Key features:
   ``SPLATAX_BACKEND=auto|pallas|cute|jax`` environment variable.
 
 * **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
-  30k steps, lossless PNG), ``splatax v0.1.1`` trains **2.48× faster overall** than
-  ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam; **2.63 h vs. 6.52 h** of pure
+  30k steps, lossless PNG), ``splatax v0.1.2`` (Pallas backend) trains **2.53× faster
+  overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam; **2.57 h vs. 6.52 h** of pure
   training time across 63 valid runs). The default 3DGS configuration reaches
-  **29.20 dB PSNR / 0.879 SSIM** in **2m32s** (**2.63×**) at
-  **3.00 GB** peak VRAM (**35.0% less** than ``gsplat 1.6.0``'s 4.61 GB, **66% less** than
-  Inria 3DGS's 8.95 GB), while ``mcmc (3M)`` reaches **29.97 dB / 0.895 SSIM**. See
+  **29.21 dB PSNR / 0.879 SSIM** in **2m29s** (**2.68×**) at
+  **2.99 GB** peak VRAM (**35.1% less** than ``gsplat 1.6.0``'s 4.61 GB, **67% less** than
+  Inria 3DGS's 8.95 GB), while ``mcmc (3M)`` reaches **29.99 dB / 0.895 SSIM**. See
   :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
 
-* **Zero-Unpack Compressed Inference (1,800+ FPS)**: ``GaussianInferenceScene`` and
+* **Zero-Unpack Compressed Inference (1,750+ FPS)**: ``GaussianInferenceScene`` and
   ``GaussianInferenceRenderer`` decode FP16 / ``32b`` / ``16b`` YCoCg SH3 bitstreams
   directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL, reaching
-  **1,749–1,844 FPS** (Pallas) and **1,653–1,732 FPS** (CuTe) at 1M Gaussians @ 720p on
-  RTX 5090 (**3.7×** faster than ``gsplat 1.6.0`` ``rasterization()``). See
+  **1,665–1,759 FPS** (Pallas) and **1,647–1,691 FPS** (CuTe) at 1M Gaussians @ 720p on
+  RTX 5090 (up to **3.7×** faster than ``gsplat 1.6.0`` ``rasterization()``). See
   :doc:`examples/large_scale` and :doc:`tests/profile`.
 
 * **Sensor & Modality Coverage**: Supports **3DGS** (:cite:p:`kerbl3Dgaussians`),
@@ -205,6 +205,12 @@ Contents
 
    migration/migration_gsplat
    migration/migration_inria
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Development
+
+   developer
 
 Citations
 ---------

@@ -11,7 +11,7 @@
 * **紧凑平面化与 FP16 打包**：:class:`splatax.scene.GaussianInferenceScene` 将高斯属性组织为平面化 FP32 ``means``、紧凑 FP16 ``(quat, scale, opacity)`` 与缓存的 SH3 比特流（``"none"`` FP16、``"32b"`` 或 ``"16b"`` YCoCg）。
 * **零解包寄存器内解码**：Pallas Mosaic GPU（``splatax.pallas.inference_fused``）与 CuTe DSL（``splatax.kernels.inference_fused``）均在 GPU 寄存器内解码压缩 SH3 比特流，对视锥外被剔除的高斯完全跳过 SH 读取。
 * **两级分层剔除**：当 ``tile_size=8`` 时，启用 ``16x16`` 宏瓦片 → ``4x(8x8)`` 子瓦片的精确凸二次包络剔除与逐 warp 早退机制，并输出 FP16 RGBT 图像帧。
-* **1,800+ FPS 实时吞吐**：在 NVIDIA RTX 5090 上渲染 100 万高斯 @ 720p（``32b`` / ``16b`` SH3 压缩），``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 上可达 **1,749 / 1,785 FPS**\ （``tile_size=16``）与 **1,802 / 1,844 FPS**\ （``tile_size=8``），均高于同一 GPU 上 ``gsplat 1.6.0`` ``GaussianInferenceRenderer`` 的实测值（1,277–1,311 / 1,726–1,794 FPS）。完整多分辨率与压缩档位实测数据见 :doc:`../tests/profile`。
+* **1,750+ FPS 实时吞吐**：在 NVIDIA RTX 5090 上渲染 100 万高斯 @ 720p（``32b`` / ``16b`` SH3 压缩），``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 上可达 **1,665 / 1,696 FPS**\ （``tile_size=16``）与 **1,714 / 1,759 FPS**\ （``tile_size=8``），其中 ``tile_size=16`` 明显高于同一 GPU 上 ``gsplat 1.6.0`` ``GaussianInferenceRenderer`` 的实测值（1,277 / 1,311 FPS），``tile_size=8`` 接近其 1,726 / 1,794 FPS。完整多分辨率与压缩档位实测数据见 :doc:`../tests/profile`。
 
 Python API 示例
 ---------------

@@ -22,9 +22,9 @@ splatax
 
 * **三层独立后端调度**\ （``@jax.jit``）：按 GPU 架构自动选择单一完整后端，不进行跨 GPU 后端的逐算子回退——**Pallas Mosaic GPU**\ （``splatax.pallas``，Hopper / Blackwell ``sm_90+`` 完整算子集）→ **CuTe DSL**\ （``splatax.kernels``，Hopper 之前 NVIDIA GPU 完整算子集）→ **纯 JAX**\ （``splatax._impl``，CPU 与 ``float64`` 参考实现）。运行时可通过环境变量 ``SPLATAX_BACKEND=auto|pallas|cute|jax`` 显式指定。
 
-* **显存与训练效率**：在同一台 NVIDIA RTX 5090（Mip-NeRF 360，7 场景 30k 步、无损 PNG）上，``splatax v0.1.1`` 相对 ``gsplat 1.6.0``\ （启用 ``fused-ssim`` 与 fused Adam）的 **总体加速比为 2.48×**\ （63 次有效运行的纯训练耗时为 **2.63 h vs 6.52 h**），默认 3DGS 达到 **29.20 dB PSNR / 0.879 SSIM**、耗时 **2m32s**\ （**2.63×**）、峰值显存为 **3.00 GB**\ （较 ``gsplat 1.6.0`` 的 4.61 GB 降低 **35.0%**，较 Inria 3DGS 的 8.95 GB 降低 **66%**），``mcmc (3M)`` 达到 **29.97 dB / 0.895 SSIM**。完整的 140 组同一 GPU 对比见 :doc:`tests/eval`。
+* **显存与训练效率**：在同一台 NVIDIA RTX 5090（Mip-NeRF 360，7 场景 30k 步、无损 PNG）上，``splatax v0.1.2``\ （Pallas 后端）相对 ``gsplat 1.6.0``\ （启用 ``fused-ssim`` 与 fused Adam）的 **总体加速比为 2.53×**\ （63 次有效运行的纯训练耗时为 **2.57 h vs 6.52 h**），默认 3DGS 达到 **29.21 dB PSNR / 0.879 SSIM**、耗时 **2m29s**\ （**2.68×**）、峰值显存为 **2.99 GB**\ （较 ``gsplat 1.6.0`` 的 4.61 GB 降低 **35.1%**，较 Inria 3DGS 的 8.95 GB 降低 **67%**），``mcmc (3M)`` 达到 **29.99 dB / 0.895 SSIM**。完整的 140 组同一 GPU 对比见 :doc:`tests/eval`。
 
-* **零解包压缩推理（1,800+ FPS）**：``GaussianInferenceScene`` 与 ``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 与 CuTe DSL 上均可在 GPU 寄存器内解码 FP16 / ``32b`` / ``16b`` YCoCg SH3 比特流，在 RTX 5090 上 100 万高斯 @ 720p 下可达 **1,749–1,844 FPS**\ （Pallas）与 **1,653–1,732 FPS**\ （CuTe），较 ``gsplat 1.6.0`` ``rasterization()`` 加速 **3.7×**。详见 :doc:`examples/large_scale` 与 :doc:`tests/profile`。
+* **零解包压缩推理（1,750+ FPS）**：``GaussianInferenceScene`` 与 ``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 与 CuTe DSL 上均可在 GPU 寄存器内解码 FP16 / ``32b`` / ``16b`` YCoCg SH3 比特流，在 RTX 5090 上 100 万高斯 @ 720p 下可达 **1,665–1,759 FPS**\ （Pallas）与 **1,647–1,691 FPS**\ （CuTe），较 ``gsplat 1.6.0`` ``rasterization()`` 最高加速 **3.7×**。详见 :doc:`examples/large_scale` 与 :doc:`tests/profile`。
 
 * **模态与传感器覆盖**：支持 **3DGS** :cite:p:`kerbl3Dgaussians`、**2DGS** 面元 :cite:p:`huang20242dgs`、**AbsGS** :cite:p:`ye2024absgs`、**Mip-Splatting** 抗锯齿 :cite:p:`yu2024mipsplatting`、**3DGS-MCMC** :cite:p:`kheradmand2024mcmc`、**3DGUT / Eval3D** 畸变与卷帘快门相机 :cite:p:`wu20253dgut`、**旋转式激光雷达**、**动态 4DGS** 以及多卡 ``distributed=True`` 分布式渲染。
 
@@ -166,6 +166,12 @@ splatax
 
    migration/migration_gsplat
    migration/migration_inria
+
+.. toctree::
+   :maxdepth: 1
+   :caption: 开发与贡献
+
+   developer
 
 参考文献
 --------

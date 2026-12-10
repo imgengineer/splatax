@@ -1,6 +1,6 @@
 [project]
 name = "splatax"
-version = "0.1.1"
+version = "0.1.2"
 description = "Differentiable Gaussian Splatting in JAX and Flax NNX with Pallas Mosaic GPU and CuTe DSL kernels and a gsplat-compatible API (2DGS, 3DGS, 3DGUT, 4DGS, LiDAR)"
 readme = "README_EN.md"
 license = "Apache-2.0"
@@ -55,8 +55,9 @@ dependencies = [
 Homepage = "https://github.com/imgengineer/splatax"
 Repository = "https://github.com/imgengineer/splatax"
 Issues = "https://github.com/imgengineer/splatax/issues"
-Documentation = "https://github.com/imgengineer/splatax#readme"
-Changelog = "https://github.com/imgengineer/splatax/blob/main/CHANGELOG.md"
+Documentation = "https://imgengineer.github.io/splatax/"
+Changelog = "https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md"
+Releases = "https://github.com/imgengineer/splatax/releases"
 
 [project.optional-dependencies]
 ncore = [

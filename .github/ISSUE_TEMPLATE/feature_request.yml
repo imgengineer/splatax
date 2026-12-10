@@ -1,0 +1,24 @@
+name: Feature Request
+description: Propose a new feature, operator, camera model, or documentation improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation / Use Case
+      description: Describe the workflow or problem this change would address.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Interface or Behavior
+      description: Outline the expected API signature, backend scope (Pallas / CuTe / Pure JAX), and any compatibility considerations with gsplat 1.6.0.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any existing workarounds or alternative designs.
