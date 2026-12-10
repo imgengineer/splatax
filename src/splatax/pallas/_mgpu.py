@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import enum
 import functools
+import types
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -13,6 +16,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from jax._src import core as _jax_core
+from jax._src.interpreters import ad as _jax_ad
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.pallas import mosaic_gpu as plgpu
@@ -27,6 +32,107 @@ _GRID_AXIS_NAMES = ("gx", "gy", "gz")
 _REF_RO = plgpu.RefType(write=False)
 _REF_WO = plgpu.RefType(read=False)
 _REF_RW = plgpu.RefType()
+_UNCACHEABLE = object()
+_EAGER_CACHE_MAXSIZE = 256
+_EAGER_KERNEL_CACHE: OrderedDict[Any, Callable[..., Any]] = OrderedDict()
+_FREEZABLE_ATOMS = (
+    type(None),
+    bool,
+    int,
+    float,
+    complex,
+    str,
+    bytes,
+    type,
+    np.dtype,
+    enum.Enum,
+    jax.ShapeDtypeStruct,
+    type(plgpu.SMEM),
+    type(plgpu.SMEM((1,), jnp.float32)),
+    type(plgpu.Barrier()),
+    plgpu.CompilerParams,
+    plgpu.RefType,
+)
+
+
+def _freeze_cache_key(obj: Any, seen: set[int]) -> Any:
+    """Build a structural hashable key for an eager ``mgpu_call`` closure or launch spec."""
+    if isinstance(obj, _FREEZABLE_ATOMS):
+        if isinstance(obj, float) and np.isnan(obj):
+            return (float, "nan")
+        try:
+            hash(obj)
+        except TypeError:
+            return _UNCACHEABLE
+        return (type(obj), obj)
+    obj_id = id(obj)
+    if obj_id in seen:
+        return _UNCACHEABLE
+    if isinstance(obj, (tuple, list)):
+        seen.add(obj_id)
+        items = []
+        for elem in obj:
+            frozen = _freeze_cache_key(elem, seen)
+            if frozen is _UNCACHEABLE:
+                seen.remove(obj_id)
+                return _UNCACHEABLE
+            items.append(frozen)
+        seen.remove(obj_id)
+        return (type(obj), tuple(items))
+    if isinstance(obj, (set, frozenset)):
+        seen.add(obj_id)
+        items = []
+        for elem in obj:
+            frozen = _freeze_cache_key(elem, seen)
+            if frozen is _UNCACHEABLE:
+                seen.remove(obj_id)
+                return _UNCACHEABLE
+            items.append(frozen)
+        seen.remove(obj_id)
+        return (type(obj), frozenset(items))
+    if isinstance(obj, dict):
+        seen.add(obj_id)
+        pairs = []
+        for k, v in obj.items():
+            fk = _freeze_cache_key(k, seen)
+            fv = _freeze_cache_key(v, seen)
+            if fk is _UNCACHEABLE or fv is _UNCACHEABLE:
+                seen.remove(obj_id)
+                return _UNCACHEABLE
+            pairs.append((fk, fv))
+        seen.remove(obj_id)
+        try:
+            return (dict, tuple(sorted(pairs)))
+        except TypeError:
+            return (dict, frozenset(pairs))
+    if isinstance(obj, types.FunctionType):
+        seen.add(obj_id)
+        defaults = _freeze_cache_key(obj.__defaults__, seen)
+        kwdefaults = _freeze_cache_key(obj.__kwdefaults__, seen)
+        cells = []
+        for cell in obj.__closure__ or ():
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                cells.append(("empty_cell",))
+                continue
+            frozen = _freeze_cache_key(val, seen)
+            if frozen is _UNCACHEABLE:
+                seen.remove(obj_id)
+                return _UNCACHEABLE
+            cells.append(frozen)
+        seen.remove(obj_id)
+        if defaults is _UNCACHEABLE or kwdefaults is _UNCACHEABLE:
+            return _UNCACHEABLE
+        return (
+            types.FunctionType,
+            obj.__code__,
+            id(obj.__globals__),
+            defaults,
+            kwdefaults,
+            tuple(cells),
+        )
+    return _UNCACHEABLE
 
 
 def _scalar_from_reg(reg: ir.Value) -> ir.Value:
@@ -719,7 +825,48 @@ def mgpu_call(
         ]
         return results[0] if is_single_out else tuple(results)
 
-    return jax.custom_batching.sequential_vmap(caller)  # under vmap, launch once per element
+    # pl.run_state (used for input_output_aliases) has no vmap batching rule in JAX 0.12.1;
+    # non-aliased plgpu.kernel calls batch natively without a custom_vmap wrapper.
+    dispatch = jax.custom_batching.sequential_vmap(caller) if aliases else caller
+
+    def _maybe_cached_eager(*args: Array) -> Any:
+        trace = _jax_core.trace_ctx.trace
+        if not isinstance(trace, (_jax_core.EvalTrace, _jax_ad.LinearizeTrace)) or any(
+            isinstance(a, jax.core.Tracer) for a in args
+        ):
+            return dispatch(*args)
+        # Outside jax.jit, eager mpmd_map builds and compiles a fresh pjit on every invocation.
+        # Cache a jitted wrapper keyed on the frozen kernel closure and launch config instead.
+        key = _freeze_cache_key(
+            (
+                kernel_fn,
+                out_specs,
+                is_single_out,
+                tuple(grid),
+                aliases,
+                scratch_tuple,
+                num_threads,
+                uninit_outputs,
+                compiler_params,
+                use_pdl_wait,
+                use_pdl_launch,
+                bool(jax.config.jax_enable_x64),
+            ),
+            set(),
+        )
+        if key is _UNCACHEABLE:
+            return dispatch(*args)
+        jitted = _EAGER_KERNEL_CACHE.get(key)
+        if jitted is None:
+            jitted = jax.jit(caller)
+            _EAGER_KERNEL_CACHE[key] = jitted
+            if len(_EAGER_KERNEL_CACHE) > _EAGER_CACHE_MAXSIZE:
+                _EAGER_KERNEL_CACHE.popitem(last=False)
+        else:
+            _EAGER_KERNEL_CACHE.move_to_end(key)
+        return jitted(*args)
+
+    return _maybe_cached_eager
 
 
 def mgpu_smem_load_scalar(s_ref: Any, idx: Any) -> Array:

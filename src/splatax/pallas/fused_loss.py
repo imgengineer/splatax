@@ -89,10 +89,8 @@ def _single_pass_fused_loss_pallas(
     weight_ssim_py = -0.2 / float(width * height * 3)
     l1_scale_py = 0.8 / float(width * height * 3)
     inv_size_py = 1.0 / float(width * height * 3)
-    loss_zero = jnp.zeros((gy_tiles * gx_tiles,), dtype=jnp.float32)
 
-    def kernel(p_ref, t_ref, l_in_ref, loss_ref, grad_ref, first_sm, second_sm, wloss_sm):
-        del l_in_ref
+    def kernel(p_ref, t_ref, loss_ref, grad_ref, first_sm, second_sm, wloss_sm):
         # 2D L2-friendly snake tiling across (gy_tiles, gx_tiles) maximizes 20-row halo reuse.
         by_arg, bx_arg = mgpu_planar_snake_2d(mgpu_program_id(0), gy_tiles, gx_tiles, tile_width=8)
 
@@ -100,7 +98,7 @@ def _single_pass_fused_loss_pallas(
             arg_types=(
                 plgpu.RefType(write=False),
                 plgpu.RefType(write=False),
-                plgpu.RefType(),
+                plgpu.RefType(read=False),
                 plgpu.RefType(read=False),
                 plgpu.RefType(),
                 plgpu.RefType(),
@@ -544,7 +542,6 @@ def _single_pass_fused_loss_pallas(
             jax.ShapeDtypeStruct((height * width * 3,), jnp.float32),
         ),
         grid=(gy_tiles * gx_tiles,),
-        input_output_aliases={2: 0},
         uninit_outputs=True,
         scratch_types=(
             plgpu.SMEM((first_elems,), jnp.float32),
@@ -555,7 +552,7 @@ def _single_pass_fused_loss_pallas(
         compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
         pdl_wait=True,
         pdl_launch=True,
-    )(pred_1d, tgt_1d, loss_zero)
+    )(pred_1d, tgt_1d)
     return _fixed_order_sum(loss_tiles, axis=0).reshape(1), grad
 
 

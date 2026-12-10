@@ -12,6 +12,28 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from jax._src import core as _jax_core
+
+# Insert an XLA optimization barrier every few pairwise reduction stages. Without it, XLA GPU's
+# fusion heuristic inlines and duplicates the entire slice/add tree for medium reduction lengths
+# (~500–1600 elements), inflating compile time by hundreds of milliseconds per call.
+_FIXED_SUM_BARRIER_STRIDE = 3
+
+
+def _fixed_order_sum_impl(x: Array, axis: int) -> Array:
+    depth = 0
+    while x.shape[axis] > 1:
+        if x.shape[axis] % 2:
+            pad = jnp.zeros_like(jax.lax.slice_in_dim(x, 0, 1, axis=axis))
+            x = jnp.concatenate([x, pad], axis)
+        x = jax.lax.slice_in_dim(x, 0, None, 2, axis) + jax.lax.slice_in_dim(x, 1, None, 2, axis)
+        depth += 1
+        if x.shape[axis] > 1 and depth % _FIXED_SUM_BARRIER_STRIDE == 0:
+            x = jax.lax.optimization_barrier(x)
+    return jax.lax.index_in_dim(x, 0, axis, keepdims=False)
+
+
+_fixed_order_sum_jit = jax.jit(_fixed_order_sum_impl, static_argnames=("axis",))
 
 
 def _fixed_order_sum(x: Array, axis: int) -> Array:
@@ -21,12 +43,12 @@ def _fixed_order_sum(x: Array, axis: int) -> Array:
     kernels that accumulate per-block partial sums instead of adding them atomically reduce the
     partials with this.
     """
-    while x.shape[axis] > 1:
-        if x.shape[axis] % 2:
-            pad = jnp.zeros_like(jax.lax.slice_in_dim(x, 0, 1, axis=axis))
-            x = jnp.concatenate([x, pad], axis)
-        x = jax.lax.slice_in_dim(x, 0, None, 2, axis) + jax.lax.slice_in_dim(x, 1, None, 2, axis)
-    return jax.lax.index_in_dim(x, 0, axis, keepdims=False)
+    norm_axis = axis % x.ndim
+    if x.shape[norm_axis] > 8 and _jax_core.trace_ctx.is_top_level():
+        # Avoid launching and compiling each pairwise level separately during eager execution
+        # (for example packed camera-gradient reductions with tens of thousands of entries).
+        return _fixed_order_sum_jit(x, axis=norm_axis)
+    return _fixed_order_sum_impl(x, norm_axis)
 
 
 def _take_fixed_order(table: Array, idx: Array) -> Array:
@@ -57,6 +79,8 @@ def _take_rows_fixed_order_bwd(res, g: Array):
     table, idx = res
     flat = idx.reshape(-1)
     g_flat = g.reshape(flat.shape[0], 1, *table.shape[1:])
+    if table.shape[0] == 1:
+        return _fixed_order_sum(g_flat, axis=0), None
     hit = flat[:, None] == jnp.arange(table.shape[0], dtype=flat.dtype)
     hit = hit.reshape(*hit.shape, *([1] * (table.ndim - 1)))
     return _fixed_order_sum(jnp.where(hit, g_flat, jnp.zeros_like(g_flat)), axis=0), None

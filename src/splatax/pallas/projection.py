@@ -650,8 +650,12 @@ def _proj_3dgs_bwd_pallas(
     )
     n_ro = len(ro_args)
     n_out = len(out_specs)
+    # Non-empty dense grids unconditionally overwrite every CTA's 12 gvm slots.
+    gvm_needs_zero = is_packed or (B * C == 0) or (N == 0)
     zero_out_indices = [
-        i for i, (name, _) in enumerate(out_specs) if (name == "gvm" or not single_cam)
+        i
+        for i, (name, _) in enumerate(out_specs)
+        if ((name == "gvm" and gvm_needs_zero) or not single_cam)
     ]
     zero_bufs = (
         mgpu_zero_buffers([out_specs[i][1] for i in zero_out_indices]) if zero_out_indices else ()
@@ -1574,15 +1578,18 @@ def _proj_3dgs_bwd_pallas(
         if is_packed:
             # Entries of one camera are not contiguous in general: add each camera's slots.
             part = gvm.reshape(-1, 12)[:nnz]
-            cam = (b_ids_a * C + c_ids_a).astype(jnp.int32)[:nnz]
-            gvm = jnp.stack(
-                [
-                    _fixed_order_sum(jnp.where((cam == c)[:, None], part, 0.0), axis=0)
-                    if nnz > 0
-                    else jnp.zeros((12,), jnp.float32)
-                    for c in range(bc_count)
-                ]
-            )
+            if nnz == 0:
+                gvm = jnp.zeros((bc_count, 12), jnp.float32)
+            elif bc_count == 1:
+                gvm = _fixed_order_sum(part, axis=0)[None]
+            else:
+                cam = (b_ids_a * C + c_ids_a).astype(jnp.int32)[:nnz]
+                gvm = jnp.stack(
+                    [
+                        _fixed_order_sum(jnp.where((cam == c)[:, None], part, 0.0), axis=0)
+                        for c in range(bc_count)
+                    ]
+                )
         else:
             gvm = _fixed_order_sum(gvm.reshape(bc_count, nb_count, 12), axis=1)
         gvm = jnp.pad(gvm, ((0, 0), (0, 4))).reshape(-1)  # [B * C, 16], as before
@@ -2577,8 +2584,12 @@ def _proj_2dgs_bwd_pallas(
     )
     n_ro = len(ro_args)
     n_out = len(out_specs)
+    # Non-empty dense grids unconditionally overwrite every CTA's 12 gvm slots.
+    gvm_needs_zero = is_packed or (B * C == 0) or (N == 0)
     zero_out_indices = [
-        i for i, (name, _) in enumerate(out_specs) if (name == "gvm" or not single_cam)
+        i
+        for i, (name, _) in enumerate(out_specs)
+        if ((name == "gvm" and gvm_needs_zero) or not single_cam)
     ]
     zero_bufs = (
         mgpu_zero_buffers([out_specs[i][1] for i in zero_out_indices]) if zero_out_indices else ()

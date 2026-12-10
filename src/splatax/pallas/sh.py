@@ -971,8 +971,10 @@ def _sh_dense_bwd_coalesced_pallas(
 
     ro_args = (means_1d, ocam_1d, c0_1d, cN_1d, mask_1d, fwd_out_1d, v_out_1d)
     n_ro = len(ro_args)
-    # Only goc needs zeros -> zero ONLY goc, leave gc0/gm/gcN uninitialized!
-    if need_goc:
+    # For B == 1 every CTA unconditionally stores its own 3 goc slots, so only the multi-batch
+    # atomic path needs a pre-zeroed aliased goc buffer.
+    need_goc_zero = need_goc and (B != 1)
+    if need_goc_zero:
         goc_zero = mgpu_zero_buffers([goc_elems])[0]
         goc_out_idx = next(i for i, (nm, _) in enumerate(out_specs) if nm == "goc")
         aliases: dict[int, int] | None = {n_ro: goc_out_idx}
@@ -983,7 +985,7 @@ def _sh_dense_bwd_coalesced_pallas(
 
     def kernel(*k_args):
         m_ref, oc_ref, c0_ref, cN_ref, msk_ref, fout_ref, vout_ref = k_args[:n_ro]
-        out_start = n_ro + (1 if need_goc else 0)
+        out_start = n_ro + (1 if need_goc_zero else 0)
         out_refs = k_args[out_start : out_start + len(out_specs)]
         s_refs = k_args[out_start + len(out_specs) :]
         out_map = {name: ref for (name, _), ref in zip(out_specs, out_refs, strict=True)}
@@ -1013,7 +1015,7 @@ def _sh_dense_bwd_coalesced_pallas(
         if goc_ref is not None:
             goc_slot = len(ref_list)
             ref_list.append(goc_ref)
-            ref_types.append(plgpu.RefType())
+            ref_types.append(plgpu.RefType() if need_goc_zero else plgpu.RefType(read=False))
         gcN_slot = -1
         if gcN_ref is not None:
             gcN_slot = len(ref_list)
