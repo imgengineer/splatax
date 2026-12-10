@@ -30,9 +30,10 @@ from __future__ import annotations
 import argparse
 import math
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -333,6 +334,16 @@ def run_training(cfg: Config) -> dict[str, float]:
     last_psnr = 0.0
     last_ssim = 0.0
     completed_loader = False
+    jit_step_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+    jit_cache_max = 8
+    max_isects_demand = 0
+
+    def _bucket_isects(count: int) -> int:
+        if count <= 1024:
+            return 1024
+        bit = 1 << (count - 1).bit_length()
+        half = (bit >> 1) + (bit >> 2)
+        return half if count <= half else bit
 
     try:
         for step in range(start_step, cfg.max_steps):
@@ -385,53 +396,239 @@ def run_training(cfg: Config) -> dict[str, float]:
                 extra_rast_kwargs["viewmats_rs"] = viewmats_rs
 
             raw_params = {k: v.get_value() for k, v in scene.splats.items()}
-            carrier = jnp.zeros((1, n, 2), dtype=jnp.float32)
+            n_cams = int(viewmats.shape[0])
+            carrier = jnp.zeros((n_cams, n, 2), dtype=jnp.float32)
             bil_graphdef, bil_state = (
                 nnx.split(bil_grids, nnx.Param) if bil_grids is not None else (None, None)
             )
+            view_idx_arr = jnp.array([view_idx], dtype=jnp.int32)
+            need_log = (
+                (step + 1) % max(cfg.log_every, 1) == 0
+                or step == start_step
+                or step == cfg.max_steps - 1
+            )
 
-            def _loss_fn(p_dict, c_m2d, b_state):
-                colors = jnp.concatenate([p_dict["sh0"], p_dict["shN"]], axis=1)
-                renders, _alphas, info = rasterization(
+            def _eval_loss(
+                p_dict,
+                c_m2d,
+                b_state,
+                vm,
+                ks,
+                tgt,
+                v_idx,
+                v_mask,
+                rast_kw: dict[str, Any],
+                *,
+                w_img: int,
+                h_img: int,
+                deg: int,
+                ut_on: bool,
+                eval3d_on: bool,
+                packed_on: bool,
+                bg_def: Any,
+                max_isects_arg: int | None = None,
+                jitted: bool = False,
+            ):
+                colors: Any = (
+                    jnp.concatenate([p_dict["sh0"], p_dict["shN"]], axis=1)
+                    if packed_on
+                    else (p_dict["sh0"], p_dict["shN"])
+                )
+                renders, _alphas, info_out = rasterization(
                     means=p_dict["means"],
                     quats=p_dict["quats"],
                     scales=jnp.exp(p_dict["scales"]),
                     opacities=jax.nn.sigmoid(p_dict["opacities"]),
                     colors=colors,
-                    viewmats=viewmats,
-                    Ks=Ks,
-                    width=width,
-                    height=height,
-                    sh_degree=sh_degree,
-                    packed=effective_packed,
+                    viewmats=vm,
+                    Ks=ks,
+                    width=w_img,
+                    height=h_img,
+                    sh_degree=deg,
+                    packed=packed_on,
                     absgrad=cfg.absgrad,
-                    rasterize_mode="antialiased" if (cfg.antialiased and not use_ut) else "classic",
-                    with_ut=use_ut,
-                    with_eval3d=use_eval3d,
+                    max_isects=max_isects_arg,
+                    rasterize_mode="antialiased" if (cfg.antialiased and not ut_on) else "classic",
+                    with_ut=ut_on,
+                    with_eval3d=eval3d_on,
                     means2d_grad_carrier=c_m2d,
                     deterministic=cfg.deterministic,
-                    **extra_rast_kwargs,
+                    _compute_cam_grad=not jitted,
+                    _has_alpha_grad=not jitted,
+                    _skip_isect_tail=jitted,
+                    **rast_kw,
                 )
-                pred = renders
-                target = target_rgb
+                pred_out = renders
+                target = tgt
                 tv = jnp.zeros((), dtype=jnp.float32)
-                if bil_graphdef is not None and b_state is not None:
-                    bg_mod = nnx.merge(bil_graphdef, b_state)
-                    pred = bg_mod(pred, jnp.array([view_idx], dtype=jnp.int32))
+                if bg_def is not None and b_state is not None:
+                    bg_mod = nnx.merge(bg_def, b_state)
+                    pred_out = bg_mod(pred_out, v_idx)
                     tv = cfg.bilateral_grid_tv_weight * bg_mod.tv_loss()
-                if valid_mask is not None:
-                    pred = jnp.where(valid_mask[..., None], pred, 0.0)
-                    target = jnp.where(valid_mask[..., None], target, 0.0)
-                loss = fused_l1_ssim_loss(pred, target, ssim_lambda=cfg.ssim_lambda) + tv
+                if v_mask is not None:
+                    pred_out = jnp.where(v_mask[..., None], pred_out, 0.0)
+                    target = jnp.where(v_mask[..., None], target, 0.0)
+                loss_val = fused_l1_ssim_loss(pred_out, target, ssim_lambda=cfg.ssim_lambda) + tv
                 if cfg.opacity_reg > 0.0:
-                    loss = loss + cfg.opacity_reg * opacity_reg_loss(p_dict["opacities"])
+                    loss_val = loss_val + cfg.opacity_reg * opacity_reg_loss(p_dict["opacities"])
                 if cfg.scale_reg > 0.0:
-                    loss = loss + cfg.scale_reg * scale_reg_loss(p_dict["scales"])
-                return loss, (info, pred)
+                    loss_val = loss_val + cfg.scale_reg * scale_reg_loss(p_dict["scales"])
+                return loss_val, info_out, pred_out
 
-            (loss, (info, pred)), (p_grads, m2d_grad, b_grads) = jax.value_and_grad(
-                _loss_fn, argnums=(0, 1, 2), has_aux=True
-            )(raw_params, carrier, bil_state)
+            jit_key: tuple[Any, ...] | None = None
+            static_extra: tuple[tuple[str, Any], ...] = ()
+            dyn_keys: tuple[str, ...] = ()
+            dyn_vals: tuple[jax.Array, ...] = ()
+            max_isects_cur: int | None = None
+            max_isects_bound = 0
+            if not effective_packed and n > 0:
+                s_items: list[tuple[str, Any]] = []
+                d_keys: list[str] = []
+                d_vals: list[jax.Array] = []
+                for k_name in sorted(extra_rast_kwargs):
+                    val = extra_rast_kwargs[k_name]
+                    if isinstance(val, (jax.Array, np.ndarray)):
+                        arr = jnp.asarray(val)
+                        d_keys.append(k_name)
+                        d_vals.append(arr)
+                    else:
+                        s_items.append((k_name, val))
+                static_extra = tuple(s_items)
+                dyn_keys = tuple(d_keys)
+                dyn_vals = tuple(d_vals)
+                dyn_sig = tuple(
+                    (k_n, v_a.shape, str(v_a.dtype)) for k_n, v_a in zip(dyn_keys, dyn_vals)
+                )
+                max_isects_bound = n * n_cams * math.ceil(width / 16) * math.ceil(height / 16)
+                max_isects_cur = min(
+                    max_isects_bound, max(n * n_cams * 32, 8192, max_isects_demand)
+                )
+                cand_key = (
+                    n,
+                    n_cams,
+                    height,
+                    width,
+                    sh_degree,
+                    use_ut,
+                    use_eval3d,
+                    valid_mask is not None,
+                    bil_graphdef is not None,
+                    static_extra,
+                    dyn_sig,
+                    max_isects_cur,
+                )
+                try:
+                    hash(cand_key)
+                except TypeError:
+                    jit_key = None
+                else:
+                    jit_key = cand_key
+
+            if jit_key is not None:
+                step_fn = jit_step_cache.get(jit_key)
+                if step_fn is None:
+                    s_extra_dict = dict(static_extra)
+                    d_keys_cap = dyn_keys
+                    mi_cap = max_isects_cur
+                    w_cap, h_cap, deg_cap = width, height, sh_degree
+                    ut_cap, eval3d_cap, bg_def_cap = use_ut, use_eval3d, bil_graphdef
+
+                    @jax.jit
+                    def _jitted_val_and_grad(
+                        p_dict, c_m2d, b_state, vm, ks, tgt, v_idx, v_mask, d_vals_t
+                    ):
+                        rast_kw = dict(s_extra_dict)
+                        for k_n, v_a in zip(d_keys_cap, d_vals_t):
+                            rast_kw[k_n] = v_a
+
+                        def _inner(p_d, cm, bs):
+                            lv, inf, pr = _eval_loss(
+                                p_d,
+                                cm,
+                                bs,
+                                vm,
+                                ks,
+                                tgt,
+                                v_idx,
+                                v_mask,
+                                rast_kw,
+                                w_img=w_cap,
+                                h_img=h_cap,
+                                deg=deg_cap,
+                                ut_on=ut_cap,
+                                eval3d_on=eval3d_cap,
+                                packed_on=False,
+                                bg_def=bg_def_cap,
+                                max_isects_arg=mi_cap,
+                                jitted=True,
+                            )
+                            isect_stat = jnp.stack(
+                                [inf["max_isects_required"], inf["isect_overflow"]]
+                            ).astype(jnp.int32)
+                            return lv, (inf["radii"], isect_stat, pr)
+
+                        return jax.value_and_grad(_inner, argnums=(0, 1, 2), has_aux=True)(
+                            p_dict, c_m2d, b_state
+                        )
+
+                    jit_step_cache[jit_key] = _jitted_val_and_grad
+                    while len(jit_step_cache) > jit_cache_max:
+                        jit_step_cache.popitem(last=False)
+                    step_fn = _jitted_val_and_grad
+                else:
+                    jit_step_cache.move_to_end(jit_key)
+
+                (loss, (radii_out, isect_stat, pred)), (p_grads, m2d_grad, b_grads) = step_fn(
+                    raw_params,
+                    carrier,
+                    bil_state,
+                    viewmats,
+                    Ks,
+                    target_rgb,
+                    view_idx_arr,
+                    valid_mask,
+                    dyn_vals,
+                )
+                info: dict[str, Any] = {
+                    "radii": radii_out,
+                    "width": width,
+                    "height": height,
+                    "n_cameras": n_cams,
+                    "n_batches": 1,
+                    "means2d": carrier,
+                }
+                if need_log or step < start_step + 20 or step % 50 == 0:
+                    req_pairs, overflowed = (int(v) for v in np.asarray(isect_stat))
+                    if overflowed:
+                        max_isects_demand = max(
+                            max_isects_demand, min(_bucket_isects(req_pairs * 2), max_isects_bound)
+                        )
+            else:
+
+                def _loss_fn(p_dict, c_m2d, b_state):
+                    lv, inf, pr = _eval_loss(
+                        p_dict,
+                        c_m2d,
+                        b_state,
+                        viewmats,
+                        Ks,
+                        target_rgb,
+                        view_idx_arr,
+                        valid_mask,
+                        extra_rast_kwargs,
+                        w_img=width,
+                        h_img=height,
+                        deg=sh_degree,
+                        ut_on=use_ut,
+                        eval3d_on=use_eval3d,
+                        packed_on=effective_packed,
+                        bg_def=bil_graphdef,
+                    )
+                    return lv, (inf, pr)
+
+                (loss, (info, pred)), (p_grads, m2d_grad, b_grads) = jax.value_and_grad(
+                    _loss_fn, argnums=(0, 1, 2), has_aux=True
+                )(raw_params, carrier, bil_state)
 
             if m2d_grad is not None:
                 info["means2d_absgrad" if cfg.absgrad else "means2d_grad"] = m2d_grad
@@ -475,11 +672,7 @@ def run_training(cfg: Config) -> dict[str, float]:
                 )
 
             last_loss = float(loss)
-            if (
-                (step + 1) % max(cfg.log_every, 1) == 0
-                or step == start_step
-                or step == cfg.max_steps - 1
-            ):
+            if need_log:
                 pred_clip = jnp.clip(pred, 0.0, 1.0)
                 mse = float(jnp.mean((pred_clip - target_rgb) ** 2))
                 last_psnr = -10.0 * math.log10(max(mse, 1e-10))
