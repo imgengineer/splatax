@@ -158,6 +158,106 @@ def _mlir_rect_reach(e: ir.Value, h: float) -> ir.Value:
     )
 
 
+def _mlir_ellipse_min_sigma_le(
+    mx: ir.Value,
+    my: ir.Value,
+    c0: ir.Value,
+    c1: ir.Value,
+    c2: ir.Value,
+    half_s2: ir.Value,
+    cx: ir.Value,
+    cy: ir.Value,
+    hx: float,
+    hy: float,
+) -> ir.Value:
+    """Exact 2-edge convex minimum test: ``min_R 0.5*(c0*dx^2 + c2*dy^2) + c1*dx*dy <= half_s2``.
+
+    For a strictly convex quadratic centered at ``(mx, my)`` and axis-aligned box
+    ``R = [cx - hx_p, cx + hx_p] x [cy - hy_p, cy + hy_p]``, the minimizer on ``R``
+    always lies on the clamped vertical line ``x = clamp(mx, x_min, x_max)`` or the
+    clamped horizontal line ``y = clamp(my, y_min, y_max)`` (covering interior centers
+    with ``min = 0`` without branching). Caller guarantees ``c0 > 0, c2 > 0, det > 0``.
+    """
+    f32 = ir.F32Type.get()
+    c05_f = arith.constant(f32, 0.5)
+    c_hx = arith.constant(f32, float(hx + _CULL_EXTENT_ABS))
+    c_hy = arith.constant(f32, float(hy + _CULL_EXTENT_ABS))
+    x_min = arith.subf(cx, c_hx)
+    x_max = arith.addf(cx, c_hx)
+    y_min = arith.subf(cy, c_hy)
+    y_max = arith.addf(cy, c_hy)
+
+    def _clamp(v: ir.Value, lo: ir.Value, hi: ir.Value) -> ir.Value:
+        v_lo = arith.select(arith.cmpf(arith.CmpFPredicate.OGT, v, lo), v, lo)
+        return arith.select(arith.cmpf(arith.CmpFPredicate.OLT, v_lo, hi), v_lo, hi)
+
+    def _quad(dx_v: ir.Value, dy_v: ir.Value) -> ir.Value:
+        diag = math_d.fma(c0, arith.mulf(dx_v, dx_v), arith.mulf(c2, arith.mulf(dy_v, dy_v)))
+        return math_d.fma(c1, arith.mulf(dx_v, dy_v), arith.mulf(c05_f, diag))
+
+    xe = _clamp(mx, x_min, x_max)
+    ye = _clamp(my, y_min, y_max)
+    c1_inv_c2 = arith.mulf(c1, _ptx_rcp_approx(c2))
+    c1_inv_c0 = arith.mulf(c1, _ptx_rcp_approx(c0))
+
+    dx_v = arith.subf(mx, xe)
+    py_v = _clamp(math_d.fma(c1_inv_c2, dx_v, my), y_min, y_max)
+    s_v = _quad(dx_v, arith.subf(my, py_v))
+
+    dy_h = arith.subf(my, ye)
+    px_h = _clamp(math_d.fma(c1_inv_c0, dy_h, mx), x_min, x_max)
+    s_h = _quad(arith.subf(mx, px_h), dy_h)
+
+    s_min = arith.select(arith.cmpf(arith.CmpFPredicate.OLT, s_v, s_h), s_v, s_h)
+    return arith.cmpf(arith.CmpFPredicate.OLE, s_min, half_s2)
+
+
+def _mlir_ellipse_refine_rect(
+    mx: ir.Value,
+    my: ir.Value,
+    c0: ir.Value,
+    c1: ir.Value,
+    c2: ir.Value,
+    op: ir.Value,
+    cx: ir.Value,
+    cy: ir.Value,
+    hx: float,
+    hy: float,
+) -> ir.Value:
+    """Strictly conservative exact ellipse-vs-rectangle test for lanes passing AABB rejection."""
+    f32 = ir.F32Type.get()
+    c0_f = arith.constant(f32, 0.0)
+    c1_f = arith.constant(f32, 1.0)
+    cc = arith.mulf(c0, c2)
+    det = arith.subf(cc, arith.mulf(c1, c1))
+    pos_def = arith.andi(
+        arith.andi(
+            arith.cmpf(arith.CmpFPredicate.OGT, c0, c0_f),
+            arith.cmpf(arith.CmpFPredicate.OGT, det, c0_f),
+        ),
+        arith.cmpf(arith.CmpFPredicate.OLT, cc, arith.mulf(arith.constant(f32, _CULL_Q_MAX), det)),
+    )
+    inv = _ptx_rcp_approx(det)
+    s2_num = math_d.fma(
+        arith.constant(f32, float(2.0 * math.log(2.0))),
+        _ptx_lg2_approx(arith.mulf(op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD)))),
+        arith.constant(f32, float(2.0 * _CULL_SIGMA_ABS)),
+    )
+    s2_den = math_d.fma(arith.constant(f32, float(-_CULL_SIGMA_REL)), arith.mulf(cc, inv), c1_f)
+    half_s2 = arith.mulf(
+        arith.constant(f32, float(0.5 * (1.0 + _CULL_EXTENT_REL))),
+        arith.mulf(s2_num, _ptx_rcp_approx(s2_den)),
+    )
+    hits_pd = arith.andi(
+        arith.cmpf(arith.CmpFPredicate.OGE, half_s2, c0_f),
+        _mlir_ellipse_min_sigma_le(mx, my, c0, c1, c2, half_s2, cx, cy, hx, hy),
+    )
+    return arith.andi(
+        arith.cmpf(arith.CmpFPredicate.OGT, op, c0_f),
+        arith.select(pos_def, hits_pd, arith.constant(ir.IntegerType.get_signless(1), 1)),
+    )
+
+
 def _mlir_reaches_rect(
     mx: ir.Value,
     my: ir.Value,
@@ -186,9 +286,13 @@ def _mlir_reaches_rect(
         ),
         arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(arith.subf(my, cy)), ry),
     )
+    half_s2 = arith.mulf(arith.constant(f32, float(0.5 * (1.0 + _CULL_EXTENT_REL))), s2)
+    out_ell = arith.xori(
+        _mlir_ellipse_min_sigma_le(mx, my, c0, c1, c2, half_s2, cx, cy, hx, hy), c1_i1
+    )
     miss = arith.ori(
         arith.cmpf(arith.CmpFPredicate.OLE, op, c0_f),
-        arith.andi(pos_def, out_box),
+        arith.andi(pos_def, arith.ori(out_box, out_ell)),
     )
     return arith.xori(miss, c1_i1)
 
@@ -1099,21 +1203,54 @@ def _backward_3dgs_pallas_fused(
                                         )
                                         mx_l, my_l = _ptx_ld_shared_v2_f32(sb_l, 0)
                                         ex_l, ey_l = _ptx_ld_shared_v2_f32(sb_l, ext_slot * 4)
-                                        reach_l = _mlir_reaches_rect_ext(
+                                        reach_box = _mlir_reaches_rect_ext(
                                             mx_l, my_l, ex_l, ey_l, w_cx, w_cy, 3.5, 3.5
                                         )
+                                        outside_box = arith.ori(
+                                            arith.cmpf(
+                                                arith.CmpFPredicate.OGT,
+                                                _ptx_abs(arith.subf(mx_l, w_cx)),
+                                                arith.constant(f32, 3.5),
+                                            ),
+                                            arith.cmpf(
+                                                arith.CmpFPredicate.OGT,
+                                                _ptx_abs(arith.subf(my_l, w_cy)),
+                                                arith.constant(f32, 3.5),
+                                            ),
+                                        )
+                                        if_ref = scf.IfOp(
+                                            arith.andi(reach_box, outside_box), [i1], has_else=True
+                                        )
+                                        with ir.InsertionPoint(if_ref.then_block):
+                                            c0_r, c1_r = _ptx_ld_shared_v2_f32(sb_l, 8)
+                                            c2_r, op_r = _ptx_ld_shared_v2_f32(sb_l, 16)
+                                            scf.yield_(
+                                                [
+                                                    _mlir_ellipse_refine_rect(
+                                                        mx_l,
+                                                        my_l,
+                                                        c0_r,
+                                                        c1_r,
+                                                        c2_r,
+                                                        op_r,
+                                                        w_cx,
+                                                        w_cy,
+                                                        3.5,
+                                                        3.5,
+                                                    )
+                                                ]
+                                            )
+                                        with ir.InsertionPoint(if_ref.else_block):
+                                            scf.yield_([reach_box])
+                                        reach_l = if_ref.results[0]
                                     elif use_aos:
                                         assert b_aos is not None
                                         sb_l = _smem_addr_u32(
                                             b_aos,
                                             arith.muli(slot_l, arith.constant(i32, aos_stride)),
                                         )
-                                        mx_l = _ptx_ld_shared_f32(sb_l, 0)
-                                        my_l = _ptx_ld_shared_f32(sb_l, 4)
-                                        c0_l = _ptx_ld_shared_f32(sb_l, 8)
-                                        c1_l = _ptx_ld_shared_f32(sb_l, 12)
-                                        c2_l = _ptx_ld_shared_f32(sb_l, 16)
-                                        op_l = _ptx_ld_shared_f32(sb_l, 20)
+                                        mx_l, my_l, c0_l, c1_l = _ptx_ld_shared_v4_f32(sb_l, 0)
+                                        c2_l, op_l = _ptx_ld_shared_v2_f32(sb_l, 16)
                                     else:
                                         assert b_attr is not None
                                         sa_l = _smem_addr_u32(b_attr, lane)
@@ -2146,9 +2283,46 @@ def _forward_3dgs_pallas_fused(
                                         )
                                         mx_l, my_l = _ptx_ld_shared_v2_f32(sb_l_u32, 0)
                                         ex_l, ey_l = _ptx_ld_shared_v2_f32(sb_l_u32, ext_slot * 4)
-                                        reach_l = _mlir_reaches_rect_ext(
+                                        reach_box = _mlir_reaches_rect_ext(
                                             mx_l, my_l, ex_l, ey_l, w_cx, w_cy, 3.5, 1.5
                                         )
+                                        outside_box = arith.ori(
+                                            arith.cmpf(
+                                                arith.CmpFPredicate.OGT,
+                                                _ptx_abs(arith.subf(mx_l, w_cx)),
+                                                arith.constant(f32, 3.5),
+                                            ),
+                                            arith.cmpf(
+                                                arith.CmpFPredicate.OGT,
+                                                _ptx_abs(arith.subf(my_l, w_cy)),
+                                                arith.constant(f32, 1.5),
+                                            ),
+                                        )
+                                        if_ref = scf.IfOp(
+                                            arith.andi(reach_box, outside_box), [i1], has_else=True
+                                        )
+                                        with ir.InsertionPoint(if_ref.then_block):
+                                            c0_r, c1_r = _ptx_ld_shared_v2_f32(sb_l_u32, 8)
+                                            c2_r, op_r = _ptx_ld_shared_v2_f32(sb_l_u32, 16)
+                                            scf.yield_(
+                                                [
+                                                    _mlir_ellipse_refine_rect(
+                                                        mx_l,
+                                                        my_l,
+                                                        c0_r,
+                                                        c1_r,
+                                                        c2_r,
+                                                        op_r,
+                                                        w_cx,
+                                                        w_cy,
+                                                        3.5,
+                                                        1.5,
+                                                    )
+                                                ]
+                                            )
+                                        with ir.InsertionPoint(if_ref.else_block):
+                                            scf.yield_([reach_box])
+                                        reach_l = if_ref.results[0]
                                     elif use_aos:
                                         assert b_aos_f is not None
                                         sb_l_u32 = _smem_addr_u32(

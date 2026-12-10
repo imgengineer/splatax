@@ -1706,26 +1706,11 @@ def _proj_ut_general_pallas(
 
                                 if_rad = scf.IfOp(val_op, res_tys, has_else=True)
                                 with ir.InsertionPoint(if_rad.then_block):
-                                    b_half = arith.mulf(
-                                        arith.constant(f32, 0.5), arith.addf(c00, c11)
-                                    )
-                                    disc = _f32_max(
-                                        arith.constant(f32, 0.01),
-                                        arith.subf(arith.mulf(b_half, b_half), det_blur),
-                                    )
-                                    lam1 = arith.addf(b_half, math_d.sqrt(disc))
-                                    r1 = arith.mulf(extend, math_d.sqrt(_f32_max(c0_f, lam1)))
                                     rxf = math_d.ceil(
-                                        _f32_min(
-                                            arith.mulf(extend, math_d.sqrt(_f32_max(c0_f, c00))),
-                                            r1,
-                                        )
+                                        arith.mulf(extend, math_d.sqrt(_f32_max(c0_f, c00)))
                                     )
                                     ryf = math_d.ceil(
-                                        _f32_min(
-                                            arith.mulf(extend, math_d.sqrt(_f32_max(c0_f, c11))),
-                                            r1,
-                                        )
+                                        arith.mulf(extend, math_d.sqrt(_f32_max(c0_f, c11)))
                                     )
                                     r_ok = arith.cmpf(
                                         arith.CmpFPredicate.OGT,

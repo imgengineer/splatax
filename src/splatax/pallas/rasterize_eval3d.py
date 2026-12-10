@@ -674,7 +674,18 @@ def _backward_eval3d_pallas_fused(
         scratch_refs = k_args[n_ro + n_alias + n_out :]
         raw_tg = mgpu_program_id(0)
         if is_t8:
-            tile_global_arg = raw_tg
+            if tw % 4 == 0:
+                gx = tw // 4
+                if n_imgs == 1:
+                    gy_s, gx_s = mgpu_planar_snake_2d(raw_tg, th, gx, tile_width=4)
+                    tile_global_arg = gy_s * jnp.int32(gx) + gx_s
+                else:
+                    gpi_c = jnp.int32(th * gx)
+                    img_s = raw_tg // gpi_c
+                    gy_s, gx_s = mgpu_planar_snake_2d(raw_tg % gpi_c, th, gx, tile_width=4)
+                    tile_global_arg = img_s * gpi_c + gy_s * jnp.int32(gx) + gx_s
+            else:
+                tile_global_arg = raw_tg
         elif n_imgs == 1:
             ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
             tile_global_arg = ty_s * jnp.int32(tw) + tx_s
@@ -2771,7 +2782,18 @@ def _forward_eval3d_pallas_fused(
         scratch_refs = k_args[n_ro + n_out :]
         raw_tg = mgpu_program_id(0)
         if is_t8:
-            tile_global_arg = raw_tg
+            if tw % 4 == 0:
+                gx = tw // 4
+                if n_imgs == 1:
+                    gy_s, gx_s = mgpu_planar_snake_2d(raw_tg, th, gx, tile_width=4)
+                    tile_global_arg = gy_s * jnp.int32(gx) + gx_s
+                else:
+                    gpi_c = jnp.int32(th * gx)
+                    img_s = raw_tg // gpi_c
+                    gy_s, gx_s = mgpu_planar_snake_2d(raw_tg % gpi_c, th, gx, tile_width=4)
+                    tile_global_arg = img_s * gpi_c + gy_s * jnp.int32(gx) + gx_s
+            else:
+                tile_global_arg = raw_tg
         elif n_imgs == 1:
             ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
             tile_global_arg = ty_s * jnp.int32(tw) + tx_s

@@ -52,7 +52,13 @@ from ._mgpu import (
     mgpu_zero_buffers,
 )
 from ._vma import vary_outputs, vma_bwd, vma_fwd
-from .isect import _bucket_pairs, _fill_tail_pallas, _radix_sort_pairs_pallas
+from .isect import (
+    _bucket_pairs,
+    _fill_tail_pallas,
+    _gather_scan_counts_pallas,
+    _radix_sort_pairs_pallas,
+    isect_offset_encode_pallas,
+)
 
 _NEG_LOG2E: float = -1.4426950408889634
 _NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
@@ -522,13 +528,19 @@ def isect_tiles_sparse_pallas(
         packed=packed,
     )
 
-    order = jnp.argsort(dep, stable=True).astype(jnp.int32)
-    counts_ord = counts[order]
-    cum_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
-    offsets_ord = cum_ord - counts_ord
-    pair_count = cum_ord[-1]
+    _, order = jax.lax.sort((dep, jnp.arange(M, dtype=jnp.int32)), num_keys=1, is_stable=True)
+    if M >= 16384:
+        counts_ord, end_offsets_ord, pair_count = _gather_scan_counts_pallas(
+            counts, order, jnp.int32(M), M
+        )
+        offsets_ord = end_offsets_ord - counts_ord
+    else:
+        counts_ord = counts[order]
+        cum_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
+        offsets_ord = cum_ord - counts_ord
+        pair_count = cum_ord[-1]
 
-    is_traced = isinstance(cum_ord, jax.core.Tracer)
+    is_traced = isinstance(pair_count, jax.core.Tracer)
     slice_exact: int | None = None
     if max_isects is not None:
         alloc = int(max_isects)
@@ -577,8 +589,11 @@ def isect_tiles_sparse_pallas(
         s_tkeys = s_tkeys[:slice_exact]
         s_fids = s_fids[:slice_exact]
 
-    query = jnp.arange(at + 1, dtype=jnp.uint32)
-    sparse_offsets = jnp.searchsorted(s_tkeys, query, side="left").astype(jnp.int32)
+    sparse_offsets = (
+        isect_offset_encode_pallas(s_tkeys, 1, at + 1, 1, pair_count=clamped_pair_count)
+        .reshape(at + 1)
+        .astype(jnp.int32)
+    )
     return sparse_offsets, s_fids
 
 
