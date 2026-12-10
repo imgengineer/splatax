@@ -487,26 +487,40 @@ def _proj_3dgs_fwd_pallas(
                     )
                 elif packed_mode == 2:
                     bids_o, cids_o, gids_o, rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs
-                    if_p = scf.IfOp(v_ok)
+                    c0_idx_l = arith.constant(idx_ty, 0)
+                    has_prev = arith.cmpi(arith.CmpIPredicate.ugt, idx_i, c0_idx_l)
+                    prev_idx = arith.select(has_prev, arith.subi(idx_i, c1_idx), c0_idx_l)
+                    cur_slot = memref_d.load(sl_ir, [idx_i])
+                    prev_slot = arith.select(has_prev, memref_d.load(sl_ir, [prev_idx]), c0_i32)
+                    is_new = arith.cmpi(arith.CmpIPredicate.sgt, cur_slot, prev_slot)
+                    if_p = scf.IfOp(is_new)
                     with ir.InsertionPoint(if_p.then_block):
-                        slot_i32 = arith.subi(memref_d.load(sl_ir, [idx_i]), arith.constant(i32, 1))
+                        slot_i32 = arith.subi(cur_slot, arith.constant(i32, 1))
                         slot_i = arith.index_cast(idx_ty, slot_i32)
                         s2 = arith.muli(slot_i, c2_idx)
                         s3 = arith.muli(slot_i, c3_idx)
                         c_idx_i32 = arith.subi(bc, arith.muli(b_idx, arith.constant(i32, C)))
-                        memref_d.store(b_idx, bids_o, [slot_i])
-                        memref_d.store(c_idx_i32, cids_o, [slot_i])
-                        memref_d.store(n_i32, gids_o, [slot_i])
-                        memref_d.store(rv[1], rad_o, [s2])
-                        memref_d.store(rv[2], rad_o, [arith.addi(s2, c1_idx)])
-                        memref_d.store(rv[3], m2d_o, [s2])
-                        memref_d.store(rv[4], m2d_o, [arith.addi(s2, c1_idx)])
-                        memref_d.store(tz, dep_o, [slot_i])
-                        memref_d.store(rv[5], con_o, [s3])
-                        memref_d.store(rv[6], con_o, [arith.addi(s3, c1_idx)])
-                        memref_d.store(rv[7], con_o, [arith.addi(s3, c2_idx)])
+                        memref_d.store(arith.select(v_ok, b_idx, c0_i32), bids_o, [slot_i])
+                        memref_d.store(arith.select(v_ok, c_idx_i32, c0_i32), cids_o, [slot_i])
+                        memref_d.store(arith.select(v_ok, n_i32, c0_i32), gids_o, [slot_i])
+                        memref_d.store(arith.select(v_ok, rv[1], c0_i32), rad_o, [s2])
+                        memref_d.store(
+                            arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(s2, c1_idx)]
+                        )
+                        memref_d.store(arith.select(v_ok, rv[3], c0_f), m2d_o, [s2])
+                        memref_d.store(
+                            arith.select(v_ok, rv[4], c0_f), m2d_o, [arith.addi(s2, c1_idx)]
+                        )
+                        memref_d.store(arith.select(v_ok, tz, c0_f), dep_o, [slot_i])
+                        memref_d.store(arith.select(v_ok, rv[5], c0_f), con_o, [s3])
+                        memref_d.store(
+                            arith.select(v_ok, rv[6], c0_f), con_o, [arith.addi(s3, c1_idx)]
+                        )
+                        memref_d.store(
+                            arith.select(v_ok, rv[7], c0_f), con_o, [arith.addi(s3, c2_idx)]
+                        )
                         if calc_comp:
-                            memref_d.store(rv[8], cmp_o, [slot_i])
+                            memref_d.store(arith.select(v_ok, rv[8], c0_f), cmp_o, [slot_i])
                         scf.yield_([])
                 else:
                     rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs
@@ -1766,9 +1780,26 @@ def _proj_3dgs_pallas_bwd(
 _proj_3dgs_pallas_op.defvjp(vma_fwd(_proj_3dgs_pallas_fwd), vma_bwd(_proj_3dgs_pallas_bwd))
 
 
+def _mask_packed_flat(slots: Array, cap: int, items: tuple[Array, ...]) -> tuple[Array, ...]:
+    """Zero uninitialized tail slots ``[slots[-1], cap)`` of bucketed packed outputs."""
+    valid = jnp.arange(cap, dtype=jnp.int32) < slots[-1]
+    masked: list[Array] = []
+    for arr in items:
+        n_el = int(arr.shape[0])
+        z = jnp.zeros((), dtype=arr.dtype)
+        if n_el == cap:
+            masked.append(jnp.where(valid, arr, z))
+        elif n_el > cap and n_el % cap == 0:
+            width = n_el // cap
+            masked.append(jnp.where(valid[:, None], arr.reshape(cap, width), z).reshape(n_el))
+        else:
+            masked.append(arr)
+    return tuple(masked)
+
+
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22),
+    nondiff_argnums=(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23),
 )
 @vary_outputs
 def _proj_3dgs_packed_pallas_op(
@@ -1795,59 +1826,7 @@ def _proj_3dgs_packed_pallas_op(
     has_opa: bool,
     is_ortho: bool,
     compute_cam_grad: bool,
-):
-    del compute_cam_grad
-    return _proj_3dgs_fwd_pallas(
-        m_f,
-        q_f,
-        s_f,
-        cov_f,
-        vm_f,
-        k_f,
-        op_f,
-        B=B,
-        C=C,
-        N=N,
-        width=width,
-        height=height,
-        eps2d=eps2d,
-        near_plane=near_plane,
-        far_plane=far_plane,
-        radius_clip=radius_clip,
-        use_covars=use_covars,
-        calc_comp=calc_comp,
-        has_opa=has_opa,
-        is_ortho=is_ortho,
-        packed_mode=2,
-        slots_1d=slots,
-        nnz=nnz,
-    )
-
-
-def _proj_3dgs_packed_pallas_fwd(
-    m_f,
-    q_f,
-    s_f,
-    cov_f,
-    vm_f,
-    k_f,
-    op_f,
-    slots,
-    B,
-    C,
-    N,
-    nnz,
-    width,
-    height,
-    eps2d,
-    near_plane,
-    far_plane,
-    radius_clip,
-    use_covars,
-    calc_comp,
-    has_opa,
-    is_ortho,
-    compute_cam_grad,
+    padded: bool,
 ):
     del compute_cam_grad
     out = _proj_3dgs_fwd_pallas(
@@ -1875,6 +1854,63 @@ def _proj_3dgs_packed_pallas_fwd(
         slots_1d=slots,
         nnz=nnz,
     )
+    return _mask_packed_flat(slots, nnz, out) if padded else out
+
+
+def _proj_3dgs_packed_pallas_fwd(
+    m_f,
+    q_f,
+    s_f,
+    cov_f,
+    vm_f,
+    k_f,
+    op_f,
+    slots,
+    B,
+    C,
+    N,
+    nnz,
+    width,
+    height,
+    eps2d,
+    near_plane,
+    far_plane,
+    radius_clip,
+    use_covars,
+    calc_comp,
+    has_opa,
+    is_ortho,
+    compute_cam_grad,
+    padded,
+):
+    del compute_cam_grad
+    out = _proj_3dgs_fwd_pallas(
+        m_f,
+        q_f,
+        s_f,
+        cov_f,
+        vm_f,
+        k_f,
+        op_f,
+        B=B,
+        C=C,
+        N=N,
+        width=width,
+        height=height,
+        eps2d=eps2d,
+        near_plane=near_plane,
+        far_plane=far_plane,
+        radius_clip=radius_clip,
+        use_covars=use_covars,
+        calc_comp=calc_comp,
+        has_opa=has_opa,
+        is_ortho=is_ortho,
+        packed_mode=2,
+        slots_1d=slots,
+        nnz=nnz,
+    )
+    if padded:
+        out = _mask_packed_flat(slots, nnz, out)
     b_ids, c_ids, g_ids, rad, _m2d, _dep, con, cmp_ = out
     return out, (m_f, q_f, s_f, cov_f, vm_f, k_f, b_ids, c_ids, g_ids, rad, con, cmp_)
 
@@ -1895,10 +1931,11 @@ def _proj_3dgs_packed_pallas_bwd(
     has_opa,
     is_ortho,
     compute_cam_grad,
+    padded,
     res,
     cotangents,
 ):
-    del near_plane, far_plane, radius_clip
+    del near_plane, far_plane, radius_clip, padded
     m_f, q_f, s_f, cov_f, vm_f, k_f, b_ids, c_ids, g_ids, rad, con, cmp_ = res
     _, _, _, _, v_m2d, v_dep, v_con, v_cmp = cotangents
     gm, gq, gs, gcov, gvm = _proj_3dgs_bwd_pallas(
@@ -1965,6 +2002,8 @@ def fully_fused_projection_pallas(
     opacities: Array | None = None,
     compute_cam_grad: bool = True,
     packed: bool = False,
+    packed_slots: tuple[Array, int] | None = None,
+    count_only: bool = False,
 ):
     """Pallas Mosaic GPU fused 3DGS projection (dense & packed) matching fully_fused_projection_cute."""
     batch_shape = means.shape[:-2]
@@ -1973,6 +2012,8 @@ def fully_fused_projection_pallas(
     C = int(viewmats.shape[-3])
     out_prefix = (*batch_shape, C, N)
     if B * C * N == 0:
+        if count_only:
+            return jnp.zeros((0,), dtype=jnp.int32)
         if packed:
             return (
                 jnp.zeros((0,), dtype=jnp.int32),
@@ -2032,37 +2073,51 @@ def fully_fused_projection_pallas(
     )
 
     if packed:
-        vis_u8 = _proj_3dgs_fwd_pallas(
-            jax.lax.stop_gradient(m_f),
-            jax.lax.stop_gradient(q_f),
-            jax.lax.stop_gradient(s_f),
-            jax.lax.stop_gradient(cov_f),
-            jax.lax.stop_gradient(vm_f),
-            k_f,
-            op_f,
-            B=B,
-            C=C,
-            N=N,
-            width=int(width),
-            height=int(height),
-            eps2d=float(eps2d),
-            near_plane=float(near_plane),
-            far_plane=float(far_plane),
-            radius_clip=float(radius_clip),
-            use_covars=use_covars,
-            calc_comp=bool(calc_compensations),
-            has_opa=has_opa,
-            is_ortho=is_ortho,
-            packed_mode=1,
-        )
-        slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
-        indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
-        if isinstance(slots, jax.core.Tracer):
-            raise ValueError(
-                "fully_fused_projection(..., packed=True) has data-dependent output length "
-                "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
+        if packed_slots is not None:
+            slots, cap = packed_slots
+            slots = jax.lax.stop_gradient(jnp.asarray(slots, dtype=jnp.int32).reshape(-1))
+            if int(slots.shape[0]) != B * C * N:
+                raise ValueError(
+                    f"packed_slots length {int(slots.shape[0])} does not match B*C*N={B * C * N}"
+                )
+            indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
+            nnz = int(cap)
+            padded = True
+        else:
+            vis_u8 = _proj_3dgs_fwd_pallas(
+                jax.lax.stop_gradient(m_f),
+                jax.lax.stop_gradient(q_f),
+                jax.lax.stop_gradient(s_f),
+                jax.lax.stop_gradient(cov_f),
+                jax.lax.stop_gradient(vm_f),
+                k_f,
+                op_f,
+                B=B,
+                C=C,
+                N=N,
+                width=int(width),
+                height=int(height),
+                eps2d=float(eps2d),
+                near_plane=float(near_plane),
+                far_plane=float(far_plane),
+                radius_clip=float(radius_clip),
+                use_covars=use_covars,
+                calc_comp=bool(calc_compensations),
+                has_opa=has_opa,
+                is_ortho=is_ortho,
+                packed_mode=1,
             )
-        nnz = int(slots[-1])
+            slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
+            if count_only:
+                return slots
+            indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
+            if isinstance(slots, jax.core.Tracer):
+                raise ValueError(
+                    "fully_fused_projection(..., packed=True) has data-dependent output length "
+                    "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
+                )
+            nnz = int(slots[-1])
+            padded = False
         if nnz == 0:
             return (
                 jnp.zeros((0,), dtype=jnp.int32),
@@ -2099,6 +2154,7 @@ def fully_fused_projection_pallas(
             has_opa,
             is_ortho,
             bool(compute_cam_grad),
+            padded,
         )
         return (
             b_ids,
@@ -2434,29 +2490,49 @@ def _proj_2dgs_fwd_pallas(
                     )
                 elif packed_mode == 2:
                     o_bids, o_cids, o_gids, o_rad, o_m2d, o_dep, o_rt, o_nor = o_irs
-                    if_pv = scf.IfOp(valid_v)
+                    c0_idx_l = arith.constant(idx_ty, 0)
+                    has_prev = arith.cmpi(arith.CmpIPredicate.ugt, idx_v, c0_idx_l)
+                    prev_idx = arith.select(has_prev, arith.subi(idx_v, c1_idx), c0_idx_l)
+                    cur_slot = memref_d.load(sl_ir, [idx_v])
+                    prev_slot = arith.select(has_prev, memref_d.load(sl_ir, [prev_idx]), c0_i32)
+                    is_new = arith.cmpi(arith.CmpIPredicate.sgt, cur_slot, prev_slot)
+                    if_pv = scf.IfOp(is_new)
                     with ir.InsertionPoint(if_pv.then_block):
-                        slot_i32 = arith.subi(memref_d.load(sl_ir, [idx_v]), c1_i32)
+                        slot_i32 = arith.subi(cur_slot, c1_i32)
                         slot_idx = arith.index_cast(idx_ty, slot_i32)
                         slot2_i64 = arith.shli(arith.extsi(i64, slot_i32), arith.constant(i64, 1))
                         c_idx_v = arith.subi(bc, arith.muli(b_idx, c_C))
-                        memref_d.store(b_idx, o_bids, [slot_idx])
-                        memref_d.store(c_idx_v, o_cids, [slot_idx])
-                        memref_d.store(n_i32, o_gids, [slot_idx])
-                        _ptx_st_global_v2_i32(rx_i, ry_i, o_rad, slot2_i64)
-                        _ptx_st_global_v2_f32(mean_x_v, mean_y_v, o_m2d, slot2_i64)
-                        memref_d.store(mc2, o_dep, [slot_idx])
+                        memref_d.store(arith.select(valid_v, b_idx, c0_i32), o_bids, [slot_idx])
+                        memref_d.store(arith.select(valid_v, c_idx_v, c0_i32), o_cids, [slot_idx])
+                        memref_d.store(arith.select(valid_v, n_i32, c0_i32), o_gids, [slot_idx])
+                        _ptx_st_global_v2_i32(
+                            arith.select(valid_v, rx_i, c0_i32),
+                            arith.select(valid_v, ry_i, c0_i32),
+                            o_rad,
+                            slot2_i64,
+                        )
+                        _ptx_st_global_v2_f32(
+                            arith.select(valid_v, mean_x_v, c0_f),
+                            arith.select(valid_v, mean_y_v, c0_f),
+                            o_m2d,
+                            slot2_i64,
+                        )
+                        memref_d.store(arith.select(valid_v, mc2, c0_f), o_dep, [slot_idx])
                         s9 = arith.index_cast(idx_ty, arith.muli(slot_i32, arith.constant(i32, 9)))
                         for j in range(9):
                             memref_d.store(
-                                ms_v[j],
+                                arith.select(valid_v, ms_v[j], c0_f),
                                 o_rt,
                                 [s9 if j == 0 else arith.addi(s9, arith.constant(idx_ty, j))],
                             )
                         s3 = arith.index_cast(idx_ty, arith.muli(slot_i32, c3_i32))
-                        memref_d.store(nor0_v, o_nor, [s3])
-                        memref_d.store(nor1_v, o_nor, [arith.addi(s3, c1_idx)])
-                        memref_d.store(nor2_v, o_nor, [arith.addi(s3, c2_idx)])
+                        memref_d.store(arith.select(valid_v, nor0_v, c0_f), o_nor, [s3])
+                        memref_d.store(
+                            arith.select(valid_v, nor1_v, c0_f), o_nor, [arith.addi(s3, c1_idx)]
+                        )
+                        memref_d.store(
+                            arith.select(valid_v, nor2_v, c0_f), o_nor, [arith.addi(s3, c2_idx)]
+                        )
                         scf.yield_([])
                 else:
                     o_rad, o_m2d, o_dep, o_rt, o_nor = o_irs
@@ -3229,7 +3305,7 @@ def _proj_2dgs_pallas_bwd(
 _proj_2dgs_pallas_op.defvjp(vma_fwd(_proj_2dgs_pallas_fwd), vma_bwd(_proj_2dgs_pallas_bwd))
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))
 @vary_outputs
 def _proj_2dgs_packed_pallas_op(
     m_f,
@@ -3248,45 +3324,7 @@ def _proj_2dgs_packed_pallas_op(
     far_plane: float,
     radius_clip: float,
     compute_cam_grad: bool,
-):
-    del compute_cam_grad
-    return _proj_2dgs_fwd_pallas(
-        m_f,
-        q_f,
-        s_f,
-        vm_f,
-        k_f,
-        B=B,
-        C=C,
-        N=N,
-        width=width,
-        height=height,
-        near_plane=near_plane,
-        far_plane=far_plane,
-        radius_clip=radius_clip,
-        packed_mode=2,
-        slots_1d=slots,
-        nnz=nnz,
-    )
-
-
-def _proj_2dgs_packed_pallas_fwd(
-    m_f,
-    q_f,
-    s_f,
-    vm_f,
-    k_f,
-    slots,
-    B,
-    C,
-    N,
-    nnz,
-    width,
-    height,
-    near_plane,
-    far_plane,
-    radius_clip,
-    compute_cam_grad,
+    padded: bool,
 ):
     del compute_cam_grad
     out = _proj_2dgs_fwd_pallas(
@@ -3307,6 +3345,49 @@ def _proj_2dgs_packed_pallas_fwd(
         slots_1d=slots,
         nnz=nnz,
     )
+    return _mask_packed_flat(slots, nnz, out) if padded else out
+
+
+def _proj_2dgs_packed_pallas_fwd(
+    m_f,
+    q_f,
+    s_f,
+    vm_f,
+    k_f,
+    slots,
+    B,
+    C,
+    N,
+    nnz,
+    width,
+    height,
+    near_plane,
+    far_plane,
+    radius_clip,
+    compute_cam_grad,
+    padded,
+):
+    del compute_cam_grad
+    out = _proj_2dgs_fwd_pallas(
+        m_f,
+        q_f,
+        s_f,
+        vm_f,
+        k_f,
+        B=B,
+        C=C,
+        N=N,
+        width=width,
+        height=height,
+        near_plane=near_plane,
+        far_plane=far_plane,
+        radius_clip=radius_clip,
+        packed_mode=2,
+        slots_1d=slots,
+        nnz=nnz,
+    )
+    if padded:
+        out = _mask_packed_flat(slots, nnz, out)
     b_ids, c_ids, g_ids, rad, m2d, _dep, rt, _nor = out
     return out, (m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, rad, rt, m2d)
 
@@ -3322,10 +3403,11 @@ def _proj_2dgs_packed_pallas_bwd(
     far_plane,
     radius_clip,
     compute_cam_grad,
+    padded,
     res,
     cotangents,
 ):
-    del width, height, near_plane, far_plane, radius_clip
+    del width, height, near_plane, far_plane, radius_clip, padded
     m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, rad, rt, m2d = res
     _, _, _, _, v_m2d, v_dep, v_rt, v_nor = cotangents
     gm, gq, gs, gvm = _proj_2dgs_bwd_pallas(
@@ -3376,6 +3458,8 @@ def fully_fused_projection_2dgs_pallas(
     radius_clip: float = 0.0,
     compute_cam_grad: bool = True,
     packed: bool = False,
+    packed_slots: tuple[Array, int] | None = None,
+    count_only: bool = False,
 ):
     """Pallas Mosaic GPU fused 2DGS projection (dense & packed) matching fully_fused_projection_2dgs_cute."""
     batch_shape = means.shape[:-2]
@@ -3384,6 +3468,8 @@ def fully_fused_projection_2dgs_pallas(
     C = int(viewmats.shape[-3])
     out_prefix = (*batch_shape, C, N)
     if B * C * N == 0:
+        if count_only:
+            return jnp.zeros((0,), dtype=jnp.int32)
         if packed:
             return (
                 jnp.zeros((0,), dtype=jnp.int32),
@@ -3411,30 +3497,44 @@ def fully_fused_projection_2dgs_pallas(
     k_f = Ks.astype(jnp.float32).reshape(-1)
 
     if packed:
-        vis_u8 = _proj_2dgs_fwd_pallas(
-            jax.lax.stop_gradient(m_f),
-            jax.lax.stop_gradient(q_f),
-            jax.lax.stop_gradient(s_f),
-            jax.lax.stop_gradient(vm_f),
-            k_f,
-            B=B,
-            C=C,
-            N=N,
-            width=int(width),
-            height=int(height),
-            near_plane=float(near_plane),
-            far_plane=float(far_plane),
-            radius_clip=float(radius_clip),
-            packed_mode=1,
-        )
-        slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
-        indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
-        if isinstance(slots, jax.core.Tracer):
-            raise ValueError(
-                "fully_fused_projection_2dgs(..., packed=True) has data-dependent output length "
-                "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
+        if packed_slots is not None:
+            slots, cap = packed_slots
+            slots = jax.lax.stop_gradient(jnp.asarray(slots, dtype=jnp.int32).reshape(-1))
+            if int(slots.shape[0]) != B * C * N:
+                raise ValueError(
+                    f"packed_slots length {int(slots.shape[0])} does not match B*C*N={B * C * N}"
+                )
+            indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
+            nnz = int(cap)
+            padded = True
+        else:
+            vis_u8 = _proj_2dgs_fwd_pallas(
+                jax.lax.stop_gradient(m_f),
+                jax.lax.stop_gradient(q_f),
+                jax.lax.stop_gradient(s_f),
+                jax.lax.stop_gradient(vm_f),
+                k_f,
+                B=B,
+                C=C,
+                N=N,
+                width=int(width),
+                height=int(height),
+                near_plane=float(near_plane),
+                far_plane=float(far_plane),
+                radius_clip=float(radius_clip),
+                packed_mode=1,
             )
-        nnz = int(slots[-1])
+            slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
+            if count_only:
+                return slots
+            indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
+            if isinstance(slots, jax.core.Tracer):
+                raise ValueError(
+                    "fully_fused_projection_2dgs(..., packed=True) has data-dependent output length "
+                    "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
+                )
+            nnz = int(slots[-1])
+            padded = False
         if nnz == 0:
             return (
                 jnp.zeros((0,), dtype=jnp.int32),
@@ -3464,6 +3564,7 @@ def fully_fused_projection_2dgs_pallas(
             float(far_plane),
             float(radius_clip),
             bool(compute_cam_grad),
+            padded,
         )
         return (
             b_ids,

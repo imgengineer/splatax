@@ -527,6 +527,7 @@ def fully_fused_projection(
     opacities: Array | None = None,
     *,
     _compute_cam_grad: bool = True,
+    _packed_slots: tuple[Array, int] | None = None,
 ):
     """Project 3D Gaussians onto the image plane of every camera (EWA splatting).
 
@@ -625,7 +626,10 @@ def fully_fused_projection(
             opacities=opacities,
             compute_cam_grad=_compute_cam_grad,
             packed=packed,
+            packed_slots=_packed_slots,
         )
+    if _packed_slots is not None:
+        raise ValueError("_packed_slots is only supported on the Pallas backend")
     if _use_cute(means.dtype) and proj_base_supported:
         from .kernels.projection import fully_fused_projection_cute
 
@@ -940,6 +944,7 @@ def fully_fused_projection_2dgs(
     sparse_grad: bool = False,
     *,
     _compute_cam_grad: bool = True,
+    _packed_slots: tuple[Array, int] | None = None,
 ):
     """Project 2D Gaussian surfels (2DGS) onto the image plane of every camera.
 
@@ -1009,7 +1014,10 @@ def fully_fused_projection_2dgs(
             radius_clip=radius_clip,
             compute_cam_grad=_compute_cam_grad,
             packed=packed,
+            packed_slots=_packed_slots,
         )
+    if _packed_slots is not None:
+        raise ValueError("_packed_slots is only supported on the Pallas backend")
     if _use_cute(means.dtype) and proj2d_base_supported:
         from .kernels.projection_2dgs import fully_fused_projection_2dgs_cute
 

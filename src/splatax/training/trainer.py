@@ -754,6 +754,7 @@ class Trainer:
         _means_sh: Optional[Array] = None,
         _skip_isect_tail: bool = False,
         _defer_sh_bwd: bool = False,
+        _packed_slots: tuple[Array, int] | None = None,
     ):
         if splats is self.scene.splats and self._bucket_dirty and not self._syncing_bucket:
             self._flush_bucket()
@@ -826,6 +827,7 @@ class Trainer:
                 _means_sh=_means_sh,
                 _skip_isect_tail=_skip_isect_tail,
                 _defer_sh_bwd=_defer_sh_bwd,
+                _packed_slots=_packed_slots,
             )
 
         has_non_pinhole = (
@@ -866,6 +868,7 @@ class Trainer:
             _means_sh=_means_sh,
             _skip_isect_tail=_skip_isect_tail,
             _defer_sh_bwd=_defer_sh_bwd,
+            _packed_slots=_packed_slots,
         )
 
     def _take_dummy_stat(self, attr: str) -> Array:
@@ -938,6 +941,91 @@ class Trainer:
                     evicted.clear_cache()
         return fn
 
+    def _get_packed_count_fn(
+        self,
+        *,
+        n: int,
+        c: int,
+        height: int,
+        width: int,
+        camera_model: str,
+        use_pose_opt: bool,
+    ):
+        key = (
+            "packed_count",
+            n,
+            c,
+            height,
+            width,
+            camera_model,
+            use_pose_opt,
+            self.cfg.mode,
+            bool(self.cfg.antialiased),
+            self.cfg.near_plane,
+            self.cfg.far_plane,
+        )
+        fn = self._jit_step_cache.get(key)
+        if fn is not None:
+            self._jit_step_cache.move_to_end(key)
+            return fn
+
+        is_2dgs = self.cfg.mode == "2dgs"
+        calc_comp = bool(self.cfg.antialiased)
+        near_2d = 0.2 if self.cfg.near_plane is None else float(self.cfg.near_plane)
+        far_2d = 200.0 if self.cfg.far_plane is None else float(self.cfg.far_plane)
+        near_3d = 0.01 if self.cfg.near_plane is None else float(self.cfg.near_plane)
+        far_3d = 1e10 if self.cfg.far_plane is None else float(self.cfg.far_plane)
+
+        from ..pallas.projection import (
+            fully_fused_projection_2dgs_pallas,
+            fully_fused_projection_pallas,
+        )
+
+        @jax.jit
+        def _count(means, quats, raw_scales, raw_opacities, pose_embeds, viewmats, Ks, image_ids):
+            vm_eff = (
+                apply_pose_deltas_to_viewmats(pose_embeds, viewmats, image_ids)
+                if use_pose_opt
+                else viewmats
+            )
+            scales = jnp.exp(raw_scales)
+            if is_2dgs:
+                return fully_fused_projection_2dgs_pallas(
+                    means,
+                    quats,
+                    scales,
+                    vm_eff,
+                    Ks,
+                    width,
+                    height,
+                    near_plane=near_2d,
+                    far_plane=far_2d,
+                    compute_cam_grad=False,
+                    packed=True,
+                    count_only=True,
+                )
+            opacities = jax.nn.sigmoid(raw_opacities)
+            return fully_fused_projection_pallas(
+                means,
+                None,
+                quats,
+                scales,
+                vm_eff,
+                Ks,
+                width,
+                height,
+                near_plane=near_3d,
+                far_plane=far_3d,
+                calc_compensations=calc_comp,
+                camera_model=camera_model,
+                opacities=opacities,
+                compute_cam_grad=False,
+                packed=True,
+                count_only=True,
+            )
+
+        return self._cache_put_jit(key, _count)
+
     def _get_aux_jit_fn(
         self,
         *,
@@ -953,6 +1041,7 @@ class Trainer:
         post_mode: Literal["none", "bilateral_grid", "ppisp"],
         depth_m: int,
         max_isects: int | None = None,
+        packed_cap: int | None = None,
     ):
         key = (
             "aux",
@@ -973,6 +1062,7 @@ class Trainer:
             float(self.cfg.dist_loss_weight),
             float(self.cfg.depth_lambda) if depth_m > 0 else 0.0,
             max_isects,
+            packed_cap,
         )
         fn = self._jit_step_cache.get(key)
         if fn is not None:
@@ -1007,7 +1097,10 @@ class Trainer:
             tangential_coeffs,
             depth_points,
             depth_values,
+            packed_slots_arr,
         ):
+            packed_slots = None if packed_cap is None else (packed_slots_arr, packed_cap)
+
             def _loss_fn(p_d, cm, cg, pe, pp):
                 vm_eff = (
                     apply_pose_deltas_to_viewmats(pe, viewmats, image_ids)
@@ -1031,6 +1124,7 @@ class Trainer:
                     _compute_cam_grad=use_pose_opt,
                     _has_alpha_grad=False,
                     _skip_isect_tail=True,
+                    _packed_slots=packed_slots,
                 )
                 renders = out[0][..., :3]
                 info = out[-1]
@@ -1063,7 +1157,15 @@ class Trainer:
                 isect_stat = jnp.stack(
                     [info["max_isects_required"], info["isect_overflow"]]
                 ).astype(jnp.int32)
-                return loss, (info["radii"], isect_stat)
+                if packed_cap is not None:
+                    return loss, (
+                        info["radii"],
+                        isect_stat,
+                        info.get("batch_ids"),
+                        info["camera_ids"],
+                        info["gaussian_ids"],
+                    )
+                return loss, (info["radii"], isect_stat, None, None, None)
 
             return jax.value_and_grad(_loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True)(
                 p_dict, c_m2d, c_g2d, pose_embeds, post_params
@@ -2152,8 +2254,47 @@ class Trainer:
         )
 
         isect_check: tuple[Array, int | None, int] | None = None
-        if self.cfg.use_jit and not self.cfg.packed:
-            max_isects_static, max_isects_bound = self._pair_arena_bounds(n * C, width, height)
+        packed_slots_arr = jnp.zeros((0,), dtype=jnp.int32)
+        packed_cap: int | None = None
+        has_non_pinhole = (
+            camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
+        )
+        can_packed_jit = (
+            self.cfg.use_jit
+            and self.cfg.packed
+            and (is_default or is_mcmc)
+            and self.cfg.mode in ("3dgs", "2dgs")
+            and not has_non_pinhole
+            and n > 0
+            and _use_pallas(raw_params["means"].dtype)
+        )
+        if can_packed_jit:
+            count_fn = self._get_packed_count_fn(
+                n=n,
+                c=C,
+                height=height,
+                width=width,
+                camera_model=camera_model,
+                use_pose_opt=use_pose_opt,
+            )
+            packed_slots_arr = count_fn(
+                raw_params["means"],
+                raw_params["quats"],
+                raw_params["scales"],
+                raw_params["opacities"],
+                pose_embeds_val,
+                viewmats,
+                Ks,
+                img_ids_arr,
+            )
+            nnz_pk = int(packed_slots_arr[-1])
+            if nnz_pk > 0:
+                packed_cap = min(self._bucket_pair_cap(nnz_pk), n * C)
+
+        if self.cfg.use_jit and (not self.cfg.packed or packed_cap is not None):
+            arena_entries = packed_cap if packed_cap is not None else n * C
+            max_isects_static, _ = self._pair_arena_bounds(arena_entries, width, height)
+            _, max_isects_bound = self._pair_arena_bounds(n * C, width, height)
             max_isects_aux = self._with_isect_demand(None, max_isects_static, max_isects_bound)
             aux_fn = self._get_aux_jit_fn(
                 n=n,
@@ -2168,9 +2309,10 @@ class Trainer:
                 post_mode=post_mode,
                 depth_m=depth_m,
                 max_isects=max_isects_aux,
+                packed_cap=packed_cap,
             )
             (
-                (loss, (radii_out, isect_stat)),
+                (loss, (radii_out, isect_stat, b_ids_out, c_ids_out, g_ids_out)),
                 (param_grads, m2d_grad, g2d_grad, pose_grad, post_grad),
             ) = aux_fn(
                 raw_params,
@@ -2187,6 +2329,7 @@ class Trainer:
                 tan_arr,
                 dp_arr,
                 dv_arr,
+                packed_slots_arr,
             )
             if sync_loss or step < 20 or (step < 500 and step % 50 == 0) or step % 500 == 0:
                 isect_check = (isect_stat, max_isects_aux, max_isects_bound)
@@ -2195,9 +2338,15 @@ class Trainer:
                 "width": width,
                 "height": height,
                 "n_cameras": C,
+                "n_batches": 1,
                 "means2d": carrier,
                 "gradient_2dgs": grad2d_carrier,
             }
+            if packed_cap is not None:
+                if b_ids_out is not None:
+                    info["batch_ids"] = b_ids_out
+                info["camera_ids"] = c_ids_out
+                info["gaussian_ids"] = g_ids_out
         else:
             ppisp_cfg = self.ppisp.config if self.ppisp is not None else PPISPConfig()
 
@@ -2279,7 +2428,8 @@ class Trainer:
         radii = info.get("radii")
         if radii is not None:
             if self.cfg.packed and info.get("gaussian_ids") is not None:
-                vis = jnp.zeros((n,), dtype=jnp.bool_).at[info["gaussian_ids"]].set(True)
+                valid_pk = jnp.all(radii > 0, axis=-1)
+                vis = jnp.zeros((n,), dtype=jnp.bool_).at[info["gaussian_ids"]].max(valid_pk)
             else:
                 vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
         else:

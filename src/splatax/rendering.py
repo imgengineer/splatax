@@ -356,6 +356,7 @@ def _project_gaussians(
     absgrad: bool,
     means2d_grad_carrier: Array | None,
     compute_cam_grad: bool = True,
+    packed_slots: tuple[Array, int] | None = None,
 ):
     """Run 3DGS or UT projection, apply compensation opacities, and attach grad carriers."""
     if with_ut:
@@ -424,6 +425,7 @@ def _project_gaussians(
             camera_model=camera_model,
             opacities=opacities,
             _compute_cam_grad=compute_cam_grad,
+            _packed_slots=packed_slots if effective_packed else None,
         )
         if effective_packed:
             (
@@ -669,6 +671,7 @@ def rasterization(
     _means_sh: Array | None = None,
     _skip_isect_tail: bool = False,
     _defer_sh_bwd: bool = False,
+    _packed_slots: tuple[Array, int] | None = None,
 ) -> tuple[Array, Array, dict[str, Any]]:
     """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization.
 
@@ -766,7 +769,16 @@ def rasterization(
             C = int(proj_viewmats.shape[-3])
             effective_packed = False
 
-    def _project_and_assemble(vms, ks, vms_rs, carrier, cols, extras, n_cams: int):
+    def _project_and_assemble(
+        vms,
+        ks,
+        vms_rs,
+        carrier,
+        cols,
+        extras,
+        n_cams: int,
+        slots_arg: tuple[Array, int] | None,
+    ):
         # 1. Projection
         proj = _project_gaussians(
             means=means,
@@ -804,6 +816,7 @@ def rasterization(
             absgrad=absgrad,
             means2d_grad_carrier=carrier,
             compute_cam_grad=_compute_cam_grad,
+            packed_slots=slots_arg,
         )
         b_ids, c_ids, g_ids, cam_radii, _, cam_depths = proj[:6]
 
@@ -853,6 +866,14 @@ def rasterization(
         )
         col_ndim = cam_ax + (4 if sh_degree is not None else 3)
         ext_ndim = cam_ax + (4 if extra_signals_sh_degree is not None else 3)
+
+        def _cam_slots(c: int) -> tuple[Array, int] | None:
+            if _packed_slots is None:
+                return None
+            slots_all, cap_all = _packed_slots
+            base = jnp.int32(0) if c == 0 else slots_all[c * N - 1]
+            return (slots_all[c * N : (c + 1) * N] - base, min(int(cap_all), N))
+
         parts = [
             _project_and_assemble(
                 _cam(proj_viewmats, c, cam_ax + 3),
@@ -862,6 +883,7 @@ def rasterization(
                 _cam(colors, c, col_ndim),
                 _cam(extra_signals, c, ext_ndim),
                 1,
+                _cam_slots(c),
             )
             for c in range(C)
         ]
@@ -884,6 +906,7 @@ def rasterization(
             colors,
             extra_signals,
             C,
+            _packed_slots,
         )
     (
         batch_ids,
@@ -1167,6 +1190,7 @@ def rasterization_2dgs(
     _means_sh: Array | None = None,
     _skip_isect_tail: bool = False,
     _defer_sh_bwd: bool = False,
+    _packed_slots: tuple[Array, int] | None = None,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
@@ -1208,6 +1232,7 @@ def rasterization_2dgs(
         packed=packed,
         sparse_grad=sparse_grad,
         _compute_cam_grad=_compute_cam_grad,
+        _packed_slots=_packed_slots if packed else None,
     )
     if packed:
         (

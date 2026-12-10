@@ -169,21 +169,23 @@ class DefaultStrategy(Strategy):
                     grads_sel = grads.reshape(-1, n_gaussian, 2)[c_ids, gs_ids]
             else:
                 grads_sel = grads
-            radii_sel = jnp.max(radii_all, axis=-1)
-            grad_norm = jnp.linalg.norm(grads_sel, axis=-1)
+            valid_pk = jnp.all(radii_all > 0.0, axis=-1)
+            radii_sel = jnp.where(valid_pk, jnp.max(radii_all, axis=-1), 0.0)
+            grad_norm = jnp.where(valid_pk, jnp.linalg.norm(grads_sel, axis=-1), 0.0)
             n_cams = int(info["n_cameras"])
             one_scene = int(info.get("n_batches", 1)) == 1  # (camera, Gaussian) pairs are unique
             if n_cams > 1 and one_scene and info.get("camera_ids") is not None:
                 # A Gaussian has an entry for each camera that sees it, and a scatter-add of
                 # these entries adds in no fixed order on GPU. Placing them per camera and
-                # summing over the cameras adds in a fixed order.
+                # summing over the cameras adds in a fixed order; ``max`` also ensures padded
+                # zero-radius tail slots mapped to (0, 0) cannot overwrite a visible entry.
                 c_ids = jnp.asarray(info["camera_ids"], dtype=jnp.int32)
                 per_cam = jnp.zeros((n_cams, n_gaussian), dtype=jnp.float32)
-                per_cam = per_cam.at[c_ids, gs_ids].set(grad_norm)
+                per_cam = per_cam.at[c_ids, gs_ids].max(grad_norm)
                 state["grad2d"] = state["grad2d"] + jnp.sum(per_cam, axis=0)
             else:
                 state["grad2d"] = state["grad2d"].at[gs_ids].add(grad_norm)
-            state["count"] = state["count"].at[gs_ids].add(jnp.ones_like(grad_norm))
+            state["count"] = state["count"].at[gs_ids].add(valid_pk.astype(jnp.float32))
             if self.refine_scale2d_stop_iter > 0:
                 norm_rad = radii_sel / max(width, height)
                 state["radii"] = state["radii"].at[gs_ids].max(norm_rad)
