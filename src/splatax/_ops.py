@@ -316,6 +316,8 @@ def spherical_harmonics(
     _skip_shN_grad: bool = False,
     _compute_cam_grad: bool = True,
     _defer_bwd: bool = False,
+    _radii_mask: Array | None = None,
+    _active_sh_degree: Array | None = None,
 ) -> Array:
     """Evaluate spherical harmonics (SH) colors for every camera and Gaussian.
 
@@ -353,6 +355,11 @@ def spherical_harmonics(
             SH backward pass itself. Only the Pallas and CuTe backends implement it, for dense
             split ``float32`` coefficients of a single camera; otherwise ``ValueError`` is
             raised.
+        _radii_mask: Internal. Optional ``int32`` projected radii ``(..., C, N, 2)`` consumed
+            directly by the dense Pallas SH kernel to avoid materializing a boolean mask buffer.
+        _active_sh_degree: Internal. Optional runtime ``int32`` scalar masking SH bases above the
+            given degree on the deferred-backward coalesced Pallas forward path so progressive SH
+            warmup reuses a single compiled step.
 
     Returns:
         The evaluated colors, ``(..., C, N, D)`` when dense or ``(nnz, D)`` when packed.
@@ -395,6 +402,8 @@ def spherical_harmonics(
             skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
             defer_bwd=_defer_bwd,
+            radii_mask=_radii_mask,
+            active_degree=_active_sh_degree,
         )
     if _use_cute(means.dtype) and sh_dtype_ok and sh_supported:
         from .kernels.sh import spherical_harmonics_cute
@@ -945,6 +954,7 @@ def fully_fused_projection_2dgs(
     *,
     _compute_cam_grad: bool = True,
     _packed_slots: tuple[Array, int] | None = None,
+    _ell_opacities: Array | None = None,
 ):
     """Project 2D Gaussian surfels (2DGS) onto the image plane of every camera.
 
@@ -972,6 +982,9 @@ def fully_fused_projection_2dgs(
             ``jax.jit`` or ``jax.vmap``.
         sparse_grad: Accepted for API compatibility; it has no effect.
         _compute_cam_grad: Internal. When ``False``, no gradient is propagated to ``viewmats``.
+        _packed_slots: Internal. Precomputed packed scatter slots and capacity (Pallas only).
+        _ell_opacities: Internal. Optional ``(..., N)`` opacities on unpacked Pallas calls to fuse
+            conservative enclosing AccuTile ``(ell_means2d, ell_conics)`` emission into projection.
 
     Returns:
         With ``packed=False``, the tuple ``(radii, means2d, depths, ray_transforms, normals)``.
@@ -1015,9 +1028,12 @@ def fully_fused_projection_2dgs(
             compute_cam_grad=_compute_cam_grad,
             packed=packed,
             packed_slots=_packed_slots,
+            ell_opacities=_ell_opacities if not packed else None,
         )
     if _packed_slots is not None:
         raise ValueError("_packed_slots is only supported on the Pallas backend")
+    if _ell_opacities is not None:
+        raise ValueError("_ell_opacities is only supported on the unpacked Pallas backend")
     if _use_cute(means.dtype) and proj2d_base_supported:
         from .kernels.projection_2dgs import fully_fused_projection_2dgs_cute
 
@@ -1075,6 +1091,8 @@ def isect_tiles(
     _return_overflow: bool = False,
     _coalesced_emit: bool | None = None,
     _return_det_perm: bool = False,
+    _return_compact_vis: bool = False,
+    _ell_means2d: Array | None = None,
 ):
     """Find the tiles overlapped by each projected Gaussian and sort the intersections.
 
@@ -1124,6 +1142,11 @@ def isect_tiles(
         _return_det_perm: Internal. When ``True``, append the row layout that
             ``rasterize_to_pixels(..., deterministic=True)`` accepts as ``_det_perm``, or
             ``None`` when the active backend does not provide one.
+        _return_compact_vis: Internal. When ``True`` on eligible Pallas depth-first calls, emit
+            ascending compact visible indices in ``flatten_ids`` and append
+            ``(vis_ids, vis_count)``, or ``None`` when compaction is inactive.
+        _ell_means2d: Internal. Optional shifted ellipse center array matching ``means2d`` shape
+            for Pallas AccuTile bounds clipped to the ``(means2d, radii)`` projection AABB.
 
     Returns:
         The tuple ``(tiles_per_gauss, isect_ids, flatten_ids)``, extended as requested by the
@@ -1170,11 +1193,18 @@ def isect_tiles(
             return_required=_return_overflow,
             coalesced_emit=_coalesced_emit,
             return_det_perm=_return_det_perm,
+            return_compact_vis=_return_compact_vis,
+            ell_means2d=_ell_means2d,
         )
+        comp = None
+        if _return_compact_vis:
+            *res, comp = res
         if _return_det_perm:
             *res, perm = res
         out = (*res, res[4] > res[3]) if _return_overflow else tuple(res)
-        return (*out, perm) if _return_det_perm else out
+        if _return_det_perm:
+            out = (*out, perm)
+        return (*out, comp) if _return_compact_vis else out
     if _use_cute(depths.dtype):
         from .kernels.isect import isect_tiles_cute
 
@@ -1198,7 +1228,9 @@ def isect_tiles(
             coalesced_emit=_coalesced_emit,
         )
         out = (*res, res[4] > res[3]) if _return_overflow else res
-        return (*out, None) if _return_det_perm else out
+        if _return_det_perm:
+            out = (*out, None)
+        return (*out, None) if _return_compact_vis else out
     res = _isect_tiles(
         means2d,
         radii,
@@ -1225,7 +1257,9 @@ def isect_tiles(
         out = (*res, pair_count)
     else:
         out = res
-    return (*out, None) if _return_det_perm else out
+    if _return_det_perm:
+        out = (*out, None)
+    return (*out, None) if _return_compact_vis else out
 
 
 def isect_tiles_lidar(
@@ -1550,6 +1584,8 @@ def rasterize_to_pixels(
     _pair_count: Array | None = None,
     _has_alpha_grad: bool = True,
     _det_perm: Any = None,
+    _compact_vis: tuple[Array, Array] | None = None,
+    _radii: Array | None = None,
 ) -> tuple[Array, Array]:
     """Rasterize projected 3D Gaussians into images by tile-based alpha compositing.
 
@@ -1598,6 +1634,11 @@ def rasterize_to_pixels(
         _det_perm: Internal. Row layout returned by ``isect_tiles(..., _return_det_perm=True)``
             for these ``flatten_ids``; with ``deterministic=True``, the Pallas backend uses it
             instead of rebuilding it, and the other backends ignore it.
+        _compact_vis: Internal. Optional ``(vis_ids, vis_count)`` pair returned by
+            ``isect_tiles(..., _return_compact_vis=True)`` on the Pallas backend when
+            ``flatten_ids`` stores ascending compact visible indices.
+        _radii: Internal. Optional projected radii used on the Pallas backend to skip culled
+            entries during uncompacted AoS attribute packing.
 
     Returns:
         ``(render_colors, render_alphas)`` of shapes ``(..., C, image_height, image_width, D)``
@@ -1629,6 +1670,8 @@ def rasterize_to_pixels(
             has_alpha_grad=_has_alpha_grad,
             deterministic=deterministic,
             det_perm=_det_perm,
+            compact_vis=_compact_vis,
+            radii=_radii,
         )
     if deterministic:
         _require_deterministic_fallback("rasterize_to_pixels")
@@ -2231,6 +2274,8 @@ def rasterize_to_pixels_2dgs(
     distloss: bool = False,
     *,
     _pair_count: Array | None = None,
+    _compact_vis: tuple[Array, Array] | None = None,
+    _radii: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Rasterize 2D Gaussian surfels (2DGS) into images by tile-based alpha compositing.
 
@@ -2269,6 +2314,8 @@ def rasterize_to_pixels_2dgs(
         distloss: When ``True``, compute the depth distortion term into ``render_distort``;
             otherwise that output is zero.
         _pair_count: Internal; see :func:`rasterize_to_pixels`.
+        _compact_vis: Internal; see :func:`rasterize_to_pixels`.
+        _radii: Internal; see :func:`rasterize_to_pixels`.
 
     Returns:
         ``(render_colors, render_alphas, render_normals, render_distort, render_median)`` with
@@ -2303,6 +2350,8 @@ def rasterize_to_pixels_2dgs(
             absgrad=absgrad,
             distloss=distloss,
             pair_count=_pair_count,
+            compact_vis=_compact_vis,
+            radii=_radii,
         )
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
         from .kernels.rasterize_2dgs import rasterize_2dgs_cute

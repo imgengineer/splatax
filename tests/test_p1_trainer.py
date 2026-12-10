@@ -443,20 +443,22 @@ def test_trainer_bounded_lru_jit_step_cache():
     tr = Trainer(_build_scene(pts, cols, scales, quats, sh_degree=2), cfg)
 
     tgt_a = jnp.full((1, 16, 16, 3), 0.5, dtype=jnp.float32)
-    # 3 distinct sh_degree values (0, 1, 2) -> 3 distinct keys, cache maxsize=2
+    tgt_b = jnp.full((1, 16, 32, 3), 0.5, dtype=jnp.float32)
+    tgt_c = jnp.full((1, 32, 16, 3), 0.5, dtype=jnp.float32)
+    # 3 distinct image shapes -> 3 distinct keys, cache maxsize=2
     tr.train_step(0, viewmats, Ks, tgt_a)
     assert len(tr._jit_step_cache) == 1
     key0 = next(iter(tr._jit_step_cache.keys()))
 
-    tr.train_step(1, viewmats, Ks, tgt_a)
+    tr.train_step(1, viewmats, Ks, tgt_b)
     assert len(tr._jit_step_cache) == 2
 
-    # Touch step 0 (sh_degree=0) again so key0 becomes MRU and key1 becomes LRU
+    # Touch tgt_a again so key0 becomes MRU and key1 becomes LRU
     tr.train_step(0, viewmats, Ks, tgt_a)
     assert list(tr._jit_step_cache.keys())[-1] == key0
 
-    # Insert 3rd key (sh_degree=2) -> evicts key1, keeps key0 and key2
-    tr.train_step(2, viewmats, Ks, tgt_a)
+    # Insert 3rd key (tgt_c) -> evicts key1, keeps key0 and key2
+    tr.train_step(2, viewmats, Ks, tgt_c)
     assert len(tr._jit_step_cache) == 2
     assert key0 in tr._jit_step_cache
 

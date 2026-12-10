@@ -44,6 +44,8 @@ def build_compiled_train_step(
     scale_reg: float,
     normal_loss_weight: float = 0.0,
     dist_loss_weight: float = 0.0,
+    dynamic_2d_weights: bool = False,
+    dynamic_sh_degree: bool = False,
     update_default_stats: bool,
     need_radii_stat: bool,
     use_g2d_grad: bool,
@@ -98,7 +100,10 @@ def build_compiled_train_step(
         and set(names_6) == set(_CANON_6)
         and 0 <= sh_degree <= 4
     )
-    need_2d_geom = is_2dgs and (normal_loss_weight > 0.0 or dist_loss_weight > 0.0)
+    need_2d_geom = is_2dgs and (
+        dynamic_2d_weights or normal_loss_weight > 0.0 or dist_loss_weight > 0.0
+    )
+    use_2d_dist = is_2dgs and (dynamic_2d_weights or dist_loss_weight > 0.0)
     if depth_m > 0:
         render_mode_override: str | None = "RGB+ED"
     elif is_2dgs:
@@ -155,6 +160,9 @@ def build_compiled_train_step(
         mcmc_noise_scale: Array | None = None,
         mcmc_rng_key: Array | None = None,
         aux_in: tuple[Any, ...] | None = None,
+        dyn_normal_w: Array | None = None,
+        dyn_dist_w: Array | None = None,
+        dyn_sh_deg: Array | None = None,
     ):
         if has_aux:
             assert aux_in is not None
@@ -188,12 +196,31 @@ def build_compiled_train_step(
                 renders = apply_ppisp(pp, renders, image_ids, camera_ids)
             loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
             if is_2dgs:
-                if normal_loss_weight > 0.0 and out[3] is not None:
-                    n_depth = out[3] * out[1][0] if out[3].ndim == 3 else out[3] * out[1]
-                    n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(n_depth), axis=-1)
-                    loss = loss + normal_loss_weight * jnp.mean(1.0 - n_dot)
-                if dist_loss_weight > 0.0 and out[4] is not None:
-                    loss = loss + dist_loss_weight * jnp.mean(out[4])
+                if dynamic_2d_weights:
+                    assert dyn_normal_w is not None and dyn_dist_w is not None
+                    if out[3] is not None:
+                        n_depth = out[3] * out[1][0] if out[3].ndim == 3 else out[3] * out[1]
+                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(n_depth), axis=-1)
+                        n_term = jnp.mean(1.0 - n_dot)
+                        loss = loss + jax.lax.cond(
+                            dyn_normal_w > 0.0,
+                            lambda: dyn_normal_w * n_term,
+                            lambda: jnp.float32(0.0),
+                        )
+                    if out[4] is not None:
+                        d_term = jnp.mean(out[4])
+                        loss = loss + jax.lax.cond(
+                            dyn_dist_w > 0.0,
+                            lambda: dyn_dist_w * d_term,
+                            lambda: jnp.float32(0.0),
+                        )
+                else:
+                    if normal_loss_weight > 0.0 and out[3] is not None:
+                        n_depth = out[3] * out[1][0] if out[3].ndim == 3 else out[3] * out[1]
+                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(n_depth), axis=-1)
+                        loss = loss + normal_loss_weight * jnp.mean(1.0 - n_dot)
+                    if dist_loss_weight > 0.0 and out[4] is not None:
+                        loss = loss + dist_loss_weight * jnp.mean(out[4])
             if depth_m > 0:
                 assert depth_loss_fn is not None
                 loss = loss + depth_w * depth_loss_fn(out[0][0, ..., 3], depth_points, depth_values)
@@ -308,7 +335,7 @@ def build_compiled_train_step(
                     scales_activated=sc_act,
                     opacities_activated=op_act,
                     render_mode_override=render_mode_override,
-                    distloss_override=(dist_loss_weight > 0.0) if is_2dgs else None,
+                    distloss_override=use_2d_dist if is_2dgs else None,
                     max_isects=max_isects,
                     _skip_shN_grad=fuse_shN,
                     _compute_cam_grad=False,
@@ -316,6 +343,11 @@ def build_compiled_train_step(
                     _means_sh=m_sh,
                     _skip_isect_tail=True,
                     _defer_sh_bwd=fuse_sh_bwd,
+                    **(
+                        {"_active_sh_degree": dyn_sh_deg}
+                        if (dynamic_sh_degree and fuse_sh_bwd and dyn_sh_deg is not None)
+                        else {}
+                    ),
                     **extra_render_kw,
                 )
                 info = out[-1]
@@ -419,6 +451,11 @@ def build_compiled_train_step(
                 dense_opacities=(opacity_reg > 0.0),
                 # With fuse_sh_bwd, sub_grads["sh0"] above is dL/dcolors.
                 **({"sh_colors": sh_colors} if fuse_sh_bwd else {}),
+                **(
+                    {"active_sh_degree": dyn_sh_deg}
+                    if (dynamic_sh_degree and fuse_sh_bwd and dyn_sh_deg is not None)
+                    else {}
+                ),
             )
             new_params = dict(params)
             new_exp_avgs = dict(exp_avgs)
@@ -454,7 +491,7 @@ def build_compiled_train_step(
                 means2d_grad_carrier=c_m2d,
                 gradient_2dgs_carrier=c_g2d,
                 render_mode_override=render_mode_override,
-                distloss_override=(dist_loss_weight > 0.0) if is_2dgs else None,
+                distloss_override=use_2d_dist if is_2dgs else None,
                 max_isects=max_isects,
                 _compute_cam_grad=use_pose_opt,
                 _has_alpha_grad=False,
@@ -605,12 +642,18 @@ def build_compiled_train_step(
         *extra: Any,
     ):
         idx = 0
-        mcmc_noise_scale = mcmc_rng_key = aux_in = None
+        mcmc_noise_scale = mcmc_rng_key = aux_in = dyn_normal_w = dyn_dist_w = dyn_sh_deg = None
         if enable_mcmc_noise:
             mcmc_noise_scale, mcmc_rng_key = extra[0], extra[1]
             idx = 2
         if has_aux:
             aux_in = extra[idx]
+            idx += 1
+        if is_2dgs and dynamic_2d_weights:
+            dyn_normal_w, dyn_dist_w = extra[idx], extra[idx + 1]
+            idx += 2
+        if dynamic_sh_degree:
+            dyn_sh_deg = extra[idx]
         return _step_body(
             params,
             exp_avgs,
@@ -626,6 +669,9 @@ def build_compiled_train_step(
             mcmc_noise_scale,
             mcmc_rng_key,
             aux_in,
+            dyn_normal_w,
+            dyn_dist_w,
+            dyn_sh_deg,
         )
 
     return _compiled_step

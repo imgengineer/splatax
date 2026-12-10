@@ -90,6 +90,135 @@ from .modules import (
     ppisp_regularization_loss,
 )
 
+_SHARED_JIT_STEP_CACHE_MAXSIZE = 32
+_SHARED_JIT_STEP_CACHE: OrderedDict[Any, Callable[..., Any]] = OrderedDict()
+
+
+def _make_pure_render_splats_fn(
+    *,
+    mode: str,
+    packed: bool,
+    absgrad: bool,
+    tile_size: int,
+    antialiased: bool,
+    deterministic: bool,
+    near_plane: float | None,
+    far_plane: float | None,
+):
+    """Build a stateless render callback so compiled `Trainer` steps can be shared across runs."""
+
+    def _render(
+        *,
+        splats: dict[str, Any],
+        viewmats: Array,
+        Ks: Array,
+        width: int,
+        height: int,
+        sh_degree: int,
+        means2d_grad_carrier: Optional[Array] = None,
+        gradient_2dgs_carrier: Optional[Array] = None,
+        scales_activated: Optional[Array] = None,
+        opacities_activated: Optional[Array] = None,
+        render_mode_override: Optional[str] = None,
+        distloss_override: Optional[bool] = None,
+        max_isects: Optional[int] = None,
+        camera_model: str = "pinhole",
+        radial_coeffs: Optional[Array] = None,
+        tangential_coeffs: Optional[Array] = None,
+        _skip_shN_grad: bool = False,
+        _compute_cam_grad: bool = True,
+        _has_alpha_grad: bool = True,
+        _means_sh: Optional[Array] = None,
+        _skip_isect_tail: bool = False,
+        _defer_sh_bwd: bool = False,
+        _packed_slots: tuple[Array, int] | None = None,
+        _active_sh_degree: Optional[Array] = None,
+    ):
+        means = splats["means"]
+        quats = splats["quats"]
+        scales = scales_activated if scales_activated is not None else jnp.exp(splats["scales"])
+        opacities = (
+            opacities_activated
+            if opacities_activated is not None
+            else jax.nn.sigmoid(splats["opacities"])
+        )
+        sh0, shN = splats["sh0"], splats["shN"]
+        colors: Any = (sh0, shN) if not packed else jnp.concatenate([sh0, shN], axis=1)
+        if mode == "2dgs":
+            near_2d = 0.2 if near_plane is None else float(near_plane)
+            far_2d = 200.0 if far_plane is None else float(far_plane)
+            return rasterization_2dgs(
+                means=means,
+                quats=quats,
+                scales=scales,
+                opacities=opacities,
+                colors=colors,
+                viewmats=viewmats,
+                Ks=Ks,
+                width=width,
+                height=height,
+                near_plane=near_2d,
+                far_plane=far_2d,
+                sh_degree=sh_degree,
+                render_mode=render_mode_override or "RGB",  # type: ignore[arg-type]
+                packed=packed,
+                absgrad=absgrad,
+                distloss=bool(distloss_override),
+                tile_size=tile_size,
+                max_isects=max_isects,
+                gradient_2dgs_carrier=gradient_2dgs_carrier,
+                _skip_shN_grad=_skip_shN_grad,
+                _compute_cam_grad=_compute_cam_grad,
+                _means_sh=_means_sh,
+                _skip_isect_tail=_skip_isect_tail,
+                _defer_sh_bwd=_defer_sh_bwd,
+                _packed_slots=_packed_slots,
+                _active_sh_degree=_active_sh_degree,
+            )
+        has_non_pinhole = (
+            camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
+        )
+        use_ut = (mode == "3dgut") or has_non_pinhole
+        near_3d = 0.01 if near_plane is None else float(near_plane)
+        far_3d = 1e10 if far_plane is None else float(far_plane)
+        return rasterization(
+            means=means,
+            quats=quats,
+            scales=scales,
+            opacities=opacities,
+            colors=colors,
+            viewmats=viewmats,
+            Ks=Ks,
+            width=width,
+            height=height,
+            near_plane=near_3d,
+            far_plane=far_3d,
+            sh_degree=sh_degree,
+            render_mode=render_mode_override or "RGB",  # type: ignore[arg-type]
+            packed=packed,
+            absgrad=absgrad,
+            tile_size=tile_size,
+            max_isects=max_isects,
+            rasterize_mode="antialiased" if antialiased else "classic",
+            with_ut=use_ut,
+            with_eval3d=use_ut,
+            camera_model=camera_model,  # type: ignore[arg-type]
+            radial_coeffs=radial_coeffs,
+            tangential_coeffs=tangential_coeffs,
+            means2d_grad_carrier=means2d_grad_carrier,
+            deterministic=deterministic,
+            _skip_shN_grad=_skip_shN_grad,
+            _compute_cam_grad=_compute_cam_grad,
+            _has_alpha_grad=_has_alpha_grad,
+            _means_sh=_means_sh,
+            _skip_isect_tail=_skip_isect_tail,
+            _defer_sh_bwd=_defer_sh_bwd,
+            _packed_slots=_packed_slots,
+            _active_sh_degree=_active_sh_degree,
+        )
+
+    return _render
+
 
 def _xla_deterministic_ops_enabled() -> bool:
     """Whether ``XLA_FLAGS`` turns on ``--xla_gpu_deterministic_ops`` (the last setting wins).
@@ -419,6 +548,7 @@ class Trainer:
         self._mcmc_scale_cache: tuple[float, Array] | None = None
         self._zero_f32_scalar: Array = jnp.asarray(0.0, dtype=jnp.float32)
         self._n_scalar_cache: tuple[int, Array] | None = None
+        self._sh_deg_scalar_cache: dict[int, Array] = {}
         self._owned_param_ids: set[int] = set()
         self._dummy_grad2d_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
         self._dummy_count_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
@@ -658,6 +788,7 @@ class Trainer:
         mcmc_noise_k: float = 100.0,
         aux_key: tuple[Any, ...] | None = None,
         aux_config: dict[str, Any] | None = None,
+        dynamic_sh_degree: bool = False,
     ):
         use_pallas_f32 = _use_pallas(jnp.float32)
         use_cute_f32 = _use_cute(jnp.float32)
@@ -668,6 +799,10 @@ class Trainer:
             "pallas"
             if (can_fuse6 and use_pallas_f32)
             else ("cute" if (can_fuse6 and use_cute_f32) else "none")
+        )
+        is_2dgs = self.cfg.mode == "2dgs"
+        need_2d_geom = is_2dgs and (
+            float(normal_loss_weight) > 0.0 or float(dist_loss_weight) > 0.0
         )
         key = (
             cap,
@@ -683,49 +818,97 @@ class Trainer:
             use_pallas_f32,
             fused6_backend,
             opt_hparams,
-            float(normal_loss_weight),
-            float(dist_loss_weight),
+            need_2d_geom,
             max_isects,
             bool(enable_mcmc_noise),
             float(mcmc_noise_t) if enable_mcmc_noise else 0.0,
             float(mcmc_noise_k) if enable_mcmc_noise else 0.0,
             aux_key,
+            bool(dynamic_sh_degree),
         )
         fn = self._jit_step_cache.get(key)
         if fn is not None:
             self._jit_step_cache.move_to_end(key)
             return fn
-        fn = build_compiled_train_step(
-            render_splats_fn=self._render_splats,
-            is_2dgs=(self.cfg.mode == "2dgs"),
-            cap=cap,
-            c=c,
-            height=height,
-            width=width,
-            sh_degree=sh_degree,
-            ssim_lambda=float(self.cfg.ssim_lambda),
-            opacity_reg=float(self.cfg.opacity_reg),
-            scale_reg=float(self.cfg.scale_reg),
-            normal_loss_weight=float(normal_loss_weight),
-            dist_loss_weight=float(dist_loss_weight),
-            update_default_stats=update_default_stats,
-            need_radii_stat=need_radii_stat,
-            use_g2d_grad=use_g2d_grad,
-            is_bucketed=is_bucketed,
-            fused6_backend=fused6_backend,
-            opt_hparams=opt_hparams,
-            max_isects=max_isects,
-            enable_mcmc_noise=enable_mcmc_noise,
-            mcmc_noise_t=mcmc_noise_t,
-            mcmc_noise_k=mcmc_noise_k,
-            aux_config=aux_config,
+        can_share = (
+            aux_config is None
+            and type(self)._render_splats is Trainer._render_splats
+            and "_render_splats" not in self.__dict__
         )
+        shared_key: Any = None
+        if can_share:
+            shared_key = (
+                self.cfg.mode,
+                bool(self.cfg.packed),
+                bool(self.cfg.absgrad),
+                int(self.cfg.tile_size),
+                bool(self.cfg.antialiased),
+                bool(self.cfg.deterministic),
+                None if self.cfg.near_plane is None else float(self.cfg.near_plane),
+                None if self.cfg.far_plane is None else float(self.cfg.far_plane),
+                float(self.cfg.ssim_lambda),
+                float(self.cfg.opacity_reg),
+                float(self.cfg.scale_reg),
+                bool(jax.config.jax_enable_x64),
+                key,
+            )
+            fn = _SHARED_JIT_STEP_CACHE.get(shared_key)
+            if fn is not None:
+                _SHARED_JIT_STEP_CACHE.move_to_end(shared_key)
+        if fn is None:
+            render_fn = (
+                _make_pure_render_splats_fn(
+                    mode=self.cfg.mode,
+                    packed=bool(self.cfg.packed),
+                    absgrad=bool(self.cfg.absgrad),
+                    tile_size=int(self.cfg.tile_size),
+                    antialiased=bool(self.cfg.antialiased),
+                    deterministic=bool(self.cfg.deterministic),
+                    near_plane=self.cfg.near_plane,
+                    far_plane=self.cfg.far_plane,
+                )
+                if can_share
+                else self._render_splats
+            )
+            fn = build_compiled_train_step(
+                render_splats_fn=render_fn,
+                is_2dgs=is_2dgs,
+                cap=cap,
+                c=c,
+                height=height,
+                width=width,
+                sh_degree=sh_degree,
+                ssim_lambda=float(self.cfg.ssim_lambda),
+                opacity_reg=float(self.cfg.opacity_reg),
+                scale_reg=float(self.cfg.scale_reg),
+                normal_loss_weight=float(normal_loss_weight),
+                dist_loss_weight=float(dist_loss_weight),
+                dynamic_2d_weights=need_2d_geom,
+                dynamic_sh_degree=bool(dynamic_sh_degree),
+                update_default_stats=update_default_stats,
+                need_radii_stat=need_radii_stat,
+                use_g2d_grad=use_g2d_grad,
+                is_bucketed=is_bucketed,
+                fused6_backend=fused6_backend,
+                opt_hparams=opt_hparams,
+                max_isects=max_isects,
+                enable_mcmc_noise=enable_mcmc_noise,
+                mcmc_noise_t=mcmc_noise_t,
+                mcmc_noise_k=mcmc_noise_k,
+                aux_config=aux_config,
+            )
+            if can_share:
+                _SHARED_JIT_STEP_CACHE[shared_key] = fn
+                while len(_SHARED_JIT_STEP_CACHE) > _SHARED_JIT_STEP_CACHE_MAXSIZE:
+                    _, s_evicted = _SHARED_JIT_STEP_CACHE.popitem(last=False)
+                    if hasattr(s_evicted, "clear_cache"):
+                        s_evicted.clear_cache()
         self._jit_step_cache[key] = fn
         max_sz = int(self.cfg.jit_cache_maxsize)
         if max_sz > 0:
             while len(self._jit_step_cache) > max_sz:
                 _, evicted = self._jit_step_cache.popitem(last=False)
-                if hasattr(evicted, "clear_cache"):
+                if not can_share and hasattr(evicted, "clear_cache"):
                     evicted.clear_cache()
         return fn
 
@@ -755,6 +938,7 @@ class Trainer:
         _skip_isect_tail: bool = False,
         _defer_sh_bwd: bool = False,
         _packed_slots: tuple[Array, int] | None = None,
+        _active_sh_degree: Optional[Array] = None,
     ):
         if splats is self.scene.splats and self._bucket_dirty and not self._syncing_bucket:
             self._flush_bucket()
@@ -828,6 +1012,7 @@ class Trainer:
                 _skip_isect_tail=_skip_isect_tail,
                 _defer_sh_bwd=_defer_sh_bwd,
                 _packed_slots=_packed_slots,
+                _active_sh_degree=_active_sh_degree,
             )
 
         has_non_pinhole = (
@@ -869,6 +1054,7 @@ class Trainer:
             _skip_isect_tail=_skip_isect_tail,
             _defer_sh_bwd=_defer_sh_bwd,
             _packed_slots=_packed_slots,
+            _active_sh_degree=_active_sh_degree,
         )
 
     def _take_dummy_stat(self, attr: str) -> Array:
@@ -1562,12 +1748,34 @@ class Trainer:
                     else self._zero_f32_scalar,
                 )
 
+            can_dyn_sh = (
+                _use_pallas(jnp.float32)
+                and not bool(jax.config.jax_enable_x64)
+                and not self.cfg.packed
+                and 1 <= self.cfg.sh_degree <= 4
+                and C == 1
+                and cap > 0
+                and type(self)._render_splats is Trainer._render_splats
+                and "_render_splats" not in self.__dict__
+                and not (has_aux and aux_config is not None and aux_config.get("use_pose_opt"))
+                and len(opt_hparams_list) == 6
+                and {name for name, _, _, _ in opt_hparams_list}
+                == {"means", "scales", "quats", "opacities", "sh0", "shN"}
+                and len({(b1, b2, eps) for _, b1, b2, eps in opt_hparams_list}) == 1
+                and "sh0" in params_in
+                and "shN" in params_in
+                and all(params_in[k].dtype == jnp.float32 for k in ("means", "sh0", "shN"))
+                and int(params_in["sh0"].size) // cap == 3
+                and 0 < int(params_in["shN"].size) // cap <= 72
+                and (int(params_in["shN"].size) // cap) % 3 == 0
+                and ((self.cfg.sh_degree + 1) ** 2 - 1) * 3 <= int(params_in["shN"].size) // cap
+            )
             compiled_step = self._get_jit_step(
                 cap=cap,
                 c=C,
                 height=height,
                 width=width,
-                sh_degree=sh_degree,
+                sh_degree=self.cfg.sh_degree if can_dyn_sh else sh_degree,
                 update_default_stats=update_default_stats,
                 need_radii_stat=need_radii_stat,
                 use_g2d_grad=use_g2d_grad,
@@ -1581,6 +1789,7 @@ class Trainer:
                 mcmc_noise_k=float(self.strategy.noise_opacity_k) if is_mcmc else 100.0,
                 aux_key=aux_key,
                 aux_config=aux_config,
+                dynamic_sh_degree=can_dyn_sh,
             )
             if self._n_scalar_cache is None or self._n_scalar_cache[0] != n:
                 self._n_scalar_cache = (n, jnp.asarray(n, dtype=jnp.int32))
@@ -1592,6 +1801,19 @@ class Trainer:
                 extra_args.extend((mcmc_noise_scale_arr, mcmc_rng_in))
             if has_aux:
                 extra_args.append(aux_in)
+            if self.cfg.mode == "2dgs" and (eff_normal_w > 0.0 or eff_dist_w > 0.0):
+                extra_args.extend(
+                    (
+                        jnp.asarray(eff_normal_w, dtype=jnp.float32),
+                        jnp.asarray(eff_dist_w, dtype=jnp.float32),
+                    )
+                )
+            if can_dyn_sh:
+                sh_arr = self._sh_deg_scalar_cache.get(sh_degree)
+                if sh_arr is None:
+                    sh_arr = jnp.asarray(sh_degree, dtype=jnp.int32)
+                    self._sh_deg_scalar_cache[sh_degree] = sh_arr
+                extra_args.append(sh_arr)
             step_out = compiled_step(
                 params_in,
                 m_in,

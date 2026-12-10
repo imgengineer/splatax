@@ -2344,6 +2344,27 @@ def _ptx_ld_global_v4_f32(
     )
 
 
+def _ptx_ld_global_v2_i32(g_ir: ir.Value, g_off_i64: ir.Value) -> tuple[ir.Value, ir.Value]:
+    """Emit 8-byte aligned ``ld.global.v2.s32`` vector load returning 2 ``i32`` values."""
+    i32 = ir.IntegerType.get_signless(32)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
+    )
+    st_ty = ir.Type.parse("!llvm.struct<(i32, i32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [g_ptr],
+        "ld.global.v2.s32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+    )
+    return (
+        llvm.extractvalue(i32, res, [0]),
+        llvm.extractvalue(i32, res, [1]),
+    )
+
+
 def _ptx_ld_global_v2_f32(g_ir: ir.Value, g_off_i64: ir.Value) -> tuple[ir.Value, ir.Value]:
     """Emit 8-byte aligned ``ld.global.v2.f32`` vector load returning 2 ``f32`` values."""
     f32 = ir.F32Type.get()

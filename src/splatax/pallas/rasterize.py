@@ -48,6 +48,7 @@ from ._mgpu import (
     _ptx_cp_async_wait_all,
     _ptx_ex2_approx,
     _ptx_ld_global_v2_f32,
+    _ptx_ld_global_v2_i32,
     _ptx_ld_shared_f32,
     _ptx_ld_shared_i32,
     _ptx_ld_shared_v2_f32,
@@ -254,6 +255,9 @@ def _aos_stride_3dgs(cdim: int) -> int:
     return 8 if cdim <= 2 else (12 if cdim <= 4 else 16)
 
 
+_L2_RADII_SKIP_MAX_BYTES: int = 32_000_000
+
+
 def _aos_cull_ext_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
     """Slot of the ``(ex, ey)`` culling extents in an AoS record, or None without two free slots.
 
@@ -261,6 +265,14 @@ def _aos_cull_ext_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
     """
     slot = aos_stride - 2
     return slot if slot >= 6 + cdim else None
+
+
+def _aos_gid_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
+    """Free padding slot inside a 3DGS AoS record used to store the original Gaussian index."""
+    used = 6 + cdim
+    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride)
+    limit = aos_stride if ext_slot is None else ext_slot
+    return used if used < limit else None
 
 
 def _should_use_aos_3dgs(
@@ -285,23 +297,39 @@ def _pack_aos_3dgs_pallas(
     m_count: int,
     cdim: int,
     aos_stride: int,
+    vis_order_1d: Array | None = None,
+    vis_count_1d: Array | None = None,
+    radii_1d: Array | None = None,
+    gid_slot: int | None = None,
 ) -> Array:
-    """Pack SoA 3DGS attributes into 16B-aligned AoS tuples (8/12/16 f32s) via v4 stores.
+    """Pack SoA 3DGS attributes into 16B-aligned AoS tuples (8/12/16 f32s) via v4/v8 stores.
 
-    When `_aos_cull_ext_slot_3dgs` finds two free slots, they hold the culling extents from
-    `_mlir_cull_extents`, so the fused kernels cull without recomputing them per warp.
+    When ``vis_order_1d`` and ``vis_count_1d`` are provided, packs only visible primitives
+    ``vid in [0, vis_count)`` gathered from ``gid = vis_order_1d[vid]`` into sequential
+    compact slots with early CTA exit. Otherwise, when ``radii_1d`` is provided, skips
+    culled Gaussians (``rx <= 0`` or ``ry <= 0``). When `_aos_cull_ext_slot_3dgs` finds two free
+    slots, they hold the culling extents from `_mlir_cull_extents`, so the fused kernels cull
+    without recomputing them per warp.
     """
     if m_count <= 0:
         return jnp.zeros((1,), dtype=jnp.float32)
 
+    use_compact = vis_order_1d is not None and vis_count_1d is not None
+    use_radii = (not use_compact) and radii_1d is not None
+    ord_arg = vis_order_1d if use_compact else jnp.zeros((1,), dtype=jnp.int32)
+    cnt_arg = vis_count_1d if use_compact else jnp.zeros((1,), dtype=jnp.int32)
+    rad_arg = radii_1d if use_radii else jnp.zeros((1,), dtype=jnp.int32)
     use_bw_v8 = bool(_is_blackwell() and aos_stride % 8 == 0)
     ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride)
 
-    def kernel(m2d_ref, con_ref, col_ref, opa_ref, out_ref):
+    def kernel(m2d_ref, con_ref, col_ref, opa_ref, ord_ref, cnt_ref, rad_ref, out_ref):
         block_id_arg = mgpu_program_id(0)
 
         @plgpu.inline_mgpu(
             arg_types=(
+                _REF_RO,
+                _REF_RO,
+                _REF_RO,
                 _REF_RO,
                 _REF_RO,
                 _REF_RO,
@@ -311,65 +339,104 @@ def _pack_aos_3dgs_pallas(
             ),
             return_type=(),
         )
-        def _pack(ctx, m2d_ir, con_ir, col_ir, opa_ir, out_ir, bid_fa):
+        def _pack(ctx, m2d_ir, con_ir, col_ir, opa_ir, ord_ir, cnt_ir, rad_ir, out_ir, bid_fa):
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
             i64 = ir.IntegerType.get_signless(64)
             f32 = ir.F32Type.get()
-            tid = gpu_d.thread_id(gpu_d.Dimension.x)
-            bid = _extract_splat(bid_fa)
-            i_i32 = arith.addi(
-                arith.muli(bid, arith.constant(i32, 256)), arith.index_cast(i32, tid)
-            )
+            c0_i32 = arith.constant(i32, 0)
             c_m = arith.constant(i32, m_count)
-            c0_f32 = arith.constant(f32, 0.0)
-            if_in = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, i_i32, c_m))
-            with ir.InsertionPoint(if_in.then_block):
-                gi = arith.index_cast(idx_ty, i_i32)
-                g2_i64 = arith.shli(arith.extsi(i64, i_i32), arith.constant(i64, 1))
-                gb_i64 = arith.muli(arith.extsi(i64, i_i32), arith.constant(i64, aos_stride))
-                g3 = arith.muli(gi, arith.constant(idx_ty, 3))
-                gc = gi if cdim == 1 else arith.muli(gi, arith.constant(idx_ty, cdim))
-
-                mx, my = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
-                c0 = memref_d.load(con_ir, [g3])
-                c1 = memref_d.load(con_ir, [arith.addi(g3, arith.constant(idx_ty, 1))])
-                c2 = memref_d.load(con_ir, [arith.addi(g3, arith.constant(idx_ty, 2))])
-                op = memref_d.load(opa_ir, [gi])
-                cols = [
-                    memref_d.load(
-                        col_ir, [gc if c == 0 else arith.addi(gc, arith.constant(idx_ty, c))]
+            bid = _extract_splat(bid_fa)
+            cta_base = arith.muli(bid, arith.constant(i32, 256))
+            lim = (
+                arith.minsi(
+                    arith.maxsi(memref_d.load(cnt_ir, [arith.constant(idx_ty, 0)]), c0_i32), c_m
+                )
+                if use_compact
+                else c_m
+            )
+            if_cta = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, cta_base, lim))
+            with ir.InsertionPoint(if_cta.then_block):
+                tid = gpu_d.thread_id(gpu_d.Dimension.x)
+                out_i32 = arith.addi(cta_base, arith.index_cast(i32, tid))
+                c0_f32 = arith.constant(f32, 0.0)
+                if_in = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, out_i32, lim))
+                with ir.InsertionPoint(if_in.then_block):
+                    src_i32 = (
+                        memref_d.load(ord_ir, [arith.index_cast(idx_ty, out_i32)])
+                        if use_compact
+                        else out_i32
                     )
-                    for c in range(cdim)
-                ]
-                vals: list[ir.Value] = [mx, my, c0, c1, c2, op, *cols]
-                while len(vals) < aos_stride:
-                    vals.append(c0_f32)
-                if ext_slot is not None:
-                    vals[ext_slot], vals[ext_slot + 1] = _mlir_cull_extents(c0, c1, c2, op)
-                if use_bw_v8:
-                    for v_i in range(aos_stride // 8):
-                        off_i64 = (
-                            gb_i64 if v_i == 0 else arith.addi(gb_i64, arith.constant(i64, v_i * 8))
+                    g2_i64 = arith.shli(arith.extsi(i64, src_i32), arith.constant(i64, 1))
+
+                    def _emit_pack() -> None:
+                        gi = arith.index_cast(idx_ty, src_i32)
+                        gb_i64 = arith.muli(
+                            arith.extsi(i64, out_i32), arith.constant(i64, aos_stride)
                         )
-                        _ptx_st_global_v8_f32(*vals[v_i * 8 : v_i * 8 + 8], out_ir, off_i64)
-                else:
-                    for v_i in range(aos_stride // 4):
-                        off_i64 = (
-                            gb_i64 if v_i == 0 else arith.addi(gb_i64, arith.constant(i64, v_i * 4))
+                        g3 = arith.muli(gi, arith.constant(idx_ty, 3))
+                        gc = gi if cdim == 1 else arith.muli(gi, arith.constant(idx_ty, cdim))
+
+                        mx, my = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
+                        c0 = memref_d.load(con_ir, [g3])
+                        c1 = memref_d.load(con_ir, [arith.addi(g3, arith.constant(idx_ty, 1))])
+                        c2 = memref_d.load(con_ir, [arith.addi(g3, arith.constant(idx_ty, 2))])
+                        op = memref_d.load(opa_ir, [gi])
+                        cols = [
+                            memref_d.load(
+                                col_ir,
+                                [gc if c == 0 else arith.addi(gc, arith.constant(idx_ty, c))],
+                            )
+                            for c in range(cdim)
+                        ]
+                        vals: list[ir.Value] = [mx, my, c0, c1, c2, op, *cols]
+                        while len(vals) < aos_stride:
+                            vals.append(c0_f32)
+                        if use_compact and gid_slot is not None:
+                            vals[gid_slot] = arith.bitcast(f32, src_i32)
+                        if ext_slot is not None:
+                            vals[ext_slot], vals[ext_slot + 1] = _mlir_cull_extents(c0, c1, c2, op)
+                        if use_bw_v8:
+                            for v_i in range(aos_stride // 8):
+                                off_i64 = (
+                                    gb_i64
+                                    if v_i == 0
+                                    else arith.addi(gb_i64, arith.constant(i64, v_i * 8))
+                                )
+                                _ptx_st_global_v8_f32(*vals[v_i * 8 : v_i * 8 + 8], out_ir, off_i64)
+                        else:
+                            for v_i in range(aos_stride // 4):
+                                off_i64 = (
+                                    gb_i64
+                                    if v_i == 0
+                                    else arith.addi(gb_i64, arith.constant(i64, v_i * 4))
+                                )
+                                _ptx_st_global_v4_f32(
+                                    vals[v_i * 4],
+                                    vals[v_i * 4 + 1],
+                                    vals[v_i * 4 + 2],
+                                    vals[v_i * 4 + 3],
+                                    out_ir,
+                                    off_i64,
+                                )
+
+                    if use_radii:
+                        rx, ry = _ptx_ld_global_v2_i32(rad_ir, g2_i64)
+                        vis = arith.andi(
+                            arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
+                            arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
                         )
-                        _ptx_st_global_v4_f32(
-                            vals[v_i * 4],
-                            vals[v_i * 4 + 1],
-                            vals[v_i * 4 + 2],
-                            vals[v_i * 4 + 3],
-                            out_ir,
-                            off_i64,
-                        )
+                        if_vis = scf.IfOp(vis)
+                        with ir.InsertionPoint(if_vis.then_block):
+                            _emit_pack()
+                            scf.yield_([])
+                    else:
+                        _emit_pack()
+                    scf.yield_([])
                 scf.yield_([])
 
-        _pack(m2d_ref, con_ref, col_ref, opa_ref, out_ref, block_id_arg)
+        _pack(m2d_ref, con_ref, col_ref, opa_ref, ord_ref, cnt_ref, rad_ref, out_ref, block_id_arg)
 
     return mgpu_call(
         kernel,
@@ -379,7 +446,7 @@ def _pack_aos_3dgs_pallas(
         compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
-    )(m2d_1d, con_1d, col_1d, opa_1d)
+    )(m2d_1d, con_1d, col_1d, opa_1d, ord_arg, cnt_arg, rad_arg)
 
 
 def _backward_3dgs_pallas_fused(
@@ -414,6 +481,7 @@ def _backward_3dgs_pallas_fused(
     aos_stride: int,
     deterministic: bool = False,
     det_perm: DetPerm | None = None,
+    gid_slot: int | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     """Fused MLIR 8x8 quadrant backward kernel with packed warp reduction & 2-barrier cp.async.
 
@@ -1374,6 +1442,17 @@ def _backward_3dgs_pallas_fused(
                                     arith.cmpi(arith.CmpIPredicate.ne, any_wh, c0_i32)
                                 )
                                 with ir.InsertionPoint(if_any.then_block):
+                                    if use_aos and gid_slot is not None and not det:
+                                        assert b_aos is not None
+                                        g_fl = _ptx_ld_shared_i32(
+                                            _smem_addr_u32(
+                                                b_aos,
+                                                arith.muli(
+                                                    slot_fl, arith.constant(i32, aos_stride)
+                                                ),
+                                            ),
+                                            gid_slot * 4,
+                                        )
                                     sg_lane = _smem_addr_u32(
                                         b_grad, arith.muli(lane, arith.constant(i32, grad_stride))
                                     )
@@ -2758,6 +2837,7 @@ def _backward_3dgs_pallas(
     has_alpha_grad: bool = True,
     deterministic: bool = False,
     det_perm: DetPerm | None = None,
+    gid_slot: int | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
@@ -2823,6 +2903,7 @@ def _backward_3dgs_pallas(
             aos_stride=aos_stride,
             deterministic=deterministic,
             det_perm=det_perm,
+            gid_slot=gid_slot,
         )
 
     num_tiles_per_img = tw * th
@@ -3127,7 +3208,7 @@ def _backward_3dgs_pallas(
     return gm, gc, gcol, gop, gbg, gabs
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(14, 30)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(17, 35)))
 @vary_outputs
 def _rast3d_pallas_op(
     m2d,
@@ -3144,6 +3225,9 @@ def _rast3d_pallas_op(
     dp_ends,
     dp_seg,
     dp_lim,
+    vis_ord,
+    vis_cnt,
+    rad_a,
     m_count: int,
     n_imgs: int,
     width: int,
@@ -3160,6 +3244,8 @@ def _rast3d_pallas_op(
     has_alpha_grad: bool,
     deterministic: bool,
     has_det_perm: bool,
+    has_compact_vis: bool,
+    has_radii: bool,
 ):
     del carrier, has_carrier, has_alpha_grad, deterministic, has_det_perm
     del dp_rows, dp_ends, dp_seg, dp_lim
@@ -3168,7 +3254,7 @@ def _rast3d_pallas_op(
     col_1d = col.reshape(-1)
     opa_1d = opa.reshape(-1)
     aos_stride = _aos_stride_3dgs(cdim)
-    use_aos = _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, False)
+    use_aos = has_compact_vis or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, False)
     packed_1d = (
         _pack_aos_3dgs_pallas(
             m2d_1d,
@@ -3178,6 +3264,9 @@ def _rast3d_pallas_op(
             m_count=m_count,
             cdim=cdim,
             aos_stride=aos_stride,
+            vis_order_1d=vis_ord if has_compact_vis else None,
+            vis_count_1d=vis_cnt if has_compact_vis else None,
+            radii_1d=rad_a if has_radii else None,
         )
         if use_aos
         else jnp.zeros((1,), dtype=jnp.float32)
@@ -3229,6 +3318,9 @@ def _rast3d_pallas_fwd(
     dp_ends,
     dp_seg,
     dp_lim,
+    vis_ord,
+    vis_cnt,
+    rad_a,
     m_count,
     n_imgs,
     width,
@@ -3245,6 +3337,8 @@ def _rast3d_pallas_fwd(
     has_alpha_grad,
     deterministic,
     has_det_perm,
+    has_compact_vis,
+    has_radii,
 ):
     del has_carrier, has_alpha_grad, deterministic, has_det_perm
     m2d = m2d.value
@@ -3258,12 +3352,16 @@ def _rast3d_pallas_fwd(
     msk_a = msk_a.value
     pc_a = pc_a.value
     dp = (dp_rows.value, dp_ends.value, dp_seg.value, dp_lim.value)
+    vis_ord_v = vis_ord.value
+    vis_cnt_v = vis_cnt.value
+    rad_v = rad_a.value
     m2d_1d = m2d.reshape(-1)
     con_1d = con.reshape(-1)
     col_1d = col.reshape(-1)
     opa_1d = opa.reshape(-1)
     aos_stride = _aos_stride_3dgs(cdim)
-    use_aos = _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
+    use_aos = has_compact_vis or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
+    gid_slot = _aos_gid_slot_3dgs(cdim, aos_stride) if has_compact_vis else None
     packed_1d = (
         _pack_aos_3dgs_pallas(
             m2d_1d,
@@ -3273,6 +3371,10 @@ def _rast3d_pallas_fwd(
             m_count=m_count,
             cdim=cdim,
             aos_stride=aos_stride,
+            vis_order_1d=vis_ord_v if has_compact_vis else None,
+            vis_count_1d=vis_cnt_v if has_compact_vis else None,
+            radii_1d=rad_v if has_radii else None,
+            gid_slot=gid_slot,
         )
         if use_aos
         else jnp.zeros((1,), dtype=jnp.float32)
@@ -3321,6 +3423,8 @@ def _rast3d_pallas_fwd(
         last_local,
         pc_a,
         *dp,
+        vis_ord_v,
+        vis_cnt_v,
     )
 
 
@@ -3341,13 +3445,18 @@ def _rast3d_pallas_bwd(
     has_alpha_grad,
     deterministic,
     has_det_perm,
+    has_compact_vis,
+    has_radii,
     res,
     cotangents,
 ):
+    del has_radii
     m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local, pc_a = res[:12]
-    dp_rows, dp_ends, dp_seg, dp_lim = res[12:]
+    dp_rows, dp_ends, dp_seg, dp_lim, vis_ord_v, vis_cnt_v = res[12:]
+    del vis_ord_v, vis_cnt_v
     aos_stride = _aos_stride_3dgs(cdim)
-    use_aos = _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
+    gid_slot = _aos_gid_slot_3dgs(cdim, aos_stride) if has_compact_vis else None
+    use_aos = has_compact_vis or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
     v_rgb, v_alpha = cotangents
     SymZero = jax.custom_derivatives.SymbolicZero
     eff_alpha_grad = bool(has_alpha_grad) and (not isinstance(v_alpha, SymZero))
@@ -3402,6 +3511,7 @@ def _rast3d_pallas_bwd(
         has_alpha_grad=eff_alpha_grad,
         deterministic=deterministic,
         det_perm=det_perm,
+        gid_slot=gid_slot,
     )
     return (
         gm.reshape(m_alloc, 2),
@@ -3410,7 +3520,7 @@ def _rast3d_pallas_bwd(
         gop.reshape(m_alloc),
         gbg if has_bg else jnp.zeros_like(bg),
         gabs.reshape(m_alloc, 2) if has_carrier else jnp.zeros((m_alloc, 2), dtype=jnp.float32),
-        *((None,) * 8),
+        *((None,) * 11),
     )
 
 
@@ -3438,6 +3548,8 @@ def rasterize_3dgs_pallas(
     has_alpha_grad: bool = True,
     deterministic: bool = False,
     det_perm: DetPerm | None = None,
+    compact_vis: tuple[Array, Array] | None = None,
+    radii: Array | None = None,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU 3DGS tile-sorted rasterizer with exact custom_vjp.
 
@@ -3516,6 +3628,34 @@ def rasterize_3dgs_pallas(
     else:
         dp_args = (jnp.zeros((1,), dtype=jnp.int32),) * 4
 
+    has_compact_vis = compact_vis is not None and n_isects > 0 and M > 0
+    aos_stride_req = _aos_stride_3dgs(D)
+    if has_compact_vis:
+        if (
+            tile_size != 16
+            or D > 8
+            or deterministic
+            or has_carrier
+            or _aos_gid_slot_3dgs(D, aos_stride_req) is None
+        ):
+            raise ValueError(
+                "compact_vis requires non-deterministic, non-absgrad tile_size=16 with a free "
+                "AoS index slot (channels in {1, 3, 5, 6, 7})"
+            )
+        assert compact_vis is not None
+        vis_ord_arg = compact_vis[0].astype(jnp.int32).reshape(-1)
+        vis_cnt_arg = jnp.asarray(compact_vis[1], dtype=jnp.int32).reshape(1)
+    else:
+        vis_ord_arg = jnp.zeros((1,), dtype=jnp.int32)
+        vis_cnt_arg = jnp.zeros((1,), dtype=jnp.int32)
+    has_radii = (
+        (not has_compact_vis)
+        and radii is not None
+        and M > 0
+        and M * aos_stride_req * 4 <= _L2_RADII_SKIP_MAX_BYTES
+    )
+    rad_arg = radii.astype(jnp.int32).reshape(-1) if has_radii else jnp.zeros((1,), dtype=jnp.int32)
+
     rgb, alpha = _rast3d_pallas_op(
         m2d_safe,
         con_safe,
@@ -3528,6 +3668,9 @@ def rasterize_3dgs_pallas(
         mask_arg,
         pc_arg,
         *dp_args,
+        vis_ord_arg,
+        vis_cnt_arg,
+        rad_arg,
         M,
         n_imgs,
         image_width,
@@ -3544,6 +3687,8 @@ def rasterize_3dgs_pallas(
         bool(has_alpha_grad),
         bool(deterministic),
         has_det_perm,
+        has_compact_vis,
+        has_radii,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),

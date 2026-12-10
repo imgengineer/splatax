@@ -594,7 +594,9 @@ def test_isect_tiles_negative_depth_and_bounds(backend: str):
                 isect_tiles(m2d[0], rad[0], dep[0], 8, 2, 2, packed=True)
 
 
-def _knife_edge_gaussians(edge: str, end: str, bases: int, steps: int, tile_size: int):
+def _knife_edge_gaussians(
+    edge: str, end: str, bases: int, steps: int, tile_size: int, *, min_offset: float = 0.0
+):
     """Ellipses whose AccuTile range changes by one tile within a run of consecutive floats.
 
     Each of the ``bases`` ellipses is repeated ``steps`` times, with its mean stepping
@@ -618,7 +620,8 @@ def _knife_edge_gaussians(edge: str, end: str, bases: int, steps: int, tile_size
     t = np.minimum(GAUSSIAN_EXTEND**2, 2.0 * np.log(opac.astype(np.float64) / ALPHA_THRESHOLD))
     root = np.sqrt(np.maximum((b64 * b64 - a64 * c64) * (line - pu) ** 2 + t * c64, 0.0))
     chord_end = (-b64 * (line - pu) + (root if end == "max" else -root)) / c64
-    mean_v0 = (tile_size * rng.integers(20, 40, bases) - chord_end + 0.5).astype(np.float32)
+    target_line = tile_size * rng.integers(20, 40, bases) + (min_offset if end == "min" else 0.0)
+    mean_v0 = (target_line - chord_end + 0.5).astype(np.float32)
     offsets = np.arange(-(steps // 2), steps - steps // 2, dtype=np.int32)
     mean_v = (mean_v0.view(np.int32)[:, None] + offsets).view(np.float32).reshape(-1)
     means2d, conics = np.stack([np.repeat(mean_u, steps), mean_v], -1), np.stack([a, b, c], -1)
@@ -641,10 +644,17 @@ def test_isect_tiles_accutile_emits_the_counted_pairs_at_tile_boundaries(backend
 
     bases, steps = 256, 64
     n = bases * steps
+    min_offset = 0.0
+    if backend == "pallas":
+        from splatax.pallas.isect import _accutile_tsm1
+
+        min_offset = _accutile_tsm1(16)
     for coalesced in [False, True] if backend == "cute" else [None]:
         for edge in ("left", "top", "interior"):
             for end in ("min", "max"):
-                means2d, conics, opac = _knife_edge_gaussians(edge, end, bases, steps, 16)
+                means2d, conics, opac = _knife_edge_gaussians(
+                    edge, end, bases, steps, 16, min_offset=min_offset
+                )
                 with backend_override(backend):
                     counts, _, fids, pair_count = isect_tiles(
                         jnp.asarray(means2d)[None],

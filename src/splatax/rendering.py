@@ -495,6 +495,8 @@ def _assemble_render_features(
     skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
     defer_sh_bwd: bool = False,
+    radii: Array | None = None,
+    active_sh_degree: Array | None = None,
 ) -> tuple[Array, int, int]:
     """Assemble color, extra_signals, and depth channels into a single feature tensor."""
     feat_parts: list[Array] = []
@@ -526,6 +528,8 @@ def _assemble_render_features(
                 _skip_shN_grad=skip_shN_grad,
                 _compute_cam_grad=compute_cam_grad,
                 _defer_bwd=defer_sh_bwd,
+                _radii_mask=None if effective_packed else radii,
+                _active_sh_degree=active_sh_degree,
             )
         else:
             c_eval = _normalize_feature_layout(
@@ -672,6 +676,7 @@ def rasterization(
     _skip_isect_tail: bool = False,
     _defer_sh_bwd: bool = False,
     _packed_slots: tuple[Array, int] | None = None,
+    _active_sh_degree: Array | None = None,
 ) -> tuple[Array, Array, dict[str, Any]]:
     """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization.
 
@@ -842,6 +847,8 @@ def rasterization(
             skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
             defer_sh_bwd=_defer_sh_bwd,
+            radii=cam_radii,
+            active_sh_degree=_active_sh_degree,
         )
         return proj, feats
 
@@ -956,6 +963,7 @@ def rasterization(
     # 3. Tile intersection & offset encoding
     pair_count: Array | None = None
     det_perm = None  # deterministic row layout of the pairs, when the isect backend provides it
+    compact_vis_3d = None  # optional (vis_order, vis_count) for compacted Pallas rasterization
     if lidar_coeffs is not None:
         tile_width = lidar_coeffs.tiling.n_bins_azimuth
         tile_height = lidar_coeffs.tiling.n_bins_elevation
@@ -995,6 +1003,60 @@ def rasterization(
             and not bool(jax.config.jax_enable_x64)
             and (not with_eval3d or N > 0)
         )
+        can_compact_3d = (
+            can_skip_tail
+            and _use_pallas(features.dtype)
+            and _use_pallas(depths.dtype)
+            and not effective_packed
+            and not with_ut
+            and not with_eval3d
+            and not deterministic
+            and not absgrad
+            and resolved_tile_size == 16
+            and total_ch <= channel_chunk
+            and total_ch in (1, 3, 5, 6, 7)
+        )
+        use_ut_pinhole_ell = (
+            with_ut
+            and with_eval3d
+            and not effective_packed
+            and not distributed
+            and quats is not None
+            and scales is not None
+            and camera_model == "pinhole"
+            and radial_coeffs is None
+            and tangential_coeffs is None
+            and thin_prism_coeffs is None
+            and external_distortion_coeffs is None
+            and rolling_shutter == RollingShutterType.GLOBAL
+            and viewmats_rs is None
+            and rays is None
+            and not bool(jax.config.jax_enable_x64)
+            and _use_pallas(means.dtype)
+            and _use_pallas(depths.dtype)
+            and N > 0
+        )
+        isect_ell_m2d: Array | None = None
+        if use_ut_pinhole_ell:
+            from .pallas.isect import conics_from_3dgut_pinhole_pallas
+
+            isect_ell_m2d, isect_con = conics_from_3dgut_pinhole_pallas(
+                jax.lax.stop_gradient(means),
+                jax.lax.stop_gradient(quats),
+                jax.lax.stop_gradient(scales),
+                jax.lax.stop_gradient(proj_viewmats),
+                jax.lax.stop_gradient(proj_Ks),
+                jax.lax.stop_gradient(means2d),
+                radii,
+                jax.lax.stop_gradient(proj_opacities),
+            )
+            isect_opa: Array | None = jax.lax.stop_gradient(proj_opacities)
+        elif with_ut:
+            isect_con = None
+            isect_opa = None
+        else:
+            isect_con = jax.lax.stop_gradient(conics)
+            isect_opa = jax.lax.stop_gradient(proj_opacities)
         isect_res = isect_tiles(
             jax.lax.stop_gradient(means2d),
             radii,
@@ -1008,14 +1070,19 @@ def rasterization(
             n_images=n_imgs if effective_packed else None,
             image_ids=(batch_ids * C + camera_ids) if effective_packed else None,
             gaussian_ids=gaussian_ids,
-            conics=None if with_ut else jax.lax.stop_gradient(conics),
-            opacities=None if with_ut else jax.lax.stop_gradient(proj_opacities),
+            conics=isect_con,
+            opacities=isect_opa,
             max_isects=max_isects,
             _skip_tail=can_skip_tail,
             _return_pair_count=True,
             _return_overflow=True,
             _return_det_perm=deterministic,
+            _return_compact_vis=can_compact_3d,
+            _ell_means2d=isect_ell_m2d,
         )
+        compact_vis_3d = None
+        if can_compact_3d:
+            *isect_res, compact_vis_3d = isect_res
         if deterministic:
             *isect_res, det_perm = isect_res
         (
@@ -1100,6 +1167,8 @@ def rasterization(
                 _pair_count=pair_count,
                 _has_alpha_grad=eff_alpha_grad,
                 _det_perm=det_perm,
+                _compact_vis=compact_vis_3d,
+                _radii=radii,
             )
         rendered_chunks.append(r_c)
         if chunk_idx == 0:
@@ -1135,7 +1204,15 @@ def rasterization(
         "tile_height": tile_height,
         "tiles_per_gauss": tiles_per_gauss,
         "isect_ids": isect_ids,
-        "flatten_ids": flatten_ids,
+        "flatten_ids": (
+            jnp.where(
+                jnp.arange(flatten_ids.shape[0], dtype=jnp.int32) < pair_count,
+                compact_vis_3d[0][jnp.clip(flatten_ids, 0, max(int(depths.size) - 1, 0))],
+                jnp.int32(-1),
+            )
+            if (compact_vis_3d is not None and flatten_ids.shape[0] > 0)
+            else flatten_ids
+        ),
         "isect_offsets": isect_offsets,
         "width": width,
         "height": height,
@@ -1191,6 +1268,7 @@ def rasterization_2dgs(
     _skip_isect_tail: bool = False,
     _defer_sh_bwd: bool = False,
     _packed_slots: tuple[Array, int] | None = None,
+    _active_sh_degree: Array | None = None,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
@@ -1217,6 +1295,17 @@ def rasterization_2dgs(
     C = int(viewmats.shape[-3])
     n_imgs = B * C
 
+    want_fused_ell_2d = (
+        (not packed)
+        and N > 0
+        and _use_pallas(means.dtype)
+        and _use_pallas(opacities.dtype)
+        and not bool(jax.config.jax_enable_x64)
+        and means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
+        and quats.shape[:-2] == means.shape[:-2]
+        and scales.shape[:-2] == means.shape[:-2]
+        and opacities.shape == (*batch_shape, N)
+    )
     proj_out = fully_fused_projection_2dgs(
         means,
         quats,
@@ -1233,7 +1322,10 @@ def rasterization_2dgs(
         sparse_grad=sparse_grad,
         _compute_cam_grad=_compute_cam_grad,
         _packed_slots=_packed_slots if packed else None,
+        _ell_opacities=jax.lax.stop_gradient(opacities) if want_fused_ell_2d else None,
     )
+    fused_ell_m2d_2d: Array | None = None
+    fused_ell_con_2d: Array | None = None
     if packed:
         (
             batch_ids,
@@ -1249,7 +1341,18 @@ def rasterization_2dgs(
         proj_opacities = opacities.reshape(B, N)[batch_ids, gaussian_ids]
     else:
         batch_ids = camera_ids = gaussian_ids = None
-        radii, means2d, depths, ray_transforms, normals = proj_out
+        if want_fused_ell_2d:
+            (
+                radii,
+                means2d,
+                depths,
+                ray_transforms,
+                normals,
+                fused_ell_m2d_2d,
+                fused_ell_con_2d,
+            ) = proj_out
+        else:
+            radii, means2d, depths, ray_transforms, normals = proj_out
         proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
 
     if gradient_2dgs_carrier is not None:
@@ -1286,6 +1389,8 @@ def rasterization_2dgs(
             _skip_shN_grad=_skip_shN_grad,
             _compute_cam_grad=_compute_cam_grad,
             _defer_bwd=_defer_sh_bwd,
+            _radii_mask=None if packed else radii,
+            _active_sh_degree=_active_sh_degree,
         )
     else:
         c_eval = _normalize_feature_layout(
@@ -1312,14 +1417,36 @@ def rasterization_2dgs(
         and feat_cdim_2d <= 64
         and not bool(jax.config.jax_enable_x64)
     )
-    (
-        tiles_per_gauss,
-        isect_ids,
-        flatten_ids,
-        pair_count_2d,
-        isect_required,
-        isect_overflow,
-    ) = isect_tiles(
+    use_pallas_2d = (
+        _use_pallas(features.dtype)
+        and _use_pallas(depths.dtype)
+        and not bool(jax.config.jax_enable_x64)
+    )
+    if use_pallas_2d and int(depths.size) > 0:
+        if fused_ell_m2d_2d is not None and fused_ell_con_2d is not None:
+            isect_ell_m2d_2d, isect_con_2d = fused_ell_m2d_2d, fused_ell_con_2d
+        else:
+            from .pallas.isect import conics_from_2dgs_pallas
+
+            isect_ell_m2d_2d, isect_con_2d = conics_from_2dgs_pallas(
+                jax.lax.stop_gradient(means2d),
+                radii,
+                jax.lax.stop_gradient(ray_transforms),
+                jax.lax.stop_gradient(proj_opacities),
+            )
+        isect_opa_2d: Array | None = jax.lax.stop_gradient(proj_opacities)
+    else:
+        isect_ell_m2d_2d = None
+        isect_con_2d = None
+        isect_opa_2d = None
+    can_compact_2d = (
+        can_skip_tail_2d
+        and use_pallas_2d
+        and (not packed)
+        and tile_size == 16
+        and feat_cdim_2d in (2, 3, 4)
+    )
+    isect_res_2d = isect_tiles(
         jax.lax.stop_gradient(means2d),
         radii,
         jax.lax.stop_gradient(depths),
@@ -1331,11 +1458,26 @@ def rasterization_2dgs(
         n_images=n_imgs if packed else None,
         image_ids=(batch_ids * C + camera_ids) if packed else None,
         gaussian_ids=gaussian_ids,
+        conics=isect_con_2d,
+        opacities=isect_opa_2d,
         max_isects=max_isects,
         _skip_tail=can_skip_tail_2d,
         _return_pair_count=True,
         _return_overflow=True,
+        _return_compact_vis=can_compact_2d,
+        _ell_means2d=isect_ell_m2d_2d,
     )
+    compact_vis_2d = None
+    if can_compact_2d:
+        *isect_res_2d, compact_vis_2d = isect_res_2d
+    (
+        tiles_per_gauss,
+        isect_ids,
+        flatten_ids,
+        pair_count_2d,
+        isect_required,
+        isect_overflow,
+    ) = isect_res_2d
     isect_offsets = isect_offset_encode(
         isect_ids, n_imgs, tile_width, tile_height, _pair_count=pair_count_2d
     ).reshape(*batch_shape, C, tile_height, tile_width)
@@ -1374,6 +1516,8 @@ def rasterization_2dgs(
         absgrad=absgrad,
         distloss=distloss,
         _pair_count=pair_count_2d,
+        _compact_vis=compact_vis_2d,
+        _radii=radii,
     )
 
     if has_exp_depth:
@@ -1408,7 +1552,15 @@ def rasterization_2dgs(
         "tile_height": tile_height,
         "tiles_per_gauss": tiles_per_gauss,
         "isect_ids": isect_ids,
-        "flatten_ids": flatten_ids,
+        "flatten_ids": (
+            jnp.where(
+                jnp.arange(flatten_ids.shape[0], dtype=jnp.int32) < pair_count_2d,
+                compact_vis_2d[0][jnp.clip(flatten_ids, 0, max(int(depths.size) - 1, 0))],
+                jnp.int32(-1),
+            )
+            if (compact_vis_2d is not None and flatten_ids.shape[0] > 0)
+            else flatten_ids
+        ),
         "isect_offsets": isect_offsets,
         "width": width,
         "height": height,
