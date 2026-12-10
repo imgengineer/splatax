@@ -15,6 +15,7 @@ from flax import nnx
 from jax import Array
 
 from .._math import _take_fixed_order
+from .._ops import _use_pallas
 from ..losses import total_variation_loss
 
 _RGB2GRAY_WEIGHT = np.array([0.299, 0.587, 0.114], dtype=np.float32)
@@ -200,6 +201,14 @@ def apply_bilateral_grid(
 ) -> Array:
     """Apply per-view 3D bilateral grid ``grids [V, 12, L, Y, X]`` to ``rgb [B, H, W, 3]``."""
     rgb = jnp.asarray(rgb, dtype=jnp.float32)
+    if _use_pallas(grids.dtype):
+        from ..pallas.post_process import (
+            apply_bilateral_grid_pallas,
+            bilateral_grid_pallas_supported,
+        )
+
+        if bilateral_grid_pallas_supported(grids, rgb):
+            return apply_bilateral_grid_pallas(grids, rgb, view_ids)
     B, H, W, _ = rgb.shape
     idx = jnp.asarray(view_ids, dtype=jnp.int32).reshape(B)
     sel_grids = grids[idx]
@@ -266,7 +275,27 @@ def apply_ppisp(
 ) -> Array:
     """Apply physically-inspired ISP (exposure, vignetting, color matrix, CRF) to ``[B, H, W, 3]``."""
     x = jnp.asarray(rgb, dtype=jnp.float32)
-    B, H, W, _ = x.shape
+    B, H, W, C = x.shape
+    if (
+        C == 3
+        and B > 0
+        and H > 0
+        and W > 0
+        and _use_pallas(jnp.float32)
+        and all(
+            params[k].dtype == jnp.float32
+            for k in (
+                "exposure",
+                "vignetting",
+                "color_matrix_delta",
+                "color_bias",
+                "crf_gamma_delta",
+            )
+        )
+    ):
+        from ..pallas.post_process import apply_ppisp_pallas
+
+        return apply_ppisp_pallas(params, x, image_ids, camera_ids)
     img_idx = jnp.asarray(image_ids, dtype=jnp.int32).reshape(B)
     cam_idx = jnp.asarray(camera_ids, dtype=jnp.int32).reshape(B)
 
