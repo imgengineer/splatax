@@ -68,6 +68,7 @@ from ._mgpu import (
     mgpu_any_cta,
     mgpu_arange,
     mgpu_atomic_add,
+    mgpu_build_tile_order_lpt,
     mgpu_call,
     mgpu_flush_smem_atomics,
     mgpu_full,
@@ -379,6 +380,16 @@ def _aos_gid_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
     return used if used < limit else None
 
 
+def _should_use_lpt_3dgs(tile_size: int, cdim: int, total_tiles: int, n_isects: int) -> bool:
+    """Gate single-CTA 32-bucket LPT tile dispatch on fused 16x16 grids with enough work."""
+    return (
+        tile_size == 16
+        and cdim <= 8
+        and 256 <= total_tiles <= 32768
+        and n_isects >= total_tiles * 64
+    )
+
+
 def _should_use_aos_3dgs(
     tile_size: int, cdim: int, m_count: int, n_isects: int, save_bwd_state: bool
 ) -> bool:
@@ -586,6 +597,7 @@ def _backward_3dgs_pallas_fused(
     deterministic: bool = False,
     det_perm: DetPerm | None = None,
     gid_slot: int | None = None,
+    tile_order_1d: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     """Fused MLIR 8x8 quadrant backward kernel with packed warp reduction & 2-barrier cp.async.
 
@@ -630,21 +642,27 @@ def _backward_3dgs_pallas_fused(
     if det:
         assert det_perm is not None
         ro_arrays.append(det_perm.rows)
+    has_to = tile_order_1d is not None
+    if tile_order_1d is not None:
+        ro_arrays.append(tile_order_1d)
     n_ro = len(ro_arrays)
 
     def kernel(*k_args):
         ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro + n_grad_bufs : n_ro + 2 * n_grad_bufs + n_extra_out]
         scratch_refs = k_args[n_ro + 2 * n_grad_bufs + n_extra_out :]
-        raw_tg = mgpu_program_id(0)
-        if n_imgs == 1:
-            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
-            tile_global_arg = ty_s * jnp.int32(tw) + tx_s
+        if has_to:
+            tile_global_arg = jnp.int32(0)
         else:
-            ntpi_c = jnp.int32(num_tiles_per_img)
-            img_s = raw_tg // ntpi_c
-            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
-            tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
+            raw_tg = mgpu_program_id(0)
+            if n_imgs == 1:
+                ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
+                tile_global_arg = ty_s * jnp.int32(tw) + tx_s
+            else:
+                ntpi_c = jnp.int32(num_tiles_per_img)
+                img_s = raw_tg // ntpi_c
+                ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
+                tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
 
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
@@ -686,7 +704,8 @@ def _backward_3dgs_pallas_fused(
             flags_ir = g_out[n_grad_bufs - 1] if det else None
             bg_part_ir = g_out[n_grad_bufs - 1 - int(det)] if det_bg else None
             rows_ir = ir_args[n_ro + n_grad_bufs] if det else None
-            det_rows_ir = ir_args[n_ro - 1] if det else None
+            to_ir = ir_args[n_ro - 1] if has_to else None
+            det_rows_ir = ir_args[n_ro - 1 - int(has_to)] if det else None
 
             smem_ir = ir_args[n_ro + n_grad_bufs + n_extra_out : -1]
             if use_aos:
@@ -696,7 +715,11 @@ def _backward_3dgs_pallas_fused(
                 s_idx_ir, s_attr_ir, s_grad_ir, s_whit_ir, s_wmax_ir = smem_ir[:5]
                 s_aos_ir = None
             s_wbg_ir = smem_ir[5] if has_bg else None
-            tile_global = _extract_splat(ir_args[-1])
+            tile_global = (
+                memref_d.load(to_ir, [gpu_d.block_id(gpu_d.Dimension.x)])
+                if to_ir is not None
+                else _extract_splat(ir_args[-1])
+            )
 
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
@@ -1859,6 +1882,7 @@ def _forward_3dgs_pallas_fused(
     save_bwd_state: bool,
     use_aos: bool,
     aos_stride: int,
+    tile_order_1d: Array | None = None,
 ) -> tuple[Array, Array, Array, Array]:
     """Fused 256-thread (1 pix/thread, 8x4 warp tile) forward kernel with cp.async AoS."""
     pixels = n_imgs * height * width
@@ -1869,22 +1893,26 @@ def _forward_3dgs_pallas_fused(
     n_attr = 6 + cdim
     n_vecs = aos_stride // 4
     ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride) if use_aos else None
-    n_ro = 10
+    has_to = tile_order_1d is not None
+    n_ro = 11 if has_to else 10
     n_wo = 4
 
     def kernel(*k_args):
         ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro : n_ro + n_wo]
         scratch_refs = k_args[n_ro + n_wo :]
-        raw_tg = mgpu_program_id(0)
-        if n_imgs == 1:
-            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
-            tile_global_arg = ty_s * jnp.int32(tw) + tx_s
+        if has_to:
+            tile_global_arg = jnp.int32(0)
         else:
-            ntpi_c = jnp.int32(num_tiles_per_img)
-            img_s = raw_tg // ntpi_c
-            ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
-            tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
+            raw_tg = mgpu_program_id(0)
+            if n_imgs == 1:
+                ty_s, tx_s = mgpu_planar_snake_2d(raw_tg, th, tw, tile_width=8)
+                tile_global_arg = ty_s * jnp.int32(tw) + tx_s
+            else:
+                ntpi_c = jnp.int32(num_tiles_per_img)
+                img_s = raw_tg // ntpi_c
+                ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, th, tw, tile_width=8)
+                tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
 
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
@@ -1907,7 +1935,8 @@ def _forward_3dgs_pallas_fused(
                 msk_ir,
                 pc_ir,
                 packed_ir,
-            ) = ir_args[:n_ro]
+            ) = ir_args[:10]
+            to_ir = ir_args[10] if has_to else None
             out_rgb_ir, out_alpha_ir, out_ft_ir, out_ll_ir = ir_args[n_ro : n_ro + n_wo]
             smem_ir = ir_args[n_ro + n_wo : -1]
             if n_isects > 0:
@@ -1921,7 +1950,11 @@ def _forward_3dgs_pallas_fused(
                 s_aos_ir = None
                 s_idx_ir = None
                 s_attr_ir = None
-            tile_global = _extract_splat(ir_args[-1])
+            tile_global = (
+                memref_d.load(to_ir, [gpu_d.block_id(gpu_d.Dimension.x)])
+                if to_ir is not None
+                else _extract_splat(ir_args[-1])
+            )
 
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
@@ -2534,6 +2567,19 @@ def _forward_3dgs_pallas_fused(
     else:
         scratch_types = ()
 
+    fwd_call_args: tuple[Array, ...] = (
+        m2d_1d,
+        con_1d,
+        col_1d,
+        opa_1d,
+        off_1d,
+        fid_1d,
+        bg_1d,
+        msk_1d,
+        pc_1d,
+        packed_1d,
+        *([tile_order_1d] if tile_order_1d is not None else ()),
+    )
     return mgpu_call(
         kernel,
         out_shape=(
@@ -2548,7 +2594,7 @@ def _forward_3dgs_pallas_fused(
         compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
-    )(m2d_1d, con_1d, col_1d, opa_1d, off_1d, fid_1d, bg_1d, msk_1d, pc_1d, packed_1d)
+    )(*fwd_call_args)
 
 
 def _forward_3dgs_pallas(
@@ -2577,6 +2623,7 @@ def _forward_3dgs_pallas(
     has_mask: bool,
     has_pair_count: bool,
     save_bwd_state: bool,
+    tile_order_1d: Array | None = None,
 ) -> tuple[Array, Array, Array, Array]:
     if tile_size == 16 and cdim <= 8:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
@@ -2604,6 +2651,7 @@ def _forward_3dgs_pallas(
             save_bwd_state=save_bwd_state,
             use_aos=use_aos,
             aos_stride=aos_stride,
+            tile_order_1d=tile_order_1d,
         )
     pixels = n_imgs * height * width
     bwd_pixels = pixels if save_bwd_state else 1
@@ -3012,6 +3060,7 @@ def _backward_3dgs_pallas(
     deterministic: bool = False,
     det_perm: DetPerm | None = None,
     gid_slot: int | None = None,
+    tile_order_1d: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
@@ -3078,6 +3127,7 @@ def _backward_3dgs_pallas(
             deterministic=deterministic,
             det_perm=det_perm,
             gid_slot=gid_slot,
+            tile_order_1d=tile_order_1d,
         )
 
     num_tiles_per_img = tw * th
@@ -3445,6 +3495,23 @@ def _rast3d_pallas_op(
         if use_aos
         else jnp.zeros((1,), dtype=jnp.float32)
     )
+    total_tiles = n_imgs * tw * th
+    use_lpt_fwd = _should_use_lpt_3dgs(tile_size, cdim, total_tiles, n_isects) and (
+        total_tiles >= 4096
+    )
+    tile_order_1d = (
+        mgpu_build_tile_order_lpt(
+            off_a,
+            pc_a,
+            n_imgs=n_imgs,
+            th=th,
+            tw=tw,
+            n_isects=n_isects,
+            has_pair_count=has_pair_count,
+        )
+        if use_lpt_fwd
+        else None
+    )
     rgb, alpha, _, _ = _forward_3dgs_pallas(
         m2d_1d,
         con_1d,
@@ -3470,6 +3537,7 @@ def _rast3d_pallas_op(
         has_mask=has_mask,
         has_pair_count=has_pair_count,
         save_bwd_state=False,
+        tile_order_1d=tile_order_1d,
     )
     return (
         rgb.reshape(n_imgs, height, width, cdim),
@@ -3553,6 +3621,21 @@ def _rast3d_pallas_fwd(
         if use_aos
         else jnp.zeros((1,), dtype=jnp.float32)
     )
+    total_tiles = n_imgs * tw * th
+    use_lpt = _should_use_lpt_3dgs(tile_size, cdim, total_tiles, n_isects)
+    tile_order_1d = (
+        mgpu_build_tile_order_lpt(
+            off_a,
+            pc_a,
+            n_imgs=n_imgs,
+            th=th,
+            tw=tw,
+            n_isects=n_isects,
+            has_pair_count=has_pair_count,
+        )
+        if use_lpt
+        else None
+    )
     rgb, alpha, final_t, last_local = _forward_3dgs_pallas(
         m2d_1d,
         con_1d,
@@ -3578,8 +3661,10 @@ def _rast3d_pallas_fwd(
         has_mask=has_mask,
         has_pair_count=has_pair_count,
         save_bwd_state=True,
+        tile_order_1d=tile_order_1d if total_tiles >= 4096 else None,
     )
     placeholder = jnp.zeros((1,), dtype=jnp.float32)
+    to_res = tile_order_1d if tile_order_1d is not None else jnp.zeros((1,), dtype=jnp.int32)
     return (
         rgb.reshape(n_imgs, height, width, cdim),
         alpha.reshape(n_imgs, height, width, 1),
@@ -3599,6 +3684,7 @@ def _rast3d_pallas_fwd(
         *dp,
         vis_ord_v,
         vis_cnt_v,
+        to_res,
     )
 
 
@@ -3626,8 +3712,9 @@ def _rast3d_pallas_bwd(
 ):
     del has_radii
     m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local, pc_a = res[:12]
-    dp_rows, dp_ends, dp_seg, dp_lim, vis_ord_v, vis_cnt_v = res[12:]
+    dp_rows, dp_ends, dp_seg, dp_lim, vis_ord_v, vis_cnt_v, to_v = res[12:]
     del vis_ord_v, vis_cnt_v
+    use_lpt = _should_use_lpt_3dgs(tile_size, cdim, n_imgs * tw * th, n_isects)
     aos_stride = _aos_stride_3dgs(cdim)
     gid_slot = _aos_gid_slot_3dgs(cdim, aos_stride) if has_compact_vis else None
     use_aos = has_compact_vis or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
@@ -3686,6 +3773,7 @@ def _rast3d_pallas_bwd(
         deterministic=deterministic,
         det_perm=det_perm,
         gid_slot=gid_slot,
+        tile_order_1d=to_v if use_lpt else None,
     )
     return (
         gm.reshape(m_alloc, 2),

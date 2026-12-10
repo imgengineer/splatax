@@ -68,6 +68,7 @@ from ._mgpu import (
     mgpu_any_cta,
     mgpu_arange,
     mgpu_atomic_add,
+    mgpu_build_tile_order_lpt,
     mgpu_call,
     mgpu_flush_smem_atomics,
     mgpu_full,
@@ -620,6 +621,7 @@ def _backward_eval3d_pallas_fused(
     tile_size: int = 16,
     has_alpha_grad: bool = True,
     has_normal_grad: bool = True,
+    tile_order_1d: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
     """Fused MLIR Eval3D backward: fwd-only AoS cp.async, flush-deferred gm/gq/gs & split-16 reduce."""
     is_t8 = tile_size == 8
@@ -666,6 +668,10 @@ def _backward_eval3d_pallas_fused(
         ro_arrays.append(v_alpha_1d)
     if eff_normal_grad:
         ro_arrays.append(v_rnor_1d)
+    has_to = (not is_t8) and (tile_order_1d is not None)
+    if has_to:
+        assert tile_order_1d is not None
+        ro_arrays.append(tile_order_1d)
     n_ro = len(ro_arrays)
 
     def kernel(*k_args):
@@ -673,7 +679,9 @@ def _backward_eval3d_pallas_fused(
         out_refs = k_args[n_ro + n_alias : n_ro + n_alias + n_out]
         scratch_refs = k_args[n_ro + n_alias + n_out :]
         raw_tg = mgpu_program_id(0)
-        if is_t8:
+        if has_to:
+            tile_global_arg = jnp.int32(0)
+        elif is_t8:
             if tw % 4 == 0:
                 gx = tw // 4
                 if n_imgs == 1:
@@ -746,7 +754,12 @@ def _backward_eval3d_pallas_fused(
                 if has_bg:
                     cur_s += 1
                 s_cam_ir = smem_ir[cur_s] if (compute_ray_grad and pinhole_inline) else None
-            bid_val = _extract_splat(ir_args[-1])
+            to_ir = ir_args[n_ro - 1] if has_to else None
+            bid_val = (
+                memref_d.load(to_ir, [gpu_d.block_id(gpu_d.Dimension.x)])
+                if to_ir is not None
+                else _extract_splat(ir_args[-1])
+            )
 
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
@@ -2755,6 +2768,7 @@ def _forward_eval3d_pallas_fused(
     use_aos: bool,
     fwd_stride: int,
     tile_size: int = 16,
+    tile_order_1d: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     """Fused Eval3D forward: 4x8x8/CTA (0 CTA barriers) or 256-thread 16x16 (cdim <= 4)."""
     is_t8 = tile_size == 8
@@ -2773,7 +2787,9 @@ def _forward_eval3d_pallas_fused(
     sc_off = nor_off + (3 if return_normals else 0)
     n_attr = sc_off + (3 if use_hit_distance else 0)
     n_vecs = fwd_stride // 4
-    n_ro = 9 if use_aos else 13
+    base_ro = 9 if use_aos else 13
+    has_to = (not is_t8) and (tile_order_1d is not None)
+    n_ro = base_ro + int(has_to)
     n_out = 6
 
     def kernel(*k_args):
@@ -2781,7 +2797,9 @@ def _forward_eval3d_pallas_fused(
         out_refs = k_args[n_ro : n_ro + n_out]
         scratch_refs = k_args[n_ro + n_out :]
         raw_tg = mgpu_program_id(0)
-        if is_t8:
+        if has_to:
+            tile_global_arg = jnp.int32(0)
+        elif is_t8:
             if tw % 4 == 0:
                 gx = tw // 4
                 if n_imgs == 1:
@@ -2814,7 +2832,7 @@ def _forward_eval3d_pallas_fused(
         def _run_fwd_eval3d(ctx, *ir_args):
             del ctx
             if use_aos:
-                pf_ir, ro_ir, rd_ir, rv_ir, off_ir, fid_ir, bg_ir, msk_ir, pc_ir = ir_args[:n_ro]
+                pf_ir, ro_ir, rd_ir, rv_ir, off_ir, fid_ir, bg_ir, msk_ir, pc_ir = ir_args[:base_ro]
                 m_ir = q_ir = s_ir = col_ir = opa_ir = None
             else:
                 (
@@ -2831,13 +2849,18 @@ def _forward_eval3d_pallas_fused(
                     bg_ir,
                     msk_ir,
                     pc_ir,
-                ) = ir_args[:n_ro]
+                ) = ir_args[:base_ro]
                 pf_ir = None
+            to_ir = ir_args[base_ro] if has_to else None
             out_rgb_ir, out_alpha_ir, out_nor_ir, out_ft_ir, out_ll_ir, out_cnt_ir = ir_args[
                 n_ro : n_ro + n_out
             ]
             s_idx_ir, s_attr_ir = ir_args[n_ro + n_out : n_ro + n_out + 2]
-            bid_val = _extract_splat(ir_args[-1])
+            bid_val = (
+                memref_d.load(to_ir, [gpu_d.block_id(gpu_d.Dimension.x)])
+                if to_ir is not None
+                else _extract_splat(ir_args[-1])
+            )
 
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
@@ -3968,6 +3991,9 @@ def _forward_eval3d_pallas_fused(
             pc_1d,
         )
     )
+    if has_to:
+        assert tile_order_1d is not None
+        call_inputs = (*call_inputs, tile_order_1d)
     if is_t8:
         scratch_types = (
             (
@@ -4047,6 +4073,7 @@ def _forward_eval3d_pallas(
     packed_fwd_1d: Array | None = None,
     use_aos: bool = False,
     fwd_stride: int = 16,
+    tile_order_1d: Array | None = None,
 ):
     if tile_size in (8, 16) and cdim <= 4:
         pf = packed_fwd_1d if packed_fwd_1d is not None else jnp.zeros((1,), dtype=jnp.float32)
@@ -4084,6 +4111,7 @@ def _forward_eval3d_pallas(
             use_aos=use_aos and packed_fwd_1d is not None,
             fwd_stride=fwd_stride,
             tile_size=tile_size,
+            tile_order_1d=tile_order_1d,
         )
     pixels = n_imgs * height * width
     num_tiles_per_img = tw * th
@@ -4414,6 +4442,7 @@ def _backward_eval3d_pallas(
     compute_ray_grad: bool = False,
     has_alpha_grad: bool = True,
     has_normal_grad: bool = True,
+    tile_order_1d: Array | None = None,
 ):
     bn_alloc = max(B * N, 1)
     in_alloc = max(n_imgs * N, 1)
@@ -4500,6 +4529,7 @@ def _backward_eval3d_pallas(
             tile_size=tile_size,
             has_alpha_grad=has_alpha_grad,
             has_normal_grad=has_normal_grad,
+            tile_order_1d=tile_order_1d,
         )
 
     del packed_fwd_1d, packed_bwd_1d, fwd_stride
@@ -5673,6 +5703,26 @@ def _eval3d_pallas_op(
         )
     else:
         packed_fwd = jnp.zeros((1,), dtype=jnp.float32)
+    total_tiles = n_imgs * tw * th
+    use_lpt_fwd = (
+        tile_size == 16
+        and cdim <= 4
+        and 4096 <= total_tiles <= 32768
+        and n_isects >= total_tiles * 64
+    )
+    tile_order_1d = (
+        mgpu_build_tile_order_lpt(
+            off_a,
+            pc_a,
+            n_imgs=n_imgs,
+            th=th,
+            tw=tw,
+            n_isects=n_isects,
+            has_pair_count=has_pair_count,
+        )
+        if use_lpt_fwd
+        else None
+    )
     rgb, alpha, rnor, _, last_local, cnt = _forward_eval3d_pallas(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
@@ -5707,6 +5757,7 @@ def _eval3d_pallas_op(
         packed_fwd_1d=packed_fwd,
         use_aos=use_aos,
         fwd_stride=fwd_stride,
+        tile_order_1d=tile_order_1d,
     )
     return (
         rgb.reshape(n_imgs, height, width, cdim),
@@ -5789,6 +5840,27 @@ def _eval3d_pallas_fwd(
     else:
         packed_fwd = placeholder
         packed_bwd = placeholder
+    total_tiles = n_imgs * tw * th
+    use_lpt = (
+        tile_size == 16
+        and cdim <= 4
+        and 256 <= total_tiles <= 32768
+        and n_isects >= total_tiles * 64
+    )
+    tile_order_1d = (
+        mgpu_build_tile_order_lpt(
+            off_a,
+            pc_a,
+            n_imgs=n_imgs,
+            th=th,
+            tw=tw,
+            n_isects=n_isects,
+            has_pair_count=has_pair_count,
+        )
+        if use_lpt
+        else None
+    )
+    to_res = tile_order_1d if tile_order_1d is not None else jnp.zeros((1,), dtype=jnp.int32)
     rgb, alpha, rnor, final_t, last_local, cnt = _forward_eval3d_pallas(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
@@ -5823,6 +5895,7 @@ def _eval3d_pallas_fwd(
         packed_fwd_1d=packed_fwd,
         use_aos=use_aos,
         fwd_stride=fwd_stride,
+        tile_order_1d=tile_order_1d if total_tiles >= 4096 else None,
     )
     saved_m = placeholder if use_aos else m_bn
     saved_q = placeholder if use_aos else q_bn
@@ -5852,6 +5925,7 @@ def _eval3d_pallas_fwd(
         msk_a,
         final_t,
         last_local,
+        to_res,
     )
 
 
@@ -5895,7 +5969,15 @@ def _eval3d_pallas_bwd(
         msk_a,
         final_t,
         last_local,
+        to_v,
     ) = res
+    total_tiles = n_imgs * tw * th
+    use_lpt = (
+        tile_size == 16
+        and cdim <= 4
+        and 256 <= total_tiles <= 32768
+        and n_isects >= total_tiles * 64
+    )
     v_rgb, v_alpha, v_rnor, _, _ = cotangents
     SymZero = jax.custom_derivatives.SymbolicZero
     has_alpha_grad = not isinstance(v_alpha, SymZero)
@@ -5959,6 +6041,7 @@ def _eval3d_pallas_bwd(
         compute_ray_grad=compute_ray_grad,
         has_alpha_grad=has_alpha_grad,
         has_normal_grad=has_normal_grad,
+        tile_order_1d=to_v if use_lpt else None,
     )
     if compute_ray_grad and g_ro is None:
         g_ro, g_rd = _backward_eval3d_ray_grads_pallas(

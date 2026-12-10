@@ -184,6 +184,234 @@ def mgpu_planar_snake_2d(
     return plgpu.planar_snake(lin_idx, (th, tw), minor_dim=1, tile_width=band)
 
 
+def mgpu_build_tile_order_lpt(
+    off_1d: Array,
+    pc_1d: Array,
+    *,
+    n_imgs: int,
+    th: int,
+    tw: int,
+    n_isects: int,
+    has_pair_count: bool,
+    tile_width: int = 8,
+) -> Array:
+    """Single-CTA 32-bucket descending LPT tile ordering preserving serpentine 2D snake order."""
+    ntpi = int(th) * int(tw)
+    total_tiles = int(n_imgs) * ntpi
+    band = max(1, min(int(tile_width), int(tw)))
+    strip_sz = int(th) * band
+
+    def kernel(off_ref, pc_ref, out_ref, s_off_ref, s_wcnt_ref):
+        @plgpu.inline_mgpu(
+            arg_types=(_REF_RO, _REF_RO, _REF_WO, plgpu.RefType(), plgpu.RefType()),
+            return_type=(),
+        )
+        def _run_lpt(ctx, off_ir, pc_ir, out_ir, soff_ir, swcnt_ir):
+            del ctx
+            idx_ty = ir.IndexType.get()
+            i32 = ir.IntegerType.get_signless(32)
+            tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
+            warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
+            warp32 = arith.shli(warp_i32, arith.constant(i32, 5))
+            c0 = arith.constant(i32, 0)
+            c1 = arith.constant(i32, 1)
+            c2 = arith.constant(i32, 2)
+            c30 = arith.constant(i32, 30)
+            c31 = arith.constant(i32, 31)
+            cm1 = arith.constant(i32, -1)
+            c256 = arith.constant(i32, 256)
+            c_tot = arith.constant(i32, total_tiles)
+            c_ntpi = arith.constant(i32, ntpi)
+            c_th = arith.constant(i32, int(th))
+            c_tw = arith.constant(i32, int(tw))
+            c_band = arith.constant(i32, band)
+            c_strip = arith.constant(i32, strip_sz)
+            c_nis = arith.constant(i32, int(n_isects))
+
+            if has_pair_count:
+                raw_pc = memref_d.load(pc_ir, [arith.constant(idx_ty, 0)])
+                end_cap = arith.minsi(arith.maxsi(raw_pc, c0), c_nis)
+            else:
+                end_cap = c_nis
+
+            soff_base = _smem_base_u32(soff_ir)
+            swcnt_base = _smem_base_u32(swcnt_ir)
+            if_w0_init = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp_i32, c0))
+            with ir.InsertionPoint(if_w0_init.then_block):
+                _ptx_st_shared_i32(c0, _smem_addr_u32(soff_base, lane_i32, 2))
+                scf.yield_([])
+            gpu_d.barrier()
+
+            def _snake_tile_and_bucket(pos: ir.Value) -> tuple[ir.Value, ir.Value]:
+                if n_imgs == 1:
+                    img = c0
+                    loc = pos
+                else:
+                    img = arith.divui(pos, c_ntpi)
+                    loc = arith.subi(pos, arith.muli(img, c_ntpi))
+                band_id = arith.divui(loc, c_strip)
+                in_band = arith.subi(loc, arith.muli(band_id, c_strip))
+                bx0 = arith.muli(band_id, c_band)
+                w_band = arith.minsi(c_band, arith.subi(c_tw, bx0))
+                r = arith.divui(in_band, w_band)
+                c = arith.subi(in_band, arith.muli(r, w_band))
+                odd_b = arith.cmpi(arith.CmpIPredicate.ne, arith.andi(band_id, c1), c0)
+                ty = arith.select(odd_b, arith.subi(arith.subi(c_th, c1), r), r)
+                odd_r = arith.cmpi(arith.CmpIPredicate.ne, arith.andi(ty, c1), c0)
+                tx = arith.addi(bx0, arith.select(odd_r, arith.subi(arith.subi(w_band, c1), c), c))
+                tg = arith.addi(arith.muli(img, c_ntpi), arith.addi(arith.muli(ty, c_tw), tx))
+                st_raw = memref_d.load(off_ir, [arith.index_cast(idx_ty, tg)])
+                st = arith.minsi(st_raw, end_cap)
+                tg1 = arith.addi(tg, c1)
+                if_has_next = scf.IfOp(
+                    arith.cmpi(arith.CmpIPredicate.slt, tg1, c_tot), [i32], has_else=True
+                )
+                with ir.InsertionPoint(if_has_next.then_block):
+                    scf.yield_(
+                        [
+                            arith.minsi(
+                                memref_d.load(off_ir, [arith.index_cast(idx_ty, tg1)]), end_cap
+                            )
+                        ]
+                    )
+                with ir.InsertionPoint(if_has_next.else_block):
+                    scf.yield_([end_cap])
+                ln = arith.maxsi(arith.subi(if_has_next.results[0], st), c0)
+                safe_ln = arith.maxsi(ln, c2)
+                msb = arith.subi(c31, _ptx_clz(safe_ln))
+                half = arith.andi(arith.shrui(safe_ln, arith.subi(msb, c1)), c1)
+                key = arith.minsi(c30, arith.subi(arith.ori(arith.shli(msb, c1), half), c2))
+                b_pos = arith.subi(c30, key)
+                b = arith.select(
+                    arith.cmpi(arith.CmpIPredicate.sle, ln, c0),
+                    c31,
+                    arith.select(arith.cmpi(arith.CmpIPredicate.sle, ln, c2), c30, b_pos),
+                )
+                return tg, b
+
+            # Pass 1: count tiles per half-octave length bucket.
+            l1 = scf.WhileOp([i32], [c0])
+            l1_b = l1.before.blocks.append(i32)
+            with ir.InsertionPoint(l1_b):
+                scf.condition(
+                    arith.cmpi(arith.CmpIPredicate.slt, l1_b.arguments[0], c_tot),
+                    [l1_b.arguments[0]],
+                )
+            l1_a = l1.after.blocks.append(i32)
+            with ir.InsertionPoint(l1_a):
+                base = l1_a.arguments[0]
+                pos = arith.addi(base, tid_i32)
+                if_in = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, pos, c_tot))
+                with ir.InsertionPoint(if_in.then_block):
+                    _, b = _snake_tile_and_bucket(pos)
+                    _ptx_red_shared_add_u32_1(_smem_addr_u32(soff_base, b, 2))
+                    scf.yield_([])
+                scf.yield_([arith.addi(base, c256)])
+            gpu_d.barrier()
+
+            # Single-warp exclusive prefix sum over the 32 bucket counts.
+            if_scan = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp_i32, c0))
+            with ir.InsertionPoint(if_scan.then_block):
+                addr_l = _smem_addr_u32(soff_base, lane_i32, 2)
+                hv = _ptx_ld_shared_i32(addr_l)
+                sv = hv
+                for delta in (1, 2, 4, 8, 16):
+                    up = mgpu.utils.inline_ptx(
+                        f"shfl.sync.up.b32 $0, $1, {delta}, 0x0, 0xffffffff;",
+                        sv,
+                        result_types=i32,
+                        has_side_effects=True,
+                        convergent=True,
+                    )
+                    sv = arith.select(
+                        arith.cmpi(arith.CmpIPredicate.sge, lane_i32, arith.constant(i32, delta)),
+                        arith.addi(sv, up),
+                        sv,
+                    )
+                _ptx_st_shared_i32(arith.subi(sv, hv), addr_l)
+                scf.yield_([])
+            gpu_d.barrier()
+
+            # Pass 2: wave-sequential stable scatter keeping snake order within each bucket.
+            below = _ptx_lanemask_lt()
+            swcnt_tid_addr = _smem_addr_u32(swcnt_base, tid_i32, 2)
+            l2 = scf.WhileOp([i32], [c0])
+            l2_b = l2.before.blocks.append(i32)
+            with ir.InsertionPoint(l2_b):
+                scf.condition(
+                    arith.cmpi(arith.CmpIPredicate.slt, l2_b.arguments[0], c_tot),
+                    [l2_b.arguments[0]],
+                )
+            l2_a = l2.after.blocks.append(i32)
+            with ir.InsertionPoint(l2_a):
+                base = l2_a.arguments[0]
+                _ptx_st_shared_i32(c0, swcnt_tid_addr)
+                gpu_d.barrier()
+                pos = arith.addi(base, tid_i32)
+                in_t = arith.cmpi(arith.CmpIPredicate.slt, pos, c_tot)
+                if_tb = scf.IfOp(in_t, [i32, i32], has_else=True)
+                with ir.InsertionPoint(if_tb.then_block):
+                    tg_v, b_v = _snake_tile_and_bucket(pos)
+                    scf.yield_([tg_v, b_v])
+                with ir.InsertionPoint(if_tb.else_block):
+                    scf.yield_([c0, cm1])
+                tg_r, b_r = if_tb.results[0], if_tb.results[1]
+                peers = mgpu.utils.inline_ptx(
+                    "match.any.sync.b32 $0, $1, 0xffffffff;",
+                    b_r,
+                    result_types=i32,
+                    has_side_effects=True,
+                    convergent=True,
+                )
+                lt_mask = arith.andi(peers, below)
+                lrank = _ptx_popc(lt_mask)
+                if_ld = scf.IfOp(arith.andi(in_t, arith.cmpi(arith.CmpIPredicate.eq, lt_mask, c0)))
+                with ir.InsertionPoint(if_ld.then_block):
+                    _ptx_st_shared_i32(
+                        _ptx_popc(peers), _smem_addr_u32(swcnt_base, arith.addi(warp32, b_r), 2)
+                    )
+                    scf.yield_([])
+                gpu_d.barrier()
+                if_w0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp_i32, c0))
+                with ir.InsertionPoint(if_w0.then_block):
+                    off_addr = _smem_addr_u32(soff_base, lane_i32, 2)
+                    cur = _ptx_ld_shared_i32(off_addr)
+                    for w in range(8):
+                        w_addr = _smem_addr_u32(
+                            swcnt_base, arith.addi(arith.constant(i32, w * 32), lane_i32), 2
+                        )
+                        cnt = _ptx_ld_shared_i32(w_addr)
+                        _ptx_st_shared_i32(cur, w_addr)
+                        cur = arith.addi(cur, cnt)
+                    _ptx_st_shared_i32(cur, off_addr)
+                    scf.yield_([])
+                gpu_d.barrier()
+                if_wr = scf.IfOp(in_t)
+                with ir.InsertionPoint(if_wr.then_block):
+                    w_base = _ptx_ld_shared_i32(
+                        _smem_addr_u32(swcnt_base, arith.addi(warp32, b_r), 2)
+                    )
+                    dst = arith.addi(w_base, lrank)
+                    memref_d.store(tg_r, out_ir, [arith.index_cast(idx_ty, dst)])
+                    scf.yield_([])
+                gpu_d.barrier()
+                scf.yield_([arith.addi(base, c256)])
+
+        _run_lpt(off_ref, pc_ref, out_ref, s_off_ref, s_wcnt_ref)
+
+    return mgpu_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((total_tiles,), jnp.int32),
+        grid=(1,),
+        scratch_types=(plgpu.SMEM((32,), jnp.int32), plgpu.SMEM((256,), jnp.int32)),
+        num_threads=2,
+        compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
+        pdl_wait=True,
+        pdl_launch=True,
+    )(off_1d, pc_1d)
+
+
 def mgpu_arange(n: int, dtype: Any = jnp.int32) -> Array:
     """Return 1D warpgroup-strided ``[0, ..., n - 1]`` where ``n`` is a multiple of 128."""
     if n < 128 or n % 128 != 0:
@@ -1544,6 +1772,70 @@ def _ptx_cp_async_16(
         [s_addr32, g_ptr],
         "cp.async.ca.shared.global [$0], [$1], 16;",
         "r,l",
+        has_side_effects=True,
+    )
+
+
+def _ptx_atom_global_add_u32(g_ir: ir.Value, g_off_i64: ir.Value, val: ir.Value) -> ir.Value:
+    """Emit ``atom.relaxed.gpu.global.add.u32`` returning the previous value."""
+    i32 = ir.IntegerType.get_signless(32)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
+    )
+    return llvm.inline_asm(
+        i32,
+        [g_ptr, val],
+        "atom.relaxed.gpu.global.add.u32 $0, [$1], $2;",
+        "=r,l,r",
+        has_side_effects=True,
+    )
+
+
+def _ptx_red_global_add_u32(val: ir.Value, g_ir: ir.Value, g_off_i64: ir.Value) -> None:
+    """Emit ``red.relaxed.gpu.global.add.u32`` (fire-and-forget unsigned 32-bit global add)."""
+    i32 = ir.IntegerType.get_signless(32)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
+    )
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [g_ptr, val],
+        "red.relaxed.gpu.global.add.u32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+    )
+
+
+def _ptx_st_global_relaxed_u32(val: ir.Value, g_ir: ir.Value, g_off_i64: ir.Value) -> None:
+    """Emit GPU-scope coherent ``st.relaxed.gpu.global.u32`` for single-word lookback descriptors."""
+    i32 = ir.IntegerType.get_signless(32)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
+    )
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [g_ptr, val],
+        "st.relaxed.gpu.global.u32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+    )
+
+
+def _ptx_ld_global_relaxed_u32(g_ir: ir.Value, g_off_i64: ir.Value) -> ir.Value:
+    """Emit GPU-scope coherent ``ld.relaxed.gpu.global.u32`` for single-word lookback polling."""
+    i32 = ir.IntegerType.get_signless(32)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
+    )
+    return llvm.inline_asm(
+        i32,
+        [g_ptr],
+        "ld.relaxed.gpu.global.u32 $0, [$1];",
+        "=r,l",
         has_side_effects=True,
     )
 
