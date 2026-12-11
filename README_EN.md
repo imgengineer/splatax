@@ -101,11 +101,11 @@ The runtime backend is controlled by the `SPLATAX_BACKEND` environment variable.
 
 The rendering output of `splatax` matches that of `gsplat 1.6.0` numerically: at 300k Gaussians and 720p, the forward **RGB MAE is `6.3e-8`** and the **alpha MAE is `1.1e-9`**. The Pallas Mosaic GPU, CuTe DSL, and Pure JAX backends are also cross-validated against one another.
 
-All results below were measured on the **same idle NVIDIA GeForce RTX 5090 (`sm_120a`)** under identical protocols, comparing **`splatax v0.1.2`** (`Python 3.12`, `jax[cuda13] >= 0.12.1`, `flax >= 0.12.12`, `nvidia-cutlass-dsl[cu13] >= 4.9.0`, `SPLATAX_BACKEND=pallas`, fast default non-deterministic mode `deterministic=False`, i.e. the standalone **Pallas Mosaic GPU** backend) with **`gsplat 1.6.0`** (PyTorch `2.15.0+cu132`, CUDA `fused-ssim==1.0.0`, `Adam(..., fused=True)`, `packed=False`, `cache_images=False`, `num_workers=4`, lossless `images_{f}_png`):
+The Mip-NeRF 360 end-to-end results below were measured on the **same idle NVIDIA GeForce RTX 5090 (`sm_120a`)** under identical protocols, comparing **`splatax main`** (post-`v0.1.2` development tip; latest tagged release remains `v0.1.2`; `Python 3.12`, `jax[cuda13] >= 0.12.1`, `flax >= 0.12.12`, `nvidia-cutlass-dsl[cu13] >= 4.9.0`, `SPLATAX_BACKEND=pallas`, fast default non-deterministic mode `deterministic=False`, i.e. the standalone **Pallas Mosaic GPU** backend) with **`gsplat 1.6.0`** (PyTorch `2.15.0+cu132`, CUDA `fused-ssim==1.0.0`, `Adam(..., fused=True)`, `packed=False`, `cache_images=False`, `num_workers=4`, lossless `images_{f}_png`):
 
 ### Mip-NeRF 360 End-to-End Evaluation (7-Scene Mean, Same RTX 5090)
 
-The evaluation uses the standalone script [examples/benchmarks/eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) on all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; LPIPS with pretrained AlexNet; training and evaluation run in separate processes), with 70 runs per library and **140 runs** in total. Over the 63 valid 30k-step runs, the total pure training time is **`2.57 h`, compared with `6.52 h` for `gsplat 1.6.0` (2.53× overall speedup)** (all 70 `splatax` runs take `2.90 h`). For default 3DGS at 30k steps, peak GPU memory is **35.1% lower** than with `gsplat 1.6.0` and **67% lower** than with Inria 3DGS. Per-scene results for all 10 configurations and the full protocol are given in **[docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)**.
+The evaluation uses the standalone script [examples/benchmarks/eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) on all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; LPIPS with pretrained AlexNet; training and evaluation run in separate processes), with 70 runs per library and **140 runs** in total. Over the 63 valid 30k-step runs, the total pure training time is **`2.45 h`, compared with `6.52 h` for `gsplat 1.6.0` (2.66× overall speedup)** (all 70 `splatax` runs take `2.77 h`). For default 3DGS at 30k steps, peak GPU memory is **34.5% lower** than with `gsplat 1.6.0` and **66.3% lower** than with Inria 3DGS. The 8 3DGS configs come from the full 70-run post-`v0.1.2` suite and both 2DGS configs come from the subsequent 14-run 2DGS-only follow-up (both preceded the 3DGS lazy-tail inference and `libpng16` host-decode optimizations). Per-scene results for all 10 configurations and version progression are given in **[docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)**.
 
 #### 3DGS Default (7k & 30k)
 
@@ -113,34 +113,34 @@ The evaluation uses the standalone script [examples/benchmarks/eval_m360.py](htt
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` *(TITAN RTX, hist. JPG)* | 27.23 | 0.829 | 0.204 | 7.73 | 6m06s | 2.37 | — |
 | `gsplat 1.6.0-7k` *(RTX 5090, PNG)* | **27.48** | **0.841** | **0.186** | 3.54 | 1m12s *(72.4 s)* | 2.34 | — |
-| **`splatax v0.1.2-7k`** *(RTX 5090, PNG)* | 27.21 | 0.837 | 0.197 | **2.12** *(-40.2%)* | **0m37s *(1.96×)*** | 2.04 | — |
+| **`splatax main-7k`** *(RTX 5090, PNG)* | 27.26 | 0.839 | 0.194 | **2.19** *(-38.2%)* | **0m36s *(2.00×)*** | 2.03 | **1.24** |
 | `inria-30k` *(TITAN RTX, hist. JPG)* | 28.95 | 0.870 | 0.138 | 8.95 | 37m13s | 3.19 | — |
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.25** | **0.879** | **0.124** | 4.61 | 6m39s *(399.3 s)* | 3.08 | 6.52 |
-| **`splatax v0.1.2-30k`** *(RTX 5090, PNG)* | 29.21 | **0.879** | 0.130 | **2.99** *(-35.1%)* | **2m29s *(2.68×)*** | 2.76 | **1.73** *(3.77×)* |
+| **`splatax main-30k`** *(RTX 5090, PNG)* | 29.21 | **0.879** | 0.130 | **3.02** *(-34.5%)* | **2m22s *(2.80×)*** | 2.75 | **1.56** *(4.18×)* |
 
 #### Feature Ablation (30k, Same RTX 5090, vs. `gsplat 1.6.0`)
 
 | Feature | splatax PSNR | gsplat PSNR | splatax SSIM | gsplat SSIM | splatax LPIPS | gsplat LPIPS | splatax #GS | gsplat #GS | splatax Mem (GB) | gsplat Mem | splatax Time (min) | gsplat Time (min) | Speedup |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **default settings** | 29.21 | **29.25** | **0.879** | **0.879** | 0.130 | **0.124** | 2,759,723 | 3,079,870 | **2.99** | 4.61 | **2.48** | 6.66 | **2.68×** |
-| **absgrad** | 29.19 | **29.27** | **0.885** | 0.883 | 0.116 | **0.115** | 2,274,008 | 2,312,919 | **2.40** | 3.50 | **2.29** | 6.03 | **2.63×** |
-| **antialiased** | 29.14 | **29.28** | 0.877 | **0.878** | 0.133 | **0.126** | 3,083,463 | 3,237,670 | **3.12** | 4.84 | **2.41** | 6.64 | **2.76×** |
-| **mcmc (1 mill)** | **29.46** | 29.44 | **0.884** | 0.881 | **0.130** | **0.130** | 1,000,000 | 1,000,000 | **1.23** | 1.33 | **1.87** | 4.34 | **2.32×** |
-| **mcmc (2 mill)** | **29.80** | 29.77 | **0.892** | 0.889 | **0.115** | **0.115** | 2,000,000 | 2,000,000 | **2.32** | 2.55 | **2.61** | 6.22 | **2.39×** |
-| **mcmc (3 mill)** | **29.99** | 29.92 | **0.895** | 0.892 | **0.109** | **0.109** | 3,000,000 | 3,000,000 | **3.56** | 3.79 | **3.51** | 8.10 | **2.31×** |
-| **absgrad & antialiased** | **29.27** | 29.25 | **0.886** | 0.884 | 0.117 | **0.115** | 2,491,819 | 2,396,249 | **2.65** | 3.62 | **2.32** | 6.08 | **2.62×** |
-| **mcmc & antialiased** | **29.47** | 29.46 | **0.883** | 0.881 | 0.133 | **0.132** | 1,000,000 | 1,000,000 | **1.24** | 1.34 | **1.86** | 4.36 | **2.35×** |
+| **default settings** | 29.21 | **29.25** | 0.879 | 0.879 | 0.130 | **0.124** | 2,745,205 | 3,079,870 | **3.02** | 4.61 | **2.37** | 6.66 | **2.80×** |
+| **absgrad** | **29.29** | 29.27 | **0.885** | 0.883 | 0.116 | **0.115** | 2,278,492 | 2,312,919 | **2.43** | 3.50 | **2.25** | 6.03 | **2.68×** |
+| **antialiased** | 29.24 | **29.28** | 0.878 | 0.878 | 0.133 | **0.126** | 3,067,603 | 3,237,670 | **3.13** | 4.84 | **2.29** | 6.64 | **2.90×** |
+| **mcmc (1 mill)** | **29.47** | 29.44 | **0.884** | 0.881 | 0.131 | **0.130** | 1,000,000 | 1,000,000 | **1.24** | 1.33 | **1.85** | 4.34 | **2.34×** |
+| **mcmc (2 mill)** | **29.84** | 29.77 | **0.892** | 0.889 | 0.115 | 0.115 | 2,000,000 | 2,000,000 | **2.32** | 2.55 | **2.38** | 6.22 | **2.62×** |
+| **mcmc (3 mill)** | **29.99** | 29.92 | **0.895** | 0.892 | 0.109 | 0.109 | 3,000,000 | 3,000,000 | **3.56** | 3.79 | **3.24** | 8.10 | **2.50×** |
+| **absgrad & antialiased** | **29.31** | 29.25 | **0.886** | 0.884 | 0.116 | **0.115** | 2,453,177 | 2,396,249 | **2.59** | 3.62 | **2.24** | 6.08 | **2.71×** |
+| **mcmc & antialiased** | **29.47** | 29.46 | **0.883** | 0.881 | 0.133 | **0.132** | 1,000,000 | 1,000,000 | **1.23** | 1.34 | **1.85** | 4.36 | **2.35×** |
 
 #### 2DGS (30k, Same RTX 5090, vs. `gsplat 1.6.0`)
 
-| Configuration | Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| No Regularization | `inria-30k` *(RTX 4090, hist. JPG)* | 28.73 | 0.860 | 0.148 | 3.73 | 22m16s |
-| No Regularization | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.04** | 0.871 | **0.133** | 3.44 | 7m26s *(446.2 s)* |
-| **No Regularization** | **`splatax v0.1.2-30k`** *(RTX 5090, PNG)* | 29.02 | **0.874** | 0.135 | **2.52** *(-26.8%)* | **2m42s *(2.75×)*** |
-| Normal + Distortion Reg | `inria-30k` *(RTX 4090, hist. JPG)* | 28.05 | 0.848 | 0.186 | 3.76 | 22m06s |
-| Normal + Distortion Reg | `gsplat 1.6.0-30k` *(RTX 5090, PNG)*\* | 8.54\* | 0.022\* | 0.976\* | 1.61\* | 4m29s\* |
-| **Normal + Distortion Reg** | **`splatax v0.1.2-30k`** *(RTX 5090, PNG)* | **28.70** | **0.872** | **0.138** | **2.58** | **2m50s *(169.7 s)*** |
+| Configuration | Method | PSNR ↑ | SSIM ↑ | LPIPS (alex) ↓ | Train Mem (GB) ↓ | Train Time ↓ | Eval (ms/img) ↓ |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| No Regularization | `inria-30k` *(RTX 4090, hist. JPG)* | 28.73 | 0.860 | 0.148 | 3.73 | 22m16s | — |
+| No Regularization | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.04** | 0.871 | **0.133** | 3.44 | 7m26s *(446.2 s)* | — |
+| **No Regularization** | **`splatax main-30k`** *(RTX 5090, PNG)* | 29.03 | **0.875** | 0.135 | **2.63** *(-23.7%)* | **2m32s *(2.93×)*** | **1.49** |
+| Normal + Distortion Reg | `inria-30k` *(RTX 4090, hist. JPG)* | 28.05 | 0.848 | 0.186 | 3.76 | 22m06s | — |
+| Normal + Distortion Reg | `gsplat 1.6.0-30k` *(RTX 5090, PNG)*\* | 8.54\* | 0.022\* | 0.976\* | 1.61\* | 4m29s\* | — |
+| **Normal + Distortion Reg** | **`splatax main-30k`** *(RTX 5090, PNG)* | **28.71** | **0.871** | **0.139** | **2.74** | **2m43s *(162.8 s)*** | **1.46** |
 
 > \* With `--normal_loss --dist_loss` enabled, `gsplat 1.6.0` diverged to `5.70–11.41 dB` on all 7 scenes between steps 1,000 and 2,000 (while both loss weights were still `0.0`); `2dgs_noreg` converged normally in the same environment.
 
