@@ -192,3 +192,82 @@ def test_2dgs_accumulate_and_inria_wrapper():
     )
     assert len(outs) == 7
     assert outs[0].shape == (1, height, width, 3)
+
+
+@pytest.mark.gpu
+def test_2dgs_sparse_fwd_split_planner_and_parity():
+    """Sparse Split-K 2DGS forward splits outlier depth tiles within the transmittance bound."""
+    import numpy as np
+
+    from splatax._ops import _use_pallas
+    from splatax.pallas._mgpu import mgpu_build_tile_order_lpt
+    from splatax.pallas.rasterize_2dgs import _plan_fwd_split_2dgs
+
+    if not _use_pallas(jnp.float32):
+        pytest.skip("Pallas Mosaic GPU backend unavailable")
+
+    lens = np.full((256,), 100, dtype=np.int32)
+    lens[17], lens[99], lens[203] = 3200, 2500, 1900
+    offs = jnp.asarray(np.concatenate(([0], np.cumsum(lens[:-1], dtype=np.int32))), jnp.int32)
+    tot = int(lens.sum())
+    pc = jnp.asarray([tot], jnp.int32)
+    to = mgpu_build_tile_order_lpt(
+        offs, pc, n_imgs=1, th=16, tw=16, n_isects=tot, has_pair_count=True
+    )
+    meta, _, _, flag = _plan_fwd_split_2dgs(
+        offs, pc, to, total_tiles=256, n_isects=tot, has_pair_count=True, fwd_seg=512
+    )
+    assert tuple(map(int, np.asarray(meta))) == (3, 16)
+    assert set(np.nonzero(np.asarray(flag))[0].tolist()) == {17, 99, 203}
+
+    meta_cap, _, _, flag_cap = _plan_fwd_split_2dgs(
+        offs, pc, to, total_tiles=256, n_isects=tot, has_pair_count=True, fwd_seg=512, max_tasks=10
+    )
+    assert tuple(map(int, np.asarray(meta_cap))) == (1, 7)
+    assert int(np.sum(flag_cap)) == 1
+
+    rng = np.random.default_rng(7)
+    m_c = np.stack(
+        [rng.normal(0.0, 0.04, 3600), rng.normal(0.0, 0.04, 3600), rng.uniform(2.0, 5.0, 3600)],
+        axis=-1,
+    ).astype(np.float32)
+    m_b = np.stack(
+        [rng.uniform(-1.5, 1.5, 2000), rng.uniform(-1.5, 1.5, 2000), rng.uniform(2.0, 5.0, 2000)],
+        axis=-1,
+    ).astype(np.float32)
+    means = jnp.asarray(np.concatenate([m_c, m_b], axis=0))
+    quats = jnp.asarray(rng.normal(0.0, 1.0, (5600, 4)).astype(np.float32))
+    scales = jnp.asarray(rng.uniform(0.05, 0.12, (5600, 3)).astype(np.float32))
+    opas = jnp.asarray(rng.uniform(0.0045, 0.015, (5600,)).astype(np.float32))
+    cols = jnp.asarray(rng.uniform(0.05, 0.95, (5600, 3)).astype(np.float32))
+    vm = jnp.eye(4, dtype=jnp.float32)[None]
+    K = jnp.array([[[260.0, 0.0, 130.0], [0.0, 260.0, 125.0], [0.0, 0.0, 1.0]]], jnp.float32)
+    bg = jnp.array([[0.2, 0.4, 0.7]], jnp.float32)
+
+    def _loss(m, q, s, o, c, skip):
+        rc, ra, *_ = rasterization_2dgs(
+            m,
+            q,
+            s,
+            o,
+            c,
+            vm,
+            K,
+            260,
+            250,
+            backgrounds=bg,
+            render_mode="RGB",
+            _skip_aux_outputs=skip,
+        )
+        return jnp.sum(rc * rc) + 0.1 * jnp.sum(ra), (rc, ra)
+
+    (_, (rc_ref, ra_ref)), g_ref = jax.jit(
+        jax.value_and_grad(lambda *a: _loss(*a, False), argnums=(0, 1, 2, 3, 4), has_aux=True)
+    )(means, quats, scales, opas, cols)
+    (_, (rc_sp, ra_sp)), g_sp = jax.jit(
+        jax.value_and_grad(lambda *a: _loss(*a, True), argnums=(0, 1, 2, 3, 4), has_aux=True)
+    )(means, quats, scales, opas, cols)
+    assert float(jnp.max(jnp.abs(rc_ref - rc_sp))) < 2e-4
+    assert float(jnp.max(jnp.abs(ra_ref - ra_sp))) < 2e-4
+    for a, b in zip(g_ref, g_sp, strict=True):
+        assert float(jnp.linalg.norm(a - b) / jnp.maximum(jnp.linalg.norm(a), 1e-8)) < 5e-4
