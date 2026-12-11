@@ -570,6 +570,7 @@ class Trainer:
         self.stage = Stage()
         self.stage.add_scene(self.scene, self._render_splats)
         self._jit_step_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._jit_eval_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._lr_cache: dict[str, tuple[float, Array]] = {}
         self._mcmc_scale_cache: tuple[float, Array] | None = None
         self._zero_f32_scalar: Array = jnp.asarray(0.0, dtype=jnp.float32)
@@ -2904,6 +2905,26 @@ class Trainer:
         if do_cc:
             totals.update({"cc_psnr": 0.0, "cc_ssim": 0.0, "cc_lpips": 0.0})
         render_ms_total = 0.0
+        use_jit_eval = (
+            bool(self.cfg.use_jit)
+            and (not self.cfg.packed)
+            and type(self)._render_splats is Trainer._render_splats
+            and "_render_splats" not in self.__dict__
+        )
+        splat_vals: dict[str, Array] | None = (
+            {
+                k: (v.get_value() if isinstance(v, nnx.Variable) else v)
+                for k, v in self.scene.splats.items()
+            }
+            if use_jit_eval
+            else None
+        )
+        splat_sig = (
+            tuple((k, tuple(v.shape), v.dtype) for k, v in sorted(splat_vals.items()))
+            if splat_vals is not None
+            else ()
+        )
+        is_2dgs = self.cfg.mode == "2dgs"
 
         for frame in val_frames:
             cam = frame.camera
@@ -2920,23 +2941,91 @@ class Trainer:
                 else None
             )
             t0 = time.perf_counter()
-            out = self._render_splats(
-                splats=self.scene.splats,
-                viewmats=vm,
-                Ks=K,
-                width=cam.width,
-                height=cam.height,
-                sh_degree=deg,
-                camera_model=cam.camera_model,
-                radial_coeffs=rad,
-                tangential_coeffs=tan,
-                _compute_cam_grad=False,
-                _has_alpha_grad=False,
-                render_mode_override="RGB" if self.cfg.mode == "2dgs" else None,
-                distloss_override=False if self.cfg.mode == "2dgs" else None,
-                _skip_aux_outputs=(self.cfg.mode == "2dgs"),
-            )
-            pred = jnp.clip(out[0][0, ..., :3], 0.0, 1.0)
+            if splat_vals is not None:
+                ev_key = (
+                    splat_sig,
+                    int(cam.width),
+                    int(cam.height),
+                    deg,
+                    str(cam.camera_model),
+                    None if rad is None else (tuple(rad.shape), rad.dtype),
+                    None if tan is None else (tuple(tan.shape), tan.dtype),
+                    bool(jax.config.jax_enable_x64),
+                )
+                ev_fn = self._jit_eval_cache.get(ev_key)
+                if ev_fn is None:
+                    pure_render = _make_pure_render_splats_fn(
+                        mode=self.cfg.mode,
+                        packed=False,
+                        absgrad=bool(self.cfg.absgrad),
+                        tile_size=int(self.cfg.tile_size),
+                        antialiased=bool(self.cfg.antialiased),
+                        deterministic=bool(self.cfg.deterministic),
+                        near_plane=self.cfg.near_plane,
+                        far_plane=self.cfg.far_plane,
+                    )
+                    w_i, h_i, cm_s = int(cam.width), int(cam.height), str(cam.camera_model)
+
+                    @jax.jit
+                    def _ev_compiled(
+                        sp: dict[str, Array],
+                        vm_in: Array,
+                        k_in: Array,
+                        rad_in: Array | None,
+                        tan_in: Array | None,
+                        _pr: Any = pure_render,
+                        _w: int = w_i,
+                        _h: int = h_i,
+                        _deg: int = deg,
+                        _cm: str = cm_s,
+                        _is_2d: bool = is_2dgs,
+                    ) -> Array:
+                        out_j = _pr(
+                            splats=sp,
+                            viewmats=vm_in,
+                            Ks=k_in,
+                            width=_w,
+                            height=_h,
+                            sh_degree=_deg,
+                            camera_model=_cm,
+                            radial_coeffs=rad_in,
+                            tangential_coeffs=tan_in,
+                            _compute_cam_grad=False,
+                            _has_alpha_grad=False,
+                            render_mode_override="RGB" if _is_2d else None,
+                            distloss_override=False if _is_2d else None,
+                            _skip_aux_outputs=_is_2d,
+                        )
+                        return jnp.clip(out_j[0][0, ..., :3], 0.0, 1.0)
+
+                    ev_fn = _ev_compiled
+                    self._jit_eval_cache[ev_key] = ev_fn
+                    max_ev = max(int(self.cfg.jit_cache_maxsize), 1)
+                    while len(self._jit_eval_cache) > max_ev:
+                        _, evicted = self._jit_eval_cache.popitem(last=False)
+                        if hasattr(evicted, "clear_cache"):
+                            evicted.clear_cache()
+                else:
+                    self._jit_eval_cache.move_to_end(ev_key)
+                pred = ev_fn(splat_vals, vm, K, rad, tan)
+            else:
+                out = self._render_splats(
+                    splats=self.scene.splats,
+                    viewmats=vm,
+                    Ks=K,
+                    width=cam.width,
+                    height=cam.height,
+                    sh_degree=deg,
+                    camera_model=cam.camera_model,
+                    radial_coeffs=rad,
+                    tangential_coeffs=tan,
+                    _compute_cam_grad=False,
+                    _has_alpha_grad=False,
+                    render_mode_override="RGB" if is_2dgs else None,
+                    distloss_override=False if is_2dgs else None,
+                    _skip_aux_outputs=is_2dgs,
+                )
+                pred = jnp.clip(out[0][0, ..., :3], 0.0, 1.0)
             jax.block_until_ready(pred)
             render_ms_total += (time.perf_counter() - t0) * 1000.0
 
@@ -3272,6 +3361,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--mode", choices=("3dgs", "2dgs", "3dgut"), default="3dgs")
     parser.add_argument("--strategy", choices=("default", "mcmc"), default="default")
     parser.add_argument("--means-lr-final", type=float, default=None)
+    parser.add_argument(
+        "--shN-moment-dtype",
+        dest="shN_moment_dtype",
+        choices=("float32", "bfloat16", "bfloat16_row"),
+        default="float32",
+        help=(
+            "SelectiveAdam moment storage for higher-order SH (shN): float32 (default), "
+            "bfloat16 (BF16 m + stochastic-rounded BF16 v), or bfloat16_row "
+            "(BF16 m + per-Gaussian FP32 scalar v)."
+        ),
+    )
     parser.add_argument("--pose-opt", action="store_true")
     parser.add_argument("--depth-loss", action="store_true")
     parser.add_argument(
@@ -3331,6 +3431,7 @@ def main(argv: list[str] | None = None) -> None:
         mode=args.mode,
         strategy=args.strategy,
         means_lr_final=args.means_lr_final,
+        shN_moment_dtype=args.shN_moment_dtype,
         pose_opt=args.pose_opt,
         depth_loss=args.depth_loss,
         post_processing=args.post_processing,

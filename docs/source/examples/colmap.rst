@@ -76,6 +76,15 @@
 * ``--cache-images true`` / ``--cache_images true``：将紧凑 ``uint8`` RGB 图像预解码至 CUDA ``pinned_host`` 内存（不占用 GPU 显存），适合多轮重复读取。
 * ``--cache-images auto``：当预估解码大小不超过 ``DEFAULT_AUTO_CACHE_MAX_BYTES``\ （4 GiB）时自动缓存至 ``pinned_host``，否则回退为磁盘流式读取。
 
+高阶球谐优化器状态压缩（``--shN-moment-dtype``）
+------------------------------------------------
+
+高阶球谐系数 ``shN`` （``sh_degree=3`` 时每个高斯 45 个 float32）通常占据 Adam 状态的大部分显存与访存带宽。可通过 ``TrainConfig.shN_moment_dtype`` 或 ``splatax-train --shN-moment-dtype`` （``examples/benchmarks/eval_m360.py`` 同步支持）按需选择：
+
+* ``float32`` *（默认）*：标准逐元素 FP32 一/二阶矩。
+* ``bfloat16_row``：显存与速度优先推荐；一阶矩 ``m`` 存为 BF16（RNE），二阶矩 ``v`` 利用 SH 反向秩 1 外积结构存为每高斯 1 个 FP32 标量（形状 ``(N, 1, 1)``），无需随机舍入。
+* ``bfloat16``：需要严格逐通道自适应步长时的折中选项；一/二阶矩均存为 BF16，二阶矩写回采用确定性 ``fmix32`` 无偏随机舍入以避免 ``beta2=0.999`` 衰减停滞。
+
 交互式实时预览
 --------------
 

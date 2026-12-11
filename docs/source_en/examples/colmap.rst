@@ -92,6 +92,23 @@ workers** that stream and decode images without caching them in Host RAM or GPU 
 * ``--cache-images auto``: Automatically caches in ``pinned_host`` when estimated decoded
   size fits under ``DEFAULT_AUTO_CACHE_MAX_BYTES`` (4 GiB), otherwise streams from disk.
 
+Higher-Order SH Optimizer Moment Compression (``--shN-moment-dtype``)
+---------------------------------------------------------------------
+
+Higher-order spherical harmonics (``shN``, 45 float32 values per Gaussian at ``sh_degree=3``)
+dominate SelectiveAdam memory footprint and bandwidth. Configure ``TrainConfig.shN_moment_dtype``
+or pass ``--shN-moment-dtype`` to ``splatax-train`` (also forwarded by
+``examples/benchmarks/eval_m360.py``):
+
+* ``float32`` *(default)*: Exact per-element FP32 first and second moments.
+* ``bfloat16_row``: Recommended when optimizing VRAM and step throughput; stores ``m`` in
+  BF16 (round-to-nearest-even) and exploits the rank-1 SH gradient outer product to keep a
+  single FP32 scalar second moment ``v`` per Gaussian with shape ``(N, 1, 1)`` (no stochastic
+  rounding required).
+* ``bfloat16``: Keeps per-element adaptive scaling with both ``m`` and ``v`` stored in BF16,
+  using deterministic ``fmix32`` unbiased stochastic rounding on ``v`` to avoid ``beta2=0.999``
+  decay stalling.
+
 Interactive Viewer
 ------------------
 

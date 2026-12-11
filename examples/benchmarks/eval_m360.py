@@ -677,6 +677,7 @@ def run_train(
     cache_images: bool | Literal["auto"] = False,
     num_workers: int = 4,
     prefer_png: bool = True,
+    shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row"] = "float32",
 ) -> dict[str, Any]:
     import jax
     import jax.numpy as jnp
@@ -761,6 +762,7 @@ def run_train(
         quats_lr=1e-3,
         sh0_lr=2.5e-3,
         shN_lr=2.5e-3 / 20.0,
+        shN_moment_dtype=shN_moment_dtype,
         ssim_lambda=0.2,
         opacity_reg=float(spec["opacity_reg"]),
         scale_reg=float(spec["scale_reg"]),
@@ -870,6 +872,7 @@ def run_train(
         "cache_images": cache_images,
         "num_workers": num_workers,
         "prefer_png": prefer_png,
+        "shN_moment_dtype": shN_moment_dtype,
         "preload_s": load_s,
         "checkpoints": checkpoints,
     }
@@ -944,6 +947,7 @@ def run_eval(
                     sh_degree=3,
                     render_mode="RGB",
                     packed=False,
+                    _skip_aux_outputs=True,
                 )
                 return jnp.clip(out[0][0, ..., :3], 0.0, 1.0)
             renders, _, _ = rasterization(
@@ -1270,6 +1274,13 @@ def main() -> None:
     ap.add_argument("--keep-ckpts", action="store_true")
     ap.add_argument("--skip-existing", action="store_true")
     ap.add_argument(
+        "--shN-moment-dtype",
+        dest="shN_moment_dtype",
+        choices=["float32", "bfloat16", "bfloat16_row"],
+        default="float32",
+        help="shN SelectiveAdam moment storage mode (default: float32)",
+    )
+    ap.add_argument(
         "--no-prefer-png",
         action="store_true",
         help="Use raw JPEG images_{factor} instead of gsplat-style lossless images_{factor}_png",
@@ -1291,6 +1302,7 @@ def main() -> None:
             cache_images=cache_images_val,
             num_workers=args.num_workers,
             prefer_png=not args.no_prefer_png,
+            shN_moment_dtype=args.shN_moment_dtype,
         )
     elif args.mode == "eval":
         run_eval(
@@ -1334,6 +1346,8 @@ def main() -> None:
                         str(args.cache_images),
                         "--num-workers",
                         str(args.num_workers),
+                        "--shN-moment-dtype",
+                        str(args.shN_moment_dtype),
                         *(["--no-prefer-png"] if args.no_prefer_png else []),
                     ],
                     check=True,
