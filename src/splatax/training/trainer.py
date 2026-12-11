@@ -1285,12 +1285,12 @@ class Trainer:
             _shn_v_gate=_shn_v_gate,
         )
 
-    def _take_dummy_stat(self, attr: str) -> Array:
+    def _take_dummy_stat(self, attr: str, device: Any | None = None) -> Array:
         buf = getattr(self, attr)
         if buf is None:
-            return jnp.zeros((1,), dtype=jnp.float32)
+            return jnp.zeros((1,), dtype=jnp.float32, device=device)
         setattr(self, attr, None)
-        return buf
+        return jax.device_put(buf, device) if device is not None else buf
 
     @staticmethod
     def _pad_param_host(k_name: str, arr_np: np.ndarray, cap: int) -> np.ndarray:
@@ -1753,9 +1753,9 @@ class Trainer:
                         )
                 finally:
                     self._syncing_bucket = False
-                grad2d_in = self._take_dummy_stat("_dummy_grad2d_1")
-                count_in = self._take_dummy_stat("_dummy_count_1")
-                radii_in = self._take_dummy_stat("_dummy_radii_1")
+                grad2d_in = self._take_dummy_stat("_dummy_grad2d_1", device=dev_b)
+                count_in = self._take_dummy_stat("_dummy_count_1", device=dev_b)
+                radii_in = self._take_dummy_stat("_dummy_radii_1", device=dev_b)
                 del b
             else:
                 if self._bucket is not None:
@@ -1804,8 +1804,8 @@ class Trainer:
                     params_in, m_in, v_in = self._pad_splats_and_moments(
                         raw_params, exp_avgs, exp_avg_sqs, pad
                     )
+                    dev_p = _array_device(params_in["means"]) if "means" in params_in else None
                     if update_default_stats:
-                        dev_p = _array_device(params_in["means"]) if "means" in params_in else None
                         grad2d_in = _put_on_device(
                             self._pad_zeros_host(np.asarray(grad2d_in), cap), dev_p
                         )
@@ -1816,6 +1816,14 @@ class Trainer:
                             radii_in = _put_on_device(
                                 self._pad_zeros_host(np.asarray(radii_in), cap), dev_p
                             )
+                        elif dev_p is not None:
+                            radii_in = jax.device_put(radii_in, dev_p)
+                    elif dev_p is not None:
+                        grad2d_in = jax.device_put(grad2d_in, dev_p)
+                        count_in = jax.device_put(count_in, dev_p)
+                        radii_in = jax.device_put(radii_in, dev_p)
+                    if is_mcmc and mcmc_rng_in is not None and dev_p is not None:
+                        mcmc_rng_in = jax.device_put(mcmc_rng_in, dev_p)
                 else:
                     # Copy any un-owned external param array once so donate_argnums never
                     # frees a caller-retained input buffer (e.g. pts passed to init).
@@ -2243,9 +2251,12 @@ class Trainer:
                         v_old = new_exp_avg_sqs.pop("opacities")
                         m_shape, m_dtype = m_old.shape, m_old.dtype
                         v_shape, v_dtype = v_old.shape, v_old.dtype
+                        dev_op = _array_device(m_old)
                         del m_old, v_old
-                        new_exp_avgs["opacities"] = jnp.zeros(m_shape, dtype=m_dtype)
-                        new_exp_avg_sqs["opacities"] = jnp.zeros(v_shape, dtype=v_dtype)
+                        new_exp_avgs["opacities"] = jnp.zeros(m_shape, dtype=m_dtype, device=dev_op)
+                        new_exp_avg_sqs["opacities"] = jnp.zeros(
+                            v_shape, dtype=v_dtype, device=dev_op
+                        )
 
                 if should_refine_default:
                     # Device refine: for single-component scenes without signal arrays, keep
@@ -2286,13 +2297,14 @@ class Trainer:
                         target_budget_val = int(
                             round(n0_b + (n_max_b - n0_b) * (1.0 - (1.0 - u_b) ** 2))
                         )
+                    dev_ref = _array_device(new_params["means"]) if "means" in new_params else None
                     g2d_ref = (
-                        jnp.zeros((cap,), dtype=jnp.float32)
+                        jnp.zeros((cap,), dtype=jnp.float32, device=dev_ref)
                         if should_post_prune_default
                         else new_grad2d
                     )
                     cnt_ref = (
-                        jnp.zeros((cap,), dtype=jnp.float32)
+                        jnp.zeros((cap,), dtype=jnp.float32, device=dev_ref)
                         if should_post_prune_default
                         else new_count
                     )
@@ -2403,9 +2415,10 @@ class Trainer:
                                 m_shape = (next_cap, *old_m.shape[1:])
                                 v_shape = (next_cap, *old_v.shape[1:])
                                 m_dtype, v_dtype = old_m.dtype, old_v.dtype
+                                dev_op = _array_device(old_m)
                                 del old_m, old_v
-                                b_m[k_name] = jnp.zeros(m_shape, dtype=m_dtype)
-                                b_v[k_name] = jnp.zeros(v_shape, dtype=v_dtype)
+                                b_m[k_name] = jnp.zeros(m_shape, dtype=m_dtype, device=dev_op)
+                                b_v[k_name] = jnp.zeros(v_shape, dtype=v_dtype, device=dev_op)
                             else:
                                 b_m[k_name] = _gpu_gather_bucket_moment(
                                     old_m, src_idx_dev, keep_mom_dev
@@ -2417,19 +2430,20 @@ class Trainer:
                                 del old_v
                         del src_idx_dev, valid_dev, keep_mom_dev
 
+                    dev_b_out = _array_device(b_params["means"]) if "means" in b_params else None
                     if update_default_stats:
-                        b_grad2d = jnp.zeros((next_cap,), dtype=jnp.float32)
-                        b_count = jnp.zeros((next_cap,), dtype=jnp.float32)
+                        b_grad2d = jnp.zeros((next_cap,), dtype=jnp.float32, device=dev_b_out)
+                        b_count = jnp.zeros((next_cap,), dtype=jnp.float32, device=dev_b_out)
                     else:
-                        b_grad2d = self._take_dummy_stat("_dummy_grad2d_1")
-                        b_count = self._take_dummy_stat("_dummy_count_1")
+                        b_grad2d = self._take_dummy_stat("_dummy_grad2d_1", device=dev_b_out)
+                        b_count = self._take_dummy_stat("_dummy_count_1", device=dev_b_out)
                     if need_radii_stat:
-                        b_radii = jnp.zeros((next_cap,), dtype=jnp.float32)
+                        b_radii = jnp.zeros((next_cap,), dtype=jnp.float32, device=dev_b_out)
                     else:
                         b_radii = (
                             radii_dummy
                             if radii_dummy is not None
-                            else self._take_dummy_stat("_dummy_radii_1")
+                            else self._take_dummy_stat("_dummy_radii_1", device=dev_b_out)
                         )
 
                     self._bucket = {
@@ -2676,6 +2690,9 @@ class Trainer:
                             k=float(self.strategy.noise_opacity_k),
                         )
 
+                    dev_m_out = _array_device(b_params["means"]) if "means" in b_params else None
+                    if post_rng_key is not None and dev_m_out is not None:
+                        post_rng_key = jax.device_put(post_rng_key, dev_m_out)
                     self._bucket = {
                         "n": n_new,
                         "cap": next_cap,

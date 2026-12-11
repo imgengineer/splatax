@@ -954,11 +954,22 @@ def _gpu_gather_bucket_param(arr: Array, src_idx: Array, valid: Array, *, pad_ki
 
 
 @jax.jit
-def _gpu_gather_bucket_moment(arr: Array, src_idx: Array, keep_mom: Array) -> Array:
-    """Gather an Adam moment tensor along axis 0 on GPU and zero new/inactive slots."""
+def _gpu_gather_bucket_moment_jit(arr: Array, src_idx: Array, keep_mom: Array) -> Array:
+    """Gather a non-empty Adam moment tensor along axis 0 on GPU and zero new/inactive slots."""
     gathered = arr[src_idx]
     k_mask = keep_mom.reshape((-1,) + (1,) * (arr.ndim - 1))
     return jnp.where(k_mask, gathered, jnp.asarray(0.0, dtype=arr.dtype))
+
+
+def _gpu_gather_bucket_moment(arr: Array, src_idx: Array, keep_mom: Array) -> Array:
+    """Gather an Adam moment tensor along axis 0 on GPU and zero new/inactive slots."""
+    if arr.size == 0:
+        return jnp.zeros(
+            (int(src_idx.shape[0]), *arr.shape[1:]),
+            dtype=arr.dtype,
+            device=_array_device(arr),
+        )
+    return _gpu_gather_bucket_moment_jit(arr, src_idx, keep_mom)
 
 
 def _morton_part1by2_u32(v: Array) -> Array:
@@ -1019,6 +1030,8 @@ def _gpu_permute_axis1_chunk(arr: Array, order: Array, start: Array, *, chunk: i
 
 def _gpu_permute_bucket_array(arr: Array, order: Array) -> Array:
     """Permute a bucketed tensor along axis 0, chunking wide 3D tensors (e.g. ``shN``)."""
+    if arr.size == 0:
+        return arr
     if arr.ndim == 3:
         width = int(arr.shape[1])
         for divs in (3, 2):
@@ -1410,6 +1423,8 @@ def _gpu_mcmc_inplace_moment(
     add_dst_idx: Array | None,
 ) -> Array:
     """In-place sparse zeroing of Adam moments for MCMC relocate + sample_add."""
+    if arr.size == 0:
+        return arr
     if sampled_idx is not None:
         arr = _gpu_scatter_zero_inplace(arr, sampled_idx)
     if add_dst_idx is not None:

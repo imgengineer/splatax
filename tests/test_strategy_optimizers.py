@@ -1108,3 +1108,28 @@ def test_opt_in_training_cli_validation_and_snapshot_mask(tmp_path, monkeypatch)
         shn = data["shN"]
         assert shn.shape == (3, 3, 3) and shn.dtype == np.float32
         np.testing.assert_array_equal(shn[:, 0, 0], np.array([0.0, 1.0, 0.0], dtype=np.float32))
+
+
+def test_empty_bucket_moment_ops_preserve_sharding():
+    """Zero-width rmsprop_row moment placeholders skip gather/permute/MCMC scatter and keep device commitment."""
+    from splatax.strategy.ops import (
+        _gpu_gather_bucket_moment,
+        _gpu_mcmc_inplace_moment,
+        _gpu_permute_bucket_array,
+    )
+
+    dev = jax.devices()[0]
+    empty_m = jnp.zeros((16, 0, 1), dtype=jnp.float32, device=dev)
+    src_idx = jnp.arange(32, dtype=jnp.int32, device=dev) % 16
+    keep = jnp.ones((32,), dtype=jnp.bool_, device=dev)
+    gathered = _gpu_gather_bucket_moment(empty_m, src_idx, keep)
+    assert gathered.shape == (32, 0, 1) and gathered.dtype == jnp.float32
+    assert gathered.is_fully_addressable and gathered.sharding == empty_m.sharding
+    assert gathered._committed is True
+
+    order = jnp.arange(32, dtype=jnp.int32, device=dev)
+    permuted = _gpu_permute_bucket_array(gathered, order)
+    assert permuted is gathered
+
+    scattered = _gpu_mcmc_inplace_moment(gathered, jnp.array([0, 1], dtype=jnp.int32), None)
+    assert scattered is gathered
