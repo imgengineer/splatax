@@ -96,6 +96,24 @@ def selective_adam(
     return optax.GradientTransformationExtraArgs(init_fn, update_fn)
 
 
+def _f32_to_bf16_sr(val: Array, seed: Array) -> Array:
+    """Unbiased stochastic rounding from ``float32`` to ``bfloat16`` matching the Pallas fmix32 hash."""
+    flat = val.astype(jnp.float32).reshape(-1)
+    idx = jnp.arange(flat.size, dtype=jnp.uint32)
+    h = idx ^ (jnp.asarray(seed, dtype=jnp.uint32) * jnp.uint32(0x9E3779B9))
+    h = h ^ (h >> jnp.uint32(16))
+    h = h * jnp.uint32(0x85EBCA6B)
+    h = h ^ (h >> jnp.uint32(13))
+    h = h * jnp.uint32(0xC2B2AE35)
+    h = h ^ (h >> jnp.uint32(16))
+    rand16 = h & jnp.uint32(0xFFFF)
+    bits = jax.lax.bitcast_convert_type(flat, jnp.uint32)
+    safe = (bits & jnp.uint32(0x7FFFFFFF)) < jnp.uint32(0x7F7F0000)
+    rounded = jnp.where(safe, bits + rand16, bits)
+    hi16 = (rounded >> jnp.uint32(16)).astype(jnp.uint16)
+    return jax.lax.bitcast_convert_type(hi16, jnp.bfloat16).reshape(val.shape)
+
+
 class SelectiveAdam:
     """Stateful SelectiveAdam matching gsplat's SelectiveAdam(params, eps, betas) API.
 
@@ -109,9 +127,12 @@ class SelectiveAdam:
         eps: float = 1e-15,
         betas: tuple[float, float] = (0.9, 0.999),
         lr: float = 1e-3,
+        moment_dtype: Any | None = None,
     ) -> None:
+        """Initialize SelectiveAdam optimizer with optional compressed ``moment_dtype``."""
         self.eps = float(eps)
         self.betas = (float(betas[0]), float(betas[1]))
+        self.moment_dtype = None if moment_dtype is None else jnp.dtype(moment_dtype)
         self.param_groups: list[dict[str, Any]] = []
         self.state: dict[int, dict[str, Array]] = {}
 
@@ -162,10 +183,11 @@ class SelectiveAdam:
         key = self._param_key(p)
         st = self.state.get(key)
         if st is None:
+            m_dtype = self.moment_dtype if self.moment_dtype is not None else val.dtype
             st = {
                 "step": jnp.zeros((), dtype=jnp.float32),
-                "exp_avg": jnp.zeros_like(val),
-                "exp_avg_sq": jnp.zeros_like(val),
+                "exp_avg": jnp.zeros(val.shape, dtype=m_dtype),
+                "exp_avg_sq": jnp.zeros(val.shape, dtype=m_dtype),
             }
             self.state[key] = st
         return st
@@ -191,17 +213,28 @@ class SelectiveAdam:
             st = self._ensure_state(p, val)
             b1, b2 = group["betas"]
             adam_op = _selective_adam_op_jit if _use_pallas(val.dtype) else _selective_adam_op
+            m_cur = st["exp_avg"]
+            v_cur = st["exp_avg_sq"]
+            cast_m = m_cur.dtype != val.dtype or v_cur.dtype != val.dtype
             p_new, m_new, v_new = adam_op(
                 val,
                 jnp.asarray(g, dtype=val.dtype),
-                st["exp_avg"],
-                st["exp_avg_sq"],
+                m_cur.astype(val.dtype) if cast_m else m_cur,
+                v_cur.astype(val.dtype) if cast_m else v_cur,
                 visibility,
                 float(group["lr"]),
                 b1=float(b1),
                 b2=float(b2),
                 eps=float(group["eps"]),
             )
+            if m_cur.dtype == jnp.bfloat16 and val.dtype == jnp.float32:
+                m_new = m_new.astype(jnp.bfloat16)
+            elif m_cur.dtype != m_new.dtype:
+                m_new = m_new.astype(m_cur.dtype)
+            if v_cur.dtype == jnp.bfloat16 and val.dtype == jnp.float32:
+                v_new = _f32_to_bf16_sr(v_new, st["step"].astype(jnp.int32))
+            elif v_cur.dtype != v_new.dtype:
+                v_new = v_new.astype(v_cur.dtype)
             st["step"] = st["step"] + jnp.float32(1.0)
             st["exp_avg"] = m_new
             st["exp_avg_sq"] = v_new

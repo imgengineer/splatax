@@ -2070,6 +2070,82 @@ def _ptx_st_global_cs_f32(val: ir.Value, g_ir: ir.Value, g_off_idx: ir.Value) ->
     )
 
 
+def _ptx_ld_global_bf16_as_f32(g_ir: ir.Value, g_off_idx: ir.Value, *, cop_cs: bool) -> ir.Value:
+    """Load a ``bfloat16`` element as exact ``float32`` via raw 16-bit PTX load + shift."""
+    i16 = ir.IntegerType.get_signless(16)
+    i32 = ir.IntegerType.get_signless(32)
+    i64 = ir.IntegerType.get_signless(64)
+    f32 = ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [arith.index_cast(i64, g_off_idx)],
+        [-2147483648],
+        i16,
+        llvm.GEPNoWrapFlags.none,
+    )
+    asm = "ld.global.cs.u16 $0, [$1];" if cop_cs else "ld.global.u16 $0, [$1];"
+    raw_u16 = llvm.inline_asm(i16, [g_ptr], asm, "=h,l", has_side_effects=True)
+    return arith.bitcast(f32, arith.shli(arith.extui(i32, raw_u16), arith.constant(i32, 16)))
+
+
+def _ptx_st_global_u16(
+    raw_u16: ir.Value, g_ir: ir.Value, g_off_idx: ir.Value, *, cop_cs: bool
+) -> None:
+    """Store a raw 16-bit payload (e.g. encoded ``bfloat16``) to global memory."""
+    i16 = ir.IntegerType.get_signless(16)
+    i64 = ir.IntegerType.get_signless(64)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [arith.index_cast(i64, g_off_idx)],
+        [-2147483648],
+        i16,
+        llvm.GEPNoWrapFlags.none,
+    )
+    asm = "st.global.cs.u16 [$0], $1;" if cop_cs else "st.global.u16 [$0], $1;"
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [g_ptr, raw_u16],
+        asm,
+        "l,h",
+        has_side_effects=True,
+    )
+
+
+def _ptx_st_global_f32_as_bf16(
+    val: ir.Value,
+    g_ir: ir.Value,
+    g_off_idx: ir.Value,
+    *,
+    cop_cs: bool,
+    sr_seed_i32: ir.Value | None = None,
+) -> None:
+    """Store ``float32`` as ``bfloat16`` (RNE by default, or unbiased Murmur3-fmix32 SR)."""
+    i16 = ir.IntegerType.get_signless(16)
+    if sr_seed_i32 is None:
+        raw_u16 = arith.bitcast(i16, arith.truncf(ir.BF16Type.get(), val))
+    else:
+        i32 = ir.IntegerType.get_signless(32)
+        elem_i32 = arith.index_cast(i32, g_off_idx)
+        h = arith.xori(elem_i32, arith.muli(sr_seed_i32, arith.constant(i32, -0x61C88647)))
+        c16 = arith.constant(i32, 16)
+        h = arith.xori(h, arith.shrui(h, c16))
+        h = arith.muli(h, arith.constant(i32, -0x7A143595))
+        h = arith.xori(h, arith.shrui(h, arith.constant(i32, 13)))
+        h = arith.muli(h, arith.constant(i32, -0x3D4D51CB))
+        h = arith.xori(h, arith.shrui(h, c16))
+        rand16 = arith.andi(h, arith.constant(i32, 0xFFFF))
+        bits = arith.bitcast(i32, val)
+        abs_bits = arith.andi(bits, arith.constant(i32, 0x7FFFFFFF))
+        safe = arith.cmpi(arith.CmpIPredicate.ult, abs_bits, arith.constant(i32, 0x7F7F0000))
+        rounded = arith.select(safe, arith.addi(bits, rand16), bits)
+        raw_u16 = arith.trunci(i16, arith.shrui(rounded, c16))
+    _ptx_st_global_u16(raw_u16, g_ir, g_off_idx, cop_cs=cop_cs)
+
+
 def _ptx_st_global_v4_f32(
     v0: ir.Value,
     v1: ir.Value,

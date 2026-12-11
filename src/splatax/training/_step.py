@@ -58,6 +58,7 @@ def build_compiled_train_step(
     mcmc_noise_t: float = DEFAULT_MCMC_OPACITY_T,
     mcmc_noise_k: float = DEFAULT_MCMC_OPACITY_K,
     aux_config: dict[str, Any] | None = None,
+    shn_bf16_moments: bool = False,
 ):
     """Build a `@jax.jit` render + loss + SelectiveAdam + stats/MCMC-noise training step.
 
@@ -94,7 +95,7 @@ def build_compiled_train_step(
         else (0.9, 0.999, 1e-15)
     )
     can_fuse_tail = (
-        fused6_backend in ("cute", "pallas")
+        (fused6_backend == "pallas" if shn_bf16_moments else fused6_backend in ("cute", "pallas"))
         and not use_pose_opt
         and c == 1
         and cap > 0
@@ -119,27 +120,33 @@ def build_compiled_train_step(
         mcmc_noise_scale: Array,
         mcmc_rng_key: Array,
     ) -> tuple[dict[str, Array], Array]:
-        def _do_noise(operand):
-            m_cur, key_cur = operand
-            next_key, subkey = jax.random.split(key_cur)
-            if fused6_backend == "pallas" and m_cur.dtype == jnp.float32:
-                from ..pallas.selective_adam import mcmc_inject_noise_pallas
+        m_cur = new_params["means"]
+        if fused6_backend == "pallas" and m_cur.dtype == jnp.float32:
+            from ..pallas.selective_adam import mcmc_inject_noise_pallas
 
-                seed_u32 = jax.random.bits(subkey, shape=(2,), dtype=jnp.uint32)
-                m_noisy = mcmc_inject_noise_pallas(
-                    m_cur,
-                    new_params["scales"].astype(jnp.float32),
-                    new_params["quats"].astype(jnp.float32),
-                    new_params["opacities"].astype(jnp.float32),
-                    seed_u32,
-                    mcmc_noise_scale.astype(jnp.float32),
-                    n_active if is_bucketed else None,
-                    t=mcmc_noise_t,
-                    k=mcmc_noise_k,
-                )
-                return m_noisy, next_key
-            m_noisy = _inject_noise_means(
+            next_key, subkey = jax.random.split(mcmc_rng_key)
+            seed_u32 = jax.random.bits(subkey, shape=(2,), dtype=jnp.uint32)
+            # Early-exit inside the kernel when noise_scale <= 0 so XLA aliases `means`
+            # in place without inserting a lax.cond copy buffer.
+            new_params["means"] = mcmc_inject_noise_pallas(
                 m_cur,
+                new_params["scales"].astype(jnp.float32),
+                new_params["quats"].astype(jnp.float32),
+                new_params["opacities"].astype(jnp.float32),
+                seed_u32,
+                mcmc_noise_scale.astype(jnp.float32),
+                n_active if is_bucketed else None,
+                t=mcmc_noise_t,
+                k=mcmc_noise_k,
+            )
+            new_key = jax.lax.cond(mcmc_noise_scale > 0.0, lambda: next_key, lambda: mcmc_rng_key)
+            return new_params, new_key
+
+        def _do_noise(operand):
+            m_op, key_cur = operand
+            next_key, subkey = jax.random.split(key_cur)
+            m_noisy = _inject_noise_means(
+                m_op,
                 new_params["scales"],
                 new_params["quats"],
                 new_params["opacities"],
@@ -158,7 +165,7 @@ def build_compiled_train_step(
             mcmc_noise_scale > 0.0,
             _do_noise,
             _skip_noise,
-            (new_params["means"], mcmc_rng_key),
+            (m_cur, mcmc_rng_key),
         )
         new_params["means"] = new_means
         return new_params, new_key
@@ -181,6 +188,7 @@ def build_compiled_train_step(
         dyn_normal_w: Array | None = None,
         dyn_dist_w: Array | None = None,
         dyn_sh_deg: Array | None = None,
+        shn_sr_seed: Array | None = None,
     ):
         if has_aux:
             assert aux_in is not None
@@ -485,6 +493,11 @@ def build_compiled_train_step(
                     if (dynamic_sh_degree and fuse_sh_bwd and dyn_sh_deg is not None)
                     else {}
                 ),
+                **(
+                    {"sr_seed": shn_sr_seed}
+                    if (fused6_backend == "pallas" and shn_bf16_moments and shn_sr_seed is not None)
+                    else {}
+                ),
             )
             new_params = dict(params)
             new_exp_avgs = dict(exp_avgs)
@@ -585,7 +598,7 @@ def build_compiled_train_step(
         new_exp_avgs = dict(exp_avgs)
         new_exp_avg_sqs = dict(exp_avg_sqs)
         has_dense_reg = (scale_reg > 0.0) or (opacity_reg > 0.0)
-        if fused6_backend != "none" and not has_dense_reg:
+        if fused6_backend != "none" and not has_dense_reg and not shn_bf16_moments:
             if fused6_backend == "cute":
                 from ..kernels.selective_adam import selective_adam_fused6_cute as _fused6_fn
             else:
@@ -613,17 +626,32 @@ def build_compiled_train_step(
                     )
                     else vis
                 )
+                p_cur = params[name]
+                m_cur = exp_avgs[name]
+                v_cur = exp_avg_sqs[name]
+                cast_m = m_cur.dtype != p_cur.dtype or v_cur.dtype != p_cur.dtype
                 p_new, m_new, v_new = _selective_adam_op(
-                    params[name],
-                    param_grads[name].astype(params[name].dtype),
-                    exp_avgs[name],
-                    exp_avg_sqs[name],
+                    p_cur,
+                    param_grads[name].astype(p_cur.dtype),
+                    m_cur.astype(p_cur.dtype) if cast_m else m_cur,
+                    v_cur.astype(p_cur.dtype) if cast_m else v_cur,
                     vis_k,
                     lrs[name],
                     b1,
                     b2,
                     eps,
                 )
+                if m_cur.dtype != m_new.dtype:
+                    m_new = m_new.astype(m_cur.dtype)
+                if v_cur.dtype == jnp.bfloat16 and p_cur.dtype == jnp.float32:
+                    from ..optimizers.selective_adam import _f32_to_bf16_sr
+
+                    seed_v = (
+                        shn_sr_seed if shn_sr_seed is not None else jnp.asarray(0, dtype=jnp.int32)
+                    )
+                    v_new = _f32_to_bf16_sr(v_new, seed_v)
+                elif v_cur.dtype != v_new.dtype:
+                    v_new = v_new.astype(v_cur.dtype)
                 new_params[name] = p_new
                 new_exp_avgs[name] = m_new
                 new_exp_avg_sqs[name] = v_new
@@ -672,6 +700,7 @@ def build_compiled_train_step(
     ):
         idx = 0
         mcmc_noise_scale = mcmc_rng_key = aux_in = dyn_normal_w = dyn_dist_w = dyn_sh_deg = None
+        shn_sr_seed = None
         if enable_mcmc_noise:
             mcmc_noise_scale, mcmc_rng_key = extra[0], extra[1]
             idx = 2
@@ -683,6 +712,9 @@ def build_compiled_train_step(
             idx += 2
         if dynamic_sh_degree:
             dyn_sh_deg = extra[idx]
+            idx += 1
+        if shn_bf16_moments:
+            shn_sr_seed = extra[idx]
         return _step_body(
             params,
             exp_avgs,
@@ -701,6 +733,7 @@ def build_compiled_train_step(
             dyn_normal_w,
             dyn_dist_w,
             dyn_sh_deg,
+            shn_sr_seed,
         )
 
     return _compiled_step

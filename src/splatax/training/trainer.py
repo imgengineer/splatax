@@ -274,6 +274,7 @@ class TrainConfig:
     quats_lr: float = 1e-3
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
+    shN_moment_dtype: Literal["float32", "bfloat16"] = "float32"
     adam_bias_correction: bool = True
     ssim_lambda: float = 0.2
     opacity_reg: float = 0.0
@@ -480,8 +481,18 @@ class Trainer:
             "sh0": self.cfg.sh0_lr,
             "shN": self.cfg.shN_lr,
         }
+        if self.cfg.shN_moment_dtype not in ("float32", "bfloat16"):
+            raise ValueError(
+                f"shN_moment_dtype must be 'float32' or 'bfloat16', got {self.cfg.shN_moment_dtype!r}"
+            )
+        shn_m_dtype = jnp.bfloat16 if self.cfg.shN_moment_dtype == "bfloat16" else None
         self.optimizers: dict[str, SelectiveAdam] = {
-            name: SelectiveAdam([param], lr=lr_map.get(name, 1e-3), eps=1e-15)
+            name: SelectiveAdam(
+                [param],
+                lr=lr_map.get(name, 1e-3),
+                eps=1e-15,
+                moment_dtype=shn_m_dtype if name == "shN" else None,
+            )
             for name, param in self.scene.splats.items()
         }
 
@@ -866,6 +877,7 @@ class Trainer:
         aux_key: tuple[Any, ...] | None = None,
         aux_config: dict[str, Any] | None = None,
         dynamic_sh_degree: bool = False,
+        shn_bf16_moments: bool = False,
     ):
         use_pallas_f32 = _use_pallas(jnp.float32)
         use_cute_f32 = _use_cute(jnp.float32)
@@ -902,6 +914,7 @@ class Trainer:
             float(mcmc_noise_k) if enable_mcmc_noise else 0.0,
             aux_key,
             bool(dynamic_sh_degree),
+            bool(shn_bf16_moments),
         )
         fn = self._jit_step_cache.get(key)
         if fn is not None:
@@ -973,6 +986,7 @@ class Trainer:
                 mcmc_noise_t=mcmc_noise_t,
                 mcmc_noise_k=mcmc_noise_k,
                 aux_config=aux_config,
+                shn_bf16_moments=bool(shn_bf16_moments),
             )
             if can_share:
                 _SHARED_JIT_STEP_CACHE[shared_key] = fn
@@ -1883,6 +1897,7 @@ class Trainer:
                 aux_key=aux_key,
                 aux_config=aux_config,
                 dynamic_sh_degree=can_dyn_sh,
+                shn_bf16_moments=("shN" in m_in and m_in["shN"].dtype == jnp.bfloat16),
             )
             if self._n_scalar_cache is None or self._n_scalar_cache[0] != n:
                 self._n_scalar_cache = (n, jnp.asarray(n, dtype=jnp.int32))
@@ -1907,6 +1922,11 @@ class Trainer:
                     sh_arr = jnp.asarray(sh_degree, dtype=jnp.int32)
                     self._sh_deg_scalar_cache[sh_degree] = sh_arr
                 extra_args.append(sh_arr)
+            if "shN" in m_in and m_in["shN"].dtype == jnp.bfloat16:
+                sr_val = (int(step) ^ ((int(self.cfg.seed) * 0x9E3779B9) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                if sr_val >= 0x80000000:
+                    sr_val -= 0x100000000
+                extra_args.append(jnp.asarray(sr_val, dtype=jnp.int32))
             step_out = compiled_step(
                 params_in,
                 m_in,
@@ -2978,8 +2998,17 @@ class Trainer:
                         opt.state[opt._param_key(arr)] = st
                         p = arr
                     st = opt._ensure_state(p, arr)
-                    st["exp_avg"] = saved_m[name] if name in saved_m else jnp.zeros_like(arr)
-                    st["exp_avg_sq"] = saved_v[name] if name in saved_v else jnp.zeros_like(arr)
+                    fallback_dtype = opt.moment_dtype if opt.moment_dtype is not None else arr.dtype
+                    st["exp_avg"] = (
+                        saved_m[name]
+                        if name in saved_m
+                        else jnp.zeros(arr.shape, dtype=fallback_dtype)
+                    )
+                    st["exp_avg_sq"] = (
+                        saved_v[name]
+                        if name in saved_v
+                        else jnp.zeros(arr.shape, dtype=fallback_dtype)
+                    )
 
             self.strategy_state.clear()
             self.strategy_state.update(ckpt["strategy_state"])

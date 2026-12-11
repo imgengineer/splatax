@@ -23,6 +23,7 @@ from ._mgpu import (
     _is_blackwell,
     _ptx_abs,
     _ptx_ex2_approx,
+    _ptx_ld_global_bf16_as_f32,
     _ptx_ld_global_cs_f32,
     _ptx_ld_global_v4_f32,
     _ptx_ld_global_v8_f32,
@@ -34,6 +35,7 @@ from ._mgpu import (
     _ptx_st_global_cs_f32,
     _ptx_st_global_cs_v4_f32,
     _ptx_st_global_cs_v8_f32,
+    _ptx_st_global_f32_as_bf16,
     _ptx_st_global_v4_f32,
     _ptx_vote_any,
     _ptx_vote_ballot,
@@ -65,6 +67,8 @@ def _mlir_adam_elem(
     pv_pre_val: ir.Value | None = None,
     mv_pre_val: ir.Value | None = None,
     vv_pre_val: ir.Value | None = None,
+    moment_bf16: bool = False,
+    v_sr_seed: ir.Value | None = None,
 ) -> ir.Value | None:
     """In-place Adam step with fast ``rcp.approx``, FMA, streaming ``cs`` & exact zero-state skip.
 
@@ -80,6 +84,11 @@ def _mlir_adam_elem(
     def _ld(r: ir.Value) -> ir.Value:
         return _ptx_ld_global_cs_f32(r, idx_v) if cop_cs else memref_d.load(r, [idx_v])
 
+    def _ld_m(r: ir.Value) -> ir.Value:
+        if moment_bf16:
+            return _ptx_ld_global_bf16_as_f32(r, idx_v, cop_cs=cop_cs)
+        return _ld(r)
+
     def _st(v: ir.Value, r: ir.Value) -> None:
         if cop_cs:
             _ptx_st_global_cs_f32(v, r, idx_v)
@@ -89,8 +98,8 @@ def _mlir_adam_elem(
     pv_pre = (
         pv_pre_val if pv_pre_val is not None else (_ld(op_r) if (need_p_ret or hoist_p) else None)
     )
-    mv_old = mv_pre_val if mv_pre_val is not None else _ld(om_r)
-    vv_old = vv_pre_val if vv_pre_val is not None else _ld(ov_r)
+    mv_old = mv_pre_val if mv_pre_val is not None else _ld_m(om_r)
+    vv_old = vv_pre_val if vv_pre_val is not None else _ld_m(ov_r)
 
     def _emit_update() -> None:
         pv = pv_pre if pv_pre is not None else _ld(op_r)
@@ -99,8 +108,12 @@ def _mlir_adam_elem(
         inv_den = _ptx_rcp_approx(arith.addf(math_d.sqrt(v_new), eps_c))
         p_new = math_d.fma(arith.negf(arith.mulf(lr_val, m_new)), inv_den, pv)
         _st(p_new, op_r)
-        _st(m_new, om_r)
-        _st(v_new, ov_r)
+        if moment_bf16:
+            _ptx_st_global_f32_as_bf16(m_new, om_r, idx_v, cop_cs=cop_cs)
+            _ptx_st_global_f32_as_bf16(v_new, ov_r, idx_v, cop_cs=cop_cs, sr_seed_i32=v_sr_seed)
+        else:
+            _st(m_new, om_r)
+            _st(v_new, ov_r)
 
     if skip_zero_state:
         nz = arith.ori(
@@ -758,6 +771,7 @@ def selective_adam_trainer_tail_pallas(
     scale_reg: float = 0.0,
     opacity_reg: float = 0.0,
     active_sh_degree: Array | None = None,
+    sr_seed: Array | None = None,
 ) -> tuple[
     tuple[Array, Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array, Array],
@@ -774,6 +788,13 @@ def selective_adam_trainer_tail_pallas(
     shapes = tuple(p.shape for p in params)
     d_shN = int(params[5].size) // max(n_rows, 1)
     has_shN = d_shN > 0
+    m5_is_bf16 = has_shN and exp_avgs[5].dtype == jnp.bfloat16
+    v5_is_bf16 = has_shN and exp_avg_sqs[5].dtype == jnp.bfloat16
+    if m5_is_bf16 != v5_is_bf16:
+        raise ValueError(
+            "shN exp_avgs and exp_avg_sqs must share dtype (both float32 or both bfloat16)"
+        )
+    shn_bf16 = bool(m5_is_bf16)
     num_shn_bands = d_shN // 3
     active_bands = min((sh_degree + 1) ** 2 - 1, num_shn_bands)
     active_elems = active_bands * 3
@@ -871,7 +892,7 @@ def selective_adam_trainer_tail_pallas(
             _add_ref("ocnt", ocnt_ref, writable=True)
             if need_radii_stat:
                 _add_ref("orstat", orstat_ref, writable=True)
-        if is_bucketed or has_dyn_sh:
+        if is_bucketed or has_dyn_sh or shn_bf16:
             _add_ref("n_act", n_act_ref, writable=False)
         if has_means_extra:
             _add_ref("gm_ex", gm_extra_ref, writable=False)
@@ -1481,6 +1502,12 @@ def selective_adam_trainer_tail_pallas(
                     act_elems_cta = arith.muli(n_act_cta, c_d_shn_i32)
                     base_off = arith.muli(g_base_idx, c_d_shn_idx)
                     op5_r, om5_r, ov5_r = ir_r("op5"), ir_r("om5"), ir_r("ov5")
+                    sr_seed_slot = 2 if has_dyn_sh else 1
+                    shn_sr_seed = (
+                        memref_d.load(ir_r("n_act"), [arith.constant(idx_ty, sr_seed_slot)])
+                        if shn_bf16
+                        else None
+                    )
                     # On Blackwell's large L2, scalar streaming (evict-first) on 180B shN rows
                     # thrashes shared cache-line sectors across neighboring visible rows at scale.
                     use_shn_cs = (not _is_blackwell()) or n_rows <= 524_288
@@ -1568,6 +1595,8 @@ def selective_adam_trainer_tail_pallas(
                                             cop_cs=use_shn_cs,
                                             skip_zero_state=True,
                                             pv_pre_val=pv_c,
+                                            moment_bf16=shn_bf16,
+                                            v_sr_seed=shn_sr_seed,
                                         )
                                         scf.yield_([])
                                     with ir.InsertionPoint(if_stg.else_block):
@@ -1586,6 +1615,8 @@ def selective_adam_trainer_tail_pallas(
                                             cop_cs=use_shn_cs,
                                             skip_zero_state=True,
                                             hoist_p=True,
+                                            moment_bf16=shn_bf16,
+                                            v_sr_seed=shn_sr_seed,
                                         )
                                         scf.yield_([])
                                 else:
@@ -1626,6 +1657,8 @@ def selective_adam_trainer_tail_pallas(
                                         cop_cs=use_shn_cs,
                                         skip_zero_state=True,
                                         hoist_p=True,
+                                        moment_bf16=shn_bf16,
+                                        v_sr_seed=shn_sr_seed,
                                     )
                             else:
                                 gv_n = (
@@ -1652,6 +1685,8 @@ def selective_adam_trainer_tail_pallas(
                                     cop_cs=use_shn_cs,
                                     skip_zero_state=True,
                                     hoist_p=True,
+                                    moment_bf16=shn_bf16,
+                                    v_sr_seed=shn_sr_seed,
                                 )
                             scf.yield_([arith.addi(k_val, arith.constant(i32, 256))])
 
@@ -1686,8 +1721,12 @@ def selective_adam_trainer_tail_pallas(
                                         scf.yield_(
                                             [
                                                 _ptx_ld_global_cs_f32(op5_r, g_w),
-                                                _ptx_ld_global_cs_f32(om5_r, g_w),
-                                                _ptx_ld_global_cs_f32(ov5_r, g_w),
+                                                _ptx_ld_global_bf16_as_f32(om5_r, g_w, cop_cs=True)
+                                                if shn_bf16
+                                                else _ptx_ld_global_cs_f32(om5_r, g_w),
+                                                _ptx_ld_global_bf16_as_f32(ov5_r, g_w, cop_cs=True)
+                                                if shn_bf16
+                                                else _ptx_ld_global_cs_f32(ov5_r, g_w),
                                             ]
                                         )
                                     with ir.InsertionPoint(if_ld.else_block):
@@ -1700,8 +1739,16 @@ def selective_adam_trainer_tail_pallas(
                                 else:
                                     in_w = None
                                     pv_w = _ptx_ld_global_cs_f32(op5_r, g_w)
-                                    mv_w = _ptx_ld_global_cs_f32(om5_r, g_w)
-                                    vv_w = _ptx_ld_global_cs_f32(ov5_r, g_w)
+                                    mv_w = (
+                                        _ptx_ld_global_bf16_as_f32(om5_r, g_w, cop_cs=True)
+                                        if shn_bf16
+                                        else _ptx_ld_global_cs_f32(om5_r, g_w)
+                                    )
+                                    vv_w = (
+                                        _ptx_ld_global_bf16_as_f32(ov5_r, g_w, cop_cs=True)
+                                        if shn_bf16
+                                        else _ptx_ld_global_cs_f32(ov5_r, g_w)
+                                    )
                                 staged.append((k_w, g_w, in_w, pv_w, mv_w, vv_w))
 
                             for k_w, g_w, in_w, pv_w, mv_w, vv_w in staged:
@@ -1762,6 +1809,8 @@ def selective_adam_trainer_tail_pallas(
                                         pv_pre_val=_pv,
                                         mv_pre_val=_mv,
                                         vv_pre_val=_vv,
+                                        moment_bf16=shn_bf16,
+                                        v_sr_seed=shn_sr_seed,
                                     )
 
                                 if in_w is not None:
@@ -1980,7 +2029,14 @@ def selective_adam_trainer_tail_pallas(
         out_idx += 3
     if has_shN:
         n_el = int(params[5].size)
-        out_specs_list.extend(jax.ShapeDtypeStruct((n_el,), jnp.float32) for _ in range(3))
+        shn_m_dtype = jnp.bfloat16 if shn_bf16 else jnp.float32
+        out_specs_list.extend(
+            (
+                jax.ShapeDtypeStruct((n_el,), jnp.float32),
+                jax.ShapeDtypeStruct((n_el,), shn_m_dtype),
+                jax.ShapeDtypeStruct((n_el,), shn_m_dtype),
+            )
+        )
         aliases[20] = out_idx
         aliases[22] = out_idx + 1
         aliases[23] = out_idx + 2
@@ -2008,12 +2064,13 @@ def selective_adam_trainer_tail_pallas(
                 if (k == 5 and fuse_shN)
                 else (g if g.dtype == jnp.float32 else g.astype(jnp.float32)).reshape(-1)
             )
+            m_tgt = jnp.bfloat16 if (k == 5 and shn_bf16) else jnp.float32
             flat_args.extend(
                 (
                     (p if p.dtype == jnp.float32 else p.astype(jnp.float32)).reshape(-1),
                     g_arg,
-                    (m if m.dtype == jnp.float32 else m.astype(jnp.float32)).reshape(-1),
-                    (v if v.dtype == jnp.float32 else v.astype(jnp.float32)).reshape(-1),
+                    (m if m.dtype == m_tgt else m.astype(m_tgt)).reshape(-1),
+                    (v if v.dtype == m_tgt else v.astype(m_tgt)).reshape(-1),
                 )
             )
     flat_args.append(
@@ -2056,18 +2113,17 @@ def selective_adam_trainer_tail_pallas(
         if (fuse_stats and need_radii_stat)
         else dummy1
     )
+    meta_items = [jnp.asarray(n_active, dtype=jnp.int32).reshape(())]
     if has_dyn_sh:
         assert active_sh_degree is not None
-        flat_args.append(
-            jnp.stack(
-                [
-                    jnp.asarray(n_active, dtype=jnp.int32).reshape(()),
-                    jnp.asarray(active_sh_degree, dtype=jnp.int32).reshape(()),
-                ]
-            )
+        meta_items.append(jnp.asarray(active_sh_degree, dtype=jnp.int32).reshape(()))
+    if shn_bf16:
+        meta_items.append(
+            jnp.asarray(sr_seed, dtype=jnp.int32).reshape(())
+            if sr_seed is not None
+            else jnp.asarray(0, dtype=jnp.int32)
         )
-    else:
-        flat_args.append(jnp.asarray(n_active, dtype=jnp.int32).reshape(1))
+    flat_args.append(jnp.stack(meta_items))
     flat_args.append(jnp.asarray(lrs, dtype=jnp.float32).reshape(6))
     flat_args.append(
         (
@@ -2178,13 +2234,17 @@ def mcmc_inject_noise_pallas(
             tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
             bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
             gid_i32 = arith.addi(arith.muli(bid_i32, arith.constant(i32, 256)), tid_i32)
-            in_b = arith.cmpi(arith.CmpIPredicate.slt, gid_i32, arith.constant(i32, n_rows))
+            c0_idx = arith.constant(idx_ty, 0)
+            ns_v = memref_d.load(ns_ir, [c0_idx])
+            in_b = arith.andi(
+                arith.cmpf(arith.CmpFPredicate.OGT, ns_v, arith.constant(f32, 0.0)),
+                arith.cmpi(arith.CmpIPredicate.slt, gid_i32, arith.constant(i32, n_rows)),
+            )
             if has_n_act:
-                n_lim = memref_d.load(na_ir, [arith.constant(idx_ty, 0)])
+                n_lim = memref_d.load(na_ir, [c0_idx])
                 in_b = arith.andi(in_b, arith.cmpi(arith.CmpIPredicate.slt, gid_i32, n_lim))
             if_in = scf.IfOp(in_b)
             with ir.InsertionPoint(if_in.then_block):
-                c0_idx = arith.constant(idx_ty, 0)
                 c1_idx = arith.constant(idx_ty, 1)
                 c2_idx = arith.constant(idx_ty, 2)
                 c3_idx = arith.constant(idx_ty, 3)
@@ -2206,7 +2266,6 @@ def mcmc_inject_noise_pallas(
                 )
                 with ir.InsertionPoint(if_live.then_block):
                     k_cl = arith.maximumf(k_arg, arith.constant(f32, -80.0))
-                    ns_v = memref_d.load(ns_ir, [c0_idx])
                     w = arith.mulf(
                         ns_v,
                         _ptx_rcp_approx(

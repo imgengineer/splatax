@@ -846,3 +846,27 @@ def test_gaussian_scene_subclass_trivial_topology_hooks_resize_component_index()
     assert scene.component_index.shape == (16,) and int(jnp.sum(scene.component_index)) == 0
     scene.on_sample_add(jnp.array([0, 2, 4], dtype=jnp.int32))
     assert scene.component_index.shape == (19,) and int(jnp.sum(scene.component_index)) == 0
+
+
+def test_bf16_moments_stochastic_rounding_unbiased():
+    """Stochastic rounding prevents b2=0.999 second-moment stalling in bfloat16."""
+    from splatax.optimizers.selective_adam import _f32_to_bf16_sr
+
+    v = jnp.full((8192,), 1e-8, dtype=jnp.bfloat16)
+    v0 = float(v[0].astype(jnp.float32))
+    for step in range(200):
+        v = _f32_to_bf16_sr(v.astype(jnp.float32) * jnp.float32(0.999), jnp.asarray(step))
+    ratio = float(jnp.mean(v.astype(jnp.float32))) / v0
+    assert abs(ratio - (0.999**200)) < 0.01
+    assert jnp.all(_f32_to_bf16_sr(jnp.zeros((64,), jnp.float32), jnp.asarray(7)) == 0)
+    assert jnp.all(
+        jnp.isfinite(_f32_to_bf16_sr(jnp.full((64,), 3.38953139e38, jnp.float32), jnp.asarray(7)))
+    )
+
+    p = nnx.Param(jnp.ones((16, 3), dtype=jnp.float32))
+    opt = SelectiveAdam([p], lr=1e-3, moment_dtype=jnp.bfloat16)
+    opt.step(visibility=jnp.ones((16,), dtype=jnp.bool_), grads=jnp.full((16, 3), 0.1, jnp.float32))
+    st = opt.state[opt._param_key(p)]
+    assert p.get_value().dtype == jnp.float32
+    assert st["exp_avg"].dtype == jnp.bfloat16
+    assert st["exp_avg_sq"].dtype == jnp.bfloat16
