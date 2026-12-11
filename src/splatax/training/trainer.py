@@ -276,7 +276,7 @@ class TrainConfig:
     quats_lr: float = 1e-3
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
-    shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row"] = "float32"
+    shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32"
     adam_bias_correction: bool = True
     ssim_lambda: float = 0.2
     opacity_reg: float = 0.0
@@ -483,15 +483,16 @@ class Trainer:
             "sh0": self.cfg.sh0_lr,
             "shN": self.cfg.shN_lr,
         }
-        if self.cfg.shN_moment_dtype not in ("float32", "bfloat16", "bfloat16_row"):
+        if self.cfg.shN_moment_dtype not in ("float32", "bfloat16", "bfloat16_row", "rmsprop_row"):
             raise ValueError(
-                "shN_moment_dtype must be 'float32', 'bfloat16', or 'bfloat16_row', "
+                "shN_moment_dtype must be 'float32', 'bfloat16', 'bfloat16_row', or 'rmsprop_row', "
                 f"got {self.cfg.shN_moment_dtype!r}"
             )
         shn_m_dtype = (
             jnp.bfloat16 if self.cfg.shN_moment_dtype in ("bfloat16", "bfloat16_row") else None
         )
-        shn_row_v = self.cfg.shN_moment_dtype == "bfloat16_row"
+        shn_row_v = self.cfg.shN_moment_dtype in ("bfloat16_row", "rmsprop_row")
+        shn_drop_m = self.cfg.shN_moment_dtype == "rmsprop_row"
         self.optimizers: dict[str, SelectiveAdam] = {
             name: SelectiveAdam(
                 [param],
@@ -499,6 +500,7 @@ class Trainer:
                 eps=1e-15,
                 moment_dtype=shn_m_dtype if name == "shN" else None,
                 row_second_moment=shn_row_v if name == "shN" else False,
+                drop_first_moment=shn_drop_m if name == "shN" else False,
             )
             for name, param in self.scene.splats.items()
         }
@@ -885,7 +887,7 @@ class Trainer:
         aux_key: tuple[Any, ...] | None = None,
         aux_config: dict[str, Any] | None = None,
         dynamic_sh_degree: bool = False,
-        shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row"] = "float32",
+        shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
     ):
         use_pallas_f32 = _use_pallas(jnp.float32)
         use_cute_f32 = _use_cute(jnp.float32)
@@ -1517,7 +1519,7 @@ class Trainer:
                 b1_f, b2_f = float(b1), float(b2)
                 lr_val = float(group["lr"])
                 if self.cfg.adam_bias_correction:
-                    bc1 = 1.0 - (b1_f**t_adam)
+                    bc1 = 1.0 if opt.drop_first_moment else (1.0 - (b1_f**t_adam))
                     bc2 = 1.0 - (b2_f**t_adam)
                     lr_val = lr_val * (math.sqrt(bc2) / bc1)
                 cached_lr = self._lr_cache.get(name)
@@ -1879,19 +1881,24 @@ class Trainer:
                 and (int(params_in["shN"].size) // cap) % 3 == 0
                 and ((self.cfg.sh_degree + 1) ** 2 - 1) * 3 <= int(params_in["shN"].size) // cap
             )
-            if "shN" in m_in and m_in["shN"].dtype == jnp.bfloat16:
+            if "shN" in m_in and "shN" in v_in:
                 shn_p_in = params_in["shN"]
+                shn_m_in = m_in["shN"]
                 shn_v_in = v_in["shN"]
-                shn_mode: Literal["float32", "bfloat16", "bfloat16_row"] = (
-                    "bfloat16_row"
-                    if (
-                        shn_v_in.dtype == jnp.float32
-                        and shn_p_in.ndim > 1
-                        and math.prod(shn_p_in.shape[1:]) > 1
-                        and math.prod(shn_v_in.shape[1:]) == 1
-                    )
-                    else "bfloat16"
+                is_shn_row_v = (
+                    shn_v_in.dtype == jnp.float32
+                    and shn_p_in.ndim > 1
+                    and math.prod(shn_p_in.shape[1:]) > 1
+                    and math.prod(shn_v_in.shape[1:]) == 1
                 )
+                if is_shn_row_v and math.prod(shn_m_in.shape[1:]) == 0:
+                    shn_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = (
+                        "rmsprop_row"
+                    )
+                elif shn_m_in.dtype == jnp.bfloat16:
+                    shn_mode = "bfloat16_row" if is_shn_row_v else "bfloat16"
+                else:
+                    shn_mode = "float32"
             else:
                 shn_mode = "float32"
             compiled_step = self._get_jit_step(
@@ -2820,9 +2827,8 @@ class Trainer:
                 orig_lr = float(group["lr"])
                 if self.cfg.adam_bias_correction:
                     b1_f, b2_f = float(group["betas"][0]), float(group["betas"][1])
-                    group["lr"] = orig_lr * (
-                        math.sqrt(1.0 - (b2_f**t_adam)) / (1.0 - (b1_f**t_adam))
-                    )
+                    bc1_e = 1.0 if opt.drop_first_moment else (1.0 - (b1_f**t_adam))
+                    group["lr"] = orig_lr * (math.sqrt(1.0 - (b2_f**t_adam)) / bc1_e)
                 try:
                     opt.step(visibility=vis_for_opt, grads=param_grads[name])
                 finally:
@@ -3118,6 +3124,11 @@ class Trainer:
                     use_row_v = (
                         opt.row_second_moment and arr.ndim > 1 and math.prod(arr.shape[1:]) > 1
                     )
+                    use_drop_m = use_row_v and opt.drop_first_moment
+                    m_fallback_shape = (
+                        (arr.shape[0], 0) + (1,) * (arr.ndim - 2) if use_drop_m else arr.shape
+                    )
+                    m_fallback_dtype = arr.dtype if use_drop_m else fallback_dtype
                     v_fallback_shape = (
                         (arr.shape[0],) + (1,) * (arr.ndim - 1) if use_row_v else arr.shape
                     )
@@ -3125,7 +3136,7 @@ class Trainer:
                     st["exp_avg"] = (
                         saved_m[name]
                         if name in saved_m
-                        else jnp.zeros(arr.shape, dtype=fallback_dtype)
+                        else jnp.zeros(m_fallback_shape, dtype=m_fallback_dtype)
                     )
                     st["exp_avg_sq"] = (
                         saved_v[name]
@@ -3364,12 +3375,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--shN-moment-dtype",
         dest="shN_moment_dtype",
-        choices=("float32", "bfloat16", "bfloat16_row"),
+        choices=("float32", "bfloat16", "bfloat16_row", "rmsprop_row"),
         default="float32",
         help=(
             "SelectiveAdam moment storage for higher-order SH (shN): float32 (default), "
-            "bfloat16 (BF16 m + stochastic-rounded BF16 v), or bfloat16_row "
-            "(BF16 m + per-Gaussian FP32 scalar v)."
+            "bfloat16 (BF16 m + stochastic-rounded BF16 v), bfloat16_row "
+            "(BF16 m + per-Gaussian FP32 scalar v), or rmsprop_row "
+            "(drop m, keep per-Gaussian FP32 scalar v and skip zero-grad shN updates)."
         ),
     )
     parser.add_argument("--pose-opt", action="store_true")

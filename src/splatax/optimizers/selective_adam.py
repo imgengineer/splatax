@@ -127,11 +127,11 @@ def _selective_adam_row_v_jax(
     eps: float,
     active_elems: int | Array | None = None,
 ) -> tuple[Array, Array, Array]:
-    """Pure-JAX SelectiveAdam with BF16 RNE ``m`` and per-row FP32 scalar ``v``."""
+    """Pure-JAX SelectiveAdam with BF16 RNE (or dropped) ``m`` and per-row FP32 scalar ``v``."""
     p_f32 = param.astype(jnp.float32)
     g_f32 = grad.astype(jnp.float32)
-    m_f32 = exp_avg.astype(jnp.float32)
     v_f32 = exp_avg_sq_row.astype(jnp.float32)
+    drop_m = exp_avg.size == 0 and param.size > 0
     reduce_axes = tuple(range(1, g_f32.ndim))
     denom = (
         jnp.maximum(jnp.asarray(active_elems, dtype=jnp.float32), jnp.float32(1.0))
@@ -142,6 +142,21 @@ def _selective_adam_row_v_jax(
     nz_v = (mean_g2 != 0.0) | (v_f32 != 0.0)
     v_upd = jnp.where(nz_v, b2 * v_f32 + (1.0 - b2) * mean_g2, v_f32)
     inv_den = jnp.float32(1.0) / (jnp.sqrt(v_upd) + jnp.float32(eps))
+    if drop_m:
+        nz_m = g_f32 != 0.0
+        p_upd = p_f32 - jnp.asarray(lr, dtype=jnp.float32) * g_f32 * inv_den
+        if visibility is not None:
+            vis_mask = jnp.asarray(visibility, dtype=jnp.bool_).reshape(
+                (-1,) + (1,) * (g_f32.ndim - 1)
+            )
+            upd_m_mask = vis_mask & nz_m
+            v_out = jnp.where(vis_mask, v_upd, v_f32)
+        else:
+            upd_m_mask = nz_m
+            v_out = v_upd
+        p_out = jnp.where(upd_m_mask, p_upd, p_f32).astype(param.dtype)
+        return p_out, exp_avg, v_out.astype(exp_avg_sq_row.dtype)
+    m_f32 = exp_avg.astype(jnp.float32)
     nz_m = (g_f32 != 0.0) | (m_f32 != 0.0)
     m_upd = b1 * m_f32 + (1.0 - b1) * g_f32
     p_upd = p_f32 - jnp.asarray(lr, dtype=jnp.float32) * m_upd * inv_den
@@ -172,12 +187,14 @@ class SelectiveAdam:
         lr: float = 1e-3,
         moment_dtype: Any | None = None,
         row_second_moment: bool = False,
+        drop_first_moment: bool = False,
     ) -> None:
         """Initialize SelectiveAdam optimizer with optional compressed ``moment_dtype``."""
         self.eps = float(eps)
         self.betas = (float(betas[0]), float(betas[1]))
         self.moment_dtype = None if moment_dtype is None else jnp.dtype(moment_dtype)
         self.row_second_moment = bool(row_second_moment)
+        self.drop_first_moment = bool(drop_first_moment)
         self.param_groups: list[dict[str, Any]] = []
         self.state: dict[int, dict[str, Array]] = {}
 
@@ -230,11 +247,13 @@ class SelectiveAdam:
         if st is None:
             m_dtype = self.moment_dtype if self.moment_dtype is not None else val.dtype
             use_row_v = self.row_second_moment and val.ndim > 1 and math.prod(val.shape[1:]) > 1
+            use_drop_m = use_row_v and self.drop_first_moment
+            m_shape = (val.shape[0], 0) + (1,) * (val.ndim - 2) if use_drop_m else val.shape
             v_shape = (val.shape[0],) + (1,) * (val.ndim - 1) if use_row_v else val.shape
             v_dtype = val.dtype if use_row_v else m_dtype
             st = {
                 "step": jnp.zeros((), dtype=jnp.float32),
-                "exp_avg": jnp.zeros(val.shape, dtype=m_dtype),
+                "exp_avg": jnp.zeros(m_shape, dtype=val.dtype if use_drop_m else m_dtype),
                 "exp_avg_sq": jnp.zeros(v_shape, dtype=v_dtype),
             }
             self.state[key] = st

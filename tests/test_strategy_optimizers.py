@@ -892,3 +892,22 @@ def test_bf16_row_second_moment_optimizer():
     opt.step(visibility=vis, grads=jnp.zeros_like(g))
     st = opt.state[opt._param_key(p)]
     np.testing.assert_allclose(np.asarray(st["exp_avg_sq"][:12]), v_prev * 0.999, rtol=1e-6)
+
+
+def test_rmsprop_row_second_moment_optimizer():
+    """Dropped first moment + row-wise FP32 second moment skips param writes when grad is zero."""
+    p = nnx.Param(jnp.ones((16, 15, 3), dtype=jnp.float32))
+    opt = SelectiveAdam(
+        [p], lr=1e-3, betas=(0.9, 0.999), row_second_moment=True, drop_first_moment=True
+    )
+    vis = jnp.arange(16) < 12
+    g = jnp.full((16, 15, 3), 0.1, dtype=jnp.float32)
+    opt.step(visibility=vis, grads=g)
+    st = opt.state[opt._param_key(p)]
+    assert st["exp_avg"].shape == (16, 0, 1) and st["exp_avg"].size == 0
+    assert st["exp_avg_sq"].dtype == jnp.float32 and st["exp_avg_sq"].shape == (16, 1, 1)
+    p_after = np.asarray(p.get_value()).copy()
+    v_prev = np.asarray(st["exp_avg_sq"][:12]).copy()
+    opt.step(visibility=vis, grads=jnp.zeros_like(g))
+    np.testing.assert_array_equal(np.asarray(p.get_value()), p_after)
+    np.testing.assert_allclose(np.asarray(st["exp_avg_sq"][:12]), v_prev * 0.999, rtol=1e-6)

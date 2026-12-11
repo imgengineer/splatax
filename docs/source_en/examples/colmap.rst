@@ -101,7 +101,10 @@ or pass ``--shN-moment-dtype`` to ``splatax-train`` (also forwarded by
 ``examples/benchmarks/eval_m360.py``):
 
 * ``float32`` *(default)*: Exact per-element FP32 first and second moments.
-* ``bfloat16_row``: Recommended when optimizing VRAM and step throughput; stores ``m`` in
+* ``rmsprop_row``: Lowest VRAM and fastest option; drops the first moment ``m`` (zero-byte
+  placeholder shape ``(N, 0, 1)``), keeps one FP32 scalar second moment ``v`` per Gaussian
+  ``(N, 1, 1)``, and skips reading/writing ``shN`` weights for occluded/zero-gradient Gaussians.
+* ``bfloat16_row``: Recommended when retaining momentum; stores ``m`` in
   BF16 (round-to-nearest-even) and exploits the rank-1 SH gradient outer product to keep a
   single FP32 scalar second moment ``v`` per Gaussian with shape ``(N, 1, 1)`` (no stochastic
   rounding required).

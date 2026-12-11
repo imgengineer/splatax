@@ -677,7 +677,7 @@ def run_train(
     cache_images: bool | Literal["auto"] = False,
     num_workers: int = 4,
     prefer_png: bool = True,
-    shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row"] = "float32",
+    shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
 ) -> dict[str, Any]:
     import jax
     import jax.numpy as jnp
@@ -1276,7 +1276,7 @@ def main() -> None:
     ap.add_argument(
         "--shN-moment-dtype",
         dest="shN_moment_dtype",
-        choices=["float32", "bfloat16", "bfloat16_row"],
+        choices=["float32", "bfloat16", "bfloat16_row", "rmsprop_row"],
         default="float32",
         help="shN SelectiveAdam moment storage mode (default: float32)",
     )

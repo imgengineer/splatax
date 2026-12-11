@@ -59,7 +59,7 @@ def build_compiled_train_step(
     mcmc_noise_t: float = DEFAULT_MCMC_OPACITY_T,
     mcmc_noise_k: float = DEFAULT_MCMC_OPACITY_K,
     aux_config: dict[str, Any] | None = None,
-    shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row"] = "float32",
+    shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
 ):
     """Build a `@jax.jit` render + loss + SelectiveAdam + stats/MCMC-noise training step.
 
