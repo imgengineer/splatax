@@ -112,6 +112,51 @@ or pass ``--shN-moment-dtype`` to ``splatax-train`` (also forwarded by
   using deterministic ``fmix32`` unbiased stochastic rounding on ``v`` to avoid ``beta2=0.999``
   decay stalling.
 
+Optional Training Speed and Memory Controls
+-------------------------------------------
+
+The algorithmic speedups below are disabled by default (leaving baseline quality and Gaussian
+counts unchanged) and are exposed uniformly on ``TrainConfig``, ``splatax-train``, and
+``examples/benchmarks/eval_m360.py``:
+
+* **Dynamic ``v_row`` Fisher-gated ``shN`` skip**: ``--shn-active-ratio`` (default ``1.0``, in
+  ``(0, 1]``), ``--shn-active-start-iter`` (default ``15000``), and
+  ``--shn-active-update-every`` (default ``500``). Values below ``1.0`` require
+  ``--shN-moment-dtype bfloat16_row`` or ``rmsprop_row``. Reuses the per-Gaussian scalar second
+  moment ``v_row`` to skip higher-order SH reads and weight updates for low-sensitivity diffuse
+  Gaussians while still updating ``v_row`` so newly glossy Gaussians revive. ``evaluate()``,
+  ``export()``, and ``eval_m360.py`` snapshots zero out inactive ``shN`` rows to match training.
+* **Importance-sampled tile backward**: ``--tile-bwd-keep-ratio`` (default ``1.0``, in
+  ``(0, 1]``), ``--tile-bwd-start-iter`` (default ``0``), and ``--tile-bwd-stop-iter`` (default
+  unset; e.g. ``28000`` for a full-image cooldown window). Retains 16x16 tiles by gradient L2
+  norm (exact zero-cotangent early exit in 3DGS/2DGS backward is always active). With the
+  ``default`` strategy, starting after densification (``15000``) avoids shifting Gaussian counts.
+* **Discrete multi-resolution schedule**: ``--resolution-schedule`` (default empty; formatted as
+  ``until_step:factor,...``, e.g. ``4000:4,10000:2``). Applies cached JIT box downsampling to
+  target images alongside matching camera intrinsics (and sparse depth points when present).
+* **Budgeted densification and post-densification pruning**: ``--grow-budget-max`` (quadratic
+  Gaussian budget ceiling for ``DefaultStrategy`` enforced via on-device top-k
+  ``grad2d / count``), ``--post-prune-every`` (default ``0``, disabled),
+  ``--post-prune-stop-iter`` (default ``0``; must be ``> 0`` when pruning is enabled, typically
+  ``24000``), and ``--post-prune-opa`` (default ``0.015``). Requires ``--strategy default`` and
+  ``--use-bucketing`` (bucketing is already enabled in ``eval_m360.py``).
+
+.. code-block:: bash
+
+   # Recommended outdoor recipe (rmsprop_row + multi-resolution schedule + light post-pruning)
+   uv run splatax-train /path/to/360_v2/garden --factor 4 --normalize --test-every 8 \
+     --use-bucketing --shN-moment-dtype rmsprop_row \
+     --resolution-schedule 4000:4,10000:2 \
+     --post-prune-every 3000 --post-prune-stop-iter 24000 --post-prune-opa 0.015 \
+     --output results/garden_fast/splats.ply
+
+   # Add a 2.5M Gaussian budget ceiling and 70% exact shN sparsity
+   uv run splatax-train /path/to/360_v2/bicycle --factor 4 --normalize --test-every 8 \
+     --use-bucketing --shN-moment-dtype rmsprop_row --shn-active-ratio 0.30 \
+     --resolution-schedule 4000:4,10000:2 --grow-budget-max 2500000 \
+     --post-prune-every 3000 --post-prune-stop-iter 24000 \
+     --output results/bicycle_compact/splats.ply
+
 Interactive Viewer
 ------------------
 

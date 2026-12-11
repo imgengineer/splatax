@@ -227,6 +227,8 @@ scene = create_splats_from_points(points, colors, sh_degree=3)
 config = TrainConfig(mode="3dgs", sh_degree=3, max_steps=30_000, use_bucketing=True)
 # 可选高阶球谐（shN）优化器状态压缩：默认 "float32"；"rmsprop_row"（去掉一阶矩，仅保留逐高斯 FP32 标量二阶矩并跳过零梯度 shN 读写）；
 # "bfloat16_row"（BF16 一阶矩 + 逐高斯 FP32 二阶矩）或 "bfloat16"（逐元素 BF16，v 随机舍入）；CLI 对应 --shN-moment-dtype。
+# 其余 opt-in 训练加速/控显存项（shn_active_ratio、tile_bwd_keep_ratio、resolution_schedule、grow_budget_max、post_prune_*）
+# 默认均关闭，可在 TrainConfig、splatax-train 与 examples/benchmarks/eval_m360.py 中启用，详见 docs/source/examples/colmap.rst。
 trainer = Trainer(scene, config=config)
 
 stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_rgb)

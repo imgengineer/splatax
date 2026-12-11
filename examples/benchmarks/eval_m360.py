@@ -662,6 +662,22 @@ def _snapshot_active_splats(trainer: Any, n_active: int, out_path: Path) -> None
         for k, v in trainer.scene.splats.items():
             val = v.get_value() if isinstance(v, nnx.Variable) else v
             arrays[k] = np.asarray(val)[:n_active].copy()
+    if float(getattr(trainer, "_shn_v_thr", -1.0)) >= 0.0 and "shN" in arrays:
+        v_row: np.ndarray | None = None
+        if trainer._bucket is not None:
+            v_shn = trainer._bucket.get("exp_avg_sqs", {}).get("shN")
+            if v_shn is not None:
+                v_row = np.asarray(v_shn)[:n_active]
+        elif "shN" in trainer.optimizers:
+            opt_s = trainer.optimizers["shN"]
+            p_s = opt_s.param_groups[0]["params"][0]
+            st_s = opt_s.state.get(opt_s._param_key(p_s))
+            if st_s is not None and "exp_avg_sq" in st_s:
+                v_row = np.asarray(st_s["exp_avg_sq"])[:n_active]
+        if v_row is not None:
+            arrays["shN"] = np.where(
+                v_row > np.float32(trainer._shn_v_thr), arrays["shN"], np.float32(0.0)
+            )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(out_path, **arrays)
 
@@ -678,6 +694,17 @@ def run_train(
     num_workers: int = 4,
     prefer_png: bool = True,
     shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
+    shn_active_ratio: float = 1.0,
+    shn_active_start_iter: int = 15_000,
+    shn_active_update_every: int = 500,
+    tile_bwd_keep_ratio: float = 1.0,
+    tile_bwd_start_iter: int = 0,
+    tile_bwd_stop_iter: int | None = None,
+    resolution_schedule: tuple[tuple[int, int], ...] = (),
+    grow_budget_max: int | None = None,
+    post_prune_every: int = 0,
+    post_prune_stop_iter: int = 0,
+    post_prune_opa: float = 0.015,
 ) -> dict[str, Any]:
     import jax
     import jax.numpy as jnp
@@ -763,6 +790,13 @@ def run_train(
         sh0_lr=2.5e-3,
         shN_lr=2.5e-3 / 20.0,
         shN_moment_dtype=shN_moment_dtype,
+        shn_active_ratio=shn_active_ratio,
+        shn_active_start_iter=shn_active_start_iter,
+        shn_active_update_every=shn_active_update_every,
+        resolution_schedule=resolution_schedule,
+        tile_bwd_keep_ratio=tile_bwd_keep_ratio,
+        tile_bwd_start_iter=tile_bwd_start_iter,
+        tile_bwd_stop_iter=tile_bwd_stop_iter,
         ssim_lambda=0.2,
         opacity_reg=float(spec["opacity_reg"]),
         scale_reg=float(spec["scale_reg"]),
@@ -776,6 +810,10 @@ def run_train(
         absgrad=bool(spec["absgrad"]),
         antialiased=bool(spec["antialiased"]),
         cap_max=int(spec["cap_max"]),
+        grow_budget_max=grow_budget_max,
+        post_prune_every=post_prune_every,
+        post_prune_stop_iter=post_prune_stop_iter,
+        post_prune_opa=post_prune_opa,
         seed=seed,
         use_jit=True,
         use_bucketing=True,
@@ -873,6 +911,17 @@ def run_train(
         "num_workers": num_workers,
         "prefer_png": prefer_png,
         "shN_moment_dtype": shN_moment_dtype,
+        "shn_active_ratio": shn_active_ratio,
+        "shn_active_start_iter": shn_active_start_iter,
+        "shn_active_update_every": shn_active_update_every,
+        "tile_bwd_keep_ratio": tile_bwd_keep_ratio,
+        "tile_bwd_start_iter": tile_bwd_start_iter,
+        "tile_bwd_stop_iter": tile_bwd_stop_iter,
+        "resolution_schedule": [list(pair) for pair in resolution_schedule],
+        "grow_budget_max": grow_budget_max,
+        "post_prune_every": post_prune_every,
+        "post_prune_stop_iter": post_prune_stop_iter,
+        "post_prune_opa": post_prune_opa,
         "preload_s": load_s,
         "checkpoints": checkpoints,
     }
@@ -1281,6 +1330,72 @@ def main() -> None:
         help="shN SelectiveAdam moment storage mode (default: float32)",
     )
     ap.add_argument(
+        "--shn-active-ratio",
+        type=float,
+        default=1.0,
+        help="Active higher-order SH fraction via v_row Fisher gating in (0, 1] (default: 1.0)",
+    )
+    ap.add_argument(
+        "--shn-active-start-iter",
+        type=int,
+        default=15_000,
+        help="Iteration to enable v_row Fisher SH gating (default: 15000)",
+    )
+    ap.add_argument(
+        "--shn-active-update-every",
+        type=int,
+        default=500,
+        help="Step interval to refresh the v_row quantile threshold (default: 500)",
+    )
+    ap.add_argument(
+        "--tile-bwd-keep-ratio",
+        type=float,
+        default=1.0,
+        help="Fraction of 16x16 tiles kept in rasterization backward in (0, 1] (default: 1.0)",
+    )
+    ap.add_argument(
+        "--tile-bwd-start-iter",
+        type=int,
+        default=0,
+        help="Iteration to start tile backward sampling (default: 0)",
+    )
+    ap.add_argument(
+        "--tile-bwd-stop-iter",
+        type=int,
+        default=None,
+        help="Exclusive iteration to stop tile backward sampling for full-image cooldown",
+    )
+    ap.add_argument(
+        "--resolution-schedule",
+        type=str,
+        default="",
+        help="Comma-separated 'until_step:factor' box-downsampling schedule, e.g. '4000:4,10000:2'",
+    )
+    ap.add_argument(
+        "--grow-budget-max",
+        type=int,
+        default=None,
+        help="DefaultStrategy quadratic Gaussian budget cap via top-k grad2d (default: disabled)",
+    )
+    ap.add_argument(
+        "--post-prune-every",
+        type=int,
+        default=0,
+        help="Post-densification opacity pruning interval for DefaultStrategy (default: 0)",
+    )
+    ap.add_argument(
+        "--post-prune-stop-iter",
+        type=int,
+        default=0,
+        help="Inclusive stop iteration for post-densification opacity pruning (default: 0)",
+    )
+    ap.add_argument(
+        "--post-prune-opa",
+        type=float,
+        default=0.015,
+        help="Opacity threshold for post-densification pruning (default: 0.015)",
+    )
+    ap.add_argument(
         "--no-prefer-png",
         action="store_true",
         help="Use raw JPEG images_{factor} instead of gsplat-style lossless images_{factor}_png",
@@ -1288,8 +1403,13 @@ def main() -> None:
     args = ap.parse_args()
 
     from splatax.data import parse_cache_images_arg
+    from splatax.training.trainer import parse_resolution_schedule_arg
 
     cache_images_val = parse_cache_images_arg(args.cache_images)
+    try:
+        resolution_schedule = parse_resolution_schedule_arg(args.resolution_schedule)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     if args.mode == "train":
         run_train(
@@ -1303,6 +1423,17 @@ def main() -> None:
             num_workers=args.num_workers,
             prefer_png=not args.no_prefer_png,
             shN_moment_dtype=args.shN_moment_dtype,
+            shn_active_ratio=args.shn_active_ratio,
+            shn_active_start_iter=args.shn_active_start_iter,
+            shn_active_update_every=args.shn_active_update_every,
+            tile_bwd_keep_ratio=args.tile_bwd_keep_ratio,
+            tile_bwd_start_iter=args.tile_bwd_start_iter,
+            tile_bwd_stop_iter=args.tile_bwd_stop_iter,
+            resolution_schedule=resolution_schedule,
+            grow_budget_max=args.grow_budget_max,
+            post_prune_every=args.post_prune_every,
+            post_prune_stop_iter=args.post_prune_stop_iter,
+            post_prune_opa=args.post_prune_opa,
         )
     elif args.mode == "eval":
         run_eval(
@@ -1348,6 +1479,37 @@ def main() -> None:
                         str(args.num_workers),
                         "--shN-moment-dtype",
                         str(args.shN_moment_dtype),
+                        "--shn-active-ratio",
+                        str(args.shn_active_ratio),
+                        "--shn-active-start-iter",
+                        str(args.shn_active_start_iter),
+                        "--shn-active-update-every",
+                        str(args.shn_active_update_every),
+                        "--tile-bwd-keep-ratio",
+                        str(args.tile_bwd_keep_ratio),
+                        "--tile-bwd-start-iter",
+                        str(args.tile_bwd_start_iter),
+                        *(
+                            ["--tile-bwd-stop-iter", str(args.tile_bwd_stop_iter)]
+                            if args.tile_bwd_stop_iter is not None
+                            else []
+                        ),
+                        *(
+                            ["--resolution-schedule", args.resolution_schedule]
+                            if args.resolution_schedule
+                            else []
+                        ),
+                        *(
+                            ["--grow-budget-max", str(args.grow_budget_max)]
+                            if args.grow_budget_max is not None
+                            else []
+                        ),
+                        "--post-prune-every",
+                        str(args.post_prune_every),
+                        "--post-prune-stop-iter",
+                        str(args.post_prune_stop_iter),
+                        "--post-prune-opa",
+                        str(args.post_prune_opa),
                         *(["--no-prefer-png"] if args.no_prefer_png else []),
                     ],
                     check=True,

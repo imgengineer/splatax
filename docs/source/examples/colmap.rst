@@ -86,6 +86,32 @@
 * ``bfloat16_row``：保留动量时的省显存加速选项；一阶矩 ``m`` 存为 BF16（RNE），二阶矩 ``v`` 利用 SH 反向秩 1 外积结构存为每高斯 1 个 FP32 标量（形状 ``(N, 1, 1)``），无需随机舍入。
 * ``bfloat16``：需要严格逐通道自适应步长时的折中选项；一/二阶矩均存为 BF16，二阶矩写回采用确定性 ``fmix32`` 无偏随机舍入以避免 ``beta2=0.999`` 衰减停滞。
 
+可选训练加速与显存控制选项
+----------------------------
+
+以下算法级优化默认全部关闭（不改变默认精度与高斯数量），均可通过 ``TrainConfig``、``splatax-train`` 与 ``examples/benchmarks/eval_m360.py`` 按需组合启用：
+
+* **动态 ``v_row`` Fisher 门控跳过漫反射 ``shN``**\ ：``--shn-active-ratio``\ （默认 ``1.0``，范围 ``(0, 1]``）、``--shn-active-start-iter``\ （默认 ``15000``）、``--shn-active-update-every``\ （默认 ``500``）。小于 ``1.0`` 时需搭配 ``--shN-moment-dtype bfloat16_row`` 或 ``rmsprop_row``；复用逐高斯二阶矩 ``v_row`` 跳过低敏感度高斯的 ``shN`` 前向读取与权重更新，同时保留 ``v_row`` 更新以允许重新激活，且 ``evaluate()``、``export()`` 与 ``eval_m360.py`` 快照会自动对非活跃 ``shN`` 置零。
+* **重要性 Tile 反向采样**：``--tile-bwd-keep-ratio``\ （默认 ``1.0``，范围 ``(0, 1]``）、``--tile-bwd-start-iter``\ （默认 ``0``）、``--tile-bwd-stop-iter``\ （默认不停止，可设如 ``28000`` 留出末尾全图微调窗口）。按 16×16 tile 梯度 L2 范数筛选参与光栅化反向的 tile（零 cotangent 像素/tile 早退在 3DGS/2DGS 反向中始终开启且保持精确）。``default`` 策略建议在致密化结束（``15000`` 步）后开启。
+* **离散多分辨率课程调度**：``--resolution-schedule``\ （默认为空，格式 ``until_step:factor,...``，如 ``4000:4,10000:2``）。使用缓存 JIT 盒式降采样同步缩放图像与相机内参（及存在时的稀疏深度坐标）。
+* **预算受限致密化与后期不透明度裁剪**：``--grow-budget-max``\ （``DefaultStrategy`` 二次预算上限，按设备端 top-k ``grad2d / count`` 限流）、``--post-prune-every``\ （默认 ``0`` 关闭）、``--post-prune-stop-iter``\ （默认 ``0``，启用裁剪时需大于 ``0``，通常设为 ``24000``）、``--post-prune-opa``\ （默认 ``0.015``）。仅支持 ``--strategy default`` 且需开启 ``--use-bucketing``\ （``eval_m360.py`` 已默认启用分桶）。
+
+.. code-block:: bash
+
+   # 室外大场景推荐组合（rmsprop_row + 多分辨率调度 + 后期轻量裁剪）
+   uv run splatax-train /path/to/360_v2/garden --factor 4 --normalize --test-every 8 \
+     --use-bucketing --shN-moment-dtype rmsprop_row \
+     --resolution-schedule 4000:4,10000:2 \
+     --post-prune-every 3000 --post-prune-stop-iter 24000 --post-prune-opa 0.015 \
+     --output results/garden_fast/splats.ply
+
+   # 叠加 2.5M 高斯上限与 70% 精确稀疏 shN
+   uv run splatax-train /path/to/360_v2/bicycle --factor 4 --normalize --test-every 8 \
+     --use-bucketing --shN-moment-dtype rmsprop_row --shn-active-ratio 0.30 \
+     --resolution-schedule 4000:4,10000:2 --grow-budget-max 2500000 \
+     --post-prune-every 3000 --post-prune-stop-iter 24000 \
+     --output results/bicycle_compact/splats.ply
+
 交互式实时预览
 --------------
 

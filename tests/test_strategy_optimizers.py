@@ -985,3 +985,126 @@ def test_default_refine_target_budget_caps_growth():
         need_events=False,
     )
     assert n_new == 40 and n_dup == 8 and n_spl == 0 and n_pru == 0
+
+
+def test_opt_in_training_cli_validation_and_snapshot_mask(tmp_path, monkeypatch):
+    """Verify resolution schedule parser, DefaultStrategy config checks, CLI wiring, and shN snapshot mask."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import splatax.training.trainer as trainer_mod
+    from splatax.training.trainer import (
+        TrainConfig,
+        Trainer,
+        create_splats_from_points,
+        parse_resolution_schedule_arg,
+    )
+
+    assert parse_resolution_schedule_arg("") == ()
+    assert parse_resolution_schedule_arg(" 10000:2 , 4000:4 ") == ((4000, 4), (10000, 2))
+    for bad in ("4000", "4000:2:1", "4000:4,", "-1:2", "4000:0", "abc:2"):
+        with pytest.raises(ValueError):
+            parse_resolution_schedule_arg(bad)
+
+    pts = jnp.zeros((8, 3), dtype=jnp.float32)
+    cols = jnp.full((8, 3), 0.5, dtype=jnp.float32)
+    scene = create_splats_from_points(pts, cols, sh_degree=1)
+    tr = Trainer(
+        scene,
+        TrainConfig(
+            use_bucketing=True,
+            grow_budget_max=100,
+            post_prune_every=50,
+            post_prune_stop_iter=200,
+            post_prune_opa=0.02,
+        ),
+    )
+    assert isinstance(tr.strategy, DefaultStrategy)
+    assert tr.strategy.grow_budget_max == 100
+    assert tr.strategy.post_prune_every == 50
+    assert tr.strategy.post_prune_stop_iter == 200
+    assert tr.strategy.post_prune_opa == pytest.approx(0.02)
+
+    for bad_cfg in (
+        TrainConfig(use_bucketing=False, grow_budget_max=100),
+        TrainConfig(use_bucketing=True, strategy="mcmc", grow_budget_max=100),
+        TrainConfig(use_bucketing=True, grow_budget_max=0),
+        TrainConfig(use_bucketing=True, post_prune_every=50, post_prune_stop_iter=0),
+    ):
+        with pytest.raises(ValueError):
+            Trainer(scene, bad_cfg)
+
+    captured: dict[str, TrainConfig] = {}
+    monkeypatch.setattr(trainer_mod, "load_colmap_images", lambda *a, **kw: ["frame"])
+    monkeypatch.setattr(trainer_mod, "load_colmap_points", lambda *a, **kw: (pts, cols))
+    monkeypatch.setattr(
+        trainer_mod, "train", lambda frames, p, c, cfg, **kw: captured.setdefault("cfg", cfg)
+    )
+    trainer_mod.main(
+        [
+            str(tmp_path),
+            "--steps",
+            "1000",
+            "--use-bucketing",
+            "--shN-moment-dtype",
+            "rmsprop_row",
+            "--shn-active-ratio",
+            "0.3",
+            "--shn-active-start-iter",
+            "500",
+            "--shn-active-update-every",
+            "100",
+            "--tile-bwd-keep-ratio",
+            "0.5",
+            "--tile-bwd-start-iter",
+            "400",
+            "--tile-bwd-stop-iter",
+            "900",
+            "--resolution-schedule",
+            "200:4,600:2",
+            "--grow-budget-max",
+            "250000",
+            "--post-prune-every",
+            "100",
+            "--post-prune-stop-iter",
+            "800",
+            "--post-prune-opa",
+            "0.02",
+        ]
+    )
+    cfg = captured["cfg"]
+    assert cfg.use_bucketing is True
+    assert cfg.shN_moment_dtype == "rmsprop_row"
+    assert cfg.shn_active_ratio == pytest.approx(0.3)
+    assert cfg.shn_active_start_iter == 500
+    assert cfg.shn_active_update_every == 100
+    assert cfg.tile_bwd_keep_ratio == pytest.approx(0.5)
+    assert cfg.tile_bwd_start_iter == 400
+    assert cfg.tile_bwd_stop_iter == 900
+    assert cfg.resolution_schedule == ((200, 4), (600, 2))
+    assert cfg.grow_budget_max == 250000
+    assert cfg.post_prune_every == 100
+    assert cfg.post_prune_stop_iter == 800
+    assert cfg.post_prune_opa == pytest.approx(0.02)
+
+    eval_path = Path(__file__).resolve().parents[1] / "examples" / "benchmarks" / "eval_m360.py"
+    spec = importlib.util.spec_from_file_location("eval_m360_mod", eval_path)
+    assert spec is not None and spec.loader is not None
+    eval_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(eval_mod)
+    stub = SimpleNamespace(
+        _shn_v_thr=0.5,
+        _bucket={
+            "params": {"shN": np.ones((4, 3, 3), dtype=np.float32)},
+            "exp_avg_sqs": {
+                "shN": np.array([[[0.1]], [[0.6]], [[0.5]], [[0.9]]], dtype=np.float32)
+            },
+        },
+    )
+    snap_path = tmp_path / "snap.npz"
+    eval_mod._snapshot_active_splats(stub, 3, snap_path)
+    with np.load(snap_path) as data:
+        shn = data["shN"]
+        assert shn.shape == (3, 3, 3) and shn.dtype == np.float32
+        np.testing.assert_array_equal(shn[:, 0, 0], np.array([0.0, 1.0, 0.0], dtype=np.float32))

@@ -279,6 +279,40 @@ def _sample_depth_at_points(depth_map: Array, points_2d: Array) -> Array:
     return (1.0 - wv) * ((1.0 - wu) * d00 + wu * d01) + wv * ((1.0 - wu) * d10 + wu * d11)
 
 
+def parse_resolution_schedule_arg(spec: str) -> tuple[tuple[int, int], ...]:
+    """Parse a comma-separated ``until_step:factor`` resolution schedule string.
+
+    An empty or whitespace-only string returns ``()``. For example, ``"4000:4,10000:2"``
+    returns ``((4000, 4), (10000, 2))``. Raises ``ValueError`` on malformed entries or
+    values outside ``until_step >= 0`` and ``factor >= 1``.
+    """
+    text = spec.strip()
+    if not text:
+        return ()
+    pairs: list[tuple[int, int]] = []
+    for raw_item in text.split(","):
+        item = raw_item.strip()
+        parts = item.split(":")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            raise ValueError(
+                f"Invalid resolution schedule entry {raw_item!r}; expected 'until_step:factor'"
+            )
+        try:
+            until_step = int(parts[0].strip())
+            factor = int(parts[1].strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid resolution schedule entry {raw_item!r}; step and factor must be integers"
+            ) from exc
+        if until_step < 0 or factor < 1:
+            raise ValueError(
+                "resolution_schedule entries must satisfy until_step >= 0 and factor >= 1, "
+                f"got {(until_step, factor)!r}"
+            )
+        pairs.append((until_step, factor))
+    return tuple(sorted(pairs))
+
+
 @dataclass
 class TrainConfig:
     """Configuration for 3DGS / 2DGS / 3DGUT training."""
@@ -335,6 +369,10 @@ class TrainConfig:
     antialiased: bool = False
     tile_size: int = 16
     cap_max: int = 1_000_000
+    grow_budget_max: int | None = None
+    post_prune_every: int = 0
+    post_prune_stop_iter: int = 0
+    post_prune_opa: float = 0.015
     seed: int = 42
     deterministic: bool = False
     use_jit: bool = True
@@ -535,6 +573,23 @@ class Trainer:
             raise ValueError(
                 f"tile_bwd_keep_ratio must be in (0, 1], got {self.cfg.tile_bwd_keep_ratio!r}"
             )
+        if self.cfg.grow_budget_max is not None and int(self.cfg.grow_budget_max) < 1:
+            raise ValueError(f"grow_budget_max must be >= 1, got {self.cfg.grow_budget_max!r}")
+        if int(self.cfg.post_prune_every) < 0 or int(self.cfg.post_prune_stop_iter) < 0:
+            raise ValueError(
+                "post_prune_every and post_prune_stop_iter must be >= 0, got "
+                f"({self.cfg.post_prune_every!r}, {self.cfg.post_prune_stop_iter!r})"
+            )
+        if int(self.cfg.post_prune_every) > 0 and int(self.cfg.post_prune_stop_iter) == 0:
+            raise ValueError(
+                "post_prune_every > 0 requires post_prune_stop_iter > 0 (typically >= refine_stop_iter)"
+            )
+        if (self.cfg.grow_budget_max is not None or int(self.cfg.post_prune_every) > 0) and (
+            self.cfg.strategy != "default" or not self.cfg.use_bucketing
+        ):
+            raise ValueError(
+                "grow_budget_max and post_prune_every require strategy='default' and use_bucketing=True"
+            )
         if self.cfg.shN_moment_dtype not in ("float32", "bfloat16", "bfloat16_row", "rmsprop_row"):
             raise ValueError(
                 "shN_moment_dtype must be 'float32', 'bfloat16', 'bfloat16_row', or 'rmsprop_row', "
@@ -611,6 +666,10 @@ class Trainer:
             )
             self.strategy = DefaultStrategy(
                 absgrad=self.cfg.absgrad,
+                grow_budget_max=self.cfg.grow_budget_max,
+                post_prune_every=int(self.cfg.post_prune_every),
+                post_prune_stop_iter=int(self.cfg.post_prune_stop_iter),
+                post_prune_opa=float(self.cfg.post_prune_opa),
                 key_for_gradient=key_for_grad,
                 verbose=False,
             )
@@ -3562,6 +3621,92 @@ def main(argv: list[str] | None = None) -> None:
             "(drop m, keep per-Gaussian FP32 scalar v and skip zero-grad shN updates)."
         ),
     )
+    parser.add_argument(
+        "--shn-active-ratio",
+        type=float,
+        default=1.0,
+        help=(
+            "Fraction of Gaussians keeping active higher-order SH via v_row Fisher gating "
+            "in (0, 1]; requires bfloat16_row or rmsprop_row when < 1.0 (default: 1.0)."
+        ),
+    )
+    parser.add_argument(
+        "--shn-active-start-iter",
+        type=int,
+        default=15_000,
+        help="Iteration to enable v_row Fisher SH gating (default: 15000).",
+    )
+    parser.add_argument(
+        "--shn-active-update-every",
+        type=int,
+        default=500,
+        help="Refresh interval in steps for the v_row Fisher quantile threshold (default: 500).",
+    )
+    parser.add_argument(
+        "--tile-bwd-keep-ratio",
+        type=float,
+        default=1.0,
+        help=(
+            "Fraction of 16x16 tiles retained during rasterization backward via gradient-norm "
+            "importance sampling in (0, 1] (default: 1.0)."
+        ),
+    )
+    parser.add_argument(
+        "--tile-bwd-start-iter",
+        type=int,
+        default=0,
+        help="Iteration to start tile backward importance sampling (default: 0).",
+    )
+    parser.add_argument(
+        "--tile-bwd-stop-iter",
+        type=int,
+        default=None,
+        help="Exclusive iteration to stop tile backward sampling for full-image cooldown.",
+    )
+    parser.add_argument(
+        "--resolution-schedule",
+        type=str,
+        default="",
+        help=(
+            "Comma-separated 'until_step:factor' box-downsampling schedule, e.g. "
+            "'4000:4,10000:2' (default: disabled)."
+        ),
+    )
+    parser.add_argument(
+        "--use-bucketing",
+        action="store_true",
+        help="Pad per-Gaussian tensors to capacity buckets (required by grow-budget/post-prune).",
+    )
+    parser.add_argument(
+        "--grow-budget-max",
+        type=int,
+        default=None,
+        help=(
+            "Optional DefaultStrategy quadratic Gaussian budget ceiling via top-k grad2d "
+            "(requires --strategy default and --use-bucketing)."
+        ),
+    )
+    parser.add_argument(
+        "--post-prune-every",
+        type=int,
+        default=0,
+        help=(
+            "Opacity pruning interval after refine_stop_iter for DefaultStrategy; "
+            "0 disables (requires --use-bucketing and --post-prune-stop-iter)."
+        ),
+    )
+    parser.add_argument(
+        "--post-prune-stop-iter",
+        type=int,
+        default=0,
+        help="Inclusive final iteration for post-densification opacity pruning (default: 0).",
+    )
+    parser.add_argument(
+        "--post-prune-opa",
+        type=float,
+        default=0.015,
+        help="Opacity threshold used during post-densification pruning (default: 0.015).",
+    )
     parser.add_argument("--pose-opt", action="store_true")
     parser.add_argument("--depth-loss", action="store_true")
     parser.add_argument(
@@ -3591,6 +3736,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=Path("splats.ply"))
     args = parser.parse_args(argv)
+    try:
+        resolution_schedule = parse_resolution_schedule_arg(args.resolution_schedule)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     val_frames: list[Frame] | None = None
     if args.factor is not None or args.normalize or args.test_every > 0 or args.depth_loss:
@@ -3622,6 +3771,18 @@ def main(argv: list[str] | None = None) -> None:
         strategy=args.strategy,
         means_lr_final=args.means_lr_final,
         shN_moment_dtype=args.shN_moment_dtype,
+        shn_active_ratio=args.shn_active_ratio,
+        shn_active_start_iter=args.shn_active_start_iter,
+        shn_active_update_every=args.shn_active_update_every,
+        resolution_schedule=resolution_schedule,
+        tile_bwd_keep_ratio=args.tile_bwd_keep_ratio,
+        tile_bwd_start_iter=args.tile_bwd_start_iter,
+        tile_bwd_stop_iter=args.tile_bwd_stop_iter,
+        use_bucketing=args.use_bucketing,
+        grow_budget_max=args.grow_budget_max,
+        post_prune_every=args.post_prune_every,
+        post_prune_stop_iter=args.post_prune_stop_iter,
+        post_prune_opa=args.post_prune_opa,
         pose_opt=args.pose_opt,
         depth_loss=args.depth_loss,
         post_processing=args.post_processing,
