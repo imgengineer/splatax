@@ -647,6 +647,7 @@ def _gpu_default_refine_code(
     prune_scale3d: Array,
     prune_scale2d: Array,
     prune_too_big: Array,
+    target_budget: Array | None = None,
     *,
     revised_opacity: bool,
 ) -> tuple[Array, Array]:
@@ -656,7 +657,8 @@ def _gpu_default_refine_code(
     multiplied by the scene scale, and ``radii`` is ``None`` outside the screen-size window.
     """
     active = jnp.arange(scales.shape[0], dtype=jnp.int32) < n
-    is_grad_high = grad2d / jnp.maximum(count, 1.0) > grow_grad2d
+    grad_avg = grad2d / jnp.maximum(count, 1.0)
+    is_grad_high = grad_avg > grow_grad2d
     scale = jnp.exp(scales)
     max_scale = jnp.max(scale, axis=-1)
     is_small = max_scale <= grow_scale3d
@@ -678,6 +680,23 @@ def _gpu_default_refine_code(
     act_split = active & is_split
     prune_self = is_prune(opacities, max_scale)
     prune_child = is_prune(child_opa, child_max_scale)
+    if target_budget is not None:
+        cap_len = int(scales.shape[0])
+        base_alive = jnp.sum(active & ~prune_self, dtype=jnp.int32)
+        k_keep = jnp.clip(target_budget - base_alive, jnp.int32(0), jnp.int32(cap_len))
+        surv_cand = (act_dupli & ~prune_self) | (act_split & ~prune_child)
+        n_cand = jnp.sum(surv_cand, dtype=jnp.int32)
+        scores = jnp.where(surv_cand, grad_avg, jnp.float32(-1.0))
+        idx_cut = jnp.clip(jnp.int32(cap_len) - k_keep - jnp.int32(1), 0, max(cap_len - 1, 0))
+        thr_k = jnp.sort(scores)[idx_cut]
+        cutoff = jnp.where(
+            k_keep <= 0,
+            jnp.float32(jnp.inf),
+            jnp.where(n_cand <= k_keep, jnp.float32(-1.0), thr_k),
+        )
+        keep_cand = scores > cutoff
+        act_dupli = act_dupli & keep_cand
+        act_split = act_split & keep_cand
     code = (
         act_dupli * _REFINE_DUPLICATE
         + act_split * _REFINE_SPLIT
@@ -816,6 +835,7 @@ def plan_default_refine_device(
     refine_scale2d_stop_iter: int,
     reset_every: int,
     revised_opacity: bool,
+    target_budget: int | None = None,
     rng_seed: int = 0,
     need_events: bool = True,
     rng_key: Array | None = None,
@@ -854,6 +874,7 @@ def plan_default_refine_device(
         prune_scale3d * scene_scale,
         prune_scale2d,
         step > reset_every,
+        jnp.asarray(target_budget, dtype=jnp.int32) if target_budget is not None else None,
         revised_opacity=revised_opacity,
     )
     cap = int(means.shape[0])

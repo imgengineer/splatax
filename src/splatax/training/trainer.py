@@ -2147,15 +2147,25 @@ class Trainer:
                     # The scene still holds its initial arrays or those of the last sync.
                     self._release_synced_arrays(update_default_stats, need_radii_stat)
                 should_refine_default = False
+                should_post_prune_default = False
                 should_reset_default = False
-                if isinstance(self.strategy, DefaultStrategy) and update_default_stats:
-                    should_refine_default = (
-                        step > self.strategy.refine_start_iter
-                        and step % self.strategy.refine_every == 0
-                        and step % self.strategy.reset_every
-                        >= self.strategy.pause_refine_after_reset
-                    )
-                    should_reset_default = step % self.strategy.reset_every == 0 and step > 0
+                if isinstance(self.strategy, DefaultStrategy):
+                    if update_default_stats:
+                        should_refine_default = (
+                            step > self.strategy.refine_start_iter
+                            and step % self.strategy.refine_every == 0
+                            and step % self.strategy.reset_every
+                            >= self.strategy.pause_refine_after_reset
+                        )
+                        should_reset_default = step % self.strategy.reset_every == 0 and step > 0
+                    elif (
+                        self.strategy.post_prune_every > 0
+                        and step >= self.strategy.refine_stop_iter
+                        and step <= self.strategy.post_prune_stop_iter
+                        and step % self.strategy.post_prune_every == 0
+                    ):
+                        should_post_prune_default = True
+                        should_refine_default = True
 
                 if (
                     isinstance(self.strategy, DefaultStrategy)
@@ -2204,6 +2214,29 @@ class Trainer:
                         return req
 
                     assert isinstance(self.strategy, DefaultStrategy)
+                    target_budget_val: int | None = None
+                    if not should_post_prune_default and self.strategy.grow_budget_max is not None:
+                        n0_b = self.strategy_state.get("_budget_init_n")
+                        if n0_b is None:
+                            n0_b = int(n)
+                            self.strategy_state["_budget_init_n"] = n0_b
+                        t0_b = int(self.strategy.refine_start_iter)
+                        t1_b = max(int(self.strategy.refine_stop_iter), t0_b + 1)
+                        u_b = max(0.0, min(1.0, (step - t0_b) / (t1_b - t0_b)))
+                        n_max_b = max(int(self.strategy.grow_budget_max), int(n0_b))
+                        target_budget_val = int(
+                            round(n0_b + (n_max_b - n0_b) * (1.0 - (1.0 - u_b) ** 2))
+                        )
+                    g2d_ref = (
+                        jnp.zeros((cap,), dtype=jnp.float32)
+                        if should_post_prune_default
+                        else new_grad2d
+                    )
+                    cnt_ref = (
+                        jnp.zeros((cap,), dtype=jnp.float32)
+                        if should_post_prune_default
+                        else new_count
+                    )
                     (
                         means_new,
                         scales_new,
@@ -2221,27 +2254,36 @@ class Trainer:
                         new_params.pop("scales"),
                         new_params["quats"],
                         new_params.pop("opacities"),
-                        new_grad2d,
-                        new_count,
-                        new_radii_stat if need_radii_stat else None,
+                        g2d_ref,
+                        cnt_ref,
+                        new_radii_stat
+                        if (need_radii_stat and not should_post_prune_default)
+                        else None,
                         n,
                         _next_default_cap,
                         scene_scale=scene_scale_val,
                         step=step,
                         should_reset=should_reset_default,
-                        grow_grad2d=self.strategy.grow_grad2d,
+                        grow_grad2d=(
+                            float("inf") if should_post_prune_default else self.strategy.grow_grad2d
+                        ),
                         grow_scale3d=self.strategy.grow_scale3d,
                         grow_scale2d=self.strategy.grow_scale2d,
-                        prune_opa=self.strategy.prune_opa,
+                        prune_opa=(
+                            self.strategy.post_prune_opa
+                            if should_post_prune_default
+                            else self.strategy.prune_opa
+                        ),
                         prune_scale3d=self.strategy.prune_scale3d,
                         prune_scale2d=self.strategy.prune_scale2d,
                         refine_scale2d_stop_iter=self.strategy.refine_scale2d_stop_iter,
                         reset_every=self.strategy.reset_every,
                         revised_opacity=self.strategy.revised_opacity,
+                        target_budget=target_budget_val,
                         need_events=not trivial_scene,
                         rng_key=refine_rng_key,
                     )
-                    del new_grad2d, new_count, new_radii_stat
+                    del new_grad2d, new_count, new_radii_stat, g2d_ref, cnt_ref
 
                     if trivial_scene:
                         self._trivial_ci_dirty = True
@@ -2316,8 +2358,12 @@ class Trainer:
                                 del old_v
                         del src_idx_dev, valid_dev, keep_mom_dev
 
-                    b_grad2d = jnp.zeros((next_cap,), dtype=jnp.float32)
-                    b_count = jnp.zeros((next_cap,), dtype=jnp.float32)
+                    if update_default_stats:
+                        b_grad2d = jnp.zeros((next_cap,), dtype=jnp.float32)
+                        b_count = jnp.zeros((next_cap,), dtype=jnp.float32)
+                    else:
+                        b_grad2d = self._take_dummy_stat("_dummy_grad2d_1")
+                        b_count = self._take_dummy_stat("_dummy_count_1")
                     if need_radii_stat:
                         b_radii = jnp.zeros((next_cap,), dtype=jnp.float32)
                     else:

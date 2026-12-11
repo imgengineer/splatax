@@ -911,3 +911,77 @@ def test_rmsprop_row_second_moment_optimizer():
     opt.step(visibility=vis, grads=jnp.zeros_like(g))
     np.testing.assert_array_equal(np.asarray(p.get_value()), p_after)
     np.testing.assert_allclose(np.asarray(st["exp_avg_sq"][:12]), v_prev * 0.999, rtol=1e-6)
+
+
+def test_tile_grad_mask_and_downsample_view():
+    """Verify Horvitz-Thompson tile mask unbiasedness/identity and box-downsampled intrinsics."""
+    from splatax.losses import _mask_tile_gradients_unbiased
+    from splatax.training.trainer import _downsample_view
+
+    rng = np.random.default_rng(1)
+    g = jnp.asarray(rng.normal(0.0, 1.0, (1, 32, 48, 3)).astype(np.float32))
+    x = jnp.zeros_like(g)
+    g_id = jax.vjp(lambda z: _mask_tile_gradients_unbiased(z, jnp.float32(1.0), jnp.int32(0)), x)[
+        1
+    ](g)[0]
+    np.testing.assert_array_equal(np.asarray(g_id), np.asarray(g))
+    vjp_ht = jax.jit(
+        lambda s: jax.vjp(lambda z: _mask_tile_gradients_unbiased(z, jnp.float32(0.5), s), x)[1](g)[
+            0
+        ]
+    )
+    est = np.mean([np.asarray(vjp_ht(jnp.int32(s))) for s in range(400)], axis=0)
+    assert np.linalg.norm(est - np.asarray(g)) / np.linalg.norm(np.asarray(g)) < 0.08
+    g_uw = jax.vjp(
+        lambda z: _mask_tile_gradients_unbiased(z, jnp.float32(0.5), jnp.int32(3), reweight=False),
+        x,
+    )[1](g)[0]
+    assert np.all((np.asarray(g_uw) == 0.0) | np.isclose(np.asarray(g_uw), np.asarray(g)))
+
+    img = jnp.ones((1, 65, 97, 3), dtype=jnp.uint8) * jnp.uint8(255)
+    K = jnp.array([[[200.0, 0.0, 48.0], [0.0, 160.0, 32.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
+    ds, ks_ds = _downsample_view(img, K, 2)
+    assert ds.shape == (1, 32, 48, 3) and ds.dtype == jnp.float32
+    np.testing.assert_allclose(np.asarray(ds), 1.0, atol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(ks_ds[0]), [[100.0, 0.0, 24.0], [0.0, 80.0, 16.0], [0.0, 0.0, 1.0]], atol=1e-6
+    )
+
+
+def test_default_refine_target_budget_caps_growth():
+    """plan_default_refine_device with target_budget keeps at most target_budget Gaussians."""
+    from splatax.strategy.ops import plan_default_refine_device
+
+    n = 32
+    means = jnp.zeros((n, 3), dtype=jnp.float32)
+    scales = jnp.full((n, 3), -5.0, dtype=jnp.float32)
+    quats = jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0, 0.0], dtype=jnp.float32), (n, 4)).copy()
+    opas = jnp.full((n,), 2.0, dtype=jnp.float32)
+    grad2d = jnp.linspace(0.01, 1.0, n, dtype=jnp.float32)
+    count = jnp.ones((n,), dtype=jnp.float32)
+    *_, n_new, n_dup, n_spl, n_pru, _ = plan_default_refine_device(
+        means,
+        scales,
+        quats,
+        opas,
+        grad2d,
+        count,
+        None,
+        n,
+        lambda m: max(m, n),
+        scene_scale=1.0,
+        step=100,
+        should_reset=False,
+        grow_grad2d=0.001,
+        grow_scale3d=0.1,
+        grow_scale2d=0.05,
+        prune_opa=0.005,
+        prune_scale3d=1.0,
+        prune_scale2d=0.15,
+        refine_scale2d_stop_iter=0,
+        reset_every=3000,
+        revised_opacity=False,
+        target_budget=40,
+        need_events=False,
+    )
+    assert n_new == 40 and n_dup == 8 and n_spl == 0 and n_pru == 0

@@ -50,6 +50,10 @@ class DefaultStrategy(Strategy):
     pause_refine_after_reset: int = 0
     absgrad: bool = False
     revised_opacity: bool = False
+    grow_budget_max: int | None = None
+    post_prune_every: int = 0
+    post_prune_stop_iter: int = 0
+    post_prune_opa: float = 0.015
     verbose: bool = False
     key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
 
