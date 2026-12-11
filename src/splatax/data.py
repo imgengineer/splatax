@@ -5,7 +5,11 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
+import functools
 import math
+import struct
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -27,6 +31,107 @@ DEFAULT_AUTO_CACHE_MAX_BYTES = 4 * 1024**3  # 4 GiB decoded uint8 Host RAM cap f
 #: Default ``worker_count`` of the Grain data loaders, i.e. the number of worker processes
 #: that decode images streamed from disk.
 DEFAULT_NUM_WORKERS = 4
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_SKIP_FAST_CHUNKS = frozenset(
+    {b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"tRNS", b"eXIf", b"cICP", b"mDCV", b"cLLI"}
+)
+_PNG_IMAGE_VERSION = 1
+_PNG_FORMAT_RGB = 2
+
+
+class _LibPngImage(ctypes.Structure):
+    _fields_ = [
+        ("opaque", ctypes.c_void_p),
+        ("version", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("format", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("colormap_entries", ctypes.c_uint32),
+        ("warning_or_error", ctypes.c_uint32),
+        ("message", ctypes.c_char * 64),
+    ]
+
+
+@functools.lru_cache(maxsize=1)
+def _get_libpng16() -> ctypes.CDLL | None:
+    """Load system ``libpng16`` simplified-API entry points, or ``None`` if unavailable."""
+    lib_name = ctypes.util.find_library("png16") or ctypes.util.find_library("png")
+    if not lib_name:
+        return None
+    try:
+        lib = ctypes.CDLL(lib_name)
+        begin = lib.png_image_begin_read_from_memory
+        finish = lib.png_image_finish_read
+        free = lib.png_image_free
+    except (OSError, AttributeError):
+        return None
+    ptr = ctypes.POINTER(_LibPngImage)
+    begin.argtypes = [ptr, ctypes.c_void_p, ctypes.c_size_t]
+    begin.restype = ctypes.c_int
+    finish.argtypes = [ptr, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
+    finish.restype = ctypes.c_int
+    free.argtypes = [ptr]
+    free.restype = None
+    return lib
+
+
+def _is_plain_rgb8_png(raw: bytes) -> bool:
+    """Return True iff ``raw`` starts as an un-interlaced 8-bit RGB PNG with no color chunks."""
+    n = len(raw)
+    if n < 33 or raw[:8] != _PNG_SIGNATURE:
+        return False
+    ihdr_len, ihdr_type = struct.unpack_from(">I4s", raw, 8)
+    if ihdr_len != 13 or ihdr_type != b"IHDR":
+        return False
+    width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack_from(
+        ">IIBBBBB", raw, 16
+    )
+    if (
+        width == 0
+        or height == 0
+        or width > 0x7FFFFFFF // 3
+        or bit_depth != 8
+        or color_type != 2
+        or comp != 0
+        or filt != 0
+        or interlace != 0
+    ):
+        return False
+    pos = 33
+    while pos + 8 <= n:
+        chunk_len, chunk_type = struct.unpack_from(">I4s", raw, pos)
+        if chunk_type == b"IDAT":
+            return True
+        if chunk_type in _PNG_SKIP_FAST_CHUNKS or chunk_type == b"IEND":
+            return False
+        pos += 12 + chunk_len
+    return False
+
+
+def _decode_png_rgb_fast(path: Path) -> np.ndarray | None:
+    """Zero-copy SIMD decode for plain 8-bit RGB PNGs via system ``libpng16`` (releases GIL)."""
+    lib = _get_libpng16()
+    if lib is None:
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if not _is_plain_rgb8_png(raw):
+        return None
+    img = _LibPngImage(version=_PNG_IMAGE_VERSION)
+    if not lib.png_image_begin_read_from_memory(ctypes.byref(img), raw, len(raw)):
+        lib.png_image_free(ctypes.byref(img))
+        return None
+    img.format = _PNG_FORMAT_RGB
+    w, h = int(img.width), int(img.height)
+    out = np.empty((h, w, 3), dtype=np.uint8)
+    if not lib.png_image_finish_read(ctypes.byref(img), None, out.ctypes.data, w * 3, None):
+        lib.png_image_free(ctypes.byref(img))
+        return None
+    return out
 
 
 def _qvec_to_rotmat(qvec: np.ndarray) -> np.ndarray:
@@ -222,8 +327,32 @@ class Frame:
 
     def load_rgb(self) -> np.ndarray:
         """Decode (and optionally undistort) on the host; Grain workers never touch JAX."""
+        arr: np.ndarray | None = (
+            _decode_png_rgb_fast(self.image_path)
+            if self.image_path.suffix.lower() == ".png"
+            else None
+        )
+        if arr is not None:
+            if self.undistort_maps is not None:
+                mapx, mapy, roi = self.undistort_maps
+                map_h, map_w = int(mapx.shape[0]), int(mapx.shape[1])
+                if (arr.shape[1], arr.shape[0]) != (map_w, map_h):
+                    arr = np.asarray(
+                        Image.fromarray(arr).resize((map_w, map_h), self.resample),
+                        dtype=np.uint8,
+                    )
+                arr = remap_image_bilinear(arr, mapx, mapy, roi=roi)
+            if (arr.shape[1], arr.shape[0]) != (self.camera.width, self.camera.height):
+                arr = np.asarray(
+                    Image.fromarray(arr).resize(
+                        (self.camera.width, self.camera.height), self.resample
+                    ),
+                    dtype=np.uint8,
+                )
+            return arr
         with Image.open(self.image_path) as image:
-            image = image.convert("RGB")
+            if image.mode != "RGB":
+                image = image.convert("RGB")
             if self.undistort_maps is not None:
                 mapx, mapy, roi = self.undistort_maps
                 map_h, map_w = int(mapx.shape[0]), int(mapx.shape[1])
@@ -543,8 +672,8 @@ def image_dataset(
     pin_memory: bool = True,
     worker_count: int = DEFAULT_NUM_WORKERS,
     worker_buffer_size: int = 4,
-    num_threads: int = 2,
-    prefetch_buffer_size: int = 8,
+    num_threads: int = 4,
+    prefetch_buffer_size: int = 12,
     shard_options: grain.sharding.ShardOptions | None = None,
 ) -> grain.DataLoader:
     """Ordered ``uint8`` RGB images via Grain ``IndexSampler + DataLoader``."""
@@ -599,8 +728,8 @@ def training_frame_dataloader(
     pin_memory: bool = True,
     worker_count: int = DEFAULT_NUM_WORKERS,
     worker_buffer_size: int = 4,
-    num_threads: int = 2,
-    prefetch_buffer_size: int = 8,
+    num_threads: int = 4,
+    prefetch_buffer_size: int = 12,
     shard_options: grain.sharding.ShardOptions | None = None,
     cached_images: list[np.ndarray | Array] | None = None,
 ) -> grain.DataLoader:

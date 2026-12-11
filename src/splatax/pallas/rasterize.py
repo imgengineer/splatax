@@ -368,6 +368,7 @@ def _aos_stride_3dgs(cdim: int) -> int:
 
 
 _L2_RADII_SKIP_MAX_BYTES: int = 32_000_000
+_L2_RADII_SKIP_MAX_BYTES_BLACKWELL: int = 96_000_000
 
 
 def _aos_cull_ext_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
@@ -5183,11 +5184,14 @@ def rasterize_3dgs_pallas(
     else:
         vis_ord_arg = jnp.zeros((1,), dtype=jnp.int32)
         vis_cnt_arg = jnp.zeros((1,), dtype=jnp.int32)
+    l2_radii_max = (
+        _L2_RADII_SKIP_MAX_BYTES_BLACKWELL if _is_blackwell() else _L2_RADII_SKIP_MAX_BYTES
+    )
     has_radii = (
         (not has_compact_vis)
         and radii is not None
         and M > 0
-        and M * aos_stride_req * 4 <= _L2_RADII_SKIP_MAX_BYTES
+        and M * aos_stride_req * 4 <= l2_radii_max
     )
     rad_arg = radii.astype(jnp.int32).reshape(-1) if has_radii else jnp.zeros((1,), dtype=jnp.int32)
 

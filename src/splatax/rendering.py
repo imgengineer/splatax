@@ -597,6 +597,49 @@ def _pad_background(backgrounds: Array | None, total_ch: int, dtype) -> Array | 
     return bg_arr
 
 
+def _finalize_isect_meta(
+    isect_ids: Array,
+    flatten_ids: Array,
+    pair_count: Array,
+    *,
+    lazy_tail_mask: bool,
+    compact_vis: tuple[Array, Array] | None,
+    n_entries: int,
+) -> tuple[Array, Array]:
+    """Lazily restore public ``uint32`` / ``-1`` padding and uncompacted ids in ``meta``.
+
+    Under ``jax.jit``, XLA eliminates these elementwise masks whenever callers ignore
+    ``meta["isect_ids"]`` and ``meta["flatten_ids"]``.
+    """
+    n_slots = int(flatten_ids.shape[0])
+    pair_in_range: Array | None = None
+    if lazy_tail_mask and n_slots > 0:
+        pair_in_range = jnp.arange(n_slots, dtype=jnp.int32) < pair_count
+        meta_isect_ids = jnp.where(
+            pair_in_range, isect_ids.astype(jnp.uint32), jnp.uint32(0xFFFFFFFF)
+        )
+    elif lazy_tail_mask and isect_ids.dtype != jnp.uint32:
+        meta_isect_ids = isect_ids.astype(jnp.uint32)
+    else:
+        meta_isect_ids = isect_ids
+    if compact_vis is not None and n_slots > 0:
+        in_range = (
+            pair_in_range
+            if pair_in_range is not None
+            else (jnp.arange(n_slots, dtype=jnp.int32) < pair_count)
+        )
+        meta_flatten_ids = jnp.where(
+            in_range,
+            compact_vis[0][jnp.clip(flatten_ids, 0, max(n_entries - 1, 0))],
+            jnp.int32(-1),
+        )
+    elif pair_in_range is not None:
+        meta_flatten_ids = jnp.where(pair_in_range, flatten_ids, jnp.int32(-1))
+    else:
+        meta_flatten_ids = flatten_ids
+    return meta_isect_ids, meta_flatten_ids
+
+
 def _slice_rendered_outputs(
     rendered_all: Array,
     render_alphas: Array,
@@ -995,14 +1038,19 @@ def rasterization(
             _return_pair_count=True,
             _return_overflow=True,
         )
+        can_skip_tail = False
     else:
         tile_width = math.ceil(width / resolved_tile_size)
         tile_height = math.ceil(height / resolved_tile_size)
+        use_pallas_3d = (
+            _use_pallas(features.dtype)
+            and _use_pallas(depths.dtype)
+            and not bool(jax.config.jax_enable_x64)
+        )
         can_skip_tail = (
-            _skip_isect_tail
-            and (
-                (_use_pallas(features.dtype) and _use_pallas(depths.dtype))
-                or (_use_cute(features.dtype) and _use_cute(depths.dtype))
+            (
+                use_pallas_3d
+                or (_skip_isect_tail and _use_cute(features.dtype) and _use_cute(depths.dtype))
             )
             and resolved_tile_size <= 16
             and min(total_ch, channel_chunk) <= 64
@@ -1201,6 +1249,14 @@ def rasterization(
         has_extra=extra_signals is not None,
     )
 
+    meta_isect_ids, meta_flatten_ids = _finalize_isect_meta(
+        isect_ids,
+        flatten_ids,
+        pair_count,
+        lazy_tail_mask=(not _skip_isect_tail) and can_skip_tail,
+        compact_vis=compact_vis_3d,
+        n_entries=int(depths.size),
+    )
     meta: dict[str, Any] = {
         "batch_ids": batch_ids,
         "camera_ids": camera_ids,
@@ -1213,16 +1269,8 @@ def rasterization(
         "tile_width": tile_width,
         "tile_height": tile_height,
         "tiles_per_gauss": tiles_per_gauss,
-        "isect_ids": isect_ids,
-        "flatten_ids": (
-            jnp.where(
-                jnp.arange(flatten_ids.shape[0], dtype=jnp.int32) < pair_count,
-                compact_vis_3d[0][jnp.clip(flatten_ids, 0, max(int(depths.size) - 1, 0))],
-                jnp.int32(-1),
-            )
-            if (compact_vis_3d is not None and flatten_ids.shape[0] > 0)
-            else flatten_ids
-        ),
+        "isect_ids": meta_isect_ids,
+        "flatten_ids": meta_flatten_ids,
         "isect_offsets": isect_offsets,
         "width": width,
         "height": height,
@@ -1553,30 +1601,14 @@ def rasterization_2dgs(
         "...cij,...chwj->...chwi", camtoworlds[..., :3, :3], render_normals_cam
     )
 
-    lazy_tail_mask = (not _skip_isect_tail) and can_skip_tail_2d and flatten_ids.shape[0] > 0
-    if lazy_tail_mask:
-        pair_in_range = jnp.arange(flatten_ids.shape[0], dtype=jnp.int32) < pair_count_2d
-        meta_isect_ids = jnp.where(
-            pair_in_range, isect_ids.astype(jnp.uint32), jnp.uint32(0xFFFFFFFF)
-        )
-    else:
-        pair_in_range = None
-        meta_isect_ids = isect_ids
-    if compact_vis_2d is not None and flatten_ids.shape[0] > 0:
-        in_range = (
-            pair_in_range
-            if pair_in_range is not None
-            else (jnp.arange(flatten_ids.shape[0], dtype=jnp.int32) < pair_count_2d)
-        )
-        meta_flatten_ids = jnp.where(
-            in_range,
-            compact_vis_2d[0][jnp.clip(flatten_ids, 0, max(int(depths.size) - 1, 0))],
-            jnp.int32(-1),
-        )
-    elif pair_in_range is not None:
-        meta_flatten_ids = jnp.where(pair_in_range, flatten_ids, jnp.int32(-1))
-    else:
-        meta_flatten_ids = flatten_ids
+    meta_isect_ids, meta_flatten_ids = _finalize_isect_meta(
+        isect_ids,
+        flatten_ids,
+        pair_count_2d,
+        lazy_tail_mask=(not _skip_isect_tail) and can_skip_tail_2d,
+        compact_vis=compact_vis_2d,
+        n_entries=int(depths.size),
+    )
     meta: dict[str, Any] = {
         "camera_ids": camera_ids,
         "gaussian_ids": gaussian_ids,

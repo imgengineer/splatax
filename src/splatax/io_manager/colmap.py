@@ -1093,8 +1093,8 @@ class ColmapDataset:
         pin_memory: bool = True,
         worker_count: int = DEFAULT_NUM_WORKERS,
         worker_buffer_size: int = 4,
-        num_threads: int = 2,
-        prefetch_buffer_size: int = 8,
+        num_threads: int = 4,
+        prefetch_buffer_size: int = 12,
         shard_options: grain.sharding.ShardOptions | None = None,
         include_metadata: bool = True,
     ) -> grain.DataLoader:
@@ -1177,8 +1177,8 @@ class ColmapDataset:
         pin_memory: bool = True,
         worker_count: int = DEFAULT_NUM_WORKERS,
         worker_buffer_size: int = 4,
-        num_threads: int = 2,
-        prefetch_buffer_size: int = 8,
+        num_threads: int = 4,
+        prefetch_buffer_size: int = 12,
         shard_options: grain.sharding.ShardOptions | None = None,
         include_metadata: bool = True,
     ) -> grain.DataLoader:
