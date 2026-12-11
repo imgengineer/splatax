@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import math
 import os
 import time
@@ -230,6 +231,23 @@ def _make_pure_render_splats_fn(
     return _render
 
 
+@functools.partial(jax.jit, static_argnums=(2,))
+def _downsample_view(target_rgb: Array, Ks: Array, factor: int) -> tuple[Array, Array]:
+    """Box-downsample RGB target by integer ``factor`` and rescale camera intrinsics consistently."""
+    h, w, ch = int(target_rgb.shape[-3]), int(target_rgb.shape[-2]), int(target_rgb.shape[-1])
+    hd, wd = h // factor, w // factor
+    lead = target_rgb.shape[:-3]
+    crop = target_rgb[..., : hd * factor, : wd * factor, :]
+    img = (
+        crop.astype(jnp.float32) * jnp.float32(1.0 / 255.0)
+        if crop.dtype == jnp.uint8
+        else crop.astype(jnp.float32)
+    )
+    ds = img.reshape(*lead, hd, factor, wd, factor, ch).mean(axis=(-4, -2))
+    ks_ds = Ks.at[..., :2, :].divide(jnp.float32(factor))
+    return ds, ks_ds
+
+
 def _xla_deterministic_ops_enabled() -> bool:
     """Whether ``XLA_FLAGS`` turns on ``--xla_gpu_deterministic_ops`` (the last setting wins).
 
@@ -283,6 +301,7 @@ class TrainConfig:
     shn_active_ratio: float = 1.0
     shn_active_start_iter: int = 15_000
     shn_active_update_every: int = 500
+    resolution_schedule: tuple[tuple[int, int], ...] = ()
     tile_bwd_keep_ratio: float = 1.0
     tile_bwd_start_iter: int = 0
     tile_bwd_stop_iter: int | None = None
@@ -492,6 +511,15 @@ class Trainer:
             "sh0": self.cfg.sh0_lr,
             "shN": self.cfg.shN_lr,
         }
+        self._res_schedule: tuple[tuple[int, int], ...] = tuple(
+            sorted((int(s), int(f)) for s, f in self.cfg.resolution_schedule)
+        )
+        for until_s, ds_f in self._res_schedule:
+            if until_s < 0 or ds_f < 1:
+                raise ValueError(
+                    "resolution_schedule entries must be (until_step >= 0, factor >= 1), "
+                    f"got {(until_s, ds_f)!r}"
+                )
         if not (0.0 < float(self.cfg.shn_active_ratio) <= 1.0):
             raise ValueError(
                 f"shn_active_ratio must be in (0, 1], got {self.cfg.shn_active_ratio!r}"
@@ -1517,6 +1545,18 @@ class Trainer:
         tangential_coeffs: Array | None = None,
     ) -> dict[str, Any]:
         """Run one forward + backward + optimizer + densification step."""
+        if self._res_schedule:
+            ds_factor = 1
+            for until_s, ds_f in self._res_schedule:
+                if step < until_s:
+                    ds_factor = ds_f
+                    break
+            if ds_factor > 1:
+                h_raw, w_raw = int(target_rgb.shape[-3]), int(target_rgb.shape[-2])
+                if h_raw // ds_factor >= 16 and w_raw // ds_factor >= 16:
+                    target_rgb, Ks = _downsample_view(target_rgb, Ks, ds_factor)
+                    if depth_points is not None:
+                        depth_points = depth_points.at[..., :2].divide(jnp.float32(ds_factor))
         height, width = int(target_rgb.shape[-3]), int(target_rgb.shape[-2])
         sh_degree = min(step // max(self.cfg.sh_degree_interval, 1), self.cfg.sh_degree)
         n = self._raw_num_gaussians()
