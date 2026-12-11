@@ -8,6 +8,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-11
+
+### Performance
+- **Pallas Mosaic GPU culling, visibility compaction, and reduced recompilation**: tightened 2D Gaussian visibility bounding boxes and frustum/AccuTile culling, added contiguous visible-primitive compaction (`compact_vis`) and fused 2DGS conic computation, and reduced wasted memory traffic and repeated compilations across training and inference.
+- **Sub-tile refinement and lazy tail masking for 2DGS/3DGS inference**:
+  - 3DGS: added 2-edge sub-tile ellipse culling and tightened projection and sparse tile paths; extracted shared `_finalize_isect_meta()` in `rendering.py` and enabled lazy tail masking (`can_skip_tail`), `uint16` tile sort keys, and `compact_vis` on default/inference Pallas `rasterization()` calls (keeping explicit tail masking when `with_lidar` is enabled, while preserving the standard `uint32` / `0xFFFFFFFF` / `-1` `meta` contract on access); added a 96 MB L2 `radii`-skip threshold on Blackwell GPUs.
+  - 2DGS: implemented an exact disjoint two-span `E_3d ∪ D_2d` AccuTile union in `isect`, added projective-quad 4-edge sub-tile refinement in forward (`8×4`) and backward (`8×8`) rasterization together with vectorized shared-memory `v4` loads; moved early `opa >= ALPHA_THRESHOLD` culling after the sphere frustum check in 2DGS projection, hoisted the uniform pinhole branch, and zero-filled culled dense `o_em2` / `o_econ` outputs to avoid GDDR7 write-allocate RFOs; enabled lazy tail masking, `uint16` sort keys, and `compact_vis` in `rasterization_2dgs()`.
+- **Gated OneSweep radix sort and 32-bucket LPT tile scheduling**: added gated OneSweep radix sorting and 32-bucket Longest Processing Time (LPT) tile scheduling in the Pallas intersection and rasterization pipeline to mitigate long-tail tile imbalance on dense views.
+- **Checkpointed Split-K backward rasterization and shared MLIR helpers**: added checkpointed Split-K backward rasterization for 3DGS (along with a fused `tile_size=8` path), 2DGS, and Eval3D, and refactored the 3DGS rasterizer to reuse shared Split-K MLIR helpers (`-114` net lines in `rasterize.py`).
+- **Zero-copy `libpng16` streaming PNG decode and default Grain prefetch tuning**: added a lazily cached `ctypes` binding to system `libpng16` in `splatax.data` that releases the GIL and decodes plain non-interlaced 8-bit RGB PNG files directly into the output array without extra copies (all other PNG variants and malformed inputs fall back cleanly to Pillow, skipping redundant `.convert("RGB")` when already in `"RGB"` mode); updated default streaming loader settings in `image_dataset`, `training_frame_dataloader`, and `ColmapDataset.to_grain_dataloader` / `to_grain_dataset` to `num_threads=4` and `prefetch_buffer_size=12` (matching the NCore pipeline).
+
+### Fixed
+- **Fixed MLIR verification failure on the `tile_size=8` fused inference SoA path**: in the SoA branch of `splatax.pallas.inference_fused.infer_rasterize_macro16_pallas`, `sig0` was passed after `T1` in `_mlir_eval_pixel_pair`, shifting `al1` (`i1`) into the `sig0` (`f32`) slot and triggering an `arith.cmpf` `VerificationError`. Restored the expected argument order and aligned `use_f16x2` with `out_f16` to match the AoS branch.
+
+### Refactoring, Testing & CI
+- Expanded unit and branch-coverage tests across core operators, scene containers, data loading, and training (`+2,414` lines).
+- Removed unused internal helper definitions across 8 modules (`-554` lines).
+- Modernized Python 3.12 lint and typing conventions and added `mypy` static type checking to GitHub Actions CI.
+
+### Documentation & Benchmarks
+- Refreshed same-GPU RTX 5090 microbenchmarks and the unified full 70-run Mip-NeRF 360 evaluation for `v0.1.3` against `gsplat 1.6.0` (`README.md`, `README_EN.md`, `docs/eval.md`, `docs/eval_en.md`, and bilingual Sphinx documentation):
+  - **Mip-NeRF 360 (same lossless PNG protocol, 63 valid 30k runs)**: total pure training time drops from `2.57 h` (`9,261.2 s`) in `v0.1.2` to **`2.05 h` (`7,395.8 s`)** — a **3.17×** overall speedup over `gsplat 1.6.0`'s `6.52 h` (`23,462.9 s`) and **20.1% faster (`1.25×`)** than `v0.1.2`; all 70 runs total **`2.35 h` (`8,453.0 s`)** (`-19.1%` vs. `v0.1.2`). Default 3DGS finishes in `1m55s` (`115.2 s`, **3.47×**) with `3.05 GB` peak VRAM (`-33.8%` vs. `gsplat 1.6.0`, `-65.9%` vs. Inria 3DGS), `1.10 ms/img` eval rendering (**5.91×**), and `29.10 dB` / `0.878 SSIM`; `mcmc (3 mill)` reaches `29.97 dB` / `0.895 SSIM`; unregularized 2DGS drops from `162.3 s` to `131.4 s` (**3.39×** vs. `gsplat 1.6.0`, `29.05 dB`), and regularized 2DGS drops from `169.7 s` to `151.0 s` (`28.75 dB`). Validation render latency drops `19.5%–40.2%` across all 10 configurations relative to `v0.1.2`.
+  - **Microbenchmarks (`1280×720` / `1920×1080`, seeds `7/11/19/23`)**: Pallas `Trainer` median step time improves on `3dgs` `step=3001` (`1.461 → 1.407 ms`, `711/s`, **3.79×** vs. `gsplat 1.6.0`), `2dgs` `step=6` (`2.156 → 2.111 ms`, **4.06×**), and `3dgut` `step=6` (`2.375 → 2.255 ms`, **3.26×**); on the uniform 100k synthetic scene, `2dgs` `step=3001` measures `1.669 ms` (vs. `1.539 ms` in `v0.1.2`) due to exact union/sub-tile culling and Split-K overhead while remaining **5.13×** faster than `gsplat 1.6.0` and substantially faster on real Mip-NeRF 360 scenes. `3DGS Rasterizer` `c=3 / c=4` forward latency drops from `0.143 / 0.146 ms` to `0.134 / 0.135 ms`, and compressed `1M @ 1080p` (`ts=16`) inference exceeds `1,000+ FPS` across all three compression tiers (`0.982 / 0.935 / 0.937 ms`).
+
 ## [0.1.2] - 2026-12-10
 
 ### Added

@@ -27,17 +27,18 @@ modes (``"32b"`` / ``"16b"``), these options do not change numerical results:
 
 All profiling numbers below were measured on the **same idle NVIDIA GeForce RTX 5090** (32 GB,
 ``sm_120a``) using identical NumPy RNG seeds (``7/11/19/23``; ``4,172,895`` tile-Gaussian
-intersections; 5 warmup + median of 25 synchronized iterations), comparing ``splatax v0.1.2``
-(``Python 3.12``, ``jax[cuda13] >= 0.12.1``, ``nvidia-cutlass-dsl[cu13] >= 4.9.0``) against the
-same-GPU baseline ``gsplat 1.6.0`` (PyTorch ``2.15.0+cu132``, ``fused-ssim==1.0.0``,
-``Adam(..., fused=True)``, ``packed=False``).
+intersections; 5 warmup + median of 25 synchronized iterations), comparing ``splatax v0.1.3``
+(``Python 3.12``, ``jax[cuda13] >= 0.12.1``, ``nvidia-cutlass-dsl[cu13] >= 4.9.0``) against
+``gsplat 1.6.0`` (PyTorch ``2.15.0+cu132``, ``fused-ssim==1.0.0``, ``Adam(..., fused=True)``,
+``packed=False``).
 
 End-to-End ``Trainer`` Step (1280×720)
 --------------------------------------
 
-Full compiled training step (projection, SH, AccuTile intersection & radix sort, forward + backward
-rasterization, fused L1+SSIM loss, fused 6-tensor ``SelectiveAdam`` with inline SH backward, and
-strategy statistics) with ``tile_size=16`` and ``use_bucketing=True``.
+Full compiled training step (projection, SH, AccuTile intersection and radix sort,
+forward + backward rasterization, fused L1+SSIM loss, fused 6-tensor ``SelectiveAdam``
+with inline SH backward, and strategy statistics update) with ``tile_size=16`` and
+``use_bucketing=True``:
 
 .. code-block:: bash
 
@@ -50,62 +51,63 @@ strategy statistics) with ``tile_size=16`` and ``use_bucketing=True``.
    * - Mode & Scene
      - Step
      - ``gsplat 1.6.0`` (med)
-     - Pallas v0.1.2 (min / med)
-     - CuTe v0.1.2 (med)
-     - Speedup
+     - Pallas v0.1.3 (min / med)
+     - CuTe v0.1.3 (med)
+     - Pallas Speedup
    * - ``2dgs`` (100k)
      - ``step=6`` (SH0)
      - ``8.571 ms`` (117/s)
-     - **2.069 / 2.156 ms** (464/s)
-     - ``3.109 ms`` (322/s)
-     - **3.98×**
+     - **2.040 / 2.111 ms** (474/s)
+     - ``3.120 ms`` (321/s)
+     - **4.06×**
    * - ``2dgs`` (100k)
      - ``step=3001`` (SH3)
      - ``8.559 ms`` (117/s)
-     - **1.485 / 1.539 ms** (650/s)
-     - ``2.045 ms`` (489/s)
-     - **5.56×**
+     - **1.594 / 1.669 ms** (599/s)
+     - ``2.073 ms`` (482/s)
+     - **5.13×**
    * - ``3dgs`` (300k)
      - ``step=6`` (SH0)
      - ``5.295 ms`` (189/s)
-     - **1.660 / 1.705 ms** (587/s)
-     - ``1.887 ms`` (530/s)
-     - **3.11×**
+     - **1.641 / 1.708 ms** (585/s)
+     - ``1.943 ms`` (515/s)
+     - **3.10×**
    * - ``3dgs`` (300k)
      - ``step=3001`` (SH3)
      - ``5.328 ms`` (188/s)
-     - **1.431 / 1.461 ms** (685/s)
-     - ``1.602 ms`` (624/s)
-     - **3.65×**
+     - **1.374 / 1.407 ms** (711/s)
+     - ``1.593 ms`` (628/s)
+     - **3.79×**
    * - ``3dgut`` (100k)
      - ``step=6`` (SH0)
      - ``7.362 ms`` (136/s)
-     - **2.234 / 2.375 ms** (421/s)
-     - ``3.712 ms`` (269/s)
-     - **3.10×**
+     - **2.175 / 2.255 ms** (443/s)
+     - ``3.748 ms`` (267/s)
+     - **3.26×**
    * - ``3dgut`` (100k)
      - ``step=3001`` (SH3)
      - ``7.379 ms`` (136/s)
-     - **1.518 / 1.673 ms** (598/s)
-     - ``2.268 ms`` (441/s)
-     - **4.41×**
+     - **1.622 / 1.679 ms** (596/s)
+     - ``2.278 ms`` (439/s)
+     - **4.39×**
 
 .. note::
 
-   At ``step=6`` (SH0), the Adam bias correction enabled by default (``t=7``) scales the early
-   effective learning rate by ``~0.16×``, so synthetic Gaussians shrink more slowly during the 5
-   warmup steps and retain more tile intersections. Relative to ``v0.1.1``, Pallas
-   Mosaic GPU improves across all six training-step rows—``2dgs`` (``3.029 → 2.156 ms`` /
-   ``1.949 → 1.539 ms``), ``3dgut`` (``3.405 → 2.375 ms`` / ``2.069 → 1.673 ms``), and ``3dgs``
-   (``1.741 → 1.705 ms`` / ``1.499 → 1.461 ms``)—**and is faster than both CuTe DSL and
-   gsplat 1.6.0 in every configuration above**. Auxiliary training paths as well as
-   ``bilateral_grid`` and ``ppisp`` post-processing also run inside the compiled training step with
-   fused Pallas kernels.
+   At ``step=6`` (SH0), default Adam bias correction (``t=7``) scales the early effective
+   learning rate by about ``0.16×``, so synthetic Gaussians shrink more slowly during the
+   5-step warmup and retain more tile intersections. Relative to ``v0.1.2``, Pallas Mosaic GPU
+   improves further on ``3dgs`` ``step=3001`` (``1.461 → 1.407 ms``), ``2dgs`` ``step=6``
+   (``2.156 → 2.111 ms``), and ``3dgut`` ``step=6`` (``2.375 → 2.255 ms``). On the uniform
+   100k synthetic scene, ``2dgs`` ``step=3001`` measures ``1.669 ms`` (vs. ``1.539 ms`` in
+   ``v0.1.2``) due to exact union/sub-tile culling and Split-K overhead, while remaining
+   **5.13×** faster than ``gsplat 1.6.0`` and dropping from ``162.3 s`` to ``131.4 s`` on
+   real Mip-NeRF 360 scenes (see :doc:`eval`). Pallas beats both CuTe DSL and ``gsplat 1.6.0``
+   across all six step configurations.
 
 Core Kernel Microbenchmarks
 ---------------------------
 
-Median latency at 300k Gaussians @ 1280×720 (4.17M tile-Gaussian intersections, ``tile_size=16``):
+Median latency at 300k Gaussians @ 1280×720 (4.17M tile-Gaussian pairs, ``tile_size=16``):
 
 .. code-block:: bash
 
@@ -117,72 +119,72 @@ Median latency at 300k Gaussians @ 1280×720 (4.17M tile-Gaussian intersections,
 
    * - Kernel & Workload
      - ``gsplat 1.6.0``
-     - Pallas v0.1.2
-     - CuTe v0.1.2
+     - Pallas v0.1.3
+     - CuTe v0.1.3
      - vs ``1.6``
      - Notes
    * - ``SH3`` (300k) · fwd
      - **0.025 ms**
-     - ``0.041 ms``
-     - ``0.071 ms``
-     - 0.61×
-     - 32-row SMEM
+     - ``0.040 ms``
+     - ``0.066 ms``
+     - 0.63×
+     - 32-row coalesced SMEM
    * - ``SH3`` (300k) · fwd+bwd
      - ``0.150 ms``
-     - **0.123 ms**
-     - ``0.154 ms``
-     - **1.22×**
+     - **0.124 ms**
+     - ``0.153 ms``
+     - **1.21×**
      - Split ``(sh0, shN)``
    * - ``3DGS Rast`` (c=3) · fwd
      - ``0.204 ms``
-     - **0.143 ms**
-     - ``0.193 ms``
-     - **1.42×**
-     - Per-warp culling
+     - **0.134 ms**
+     - ``0.182 ms``
+     - **1.52×**
+     - Warp + 2-edge cull
    * - ``3DGS Rast`` (c=3) · fwd+bwd
      - ``1.141 ms``
      - **0.378 ms**
-     - ``0.437 ms``
+     - ``0.429 ms``
      - **3.02×**
      - ``8x8`` quad bwd
    * - ``3DGS Rast`` (c=4) · fwd
      - ``0.215 ms``
-     - **0.146 ms**
-     - ``0.198 ms``
-     - **1.47×**
+     - **0.135 ms**
+     - ``0.185 ms``
+     - **1.60×**
      - 4-ch RGBA/RGB+D
    * - ``3DGS Rast`` (c=4) · fwd+bwd
      - ``1.232 ms``
-     - **0.398 ms**
-     - ``0.467 ms``
-     - **3.09×**
+     - **0.405 ms**
+     - ``0.455 ms``
+     - **3.04×**
      - 4-ch fwd+bwd
    * - ``isect_tiles`` (4.17M pairs)
      - ``0.361 ms``
-     - **0.195 ms**
-     - ``0.198 ms``
-     - **1.85×**
-     - AccuTile + sort
+     - ``0.200 ms``
+     - **0.194 ms**
+     - **1.80×**
+     - AccuTile + radix sort
    * - ``Fused L1+SSIM`` (720p, f32 / u8)
      - ``0.280 ms`` / —
-     - **0.111** / ``0.124 ms``
-     - ``0.114`` / **0.115 ms**
+     - **0.110 / 0.110 ms**
+     - ``0.118 / 0.112 ms``
      - **2.53×**
-     - In-kernel ``uint8``
+     - In-kernel ``uint8`` norm
    * - ``Fused L1+SSIM`` (1080p, f32 / u8)
      - ``0.657 ms`` / —
-     - ``0.198 / 0.200 ms``
-     - **0.189 / 0.187 ms**
-     - **3.32×**
-     - Single-pass fb
+     - **0.197 / 0.200 ms**
+     - ``0.214 / 0.203 ms``
+     - **3.34×**
+     - Single-pass fwd+bwd
 
 Zero-Unpack Compressed Inference (FP16 RGBT)
 --------------------------------------------
 
-End-to-end ``GaussianInferenceRenderer.render`` latency and throughput (median of 25 synchronized
-iterations) across ``none`` (FP16 SH3), ``32b`` (32 B/Gaussian YCoCg), and ``16b`` (16 B/Gaussian
-YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` (JIT-compiled
-``gsplat_scene_cuda``) and the reference ``rasterization()``:
+End-to-end ``GaussianInferenceRenderer.render`` latency and frame rate (median of 25
+synchronized iterations) across ``none`` (FP16 SH3), ``32b`` (32 B/Gaussian YCoCg), and
+``16b`` (16 B/Gaussian YCoCg), alongside ``gsplat 1.6.0`` ``GaussianInferenceRenderer``
+(JIT-compiled ``gsplat_scene_cuda``) and standard ``rasterization()`` baselines:
 
 .. code-block:: bash
 
@@ -200,15 +202,15 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - ``gsp rast()``
    * - ``300k`` · 1280×720 (``ts=16``)
      - ``pallas``
-     - **0.333 ms (3,006 FPS)**
-     - **0.333 ms (3,001 FPS)**
-     - **0.328 ms (3,053 FPS)**
+     - **0.342 ms (2,926 FPS)**
+     - **0.329 ms (3,036 FPS)**
+     - **0.329 ms (3,039 FPS)**
      - —
    * - ``300k`` · 1280×720 (``ts=16``)
      - ``cute``
-     - ``0.358 ms`` (2,795 FPS)
-     - ``0.347 ms`` (2,880 FPS)
-     - ``0.345 ms`` (2,896 FPS)
+     - ``0.366 ms`` (2,731 FPS)
+     - ``0.352 ms`` (2,843 FPS)
+     - ``0.359 ms`` (2,784 FPS)
      - —
    * - ``300k`` · 1280×720 (``ts=16``)
      - ``gsplat 1.6``
@@ -218,15 +220,15 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - ``0.657 ms`` (1,522 FPS)
    * - ``300k`` · 1280×720 (``ts=8``)
      - ``pallas``
-     - ``0.320 ms`` (3,129 FPS)
-     - ``0.316 ms`` (3,163 FPS)
-     - ``0.310 ms`` (3,230 FPS)
+     - ``0.315 ms`` (3,172 FPS)
+     - ``0.313 ms`` (3,199 FPS)
+     - ``0.313 ms`` (3,191 FPS)
      - —
    * - ``300k`` · 1280×720 (``ts=8``)
      - ``cute``
-     - ``0.342 ms`` (2,924 FPS)
-     - ``0.330 ms`` (3,027 FPS)
-     - ``0.328 ms`` (3,050 FPS)
+     - ``0.349 ms`` (2,868 FPS)
+     - ``0.331 ms`` (3,022 FPS)
+     - ``0.329 ms`` (3,043 FPS)
      - —
    * - ``300k`` · 1280×720 (``ts=8``)
      - ``gsplat 1.6``
@@ -236,15 +238,15 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - —
    * - ``300k`` · 1920×1080 (``ts=16``)
      - ``pallas``
-     - ``0.472 ms`` (2,119 FPS)
-     - ``0.461 ms`` (2,167 FPS)
-     - ``0.458 ms`` (2,183 FPS)
+     - ``0.471 ms`` (2,124 FPS)
+     - ``0.456 ms`` (2,191 FPS)
+     - ``0.454 ms`` (2,202 FPS)
      - —
    * - ``300k`` · 1920×1080 (``ts=16``)
      - ``cute``
-     - ``0.512 ms`` (1,955 FPS)
-     - ``0.496 ms`` (2,015 FPS)
-     - ``0.496 ms`` (2,015 FPS)
+     - ``0.514 ms`` (1,947 FPS)
+     - ``0.497 ms`` (2,011 FPS)
+     - ``0.494 ms`` (2,025 FPS)
      - —
    * - ``300k`` · 1920×1080 (``ts=16``)
      - ``gsplat 1.6``
@@ -254,15 +256,15 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - ``1.127 ms`` (888 FPS)
    * - ``300k`` · 1920×1080 (``ts=8``)
      - ``pallas``
-     - ``0.438 ms`` (2,281 FPS)
-     - ``0.443 ms`` (2,257 FPS)
-     - ``0.423 ms`` (2,362 FPS)
+     - ``0.439 ms`` (2,276 FPS)
+     - ``0.425 ms`` (2,350 FPS)
+     - ``0.427 ms`` (2,341 FPS)
      - —
    * - ``300k`` · 1920×1080 (``ts=8``)
      - ``cute``
-     - ``0.487 ms`` (2,055 FPS)
-     - ``0.477 ms`` (2,095 FPS)
-     - ``0.466 ms`` (2,145 FPS)
+     - ``0.488 ms`` (2,050 FPS)
+     - ``0.475 ms`` (2,107 FPS)
+     - ``0.468 ms`` (2,136 FPS)
      - —
    * - ``300k`` · 1920×1080 (``ts=8``)
      - ``gsplat 1.6``
@@ -272,15 +274,15 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - —
    * - ``1M`` · 1280×720 (``ts=16``)
      - ``pallas``
-     - **0.632 ms (1,583 FPS)**
-     - **0.601 ms (1,665 FPS)**
-     - **0.590 ms (1,696 FPS)**
+     - **0.622 ms (1,607 FPS)**
+     - **0.597 ms (1,676 FPS)**
+     - **0.588 ms (1,702 FPS)**
      - —
    * - ``1M`` · 1280×720 (``ts=16``)
      - ``cute``
-     - ``0.652 ms`` (1,534 FPS)
-     - ``0.607 ms`` (1,647 FPS)
-     - ``0.600 ms`` (1,666 FPS)
+     - ``0.640 ms`` (1,562 FPS)
+     - ``0.604 ms`` (1,657 FPS)
+     - ``0.597 ms`` (1,675 FPS)
      - —
    * - ``1M`` · 1280×720 (``ts=16``)
      - ``gsplat 1.6``
@@ -290,15 +292,15 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - ``2.081 ms`` (480 FPS)
    * - ``1M`` · 1280×720 (``ts=8``)
      - ``pallas``
-     - **0.619 ms (1,615 FPS)**
-     - ``0.583 ms`` (1,714 FPS)
-     - ``0.569 ms`` (1,759 FPS)
+     - **0.617 ms (1,622 FPS)**
+     - ``0.581 ms`` (1,721 FPS)
+     - ``0.574 ms`` (1,741 FPS)
      - —
    * - ``1M`` · 1280×720 (``ts=8``)
      - ``cute``
-     - ``0.636 ms`` (1,571 FPS)
-     - ``0.600 ms`` (1,666 FPS)
-     - ``0.591 ms`` (1,691 FPS)
+     - ``0.629 ms`` (1,590 FPS)
+     - ``0.594 ms`` (1,683 FPS)
+     - ``0.582 ms`` (1,718 FPS)
      - —
    * - ``1M`` · 1280×720 (``ts=8``)
      - ``gsplat 1.6``
@@ -308,33 +310,33 @@ YCoCg), alongside two ``gsplat 1.6.0`` baselines, ``GaussianInferenceRenderer`` 
      - —
    * - ``1M`` · 1920×1080 (``ts=16``)
      - ``pallas``
-     - **1.019 ms (981 FPS)**
-     - ``1.003 ms`` (997 FPS)
-     - **0.995 ms (1,005 FPS)**
+     - **0.982 ms (1,018 FPS)**
+     - **0.935 ms (1,069 FPS)**
+     - **0.937 ms (1,067 FPS)**
      - —
    * - ``1M`` · 1920×1080 (``ts=16``)
      - ``cute``
-     - ``1.108 ms`` (903 FPS)
-     - ``1.026 ms`` (975 FPS)
-     - ``1.055 ms`` (948 FPS)
+     - ``1.111 ms`` (900 FPS)
+     - ``1.018 ms`` (983 FPS)
+     - ``1.031 ms`` (970 FPS)
      - —
    * - ``1M`` · 1920×1080 (``ts=16``)
      - ``gsplat 1.6``
      - ``1.043 ms`` (959 FPS)
-     - **1.001 ms (999 FPS)**
+     - ``1.001 ms`` (999 FPS)
      - ``0.998 ms`` (1,002 FPS)
      - ``3.720 ms`` (269 FPS)
    * - ``1M`` · 1920×1080 (``ts=8``)
      - ``pallas``
-     - ``0.987 ms`` (1,013 FPS)
-     - ``0.975 ms`` (1,025 FPS)
-     - ``0.938 ms`` (1,066 FPS)
+     - ``0.926 ms`` (1,080 FPS)
+     - ``0.900 ms`` (1,111 FPS)
+     - ``0.889 ms`` (1,125 FPS)
      - —
    * - ``1M`` · 1920×1080 (``ts=8``)
      - ``cute``
-     - ``1.081 ms`` (925 FPS)
-     - ``1.000 ms`` (1,000 FPS)
-     - ``0.987 ms`` (1,014 FPS)
+     - ``1.037 ms`` (964 FPS)
+     - ``1.031 ms`` (970 FPS)
+     - ``0.992 ms`` (1,008 FPS)
      - —
    * - ``1M`` · 1920×1080 (``ts=8``)
      - ``gsplat 1.6``

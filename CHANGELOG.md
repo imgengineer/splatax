@@ -8,6 +8,30 @@
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-11
+
+### 性能优化
+- **Pallas Mosaic GPU 剔除、可见性压缩与减少重编译**：收紧二维高斯可见性边界框与视锥/AccuTile 剔除，引入可见原语顺序压缩（`compact_vis`）与融合 2DGS 二次型（conic）计算，降低训练与推理阶段的无效访存与重复编译开销。
+- **子瓦片精确剔除与 2DGS/3DGS 推理惰性尾填充**：
+  - 3DGS 新增 2-edge 子瓦片椭圆剔除，并收紧投影与稀疏瓦片路径；在 `rasterization()` 的默认/推理 Pallas 路径中复用公共 `_finalize_isect_meta()`，开启延迟尾掩码（`can_skip_tail`）、`uint16` 瓦片排序键与 `compact_vis`（`with_lidar` 分支保持显式尾掩码，访问 `meta` 时按需恢复标准 `uint32` / `0xFFFFFFFF` / `-1` 契约），同时为 Blackwell GPU 配置 96 MB L2 `radii` 跳过阈值。
+  - 2DGS 在 `isect` 中实现精确不相交双区间 `E_3d ∪ D_2d` AccuTile 并集，在前向（`8×4`）与反向（`8×8`）光栅化中加入投影四边形 4-edge 子瓦片精裁与向量化共享内存 `v4` 加载；2DGS 投影将 `opa >= ALPHA_THRESHOLD` 提前剔除置于视球剔除之后，外提针孔分支，并在被剔除分支对稠密输出 `o_em2` / `o_econ` 显式写零以避免 GDDR7 写分配 RFO 退化；同时在 `rasterization_2dgs()` 中启用延迟尾掩码、`uint16` 排序键与 `compact_vis`。
+- **门控 OneSweep 基数排序与 32 桶 LPT 瓦片调度**：在 Pallas 瓦片相交排序与光栅化调度中新增门控 OneSweep 基数排序与按负载分桶的 32 桶 LPT（Longest Processing Time）调度，缓解高密度视角下的长尾瓦片不均衡。
+- **Checkpointed Split-K 反向光栅化与公共 MLIR 辅助复用**：为 3DGS（含融合 `tile_size=8` 路径）、2DGS 与 Eval3D 光栅化反向新增 checkpointed Split-K 并行化实现，并将 3DGS 光栅化器中的重复逻辑抽取复用至共享 Split-K MLIR 辅助函数（`rasterize.py` 净减少 114 行）。
+- **零拷贝 `libpng16` 流式 PNG 解码与默认 Grain 预取调优**：在 `splatax.data` 中通过按需缓存的 `ctypes` 绑定直接调用系统 `libpng16` 解码无额外色彩块、非交错的 8 位 RGB PNG（释放 GIL 并零拷贝写入目标缓冲区；其他 PNG 格式或异常文件自动回退至 Pillow，且 `RGB` 模式跳过冗余 `.convert("RGB")`）；将 `image_dataset`、`training_frame_dataloader` 与 `ColmapDataset.to_grain_dataloader` / `to_grain_dataset` 的默认参数调整为 `num_threads=4`、`prefetch_buffer_size=12`（与 NCore 数据管线一致）。
+
+### 修复
+- **修复 `tile_size=8` 融合推理 SoA 路径的 MLIR 校验错误**：`splatax.pallas.inference_fused.infer_rasterize_macro16_pallas` 的 SoA 分支调用 `_mlir_eval_pixel_pair` 时将 `sig0` 误置于 `T1` 之后，导致 `al1`（`i1`）落入 `sig0`（`f32`）参数位并在 `arith.cmpf` 处触发 `VerificationError`；现已修正参数顺序并将 `use_f16x2` 与 AoS 分支统一为 `out_f16`。
+
+### 重构、测试与 CI
+- 扩充核心算子、场景管理、数据加载与训练模块的单元测试与分支覆盖率（新增 2,414 行测试代码）。
+- 移除 8 个模块中未使用的内部辅助函数定义（`-554` 行）。
+- 升级为 Python 3.12 风格的 lint 与类型注解规则，并在 GitHub Actions CI 中新增 `mypy` 静态类型检查。
+
+### 文档与基准评测
+- 刷新 `v0.1.3` 在同一台空闲 RTX 5090 上对照 `gsplat 1.6.0` 的统一全量 70 组 Mip-NeRF 360 评测与微基准报告（覆盖 `README.md`、`README_EN.md`、`docs/eval.md`、`docs/eval_en.md` 与中英双语 Sphinx 文档）：
+  - **Mip-NeRF 360（同协议无损 PNG，63 组有效 30k 运行）**：纯训练总耗时由 `v0.1.2` 的 `2.57 h`（`9,261.2 s`）降至 **`2.05 h`（`7,395.8 s`）**，较 `gsplat 1.6.0` 的 `6.52 h`（`23,462.9 s`）加速 **3.17×**，较 `v0.1.2` 减少 **20.1%（1.25×）**；全部 70 组合计 **`2.35 h`（`8,453.0 s`）**（较 `v0.1.2` 减少 **19.1%**）。默认 3DGS 为 `1m55s`（`115.2 s`，**3.47×**）/ `3.05 GB`（`-33.8%` vs `gsplat 1.6.0`，`-65.9%` vs Inria 3DGS）/ 验证渲染 `1.10 ms/张`（**5.91×**）/ `29.10 dB` / `0.878 SSIM`；`mcmc (3 mill)` 达 `29.97 dB` / `0.895 SSIM`；2DGS 无正则化由 `162.3 s` 降至 `131.4 s`（**3.39×** vs `gsplat 1.6.0`，`29.05 dB`），带正则化由 `169.7 s` 降至 `151.0 s`（`28.75 dB`）。全部 10 组配置的验证集渲染延迟较 `v0.1.2` 下降 `19.5%–40.2%`。
+  - **微基准（`1280×720` / `1920×1080`，种子 `7/11/19/23`）**：Pallas `Trainer` `3dgs` `step=3001` 由 `1.461 ms` 降至 `1.407 ms`（`711/s`，**3.79×** vs `gsplat 1.6.0`），`2dgs` `step=6` 由 `2.156 ms` 降至 `2.111 ms`（**4.06×**），`3dgut` `step=6` 由 `2.375 ms` 降至 `2.255 ms`（**3.26×**）；`2dgs` `step=3001` 在 100k 均匀合成场景上因精确并集/子瓦片裁剪与 Split-K 调度开销为 `1.669 ms`（`v0.1.2` 为 `1.539 ms`，但仍达 **5.13×** vs `gsplat 1.6.0`，且真实 Mip-NeRF 360 2DGS 全面提速）；`3DGS Rasterizer` `c=3 / c=4` 前向分别由 `0.143 / 0.146 ms` 降至 `0.134 / 0.135 ms`；`1M @ 1080p`（`ts=16`）压缩推理全面突破 `1,000+ FPS`（`0.982 / 0.935 / 0.937 ms`）。
+
 ## [0.1.2] - 2026-12-10
 
 ### 新增

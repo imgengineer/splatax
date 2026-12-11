@@ -28,6 +28,13 @@
 
 ## 更新动态
 
+### v0.1.3
+
+- **Pallas Mosaic GPU 剔除、排序、调度与 Split-K 反向优化**：收紧二维高斯可见性边界框与视锥/AccuTile 剔除，新增可见原语压缩（`compact_vis`）、融合 2DGS 二次型、3DGS 2-edge 子瓦片椭圆剔除、2DGS 精确不相交双区间 `E_3d ∪ D_2d` AccuTile 并集与投影四边形 4-edge 子瓦片精裁；引入门控 OneSweep 基数排序、32 桶 LPT 瓦片调度，以及覆盖 3DGS（含融合 `tile_size=8`）、2DGS 与 Eval3D 的 checkpointed Split-K 反向光栅化（复用共享 Split-K MLIR 辅助函数）。
+- **2DGS/3DGS 推理惰性尾填充与零拷贝 `libpng16` 流式 PNG 解码**：在 `rasterization()` 与 `rasterization_2dgs()` 的默认/推理 Pallas 路径开启延迟尾掩码、`uint16` 瓦片排序键与 `compact_vis`（`with_lidar` 保持显式尾掩码，访问 `meta` 时按需恢复标准契约），并启用 Blackwell 96 MB L2 `radii` 跳过阈值；`splatax.data` 通过按需 `ctypes` 绑定直接调用系统 `libpng16` 零拷贝解码非交错 8 位 RGB PNG（释放 GIL，其他格式自动回退 Pillow），并将默认 Grain 流式加载参数调优为 `num_threads=4`、`prefetch_buffer_size=12`。
+- **`v0.1.3` RTX 5090 全量 70 组评测与质量提升**：在同一台 RTX 5090 的 140 组 Mip-NeRF 360 评测中，63 次有效 30k 运行纯训练总耗时由 `v0.1.2` 的 `2.57 h` 降至 **`2.05 h`**（较 `gsplat 1.6.0` 的 `6.52 h` 加速 **3.17×**，较 `v0.1.2` 降 **20.1% / 1.25×**；全部 70 组共 **`2.35 h`**）：默认 3DGS 降至 `1m55s`（**3.47×**）/ `3.05 GB`（`-33.8%`）/ 验证渲染 `1.10 ms/张`（**5.91×**），2DGS 无正则化降至 `131.4 s`（**3.39×** vs `gsplat 1.6.0`，`29.05 dB`）；微基准中 `3dgs` `step=3001` 降至 `1.407 ms`（`711/s`，**3.79×**），`1M @ 1080p`（`ts=16`）压缩推理全面突破 `1,000+ FPS`（`0.935–0.982 ms`）。
+- **缺陷修复与工程完善**：修复 `infer_rasterize_macro16_pallas`（`tile_size=8`）SoA 分支 `_mlir_eval_pixel_pair` 的 `sig0` 参数错位问题；扩充核心、场景、数据与训练分支覆盖测试，清理未使用内部辅助函数，现代化 Python 3.12 lint/类型注解并在 CI 中新增 `mypy` 检查。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+
 ### v0.1.2
 
 - **逐位可复现的 3DGS 梯度（`deterministic=True`）**：`rasterization()`、`rasterize_to_pixels()`、`TrainConfig`、`splatax-train` 与 `examples/simple_trainer.py` 新增确定性模式，Pallas 光栅化反向以分段缓冲区与固定顺序归约替代浮点原子加法（RTX 5090 上 300k 高斯 @ 720p 单步仅增耗约 8%），覆盖多相机、`pose_opt`、`ppisp`、`absgrad` 及配合 XLA 确定性选项的深度损失；同时相机梯度与融合 L1+SSIM 损失在默认模式下也不再依赖原子加法顺序。
@@ -101,11 +108,11 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 
 `splatax` 的渲染结果与 `gsplat 1.6.0` 保持数值一致：在 300k 高斯、720p 分辨率下，前向 **RGB MAE 为 `6.3e-8`**、**Alpha MAE 为 `1.1e-9`**；Pallas Mosaic GPU、CuTe DSL 与 Pure JAX 三套后端之间亦持续进行交叉验证。
 
-以下 Mip-NeRF 360 端到端结果均在**同一台空闲的 NVIDIA GeForce RTX 5090**（`sm_120a`）上按相同协议测得。对比双方为 **`splatax main`**（`v0.1.2` 之后的最新主干，当前最新正式发布标签仍为 `v0.1.2`；`Python 3.12`、`jax[cuda13] >= 0.12.1`、`flax >= 0.12.12`、`nvidia-cutlass-dsl[cu13] >= 4.9.0`，`SPLATAX_BACKEND=pallas`，非确定性快速默认模式 `deterministic=False`，即独立的 **Pallas Mosaic GPU** 后端）与 **`gsplat 1.6.0`**（PyTorch `2.15.0+cu132`、CUDA `fused-ssim==1.0.0`、`Adam(..., fused=True)`、`packed=False`、`cache_images=False`、`num_workers=4`、无损 `images_{f}_png`）：
+以下 Mip-NeRF 360 端到端结果均在**同一台空闲的 NVIDIA GeForce RTX 5090**（`sm_120a`）上按相同协议测得。对比双方为 **`splatax v0.1.3`**（`Python 3.12`、`jax[cuda13] >= 0.12.1`、`flax >= 0.12.12`、`nvidia-cutlass-dsl[cu13] >= 4.9.0`，`SPLATAX_BACKEND=pallas`，非确定性快速默认模式 `deterministic=False`，即独立的 **Pallas Mosaic GPU** 后端）与 **`gsplat 1.6.0`**（PyTorch `2.15.0+cu132`、CUDA `fused-ssim==1.0.0`、`Adam(..., fused=True)`、`packed=False`、`cache_images=False`、`num_workers=4`、无损 `images_{f}_png`）：
 
 ### Mip-NeRF 360 端到端评估（7 个场景均值，同一 RTX 5090）
 
-评测使用独立脚本 [examples/benchmarks/eval_m360.py](examples/benchmarks/eval_m360.py)，覆盖全部 7 个标准场景（`bicycle`、`bonsai`、`counter`、`garden`、`kitchen`、`room`、`stump`；LPIPS 使用预训练 AlexNet，训练与评估在相互隔离的进程中执行），双方各 70 组，共 **140 组**。在 63 次有效的 30k 步运行中，纯训练总耗时为 **`2.05 h`，`gsplat 1.6.0` 为 `6.52 h`（总体加速 3.17×）**（`splatax` 全部 70 组共 `2.35 h`）；30k 步默认 3DGS 的峰值显存较 `gsplat 1.6.0` 降低 **33.8%**，较 Inria 3DGS 降低 **65.9%**。`splatax main` 全部 70 组均来自同一次 `v0.1.2` 之后的全量评测归档（含 Pallas 剔除/调度/Split-K 反向、2DGS/3DGS 推理惰性尾填充与 `compact_vis`、以及 `libpng16` 流式 PNG 解码优化）；全部 10 组配置的分场景明细与版本演进见 **[docs/eval.md](docs/eval.md)**。
+评测使用独立脚本 [examples/benchmarks/eval_m360.py](examples/benchmarks/eval_m360.py)，覆盖全部 7 个标准场景（`bicycle`、`bonsai`、`counter`、`garden`、`kitchen`、`room`、`stump`；LPIPS 使用预训练 AlexNet，训练与评估在相互隔离的进程中执行），双方各 70 组，共 **140 组**。在 63 次有效的 30k 步运行中，纯训练总耗时为 **`2.05 h`，`gsplat 1.6.0` 为 `6.52 h`（总体加速 3.17×）**（`splatax` 全部 70 组共 `2.35 h`，较 `v0.1.2` 减少 `19.1%`）；30k 步默认 3DGS 的峰值显存较 `gsplat 1.6.0` 降低 **33.8%**，较 Inria 3DGS 降低 **65.9%**。全部 10 组配置的分场景明细与 `v0.1.1 → v0.1.2 → v0.1.3` 版本演进见 **[docs/eval.md](docs/eval.md)**。
 
 #### 3DGS 默认配置（7k 与 30k）
 
@@ -113,10 +120,10 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` *(TITAN RTX, 历史 JPG)* | 27.23 | 0.829 | 0.204 | 7.73 | 6m06s | 2.37 | — |
 | `gsplat 1.6.0-7k` *(RTX 5090, PNG)* | **27.48** | **0.841** | **0.186** | 3.54 | 1m12s *(72.4 s)* | 2.34 | — |
-| **`splatax main-7k`** *(RTX 5090, PNG)* | 27.24 | 0.839 | 0.194 | **2.15** *(-39.3%)* | **0m27s *(2.67×)*** | 2.07 | **0.90** |
+| **`splatax v0.1.3-7k`** *(RTX 5090, PNG)* | 27.24 | 0.839 | 0.194 | **2.15** *(-39.3%)* | **0m27s *(2.67×)*** | 2.07 | **0.90** |
 | `inria-30k` *(TITAN RTX, 历史 JPG)* | 28.95 | 0.870 | 0.138 | 8.95 | 37m13s | 3.19 | — |
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.25** | **0.879** | **0.124** | 4.61 | 6m39s *(399.3 s)* | 3.08 | 6.52 |
-| **`splatax main-30k`** *(RTX 5090, PNG)* | 29.10 | 0.878 | 0.130 | **3.05** *(-33.8%)* | **1m55s *(3.47×)*** | 2.80 | **1.10** *(5.91×)* |
+| **`splatax v0.1.3-30k`** *(RTX 5090, PNG)* | 29.10 | 0.878 | 0.130 | **3.05** *(-33.8%)* | **1m55s *(3.47×)*** | 2.80 | **1.10** *(5.91×)* |
 
 #### 特性消融（Feature Ablation，30k，同一 RTX 5090，对照 `gsplat 1.6.0`）
 
@@ -137,36 +144,36 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | No Regularization | `inria-30k` *(RTX 4090, 历史 JPG)* | 28.73 | 0.860 | 0.148 | 3.73 | 22m16s | — |
 | No Regularization | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | 29.04 | 0.871 | **0.133** | 3.44 | 7m26s *(446.2 s)* | — |
-| **No Regularization** | **`splatax main-30k`** *(RTX 5090, PNG)* | **29.05** | **0.875** | 0.134 | **2.67** *(-22.5%)* | **2m11s *(3.39×)*** | **1.49** |
+| **No Regularization** | **`splatax v0.1.3-30k`** *(RTX 5090, PNG)* | **29.05** | **0.875** | 0.134 | **2.67** *(-22.5%)* | **2m11s *(3.39×)*** | **1.49** |
 | Normal + Distortion Reg | `inria-30k` *(RTX 4090, 历史 JPG)* | 28.05 | 0.848 | 0.186 | 3.76 | 22m06s | — |
 | Normal + Distortion Reg | `gsplat 1.6.0-30k` *(RTX 5090, PNG)*\* | 8.54\* | 0.022\* | 0.976\* | 1.61\* | 4m29s\* | — |
-| **Normal + Distortion Reg** | **`splatax main-30k`** *(RTX 5090, PNG)* | **28.75** | **0.871** | **0.138** | **2.76** | **2m31s *(151.0 s)*** | **1.49** |
+| **Normal + Distortion Reg** | **`splatax v0.1.3-30k`** *(RTX 5090, PNG)* | **28.75** | **0.871** | **0.138** | **2.76** | **2m31s *(151.0 s)*** | **1.49** |
 
 > \* `gsplat 1.6.0` 在启用 `--normal_loss --dist_loss` 时，7 个场景均在第 1,000–2,000 步之间发散至 `5.70–11.41 dB`（此时两项损失的权重仍为 `0.0`）；相同环境下 `2dgs_noreg` 正常收敛。
 
 ### 端到端 `Trainer` 单步训练耗时（1280×720，同一 RTX 5090）
 
-| 模式与场景规模 | 训练阶段 | `gsplat 1.6.0` (`med`) | Pallas v0.1.2 (`min / med`) | CuTe v0.1.2 (`med`) | Pallas 加速比 |
+| 模式与场景规模 | 训练阶段 | `gsplat 1.6.0` (`med`) | Pallas v0.1.3 (`min / med`) | CuTe v0.1.3 (`med`) | Pallas 加速比 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `2dgs`（100k 高斯面元） | `step=6` (SH0)\* | `8.571 ms` (117/s) | **`2.069 / 2.156 ms`** (464/s) | `3.109 ms` (322/s) | **3.98×** |
-| `2dgs`（100k 高斯面元） | `step=3001` (SH3 稳态) | `8.559 ms` (117/s) | **`1.485 / 1.539 ms`** (650/s) | `2.045 ms` (489/s) | **5.56×** |
-| `3dgs`（300k 高斯点） | `step=6` (SH0)\* | `5.295 ms` (189/s) | **`1.660 / 1.705 ms`** (587/s) | `1.887 ms` (530/s) | **3.11×** |
-| `3dgs`（300k 高斯点） | `step=3001` (SH3 稳态) | `5.328 ms` (188/s) | **`1.431 / 1.461 ms`** (685/s) | `1.602 ms` (624/s) | **3.65×** |
-| `3dgut / Eval3D`（100k） | `step=6` (SH0)\* | `7.362 ms` (136/s) | **`2.234 / 2.375 ms`** (421/s) | `3.712 ms` (269/s) | **3.10×** |
-| `3dgut / Eval3D`（100k） | `step=3001` (SH3 稳态) | `7.379 ms` (136/s) | **`1.518 / 1.673 ms`** (598/s) | `2.268 ms` (441/s) | **4.41×** |
+| `2dgs`（100k 高斯面元） | `step=6` (SH0)\* | `8.571 ms` (117/s) | **`2.040 / 2.111 ms`** (474/s) | `3.120 ms` (321/s) | **4.06×** |
+| `2dgs`（100k 高斯面元） | `step=3001` (SH3 稳态) | `8.559 ms` (117/s) | **`1.594 / 1.669 ms`** (599/s) | `2.073 ms` (482/s) | **5.13×** |
+| `3dgs`（300k 高斯点） | `step=6` (SH0)\* | `5.295 ms` (189/s) | **`1.641 / 1.708 ms`** (585/s) | `1.943 ms` (515/s) | **3.10×** |
+| `3dgs`（300k 高斯点） | `step=3001` (SH3 稳态) | `5.328 ms` (188/s) | **`1.374 / 1.407 ms`** (711/s) | `1.593 ms` (628/s) | **3.79×** |
+| `3dgut / Eval3D`（100k） | `step=6` (SH0)\* | `7.362 ms` (136/s) | **`2.175 / 2.255 ms`** (443/s) | `3.748 ms` (267/s) | **3.26×** |
+| `3dgut / Eval3D`（100k） | `step=3001` (SH3 稳态) | `7.379 ms` (136/s) | **`1.622 / 1.679 ms`** (596/s) | `2.278 ms` (439/s) | **4.39×** |
 
-> \* 在 `step=6` 时，`adam_bias_correction=True`（`t=7`）使早期有效学习率缩放约 `0.16×`，合成场景中的高斯在预热阶段收缩较慢，保留的相交对更多；相较 `v0.1.1`，Pallas Mosaic GPU 在全部 6 项训练步配置上均进一步提速（`2dgs` 提速 `1.27×–1.40×`，`3dgut` 提速 `1.24×–1.43×`，`3dgs step=3001` 由 `1.499 ms` 降至 `1.461 ms`）。
+> \* 在 `step=6` 时，`adam_bias_correction=True`（`t=7`）使早期有效学习率缩放约 `0.16×`，合成场景中的高斯在预热阶段收缩较慢，保留的相交对更多；相较 `v0.1.2`，Pallas 在 `3dgs step=3001`（`1.461 → 1.407 ms`）、`2dgs step=6`（`2.156 → 2.111 ms`）与 `3dgut step=6`（`2.375 → 2.255 ms`）继续提速，`2dgs step=3001` 在 100k 均匀合成场景上因精确并集/子瓦片裁剪与 Split-K 调度开销测得 `1.669 ms`（仍达 `gsplat 1.6.0` 的 **5.13×**，真实 Mip-NeRF 360 上 `2dgs_noreg` 由 `162.3 s` 降至 `131.4 s`）。
 
 ### 核心算子微基准测试（300k 高斯、720p、`4.17M` 相交对，同一 RTX 5090）
 
-| 算子与工作负载 | `gsplat 1.6.0` | Pallas v0.1.2 | CuTe v0.1.2 | vs `gsplat 1.6` |
+| 算子与工作负载 | `gsplat 1.6.0` | Pallas v0.1.3 | CuTe v0.1.3 | vs `gsplat 1.6` |
 | :--- | ---: | ---: | ---: | ---: |
-| `SH3`（`300k`）· 前向 / 前+反向 | **`0.025`** / `0.150 ms` | `0.041` / **`0.123 ms`** | `0.071 / 0.154 ms` | `0.61×` / **1.22×** |
-| `3DGS Rasterizer`（`c=3`）· 前向 / 前+反向 | `0.204 / 1.141 ms` | **`0.143 / 0.378 ms`** | `0.193 / 0.437 ms` | **1.42× / 3.02×** |
-| `3DGS Rasterizer`（`c=4`）· 前向 / 前+反向 | `0.215 / 1.232 ms` | **`0.146 / 0.398 ms`** | `0.198 / 0.467 ms` | **1.47× / 3.09×** |
-| `isect_tiles`（`4.17M` 相交对）· `med` | `0.361 ms` | **`0.195 ms`** | `0.198 ms` | **1.85×** |
-| `Fused L1+SSIM`（`720p`, `f32 / u8`）· `med` | `0.280 ms` / — | **`0.111`** / `0.124 ms` | `0.114` / **`0.115 ms`** | **2.53×** |
-| `Fused L1+SSIM`（`1080p`, `f32 / u8`）· `med` | `0.657 ms` / — | `0.198 / 0.200 ms` | **`0.189 / 0.187 ms`** | **3.32×** |
+| `SH3`（`300k`）· 前向 / 前+反向 | **`0.025`** / `0.150 ms` | `0.040` / **`0.124 ms`** | `0.066 / 0.153 ms` | `0.63×` / **1.21×** |
+| `3DGS Rasterizer`（`c=3`）· 前向 / 前+反向 | `0.204 / 1.141 ms` | **`0.134 / 0.378 ms`** | `0.182 / 0.429 ms` | **1.52× / 3.02×** |
+| `3DGS Rasterizer`（`c=4`）· 前向 / 前+反向 | `0.215 / 1.232 ms` | **`0.135 / 0.405 ms`** | `0.185 / 0.455 ms` | **1.60× / 3.04×** |
+| `isect_tiles`（`4.17M` 相交对）· `med` | `0.361 ms` | `0.200 ms` | **`0.194 ms`** | **1.80×** |
+| `Fused L1+SSIM`（`720p`, `f32 / u8`）· `med` | `0.280 ms` / — | **`0.110 / 0.110 ms`** | `0.118 / 0.112 ms` | **2.53×** |
+| `Fused L1+SSIM`（`1080p`, `f32 / u8`）· `med` | `0.657 ms` / — | **`0.197 / 0.200 ms`** | `0.214 / 0.203 ms` | **3.34×** |
 
 训练、可复现基准测试与内置性能剖析工具的运行方式如下：
 
@@ -289,23 +296,23 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 
 | 场景与分辨率（RTX 5090） | 后端 | `none` (FP16 SH3) | `32b` (32 B/Gaussian) | `16b` (16 B/Gaussian) |
 | :--- | :--- | ---: | ---: | ---: |
-| `300k` · 1280×720 (`ts=16`) | `pallas` | **0.333 ms (3,006 FPS)** | **0.333 ms (3,001 FPS)** | **0.328 ms (3,053 FPS)** |
-| `300k` · 1280×720 (`ts=16`) | `cute` | 0.358 ms (2,795 FPS) | 0.347 ms (2,880 FPS) | 0.345 ms (2,896 FPS) |
+| `300k` · 1280×720 (`ts=16`) | `pallas` | **0.342 ms (2,926 FPS)** | **0.329 ms (3,036 FPS)** | **0.329 ms (3,039 FPS)** |
+| `300k` · 1280×720 (`ts=16`) | `cute` | 0.366 ms (2,731 FPS) | 0.352 ms (2,843 FPS) | 0.359 ms (2,784 FPS) |
 | `300k` · 1280×720 (`ts=16`) | `gsplat 1.6` | 0.347 ms (2,883 FPS) | 0.345 ms (2,899 FPS) | 0.342 ms (2,925 FPS) |
-| `300k` · 1920×1080 (`ts=16`) | `pallas` | 0.472 ms (2,119 FPS) | 0.461 ms (2,167 FPS) | 0.458 ms (2,183 FPS) |
-| `300k` · 1920×1080 (`ts=16`) | `cute` | 0.512 ms (1,955 FPS) | 0.496 ms (2,015 FPS) | 0.496 ms (2,015 FPS) |
+| `300k` · 1920×1080 (`ts=16`) | `pallas` | 0.471 ms (2,124 FPS) | 0.456 ms (2,191 FPS) | 0.454 ms (2,202 FPS) |
+| `300k` · 1920×1080 (`ts=16`) | `cute` | 0.514 ms (1,947 FPS) | 0.497 ms (2,011 FPS) | 0.494 ms (2,025 FPS) |
 | `300k` · 1920×1080 (`ts=16`) | `gsplat 1.6` | **0.395 ms (2,529 FPS)** | **0.393 ms (2,547 FPS)** | **0.391 ms (2,558 FPS)** |
-| `1M` · 1280×720 (`ts=16`) | `pallas` | **0.632 ms (1,583 FPS)** | **0.601 ms (1,665 FPS)** | **0.590 ms (1,696 FPS)** |
-| `1M` · 1280×720 (`ts=16`) | `cute` | 0.652 ms (1,534 FPS) | 0.607 ms (1,647 FPS) | 0.600 ms (1,666 FPS) |
+| `1M` · 1280×720 (`ts=16`) | `pallas` | **0.622 ms (1,607 FPS)** | **0.597 ms (1,676 FPS)** | **0.588 ms (1,702 FPS)** |
+| `1M` · 1280×720 (`ts=16`) | `cute` | 0.640 ms (1,562 FPS) | 0.604 ms (1,657 FPS) | 0.597 ms (1,675 FPS) |
 | `1M` · 1280×720 (`ts=16`) | `gsplat 1.6` | 0.817 ms (1,224 FPS) | 0.783 ms (1,277 FPS) | 0.763 ms (1,311 FPS) |
-| `1M` · 1280×720 (`ts=8`) | `pallas` | **0.619 ms (1,615 FPS)** | 0.583 ms (1,714 FPS) | 0.569 ms (1,759 FPS) |
-| `1M` · 1280×720 (`ts=8`) | `cute` | 0.636 ms (1,571 FPS) | 0.600 ms (1,666 FPS) | 0.591 ms (1,691 FPS) |
+| `1M` · 1280×720 (`ts=8`) | `pallas` | **0.617 ms (1,622 FPS)** | 0.581 ms (1,721 FPS) | 0.574 ms (1,741 FPS) |
+| `1M` · 1280×720 (`ts=8`) | `cute` | 0.629 ms (1,590 FPS) | 0.594 ms (1,683 FPS) | 0.582 ms (1,718 FPS) |
 | `1M` · 1280×720 (`ts=8`) | `gsplat 1.6` | 0.626 ms (1,598 FPS) | **0.580 ms (1,726 FPS)** | **0.557 ms (1,794 FPS)** |
-| `1M` · 1920×1080 (`ts=8`) | `pallas` | 0.987 ms (1,013 FPS) | 0.975 ms (1,025 FPS) | 0.938 ms (1,066 FPS) |
-| `1M` · 1920×1080 (`ts=8`) | `cute` | 1.081 ms (925 FPS) | 1.000 ms (1,000 FPS) | 0.987 ms (1,014 FPS) |
+| `1M` · 1920×1080 (`ts=8`) | `pallas` | 0.926 ms (1,080 FPS) | 0.900 ms (1,111 FPS) | 0.889 ms (1,125 FPS) |
+| `1M` · 1920×1080 (`ts=8`) | `cute` | 1.037 ms (964 FPS) | 1.031 ms (970 FPS) | 0.992 ms (1,008 FPS) |
 | `1M` · 1920×1080 (`ts=8`) | `gsplat 1.6` | **0.898 ms (1,114 FPS)** | **0.856 ms (1,168 FPS)** | **0.843 ms (1,186 FPS)** |
 
-> 全部 8 组分辨率 / `tile_size` 组合的结果，以及 `gsplat 1.6.0` `rasterization()` 基线（`1M@1080p` 下为 `269 FPS`，`splatax` 加速 **3.77×**），见 [docs/source/tests/profile.rst](docs/source/tests/profile.rst)。
+> 全部 8 组分辨率 / `tile_size` 组合的结果（含 `1M@1080p` `ts=16` 下 Pallas 全部领先 `gsplat 1.6.0` 的 `1,018–1,069 FPS`），以及 `gsplat 1.6.0` `rasterization()` 基线（`1M@1080p` 下为 `269 FPS`，`splatax` `ts=8` 最高加速 **4.19×**），见 [docs/source/tests/profile.rst](docs/source/tests/profile.rst)。
 
 ## 架构总览与测试
 

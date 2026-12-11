@@ -35,7 +35,7 @@ and is compatible with ``gsplat 1.6.0``. Key features:
   ``SPLATAX_BACKEND=auto|pallas|cute|jax`` environment variable.
 
 * **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
-  30k steps, lossless PNG), ``splatax main`` (post-``v0.1.2``, Pallas backend) trains **3.17× faster
+  30k steps, lossless PNG), ``splatax v0.1.3`` (Pallas backend) trains **3.17× faster
   overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam; **2.05 h vs. 6.52 h** of pure
   training time across 63 valid runs). The default 3DGS configuration reaches
   **29.10 dB PSNR / 0.878 SSIM** in **1m55s** (**3.47×**) at
@@ -43,12 +43,12 @@ and is compatible with ``gsplat 1.6.0``. Key features:
   Inria 3DGS's 8.95 GB), while ``mcmc (3M)`` reaches **29.97 dB / 0.895 SSIM**. See
   :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
 
-* **Zero-Unpack Compressed Inference (1,750+ FPS)**: ``GaussianInferenceScene`` and
+* **Zero-Unpack Compressed Inference (1,740+ FPS)**: ``GaussianInferenceScene`` and
   ``GaussianInferenceRenderer`` decode FP16 / ``32b`` / ``16b`` YCoCg SH3 bitstreams
   directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL, reaching
-  **1,665–1,759 FPS** (Pallas) and **1,647–1,691 FPS** (CuTe) at 1M Gaussians @ 720p on
-  RTX 5090 (up to **3.7×** faster than ``gsplat 1.6.0`` ``rasterization()``). See
-  :doc:`examples/large_scale` and :doc:`tests/profile`.
+  **1,676–1,741 FPS** (Pallas) and **1,657–1,718 FPS** (CuTe) at 1M Gaussians @ 720p on
+  RTX 5090 (up to **3.62×** faster than ``gsplat 1.6.0`` ``rasterization()``, and up to
+  **4.19×** at 1080p). See :doc:`examples/large_scale` and :doc:`tests/profile`.
 
 * **Sensor & Modality Coverage**: Supports **3DGS** (:cite:p:`kerbl3Dgaussians`),
   **2DGS** surfels (:cite:p:`huang20242dgs`), **AbsGS** (:cite:p:`ye2024absgs`),

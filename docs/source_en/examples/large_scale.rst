@@ -19,9 +19,9 @@ Architecture Highlights
 * **Two-Level Hierarchical Culling**: With ``tile_size=8``, ``splatax`` activates a
   two-level ``16x16`` macro-tile → ``4x(8x8)`` sub-tile exact convex quadratic culler
   with per-warp early exit and emits FP16 RGBT frames directly.
-* **1,750+ FPS Throughput**: On an NVIDIA RTX 5090 at 1M Gaussians @ 720p (``32b`` / ``16b``
-  SH3), ``GaussianInferenceRenderer`` reaches **1,665 / 1,696 FPS** (``tile_size=16``) and
-  **1,714 / 1,759 FPS** (``tile_size=8``) on Pallas Mosaic GPU—well ahead of same-GPU
+* **1,740+ FPS Throughput**: On an NVIDIA RTX 5090 at 1M Gaussians @ 720p (``32b`` / ``16b``
+  SH3), ``GaussianInferenceRenderer`` reaches **1,676 / 1,702 FPS** (``tile_size=16``) and
+  **1,721 / 1,741 FPS** (``tile_size=8``) on Pallas Mosaic GPU—well ahead of same-GPU
   ``gsplat 1.6.0`` ``GaussianInferenceRenderer`` at ``tile_size=16`` (1,277 / 1,311 FPS) and close
   to parity at ``tile_size=8`` (1,726 / 1,794 FPS). See
   :doc:`../tests/profile` for the full resolution and compression breakdown.
