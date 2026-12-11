@@ -2041,16 +2041,16 @@ def infer_rasterize_macro16_pallas(
                                             g0,
                                             b0,
                                             T0,
+                                            sig0,
                                             al1,
                                             r1,
                                             g1,
                                             b1,
                                             T1,
-                                            sig0,
                                             sig1,
                                             op_k,
                                             _load_soa_rgb,
-                                            use_f16x2=output_rgbt_f16,
+                                            use_f16x2=out_f16,
                                         )
                                         scf.yield_([next_rem, *p_res])
 
