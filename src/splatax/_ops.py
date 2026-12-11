@@ -1590,6 +1590,7 @@ def rasterize_to_pixels(
     _det_perm: Any = None,
     _compact_vis: tuple[Array, Array] | None = None,
     _radii: Array | None = None,
+    _skip_invisible_zero: bool = False,
 ) -> tuple[Array, Array]:
     """Rasterize projected 3D Gaussians into images by tile-based alpha compositing.
 
@@ -1643,6 +1644,9 @@ def rasterize_to_pixels(
             ``flatten_ids`` stores ascending compact visible indices.
         _radii: Internal. Optional projected radii used on the Pallas backend to skip culled
             entries during uncompacted AoS attribute packing.
+        _skip_invisible_zero: Internal. When ``True``, skip zero-initializing wide backward
+            gradient buffers on 32-row warps where all entries have ``radii <= 0`` (only safe when
+            every downstream consumer masks those buffers on ``radii > 0``).
 
     Returns:
         ``(render_colors, render_alphas)`` of shapes ``(..., C, image_height, image_width, D)``
@@ -1676,6 +1680,7 @@ def rasterize_to_pixels(
             det_perm=_det_perm,
             compact_vis=_compact_vis,
             radii=_radii,
+            skip_invisible_zero=_skip_invisible_zero,
         )
     if deterministic:
         _require_deterministic_fallback("rasterize_to_pixels")
@@ -2281,6 +2286,8 @@ def rasterize_to_pixels_2dgs(
     _pair_count: Array | None = None,
     _compact_vis: tuple[Array, Array] | None = None,
     _radii: Array | None = None,
+    _skip_invisible_zero: bool = False,
+    _skip_aux_outputs: bool = False,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Rasterize 2D Gaussian surfels (2DGS) into images by tile-based alpha compositing.
 
@@ -2321,6 +2328,10 @@ def rasterize_to_pixels_2dgs(
         _pair_count: Internal; see :func:`rasterize_to_pixels`.
         _compact_vis: Internal; see :func:`rasterize_to_pixels`.
         _radii: Internal; see :func:`rasterize_to_pixels`.
+        _skip_invisible_zero: Internal; see :func:`rasterize_to_pixels`.
+        _skip_aux_outputs: Internal. When ``True`` on the fused Pallas path, omit accumulating
+            rendered normal and median-depth outputs (and normal Split-K checkpoints) to reduce
+            forward register pressure when only color/alpha are consumed.
 
     Returns:
         ``(render_colors, render_alphas, render_normals, render_distort, render_median)`` with
@@ -2357,6 +2368,8 @@ def rasterize_to_pixels_2dgs(
             pair_count=_pair_count,
             compact_vis=_compact_vis,
             radii=_radii,
+            skip_invisible_zero=_skip_invisible_zero,
+            skip_aux_outputs=_skip_aux_outputs,
         )
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
         from .kernels.rasterize_2dgs import rasterize_2dgs_cute

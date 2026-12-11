@@ -532,6 +532,192 @@ def mgpu_zero_buffers(sizes: Sequence[int]) -> tuple[Array, ...]:
     return (res,) if not isinstance(res, tuple) else tuple(res)
 
 
+def mgpu_zero_buffers_warp32(
+    sizes: Sequence[int],
+    row_mults: Sequence[int],
+    radii_1d: Array,
+    n_rows: int,
+) -> tuple[Array, ...]:
+    """Zero 1D ``float32`` buffers using warp-level 32-row visibility gating (0 SMEM, 0 barriers).
+
+    ``row_mults[i]`` selects the contract for buffer ``i``:
+    - ``> 0``: per-row buffer of ``n_rows * m`` floats; zeroed with 128B-aligned streaming vector
+      stores only for 32-row warps containing at least one Gaussian with ``rx > 0 and ry > 0``.
+    - ``< 0``: per-row buffer of ``n_rows * (-m)`` floats; always zeroed densely.
+    - ``== 0``: small auxiliary buffer (e.g. background gradients or size-1 placeholder); zeroed by
+      CTA 0.
+    """
+    sizes_t = tuple(int(s) for s in sizes)
+    mults_t = tuple(int(m) for m in row_mults)
+    if not sizes_t:
+        return ()
+    use_v8 = _is_blackwell()
+    vec = 8 if use_v8 else 4
+    vec_shift = 3 if use_v8 else 2
+    has_tail_rows = (n_rows % 32) != 0
+
+    def kernel(rad_ref, *out_refs):
+        @plgpu.inline_mgpu(
+            arg_types=(_REF_RO, *(_REF_WO for _ in sizes_t)),
+            return_type=(),
+        )
+        def _zero(ctx, rad_ir, *refs_ir):
+            del ctx
+            idx_ty = ir.IndexType.get()
+            i1 = ir.IntegerType.get_signless(1)
+            i32 = ir.IntegerType.get_signless(32)
+            i64 = ir.IntegerType.get_signless(64)
+            f32 = ir.F32Type.get()
+            c0_i1 = arith.constant(i1, 0)
+            c0_i32 = arith.constant(i32, 0)
+            c32_i32 = arith.constant(i32, 32)
+            c_nrows = arith.constant(i32, n_rows)
+            z0 = arith.constant(f32, 0.0)
+            tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
+            warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
+            lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
+            w_global = arith.addi(arith.shli(bid_i32, arith.constant(i32, 3)), warp_i32)
+            w_base = arith.shli(w_global, arith.constant(i32, 5))
+            r_i32 = arith.addi(w_base, lane_i32)
+            in_r = arith.cmpi(arith.CmpIPredicate.slt, r_i32, c_nrows)
+            if_r = scf.IfOp(in_r, [i1], has_else=True)
+            with ir.InsertionPoint(if_r.then_block):
+                r2_i64 = arith.shli(arith.extsi(i64, r_i32), arith.constant(i64, 1))
+                rx, ry = _ptx_ld_global_v2_i32(rad_ir, r2_i64)
+                scf.yield_(
+                    [
+                        arith.andi(
+                            arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
+                            arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
+                        )
+                    ]
+                )
+            with ir.InsertionPoint(if_r.else_block):
+                scf.yield_([c0_i1])
+            any_vis = _ptx_vote_any(if_r.results[0])
+            full_warp = arith.cmpi(arith.CmpIPredicate.sle, arith.addi(w_base, c32_i32), c_nrows)
+            w_base_i64 = arith.extsi(i64, w_base)
+            c_vshift_i64 = arith.constant(i64, vec_shift)
+
+            def _emit_warp_zero(ref_ir: ir.Value, sz: int, mult_abs: int) -> None:
+                n_vecs = (32 * mult_abs) // vec
+                c_mult_i64 = arith.constant(i64, mult_abs)
+
+                def _emit_full() -> None:
+                    base_e_i64 = w_base_i64 if mult_abs == 1 else arith.muli(w_base_i64, c_mult_i64)
+                    for off_l in range(0, n_vecs, 32):
+                        rem_v = n_vecs - off_l
+
+                        def _emit_st(_off: int = off_l) -> None:
+                            lv = (
+                                lane_i32
+                                if _off == 0
+                                else arith.addi(lane_i32, arith.constant(i32, _off))
+                            )
+                            elem_i64 = arith.addi(
+                                base_e_i64, arith.shli(arith.extui(i64, lv), c_vshift_i64)
+                            )
+                            if use_v8:
+                                _ptx_st_global_cs_v8_f32(
+                                    z0, z0, z0, z0, z0, z0, z0, z0, ref_ir, elem_i64
+                                )
+                            else:
+                                _ptx_st_global_cs_v4_f32(z0, z0, z0, z0, ref_ir, elem_i64)
+
+                        if rem_v >= 32:
+                            _emit_st()
+                        else:
+                            if_lv = scf.IfOp(
+                                arith.cmpi(
+                                    arith.CmpIPredicate.slt, lane_i32, arith.constant(i32, rem_v)
+                                )
+                            )
+                            with ir.InsertionPoint(if_lv.then_block):
+                                _emit_st()
+                                scf.yield_([])
+
+                if has_tail_rows:
+                    if_fw = scf.IfOp(full_warp, has_else=True)
+                    with ir.InsertionPoint(if_fw.then_block):
+                        _emit_full()
+                        scf.yield_([])
+                    with ir.InsertionPoint(if_fw.else_block):
+                        base_e = arith.muli(w_base, arith.constant(i32, mult_abs))
+                        c_sz = arith.constant(i32, sz)
+                        for off_e in range(0, 32 * mult_abs, 32):
+                            ei = arith.addi(
+                                base_e,
+                                lane_i32
+                                if off_e == 0
+                                else arith.addi(lane_i32, arith.constant(i32, off_e)),
+                            )
+                            if_ei = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, ei, c_sz))
+                            with ir.InsertionPoint(if_ei.then_block):
+                                memref_d.store(z0, ref_ir, [arith.index_cast(idx_ty, ei)])
+                                scf.yield_([])
+                        scf.yield_([])
+                else:
+                    if_fw = scf.IfOp(full_warp)
+                    with ir.InsertionPoint(if_fw.then_block):
+                        _emit_full()
+                        scf.yield_([])
+
+            for ref_ir, sz, m in zip(refs_ir, sizes_t, mults_t, strict=True):
+                if m < 0:
+                    _emit_warp_zero(ref_ir, sz, -m)
+            if any(m > 0 for m in mults_t):
+                if_av = scf.IfOp(any_vis)
+                with ir.InsertionPoint(if_av.then_block):
+                    for ref_ir, sz, m in zip(refs_ir, sizes_t, mults_t, strict=True):
+                        if m > 0:
+                            _emit_warp_zero(ref_ir, sz, m)
+                    scf.yield_([])
+            if any(m == 0 for m in mults_t):
+                if_b0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, bid_i32, c0_i32))
+                with ir.InsertionPoint(if_b0.then_block):
+                    c256_i32 = arith.constant(i32, 256)
+                    for ref_ir, sz, m in zip(refs_ir, sizes_t, mults_t, strict=True):
+                        if m != 0:
+                            continue
+                        if sz <= 256:
+                            if_s = scf.IfOp(
+                                arith.cmpi(
+                                    arith.CmpIPredicate.slt, tid_i32, arith.constant(i32, sz)
+                                )
+                            )
+                            with ir.InsertionPoint(if_s.then_block):
+                                memref_d.store(z0, ref_ir, [arith.index_cast(idx_ty, tid_i32)])
+                                scf.yield_([])
+                        else:
+                            c_sz = arith.constant(i32, sz)
+                            w_op = scf.WhileOp([i32], [tid_i32])
+                            b_blk = w_op.before.blocks.append(i32)
+                            a_blk = w_op.after.blocks.append(i32)
+                            with ir.InsertionPoint(b_blk):
+                                scf.ConditionOp(
+                                    arith.cmpi(arith.CmpIPredicate.slt, b_blk.arguments[0], c_sz),
+                                    [b_blk.arguments[0]],
+                                )
+                            with ir.InsertionPoint(a_blk):
+                                cur_i = a_blk.arguments[0]
+                                memref_d.store(z0, ref_ir, [arith.index_cast(idx_ty, cur_i)])
+                                scf.yield_([arith.addi(cur_i, c256_i32)])
+                    scf.yield_([])
+
+        _zero(rad_ref, *out_refs)
+
+    res = mgpu_call(
+        kernel,
+        out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for sz in sizes_t),
+        grid=(max(pl.cdiv(n_rows, 256), 1),),
+        num_threads=2,
+        compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
+        pdl_launch=True,
+    )(radii_1d)
+    return (res,) if not isinstance(res, tuple) else tuple(res)
+
+
 def mgpu_load(
     ref: Any,
     idx: Array,
@@ -2629,8 +2815,14 @@ def _mlir_splitk_dispatch_bwd(
     split_max_ckpts: int,
     split_stride: int,
     n_isects: int,
+    total_tiles: int,
 ) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value, ir.Value]:
-    """Dispatch fixed-length interior checkpoint segments ahead of variable-length tile tails."""
+    """Dispatch variable-length LPT tile tails ahead of fixed-length interior checkpoint segments.
+
+    When forward checkpoints saturate ``split_max_ckpts``, any un-split heavy tile tail runs
+    first in descending LPT order while uniform ``split_stride`` interior chunks backfill behind
+    it, minimizing end-of-grid straggler makespan.
+    """
     idx_ty = ir.IndexType.get()
     i1 = ir.IntegerType.get_signless(1)
     i32 = ir.IntegerType.get_signless(32)
@@ -2638,32 +2830,34 @@ def _mlir_splitk_dispatch_bwd(
     c1_i1 = arith.constant(i1, 1)
     c0_i32 = arith.constant(i32, 0)
     cm1_i32 = arith.constant(i32, -1)
+    c_ntiles = arith.constant(i32, total_tiles)
     c_max_ck = arith.constant(i32, split_max_ckpts)
-    is_interior = arith.cmpi(arith.CmpIPredicate.slt, raw_bid_i32, c_max_ck)
-    if_int = scf.IfOp(is_interior, [i1, i32, i32, i32, i32], has_else=True)
-    with ir.InsertionPoint(if_int.then_block):
+    del splat_tg
+    is_tail = arith.cmpi(arith.CmpIPredicate.slt, raw_bid_i32, c_ntiles)
+    if_tail = scf.IfOp(is_tail, [i1, i32, i32, i32, i32], has_else=True)
+    with ir.InsertionPoint(if_tail.then_block):
+        tg_f = (
+            memref_d.load(to_ir, [arith.index_cast(idx_ty, raw_bid_i32)])
+            if to_ir is not None
+            else raw_bid_i32
+        )
+        ss_f = memref_d.load(tile_lseg_ro_ir, [arith.index_cast(idx_ty, tg_f)])
+        scf.yield_([c1_i1, tg_f, ss_f, arith.constant(i32, n_isects), cm1_i32])
+    with ir.InsertionPoint(if_tail.else_block):
+        ck_id = arith.subi(raw_bid_i32, c_ntiles)
         ck_tot = arith.minui(memref_d.load(ckpt_cnt_ro_ir, [arith.constant(idx_ty, 0)]), c_max_ck)
-        ck_ok = arith.cmpi(arith.CmpIPredicate.ult, raw_bid_i32, ck_tot)
+        ck_ok = arith.cmpi(arith.CmpIPredicate.ult, ck_id, ck_tot)
         if_cok = scf.IfOp(ck_ok, [i32, i32], has_else=True)
         with ir.InsertionPoint(if_cok.then_block):
-            ci2_i64 = arith.shli(arith.extui(i64, raw_bid_i32), arith.constant(i64, 1))
+            ci2_i64 = arith.shli(arith.extui(i64, ck_id), arith.constant(i64, 1))
             tg_c, se_c = _ptx_ld_global_v2_i32(ckpt_meta_ro_ir, ci2_i64)
             scf.yield_([tg_c, se_c])
         with ir.InsertionPoint(if_cok.else_block):
             scf.yield_([c0_i32, c0_i32])
         tg_ci, se_ci = if_cok.results[0], if_cok.results[1]
         ss_ci = arith.subi(se_ci, arith.constant(i32, split_stride))
-        scf.yield_([ck_ok, tg_ci, ss_ci, se_ci, raw_bid_i32])
-    with ir.InsertionPoint(if_int.else_block):
-        t_ord = arith.subi(raw_bid_i32, c_max_ck)
-        tg_f = (
-            memref_d.load(to_ir, [arith.index_cast(idx_ty, t_ord)])
-            if to_ir is not None
-            else splat_tg
-        )
-        ss_f = memref_d.load(tile_lseg_ro_ir, [arith.index_cast(idx_ty, tg_f)])
-        scf.yield_([c1_i1, tg_f, ss_f, arith.constant(i32, n_isects), cm1_i32])
-    r = list(if_int.results)
+        scf.yield_([ck_ok, tg_ci, ss_ci, se_ci, ck_id])
+    r = list(if_tail.results)
     return r[0], r[1], r[2], r[3], r[4]
 
 

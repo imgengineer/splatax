@@ -81,6 +81,7 @@ from ._mgpu import (
     mgpu_store,
     mgpu_warp_reduce_store_pack,
     mgpu_zero_buffers,
+    mgpu_zero_buffers_warp32,
     mgpu_zeros,
 )
 from ._vma import vary_outputs, vma_bwd, vma_fwd
@@ -581,6 +582,7 @@ def _backward_2dgs_pallas_fused(
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
     ckpt_has_dist: bool = False,
+    ckpt_has_nor: bool = True,
 ) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
     """Fused MLIR 8x8 quadrant 2DGS backward with SMEM cofactors, cp.async AoS & 2-barrier flush."""
     num_tiles_per_img = tw * th
@@ -596,7 +598,7 @@ def _backward_2dgs_pallas_fused(
     last_isect = max(n_isects - 1, 0)
     n_vecs = aos_stride // 4
     use_split = use_aos and split_state is not None and split_max_ckpts > 0 and n_isects > 0
-    n_ck_ch = 1 + cdim + 3 + (1 if ckpt_has_dist else 0)
+    n_ck_ch = 1 + cdim + (3 if ckpt_has_nor else 0) + (1 if ckpt_has_dist else 0)
 
     # Pass ONLY live read-only buffers to keep kernel parameter & 64-bit pointer pressure minimal.
     ro_arrays: list[Array] = [off_1d, fid_1d, ft_1d, ll_1d, v_rgb_1d]
@@ -739,6 +741,7 @@ def _backward_2dgs_pallas_fused(
                     split_max_ckpts,
                     split_stride,
                     n_isects,
+                    total_tiles,
                 )
                 if_act_cta = scf.IfOp(cta_active)
                 _cta_ir_stack.enter_context(ir.InsertionPoint(if_act_cta.then_block))
@@ -1229,7 +1232,7 @@ def _backward_2dgs_pallas_fused(
                         if has_normal_grad:
                             ch_want.extend(range(1 + cdim, 4 + cdim))
                         if distloss:
-                            ch_want.append(4 + cdim)
+                            ch_want.append(1 + cdim + (3 if ckpt_has_nor else 0))
                         lx_loc = arith.addi(wx, arith.andi(lane, arith.constant(i32, 7)))
                         ly0_loc = arith.addi(
                             wy, arith.shli(arith.shrui(lane, arith.constant(i32, 3)), c1_i32)
@@ -2210,17 +2213,21 @@ def _forward_2dgs_pallas_fused(
     tile_order_1d: Array | None = None,
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
+    compute_aux: bool = True,
 ) -> tuple[Array, ...]:
     """Fused 256-thread (1 pix/thread, 8x4 warp tile) 2DGS forward with cofactors & 64-GS cp.async."""
     pixels = n_imgs * height * width
     bwd_pixels = pixels if save_bwd_state else 1
+    aux_pixels = pixels if compute_aux else 1
     num_tiles_per_img = tw * th
     total_tiles = n_imgs * num_tiles_per_img
     chunk_sz = _FWD_CHUNK_2DGS if use_aos else _FWD_FUSED_SOA_CHUNK_2DGS
     use_split = split_max_ckpts > 0 and use_aos and save_bwd_state and n_isects > 0
     if use_split and (split_stride < chunk_sz or (split_stride & (split_stride - 1)) != 0):
         raise ValueError(f"split_stride must be a power of two >= {chunk_sz}, got {split_stride}")
-    n_ck_ch = 1 + cdim + 3 + (1 if distloss else 0)
+    n_med_st = 1 if compute_aux else 0
+    n_nor_st = 3 if compute_aux else 0
+    n_ck_ch = 1 + cdim + n_nor_st + (1 if distloss else 0)
     n_attr = 15 + cdim
     n_vecs = aos_stride // 4
     has_to = tile_order_1d is not None
@@ -2444,11 +2451,15 @@ def _forward_2dgs_pallas_fused(
                     )
                 end = arith.select(msk_ok, end, start)
 
-            # Per-pixel state: [T, last, alive, med, *(dist, awz if distloss), n0, n1, n2, *acc]
+            # Per-pixel state: [T, last, alive, *(med if compute_aux), *(dist, awz if distloss),
+            # *(n0, n1, n2 if compute_aux), *acc]
             n_dl_st = 2 if distloss else 0
-            pix_state_tys = [f32, i32, i1, f32, *([f32] * (n_dl_st + 3 + cdim))]
-            n_zeros = n_dl_st + 3 + cdim
-            init_p = [c1_f32, cm1_i32, in_p, c0_f32, *([c0_f32] * n_zeros)]
+            n_zeros = n_med_st + n_dl_st + n_nor_st + cdim
+            pix_state_tys = [f32, i32, i1, *([f32] * n_zeros)]
+            init_p = [c1_f32, cm1_i32, in_p, *([c0_f32] * n_zeros)]
+            dl_off_st = 3 + n_med_st
+            nor_off_st = dl_off_st + n_dl_st
+            acc_off_st = nor_off_st + n_nor_st
 
             if n_isects > 0:
                 has_work = arith.cmpi(arith.CmpIPredicate.slt, start, end)
@@ -2846,10 +2857,11 @@ def _forward_2dgs_pallas_fused(
                             k_idx = arith.index_cast(idx_ty, k_cur)
                             slot_k = arith.addi(cur_off_idx, k_idx) if use_aos else k_idx
                             pst = list(k_after.arguments[2:])
-                            cur_T, cur_last, cur_alive, cur_med = pst[:4]
-                            cur_dl = pst[4 : 4 + n_dl_st]
-                            cur_n = pst[4 + n_dl_st : 4 + n_dl_st + 3]
-                            cur_acc = pst[4 + n_dl_st + 3 :]
+                            cur_T, cur_last, cur_alive = pst[:3]
+                            cur_med = pst[3:4] if compute_aux else []
+                            cur_dl = pst[dl_off_st:nor_off_st]
+                            cur_n = pst[nor_off_st:acc_off_st]
+                            cur_acc = pst[acc_off_st:]
 
                             assert s_idx_ir is not None
                             g_k = memref_d.load(s_idx_ir, [slot_k])
@@ -2954,10 +2966,14 @@ def _forward_2dgs_pallas_fused(
                                                     acc_new.append(math_d.fma(fac, cv, cur_acc[c]))
                                                     if c == cdim - 1:
                                                         z_g = cv
-                                                n_new = [
-                                                    math_d.fma(fac, _ld_attr(12 + i), cur_n[i])
-                                                    for i in range(3)
-                                                ]
+                                                n_new = (
+                                                    [
+                                                        math_d.fma(fac, _ld_attr(12 + i), cur_n[i])
+                                                        for i in range(3)
+                                                    ]
+                                                    if compute_aux
+                                                    else []
+                                                )
                                                 if distloss:
                                                     cur_dist, cur_awz = cur_dl
                                                     fz = arith.mulf(fac, z_g)
@@ -2975,19 +2991,27 @@ def _forward_2dgs_pallas_fused(
                                                     dl_new = [dist_n, awz_n]
                                                 else:
                                                     dl_new = []
-                                                med_n = arith.select(
-                                                    arith.cmpf(
-                                                        arith.CmpFPredicate.OGT, cur_T, c05_f32
-                                                    ),
-                                                    z_g,
-                                                    cur_med,
+                                                med_new = (
+                                                    [
+                                                        arith.select(
+                                                            arith.cmpf(
+                                                                arith.CmpFPredicate.OGT,
+                                                                cur_T,
+                                                                c05_f32,
+                                                            ),
+                                                            z_g,
+                                                            cur_med[0],
+                                                        )
+                                                    ]
+                                                    if compute_aux
+                                                    else []
                                                 )
                                                 scf.yield_(
                                                     [
                                                         next_T,
                                                         arith.addi(batch_off, k_cur),
                                                         c1_i1,
-                                                        med_n,
+                                                        *med_new,
                                                         *dl_new,
                                                         *n_new,
                                                         *acc_new,
@@ -2999,7 +3023,7 @@ def _forward_2dgs_pallas_fused(
                                                         cur_T,
                                                         cur_last,
                                                         c0_i1,
-                                                        cur_med,
+                                                        *cur_med,
                                                         *cur_dl,
                                                         *cur_n,
                                                         *cur_acc,
@@ -3017,7 +3041,7 @@ def _forward_2dgs_pallas_fused(
                                 scf.yield_(list(if_al.results))
                             with ir.InsertionPoint(if_gk.else_block):
                                 scf.yield_(
-                                    [cur_T, cur_last, c0_i1, cur_med, *cur_dl, *cur_n, *cur_acc]
+                                    [cur_T, cur_last, c0_i1, *cur_med, *cur_dl, *cur_n, *cur_acc]
                                 )
                             scf.yield_([*next_masks, *list(if_gk.results)])
 
@@ -3043,9 +3067,9 @@ def _forward_2dgs_pallas_fused(
                                 )
                                 ck_planes = [
                                     k_res[0],
-                                    *k_res[4 + n_dl_st + 3 : 4 + n_dl_st + 3 + cdim],
-                                    *k_res[4 + n_dl_st : 4 + n_dl_st + 3],
-                                    *([k_res[4]] if distloss else []),
+                                    *k_res[acc_off_st : acc_off_st + cdim],
+                                    *(k_res[nor_off_st:acc_off_st] if compute_aux else ()),
+                                    *([k_res[dl_off_st]] if distloss else []),
                                 ]
                                 _mlir_splitk_store_planes(
                                     arith.andi(arith.andi(has_next, next_active), at_bnd),
@@ -3096,10 +3120,9 @@ def _forward_2dgs_pallas_fused(
 
             if_st = scf.IfOp(in_p)
             with ir.InsertionPoint(if_st.then_block):
-                T_f, last_f, _, med_f = final_state[:4]
-                dl_f = final_state[4 : 4 + n_dl_st]
-                n_f = final_state[4 + n_dl_st : 4 + n_dl_st + 3]
-                acc_f = final_state[4 + n_dl_st + 3 :]
+                T_f, last_f, _ = final_state[:3]
+                dl_f = final_state[dl_off_st:nor_off_st]
+                acc_f = final_state[acc_off_st:]
                 base_c = pix_idx if cdim == 1 else arith.muli(pix_idx, arith.constant(idx_ty, cdim))
                 for c in range(cdim):
                     val_c = math_d.fma(T_f, bg_vals[c], acc_f[c]) if has_bg else acc_f[c]
@@ -3109,12 +3132,14 @@ def _forward_2dgs_pallas_fused(
                         [base_c if c == 0 else arith.addi(base_c, arith.constant(idx_ty, c))],
                     )
                 memref_d.store(arith.subf(c1_f32, T_f), out_alpha_ir, [pix_idx])
-                p3 = arith.muli(pix_idx, arith.constant(idx_ty, 3))
-                memref_d.store(n_f[0], out_nor_ir, [p3])
-                memref_d.store(n_f[1], out_nor_ir, [arith.addi(p3, arith.constant(idx_ty, 1))])
-                memref_d.store(n_f[2], out_nor_ir, [arith.addi(p3, arith.constant(idx_ty, 2))])
+                if compute_aux:
+                    n_f = final_state[nor_off_st:acc_off_st]
+                    p3 = arith.muli(pix_idx, arith.constant(idx_ty, 3))
+                    memref_d.store(n_f[0], out_nor_ir, [p3])
+                    memref_d.store(n_f[1], out_nor_ir, [arith.addi(p3, arith.constant(idx_ty, 1))])
+                    memref_d.store(n_f[2], out_nor_ir, [arith.addi(p3, arith.constant(idx_ty, 2))])
+                    memref_d.store(final_state[3], out_med_ir, [pix_idx])
                 memref_d.store(dl_f[0] if distloss else c0_f32, out_dist_ir, [pix_idx])
-                memref_d.store(med_f, out_med_ir, [pix_idx])
                 if save_bwd_state:
                     memref_d.store(T_f, out_ft_ir, [pix_idx])
                     memref_d.store(dl_f[1] if distloss else c0_f32, out_awz_ir, [pix_idx])
@@ -3153,9 +3178,9 @@ def _forward_2dgs_pallas_fused(
         out_shape=(
             jax.ShapeDtypeStruct((pixels * cdim,), jnp.float32),
             jax.ShapeDtypeStruct((pixels,), jnp.float32),
-            jax.ShapeDtypeStruct((pixels * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((aux_pixels * 3,), jnp.float32),
             jax.ShapeDtypeStruct((pixels,), jnp.float32),
-            jax.ShapeDtypeStruct((pixels,), jnp.float32),
+            jax.ShapeDtypeStruct((aux_pixels,), jnp.float32),
             jax.ShapeDtypeStruct((bwd_pixels,), jnp.float32),
             jax.ShapeDtypeStruct((bwd_pixels,), jnp.float32),
             jax.ShapeDtypeStruct((bwd_pixels,), jnp.int32),
@@ -3227,6 +3252,7 @@ def _forward_2dgs_pallas(
     tile_order_1d: Array | None = None,
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
+    compute_aux: bool = True,
 ):
     if tile_size == 16 and cdim <= 4:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
@@ -3260,6 +3286,7 @@ def _forward_2dgs_pallas(
             tile_order_1d=tile_order_1d,
             split_max_ckpts=split_max_ckpts,
             split_stride=split_stride,
+            compute_aux=compute_aux,
         )
     pixels = n_imgs * height * width
     bwd_pixels = pixels if save_bwd_state else 1
@@ -3579,9 +3606,14 @@ def _backward_2dgs_pallas(
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
     ckpt_has_dist: bool = False,
+    ckpt_has_nor: bool = True,
+    zero_radii_1d: Array | None = None,
 ):
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
+    fused_16 = tile_size == 16 and cdim <= 4
+    alloc_nor = has_normal_grad or not fused_16
+    nor_alloc = m_alloc * 3 if alloc_nor else 1
 
     if n_isects == 0 and not has_bg:
         return (
@@ -3599,12 +3631,18 @@ def _backward_2dgs_pallas(
         m_alloc * 9,
         m_alloc * cdim,
         m_alloc,
-        m_alloc * 3,
+        nor_alloc,
         m_alloc * 2,
     ]
+    row_mults = [2, 9, cdim, -1, 3 if alloc_nor else 0, 2]
     if has_bg:
         zero_sizes.append(bg_alloc)
-    zero_bufs = mgpu_zero_buffers(zero_sizes)
+        row_mults.append(0)
+    zero_bufs = (
+        mgpu_zero_buffers_warp32(zero_sizes, row_mults, zero_radii_1d, m_count)
+        if zero_radii_1d is not None and m_count > 0
+        else mgpu_zero_buffers(zero_sizes)
+    )
 
     if tile_size == 16 and cdim <= 4:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
@@ -3649,6 +3687,7 @@ def _backward_2dgs_pallas(
             split_max_ckpts=split_max_ckpts,
             split_stride=split_stride,
             ckpt_has_dist=ckpt_has_dist,
+            ckpt_has_nor=ckpt_has_nor,
         )
 
     num_tiles_per_img = tw * th
@@ -4109,7 +4148,7 @@ def _backward_2dgs_pallas(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(14, 30)),
+    nondiff_argnums=tuple(range(14, 32)),
 )
 @vary_outputs
 def _rast2d_pallas_op(
@@ -4143,8 +4182,10 @@ def _rast2d_pallas_op(
     has_pair_count: bool,
     has_compact_vis: bool,
     has_radii: bool,
+    has_zero_radii: bool,
+    compute_aux: bool,
 ):
-    del den, absgrad
+    del den, absgrad, has_zero_radii
     m2d_1d = m2d.reshape(-1)
     rt_1d = rt.reshape(-1)
     col_1d = col.reshape(-1)
@@ -4174,7 +4215,7 @@ def _rast2d_pallas_op(
     use_lpt_fwd = (
         tile_size == 16
         and cdim <= 4
-        and 4096 <= total_tiles <= 32768
+        and 256 <= total_tiles <= 32768
         and n_isects >= total_tiles * 64
     )
     tile_order_1d = (
@@ -4219,13 +4260,20 @@ def _rast2d_pallas_op(
         save_bwd_state=False,
         precomputed_cofactors=use_aos,
         tile_order_1d=tile_order_1d,
+        compute_aux=compute_aux,
     )
+    eff_aux = compute_aux or not (tile_size == 16 and cdim <= 4)
+    z0_f32 = jnp.zeros((), dtype=jnp.float32)
     return (
         rgb.reshape(n_imgs, height, width, cdim),
         alpha.reshape(n_imgs, height, width, 1),
-        rnor.reshape(n_imgs, height, width, 3),
+        rnor.reshape(n_imgs, height, width, 3)
+        if eff_aux
+        else jnp.broadcast_to(z0_f32, (n_imgs, height, width, 3)),
         distort.reshape(n_imgs, height, width, 1),
-        med.reshape(n_imgs, height, width, 1),
+        med.reshape(n_imgs, height, width, 1)
+        if eff_aux
+        else jnp.broadcast_to(z0_f32, (n_imgs, height, width, 1)),
     )
 
 
@@ -4260,6 +4308,8 @@ def _rast2d_pallas_fwd(
     has_pair_count,
     has_compact_vis,
     has_radii,
+    has_zero_radii,
+    compute_aux,
 ):
     del den, absgrad
     m2d = m2d.value
@@ -4351,11 +4401,14 @@ def _rast2d_pallas_fwd(
         has_pair_count=has_pair_count,
         save_bwd_state=True,
         precomputed_cofactors=False,
-        tile_order_1d=tile_order_1d if total_tiles >= 4096 else None,
+        tile_order_1d=tile_order_1d,
         split_max_ckpts=split_max_ckpts,
         split_stride=_BWD_SPLIT_STRIDE,
+        compute_aux=compute_aux,
     )
     rgb, alpha, rnor, distort, med, final_t, accum_wz, last_local = fwd_out[:8]
+    eff_aux = compute_aux or not (tile_size == 16 and cdim <= 4)
+    z0_f32 = jnp.zeros((), dtype=jnp.float32)
     placeholder = jnp.zeros((1,), dtype=jnp.float32)
     i32_dummy = jnp.zeros((1,), dtype=jnp.int32)
     to_res = tile_order_1d if tile_order_1d is not None else i32_dummy
@@ -4383,9 +4436,13 @@ def _rast2d_pallas_fwd(
     return (
         rgb.reshape(n_imgs, height, width, cdim),
         alpha.reshape(n_imgs, height, width, 1),
-        rnor.reshape(n_imgs, height, width, 3),
+        rnor.reshape(n_imgs, height, width, 3)
+        if eff_aux
+        else jnp.broadcast_to(z0_f32, (n_imgs, height, width, 3)),
         distort.reshape(n_imgs, height, width, 1),
-        med.reshape(n_imgs, height, width, 1),
+        med.reshape(n_imgs, height, width, 1)
+        if eff_aux
+        else jnp.broadcast_to(z0_f32, (n_imgs, height, width, 1)),
     ), (
         placeholder if use_aos else m2d,
         placeholder if use_aos else rt,
@@ -4404,6 +4461,7 @@ def _rast2d_pallas_fwd(
         vis_cnt_v,
         to_res,
         *split_res,
+        rad_v if has_zero_radii else i32_dummy,
     )
 
 
@@ -4424,6 +4482,8 @@ def _rast2d_pallas_bwd(
     has_pair_count,
     has_compact_vis,
     has_radii,
+    has_zero_radii,
+    compute_aux,
     res,
     cotangents,
 ):
@@ -4447,6 +4507,7 @@ def _rast2d_pallas_bwd(
         to_v,
     ) = res[:16]
     split_res = res[16:23]
+    zero_rad_v = res[23]
     del vis_ord_v, vis_cnt_v
     total_tiles = n_imgs * tw * th
     use_lpt = (
@@ -4462,6 +4523,8 @@ def _rast2d_pallas_bwd(
     v_rgb, v_alpha, v_rnor, v_dist, _v_med = cotangents
     SymZero = jax.custom_derivatives.SymbolicZero
     has_normal_grad = not isinstance(v_rnor, SymZero)
+    if fused_16 and (not compute_aux) and has_normal_grad:
+        raise ValueError("skip_aux_outputs=True requires zero cotangent for rendered normals")
     has_alpha_grad = not isinstance(v_alpha, SymZero)
     eff_distloss = distloss and (not isinstance(v_dist, SymZero))
     n_pix = n_imgs * height * width
@@ -4529,13 +4592,17 @@ def _rast2d_pallas_bwd(
         split_max_ckpts=_bwd_split_max_ckpts(tile_size, cdim, use_aos, n_isects),
         split_stride=_BWD_SPLIT_STRIDE,
         ckpt_has_dist=distloss,
+        ckpt_has_nor=compute_aux,
+        zero_radii_1d=zero_rad_v if has_zero_radii else None,
     )
     return (
         gm.reshape(m_alloc, 2),
         grt.reshape(m_alloc, 3, 3),
         gcol.reshape(m_alloc, cdim),
         gop.reshape(m_alloc),
-        gnor.reshape(m_alloc, 3),
+        gnor.reshape(m_alloc, 3)
+        if (has_normal_grad or not fused_16)
+        else jnp.broadcast_to(jnp.zeros((), dtype=jnp.float32), (m_alloc, 3)),
         gden.reshape(m_alloc, 2),
         gbg if has_bg else jnp.zeros_like(bg),
         *((None,) * 7),
@@ -4567,6 +4634,8 @@ def rasterize_2dgs_pallas(
     pair_count: Array | None = None,
     compact_vis: tuple[Array, Array] | None = None,
     radii: Array | None = None,
+    skip_invisible_zero: bool = False,
+    skip_aux_outputs: bool = False,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Pallas Mosaic GPU 2DGS surfel rasterizer with exact custom_vjp."""
     batch_img_shape = isect_offsets.shape[:-2]
@@ -4646,7 +4715,14 @@ def rasterize_2dgs_pallas(
         and M > 0
         and M * aos_stride_req * 4 <= l2_radii_max
     )
-    rad_arg = radii.astype(jnp.int32).reshape(-1) if has_radii else jnp.zeros((1,), dtype=jnp.int32)
+    has_zero_radii = bool(
+        skip_invisible_zero and radii is not None and M >= 65_536 and int(radii.size) == 2 * M
+    )
+    rad_arg = (
+        radii.astype(jnp.int32).reshape(-1)
+        if (has_radii or has_zero_radii)
+        else jnp.zeros((1,), dtype=jnp.int32)
+    )
 
     rgb, alpha, rnor, distort, med = _rast2d_pallas_op(
         m2d_safe,
@@ -4679,6 +4755,8 @@ def rasterize_2dgs_pallas(
         has_pc,
         has_compact_vis,
         has_radii,
+        has_zero_radii,
+        not skip_aux_outputs,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),

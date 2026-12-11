@@ -1227,6 +1227,16 @@ def rasterization(
                 _det_perm=det_perm,
                 _compact_vis=compact_vis_3d,
                 _radii=radii,
+                _skip_invisible_zero=bool(
+                    _defer_sh_bwd
+                    and (not effective_packed)
+                    and (not batch_shape)
+                    and C == 1
+                    and sh_degree is not None
+                    and (not deterministic)
+                    and num_chunks == 1
+                    and render_mode in ("RGB", "RGB+ED", "RGB+D")
+                ),
             )
         rendered_chunks.append(r_c)
         if chunk_idx == 0:
@@ -1327,6 +1337,7 @@ def rasterization_2dgs(
     _defer_sh_bwd: bool = False,
     _packed_slots: tuple[Array, int] | None = None,
     _active_sh_degree: Array | None = None,
+    _skip_aux_outputs: bool = False,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
@@ -1580,6 +1591,15 @@ def rasterization_2dgs(
         _pair_count=pair_count_2d,
         _compact_vis=compact_vis_2d,
         _radii=radii,
+        _skip_invisible_zero=bool(
+            _defer_sh_bwd
+            and (not packed)
+            and (not batch_shape)
+            and C == 1
+            and sh_degree is not None
+            and render_mode in ("RGB", "RGB+ED", "RGB+D")
+        ),
+        _skip_aux_outputs=bool(_skip_aux_outputs and (not has_depth) and render_mode == "RGB"),
     )
 
     if has_exp_depth:

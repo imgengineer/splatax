@@ -115,12 +115,29 @@ def build_compiled_train_step(
     def _apply_mcmc_noise(
         new_params: dict[str, Array],
         active_mask: Array | None,
+        n_active: Array,
         mcmc_noise_scale: Array,
         mcmc_rng_key: Array,
     ) -> tuple[dict[str, Array], Array]:
         def _do_noise(operand):
             m_cur, key_cur = operand
             next_key, subkey = jax.random.split(key_cur)
+            if fused6_backend == "pallas" and m_cur.dtype == jnp.float32:
+                from ..pallas.selective_adam import mcmc_inject_noise_pallas
+
+                seed_u32 = jax.random.bits(subkey, shape=(2,), dtype=jnp.uint32)
+                m_noisy = mcmc_inject_noise_pallas(
+                    m_cur,
+                    new_params["scales"].astype(jnp.float32),
+                    new_params["quats"].astype(jnp.float32),
+                    new_params["opacities"].astype(jnp.float32),
+                    seed_u32,
+                    mcmc_noise_scale.astype(jnp.float32),
+                    n_active if is_bucketed else None,
+                    t=mcmc_noise_t,
+                    k=mcmc_noise_k,
+                )
+                return m_noisy, next_key
             m_noisy = _inject_noise_means(
                 m_cur,
                 new_params["scales"],
@@ -188,6 +205,9 @@ def build_compiled_train_step(
             pose_embeds = pose_opt_state = post_params = post_opt_state = None
             image_ids = camera_ids = depth_points = depth_values = None
             extra_render_kw = {}
+
+        if is_2dgs and not need_2d_geom and depth_m == 0:
+            extra_render_kw["_skip_aux_outputs"] = True
 
         def _base_loss(out: tuple[Any, ...], pp: Any) -> Array:
             renders = out[0][..., :3]
@@ -266,7 +286,7 @@ def build_compiled_train_step(
             if enable_mcmc_noise:
                 assert mcmc_noise_scale is not None and mcmc_rng_key is not None
                 new_params, new_rng_key = _apply_mcmc_noise(
-                    new_params, active_mask, mcmc_noise_scale, mcmc_rng_key
+                    new_params, active_mask, n_active, mcmc_noise_scale, mcmc_rng_key
                 )
                 items[1] = new_params
                 items.append(new_rng_key)
@@ -353,22 +373,25 @@ def build_compiled_train_step(
                 )
                 info = out[-1]
                 loss = _base_loss(out, pp)
+                inline_pallas_reg = fused6_backend == "pallas"
                 if opacity_reg > 0.0:
+                    op_for_loss = jax.lax.stop_gradient(op_act) if inline_pallas_reg else op_act
                     if active_mask is not None:
-                        op_sum = jnp.sum(jnp.where(active_mask, op_act, 0.0))
+                        op_sum = jnp.sum(jnp.where(active_mask, op_for_loss, 0.0))
                         loss = loss + opacity_reg * (
                             op_sum / jnp.maximum(n_active.astype(jnp.float32), 1.0)
                         )
                     else:
-                        loss = loss + opacity_reg * jnp.mean(op_act)
+                        loss = loss + opacity_reg * jnp.mean(op_for_loss)
                 if scale_reg > 0.0:
+                    sc_for_loss = jax.lax.stop_gradient(sc_act) if inline_pallas_reg else sc_act
                     if active_mask is not None:
-                        sc_sum = jnp.sum(jnp.where(active_mask[:, None], sc_act, 0.0))
+                        sc_sum = jnp.sum(jnp.where(active_mask[:, None], sc_for_loss, 0.0))
                         loss = loss + scale_reg * (
                             sc_sum / jnp.maximum(3.0 * n_active.astype(jnp.float32), 1.0)
                         )
                     else:
-                        loss = loss + scale_reg * jnp.mean(sc_act)
+                        loss = loss + scale_reg * jnp.mean(sc_for_loss)
                 # [pairs required, overflowed]: the Trainer sizes the pair arena from these.
                 isect_stat = jnp.stack(
                     [info["max_isects_required"], info["isect_overflow"]]
@@ -450,6 +473,11 @@ def build_compiled_train_step(
                 g_means_extra=g_means_extra,
                 dense_scales=(scale_reg > 0.0),
                 dense_opacities=(opacity_reg > 0.0),
+                **(
+                    {"scale_reg": scale_reg, "opacity_reg": opacity_reg}
+                    if fused6_backend == "pallas"
+                    else {}
+                ),
                 # With fuse_sh_bwd, sub_grads["sh0"] above is dL/dcolors.
                 **({"sh_colors": sh_colors} if fuse_sh_bwd else {}),
                 **(

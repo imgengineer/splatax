@@ -940,6 +940,79 @@ def _gpu_gather_bucket_moment(arr: Array, src_idx: Array, keep_mom: Array) -> Ar
     return jnp.where(k_mask, gathered, jnp.asarray(0.0, dtype=arr.dtype))
 
 
+def _morton_part1by2_u32(v: Array) -> Array:
+    """Spread the low 10 bits of a ``uint32`` array with two zero bits between each."""
+    v = (v ^ (v << jnp.uint32(16))) & jnp.uint32(0x030000FF)
+    v = (v ^ (v << jnp.uint32(8))) & jnp.uint32(0x0300F00F)
+    v = (v ^ (v << jnp.uint32(4))) & jnp.uint32(0x030C30C3)
+    v = (v ^ (v << jnp.uint32(2))) & jnp.uint32(0x09249249)
+    return v
+
+
+@jax.jit
+def _gpu_morton_order_bucket(means: Array, n: Array) -> Array:
+    """Compute a stable 30-bit 3D Morton permutation keeping padded tail slots fixed.
+
+    Uses smooth monotonic contraction ``y / (1 + |y|)`` scaled by mean absolute deviation so
+    distant unbounded sky/floater points cannot collapse foreground spatial resolution.
+    """
+    cap = means.shape[0]
+    idx = jnp.arange(cap, dtype=jnp.int32)
+    active = idx < n
+    m_f32 = means.astype(jnp.float32)
+    finite = jnp.all(jnp.isfinite(m_f32), axis=-1)
+    valid = active & finite
+    valid_col = valid[:, None]
+    m_safe = jnp.where(valid_col, m_f32, jnp.float32(0.0))
+    denom = jnp.maximum(jnp.sum(valid.astype(jnp.float32)), jnp.float32(1.0))
+    center = jnp.sum(m_safe, axis=0) / denom
+    centered = jnp.where(valid_col, m_safe - center, jnp.float32(0.0))
+    scale = jnp.maximum(jnp.sum(jnp.abs(centered), axis=0) / denom, jnp.float32(1e-3))
+    y = centered / scale
+    contracted = jnp.float32(0.5) * (y / (jnp.float32(1.0) + jnp.abs(y)) + jnp.float32(1.0))
+    q = jnp.clip(contracted * jnp.float32(1023.0), jnp.float32(0.0), jnp.float32(1023.0)).astype(
+        jnp.uint32
+    )
+    code = (
+        _morton_part1by2_u32(q[:, 0])
+        | (_morton_part1by2_u32(q[:, 1]) << jnp.uint32(1))
+        | (_morton_part1by2_u32(q[:, 2]) << jnp.uint32(2))
+    )
+    code = jnp.where(valid, code, jnp.uint32(0x3FFFFFFE))
+    code = jnp.where(active, code, jnp.uint32(0xFFFFFFFF))
+    return jnp.argsort(code, stable=True).astype(jnp.int32)
+
+
+@jax.jit
+def _gpu_permute_axis0(arr: Array, order: Array) -> Array:
+    """Gather ``arr`` along axis 0 using static-shape permutation indices."""
+    return arr[order]
+
+
+@functools.partial(jax.jit, static_argnames=("chunk",), donate_argnums=(0,))
+def _gpu_permute_axis1_chunk(arr: Array, order: Array, start: Array, *, chunk: int) -> Array:
+    """Permute a slice along axis 1 of a 3D bucket tensor in place to bound peak VRAM."""
+    sl = jax.lax.dynamic_slice_in_dim(arr, start, chunk, axis=1)
+    return jax.lax.dynamic_update_slice_in_dim(arr, sl[order], start, axis=1)
+
+
+def _gpu_permute_bucket_array(arr: Array, order: Array) -> Array:
+    """Permute a bucketed tensor along axis 0, chunking wide 3D tensors (e.g. ``shN``)."""
+    if arr.ndim == 3:
+        width = int(arr.shape[1])
+        for divs in (3, 2):
+            if width >= 6 and width % divs == 0:
+                chunk = width // divs
+                out = arr
+                del arr
+                for start in range(0, width, chunk):
+                    out = _gpu_permute_axis1_chunk(
+                        out, order, jnp.asarray(start, dtype=jnp.int32), chunk=chunk
+                    )
+                return out
+    return _gpu_permute_axis0(arr, order)
+
+
 @functools.partial(jax.jit, static_argnames=("next_cap",))
 def _gpu_mcmc_refine_layout(
     scales: Array,

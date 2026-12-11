@@ -60,6 +60,8 @@ from ..strategy.ops import (
     _gpu_gather_bucket_param,
     _gpu_mcmc_inplace_moment,
     _gpu_mcmc_inplace_param,
+    _gpu_morton_order_bucket,
+    _gpu_permute_bucket_array,
     _gpu_reset_bucket_opacity,
     _inject_noise_means_bucket_jit,
     _next_rng_key,
@@ -134,6 +136,7 @@ def _make_pure_render_splats_fn(
         _defer_sh_bwd: bool = False,
         _packed_slots: tuple[Array, int] | None = None,
         _active_sh_degree: Array | None = None,
+        _skip_aux_outputs: bool = False,
     ):
         means = splats["means"]
         quats = splats["quats"]
@@ -175,6 +178,7 @@ def _make_pure_render_splats_fn(
                 _defer_sh_bwd=_defer_sh_bwd,
                 _packed_slots=_packed_slots,
                 _active_sh_degree=_active_sh_degree,
+                _skip_aux_outputs=_skip_aux_outputs,
             )
         has_non_pinhole = (
             camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
@@ -559,6 +563,9 @@ class Trainer:
         self._dummy_radii_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
         self._bucket: dict[str, Any] | None = None
         self._bucket_dirty: bool = False
+        self._morton_initialized: bool = False
+        self._morton_post_refine_done: bool = False
+        self._last_morton_step: int = -1
         self._syncing_bucket: bool = False
         self._hooked_param_ids: set[int] = set()
         self._lpips_fn: LPIPS | None = None
@@ -601,7 +608,73 @@ class Trainer:
     def _invalidate_bucket(self) -> None:
         self._bucket = None
         self._bucket_dirty = False
+        self._morton_initialized = False
+        self._morton_post_refine_done = False
+        self._last_morton_step = -1
         self._trivial_ci_dirty = False
+
+    def _maybe_morton_reorder_bucket(self, step: int, *, just_refined: bool) -> None:
+        """Periodically sort active bucketed Gaussians in 3D Morton order on GPU.
+
+        Preserves identical optimization semantics while collapsing warp/CTA visibility
+        fragmentation caused by appended densification children and MCMC relocations.
+        """
+        b = self._bucket
+        if b is None or self.cfg.deterministic:
+            return
+        n_cur = int(b["n"])
+        cap_cur = int(b["cap"])
+        if n_cur < 65_536 or "means" not in b["params"]:
+            return
+        if not (type(self.scene) is GaussianScene and self.scene._is_trivial_topology()):
+            return
+        means_arr = b["params"]["means"]
+        dev = _array_device(means_arr)
+        if dev is None or dev.platform != "gpu":
+            return
+        refine_stop = int(self.strategy.refine_stop_iter)
+        due_init = not self._morton_initialized
+        due_periodic = just_refined and (step - self._last_morton_step >= 500)
+        due_post_refine = (
+            not self._morton_post_refine_done
+            and step >= refine_stop
+            and self._last_morton_step < step
+        )
+        if not (due_init or due_periodic or due_post_refine):
+            return
+
+        order = _gpu_morton_order_bucket(means_arr, jnp.asarray(n_cur, dtype=jnp.int32))
+        del means_arr
+        for group_key in ("params", "exp_avgs", "exp_avg_sqs"):
+            group = b[group_key]
+            for k_name in list(group.keys()):
+                cur_arr = group[k_name]
+                if (
+                    isinstance(cur_arr, jax.Array)
+                    and cur_arr.ndim >= 1
+                    and cur_arr.shape[0] == cap_cur
+                ):
+                    del cur_arr
+                    group[k_name] = _gpu_permute_bucket_array(group.pop(k_name), order)
+                else:
+                    del cur_arr
+        for stat_key in ("grad2d", "count", "radii"):
+            cur_stat = b[stat_key]
+            if (
+                isinstance(cur_stat, jax.Array)
+                and cur_stat.ndim >= 1
+                and cur_stat.shape[0] == cap_cur
+            ):
+                del cur_stat
+                b[stat_key] = _gpu_permute_bucket_array(b.pop(stat_key), order)
+            else:
+                del cur_stat
+        del order
+        self._morton_initialized = True
+        self._last_morton_step = step
+        if step >= refine_stop:
+            self._morton_post_refine_done = True
+        self._bucket_dirty = True
 
     def _flush_bucket(self) -> None:
         if not self._bucket_dirty or self._bucket is None or self._syncing_bucket:
@@ -943,6 +1016,7 @@ class Trainer:
         _defer_sh_bwd: bool = False,
         _packed_slots: tuple[Array, int] | None = None,
         _active_sh_degree: Array | None = None,
+        _skip_aux_outputs: bool = False,
     ):
         if splats is self.scene.splats and self._bucket_dirty and not self._syncing_bucket:
             self._flush_bucket()
@@ -1017,6 +1091,7 @@ class Trainer:
                 _defer_sh_bwd=_defer_sh_bwd,
                 _packed_slots=_packed_slots,
                 _active_sh_degree=_active_sh_degree,
+                _skip_aux_outputs=_skip_aux_outputs,
             )
 
         has_non_pinhole = (
@@ -2367,6 +2442,9 @@ class Trainer:
                     }
                     self._bucket_dirty = True
                     self._owned_param_ids = set()
+                self._maybe_morton_reorder_bucket(
+                    step, just_refined=(should_refine_default or should_refine_mcmc)
+                )
             else:
                 for name, opt in self.optimizers.items():
                     if name not in new_params:

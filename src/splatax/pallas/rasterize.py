@@ -87,6 +87,7 @@ from ._mgpu import (
     mgpu_store,
     mgpu_warp_reduce_store_pack,
     mgpu_zero_buffers,
+    mgpu_zero_buffers_warp32,
     mgpu_zeros,
 )
 from ._vma import vary_outputs, vma_bwd, vma_fwd
@@ -630,6 +631,7 @@ def _backward_3dgs_pallas_fused(
     split_state: tuple[Array, Array, Array, Array, Array] | None = None,
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
+    zero_radii_1d: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     """Fused MLIR 8x8 quadrant backward kernel with packed warp reduction & 2-barrier cp.async.
 
@@ -798,6 +800,7 @@ def _backward_3dgs_pallas_fused(
                     split_max_ckpts,
                     split_stride,
                     n_isects,
+                    total_tiles,
                 )
                 if_act_cta = scf.IfOp(cta_active)
                 _cta_ir_stack.enter_context(ir.InsertionPoint(if_act_cta.then_block))
@@ -4283,6 +4286,7 @@ def _backward_3dgs_pallas(
     split_state: tuple[Array, Array, Array, Array, Array] | None = None,
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
+    zero_radii_1d: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
@@ -4305,15 +4309,22 @@ def _backward_3dgs_pallas(
         )
 
     zero_sizes = [m_alloc * 2, m_alloc * 3, m_alloc * cdim, m_alloc]
+    row_mults = [2, 3, cdim, -1]
     if has_bg:
         zero_sizes.append(bg_alloc)
+        row_mults.append(0)
     if compute_absgrad:
         zero_sizes.append(abs_alloc)
+        row_mults.append(2)
     if deterministic and has_bg:
         zero_sizes.append(n_imgs * tw * th * cdim)  # per-tile background partial sums
     if det_perm is not None:
         zero_sizes.append(n_isects)  # row flags
-    zero_bufs = mgpu_zero_buffers(zero_sizes)
+    zero_bufs = (
+        mgpu_zero_buffers_warp32(zero_sizes, row_mults, zero_radii_1d, m_count)
+        if zero_radii_1d is not None and m_count > 0 and (not deterministic) and det_perm is None
+        else mgpu_zero_buffers(zero_sizes)
+    )
 
     if fused:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
@@ -4690,7 +4701,7 @@ def _backward_3dgs_pallas(
     return gm, gc, gcol, gop, gbg, gabs
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(17, 35)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(17, 36)))
 @vary_outputs
 def _rast3d_pallas_op(
     m2d,
@@ -4728,8 +4739,9 @@ def _rast3d_pallas_op(
     has_det_perm: bool,
     has_compact_vis: bool,
     has_radii: bool,
+    has_zero_radii: bool,
 ):
-    del carrier, has_carrier, has_alpha_grad, deterministic, has_det_perm
+    del carrier, has_carrier, has_alpha_grad, deterministic, has_det_perm, has_zero_radii
     del dp_rows, dp_ends, dp_seg, dp_lim
     m2d_1d = m2d.reshape(-1)
     con_1d = con.reshape(-1)
@@ -4754,9 +4766,7 @@ def _rast3d_pallas_op(
         else jnp.zeros((1,), dtype=jnp.float32)
     )
     total_tiles = n_imgs * tw * th
-    use_lpt_fwd = _should_use_lpt_3dgs(tile_size, cdim, total_tiles, n_isects) and (
-        total_tiles >= 4096
-    )
+    use_lpt_fwd = _should_use_lpt_3dgs(tile_size, cdim, total_tiles, n_isects)
     tile_order_1d = (
         mgpu_build_tile_order_lpt(
             off_a,
@@ -4839,6 +4849,7 @@ def _rast3d_pallas_fwd(
     has_det_perm,
     has_compact_vis,
     has_radii,
+    has_zero_radii,
 ):
     del has_carrier, has_alpha_grad, has_det_perm
     m2d = m2d.value
@@ -4920,7 +4931,7 @@ def _rast3d_pallas_fwd(
         has_mask=has_mask,
         has_pair_count=has_pair_count,
         save_bwd_state=True,
-        tile_order_1d=tile_order_1d if total_tiles >= 4096 else None,
+        tile_order_1d=tile_order_1d,
         split_max_ckpts=split_max_ckpts,
         split_stride=_BWD_SPLIT_STRIDE,
     )
@@ -4954,6 +4965,7 @@ def _rast3d_pallas_fwd(
         vis_cnt_v,
         to_res,
         *split_res,
+        rad_v if has_zero_radii else i32_dummy,
     )
 
 
@@ -4976,6 +4988,7 @@ def _rast3d_pallas_bwd(
     has_det_perm,
     has_compact_vis,
     has_radii,
+    has_zero_radii,
     res,
     cotangents,
 ):
@@ -4983,6 +4996,7 @@ def _rast3d_pallas_bwd(
     m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local, pc_a = res[:12]
     dp_rows, dp_ends, dp_seg, dp_lim, vis_ord_v, vis_cnt_v, to_v = res[12:19]
     split_res = res[19:24]
+    zero_rad_v = res[24]
     del vis_ord_v, vis_cnt_v
     use_lpt = _should_use_lpt_3dgs(tile_size, cdim, n_imgs * tw * th, n_isects)
     aos_stride = _aos_stride_3dgs(cdim)
@@ -5048,6 +5062,7 @@ def _rast3d_pallas_bwd(
         split_state=split_res if split_max_ckpts > 0 else None,
         split_max_ckpts=split_max_ckpts,
         split_stride=_BWD_SPLIT_STRIDE,
+        zero_radii_1d=zero_rad_v if has_zero_radii else None,
     )
     return (
         gm.reshape(m_alloc, 2),
@@ -5086,6 +5101,7 @@ def rasterize_3dgs_pallas(
     det_perm: DetPerm | None = None,
     compact_vis: tuple[Array, Array] | None = None,
     radii: Array | None = None,
+    skip_invisible_zero: bool = False,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU 3DGS tile-sorted rasterizer with exact custom_vjp.
 
@@ -5193,7 +5209,18 @@ def rasterize_3dgs_pallas(
         and M > 0
         and M * aos_stride_req * 4 <= l2_radii_max
     )
-    rad_arg = radii.astype(jnp.int32).reshape(-1) if has_radii else jnp.zeros((1,), dtype=jnp.int32)
+    has_zero_radii = bool(
+        skip_invisible_zero
+        and (not deterministic)
+        and radii is not None
+        and M >= 65_536
+        and int(radii.size) == 2 * M
+    )
+    rad_arg = (
+        radii.astype(jnp.int32).reshape(-1)
+        if (has_radii or has_zero_radii)
+        else jnp.zeros((1,), dtype=jnp.int32)
+    )
 
     rgb, alpha = _rast3d_pallas_op(
         m2d_safe,
@@ -5228,6 +5255,7 @@ def rasterize_3dgs_pallas(
         has_det_perm,
         has_compact_vis,
         has_radii,
+        has_zero_radii,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),
