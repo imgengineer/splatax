@@ -82,8 +82,8 @@
 高阶球谐系数 ``shN`` （``sh_degree=3`` 时每个高斯 45 个 float32）通常占据 Adam 状态的大部分显存与访存带宽。可通过 ``TrainConfig.shN_moment_dtype`` 或 ``splatax-train --shN-moment-dtype`` （``examples/benchmarks/eval_m360.py`` 同步支持）按需选择：
 
 * ``float32`` *（默认）*：标准逐元素 FP32 一/二阶矩。
-* ``rmsprop_row``：极致显存与速度推荐；去掉一阶矩 ``m``\ （占位形状 ``(N, 0, 1)``），仅保留每高斯 1 个 FP32 标量二阶矩 ``v``\ （形状 ``(N, 1, 1)``），并跳过遮挡/零梯度高斯的 ``shN`` 权重读写。
-* ``bfloat16_row``：保留动量时的省显存加速选项；一阶矩 ``m`` 存为 BF16（RNE），二阶矩 ``v`` 利用 SH 反向秩 1 外积结构存为每高斯 1 个 FP32 标量（形状 ``(N, 1, 1)``），无需随机舍入。
+* ``bfloat16_row``：3DGS ``default`` 通用无损加速首选；一阶矩 ``m`` 存为 BF16（RNE），二阶矩 ``v`` 利用 SH 反向秩 1 外积结构存为每高斯 1 个 FP32 标量（形状 ``(N, 1, 1)``），无需随机舍入，同时保留室内高光场景所需动量平滑。
+* ``rmsprop_row``：极限省显存与固定点数重负载（如 ``mcmc_3m``）首选；去掉一阶矩 ``m``\ （占位形状 ``(N, 0, 1)``），仅保留每高斯 1 个 FP32 标量二阶矩 ``v``\ （形状 ``(N, 1, 1)``），并跳过遮挡/零梯度高斯的 ``shN`` 权重读写（相比 ``bfloat16_row`` 显存再降约 12%–15%，但在无动量平滑的 ``default`` 室内高光场景上 PSNR 可能略低约 0.1 dB）。
 * ``bfloat16``：需要严格逐通道自适应步长时的折中选项；一/二阶矩均存为 BF16，二阶矩写回采用确定性 ``fmix32`` 无偏随机舍入以避免 ``beta2=0.999`` 衰减停滞。
 
 可选训练加速与显存控制选项
@@ -98,14 +98,14 @@
 
 .. code-block:: bash
 
-   # 室外大场景推荐组合（rmsprop_row + 多分辨率调度 + 后期轻量裁剪）
+   # 通用无损加速推荐组合（bfloat16_row + 多分辨率调度 + 后期轻量裁剪）
    uv run splatax-train /path/to/360_v2/garden --factor 4 --normalize --test-every 8 \
-     --use-bucketing --shN-moment-dtype rmsprop_row \
+     --use-bucketing --shN-moment-dtype bfloat16_row \
      --resolution-schedule 4000:4,10000:2 \
      --post-prune-every 3000 --post-prune-stop-iter 24000 --post-prune-opa 0.015 \
      --output results/garden_fast/splats.ply
 
-   # 叠加 2.5M 高斯上限与 70% 精确稀疏 shN
+   # 极限显存与 70% 精确稀疏 shN（换用 rmsprop_row 并叠加 2.5M 高斯上限）
    uv run splatax-train /path/to/360_v2/bicycle --factor 4 --normalize --test-every 8 \
      --use-bucketing --shN-moment-dtype rmsprop_row --shn-active-ratio 0.30 \
      --resolution-schedule 4000:4,10000:2 --grow-budget-max 2500000 \

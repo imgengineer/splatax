@@ -101,13 +101,16 @@ or pass ``--shN-moment-dtype`` to ``splatax-train`` (also forwarded by
 ``examples/benchmarks/eval_m360.py``):
 
 * ``float32`` *(default)*: Exact per-element FP32 first and second moments.
-* ``rmsprop_row``: Lowest VRAM and fastest option; drops the first moment ``m`` (zero-byte
-  placeholder shape ``(N, 0, 1)``), keeps one FP32 scalar second moment ``v`` per Gaussian
-  ``(N, 1, 1)``, and skips reading/writing ``shN`` weights for occluded/zero-gradient Gaussians.
-* ``bfloat16_row``: Recommended when retaining momentum; stores ``m`` in
+* ``bfloat16_row``: Recommended lossless default for 3DGS ``default`` training; stores ``m`` in
   BF16 (round-to-nearest-even) and exploits the rank-1 SH gradient outer product to keep a
   single FP32 scalar second moment ``v`` per Gaussian with shape ``(N, 1, 1)`` (no stochastic
-  rounding required).
+  rounding required), preserving momentum smoothing on specular indoor scenes.
+* ``rmsprop_row``: Lowest-VRAM option and best suited for tight memory budgets or heavy
+  fixed-count runs (e.g. ``mcmc_3m``); drops the first moment ``m`` (zero-byte placeholder
+  shape ``(N, 0, 1)``), keeps one FP32 scalar second moment ``v`` per Gaussian ``(N, 1, 1)``,
+  and skips reading/writing ``shN`` weights for occluded/zero-gradient Gaussians (~12%–15%
+  lower VRAM than ``bfloat16_row``, with ~0.1 dB lower mean PSNR on specular indoor scenes
+  under ``default``).
 * ``bfloat16``: Keeps per-element adaptive scaling with both ``m`` and ``v`` stored in BF16,
   using deterministic ``fmix32`` unbiased stochastic rounding on ``v`` to avoid ``beta2=0.999``
   decay stalling.
@@ -143,14 +146,14 @@ counts unchanged) and are exposed uniformly on ``TrainConfig``, ``splatax-train`
 
 .. code-block:: bash
 
-   # Recommended outdoor recipe (rmsprop_row + multi-resolution schedule + light post-pruning)
+   # Recommended balanced recipe (bfloat16_row + multi-resolution schedule + light post-pruning)
    uv run splatax-train /path/to/360_v2/garden --factor 4 --normalize --test-every 8 \
-     --use-bucketing --shN-moment-dtype rmsprop_row \
+     --use-bucketing --shN-moment-dtype bfloat16_row \
      --resolution-schedule 4000:4,10000:2 \
      --post-prune-every 3000 --post-prune-stop-iter 24000 --post-prune-opa 0.015 \
      --output results/garden_fast/splats.ply
 
-   # Add a 2.5M Gaussian budget ceiling and 70% exact shN sparsity
+   # Tightest VRAM with 70% exact shN sparsity (switch to rmsprop_row + 2.5M Gaussian cap)
    uv run splatax-train /path/to/360_v2/bicycle --factor 4 --normalize --test-every 8 \
      --use-bucketing --shN-moment-dtype rmsprop_row --shn-active-ratio 0.30 \
      --resolution-schedule 4000:4,10000:2 --grow-budget-max 2500000 \
