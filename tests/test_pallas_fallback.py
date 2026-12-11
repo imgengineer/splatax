@@ -631,11 +631,17 @@ def _run_trainer_multistep(
     steps: list[int],
     backend: str,
     init_shn_moments: tuple[jax.Array, jax.Array] | None = None,
+    mcmc_noise_lr: float | None = None,
 ):
     scene: GaussianScene = create_splats_from_points(pts, cols, sh_degree=cfg.sh_degree)
     scene.splats["scales"].set_value(aniso_scales)
     scene.splats["quats"].set_value(rand_quats)
     trainer = Trainer(scene, cfg)
+    if mcmc_noise_lr is not None:
+        from splatax.strategy import MCMCStrategy
+
+        if isinstance(trainer.strategy, MCMCStrategy):
+            trainer.strategy.noise_lr = float(mcmc_noise_lr)
     if init_shn_moments is not None:
         opt_shn = trainer.optimizers["shN"]
         p_shn = opt_shn.param_groups[0]["params"][0]
@@ -841,7 +847,42 @@ def test_trainer_multistep_modes_reg_and_mcmc(mode):
             pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_mcmc, [0, 1], "jax"
         )
         _assert_trainer_state_close(mj, mc)
-        _assert_trainer_state_close(mj, mp)
+        # Pallas uses in-kernel Philox4x32-10 + Box-Muller for MCMC noise (distinct PRNG stream
+        # from JAX/CuTe Threefry): check exact state parity with noise_lr=0 and verify the noisy
+        # Pallas path actually perturbs means while matching step-0 loss.
+        mj0 = _run_trainer_multistep(
+            pts,
+            cols,
+            aniso_scales,
+            rand_quats,
+            viewmats,
+            Ks,
+            tgt,
+            cfg_mcmc,
+            [0, 1],
+            "jax",
+            mcmc_noise_lr=0.0,
+        )
+        mp0 = _run_trainer_multistep(
+            pts,
+            cols,
+            aniso_scales,
+            rand_quats,
+            viewmats,
+            Ks,
+            tgt,
+            cfg_mcmc,
+            [0, 1],
+            "pallas",
+            mcmc_noise_lr=0.0,
+        )
+        _assert_trainer_state_close(mj0, mp0)
+        mp2 = _run_trainer_multistep(
+            pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_mcmc, [0, 1], "pallas"
+        )
+        _assert_trainer_state_close(mp, mp2, rel_tol=1e-5)
+        assert abs(mp[0][0] - mj[0][0]) < 1e-5
+        assert _rel_l2(mp[1]["means"], mp0[1]["means"]) > 0.0
 
 
 @pytest.mark.gpu

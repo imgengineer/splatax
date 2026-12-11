@@ -849,6 +849,7 @@ def _backward_eval3d_pallas_fused(
                     split_max_ckpts,
                     split_stride,
                     n_isects,
+                    total_tiles,
                 )
                 if_act_cta = scf.IfOp(cta_active)
                 _cta_ir_stack.enter_context(ir.InsertionPoint(if_act_cta.then_block))

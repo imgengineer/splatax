@@ -376,7 +376,11 @@ def test_trainer_depth_loss_reproducible_with_xla_deterministic_ops():
         "same = all(np.array_equal(_bits(a[k]), _bits(b[k])) for k in a)\n"
         "print('IDENTICAL' if same else 'DIFFER')\n"
     )
-    env = {**os.environ, "XLA_FLAGS": "--xla_gpu_deterministic_ops=true"}
+    env = {
+        **os.environ,
+        "XLA_FLAGS": "--xla_gpu_deterministic_ops=true",
+        "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
+    }
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (str(Path(__file__).parent), env.get("PYTHONPATH", "")) if p
     )
