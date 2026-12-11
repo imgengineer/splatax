@@ -39,9 +39,11 @@ from ._mgpu import (
     _is_blackwell,
     _mlir_butterfly_warp_sums,
     _mlir_flush_chunk_grads_packed,
+    _mlir_splitk_dispatch_bwd,
+    _mlir_splitk_load_planes,
+    _mlir_splitk_store_planes,
     _mlir_warp_reduce_store_packed,
     _ptx_abs,
-    _ptx_atom_global_add_u32,
     _ptx_bar_red_or_cta,
     _ptx_brev,
     _ptx_clz,
@@ -62,7 +64,6 @@ from ._mgpu import (
     _ptx_redux_max_s32,
     _ptx_shfl_idx_i32,
     _ptx_sqrt_approx,
-    _ptx_st_global_v2_i32,
     _ptx_st_global_v4_f32,
     _ptx_st_global_v8_f32,
     _ptx_st_shared_f32,
@@ -625,7 +626,7 @@ def _backward_3dgs_pallas_fused(
     det_perm: DetPerm | None = None,
     gid_slot: int | None = None,
     tile_order_1d: Array | None = None,
-    split_state: tuple[Array, Array, Array, Array, Array, Array] | None = None,
+    split_state: tuple[Array, Array, Array, Array, Array] | None = None,
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
@@ -673,6 +674,7 @@ def _backward_3dgs_pallas_fused(
         assert det_perm is not None
         ro_arrays.append(det_perm.rows)
     use_split = (not det) and split_state is not None and split_max_ckpts > 0
+    n_ck_ch = 1 + cdim
     if use_split:
         assert split_state is not None
         ro_arrays.extend(split_state)
@@ -745,19 +747,18 @@ def _backward_3dgs_pallas_fused(
             bg_part_ir = g_out[n_grad_bufs - 1 - int(det)] if det_bg else None
             rows_ir = ir_args[n_ro + n_grad_bufs] if det else None
             to_ir = ir_args[n_ro - 1] if has_to else None
-            split_base = n_ro - int(has_to) - (6 if use_split else 0)
+            split_base = n_ro - int(has_to) - (5 if use_split else 0)
             if use_split:
                 (
                     out_rgb_ro_ir,
                     ckpt_cnt_ro_ir,
                     ckpt_meta_ro_ir,
-                    ckpt_t_ro_ir,
-                    ckpt_c_ro_ir,
+                    ckpt_buf_ro_ir,
                     tile_lseg_ro_ir,
-                ) = ir_args[split_base : split_base + 6]
+                ) = ir_args[split_base : split_base + 5]
             else:
                 out_rgb_ro_ir = ckpt_cnt_ro_ir = ckpt_meta_ro_ir = None
-                ckpt_t_ro_ir = ckpt_c_ro_ir = tile_lseg_ro_ir = None
+                ckpt_buf_ro_ir = tile_lseg_ro_ir = None
             det_rows_ir = ir_args[split_base - 1] if det else None
 
             smem_ir = ir_args[n_ro + n_grad_bufs + n_extra_out : -1]
@@ -786,35 +787,17 @@ def _backward_3dgs_pallas_fused(
                     and ckpt_meta_ro_ir is not None
                     and tile_lseg_ro_ir is not None
                 )
-                c_max_ck = arith.constant(i32, split_max_ckpts)
-                is_interior = arith.cmpi(arith.CmpIPredicate.slt, raw_bid_i32, c_max_ck)
-                # Dispatch fixed-size interior chunks ahead of variable-length tile tails.
-                if_int = scf.IfOp(is_interior, [i1, i32, i32, i32, i32], has_else=True)
-                with ir.InsertionPoint(if_int.then_block):
-                    ck_tot = arith.minui(
-                        memref_d.load(ckpt_cnt_ro_ir, [arith.constant(idx_ty, 0)]), c_max_ck
-                    )
-                    ck_ok = arith.cmpi(arith.CmpIPredicate.ult, raw_bid_i32, ck_tot)
-                    if_cok = scf.IfOp(ck_ok, [i32, i32], has_else=True)
-                    with ir.InsertionPoint(if_cok.then_block):
-                        ci2_i64 = arith.shli(arith.extui(i64, raw_bid_i32), arith.constant(i64, 1))
-                        tg_c, se_c = _ptx_ld_global_v2_i32(ckpt_meta_ro_ir, ci2_i64)
-                        scf.yield_([tg_c, se_c])
-                    with ir.InsertionPoint(if_cok.else_block):
-                        scf.yield_([c0_i32, c0_i32])
-                    tg_ci, se_ci = if_cok.results[0], if_cok.results[1]
-                    ss_ci = arith.subi(se_ci, arith.constant(i32, split_stride))
-                    scf.yield_([ck_ok, tg_ci, ss_ci, se_ci, raw_bid_i32])
-                with ir.InsertionPoint(if_int.else_block):
-                    t_ord = arith.subi(raw_bid_i32, c_max_ck)
-                    tg_f = (
-                        memref_d.load(to_ir, [arith.index_cast(idx_ty, t_ord)])
-                        if to_ir is not None
-                        else _extract_splat(ir_args[-1])
-                    )
-                    ss_f = memref_d.load(tile_lseg_ro_ir, [arith.index_cast(idx_ty, tg_f)])
-                    scf.yield_([c1_i1, tg_f, ss_f, arith.constant(i32, n_isects), cm1_i32])
-                cta_active, tile_global, seg_start, seg_end, ckpt_slot = list(if_int.results)
+                cta_active, tile_global, seg_start, seg_end, ckpt_slot = _mlir_splitk_dispatch_bwd(
+                    raw_bid_i32,
+                    to_ir,
+                    _extract_splat(ir_args[-1]),
+                    ckpt_cnt_ro_ir,
+                    ckpt_meta_ro_ir,
+                    tile_lseg_ro_ir,
+                    split_max_ckpts,
+                    split_stride,
+                    n_isects,
+                )
                 if_act_cta = scf.IfOp(cta_active)
                 _cta_ir_stack.enter_context(ir.InsertionPoint(if_act_cta.then_block))
                 _cta_ir_stack.callback(scf.yield_, [])
@@ -1108,87 +1091,55 @@ def _backward_3dgs_pallas_fused(
 
                 def _emit_bwd_loop() -> None:
                     if use_split:
-                        assert (
-                            out_rgb_ro_ir is not None
-                            and ckpt_t_ro_ir is not None
-                            and ckpt_c_ro_ir is not None
+                        assert out_rgb_ro_ir is not None and ckpt_buf_ro_ir is not None
+                        is_int_seg = arith.cmpi(arith.CmpIPredicate.sge, ckpt_slot, c0_i32)
+                        ch_want = list(range(n_ck_ch))
+                        lpix0 = arith.ori(
+                            arith.shli(arith.addi(wy, ly), arith.constant(i32, 4)),
+                            arith.addi(wx, lx0),
                         )
-                        ck_state_tys = [f32, f32, *([f32] * (2 * cdim))]
-                        need_c0 = arith.andi(
-                            in0, arith.cmpi(arith.CmpIPredicate.sge, pix_lasts[0], seg_end)
-                        )
-                        need_c1 = arith.andi(
-                            in1, arith.cmpi(arith.CmpIPredicate.sge, pix_lasts[1], seg_end)
-                        )
-                        has_ck_lane = arith.andi(
-                            arith.cmpi(arith.CmpIPredicate.sge, ckpt_slot, c0_i32),
-                            arith.ori(need_c0, need_c1),
-                        )
-                        if_ckl = scf.IfOp(has_ck_lane, ck_state_tys, has_else=True)
-                        with ir.InsertionPoint(if_ckl.then_block):
-                            lpix0 = arith.ori(
-                                arith.shli(arith.addi(wy, ly), arith.constant(i32, 4)),
-                                arith.addi(wx, lx0),
+                        lpix1 = arith.addi(lpix0, c1_i32)
+                        p_res: list[list[ir.Value]] = []
+                        for p, (in_p, pix_p, lpix_p) in enumerate(
+                            ((in0, pix0_idx, lpix0), (in1, pix1_idx, lpix1))
+                        ):
+                            need_ck = arith.andi(
+                                is_int_seg,
+                                arith.andi(
+                                    in_p, arith.cmpi(arith.CmpIPredicate.sge, pix_lasts[p], seg_end)
+                                ),
                             )
-                            lpix0_i64 = arith.extsi(i64, lpix0)
-                            ci_i64 = arith.extsi(i64, ckpt_slot)
-                            t_off = arith.addi(
-                                arith.shli(ci_i64, arith.constant(i64, 8)), lpix0_i64
-                            )
-                            ct0, ct1 = _ptx_ld_global_v2_f32(ckpt_t_ro_ir, t_off)
-                            it0 = arith.select(need_c0, ct0, pix_tfs[0])
-                            it1 = arith.select(need_c1, ct1, pix_tfs[1])
-                            ib0: list[ir.Value] = []
-                            ib1: list[ir.Value] = []
-                            p0_base = (
-                                pix0_idx
-                                if cdim == 1
-                                else arith.muli(pix0_idx, arith.constant(idx_ty, cdim))
-                            )
-                            p1_base = (
-                                pix1_idx
-                                if cdim == 1
-                                else arith.muli(pix1_idx, arith.constant(idx_ty, cdim))
-                            )
-                            for c in range(cdim):
-                                c_off = arith.addi(
-                                    arith.shli(
-                                        arith.addi(
-                                            arith.muli(ci_i64, arith.constant(i64, cdim)),
-                                            arith.constant(i64, c),
-                                        ),
-                                        arith.constant(i64, 8),
-                                    ),
-                                    lpix0_i64,
+                            if_cp = scf.IfOp(need_ck, [f32] * n_ck_ch, has_else=True)
+                            with ir.InsertionPoint(if_cp.then_block):
+                                loaded = _mlir_splitk_load_planes(
+                                    ckpt_buf_ro_ir, ckpt_slot, lpix_p, n_ck_ch, ch_want
                                 )
-                                cc0, cc1 = _ptx_ld_global_v2_f32(ckpt_c_ro_ir, c_off)
-                                for need_p, p_base, tf_p, cc_p, ib_out in (
-                                    (need_c0, p0_base, pix_tfs[0], cc0, ib0),
-                                    (need_c1, p1_base, pix_tfs[1], cc1, ib1),
-                                ):
-                                    if_np = scf.IfOp(need_p, [f32], has_else=True)
-                                    with ir.InsertionPoint(if_np.then_block):
-                                        orgb = memref_d.load(
-                                            out_rgb_ro_ir,
-                                            [
-                                                p_base
-                                                if c == 0
-                                                else arith.addi(p_base, arith.constant(idx_ty, c))
-                                            ],
-                                        )
-                                        nobg = (
-                                            arith.subf(orgb, arith.mulf(tf_p, bg_cs[c]))
-                                            if has_bg
-                                            else orgb
-                                        )
-                                        scf.yield_([arith.subf(nobg, cc_p)])
-                                    with ir.InsertionPoint(if_np.else_block):
-                                        scf.yield_([c0_f32])
-                                    ib_out.append(if_np.results[0])
-                            scf.yield_([it0, it1, *ib0, *ib1])
-                        with ir.InsertionPoint(if_ckl.else_block):
-                            scf.yield_([pix_tfs[0], pix_tfs[1], *([c0_f32] * (2 * cdim))])
-                        init_tb = list(if_ckl.results)
+                                p_base = (
+                                    pix_p
+                                    if cdim == 1
+                                    else arith.muli(pix_p, arith.constant(idx_ty, cdim))
+                                )
+                                ib: list[ir.Value] = []
+                                for c in range(cdim):
+                                    orgb = memref_d.load(
+                                        out_rgb_ro_ir,
+                                        [
+                                            p_base
+                                            if c == 0
+                                            else arith.addi(p_base, arith.constant(idx_ty, c))
+                                        ],
+                                    )
+                                    nobg = (
+                                        arith.subf(orgb, arith.mulf(pix_tfs[p], bg_cs[c]))
+                                        if has_bg
+                                        else orgb
+                                    )
+                                    ib.append(arith.subf(nobg, loaded[1 + c]))
+                                scf.yield_([loaded[0], *ib])
+                            with ir.InsertionPoint(if_cp.else_block):
+                                scf.yield_([pix_tfs[p], *([c0_f32] * cdim)])
+                            p_res.append(list(if_cp.results))
+                        init_tb = [p_res[0][0], p_res[1][0], *p_res[0][1:], *p_res[1][1:]]
                     else:
                         init_tb = [pix_tfs[0], pix_tfs[1], *([c0_f32] * (2 * cdim))]
 
@@ -2081,13 +2032,14 @@ def _forward_3dgs_pallas_fused(
     use_split = split_max_ckpts > 0 and use_aos and save_bwd_state and n_isects > 0
     if use_split and (split_stride < chunk_sz or (split_stride & (split_stride - 1)) != 0):
         raise ValueError(f"split_stride must be a power of two >= {chunk_sz}, got {split_stride}")
+    n_ck_ch = 1 + cdim
     n_attr = 6 + cdim
     n_vecs = aos_stride // 4
     ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride) if use_aos else None
     has_to = tile_order_1d is not None
     n_ro = 11 if has_to else 10
     n_alias = 1 if use_split else 0
-    n_wo = 9 if use_split else 4
+    n_wo = 8 if use_split else 4
 
     def kernel(*k_args):
         ro_refs = k_args[:n_ro]
@@ -2107,9 +2059,7 @@ def _forward_3dgs_pallas_fused(
                 tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tw) + tx_s
 
         out_arg_types: tuple[object, ...] = (
-            (_REF_WO, _REF_WO, _REF_WO, _REF_WO, _REF_RW, _REF_WO, _REF_WO, _REF_WO, _REF_WO)
-            if use_split
-            else (_REF_WO,) * 4
+            (*((_REF_WO,) * 4), _REF_RW, _REF_WO, _REF_WO, _REF_WO) if use_split else (_REF_WO,) * 4
         )
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
@@ -2137,9 +2087,9 @@ def _forward_3dgs_pallas_fused(
             out_ir = ir_args[n_ro : n_ro + n_wo]
             out_rgb_ir, out_alpha_ir, out_ft_ir, out_ll_ir = out_ir[:4]
             if use_split:
-                ckpt_cnt_ir, ckpt_meta_ir, ckpt_t_ir, ckpt_c_ir, tile_lseg_ir = out_ir[4:9]
+                ckpt_cnt_ir, ckpt_meta_ir, ckpt_buf_ir, tile_lseg_ir = out_ir[4:8]
             else:
-                ckpt_cnt_ir = ckpt_meta_ir = ckpt_t_ir = ckpt_c_ir = tile_lseg_ir = None
+                ckpt_cnt_ir = ckpt_meta_ir = ckpt_buf_ir = tile_lseg_ir = None
             smem_ir = ir_args[n_ro + n_wo : -1]
             if n_isects > 0:
                 if use_aos:
@@ -2716,8 +2666,7 @@ def _forward_3dgs_pallas_fused(
                                 assert (
                                     ckpt_cnt_ir is not None
                                     and ckpt_meta_ir is not None
-                                    and ckpt_t_ir is not None
-                                    and ckpt_c_ir is not None
+                                    and ckpt_buf_ir is not None
                                     and s_ckpt_ir is not None
                                 )
                                 rel_next = arith.subi(next_idx, start)
@@ -2726,82 +2675,20 @@ def _forward_3dgs_pallas_fused(
                                     arith.andi(rel_next, arith.constant(i32, split_stride - 1)),
                                     c0_i32,
                                 )
-                                want_ckpt = arith.andi(arith.andi(has_next, next_any), at_bnd)
-                                if_ck = scf.IfOp(want_ckpt)
-                                with ir.InsertionPoint(if_ck.then_block):
-                                    is_t0 = arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32)
-                                    if_t0 = scf.IfOp(is_t0)
-                                    with ir.InsertionPoint(if_t0.then_block):
-                                        ci_0 = _ptx_atom_global_add_u32(
-                                            ckpt_cnt_ir, arith.constant(i64, 0), c1_i32
-                                        )
-                                        memref_d.store(ci_0, s_ckpt_ir, [arith.constant(idx_ty, 0)])
-                                        scf.yield_([])
-                                    gpu_d.barrier()
-                                    ci = memref_d.load(s_ckpt_ir, [arith.constant(idx_ty, 0)])
-                                    in_cap = arith.cmpi(
-                                        arith.CmpIPredicate.ult,
-                                        ci,
-                                        arith.constant(i32, split_max_ckpts),
-                                    )
-                                    if_cap = scf.IfOp(in_cap)
-                                    with ir.InsertionPoint(if_cap.then_block):
-                                        if_m0 = scf.IfOp(is_t0)
-                                        with ir.InsertionPoint(if_m0.then_block):
-                                            _ptx_st_global_v2_i32(
-                                                tile_global,
-                                                rel_next,
-                                                ckpt_meta_ir,
-                                                arith.extui(i64, arith.shli(ci, c1_i32)),
-                                            )
-                                            # Track the tile's last accepted boundary in SMEM to keep k_loop regs unchanged.
-                                            memref_d.store(
-                                                rel_next, s_ckpt_ir, [arith.constant(idx_ty, 1)]
-                                            )
-                                            scf.yield_([])
-                                        lx_tile = arith.ori(
-                                            arith.shli(
-                                                arith.andi(warp, c1_i32), arith.constant(i32, 3)
-                                            ),
-                                            arith.andi(lane, arith.constant(i32, 7)),
-                                        )
-                                        ly_tile = arith.ori(
-                                            arith.shli(
-                                                arith.shrui(warp, c1_i32), arith.constant(i32, 2)
-                                            ),
-                                            arith.shrui(lane, arith.constant(i32, 3)),
-                                        )
-                                        local_pix_i32 = arith.ori(
-                                            arith.shli(ly_tile, arith.constant(i32, 4)), lx_tile
-                                        )
-                                        t_off = arith.addi(
-                                            arith.shli(ci, arith.constant(i32, 8)), local_pix_i32
-                                        )
-                                        memref_d.store(
-                                            k_res[1], ckpt_t_ir, [arith.index_cast(idx_ty, t_off)]
-                                        )
-                                        ci_c_base = (
-                                            ci
-                                            if cdim == 1
-                                            else arith.muli(ci, arith.constant(i32, cdim))
-                                        )
-                                        for c in range(cdim):
-                                            c_slot = (
-                                                ci_c_base
-                                                if c == 0
-                                                else arith.addi(ci_c_base, arith.constant(i32, c))
-                                            )
-                                            c_off = arith.addi(
-                                                arith.shli(c_slot, arith.constant(i32, 8)),
-                                                local_pix_i32,
-                                            )
-                                            memref_d.store(
-                                                k_res[3 + c],
-                                                ckpt_c_ir,
-                                                [arith.index_cast(idx_ty, c_off)],
-                                            )
-                                        scf.yield_([])
-                                    scf.yield_([])
+                                _mlir_splitk_store_planes(
+                                    arith.andi(arith.andi(has_next, next_any), at_bnd),
+                                    tile_global,
+                                    rel_next,
+                                    [k_res[1], *k_res[3 : 3 + cdim]],
+                                    ckpt_cnt_ir,
+                                    ckpt_meta_ir,
+                                    ckpt_buf_ir,
+                                    s_ckpt_ir,
+                                    tid_i32,
+                                    warp,
+                                    lane,
+                                    split_max_ckpts,
+                                )
                             scf.yield_([next_idx, nxt_buf, next_any, *k_res])
                         else:
                             next_any = _ptx_bar_red_or_cta(next_alive)
@@ -2904,8 +2791,7 @@ def _forward_3dgs_pallas_fused(
             (
                 jax.ShapeDtypeStruct((1,), jnp.int32),
                 jax.ShapeDtypeStruct((split_max_ckpts * 2,), jnp.int32),
-                jax.ShapeDtypeStruct((split_max_ckpts * 256,), jnp.float32),
-                jax.ShapeDtypeStruct((split_max_ckpts * cdim * 256,), jnp.float32),
+                jax.ShapeDtypeStruct((split_max_ckpts * n_ck_ch * 256,), jnp.float32),
                 jax.ShapeDtypeStruct((total_tiles,), jnp.int32),
             )
             if use_split
@@ -4393,7 +4279,7 @@ def _backward_3dgs_pallas(
     det_perm: DetPerm | None = None,
     gid_slot: int | None = None,
     tile_order_1d: Array | None = None,
-    split_state: tuple[Array, Array, Array, Array, Array, Array] | None = None,
+    split_state: tuple[Array, Array, Array, Array, Array] | None = None,
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
@@ -5042,10 +4928,10 @@ def _rast3d_pallas_fwd(
     i32_dummy = jnp.zeros((1,), dtype=jnp.int32)
     to_res = tile_order_1d if tile_order_1d is not None else i32_dummy
     if split_max_ckpts > 0:
-        ckpt_cnt, ckpt_meta, ckpt_t, ckpt_c, tile_lseg = fwd_out[4:9]
-        split_res = (rgb, ckpt_cnt, ckpt_meta, ckpt_t, ckpt_c, tile_lseg)
+        ckpt_cnt, ckpt_meta, ckpt_buf, tile_lseg = fwd_out[4:8]
+        split_res = (rgb, ckpt_cnt, ckpt_meta, ckpt_buf, tile_lseg)
     else:
-        split_res = (placeholder, i32_dummy, i32_dummy, placeholder, placeholder, i32_dummy)
+        split_res = (placeholder, i32_dummy, i32_dummy, placeholder, i32_dummy)
     return (
         rgb.reshape(n_imgs, height, width, cdim),
         alpha.reshape(n_imgs, height, width, 1),
@@ -5095,7 +4981,7 @@ def _rast3d_pallas_bwd(
     del has_radii
     m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local, pc_a = res[:12]
     dp_rows, dp_ends, dp_seg, dp_lim, vis_ord_v, vis_cnt_v, to_v = res[12:19]
-    split_res = res[19:25]
+    split_res = res[19:24]
     del vis_ord_v, vis_cnt_v
     use_lpt = _should_use_lpt_3dgs(tile_size, cdim, n_imgs * tw * th, n_isects)
     aos_stride = _aos_stride_3dgs(cdim)
