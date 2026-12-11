@@ -22,7 +22,7 @@ splatax
 
 * **三层独立后端调度**\ （``@jax.jit``）：按 GPU 架构自动选择单一完整后端，不进行跨 GPU 后端的逐算子回退——**Pallas Mosaic GPU**\ （``splatax.pallas``，Hopper / Blackwell ``sm_90+`` 完整算子集）→ **CuTe DSL**\ （``splatax.kernels``，Hopper 之前 NVIDIA GPU 完整算子集）→ **纯 JAX**\ （``splatax._impl``，CPU 与 ``float64`` 参考实现）。运行时可通过环境变量 ``SPLATAX_BACKEND=auto|pallas|cute|jax`` 显式指定。
 
-* **显存与训练效率**：在同一台 NVIDIA RTX 5090（Mip-NeRF 360，7 场景 30k 步、无损 PNG）上，``splatax main``\ （``v0.1.2`` 之后主干，Pallas 后端）相对 ``gsplat 1.6.0``\ （启用 ``fused-ssim`` 与 fused Adam）的 **总体加速比为 2.66×**\ （63 次有效运行的纯训练耗时为 **2.45 h vs 6.52 h**），默认 3DGS 达到 **29.21 dB PSNR / 0.879 SSIM**、耗时 **2m22s**\ （**2.80×**）、峰值显存为 **3.02 GB**\ （较 ``gsplat 1.6.0`` 的 4.61 GB 降低 **34.5%**，较 Inria 3DGS 的 8.95 GB 降低 **66.3%**），``mcmc (3M)`` 达到 **29.99 dB / 0.895 SSIM**。完整的 140 组同一 GPU 对比见 :doc:`tests/eval`。
+* **显存与训练效率**：在同一台 NVIDIA RTX 5090（Mip-NeRF 360，7 场景 30k 步、无损 PNG）上，``splatax main``\ （``v0.1.2`` 之后主干，Pallas 后端）相对 ``gsplat 1.6.0``\ （启用 ``fused-ssim`` 与 fused Adam）的 **总体加速比为 3.17×**\ （63 次有效运行的纯训练耗时为 **2.05 h vs 6.52 h**），默认 3DGS 达到 **29.10 dB PSNR / 0.878 SSIM**、耗时 **1m55s**\ （**3.47×**）、峰值显存为 **3.05 GB**\ （较 ``gsplat 1.6.0`` 的 4.61 GB 降低 **33.8%**，较 Inria 3DGS 的 8.95 GB 降低 **65.9%**），``mcmc (3M)`` 达到 **29.97 dB / 0.895 SSIM**。完整的 140 组同一 GPU 对比见 :doc:`tests/eval`。
 
 * **零解包压缩推理（1,750+ FPS）**：``GaussianInferenceScene`` 与 ``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 与 CuTe DSL 上均可在 GPU 寄存器内解码 FP16 / ``32b`` / ``16b`` YCoCg SH3 比特流，在 RTX 5090 上 100 万高斯 @ 720p 下可达 **1,665–1,759 FPS**\ （Pallas）与 **1,647–1,691 FPS**\ （CuTe），较 ``gsplat 1.6.0`` ``rasterization()`` 最高加速 **3.7×**。详见 :doc:`examples/large_scale` 与 :doc:`tests/profile`。
 
