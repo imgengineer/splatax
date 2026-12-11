@@ -68,6 +68,7 @@ def build_compiled_train_step(
     shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
     enable_tile_bwd_sampling: bool = False,
     tile_size: int = 16,
+    enable_shn_v_gate: bool = False,
 ):
     """Build a `@jax.jit` render + loss + SelectiveAdam + stats/MCMC-noise training step.
 
@@ -201,6 +202,7 @@ def build_compiled_train_step(
         shn_sr_seed: Array | None = None,
         tile_bwd_keep: Array | None = None,
         tile_bwd_seed: Array | None = None,
+        shn_v_thr: Array | None = None,
     ):
         if has_aux:
             assert aux_in is not None
@@ -395,6 +397,16 @@ def build_compiled_train_step(
                         if (dynamic_sh_degree and fuse_sh_bwd and dyn_sh_deg is not None)
                         else {}
                     ),
+                    **(
+                        {"_shn_v_gate": (exp_avg_sqs["shN"], shn_v_thr)}
+                        if (
+                            enable_shn_v_gate
+                            and fuse_sh_bwd
+                            and fused6_backend == "pallas"
+                            and shn_v_thr is not None
+                        )
+                        else {}
+                    ),
                     **extra_render_kw,
                 )
                 info = out[-1]
@@ -517,6 +529,16 @@ def build_compiled_train_step(
                         fused6_backend == "pallas"
                         and shn_moment_mode == "bfloat16"
                         and shn_sr_seed is not None
+                    )
+                    else {}
+                ),
+                **(
+                    {"shn_v_thr": shn_v_thr}
+                    if (
+                        enable_shn_v_gate
+                        and fuse_sh_bwd
+                        and fused6_backend == "pallas"
+                        and shn_v_thr is not None
                     )
                     else {}
                 ),
@@ -774,6 +796,8 @@ def build_compiled_train_step(
             idx += 1
         if enable_tile_bwd_sampling:
             tile_bwd_keep, tile_bwd_seed = extra[idx], extra[idx + 1]
+            idx += 2
+        shn_v_thr = extra[idx] if enable_shn_v_gate else None
         return _step_body(
             params,
             exp_avgs,
@@ -795,6 +819,7 @@ def build_compiled_train_step(
             shn_sr_seed,
             tile_bwd_keep,
             tile_bwd_seed,
+            shn_v_thr,
         )
 
     return _compiled_step

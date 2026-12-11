@@ -318,6 +318,7 @@ def spherical_harmonics(
     _defer_bwd: bool = False,
     _radii_mask: Array | None = None,
     _active_sh_degree: Array | None = None,
+    _shn_v_gate: tuple[Array, Array] | None = None,
 ) -> Array:
     """Evaluate spherical harmonics (SH) colors for every camera and Gaussian.
 
@@ -404,6 +405,7 @@ def spherical_harmonics(
             defer_bwd=_defer_bwd,
             radii_mask=_radii_mask,
             active_degree=_active_sh_degree,
+            shn_v_gate=_shn_v_gate,
         )
     if _use_cute(means.dtype) and sh_dtype_ok and sh_supported:
         from .kernels.sh import spherical_harmonics_cute

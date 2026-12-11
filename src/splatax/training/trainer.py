@@ -136,6 +136,7 @@ def _make_pure_render_splats_fn(
         _defer_sh_bwd: bool = False,
         _packed_slots: tuple[Array, int] | None = None,
         _active_sh_degree: Array | None = None,
+        _shn_v_gate: tuple[Array, Array] | None = None,
         _skip_aux_outputs: bool = False,
         _skip_median: bool = False,
     ):
@@ -179,6 +180,7 @@ def _make_pure_render_splats_fn(
                 _defer_sh_bwd=_defer_sh_bwd,
                 _packed_slots=_packed_slots,
                 _active_sh_degree=_active_sh_degree,
+                _shn_v_gate=_shn_v_gate,
                 _skip_aux_outputs=_skip_aux_outputs,
                 _skip_median=_skip_median,
             )
@@ -222,6 +224,7 @@ def _make_pure_render_splats_fn(
             _defer_sh_bwd=_defer_sh_bwd,
             _packed_slots=_packed_slots,
             _active_sh_degree=_active_sh_degree,
+            _shn_v_gate=_shn_v_gate,
         )
 
     return _render
@@ -277,6 +280,9 @@ class TrainConfig:
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
     shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32"
+    shn_active_ratio: float = 1.0
+    shn_active_start_iter: int = 15_000
+    shn_active_update_every: int = 500
     tile_bwd_keep_ratio: float = 1.0
     tile_bwd_start_iter: int = 0
     tile_bwd_stop_iter: int | None = None
@@ -486,6 +492,17 @@ class Trainer:
             "sh0": self.cfg.sh0_lr,
             "shN": self.cfg.shN_lr,
         }
+        if not (0.0 < float(self.cfg.shn_active_ratio) <= 1.0):
+            raise ValueError(
+                f"shn_active_ratio must be in (0, 1], got {self.cfg.shn_active_ratio!r}"
+            )
+        if float(self.cfg.shn_active_ratio) < 1.0 and self.cfg.shN_moment_dtype not in (
+            "bfloat16_row",
+            "rmsprop_row",
+        ):
+            raise ValueError(
+                "shn_active_ratio < 1.0 requires shN_moment_dtype='bfloat16_row' or 'rmsprop_row'"
+            )
         if not (0.0 < float(self.cfg.tile_bwd_keep_ratio) <= 1.0):
             raise ValueError(
                 f"tile_bwd_keep_ratio must be in (0, 1], got {self.cfg.tile_bwd_keep_ratio!r}"
@@ -583,6 +600,8 @@ class Trainer:
         self._lr_cache: dict[str, tuple[float, Array]] = {}
         self._mcmc_scale_cache: tuple[float, Array] | None = None
         self._zero_f32_scalar: Array = jnp.asarray(0.0, dtype=jnp.float32)
+        self._shn_v_thr: float = -1.0
+        self._shn_v_thr_arr: Array = jnp.asarray(-1.0, dtype=jnp.float32)
         self._n_scalar_cache: tuple[int, Array] | None = None
         self._sh_deg_scalar_cache: dict[int, Array] = {}
         self._owned_param_ids: set[int] = set()
@@ -896,6 +915,7 @@ class Trainer:
         dynamic_sh_degree: bool = False,
         shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
         enable_tile_bwd_sampling: bool = False,
+        enable_shn_v_gate: bool = False,
     ):
         use_pallas_f32 = _use_pallas(jnp.float32)
         use_cute_f32 = _use_cute(jnp.float32)
@@ -934,6 +954,7 @@ class Trainer:
             bool(dynamic_sh_degree),
             shn_moment_mode,
             bool(enable_tile_bwd_sampling),
+            bool(enable_shn_v_gate),
         )
         fn = self._jit_step_cache.get(key)
         if fn is not None:
@@ -1008,6 +1029,7 @@ class Trainer:
                 shn_moment_mode=shn_moment_mode,
                 enable_tile_bwd_sampling=bool(enable_tile_bwd_sampling),
                 tile_size=int(self.cfg.tile_size),
+                enable_shn_v_gate=bool(enable_shn_v_gate),
             )
             if can_share:
                 _SHARED_JIT_STEP_CACHE[shared_key] = fn
@@ -1051,6 +1073,7 @@ class Trainer:
         _defer_sh_bwd: bool = False,
         _packed_slots: tuple[Array, int] | None = None,
         _active_sh_degree: Array | None = None,
+        _shn_v_gate: tuple[Array, Array] | None = None,
         _skip_aux_outputs: bool = False,
         _skip_median: bool = False,
     ):
@@ -1127,6 +1150,7 @@ class Trainer:
                 _defer_sh_bwd=_defer_sh_bwd,
                 _packed_slots=_packed_slots,
                 _active_sh_degree=_active_sh_degree,
+                _shn_v_gate=_shn_v_gate,
                 _skip_aux_outputs=_skip_aux_outputs,
                 _skip_median=_skip_median,
             )
@@ -1171,6 +1195,7 @@ class Trainer:
             _defer_sh_bwd=_defer_sh_bwd,
             _packed_slots=_packed_slots,
             _active_sh_degree=_active_sh_degree,
+            _shn_v_gate=_shn_v_gate,
         )
 
     def _take_dummy_stat(self, attr: str) -> Array:
@@ -1913,6 +1938,21 @@ class Trainer:
             else:
                 shn_mode = "float32"
             use_tile_bwd = float(self.cfg.tile_bwd_keep_ratio) < 1.0
+            use_shn_v_gate = (
+                float(self.cfg.shn_active_ratio) < 1.0
+                and shn_mode in ("bfloat16_row", "rmsprop_row")
+                and n > 0
+                and C == 1
+                and _use_pallas(jnp.float32)
+            )
+            if use_shn_v_gate and step >= int(self.cfg.shn_active_start_iter):
+                upd_every = max(int(self.cfg.shn_active_update_every), 1)
+                if self._shn_v_thr < 0.0 or (
+                    (step - int(self.cfg.shn_active_start_iter)) % upd_every == 0
+                ):
+                    q_val = 1.0 - float(self.cfg.shn_active_ratio)
+                    self._shn_v_thr = float(jnp.quantile(v_in["shN"][:n].reshape(-1), q_val))
+                    self._shn_v_thr_arr = jnp.asarray(self._shn_v_thr, dtype=jnp.float32)
             compiled_step = self._get_jit_step(
                 cap=cap,
                 c=C,
@@ -1943,6 +1983,7 @@ class Trainer:
                 dynamic_sh_degree=can_dyn_sh,
                 shn_moment_mode=shn_mode,
                 enable_tile_bwd_sampling=use_tile_bwd,
+                enable_shn_v_gate=use_shn_v_gate,
             )
             if self._n_scalar_cache is None or self._n_scalar_cache[0] != n:
                 self._n_scalar_cache = (n, jnp.asarray(n, dtype=jnp.int32))
@@ -1989,6 +2030,8 @@ class Trainer:
                         jnp.asarray(tb_seed, dtype=jnp.int32),
                     )
                 )
+            if use_shn_v_gate:
+                extra_args.append(self._shn_v_thr_arr)
             step_out = compiled_step(
                 params_in,
                 m_in,
@@ -2955,6 +2998,16 @@ class Trainer:
             if use_jit_eval
             else None
         )
+        if splat_vals is not None and self._shn_v_thr >= 0.0 and "shN" in self.optimizers:
+            opt_s = self.optimizers["shN"]
+            p_s = opt_s.param_groups[0]["params"][0]
+            st_s = opt_s.state.get(opt_s._param_key(p_s))
+            if st_s is not None and "exp_avg_sq" in st_s:
+                splat_vals["shN"] = jnp.where(
+                    st_s["exp_avg_sq"] > jnp.float32(self._shn_v_thr),
+                    splat_vals["shN"],
+                    jnp.float32(0.0),
+                )
         splat_sig = (
             tuple((k, tuple(v.shape), v.dtype) for k, v in sorted(splat_vals.items()))
             if splat_vals is not None
@@ -3217,13 +3270,22 @@ class Trainer:
         """
         self._flush_bucket()
         s = self.scene.splats
+        shn_exp = s["shN"].get_value()
+        if self._shn_v_thr >= 0.0 and "shN" in self.optimizers:
+            opt_s = self.optimizers["shN"]
+            p_s = opt_s.param_groups[0]["params"][0]
+            st_s = opt_s.state.get(opt_s._param_key(p_s))
+            if st_s is not None and "exp_avg_sq" in st_s:
+                shn_exp = jnp.where(
+                    st_s["exp_avg_sq"] > jnp.float32(self._shn_v_thr), shn_exp, jnp.float32(0.0)
+                )
         return export_splats(
             means=s["means"].get_value(),
             scales=s["scales"].get_value(),
             quats=s["quats"].get_value(),
             opacities=s["opacities"].get_value(),
             sh0=s["sh0"].get_value(),
-            shN=s["shN"].get_value(),
+            shN=shn_exp,
             format=format,
             save_to=str(path),
         )

@@ -786,6 +786,7 @@ def selective_adam_trainer_tail_pallas(
     opacity_reg: float = 0.0,
     active_sh_degree: Array | None = None,
     sr_seed: Array | None = None,
+    shn_v_thr: Array | None = None,
 ) -> tuple[
     tuple[Array, Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array, Array],
@@ -819,6 +820,7 @@ def selective_adam_trainer_tail_pallas(
         and d_shN > 1
     )
     shn_any_row_v = bool(shn_row_v or shn_rms_row)
+    has_shn_v_thr = bool(shn_v_thr is not None and shn_any_row_v and fuse_shN and has_shN)
     if m5_is_bf16 != v5_is_bf16 and not shn_row_v:
         raise ValueError(
             "shN exp_avgs and exp_avg_sqs must share dtype (both float32 or both bfloat16), "
@@ -932,7 +934,7 @@ def selective_adam_trainer_tail_pallas(
             _add_ref("ocnt", ocnt_ref, writable=True)
             if need_radii_stat:
                 _add_ref("orstat", orstat_ref, writable=True)
-        if is_bucketed or has_dyn_sh or shn_bf16:
+        if is_bucketed or has_dyn_sh or shn_bf16 or has_shn_v_thr:
             _add_ref("n_act", n_act_ref, writable=False)
         if has_means_extra:
             _add_ref("gm_ex", gm_extra_ref, writable=False)
@@ -1573,9 +1575,24 @@ def selective_adam_trainer_tail_pallas(
                         # one FP32 second moment per visible Gaussian and broadcast inv_den in SMEM.
                         s_vden_r = ir_r("s_vden")
                         inv_eps_c = _ptx_rcp_approx(eps_c)
+                        v_thr_slot = 1 + int(has_dyn_sh) + int(shn_bf16)
                         if_rv_w = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32))
                         with ir.InsertionPoint(if_rv_w.then_block):
-                            if_rv_vis = scf.IfOp(_row_visible(tid_i32))
+                            v_thr_rv = (
+                                arith.bitcast(
+                                    f32,
+                                    memref_d.load(
+                                        ir_r("n_act"), [arith.constant(idx_ty, v_thr_slot)]
+                                    ),
+                                )
+                                if has_shn_v_thr
+                                else c0_f32
+                            )
+                            if_rv_vis = (
+                                scf.IfOp(_row_visible(tid_i32), [i1], has_else=True)
+                                if has_shn_v_thr
+                                else scf.IfOp(_row_visible(tid_i32))
+                            )
                             with ir.InsertionPoint(if_rv_vis.then_block):
                                 v_idx = arith.addi(g_base_idx, tid)
                                 v_old_r = memref_d.load(ov5_r, [v_idx])
@@ -1667,10 +1684,29 @@ def selective_adam_trainer_tail_pallas(
                                     else if_nzv.results[0]
                                 )
                                 memref_d.store(s_scale_r, s_vden_r, [tid])
-                                scf.yield_([])
+                                if has_shn_v_thr:
+                                    scf.yield_(
+                                        [arith.cmpf(arith.CmpFPredicate.OGT, v_old_r, v_thr_rv)]
+                                    )
+                                else:
+                                    scf.yield_([])
+                            if has_shn_v_thr:
+                                with ir.InsertionPoint(if_rv_vis.else_block):
+                                    scf.yield_([c0_i1])
+                                g_mask_rv = _ptx_vote_ballot(if_rv_vis.results[0])
+                                if_l0_rv = scf.IfOp(
+                                    arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32)
+                                )
+                                with ir.InsertionPoint(if_l0_rv.then_block):
+                                    memref_d.store(
+                                        arith.andi(hvo_mask, g_mask_rv), s_meta_r, [c2_idx]
+                                    )
+                                    scf.yield_([])
                             scf.yield_([])
                         if not (shn_rms_row and not need_shn_recon):
                             gpu_d.barrier()
+                            if has_shn_v_thr and need_shn_recon:
+                                hvo_mask = memref_d.load(s_meta_r, [c2_idx])
 
                     def _emit_rms_store(
                         idx_p: ir.Value,
@@ -2445,6 +2481,13 @@ def selective_adam_trainer_tail_pallas(
             jnp.asarray(sr_seed, dtype=jnp.int32).reshape(())
             if sr_seed is not None
             else jnp.asarray(0, dtype=jnp.int32)
+        )
+    if has_shn_v_thr:
+        assert shn_v_thr is not None
+        meta_items.append(
+            jax.lax.bitcast_convert_type(
+                jnp.asarray(shn_v_thr, dtype=jnp.float32).reshape(()), jnp.int32
+            )
         )
     flat_args.append(jnp.stack(meta_items))
     flat_args.append(jnp.asarray(lrs, dtype=jnp.float32).reshape(6))

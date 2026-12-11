@@ -476,12 +476,15 @@ def _sh_dense_fwd_coalesced_pallas(
     clamp_rgb: bool,
     inline_vm: bool = False,
     active_deg_1d: Array | None = None,
+    v_gate_1d: Array | None = None,
 ) -> Array:
     """Overlapped 32-row SMEM SH forward with 1D TMA bulk load (Hopper+) & active-row compaction."""
     m_count = B * C * N
     is_rad_mask = bool(has_mask and mask_1d.dtype == jnp.int32)
-    has_act_deg = active_deg_1d is not None
+    has_v_gate = bool(v_gate_1d is not None and has_mask and is_split and B * C == 1)
+    has_act_deg = active_deg_1d is not None and (not has_v_gate or int(active_deg_1d.size) >= 2)
     act_deg_arg = active_deg_1d if active_deg_1d is not None else jnp.zeros((1,), dtype=jnp.int32)
+    v_gate_arg = v_gate_1d if v_gate_1d is not None else jnp.zeros((1,), dtype=jnp.float32)
     num_bases = (deg + 1) ** 2
     row_elems = ((k_stride - 1) if is_split else k_stride) * cdim
     active_elems = ((num_bases - 1) if is_split else num_bases) * cdim
@@ -501,17 +504,29 @@ def _sh_dense_fwd_coalesced_pallas(
     tile_bytes = 32 * row_elems * 4
 
     def kernel(
-        m_ref, oc_ref, c0_ref, cN_ref, msk_ref, adeg_ref, out_ref, s_rows, s_meta, s_bv, s_c, s_mbar
+        m_ref,
+        oc_ref,
+        c0_ref,
+        cN_ref,
+        msk_ref,
+        adeg_ref,
+        vg_ref,
+        out_ref,
+        s_rows,
+        s_meta,
+        s_bv,
+        s_c,
+        s_mbar,
     ):
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 6,
+                *(plgpu.RefType(write=False),) * 7,
                 plgpu.RefType(read=False),
                 *(plgpu.RefType(),) * 5,
             ),
             return_type=(),
         )
-        def _run_fwd(ctx, mr, ocr, c0r, cnr, mskr, adegr, outr, srows, smeta, sbv, sc, smbar):
+        def _run_fwd(ctx, mr, ocr, c0r, cnr, mskr, adegr, vgr, outr, srows, smeta, sbv, sc, smbar):
             del ctx
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
@@ -555,12 +570,22 @@ def _sh_dense_fwd_coalesced_pallas(
             d_out = c0_i32 if cdim == 1 else arith.subi(tid_i32, arith.muli(r_out, c_cdim))
 
             # Phase 1 (only when masked): Warp 0 loads masks, builds vis_mask & compacted s_rows.
+            c0_vis_mask = c0_i32
             if has_mask:
                 if_w0m = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32))
                 with ir.InsertionPoint(if_w0m.then_block):
                     idx_r = arith.addi(g_base, tid_i32)
                     in_r = arith.cmpi(arith.CmpIPredicate.slt, idx_r, c_mcnt)
-                    if_m = scf.IfOp(in_r, [i1], has_else=True)
+                    res_m_tys = [i1, i1] if has_v_gate else [i1]
+                    v_thr_f32 = (
+                        arith.bitcast(
+                            f32,
+                            memref_d.load(adegr, [arith.constant(idx_ty, 1 if has_act_deg else 0)]),
+                        )
+                        if has_v_gate
+                        else c0_f32
+                    )
+                    if_m = scf.IfOp(in_r, res_m_tys, has_else=True)
                     with ir.InsertionPoint(if_m.then_block):
                         if is_rad_mask:
                             r2_i64 = arith.shli(arith.extsi(i64, idx_r), arith.constant(i64, 1))
@@ -572,11 +597,21 @@ def _sh_dense_fwd_coalesced_pallas(
                         else:
                             mv = memref_d.load(mskr, [arith.index_cast(idx_ty, idx_r)])
                             vis_m = arith.cmpi(arith.CmpIPredicate.ne, arith.extsi(i32, mv), c0_i32)
-                        scf.yield_([vis_m])
+                        if has_v_gate:
+                            if_vg = scf.IfOp(vis_m, [i1], has_else=True)
+                            with ir.InsertionPoint(if_vg.then_block):
+                                vg_v = memref_d.load(vgr, [arith.index_cast(idx_ty, idx_r)])
+                                scf.yield_([arith.cmpf(arith.CmpFPredicate.OGT, vg_v, v_thr_f32)])
+                            with ir.InsertionPoint(if_vg.else_block):
+                                scf.yield_([arith.constant(i1, 0)])
+                            scf.yield_([if_vg.results[0], vis_m])
+                        else:
+                            scf.yield_([vis_m])
                     with ir.InsertionPoint(if_m.else_block):
-                        scf.yield_([arith.constant(i1, 0)])
+                        scf.yield_([arith.constant(i1, 0)] * len(res_m_tys))
                     act_r = if_m.results[0]
                     vmask = _ptx_vote_ballot(act_r)
+                    orig_vmask = _ptx_vote_ballot(if_m.results[1]) if has_v_gate else vmask
                     below = arith.subi(arith.shli(c1_i32, tid_i32), c1_i32)
                     rank = _ptx_popc(arith.andi(vmask, below))
                     if_ar = scf.IfOp(act_r)
@@ -587,11 +622,16 @@ def _sh_dense_fwd_coalesced_pallas(
                     with ir.InsertionPoint(if_t0.then_block):
                         memref_d.store(vmask, smeta, [c0_idx])
                         memref_d.store(_ptx_popc(vmask), smeta, [c1_idx])
+                        if has_v_gate:
+                            memref_d.store(orig_vmask, smeta, [arith.constant(idx_ty, 2)])
                         scf.yield_([])
                     scf.yield_([])
                 gpu_d.barrier()
                 vis_mask = memref_d.load(smeta, [c0_idx])
                 n_act = memref_d.load(smeta, [c1_idx])
+                c0_vis_mask = (
+                    memref_d.load(smeta, [arith.constant(idx_ty, 2)]) if has_v_gate else vis_mask
+                )
             else:
                 # All rows in [0, block_rows) are active; skip Phase 1 & Barrier 1 completely!
                 is_full_blk = arith.cmpi(arith.CmpIPredicate.eq, block_rows, c32_i32)
@@ -662,9 +702,18 @@ def _sh_dense_fwd_coalesced_pallas(
                 if has_mask
                 else arith.constant(i1, 1)
             )
+            row_c0_out = (
+                arith.cmpi(
+                    arith.CmpIPredicate.ne,
+                    arith.andi(arith.shrui(c0_vis_mask, r_out), c1_i32),
+                    c0_i32,
+                )
+                if has_v_gate
+                else row_vis_out
+            )
             # Load split sh0 only for active visible output lanes, overlapping Phase-2 shN loads.
             if is_split:
-                if_c0p = scf.IfOp(arith.andi(in_out, row_vis_out), [f32], has_else=True)
+                if_c0p = scf.IfOp(arith.andi(in_out, row_c0_out), [f32], has_else=True)
                 with ir.InsertionPoint(if_c0p.then_block):
                     scf.yield_([memref_d.load(c0r, [out_idx])])
                 with ir.InsertionPoint(if_c0p.else_block):
@@ -921,7 +970,19 @@ def _sh_dense_fwd_coalesced_pallas(
                         )
                     scf.yield_([acc])
                 with ir.InsertionPoint(if_ao.else_block):
-                    scf.yield_([c05_f32 if clamp_rgb else c0_f32])
+                    if has_v_gate:
+                        assert c0_pre is not None
+                        d_acc = arith.mulf(arith.constant(f32, 0.28209479177387814), c0_pre)
+                        if clamp_rgb:
+                            d_sh = arith.addf(d_acc, c05_f32)
+                            d_acc = arith.select(
+                                arith.cmpf(arith.CmpFPredicate.OGT, d_sh, c0_f32), d_sh, c0_f32
+                            )
+                        scf.yield_(
+                            [arith.select(row_c0_out, d_acc, c05_f32 if clamp_rgb else c0_f32)]
+                        )
+                    else:
+                        scf.yield_([c05_f32 if clamp_rgb else c0_f32])
                 memref_d.store(if_ao.results[0], outr, [out_idx])
                 scf.yield_([])
 
@@ -932,6 +993,7 @@ def _sh_dense_fwd_coalesced_pallas(
             cN_ref,
             msk_ref,
             adeg_ref,
+            vg_ref,
             out_ref,
             s_rows,
             s_meta,
@@ -946,7 +1008,7 @@ def _sh_dense_fwd_coalesced_pallas(
         grid=(pl.cdiv(m_count, 32),),
         scratch_types=(
             plgpu.SMEM((32 if has_mask else 1,), jnp.int32),
-            plgpu.SMEM((2 if has_mask else 1,), jnp.int32),
+            plgpu.SMEM(((3 if has_v_gate else 2) if has_mask else 1,), jnp.int32),
             plgpu.SMEM((32 * bv_stride,), jnp.float32),
             plgpu.SMEM((32 * sm_stride,), jnp.float32),
             plgpu.SMEM((2,), jnp.int32),
@@ -956,7 +1018,7 @@ def _sh_dense_fwd_coalesced_pallas(
         compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
-    )(means_1d, ocam_1d, c0_1d, cN_1d, mask_1d, act_deg_arg)
+    )(means_1d, ocam_1d, c0_1d, cN_1d, mask_1d, act_deg_arg, v_gate_arg)
 
 
 def _sh_dense_bwd_coalesced_pallas(
@@ -1527,6 +1589,7 @@ def _sh_dense_fwd_pallas(
     clamp_rgb: bool,
     inline_vm: bool = False,
     active_deg_1d: Array | None = None,
+    v_gate_1d: Array | None = None,
 ) -> Array:
     if (
         deg >= 1
@@ -1551,6 +1614,7 @@ def _sh_dense_fwd_pallas(
             clamp_rgb=clamp_rgb,
             inline_vm=inline_vm,
             active_deg_1d=active_deg_1d,
+            v_gate_1d=v_gate_1d,
         )
     if active_deg_1d is not None:
         raise ValueError("active_degree requires the coalesced dense Pallas SH forward path")
@@ -1987,29 +2051,7 @@ def _sh_dense_bwd_pallas(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=(
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-    ),
+    nondiff_argnums=tuple(range(7, 29)),
 )
 @vary_outputs
 def _sh_dense_pallas_op(
@@ -2019,6 +2061,7 @@ def _sh_dense_pallas_op(
     cN_flat,
     msk_flat,
     act_deg_flat,
+    v_gate_flat,
     B: int,
     C: int,
     N: int,
@@ -2040,6 +2083,7 @@ def _sh_dense_pallas_op(
     defer_bwd: bool,
     inline_vm: bool,
     has_act_deg: bool,
+    has_v_gate: bool,
 ):
     del (
         m_elems,
@@ -2069,7 +2113,8 @@ def _sh_dense_pallas_op(
         is_split=is_split,
         clamp_rgb=clamp_rgb,
         inline_vm=inline_vm,
-        active_deg_1d=act_deg_flat if has_act_deg else None,
+        active_deg_1d=act_deg_flat if (has_act_deg or has_v_gate) else None,
+        v_gate_1d=v_gate_flat if has_v_gate else None,
     )
 
 
@@ -2080,6 +2125,7 @@ def _sh_dense_pallas_fwd(
     cN_flat,
     msk_flat,
     act_deg_flat,
+    v_gate_flat,
     B,
     C,
     N,
@@ -2101,6 +2147,7 @@ def _sh_dense_pallas_fwd(
     defer_bwd,
     inline_vm,
     has_act_deg,
+    has_v_gate,
 ):
     del (
         m_elems,
@@ -2129,7 +2176,8 @@ def _sh_dense_pallas_fwd(
         is_split=is_split,
         clamp_rgb=clamp_rgb,
         inline_vm=inline_vm,
-        active_deg_1d=act_deg_flat if has_act_deg else None,
+        active_deg_1d=act_deg_flat if (has_act_deg or has_v_gate) else None,
+        v_gate_1d=v_gate_flat if has_v_gate else None,
     )
     if defer_bwd:
         z1 = jnp.zeros((1,), dtype=jnp.float32)
@@ -2166,16 +2214,18 @@ def _sh_dense_pallas_bwd(
     defer_bwd,
     inline_vm,
     has_act_deg,
+    has_v_gate,
     res,
     v_out,
 ):
-    del has_act_deg
+    del has_act_deg, has_v_gate
     if defer_bwd:
         return (
             jnp.broadcast_to(jnp.float32(0.0), (m_elems,)),
             jnp.broadcast_to(jnp.float32(0.0), (max(B * C * 16, 1) if inline_vm else oc_elems,)),
             v_out.astype(jnp.float32).reshape(-1),
             jnp.broadcast_to(jnp.float32(0.0), (cN_elems,)),
+            None,
             None,
             None,
         )
@@ -2225,7 +2275,7 @@ def _sh_dense_pallas_bwd(
     gcN_ret = (
         jnp.broadcast_to(jnp.float32(0.0), cN_flat.shape) if (skip_shN_grad and is_split) else gcN
     )
-    return gm, goc_ret, gc0, gcN_ret, None, None
+    return gm, goc_ret, gc0, gcN_ret, None, None, None
 
 
 _sh_dense_pallas_op.defvjp(vma_fwd(_sh_dense_pallas_fwd), vma_bwd(_sh_dense_pallas_bwd))
@@ -2585,6 +2635,7 @@ def spherical_harmonics_pallas(
     defer_bwd: bool = False,
     radii_mask: Array | None = None,
     active_degree: Array | None = None,
+    shn_v_gate: tuple[Array, Array] | None = None,
 ) -> Array:
     """Pallas Mosaic GPU spherical harmonics (degrees 0..4, FP32/FP16/BF16, dense & packed)."""
     if not 0 <= degrees_to_use <= 4:
@@ -2706,10 +2757,26 @@ def spherical_harmonics_pallas(
             if active_degree is not None and not defer_bwd:
                 raise ValueError("active_degree requires defer_bwd=True")
             has_act_deg = active_degree is not None
+            has_v_gate = shn_v_gate is not None
+            if has_v_gate and not (defer_bwd and has_mask and is_split and B * n_cams == 1):
+                raise ValueError(
+                    "shn_v_gate requires single-camera masked split SH with defer_bwd=True"
+                )
+            meta_deg: list[Array] = []
+            if active_degree is not None:
+                meta_deg.append(jnp.asarray(active_degree, dtype=jnp.int32).reshape(1))
+            if shn_v_gate is not None:
+                vg_arr, vg_thr = shn_v_gate
+                meta_deg.append(
+                    jax.lax.bitcast_convert_type(
+                        jnp.asarray(vg_thr, dtype=jnp.float32).reshape(1), jnp.int32
+                    )
+                )
+                v_gate_arg = jnp.asarray(vg_arr, dtype=jnp.float32).reshape(-1)
+            else:
+                v_gate_arg = jnp.zeros((1,), dtype=jnp.float32)
             act_deg_arg = (
-                jnp.asarray(active_degree, dtype=jnp.int32).reshape(1)
-                if active_degree is not None
-                else jnp.zeros((1,), dtype=jnp.int32)
+                jnp.concatenate(meta_deg, axis=0) if meta_deg else jnp.zeros((1,), dtype=jnp.int32)
             )
             out_flat = _sh_dense_pallas_op(
                 m_flat,
@@ -2718,6 +2785,7 @@ def spherical_harmonics_pallas(
                 cN_flat,
                 mask_arg,
                 act_deg_arg,
+                v_gate_arg,
                 B,
                 n_cams,
                 n_gauss,
@@ -2739,6 +2807,7 @@ def spherical_harmonics_pallas(
                 bool(defer_bwd),
                 inline_vm,
                 has_act_deg,
+                has_v_gate,
             )
             return out_flat.reshape(*out_batch_shape, cdim)
 

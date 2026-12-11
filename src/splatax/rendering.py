@@ -498,6 +498,7 @@ def _assemble_render_features(
     defer_sh_bwd: bool = False,
     radii: Array | None = None,
     active_sh_degree: Array | None = None,
+    shn_v_gate: tuple[Array, Array] | None = None,
 ) -> tuple[Array, int, int]:
     """Assemble color, extra_signals, and depth channels into a single feature tensor."""
     feat_parts: list[Array] = []
@@ -531,6 +532,7 @@ def _assemble_render_features(
                 _defer_bwd=defer_sh_bwd,
                 _radii_mask=None if effective_packed else radii,
                 _active_sh_degree=active_sh_degree,
+                _shn_v_gate=shn_v_gate,
             )
         else:
             c_eval = _normalize_feature_layout(
@@ -721,6 +723,7 @@ def rasterization(
     _defer_sh_bwd: bool = False,
     _packed_slots: tuple[Array, int] | None = None,
     _active_sh_degree: Array | None = None,
+    _shn_v_gate: tuple[Array, Array] | None = None,
 ) -> tuple[Array, Array, dict[str, Any]]:
     """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization.
 
@@ -893,6 +896,7 @@ def rasterization(
             defer_sh_bwd=_defer_sh_bwd,
             radii=cam_radii,
             active_sh_degree=_active_sh_degree,
+            shn_v_gate=_shn_v_gate,
         )
         return proj, feats
 
@@ -1337,6 +1341,7 @@ def rasterization_2dgs(
     _defer_sh_bwd: bool = False,
     _packed_slots: tuple[Array, int] | None = None,
     _active_sh_degree: Array | None = None,
+    _shn_v_gate: tuple[Array, Array] | None = None,
     _skip_aux_outputs: bool = False,
     _skip_median: bool = False,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
@@ -1462,6 +1467,7 @@ def rasterization_2dgs(
             _defer_bwd=_defer_sh_bwd,
             _radii_mask=None if packed else radii,
             _active_sh_degree=_active_sh_degree,
+            _shn_v_gate=_shn_v_gate,
         )
     else:
         c_eval = _normalize_feature_layout(
