@@ -94,6 +94,134 @@ def _mlir_accutile_span_bounds(
     )
 
 
+def _mlir_lp_disk_setup(
+    mx: ir.Value,
+    my: ir.Value,
+    opa_ok: ir.Value,
+    t_lp: ir.Value,
+    lp_inv_sq: float,
+    is_y: ir.Value,
+    clip_bounds: tuple[ir.Value, ir.Value, ir.Value, ir.Value] | None,
+    tile_size: int,
+    tile_width: int,
+    tile_height: int,
+) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value, ir.Value, ir.Value, ir.Value, ir.Value]:
+    """Per-thread MLIR setup for the 2DGS isotropic screen-space low-pass disk."""
+    i32 = ir.IntegerType.get_signless(32)
+    f32 = ir.F32Type.get()
+    c0_i32 = arith.constant(i32, 0)
+    c0_f = arith.constant(f32, 0.0)
+    c05_f = arith.constant(f32, 0.5)
+    c1_f = arith.constant(f32, 1.0)
+    c_tsm1 = arith.constant(f32, _accutile_tsm1(tile_size))
+    c_inv_ts = arith.constant(f32, float(1.0 / tile_size))
+    d_ok = arith.andi(opa_ok, arith.cmpf(arith.CmpFPredicate.OGT, t_lp, c0_f))
+    safe_t = arith.select(d_ok, t_lp, c0_f)
+    r_lp = math_d.fma(
+        _ptx_sqrt_approx(arith.mulf(safe_t, arith.constant(f32, float(1.0 / lp_inv_sq)))),
+        arith.constant(f32, 1.005),
+        arith.constant(f32, 1e-3),
+    )
+    r2_lp = arith.mulf(r_lp, r_lp)
+    dpx = arith.subf(mx, c05_f)
+    dpy = arith.subf(my, c05_f)
+    if clip_bounds is not None:
+        cx0, cx1, cy0, cy1 = clip_bounds
+    else:
+        cx0 = cy0 = c0_i32
+        cx1 = arith.constant(i32, tile_width)
+        cy1 = arith.constant(i32, tile_height)
+    dx0, dx1 = _mlir_accutile_span_bounds(
+        arith.subf(dpx, r_lp), arith.addf(dpx, r_lp), cx0, cx1, c_tsm1, c_inv_ts, c1_f
+    )
+    dy0, dy1 = _mlir_accutile_span_bounds(
+        arith.subf(dpy, r_lp), arith.addf(dpy, r_lp), cy0, cy1, c_tsm1, c_inv_ts, c1_f
+    )
+    d_valid = arith.andi(
+        d_ok,
+        arith.andi(
+            arith.cmpi(arith.CmpIPredicate.sgt, dx1, dx0),
+            arith.cmpi(arith.CmpIPredicate.sgt, dy1, dy0),
+        ),
+    )
+    return (
+        d_valid,
+        arith.select(is_y, dpy, dpx),
+        arith.select(is_y, dpx, dpy),
+        r2_lp,
+        arith.select(is_y, dy0, dx0),
+        arith.select(is_y, dy1, dx1),
+        arith.select(is_y, dx0, dy0),
+        arith.select(is_y, dx1, dy1),
+    )
+
+
+def _mlir_lp_disk_span(
+    u: ir.Value,
+    line: ir.Value,
+    c_tsm1: ir.Value,
+    c_inv_ts: ir.Value,
+    c1_f: ir.Value,
+    d_state: tuple[ir.Value, ...],
+) -> tuple[ir.Value, ir.Value]:
+    """Return the discrete tile span ``[df, de)`` of the low-pass disk on strip ``u``."""
+    i32 = ir.IntegerType.get_signless(32)
+    f32 = ir.F32Type.get()
+    c0_i32 = arith.constant(i32, 0)
+    c0_f = arith.constant(f32, 0.0)
+    d_valid, d_pu, d_pv, r2_lp, d_u0, d_u1, d_v0, d_v1 = d_state
+    in_du = arith.andi(
+        d_valid,
+        arith.andi(
+            arith.cmpi(arith.CmpIPredicate.sge, u, d_u0),
+            arith.cmpi(arith.CmpIPredicate.slt, u, d_u1),
+        ),
+    )
+    lo_gap = arith.subf(line, d_pu)
+    hi_gap = arith.subf(d_pu, arith.addf(line, c_tsm1))
+    gap = arith.select(arith.cmpf(arith.CmpFPredicate.OGT, lo_gap, hi_gap), lo_gap, hi_gap)
+    du = arith.select(arith.cmpf(arith.CmpFPredicate.OGT, gap, c0_f), gap, c0_f)
+    rem2 = math_d.fma(arith.negf(du), du, r2_lp)
+    hit = arith.andi(in_du, arith.cmpf(arith.CmpFPredicate.OGE, rem2, c0_f))
+    vh = _ptx_sqrt_approx(arith.select(hit, rem2, c0_f))
+    df, de = _mlir_accutile_span_bounds(
+        arith.subf(d_pv, vh), arith.addf(d_pv, vh), d_v0, d_v1, c_tsm1, c_inv_ts, c1_f
+    )
+    return arith.select(hit, df, c0_i32), arith.select(hit, de, c0_i32)
+
+
+def _mlir_union_spans(
+    ef: ir.Value, ee: ir.Value, df: ir.Value, de: ir.Value
+) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value, ir.Value]:
+    """Unite ``[ef, ee)`` and ``[df, de)`` into disjoint ascending ``(a0, l0, a1, l1, tot)``."""
+    i1 = ir.IntegerType.get_signless(1)
+    i32 = ir.IntegerType.get_signless(32)
+    c0_i32 = arith.constant(i32, 0)
+    el = arith.maxsi(arith.subi(ee, ef), c0_i32)
+    dl = arith.maxsi(arith.subi(de, df), c0_i32)
+    e_empty = arith.cmpi(arith.CmpIPredicate.eq, el, c0_i32)
+    d_empty = arith.cmpi(arith.CmpIPredicate.eq, dl, c0_i32)
+    swap = arith.ori(
+        e_empty,
+        arith.andi(
+            arith.xori(d_empty, arith.constant(i1, 1)),
+            arith.cmpi(arith.CmpIPredicate.slt, df, ef),
+        ),
+    )
+    e_end = arith.addi(ef, el)
+    d_end = arith.addi(df, dl)
+    a0 = arith.select(swap, df, ef)
+    ae = arith.select(swap, d_end, e_end)
+    b0 = arith.select(swap, ef, df)
+    be = arith.select(swap, e_end, d_end)
+    l0 = arith.subi(ae, a0)
+    b_empty = arith.cmpi(arith.CmpIPredicate.eq, b0, be)
+    a1 = arith.maxsi(ae, b0)
+    e1 = arith.maxsi(ae, be)
+    l1 = arith.select(b_empty, c0_i32, arith.subi(e1, a1))
+    return a0, l0, a1, l1, arith.addi(l0, l1)
+
+
 def _mlir_eval_2dgs_ell_conic(
     mx: ir.Value,
     my: ir.Value,
@@ -101,6 +229,8 @@ def _mlir_eval_2dgs_ell_conic(
     ry: ir.Value,
     ms: Sequence[ir.Value],
     t: ir.Value,
+    *,
+    include_lp_pad: bool = True,
 ) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value, ir.Value]:
     """Emit conservative opacity-aware enclosing ellipse ``(ex, ey, a, b, c)`` for a 2DGS surfel."""
     f32 = ir.F32Type.get()
@@ -134,12 +264,15 @@ def _mlir_eval_2dgs_ell_conic(
     s00 = math_d.fma(ex, ex, arith.negf(arith.mulf(inv_dt, q00)))
     s01 = math_d.fma(ex, ey, arith.negf(arith.mulf(inv_dt, q01)))
     s11 = math_d.fma(ey, ey, arith.negf(arith.mulf(inv_dt, q11)))
-    ddx = arith.subf(ex, mx)
-    ddy = arith.subf(ey, my)
-    dm = _ptx_sqrt_approx(math_d.fma(ddx, ddx, arith.mulf(ddy, ddy)))
-    r_lp = _ptx_sqrt_approx(arith.mulf(t, c_inv_flt))
-    r2 = arith.addf(r_lp, dm)
-    pad = math_d.fma(r2, r2, arith.constant(f32, 1e-4))
+    if include_lp_pad:
+        ddx = arith.subf(ex, mx)
+        ddy = arith.subf(ey, my)
+        dm = _ptx_sqrt_approx(math_d.fma(ddx, ddx, arith.mulf(ddy, ddy)))
+        r_lp = _ptx_sqrt_approx(arith.mulf(t, c_inv_flt))
+        r2 = arith.addf(r_lp, dm)
+        pad = math_d.fma(r2, r2, arith.constant(f32, 1e-4))
+    else:
+        pad = arith.constant(f32, 1e-4)
     inv_t = arith.divf(arith.constant(f32, 1.005), t)
     e00 = arith.addf(s00, pad)
     e11 = arith.addf(s11, pad)
@@ -203,6 +336,8 @@ def _mlir_store_2dgs_ell_conic(
     ocon_ir: ir.Value,
     g2_i64: ir.Value,
     g3_idx: ir.Value,
+    *,
+    include_lp_pad: bool = True,
 ) -> None:
     """Compute and store ``(ell_m2d, ell_con)`` for a visible 2DGS surfel when above alpha cutoff."""
     idx_ty = ir.IndexType.get()
@@ -218,7 +353,9 @@ def _mlir_store_2dgs_ell_conic(
         t = arith.select(arith.cmpf(arith.CmpFPredicate.OLT, t_raw, c_ext2), t_raw, c_ext2)
         if_t = scf.IfOp(arith.cmpf(arith.CmpFPredicate.OGT, t, c0_f))
         with ir.InsertionPoint(if_t.then_block):
-            omx, omy, oa, ob, oc = _mlir_eval_2dgs_ell_conic(mx, my, rx, ry, ms, t)
+            omx, omy, oa, ob, oc = _mlir_eval_2dgs_ell_conic(
+                mx, my, rx, ry, ms, t, include_lp_pad=include_lp_pad
+            )
             _ptx_st_global_v2_f32(omx, omy, om2_ir, g2_i64)
             memref_d.store(oa, ocon_ir, [g3_idx])
             memref_d.store(ob, ocon_ir, [arith.addi(g3_idx, arith.constant(idx_ty, 1))])
@@ -232,6 +369,8 @@ def conics_from_2dgs_pallas(
     radii: Array,
     ray_transforms: Array,
     opacities: Array,
+    *,
+    include_lp_pad: bool = True,
 ) -> tuple[Array, Array]:
     """Build provably conservative opacity-aware enclosing AccuTile ellipses for 2DGS surfels.
 
@@ -316,7 +455,13 @@ def conics_from_2dgs_pallas(
                             M10, M11, M12 = _lrt(3), _lrt(4), _lrt(5)
                             M20, M21, M22 = _lrt(6), _lrt(7), _lrt(8)
                             out_mx, out_my, out_a, out_b, out_c = _mlir_eval_2dgs_ell_conic(
-                                mx, my, rx, ry, (M00, M01, M02, M10, M11, M12, M20, M21, M22), t
+                                mx,
+                                my,
+                                rx,
+                                ry,
+                                (M00, M01, M02, M10, M11, M12, M20, M21, M22),
+                                t,
+                                include_lp_pad=include_lp_pad,
                             )
                             scf.yield_([rx, ry, out_mx, out_my, out_a, out_b, out_c])
                         with ir.InsertionPoint(if_t.else_block):
@@ -809,6 +954,7 @@ def _mlir_accutile_setup(
     c_inv_ts = arith.constant(f32, float(1.0 / tile_size))
 
     disc = arith.subf(arith.mulf(b, b), arith.mulf(a, c))
+    opa_ok = arith.cmpf(arith.CmpFPredicate.OGE, opa, c_athr)
     valid = arith.andi(
         arith.andi(
             arith.cmpf(arith.CmpFPredicate.OLT, disc, c0_f),
@@ -816,10 +962,10 @@ def _mlir_accutile_setup(
         ),
         arith.andi(
             arith.cmpf(arith.CmpFPredicate.OGT, c, c0_f),
-            arith.cmpf(arith.CmpFPredicate.OGE, opa, c_athr),
+            opa_ok,
         ),
     )
-    safe_opa = arith.select(valid, opa, c1_f)
+    safe_opa = arith.select(opa_ok, opa, c1_f)
     t_log = arith.mulf(c2_f, math_d.log(arith.mulf(safe_opa, c_inv_athr)))
     t = arith.select(arith.cmpf(arith.CmpFPredicate.OLT, t_log, c_ext2), t_log, c_ext2)
     valid = arith.andi(valid, arith.cmpf(arith.CmpFPredicate.OGT, t, c0_f))
@@ -921,9 +1067,11 @@ def _count_tiles_pallas(
     tile_height: int,
     use_accutile: bool,
     ell_m2d_1d: Array | None = None,
+    lp_filter_inv_sq: float | None = None,
 ) -> Array:
     block = 256
     has_ell = bool(use_accutile and ell_m2d_1d is not None)
+    has_lp = bool(use_accutile and lp_filter_inv_sq is not None and lp_filter_inv_sq > 0.0)
     em2_in = ell_m2d_1d if has_ell else jnp.zeros((1,), dtype=jnp.float32)
 
     def kernel(m2d_ref, rad_ref, con_ref, opa_ref, em2_ref, out_ref):
@@ -1003,11 +1151,42 @@ def _count_tiles_pallas(
                         ) = _mlir_accutile_setup(
                             emx, emy, a, b, c, opa, tile_size, tile_width, tile_height, clip_b
                         )
-                        if_v = scf.IfOp(valid, [i32], has_else=True)
+                        if has_lp:
+                            assert lp_filter_inv_sq is not None
+                            d_state = _mlir_lp_disk_setup(
+                                mx,
+                                my,
+                                arith.cmpf(
+                                    arith.CmpFPredicate.OGE,
+                                    opa,
+                                    arith.constant(f32, float(ALPHA_THRESHOLD)),
+                                ),
+                                t,
+                                lp_filter_inv_sq,
+                                is_y,
+                                clip_b,
+                                tile_size,
+                                tile_width,
+                                tile_height,
+                            )
+                            d_val, d_u0, d_u1 = d_state[0], d_state[4], d_state[5]
+                            any_valid = arith.ori(valid, d_val)
+                            lu0 = arith.select(
+                                valid, arith.select(d_val, arith.minsi(u0, d_u0), u0), d_u0
+                            )
+                            lu1 = arith.select(
+                                valid, arith.select(d_val, arith.maxsi(u1, d_u1), u1), d_u1
+                            )
+                        else:
+                            d_state = ()
+                            any_valid = valid
+                            lu0, lu1 = u0, u1
+                        if_v = scf.IfOp(any_valid, [i32], has_else=True)
                         with ir.InsertionPoint(if_v.then_block):
                             c_ts = arith.constant(f32, float(tile_size))
+                            c_tsm1 = arith.constant(f32, _accutile_tsm1(tile_size))
                             c1_f = arith.constant(f32, 1.0)
-                            line0 = arith.mulf(arith.sitofp(f32, u0), c_ts)
+                            line0 = arith.mulf(arith.sitofp(f32, lu0), c_ts)
                             in_ch0 = arith.andi(
                                 arith.cmpf(arith.CmpFPredicate.OLE, bu_min, line0),
                                 arith.cmpf(arith.CmpFPredicate.OLE, line0, bu_max),
@@ -1019,13 +1198,13 @@ def _count_tiles_pallas(
                             lmax0 = arith.select(in_ch0, cmax0, bv_min)
                             # Independent per-thread loop — ZERO CTA barriers!
                             w_op = scf.WhileOp(
-                                [i32, f32, f32, f32, i32], [u0, line0, lmin0, lmax0, c0_i32]
+                                [i32, f32, f32, f32, i32], [lu0, line0, lmin0, lmax0, c0_i32]
                             )
                             wb = w_op.before.blocks.append(i32, f32, f32, f32, i32)
                             wa = w_op.after.blocks.append(i32, f32, f32, f32, i32)
                             with ir.InsertionPoint(wb):
                                 scf.ConditionOp(
-                                    arith.cmpi(arith.CmpIPredicate.slt, wb.arguments[0], u1),
+                                    arith.cmpi(arith.CmpIPredicate.slt, wb.arguments[0], lu1),
                                     list(wb.arguments),
                                 )
                             with ir.InsertionPoint(wa):
@@ -1063,15 +1242,24 @@ def _count_tiles_pallas(
                                     emax,
                                 )
                                 first, end = _mlir_accutile_span_bounds(
-                                    emin,
-                                    emax,
-                                    v0,
-                                    v1,
-                                    arith.constant(f32, _accutile_tsm1(tile_size)),
-                                    c_inv_ts,
-                                    c1_f,
+                                    emin, emax, v0, v1, c_tsm1, c_inv_ts, c1_f
                                 )
-                                span = arith.maxsi(arith.subi(end, first), c0_i32)
+                                if has_lp:
+                                    e_in = arith.andi(
+                                        valid,
+                                        arith.andi(
+                                            arith.cmpi(arith.CmpIPredicate.sge, u, u0),
+                                            arith.cmpi(arith.CmpIPredicate.slt, u, u1),
+                                        ),
+                                    )
+                                    ef = arith.select(e_in, first, c0_i32)
+                                    ee = arith.select(e_in, end, c0_i32)
+                                    df, de = _mlir_lp_disk_span(
+                                        u, line, c_tsm1, c_inv_ts, c1_f, d_state
+                                    )
+                                    _, _, _, _, span = _mlir_union_spans(ef, ee, df, de)
+                                else:
+                                    span = arith.maxsi(arith.subi(end, first), c0_i32)
                                 scf.yield_(
                                     [
                                         arith.addi(u, c1_i32),
@@ -1172,6 +1360,7 @@ def _emit_tiles_pallas(
     active_count: Array | None = None,
     emit_vis_ids_1d: Array | None = None,
     ell_m2d_1d: Array | None = None,
+    lp_filter_inv_sq: float | None = None,
 ) -> tuple[Array, Array]:
     block = 256
     warps = block // 32
@@ -1180,6 +1369,7 @@ def _emit_tiles_pallas(
     has_ac = active_count is not None
     has_vids = emit_vis_ids_1d is not None
     has_ell = bool(use_accutile and ell_m2d_1d is not None)
+    has_lp = bool(use_accutile and lp_filter_inv_sq is not None and lp_filter_inv_sq > 0.0)
     vids_in = emit_vis_ids_1d if has_vids else jnp.zeros((1,), dtype=jnp.int32)
     em2_in = ell_m2d_1d if has_ell else jnp.zeros((1,), dtype=jnp.float32)
     ac_in = (
@@ -1357,11 +1547,38 @@ def _emit_tiles_pallas(
                 ) = _mlir_accutile_setup(
                     emx, emy, a, b, c, opa, tile_size, tile_width, tile_height, clip_b
                 )
-                if_v = scf.IfOp(valid)
+                if has_lp:
+                    assert lp_filter_inv_sq is not None
+                    d_state = _mlir_lp_disk_setup(
+                        mx,
+                        my,
+                        arith.cmpf(
+                            arith.CmpFPredicate.OGE,
+                            opa,
+                            arith.constant(f32, float(ALPHA_THRESHOLD)),
+                        ),
+                        t,
+                        lp_filter_inv_sq,
+                        is_y,
+                        clip_b,
+                        tile_size,
+                        tile_width,
+                        tile_height,
+                    )
+                    d_val, d_u0, d_u1 = d_state[0], d_state[4], d_state[5]
+                    any_valid = arith.ori(valid, d_val)
+                    lu0 = arith.select(valid, arith.select(d_val, arith.minsi(u0, d_u0), u0), d_u0)
+                    lu1 = arith.select(valid, arith.select(d_val, arith.maxsi(u1, d_u1), u1), d_u1)
+                else:
+                    d_state = ()
+                    any_valid = valid
+                    lu0, lu1 = u0, u1
+                if_v = scf.IfOp(any_valid)
                 with ir.InsertionPoint(if_v.then_block):
                     c_ts = arith.constant(f32, float(tile_size))
+                    c_tsm1 = arith.constant(f32, _accutile_tsm1(tile_size))
                     c1_f = arith.constant(f32, 1.0)
-                    line0 = arith.mulf(arith.sitofp(f32, u0), c_ts)
+                    line0 = arith.mulf(arith.sitofp(f32, lu0), c_ts)
                     in_ch0 = arith.andi(
                         arith.cmpf(arith.CmpFPredicate.OLE, bu_min, line0),
                         arith.cmpf(arith.CmpFPredicate.OLE, line0, bu_max),
@@ -1370,13 +1587,13 @@ def _emit_tiles_pallas(
                     lmin0 = arith.select(in_ch0, cmin0, bv_max)
                     lmax0 = arith.select(in_ch0, cmax0, bv_min)
                     uw = scf.WhileOp(
-                        [i32, f32, f32, f32, i32], [u0, line0, lmin0, lmax0, base_slot]
+                        [i32, f32, f32, f32, i32], [lu0, line0, lmin0, lmax0, base_slot]
                     )
                     u_b = uw.before.blocks.append(i32, f32, f32, f32, i32)
                     u_a = uw.after.blocks.append(i32, f32, f32, f32, i32)
                     with ir.InsertionPoint(u_b):
                         scf.ConditionOp(
-                            arith.cmpi(arith.CmpIPredicate.slt, u_b.arguments[0], u1),
+                            arith.cmpi(arith.CmpIPredicate.slt, u_b.arguments[0], lu1),
                             list(u_b.arguments),
                         )
                     with ir.InsertionPoint(u_a):
@@ -1414,32 +1631,44 @@ def _emit_tiles_pallas(
                             emax,
                         )
                         first, end = _mlir_accutile_span_bounds(
-                            emin,
-                            emax,
-                            v0,
-                            v1,
-                            arith.constant(f32, _accutile_tsm1(tile_size)),
-                            c_inv_ts,
-                            c1_f,
+                            emin, emax, v0, v1, c_tsm1, c_inv_ts, c1_f
                         )
-                        v_for = scf.ForOp(first, end, c1_i32, [slot])
-                        with ir.InsertionPoint(v_for.body):
-                            v_v = v_for.induction_variable
-                            sl_v = v_for.inner_iter_args[0]
-                            tid_tile = arith.select(
-                                is_y,
-                                arith.addi(arith.muli(u, c_tw), v_v),
-                                arith.addi(arith.muli(v_v, c_tw), u),
+                        if has_lp:
+                            e_in = arith.andi(
+                                valid,
+                                arith.andi(
+                                    arith.cmpi(arith.CmpIPredicate.sge, u, u0),
+                                    arith.cmpi(arith.CmpIPredicate.slt, u, u1),
+                                ),
                             )
-                            store_fn(arith.ori(prefix, tid_tile), out_id, sl_v)
-                            scf.yield_([arith.addi(sl_v, c1_i32)])
+                            ef = arith.select(e_in, first, c0_i32)
+                            ee = arith.select(e_in, end, c0_i32)
+                            df, de = _mlir_lp_disk_span(u, line, c_tsm1, c_inv_ts, c1_f, d_state)
+                            a0, l0, a1, l1, _ = _mlir_union_spans(ef, ee, df, de)
+                            span_pairs = ((a0, arith.addi(a0, l0)), (a1, arith.addi(a1, l1)))
+                        else:
+                            span_pairs = ((first, end),)
+                        cur_sl = slot
+                        for sp_lo, sp_hi in span_pairs:
+                            v_for = scf.ForOp(sp_lo, sp_hi, c1_i32, [cur_sl])
+                            with ir.InsertionPoint(v_for.body):
+                                v_v = v_for.induction_variable
+                                sl_v = v_for.inner_iter_args[0]
+                                tid_tile = arith.select(
+                                    is_y,
+                                    arith.addi(arith.muli(u, c_tw), v_v),
+                                    arith.addi(arith.muli(v_v, c_tw), u),
+                                )
+                                store_fn(arith.ori(prefix, tid_tile), out_id, sl_v)
+                                scf.yield_([arith.addi(sl_v, c1_i32)])
+                            cur_sl = v_for.results[0]
                         scf.yield_(
                             [
                                 arith.addi(u, c1_i32),
                                 next_line,
                                 umin,
                                 umax,
-                                v_for.results[0],
+                                cur_sl,
                             ]
                         )
                     scf.yield_([])
@@ -1549,26 +1778,57 @@ def _emit_tiles_pallas(
                         tile_height,
                         b_clip,
                     )
-                    if_bv = scf.IfOp(valid)
+                    if has_lp:
+                        assert lp_filter_inv_sq is not None
+                        bd_state = _mlir_lp_disk_setup(
+                            b_mx,
+                            b_my,
+                            arith.cmpf(
+                                arith.CmpFPredicate.OGE,
+                                b_opa,
+                                arith.constant(f32, float(ALPHA_THRESHOLD)),
+                            ),
+                            t,
+                            lp_filter_inv_sq,
+                            is_y,
+                            b_clip,
+                            tile_size,
+                            tile_width,
+                            tile_height,
+                        )
+                        bd_val, bd_u0, bd_u1 = bd_state[0], bd_state[4], bd_state[5]
+                        b_any_valid = arith.ori(valid, bd_val)
+                        bu0 = arith.select(
+                            valid, arith.select(bd_val, arith.minsi(u0, bd_u0), u0), bd_u0
+                        )
+                        bu1 = arith.select(
+                            valid, arith.select(bd_val, arith.maxsi(u1, bd_u1), u1), bd_u1
+                        )
+                    else:
+                        bd_state = ()
+                        b_any_valid = valid
+                        bu0, bu1 = u0, u1
+                    if_bv = scf.IfOp(b_any_valid)
                     with ir.InsertionPoint(if_bv.then_block):
                         c_ts = arith.constant(f32, float(tile_size))
+                        c_tsm1 = arith.constant(f32, _accutile_tsm1(tile_size))
                         c1_f = arith.constant(f32, 1.0)
                         c31_i32 = arith.constant(i32, 31)
                         # Process 32 u-slices in parallel across warp lanes!
-                        uw = scf.WhileOp([i32, i32], [u0, b_base])
+                        uw = scf.WhileOp([i32, i32], [bu0, b_base])
                         u_b = uw.before.blocks.append(i32, i32)
                         u_a = uw.after.blocks.append(i32, i32)
                         with ir.InsertionPoint(u_b):
                             scf.ConditionOp(
-                                arith.cmpi(arith.CmpIPredicate.slt, u_b.arguments[0], u1),
+                                arith.cmpi(arith.CmpIPredicate.slt, u_b.arguments[0], bu1),
                                 list(u_b.arguments),
                             )
                         with ir.InsertionPoint(u_a):
                             u_base, cur_off = u_a.arguments
                             u_l = arith.addi(u_base, lane_i32)
                             if_u = scf.IfOp(
-                                arith.cmpi(arith.CmpIPredicate.slt, u_l, u1),
-                                [i32, i32],
+                                arith.cmpi(arith.CmpIPredicate.slt, u_l, bu1),
+                                [i32, i32, i32, i32] if has_lp else [i32, i32],
                                 has_else=True,
                             )
                             with ir.InsertionPoint(if_u.then_block):
@@ -1615,99 +1875,37 @@ def _emit_tiles_pallas(
                                     emax,
                                 )
                                 first_u, end_u = _mlir_accutile_span_bounds(
-                                    emin,
-                                    emax,
-                                    v0,
-                                    v1,
-                                    arith.constant(f32, _accutile_tsm1(tile_size)),
-                                    c_inv_ts,
-                                    c1_f,
+                                    emin, emax, v0, v1, c_tsm1, c_inv_ts, c1_f
                                 )
-                                len_u = arith.maxsi(arith.subi(end_u, first_u), c0_i32)
-                                scf.yield_([first_u, len_u])
+                                if has_lp:
+                                    e_in = arith.andi(
+                                        valid,
+                                        arith.andi(
+                                            arith.cmpi(arith.CmpIPredicate.sge, u_l, u0),
+                                            arith.cmpi(arith.CmpIPredicate.slt, u_l, u1),
+                                        ),
+                                    )
+                                    ef = arith.select(e_in, first_u, c0_i32)
+                                    ee = arith.select(e_in, end_u, c0_i32)
+                                    df, de = _mlir_lp_disk_span(
+                                        u_l, line, c_tsm1, c_inv_ts, c1_f, bd_state
+                                    )
+                                    a0_u, l0_u, a1_u, _, tot_u = _mlir_union_spans(ef, ee, df, de)
+                                    scf.yield_([a0_u, tot_u, l0_u, a1_u])
+                                else:
+                                    len_u = arith.maxsi(arith.subi(end_u, first_u), c0_i32)
+                                    scf.yield_([first_u, len_u])
                             with ir.InsertionPoint(if_u.else_block):
-                                scf.yield_([c0_i32, c0_i32])
+                                scf.yield_([c0_i32] * (4 if has_lp else 2))
                             first_u, len_u = if_u.results[0], if_u.results[1]
+                            l0_lane = if_u.results[2] if has_lp else len_u
+                            a1_lane = if_u.results[3] if has_lp else c0_i32
 
                             inc_u = _mlir_warp_scan_inc(len_u, lane_i32, 5)
                             pref_u = arith.subi(inc_u, len_u)
                             chunk_tot = _ptx_shfl_idx_i32(inc_u, c31_i32)
 
-                            if coalesced_emit:
-                                can_sm = arith.andi(
-                                    arith.cmpi(arith.CmpIPredicate.sgt, chunk_tot, c0_i32),
-                                    arith.cmpi(
-                                        arith.CmpIPredicate.sle,
-                                        chunk_tot,
-                                        arith.constant(i32, _EMIT_WCAP),
-                                    ),
-                                )
-                                if_sm = scf.IfOp(can_sm, has_else=True)
-                                with ir.InsertionPoint(if_sm.then_block):
-                                    if_lu = scf.IfOp(
-                                        arith.cmpi(arith.CmpIPredicate.sgt, len_u, c0_i32)
-                                    )
-                                    with ir.InsertionPoint(if_lu.then_block):
-                                        dv_for = scf.ForOp(c0_i32, len_u, c1_i32)
-                                        with ir.InsertionPoint(dv_for.body):
-                                            dv = dv_for.induction_variable
-                                            v_v = arith.addi(first_u, dv)
-                                            tid_tile = arith.select(
-                                                is_y,
-                                                arith.addi(arith.muli(u_l, c_tw), v_v),
-                                                arith.addi(arith.muli(v_v, c_tw), u_l),
-                                            )
-                                            _store_smem_w(
-                                                arith.ori(b_pref, tid_tile),
-                                                b_oid,
-                                                arith.addi(pref_u, dv),
-                                            )
-                                            scf.yield_([])
-                                        scf.yield_([])
-                                    _flush_smem_to_gmem(cur_off, chunk_tot)
-                                    _ptx_bar_warp_sync()
-                                    scf.yield_([])
-                                with ir.InsertionPoint(if_sm.else_block):
-                                    u_mask0 = _ptx_vote_ballot(
-                                        arith.cmpi(arith.CmpIPredicate.sgt, len_u, c0_i32)
-                                    )
-                                    wm = scf.WhileOp([i32], [u_mask0])
-                                    wmb = wm.before.blocks.append(i32)
-                                    wma = wm.after.blocks.append(i32)
-                                    with ir.InsertionPoint(wmb):
-                                        scf.ConditionOp(
-                                            arith.cmpi(
-                                                arith.CmpIPredicate.ne, wmb.arguments[0], c0_i32
-                                            ),
-                                            [wmb.arguments[0]],
-                                        )
-                                    with ir.InsertionPoint(wma):
-                                        um = wma.arguments[0]
-                                        ul = _ptx_clz(_ptx_brev(um))
-                                        um_nxt = arith.andi(um, arith.subi(um, c1_i32))
-                                        u_cur = arith.addi(u_base, ul)
-                                        fu = _ptx_shfl_idx_i32(first_u, ul)
-                                        lu = _ptx_shfl_idx_i32(len_u, ul)
-                                        pu = _ptx_shfl_idx_i32(pref_u, ul)
-                                        base_s = arith.addi(cur_off, pu)
-                                        dv_for = scf.ForOp(lane_i32, lu, c32_i32)
-                                        with ir.InsertionPoint(dv_for.body):
-                                            dv = dv_for.induction_variable
-                                            v_v = arith.addi(fu, dv)
-                                            tid_tile = arith.select(
-                                                is_y,
-                                                arith.addi(arith.muli(u_cur, c_tw), v_v),
-                                                arith.addi(arith.muli(v_v, c_tw), u_cur),
-                                            )
-                                            _store_gmem(
-                                                arith.ori(b_pref, tid_tile),
-                                                b_oid,
-                                                arith.addi(base_s, dv),
-                                            )
-                                            scf.yield_([])
-                                        scf.yield_([um_nxt])
-                                    scf.yield_([])
-                            else:
+                            def _emit_warp_gmem() -> None:
                                 u_mask0 = _ptx_vote_ballot(
                                     arith.cmpi(arith.CmpIPredicate.sgt, len_u, c0_i32)
                                 )
@@ -1728,12 +1926,22 @@ def _emit_tiles_pallas(
                                     u_cur = arith.addi(u_base, ul)
                                     fu = _ptx_shfl_idx_i32(first_u, ul)
                                     lu = _ptx_shfl_idx_i32(len_u, ul)
+                                    fl0 = _ptx_shfl_idx_i32(l0_lane, ul) if has_lp else lu
+                                    fa1 = _ptx_shfl_idx_i32(a1_lane, ul) if has_lp else c0_i32
                                     pu = _ptx_shfl_idx_i32(pref_u, ul)
                                     base_s = arith.addi(cur_off, pu)
                                     dv_for = scf.ForOp(lane_i32, lu, c32_i32)
                                     with ir.InsertionPoint(dv_for.body):
                                         dv = dv_for.induction_variable
-                                        v_v = arith.addi(fu, dv)
+                                        v_v = (
+                                            arith.select(
+                                                arith.cmpi(arith.CmpIPredicate.slt, dv, fl0),
+                                                arith.addi(fu, dv),
+                                                arith.addi(fa1, arith.subi(dv, fl0)),
+                                            )
+                                            if has_lp
+                                            else arith.addi(fu, dv)
+                                        )
                                         tid_tile = arith.select(
                                             is_y,
                                             arith.addi(arith.muli(u_cur, c_tw), v_v),
@@ -1746,6 +1954,56 @@ def _emit_tiles_pallas(
                                         )
                                         scf.yield_([])
                                     scf.yield_([um_nxt])
+
+                            if coalesced_emit:
+                                can_sm = arith.andi(
+                                    arith.cmpi(arith.CmpIPredicate.sgt, chunk_tot, c0_i32),
+                                    arith.cmpi(
+                                        arith.CmpIPredicate.sle,
+                                        chunk_tot,
+                                        arith.constant(i32, _EMIT_WCAP),
+                                    ),
+                                )
+                                if_sm = scf.IfOp(can_sm, has_else=True)
+                                with ir.InsertionPoint(if_sm.then_block):
+                                    if_lu = scf.IfOp(
+                                        arith.cmpi(arith.CmpIPredicate.sgt, len_u, c0_i32)
+                                    )
+                                    with ir.InsertionPoint(if_lu.then_block):
+                                        dv_for = scf.ForOp(c0_i32, len_u, c1_i32)
+                                        with ir.InsertionPoint(dv_for.body):
+                                            dv = dv_for.induction_variable
+                                            v_v = (
+                                                arith.select(
+                                                    arith.cmpi(
+                                                        arith.CmpIPredicate.slt, dv, l0_lane
+                                                    ),
+                                                    arith.addi(first_u, dv),
+                                                    arith.addi(a1_lane, arith.subi(dv, l0_lane)),
+                                                )
+                                                if has_lp
+                                                else arith.addi(first_u, dv)
+                                            )
+                                            tid_tile = arith.select(
+                                                is_y,
+                                                arith.addi(arith.muli(u_l, c_tw), v_v),
+                                                arith.addi(arith.muli(v_v, c_tw), u_l),
+                                            )
+                                            _store_smem_w(
+                                                arith.ori(b_pref, tid_tile),
+                                                b_oid,
+                                                arith.addi(pref_u, dv),
+                                            )
+                                            scf.yield_([])
+                                        scf.yield_([])
+                                    _flush_smem_to_gmem(cur_off, chunk_tot)
+                                    _ptx_bar_warp_sync()
+                                    scf.yield_([])
+                                with ir.InsertionPoint(if_sm.else_block):
+                                    _emit_warp_gmem()
+                                    scf.yield_([])
+                            else:
+                                _emit_warp_gmem()
                             scf.yield_(
                                 [arith.addi(u_base, c32_i32), arith.addi(cur_off, chunk_tot)]
                             )
@@ -4771,6 +5029,7 @@ def isect_tiles_pallas(
     return_det_perm: bool = False,
     return_compact_vis: bool = False,
     ell_means2d: Array | None = None,
+    lp_filter_inv_sq: float | None = None,
 ):
     """Pallas Mosaic GPU tile intersection matching isect_tiles_cute semantics 1:1.
 
@@ -4853,6 +5112,7 @@ def isect_tiles_pallas(
         tile_height=tile_height,
         use_accutile=use_accutile,
         ell_m2d_1d=ell_m2d_1d,
+        lp_filter_inv_sq=lp_filter_inv_sq,
     )
 
     use_depth_first = sort and num_tile_keys <= (1 << 24)
@@ -4997,6 +5257,7 @@ def isect_tiles_pallas(
         active_count=active_count,
         emit_vis_ids_1d=emit_vis_ids,
         ell_m2d_1d=ell_m2d_1d,
+        lp_filter_inv_sq=lp_filter_inv_sq,
     )
 
     want_perm = return_det_perm and use_depth_first

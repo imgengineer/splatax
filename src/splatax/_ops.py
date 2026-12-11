@@ -955,6 +955,7 @@ def fully_fused_projection_2dgs(
     _compute_cam_grad: bool = True,
     _packed_slots: tuple[Array, int] | None = None,
     _ell_opacities: Array | None = None,
+    _ell_include_lp_pad: bool = True,
 ):
     """Project 2D Gaussian surfels (2DGS) onto the image plane of every camera.
 
@@ -1029,6 +1030,7 @@ def fully_fused_projection_2dgs(
             packed=packed,
             packed_slots=_packed_slots,
             ell_opacities=_ell_opacities if not packed else None,
+            ell_include_lp_pad=_ell_include_lp_pad,
         )
     if _packed_slots is not None:
         raise ValueError("_packed_slots is only supported on the Pallas backend")
@@ -1093,6 +1095,7 @@ def isect_tiles(
     _return_det_perm: bool = False,
     _return_compact_vis: bool = False,
     _ell_means2d: Array | None = None,
+    _lp_filter_inv_sq: float | None = None,
 ):
     """Find the tiles overlapped by each projected Gaussian and sort the intersections.
 
@@ -1195,6 +1198,7 @@ def isect_tiles(
             return_det_perm=_return_det_perm,
             return_compact_vis=_return_compact_vis,
             ell_means2d=_ell_means2d,
+            lp_filter_inv_sq=_lp_filter_inv_sq,
         )
         comp = None
         if _return_compact_vis:

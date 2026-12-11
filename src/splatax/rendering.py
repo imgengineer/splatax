@@ -22,6 +22,7 @@ from ._cameras import (
     RollingShutterType,
     UnscentedTransformParameters,
 )
+from ._constants import FILTER_INV_SQUARE_2DGS
 from ._lidar import RowOffsetStructuredSpinningLidarModelParametersExt
 from ._ops import (
     _use_cute,
@@ -1332,6 +1333,7 @@ def rasterization_2dgs(
         _compute_cam_grad=_compute_cam_grad,
         _packed_slots=_packed_slots if packed else None,
         _ell_opacities=jax.lax.stop_gradient(opacities) if want_fused_ell_2d else None,
+        _ell_include_lp_pad=False,
     )
     fused_ell_m2d_2d: Array | None = None
     fused_ell_con_2d: Array | None = None
@@ -1416,22 +1418,23 @@ def rasterization_2dgs(
     tile_width = math.ceil(width / tile_size)
     tile_height = math.ceil(height / tile_size)
     feat_cdim_2d = int(features.shape[-1])
-    can_skip_tail_2d = (
-        _skip_isect_tail
-        and (
-            (_use_pallas(features.dtype) and _use_pallas(depths.dtype))
-            or (_use_cute(features.dtype) and _use_cute(depths.dtype))
-        )
-        and tile_size <= 16
-        and feat_cdim_2d <= 64
-        and not bool(jax.config.jax_enable_x64)
-    )
     use_pallas_2d = (
         _use_pallas(features.dtype)
         and _use_pallas(depths.dtype)
         and not bool(jax.config.jax_enable_x64)
     )
+    can_skip_tail_2d = (
+        (
+            use_pallas_2d
+            or (_skip_isect_tail and _use_cute(features.dtype) and _use_cute(depths.dtype))
+        )
+        and tile_size <= 16
+        and feat_cdim_2d <= 64
+        and not bool(jax.config.jax_enable_x64)
+    )
+    lp_inv_sq_2d: float | None = None
     if use_pallas_2d and int(depths.size) > 0:
+        lp_inv_sq_2d = float(FILTER_INV_SQUARE_2DGS)
         if fused_ell_m2d_2d is not None and fused_ell_con_2d is not None:
             isect_ell_m2d_2d, isect_con_2d = fused_ell_m2d_2d, fused_ell_con_2d
         else:
@@ -1442,6 +1445,7 @@ def rasterization_2dgs(
                 radii,
                 jax.lax.stop_gradient(ray_transforms),
                 jax.lax.stop_gradient(proj_opacities),
+                include_lp_pad=False,
             )
         isect_opa_2d: Array | None = jax.lax.stop_gradient(proj_opacities)
     else:
@@ -1475,6 +1479,7 @@ def rasterization_2dgs(
         _return_overflow=True,
         _return_compact_vis=can_compact_2d,
         _ell_means2d=isect_ell_m2d_2d,
+        _lp_filter_inv_sq=lp_inv_sq_2d,
     )
     compact_vis_2d = None
     if can_compact_2d:
@@ -1548,6 +1553,30 @@ def rasterization_2dgs(
         "...cij,...chwj->...chwi", camtoworlds[..., :3, :3], render_normals_cam
     )
 
+    lazy_tail_mask = (not _skip_isect_tail) and can_skip_tail_2d and flatten_ids.shape[0] > 0
+    if lazy_tail_mask:
+        pair_in_range = jnp.arange(flatten_ids.shape[0], dtype=jnp.int32) < pair_count_2d
+        meta_isect_ids = jnp.where(
+            pair_in_range, isect_ids.astype(jnp.uint32), jnp.uint32(0xFFFFFFFF)
+        )
+    else:
+        pair_in_range = None
+        meta_isect_ids = isect_ids
+    if compact_vis_2d is not None and flatten_ids.shape[0] > 0:
+        in_range = (
+            pair_in_range
+            if pair_in_range is not None
+            else (jnp.arange(flatten_ids.shape[0], dtype=jnp.int32) < pair_count_2d)
+        )
+        meta_flatten_ids = jnp.where(
+            in_range,
+            compact_vis_2d[0][jnp.clip(flatten_ids, 0, max(int(depths.size) - 1, 0))],
+            jnp.int32(-1),
+        )
+    elif pair_in_range is not None:
+        meta_flatten_ids = jnp.where(pair_in_range, flatten_ids, jnp.int32(-1))
+    else:
+        meta_flatten_ids = flatten_ids
     meta: dict[str, Any] = {
         "camera_ids": camera_ids,
         "gaussian_ids": gaussian_ids,
@@ -1560,16 +1589,8 @@ def rasterization_2dgs(
         "tile_width": tile_width,
         "tile_height": tile_height,
         "tiles_per_gauss": tiles_per_gauss,
-        "isect_ids": isect_ids,
-        "flatten_ids": (
-            jnp.where(
-                jnp.arange(flatten_ids.shape[0], dtype=jnp.int32) < pair_count_2d,
-                compact_vis_2d[0][jnp.clip(flatten_ids, 0, max(int(depths.size) - 1, 0))],
-                jnp.int32(-1),
-            )
-            if (compact_vis_2d is not None and flatten_ids.shape[0] > 0)
-            else flatten_ids
-        ),
+        "isect_ids": meta_isect_ids,
+        "flatten_ids": meta_flatten_ids,
         "isect_offsets": isect_offsets,
         "width": width,
         "height": height,

@@ -2428,6 +2428,7 @@ def _proj_2dgs_fwd_pallas(
     slots_1d: Array | None = None,
     nnz: int = 0,
     ell_opa_1d: Array | None = None,
+    ell_include_lp_pad: bool = True,
 ):
     n_total = B * C * N
     block = 128
@@ -2525,7 +2526,7 @@ def _proj_2dgs_fwd_pallas(
                     arith.cmpf(arith.CmpFPredicate.OLT, mc2, arith.constant(f32, far_plane)),
                 )
 
-                res_tys = [i1, i32, i32, f32, f32, *([f32] * 9), f32, f32, f32]
+                res_tys = [i1, i32, i32, f32, f32, *([f32] * 9), f32, f32, f32, f32]
                 if_z = scf.IfOp(in_z, res_tys, has_else=True)
                 with ir.InsertionPoint(if_z.then_block):
                     R00, R01, R02, t0 = _lvm(0), _lvm(1), _lvm(2), _lvm(3)
@@ -2657,7 +2658,23 @@ def _proj_2dgs_fwd_pallas(
                     with ir.InsertionPoint(if_sc.else_block):
                         scf.yield_([arith.constant(i1, 1)])
 
-                    if_fr2 = scf.IfOp(if_sc.results[0], res_tys, has_else=True)
+                    keep_fr = if_sc.results[0]
+                    if has_ell_opa:
+                        if_op_chk = scf.IfOp(keep_fr, [i1, f32], has_else=True)
+                        with ir.InsertionPoint(if_op_chk.then_block):
+                            opa_loaded = memref_d.load(eop_ir, [arith.index_cast(idx_ty, bn_i32)])
+                            opa_ok = arith.cmpf(
+                                arith.CmpFPredicate.OGE,
+                                opa_loaded,
+                                arith.constant(f32, float(ALPHA_THRESHOLD)),
+                            )
+                            scf.yield_([opa_ok, opa_loaded])
+                        with ir.InsertionPoint(if_op_chk.else_block):
+                            scf.yield_([c0_i1, c0_f])
+                        keep_fr, opa_fr = if_op_chk.results[0], if_op_chk.results[1]
+                    else:
+                        opa_fr = c0_f
+                    if_fr2 = scf.IfOp(keep_fr, res_tys, has_else=True)
                     with ir.InsertionPoint(if_fr2.then_block):
                         q_off_i64 = arith.shli(arith.extsi(i64, bn_i32), arith.constant(i64, 2))
                         qw, qx, qy, qz = _ptx_ld_global_v4_f32(q_ir, q_off_i64)
@@ -2709,15 +2726,36 @@ def _proj_2dgs_fwd_pallas(
                             arith.mulf(sgn, n2),
                         )
 
-                        M00 = _dot3(k00, k01, k02, u0, u1, u2)
-                        M01 = _dot3(k00, k01, k02, v0, v1, v2)
-                        M02 = _dot3(k00, k01, k02, mc0, mc1, mc2)
-                        M10 = _dot3(k10, k11, k12, u0, u1, u2)
-                        M11 = _dot3(k10, k11, k12, v0, v1, v2)
-                        M12 = _dot3(k10, k11, k12, mc0, mc1, mc2)
-                        M20 = _dot3(k20, k21, k22, u0, u1, u2)
-                        M21 = _dot3(k20, k21, k22, v0, v1, v2)
-                        M22 = _dot3(k20, k21, k22, mc0, mc1, mc2)
+                        if_pk_k = scf.IfOp(is_pinhole_k, [f32] * 9, has_else=True)
+                        with ir.InsertionPoint(if_pk_k.then_block):
+                            scf.yield_(
+                                [
+                                    math_d.fma(k00, u0, arith.mulf(k02, u2)),
+                                    math_d.fma(k00, v0, arith.mulf(k02, v2)),
+                                    math_d.fma(k00, mc0, arith.mulf(k02, mc2)),
+                                    math_d.fma(k11, u1, arith.mulf(k12, u2)),
+                                    math_d.fma(k11, v1, arith.mulf(k12, v2)),
+                                    math_d.fma(k11, mc1, arith.mulf(k12, mc2)),
+                                    u2,
+                                    v2,
+                                    mc2,
+                                ]
+                            )
+                        with ir.InsertionPoint(if_pk_k.else_block):
+                            scf.yield_(
+                                [
+                                    _dot3(k00, k01, k02, u0, u1, u2),
+                                    _dot3(k00, k01, k02, v0, v1, v2),
+                                    _dot3(k00, k01, k02, mc0, mc1, mc2),
+                                    _dot3(k10, k11, k12, u0, u1, u2),
+                                    _dot3(k10, k11, k12, v0, v1, v2),
+                                    _dot3(k10, k11, k12, mc0, mc1, mc2),
+                                    _dot3(k20, k21, k22, u0, u1, u2),
+                                    _dot3(k20, k21, k22, v0, v1, v2),
+                                    _dot3(k20, k21, k22, mc0, mc1, mc2),
+                                ]
+                            )
+                        M00, M01, M02, M10, M11, M12, M20, M21, M22 = list(if_pk_k.results)
 
                         d = math_d.fma(
                             M20, M20, math_d.fma(M21, M21, arith.negf(arith.mulf(M22, M22)))
@@ -2816,18 +2854,19 @@ def _proj_2dgs_fwd_pallas(
                                 nor0,
                                 nor1,
                                 nor2,
+                                opa_fr,
                             ]
                         )
                     with ir.InsertionPoint(if_fr2.else_block):
-                        scf.yield_([c0_i1, c0_i32, c0_i32, *([c0_f] * 14)])
+                        scf.yield_([c0_i1, c0_i32, c0_i32, *([c0_f] * 15)])
                     scf.yield_(list(if_fr2.results))
                 with ir.InsertionPoint(if_z.else_block):
-                    scf.yield_([c0_i1, c0_i32, c0_i32, *([c0_f] * 14)])
+                    scf.yield_([c0_i1, c0_i32, c0_i32, *([c0_f] * 15)])
 
                 r_vals = list(if_z.results)
                 valid_v, rx_i, ry_i, mean_x_v, mean_y_v = r_vals[:5]
                 ms_v = r_vals[5:14]
-                nor0_v, nor1_v, nor2_v = r_vals[14:17]
+                nor0_v, nor1_v, nor2_v, opa_v = r_vals[14:18]
 
                 if packed_mode == 1:
                     memref_d.store(
@@ -2901,7 +2940,6 @@ def _proj_2dgs_fwd_pallas(
                                 and o_em2 is not None
                                 and o_econ is not None
                             )
-                            opa_v = memref_d.load(eop_ir, [arith.index_cast(idx_ty, bn_i32)])
                             store_ell_fn(
                                 mean_x_v,
                                 mean_y_v,
@@ -2913,6 +2951,7 @@ def _proj_2dgs_fwd_pallas(
                                 o_econ,
                                 i2_i64,
                                 i3,
+                                include_lp_pad=ell_include_lp_pad,
                             )
                         scf.yield_([])
                     with ir.InsertionPoint(if_st.else_block):
@@ -2928,6 +2967,12 @@ def _proj_2dgs_fwd_pallas(
                         memref_d.store(c0_f, o_nor, [i3])
                         memref_d.store(c0_f, o_nor, [arith.addi(i3, c1_idx)])
                         memref_d.store(c0_f, o_nor, [arith.addi(i3, c2_idx)])
+                        if has_ell_opa:
+                            assert o_em2 is not None and o_econ is not None
+                            _ptx_st_global_v2_f32(c0_f, c0_f, o_em2, i2_i64)
+                            memref_d.store(c0_f, o_econ, [i3])
+                            memref_d.store(c0_f, o_econ, [arith.addi(i3, c1_idx)])
+                            memref_d.store(c0_f, o_econ, [arith.addi(i3, c2_idx)])
                         scf.yield_([])
 
         _run_fwd_2dgs_proj(
@@ -3604,7 +3649,7 @@ def _proj_2dgs_bwd_pallas(
     )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))
 @vary_outputs
 def _proj_2dgs_pallas_op(
     m_f,
@@ -3623,6 +3668,7 @@ def _proj_2dgs_pallas_op(
     radius_clip: float,
     compute_cam_grad: bool,
     has_ell_opa: bool,
+    ell_include_lp_pad: bool,
 ):
     del compute_cam_grad
     return _proj_2dgs_fwd_pallas(
@@ -3640,6 +3686,7 @@ def _proj_2dgs_pallas_op(
         far_plane=far_plane,
         radius_clip=radius_clip,
         ell_opa_1d=op_f if has_ell_opa else None,
+        ell_include_lp_pad=ell_include_lp_pad,
     )
 
 
@@ -3660,6 +3707,7 @@ def _proj_2dgs_pallas_fwd(
     radius_clip,
     compute_cam_grad,
     has_ell_opa,
+    ell_include_lp_pad,
 ):
     del compute_cam_grad
     m_f, q_f, s_f, vm_f, k_f, op_f = (
@@ -3685,6 +3733,7 @@ def _proj_2dgs_pallas_fwd(
         far_plane=far_plane,
         radius_clip=radius_clip,
         ell_opa_1d=op_f if has_ell_opa else None,
+        ell_include_lp_pad=ell_include_lp_pad,
     )
     rad, m2d, _dep, rt, _nor = out[:5]
     return out, (m_f, q_f, s_f, vm_f, k_f, rad, rt, m2d)
@@ -3701,10 +3750,11 @@ def _proj_2dgs_pallas_bwd(
     radius_clip,
     compute_cam_grad,
     has_ell_opa,
+    ell_include_lp_pad,
     res,
     cotangents,
 ):
-    del width, height, near_plane, far_plane, radius_clip
+    del width, height, near_plane, far_plane, radius_clip, ell_include_lp_pad
     m_f, q_f, s_f, vm_f, k_f, rad, rt, m2d = res
     _, v_m2d, v_dep, v_rt, v_nor = cotangents[:5]
     hm2d, vm2d_a = _unpack_cot_f32(v_m2d)
@@ -3922,6 +3972,7 @@ def fully_fused_projection_2dgs_pallas(
     packed_slots: tuple[Array, int] | None = None,
     count_only: bool = False,
     ell_opacities: Array | None = None,
+    ell_include_lp_pad: bool = True,
 ):
     """Pallas Mosaic GPU fused 2DGS projection (dense & packed) matching fully_fused_projection_2dgs_cute."""
     batch_shape = means.shape[:-2]
@@ -4070,6 +4121,7 @@ def fully_fused_projection_2dgs_pallas(
         float(radius_clip),
         bool(compute_cam_grad),
         has_ell_opa,
+        bool(ell_include_lp_pad),
     )
     rad, m2d, dep, rt, nor = out[:5]
     base_out = (
