@@ -137,6 +137,7 @@ def _make_pure_render_splats_fn(
         _packed_slots: tuple[Array, int] | None = None,
         _active_sh_degree: Array | None = None,
         _skip_aux_outputs: bool = False,
+        _skip_median: bool = False,
     ):
         means = splats["means"]
         quats = splats["quats"]
@@ -179,6 +180,7 @@ def _make_pure_render_splats_fn(
                 _packed_slots=_packed_slots,
                 _active_sh_degree=_active_sh_degree,
                 _skip_aux_outputs=_skip_aux_outputs,
+                _skip_median=_skip_median,
             )
         has_non_pinhole = (
             camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
@@ -274,7 +276,7 @@ class TrainConfig:
     quats_lr: float = 1e-3
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
-    shN_moment_dtype: Literal["float32", "bfloat16"] = "float32"
+    shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row"] = "float32"
     adam_bias_correction: bool = True
     ssim_lambda: float = 0.2
     opacity_reg: float = 0.0
@@ -481,17 +483,22 @@ class Trainer:
             "sh0": self.cfg.sh0_lr,
             "shN": self.cfg.shN_lr,
         }
-        if self.cfg.shN_moment_dtype not in ("float32", "bfloat16"):
+        if self.cfg.shN_moment_dtype not in ("float32", "bfloat16", "bfloat16_row"):
             raise ValueError(
-                f"shN_moment_dtype must be 'float32' or 'bfloat16', got {self.cfg.shN_moment_dtype!r}"
+                "shN_moment_dtype must be 'float32', 'bfloat16', or 'bfloat16_row', "
+                f"got {self.cfg.shN_moment_dtype!r}"
             )
-        shn_m_dtype = jnp.bfloat16 if self.cfg.shN_moment_dtype == "bfloat16" else None
+        shn_m_dtype = (
+            jnp.bfloat16 if self.cfg.shN_moment_dtype in ("bfloat16", "bfloat16_row") else None
+        )
+        shn_row_v = self.cfg.shN_moment_dtype == "bfloat16_row"
         self.optimizers: dict[str, SelectiveAdam] = {
             name: SelectiveAdam(
                 [param],
                 lr=lr_map.get(name, 1e-3),
                 eps=1e-15,
                 moment_dtype=shn_m_dtype if name == "shN" else None,
+                row_second_moment=shn_row_v if name == "shN" else False,
             )
             for name, param in self.scene.splats.items()
         }
@@ -877,7 +884,7 @@ class Trainer:
         aux_key: tuple[Any, ...] | None = None,
         aux_config: dict[str, Any] | None = None,
         dynamic_sh_degree: bool = False,
-        shn_bf16_moments: bool = False,
+        shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row"] = "float32",
     ):
         use_pallas_f32 = _use_pallas(jnp.float32)
         use_cute_f32 = _use_cute(jnp.float32)
@@ -914,7 +921,7 @@ class Trainer:
             float(mcmc_noise_k) if enable_mcmc_noise else 0.0,
             aux_key,
             bool(dynamic_sh_degree),
-            bool(shn_bf16_moments),
+            shn_moment_mode,
         )
         fn = self._jit_step_cache.get(key)
         if fn is not None:
@@ -986,7 +993,7 @@ class Trainer:
                 mcmc_noise_t=mcmc_noise_t,
                 mcmc_noise_k=mcmc_noise_k,
                 aux_config=aux_config,
-                shn_bf16_moments=bool(shn_bf16_moments),
+                shn_moment_mode=shn_moment_mode,
             )
             if can_share:
                 _SHARED_JIT_STEP_CACHE[shared_key] = fn
@@ -1031,6 +1038,7 @@ class Trainer:
         _packed_slots: tuple[Array, int] | None = None,
         _active_sh_degree: Array | None = None,
         _skip_aux_outputs: bool = False,
+        _skip_median: bool = False,
     ):
         if splats is self.scene.splats and self._bucket_dirty and not self._syncing_bucket:
             self._flush_bucket()
@@ -1106,6 +1114,7 @@ class Trainer:
                 _packed_slots=_packed_slots,
                 _active_sh_degree=_active_sh_degree,
                 _skip_aux_outputs=_skip_aux_outputs,
+                _skip_median=_skip_median,
             )
 
         has_non_pinhole = (
@@ -1869,6 +1878,21 @@ class Trainer:
                 and (int(params_in["shN"].size) // cap) % 3 == 0
                 and ((self.cfg.sh_degree + 1) ** 2 - 1) * 3 <= int(params_in["shN"].size) // cap
             )
+            if "shN" in m_in and m_in["shN"].dtype == jnp.bfloat16:
+                shn_p_in = params_in["shN"]
+                shn_v_in = v_in["shN"]
+                shn_mode: Literal["float32", "bfloat16", "bfloat16_row"] = (
+                    "bfloat16_row"
+                    if (
+                        shn_v_in.dtype == jnp.float32
+                        and shn_p_in.ndim > 1
+                        and math.prod(shn_p_in.shape[1:]) > 1
+                        and math.prod(shn_v_in.shape[1:]) == 1
+                    )
+                    else "bfloat16"
+                )
+            else:
+                shn_mode = "float32"
             compiled_step = self._get_jit_step(
                 cap=cap,
                 c=C,
@@ -1897,7 +1921,7 @@ class Trainer:
                 aux_key=aux_key,
                 aux_config=aux_config,
                 dynamic_sh_degree=can_dyn_sh,
-                shn_bf16_moments=("shN" in m_in and m_in["shN"].dtype == jnp.bfloat16),
+                shn_moment_mode=shn_mode,
             )
             if self._n_scalar_cache is None or self._n_scalar_cache[0] != n:
                 self._n_scalar_cache = (n, jnp.asarray(n, dtype=jnp.int32))
@@ -1922,7 +1946,7 @@ class Trainer:
                     sh_arr = jnp.asarray(sh_degree, dtype=jnp.int32)
                     self._sh_deg_scalar_cache[sh_degree] = sh_arr
                 extra_args.append(sh_arr)
-            if "shN" in m_in and m_in["shN"].dtype == jnp.bfloat16:
+            if shn_mode == "bfloat16":
                 sr_val = (int(step) ^ ((int(self.cfg.seed) * 0x9E3779B9) & 0xFFFFFFFF)) & 0xFFFFFFFF
                 if sr_val >= 0x80000000:
                     sr_val -= 0x100000000
@@ -2908,6 +2932,9 @@ class Trainer:
                 tangential_coeffs=tan,
                 _compute_cam_grad=False,
                 _has_alpha_grad=False,
+                render_mode_override="RGB" if self.cfg.mode == "2dgs" else None,
+                distloss_override=False if self.cfg.mode == "2dgs" else None,
+                _skip_aux_outputs=(self.cfg.mode == "2dgs"),
             )
             pred = jnp.clip(out[0][0, ..., :3], 0.0, 1.0)
             jax.block_until_ready(pred)
@@ -2999,6 +3026,13 @@ class Trainer:
                         p = arr
                     st = opt._ensure_state(p, arr)
                     fallback_dtype = opt.moment_dtype if opt.moment_dtype is not None else arr.dtype
+                    use_row_v = (
+                        opt.row_second_moment and arr.ndim > 1 and math.prod(arr.shape[1:]) > 1
+                    )
+                    v_fallback_shape = (
+                        (arr.shape[0],) + (1,) * (arr.ndim - 1) if use_row_v else arr.shape
+                    )
+                    v_fallback_dtype = arr.dtype if use_row_v else fallback_dtype
                     st["exp_avg"] = (
                         saved_m[name]
                         if name in saved_m
@@ -3007,7 +3041,7 @@ class Trainer:
                     st["exp_avg_sq"] = (
                         saved_v[name]
                         if name in saved_v
-                        else jnp.zeros(arr.shape, dtype=fallback_dtype)
+                        else jnp.zeros(v_fallback_shape, dtype=v_fallback_dtype)
                     )
 
             self.strategy_state.clear()

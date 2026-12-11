@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from typing import Any, NamedTuple
 
@@ -114,6 +115,48 @@ def _f32_to_bf16_sr(val: Array, seed: Array) -> Array:
     return jax.lax.bitcast_convert_type(hi16, jnp.bfloat16).reshape(val.shape)
 
 
+def _selective_adam_row_v_jax(
+    param: Array,
+    grad: Array,
+    exp_avg: Array,
+    exp_avg_sq_row: Array,
+    visibility: Array | None,
+    lr: float | Array,
+    b1: float,
+    b2: float,
+    eps: float,
+    active_elems: int | Array | None = None,
+) -> tuple[Array, Array, Array]:
+    """Pure-JAX SelectiveAdam with BF16 RNE ``m`` and per-row FP32 scalar ``v``."""
+    p_f32 = param.astype(jnp.float32)
+    g_f32 = grad.astype(jnp.float32)
+    m_f32 = exp_avg.astype(jnp.float32)
+    v_f32 = exp_avg_sq_row.astype(jnp.float32)
+    reduce_axes = tuple(range(1, g_f32.ndim))
+    denom = (
+        jnp.maximum(jnp.asarray(active_elems, dtype=jnp.float32), jnp.float32(1.0))
+        if active_elems is not None
+        else jnp.float32(max(math.prod(g_f32.shape[1:]), 1))
+    )
+    mean_g2 = jnp.sum(g_f32 * g_f32, axis=reduce_axes, keepdims=True) / denom
+    nz_v = (mean_g2 != 0.0) | (v_f32 != 0.0)
+    v_upd = jnp.where(nz_v, b2 * v_f32 + (1.0 - b2) * mean_g2, v_f32)
+    inv_den = jnp.float32(1.0) / (jnp.sqrt(v_upd) + jnp.float32(eps))
+    nz_m = (g_f32 != 0.0) | (m_f32 != 0.0)
+    m_upd = b1 * m_f32 + (1.0 - b1) * g_f32
+    p_upd = p_f32 - jnp.asarray(lr, dtype=jnp.float32) * m_upd * inv_den
+    if visibility is not None:
+        vis_mask = jnp.asarray(visibility, dtype=jnp.bool_).reshape((-1,) + (1,) * (g_f32.ndim - 1))
+        upd_m_mask = vis_mask & nz_m
+        v_out = jnp.where(vis_mask, v_upd, v_f32)
+    else:
+        upd_m_mask = nz_m
+        v_out = v_upd
+    p_out = jnp.where(upd_m_mask, p_upd, p_f32).astype(param.dtype)
+    m_out = jnp.where(upd_m_mask, m_upd, m_f32).astype(exp_avg.dtype)
+    return p_out, m_out, v_out.astype(exp_avg_sq_row.dtype)
+
+
 class SelectiveAdam:
     """Stateful SelectiveAdam matching gsplat's SelectiveAdam(params, eps, betas) API.
 
@@ -128,11 +171,13 @@ class SelectiveAdam:
         betas: tuple[float, float] = (0.9, 0.999),
         lr: float = 1e-3,
         moment_dtype: Any | None = None,
+        row_second_moment: bool = False,
     ) -> None:
         """Initialize SelectiveAdam optimizer with optional compressed ``moment_dtype``."""
         self.eps = float(eps)
         self.betas = (float(betas[0]), float(betas[1]))
         self.moment_dtype = None if moment_dtype is None else jnp.dtype(moment_dtype)
+        self.row_second_moment = bool(row_second_moment)
         self.param_groups: list[dict[str, Any]] = []
         self.state: dict[int, dict[str, Array]] = {}
 
@@ -184,10 +229,13 @@ class SelectiveAdam:
         st = self.state.get(key)
         if st is None:
             m_dtype = self.moment_dtype if self.moment_dtype is not None else val.dtype
+            use_row_v = self.row_second_moment and val.ndim > 1 and math.prod(val.shape[1:]) > 1
+            v_shape = (val.shape[0],) + (1,) * (val.ndim - 1) if use_row_v else val.shape
+            v_dtype = val.dtype if use_row_v else m_dtype
             st = {
                 "step": jnp.zeros((), dtype=jnp.float32),
                 "exp_avg": jnp.zeros(val.shape, dtype=m_dtype),
-                "exp_avg_sq": jnp.zeros(val.shape, dtype=m_dtype),
+                "exp_avg_sq": jnp.zeros(v_shape, dtype=v_dtype),
             }
             self.state[key] = st
         return st
@@ -215,26 +263,45 @@ class SelectiveAdam:
             adam_op = _selective_adam_op_jit if _use_pallas(val.dtype) else _selective_adam_op
             m_cur = st["exp_avg"]
             v_cur = st["exp_avg_sq"]
-            cast_m = m_cur.dtype != val.dtype or v_cur.dtype != val.dtype
-            p_new, m_new, v_new = adam_op(
-                val,
-                jnp.asarray(g, dtype=val.dtype),
-                m_cur.astype(val.dtype) if cast_m else m_cur,
-                v_cur.astype(val.dtype) if cast_m else v_cur,
-                visibility,
-                float(group["lr"]),
-                b1=float(b1),
-                b2=float(b2),
-                eps=float(group["eps"]),
+            is_row_v = (
+                v_cur.ndim == val.ndim
+                and val.ndim > 1
+                and math.prod(v_cur.shape[1:]) == 1
+                and math.prod(val.shape[1:]) > 1
             )
-            if m_cur.dtype == jnp.bfloat16 and val.dtype == jnp.float32:
-                m_new = m_new.astype(jnp.bfloat16)
-            elif m_cur.dtype != m_new.dtype:
-                m_new = m_new.astype(m_cur.dtype)
-            if v_cur.dtype == jnp.bfloat16 and val.dtype == jnp.float32:
-                v_new = _f32_to_bf16_sr(v_new, st["step"].astype(jnp.int32))
-            elif v_cur.dtype != v_new.dtype:
-                v_new = v_new.astype(v_cur.dtype)
+            if is_row_v:
+                p_new, m_new, v_new = _selective_adam_row_v_jax(
+                    val,
+                    g,
+                    m_cur,
+                    v_cur,
+                    visibility,
+                    float(group["lr"]),
+                    float(b1),
+                    float(b2),
+                    float(group["eps"]),
+                )
+            else:
+                cast_m = m_cur.dtype != val.dtype or v_cur.dtype != val.dtype
+                p_new, m_new, v_new = adam_op(
+                    val,
+                    jnp.asarray(g, dtype=val.dtype),
+                    m_cur.astype(val.dtype) if cast_m else m_cur,
+                    v_cur.astype(val.dtype) if cast_m else v_cur,
+                    visibility,
+                    float(group["lr"]),
+                    b1=float(b1),
+                    b2=float(b2),
+                    eps=float(group["eps"]),
+                )
+                if m_cur.dtype == jnp.bfloat16 and val.dtype == jnp.float32:
+                    m_new = m_new.astype(jnp.bfloat16)
+                elif m_cur.dtype != m_new.dtype:
+                    m_new = m_new.astype(m_cur.dtype)
+                if v_cur.dtype == jnp.bfloat16 and val.dtype == jnp.float32:
+                    v_new = _f32_to_bf16_sr(v_new, st["step"].astype(jnp.int32))
+                elif v_cur.dtype != v_new.dtype:
+                    v_new = v_new.astype(v_cur.dtype)
             st["step"] = st["step"] + jnp.float32(1.0)
             st["exp_avg"] = m_new
             st["exp_avg_sq"] = v_new

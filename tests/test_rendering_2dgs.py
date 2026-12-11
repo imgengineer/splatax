@@ -271,3 +271,104 @@ def test_2dgs_sparse_fwd_split_planner_and_parity():
     assert float(jnp.max(jnp.abs(ra_ref - ra_sp))) < 2e-4
     for a, b in zip(g_ref, g_sp, strict=True):
         assert float(jnp.linalg.norm(a - b) / jnp.maximum(jnp.linalg.norm(a), 1e-8)) < 5e-4
+
+    # Aux + distortion loss forward/backward parity with _skip_median=True
+    def _loss_aux(m, q, s, o, c, skip_med):
+        rc, ra, rn, _, rdist, _, _ = rasterization_2dgs(
+            m,
+            q,
+            s,
+            o,
+            c,
+            vm,
+            K,
+            260,
+            250,
+            backgrounds=bg,
+            render_mode="RGB+ED",
+            distloss=True,
+            _skip_median=skip_med,
+        )
+        loss = jnp.sum(rc * rc) + 0.1 * jnp.sum(ra) + 0.25 * jnp.sum(rn * rn) + 1.5 * jnp.sum(rdist)
+        return loss, (rc, ra, rn, rdist)
+
+    (_, aux_ref), ga_ref = jax.jit(
+        jax.value_and_grad(lambda *a: _loss_aux(*a, False), argnums=(0, 1, 2, 3, 4), has_aux=True)
+    )(means, quats, scales, opas, cols)
+    (_, aux_sp), ga_sp = jax.jit(
+        jax.value_and_grad(lambda *a: _loss_aux(*a, True), argnums=(0, 1, 2, 3, 4), has_aux=True)
+    )(means, quats, scales, opas, cols)
+    assert float(jnp.max(jnp.abs(aux_ref[0] - aux_sp[0]))) < 5e-4
+    assert float(jnp.max(jnp.abs(aux_ref[1] - aux_sp[1]))) < 2e-4
+    assert (
+        float(
+            jnp.linalg.norm(aux_ref[2] - aux_sp[2]) / jnp.maximum(jnp.linalg.norm(aux_ref[2]), 1e-8)
+        )
+        < 2e-4
+    )
+    assert (
+        float(
+            jnp.linalg.norm(aux_ref[3] - aux_sp[3]) / jnp.maximum(jnp.linalg.norm(aux_ref[3]), 1e-8)
+        )
+        < 6e-4
+    )
+    for a, b in zip(ga_ref, ga_sp, strict=True):
+        assert float(jnp.linalg.norm(a - b) / jnp.maximum(jnp.linalg.norm(a), 1e-8)) < 5e-4
+
+    # Inference (save_bwd_state=False) parity and exact median-depth gate
+    ev_ref = jax.jit(
+        lambda: rasterization_2dgs(
+            means, quats, scales, opas, cols, vm, K, 260, 250, backgrounds=bg, render_mode="RGB"
+        )[:2]
+    )()
+    ev_sp = jax.jit(
+        lambda: rasterization_2dgs(
+            means,
+            quats,
+            scales,
+            opas,
+            cols,
+            vm,
+            K,
+            260,
+            250,
+            backgrounds=bg,
+            render_mode="RGB",
+            _skip_aux_outputs=True,
+        )[:2]
+    )()
+    assert float(jnp.max(jnp.abs(ev_ref[0] - ev_sp[0]))) < 2e-4
+    assert float(jnp.max(jnp.abs(ev_ref[1] - ev_sp[1]))) < 2e-4
+    med_ref = jax.jit(
+        lambda: rasterization_2dgs(
+            means,
+            quats,
+            scales,
+            opas,
+            cols,
+            vm,
+            K,
+            260,
+            250,
+            render_mode="RGB+D",
+            depth_mode="median",
+            _skip_median=False,
+        )[5]
+    )()
+    med_chk = jax.jit(
+        lambda: rasterization_2dgs(
+            means,
+            quats,
+            scales,
+            opas,
+            cols,
+            vm,
+            K,
+            260,
+            250,
+            render_mode="RGB+D",
+            depth_mode="median",
+            _skip_median=True,
+        )[5]
+    )()
+    np.testing.assert_array_equal(np.asarray(med_ref), np.asarray(med_chk))

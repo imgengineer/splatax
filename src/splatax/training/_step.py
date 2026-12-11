@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -58,7 +59,7 @@ def build_compiled_train_step(
     mcmc_noise_t: float = DEFAULT_MCMC_OPACITY_T,
     mcmc_noise_k: float = DEFAULT_MCMC_OPACITY_K,
     aux_config: dict[str, Any] | None = None,
-    shn_bf16_moments: bool = False,
+    shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row"] = "float32",
 ):
     """Build a `@jax.jit` render + loss + SelectiveAdam + stats/MCMC-noise training step.
 
@@ -94,8 +95,9 @@ def build_compiled_train_step(
         if opt_hparams
         else (0.9, 0.999, 1e-15)
     )
+    shn_compressed = shn_moment_mode != "float32"
     can_fuse_tail = (
-        (fused6_backend == "pallas" if shn_bf16_moments else fused6_backend in ("cute", "pallas"))
+        (fused6_backend == "pallas" if shn_compressed else fused6_backend in ("cute", "pallas"))
         and not use_pose_opt
         and c == 1
         and cap > 0
@@ -214,8 +216,10 @@ def build_compiled_train_step(
             image_ids = camera_ids = depth_points = depth_values = None
             extra_render_kw = {}
 
-        if is_2dgs and not need_2d_geom and depth_m == 0:
-            extra_render_kw["_skip_aux_outputs"] = True
+        if is_2dgs:
+            extra_render_kw["_skip_median"] = True
+            if not need_2d_geom and depth_m == 0:
+                extra_render_kw["_skip_aux_outputs"] = True
 
         def _base_loss(out: tuple[Any, ...], pp: Any) -> Array:
             renders = out[0][..., :3]
@@ -495,7 +499,11 @@ def build_compiled_train_step(
                 ),
                 **(
                     {"sr_seed": shn_sr_seed}
-                    if (fused6_backend == "pallas" and shn_bf16_moments and shn_sr_seed is not None)
+                    if (
+                        fused6_backend == "pallas"
+                        and shn_moment_mode == "bfloat16"
+                        and shn_sr_seed is not None
+                    )
                     else {}
                 ),
             )
@@ -598,7 +606,7 @@ def build_compiled_train_step(
         new_exp_avgs = dict(exp_avgs)
         new_exp_avg_sqs = dict(exp_avg_sqs)
         has_dense_reg = (scale_reg > 0.0) or (opacity_reg > 0.0)
-        if fused6_backend != "none" and not has_dense_reg and not shn_bf16_moments:
+        if fused6_backend != "none" and not has_dense_reg and not shn_compressed:
             if fused6_backend == "cute":
                 from ..kernels.selective_adam import selective_adam_fused6_cute as _fused6_fn
             else:
@@ -629,29 +637,63 @@ def build_compiled_train_step(
                 p_cur = params[name]
                 m_cur = exp_avgs[name]
                 v_cur = exp_avg_sqs[name]
-                cast_m = m_cur.dtype != p_cur.dtype or v_cur.dtype != p_cur.dtype
-                p_new, m_new, v_new = _selective_adam_op(
-                    p_cur,
-                    param_grads[name].astype(p_cur.dtype),
-                    m_cur.astype(p_cur.dtype) if cast_m else m_cur,
-                    v_cur.astype(p_cur.dtype) if cast_m else v_cur,
-                    vis_k,
-                    lrs[name],
-                    b1,
-                    b2,
-                    eps,
+                is_row_v = (
+                    v_cur.ndim == p_cur.ndim
+                    and p_cur.ndim > 1
+                    and math.prod(v_cur.shape[1:]) == 1
+                    and math.prod(p_cur.shape[1:]) > 1
                 )
-                if m_cur.dtype != m_new.dtype:
-                    m_new = m_new.astype(m_cur.dtype)
-                if v_cur.dtype == jnp.bfloat16 and p_cur.dtype == jnp.float32:
-                    from ..optimizers.selective_adam import _f32_to_bf16_sr
+                if is_row_v:
+                    from ..optimizers.selective_adam import _selective_adam_row_v_jax
 
-                    seed_v = (
-                        shn_sr_seed if shn_sr_seed is not None else jnp.asarray(0, dtype=jnp.int32)
+                    act_elems_arg: int | Array | None = None
+                    if name == "shN":
+                        eff_deg = (
+                            jnp.maximum(dyn_sh_deg, jnp.int32(0))
+                            if (dynamic_sh_degree and dyn_sh_deg is not None)
+                            else sh_degree
+                        )
+                        num_bands = math.prod(p_cur.shape[1:]) // 3
+                        act_bands = jnp.minimum((eff_deg + 1) ** 2 - 1, num_bands)
+                        act_elems_arg = jnp.maximum(act_bands * 3, 1)
+                    p_new, m_new, v_new = _selective_adam_row_v_jax(
+                        p_cur,
+                        param_grads[name],
+                        m_cur,
+                        v_cur,
+                        vis_k,
+                        lrs[name],
+                        b1,
+                        b2,
+                        eps,
+                        active_elems=act_elems_arg,
                     )
-                    v_new = _f32_to_bf16_sr(v_new, seed_v)
-                elif v_cur.dtype != v_new.dtype:
-                    v_new = v_new.astype(v_cur.dtype)
+                else:
+                    cast_m = m_cur.dtype != p_cur.dtype or v_cur.dtype != p_cur.dtype
+                    p_new, m_new, v_new = _selective_adam_op(
+                        p_cur,
+                        param_grads[name].astype(p_cur.dtype),
+                        m_cur.astype(p_cur.dtype) if cast_m else m_cur,
+                        v_cur.astype(p_cur.dtype) if cast_m else v_cur,
+                        vis_k,
+                        lrs[name],
+                        b1,
+                        b2,
+                        eps,
+                    )
+                    if m_cur.dtype != m_new.dtype:
+                        m_new = m_new.astype(m_cur.dtype)
+                    if v_cur.dtype == jnp.bfloat16 and p_cur.dtype == jnp.float32:
+                        from ..optimizers.selective_adam import _f32_to_bf16_sr
+
+                        seed_v = (
+                            shn_sr_seed
+                            if shn_sr_seed is not None
+                            else jnp.asarray(0, dtype=jnp.int32)
+                        )
+                        v_new = _f32_to_bf16_sr(v_new, seed_v)
+                    elif v_cur.dtype != v_new.dtype:
+                        v_new = v_new.astype(v_cur.dtype)
                 new_params[name] = p_new
                 new_exp_avgs[name] = m_new
                 new_exp_avg_sqs[name] = v_new
@@ -713,7 +755,7 @@ def build_compiled_train_step(
         if dynamic_sh_degree:
             dyn_sh_deg = extra[idx]
             idx += 1
-        if shn_bf16_moments:
+        if shn_moment_mode == "bfloat16":
             shn_sr_seed = extra[idx]
         return _step_body(
             params,

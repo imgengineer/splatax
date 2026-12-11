@@ -2288,6 +2288,7 @@ def rasterize_to_pixels_2dgs(
     _radii: Array | None = None,
     _skip_invisible_zero: bool = False,
     _skip_aux_outputs: bool = False,
+    _skip_median: bool = False,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Rasterize 2D Gaussian surfels (2DGS) into images by tile-based alpha compositing.
 
@@ -2332,6 +2333,8 @@ def rasterize_to_pixels_2dgs(
         _skip_aux_outputs: Internal. When ``True`` on the fused Pallas path, omit accumulating
             rendered normal and median-depth outputs (and normal Split-K checkpoints) to reduce
             forward register pressure when only color/alpha are consumed.
+        _skip_median: Internal. When ``True`` on the fused Pallas path, permit sparse Split-K
+            forward merging when normals/distortion are computed without exact median depth.
 
     Returns:
         ``(render_colors, render_alphas, render_normals, render_distort, render_median)`` with
@@ -2370,6 +2373,7 @@ def rasterize_to_pixels_2dgs(
             radii=_radii,
             skip_invisible_zero=_skip_invisible_zero,
             skip_aux_outputs=_skip_aux_outputs,
+            skip_median=_skip_median,
         )
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
         from .kernels.rasterize_2dgs import rasterize_2dgs_cute

@@ -1338,6 +1338,7 @@ def rasterization_2dgs(
     _packed_slots: tuple[Array, int] | None = None,
     _active_sh_degree: Array | None = None,
     _skip_aux_outputs: bool = False,
+    _skip_median: bool = False,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
@@ -1600,6 +1601,7 @@ def rasterization_2dgs(
             and render_mode in ("RGB", "RGB+ED", "RGB+D")
         ),
         _skip_aux_outputs=bool(_skip_aux_outputs and (not has_depth) and render_mode == "RGB"),
+        _skip_median=bool(_skip_median and depth_mode != "median"),
     )
 
     if has_exp_depth:

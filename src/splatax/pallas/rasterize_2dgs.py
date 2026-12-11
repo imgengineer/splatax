@@ -782,6 +782,7 @@ def _combine_fwd_split_2dgs(
     bg_1d: Array,
     out_rgb: Array,
     out_alpha: Array,
+    out_nor: Array,
     out_dist: Array,
     out_ft: Array,
     out_awz: Array,
@@ -798,6 +799,8 @@ def _combine_fwd_split_2dgs(
     th: int,
     cdim: int,
     has_bg: bool,
+    compute_aux: bool = False,
+    distloss: bool = False,
     save_bwd_state: bool,
     use_split: bool,
     split_max_ckpts: int,
@@ -806,11 +809,16 @@ def _combine_fwd_split_2dgs(
 ) -> tuple[Array, ...]:
     """Associative front-to-back merge of sparse Split-K 2DGS forward partial tile segments."""
     num_tiles_per_img = tw * th
-    n_pch = 1 + cdim
+    n_nor = 3 if compute_aux else 0
+    n_dl = 2 if distloss else 0
+    nor_off_p = 1 + cdim
+    dl_off_p = nor_off_p + n_nor
+    n_pch = dl_off_p + n_dl
     n_ro = 5
     rw_in: tuple[Array, ...] = (
         out_rgb,
         out_alpha,
+        out_nor,
         out_dist,
         out_ft,
         out_awz,
@@ -836,9 +844,9 @@ def _combine_fwd_split_2dgs(
             del ctx
             meta_ir, tinfo_ir, pbuf_ir, plast_ir, bg_ir = ir_args[:n_ro]
             o_ir = ir_args[n_ro : n_ro + n_rw]
-            rgb_ir, alp_ir, dist_ir, ft_ir, awz_ir, ll_ir = o_ir[:6]
+            rgb_ir, alp_ir, nor_ir, dist_ir, ft_ir, awz_ir, ll_ir = o_ir[:7]
             if use_split:
-                ck_cnt_ir, ck_meta_ir, ck_buf_ir, tlseg_ir = o_ir[6:10]
+                ck_cnt_ir, ck_meta_ir, ck_buf_ir, tlseg_ir = o_ir[7:11]
                 s_ckpt_ir = ir_args[n_ro + n_rw]
             else:
                 ck_cnt_ir = ck_meta_ir = ck_buf_ir = tlseg_ir = s_ckpt_ir = None
@@ -862,6 +870,7 @@ def _combine_fwd_split_2dgs(
             c_seg = arith.constant(i32, int(fwd_seg))
             c0_f = arith.constant(f32, 0.0)
             c1_f = arith.constant(f32, 1.0)
+            c2_f = arith.constant(f32, 2.0)
             c_t_thr = arith.constant(f32, float(TRANSMITTANCE_THRESHOLD))
 
             bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
@@ -916,8 +925,11 @@ def _combine_fwd_split_2dgs(
                         scf.yield_([])
                     gpu_d.barrier()
 
-                w_tys = [i32, i1, f32, i32, i1, *([f32] * cdim)]
-                w_init = [c0, _ptx_bar_red_or_cta(in_p), c1_f, cm1, in_p, *([c0_f] * cdim)]
+                nor_st_off = 5 + cdim
+                dl_st_off = nor_st_off + n_nor
+                n_f_st = cdim + n_nor + n_dl
+                w_tys = [i32, i1, f32, i32, i1, *([f32] * n_f_st)]
+                w_init = [c0, _ptx_bar_red_or_cta(in_p), c1_f, cm1, in_p, *([c0_f] * n_f_st)]
                 wl = scf.WhileOp(w_tys, w_init)
                 wb = wl.before.blocks.append(*w_tys)
                 with ir.InsertionPoint(wb):
@@ -932,11 +944,15 @@ def _combine_fwd_split_2dgs(
                 with ir.InsertionPoint(wa):
                     si = wa.arguments[0]
                     t_cur, last_cur, alive_cur = wa.arguments[2], wa.arguments[3], wa.arguments[4]
-                    acc_cur = list(wa.arguments[5:])
+                    acc_cur = list(wa.arguments[5:nor_st_off])
+                    nor_cur = list(wa.arguments[nor_st_off:dl_st_off])
+                    dl_cur = list(wa.arguments[dl_st_off:])
                     task_id = arith.addi(first_t, si)
                     loaded = _mlir_splitk_load_planes(pbuf_ir, task_id, lpix, n_pch, ch_all)
                     t_seg = loaded[0]
-                    acc_seg = loaded[1:]
+                    acc_seg = loaded[1:nor_off_p]
+                    nor_seg = loaded[nor_off_p:dl_off_p]
+                    dl_seg = loaded[dl_off_p:]
                     poff64 = arith.addi(
                         arith.shli(arith.extui(i64, task_id), arith.constant(i64, 8)), lpix64
                     )
@@ -952,6 +968,30 @@ def _combine_fwd_split_2dgs(
                         )
                         for c in range(cdim)
                     ]
+                    nor_nxt = [
+                        arith.select(
+                            alive_cur, math_d.fma(t_cur, nor_seg[i], nor_cur[i]), nor_cur[i]
+                        )
+                        for i in range(n_nor)
+                    ]
+                    if distloss:
+                        dist_cur, awz_cur = dl_cur[0], dl_cur[1]
+                        dist_seg, awz_seg = dl_seg[0], dl_seg[1]
+                        w_cur = arith.subf(c1_f, t_cur)
+                        w_seg = arith.subf(c1_f, t_seg)
+                        cross = math_d.fma(awz_seg, w_cur, arith.negf(arith.mulf(w_seg, awz_cur)))
+                        dist_comb = math_d.fma(
+                            arith.mulf(t_cur, t_cur),
+                            dist_seg,
+                            math_d.fma(arith.mulf(c2_f, t_cur), cross, dist_cur),
+                        )
+                        awz_comb = math_d.fma(t_cur, awz_seg, awz_cur)
+                        dl_nxt = [
+                            arith.select(alive_cur, dist_comb, dist_cur),
+                            arith.select(alive_cur, awz_comb, awz_cur),
+                        ]
+                    else:
+                        dl_nxt = []
                     rel_hit = arith.addi(arith.muli(si, c_seg), l_raw)
                     last_nxt = arith.select(arith.andi(alive_cur, has_hit), rel_hit, last_cur)
                     keep_al = arith.andi(
@@ -975,7 +1015,7 @@ def _combine_fwd_split_2dgs(
                             want_ck,
                             tg,
                             arith.muli(s_nxt, c_seg),
-                            [t_nxt, *acc_nxt],
+                            [t_nxt, *acc_nxt, *nor_nxt, *(dl_nxt[:1] if distloss else ())],
                             ck_cnt_ir,
                             ck_meta_ir,
                             ck_buf_ir,
@@ -989,10 +1029,14 @@ def _combine_fwd_split_2dgs(
                         with ir.InsertionPoint(if_cb.then_block):
                             gpu_d.barrier()
                             scf.yield_([])
-                    scf.yield_([s_nxt, next_cta, t_nxt, last_nxt, alive_nxt, *acc_nxt])
+                    scf.yield_(
+                        [s_nxt, next_cta, t_nxt, last_nxt, alive_nxt, *acc_nxt, *nor_nxt, *dl_nxt]
+                    )
 
                 t_f, last_f = wl.results[2], wl.results[3]
-                acc_f = list(wl.results[5:])
+                acc_f = list(wl.results[5:nor_st_off])
+                nor_f = list(wl.results[nor_st_off:dl_st_off])
+                dl_f = list(wl.results[dl_st_off:])
                 if_st = scf.IfOp(in_p)
                 with ir.InsertionPoint(if_st.then_block):
                     base_c = (
@@ -1024,10 +1068,15 @@ def _combine_fwd_split_2dgs(
                             [base_c if c == 0 else arith.addi(base_c, arith.constant(idx_ty, c))],
                         )
                     memref_d.store(arith.subf(c1_f, t_f), alp_ir, [pix_idx])
-                    memref_d.store(c0_f, dist_ir, [pix_idx])
+                    if compute_aux:
+                        p3 = arith.muli(pix_idx, arith.constant(idx_ty, 3))
+                        memref_d.store(nor_f[0], nor_ir, [p3])
+                        memref_d.store(nor_f[1], nor_ir, [arith.addi(p3, c1_idx)])
+                        memref_d.store(nor_f[2], nor_ir, [arith.addi(p3, c2_idx)])
+                    memref_d.store(dl_f[0] if distloss else c0_f, dist_ir, [pix_idx])
                     if save_bwd_state:
                         memref_d.store(t_f, ft_ir, [pix_idx])
-                        memref_d.store(c0_f, awz_ir, [pix_idx])
+                        memref_d.store(dl_f[1] if distloss else c0_f, awz_ir, [pix_idx])
                         memref_d.store(last_f, ll_ir, [pix_idx])
                     scf.yield_([])
                 if use_split:
@@ -2761,14 +2810,13 @@ def _forward_2dgs_pallas_fused(
         and fwd_split_max_tasks > 0
         and tile_order_1d is not None
         and use_aos
-        and (not compute_aux)
-        and (not distloss)
         and (not has_mask)
         and n_isects > 0
     )
     n_med_st = 1 if compute_aux else 0
     n_nor_st = 3 if compute_aux else 0
-    n_pch = 1 + cdim
+    n_dl_p = 2 if distloss else 0
+    n_pch = 1 + cdim + n_nor_st + n_dl_p
     n_ck_ch = 1 + cdim + n_nor_st + (1 if distloss else 0)
     n_attr = 15 + cdim
     n_vecs = aos_stride // 4
@@ -3791,7 +3839,13 @@ def _forward_2dgs_pallas_fused(
                     )
                     tbase64 = arith.muli(arith.extui(i64, raw_bid_i32), arith.constant(i64, n_pch))
                     c8_i64 = arith.constant(i64, 8)
-                    for ch_i, val_ch in enumerate((T_f, *acc_f)):
+                    part_vals = (
+                        T_f,
+                        *acc_f,
+                        *(final_state[nor_off_st:acc_off_st] if compute_aux else ()),
+                        *(final_state[dl_off_st:nor_off_st] if distloss else ()),
+                    )
+                    for ch_i, val_ch in enumerate(part_vals):
                         s64 = (
                             tbase64 if ch_i == 0 else arith.addi(tbase64, arith.constant(i64, ch_i))
                         )
@@ -3919,22 +3973,23 @@ def _forward_2dgs_pallas(
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
     compute_aux: bool = True,
+    skip_median: bool = False,
 ):
     if tile_size == 16 and cdim <= 4:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
         total_tiles_f = n_imgs * tw * th
         use_split_f = split_max_ckpts > 0 and use_aos and save_bwd_state and n_isects > 0
+        fwd_seg_f = split_stride if use_split_f else _BWD_SPLIT_STRIDE
         use_fwd_split = (
-            use_split_f
+            use_aos
             and tile_order_1d is not None
-            and (not compute_aux)
-            and (not distloss)
+            and ((not compute_aux) or skip_median)
             and (not has_mask)
             and total_tiles_f >= 256
             and n_isects >= _FWD_SPLIT_MIN_LEN_2DGS * 4
         )
         fs_max_tiles = min(_FWD_SPLIT_MAX_TILES_2DGS, total_tiles_f)
-        fs_max_tasks = min(_FWD_SPLIT_MAX_TASKS_2DGS, max(pl.cdiv(n_isects, split_stride), 1))
+        fs_max_tasks = min(_FWD_SPLIT_MAX_TASKS_2DGS, max(pl.cdiv(n_isects, fwd_seg_f), 1))
         fs_meta = fs_tinfo = fs_task = fs_flag = None
         if use_fwd_split:
             assert tile_order_1d is not None
@@ -3945,7 +4000,7 @@ def _forward_2dgs_pallas(
                 total_tiles=total_tiles_f,
                 n_isects=n_isects,
                 has_pair_count=has_pair_count,
-                fwd_seg=split_stride,
+                fwd_seg=fwd_seg_f,
                 min_len=_FWD_SPLIT_MIN_LEN_2DGS,
                 max_tiles=fs_max_tiles,
                 max_tasks=fs_max_tasks,
@@ -3983,13 +4038,20 @@ def _forward_2dgs_pallas(
             compute_aux=compute_aux,
             fwd_split_plan=(fs_meta, fs_task, fs_flag) if use_fwd_split else None,  # type: ignore[arg-type]
             fwd_split_max_tasks=fs_max_tasks if use_fwd_split else 0,
-            fwd_split_seg=split_stride,
+            fwd_split_seg=fwd_seg_f,
         )
         if use_fwd_split:
             assert fs_meta is not None and fs_tinfo is not None
             rgb, alpha, rnor, distort, med, ft, awz, ll = raw_out[:8]
-            ck_cnt, ck_meta, ck_buf, tlseg = raw_out[8:12]
-            part_buf, part_last = raw_out[12:14]
+            if use_split_f:
+                ck_cnt, ck_meta, ck_buf, tlseg = raw_out[8:12]
+                part_buf, part_last = raw_out[12:14]
+            else:
+                d_i32 = jnp.zeros((1,), dtype=jnp.int32)
+                d_f32 = jnp.zeros((1,), dtype=jnp.float32)
+                ck_cnt = ck_meta = tlseg = d_i32
+                ck_buf = d_f32
+                part_buf, part_last = raw_out[8:10]
             merged = _combine_fwd_split_2dgs(
                 fs_meta,
                 fs_tinfo,
@@ -3998,6 +4060,7 @@ def _forward_2dgs_pallas(
                 bg_1d,
                 rgb,
                 alpha,
+                rnor,
                 distort,
                 ft,
                 awz,
@@ -4013,14 +4076,19 @@ def _forward_2dgs_pallas(
                 th=th,
                 cdim=cdim,
                 has_bg=has_bg,
+                compute_aux=compute_aux,
+                distloss=distloss,
                 save_bwd_state=save_bwd_state,
                 use_split=use_split_f,
                 split_max_ckpts=split_max_ckpts,
-                fwd_seg=split_stride,
+                fwd_seg=fwd_seg_f,
                 max_tiles=fs_max_tiles,
             )
-            rgb, alpha, distort, ft, awz, ll, ck_cnt, ck_meta, ck_buf, tlseg = merged
-            return (rgb, alpha, rnor, distort, med, ft, awz, ll, ck_cnt, ck_meta, ck_buf, tlseg)
+            rgb, alpha, rnor, distort, ft, awz, ll = merged[:7]
+            if use_split_f:
+                ck_cnt, ck_meta, ck_buf, tlseg = merged[7:11]
+                return (rgb, alpha, rnor, distort, med, ft, awz, ll, ck_cnt, ck_meta, ck_buf, tlseg)
+            return (rgb, alpha, rnor, distort, med, ft, awz, ll)
         return raw_out
     pixels = n_imgs * height * width
     bwd_pixels = pixels if save_bwd_state else 1
@@ -4882,7 +4950,7 @@ def _backward_2dgs_pallas(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(14, 32)),
+    nondiff_argnums=tuple(range(14, 33)),
 )
 @vary_outputs
 def _rast2d_pallas_op(
@@ -4918,6 +4986,7 @@ def _rast2d_pallas_op(
     has_radii: bool,
     has_zero_radii: bool,
     compute_aux: bool,
+    skip_median: bool,
 ):
     del den, absgrad, has_zero_radii
     m2d_1d = m2d.reshape(-1)
@@ -4995,6 +5064,7 @@ def _rast2d_pallas_op(
         precomputed_cofactors=use_aos,
         tile_order_1d=tile_order_1d,
         compute_aux=compute_aux,
+        skip_median=skip_median,
     )
     eff_aux = compute_aux or not (tile_size == 16 and cdim <= 4)
     z0_f32 = jnp.zeros((), dtype=jnp.float32)
@@ -5044,6 +5114,7 @@ def _rast2d_pallas_fwd(
     has_radii,
     has_zero_radii,
     compute_aux,
+    skip_median,
 ):
     del den, absgrad
     m2d = m2d.value
@@ -5139,6 +5210,7 @@ def _rast2d_pallas_fwd(
         split_max_ckpts=split_max_ckpts,
         split_stride=_BWD_SPLIT_STRIDE,
         compute_aux=compute_aux,
+        skip_median=skip_median,
     )
     rgb, alpha, rnor, distort, med, final_t, accum_wz, last_local = fwd_out[:8]
     eff_aux = compute_aux or not (tile_size == 16 and cdim <= 4)
@@ -5218,10 +5290,11 @@ def _rast2d_pallas_bwd(
     has_radii,
     has_zero_radii,
     compute_aux,
+    skip_median,
     res,
     cotangents,
 ):
-    del has_pair_count, has_radii
+    del has_pair_count, has_radii, skip_median
     (
         m2d,
         rt,
@@ -5370,6 +5443,7 @@ def rasterize_2dgs_pallas(
     radii: Array | None = None,
     skip_invisible_zero: bool = False,
     skip_aux_outputs: bool = False,
+    skip_median: bool = False,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Pallas Mosaic GPU 2DGS surfel rasterizer with exact custom_vjp."""
     batch_img_shape = isect_offsets.shape[:-2]
@@ -5491,6 +5565,7 @@ def rasterize_2dgs_pallas(
         has_radii,
         has_zero_radii,
         not skip_aux_outputs,
+        skip_median,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),

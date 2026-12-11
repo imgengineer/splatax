@@ -870,3 +870,25 @@ def test_bf16_moments_stochastic_rounding_unbiased():
     assert p.get_value().dtype == jnp.float32
     assert st["exp_avg"].dtype == jnp.bfloat16
     assert st["exp_avg_sq"].dtype == jnp.bfloat16
+
+
+def test_bf16_row_second_moment_optimizer():
+    """Row-wise FP32 second moment with BF16 first moment keeps (N, 1, 1) state & exact FP32 decay."""
+    p = nnx.Param(jnp.ones((16, 15, 3), dtype=jnp.float32))
+    opt = SelectiveAdam(
+        [p], lr=1e-3, betas=(0.9, 0.999), moment_dtype=jnp.bfloat16, row_second_moment=True
+    )
+    vis = jnp.arange(16) < 12
+    g = jnp.full((16, 15, 3), 0.1, dtype=jnp.float32)
+    opt.step(visibility=vis, grads=g)
+    st = opt.state[opt._param_key(p)]
+    assert p.get_value().dtype == jnp.float32
+    assert st["exp_avg"].dtype == jnp.bfloat16 and st["exp_avg"].shape == (16, 15, 3)
+    assert st["exp_avg_sq"].dtype == jnp.float32 and st["exp_avg_sq"].shape == (16, 1, 1)
+    np.testing.assert_allclose(np.asarray(st["exp_avg_sq"][:12]), 0.001 * 0.01, rtol=1e-6)
+    np.testing.assert_array_equal(np.asarray(st["exp_avg_sq"][12:]), 0.0)
+    # Zero-grad step decays FP32 scalar second moment without stalling
+    v_prev = np.asarray(st["exp_avg_sq"][:12]).copy()
+    opt.step(visibility=vis, grads=jnp.zeros_like(g))
+    st = opt.state[opt._param_key(p)]
+    np.testing.assert_allclose(np.asarray(st["exp_avg_sq"][:12]), v_prev * 0.999, rtol=1e-6)
