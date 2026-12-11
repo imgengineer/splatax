@@ -277,6 +277,9 @@ class TrainConfig:
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
     shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32"
+    tile_bwd_keep_ratio: float = 1.0
+    tile_bwd_start_iter: int = 0
+    tile_bwd_stop_iter: int | None = None
     adam_bias_correction: bool = True
     ssim_lambda: float = 0.2
     opacity_reg: float = 0.0
@@ -483,6 +486,10 @@ class Trainer:
             "sh0": self.cfg.sh0_lr,
             "shN": self.cfg.shN_lr,
         }
+        if not (0.0 < float(self.cfg.tile_bwd_keep_ratio) <= 1.0):
+            raise ValueError(
+                f"tile_bwd_keep_ratio must be in (0, 1], got {self.cfg.tile_bwd_keep_ratio!r}"
+            )
         if self.cfg.shN_moment_dtype not in ("float32", "bfloat16", "bfloat16_row", "rmsprop_row"):
             raise ValueError(
                 "shN_moment_dtype must be 'float32', 'bfloat16', 'bfloat16_row', or 'rmsprop_row', "
@@ -888,6 +895,7 @@ class Trainer:
         aux_config: dict[str, Any] | None = None,
         dynamic_sh_degree: bool = False,
         shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
+        enable_tile_bwd_sampling: bool = False,
     ):
         use_pallas_f32 = _use_pallas(jnp.float32)
         use_cute_f32 = _use_cute(jnp.float32)
@@ -925,6 +933,7 @@ class Trainer:
             aux_key,
             bool(dynamic_sh_degree),
             shn_moment_mode,
+            bool(enable_tile_bwd_sampling),
         )
         fn = self._jit_step_cache.get(key)
         if fn is not None:
@@ -997,6 +1006,8 @@ class Trainer:
                 mcmc_noise_k=mcmc_noise_k,
                 aux_config=aux_config,
                 shn_moment_mode=shn_moment_mode,
+                enable_tile_bwd_sampling=bool(enable_tile_bwd_sampling),
+                tile_size=int(self.cfg.tile_size),
             )
             if can_share:
                 _SHARED_JIT_STEP_CACHE[shared_key] = fn
@@ -1901,6 +1912,7 @@ class Trainer:
                     shn_mode = "float32"
             else:
                 shn_mode = "float32"
+            use_tile_bwd = float(self.cfg.tile_bwd_keep_ratio) < 1.0
             compiled_step = self._get_jit_step(
                 cap=cap,
                 c=C,
@@ -1930,6 +1942,7 @@ class Trainer:
                 aux_config=aux_config,
                 dynamic_sh_degree=can_dyn_sh,
                 shn_moment_mode=shn_mode,
+                enable_tile_bwd_sampling=use_tile_bwd,
             )
             if self._n_scalar_cache is None or self._n_scalar_cache[0] != n:
                 self._n_scalar_cache = (n, jnp.asarray(n, dtype=jnp.int32))
@@ -1959,6 +1972,23 @@ class Trainer:
                 if sr_val >= 0x80000000:
                     sr_val -= 0x100000000
                 extra_args.append(jnp.asarray(sr_val, dtype=jnp.int32))
+            if use_tile_bwd:
+                stop_tb = self.cfg.tile_bwd_stop_iter
+                in_tb_win = step >= int(self.cfg.tile_bwd_start_iter) and (
+                    stop_tb is None or step < int(stop_tb)
+                )
+                eff_keep = float(self.cfg.tile_bwd_keep_ratio) if in_tb_win else 1.0
+                tb_seed = (
+                    int(step) ^ ((int(self.cfg.seed) * 0x85EBCA6B) & 0xFFFFFFFF)
+                ) & 0xFFFFFFFF
+                if tb_seed >= 0x80000000:
+                    tb_seed -= 0x100000000
+                extra_args.extend(
+                    (
+                        jnp.asarray(eff_keep, dtype=jnp.float32),
+                        jnp.asarray(tb_seed, dtype=jnp.int32),
+                    )
+                )
             step_out = compiled_step(
                 params_in,
                 m_in,

@@ -237,6 +237,87 @@ def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 
     return (1.0 - ssim_lambda) * l1 + ssim_lambda * ssim_loss(pred_nchw, tgt_nchw)
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))
+def _mask_tile_gradients_unbiased(
+    renders: Array,
+    keep_ratio: Array,
+    seed_i32: Array,
+    tile_size: int = 16,
+    uniform_mix: float = 0.25,
+    reweight: bool = True,
+) -> Array:
+    """Identity in forward pass; Neyman importance tile gradient masking in backward."""
+    del keep_ratio, seed_i32, tile_size, uniform_mix, reweight
+    return renders
+
+
+def _mask_tile_grad_fwd(
+    renders: Array,
+    keep_ratio: Array,
+    seed_i32: Array,
+    tile_size: int,
+    uniform_mix: float,
+    reweight: bool,
+) -> tuple[Array, tuple[Array, Array]]:
+    del tile_size, uniform_mix, reweight
+    return renders, (keep_ratio, seed_i32)
+
+
+def _mask_tile_grad_bwd(
+    tile_size: int,
+    uniform_mix: float,
+    reweight: bool,
+    res: tuple[Array, Array],
+    g: Array,
+) -> tuple[Array, None, None]:
+    keep_ratio, seed_i32 = res
+    squeeze = g.ndim == 3
+    g4 = g[None] if squeeze else g
+    c_dim, h_px, w_px, ch = g4.shape
+    pad_h = (-h_px) % tile_size
+    pad_w = (-w_px) % tile_size
+    g_pad = (
+        jnp.pad(g4, ((0, 0), (0, pad_h), (0, pad_w), (0, 0))) if (pad_h > 0 or pad_w > 0) else g4
+    )
+    th = (h_px + pad_h) // tile_size
+    tw = (w_px + pad_w) // tile_size
+    e2 = jnp.sum(
+        g_pad.reshape(c_dim, th, tile_size, tw, tile_size, ch) ** 2,
+        axis=(2, 4, 5),
+    )
+    nz = e2 > jnp.float32(0.0)
+    e = jnp.sqrt(jnp.where(nz, e2, jnp.float32(0.0)))
+    mean_e = jnp.maximum(jnp.mean(e, axis=(1, 2), keepdims=True), jnp.float32(1e-24))
+    raw = jnp.float32(1.0 - uniform_mix) * (e / mean_e) + jnp.float32(uniform_mix)
+    kr_raw = jnp.asarray(keep_ratio, dtype=jnp.float32)
+    kr = jnp.clip(kr_raw, jnp.float32(0.05), jnp.float32(1.0))
+    p_min = jnp.float32(uniform_mix) * kr
+    scale = kr
+    p = jnp.clip(scale * raw, p_min, jnp.float32(1.0))
+    for _ in range(3):
+        scale = scale * (
+            kr / jnp.maximum(jnp.mean(p, axis=(1, 2), keepdims=True), jnp.float32(1e-6))
+        )
+        p = jnp.clip(scale * raw, p_min, jnp.float32(1.0))
+    idx = jnp.arange(c_dim * th * tw, dtype=jnp.uint32)
+    h = idx ^ (jnp.asarray(seed_i32, dtype=jnp.uint32) * jnp.uint32(0x9E3779B9))
+    h = (h ^ (h >> jnp.uint32(16))) * jnp.uint32(0x85EBCA6B)
+    h = (h ^ (h >> jnp.uint32(13))) * jnp.uint32(0xC2B2AE35)
+    h = h ^ (h >> jnp.uint32(16))
+    u = ((h >> jnp.uint32(8)).astype(jnp.float32) * jnp.float32(1.0 / 16777216.0)).reshape(
+        c_dim, th, tw
+    )
+    kept_val = (jnp.float32(1.0) / p) if reweight else jnp.float32(1.0)
+    w = jnp.where((u < p) & nz, kept_val, jnp.float32(0.0))
+    w_px_mask = jnp.repeat(jnp.repeat(w, tile_size, axis=1), tile_size, axis=2)[:, :h_px, :w_px]
+    g_masked = g4 * w_px_mask[..., None]
+    out_g = jnp.where(kr_raw >= jnp.float32(0.9999), g4, g_masked)
+    return (out_g[0] if squeeze else out_g), None, None
+
+
+_mask_tile_gradients_unbiased.defvjp(_mask_tile_grad_fwd, _mask_tile_grad_bwd)
+
+
 def depth_l1_loss(pred_depth: Array, gt_depth: Array, scene_scale: float = 1.0) -> Array:
     """Inverse-depth L1 loss scaled by scene_scale."""
     p = jnp.asarray(pred_depth)

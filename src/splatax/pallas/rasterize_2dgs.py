@@ -1487,6 +1487,13 @@ def _backward_2dgs_pallas_fused(
                         ]
                     else:
                         extra_dl = []
+                    cot_vals = [*va_list, *vn_p, *vr_p, *(extra_dl[1:2] if distloss else [])]
+                    has_g_p = arith.cmpf(arith.CmpFPredicate.UNE, cot_vals[0], c0_f32)
+                    for cv in cot_vals[1:]:
+                        has_g_p = arith.ori(
+                            has_g_p, arith.cmpf(arith.CmpFPredicate.UNE, cv, c0_f32)
+                        )
+                    ml_p = arith.select(has_g_p, ml_p, cm1_i32)
                     scf.yield_([ml_p, tf_p, *va_list, *vn_p, *vr_p, *extra_dl])
                 with ir.InsertionPoint(if_in.else_block):
                     scf.yield_([cm1_i32, c1_f32, *([c0_f32] * n_f_pix)])

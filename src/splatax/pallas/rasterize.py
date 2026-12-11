@@ -904,8 +904,6 @@ def _backward_3dgs_pallas_fused(
             for in_p, pix_p in ((in0, pix0_idx), (in1, pix1_idx)):
                 if_in = scf.IfOp(in_p, pix_res_tys, has_else=True)
                 with ir.InsertionPoint(if_in.then_block):
-                    ml_p = memref_d.load(ll_ir, [pix_p])
-                    tf_p = memref_d.load(ft_ir, [pix_p])
                     base_p = pix_p if cdim == 1 else arith.muli(pix_p, arith.constant(idx_ty, cdim))
                     vr_p = [
                         memref_d.load(
@@ -914,9 +912,24 @@ def _backward_3dgs_pallas_fused(
                         )
                         for c in range(cdim)
                     ]
+                    has_g_p = arith.cmpf(arith.CmpFPredicate.UNE, vr_p[0], c0_f32)
+                    for c_g in range(1, cdim):
+                        has_g_p = arith.ori(
+                            has_g_p, arith.cmpf(arith.CmpFPredicate.UNE, vr_p[c_g], c0_f32)
+                        )
                     if has_alpha_grad:
                         assert va_ir is not None
                         va_p = memref_d.load(va_ir, [pix_p])
+                        has_g_p = arith.ori(
+                            has_g_p, arith.cmpf(arith.CmpFPredicate.UNE, va_p, c0_f32)
+                        )
+                    if_hg = scf.IfOp(has_g_p, [i32, f32], has_else=True)
+                    with ir.InsertionPoint(if_hg.then_block):
+                        scf.yield_([memref_d.load(ll_ir, [pix_p]), memref_d.load(ft_ir, [pix_p])])
+                    with ir.InsertionPoint(if_hg.else_block):
+                        scf.yield_([cm1_i32, c1_f32])
+                    ml_p, tf_p = if_hg.results[0], if_hg.results[1]
+                    if has_alpha_grad:
                         scf.yield_([ml_p, tf_p, va_p, *vr_p])
                     else:
                         scf.yield_([ml_p, tf_p, *vr_p])

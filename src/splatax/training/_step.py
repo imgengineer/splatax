@@ -16,7 +16,13 @@ import optax
 from jax import Array
 
 from .._ops import adam as _selective_adam_op
-from ..losses import fused_l1_ssim_loss, opacity_reg_loss, scale_reg_loss, total_variation_loss
+from ..losses import (
+    _mask_tile_gradients_unbiased,
+    fused_l1_ssim_loss,
+    opacity_reg_loss,
+    scale_reg_loss,
+    total_variation_loss,
+)
 from ..strategy.ops import (
     DEFAULT_MCMC_OPACITY_K,
     DEFAULT_MCMC_OPACITY_T,
@@ -60,6 +66,8 @@ def build_compiled_train_step(
     mcmc_noise_k: float = DEFAULT_MCMC_OPACITY_K,
     aux_config: dict[str, Any] | None = None,
     shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
+    enable_tile_bwd_sampling: bool = False,
+    tile_size: int = 16,
 ):
     """Build a `@jax.jit` render + loss + SelectiveAdam + stats/MCMC-noise training step.
 
@@ -191,6 +199,8 @@ def build_compiled_train_step(
         dyn_dist_w: Array | None = None,
         dyn_sh_deg: Array | None = None,
         shn_sr_seed: Array | None = None,
+        tile_bwd_keep: Array | None = None,
+        tile_bwd_seed: Array | None = None,
     ):
         if has_aux:
             assert aux_in is not None
@@ -227,6 +237,10 @@ def build_compiled_train_step(
                 renders = apply_bilateral_grid(pp, renders, image_ids)
             elif post_mode == "ppisp":
                 renders = apply_ppisp(pp, renders, image_ids, camera_ids)
+            if enable_tile_bwd_sampling and tile_bwd_keep is not None and tile_bwd_seed is not None:
+                renders = _mask_tile_gradients_unbiased(
+                    renders, tile_bwd_keep, tile_bwd_seed, tile_size=tile_size, reweight=False
+                )
             loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
             if is_2dgs:
                 if dynamic_2d_weights:
@@ -742,7 +756,7 @@ def build_compiled_train_step(
     ):
         idx = 0
         mcmc_noise_scale = mcmc_rng_key = aux_in = dyn_normal_w = dyn_dist_w = dyn_sh_deg = None
-        shn_sr_seed = None
+        shn_sr_seed = tile_bwd_keep = tile_bwd_seed = None
         if enable_mcmc_noise:
             mcmc_noise_scale, mcmc_rng_key = extra[0], extra[1]
             idx = 2
@@ -757,6 +771,9 @@ def build_compiled_train_step(
             idx += 1
         if shn_moment_mode == "bfloat16":
             shn_sr_seed = extra[idx]
+            idx += 1
+        if enable_tile_bwd_sampling:
+            tile_bwd_keep, tile_bwd_seed = extra[idx], extra[idx + 1]
         return _step_body(
             params,
             exp_avgs,
@@ -776,6 +793,8 @@ def build_compiled_train_step(
             dyn_dist_w,
             dyn_sh_deg,
             shn_sr_seed,
+            tile_bwd_keep,
+            tile_bwd_seed,
         )
 
     return _compiled_step
