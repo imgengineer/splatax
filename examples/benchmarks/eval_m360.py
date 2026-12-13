@@ -701,6 +701,7 @@ def run_train(
     tile_bwd_start_iter: int = 0,
     tile_bwd_stop_iter: int | None = None,
     resolution_schedule: tuple[tuple[int, int], ...] = (),
+    bucket_step: int | None = None,
     grow_budget_max: int | None = None,
     post_prune_every: int = 0,
     post_prune_stop_iter: int = 0,
@@ -818,6 +819,7 @@ def run_train(
         use_jit=True,
         use_bucketing=True,
         bucket_min_size=bucket_min_size,
+        bucket_step=bucket_step,
         adaptive_max_isects=True,
         cache_images=cache_images,
         num_workers=num_workers,
@@ -918,6 +920,7 @@ def run_train(
         "tile_bwd_start_iter": tile_bwd_start_iter,
         "tile_bwd_stop_iter": tile_bwd_stop_iter,
         "resolution_schedule": [list(pair) for pair in resolution_schedule],
+        "bucket_step": bucket_step,
         "grow_budget_max": grow_budget_max,
         "post_prune_every": post_prune_every,
         "post_prune_stop_iter": post_prune_stop_iter,
@@ -1372,6 +1375,12 @@ def main() -> None:
         help="Comma-separated 'until_step:factor' box-downsampling schedule, e.g. '4000:4,10000:2'",
     )
     ap.add_argument(
+        "--bucket-step",
+        type=int,
+        help="Fixed capacity increment in Gaussians (e.g. 1048576 for large scenes). "
+        "Omit to keep the default geometric buckets.",
+    )
+    ap.add_argument(
         "--grow-budget-max",
         type=int,
         default=None,
@@ -1401,6 +1410,8 @@ def main() -> None:
         help="Use raw JPEG images_{factor} instead of gsplat-style lossless images_{factor}_png",
     )
     args = ap.parse_args()
+    if args.bucket_step is not None and args.bucket_step <= 0:
+        ap.error("--bucket-step must be positive")
 
     from splatax.data import parse_cache_images_arg
     from splatax.training.trainer import parse_resolution_schedule_arg
@@ -1430,6 +1441,7 @@ def main() -> None:
             tile_bwd_start_iter=args.tile_bwd_start_iter,
             tile_bwd_stop_iter=args.tile_bwd_stop_iter,
             resolution_schedule=resolution_schedule,
+            bucket_step=args.bucket_step,
             grow_budget_max=args.grow_budget_max,
             post_prune_every=args.post_prune_every,
             post_prune_stop_iter=args.post_prune_stop_iter,
@@ -1497,6 +1509,11 @@ def main() -> None:
                         *(
                             ["--resolution-schedule", args.resolution_schedule]
                             if args.resolution_schedule
+                            else []
+                        ),
+                        *(
+                            ["--bucket-step", str(args.bucket_step)]
+                            if args.bucket_step is not None
                             else []
                         ),
                         *(

@@ -448,6 +448,50 @@ def _mlir_load_ocam(
     return oc0, oc1, oc2
 
 
+def _mlir_view_sh_bases(
+    mr: ir.Value,
+    m_b: ir.Value,
+    ocr: ir.Value,
+    bc_r: ir.Value,
+    inline_vm: bool,
+    deg: int,
+    adegr: ir.Value | None,
+) -> list[ir.Value]:
+    """Normalized view direction and active SH bases for both dense and compact RGB."""
+    idx_ty = ir.IndexType.get()
+    i32 = ir.IntegerType.get_signless(32)
+    f32 = ir.F32Type.get()
+    c0_idx = arith.constant(idx_ty, 0)
+    c1_idx = arith.constant(idx_ty, 1)
+    c2_idx = arith.constant(idx_ty, 2)
+    c0_f32 = arith.constant(f32, 0.0)
+    c_eps = arith.constant(f32, 1e-24)
+    oc0, oc1, oc2 = _mlir_load_ocam(ocr, bc_r, inline_vm)
+    dx = arith.subf(memref_d.load(mr, [m_b]), oc0)
+    dy = arith.subf(memref_d.load(mr, [arith.addi(m_b, c1_idx)]), oc1)
+    dz = arith.subf(memref_d.load(mr, [arith.addi(m_b, c2_idx)]), oc2)
+    r2 = math_d.fma(dz, dz, math_d.fma(dy, dy, arith.mulf(dx, dx)))
+    ok_n = arith.cmpf(arith.CmpFPredicate.OGT, r2, c_eps)
+    inv_n = arith.select(ok_n, _ptx_rsqrt_approx(arith.select(ok_n, r2, c_eps)), c0_f32)
+    x = arith.mulf(dx, inv_n)
+    y = arith.mulf(dy, inv_n)
+    z = arith.mulf(dz, inv_n)
+    bvs = _mlir_sh_bases_eval(x, y, z, deg)
+    if adegr is not None:
+        act_deg_v = memref_d.load(adegr, [c0_idx])
+        for kb in range(1, len(bvs)):
+            bvs[kb] = arith.select(
+                arith.cmpi(
+                    arith.CmpIPredicate.sge,
+                    act_deg_v,
+                    arith.constant(i32, math.isqrt(kb)),
+                ),
+                bvs[kb],
+                c0_f32,
+            )
+    return bvs
+
+
 def _mlir_ptr_aligned_16(m_ref: ir.Value, align_bytes: int = 16) -> ir.Value:
     i64 = ir.IntegerType.get_signless(64)
     p_int = llvm.ptrtoint(i64, mgpu.utils.memref_ptr(m_ref))
@@ -477,6 +521,7 @@ def _sh_dense_fwd_coalesced_pallas(
     inline_vm: bool = False,
     active_deg_1d: Array | None = None,
     v_gate_1d: Array | None = None,
+    visible_only: bool = False,
 ) -> Array:
     """Overlapped 32-row SMEM SH forward with 1D TMA bulk load (Hopper+) & active-row compaction."""
     m_count = B * C * N
@@ -545,10 +590,8 @@ def _sh_dense_fwd_coalesced_pallas(
             c32_i32 = arith.constant(i32, 32)
             c0_idx = arith.constant(idx_ty, 0)
             c1_idx = arith.constant(idx_ty, 1)
-            c2_idx = arith.constant(idx_ty, 2)
             c0_f32 = arith.constant(f32, 0.0)
             c05_f32 = arith.constant(f32, 0.5)
-            c_eps = arith.constant(f32, 1e-24)
             c_mcnt = arith.constant(i32, m_count)
             c_N = arith.constant(i32, N)
             c_C = arith.constant(i32, C)
@@ -659,31 +702,9 @@ def _sh_dense_fwd_coalesced_pallas(
                         n_r = arith.subi(idx_r, arith.muli(bc_r, c_N))
                         bn_r = arith.addi(arith.muli(b_r, c_N), n_r)
                     m_b = arith.index_cast(idx_ty, arith.muli(bn_r, c3_i32))
-                    oc0, oc1, oc2 = _mlir_load_ocam(ocr, bc_r, inline_vm)
-                    dx = arith.subf(memref_d.load(mr, [m_b]), oc0)
-                    dy = arith.subf(memref_d.load(mr, [arith.addi(m_b, c1_idx)]), oc1)
-                    dz = arith.subf(memref_d.load(mr, [arith.addi(m_b, c2_idx)]), oc2)
-                    r2 = math_d.fma(dz, dz, math_d.fma(dy, dy, arith.mulf(dx, dx)))
-                    ok_n = arith.cmpf(arith.CmpFPredicate.OGT, r2, c_eps)
-                    inv_n = arith.select(
-                        ok_n, _ptx_rsqrt_approx(arith.select(ok_n, r2, c_eps)), c0_f32
+                    bvs = _mlir_view_sh_bases(
+                        mr, m_b, ocr, bc_r, inline_vm, deg, adegr if has_act_deg else None
                     )
-                    x = arith.mulf(dx, inv_n)
-                    y = arith.mulf(dy, inv_n)
-                    z = arith.mulf(dz, inv_n)
-                    bvs = _mlir_sh_bases_eval(x, y, z, deg)
-                    if has_act_deg:
-                        act_deg_v = memref_d.load(adegr, [c0_idx])
-                        for kb in range(1, num_bases):
-                            bvs[kb] = arith.select(
-                                arith.cmpi(
-                                    arith.CmpIPredicate.sge,
-                                    act_deg_v,
-                                    arith.constant(i32, math.isqrt(kb)),
-                                ),
-                                bvs[kb],
-                                c0_f32,
-                            )
                     bv_u32 = _smem_addr_u32(b_sbv, arith.muli(r_i32, c_bvs_i32))
                     for kb in range(num_bases):
                         _ptx_st_shared_f32(bvs[kb], bv_u32, kb * 4)
@@ -938,7 +959,8 @@ def _sh_dense_fwd_coalesced_pallas(
                 scf.yield_([])
 
             # Phase 3: block_rows * cdim <= 128 threads compute dot products & coalesced store.
-            if_out = scf.IfOp(in_out)
+            # Keep visible DC-only rows even when the optional SHN gate skips their bases.
+            if_out = scf.IfOp(arith.andi(in_out, row_c0_out) if visible_only else in_out)
             with ir.InsertionPoint(if_out.then_block):
                 r_o = r_out
                 d_o = d_out
@@ -1590,6 +1612,7 @@ def _sh_dense_fwd_pallas(
     inline_vm: bool = False,
     active_deg_1d: Array | None = None,
     v_gate_1d: Array | None = None,
+    visible_only: bool = False,
 ) -> Array:
     if (
         deg >= 1
@@ -1615,6 +1638,7 @@ def _sh_dense_fwd_pallas(
             inline_vm=inline_vm,
             active_deg_1d=active_deg_1d,
             v_gate_1d=v_gate_1d,
+            visible_only=visible_only,
         )
     if active_deg_1d is not None:
         raise ValueError("active_degree requires the coalesced dense Pallas SH forward path")
@@ -2051,7 +2075,7 @@ def _sh_dense_bwd_pallas(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(7, 29)),
+    nondiff_argnums=tuple(range(7, 30)),
 )
 @vary_outputs
 def _sh_dense_pallas_op(
@@ -2081,6 +2105,7 @@ def _sh_dense_pallas_op(
     skip_shN_grad: bool,
     compute_cam_grad: bool,
     defer_bwd: bool,
+    visible_only: bool,
     inline_vm: bool,
     has_act_deg: bool,
     has_v_gate: bool,
@@ -2095,6 +2120,7 @@ def _sh_dense_pallas_op(
         skip_shN_grad,
         compute_cam_grad,
         defer_bwd,
+        visible_only,
     )
     return _sh_dense_fwd_pallas(
         m_flat,
@@ -2145,6 +2171,7 @@ def _sh_dense_pallas_fwd(
     skip_shN_grad,
     compute_cam_grad,
     defer_bwd,
+    visible_only,
     inline_vm,
     has_act_deg,
     has_v_gate,
@@ -2178,6 +2205,7 @@ def _sh_dense_pallas_fwd(
         inline_vm=inline_vm,
         active_deg_1d=act_deg_flat if (has_act_deg or has_v_gate) else None,
         v_gate_1d=v_gate_flat if has_v_gate else None,
+        visible_only=visible_only,
     )
     if defer_bwd:
         z1 = jnp.zeros((1,), dtype=jnp.float32)
@@ -2212,13 +2240,14 @@ def _sh_dense_pallas_bwd(
     skip_shN_grad,
     compute_cam_grad,
     defer_bwd,
+    visible_only,
     inline_vm,
     has_act_deg,
     has_v_gate,
     res,
     v_out,
 ):
-    del has_act_deg, has_v_gate
+    del has_act_deg, has_v_gate, visible_only
     if defer_bwd:
         return (
             jnp.broadcast_to(jnp.float32(0.0), (m_elems,)),
@@ -2633,6 +2662,7 @@ def spherical_harmonics_pallas(
     skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
     defer_bwd: bool = False,
+    visible_only: bool = False,
     radii_mask: Array | None = None,
     active_degree: Array | None = None,
     shn_v_gate: tuple[Array, Array] | None = None,
@@ -2805,6 +2835,7 @@ def spherical_harmonics_pallas(
                 bool(skip_shN_grad and is_split),
                 bool(compute_cam_grad),
                 bool(defer_bwd),
+                bool(visible_only and defer_bwd and use_rad_mask),
                 inline_vm,
                 has_act_deg,
                 has_v_gate,

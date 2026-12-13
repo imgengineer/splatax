@@ -69,6 +69,9 @@ def build_compiled_train_step(
     enable_tile_bwd_sampling: bool = False,
     tile_size: int = 16,
     enable_shn_v_gate: bool = False,
+    fuse_projection_activations: bool = False,
+    antialiased: bool = False,
+    absgrad: bool = False,
 ):
     """Build a `@jax.jit` render + loss + SelectiveAdam + stats/MCMC-noise training step.
 
@@ -353,7 +356,17 @@ def build_compiled_train_step(
                     selective_adam_trainer_tail_pallas as _tail_fn,
                 )
 
-            scales_act, opacities_act = _prep_fn(params["scales"], params["opacities"])
+            # The classic single-camera Pallas projection can activate raw inputs itself
+            # (including antialiased compensation and inline scale/opacity regularization).
+            fuse_activations = (
+                fuse_projection_activations
+                and fused6_backend == "pallas"
+                and not is_2dgs
+                and all(params[k].dtype == jnp.float32 for k in ("means", "scales", "opacities"))
+            )
+            scales_in, opacities_in = params["scales"], params["opacities"]
+            if not fuse_activations:
+                scales_in, opacities_in = _prep_fn(scales_in, opacities_in)
             fuse_shN = shN_dim > 0
             # The CuTe and Pallas tails load every shN coefficient they update, so they can also
             # do the SH backward pass. The SH op then only hands dL/dcolors through, and the
@@ -371,7 +384,9 @@ def build_compiled_train_step(
                 "shN": params["shN"],
             }
 
-            def _loss_fn_fused(p_dict, sc_act, op_act, c_m2d, c_g2d, m_sh=None, pp=None):
+            def _loss_fn_fused(
+                p_dict, sc_in, op_in, c_m2d, c_g2d, m_sh=None, pp=None, proj_carriers=None
+            ):
                 out = render_splats_fn(
                     splats=p_dict,
                     viewmats=viewmats,
@@ -381,8 +396,14 @@ def build_compiled_train_step(
                     sh_degree=sh_degree,
                     means2d_grad_carrier=c_m2d,
                     gradient_2dgs_carrier=c_g2d,
-                    scales_activated=sc_act,
-                    opacities_activated=op_act,
+                    **(
+                        {
+                            "_raw_scales_opacities": (sc_in, op_in),
+                            "_projection_grad_carriers": proj_carriers,
+                        }
+                        if fuse_activations
+                        else {"scales_activated": sc_in, "opacities_activated": op_in}
+                    ),
                     render_mode_override=render_mode_override,
                     distloss_override=use_2d_dist if is_2dgs else None,
                     max_isects=max_isects,
@@ -413,7 +434,9 @@ def build_compiled_train_step(
                 loss = _base_loss(out, pp)
                 inline_pallas_reg = fused6_backend == "pallas"
                 if opacity_reg > 0.0:
-                    op_for_loss = jax.lax.stop_gradient(op_act) if inline_pallas_reg else op_act
+                    op_for_loss = jax.lax.stop_gradient(op_in) if inline_pallas_reg else op_in
+                    if fuse_activations:
+                        op_for_loss = jax.nn.sigmoid(op_for_loss)
                     if active_mask is not None:
                         op_sum = jnp.sum(jnp.where(active_mask, op_for_loss, 0.0))
                         loss = loss + opacity_reg * (
@@ -422,7 +445,9 @@ def build_compiled_train_step(
                     else:
                         loss = loss + opacity_reg * jnp.mean(op_for_loss)
                 if scale_reg > 0.0:
-                    sc_for_loss = jax.lax.stop_gradient(sc_act) if inline_pallas_reg else sc_act
+                    sc_for_loss = jax.lax.stop_gradient(sc_in) if inline_pallas_reg else sc_in
+                    if fuse_activations:
+                        sc_for_loss = jnp.exp(sc_for_loss)
                     if active_mask is not None:
                         sc_sum = jnp.sum(jnp.where(active_mask[:, None], sc_for_loss, 0.0))
                         loss = loss + scale_reg * (
@@ -434,10 +459,15 @@ def build_compiled_train_step(
                 isect_stat = jnp.stack(
                     [info["max_isects_required"], info["isect_overflow"]]
                 ).astype(jnp.int32)
-                return loss, (info["radii"], isect_stat, info["sh_colors"] if fuse_sh_bwd else None)
+                return loss, (
+                    info["radii"],
+                    isect_stat,
+                    info["sh_colors"] if fuse_sh_bwd else None,
+                    info.get("_projection_conics"),
+                )
 
             post_grad = None
-            diff_args: list[Any] = [p_sub, scales_act, opacities_act, carrier, grad2d_carrier]
+            diff_args: list[Any] = [p_sub, scales_in, opacities_in, carrier, grad2d_carrier]
             diff_nums = [0, 1, 2, 3, 4]
             if split_means_sh:
                 diff_args.append(params["means"])
@@ -447,7 +477,30 @@ def build_compiled_train_step(
             diff_args.append(post_params)
             if update_post:
                 diff_nums.append(6)
-            (loss, (radii, isect_stat, sh_colors)), grads_t = jax.value_and_grad(
+            # The renderer accepts these zero carriers only on its compact RGB path.
+            # Keep optimizer state out of the VJP and leave ordinary projection AD intact.
+            if (
+                fuse_activations
+                and fuse_sh_bwd
+                and not has_aux
+                and all(
+                    state[k].dtype == jnp.float32
+                    for state in (params, exp_avgs, exp_avg_sqs)
+                    for k in ("quats", "scales")
+                )
+            ):
+                diff_nums.append(7)
+                proj_carriers_arg: tuple[Array, ...] = (
+                    jnp.zeros((1, cap, 3), dtype=jnp.float32),
+                    jnp.zeros((1, cap), dtype=jnp.float32),
+                )
+                if absgrad:
+                    proj_carriers_arg = (
+                        *proj_carriers_arg,
+                        jnp.zeros((1, cap, 2), dtype=jnp.float32),
+                    )
+                diff_args.append(proj_carriers_arg)
+            (loss, (radii, isect_stat, sh_colors, conics)), grads_t = jax.value_and_grad(
                 _loss_fn_fused, argnums=tuple(diff_nums), has_aux=True
             )(*diff_args)
             sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad = grads_t[:5]
@@ -469,6 +522,42 @@ def build_compiled_train_step(
                 if update_default_stats
                 else jnp.zeros((1,), dtype=jnp.float32)
             )
+            lr_vec = jnp.stack([lrs[k] for k in _CANON_6])
+            if conics is not None:
+                from ..pallas.projection import _projection_adam_pallas
+
+                proj_grads = grads_t[-1]
+                g_conics, g_opacities_act = proj_grads[0], proj_grads[1]
+                g_m2d_proj = proj_grads[2] if absgrad else m2d_grad
+                (
+                    sub_grads["means"],
+                    g_op_proj,
+                    params,
+                    exp_avgs,
+                    exp_avg_sqs,
+                ) = _projection_adam_pallas(
+                    params,
+                    exp_avgs,
+                    exp_avg_sqs,
+                    viewmats,
+                    Ks,
+                    radii,
+                    conics,
+                    g_m2d_proj,
+                    g_conics,
+                    g_opacities=g_opacities_act,
+                    width=width,
+                    height=height,
+                    n_active=n_active if is_bucketed else jnp.int32(cap),
+                    lrs=lr_vec,
+                    b1=shared_b1,
+                    b2=shared_b2,
+                    eps=shared_eps,
+                    calc_comp=antialiased,
+                    scale_reg=scale_reg,
+                )
+                assert g_op_proj is not None
+                g_opacities_act = g_op_proj
             p_tup = tuple(params[k] for k in _CANON_6)
             g_tup = (
                 sub_grads["means"].astype(params["means"].dtype),
@@ -480,14 +569,13 @@ def build_compiled_train_step(
             )
             m_tup = tuple(exp_avgs[k] for k in _CANON_6)
             v_tup = tuple(exp_avg_sqs[k] for k in _CANON_6)
-            lr_vec = jnp.stack([lrs[k] for k in _CANON_6])
             p_out, m_out, v_out, new_grad2d, new_count, new_radii_stat = _tail_fn(
                 p_tup,  # type: ignore[arg-type]
                 g_tup,
                 m_tup,  # type: ignore[arg-type]
                 v_tup,  # type: ignore[arg-type]
-                scales_act=scales_act,
-                opacities_act=opacities_act,
+                scales_act=None if fuse_activations else scales_in,  # type: ignore[arg-type]
+                opacities_act=None if fuse_activations else opacities_in,  # type: ignore[arg-type]
                 radii=radii,
                 o_cam_plus=o_cam_plus,
                 raw_2d=raw_2d,
@@ -509,14 +597,19 @@ def build_compiled_train_step(
                 need_radii_stat=need_radii_stat,
                 is_bucketed=is_bucketed,
                 g_means_extra=g_means_extra,
-                dense_scales=(scale_reg > 0.0),
+                dense_scales=(scale_reg > 0.0 and conics is None),
                 dense_opacities=(opacity_reg > 0.0),
                 **(
-                    {"scale_reg": scale_reg, "opacity_reg": opacity_reg}
+                    {
+                        "scale_reg": 0.0 if conics is not None else scale_reg,
+                        "opacity_reg": opacity_reg,
+                        "sh_grad_masked": fuse_sh_bwd and sh_colors is None,
+                        "projection_updated": conics is not None,
+                    }
                     if fused6_backend == "pallas"
                     else {}
                 ),
-                # With fuse_sh_bwd, sub_grads["sh0"] above is dL/dcolors.
+                # Deferred SH: sh0 carries dL/dcolors, masked upstream if sh_colors is None.
                 **({"sh_colors": sh_colors} if fuse_sh_bwd else {}),
                 **(
                     {"active_sh_degree": dyn_sh_deg}
@@ -766,7 +859,7 @@ def build_compiled_train_step(
         params: dict[str, Array],
         exp_avgs: dict[str, Array],
         exp_avg_sqs: dict[str, Array],
-        lrs: dict[str, Array],
+        lrs: dict[str, Array] | Array,
         viewmats: Array,
         Ks: Array,
         target_rgb: Array,
@@ -776,6 +869,9 @@ def build_compiled_train_step(
         n_active: Array,
         *extra: Any,
     ):
+        if not isinstance(lrs, dict):
+            # Optimizer order may differ from the fused tail's canonical order.
+            lrs = dict(zip(names_6, lrs, strict=True))
         idx = 0
         mcmc_noise_scale = mcmc_rng_key = aux_in = dyn_normal_w = dyn_dist_w = dyn_sh_deg = None
         shn_sr_seed = tile_bwd_keep = tile_bwd_seed = None

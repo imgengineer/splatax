@@ -24,6 +24,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, llvm, scf
 from jaxlib.mlir.dialects import gpu as gpu_d
+from jaxlib.mlir.dialects import math as math_d
 from jaxlib.mlir.dialects import memref as memref_d
 from jaxlib.mlir.dialects import vector as vec_d
 
@@ -1701,6 +1702,18 @@ def _ptx_abs(val: ir.Value) -> ir.Value:
     return mgpu.utils.inline_ptx("abs.f32 $0, $1;", val, result_types=ir.F32Type.get())
 
 
+def _mlir_sigmoid(op: ir.Value) -> ir.Value:
+    """Use identical FP32 opacity math in prep, projection and the Adam chain rule."""
+    f32 = ir.F32Type.get()
+    e_m = math_d.exp(arith.negf(_ptx_abs(op)))
+    inv_d = _ptx_rcp_approx(arith.addf(arith.constant(f32, 1.0), e_m))
+    return arith.select(
+        arith.cmpf(arith.CmpFPredicate.OGE, op, arith.constant(f32, 0.0)),
+        inv_d,
+        arith.mulf(e_m, inv_d),
+    )
+
+
 def _ptx_shfl_bfly_i32(val: ir.Value, delta: int) -> ir.Value:
     """Emit full-warp butterfly shuffle on a 32-bit integer."""
     return mgpu.utils.inline_ptx(
@@ -2043,6 +2056,29 @@ def _ptx_ld_global_cs_f32(g_ir: ir.Value, g_off_idx: ir.Value) -> ir.Value:
         f32,
         [g_ptr],
         "ld.global.cs.f32 $0, [$1];",
+        "=f,l",
+        has_side_effects=True,
+    )
+
+
+def _ptx_ld_global_l2_last_f32(g_ir: ir.Value, g_off_idx: ir.Value) -> ir.Value:
+    """Hint that a scalar FP32 load should be evicted from L2 last."""
+    f32 = ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [arith.index_cast(ir.IntegerType.get_signless(64), g_off_idx)],
+        [-2147483648],
+        f32,
+        llvm.GEPNoWrapFlags.none,
+    )
+    return llvm.inline_asm(
+        f32,
+        [g_ptr],
+        "{ .reg .b64 policy; "
+        "createpolicy.fractional.L2::evict_last.b64 policy, 1.0; "
+        "ld.global.L2::cache_hint.f32 $0, [$1], policy; }",
         "=f,l",
         has_side_effects=True,
     )
@@ -3088,6 +3124,10 @@ def _mlir_flush_chunk_grads_packed(
     s_grad_u32: ir.Value | None = None,
     s_whit_u32: ir.Value | None = None,
     det_rows: tuple[ir.Value, ir.Value, Callable[[], ir.Value]] | None = None,
+    gid_slot: int | None = None,
+    s_aos_u32: ir.Value | None = None,
+    aos_stride: int = 0,
+    mask_sh_grad_ref: ir.Value | None = None,
 ) -> None:
     """Barrier, merge warp SMEM gradients from packed ``[4, chunk_sz, grad_stride]``, flush atomics.
 
@@ -3141,6 +3181,13 @@ def _mlir_flush_chunk_grads_packed(
         if_any_h = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, any_h, c0_i32))
         with ir.InsertionPoint(if_any_h.then_block):
             idx_ty = ir.IndexType.get()
+            sb_fl: ir.Value | None = None
+            if s_aos_u32 is not None and (gid_slot is not None or mask_sh_grad_ref is not None):
+                sb_fl = _smem_addr_u32(
+                    s_aos_u32, arith.muli(idx_slot, arith.constant(i32, aos_stride))
+                )
+                if gid_slot is not None and det_rows is None:
+                    g_flush = _ptx_ld_shared_i32(sb_fl, gid_slot * 4)
             row_i32 = row_base = None
             if det_rows is not None:
                 row_i32 = det_rows[2]()
@@ -3176,7 +3223,12 @@ def _mlir_flush_chunk_grads_packed(
                             slot = arith.addi(row_base, arith.constant(i32, f_idx))
                             memref_d.store(acc, det_rows[0], [arith.index_cast(idx_ty, slot)])
                             continue
-                        if_nz = scf.IfOp(arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f32))
+                        nz = arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f32)
+                        if mask_sh_grad_ref is not None and t_ref is mask_sh_grad_ref:
+                            assert sb_fl is not None
+                            rgb = _ptx_ld_shared_f32(sb_fl, (6 + offset) * 4)
+                            nz = arith.andi(nz, arith.cmpf(arith.CmpFPredicate.OGT, rgb, c0_f32))
+                        if_nz = scf.IfOp(nz)
                         with ir.InsertionPoint(if_nz.then_block):
                             g_base = g_idx2 if use_idx2 else g_flush
                             base_i32 = (

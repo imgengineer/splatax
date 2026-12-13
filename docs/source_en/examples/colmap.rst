@@ -92,6 +92,24 @@ workers** that stream and decode images without caching them in Host RAM or GPU 
 * ``--cache-images auto``: Automatically caches in ``pinned_host`` when estimated decoded
   size fits under ``DEFAULT_AUTO_CACHE_MAX_BYTES`` (4 GiB), otherwise streams from disk.
 
+Reducing JIT compilation during densification
+---------------------------------------------
+
+``splatax-train --use-bucketing`` rounds the Gaussian count up to geometric capacity buckets.
+``examples/benchmarks/eval_m360.py`` already enables this by default. For scenes expected to
+grow to several million Gaussians, both commands accept ``--bucket-step 1048576`` (implies
+bucketing), equivalent to ``TrainConfig(use_bucketing=True, bucket_step=1 << 20)``.
+Larger fixed steps reduce recompilation but increase padding and VRAM usage. Prefer geometric
+buckets for small scenes or tight memory budgets.
+
+Repeated runs on the same machine can reuse the JAX persistent compilation cache. The first
+run still compiles. Only allow trusted users to write to the cache directory.
+
+.. code-block:: bash
+
+   export JAX_COMPILATION_CACHE_DIR="$HOME/.cache/splatax/jax"
+   export JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0.02
+
 Higher-Order SH Optimizer Moment Compression (``--shN-moment-dtype``)
 ---------------------------------------------------------------------
 

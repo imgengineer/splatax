@@ -316,6 +316,7 @@ def spherical_harmonics(
     _skip_shN_grad: bool = False,
     _compute_cam_grad: bool = True,
     _defer_bwd: bool = False,
+    _visible_only: bool = False,
     _radii_mask: Array | None = None,
     _active_sh_degree: Array | None = None,
     _shn_v_gate: tuple[Array, Array] | None = None,
@@ -356,6 +357,8 @@ def spherical_harmonics(
             SH backward pass itself. Only the Pallas and CuTe backends implement it, for dense
             split ``float32`` coefficients of a single camera; otherwise ``ValueError`` is
             raised.
+        _visible_only: Internal. During differentiation let the Pallas trainer leave culled
+            SH rows unwritten when rasterization and the deferred backward ignore them.
         _radii_mask: Internal. Optional ``int32`` projected radii ``(..., C, N, 2)`` consumed
             directly by the dense Pallas SH kernel to avoid materializing a boolean mask buffer.
         _active_sh_degree: Internal. Optional runtime ``int32`` scalar masking SH bases above the
@@ -403,6 +406,7 @@ def spherical_harmonics(
             skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
             defer_bwd=_defer_bwd,
+            visible_only=_visible_only,
             radii_mask=_radii_mask,
             active_degree=_active_sh_degree,
             shn_v_gate=_shn_v_gate,
@@ -539,6 +543,8 @@ def fully_fused_projection(
     *,
     _compute_cam_grad: bool = True,
     _packed_slots: tuple[Array, int] | None = None,
+    _visible_only: bool = False,
+    _defer_activation_bwd: bool = False,
 ):
     """Project 3D Gaussians onto the image plane of every camera (EWA splatting).
 
@@ -577,6 +583,10 @@ def fully_fused_projection(
             the compensation when it is computed, is below ``1/255`` are culled, and the radii
             shrink to the extent where the alpha falls to ``1/255``.
         _compute_cam_grad: Internal. When ``False``, no gradient is propagated to ``viewmats``.
+        _visible_only: Internal fused trainer VJP only. Except for radii, values and gradients
+            of invisible rows are unspecified and must not be consumed.
+        _defer_activation_bwd: Pallas trainer only. Take raw scales/logits, return opacity in
+            the compensation slot and defer both activation derivatives to SelectiveAdam.
 
     Returns:
         With ``packed=False``, the tuple ``(radii, means2d, depths, conics, compensations)``.
@@ -638,7 +648,11 @@ def fully_fused_projection(
             compute_cam_grad=_compute_cam_grad,
             packed=packed,
             packed_slots=_packed_slots,
+            visible_only=_visible_only,
+            defer_activation_bwd=_defer_activation_bwd,
         )
+    if _defer_activation_bwd:
+        raise ValueError("_defer_activation_bwd is only supported on the Pallas backend")
     if _packed_slots is not None:
         raise ValueError("_packed_slots is only supported on the Pallas backend")
     if _use_cute(means.dtype) and proj_base_supported:
@@ -1593,6 +1607,8 @@ def rasterize_to_pixels(
     _compact_vis: tuple[Array, Array] | None = None,
     _radii: Array | None = None,
     _skip_invisible_zero: bool = False,
+    _mask_sh_grad: bool = False,
+    _pack_sh3: tuple[Array, Array, Array, Array] | None = None,
 ) -> tuple[Array, Array]:
     """Rasterize projected 3D Gaussians into images by tile-based alpha compositing.
 
@@ -1649,6 +1665,10 @@ def rasterize_to_pixels(
         _skip_invisible_zero: Internal. When ``True``, skip zero-initializing wide backward
             gradient buffers on 32-row warps where all entries have ``radii <= 0`` (only safe when
             every downstream consumer masks those buffers on ``radii > 0``).
+        _mask_sh_grad: Internal. Apply the deferred SH clamp derivative in the Pallas RGB
+            backward pass, before the color gradient atomics.
+        _pack_sh3: Internal. In compact Pallas training, evaluate RGB from SH0 in ``colors``
+            and the flattened (means, view matrix, SHN, active degree) during AoS packing.
 
     Returns:
         ``(render_colors, render_alphas)`` of shapes ``(..., C, image_height, image_width, D)``
@@ -1683,7 +1703,11 @@ def rasterize_to_pixels(
             compact_vis=_compact_vis,
             radii=_radii,
             skip_invisible_zero=_skip_invisible_zero,
+            mask_sh_grad=_mask_sh_grad,
+            sh3=_pack_sh3,
         )
+    if _mask_sh_grad or _pack_sh3 is not None:
+        raise ValueError("_mask_sh_grad and _pack_sh3 are only supported on the Pallas backend")
     if deterministic:
         _require_deterministic_fallback("rasterize_to_pixels")
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:

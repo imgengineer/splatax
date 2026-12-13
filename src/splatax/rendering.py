@@ -358,6 +358,9 @@ def _project_gaussians(
     means2d_grad_carrier: Array | None,
     compute_cam_grad: bool = True,
     packed_slots: tuple[Array, int] | None = None,
+    visible_only: bool = False,
+    defer_activation_bwd: bool = False,
+    projection_grad_carriers: tuple[Array, ...] | None = None,
 ):
     """Run 3DGS or UT projection, apply compensation opacities, and attach grad carriers."""
     if with_ut:
@@ -426,6 +429,8 @@ def _project_gaussians(
             camera_model=camera_model,
             opacities=opacities,
             _compute_cam_grad=compute_cam_grad,
+            _visible_only=visible_only,
+            _defer_activation_bwd=defer_activation_bwd,
             _packed_slots=packed_slots if effective_packed else None,
         )
         if effective_packed:
@@ -441,6 +446,18 @@ def _project_gaussians(
                 compensations,
             ) = proj_out
             proj_opacities = opacities.reshape(B, N)[batch_ids, gaussian_ids]
+        elif defer_activation_bwd:
+            batch_ids = camera_ids = gaussian_ids = compensations = None
+            radii, means2d, depths, conics, proj_opacities = proj_out
+            if projection_grad_carriers is not None:
+                # End autodiff at the raster inputs. The trainer runs the projection
+                # pullback once, with Adam state, outside the differentiated loss.
+                if len(projection_grad_carriers) == 3:
+                    means2d = jax.lax.stop_gradient(means2d) + projection_grad_carriers[2]
+                else:
+                    means2d = jax.lax.stop_gradient(means2d)
+                conics = jax.lax.stop_gradient(conics) + projection_grad_carriers[0]
+                proj_opacities = jax.lax.stop_gradient(proj_opacities) + projection_grad_carriers[1]
         else:
             batch_ids = camera_ids = gaussian_ids = None
             radii, means2d, depths, conics, compensations = proj_out
@@ -496,6 +513,7 @@ def _assemble_render_features(
     skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
     defer_sh_bwd: bool = False,
+    visible_only: bool = False,
     radii: Array | None = None,
     active_sh_degree: Array | None = None,
     shn_v_gate: tuple[Array, Array] | None = None,
@@ -530,6 +548,7 @@ def _assemble_render_features(
                 _skip_shN_grad=skip_shN_grad,
                 _compute_cam_grad=compute_cam_grad,
                 _defer_bwd=defer_sh_bwd,
+                _visible_only=visible_only,
                 _radii_mask=None if effective_packed else radii,
                 _active_sh_degree=active_sh_degree,
                 _shn_v_gate=shn_v_gate,
@@ -718,6 +737,9 @@ def rasterization(
     _skip_shN_grad: bool = False,
     _compute_cam_grad: bool = True,
     _has_alpha_grad: bool = True,
+    _visible_only_projection: bool = False,
+    _projection_grad_carriers: tuple[Array, ...] | None = None,
+    _defer_activation_bwd: bool = False,
     _means_sh: Array | None = None,
     _skip_isect_tail: bool = False,
     _defer_sh_bwd: bool = False,
@@ -821,6 +843,69 @@ def rasterization(
             C = int(proj_viewmats.shape[-3])
             effective_packed = False
 
+    compact_layout = resolved_tile_size == 16 and not (
+        effective_packed or with_ut or with_eval3d or deterministic
+    )
+    # The fused SH trainer supplies FP32 RGB. Only skip writes when both depth sorting
+    # and AoS packing use compact visible IDs; a dense depth sort reads every row.
+    visible_only = False
+    if _visible_only_projection and _defer_sh_bwd and compact_layout and _use_pallas(means.dtype):
+        from .pallas.isect import _COMPACT_VIS_IDS_MIN
+
+        visible_only = (
+            C == 1
+            and not (batch_shape or distributed or jax.config.jax_enable_x64)
+            and not (_compute_cam_grad or _has_alpha_grad)
+            and sh_degree is not None
+            and render_mode == "RGB"
+            and isinstance(colors, tuple)
+            and colors[0].shape[-1] == 3
+            and extra_signals is None
+            and channel_chunk >= 3
+            and lidar_coeffs is None
+            and not segmented
+            and max_isects is not None
+            and max_isects > 0
+            and N >= _COMPACT_VIS_IDS_MIN
+            and math.ceil(width / 16) * math.ceil(height / 16) <= 1 << 24
+        )
+
+    if not (
+        visible_only
+        and _defer_activation_bwd
+        and means2d_grad_carrier is not None
+        and camera_model == "pinhole"
+        and (
+            not absgrad
+            or (_projection_grad_carriers is not None and len(_projection_grad_carriers) == 3)
+        )
+    ):
+        _projection_grad_carriers = None
+
+    # Only the fused trainer can consume dL/dRGB directly through SH0. Defer the
+    # SH3 forward until the tile scan has identified the rows needed by the rasterizer.
+    pack_sh3 = None
+    if (
+        visible_only
+        and sh_degree == 3
+        and _active_sh_degree is not None
+        and _shn_v_gate is None
+        and _means_sh is None
+        and isinstance(colors, tuple)
+        and colors[0].shape == (N, 1, 3)
+        and colors[1].shape == (N, 15, 3)
+        and means.dtype == colors[0].dtype == colors[1].dtype == jnp.float32
+    ):
+        from .pallas._mgpu import _is_blackwell
+
+        if _is_blackwell():
+            pack_sh3 = (
+                means.reshape(-1),
+                proj_viewmats.astype(jnp.float32).reshape(-1),
+                colors[1].reshape(-1),
+                jnp.asarray(_active_sh_degree, dtype=jnp.int32).reshape(1),
+            )
+
     def _project_and_assemble(
         vms,
         ks,
@@ -868,11 +953,16 @@ def rasterization(
             absgrad=absgrad,
             means2d_grad_carrier=carrier,
             compute_cam_grad=_compute_cam_grad,
+            visible_only=visible_only,
+            defer_activation_bwd=_defer_activation_bwd,
+            projection_grad_carriers=_projection_grad_carriers,
             packed_slots=slots_arg,
         )
         b_ids, c_ids, g_ids, cam_radii, _, cam_depths = proj[:6]
 
         # 2. Feature assembly
+        if pack_sh3 is not None:
+            return proj, (cols[0].reshape(1, N, 3), 3, 0)
         feats = _assemble_render_features(
             means=(means if _means_sh is None else _means_sh),
             proj_viewmats=vms,
@@ -894,6 +984,7 @@ def rasterization(
             skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
             defer_sh_bwd=_defer_sh_bwd,
+            visible_only=visible_only,
             radii=cam_radii,
             active_sh_degree=_active_sh_degree,
             shn_v_gate=_shn_v_gate,
@@ -975,10 +1066,11 @@ def rasterization(
         abs_carrier,
     ) = proj_out
     total_ch = int(features.shape[-1])
-    # The caller of a deferred SH backward pass needs the clamped colors for the clamp mask.
+    # Compact RGB training already has the clamped colors in rasterizer shared memory.
+    # Apply their derivative there so the dense RGB array can die after packing.
     sh_colors = (
         (features if color_dim == total_ch else features[..., :color_dim])
-        if _defer_sh_bwd
+        if _defer_sh_bwd and not visible_only
         else None
     )
 
@@ -991,6 +1083,22 @@ def rasterization(
         conics,
         proj_opacities,
     )
+
+    if visible_only:
+        # The trainer never requests these fields; XLA drops the masks in a compiled step.
+        assert (
+            radii is not None
+            and means2d is not None
+            and depths is not None
+            and conics is not None
+            and proj_opacities is not None
+        )
+        visible = (radii[..., 0] > 0) & (radii[..., 1] > 0)
+        meta_means2d = jnp.where(visible[..., None], means2d, 0.0)
+        meta_depths = jnp.where(visible, depths, 0.0)
+        meta_conics = jnp.where(visible[..., None], conics, 0.0)
+        if _defer_activation_bwd or calc_comp:
+            meta_opacities = jnp.where(visible, proj_opacities, 0.0)
 
     # Seam B (distributed): all-to-all scatter projected Gaussians to camera-owning ranks
     if distributed and world_size > 1 and dist_axis is not None:
@@ -1063,14 +1171,8 @@ def rasterization(
         )
         can_compact_3d = (
             can_skip_tail
-            and _use_pallas(features.dtype)
-            and _use_pallas(depths.dtype)
-            and not effective_packed
-            and not with_ut
-            and not with_eval3d
-            and not deterministic
-            and not absgrad
-            and resolved_tile_size == 16
+            and use_pallas_3d
+            and compact_layout
             and total_ch <= channel_chunk
             and total_ch in (1, 3, 5, 6, 7)
         )
@@ -1231,6 +1333,8 @@ def rasterization(
                 _det_perm=det_perm,
                 _compact_vis=compact_vis_3d,
                 _radii=radii,
+                _mask_sh_grad=visible_only,
+                _pack_sh3=pack_sh3,
                 _skip_invisible_zero=bool(
                     _defer_sh_bwd
                     and (not effective_packed)
@@ -1299,7 +1403,10 @@ def rasterization(
         meta["pair_count"] = pair_count
     meta["max_isects_required"] = isect_required[0]
     meta["isect_overflow"] = isect_overflow[0]
-    if sh_colors is not None:
+    if _projection_grad_carriers is not None:
+        # The pullback checks radii before reading unmasked conics.
+        meta["_projection_conics"] = conics
+    if _defer_sh_bwd:
         meta["sh_colors"] = sh_colors
     if render_extra is not None:
         meta["render_extra_signals"] = render_extra

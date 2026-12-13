@@ -698,6 +698,26 @@ def test_colmap_parser_prefer_png_downscale(tmp_path: Path):
     assert p_jpg.image_paths[0].suffix == ".jpg"
 
 
+@pytest.mark.parametrize("bias_correction", [False, True])
+def test_trainer_learning_rates_follow_group_names_and_edits(bias_correction: bool):
+    pts, cols, scales, quats, vm, ks, target = _make_trainer_inputs()
+    scene = _build_scene(pts, cols, scales, quats, sh_degree=1)
+    cfg = TrainConfig(sh_degree=1, use_jit=True, adam_bias_correction=bias_correction)
+    tr = Trainer(scene, cfg)
+    # Deliberately differ from the fused Adam tail's parameter order.
+    tr.optimizers = dict(reversed(tr.optimizers.items()))
+    for step, active in enumerate(("opacities", "scales", "scales")):
+        for name, opt in tr.optimizers.items():
+            opt.param_groups[0]["lr"] = 1e-2 if name == active else 0.0
+        before = {k: np.asarray(v.get_value()).copy() for k, v in scene.splats.items()}
+        tr.train_step(step, vm, ks, target)
+        changed = {
+            k for k, v in scene.splats.items() if not np.array_equal(before[k], v.get_value())
+        }
+        assert changed == {active}
+    assert len(tr._jit_step_cache) == 1
+
+
 def test_trainer_reg_updates_invisible_gaussians_and_bias_correction():
     """Regularized opacities/scales update invisible active Gaussians and match across modes."""
     W, H = 32, 32

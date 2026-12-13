@@ -108,6 +108,7 @@ def _make_pure_render_splats_fn(
     deterministic: bool,
     near_plane: float | None,
     far_plane: float | None,
+    visible_only_projection: bool = False,
 ):
     """Build a stateless render callback so compiled `Trainer` steps can be shared across runs."""
 
@@ -123,6 +124,8 @@ def _make_pure_render_splats_fn(
         gradient_2dgs_carrier: Array | None = None,
         scales_activated: Array | None = None,
         opacities_activated: Array | None = None,
+        _raw_scales_opacities: tuple[Array, Array] | None = None,
+        _projection_grad_carriers: tuple[Array, ...] | None = None,
         render_mode_override: str | None = None,
         distloss_override: bool | None = None,
         max_isects: int | None = None,
@@ -143,12 +146,15 @@ def _make_pure_render_splats_fn(
     ):
         means = splats["means"]
         quats = splats["quats"]
-        scales = scales_activated if scales_activated is not None else jnp.exp(splats["scales"])
-        opacities = (
-            opacities_activated
-            if opacities_activated is not None
-            else jax.nn.sigmoid(splats["opacities"])
-        )
+        if _raw_scales_opacities is not None:
+            scales, opacities = _raw_scales_opacities
+        else:
+            scales = scales_activated if scales_activated is not None else jnp.exp(splats["scales"])
+            opacities = (
+                opacities_activated
+                if opacities_activated is not None
+                else jax.nn.sigmoid(splats["opacities"])
+            )
         sh0, shN = splats["sh0"], splats["shN"]
         colors: Any = (sh0, shN) if not packed else jnp.concatenate([sh0, shN], axis=1)
         if mode == "2dgs":
@@ -220,6 +226,9 @@ def _make_pure_render_splats_fn(
             _skip_shN_grad=_skip_shN_grad,
             _compute_cam_grad=_compute_cam_grad,
             _has_alpha_grad=_has_alpha_grad,
+            _visible_only_projection=visible_only_projection,
+            _projection_grad_carriers=_projection_grad_carriers,
+            _defer_activation_bwd=_raw_scales_opacities is not None,
             _means_sh=_means_sh,
             _skip_isect_tail=_skip_isect_tail,
             _defer_sh_bwd=_defer_sh_bwd,
@@ -684,7 +693,7 @@ class Trainer:
         self.stage.add_scene(self.scene, self._render_splats)
         self._jit_step_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._jit_eval_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
-        self._lr_cache: dict[str, tuple[float, Array]] = {}
+        self._lr_cache: tuple[tuple[float, ...], Array] | None = None
         self._mcmc_scale_cache: tuple[float, Array] | None = None
         self._zero_f32_scalar: Array = jnp.asarray(0.0, dtype=jnp.float32)
         self._shn_v_thr: float = -1.0
@@ -1052,6 +1061,21 @@ class Trainer:
             and type(self)._render_splats is Trainer._render_splats
             and "_render_splats" not in self.__dict__
         )
+        # Only the fused trainer tail (and fused projection Adam) can consume partially written
+        # projection gradients. When scale_reg > 0, scales updates all active rows in fused Adam.
+        fuse_projection_activations = (
+            can_share
+            and fused6_backend == "pallas"
+            and self.cfg.mode == "3dgs"
+            and self.cfg.strategy in ("default", "mcmc")
+            and not self.cfg.packed
+        )
+        visible_only_projection = (
+            fused6_backend == "pallas"
+            and self.cfg.mode == "3dgs"
+            and self.cfg.strategy in ("default", "mcmc")
+            and (self.cfg.scale_reg == 0.0 or (fuse_projection_activations and sh_degree > 0))
+        )
         shared_key: Any = None
         if can_share:
             shared_key = (
@@ -1067,6 +1091,8 @@ class Trainer:
                 float(self.cfg.opacity_reg),
                 float(self.cfg.scale_reg),
                 bool(jax.config.jax_enable_x64),
+                visible_only_projection,
+                fuse_projection_activations,
                 key,
             )
             fn = _SHARED_JIT_STEP_CACHE.get(shared_key)
@@ -1083,6 +1109,7 @@ class Trainer:
                     deterministic=bool(self.cfg.deterministic),
                     near_plane=self.cfg.near_plane,
                     far_plane=self.cfg.far_plane,
+                    visible_only_projection=visible_only_projection,
                 )
                 if can_share
                 else self._render_splats
@@ -1107,6 +1134,9 @@ class Trainer:
                 use_g2d_grad=use_g2d_grad,
                 is_bucketed=is_bucketed,
                 fused6_backend=fused6_backend,
+                fuse_projection_activations=fuse_projection_activations,
+                antialiased=bool(self.cfg.antialiased),
+                absgrad=bool(self.cfg.absgrad),
                 opt_hparams=opt_hparams,
                 max_isects=max_isects,
                 enable_mcmc_noise=enable_mcmc_noise,
@@ -1643,7 +1673,7 @@ class Trainer:
         )
 
         if self.cfg.use_jit and not self.cfg.packed and (is_default or is_mcmc):
-            lrs: dict[str, Array] = {}
+            lr_values: list[float] = []
             opt_hparams_list: list[tuple[str, float, float, float]] = []
             t_adam = max(int(step) + 1, 1)
             for name, opt in self.optimizers.items():
@@ -1657,14 +1687,19 @@ class Trainer:
                     bc1 = 1.0 if opt.drop_first_moment else (1.0 - (b1_f**t_adam))
                     bc2 = 1.0 - (b2_f**t_adam)
                     lr_val = lr_val * (math.sqrt(bc2) / bc1)
-                cached_lr = self._lr_cache.get(name)
-                if cached_lr is None or cached_lr[0] != lr_val:
-                    lr_arr = jnp.asarray(lr_val, dtype=jnp.float32)
-                    self._lr_cache[name] = (lr_val, lr_arr)
-                else:
-                    lr_arr = cached_lr[1]
-                lrs[name] = lr_arr
+                lr_values.append(lr_val)
                 opt_hparams_list.append((name, b1_f, b2_f, float(group["eps"])))
+
+            # Bias correction changes all rates each step. Let JIT transfer one FP32
+            # vector in opt_hparams order, keeping constant rates on device as before.
+            lrs: Array | np.ndarray
+            if self.cfg.adam_bias_correction or self._final_means_lr is not None:
+                lrs = np.asarray(lr_values, dtype=np.float32)
+            else:
+                lr_key = tuple(lr_values)
+                if self._lr_cache is None or self._lr_cache[0] != lr_key:
+                    self._lr_cache = (lr_key, jax.device_put(np.asarray(lr_key, dtype=np.float32)))
+                lrs = self._lr_cache[1]
 
             update_default_stats = (
                 isinstance(self.strategy, DefaultStrategy) and step < self.strategy.refine_stop_iter
@@ -3695,6 +3730,12 @@ def main(argv: list[str] | None = None) -> None:
         help="Pad per-Gaussian tensors to capacity buckets (required by grow-budget/post-prune).",
     )
     parser.add_argument(
+        "--bucket-step",
+        type=int,
+        help="Enable fixed-size capacity buckets (e.g. 1048576 for large scenes). "
+        "Larger steps reduce JIT recompilation at the cost of extra padding.",
+    )
+    parser.add_argument(
         "--grow-budget-max",
         type=int,
         default=None,
@@ -3753,6 +3794,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=Path("splats.ply"))
     args = parser.parse_args(argv)
+    if args.bucket_step is not None and args.bucket_step <= 0:
+        parser.error("--bucket-step must be positive")
     try:
         resolution_schedule = parse_resolution_schedule_arg(args.resolution_schedule)
     except ValueError as exc:
@@ -3795,7 +3838,8 @@ def main(argv: list[str] | None = None) -> None:
         tile_bwd_keep_ratio=args.tile_bwd_keep_ratio,
         tile_bwd_start_iter=args.tile_bwd_start_iter,
         tile_bwd_stop_iter=args.tile_bwd_stop_iter,
-        use_bucketing=args.use_bucketing,
+        use_bucketing=args.use_bucketing or args.bucket_step is not None,
+        bucket_step=args.bucket_step,
         grow_budget_max=args.grow_budget_max,
         post_prune_every=args.post_prune_every,
         post_prune_stop_iter=args.post_prune_stop_iter,

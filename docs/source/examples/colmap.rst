@@ -76,6 +76,22 @@
 * ``--cache-images true`` / ``--cache_images true``：将紧凑 ``uint8`` RGB 图像预解码至 CUDA ``pinned_host`` 内存（不占用 GPU 显存），适合多轮重复读取。
 * ``--cache-images auto``：当预估解码大小不超过 ``DEFAULT_AUTO_CACHE_MAX_BYTES``\ （4 GiB）时自动缓存至 ``pinned_host``，否则回退为磁盘流式读取。
 
+减少致密化期间的 JIT 编译
+---------------------------
+
+``splatax-train --use-bucketing`` 将高斯数量向上取整到几何增长的容量桶，
+``examples/benchmarks/eval_m360.py`` 已默认启用。对预计增长到数百万高斯的场景，
+两个入口都可以改用 ``--bucket-step 1048576`` （隐含启用分桶），等价于
+``TrainConfig(use_bucketing=True, bucket_step=1 << 20)``。固定大步长减少换桶和重编译，
+但会增加填充和显存开销；小场景或显存受限时建议保留几何分桶。
+
+同机重复训练可选用 JAX 持久化编译缓存。首次运行仍需编译；缓存目录仅应允许可信用户写入。
+
+.. code-block:: bash
+
+   export JAX_COMPILATION_CACHE_DIR="$HOME/.cache/splatax/jax"
+   export JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0.02
+
 高阶球谐优化器状态压缩（``--shN-moment-dtype``）
 ------------------------------------------------
 
