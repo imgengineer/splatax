@@ -2864,6 +2864,8 @@ def _mlir_splitk_store_planes(
     warp: ir.Value,
     lane: ir.Value,
     split_max_ckpts: int,
+    *,
+    half_warp_4x4: bool = False,
 ) -> None:
     """Append a row-major 16x16 checkpoint slice for a 256-thread (8x4-warp) forward CTA."""
     idx_ty = ir.IndexType.get()
@@ -2896,13 +2898,22 @@ def _mlir_splitk_store_planes(
                 )
                 memref_d.store(rel_next, s_ckpt_ir, [arith.constant(idx_ty, 1)])
                 scf.yield_([])
+            if half_warp_4x4:
+                lx_w = arith.ori(
+                    arith.shli(arith.shrui(lane, arith.constant(i32, 4)), arith.constant(i32, 2)),
+                    arith.andi(lane, arith.constant(i32, 3)),
+                )
+                ly_w = arith.andi(arith.shrui(lane, arith.constant(i32, 2)), arith.constant(i32, 3))
+            else:
+                lx_w = arith.andi(lane, arith.constant(i32, 7))
+                ly_w = arith.shrui(lane, arith.constant(i32, 3))
             lx_tile = arith.ori(
                 arith.shli(arith.andi(warp, c1_i32), arith.constant(i32, 3)),
-                arith.andi(lane, arith.constant(i32, 7)),
+                lx_w,
             )
             ly_tile = arith.ori(
                 arith.shli(arith.shrui(warp, c1_i32), arith.constant(i32, 2)),
-                arith.shrui(lane, arith.constant(i32, 3)),
+                ly_w,
             )
             lpix64 = arith.extui(
                 i64, arith.ori(arith.shli(ly_tile, arith.constant(i32, 4)), lx_tile)

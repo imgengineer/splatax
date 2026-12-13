@@ -3424,3 +3424,133 @@ def test_rasterize_3dgs_absgrad_scalar_back_parity():
     np.testing.assert_allclose(
         np.asarray(grads_sb[2]), np.asarray(expected_gcol), rtol=5e-4, atol=2e-4
     )
+
+
+@pytest.mark.gpu
+def test_rasterize_3dgs_halfwarp_4x4_and_topbot_8x4_parity():
+    """4x4 half-warp lockstep fwd (+ Split-K) and Top/Bot 8x4 bwd match pure-JAX reference."""
+    from splatax._impl.rasterize import _rasterize_to_pixels
+    from splatax.pallas.isect import isect_offset_encode_pallas, isect_tiles_pallas
+    from splatax.pallas.rasterize import rasterize_3dgs_pallas
+
+    ts = 16
+    # Non-multiple-of-16 dims (53x41) exercise partial OOB 4x4 half-warps, empty tiles,
+    # and dense (>128/tile) Split-K checkpoints in both AoS (cdim=3,4) and non-RGB modes.
+    configs = [
+        (53, 41, 3, False, False, False, False),
+        (53, 41, 3, True, True, True, True),
+        (53, 41, 4, True, False, True, False),
+    ]
+    for cfg_i, (w_px, h_px, cdim, has_bg, has_mask, has_alpha_grad, absgrad) in enumerate(configs):
+        rng = np.random.default_rng(1200 + cfg_i)
+        tw, th = (w_px + ts - 1) // ts, (h_px + ts - 1) // ts
+        n = 320
+        # Place all Gaussians in x >= 20 so tile column 0 is completely empty (empty-tile barrier test)
+        # while tiles in x >= 20 exceed _BWD_SPLIT_STRIDE=128 (Split-K half_warp_4x4 test).
+        m2d = jnp.asarray(
+            rng.uniform([20.0, 2.0], [w_px - 1.0, h_px - 1.0], (1, n, 2)), jnp.float32
+        )
+        depths = jnp.asarray(rng.uniform(1.0, 10.0, (1, n)), jnp.float32)
+        con = jnp.asarray(
+            np.stack(
+                [
+                    rng.uniform(0.015, 0.08, (1, n)),
+                    rng.uniform(-0.005, 0.005, (1, n)),
+                    rng.uniform(0.015, 0.08, (1, n)),
+                ],
+                axis=-1,
+            ),
+            jnp.float32,
+        )
+        opa = jnp.asarray(rng.uniform(0.02, 0.25, (1, n)), jnp.float32)
+        col = jnp.asarray(rng.uniform(0.05, 1.0, (1, n, cdim)), jnp.float32)
+        rad = jnp.full((1, n, 2), 28, dtype=jnp.int32)
+        bg = jnp.asarray(rng.uniform(0.0, 1.0, (1, cdim)), jnp.float32) if has_bg else None
+        msk = (
+            jnp.asarray(rng.uniform(0.0, 1.0, (1, th, tw)) > 0.25, jnp.bool_) if has_mask else None
+        )
+
+        _, isect_ids, fids, pc = isect_tiles_pallas(
+            m2d,
+            rad,
+            depths,
+            ts,
+            tw,
+            th,
+            conics=con,
+            opacities=opa,
+            max_isects=32_768,
+            skip_tail=True,
+            return_pair_count=True,
+        )
+        offs = isect_offset_encode_pallas(isect_ids, 1, tw, th, pair_count=pc)
+        v_rgb = jnp.asarray(rng.standard_normal((1, h_px, w_px, cdim)), jnp.float32)
+        v_alp = (
+            jnp.asarray(rng.standard_normal((1, h_px, w_px, 1)), jnp.float32)
+            if has_alpha_grad
+            else jnp.zeros((1, h_px, w_px, 1), jnp.float32)
+        )
+        car = jnp.zeros_like(m2d)
+
+        def _pallas_vjp(m, c, cl, o, b, cr):
+            def _f(m_, c_, cl_, o_, b_, cr_):
+                return rasterize_3dgs_pallas(
+                    m_,
+                    c_,
+                    cl_,
+                    o_,
+                    w_px,
+                    h_px,
+                    ts,
+                    offs,
+                    fids,
+                    backgrounds=b_ if has_bg else None,
+                    masks=msk,
+                    absgrad=absgrad,
+                    absgrad_carrier=cr_ if absgrad else None,
+                    pair_count=pc,
+                    has_alpha_grad=has_alpha_grad,
+                    radii=rad,
+                    skip_invisible_zero=not absgrad,
+                )
+
+            out, vjp_fn = jax.vjp(_f, m, c, cl, o, b, cr)
+            return out, vjp_fn((v_rgb, v_alp))
+
+        fids_trim = fids[: int(pc[0])]
+
+        def _jax_vjp(m, c, cl, o, b, cr):
+            def _f(m_, c_, cl_, o_, b_, cr_):
+                return _rasterize_to_pixels(
+                    m_,
+                    c_,
+                    cl_,
+                    o_,
+                    w_px,
+                    h_px,
+                    ts,
+                    offs,
+                    fids_trim,
+                    backgrounds=b_ if has_bg else None,
+                    masks=msk,
+                    absgrad=absgrad,
+                    absgrad_carrier=cr_ if absgrad else None,
+                )
+
+            out, vjp_fn = jax.vjp(_f, m, c, cl, o, b, cr)
+            return out, vjp_fn((v_rgb, v_alp))
+
+        bg_arg = bg if bg is not None else jnp.zeros((1, cdim), jnp.float32)
+        (p_rgb, p_alp), p_grads = jax.jit(_pallas_vjp)(m2d, con, col, opa, bg_arg, car)
+        (j_rgb, j_alp), j_grads = jax.jit(_jax_vjp)(m2d, con, col, opa, bg_arg, car)
+        np.testing.assert_allclose(np.asarray(p_rgb), np.asarray(j_rgb), rtol=2e-4, atol=2e-4)
+        np.testing.assert_allclose(np.asarray(p_alp), np.asarray(j_alp), rtol=2e-4, atol=2e-4)
+        check_idxs = [0, 1, 2, 3]
+        if has_bg:
+            check_idxs.append(4)
+        if absgrad:
+            check_idxs.append(5)
+        for idx_g in check_idxs:
+            np.testing.assert_allclose(
+                np.asarray(p_grads[idx_g]), np.asarray(j_grads[idx_g]), rtol=2e-3, atol=5e-4
+            )
