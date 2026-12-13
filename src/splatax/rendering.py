@@ -361,8 +361,10 @@ def _project_gaussians(
     visible_only: bool = False,
     defer_activation_bwd: bool = False,
     projection_grad_carriers: tuple[Array, ...] | None = None,
+    tile_count_spec: tuple[int, int, int, bool] | None = None,
 ):
     """Run 3DGS or UT projection, apply compensation opacities, and attach grad carriers."""
+    tile_counts: Array | None = None
     if with_ut:
         radii, means2d, depths, conics, compensations = fully_fused_projection_with_ut(
             means,
@@ -432,6 +434,7 @@ def _project_gaussians(
             _visible_only=visible_only,
             _defer_activation_bwd=defer_activation_bwd,
             _packed_slots=packed_slots if effective_packed else None,
+            _tile_count_spec=tile_count_spec,
         )
         if effective_packed:
             (
@@ -448,7 +451,10 @@ def _project_gaussians(
             proj_opacities = opacities.reshape(B, N)[batch_ids, gaussian_ids]
         elif defer_activation_bwd:
             batch_ids = camera_ids = gaussian_ids = compensations = None
-            radii, means2d, depths, conics, proj_opacities = proj_out
+            if tile_count_spec is not None:
+                radii, means2d, depths, conics, proj_opacities, tile_counts = proj_out
+            else:
+                radii, means2d, depths, conics, proj_opacities = proj_out
             if projection_grad_carriers is not None:
                 # End autodiff at the raster inputs. The trainer runs the projection
                 # pullback once, with Adam state, outside the differentiated loss.
@@ -460,7 +466,10 @@ def _project_gaussians(
                 proj_opacities = jax.lax.stop_gradient(proj_opacities) + projection_grad_carriers[1]
         else:
             batch_ids = camera_ids = gaussian_ids = None
-            radii, means2d, depths, conics, compensations = proj_out
+            if tile_count_spec is not None:
+                radii, means2d, depths, conics, compensations, tile_counts = proj_out
+            else:
+                radii, means2d, depths, conics, compensations = proj_out
             proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
 
     if compensations is not None:
@@ -488,6 +497,7 @@ def _project_gaussians(
         conics,
         proj_opacities,
         abs_carrier,
+        tile_counts,
     )
 
 
@@ -906,6 +916,40 @@ def rasterization(
                 jnp.asarray(_active_sh_degree, dtype=jnp.int32).reshape(1),
             )
 
+    tile_count_spec: tuple[int, int, int, bool] | None = None
+    if (
+        not with_ut
+        and not effective_packed
+        and not distributed
+        and lidar_coeffs is None
+        and camera_model in ("pinhole", "ortho")
+        and _use_pallas(means.dtype)
+        and not bool(jax.config.jax_enable_x64)
+        and B * C * N > 0
+        and means.shape[:-2] == proj_viewmats.shape[:-3] == proj_Ks.shape[:-3]
+    ):
+        from .pallas.isect import should_use_inline_meta_3dgs
+
+        tw_proj = math.ceil(width / resolved_tile_size)
+        th_proj = math.ceil(height / resolved_tile_size)
+        use_inl_proj = should_use_inline_meta_3dgs(
+            B * C * N,
+            B * C,
+            tw_proj,
+            th_proj,
+            sort=True,
+            packed=False,
+            x64=False,
+            is_padded_call=(
+                max_isects is not None
+                or isinstance(means, jax.core.Tracer)
+                or isinstance(viewmats, jax.core.Tracer)
+            ),
+            return_det_perm=deterministic,
+            return_compact_vis=compact_layout,
+        )
+        tile_count_spec = (resolved_tile_size, tw_proj, th_proj, use_inl_proj)
+
     def _project_and_assemble(
         vms,
         ks,
@@ -957,6 +1001,7 @@ def rasterization(
             defer_activation_bwd=_defer_activation_bwd,
             projection_grad_carriers=_projection_grad_carriers,
             packed_slots=slots_arg,
+            tile_count_spec=tile_count_spec,
         )
         b_ids, c_ids, g_ids, cam_radii, _, cam_depths = proj[:6]
 
@@ -1064,6 +1109,7 @@ def rasterization(
         conics,
         proj_opacities,
         abs_carrier,
+        tile_counts,
     ) = proj_out
     total_ch = int(features.shape[-1])
     # Compact RGB training already has the clamped colors in rasterizer shared memory.
@@ -1243,6 +1289,11 @@ def rasterization(
             _return_det_perm=deterministic,
             _return_compact_vis=can_compact_3d,
             _ell_means2d=isect_ell_m2d,
+            _precomputed_counts=(
+                (tile_counts, tile_count_spec[3])
+                if (tile_counts is not None and tile_count_spec is not None)
+                else None
+            ),
         )
         compact_vis_3d = None
         if can_compact_3d:

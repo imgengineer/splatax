@@ -545,6 +545,7 @@ def fully_fused_projection(
     _packed_slots: tuple[Array, int] | None = None,
     _visible_only: bool = False,
     _defer_activation_bwd: bool = False,
+    _tile_count_spec: tuple[int, int, int, bool] | None = None,
 ):
     """Project 3D Gaussians onto the image plane of every camera (EWA splatting).
 
@@ -650,7 +651,10 @@ def fully_fused_projection(
             packed_slots=_packed_slots,
             visible_only=_visible_only,
             defer_activation_bwd=_defer_activation_bwd,
+            tile_count_spec=_tile_count_spec,
         )
+    if _tile_count_spec is not None:
+        raise ValueError("_tile_count_spec is only supported on the Pallas backend")
     if _defer_activation_bwd:
         raise ValueError("_defer_activation_bwd is only supported on the Pallas backend")
     if _packed_slots is not None:
@@ -1112,6 +1116,7 @@ def isect_tiles(
     _return_compact_vis: bool = False,
     _ell_means2d: Array | None = None,
     _lp_filter_inv_sq: float | None = None,
+    _precomputed_counts: tuple[Array, bool] | None = None,
 ):
     """Find the tiles overlapped by each projected Gaussian and sort the intersections.
 
@@ -1215,6 +1220,7 @@ def isect_tiles(
             return_compact_vis=_return_compact_vis,
             ell_means2d=_ell_means2d,
             lp_filter_inv_sq=_lp_filter_inv_sq,
+            precomputed_counts=_precomputed_counts,
         )
         comp = None
         if _return_compact_vis:

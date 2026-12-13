@@ -182,10 +182,14 @@ def _proj_3dgs_fwd_pallas(
     packed_mode: int = 0,
     slots_1d: Array | None = None,
     nnz: int = 0,
+    tile_count_spec: tuple[int, int, int, bool] | None = None,
 ):
     n_total = B * C * N
     block = 128
     slots_arg = jnp.zeros((1,), dtype=jnp.int32) if slots_1d is None else slots_1d
+    has_tc = bool(packed_mode == 0 and has_opa and tile_count_spec is not None)
+    if has_tc:
+        from .isect import _mlir_accutile_count_3dgs
 
     def kernel(*k_args):
         m_ref, q_ref, s_ref, cov_ref, vm_ref, k_ref, op_ref, sl_ref = k_args[:8]
@@ -680,7 +684,10 @@ def _proj_3dgs_fwd_pallas(
                     if calc_comp:
                         memref_d.store(arith.select(v_ok, rv[8], c0_f), cmp_o, [slot_i])
                 else:
-                    rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs
+                    if has_tc:
+                        rad_o, m2d_o, dep_o, con_o, cmp_o, cnt_o = o_irs
+                    else:
+                        rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs
                     idx2 = arith.muli(idx_i, c2_idx)
                     idx3 = arith.muli(idx_i, c3_idx)
                     memref_d.store(arith.select(v_ok, rv[1], c0_i32), rad_o, [idx2])
@@ -688,8 +695,12 @@ def _proj_3dgs_fwd_pallas(
                         arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(idx2, c1_idx)]
                     )
                     if visible_only:
-                        # Radii above are always initialized, including padding and culled rows.
-                        if_vis = scf.IfOp(v_ok)
+                        # Radii (and fused tile counts) are always initialized, including culled rows.
+                        if_vis = scf.IfOp(v_ok, has_else=has_tc)
+                        if has_tc:
+                            with ir.InsertionPoint(if_vis.else_block):
+                                memref_d.store(c0_i32, cnt_o, [idx_i])
+                                scf.yield_([])
                         in_stack.enter_context(ir.InsertionPoint(if_vis.then_block))
                         in_stack.callback(scf.yield_, [])
                     memref_d.store(arith.select(v_ok, rv[3], c0_f), m2d_o, [idx2])
@@ -711,6 +722,40 @@ def _proj_3dgs_fwd_pallas(
                         memref_d.store(arith.select(v_ok, out_opac, c0_f), cmp_o, [idx_i])
                     elif calc_comp:
                         memref_d.store(arith.select(v_ok, rv[8], c0_f), cmp_o, [idx_i])
+                    if has_tc:
+                        assert tile_count_spec is not None
+                        tc_ts, tc_tw, tc_th, tc_inl = tile_count_spec
+                        tc_rad_pos = arith.andi(
+                            arith.cmpi(arith.CmpIPredicate.sgt, rv[1], c0_i32),
+                            arith.cmpi(arith.CmpIPredicate.sgt, rv[2], c0_i32),
+                        )
+                        tc_vis = tc_rad_pos if visible_only else arith.andi(v_ok, tc_rad_pos)
+                        if_tc = scf.IfOp(tc_vis, [i32], has_else=True)
+                        with ir.InsertionPoint(if_tc.then_block):
+                            tc_opa = (
+                                out_opac
+                                if fuse_activations
+                                else (arith.mulf(raw_opac, rv[8]) if calc_comp else raw_opac)
+                            )
+                            scf.yield_(
+                                [
+                                    _mlir_accutile_count_3dgs(
+                                        rv[3],
+                                        rv[4],
+                                        rv[5],
+                                        rv[6],
+                                        rv[7],
+                                        tc_opa,
+                                        tile_size=tc_ts,
+                                        tile_width=tc_tw,
+                                        tile_height=tc_th,
+                                        inline_meta=tc_inl,
+                                    )
+                                ]
+                            )
+                        with ir.InsertionPoint(if_tc.else_block):
+                            scf.yield_([c0_i32])
+                        memref_d.store(if_tc.results[0], cnt_o, [idx_i])
 
         _run_fwd(
             m_ref,
@@ -747,6 +792,8 @@ def _proj_3dgs_fwd_pallas(
             jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
             jax.ShapeDtypeStruct((n_total if calc_comp or fuse_activations else 1,), jnp.float32),
         )
+        if has_tc:
+            out_shape = (*out_shape, jax.ShapeDtypeStruct((n_total,), jnp.int32))
 
     return mgpu_call(
         kernel,
@@ -2018,7 +2065,7 @@ def _projection_adam_pallas(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22),
+    nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23),
 )
 @vary_outputs
 def _proj_3dgs_pallas_op(
@@ -2045,6 +2092,7 @@ def _proj_3dgs_pallas_op(
     compute_cam_grad: bool,
     visible_only: bool,
     defer_activation_bwd: bool,
+    tile_count_spec: tuple[int, int, int, bool] | None,
 ):
     del compute_cam_grad, visible_only
     return _proj_3dgs_fwd_pallas(
@@ -2069,6 +2117,7 @@ def _proj_3dgs_pallas_op(
         has_opa=has_opa,
         is_ortho=is_ortho,
         fuse_activations=defer_activation_bwd,
+        tile_count_spec=tile_count_spec,
     )
 
 
@@ -2096,6 +2145,7 @@ def _proj_3dgs_pallas_fwd(
     compute_cam_grad,
     visible_only,
     defer_activation_bwd,
+    tile_count_spec,
 ):
     del compute_cam_grad
     m_f, q_f, s_f, cov_f, vm_f, k_f, op_f = (
@@ -2107,7 +2157,7 @@ def _proj_3dgs_pallas_fwd(
         k_f.value,
         op_f.value,
     )
-    rad, m2d, dep, con, cmp_ = _proj_3dgs_fwd_pallas(
+    out = _proj_3dgs_fwd_pallas(
         m_f,
         q_f,
         s_f,
@@ -2130,8 +2180,10 @@ def _proj_3dgs_pallas_fwd(
         is_ortho=is_ortho,
         visible_only=visible_only,
         fuse_activations=defer_activation_bwd,
+        tile_count_spec=tile_count_spec,
     )
-    return (rad, m2d, dep, con, cmp_), (m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, con, cmp_)
+    rad, _m2d, _dep, con, cmp_ = out[:5]
+    return out, (m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, con, cmp_)
 
 
 def _unpack_cot_f32(val: Any) -> tuple[bool, Array]:
@@ -2157,12 +2209,13 @@ def _proj_3dgs_pallas_bwd(
     compute_cam_grad,
     visible_only,
     defer_activation_bwd,
+    tile_count_spec,
     res,
     cotangents,
 ):
-    del near_plane, far_plane, radius_clip, has_opa
+    del near_plane, far_plane, radius_clip, has_opa, tile_count_spec
     m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, con, cmp_ = res
-    _, v_m2d, v_dep, v_con, v_cmp = cotangents
+    _, v_m2d, v_dep, v_con, v_cmp = cotangents[:5]
     hm2d, vm2d_a = _unpack_cot_f32(v_m2d)
     hdep, vdep_a = _unpack_cot_f32(v_dep)
     hcon, vcon_a = _unpack_cot_f32(v_con)
@@ -2474,6 +2527,7 @@ def fully_fused_projection_pallas(
     count_only: bool = False,
     visible_only: bool = False,
     defer_activation_bwd: bool = False,
+    tile_count_spec: tuple[int, int, int, bool] | None = None,
 ):
     """Pallas Mosaic GPU fused 3DGS projection (dense & packed) matching fully_fused_projection_cute.
 
@@ -2484,12 +2538,18 @@ def fully_fused_projection_pallas(
     ``defer_activation_bwd`` is also trainer-only: take log-scales and opacity logits,
     return activated opacity instead of compensation, and leave both activation
     derivatives to the Adam tail.
+
+    ``tile_count_spec`` (optional ``(tile_size, tile_width, tile_height, inline_meta)``)
+    fuses 3DGS AccuTile tile counting directly into dense projection with opacities and
+    appends ``tile_counts`` (``int32``, shape ``(*batch_shape, C, N)``) to the returned tuple.
     """
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
     C = int(viewmats.shape[-3])
     out_prefix = (*batch_shape, C, N)
+    if tile_count_spec is not None and (packed or opacities is None):
+        raise ValueError("tile_count_spec requires dense projection with opacities")
     if defer_activation_bwd and (
         packed
         or covars is not None
@@ -2514,13 +2574,16 @@ def fully_fused_projection_pallas(
                 jnp.zeros((0, 3), dtype=jnp.float32),
                 jnp.zeros((0,), dtype=jnp.float32) if calc_compensations else None,
             )
-        return (
+        empty_dense = (
             jnp.zeros((*out_prefix, 2), dtype=jnp.int32),
             jnp.zeros((*out_prefix, 2), dtype=jnp.float32),
             jnp.zeros(out_prefix, dtype=jnp.float32),
             jnp.zeros((*out_prefix, 3), dtype=jnp.float32),
             jnp.zeros(out_prefix, dtype=jnp.float32) if calc_compensations else None,
         )
+        if tile_count_spec is not None:
+            return (*empty_dense, jnp.zeros(out_prefix, dtype=jnp.int32))
+        return empty_dense
 
     use_covars = covars is not None
     is_ortho = camera_model == "ortho"
@@ -2655,7 +2718,7 @@ def fully_fused_projection_pallas(
             cmp_.reshape(nnz) if calc_compensations else None,
         )
 
-    rad, m2d, dep, con, cmp_ = _proj_3dgs_pallas_op(
+    op_out = _proj_3dgs_pallas_op(
         m_f,
         q_f,
         s_f,
@@ -2679,14 +2742,19 @@ def fully_fused_projection_pallas(
         bool(compute_cam_grad),
         visible_only,
         defer_activation_bwd,
+        tile_count_spec,
     )
-    return (
+    rad, m2d, dep, con, cmp_ = op_out[:5]
+    dense_out = (
         rad.reshape(*out_prefix, 2),
         m2d.reshape(*out_prefix, 2),
         dep.reshape(*out_prefix),
         con.reshape(*out_prefix, 3),
         cmp_.reshape(*out_prefix) if calc_compensations or defer_activation_bwd else None,
     )
+    if tile_count_spec is not None:
+        return (*dense_out, op_out[5].reshape(*out_prefix))
+    return dense_out
 
 
 # ===========================================================================
