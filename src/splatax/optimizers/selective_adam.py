@@ -15,7 +15,7 @@ import optax
 from flax import nnx
 from jax import Array
 
-from .._ops import _use_pallas, adam as _selective_adam_op
+from .._ops import _use_pallas, _use_pallas_tpu, adam as _selective_adam_op
 
 # Called eagerly, the Pallas kernel is traced, lowered and compiled again on every call; jitted,
 # it compiles once per shape. The CuTe and pure JAX paths do not recompile and stay eager, also
@@ -278,7 +278,11 @@ class SelectiveAdam:
             val = self._get_value(p)
             st = self._ensure_state(p, val)
             b1, b2 = group["betas"]
-            adam_op = _selective_adam_op_jit if _use_pallas(val.dtype) else _selective_adam_op
+            adam_op = (
+                _selective_adam_op_jit
+                if (_use_pallas(val.dtype) or _use_pallas_tpu(val.dtype))
+                else _selective_adam_op
+            )
             m_cur = st["exp_avg"]
             v_cur = st["exp_avg_sq"]
             is_row_v = (

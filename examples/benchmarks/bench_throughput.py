@@ -38,7 +38,7 @@ from splatax import (
     rasterize_to_pixels,
     spherical_harmonics,
 )
-from splatax._ops import _cute_available, _pallas_available
+from splatax._ops import _cute_available, _pallas_available, _pallas_tpu_available
 from splatax.experimental.render import GaussianInferenceRenderer
 from splatax.scene import GaussianInferenceScene
 from splatax.training import TrainConfig, Trainer, create_splats_from_points
@@ -345,7 +345,7 @@ def run_benchmark(
         detected: list[str] = []
         if _cute_available():
             detected.append("cute")
-        if _pallas_available():
+        if _pallas_available() or _pallas_tpu_available():
             detected.append("pallas")
         backends = detected or ["jax"]
 

@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from ._ops import _use_cute, _use_pallas
+from ._ops import _use_cute, _use_pallas, _use_pallas_tpu
 from .pallas._vma import vary_outputs, vma_bwd, vma_fwd
 
 #: Flag read from the environment at import time, ``True`` when ``GSPLAT_ENFORCE_CONTRACTS`` is
@@ -116,6 +116,7 @@ def torch_ssim_loss(
             padding=((pad, pad), (pad, pad)),
             dimension_numbers=("NCHW", "OIHW", "NCHW"),
             feature_group_count=channel,
+            precision=jax.lax.Precision.HIGHEST,
         )
 
     mu1 = _conv(x1)
@@ -207,10 +208,36 @@ _fused_l1_ssim_pallas_op.defvjp(
 )
 
 
+@jax.custom_vjp
+@vary_outputs
+def _fused_l1_ssim_pallas_tpu_op(p: Array, t: Array) -> Array:
+    from .pallas.tpu.fused_loss import fused_loss_and_grad_tpu
+
+    loss, _ = fused_loss_and_grad_tpu(p, t)
+    return loss
+
+
+def _fused_l1_ssim_pallas_tpu_fwd(p: Array, t: Array) -> tuple[Array, Array]:
+    from .pallas.tpu.fused_loss import fused_loss_and_grad_tpu
+
+    loss, grad = fused_loss_and_grad_tpu(p, t)
+    return loss, grad
+
+
+def _fused_l1_ssim_pallas_tpu_bwd(grad: Array, g: Array) -> tuple[Array, None]:
+    return g * grad, None
+
+
+_fused_l1_ssim_pallas_tpu_op.defvjp(
+    vma_fwd(_fused_l1_ssim_pallas_tpu_fwd), vma_bwd(_fused_l1_ssim_pallas_tpu_bwd)
+)
+
+
 def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 0.2) -> Array:
     """Fast (1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM) on HWC [H, W, 3] or [B, H, W, 3].
 
-    Uses Pallas Mosaic GPU on Hopper/Blackwell (sm_90+), CuTe DSL on pre-Hopper GPUs, or pure JAX.
+    Uses Pallas Mosaic GPU on Hopper/Blackwell (sm_90+), Pallas Mosaic TPU on TPU, CuTe DSL on
+    pre-Hopper GPUs, or pure JAX.
     """
     pred = jnp.asarray(pred_hwc, dtype=jnp.float32)
     target = jnp.asarray(target_hwc)
@@ -223,6 +250,8 @@ def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 
     if abs(ssim_lambda - 0.2) < 1e-7 and pred.ndim == 3 and pred.shape[-1] == 3:
         if _use_pallas(pred.dtype):
             return _fused_l1_ssim_pallas_op(pred, target)
+        if _use_pallas_tpu(pred.dtype):
+            return _fused_l1_ssim_pallas_tpu_op(pred, target)
         if _use_cute(pred.dtype):
             return _fused_l1_ssim_cute_op(pred, target)
 

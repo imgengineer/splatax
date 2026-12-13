@@ -1,0 +1,1632 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Shared Mosaic TPU helpers, alignment utilities, and VPU parallel scans."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+from jax import Array
+
+try:
+    import jax.pallas as pl
+    from jax.pallas import tpu as pltpu
+except ImportError:
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+try:
+    from jax.pallas import tpu_sc as plsc
+except ImportError:
+    try:
+        from jax.experimental.pallas import tpu_sc as plsc
+    except ImportError:
+        plsc = None  # type: ignore[assignment]
+
+# Native TPU TensorCore VPU tiling: 8 sublanes x 128 lanes (32-bit elements).
+TPU_SUBLANES: int = 8
+TPU_LANES: int = 128
+
+# Safe per-SparseCore SPMEM (VMEM_SHARED) user word budget (4 MiB = 1,048,576 f32 words,
+# shared with all 16 subcores' tile_spmem allocations).
+_SC_SPMEM_MAX_WORDS: int = 851_968  # 3.25 MiB, leaves 0.75 MiB for 16x tile_spmem + compiler temps
+_SC_SPMEM_TILE_N: int = 524_288  # 2 MiB N-tile when m_total exceeds single-pass SPMEM budget
+
+
+def has_tpu_sparsecore() -> bool:
+    """Return True when running on a real TPU with Pallas SparseCore (``tpu_sc``) support."""
+    if plsc is None or jax.default_backend() != "tpu" or use_tpu_interpret():
+        return False
+    try:
+        info = pltpu.get_tpu_info()
+        return getattr(info, "sparse_core", None) is not None
+    except Exception:
+        return False
+
+
+def expand_segment_ids_diff(
+    starts: Array,
+    ends: Array,
+    counts: Array,
+    alloc: int,
+) -> tuple[Array, Array]:
+    """Expand exclusive segment starts/ends into per-slot segment IDs in O(M + alloc).
+
+    Bit-exact replacement for ``jnp.searchsorted(ends, jnp.arange(alloc), side="right")`` that
+    avoids O(alloc * log M) random binary-search gathers on TPU HBM (~600x faster on TPU v6e).
+
+    Returns:
+        ``(seg_ids [alloc] int32, in_bounds [alloc] bool)``.
+    """
+    m = int(counts.shape[0])
+    if alloc == 0:
+        return jnp.zeros((0,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.bool_)
+    if m == 0:
+        return jnp.zeros((alloc,), dtype=jnp.int32), jnp.zeros((alloc,), dtype=jnp.bool_)
+    active = counts > 0
+    val = jnp.where(active, jnp.arange(m, dtype=jnp.int32), jnp.int32(0))
+    alloc_i = jnp.int32(alloc)
+    idx_s = jnp.where(active, starts, alloc_i)
+    idx_e = jnp.where(active, ends, alloc_i)
+    diff = jnp.zeros((alloc,), dtype=jnp.int32)
+    diff = diff.at[idx_s].add(val, mode="drop")
+    diff = diff.at[idx_e].add(-val, mode="drop")
+    seg_ids = jnp.cumsum(diff, dtype=jnp.int32)
+    in_bounds = jnp.arange(alloc, dtype=jnp.int32) < ends[-1]
+    return seg_ids, in_bounds
+
+
+def sc_gather_multi_1d(
+    tables: Sequence[Array],
+    indices: Array,
+    ignored_value: int,
+    *,
+    active_count: Array | None = None,
+    blk_size: int = 1024,
+) -> tuple[Array, ...]:
+    """Gather ``K`` 1D 32-bit tables ``[M]`` at ``indices [S]`` on TPU SparseCore.
+
+    Every table is bitcast to ``float32`` inside the SparseCore DMA kernel and bitcast back to its
+    original 32-bit dtype, avoiding XLA's slow TensorCore dynamic-gather lowering (~25-50x faster
+    on TPU v6e). Falls back cleanly to standard JAX gather when SparseCore is unavailable.
+    """
+    k = len(tables)
+    if k == 0:
+        return ()
+    s_len = int(indices.shape[0])
+    if s_len == 0:
+        return tuple(jnp.zeros((0,), dtype=t.dtype) for t in tables)
+
+    if not has_tpu_sparsecore():
+        # Clean fallback (CPU interpret / non-SC devices): clamp ignored_value safely.
+        m_len = int(tables[0].shape[0])
+        safe_idx = jnp.minimum(jnp.maximum(indices, jnp.int32(0)), jnp.int32(max(m_len - 1, 0)))
+        valid = (indices >= jnp.int32(0)) & (indices < jnp.int32(m_len))
+        return tuple(
+            jnp.where(valid, t[safe_idx], jnp.asarray(0, dtype=t.dtype)) for t in tables
+        )
+
+    orig_dtypes = [t.dtype for t in tables]
+    f32_tables = tuple(jax.lax.bitcast_convert_type(t.reshape(-1), jnp.float32) for t in tables)
+    s_pad = align_up(s_len, blk_size)
+    n_blks = s_pad // blk_size
+    idx_pad = pad_axis(indices.astype(jnp.int32).reshape(-1), 0, s_pad, ignored_value)
+    if active_count is None:
+        act_blks = jnp.full((8,), n_blks, dtype=jnp.int32)
+    else:
+        n_eff = jnp.minimum(active_count.reshape(()).astype(jnp.int32), jnp.int32(s_len))
+        act_b = (n_eff + jnp.int32(blk_size - 1)) // jnp.int32(blk_size)
+        act_blks = jnp.broadcast_to(act_b.reshape(1), (8,))
+
+    mesh = plsc.VectorSubcoreMesh(core_axis_name="core", subcore_axis_name="subcore")
+    n_workers = mesh.num_cores * mesh.num_subcores
+    # SparseCore per-subcore VMEM is 256 KiB; chunk channels in groups of up to 6 (24 KiB + 4 KiB idx).
+    max_grp = 6
+    out_list: list[Array] = []
+
+    for g_start in range(0, k, max_grp):
+        grp_tables = f32_tables[g_start : g_start + max_grp]
+        g_len = len(grp_tables)
+
+        @pl.kernel(
+            out_type=tuple(jax.ShapeDtypeStruct((s_pad,), jnp.float32) for _ in range(g_len)),
+            mesh=mesh,
+            scratch_types=dict(
+                idx_v=pltpu.VMEM((blk_size,), jnp.int32),
+                out_vs=tuple(pltpu.VMEM((blk_size,), jnp.float32) for _ in range(g_len)),
+                act_v=pltpu.VMEM((8,), jnp.int32),
+                sem=pltpu.SemaphoreType.DMA,
+            ),
+            name=f"splatax_sc_gather_{g_len}x1d",
+        )
+        def _kern(*args, idx_v, out_vs, act_v, sem, _g_len=g_len):
+            t_hbms = args[:_g_len]
+            idx_hbm = args[_g_len]
+            act_hbm = args[_g_len + 1]
+            o_hbms = args[_g_len + 2 :]
+            wid = jax.lax.axis_index("core") * mesh.num_subcores + jax.lax.axis_index("subcore")
+            pltpu.async_copy(act_hbm, act_v, sem).wait()
+            n_act_b = act_v[...][0]
+
+            @plsc.parallel_loop(wid, n_act_b, n_workers)
+            def _(b):
+                sl = pl.ds(b * blk_size, blk_size)
+                pltpu.async_copy(idx_hbm.at[sl], idx_v, sem).wait()
+                g_idx = plsc.Indices(idx_v, ignored_value=ignored_value)
+                z_blk = jnp.zeros((blk_size,), jnp.float32)
+                for j in range(_g_len):
+                    out_vs[j][...] = z_blk
+                gcps = [pltpu.async_copy(t_hbms[j].at[g_idx], out_vs[j], sem) for j in range(_g_len)]
+                for cp in gcps:
+                    cp.wait()
+                wcps = [pltpu.async_copy(out_vs[j], o_hbms[j].at[sl], sem) for j in range(_g_len)]
+                for cp in wcps:
+                    cp.wait()
+
+        res = _kern(*grp_tables, idx_pad, act_blks)
+        if g_len == 1 and not isinstance(res, tuple):
+            res = (res,)
+        for r in res:
+            out_list.append(r[:s_len])
+
+    return tuple(
+        jax.lax.bitcast_convert_type(out_list[i], orig_dtypes[i]) for i in range(k)
+    )
+
+
+def sc_gather_soa_chunks(
+    channels: Sequence[Array],
+    packed_fids: Array,
+    active_chunks: Array,
+    ignored_value: int,
+    *,
+    out_rows: int,
+    dst_rows: Sequence[int],
+    valid_row: int | None = None,
+) -> Array:
+    """Gather 1D ``[M]`` channels directly into TensorCore-native ``[max_chunks, out_rows, 128]``.
+
+    Runs double-buffered across all TPU SparseCore Vector Subcores in parallel with zero
+    intermediate transpose and zero work on inactive tail chunks past ``active_chunks``.
+    """
+    max_chunks = int(packed_fids.shape[0])
+    n_ch = len(channels)
+    act_8 = jnp.broadcast_to(active_chunks.reshape(1).astype(jnp.int32), (8,))
+    mesh = plsc.VectorSubcoreMesh(core_axis_name="core", subcore_axis_name="subcore")
+    n_workers = mesh.num_cores * mesh.num_subcores
+    f32_chs = tuple(jnp.asarray(c, dtype=jnp.float32).reshape(-1) for c in channels)
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((max_chunks, out_rows, TPU_LANES), jnp.float32),
+        mesh=mesh,
+        scratch_types=dict(
+            f0=pltpu.VMEM((TPU_LANES,), jnp.int32),
+            f1=pltpu.VMEM((TPU_LANES,), jnp.int32),
+            o0=pltpu.VMEM((out_rows, TPU_LANES), jnp.float32),
+            o1=pltpu.VMEM((out_rows, TPU_LANES), jnp.float32),
+            act_v=pltpu.VMEM((8,), jnp.int32),
+            rsem0=pltpu.SemaphoreType.DMA,
+            rsem1=pltpu.SemaphoreType.DMA,
+            wsem0=pltpu.SemaphoreType.DMA,
+            wsem1=pltpu.SemaphoreType.DMA,
+        ),
+        name=f"splatax_sc_pack_soa_{out_rows}x128",
+    )
+    def _kern(*args, f0, f1, o0, o1, act_v, rsem0, rsem1, wsem0, wsem1):
+        ch_hbms = args[:n_ch]
+        fids_hbm = args[n_ch]
+        act_hbm = args[n_ch + 1]
+        out_hbm = args[n_ch + 2]
+        wid = jax.lax.axis_index("core") * mesh.num_subcores + jax.lax.axis_index("subcore")
+        pltpu.async_copy(act_hbm, act_v, rsem0).wait()
+        n_act = act_v[...][0]
+        c_lo = (wid * n_act) // jnp.int32(n_workers)
+        c_hi = ((wid + jnp.int32(1)) * n_act) // jnp.int32(n_workers)
+        n_my = c_hi - c_lo
+        z_out = jnp.zeros((out_rows, TPU_LANES), jnp.float32)
+
+        def _run():
+            pltpu.make_async_copy(fids_hbm.at[c_lo], f0, rsem0).start()
+
+            def _loop(i, _):
+                c = c_lo + i
+                slot = i & jnp.int32(1)
+                has_n = (i + jnp.int32(1)) < n_my
+
+                def _step(fb, ob, fb_n, rsem, rsem_n, wsem):
+                    pltpu.make_async_copy(fids_hbm.at[c], fb, rsem).wait()
+                    jax.lax.cond(
+                        has_n,
+                        lambda: pltpu.make_async_copy(
+                            fids_hbm.at[c + jnp.int32(1)], fb_n, rsem_n
+                        ).start(),
+                        lambda: None,
+                    )
+                    jax.lax.cond(
+                        i >= jnp.int32(2),
+                        lambda: pltpu.make_async_copy(
+                            ob, out_hbm.at[c - jnp.int32(2)], wsem
+                        ).wait(),
+                        lambda: None,
+                    )
+                    ob[...] = z_out
+                    idx = plsc.Indices(fb, ignored_value=ignored_value)
+                    copies = [
+                        pltpu.async_copy(ch_hbms[j].at[idx], ob.at[dst_rows[j]], rsem)
+                        for j in range(n_ch)
+                    ]
+                    for cp in copies:
+                        cp.wait()
+                    if valid_row is not None:
+                        ob[valid_row] = (fb[...] < jnp.int32(ignored_value)).astype(jnp.float32)
+                    pltpu.make_async_copy(ob, out_hbm.at[c], wsem).start()
+
+                jax.lax.cond(
+                    slot == jnp.int32(0),
+                    lambda: _step(f0, o0, f1, rsem0, rsem1, wsem0),
+                    lambda: _step(f1, o1, f0, rsem1, rsem0, wsem1),
+                )
+                return None
+
+            jax.lax.fori_loop(0, n_my, _loop, None)
+            last_slot = (n_my - jnp.int32(1)) & jnp.int32(1)
+            jax.lax.cond(
+                last_slot == jnp.int32(0),
+                lambda: pltpu.make_async_copy(o0, out_hbm.at[c_hi - jnp.int32(1)], wsem0).wait(),
+                lambda: pltpu.make_async_copy(o1, out_hbm.at[c_hi - jnp.int32(1)], wsem1).wait(),
+            )
+            jax.lax.cond(
+                n_my >= jnp.int32(2),
+                lambda: jax.lax.cond(
+                    last_slot == jnp.int32(0),
+                    lambda: pltpu.make_async_copy(
+                        o1, out_hbm.at[c_hi - jnp.int32(2)], wsem1
+                    ).wait(),
+                    lambda: pltpu.make_async_copy(
+                        o0, out_hbm.at[c_hi - jnp.int32(2)], wsem0
+                    ).wait(),
+                ),
+                lambda: None,
+            )
+
+        jax.lax.cond(n_my > jnp.int32(0), _run, lambda: None)
+
+    return _kern(*f32_chs, packed_fids.astype(jnp.int32), act_8)
+
+
+def sc_scatter_add_1d_chunks(
+    vals_2d: Array,
+    packed_fids: Array,
+    active_chunks: Array,
+    n_out: int,
+    *,
+    blk_chunks: int = 8,
+) -> Array:
+    """Scatter-add ``vals_2d [max_chunks, 128]`` into ``[n_out]`` via SparseCore ``VMEM_SHARED``.
+
+    Uses hardware atomic ``add=True`` indirect DMA into 4 MiB ``spmem`` with ``blk_chunks=8``
+    (1024 slots/DMA) and skips all inactive tail chunks past ``active_chunks``. Automatically
+    tiles across ``n_out`` in 2 MiB passes when ``n_out > 917,504`` so arbitrarily large scenes
+    never exceed SparseCore ``spmem``.
+    """
+    max_chunks = int(packed_fids.shape[0])
+    if n_out == 0 or max_chunks == 0:
+        return jnp.zeros((n_out,), dtype=jnp.float32)
+
+    blk_g = blk_chunks * TPU_LANES
+    mc_pad = align_up(max_chunks, blk_chunks)
+    if mc_pad > max_chunks:
+        vals_2d = pad_axis(vals_2d, 0, mc_pad, 0.0)
+        packed_fids = pad_axis(packed_fids, 0, mc_pad, n_out)
+    n_grp = mc_pad // blk_chunks
+    v_grp = vals_2d.astype(jnp.float32).reshape(n_grp, blk_g)
+    f_grp = packed_fids.astype(jnp.int32).reshape(n_grp, blk_g)
+    act_g = jnp.broadcast_to(
+        ((active_chunks.reshape(()).astype(jnp.int32) + jnp.int32(blk_chunks - 1)) // jnp.int32(blk_chunks)).reshape(1),
+        (8,),
+    )
+    mesh = plsc.VectorSubcoreMesh(core_axis_name="core", subcore_axis_name="subcore")
+    n_cores = mesh.num_cores
+    n_workers = n_cores * mesh.num_subcores
+    n_pad = align_up(max(n_out, 1024), 1024)
+
+    if n_pad <= _SC_SPMEM_MAX_WORDS:
+        n_blks = n_pad // 1024
+
+        @pl.kernel(
+            out_type=jax.ShapeDtypeStruct((n_cores, n_pad), jnp.float32),
+            mesh=mesh,
+            scratch_types=dict(
+                acc_s=pltpu.VMEM_SHARED((n_pad,), jnp.float32),
+                fids_v=pltpu.VMEM((blk_g,), jnp.int32),
+                val_v=pltpu.VMEM((blk_g,), jnp.float32),
+                act_v=pltpu.VMEM((8,), jnp.int32),
+                z_v=pltpu.VMEM((1024,), jnp.float32),
+                sem=pltpu.SemaphoreType.DMA,
+            ),
+            name="splatax_sc_scatter_add_1d",
+        )
+        def _kern(vals_hbm, fids_hbm, act_hbm, out_hbm, acc_s, fids_v, val_v, act_v, z_v, sem):
+            cid = jax.lax.axis_index("core")
+            sid = jax.lax.axis_index("subcore")
+            wid = cid * mesh.num_subcores + sid
+            z_v[...] = jnp.zeros((1024,), jnp.float32)
+
+            @plsc.parallel_loop(sid, n_blks, mesh.num_subcores)
+            def _(b):
+                pltpu.async_copy(z_v, acc_s.at[pl.ds(b * 1024, 1024)], sem).wait()
+
+            plsc.subcore_barrier()
+            pltpu.async_copy(act_hbm, act_v, sem).wait()
+            n_act_g = act_v[...][0]
+
+            @plsc.parallel_loop(wid, n_act_g, n_workers)
+            def _(g):
+                pltpu.async_copy(fids_hbm.at[g], fids_v, sem).wait()
+                pltpu.async_copy(vals_hbm.at[g], val_v, sem).wait()
+                pltpu.async_copy(
+                    val_v, acc_s.at[plsc.Indices(fids_v, ignored_value=n_out)], sem, add=True
+                ).wait()
+
+            plsc.subcore_barrier()
+
+            @plsc.parallel_loop(sid, n_blks, mesh.num_subcores)
+            def _(b):
+                sl = pl.ds(b * 1024, 1024)
+                pltpu.async_copy(acc_s.at[sl], out_hbm.at[cid, sl], sem).wait()
+
+        res = _kern(v_grp, f_grp, act_g)
+        return jnp.sum(res, axis=0)[:n_out]
+
+    # Tiled N-pass fallback for huge scenes (N > 917,504 Gaussians).
+    b_n = _SC_SPMEM_TILE_N
+    n_tiles = ceil_div(n_out, b_n)
+    n_pad_t = n_tiles * b_n
+    n_blks_t = b_n // 1024
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((n_cores, n_pad_t), jnp.float32),
+        mesh=mesh,
+        scratch_types=dict(
+            acc_s=pltpu.VMEM_SHARED((b_n,), jnp.float32),
+            fids_v=pltpu.VMEM((blk_g,), jnp.int32),
+            loc_v=pltpu.VMEM((blk_g,), jnp.int32),
+            val_v=pltpu.VMEM((blk_g,), jnp.float32),
+            act_v=pltpu.VMEM((8,), jnp.int32),
+            z_v=pltpu.VMEM((1024,), jnp.float32),
+            sem=pltpu.SemaphoreType.DMA,
+        ),
+        name="splatax_sc_scatter_add_1d_tiled",
+    )
+    def _kern_tiled(
+        vals_hbm, fids_hbm, act_hbm, out_hbm, acc_s, fids_v, loc_v, val_v, act_v, z_v, sem
+    ):
+        cid = jax.lax.axis_index("core")
+        sid = jax.lax.axis_index("subcore")
+        wid = cid * mesh.num_subcores + sid
+        pltpu.async_copy(act_hbm, act_v, sem).wait()
+        n_act_g = act_v[...][0]
+        z_v[...] = jnp.zeros((1024,), jnp.float32)
+
+        for t in range(n_tiles):
+            lo = t * b_n
+            hi = lo + b_n
+
+            @plsc.parallel_loop(sid, n_blks_t, mesh.num_subcores)
+            def _(b):
+                pltpu.async_copy(z_v, acc_s.at[pl.ds(b * 1024, 1024)], sem).wait()
+
+            plsc.subcore_barrier()
+
+            @plsc.parallel_loop(wid, n_act_g, n_workers)
+            def _(g):
+                pltpu.async_copy(fids_hbm.at[g], fids_v, sem).wait()
+                pltpu.async_copy(vals_hbm.at[g], val_v, sem).wait()
+                fv = fids_v[...]
+                loc_v[...] = jnp.where((fv >= lo) & (fv < hi), fv - lo, jnp.int32(b_n))
+                pltpu.async_copy(
+                    val_v, acc_s.at[plsc.Indices(loc_v, ignored_value=b_n)], sem, add=True
+                ).wait()
+
+            plsc.subcore_barrier()
+
+            @plsc.parallel_loop(sid, n_blks_t, mesh.num_subcores)
+            def _(b):
+                sl = pl.ds(b * 1024, 1024)
+                osl = pl.ds(lo + b * 1024, 1024)
+                pltpu.async_copy(acc_s.at[sl], out_hbm.at[cid, osl], sem).wait()
+
+            plsc.subcore_barrier()
+
+    res = _kern_tiled(v_grp, f_grp, act_g)
+    return jnp.sum(res, axis=0)[:n_out]
+
+
+def sc_scatter_add_multi_1d_chunks(
+    vals_list: Sequence[Array],
+    packed_fids: Array,
+    active_chunks: Array,
+    n_out: int,
+    *,
+    blk_chunks: int = 8,
+) -> list[Array]:
+    """Double-buffered multi-channel SparseCore ``VMEM_SHARED`` scatter-add for ``K`` channels.
+
+    Packs as many channels as fit inside SparseCore's 4 MiB ``spmem`` budget (up to 3 channels per
+    kernel launch), reading ``packed_fids`` once per group and overlapping HBM reads with
+    ``VMEM_SHARED`` atomic ``add=True`` scatters. Falls back to tiled ``sc_scatter_add_1d_chunks``
+    for huge scenes exceeding single-pass ``spmem`` capacity.
+    """
+    k_tot = len(vals_list)
+    if k_tot == 0:
+        return []
+    max_chunks = int(packed_fids.shape[0])
+    if n_out == 0 or max_chunks == 0:
+        return [jnp.zeros((n_out,), dtype=jnp.float32) for _ in range(k_tot)]
+
+    n_pad = align_up(max(n_out, 1024), 1024)
+    # Leave >= 192 KiB for 16x subcore double-buffered local VMEM + compiler temps.
+    sp_budget = 802_816
+    if n_pad > sp_budget:
+        return [
+            sc_scatter_add_1d_chunks(v, packed_fids, active_chunks, n_out, blk_chunks=blk_chunks)
+            for v in vals_list
+        ]
+
+    max_k = min(3, max(1, sp_budget // n_pad))
+    blk_g = blk_chunks * TPU_LANES
+    mc_pad = align_up(max_chunks, blk_chunks)
+    if mc_pad > max_chunks:
+        pf_pad = pad_axis(packed_fids, 0, mc_pad, n_out)
+        v_pads = [pad_axis(v, 0, mc_pad, 0.0) for v in vals_list]
+    else:
+        pf_pad = packed_fids
+        v_pads = list(vals_list)
+    n_grp = mc_pad // blk_chunks
+    f_grp = pf_pad.astype(jnp.int32).reshape(n_grp, blk_g)
+    act_g = jnp.broadcast_to(
+        (
+            (active_chunks.reshape(()).astype(jnp.int32) + jnp.int32(blk_chunks - 1))
+            // jnp.int32(blk_chunks)
+        ).reshape(1),
+        (8,),
+    )
+    mesh = plsc.VectorSubcoreMesh(core_axis_name="core", subcore_axis_name="subcore")
+    n_cores = mesh.num_cores
+    n_workers = n_cores * mesh.num_subcores
+    n_blks = n_pad // 1024
+
+    results: list[Array] = []
+    for start in range(0, k_tot, max_k):
+        grp_vs = tuple(
+            v.astype(jnp.float32).reshape(n_grp, blk_g) for v in v_pads[start : start + max_k]
+        )
+        k_ch = len(grp_vs)
+
+        @pl.kernel(
+            out_type=tuple(
+                jax.ShapeDtypeStruct((n_cores, n_pad), jnp.float32) for _ in range(k_ch)
+            ),
+            mesh=mesh,
+            scratch_types=dict(
+                acc_s=tuple(pltpu.VMEM_SHARED((n_pad,), jnp.float32) for _ in range(k_ch)),
+                f0=pltpu.VMEM((blk_g,), jnp.int32),
+                f1=pltpu.VMEM((blk_g,), jnp.int32),
+                v0=tuple(pltpu.VMEM((blk_g,), jnp.float32) for _ in range(k_ch)),
+                v1=tuple(pltpu.VMEM((blk_g,), jnp.float32) for _ in range(k_ch)),
+                act_v=pltpu.VMEM((8,), jnp.int32),
+                z_v=pltpu.VMEM((1024,), jnp.float32),
+                rsem0=pltpu.SemaphoreType.DMA,
+                rsem1=pltpu.SemaphoreType.DMA,
+                wsem0=pltpu.SemaphoreType.DMA,
+                wsem1=pltpu.SemaphoreType.DMA,
+            ),
+            name=f"splatax_sc_scatter_add_db_{k_ch}ch",
+        )
+        def _kern(
+            *args,
+            acc_s,
+            f0,
+            f1,
+            v0,
+            v1,
+            act_v,
+            z_v,
+            rsem0,
+            rsem1,
+            wsem0,
+            wsem1,
+            _kch=k_ch,
+        ):
+            v_hs = args[:_kch]
+            f_h = args[_kch]
+            act_h = args[_kch + 1]
+            o_hs = args[_kch + 2 :]
+            cid = jax.lax.axis_index("core")
+            sid = jax.lax.axis_index("subcore")
+            wid = cid * mesh.num_subcores + sid
+            z_v[...] = jnp.zeros((1024,), jnp.float32)
+
+            @plsc.parallel_loop(sid, n_blks, mesh.num_subcores)
+            def _(b):
+                sl = pl.ds(b * 1024, 1024)
+                cps = [pltpu.async_copy(z_v, acc_s[j].at[sl], wsem0) for j in range(_kch)]
+                for cp in cps:
+                    cp.wait()
+
+            plsc.subcore_barrier()
+            pltpu.async_copy(act_h, act_v, rsem0).wait()
+            n_act_g = act_v[...][0]
+            g_lo = (wid * n_act_g) // jnp.int32(n_workers)
+            g_hi = ((wid + jnp.int32(1)) * n_act_g) // jnp.int32(n_workers)
+            n_my = g_hi - g_lo
+
+            def _sr(g, fb, vb, rsem):
+                pltpu.make_async_copy(f_h.at[g], fb, rsem).start()
+                for j in range(_kch):
+                    pltpu.make_async_copy(v_hs[j].at[g], vb[j], rsem).start()
+
+            def _wr(g, fb, vb, rsem):
+                pltpu.make_async_copy(f_h.at[g], fb, rsem).wait()
+                for j in range(_kch):
+                    pltpu.make_async_copy(v_hs[j].at[g], vb[j], rsem).wait()
+
+            def _sw(fb, vb, wsem):
+                idx = plsc.Indices(fb, ignored_value=n_out)
+                for j in range(_kch):
+                    pltpu.make_async_copy(vb[j], acc_s[j].at[idx], wsem).start(add=True)
+
+            def _ww(fb, vb, wsem):
+                idx = plsc.Indices(fb, ignored_value=n_out)
+                for j in range(_kch):
+                    pltpu.make_async_copy(vb[j], acc_s[j].at[idx], wsem).wait()
+
+            def _run():
+                _sr(g_lo, f0, v0, rsem0)
+
+                def _loop(i, _):
+                    g = g_lo + i
+                    slot = i & jnp.int32(1)
+                    has_n = (i + jnp.int32(1)) < n_my
+
+                    def _s0():
+                        _wr(g, f0, v0, rsem0)
+                        _sw(f0, v0, wsem0)
+                        jax.lax.cond(i >= jnp.int32(1), lambda: _ww(f1, v1, wsem1), lambda: None)
+                        jax.lax.cond(
+                            has_n, lambda: _sr(g + jnp.int32(1), f1, v1, rsem1), lambda: None
+                        )
+
+                    def _s1():
+                        _wr(g, f1, v1, rsem1)
+                        _sw(f1, v1, wsem1)
+                        _ww(f0, v0, wsem0)
+                        jax.lax.cond(
+                            has_n, lambda: _sr(g + jnp.int32(1), f0, v0, rsem0), lambda: None
+                        )
+
+                    jax.lax.cond(slot == jnp.int32(0), _s0, _s1)
+                    return None
+
+                jax.lax.fori_loop(0, n_my, _loop, None)
+                last_slot = (n_my - jnp.int32(1)) & jnp.int32(1)
+                jax.lax.cond(
+                    last_slot == jnp.int32(0),
+                    lambda: _ww(f0, v0, wsem0),
+                    lambda: _ww(f1, v1, wsem1),
+                )
+
+            jax.lax.cond(n_my > jnp.int32(0), _run, lambda: None)
+            plsc.subcore_barrier()
+
+            @plsc.parallel_loop(sid, n_blks, mesh.num_subcores)
+            def _(b):
+                sl = pl.ds(b * 1024, 1024)
+                cps = [pltpu.async_copy(acc_s[j].at[sl], o_hs[j].at[cid, sl], wsem0) for j in range(_kch)]
+                for cp in cps:
+                    cp.wait()
+
+        res = _kern(*grp_vs, f_grp, act_g)
+        if k_ch == 1 and not isinstance(res, tuple):
+            res = (res,)
+        for r in res:
+            results.append(jnp.sum(r, axis=0)[:n_out])
+
+    return results
+
+
+def _bitonic_step_axis0(k: Array, v: Array, j: int, asc_mask: Array | bool) -> tuple[Array, Array]:
+    """Single pure-vertical compare-swap stage along axis 0 on a ``[B, 128]`` VREG block."""
+    b_rows = int(k.shape[0])
+    row_idx = jnp.arange(b_rows, dtype=jnp.int32)[:, None]
+    is_lo = (row_idx & j) == 0
+    k_hi = pltpu.roll(k, b_rows - j, axis=0)
+    k_lo = pltpu.roll(k, j, axis=0)
+    v_hi = pltpu.roll(v, b_rows - j, axis=0)
+    v_lo = pltpu.roll(v, j, axis=0)
+    kp = jnp.where(is_lo, k_hi, k_lo)
+    vp = jnp.where(is_lo, v_hi, v_lo)
+    self_gt = (k > kp) | ((k == kp) & (v > vp))
+    self_lt = (k < kp) | ((k == kp) & (v < vp))
+    want_min = is_lo == asc_mask
+    do_swap = (want_min & self_gt) | ((~want_min) & self_lt)
+    return jnp.where(do_swap, kp, k), jnp.where(do_swap, vp, v)
+
+
+def _bitonic_merge_128_axis0(k: Array, v: Array, asc_scalar: Array | bool) -> tuple[Array, Array]:
+    """Bitonic merge a ``(128, 128)`` VREG tile along axis 0 with uniform direction ``asc_scalar``."""
+    for j in (64, 32, 16, 8, 4, 2, 1):
+        k, v = _bitonic_step_axis0(k, v, j, asc_scalar)
+    return k, v
+
+
+def _bitonic_sort_128_axis0(k: Array, v: Array, asc_scalar: Array | bool) -> tuple[Array, Array]:
+    """Full 128-element vertical bitonic sort along axis 0 (128 independent columns in parallel)."""
+    row_idx = jnp.arange(128, dtype=jnp.int32)[:, None]
+    for stage_k in (2, 4, 8, 16, 32, 64):
+        asc = ((row_idx & stage_k) == 0) == asc_scalar
+        j = stage_k // 2
+        while j >= 1:
+            k, v = _bitonic_step_axis0(k, v, j, asc)
+            j //= 2
+    return _bitonic_merge_128_axis0(k, v, asc_scalar)
+
+
+def _next_pow2(n: int) -> int:
+    p = 1
+    while p < n:
+        p *= 2
+    return p
+
+
+def sc_tc_bucket_sort_tiles(
+    bucket_ids: Array,  # [alloc] (or [alloc_pad] if pre_padded_s32) int32 in [0, total_tiles)
+    depth_keys: Array,  # [alloc] uint32 (or [alloc_pad] int32 order-preserving if pre_padded_s32)
+    flatten_ids: Array,  # [alloc] (or [alloc_pad] if pre_padded_s32) int32
+    hit_i: Array,  # [alloc] (or [alloc_pad] if pre_padded_s32) int32 (0 or 1)
+    active_aabb: Array,  # scalar int32 (number of in-bounds AABB candidate slots)
+    *,
+    total_tiles: int,
+    num_tiles_per_img: int,
+    tile_n_bits: int,
+    alloc: int,
+    sub_hists: Array | None = None,
+    pre_padded_s32: bool = False,
+) -> tuple[Array, Array, Array]:
+    """Linear O(N_active) SparseCore tile-bucket scatter + TensorCore adaptive hierarchical bitonic sort.
+
+    Replaces O(alloc * log^2 alloc) global ``jax.lax.sort`` on TPU v6e:
+    - Skips all inactive padding slots past ``active_aabb`` in Passes 1, 2, and 3D.
+    - Sorts 128 tiles in parallel purely along VPU axis 0 (zero cross-lane shuffles) using a
+      hierarchical 128-row block bitonic network whose depth adapts per 128-tile group.
+    - Uses direct VMEM tile-walk tight gather in Stage 4 (zero ``expand_segment_ids_diff``).
+    - Guarantees exact tie-breaking parity with ``jax.lax.sort(..., num_keys=2, is_stable=True)``
+      via ``(depth_s32, flatten_id)`` total ordering.
+
+    Returns:
+        ``(sorted_tile_keys [alloc] uint32, sorted_flatten_ids [alloc] int32, pair_count scalar int32)``.
+    """
+    mesh = plsc.VectorSubcoreMesh(core_axis_name="core", subcore_axis_name="subcore")
+    n_workers = mesh.num_cores * mesh.num_subcores
+    t_pad = align_up(total_tiles, TPU_LANES)
+    n_groups = t_pad // TPU_LANES
+    blk = 1024
+    # Choose per-tile bucket row capacity: 8192 (or 16384 for >=16M arenas), capped by HBM budget.
+    max_r_by_hbm = max(128, 128_000_000 // max(n_groups * TPU_LANES, 1))
+    r_target = 16384 if alloc >= 16_000_000 else 8192
+    r_buf = min(r_target, _next_pow2(max(alloc, 128)), max_r_by_hbm)
+    # Round r_buf down to power of 2 >= 128
+    r_pow2 = 128
+    while r_pow2 * 2 <= r_buf:
+        r_pow2 *= 2
+    r_buf = r_pow2
+
+    alloc_pad = align_up(alloc, blk)
+    if pre_padded_s32:
+        b_pad = bucket_ids
+        h_pad = hit_i
+        dk_pad = depth_keys
+        fid_pad = flatten_ids
+    else:
+        b_pad = pad_axis(bucket_ids.astype(jnp.int32), 0, alloc_pad, 0)
+        h_pad = pad_axis(hit_i.astype(jnp.int32), 0, alloc_pad, 0)
+        dk_s32 = jax.lax.bitcast_convert_type(depth_keys ^ jnp.uint32(0x80000000), jnp.int32)
+        dk_pad = pad_axis(dk_s32, 0, alloc_pad, 0x7FFFFFFF)
+        fid_pad = pad_axis(flatten_ids.astype(jnp.int32), 0, alloc_pad, -1)
+    n_act_eff = jnp.minimum(active_aabb.reshape(()).astype(jnp.int32), jnp.int32(alloc))
+    act_8 = jnp.broadcast_to(n_act_eff.reshape(1), (8,))
+
+    # Stage 1: Per-worker private tile histogram in 16-128 KB local VMEM (skipped if precomputed).
+    if sub_hists is None:
+
+        @pl.kernel(
+            out_type=jax.ShapeDtypeStruct((n_workers, t_pad), jnp.int32),
+            mesh=mesh,
+            scratch_types=dict(
+                hist_v=pltpu.VMEM((t_pad,), jnp.int32),
+                tk_v=pltpu.VMEM((blk,), jnp.int32),
+                hit_v=pltpu.VMEM((blk,), jnp.int32),
+                act_v=pltpu.VMEM((8,), jnp.int32),
+                sem=pltpu.SemaphoreType.DMA,
+            ),
+            name="splatax_sc_isect_hist",
+        )
+        def _hist_kern(tk_hbm, hit_hbm, act_hbm, out_hbm, hist_v, tk_v, hit_v, act_v, sem):
+            wid = jax.lax.axis_index("core") * mesh.num_subcores + jax.lax.axis_index("subcore")
+            pltpu.async_copy(act_hbm, act_v, sem).wait()
+            n_act = act_v[...][0]
+            n_blks = (n_act + jnp.int32(blk - 1)) // jnp.int32(blk)
+            b_lo = (wid * n_blks) // jnp.int32(n_workers)
+            b_hi = ((wid + jnp.int32(1)) * n_blks) // jnp.int32(n_workers)
+
+            hist_v[...] = jnp.zeros((t_pad,), jnp.int32)
+            ones = jnp.ones((blk,), jnp.int32)
+
+            @plsc.parallel_loop(b_lo, b_hi, 1)
+            def _(b):
+                sl = pl.ds(b * blk, blk)
+                c0 = pltpu.async_copy(tk_hbm.at[sl], tk_v, sem)
+                c1 = pltpu.async_copy(hit_hbm.at[sl], hit_v, sem)
+                c0.wait()
+                c1.wait()
+                m = hit_v[...] > 0
+                tk_safe = jnp.where(m, tk_v[...], jnp.int32(0))
+                plsc.addupdate_scatter(hist_v, [tk_safe], ones, mask=m)
+
+            pltpu.async_copy(hist_v, out_hbm.at[wid], sem).wait()
+
+        sub_hists = _hist_kern(b_pad, h_pad, act_8)  # [n_workers, t_pad]
+    tile_counts = jnp.sum(sub_hists, axis=0)[:total_tiles]
+    tile_ends = jnp.cumsum(tile_counts, dtype=jnp.int32)
+    tile_starts = tile_ends - tile_counts
+    pair_count = tile_ends[-1]
+    w_local_off = jnp.cumsum(sub_hists, axis=0, dtype=jnp.int32) - sub_hists  # [n_workers, t_pad]
+
+    # Stage 2: 2-Level VMEM-Coalesced Coarse-Group Flush + VMEM_SHARED On-Chip Group Scatter.
+    # Eliminates all 4-byte random HBM scatter writes (which saturate SparseCore HBM write IOPS),
+    # cutting Stage 2 by ~3.7x on TPU v6e while producing the exact (n_groups, r_buf, 128) layout.
+    out_grp_len = n_groups * r_buf * TPU_LANES
+    n_cores = mesh.num_cores
+    n_sub = mesh.num_subcores
+    g_pad = align_up(n_groups, 8)
+    b_flush = 64 if n_groups <= 64 else 32
+    b_stride = b_flush * 2  # b_flush + b_flush slack (flushed every b_flush inputs)
+
+    w_grp_cnt = jnp.sum(sub_hists.reshape(n_workers, n_groups, TPU_LANES), axis=2)  # [W, G]
+    w_grp_cap = ((w_grp_cnt + jnp.int32(7)) // jnp.int32(8)) * jnp.int32(8)
+    grp_tot_cap = jnp.sum(w_grp_cap, axis=0)
+    grp_starts = jnp.cumsum(grp_tot_cap, dtype=jnp.int32) - grp_tot_cap
+    w_grp_off = grp_starts[None, :] + (
+        jnp.cumsum(w_grp_cap, axis=0, dtype=jnp.int32) - w_grp_cap
+    )
+    w_grp_off_p = pad_axis(w_grp_off, 1, g_pad, 0)
+    coarse_len = align_up(alloc + n_workers * n_groups * 8 + blk, 1024)
+    ar8_in = jnp.arange(8, dtype=jnp.int32)
+    buf_tot = n_groups * b_stride
+
+    @pl.kernel(
+        out_type=(
+            jax.ShapeDtypeStruct((coarse_len,), jnp.int32),
+            jax.ShapeDtypeStruct((coarse_len,), jnp.int32),
+            jax.ShapeDtypeStruct((coarse_len,), jnp.int32),
+        ),
+        mesh=mesh,
+        scratch_types=dict(
+            goff_v=pltpu.VMEM((g_pad,), jnp.int32),
+            gcnt_v=pltpu.VMEM((g_pad,), jnp.int32),
+            blt=pltpu.VMEM((buf_tot,), jnp.int32),
+            bdk=pltpu.VMEM((buf_tot,), jnp.int32),
+            bfid=pltpu.VMEM((buf_tot,), jnp.int32),
+            tk_v=pltpu.VMEM((blk,), jnp.int32),
+            dk_v=pltpu.VMEM((blk,), jnp.int32),
+            fid_v=pltpu.VMEM((blk,), jnp.int32),
+            hit_v=pltpu.VMEM((blk,), jnp.int32),
+            act_v=pltpu.VMEM((8,), jnp.int32),
+            ar8_v=pltpu.VMEM((8,), jnp.int32),
+            sem=pltpu.SemaphoreType.DMA,
+        ),
+        name="splatax_sc_isect_coarse_coalesce",
+    )
+    def _pass2a_kern(
+        tk_hbm,
+        dk_hbm,
+        fid_hbm,
+        hit_hbm,
+        goff_hbm,
+        act_hbm,
+        ar8_hbm,
+        out_lt,
+        out_dk,
+        out_fid,
+        goff_v,
+        gcnt_v,
+        blt,
+        bdk,
+        bfid,
+        tk_v,
+        dk_v,
+        fid_v,
+        hit_v,
+        act_v,
+        ar8_v,
+        sem,
+    ):
+        wid = jax.lax.axis_index("core") * n_sub + jax.lax.axis_index("subcore")
+        c_a = pltpu.async_copy(act_hbm, act_v, sem)
+        c_r = pltpu.async_copy(ar8_hbm, ar8_v, sem)
+        c_o = pltpu.async_copy(goff_hbm.at[wid], goff_v, sem)
+        c_a.wait()
+        c_r.wait()
+        c_o.wait()
+        gcnt_v[...] = jnp.zeros((g_pad,), jnp.int32)
+        n_act = act_v[...][0]
+        n_blks = (n_act + jnp.int32(blk - 1)) // jnp.int32(blk)
+        b_lo = (wid * n_blks) // jnp.int32(n_workers)
+        b_hi = ((wid + jnp.int32(1)) * n_blks) // jnp.int32(n_workers)
+        ar8 = ar8_v[...]
+        m0 = ar8 == jnp.int32(0)
+
+        @plsc.parallel_loop(b_lo, b_hi, 1)
+        def _(b):
+            sl = pl.ds(b * blk, blk)
+            c0 = pltpu.async_copy(tk_hbm.at[sl], tk_v, sem)
+            c1 = pltpu.async_copy(dk_hbm.at[sl], dk_v, sem)
+            c2 = pltpu.async_copy(fid_hbm.at[sl], fid_v, sem)
+            c3 = pltpu.async_copy(hit_hbm.at[sl], hit_v, sem)
+            c0.wait()
+            c1.wait()
+            c2.wait()
+            c3.wait()
+
+            def _sub_batch(s, _):
+                def _a8(i, _):
+                    s8 = pl.ds(s * b_flush + i * 8, 8)
+                    m8 = hit_v[s8] > 0
+                    t8 = jnp.where(m8, tk_v[s8], jnp.int32(0))
+                    g8 = t8 >> jnp.int32(7)
+                    lt8 = t8 & jnp.int32(TPU_LANES - 1)
+                    occ8, last8 = plsc.scan_count(g8, mask=m8)
+                    c8 = plsc.load_gather(gcnt_v, [g8], mask=m8)
+                    p8 = g8 * jnp.int32(b_stride) + (c8 + occ8 - jnp.int32(1))
+                    plsc.store_scatter(blt, [p8], lt8, mask=m8)
+                    plsc.store_scatter(bdk, [p8], dk_v[s8], mask=m8)
+                    plsc.store_scatter(bfid, [p8], fid_v[s8], mask=m8)
+                    plsc.store_scatter(gcnt_v, [g8], c8 + occ8, mask=last8)
+                    return None
+
+                jax.lax.fori_loop(0, b_flush // 8, _a8, None)
+
+                def _chk_g(g, _):
+                    gv = jnp.full((8,), g, dtype=jnp.int32)
+                    cnt = plsc.load_gather(gcnt_v, [gv])[0]
+
+                    def _do_flush():
+                        off = plsc.load_gather(goff_v, [gv])[0]
+                        src_sl = pl.ds(g * b_stride, b_flush)
+                        dst_sl = pl.ds(off, b_flush)
+                        w0 = pltpu.async_copy(blt.at[src_sl], out_lt.at[dst_sl], sem)
+                        w1 = pltpu.async_copy(bdk.at[src_sl], out_dk.at[dst_sl], sem)
+                        w2 = pltpu.async_copy(bfid.at[src_sl], out_fid.at[dst_sl], sem)
+                        w0.wait()
+                        w1.wait()
+                        w2.wait()
+                        rem = cnt - jnp.int32(b_flush)
+
+                        def _sh(k, _):
+                            d8 = pl.ds(g * b_stride + k * 8, 8)
+                            s8 = pl.ds(g * b_stride + b_flush + k * 8, 8)
+                            blt[d8] = blt[s8]
+                            bdk[d8] = bdk[s8]
+                            bfid[d8] = bfid[s8]
+                            return None
+
+                        jax.lax.fori_loop(0, (rem + jnp.int32(7)) // jnp.int32(8), _sh, None)
+                        plsc.store_scatter(gcnt_v, [gv], jnp.full((8,), rem, jnp.int32), mask=m0)
+                        plsc.store_scatter(
+                            goff_v,
+                            [gv],
+                            jnp.full((8,), off + jnp.int32(b_flush), jnp.int32),
+                            mask=m0,
+                        )
+
+                    jax.lax.cond(cnt >= jnp.int32(b_flush), _do_flush, lambda: None)
+                    return None
+
+                jax.lax.fori_loop(0, n_groups, _chk_g, None)
+                return None
+
+            jax.lax.fori_loop(0, blk // b_flush, _sub_batch, None)
+
+        def _fin_g(g, _):
+            gv = jnp.full((8,), g, dtype=jnp.int32)
+            cnt = plsc.load_gather(gcnt_v, [gv])[0]
+
+            def _do_fin():
+                off = plsc.load_gather(goff_v, [gv])[0]
+                n_pad8 = ((cnt + jnp.int32(7)) // jnp.int32(8)) * jnp.int32(8)
+
+                def _p(k, _):
+                    s8 = pl.ds(g * b_stride + k * 8, 8)
+                    idx8 = k * jnp.int32(8) + ar8
+                    blt[s8] = jnp.where(idx8 < cnt, blt[s8], jnp.int32(-1))
+                    return None
+
+                jax.lax.fori_loop(0, n_pad8 // jnp.int32(8), _p, None)
+
+                def _c8(k, _):
+                    s8 = pl.ds(g * b_stride + k * 8, 8)
+                    d8 = pl.ds(off + k * 8, 8)
+                    w0 = pltpu.async_copy(blt.at[s8], out_lt.at[d8], sem)
+                    w1 = pltpu.async_copy(bdk.at[s8], out_dk.at[d8], sem)
+                    w2 = pltpu.async_copy(bfid.at[s8], out_fid.at[d8], sem)
+                    w0.wait()
+                    w1.wait()
+                    w2.wait()
+                    return None
+
+                jax.lax.fori_loop(0, n_pad8 // jnp.int32(8), _c8, None)
+
+            jax.lax.cond(cnt > jnp.int32(0), _do_fin, lambda: None)
+            return None
+
+        jax.lax.fori_loop(0, n_groups, _fin_g, None)
+
+    c_lt, c_dk, c_fid = _pass2a_kern(b_pad, dk_pad, fid_pad, h_pad, w_grp_off_p, act_8, ar8_in)
+
+    # Pass 2B: All 16 subcores of each SparseCore cooperate on one 128-tile group at a time,
+    # scattering into on-chip VMEM_SHARED SRAM (2 MiB = 2048 rows x 128 tiles x 2 arrays) and
+    # flushing active rows out to HBM with contiguous 4 KB DMAs.
+    s_grp_start = w_grp_off.reshape(n_sub, n_cores, n_groups)[:, 0, :].T  # [G, n_sub]
+    s_grp_len = jnp.sum(w_grp_cap.reshape(n_sub, n_cores, n_groups), axis=1).T  # [G, n_sub]
+    s_local_off = (
+        w_local_off.reshape(n_sub, n_cores, n_groups, TPU_LANES)[:, 0, :, :].transpose(1, 0, 2)
+    )
+    t_lens_pad = pad_axis(tile_counts, 0, t_pad, 0).reshape(n_groups, TPU_LANES)
+    g_max = jnp.max(t_lens_pad, axis=1)
+    g_max_p = pad_axis(g_max, 0, g_pad, 0)
+    r_slice = min(r_buf, 2048)
+    sp_words = r_slice * TPU_LANES
+
+    @pl.kernel(
+        out_type=(
+            jax.ShapeDtypeStruct((out_grp_len,), jnp.int32),
+            jax.ShapeDtypeStruct((out_grp_len,), jnp.int32),
+        ),
+        mesh=mesh,
+        scratch_types=dict(
+            dk_sp=pltpu.VMEM_SHARED((sp_words,), jnp.int32),
+            fid_sp=pltpu.VMEM_SHARED((sp_words,), jnp.int32),
+            cur_v=pltpu.VMEM((TPU_LANES,), jnp.int32),
+            lt_v=pltpu.VMEM((blk,), jnp.int32),
+            dk_v=pltpu.VMEM((blk,), jnp.int32),
+            fid_v=pltpu.VMEM((blk,), jnp.int32),
+            pos_v=pltpu.VMEM((blk,), jnp.int32),
+            sgs_v=pltpu.VMEM((n_sub,), jnp.int32),
+            sgl_v=pltpu.VMEM((n_sub,), jnp.int32),
+            gmax_v=pltpu.VMEM((g_pad,), jnp.int32),
+            sem=pltpu.SemaphoreType.DMA,
+        ),
+        name="splatax_sc_isect_spmem_group_scatter",
+    )
+    def _pass2b_kern(
+        clt_h,
+        cdk_h,
+        cfid_h,
+        sgs_h,
+        sgl_h,
+        slo_h,
+        gmax_h,
+        out_dk,
+        out_fid,
+        dk_sp,
+        fid_sp,
+        cur_v,
+        lt_v,
+        dk_v,
+        fid_v,
+        pos_v,
+        sgs_v,
+        sgl_v,
+        gmax_v,
+        sem,
+    ):
+        cid = jax.lax.axis_index("core")
+        sid = jax.lax.axis_index("subcore")
+        pltpu.async_copy(gmax_h, gmax_v, sem).wait()
+        sid_v = jnp.full((8,), sid, dtype=jnp.int32)
+
+        @plsc.parallel_loop(cid, n_groups, n_cores)
+        def _(g):
+            gm = plsc.load_gather(gmax_v, [jnp.full((8,), g, dtype=jnp.int32)])[0]
+            eff_gm = jnp.minimum(gm, jnp.int32(r_buf))
+            n_slices = (eff_gm + jnp.int32(r_slice - 1)) // jnp.int32(r_slice)
+
+            def _do_g():
+                c0 = pltpu.async_copy(sgs_h.at[g], sgs_v, sem)
+                c1 = pltpu.async_copy(sgl_h.at[g], sgl_v, sem)
+                c0.wait()
+                c1.wait()
+                my_start = plsc.load_gather(sgs_v, [sid_v])[0]
+                my_len = plsc.load_gather(sgl_v, [sid_v])[0]
+                n_full_b = my_len // jnp.int32(blk)
+                rem_len = my_len - n_full_b * jnp.int32(blk)
+
+                def _slice_loop(s, _):
+                    r_lo = s * jnp.int32(r_slice)
+                    r_hi = r_lo + jnp.int32(r_slice)
+                    pltpu.async_copy(slo_h.at[g, sid], cur_v, sem).wait()
+
+                    def _proc_chunk(base_off, n_valid8):
+                        sl = pl.ds(base_off, blk)
+                        r0 = pltpu.async_copy(clt_h.at[sl], lt_v, sem)
+                        r1 = pltpu.async_copy(cdk_h.at[sl], dk_v, sem)
+                        r2 = pltpu.async_copy(cfid_h.at[sl], fid_v, sem)
+                        r0.wait()
+                        r1.wait()
+                        r2.wait()
+
+                        def _a8(i, _):
+                            s8 = pl.ds(i * 8, 8)
+                            lt8 = lt_v[s8]
+                            m8 = (lt8 >= jnp.int32(0)) & ((i * jnp.int32(8)) < n_valid8)
+                            t8 = jnp.where(m8, lt8, jnp.int32(0))
+                            occ8, last8 = plsc.scan_count(t8, mask=m8)
+                            base8 = plsc.load_gather(cur_v, [t8], mask=m8)
+                            k8 = base8 + (occ8 - jnp.int32(1))
+                            in_s = m8 & (k8 >= r_lo) & (k8 < r_hi)
+                            pos_v[s8] = jnp.where(
+                                in_s,
+                                (k8 - r_lo) * jnp.int32(TPU_LANES) + t8,
+                                jnp.int32(sp_words),
+                            )
+                            plsc.store_scatter(cur_v, [t8], base8 + occ8, mask=last8)
+                            return None
+
+                        jax.lax.fori_loop(0, blk // 8, _a8, None)
+                        idx = plsc.Indices(pos_v, ignored_value=sp_words)
+                        w0 = pltpu.async_copy(dk_v, dk_sp.at[idx], sem)
+                        w1 = pltpu.async_copy(fid_v, fid_sp.at[idx], sem)
+                        w0.wait()
+                        w1.wait()
+
+                    def _fb(b, _):
+                        _proc_chunk(my_start + b * jnp.int32(blk), jnp.int32(blk))
+                        return None
+
+                    jax.lax.fori_loop(0, n_full_b, _fb, None)
+                    jax.lax.cond(
+                        rem_len > jnp.int32(0),
+                        lambda: _proc_chunk(my_start + n_full_b * jnp.int32(blk), rem_len),
+                        lambda: None,
+                    )
+
+                    plsc.subcore_barrier()
+                    act_rows = jnp.minimum(eff_gm - r_lo, jnp.int32(r_slice))
+                    act_row_blks = (act_rows + jnp.int32(7)) // jnp.int32(8)
+                    g_base = (g * jnp.int32(r_buf) + r_lo) * jnp.int32(TPU_LANES)
+
+                    @plsc.parallel_loop(sid, act_row_blks, n_sub)
+                    def _(rb):
+                        sp_sl = pl.ds(rb * 1024, 1024)
+                        dst_sl = pl.ds(g_base + rb * 1024, 1024)
+                        w0 = pltpu.async_copy(dk_sp.at[sp_sl], out_dk.at[dst_sl], sem)
+                        w1 = pltpu.async_copy(fid_sp.at[sp_sl], out_fid.at[dst_sl], sem)
+                        w0.wait()
+                        w1.wait()
+
+                    plsc.subcore_barrier()
+                    return None
+
+                jax.lax.fori_loop(0, n_slices, _slice_loop, None)
+
+            jax.lax.cond(n_slices > jnp.int32(0), _do_g, lambda: None)
+
+    dk_grp_1d, fid_grp_1d = _pass2b_kern(
+        c_lt, c_dk, c_fid, s_grp_start, s_grp_len, s_local_off, g_max_p
+    )
+    dk_grp = dk_grp_1d.reshape(n_groups, r_buf, TPU_LANES)
+    fid_grp = fid_grp_1d.reshape(n_groups, r_buf, TPU_LANES)
+
+    # Stage 3: TensorCore 128-tile parallel adaptive hierarchical vertical bitonic sort + transpose.
+    need_b = (g_max + jnp.int32(TPU_LANES - 1)) // jnp.int32(TPU_LANES)
+    max_nb = r_buf // TPU_LANES
+    nb_pow2 = jnp.where(need_b <= 0, jnp.int32(0), jnp.int32(1))
+    p2 = 1
+    while p2 < max_nb:
+        nb_pow2 = jnp.where(need_b > p2, jnp.int32(p2 * 2), nb_pow2)
+        p2 *= 2
+    nb_pow2 = jnp.minimum(nb_pow2, jnp.int32(max_nb))
+    tl_8 = jnp.broadcast_to(t_lens_pad[:, None, :], (n_groups, TPU_SUBLANES, TPU_LANES))
+
+    def _sort_tc_kern(nb_smem, dk_ref, fid_ref, tl_ref, out_fid_tile, k_vm, v_vm, out_t_vm, tl_vm, sem):
+        g = pl.program_id(0)
+        n_b = nb_smem[g]
+
+        def do_group():
+            pltpu.async_copy(tl_ref.at[g], tl_vm, sem).wait()
+            tl_row = tl_vm[0:1, :]
+            r_idx128 = jnp.arange(TPU_LANES, dtype=jnp.int32)[:, None]
+
+            def load_and_sort_blk(b, _):
+                sl = pl.ds(b * TPU_LANES, TPU_LANES)
+                c0 = pltpu.make_async_copy(dk_ref.at[g, sl], k_vm.at[sl], sem)
+                c1 = pltpu.make_async_copy(fid_ref.at[g, sl], v_vm.at[sl], sem)
+                c0.start()
+                c1.start()
+                c0.wait()
+                c1.wait()
+                valid = (b * jnp.int32(TPU_LANES) + r_idx128) < tl_row
+                k0 = jnp.where(valid, k_vm[sl], jnp.int32(0x7FFFFFFF))
+                v0 = jnp.where(valid, v_vm[sl], jnp.int32(0x7FFFFFFF))
+                ks, vs = _bitonic_sort_128_axis0(k0, v0, (b & 1) == 0)
+                k_vm[sl] = ks
+                v_vm[sl] = vs
+                return None
+
+            jax.lax.fori_loop(0, n_b, load_and_sort_blk, None)
+
+            def merge_cond(stage_b):
+                return stage_b <= n_b
+
+            def merge_body(stage_b):
+                def jb_cond(jb):
+                    return jb >= 1
+
+                def jb_body(jb):
+                    def swap_pair(b, _):
+                        def do_pair():
+                            asc = (b & stage_b) == 0
+                            sl0 = pl.ds(b * TPU_LANES, TPU_LANES)
+                            sl1 = pl.ds((b + jb) * TPU_LANES, TPU_LANES)
+                            k0, v0 = k_vm[sl0], v_vm[sl0]
+                            k1, v1 = k_vm[sl1], v_vm[sl1]
+                            gt = (k0 > k1) | ((k0 == k1) & (v0 > v1))
+                            lt = (k0 < k1) | ((k0 == k1) & (v0 < v1))
+                            sw = (asc & gt) | ((~asc) & lt)
+                            k_vm[sl0] = jnp.where(sw, k1, k0)
+                            v_vm[sl0] = jnp.where(sw, v1, v0)
+                            k_vm[sl1] = jnp.where(sw, k0, k1)
+                            v_vm[sl1] = jnp.where(sw, v0, v1)
+
+                        jax.lax.cond((b & jb) == 0, do_pair, lambda: None)
+                        return None
+
+                    jax.lax.fori_loop(0, n_b, swap_pair, None)
+                    return jb >> jnp.int32(1)
+
+                jax.lax.while_loop(jb_cond, jb_body, stage_b >> jnp.int32(1))
+
+                def merge_blk(b, _):
+                    sl = pl.ds(b * TPU_LANES, TPU_LANES)
+                    km, vm = _bitonic_merge_128_axis0(k_vm[sl], v_vm[sl], (b & stage_b) == 0)
+                    k_vm[sl] = km
+                    v_vm[sl] = vm
+                    return None
+
+                jax.lax.fori_loop(0, n_b, merge_blk, None)
+                return stage_b << jnp.int32(1)
+
+            jax.lax.while_loop(merge_cond, merge_body, jnp.int32(2))
+
+            def store_blk(b, _):
+                sl = pl.ds(b * TPU_LANES, TPU_LANES)
+                out_t_vm[...] = v_vm[sl].T
+                pltpu.async_copy(out_t_vm, out_fid_tile.at[g, :, sl], sem).wait()
+                return None
+
+            jax.lax.fori_loop(0, n_b, store_blk, None)
+
+        jax.lax.cond(n_b > 0, do_group, lambda: None)
+
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(n_groups,),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 3,
+        out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        scratch_shapes=[
+            pltpu.VMEM((r_buf, TPU_LANES), jnp.int32),
+            pltpu.VMEM((r_buf, TPU_LANES), jnp.int32),
+            pltpu.VMEM((TPU_LANES, TPU_LANES), jnp.int32),
+            pltpu.VMEM((TPU_SUBLANES, TPU_LANES), jnp.int32),
+            pltpu.SemaphoreType.DMA,
+        ],
+    )
+    (sorted_fid_tile,) = pallas_tpu_call(
+        _sort_tc_kern,
+        out_shape=(jax.ShapeDtypeStruct((n_groups, TPU_LANES, r_buf), jnp.int32),),
+        grid_spec=grid_spec,
+        dimension_semantics=("parallel",),
+        name="splatax_tc_hier_bitonic_sort",
+    )(nb_pow2, dk_grp, fid_grp, tl_8)
+
+    # Stage 4: Direct SparseCore tile-walk tight gather (zero expand_segment_ids_diff!).
+    # Keeps tile_starts / tile_ends (and multi-image tile_key LUT) in local VMEM, precomputes
+    # per-block [t0, t1] bounds via tiny O(n_blks) searchsorted, fast-paths single-tile blocks,
+    # and runs an adaptive [t0, t1] binary search only on boundary-crossing blocks.
+    sf_1d = sorted_fid_tile.reshape(-1)
+    sf_len = int(sf_1d.shape[0])
+    n_tot_b = alloc_pad // blk
+    nb_pad = align_up(n_tot_b, 8)
+    t_starts_p = pad_axis(tile_starts, 0, t_pad, 0)
+    t_ends_p = pad_axis(tile_ends, 0, t_pad, 0x7FFFFFFF)
+    pc_eff = jnp.minimum(pair_count, jnp.int32(alloc))
+    pc_8 = jnp.broadcast_to(pc_eff.reshape(1), (8,))
+    ar_blk_in = jnp.arange(blk, dtype=jnp.int32)
+    b_starts = jnp.arange(nb_pad, dtype=jnp.int32) * jnp.int32(blk)
+    blk_t0 = jnp.minimum(
+        jnp.searchsorted(tile_ends, b_starts, side="right"), jnp.int32(total_tiles - 1)
+    )
+    blk_t1 = jnp.minimum(
+        jnp.searchsorted(tile_ends, b_starts + jnp.int32(blk - 1), side="right"),
+        jnp.int32(total_tiles - 1),
+    )
+    multi_img = total_tiles != num_tiles_per_img
+    if multi_img:
+        t_ar = jnp.arange(total_tiles, dtype=jnp.int32)
+        img_q = (t_ar // jnp.int32(num_tiles_per_img)).astype(jnp.uint32)
+        loc_t = (t_ar - img_q.astype(jnp.int32) * jnp.int32(num_tiles_per_img)).astype(jnp.uint32)
+        tk_lut_u32 = (img_q << jnp.uint32(tile_n_bits)) | loc_t
+        tk_lut_p = pad_axis(
+            jax.lax.bitcast_convert_type(tk_lut_u32, jnp.int32), 0, t_pad, -1
+        )
+    else:
+        tk_lut_p = pad_axis(jnp.arange(total_tiles, dtype=jnp.int32), 0, t_pad, -1)
+
+    blk_tail = 8192
+    @pl.kernel(
+        out_type=(
+            jax.ShapeDtypeStruct((alloc_pad,), jnp.int32),
+            jax.ShapeDtypeStruct((alloc_pad,), jnp.int32),
+        ),
+        mesh=mesh,
+        scratch_types=dict(
+            ts_v=pltpu.VMEM((t_pad,), jnp.int32),
+            te_v=pltpu.VMEM((t_pad,), jnp.int32),
+            lut_v=pltpu.VMEM((t_pad,), jnp.int32),
+            ar_v=pltpu.VMEM((blk,), jnp.int32),
+            src_v=pltpu.VMEM((blk,), jnp.int32),
+            tmp_v=pltpu.VMEM((blk + 8,), jnp.int32),
+            tk_v=pltpu.VMEM((blk,), jnp.int32),
+            fid_v=pltpu.VMEM((blk,), jnp.int32),
+            tail_v=pltpu.VMEM((blk_tail,), jnp.int32),
+            bt0_v=pltpu.VMEM((8,), jnp.int32),
+            bt1_v=pltpu.VMEM((8,), jnp.int32),
+            pc_v=pltpu.VMEM((8,), jnp.int32),
+            sem=pltpu.SemaphoreType.DMA,
+        ),
+        name="splatax_sc_isect_tight_gather",
+    )
+    def _tight_kern(
+        sf_hbm,
+        ts_hbm,
+        te_hbm,
+        lut_hbm,
+        ar_hbm,
+        bt0_hbm,
+        bt1_hbm,
+        pc_hbm,
+        out_tk,
+        out_fid,
+        ts_v,
+        te_v,
+        lut_v,
+        ar_v,
+        src_v,
+        tmp_v,
+        tk_v,
+        fid_v,
+        tail_v,
+        bt0_v,
+        bt1_v,
+        pc_v,
+        sem,
+    ):
+        wid = jax.lax.axis_index("core") * mesh.num_subcores + jax.lax.axis_index("subcore")
+        c0 = pltpu.async_copy(ts_hbm, ts_v, sem)
+        c1 = pltpu.async_copy(te_hbm, te_v, sem)
+        c2 = pltpu.async_copy(lut_hbm, lut_v, sem)
+        c3 = pltpu.async_copy(ar_hbm, ar_v, sem)
+        c4 = pltpu.async_copy(pc_hbm, pc_v, sem)
+        c0.wait()
+        c1.wait()
+        c2.wait()
+        c3.wait()
+        c4.wait()
+        pc_s = pc_v[...][0]
+        n_act_b = (pc_s + jnp.int32(blk - 1)) // jnp.int32(blk)
+
+        @plsc.parallel_loop(wid, n_act_b, n_workers)
+        def _(b):
+            base_slot = b * jnp.int32(blk)
+            sl = pl.ds(base_slot, blk)
+            b_al = b & jnp.int32(-8)
+            r0 = pltpu.async_copy(bt0_hbm.at[pl.ds(b_al, 8)], bt0_v, sem)
+            r1 = pltpu.async_copy(bt1_hbm.at[pl.ds(b_al, 8)], bt1_v, sem)
+            r0.wait()
+            r1.wait()
+            b_off = jnp.full((8,), b - b_al, dtype=jnp.int32)
+            t0_v = plsc.load_gather(bt0_v, [b_off])
+            t1_v = plsc.load_gather(bt1_v, [b_off])
+            t0_s = t0_v[0]
+            t1_s = t1_v[0]
+
+            def do_single_tile():
+                ts_s = plsc.load_gather(ts_v, [t0_v])[0]
+                tk_s = plsc.load_gather(lut_v, [t0_v])[0] if multi_img else t0_s
+                t_off = t0_s * jnp.int32(r_buf)
+                k0 = base_slot - ts_s
+                src0 = t_off + k0
+                src_al = src0 & jnp.int32(-8)
+                sh = src0 - src_al
+                can_contig = (
+                    (k0 >= jnp.int32(0))
+                    & ((k0 + jnp.int32(blk)) <= jnp.int32(r_buf))
+                    & ((src_al + jnp.int32(blk + 8)) <= jnp.int32(sf_len))
+                )
+
+                def _contig_read():
+                    pltpu.async_copy(sf_hbm.at[pl.ds(src_al, blk + 8)], tmp_v, sem).wait()
+
+                    def _g8(i, _):
+                        s8 = pl.ds(i * 8, 8)
+                        ar8 = ar_v[s8]
+                        slots8 = base_slot + ar8
+                        valid8 = slots8 < pc_s
+                        raw8 = plsc.load_gather(tmp_v, [sh + ar8])
+                        fid_v[s8] = jnp.where(valid8, raw8, jnp.int32(-1))
+                        tk_v[s8] = jnp.where(valid8, tk_s, jnp.int32(-1))
+                        return None
+
+                    jax.lax.fori_loop(0, blk // 8, _g8, None)
+
+                def _indirect_read():
+                    def _f8(i, _):
+                        s8 = pl.ds(i * 8, 8)
+                        slots8 = base_slot + ar_v[s8]
+                        valid8 = slots8 < pc_s
+                        k8 = slots8 - ts_s
+                        ok8 = valid8 & (k8 >= 0) & (k8 < jnp.int32(r_buf))
+                        src_v[s8] = jnp.where(ok8, t_off + k8, jnp.int32(sf_len))
+                        tk_v[s8] = jnp.where(valid8, tk_s, jnp.int32(-1))
+                        return None
+
+                    jax.lax.fori_loop(0, blk // 8, _f8, None)
+                    fid_v[...] = jnp.full((blk,), -1, jnp.int32)
+                    pltpu.async_copy(
+                        sf_hbm.at[plsc.Indices(src_v, ignored_value=sf_len)], fid_v, sem
+                    ).wait()
+
+                jax.lax.cond(can_contig, _contig_read, _indirect_read)
+
+            def do_multi_tile():
+                hi_init = jnp.minimum(t1_s + jnp.int32(1), jnp.int32(total_tiles))
+                span_init = jnp.maximum(hi_init - t0_s, jnp.int32(1))
+
+                def _f8(i, _):
+                    s8 = pl.ds(i * 8, 8)
+                    slots8 = base_slot + ar_v[s8]
+                    lo8 = jnp.full((8,), t0_s, dtype=jnp.int32)
+                    hi8 = jnp.full((8,), hi_init, dtype=jnp.int32)
+
+                    def bcond(state):
+                        _, _, rem = state
+                        return rem > jnp.int32(0)
+
+                    def bstep(state):
+                        lo, hi, rem = state
+                        act = lo < hi
+                        m = (lo + hi) >> jnp.int32(1)
+                        e = plsc.load_gather(te_v, [jnp.minimum(m, jnp.int32(t_pad - 1))])
+                        go_r = act & (e <= slots8)
+                        go_l = act & (~go_r)
+                        return (
+                            jnp.where(go_r, m + jnp.int32(1), lo),
+                            jnp.where(go_l, m, hi),
+                            rem >> jnp.int32(1),
+                        )
+
+                    lo8, _, _ = jax.lax.while_loop(bcond, bstep, (lo8, hi8, span_init))
+                    valid8 = slots8 < pc_s
+                    t8 = jnp.minimum(lo8, jnp.int32(total_tiles - 1))
+                    ts8 = plsc.load_gather(ts_v, [t8], mask=valid8)
+                    tk8 = plsc.load_gather(lut_v, [t8], mask=valid8) if multi_img else t8
+                    k8 = slots8 - ts8
+                    ok8 = valid8 & (k8 >= 0) & (k8 < jnp.int32(r_buf))
+                    src_v[s8] = jnp.where(ok8, t8 * jnp.int32(r_buf) + k8, jnp.int32(sf_len))
+                    tk_v[s8] = jnp.where(valid8, tk8, jnp.int32(-1))
+                    return None
+
+                jax.lax.fori_loop(0, blk // 8, _f8, None)
+                fid_v[...] = jnp.full((blk,), -1, jnp.int32)
+                pltpu.async_copy(
+                    sf_hbm.at[plsc.Indices(src_v, ignored_value=sf_len)], fid_v, sem
+                ).wait()
+
+            jax.lax.cond(t0_s == t1_s, do_single_tile, do_multi_tile)
+            w0 = pltpu.async_copy(tk_v, out_tk.at[sl], sem)
+            w1 = pltpu.async_copy(fid_v, out_fid.at[sl], sem)
+            w0.wait()
+            w1.wait()
+
+        # Fill inactive tail blocks with exact sentinels (0xFFFFFFFF / -1) using bulk 32 KB DMAs.
+        tk_v[...] = jnp.full((blk,), -1, jnp.int32)
+        b_tail_al = jnp.minimum(((n_act_b + jnp.int32(7)) // jnp.int32(8)) * jnp.int32(8), jnp.int32(n_tot_b))
+
+        @plsc.parallel_loop(n_act_b + wid, b_tail_al, n_workers)
+        def _(b):
+            sl = pl.ds(b * blk, blk)
+            w0 = pltpu.async_copy(tk_v, out_tk.at[sl], sem)
+            w1 = pltpu.async_copy(tk_v, out_fid.at[sl], sem)
+            w0.wait()
+            w1.wait()
+
+        n_big_start = b_tail_al // jnp.int32(8)
+        n_big_end = jnp.int32(n_tot_b // 8)
+        tail_v[...] = jnp.full((blk_tail,), -1, jnp.int32)
+
+        @plsc.parallel_loop(n_big_start + wid, n_big_end, n_workers)
+        def _(tb_i):
+            sl = pl.ds(tb_i * blk_tail, blk_tail)
+            w0 = pltpu.async_copy(tail_v, out_tk.at[sl], sem)
+            w1 = pltpu.async_copy(tail_v, out_fid.at[sl], sem)
+            w0.wait()
+            w1.wait()
+
+        b_rem_start = jnp.maximum(b_tail_al, n_big_end * jnp.int32(8))
+
+        @plsc.parallel_loop(b_rem_start + wid, n_tot_b, n_workers)
+        def _(b):
+            sl = pl.ds(b * blk, blk)
+            w0 = pltpu.async_copy(tk_v, out_tk.at[sl], sem)
+            w1 = pltpu.async_copy(tk_v, out_fid.at[sl], sem)
+            w0.wait()
+            w1.wait()
+
+    o_tk_i32, o_fid_raw = _tight_kern(
+        sf_1d, t_starts_p, t_ends_p, tk_lut_p, ar_blk_in, blk_t0, blk_t1, pc_8
+    )
+    sorted_tk = jax.lax.bitcast_convert_type(o_tk_i32[:alloc], jnp.uint32)
+    sorted_fid = o_fid_raw[:alloc]
+    return sorted_tk, sorted_fid, pc_eff
+
+
+def tpu_interpret_enabled() -> bool:
+    """Return True when CPU interpret-mode emulation of Mosaic TPU kernels is opted in."""
+    return os.environ.get("SPLATAX_TPU_INTERPRET", "").lower() in ("1", "true", "yes")
+
+
+def use_tpu_interpret() -> bool:
+    """Whether ``pallas_tpu_call`` should run through ``pltpu.InterpretParams``."""
+    return jax.default_backend() != "tpu" and tpu_interpret_enabled()
+
+
+def ceil_div(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def align_up(n: int, multiple: int) -> int:
+    return ((n + multiple - 1) // multiple) * multiple
+
+
+def pad_axis(x: Array, axis: int, target: int, value: float | int = 0) -> Array:
+    """Pad ``x`` on the right of ``axis`` up to ``target`` (no-op if already ``target``)."""
+    cur = int(x.shape[axis])
+    if cur == target:
+        return x
+    if cur > target:
+        raise ValueError(f"Cannot pad axis {axis} of length {cur} to smaller target {target}")
+    pad_width = [(0, 0)] * x.ndim
+    pad_width[axis] = (0, target - cur)
+    return jnp.pad(x, pad_width, constant_values=jnp.asarray(value, dtype=x.dtype))
+
+
+def pallas_tpu_call(
+    kernel: Callable[..., Any],
+    *,
+    out_shape: Any,
+    grid_spec: pltpu.PrefetchScalarGridSpec | None = None,
+    grid: Sequence[int] | None = None,
+    in_specs: Any = pl.no_block_spec,
+    out_specs: Any = pl.no_block_spec,
+    scratch_shapes: Any = (),
+    dimension_semantics: Sequence[str] | None = None,
+    vmem_limit_bytes: int | None = None,
+    name: str | None = None,
+) -> Callable[..., Any]:
+    """Build a Mosaic TPU ``pallas_call`` with automatic interpret-mode support on non-TPU hosts."""
+    interpret: Any = pltpu.InterpretParams() if use_tpu_interpret() else False
+    compiler_params = pltpu.CompilerParams(
+        dimension_semantics=tuple(dimension_semantics) if dimension_semantics is not None else None,
+        vmem_limit_bytes=vmem_limit_bytes,
+    )
+    kwargs: dict[str, Any] = {
+        "out_shape": out_shape,
+        "compiler_params": compiler_params,
+        "interpret": interpret,
+    }
+    if name is not None:
+        kwargs["name"] = name
+    if grid_spec is not None:
+        kwargs["grid_spec"] = grid_spec
+    else:
+        if grid is not None:
+            kwargs["grid"] = tuple(grid)
+        kwargs["in_specs"] = in_specs
+        kwargs["out_specs"] = out_specs
+        if scratch_shapes:
+            kwargs["scratch_shapes"] = scratch_shapes
+    return pl.pallas_call(kernel, **kwargs)
+
+
+def prefix_prod_axis0(x: Array) -> tuple[Array, Array]:
+    """Hillis-Steele parallel prefix product along axis 0 for a 2D VMEM tile ``[N, M]``.
+
+    Uses sublane ``pltpu.roll`` for strides < 8 and sublane-aligned ``concatenate`` slicing for
+    strides >= 8 so Mosaic TPU lowers purely to vertical VPU operations with zero cross-lane
+    shuffles, reduced VPU FLOPs, and exact FP32 arithmetic.
+
+    Returns:
+        ``(excl_prod, inc_prod)``, each of shape ``[N, M]``.
+    """
+    n = int(x.shape[0])
+    idx = jnp.arange(n, dtype=jnp.int32)[:, None]
+    ones = jnp.ones_like(x)
+    p = x
+    step = 1
+    while step < n:
+        if step >= TPU_SUBLANES and (n % TPU_SUBLANES) == 0:
+            p = jnp.concatenate([p[:step, :], p[step:, :] * p[: n - step, :]], axis=0)
+        else:
+            shifted = jnp.where(idx >= step, pltpu.roll(p, step, axis=0), ones)
+            p = p * shifted
+        step *= 2
+    excl = jnp.where(idx > 0, pltpu.roll(p, 1, axis=0), ones)
+    return excl, p
+
+
+def suffix_prod_axis0(x: Array) -> Array:
+    """Hillis-Steele inclusive suffix product along axis 0 for a 2D VMEM tile ``[N, M]``.
+
+    ``out[k, :] = prod_{j=k}^{N-1} x[j, :]``.
+    """
+    n = int(x.shape[0])
+    idx = jnp.arange(n, dtype=jnp.int32)[:, None]
+    ones = jnp.ones_like(x)
+    p = x
+    step = 1
+    while step < n:
+        if step >= TPU_SUBLANES and (n % TPU_SUBLANES) == 0:
+            p = jnp.concatenate([p[: n - step, :] * p[step:, :], p[n - step :, :]], axis=0)
+        else:
+            shifted = jnp.where(idx < n - step, pltpu.roll(p, n - step, axis=0), ones)
+            p = p * shifted
+        step *= 2
+    return p
+
+
+def suffix_excl_sum_axis0(x: Array) -> tuple[Array, Array]:
+    """Hillis-Steele exclusive suffix sum along axis 0 for a 2D VMEM tile ``[N, M]``.
+
+    Returns:
+        ``(excl_suffix_sum, total_sum_row0)`` where ``excl_suffix_sum[k, :] = sum_{j=k+1}^{N-1} x[j, :]``
+        and ``total_sum_row0`` has shape ``[1, M]`` holding ``sum_{j=0}^{N-1} x[j, :]``.
+    """
+    n = int(x.shape[0])
+    idx = jnp.arange(n, dtype=jnp.int32)[:, None]
+    zeros = jnp.zeros_like(x)
+    s = x
+    step = 1
+    while step < n:
+        if step >= TPU_SUBLANES and (n % TPU_SUBLANES) == 0:
+            s = jnp.concatenate([s[: n - step, :] + s[step:, :], s[n - step :, :]], axis=0)
+        else:
+            shifted = jnp.where(idx < n - step, pltpu.roll(s, n - step, axis=0), zeros)
+            s = s + shifted
+        step *= 2
+    excl = jnp.where(idx < n - 1, pltpu.roll(s, n - 1, axis=0), zeros)
+    return excl, s[0:1, :]

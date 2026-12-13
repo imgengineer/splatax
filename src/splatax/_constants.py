@@ -35,15 +35,15 @@ SH_C4_3B: float = 2.007139630671868
 SH_C4_4A: float = 1.984313483298443
 SH_C4_4B: float = 1.006230589874905
 
-# Backend selection priority: Pallas Mosaic GPU (sm_90+) -> CuTe DSL -> pure JAX.
-# Pallas Mosaic GPU and CuTe DSL are each complete, standalone GPU backends; under
-# SPLATAX_BACKEND=auto, backend selection is strictly mutually exclusive (no cross-GPU
-# per-op fallback):
-#   SPLATAX_BACKEND=auto   (default): Pallas Mosaic GPU exclusively on Hopper/Blackwell (sm_90+),
-#                                     CuTe DSL exclusively on pre-Hopper GPUs, else pure JAX
-#   SPLATAX_BACKEND=pallas : force Pallas Mosaic GPU kernels (errors if Pallas GPU unavailable)
-#   SPLATAX_BACKEND=cute   : force CuTe DSL GPU kernels (errors if CUDA/CUTLASS unavailable)
-#   SPLATAX_BACKEND=jax    : force pure-JAX reference implementation everywhere
+# Backend selection priority: Pallas Mosaic GPU (sm_90+) / Pallas Mosaic TPU -> CuTe DSL -> pure JAX.
+# Under SPLATAX_BACKEND=auto, backend selection is strictly mutually exclusive:
+#   SPLATAX_BACKEND=auto       (default): Pallas Mosaic GPU on Hopper/Blackwell (sm_90+),
+#                                         Pallas Mosaic TPU on TPU (v5e/v6e),
+#                                         CuTe DSL on pre-Hopper GPUs, else pure JAX
+#   SPLATAX_BACKEND=pallas     : force Pallas (Mosaic GPU on GPU, Mosaic TPU on TPU)
+#   SPLATAX_BACKEND=pallas_tpu : force Pallas Mosaic TPU kernels (errors if unavailable)
+#   SPLATAX_BACKEND=cute       : force CuTe DSL GPU kernels (errors if CUDA/CUTLASS unavailable)
+#   SPLATAX_BACKEND=jax        : force pure-JAX reference implementation everywhere
 DEFAULT_BACKEND_ENV = "SPLATAX_BACKEND"
 
 

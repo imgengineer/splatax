@@ -102,19 +102,68 @@ def _pallas_available() -> bool:
     return True
 
 
+@functools.cache
+def _mosaic_tpu_importable() -> bool:
+    try:
+        from jax.pallas import tpu as pltpu  # noqa: F401
+    except ImportError:
+        try:
+            from jax.experimental.pallas import tpu as pltpu  # noqa: F401
+        except ImportError:
+            return False
+    return True
+
+
+def _pallas_tpu_available() -> bool:
+    from .pallas.tpu._common import tpu_interpret_enabled
+
+    if jax.default_backend() != "tpu" and not tpu_interpret_enabled():
+        return False
+    return _mosaic_tpu_importable()
+
+
 def _use_pallas(dtype=jnp.float32) -> bool:
+    backend = get_backend()
+    if backend in ("jax", "cute", "pallas_tpu"):
+        return False
+    if backend == "pallas":
+        if _pallas_available():
+            return dtype == jnp.float32
+        if _pallas_tpu_available():
+            return False
+        raise RuntimeError(
+            "SPLATAX_BACKEND=pallas requested, but neither Pallas GPU nor Pallas TPU is available"
+        )
+    if backend != "auto":
+        raise ValueError(
+            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'pallas', "
+            "'pallas_tpu', 'cute', 'jax'."
+        )
+    return _pallas_available() and dtype == jnp.float32
+
+
+def _use_pallas_tpu(dtype=jnp.float32) -> bool:
     backend = get_backend()
     if backend in ("jax", "cute"):
         return False
+    if backend == "pallas_tpu":
+        if not _pallas_tpu_available():
+            raise RuntimeError("SPLATAX_BACKEND=pallas_tpu requested, but Pallas TPU is unavailable")
+        return dtype == jnp.float32
     if backend == "pallas":
-        if not _pallas_available():
-            raise RuntimeError("SPLATAX_BACKEND=pallas requested, but Pallas GPU is unavailable")
+        if _pallas_available():
+            return False
+        if not _pallas_tpu_available():
+            raise RuntimeError(
+                "SPLATAX_BACKEND=pallas requested, but neither Pallas GPU nor Pallas TPU is available"
+            )
         return dtype == jnp.float32
     if backend != "auto":
         raise ValueError(
-            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'pallas', 'cute', 'jax'."
+            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'pallas', "
+            "'pallas_tpu', 'cute', 'jax'."
         )
-    return _pallas_available() and dtype == jnp.float32
+    return (not _pallas_available()) and _pallas_tpu_available() and dtype == jnp.float32
 
 
 def _require_deterministic_fallback(op: str) -> None:
@@ -124,14 +173,14 @@ def _require_deterministic_fallback(op: str) -> None:
     """
     if _use_cute() or jax.default_backend() != "cpu":
         raise NotImplementedError(
-            f"{op}(deterministic=True) needs the Pallas backend (float32 on an sm_90+ GPU) or "
-            "the pure JAX backend on CPU"
+            f"{op}(deterministic=True) needs the Pallas backend (float32 on an sm_90+ GPU or TPU) "
+            "or the pure JAX backend on CPU"
         )
 
 
 def _use_cute(dtype=jnp.float32) -> bool:
     backend = get_backend()
-    if backend in ("jax", "pallas"):
+    if backend in ("jax", "pallas", "pallas_tpu"):
         return False
     if backend == "cute":
         if not _cute_available():
@@ -139,13 +188,19 @@ def _use_cute(dtype=jnp.float32) -> bool:
         return dtype == jnp.float32
     if backend != "auto":
         raise ValueError(
-            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'pallas', 'cute', 'jax'."
+            f"Unknown SPLATAX_BACKEND={backend!r}; expected one of 'auto', 'pallas', "
+            "'pallas_tpu', 'cute', 'jax'."
         )
     # Backend-level mutual exclusion: when Pallas Mosaic GPU is available (Hopper/Blackwell
     # sm_90+), auto selects Pallas exclusively across the entire operator set without per-op
     # fallback to CuTe DSL. CuTe DSL is selected only when Pallas is unavailable (e.g. pre-Hopper
     # GPUs) or when SPLATAX_BACKEND=cute is explicitly requested.
-    return (not _pallas_available()) and _cute_available() and dtype == jnp.float32
+    return (
+        (not _pallas_available())
+        and (not _pallas_tpu_available())
+        and _cute_available()
+        and dtype == jnp.float32
+    )
 
 
 # Feature availability flags matching gsplat
@@ -410,6 +465,23 @@ def spherical_harmonics(
             active_degree=_active_sh_degree,
             shn_v_gate=_shn_v_gate,
         )
+    if _use_pallas_tpu(means.dtype) and sh_dtype_ok and sh_supported and not _defer_bwd:
+        from .pallas.tpu.sh import spherical_harmonics_tpu
+
+        return spherical_harmonics_tpu(
+            degrees_to_use,
+            means,
+            viewmats,
+            coeffs_arg,
+            masks=masks,
+            batch_ids=batch_ids,
+            camera_ids=camera_ids,
+            gaussian_ids=gaussian_ids,
+            viewmats_rs=viewmats_rs,
+            clamp_rgb=clamp_rgb,
+            skip_shN_grad=_skip_shN_grad,
+            compute_cam_grad=_compute_cam_grad,
+        )
     if _use_cute(means.dtype) and sh_dtype_ok and sh_supported:
         from .kernels.sh import spherical_harmonics_cute
 
@@ -658,6 +730,28 @@ def fully_fused_projection(
         raise ValueError("_defer_activation_bwd is only supported on the Pallas backend")
     if _packed_slots is not None:
         raise ValueError("_packed_slots is only supported on the Pallas backend")
+    if _use_pallas_tpu(means.dtype) and proj_base_supported:
+        from .pallas.tpu.projection import fully_fused_projection_tpu
+
+        return fully_fused_projection_tpu(
+            means,
+            covars,
+            quats,
+            scales,
+            viewmats,
+            Ks,
+            width,
+            height,
+            eps2d=eps2d,
+            near_plane=near_plane,
+            far_plane=far_plane,
+            radius_clip=radius_clip,
+            calc_compensations=calc_compensations,
+            camera_model=camera_model,
+            opacities=opacities,
+            compute_cam_grad=_compute_cam_grad,
+            packed=packed,
+        )
     if _use_cute(means.dtype) and proj_base_supported:
         from .kernels.projection import fully_fused_projection_cute
 
@@ -1230,6 +1324,32 @@ def isect_tiles(
         if _return_det_perm:
             out = (*out, perm)
         return (*out, comp) if _return_compact_vis else out
+    if _use_pallas_tpu(depths.dtype):
+        from .pallas.tpu.isect import isect_tiles_tpu
+
+        res = isect_tiles_tpu(
+            means2d,
+            radii,
+            depths,
+            tile_size,
+            tile_width,
+            tile_height,
+            sort=sort,
+            segmented=segmented,
+            packed=packed,
+            n_images=n_images,
+            image_ids=image_ids,
+            gaussian_ids=gaussian_ids,
+            conics=conics,
+            opacities=opacities,
+            max_isects=max_isects,
+            return_pair_count=_return_pair_count,
+            return_overflow=_return_overflow,
+        )
+        out = tuple(res)
+        if _return_det_perm:
+            out = (*out, None)
+        return (*out, None) if _return_compact_vis else out
     if _use_cute(depths.dtype):
         from .kernels.isect import isect_tiles_cute
 
@@ -1435,6 +1555,12 @@ def isect_offset_encode(
         from .pallas.isect import isect_offset_encode_pallas
 
         return isect_offset_encode_pallas(
+            isect_ids, n_images, tile_width, tile_height, pair_count=_pair_count
+        )
+    if _use_pallas_tpu(jnp.float32):
+        from .pallas.tpu.isect import isect_offset_encode_tpu
+
+        return isect_offset_encode_tpu(
             isect_ids, n_images, tile_width, tile_height, pair_count=_pair_count
         )
     if _use_cute(jnp.float32):
@@ -1713,6 +1839,27 @@ def rasterize_to_pixels(
         )
     if _mask_sh_grad or _pack_sh3 is not None:
         raise ValueError("_mask_sh_grad and _pack_sh3 are only supported on the Pallas backend")
+    if _use_pallas_tpu(colors.dtype) and tile_size <= 16 and cdim <= 64:
+        from .pallas.tpu.rasterize import rasterize_3dgs_tpu
+
+        return rasterize_3dgs_tpu(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            image_width,
+            image_height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+            backgrounds=backgrounds,
+            masks=masks,
+            absgrad=absgrad,
+            absgrad_carrier=absgrad_carrier,
+            pair_count=_pair_count,
+            has_alpha_grad=_has_alpha_grad,
+            deterministic=deterministic,
+        )
     if deterministic:
         _require_deterministic_fallback("rasterize_to_pixels")
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
@@ -3246,6 +3393,10 @@ def adam(
         from .pallas.selective_adam import selective_adam_pallas
 
         return selective_adam_pallas(param, param_grad, exp_avg, exp_avg_sq, valid, lr, b1, b2, eps)
+    if _use_pallas_tpu(param.dtype):
+        from .pallas.tpu.selective_adam import selective_adam_tpu
+
+        return selective_adam_tpu(param, param_grad, exp_avg, exp_avg_sq, valid, lr, b1, b2, eps)
     if _use_cute(param.dtype):
         from .kernels.selective_adam import selective_adam_cute
 
