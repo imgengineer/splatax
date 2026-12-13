@@ -33,7 +33,7 @@ def _grid_sample_2d_border(grid: Array, coords: Array, align_corners: bool = Tru
     Returns:
         ``(N, C)`` interpolated features.
     """
-    _, C, H, W = grid.shape
+    _, _C, H, W = grid.shape
     plane = grid[0]  # (C, H, W)
     x = coords[..., 0]
     y = coords[..., 1]
@@ -70,7 +70,7 @@ def _grid_sample_2d_border(grid: Array, coords: Array, align_corners: bool = Tru
 
 def _grid_sample_3d_border(grid: Array, coords: Array, align_corners: bool = True) -> Array:
     """Exact differentiable trilinear grid_sample with ``padding_mode='border'``."""
-    _, C, D, H, W = grid.shape
+    _, _C, D, H, W = grid.shape
     vol = jnp.transpose(grid[0], (1, 2, 3, 0))  # (D, H, W, C)
     x, y, z = coords[..., 0], coords[..., 1], coords[..., 2]
     if align_corners:

@@ -344,15 +344,11 @@ def build_compiled_train_step(
             if fused6_backend == "cute":
                 from ..kernels.selective_adam import (
                     prep_scales_opacities_cute as _prep_fn,
-                )
-                from ..kernels.selective_adam import (
                     selective_adam_trainer_tail_cute as _tail_fn,
                 )
             else:
                 from ..pallas.selective_adam import (
                     prep_scales_opacities_pallas as _prep_fn,
-                )
-                from ..pallas.selective_adam import (
                     selective_adam_trainer_tail_pallas as _tail_fn,
                 )
 

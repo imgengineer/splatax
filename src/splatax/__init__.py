@@ -43,11 +43,7 @@ from ._lidar import (
     RowOffsetStructuredSpinningLidarModelParameters,
     RowOffsetStructuredSpinningLidarModelParametersExt,
     SpinningDirection,
-)
-from ._lidar import (
     compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
-)
-from ._lidar import (
     compute_tiling as compute_lidar_tiling,
 )
 from ._ops import (

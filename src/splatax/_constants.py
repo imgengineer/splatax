@@ -14,6 +14,26 @@ GAUSSIAN_EXTEND: float = 3.33
 FILTER_INV_SQUARE_2DGS: float = 2.0
 ANGLE_TO_PIXEL_SCALING_FACTOR: float = 1024.0
 SH_C0: float = 0.28209479177387814
+# Real spherical harmonics (SH) basis constants (degrees 1..4)
+SH_C1: float = 0.48860251190292
+SH_C2_0: float = 1.092548430592079
+SH_C2_2: float = 0.9461746957575601
+SH_C2_2B: float = 0.3153915652525201
+SH_C2_4: float = 0.5462742152960395
+SH_C3_0: float = -0.5900435899266435
+SH_C3_1: float = 1.445305721320277
+SH_C3_2A: float = -2.285228997322329
+SH_C3_2B: float = 0.4570457994644658
+SH_C3_3A: float = 1.865881662950577
+SH_C3_3B: float = 1.119528997770346
+SH_C4_0: float = 0.6258357354491763
+SH_C4_1: float = -1.770130769779931
+SH_C4_2A: float = 3.31161143515146
+SH_C4_2B: float = 0.47308734787878
+SH_C4_3A: float = -4.683325804901025
+SH_C4_3B: float = 2.007139630671868
+SH_C4_4A: float = 1.984313483298443
+SH_C4_4B: float = 1.006230589874905
 
 # Backend selection priority: Pallas Mosaic GPU (sm_90+) -> CuTe DSL -> pure JAX.
 # Pallas Mosaic GPU and CuTe DSL are each complete, standalone GPU backends; under

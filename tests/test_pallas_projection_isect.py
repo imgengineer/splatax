@@ -1,0 +1,1104 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for Pallas projection, radix sort, tile intersection, SH, and projection Adam."""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+import splatax._ops as ops
+from _pallas_helpers import _backend_env, _make_scene, _rel_l2
+from splatax.training import TrainConfig, Trainer, create_splats_from_points
+
+
+@pytest.mark.gpu
+def test_trainer_conic_vjp_thin_gaussian():
+    """Check cancellation along the long axis against a float64 inverse VJP."""
+    from splatax.pallas.projection import fully_fused_projection_pallas
+
+    means = jnp.array([[0.0, 0.0, 1.0]], jnp.float32)
+    quats = jnp.array([[1.0, 0.0, 0.0, 0.0]], jnp.float32)
+    scales = jnp.array([[0.5, 1e-5, 0.01]], jnp.float32)
+    rot = np.array([[0.8, -0.6], [0.6, 0.8]], dtype=np.float32)
+    vm = jnp.eye(4, dtype=jnp.float32).at[:2, :2].set(rot)
+    k = jnp.array([[1024, 0, 64], [0, 1024, 64], [0, 0, 1]], jnp.float32)
+
+    def project(q, s):
+        return fully_fused_projection_pallas(
+            means,
+            None,
+            q,
+            s,
+            vm[None],
+            k[None],
+            128,
+            128,
+            compute_cam_grad=False,
+            visible_only=True,
+        )[3][0, 0]
+
+    c, pullback = jax.vjp(project, quats, scales)
+    # Use the saved FP32 conic so the reference isolates backward rounding.
+    conic = np.asarray(c, np.float64)[[0, 1, 1, 2]].reshape(2, 2)
+    assert np.linalg.cond(conic) > 1e5
+    jac = 1024 * rot.astype(np.float64)
+    sx, sy, _ = np.asarray(scales[0], np.float64)
+    for xy in (np.float32(0.48), np.nextafter(np.float32(0.48), np.float32(1.0))):
+        g = np.array([[0.64, xy], [xy, 0.36]], np.float32)
+        dq, ds = pullback(jnp.array([g[0, 0], 2 * xy, g[1, 1]], jnp.float32))
+        v = -jac.T @ (conic @ g @ conic) @ jac
+        # At identity, only the z quaternion component rotates the projected axes.
+        np.testing.assert_allclose(ds[0], [2 * sx * v[0, 0], 2 * sy * v[1, 1], 0], atol=1e-6)
+        np.testing.assert_allclose(dq[0], [0, 0, 0, 4 * (sx**2 - sy**2) * v[0, 1]], atol=1e-6)
+
+
+@pytest.mark.gpu
+def test_trainer_projection_activations():
+    """The fused projection must hand the same values and activated-space VJP to Adam."""
+    from splatax.pallas.projection import fully_fused_projection_pallas
+    from splatax.pallas.selective_adam import prep_scales_opacities_pallas
+
+    means, quats, scales, _, _, vm, ks, _ = _make_scene(seed=83, n=131, c=1)
+    means = means.at[::7, 2].set(-1.0)
+    means = means.at[5].set(jnp.array([100.0, 100.0, 2.0], jnp.float32))  # outside frustum
+    log_scales = jnp.log(scales)
+    logits = jnp.linspace(-6.0, 5.0, len(means), dtype=jnp.float32)
+    # Straddle the 1/255 cull threshold and exercise both sigmoid branches.
+    cutoff = -np.log(254.0)
+    logits = logits.at[1:5].set(
+        jnp.array([cutoff - 1e-4, cutoff + 1e-4, -100.0, 100.0], jnp.float32)
+    )
+
+    def run(fused):
+        def loss(m, q, s, op):
+            rad, xy, z, con, projected_op = fully_fused_projection_pallas(
+                m,
+                None,
+                q,
+                s,
+                vm,
+                ks,
+                96,
+                80,
+                opacities=op,
+                compute_cam_grad=False,
+                defer_activation_bwd=fused,
+            )
+            opacity = projected_op if fused else op[None]
+            opacity = jnp.where(jnp.all(rad > 0, axis=-1), opacity, 0.0)
+            values = (xy, z, con, opacity)
+            return sum(jnp.sum(v) for v in values), (rad, *values)
+
+        raw = (log_scales, logits)
+        inputs = raw if fused else prep_scales_opacities_pallas(*raw)
+        return jax.value_and_grad(loss, argnums=(0, 1, 2, 3), has_aux=True)(means, quats, *inputs)
+
+    expected = run(False)
+    actual = run(True)
+    assert jnp.any(expected[1][2]) and jnp.any(expected[1][3])
+    for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(np.asarray(x).view(np.uint32), np.asarray(y).view(np.uint32))
+
+    # Also verify calc_compensations=True with defer_activation_bwd=True (antialiased training).
+    def run_aa(fused):
+        def loss_aa(m, q, s, op):
+            rad, xy, z, con, comp_or_op = fully_fused_projection_pallas(
+                m,
+                None,
+                q,
+                s,
+                vm,
+                ks,
+                96,
+                80,
+                opacities=op,
+                calc_compensations=True,
+                compute_cam_grad=False,
+                defer_activation_bwd=fused,
+            )
+            opacity = comp_or_op if fused else op[None] * comp_or_op
+            opacity = jnp.where(jnp.all(rad > 0, axis=-1), opacity, 0.0)
+            values = (xy, z, con, opacity)
+            return sum(jnp.sum(v) for v in values), (rad, *values)
+
+        raw = (log_scales, logits)
+        inputs = raw if fused else prep_scales_opacities_pallas(*raw)
+        return jax.value_and_grad(loss_aa, argnums=(0, 1, 2, 3), has_aux=True)(
+            means, quats, *inputs
+        )
+
+    expected_aa = run_aa(False)
+    actual_aa = run_aa(True)
+    assert jnp.any(expected_aa[1][2]) and jnp.any(expected_aa[1][3])
+    for x, y in zip(jax.tree.leaves(actual_aa), jax.tree.leaves(expected_aa), strict=True):
+        np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-6, equal_nan=False)
+    # Dense fused projection zeros culled opacities (behind camera, out of frustum, low opacity).
+    rad_raw, _, _, _, op_raw = fully_fused_projection_pallas(
+        means,
+        None,
+        quats,
+        log_scales,
+        vm,
+        ks,
+        96,
+        80,
+        opacities=logits,
+        compute_cam_grad=False,
+        visible_only=False,
+        defer_activation_bwd=True,
+    )
+    culled = ~jnp.all(rad_raw > 0, axis=-1)
+    assert bool(culled[0, 0]) and bool(culled[0, 1]) and bool(culled[0, 5])
+    np.testing.assert_array_equal(np.asarray(op_raw[culled]), 0.0)
+
+
+@pytest.mark.gpu
+def test_trainer_visible_only_projection(monkeypatch):
+    """Poison culled rows: neither compact rasterization nor the Adam tail may use them."""
+    from collections import OrderedDict
+
+    from splatax.pallas import _mgpu, isect, projection, rasterize, sh
+    from splatax.training import trainer
+
+    pts, _, _, _, _, vm, ks, _ = _make_scene(seed=91, n=97, c=1)
+    pts = pts.at[::3, 2].set(-1.0)
+    colors = jnp.full_like(pts, 0.5)
+    target = jnp.full((1, 80, 96, 3), 0.25, jnp.float32)
+    orig_fwd = projection._proj_3dgs_fwd_pallas
+    orig_bwd = projection._proj_3dgs_bwd_pallas
+    calls = []
+    orig_sh = sh._sh_dense_fwd_coalesced_pallas
+    orig_pack = rasterize._pack_aos_3dgs_pallas
+    orig_raster = rasterize._backward_3dgs_pallas
+    fused = []
+
+    def poison(x, radii):
+        visible = jnp.all(radii.reshape(-1, 2) > 0, axis=1)
+        return jnp.where(visible[:, None], x.reshape(len(visible), -1), jnp.nan).reshape(-1)
+
+    def fwd(*args, **kwargs):
+        rad, xy, z, con, comp, *rest = orig_fwd(*args, **kwargs)
+        fused.append(kwargs["fuse_activations"])
+        if kwargs.get("visible_only"):
+            calls.append("fwd")
+            return rad, poison(xy, rad), poison(z, rad), poison(con, rad), poison(comp, rad), *rest
+        return rad, xy, z, con, comp, *rest
+
+    def bwd(*args, **kwargs):
+        result = orig_bwd(*args, **kwargs)
+        fused.append(kwargs["fuse_activations"])
+        if kwargs.get("adam") is not None:
+            calls.append("adam")
+            # Only d(means) is a partially written gradient; the rest is live state.
+            return poison(result[0], args[6]), *result[1:]
+        gm, gq, gs, gcov, gvm, *rest = result
+        if kwargs.get("visible_only"):
+            calls.append("bwd")
+            rad = args[6]
+            return poison(gm, rad), poison(gq, rad), poison(gs, rad), gcov, gvm, *rest
+        return gm, gq, gs, gcov, gvm, *rest
+
+    def sh_fwd(*args, **kwargs):
+        rgb = orig_sh(*args, **kwargs)
+        if kwargs["visible_only"]:
+            calls.append("sh")
+            return poison(rgb, args[4])
+        return rgb
+
+    def pack(*args, **kwargs):
+        if kwargs.get("sh3") is not None:
+            calls.append("pack_sh3")
+        return orig_pack(*args, **kwargs)
+
+    def raster_bwd(*args, **kwargs):
+        if kwargs["mask_sh_grad"]:
+            calls.append("mask")
+        return orig_raster(*args, **kwargs)
+
+    def run(
+        scale_reg=0.0,
+        opacity_reg=0.0,
+        antialiased=False,
+        absgrad=False,
+        strategy="default",
+    ):
+        monkeypatch.setattr(trainer, "_SHARED_JIT_STEP_CACHE", OrderedDict())
+        cfg = TrainConfig(
+            strategy=strategy,
+            use_bucketing=True,
+            bucket_min_size=65_536,
+            scale_reg=scale_reg,
+            opacity_reg=opacity_reg,
+            antialiased=antialiased,
+            absgrad=absgrad,
+        )
+        scene = create_splats_from_points(pts, colors)
+        sh0 = scene.splats["sh0"]
+        sh0.set_value(sh0.get_value().at[1::2, :, 0].set(-3.0))  # clamp red for half the rows
+        tr = Trainer(scene, cfg)
+        losses = [
+            tr.train_step(i, view, ks, target)["loss"]
+            for i, view in enumerate((vm, vm.at[0, 0, 3].set(1.5)))
+        ]
+        assert set(fused) == {True}
+        fused.clear()
+        b = tr._bucket
+        return losses, b["params"], b["exp_avgs"], b["exp_avg_sqs"], b["grad2d"], b["count"]
+
+    with _backend_env("pallas"):
+        monkeypatch.setattr(projection, "_proj_3dgs_fwd_pallas", fwd)
+        monkeypatch.setattr(projection, "_proj_3dgs_bwd_pallas", bwd)
+        monkeypatch.setattr(sh, "_sh_dense_fwd_coalesced_pallas", sh_fwd)
+        monkeypatch.setattr(rasterize, "_pack_aos_3dgs_pallas", pack)
+        monkeypatch.setattr(rasterize, "_backward_3dgs_pallas", raster_bwd)
+        cases = [
+            dict(),
+            dict(scale_reg=0.01, opacity_reg=0.01),
+            dict(strategy="mcmc", scale_reg=0.01, opacity_reg=0.01),
+            dict(antialiased=True),
+            dict(antialiased=True, scale_reg=0.01, opacity_reg=0.01),
+            dict(absgrad=True),
+            dict(absgrad=True, antialiased=True, scale_reg=0.01, opacity_reg=0.01),
+        ]
+        refs = []
+        for kw in cases:
+            refs.append(run(**kw))
+            assert not calls  # dense depth sort
+        monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 65_536)
+        paths = ("pack_sh3", "sh") if _mgpu._is_blackwell() else ("sh",)
+        for path in paths:
+            with monkeypatch.context() as m:
+                if path == "sh":
+                    m.setattr(_mgpu, "_is_blackwell", lambda: False)
+                out = run()
+            assert set(calls) == {"fwd", "adam", path, "mask"}
+            for actual, expected in zip(
+                jax.tree.leaves(out), jax.tree.leaves(refs[0]), strict=True
+            ):
+                np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-6, equal_nan=False)
+            calls.clear()
+        expected_path = "pack_sh3" if _mgpu._is_blackwell() else "sh"
+        for kw, ref in zip(cases[1:], refs[1:], strict=True):
+            out = run(**kw)
+            assert set(calls) == {"fwd", "adam", expected_path, "mask"}
+            for actual, expected in zip(jax.tree.leaves(out), jax.tree.leaves(ref), strict=True):
+                np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-6, equal_nan=False)
+            calls.clear()
+
+
+@pytest.mark.gpu
+def test_trainer_compact_sh3_records():
+    """Every live AoS field must match separate SH + packing, including gid and cull extents."""
+    from splatax.pallas.rasterize import _pack_aos_3dgs_pallas
+
+    n = 269
+    xyz, _, _, op, coeffs, vm, _, _ = _make_scene(seed=123, n=n, c=1)
+    vm = vm.at[0, 0, 3].set(0.25)
+    xyz = xyz.at[-1].set(jnp.array([-0.25, 0.0, 0.0]))  # zero-length direction
+    sh0 = coeffs[:, :1].at[::2, 0, 0].set(-4.0)
+    shn = coeffs[:, 1:]
+    xy = xyz[:, :2].reshape(-1)
+    con = jnp.tile(jnp.array([0.5, 0.125, 0.75], jnp.float32), n)
+
+    @jax.jit
+    def run(degree, count):
+        ids = jnp.arange(n - 1, -1, -1, dtype=jnp.int32)
+        ids = jnp.where(jnp.arange(n) < count, ids, -1)
+        rgb = ops.spherical_harmonics(
+            3, xyz, vm, (sh0, shn), clamp_rgb=True, _defer_bwd=True, _active_sh_degree=degree
+        )
+
+        def pack(colors, sh3=None):
+            return _pack_aos_3dgs_pallas(
+                xy,
+                con,
+                colors.reshape(-1),
+                op,
+                m_count=n,
+                cdim=3,
+                aos_stride=12,
+                vis_order_1d=ids,
+                vis_count_1d=count.reshape(1),
+                gid_slot=9,
+                sh3=sh3,
+            ).reshape(n, 12)
+
+        return pack(rgb), pack(
+            sh0, (xyz.reshape(-1), vm.reshape(-1), shn.reshape(-1), degree.reshape(1))
+        )
+
+    with _backend_env("pallas"):
+        for degree in range(4):
+            for count in (0, 1, 257, n):
+                ref, got = run(jnp.int32(degree), jnp.int32(count))
+                np.testing.assert_array_equal(
+                    np.asarray(got[:count]).view(np.uint32), np.asarray(ref[:count]).view(np.uint32)
+                )
+
+    with _backend_env("jax"), pytest.raises(ValueError, match="Pallas backend"):
+        ops.rasterize_to_pixels(
+            xyz[None, :4, :2],
+            con.reshape(1, n, 3)[:, :4],
+            sh0[None, :4, 0],
+            op[None, :4],
+            16,
+            16,
+            16,
+            jnp.zeros((1, 1, 1), jnp.int32),
+            jnp.zeros((0,), jnp.int32),
+            _pack_sh3=(
+                xyz[:4].reshape(-1),
+                vm.reshape(-1),
+                shn[:4].reshape(-1),
+                jnp.array([3], jnp.int32),
+            ),
+        )
+
+
+@pytest.mark.gpu
+def test_trainer_projection_adam(monkeypatch):
+    """Compare both complete steps on identical raster cotangents, including visible padding."""
+    from splatax.pallas import isect, projection, rasterize
+    from splatax.training._step import build_compiled_train_step
+    from splatax.training.trainer import _make_pure_render_splats_fn
+
+    n, cap = 259, 269  # partial last CTA; even the padding projects into the image
+    xyz, q, s, _, sh, vm, ks, _ = _make_scene(seed=119, n=cap, c=1)
+    params = {
+        "quats": q,
+        "shN": sh[:, 1:],
+        "opacities": jnp.zeros((cap,), jnp.float32),
+        "scales": jnp.log(s),
+        "sh0": sh[:, :1],
+        "means": xyz.at[:n:7, 2].set(-1.0),
+    }
+    m = {k: jnp.full_like(x, 0.03).at[2].set(0.0) for k, x in params.items()}
+    v = {k: jnp.full_like(x, 0.01).at[2].set(0.0) for k, x in params.items()}
+    # A single zero-state component in an otherwise nonzero vector must stay untouched.
+    for state in (m, v):
+        state["quats"] = state["quats"].at[1, 0].set(0.0)
+    rates = jnp.array([0.007, 0.001, 0.05, 0.003, 0.002, 0.0001], jnp.float32)
+    target = jnp.full((1, 80, 96, 3), 0.4, jnp.float32)
+    calls = []
+    orig_bwd = projection._proj_3dgs_bwd_pallas
+
+    def bwd(*args, **kw):
+        calls.append(kw.get("adam") is not None)
+        return orig_bwd(*args, **kw)
+
+    def raster_grads(*args, **kw):
+        # Avoid the order dependence of FP32 atomics; rows 1 and 2 have no cotangents.
+        assert kw["mask_sh_grad"]
+        g = jnp.linspace(-0.03, 0.03, cap * 3, dtype=jnp.float32).at[3:9].set(0.0)
+        return g[: cap * 2].at[2:6].set(0.0), g, g, g[:cap], g[:1], g[:1]
+
+    monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1)
+    monkeypatch.setattr(projection, "_proj_3dgs_bwd_pallas", bwd)
+    monkeypatch.setattr(rasterize, "_backward_3dgs_pallas", raster_grads)
+    render = _make_pure_render_splats_fn(
+        mode="3dgs",
+        packed=False,
+        absgrad=False,
+        tile_size=16,
+        antialiased=False,
+        deterministic=False,
+        near_plane=None,
+        far_plane=None,
+        visible_only_projection=True,
+    )
+
+    def original(**kw):
+        kw.pop("_projection_grad_carriers")
+        return render(**kw)
+
+    def run(fn):
+        step = build_compiled_train_step(
+            render_splats_fn=fn,
+            is_2dgs=False,
+            cap=cap,
+            c=1,
+            height=80,
+            width=96,
+            sh_degree=3,
+            ssim_lambda=0.2,
+            opacity_reg=0.0,
+            scale_reg=0.0,
+            update_default_stats=True,
+            need_radii_stat=True,
+            use_g2d_grad=False,
+            is_bucketed=True,
+            fused6_backend="pallas",
+            opt_hparams=tuple((k, 0.83, 0.97, 1e-7) for k in params),
+            max_isects=65536,
+            fuse_projection_activations=True,
+        )
+        stats = [jnp.zeros(cap, jnp.float32) for _ in range(3)]
+        inputs = jax.tree.map(lambda x: x.copy(), (params, m, v))
+        return step(*inputs, rates, vm, ks, target, *stats, jnp.int32(n))
+
+    with _backend_env("pallas"):
+        expected, actual = run(original), run(render)
+    assert calls == [False, True]
+    for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(np.asarray(x).view(np.uint32), np.asarray(y).view(np.uint32))
+    for k in ("scales", "quats"):
+        assert jnp.any(actual[1][k][1] != params[k][1])
+        for old, new in zip((params, m, v), actual[1:4], strict=True):
+            np.testing.assert_array_equal(new[k][2], old[k][2])
+            np.testing.assert_array_equal(new[k][:n:7], old[k][:n:7])
+            np.testing.assert_array_equal(new[k][n:], old[k][n:])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "scale_reg,opacity_reg,antialiased,absgrad",
+    [
+        (0.01, 0.01, False, False),
+        (0.01, 0.01, True, False),
+        (0.0, 0.0, False, True),
+        (0.01, 0.01, True, True),
+    ],
+    ids=["reg", "reg+aa", "absgrad", "reg+aa+absgrad"],
+)
+def test_trainer_projection_adam_extended(
+    monkeypatch, scale_reg, opacity_reg, antialiased, absgrad
+):
+    """Verify fused projection Adam + compact_vis + mask_sh_grad across reg, AA, and absgrad."""
+    from splatax.pallas import isect, projection, rasterize
+    from splatax.training._step import build_compiled_train_step
+    from splatax.training.trainer import _make_pure_render_splats_fn
+
+    n, cap = 259, 269
+    xyz, q, s, _, sh, vm, ks, _ = _make_scene(seed=127, n=cap, c=1)
+    params = {
+        "quats": q,
+        "shN": sh[:, 1:],
+        "opacities": jnp.linspace(-1.5, 1.5, cap, dtype=jnp.float32),
+        "scales": jnp.log(s),
+        "sh0": jnp.abs(sh[:, :1]) + 1.0,
+        "means": xyz.at[:n:7, 2].set(-1.0),
+    }
+    m = {k: jnp.full_like(x, 0.02).at[2].set(0.0) for k, x in params.items()}
+    v = {k: jnp.full_like(x, 0.01).at[2].set(0.0) for k, x in params.items()}
+    rates = jnp.array([0.007, 0.001, 0.05, 0.003, 0.002, 0.0001], jnp.float32)
+    target = jnp.full((1, 80, 96, 3), 0.4, jnp.float32)
+    calls = []
+    orig_bwd = projection._proj_3dgs_bwd_pallas
+
+    def bwd(*args, **kw):
+        calls.append(kw.get("adam") is not None)
+        return orig_bwd(*args, **kw)
+
+    def raster_grads(*args, **kw):
+        g = jnp.linspace(-0.03, 0.03, cap * 3, dtype=jnp.float32).at[3:9].set(0.0)
+        gm = g[: cap * 2].at[2:6].set(0.0)
+        gop = g[:cap].at[1:3].set(0.0)
+        # Keep invisible rows strictly zero on gop, matching dense rasterizer zeroing.
+        gop = jnp.where(jnp.arange(cap) % 7 == 0, 0.0, gop)
+        gop = jnp.where(jnp.arange(cap) >= n, 0.0, gop)
+        gabs = jnp.abs(gm) * 1.5 if kw["compute_absgrad"] else g[:1]
+        return gm, g, g, gop, g[:1], gabs
+
+    monkeypatch.setattr(projection, "_proj_3dgs_bwd_pallas", bwd)
+    monkeypatch.setattr(rasterize, "_backward_3dgs_pallas", raster_grads)
+
+    def run(fast: bool):
+        with monkeypatch.context() as mp:
+            mp.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1 if fast else 1_000_000)
+            render = _make_pure_render_splats_fn(
+                mode="3dgs",
+                packed=False,
+                absgrad=absgrad,
+                tile_size=16,
+                antialiased=antialiased,
+                deterministic=False,
+                near_plane=None,
+                far_plane=None,
+                visible_only_projection=fast,
+            )
+            step = build_compiled_train_step(
+                render_splats_fn=render,
+                is_2dgs=False,
+                cap=cap,
+                c=1,
+                height=80,
+                width=96,
+                sh_degree=3,
+                ssim_lambda=0.2,
+                opacity_reg=opacity_reg,
+                scale_reg=scale_reg,
+                update_default_stats=True,
+                need_radii_stat=True,
+                use_g2d_grad=False,
+                is_bucketed=True,
+                fused6_backend="pallas",
+                opt_hparams=tuple((k, 0.83, 0.97, 1e-7) for k in params),
+                max_isects=65536,
+                fuse_projection_activations=fast,
+                antialiased=antialiased,
+                absgrad=absgrad,
+            )
+            stats = [jnp.zeros(cap, jnp.float32) for _ in range(3)]
+            inputs = jax.tree.map(lambda x: x.copy(), (params, m, v))
+            return step(*inputs, rates, vm, ks, target, *stats, jnp.int32(n))
+
+    with _backend_env("pallas"):
+        expected, actual = run(False), run(True)
+    assert calls == [False, True]
+    for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_allclose(x, y, rtol=1e-4, atol=1e-6, equal_nan=False)
+    # Padding rows [n, cap) must remain untouched even when scale_reg/opacity_reg > 0.
+    for k in ("scales", "quats", "opacities"):
+        for old, new in zip((params, m, v), actual[1:4], strict=True):
+            np.testing.assert_array_equal(new[k][n:], old[k][n:])
+    if scale_reg > 0.0:
+        # Invisible active rows (:n:7) must still move for scales due to scale_reg.
+        assert jnp.any(actual[1]["scales"][:n:7] != params["scales"][:n:7])
+        # Invisible active rows must NOT move for quats.
+        np.testing.assert_array_equal(actual[1]["quats"][:n:7], params["quats"][:n:7])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["cute", "pallas"])
+def test_compute_cam_grad_false_parity(backend: str):
+    """_compute_cam_grad=False preserves all param grads and zeroes viewmats grad."""
+    w, h = 80, 64
+    for c in (1, 2):
+        means, quats, scales, _opa, sh_c, viewmats, Ks, _bg = _make_scene(seed=7 + c, n=96, c=c)
+        masks = jnp.ones((c, 96), dtype=jnp.bool_)
+
+        def _proj_loss(m, q, s, vm, *, ccg: bool):
+            rad, m2d, dep, con, _ = ops.fully_fused_projection(
+                m,
+                None,
+                q,
+                s,
+                vm,
+                Ks,
+                w,
+                h,
+                _compute_cam_grad=ccg,
+            )
+            msk = jnp.all(rad > 0, axis=-1)
+            return jnp.sum(
+                jnp.where(msk[..., None], m2d * 0.1 + con[..., :2] * 0.2, 0.0)
+            ) + jnp.sum(jnp.where(msk, dep * 0.05, 0.0))
+
+        def _proj2d_loss(m, q, s, vm, *, ccg: bool):
+            rad, m2d, dep, rt, nor = ops.fully_fused_projection_2dgs(
+                m,
+                q,
+                s,
+                vm,
+                Ks,
+                w,
+                h,
+                _compute_cam_grad=ccg,
+            )
+            msk = jnp.all(rad > 0, axis=-1)
+            return (
+                jnp.sum(jnp.where(msk[..., None], m2d * 0.1, 0.0))
+                + jnp.sum(jnp.where(msk, dep * 0.05, 0.0))
+                + jnp.sum(jnp.where(msk[..., None, None], rt * 0.03, 0.0))
+                + jnp.sum(jnp.where(msk[..., None], nor * 0.07, 0.0))
+            )
+
+        with _backend_env(backend):
+            gm_t, gq_t, gs_t, gvm_t = jax.grad(
+                lambda m, q, s, vm: _proj_loss(m, q, s, vm, ccg=True), argnums=(0, 1, 2, 3)
+            )(means, quats, scales, viewmats)
+            gm_f, gq_f, gs_f, gvm_f = jax.grad(
+                lambda m, q, s, vm: _proj_loss(m, q, s, vm, ccg=False), argnums=(0, 1, 2, 3)
+            )(means, quats, scales, viewmats)
+            assert float(jnp.max(jnp.abs(gvm_t))) > 0.0
+            assert float(jnp.max(jnp.abs(gvm_f))) == 0.0
+            assert float(jnp.max(jnp.abs(gm_t - gm_f))) < 1e-5
+            assert float(jnp.max(jnp.abs(gq_t - gq_f))) < 1e-5
+            assert float(jnp.max(jnp.abs(gs_t - gs_f))) < 1e-5
+
+            gm2_t, gq2_t, gs2_t, gvm2_t = jax.grad(
+                lambda m, q, s, vm: _proj2d_loss(m, q, s, vm, ccg=True), argnums=(0, 1, 2, 3)
+            )(means, quats, scales, viewmats)
+            gm2_f, gq2_f, gs2_f, gvm2_f = jax.grad(
+                lambda m, q, s, vm: _proj2d_loss(m, q, s, vm, ccg=False), argnums=(0, 1, 2, 3)
+            )(means, quats, scales, viewmats)
+            assert float(jnp.max(jnp.abs(gvm2_t))) > 0.0
+            assert float(jnp.max(jnp.abs(gvm2_f))) == 0.0
+            assert float(jnp.max(jnp.abs(gm2_t - gm2_f))) < 1e-5
+            assert float(jnp.max(jnp.abs(gq2_t - gq2_f))) < 1e-5
+            assert float(jnp.max(jnp.abs(gs2_t - gs2_f))) < 1e-5
+
+            for deg in (0, 3):
+                for split in (False, True):
+                    c_arg = (sh_c[:, :1, :], sh_c[:, 1:, :]) if split else sh_c
+
+                    def _sh_loss(m, vm, coef, *, _d=deg, ccg: bool):
+                        out = ops.spherical_harmonics(
+                            _d,
+                            m,
+                            vm,
+                            coef,
+                            masks=masks,
+                            clamp_rgb=True,
+                            _compute_cam_grad=ccg,
+                        )
+                        return jnp.sum(out * 0.25)
+
+                    g_t = jax.grad(lambda m, vm, coef: _sh_loss(m, vm, coef, ccg=True), (0, 1, 2))(
+                        means, viewmats, c_arg
+                    )
+                    g_f = jax.grad(lambda m, vm, coef: _sh_loss(m, vm, coef, ccg=False), (0, 1, 2))(
+                        means, viewmats, c_arg
+                    )
+                    assert float(jnp.max(jnp.abs(g_f[1]))) == 0.0
+                    assert float(jnp.max(jnp.abs(g_t[0] - g_f[0]))) < 1e-5
+                    if split:
+                        assert float(jnp.max(jnp.abs(g_t[2][0] - g_f[2][0]))) < 1e-5
+                        assert float(jnp.max(jnp.abs(g_t[2][1] - g_f[2][1]))) < 1e-5
+                    else:
+                        assert float(jnp.max(jnp.abs(g_t[2] - g_f[2]))) < 1e-5
+
+
+@pytest.mark.gpu
+def test_pallas_radix_sort_all_bit_widths():
+    """Pallas radix sort matches CuTe bit-for-bit across 1/2/3-pass tile counts, empty, and ties."""
+    from splatax.kernels.isect import isect_tiles_cute
+    from splatax.pallas.isect import isect_tiles_pallas
+
+    rng = np.random.default_rng(701)
+    ts = 16
+
+    # Empty intersection case (cnt == 0)
+    m_empty = jnp.zeros((1, 16, 2), dtype=jnp.float32)
+    r_empty = jnp.zeros((1, 16, 2), dtype=jnp.int32)
+    d_empty = jnp.ones((1, 16), dtype=jnp.float32)
+    c_e = jax.jit(lambda: isect_tiles_cute(m_empty, r_empty, d_empty, ts, 8, 8))()
+    p_e = jax.jit(lambda: isect_tiles_pallas(m_empty, r_empty, d_empty, ts, 8, 8))()
+    for a, b in zip(c_e, p_e, strict=True):
+        assert np.array_equal(np.asarray(a), np.asarray(b))
+
+    m_count = 128
+    for tw, th in ((2, 1), (8, 8), (16, 16), (60, 60), (256, 256), (500, 400)):
+        w_px, h_px = tw * ts, th * ts
+        m2d_np = np.stack([rng.uniform(0, w_px, m_count), rng.uniform(0, h_px, m_count)], axis=-1)[
+            None
+        ].astype(np.float32)
+        # Inject duplicate coordinates and duplicate depths to stress tie stability.
+        m2d_np[0, :16] = m2d_np[0, 0]
+        dep_np = rng.uniform(0.5, 20.0, size=(1, m_count)).astype(np.float32)
+        dep_np[0, :32] = 2.5
+        rad = jnp.full((1, m_count, 2), 18, dtype=jnp.int32)
+        m2d = jnp.asarray(m2d_np)
+        dep = jnp.asarray(dep_np)
+        c_res = jax.jit(
+            lambda m=m2d, r=rad, d=dep, x=tw, y=th: isect_tiles_cute(m, r, d, ts, x, y)
+        )()
+        p_res = jax.jit(
+            lambda m=m2d, r=rad, d=dep, x=tw, y=th: isect_tiles_pallas(m, r, d, ts, x, y)
+        )()
+        for ca, pa in zip(c_res, p_res, strict=True):
+            assert np.array_equal(np.asarray(ca), np.asarray(pa))
+
+
+@pytest.mark.gpu
+def test_isect_inline_footprint_parity(monkeypatch):
+    """3x3 inline tile-footprint encoding, SMEM coalesced emit, and iota radix sort must be bit-exact."""
+    from splatax.pallas import isect
+
+    rng = np.random.default_rng(2026)
+    n = 4_321  # non-multiple of 256 / 2048 so partial tail CTAs are exercised
+    w_px, h_px, ts = 192, 160, 16
+    tw, th = (w_px + ts - 1) // ts, (h_px + ts - 1) // ts
+
+    # Mix invisible (cnt=0), tiny 1x1, elongated horizontal/vertical 1x2..3x3 (both is_y=True/False),
+    # medium (10..31 tiles, Phase A fallback), and huge (>=32 tiles, Phase B warp-coop fallback).
+    m2d = rng.uniform(0.0, 1.0, (1, n, 2)).astype(np.float32)
+    m2d[..., 0] *= w_px
+    m2d[..., 1] *= h_px
+    depths = rng.uniform(0.5, 25.0, (1, n)).astype(np.float32)
+    opa = rng.uniform(0.1, 0.99, (1, n)).astype(np.float32)
+    rad = np.full((1, n, 2), 64, dtype=np.int32)
+    rad[0, ::7] = 0  # invisible Gaussians
+
+    # Build rotated/anisotropic conics across size regimes
+    sx = np.full(n, 3.0, dtype=np.float32)
+    sy = np.full(n, 3.0, dtype=np.float32)
+    sx[1::4], sy[1::4] = 12.0, 4.0  # horizontal elongated (is_y=True)
+    sx[2::4], sy[2::4] = 4.0, 12.0  # vertical elongated (is_y=False)
+    sx[3::19], sy[3::19] = 28.0, 14.0  # medium (> 3x3)
+    sx[::97], sy[::97] = 55.0, 45.0  # huge (>= 32 tiles)
+    ang = rng.uniform(0.0, np.pi, n).astype(np.float32)
+    ca, sa = np.cos(ang), np.sin(ang)
+    ix, iy = 1.0 / (sx * sx), 1.0 / (sy * sy)
+    c0 = ca * ca * ix + sa * sa * iy
+    c1 = ca * sa * (ix - iy)
+    c2 = sa * sa * ix + ca * ca * iy
+    con = np.stack([c0, c1, c2], axis=-1)[None].astype(np.float32)
+
+    m2d_j, rad_j, dep_j = jnp.asarray(m2d), jnp.asarray(rad), jnp.asarray(depths)
+    con_j, opa_j = jnp.asarray(con), jnp.asarray(opa)
+
+    # Lower compaction thresholds so inline_meta + compact_vis + onesweep all activate on n=4321
+    monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1024)
+    monkeypatch.setattr(isect, "_COMPACT_DEPTH_MIN", 1024)
+    max_isects = 65_536
+
+    for compact_vis, det_perm in ((True, False), (False, False), (False, True)):
+        kw = dict(
+            conics=con_j,
+            opacities=opa_j,
+            max_isects=max_isects,
+            skip_tail=True,
+            return_pair_count=True,
+            return_compact_vis=compact_vis,
+            return_det_perm=det_perm,
+        )
+        # Default uses inline_meta=True; coalesced_emit=True disables inline_meta as reference.
+        out_inl = jax.jit(lambda: isect.isect_tiles_pallas(m2d_j, rad_j, dep_j, ts, tw, th, **kw))()
+        out_ref = jax.jit(
+            lambda: isect.isect_tiles_pallas(
+                m2d_j, rad_j, dep_j, ts, tw, th, coalesced_emit=True, **kw
+            )
+        )()
+        cnt_i, keys_i, fids_i, pc_i = out_inl[:4]
+        cnt_r, keys_r, fids_r, pc_r = out_ref[:4]
+        np.testing.assert_array_equal(np.asarray(cnt_i), np.asarray(cnt_r))
+        np.testing.assert_array_equal(np.asarray(pc_i), np.asarray(pc_r))
+        pc = int(pc_i[0])
+        assert pc > 0
+        # Verify coverage of small (<=9), medium (10..31), and huge (>=32) Gaussians
+        cnt_np = np.asarray(cnt_i).reshape(-1)
+        assert (cnt_np == 0).any() and ((cnt_np >= 1) & (cnt_np <= 9)).any()
+        assert ((cnt_np >= 10) & (cnt_np < 32)).any() and (cnt_np >= 32).any()
+        np.testing.assert_array_equal(np.asarray(keys_i[:pc]), np.asarray(keys_r[:pc]))
+        np.testing.assert_array_equal(np.asarray(fids_i[:pc]), np.asarray(fids_r[:pc]))
+        if compact_vis:
+            vids_i, vcnt_i = out_inl[4]
+            vids_r, vcnt_r = out_ref[4]
+            np.testing.assert_array_equal(np.asarray(vcnt_i), np.asarray(vcnt_r))
+            vc = int(vcnt_i[0])
+            np.testing.assert_array_equal(np.asarray(vids_i[:vc]), np.asarray(vids_r[:vc]))
+
+
+@pytest.mark.gpu
+def test_fused_projection_3dgs_count_tiles_parity():
+    """Fused projection_3dgs_fwd + count_tiles is bit-exact on counts/outputs and matches VJP."""
+    from splatax.pallas.isect import _count_tiles_pallas, isect_tiles_pallas
+    from splatax.pallas.projection import fully_fused_projection_pallas
+    from splatax.rendering import rasterization
+
+    rng = np.random.default_rng(1201)
+    n, w_px, h_px, ts = 512, 96, 64, 16
+    tw, th = (w_px + ts - 1) // ts, (h_px + ts - 1) // ts
+    means = jnp.asarray(
+        np.stack(
+            [
+                rng.uniform(-1.5, 1.5, n),
+                rng.uniform(-1.0, 1.0, n),
+                rng.uniform(0.5, 6.0, n),
+            ],
+            axis=-1,
+        ),
+        jnp.float32,
+    )
+    quats = jnp.asarray(rng.standard_normal((n, 4)), jnp.float32)
+    quats = quats / jnp.linalg.norm(quats, axis=-1, keepdims=True)
+    scales = jnp.asarray(np.exp(rng.uniform(-3.5, -1.2, (n, 3))), jnp.float32)
+    opacities = jnp.asarray(rng.uniform(0.002, 0.98, (n,)), jnp.float32)
+    vm0 = np.eye(4, dtype=np.float32)
+    vm1 = np.eye(4, dtype=np.float32)
+    vm1[0, 3] = 0.2
+    viewmats = jnp.asarray(np.stack([vm0, vm1], axis=0))
+    Ks = jnp.asarray(
+        np.broadcast_to(
+            np.array(
+                [[90.0, 0.0, w_px / 2.0], [0.0, 90.0, h_px / 2.0], [0.0, 0.0, 1.0]], np.float32
+            ),
+            (2, 3, 3),
+        ).copy()
+    )
+    # Build explicit symmetric 3x3 covars for the use_covars=True check.
+    a_mat = rng.standard_normal((n, 3, 3)).astype(np.float32) * 0.04
+    covars = jnp.asarray(
+        np.einsum("nij,nkj->nik", a_mat, a_mat) + np.eye(3, dtype=np.float32) * 1e-4
+    )
+
+    for inline_meta in (False, True):
+        for calc_comp in (False, True):
+            for cam_model in ("pinhole", "ortho"):
+                for defer_act in (False, True):
+                    vm_c = viewmats[:1] if defer_act else viewmats
+                    k_c = Ks[:1] if defer_act else Ks
+                    c_cnt = 1 if defer_act else 2
+                    sc_in = jnp.log(scales) if defer_act else scales
+                    op_in = jnp.log(opacities / (1.0 - opacities)) if defer_act else opacities
+                    ref = fully_fused_projection_pallas(
+                        means,
+                        None,
+                        quats,
+                        sc_in,
+                        vm_c,
+                        k_c,
+                        w_px,
+                        h_px,
+                        calc_compensations=calc_comp,
+                        camera_model=cam_model,
+                        opacities=op_in,
+                        defer_activation_bwd=defer_act,
+                    )
+                    fused = fully_fused_projection_pallas(
+                        means,
+                        None,
+                        quats,
+                        sc_in,
+                        vm_c,
+                        k_c,
+                        w_px,
+                        h_px,
+                        calc_compensations=calc_comp,
+                        camera_model=cam_model,
+                        opacities=op_in,
+                        defer_activation_bwd=defer_act,
+                        tile_count_spec=(ts, tw, th, inline_meta),
+                    )
+                    assert len(fused) == 6
+                    for r_arr, f_arr in zip(ref, fused[:5], strict=True):
+                        np.testing.assert_array_equal(np.asarray(f_arr), np.asarray(r_arr))
+                    if defer_act:
+                        opa_bc = ref[4]
+                    else:
+                        opa_bc = jnp.broadcast_to(opacities[None], (c_cnt, n))
+                        if calc_comp:
+                            opa_bc = opa_bc * ref[4]
+                    ref_cnt = _count_tiles_pallas(
+                        ref[1].reshape(-1),
+                        ref[0].reshape(-1),
+                        ref[3].reshape(-1),
+                        opa_bc.reshape(-1),
+                        n_entries=c_cnt * n,
+                        tile_size=ts,
+                        tile_width=tw,
+                        tile_height=th,
+                        use_accutile=True,
+                        inline_meta=inline_meta,
+                    ).reshape(c_cnt, n)
+                    np.testing.assert_array_equal(np.asarray(fused[5]), np.asarray(ref_cnt))
+
+                    # Verify isect_tiles_pallas with precomputed_counts matches unfused bit-for-bit.
+                    isect_ref = isect_tiles_pallas(
+                        ref[1],
+                        ref[0],
+                        ref[2],
+                        ts,
+                        tw,
+                        th,
+                        conics=ref[3],
+                        opacities=opa_bc,
+                        return_pair_count=True,
+                    )
+                    isect_pre = isect_tiles_pallas(
+                        fused[1],
+                        fused[0],
+                        fused[2],
+                        ts,
+                        tw,
+                        th,
+                        conics=fused[3],
+                        opacities=opa_bc,
+                        return_pair_count=True,
+                        precomputed_counts=(fused[5], inline_meta),
+                    )
+                    for a_r, a_p in zip(isect_ref, isect_pre, strict=True):
+                        np.testing.assert_array_equal(np.asarray(a_p), np.asarray(a_r))
+
+    # Explicit covars path + bit-exact counts.
+    ref_cov = fully_fused_projection_pallas(
+        means, covars, None, None, viewmats[:1], Ks[:1], w_px, h_px, opacities=opacities
+    )
+    fused_cov = fully_fused_projection_pallas(
+        means,
+        covars,
+        None,
+        None,
+        viewmats[:1],
+        Ks[:1],
+        w_px,
+        h_px,
+        opacities=opacities,
+        tile_count_spec=(ts, tw, th, True),
+    )
+    ref_cov_cnt = _count_tiles_pallas(
+        ref_cov[1].reshape(-1),
+        ref_cov[0].reshape(-1),
+        ref_cov[3].reshape(-1),
+        opacities.reshape(-1),
+        n_entries=n,
+        tile_size=ts,
+        tile_width=tw,
+        tile_height=th,
+        use_accutile=True,
+        inline_meta=True,
+    ).reshape(1, n)
+    np.testing.assert_array_equal(np.asarray(fused_cov[5]), np.asarray(ref_cov_cnt))
+
+    # Empty N=0 edge case.
+    empty_out = fully_fused_projection_pallas(
+        jnp.zeros((0, 3), jnp.float32),
+        None,
+        jnp.zeros((0, 4), jnp.float32),
+        jnp.zeros((0, 3), jnp.float32),
+        viewmats[:1],
+        Ks[:1],
+        w_px,
+        h_px,
+        opacities=jnp.zeros((0,), jnp.float32),
+        tile_count_spec=(ts, tw, th, True),
+    )
+    assert len(empty_out) == 6 and empty_out[5].shape == (1, 0)
+
+    # Full VJP gradient parity between fused and unfused projection.
+    def _proj_loss(m, q, s, vm, fused_flag: bool):
+        out = fully_fused_projection_pallas(
+            m,
+            None,
+            q,
+            s,
+            vm,
+            Ks,
+            w_px,
+            h_px,
+            calc_compensations=True,
+            opacities=opacities,
+            tile_count_spec=(ts, tw, th, True) if fused_flag else None,
+        )
+        return (
+            jnp.sum(out[1] ** 2)
+            + jnp.sum(out[2] ** 2)
+            + jnp.sum(out[3] ** 2)
+            + jnp.sum(out[4] ** 2)
+        )
+
+    g_ref = jax.jit(jax.grad(_proj_loss, argnums=(0, 1, 2, 3)), static_argnums=(4,))(
+        means, quats, scales, viewmats, False
+    )
+    g_fus = jax.jit(jax.grad(_proj_loss, argnums=(0, 1, 2, 3)), static_argnums=(4,))(
+        means, quats, scales, viewmats, True
+    )
+    for gr, gf in zip(g_ref, g_fus, strict=True):
+        np.testing.assert_allclose(np.asarray(gf), np.asarray(gr), rtol=1e-6, atol=1e-6)
+
+    # End-to-end rendering.py automatic fusion plumbing check vs CuTe and JAX backends.
+    cols = jnp.asarray(rng.uniform(0.05, 0.95, (n, 3)), jnp.float32)
+    for calc_comp in (False, True):
+        mode = "antialiased" if calc_comp else "classic"
+        with _backend_env("pallas"):
+            p_rgb, p_alp, _ = rasterization(
+                means,
+                quats,
+                scales,
+                opacities,
+                cols,
+                viewmats,
+                Ks,
+                w_px,
+                h_px,
+                packed=False,
+                rasterize_mode=mode,
+            )
+        with _backend_env("cute"):
+            c_rgb, c_alp, _ = rasterization(
+                means,
+                quats,
+                scales,
+                opacities,
+                cols,
+                viewmats,
+                Ks,
+                w_px,
+                h_px,
+                packed=False,
+                rasterize_mode=mode,
+            )
+        with _backend_env("jax"):
+            j_rgb, j_alp, _ = rasterization(
+                means,
+                quats,
+                scales,
+                opacities,
+                cols,
+                viewmats,
+                Ks,
+                w_px,
+                h_px,
+                packed=False,
+                rasterize_mode=mode,
+            )
+        np.testing.assert_allclose(np.asarray(p_rgb), np.asarray(c_rgb), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(p_alp), np.asarray(c_alp), rtol=1e-5, atol=1e-5)
+        assert _rel_l2(p_rgb, j_rgb) < 5e-5
+        assert _rel_l2(p_alp, j_alp) < 5e-5
+
+
+@pytest.mark.gpu
+def test_isect_radix_sort_packed_ranks_and_implicit_iota_parity():
+    """Packed 8-bit ranks and Pass-0 implicit iota match stable lexsort on OneSweep & standard paths."""
+    from splatax.pallas.isect import (
+        _radix_sort_pairs_onesweep_pallas,
+        _radix_sort_pairs_pallas,
+    )
+
+    rng = np.random.default_rng(1202)
+    for n_items, n_alloc in ((137, 256), (4321, 5000), (9001, 10240)):
+        keys_np = np.zeros(n_alloc, dtype=np.uint32)
+        vals_np = np.zeros(n_alloc, dtype=np.int32)
+        keys_np[:n_items] = rng.integers(0, 1 << 31, size=n_items, dtype=np.uint32)
+        # Inject duplicate keys to verify strict stability across 8-bit rank packing.
+        keys_np[: min(64, n_items)] = keys_np[0]
+        vals_np[:n_items] = rng.integers(0, 100_000, size=n_items, dtype=np.int32)
+
+        order_exp = np.argsort(keys_np[:n_items], kind="stable")
+        ref_k = keys_np[:n_items][order_exp]
+        ref_v = vals_np[:n_items][order_exp]
+        ref_iota = order_exp.astype(np.int32)
+
+        keys_j = jnp.asarray(keys_np)
+        vals_j = jnp.asarray(vals_np)
+        pc_j = jnp.array([n_items], dtype=jnp.int32)
+
+        # 1. OneSweep with explicit values and with Pass-0 implicit_iota_vals=True.
+        ok1, ov1 = jax.jit(
+            lambda k, v, p: _radix_sort_pairs_onesweep_pallas(
+                k, v, p, n_alloc, 4, 8, implicit_iota_vals=False
+            )
+        )(keys_j, vals_j, pc_j)
+        np.testing.assert_array_equal(np.asarray(ok1)[:n_items], ref_k)
+        np.testing.assert_array_equal(np.asarray(ov1)[:n_items], ref_v)
+
+        ok2, ov2 = jax.jit(
+            lambda k, v, p: _radix_sort_pairs_onesweep_pallas(
+                k, v, p, n_alloc, 4, 8, implicit_iota_vals=True
+            )
+        )(keys_j, vals_j, pc_j)
+        np.testing.assert_array_equal(np.asarray(ok2)[:n_items], ref_k)
+        np.testing.assert_array_equal(np.asarray(ov2)[:n_items], ref_iota)
+
+        # 2. Non-OneSweep 8-bit radix sort with packed ranks (explicit and implicit iota).
+        sk1, sv1 = jax.jit(
+            lambda k, v, p: _radix_sort_pairs_pallas(
+                k, v, p, n_alloc, 1 << 31, force_passes=(4, 8), implicit_iota_vals=False
+            )
+        )(keys_j, vals_j, pc_j)
+        np.testing.assert_array_equal(np.asarray(sk1)[:n_items], ref_k)
+        np.testing.assert_array_equal(np.asarray(sv1)[:n_items], ref_v)
+
+        sk2, sv2 = jax.jit(
+            lambda k, v, p: _radix_sort_pairs_pallas(
+                k, v, p, n_alloc, 1 << 31, force_passes=(4, 8), implicit_iota_vals=True
+            )
+        )(keys_j, vals_j, pc_j)
+        np.testing.assert_array_equal(np.asarray(sk2)[:n_items], ref_k)
+        np.testing.assert_array_equal(np.asarray(sv2)[:n_items], ref_iota)

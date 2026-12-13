@@ -571,7 +571,7 @@ def test_grain_index_sampler_dataloader_parity_resume_and_cache(tmp_path: Path):
     assert [idx for idx, _ in cache_items] == expected_idxs
 
     # Verify pixel & GPU u8->f32 transfer parity between disk mp and pinned_host cached modes
-    for (idx_mp, img_mp), (idx_c, img_c) in zip(mp_items, cache_items):
+    for (idx_mp, img_mp), (idx_c, img_c) in zip(mp_items, cache_items, strict=True):
         assert idx_mp == idx_c
         np.testing.assert_array_equal(np.asarray(img_mp), np.asarray(img_c))
         np.testing.assert_allclose(
@@ -666,7 +666,7 @@ def test_colmap_dataset_preload_images_and_grain_dataloader(tmp_path: Path):
     assert dl_cached._multiprocessing_options.num_workers == 0
     pairs_cached = list(dl_cached)
     assert [s["image_id"] for s in samples_mp] == [idx for idx, _ in pairs_cached]
-    for s_mp, (_, img_c) in zip(samples_mp, pairs_cached):
+    for s_mp, (_, img_c) in zip(samples_mp, pairs_cached, strict=True):
         np.testing.assert_array_equal(np.asarray(s_mp["image"]), np.asarray(img_c))
 
 
@@ -761,7 +761,7 @@ def test_trainer_reg_updates_invisible_gaussians_and_bias_correction():
         out = {k: np.asarray(v.get_value()).copy() for k, v in scene.splats.items()}
         return init_opa, init_scl, init_means, out
 
-    init_opa, init_scl, init_means, out_eager = _run(False, False, True)
+    init_opa, init_scl, _init_means, out_eager = _run(False, False, True)
     _, _, _, out_jit = _run(True, False, True)
     _, _, _, out_bkt = _run(True, True, True)
     _, _, _, out_nobc = _run(True, True, False)

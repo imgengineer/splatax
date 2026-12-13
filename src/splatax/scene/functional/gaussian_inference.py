@@ -25,7 +25,7 @@ def _require_float32(name: str, arr: Array) -> Array:
 def _require_shape(name: str, arr: Array, *expected: int | None) -> None:
     if arr.ndim != len(expected):
         raise ValueError(f"{name} must have {len(expected)}D shape; got shape {tuple(arr.shape)}")
-    for i, (actual, exp) in enumerate(zip(arr.shape, expected)):
+    for i, (actual, exp) in enumerate(zip(arr.shape, expected, strict=True)):
         if exp is not None and actual != exp:
             raise ValueError(f"{name} dim {i} must be {exp}; got shape {tuple(arr.shape)}")
 
@@ -46,7 +46,7 @@ def pack_gaussian_inference_scene(
         - ``qso_packed``: ``[N, 8]`` float16 (``quats[0:4], scales[4:7], opacities[7]``)
         - ``colors_packed``:
             - ``[N, 4]`` float16 for RGB (``sh_degree == -1``)
-            - ``[N, K, 3]`` float32 for SH0–2
+            - ``[N, K, 3]`` float32 for SH0-2
             - ``[N, 16, 3]`` float16 for SH3 ``NONE``
             - ``[N, 48]`` float16 for SH3 ``PACKED_32B`` and ``PACKED_16B``
     """

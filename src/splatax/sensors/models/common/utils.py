@@ -56,8 +56,8 @@ def compute_scaled_resolution(
     else:
         sx = sy = scale
     return (
-        int(round(original_resolution[0] * sx)),
-        int(round(original_resolution[1] * sy)),
+        round(original_resolution[0] * sx),
+        round(original_resolution[1] * sy),
     )
 
 

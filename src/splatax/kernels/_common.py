@@ -11,30 +11,31 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
+from .._constants import (
+    SH_C1 as _C1,
+    SH_C2_0 as _C2_0,
+    SH_C2_2 as _C2_2,
+    SH_C2_2B as _C2_2B,
+    SH_C2_4 as _C2_4,
+    SH_C3_0 as _C3_0,
+    SH_C3_1 as _C3_1,
+    SH_C3_2A as _C3_2A,
+    SH_C3_2B as _C3_2B,
+    SH_C3_3A as _C3_3A,
+    SH_C3_3B as _C3_3B,
+    SH_C4_0 as _C4_0,
+    SH_C4_1 as _C4_1,
+    SH_C4_2A as _C4_2A,
+    SH_C4_2B as _C4_2B,
+    SH_C4_3A as _C4_3A,
+    SH_C4_3B as _C4_3B,
+    SH_C4_4A as _C4_4A,
+    SH_C4_4B as _C4_4B,
+)
+
 # Fast exp2-based Gaussian evaluation constants
 _NEG_LOG2E = -1.4426950408889634
 _NEG_HALF_LOG2E = -0.7213475204444817
-
-# Real spherical harmonics (SH) basis constants (degrees 1..4)
-_C1 = 0.48860251190292
-_C2_0 = 1.092548430592079
-_C2_2 = 0.9461746957575601
-_C2_2B = 0.3153915652525201
-_C2_4 = 0.5462742152960395
-_C3_0 = -0.5900435899266435
-_C3_1 = 1.445305721320277
-_C3_2A = -2.285228997322329
-_C3_2B = 0.4570457994644658
-_C3_3A = 1.865881662950577
-_C3_3B = 1.119528997770346
-_C4_0 = 0.6258357354491763
-_C4_1 = -1.770130769779931
-_C4_2A = 3.31161143515146
-_C4_2B = 0.47308734787878
-_C4_3A = -4.683325804901025
-_C4_3B = 2.007139630671868
-_C4_4A = 1.984313483298443
-_C4_4B = 1.006230589874905
 
 
 @cute.jit
@@ -392,19 +393,21 @@ def install_cutlass_jax_rules() -> bool:
         def _cutlass_vmap_rule(vector_arg_values, batch_axes, **params):
             axis_size = next(
                 arg.shape[bdim]
-                for arg, bdim in zip(vector_arg_values, batch_axes)
+                for arg, bdim in zip(vector_arg_values, batch_axes, strict=True)
                 if bdim is not None
             )
             moved_args = [
                 arg if bdim is None else batching.moveaxis(arg, bdim, 0)
-                for arg, bdim in zip(vector_arg_values, batch_axes)
+                for arg, bdim in zip(vector_arg_values, batch_axes, strict=True)
             ]
             mapped_flags = [bdim is not None for bdim in batch_axes]
-            mapped_only = [a for a, m in zip(moved_args, mapped_flags) if m]
+            mapped_only = [a for a, m in zip(moved_args, mapped_flags, strict=True) if m]
 
             def _scan_body(_, xs):
                 it = iter(xs)
-                sl_args = [next(it) if m else a for a, m in zip(moved_args, mapped_flags)]
+                sl_args = [
+                    next(it) if m else a for a, m in zip(moved_args, mapped_flags, strict=True)
+                ]
                 outs = prim.bind(*sl_args, **params)
                 return None, outs
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 from pathlib import Path
 from threading import Event, Lock
@@ -89,7 +90,7 @@ class SplatViewRenderer:
         sh0 = jnp.asarray(splats["sh0"], dtype=jnp.float32)
         shN = jnp.asarray(splats["shN"], dtype=jnp.float32)
         self.colors = jnp.concatenate([sh0, shN], axis=1)
-        self.sh_degree = int(math.isqrt(int(self.colors.shape[1]))) - 1
+        self.sh_degree = math.isqrt(int(self.colors.shape[1])) - 1
         self.num_gaussians = int(self.means.shape[0])
         self._jit_cache: dict[tuple[int, int, str], object] = {}
         self._max_isects: int | None = None
@@ -278,10 +279,8 @@ def main(argv: list[str] | None = None) -> None:
     initial = initial_view(splats, args.scene, args.images)
     server = viser.ViserServer(host=args.host, port=args.port, label="splatax", verbose=False)
     print(f"Viewer: http://{args.host}:{server.get_port()}", flush=True)
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         Viewer(server, renderer, initial, args.resolution).run()
-    except KeyboardInterrupt:
-        pass
 
 
 if __name__ == "__main__":

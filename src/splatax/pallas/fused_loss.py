@@ -8,17 +8,15 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from .._math import _fixed_order_sum
 from ._mgpu import (
+    _REF_RO,
+    _REF_RW,
+    _REF_WO,
     _extract_splat,
     _ptx_abs,
     _ptx_cp_async_4_u32,
@@ -33,6 +31,7 @@ from ._mgpu import (
     mgpu_planar_snake_2d,
     mgpu_program_id,
 )
+from ._mlir_math import _mlir_warp_sum_f32
 
 _GAUSS = (
     0.001028380123898387,
@@ -69,8 +68,8 @@ def _single_pass_fused_loss_pallas(
     uint8_target: bool,
 ) -> tuple[Array, Array]:
     """Single-pass 256-thread 32x16 SMEM-resident L1+SSIM forward loss and image gradient."""
-    gx_tiles = pl.cdiv(width, _TILE_W)
-    gy_tiles = pl.cdiv(height, _TILE_H)
+    gx_tiles = cdiv(width, _TILE_W)
+    gy_tiles = cdiv(height, _TILE_H)
     image_size = _IMAGE_H * _IMAGE_W  # 1872
     stat_pad_h = ((_STAT_H + _COLUMN_SUMS - 1) // _COLUMN_SUMS) * _COLUMN_SUMS  # 30
     stat_size = stat_pad_h * _STAT_W + 4  # 1264 (+4 floats lets tid 252..255 write branchlessly)
@@ -96,13 +95,13 @@ def _single_pass_fused_loss_pallas(
 
         @plgpu.inline_mgpu(
             arg_types=(
-                plgpu.RefType(write=False),
-                plgpu.RefType(write=False),
-                plgpu.RefType(read=False),
-                plgpu.RefType(read=False),
-                plgpu.RefType(),
-                plgpu.RefType(),
-                plgpu.RefType(),
+                _REF_RO,
+                _REF_RO,
+                _REF_WO,
+                _REF_WO,
+                _REF_RW,
+                _REF_RW,
+                _REF_RW,
                 plgpu.Layout.WG_SPLAT,
                 plgpu.Layout.WG_SPLAT,
             ),
@@ -514,8 +513,7 @@ def _single_pass_fused_loss_pallas(
 
             # 7. Reduce loss across 256 threads (8 warps) -> block_loss[by * gx + bx]
             loss_sum = ch_loop.results[0]
-            for delta in (16, 8, 4, 2, 1):
-                loss_sum = arith.addf(loss_sum, mgpu.utils.shfl_bfly(loss_sum, delta))
+            loss_sum = _mlir_warp_sum_f32(loss_sum)
             if_l0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, lane_i32, c0_i32))
             with ir.InsertionPoint(if_l0.then_block):
                 _ptx_st_shared_f32(loss_sum, _smem_addr_u32(b_wl, warp_i32))
@@ -549,7 +547,6 @@ def _single_pass_fused_loss_pallas(
             plgpu.SMEM((_WARPS,), jnp.float32),
         ),
         num_threads=2,
-        compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
         pdl_wait=True,
         pdl_launch=True,
     )(pred_1d, tgt_1d)

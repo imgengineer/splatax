@@ -15,7 +15,7 @@ import numpy as np
 from flax import nnx
 from jax import Array
 
-from ..utils import normalized_quat_to_rotmat
+from ..utils import _unwrap_array as _unwrap, normalized_quat_to_rotmat
 
 #: Default opacity threshold ``t`` of the gate ``sigmoid(-k * (opacity - t))`` that scales the
 #: MCMC position noise of each Gaussian; ``MCMCStrategy.noise_opacity_t`` defaults to it.
@@ -23,10 +23,6 @@ DEFAULT_MCMC_OPACITY_T: float = 0.005
 #: Default steepness ``k`` of the gate ``sigmoid(-k * (opacity - t))`` that scales the MCMC
 #: position noise of each Gaussian; ``MCMCStrategy.noise_opacity_k`` defaults to it.
 DEFAULT_MCMC_OPACITY_K: float = 100.0
-
-
-def _unwrap(p: Any) -> Array:
-    return p.get_value() if isinstance(p, nnx.Variable) else jnp.asarray(p)
 
 
 @jax.jit
@@ -255,9 +251,7 @@ def _is_per_gaussian_state_tensor(k: str, v: Any, expected_n: int | None = None)
         return False
     if isinstance(v, jax.Array) and jnp.issubdtype(v.dtype, jax.dtypes.prng_key):
         return False
-    if expected_n is not None and int(v.shape[0]) != expected_n:
-        return False
-    return True
+    return not (expected_n is not None and int(v.shape[0]) != expected_n)
 
 
 def _update_state_tensors(

@@ -12,14 +12,9 @@ from collections.abc import Sequence
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, llvm, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from .._constants import (
     ALPHA_THRESHOLD,
@@ -43,75 +38,32 @@ from ._mgpu import (
     _ptx_ld_global_v4_f32,
     _ptx_rcp_approx,
     _ptx_rsqrt_approx,
-    _ptx_shfl_bfly_i32,
     _ptx_st_global_v4_f32,
+    _ptx_st_global_v4_i32,
     _ptx_st_global_v8_f32,
+    _ptx_st_global_v8_i32,
     _ptx_vote_any,
+    _shfl_bfly,
     mgpu_call,
     mgpu_program_id,
     mgpu_zero_buffers,
+)
+from ._mlir_math import (
+    _mlir_gq_from_vr,
+    _mlir_quat_to_rot,
+    _mlir_warp_max_i32,
+    _mlir_warp_sum_f32,
 )
 from ._vma import vary_outputs, vma_bwd, vma_fwd
 from .isect import _bucket_pairs, _fill_tail_pallas, _radix_sort_pairs_pallas
 
 _TWO_PI: float = 6.283185307179586
 _NEG_HALF_LOG2E: float = -0.7213475204444817
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 
 
 # ---------------------------------------------------------------------------
 # Shared MLIR / PTX helpers
 # ---------------------------------------------------------------------------
-
-
-def _ptx_st_global_v4_i32(
-    v0: ir.Value,
-    v1: ir.Value,
-    v2: ir.Value,
-    v3: ir.Value,
-    g_ir: ir.Value,
-    g_off_i64: ir.Value,
-) -> None:
-    """Emit 16-byte aligned ``st.global.v4.u32`` vector store for 4 ``i32`` values."""
-    i32 = ir.IntegerType.get_signless(32)
-    g_base = mgpu.utils.memref_ptr(g_ir)
-    g_ptr = llvm.getelementptr(
-        g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
-    )
-    llvm.inline_asm(
-        ir.Type.parse("!llvm.void"),
-        [g_ptr, v0, v1, v2, v3],
-        "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
-        has_side_effects=True,
-    )
-
-
-def _ptx_st_global_v8_i32(
-    v0: ir.Value,
-    v1: ir.Value,
-    v2: ir.Value,
-    v3: ir.Value,
-    v4: ir.Value,
-    v5: ir.Value,
-    v6: ir.Value,
-    v7: ir.Value,
-    g_ir: ir.Value,
-    g_off_i64: ir.Value,
-) -> None:
-    """Blackwell ``sm_100+`` 32-byte aligned ``st.global.v8.b32`` store for 8 ``i32`` values."""
-    i32 = ir.IntegerType.get_signless(32)
-    g_base = mgpu.utils.memref_ptr(g_ir)
-    g_ptr = llvm.getelementptr(
-        g_base.type, g_base, [g_off_i64], [-2147483648], i32, llvm.GEPNoWrapFlags.none
-    )
-    llvm.inline_asm(
-        ir.Type.parse("!llvm.void"),
-        [g_ptr, v0, v1, v2, v3, v4, v5, v6, v7],
-        "st.global.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
-        "l,r,r,r,r,r,r,r,r",
-        has_side_effects=True,
-    )
 
 
 def _mlir_pos_mod_f32(
@@ -131,128 +83,6 @@ def _mlir_fmax_f32(a: ir.Value, b: ir.Value) -> ir.Value:
 
 def _mlir_fmin_f32(a: ir.Value, b: ir.Value) -> ir.Value:
     return arith.select(arith.cmpf(arith.CmpFPredicate.OLT, a, b), a, b)
-
-
-def _mlir_warp_sum_f32(val: ir.Value) -> ir.Value:
-    for delta in (16, 8, 4, 2, 1):
-        val = arith.addf(val, mgpu.utils.shfl_bfly(val, delta))
-    return val
-
-
-def _mlir_warp_max_i32(val: ir.Value) -> ir.Value:
-    for delta in (16, 8, 4, 2, 1):
-        val = arith.maxsi(val, _ptx_shfl_bfly_i32(val, delta))
-    return val
-
-
-def _mlir_quat_to_rot(
-    qw: ir.Value, qx: ir.Value, qy: ir.Value, qz: ir.Value
-) -> tuple[ir.Value, ...]:
-    """Convert unnormalized quaternion (w, x, y, z) to (q_inv, w, x, y, z, r00..r22)."""
-    f32 = ir.F32Type.get()
-    c1 = arith.constant(f32, 1.0)
-    c2 = arith.constant(f32, 2.0)
-    cm2 = arith.constant(f32, -2.0)
-    c_eps = arith.constant(f32, 1e-12)
-    norm2 = math_d.fma(qw, qw, math_d.fma(qx, qx, math_d.fma(qy, qy, arith.mulf(qz, qz))))
-    q_inv = _ptx_rsqrt_approx(_mlir_fmax_f32(norm2, c_eps))
-    w = arith.mulf(qw, q_inv)
-    x = arith.mulf(qx, q_inv)
-    y = arith.mulf(qy, q_inv)
-    z = arith.mulf(qz, q_inv)
-    xx = arith.mulf(x, x)
-    yy = arith.mulf(y, y)
-    zz = arith.mulf(z, z)
-    xy = arith.mulf(x, y)
-    xz = arith.mulf(x, z)
-    yz = arith.mulf(y, z)
-    wx = arith.mulf(w, x)
-    wy = arith.mulf(w, y)
-    wz = arith.mulf(w, z)
-    r00 = math_d.fma(cm2, arith.addf(yy, zz), c1)
-    r01 = arith.mulf(c2, arith.subf(xy, wz))
-    r02 = arith.mulf(c2, arith.addf(xz, wy))
-    r10 = arith.mulf(c2, arith.addf(xy, wz))
-    r11 = math_d.fma(cm2, arith.addf(xx, zz), c1)
-    r12 = arith.mulf(c2, arith.subf(yz, wx))
-    r20 = arith.mulf(c2, arith.subf(xz, wy))
-    r21 = arith.mulf(c2, arith.addf(yz, wx))
-    r22 = math_d.fma(cm2, arith.addf(xx, yy), c1)
-    return q_inv, w, x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22
-
-
-def _mlir_gq_from_vr(
-    vr00: ir.Value,
-    vr01: ir.Value,
-    vr02: ir.Value,
-    vr10: ir.Value,
-    vr11: ir.Value,
-    vr12: ir.Value,
-    vr20: ir.Value,
-    vr21: ir.Value,
-    vr22: ir.Value,
-    w: ir.Value,
-    x: ir.Value,
-    y: ir.Value,
-    z: ir.Value,
-    q_inv: ir.Value,
-) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value]:
-    """Compute unnormalized quaternion gradient (gq0..3) from 3x3 rotation gradient vr."""
-    f32 = ir.F32Type.get()
-    c2 = arith.constant(f32, 2.0)
-    cm2 = arith.constant(f32, -2.0)
-    vw = arith.mulf(
-        c2,
-        math_d.fma(
-            x,
-            arith.subf(vr21, vr12),
-            math_d.fma(y, arith.subf(vr02, vr20), arith.mulf(z, arith.subf(vr10, vr01))),
-        ),
-    )
-    vx = arith.mulf(
-        c2,
-        math_d.fma(
-            cm2,
-            arith.mulf(x, arith.addf(vr11, vr22)),
-            math_d.fma(
-                y,
-                arith.addf(vr01, vr10),
-                math_d.fma(z, arith.addf(vr02, vr20), arith.mulf(w, arith.subf(vr21, vr12))),
-            ),
-        ),
-    )
-    vy = arith.mulf(
-        c2,
-        math_d.fma(
-            cm2,
-            arith.mulf(y, arith.addf(vr00, vr22)),
-            math_d.fma(
-                x,
-                arith.addf(vr01, vr10),
-                math_d.fma(z, arith.addf(vr12, vr21), arith.mulf(w, arith.subf(vr02, vr20))),
-            ),
-        ),
-    )
-    vz = arith.mulf(
-        c2,
-        math_d.fma(
-            cm2,
-            arith.mulf(z, arith.addf(vr00, vr11)),
-            math_d.fma(
-                x,
-                arith.addf(vr02, vr20),
-                math_d.fma(y, arith.addf(vr12, vr21), arith.mulf(w, arith.subf(vr10, vr01))),
-            ),
-        ),
-    )
-    dot_vq = math_d.fma(vw, w, math_d.fma(vx, x, math_d.fma(vy, y, arith.mulf(vz, z))))
-    neg_dvq = arith.negf(dot_vq)
-    return (
-        arith.mulf(math_d.fma(neg_dvq, w, vw), q_inv),
-        arith.mulf(math_d.fma(neg_dvq, x, vx), q_inv),
-        arith.mulf(math_d.fma(neg_dvq, y, vy), q_inv),
-        arith.mulf(math_d.fma(neg_dvq, z, vz), q_inv),
-    )
 
 
 def _mlir_bfly_reduce_11_and_atomic(
@@ -291,9 +121,9 @@ def _mlir_bfly_reduce_11_and_atomic(
             a_v, b_v = level[j], level[j + half]
             keep = arith.select(upper, b_v, a_v)
             send = arith.select(upper, a_v, b_v)
-            merged.append(arith.addf(keep, mgpu.utils.shfl_bfly(send, delta)))
+            merged.append(arith.addf(keep, _shfl_bfly(send, delta)))
         level = merged
-    val = arith.addf(level[0], mgpu.utils.shfl_bfly(level[0], 1))
+    val = arith.addf(level[0], _shfl_bfly(level[0], 1))
 
     is_even = arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane, c1_i32), c0_i32)
     f_i32 = arith.shrui(lane, c1_i32)
@@ -668,10 +498,9 @@ def _count_lidar_tiles_pallas(
             jax.ShapeDtypeStruct((m_entries,), jnp.int32),
             jax.ShapeDtypeStruct((m_entries * 6,), jnp.int32),
         ),
-        grid=(pl.cdiv(m_entries, block),),
+        grid=(cdiv(m_entries, block),),
         num_threads=2,
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m2d_1d, rad_1d, cdf_el, cdf_mask)
@@ -783,9 +612,8 @@ def _emit_lidar_tiles_pallas(
             jax.ShapeDtypeStruct((alloc_pairs,), jnp.uint32),
             jax.ShapeDtypeStruct((alloc_pairs,), jnp.int32),
         ),
-        grid=(pl.cdiv(m_entries, block),),
+        grid=(cdiv(m_entries, block),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(bounds, img_1d, order, counts_ord, end_offsets_ord)
@@ -1083,7 +911,9 @@ def _init_lidar_fwd_pallas(
                                         )
                                     else:
                                         _ptx_st_global_v8_i32(
-                                            v_c, v_c, v_c, v_c, v_c, v_c, v_c, v_c, ref_ir, elem_i64
+                                            (v_c, v_c, v_c, v_c, v_c, v_c, v_c, v_c),
+                                            ref_ir,
+                                            elem_i64,
                                         )
                                 elif kind == "f32":
                                     _ptx_st_global_v4_f32(v_c, v_c, v_c, v_c, ref_ir, elem_i64)
@@ -1116,10 +946,9 @@ def _init_lidar_fwd_pallas(
             jax.ShapeDtypeStruct((n_pix,), jnp.int32),
             jax.ShapeDtypeStruct((n_pix,), jnp.int32),
         ),
-        grid=(max(pl.cdiv(max_sz, step), 1),),
+        grid=(max(cdiv(max_sz, step), 1),),
         num_threads=2,
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_launch=True,
     )()
 
@@ -1183,8 +1012,8 @@ def _eval3d_lidar_fwd_pallas(
             arg_types=(
                 *((_REF_RO,) * n_ro),
                 *((_REF_RW,) * n_out),
-                plgpu.RefType(),
-                plgpu.RefType(),
+                _REF_RW,
+                _REF_RW,
                 plgpu.Layout.WG_SPLAT,
             ),
             return_type=(),
@@ -1803,7 +1632,6 @@ def _eval3d_lidar_fwd_pallas(
             plgpu.SMEM((n_attr * fwd_batch,), jnp.float32),
         ),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(
@@ -1907,9 +1735,9 @@ def _eval3d_lidar_bwd_pallas(
             arg_types=(
                 *((_REF_RO,) * n_ro),
                 *((_REF_RW,) * n_out),
-                plgpu.RefType(),
-                plgpu.RefType(),
-                plgpu.RefType(),
+                _REF_RW,
+                _REF_RW,
+                _REF_RW,
                 plgpu.Layout.WG_SPLAT,
             ),
             return_type=(),
@@ -3059,7 +2887,6 @@ def _eval3d_lidar_bwd_pallas(
             plgpu.SMEM((n_bwd_attr * bwd_batch,), jnp.float32),
         ),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(

@@ -52,7 +52,6 @@ class Scene(ABC):
         Called after copies of the rows ``sel`` have been appended, in that order, to the end
         of the splat arrays. The default implementation does nothing.
         """
-        pass
 
     def on_split(self, sel: Array, rest: Array) -> None:
         """Handle the split of the Gaussians at the indices ``sel``.
@@ -61,7 +60,6 @@ class Scene(ABC):
         first and then the second child of every row in ``sel``, each block in the order of
         ``sel``. The default implementation does nothing.
         """
-        pass
 
     def on_remove(self, remove_mask: Array) -> None:
         """Handle the removal of the Gaussians where ``remove_mask`` is ``True``.
@@ -69,7 +67,6 @@ class Scene(ABC):
         ``remove_mask`` is a boolean array with one entry per Gaussian before the removal.
         The default implementation does nothing.
         """
-        pass
 
     def on_relocate(self, dead_indices: Array, sampled_indices: Array) -> None:
         """Handle an MCMC relocation of the Gaussians at the indices ``dead_indices``.
@@ -78,7 +75,6 @@ class Scene(ABC):
         ``sampled_indices[i]``; the number of Gaussians is unchanged. The default
         implementation does nothing.
         """
-        pass
 
     def on_sample_add(self, sampled_indices: Array) -> None:
         """Handle the MCMC addition of copies of the Gaussians at ``sampled_indices``.
@@ -86,7 +82,6 @@ class Scene(ABC):
         Called after copies of the rows ``sampled_indices`` have been appended, in that order,
         to the end of the splat arrays. The default implementation does nothing.
         """
-        pass
 
     def on_permute(self, order: Array) -> None:
         """Handle a reordering of the Gaussians in which new row ``i`` is old row ``order[i]``.
@@ -94,7 +89,6 @@ class Scene(ABC):
         The strategies and the trainer of splatax do not call this hook. The default
         implementation does nothing.
         """
-        pass
 
 
 __all__ = ["Scene"]

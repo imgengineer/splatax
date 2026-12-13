@@ -590,7 +590,7 @@ def test_default_refine_device_no_events_and_idle_short_circuit(idle):
     kw = dict(
         scene_scale=1.2,
         step=3500,
-        should_reset=False if idle else True,
+        should_reset=not idle,
         grow_grad2d=10.0 if idle else 2e-4,
         grow_scale3d=0.04,
         grow_scale2d=10.0 if idle else 0.05,

@@ -13,14 +13,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from .._math import _fixed_order_sum
@@ -41,14 +36,15 @@ from ._mgpu import (
     _ptx_st_global_v2_f32,
     _ptx_st_global_v2_i32,
     _ptx_st_global_v4_f32,
+    _shfl_bfly,
     mgpu_call,
     mgpu_program_id,
     mgpu_zero_buffers,
 )
+from ._mlir_math import _mlir_quat_to_rot_unit as _mlir_quat_to_rot
 from ._vma import vary_outputs, vma_bwd, vma_fwd
 
 _LN2: float = 0.6931471805599453
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 
 
 def _mlir_rot_spec2_bound(
@@ -94,32 +90,6 @@ def _mlir_rot_spec2_bound(
     )
     frob2 = arith.addf(rn0, arith.addf(rn1, rn2))
     return arith.select(is_orth, arith.constant(f32, 1.005), frob2)
-
-
-def _mlir_quat_to_rot(
-    w: ir.Value,
-    x: ir.Value,
-    y: ir.Value,
-    z: ir.Value,
-    c1_f: ir.Value,
-    c2_f: ir.Value,
-    cm2_f: ir.Value,
-) -> tuple[ir.Value, ...]:
-    """Build 3x3 rotation matrix rows from normalized quaternion ``(w, x, y, z)``."""
-    xx, yy, zz = arith.mulf(x, x), arith.mulf(y, y), arith.mulf(z, z)
-    xy, xz, yz = arith.mulf(x, y), arith.mulf(x, z), arith.mulf(y, z)
-    wx, wy, wz = arith.mulf(w, x), arith.mulf(w, y), arith.mulf(w, z)
-    return (
-        math_d.fma(cm2_f, arith.addf(yy, zz), c1_f),
-        arith.mulf(c2_f, arith.subf(xy, wz)),
-        arith.mulf(c2_f, arith.addf(xz, wy)),
-        arith.mulf(c2_f, arith.addf(xy, wz)),
-        math_d.fma(cm2_f, arith.addf(xx, zz), c1_f),
-        arith.mulf(c2_f, arith.subf(yz, wx)),
-        arith.mulf(c2_f, arith.subf(xz, wy)),
-        arith.mulf(c2_f, arith.addf(yz, wx)),
-        math_d.fma(cm2_f, arith.addf(xx, yy), c1_f),
-    )
 
 
 def _mlir_cov_from_rot_scale(
@@ -798,9 +768,8 @@ def _proj_3dgs_fwd_pallas(
     return mgpu_call(
         kernel,
         out_shape=out_shape,
-        grid=(B * C, pl.cdiv(N, block)),
+        grid=(B * C, cdiv(N, block)),
         num_threads=1,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(means_1d, quats_1d, scales_1d, covars_1d, vm_1d, k_1d, opa_1d, slots_arg)
@@ -849,7 +818,7 @@ def _proj_3dgs_bwd_pallas(
     single_cam = (C == 1) and (not is_packed)
     use_smem_cam = compute_cam_grad and (not is_packed)
     block = 256
-    nb_count = pl.cdiv(N, block)  # blocks per camera of the non-packed grid
+    nb_count = cdiv(N, block)  # blocks per camera of the non-packed grid
 
     out_specs: list[tuple[str, int]] = [("gm", bn_count * 3)]
     if use_covars:
@@ -943,7 +912,7 @@ def _proj_3dgs_bwd_pallas(
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
             *out_arg_types,
-            *((plgpu.RefType(),) * len(s_cam_refs)),
+            *((_REF_RW,) * len(s_cam_refs)),
             plgpu.Layout.WG_SPLAT,
             plgpu.Layout.WG_SPLAT,
         )
@@ -1897,10 +1866,10 @@ def _proj_3dgs_bwd_pallas(
                             a_v, b_v = level[j], level[j + half]
                             keep = arith.select(upper, b_v, a_v)
                             send = arith.select(upper, a_v, b_v)
-                            merged.append(arith.addf(keep, mgpu.utils.shfl_bfly(send, delta)))
+                            merged.append(arith.addf(keep, _shfl_bfly(send, delta)))
                         level = merged
                     else:
-                        level = [arith.addf(level[0], mgpu.utils.shfl_bfly(level[0], delta))]
+                        level = [arith.addf(level[0], _shfl_bfly(level[0], delta))]
                 k_i32 = arith.shrui(lane_i32, c1_i32)
                 do_st = arith.andi(
                     arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane_i32, c1_i32), c0_i32),
@@ -1937,12 +1906,11 @@ def _proj_3dgs_bwd_pallas(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
-        grid=(1, pl.cdiv(nnz, block)) if is_packed else (B * C, pl.cdiv(N, block)),
+        grid=(1, cdiv(nnz, block)) if is_packed else (B * C, cdiv(N, block)),
         input_output_aliases=aliases,
         scratch_types=(plgpu.SMEM((8 * 12,), jnp.float32),) if use_smem_cam else (),
         num_threads=2,
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(*ro_args, *state_inputs)
@@ -3364,8 +3332,7 @@ def _proj_2dgs_fwd_pallas(
     return mgpu_call(
         kernel,
         out_shape=out_shape,
-        grid=(B * C, pl.cdiv(N, block)),
-        compiler_params=_NO_REDUCE,
+        grid=(B * C, cdiv(N, block)),
         pdl_wait=True,
         pdl_launch=True,
     )(m_f, q_f, s_f, vm_f, k_f, slots_arg, eopa_arg)
@@ -3460,7 +3427,7 @@ def _proj_2dgs_bwd_pallas(
             arg_types=(
                 *((_REF_RO,) * n_ro),
                 *out_arg_types,
-                *((plgpu.RefType(),) * len(s_cam_refs)),
+                *((_REF_RW,) * len(s_cam_refs)),
                 plgpu.Layout.WG_SPLAT,
                 plgpu.Layout.WG_SPLAT,
             ),
@@ -3941,10 +3908,10 @@ def _proj_2dgs_bwd_pallas(
                             a_v, b_v = level[j], level[j + half]
                             keep = arith.select(upper, b_v, a_v)
                             send = arith.select(upper, a_v, b_v)
-                            merged.append(arith.addf(keep, mgpu.utils.shfl_bfly(send, delta)))
+                            merged.append(arith.addf(keep, _shfl_bfly(send, delta)))
                         level = merged
                     else:
-                        level = [arith.addf(level[0], mgpu.utils.shfl_bfly(level[0], delta))]
+                        level = [arith.addf(level[0], _shfl_bfly(level[0], delta))]
                 k_i32 = arith.shrui(lane_i32, c1_i32)
                 do_st = arith.andi(
                     arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane_i32, c1_i32), c0_i32),
@@ -3984,11 +3951,10 @@ def _proj_2dgs_bwd_pallas(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
-        grid=(1, pl.cdiv(nnz, block)) if is_packed else (B * C, pl.cdiv(N, block)),
+        grid=(1, cdiv(nnz, block)) if is_packed else (B * C, cdiv(N, block)),
         input_output_aliases=aliases,
         scratch_types=(plgpu.SMEM((4 * 12,), jnp.float32),) if use_smem_cam else (),
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(*ro_args, *zero_bufs)
@@ -5112,9 +5078,8 @@ def fully_fused_projection_ut_pinhole_pallas(
             jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
             jax.ShapeDtypeStruct((n_total if calc_compensations else 1,), jnp.float32),
         ),
-        grid=(B * C, pl.cdiv(N, block)),
+        grid=(B * C, cdiv(N, block)),
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(

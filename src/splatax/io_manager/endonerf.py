@@ -111,8 +111,8 @@ class EndoNeRFParser:
         self.bounds = poses_arr[:, 15:17].astype(np.float32)
 
         h, w, focal = poses[0, :, -1]
-        self.height = int(round(float(h)))
-        self.width = int(round(float(w)))
+        self.height = round(float(h))
+        self.width = round(float(w))
         self.focal = float(focal)
         self.K = np.array(
             [

@@ -75,11 +75,7 @@ from ._step import build_compiled_train_step
 from .bucket import bucket_capacity
 from .checkpoint import (
     _restore_optax_adam_state,
-)
-from .checkpoint import (
     load_checkpoint as _load_orbax_checkpoint,
-)
-from .checkpoint import (
     save_checkpoint as _save_orbax_checkpoint,
 )
 from .modules import (
@@ -2329,8 +2325,8 @@ class Trainer:
                         t1_b = max(int(self.strategy.refine_stop_iter), t0_b + 1)
                         u_b = max(0.0, min(1.0, (step - t0_b) / (t1_b - t0_b)))
                         n_max_b = max(int(self.strategy.grow_budget_max), int(n0_b))
-                        target_budget_val = int(
-                            round(n0_b + (n_max_b - n0_b) * (1.0 - (1.0 - u_b) ** 2))
+                        target_budget_val = round(
+                            n0_b + (n_max_b - n0_b) * (1.0 - (1.0 - u_b) ** 2)
                         )
                     dev_ref = _array_device(new_params["means"]) if "means" in new_params else None
                     g2d_ref = (
@@ -3530,8 +3526,8 @@ def train(
     if resume_from is not None:
         start_step = trainer.load_checkpoint(resume_from) + 1
 
-    save_set = set(int(s) for s in save_steps)
-    eval_set = set(int(s) for s in eval_steps)
+    save_set = {int(s) for s in save_steps}
+    eval_set = {int(s) for s in eval_steps}
 
     if cfg.max_steps > start_step:
         viewmats_dev = [jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32) for f in frames]

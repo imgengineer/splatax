@@ -198,11 +198,11 @@ def test_sh_fp16_bf16_cute_parity(c_dtype, deg: int):
         return jnp.sum(out * out), out
 
     with use_backend("jax"):
-        (vj, oj), gj = jax.value_and_grad(_f_split, argnums=(0, 1, 2, 3), has_aux=True)(
+        (_vj, oj), gj = jax.value_and_grad(_f_split, argnums=(0, 1, 2, 3), has_aux=True)(
             means, sh0, shN, vm
         )
     with use_backend("cute"):
-        (vc, oc), gc = jax.value_and_grad(_f_split, argnums=(0, 1, 2, 3), has_aux=True)(
+        (_vc, oc), gc = jax.value_and_grad(_f_split, argnums=(0, 1, 2, 3), has_aux=True)(
             means, sh0, shN, vm
         )
     assert oc.dtype == jnp.float32

@@ -624,8 +624,8 @@ def _resize_image_folder_png(src_dir: Path, dst_dir: Path, factor: int) -> Path:
         with Image.open(src_path) as img:
             rgb = img.convert("RGB")
             new_size = (
-                max(1, int(round(rgb.width / factor))),
-                max(1, int(round(rgb.height / factor))),
+                max(1, round(rgb.width / factor)),
+                max(1, round(rgb.height / factor)),
             )
             rgb.resize(new_size, Image.Resampling.BICUBIC).save(dst_path)
     return dst_dir
@@ -791,7 +791,7 @@ class ColmapParser:
         point_ids, points, points_rgb, points_err, img_to_pt_idx = _read_points3d_full(sparse)
         pid_to_idx = {int(pid): idx for idx, pid in enumerate(point_ids.tolist())}
         point_indices: dict[str, np.ndarray] = {}
-        for img_id, name in zip(image_ids_colmap, image_names):
+        for img_id, name in zip(image_ids_colmap, image_names, strict=True):
             idxs = img_to_pt_idx.get(img_id)
             if not idxs:
                 idxs = [
@@ -959,7 +959,7 @@ class ColmapDataset:
             raise ValueError(f"Unknown split {split!r}; expected 'train', 'val', or 'all'")
 
     def __len__(self) -> int:
-        return int(len(self.indices))
+        return len(self.indices)
 
     def estimate_cache_bytes(self) -> int:
         """Estimate Host RAM bytes needed to cache all decoded ``uint8`` images in this split."""

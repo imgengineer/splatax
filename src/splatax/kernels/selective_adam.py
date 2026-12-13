@@ -810,7 +810,7 @@ def _get_selective_adam_fused6_call(
     out_specs_list = []
     aliases: dict[int, int] = {}
     out_idx = 0
-    for k, (sh, e) in enumerate(zip(shapes, es)):
+    for k, (sh, e) in enumerate(zip(shapes, es, strict=True)):
         if e > 0:
             out_specs_list.extend(jax.ShapeDtypeStruct(sh, jnp.float32) for _ in range(3))
             aliases[4 * k] = out_idx
@@ -869,7 +869,7 @@ def selective_adam_fused6_cute(
     ds = tuple(max(e // max(n_rows, 1), 1) for e in es)
     call = _get_selective_adam_fused6_call(shapes, n_rows, es, ds, float(b1), float(b2), float(eps))
     flat_args = []
-    for p, g, m, v in zip(params, grads, exp_avgs, exp_avg_sqs):
+    for p, g, m, v in zip(params, grads, exp_avgs, exp_avg_sqs, strict=True):
         if p.size == 0:
             flat_args.extend(
                 (
@@ -893,7 +893,7 @@ def selective_adam_fused6_cute(
     outs = call(*flat_args)
     p_outs, m_outs, v_outs = [], [], []
     out_idx = 0
-    for p, m, v in zip(params, exp_avgs, exp_avg_sqs):
+    for p, m, v in zip(params, exp_avgs, exp_avg_sqs, strict=True):
         if p.size == 0:
             p_outs.append(p)
             m_outs.append(m)
@@ -1671,7 +1671,7 @@ def selective_adam_trainer_tail_cute(
 
     dummy1 = jnp.zeros((1,), dtype=jnp.float32)
     args: list[Array] = []
-    for k, (p, g, m, v) in enumerate(zip(params, grads, exp_avgs, exp_avg_sqs)):
+    for k, (p, g, m, v) in enumerate(zip(params, grads, exp_avgs, exp_avg_sqs, strict=True)):
         if k == 5 and d_shN == 0:
             args.extend((dummy1, dummy1, dummy1, dummy1))
         else:

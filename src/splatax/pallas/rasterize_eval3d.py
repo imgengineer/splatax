@@ -13,14 +13,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import Array, lax
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import align_to, cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from .._constants import (
     ALPHA_THRESHOLD,
@@ -67,6 +62,7 @@ from ._mgpu import (
     _ptx_st_shared_i32,
     _ptx_vote_any,
     _ptx_vote_ballot,
+    _shfl_bfly,
     _smem_addr_u32,
     _smem_base_u32,
     mgpu_any_cta,
@@ -86,31 +82,26 @@ from ._mgpu import (
     mgpu_zero_buffers,
     mgpu_zeros,
 )
+from ._mlir_math import (
+    _mlir_gq_from_vr,
+    _mlir_quat_to_rot,
+    _mlir_quat_to_rot_unit as _mlir_unit_quat_to_rot,
+    _mlir_warp_sum_f32,
+    _subtile_shape,
+)
 from ._vma import vary_outputs, vma_bwd, vma_fwd
 
 _NEG_HALF_LOG2E: float = -0.7213475204444817
 _FWD_CHUNK_EVAL3D: int = 64
 _FWD_FUSED_SOA_CHUNK_EVAL3D: int = 64
 _BWD_CHUNK_EVAL3D: int = 32
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
-
-
-def _subtile_shape(tile_size: int, target_h: int, target_w: int) -> tuple[int, int, int, int]:
-    sub_h = min(tile_size, target_h)
-    sub_w = min(tile_size, target_w)
-    return (
-        sub_h,
-        sub_w,
-        (tile_size + sub_h - 1) // sub_h,
-        (tile_size + sub_w - 1) // sub_w,
-    )
 
 
 def _eval3d_fwd_stride(cdim: int, use_hit_distance: bool, return_normals: bool) -> int:
     """16B-aligned float32 stride for precomputed Eval3D forward AoS tuples."""
     n_col = cdim - 1 if use_hit_distance else cdim
     raw = 13 + n_col + (3 if return_normals else 0) + (3 if use_hit_distance else 0)
-    return ((raw + 3) // 4) * 4
+    return align_to(raw, 4)
 
 
 def _should_use_aos_eval3d(
@@ -130,73 +121,6 @@ def _should_use_aos_eval3d(
         and n_isects > 0
         and (save_bwd_state or n_isects >= 2 * in_count)
     )
-
-
-def _mlir_quat_to_rot(
-    qw: ir.Value, qx: ir.Value, qy: ir.Value, qz: ir.Value
-) -> tuple[ir.Value, ...]:
-    """Convert unit/unnormalized quaternion (w, x, y, z) to normalized parts and 3x3 rotmat."""
-    f32 = ir.F32Type.get()
-    c1 = arith.constant(f32, 1.0)
-    c2 = arith.constant(f32, 2.0)
-    cm2 = arith.constant(f32, -2.0)
-    c_eps = arith.constant(f32, 1e-12)
-    norm2 = math_d.fma(qw, qw, math_d.fma(qx, qx, math_d.fma(qy, qy, arith.mulf(qz, qz))))
-    q_inv = _ptx_rsqrt_approx(
-        arith.select(arith.cmpf(arith.CmpFPredicate.OGT, norm2, c_eps), norm2, c_eps)
-    )
-    w = arith.mulf(qw, q_inv)
-    x = arith.mulf(qx, q_inv)
-    y = arith.mulf(qy, q_inv)
-    z = arith.mulf(qz, q_inv)
-    xx = arith.mulf(x, x)
-    yy = arith.mulf(y, y)
-    zz = arith.mulf(z, z)
-    xy = arith.mulf(x, y)
-    xz = arith.mulf(x, z)
-    yz = arith.mulf(y, z)
-    wx = arith.mulf(w, x)
-    wy = arith.mulf(w, y)
-    wz = arith.mulf(w, z)
-    r00 = math_d.fma(cm2, arith.addf(yy, zz), c1)
-    r01 = arith.mulf(c2, arith.subf(xy, wz))
-    r02 = arith.mulf(c2, arith.addf(xz, wy))
-    r10 = arith.mulf(c2, arith.addf(xy, wz))
-    r11 = math_d.fma(cm2, arith.addf(xx, zz), c1)
-    r12 = arith.mulf(c2, arith.subf(yz, wx))
-    r20 = arith.mulf(c2, arith.subf(xz, wy))
-    r21 = arith.mulf(c2, arith.addf(yz, wx))
-    r22 = math_d.fma(cm2, arith.addf(xx, yy), c1)
-    return q_inv, w, x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22
-
-
-def _mlir_unit_quat_to_rot(
-    w: ir.Value, x: ir.Value, y: ir.Value, z: ir.Value
-) -> tuple[ir.Value, ...]:
-    """Reconstruct 3x3 rotation matrix from already-normalized quaternion (w, x, y, z)."""
-    f32 = ir.F32Type.get()
-    c1 = arith.constant(f32, 1.0)
-    c2 = arith.constant(f32, 2.0)
-    cm2 = arith.constant(f32, -2.0)
-    xx = arith.mulf(x, x)
-    yy = arith.mulf(y, y)
-    zz = arith.mulf(z, z)
-    xy = arith.mulf(x, y)
-    xz = arith.mulf(x, z)
-    yz = arith.mulf(y, z)
-    wx = arith.mulf(w, x)
-    wy = arith.mulf(w, y)
-    wz = arith.mulf(w, z)
-    r00 = math_d.fma(cm2, arith.addf(yy, zz), c1)
-    r01 = arith.mulf(c2, arith.subf(xy, wz))
-    r02 = arith.mulf(c2, arith.addf(xz, wy))
-    r10 = arith.mulf(c2, arith.addf(xy, wz))
-    r11 = math_d.fma(cm2, arith.addf(xx, zz), c1)
-    r12 = arith.mulf(c2, arith.subf(yz, wx))
-    r20 = arith.mulf(c2, arith.subf(xz, wy))
-    r21 = arith.mulf(c2, arith.addf(yz, wx))
-    r22 = math_d.fma(cm2, arith.addf(xx, yy), c1)
-    return r00, r01, r02, r10, r11, r12, r20, r21, r22
 
 
 def _pack_aos_eval3d_pallas(
@@ -381,86 +305,11 @@ def _pack_aos_eval3d_pallas(
             jax.ShapeDtypeStruct((in_count * fwd_stride,), jnp.float32),
             jax.ShapeDtypeStruct((bwd_sz,), jnp.float32),
         ),
-        grid=(pl.cdiv(in_count, 256),),
+        grid=(cdiv(in_count, 256),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m_1d, q_1d, s_1d, col_1d, opa_1d, ro_1d)
-
-
-def _mlir_gq_from_vr(
-    vr00: ir.Value,
-    vr01: ir.Value,
-    vr02: ir.Value,
-    vr10: ir.Value,
-    vr11: ir.Value,
-    vr12: ir.Value,
-    vr20: ir.Value,
-    vr21: ir.Value,
-    vr22: ir.Value,
-    qw: ir.Value,
-    qx: ir.Value,
-    qy: ir.Value,
-    qz: ir.Value,
-    q_inv: ir.Value,
-) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value]:
-    """Compute unnormalized quaternion gradient (gq0..3) from 3x3 rotation gradient vr."""
-    f32 = ir.F32Type.get()
-    c2 = arith.constant(f32, 2.0)
-    cm2 = arith.constant(f32, -2.0)
-    vw = arith.mulf(
-        c2,
-        math_d.fma(
-            qx,
-            arith.subf(vr21, vr12),
-            math_d.fma(qy, arith.subf(vr02, vr20), arith.mulf(qz, arith.subf(vr10, vr01))),
-        ),
-    )
-    vx = arith.mulf(
-        c2,
-        math_d.fma(
-            cm2,
-            arith.mulf(qx, arith.addf(vr11, vr22)),
-            math_d.fma(
-                qy,
-                arith.addf(vr01, vr10),
-                math_d.fma(qz, arith.addf(vr02, vr20), arith.mulf(qw, arith.subf(vr21, vr12))),
-            ),
-        ),
-    )
-    vy = arith.mulf(
-        c2,
-        math_d.fma(
-            cm2,
-            arith.mulf(qy, arith.addf(vr00, vr22)),
-            math_d.fma(
-                qx,
-                arith.addf(vr01, vr10),
-                math_d.fma(qz, arith.addf(vr12, vr21), arith.mulf(qw, arith.subf(vr02, vr20))),
-            ),
-        ),
-    )
-    vz = arith.mulf(
-        c2,
-        math_d.fma(
-            cm2,
-            arith.mulf(qz, arith.addf(vr00, vr11)),
-            math_d.fma(
-                qx,
-                arith.addf(vr02, vr20),
-                math_d.fma(qy, arith.addf(vr12, vr21), arith.mulf(qw, arith.subf(vr10, vr01))),
-            ),
-        ),
-    )
-    dot_vq = math_d.fma(vw, qw, math_d.fma(vx, qx, math_d.fma(vy, qy, arith.mulf(vz, qz))))
-    neg_dvq = arith.negf(dot_vq)
-    return (
-        arith.mulf(math_d.fma(neg_dvq, qw, vw), q_inv),
-        arith.mulf(math_d.fma(neg_dvq, qx, vx), q_inv),
-        arith.mulf(math_d.fma(neg_dvq, qy, vy), q_inv),
-        arith.mulf(math_d.fma(neg_dvq, qz, vz), q_inv),
-    )
 
 
 # Slack keeping `_mlir_eval3d_reaches_box` conservative against float32 rounding: relative slack on
@@ -492,8 +341,8 @@ def _mlir_warp_box(
             lo = arith.select(ok, arith.minimumf(lo, vec[comp]), lo)
             hi = arith.select(ok, arith.maximumf(hi, vec[comp]), hi)
         for delta in (16, 8, 4, 2, 1):
-            lo = arith.minimumf(lo, mgpu.utils.shfl_bfly(lo, delta))
-            hi = arith.maximumf(hi, mgpu.utils.shfl_bfly(hi, delta))
+            lo = arith.minimumf(lo, _shfl_bfly(lo, delta))
+            hi = arith.maximumf(hi, _shfl_bfly(hi, delta))
         c = arith.mulf(c05, arith.addf(lo, hi))
         r = arith.mulf(c05, arith.subf(hi, lo))
         centre.append(c)
@@ -721,7 +570,7 @@ def _backward_eval3d_pallas_fused(
         ro_arrays.append(tile_order_1d)
     n_ro = len(ro_arrays)
     grid_tiles = (
-        pl.cdiv(total_tiles, 4)
+        cdiv(total_tiles, 4)
         if is_t8
         else ((split_max_ckpts + total_tiles) if use_split else total_tiles)
     )
@@ -764,7 +613,7 @@ def _backward_eval3d_pallas_fused(
             *((_REF_RO,) * n_ro),
             *((_REF_RW,) * n_alias),
             *((_REF_WO,) * (n_out - n_alias)),
-            *((plgpu.RefType(),) * len(scratch_refs)),
+            *((_REF_RW,) * len(scratch_refs)),
             plgpu.Layout.WG_SPLAT,
         )
 
@@ -1129,8 +978,7 @@ def _backward_eval3d_pallas_fused(
                             pix_vrs[0][c],
                             arith.mulf(pix_tfs[1], pix_vrs[1][c]),
                         )
-                        for delta in (16, 8, 4, 2, 1):
-                            acc_bg = arith.addf(acc_bg, mgpu.utils.shfl_bfly(acc_bg, delta))
+                        acc_bg = _mlir_warp_sum_f32(acc_bg)
                         if_l0_bg = scf.IfOp(
                             arith.andi(is_l0, arith.cmpf(arith.CmpFPredicate.ONE, acc_bg, c0_f32))
                         )
@@ -2751,10 +2599,10 @@ def _backward_eval3d_pallas_fused(
                                 a_v, b_v = level[j], level[j + half]
                                 keep = arith.select(upper, b_v, a_v)
                                 send = arith.select(upper, a_v, b_v)
-                                merged.append(arith.addf(keep, mgpu.utils.shfl_bfly(send, delta)))
+                                merged.append(arith.addf(keep, _shfl_bfly(send, delta)))
                             level = merged
                         else:
-                            level = [arith.addf(level[0], mgpu.utils.shfl_bfly(level[0], delta))]
+                            level = [arith.addf(level[0], _shfl_bfly(level[0], delta))]
                     if is_t8:
                         if_cam_em = scf.IfOp(
                             arith.andi(
@@ -2845,7 +2693,6 @@ def _backward_eval3d_pallas_fused(
         input_output_aliases={n_ro + i: i for i in range(n_alias)},
         scratch_types=tuple(scratch_list),
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(*ro_arrays, *zero_bufs)
@@ -3041,7 +2888,7 @@ def _forward_eval3d_pallas_fused(
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
             *out_arg_types,
-            *((plgpu.RefType(),) * len(scratch_refs)),
+            *((_REF_RW,) * len(scratch_refs)),
             plgpu.Layout.WG_SPLAT,
         )
 
@@ -4313,12 +4160,11 @@ def _forward_eval3d_pallas_fused(
                 else ()
             ),
         ),
-        grid=(pl.cdiv(total_tiles, 4),) if is_t8 else (total_tiles,),
+        grid=(cdiv(total_tiles, 4),) if is_t8 else (total_tiles,),
         input_output_aliases={n_ro: 6} if use_split else {},
         scratch_types=scratch_types,
         num_threads=1 if is_t8 else 2,
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(*call_inputs)
@@ -4410,7 +4256,7 @@ def _forward_eval3d_pallas(
     sub_h, sub_w, subs_y, subs_x = _subtile_shape(tile_size, 8, target_w)
     subs_per_tile = subs_y * subs_x
     n_pix = sub_h * sub_w
-    vec_n = max(128, ((n_pix + 127) // 128) * 128)
+    vec_n = max(128, align_to(n_pix, 128))
     chunk_sz = _FWD_CHUNK_EVAL3D
     prefetch_col = cdim <= 8
 
@@ -4688,6 +4534,7 @@ def _forward_eval3d_pallas(
             plgpu.SMEM((2 * chunk_sz,), jnp.int32),
             plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),
         ),
+        compiler_params=None,
     )(m_1d, q_1d, s_1d, col_1d, opa_1d, ro_1d, rd_1d, rv_1d, off_1d, fid_1d, bg_1d, msk_1d, pc_1d)
 
 
@@ -4840,7 +4687,7 @@ def _backward_eval3d_pallas(
     sub_h, sub_w, subs_y, subs_x = _subtile_shape(tile_size, 8, target_w)
     subs_per_tile = subs_y * subs_x
     n_pix = sub_h * sub_w
-    vec_n = max(128, ((n_pix + 127) // 128) * 128)
+    vec_n = max(128, align_to(n_pix, 128))
     chunk_sz = _BWD_CHUNK_EVAL3D
     prefetch_col = cdim <= 8
     batch_col = cdim <= 8
@@ -5347,6 +5194,7 @@ def _backward_eval3d_pallas(
             plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),
             plgpu.SMEM((4 * n_grad * chunk_sz,), jnp.float32),
         ),
+        compiler_params=None,
     )(
         m_1d,
         q_1d,
@@ -5419,7 +5267,7 @@ def _backward_eval3d_ray_grads_pallas(
     sub_h, sub_w, subs_y, subs_x = _subtile_shape(tile_size, 8, target_w)
     subs_per_tile = subs_y * subs_x
     n_pix = sub_h * sub_w
-    vec_n = max(128, ((n_pix + 127) // 128) * 128)
+    vec_n = max(128, align_to(n_pix, 128))
     chunk_sz = _BWD_CHUNK_EVAL3D
     prefetch_col = cdim <= 8
     ro_sz = int(ro_1d.size)
@@ -5914,6 +5762,7 @@ def _backward_eval3d_ray_grads_pallas(
             plgpu.SMEM((2 * chunk_sz,), jnp.int32),
             plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),
         ),
+        compiler_params=None,
     )(
         m_1d,
         q_1d,

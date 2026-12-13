@@ -77,11 +77,13 @@ def all_gather_tensor_list(
 
     trailing = [t.shape[1:] for t in tensors]
     widths = [int(t.size // max(n, 1)) for t in tensors]
-    packed = jnp.concatenate([t.reshape(n, w) for t, w in zip(tensors, widths)], axis=-1)
+    packed = jnp.concatenate(
+        [t.reshape(n, w) for t, w in zip(tensors, widths, strict=True)], axis=-1
+    )
     gathered = jax.lax.all_gather(packed, axis_name=axis_name, tiled=True)
     out = []
     offset = 0
-    for shape_tail, w in zip(trailing, widths):
+    for shape_tail, w in zip(trailing, widths, strict=True):
         chunk = gathered[:, offset : offset + w].reshape((n * world_size, *shape_tail))
         out.append(chunk)
         offset += w
@@ -227,7 +229,9 @@ def all_to_all_tensor_list(
         int(t.size // max(n, 1)) if n > 0 else int(jnp.prod(jnp.array(t.shape[1:] or (1,))))
         for t in tensors
     ]
-    packed = jnp.concatenate([t.reshape(n, w) for t, w in zip(tensors, widths)], axis=-1)
+    packed = jnp.concatenate(
+        [t.reshape(n, w) for t, w in zip(tensors, widths, strict=True)], axis=-1
+    )
     if equal_fast:
         exchanged = jax.lax.all_to_all(
             packed.reshape(world_size, n // world_size, sum(widths)),
@@ -242,7 +246,7 @@ def all_to_all_tensor_list(
 
     out: list[Array] = []
     offset = 0
-    for shape_tail, w in zip(trailing, widths):
+    for shape_tail, w in zip(trailing, widths, strict=True):
         out.append(exchanged[:, offset : offset + w].reshape((exchanged.shape[0], *shape_tail)))
         offset += w
     return out

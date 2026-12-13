@@ -129,7 +129,7 @@ def _rasterize_3dgs_bwd_core(
     compute_absgrad: bool,
 ):
     """Exact reverse-order gsplat 3DGS backward returning gradients + optional absgrad."""
-    n_imgs, TH, TW = isect_offsets.shape
+    n_imgs, _TH, _TW = isect_offsets.shape
     M = means2d.shape[0]
     D = colors.shape[-1]
     dtype = colors.dtype

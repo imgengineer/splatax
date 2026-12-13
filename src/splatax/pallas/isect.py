@@ -11,17 +11,16 @@ from collections.abc import Sequence
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from .._constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, GAUSSIAN_EXTEND, bits_for_count
 from ._mgpu import (
+    _REF_RO,
+    _REF_RW,
+    _REF_WO,
+    _inline_ptx,
     _is_blackwell,
     _ptx_atom_global_add_u32,
     _ptx_bar_warp_sync,
@@ -55,12 +54,12 @@ from ._mgpu import (
     _ptx_vote_ballot,
     _smem_addr_u32,
     _smem_base_u32,
+    _warp_barrier,
     mgpu_call,
 )
 from ._vma import vary_like
 from .rasterize import DetPerm
 
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 _EMIT_WCAP = 256
 _COMPACT_DEPTH_MIN = 1_000_000
 _COMPACT_VIS_IDS_MIN = 1_000_000
@@ -393,8 +392,8 @@ def conics_from_2dgs_pallas(
     def kernel(m2r, radr, rtr, opar, om2r, oconr):
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 4,
-                *(plgpu.RefType(read=False),) * 2,
+                *(_REF_RO,) * 4,
+                *(_REF_WO,) * 2,
             ),
             return_type=(),
         )
@@ -490,9 +489,8 @@ def conics_from_2dgs_pallas(
             jax.ShapeDtypeStruct((n_entries * 2,), jnp.float32),
             jax.ShapeDtypeStruct((n_entries * 3,), jnp.float32),
         ),
-        grid=(pl.cdiv(n_entries, block),),
+        grid=(cdiv(n_entries, block),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m2d_1d, rad_1d, rt_1d, opa_1d)
@@ -545,8 +543,8 @@ def conics_from_3dgut_pinhole_pallas(
     def kernel(mr, qr, sr, vmr, kr, m2r, radr, opar, om2r, oconr):
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 8,
-                *(plgpu.RefType(read=False),) * 2,
+                *(_REF_RO,) * 8,
+                *(_REF_WO,) * 2,
             ),
             return_type=(),
         )
@@ -830,9 +828,8 @@ def conics_from_3dgut_pinhole_pallas(
             jax.ShapeDtypeStruct((n_entries * 2,), jnp.float32),
             jax.ShapeDtypeStruct((n_entries * 3,), jnp.float32),
         ),
-        grid=(pl.cdiv(n_entries, block),),
+        grid=(cdiv(n_entries, block),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(means_1d, quats_1d, scales_1d, vms_1d, ks_1d, m2d_1d, rad_1d, opa_1d)
@@ -1329,8 +1326,8 @@ def _count_tiles_pallas(
     def kernel(m2d_ref, rad_ref, con_ref, opa_ref, em2_ref, out_ref):
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 5,
-                plgpu.RefType(read=False),
+                *(_REF_RO,) * 5,
+                _REF_WO,
             ),
             return_type=(),
         )
@@ -1702,9 +1699,8 @@ def _count_tiles_pallas(
     return mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((n_entries,), jnp.int32),
-        grid=(pl.cdiv(n_entries, block),),
+        grid=(cdiv(n_entries, block),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m2d_1d, rad_1d, con_1d, opa_1d, em2_in)
@@ -2786,11 +2782,11 @@ def _emit_tiles_pallas(
         ):
             @plgpu.inline_mgpu(
                 arg_types=(
-                    *(plgpu.RefType(write=False),) * 11,
-                    plgpu.RefType(read=False),
-                    plgpu.RefType(read=False),
-                    plgpu.RefType(),
-                    plgpu.RefType(),
+                    *(_REF_RO,) * 11,
+                    _REF_WO,
+                    _REF_WO,
+                    _REF_RW,
+                    _REF_RW,
                 ),
                 return_type=(),
             )
@@ -2855,13 +2851,12 @@ def _emit_tiles_pallas(
                 jax.ShapeDtypeStruct((max_pairs,), key_dtype),
                 jax.ShapeDtypeStruct((max_pairs,), jnp.int32),
             ),
-            grid=(pl.cdiv(n_entries, block),),
+            grid=(cdiv(n_entries, block),),
             scratch_types=(
                 plgpu.SMEM((warps * smem_wcap,), key_dtype),
                 plgpu.SMEM((warps * smem_wcap,), jnp.int32),
             ),
             num_threads=2,
-            compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
         )(
@@ -2895,9 +2890,9 @@ def _emit_tiles_pallas(
     ):
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 11,
-                plgpu.RefType(read=False),
-                plgpu.RefType(read=False),
+                *(_REF_RO,) * 11,
+                _REF_WO,
+                _REF_WO,
             ),
             return_type=(),
         )
@@ -2945,9 +2940,8 @@ def _emit_tiles_pallas(
             jax.ShapeDtypeStruct((max_pairs,), key_dtype),
             jax.ShapeDtypeStruct((max_pairs,), jnp.int32),
         ),
-        grid=(pl.cdiv(n_entries, block),),
+        grid=(cdiv(n_entries, block),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(
@@ -2977,7 +2971,7 @@ def _mlir_warp_scan_inc(val_i32: ir.Value, lane_i32: ir.Value, levels: int = 5) 
     inc = val_i32
     for level in range(levels):
         delta = 1 << level
-        nbr = mgpu.utils.inline_ptx(
+        nbr = _inline_ptx(
             f"shfl.sync.up.b32 $0, $1, {delta}, 0, 0xffffffff;",
             inc,
             result_types=i32,
@@ -3118,7 +3112,7 @@ def _radix_sort_pairs_onesweep_pallas(
     items = 8
     chunk = block * items  # 2048 pairs per partition
     chunk_shift = 11
-    max_blocks = pl.cdiv(alloc_pairs, chunk)
+    max_blocks = cdiv(alloc_pairs, chunk)
     hist_grid = min(max_blocks, 512)
     total_hist = n_passes * radix_r
     total_meta = total_hist + n_passes
@@ -3133,11 +3127,11 @@ def _radix_sort_pairs_onesweep_pallas(
 
             @plgpu.inline_mgpu(
                 arg_types=(
-                    plgpu.RefType(write=False),
-                    plgpu.RefType(write=False),
-                    plgpu.RefType(),
-                    plgpu.RefType(read=False),
-                    plgpu.RefType(),
+                    _REF_RO,
+                    _REF_RO,
+                    _REF_RW,
+                    _REF_WO,
+                    _REF_RW,
                 ),
                 return_type=(),
             )
@@ -3224,7 +3218,7 @@ def _radix_sort_pairs_onesweep_pallas(
                     if use_bw_v8 and (total_hist * 4) % 8 == 0:
                         _ptx_st_bulk_shared_zero(tid_i32, sgh_base, total_hist * 4)
                     else:
-                        for w in range(pl.cdiv(total_hist, block)):
+                        for w in range(cdiv(total_hist, block)):
                             pos_h = (
                                 tid_i32
                                 if w == 0
@@ -3381,7 +3375,7 @@ def _radix_sort_pairs_onesweep_pallas(
                         scf.yield_([arith.addi(blk, c_hgrid)])
                     gpu_d.barrier()
 
-                    for w in range(pl.cdiv(total_hist, block)):
+                    for w in range(cdiv(total_hist, block)):
                         pos_h = (
                             tid_i32
                             if w == 0
@@ -3421,7 +3415,6 @@ def _radix_sort_pairs_onesweep_pallas(
             uninit_outputs=True,
             scratch_types=(plgpu.SMEM((total_hist,), jnp.int32),),
             num_threads=2,
-            compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
         )
@@ -3454,9 +3447,9 @@ def _radix_sort_pairs_onesweep_pallas(
 
             @plgpu.inline_mgpu(
                 arg_types=(
-                    *(plgpu.RefType(),) * 6,
-                    *(plgpu.RefType(write=False),) * 2,
-                    *(plgpu.RefType(),) * 7,
+                    *(_REF_RW,) * 6,
+                    *(_REF_RO,) * 2,
+                    *(_REF_RW,) * 7,
                 ),
                 return_type=(),
             )
@@ -3536,7 +3529,7 @@ def _radix_sort_pairs_onesweep_pallas(
                         _ptx_st_bulk_shared_zero(tid_i32, swc_base, wc_bytes)
                     else:
                         n_wc_u32 = (warps * radix_r) // 2
-                        for w in range(pl.cdiv(n_wc_u32, block)):
+                        for w in range(cdiv(n_wc_u32, block)):
                             pos_u32 = (
                                 tid_i32
                                 if w == 0
@@ -3694,7 +3687,7 @@ def _radix_sort_pairs_onesweep_pallas(
                             scf.yield_([c0_i32, c_neg1])
                         kv_r, dig_r = if_ld.results[0], if_ld.results[1]
 
-                        peers = mgpu.utils.inline_ptx(
+                        peers = _inline_ptx(
                             "match.any.sync.b32 $0, $1, 0xffffffff;",
                             dig_r,
                             result_types=i32,
@@ -3718,7 +3711,7 @@ def _radix_sort_pairs_onesweep_pallas(
                             with ir.InsertionPoint(if_rk.else_block):
                                 scf.yield_([c0_i32, c0_i32])
                             wc_cur_r, rank_r = if_rk.results[0], if_rk.results[1]
-                        mgpu.utils.warp_barrier()
+                        _warp_barrier()
 
                         is_leader = arith.andi(
                             dig_ok, arith.cmpi(arith.CmpIPredicate.eq, lt_mask, c0_i32)
@@ -3729,7 +3722,7 @@ def _radix_sort_pairs_onesweep_pallas(
                             new_wc = tot_p if r == 0 else arith.addi(wc_cur_r, tot_p)
                             _ptx_st_shared_u16_from_i32(new_wc, wc_addr)
                             scf.yield_([])
-                        mgpu.utils.warp_barrier()
+                        _warp_barrier()
 
                         own_keys.append(kv_r)
                         # Each warp processes 8 * 32 = 256 items -> rank_r in [0, 255] fits in u8.
@@ -4011,7 +4004,6 @@ def _radix_sort_pairs_onesweep_pallas(
                 plgpu.SMEM((radix_r,), jnp.int32),
             ),
             num_threads=2,
-            compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
         )
@@ -4092,7 +4084,7 @@ def _radix_sort_pairs_pallas(
     warps = 8
     items = 8
     chunk = block * items  # 2048 pairs per block
-    max_blocks = pl.cdiv(alloc_pairs, chunk)
+    max_blocks = cdiv(alloc_pairs, chunk)
     use_bw_v8 = _is_blackwell()
     hist_stride = (max_blocks + 7) & ~7  # 32B-aligned rows for Blackwell v8 / Hopper v4 scan
     pc_arr = jnp.asarray(pair_count, dtype=jnp.int32).reshape(1)
@@ -4102,12 +4094,12 @@ def _radix_sort_pairs_pallas(
         def kernel(k0_ref, k1_ref, pc_ref, p_ref, h_ref, s_cnt_ref):
             @plgpu.inline_mgpu(
                 arg_types=(
-                    plgpu.RefType(write=False),
-                    plgpu.RefType(write=False),
-                    plgpu.RefType(write=False),
-                    plgpu.RefType(write=False),
-                    plgpu.RefType(read=False),
-                    plgpu.RefType(),
+                    _REF_RO,
+                    _REF_RO,
+                    _REF_RO,
+                    _REF_RO,
+                    _REF_WO,
+                    _REF_RW,
                 ),
                 return_type=(),
             )
@@ -4234,7 +4226,6 @@ def _radix_sort_pairs_pallas(
             grid=(max_blocks,),
             scratch_types=(plgpu.SMEM((radix_r,), jnp.int32),),
             num_threads=2,
-            compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
         )
@@ -4247,10 +4238,10 @@ def _radix_sort_pairs_pallas(
 
             @plgpu.inline_mgpu(
                 arg_types=(
-                    plgpu.RefType(write=False),
-                    plgpu.RefType(),
-                    plgpu.RefType(read=False),
-                    plgpu.RefType(),
+                    _REF_RO,
+                    _REF_RW,
+                    _REF_WO,
+                    _REF_RW,
                 ),
                 return_type=(),
             )
@@ -4380,7 +4371,6 @@ def _radix_sort_pairs_pallas(
             input_output_aliases={0: 0},
             scratch_types=(plgpu.SMEM((warps + 1,), jnp.int32),),
             num_threads=2,
-            compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
         )
@@ -4411,9 +4401,9 @@ def _radix_sort_pairs_pallas(
 
             @plgpu.inline_mgpu(
                 arg_types=(
-                    *(plgpu.RefType(),) * 4,
-                    *(plgpu.RefType(write=False),) * 4,
-                    *(plgpu.RefType(),) * 7,
+                    *(_REF_RW,) * 4,
+                    *(_REF_RO,) * 4,
+                    *(_REF_RW,) * 7,
                 ),
                 return_type=(),
             )
@@ -4493,7 +4483,7 @@ def _radix_sort_pairs_pallas(
                             _ptx_st_bulk_shared_zero(tid_i32, swc_base, wc_bytes)
                             return
                         n_wc_u32 = (warps * radix_r) // 2
-                        for w in range(pl.cdiv(n_wc_u32, block)):
+                        for w in range(cdiv(n_wc_u32, block)):
                             pos_u32 = (
                                 tid_i32
                                 if w == 0
@@ -4594,7 +4584,7 @@ def _radix_sort_pairs_pallas(
                             scf.yield_([c0_i32, c_neg1])
                         kv_r, dig_r = if_ld.results[0], if_ld.results[1]
 
-                        peers = mgpu.utils.inline_ptx(
+                        peers = _inline_ptx(
                             "match.any.sync.b32 $0, $1, 0xffffffff;",
                             dig_r,
                             result_types=i32,
@@ -4618,7 +4608,7 @@ def _radix_sort_pairs_pallas(
                             with ir.InsertionPoint(if_rk.else_block):
                                 scf.yield_([c0_i32, c0_i32])
                             wc_cur_r, rank_r = if_rk.results[0], if_rk.results[1]
-                        mgpu.utils.warp_barrier()
+                        _warp_barrier()
 
                         is_leader = arith.andi(
                             dig_ok, arith.cmpi(arith.CmpIPredicate.eq, lt_mask, c0_i32)
@@ -4629,7 +4619,7 @@ def _radix_sort_pairs_pallas(
                             new_wc = tot_p if r == 0 else arith.addi(wc_cur_r, tot_p)
                             _ptx_st_shared_u16_from_i32(new_wc, wc_addr)
                             scf.yield_([])
-                        mgpu.utils.warp_barrier()
+                        _warp_barrier()
 
                         own_keys.append(kv_r)
                         # Each warp processes 8 * 32 = 256 items -> rank_r in [0, 255] fits in u8.
@@ -4808,7 +4798,6 @@ def _radix_sort_pairs_pallas(
                 plgpu.SMEM((radix_r,), jnp.int32),
             ),
             num_threads=2,
-            compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
         )
@@ -4853,10 +4842,10 @@ def _scan_block_sums_pallas(
 
         @plgpu.inline_mgpu(
             arg_types=(
-                plgpu.RefType(write=False),
-                plgpu.RefType(),
-                plgpu.RefType(read=False),
-                plgpu.RefType(),
+                _REF_RO,
+                _REF_RW,
+                _REF_WO,
+                _REF_RW,
             ),
             return_type=(),
         )
@@ -4958,7 +4947,6 @@ def _scan_block_sums_pallas(
         input_output_aliases={0: 0},
         scratch_types=(plgpu.SMEM((warps + 1,), jnp.int32),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(blk_arr, eff_n_arr)
@@ -4978,14 +4966,14 @@ def _compact_vis_depth_pallas(
     block = 256
     items = 8
     chunk = block * items  # 2048 entries per CTA
-    n_blocks = pl.cdiv(n_entries, chunk)
+    n_blocks = cdiv(n_entries, chunk)
 
     def count_kernel(cnt_ref, blk_vis_ref, s_scan_ref):
         @plgpu.inline_mgpu(
             arg_types=(
-                plgpu.RefType(write=False),
-                plgpu.RefType(read=False),
-                plgpu.RefType(),
+                _REF_RO,
+                _REF_WO,
+                _REF_RW,
             ),
             return_type=(),
         )
@@ -5053,7 +5041,6 @@ def _compact_vis_depth_pallas(
         grid=(n_blocks,),
         scratch_types=(plgpu.SMEM((9,), jnp.int32),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(counts)
@@ -5073,9 +5060,9 @@ def _compact_vis_depth_pallas(
 
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 3,
-                *(plgpu.RefType(read=False),) * n_out,
-                *(plgpu.RefType(),) * n_sm,
+                *(_REF_RO,) * 3,
+                *(_REF_WO,) * n_out,
+                *(_REF_RW,) * n_sm,
             ),
             return_type=(),
         )
@@ -5241,7 +5228,6 @@ def _compact_vis_depth_pallas(
         grid=(n_blocks,),
         scratch_types=smem_types,
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(counts, dep_1d, blk_vis_offs)
@@ -5260,7 +5246,7 @@ def _gather_scan_counts_pallas(
     block = 256
     items = 8
     chunk = block * items  # 2048 entries per CTA
-    n_blocks = pl.cdiv(n_entries, chunk)
+    n_blocks = cdiv(n_entries, chunk)
     has_vc = vis_count is not None
     vc_arr = (
         jnp.asarray(vis_count, dtype=jnp.int32).reshape(1)
@@ -5271,10 +5257,10 @@ def _gather_scan_counts_pallas(
     def gather_sum_kernel(cnt_ref, ord_ref, vc_ref, cnt_ord_out, blk_sum_out, s_scan_ref):
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 3,
-                plgpu.RefType(read=False),
-                plgpu.RefType(read=False),
-                plgpu.RefType(),
+                *(_REF_RO,) * 3,
+                _REF_WO,
+                _REF_WO,
+                _REF_RW,
             ),
             return_type=(),
         )
@@ -5373,7 +5359,6 @@ def _gather_scan_counts_pallas(
         grid=(n_blocks,),
         scratch_types=(plgpu.SMEM((9,), jnp.int32),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(counts, order, vc_arr)
@@ -5382,9 +5367,9 @@ def _gather_scan_counts_pallas(
     def scan_active_kernel(cnt_ord_ref, blk_off_ref, vc_ref, end_off_out, s_scan_ref):
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 3,
-                plgpu.RefType(read=False),
-                plgpu.RefType(),
+                *(_REF_RO,) * 3,
+                _REF_WO,
+                _REF_RW,
             ),
             return_type=(),
         )
@@ -5484,7 +5469,6 @@ def _gather_scan_counts_pallas(
         grid=(n_blocks,),
         scratch_types=(plgpu.SMEM((9,), jnp.int32),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(counts_ord, blk_offs, vc_arr)
@@ -5503,9 +5487,9 @@ def _fill_tail_pallas(
 
         @plgpu.inline_mgpu(
             arg_types=(
-                plgpu.RefType(write=False),
-                plgpu.RefType(read=False),
-                plgpu.RefType(read=False),
+                _REF_RO,
+                _REF_WO,
+                _REF_WO,
             ),
             return_type=(),
         )
@@ -5543,10 +5527,9 @@ def _fill_tail_pallas(
             jax.ShapeDtypeStruct((max_pairs,), jnp.uint32),
             jax.ShapeDtypeStruct((max_pairs,), jnp.int32),
         ),
-        grid=(pl.cdiv(max_pairs, step),),
+        grid=(cdiv(max_pairs, step),),
         input_output_aliases={0: 0, 1: 1},
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(tile_keys, flatten_ids, jnp.asarray(pair_count, jnp.int32).reshape(1))
@@ -5587,9 +5570,9 @@ def isect_offset_encode_pallas(
     def kernel(ids_ref, pc_ref, out_ref):
         @plgpu.inline_mgpu(
             arg_types=(
-                plgpu.RefType(write=False),
-                plgpu.RefType(write=False),
-                plgpu.RefType(read=False),
+                _REF_RO,
+                _REF_RO,
+                _REF_WO,
             ),
             return_type=(),
         )
@@ -5659,9 +5642,8 @@ def isect_offset_encode_pallas(
     offsets = mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((total_tiles,), jnp.int32),
-        grid=(pl.cdiv(total_tiles, block),),
+        grid=(cdiv(total_tiles, block),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(ids_in, pc_in)

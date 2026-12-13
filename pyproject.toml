@@ -105,10 +105,47 @@ source = ["splatax"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["src"]
+src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["B007", "E4", "E7", "E9", "F", "I", "RUF022", "UP006", "UP007", "UP035", "UP045"]
+select = [
+    "B",
+    "C4",
+    "E4",
+    "E7",
+    "E9",
+    "F",
+    "I",
+    "PIE",
+    "RUF002",
+    "RUF003",
+    "RUF013",
+    "RUF022",
+    "RUF046",
+    "RUF059",
+    "SIM103",
+    "SIM105",
+    "SIM109",
+    "SIM211",
+    "UP006",
+    "UP007",
+    "UP015",
+    "UP018",
+    "UP032",
+    "UP034",
+    "UP035",
+    "UP045",
+    "W",
+]
+ignore = [
+    "B023",  # Intentional closure captures in JAX/MLIR/CuTe loop factories
+    "B024",  # Base classes with optional override hooks (no required abstract methods)
+    "B027",  # Optional no-op lifecycle hooks in base Strategy/Scene classes
+    "C408",  # Readable keyword-arg dict(...) builders in tests/helpers
+]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
 
 [tool.coverage.report]
 show_missing = true

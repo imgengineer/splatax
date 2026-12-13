@@ -14,18 +14,11 @@ from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
-from flax import nnx
 from jax import Array
 from PIL import Image
 
 from splatax.compression.sort import sort_splats
-from splatax.utils import inverse_log_transform, log_transform
-
-
-def _unwrap(v: Any) -> Array:
-    if isinstance(v, nnx.Variable):
-        return jnp.asarray(v.get_value())
-    return jnp.asarray(v)
+from splatax.utils import _unwrap_array as _unwrap, inverse_log_transform, log_transform
 
 
 def _dtype_name(arr: Array) -> str:
@@ -107,7 +100,7 @@ class PngCompression:
 
     def decompress(self, compress_dir: str) -> dict[str, Array]:
         """Decompress splats from ``compress_dir``."""
-        with open(os.path.join(compress_dir, "meta.json"), "r") as f:
+        with open(os.path.join(compress_dir, "meta.json")) as f:
             meta = json.load(f)
 
         splats: dict[str, Array] = {}

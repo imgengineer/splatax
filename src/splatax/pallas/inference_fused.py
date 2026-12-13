@@ -21,21 +21,35 @@ import math
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, llvm, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, llvm, math as math_d, memref as memref_d, scf
 
-from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MAX_ALPHA, SH_C0, TRANSMITTANCE_THRESHOLD
+from .._constants import (
+    ALPHA_THRESHOLD,
+    GAUSSIAN_EXTEND,
+    MAX_ALPHA,
+    SH_C0,
+    SH_C1 as _C1,
+    SH_C2_0 as _C2_0,
+    SH_C2_2 as _C2_2,
+    SH_C2_2B as _C2_2B,
+    SH_C2_4 as _C2_4,
+    SH_C3_0 as _C3_0,
+    SH_C3_1 as _C3_1,
+    SH_C3_2A as _C3_2A,
+    SH_C3_2B as _C3_2B,
+    SH_C3_3A as _C3_3A,
+    SH_C3_3B as _C3_3B,
+    TRANSMITTANCE_THRESHOLD,
+)
 from ._mgpu import (
     _REF_RO,
+    _REF_RW,
     _REF_WO,
     _extract_splat,
     _is_blackwell,
+    _memref_ptr,
     _ptx_abs,
     _ptx_bar_red_or_cta,
     _ptx_brev,
@@ -68,23 +82,8 @@ from ._mgpu import (
     mgpu_program_id,
 )
 
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
-
 _LN2: float = 0.6931471805599453
 _NEG_LOG2E: float = -1.4426950408889634
-
-# Real spherical harmonics (SH) basis constants (degrees 1..3)
-_C1: float = 0.48860251190292
-_C2_0: float = 1.092548430592079
-_C2_2: float = 0.9461746957575601
-_C2_2B: float = 0.3153915652525201
-_C2_4: float = 0.5462742152960395
-_C3_0: float = -0.5900435899266435
-_C3_1: float = 1.445305721320277
-_C3_2A: float = -2.285228997322329
-_C3_2B: float = 0.4570457994644658
-_C3_3A: float = 1.865881662950577
-_C3_3B: float = 1.119528997770346
 
 # Conservative float32 rounding margins for 8x4 warp-rect culling (matching rasterize.py / CuTe)
 _CULL_Q_MAX: float = 1.0e4
@@ -128,7 +127,7 @@ def _ptx_ld_global_v4_f16_as_i32(
     """Emit 16-byte aligned ``ld.global[hint].v4.u32`` on ``f16`` memref (8 f16s as 4 half2)."""
     f16 = ir.F16Type.get()
     i32 = ir.IntegerType.get_signless(32)
-    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_base = _memref_ptr(g_ir)
     g_ptr = llvm.getelementptr(
         g_base.type, g_base, [elem_off_i64], [-2147483648], f16, llvm.GEPNoWrapFlags.none
     )
@@ -154,7 +153,7 @@ def _ptx_ld_global_v2_f16_as_i32(
     """Emit 8-byte aligned ``ld.global.v2.u32`` on an ``f16`` memref (4 f16s as 2 half2 i32s)."""
     f16 = ir.F16Type.get()
     i32 = ir.IntegerType.get_signless(32)
-    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_base = _memref_ptr(g_ir)
     g_ptr = llvm.getelementptr(
         g_base.type, g_base, [elem_off_i64], [-2147483648], f16, llvm.GEPNoWrapFlags.none
     )
@@ -177,7 +176,7 @@ def _ptx_st_global_u64_f16(
 ) -> None:
     """Emit 8-byte aligned ``st.global.v2.b32`` storing 4 ``f16`` values (2 packed half2s)."""
     f16 = ir.F16Type.get()
-    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_base = _memref_ptr(g_ir)
     g_ptr = llvm.getelementptr(
         g_base.type, g_base, [elem_off_i64], [-2147483648], f16, llvm.GEPNoWrapFlags.none
     )
@@ -1302,9 +1301,8 @@ def infer_proj_sh_pallas(
             jax.ShapeDtypeStruct((n_gauss,), jnp.float32),
             jax.ShapeDtypeStruct((n_gauss * (8 if write_aos else 3),), jnp.float32),
         ),
-        grid=(pl.cdiv(n_gauss, block),),
+        grid=(cdiv(n_gauss, block),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_launch=True,
     )(means_1d, qso_1d, vm_1d, k_1d, *extra_in)
 
@@ -1431,7 +1429,7 @@ def infer_rasterize_macro16_pallas(
             arg_types=(
                 *((_REF_RO,) * n_in),
                 *((_REF_WO,) * n_out),
-                *((plgpu.RefType(),) * len(smem_refs)),
+                *((_REF_RW,) * len(smem_refs)),
                 plgpu.Layout.WG_SPLAT,
             ),
             return_type=(),
@@ -2128,7 +2126,6 @@ def infer_rasterize_macro16_pallas(
         grid=(num_macros,),
         scratch_types=scratch_types,
         num_threads=1,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
     )(m2d_1d, con_1d, col_1d, opa_1d, aos_1d, off_1d, fid_1d, bg_1d, pc_1d)
 
@@ -2262,7 +2259,7 @@ def infer_rasterize_rgbt_f16_pallas(
             arg_types=(
                 *((_REF_RO,) * n_in),
                 _REF_WO,
-                *((plgpu.RefType(),) * len(smem_refs)),
+                *((_REF_RW,) * len(smem_refs)),
                 plgpu.Layout.WG_SPLAT,
             ),
             return_type=(),
@@ -3136,7 +3133,6 @@ def infer_rasterize_rgbt_f16_pallas(
         grid=(num_tiles,),
         scratch_types=scratch_types,
         num_threads=num_threads,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
     )(m2d_1d, con_1d, col_1d, opa_1d, aos_1d, off_1d, fid_1d, bg_1d, pc_1d)
     return rgbt.reshape(1, height, width, 4)

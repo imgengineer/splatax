@@ -33,8 +33,7 @@ from splatax import (
 from splatax._ops import _cute_available, _pallas_available
 from splatax.contrib.dynamic import DeformationTable, DeformNetwork
 from splatax.losses import fused_l1_ssim_loss, identity_distance
-from splatax.profile import main as profile_main
-from splatax.profile import profiler, timeit
+from splatax.profile import main as profile_main, profiler, timeit
 from splatax.strategy.ops import split as strategy_split
 from splatax.training import TrainConfig, Trainer, create_splats_from_points
 
@@ -489,10 +488,8 @@ def test_examples_colmap_loading_packed_and_ssim_layout(tmp_path):
     if examples_dir not in sys.path:
         sys.path.insert(0, examples_dir)
 
-    from dynamic_surgical_trainer import Config as DynamicConfig
-    from dynamic_surgical_trainer import run_dynamic_training
-    from simple_trainer import Config as SimpleConfig
-    from simple_trainer import run_training
+    from dynamic_surgical_trainer import Config as DynamicConfig, run_dynamic_training
+    from simple_trainer import Config as SimpleConfig, run_training
     from simple_trainer_2dgs import Config2DGS, run_training_2dgs
 
     colmap_dir = _write_mini_colmap_dir(tmp_path / "colmap_scene")

@@ -163,11 +163,11 @@ class _FakeLidarParams:
 
     @property
     def n_rows(self) -> int:
-        return int(len(self.row_elevations_rad))
+        return len(self.row_elevations_rad)
 
     @property
     def n_columns(self) -> int:
-        return int(len(self.column_azimuths_rad))
+        return len(self.column_azimuths_rad)
 
 
 @dataclasses.dataclass

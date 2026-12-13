@@ -15,8 +15,7 @@ import optax
 from flax import nnx
 from jax import Array
 
-from .._ops import _use_pallas
-from .._ops import adam as _selective_adam_op
+from .._ops import _use_pallas, adam as _selective_adam_op
 
 # Called eagerly, the Pallas kernel is traced, lowered and compiled again on every call; jitted,
 # it compiles once per shape. The CuTe and pure JAX paths do not recompile and stay eager, also

@@ -15,23 +15,31 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import Array
+from jax import Array, pallas as pl
 from jax._src import core as _jax_core
 from jax._src.interpreters import ad as _jax_ad
-from jax.experimental import pallas as pl
 from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, llvm, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
-from jaxlib.mlir.dialects import vector as vec_d
+from jaxlib.mlir.dialects import (
+    arith,
+    gpu as gpu_d,
+    llvm,
+    math as math_d,
+    memref as memref_d,
+    scf,
+    vector as vec_d,
+)
 
 _GRID_AXIS_NAMES = ("gx", "gy", "gz")
+_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 _REF_RO = plgpu.RefType(write=False)
 _REF_WO = plgpu.RefType(read=False)
 _REF_RW = plgpu.RefType()
+_inline_ptx = mgpu.utils.inline_ptx
+_memref_ptr = mgpu.utils.memref_ptr
+_shfl_bfly = mgpu.utils.shfl_bfly
+_warp_barrier = mgpu.utils.warp_barrier
 _UNCACHEABLE = object()
 _EAGER_CACHE_MAXSIZE = 256
 _EAGER_KERNEL_CACHE: OrderedDict[Any, Callable[..., Any]] = OrderedDict()
@@ -204,7 +212,7 @@ def mgpu_build_tile_order_lpt(
 
     def kernel(off_ref, pc_ref, out_ref, s_off_ref, s_wcnt_ref):
         @plgpu.inline_mgpu(
-            arg_types=(_REF_RO, _REF_RO, _REF_WO, plgpu.RefType(), plgpu.RefType()),
+            arg_types=(_REF_RO, _REF_RO, _REF_WO, _REF_RW, _REF_RW),
             return_type=(),
         )
         def _run_lpt(ctx, off_ir, pc_ir, out_ir, soff_ir, swcnt_ir):
@@ -407,7 +415,6 @@ def mgpu_build_tile_order_lpt(
         grid=(1,),
         scratch_types=(plgpu.SMEM((32,), jnp.int32), plgpu.SMEM((256,), jnp.int32)),
         num_threads=2,
-        compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
         pdl_wait=True,
         pdl_launch=True,
     )(off_1d, pc_1d)
@@ -527,7 +534,6 @@ def mgpu_zero_buffers(sizes: Sequence[int]) -> tuple[Array, ...]:
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for sz in sizes_t),
         grid=(max(pl.cdiv(max_sz, step), 1),),
         num_threads=2,
-        compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
         pdl_launch=True,
     )()
     return (res,) if not isinstance(res, tuple) else tuple(res)
@@ -713,7 +719,6 @@ def mgpu_zero_buffers_warp32(
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for sz in sizes_t),
         grid=(max(pl.cdiv(n_rows, 256), 1),),
         num_threads=2,
-        compiler_params=plgpu.CompilerParams(reduction_scratch_bytes=0),
         pdl_launch=True,
     )(radii_1d)
     return (res,) if not isinstance(res, tuple) else tuple(res)
@@ -1057,11 +1062,11 @@ def mgpu_call(
     scratch_types: Sequence[Any] | tuple[Any, ...] = (),
     num_threads: int = 1,
     uninit_outputs: bool = False,
-    compiler_params: Any = None,
+    compiler_params: Any = _NO_REDUCE,
     pdl_wait: bool = False,
     pdl_launch: bool = False,
 ) -> Callable[..., Any]:
-    """Launch a Mosaic GPU kernel matching ``pl.pallas_call`` semantics + zero-copy aliases.
+    """Launch a Mosaic GPU kernel with zero-copy aliases, default zero reduction scratch, and PDL.
 
     When ``pdl_wait`` / ``pdl_launch`` is set on Hopper+ (``sm_90+``), inserts Pallas
     Programmatic Dependent Launch (PDL) ``griddepcontrol`` instructions at kernel entry:
@@ -1139,7 +1144,7 @@ def mgpu_call(
             def _wrapped(*k_refs):
                 ro_refs = k_refs[: len(ro_indices)]
                 scratch_refs = k_refs[len(ro_indices) :]
-                in_map = {idx: r for idx, r in zip(ro_indices, ro_refs)}
+                in_map = dict(zip(ro_indices, ro_refs, strict=True))
                 for in_idx, pos in alias_pos.items():
                     in_map[in_idx] = state_refs[pos]
                 full_in_refs = [in_map[i] for i in range(len(args))]
@@ -3209,7 +3214,7 @@ def _mlir_flush_chunk_grads_packed(
             )
             w_byte_stride = chunk_sz * grad_stride * 4
             for grp in range(4):
-                fields_grp = [f for f in range(grp, n_fields, 4)]
+                fields_grp = list(range(grp, n_fields, 4))
                 if not fields_grp:
                     continue
                 if_grp = scf.IfOp(

@@ -12,17 +12,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, llvm, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, llvm, math as math_d, memref as memref_d, scf
 
 from .._math import _fixed_order_sum, _take_fixed_order
 from ._mgpu import (
+    _REF_RO,
+    _REF_RW,
+    _REF_WO,
     _emit_atomic_add_elem,
     _is_blackwell,
     _ptx_ld_shared_f32,
@@ -32,9 +30,9 @@ from ._mgpu import (
     _smem_base_u32,
     mgpu_call,
 )
+from ._mlir_math import _mlir_warp_sum_f32
 from ._vma import vary_outputs, vma_bwd, vma_fwd
 
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 _BLOCK = 256
 _WARPS = _BLOCK // 32
 _LUMA_R = float(np.float32(0.299))
@@ -134,10 +132,10 @@ def _bg_fwd_kernel_call(
     def kernel(g_ref, rgb_ref, idx_ref, out_ref):
         @plgpu.inline_mgpu(
             arg_types=(
-                plgpu.RefType(write=False),
-                plgpu.RefType(write=False),
-                plgpu.RefType(write=False),
-                plgpu.RefType(read=False),
+                _REF_RO,
+                _REF_RO,
+                _REF_RO,
+                _REF_WO,
             ),
             return_type=(),
         )
@@ -276,10 +274,9 @@ def _bg_fwd_kernel_call(
     return mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((total_px * 3,), jnp.float32),
-        grid=(pl.cdiv(total_px, _BLOCK),),
+        grid=(cdiv(total_px, _BLOCK),),
         num_threads=2,
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(grids_1d, rgb_1d, idx_1d)
@@ -325,11 +322,11 @@ def _bg_bwd_kernel_call(
 
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 4,
-                plgpu.RefType(read=False),
-                plgpu.RefType(),
-                plgpu.RefType(),
-                plgpu.RefType(),
+                *(_REF_RO,) * 4,
+                _REF_WO,
+                _REF_RW,
+                _REF_RW,
+                _REF_RW,
             ),
             return_type=(),
         )
@@ -695,8 +692,7 @@ def _bg_bwd_kernel_call(
                                     red_c = []
                                     for wc in w_xy_r:
                                         vk = arith.mulf(gc_z, wc)
-                                        for delta in (16, 8, 4, 2, 1):
-                                            vk = arith.addf(vk, mgpu.utils.shfl_bfly(vk, delta))
+                                        vk = _mlir_warp_sum_f32(vk)
                                         red_c.append(vk)
                                     if_l0 = scf.IfOp(is_l0)
                                     with ir.InsertionPoint(if_l0.then_block):
@@ -772,7 +768,6 @@ def _bg_bwd_kernel_call(
             plgpu.SMEM((acc_elems,), jnp.float32),
         ),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(grids_1d, rgb_1d, idx_1d, dout_1d, grad_sel_zero)
@@ -985,9 +980,9 @@ def _ppisp_fwd_kernel_call(
     def kernel(rgb_ref, p19_ref, out_ref):
         @plgpu.inline_mgpu(
             arg_types=(
-                plgpu.RefType(write=False),
-                plgpu.RefType(write=False),
-                plgpu.RefType(read=False),
+                _REF_RO,
+                _REF_RO,
+                _REF_WO,
             ),
             return_type=(),
         )
@@ -1007,7 +1002,7 @@ def _ppisp_fwd_kernel_call(
             c_vlo, c_vhi = arith.constant(f32, 0.1), arith.constant(f32, 2.0)
 
             lin_blk = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
-            blks_per_b = pl.cdiv(hw, _BLOCK)
+            blks_per_b = cdiv(hw, _BLOCK)
             if b_cnt == 1:
                 b_i = arith.constant(i32, 0)
                 bx = lin_blk
@@ -1064,10 +1059,9 @@ def _ppisp_fwd_kernel_call(
     return mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((total_px * 3,), jnp.float32),
-        grid=(b_cnt * pl.cdiv(hw, _BLOCK),),
+        grid=(b_cnt * cdiv(hw, _BLOCK),),
         num_threads=2,
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(rgb_1d, p19_1d)
@@ -1078,16 +1072,16 @@ def _ppisp_bwd_kernel_call(
 ) -> tuple[Array, Array]:
     hw = h_img * w_img
     total_px = b_cnt * hw
-    n_ctas = max(min(pl.cdiv(hw, _BLOCK), 256), 1)
+    n_ctas = max(min(cdiv(hw, _BLOCK), 256), 1)
     stride = n_ctas * _BLOCK
 
     def kernel(rgb_ref, p19_ref, dout_ref, drgb_ref, part_ref, s_red_ref):
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 3,
-                plgpu.RefType(read=False),
-                plgpu.RefType(read=False),
-                plgpu.RefType(),
+                *(_REF_RO,) * 3,
+                _REF_WO,
+                _REF_WO,
+                _REF_RW,
             ),
             return_type=(),
         )
@@ -1238,8 +1232,7 @@ def _ppisp_bwd_kernel_call(
             red_vals = list(loop.results[1:])
             for k in range(19):
                 vk = red_vals[k]
-                for delta in (16, 8, 4, 2, 1):
-                    vk = arith.addf(vk, mgpu.utils.shfl_bfly(vk, delta))
+                vk = _mlir_warp_sum_f32(vk)
                 red_vals[k] = vk
             if_l0 = scf.IfOp(is_l0)
             with ir.InsertionPoint(if_l0.then_block):
@@ -1288,7 +1281,6 @@ def _ppisp_bwd_kernel_call(
         uninit_outputs=True,
         scratch_types=(plgpu.SMEM((_WARPS * 19,), jnp.float32),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(rgb_1d, p19_1d, dout_1d)

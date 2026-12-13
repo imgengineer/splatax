@@ -370,7 +370,7 @@ def _load_lpips_stages(
         raise ValueError(f"Unknown LPIPS net {net!r}; expected 'alex' or 'vgg'")
 
     stages_list: list[_LPIPSStage] = []
-    for (c_in, c_out, ksz, stride, seed), sc in zip(specs, stage_scales):
+    for (c_in, c_out, ksz, stride, seed), sc in zip(specs, stage_scales, strict=True):
         w = _make_gabor_bank(c_in, c_out, ksz, seed=seed)
         b = np.zeros((c_out,), dtype=np.float32)
         stages_list.append(

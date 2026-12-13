@@ -393,7 +393,7 @@ def test_shard_map_vma_gpu(monkeypatch, backend):
 
     s_val, s_grads = _sharded(means, quats, scales, opas, sh, vms, Ks)
     np.testing.assert_allclose(float(s_val), float(ref_val), rtol=1e-4, atol=1e-4)
-    for sg, rg in zip(s_grads, ref_grads):
+    for sg, rg in zip(s_grads, ref_grads, strict=True):
         np.testing.assert_allclose(np.asarray(sg), np.asarray(rg), rtol=1e-3, atol=1e-3)
 
     # Data parallel: replicated Gaussians and one shared background color, sharded cameras
@@ -683,7 +683,7 @@ def test_vmap_value_and_grad_gpu(monkeypatch, backend):
     for b, seed in enumerate((9, 10)):
         means, quats, scales, opas, sh, vms, Ks = _small_scene(seed)
         scenes.append((means, quats, scales, opas, sh, vms.at[:, 0, 3].set(0.05 * b), Ks))
-    batched = [jnp.stack(xs) for xs in zip(*scenes)]
+    batched = [jnp.stack(xs) for xs in zip(*scenes, strict=True)]
 
     def _loss_3d(m, q, s, o, c, vm, K):
         return jnp.sum(rasterization(m, q, s, o, c, vm, K, W, H, sh_degree=1, packed=False)[0])
@@ -697,5 +697,5 @@ def test_vmap_value_and_grad_gpu(monkeypatch, backend):
         for b, scene in enumerate(scenes):
             ref_val, ref_grads = jax.jit(vg_fn)(*scene)
             np.testing.assert_allclose(float(v_val[b]), float(ref_val), rtol=1e-4, atol=1e-4)
-            for vg, rg in zip(v_grads, ref_grads):
+            for vg, rg in zip(v_grads, ref_grads, strict=True):
                 np.testing.assert_allclose(np.asarray(vg[b]), np.asarray(rg), rtol=1e-3, atol=1e-3)

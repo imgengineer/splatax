@@ -13,14 +13,9 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 from jax import Array, lax
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import align_to, cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from .._constants import (
     ALPHA_THRESHOLD,
@@ -37,6 +32,7 @@ from ._mgpu import (
     _emit_atomic_add_elem,
     _emit_atomic_add_v2_f32,
     _extract_splat,
+    _inline_ptx,
     _is_blackwell,
     _mlir_butterfly_warp_sums,
     _mlir_flush_chunk_grads_packed,
@@ -71,6 +67,7 @@ from ._mgpu import (
     _ptx_st_shared_v4_f32,
     _ptx_vote_any,
     _ptx_vote_ballot,
+    _shfl_bfly,
     _smem_addr_u32,
     _smem_base_u32,
     mgpu_any_cta,
@@ -91,6 +88,10 @@ from ._mgpu import (
     mgpu_zero_buffers_warp32,
     mgpu_zeros,
 )
+from ._mlir_math import (
+    _mlir_warp_sum_f32,
+    _subtile_shape,
+)
 from ._vma import vary_outputs, vma_bwd, vma_fwd
 from .sh import _mlir_view_sh_bases
 
@@ -99,7 +100,6 @@ _FWD_CHUNK: int = 32
 _FWD_FUSED_AOS_CHUNK: int = 64
 _FWD_FUSED_SOA_CHUNK: int = 64
 _BWD_CHUNK: int = 32
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 # Lanes that share one segment in the deterministic row reduction (a power of two <= 32).
 _DET_GROUP: int = 8
 
@@ -353,17 +353,6 @@ def _mlir_reaches_rect_ext(
         arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(arith.subf(my, cy)), _mlir_rect_reach(ey, hy)),
     )
     return arith.xori(out_box, arith.constant(i1, 1))
-
-
-def _subtile_shape(tile_size: int, target_h: int, target_w: int) -> tuple[int, int, int, int]:
-    sub_h = min(tile_size, target_h)
-    sub_w = min(tile_size, target_w)
-    return (
-        sub_h,
-        sub_w,
-        (tile_size + sub_h - 1) // sub_h,
-        (tile_size + sub_w - 1) // sub_w,
-    )
 
 
 def _aos_stride_3dgs(cdim: int) -> int:
@@ -652,9 +641,8 @@ def _pack_aos_3dgs_pallas(
     return mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((m_count * aos_stride,), jnp.float32),
-        grid=(pl.cdiv(m_count, 256),),
+        grid=(cdiv(m_count, 256),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m2d_1d, con_1d, col_1d, opa_1d, ord_arg, cnt_arg, rad_arg, *sh_args)
@@ -679,12 +667,12 @@ def _store_rgb_warp_grads(grads: list[ir.Value], lane: ir.Value, row_u32: ir.Val
             a, b = level[j], level[j + half]
             keep = arith.select(upper, b, a)
             send = arith.select(upper, a, b)
-            merged.append(arith.addf(keep, mgpu.utils.shfl_bfly(send, delta)))
+            merged.append(arith.addf(keep, _shfl_bfly(send, delta)))
         if len(level) % 2:
             tail = level[-1]
-            merged.append(arith.addf(tail, mgpu.utils.shfl_bfly(tail, delta)))
+            merged.append(arith.addf(tail, _shfl_bfly(tail, delta)))
         level = merged
-    value = arith.addf(level[0], mgpu.utils.shfl_bfly(level[0], 1))
+    value = arith.addf(level[0], _shfl_bfly(level[0], 1))
 
     two = arith.constant(i32, 2)
     first = arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane, arith.constant(i32, 3)), zero)
@@ -850,7 +838,7 @@ def _backward_3dgs_pallas_fused(
             *((_REF_RO,) * n_ro),
             *((_REF_RW,) * n_grad_bufs),
             *((_REF_WO,) * n_extra_out),
-            *((plgpu.RefType(),) * len(scratch_refs)),
+            *((_REF_RW,) * len(scratch_refs)),
             plgpu.Layout.WG_SPLAT,
         )
 
@@ -1135,8 +1123,7 @@ def _backward_3dgs_pallas_fused(
                         pix_vrs[0][c],
                         arith.mulf(pix_tfs[1], pix_vrs[1][c]),
                     )
-                    for delta in (16, 8, 4, 2, 1):
-                        wbg = arith.addf(wbg, mgpu.utils.shfl_bfly(wbg, delta))
+                    wbg = _mlir_warp_sum_f32(wbg)
                     if_l0_bg = scf.IfOp(is_l0)
                     with ir.InsertionPoint(if_l0_bg.then_block):
                         _ptx_st_shared_f32(wbg, wbg_w_addr, c * 4 * 4)
@@ -2468,7 +2455,6 @@ def _backward_3dgs_pallas_fused(
         input_output_aliases={n_ro + i: i for i in range(n_grad_bufs)},
         scratch_types=tuple(scratch_list),
         uninit_outputs=True,  # the rows buffer: the reduction reads only flagged rows
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(*ro_arrays, *zero_bufs)
@@ -2566,7 +2552,7 @@ def _forward_3dgs_pallas_fused(
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
             *out_arg_types,
-            *((plgpu.RefType(),) * len(scratch_refs)),
+            *((_REF_RW,) * len(scratch_refs)),
             plgpu.Layout.WG_SPLAT,
         )
 
@@ -3431,7 +3417,6 @@ def _forward_3dgs_pallas_fused(
         scratch_types=scratch_types,
         uninit_outputs=use_split,
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(*fwd_call_args)
@@ -3898,7 +3883,6 @@ def _forward_3dgs_pallas_t8(
         ),
         grid=(num_groups,),
         num_threads=1,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m2d_1d, con_1d, col_1d, opa_1d, off_1d, fid_1d, bg_1d, msk_1d, pc_1d, packed_1d)
@@ -4102,8 +4086,7 @@ def _backward_3dgs_pallas_t8(
                         wbg = math_d.fma(
                             pix_tfs[0], pix_vrs[0][c], arith.mulf(pix_tfs[1], pix_vrs[1][c])
                         )
-                        for delta in (16, 8, 4, 2, 1):
-                            wbg = arith.addf(wbg, mgpu.utils.shfl_bfly(wbg, delta))
+                        wbg = _mlir_warp_sum_f32(wbg)
                         if_bg = scf.IfOp(
                             arith.andi(is_l0, arith.cmpf(arith.CmpFPredicate.ONE, wbg, c0_f32))
                         )
@@ -4381,7 +4364,6 @@ def _backward_3dgs_pallas_t8(
         grid=(num_groups,),
         input_output_aliases={n_ro + i: i for i in range(n_grad_bufs)},
         num_threads=1,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(
@@ -4507,7 +4489,7 @@ def _forward_3dgs_pallas(
     sub_h, sub_w, subs_y, subs_x = _subtile_shape(tile_size, target_h, target_w)
     subs_per_tile = subs_y * subs_x
     n_pix = sub_h * sub_w
-    vec_n = max(128, ((n_pix + 127) // 128) * 128)
+    vec_n = max(128, align_to(n_pix, 128))
     chunk_sz = _FWD_CHUNK
     prefetch_col = cdim <= 8
     n_attr = 6 + (cdim if prefetch_col else 0)
@@ -4688,6 +4670,7 @@ def _forward_3dgs_pallas(
             plgpu.SMEM((chunk_sz,), jnp.int32),
             plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),
         ),
+        compiler_params=None,
     )(m2d_1d, con_1d, col_1d, opa_1d, off_1d, fid_1d, bg_1d, msk_1d, pc_1d)
 
 
@@ -4798,7 +4781,7 @@ def _det_reduce_rows_pallas(
                 acc = [
                     arith.addf(
                         a,
-                        mgpu.utils.inline_ptx(
+                        _inline_ptx(
                             f"shfl.sync.down.b32 $0, $1, {delta}, {shfl_c}, 0xffffffff;",
                             a,
                             result_types=f32,
@@ -4832,10 +4815,9 @@ def _det_reduce_rows_pallas(
         mgpu_call(
             kernel,
             out_shape=tuple(jax.ShapeDtypeStruct(a.shape, jnp.float32) for a in outs),
-            grid=(pl.cdiv(n_seg, segs_per_block),),
+            grid=(cdiv(n_seg, segs_per_block),),
             num_threads=2,
             input_output_aliases={n_in + i: i for i in range(n_out)},
-            compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
         )(*in_arrays, *outs)
@@ -5036,7 +5018,7 @@ def _backward_3dgs_pallas(
     sub_h, sub_w, subs_y, subs_x = _subtile_shape(tile_size, target_h, target_w)
     subs_per_tile = subs_y * subs_x
     n_pix = sub_h * sub_w
-    vec_n = max(128, ((n_pix + 127) // 128) * 128)
+    vec_n = max(128, align_to(n_pix, 128))
     chunk_sz = _BWD_CHUNK
     prefetch_col = cdim <= 8
     batch_col = cdim <= 8
@@ -5307,6 +5289,7 @@ def _backward_3dgs_pallas(
             plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),
             plgpu.SMEM((4 * n_grad * chunk_sz,), jnp.float32),
         ),
+        compiler_params=None,
     )(
         m2d_1d,
         con_1d,

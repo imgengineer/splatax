@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections import OrderedDict
 from typing import Any
 
@@ -262,10 +263,8 @@ class GaussianInferenceRenderer:
         return 0 if self._released else self._num_gaussians
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.release()
-        except Exception:
-            pass
 
     def __enter__(self) -> GaussianInferenceRenderer:
         return self

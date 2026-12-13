@@ -1062,7 +1062,7 @@ class NCoreDataset:
         return sensors
 
     def __len__(self) -> int:
-        return int(len(self.indices))
+        return len(self.indices)
 
     def __getitem__(self, item: int) -> dict[str, Any]:
         sensors = self._get_camera_sensors()

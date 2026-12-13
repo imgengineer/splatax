@@ -84,8 +84,7 @@ def _pallas_available() -> bool:
     if jax.default_backend() != "gpu":
         return False
     try:
-        from jax.experimental import pallas as pl  # noqa: F401
-        from jax.experimental.pallas import mosaic_gpu as plgpu  # noqa: F401
+        from jax.pallas import mosaic_gpu as plgpu  # noqa: F401
     except ImportError:
         return False
     # Mosaic GPU requires Hopper (sm_90a, compute capability >= 9.0) or newer

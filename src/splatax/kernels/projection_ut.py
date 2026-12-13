@@ -1061,7 +1061,7 @@ def _proj_ut_general_kernel(
 
         radial_dist = cute.sqrt(mc0 * mc0 + mc1 * mc1 + mc2 * mc2)
         use_radial_cull: cutlass.Constexpr = (not global_z_order) and (
-            cam_mode == _CAM_LIDAR or cam_mode == _CAM_FTHETA
+            cam_mode in (_CAM_LIDAR, _CAM_FTHETA)
         )
         cull_depth = radial_dist if cutlass.const_expr(use_radial_cull) else mc2
         depth_out = mc2 if cutlass.const_expr(global_z_order) else radial_dist

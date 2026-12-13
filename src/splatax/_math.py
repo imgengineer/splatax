@@ -15,7 +15,7 @@ from jax._src import core as _jax_core
 
 # Insert an XLA optimization barrier every few pairwise reduction stages. Without it, XLA GPU's
 # fusion heuristic inlines and duplicates the entire slice/add tree for medium reduction lengths
-# (~500–1600 elements), inflating compile time by hundreds of milliseconds per call.
+# (~500-1600 elements), inflating compile time by hundreds of milliseconds per call.
 _FIXED_SUM_BARRIER_STRIDE = 3
 
 

@@ -155,21 +155,13 @@ def _infer_gpu_pipeline(
     if backend == "pallas":
         from splatax.pallas.inference_fused import (
             infer_proj_sh_pallas as _proj_sh_fn,
-        )
-        from splatax.pallas.inference_fused import (
             infer_rasterize_macro16_pallas as _macro16_fn,
-        )
-        from splatax.pallas.inference_fused import (
             infer_rasterize_rgbt_f16_pallas as _rgbt_f16_fn,
         )
     else:
         from splatax.kernels.inference_fused import (
             infer_proj_sh_cute as _proj_sh_fn,
-        )
-        from splatax.kernels.inference_fused import (
             infer_rasterize_macro16_cute as _macro16_fn,
-        )
-        from splatax.kernels.inference_fused import (
             infer_rasterize_rgbt_f16_cute as _rgbt_f16_fn,
         )
 

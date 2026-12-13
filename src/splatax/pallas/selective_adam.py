@@ -10,16 +10,15 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from .._constants import SH_C0
 from ._mgpu import (
+    _REF_RO,
+    _REF_RW,
+    _REF_WO,
     _is_blackwell,
     _mlir_sigmoid,
     _ptx_ex2_approx,
@@ -46,7 +45,6 @@ from .sh import _mlir_sh_bases_eval, _mlir_sh_deriv_accum
 
 _INV_SH_C0 = 1.0 / SH_C0
 _SHN_CS_MAX_ROWS_BLACKWELL = 524_288
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 
 
 def _mlir_adam_elem(
@@ -328,12 +326,12 @@ def selective_adam_pallas(
 
         @plgpu.inline_mgpu(
             arg_types=(
-                plgpu.RefType(write=False),
-                plgpu.RefType(write=False),
-                plgpu.RefType(write=False),
-                plgpu.RefType(),
-                plgpu.RefType(),
-                plgpu.RefType(),
+                _REF_RO,
+                _REF_RO,
+                _REF_RO,
+                _REF_RW,
+                _REF_RW,
+                _REF_RW,
             ),
             return_type=(),
         )
@@ -427,10 +425,9 @@ def selective_adam_pallas(
             jax.ShapeDtypeStruct((n_elems,), jnp.float32),
             jax.ShapeDtypeStruct((n_elems,), jnp.float32),
         ),
-        grid=(pl.cdiv(n_elems, cta_elems),),
+        grid=(cdiv(n_elems, cta_elems),),
         input_output_aliases={0: 0, 2: 1, 3: 2},
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(
@@ -476,7 +473,7 @@ def selective_adam_fused6_pallas(
     block = 256
     bw_vec = 8 if _is_blackwell() else 4
     vecs_act = tuple(bw_vec if (not has_valid and elems_act[s] >= 8) else 1 for s in range(k_act))
-    blks_act = tuple(pl.cdiv(elems_act[s], block * vecs_act[s]) for s in range(k_act))
+    blks_act = tuple(cdiv(elems_act[s], block * vecs_act[s]) for s in range(k_act))
     blk_starts: list[int] = [0]
     for b_cnt in blks_act:
         blk_starts.append(blk_starts[-1] + b_cnt)
@@ -502,10 +499,10 @@ def selective_adam_fused6_pallas(
         ovs = refs[out_base + 2 * k_act : out_base + 3 * k_act]
 
         arg_types = (
-            *(plgpu.RefType(write=False),) * k_act,
-            plgpu.RefType(write=False),
-            plgpu.RefType(write=False),
-            *(plgpu.RefType(),) * (3 * k_act),
+            *(_REF_RO,) * k_act,
+            _REF_RO,
+            _REF_RO,
+            *(_REF_RW,) * (3 * k_act),
         )
 
         @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
@@ -648,7 +645,6 @@ def selective_adam_fused6_pallas(
         grid=(total_blks,),
         input_output_aliases=aliases,
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(
@@ -691,10 +687,10 @@ def prep_scales_opacities_pallas(scales_raw: Array, opacities_raw: Array) -> tup
     def kernel(sc_ref, op_ref, osc_ref, oop_ref):
         @plgpu.inline_mgpu(
             arg_types=(
-                plgpu.RefType(write=False),
-                plgpu.RefType(write=False),
-                plgpu.RefType(read=False),
-                plgpu.RefType(read=False),
+                _REF_RO,
+                _REF_RO,
+                _REF_WO,
+                _REF_WO,
             ),
             return_type=(),
         )
@@ -768,9 +764,8 @@ def prep_scales_opacities_pallas(scales_raw: Array, opacities_raw: Array) -> tup
             jax.ShapeDtypeStruct((n_sc,), jnp.float32),
             jax.ShapeDtypeStruct((n_rows,), jnp.float32),
         ),
-        grid=(pl.cdiv(n_sc, block * 4),),
+        grid=(cdiv(n_sc, block * 4),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(sc_flat, op_flat)
@@ -959,7 +954,7 @@ def selective_adam_trainer_tail_pallas(
         def _add_ref(name: str, ref: Any, *, writable: bool = False) -> None:
             ridx[name] = len(active_refs)
             active_refs.append(ref)
-            active_ref_types.append(plgpu.RefType() if writable else plgpu.RefType(write=False))
+            active_ref_types.append(_REF_RW if writable else _REF_RO)
 
         for k in range(5):
             if projection_updated and k in (1, 2):
@@ -2471,7 +2466,7 @@ def selective_adam_trainer_tail_pallas(
 
     dummy1 = jnp.zeros((1,), dtype=jnp.float32)
     flat_args: list[Array] = []
-    for k, (p, g, m, v) in enumerate(zip(params, grads, exp_avgs, exp_avg_sqs)):
+    for k, (p, g, m, v) in enumerate(zip(params, grads, exp_avgs, exp_avg_sqs, strict=True)):
         if k == 5 and not has_shN:
             flat_args.extend((dummy1, dummy1, dummy1, dummy1))
         else:
@@ -2558,11 +2553,10 @@ def selective_adam_trainer_tail_pallas(
     outs = mgpu_call(
         kernel,
         out_shape=tuple(out_specs_list),
-        grid=(pl.cdiv(n_rows, rows_per_cta),),
+        grid=(cdiv(n_rows, rows_per_cta),),
         input_output_aliases=aliases,
         scratch_types=tuple(scratch_list),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(*flat_args)
@@ -2642,7 +2636,7 @@ def mcmc_inject_noise_pallas(
         del m_in
 
         @plgpu.inline_mgpu(
-            arg_types=(plgpu.RefType(write=False),) * 6 + (plgpu.RefType(),),
+            arg_types=(_REF_RO,) * 6 + (_REF_RW,),
             return_type=(),
         )
         def _run(ctx, s_ir, q_ir, o_ir, sd_ir, ns_ir, na_ir, mo_ir):
@@ -2818,10 +2812,9 @@ def mcmc_inject_noise_pallas(
     out = mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((n_rows * 3,), jnp.float32),
-        grid=(pl.cdiv(n_rows, 256),),
+        grid=(cdiv(n_rows, 256),),
         input_output_aliases={0: 0},
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m_1d, s_1d, q_1d, o_1d, seed_1d, ns_1d, n_act_1d)

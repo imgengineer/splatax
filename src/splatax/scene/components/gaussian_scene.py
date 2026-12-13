@@ -13,17 +13,12 @@ import numpy as np
 from flax import nnx
 from jax import Array
 
+from ...utils import _unwrap_array as _unwrap
 from .base import Scene
 
 
 def _idx_dtype():
     return jnp.int64 if jax.config.jax_enable_x64 else jnp.int32
-
-
-def _unwrap(value: Any) -> Array:
-    if isinstance(value, nnx.Variable):
-        return jnp.asarray(value.get_value())
-    return jnp.asarray(value)
 
 
 def _wrap_param(value: Any, requires_grad: bool = True) -> nnx.Variable:
@@ -37,9 +32,7 @@ def _is_trainable(value: Any) -> bool:
     if isinstance(value, nnx.Param):
         # ``requires_grad=False`` metadata freezes a parameter, as in ``Strategy.check_sanity``.
         return bool(getattr(value, "requires_grad", True))
-    if isinstance(value, nnx.Variable):
-        return False
-    return True
+    return not isinstance(value, nnx.Variable)
 
 
 class GaussianScene(Scene, nnx.Module):

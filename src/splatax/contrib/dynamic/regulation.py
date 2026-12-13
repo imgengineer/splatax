@@ -10,8 +10,9 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import jax.numpy as jnp
-from flax import nnx
 from jax import Array
+
+from ...utils import _unwrap_array as _unwrap
 
 if TYPE_CHECKING:
     from .hexplane import HexPlaneField
@@ -22,12 +23,6 @@ __all__ = [
     "time_l1",
     "time_smoothness",
 ]
-
-
-def _unwrap(p: Any) -> Array:
-    if isinstance(p, nnx.Variable):
-        return jnp.asarray(p.get_value())
-    return jnp.asarray(p)
 
 
 def _second_difference_squared(planes: Sequence[Any]) -> Array:

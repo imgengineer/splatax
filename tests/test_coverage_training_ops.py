@@ -18,15 +18,19 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from splatax import _ops
-from splatax import rendering as sr
+from splatax import _ops, rendering as sr
 from splatax._cameras import RollingShutterType
 from splatax.data import ColmapCamera, Frame
 from splatax.optimizers import SelectiveAdam
 from splatax.strategy.default import DefaultStrategy
-from splatax.training import TrainConfig, Trainer, checkpoint, create_splats_from_points
-from splatax.training import modules as tmods
-from splatax.training import trainer as tr_mod
+from splatax.training import (
+    TrainConfig,
+    Trainer,
+    checkpoint,
+    create_splats_from_points,
+    modules as tmods,
+    trainer as tr_mod,
+)
 from splatax.training._step import build_compiled_train_step
 
 
@@ -77,7 +81,7 @@ def test_ops_backend_detection_and_feature_flags(monkeypatch):
         assert _ops._cute_available() is True
 
         def block_mosaic(name, *a, **kw):
-            if "mosaic" in name or name == "jax.experimental.pallas":
+            if "mosaic" in name or name == "jax.pallas":
                 raise ImportError("no mosaic")
             return orig_import(name, *a, **kw)
 
@@ -86,10 +90,10 @@ def test_ops_backend_detection_and_feature_flags(monkeypatch):
         assert _ops._pallas_available() is False
 
         monkeypatch.setattr(builtins, "__import__", orig_import)
-        fake_pl = types.ModuleType("jax.experimental.pallas")
-        fake_pl.mosaic_gpu = types.ModuleType("jax.experimental.pallas.mosaic_gpu")
-        monkeypatch.setitem(sys.modules, "jax.experimental.pallas", fake_pl)
-        monkeypatch.setitem(sys.modules, "jax.experimental.pallas.mosaic_gpu", fake_pl.mosaic_gpu)
+        fake_pl = types.ModuleType("jax.pallas")
+        fake_pl.mosaic_gpu = types.ModuleType("jax.pallas.mosaic_gpu")
+        monkeypatch.setitem(sys.modules, "jax.pallas", fake_pl)
+        monkeypatch.setitem(sys.modules, "jax.pallas.mosaic_gpu", fake_pl.mosaic_gpu)
         monkeypatch.setattr(
             jax, "devices", lambda kind=None: [SimpleNamespace(compute_capability="8.6")]
         )

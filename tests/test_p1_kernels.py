@@ -386,7 +386,7 @@ def test_lidar_ut_isect_and_eval3d_cute_vs_jax_parity_and_grads():
         return isect_tiles_lidar(lidar, xy, rad, dep, max_isects=2048)
 
     with use_backend("cute"):
-        tpg_jit, ids_jit, fids_jit = _jit_isect(xy_ref, rad_ref, dep_ref)
+        tpg_jit, _ids_jit, fids_jit = _jit_isect(xy_ref, rad_ref, dep_ref)
     n_real = int(fids_ref.shape[0])
     np.testing.assert_array_equal(np.asarray(tpg_jit), np.asarray(tpg_ref))
     np.testing.assert_array_equal(np.asarray(fids_jit)[:n_real], np.asarray(fids_ref))
@@ -460,7 +460,7 @@ def test_lidar_ut_isect_and_eval3d_cute_vs_jax_parity_and_grads():
 def test_eval3d_tile8_aos_and_camera_ray_grads_parity(tile_size: int, cdim: int, mode: str):
     """Verify Eval3D tile_size=8 AoS 1-warp, tile_size=16 AoS 4-warp, generic cdim=5, and cam/ray grads."""
     W, H = 24, 20
-    means, quats, scales, opacities, colors_3, viewmats, Ks = _make_scene(
+    means, quats, scales, opacities, _colors_3, _viewmats, Ks = _make_scene(
         seed=33 + tile_size + cdim, B=1, C=2, N=20, W=W, H=H
     )
     colors = jax.random.uniform(
@@ -541,11 +541,11 @@ def test_eval3d_tile8_aos_and_camera_ray_grads_parity(tile_size: int, cdim: int,
 
     args = (means, quats, scales, colors, opacities, bg, rotvecs, transs, Ks, custom_rays)
     with use_backend("jax"):
-        (v_ref, aux_ref), g_ref = jax.value_and_grad(_loss, argnums=tuple(range(10)), has_aux=True)(
-            *args
-        )
+        (_v_ref, aux_ref), g_ref = jax.value_and_grad(
+            _loss, argnums=tuple(range(10)), has_aux=True
+        )(*args)
     with use_backend("cute"):
-        (v_cute, aux_cute), g_cute = jax.value_and_grad(
+        (_v_cute, aux_cute), g_cute = jax.value_and_grad(
             _loss, argnums=tuple(range(10)), has_aux=True
         )(*args)
 

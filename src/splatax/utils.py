@@ -9,12 +9,21 @@ import math
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import jax.numpy as jnp
+from flax import nnx
 from jax import Array
 
 from ._constants import SH_C0
 from ._math import _quat_to_rotmat, _safe_normalize
+
+
+def _unwrap_array(value: Any) -> Array:
+    """Return a JAX array from an ``nnx.Variable`` or array-like value."""
+    if isinstance(value, nnx.Variable):
+        return jnp.asarray(value.get_value())
+    return jnp.asarray(value)
 
 
 def normalized_quat_to_rotmat(quat: Array) -> Array:

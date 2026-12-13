@@ -81,7 +81,7 @@ def test_rasterization_modes_and_grads(packed, render_mode, rasterize_mode):
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
-        (loss, (renders, alphas, meta)), grads = jax.value_and_grad(
+        (loss, (renders, alphas, _meta)), grads = jax.value_and_grad(
             fn, argnums=(0, 1, 2, 3, 4), has_aux=True
         )(means, quats, scales, opacities, colors)
 
@@ -132,7 +132,7 @@ def test_cute_vs_jax_3dgs_parity(packed, absgrad, monkeypatch):
 
     assert jnp.allclose(r_cute, r_jax, atol=2e-4, rtol=1e-3)
     assert jnp.allclose(a_cute, a_jax, atol=2e-4, rtol=1e-3)
-    for gj, gc in zip(g_jax[:5], g_cute[:5]):
+    for gj, gc in zip(g_jax[:5], g_cute[:5], strict=True):
         assert jnp.allclose(gc, gj, atol=2e-3, rtol=2e-2)
     if not packed:
         assert jnp.allclose(g_cute[5], g_jax[5], atol=2e-3, rtol=2e-2)
@@ -164,7 +164,7 @@ def test_extra_signals_masks_and_inria_wrapper():
     width, height = 32, 32
     extra = jax.random.uniform(jax.random.key(9), (24, 4), dtype=jnp.float32)
 
-    renders, alphas, meta = rasterization(
+    renders, _alphas, meta = rasterization(
         means=means,
         quats=quats,
         scales=scales,
@@ -397,6 +397,6 @@ def test_cute_3dgs_edge_case_parity(monkeypatch):
         rj, aj, gj = jax.jit(lambda: run_eval(_rasterize_to_pixels_jax))()
         assert _rel_l2(rc, rj) < 5e-5, f"case {idx} rgb rel_l2={_rel_l2(rc, rj)}"
         assert _rel_l2(ac, aj) < 5e-5, f"case {idx} alpha rel_l2={_rel_l2(ac, aj)}"
-        for g_idx, (g_cute, g_jax) in enumerate(zip(gc, gj)):
+        for g_idx, (g_cute, g_jax) in enumerate(zip(gc, gj, strict=True)):
             err = _rel_l2(g_cute, g_jax)
             assert err < 5e-5, f"case {idx} grad[{g_idx}] rel_l2={err}"

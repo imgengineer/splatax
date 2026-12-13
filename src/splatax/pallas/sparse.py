@@ -11,14 +11,9 @@ import math
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from .._constants import (
     ALPHA_THRESHOLD,
@@ -42,7 +37,6 @@ from ._mgpu import (
     _ptx_ld_global_v2_f32,
     _ptx_popc,
     _ptx_rcp_approx,
-    _ptx_shfl_bfly_i32,
     _ptx_shfl_idx_i32,
     _ptx_vote_any,
     _ptx_vote_ballot,
@@ -51,6 +45,7 @@ from ._mgpu import (
     mgpu_program_id,
     mgpu_zero_buffers,
 )
+from ._mlir_math import _mlir_warp_max_i32, _mlir_warp_sum_f32
 from ._vma import vary_outputs, vma_bwd, vma_fwd
 from .isect import (
     _bucket_pairs,
@@ -61,7 +56,6 @@ from .isect import (
 )
 
 _NEG_LOG2E: float = -1.4426950408889634
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 
 
 # ---------------------------------------------------------------------------
@@ -92,21 +86,6 @@ def _safe_contrib_inputs(means2d: Array, conics: Array, opacities: Array):
         conics.astype(jnp.float32).reshape(-1),
         opacities.astype(jnp.float32).reshape(-1),
     )
-
-
-def _mlir_warp_sum_f32(val: ir.Value) -> ir.Value:
-    acc = val
-    for delta in (16, 8, 4, 2, 1):
-        acc = arith.addf(acc, mgpu.utils.shfl_bfly(acc, delta))
-    return acc
-
-
-def _mlir_warp_max_i32(val: ir.Value) -> ir.Value:
-    acc = val
-    for delta in (16, 8, 4, 2, 1):
-        other = _ptx_shfl_bfly_i32(acc, delta)
-        acc = arith.select(arith.cmpi(arith.CmpIPredicate.sgt, acc, other), acc, other)
-    return acc
 
 
 def _mlir_decode_active_tile_pits(
@@ -312,10 +291,9 @@ def _isect_sparse_count_pallas(
     return mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((m_count,), jnp.int32),
-        grid=(pl.cdiv(m_count, block),),
+        grid=(cdiv(m_count, block),),
         num_threads=2,
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m2d_1d, rad_1d, img_1d, tile_to_at)
@@ -465,9 +443,8 @@ def _isect_sparse_emit_pallas(
             jax.ShapeDtypeStruct((alloc,), jnp.uint32),
             jax.ShapeDtypeStruct((alloc,), jnp.int32),
         ),
-        grid=(pl.cdiv(m_count, block),),
+        grid=(cdiv(m_count, block),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m2d_1d, rad_1d, img_1d, tile_to_at, order, offsets_ord)
@@ -1178,7 +1155,6 @@ def _sparse_rast_fwd_pallas(
             plgpu.SMEM((batch_sz * cdim if cache_col else 1,), jnp.float32),
         ),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(
@@ -1868,7 +1844,6 @@ def _sparse_rast_bwd_pallas(
             plgpu.SMEM((batch_sz * cdim if cache_col else 1,), jnp.float32),
         ),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(
@@ -2823,7 +2798,6 @@ def _contrib_dense_pallas(
             plgpu.SMEM((6 * block_sz,), jnp.float32),
         ),
         num_threads=num_threads,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m2d_1d, con_1d, opa_1d, offsets_1d, fids_1d)
@@ -3330,7 +3304,6 @@ def _contrib_sparse_pallas(
             plgpu.SMEM((6 * batch_sz,), jnp.float32),
         ),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(
@@ -4386,7 +4359,6 @@ def _indices_in_range_pass_pallas(
             plgpu.SMEM((block_sz * 17 if emit else 1,), jnp.int32),
         ),
         num_threads=num_threads,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(t_1d, m2d_1d, geom_1d, opa_1d, off_1d, fid_1d, pix_off_1d)

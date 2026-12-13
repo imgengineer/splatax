@@ -90,7 +90,7 @@ def test_2dgs_forward_and_backward(packed, render_mode):
         loss_fn, argnums=(0, 1, 2, 3, 4, 5), has_aux=True, allow_int=True
     )(means, quats, scales, opacities, colors, g2d_car)
 
-    renders, alphas, normals, normals_from_depth, render_distort, render_median, _ = outs
+    _renders, alphas, normals, normals_from_depth, render_distort, render_median, _ = outs
     assert jnp.isfinite(loss)
     assert alphas.shape == (2, height, width, 1)
     assert normals.shape == (2, height, width, 3)

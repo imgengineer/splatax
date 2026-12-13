@@ -250,7 +250,7 @@ def test_trainer_and_viewer_smoke(tmp_path):
 
     # Viewer renderer smoke test across all 3 visualization modes
     vr = SplatViewRenderer(loaded)
-    pos, look_at, up, fov = initial_view(loaded)
+    pos, _look_at, _up, fov = initial_view(loaded)
     cam = view_camera(np.array([1.0, 0.0, 0.0, 0.0]), pos, fov, 1.0, 32, 32)
     for mode in ("RGB", "Expected Depth", "Alpha"):
         img = vr.render(cam, mode=mode)

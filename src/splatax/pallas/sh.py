@@ -11,21 +11,41 @@ import math
 import jax
 import jax.numpy as jnp
 from jax import Array, lax
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, llvm, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, llvm, math as math_d, memref as memref_d, scf
 
-from .._constants import SH_C0
+from .._constants import (
+    SH_C0,
+    SH_C1 as _C1,
+    SH_C2_0 as _C2_0,
+    SH_C2_2 as _C2_2,
+    SH_C2_2B as _C2_2B,
+    SH_C2_4 as _C2_4,
+    SH_C3_0 as _C3_0,
+    SH_C3_1 as _C3_1,
+    SH_C3_2A as _C3_2A,
+    SH_C3_2B as _C3_2B,
+    SH_C3_3A as _C3_3A,
+    SH_C3_3B as _C3_3B,
+    SH_C4_0 as _C4_0,
+    SH_C4_1 as _C4_1,
+    SH_C4_2A as _C4_2A,
+    SH_C4_2B as _C4_2B,
+    SH_C4_3A as _C4_3A,
+    SH_C4_3B as _C4_3B,
+    SH_C4_4A as _C4_4A,
+    SH_C4_4B as _C4_4B,
+)
 from .._math import _fixed_order_sum, _take_fixed_order
 from ._mgpu import (
+    _REF_RO,
+    _REF_RW,
+    _REF_WO,
     _emit_atomic_add_elem,
     _is_blackwell,
     _is_hopper_or_newer,
+    _memref_ptr,
     _ptx_cp_async_4_u32,
     _ptx_cp_async_commit,
     _ptx_cp_async_wait_all,
@@ -43,6 +63,7 @@ from ._mgpu import (
     _ptx_st_shared_v4_f32,
     _ptx_tma_1d_load_2buf,
     _ptx_vote_ballot,
+    _shfl_bfly,
     _smem_addr_u32,
     _smem_base_u32,
     mgpu_any_cta,
@@ -57,28 +78,6 @@ from ._mgpu import (
     mgpu_zeros,
 )
 from ._vma import vary_outputs, vma_bwd, vma_fwd
-
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
-
-_C1 = 0.48860251190292
-_C2_0 = 1.092548430592079
-_C2_2 = 0.9461746957575601
-_C2_2B = 0.3153915652525201
-_C2_4 = 0.5462742152960395
-_C3_0 = -0.5900435899266435
-_C3_1 = 1.445305721320277
-_C3_2A = -2.285228997322329
-_C3_2B = 0.4570457994644658
-_C3_3A = 1.865881662950577
-_C3_3B = 1.119528997770346
-_C4_0 = 0.6258357354491763
-_C4_1 = -1.770130769779931
-_C4_2A = 3.31161143515146
-_C4_2B = 0.47308734787878
-_C4_3A = -4.683325804901025
-_C4_3B = 2.007139630671868
-_C4_4A = 1.984313483298443
-_C4_4B = 1.006230589874905
 
 
 def _sh_bases_and_derivs(x, y, z, deg: int):
@@ -494,7 +493,7 @@ def _mlir_view_sh_bases(
 
 def _mlir_ptr_aligned_16(m_ref: ir.Value, align_bytes: int = 16) -> ir.Value:
     i64 = ir.IntegerType.get_signless(64)
-    p_int = llvm.ptrtoint(i64, mgpu.utils.memref_ptr(m_ref))
+    p_int = llvm.ptrtoint(i64, _memref_ptr(m_ref))
     return arith.cmpi(
         arith.CmpIPredicate.eq,
         arith.andi(p_int, arith.constant(i64, align_bytes - 1)),
@@ -565,9 +564,9 @@ def _sh_dense_fwd_coalesced_pallas(
     ):
         @plgpu.inline_mgpu(
             arg_types=(
-                *(plgpu.RefType(write=False),) * 7,
-                plgpu.RefType(read=False),
-                *(plgpu.RefType(),) * 5,
+                *(_REF_RO,) * 7,
+                _REF_WO,
+                *(_REF_RW,) * 5,
             ),
             return_type=(),
         )
@@ -1027,7 +1026,7 @@ def _sh_dense_fwd_coalesced_pallas(
     return mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((out_elems,), jnp.float32),
-        grid=(pl.cdiv(m_count, 32),),
+        grid=(cdiv(m_count, 32),),
         scratch_types=(
             plgpu.SMEM((32 if has_mask else 1,), jnp.int32),
             plgpu.SMEM(((3 if has_v_gate else 2) if has_mask else 1,), jnp.int32),
@@ -1037,7 +1036,6 @@ def _sh_dense_fwd_coalesced_pallas(
         ),
         num_threads=n_wg,
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(means_1d, ocam_1d, c0_1d, cN_1d, mask_1d, act_deg_arg, v_gate_arg)
@@ -1082,7 +1080,7 @@ def _sh_dense_bwd_coalesced_pallas(
     exact_row_match_py = row_elems == active_elems
     flat_smem_py = exact_row_match_py and (sm_stride == row_elems)
 
-    n_blk = pl.cdiv(m_count, 32)
+    n_blk = cdiv(m_count, 32)
     # With B == 1, each 32-row block writes its camera-origin gradient to a slot of its own and the
     # slots are added in a fixed order after the kernel (bitwise reproducible); otherwise goc is
     # accumulated with atomics.
@@ -1131,23 +1129,23 @@ def _sh_dense_bwd_coalesced_pallas(
             gm_ref,
         ]
         ref_types: list[object] = [
-            *(plgpu.RefType(write=False),) * 7,
-            plgpu.RefType(read=False),
-            plgpu.RefType(read=False),
+            *(_REF_RO,) * 7,
+            _REF_WO,
+            _REF_WO,
         ]
         goc_slot = -1
         if goc_ref is not None:
             goc_slot = len(ref_list)
             ref_list.append(goc_ref)
-            ref_types.append(plgpu.RefType() if need_goc_zero else plgpu.RefType(read=False))
+            ref_types.append(_REF_RW if need_goc_zero else _REF_WO)
         gcN_slot = -1
         if gcN_ref is not None:
             gcN_slot = len(ref_list)
             ref_list.append(gcN_ref)
-            ref_types.append(plgpu.RefType(read=False))
+            ref_types.append(_REF_WO)
         sm_start = len(ref_list)
         ref_list.extend(s_refs)
-        ref_types.extend(plgpu.RefType() for _ in s_refs)
+        ref_types.extend(_REF_RW for _ in s_refs)
 
         @plgpu.inline_mgpu(arg_types=tuple(ref_types), return_type=())
         def _run_bwd(ctx, *ir_args):
@@ -1498,9 +1496,9 @@ def _sh_dense_bwd_coalesced_pallas(
                         go1 = arith.negf(gd1)
                         go2 = arith.negf(gd2)
                         for delta in (16, 8, 4, 2, 1):
-                            go0 = arith.addf(go0, mgpu.utils.shfl_bfly(go0, delta))
-                            go1 = arith.addf(go1, mgpu.utils.shfl_bfly(go1, delta))
-                            go2 = arith.addf(go2, mgpu.utils.shfl_bfly(go2, delta))
+                            go0 = arith.addf(go0, _shfl_bfly(go0, delta))
+                            go1 = arith.addf(go1, _shfl_bfly(go1, delta))
+                            go2 = arith.addf(go2, _shfl_bfly(go2, delta))
                         if_l0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
                         with ir.InsertionPoint(if_l0.then_block):
                             slot0 = arith.muli(bid_i32, c3_i32)
@@ -1522,9 +1520,9 @@ def _sh_dense_bwd_coalesced_pallas(
                         with ir.InsertionPoint(if_sbc.then_block):
                             go0, go1, go2 = arith.negf(gd0), arith.negf(gd1), arith.negf(gd2)
                             for delta in (16, 8, 4, 2, 1):
-                                go0 = arith.addf(go0, mgpu.utils.shfl_bfly(go0, delta))
-                                go1 = arith.addf(go1, mgpu.utils.shfl_bfly(go1, delta))
-                                go2 = arith.addf(go2, mgpu.utils.shfl_bfly(go2, delta))
+                                go0 = arith.addf(go0, _shfl_bfly(go0, delta))
+                                go1 = arith.addf(go1, _shfl_bfly(go1, delta))
+                                go2 = arith.addf(go2, _shfl_bfly(go2, delta))
                             if_l0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
                             with ir.InsertionPoint(if_l0.then_block):
                                 ob = arith.muli(first_bc, c3_i32)
@@ -1566,7 +1564,7 @@ def _sh_dense_bwd_coalesced_pallas(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
-        grid=(pl.cdiv(m_count, 32),),
+        grid=(cdiv(m_count, 32),),
         input_output_aliases=aliases,
         scratch_types=(
             plgpu.SMEM((32,), jnp.int32),
@@ -1577,7 +1575,6 @@ def _sh_dense_bwd_coalesced_pallas(
         ),
         num_threads=2,
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(*call_args)
@@ -1645,7 +1642,7 @@ def _sh_dense_fwd_pallas(
     num_bases = (deg + 1) ** 2
     block = 128
     bc_total = B * C
-    n_blocks = pl.cdiv(N, block)
+    n_blocks = cdiv(N, block)
     out_elems = B * C * N * cdim
 
     def kernel(m_ref, oc_ref, c0_ref, cN_ref, msk_ref, out_ref):
@@ -1755,6 +1752,7 @@ def _sh_dense_fwd_pallas(
         kernel,
         out_shape=jax.ShapeDtypeStruct((out_elems,), jnp.float32),
         grid=(bc_total, n_blocks),
+        compiler_params=None,
     )(means_1d, ocam_1d, c0_1d, cN_1d, mask_1d)
 
 
@@ -1817,7 +1815,7 @@ def _sh_dense_bwd_pallas(
     num_bases = (deg + 1) ** 2
     block = 128
     bc_total = B * C
-    n_blocks = pl.cdiv(N, block)
+    n_blocks = cdiv(N, block)
     need_gm = deg > 0
     need_goc = bool(deg > 0 and compute_cam_grad)
     need_gcN = bool(is_split and (not skip_cn) and (k_stride > 1))
@@ -2057,6 +2055,7 @@ def _sh_dense_bwd_pallas(
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
         grid=(bc_total, n_blocks),
         input_output_aliases=None if all_direct else {n_ro + i: i for i in range(n_out)},
+        compiler_params=None,
     )(*ro_args, *zero_bufs)
     res_t = tuple(res) if isinstance(res, (tuple, list)) else (res,)
     out_map_r = {name: arr for (name, _), arr in zip(out_specs, res_t, strict=True)}
@@ -2361,7 +2360,7 @@ def _sh_dirs_fwd_pallas(
 ) -> Array:
     num_bases = (deg + 1) ** 2
     block = 128
-    n_blocks = pl.cdiv(m_count, block)
+    n_blocks = cdiv(m_count, block)
     out_elems = m_count * cdim
 
     def kernel(d_ref, c_ref, msk_ref, out_ref):
@@ -2416,7 +2415,6 @@ def _sh_dirs_fwd_pallas(
         kernel,
         out_shape=jax.ShapeDtypeStruct((out_elems,), jnp.float32),
         grid=(n_blocks,),
-        compiler_params=_NO_REDUCE,
     )(dirs_1d, coeffs_1d, mask_1d)
 
 
@@ -2439,7 +2437,7 @@ def _sh_dirs_bwd_pallas(
 ) -> tuple[Array, Array]:
     num_bases = (deg + 1) ** 2
     block = 128
-    n_blocks = pl.cdiv(m_count, block)
+    n_blocks = cdiv(m_count, block)
     d_elems = max(m_count * 3, 1)
     c_elems = max(c_total_elems, 1)
 
@@ -2539,7 +2537,6 @@ def _sh_dirs_bwd_pallas(
         ),
         grid=(n_blocks,),
         input_output_aliases=aliases,
-        compiler_params=_NO_REDUCE,
     )(dirs_1d, coeffs_1d, mask_1d, v_out_1d, *zero_bufs)
 
 

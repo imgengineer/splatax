@@ -175,7 +175,7 @@ def test_sh_broadcasted_coeffs_fwd_bwd(backend: str):
     np.testing.assert_allclose(y_got, y_ref, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(gm_got, gm_ref, rtol=1e-3, atol=1e-4)
     np.testing.assert_allclose(gc_got, gc_ref, rtol=1e-3, atol=1e-4)
-    for got, ref in zip(gs_got, gs_ref):
+    for got, ref in zip(gs_got, gs_ref, strict=True):
         np.testing.assert_allclose(got, ref, rtol=1e-3, atol=1e-4)
 
 
@@ -280,7 +280,7 @@ def test_pallas_eval3d_camera_and_ray_grads():
             grads_cute = jax.grad(pinhole_loss, argnums=(0, 1, 2, 3, 4, 5, 6, 7))(
                 means, quats, scales, colors, opas_cn, viewmats, Ks, bgs
             )
-        for g_pal, g_cute in zip(grads_pal, grads_cute):
+        for g_pal, g_cute in zip(grads_pal, grads_cute, strict=True):
             np.testing.assert_allclose(g_pal, g_cute, rtol=1e-2, atol=1e-3)
 
     # Custom rays gradient path (pinhole_inline=False)
@@ -377,7 +377,7 @@ def test_cute_non_pow2_tile_size_3dgs_2dgs_eval3d(tile_size: int):
         g3_ref = jax.grad(loss_3d, argnums=(0, 1, 2, 3))(m2d, con, colors, opas_cn)
     with backend_override("cute"):
         g3_got = jax.grad(loss_3d, argnums=(0, 1, 2, 3))(m2d, con, colors, opas_cn)
-    for got, ref in zip(g3_got, g3_ref):
+    for got, ref in zip(g3_got, g3_ref, strict=True):
         np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-3)
 
     # 2DGS
@@ -402,7 +402,7 @@ def test_cute_non_pow2_tile_size_3dgs_2dgs_eval3d(tile_size: int):
         g2_ref = jax.grad(loss_2d, argnums=(0, 1, 2, 3, 4, 5))(m2d2, rt2, colors, opas2, nor2, dens)
     with backend_override("cute"):
         g2_got = jax.grad(loss_2d, argnums=(0, 1, 2, 3, 4, 5))(m2d2, rt2, colors, opas2, nor2, dens)
-    for got, ref in zip(g2_got, g2_ref):
+    for got, ref in zip(g2_got, g2_ref, strict=True):
         np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-3)
 
     # Eval3D
@@ -416,7 +416,7 @@ def test_cute_non_pow2_tile_size_3dgs_2dgs_eval3d(tile_size: int):
         ge_ref = jax.grad(loss_e3, argnums=(0, 1, 2, 3, 4))(means, quats, scales, colors, opas2)
     with backend_override("cute"):
         ge_got = jax.grad(loss_e3, argnums=(0, 1, 2, 3, 4))(means, quats, scales, colors, opas2)
-    for got, ref in zip(ge_got, ge_ref):
+    for got, ref in zip(ge_got, ge_ref, strict=True):
         np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-3)
 
 
@@ -447,7 +447,7 @@ def test_pallas_aos_consistency_and_zero_size_guards():
         with backend_override("pallas"):
             for _ in range(3):
                 g_pal = jax.grad(loss_fn, argnums=(0, 1, 2, 3))(m2d, con, colors, opas_cn)
-                for got, ref in zip(g_pal, g_ref):
+                for got, ref in zip(g_pal, g_ref, strict=True):
                     np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-3)
 
     # Zero-size image guards
@@ -573,7 +573,7 @@ def test_isect_tiles_negative_depth_and_bounds(backend: str):
     assert ids0.shape == (0,) and fids0.shape == (0,) and tpg0.shape == (1, 6)
 
     with backend_override(backend):
-        _, ids_cap, fids_cap, pc_cap = isect_tiles(
+        _, ids_cap, _fids_cap, pc_cap = isect_tiles(
             m2d, rad, dep, 8, 2, 2, max_isects=3, _return_pair_count=True
         )
         offs_cap = isect_offset_encode(ids_cap, 1, 2, 2, _pair_count=pc_cap)
@@ -736,7 +736,7 @@ def test_inference_fused_small_tile_empty_and_zero_tz():
     means_planar = jnp.transpose(means_tz0, (1, 0)).astype(jnp.float32)  # [3, N]
     qso_packed = jnp.concatenate([quats, scales, opacities[:, None]], axis=-1).astype(jnp.float16)
     cols_packed = colors[0].astype(jnp.float16)  # [N, 3] color_mode=0 (RGB)
-    rad_p, m2d_p, dep_p, con_p, opa_p, col_p = infer_proj_sh_cute(
+    rad_p, m2d_p, _dep_p, con_p, _opa_p, _col_p = infer_proj_sh_cute(
         means_planar,
         qso_packed,
         cols_packed,
@@ -792,7 +792,7 @@ def test_selective_adam_preserves_dtypes(dtype):
     lrs = jnp.full((6,), 1e-3, dtype=jnp.float32)
 
     np6, nm6, nv6 = selective_adam_fused6_cute(params, grads, ms, vs, vis, lrs, 0.9, 0.999, 1e-8)
-    for out_p, out_m, out_v in zip(np6, nm6, nv6):
+    for out_p, out_m, out_v in zip(np6, nm6, nv6, strict=True):
         assert out_p.dtype == dtype and out_m.dtype == dtype and out_v.dtype == dtype
 
     npt, nmt, nvt, *_ = selective_adam_trainer_tail_cute(
@@ -821,7 +821,7 @@ def test_selective_adam_preserves_dtypes(dtype):
         fuse_shN=False,
         fuse_stats=False,
     )
-    for out_p, out_m, out_v in zip(npt, nmt, nvt):
+    for out_p, out_m, out_v in zip(npt, nmt, nvt, strict=True):
         assert out_p.dtype == dtype and out_m.dtype == dtype and out_v.dtype == dtype
 
 
@@ -864,7 +864,7 @@ def test_lidar_bugfixes():
         offs = isect_offset_encode(ids_jax, 1, n_az, n_el)
 
     with backend_override("cute"):
-        tpg_cute, ids_cute, fids_cute = isect_tiles_lidar(lidar, m2d, rad, dep)
+        tpg_cute, _ids_cute, _fids_cute = isect_tiles_lidar(lidar, m2d, rad, dep)
     np.testing.assert_array_equal(np.asarray(tpg_cute), np.asarray(tpg_jax))
 
     # Partially masked tiles -> g_bg MUST include masked tiles (matching forward & Pure JAX)
@@ -896,7 +896,7 @@ def test_lidar_bugfixes():
         g_ref = jax.grad(lidar_loss, argnums=(0, 1, 2))(means, colors, bgs)
     with backend_override("cute"):
         g_cute = jax.grad(lidar_loss, argnums=(0, 1, 2))(means, colors, bgs)
-    for got, ref in zip(g_cute, g_ref):
+    for got, ref in zip(g_cute, g_ref, strict=True):
         np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-3)
 
     # Negative depth sort + max_isects=0 + clamped pair_count OOB safety
@@ -1011,7 +1011,7 @@ def test_sparse_bugfixes():
         gs_cute = jax.grad(sparse_loss, argnums=(0, 1, 2, 3, 4))(
             m2d, con, colors, opas_cn, bg_shared
         )
-    for got, ref in zip(gs_cute, gs_ref):
+    for got, ref in zip(gs_cute, gs_ref, strict=True):
         np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-3)
 
     # M=0 empty Gaussians & AT=0 empty active tiles safety across sparse rasterize & contrib queries
@@ -1044,7 +1044,7 @@ def test_sparse_bugfixes():
         assert r0.shape == (4, 3) and a0.shape == (4, 1)
         np.testing.assert_allclose(r0, jnp.broadcast_to(bg_shared, (4, 3)), atol=1e-5)
 
-        r_at0, a_at0 = rasterize_to_pixels_sparse(
+        r_at0, _a_at0 = rasterize_to_pixels_sparse(
             m2d,
             con,
             colors,
@@ -1221,7 +1221,7 @@ def test_rasterize_to_indices_in_range_huge_range(backend: str):
     # In int32, 2**30 * 16**2 wrapped to 0 and (2**23 + 1) * 16**2 to a negative offset, both
     # giving empty output, and 10**10 did not fit the CuTe kernel's Int32 range argument.
     for end in (2**30, 2**23 + 1, 10**10):
-        for got, ref in zip(run(backend, 0, end), want):
+        for got, ref in zip(run(backend, 0, end), want, strict=True):
             np.testing.assert_array_equal(got, ref)
     # A wrapped range_start made the kernels read flatten_ids at negative offsets.
     assert all(x.size == 0 for x in run(backend, 2**23 + 1, 2**23 + 3))

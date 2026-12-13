@@ -10,9 +10,9 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from flax import nnx
 from jax import Array
 
+from ...utils import _unwrap_array as _unwrap
 from ..functional.gaussian_inference import pack_gaussian_inference_scene
 from ..sh_compression import SH_COMPRESSION_MAP, SHCompressionMode
 from .base import Scene
@@ -22,12 +22,6 @@ _SH_COMPRESSION_MAP = SH_COMPRESSION_MAP
 
 def _idx_dtype():
     return jnp.int64 if jax.config.jax_enable_x64 else jnp.int32
-
-
-def _unwrap(value: Any) -> Array:
-    if isinstance(value, nnx.Variable):
-        return jnp.asarray(value.get_value())
-    return jnp.asarray(value)
 
 
 class GaussianInferenceScene(Scene):

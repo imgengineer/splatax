@@ -12,8 +12,7 @@ import math
 import struct
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from dataclasses import replace as _dc_replace
+from dataclasses import dataclass, replace as _dc_replace
 from pathlib import Path
 from typing import Any, Literal
 

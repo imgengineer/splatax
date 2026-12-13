@@ -54,7 +54,6 @@ class Strategy:
         ``(params, optimizers, state, step, info)``, after the gradients have been computed and
         before the optimizer step. The base implementation does nothing.
         """
-        pass
 
     def step_post_backward(self, *args: Any, **kwargs: Any) -> None:
         """Process the current training step after the optimizer step.
@@ -64,7 +63,6 @@ class Strategy:
         after the optimizer step. Subclasses densify, prune or relocate Gaussians here. The
         base implementation does nothing.
         """
-        pass
 
 
 __all__ = ["Strategy"]

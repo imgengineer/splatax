@@ -125,7 +125,7 @@ def test_subpackage_and_cuda_shim_api_parity():
     assert med0.shape == med1.shape == (1, 32, 32, 1)
     del nor1, snor1, dist0, dist1
 
-    radii, m2d, depths, conics, _ = splatax.fully_fused_projection(
+    radii, m2d, depths, _conics, _ = splatax.fully_fused_projection(
         means, None, quats, scales, vm, K, 32, 32
     )
     t_w, t_h = 2, 2
@@ -320,7 +320,7 @@ def test_full_jit_all_pipelines():
 
     @jax.jit
     def jit_2dgs(m, q, s, o, c):
-        rgb, alp, nor, snor, dist, med, _ = rasterization_2dgs(
+        rgb, alp, nor, _snor, dist, med, _ = rasterization_2dgs(
             m, q, s, o, c, vm, K, 48, 48, packed=False, distloss=True, render_mode="RGB+ED"
         )
         return jnp.mean(rgb) + jnp.mean(alp) + jnp.mean(nor) + jnp.mean(dist) + jnp.mean(med)
@@ -523,7 +523,7 @@ def test_cute_2dgs_parity_fwd_bwd():
         distloss=True,
         absgrad=True,
     )
-    for a, b in zip(oj, oc):
+    for a, b in zip(oj, oc, strict=True):
         assert float(jnp.max(jnp.abs(a - b))) < 1e-4
 
     def _make_loss(fn):
@@ -556,7 +556,7 @@ def test_cute_2dgs_parity_fwd_bwd():
     gc = jax.grad(_make_loss(rasterize_2dgs_cute), argnums=(0, 1, 2, 3, 4, 5, 6))(
         m2d, rt, colors[None], opas[None], normals, den, bg
     )
-    for a, b in zip(gj, gc):
+    for a, b in zip(gj, gc, strict=True):
         rel = float(jnp.max(jnp.abs(a - b)) / jnp.maximum(jnp.max(jnp.abs(a)), 1.0))
         assert rel < 2e-3
 
@@ -683,7 +683,7 @@ def test_cute_eval3d_parity_fwd_bwd():
     gc = jax.grad(_loss_cute, argnums=(0, 1, 2, 3, 4, 5))(
         means, quats, scales, colors[None], opas[None], bg
     )
-    for a, b in zip(gj, gc):
+    for a, b in zip(gj, gc, strict=True):
         rel = float(jnp.max(jnp.abs(a - b)) / jnp.maximum(jnp.max(jnp.abs(a)), 1.0))
         assert rel < 2e-3
 
@@ -750,7 +750,7 @@ def test_cute_projection_and_sh_parity_fwd_bwd():
                     opacities=opas,
                 )
                 assert int(jnp.max(jnp.abs(oj[0] - oc[0]))) == 0
-                for a, b in zip(oj[1:], oc[1:]):
+                for a, b in zip(oj[1:], oc[1:], strict=True):
                     assert float(jnp.max(jnp.abs(a - b))) < 1e-4
 
                 wm2 = jax.random.normal(k1, oj[1].shape)
@@ -817,7 +817,7 @@ def test_cute_projection_and_sh_parity_fwd_bwd():
                     gc = jax.grad(_l_qs(fully_fused_projection_cute), (0, 1, 2, 3))(
                         means, quats, scales, vm
                     )
-                for a, b in zip(gj, gc):
+                for a, b in zip(gj, gc, strict=True):
                     rel = float(jnp.max(jnp.abs(a - b)) / jnp.maximum(jnp.max(jnp.abs(a)), 1.0))
                     assert rel < 1e-3
 
@@ -839,7 +839,7 @@ def test_cute_projection_and_sh_parity_fwd_bwd():
                 ),
                 (0, 1, 2),
             )(means, vm, coeffs)
-            for a, b in zip(gj, gc):
+            for a, b in zip(gj, gc, strict=True):
                 assert float(jnp.max(jnp.abs(a - b))) < 1e-4
 
 
@@ -853,14 +853,11 @@ def test_examples_smoke(tmp_path: Path):
     if ex_dir not in sys.path:
         sys.path.insert(0, ex_dir)
 
-    from dynamic_surgical_trainer import Config as DynConfig
-    from dynamic_surgical_trainer import run_dynamic_training
+    from dynamic_surgical_trainer import Config as DynConfig, run_dynamic_training
     from image_fitting import SimpleTrainer, make_default_target
-    from lib_bilagrid import BilateralGrid, BilateralGridCP4D, slice4d
-    from lib_bilagrid import slice as bg_slice
+    from lib_bilagrid import BilateralGrid, BilateralGridCP4D, slice as bg_slice, slice4d
     from sample_inference import run_inference_demo
-    from simple_trainer import Config as Train3DConfig
-    from simple_trainer import run_training
+    from simple_trainer import Config as Train3DConfig, run_training
     from simple_trainer_2dgs import Config2DGS, run_training_2dgs
     from simple_viewer import UnifiedViewerRenderer, _synthetic_splats
 

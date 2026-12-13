@@ -113,11 +113,6 @@ def gt_mask(a, b):
 
 
 @cute.jit
-def reciprocal(a):
-    return pack(cute.arch.rcp_approx(get(a)), cute.arch.rcp_approx(get(a, True)))
-
-
-@cute.jit
 def exp(a):
     return exp2(mul(a, pack(1.4426950409, 1.4426950409)))
 

@@ -12,14 +12,9 @@ import math
 import jax
 import jax.numpy as jnp
 from jax import Array, lax
-from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import align_to, cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from .._constants import (
     ALPHA_THRESHOLD,
@@ -36,6 +31,7 @@ from ._mgpu import (
     _emit_atomic_add_elem,
     _emit_atomic_add_v2_f32,
     _extract_splat,
+    _inline_ptx,
     _is_blackwell,
     _mlir_butterfly_warp_sums,
     _mlir_splitk_dispatch_bwd,
@@ -86,13 +82,16 @@ from ._mgpu import (
     mgpu_zero_buffers_warp32,
     mgpu_zeros,
 )
+from ._mlir_math import (
+    _mlir_warp_sum_f32,
+    _subtile_shape,
+)
 from ._vma import vary_outputs, vma_bwd, vma_fwd
 
 _NEG_LOG2E: float = -1.4426950408889634
 _FWD_CHUNK_2DGS: int = 64
 _FWD_FUSED_SOA_CHUNK_2DGS: int = 64
 _BWD_CHUNK_2DGS: int = 32
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 
 
 def _mlir_compute_cofactors(
@@ -310,17 +309,6 @@ def _mlir_2dgs_reaches_rect(
     return if_ref.results[0]
 
 
-def _subtile_shape(tile_size: int, target_h: int, target_w: int) -> tuple[int, int, int, int]:
-    sub_h = min(tile_size, target_h)
-    sub_w = min(tile_size, target_w)
-    return (
-        sub_h,
-        sub_w,
-        (tile_size + sub_h - 1) // sub_h,
-        (tile_size + sub_w - 1) // sub_w,
-    )
-
-
 _L2_RADII_SKIP_MAX_BYTES: int = 32_000_000
 _L2_RADII_SKIP_MAX_BYTES_BLACKWELL: int = 96_000_000
 
@@ -522,9 +510,8 @@ def _pack_aos_2dgs_pallas(
     return mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((m_count * aos_stride,), jnp.float32),
-        grid=(pl.cdiv(m_count, 256),),
+        grid=(cdiv(m_count, 256),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(m2d_1d, rt_1d, col_1d, opa_1d, nor_1d, ord_arg, cnt_arg, rad_arg)
@@ -623,7 +610,7 @@ def _plan_fwd_split_2dgs(
             def _scan_256(val: ir.Value) -> tuple[ir.Value, ir.Value, ir.Value]:
                 v = val
                 for delta in (1, 2, 4, 8, 16):
-                    up = mgpu.utils.inline_ptx(
+                    up = _inline_ptx(
                         f"shfl.sync.up.b32 $0, $1, {delta}, 0x0, 0xffffffff;",
                         v,
                         result_types=i32,
@@ -651,7 +638,7 @@ def _plan_fwd_split_2dgs(
                     wv = if_r8.results[0]
                     ws = wv
                     for delta in (1, 2, 4):
-                        up8 = mgpu.utils.inline_ptx(
+                        up8 = _inline_ptx(
                             f"shfl.sync.up.b32 $0, $1, {delta}, 0x0, 0xffffffff;",
                             ws,
                             result_types=i32,
@@ -768,7 +755,6 @@ def _plan_fwd_split_2dgs(
         grid=(1,),
         scratch_types=(plgpu.SMEM((9,), jnp.int32),),
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(off_1d, pc_1d, to_1d)
@@ -1102,7 +1088,6 @@ def _combine_fwd_split_2dgs(
             scratch_types=(plgpu.SMEM((2,), jnp.int32),) if use_split else (),
             uninit_outputs=True,
             num_threads=2,
-            compiler_params=_NO_REDUCE,
             pdl_wait=True,
             pdl_launch=True,
         )(split_meta, tile_info, part_buf, part_last, bg_1d, *rw_in)
@@ -1263,7 +1248,7 @@ def _backward_2dgs_pallas_fused(
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
             *((_REF_RW,) * n_grad_bufs),
-            *((plgpu.RefType(),) * len(scratch_refs)),
+            *((_REF_RW,) * len(scratch_refs)),
             plgpu.Layout.WG_SPLAT,
         )
 
@@ -1567,8 +1552,7 @@ def _backward_2dgs_pallas_fused(
                         arith.mulf(pix_tfs[0], pix_vrs[0][c]),
                         arith.mulf(pix_tfs[1], pix_vrs[1][c]),
                     )
-                    for delta in (16, 8, 4, 2, 1):
-                        wbg = arith.addf(wbg, mgpu.utils.shfl_bfly(wbg, delta))
+                    wbg = _mlir_warp_sum_f32(wbg)
                     if_l0_bg = scf.IfOp(is_l0)
                     with ir.InsertionPoint(if_l0_bg.then_block):
                         _ptx_st_shared_f32(wbg, _smem_addr_u32(b_smem, warp), off_wbg + c * 4 * 4)
@@ -3117,7 +3101,6 @@ def _backward_2dgs_pallas_fused(
         grid=(grid_tiles,),
         input_output_aliases={n_ro + i: i for i in range(n_grad_bufs)},
         scratch_types=tuple(scratch_list),
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(*ro_arrays, *zero_bufs)
@@ -3217,7 +3200,7 @@ def _forward_2dgs_pallas_fused(
         arg_types: tuple[object, ...] = (
             *((_REF_RO,) * n_ro),
             *out_arg_types,
-            *((plgpu.RefType(),) * len(scratch_refs)),
+            *((_REF_RW,) * len(scratch_refs)),
             plgpu.Layout.WG_SPLAT,
         )
 
@@ -4325,7 +4308,6 @@ def _forward_2dgs_pallas_fused(
         scratch_types=scratch_types,
         uninit_outputs=use_split,
         num_threads=2,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(
@@ -4395,7 +4377,7 @@ def _forward_2dgs_pallas(
             and n_isects >= _FWD_SPLIT_MIN_LEN_2DGS * 4
         )
         fs_max_tiles = min(_FWD_SPLIT_MAX_TILES_2DGS, total_tiles_f)
-        fs_max_tasks = min(_FWD_SPLIT_MAX_TASKS_2DGS, max(pl.cdiv(n_isects, fwd_seg_f), 1))
+        fs_max_tasks = min(_FWD_SPLIT_MAX_TASKS_2DGS, max(cdiv(n_isects, fwd_seg_f), 1))
         fs_meta = fs_tinfo = fs_task = fs_flag = None
         if use_fwd_split:
             assert tile_order_1d is not None
@@ -4504,7 +4486,7 @@ def _forward_2dgs_pallas(
     sub_h, sub_w, subs_y, subs_x = _subtile_shape(tile_size, 8, target_w)
     subs_per_tile = subs_y * subs_x
     n_pix = sub_h * sub_w
-    vec_n = max(128, ((n_pix + 127) // 128) * 128)
+    vec_n = max(128, align_to(n_pix, 128))
     chunk_sz = _FWD_CHUNK_2DGS
     prefetch_col = cdim <= 8
     n_attr = 15 + (cdim if prefetch_col else 0)
@@ -4769,6 +4751,7 @@ def _forward_2dgs_pallas(
             plgpu.SMEM((chunk_sz,), jnp.int32),
             plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),
         ),
+        compiler_params=None,
     )(m2d_1d, rt_1d, col_1d, opa_1d, nor_1d, off_1d, fid_1d, bg_1d, msk_1d, pc_1d)
 
 
@@ -4904,7 +4887,7 @@ def _backward_2dgs_pallas(
     sub_h, sub_w, subs_y, subs_x = _subtile_shape(tile_size, 8, 16)
     subs_per_tile = subs_y * subs_x
     n_pix = sub_h * sub_w
-    vec_n = max(128, ((n_pix + 127) // 128) * 128)
+    vec_n = max(128, align_to(n_pix, 128))
     chunk_sz = _BWD_CHUNK_2DGS
     prefetch_col = cdim <= 8
     batch_col = cdim <= 8
@@ -5330,6 +5313,7 @@ def _backward_2dgs_pallas(
             plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),
             plgpu.SMEM((4 * n_grad * chunk_sz,), jnp.float32),
         ),
+        compiler_params=None,
     )(
         m2d_1d,
         rt_1d,

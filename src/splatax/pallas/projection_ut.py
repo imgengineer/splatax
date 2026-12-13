@@ -11,13 +11,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, scf
-from jaxlib.mlir.dialects import gpu as gpu_d
-from jaxlib.mlir.dialects import math as math_d
-from jaxlib.mlir.dialects import memref as memref_d
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from .._cameras import (
     BivariateWindshieldModelParameters,
@@ -62,8 +58,6 @@ _CAM_ORTHO: int = 2
 _CAM_FISHEYE: int = 3
 _CAM_FTHETA: int = 4
 _CAM_LIDAR: int = 5
-
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
 
 
 # ---------------------------------------------------------------------------
@@ -886,9 +880,7 @@ def _proj_ut_general_pallas(
     n_total = B * C * N
     block = 256
     use_2d_grid = B * C <= 65535
-    grid: tuple[int, ...] = (
-        (pl.cdiv(N, block), B * C) if use_2d_grid else (pl.cdiv(n_total, block),)
-    )
+    grid: tuple[int, ...] = (cdiv(N, block), B * C) if use_2d_grid else (cdiv(n_total, block),)
     use_radial_cull = (not global_z_order) and (cam_mode in (_CAM_LIDAR, _CAM_FTHETA))
     unroll_non_rs = (not has_rs) and (not has_ext_dist) and (cam_mode in (_CAM_PINHOLE, _CAM_ORTHO))
 
@@ -1824,7 +1816,6 @@ def _proj_ut_general_pallas(
         grid=grid,
         num_threads=2,
         uninit_outputs=True,
-        compiler_params=_NO_REDUCE,
         pdl_wait=True,
         pdl_launch=True,
     )(
