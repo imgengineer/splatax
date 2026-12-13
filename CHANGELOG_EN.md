@@ -8,6 +8,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-13
+
+### Performance
+- **3DGS / 2DGS Pallas Mosaic GPU rasterizer and fused-projection rewrites**:
+  - Rewrote 3DGS forward rasterization with a `4×4` half-warp layout and 3DGS backward rasterization with a Top/Bot `8×4` layout, adding exact zero-cotangent early exit in both 3DGS and 2DGS backward kernels to skip zero-gradient pixels.
+  - Fused 3DGS projection with `count_tiles` to eliminate redundant intermediate `radii` memory traffic; added an inline `3×3` tile-intersection fast path and applied register diets and instruction-level tuning to depth radix sorting and 2DGS forward/backward kernels.
+  - Added adaptive sparse Split-K forward rasterization for 2DGS (extended to auxiliary/eval paths), upgraded LPT Split-K dispatch to tail-first ordering, and removed redundant buffer zeroing.
+- **Single-graph compiled training step, Morton reordering, and fast MCMC / antialiased paths**:
+  - Consolidated the compiled training step into a single graph and streamlined `absgrad`, MCMC, and `antialiased` paths.
+  - Added GPU Morton spatial reordering, fused in-kernel MCMC noise (`Philox4x32-10`) with in-kernel early exit, and JIT caching for `Trainer.evaluate`.
+  - Preserved bucket device `sharding` across densification and sync to eliminate redundant `pxla` recompilations, and skipped empty-moment GPU ops in optimizer updates.
+
+### Added
+- **Opt-in training speed and memory-compression presets (all off by default)**:
+  - High-order SH (`shN`) optimizer state compression (`shN_moment_dtype` / `--shN-moment-dtype`): alongside the default `float32`, added `bfloat16` (stochastic rounding on second moments), `bfloat16_row` (BF16 first moment + per-Gaussian FP32 second moment), and `rmsprop_row` (drops first moment, keeps per-Gaussian FP32 second moment, skips zero-gradient weight reads/writes).
+  - `v_row` Fisher-gated dynamic diffuse/glossy SH skipping (`shn_active_ratio` / `--shn-active-ratio`), tile backward sampling (`tile_bwd_keep_ratio` / `--tile-bwd-keep-ratio`), discrete box-downsampled resolution schedules (`resolution_schedule` / `--resolution-schedule`), top-k densification growth caps (`grow_budget_max` / `--grow-budget-max`), and periodic post-densification pruning (`post_prune_*` / `--post-prune-*`), exposed uniformly across `TrainConfig`, `splatax-train`, and `examples/benchmarks/eval_m360.py`.
+
+### Fixed
+- **Eval3D Split-K backward `total_tiles` propagation and gated `shN` snapshots**: fixed passing `total_tiles` into the Eval3D Split-K backward kernel, masked gated `shN` snapshots consistently during export/evaluation, and stabilized GPU test tolerances.
+
+### Refactoring, Testing & CI
+- **Migration to stable `jax.pallas` public API**: migrated all 14 `splatax.pallas` kernel modules and `_ops.py` dispatch to stable `jax.pallas` (`jax.pallas.mosaic_gpu`) and `jax.pallas.align_to`, isolating private `jax.experimental.mosaic.gpu` primitives inside `_mgpu.py`; defaulted `mgpu_call(compiler_params=_NO_REDUCE)` (retaining explicit `compiler_params=None` on the 9 legacy reduction fallbacks) and unified 124 raw `RefType` specs into `_REF_RO`, `_REF_WO`, and `_REF_RW`.
+- **Helper deduplication, stricter linting, and Pallas test split**: extracted shared MLIR math helpers into `src/splatax/pallas/_mlir_math.py`, centralized SH constants in `_constants.py` and `_unwrap_array` in `utils.py`, and removed dead helpers; tightened Ruff rules in `pyproject.toml` and resolved all warnings across `examples/`; split the 4,006-line `tests/test_pallas_fallback.py` into `tests/_pallas_helpers.py` plus four domain test modules (`test_pallas_fallback.py`, `test_pallas_projection_isect.py`, `test_pallas_rasterize.py`, `test_pallas_trainer.py`).
+
+### Documentation & Benchmarks
+- Refreshed the unified full 70-run default `float32` Mip-NeRF 360 evaluation for `v0.1.4` against `gsplat 1.6.0` on an idle RTX 5090 (`README.md`, `README_EN.md`, `docs/eval.md`, `docs/eval_en.md`, and bilingual Sphinx documentation), and documented the opt-in speed/memory presets in the bilingual COLMAP training guide:
+  - **Mip-NeRF 360 (same lossless PNG protocol, default `float32`, 63 valid 30k runs)**: total pure training time drops from `2.05 h` (`7,395.8 s`) in `v0.1.3` to **`1.48 h` (`5,336.4 s` / `88.9 min`)** — a **4.40×** overall speedup over `gsplat 1.6.0`'s `6.52 h` (`23,462.9 s`) and **27.8% faster (`1.39×`)** than `v0.1.3`; all 70 runs total **`1.74 h` (`6,246.9 s`)** (`-26.1%` vs. `v0.1.3`). Default 3DGS finishes in `1m21s` (`81.3 s`, **4.91×**) with `3.03 GB` peak VRAM (`-34.2%` vs. `gsplat 1.6.0`, `-66.1%` vs. Inria 3DGS), `0.98 ms/img` eval rendering (`1,023 FPS`, **6.67×**; `1,621 FPS` on `bonsai`), and `29.17 dB` / `0.879 SSIM`; `antialiased` (`74.1 s`, **5.38×**) and `absgrad & antialiased` (`70.9 s`, **5.14×**, `29.35 dB`) both exceed 5× speedup; `mcmc (3 mill)` drops to `127.6 s` (`-32.0%` vs. `v0.1.3`) at `29.96 dB / 0.895 SSIM`; unregularized 2DGS drops from `131.4 s` to `106.5 s` (**4.19×** vs. `gsplat 1.6.0`), and regularized 2DGS drops from `151.0 s` to `130.1 s` (`28.73 dB`). PSNR strictly exceeds `gsplat 1.6.0` on **6 of 9** valid configurations, SSIM matches or exceeds on **all 9 of 9**, and validation render latency drops a further `4.7%–14.8%` vs. `v0.1.3`.
+
 ## [0.1.3] - 2026-12-11
 
 ### Performance

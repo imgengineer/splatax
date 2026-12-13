@@ -94,7 +94,7 @@ class UnifiedViewerRenderer:
                 ],
                 axis=1,
             )
-        self.sh_degree = int(math.isqrt(int(self.colors.shape[1]))) - 1
+        self.sh_degree = math.isqrt(int(self.colors.shape[1])) - 1
         self.num_gaussians = int(self.means.shape[0])
 
         self._inf_renderer: experimental.GaussianInferenceRenderer | None = None

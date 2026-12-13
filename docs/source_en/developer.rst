@@ -27,7 +27,7 @@ The library source lives under ``src/splatax/`` and is organized into the follow
    * - ``_impl/``
      - Portable Pure JAX reference implementations for CPU execution, ``float64`` verification, and reference VJP semantics, with zero dependency on proprietary GPU software stacks.
    * - ``pallas/``
-     - Standalone Pallas Mosaic GPU backend (``jax.experimental.pallas.mosaic_gpu``) targeting Hopper / Blackwell (``sm_90+``) GPUs, including fused forward/backward kernels, bitwise-deterministic gradient reductions, and ``post_process.py`` kernels.
+     - Standalone Pallas Mosaic GPU backend (``jax.pallas.mosaic_gpu``) targeting Hopper / Blackwell (``sm_90+``) GPUs, including fused forward/backward kernels, bitwise-deterministic gradient reductions, and ``post_process.py`` kernels.
    * - ``kernels/``
      - Standalone NVIDIA CUTLASS CuTe DSL backend targeting pre-Hopper NVIDIA GPUs, matching the operator coverage of ``pallas/``.
    * - ``training/``, ``strategy/``, ``optimizers/``, ``losses.py``, ``metrics.py``
@@ -90,7 +90,7 @@ GitHub Actions CI verifies ``uv lock --check`` and inspects the ``uv build`` dis
 
 .. code-block:: bash
 
-   git archive --format=tar.gz --prefix=splatax-0.1.3/ v0.1.3 -o splatax-0.1.3.tar.gz
+   git archive --format=tar.gz --prefix=splatax-0.1.4/ v0.1.4 -o splatax-0.1.4.tar.gz
 
 Citation
 --------

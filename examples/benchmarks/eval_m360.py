@@ -1087,7 +1087,7 @@ def format_report(out_dir: Path, scenes: list[str]) -> str:
         return sum(d[k] for k in keys) / len(keys)
 
     def _fmt_mmss(sec: float) -> str:
-        s = int(round(sec))
+        s = round(sec)
         return f"{s // 60}m{s % 60:02d}s"
 
     st_def = _load_cfg_stats(out_dir, "default", scenes)
@@ -1204,7 +1204,7 @@ def format_report(out_dir: Path, scenes: list[str]) -> str:
                 f"**{sum(x['psnr'] for x in vals) / len(vals):.2f}** | {ref['psnr']:.2f} | "
                 f"**{sum(x['ssim'] for x in vals) / len(vals):.3f}** | {ref['ssim']:.2f} | "
                 f"**{sum(x['lpips'] for x in vals) / len(vals):.3f}** | {ref['lpips']:.2f} | "
-                f"**{int(round(sum(x['num_gs'] for x in vals) / len(vals))):,}** | {int(ref['num_gs']):,} | "
+                f"**{round(sum(x['num_gs'] for x in vals) / len(vals)):,}** | {int(ref['num_gs']):,} | "
                 f"**{sum(x['peak_mem_gb'] for x in vals) / len(vals):.2f}** | {ref['mem_gb']:.2f} | "
                 f"**{sum(x['train_time_s'] for x in vals) / len(vals) / 60.0:.2f}** | {ref['time_min']:.2f} |"
             )

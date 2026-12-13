@@ -67,8 +67,6 @@ from splatax.losses import (
 )
 from splatax.training.checkpoint import (
     load_checkpoint as load_orbax_checkpoint,
-)
-from splatax.training.checkpoint import (
     save_checkpoint as save_orbax_checkpoint,
 )
 from splatax.training.modules import BilateralGrid, exponential_lr_decay
@@ -497,7 +495,8 @@ def run_training(cfg: Config) -> dict[str, float]:
                 dyn_keys = tuple(d_keys)
                 dyn_vals = tuple(d_vals)
                 dyn_sig = tuple(
-                    (k_n, v_a.shape, str(v_a.dtype)) for k_n, v_a in zip(dyn_keys, dyn_vals)
+                    (k_n, v_a.shape, str(v_a.dtype))
+                    for k_n, v_a in zip(dyn_keys, dyn_vals, strict=True)
                 )
                 max_isects_bound = n * n_cams * math.ceil(width / 16) * math.ceil(height / 16)
                 max_isects_cur = min(
@@ -538,7 +537,7 @@ def run_training(cfg: Config) -> dict[str, float]:
                         p_dict, c_m2d, b_state, vm, ks, tgt, v_idx, v_mask, d_vals_t
                     ):
                         rast_kw = dict(s_extra_dict)
-                        for k_n, v_a in zip(d_keys_cap, d_vals_t):
+                        for k_n, v_a in zip(d_keys_cap, d_vals_t, strict=True):
                             rast_kw[k_n] = v_a
 
                         def _inner(p_d, cm, bs):

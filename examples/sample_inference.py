@@ -74,9 +74,9 @@ def load_scene(ply_path: Path | None, ckpt_path: Path | None) -> tuple[GaussianS
     splats = {k: nnx.Param(jnp.asarray(v, dtype=jnp.float32)) for k, v in raw.items()}
     sh_degree = 0
     if "shN" in raw:
-        sh_degree = int(math.isqrt(int(raw["shN"].shape[1]) + 1)) - 1
+        sh_degree = math.isqrt(int(raw["shN"].shape[1]) + 1) - 1
     elif "colors" in raw and raw["colors"].ndim == 3:
-        sh_degree = int(math.isqrt(int(raw["colors"].shape[1]))) - 1
+        sh_degree = math.isqrt(int(raw["colors"].shape[1])) - 1
     return GaussianScene.from_splats(splats, id="loaded_scene"), sh_degree
 
 
@@ -169,7 +169,7 @@ def run_inference_demo(
     psnrs: list[float] = []
     t0 = time.perf_counter()
     for name, viewmat, K in cams:
-        ref_rgb, ref_alpha, _ = stage.render(
+        ref_rgb, _ref_alpha, _ = stage.render(
             scene.id,
             viewmat=viewmat,
             K=K,

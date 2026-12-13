@@ -125,7 +125,7 @@ def setup_lidar_renderer(
         valid_masks=jnp.asarray(gt.valid_mask, dtype=jnp.bool_),
         viewmats=jnp.asarray(gt.viewmats, dtype=jnp.float32),
         viewmats_rs=jnp.asarray(gt.viewmats_rs, dtype=jnp.float32),
-        n_frames=int(len(gt.viewmats)),
+        n_frames=len(gt.viewmats),
         n_rows=gt.n_rows,
         n_columns=gt.n_columns,
         subsample=int(subsample),
@@ -474,18 +474,14 @@ def evaluate_checkpoint(
     resolved_scene = scene_path or ckpt_scene_path
     if resolved_scene is None:
         raise ValueError("A scene path is required when the checkpoint has none.")
-    if (
-        resolved_scene.endswith(".json")
-        or resolved_scene.endswith(".zarr.itar")
-        or Path(resolved_scene).is_dir()
-    ):
+    if resolved_scene.endswith((".json", ".zarr.itar")) or Path(resolved_scene).is_dir():
         raise ValueError("--ckpt evaluation currently supports PandaSet NPZ scenes.")
 
     scene = load_scene(resolved_scene)
     test_frame_ids = [i for i in range(scene.n_frames) if scene.is_test[i]]
     start_time = time.perf_counter()
     sh_deg = (
-        int(round(math.sqrt(gaussian_scene.splats["shN"].get_value().shape[1] + 1))) - 1
+        round(math.sqrt(gaussian_scene.splats["shN"].get_value().shape[1] + 1)) - 1
         if "shN" in gaussian_scene.splats
         else None
     )
@@ -566,11 +562,7 @@ def train(
     renders_dir, stats_dir, ckpt_dir = prepare_output_dirs(result_dir, include_checkpoints=True)
     assert ckpt_dir is not None
 
-    is_ncore = (
-        scene_path_str.endswith(".json")
-        or scene_path_str.endswith(".zarr.itar")
-        or Path(scene_path_str).is_dir()
-    )
+    is_ncore = scene_path_str.endswith((".json", ".zarr.itar")) or Path(scene_path_str).is_dir()
 
     ncore_camera_data: list[CameraRenderData] | None = None
     lidar_r: SimpleNamespace | None = None

@@ -119,7 +119,7 @@ def _linear_sample_1d_border(table: Array, coords: Array) -> Array:
     """1D linear sample with ``align_corners=True, padding_mode='border'``.
 
     Args:
-        table: ``(R, G)`` rank × grid size.
+        table: ``(R, G)`` rank x grid size.
         coords: ``(N,)`` in ``[-1, 1]``.
 
     Returns:

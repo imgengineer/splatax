@@ -8,6 +8,34 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-13
+
+### 性能优化
+- **3DGS / 2DGS Pallas Mosaic GPU 光栅化器与融合投影重构**：
+  - 将 3DGS 前向光栅化重构为 `4×4` half-warp 布局，将 3DGS 反向光栅化重构为 Top/Bot `8×4` 布局并在 3DGS / 2DGS 反向中加入精确零 cotangent 早退（跳过无梯度像素计算）。
+  - 融合 3DGS 投影与 `count_tiles` 阶段，消除中间 `radii` 读写流量；新增内联 `3×3` 瓦片相交快路径，并对深度基数排序与 2DGS 前/反向核函数进行寄存器瘦身与指令级优化。
+  - 新增 2DGS 自适应稀疏 Split-K 前向光栅化并扩展至辅助/验证渲染路径；将 LPT Split-K 调度升级为尾段优先调度并消除冗余清零。
+- **单图编译训练步、Morton 重排与 MCMC / 抗锯齿路径优化**：
+  - 将编译训练步收敛为单图执行，并针对 `absgrad`、MCMC 与 `antialiased` 路径消除冗余张量与分支开销。
+  - 新增 GPU Morton 空间重排、核内 MCMC 噪声融合（`Philox4x32-10`）与核内早退，以及对 `Trainer.evaluate` 的 JIT 缓存。
+  - 保持容量分桶在致密化与同步前后的设备 `sharding` 一致性，消除冗余 `pxla` 重编译，并在优化器空矩张量分支跳过无效 GPU 算子。
+
+### 新增
+- **可选 opt-in 训练加速与显存压缩预设（默认全部关闭）**：
+  - `shN` 高阶球谐优化器状态压缩（`shN_moment_dtype` / `--shN-moment-dtype`）：在默认 `float32` 之外新增 `bfloat16`（二阶矩随机舍入）、`bfloat16_row`（BF16 一阶矩 + 逐高斯 FP32 二阶矩）与 `rmsprop_row`（去掉一阶矩、逐高斯 FP32 二阶矩并跳过零梯度权重读写）。
+  - 基于 `v_row` Fisher 统计的动态漫反射/高光 SH 跳过（`shn_active_ratio` / `--shn-active-ratio`）、瓦片反向采样（`tile_bwd_keep_ratio` / `--tile-bwd-keep-ratio`）、离散盒式降采样分辨率计划（`resolution_schedule` / `--resolution-schedule`）、致密化增长 top-k 上限（`grow_budget_max` / `--grow-budget-max`）与致密化后定期剪枝（`post_prune_*` / `--post-prune-*`），统一暴露于 `TrainConfig`、`splatax-train` 与 `examples/benchmarks/eval_m360.py`。
+
+### 修复
+- **Eval3D Split-K 反向 `total_tiles` 传递与门控 `shN` 快照掩码**：修复 Eval3D Split-K 反向核函数缺失 `total_tiles` 参数的问题，在导出/评估门控 `shN` 快照时正确应用活跃掩码，并稳定 GPU 测试中的边界断言。
+
+### 重构、测试与 CI
+- **迁移至稳定 `jax.pallas` 公开接口**：将全部 14 个 `splatax.pallas` 核函数模块与 `_ops.py` 调度层迁移至 `jax.pallas`（`jax.pallas.mosaic_gpu`）及 `jax.pallas.align_to`，将私有 `jax.experimental.mosaic.gpu` 底层原语集中隔离至 `_mgpu.py`；为 `mgpu_call` 默认设置 `compiler_params=_NO_REDUCE`（9 处传统高阶归约回退显式保留 `compiler_params=None`），并统一 124 处 `RefType` 声明为 `_REF_RO` / `_REF_WO` / `_REF_RW`。
+- **代码去重、静态检查收紧与 Pallas 测试拆分**：抽取共享 MLIR 数学辅助模块 `src/splatax/pallas/_mlir_math.py`、集中球谐常量至 `_constants.py` 与 `_unwrap_array` 至 `utils.py` 并清理无用代码；收紧 `pyproject.toml` 中的 Ruff 规则并修复 `examples/` 下全部告警；将 4,006 行的 `tests/test_pallas_fallback.py` 拆分为 `tests/_pallas_helpers.py` 及 4 个按领域划分的测试文件（`test_pallas_fallback.py`、`test_pallas_projection_isect.py`、`test_pallas_rasterize.py`、`test_pallas_trainer.py`）。
+
+### 文档与基准评测
+- 刷新 `v0.1.4` 在同一台空闲 RTX 5090 上对照 `gsplat 1.6.0` 的完整 70 组默认 `float32` Mip-NeRF 360 评测报告（覆盖 `README.md`、`README_EN.md`、`docs/eval.md`、`docs/eval_en.md` 与中英双语 Sphinx 文档），并补充 COLMAP 训练指南中的 opt-in 加速/控显存预设说明：
+  - **Mip-NeRF 360（同协议无损 PNG，默认 `float32`，63 组有效 30k 运行）**：纯训练总耗时由 `v0.1.3` 的 `2.05 h`（`7,395.8 s`）降至 **`1.48 h`（`5,336.4 s` / `88.9 min`）**，较 `gsplat 1.6.0` 的 `6.52 h`（`23,462.9 s`）加速 **4.40×**，较 `v0.1.3` 减少 **27.8%（1.39×）**；全部 70 组合计 **`1.74 h`（`6,246.9 s`）**（较 `v0.1.3` 减少 **26.1%**）。默认 3DGS 为 `1m21s`（`81.3 s`，**4.91×**）/ `3.03 GB`（`-34.2%` vs `gsplat 1.6.0`，`-66.1%` vs Inria 3DGS）/ 验证渲染 `0.98 ms/张`（`1,023 FPS`，**6.67×**，`bonsai` 达 `1,621 FPS`）/ `29.17 dB` / `0.879 SSIM`；`antialiased`（`74.1 s`，**5.38×**）与 `absgrad & antialiased`（`70.9 s`，**5.14×**，`29.35 dB`）均突破 5× 加速；`mcmc (3 mill)` 降至 `127.6 s`（`-32.0%` vs `v0.1.3`）并保持 `29.96 dB / 0.895 SSIM`；2DGS 无正则化由 `131.4 s` 降至 `106.5 s`（**4.19×** vs `gsplat 1.6.0`），带正则化由 `151.0 s` 降至 `130.1 s`（`28.73 dB`）。9 组有效配置中 **6 组 PSNR 严格高于 `gsplat 1.6.0`**，**全部 9 组 SSIM 持平或领先**，验证集渲染延迟较 `v0.1.3` 再降 `4.7%–14.8%`。
+
 ## [0.1.3] - 2026-12-11
 
 ### 性能优化

@@ -23,7 +23,7 @@
    * - ``_impl/``
      - 可移植的纯 JAX 参考实现，用于 CPU 执行、``float64`` 数值校验与参考 VJP 定义，不依赖任何专有 GPU 软件栈。
    * - ``pallas/``
-     - 面向 Hopper / Blackwell（``sm_90+``）的独立 Pallas Mosaic GPU 后端（基于 ``jax.experimental.pallas.mosaic_gpu``），包含融合前/反向核函数、逐位确定性归约路径与 ``post_process.py`` 后处理核函数。
+     - 面向 Hopper / Blackwell（``sm_90+``）的独立 Pallas Mosaic GPU 后端（基于 ``jax.pallas.mosaic_gpu``），包含融合前/反向核函数、逐位确定性归约路径与 ``post_process.py`` 后处理核函数。
    * - ``kernels/``
      - 面向 Hopper 之前 NVIDIA GPU 的独立 CUTLASS CuTe DSL 后端，覆盖与 ``pallas/`` 一致的全部算子。
    * - ``training/``、``strategy/``、``optimizers/``、``losses.py``、``metrics.py``
@@ -83,7 +83,7 @@ GitHub Actions 会自动验证 ``uv lock --check``、``uv build`` 产物完整�
 
 .. code-block:: bash
 
-   git archive --format=tar.gz --prefix=splatax-0.1.3/ v0.1.3 -o splatax-0.1.3.tar.gz
+   git archive --format=tar.gz --prefix=splatax-0.1.4/ v0.1.4 -o splatax-0.1.4.tar.gz
 
 引用方式
 --------
