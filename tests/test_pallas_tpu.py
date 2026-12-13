@@ -535,3 +535,84 @@ def test_tpu_v6e_aot_mlir_lowering_all_ops():
     finally:
         if old_interp is not None:
             os.environ["SPLATAX_TPU_INTERPRET"] = old_interp
+
+
+def test_rasterize_3dgs_tpu_bf16_and_deterministic_override():
+    rng = np.random.default_rng(81)
+    means, quats, scales, opas, coeffs, viewmats, Ks, bg = _make_scene(seed=8, n=128, c=2)
+    w, h, ts = 64, 48, 16
+    tw, th = w // ts, h // ts
+    with _backend_env("jax"):
+        rad, m2d, dep, con, cmp = fully_fused_projection(
+            means, None, quats, scales, viewmats, Ks, w, h, calc_compensations=True
+        )
+        opas_c = jnp.broadcast_to(opas[None], (2, 128)) * cmp
+        cols = spherical_harmonics(2, means, viewmats, coeffs[:, :9, :], clamp_rgb=True)
+        _, ids, fids = isect_tiles(m2d, rad, dep, ts, tw, th, conics=con, opacities=opas_c)
+        offs = isect_offset_encode(ids, 2, tw, th)
+        v_rgb = jnp.asarray(rng.standard_normal((2, h, w, 3)), jnp.float32)
+        v_alp = jnp.asarray(rng.standard_normal((2, h, w, 1)), jnp.float32)
+
+        def _loss_ref(m, cn, cl, op):
+            rgb, alp = rasterize_to_pixels(m, cn, cl, op, w, h, ts, offs, fids, backgrounds=bg)
+            return jnp.sum(rgb * v_rgb) + jnp.sum(alp * v_alp)
+
+        rgb_r, alp_r = rasterize_to_pixels(m2d, con, cols, opas_c, w, h, ts, offs, fids, backgrounds=bg)
+        val_r, g_r = jax.value_and_grad(_loss_ref, argnums=(0, 1, 2, 3))(m2d, con, cols, opas_c)
+
+    old_bf16 = os.environ.get("SPLATAX_TPU_BF16")
+    os.environ["SPLATAX_TPU_BF16"] = "1"
+    try:
+        with _tpu_backend_env("pallas_tpu"):
+            # BF16 fast path (deterministic=False) stays accurate for RGB/alpha and finite grads.
+            rgb_bf, alp_bf = rasterize_to_pixels(
+                m2d, con, cols, opas_c, w, h, ts, offs, fids, backgrounds=bg, deterministic=False
+            )
+
+            def _loss_bf(m, cn, cl, op):
+                rgb, alp = rasterize_to_pixels(
+                    m, cn, cl, op, w, h, ts, offs, fids, backgrounds=bg, deterministic=False
+                )
+                return jnp.sum(rgb * v_rgb) + jnp.sum(alp * v_alp)
+
+            val_bf, g_bf = jax.value_and_grad(_loss_bf, argnums=(0, 1, 2, 3))(m2d, con, cols, opas_c)
+
+            # deterministic=True always forces exact FP32 even when SPLATAX_TPU_BF16=1.
+            rgb_det, alp_det = rasterize_to_pixels(
+                m2d, con, cols, opas_c, w, h, ts, offs, fids, backgrounds=bg, deterministic=True
+            )
+    finally:
+        if old_bf16 is None:
+            os.environ.pop("SPLATAX_TPU_BF16", None)
+        else:
+            os.environ["SPLATAX_TPU_BF16"] = old_bf16
+
+    assert _rel_l2(rgb_bf, rgb_r) < 1e-2
+    assert _rel_l2(alp_bf, alp_r) < 1e-2
+    assert abs(float(val_bf - val_r)) / max(abs(float(val_r)), 1e-12) < 1e-2
+    for g in g_bf:
+        assert bool(jnp.all(jnp.isfinite(g)))
+    assert _rel_l2(g_bf[2], g_r[2]) < 5e-2  # color grads
+    assert _rel_l2(g_bf[3], g_r[3]) < 5e-2  # opacity grads
+    assert _rel_l2(rgb_det, rgb_r) < 1e-5
+    assert _rel_l2(alp_det, alp_r) < 1e-5
+
+
+def test_fused_l1_ssim_tpu_bf16_parity():
+    rng = np.random.default_rng(82)
+    p = jnp.asarray(rng.uniform(0.0, 1.0, (73, 145, 3)), jnp.float32)
+    t = jnp.asarray(rng.uniform(0.0, 1.0, (73, 145, 3)), jnp.float32)
+    with _backend_env("jax"):
+        lr, gr = jax.value_and_grad(lambda x: fused_l1_ssim_loss(x, t, 0.2))(p)
+    old_bf16 = os.environ.get("SPLATAX_TPU_BF16")
+    os.environ["SPLATAX_TPU_BF16"] = "1"
+    try:
+        with _tpu_backend_env("pallas_tpu"):
+            lt, gt = jax.value_and_grad(lambda x: fused_l1_ssim_loss(x, t, 0.2))(p)
+    finally:
+        if old_bf16 is None:
+            os.environ.pop("SPLATAX_TPU_BF16", None)
+        else:
+            os.environ["SPLATAX_TPU_BF16"] = old_bf16
+    assert abs(float(lt - lr)) < 5e-5
+    assert _rel_l2(gt, gr) < 2e-4

@@ -312,7 +312,7 @@ def _sc_fused_emit_hist(
     total_tiles: int,
     alloc: int,
     use_accutile: bool,
-) -> tuple[Array, Array, Array, Array, Array | None, Array]:
+) -> tuple[Array, Array, Array, Array, Array | None, Array, bool]:
     """Fused SparseCore active-block Gaussian expand + AccuTile emit + tile histogram + TPG.
 
     Compacts only visible Gaussians (``aabb_counts > 0``) so every 1024-slot AABB block spans a
@@ -322,11 +322,13 @@ def _sc_fused_emit_hist(
     - XLA int32 divmod over ``[alloc]``
     - Separate TensorCore ``_accutile_emit_tpu``, ``hit_prefix``, and Stage-1 histogram passes.
 
-    Misses are encoded directly as ``-1`` in ``bkt_pad`` so ``hit_pad`` is omitted (``None``).
+    When ``use_accutile`` and ``use_spmem_tpg`` hold, compacts AccuTile hits in VMEM via
+    ``plsc.scan_count`` so misses are never written to HBM or read by Stage 2A (bit-exact
+    per-worker hit streams starting at ``b_lo * blk`` with length ``sum(sub_hists[wid])``).
 
     Returns:
         ``(tiles_per_gauss [M], bkt_pad [alloc_pad], dk_s32_pad [alloc_pad],
-          fid_pad [alloc_pad], None, sub_hists [n_workers, t_pad])``.
+          fid_pad [alloc_pad], None, sub_hists [n_workers, t_pad], compact_per_worker)``.
     """
     m_entries = int(aabb_counts.shape[0])
     mesh = plsc.VectorSubcoreMesh(core_axis_name="core", subcore_axis_name="subcore")
@@ -444,6 +446,7 @@ def _sc_fused_emit_hist(
     n_sp_blks = n_sp_pad // 1024
 
     if use_accutile:
+        compact_hits = bool(use_spmem_tpg)
         out_types: tuple[jax.ShapeDtypeStruct, ...] = (
             jax.ShapeDtypeStruct((alloc_pad,), jnp.int32),
             jax.ShapeDtypeStruct((alloc_pad,), jnp.int32),
@@ -465,20 +468,27 @@ def _sc_fused_emit_hist(
             c2_v=pltpu.VMEM((g_win,), jnp.float32),
             thr_v=pltpu.VMEM((g_win,), jnp.float32),
             og_v=pltpu.VMEM((g_win,), jnp.int32),
-            ob0=pltpu.VMEM((blk,), jnp.int32),
-            ob1=pltpu.VMEM((blk,), jnp.int32),
-            od0=pltpu.VMEM((blk,), jnp.int32),
-            od1=pltpu.VMEM((blk,), jnp.int32),
-            of0=pltpu.VMEM((blk,), jnp.int32),
-            of1=pltpu.VMEM((blk,), jnp.int32),
             hist_v=pltpu.VMEM((t_pad,), jnp.int32),
             ar_v=pltpu.VMEM((blk,), jnp.int32),
             bv0_v=pltpu.VMEM((16,), jnp.int32),
             act_v=pltpu.VMEM((8,), jnp.int32),
             rsem=pltpu.SemaphoreType.DMA,
             wsem0=pltpu.SemaphoreType.DMA,
-            wsem1=pltpu.SemaphoreType.DMA,
         )
+        if compact_hits:
+            cbuf = 2 * blk
+            scratch["ob"] = pltpu.VMEM((cbuf,), jnp.int32)
+            scratch["od"] = pltpu.VMEM((cbuf,), jnp.int32)
+            scratch["of"] = pltpu.VMEM((cbuf,), jnp.int32)
+            scratch["tmp_v"] = pltpu.VMEM((8,), jnp.int32)
+        else:
+            scratch["ob0"] = pltpu.VMEM((blk,), jnp.int32)
+            scratch["ob1"] = pltpu.VMEM((blk,), jnp.int32)
+            scratch["od0"] = pltpu.VMEM((blk,), jnp.int32)
+            scratch["od1"] = pltpu.VMEM((blk,), jnp.int32)
+            scratch["of0"] = pltpu.VMEM((blk,), jnp.int32)
+            scratch["of1"] = pltpu.VMEM((blk,), jnp.int32)
+            scratch["wsem1"] = pltpu.SemaphoreType.DMA
         if use_spmem_tpg:
             out_types = (*out_types, jax.ShapeDtypeStruct((n_cores, n_sp_pad), jnp.int32))
             scratch["tpg_v"] = pltpu.VMEM((g_win,), jnp.int32)
@@ -519,11 +529,8 @@ def _sc_fused_emit_hist(
             mx_v, my_v = sc["mx_v"], sc["my_v"]
             c0_v, c1_v, c2_v, thr_v = sc["c0_v"], sc["c1_v"], sc["c2_v"], sc["thr_v"]
             og_v = sc["og_v"]
-            ob0, ob1 = sc["ob0"], sc["ob1"]
-            od0, od1 = sc["od0"], sc["od1"]
-            of0, of1 = sc["of0"], sc["of1"]
             hist_v, ar_v, bv0_v, act_v = sc["hist_v"], sc["ar_v"], sc["bv0_v"], sc["act_v"]
-            rsem, wsem0, wsem1 = sc["rsem"], sc["wsem0"], sc["wsem1"]
+            rsem, wsem0 = sc["rsem"], sc["wsem0"]
 
             cid = jax.lax.axis_index("core")
             sid = jax.lax.axis_index("subcore")
@@ -553,6 +560,8 @@ def _sc_fused_emit_hist(
 
             hist_v[...] = jnp.zeros((t_pad,), jnp.int32)
             ones8 = jnp.ones((8,), jnp.int32)
+            z8 = jnp.zeros((8,), jnp.int32)
+            ar8 = jnp.arange(8, dtype=jnp.int32)
 
             def _flush_tpg():
                 if use_spmem_tpg:
@@ -583,170 +592,264 @@ def _sc_fused_emit_hist(
                 if use_spmem_tpg:
                     tpg_v[...] = jnp.zeros((g_win,), jnp.int32)
 
-            def _sw(b, ob, od, of, ws):
-                sl = pl.ds(b * blk, blk)
-                pltpu.make_async_copy(ob, bkt_out.at[sl], ws).start()
-                pltpu.make_async_copy(od, dk_out.at[sl], ws).start()
-                pltpu.make_async_copy(of, fid_out.at[sl], ws).start()
+            def _eval_accutile8(base_slot, k, cur_rv):
+                s8 = pl.ds(k * 8, 8)
+                slots8 = base_slot + ar_v[s8]
+                inb8 = slots8 < n_act
 
-            def _ww(b, ob, od, of, ws):
-                sl = pl.ds(b * blk, blk)
-                pltpu.make_async_copy(ob, bkt_out.at[sl], ws).wait()
-                pltpu.make_async_copy(od, dk_out.at[sl], ws).wait()
-                pltpu.make_async_copy(of, fid_out.at[sl], ws).wait()
+                # 3-step branchless exact lookup in [cur_rv, cur_rv + 7]
+                r = jnp.full((8,), cur_rv, dtype=jnp.int32)
+                e3 = plsc.load_gather(ve_v, [r + jnp.int32(3)])
+                r = jnp.where(e3 <= slots8, r + jnp.int32(4), r)
+                e1 = plsc.load_gather(ve_v, [r + jnp.int32(1)])
+                r = jnp.where(e1 <= slots8, r + jnp.int32(2), r)
+                e0 = plsc.load_gather(ve_v, [r])
+                r = jnp.where(e0 <= slots8, r + jnp.int32(1), r)
 
-            def _run():
-                def _blk_body(i, cur_vb):
-                    b = b_lo + i
-                    base_slot = b * jnp.int32(blk)
-                    b_al = b & jnp.int32(-8)
-                    pltpu.async_copy(bv0_h.at[pl.ds(b_al, 16)], bv0_v, rsem).wait()
-                    v0 = plsc.load_gather(bv0_v, [jnp.full((8,), b - b_al, dtype=jnp.int32)])[0]
-                    v1 = plsc.load_gather(
-                        bv0_v, [jnp.full((8,), b - b_al + jnp.int32(1), dtype=jnp.int32)]
-                    )[0]
-                    need_reload = (
-                        (cur_vb < jnp.int32(0))
-                        | (v0 < cur_vb)
-                        | ((v1 + jnp.int32(8)) > (cur_vb + jnp.int32(g_win)))
-                    )
+                st8 = plsc.load_gather(vs_v, [r])
+                txm8 = plsc.load_gather(txm_v, [r])
+                tym8 = plsc.load_gather(tym_v, [r])
+                wt8 = plsc.load_gather(wt_v, [r])
+                im8 = plsc.load_gather(img_v, [r])
+                dk8 = plsc.load_gather(dk_v, [r])
+                mx8 = plsc.load_gather(mx_v, [r])
+                my8 = plsc.load_gather(my_v, [r])
+                c08 = plsc.load_gather(c0_v, [r])
+                c18 = plsc.load_gather(c1_v, [r])
+                c28 = plsc.load_gather(c2_v, [r])
+                thr8 = plsc.load_gather(thr_v, [r])
+                og8 = plsc.load_gather(og_v, [r])
 
-                    def _do_reload():
-                        jax.lax.cond(cur_vb >= jnp.int32(0), _flush_tpg, lambda: None)
-                        new_vb = v0 & jnp.int32(-8)
-                        _load_win(new_vb)
-                        return new_vb
+                loc8 = jnp.maximum(slots8 - st8, jnp.int32(0))
+                q_est = (
+                    loc8.astype(jnp.float32) / wt8.astype(jnp.float32) + jnp.float32(1e-5)
+                ).astype(jnp.int32)
+                rem8 = loc8 - q_est * wt8
+                q8 = jnp.where(
+                    rem8 < 0,
+                    q_est - jnp.int32(1),
+                    jnp.where(rem8 >= wt8, q_est + jnp.int32(1), q_est),
+                )
+                r8 = loc8 - q8 * wt8
+                ty8 = tym8 + q8
+                tx8 = txm8 + r8
 
-                    cur_vb = jax.lax.cond(need_reload, _do_reload, lambda: cur_vb)
-                    slot = i & jnp.int32(1)
+                x0 = tx8.astype(jnp.float32) * ts_f + jnp.float32(0.5)
+                x1 = (tx8 + jnp.int32(1)).astype(jnp.float32) * ts_f - jnp.float32(0.5)
+                y0 = ty8.astype(jnp.float32) * ts_f + jnp.float32(0.5)
+                y1 = (ty8 + jnp.int32(1)).astype(jnp.float32) * ts_f - jnp.float32(0.5)
 
-                    def _eval_into(ob, od, of, ws):
-                        jax.lax.cond(
-                            i >= jnp.int32(2),
-                            lambda: _ww(b - jnp.int32(2), ob, od, of, ws),
-                            lambda: None,
+                def _q(px, py):
+                    dx = px - mx8
+                    dy = py - my8
+                    return jnp.float32(0.5) * (c08 * dx * dx + c28 * dy * dy) + c18 * dx * dy
+
+                q_c = _q(jnp.clip(mx8, x0, x1), jnp.clip(my8, y0, y1))
+                sc0 = jnp.where(jnp.abs(c08) > jnp.float32(1e-12), c08, jnp.float32(1.0))
+                xy0 = jnp.clip(mx8 - (c18 / sc0) * (y0 - my8), x0, x1)
+                xy1 = jnp.clip(mx8 - (c18 / sc0) * (y1 - my8), x0, x1)
+                q_h = jnp.minimum(_q(xy0, y0), _q(xy1, y1))
+
+                sc2 = jnp.where(jnp.abs(c28) > jnp.float32(1e-12), c28, jnp.float32(1.0))
+                yx0 = jnp.clip(my8 - (c18 / sc2) * (x0 - mx8), y0, y1)
+                yx1 = jnp.clip(my8 - (c18 / sc2) * (x1 - mx8), y0, y1)
+                q_v = jnp.minimum(_q(x0, yx0), _q(x1, yx1))
+
+                min_sig = jnp.minimum(q_c, jnp.minimum(q_h, q_v))
+                hit8 = inb8 & (min_sig <= thr8)
+                bkt8 = im8 * jnp.int32(num_tiles) + ty8 * jnp.int32(tile_width) + tx8
+
+                plsc.addupdate_scatter(
+                    hist_v, [jnp.where(hit8, bkt8, jnp.int32(0))], ones8, mask=hit8
+                )
+                if use_spmem_tpg:
+                    plsc.addupdate_scatter(tpg_v, [r], ones8, mask=hit8)
+
+                r_last = r[7]
+                e_last = plsc.load_gather(ve_v, [jnp.full((8,), r_last, dtype=jnp.int32)])[0]
+                nxt_slot = base_slot + (k + jnp.int32(1)) * jnp.int32(8)
+                nxt_rv = jnp.where(e_last <= nxt_slot, r_last + jnp.int32(1), r_last)
+                return s8, hit8, bkt8, dk8, og8, nxt_rv
+
+            if compact_hits:
+                ob, od, of, tmp_v = sc["ob"], sc["od"], sc["of"], sc["tmp_v"]
+
+                def _run():
+                    def _flush_full(out_b, w_cnt):
+                        sl_o = pl.ds(out_b * blk, blk)
+                        w0 = pltpu.async_copy(ob.at[pl.ds(0, blk)], bkt_out.at[sl_o], wsem0)
+                        w1 = pltpu.async_copy(od.at[pl.ds(0, blk)], dk_out.at[sl_o], wsem0)
+                        w2 = pltpu.async_copy(of.at[pl.ds(0, blk)], fid_out.at[sl_o], wsem0)
+                        w0.wait()
+                        w1.wait()
+                        w2.wait()
+                        rem = w_cnt - jnp.int32(blk)
+
+                        def _sh(k, _):
+                            d8 = pl.ds(k * 8, 8)
+                            s8 = pl.ds(blk + k * 8, 8)
+                            ob[d8] = ob[s8]
+                            od[d8] = od[s8]
+                            of[d8] = of[s8]
+                            return None
+
+                        jax.lax.fori_loop(0, (rem + jnp.int32(7)) // jnp.int32(8), _sh, None)
+                        return out_b + jnp.int32(1), rem
+
+                    def _blk_body(i, carry):
+                        cur_vb, out_b, w_cnt = carry
+                        b = b_lo + i
+                        base_slot = b * jnp.int32(blk)
+                        b_al = b & jnp.int32(-8)
+                        pltpu.async_copy(bv0_h.at[pl.ds(b_al, 16)], bv0_v, rsem).wait()
+                        v0 = plsc.load_gather(bv0_v, [jnp.full((8,), b - b_al, dtype=jnp.int32)])[0]
+                        v1 = plsc.load_gather(
+                            bv0_v, [jnp.full((8,), b - b_al + jnp.int32(1), dtype=jnp.int32)]
+                        )[0]
+                        need_reload = (
+                            (cur_vb < jnp.int32(0))
+                            | (v0 < cur_vb)
+                            | ((v1 + jnp.int32(8)) > (cur_vb + jnp.int32(g_win)))
                         )
 
-                        def _eval8(k, cur_rv):
-                            s8 = pl.ds(k * 8, 8)
-                            slots8 = base_slot + ar_v[s8]
-                            inb8 = slots8 < n_act
+                        def _do_reload():
+                            jax.lax.cond(cur_vb >= jnp.int32(0), _flush_tpg, lambda: None)
+                            new_vb = v0 & jnp.int32(-8)
+                            _load_win(new_vb)
+                            return new_vb
 
-                            # 3-step branchless exact lookup in [cur_rv, cur_rv + 7]
-                            r = jnp.full((8,), cur_rv, dtype=jnp.int32)
-                            e3 = plsc.load_gather(ve_v, [r + jnp.int32(3)])
-                            r = jnp.where(e3 <= slots8, r + jnp.int32(4), r)
-                            e1 = plsc.load_gather(ve_v, [r + jnp.int32(1)])
-                            r = jnp.where(e1 <= slots8, r + jnp.int32(2), r)
-                            e0 = plsc.load_gather(ve_v, [r])
-                            r = jnp.where(e0 <= slots8, r + jnp.int32(1), r)
+                        cur_vb = jax.lax.cond(need_reload, _do_reload, lambda: cur_vb)
 
-                            st8 = plsc.load_gather(vs_v, [r])
-                            txm8 = plsc.load_gather(txm_v, [r])
-                            tym8 = plsc.load_gather(tym_v, [r])
-                            wt8 = plsc.load_gather(wt_v, [r])
-                            im8 = plsc.load_gather(img_v, [r])
-                            dk8 = plsc.load_gather(dk_v, [r])
-                            mx8 = plsc.load_gather(mx_v, [r])
-                            my8 = plsc.load_gather(my_v, [r])
-                            c08 = plsc.load_gather(c0_v, [r])
-                            c18 = plsc.load_gather(c1_v, [r])
-                            c28 = plsc.load_gather(c2_v, [r])
-                            thr8 = plsc.load_gather(thr_v, [r])
-                            og8 = plsc.load_gather(og_v, [r])
+                        def _eval8(k, st):
+                            cur_rv, wc = st
+                            _, hit8, bkt8, dk8, og8, nxt_rv = _eval_accutile8(base_slot, k, cur_rv)
+                            occ8, last8 = plsc.scan_count(z8, mask=hit8)
+                            p8 = jnp.where(hit8, wc + (occ8 - jnp.int32(1)), jnp.int32(0))
+                            plsc.store_scatter(ob, [p8], bkt8, mask=hit8)
+                            plsc.store_scatter(od, [p8], dk8, mask=hit8)
+                            plsc.store_scatter(of, [p8], og8, mask=hit8)
+                            tmp_v[...] = z8
+                            plsc.store_scatter(tmp_v, [z8], occ8, mask=last8)
+                            nh8 = tmp_v[...][0]
+                            return nxt_rv, wc + nh8
 
-                            loc8 = jnp.maximum(slots8 - st8, jnp.int32(0))
-                            q_est = (
-                                loc8.astype(jnp.float32) / wt8.astype(jnp.float32)
-                                + jnp.float32(1e-5)
-                            ).astype(jnp.int32)
-                            rem8 = loc8 - q_est * wt8
-                            q8 = jnp.where(
-                                rem8 < 0,
-                                q_est - jnp.int32(1),
-                                jnp.where(rem8 >= wt8, q_est + jnp.int32(1), q_est),
-                            )
-                            r8 = loc8 - q8 * wt8
-                            ty8 = tym8 + q8
-                            tx8 = txm8 + r8
+                        _, w_cnt = jax.lax.fori_loop(0, blk // 8, _eval8, (v0 - cur_vb, w_cnt))
+                        out_b, w_cnt = jax.lax.cond(
+                            w_cnt >= jnp.int32(blk),
+                            lambda: _flush_full(out_b, w_cnt),
+                            lambda: (out_b, w_cnt),
+                        )
+                        return cur_vb, out_b, w_cnt
 
-                            x0 = tx8.astype(jnp.float32) * ts_f + jnp.float32(0.5)
-                            x1 = (tx8 + jnp.int32(1)).astype(jnp.float32) * ts_f - jnp.float32(0.5)
-                            y0 = ty8.astype(jnp.float32) * ts_f + jnp.float32(0.5)
-                            y1 = (ty8 + jnp.int32(1)).astype(jnp.float32) * ts_f - jnp.float32(0.5)
-
-                            def _q(px, py):
-                                dx = px - mx8
-                                dy = py - my8
-                                return (
-                                    jnp.float32(0.5) * (c08 * dx * dx + c28 * dy * dy)
-                                    + c18 * dx * dy
-                                )
-
-                            q_c = _q(jnp.clip(mx8, x0, x1), jnp.clip(my8, y0, y1))
-                            sc0 = jnp.where(
-                                jnp.abs(c08) > jnp.float32(1e-12), c08, jnp.float32(1.0)
-                            )
-                            xy0 = jnp.clip(mx8 - (c18 / sc0) * (y0 - my8), x0, x1)
-                            xy1 = jnp.clip(mx8 - (c18 / sc0) * (y1 - my8), x0, x1)
-                            q_h = jnp.minimum(_q(xy0, y0), _q(xy1, y1))
-
-                            sc2 = jnp.where(
-                                jnp.abs(c28) > jnp.float32(1e-12), c28, jnp.float32(1.0)
-                            )
-                            yx0 = jnp.clip(my8 - (c18 / sc2) * (x0 - mx8), y0, y1)
-                            yx1 = jnp.clip(my8 - (c18 / sc2) * (x1 - mx8), y0, y1)
-                            q_v = jnp.minimum(_q(x0, yx0), _q(x1, yx1))
-
-                            min_sig = jnp.minimum(q_c, jnp.minimum(q_h, q_v))
-                            hit8 = inb8 & (min_sig <= thr8)
-                            bkt8 = im8 * jnp.int32(num_tiles) + ty8 * jnp.int32(tile_width) + tx8
-
-                            # Encode miss as -1 directly in bkt_out to eliminate hit_pad HBM traffic.
-                            ob[s8] = jnp.where(hit8, bkt8, jnp.int32(-1))
-                            od[s8] = jnp.where(hit8, dk8, jnp.int32(0x7FFFFFFF))
-                            of[s8] = jnp.where(hit8, og8, jnp.int32(-1))
-
-                            plsc.addupdate_scatter(
-                                hist_v, [jnp.where(hit8, bkt8, jnp.int32(0))], ones8, mask=hit8
-                            )
-                            if use_spmem_tpg:
-                                plsc.addupdate_scatter(tpg_v, [r], ones8, mask=hit8)
-
-                            r_last = r[7]
-                            e_last = plsc.load_gather(
-                                ve_v, [jnp.full((8,), r_last, dtype=jnp.int32)]
-                            )[0]
-                            nxt_slot = base_slot + (k + jnp.int32(1)) * jnp.int32(8)
-                            return jnp.where(e_last <= nxt_slot, r_last + jnp.int32(1), r_last)
-
-                        jax.lax.fori_loop(0, blk // 8, _eval8, v0 - cur_vb)
-                        _sw(b, ob, od, of, ws)
-
-                    jax.lax.cond(
-                        slot == jnp.int32(0),
-                        lambda: _eval_into(ob0, od0, of0, wsem0),
-                        lambda: _eval_into(ob1, od1, of1, wsem1),
+                    fin_vb, fin_ob, rem_f = jax.lax.fori_loop(
+                        0, n_my, _blk_body, (jnp.int32(-1), b_lo, jnp.int32(0))
                     )
-                    return cur_vb
+                    jax.lax.cond(fin_vb >= jnp.int32(0), _flush_tpg, lambda: None)
 
-                final_vb = jax.lax.fori_loop(0, n_my, _blk_body, jnp.int32(-1))
-                jax.lax.cond(final_vb >= jnp.int32(0), _flush_tpg, lambda: None)
-                last_slot = (n_my - jnp.int32(1)) & jnp.int32(1)
-                jax.lax.cond(
-                    last_slot == jnp.int32(0),
-                    lambda: _ww(b_hi - jnp.int32(1), ob0, od0, of0, wsem0),
-                    lambda: _ww(b_hi - jnp.int32(1), ob1, od1, of1, wsem1),
-                )
-                jax.lax.cond(
-                    n_my >= jnp.int32(2),
-                    lambda: jax.lax.cond(
+                    def _do_tail():
+                        def _pad_t(k, _):
+                            s8 = pl.ds(k * 8, 8)
+                            idx8 = k * jnp.int32(8) + ar8
+                            ob[s8] = jnp.where(idx8 < rem_f, ob[s8], jnp.int32(-1))
+                            return None
+
+                        jax.lax.fori_loop(0, blk // 8, _pad_t, None)
+                        sl_o = pl.ds(fin_ob * blk, blk)
+                        w0 = pltpu.async_copy(ob.at[pl.ds(0, blk)], bkt_out.at[sl_o], wsem0)
+                        w1 = pltpu.async_copy(od.at[pl.ds(0, blk)], dk_out.at[sl_o], wsem0)
+                        w2 = pltpu.async_copy(of.at[pl.ds(0, blk)], fid_out.at[sl_o], wsem0)
+                        w0.wait()
+                        w1.wait()
+                        w2.wait()
+
+                    jax.lax.cond(rem_f > jnp.int32(0), _do_tail, lambda: None)
+
+            else:
+                ob0, ob1 = sc["ob0"], sc["ob1"]
+                od0, od1 = sc["od0"], sc["od1"]
+                of0, of1 = sc["of0"], sc["of1"]
+                wsem1 = sc["wsem1"]
+
+                def _sw(b, ob_b, od_b, of_b, ws):
+                    sl = pl.ds(b * blk, blk)
+                    pltpu.make_async_copy(ob_b, bkt_out.at[sl], ws).start()
+                    pltpu.make_async_copy(od_b, dk_out.at[sl], ws).start()
+                    pltpu.make_async_copy(of_b, fid_out.at[sl], ws).start()
+
+                def _ww(b, ob_b, od_b, of_b, ws):
+                    sl = pl.ds(b * blk, blk)
+                    pltpu.make_async_copy(ob_b, bkt_out.at[sl], ws).wait()
+                    pltpu.make_async_copy(od_b, dk_out.at[sl], ws).wait()
+                    pltpu.make_async_copy(of_b, fid_out.at[sl], ws).wait()
+
+                def _run():
+                    def _blk_body(i, cur_vb):
+                        b = b_lo + i
+                        base_slot = b * jnp.int32(blk)
+                        b_al = b & jnp.int32(-8)
+                        pltpu.async_copy(bv0_h.at[pl.ds(b_al, 16)], bv0_v, rsem).wait()
+                        v0 = plsc.load_gather(bv0_v, [jnp.full((8,), b - b_al, dtype=jnp.int32)])[0]
+                        v1 = plsc.load_gather(
+                            bv0_v, [jnp.full((8,), b - b_al + jnp.int32(1), dtype=jnp.int32)]
+                        )[0]
+                        need_reload = (
+                            (cur_vb < jnp.int32(0))
+                            | (v0 < cur_vb)
+                            | ((v1 + jnp.int32(8)) > (cur_vb + jnp.int32(g_win)))
+                        )
+
+                        def _do_reload():
+                            jax.lax.cond(cur_vb >= jnp.int32(0), _flush_tpg, lambda: None)
+                            new_vb = v0 & jnp.int32(-8)
+                            _load_win(new_vb)
+                            return new_vb
+
+                        cur_vb = jax.lax.cond(need_reload, _do_reload, lambda: cur_vb)
+                        slot = i & jnp.int32(1)
+
+                        def _eval_into(ob_b, od_b, of_b, ws):
+                            jax.lax.cond(
+                                i >= jnp.int32(2),
+                                lambda: _ww(b - jnp.int32(2), ob_b, od_b, of_b, ws),
+                                lambda: None,
+                            )
+
+                            def _eval8(k, cur_rv):
+                                s8, hit8, bkt8, dk8, og8, nxt_rv = _eval_accutile8(
+                                    base_slot, k, cur_rv
+                                )
+                                ob_b[s8] = jnp.where(hit8, bkt8, jnp.int32(-1))
+                                od_b[s8] = jnp.where(hit8, dk8, jnp.int32(0x7FFFFFFF))
+                                of_b[s8] = jnp.where(hit8, og8, jnp.int32(-1))
+                                return nxt_rv
+
+                            jax.lax.fori_loop(0, blk // 8, _eval8, v0 - cur_vb)
+                            _sw(b, ob_b, od_b, of_b, ws)
+
+                        jax.lax.cond(
+                            slot == jnp.int32(0),
+                            lambda: _eval_into(ob0, od0, of0, wsem0),
+                            lambda: _eval_into(ob1, od1, of1, wsem1),
+                        )
+                        return cur_vb
+
+                    final_vb = jax.lax.fori_loop(0, n_my, _blk_body, jnp.int32(-1))
+                    jax.lax.cond(final_vb >= jnp.int32(0), _flush_tpg, lambda: None)
+                    last_slot = (n_my - jnp.int32(1)) & jnp.int32(1)
+                    jax.lax.cond(
                         last_slot == jnp.int32(0),
-                        lambda: _ww(b_hi - jnp.int32(2), ob1, od1, of1, wsem1),
-                        lambda: _ww(b_hi - jnp.int32(2), ob0, od0, of0, wsem0),
-                    ),
-                    lambda: None,
-                )
+                        lambda: _ww(b_hi - jnp.int32(1), ob0, od0, of0, wsem0),
+                        lambda: _ww(b_hi - jnp.int32(1), ob1, od1, of1, wsem1),
+                    )
+                    jax.lax.cond(
+                        n_my >= jnp.int32(2),
+                        lambda: jax.lax.cond(
+                            last_slot == jnp.int32(0),
+                            lambda: _ww(b_hi - jnp.int32(2), ob1, od1, of1, wsem1),
+                            lambda: _ww(b_hi - jnp.int32(2), ob0, od0, of0, wsem0),
+                        ),
+                        lambda: None,
+                    )
 
             jax.lax.cond(n_my > jnp.int32(0), _run, lambda: None)
             pltpu.async_copy(hist_v, hists_out.at[wid], rsem).wait()
@@ -792,7 +895,7 @@ def _sc_fused_emit_hist(
                 act_c,
                 m_entries,
             ).astype(jnp.int32)
-        return tpg, bkt_pad, dk_pad, fid_pad, None, sub_hists
+        return tpg, bkt_pad, dk_pad, fid_pad, None, sub_hists, compact_hits
 
     # Non-AccuTile fast path: cached Gaussian window + double-buffered 3-output emit.
     @pl.kernel(
@@ -1032,7 +1135,7 @@ def _sc_fused_emit_hist(
         ar_blk_in,
         act_8,
     )
-    return aabb_counts, bkt_pad, dk_pad, fid_pad, None, sub_hists
+    return aabb_counts, bkt_pad, dk_pad, fid_pad, None, sub_hists, False
 
 
 def isect_tiles_tpu(
@@ -1177,24 +1280,26 @@ def isect_tiles_tpu(
             if use_accutile
             else None
         )
-        tiles_per_gauss, bkt_pad, dk_pad, fid_pad, hit_pad, sub_hists = _sc_fused_emit_hist(
-            tx_min,
-            ty_min,
-            w_tiles,
-            aabb_counts,
-            depth_u32,
-            img_ids,
-            starts,
-            cum,
-            m2d if use_accutile else None,
-            con,
-            opa,
-            tile_size=tile_size,
-            tile_width=tile_width,
-            num_tiles=num_tiles,
-            total_tiles=total_tiles,
-            alloc=alloc,
-            use_accutile=use_accutile,
+        tiles_per_gauss, bkt_pad, dk_pad, fid_pad, hit_pad, sub_hists, compact_pw = (
+            _sc_fused_emit_hist(
+                tx_min,
+                ty_min,
+                w_tiles,
+                aabb_counts,
+                depth_u32,
+                img_ids,
+                starts,
+                cum,
+                m2d if use_accutile else None,
+                con,
+                opa,
+                tile_size=tile_size,
+                tile_width=tile_width,
+                num_tiles=num_tiles,
+                total_tiles=total_tiles,
+                alloc=alloc,
+                use_accutile=use_accutile,
+            )
         )
         direct_chunks = bool(return_packed_chunks)
         sort_res = sc_tc_bucket_sort_tiles(
@@ -1212,6 +1317,7 @@ def isect_tiles_tpu(
             skip_tail=skip_tail,
             return_packed_chunks=direct_chunks,
             m_total=m_entries,
+            compact_per_worker=compact_pw,
         )
         if direct_chunks:
             tile_keys, flatten_ids, known_pc, packed_chunks_out = sort_res

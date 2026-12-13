@@ -1023,6 +1023,7 @@ class Trainer:
         need_2d_geom = is_2dgs and (
             float(normal_loss_weight) > 0.0 or float(dist_loss_weight) > 0.0
         )
+        tpu_bf16 = os.environ.get("SPLATAX_TPU_BF16", "").lower() in ("1", "true", "yes")
         key = (
             cap,
             c,
@@ -1047,6 +1048,7 @@ class Trainer:
             shn_moment_mode,
             bool(enable_tile_bwd_sampling),
             bool(enable_shn_v_gate),
+            tpu_bf16,
         )
         fn = self._jit_step_cache.get(key)
         if fn is not None:

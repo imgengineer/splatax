@@ -931,6 +931,7 @@ def sc_tc_bucket_sort_tiles(
     skip_tail: bool = False,
     return_packed_chunks: bool = False,
     m_total: int = 0,
+    compact_per_worker: bool = False,
 ) -> tuple[Any, ...]:
     """Linear O(N_active) SparseCore tile-bucket scatter + TensorCore adaptive hierarchical bitonic sort.
 
@@ -1045,6 +1046,8 @@ def sc_tc_bucket_sort_tiles(
     b_stride = b_flush * 2  # b_flush + b_flush slack (flushed every b_flush inputs)
 
     w_grp_cnt = jnp.sum(sub_hists.reshape(n_workers, n_groups, TPU_LANES), axis=2)  # [W, G]
+    use_compact_2a = bool(compact_per_worker) and (sub_hists is not None)
+    w_hits_pad = pad_axis(jnp.sum(w_grp_cnt, axis=1), 0, align_up(n_workers, 8), 0)
     w_grp_cap = ((w_grp_cnt + jnp.int32(7)) // jnp.int32(8)) * jnp.int32(8)
     grp_tot_cap = jnp.sum(w_grp_cap, axis=0)
     grp_starts = jnp.cumsum(grp_tot_cap, dtype=jnp.int32) - grp_tot_cap
@@ -1077,6 +1080,7 @@ def sc_tc_bucket_sort_tiles(
             fid1=pltpu.VMEM((blk,), jnp.int32),
             act_v=pltpu.VMEM((8,), jnp.int32),
             ar8_v=pltpu.VMEM((8,), jnp.int32),
+            wh_v=pltpu.VMEM((align_up(n_workers, 8),), jnp.int32),
             rsem0=pltpu.SemaphoreType.DMA,
             rsem1=pltpu.SemaphoreType.DMA,
             wsem=pltpu.SemaphoreType.DMA,
@@ -1090,6 +1094,7 @@ def sc_tc_bucket_sort_tiles(
         goff_hbm,
         act_hbm,
         ar8_hbm,
+        wh_hbm,
         out_lt,
         out_dk,
         out_fid,
@@ -1106,6 +1111,7 @@ def sc_tc_bucket_sort_tiles(
         fid1,
         act_v,
         ar8_v,
+        wh_v,
         rsem0,
         rsem1,
         wsem,
@@ -1114,15 +1120,21 @@ def sc_tc_bucket_sort_tiles(
         c_a = pltpu.async_copy(act_hbm, act_v, rsem0)
         c_r = pltpu.async_copy(ar8_hbm, ar8_v, rsem0)
         c_o = pltpu.async_copy(goff_hbm.at[wid], goff_v, rsem0)
+        c_w = pltpu.async_copy(wh_hbm, wh_v, rsem0)
         c_a.wait()
         c_r.wait()
         c_o.wait()
+        c_w.wait()
         gcnt_v[...] = jnp.zeros((g_pad,), jnp.int32)
         n_act = act_v[...][0]
         n_blks = (n_act + jnp.int32(blk - 1)) // jnp.int32(blk)
         b_lo = (wid * n_blks) // jnp.int32(n_workers)
         b_hi = ((wid + jnp.int32(1)) * n_blks) // jnp.int32(n_workers)
-        n_my = b_hi - b_lo
+        if use_compact_2a:
+            my_hits = plsc.load_gather(wh_v, [jnp.full((8,), wid, dtype=jnp.int32)])[0]
+            n_my = (my_hits + jnp.int32(blk - 1)) // jnp.int32(blk)
+        else:
+            n_my = b_hi - b_lo
         ar8 = ar8_v[...]
         m0 = ar8 == jnp.int32(0)
 
@@ -1263,7 +1275,9 @@ def sc_tc_bucket_sort_tiles(
 
         jax.lax.cond(n_my > jnp.int32(0), _run, lambda: None)
 
-    c_lt, c_dk, c_fid = _pass2a_kern(b_pad, dk_pad, fid_pad, w_grp_off_p, act_8, ar8_in)
+    c_lt, c_dk, c_fid = _pass2a_kern(
+        b_pad, dk_pad, fid_pad, w_grp_off_p, act_8, ar8_in, w_hits_pad
+    )
 
     # Pass 2B: All 16 subcores of each SparseCore cooperate on one 128-tile group at a time,
     # scattering into on-chip VMEM_SHARED SRAM (2 MiB = 2048 rows x 128 tiles x 2 arrays) and
@@ -1532,6 +1546,12 @@ def sc_tc_bucket_sort_tiles(
                 return stage_b <= n_b
 
             def merge_body(stage_b):
+                # Super-blocks starting at >= n_need contain pure 0x7FFFFFFF sentinels
+                # and never interact with active blocks until stage_b covers them.
+                lim_b = jnp.minimum(
+                    n_b, ((n_need + stage_b - jnp.int32(1)) // stage_b) * stage_b
+                )
+
                 def jb_cond(jb):
                     return jb >= 1
 
@@ -1554,10 +1574,13 @@ def sc_tc_bucket_sort_tiles(
                         jax.lax.cond((b & jb) == 0, do_pair, lambda: None)
                         return None
 
-                    jax.lax.fori_loop(0, n_b, swap_pair, None)
+                    jax.lax.fori_loop(0, lim_b, swap_pair, None)
                     return jb >> jnp.int32(1)
 
                 jax.lax.while_loop(jb_cond, jb_body, stage_b >> jnp.int32(1))
+
+                # In the final ascending stage (stage_b == n_b), all active keys lie in [0, n_need).
+                merge_lim = jnp.where(stage_b == n_b, n_need, lim_b)
 
                 def merge_blk(b, _):
                     sl = pl.ds(b * TPU_LANES, TPU_LANES)
@@ -1566,7 +1589,7 @@ def sc_tc_bucket_sort_tiles(
                     v_vm[sl] = vm
                     return None
 
-                jax.lax.fori_loop(0, n_b, merge_blk, None)
+                jax.lax.fori_loop(0, merge_lim, merge_blk, None)
                 return stage_b << jnp.int32(1)
 
             jax.lax.while_loop(merge_cond, merge_body, jnp.int32(2))
@@ -1660,6 +1683,9 @@ def sc_tc_bucket_sort_tiles(
                 b0=pltpu.VMEM((blk_c, TPU_LANES), jnp.int32),
                 b1=pltpu.VMEM((blk_c, TPU_LANES), jnp.int32),
                 act_v=pltpu.VMEM((8,), jnp.int32),
+                ut_v=pltpu.VMEM((8,), jnp.int32),
+                uloc_v=pltpu.VMEM((8,), jnp.int32),
+                utl_v=pltpu.VMEM((8,), jnp.int32),
                 rsem=pltpu.SemaphoreType.DMA,
                 wsem0=pltpu.SemaphoreType.DMA,
                 wsem1=pltpu.SemaphoreType.DMA,
@@ -1681,6 +1707,9 @@ def sc_tc_bucket_sort_tiles(
             b0,
             b1,
             act_v,
+            ut_v,
+            uloc_v,
+            utl_v,
             rsem,
             wsem0,
             wsem1,
@@ -1702,6 +1731,7 @@ def sc_tc_bucket_sort_tiles(
             g_hi = ((wid + jnp.int32(1)) * n_grp_c) // jnp.int32(n_workers)
             n_my = g_hi - g_lo
             ar128 = ar_v[...]
+            m0 = jnp.arange(8, dtype=jnp.int32) == jnp.int32(0)
 
             def _find_tile(c_idx):
                 def bstep(st):
@@ -1738,8 +1768,10 @@ def sc_tc_bucket_sort_tiles(
                             lambda: None,
                         )
 
-                        def _c_step(u, t_c):
+                        # Phase 1: resolve all 8 chunk coordinates and issue 8 reads concurrently.
+                        def _prep_c(u, t_c):
                             c = g * jnp.int32(blk_c) + u
+                            uv = jnp.full((8,), u, jnp.int32)
 
                             def _do_c():
                                 def _adv(t_x):
@@ -1754,33 +1786,68 @@ def sc_tc_bucket_sort_tiles(
                                 t_v = jnp.full((8,), t_now, jnp.int32)
                                 cs_s = plsc.load_gather(cs_v, [t_v])[0]
                                 tl_s = plsc.load_gather(tl_v, [t_v])[0]
-                                k0 = (c - cs_s) * jnp.int32(TPU_LANES)
+                                loc_c = c - cs_s
+                                k0 = loc_c * jnp.int32(TPU_LANES)
                                 in_r = k0 < jnp.int32(r_buf)
 
-                                def _rd():
-                                    pltpu.async_copy(
+                                def _start_rd():
+                                    plsc.store_scatter(
+                                        ut_v, [uv], jnp.full((8,), t_now, jnp.int32), mask=m0
+                                    )
+                                    plsc.store_scatter(
+                                        uloc_v, [uv], jnp.full((8,), loc_c, jnp.int32), mask=m0
+                                    )
+                                    plsc.store_scatter(
+                                        utl_v, [uv], jnp.full((8,), tl_s, jnp.int32), mask=m0
+                                    )
+                                    pltpu.make_async_copy(
                                         sf_h.at[t_now, pl.ds(k0, TPU_LANES)], buf.at[u], rsem
-                                    ).wait()
-                                    raw = buf[u]
-                                    buf[u] = jnp.where(
-                                        ((k0 + ar128) < tl_s) & (raw >= jnp.int32(0)),
-                                        raw,
-                                        jnp.int32(m_total),
+                                    ).start()
+
+                                def _mark_pad():
+                                    plsc.store_scatter(
+                                        ut_v, [uv], jnp.full((8,), -1, jnp.int32), mask=m0
                                     )
 
-                                def _pad():
-                                    buf[u] = jnp.full((TPU_LANES,), m_total, jnp.int32)
-
-                                jax.lax.cond(in_r, _rd, _pad)
+                                jax.lax.cond(in_r, _start_rd, _mark_pad)
                                 return t_now
 
                             def _empty_c():
-                                buf[u] = jnp.full((TPU_LANES,), m_total, jnp.int32)
+                                plsc.store_scatter(
+                                    ut_v, [uv], jnp.full((8,), -1, jnp.int32), mask=m0
+                                )
                                 return t_c
 
                             return jax.lax.cond(c < n_act, _do_c, _empty_c)
 
-                        nxt_t = jax.lax.fori_loop(0, blk_c, _c_step, cur_t)
+                        nxt_t = jax.lax.fori_loop(0, blk_c, _prep_c, cur_t)
+
+                        # Phase 2: wait all 8 reads and mask invalid tail slots to m_total.
+                        def _fin_c(u, _):
+                            uv = jnp.full((8,), u, jnp.int32)
+                            t_now = plsc.load_gather(ut_v, [uv])[0]
+
+                            def _wait_rd():
+                                loc_c = plsc.load_gather(uloc_v, [uv])[0]
+                                k0 = loc_c * jnp.int32(TPU_LANES)
+                                tl_s = plsc.load_gather(utl_v, [uv])[0]
+                                pltpu.make_async_copy(
+                                    sf_h.at[t_now, pl.ds(k0, TPU_LANES)], buf.at[u], rsem
+                                ).wait()
+                                raw = buf[u]
+                                buf[u] = jnp.where(
+                                    ((k0 + ar128) < tl_s) & (raw >= jnp.int32(0)),
+                                    raw,
+                                    jnp.int32(m_total),
+                                )
+
+                            def _fill_pad():
+                                buf[u] = jnp.full((TPU_LANES,), m_total, jnp.int32)
+
+                            jax.lax.cond(t_now >= jnp.int32(0), _wait_rd, _fill_pad)
+                            return None
+
+                        jax.lax.fori_loop(0, blk_c, _fin_c, None)
                         pltpu.make_async_copy(buf, o_h.at[pl.ds(g * blk_c, blk_c)], ws).start()
                         return nxt_t
 
@@ -2083,6 +2150,11 @@ def tpu_interpret_enabled() -> bool:
 def use_tpu_interpret() -> bool:
     """Whether ``pallas_tpu_call`` should run through ``pltpu.InterpretParams``."""
     return jax.default_backend() != "tpu" and tpu_interpret_enabled()
+
+
+def use_tpu_bf16() -> bool:
+    """Return True when BF16 (BFP16) TPU VPU/MXU fast-path kernels are enabled."""
+    return os.environ.get("SPLATAX_TPU_BF16", "").lower() in ("1", "true", "yes")
 
 
 def ceil_div(a: int, b: int) -> int:

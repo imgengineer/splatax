@@ -30,6 +30,7 @@ from ._common import (
     pallas_tpu_call,
     pl,
     pltpu,
+    use_tpu_bf16,
     use_tpu_interpret,
 )
 
@@ -62,9 +63,14 @@ def _toeplitz_blur_matrix(size: int, window_size: int = 11, sigma: float = 1.5) 
     return mat
 
 
-def _blur_2d_mxu(x: Array, g_v: Array, g_h: Array) -> Array:
-    """Separable 11x11 2D Gaussian blur ``G_v @ X @ G_h`` on TPU MXU in FP32 precision."""
-    p = jax.lax.Precision.HIGHEST
+def _blur_2d_mxu(x: Array, g_v: Array, g_h: Array, *, use_bf16: bool = False) -> Array:
+    """Separable 11x11 2D Gaussian blur ``G_v @ X @ G_h`` on TPU MXU.
+
+    Uses ``Precision.HIGHEST`` (6-pass FP32) by default and ``Precision.HIGH`` (3-pass BF16,
+    ~1.61x faster with ~5e-6 accuracy) when ``use_bf16=True``; 1-pass BF16 is avoided because
+    its 7-bit mantissa (~4e-3 ULP) cancels against SSIM's ``C2 = 9e-4`` on smooth image regions.
+    """
+    p = jax.lax.Precision.HIGH if use_bf16 else jax.lax.Precision.HIGHEST
     return jnp.dot(jnp.dot(g_v, x, precision=p), g_h, precision=p)
 
 
@@ -103,12 +109,13 @@ def fused_loss_and_grad_tpu(prediction: Array, target: Array) -> tuple[Array, Ar
     pred_pad = jnp.pad(pred_chw, pad_spec, constant_values=0.0)
     tgt_pad = jnp.pad(tgt_chw, pad_spec, constant_values=0.0)
 
+    use_bf16 = use_tpu_bf16()
     gv_np = _toeplitz_blur_matrix(win_h)
     gh_np = _toeplitz_blur_matrix(win_w)
-    gv_arr = jnp.asarray(gv_np)
-    gh_arr = jnp.asarray(gh_np)
-    gv_core_arr = jnp.asarray(gv_np[_HALO_Y : _HALO_Y + core_h, :])
-    gh_core_arr = jnp.asarray(gh_np[:, _HALO_X : _HALO_X + core_w])
+    gv_arr = jnp.asarray(gv_np, dtype=jnp.float32)
+    gh_arr = jnp.asarray(gh_np, dtype=jnp.float32)
+    gv_core_arr = jnp.asarray(gv_np[_HALO_Y : _HALO_Y + core_h, :], dtype=jnp.float32)
+    gh_core_arr = jnp.asarray(gh_np[:, _HALO_X : _HALO_X + core_w], dtype=jnp.float32)
 
     inv_n = float(1.0 / max(h * w * 3, 1))
     l1_scale = float(_L1_W * inv_n)
@@ -206,14 +213,14 @@ def fused_loss_and_grad_tpu(prediction: Array, target: Array) -> tuple[Array, Ar
             in_img = (gy >= 0) & (gy < h) & (gx >= 0) & (gx < w)
 
             # Stage 1: Separable 11x11 Gaussian moments over the window via TPU MXUs.
-            mu1 = _blur_2d_mxu(p_w, gv, gh)
-            mu2 = _blur_2d_mxu(t_w, gv, gh)
+            mu1 = _blur_2d_mxu(p_w, gv, gh, use_bf16=use_bf16)
+            mu2 = _blur_2d_mxu(t_w, gv, gh, use_bf16=use_bf16)
             mu1_sq = mu1 * mu1
             mu2_sq = mu2 * mu2
             mu1_mu2 = mu1 * mu2
-            s1_sq = _blur_2d_mxu(p_w * p_w, gv, gh) - mu1_sq
-            s2_sq = _blur_2d_mxu(t_w * t_w, gv, gh) - mu2_sq
-            s12 = _blur_2d_mxu(p_w * t_w, gv, gh) - mu1_mu2
+            s1_sq = _blur_2d_mxu(p_w * p_w, gv, gh, use_bf16=use_bf16) - mu1_sq
+            s2_sq = _blur_2d_mxu(t_w * t_w, gv, gh, use_bf16=use_bf16) - mu2_sq
+            s12 = _blur_2d_mxu(p_w * t_w, gv, gh, use_bf16=use_bf16) - mu1_mu2
 
             a_num = 2.0 * mu1_mu2 + _C1
             b_num = 2.0 * s12 + _C2
@@ -236,9 +243,9 @@ def fused_loss_and_grad_tpu(prediction: Array, target: Array) -> tuple[Array, Ar
             g_pt = jnp.where(in_img, ssim_grad_scale * d_ssim_ds12, 0.0)
 
             # Stage 2: Adjoint separable 11x11 Gaussian filter directly onto the core tile.
-            adj_mu1 = _blur_2d_mxu(g_mu1, gvc, ghc)
-            adj_p2 = _blur_2d_mxu(g_p2, gvc, ghc)
-            adj_pt = _blur_2d_mxu(g_pt, gvc, ghc)
+            adj_mu1 = _blur_2d_mxu(g_mu1, gvc, ghc, use_bf16=use_bf16)
+            adj_p2 = _blur_2d_mxu(g_p2, gvc, ghc, use_bf16=use_bf16)
+            adj_pt = _blur_2d_mxu(g_pt, gvc, ghc, use_bf16=use_bf16)
 
             p_c = p_w[_HALO_Y : _HALO_Y + core_h, _HALO_X : _HALO_X + core_w]
             t_c = t_w[_HALO_Y : _HALO_Y + core_h, _HALO_X : _HALO_X + core_w]
