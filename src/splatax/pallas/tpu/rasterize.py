@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import functools
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import jax
@@ -51,6 +52,7 @@ from ._common import (
     plsc,
     pltpu,
     prefix_prod_axis0,
+    sc_gather_channels_spmem_db,
     sc_gather_multi_1d,
     sc_gather_soa_chunks,
     sc_scatter_add_multi_1d_chunks,
@@ -262,6 +264,121 @@ def _compute_chunk_fids(
     return chunk_starts, chunk_ends, packed_fids
 
 
+def _interleave_active_chunks_tpu(
+    src_channels: Sequence[Array],  # K arrays of [max_chunks, 128] float32 (max_chunks % 8 == 0)
+    active_chunks: Array,  # scalar int32
+    dst_rows: tuple[int, ...],
+    *,
+    out_rows: int = 16,
+) -> Array:
+    """Pack ``K`` channel-outer ``[max_chunks, 128]`` arrays into ``[max_chunks, out_rows, 128]``.
+
+    Streams double-buffered 64-chunk blocks touching only ``[0, active_chunks)`` near peak HBM
+    bandwidth while repacking 8 chunks at a time inside VREGs (zero VREG spills).
+    """
+    max_chunks = int(src_channels[0].shape[0])
+    blk_c = 64 if (not use_tpu_interpret() and max_chunks >= 64 and (max_chunks % 64) == 0) else 8
+    n_in = len(src_channels)
+    row_to_idx = {r: k for k, r in enumerate(dst_rows)}
+    act_1 = active_chunks.reshape(1).astype(jnp.int32)
+    u_blk = TPU_SUBLANES
+
+    def kernel(act_smem, *rest):
+        in_refs = rest[:n_in]
+        out_ref = rest[n_in]
+        in_vm, out_vm, sems = rest[n_in + 1], rest[n_in + 2], rest[n_in + 3]
+        n_act_b = (act_smem[0] + jnp.int32(blk_c - 1)) // jnp.int32(blk_c)
+        z_u = jnp.zeros((u_blk, _CHUNK_G), dtype=jnp.float32)
+
+        def _sr(b, slot):
+            rs = sems.at[slot]
+            sl = pl.ds(b * blk_c, blk_c)
+            for k in range(n_in):
+                pltpu.make_async_copy(in_refs[k].at[sl], in_vm.at[slot, k], rs).start()
+
+        def _wr(b, slot):
+            rs = sems.at[slot]
+            sl = pl.ds(b * blk_c, blk_c)
+            for k in range(n_in):
+                pltpu.make_async_copy(in_refs[k].at[sl], in_vm.at[slot, k], rs).wait()
+
+        def _sw(b, slot):
+            pltpu.make_async_copy(
+                out_vm.at[slot],
+                out_ref.at[pl.ds(b * blk_c, blk_c)],
+                sems.at[jnp.int32(2) + slot],
+            ).start()
+
+        def _ww(b, slot):
+            pltpu.make_async_copy(
+                out_vm.at[slot],
+                out_ref.at[pl.ds(b * blk_c, blk_c)],
+                sems.at[jnp.int32(2) + slot],
+            ).wait()
+
+        def _run():
+            _sr(jnp.int32(0), jnp.int32(0))
+
+            def _body(b, _):
+                slot = b & jnp.int32(1)
+                nxt = jnp.int32(1) - slot
+                _wr(b, slot)
+                jax.lax.cond(
+                    (b + jnp.int32(1)) < n_act_b,
+                    lambda: _sr(b + jnp.int32(1), nxt),
+                    lambda: None,
+                )
+                jax.lax.cond(
+                    b >= jnp.int32(2),
+                    lambda: _ww(b - jnp.int32(2), slot),
+                    lambda: None,
+                )
+
+                def _pack_u(i, _):
+                    sl_u = pl.ds(i * u_blk, u_blk)
+                    rows = [
+                        in_vm.at[slot, row_to_idx[r], sl_u][...] if r in row_to_idx else z_u
+                        for r in range(out_rows)
+                    ]
+                    out_vm.at[slot, sl_u][...] = jnp.stack(rows, axis=1)
+                    return None
+
+                jax.lax.fori_loop(0, blk_c // u_blk, _pack_u, None)
+                _sw(b, slot)
+                return None
+
+            jax.lax.fori_loop(0, n_act_b, _body, None)
+            last_b = n_act_b - jnp.int32(1)
+            _ww(last_b, last_b & jnp.int32(1))
+            jax.lax.cond(
+                n_act_b >= jnp.int32(2),
+                lambda: _ww(n_act_b - jnp.int32(2), (n_act_b - jnp.int32(2)) & jnp.int32(1)),
+                lambda: None,
+            )
+
+        jax.lax.cond(n_act_b > jnp.int32(0), _run, lambda: None)
+
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(1,),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * n_in,
+        out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        scratch_shapes=[
+            pltpu.VMEM((2, n_in, blk_c, _CHUNK_G), jnp.float32),
+            pltpu.VMEM((2, blk_c, out_rows, _CHUNK_G), jnp.float32),
+            pltpu.SemaphoreType.DMA((4,)),
+        ],
+    )
+    (out_hbm,) = pallas_tpu_call(
+        kernel,
+        out_shape=(jax.ShapeDtypeStruct((max_chunks, out_rows, _CHUNK_G), jnp.float32),),
+        grid_spec=grid_spec,
+        dimension_semantics=("arbitrary",),
+        name=f"splatax_interleave_active_{n_in}ch",
+    )(act_1, *src_channels)
+    return out_hbm
+
+
 def _pack_tile_chunks_fused(
     means2d: Array,  # [M, 2]
     conics: Array,  # [M, 3]
@@ -273,13 +390,17 @@ def _pack_tile_chunks_fused(
     pair_count: Array | None,
     *,
     active_only_fids: bool = False,
+    prepacked_chunks: tuple[Array, Array, Array] | None = None,
 ) -> tuple[Array, Array, Array, Array]:
     """Pack per-tile intersections into a single fused ``(max_chunks, 16, 128)`` HBM buffer."""
     m_total = int(means2d.shape[0])
     d_dim = int(colors.shape[-1])
-    chunk_starts, chunk_ends, packed_fids = _compute_chunk_fids(
-        isect_offsets, flatten_ids, masks, pair_count, m_total, active_only=active_only_fids
-    )
+    if prepacked_chunks is not None:
+        chunk_starts, chunk_ends, packed_fids = prepacked_chunks
+    else:
+        chunk_starts, chunk_ends, packed_fids = _compute_chunk_fids(
+            isect_offsets, flatten_ids, masks, pair_count, m_total, active_only=active_only_fids
+        )
     active_chunks = chunk_ends[-1]
 
     if has_tpu_sparsecore():
@@ -292,7 +413,21 @@ def _pack_tile_chunks_fused(
             opacities,
             *[colors[:, c] for c in range(d_dim)],
         ]
-        dst_rows = [0, 1, 2, 3, 4, 5, *[8 + c for c in range(d_dim)]]
+        dst_rows = (0, 1, 2, 3, 4, 5, *(8 + c for c in range(d_dim)))
+        max_chunks = int(packed_fids.shape[0])
+        n_sp_pad = align_up(max(m_total, 1024), 1024)
+        if n_sp_pad <= 786_432 and max_chunks >= 512 and (max_chunks % 8) == 0:
+            ch_list, sval_2d = sc_gather_channels_spmem_db(
+                channels, packed_fids, active_chunks, m_total, emit_valid=True
+            )
+            assert sval_2d is not None
+            fused_hbm = _interleave_active_chunks_tpu(
+                (*ch_list, sval_2d),
+                active_chunks,
+                (*dst_rows, 6),
+                out_rows=16,
+            )
+            return fused_hbm, chunk_starts, chunk_ends, packed_fids
         fused_hbm = sc_gather_soa_chunks(
             channels,
             packed_fids,
@@ -334,14 +469,18 @@ def _pack_tile_chunks(
     pair_count: Array | None,
     *,
     active_only_fids: bool = False,
+    prepacked_chunks: tuple[Array, Array, Array] | None = None,
 ) -> tuple[Array, Array, Array, Array, Array, int]:
     """Pack per-tile intersections into ``(max_chunks, 8, 128)`` geom and ``(max_chunks, D_pad8, 128)`` color tiles."""
     m_total = int(means2d.shape[0])
     d_dim = int(colors.shape[-1])
     d_pad8 = align_up(d_dim, TPU_SUBLANES)
-    chunk_starts, chunk_ends, packed_fids = _compute_chunk_fids(
-        isect_offsets, flatten_ids, masks, pair_count, m_total, active_only=active_only_fids
-    )
+    if prepacked_chunks is not None:
+        chunk_starts, chunk_ends, packed_fids = prepacked_chunks
+    else:
+        chunk_starts, chunk_ends, packed_fids = _compute_chunk_fids(
+            isect_offsets, flatten_ids, masks, pair_count, m_total, active_only=active_only_fids
+        )
     active_chunks = chunk_ends[-1]
 
     if has_tpu_sparsecore():
@@ -404,7 +543,9 @@ def _fwd_pallas_tpu_fused(
     tile_size: int,
     d_dim: int,
     has_bg: bool,
-) -> tuple[Array, Array, Array]:
+    need_lastk: bool = True,
+    dot_precision: jax.lax.Precision = jax.lax.Precision.HIGHEST,
+) -> tuple[Array, Array, Array | None]:
     """Bulk 2 MiB double-buffered PG-Hybrid Mosaic TPU forward kernel for ``D <= 8``."""
     del d_dim
     t_total = n_imgs * th * tw
@@ -449,16 +590,32 @@ def _fwd_pallas_tpu_fused(
         meta_smem,
         fused_win_ref,
         bg_ref,
-        rgb_out_ref,
-        state_out_ref,
-        lastk_out_ref,
-        win_vmem,
-        bg_vmem,
-        rgb_b_vmem,
-        state_b_vmem,
-        lastk_b_vmem,
-        sems,
+        *rest,
     ):
+        if need_lastk:
+            (
+                rgb_out_ref,
+                state_out_ref,
+                lastk_out_ref,
+                win_vmem,
+                bg_vmem,
+                rgb_b_vmem,
+                state_b_vmem,
+                lastk_b_vmem,
+                sems,
+            ) = rest
+        else:
+            (
+                rgb_out_ref,
+                state_out_ref,
+                win_vmem,
+                bg_vmem,
+                rgb_b_vmem,
+                state_b_vmem,
+                sems,
+            ) = rest
+            lastk_out_ref = None
+            lastk_b_vmem = None
         n_act_w = meta_smem[0]
         p_idx = jnp.arange(p_pad, dtype=jnp.int32)
         local_y = p_idx // tile_size
@@ -531,13 +688,15 @@ def _fwd_pallas_tpu_fused(
             sem = sems.at[jnp.int32(2) + bslot]
             pltpu.make_async_copy(rgb_b_vmem.at[bslot], rgb_out_ref.at[b], sem).start()
             pltpu.make_async_copy(state_b_vmem.at[bslot], state_out_ref.at[b], sem).start()
-            pltpu.make_async_copy(lastk_b_vmem.at[bslot], lastk_out_ref.at[b], sem).start()
+            if need_lastk:
+                pltpu.make_async_copy(lastk_b_vmem.at[bslot], lastk_out_ref.at[b], sem).start()
 
         def _wait_out_batch(b, bslot):
             sem = sems.at[jnp.int32(2) + bslot]
             pltpu.make_async_copy(rgb_b_vmem.at[bslot], rgb_out_ref.at[b], sem).wait()
             pltpu.make_async_copy(state_b_vmem.at[bslot], state_out_ref.at[b], sem).wait()
-            pltpu.make_async_copy(lastk_b_vmem.at[bslot], lastk_out_ref.at[b], sem).wait()
+            if need_lastk:
+                pltpu.make_async_copy(lastk_b_vmem.at[bslot], lastk_out_ref.at[b], sem).wait()
 
         def _batch_body(b, carry):
             in_state, cur_bg_img = carry
@@ -553,7 +712,7 @@ def _fwd_pallas_tpu_fused(
                 tid = b * jnp.int32(tb) + j
                 rgb_tile = rgb_b_vmem.at[bslot, j]
                 state_tile = state_b_vmem.at[bslot, j]
-                lastk_tile = lastk_b_vmem.at[bslot, j]
+                lastk_tile = lastk_b_vmem.at[bslot, j] if need_lastk else None
 
                 def _do_real_tile():
                     c_start = cs_smem[tid]
@@ -570,21 +729,13 @@ def _fwd_pallas_tpu_fused(
                     px_f = px.astype(jnp.float32) + 0.5
                     py_f = py.astype(jnp.float32) + 0.5
 
-                    rgb_tile[...] = jnp.zeros((TPU_SUBLANES, p_pad), dtype=jnp.float32)
-                    state_tile[...] = jnp.stack(
-                        [
-                            jnp.ones((p_pad,), dtype=jnp.float32),
-                            jnp.where(in_img, 0.0, 1.0).astype(jnp.float32),
-                            px_f,
-                            py_f,
-                            z_row,
-                            z_row,
-                            z_row,
-                            z_row,
-                        ],
-                        axis=0,
+                    rgb_init = jnp.zeros((TPU_SUBLANES, p_pad), dtype=jnp.float32)
+                    t_init = jnp.ones((TPU_SUBLANES, p_pad), dtype=jnp.float32)
+                    done_init = jnp.broadcast_to(
+                        jnp.where(in_img, 0.0, 1.0).astype(jnp.float32)[None, :],
+                        (TPU_SUBLANES, p_pad),
                     )
-                    lastk_tile[...] = jnp.full((TPU_SUBLANES, p_pad), -1, dtype=jnp.int32)
+                    lk_init = jnp.full((TPU_SUBLANES, p_pad), -1, dtype=jnp.int32)
 
                     def _run_chunks(ist):
                         # Hoist pixel coordinate broadcasts once per non-empty tile in (P_pad, 128).
@@ -592,11 +743,10 @@ def _fwd_pallas_tpu_fused(
                         py_b = jnp.broadcast_to(py_f[:, None], (p_pad, _CHUNK_G))
 
                         def cond_fn(c_carry):
-                            c, active, _ = c_carry
-                            return (c < c_end) & active
+                            return (c_carry[0] < c_end) & c_carry[1]
 
                         def body_fn(c_carry):
-                            c, _, cur_ist = c_carry
+                            c, _, cur_ist, rgb_acc, t_acc, done_acc, lk_acc = c_carry
                             w = c // jnp.int32(w_c)
                             loc = c - w * jnp.int32(w_c)
                             cur_ist = _ensure_win(w, cur_ist)
@@ -612,7 +762,7 @@ def _fwd_pallas_tpu_fused(
                             sval = jnp.broadcast_to(f_raw[6:7, :], (p_pad, _CHUNK_G))
 
                             sigma = 0.5 * (c0 * dx * dx + c2 * dy * dy) + c1 * dx * dy
-                            vis = jnp.exp(-jnp.maximum(sigma, 0.0))
+                            vis = jnp.exp2(-1.4426950408889634 * jnp.maximum(sigma, 0.0))
                             alpha = jnp.minimum(MAX_ALPHA, opa * vis)
                             valid_loc = (
                                 (sval > 0.5) & (sigma >= 0.0) & (alpha >= ALPHA_THRESHOLD)
@@ -620,9 +770,8 @@ def _fwd_pallas_tpu_fused(
                             a_gp = jnp.where(valid_loc, alpha, 0.0).T  # [128, P_pad]
 
                             # Vertical Hillis-Steele prefix scan + MXU color blend in (128, P_pad).
-                            st = state_tile[...]
-                            t_cur_b = jnp.broadcast_to(st[0:1, :], (_CHUNK_G, p_pad))
-                            done_gp = jnp.broadcast_to(st[1:2, :] > 0.5, (_CHUNK_G, p_pad))
+                            t_cur_b = jnp.broadcast_to(t_acc[0:1, :], (_CHUNK_G, p_pad))
+                            done_gp = jnp.broadcast_to(done_acc[0:1, :] > 0.5, (_CHUNK_G, p_pad))
                             valid_gp = (a_gp > 0.0) & (~done_gp)
                             alpha_eff = jnp.where(valid_gp, a_gp, 0.0)
                             excl_p, inc_p = prefix_prod_axis0(1.0 - alpha_eff)
@@ -633,45 +782,47 @@ def _fwd_pallas_tpu_fused(
                             take = valid_gp & (t_after > TRANSMITTANCE_THRESHOLD)
                             w_gp = jnp.where(take, alpha_eff * t_before, 0.0)
 
-                            rgb_delta = jnp.dot(
-                                f_raw[8:16, :], w_gp, precision=jax.lax.Precision.HIGHEST
-                            )
-                            rgb_tile[...] = rgb_tile[...] + rgb_delta
+                            rgb_delta = jnp.dot(f_raw[8:16, :], w_gp, precision=dot_precision)
+                            rgb_acc = rgb_acc + rgb_delta
 
                             t_new = jnp.min(jnp.where(take, t_after, t_cur_b), axis=0)
-                            done_new = (st[1, :] > 0.5) | jnp.any(stop_hit, axis=0)
-                            state_tile[...] = jnp.stack(
-                                [
-                                    t_new,
-                                    jnp.where(done_new, 1.0, 0.0).astype(jnp.float32),
-                                    px_f,
-                                    py_f,
-                                    z_row,
-                                    z_row,
-                                    z_row,
-                                    z_row,
-                                ],
-                                axis=0,
+                            done_new = (done_acc[0, :] > 0.5) | jnp.any(stop_hit, axis=0)
+                            t_acc = jnp.broadcast_to(t_new[None, :], (TPU_SUBLANES, p_pad))
+                            done_acc = jnp.broadcast_to(
+                                jnp.where(done_new, 1.0, 0.0).astype(jnp.float32)[None, :],
+                                (TPU_SUBLANES, p_pad),
                             )
 
-                            base_k = (c - c_start) * jnp.int32(_CHUNK_G)
-                            k_ids = jnp.broadcast_to(base_k + chunk_ar, (_CHUNK_G, p_pad))
-                            chunk_last = jnp.max(jnp.where(take, k_ids, jnp.int32(-1)), axis=0)
-                            lk_new = jnp.maximum(lastk_tile[0, :], chunk_last)
-                            lastk_tile[...] = jnp.broadcast_to(
-                                lk_new[None, :], (TPU_SUBLANES, p_pad)
-                            )
+                            if need_lastk:
+                                base_k = (c - c_start) * jnp.int32(_CHUNK_G)
+                                loc_last = jnp.max(
+                                    jnp.where(
+                                        take,
+                                        jnp.broadcast_to(chunk_ar, (_CHUNK_G, p_pad)),
+                                        jnp.int32(-1),
+                                    ),
+                                    axis=0,
+                                )
+                                lk_new = jnp.where(
+                                    loc_last >= jnp.int32(0), base_k + loc_last, lk_acc[0, :]
+                                )
+                                lk_acc = jnp.broadcast_to(lk_new[None, :], (TPU_SUBLANES, p_pad))
 
                             all_done = jnp.all(done_new)
-                            return c + jnp.int32(1), ~all_done, cur_ist
+                            return c + jnp.int32(1), ~all_done, cur_ist, rgb_acc, t_acc, done_acc, lk_acc
 
-                        _, _, out_ist = jax.lax.while_loop(
-                            cond_fn, body_fn, (c_start, jnp.bool_(True), ist)
+                        _, _, out_ist, rgb_f, t_f, done_f, lk_f = jax.lax.while_loop(
+                            cond_fn,
+                            body_fn,
+                            (c_start, jnp.bool_(True), ist, rgb_init, t_init, done_init, lk_init),
                         )
-                        return out_ist
+                        return out_ist, rgb_f, t_f, done_f, lk_f
 
-                    new_ist = jax.lax.cond(
-                        c_start < c_end, _run_chunks, lambda ist: ist, t_in_state
+                    new_ist, rgb_f, t_f, done_f, lk_f = jax.lax.cond(
+                        c_start < c_end,
+                        _run_chunks,
+                        lambda ist: (ist, rgb_init, t_init, done_init, lk_init),
+                        t_in_state,
                     )
 
                     new_bg_img = t_bg_img
@@ -687,11 +838,17 @@ def _fwd_pallas_tpu_fused(
                             img_id != t_bg_img, _load_bg, lambda: t_bg_img
                         )
                         bg_col = bg_vmem[:, 0:1]
-                        t_final_row = state_tile[0:1, :]
-                        rgb_tile[...] = rgb_tile[...] + jnp.broadcast_to(
+                        rgb_f = rgb_f + jnp.broadcast_to(
                             bg_col, (TPU_SUBLANES, p_pad)
-                        ) * jnp.broadcast_to(t_final_row, (TPU_SUBLANES, p_pad))
+                        ) * jnp.broadcast_to(t_f[0:1, :], (TPU_SUBLANES, p_pad))
 
+                    rgb_tile[...] = rgb_f
+                    state_tile[...] = jnp.stack(
+                        [t_f[0, :], done_f[0, :], px_f, py_f, z_row, z_row, z_row, z_row],
+                        axis=0,
+                    )
+                    if need_lastk:
+                        lastk_tile[...] = lk_f
                     return new_ist, new_bg_img
 
                 return jax.lax.cond(
@@ -715,6 +872,17 @@ def _fwd_pallas_tpu_fused(
         jax.lax.cond(fi0 >= jnp.int32(0), lambda: _wait_win(fi0, jnp.int32(0)), lambda: None)
         jax.lax.cond(fi1 >= jnp.int32(0), lambda: _wait_win(fi1, jnp.int32(1)), lambda: None)
 
+    out_specs = [pl.BlockSpec(memory_space=pltpu.HBM)] * (3 if need_lastk else 2)
+    scratch_shapes: list[Any] = [
+        pltpu.VMEM((2, w_c, 16, _CHUNK_G), jnp.float32),
+        pltpu.VMEM((TPU_SUBLANES, TPU_LANES), jnp.float32),
+        pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.float32),
+        pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.float32),
+    ]
+    if need_lastk:
+        scratch_shapes.append(pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.int32))
+    scratch_shapes.append(pltpu.SemaphoreType.DMA((5,)))
+
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=3,
         grid=(1,),
@@ -722,37 +890,24 @@ def _fwd_pallas_tpu_fused(
             pl.BlockSpec(memory_space=pltpu.HBM),
             pl.BlockSpec(memory_space=pltpu.HBM),
         ],
-        out_specs=[
-            pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec(memory_space=pltpu.HBM),
-        ],
-        scratch_shapes=[
-            pltpu.VMEM((2, w_c, 16, _CHUNK_G), jnp.float32),
-            pltpu.VMEM((TPU_SUBLANES, TPU_LANES), jnp.float32),
-            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.float32),
-            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.float32),
-            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.int32),
-            pltpu.SemaphoreType.DMA((5,)),
-        ],
+        out_specs=out_specs,
+        scratch_shapes=scratch_shapes,
     )
     out_shapes = (
         jax.ShapeDtypeStruct((n_batches, tb, TPU_SUBLANES, p_pad), jnp.float32),
         jax.ShapeDtypeStruct((n_batches, tb, TPU_SUBLANES, p_pad), jnp.float32),
-        jax.ShapeDtypeStruct((n_batches, tb, TPU_SUBLANES, p_pad), jnp.int32),
-    )
-    rgb_b, st_b, lk_b = pallas_tpu_call(
+    ) + ((jax.ShapeDtypeStruct((n_batches, tb, TPU_SUBLANES, p_pad), jnp.int32),) if need_lastk else ())
+    res = pallas_tpu_call(
         kernel,
         out_shape=out_shapes,
         grid_spec=grid_spec,
         dimension_semantics=("arbitrary",),
         name="splatax_rasterize_3dgs_fwd_fused_tpu",
     )(cs_pad, ce_pad, meta_in, fused_win, bg_tiled)
-    return (
-        rgb_b.reshape(t_pad, TPU_SUBLANES, p_pad)[:t_total],
-        st_b.reshape(t_pad, TPU_SUBLANES, p_pad)[:t_total],
-        lk_b.reshape(t_pad, TPU_SUBLANES, p_pad)[:t_total],
-    )
+    rgb_out = res[0].reshape(t_pad, TPU_SUBLANES, p_pad)[:t_total]
+    st_out = res[1].reshape(t_pad, TPU_SUBLANES, p_pad)[:t_total]
+    lk_out = res[2].reshape(t_pad, TPU_SUBLANES, p_pad)[:t_total] if need_lastk else None
+    return rgb_out, st_out, lk_out
 
 
 def _bwd_pallas_tpu_fused(
@@ -767,12 +922,25 @@ def _bwd_pallas_tpu_fused(
     d_dim: int,
     compute_absgrad: bool,
     zero_tail: bool = False,
-) -> Array:
-    """Bulk 2 MiB double-buffered PG128-Hybrid Mosaic TPU backward kernel for ``D <= 8``."""
+    channel_outer_out: bool = False,
+) -> Array | tuple[Array, ...]:
+    """Bulk 2 MiB double-buffered PG128-Hybrid Mosaic TPU backward kernel for ``D <= 8``.
+
+    Uses a single parallel 128-row vertical suffix scan, a full half-64 fast path when
+    ``max_lk < chunk_base + 64``, VREG carries for ``(T, S)``, hoisted ``final_t * v_amb``, and
+    optional direct channel-outer gradient output (eliminating post-BWD HBM deinterleave and
+    cutting BWD HBM output traffic by 44% on RGB scenes).
+    """
     t_total = int(chunk_starts.shape[0])
     max_chunks = int(fused_hbm.shape[0])
     p_pad = int(state_tiles.shape[2])
     use_vpu_d3 = d_dim == 3
+
+    n_geom = TPU_SUBLANES if compute_absgrad else 6
+    grad_rows = (*range(n_geom), *(TPU_SUBLANES + c for c in range(d_dim)))
+    n_grad_ch = len(grad_rows)
+    row_to_ch = {r: k for k, r in enumerate(grad_rows)}
+    u_blk = TPU_SUBLANES
 
     w_c = (
         _BULK_W_C
@@ -823,22 +991,39 @@ def _bwd_pallas_tpu_fused(
         lk_ref,
         vr_ref,
         va_ref,
-        d_fused_win_ref,
-        in_win_vmem,
-        out_win_vmem,
-        st_b_vmem,
-        lk_b_vmem,
-        vr_b_vmem,
-        va_b_vmem,
-        acc_vmem,
-        sems,
+        *rest,
     ):
+        if channel_outer_out:
+            d_ch_refs = rest[:n_grad_ch]
+            d_fused_win_ref = None
+            sc_off = n_grad_ch
+            in_win_vmem = rest[sc_off]
+            out_win_vmem = rest[sc_off + 1]
+            out_ch_vmem = rest[sc_off + 2]
+            st_b_vmem = rest[sc_off + 3]
+            lk_b_vmem = rest[sc_off + 4]
+            vr_b_vmem = rest[sc_off + 5]
+            va_b_vmem = rest[sc_off + 6]
+            sems = rest[sc_off + 7]
+        else:
+            d_ch_refs = ()
+            d_fused_win_ref = rest[0]
+            in_win_vmem = rest[1]
+            out_win_vmem = rest[2]
+            out_ch_vmem = None
+            st_b_vmem = rest[3]
+            lk_b_vmem = rest[4]
+            vr_b_vmem = rest[5]
+            va_b_vmem = rest[6]
+            sems = rest[7]
+
         n_act_w = meta_smem[0]
         n_zero_w = meta_smem[1]
-        g_ar = jnp.arange(_CHUNK_G, dtype=jnp.int32)[None, :]
-        z_row = jnp.zeros((p_pad,), dtype=jnp.float32)
+        g_ar128 = jnp.arange(_CHUNK_G, dtype=jnp.int32)[None, :]
+        g_ar64 = jnp.arange(_SUB_G, dtype=jnp.int32)[None, :]
         z128 = jnp.zeros((_CHUNK_G,), dtype=jnp.float32)
-        z_half = jnp.zeros((_SUB_G, p_pad), dtype=jnp.float32)
+        z64 = jnp.zeros((_SUB_G,), dtype=jnp.float32)
+        z_16x64 = jnp.zeros((16, _SUB_G), dtype=jnp.float32)
         z_win = jnp.zeros((w_c, 16, _CHUNK_G), dtype=jnp.float32)
 
         def _start_in_win(w, slot):
@@ -905,22 +1090,69 @@ def _bwd_pallas_tpu_fused(
                 jnp.where(slot == 0, i1, i_s),
             )
 
-        def _start_flush_out(w, slot):
-            pltpu.make_async_copy(
-                out_win_vmem.at[slot], d_fused_win_ref.at[w], sems.at[jnp.int32(2) + slot]
-            ).start()
+        if channel_outer_out:
 
-        def _wait_flush_out(w, slot):
-            pltpu.make_async_copy(
-                out_win_vmem.at[slot], d_fused_win_ref.at[w], sems.at[jnp.int32(2) + slot]
-            ).wait()
+            def _unpack_win_to_ch(slot):
+                def _ub(i, _):
+                    sl_u = pl.ds(i * u_blk, u_blk)
+                    x = out_win_vmem.at[slot, sl_u][...]
+                    for k, r in enumerate(grad_rows):
+                        out_ch_vmem.at[slot, k, sl_u][...] = x[:, r, :]
+                    return None
 
-        def _sync_load_out(w, slot):
-            cp = pltpu.make_async_copy(
-                d_fused_win_ref.at[w], out_win_vmem.at[slot], sems.at[jnp.int32(2) + slot]
-            )
-            cp.start()
-            cp.wait()
+                jax.lax.fori_loop(0, w_c // u_blk, _ub, None)
+
+            def _repack_ch_to_win(slot):
+                z_u = jnp.zeros((u_blk, _CHUNK_G), dtype=jnp.float32)
+
+                def _rb(i, _):
+                    sl_u = pl.ds(i * u_blk, u_blk)
+                    rows = [
+                        out_ch_vmem.at[slot, row_to_ch[r], sl_u][...] if r in row_to_ch else z_u
+                        for r in range(16)
+                    ]
+                    out_win_vmem.at[slot, sl_u][...] = jnp.stack(rows, axis=1)
+                    return None
+
+                jax.lax.fori_loop(0, w_c // u_blk, _rb, None)
+
+            def _start_flush_out(w, slot):
+                _unpack_win_to_ch(slot)
+                sem = sems.at[jnp.int32(2) + slot]
+                for k in range(n_grad_ch):
+                    pltpu.make_async_copy(out_ch_vmem.at[slot, k], d_ch_refs[k].at[w], sem).start()
+
+            def _wait_flush_out(w, slot):
+                sem = sems.at[jnp.int32(2) + slot]
+                for k in range(n_grad_ch):
+                    pltpu.make_async_copy(out_ch_vmem.at[slot, k], d_ch_refs[k].at[w], sem).wait()
+
+            def _sync_load_out(w, slot):
+                sem = sems.at[jnp.int32(2) + slot]
+                for k in range(n_grad_ch):
+                    pltpu.make_async_copy(d_ch_refs[k].at[w], out_ch_vmem.at[slot, k], sem).start()
+                for k in range(n_grad_ch):
+                    pltpu.make_async_copy(d_ch_refs[k].at[w], out_ch_vmem.at[slot, k], sem).wait()
+                _repack_ch_to_win(slot)
+
+        else:
+
+            def _start_flush_out(w, slot):
+                pltpu.make_async_copy(
+                    out_win_vmem.at[slot], d_fused_win_ref.at[w], sems.at[jnp.int32(2) + slot]
+                ).start()
+
+            def _wait_flush_out(w, slot):
+                pltpu.make_async_copy(
+                    out_win_vmem.at[slot], d_fused_win_ref.at[w], sems.at[jnp.int32(2) + slot]
+                ).wait()
+
+            def _sync_load_out(w, slot):
+                cp = pltpu.make_async_copy(
+                    d_fused_win_ref.at[w], out_win_vmem.at[slot], sems.at[jnp.int32(2) + slot]
+                )
+                cp.start()
+                cp.wait()
 
         def _open_single_out_win(w, out_state):
             ow0, ow1, oi0, oi1, max_w = out_state
@@ -1042,158 +1274,137 @@ def _bwd_pallas_tpu_fused(
 
                     def _run_tile_bwd(ist, ost):
                         v_rgb = vr_b_vmem.at[bslot, j][...]  # [8, P_pad]
-                        v_amb_gp = jnp.broadcast_to(
-                            va_b_vmem.at[bslot, j][0:1, :], (_CHUNK_G, p_pad)
-                        )
-                        final_t_gp = jnp.broadcast_to(st_in[0:1, :], (_CHUNK_G, p_pad))
-                        px_b = jnp.broadcast_to(st_in[2, :][:, None], (p_pad, _CHUNK_G))
-                        py_b = jnp.broadcast_to(st_in[3, :][:, None], (p_pad, _CHUNK_G))
-                        lk_b_pg = jnp.broadcast_to(lk_row[:, None], (p_pad, _CHUNK_G))
+                        # Hoist final_t * v_amb once per tile.
+                        ft_va_row = st_in[0:1, :] * va_b_vmem.at[bslot, j][0:1, :]
+                        px_col = st_in[2, :][:, None]
+                        py_col = st_in[3, :][:, None]
+                        lk_col = lk_row[:, None]
                         if use_vpu_d3:
-                            vr0_pg = jnp.broadcast_to(v_rgb[0, :][:, None], (p_pad, _CHUNK_G))
-                            vr1_pg = jnp.broadcast_to(v_rgb[1, :][:, None], (p_pad, _CHUNK_G))
-                            vr2_pg = jnp.broadcast_to(v_rgb[2, :][:, None], (p_pad, _CHUNK_G))
+                            vr0_col = v_rgb[0, :][:, None]
+                            vr1_col = v_rgb[1, :][:, None]
+                            vr2_col = v_rgb[2, :][:, None]
                         else:
                             v_rgb_t = v_rgb.T  # [P_pad, 8]
 
-                        acc_vmem[...] = jnp.stack(
-                            [st_in[0, :], z_row, z_row, z_row, z_row, z_row, z_row, z_row],
-                            axis=0,
-                        )
+                        t_acc0 = jnp.broadcast_to(st_in[0:1, :], (TPU_SUBLANES, p_pad))
+                        s_acc0 = jnp.zeros((TPU_SUBLANES, p_pad), dtype=jnp.float32)
 
-                        def cond_fn(c_carry):
-                            return c_carry[0] >= c_start
+                        def _do_width(f_slice, chunk_base, t_acc, s_acc, g_w):
+                            px_b = jnp.broadcast_to(px_col, (p_pad, g_w))
+                            py_b = jnp.broadcast_to(py_col, (p_pad, g_w))
+                            lk_b_pg = jnp.broadcast_to(lk_col, (p_pad, g_w))
+                            ar_g = g_ar128 if g_w == _CHUNK_G else g_ar64
 
-                        def body_fn(c_carry):
-                            c, cur_in, cur_out = c_carry
-                            w = c // jnp.int32(w_c)
-                            loc = c - w * jnp.int32(w_c)
-                            cur_in = _ensure_in_win(w, cur_in)
-                            cur_out = _ensure_out_win(w, cur_out)
+                            dx = jnp.broadcast_to(f_slice[0:1, :], (p_pad, g_w)) - px_b
+                            dy = jnp.broadcast_to(f_slice[1:2, :], (p_pad, g_w)) - py_b
+                            c0 = jnp.broadcast_to(f_slice[2:3, :], (p_pad, g_w))
+                            c1 = jnp.broadcast_to(f_slice[3:4, :], (p_pad, g_w))
+                            c2 = jnp.broadcast_to(f_slice[4:5, :], (p_pad, g_w))
+                            opa = jnp.broadcast_to(f_slice[5:6, :], (p_pad, g_w))
+                            sval = jnp.broadcast_to(f_slice[6:7, :], (p_pad, g_w))
 
-                            f_raw = in_win_vmem.at[w & jnp.int32(1), loc][...]  # [16, 128]
-                            chunk_base = (c - c_start) * jnp.int32(_CHUNK_G)
-
-                            # Geometry + alpha + c_dot_v in (P_pad, 128) with zero XLU broadcasts.
-                            dx = jnp.broadcast_to(f_raw[0:1, :], (p_pad, _CHUNK_G)) - px_b
-                            dy = jnp.broadcast_to(f_raw[1:2, :], (p_pad, _CHUNK_G)) - py_b
-                            c0 = jnp.broadcast_to(f_raw[2:3, :], (p_pad, _CHUNK_G))
-                            c1 = jnp.broadcast_to(f_raw[3:4, :], (p_pad, _CHUNK_G))
-                            c2 = jnp.broadcast_to(f_raw[4:5, :], (p_pad, _CHUNK_G))
-                            opa = jnp.broadcast_to(f_raw[5:6, :], (p_pad, _CHUNK_G))
-                            sval = jnp.broadcast_to(f_raw[6:7, :], (p_pad, _CHUNK_G))
-
-                            k_ids_pg = jnp.broadcast_to(chunk_base + g_ar, (p_pad, _CHUNK_G))
+                            k_ids_pg = jnp.broadcast_to(chunk_base + ar_g, (p_pad, g_w))
                             in_range = (
                                 (sval > 0.5) & (lk_b_pg >= jnp.int32(0)) & (k_ids_pg <= lk_b_pg)
                             )
                             sigma = 0.5 * (c0 * dx * dx + c2 * dy * dy) + c1 * dx * dy
-                            vis = jnp.exp(-jnp.maximum(sigma, 0.0))
+                            vis = jnp.exp2(-1.4426950408889634 * jnp.maximum(sigma, 0.0))
                             raw_alpha = opa * vis
                             alpha = jnp.minimum(MAX_ALPHA, raw_alpha)
                             valid = in_range & (sigma >= 0.0) & (alpha >= ALPHA_THRESHOLD)
 
-                            ra_pg = jnp.where(
-                                valid, 1.0 / jnp.maximum(MIN_ONE_MINUS_ALPHA, 1.0 - alpha), 1.0
-                            )
                             a_pg = jnp.where(valid, alpha, 0.0)
                             if use_vpu_d3:
                                 c_dot_v_pg = (
-                                    jnp.broadcast_to(f_raw[8:9, :], (p_pad, _CHUNK_G)) * vr0_pg
-                                    + jnp.broadcast_to(f_raw[9:10, :], (p_pad, _CHUNK_G)) * vr1_pg
-                                    + jnp.broadcast_to(f_raw[10:11, :], (p_pad, _CHUNK_G)) * vr2_pg
+                                    jnp.broadcast_to(f_slice[8:9, :], (p_pad, g_w))
+                                    * jnp.broadcast_to(vr0_col, (p_pad, g_w))
+                                    + jnp.broadcast_to(f_slice[9:10, :], (p_pad, g_w))
+                                    * jnp.broadcast_to(vr1_col, (p_pad, g_w))
+                                    + jnp.broadcast_to(f_slice[10:11, :], (p_pad, g_w))
+                                    * jnp.broadcast_to(vr2_col, (p_pad, g_w))
                                 )
                             else:
                                 c_dot_v_pg = jnp.dot(
-                                    v_rgb_t, f_raw[8:16, :], precision=jax.lax.Precision.HIGHEST
+                                    v_rgb_t, f_slice[8:16, :], precision=jax.lax.Precision.HIGHEST
                                 )
 
-                            # Transpose 3 compact tensors to (128, P_pad) for vertical suffix scans.
-                            ra_gp = ra_pg.T
+                            # Transpose only 2 tensors into (g_w, P_pad) so c0/c1/c2/vis/valid/opa
+                            # all die before the suffix scan (low VMEM register spill).
                             a_gp = a_pg.T
+                            ra_gp = 1.0 / jnp.maximum(MIN_ONE_MINUS_ALPHA, 1.0 - a_gp)
                             cdv_gp = c_dot_v_pg.T
 
-                            acc = acc_vmem[...]
-                            t_hi_in = acc[0:1, :]
-                            s_hi_in = acc[1:2, :]
+                            suf_ra = suffix_prod_axis0(ra_gp)
+                            t_before_gp = jnp.broadcast_to(t_acc[0:1, :], (g_w, p_pad)) * suf_ra
+                            fac_gp = a_gp * t_before_gp
+                            excl_s, tot_s = suffix_excl_sum_axis0(fac_gp * cdv_gp)
+                            s_after_gp = jnp.broadcast_to(s_acc[0:1, :], (g_w, p_pad)) + excl_s
 
-                            # Two-half 64-row vertical suffix scans skip dead [64:] half on first chunk.
-                            def _scan_hi():
-                                suf_ra1 = suffix_prod_axis0(ra_gp[_SUB_G:, :])
-                                t_b1 = jnp.broadcast_to(t_hi_in, (_SUB_G, p_pad)) * suf_ra1
-                                fac1 = a_gp[_SUB_G:, :] * t_b1
-                                excl_s1, tot_s1 = suffix_excl_sum_axis0(
-                                    fac1 * cdv_gp[_SUB_G:, :]
-                                )
-                                s_aft1 = jnp.broadcast_to(s_hi_in, (_SUB_G, p_pad)) + excl_s1
-                                return t_b1, fac1, s_aft1, t_b1[0:1, :], s_hi_in + tot_s1
-
-                            def _skip_hi():
-                                return z_half, z_half, z_half, t_hi_in, s_hi_in
-
-                            t_b1, fac1, s_aft1, t_mid, s_mid = jax.lax.cond(
-                                max_lk >= (chunk_base + jnp.int32(_SUB_G)), _scan_hi, _skip_hi
+                            new_t_acc = jnp.broadcast_to(
+                                t_before_gp[0:1, :], (TPU_SUBLANES, p_pad)
+                            )
+                            new_s_acc = jnp.broadcast_to(
+                                s_acc[0:1, :] + tot_s, (TPU_SUBLANES, p_pad)
                             )
 
-                            suf_ra0 = suffix_prod_axis0(ra_gp[:_SUB_G, :])
-                            t_b0 = jnp.broadcast_to(t_mid, (_SUB_G, p_pad)) * suf_ra0
-                            fac0 = a_gp[:_SUB_G, :] * t_b0
-                            excl_s0, tot_s0 = suffix_excl_sum_axis0(fac0 * cdv_gp[:_SUB_G, :])
-                            s_aft0 = jnp.broadcast_to(s_mid, (_SUB_G, p_pad)) + excl_s0
-
-                            acc_vmem[...] = jnp.stack(
-                                [
-                                    t_b0[0, :],
-                                    (s_mid + tot_s0)[0, :],
-                                    z_row,
-                                    z_row,
-                                    z_row,
-                                    z_row,
-                                    z_row,
-                                    z_row,
-                                ],
-                                axis=0,
-                            )
-
-                            t_before_gp = jnp.concatenate([t_b0, t_b1], axis=0)
-                            s_after_gp = jnp.concatenate([s_aft0, s_aft1], axis=0)
-                            fac_gp = jnp.concatenate([fac0, fac1], axis=0)
-
-                            # Compute v_alpha_term before transposing back so only 2 tensors transpose.
+                            ft_va_gp = jnp.broadcast_to(ft_va_row, (g_w, p_pad))
                             v_alpha_gp = jnp.where(
                                 a_gp > 0.0,
-                                t_before_gp * cdv_gp
-                                - ra_gp * s_after_gp
-                                + final_t_gp * ra_gp * v_amb_gp,
+                                t_before_gp * cdv_gp + ra_gp * (ft_va_gp - s_after_gp),
                                 0.0,
                             )
-                            v_alpha_pg = v_alpha_gp.T
+                            v_sig_gp = jnp.where(
+                                (a_gp > 0.0) & (a_gp < MAX_ALPHA),
+                                -a_gp * v_alpha_gp,
+                                0.0,
+                            )
+                            v_sig_pg = v_sig_gp.T
                             fac_pg = fac_gp.T
 
-                            # Vertical axis-0 reductions in (P_pad, 128) (zero XLU sums).
-                            unclamped = valid & (raw_alpha <= MAX_ALPHA)
-                            v_sigma = jnp.where(unclamped, -raw_alpha * v_alpha_pg, 0.0)
-                            g_opa = jnp.where(unclamped, vis * v_alpha_pg, 0.0)
-                            g_mx = v_sigma * (c0 * dx + c1 * dy)
-                            g_my = v_sigma * (c1 * dx + c2 * dy)
-
-                            d_mx = jnp.sum(g_mx, axis=0)
-                            d_my = jnp.sum(g_my, axis=0)
-                            d_c0 = jnp.sum(0.5 * v_sigma * dx * dx, axis=0)
-                            d_c1 = jnp.sum(v_sigma * dx * dy, axis=0)
-                            d_c2 = jnp.sum(0.5 * v_sigma * dy * dy, axis=0)
-                            d_opa = jnp.sum(g_opa, axis=0)
+                            # Factored vertical axis-0 reductions in (P_pad, g_w) (zero XLU sums).
+                            vs_dx = v_sig_pg * dx
+                            vs_dy = v_sig_pg * dy
+                            d_c0 = 0.5 * jnp.sum(vs_dx * dx, axis=0)
+                            d_c1 = jnp.sum(vs_dx * dy, axis=0)
+                            d_c2 = 0.5 * jnp.sum(vs_dy * dy, axis=0)
+                            opa_1 = f_slice[5, :]
+                            d_opa = jnp.where(
+                                opa_1 > 1e-12,
+                                -jnp.sum(v_sig_pg, axis=0) / jnp.maximum(opa_1, 1e-12),
+                                0.0,
+                            )
+                            zv = z128 if g_w == _CHUNK_G else z64
                             if compute_absgrad:
+                                c0_b = jnp.broadcast_to(f_slice[2:3, :], (p_pad, g_w))
+                                c1_b = jnp.broadcast_to(f_slice[3:4, :], (p_pad, g_w))
+                                c2_b = jnp.broadcast_to(f_slice[4:5, :], (p_pad, g_w))
+                                g_mx = c0_b * vs_dx + c1_b * vs_dy
+                                g_my = c1_b * vs_dx + c2_b * vs_dy
+                                d_mx = jnp.sum(g_mx, axis=0)
+                                d_my = jnp.sum(g_my, axis=0)
                                 d_ax = jnp.sum(jnp.abs(g_mx), axis=0)
                                 d_ay = jnp.sum(jnp.abs(g_my), axis=0)
                             else:
-                                d_ax = z128
-                                d_ay = z128
+                                s_vs_dx = jnp.sum(vs_dx, axis=0)
+                                s_vs_dy = jnp.sum(vs_dy, axis=0)
+                                c0_1 = f_slice[2, :]
+                                c1_1 = f_slice[3, :]
+                                c2_1 = f_slice[4, :]
+                                d_mx = c0_1 * s_vs_dx + c1_1 * s_vs_dy
+                                d_my = c1_1 * s_vs_dx + c2_1 * s_vs_dy
+                                d_ax = zv
+                                d_ay = zv
 
                             if use_vpu_d3:
-                                d_r = jnp.sum(vr0_pg * fac_pg, axis=0)
-                                d_g = jnp.sum(vr1_pg * fac_pg, axis=0)
-                                d_b = jnp.sum(vr2_pg * fac_pg, axis=0)
+                                d_r = jnp.sum(
+                                    jnp.broadcast_to(vr0_col, (p_pad, g_w)) * fac_pg, axis=0
+                                )
+                                d_g = jnp.sum(
+                                    jnp.broadcast_to(vr1_col, (p_pad, g_w)) * fac_pg, axis=0
+                                )
+                                d_b = jnp.sum(
+                                    jnp.broadcast_to(vr2_col, (p_pad, g_w)) * fac_pg, axis=0
+                                )
                                 df_chunk = jnp.stack(
                                     [
                                         d_mx,
@@ -1207,11 +1418,11 @@ def _bwd_pallas_tpu_fused(
                                         d_r,
                                         d_g,
                                         d_b,
-                                        z128,
-                                        z128,
-                                        z128,
-                                        z128,
-                                        z128,
+                                        zv,
+                                        zv,
+                                        zv,
+                                        zv,
+                                        zv,
                                     ],
                                     axis=0,
                                 )
@@ -1224,11 +1435,35 @@ def _bwd_pallas_tpu_fused(
                                 )
                                 df_chunk = jnp.concatenate([d_g_c, d_c_c], axis=0)
 
-                            out_win_vmem.at[w & jnp.int32(1), loc][...] = df_chunk
-                            return c - jnp.int32(1), cur_in, cur_out
+                            if g_w == _SUB_G:
+                                df_chunk = jnp.concatenate([df_chunk, z_16x64], axis=1)
+                            return df_chunk, new_t_acc, new_s_acc
 
-                        _, out_in, out_out = jax.lax.while_loop(
-                            cond_fn, body_fn, (start_c, ist, ost)
+                        def cond_fn(c_carry):
+                            return c_carry[0] >= c_start
+
+                        def body_fn(c_carry):
+                            c, cur_in, cur_out, t_acc, s_acc = c_carry
+                            w = c // jnp.int32(w_c)
+                            loc = c - w * jnp.int32(w_c)
+                            cur_in = _ensure_in_win(w, cur_in)
+                            cur_out = _ensure_out_win(w, cur_out)
+
+                            f_raw = in_win_vmem.at[w & jnp.int32(1), loc][...]  # [16, 128]
+                            chunk_base = (c - c_start) * jnp.int32(_CHUNK_G)
+
+                            df_chunk, new_t_acc, new_s_acc = jax.lax.cond(
+                                max_lk >= (chunk_base + jnp.int32(_SUB_G)),
+                                lambda: _do_width(f_raw, chunk_base, t_acc, s_acc, _CHUNK_G),
+                                lambda: _do_width(
+                                    f_raw[:, :_SUB_G], chunk_base, t_acc, s_acc, _SUB_G
+                                ),
+                            )
+                            out_win_vmem.at[w & jnp.int32(1), loc][...] = df_chunk
+                            return c - jnp.int32(1), cur_in, cur_out, new_t_acc, new_s_acc
+
+                        _, out_in, out_out, _, _ = jax.lax.while_loop(
+                            cond_fn, body_fn, (start_c, ist, ost, t_acc0, s_acc0)
                         )
                         return out_in, out_out
 
@@ -1294,42 +1529,75 @@ def _bwd_pallas_tpu_fused(
 
         # Bulk-zero any remaining uninitialized active (or tail when zero_tail=True) windows.
         def _zero_rem():
-            out_win_vmem.at[0][...] = z_win
+            if channel_outer_out:
+                out_ch_vmem.at[0][...] = jnp.zeros((n_grad_ch, w_c, _CHUNK_G), dtype=jnp.float32)
 
-            def _zb(w, _):
-                _start_flush_out(w, jnp.int32(0))
-                _wait_flush_out(w, jnp.int32(0))
-                return None
+                def _zb(w, _):
+                    sem = sems.at[2]
+                    for k in range(n_grad_ch):
+                        pltpu.make_async_copy(
+                            out_ch_vmem.at[0, k], d_ch_refs[k].at[w], sem
+                        ).start()
+                    for k in range(n_grad_ch):
+                        pltpu.make_async_copy(
+                            out_ch_vmem.at[0, k], d_ch_refs[k].at[w], sem
+                        ).wait()
+                    return None
 
-            jax.lax.fori_loop(max_w + jnp.int32(1), n_zero_w, _zb, None)
+                jax.lax.fori_loop(max_w + jnp.int32(1), n_zero_w, _zb, None)
+            else:
+                out_win_vmem.at[0][...] = z_win
+
+                def _zb(w, _):
+                    _start_flush_out(w, jnp.int32(0))
+                    _wait_flush_out(w, jnp.int32(0))
+                    return None
+
+                jax.lax.fori_loop(max_w + jnp.int32(1), n_zero_w, _zb, None)
 
         jax.lax.cond((max_w + jnp.int32(1)) < n_zero_w, _zero_rem, lambda: None)
+
+    scratch_shapes: list[Any] = [
+        pltpu.VMEM((2, w_c, 16, _CHUNK_G), jnp.float32),
+        pltpu.VMEM((2, w_c, 16, _CHUNK_G), jnp.float32),
+    ]
+    if channel_outer_out:
+        scratch_shapes.append(pltpu.VMEM((2, n_grad_ch, w_c, _CHUNK_G), jnp.float32))
+    scratch_shapes.extend(
+        [
+            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.float32),
+            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.int32),
+            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.float32),
+            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.float32),
+            pltpu.SemaphoreType.DMA((6,)),
+        ]
+    )
+    if channel_outer_out:
+        out_specs = [pl.BlockSpec(memory_space=pltpu.HBM)] * n_grad_ch
+        out_shapes = tuple(
+            jax.ShapeDtypeStruct((n_wins, w_c, _CHUNK_G), jnp.float32) for _ in range(n_grad_ch)
+        )
+    else:
+        out_specs = [pl.BlockSpec(memory_space=pltpu.HBM)]
+        out_shapes = (jax.ShapeDtypeStruct((n_wins, w_c, 16, _CHUNK_G), jnp.float32),)
 
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=3,
         grid=(1,),
         in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 5,
-        out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
-        scratch_shapes=[
-            pltpu.VMEM((2, w_c, 16, _CHUNK_G), jnp.float32),
-            pltpu.VMEM((2, w_c, 16, _CHUNK_G), jnp.float32),
-            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.float32),
-            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.int32),
-            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.float32),
-            pltpu.VMEM((2, tb, TPU_SUBLANES, p_pad), jnp.float32),
-            pltpu.VMEM((TPU_SUBLANES, p_pad), jnp.float32),
-            pltpu.SemaphoreType.DMA((6,)),
-        ],
+        out_specs=out_specs,
+        scratch_shapes=scratch_shapes,
     )
-    out_shapes = (jax.ShapeDtypeStruct((n_wins, w_c, 16, _CHUNK_G), jnp.float32),)
-    (d_fused_win,) = pallas_tpu_call(
+    res = pallas_tpu_call(
         kernel,
         out_shape=out_shapes,
         grid_spec=grid_spec,
         dimension_semantics=("arbitrary",),
         name="splatax_rasterize_3dgs_bwd_fused_tpu",
     )(cs_pad, ce_pad, meta_in, fused_win, st_in_b, lk_in_b, vr_in_b, va_in_b)
-    return d_fused_win.reshape(mc_win, 16, _CHUNK_G)[:max_chunks]
+    if channel_outer_out:
+        return tuple(r.reshape(mc_win, _CHUNK_G)[:max_chunks] for r in res)
+    return res[0].reshape(mc_win, 16, _CHUNK_G)[:max_chunks]
 
 
 def _fwd_pallas_tpu(
@@ -2026,12 +2294,13 @@ def _deinterleave_active_chunks_tpu(
 
 def _scatter_chunk_grads(
     packed_fids: Array,  # [max_chunks, 128]
-    d_geom_hbm: Array | None,  # [max_chunks, 8, 128] (or None if d_fused_hbm provided)
-    d_col_hbm: Array | None,  # [max_chunks, D_pad8, 128] (or None if d_fused_hbm provided)
+    d_geom_hbm: Array | None,  # [max_chunks, 8, 128] (or None if d_fused_hbm/d_ch_list provided)
+    d_col_hbm: Array | None,  # [max_chunks, D_pad8, 128] (or None if d_fused_hbm/d_ch_list provided)
     m_total: int,
     d_dim: int,
     *,
     d_fused_hbm: Array | None = None,  # [max_chunks, 16, 128] when use_fused=True
+    d_ch_list: Sequence[Array] | None = None,  # direct channel-outer [max_chunks, 128] list
     active_chunks: Array | None = None,
     compute_absgrad: bool,
     deterministic: bool,
@@ -2045,15 +2314,16 @@ def _scatter_chunk_grads(
             else active_chunks.reshape(()).astype(jnp.int32)
         )
         n_geom = 8 if compute_absgrad else 6
-        if d_fused_hbm is not None:
+        if d_ch_list is not None:
+            ch_inputs = tuple(d_ch_list)
+        elif d_fused_hbm is not None:
             if max_chunks > 2_048 and max_chunks % 8 == 0:
                 rows = (*range(n_geom), *(TPU_SUBLANES + c for c in range(d_dim)))
-                extracted = _deinterleave_active_chunks_tpu(d_fused_hbm, act_c, rows)
-                g_src = extracted[:n_geom]
-                c_src = extracted[n_geom:]
+                ch_inputs = _deinterleave_active_chunks_tpu(d_fused_hbm, act_c, rows)
             else:
                 g_src = tuple(d_fused_hbm[:, r, :] for r in range(n_geom))
                 c_src = tuple(d_fused_hbm[:, TPU_SUBLANES + r, :] for r in range(d_dim))
+                ch_inputs = (*g_src, *c_src)
         else:
             assert d_geom_hbm is not None and d_col_hbm is not None
             if max_chunks > 2_048 and max_chunks % 8 == 0:
@@ -2062,8 +2332,9 @@ def _scatter_chunk_grads(
             else:
                 g_src = tuple(d_geom_hbm[:, r, :] for r in range(n_geom))
                 c_src = tuple(d_col_hbm[:, r, :] for r in range(d_dim))
+            ch_inputs = (*g_src, *c_src)
 
-        all_chs = sc_scatter_add_multi_1d_chunks((*g_src, *c_src), packed_fids, act_c, m_total)
+        all_chs = sc_scatter_add_multi_1d_chunks(ch_inputs, packed_fids, act_c, m_total)
         g_chs = all_chs[:n_geom]
         c_chs = all_chs[n_geom:]
         v_m2d = jnp.stack([g_chs[0], g_chs[1]], axis=1)
@@ -2125,6 +2396,7 @@ def rasterize_3dgs_tpu(
     pair_count: Array | None = None,
     has_alpha_grad: bool = True,
     deterministic: bool = False,
+    prepacked_chunks: tuple[Array, Array, Array] | None = None,
 ) -> tuple[Array, Array]:
     """Differentiable Pallas Mosaic TPU 3DGS tile rasterizer."""
     offsets_shape = isect_offsets.shape
@@ -2158,7 +2430,7 @@ def rasterize_3dgs_tpu(
     )
 
     # Fast exact path when there are zero intersections.
-    if int(fids_1d.shape[0]) == 0:
+    if prepacked_chunks is None and int(fids_1d.shape[0]) == 0:
         if bg_2d is not None:
             rgb = jnp.broadcast_to(
                 bg_2d[:, None, None, :], (n_imgs, image_height, image_width, d_dim)
@@ -2187,14 +2459,30 @@ def rasterize_3dgs_tpu(
         if pair_count is None
         else jnp.asarray(pair_count, dtype=jnp.int32).reshape(1)
     )
+    has_prepacked = (prepacked_chunks is not None) and (not has_mask)
+    if has_prepacked:
+        assert prepacked_chunks is not None
+        pp_cs_arg, pp_ce_arg, pp_pf_arg = prepacked_chunks
+    else:
+        pp_cs_arg = jnp.zeros((1,), dtype=jnp.int32)
+        pp_ce_arg = jnp.zeros((1,), dtype=jnp.int32)
+        pp_pf_arg = jnp.zeros((1, 1), dtype=jnp.int32)
 
     active_only_tpu = (not deterministic) and has_tpu_sparsecore()
+    fwd_dot_prec = (
+        jax.lax.Precision.HIGHEST
+        if (deterministic or use_tpu_interpret())
+        else jax.lax.Precision.HIGH
+    )
 
     @functools.partial(jax.custom_vjp)
     @vary_outputs
-    def _rast_op(m2d, con, col, opa, bg, carrier, off_a, fid_a, msk_a, pc_a):
+    def _rast_op(
+        m2d, con, col, opa, bg, carrier, off_a, fid_a, msk_a, pc_a, pp_cs, pp_ce, pp_pf
+    ):
         del carrier
         bg_pad = pad_axis(bg, 1, d_pad8, 0.0) if d_pad8 > d_dim else bg
+        pp_arg = (pp_cs, pp_ce, pp_pf) if has_prepacked else None
         if use_fused:
             fused_hbm, cs, ce, _ = _pack_tile_chunks_fused(
                 m2d,
@@ -2206,6 +2494,7 @@ def rasterize_3dgs_tpu(
                 msk_a if has_mask else None,
                 pc_a if has_pc else None,
                 active_only_fids=active_only_tpu,
+                prepacked_chunks=pp_arg,
             )
             rgb_tiles, state_tiles, _ = _fwd_pallas_tpu_fused(
                 fused_hbm,
@@ -2220,6 +2509,8 @@ def rasterize_3dgs_tpu(
                 tile_size=tile_size,
                 d_dim=d_dim,
                 has_bg=has_bg,
+                need_lastk=False,
+                dot_precision=fwd_dot_prec,
             )
         else:
             geom_hbm, col_hbm, cs, ce, _, _ = _pack_tile_chunks(
@@ -2232,6 +2523,7 @@ def rasterize_3dgs_tpu(
                 msk_a if has_mask else None,
                 pc_a if has_pc else None,
                 active_only_fids=active_only_tpu,
+                prepacked_chunks=pp_arg,
             )
             rgb_tiles, state_tiles, _ = _fwd_pallas_tpu(
                 geom_hbm,
@@ -2260,9 +2552,12 @@ def rasterize_3dgs_tpu(
             d_dim=d_dim,
         )
 
-    def _rast_fwd(m2d, con, col, opa, bg, carrier, off_a, fid_a, msk_a, pc_a):
+    def _rast_fwd(
+        m2d, con, col, opa, bg, carrier, off_a, fid_a, msk_a, pc_a, pp_cs, pp_ce, pp_pf
+    ):
         del carrier
         bg_pad = pad_axis(bg, 1, d_pad8, 0.0) if d_pad8 > d_dim else bg
+        pp_arg = (pp_cs, pp_ce, pp_pf) if has_prepacked else None
         if use_fused:
             fused_hbm, cs, ce, packed_fids = _pack_tile_chunks_fused(
                 m2d,
@@ -2274,6 +2569,7 @@ def rasterize_3dgs_tpu(
                 msk_a if has_mask else None,
                 pc_a if has_pc else None,
                 active_only_fids=active_only_tpu,
+                prepacked_chunks=pp_arg,
             )
             rgb_tiles, state_tiles, lastk_tiles = _fwd_pallas_tpu_fused(
                 fused_hbm,
@@ -2288,7 +2584,10 @@ def rasterize_3dgs_tpu(
                 tile_size=tile_size,
                 d_dim=d_dim,
                 has_bg=has_bg,
+                need_lastk=True,
+                dot_precision=fwd_dot_prec,
             )
+            assert lastk_tiles is not None
             packed_payload: tuple[Array, ...] = (fused_hbm,)
         else:
             geom_hbm, col_hbm, cs, ce, packed_fids, _ = _pack_tile_chunks(
@@ -2301,6 +2600,7 @@ def rasterize_3dgs_tpu(
                 msk_a if has_mask else None,
                 pc_a if has_pc else None,
                 active_only_fids=active_only_tpu,
+                prepacked_chunks=pp_arg,
             )
             rgb_tiles, state_tiles, lastk_tiles = _fwd_pallas_tpu(
                 geom_hbm,
@@ -2362,23 +2662,46 @@ def rasterize_3dgs_tpu(
         )
         if use_fused:
             (fused_hbm,) = packed_payload
-            d_fused_hbm = _bwd_pallas_tpu_fused(
-                fused_hbm,
-                cs,
-                ce,
-                state_tiles,
-                lastk_tiles,
-                v_rgb_tiles,
-                v_amb_tiles,
-                d_dim=d_dim,
-                compute_absgrad=has_carrier,
-                zero_tail=not active_only_tpu,
-            )
+            if active_only_tpu:
+                bwd_res = _bwd_pallas_tpu_fused(
+                    fused_hbm,
+                    cs,
+                    ce,
+                    state_tiles,
+                    lastk_tiles,
+                    v_rgb_tiles,
+                    v_amb_tiles,
+                    d_dim=d_dim,
+                    compute_absgrad=has_carrier,
+                    zero_tail=False,
+                    channel_outer_out=True,
+                )
+                assert isinstance(bwd_res, tuple)
+                d_ch_list: Sequence[Array] | None = bwd_res
+                d_fused_hbm: Array | None = None
+            else:
+                bwd_res = _bwd_pallas_tpu_fused(
+                    fused_hbm,
+                    cs,
+                    ce,
+                    state_tiles,
+                    lastk_tiles,
+                    v_rgb_tiles,
+                    v_amb_tiles,
+                    d_dim=d_dim,
+                    compute_absgrad=has_carrier,
+                    zero_tail=True,
+                    channel_outer_out=False,
+                )
+                assert not isinstance(bwd_res, tuple)
+                d_fused_hbm = bwd_res
+                d_ch_list = None
             d_geom_hbm = None
             d_col_hbm = None
         else:
             geom_hbm, col_hbm = packed_payload
             d_fused_hbm = None
+            d_ch_list = None
             d_geom_hbm, d_col_hbm = _bwd_pallas_tpu(
                 geom_hbm,
                 col_hbm,
@@ -2400,6 +2723,7 @@ def rasterize_3dgs_tpu(
             m_total,
             d_dim,
             d_fused_hbm=d_fused_hbm,
+            d_ch_list=d_ch_list,
             active_chunks=ce[-1],
             compute_absgrad=has_carrier,
             deterministic=deterministic,
@@ -2411,6 +2735,9 @@ def rasterize_3dgs_tpu(
             v_opa,
             v_bg,
             jnp.zeros_like(m2d_flat) if v_abs is None else v_abs,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -2429,6 +2756,9 @@ def rasterize_3dgs_tpu(
         fids_1d,
         masks_arg,
         pc_arg,
+        pp_cs_arg,
+        pp_ce_arg,
+        pp_pf_arg,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, d_dim),

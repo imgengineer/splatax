@@ -1210,6 +1210,7 @@ def isect_tiles(
     _ell_means2d: Array | None = None,
     _lp_filter_inv_sq: float | None = None,
     _precomputed_counts: tuple[Array, bool] | None = None,
+    _return_tpu_chunks: bool = False,
 ):
     """Find the tiles overlapped by each projected Gaussian and sort the intersections.
 
@@ -1323,7 +1324,9 @@ def isect_tiles(
         out = (*res, res[4] > res[3]) if _return_overflow else tuple(res)
         if _return_det_perm:
             out = (*out, perm)
-        return (*out, comp) if _return_compact_vis else out
+        if _return_compact_vis:
+            out = (*out, comp)
+        return (*out, None) if _return_tpu_chunks else out
     if _use_pallas_tpu(depths.dtype):
         from .pallas.tpu.isect import isect_tiles_tpu
 
@@ -1343,13 +1346,20 @@ def isect_tiles(
             conics=conics,
             opacities=opacities,
             max_isects=max_isects,
+            skip_tail=_skip_tail,
             return_pair_count=_return_pair_count,
             return_overflow=_return_overflow,
+            return_packed_chunks=_return_tpu_chunks,
         )
+        tpu_chunks = None
+        if _return_tpu_chunks:
+            *res, tpu_chunks = res
         out = tuple(res)
         if _return_det_perm:
             out = (*out, None)
-        return (*out, None) if _return_compact_vis else out
+        if _return_compact_vis:
+            out = (*out, None)
+        return (*out, tpu_chunks) if _return_tpu_chunks else out
     if _use_cute(depths.dtype):
         from .kernels.isect import isect_tiles_cute
 
@@ -1375,7 +1385,9 @@ def isect_tiles(
         out = (*res, res[4] > res[3]) if _return_overflow else res
         if _return_det_perm:
             out = (*out, None)
-        return (*out, None) if _return_compact_vis else out
+        if _return_compact_vis:
+            out = (*out, None)
+        return (*out, None) if _return_tpu_chunks else out
     res = _isect_tiles(
         means2d,
         radii,
@@ -1404,7 +1416,9 @@ def isect_tiles(
         out = res
     if _return_det_perm:
         out = (*out, None)
-    return (*out, None) if _return_compact_vis else out
+    if _return_compact_vis:
+        out = (*out, None)
+    return (*out, None) if _return_tpu_chunks else out
 
 
 def isect_tiles_lidar(
@@ -1740,6 +1754,7 @@ def rasterize_to_pixels(
     _skip_invisible_zero: bool = False,
     _mask_sh_grad: bool = False,
     _pack_sh3: tuple[Array, Array, Array, Array] | None = None,
+    _tpu_packed_chunks: tuple[Array, Array, Array] | None = None,
 ) -> tuple[Array, Array]:
     """Rasterize projected 3D Gaussians into images by tile-based alpha compositing.
 
@@ -1859,6 +1874,7 @@ def rasterize_to_pixels(
             pair_count=_pair_count,
             has_alpha_grad=_has_alpha_grad,
             deterministic=deterministic,
+            prepacked_chunks=_tpu_packed_chunks,
         )
     if deterministic:
         _require_deterministic_fallback("rasterize_to_pixels")

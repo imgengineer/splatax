@@ -27,6 +27,7 @@ from ._lidar import RowOffsetStructuredSpinningLidarModelParametersExt
 from ._ops import (
     _use_cute,
     _use_pallas,
+    _use_pallas_tpu,
     fully_fused_projection,
     fully_fused_projection_2dgs,
     fully_fused_projection_with_ut,
@@ -1167,6 +1168,7 @@ def rasterization(
     pair_count: Array | None = None
     det_perm = None  # deterministic row layout of the pairs, when the isect backend provides it
     compact_vis_3d = None  # optional (vis_order, vis_count) for compacted Pallas rasterization
+    tpu_chunks = None  # optional (chunk_starts, chunk_ends, packed_fids, tile_starts) on TPU
     if lidar_coeffs is not None:
         tile_width = lidar_coeffs.tiling.n_bins_azimuth
         tile_height = lidar_coeffs.tiling.n_bins_elevation
@@ -1205,15 +1207,31 @@ def rasterization(
             and _use_pallas(depths.dtype)
             and not bool(jax.config.jax_enable_x64)
         )
+        use_pallas_tpu_3d = (
+            _use_pallas_tpu(features.dtype)
+            and _use_pallas_tpu(depths.dtype)
+            and not bool(jax.config.jax_enable_x64)
+        )
         can_skip_tail = (
             (
                 use_pallas_3d
+                or (_skip_isect_tail and use_pallas_tpu_3d)
                 or (_skip_isect_tail and _use_cute(features.dtype) and _use_cute(depths.dtype))
             )
             and resolved_tile_size <= 16
             and min(total_ch, channel_chunk) <= 64
             and not bool(jax.config.jax_enable_x64)
             and (not with_eval3d or N > 0)
+        )
+        use_tpu_direct_chunks = (
+            _skip_isect_tail
+            and use_pallas_tpu_3d
+            and not with_eval3d
+            and not deterministic
+            and resolved_tile_size <= 16
+            and min(total_ch, channel_chunk) <= 64
+            and 0 < (n_imgs * tile_width * tile_height) <= 16384
+            and N > 0
         )
         can_compact_3d = (
             can_skip_tail
@@ -1294,7 +1312,10 @@ def rasterization(
                 if (tile_counts is not None and tile_count_spec is not None)
                 else None
             ),
+            _return_tpu_chunks=use_tpu_direct_chunks,
         )
+        if use_tpu_direct_chunks:
+            *isect_res, tpu_chunks = isect_res
         compact_vis_3d = None
         if can_compact_3d:
             *isect_res, compact_vis_3d = isect_res
@@ -1309,9 +1330,14 @@ def rasterization(
             isect_overflow,
         ) = isect_res
 
-    isect_offsets = isect_offset_encode(
-        isect_ids, n_imgs, tile_width, tile_height, _pair_count=pair_count
-    ).reshape(*batch_shape, C, tile_height, tile_width)
+    if tpu_chunks is not None:
+        isect_offsets = tpu_chunks[3].reshape(*batch_shape, C, tile_height, tile_width)
+        tpu_packed_chunks: tuple[Array, Array, Array] | None = tpu_chunks[:3]
+    else:
+        isect_offsets = isect_offset_encode(
+            isect_ids, n_imgs, tile_width, tile_height, _pair_count=pair_count
+        ).reshape(*batch_shape, C, tile_height, tile_width)
+        tpu_packed_chunks = None
 
     # 4. Chunked rasterization
     has_hit = render_mode_has_hit_distance(render_mode)
@@ -1386,6 +1412,7 @@ def rasterization(
                 _radii=radii,
                 _mask_sh_grad=visible_only,
                 _pack_sh3=pack_sh3,
+                _tpu_packed_chunks=tpu_packed_chunks,
                 _skip_invisible_zero=bool(
                     _defer_sh_bwd
                     and (not effective_packed)
