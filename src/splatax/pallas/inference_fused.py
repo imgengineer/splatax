@@ -62,8 +62,8 @@ from ._mgpu import (
     _ptx_ex2_approx_f16,
     _ptx_ex2_approx_f16x2,
     _ptx_ld_global_v4_i32,
-    _ptx_ld_shared_f32,
     _ptx_ld_shared_i32,
+    _ptx_ld_shared_v2_f32,
     _ptx_ld_shared_v4_f32,
     _ptx_lg2_approx,
     _ptx_rcp_approx,
@@ -77,6 +77,7 @@ from ._mgpu import (
     _ptx_vote_ballot,
     _smem_addr_u32,
     _smem_base_u32,
+    mgpu_build_tile_order_lpt,
     mgpu_call,
     mgpu_planar_snake_2d,
     mgpu_program_id,
@@ -1401,14 +1402,32 @@ def infer_rasterize_macro16_pallas(
             else jnp.zeros((1,), dtype=jnp.float32)
         )
 
-    n_in = 9
+    use_lpt = n_isects > 0 and num_macros >= 64
+    tord_1d = (
+        mgpu_build_tile_order_lpt(
+            off_1d,
+            pc_1d,
+            n_imgs=1,
+            th=mh,
+            tw=mw,
+            n_isects=n_isects,
+            has_pair_count=has_pc,
+        )
+        if use_lpt
+        else jnp.zeros((1,), dtype=jnp.int32)
+    )
+
+    n_in = 10
     n_out = 1 if out_f16 else 2
 
     if n_isects > 0:
         if use_aos:
+            # Split 32B AoS into two 16B-aligned SMEM planes (p0: mx,my,c0,c1; p1: c2,op,rg,b0)
+            # to halve warp-cull SMEM bank conflicts from 8-way to the 4-way v4 hardware minimum.
             scratch_types: tuple[object, ...] = (
                 plgpu.SMEM((2 * 64,), jnp.int32),
-                plgpu.SMEM((2 * 64 * 8,), jnp.float32),
+                plgpu.SMEM((2 * 64 * 4,), jnp.float32),
+                plgpu.SMEM((2 * 64 * 4,), jnp.float32),
             )
         else:
             scratch_types = (
@@ -1422,8 +1441,11 @@ def infer_rasterize_macro16_pallas(
         in_refs = k_refs[:n_in]
         out_refs = k_refs[n_in : n_in + n_out]
         smem_refs = k_refs[n_in + n_out :]
-        my_s, mx_s = mgpu_planar_snake_2d(mgpu_program_id(0), mh, mw, tile_width=8)
-        macro_arg = my_s * jnp.int32(mw) + mx_s
+        if use_lpt:
+            macro_arg = mgpu_program_id(0)
+        else:
+            my_s, mx_s = mgpu_planar_snake_2d(mgpu_program_id(0), mh, mw, tile_width=8)
+            macro_arg = my_s * jnp.int32(mw) + mx_s
 
         @plgpu.inline_mgpu(
             arg_types=(
@@ -1436,12 +1458,16 @@ def infer_rasterize_macro16_pallas(
         )
         def _run(ctx, *ir_args):
             del ctx
-            m2d_ir, con_ir, col_ir, opa_ir, aos_ir, off_ir, fid_ir, bg_ir, pc_ir = ir_args[:n_in]
+            m2d_ir, con_ir, col_ir, opa_ir, aos_ir, off_ir, fid_ir, bg_ir, pc_ir, tord_ir = ir_args[
+                :n_in
+            ]
             outs_ir = ir_args[n_in : n_in + n_out]
             smems_ir = ir_args[n_in + n_out : -1]
-            macro_id = _extract_splat(ir_args[-1])
-
             idx_ty = ir.IndexType.get()
+            raw_pid = _extract_splat(ir_args[-1])
+            macro_id = (
+                memref_d.load(tord_ir, [arith.index_cast(idx_ty, raw_pid)]) if use_lpt else raw_pid
+            )
             i1 = ir.IntegerType.get_signless(1)
             i32 = ir.IntegerType.get_signless(32)
             i64 = ir.IntegerType.get_signless(64)
@@ -1532,18 +1558,21 @@ def infer_rasterize_macro16_pallas(
                     init_warp = _ptx_vote_any(init_alive)
 
                     if use_aos:
-                        s_gid_ir, s_aos_ir = smems_ir[0], smems_ir[1]
+                        s_gid_ir, s_p0_ir, s_p1_ir = smems_ir[0], smems_ir[1], smems_ir[2]
                         b_gid = _smem_base_u32(s_gid_ir)
-                        b_aos = _smem_base_u32(s_aos_ir)
+                        b_p0 = _smem_base_u32(s_p0_ir)
+                        b_p1 = _smem_base_u32(s_p1_ir)
                         c64_i32 = arith.constant(i32, 64)
-                        c8_i32 = arith.constant(i32, 8)
+                        c2_i32 = arith.constant(i32, 2)
                         half_w = arith.shrui(warp, c1_i32)
                         vec_w = arith.andi(warp, c1_i32)
-                        vec4_i32 = arith.shli(vec_w, arith.constant(i32, 2))
+                        is_v0 = arith.cmpi(arith.CmpIPredicate.eq, vec_w, c0_i32)
+                        vec4_i32 = arith.shli(vec_w, c2_i32)
                         local_k_load = arith.addi(arith.shli(half_w, arith.constant(i32, 5)), lane)
+                        s_plane_base = arith.select(is_v0, b_p0, b_p1)
 
                         def _issue_aos_chunk(buf_slot: ir.Value, b_start: ir.Value) -> None:
-                            # All 4 warps cooperate to load 64 x 32B AoS rows (halves CTA barriers!).
+                            # All 4 warps cooperate to load 64 x 32B AoS rows into split 16B planes.
                             buf_off = arith.muli(buf_slot, c64_i32)
                             g_pos = arith.addi(b_start, local_k_load)
                             p_valid = arith.cmpi(arith.CmpIPredicate.slt, g_pos, end)
@@ -1556,19 +1585,19 @@ def infer_rasterize_macro16_pallas(
                                 scf.yield_([cm1_i32])
                             p_gid = if_pv.results[0]
                             s_slot_i32 = arith.addi(buf_off, local_k_load)
-                            if_v0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, vec_w, c0_i32))
+                            if_v0 = scf.IfOp(is_v0)
                             with ir.InsertionPoint(if_v0.then_block):
                                 _ptx_st_shared_i32(p_gid, _smem_addr_u32(b_gid, s_slot_i32, 2))
                                 scf.yield_([])
                             if_pg = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, p_gid, c0_i32))
                             with ir.InsertionPoint(if_pg.then_block):
-                                s_off_i32 = arith.addi(arith.muli(s_slot_i32, c8_i32), vec4_i32)
+                                s_off_i32 = arith.shli(s_slot_i32, c2_i32)
                                 g_off = arith.addi(
                                     arith.muli(arith.extsi(i64, p_gid), arith.constant(i64, 8)),
                                     arith.extsi(i64, vec4_i32),
                                 )
                                 _ptx_cp_async_16_u32(
-                                    _smem_addr_u32(b_aos, s_off_i32, 2), aos_ir, g_off
+                                    _smem_addr_u32(s_plane_base, s_off_i32, 2), aos_ir, g_off
                                 )
                                 scf.yield_([])
                             _ptx_cp_async_commit()
@@ -1635,10 +1664,10 @@ def infer_rasterize_macro16_pallas(
                                     with ir.InsertionPoint(if_ns.then_block):
                                         scf.yield_([c0_i1])
                                     with ir.InsertionPoint(if_ns.else_block):
-                                        sb_c_u32 = _smem_addr_u32(
-                                            b_aos, arith.muli(slot_l_i32, c8_i32), 2
+                                        s_off_c = arith.shli(slot_l_i32, c2_i32)
+                                        c2_c, op_c = _ptx_ld_shared_v2_f32(
+                                            _smem_addr_u32(b_p1, s_off_c, 2), 0
                                         )
-                                        op_c = _ptx_ld_shared_f32(sb_c_u32, 20)
                                         if_opc = scf.IfOp(
                                             arith.cmpf(arith.CmpFPredicate.OGE, op_c, c_athr),
                                             [i1],
@@ -1646,9 +1675,8 @@ def infer_rasterize_macro16_pallas(
                                         )
                                         with ir.InsertionPoint(if_opc.then_block):
                                             mx_c, my_c, c0_c, c1_c = _ptx_ld_shared_v4_f32(
-                                                sb_c_u32, 0
+                                                _smem_addr_u32(b_p0, s_off_c, 2), 0
                                             )
-                                            c2_c = _ptx_ld_shared_f32(sb_c_u32, 16)
                                             max_sig = math_d.fma(
                                                 _ptx_lg2_approx(arith.mulf(op_c, c_inv_athr)),
                                                 c_ln2,
@@ -1714,13 +1742,13 @@ def infer_rasterize_macro16_pallas(
                                         al0, al1, r0, g0, b0, T0, r1, g1, b1, T1 = list(
                                             k_after.arguments[1:]
                                         )
-                                        sb_u32 = _smem_addr_u32(
-                                            b_aos,
-                                            arith.muli(arith.addi(h_base_i32, k_i32), c8_i32),
-                                            2,
+                                        s_off_k = arith.shli(arith.addi(h_base_i32, k_i32), c2_i32)
+                                        mx_k, my_k, c0_k, c1_k = _ptx_ld_shared_v4_f32(
+                                            _smem_addr_u32(b_p0, s_off_k, 2), 0
                                         )
-                                        mx_k, my_k, c0_k, c1_k = _ptx_ld_shared_v4_f32(sb_u32, 0)
-                                        c2_k, op_k, rg_f, b0_f = _ptx_ld_shared_v4_f32(sb_u32, 16)
+                                        c2_k, op_k, rg_f, b0_f = _ptx_ld_shared_v4_f32(
+                                            _smem_addr_u32(b_p1, s_off_k, 2), 0
+                                        )
                                         dx = arith.subf(mx_k, px_f)
                                         c0_dx2 = arith.mulf(
                                             arith.mulf(c05_f, c0_k), arith.mulf(dx, dx)
@@ -2127,7 +2155,7 @@ def infer_rasterize_macro16_pallas(
         scratch_types=scratch_types,
         num_threads=1,
         pdl_wait=True,
-    )(m2d_1d, con_1d, col_1d, opa_1d, aos_1d, off_1d, fid_1d, bg_1d, pc_1d)
+    )(m2d_1d, con_1d, col_1d, opa_1d, aos_1d, off_1d, fid_1d, bg_1d, pc_1d, tord_1d)
 
     if out_f16:
         return res.reshape(1, height, width, 4)
@@ -2222,12 +2250,31 @@ def infer_rasterize_rgbt_f16_pallas(
         )
 
     n_in = 9
+    use_lpt = n_isects > 0 and num_tiles >= 64
+    tord_1d = (
+        mgpu_build_tile_order_lpt(
+            off_1d,
+            pc_1d,
+            n_imgs=1,
+            th=th,
+            tw=tw,
+            n_isects=n_isects,
+            has_pair_count=has_pc,
+        )
+        if use_lpt
+        else jnp.zeros((1,), dtype=jnp.int32)
+    )
+
+    n_in = 10
     if n_isects > 0:
         if is_tile16:
             if use_aos:
+                # Split 32B AoS into two 16B-aligned SMEM planes (p0: mx,my,c0,c1; p1: c2,op,rg,b0)
+                # to halve warp-cull SMEM bank conflicts from 8-way to the 4-way v4 hardware minimum.
                 scratch_types: tuple[object, ...] = (
                     plgpu.SMEM((2 * 64,), jnp.int32),
-                    plgpu.SMEM((2 * 64 * 8,), jnp.float32),
+                    plgpu.SMEM((2 * 64 * 4,), jnp.float32),
+                    plgpu.SMEM((2 * 64 * 4,), jnp.float32),
                 )
             else:
                 scratch_types = (
@@ -2252,8 +2299,11 @@ def infer_rasterize_rgbt_f16_pallas(
         in_refs = k_refs[:n_in]
         out_ref = k_refs[n_in]
         smem_refs = k_refs[n_in + 1 :]
-        ty_s, tx_s = mgpu_planar_snake_2d(mgpu_program_id(0), th, tw, tile_width=8)
-        tile_arg = ty_s * jnp.int32(tw) + tx_s
+        if use_lpt:
+            tile_arg = mgpu_program_id(0)
+        else:
+            ty_s, tx_s = mgpu_planar_snake_2d(mgpu_program_id(0), th, tw, tile_width=8)
+            tile_arg = ty_s * jnp.int32(tw) + tx_s
 
         @plgpu.inline_mgpu(
             arg_types=(
@@ -2266,12 +2316,16 @@ def infer_rasterize_rgbt_f16_pallas(
         )
         def _run(ctx, *ir_args):
             del ctx
-            m2d_ir, con_ir, col_ir, opa_ir, aos_ir, off_ir, fid_ir, bg_ir, pc_ir = ir_args[:n_in]
+            m2d_ir, con_ir, col_ir, opa_ir, aos_ir, off_ir, fid_ir, bg_ir, pc_ir, tord_ir = ir_args[
+                :n_in
+            ]
             out_ir = ir_args[n_in]
             smems_ir = ir_args[n_in + 1 : -1]
-            tile_id = _extract_splat(ir_args[-1])
-
             idx_ty = ir.IndexType.get()
+            raw_pid = _extract_splat(ir_args[-1])
+            tile_id = (
+                memref_d.load(tord_ir, [arith.index_cast(idx_ty, raw_pid)]) if use_lpt else raw_pid
+            )
             i1 = ir.IntegerType.get_signless(1)
             i32 = ir.IntegerType.get_signless(32)
             i64 = ir.IntegerType.get_signless(64)
@@ -2347,14 +2401,15 @@ def infer_rasterize_rgbt_f16_pallas(
                     if is_tile16:
                         c64_i32 = arith.constant(i32, 64)
                         if use_aos:
-                            s_gid_ir, s_aos_ir = smems_ir[0], smems_ir[1]
+                            s_gid_ir, s_p0_ir, s_p1_ir = smems_ir[0], smems_ir[1], smems_ir[2]
                             b_gid16 = _smem_base_u32(s_gid_ir)
-                            b_aos16 = _smem_base_u32(s_aos_ir)
-                            c8_i32_16 = arith.constant(i32, 8)
+                            b_p0_16 = _smem_base_u32(s_p0_ir)
+                            b_p1_16 = _smem_base_u32(s_p1_ir)
+                            c2_i32_16 = arith.constant(i32, 2)
 
                             def _issue_aos64(buf_slot: ir.Value, b_start: ir.Value) -> None:
                                 buf_off = arith.muli(buf_slot, c64_i32)
-                                # Warps 0..3 load 64 Gaussians: half_w=warp>>1, vec_w=warp&1
+                                # Warps 0..3 load 64 Gaussians into split 16B SMEM planes.
                                 if_w4 = scf.IfOp(
                                     arith.cmpi(
                                         arith.CmpIPredicate.slt, warp, arith.constant(i32, 4)
@@ -2363,7 +2418,8 @@ def infer_rasterize_rgbt_f16_pallas(
                                 with ir.InsertionPoint(if_w4.then_block):
                                     half_w = arith.shrui(warp, c1_i32)
                                     vec_w = arith.andi(warp, c1_i32)
-                                    vec4 = arith.shli(vec_w, arith.constant(i32, 2))
+                                    is_v0 = arith.cmpi(arith.CmpIPredicate.eq, vec_w, c0_i32)
+                                    vec4 = arith.shli(vec_w, c2_i32_16)
                                     local_k = arith.addi(
                                         arith.shli(half_w, arith.constant(i32, 5)), lane
                                     )
@@ -2382,9 +2438,7 @@ def infer_rasterize_rgbt_f16_pallas(
                                         scf.yield_([cm1_i32])
                                     p_gid = if_pv.results[0]
                                     s_slot_i32 = arith.addi(buf_off, local_k)
-                                    if_v0 = scf.IfOp(
-                                        arith.cmpi(arith.CmpIPredicate.eq, vec_w, c0_i32)
-                                    )
+                                    if_v0 = scf.IfOp(is_v0)
                                     with ir.InsertionPoint(if_v0.then_block):
                                         _ptx_st_shared_i32(
                                             p_gid, _smem_addr_u32(b_gid16, s_slot_i32, 2)
@@ -2394,9 +2448,8 @@ def infer_rasterize_rgbt_f16_pallas(
                                         arith.cmpi(arith.CmpIPredicate.sge, p_gid, c0_i32)
                                     )
                                     with ir.InsertionPoint(if_pg.then_block):
-                                        s_off_i32 = arith.addi(
-                                            arith.muli(s_slot_i32, c8_i32_16), vec4
-                                        )
+                                        s_off_i32 = arith.shli(s_slot_i32, c2_i32_16)
+                                        s_dst_b = arith.select(is_v0, b_p0_16, b_p1_16)
                                         g_off = arith.addi(
                                             arith.muli(
                                                 arith.extsi(i64, p_gid), arith.constant(i64, 8)
@@ -2404,7 +2457,7 @@ def infer_rasterize_rgbt_f16_pallas(
                                             arith.extsi(i64, vec4),
                                         )
                                         _ptx_cp_async_16_u32(
-                                            _smem_addr_u32(b_aos16, s_off_i32, 2), aos_ir, g_off
+                                            _smem_addr_u32(s_dst_b, s_off_i32, 2), aos_ir, g_off
                                         )
                                         scf.yield_([])
                                     scf.yield_([])
@@ -2574,14 +2627,13 @@ def infer_rasterize_rgbt_f16_pallas(
                                         scf.yield_([c0_i1])
                                     with ir.InsertionPoint(if_ns.else_block):
                                         if use_aos:
-                                            sb_l_u32 = _smem_addr_u32(
-                                                b_aos16, arith.muli(slot_l_i32, c8_i32_16), 2
-                                            )
+                                            s_off_l = arith.shli(slot_l_i32, c2_i32_16)
                                             mx_l, my_l, c0_l, c1_l = _ptx_ld_shared_v4_f32(
-                                                sb_l_u32, 0
+                                                _smem_addr_u32(b_p0_16, s_off_l, 2), 0
                                             )
-                                            c2_l = _ptx_ld_shared_f32(sb_l_u32, 16)
-                                            op_l = _ptx_ld_shared_f32(sb_l_u32, 20)
+                                            c2_l, op_l = _ptx_ld_shared_v2_f32(
+                                                _smem_addr_u32(b_p1_16, s_off_l, 2), 0
+                                            )
                                         else:
                                             mx_l = memref_d.load(s_attr_ir, [kl_idx])
                                             my_l = memref_d.load(
@@ -2653,18 +2705,14 @@ def infer_rasterize_rgbt_f16_pallas(
                                         k_idx = arith.index_cast(idx_ty, k_i32)
                                         al, r_v, g_v, b_v, T_v = list(k_after.arguments[1:])
                                         if use_aos:
-                                            sb_k_u32 = _smem_addr_u32(
-                                                b_aos16,
-                                                arith.muli(
-                                                    arith.addi(cur_off_i32, k_i32), c8_i32_16
-                                                ),
-                                                2,
+                                            s_off_k = arith.shli(
+                                                arith.addi(cur_off_i32, k_i32), c2_i32_16
                                             )
                                             mx_k, my_k, c0_k, c1_k = _ptx_ld_shared_v4_f32(
-                                                sb_k_u32, 0
+                                                _smem_addr_u32(b_p0_16, s_off_k, 2), 0
                                             )
                                             c2_k, op_k, rg_f, b0_f = _ptx_ld_shared_v4_f32(
-                                                sb_k_u32, 16
+                                                _smem_addr_u32(b_p1_16, s_off_k, 2), 0
                                             )
 
                                             def _ld_rgb16():
@@ -3134,7 +3182,7 @@ def infer_rasterize_rgbt_f16_pallas(
         scratch_types=scratch_types,
         num_threads=num_threads,
         pdl_wait=True,
-    )(m2d_1d, con_1d, col_1d, opa_1d, aos_1d, off_1d, fid_1d, bg_1d, pc_1d)
+    )(m2d_1d, con_1d, col_1d, opa_1d, aos_1d, off_1d, fid_1d, bg_1d, pc_1d, tord_1d)
     return rgbt.reshape(1, height, width, 4)
 
 

@@ -139,6 +139,8 @@ def _make_pure_render_splats_fn(
         _shn_v_gate: tuple[Array, Array] | None = None,
         _skip_aux_outputs: bool = False,
         _skip_median: bool = False,
+        _camera_space_normals: bool = False,
+        _skip_depth_normal: bool = False,
     ):
         means = splats["means"]
         quats = splats["quats"]
@@ -186,6 +188,8 @@ def _make_pure_render_splats_fn(
                 _shn_v_gate=_shn_v_gate,
                 _skip_aux_outputs=_skip_aux_outputs,
                 _skip_median=_skip_median,
+                _camera_space_normals=_camera_space_normals,
+                _skip_depth_normal=_skip_depth_normal,
             )
         has_non_pinhole = (
             camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
@@ -1189,6 +1193,8 @@ class Trainer:
         _shn_v_gate: tuple[Array, Array] | None = None,
         _skip_aux_outputs: bool = False,
         _skip_median: bool = False,
+        _camera_space_normals: bool = False,
+        _skip_depth_normal: bool = False,
     ):
         if splats is self.scene.splats and self._bucket_dirty and not self._syncing_bucket:
             self._flush_bucket()
@@ -1266,6 +1272,8 @@ class Trainer:
                 _shn_v_gate=_shn_v_gate,
                 _skip_aux_outputs=_skip_aux_outputs,
                 _skip_median=_skip_median,
+                _camera_space_normals=_camera_space_normals,
+                _skip_depth_normal=_skip_depth_normal,
             )
 
         has_non_pinhole = (

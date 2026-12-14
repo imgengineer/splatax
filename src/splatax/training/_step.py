@@ -231,8 +231,20 @@ def build_compiled_train_step(
             image_ids = camera_ids = depth_points = depth_values = None
             extra_render_kw = {}
 
+        use_fused_2dgs_geom = (
+            is_2dgs
+            and need_2d_geom
+            and (not use_pose_opt)
+            and c == 1
+            and depth_m == 0
+            and fused6_backend == "pallas"
+        )
         if is_2dgs:
             extra_render_kw["_skip_median"] = True
+            if not use_pose_opt:
+                extra_render_kw["_camera_space_normals"] = True
+            if use_fused_2dgs_geom:
+                extra_render_kw["_skip_depth_normal"] = True
             if not need_2d_geom and depth_m == 0:
                 extra_render_kw["_skip_aux_outputs"] = True
 
@@ -248,23 +260,36 @@ def build_compiled_train_step(
                 )
             loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
             if is_2dgs:
-                if dynamic_2d_weights:
+                if use_fused_2dgs_geom:
+                    from ..pallas.fused_loss import fused_2dgs_geom_loss_pallas
+
+                    wn_arg = dyn_normal_w if dynamic_2d_weights else jnp.float32(normal_loss_weight)
+                    wd_arg = dyn_dist_w if dynamic_2d_weights else jnp.float32(dist_loss_weight)
+                    assert wn_arg is not None and wd_arg is not None
+                    loss = loss + fused_2dgs_geom_loss_pallas(
+                        jax.lax.stop_gradient(out[0]),
+                        jax.lax.stop_gradient(out[1]),
+                        out[2],
+                        out[4],
+                        Ks,
+                        wn_arg,
+                        wd_arg,
+                    )
+                elif dynamic_2d_weights:
                     assert dyn_normal_w is not None and dyn_dist_w is not None
                     if out[3] is not None:
                         n_depth = out[3] * out[1][0] if out[3].ndim == 3 else out[3] * out[1]
                         n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(n_depth), axis=-1)
                         n_term = jnp.mean(1.0 - n_dot)
-                        loss = loss + jax.lax.cond(
-                            dyn_normal_w > 0.0,
-                            lambda: dyn_normal_w * n_term,
-                            lambda: jnp.float32(0.0),
+                        n_on = dyn_normal_w > 0.0
+                        loss = loss + jnp.where(n_on, dyn_normal_w, jnp.float32(0.0)) * jnp.where(
+                            n_on, n_term, jnp.float32(0.0)
                         )
                     if out[4] is not None:
                         d_term = jnp.mean(out[4])
-                        loss = loss + jax.lax.cond(
-                            dyn_dist_w > 0.0,
-                            lambda: dyn_dist_w * d_term,
-                            lambda: jnp.float32(0.0),
+                        d_on = dyn_dist_w > 0.0
+                        loss = loss + jnp.where(d_on, dyn_dist_w, jnp.float32(0.0)) * jnp.where(
+                            d_on, d_term, jnp.float32(0.0)
                         )
                 else:
                     if normal_loss_weight > 0.0 and out[3] is not None:

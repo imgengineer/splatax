@@ -42,7 +42,7 @@ from ._ops import (
 )
 from .profile import capture_inputs
 from .trace import trace_function
-from .utils import depth_to_normal
+from .utils import depth_to_normal, depth_to_normal_cam
 
 #: Render modes accepted by :func:`~splatax.rasterization`. ``"RGB"`` renders color, ``"D"``
 #: accumulated depth and ``"ED"`` expected depth, i.e. accumulated depth divided by the
@@ -1502,6 +1502,8 @@ def rasterization_2dgs(
     _shn_v_gate: tuple[Array, Array] | None = None,
     _skip_aux_outputs: bool = False,
     _skip_median: bool = False,
+    _camera_space_normals: bool = False,
+    _skip_depth_normal: bool = False,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
@@ -1768,24 +1770,75 @@ def rasterization_2dgs(
         _skip_median=bool(_skip_median and depth_mode != "median"),
     )
 
-    if has_exp_depth:
+    depth_ch: Array | None = None
+    if has_exp_depth and not _skip_depth_normal:
         depth_ch = render_colors[..., -1:] / jnp.maximum(render_alphas, 1e-10)
         render_colors = (
             jnp.concatenate([render_colors[..., :-1], depth_ch], axis=-1) if has_color else depth_ch
         )
 
-    camtoworlds = jnp.linalg.inv(viewmats)
     render_normals_from_depth = None
-    if has_depth and has_color:
-        depth_for_norm = render_median if depth_mode == "median" else render_colors[..., -1:]
-        render_normals_from_depth = depth_to_normal(depth_for_norm, camtoworlds, Ks)
-        if render_normals_from_depth.ndim > 3 and render_normals_from_depth.shape[0] == 1:
-            render_normals_from_depth = render_normals_from_depth[0]
+    if _camera_space_normals:
+        # In camera-space mode (used by Trainer when viewmats are fixed), R is orthogonal so
+        # <R n_cam, R n_depth_cam> == <n_cam, n_depth_cam>: skip viewmat inv and world GEMMs.
+        if has_depth and has_color and not _skip_depth_normal:
+            depth_for_norm = (
+                render_median
+                if depth_mode == "median"
+                else (depth_ch if depth_ch is not None else render_colors[..., -1:])
+            )
+            render_normals_from_depth = depth_to_normal_cam(depth_for_norm, Ks)
+            if render_normals_from_depth.ndim > 3 and render_normals_from_depth.shape[0] == 1:
+                render_normals_from_depth = render_normals_from_depth[0]
+        render_normals = render_normals_cam
+    else:
+        # Analytic 4x4 affine inverse (3x3 cofactor + -M^-1 t): avoids 14 cuSOLVER LU/TRSM
+        # launches and keeps the 2DGS pipeline 100% CUDA-Graph capturable.
+        m = viewmats[..., :3, :3]
+        t = viewmats[..., :3, 3]
+        m00, m01, m02 = m[..., 0, 0], m[..., 0, 1], m[..., 0, 2]
+        m10, m11, m12 = m[..., 1, 0], m[..., 1, 1], m[..., 1, 2]
+        m20, m21, m22 = m[..., 2, 0], m[..., 2, 1], m[..., 2, 2]
+        c00 = m11 * m22 - m12 * m21
+        c01 = m12 * m20 - m10 * m22
+        c02 = m10 * m21 - m11 * m20
+        c10 = m02 * m21 - m01 * m22
+        c11 = m00 * m22 - m02 * m20
+        c12 = m01 * m20 - m00 * m21
+        c20 = m01 * m12 - m02 * m11
+        c21 = m02 * m10 - m00 * m12
+        c22 = m00 * m11 - m01 * m10
+        inv_det = 1.0 / (m00 * c00 + m01 * c01 + m02 * c02)
+        rot_c2w = (
+            jnp.stack(
+                [
+                    jnp.stack([c00, c10, c20], axis=-1),
+                    jnp.stack([c01, c11, c21], axis=-1),
+                    jnp.stack([c02, c12, c22], axis=-1),
+                ],
+                axis=-2,
+            )
+            * inv_det[..., None, None]
+        )
+        t_c2w = -jnp.einsum("...ij,...j->...i", rot_c2w, t)
+        bottom = jnp.broadcast_to(
+            jnp.array([0.0, 0.0, 0.0, 1.0], dtype=viewmats.dtype), (*viewmats.shape[:-2], 1, 4)
+        )
+        camtoworlds = jnp.concatenate(
+            [jnp.concatenate([rot_c2w, t_c2w[..., None]], axis=-1), bottom], axis=-2
+        )
+        if has_depth and has_color:
+            depth_for_norm = (
+                render_median
+                if depth_mode == "median"
+                else (depth_ch if depth_ch is not None else render_colors[..., -1:])
+            )
+            render_normals_from_depth = depth_to_normal(depth_for_norm, camtoworlds, Ks)
+            if render_normals_from_depth.ndim > 3 and render_normals_from_depth.shape[0] == 1:
+                render_normals_from_depth = render_normals_from_depth[0]
 
-    # Rotate camera-space rendered normals to world space
-    render_normals = jnp.einsum(
-        "...cij,...chwj->...chwi", camtoworlds[..., :3, :3], render_normals_cam
-    )
+        # Rotate camera-space rendered normals to world space
+        render_normals = jnp.einsum("...cij,...chwj->...chwi", rot_c2w, render_normals_cam)
 
     meta_isect_ids, meta_flatten_ids = _finalize_isect_meta(
         isect_ids,
