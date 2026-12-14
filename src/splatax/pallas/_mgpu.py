@@ -2469,6 +2469,23 @@ def _ptx_st_shared_v4_f32(
     )
 
 
+def _ptx_st_shared_v2_f32(
+    v0: ir.Value,
+    v1: ir.Value,
+    s_addr_u32: ir.Value,
+    byte_off: int = 0,
+) -> None:
+    """Emit 8-byte aligned 32-bit SMEM ``st.shared.v2.b32`` storing 2 ``f32``."""
+    off_str = f"+{byte_off}" if byte_off else ""
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [s_addr_u32, v0, v1],
+        f"st.shared.v2.b32 [$0{off_str}], {{$1, $2}};",
+        "r,f,f",
+        has_side_effects=True,
+    )
+
+
 def _ptx_ex2_approx_f16(a_f32: ir.Value) -> ir.Value:
     """Compute ``2^a`` via Hopper/Blackwell ``ex2.approx.f16`` (``MUFU.EX2.F16``)."""
     f32 = ir.F32Type.get()

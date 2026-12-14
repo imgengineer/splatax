@@ -172,49 +172,102 @@ def _infer_gpu_pipeline(
         comp = compress_sh3(colors_packed.reshape((-1, 16, 3)), opacities, sh_compression_mode)
 
     use_fused_aos = output_rgbt_f16
-    radii, means2d, depths, conics, opacities, colors_or_aos = _proj_sh_fn(
-        means_planar,
-        qso_packed,
-        colors_packed,
-        viewmat,
-        K,
-        width,
-        height,
-        scene_sh_degree=scene_sh_degree,
-        eff_sh_degree=effective_sh_degree,
-        color_mode=color_mode,
-        eps2d=eps2d,
-        near_plane=near_plane,
-        far_plane=far_plane,
-        radius_clip=radius_clip,
-        sh_compressed=comp,
-        return_aos=use_fused_aos,
-    )
+    eff_ts = 16 if tile_size == 8 else tile_size
+    eff_tw = (width + eff_ts - 1) // eff_ts
+    eff_th = (height + eff_ts - 1) // eff_ts
+    proj_kw: dict[str, Any] = {
+        "scene_sh_degree": scene_sh_degree,
+        "eff_sh_degree": effective_sh_degree,
+        "color_mode": color_mode,
+        "eps2d": eps2d,
+        "near_plane": near_plane,
+        "far_plane": far_plane,
+        "radius_clip": radius_clip,
+        "sh_compressed": comp,
+        "return_aos": use_fused_aos,
+    }
+    precomputed_counts: tuple[Array, bool] | None = None
+    if backend == "pallas":
+        from splatax.pallas.isect import should_use_inline_meta_3dgs
+
+        n_gauss = int(qso_packed.shape[0])
+        is_padded = isinstance(means_planar, jax.core.Tracer) or isinstance(
+            viewmat, jax.core.Tracer
+        )
+        use_inl = should_use_inline_meta_3dgs(
+            n_gauss,
+            1,
+            eff_tw,
+            eff_th,
+            sort=True,
+            packed=False,
+            x64=bool(jax.config.jax_enable_x64),
+            use_accutile=True,
+            has_lp=False,
+            is_padded_call=is_padded,
+            return_det_perm=False,
+            return_compact_vis=False,
+            coalesced_emit=None,
+        )
+        proj_kw["skip_culled_writes"] = True
+        proj_kw["tile_count_spec"] = (eff_ts, eff_tw, eff_th, use_inl)
+        proj_kw["skip_soa_when_aos"] = use_fused_aos
+        proj_out = _proj_sh_fn(
+            means_planar,
+            qso_packed,
+            colors_packed,
+            viewmat,
+            K,
+            width,
+            height,
+            **proj_kw,
+        )
+        radii, means2d, depths, conics, opacities, colors_or_aos = proj_out[:6]
+        if len(proj_out) > 6:
+            precomputed_counts = (proj_out[6], use_inl)
+    else:
+        radii, means2d, depths, conics, opacities, colors_or_aos = _proj_sh_fn(
+            means_planar,
+            qso_packed,
+            colors_packed,
+            viewmat,
+            K,
+            width,
+            height,
+            **proj_kw,
+        )
     colors = colors_or_aos
     packed_aos = colors_or_aos if use_fused_aos else None
     can_skip_tail = not bool(jax.config.jax_enable_x64)
     bg = None if background is None else jnp.asarray(background, dtype=jnp.float32).reshape(1, 3)
+    isect_extra: dict[str, Any] = (
+        {
+            "_coalesced_emit": None,
+            "_precomputed_counts": precomputed_counts,
+            "_packed_aos": packed_aos,
+        }
+        if backend == "pallas"
+        else {"_coalesced_emit": True}
+    )
 
     if tile_size == 8:
         # HiGS two-level macro-tile pipeline: coarse 16x16 isect/sort + 4-warp 8x8 sub-tile culling
-        mw = (width + 15) // 16
-        mh = (height + 15) // 16
         _, isect_ids, flatten_ids, pair_count = isect_tiles(
             means2d,
             radii,
             depths,
             16,
-            mw,
-            mh,
+            eff_tw,
+            eff_th,
             sort=True,
             packed=False,
             conics=conics,
             opacities=opacities,
             _skip_tail=can_skip_tail,
             _return_pair_count=True,
-            _coalesced_emit=True,
+            **isect_extra,
         )
-        macro_offsets = isect_offset_encode(isect_ids, 1, mw, mh, _pair_count=pair_count)
+        macro_offsets = isect_offset_encode(isect_ids, 1, eff_tw, eff_th, _pair_count=pair_count)
         return _macro16_fn(
             means2d,
             conics,
@@ -230,24 +283,22 @@ def _infer_gpu_pipeline(
             packed_aos=packed_aos,
         )
 
-    tw = (width + tile_size - 1) // tile_size
-    th = (height + tile_size - 1) // tile_size
     _, isect_ids, flatten_ids, pair_count = isect_tiles(
         means2d,
         radii,
         depths,
         tile_size,
-        tw,
-        th,
+        eff_tw,
+        eff_th,
         sort=True,
         packed=False,
         conics=conics,
         opacities=opacities,
         _skip_tail=can_skip_tail,
         _return_pair_count=True,
-        _coalesced_emit=True,
+        **isect_extra,
     )
-    offsets = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pair_count)
+    offsets = isect_offset_encode(isect_ids, 1, eff_tw, eff_th, _pair_count=pair_count)
 
     if output_rgbt_f16:
         return _rgbt_f16_fn(

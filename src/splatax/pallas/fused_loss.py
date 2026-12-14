@@ -24,8 +24,12 @@ from ._mgpu import (
     _ptx_cp_async_commit,
     _ptx_cp_async_wait_all,
     _ptx_ld_shared_f32,
+    _ptx_ld_shared_v2_f32,
+    _ptx_ld_shared_v4_f32,
     _ptx_rcp_approx,
     _ptx_st_shared_f32,
+    _ptx_st_shared_v2_f32,
+    _ptx_st_shared_v4_f32,
     _smem_addr_u32,
     _smem_base_u32,
     mgpu_call,
@@ -52,7 +56,10 @@ _TAPS = 2 * _RADIUS + 1  # 11
 _TILE_W, _TILE_H = 32, 16
 _STAT_W, _STAT_H = _TILE_W + 2 * _RADIUS, _TILE_H + 2 * _RADIUS  # 42, 26
 _IMAGE_W, _IMAGE_H = _STAT_W + 2 * _RADIUS, _STAT_H + 2 * _RADIUS  # 52, 36
-_BLUR_STRIDE = _TILE_W + 1  # 33 (bank-conflict padded)
+_IMAGE_STRIDE = _IMAGE_W + 2  # 54 = 27*2 (8B aligned + odd f2 stride -> conflict-free LDS.64)
+_STAT_STRIDE = _STAT_W + 1  # 43 (odd float4 stride -> conflict-free LDS.128/STS.128)
+_XY_STRIDE = _STAT_W  # 42 = 21*2 (8B aligned + odd f2 stride -> conflict-free STS.64)
+_BLUR_STRIDE = _TILE_W + 1  # 33 (odd float4 stride -> conflict-free LDS.128/STS.128)
 _THREADS = 256
 _WARPS = _THREADS // 32  # 8
 _ROW_SUMS = 6
@@ -71,18 +78,24 @@ def _single_pass_fused_loss_pallas(
     """Single-pass 256-thread 32x16 SMEM-resident L1+SSIM forward loss and image gradient."""
     gx_tiles = cdiv(width, _TILE_W)
     gy_tiles = cdiv(height, _TILE_H)
-    image_size = _IMAGE_H * _IMAGE_W  # 1872
-    stat_pad_h = ((_STAT_H + _COLUMN_SUMS - 1) // _COLUMN_SUMS) * _COLUMN_SUMS  # 30
-    stat_size = stat_pad_h * _STAT_W + 4  # 1264 (+4 floats lets tid 252..255 write branchlessly)
-    rsum_size = _IMAGE_H * _STAT_W  # 1512
-    blur_size = _STAT_H * _BLUR_STRIDE  # 858
-    first_elems = max(2 * image_size, 3 * stat_size)  # 3792 (15.17 KB)
-    second_elems = max(5 * rsum_size, 3 * blur_size)  # 7560 (30.24 KB)
+    # Packed single 48 KB SMEM workspace (48,752 B <= 49,152 B -> 2 CTAs/SM on 100 KB SMEM)
+    # using 16B-aligned float4 AoS planes to cut SMEM MIO instructions ~2.5x via LDS.128/STS.128:
+    # - s_first (4476 f32 = 17,904 B, 16B-aligned):
+    #     Stages 1-3: 2 image planes of 36 x 54 f32 (3888 f32)
+    #     Stages 4-5: (26 * 43 + 1) float4(p0, p1, p2, 0) (4476 f32; last slot = branchless scratch)
+    # - s_second (7704 f32 = 30,816 B, 16B-aligned):
+    #     Stages 2-4: 36 * 43 float4(x, x^2, y, y^2) (6192 f32) + 36 * 42 f32 xy (1512 f32)
+    #     Stages 5-6: 26 * 33 float4(b0, b1, b2, 0) (3432 f32)
+    # - s_wl: 8 warp loss accumulators (32 B)
+    image_size = _IMAGE_H * _IMAGE_STRIDE  # 1944 (8B aligned)
+    stat_f4_slots = _STAT_H * _STAT_STRIDE + 1  # 1119 (slot 1118 = branchless scratch)
+    rsum_f4_floats = _IMAGE_H * _STAT_STRIDE * 4  # 6192 (16B aligned)
+    rsum_xy_floats = _IMAGE_H * _XY_STRIDE  # 1512
+    blur_f4_floats = _STAT_H * _BLUR_STRIDE * 4  # 3432
+    first_elems = max(2 * image_size, stat_f4_slots * 4)  # 4476 (17,904 B, mult of 4)
+    second_elems = max(rsum_f4_floats + rsum_xy_floats, blur_f4_floats)  # 7704 (30,816 B)
+    total_smem_elems = first_elems + second_elems + _WARPS  # 12188 (48,752 B <= 48 KB)
 
-    row_groups = _STAT_W // _ROW_SUMS  # 7
-    n_rsum_tasks = _IMAGE_H * row_groups  # 252 <= 256
-    blur_groups = _TILE_W // _ROW_PARTIALS  # 8
-    n_blur_tasks = _STAT_H * blur_groups  # 208 <= 256
     copy_rows = _THREADS // _IMAGE_W  # 4
     copy_threads = copy_rows * _IMAGE_W  # 208
 
@@ -90,7 +103,7 @@ def _single_pass_fused_loss_pallas(
     l1_scale_py = 0.8 / float(width * height * 3)
     inv_size_py = 1.0 / float(width * height * 3)
 
-    def kernel(p_ref, t_ref, loss_ref, grad_ref, first_sm, second_sm, wloss_sm):
+    def kernel(p_ref, t_ref, loss_ref, grad_ref, work_sm):
         # 2D L2-friendly snake tiling across (gy_tiles, gx_tiles) maximizes 20-row halo reuse.
         by_arg, bx_arg = mgpu_planar_snake_2d(mgpu_program_id(0), gy_tiles, gx_tiles, tile_width=8)
 
@@ -101,14 +114,12 @@ def _single_pass_fused_loss_pallas(
                 _REF_WO,
                 _REF_WO,
                 _REF_RW,
-                _REF_RW,
-                _REF_RW,
                 plgpu.Layout.WG_SPLAT,
                 plgpu.Layout.WG_SPLAT,
             ),
             return_type=(),
         )
-        def _run_loss(ctx, pr, tr, loss_r, gr, s_first, s_second, s_wl, bx_fa, by_fa):
+        def _run_loss(ctx, pr, tr, loss_r, gr, s_work, bx_fa, by_fa):
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
@@ -146,17 +157,17 @@ def _single_pass_fused_loss_pallas(
             c_u8s = arith.constant(f32, 1.0 / 255.0)
             gauss_c = [arith.constant(f32, g) for g in _GAUSS]
 
-            # 32-bit SMEM base addresses: eliminates 64-bit %rd address regs & add.s64!
-            b_first = _smem_base_u32(s_first)
-            b_second = _smem_base_u32(s_second)
-            b_wl = _smem_base_u32(s_wl)
+            # 32-bit 16B-aligned SMEM base addresses inside single packed workspace.
+            b_first = _smem_base_u32(s_work)
+            b_second = arith.addi(b_first, arith.constant(i32, first_elems * 4))
+            b_xy = arith.addi(b_second, arith.constant(i32, rsum_f4_floats * 4))
+            b_wl = arith.addi(b_first, arith.constant(i32, (first_elems + second_elems) * 4))
             c_img_w = arith.constant(i32, _IMAGE_W)
-            c_stat_w = arith.constant(i32, _STAT_W)
+            c_img_s = arith.constant(i32, _IMAGE_STRIDE)
+            c_stat_s = arith.constant(i32, _STAT_STRIDE)
+            c_xy_s = arith.constant(i32, _XY_STRIDE)
             c_bstride = arith.constant(i32, _BLUR_STRIDE)
             img_plane_b = image_size * 4
-            rsum_plane_b = rsum_size * 4
-            stat_plane_b = stat_size * 4
-            blur_plane_b = blur_size * 4
 
             def _emit_copy_tiles(c_val: ir.Value) -> None:
                 do_copy = arith.cmpi(
@@ -191,7 +202,7 @@ def _single_pass_fused_loss_pallas(
                         p_i64 = arith.extsi(i64, p_safe)
                         sz_i32 = arith.select(in_xy, c4_i32, c0_i32)
                         s_addr = _smem_addr_u32(
-                            b_first, arith.addi(arith.muli(r_v, c_img_w), col_ld)
+                            b_first, arith.addi(arith.muli(r_v, c_img_s), col_ld)
                         )
                         _ptx_cp_async_4_u32(s_addr, pr, p_i64, sz_i32)
                         if uint8_target:
@@ -213,6 +224,95 @@ def _single_pass_fused_loss_pallas(
             # Prefetch channel 0 before entering the 3-channel loop.
             _emit_copy_tiles(c0_i32)
 
+            # Hoist Stage 2 (warp-per-col-group), Stage 4 (warp-aligned 32+10), Stage 5 (warp-per-cg).
+            is_w7 = arith.cmpi(arith.CmpIPredicate.eq, warp_i32, arith.constant(i32, 7))
+            do_252 = arith.cmpi(arith.CmpIPredicate.ult, tid_i32, arith.constant(i32, 252))
+            s2_cg = arith.select(is_w7, arith.shrui(lane_i32, c2_i32), warp_i32)
+            s2_row = arith.select(
+                is_w7,
+                arith.addi(arith.constant(i32, 32), arith.andi(lane_i32, c3_i32)),
+                lane_i32,
+            )
+            s2_col = arith.muli(s2_cg, arith.constant(i32, _ROW_SUMS))
+            s2_in_addr = _smem_addr_u32(b_first, arith.addi(arith.muli(s2_row, c_img_s), s2_col))
+            s2_f4_addr = _smem_addr_u32(
+                b_second, arith.addi(arith.muli(s2_row, c_stat_s), s2_col), 4
+            )
+            s2_xy_addr = _smem_addr_u32(b_xy, arith.addi(arith.muli(s2_row, c_xy_s), s2_col))
+
+            is_hi_w = arith.cmpi(arith.CmpIPredicate.uge, warp_i32, arith.constant(i32, 6))
+            sub_rg = arith.divui(lane_i32, arith.constant(i32, 10))
+            sub_col = arith.subi(lane_i32, arith.muli(sub_rg, arith.constant(i32, 10)))
+            stat_rg = arith.select(
+                is_hi_w,
+                arith.addi(
+                    arith.muli(arith.subi(warp_i32, arith.constant(i32, 6)), c3_i32), sub_rg
+                ),
+                warp_i32,
+            )
+            stat_col = arith.select(is_hi_w, arith.addi(arith.constant(i32, 32), sub_col), lane_i32)
+            active_st = arith.select(
+                is_hi_w,
+                arith.cmpi(arith.CmpIPredicate.ult, lane_i32, arith.constant(i32, 30)),
+                arith.constant(ir.IntegerType.get_signless(1), 1),
+            )
+            stat_row = arith.muli(stat_rg, arith.constant(i32, _COLUMN_SUMS))
+            st_f4_off = arith.addi(arith.muli(stat_row, c_stat_s), stat_col)
+            st_xy_off = arith.addi(arith.muli(stat_row, c_xy_s), stat_col)
+            st_lt25 = arith.andi(
+                active_st, arith.cmpi(arith.CmpIPredicate.slt, stat_row, arith.constant(i32, 25))
+            )
+            s_f4_in_raw = _smem_addr_u32(b_second, st_f4_off, 4)
+            s_f4_in = arith.select(active_st, s_f4_in_raw, b_second)
+            s_f4_in_hi = arith.select(st_lt25, s_f4_in_raw, b_second)
+            s_xy_in_raw = _smem_addr_u32(b_xy, st_xy_off)
+            s_xy_in = arith.select(active_st, s_xy_in_raw, b_xy)
+            s_xy_in_hi = arith.select(st_lt25, s_xy_in_raw, b_xy)
+
+            gx_st = arith.addi(x0, arith.subi(stat_col, arith.constant(i32, _RADIUS)))
+            in_x_st = arith.andi(
+                active_st,
+                arith.andi(
+                    arith.cmpi(arith.CmpIPredicate.sge, gx_st, c0_i32),
+                    arith.cmpi(arith.CmpIPredicate.slt, gx_st, c_w),
+                ),
+            )
+            in_cx_st = arith.andi(
+                arith.cmpi(arith.CmpIPredicate.sge, stat_col, arith.constant(i32, _RADIUS)),
+                arith.cmpi(
+                    arith.CmpIPredicate.slt,
+                    stat_col,
+                    arith.constant(i32, _RADIUS + _TILE_W),
+                ),
+            )
+            s_st_scratch = _smem_addr_u32(b_first, arith.constant(i32, _STAT_H * _STAT_STRIDE), 4)
+            s_st_out_base = _smem_addr_u32(b_first, st_f4_off, 4)
+            s_st_out_r0 = arith.select(active_st, s_st_out_base, s_st_scratch)
+
+            # Stage 5: 8 warps = 8 col-groups (col = warp * 4), lane 0..25 = blur_row (0 conflicts).
+            do_blur = arith.cmpi(arith.CmpIPredicate.ult, lane_i32, arith.constant(i32, _STAT_H))
+            blur_col = arith.muli(warp_i32, arith.constant(i32, _ROW_PARTIALS))
+            s5_in_addr = _smem_addr_u32(
+                b_first, arith.addi(arith.muli(lane_i32, c_stat_s), blur_col), 4
+            )
+            s5_out_addr = _smem_addr_u32(
+                b_second, arith.addi(arith.muli(lane_i32, c_bstride), blur_col), 4
+            )
+
+            # Stage 3 & Stage 6 output coordinates.
+            out_col = lane_i32
+            out_row = arith.muli(warp_i32, arith.constant(i32, _COLUMN_PARTIALS))
+            s_pix = _smem_addr_u32(
+                b_first,
+                arith.addi(
+                    arith.muli(arith.addi(out_row, arith.constant(i32, 2 * _RADIUS)), c_img_s),
+                    arith.addi(out_col, arith.constant(i32, 2 * _RADIUS)),
+                ),
+            )
+            s6_in_addr = _smem_addr_u32(
+                b_second, arith.addi(arith.muli(out_row, c_bstride), out_col), 4
+            )
+
             ch_loop = scf.ForOp(c0_i32, c3_i32, c1_i32, [c0_f32])
             with ir.InsertionPoint(ch_loop.body):
                 c_ch = ch_loop.induction_variable
@@ -222,114 +322,69 @@ def _single_pass_fused_loss_pallas(
                 _ptx_cp_async_wait_all()
                 gpu_d.barrier()
 
-                # 2. Horizontal sums (36 x 42): 252 tasks, single-pass with 32-bit SMEM imm offsets.
-                do_252 = arith.cmpi(
-                    arith.CmpIPredicate.ult, tid_i32, arith.constant(i32, n_rsum_tasks)
-                )
+                # 2. Horizontal sums (36 x 42): 16 LDS.64 + 6 STS.128 + 3 STS.64 (vs 32+30 scalar).
                 if_rsum = scf.IfOp(do_252)
                 with ir.InsertionPoint(if_rsum.then_block):
-                    c_rg = arith.constant(i32, row_groups)
-                    sum_row = arith.divui(tid_i32, c_rg)
-                    sum_col = arith.muli(
-                        arith.subi(tid_i32, arith.muli(sum_row, c_rg)),
-                        arith.constant(i32, _ROW_SUMS),
-                    )
-                    s_in = _smem_addr_u32(
-                        b_first, arith.addi(arith.muli(sum_row, c_img_w), sum_col)
-                    )
-                    s_out = _smem_addr_u32(
-                        b_second, arith.addi(arith.muli(sum_row, c_stat_w), sum_col)
-                    )
                     rsums = [[c0_f32] * _ROW_SUMS for _ in range(5)]
-                    for i in range(_ROW_SUMS + _TAPS - 1):
-                        av = _ptx_ld_shared_f32(s_in, i * 4)
-                        bv = _ptx_ld_shared_f32(s_in, img_plane_b + i * 4)
-                        a2 = arith.mulf(av, av)
-                        b2 = arith.mulf(bv, bv)
-                        ab = arith.mulf(av, bv)
-                        for o in range(_ROW_SUMS):
-                            tap = i - o
-                            if 0 <= tap < _TAPS:
-                                w = gauss_c[tap]
-                                rsums[0][o] = math_d.fma(av, w, rsums[0][o])
-                                rsums[1][o] = math_d.fma(a2, w, rsums[1][o])
-                                rsums[2][o] = math_d.fma(bv, w, rsums[2][o])
-                                rsums[3][o] = math_d.fma(b2, w, rsums[3][o])
-                                rsums[4][o] = math_d.fma(ab, w, rsums[4][o])
+                    for k in range((_ROW_SUMS + _TAPS - 1) // 2):
+                        av0, av1 = _ptx_ld_shared_v2_f32(s2_in_addr, (2 * k) * 4)
+                        bv0, bv1 = _ptx_ld_shared_v2_f32(s2_in_addr, img_plane_b + (2 * k) * 4)
+                        for sub, (av, bv) in enumerate(((av0, bv0), (av1, bv1))):
+                            i = 2 * k + sub
+                            a2 = arith.mulf(av, av)
+                            b2 = arith.mulf(bv, bv)
+                            ab = arith.mulf(av, bv)
+                            for o in range(_ROW_SUMS):
+                                tap = i - o
+                                if 0 <= tap < _TAPS:
+                                    w = gauss_c[tap]
+                                    rsums[0][o] = math_d.fma(av, w, rsums[0][o])
+                                    rsums[1][o] = math_d.fma(a2, w, rsums[1][o])
+                                    rsums[2][o] = math_d.fma(bv, w, rsums[2][o])
+                                    rsums[3][o] = math_d.fma(b2, w, rsums[3][o])
+                                    rsums[4][o] = math_d.fma(ab, w, rsums[4][o])
                     for o in range(_ROW_SUMS):
-                        for q in range(5):
-                            _ptx_st_shared_f32(rsums[q][o], s_out, q * rsum_plane_b + o * 4)
+                        _ptx_st_shared_v4_f32(
+                            rsums[0][o],
+                            rsums[1][o],
+                            rsums[2][o],
+                            rsums[3][o],
+                            s2_f4_addr,
+                            o * 16,
+                        )
+                    for k in range(_ROW_SUMS // 2):
+                        _ptx_st_shared_v2_f32(
+                            rsums[4][2 * k], rsums[4][2 * k + 1], s2_xy_addr, (2 * k) * 4
+                        )
                     scf.yield_([])
 
                 # 3. Save only output-tile pixels before s_first is overwritten by partials.
-                out_col = lane_i32
-                out_row = arith.muli(warp_i32, arith.constant(i32, _COLUMN_PARTIALS))
-                s_pix = _smem_addr_u32(
-                    b_first,
-                    arith.addi(
-                        arith.muli(arith.addi(out_row, arith.constant(i32, 2 * _RADIUS)), c_img_w),
-                        arith.addi(out_col, arith.constant(i32, 2 * _RADIUS)),
-                    ),
-                )
                 out_pix_a = [
-                    _ptx_ld_shared_f32(s_pix, r * _IMAGE_W * 4) for r in range(_COLUMN_PARTIALS)
+                    _ptx_ld_shared_f32(s_pix, r * _IMAGE_STRIDE * 4)
+                    for r in range(_COLUMN_PARTIALS)
                 ]
                 out_pix_b = [
-                    _ptx_ld_shared_f32(s_pix, img_plane_b + r * _IMAGE_W * 4)
+                    _ptx_ld_shared_f32(s_pix, img_plane_b + r * _IMAGE_STRIDE * 4)
                     for r in range(_COLUMN_PARTIALS)
                 ]
 
                 gpu_d.barrier()
 
-                # 4. Vertical window stats + streaming SSIM partials & loss (100% branchless!).
-                stat_rg = arith.divui(tid_i32, c_stat_w)
-                stat_col = arith.subi(tid_i32, arith.muli(stat_rg, c_stat_w))
-                stat_row = arith.muli(stat_rg, arith.constant(i32, _COLUMN_SUMS))
-                st_off = arith.addi(arith.muli(stat_row, c_stat_w), stat_col)
-                s_st_in_raw = _smem_addr_u32(b_second, st_off)
-                s_st_in = arith.select(do_252, s_st_in_raw, b_second)
-                s_st_in_hi = arith.select(
-                    arith.andi(
-                        do_252,
-                        arith.cmpi(arith.CmpIPredicate.slt, stat_row, arith.constant(i32, 25)),
-                    ),
-                    s_st_in_raw,
-                    b_second,
-                )
-                gx_st = arith.addi(x0, arith.subi(stat_col, arith.constant(i32, _RADIUS)))
-                in_x_st = arith.andi(
-                    do_252,
-                    arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sge, gx_st, c0_i32),
-                        arith.cmpi(arith.CmpIPredicate.slt, gx_st, c_w),
-                    ),
-                )
-                in_cx_st = arith.andi(
-                    arith.cmpi(arith.CmpIPredicate.sge, stat_col, arith.constant(i32, _RADIUS)),
-                    arith.cmpi(
-                        arith.CmpIPredicate.slt,
-                        stat_col,
-                        arith.constant(i32, _RADIUS + _TILE_W),
-                    ),
-                )
-                s_st_out = arith.select(
-                    do_252,
-                    _smem_addr_u32(b_first, st_off),
-                    _smem_addr_u32(
-                        b_first, arith.addi(arith.constant(i32, _STAT_H * _STAT_W), stat_col)
-                    ),
-                )
+                # 4. Vertical stats + partials: 15 LDS.128 + 15 LDS.32 + 5 STS.128 (vs 75+15!).
                 sums = [[c0_f32] * _COLUMN_SUMS for _ in range(5)]
                 loss_st = loss_acc
                 for i in range(_COLUMN_SUMS + _TAPS - 1):
-                    row_b_off = i * _STAT_W * 4
-                    s_ptr_i = s_st_in if i < _TAPS else s_st_in_hi
-                    for q in range(5):
-                        val_q = _ptx_ld_shared_f32(s_ptr_i, q * rsum_plane_b + row_b_off)
-                        for r in range(_COLUMN_SUMS):
-                            tap = i - r
-                            if 0 <= tap < _TAPS:
-                                sums[q][r] = math_d.fma(val_q, gauss_c[tap], sums[q][r])
+                    s_f4_p = s_f4_in if i < _TAPS else s_f4_in_hi
+                    s_xy_p = s_xy_in if i < _TAPS else s_xy_in_hi
+                    v0, v1, v2, v3 = _ptx_ld_shared_v4_f32(s_f4_p, i * _STAT_STRIDE * 16)
+                    v4 = _ptx_ld_shared_f32(s_xy_p, i * _XY_STRIDE * 4)
+                    vals = (v0, v1, v2, v3, v4)
+                    for r in range(_COLUMN_SUMS):
+                        tap = i - r
+                        if 0 <= tap < _TAPS:
+                            w = gauss_c[tap]
+                            for q in range(5):
+                                sums[q][r] = math_d.fma(vals[q], w, sums[q][r])
                     r_done = i - (_TAPS - 1)
                     if r_done >= 0:
                         r = r_done
@@ -397,43 +452,33 @@ def _single_pass_fused_loss_pallas(
                         )
                         pix_loss = arith.mulf(c02_f32, arith.subf(c1_f32, ssim_v))
                         loss_st = arith.addf(loss_st, arith.select(in_center, pix_loss, c0_f32))
-                        r_b_off = r * _STAT_W * 4
-                        _ptx_st_shared_f32(arith.select(in_im, p0_raw, c0_f32), s_st_out, r_b_off)
-                        _ptx_st_shared_f32(
+                        if r == 0:
+                            s_wr_r = s_st_out_r0
+                        else:
+                            s_wr_r = arith.select(
+                                st_lt25,
+                                arith.addi(
+                                    s_st_out_base, arith.constant(i32, r * _STAT_STRIDE * 16)
+                                ),
+                                s_st_scratch,
+                            )
+                        _ptx_st_shared_v4_f32(
+                            arith.select(in_im, p0_raw, c0_f32),
                             arith.select(in_im, p1_raw, c0_f32),
-                            s_st_out,
-                            stat_plane_b + r_b_off,
-                        )
-                        _ptx_st_shared_f32(
                             arith.select(in_im, p2_raw, c0_f32),
-                            s_st_out,
-                            2 * stat_plane_b + r_b_off,
+                            c0_f32,
+                            s_wr_r,
+                            0,
                         )
                 loss_next = loss_st
                 gpu_d.barrier()
 
-                # 5. Horizontal blur of partials (26 x 32 -> 208 tasks in 1 wave).
-                if_blur = scf.IfOp(
-                    arith.cmpi(arith.CmpIPredicate.ult, tid_i32, arith.constant(i32, n_blur_tasks))
-                )
+                # 5. Horizontal blur of partials: 14 LDS.128 + 4 STS.128, 0 bank conflicts!
+                if_blur = scf.IfOp(do_blur)
                 with ir.InsertionPoint(if_blur.then_block):
-                    c_bg = arith.constant(i32, blur_groups)
-                    blur_row = arith.divui(tid_i32, c_bg)
-                    blur_col = arith.muli(
-                        arith.subi(tid_i32, arith.muli(blur_row, c_bg)),
-                        arith.constant(i32, _ROW_PARTIALS),
-                    )
-                    s_p_in = _smem_addr_u32(
-                        b_first, arith.addi(arith.muli(blur_row, c_stat_w), blur_col)
-                    )
-                    s_b_out = _smem_addr_u32(
-                        b_second, arith.addi(arith.muli(blur_row, c_bstride), blur_col)
-                    )
                     bsums = [[c0_f32] * _ROW_PARTIALS for _ in range(3)]
                     for i in range(_ROW_PARTIALS + _TAPS - 1):
-                        p0_v = _ptx_ld_shared_f32(s_p_in, i * 4)
-                        p1_v = _ptx_ld_shared_f32(s_p_in, stat_plane_b + i * 4)
-                        p2_v = _ptx_ld_shared_f32(s_p_in, 2 * stat_plane_b + i * 4)
+                        p0_v, p1_v, p2_v, _ = _ptx_ld_shared_v4_f32(s5_in_addr, i * 16)
                         for o in range(_ROW_PARTIALS):
                             tap = i - o
                             if 0 <= tap < _TAPS:
@@ -442,9 +487,9 @@ def _single_pass_fused_loss_pallas(
                                 bsums[1][o] = math_d.fma(p1_v, w, bsums[1][o])
                                 bsums[2][o] = math_d.fma(p2_v, w, bsums[2][o])
                     for o in range(_ROW_PARTIALS):
-                        _ptx_st_shared_f32(bsums[0][o], s_b_out, o * 4)
-                        _ptx_st_shared_f32(bsums[1][o], s_b_out, blur_plane_b + o * 4)
-                        _ptx_st_shared_f32(bsums[2][o], s_b_out, 2 * blur_plane_b + o * 4)
+                        _ptx_st_shared_v4_f32(
+                            bsums[0][o], bsums[1][o], bsums[2][o], c0_f32, s5_out_addr, o * 16
+                        )
                     scf.yield_([])
                 gpu_d.barrier()
 
@@ -454,18 +499,12 @@ def _single_pass_fused_loss_pallas(
                     _emit_copy_tiles(arith.addi(c_ch, c1_i32))
                     scf.yield_([])
 
-                # 6. Streaming vertical blur of partials (12 unique rows = 36 SMEM loads/thread).
+                # 6. Vertical blur of partials: 12 LDS.128 (0 bank conflicts!) + direct grad store.
                 s0_a = [c0_f32] * _COLUMN_PARTIALS
                 s1_a = [c0_f32] * _COLUMN_PARTIALS
                 s2_a = [c0_f32] * _COLUMN_PARTIALS
-                s_b_in = _smem_addr_u32(
-                    b_second, arith.addi(arith.muli(out_row, c_bstride), out_col)
-                )
                 for i in range(_COLUMN_PARTIALS + _TAPS - 1):
-                    rb_off = i * _BLUR_STRIDE * 4
-                    b0 = _ptx_ld_shared_f32(s_b_in, rb_off)
-                    b1 = _ptx_ld_shared_f32(s_b_in, blur_plane_b + rb_off)
-                    b2 = _ptx_ld_shared_f32(s_b_in, 2 * blur_plane_b + rb_off)
+                    b0, b1, b2, _ = _ptx_ld_shared_v4_f32(s6_in_addr, i * _BLUR_STRIDE * 16)
                     for r in range(_COLUMN_PARTIALS):
                         tap = i - r
                         if 0 <= tap < _TAPS:
@@ -500,11 +539,10 @@ def _single_pass_fused_loss_pallas(
                                 math_d.fma(arith.mulf(c2_f32, av), s1_a[r], s0_a[r]),
                             ),
                         )
-                        g_off = arith.addi(
+                        g_idx = arith.addi(
                             arith.muli(arith.addi(arith.muli(py_out, c_w), px_out), c3_i32), c_ch
                         )
-                        # Keep image grad write-back cached in L2 for immediate rasterize_bwd read.
-                        memref_d.store(g_val, gr, [arith.index_cast(idx_ty, g_off)])
+                        memref_d.store(g_val, gr, [arith.index_cast(idx_ty, g_idx)])
                         scf.yield_([math_d.fma(c08_f32, l1_v, loss_ch_end)])
                     with ir.InsertionPoint(if_wr.else_block):
                         scf.yield_([loss_ch_end])
@@ -532,7 +570,7 @@ def _single_pass_fused_loss_pallas(
                 )
                 scf.yield_([])
 
-        _run_loss(p_ref, t_ref, loss_ref, grad_ref, first_sm, second_sm, wloss_sm, bx_arg, by_arg)
+        _run_loss(p_ref, t_ref, loss_ref, grad_ref, work_sm, bx_arg, by_arg)
 
     loss_tiles, grad = mgpu_call(
         kernel,
@@ -542,11 +580,7 @@ def _single_pass_fused_loss_pallas(
         ),
         grid=(gy_tiles * gx_tiles,),
         uninit_outputs=True,
-        scratch_types=(
-            plgpu.SMEM((first_elems,), jnp.float32),
-            plgpu.SMEM((second_elems,), jnp.float32),
-            plgpu.SMEM((_WARPS,), jnp.float32),
-        ),
+        scratch_types=(plgpu.SMEM((total_smem_elems,), jnp.float32),),
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,

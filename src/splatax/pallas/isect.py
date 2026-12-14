@@ -1317,6 +1317,7 @@ def _count_tiles_pallas(
     ell_m2d_1d: Array | None = None,
     lp_filter_inv_sq: float | None = None,
     inline_meta: bool = False,
+    aos_geom: bool = False,
 ) -> Array:
     block = 256
     has_ell = bool(use_accutile and ell_m2d_1d is not None)
@@ -1335,6 +1336,7 @@ def _count_tiles_pallas(
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
+            i64 = ir.IntegerType.get_signless(64)
             f32 = ir.F32Type.get()
             tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
             bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
@@ -1359,15 +1361,23 @@ def _count_tiles_pallas(
                 )
                 if_vis = scf.IfOp(vis, [i32], has_else=True)
                 with ir.InsertionPoint(if_vis.then_block):
-                    mx = memref_d.load(m2r, [g2])
-                    my = memref_d.load(m2r, [arith.addi(g2, c1_idx)])
+                    if aos_geom:
+                        aos_base = arith.shli(arith.extsi(i64, g_i32), arith.constant(i64, 3))
+                        mx, my, a, b = _ptx_ld_global_v4_f32(m2r, aos_base)
+                        c, opa = _ptx_ld_global_v2_f32(
+                            m2r, arith.addi(aos_base, arith.constant(i64, 4))
+                        )
+                    else:
+                        mx = memref_d.load(m2r, [g2])
+                        my = memref_d.load(m2r, [arith.addi(g2, c1_idx)])
                     c_inv_ts = arith.constant(f32, float(1.0 / tile_size))
                     if use_accutile:
-                        g3 = arith.muli(g_idx, c3_idx)
-                        a = memref_d.load(conr, [g3])
-                        b = memref_d.load(conr, [arith.addi(g3, c1_idx)])
-                        c = memref_d.load(conr, [arith.addi(g3, c2_idx)])
-                        opa = memref_d.load(opar, [g_idx])
+                        if not aos_geom:
+                            g3 = arith.muli(g_idx, c3_idx)
+                            a = memref_d.load(conr, [g3])
+                            b = memref_d.load(conr, [arith.addi(g3, c1_idx)])
+                            c = memref_d.load(conr, [arith.addi(g3, c2_idx)])
+                            opa = memref_d.load(opar, [g_idx])
                         if not has_ell and not has_lp:
                             scf.yield_(
                                 [
@@ -1733,6 +1743,7 @@ def _emit_tiles_pallas(
     ell_m2d_1d: Array | None = None,
     lp_filter_inv_sq: float | None = None,
     inline_meta: bool = False,
+    aos_geom: bool = False,
 ) -> tuple[Array, Array]:
     block = 256
     warps = block // 32
@@ -1771,6 +1782,7 @@ def _emit_tiles_pallas(
         idx_ty = ir.IndexType.get()
         i16 = ir.IntegerType.get_signless(16)
         i32 = ir.IntegerType.get_signless(32)
+        i64 = ir.IntegerType.get_signless(64)
         f32 = ir.F32Type.get()
         c0_i32 = arith.constant(i32, 0)
         c1_i32 = arith.constant(i32, 1)
@@ -1849,14 +1861,20 @@ def _emit_tiles_pallas(
             prefix = _prefix_for_fid(flat_id)
             flat_idx = arith.index_cast(idx_ty, flat_id)
             f2 = arith.muli(flat_idx, c2_idx)
-            mx = memref_d.load(m2r, [f2])
-            my = memref_d.load(m2r, [arith.addi(f2, c1_idx)])
+            if aos_geom:
+                aos_base = arith.shli(arith.extsi(i64, flat_id), arith.constant(i64, 3))
+                mx, my, a, b = _ptx_ld_global_v4_f32(m2r, aos_base)
+                c, opa = _ptx_ld_global_v2_f32(m2r, arith.addi(aos_base, arith.constant(i64, 4)))
+            else:
+                mx = memref_d.load(m2r, [f2])
+                my = memref_d.load(m2r, [arith.addi(f2, c1_idx)])
             if use_accutile:
-                f3 = arith.muli(flat_idx, c3_idx)
-                a = memref_d.load(conr, [f3])
-                b = memref_d.load(conr, [arith.addi(f3, c1_idx)])
-                c = memref_d.load(conr, [arith.addi(f3, c2_idx)])
-                opa = memref_d.load(opar, [flat_idx])
+                if not aos_geom:
+                    f3 = arith.muli(flat_idx, c3_idx)
+                    a = memref_d.load(conr, [f3])
+                    b = memref_d.load(conr, [arith.addi(f3, c1_idx)])
+                    c = memref_d.load(conr, [arith.addi(f3, c2_idx)])
+                    opa = memref_d.load(opar, [flat_idx])
                 emx = memref_d.load(em2r, [f2]) if has_ell else mx
                 emy = memref_d.load(em2r, [arith.addi(f2, c1_idx)]) if has_ell else my
                 clip_b = (
@@ -2071,14 +2089,22 @@ def _emit_tiles_pallas(
                 b_pref = _prefix_for_fid(b_fid)
                 b_fidx = arith.index_cast(idx_ty, b_fid)
                 b_f2 = arith.muli(b_fidx, c2_idx)
-                b_mx = memref_d.load(m2r, [b_f2])
-                b_my = memref_d.load(m2r, [arith.addi(b_f2, c1_idx)])
+                if aos_geom:
+                    b_aos = arith.shli(arith.extsi(i64, b_fid), arith.constant(i64, 3))
+                    b_mx, b_my, b_a, b_b = _ptx_ld_global_v4_f32(m2r, b_aos)
+                    b_c, b_opa = _ptx_ld_global_v2_f32(
+                        m2r, arith.addi(b_aos, arith.constant(i64, 4))
+                    )
+                else:
+                    b_mx = memref_d.load(m2r, [b_f2])
+                    b_my = memref_d.load(m2r, [arith.addi(b_f2, c1_idx)])
                 if use_accutile:
-                    b_f3 = arith.muli(b_fidx, c3_idx)
-                    b_a = memref_d.load(conr, [b_f3])
-                    b_b = memref_d.load(conr, [arith.addi(b_f3, c1_idx)])
-                    b_c = memref_d.load(conr, [arith.addi(b_f3, c2_idx)])
-                    b_opa = memref_d.load(opar, [b_fidx])
+                    if not aos_geom:
+                        b_f3 = arith.muli(b_fidx, c3_idx)
+                        b_a = memref_d.load(conr, [b_f3])
+                        b_b = memref_d.load(conr, [arith.addi(b_f3, c1_idx)])
+                        b_c = memref_d.load(conr, [arith.addi(b_f3, c2_idx)])
+                        b_opa = memref_d.load(opar, [b_fidx])
                     b_emx = memref_d.load(em2r, [b_f2]) if has_ell else b_mx
                     b_emy = memref_d.load(em2r, [arith.addi(b_f2, c1_idx)]) if has_ell else b_my
                     b_clip = (
@@ -6234,6 +6260,7 @@ def isect_tiles_pallas(
     ell_means2d: Array | None = None,
     lp_filter_inv_sq: float | None = None,
     precomputed_counts: tuple[Array, bool] | None = None,
+    packed_aos: Array | None = None,
 ):
     """Pallas Mosaic GPU tile intersection matching isect_tiles_cute semantics 1:1.
 
@@ -6281,19 +6308,28 @@ def isect_tiles_pallas(
         if (packed and n_images is not None)
         else (1 if packed else max(n_entries // max(n_gauss_per_img, 1), 1))
     )
-    use_accutile = conics is not None and opacities is not None
+    use_aos_geom = bool(packed_aos is not None and ell_means2d is None)
+    use_accutile = (conics is not None and opacities is not None) or use_aos_geom
     tile_n_bits = bits_for_count(tile_width * tile_height)
     num_tile_keys = max(n_imgs_total << tile_n_bits, 1)
 
-    m2d_1d = means2d.astype(jnp.float32).reshape(-1)
+    if use_aos_geom:
+        assert packed_aos is not None
+        m2d_1d = packed_aos.astype(jnp.float32).reshape(-1)
+        con_1d = jnp.zeros((1,), jnp.float32)
+        opa_1d = jnp.zeros((1,), jnp.float32)
+    else:
+        m2d_1d = means2d.astype(jnp.float32).reshape(-1)
+        con_1d = (
+            conics.astype(jnp.float32).reshape(-1) if use_accutile else jnp.zeros((1,), jnp.float32)
+        )
+        opa_1d = (
+            opacities.astype(jnp.float32).reshape(-1)
+            if use_accutile
+            else jnp.zeros((1,), jnp.float32)
+        )
     rad_1d = radii.astype(jnp.int32).reshape(-1)
     dep_1d = depths.astype(jnp.float32).reshape(-1)
-    con_1d = (
-        conics.astype(jnp.float32).reshape(-1) if use_accutile else jnp.zeros((1,), jnp.float32)
-    )
-    opa_1d = (
-        opacities.astype(jnp.float32).reshape(-1) if use_accutile else jnp.zeros((1,), jnp.float32)
-    )
     img_1d = (
         image_ids.astype(jnp.int32).reshape(-1)
         if (packed and image_ids is not None)
@@ -6356,6 +6392,7 @@ def isect_tiles_pallas(
             ell_m2d_1d=ell_m2d_1d,
             lp_filter_inv_sq=lp_filter_inv_sq,
             inline_meta=use_inline_meta,
+            aos_geom=use_aos_geom,
         )
 
     def _plain_counts() -> Array:
@@ -6502,6 +6539,7 @@ def isect_tiles_pallas(
         ell_m2d_1d=ell_m2d_1d,
         lp_filter_inv_sq=lp_filter_inv_sq,
         inline_meta=use_inline_meta,
+        aos_geom=use_aos_geom,
     )
 
     want_perm = return_det_perm and use_depth_first

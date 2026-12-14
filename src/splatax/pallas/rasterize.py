@@ -648,12 +648,21 @@ def _pack_aos_3dgs_pallas(
     )(m2d_1d, con_1d, col_1d, opa_1d, ord_arg, cnt_arg, rad_arg, *sh_args)
 
 
-def _store_rgb_warp_grads(grads: list[ir.Value], lane: ir.Value, row_u32: ir.Value) -> None:
-    """Reduce 9 (RGB) or 11 (RGB+absgrad) warp fields and store ``[k, field, warp]``."""
+def _store_rgb_warp_grads(
+    grads: list[ir.Value], lane: ir.Value, row_base_u32: ir.Value, warp: ir.Value
+) -> None:
+    """Reduce 9 (RGB) or 11 (RGB+absgrad) warp fields and store ``[k, field, warp]``.
+
+    Fields ``>= 8`` rotate their warp slot by ``(warp + 1) & 3`` so field 8/9/10 never
+    collide on the same SMEM bank as field 0/1/2 (eliminates 2-way STS bank conflicts).
+    """
     n_f = len(grads)
     assert n_f in (9, 11)
     i32 = ir.IntegerType.get_signless(32)
     zero = arith.constant(i32, 0)
+    one = arith.constant(i32, 1)
+    two = arith.constant(i32, 2)
+    three = arith.constant(i32, 3)
     # Pair fields by lane bit at each step. For 9 fields: 9→5→3→2→1 (12 shfl).
     # For 11 fields: 11→6→3→2→1 (13 shfl).
     level = grads
@@ -674,16 +683,17 @@ def _store_rgb_warp_grads(grads: list[ir.Value], lane: ir.Value, row_u32: ir.Val
         level = merged
     value = arith.addf(level[0], _shfl_bfly(level[0], 1))
 
-    two = arith.constant(i32, 2)
-    first = arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane, arith.constant(i32, 3)), zero)
+    first = arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane, three), zero)
+    w_rot = arith.andi(arith.addi(warp, one), three)
     if n_f == 9:
-        # Lanes 0,4,...,28 write fields 0..7. Only lane 2 writes the replicated tail.
+        # Lanes 0,4,...,28 write fields 0..7. Only lane 2 writes the replicated tail (field 8).
         extra = arith.cmpi(arith.CmpIPredicate.eq, lane, two)
         if_st = scf.IfOp(arith.ori(first, extra))
         with ir.InsertionPoint(if_st.then_block):
             field = arith.select(extra, arith.constant(i32, 8), arith.shrui(lane, two))
-            # [candidate, field, warp]: successive fields are 16 bytes apart.
-            _ptx_st_shared_f32(value, _smem_addr_u32(row_u32, field, elem_shift=4))
+            w_slot = arith.select(extra, w_rot, warp)
+            slot_i32 = arith.ori(arith.shli(field, two), w_slot)
+            _ptx_st_shared_f32(value, _smem_addr_u32(row_base_u32, slot_i32))
             scf.yield_([])
     else:
         # Lanes 0,4,...,28 hold fields {0,1,3,4,5,6,8,9} = q + (q>>2) + ((q>>1)&1).
@@ -696,7 +706,7 @@ def _store_rgb_warp_grads(grads: list[ir.Value], lane: ir.Value, row_u32: ir.Val
         with ir.InsertionPoint(if_st.then_block):
             q = arith.shrui(lane, two)
             b4 = arith.shrui(q, two)
-            b3 = arith.andi(arith.shrui(q, arith.constant(i32, 1)), arith.constant(i32, 1))
+            b3 = arith.andi(arith.shrui(q, one), one)
             f_first = arith.addi(arith.addi(q, b4), b3)
             f_extra = arith.select(
                 l10,
@@ -704,7 +714,10 @@ def _store_rgb_warp_grads(grads: list[ir.Value], lane: ir.Value, row_u32: ir.Val
                 arith.select(l18, arith.constant(i32, 7), two),
             )
             field = arith.select(first, f_first, f_extra)
-            _ptx_st_shared_f32(value, _smem_addr_u32(row_u32, field, elem_shift=4))
+            is_hi = arith.cmpi(arith.CmpIPredicate.uge, field, arith.constant(i32, 8))
+            w_slot = arith.select(is_hi, w_rot, warp)
+            slot_i32 = arith.ori(arith.shli(field, two), w_slot)
+            _ptx_st_shared_f32(value, _smem_addr_u32(row_base_u32, slot_i32))
             scf.yield_([])
 
 
@@ -1759,6 +1772,7 @@ def _backward_3dgs_pallas_fused(
                                     pair_rgb = _ld_cols() if scalar_back else None
                                     dx = arith.subf(mx, px_f)
                                     half_c0 = arith.mulf(c05_f32, c0_attr)
+                                    half_c2 = arith.mulf(c05_f32, c2_attr)
                                     dy0 = arith.subf(my, py0_f)
 
                                     any_p = c0_i1
@@ -1782,7 +1796,7 @@ def _backward_3dgs_pallas_fused(
                                                 else arith.subf(dy0, arith.constant(f32, 4.0))
                                             )
                                             half_tyy = arith.mulf(
-                                                arith.mulf(c05_f32, c2_attr),
+                                                half_c2,
                                                 arith.mulf(dy_p, dy_p),
                                             )
                                             c1_dy = arith.mulf(c1_attr, dy_p)
@@ -1862,9 +1876,7 @@ def _backward_3dgs_pallas_fused(
                                                     c_max_alpha,
                                                 )
                                                 va_m = arith.select(unclamped, va_term, c0_f32)
-                                                v_sigma = arith.mulf(
-                                                    cm1_f32, arith.mulf(ra_p, va_m)
-                                                )
+                                                v_sigma = arith.negf(arith.mulf(ra_p, va_m))
                                                 vx = arith.mulf(v_sigma, dx)
                                                 vy = arith.mulf(v_sigma, dy_p)
                                                 if compute_absgrad:
@@ -2011,13 +2023,11 @@ def _backward_3dgs_pallas_fused(
                                 grads_out = p_out[3 + 2 * back_dim :]
 
                                 if scalar_back:
-                                    row = arith.addi(
+                                    row_base = _smem_addr_u32(
+                                        b_grad,
                                         arith.muli(k_i32, arith.constant(i32, 4 * grad_stride)),
-                                        warp,
                                     )
-                                    _store_rgb_warp_grads(
-                                        grads_out, lane, _smem_addr_u32(b_grad, row)
-                                    )
+                                    _store_rgb_warp_grads(grads_out, lane, row_base, warp)
                                 else:
                                     _mlir_warp_reduce_store_packed(
                                         any_p_w,
@@ -2114,10 +2124,11 @@ def _backward_3dgs_pallas_fused(
 
                                     def _sum_4w(f_idx: int) -> ir.Value:
                                         if scalar_back:
-                                            # One aligned load; retain the order ((w0+w1)+w2)+w3.
-                                            # Each (warp, lane) owns its fields during flush, so
-                                            # re-zero in place before the chunk-end AoS barrier.
-                                            acc, *rest = _ptx_ld_shared_v4_f32(sg_lane, f_idx * 16)
+                                            # One aligned load; retain the exact ((w0+w1)+w2)+w3
+                                            # order (fields >= 8 rotate warp slots by +1 mod 4).
+                                            v0, v1, v2, v3 = _ptx_ld_shared_v4_f32(
+                                                sg_lane, f_idx * 16
+                                            )
                                             _ptx_st_shared_v4_f32(
                                                 c0_f32,
                                                 c0_f32,
@@ -2126,7 +2137,11 @@ def _backward_3dgs_pallas_fused(
                                                 sg_lane,
                                                 f_idx * 16,
                                             )
-                                            for v in rest:
+                                            order = (
+                                                (v1, v2, v3, v0) if f_idx >= 8 else (v0, v1, v2, v3)
+                                            )
+                                            acc = order[0]
+                                            for v in order[1:]:
                                                 acc = arith.addf(acc, v)
                                             return acc
                                         acc_v = arith.select(
@@ -3208,14 +3223,14 @@ def _forward_3dgs_pallas_fused(
                                     hit_p = arith.andi(
                                         ok_p, arith.cmpf(arith.CmpFPredicate.OGE, a_p, c_alpha_thr)
                                     )
-                                    next_t = arith.mulf(cur_t, arith.subf(c1_f32, a_p))
+                                    fac = arith.mulf(a_p, cur_t)
+                                    next_t = arith.subf(cur_t, fac)
                                     keep_p = arith.andi(
                                         hit_p, arith.cmpf(arith.CmpFPredicate.OGT, next_t, c_t_thr)
                                     )
                                     n_alive = arith.select(hit_p, keep_p, cur_alive)
                                     if_keep = scf.IfOp(keep_p, ep_tys, has_else=True)
                                     with ir.InsertionPoint(if_keep.then_block):
-                                        fac = arith.mulf(a_p, cur_t)
                                         new_acc = [
                                             math_d.fma(fac, _ld_col(c), cur_acc[c])
                                             for c in range(cdim)

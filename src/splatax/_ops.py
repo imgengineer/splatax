@@ -1116,6 +1116,7 @@ def isect_tiles(
     _ell_means2d: Array | None = None,
     _lp_filter_inv_sq: float | None = None,
     _precomputed_counts: tuple[Array, bool] | None = None,
+    _packed_aos: Array | None = None,
 ):
     """Find the tiles overlapped by each projected Gaussian and sort the intersections.
 
@@ -1220,6 +1221,7 @@ def isect_tiles(
             ell_means2d=_ell_means2d,
             lp_filter_inv_sq=_lp_filter_inv_sq,
             precomputed_counts=_precomputed_counts,
+            packed_aos=_packed_aos,
         )
         comp = None
         if _return_compact_vis:
