@@ -61,8 +61,10 @@ from ._vma import vary_like
 from .rasterize import DetPerm
 
 _EMIT_WCAP = 256
-_COMPACT_DEPTH_MIN = 1_000_000
-_COMPACT_VIS_IDS_MIN = 1_000_000
+# Activate compacted Pallas depth-sort + single-CUDA-Graph inline 3x3 / AoS-SH3 from 128k+
+# buckets (avoids cub::DeviceRadixSortOnesweep breaking the CUDA Graph on 100k-524k scenes).
+_COMPACT_DEPTH_MIN = 131_072
+_COMPACT_VIS_IDS_MIN = 131_072
 
 
 def _accutile_tsm1(tile_size: int) -> float:

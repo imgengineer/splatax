@@ -2618,7 +2618,7 @@ def _forward_3dgs_pallas_fused(
             c0_f32 = arith.constant(f32, 0.0)
             c05_f32 = arith.constant(f32, 0.5)
             c1_f32 = arith.constant(f32, 1.0)
-            c_neg_log2e = arith.constant(f32, float(_NEG_LOG2E))
+            c_neg_half_log2e = arith.constant(f32, float(0.5 * _NEG_LOG2E))
             c_max_alpha = arith.constant(f32, float(MAX_ALPHA))
             c_alpha_thr = arith.constant(f32, float(ALPHA_THRESHOLD))
             c_t_thr = arith.constant(f32, float(TRANSMITTANCE_THRESHOLD))
@@ -3185,37 +3185,30 @@ def _forward_3dgs_pallas_fused(
 
                                     dx = arith.subf(mx_k, px_f)
                                     dy = arith.subf(my_k, py_f)
-                                    q_diag = math_d.fma(
-                                        c0_attr,
-                                        arith.mulf(dx, dx),
-                                        arith.mulf(c2_attr, arith.mulf(dy, dy)),
-                                    )
-                                    sig_p = math_d.fma(
-                                        c1_attr, arith.mulf(dx, dy), arith.mulf(c05_f32, q_diag)
+                                    c1_dy = arith.mulf(c1_attr, dy)
+                                    q_x = arith.addf(math_d.fma(c0_attr, dx, c1_dy), c1_dy)
+                                    q2 = math_d.fma(
+                                        q_x, dx, arith.mulf(c2_attr, arith.mulf(dy, dy))
                                     )
                                     ok_p = arith.andi(
                                         arith.andi(cur_alive, has_k),
-                                        arith.cmpf(arith.CmpFPredicate.OGE, sig_p, c0_f32),
+                                        arith.cmpf(arith.CmpFPredicate.OGE, q2, c0_f32),
                                     )
                                     ra_p = arith.mulf(
-                                        op_attr, _ptx_ex2_approx(arith.mulf(c_neg_log2e, sig_p))
+                                        op_attr, _ptx_ex2_approx(arith.mulf(c_neg_half_log2e, q2))
                                     )
-                                    a_p = arith.select(
-                                        arith.cmpf(arith.CmpFPredicate.OLT, ra_p, c_max_alpha),
-                                        ra_p,
-                                        c_max_alpha,
-                                    )
+                                    a_p = arith.minnumf(ra_p, c_max_alpha)
                                     hit_p = arith.andi(
                                         ok_p, arith.cmpf(arith.CmpFPredicate.OGE, a_p, c_alpha_thr)
                                     )
-                                    next_t = arith.mulf(cur_t, arith.subf(c1_f32, a_p))
+                                    fac = arith.mulf(a_p, cur_t)
+                                    next_t = arith.subf(cur_t, fac)
                                     keep_p = arith.andi(
                                         hit_p, arith.cmpf(arith.CmpFPredicate.OGT, next_t, c_t_thr)
                                     )
                                     n_alive = arith.select(hit_p, keep_p, cur_alive)
                                     if_keep = scf.IfOp(keep_p, ep_tys, has_else=True)
                                     with ir.InsertionPoint(if_keep.then_block):
-                                        fac = arith.mulf(a_p, cur_t)
                                         new_acc = [
                                             math_d.fma(fac, _ld_col(c), cur_acc[c])
                                             for c in range(cdim)

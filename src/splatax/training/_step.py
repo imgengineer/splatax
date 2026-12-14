@@ -451,10 +451,17 @@ def build_compiled_train_step(
                         )
                     else:
                         loss = loss + scale_reg * jnp.mean(sc_for_loss)
-                # [pairs required, overflowed]: the Trainer sizes the pair arena from these.
+                # [pairs required, overflowed, loss_f32_bits]: single 12B D2H readout.
+                loss_bits = jax.lax.bitcast_convert_type(
+                    jax.lax.stop_gradient(loss).astype(jnp.float32), jnp.int32
+                )
                 isect_stat = jnp.stack(
-                    [info["max_isects_required"], info["isect_overflow"]]
-                ).astype(jnp.int32)
+                    [
+                        info["max_isects_required"].astype(jnp.int32),
+                        info["isect_overflow"].astype(jnp.int32),
+                        loss_bits,
+                    ]
+                )
                 return loss, (
                     info["radii"],
                     isect_stat,
@@ -695,9 +702,16 @@ def build_compiled_train_step(
                     )
                 else:
                     loss = loss + scale_reg * scale_reg_loss(p_dict["scales"])
-            # [pairs required, overflowed]: the Trainer sizes the pair arena from these.
-            isect_stat = jnp.stack([info["max_isects_required"], info["isect_overflow"]]).astype(
-                jnp.int32
+            # [pairs required, overflowed, loss_f32_bits]: single 12B D2H readout.
+            loss_bits = jax.lax.bitcast_convert_type(
+                jax.lax.stop_gradient(loss).astype(jnp.float32), jnp.int32
+            )
+            isect_stat = jnp.stack(
+                [
+                    info["max_isects_required"].astype(jnp.int32),
+                    info["isect_overflow"].astype(jnp.int32),
+                    loss_bits,
+                ]
             )
             return loss, (info["radii"], isect_stat)
 

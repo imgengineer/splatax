@@ -12,7 +12,6 @@ from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
-from .._math import _fixed_order_sum
 from ._mgpu import (
     _REF_RO,
     _REF_RW,
@@ -58,6 +57,62 @@ _ROW_SUMS = 6
 _COLUMN_SUMS = 5
 _ROW_PARTIALS = 4
 _COLUMN_PARTIALS = 2
+
+
+def _fixed_order_sum_pallas(vals_1d: Array) -> Array:
+    """Single-CTA bit-exact reproducible sum over a 1D FP32 tile-loss array."""
+    n = int(vals_1d.shape[0])
+    if n <= 1:
+        return vals_1d.reshape(1) if n == 1 else jnp.zeros((1,), dtype=jnp.float32)
+
+    def kernel(in_ref, out_ref, wsum_sm):
+        @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_WO, _REF_RW), return_type=())
+        def _run_sum(ctx, ir_in, ir_out, s_w):
+            del ctx
+            idx_ty = ir.IndexType.get()
+            i32 = ir.IntegerType.get_signless(32)
+            f32 = ir.F32Type.get()
+            tid = gpu_d.thread_id(gpu_d.Dimension.x)
+            tid_i32 = arith.index_cast(i32, tid)
+            warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
+            lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
+            c0_i32 = arith.constant(i32, 0)
+            c0_f32 = arith.constant(f32, 0.0)
+            c_n = arith.constant(i32, n)
+            c_step = arith.constant(i32, 256)
+            b_sw = _smem_base_u32(s_w)
+
+            loop = scf.ForOp(tid_i32, c_n, c_step, [c0_f32])
+            with ir.InsertionPoint(loop.body):
+                i_v = loop.induction_variable
+                v = memref_d.load(ir_in, [arith.index_cast(idx_ty, i_v)])
+                scf.yield_([arith.addf(loop.inner_iter_args[0], v)])
+            w_acc = _mlir_warp_sum_f32(loop.results[0])
+            if_l0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, lane_i32, c0_i32))
+            with ir.InsertionPoint(if_l0.then_block):
+                _ptx_st_shared_f32(w_acc, _smem_addr_u32(b_sw, warp_i32))
+                scf.yield_([])
+            gpu_d.barrier()
+            if_t0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
+            with ir.InsertionPoint(if_t0.then_block):
+                tot = _ptx_ld_shared_f32(b_sw, 0)
+                for w in range(1, 8):
+                    tot = arith.addf(tot, _ptx_ld_shared_f32(b_sw, w * 4))
+                memref_d.store(tot, ir_out, [arith.constant(idx_ty, 0)])
+                scf.yield_([])
+
+        _run_sum(in_ref, out_ref, wsum_sm)
+
+    return mgpu_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((1,), jnp.float32),
+        grid=(1,),
+        uninit_outputs=True,
+        scratch_types=(plgpu.SMEM((8,), jnp.float32),),
+        num_threads=2,
+        pdl_wait=True,
+        pdl_launch=True,
+    )(vals_1d)
 
 
 def _single_pass_fused_loss_pallas(
@@ -550,7 +605,7 @@ def _single_pass_fused_loss_pallas(
         pdl_wait=True,
         pdl_launch=True,
     )(pred_1d, tgt_1d)
-    return _fixed_order_sum(loss_tiles, axis=0).reshape(1), grad
+    return _fixed_order_sum_pallas(loss_tiles), grad
 
 
 def fused_loss_and_grad_pallas(prediction: Array, target: Array) -> tuple[Array, Array]:

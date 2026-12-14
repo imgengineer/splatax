@@ -1372,7 +1372,6 @@ def _backward_2dgs_pallas_fused(
             c0_f32 = arith.constant(f32, 0.0)
             c05_f32 = arith.constant(f32, 0.5)
             c1_f32 = arith.constant(f32, 1.0)
-            cm1_f32 = arith.constant(f32, -1.0)
             c2_f32 = arith.constant(f32, 2.0)
             c_neg_log2e = arith.constant(f32, float(_NEG_LOG2E))
             c_max_alpha = arith.constant(f32, float(MAX_ALPHA))
@@ -1458,6 +1457,7 @@ def _backward_2dgs_pallas_fused(
             pix_vrs: list[list[ir.Value]] = []
             pix_awz: list[ir.Value] = []
             pix_vd: list[ir.Value] = []
+            reuse_b_swz = bool(distloss and not has_bg)
             n_va = 1 if has_alpha_grad else 0
             n_vn = 3 if has_normal_grad else 0
             n_dl = 2 if distloss else 0
@@ -1831,7 +1831,7 @@ def _backward_2dgs_pallas_fused(
 
                 # Carry: [base_step, (cur_buf if use_aos), T0, T1, *buf0, *buf1, *(bn), *(dl)]
                 n_nor_st = 6 if has_normal_grad else 0
-                n_dl_st = 6 if distloss else 0
+                n_dl_st = (4 if reuse_b_swz else 6) if distloss else 0
                 st_f_cnt = 2 + 2 * cdim + n_nor_st + n_dl_st
                 seg_top = (
                     arith.minsi(block_max_last, arith.subi(seg_end, c1_i32))
@@ -1856,7 +1856,12 @@ def _backward_2dgs_pallas_fused(
                         )
                         lpix0 = arith.ori(arith.shli(ly0_loc, arith.constant(i32, 4)), lx_loc)
                         lpix1 = arith.addi(lpix0, arith.constant(i32, 16))
-                        p_in_cnt = 1 + cdim + (3 if has_normal_grad else 0) + (3 if distloss else 0)
+                        p_in_cnt = (
+                            1
+                            + cdim
+                            + (3 if has_normal_grad else 0)
+                            + ((2 if reuse_b_swz else 3) if distloss else 0)
+                        )
                         p_res: list[list[ir.Value]] = []
                         for p, (pix_p, lpix_p) in enumerate(((pix0_idx, lpix0), (pix1_idx, lpix1))):
                             need_ck = arith.andi(
@@ -1940,7 +1945,7 @@ def _backward_2dgs_pallas_fused(
                                     ibd = arith.mulf(
                                         c2_f32, arith.subf(arith.subf(od, ck_dist), cross)
                                     )
-                                    idl = [isw, iswz, ibd]
+                                    idl = [isw, ibd] if reuse_b_swz else [isw, iswz, ibd]
                                 scf.yield_([ck_t, *ib, *ibn, *idl])
                             with ir.InsertionPoint(if_cp.else_block):
                                 scf.yield_([pix_tfs[p], *([c0_f32] * (p_in_cnt - 1))])
@@ -1957,16 +1962,26 @@ def _backward_2dgs_pallas_fused(
                             init_floats.extend(p_res[1][pi : pi + 3])
                             pi += 3
                         if distloss:
-                            init_floats.extend(
-                                [
-                                    p_res[0][pi],
-                                    p_res[1][pi],
-                                    p_res[0][pi + 1],
-                                    p_res[1][pi + 1],
-                                    p_res[0][pi + 2],
-                                    p_res[1][pi + 2],
-                                ]
-                            )
+                            if reuse_b_swz:
+                                init_floats.extend(
+                                    [
+                                        p_res[0][pi],
+                                        p_res[1][pi],
+                                        p_res[0][pi + 1],
+                                        p_res[1][pi + 1],
+                                    ]
+                                )
+                            else:
+                                init_floats.extend(
+                                    [
+                                        p_res[0][pi],
+                                        p_res[1][pi],
+                                        p_res[0][pi + 1],
+                                        p_res[1][pi + 1],
+                                        p_res[0][pi + 2],
+                                        p_res[1][pi + 2],
+                                    ]
+                                )
                     else:
                         init_floats = [pix_tfs[0], pix_tfs[1], *([c0_f32] * (st_f_cnt - 2))]
                     if use_aos:
@@ -2303,8 +2318,12 @@ def _backward_2dgs_pallas_fused(
                                         bn_pair = [[], []]
                                     if distloss:
                                         sw_pair = [k_st[off_s], k_st[off_s + 1]]
-                                        swz_pair = [k_st[off_s + 2], k_st[off_s + 3]]
-                                        bd_pair = [k_st[off_s + 4], k_st[off_s + 5]]
+                                        if reuse_b_swz:
+                                            swz_pair = [b_pair[0][cdim - 1], b_pair[1][cdim - 1]]
+                                            bd_pair = [k_st[off_s + 2], k_st[off_s + 3]]
+                                        else:
+                                            swz_pair = [k_st[off_s + 2], k_st[off_s + 3]]
+                                            bd_pair = [k_st[off_s + 4], k_st[off_s + 5]]
                                     else:
                                         sw_pair = [c0_f32, c0_f32]
                                         swz_pair = [c0_f32, c0_f32]
@@ -2362,7 +2381,7 @@ def _backward_2dgs_pallas_fused(
                                             * (
                                                 cdim
                                                 + (3 if has_normal_grad else 0)
-                                                + (3 if distloss else 0)
+                                                + ((2 if reuse_b_swz else 3) if distloss else 0)
                                                 + n_pfac
                                             )
                                         ),
@@ -2404,11 +2423,7 @@ def _backward_2dgs_pallas_fused(
                                         )
                                         vis = _ptx_ex2_approx(arith.mulf(c_neg_log2e, sig))
                                         raw_a = arith.mulf(op, vis)
-                                        alpha = arith.select(
-                                            arith.cmpf(arith.CmpFPredicate.OLT, raw_a, c_max_alpha),
-                                            raw_a,
-                                            c_max_alpha,
-                                        )
+                                        alpha = arith.minnumf(raw_a, c_max_alpha)
                                         hit_p = arith.andi(
                                             arith.andi(
                                                 arith.cmpi(
@@ -2428,23 +2443,11 @@ def _backward_2dgs_pallas_fused(
                                         if_hit = scf.IfOp(hit_p, pix_state_tys, has_else=True)
                                         with ir.InsertionPoint(if_hit.then_block):
                                             one_m_a = arith.subf(c1_f32, alpha)
-                                            denom = arith.select(
-                                                arith.cmpf(
-                                                    arith.CmpFPredicate.OGT,
-                                                    c_min_oma,
-                                                    one_m_a,
-                                                ),
-                                                c_min_oma,
-                                                one_m_a,
-                                            )
+                                            denom = arith.maxnumf(c_min_oma, one_m_a)
                                             ra = _ptx_rcp_approx(denom)
                                             t_b = arith.mulf(cur_t, ra)
                                             fac = arith.mulf(alpha, t_b)
-                                            va_t = (
-                                                arith.mulf(_get_tfva(p), ra)
-                                                if need_tf_vabg
-                                                else c0_f32
-                                            )
+                                            va_num = _get_tfva(p) if need_tf_vabg else c0_f32
 
                                             buf_new: list[ir.Value] = []
                                             z_g = c0_f32
@@ -2452,13 +2455,10 @@ def _backward_2dgs_pallas_fused(
                                                 cc = _ld_attr(15 + c)
                                                 if distloss and c == cdim - 1:
                                                     z_g = cc
-                                                va_t = math_d.fma(
-                                                    arith.subf(
-                                                        arith.mulf(cc, t_b),
-                                                        arith.mulf(cur_b[c], ra),
-                                                    ),
+                                                va_num = math_d.fma(
+                                                    math_d.fma(cc, cur_t, arith.negf(cur_b[c])),
                                                     pix_vrs[p][c],
-                                                    va_t,
+                                                    va_num,
                                                 )
                                                 buf_new.append(math_d.fma(cc, fac, cur_b[c]))
 
@@ -2466,13 +2466,12 @@ def _backward_2dgs_pallas_fused(
                                                 bn_new: list[ir.Value] = []
                                                 for j in range(3):
                                                     nj = _ld_attr(12 + j)
-                                                    va_t = math_d.fma(
-                                                        arith.subf(
-                                                            arith.mulf(nj, t_b),
-                                                            arith.mulf(cur_bn[j], ra),
+                                                    va_num = math_d.fma(
+                                                        math_d.fma(
+                                                            nj, cur_t, arith.negf(cur_bn[j])
                                                         ),
                                                         pix_vns[p][j],
-                                                        va_t,
+                                                        va_num,
                                                     )
                                                     bn_new.append(math_d.fma(nj, fac, cur_bn[j]))
                                             else:
@@ -2503,30 +2502,34 @@ def _backward_2dgs_pallas_fused(
                                                     c2_f32,
                                                     arith.mulf(fac, arith.subf(pref_w, cur_sw)),
                                                 )
-                                                va_t = math_d.fma(
+                                                va_num = math_d.fma(
                                                     vd_p,
-                                                    arith.subf(
-                                                        arith.mulf(t_b, dD_dw),
-                                                        arith.mulf(ra, cur_bd),
-                                                    ),
-                                                    va_t,
+                                                    math_d.fma(cur_t, dD_dw, arith.negf(cur_bd)),
+                                                    va_num,
                                                 )
                                                 dz_out = [arith.mulf(vd_p, dD_dz)]
-                                                dl_new = [
-                                                    arith.addf(cur_sw, fac),
-                                                    math_d.fma(fac, z_g, cur_swz),
-                                                    math_d.fma(fac, dD_dw, cur_bd),
-                                                ]
+                                                sw_new = arith.addf(cur_sw, fac)
+                                                bd_new = math_d.fma(fac, dD_dw, cur_bd)
+                                                dl_new = (
+                                                    [sw_new, bd_new]
+                                                    if reuse_b_swz
+                                                    else [
+                                                        sw_new,
+                                                        math_d.fma(fac, z_g, cur_swz),
+                                                        bd_new,
+                                                    ]
+                                                )
                                             else:
                                                 dz_out = []
                                                 dl_new = []
 
+                                            va_t = arith.mulf(va_num, ra)
                                             unclamped = arith.cmpf(
                                                 arith.CmpFPredicate.OLE, raw_a, c_max_alpha
                                             )
                                             va_m = arith.select(unclamped, va_t, c0_f32)
                                             gop_p = arith.mulf(vis, va_m)
-                                            v_sigma = arith.mulf(cm1_f32, arith.mulf(raw_a, va_m))
+                                            v_sigma = arith.negf(arith.mulf(raw_a, va_m))
                                             u3d_p = arith.andi(unclamped, use_3d)
                                             if_u3d = scf.IfOp(u3d_p, [f32] * 5, has_else=True)
                                             with ir.InsertionPoint(if_u3d.then_block):
@@ -2579,7 +2582,11 @@ def _backward_2dgs_pallas_fused(
                                                 ]
                                             )
                                         with ir.InsertionPoint(if_hit.else_block):
-                                            dl_v = [cur_sw, cur_swz, cur_bd] if distloss else []
+                                            dl_v = (
+                                                ([cur_sw, cur_bd] if reuse_b_swz else [cur_sw, cur_swz, cur_bd])
+                                                if distloss
+                                                else []
+                                            )
                                             scf.yield_(
                                                 [
                                                     c0_i1,
@@ -2604,9 +2611,13 @@ def _backward_2dgs_pallas_fused(
                                             ri_p += 3
                                         if distloss:
                                             sw_pair[p] = pr[ri_p]
-                                            swz_pair[p] = pr[ri_p + 1]
-                                            bd_pair[p] = pr[ri_p + 2]
-                                            ri_p += 3
+                                            if reuse_b_swz:
+                                                bd_pair[p] = pr[ri_p + 1]
+                                                ri_p += 2
+                                            else:
+                                                swz_pair[p] = pr[ri_p + 1]
+                                                bd_pair[p] = pr[ri_p + 2]
+                                                ri_p += 3
                                         pmx_r, pmy_r, gop_r = pr[ri_p], pr[ri_p + 1], pr[ri_p + 2]
                                         g_mx_acc = pmx_r if p == 0 else arith.addf(g_mx_acc, pmx_r)
                                         g_my_acc = pmy_r if p == 0 else arith.addf(g_my_acc, pmy_r)
@@ -2628,14 +2639,18 @@ def _backward_2dgs_pallas_fused(
 
                                     bn_out = [*bn_pair[0], *bn_pair[1]] if has_normal_grad else []
                                     dl_out = (
-                                        [
-                                            sw_pair[0],
-                                            sw_pair[1],
-                                            swz_pair[0],
-                                            swz_pair[1],
-                                            bd_pair[0],
-                                            bd_pair[1],
-                                        ]
+                                        (
+                                            [sw_pair[0], sw_pair[1], bd_pair[0], bd_pair[1]]
+                                            if reuse_b_swz
+                                            else [
+                                                sw_pair[0],
+                                                sw_pair[1],
+                                                swz_pair[0],
+                                                swz_pair[1],
+                                                bd_pair[0],
+                                                bd_pair[1],
+                                            ]
+                                        )
                                         if distloss
                                         else []
                                     )

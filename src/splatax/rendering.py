@@ -143,6 +143,73 @@ def render_mode_has_only_color(mode: RenderMode) -> bool:
     return not render_mode_has_depth_channel(mode) and render_mode_has_color(mode)
 
 
+def _analytic_inv_4x4(m: Array) -> Array:
+    """Closed-form cofactor inverse of batched ``[..., 4, 4]`` matrices.
+
+    Avoids cuSOLVER ``lu``/``trsm`` calls that fragment XLA CUDA Graphs when inverting
+    camera ``viewmats`` inside single-graph 2DGS training steps.
+    """
+    m00, m01, m02, m03 = m[..., 0, 0], m[..., 0, 1], m[..., 0, 2], m[..., 0, 3]
+    m10, m11, m12, m13 = m[..., 1, 0], m[..., 1, 1], m[..., 1, 2], m[..., 1, 3]
+    m20, m21, m22, m23 = m[..., 2, 0], m[..., 2, 1], m[..., 2, 2], m[..., 2, 3]
+    m30, m31, m32, m33 = m[..., 3, 0], m[..., 3, 1], m[..., 3, 2], m[..., 3, 3]
+
+    # 2x2 sub-determinants of rows (2, 3) and rows (0, 1)
+    s0 = m00 * m11 - m10 * m01
+    s1 = m00 * m12 - m10 * m02
+    s2 = m00 * m13 - m10 * m03
+    s3 = m01 * m12 - m11 * m02
+    s4 = m01 * m13 - m11 * m03
+    s5 = m02 * m13 - m12 * m03
+
+    c5 = m22 * m33 - m32 * m23
+    c4 = m21 * m33 - m31 * m23
+    c3 = m21 * m32 - m31 * m22
+    c2 = m20 * m33 - m30 * m23
+    c1 = m20 * m32 - m30 * m22
+    c0 = m20 * m31 - m30 * m21
+
+    inv_det = 1.0 / (s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0)
+
+    r0 = jnp.stack(
+        [
+            (m11 * c5 - m12 * c4 + m13 * c3) * inv_det,
+            (-m01 * c5 + m02 * c4 - m03 * c3) * inv_det,
+            (m31 * s5 - m32 * s4 + m33 * s3) * inv_det,
+            (-m21 * s5 + m22 * s4 - m23 * s3) * inv_det,
+        ],
+        axis=-1,
+    )
+    r1 = jnp.stack(
+        [
+            (-m10 * c5 + m12 * c2 - m13 * c1) * inv_det,
+            (m00 * c5 - m02 * c2 + m03 * c1) * inv_det,
+            (-m30 * s5 + m32 * s2 - m33 * s1) * inv_det,
+            (m20 * s5 - m22 * s2 + m23 * s1) * inv_det,
+        ],
+        axis=-1,
+    )
+    r2 = jnp.stack(
+        [
+            (m10 * c4 - m11 * c2 + m13 * c0) * inv_det,
+            (-m00 * c4 + m01 * c2 - m03 * c0) * inv_det,
+            (m30 * s4 - m31 * s2 + m33 * s0) * inv_det,
+            (-m20 * s4 + m21 * s2 - m23 * s0) * inv_det,
+        ],
+        axis=-1,
+    )
+    r3 = jnp.stack(
+        [
+            (-m10 * c3 + m11 * c1 - m12 * c0) * inv_det,
+            (m00 * c3 - m01 * c1 + m02 * c0) * inv_det,
+            (-m30 * s3 + m31 * s1 - m32 * s0) * inv_det,
+            (m20 * s3 - m21 * s1 + m22 * s0) * inv_det,
+        ],
+        axis=-1,
+    )
+    return jnp.stack([r0, r1, r2, r3], axis=-2)
+
+
 def _resolve_tile_size(tile_size: int | None, with_eval3d: bool, width: int, height: int) -> int:
     if tile_size is not None:
         return tile_size
@@ -1768,23 +1835,58 @@ def rasterization_2dgs(
         _skip_median=bool(_skip_median and depth_mode != "median"),
     )
 
+    raw_render_colors = render_colors
     if has_exp_depth:
-        depth_ch = render_colors[..., -1:] / jnp.maximum(render_alphas, 1e-10)
+        depth_ch = raw_render_colors[..., -1:] / jnp.maximum(render_alphas, 1e-10)
         render_colors = (
-            jnp.concatenate([render_colors[..., :-1], depth_ch], axis=-1) if has_color else depth_ch
+            jnp.concatenate([raw_render_colors[..., :-1], depth_ch], axis=-1)
+            if has_color
+            else depth_ch
         )
 
-    camtoworlds = jnp.linalg.inv(viewmats)
+    camtoworlds = _analytic_inv_4x4(viewmats)
     render_normals_from_depth = None
     if has_depth and has_color:
-        depth_for_norm = render_median if depth_mode == "median" else render_colors[..., -1:]
-        render_normals_from_depth = depth_to_normal(depth_for_norm, camtoworlds, Ks)
+        if use_pallas_2d and raw_render_colors.dtype == jnp.float32:
+            from .pallas.post_process import depth_to_normal_pallas
+
+            if depth_mode == "median":
+                render_normals_from_depth = depth_to_normal_pallas(
+                    render_median, camtoworlds, Ks
+                )
+            else:
+                render_normals_from_depth = depth_to_normal_pallas(
+                    raw_render_colors[..., -1:],
+                    camtoworlds,
+                    Ks,
+                    alphas=render_alphas,
+                    div_alpha=has_exp_depth,
+                )
+        else:
+            depth_for_norm = render_median if depth_mode == "median" else render_colors[..., -1:]
+            render_normals_from_depth = depth_to_normal(depth_for_norm, camtoworlds, Ks)
         if render_normals_from_depth.ndim > 3 and render_normals_from_depth.shape[0] == 1:
             render_normals_from_depth = render_normals_from_depth[0]
 
-    # Rotate camera-space rendered normals to world space
-    render_normals = jnp.einsum(
-        "...cij,...chwj->...chwi", camtoworlds[..., :3, :3], render_normals_cam
+    # Rotate camera-space rendered normals to world space via elementwise 3x3 matvec
+    # (avoids XLA lowering einsum to padded GEMM kernels in both fwd and bwd).
+    rot_c2w = camtoworlds[..., :3, :3]
+    nx_c = render_normals_cam[..., 0]
+    ny_c = render_normals_cam[..., 1]
+    nz_c = render_normals_cam[..., 2]
+    render_normals = jnp.stack(
+        [
+            rot_c2w[..., 0, 0][..., None, None] * nx_c
+            + rot_c2w[..., 0, 1][..., None, None] * ny_c
+            + rot_c2w[..., 0, 2][..., None, None] * nz_c,
+            rot_c2w[..., 1, 0][..., None, None] * nx_c
+            + rot_c2w[..., 1, 1][..., None, None] * ny_c
+            + rot_c2w[..., 1, 2][..., None, None] * nz_c,
+            rot_c2w[..., 2, 0][..., None, None] * nx_c
+            + rot_c2w[..., 2, 1][..., None, None] * ny_c
+            + rot_c2w[..., 2, 2][..., None, None] * nz_c,
+        ],
+        axis=-1,
     )
 
     meta_isect_ids, meta_flatten_ids = _finalize_isect_meta(
