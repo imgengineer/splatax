@@ -152,18 +152,29 @@ def _infer_gpu_pipeline(
     sh_compressed: tuple[Array, Array] | None = None,
     output_rgbt_f16: bool = False,
 ):
+    _proj_sh_fn: Any
+    _macro16_fn: Any
+    _rgbt_f16_fn: Any
     if backend == "pallas":
         from splatax.pallas.inference_fused import (
-            infer_proj_sh_pallas as _proj_sh_fn,
-            infer_rasterize_macro16_pallas as _macro16_fn,
-            infer_rasterize_rgbt_f16_pallas as _rgbt_f16_fn,
+            infer_proj_sh_pallas,
+            infer_rasterize_macro16_pallas,
+            infer_rasterize_rgbt_f16_pallas,
         )
+
+        _proj_sh_fn = infer_proj_sh_pallas
+        _macro16_fn = infer_rasterize_macro16_pallas
+        _rgbt_f16_fn = infer_rasterize_rgbt_f16_pallas
     else:
         from splatax.kernels.inference_fused import (
-            infer_proj_sh_cute as _proj_sh_fn,
-            infer_rasterize_macro16_cute as _macro16_fn,
-            infer_rasterize_rgbt_f16_cute as _rgbt_f16_fn,
+            infer_proj_sh_cute,
+            infer_rasterize_macro16_cute,
+            infer_rasterize_rgbt_f16_cute,
         )
+
+        _proj_sh_fn = infer_proj_sh_cute
+        _macro16_fn = infer_rasterize_macro16_cute
+        _rgbt_f16_fn = infer_rasterize_rgbt_f16_cute
 
     color_mode = _resolve_color_mode(scene_sh_degree, sh_compression_mode)
     comp = sh_compressed

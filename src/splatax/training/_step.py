@@ -231,6 +231,8 @@ def build_compiled_train_step(
             image_ids = camera_ids = depth_points = depth_values = None
             extra_render_kw = {}
 
+        from .._ops import _use_pallas
+
         use_fused_2dgs_geom = (
             is_2dgs
             and need_2d_geom
@@ -238,6 +240,7 @@ def build_compiled_train_step(
             and c == 1
             and depth_m == 0
             and fused6_backend == "pallas"
+            and _use_pallas(jnp.float32)
         )
         if is_2dgs:
             extra_render_kw["_skip_median"] = True
