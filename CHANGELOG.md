@@ -8,6 +8,27 @@
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-14
+
+### 性能优化
+- **P0：2DGS 发射均衡、单图几何损失、推理 LPT/SMEM 与持久化基数排序**：
+  - 在 `_emit_tiles_pallas` 中将大高斯（`cnt >= 32`）拆分至独立 warp-per-Gaussian 通道（首波次 SM-first 无原子分配 + 尾部动态 work-stealing），将 2DGS 发射 SM 负载不均衡由 `10.86×` 降至 `1.01×`（`365 → 55 μs`）。
+  - 在 `utils.py` 中以解析 4×4 仿射余子式求逆替代 `jnp.linalg.inv(viewmats)`（消除 14 次 `cuSOLVER` 调用与 CUDA Graph 断裂），新增精确 FP32 相机空间 `depth_to_normal_cam`，消除 `_step.py` 中的 `lax.cond` 图切分，并将 2DGS 法线+畸变损失与反向梯度融合为 `fused_2dgs_geom_loss_pallas`（`19.8 μs`；`2dgs_bonsai` 由 `2.801 ms` 降至 `2.142 ms/步`，`+30.75%`，收敛为 `55/55` 单图）。
+  - 为 `infer_rasterize_macro16_pallas` 与 `infer_rasterize_rgbt_f16_pallas` 新增 LPT 瓦片调度与 16B 分离 SMEM 平面（`s_p0` / `s_p1` 搭配 `ld.shared.v2`，SMEM 读冲突 `7.36M → 1.48M`，占用率 `88.6% → 97.8%`）。
+  - 将 OneSweep 基数排序 scatter 改造为持久化固定网格（`4×SM` CTAs 配合 `mbarrier` 失效复用），`infer_garden` 双遍排序由 `194.9 μs` 降至 `81.2 μs`。
+- **P1：融合损失 16B AoS 向量化、3DGS/2DGS 光栅化反向微架构调优与融合推理 `proj+isect`**：
+  - `fused_l1_ssim_loss`：将 SMEM 打包为 `<= 48 KB` 的 16B 对齐 `float4` AoS 平面（`_STAT_STRIDE=43`、`_BLUR_STRIDE=33`），启用 `LDS.128/STS.128/LDS.64/STS.64` 与 `_ptx_st_shared_v2_f32`（bank 冲突降 `5.2×`，FMA 占比 `35.7% → 41.4%`；`garden` `105.1 → 97.0 μs`，`bonsai` `132.4 → 119.2 μs`）。
+  - 3DGS 前/反向光栅化：在 `_store_rgb_warp_grads` 中对 `field >= 8` 按 `(warp+1)&3` 轮转槽位（在 `_sum_4w` 中保持精确累加顺序，SMEM 写冲突降 `37×`：`4.80M → 0.13M`），外提 `half_c2`/`negf`/`fac` 复用。
+  - 2DGS 前/反向光栅化：将逐像素颜色与法线反向累加器折叠为 2 个标量点积，在非 `absgrad` 路径将 `g_den_3d` 延迟至 Warp 1 flush，将 `s_cof` 9→12 对齐以启用 `LDS.128/STS.128`，并以 `REDG.F32x2` 向量化 `g_col` 刷出（寄存器 `109 → 92`，`5 CTAs/SM`，NCU `1105.4 → 892.2 μs` / `1.24×`；`2dgs_bonsai` 降至 `1.967 ms` 均值，跌破 `2.0 ms`）。
+  - 压缩推理 `proj+isect` 管线：将 AccuTile `tile_count_spec` 与 `inline_meta` 融合进 `infer_proj_sh_pallas`，在 `return_aos=True` 时跳过被剔除原语及冗余 SoA/`radii` 写入并按需计算 SH3 基函数（`block=128`），`isect_tiles_pallas` 以单 32B 扇区读取 `packed_aos`（`infer_proj_sh` DRAM 写降 `5.57×`：`251.7 → 45.2 MB`，`301.9 → 137.9 μs`；消除 `_count_tiles`；`_emit_tiles` `92.1 → 38.1 μs`；RTX 5090 32B YCoCg `ts=16` 下 `infer_garden_32b` 达 **`0.69 ms` / `1,448 FPS`**，`infer_bonsai_32b` 达 **`0.39 ms` / `2,598 FPS`**）。
+
+### 修复
+- **CPU 回退守卫与 `mypy` 静态类型**：在 `src/splatax/training/_step.py` 中为 `use_fused_2dgs_geom` 增加 `_use_pallas(jnp.float32)` 守卫，修复 CPU 平台下（如 `JAX_PLATFORMS=cpu`）测试误入 Mosaic GPU 融合几何损失核函数导致的 `ValueError`；在 `src/splatax/experimental/render/functional/gaussian_inference.py` 中显式声明条件分支后端函数类型为 `Any`，修复 `mypy` `[assignment]` 报错。
+
+### 文档与基准评测
+- 刷新 `v0.1.5` 在同一台空闲 RTX 5090 上对照 `gsplat 1.6.0` 的完整 70 组默认 `float32` Mip-NeRF 360 评测报告（覆盖 `README.md`、`README_EN.md`、`docs/eval.md`、`docs/eval_en.md` 与中英双语 Sphinx 文档）：
+  - **Mip-NeRF 360（同协议无损 PNG，默认 `float32`，63 组有效 30k 运行）**：纯训练总耗时由 `v0.1.4` 的 `1.48 h`（`5,336.4 s`）降至 **`1.43 h`（`5,164.3 s` / `86.1 min`）**，较 `gsplat 1.6.0` 的 `6.52 h`（`23,462.9 s`）加速 **4.54×**；全部 70 组合计 **`1.65 h`（`5,939.8 s`）**（较 `v0.1.4` 减少 `4.9%`）。默认 3DGS 为 **`1m17s`（`77.3 s`，5.16×）** / `3.11 GB`（`-32.5%` vs `gsplat 1.6.0`，`-65.2%` vs Inria 3DGS）/ 验证渲染 **`0.90 ms/张`（`1,113 FPS`，7.25×，`bonsai` 达 `1,675 FPS`）** / `29.16 dB` / `0.878 SSIM`；`default`、`absgrad`、`antialiased` 与 `absgrad & antialiased` 四组均突破 **5×**；`mcmc (3 mill)` 保持 `29.96 dB / 0.895 SSIM`（`126.6 s`）；2DGS 无正则化由 `106.5 s` 降至 **`98.2 s`（`1m38s`，4.54× vs `gsplat 1.6.0`，PSNR 升至 `29.02 dB`）**，带正则化由 `130.1 s` 降至 **`110.8 s`（`1m51s`，`-14.8%` / `1.17×` vs `v0.1.4`）**；全部 10 组配置验证集渲染延迟全面下降（3DGS 降 `4.7%–13.4%`，2DGS 降 `24.6%–25.0%` 并跨入 `< 1.0 ms`）。
+
 ## [0.1.4] - 2026-12-13
 
 ### 性能优化

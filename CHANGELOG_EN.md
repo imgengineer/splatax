@@ -8,6 +8,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-14
+
+### Performance
+- **P0: 2DGS emit load-balancing, single-graph geometry loss, inference LPT/SMEM, and persistent radix sort**:
+  - Split large Gaussians (`cnt >= 32`) in `_emit_tiles_pallas` into a dedicated warp-per-Gaussian pass (SM-first atomic-free wave 0 + dynamic work-stealing tail), cutting 2DGS emit SM imbalance from `10.86×` to `1.01×` (`365 → 55 μs`).
+  - Replaced `jnp.linalg.inv(viewmats)` in `utils.py` with an analytic 4×4 affine cofactor inverse (eliminating 14 `cuSOLVER` launches and CUDA Graph breaks), added exact FP32 camera-space `depth_to_normal_cam`, removed `lax.cond` graph splits in `_step.py`, and fused 2DGS normal + distortion loss & gradients into `fused_2dgs_geom_loss_pallas` (`19.8 μs`; `2dgs_bonsai` drops from `2.801 ms` to `2.142 ms/step`, `+30.75%`, `55/55` single graph).
+  - Added LPT tile ordering and split 16B SMEM planes (`s_p0` / `s_p1` with `ld.shared.v2`) to `infer_rasterize_macro16_pallas` and `infer_rasterize_rgbt_f16_pallas` (SMEM read bank conflicts `7.36M → 1.48M`, occupancy `88.6% → 97.8%`).
+  - Converted OneSweep radix-sort scatter to a persistent fixed grid (`4×SM` CTAs with `mbarrier` invalidation), cutting `infer_garden` 2-pass sort from `194.9 μs` to `81.2 μs`.
+- **P1: 16B-vectorized AoS fused loss, 3DGS/2DGS rasterizer micro-architecture tuning, and fused inference `proj+isect`**:
+  - `fused_l1_ssim_loss`: packed SMEM into `<= 48 KB` 16B-aligned `float4` AoS planes (`_STAT_STRIDE=43`, `_BLUR_STRIDE=33`) with `LDS.128/STS.128/LDS.64/STS.64` and `_ptx_st_shared_v2_f32` (`5.2×` fewer bank conflicts, FMA `35.7% → 41.4%`; `garden` `105.1 → 97.0 μs`, `bonsai` `132.4 → 119.2 μs`).
+  - 3DGS forward/backward rasterization: rotated warp slots `(warp+1)&3` for `field >= 8` in `_store_rgb_warp_grads` (preserving exact addition order in `_sum_4w` while cutting SMEM store bank conflicts by `37×`: `4.80M → 0.13M`), and hoisted `half_c2`/`negf`/`fac` reuse.
+  - 2DGS forward/backward rasterization: collapsed per-pixel color + normal back accumulators into 2 scalar dots, deferred `g_den_3d` to Warp 1 flush when not `absgrad`, padded `s_cof` `9 → 12` for `LDS.128/STS.128`, and vectorized `g_col` flush with `REDG.F32x2` (registers `109 → 92`, `5 CTAs/SM`, NCU `1105.4 → 892.2 μs` / `1.24×`; `2dgs_bonsai` drops to `1.967 ms` mean, breaking `< 2.0 ms`).
+  - Compressed inference `proj+isect` pipeline: fused AccuTile `tile_count_spec` + `inline_meta` into `infer_proj_sh_pallas`, skipped culled and redundant SoA/`radii` writes when `return_aos=True`, evaluated SH3 bases on demand (`block=128`), and read `packed_aos` in single 32B sectors in `isect_tiles_pallas` (`infer_proj_sh` DRAM writes cut `5.57×`: `251.7 → 45.2 MB`, `301.9 → 137.9 μs`; `_count_tiles` eliminated; `_emit_tiles` `92.1 → 38.1 μs`; on RTX 5090 32B YCoCg `ts=16`, `infer_garden_32b` reaches **`0.69 ms` / `1,448 FPS`** and `infer_bonsai_32b` reaches **`0.39 ms` / `2,598 FPS`**).
+
+### Fixed
+- **CPU fallback guard and `mypy` typing**: added `_use_pallas(jnp.float32)` to `use_fused_2dgs_geom` in `src/splatax/training/_step.py` to prevent CPU test runs (`JAX_PLATFORMS=cpu`) from attempting to lower the Mosaic GPU fused 2DGS geometry-loss kernel; annotated conditional backend imports as `Any` in `src/splatax/experimental/render/functional/gaussian_inference.py` to resolve `mypy` `[assignment]` errors.
+
+### Documentation & Benchmarks
+- Refreshed the unified full 70-run default `float32` Mip-NeRF 360 evaluation for `v0.1.5` against `gsplat 1.6.0` on an idle RTX 5090 (`README.md`, `README_EN.md`, `docs/eval.md`, `docs/eval_en.md`, and bilingual Sphinx documentation):
+  - **Mip-NeRF 360 (same lossless PNG protocol, default `float32`, 63 valid 30k runs)**: total pure training time drops from `1.48 h` (`5,336.4 s`) in `v0.1.4` to **`1.43 h` (`5,164.3 s` / `86.1 min`)** — a **4.54×** overall speedup over `gsplat 1.6.0`'s `6.52 h` (`23,462.9 s`); all 70 runs total **`1.65 h` (`5,939.8 s`)** (`-4.9%` vs. `v0.1.4`). Default 3DGS finishes in **`1m17s` (`77.3 s`, 5.16×)** with `3.11 GB` peak VRAM (`-32.5%` vs. `gsplat 1.6.0`, `-65.2%` vs. Inria 3DGS), **`0.90 ms/img` eval rendering (`1,113 FPS`, 7.25×; `1,675 FPS` on `bonsai`)**, and `29.16 dB` / `0.878 SSIM`; four 3DGS configurations (`default`, `absgrad`, `antialiased`, `absgrad & antialiased`) exceed **5×** speedup; `mcmc (3 mill)` maintains `29.96 dB / 0.895 SSIM` (`126.6 s`); unregularized 2DGS drops from `106.5 s` to **`98.2 s` (`1m38s`, 4.54× vs. `gsplat 1.6.0`, with PSNR rising to `29.02 dB`)**, and regularized 2DGS drops from `130.1 s` to **`110.8 s` (`1m51s`, `-14.8%` / `1.17×` vs. `v0.1.4`)**; validation render latency drops across all 10 configurations (`4.7%–13.4%` on 3DGS and `24.6%–25.0%` on 2DGS, breaking `< 1.0 ms/img`).
+
 ## [0.1.4] - 2026-12-13
 
 ### Performance

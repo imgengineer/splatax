@@ -35,11 +35,11 @@ and is compatible with ``gsplat 1.6.0``. Key features:
   ``SPLATAX_BACKEND=auto|pallas|cute|jax`` environment variable.
 
 * **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
-  30k steps, lossless PNG), ``splatax v0.1.4`` (Pallas backend) trains **4.40× faster
-  overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam; **1.48 h vs. 6.52 h** of pure
+  30k steps, lossless PNG), ``splatax v0.1.5`` (Pallas backend) trains **4.54× faster
+  overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam; **1.43 h vs. 6.52 h** of pure
   training time across 63 valid runs). The default 3DGS configuration reaches
-  **29.17 dB PSNR / 0.879 SSIM** in **1m21s** (**4.91×**) at
-  **3.03 GB** peak VRAM (**34.2% less** than ``gsplat 1.6.0``'s 4.61 GB, **66.1% less** than
+  **29.16 dB PSNR / 0.878 SSIM** in **1m17s** (**5.16×**) at
+  **3.11 GB** peak VRAM (**32.5% less** than ``gsplat 1.6.0``'s 4.61 GB, **65.2% less** than
   Inria 3DGS's 8.95 GB), while ``mcmc (3M)`` reaches **29.96 dB / 0.895 SSIM**. See
   :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
 
