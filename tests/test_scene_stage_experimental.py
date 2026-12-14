@@ -94,7 +94,7 @@ def test_stage_dispatches_render():
     assert renders.shape == (1, 32, 32, 3) and alphas.shape == (1, 32, 32, 1)
 
 
-@pytest.mark.parametrize("sh_compression", ["none", "32b", "16b"])
+@pytest.mark.parametrize("sh_compression", ["none", "32b", "16b", "nvfp4"])
 def test_gaussian_inference_scene_and_experimental_render(sh_compression):
     train_scene = GaussianScene.from_splats(_make_raw_splats(24, sh_degree=3, seed=4), id="train")
     inf_scene = GaussianInferenceScene.from_gaussian_scene(

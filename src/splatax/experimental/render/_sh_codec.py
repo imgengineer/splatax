@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bit-exact SH degree-3 32B / 16B YCoCg quantization codec matching gsplat's SHCommon.h."""
+"""SH degree-3 quantization codecs: 32B/16B YCoCg (gsplat SHCommon.h) and 32B Blackwell NVFP4."""
 
 from __future__ import annotations
 
@@ -85,15 +85,181 @@ def _compute_sh3_scales(
     return inv_scales, dec_scales.astype(jnp.float16)
 
 
-def compress_sh3(coeffs: Array, opacities: Array, mode: SHCompressionMode) -> tuple[Array, Array]:
-    """Compress ``[N, 16, 3]`` SH3 coefficients into 32B ``[2*N, 4]`` or 16B ``[N, 4]`` uint32.
+_NVFP4_FP4_MAX: float = 6.0
+_NVFP4_FP8_MAX: float = 448.0
 
-    Returns ``(packed_uint32, decode_scales_f16 [3, 16])`` matching ``higs::launch_sh_compress``.
+
+def _compress_sh3_nvfp4(coeffs_f16: Array, opacities: Array) -> tuple[Array, Array]:
+    """Pack ``[N, 16, 3]`` SH3 into 32 B/GS ``[N, 8]`` uint32 + scalar FP32 ``s_dec [1]``.
+
+    Contiguous 32-byte layout per Gaussian (single Blackwell 256-bit ``ld.global.v8.b32``):
+        - ``w0``: ``sh0_r (f16)`` | ``sh0_g (f16) << 16``
+        - ``w1``: ``sh0_b (f16)`` | ``scale_r (e4m3) << 16`` | ``scale_g (e4m3) << 24``
+        - ``w2``: ``scale_b (e4m3)`` | ``R[1,2] << 8`` | ``R[3,4] << 16`` | ``R[5,6] << 24``
+        - ``w3``: ``R[7,8]`` | ``R[9,10] << 8`` | ``R[11,12] << 16`` | ``R[13,14] << 24``
+        - ``w4``: ``G[1,2]`` | ``G[3,4] << 8`` | ``G[5,6] << 16`` | ``G[7,8] << 24``
+        - ``w5``: ``G[9,10]`` | ``G[11,12] << 8`` | ``G[13,14] << 16`` | ``(R[15],G[15]) << 24``
+        - ``w6``: ``B[1,2]`` | ``B[3,4] << 8`` | ``B[5,6] << 16`` | ``B[7,8] << 24``
+        - ``w7``: ``B[9,10]`` | ``B[11,12] << 8`` | ``B[13,14] << 16`` | ``(B[15],0) << 24``
     """
-    if mode not in (SHCompressionMode.PACKED_32B, SHCompressionMode.PACKED_16B):
-        raise ValueError(f"compress_sh3 requires PACKED_32B or PACKED_16B, got {mode}")
+    n = coeffs_f16.shape[0]
+    if n == 0:
+        return jnp.zeros((0, 8), dtype=jnp.uint32), jnp.ones((1,), dtype=jnp.float32)
+    coeffs_f16 = jnp.asarray(coeffs_f16, dtype=jnp.float16).reshape(n, 16, 3)
+
+    sh0_u16 = jax.lax.bitcast_convert_type(coeffs_f16[:, 0, :], jnp.uint16).astype(jnp.uint32)
+    shn = coeffs_f16[:, 1:16, :].astype(jnp.float32)  # [N, 15, 3]
+
+    vis = jnp.asarray(opacities, dtype=jnp.float32) >= _OPACITY_THRESHOLD
+    amax_vis = jnp.max(jnp.where(vis[:, None, None], jnp.abs(shn), jnp.float32(0.0)))
+    amax_all = jnp.max(jnp.abs(shn))
+    amax = jnp.where(jnp.any(vis), amax_vis, amax_all)
+    s_dec = jnp.maximum(
+        amax / jnp.float32(_NVFP4_FP4_MAX * _NVFP4_FP8_MAX), jnp.float32(1e-12)
+    ).astype(jnp.float32)
+
+    ch_amax = jnp.max(jnp.abs(shn), axis=1)  # [N, 3]
+    sc_raw = jnp.clip(ch_amax / (jnp.float32(_NVFP4_FP4_MAX) * s_dec), 0.0, _NVFP4_FP8_MAX)
+    sc_f8 = sc_raw.astype(jnp.float8_e4m3fn)
+    sc_u8 = jax.lax.bitcast_convert_type(sc_f8, jnp.uint8).astype(jnp.uint32)  # [N, 3]
+
+    eff_sc = sc_f8.astype(jnp.float32) * s_dec  # [N, 3]
+    pos = eff_sc > jnp.float32(0.0)
+    safe_sc = jnp.where(pos, eff_sc, jnp.float32(1.0))[:, None, :]
+    norm = jnp.where(pos[:, None, :], shn / safe_sc, jnp.float32(0.0))
+    q_u4 = jax.lax.bitcast_convert_type(norm.astype(jnp.float4_e2m1fn), jnp.uint4).astype(
+        jnp.uint32
+    )  # [N, 15, 3]
+
+    r_q, g_q, b_q = q_u4[:, :, 0], q_u4[:, :, 1], q_u4[:, :, 2]
+    c4 = jnp.uint32(4)
+    c8 = jnp.uint32(8)
+    c16 = jnp.uint32(16)
+    c24 = jnp.uint32(24)
+
+    rp = [r_q[:, 2 * p] | (r_q[:, 2 * p + 1] << c4) for p in range(7)]
+    gp = [g_q[:, 2 * p] | (g_q[:, 2 * p + 1] << c4) for p in range(7)]
+    bp = [b_q[:, 2 * p] | (b_q[:, 2 * p + 1] << c4) for p in range(7)]
+    rg15 = r_q[:, 14] | (g_q[:, 14] << c4)
+    b15 = b_q[:, 14]
+
+    w0 = sh0_u16[:, 0] | (sh0_u16[:, 1] << c16)
+    w1 = sh0_u16[:, 2] | (sc_u8[:, 0] << c16) | (sc_u8[:, 1] << c24)
+    w2 = sc_u8[:, 2] | (rp[0] << c8) | (rp[1] << c16) | (rp[2] << c24)
+    w3 = rp[3] | (rp[4] << c8) | (rp[5] << c16) | (rp[6] << c24)
+    w4 = gp[0] | (gp[1] << c8) | (gp[2] << c16) | (gp[3] << c24)
+    w5 = gp[4] | (gp[5] << c8) | (gp[6] << c16) | (rg15 << c24)
+    w6 = bp[0] | (bp[1] << c8) | (bp[2] << c16) | (bp[3] << c24)
+    w7 = bp[4] | (bp[5] << c8) | (bp[6] << c16) | (b15 << c24)
+    return jnp.stack([w0, w1, w2, w3, w4, w5, w6, w7], axis=1), s_dec.reshape((1,))
+
+
+def _decompress_sh3_nvfp4(packed_u32: Array, decode_scales: Array) -> Array:
+    """Decompress 32 B/GS Blackwell NVFP4 ``[N, 8]`` uint32 bitstream to ``[N, 16, 3]`` float16."""
+    p = packed_u32.reshape((-1, 8))
+    n = p.shape[0]
+    if n == 0:
+        return jnp.zeros((0, 16, 3), dtype=jnp.float16)
+
+    s_dec = jnp.asarray(decode_scales, dtype=jnp.float32).reshape((-1,))[0]
+    w0, w1, w2, w3, w4, w5, w6, w7 = (p[:, k] for k in range(8))
+
+    c8 = jnp.uint32(8)
+    c16 = jnp.uint32(16)
+    c24 = jnp.uint32(24)
+    c4 = jnp.uint32(4)
+    m_u16 = jnp.uint32(0xFFFF)
+    m_u8 = jnp.uint32(0xFF)
+    m_u4 = jnp.uint32(0xF)
+
+    sh0_r = jax.lax.bitcast_convert_type((w0 & m_u16).astype(jnp.uint16), jnp.float16)
+    sh0_g = jax.lax.bitcast_convert_type((w0 >> c16).astype(jnp.uint16), jnp.float16)
+    sh0_b = jax.lax.bitcast_convert_type((w1 & m_u16).astype(jnp.uint16), jnp.float16)
+    sh0 = jnp.stack([sh0_r, sh0_g, sh0_b], axis=-1)[:, None, :]  # [N, 1, 3]
+
+    def _dec_e4m3(u: Array) -> Array:
+        return (
+            jax.lax.bitcast_convert_type(u.astype(jnp.uint8), jnp.float8_e4m3fn).astype(jnp.float32)
+            * s_dec
+        )
+
+    sc_r = _dec_e4m3((w1 >> c16) & m_u8)
+    sc_g = _dec_e4m3((w1 >> c24) & m_u8)
+    sc_b = _dec_e4m3(w2 & m_u8)
+
+    def _dec_ch(pair_bytes: list[Array], last_nib: Array, sc: Array) -> Array:
+        b = jnp.stack(pair_bytes, axis=1)  # [N, 7]
+        nibs_14 = jnp.stack([b & m_u4, (b >> c4) & m_u4], axis=2).reshape((n, 14))
+        nibs_15 = jnp.concatenate([nibs_14, last_nib[:, None]], axis=1)
+        vals = jax.lax.bitcast_convert_type(nibs_15.astype(jnp.uint4), jnp.float4_e2m1fn).astype(
+            jnp.float32
+        )
+        return (vals * sc[:, None]).astype(jnp.float16)
+
+    r_bytes = [
+        (w2 >> c8) & m_u8,
+        (w2 >> c16) & m_u8,
+        (w2 >> c24) & m_u8,
+        w3 & m_u8,
+        (w3 >> c8) & m_u8,
+        (w3 >> c16) & m_u8,
+        (w3 >> c24) & m_u8,
+    ]
+    g_bytes = [
+        w4 & m_u8,
+        (w4 >> c8) & m_u8,
+        (w4 >> c16) & m_u8,
+        (w4 >> c24) & m_u8,
+        w5 & m_u8,
+        (w5 >> c8) & m_u8,
+        (w5 >> c16) & m_u8,
+    ]
+    b_bytes = [
+        w6 & m_u8,
+        (w6 >> c8) & m_u8,
+        (w6 >> c16) & m_u8,
+        (w6 >> c24) & m_u8,
+        w7 & m_u8,
+        (w7 >> c8) & m_u8,
+        (w7 >> c16) & m_u8,
+    ]
+    rg15 = (w5 >> c24) & m_u8
+    b15 = (w7 >> c24) & m_u8
+
+    ho_r = _dec_ch(r_bytes, rg15 & m_u4, sc_r)
+    ho_g = _dec_ch(g_bytes, (rg15 >> c4) & m_u4, sc_g)
+    ho_b = _dec_ch(b_bytes, b15 & m_u4, sc_b)
+    ho = jnp.stack([ho_r, ho_g, ho_b], axis=-1)  # [N, 15, 3]
+    return jnp.concatenate([sh0, ho], axis=1)
+
+
+def compress_sh3(coeffs: Array, opacities: Array, mode: SHCompressionMode) -> tuple[Array, Array]:
+    """Compress ``[N, 16, 3]`` SH3 coefficients into 32B/16B YCoCg or 32B Blackwell NVFP4.
+
+    Returns ``(packed_uint32, decode_scales)``:
+        - ``PACKED_32B``: ``([2*N, 4] uint32, [3, 16] float16)``
+        - ``PACKED_16B``: ``([N, 4] uint32, [3, 16] float16)``
+        - ``NVFP4``: ``([N, 8] uint32, [1] float32)``
+    """
+    if mode not in (
+        SHCompressionMode.PACKED_32B,
+        SHCompressionMode.PACKED_16B,
+        SHCompressionMode.NVFP4,
+    ):
+        raise ValueError(f"compress_sh3 requires PACKED_32B, PACKED_16B, or NVFP4, got {mode}")
 
     coeffs_f16 = jnp.asarray(coeffs, dtype=jnp.float16).reshape(-1, 16, 3)
+    if mode is SHCompressionMode.NVFP4:
+        from splatax._ops import _use_pallas
+
+        if _use_pallas(jnp.float32):
+            from splatax.pallas._mgpu import _is_blackwell
+
+            if _is_blackwell():
+                from splatax.pallas.inference_fused import compress_sh3_nvfp4_pallas
+
+                return compress_sh3_nvfp4_pallas(coeffs_f16, opacities)
+        return _compress_sh3_nvfp4(coeffs_f16, opacities)
     n = coeffs_f16.shape[0]
     inv_scales, decode_scales = _compute_sh3_scales(coeffs_f16, jnp.asarray(opacities), mode)
     if n == 0:
@@ -221,11 +387,17 @@ def compress_sh3(coeffs: Array, opacities: Array, mode: SHCompressionMode) -> tu
 
 
 def decompress_sh3(packed: Array, decode_scales: Array, mode: SHCompressionMode) -> Array:
-    """Decompress 32B ``[2*N, 4]`` or 16B ``[N, 4]`` uint32 bitstream to ``[N, 16, 3]`` float16."""
-    if mode not in (SHCompressionMode.PACKED_32B, SHCompressionMode.PACKED_16B):
-        raise ValueError(f"decompress_sh3 requires PACKED_32B or PACKED_16B, got {mode}")
+    """Decompress 32B/16B YCoCg or 32B NVFP4 uint32 bitstream to ``[N, 16, 3]`` float16."""
+    if mode not in (
+        SHCompressionMode.PACKED_32B,
+        SHCompressionMode.PACKED_16B,
+        SHCompressionMode.NVFP4,
+    ):
+        raise ValueError(f"decompress_sh3 requires PACKED_32B, PACKED_16B, or NVFP4, got {mode}")
 
     packed_u32 = jnp.asarray(packed, dtype=jnp.uint32)
+    if mode is SHCompressionMode.NVFP4:
+        return _decompress_sh3_nvfp4(packed_u32, decode_scales)
     scales_f16 = jnp.asarray(decode_scales, dtype=jnp.float16)  # [3, 16]
     inv_y00 = jnp.float16(1.0 / SH_Y00)
     neg_bias_y00 = jnp.float16(-SH_BIAS / SH_Y00)

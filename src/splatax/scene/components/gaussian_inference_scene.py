@@ -195,6 +195,7 @@ class GaussianInferenceScene(Scene):
         elif sh_degree == 3 and sh_compression_mode in (
             SHCompressionMode.PACKED_32B,
             SHCompressionMode.PACKED_16B,
+            SHCompressionMode.NVFP4,
         ):
             expected_shape = (n_local, 48)
             expected_dtype = jnp.float16
@@ -382,7 +383,8 @@ class GaussianInferenceScene(Scene):
     ) -> GaussianInferenceScene:
         if sh_compression not in _SH_COMPRESSION_MAP:
             raise ValueError(
-                f"sh_compression must be one of {{'none', '32b', '16b'}}; got '{sh_compression}'"
+                "sh_compression must be one of {'none', '32b', '16b', 'nvfp4'}; "
+                f"got '{sh_compression}'"
             )
         sh_compression_mode = _SH_COMPRESSION_MAP[sh_compression]
 

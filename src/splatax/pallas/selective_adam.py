@@ -71,6 +71,8 @@ def _mlir_adam_elem(
     m_bf16_only: bool = False,
     inv_den_override: ir.Value | None = None,
     v_sr_seed: ir.Value | None = None,
+    param_bf16: bool = False,
+    p_sr_seed: ir.Value | None = None,
 ) -> ir.Value | None:
     """In-place Adam step with fast ``rcp.approx``, FMA, streaming ``cs`` & exact zero-state skip.
 
@@ -99,7 +101,9 @@ def _mlir_adam_elem(
             memref_d.store(v, r, [idx_v])
 
     pv_pre = (
-        pv_pre_val if pv_pre_val is not None else (_ld(op_r) if (need_p_ret or hoist_p) else None)
+        pv_pre_val
+        if pv_pre_val is not None
+        else (_ld_m(op_r, param_bf16) if (need_p_ret or hoist_p) else None)
     )
     mv_old = mv_pre_val if mv_pre_val is not None else _ld_m(om_r, m_is_bf16)
     vv_old = (
@@ -109,7 +113,7 @@ def _mlir_adam_elem(
     )
 
     def _emit_update() -> None:
-        pv = pv_pre if pv_pre is not None else _ld(op_r)
+        pv = pv_pre if pv_pre is not None else _ld_m(op_r, param_bf16)
         m_new = math_d.fma(omb1_c, gv, arith.mulf(b1_c, mv_old))
         if inv_den_override is not None:
             inv_den = inv_den_override
@@ -119,7 +123,10 @@ def _mlir_adam_elem(
             v_new = math_d.fma(omb2_c, arith.mulf(gv, gv), arith.mulf(b2_c, vv_old))
             inv_den = _ptx_rcp_approx(arith.addf(math_d.sqrt(v_new), eps_c))
         p_new = math_d.fma(arith.negf(arith.mulf(lr_val, m_new)), inv_den, pv)
-        _st(p_new, op_r)
+        if param_bf16:
+            _ptx_st_global_f32_as_bf16(p_new, op_r, idx_v, cop_cs=cop_cs, sr_seed_i32=p_sr_seed)
+        else:
+            _st(p_new, op_r)
         if m_is_bf16:
             _ptx_st_global_f32_as_bf16(m_new, om_r, idx_v, cop_cs=cop_cs)
         else:
@@ -835,6 +842,7 @@ def selective_adam_trainer_tail_pallas(
     shapes = tuple(p.shape for p in params)
     d_shN = int(params[5].size) // max(n_rows, 1)
     has_shN = d_shN > 0
+    p5_is_bf16 = bool(has_shN and params[5].dtype == jnp.bfloat16)
     m5_is_bf16 = has_shN and exp_avgs[5].dtype == jnp.bfloat16
     v5_is_bf16 = has_shN and exp_avg_sqs[5].dtype == jnp.bfloat16
     shn_row_v = bool(
@@ -862,6 +870,7 @@ def selective_adam_trainer_tail_pallas(
         raise ValueError("row-wise float32 exp_avg_sq for shN requires fuse_shN=True")
     shn_bf16 = bool(m5_is_bf16 and v5_is_bf16)
     shn_m_bf16 = bool(shn_bf16 or shn_row_v)
+    need_sr_seed = bool(shn_bf16 or p5_is_bf16)
     num_shn_bands = d_shN // 3
     active_bands = min((sh_degree + 1) ** 2 - 1, num_shn_bands)
     active_elems = active_bands * 3
@@ -884,7 +893,7 @@ def selective_adam_trainer_tail_pallas(
     # On Blackwell's large L2, scalar streaming (evict-first) on 180B shN rows
     # thrashes shared cache-line sectors across neighboring visible rows at scale.
     use_shn_cs = (not _is_blackwell()) or n_rows <= _SHN_CS_MAX_ROWS_BLACKWELL
-    cache_means = not use_shn_cs and d_shN == 45 and not (shn_bf16 or shn_any_row_v)
+    cache_means = not use_shn_cs and d_shN == 45 and not (shn_bf16 or shn_any_row_v or p5_is_bf16)
 
     # Phase 4 (fused SH bwd) updates the means of the CTA's rows on warp 0 alone. Warps 5..7
     # (96 threads) are idle in Pass 2, so they stage those 96 elements' gradient (+ extra
@@ -977,7 +986,7 @@ def selective_adam_trainer_tail_pallas(
             _add_ref("ocnt", ocnt_ref, writable=True)
             if need_radii_stat:
                 _add_ref("orstat", orstat_ref, writable=True)
-        if is_bucketed or has_dyn_sh or shn_bf16 or has_shn_v_thr:
+        if is_bucketed or has_dyn_sh or need_sr_seed or has_shn_v_thr:
             _add_ref("n_act", n_act_ref, writable=False)
         if has_means_extra:
             _add_ref("gm_ex", gm_extra_ref, writable=False)
@@ -1617,9 +1626,15 @@ def selective_adam_trainer_tail_pallas(
                     om5_r = None if shn_rms_row else ir_r("om5")
                     ov5_r = ir_r("ov5")
                     sr_seed_slot = 2 if has_dyn_sh else 1
-                    shn_sr_seed = (
+                    raw_sr_seed = (
                         memref_d.load(ir_r("n_act"), [arith.constant(idx_ty, sr_seed_slot)])
-                        if shn_bf16
+                        if need_sr_seed
+                        else None
+                    )
+                    shn_sr_seed = raw_sr_seed if shn_bf16 else None
+                    shn_p_sr_seed = (
+                        arith.xori(raw_sr_seed, arith.constant(i32, 0x517CC1B7))
+                        if (p5_is_bf16 and raw_sr_seed is not None)
                         else None
                     )
                     if has_dyn_sh:
@@ -1639,7 +1654,7 @@ def selective_adam_trainer_tail_pallas(
                         # one FP32 second moment per visible Gaussian and broadcast inv_den in SMEM.
                         s_vden_r = ir_r("s_vden")
                         inv_eps_c = _ptx_rcp_approx(eps_c)
-                        v_thr_slot = 1 + int(has_dyn_sh) + int(shn_bf16)
+                        v_thr_slot = 1 + int(has_dyn_sh) + int(need_sr_seed)
                         if_rv_w = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32))
                         with ir.InsertionPoint(if_rv_w.then_block):
                             v_thr_rv = (
@@ -1772,6 +1787,15 @@ def selective_adam_trainer_tail_pallas(
                             if has_shn_v_thr and need_shn_recon:
                                 hvo_mask = memref_d.load(s_meta_r, [c2_idx])
 
+                    def _ld_op5(idx_p: ir.Value, *, cop_cs: bool) -> ir.Value:
+                        if p5_is_bf16:
+                            return _ptx_ld_global_bf16_as_f32(op5_r, idx_p, cop_cs=cop_cs)
+                        return (
+                            _ptx_ld_global_cs_f32(op5_r, idx_p)
+                            if cop_cs
+                            else memref_d.load(op5_r, [idx_p])
+                        )
+
                     def _emit_rms_store(
                         idx_p: ir.Value,
                         pv_v: ir.Value,
@@ -1784,7 +1808,11 @@ def selective_adam_trainer_tail_pallas(
                         if_nzg = scf.IfOp(nz_g)
                         with ir.InsertionPoint(if_nzg.then_block):
                             p_new = math_d.fma(gv_v, neg_lr_inv, pv_v)
-                            if cop_cs:
+                            if p5_is_bf16:
+                                _ptx_st_global_f32_as_bf16(
+                                    p_new, op5_r, idx_p, cop_cs=cop_cs, sr_seed_i32=shn_p_sr_seed
+                                )
+                            elif cop_cs:
                                 _ptx_st_global_cs_f32(p_new, op5_r, idx_p)
                             else:
                                 memref_d.store(p_new, op5_r, [idx_p])
@@ -1842,11 +1870,7 @@ def selective_adam_trainer_tail_pallas(
                                             memref_d.load(ir_r("s_bv"), [bv_off]),
                                             memref_d.load(ir_r("s_vo"), [vo_off]),
                                         )
-                                        pv_c = (
-                                            _ptx_ld_global_cs_f32(op5_r, g_idx_n)
-                                            if use_shn_cs
-                                            else memref_d.load(op5_r, [g_idx_n])
-                                        )
+                                        pv_c = _ld_op5(g_idx_n, cop_cs=use_shn_cs)
                                         if need_dir_grad:
                                             sc_off = arith.addi(
                                                 arith.muli(
@@ -1878,11 +1902,7 @@ def selective_adam_trainer_tail_pallas(
                                             memref_d.load(ir_r("s_bv"), [bv_off]),
                                             memref_d.load(ir_r("s_vo"), [vo_off]),
                                         )
-                                        pv_c = (
-                                            _ptx_ld_global_cs_f32(op5_r, g_idx_n)
-                                            if use_shn_cs
-                                            else memref_d.load(op5_r, [g_idx_n])
-                                        )
+                                        pv_c = _ld_op5(g_idx_n, cop_cs=use_shn_cs)
                                         sc_off = arith.addi(
                                             arith.muli(r_n_idx, arith.constant(idx_ty, c_stride)),
                                             col_n_idx,
@@ -1907,6 +1927,8 @@ def selective_adam_trainer_tail_pallas(
                                             m_bf16_only=shn_row_v,
                                             inv_den_override=inv_den_n,
                                             v_sr_seed=shn_sr_seed,
+                                            param_bf16=p5_is_bf16,
+                                            p_sr_seed=shn_p_sr_seed,
                                         )
                                         scf.yield_([])
                                     with ir.InsertionPoint(if_stg.else_block):
@@ -1929,6 +1951,8 @@ def selective_adam_trainer_tail_pallas(
                                             m_bf16_only=shn_row_v,
                                             inv_den_override=inv_den_n,
                                             v_sr_seed=shn_sr_seed,
+                                            param_bf16=p5_is_bf16,
+                                            p_sr_seed=shn_p_sr_seed,
                                         )
                                         scf.yield_([])
                                 else:
@@ -1974,6 +1998,8 @@ def selective_adam_trainer_tail_pallas(
                                         m_bf16_only=shn_row_v,
                                         inv_den_override=inv_den_n,
                                         v_sr_seed=shn_sr_seed,
+                                        param_bf16=p5_is_bf16,
+                                        p_sr_seed=shn_p_sr_seed,
                                     )
                             elif not shn_rms_row:
                                 assert om5_r is not None
@@ -2005,6 +2031,8 @@ def selective_adam_trainer_tail_pallas(
                                     m_bf16_only=shn_row_v,
                                     inv_den_override=inv_den_n,
                                     v_sr_seed=shn_sr_seed,
+                                    param_bf16=p5_is_bf16,
+                                    p_sr_seed=shn_p_sr_seed,
                                 )
                             scf.yield_([arith.addi(k_val, arith.constant(i32, 256))])
 
@@ -2023,7 +2051,7 @@ def selective_adam_trainer_tail_pallas(
                             c_c_st = arith.constant(idx_ty, c_stride)
                             c_160_i32 = arith.constant(i32, 160)
 
-                            wave_cs = use_shn_cs or shn_m_bf16
+                            wave_cs = use_shn_cs or shn_m_bf16 or p5_is_bf16
 
                             def _ld_wave_f32(src: ir.Value, idx: ir.Value) -> ir.Value:
                                 if wave_cs:
@@ -2033,7 +2061,7 @@ def selective_adam_trainer_tail_pallas(
                             def _ld_wave_state(g_idx: ir.Value) -> list[ir.Value]:
                                 assert om5_r is not None
                                 vals_w = [
-                                    _ld_wave_f32(op5_r, g_idx),
+                                    _ld_op5(g_idx, cop_cs=wave_cs),
                                     _ptx_ld_global_bf16_as_f32(om5_r, g_idx, cop_cs=True)
                                     if shn_m_bf16
                                     else _ld_wave_f32(om5_r, g_idx),
@@ -2075,7 +2103,7 @@ def selective_adam_trainer_tail_pallas(
                                         )
                                         if_ld = scf.IfOp(in_w, [f32], has_else=True)
                                         with ir.InsertionPoint(if_ld.then_block):
-                                            scf.yield_([_ptx_ld_global_cs_f32(op5_r, g_w)])
+                                            scf.yield_([_ld_op5(g_w, cop_cs=True)])
                                         with ir.InsertionPoint(if_ld.else_block):
                                             scf.yield_([c0_f32])
                                         staged.append(
@@ -2196,6 +2224,8 @@ def selective_adam_trainer_tail_pallas(
                                                 else None
                                             ),
                                             v_sr_seed=shn_sr_seed,
+                                            param_bf16=p5_is_bf16,
+                                            p_sr_seed=shn_p_sr_seed,
                                         )
 
                                     if in_w is not None:
@@ -2427,10 +2457,11 @@ def selective_adam_trainer_tail_pallas(
         out_idx += 3
     if has_shN:
         n_el = int(params[5].size)
+        shn_p_dtype = jnp.bfloat16 if p5_is_bf16 else jnp.float32
         if shn_rms_row:
             out_specs_list.extend(
                 (
-                    jax.ShapeDtypeStruct((n_el,), jnp.float32),
+                    jax.ShapeDtypeStruct((n_el,), shn_p_dtype),
                     jax.ShapeDtypeStruct((n_rows,), jnp.float32),
                 )
             )
@@ -2443,7 +2474,7 @@ def selective_adam_trainer_tail_pallas(
             shn_v_size = n_rows if shn_row_v else n_el
             out_specs_list.extend(
                 (
-                    jax.ShapeDtypeStruct((n_el,), jnp.float32),
+                    jax.ShapeDtypeStruct((n_el,), shn_p_dtype),
                     jax.ShapeDtypeStruct((n_el,), shn_m_dtype),
                     jax.ShapeDtypeStruct((shn_v_size,), shn_v_dtype),
                 )
@@ -2475,6 +2506,7 @@ def selective_adam_trainer_tail_pallas(
                 if (k == 5 and fuse_shN) or (projection_updated and k in (1, 2))
                 else (g if g.dtype == jnp.float32 else g.astype(jnp.float32)).reshape(-1)
             )
+            p_tgt = jnp.bfloat16 if (k == 5 and p5_is_bf16) else jnp.float32
             m_tgt = jnp.bfloat16 if (k == 5 and shn_m_bf16) else jnp.float32
             v_tgt = jnp.bfloat16 if (k == 5 and shn_bf16) else jnp.float32
             m_arg = (
@@ -2484,7 +2516,7 @@ def selective_adam_trainer_tail_pallas(
             )
             flat_args.extend(
                 (
-                    (p if p.dtype == jnp.float32 else p.astype(jnp.float32)).reshape(-1),
+                    (p if p.dtype == p_tgt else p.astype(p_tgt)).reshape(-1),
                     g_arg,
                     m_arg,
                     (v if v.dtype == v_tgt else v.astype(v_tgt)).reshape(-1),
@@ -2520,7 +2552,7 @@ def selective_adam_trainer_tail_pallas(
     if has_dyn_sh:
         assert active_sh_degree is not None
         meta_items.append(jnp.asarray(active_sh_degree, dtype=jnp.int32).reshape(()))
-    if shn_bf16:
+    if need_sr_seed:
         meta_items.append(
             jnp.asarray(sr_seed, dtype=jnp.int32).reshape(())
             if sr_seed is not None

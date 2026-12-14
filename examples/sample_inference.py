@@ -218,7 +218,7 @@ def main() -> None:
     parser.add_argument("--width", type=int, default=320)
     parser.add_argument("--height", type=int, default=240)
     parser.add_argument("--num_views", type=int, default=4)
-    parser.add_argument("--sh_compression", choices=["none", "32b", "16b"], default="32b")
+    parser.add_argument("--sh_compression", choices=["none", "32b", "16b", "nvfp4"], default="32b")
     args = parser.parse_args()
 
     run_inference_demo(

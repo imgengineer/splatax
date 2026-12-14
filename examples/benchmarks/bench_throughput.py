@@ -268,7 +268,7 @@ def bench_inference(*, quick: bool, warmup: int, iters: int) -> list[dict[str, A
     rows: list[dict[str, Any]] = []
     for n, W, H, ts in cases:
         means, quats, scales, opacities, sh, viewmat, K, _ = _make_random_scene(n, W, H, seed=23)
-        for comp in ("none", "32b", "16b"):
+        for comp in ("none", "32b", "nvfp4", "16b"):
             inf_scene = GaussianInferenceScene.from_gaussian_tensors(
                 means=means,
                 quats=quats,

@@ -199,7 +199,7 @@ def main() -> None:
     parser.add_argument("--ckpt", type=Path, default=None)
     parser.add_argument("--scene", type=Path, default=None, help="Optional COLMAP scene dir")
     parser.add_argument("--mode", choices=["3dgs", "2dgs", "3dgut", "inference"], default="3dgs")
-    parser.add_argument("--sh_compression", choices=["none", "32b", "16b"], default="32b")
+    parser.add_argument("--sh_compression", choices=["none", "32b", "16b", "nvfp4"], default="32b")
     parser.add_argument("--host", type=str, default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()

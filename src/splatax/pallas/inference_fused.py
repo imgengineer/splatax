@@ -50,6 +50,7 @@ from ._mgpu import (
     _extract_splat,
     _is_blackwell,
     _memref_ptr,
+    _mlir_decode_e2m1_nibble_f32,
     _ptx_abs,
     _ptx_bar_red_or_cta,
     _ptx_brev,
@@ -58,20 +59,31 @@ from ._mgpu import (
     _ptx_cp_async_16_u32,
     _ptx_cp_async_commit,
     _ptx_cp_async_wait_all,
+    _ptx_cvt_e2m1x2_f32,
+    _ptx_cvt_e4m3x2_f32,
+    _ptx_cvt_f16x2_e2m1x2_byte,
+    _ptx_cvt_f16x2_e4m3x2_from_u32,
+    _ptx_cvt_f32_e4m3_byte0,
     _ptx_ex2_approx,
     _ptx_ex2_approx_f16,
     _ptx_ex2_approx_f16x2,
+    _ptx_half2_pack,
+    _ptx_half2_sum_f32,
+    _ptx_ld_global_v2_i32,
     _ptx_ld_global_v4_i32,
+    _ptx_ld_global_v8_i32,
     _ptx_ld_shared_f32,
     _ptx_ld_shared_i32,
     _ptx_ld_shared_v4_f32,
     _ptx_lg2_approx,
+    _ptx_nvfp4_fma_byte,
     _ptx_rcp_approx,
     _ptx_rsqrt_approx,
     _ptx_sqrt_approx,
     _ptx_st_global_cs_v8_f32,
     _ptx_st_global_v4_f32,
     _ptx_st_global_v8_f32,
+    _ptx_st_global_v8_i32,
     _ptx_st_shared_i32,
     _ptx_vote_any,
     _ptx_vote_ballot,
@@ -94,19 +106,8 @@ _CULL_EXTENT_ABS: float = 1.0e-3
 
 
 # ---------------------------------------------------------------------------
-# PTX / MLIR Helpers (half2 packing/unpacking, vectorized f16 I/O, culling)
+# PTX / MLIR Helpers (half2 unpacking, vectorized f16 I/O, culling)
 # ---------------------------------------------------------------------------
-
-
-def _ptx_half2_pack(x: ir.Value, y: ir.Value) -> ir.Value:
-    """Pack two ``f32`` values into a single packed ``f16x2`` ``i32`` (1-op Hopper/Blackwell)."""
-    return llvm.inline_asm(
-        ir.IntegerType.get_signless(32),
-        [x, y],
-        "cvt.rn.f16x2.f32 $0, $2, $1;",
-        "=r,f,f",
-        has_side_effects=False,
-    )
 
 
 def _ptx_half2_get(u32_val: ir.Value, high: bool = False) -> ir.Value:
@@ -637,6 +638,14 @@ def infer_proj_sh_pallas(
         packed_bits, decode_scales = sh_compressed
         extra_in.append(packed_bits.astype(jnp.uint32).reshape(-1))
         extra_in.append(decode_scales.astype(jnp.float16).reshape(-1))
+        k_stride = 16
+        eff_deg = min(int(eff_sh_degree), 3)
+    elif cmode == 5:
+        if sh_compressed is None:
+            raise ValueError("sh_compressed must be provided for color_mode=5 (NVFP4)")
+        packed_bits, decode_scales = sh_compressed
+        extra_in.append(packed_bits.astype(jnp.uint32).reshape(-1))
+        extra_in.append(decode_scales.astype(jnp.float32).reshape(-1))
         k_stride = 16
         eff_deg = min(int(eff_sh_degree), 3)
     else:
@@ -1191,7 +1200,7 @@ def infer_proj_sh_pallas(
                             rgb_r = _fmax(arith.addf(y_sub_cg, acc_co), c0_f)
                             rgb_g = _fmax(arith.addf(acc_y, acc_cg), c0_f)
                             rgb_b = _fmax(arith.subf(y_sub_cg, acc_co), c0_f)
-                        else:
+                        elif cmode == 4:
                             # In-register PACKED_16B Y-only SH3 decode & eval (16B/Gaussian)
                             p_u32_ir, d_sc_ir = color_irs[0], color_irs[1]
                             base0_64 = arith.muli(i_i64, arith.constant(i64, 4))
@@ -1262,6 +1271,177 @@ def infer_proj_sh_pallas(
                             rgb_r = _fmax(arith.addf(y_sub_cg, acc_co), c0_f)
                             rgb_g = _fmax(arith.addf(acc_y, acc_cg), c0_f)
                             rgb_b = _fmax(arith.subf(y_sub_cg, acc_co), c0_f)
+                        else:
+                            # Native 32 B/GS Blackwell NVFP4 SH3 decode & eval (color_mode == 5):
+                            # Single 256-bit v8 load + hardware e4m3x2/e2m1x2 + fma.rn.f16x2!
+                            p_u32_ir, s_dec_ir = color_irs[0], color_irs[1]
+                            base8_64 = arith.shli(i_i64, arith.constant(i64, 3))
+                            if num_bases == 1:
+                                w0, w1 = _ptx_ld_global_v2_i32(p_u32_ir, base8_64)
+                                sh0_r = _ptx_half2_get(w0, False)
+                                sh0_g = _ptx_half2_get(w0, True)
+                                sh0_b = _ptx_half2_get(w1, False)
+                                rgb_r = _fmax(math_d.fma(bv[0], sh0_r, c05_f), c0_f)
+                                rgb_g = _fmax(math_d.fma(bv[0], sh0_g, c05_f), c0_f)
+                                rgb_b = _fmax(math_d.fma(bv[0], sh0_b, c05_f), c0_f)
+                            else:
+                                if use_bw_v8:
+                                    w0, w1, w2, w3, w4, w5, w6, w7 = _ptx_ld_global_v8_i32(
+                                        p_u32_ir, base8_64, cache_hint=stream_hint
+                                    )
+                                else:
+                                    w0, w1, w2, w3 = _ptx_ld_global_v4_i32(
+                                        p_u32_ir, base8_64, cache_hint=stream_hint
+                                    )
+                                    w4, w5, w6, w7 = _ptx_ld_global_v4_i32(
+                                        p_u32_ir,
+                                        arith.addi(base8_64, arith.constant(i64, 4)),
+                                        cache_hint=stream_hint,
+                                    )
+
+                                sh0_r = _ptx_half2_get(w0, False)
+                                sh0_g = _ptx_half2_get(w0, True)
+                                sh0_b = _ptx_half2_get(w1, False)
+
+                                s_dec = memref_d.load(s_dec_ir, [arith.constant(idx_ty, 0)])
+                                srg_h2 = _ptx_cvt_f16x2_e4m3x2_from_u32(w1, high_half=True)
+                                sc_r = arith.mulf(_ptx_half2_get(srg_h2, False), s_dec)
+                                sc_g = arith.mulf(_ptx_half2_get(srg_h2, True), s_dec)
+                                sc_b = arith.mulf(_ptx_cvt_f32_e4m3_byte0(w2), s_dec)
+
+                                n_pairs = min((num_bases) // 2, 7)  # deg 1->2, deg 2->4, deg 3->7
+                                r_locs = (
+                                    (w2, 1),
+                                    (w2, 2),
+                                    (w2, 3),
+                                    (w3, 0),
+                                    (w3, 1),
+                                    (w3, 2),
+                                    (w3, 3),
+                                )
+                                g_locs = (
+                                    (w4, 0),
+                                    (w4, 1),
+                                    (w4, 2),
+                                    (w4, 3),
+                                    (w5, 0),
+                                    (w5, 1),
+                                    (w5, 2),
+                                )
+                                b_locs = (
+                                    (w6, 0),
+                                    (w6, 1),
+                                    (w6, 2),
+                                    (w6, 3),
+                                    (w7, 0),
+                                    (w7, 1),
+                                    (w7, 2),
+                                )
+
+                                if use_bw_v8:
+                                    bp = [
+                                        _ptx_half2_pack(
+                                            bv[2 * p + 1],
+                                            bv[2 * p + 2] if (2 * p + 2) < num_bases else c0_f,
+                                        )
+                                        for p in range(n_pairs)
+                                    ]
+                                    acc_r = c0_i32
+                                    acc_g = c0_i32
+                                    acc_b = c0_i32
+                                    for p in range(n_pairs):
+                                        rw, rb = r_locs[p]
+                                        gw, gb = g_locs[p]
+                                        bw, bb = b_locs[p]
+                                        bp_p = bp[p]
+                                        acc_r = _ptx_nvfp4_fma_byte(acc_r, rw, rb, bp_p)
+                                        acc_g = _ptx_nvfp4_fma_byte(acc_g, gw, gb, bp_p)
+                                        acc_b = _ptx_nvfp4_fma_byte(acc_b, bw, bb, bp_p)
+                                    sum_r = _ptx_half2_sum_f32(acc_r)
+                                    sum_g = _ptx_half2_sum_f32(acc_g)
+                                    sum_b = _ptx_half2_sum_f32(acc_b)
+                                    if num_bases == 16:
+                                        rg15_h2 = _ptx_cvt_f16x2_e2m1x2_byte(w5, 3)
+                                        b15_h2 = _ptx_cvt_f16x2_e2m1x2_byte(w7, 3)
+                                        bv15 = bv[15]
+                                        sum_r = math_d.fma(
+                                            bv15, _ptx_half2_get(rg15_h2, False), sum_r
+                                        )
+                                        sum_g = math_d.fma(
+                                            bv15, _ptx_half2_get(rg15_h2, True), sum_g
+                                        )
+                                        sum_b = math_d.fma(
+                                            bv15, _ptx_half2_get(b15_h2, False), sum_b
+                                        )
+                                else:
+                                    # Hopper sm_90a fallback: portable bit-exact E2M1 decode
+                                    c_0xf = arith.constant(i32, 0xF)
+                                    c_4_i32 = arith.constant(i32, 4)
+
+                                    def _accum_ch_hopper(locs):
+                                        acc_f = c0_f
+                                        for p in range(n_pairs):
+                                            w_p, b_idx = locs[p]
+                                            sh_lo = b_idx * 8
+                                            nib_lo = arith.andi(
+                                                w_p
+                                                if sh_lo == 0
+                                                else arith.shrui(w_p, arith.constant(i32, sh_lo)),
+                                                c_0xf,
+                                            )
+                                            acc_f = math_d.fma(
+                                                bv[2 * p + 1],
+                                                _mlir_decode_e2m1_nibble_f32(nib_lo),
+                                                acc_f,
+                                            )
+                                            if (2 * p + 2) < num_bases:
+                                                nib_hi = arith.andi(
+                                                    arith.shrui(
+                                                        w_p, arith.constant(i32, sh_lo + 4)
+                                                    ),
+                                                    c_0xf,
+                                                )
+                                                acc_f = math_d.fma(
+                                                    bv[2 * p + 2],
+                                                    _mlir_decode_e2m1_nibble_f32(nib_hi),
+                                                    acc_f,
+                                                )
+                                        return acc_f
+
+                                    sum_r = _accum_ch_hopper(r_locs)
+                                    sum_g = _accum_ch_hopper(g_locs)
+                                    sum_b = _accum_ch_hopper(b_locs)
+                                    if num_bases == 16:
+                                        rg15_b = arith.shrui(w5, arith.constant(i32, 24))
+                                        b15_b = arith.shrui(w7, arith.constant(i32, 24))
+                                        bv15 = bv[15]
+                                        sum_r = math_d.fma(
+                                            bv15,
+                                            _mlir_decode_e2m1_nibble_f32(arith.andi(rg15_b, c_0xf)),
+                                            sum_r,
+                                        )
+                                        sum_g = math_d.fma(
+                                            bv15,
+                                            _mlir_decode_e2m1_nibble_f32(
+                                                arith.andi(arith.shrui(rg15_b, c_4_i32), c_0xf)
+                                            ),
+                                            sum_g,
+                                        )
+                                        sum_b = math_d.fma(
+                                            bv15,
+                                            _mlir_decode_e2m1_nibble_f32(arith.andi(b15_b, c_0xf)),
+                                            sum_b,
+                                        )
+
+                                rgb_r = _fmax(
+                                    math_d.fma(sc_r, sum_r, math_d.fma(bv[0], sh0_r, c05_f)), c0_f
+                                )
+                                rgb_g = _fmax(
+                                    math_d.fma(sc_g, sum_g, math_d.fma(bv[0], sh0_g, c05_f)), c0_f
+                                )
+                                rgb_b = _fmax(
+                                    math_d.fma(sc_b, sum_b, math_d.fma(bv[0], sh0_b, c05_f)), c0_f
+                                )
 
                     if write_aos:
                         aos_base = arith.muli(i_i64, arith.constant(i64, 8))
@@ -3138,7 +3318,157 @@ def infer_rasterize_rgbt_f16_pallas(
     return rgbt.reshape(1, height, width, 4)
 
 
+def compress_sh3_nvfp4_pallas(coeffs_f16: Array, opacities: Array) -> tuple[Array, Array]:
+    """Blackwell ``sm_100+`` hardware PTX encoder for 32 B/GS NVFP4 SH3 bitstreams.
+
+    Encodes ``[N, 16, 3]`` float16 SH3 coefficients into contiguous ``[N, 8]`` uint32
+    (32 bytes/Gaussian) + ``[1]`` float32 global decode scale ``s_dec`` using native
+    ``cvt.rn.satfinite.e4m3x2.f32``, ``cvt.rn.satfinite.e2m1x2.f32``, and 256-bit
+    ``st.global.v8.b32``. Bit-exact with :func:`splatax.experimental.render._sh_codec._compress_sh3_nvfp4`.
+    """
+    c_f16 = jnp.asarray(coeffs_f16, dtype=jnp.float16).reshape((-1, 16, 3))
+    n_gauss = int(c_f16.shape[0])
+    if n_gauss == 0:
+        return jnp.zeros((0, 8), dtype=jnp.uint32), jnp.ones((1,), dtype=jnp.float32)
+
+    shn = c_f16[:, 1:16, :].astype(jnp.float32)
+    vis = jnp.asarray(opacities, dtype=jnp.float32) >= 0.005
+    amax_vis = jnp.max(jnp.where(vis[:, None, None], jnp.abs(shn), jnp.float32(0.0)))
+    amax_all = jnp.max(jnp.abs(shn))
+    amax = jnp.where(jnp.any(vis), amax_vis, amax_all)
+    s_dec = jnp.maximum(amax / jnp.float32(6.0 * 448.0), jnp.float32(1e-12)).astype(jnp.float32)
+    s_dec_1d = s_dec.reshape((1,))
+    c_1d = c_f16.reshape((-1,))
+    block = 256
+
+    def kernel(c_ref, s_ref, out_ref):
+        bid_arg = mgpu_program_id(0)
+
+        @plgpu.inline_mgpu(
+            arg_types=(_REF_RO, _REF_RO, _REF_WO, plgpu.Layout.WG_SPLAT),
+            return_type=(),
+        )
+        def _encode(ctx, c_ir, s_ir, out_ir, bid_fa):
+            del ctx
+            idx_ty = ir.IndexType.get()
+            i32 = ir.IntegerType.get_signless(32)
+            i64 = ir.IntegerType.get_signless(64)
+            f32 = ir.F32Type.get()
+            tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            bid = _extract_splat(bid_fa)
+            i_i32 = arith.addi(arith.muli(bid, arith.constant(i32, block)), tid_i32)
+
+            if_in = scf.IfOp(
+                arith.cmpi(arith.CmpIPredicate.slt, i_i32, arith.constant(i32, n_gauss))
+            )
+            with ir.InsertionPoint(if_in.then_block):
+                i_i64 = arith.extsi(i64, i_i32)
+                c0_f = arith.constant(f32, 0.0)
+                c1_f = arith.constant(f32, 1.0)
+                c6_f = arith.constant(f32, 6.0)
+                c8_i32 = arith.constant(i32, 8)
+                c16_i32 = arith.constant(i32, 16)
+                c24_i32 = arith.constant(i32, 24)
+                m_u16 = arith.constant(i32, 0xFFFF)
+                m_u8 = arith.constant(i32, 0xFF)
+
+                s_dec_v = memref_d.load(s_ir, [arith.constant(idx_ty, 0)])
+                inv_6_sdec = arith.divf(c1_f, arith.mulf(c6_f, s_dec_v))
+
+                base_c64 = arith.muli(i_i64, arith.constant(i64, 48))
+                raw_w: list[ir.Value] = []
+                for blk in range(6):
+                    off64 = (
+                        base_c64 if blk == 0 else arith.addi(base_c64, arith.constant(i64, blk * 8))
+                    )
+                    raw_w.extend(_ptx_ld_global_v4_f16_as_i32(c_ir, off64))
+
+                # Unpack 45 higher-order SH coeffs (indices 3..47 in flat [16, 3] f16)
+                ch_vals: list[list[ir.Value]] = [[], [], []]
+                for flat_idx in range(3, 48):
+                    wv = raw_w[flat_idx // 2]
+                    val = _ptx_half2_get(wv, (flat_idx & 1) == 1)
+                    ch_vals[flat_idx % 3].append(val)
+
+                ch_amax: list[ir.Value] = []
+                for ch in range(3):
+                    mx_v = c0_f
+                    for v in ch_vals[ch]:
+                        mx_v = _fmax(mx_v, _ptx_abs(v))
+                    ch_amax.append(mx_v)
+
+                sc_rg_u16 = _ptx_cvt_e4m3x2_f32(
+                    arith.mulf(ch_amax[0], inv_6_sdec),
+                    arith.mulf(ch_amax[1], inv_6_sdec),
+                )
+                sc_b0_u16 = _ptx_cvt_e4m3x2_f32(arith.mulf(ch_amax[2], inv_6_sdec), c0_f)
+
+                w0 = raw_w[0]
+                w1 = arith.ori(arith.andi(raw_w[1], m_u16), arith.shli(sc_rg_u16, c16_i32))
+                srg_h2 = _ptx_cvt_f16x2_e4m3x2_from_u32(w1, high_half=True)
+                eff_sc = [
+                    arith.mulf(_ptx_half2_get(srg_h2, False), s_dec_v),
+                    arith.mulf(_ptx_half2_get(srg_h2, True), s_dec_v),
+                    arith.mulf(_ptx_cvt_f32_e4m3_byte0(sc_b0_u16), s_dec_v),
+                ]
+                inv_sc = [
+                    arith.select(
+                        arith.cmpf(arith.CmpFPredicate.OGT, es, c0_f),
+                        arith.divf(
+                            c1_f,
+                            arith.select(arith.cmpf(arith.CmpFPredicate.OGT, es, c0_f), es, c1_f),
+                        ),
+                        c0_f,
+                    )
+                    for es in eff_sc
+                ]
+
+                def _enc_pair(a_v: ir.Value, b_v: ir.Value) -> ir.Value:
+                    return _ptx_cvt_e2m1x2_f32(a_v, b_v)
+
+                r_n = [arith.mulf(v, inv_sc[0]) for v in ch_vals[0]]
+                g_n = [arith.mulf(v, inv_sc[1]) for v in ch_vals[1]]
+                b_n = [arith.mulf(v, inv_sc[2]) for v in ch_vals[2]]
+
+                rp = [_enc_pair(r_n[2 * p], r_n[2 * p + 1]) for p in range(7)]
+                gp = [_enc_pair(g_n[2 * p], g_n[2 * p + 1]) for p in range(7)]
+                bp = [_enc_pair(b_n[2 * p], b_n[2 * p + 1]) for p in range(7)]
+                rg15 = _enc_pair(r_n[14], g_n[14])
+                b15 = _enc_pair(b_n[14], c0_f)
+
+                def _pack4(
+                    b0_v: ir.Value, b1_v: ir.Value, b2_v: ir.Value, b3_v: ir.Value
+                ) -> ir.Value:
+                    return arith.ori(
+                        arith.ori(b0_v, arith.shli(b1_v, c8_i32)),
+                        arith.ori(arith.shli(b2_v, c16_i32), arith.shli(b3_v, c24_i32)),
+                    )
+
+                w2 = _pack4(arith.andi(sc_b0_u16, m_u8), rp[0], rp[1], rp[2])
+                w3 = _pack4(rp[3], rp[4], rp[5], rp[6])
+                w4 = _pack4(gp[0], gp[1], gp[2], gp[3])
+                w5 = _pack4(gp[4], gp[5], gp[6], rg15)
+                w6 = _pack4(bp[0], bp[1], bp[2], bp[3])
+                w7 = _pack4(bp[4], bp[5], bp[6], b15)
+
+                out_base64 = arith.shli(i_i64, arith.constant(i64, 3))
+                _ptx_st_global_v8_i32((w0, w1, w2, w3, w4, w5, w6, w7), out_ir, out_base64)
+                scf.yield_([])
+
+        _encode(c_ref, s_ref, out_ref, bid_arg)
+
+    packed = mgpu_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((n_gauss * 8,), jnp.uint32),
+        grid=(cdiv(n_gauss, block),),
+        num_threads=2,
+        pdl_launch=True,
+    )(c_1d, s_dec_1d)
+    return packed.reshape((n_gauss, 8)), s_dec_1d
+
+
 __all__ = [
+    "compress_sh3_nvfp4_pallas",
     "infer_proj_sh_pallas",
     "infer_rasterize_macro16_pallas",
     "infer_rasterize_rgbt_f16_pallas",

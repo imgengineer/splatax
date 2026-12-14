@@ -139,6 +139,8 @@ def _make_pure_render_splats_fn(
         _shn_v_gate: tuple[Array, Array] | None = None,
         _skip_aux_outputs: bool = False,
         _skip_median: bool = False,
+        _bf16_aos: bool = False,
+        _sh3_nvfp4: bool = False,
     ):
         means = splats["means"]
         quats = splats["quats"]
@@ -186,6 +188,7 @@ def _make_pure_render_splats_fn(
                 _shn_v_gate=_shn_v_gate,
                 _skip_aux_outputs=_skip_aux_outputs,
                 _skip_median=_skip_median,
+                _sh3_nvfp4=_sh3_nvfp4,
             )
         has_non_pinhole = (
             camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
@@ -231,6 +234,8 @@ def _make_pure_render_splats_fn(
             _packed_slots=_packed_slots,
             _active_sh_degree=_active_sh_degree,
             _shn_v_gate=_shn_v_gate,
+            _bf16_aos=_bf16_aos,
+            _sh3_nvfp4=_sh3_nvfp4,
         )
 
     return _render
@@ -336,7 +341,10 @@ class TrainConfig:
     quats_lr: float = 1e-3
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
+    shN_param_dtype: Literal["float32", "bfloat16"] = "float32"
     shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32"
+    raster_aos_dtype: Literal["float32", "bfloat16"] = "float32"
+    shN_quant: Literal["none", "nvfp4"] = "none"
     shn_active_ratio: float = 1.0
     shn_active_start_iter: int = 15_000
     shn_active_update_every: int = 500
@@ -595,13 +603,34 @@ class Trainer:
             raise ValueError(
                 "grow_budget_max and post_prune_every require strategy='default' and use_bucketing=True"
             )
+        if self.cfg.shN_param_dtype not in ("float32", "bfloat16"):
+            raise ValueError(
+                f"shN_param_dtype must be 'float32' or 'bfloat16', got {self.cfg.shN_param_dtype!r}"
+            )
+        if self.cfg.raster_aos_dtype not in ("float32", "bfloat16"):
+            raise ValueError(
+                "raster_aos_dtype must be 'float32' or 'bfloat16', "
+                f"got {self.cfg.raster_aos_dtype!r}"
+            )
+        if self.cfg.shN_quant not in ("none", "nvfp4"):
+            raise ValueError(f"shN_quant must be 'none' or 'nvfp4', got {self.cfg.shN_quant!r}")
         if self.cfg.shN_moment_dtype not in ("float32", "bfloat16", "bfloat16_row", "rmsprop_row"):
             raise ValueError(
                 "shN_moment_dtype must be 'float32', 'bfloat16', 'bfloat16_row', or 'rmsprop_row', "
                 f"got {self.cfg.shN_moment_dtype!r}"
             )
+        if self.cfg.shN_param_dtype == "bfloat16" and "shN" in self.scene.splats:
+            shn_entry = self.scene.splats["shN"]
+            if isinstance(shn_entry, nnx.Variable):
+                val_shn = shn_entry.get_value()
+                if val_shn.dtype != jnp.bfloat16:
+                    shn_entry.set_value(val_shn.astype(jnp.bfloat16))
+            elif jnp.asarray(shn_entry).dtype != jnp.bfloat16:
+                self.scene.splats["shN"] = jnp.asarray(shn_entry, dtype=jnp.bfloat16)
         shn_m_dtype = (
-            jnp.bfloat16 if self.cfg.shN_moment_dtype in ("bfloat16", "bfloat16_row") else None
+            jnp.bfloat16
+            if self.cfg.shN_moment_dtype in ("bfloat16", "bfloat16_row")
+            else (jnp.float32 if self.cfg.shN_moment_dtype == "float32" else None)
         )
         shn_row_v = self.cfg.shN_moment_dtype in ("bfloat16_row", "rmsprop_row")
         shn_drop_m = self.cfg.shN_moment_dtype == "rmsprop_row"
@@ -1006,6 +1035,9 @@ class Trainer:
         aux_config: dict[str, Any] | None = None,
         dynamic_sh_degree: bool = False,
         shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
+        shn_param_bf16: bool = False,
+        bf16_aos: bool = False,
+        shn_quant: Literal["none", "nvfp4"] = "none",
         enable_tile_bwd_sampling: bool = False,
         enable_shn_v_gate: bool = False,
     ):
@@ -1045,6 +1077,9 @@ class Trainer:
             aux_key,
             bool(dynamic_sh_degree),
             shn_moment_mode,
+            bool(shn_param_bf16),
+            bool(bf16_aos),
+            shn_quant,
             bool(enable_tile_bwd_sampling),
             bool(enable_shn_v_gate),
         )
@@ -1140,6 +1175,9 @@ class Trainer:
                 mcmc_noise_k=mcmc_noise_k,
                 aux_config=aux_config,
                 shn_moment_mode=shn_moment_mode,
+                shn_param_bf16=bool(shn_param_bf16),
+                bf16_aos=bool(bf16_aos),
+                shn_quant=shn_quant,
                 enable_tile_bwd_sampling=bool(enable_tile_bwd_sampling),
                 tile_size=int(self.cfg.tile_size),
                 enable_shn_v_gate=bool(enable_shn_v_gate),
@@ -1189,6 +1227,8 @@ class Trainer:
         _shn_v_gate: tuple[Array, Array] | None = None,
         _skip_aux_outputs: bool = False,
         _skip_median: bool = False,
+        _bf16_aos: bool = False,
+        _sh3_nvfp4: bool = False,
     ):
         if splats is self.scene.splats and self._bucket_dirty and not self._syncing_bucket:
             self._flush_bucket()
@@ -1266,6 +1306,7 @@ class Trainer:
                 _shn_v_gate=_shn_v_gate,
                 _skip_aux_outputs=_skip_aux_outputs,
                 _skip_median=_skip_median,
+                _sh3_nvfp4=_sh3_nvfp4,
             )
 
         has_non_pinhole = (
@@ -1309,6 +1350,8 @@ class Trainer:
             _packed_slots=_packed_slots,
             _active_sh_degree=_active_sh_degree,
             _shn_v_gate=_shn_v_gate,
+            _bf16_aos=_bf16_aos,
+            _sh3_nvfp4=_sh3_nvfp4,
         )
 
     def _take_dummy_stat(self, attr: str, device: Any | None = None) -> Array:
@@ -1565,6 +1608,8 @@ class Trainer:
                     _has_alpha_grad=False,
                     _skip_isect_tail=True,
                     _packed_slots=packed_slots,
+                    _bf16_aos=(self.cfg.raster_aos_dtype == "bfloat16"),
+                    _sh3_nvfp4=(self.cfg.shN_quant == "nvfp4"),
                 )
                 renders = out[0][..., :3]
                 info = out[-1]
@@ -2049,7 +2094,9 @@ class Trainer:
                 and len({(b1, b2, eps) for _, b1, b2, eps in opt_hparams_list}) == 1
                 and "sh0" in params_in
                 and "shN" in params_in
-                and all(params_in[k].dtype == jnp.float32 for k in ("means", "sh0", "shN"))
+                and params_in["means"].dtype == jnp.float32
+                and params_in["sh0"].dtype == jnp.float32
+                and params_in["shN"].dtype in (jnp.float32, jnp.bfloat16)
                 and int(params_in["sh0"].size) // cap == 3
                 and 0 < int(params_in["shN"].size) // cap <= 72
                 and (int(params_in["shN"].size) // cap) % 3 == 0
@@ -2091,6 +2138,8 @@ class Trainer:
                     q_val = 1.0 - float(self.cfg.shn_active_ratio)
                     self._shn_v_thr = float(jnp.quantile(v_in["shN"][:n].reshape(-1), q_val))
                     self._shn_v_thr_arr = jnp.asarray(self._shn_v_thr, dtype=jnp.float32)
+            shn_param_bf16 = bool("shN" in params_in and params_in["shN"].dtype == jnp.bfloat16)
+            need_shn_sr_seed = (shn_mode == "bfloat16") or shn_param_bf16
             compiled_step = self._get_jit_step(
                 cap=cap,
                 c=C,
@@ -2120,6 +2169,9 @@ class Trainer:
                 aux_config=aux_config,
                 dynamic_sh_degree=can_dyn_sh,
                 shn_moment_mode=shn_mode,
+                shn_param_bf16=shn_param_bf16,
+                bf16_aos=(self.cfg.raster_aos_dtype == "bfloat16"),
+                shn_quant=self.cfg.shN_quant,
                 enable_tile_bwd_sampling=use_tile_bwd,
                 enable_shn_v_gate=use_shn_v_gate,
             )
@@ -2146,7 +2198,7 @@ class Trainer:
                     sh_arr = jnp.asarray(sh_degree, dtype=jnp.int32)
                     self._sh_deg_scalar_cache[sh_degree] = sh_arr
                 extra_args.append(sh_arr)
-            if shn_mode == "bfloat16":
+            if need_shn_sr_seed:
                 sr_val = (int(step) ^ ((int(self.cfg.seed) * 0x9E3779B9) & 0xFFFFFFFF)) & 0xFFFFFFFF
                 if sr_val >= 0x80000000:
                     sr_val -= 0x100000000
@@ -3408,7 +3460,7 @@ class Trainer:
                     v_fallback_shape = (
                         (arr.shape[0],) + (1,) * (arr.ndim - 1) if use_row_v else arr.shape
                     )
-                    v_fallback_dtype = arr.dtype if use_row_v else fallback_dtype
+                    v_fallback_dtype = jnp.float32 if use_row_v else fallback_dtype
                     st["exp_avg"] = (
                         saved_m[name]
                         if name in saved_m
@@ -3658,6 +3710,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--strategy", choices=("default", "mcmc"), default="default")
     parser.add_argument("--means-lr-final", type=float, default=None)
     parser.add_argument(
+        "--shN-param-dtype",
+        dest="shN_param_dtype",
+        choices=("float32", "bfloat16"),
+        default="float32",
+        help=(
+            "Parameter storage dtype for higher-order SH (shN): float32 (default) or "
+            "bfloat16 (halves shN VRAM with unbiased stochastic rounding in SelectiveAdam)."
+        ),
+    )
+    parser.add_argument(
         "--shN-moment-dtype",
         dest="shN_moment_dtype",
         choices=("float32", "bfloat16", "bfloat16_row", "rmsprop_row"),
@@ -3667,6 +3729,26 @@ def main(argv: list[str] | None = None) -> None:
             "bfloat16 (BF16 m + stochastic-rounded BF16 v), bfloat16_row "
             "(BF16 m + per-Gaussian FP32 scalar v), or rmsprop_row "
             "(drop m, keep per-Gaussian FP32 scalar v and skip zero-grad shN updates)."
+        ),
+    )
+    parser.add_argument(
+        "--raster-aos-dtype",
+        dest="raster_aos_dtype",
+        choices=("float32", "bfloat16"),
+        default="float32",
+        help=(
+            "Rasterizer tile-local AoS payload precision on Pallas 16x16 RGB: float32 (48 B/GS, "
+            "default) or bfloat16 (32 B/GS with exact FP32 means2d and packed bf16x2 attributes)."
+        ),
+    )
+    parser.add_argument(
+        "--shN-quant",
+        dest="shN_quant",
+        choices=("none", "nvfp4"),
+        default="none",
+        help=(
+            "In-training higher-order SH quantization: none (default) or nvfp4 "
+            "(Blackwell hardware E2M1/E4M3 QAT with STE backward for 32 B/GS NVFP4 deployment)."
         ),
     )
     parser.add_argument(
@@ -3826,7 +3908,10 @@ def main(argv: list[str] | None = None) -> None:
         mode=args.mode,
         strategy=args.strategy,
         means_lr_final=args.means_lr_final,
+        shN_param_dtype=args.shN_param_dtype,
         shN_moment_dtype=args.shN_moment_dtype,
+        raster_aos_dtype=args.raster_aos_dtype,
+        shN_quant=args.shN_quant,
         shn_active_ratio=args.shn_active_ratio,
         shn_active_start_iter=args.shn_active_start_iter,
         shn_active_update_every=args.shn_active_update_every,

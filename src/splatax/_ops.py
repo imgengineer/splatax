@@ -300,6 +300,29 @@ def persp_proj(
     return proj(means, covars, Ks, width, height, camera_model="pinhole")
 
 
+def _fake_quant_shN_nvfp4_ste(shN: Array, degrees_to_use: int) -> Array:
+    """STE NVFP4 per-channel quantizer matching Blackwell ``_mlir_nvfp4_shn_dot``."""
+    n_act = max((degrees_to_use + 1) ** 2 - 1, 0)
+    k_tot = int(shN.shape[-2])
+    if n_act == 0 or k_tot == 0:
+        return shN
+    n_use = min(n_act, k_tot)
+    x = shN.astype(jnp.float32)
+    x_act = x[..., :n_use, :]
+    amax = jnp.max(jnp.abs(x_act), axis=-2, keepdims=True)
+    s_raw = amax * jnp.float32(256.0 / 6.0)
+    s_fp8 = jax.lax.optimization_barrier(s_raw.astype(jnp.float8_e4m3fn)).astype(jnp.float32)
+    eff_scale = s_fp8 * jnp.float32(1.0 / 256.0)
+    safe_s = jnp.where(eff_scale > 0.0, eff_scale, jnp.float32(1.0))
+    scaled = jnp.where(eff_scale > 0.0, x_act / safe_s, jnp.float32(0.0))
+    q = jax.lax.optimization_barrier(scaled.astype(jnp.float4_e2m1fn)).astype(jnp.float32)
+    deq_act = q * eff_scale
+    out_act = x_act + jax.lax.stop_gradient(deq_act - x_act)
+    if n_use < k_tot:
+        return jnp.concatenate([out_act, x[..., n_use:, :]], axis=-2)
+    return out_act
+
+
 def spherical_harmonics(
     degrees_to_use: int,
     means: Array,
@@ -319,6 +342,7 @@ def spherical_harmonics(
     _radii_mask: Array | None = None,
     _active_sh_degree: Array | None = None,
     _shn_v_gate: tuple[Array, Array] | None = None,
+    _shn_nvfp4: bool = False,
 ) -> Array:
     """Evaluate spherical harmonics (SH) colors for every camera and Gaussian.
 
@@ -388,14 +412,47 @@ def spherical_harmonics(
     sh_dtype_ok = c_dtype in (jnp.float32, jnp.float16, jnp.bfloat16) and (
         not isinstance(coeffs_arg, tuple) or coeffs_arg[0].dtype == coeffs_arg[1].dtype
     )
-    if _use_pallas(means.dtype) and sh_dtype_ok and sh_supported:
+    sh_dtype_ok_pallas = sh_dtype_ok or (
+        isinstance(coeffs_arg, tuple)
+        and coeffs_arg[0].dtype == jnp.float32
+        and coeffs_arg[1].dtype == jnp.bfloat16
+    )
+    if _use_pallas(means.dtype) and sh_dtype_ok_pallas and sh_supported:
+        from .pallas._mgpu import _is_blackwell
         from .pallas.sh import spherical_harmonics_pallas
 
+        native_nvfp4 = bool(
+            _shn_nvfp4
+            and isinstance(coeffs_arg, tuple)
+            and degrees_to_use >= 1
+            and gaussian_ids is None
+            and means.shape[:-2] == viewmats.shape[:-3]
+            and c_dim <= 4
+            and int(coeffs_arg[0].shape[-2]) == 1
+            and (int(coeffs_arg[0].shape[-2]) + int(coeffs_arg[1].shape[-2])) <= 25
+            and int(viewmats.shape[-3]) == 1
+            and _is_blackwell()
+        )
+        pallas_coeffs = coeffs_arg
+        if _shn_nvfp4 and not native_nvfp4 and degrees_to_use >= 1:
+            if isinstance(coeffs_arg, tuple):
+                pallas_coeffs = (
+                    coeffs_arg[0],
+                    _fake_quant_shN_nvfp4_ste(coeffs_arg[1], degrees_to_use),
+                )
+            elif int(coeffs_arg.shape[-2]) > 1:
+                pallas_coeffs = jnp.concatenate(
+                    [
+                        coeffs_arg[..., :1, :].astype(jnp.float32),
+                        _fake_quant_shN_nvfp4_ste(coeffs_arg[..., 1:, :], degrees_to_use),
+                    ],
+                    axis=-2,
+                )
         return spherical_harmonics_pallas(
             degrees_to_use,
             means,
             viewmats,
-            coeffs_arg,
+            pallas_coeffs,
             masks=masks,
             batch_ids=batch_ids,
             camera_ids=camera_ids,
@@ -409,7 +466,24 @@ def spherical_harmonics(
             radii_mask=_radii_mask,
             active_degree=_active_sh_degree,
             shn_v_gate=_shn_v_gate,
+            shn_nvfp4=native_nvfp4,
         )
+    if _shn_nvfp4 and degrees_to_use >= 1:
+        if isinstance(coeffs_arg, tuple):
+            coeffs_arg = (
+                coeffs_arg[0],
+                _fake_quant_shN_nvfp4_ste(coeffs_arg[1], degrees_to_use).astype(
+                    coeffs_arg[0].dtype
+                ),
+            )
+        elif int(coeffs_arg.shape[-2]) > 1:
+            coeffs_arg = jnp.concatenate(
+                [
+                    coeffs_arg[..., :1, :].astype(jnp.float32),
+                    _fake_quant_shN_nvfp4_ste(coeffs_arg[..., 1:, :], degrees_to_use),
+                ],
+                axis=-2,
+            ).astype(c_dtype)
     if _use_cute(means.dtype) and sh_dtype_ok and sh_supported:
         from .kernels.sh import spherical_harmonics_cute
 
@@ -1614,6 +1688,8 @@ def rasterize_to_pixels(
     _skip_invisible_zero: bool = False,
     _mask_sh_grad: bool = False,
     _pack_sh3: tuple[Array, Array, Array, Array] | None = None,
+    _bf16_aos: bool = False,
+    _sh3_nvfp4: bool = False,
 ) -> tuple[Array, Array]:
     """Rasterize projected 3D Gaussians into images by tile-based alpha compositing.
 
@@ -1710,6 +1786,8 @@ def rasterize_to_pixels(
             skip_invisible_zero=_skip_invisible_zero,
             mask_sh_grad=_mask_sh_grad,
             sh3=_pack_sh3,
+            bf16_aos=_bf16_aos,
+            sh3_nvfp4=_sh3_nvfp4,
         )
     if _mask_sh_grad or _pack_sh3 is not None:
         raise ValueError("_mask_sh_grad and _pack_sh3 are only supported on the Pallas backend")

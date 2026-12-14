@@ -100,6 +100,8 @@ def _resolve_color_mode(scene_sh_degree: int, sh_compression_mode: SHCompression
             return 3
         if sh_compression_mode is SHCompressionMode.PACKED_16B:
             return 4
+        if sh_compression_mode is SHCompressionMode.NVFP4:
+            return 5
     raise ValueError(
         f"Unsupported sh_degree={scene_sh_degree}, sh_compression_mode={sh_compression_mode}"
     )
@@ -167,9 +169,14 @@ def _infer_gpu_pipeline(
 
     color_mode = _resolve_color_mode(scene_sh_degree, sh_compression_mode)
     comp = sh_compressed
-    if color_mode in (3, 4) and comp is None:
+    if color_mode in (3, 4, 5) and comp is None:
         opacities = qso_packed[:, 7].astype(jnp.float32)
         comp = compress_sh3(colors_packed.reshape((-1, 16, 3)), opacities, sh_compression_mode)
+    if backend == "cute" and color_mode == 5:
+        assert comp is not None
+        colors_packed = decompress_sh3(comp[0], comp[1], SHCompressionMode.NVFP4)
+        color_mode = 2
+        comp = None
 
     use_fused_aos = output_rgbt_f16
     radii, means2d, depths, conics, opacities, colors_or_aos = _proj_sh_fn(

@@ -48,7 +48,7 @@ def pack_gaussian_inference_scene(
             - ``[N, 4]`` float16 for RGB (``sh_degree == -1``)
             - ``[N, K, 3]`` float32 for SH0-2
             - ``[N, 16, 3]`` float16 for SH3 ``NONE``
-            - ``[N, 48]`` float16 for SH3 ``PACKED_32B`` and ``PACKED_16B``
+            - ``[N, 48]`` float16 for SH3 ``PACKED_32B``, ``PACKED_16B`` and ``NVFP4``
     """
     if not isinstance(sh_degree, int) or isinstance(sh_degree, bool):
         raise TypeError(f"sh_degree must be an int; got {type(sh_degree).__name__}")

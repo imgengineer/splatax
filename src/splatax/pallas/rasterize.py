@@ -34,8 +34,10 @@ from ._mgpu import (
     _extract_splat,
     _inline_ptx,
     _is_blackwell,
+    _mlir_bf16x2_get,
     _mlir_butterfly_warp_sums,
     _mlir_flush_chunk_grads_packed,
+    _mlir_nvfp4_shn_dot,
     _mlir_splitk_dispatch_bwd,
     _mlir_splitk_load_planes,
     _mlir_splitk_store_planes,
@@ -47,13 +49,16 @@ from ._mgpu import (
     _ptx_cp_async_16_u32,
     _ptx_cp_async_commit,
     _ptx_cp_async_wait_all,
+    _ptx_cvt_bf16x2_f32,
     _ptx_ex2_approx,
+    _ptx_ld_global_bf16_as_f32,
     _ptx_ld_global_v2_f32,
     _ptx_ld_global_v2_i32,
     _ptx_ld_global_v4_f32,
     _ptx_ld_shared_f32,
     _ptx_ld_shared_i32,
     _ptx_ld_shared_v2_f32,
+    _ptx_ld_shared_v2_i32,
     _ptx_ld_shared_v4_f32,
     _ptx_lg2_approx,
     _ptx_rcp_approx,
@@ -438,6 +443,8 @@ def _pack_aos_3dgs_pallas(
     radii_1d: Array | None = None,
     gid_slot: int | None = None,
     sh3: tuple[Array, Array, Array, Array] | None = None,
+    bf16_aos: bool = False,
+    sh3_nvfp4: bool = False,
 ) -> Array:
     """Pack SoA 3DGS attributes into 16B-aligned AoS tuples (8/12/16 f32s) via v4/v8 stores.
 
@@ -448,9 +455,13 @@ def _pack_aos_3dgs_pallas(
     slots, they hold the culling extents from `_mlir_cull_extents`, so the fused kernels cull
     without recomputing them per warp. In deferred SH3 training ``col_1d`` holds SH0;
     evaluate the clamped RGB directly for each compact row instead of gathering dense RGB.
+    With ``bf16_aos=True`` (``cdim == 3``, ``aos_stride == 8``), packs a 32-byte record with
+    exact FP32 ``means2d``, packed ``bf16x2`` conics/opacity/RGB/extents, and exact INT32 ``gid``.
     """
     if m_count <= 0:
         return jnp.zeros((1,), dtype=jnp.float32)
+    if bf16_aos and (cdim != 3 or aos_stride != 8):
+        raise ValueError(f"bf16_aos requires cdim=3 and aos_stride=8, got ({cdim}, {aos_stride})")
 
     use_compact = vis_order_1d is not None and vis_count_1d is not None
     use_radii = (not use_compact) and radii_1d is not None
@@ -458,7 +469,9 @@ def _pack_aos_3dgs_pallas(
     cnt_arg = vis_count_1d if use_compact else jnp.zeros((1,), dtype=jnp.int32)
     rad_arg = radii_1d if use_radii else jnp.zeros((1,), dtype=jnp.int32)
     use_bw_v8 = bool(_is_blackwell() and aos_stride % 8 == 0)
-    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride)
+    ext_slot = 6 if bf16_aos else _aos_cull_ext_slot_3dgs(cdim, aos_stride)
+    shn_is_bf16 = bool(sh3 is not None and sh3[2].dtype == jnp.bfloat16)
+    use_sh3_nvfp4 = bool(sh3_nvfp4 and sh3 is not None and _is_blackwell())
 
     sh_args = () if sh3 is None else sh3
     n_inputs = 7 + len(sh_args)
@@ -541,45 +554,104 @@ def _pack_aos_3dgs_pallas(
                                 )
                                 shn_base = arith.muli(gi, arith.constant(idx_ty, 45))
 
-                                def _accum_band(
-                                    cur: list[ir.Value], k_lo: int, k_hi: int
-                                ) -> list[ir.Value]:
-                                    out_c = list(cur)
-                                    for k in range(k_lo, k_hi):
-                                        basis = bases[1 + k]
-                                        for ch in range(3):
-                                            off = arith.addi(
-                                                shn_base, arith.constant(idx_ty, 3 * k + ch)
-                                            )
-                                            coeff = memref_d.load(shn_ir, [off])
-                                            out_c[ch] = math_d.fma(basis, coeff, out_c[ch])
-                                    return out_c
+                                def _ld_shn(off_v: ir.Value) -> ir.Value:
+                                    if shn_is_bf16:
+                                        return _ptx_ld_global_bf16_as_f32(shn_ir, off_v)
+                                    return memref_d.load(shn_ir, [off_v])
 
-                                c_d1 = _accum_band(cols, 0, 3)
-                                if_d2 = scf.IfOp(
-                                    arith.cmpi(
-                                        arith.CmpIPredicate.sge, act_deg, arith.constant(i32, 2)
-                                    ),
-                                    [f32, f32, f32],
-                                    has_else=True,
-                                )
-                                with ir.InsertionPoint(if_d2.then_block):
-                                    c_d2 = _accum_band(c_d1, 3, 8)
-                                    if_d3 = scf.IfOp(
+                                if use_sh3_nvfp4:
+
+                                    def _eval_nvfp4_deg(n_b: int) -> list[ir.Value]:
+                                        b_slice = bases[1 : 1 + n_b]
+                                        out_c: list[ir.Value] = []
+                                        for ch in range(3):
+                                            c_ch = [
+                                                _ld_shn(
+                                                    arith.addi(
+                                                        shn_base, arith.constant(idx_ty, 3 * k + ch)
+                                                    )
+                                                )
+                                                for k in range(n_b)
+                                            ]
+                                            out_c.append(
+                                                arith.addf(
+                                                    cols[ch], _mlir_nvfp4_shn_dot(c_ch, b_slice)
+                                                )
+                                            )
+                                        return out_c
+
+                                    if_d2 = scf.IfOp(
                                         arith.cmpi(
-                                            arith.CmpIPredicate.sge, act_deg, arith.constant(i32, 3)
+                                            arith.CmpIPredicate.sge,
+                                            act_deg,
+                                            arith.constant(i32, 2),
                                         ),
                                         [f32, f32, f32],
                                         has_else=True,
                                     )
-                                    with ir.InsertionPoint(if_d3.then_block):
-                                        scf.yield_(_accum_band(c_d2, 8, 15))
-                                    with ir.InsertionPoint(if_d3.else_block):
-                                        scf.yield_(c_d2)
-                                    scf.yield_(list(if_d3.results))
-                                with ir.InsertionPoint(if_d2.else_block):
-                                    scf.yield_(c_d1)
-                                scf.yield_(list(if_d2.results))
+                                    with ir.InsertionPoint(if_d2.then_block):
+                                        if_d3 = scf.IfOp(
+                                            arith.cmpi(
+                                                arith.CmpIPredicate.sge,
+                                                act_deg,
+                                                arith.constant(i32, 3),
+                                            ),
+                                            [f32, f32, f32],
+                                            has_else=True,
+                                        )
+                                        with ir.InsertionPoint(if_d3.then_block):
+                                            scf.yield_(_eval_nvfp4_deg(15))
+                                        with ir.InsertionPoint(if_d3.else_block):
+                                            scf.yield_(_eval_nvfp4_deg(8))
+                                        scf.yield_(list(if_d3.results))
+                                    with ir.InsertionPoint(if_d2.else_block):
+                                        scf.yield_(_eval_nvfp4_deg(3))
+                                    scf.yield_(list(if_d2.results))
+                                else:
+
+                                    def _accum_band(
+                                        cur: list[ir.Value], k_lo: int, k_hi: int
+                                    ) -> list[ir.Value]:
+                                        out_c = list(cur)
+                                        for k in range(k_lo, k_hi):
+                                            basis = bases[1 + k]
+                                            for ch in range(3):
+                                                off = arith.addi(
+                                                    shn_base, arith.constant(idx_ty, 3 * k + ch)
+                                                )
+                                                coeff = _ld_shn(off)
+                                                out_c[ch] = math_d.fma(basis, coeff, out_c[ch])
+                                        return out_c
+
+                                    c_d1 = _accum_band(cols, 0, 3)
+                                    if_d2 = scf.IfOp(
+                                        arith.cmpi(
+                                            arith.CmpIPredicate.sge,
+                                            act_deg,
+                                            arith.constant(i32, 2),
+                                        ),
+                                        [f32, f32, f32],
+                                        has_else=True,
+                                    )
+                                    with ir.InsertionPoint(if_d2.then_block):
+                                        c_d2 = _accum_band(c_d1, 3, 8)
+                                        if_d3 = scf.IfOp(
+                                            arith.cmpi(
+                                                arith.CmpIPredicate.sge,
+                                                act_deg,
+                                                arith.constant(i32, 3),
+                                            ),
+                                            [f32, f32, f32],
+                                            has_else=True,
+                                        )
+                                        with ir.InsertionPoint(if_d3.then_block):
+                                            scf.yield_(_accum_band(c_d2, 8, 15))
+                                        with ir.InsertionPoint(if_d3.else_block):
+                                            scf.yield_(c_d2)
+                                        scf.yield_(list(if_d3.results))
+                                    with ir.InsertionPoint(if_d2.else_block):
+                                        scf.yield_(c_d1)
+                                    scf.yield_(list(if_d2.results))
                             with ir.InsertionPoint(if_d1.else_block):
                                 scf.yield_(cols)
                             cols = list(if_d1.results)
@@ -590,13 +662,45 @@ def _pack_aos_3dgs_pallas(
                                     shifted,
                                     c0_f32,
                                 )
-                        vals: list[ir.Value] = [mx, my, c0, c1, c2, op, *cols]
-                        while len(vals) < aos_stride:
-                            vals.append(c0_f32)
-                        if use_compact and gid_slot is not None:
-                            vals[gid_slot] = arith.bitcast(f32, src_i32)
-                        if ext_slot is not None:
-                            vals[ext_slot], vals[ext_slot + 1] = _mlir_cull_extents(c0, c1, c2, op)
+                        if bf16_aos:
+                            c01_u = _ptx_cvt_bf16x2_f32(c0, c1)
+                            c2op_u = _ptx_cvt_bf16x2_f32(c2, op)
+                            c0_q = _mlir_bf16x2_get(c01_u, high=False)
+                            c1_q = _mlir_bf16x2_get(c01_u, high=True)
+                            c2_q = _mlir_bf16x2_get(c2op_u, high=False)
+                            op_q = _mlir_bf16x2_get(c2op_u, high=True)
+                            ex_q, ey_q = _mlir_cull_extents(c0_q, c1_q, c2_q, op_q)
+                            c_pad = arith.constant(f32, 1.008)
+                            exey_u = _ptx_cvt_bf16x2_f32(
+                                arith.mulf(ex_q, c_pad), arith.mulf(ey_q, c_pad)
+                            )
+                            rg_u = _ptx_cvt_bf16x2_f32(cols[0], cols[1])
+                            b0_u = _ptx_cvt_bf16x2_f32(cols[2], c0_f32)
+                            gid_f = (
+                                arith.bitcast(f32, src_i32)
+                                if (use_compact and gid_slot is not None)
+                                else c0_f32
+                            )
+                            vals: list[ir.Value] = [
+                                mx,
+                                my,
+                                arith.bitcast(f32, c01_u),
+                                arith.bitcast(f32, c2op_u),
+                                arith.bitcast(f32, rg_u),
+                                arith.bitcast(f32, b0_u),
+                                arith.bitcast(f32, exey_u),
+                                gid_f,
+                            ]
+                        else:
+                            vals = [mx, my, c0, c1, c2, op, *cols]
+                            while len(vals) < aos_stride:
+                                vals.append(c0_f32)
+                            if use_compact and gid_slot is not None:
+                                vals[gid_slot] = arith.bitcast(f32, src_i32)
+                            if ext_slot is not None:
+                                vals[ext_slot], vals[ext_slot + 1] = _mlir_cull_extents(
+                                    c0, c1, c2, op
+                                )
                         if use_bw_v8:
                             for v_i in range(aos_stride // 8):
                                 off_i64 = (
@@ -747,6 +851,7 @@ def _backward_3dgs_pallas_fused(
     split_stride: int = _BWD_SPLIT_STRIDE,
     zero_radii_1d: Array | None = None,
     mask_sh_grad: bool = False,
+    bf16_aos: bool = False,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     """Fused MLIR 8x8 quadrant backward kernel with packed warp reduction & double-buffered cp.async.
 
@@ -774,7 +879,7 @@ def _backward_3dgs_pallas_fused(
     n_grad_bufs = len(zero_sizes)
     last_isect = max(n_isects - 1, 0)
     n_vecs = aos_stride // 4
-    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride) if use_aos else None
+    ext_slot = (6 if bf16_aos else _aos_cull_ext_slot_3dgs(cdim, aos_stride)) if use_aos else None
 
     # Pass ONLY live read-only buffers so unused 64-bit GMEM pointers never occupy kernel params/regs.
     ro_arrays: list[Array] = [off_1d, fid_1d, final_t_1d, last_local_1d, v_rgb_1d]
@@ -1567,7 +1672,12 @@ def _backward_3dgs_pallas_fused(
                                             arith.muli(slot_l, arith.constant(i32, aos_stride)),
                                         )
                                         mx_l, my_l = _ptx_ld_shared_v2_f32(sb_l, 0)
-                                        ex_l, ey_l = _ptx_ld_shared_v2_f32(sb_l, ext_slot * 4)
+                                        if bf16_aos:
+                                            exey_l = _ptx_ld_shared_i32(sb_l, 24)
+                                            ex_l = _mlir_bf16x2_get(exey_l, high=False)
+                                            ey_l = _mlir_bf16x2_get(exey_l, high=True)
+                                        else:
+                                            ex_l, ey_l = _ptx_ld_shared_v2_f32(sb_l, ext_slot * 4)
                                         reach_box = _mlir_reaches_rect_ext(
                                             mx_l, my_l, ex_l, ey_l, w_cx_c, w_cy_c, 3.5, 3.5
                                         )
@@ -1587,8 +1697,15 @@ def _backward_3dgs_pallas_fused(
                                             arith.andi(reach_box, outside_box), [i1], has_else=True
                                         )
                                         with ir.InsertionPoint(if_ref.then_block):
-                                            c0_r, c1_r = _ptx_ld_shared_v2_f32(sb_l, 8)
-                                            c2_r, op_r = _ptx_ld_shared_v2_f32(sb_l, 16)
+                                            if bf16_aos:
+                                                c01_u, c2op_u = _ptx_ld_shared_v2_i32(sb_l, 8)
+                                                c0_r = _mlir_bf16x2_get(c01_u, high=False)
+                                                c1_r = _mlir_bf16x2_get(c01_u, high=True)
+                                                c2_r = _mlir_bf16x2_get(c2op_u, high=False)
+                                                op_r = _mlir_bf16x2_get(c2op_u, high=True)
+                                            else:
+                                                c0_r, c1_r = _ptx_ld_shared_v2_f32(sb_l, 8)
+                                                c2_r, op_r = _ptx_ld_shared_v2_f32(sb_l, 16)
                                             scf.yield_(
                                                 [
                                                     _mlir_ellipse_refine_rect(
@@ -1728,17 +1845,36 @@ def _backward_3dgs_pallas_fused(
                                             b_aos_c,
                                             arith.muli(k_i32, arith.constant(i32, aos_stride)),
                                         )
-                                        mx, my, c0_attr, c1_attr = _ptx_ld_shared_v4_f32(sb_k, 0)
-                                        c2_attr, op_attr = _ptx_ld_shared_v2_f32(sb_k, 16)
+                                        if bf16_aos:
+                                            mx, my, c01_f, c2op_f = _ptx_ld_shared_v4_f32(sb_k, 0)
+                                            c01_u = arith.bitcast(i32, c01_f)
+                                            c2op_u = arith.bitcast(i32, c2op_f)
+                                            c0_attr = _mlir_bf16x2_get(c01_u, high=False)
+                                            c1_attr = _mlir_bf16x2_get(c01_u, high=True)
+                                            c2_attr = _mlir_bf16x2_get(c2op_u, high=False)
+                                            op_attr = _mlir_bf16x2_get(c2op_u, high=True)
 
-                                        def _ld_cols() -> list[ir.Value]:
-                                            if cdim == 3:
-                                                r_c, g_c = _ptx_ld_shared_v2_f32(sb_k, 24)
-                                                return [r_c, g_c, _ptx_ld_shared_f32(sb_k, 32)]
-                                            return [
-                                                _ptx_ld_shared_f32(sb_k, (6 + c) * 4)
-                                                for c in range(cdim)
-                                            ]
+                                            def _ld_cols() -> list[ir.Value]:
+                                                rg_u, b0_u = _ptx_ld_shared_v2_i32(sb_k, 16)
+                                                return [
+                                                    _mlir_bf16x2_get(rg_u, high=False),
+                                                    _mlir_bf16x2_get(rg_u, high=True),
+                                                    _mlir_bf16x2_get(b0_u, high=False),
+                                                ]
+                                        else:
+                                            mx, my, c0_attr, c1_attr = _ptx_ld_shared_v4_f32(
+                                                sb_k, 0
+                                            )
+                                            c2_attr, op_attr = _ptx_ld_shared_v2_f32(sb_k, 16)
+
+                                            def _ld_cols() -> list[ir.Value]:
+                                                if cdim == 3:
+                                                    r_c, g_c = _ptx_ld_shared_v2_f32(sb_k, 24)
+                                                    return [r_c, g_c, _ptx_ld_shared_f32(sb_k, 32)]
+                                                return [
+                                                    _ptx_ld_shared_f32(sb_k, (6 + c) * 4)
+                                                    for c in range(cdim)
+                                                ]
                                     else:
                                         assert b_attr is not None
                                         sa_k = _smem_addr_u32(b_attr, k_i32)
@@ -2069,6 +2205,7 @@ def _backward_3dgs_pallas_fused(
                                 s_aos_u32=b_aos,
                                 aos_stride=aos_stride,
                                 mask_sh_grad_ref=g_col_ir if mask_sh_grad else None,
+                                bf16_aos=bf16_aos,
                             )
                         else:
                             # CTA-level flush applies linear c0/c1/c2 & 0.5* once per Gaussian!
@@ -2183,7 +2320,13 @@ def _backward_3dgs_pallas_fused(
                                         if mask_sh_grad and g_ref is g_col_ir:
                                             # All tiles see the same clamped SH color. Mask only
                                             # its gradient, never RGB in the alpha derivative.
-                                            rgb = _ptx_ld_shared_f32(sb_fl, (6 + off_g) * 4)
+                                            if bf16_aos:
+                                                rgb_w = _ptx_ld_shared_i32(
+                                                    sb_fl, 16 if off_g < 2 else 20
+                                                )
+                                                rgb = _mlir_bf16x2_get(rgb_w, high=(off_g == 1))
+                                            else:
+                                                rgb = _ptx_ld_shared_f32(sb_fl, (6 + off_g) * 4)
                                             nz = arith.andi(
                                                 nz, arith.cmpf(arith.CmpFPredicate.OGT, rgb, c0_f32)
                                             )
@@ -2211,8 +2354,14 @@ def _backward_3dgs_pallas_fused(
                                             if compute_absgrad:
                                                 gmx, gmy = vx_f, vy_f
                                             else:
-                                                c0_f, c1_f = _ptx_ld_shared_v2_f32(sb_fl, 8)
-                                                c2_f = _ptx_ld_shared_f32(sb_fl, 16)
+                                                if bf16_aos:
+                                                    c01_u, c2op_u = _ptx_ld_shared_v2_i32(sb_fl, 8)
+                                                    c0_f = _mlir_bf16x2_get(c01_u, high=False)
+                                                    c1_f = _mlir_bf16x2_get(c01_u, high=True)
+                                                    c2_f = _mlir_bf16x2_get(c2op_u, high=False)
+                                                else:
+                                                    c0_f, c1_f = _ptx_ld_shared_v2_f32(sb_fl, 8)
+                                                    c2_f = _ptx_ld_shared_f32(sb_fl, 16)
                                                 gmx = math_d.fma(c0_f, vx_f, arith.mulf(c1_f, vy_f))
                                                 gmy = math_d.fma(c1_f, vx_f, arith.mulf(c2_f, vy_f))
                                             if_m2d = scf.IfOp(
@@ -2297,8 +2446,14 @@ def _backward_3dgs_pallas_fused(
                                             vx_f = _sum_4w(0)
                                             vy_f = _sum_4w(1)
                                             if use_aos:
-                                                c0_f, c1_f = _ptx_ld_shared_v2_f32(sb_fl, 8)
-                                                c2_f = _ptx_ld_shared_f32(sb_fl, 16)
+                                                if bf16_aos:
+                                                    c01_u, c2op_u = _ptx_ld_shared_v2_i32(sb_fl, 8)
+                                                    c0_f = _mlir_bf16x2_get(c01_u, high=False)
+                                                    c1_f = _mlir_bf16x2_get(c01_u, high=True)
+                                                    c2_f = _mlir_bf16x2_get(c2op_u, high=False)
+                                                else:
+                                                    c0_f, c1_f = _ptx_ld_shared_v2_f32(sb_fl, 8)
+                                                    c2_f = _ptx_ld_shared_f32(sb_fl, 16)
                                             else:
                                                 assert b_attr is not None
                                                 sa_fl = _smem_addr_u32(b_attr, lane)
@@ -2510,6 +2665,7 @@ def _forward_3dgs_pallas_fused(
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
     adaptive_split: bool = False,
+    bf16_aos: bool = False,
 ) -> tuple[Array, ...]:
     """Fused 256-thread (1 pix/thread, 8x4 warp tile) forward kernel with cp.async AoS."""
     pixels = n_imgs * height * width
@@ -2523,7 +2679,7 @@ def _forward_3dgs_pallas_fused(
     n_ck_ch = 1 + cdim
     n_attr = 6 + cdim
     n_vecs = aos_stride // 4
-    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride) if use_aos else None
+    ext_slot = (6 if bf16_aos else _aos_cull_ext_slot_3dgs(cdim, aos_stride)) if use_aos else None
     has_to = tile_order_1d is not None
     n_ro = 11 if has_to else 10
     n_alias = 1 if use_split else 0
@@ -2999,7 +3155,14 @@ def _forward_3dgs_pallas_fused(
                                             b_aos_f, arith.muli(slot_l_i32, c_aos_str_i32)
                                         )
                                         mx_l, my_l = _ptx_ld_shared_v2_f32(sb_l_u32, 0)
-                                        ex_l, ey_l = _ptx_ld_shared_v2_f32(sb_l_u32, ext_slot * 4)
+                                        if bf16_aos:
+                                            exey_l = _ptx_ld_shared_i32(sb_l_u32, 24)
+                                            ex_l = _mlir_bf16x2_get(exey_l, high=False)
+                                            ey_l = _mlir_bf16x2_get(exey_l, high=True)
+                                        else:
+                                            ex_l, ey_l = _ptx_ld_shared_v2_f32(
+                                                sb_l_u32, ext_slot * 4
+                                            )
                                         reach_box = _mlir_reaches_rect_ext(
                                             mx_l, my_l, ex_l, ey_l, w_cx_c, w_cy_c, 3.5, 1.5
                                         )
@@ -3019,8 +3182,15 @@ def _forward_3dgs_pallas_fused(
                                             arith.andi(reach_box, outside_box), [i1], has_else=True
                                         )
                                         with ir.InsertionPoint(if_ref.then_block):
-                                            c0_r, c1_r = _ptx_ld_shared_v2_f32(sb_l_u32, 8)
-                                            c2_r, op_r = _ptx_ld_shared_v2_f32(sb_l_u32, 16)
+                                            if bf16_aos:
+                                                c01_u, c2op_u = _ptx_ld_shared_v2_i32(sb_l_u32, 8)
+                                                c0_r = _mlir_bf16x2_get(c01_u, high=False)
+                                                c1_r = _mlir_bf16x2_get(c01_u, high=True)
+                                                c2_r = _mlir_bf16x2_get(c2op_u, high=False)
+                                                op_r = _mlir_bf16x2_get(c2op_u, high=True)
+                                            else:
+                                                c0_r, c1_r = _ptx_ld_shared_v2_f32(sb_l_u32, 8)
+                                                c2_r, op_r = _ptx_ld_shared_v2_f32(sb_l_u32, 16)
                                             scf.yield_(
                                                 [
                                                     _mlir_ellipse_refine_rect(
@@ -3158,13 +3328,35 @@ def _forward_3dgs_pallas_fused(
                                         sb_k_u32 = _smem_addr_u32(
                                             b_aos_h, arith.muli(k_rel, c_aos_str_i32)
                                         )
-                                        mx_k, my_k, c0_attr, c1_attr = _ptx_ld_shared_v4_f32(
-                                            sb_k_u32, 0
-                                        )
-                                        c2_attr, op_attr = _ptx_ld_shared_v2_f32(sb_k_u32, 16)
+                                        if bf16_aos:
+                                            mx_k, my_k, c01_f, c2op_f = _ptx_ld_shared_v4_f32(
+                                                sb_k_u32, 0
+                                            )
+                                            c01_u = arith.bitcast(i32, c01_f)
+                                            c2op_u = arith.bitcast(i32, c2op_f)
+                                            c0_attr = _mlir_bf16x2_get(c01_u, high=False)
+                                            c1_attr = _mlir_bf16x2_get(c01_u, high=True)
+                                            c2_attr = _mlir_bf16x2_get(c2op_u, high=False)
+                                            op_attr = _mlir_bf16x2_get(c2op_u, high=True)
 
-                                        def _ld_col(c_i: int) -> ir.Value:
-                                            return _ptx_ld_shared_f32(sb_k_u32, (6 + c_i) * 4)
+                                            def _ld_cols_fwd() -> list[ir.Value]:
+                                                rg_u, b0_u = _ptx_ld_shared_v2_i32(sb_k_u32, 16)
+                                                return [
+                                                    _mlir_bf16x2_get(rg_u, high=False),
+                                                    _mlir_bf16x2_get(rg_u, high=True),
+                                                    _mlir_bf16x2_get(b0_u, high=False),
+                                                ]
+                                        else:
+                                            mx_k, my_k, c0_attr, c1_attr = _ptx_ld_shared_v4_f32(
+                                                sb_k_u32, 0
+                                            )
+                                            c2_attr, op_attr = _ptx_ld_shared_v2_f32(sb_k_u32, 16)
+
+                                            def _ld_cols_fwd() -> list[ir.Value]:
+                                                return [
+                                                    _ptx_ld_shared_f32(sb_k_u32, (6 + c_i) * 4)
+                                                    for c_i in range(cdim)
+                                                ]
                                     else:
                                         assert b_attr_f is not None
                                         k_i32 = (
@@ -3178,10 +3370,13 @@ def _forward_3dgs_pallas_fused(
                                         c2_attr = _ptx_ld_shared_f32(sa_k_u32, 4 * chunk_sz * 4)
                                         op_attr = _ptx_ld_shared_f32(sa_k_u32, 5 * chunk_sz * 4)
 
-                                        def _ld_col(c_i: int) -> ir.Value:
-                                            return _ptx_ld_shared_f32(
-                                                sa_k_u32, (6 + c_i) * chunk_sz * 4
-                                            )
+                                        def _ld_cols_fwd() -> list[ir.Value]:
+                                            return [
+                                                _ptx_ld_shared_f32(
+                                                    sa_k_u32, (6 + c_i) * chunk_sz * 4
+                                                )
+                                                for c_i in range(cdim)
+                                            ]
 
                                     dx = arith.subf(mx_k, px_f)
                                     dy = arith.subf(my_k, py_f)
@@ -3216,8 +3411,9 @@ def _forward_3dgs_pallas_fused(
                                     if_keep = scf.IfOp(keep_p, ep_tys, has_else=True)
                                     with ir.InsertionPoint(if_keep.then_block):
                                         fac = arith.mulf(a_p, cur_t)
+                                        cols_k = _ld_cols_fwd()
                                         new_acc = [
-                                            math_d.fma(fac, _ld_col(c), cur_acc[c])
+                                            math_d.fma(fac, cols_k[c], cur_acc[c])
                                             for c in range(cdim)
                                         ]
                                         cur_step = arith.addi(rel_h, k_rel)
@@ -4421,6 +4617,7 @@ def _forward_3dgs_pallas(
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
     adaptive_split: bool = False,
+    bf16_aos: bool = False,
 ) -> tuple[Array, ...]:
     if tile_size == 16 and cdim <= 8:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
@@ -4452,6 +4649,7 @@ def _forward_3dgs_pallas(
             split_max_ckpts=split_max_ckpts,
             split_stride=split_stride,
             adaptive_split=adaptive_split,
+            bf16_aos=bf16_aos,
         )
     if tile_size == 8 and cdim <= 8:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
@@ -4893,6 +5091,7 @@ def _backward_3dgs_pallas(
     split_stride: int = _BWD_SPLIT_STRIDE,
     zero_radii_1d: Array | None = None,
     mask_sh_grad: bool = False,
+    bf16_aos: bool = False,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
@@ -4976,6 +5175,7 @@ def _backward_3dgs_pallas(
             split_stride=split_stride,
             zero_radii_1d=zero_radii_1d,
             mask_sh_grad=mask_sh_grad,
+            bf16_aos=bf16_aos,
         )
     if tile_size == 8 and cdim <= 8:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
@@ -5314,7 +5514,7 @@ def _backward_3dgs_pallas(
     return gm, gc, gcol, gop, gbg, gabs
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(16, 36)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(16, 37)))
 @vary_outputs
 def _rast3d_pallas_op(
     m2d,
@@ -5353,6 +5553,7 @@ def _rast3d_pallas_op(
     has_radii: bool,
     has_zero_radii: bool,
     mask_sh_grad: bool,
+    bf16_aos: bool,
 ):
     del carrier, has_carrier, has_alpha_grad, deterministic, has_det_perm, has_zero_radii
     del dp_rows, dp_ends, dp_seg, dp_lim, mask_sh_grad
@@ -5360,8 +5561,9 @@ def _rast3d_pallas_op(
     con_1d = con.reshape(-1)
     col_1d = col.reshape(-1)
     opa_1d = opa.reshape(-1)
-    aos_stride = _aos_stride_3dgs(cdim)
     use_aos = has_compact_vis or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, False)
+    eff_bf16 = bool(bf16_aos and tile_size == 16 and cdim == 3 and use_aos)
+    aos_stride = 8 if eff_bf16 else _aos_stride_3dgs(cdim)
     packed_1d = compact_aos
     if use_aos and not has_compact_vis:
         packed_1d = _pack_aos_3dgs_pallas(
@@ -5373,6 +5575,7 @@ def _rast3d_pallas_op(
             cdim=cdim,
             aos_stride=aos_stride,
             radii_1d=rad_a if has_radii else None,
+            bf16_aos=eff_bf16,
         )
     total_tiles = n_imgs * tw * th
     use_lpt_fwd = _should_use_lpt_3dgs(tile_size, cdim, total_tiles, n_isects)
@@ -5415,6 +5618,7 @@ def _rast3d_pallas_op(
         has_pair_count=has_pair_count,
         save_bwd_state=False,
         tile_order_1d=tile_order_1d,
+        bf16_aos=eff_bf16,
     )
     return (
         rgb.reshape(n_imgs, height, width, cdim),
@@ -5459,6 +5663,7 @@ def _rast3d_pallas_fwd(
     has_radii,
     has_zero_radii,
     mask_sh_grad,
+    bf16_aos,
 ):
     del has_det_perm
     m2d = m2d.value
@@ -5477,12 +5682,13 @@ def _rast3d_pallas_fwd(
     con_1d = con.reshape(-1)
     col_1d = col.reshape(-1)
     opa_1d = opa.reshape(-1)
-    aos_stride = _aos_stride_3dgs(cdim)
     use_aos = (
         has_compact_vis
         or mask_sh_grad
         or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
     )
+    eff_bf16 = bool(bf16_aos and tile_size == 16 and cdim == 3 and use_aos)
+    aos_stride = 8 if eff_bf16 else _aos_stride_3dgs(cdim)
     packed_1d = compact_aos.value
     if use_aos and not has_compact_vis:
         packed_1d = _pack_aos_3dgs_pallas(
@@ -5494,6 +5700,7 @@ def _rast3d_pallas_fwd(
             cdim=cdim,
             aos_stride=aos_stride,
             radii_1d=rad_v if has_radii else None,
+            bf16_aos=eff_bf16,
         )
     total_tiles = n_imgs * tw * th
     use_lpt = _should_use_lpt_3dgs(tile_size, cdim, total_tiles, n_isects)
@@ -5547,6 +5754,7 @@ def _rast3d_pallas_fwd(
             and cdim == 3
             and not (has_bg or has_mask or has_alpha_grad)
         ),
+        bf16_aos=eff_bf16,
     )
     rgb, alpha, final_t, last_local = fwd_out[:4]
     placeholder = jnp.zeros((1,), dtype=jnp.float32)
@@ -5601,6 +5809,7 @@ def _rast3d_pallas_bwd(
     has_radii,
     has_zero_radii,
     mask_sh_grad,
+    bf16_aos,
     res,
     cotangents,
 ):
@@ -5610,12 +5819,15 @@ def _rast3d_pallas_bwd(
     split_res = res[17:22]
     zero_rad_v = res[22]
     use_lpt = _should_use_lpt_3dgs(tile_size, cdim, n_imgs * tw * th, n_isects)
-    aos_stride = _aos_stride_3dgs(cdim)
-    gid_slot = _aos_gid_slot_3dgs(cdim, aos_stride) if has_compact_vis else None
     use_aos = (
         has_compact_vis
         or mask_sh_grad
         or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
+    )
+    eff_bf16 = bool(bf16_aos and tile_size == 16 and cdim == 3 and use_aos)
+    aos_stride = 8 if eff_bf16 else _aos_stride_3dgs(cdim)
+    gid_slot = (
+        (7 if eff_bf16 else _aos_gid_slot_3dgs(cdim, aos_stride)) if has_compact_vis else None
     )
     split_max_ckpts = _bwd_split_max_ckpts(tile_size, cdim, use_aos, deterministic, n_isects)
     v_rgb, v_alpha = cotangents
@@ -5679,6 +5891,7 @@ def _rast3d_pallas_bwd(
         split_stride=_BWD_SPLIT_STRIDE,
         zero_radii_1d=zero_rad_v if has_zero_radii else None,
         mask_sh_grad=mask_sh_grad and use_aos,
+        bf16_aos=eff_bf16,
     )
     return (
         gm.reshape(m_alloc, 2),
@@ -5720,6 +5933,8 @@ def rasterize_3dgs_pallas(
     skip_invisible_zero: bool = False,
     mask_sh_grad: bool = False,
     sh3: tuple[Array, Array, Array, Array] | None = None,
+    bf16_aos: bool = False,
+    sh3_nvfp4: bool = False,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU 3DGS tile-sorted rasterizer with exact custom_vjp.
 
@@ -5801,16 +6016,13 @@ def rasterize_3dgs_pallas(
         dp_args = (jnp.zeros((1,), dtype=jnp.int32),) * 4
 
     has_compact_vis = compact_vis is not None and n_isects > 0 and M > 0
-    aos_stride_req = _aos_stride_3dgs(D)
+    eff_bf16_aos = bool(bf16_aos and tile_size == 16 and D == 3)
+    aos_stride_req = 8 if eff_bf16_aos else _aos_stride_3dgs(D)
+    gid_slot_req = 7 if eff_bf16_aos else _aos_gid_slot_3dgs(D, aos_stride_req)
     if sh3 is not None and not (has_compact_vis and mask_sh_grad and n_imgs == 1):
         raise ValueError("SH3 packing requires compact single-camera RGB with deferred gradients")
     if has_compact_vis:
-        if (
-            tile_size != 16
-            or D > 8
-            or deterministic
-            or _aos_gid_slot_3dgs(D, aos_stride_req) is None
-        ):
+        if tile_size != 16 or D > 8 or deterministic or gid_slot_req is None:
             raise ValueError(
                 "compact_vis requires non-deterministic tile_size=16 with a free "
                 "AoS index slot (channels in {1, 3, 5, 6, 7})"
@@ -5828,8 +6040,10 @@ def rasterize_3dgs_pallas(
             aos_stride=aos_stride_req,
             vis_order_1d=compact_vis[0].astype(jnp.int32).reshape(-1),
             vis_count_1d=jnp.asarray(compact_vis[1], dtype=jnp.int32).reshape(1),
-            gid_slot=_aos_gid_slot_3dgs(D, aos_stride_req),
+            gid_slot=gid_slot_req,
             sh3=lax.stop_gradient(sh3),
+            bf16_aos=eff_bf16_aos,
+            sh3_nvfp4=bool(sh3_nvfp4),
         )
     else:
         compact_aos = jnp.zeros((1,), dtype=jnp.float32)
@@ -5889,6 +6103,7 @@ def rasterize_3dgs_pallas(
         has_radii,
         has_zero_radii,
         mask_sh_grad,
+        eff_bf16_aos,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),

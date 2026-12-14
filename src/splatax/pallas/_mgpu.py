@@ -2111,7 +2111,9 @@ def _ptx_st_global_cs_f32(val: ir.Value, g_ir: ir.Value, g_off_idx: ir.Value) ->
     )
 
 
-def _ptx_ld_global_bf16_as_f32(g_ir: ir.Value, g_off_idx: ir.Value, *, cop_cs: bool) -> ir.Value:
+def _ptx_ld_global_bf16_as_f32(
+    g_ir: ir.Value, g_off_idx: ir.Value, *, cop_cs: bool = False
+) -> ir.Value:
     """Load a ``bfloat16`` element as exact ``float32`` via raw 16-bit PTX load + shift."""
     i16 = ir.IntegerType.get_signless(16)
     i32 = ir.IntegerType.get_signless(32)
@@ -2435,6 +2437,21 @@ def _ptx_ld_shared_v4_f32(
     )
 
 
+def _ptx_ld_shared_v2_i32(s_addr_u32: ir.Value, byte_off: int = 0) -> tuple[ir.Value, ir.Value]:
+    """Emit 8-byte aligned 32-bit SMEM ``ld.shared.v2.b32`` returning 2 ``i32``."""
+    i32 = ir.IntegerType.get_signless(32)
+    off_str = f"+{byte_off}" if byte_off else ""
+    st_ty = ir.Type.parse("!llvm.struct<(i32, i32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [s_addr_u32],
+        f"ld.shared.v2.b32 {{$0, $1}}, [$2{off_str}];",
+        "=r,=r,r",
+        has_side_effects=True,
+    )
+    return llvm.extractvalue(i32, res, [0]), llvm.extractvalue(i32, res, [1])
+
+
 def _ptx_ld_shared_v2_f32(s_addr_u32: ir.Value, byte_off: int = 0) -> tuple[ir.Value, ir.Value]:
     """Emit 8-byte aligned 32-bit SMEM ``ld.shared.v2.b32`` returning 2 ``f32``."""
     f32 = ir.F32Type.get()
@@ -2467,6 +2484,234 @@ def _ptx_st_shared_v4_f32(
         "r,f,f,f,f",
         has_side_effects=True,
     )
+
+
+def _ptx_cvt_bf16x2_f32(lo_f32: ir.Value, hi_f32: ir.Value) -> ir.Value:
+    """Pack two ``f32`` values into packed ``bf16x2`` ``i32`` (lo=bits[15:0], hi=bits[31:16])."""
+    return llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [lo_f32, hi_f32],
+        "cvt.rn.bf16x2.f32 $0, $2, $1;",
+        "=r,f,f",
+        has_side_effects=False,
+    )
+
+
+def _mlir_bf16x2_get(u32_val: ir.Value, high: bool = False) -> ir.Value:
+    """Unpack low or high ``bfloat16`` lane of a packed ``i32`` into exact ``f32`` (1 ALU op)."""
+    i32 = ir.IntegerType.get_signless(32)
+    f32 = ir.F32Type.get()
+    bits = (
+        arith.andi(u32_val, arith.constant(i32, -65536))
+        if high
+        else arith.shli(u32_val, arith.constant(i32, 16))
+    )
+    return arith.bitcast(f32, bits)
+
+
+def _ptx_cvt_e4m3x2_f32(lo_f32: ir.Value, hi_f32: ir.Value) -> ir.Value:
+    """Encode two ``f32`` values into packed ``e4m3x2`` in low 16 bits of ``i32`` (``sm_89+``)."""
+    return llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [lo_f32, hi_f32],
+        "{ .reg .b16 q; cvt.rn.satfinite.e4m3x2.f32 q, $2, $1; cvt.u32.u16 $0, q; }",
+        "=r,f,f",
+        has_side_effects=False,
+    )
+
+
+def _ptx_cvt_f16x2_e4m3x2_from_u32(u32_val: ir.Value, *, high_half: bool = False) -> ir.Value:
+    """Decode two FP8 E4M3 bytes from low or high 16 bits of ``u32_val`` into packed ``f16x2``."""
+    part = "hi" if high_half else "lo"
+    return llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [u32_val],
+        f"{{ .reg .b16 lo, hi; mov.b32 {{lo, hi}}, $1; cvt.rn.f16x2.e4m3x2 $0, {part}; }}",
+        "=r,r",
+        has_side_effects=False,
+    )
+
+
+def _ptx_cvt_f32_e4m3_byte0(u32_val: ir.Value) -> ir.Value:
+    """Decode byte 0 (``bits[7:0]``) of ``u32_val`` as FP8 E4M3 into ``f32`` (``sm_89+``)."""
+    return llvm.inline_asm(
+        ir.F32Type.get(),
+        [u32_val],
+        "{ .reg .b16 lo, hi; .reg .b32 h2; "
+        "mov.b32 {lo, hi}, $1; "
+        "and.b16 lo, lo, 0x00ff; "
+        "cvt.rn.f16x2.e4m3x2 h2, lo; "
+        "mov.b32 {lo, hi}, h2; "
+        "cvt.f32.f16 $0, lo; }",
+        "=f,r",
+        has_side_effects=False,
+    )
+
+
+def _ptx_cvt_e2m1x2_f32(lo_f32: ir.Value, hi_f32: ir.Value) -> ir.Value:
+    """Blackwell ``sm_100+`` encode two ``f32`` values into packed ``e2m1x2`` in byte 0 of ``i32``."""
+    return llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [lo_f32, hi_f32],
+        "{ .reg .b8 q; .reg .b16 h; "
+        "cvt.rn.satfinite.e2m1x2.f32 q, $2, $1; "
+        "cvt.u16.u8 h, q; cvt.u32.u16 $0, h; }",
+        "=r,f,f",
+        has_side_effects=False,
+    )
+
+
+def _ptx_cvt_f16x2_e2m1x2_byte(u32_val: ir.Value, byte_idx: int) -> ir.Value:
+    """Blackwell ``sm_100+`` decode byte ``byte_idx`` (0..3) of ``u32_val`` as ``e2m1x2 -> f16x2``."""
+    assert 0 <= byte_idx <= 3
+    src = "lo" if byte_idx < 2 else "hi"
+    shr = f"shr.u16 {src}, {src}, 8; " if (byte_idx & 1) else ""
+    return llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [u32_val],
+        f"{{ .reg .b16 lo, hi; .reg .b8 qb; "
+        f"mov.b32 {{lo, hi}}, $1; {shr}"
+        f"cvt.u8.u16 qb, {src}; cvt.rn.f16x2.e2m1x2 $0, qb; }}",
+        "=r,r",
+        has_side_effects=False,
+    )
+
+
+def _ptx_nvfp4_fma_byte(
+    acc_h2: ir.Value, u32_val: ir.Value, byte_idx: int, bp_h2: ir.Value
+) -> ir.Value:
+    """Blackwell ``sm_100+`` fused ``e2m1x2 -> f16x2`` byte decode + ``fma.rn.f16x2``."""
+    assert 0 <= byte_idx <= 3
+    src = "lo" if byte_idx < 2 else "hi"
+    shr = f"shr.u16 {src}, {src}, 8; " if (byte_idx & 1) else ""
+    return llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [acc_h2, u32_val, bp_h2],
+        f"{{ .reg .b16 lo, hi; .reg .b8 qb; .reg .b32 qh; "
+        f"mov.b32 {{lo, hi}}, $2; {shr}"
+        f"cvt.u8.u16 qb, {src}; cvt.rn.f16x2.e2m1x2 qh, qb; "
+        f"fma.rn.f16x2 $0, qh, $3, $1; }}",
+        "=r,r,r,r",
+        has_side_effects=False,
+    )
+
+
+def _ptx_e4m3_quant_dequant_f32(val_f32: ir.Value) -> ir.Value:
+    """Round-trip positive ``f32`` through hardware FP8 E4M3FN (``sm_89+``)."""
+    return llvm.inline_asm(
+        ir.F32Type.get(),
+        [val_f32],
+        "{ .reg .f32 z; .reg .b16 q, lo, hi; .reg .b32 h2; "
+        "mov.f32 z, 0f00000000; "
+        "cvt.rn.satfinite.e4m3x2.f32 q, z, $1; "
+        "cvt.rn.f16x2.e4m3x2 h2, q; "
+        "mov.b32 {lo, hi}, h2; "
+        "cvt.f32.f16 $0, lo; }",
+        "=f,f",
+        has_side_effects=False,
+    )
+
+
+def _ptx_nvfp4_quant_dequant_f16x2(lo_f32: ir.Value, hi_f32: ir.Value) -> ir.Value:
+    """Blackwell ``sm_100+`` 2-op round-trip of two ``f32`` values through FP4 E2M1 into ``f16x2``."""
+    return llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [lo_f32, hi_f32],
+        "{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, $2, $1; cvt.rn.f16x2.e2m1x2 $0, q; }",
+        "=r,f,f",
+        has_side_effects=False,
+    )
+
+
+def _ptx_fma_f16x2(a_h2: ir.Value, b_h2: ir.Value, c_h2: ir.Value) -> ir.Value:
+    """Emit packed ``fma.rn.f16x2 $0, $1, $2, $3``."""
+    return llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [a_h2, b_h2, c_h2],
+        "fma.rn.f16x2 $0, $1, $2, $3;",
+        "=r,r,r,r",
+        has_side_effects=False,
+    )
+
+
+def _ptx_half2_pack(x: ir.Value, y: ir.Value) -> ir.Value:
+    """Pack two ``f32`` values into a single packed ``f16x2`` ``i32`` (1-op Hopper/Blackwell)."""
+    return llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [x, y],
+        "cvt.rn.f16x2.f32 $0, $2, $1;",
+        "=r,f,f",
+        has_side_effects=False,
+    )
+
+
+def _ptx_half2_sum_f32(h2_u32: ir.Value) -> ir.Value:
+    """Unpack packed ``f16x2`` ``i32`` into two ``f32`` values and return their sum."""
+    return llvm.inline_asm(
+        ir.F32Type.get(),
+        [h2_u32],
+        "{ .reg .b16 lo, hi; .reg .f32 f0, f1; "
+        "mov.b32 {lo, hi}, $1; cvt.f32.f16 f0, lo; cvt.f32.f16 f1, hi; add.f32 $0, f0, f1; }",
+        "=f,r",
+        has_side_effects=False,
+    )
+
+
+def _mlir_nvfp4_shn_dot(c_vals: Sequence[ir.Value], b_vals: Sequence[ir.Value]) -> ir.Value:
+    """Blackwell ``sm_100+`` hardware NVFP4-quantized SH dot product for one RGB channel.
+
+    Quantizes ``c_vals`` in-register using per-channel FP8 E4M3 scale (fixed global decode scale
+    ``1/256``, covering ``|c| <= 10.5`` without clipping) and FP4 E2M1 coefficients via
+    ``cvt.rn.satfinite.e2m1x2.f32`` + ``cvt.rn.f16x2.e2m1x2`` + ``fma.rn.f16x2``.
+    """
+    f32 = ir.F32Type.get()
+    i32 = ir.IntegerType.get_signless(32)
+    c0_f32 = arith.constant(f32, 0.0)
+    m = len(c_vals)
+    if m == 0:
+        return c0_f32
+    amax = _ptx_abs(c_vals[0])
+    for k in range(1, m):
+        amax = arith.maximumf(amax, _ptx_abs(c_vals[k]))
+    s_raw = arith.mulf(amax, arith.constant(f32, 256.0 / 6.0))
+    s_fp8 = _ptx_e4m3_quant_dequant_f32(s_raw)
+    eff_scale = arith.mulf(s_fp8, arith.constant(f32, 1.0 / 256.0))
+    has_s = arith.cmpf(arith.CmpFPredicate.OGT, eff_scale, c0_f32)
+    safe_s = arith.select(has_s, eff_scale, arith.constant(f32, 1.0))
+    inv_scale = arith.select(has_s, _ptx_rcp_approx(safe_s), c0_f32)
+    acc_h2 = arith.constant(i32, 0)
+    for k in range(0, m, 2):
+        v0 = arith.mulf(c_vals[k], inv_scale)
+        v1 = arith.mulf(c_vals[k + 1], inv_scale) if (k + 1) < m else c0_f32
+        b0 = b_vals[k]
+        b1 = b_vals[k + 1] if (k + 1) < m else c0_f32
+        q_h2 = _ptx_nvfp4_quant_dequant_f16x2(v0, v1)
+        bp_h2 = _ptx_half2_pack(b0, b1)
+        acc_h2 = _ptx_fma_f16x2(q_h2, bp_h2, acc_h2)
+    return arith.mulf(eff_scale, _ptx_half2_sum_f32(acc_h2))
+
+
+def _mlir_decode_e2m1_nibble_f32(nib_i32: ir.Value) -> ir.Value:
+    """Portable bit-exact FP4 E2M1 nibble (``0..15``) decode to ``f32`` for Hopper ``sm_90a``."""
+    i32 = ir.IntegerType.get_signless(32)
+    f32 = ir.F32Type.get()
+    sign_bit = arith.shli(arith.andi(nib_i32, arith.constant(i32, 8)), arith.constant(i32, 28))
+    mag = arith.andi(nib_i32, arith.constant(i32, 7))
+    exp = arith.shli(
+        arith.addi(arith.shrui(mag, arith.constant(i32, 1)), arith.constant(i32, 126)),
+        arith.constant(i32, 23),
+    )
+    mant = arith.shli(arith.andi(mag, arith.constant(i32, 1)), arith.constant(i32, 22))
+    norm_bits = arith.ori(exp, mant)
+    sub_bits = arith.select(
+        arith.cmpi(arith.CmpIPredicate.eq, mag, arith.constant(i32, 1)),
+        arith.constant(i32, 0x3F000000),
+        arith.constant(i32, 0),
+    )
+    mag_bits = arith.select(
+        arith.cmpi(arith.CmpIPredicate.sge, mag, arith.constant(i32, 2)), norm_bits, sub_bits
+    )
+    return arith.bitcast(f32, arith.ori(sign_bit, mag_bits))
 
 
 def _ptx_ex2_approx_f16(a_f32: ir.Value) -> ir.Value:
@@ -3144,6 +3389,7 @@ def _mlir_flush_chunk_grads_packed(
     s_aos_u32: ir.Value | None = None,
     aos_stride: int = 0,
     mask_sh_grad_ref: ir.Value | None = None,
+    bf16_aos: bool = False,
 ) -> None:
     """Barrier, merge warp SMEM gradients from packed ``[4, chunk_sz, grad_stride]``, flush atomics.
 
@@ -3242,7 +3488,13 @@ def _mlir_flush_chunk_grads_packed(
                         nz = arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f32)
                         if mask_sh_grad_ref is not None and t_ref is mask_sh_grad_ref:
                             assert sb_fl is not None
-                            rgb = _ptx_ld_shared_f32(sb_fl, (6 + offset) * 4)
+                            if bf16_aos:
+                                w_off = 16 if offset < 2 else 20
+                                rgb = _mlir_bf16x2_get(
+                                    _ptx_ld_shared_i32(sb_fl, w_off), high=(offset == 1)
+                                )
+                            else:
+                                rgb = _ptx_ld_shared_f32(sb_fl, (6 + offset) * 4)
                             nz = arith.andi(nz, arith.cmpf(arith.CmpFPredicate.OGT, rgb, c0_f32))
                         if_nz = scf.IfOp(nz)
                         with ir.InsertionPoint(if_nz.then_block):

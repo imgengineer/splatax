@@ -527,6 +527,7 @@ def _assemble_render_features(
     radii: Array | None = None,
     active_sh_degree: Array | None = None,
     shn_v_gate: tuple[Array, Array] | None = None,
+    shn_nvfp4: bool = False,
 ) -> tuple[Array, int, int]:
     """Assemble color, extra_signals, and depth channels into a single feature tensor."""
     feat_parts: list[Array] = []
@@ -562,6 +563,7 @@ def _assemble_render_features(
                 _radii_mask=None if effective_packed else radii,
                 _active_sh_degree=active_sh_degree,
                 _shn_v_gate=shn_v_gate,
+                _shn_nvfp4=shn_nvfp4,
             )
         else:
             c_eval = _normalize_feature_layout(
@@ -756,6 +758,8 @@ def rasterization(
     _packed_slots: tuple[Array, int] | None = None,
     _active_sh_degree: Array | None = None,
     _shn_v_gate: tuple[Array, Array] | None = None,
+    _bf16_aos: bool = False,
+    _sh3_nvfp4: bool = False,
 ) -> tuple[Array, Array, dict[str, Any]]:
     """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization.
 
@@ -904,7 +908,8 @@ def rasterization(
         and isinstance(colors, tuple)
         and colors[0].shape == (N, 1, 3)
         and colors[1].shape == (N, 15, 3)
-        and means.dtype == colors[0].dtype == colors[1].dtype == jnp.float32
+        and means.dtype == colors[0].dtype == jnp.float32
+        and colors[1].dtype in (jnp.float32, jnp.bfloat16)
     ):
         from .pallas._mgpu import _is_blackwell
 
@@ -1033,6 +1038,7 @@ def rasterization(
             radii=cam_radii,
             active_sh_degree=_active_sh_degree,
             shn_v_gate=_shn_v_gate,
+            shn_nvfp4=_sh3_nvfp4,
         )
         return proj, feats
 
@@ -1386,6 +1392,8 @@ def rasterization(
                 _radii=radii,
                 _mask_sh_grad=visible_only,
                 _pack_sh3=pack_sh3,
+                _bf16_aos=_bf16_aos,
+                _sh3_nvfp4=bool(_sh3_nvfp4 and pack_sh3 is not None),
                 _skip_invisible_zero=bool(
                     _defer_sh_bwd
                     and (not effective_packed)
@@ -1502,6 +1510,7 @@ def rasterization_2dgs(
     _shn_v_gate: tuple[Array, Array] | None = None,
     _skip_aux_outputs: bool = False,
     _skip_median: bool = False,
+    _sh3_nvfp4: bool = False,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
@@ -1626,6 +1635,7 @@ def rasterization_2dgs(
             _radii_mask=None if packed else radii,
             _active_sh_degree=_active_sh_degree,
             _shn_v_gate=_shn_v_gate,
+            _shn_nvfp4=_sh3_nvfp4,
         )
     else:
         c_eval = _normalize_feature_layout(
