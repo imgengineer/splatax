@@ -616,3 +616,41 @@ def test_fused_l1_ssim_tpu_bf16_parity():
             os.environ["SPLATAX_TPU_BF16"] = old_bf16
     assert abs(float(lt - lr)) < 5e-5
     assert _rel_l2(gt, gr) < 2e-4
+
+
+def test_single_key_bitonic_sort_duplicate_depths():
+    """Exact depth ties must never duplicate or drop Gaussians under single_key_sort."""
+    from jax.experimental import pallas as pl
+
+    from splatax.pallas.tpu._common import _bitonic_sort_128_axis0, pallas_tpu_call
+
+    def _run_sort(k_arr: jnp.ndarray, v_arr: jnp.ndarray, asc: bool) -> tuple[jnp.ndarray, jnp.ndarray]:
+        def _kern(k_ref, v_ref, ok_ref, ov_ref):
+            ks, vs = _bitonic_sort_128_axis0(k_ref[...], v_ref[...], asc, single_key=True)
+            ok_ref[...] = ks
+            ov_ref[...] = vs
+
+        spec = pl.BlockSpec((128, 128), lambda: (0, 0))
+        return pallas_tpu_call(
+            _kern,
+            out_shape=(
+                jax.ShapeDtypeStruct((128, 128), jnp.int32),
+                jax.ShapeDtypeStruct((128, 128), jnp.int32),
+            ),
+            in_specs=[spec, spec],
+            out_specs=[spec, spec],
+            grid=(),
+            name=f"test_bitonic_single_key_{int(asc)}",
+        )(k_arr, v_arr)
+
+    k_tie = jnp.full((128, 128), 0x3F800000, dtype=jnp.int32)
+    k_mix = k_tie.at[0:32, 1].set(0x3F000000).at[96:128, 1].set(0x40000000)
+    v_in = jnp.broadcast_to(jnp.arange(128, dtype=jnp.int32)[:, None], (128, 128))
+    ks, vs = _run_sort(k_mix, v_in, True)
+    assert np.array_equal(np.sort(np.asarray(vs[:, 0])), np.arange(128, dtype=np.int32))
+    assert np.all(np.diff(np.asarray(ks[:, 1])) >= 0)
+    assert np.array_equal(np.sort(np.asarray(vs[:, 1])), np.arange(128, dtype=np.int32))
+    ks_d, vs_d = _run_sort(k_mix, v_in, False)
+    assert np.all(np.diff(np.asarray(ks_d[:, 1])) <= 0)
+    assert np.array_equal(np.sort(np.asarray(vs_d[:, 0])), np.arange(128, dtype=np.int32))
+    assert np.array_equal(np.sort(np.asarray(vs_d[:, 1])), np.arange(128, dtype=np.int32))

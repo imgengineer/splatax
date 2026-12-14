@@ -37,6 +37,7 @@ from ._common import (
     pltpu,
     sc_gather_multi_1d,
     sc_scatter_add_1d_chunks,
+    sc_stream_compact_and_blkv0,
     sc_tc_bucket_sort_tiles,
 )
 
@@ -312,6 +313,7 @@ def _sc_fused_emit_hist(
     total_tiles: int,
     alloc: int,
     use_accutile: bool,
+    need_tpg: bool = True,
 ) -> tuple[Array, Array, Array, Array, Array | None, Array, bool]:
     """Fused SparseCore active-block Gaussian expand + AccuTile emit + tile histogram + TPG.
 
@@ -345,17 +347,8 @@ def _sc_fused_emit_hist(
     def _pg(x: Array, val: float | int = 0) -> Array:
         return pad_axis(x, 0, n_pad, val)
 
-    # Compact visible Gaussians (only M entries, e.g., 300k).
+    # Single-pass streaming SparseCore compaction of visible Gaussians + zero-searchsorted blk_v0.
     vis = aabb_counts > 0
-    vis_cum = jnp.cumsum(vis.astype(jnp.int32), dtype=jnp.int32)
-    n_vis = vis_cum[-1]
-    vis_pos = jnp.where(vis, vis_cum - jnp.int32(1), jnp.int32(m_entries))
-    vis_g = jnp.full((m_entries,), m_entries, dtype=jnp.int32).at[vis_pos].set(
-        jnp.arange(m_entries, dtype=jnp.int32), mode="drop"
-    )
-    in_vis = jnp.arange(m_entries, dtype=jnp.int32) < n_vis
-    v_orig_g_p = _pg(jnp.where(in_vis, vis_g, jnp.int32(-1)), -1)
-
     if use_accutile:
         assert m2d is not None and con is not None and opa is not None
         valid_g = (
@@ -370,21 +363,8 @@ def _sc_fused_emit_hist(
             + jnp.float32(1e-5),
             jnp.float32(-1e30),
         )
-        (
-            v_ends_raw,
-            v_starts,
-            v_txmin,
-            v_tymin,
-            v_wt,
-            v_img,
-            v_dk,
-            v_mx,
-            v_my,
-            v_c0,
-            v_c1,
-            v_c2,
-            v_thr,
-        ) = sc_gather_multi_1d(
+        comp_tabs, vis_g, n_vis, blk_v0 = sc_stream_compact_and_blkv0(
+            vis,
             (
                 cum,
                 starts,
@@ -400,10 +380,23 @@ def _sc_fused_emit_hist(
                 con[:, 2],
                 thr_g,
             ),
-            vis_g,
-            m_entries,
-            active_count=n_vis,
+            nb_pad,
         )
+        (
+            v_ends_raw,
+            v_starts,
+            v_txmin,
+            v_tymin,
+            v_wt,
+            v_img,
+            v_dk,
+            v_mx,
+            v_my,
+            v_c0,
+            v_c1,
+            v_c2,
+            v_thr,
+        ) = comp_tabs
         v_mx_p = _pg(v_mx, 0.0)
         v_my_p = _pg(v_my, 0.0)
         v_c0_p = _pg(v_c0, 0.0)
@@ -411,14 +404,16 @@ def _sc_fused_emit_hist(
         v_c2_p = _pg(v_c2, 0.0)
         v_thr_p = _pg(v_thr, -1e30)
     else:
-        v_ends_raw, v_starts, v_txmin, v_tymin, v_wt, v_img, v_dk = sc_gather_multi_1d(
+        comp_tabs, vis_g, n_vis, blk_v0 = sc_stream_compact_and_blkv0(
+            vis,
             (cum, starts, tx_min, ty_min, w_tiles, img_ids, depth_u32),
-            vis_g,
-            m_entries,
-            active_count=n_vis,
+            nb_pad,
         )
+        v_ends_raw, v_starts, v_txmin, v_tymin, v_wt, v_img, v_dk = comp_tabs
         v_mx_p = v_my_p = v_c0_p = v_c1_p = v_c2_p = v_thr_p = None
 
+    in_vis = jnp.arange(m_entries, dtype=jnp.int32) < n_vis
+    v_orig_g_p = _pg(jnp.where(in_vis, vis_g, jnp.int32(-1)), -1)
     v_ends = jnp.where(in_vis, v_ends_raw, jnp.int32(0x7FFFFFFF))
     v_ends_p = _pg(v_ends, 0x7FFFFFFF)
     v_starts_p = _pg(v_starts, 0)
@@ -429,9 +424,6 @@ def _sc_fused_emit_hist(
     v_dk_s32 = jax.lax.bitcast_convert_type(v_dk ^ jnp.uint32(0x80000000), jnp.int32)
     v_dk_p = _pg(v_dk_s32, 0x7FFFFFFF)
 
-    b_slots = jnp.arange(nb_pad, dtype=jnp.int32) * jnp.int32(blk)
-    blk_v0 = jnp.minimum(jnp.searchsorted(v_ends, b_slots, side="right"), jnp.int32(m_entries))
-
     n_act_eff = jnp.minimum(cum[-1], jnp.int32(alloc))
     act_8 = jnp.broadcast_to(n_act_eff.reshape(1), (8,))
     ar_blk_in = jnp.arange(blk, dtype=jnp.int32)
@@ -440,13 +432,19 @@ def _sc_fused_emit_hist(
     n_sp_pad = align_up(max(m_entries, 1024), 1024)
     # SparseCore VMEM_SHARED and 16x local tile_spmem share a single 4 MiB (1,048,576-word) spmem
     # pool. Only fuse tpg_sp into the kernel when the combined footprint fits comfortably (<3 MiB);
-    # larger scenes (500k..3M+ Gaussians) cleanly use 2 MiB N-tiled sc_scatter_add_1d_chunks.
+    # when need_tpg is False (Trainer direct-chunks path), skip tpg_sp completely and always enable
+    # Stage-1 hit compaction across arbitrary bucket capacities (262k, 524k, 1M+).
     est_spmem_words = n_sp_pad + mesh.num_subcores * (31_000 + t_pad)
-    use_spmem_tpg = use_accutile and (est_spmem_words <= 786_432) and (n_sp_pad <= _SC_SPMEM_MAX_WORDS)
+    use_spmem_tpg = (
+        need_tpg
+        and use_accutile
+        and (est_spmem_words <= 786_432)
+        and (n_sp_pad <= _SC_SPMEM_MAX_WORDS)
+    )
     n_sp_blks = n_sp_pad // 1024
 
     if use_accutile:
-        compact_hits = bool(use_spmem_tpg)
+        compact_hits = bool(use_spmem_tpg or (not need_tpg))
         out_types: tuple[jax.ShapeDtypeStruct, ...] = (
             jax.ShapeDtypeStruct((alloc_pad,), jnp.int32),
             jax.ShapeDtypeStruct((alloc_pad,), jnp.int32),
@@ -883,6 +881,8 @@ def _sc_fused_emit_hist(
         bkt_pad, dk_pad, fid_pad, sub_hists = res[:4]
         if use_spmem_tpg:
             tpg = jnp.sum(res[4], axis=0)[:m_entries]
+        elif not need_tpg:
+            tpg = aabb_counts
         else:
             # Exact for huge scenes (M > 524k) via tiled 2 MiB SPMEM scatter-add
             # (counts <= 16384 << 2^24, so float32 integer addition is bit-exact).
@@ -1280,6 +1280,7 @@ def isect_tiles_tpu(
             if use_accutile
             else None
         )
+        direct_chunks = bool(return_packed_chunks)
         tiles_per_gauss, bkt_pad, dk_pad, fid_pad, hit_pad, sub_hists, compact_pw = (
             _sc_fused_emit_hist(
                 tx_min,
@@ -1299,9 +1300,9 @@ def isect_tiles_tpu(
                 total_tiles=total_tiles,
                 alloc=alloc,
                 use_accutile=use_accutile,
+                need_tpg=not direct_chunks,
             )
         )
-        direct_chunks = bool(return_packed_chunks)
         sort_res = sc_tc_bucket_sort_tiles(
             bkt_pad,
             dk_pad,
@@ -1318,6 +1319,7 @@ def isect_tiles_tpu(
             return_packed_chunks=direct_chunks,
             m_total=m_entries,
             compact_per_worker=compact_pw,
+            single_key_sort=direct_chunks,
         )
         if direct_chunks:
             tile_keys, flatten_ids, known_pc, packed_chunks_out = sort_res
