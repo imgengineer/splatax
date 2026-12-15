@@ -858,7 +858,7 @@ def test_pallas_2dgs_depth_feature_split_matches_concat(distloss, monkeypatch):
     orig_op = r2d._rast2d_pallas_op
 
     def spy(*a):
-        splits.append(a[-1])
+        splits.append(a[-2])  # dep_split (the last argument is zero_words)
         return orig_op(*a)
 
     monkeypatch.setattr(r2d, "_rast2d_pallas_op", spy)

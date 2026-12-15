@@ -190,6 +190,7 @@ def _make_pure_render_splats_fn(
                 _skip_median=_skip_median,
                 _camera_space_normals=_camera_space_normals,
                 _skip_depth_normal=_skip_depth_normal,
+                _visible_only_projection=visible_only_projection,
             )
         has_non_pinhole = (
             camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
@@ -1076,7 +1077,7 @@ class Trainer:
         )
         visible_only_projection = (
             fused6_backend == "pallas"
-            and self.cfg.mode == "3dgs"
+            and self.cfg.mode in ("3dgs", "2dgs")
             and self.cfg.strategy in ("default", "mcmc")
             and (self.cfg.scale_reg == 0.0 or (fuse_projection_activations and sh_degree > 0))
         )

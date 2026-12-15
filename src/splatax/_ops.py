@@ -975,6 +975,8 @@ def fully_fused_projection_2dgs(
     _packed_slots: tuple[Array, int] | None = None,
     _ell_opacities: Array | None = None,
     _ell_include_lp_pad: bool = True,
+    _visible_only: bool = False,
+    _vis_words: bool = False,
 ):
     """Project 2D Gaussian surfels (2DGS) onto the image plane of every camera.
 
@@ -1005,6 +1007,11 @@ def fully_fused_projection_2dgs(
         _packed_slots: Internal. Precomputed packed scatter slots and capacity (Pallas only).
         _ell_opacities: Internal. Optional ``(..., N)`` opacities on unpacked Pallas calls to fuse
             conservative enclosing AccuTile ``(ell_means2d, ell_conics)`` emission into projection.
+        _visible_only: Internal, fused trainer only (unpacked Pallas). Leave the outputs of
+            culled entries, and with one camera their gradients, unwritten except for radii.
+        _vis_words: Internal (unpacked Pallas). Append visibility words, ``int32``
+            ``(..., C, ceil(N / 32))``: bit ``j`` of word ``w`` is set when both radii of
+            surfel ``32 * w + j`` are positive.
 
     Returns:
         With ``packed=False``, the tuple ``(radii, means2d, depths, ray_transforms, normals)``.
@@ -1050,11 +1057,15 @@ def fully_fused_projection_2dgs(
             packed_slots=_packed_slots,
             ell_opacities=_ell_opacities if not packed else None,
             ell_include_lp_pad=_ell_include_lp_pad,
+            visible_only=_visible_only,
+            vis_words=_vis_words,
         )
     if _packed_slots is not None:
         raise ValueError("_packed_slots is only supported on the Pallas backend")
     if _ell_opacities is not None:
         raise ValueError("_ell_opacities is only supported on the unpacked Pallas backend")
+    if _visible_only or _vis_words:
+        raise ValueError("_visible_only and _vis_words are only supported on the Pallas backend")
     if _use_cute(means.dtype) and proj2d_base_supported:
         from .kernels.projection_2dgs import fully_fused_projection_2dgs_cute
 
@@ -2328,6 +2339,7 @@ def rasterize_to_pixels_2dgs(
     _skip_aux_outputs: bool = False,
     _skip_median: bool = False,
     _depth_feature: Array | None = None,
+    _vis_words: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Rasterize 2D Gaussian surfels (2DGS) into images by tile-based alpha compositing.
 
@@ -2377,6 +2389,9 @@ def rasterize_to_pixels_2dgs(
         _depth_feature: Internal. Per-Gaussian values rendered as one more channel after
             ``colors`` (same result as concatenating them); the Pallas backend avoids building
             the concatenated array on its compact path.
+        _vis_words: Internal. Optional visibility words of ``_radii`` (one bit per entry, as
+            returned by the projection with ``_vis_words``); the Pallas backward zero fill
+            reads them instead of the radii.
 
     Returns:
         ``(render_colors, render_alphas, render_normals, render_distort, render_median)`` with
@@ -2417,6 +2432,7 @@ def rasterize_to_pixels_2dgs(
             skip_aux_outputs=_skip_aux_outputs,
             skip_median=_skip_median,
             depth_feature=_depth_feature,
+            vis_words=_vis_words,
         )
     if _depth_feature is not None:
         colors = jnp.concatenate(

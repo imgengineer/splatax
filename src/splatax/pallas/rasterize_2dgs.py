@@ -4859,10 +4859,12 @@ def _backward_2dgs_pallas(
     ckpt_has_dist: bool = False,
     ckpt_has_nor: bool = True,
     zero_radii_1d: Array | None = None,
+    zero_words: bool = False,
     dep_split: bool = False,
 ):
     """2DGS backward. ``dep_split`` (fused 16x16 AoS path only) returns the last feature
-    channel's gradient as an eighth output and the other channels in the color gradient."""
+    channel's gradient as an eighth output and the other channels in the color gradient.
+    With ``zero_words``, ``zero_radii_1d`` holds visibility words (one per 32 rows)."""
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
     fused_16 = tile_size == 16 and cdim <= 4
@@ -4899,7 +4901,9 @@ def _backward_2dgs_pallas(
         zero_sizes.append(m_alloc)
         row_mults.append(1)
     zero_bufs = (
-        mgpu_zero_buffers_warp32(zero_sizes, row_mults, zero_radii_1d, m_count)
+        mgpu_zero_buffers_warp32(
+            zero_sizes, row_mults, zero_radii_1d, m_count, vis_words=zero_words
+        )
         if zero_radii_1d is not None and m_count > 0
         else mgpu_zero_buffers(zero_sizes)
     )
@@ -5410,7 +5414,7 @@ def _backward_2dgs_pallas(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(15, 35)),
+    nondiff_argnums=tuple(range(15, 36)),
 )
 @vary_outputs
 def _rast2d_pallas_op(
@@ -5449,8 +5453,9 @@ def _rast2d_pallas_op(
     compute_aux: bool,
     skip_median: bool,
     dep_split: bool,
+    zero_words: bool,
 ):
-    del den, absgrad, has_zero_radii
+    del den, absgrad, has_zero_radii, zero_words
     m2d_1d = m2d.reshape(-1)
     rt_1d = rt.reshape(-1)
     col_1d = col.reshape(-1)
@@ -5580,8 +5585,9 @@ def _rast2d_pallas_fwd(
     compute_aux,
     skip_median,
     dep_split,
+    zero_words,
 ):
-    del den, absgrad
+    del den, absgrad, zero_words
     m2d = m2d.value
     rt = rt.value
     col = col.value
@@ -5759,6 +5765,7 @@ def _rast2d_pallas_bwd(
     compute_aux,
     skip_median,
     dep_split,
+    zero_words,
     res,
     cotangents,
 ):
@@ -5869,6 +5876,7 @@ def _rast2d_pallas_bwd(
         ckpt_has_dist=distloss,
         ckpt_has_nor=compute_aux,
         zero_radii_1d=zero_rad_v if has_zero_radii else None,
+        zero_words=zero_words,
         dep_split=dep_split,
     )
     gm, grt, gcol, gop, gnor, gden, gbg = bwd_out[:7]
@@ -5917,6 +5925,7 @@ def rasterize_2dgs_pallas(
     skip_aux_outputs: bool = False,
     skip_median: bool = False,
     depth_feature: Array | None = None,
+    vis_words: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Pallas Mosaic GPU 2DGS surfel rasterizer with exact custom_vjp.
 
@@ -5924,6 +5933,8 @@ def rasterize_2dgs_pallas(
     ``colors``, like ``concatenate([colors, depth_feature[..., None]], -1)``. On the compact
     16x16 AoS path it is packed from its own array and gets its own gradient buffer, which
     avoids materializing the concatenated features and slicing their gradient apart.
+    ``vis_words`` (one bit per row of ``radii``, as returned by the projection) lets the
+    backward zero fill read one word per 32 rows instead of the radii.
     """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
@@ -6022,11 +6033,26 @@ def rasterize_2dgs_pallas(
     has_zero_radii = bool(
         skip_invisible_zero and radii is not None and M >= 65_536 and int(radii.size) == 2 * M
     )
-    rad_arg = (
-        radii.astype(jnp.int32).reshape(-1)
-        if (has_radii or has_zero_radii)
-        else jnp.zeros((1,), dtype=jnp.int32)
+    # The zero fill reads one visibility word per 32 rows when the words follow the flat row
+    # order: one camera, or whole words per camera.
+    zero_words = bool(
+        has_zero_radii
+        and (not has_radii)
+        and vis_words is not None
+        and vis_words.ndim >= 1
+        and (
+            int(vis_words.size) * 32 == M
+            or int(vis_words.size) == int(vis_words.shape[-1]) == -(-M // 32)
+        )
     )
+    if zero_words:
+        assert vis_words is not None
+        rad_arg = vis_words.astype(jnp.int32).reshape(-1)
+    elif has_radii or has_zero_radii:
+        assert radii is not None
+        rad_arg = radii.astype(jnp.int32).reshape(-1)
+    else:
+        rad_arg = jnp.zeros((1,), dtype=jnp.int32)
 
     rgb, alpha, rnor, distort, med = _rast2d_pallas_op(
         m2d_safe,
@@ -6064,6 +6090,7 @@ def rasterize_2dgs_pallas(
         not skip_aux_outputs,
         skip_median,
         dep_split,
+        zero_words,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D_tot),

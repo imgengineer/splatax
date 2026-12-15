@@ -2831,9 +2831,19 @@ def _proj_2dgs_fwd_pallas(
     nnz: int = 0,
     ell_opa_1d: Array | None = None,
     ell_include_lp_pad: bool = True,
+    visible_only: bool = False,
+    emit_words: bool = False,
 ):
+    """Dense or packed 2DGS projection.
+
+    Dense only: ``visible_only`` leaves culled rows unwritten except for radii, and
+    ``emit_words`` appends one visibility word per 32 rows of each camera (bit ``j`` of word
+    ``w`` is ``radii[32 * w + j] > 0``, both axes) as the last output.
+    """
     n_total = B * C * N
     block = 128
+    assert packed_mode == 0 or not (visible_only or emit_words)
+    n_vis_words = cdiv(N, 32)
     has_ell_opa = packed_mode == 0 and ell_opa_1d is not None
     slots_arg = jnp.zeros((1,), dtype=jnp.int32) if slots_1d is None else slots_1d
     eopa_arg = ell_opa_1d if has_ell_opa else jnp.zeros((1,), dtype=jnp.float32)
@@ -3314,11 +3324,41 @@ def _proj_2dgs_fwd_pallas(
                         arith.select(valid_v, nor2_v, c0_f), o_nor, [arith.addi(s3, c2_idx)]
                     )
                 else:
+                    o_dense = o_irs[:-1] if emit_words else o_irs
                     if has_ell_opa:
-                        o_rad, o_m2d, o_dep, o_rt, o_nor, o_em2, o_econ = o_irs
+                        o_rad, o_m2d, o_dep, o_rt, o_nor, o_em2, o_econ = o_dense
                     else:
-                        o_rad, o_m2d, o_dep, o_rt, o_nor = o_irs
+                        o_rad, o_m2d, o_dep, o_rt, o_nor = o_dense
                         o_em2 = o_econ = None
+                    if emit_words:
+                        # Valid rows have rx, ry >= 1, so the bit is the consumers' radii test.
+                        # Every lane with n < N gets here (block % 32 == 0: warps hold one camera).
+                        c31_i32 = arith.constant(i32, 31)
+                        w_row0 = arith.andi(n_i32, arith.constant(i32, ~31))
+                        if N % 32 == 0:
+                            member = arith.constant(i32, -1)
+                        else:
+                            n_valid = arith.subi(c_N, w_row0)
+                            full_w = arith.cmpi(
+                                arith.CmpIPredicate.sge, n_valid, arith.constant(i32, 32)
+                            )
+                            sh_v = arith.select(full_w, c0_i32, n_valid)
+                            member = arith.select(
+                                full_w,
+                                arith.constant(i32, -1),
+                                arith.subi(arith.shli(c1_i32, sh_v), c1_i32),
+                            )
+                        word = _ptx_vote_ballot_masked(valid_v, member)
+                        if_l0 = scf.IfOp(
+                            arith.cmpi(arith.CmpIPredicate.eq, arith.andi(tid_i32, c31_i32), c0_i32)
+                        )
+                        with ir.InsertionPoint(if_l0.then_block):
+                            w_idx = arith.addi(
+                                arith.muli(bc, arith.constant(i32, n_vis_words)),
+                                arith.shrui(w_row0, arith.constant(i32, 5)),
+                            )
+                            memref_d.store(word, o_irs[-1], [arith.index_cast(idx_ty, w_idx)])
+                            scf.yield_([])
                     i2_i64 = arith.shli(arith.extsi(i64, idx_i32), arith.constant(i64, 1))
                     i9 = arith.index_cast(idx_ty, arith.muli(idx_i32, arith.constant(i32, 9)))
                     i3 = arith.index_cast(idx_ty, arith.muli(idx_i32, c3_i32))
@@ -3358,23 +3398,24 @@ def _proj_2dgs_fwd_pallas(
                         scf.yield_([])
                     with ir.InsertionPoint(if_st.else_block):
                         _ptx_st_global_v2_i32(c0_i32, c0_i32, o_rad, i2_i64)
-                        _ptx_st_global_v2_f32(c0_f, c0_f, o_m2d, i2_i64)
-                        memref_d.store(c0_f, o_dep, [idx_v])
-                        for j in range(9):
-                            memref_d.store(
-                                c0_f,
-                                o_rt,
-                                [i9 if j == 0 else arith.addi(i9, arith.constant(idx_ty, j))],
-                            )
-                        memref_d.store(c0_f, o_nor, [i3])
-                        memref_d.store(c0_f, o_nor, [arith.addi(i3, c1_idx)])
-                        memref_d.store(c0_f, o_nor, [arith.addi(i3, c2_idx)])
-                        if has_ell_opa:
-                            assert o_em2 is not None and o_econ is not None
-                            _ptx_st_global_v2_f32(c0_f, c0_f, o_em2, i2_i64)
-                            memref_d.store(c0_f, o_econ, [i3])
-                            memref_d.store(c0_f, o_econ, [arith.addi(i3, c1_idx)])
-                            memref_d.store(c0_f, o_econ, [arith.addi(i3, c2_idx)])
+                        if not visible_only:
+                            _ptx_st_global_v2_f32(c0_f, c0_f, o_m2d, i2_i64)
+                            memref_d.store(c0_f, o_dep, [idx_v])
+                            for j in range(9):
+                                memref_d.store(
+                                    c0_f,
+                                    o_rt,
+                                    [i9 if j == 0 else arith.addi(i9, arith.constant(idx_ty, j))],
+                                )
+                            memref_d.store(c0_f, o_nor, [i3])
+                            memref_d.store(c0_f, o_nor, [arith.addi(i3, c1_idx)])
+                            memref_d.store(c0_f, o_nor, [arith.addi(i3, c2_idx)])
+                            if has_ell_opa:
+                                assert o_em2 is not None and o_econ is not None
+                                _ptx_st_global_v2_f32(c0_f, c0_f, o_em2, i2_i64)
+                                memref_d.store(c0_f, o_econ, [i3])
+                                memref_d.store(c0_f, o_econ, [arith.addi(i3, c1_idx)])
+                                memref_d.store(c0_f, o_econ, [arith.addi(i3, c2_idx)])
                         scf.yield_([])
 
         _run_fwd_2dgs_proj(
@@ -3409,6 +3450,8 @@ def _proj_2dgs_fwd_pallas(
             if has_ell_opa
             else ()
         )
+        if emit_words:
+            out_shape += (jax.ShapeDtypeStruct((B * C * n_vis_words,), jnp.int32),)
 
     return mgpu_call(
         kernel,
@@ -3443,12 +3486,26 @@ def _proj_2dgs_bwd_pallas(
     has_dep_grad: bool = True,
     has_rt_grad: bool = True,
     has_nor_grad: bool = True,
+    vis_words_1d: Array | None = None,
+    visible_only: bool = False,
 ):
+    """2DGS projection pullback to means, quaternions, scales (and optionally the viewmats).
+
+    ``vis_words_1d`` (the dense projection's visibility words) replaces the radii read.
+    ``visible_only`` (one dense camera) leaves the gradients of culled rows unwritten, for a
+    consumer that reads only visible rows.
+    """
     bn_count = max(B * N, 1)
     bc_count = max(B * C, 1)
     is_packed = packed_ids is not None
     single_cam = (C == 1) and (not is_packed)
     use_smem_cam = compute_cam_grad and (not is_packed)
+    use_words = vis_words_1d is not None
+    assert not (use_words and is_packed)
+    visible_only = visible_only and single_cam
+    if use_words:
+        assert vis_words_1d is not None
+        rad_f = vis_words_1d
     block = 128
 
     out_specs: list[tuple[str, int]] = [
@@ -3603,20 +3660,33 @@ def _proj_2dgs_bwd_pallas(
                 idx_v = arith.index_cast(idx_ty, idx_i32)
                 if_chk = scf.IfOp(in_b, [i1], has_else=True)
                 with ir.InsertionPoint(if_chk.then_block):
-                    r_b = arith.index_cast(idx_ty, arith.shli(idx_i32, c1_i32))
-                    rx = memref_d.load(rad_ir, [r_b])
-                    ry = memref_d.load(rad_ir, [arith.addi(r_b, c1_idx)])
-                    scf.yield_(
-                        [
-                            arith.andi(
-                                arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
-                                arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
-                            )
-                        ]
-                    )
+                    if use_words:
+                        w_idx = arith.addi(
+                            arith.muli(bc_blk, arith.constant(i32, cdiv(N, 32))),
+                            arith.shrui(n_i32, arith.constant(i32, 5)),
+                        )
+                        word = memref_d.load(rad_ir, [arith.index_cast(idx_ty, w_idx)])
+                        bit = arith.andi(
+                            arith.shrui(word, arith.andi(n_i32, arith.constant(i32, 31))),
+                            c1_i32,
+                        )
+                        scf.yield_([arith.cmpi(arith.CmpIPredicate.ne, bit, c0_i32)])
+                    else:
+                        r_b = arith.index_cast(idx_ty, arith.shli(idx_i32, c1_i32))
+                        rx = memref_d.load(rad_ir, [r_b])
+                        ry = memref_d.load(rad_ir, [arith.addi(r_b, c1_idx)])
+                        scf.yield_(
+                            [
+                                arith.andi(
+                                    arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
+                                    arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
+                                )
+                            ]
+                        )
                 with ir.InsertionPoint(if_chk.else_block):
                     scf.yield_([c0_i1])
                 act_v = if_chk.results[0]
+            vis_row = act_v
 
             # Load cotangents first and skip occluded/zero-gradient surfels before heavy math.
             cot2_tys = [i1] + [f32] * 15
@@ -3954,7 +4024,9 @@ def _proj_2dgs_bwd_pallas(
             if single_cam or use_smem_cam:
                 with ir.InsertionPoint(if_act.else_block):
                     if single_cam:
-                        if_zst = scf.IfOp(in_b)
+                        # Visible rows without cotangents still need zeros: SelectiveAdam can
+                        # update them from historical moments.
+                        if_zst = scf.IfOp(vis_row if visible_only else in_b)
                         with ir.InsertionPoint(if_zst.then_block):
                             bn3_z = arith.index_cast(idx_ty, arith.muli(bn_i32, c3_i32))
                             q_z_i64 = arith.shli(arith.extsi(i64, bn_i32), arith.constant(i64, 2))
@@ -4049,7 +4121,7 @@ def _proj_2dgs_bwd_pallas(
     )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18))
 @vary_outputs
 def _proj_2dgs_pallas_op(
     m_f,
@@ -4069,6 +4141,8 @@ def _proj_2dgs_pallas_op(
     compute_cam_grad: bool,
     has_ell_opa: bool,
     ell_include_lp_pad: bool,
+    visible_only: bool,
+    emit_words: bool,
 ):
     del compute_cam_grad
     return _proj_2dgs_fwd_pallas(
@@ -4087,6 +4161,8 @@ def _proj_2dgs_pallas_op(
         radius_clip=radius_clip,
         ell_opa_1d=op_f if has_ell_opa else None,
         ell_include_lp_pad=ell_include_lp_pad,
+        visible_only=visible_only,
+        emit_words=emit_words,
     )
 
 
@@ -4108,6 +4184,8 @@ def _proj_2dgs_pallas_fwd(
     compute_cam_grad,
     has_ell_opa,
     ell_include_lp_pad,
+    visible_only,
+    emit_words,
 ):
     del compute_cam_grad
     m_f, q_f, s_f, vm_f, k_f, op_f = (
@@ -4134,9 +4212,12 @@ def _proj_2dgs_pallas_fwd(
         radius_clip=radius_clip,
         ell_opa_1d=op_f if has_ell_opa else None,
         ell_include_lp_pad=ell_include_lp_pad,
+        visible_only=visible_only,
+        emit_words=emit_words,
     )
     rad, m2d, _dep, rt, _nor = out[:5]
-    return out, (m_f, q_f, s_f, vm_f, k_f, rad, rt, m2d)
+    # With words the backward reads its visibility from them, not from the radii.
+    return out, (m_f, q_f, s_f, vm_f, k_f, out[-1] if emit_words else rad, rt, m2d)
 
 
 def _proj_2dgs_pallas_bwd(
@@ -4151,6 +4232,8 @@ def _proj_2dgs_pallas_bwd(
     compute_cam_grad,
     has_ell_opa,
     ell_include_lp_pad,
+    visible_only,
+    emit_words,
     res,
     cotangents,
 ):
@@ -4182,6 +4265,8 @@ def _proj_2dgs_pallas_bwd(
         has_dep_grad=hdep,
         has_rt_grad=hrt,
         has_nor_grad=hnor,
+        vis_words_1d=rad if emit_words else None,
+        visible_only=visible_only,
     )
     return (
         gm,
@@ -4373,10 +4458,21 @@ def fully_fused_projection_2dgs_pallas(
     count_only: bool = False,
     ell_opacities: Array | None = None,
     ell_include_lp_pad: bool = True,
+    visible_only: bool = False,
+    vis_words: bool = False,
 ):
-    """Pallas Mosaic GPU fused 2DGS projection (dense & packed) matching fully_fused_projection_2dgs_cute."""
+    """Pallas Mosaic GPU fused 2DGS projection (dense & packed) matching fully_fused_projection_2dgs_cute.
+
+    Dense only (both are for the fused trainer): ``visible_only`` leaves the outputs of culled
+    rows (and, with one camera, their gradients) unwritten except for radii, so consumers must
+    mask by the radii. ``vis_words`` appends visibility words (``int32``, shape
+    ``(*batch_shape, C, ceil(N / 32))``): bit ``j`` of word ``w`` is set when both radii of
+    Gaussian ``32 * w + j`` are positive.
+    """
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
+    if packed and (visible_only or vis_words):
+        raise ValueError("visible_only and vis_words need the dense projection")
     N = int(means.shape[-2])
     C = int(viewmats.shape[-3])
     out_prefix = (*batch_shape, C, N)
@@ -4403,11 +4499,13 @@ def fully_fused_projection_2dgs_pallas(
             jnp.zeros((*out_prefix, 3), dtype=jnp.float32),
         )
         if ell_opacities is not None:
-            return (
+            base_empty = (
                 *base_empty,
                 jnp.zeros((*out_prefix, 2), dtype=jnp.float32),
                 jnp.zeros((*out_prefix, 3), dtype=jnp.float32),
             )
+        if vis_words:
+            base_empty = (*base_empty, jnp.zeros((*out_prefix[:-1], cdiv(N, 32)), jnp.int32))
         return base_empty
 
     m_f = means.astype(jnp.float32).reshape(-1)
@@ -4522,6 +4620,8 @@ def fully_fused_projection_2dgs_pallas(
         bool(compute_cam_grad),
         has_ell_opa,
         bool(ell_include_lp_pad),
+        bool(visible_only),
+        bool(vis_words),
     )
     rad, m2d, dep, rt, nor = out[:5]
     base_out = (
@@ -4532,11 +4632,13 @@ def fully_fused_projection_2dgs_pallas(
         nor.reshape(*out_prefix, 3),
     )
     if has_ell_opa:
-        return (
+        base_out = (
             *base_out,
             jax.lax.stop_gradient(out[5].reshape(*out_prefix, 2)),
             jax.lax.stop_gradient(out[6].reshape(*out_prefix, 3)),
         )
+    if vis_words:
+        base_out = (*base_out, out[-1].reshape(*out_prefix[:-1], cdiv(N, 32)))
     return base_out
 
 

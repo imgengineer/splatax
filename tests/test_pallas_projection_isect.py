@@ -290,6 +290,122 @@ def test_trainer_visible_only_projection(monkeypatch):
             calls.clear()
 
 
+def _unpack_vis_words(words: jax.Array, n_rows: int) -> jax.Array:
+    """Bit ``j`` of word ``w`` -> row ``32 * w + j`` (one camera)."""
+    bits = (words.reshape(-1, 1) >> jnp.arange(32, dtype=jnp.int32)) & 1
+    return bits.reshape(-1)[:n_rows] != 0
+
+
+@pytest.mark.gpu
+def test_trainer_visible_only_projection_2dgs(monkeypatch):
+    """2DGS: poison the culled rows of the projection and SH outputs and of the projection
+    gradients; the compact trainer path must not read them."""
+    from collections import OrderedDict
+
+    from splatax.pallas import isect, projection, rasterize_2dgs, sh
+    from splatax.training import trainer
+
+    pts, _, _, _, _, vm, ks, _ = _make_scene(seed=92, n=97, c=1)
+    pts = pts.at[::3, 2].set(-1.0)
+    colors = jnp.full_like(pts, 0.5)
+    target = jnp.full((1, 80, 96, 3), 0.25, jnp.float32)
+    orig_fwd = projection._proj_2dgs_fwd_pallas
+    orig_bwd = projection._proj_2dgs_bwd_pallas
+    orig_sh = sh._sh_dense_fwd_coalesced_pallas
+    orig_raster_bwd = rasterize_2dgs._backward_2dgs_pallas
+    calls = []
+
+    def poison(x, vis):
+        return jnp.where(vis[:, None], x.reshape(len(vis), -1), jnp.nan).reshape(-1)
+
+    def fwd(*args, **kwargs):
+        out = orig_fwd(*args, **kwargs)
+        if not kwargs.get("visible_only"):
+            return out
+        calls.append("fwd")
+        rad, *rows, words = out
+        vis = jnp.all(rad.reshape(-1, 2) > 0, axis=1)
+        # Words that disagree with the radii poison every row.
+        vis = vis & jnp.all(_unpack_vis_words(words, len(vis)) == vis)
+        return rad, *(poison(x, vis) for x in rows), words
+
+    def bwd(*args, **kwargs):
+        gm, gq, gs, gvm = orig_bwd(*args, **kwargs)
+        if not kwargs.get("visible_only"):
+            return gm, gq, gs, gvm
+        calls.append("bwd")
+        vis = _unpack_vis_words(kwargs["vis_words_1d"], int(gm.size) // 3)
+        return poison(gm, vis), poison(gq, vis), poison(gs, vis), gvm
+
+    def sh_fwd(*args, **kwargs):
+        rgb = orig_sh(*args, **kwargs)
+        if not kwargs["visible_only"]:
+            return rgb
+        calls.append("sh")
+        return poison(rgb, jnp.all(args[4].reshape(-1, 2) > 0, axis=1))
+
+    def raster_bwd(*args, **kwargs):
+        if kwargs.get("zero_words"):
+            calls.append("zero_words")
+        return orig_raster_bwd(*args, **kwargs)
+
+    def run(strategy="default", scale_reg=0.0, geom=False):
+        monkeypatch.setattr(trainer, "_SHARED_JIT_STEP_CACHE", OrderedDict())
+        cfg = TrainConfig(
+            mode="2dgs",
+            strategy=strategy,
+            use_bucketing=True,
+            bucket_min_size=65_536,
+            scale_reg=scale_reg,
+            **(
+                dict(
+                    normal_loss_weight=0.05,
+                    normal_start_iter=0,
+                    dist_loss_weight=0.01,
+                    dist_start_iter=0,
+                )
+                if geom
+                else {}
+            ),
+        )
+        scene = create_splats_from_points(pts, colors)
+        tr = Trainer(scene, cfg)
+        losses = [
+            tr.train_step(i, view, ks, target)["loss"]
+            for i, view in enumerate((vm, vm.at[0, 0, 3].set(1.5)))
+        ]
+        b = tr._bucket
+        return losses, b["params"], b["exp_avgs"], b["exp_avg_sqs"], b["grad2d"], b["count"]
+
+    with _backend_env("pallas"):
+        monkeypatch.setattr(projection, "_proj_2dgs_fwd_pallas", fwd)
+        monkeypatch.setattr(projection, "_proj_2dgs_bwd_pallas", bwd)
+        monkeypatch.setattr(sh, "_sh_dense_fwd_coalesced_pallas", sh_fwd)
+        monkeypatch.setattr(rasterize_2dgs, "_backward_2dgs_pallas", raster_bwd)
+        cases = [dict(), dict(geom=True), dict(strategy="mcmc", geom=True)]
+        refs = []
+        for kw in cases:
+            refs.append(run(**kw))
+            assert not calls  # dense depth sort below _COMPACT_VIS_IDS_MIN rows
+        monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 65_536)
+        for kw, ref in zip(cases, refs, strict=True):
+            out = run(**kw)
+            assert set(calls) == {"fwd", "bwd", "sh", "zero_words"}
+            # Atomic summation order can flip the sign of a near-zero quaternion gradient, and
+            # Adam's first steps then move it by +-lr either way (also between two reference
+            # runs). The moments and statistics hold the gradients linearly.
+            (loss_a, p_a, *rest_a), (loss_r, p_r, *rest_r) = out, ref
+            for actual, expected in zip(
+                jax.tree.leaves((loss_a, rest_a)), jax.tree.leaves((loss_r, rest_r)), strict=True
+            ):
+                np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-6, equal_nan=False)
+            for actual, expected in zip(jax.tree.leaves(p_a), jax.tree.leaves(p_r), strict=True):
+                np.testing.assert_allclose(actual, expected, rtol=0, atol=2.5e-3, equal_nan=False)
+            calls.clear()
+        run(scale_reg=0.01)  # dense scale updates read every row's gradient
+        assert not calls
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("clamp_rgb", [False, True])
 def test_masked_sh3_rgb_matches_coalesced(clamp_rgb):
@@ -893,6 +1009,71 @@ def test_projection_vis_words_partial_warp():
         bits[:, :n] = vis
         words = (bits.reshape(3, -1, 32) << np.arange(32, dtype=np.uint64)).sum(-1)
         np.testing.assert_array_equal(np.asarray(out[6]).view(np.uint32), words.astype(np.uint32))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("n,c", [(45, 1), (160, 3), (333, 1)])
+def test_projection_2dgs_vis_words_and_visible_only(n, c):
+    """2DGS words match the radii (partial last warp, several cameras); visible-only rows and
+    their gradients equal the fully written projection."""
+    from splatax.pallas.projection import fully_fused_projection_2dgs_pallas
+
+    rng = np.random.default_rng(n + c)
+    w_px, h_px = 96, 64
+    means = jnp.asarray(
+        np.stack(
+            [rng.uniform(-1.5, 1.5, n), rng.uniform(-1.0, 1.0, n), rng.uniform(-1.0, 6.0, n)],
+            axis=-1,
+        ),
+        jnp.float32,
+    )
+    quats = jnp.asarray(rng.standard_normal((n, 4)), jnp.float32)
+    scales = jnp.asarray(np.exp(rng.uniform(-3.5, -1.2, (n, 3))), jnp.float32)
+    opacities = jnp.asarray(rng.uniform(0.002, 0.98, (n,)), jnp.float32)
+    vms = np.stack([np.eye(4, dtype=np.float32)] * c)
+    vms[1:, 0, 3] = 0.3
+    k = np.array([[90.0, 0.0, w_px / 2.0], [0.0, 90.0, h_px / 2.0], [0.0, 0.0, 1.0]])
+    Ks = jnp.asarray(np.broadcast_to(k.astype(np.float32), (c, 3, 3)).copy())
+
+    def project(m, q, s, fast):
+        return fully_fused_projection_2dgs_pallas(
+            m,
+            q,
+            s,
+            jnp.asarray(vms),
+            Ks,
+            w_px,
+            h_px,
+            compute_cam_grad=False,
+            ell_opacities=opacities,
+            visible_only=fast,
+            vis_words=fast,
+        )
+
+    ref, ref_vjp = jax.vjp(lambda m, q, s: project(m, q, s, False), means, quats, scales)
+    out, out_vjp = jax.vjp(lambda m, q, s: project(m, q, s, True), means, quats, scales)
+    vis = np.all(np.asarray(ref[0]) > 0, axis=-1)
+    assert 0 < vis.sum() < vis.size
+    np.testing.assert_array_equal(np.asarray(out[0]), np.asarray(ref[0]))
+    bits = np.zeros((c, -(-n // 32) * 32), np.uint64)
+    bits[:, :n] = vis
+    words = (bits.reshape(c, -1, 32) << np.arange(32, dtype=np.uint64)).sum(-1)
+    np.testing.assert_array_equal(np.asarray(out[7]).view(np.uint32), words.astype(np.uint32))
+    for a, b in zip(out[1:7], ref[1:7], strict=True):
+        np.testing.assert_array_equal(np.asarray(a)[vis], np.asarray(b)[vis])
+    cots = [jnp.zeros_like(ref[0])] + [
+        jnp.asarray(rng.standard_normal(x.shape), jnp.float32) for x in ref[1:5]
+    ]
+    cots += [jnp.zeros_like(x) for x in ref[5:]]
+    g_ref = ref_vjp(tuple(cots))
+    g_out = out_vjp((*cots, jnp.zeros(out[7].shape, jax.dtypes.float0)))
+    # With one camera the gradients of culled rows are left unwritten. Several cameras add
+    # their gradients atomically (in no fixed order).
+    rows = vis[0] if c == 1 else np.ones(n, bool)
+    for a, b in zip(g_out, g_ref, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(a)[rows], np.asarray(b)[rows], rtol=0 if c == 1 else 2e-6, atol=0
+        )
 
 
 @pytest.mark.gpu

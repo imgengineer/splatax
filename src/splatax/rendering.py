@@ -1578,6 +1578,7 @@ def rasterization_2dgs(
     _skip_median: bool = False,
     _camera_space_normals: bool = False,
     _skip_depth_normal: bool = False,
+    _visible_only_projection: bool = False,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
@@ -1615,6 +1616,28 @@ def rasterization_2dgs(
         and scales.shape[:-2] == means.shape[:-2]
         and opacities.shape == (*batch_shape, N)
     )
+    # Fused trainer only. Tile counting gates by radii and, from _COMPACT_VIS_IDS_MIN rows on,
+    # depth sorting and AoS packing use compact visible IDs, so the culled rows of the
+    # projection and SH outputs (and of their gradients) are never read: skip writing them, and
+    # give the zero fill, projection backward and Adam tail 32-row visibility words, not radii.
+    vis_only_2d = False
+    if _visible_only_projection and want_fused_ell_2d and _defer_sh_bwd:
+        from .pallas.isect import _COMPACT_VIS_IDS_MIN
+
+        vis_only_2d = bool(
+            C == 1
+            and not batch_shape
+            and not _compute_cam_grad
+            and tile_size == 16
+            and sh_degree is not None
+            and render_mode in ("RGB", "RGB+D", "RGB+ED")
+            and isinstance(colors, tuple)
+            and colors[0].shape[-1] == 3
+            and max_isects is not None
+            and max_isects > 0
+            and N >= _COMPACT_VIS_IDS_MIN
+            and math.ceil(width / 16) * math.ceil(height / 16) <= 1 << 24
+        )
     proj_out = fully_fused_projection_2dgs(
         means,
         quats,
@@ -1633,7 +1656,12 @@ def rasterization_2dgs(
         _packed_slots=_packed_slots if packed else None,
         _ell_opacities=jax.lax.stop_gradient(opacities) if want_fused_ell_2d else None,
         _ell_include_lp_pad=False,
+        _visible_only=vis_only_2d,
+        _vis_words=vis_only_2d,
     )
+    vis_words_2d: Array | None = None
+    if vis_only_2d:
+        *proj_out, vis_words_2d = proj_out
     fused_ell_m2d_2d: Array | None = None
     fused_ell_con_2d: Array | None = None
     if packed:
@@ -1699,6 +1727,7 @@ def rasterization_2dgs(
             _skip_shN_grad=_skip_shN_grad,
             _compute_cam_grad=_compute_cam_grad,
             _defer_bwd=_defer_sh_bwd,
+            _visible_only=vis_only_2d,
             _radii_mask=None if packed else radii,
             _active_sh_degree=_active_sh_degree,
             _shn_v_gate=_shn_v_gate,
@@ -1764,6 +1793,7 @@ def rasterization_2dgs(
         and tile_size == 16
         and feat_cdim_2d in (2, 3, 4)
     )
+    assert can_compact_2d or not vis_only_2d
     isect_res_2d = isect_tiles(
         jax.lax.stop_gradient(means2d),
         radii,
@@ -1848,6 +1878,7 @@ def rasterization_2dgs(
         _skip_aux_outputs=bool(_skip_aux_outputs and (not has_depth) and render_mode == "RGB"),
         _skip_median=bool(_skip_median and depth_mode != "median"),
         _depth_feature=depth_feature,
+        _vis_words=vis_words_2d,
     )
 
     raw_render_colors = render_colors
@@ -1954,6 +1985,9 @@ def rasterization_2dgs(
     meta["isect_overflow"] = isect_overflow[0]
     if _defer_sh_bwd:
         meta["sh_colors"] = c_eval
+    if vis_words_2d is not None:
+        # Same layout as radii > 0 (one camera): the trainer's Adam tail reads them instead.
+        meta["_vis_words"] = vis_words_2d
     return (
         render_colors,
         render_alphas,
