@@ -811,6 +811,7 @@ def selective_adam_trainer_tail_pallas(
     active_sh_degree: Array | None = None,
     sr_seed: Array | None = None,
     shn_v_thr: Array | None = None,
+    vis_words: Array | None = None,
 ) -> tuple[
     tuple[Array, Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array, Array],
@@ -827,10 +828,15 @@ def selective_adam_trainer_tail_pallas(
     when the rasterizer already applied the clamp derivative to the RGB gradient.
     With ``projection_updated``, forward the updated quaternions, log-scales and
     moments unchanged; only opacity remains in the first pass.
+    ``vis_words`` (one ``int32`` per 32 rows, bit ``j`` = ``radii[32 * w + j] > 0``) replaces
+    the radii read when ``need_radii_stat`` is off.
     """
     n_rows = int(params[0].shape[0])
     if n_rows == 0:
         return params, exp_avgs, exp_avg_sqs, grad2d, count, radii_stat
+    use_words = bool(
+        vis_words is not None and not need_radii_stat and int(vis_words.size) == -(-n_rows // 32)
+    )
 
     shapes = tuple(p.shape for p in params)
     d_shN = int(params[5].size) // max(n_rows, 1)
@@ -1067,17 +1073,23 @@ def selective_adam_trainer_tail_pallas(
                     in_act = arith.andi(in_act, arith.cmpi(arith.CmpIPredicate.slt, g_i32, n_act_v))
                 if_in = scf.IfOp(in_act, [i1], has_else=True)
                 with ir.InsertionPoint(if_in.then_block):
-                    g2_idx = arith.muli(arith.index_cast(idx_ty, g_i32), c2_idx)
-                    rx = memref_d.load(ir_r("rad"), [g2_idx])
-                    ry = memref_d.load(ir_r("rad"), [arith.addi(g2_idx, c1_idx)])
-                    scf.yield_(
-                        [
-                            arith.andi(
-                                arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
-                                arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
-                            )
-                        ]
-                    )
+                    if use_words:
+                        # This CTA's 32 rows are word ``pid``; every lane reads the same word.
+                        word = memref_d.load(ir_r("rad"), [arith.index_cast(idx_ty, pid_i32)])
+                        bit = arith.andi(arith.shrui(word, tid_i32), c1_i32)
+                        scf.yield_([arith.cmpi(arith.CmpIPredicate.ne, bit, c0_i32)])
+                    else:
+                        g2_idx = arith.muli(arith.index_cast(idx_ty, g_i32), c2_idx)
+                        rx = memref_d.load(ir_r("rad"), [g2_idx])
+                        ry = memref_d.load(ir_r("rad"), [arith.addi(g2_idx, c1_idx)])
+                        scf.yield_(
+                            [
+                                arith.andi(
+                                    arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
+                                    arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
+                                )
+                            ]
+                        )
                 with ir.InsertionPoint(if_in.else_block):
                     scf.yield_([c0_i1])
                 v_out = if_in.results[0]
@@ -2452,7 +2464,13 @@ def selective_adam_trainer_tail_pallas(
             )
     flat_args.append(scales_act.astype(jnp.float32).reshape(-1) if load_scales else dummy1)
     flat_args.append(opacities_act.astype(jnp.float32).reshape(-1) if load_opacities else dummy1)
-    flat_args.append((radii if radii.dtype == jnp.int32 else radii.astype(jnp.int32)).reshape(-1))
+    if use_words:
+        assert vis_words is not None
+        flat_args.append(vis_words.astype(jnp.int32).reshape(-1))
+    else:
+        flat_args.append(
+            (radii if radii.dtype == jnp.int32 else radii.astype(jnp.int32)).reshape(-1)
+        )
     flat_args.append(o_cam_plus.astype(jnp.float32).reshape(3))
     flat_args.append(
         (raw_2d if raw_2d.dtype == jnp.float32 else raw_2d.astype(jnp.float32)).reshape(-1)

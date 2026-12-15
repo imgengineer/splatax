@@ -36,6 +36,7 @@ from ._mgpu import (
     _ptx_st_global_v2_f32,
     _ptx_st_global_v2_i32,
     _ptx_st_global_v4_f32,
+    _ptx_vote_ballot_masked,
     _shfl_bfly,
     mgpu_call,
     mgpu_program_id,
@@ -158,6 +159,10 @@ def _proj_3dgs_fwd_pallas(
     block = 128
     slots_arg = jnp.zeros((1,), dtype=jnp.int32) if slots_1d is None else slots_1d
     has_tc = bool(packed_mode == 0 and has_opa and tile_count_spec is not None)
+    # The tile-count (trainer) mode also writes one visibility word per 32 rows of each camera:
+    # bit j of word w is ``radii[32 * w + j] > 0`` (both axes), so the backward zero fill,
+    # projection pullback and Adam tail read 4 bytes per 32 rows instead of 8 bytes per row.
+    n_vis_words = cdiv(N, 32)
     if has_tc:
         from .isect import _mlir_accutile_count_3dgs
 
@@ -655,7 +660,7 @@ def _proj_3dgs_fwd_pallas(
                         memref_d.store(arith.select(v_ok, rv[8], c0_f), cmp_o, [slot_i])
                 else:
                     if has_tc:
-                        rad_o, m2d_o, dep_o, con_o, cmp_o, cnt_o = o_irs
+                        rad_o, m2d_o, dep_o, con_o, cmp_o, cnt_o, bits_o = o_irs
                     else:
                         rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs
                     idx2 = arith.muli(idx_i, c2_idx)
@@ -664,6 +669,45 @@ def _proj_3dgs_fwd_pallas(
                     memref_d.store(
                         arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(idx2, c1_idx)]
                     )
+                    if has_tc:
+                        # Same test the consumers applied to the stored radii. Every lane with
+                        # n < N reaches this point (rows are warp-aligned: block % 32 == 0).
+                        bit_v = arith.andi(
+                            v_ok,
+                            arith.andi(
+                                arith.cmpi(arith.CmpIPredicate.sgt, rv[1], c0_i32),
+                                arith.cmpi(arith.CmpIPredicate.sgt, rv[2], c0_i32),
+                            ),
+                        )
+                        c31_i32 = arith.constant(i32, 31)
+                        w_row0 = arith.andi(n_i32, arith.constant(i32, ~31))
+                        if N % 32 == 0:
+                            member = arith.constant(i32, -1)
+                        else:
+                            n_valid = arith.subi(arith.constant(i32, N), w_row0)
+                            full_w = arith.cmpi(
+                                arith.CmpIPredicate.sge, n_valid, arith.constant(i32, 32)
+                            )
+                            sh_v = arith.select(full_w, c0_i32, n_valid)
+                            member = arith.select(
+                                full_w,
+                                arith.constant(i32, -1),
+                                arith.subi(
+                                    arith.shli(arith.constant(i32, 1), sh_v),
+                                    arith.constant(i32, 1),
+                                ),
+                            )
+                        word = _ptx_vote_ballot_masked(bit_v, member)
+                        if_l0 = scf.IfOp(
+                            arith.cmpi(arith.CmpIPredicate.eq, arith.andi(tid_i32, c31_i32), c0_i32)
+                        )
+                        with ir.InsertionPoint(if_l0.then_block):
+                            w_idx = arith.addi(
+                                arith.muli(bc, arith.constant(i32, n_vis_words)),
+                                arith.shrui(w_row0, arith.constant(i32, 5)),
+                            )
+                            memref_d.store(word, bits_o, [arith.index_cast(idx_ty, w_idx)])
+                            scf.yield_([])
                     if visible_only:
                         # Radii (and fused tile counts) are always initialized, including culled rows.
                         if_vis = scf.IfOp(v_ok, has_else=has_tc)
@@ -763,7 +807,11 @@ def _proj_3dgs_fwd_pallas(
             jax.ShapeDtypeStruct((n_total if calc_comp or fuse_activations else 1,), jnp.float32),
         )
         if has_tc:
-            out_shape = (*out_shape, jax.ShapeDtypeStruct((n_total,), jnp.int32))
+            out_shape = (
+                *out_shape,
+                jax.ShapeDtypeStruct((n_total,), jnp.int32),
+                jax.ShapeDtypeStruct((B * C * n_vis_words,), jnp.int32),
+            )
 
     return mgpu_call(
         kernel,
@@ -811,7 +859,11 @@ def _proj_3dgs_bwd_pallas(
     adam: tuple[tuple[Array, Array, Array, Array], Array, Array, float, float, float] | None = None,
     opa_1d: Array | None = None,
     scale_reg: float = 0.0,
+    vis_words_1d: Array | None = None,
 ):
+    # ``vis_words_1d`` (the projection's visibility words: bit ``n % 32`` of word
+    # ``bc * ceil(N / 32) + n // 32``) replaces the radii read; dense layout only.
+    vis_words = vis_words_1d is not None
     bn_count = max(B * N, 1)
     bc_count = max(B * C, 1)
     is_packed = packed_ids is not None
@@ -882,7 +934,7 @@ def _proj_3dgs_bwd_pallas(
         covars_1d,
         vm_1d,
         k_1d,
-        radii_1d,
+        radii_1d if vis_words_1d is None else vis_words_1d,
         conics_1d,
         comps_1d,
         v_m2d_1d,
@@ -1075,13 +1127,26 @@ def _proj_3dgs_bwd_pallas(
                     bn_i32 = arith.addi(arith.muli(b_idx, arith.constant(i32, N)), n_i32)
                     idx_i = arith.index_cast(idx_ty, idx_i32)
                 bn_i = arith.index_cast(idx_ty, bn_i32)
-                idx2 = arith.muli(idx_i, c2_idx)
-                rx = memref_d.load(rad_ir, [idx2])
-                ry = memref_d.load(rad_ir, [arith.addi(idx2, c1_idx)])
-                vis = arith.andi(
-                    arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
-                    arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
-                )
+                if vis_words:
+                    assert not is_packed
+                    w_idx = arith.addi(
+                        arith.muli(bc, arith.constant(i32, cdiv(N, 32))),
+                        arith.shrui(n_i32, arith.constant(i32, 5)),
+                    )
+                    word = memref_d.load(rad_ir, [arith.index_cast(idx_ty, w_idx)])
+                    bit = arith.andi(
+                        arith.shrui(word, arith.andi(n_i32, arith.constant(i32, 31))),
+                        arith.constant(i32, 1),
+                    )
+                    vis = arith.cmpi(arith.CmpIPredicate.ne, bit, c0_i32)
+                else:
+                    idx2 = arith.muli(idx_i, c2_idx)
+                    rx = memref_d.load(rad_ir, [idx2])
+                    ry = memref_d.load(rad_ir, [arith.addi(idx2, c1_idx)])
+                    vis = arith.andi(
+                        arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
+                        arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
+                    )
                 # Only load cotangents for visible Gaussians!
                 cot_tys = [i1, f32, f32, f32, f32, f32, f32, f32]
                 if_vis = scf.IfOp(vis, cot_tys, has_else=True)
@@ -1979,8 +2044,12 @@ def _projection_adam_pallas(
     calc_comp: bool = False,
     eps2d: float = 0.3,
     scale_reg: float = 0.0,
+    vis_words: Array | None = None,
 ):
-    """Trainer-only RGB pullback. Leave means for the SH direction gradient in the tail."""
+    """Trainer-only RGB pullback. Leave means for the SH direction gradient in the tail.
+
+    ``vis_words`` (the projection's visibility words of ``radii``) replaces the radii read.
+    """
     n = params["means"].shape[0]
     moments = (exp_avgs["quats"], exp_avg_sqs["quats"], exp_avgs["scales"], exp_avg_sqs["scales"])
     dummy = jnp.zeros((1,), jnp.float32)
@@ -2015,6 +2084,7 @@ def _projection_adam_pallas(
         adam=(moments, lrs.astype(jnp.float32), jnp.asarray(n_active, jnp.int32), b1, b2, eps),
         opa_1d=params["opacities"].reshape(-1) if calc_comp else None,
         scale_reg=scale_reg,
+        vis_words_1d=None if vis_words is None else vis_words.reshape(-1),
     )
     if calc_comp and g_opacities is not None:
         gm, q, s, gop, mq, vq, ms, vs = res_t
@@ -2509,7 +2579,9 @@ def fully_fused_projection_pallas(
 
     ``tile_count_spec`` (optional ``(tile_size, tile_width, tile_height, inline_meta)``)
     fuses 3DGS AccuTile tile counting directly into dense projection with opacities and
-    appends ``tile_counts`` (``int32``, shape ``(*batch_shape, C, N)``) to the returned tuple.
+    appends ``tile_counts`` (``int32``, shape ``(*batch_shape, C, N)``) to the returned tuple,
+    followed by visibility words (``int32``, shape ``(*batch_shape, C, ceil(N / 32))``): bit
+    ``j`` of word ``w`` is set when both radii of Gaussian ``32 * w + j`` are positive.
     """
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
@@ -2550,7 +2622,11 @@ def fully_fused_projection_pallas(
             jnp.zeros(out_prefix, dtype=jnp.float32) if calc_compensations else None,
         )
         if tile_count_spec is not None:
-            return (*empty_dense, jnp.zeros(out_prefix, dtype=jnp.int32))
+            return (
+                *empty_dense,
+                jnp.zeros(out_prefix, dtype=jnp.int32),
+                jnp.zeros((*out_prefix[:-1], (out_prefix[-1] + 31) // 32), dtype=jnp.int32),
+            )
         return empty_dense
 
     use_covars = covars is not None
@@ -2721,7 +2797,12 @@ def fully_fused_projection_pallas(
         cmp_.reshape(*out_prefix) if calc_compensations or defer_activation_bwd else None,
     )
     if tile_count_spec is not None:
-        return (*dense_out, op_out[5].reshape(*out_prefix))
+        # (..., tile counts, visibility words): see ``_proj_3dgs_fwd_pallas``.
+        return (
+            *dense_out,
+            op_out[5].reshape(*out_prefix),
+            op_out[6].reshape(*out_prefix[:-1], cdiv(N, 32)),
+        )
     return dense_out
 
 

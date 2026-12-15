@@ -4698,6 +4698,7 @@ def _backward_3dgs_pallas(
     split_stride: int = _BWD_SPLIT_STRIDE,
     zero_radii_1d: Array | None = None,
     mask_sh_grad: bool = False,
+    zero_words: bool = False,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
@@ -4736,7 +4737,9 @@ def _backward_3dgs_pallas(
         # Otherwise XLA can schedule their zero fill as early as projection.
         zero_radii_1d, v_rgb_1d = jax.lax.optimization_barrier((zero_radii_1d, v_rgb_1d))
     zero_bufs = (
-        mgpu_zero_buffers_warp32(zero_sizes, row_mults, zero_radii_1d, m_count)
+        mgpu_zero_buffers_warp32(
+            zero_sizes, row_mults, zero_radii_1d, m_count, vis_words=zero_words
+        )
         if zero_radii_1d is not None and m_count > 0 and (not deterministic) and det_perm is None
         else mgpu_zero_buffers(zero_sizes)
     )
@@ -5119,7 +5122,7 @@ def _backward_3dgs_pallas(
     return gm, gc, gcol, gop, gbg, gabs
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(16, 36)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(16, 37)))
 @vary_outputs
 def _rast3d_pallas_op(
     m2d,
@@ -5158,9 +5161,10 @@ def _rast3d_pallas_op(
     has_radii: bool,
     has_zero_radii: bool,
     mask_sh_grad: bool,
+    zero_words: bool,
 ):
     del carrier, has_carrier, has_alpha_grad, deterministic, has_det_perm, has_zero_radii
-    del dp_rows, dp_ends, dp_seg, dp_lim, mask_sh_grad
+    del dp_rows, dp_ends, dp_seg, dp_lim, mask_sh_grad, zero_words
     m2d_1d = m2d.reshape(-1)
     con_1d = con.reshape(-1)
     col_1d = col.reshape(-1)
@@ -5265,8 +5269,9 @@ def _rast3d_pallas_fwd(
     has_radii,
     has_zero_radii,
     mask_sh_grad,
+    zero_words,
 ):
-    del has_det_perm
+    del has_det_perm, zero_words
     m2d = m2d.value
     con = con.value
     col = col.value
@@ -5408,6 +5413,7 @@ def _rast3d_pallas_bwd(
     has_radii,
     has_zero_radii,
     mask_sh_grad,
+    zero_words,
     res,
     cotangents,
 ):
@@ -5486,6 +5492,7 @@ def _rast3d_pallas_bwd(
         split_stride=_BWD_SPLIT_STRIDE,
         zero_radii_1d=zero_rad_v if has_zero_radii else None,
         mask_sh_grad=mask_sh_grad and use_aos,
+        zero_words=zero_words,
     )
     return (
         gm.reshape(m_alloc, 2),
@@ -5524,6 +5531,7 @@ def rasterize_3dgs_pallas(
     det_perm: DetPerm | None = None,
     compact_vis: tuple[Array, Array] | None = None,
     radii: Array | None = None,
+    vis_words: Array | None = None,
     skip_invisible_zero: bool = False,
     mask_sh_grad: bool = False,
     sh3: tuple[Array, Array, Array, Array] | None = None,
@@ -5533,7 +5541,9 @@ def rasterize_3dgs_pallas(
     ``deterministic=True`` makes the backward bitwise reproducible: it sums each Gaussian's
     per-tile gradients in a fixed order instead of adding them atomically. ``det_perm``, the
     layout returned by ``isect_tiles_pallas(..., return_det_perm=True)`` for these
-    ``flatten_ids``, saves building it here.
+    ``flatten_ids``, saves building it here. ``vis_words`` (one bit per row of ``radii``, as
+    returned by the projection with a tile-count spec) lets the backward zero fill skip
+    reading ``radii``.
     """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
@@ -5657,11 +5667,26 @@ def rasterize_3dgs_pallas(
         and M >= 65_536
         and int(radii.size) == 2 * M
     )
-    rad_arg = (
-        radii.astype(jnp.int32).reshape(-1)
-        if (has_radii or has_zero_radii)
-        else jnp.zeros((1,), dtype=jnp.int32)
+    # The zero fill reads one visibility word per 32 rows when the words follow the flat row
+    # order: one camera, or whole words per camera.
+    zero_words = bool(
+        has_zero_radii
+        and (not has_radii)
+        and vis_words is not None
+        and vis_words.ndim >= 1
+        and (
+            int(vis_words.size) * 32 == M
+            or int(vis_words.size) == int(vis_words.shape[-1]) == -(-M // 32)
+        )
     )
+    if zero_words:
+        assert vis_words is not None
+        rad_arg = vis_words.astype(jnp.int32).reshape(-1)
+    elif has_radii or has_zero_radii:
+        assert radii is not None
+        rad_arg = radii.astype(jnp.int32).reshape(-1)
+    else:
+        rad_arg = jnp.zeros((1,), dtype=jnp.int32)
 
     rgb, alpha = _rast3d_pallas_op(
         m2d_safe,
@@ -5697,6 +5722,7 @@ def rasterize_3dgs_pallas(
         has_radii,
         has_zero_radii,
         mask_sh_grad,
+        zero_words,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),

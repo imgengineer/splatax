@@ -495,6 +495,7 @@ def build_compiled_train_step(
                     isect_stat,
                     info["sh_colors"] if fuse_sh_bwd else None,
                     info.get("_projection_conics"),
+                    info.get("_vis_words"),
                 )
 
             post_grad = None
@@ -531,7 +532,7 @@ def build_compiled_train_step(
                         jnp.zeros((1, cap, 2), dtype=jnp.float32),
                     )
                 diff_args.append(proj_carriers_arg)
-            (loss, (radii, isect_stat, sh_colors, conics)), grads_t = jax.value_and_grad(
+            (loss, (radii, isect_stat, sh_colors, conics, vis_words)), grads_t = jax.value_and_grad(
                 _loss_fn_fused, argnums=tuple(diff_nums), has_aux=True
             )(*diff_args)
             sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad = grads_t[:5]
@@ -586,6 +587,7 @@ def build_compiled_train_step(
                     eps=shared_eps,
                     calc_comp=antialiased,
                     scale_reg=scale_reg,
+                    vis_words=vis_words,
                 )
                 assert g_op_proj is not None
                 g_opacities_act = g_op_proj
@@ -636,6 +638,7 @@ def build_compiled_train_step(
                         "opacity_reg": opacity_reg,
                         "sh_grad_masked": fuse_sh_bwd and sh_colors is None,
                         "projection_updated": conics is not None,
+                        "vis_words": vis_words,
                     }
                     if fused6_backend == "pallas"
                     else {}

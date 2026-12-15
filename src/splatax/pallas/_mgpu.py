@@ -530,8 +530,14 @@ def mgpu_zero_buffers_warp32(
     row_mults: Sequence[int],
     radii_1d: Array,
     n_rows: int,
+    *,
+    vis_words: bool = False,
 ) -> tuple[Array, ...]:
     """Zero 1D ``float32`` buffers using warp-level 32-row visibility gating (0 SMEM, 0 barriers).
+
+    With ``vis_words``, ``radii_1d`` holds one ``int32`` word per 32 rows whose bit ``j`` is
+    ``rx > 0 and ry > 0`` for row ``32 * w + j`` (0 for rows ``>= n_rows``); each warp then
+    reads its word instead of 32 radii pairs.
 
     ``row_mults[i]`` selects the contract for buffer ``i``:
     - ``> 0``: per-row buffer of ``n_rows * m`` floats; zeroed with 128B-aligned streaming vector
@@ -572,23 +578,34 @@ def mgpu_zero_buffers_warp32(
             lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
             w_global = arith.addi(arith.shli(bid_i32, arith.constant(i32, 3)), warp_i32)
             w_base = arith.shli(w_global, arith.constant(i32, 5))
-            r_i32 = arith.addi(w_base, lane_i32)
-            in_r = arith.cmpi(arith.CmpIPredicate.slt, r_i32, c_nrows)
-            if_r = scf.IfOp(in_r, [i1], has_else=True)
-            with ir.InsertionPoint(if_r.then_block):
-                r2_i64 = arith.shli(arith.extsi(i64, r_i32), arith.constant(i64, 1))
-                rx, ry = _ptx_ld_global_v2_i32(rad_ir, r2_i64)
-                scf.yield_(
-                    [
-                        arith.andi(
-                            arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
-                            arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
-                        )
-                    ]
+            if vis_words:
+                # Warp-uniform: one broadcast load of the warp's word.
+                if_w = scf.IfOp(
+                    arith.cmpi(arith.CmpIPredicate.slt, w_base, c_nrows), [i32], has_else=True
                 )
-            with ir.InsertionPoint(if_r.else_block):
-                scf.yield_([c0_i1])
-            any_vis = _ptx_vote_any(if_r.results[0])
+                with ir.InsertionPoint(if_w.then_block):
+                    scf.yield_([memref_d.load(rad_ir, [arith.index_cast(idx_ty, w_global)])])
+                with ir.InsertionPoint(if_w.else_block):
+                    scf.yield_([c0_i32])
+                any_vis = arith.cmpi(arith.CmpIPredicate.ne, if_w.results[0], c0_i32)
+            else:
+                r_i32 = arith.addi(w_base, lane_i32)
+                in_r = arith.cmpi(arith.CmpIPredicate.slt, r_i32, c_nrows)
+                if_r = scf.IfOp(in_r, [i1], has_else=True)
+                with ir.InsertionPoint(if_r.then_block):
+                    r2_i64 = arith.shli(arith.extsi(i64, r_i32), arith.constant(i64, 1))
+                    rx, ry = _ptx_ld_global_v2_i32(rad_ir, r2_i64)
+                    scf.yield_(
+                        [
+                            arith.andi(
+                                arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
+                                arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
+                            )
+                        ]
+                    )
+                with ir.InsertionPoint(if_r.else_block):
+                    scf.yield_([c0_i1])
+                any_vis = _ptx_vote_any(if_r.results[0])
             full_warp = arith.cmpi(arith.CmpIPredicate.sle, arith.addi(w_base, c32_i32), c_nrows)
             w_base_i64 = arith.extsi(i64, w_base)
             c_vshift_i64 = arith.constant(i64, vec_shift)
@@ -1744,6 +1761,21 @@ def _ptx_vote_ballot(pred: ir.Value) -> ir.Value:
     return mgpu.utils.inline_ptx(
         "vote.sync.ballot.b32 $0, $1, 0xffffffff;",
         pred,
+        result_types=ir.IntegerType.get_signless(32),
+        has_side_effects=True,
+        convergent=True,
+    )
+
+
+def _ptx_vote_ballot_masked(pred: ir.Value, member_mask: ir.Value) -> ir.Value:
+    """Emit ``vote.sync.ballot.b32`` over the lanes in ``member_mask`` (an ``i32``).
+
+    Every lane named in ``member_mask`` must execute the vote; lanes outside it read as 0.
+    """
+    return mgpu.utils.inline_ptx(
+        "vote.sync.ballot.b32 $0, $1, $2;",
+        pred,
+        member_mask,
         result_types=ir.IntegerType.get_signless(32),
         has_side_effects=True,
         convergent=True,

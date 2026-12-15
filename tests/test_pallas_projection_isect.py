@@ -854,6 +854,48 @@ def test_isect_inline_footprint_parity(monkeypatch):
 
 
 @pytest.mark.gpu
+def test_projection_vis_words_partial_warp():
+    """Visibility words cover a partial last warp (N % 32 != 0) and several cameras exactly."""
+    from splatax.pallas.projection import fully_fused_projection_pallas
+
+    rng = np.random.default_rng(7)
+    w_px, h_px = 96, 64
+    for n in (45, 160, 333):
+        means = jnp.asarray(
+            np.stack(
+                [rng.uniform(-1.5, 1.5, n), rng.uniform(-1.0, 1.0, n), rng.uniform(-1.0, 6.0, n)],
+                axis=-1,
+            ),
+            jnp.float32,
+        )
+        quats = jnp.asarray(rng.standard_normal((n, 4)), jnp.float32)
+        scales = jnp.asarray(np.exp(rng.uniform(-3.5, -1.2, (n, 3))), jnp.float32)
+        opacities = jnp.asarray(rng.uniform(0.002, 0.98, (n,)), jnp.float32)
+        vms = np.stack([np.eye(4, dtype=np.float32)] * 3)
+        vms[1, 0, 3], vms[2, 1, 3] = 0.3, -0.2
+        k = np.array([[90.0, 0.0, w_px / 2.0], [0.0, 90.0, h_px / 2.0], [0.0, 0.0, 1.0]])
+        Ks = jnp.asarray(np.broadcast_to(k.astype(np.float32), (3, 3, 3)).copy())
+        out = fully_fused_projection_pallas(
+            means,
+            None,
+            quats,
+            scales,
+            jnp.asarray(vms),
+            Ks,
+            w_px,
+            h_px,
+            opacities=opacities,
+            tile_count_spec=(16, 6, 4, False),
+        )
+        vis = np.all(np.asarray(out[0]) > 0, axis=-1)
+        assert 0 < vis.sum() < vis.size
+        bits = np.zeros((3, -(-n // 32) * 32), np.uint64)
+        bits[:, :n] = vis
+        words = (bits.reshape(3, -1, 32) << np.arange(32, dtype=np.uint64)).sum(-1)
+        np.testing.assert_array_equal(np.asarray(out[6]).view(np.uint32), words.astype(np.uint32))
+
+
+@pytest.mark.gpu
 def test_fused_projection_3dgs_count_tiles_parity():
     """Fused projection_3dgs_fwd + count_tiles is bit-exact on counts/outputs and matches VJP."""
     from splatax.pallas.isect import _count_tiles_pallas, isect_tiles_pallas
@@ -934,9 +976,17 @@ def test_fused_projection_3dgs_count_tiles_parity():
                         defer_activation_bwd=defer_act,
                         tile_count_spec=(ts, tw, th, inline_meta),
                     )
-                    assert len(fused) == 6
+                    assert len(fused) == 7
                     for r_arr, f_arr in zip(ref, fused[:5], strict=True):
                         np.testing.assert_array_equal(np.asarray(f_arr), np.asarray(r_arr))
+                    # Visibility words: bit j of word w is radii[32 * w + j] > 0 on both axes.
+                    vis = np.all(np.asarray(ref[0]) > 0, axis=-1)
+                    bits = np.zeros((c_cnt, -(-n // 32) * 32), np.uint64)
+                    bits[:, :n] = vis
+                    words = (bits.reshape(c_cnt, -1, 32) << np.arange(32, dtype=np.uint64)).sum(-1)
+                    np.testing.assert_array_equal(
+                        np.asarray(fused[6]).view(np.uint32), words.astype(np.uint32)
+                    )
                     if defer_act:
                         opa_bc = ref[4]
                     else:
@@ -1027,7 +1077,8 @@ def test_fused_projection_3dgs_count_tiles_parity():
         opacities=jnp.zeros((0,), jnp.float32),
         tile_count_spec=(ts, tw, th, True),
     )
-    assert len(empty_out) == 6 and empty_out[5].shape == (1, 0)
+    assert len(empty_out) == 7 and empty_out[5].shape == (1, 0)
+    assert empty_out[6].shape == (1, 0)
 
     # Full VJP gradient parity between fused and unfused projection.
     def _proj_loss(m, q, s, vm, fused_flag: bool):

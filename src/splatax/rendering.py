@@ -432,6 +432,7 @@ def _project_gaussians(
 ):
     """Run 3DGS or UT projection, apply compensation opacities, and attach grad carriers."""
     tile_counts: Array | None = None
+    vis_words: Array | None = None
     if with_ut:
         radii, means2d, depths, conics, compensations = fully_fused_projection_with_ut(
             means,
@@ -519,7 +520,7 @@ def _project_gaussians(
         elif defer_activation_bwd:
             batch_ids = camera_ids = gaussian_ids = compensations = None
             if tile_count_spec is not None:
-                radii, means2d, depths, conics, proj_opacities, tile_counts = proj_out
+                radii, means2d, depths, conics, proj_opacities, tile_counts, vis_words = proj_out
             else:
                 radii, means2d, depths, conics, proj_opacities = proj_out
             if projection_grad_carriers is not None:
@@ -534,7 +535,7 @@ def _project_gaussians(
         else:
             batch_ids = camera_ids = gaussian_ids = None
             if tile_count_spec is not None:
-                radii, means2d, depths, conics, compensations, tile_counts = proj_out
+                radii, means2d, depths, conics, compensations, tile_counts, vis_words = proj_out
             else:
                 radii, means2d, depths, conics, compensations = proj_out
             proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
@@ -565,6 +566,7 @@ def _project_gaussians(
         proj_opacities,
         abs_carrier,
         tile_counts,
+        vis_words,
     )
 
 
@@ -1177,6 +1179,7 @@ def rasterization(
         proj_opacities,
         abs_carrier,
         tile_counts,
+        vis_words,
     ) = proj_out
     total_ch = int(features.shape[-1])
     # Compact RGB training already has the clamped colors in rasterizer shared memory.
@@ -1451,6 +1454,7 @@ def rasterization(
                 _det_perm=det_perm,
                 _compact_vis=compact_vis_3d,
                 _radii=radii,
+                _vis_words=vis_words,
                 _mask_sh_grad=visible_only,
                 _pack_sh3=pack_sh3,
                 _skip_invisible_zero=bool(
@@ -1524,6 +1528,9 @@ def rasterization(
     if _projection_grad_carriers is not None:
         # The pullback checks radii before reading unmasked conics.
         meta["_projection_conics"] = conics
+        if vis_words is not None:
+            # The same visibility as radii, one bit per Gaussian (see the projection kernel).
+            meta["_vis_words"] = vis_words
     if _defer_sh_bwd:
         meta["sh_colors"] = sh_colors
     if render_extra is not None:

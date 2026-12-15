@@ -1613,6 +1613,7 @@ def rasterize_to_pixels(
     _det_perm: Any = None,
     _compact_vis: tuple[Array, Array] | None = None,
     _radii: Array | None = None,
+    _vis_words: Array | None = None,
     _skip_invisible_zero: bool = False,
     _mask_sh_grad: bool = False,
     _pack_sh3: tuple[Array, Array, Array, Array] | None = None,
@@ -1669,6 +1670,9 @@ def rasterize_to_pixels(
             ``flatten_ids`` stores ascending compact visible indices.
         _radii: Internal. Optional projected radii used on the Pallas backend to skip culled
             entries during uncompacted AoS attribute packing.
+        _vis_words: Internal. Optional visibility words of ``_radii`` (one bit per entry, as
+            returned by the Pallas projection with a tile-count spec); the Pallas backward zero
+            fill reads them instead of ``_radii``.
         _skip_invisible_zero: Internal. When ``True``, skip zero-initializing wide backward
             gradient buffers on 32-row warps where all entries have ``radii <= 0`` (only safe when
             every downstream consumer masks those buffers on ``radii > 0``).
@@ -1709,6 +1713,7 @@ def rasterize_to_pixels(
             det_perm=_det_perm,
             compact_vis=_compact_vis,
             radii=_radii,
+            vis_words=_vis_words,
             skip_invisible_zero=_skip_invisible_zero,
             mask_sh_grad=_mask_sh_grad,
             sh3=_pack_sh3,
