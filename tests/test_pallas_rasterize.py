@@ -633,6 +633,80 @@ def test_cute_3dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.Monke
 
 
 @pytest.mark.gpu
+def test_cute_2dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.MonkeyPatch):
+    """The fused 2DGS kernels in longest-first tile order match raster order.
+
+    The forward outputs are bit-identical and the gradients agree up to the order of the atomic
+    adds.
+    """
+    import splatax.kernels.rasterize_2dgs as r2d
+    from splatax._impl.rasterize_2dgs import _fully_fused_projection_2dgs
+    from splatax._ops import isect_offset_encode, isect_tiles
+
+    rng = np.random.default_rng(770)
+    n, w_px, h_px, ts = 4000, 320, 256, 16
+    tw, th = w_px // ts, h_px // ts
+    means = rng.uniform([-1.6, -1.3, 2.5], [1.6, 1.3, 5.0], size=(n, 3))
+    # Half of the surfels crowd one corner, so the tiles differ a lot in depth.
+    means[: n // 2, :2] = rng.uniform([-1.6, -1.3], [-0.8, -0.6], size=(n // 2, 2))
+    quats = rng.normal(size=(n, 4))
+    quats /= np.linalg.norm(quats, axis=-1, keepdims=True)
+    scales = rng.uniform(0.02, 0.08, size=(n, 3))
+    vm = jnp.eye(4, dtype=jnp.float32)[None]
+    focal = 300.0
+    K = jnp.asarray(
+        [[[focal, 0.0, w_px / 2], [0.0, focal, h_px / 2], [0.0, 0.0, 1.0]]], dtype=jnp.float32
+    )
+    radii, m2d, depths, rt, normals = _fully_fused_projection_2dgs(
+        jnp.asarray(means, dtype=jnp.float32),
+        jnp.asarray(quats, dtype=jnp.float32),
+        jnp.asarray(scales, dtype=jnp.float32),
+        vm,
+        K,
+        w_px,
+        h_px,
+    )
+    _, isect_ids, fids, pc = isect_tiles(
+        m2d, radii, depths, tile_size=ts, tile_width=tw, tile_height=th, _return_pair_count=True
+    )
+    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    assert int(np.asarray(pc).item()) >= 64 * tw * th
+    assert r2d._use_lpt_2dgs(ts, tw * th, 3, n, int(fids.shape[0]), True)
+    col = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, n, 3)), dtype=jnp.float32)
+    opa = jnp.asarray(rng.uniform(0.05, 0.6, size=(1, n)), dtype=jnp.float32)
+    den = jnp.zeros_like(m2d)
+    weights = [
+        jnp.asarray(rng.normal(size=(1, h_px, w_px, d)), dtype=jnp.float32) for d in (3, 1, 3, 1)
+    ]
+
+    def run() -> tuple[list[np.ndarray], list[np.ndarray]]:
+        def loss(m, r, c, o, nr):
+            outs = r2d.rasterize_2dgs_cute(
+                m, r, c, o, nr, den, w_px, h_px, ts, offs, fids, distloss=True, pair_count=pc
+            )
+            return sum(jnp.sum(x * w) for x, w in zip(outs[:4], weights, strict=True)), outs
+
+        (_, outs), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4), has_aux=True))(
+            m2d, rt, col, opa, normals
+        )
+        return [np.asarray(x) for x in outs], [np.asarray(g) for g in grads]
+
+    outs_lpt, grads_lpt = run()
+    # The cached calls hold the LPT decision, so drop them around the raster-order run.
+    monkeypatch.setattr(r2d, "_use_lpt_2dgs", lambda *_: False)
+    r2d._get_rast2d_fwd_call.cache_clear()
+    r2d._get_rast2d_bwd_call.cache_clear()
+    outs_ref, grads_ref = run()
+    r2d._get_rast2d_fwd_call.cache_clear()
+    r2d._get_rast2d_bwd_call.cache_clear()
+
+    for got, ref in zip(outs_lpt, outs_ref, strict=True):
+        assert np.array_equal(got, ref)
+    for got, ref in zip(grads_lpt, grads_ref, strict=True):
+        np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-6 * float(np.abs(ref).max()))
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize(("backend", "ts"), [("cute", 16), ("pallas", 16), ("pallas", 8)])
 @pytest.mark.parametrize("seed", [730, 731])
 def test_3dgs_aos_forward_culling_is_exact(
@@ -959,14 +1033,22 @@ def test_pallas_2dgs_depth_feature_split_matches_concat(distloss, monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["pallas", "cute"])
 @pytest.mark.parametrize("seed", [750, 751])
-def test_pallas_2dgs_warp_culling_is_exact(seed: int, monkeypatch: pytest.MonkeyPatch):
+def test_2dgs_warp_culling_is_exact(seed: int, backend: str, monkeypatch: pytest.MonkeyPatch):
     """Per-warp culling in the fused 2DGS kernels never drops a contributing surfel.
 
     With culling on and off, the forward outputs are bit-identical on the AoS and the SoA path,
     and the gradients agree up to the summation order of the float atomics.
     """
-    import splatax.pallas.rasterize_2dgs as r2d
+    if backend == "cute":
+        import splatax.kernels.rasterize_2dgs as r2d
+
+        rasterize = r2d.rasterize_2dgs_cute
+    else:
+        import splatax.pallas.rasterize_2dgs as r2d
+
+        rasterize = r2d.rasterize_2dgs_pallas
 
     rng = np.random.default_rng(seed)
     m_cnt, w_px, h_px, ts, cdim = 1200, 96, 64, 16, 4
@@ -1034,10 +1116,17 @@ def test_pallas_2dgs_warp_culling_is_exact(seed: int, monkeypatch: pytest.Monkey
         return pad(m2d), pad(rt), pad(colors), pad(opac), pad(normal), pad(np.zeros((m_cnt, 2)))
 
     def render(*args: jax.Array) -> tuple[jax.Array, ...]:
-        return r2d.rasterize_2dgs_pallas(*args, w_px, h_px, ts, offs, fids, distloss=True)
+        return rasterize(*args, w_px, h_px, ts, offs, fids, distloss=True)
+
+    def clear_cute_calls() -> None:
+        # The cached CuTe calls hold the culling switch.
+        if backend == "cute":
+            r2d._get_rast2d_fwd_call.cache_clear()
+            r2d._get_rast2d_bwd_call.cache_clear()
 
     def run(cull: bool) -> tuple[str, list[np.ndarray], list[np.ndarray]]:
         monkeypatch.setattr(r2d, "_CULL_2DGS", cull)
+        clear_cute_calls()
         hlo = jax.jit(lambda: render(*inputs(m_cnt))).lower().as_text()
         # The forward pass takes the AoS kernel when the pairs are at least twice the surfels.
         assert r2d._should_use_aos_2dgs(ts, cdim, m_cnt, n_isects, False)
@@ -1052,7 +1141,9 @@ def test_pallas_2dgs_warp_culling_is_exact(seed: int, monkeypatch: pytest.Monkey
 
     hlo_on, fwd_on, grads_on = run(True)
     hlo_off, fwd_off, grads_off = run(False)
-    assert hlo_on != hlo_off  # the switch really rebuilt the kernels
+    clear_cute_calls()
+    if backend == "pallas":
+        assert hlo_on != hlo_off  # the switch really rebuilt the kernels
     assert float(fwd_off[1].max()) > 0.5
     for got, ref in zip(fwd_on, fwd_off, strict=True):
         assert np.array_equal(got, ref, equal_nan=True)
