@@ -1790,7 +1790,7 @@ def selective_adam_trainer_tail_pallas(
                                 memref_d.store(p_new, op5_r, [idx_p])
                             scf.yield_([])
 
-                    def _emit_shn_generic_loop() -> None:
+                    def _emit_shn_generic_loop(*, zero_sh: bool = False) -> None:
                         while_op = scf.WhileOp([i32], [tid_i32])
                         before_b = while_op.before.blocks.append(i32)
                         after_b = while_op.after.blocks.append(i32)
@@ -1812,7 +1812,7 @@ def selective_adam_trainer_tail_pallas(
                             inv_den_n = (
                                 memref_d.load(ir_r("s_vden"), [r_n_idx]) if shn_any_row_v else None
                             )
-                            if need_shn_recon:
+                            if need_shn_recon and not zero_sh:
                                 has_v = arith.cmpi(
                                     arith.CmpIPredicate.ne,
                                     arith.andi(arith.shrui(hvo_mask, r_n), c1_i32),
@@ -1860,81 +1860,25 @@ def selective_adam_trainer_tail_pallas(
                                             g_idx_n, pv_c, gv_n, inv_den_n, cop_cs=use_shn_cs
                                         )
                                         scf.yield_([])
-                                elif need_dir_grad:
-                                    assert om5_r is not None
-                                    if_stg = scf.IfOp(stage_elem, has_else=True)
-                                    with ir.InsertionPoint(if_stg.then_block):
-                                        band_n = arith.divui(col_n, c3_i32)
-                                        ch_n = arith.subi(col_n, arith.muli(band_n, c3_i32))
-                                        bv_off = arith.addi(
-                                            arith.muli(r_n_idx, arith.constant(idx_ty, bv_stride)),
-                                            arith.index_cast(idx_ty, band_n),
-                                        )
-                                        vo_off = arith.addi(
-                                            arith.muli(r_n_idx, c3_idx),
-                                            arith.index_cast(idx_ty, ch_n),
-                                        )
-                                        gv_n = arith.mulf(
-                                            memref_d.load(ir_r("s_bv"), [bv_off]),
-                                            memref_d.load(ir_r("s_vo"), [vo_off]),
-                                        )
-                                        pv_c = (
-                                            _ptx_ld_global_cs_f32(op5_r, g_idx_n)
-                                            if use_shn_cs
-                                            else memref_d.load(op5_r, [g_idx_n])
-                                        )
-                                        sc_off = arith.addi(
-                                            arith.muli(r_n_idx, arith.constant(idx_ty, c_stride)),
-                                            col_n_idx,
-                                        )
-                                        memref_d.store(pv_c, ir_r("s_c"), [sc_off])
-                                        _mlir_adam_elem(
-                                            op5_r,
-                                            om5_r,
-                                            ov5_r,
-                                            g_idx_n,
-                                            gv_n,
-                                            lr_shn,
-                                            b1_c,
-                                            omb1_c,
-                                            b2_c,
-                                            omb2_c,
-                                            eps_c,
-                                            cop_cs=use_shn_cs,
-                                            skip_zero_state=True,
-                                            pv_pre_val=pv_c,
-                                            moment_bf16=shn_bf16,
-                                            m_bf16_only=shn_row_v,
-                                            inv_den_override=inv_den_n,
-                                            v_sr_seed=shn_sr_seed,
-                                        )
-                                        scf.yield_([])
-                                    with ir.InsertionPoint(if_stg.else_block):
-                                        _mlir_adam_elem(
-                                            op5_r,
-                                            om5_r,
-                                            ov5_r,
-                                            g_idx_n,
-                                            c0_f32,
-                                            lr_shn,
-                                            b1_c,
-                                            omb1_c,
-                                            b2_c,
-                                            omb2_c,
-                                            eps_c,
-                                            cop_cs=use_shn_cs,
-                                            skip_zero_state=True,
-                                            hoist_p=True,
-                                            moment_bf16=shn_bf16,
-                                            m_bf16_only=shn_row_v,
-                                            inv_den_override=inv_den_n,
-                                            v_sr_seed=shn_sr_seed,
-                                        )
-                                        scf.yield_([])
                                 else:
                                     assert om5_r is not None
+                                    # All visible rows consume their old moments, even at zero gradient.
+                                    # Only staging for the direction derivative depends on stage_elem.
+                                    pv_c = (
+                                        _ptx_ld_global_cs_f32(op5_r, g_idx_n)
+                                        if use_shn_cs
+                                        else memref_d.load(op5_r, [g_idx_n])
+                                    )
                                     if_gv = scf.IfOp(stage_elem, [f32], has_else=True)
                                     with ir.InsertionPoint(if_gv.then_block):
+                                        if need_dir_grad:
+                                            sc_off = arith.addi(
+                                                arith.muli(
+                                                    r_n_idx, arith.constant(idx_ty, c_stride)
+                                                ),
+                                                col_n_idx,
+                                            )
+                                            memref_d.store(pv_c, ir_r("s_c"), [sc_off])
                                         band_n = arith.divui(col_n, c3_i32)
                                         ch_n = arith.subi(col_n, arith.muli(band_n, c3_i32))
                                         bv_off = arith.addi(
@@ -1969,7 +1913,7 @@ def selective_adam_trainer_tail_pallas(
                                         eps_c,
                                         cop_cs=use_shn_cs,
                                         skip_zero_state=True,
-                                        hoist_p=True,
+                                        pv_pre_val=pv_c,
                                         moment_bf16=shn_bf16,
                                         m_bf16_only=shn_row_v,
                                         inv_den_override=inv_den_n,
@@ -2000,7 +1944,7 @@ def selective_adam_trainer_tail_pallas(
                                     eps_c,
                                     cop_cs=use_shn_cs,
                                     skip_zero_state=True,
-                                    hoist_p=True,
+                                    hoist_p=not zero_sh,
                                     moment_bf16=shn_bf16,
                                     m_bf16_only=shn_row_v,
                                     inv_den_override=inv_den_n,
@@ -2225,6 +2169,22 @@ def selective_adam_trainer_tail_pallas(
                             with ir.InsertionPoint(if_any_hvo.then_block):
                                 _emit_shn_phase3_body()
                                 scf.yield_([])
+                    elif has_dyn_sh:
+                        # Zero-gradient bands may still carry moments. Defer the parameter
+                        # read until the Adam update actually needs it.
+                        enabled = scf.IfOp(
+                            arith.andi(
+                                arith.cmpi(arith.CmpIPredicate.sgt, act_elems_lim, c0_i32),
+                                arith.cmpi(arith.CmpIPredicate.ne, hvo_mask, c0_i32),
+                            ),
+                            has_else=True,
+                        )
+                        with ir.InsertionPoint(enabled.then_block):
+                            _emit_shn_phase3_body()
+                            scf.yield_([])
+                        with ir.InsertionPoint(enabled.else_block):
+                            _emit_shn_generic_loop(zero_sh=True)
+                            scf.yield_([])
                     else:
                         _emit_shn_phase3_body()
 

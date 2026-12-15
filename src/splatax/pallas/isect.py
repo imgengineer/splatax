@@ -1753,10 +1753,11 @@ def _emit_tiles_pallas(
     has_vids = emit_vis_ids_1d is not None
     has_ell = bool(use_accutile and ell_m2d_1d is not None)
     has_lp = bool(use_accutile and lp_filter_inv_sq is not None and lp_filter_inv_sq > 0.0)
-    # Decouple large Gaussians (cnt >= 32) into a dedicated warp-per-Gaussian pass so depth-sorted
-    # near-camera clusters cannot stall a handful of CTAs while the remaining SMs sit idle.
+    # Limit divergent per-thread loops. A separate warp handles each large footprint.
+    large_min = 16
     split_big = (not coalesced_emit) and (n_entries >= 4096) and (max_pairs >= 16384)
-    big_cap = min(n_entries, cdiv(max_pairs, 32) + 1) if split_big else 1
+    # The queued spans are disjoint. At most one straddles the arena boundary.
+    big_cap = min(n_entries, cdiv(max_pairs, large_min)) if split_big else 1
     vids_in = emit_vis_ids_1d if has_vids else jnp.zeros((1,), dtype=jnp.int32)
     em2_in = ell_m2d_1d if has_ell else jnp.zeros((1,), dtype=jnp.float32)
     ac_in = (
@@ -2280,23 +2281,14 @@ def _emit_tiles_pallas(
                             chunk_tot = _ptx_shfl_idx_i32(inc_u, c31_i32)
 
                             def _emit_warp_gmem() -> None:
-                                u_mask0 = _ptx_vote_ballot(
-                                    arith.cmpi(arith.CmpIPredicate.sgt, len_u, c0_i32)
-                                )
-                                wm = scf.WhileOp([i32], [u_mask0])
-                                wmb = wm.before.blocks.append(i32)
-                                wma = wm.after.blocks.append(i32)
-                                with ir.InsertionPoint(wmb):
-                                    scf.ConditionOp(
-                                        arith.cmpi(
-                                            arith.CmpIPredicate.ne, wmb.arguments[0], c0_i32
-                                        ),
-                                        [wmb.arguments[0]],
-                                    )
-                                with ir.InsertionPoint(wma):
-                                    um = wma.arguments[0]
-                                    ul = _ptx_clz(_ptx_brev(um))
-                                    um_nxt = arith.andi(um, arith.subi(um, c1_i32))
+                                # Four lanes per span, eight spans at a time. The last group
+                                # reads zero lengths from if_u for any missing spans.
+                                group = arith.shrui(lane_i32, arith.constant(i32, 2))
+                                sublane = arith.andi(lane_i32, arith.constant(i32, 3))
+                                n_spans = arith.minsi(arith.subi(bu1, u_base), c32_i32)
+                                spans = scf.ForOp(c0_i32, n_spans, arith.constant(i32, 8))
+                                with ir.InsertionPoint(spans.body):
+                                    ul = arith.addi(spans.induction_variable, group)
                                     u_cur = arith.addi(u_base, ul)
                                     fu = _ptx_shfl_idx_i32(first_u, ul)
                                     lu = _ptx_shfl_idx_i32(len_u, ul)
@@ -2304,7 +2296,7 @@ def _emit_tiles_pallas(
                                     fa1 = _ptx_shfl_idx_i32(a1_lane, ul) if has_lp else c0_i32
                                     pu = _ptx_shfl_idx_i32(pref_u, ul)
                                     base_s = arith.addi(cur_off, pu)
-                                    dv_for = scf.ForOp(lane_i32, lu, c32_i32)
+                                    dv_for = scf.ForOp(sublane, lu, arith.constant(i32, 4))
                                     with ir.InsertionPoint(dv_for.body):
                                         dv = dv_for.induction_variable
                                         v_v = (
@@ -2327,7 +2319,7 @@ def _emit_tiles_pallas(
                                             arith.addi(base_s, dv),
                                         )
                                         scf.yield_([])
-                                    scf.yield_([um_nxt])
+                                    scf.yield_([])
 
                             if coalesced_emit and sk_base is not None:
                                 can_sm = arith.andi(
@@ -2765,10 +2757,10 @@ def _emit_tiles_pallas(
                 cnt = raw_cnt
 
             def _emit_non_inline(cnt_v: ir.Value) -> None:
-                # Phase A: zero-SMEM per-thread fast path for small Gaussians (0 < cnt < 32).
+                c_large = arith.constant(i32, large_min)
                 is_small = arith.andi(
                     arith.cmpi(arith.CmpIPredicate.sgt, cnt_v, c0_i32),
-                    arith.cmpi(arith.CmpIPredicate.slt, cnt_v, c32_i32),
+                    arith.cmpi(arith.CmpIPredicate.slt, cnt_v, c_large),
                 )
                 if_sm = scf.IfOp(is_small)
                 with ir.InsertionPoint(if_sm.then_block):
@@ -2782,8 +2774,7 @@ def _emit_tiles_pallas(
                     _emit_one_per_thread(flat_id, out_id, base_slot, _store_gmem)
                     scf.yield_([])
 
-                # Phase B: large Gaussians (cnt >= 32).
-                is_big = arith.cmpi(arith.CmpIPredicate.sge, cnt_v, c32_i32)
+                is_big = arith.cmpi(arith.CmpIPredicate.sge, cnt_v, c_large)
                 if big_st_ir is not None and big_j_ir is not None:
                     # Enqueue live large Gaussians into big_j via warp-aggregated atomicAdd so a
                     # dedicated warp-per-Gaussian pass distributes them uniformly across all SMs.
@@ -2881,11 +2872,14 @@ def _emit_tiles_pallas(
             scf.yield_([])
             cta_ctx.__exit__(None, None, None)
 
+    # Both emit kernels use a uint32 queue count to keep the aliased zero
+    # initializer distinct from the read-only int32 placeholders in XLA.
     def _run_big_phase(
         out_keys: Array, out_fids: Array, big_j: Array, big_state: Array
     ) -> tuple[Array, Array]:
         big_warps = 4
-        big_grid = min(big_cap, 680)
+        sm_count = int(getattr(jax.devices()[0], "core_count", 0) or 128)
+        big_grid = min(cdiv(big_cap, big_warps), 8 * sm_count)
         total_big_warps = big_grid * big_warps
 
         def kernel_big(
@@ -2900,17 +2894,16 @@ def _emit_tiles_pallas(
             cnt_ref,
             end_ref,
             bj_ref,
-            _bst_in_ref,
+            big_count_ref,
             _ok_in_ref,
             _of_in_ref,
             ok_out_ref,
             of_out_ref,
-            bst_out_ref,
         ):
-            del _bst_in_ref, _ok_in_ref, _of_in_ref
+            del _ok_in_ref, _of_in_ref
 
             @plgpu.inline_mgpu(
-                arg_types=(*(_REF_RO,) * 11, _REF_RW, _REF_RW, _REF_RW),
+                arg_types=(*(_REF_RO,) * 12, _REF_RW, _REF_RW),
                 return_type=(),
             )
             def _run_big(
@@ -2926,84 +2919,43 @@ def _emit_tiles_pallas(
                 cntr,
                 endr,
                 bjr,
+                bstr,
                 okr,
                 ofr,
-                bstr,
             ):
                 del ctx
                 idx_ty = ir.IndexType.get()
                 i32 = ir.IntegerType.get_signless(32)
-                i64 = ir.IntegerType.get_signless(64)
                 tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
                 bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
                 lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
                 warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
-                c0_i32 = arith.constant(i32, 0)
-                c1_i32 = arith.constant(i32, 1)
                 c0_idx = arith.constant(idx_ty, 0)
-                c1_i64 = arith.constant(i64, 1)
                 c_bcap = arith.constant(i32, big_cap)
                 c_twarps = arith.constant(i32, total_big_warps)
 
                 n_big = arith.minsi(memref_d.load(bstr, [c0_idx]), c_bcap)
-                if_nb = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sgt, n_big, c0_i32))
-                with ir.InsertionPoint(if_nb.then_block):
-                    _, _, _, _, _, _, _emit_one_coop_large = _make_emit_helpers(
-                        m2r, radr, conr, opar, em2r, imgr, okr, ofr, None, None, lane_i32, None
+                _, _, _, _, _, _, _emit_one_coop_large = _make_emit_helpers(
+                    m2r, radr, conr, opar, em2r, imgr, okr, ofr, None, None, lane_i32, None
+                )
+
+                # Interleave the first warp of each CTA, then stride through the queue.
+                g_warp = arith.addi(arith.muli(warp_i32, arith.constant(i32, big_grid)), bid_i32)
+                tasks = scf.ForOp(g_warp, n_big, c_twarps)
+                with ir.InsertionPoint(tasks.body):
+                    t_idx = tasks.induction_variable
+                    j_v = memref_d.load(bjr, [arith.index_cast(idx_ty, t_idx)])
+                    j_idx_l = arith.index_cast(idx_ty, j_v)
+                    cnt_l = memref_d.load(cntr, [j_idx_l])
+                    end_l = memref_d.load(endr, [j_idx_l])
+                    b_base = arith.subi(end_l, cnt_l)
+                    b_oid = memref_d.load(ordr, [j_idx_l]) if ordered else j_v
+                    b_fid = (
+                        memref_d.load(vidsr, [arith.index_cast(idx_ty, b_oid)])
+                        if has_vids
+                        else b_oid
                     )
-
-                    def _do_big_task(t_idx: ir.Value) -> None:
-                        j_v = memref_d.load(bjr, [arith.index_cast(idx_ty, t_idx)])
-                        j_idx_l = arith.index_cast(idx_ty, j_v)
-                        cnt_l = memref_d.load(cntr, [j_idx_l])
-                        end_l = memref_d.load(endr, [j_idx_l])
-                        b_base = arith.subi(end_l, cnt_l)
-                        b_oid = memref_d.load(ordr, [j_idx_l]) if ordered else j_v
-                        b_fid = (
-                            memref_d.load(vidsr, [arith.index_cast(idx_ty, b_oid)])
-                            if has_vids
-                            else b_oid
-                        )
-                        _emit_one_coop_large(b_fid, b_oid, b_base)
-
-                    # Wave 0: atomic-free SM-first assignment across all active warps.
-                    g_warp = arith.addi(
-                        arith.muli(warp_i32, arith.constant(i32, big_grid)), bid_i32
-                    )
-                    if_w0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, g_warp, n_big))
-                    with ir.InsertionPoint(if_w0.then_block):
-                        _do_big_task(g_warp)
-                        scf.yield_([])
-
-                    # Tail waves (only when n_big > total_big_warps): dynamic warp work-stealing.
-                    if_tail = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sgt, n_big, c_twarps))
-                    with ir.InsertionPoint(if_tail.then_block):
-
-                        def _grab_tail() -> ir.Value:
-                            if_l0 = scf.IfOp(
-                                arith.cmpi(arith.CmpIPredicate.eq, lane_i32, c0_i32),
-                                [i32],
-                                has_else=True,
-                            )
-                            with ir.InsertionPoint(if_l0.then_block):
-                                scf.yield_([_ptx_atom_global_add_u32(bstr, c1_i64, c1_i32)])
-                            with ir.InsertionPoint(if_l0.else_block):
-                                scf.yield_([c0_i32])
-                            return arith.addi(c_twarps, _ptx_shfl_idx_i32(if_l0.results[0], c0_i32))
-
-                        t_init = _grab_tail()
-                        wt = scf.WhileOp([i32], [t_init])
-                        wtb = wt.before.blocks.append(i32)
-                        wta = wt.after.blocks.append(i32)
-                        with ir.InsertionPoint(wtb):
-                            scf.ConditionOp(
-                                arith.cmpi(arith.CmpIPredicate.slt, wtb.arguments[0], n_big),
-                                [wtb.arguments[0]],
-                            )
-                        with ir.InsertionPoint(wta):
-                            _do_big_task(wta.arguments[0])
-                            scf.yield_([_grab_tail()])
-                        scf.yield_([])
+                    _emit_one_coop_large(b_fid, b_oid, b_base)
                     scf.yield_([])
 
             _run_big(
@@ -3018,20 +2970,19 @@ def _emit_tiles_pallas(
                 cnt_ref,
                 end_ref,
                 bj_ref,
+                big_count_ref,
                 ok_out_ref,
                 of_out_ref,
-                bst_out_ref,
             )
 
-        ok_f, of_f, _ = mgpu_call(
+        ok_f, of_f = mgpu_call(
             kernel_big,
             out_shape=(
                 jax.ShapeDtypeStruct((max_pairs,), key_dtype),
                 jax.ShapeDtypeStruct((max_pairs,), jnp.int32),
-                jax.ShapeDtypeStruct((2,), jnp.int32),
             ),
             grid=(big_grid,),
-            input_output_aliases={12: 0, 13: 1, 11: 2},
+            input_output_aliases={12: 0, 13: 1},
             uninit_outputs=True,
             num_threads=1,
             pdl_wait=True,
@@ -3159,7 +3110,7 @@ def _emit_tiles_pallas(
                     jax.ShapeDtypeStruct((max_pairs,), key_dtype),
                     jax.ShapeDtypeStruct((max_pairs,), jnp.int32),
                     jax.ShapeDtypeStruct((big_cap,), jnp.int32),
-                    jax.ShapeDtypeStruct((2,), jnp.int32),
+                    jax.ShapeDtypeStruct((1,), jnp.uint32),
                 ),
                 grid=(cdiv(n_entries, block),),
                 input_output_aliases={11: 3},
@@ -3183,7 +3134,7 @@ def _emit_tiles_pallas(
                 counts_ord,
                 end_offsets_ord,
                 ac_in,
-                jnp.zeros((2,), dtype=jnp.int32),
+                jnp.zeros((1,), dtype=jnp.uint32),
             )
             return _run_big_phase(ok1, of1, bj1, bst1)
 
@@ -3392,7 +3343,7 @@ def _emit_tiles_pallas(
                 jax.ShapeDtypeStruct((max_pairs,), key_dtype),
                 jax.ShapeDtypeStruct((max_pairs,), jnp.int32),
                 jax.ShapeDtypeStruct((big_cap,), jnp.int32),
-                jax.ShapeDtypeStruct((2,), jnp.int32),
+                jax.ShapeDtypeStruct((1,), jnp.uint32),
             ),
             grid=(cdiv(n_entries, block),),
             input_output_aliases={11: 3},
@@ -3412,7 +3363,7 @@ def _emit_tiles_pallas(
             counts_ord,
             end_offsets_ord,
             ac_in,
-            jnp.zeros((2,), dtype=jnp.int32),
+            jnp.zeros((1,), dtype=jnp.uint32),
         )
         return _run_big_phase(ok1, of1, bj1, bst1)
 
@@ -3526,6 +3477,16 @@ def _mlir_warp_scan_inc(val_i32: ir.Value, lane_i32: ir.Value, levels: int = 5) 
     return inc
 
 
+def _warp_sum_i32(value: ir.Value) -> ir.Value:
+    return _inline_ptx(
+        "redux.sync.add.u32 $0, $1, 0xffffffff;",
+        value,
+        result_types=ir.IntegerType.get_signless(32),
+        has_side_effects=True,
+        convergent=True,
+    )
+
+
 def _mlir_exclusive_scan_256(
     val_i32: ir.Value,
     shared_smem: ir.Value,
@@ -3549,31 +3510,15 @@ def _mlir_exclusive_scan_256(
         scf.yield_([])
     gpu_d.barrier()
 
-    if_w0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp_i32, c0_i32))
-    with ir.InsertionPoint(if_w0.then_block):
-        lt8 = arith.cmpi(arith.CmpIPredicate.slt, lane_i32, c8_i32)
-        if_lt8 = scf.IfOp(lt8, [i32], has_else=True)
-        with ir.InsertionPoint(if_lt8.then_block):
-            scf.yield_([memref_d.load(shared_smem, [arith.index_cast(idx_ty, lane_i32)])])
-        with ir.InsertionPoint(if_lt8.else_block):
-            scf.yield_([c0_i32])
-        w_tot = if_lt8.results[0]
-        w_inc = _mlir_warp_scan_inc(w_tot, lane_i32, 3)
-        if_st = scf.IfOp(lt8)
-        with ir.InsertionPoint(if_st.then_block):
-            memref_d.store(
-                arith.subi(w_inc, w_tot), shared_smem, [arith.index_cast(idx_ty, lane_i32)]
-            )
-            scf.yield_([])
-        if_tot = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, lane_i32, arith.constant(i32, 7)))
-        with ir.InsertionPoint(if_tot.then_block):
-            memref_d.store(w_inc, shared_smem, [arith.constant(idx_ty, 8)])
-            scf.yield_([])
-        scf.yield_([])
-    gpu_d.barrier()
-
-    prefix = arith.subi(arith.addi(memref_d.load(shared_smem, [warp_idx]), inc), val_i32)
-    total = memref_d.load(shared_smem, [arith.constant(idx_ty, 8)])
+    # Read the eight warp sums without overwriting them. Lane i contributes
+    # warp i's count to the carry only when i precedes the current warp.
+    src = arith.index_cast(idx_ty, arith.andi(lane_i32, arith.constant(i32, 7)))
+    value = memref_d.load(shared_smem, [src])
+    before = arith.cmpi(arith.CmpIPredicate.slt, lane_i32, warp_i32)
+    valid = arith.cmpi(arith.CmpIPredicate.slt, lane_i32, c8_i32)
+    base = _warp_sum_i32(arith.select(before, value, c0_i32))
+    total = _warp_sum_i32(arith.select(valid, value, c0_i32))
+    prefix = arith.subi(arith.addi(base, inc), val_i32)
     if trailing_barrier:
         gpu_d.barrier()
     return prefix, total
@@ -3586,11 +3531,10 @@ def _mlir_dual_exclusive_scan_256(
     lane_i32: ir.Value,
     warp_i32: ir.Value,
 ) -> tuple[ir.Value, ir.Value]:
-    """Fused dual 256-thread exclusive scan in 2 barriers (``s_scan`` has 16 int32 slots)."""
+    """Two 256-thread exclusive scans sharing one barrier and 16 int32 scratch slots."""
     idx_ty = ir.IndexType.get()
     i32 = ir.IntegerType.get_signless(32)
     c0_i32 = arith.constant(i32, 0)
-    c8_i32 = arith.constant(i32, 8)
     c8_idx = arith.constant(idx_ty, 8)
     c31_i32 = arith.constant(i32, 31)
 
@@ -3604,34 +3548,17 @@ def _mlir_dual_exclusive_scan_256(
         scf.yield_([])
     gpu_d.barrier()
 
-    if_w0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp_i32, c0_i32))
-    with ir.InsertionPoint(if_w0.then_block):
-        lt8 = arith.cmpi(arith.CmpIPredicate.slt, lane_i32, c8_i32)
-        if_lt8 = scf.IfOp(lt8, [i32, i32], has_else=True)
-        with ir.InsertionPoint(if_lt8.then_block):
-            l_idx = arith.index_cast(idx_ty, lane_i32)
-            scf.yield_(
-                [memref_d.load(s_scan, [l_idx]), memref_d.load(s_scan, [arith.addi(c8_idx, l_idx)])]
-            )
-        with ir.InsertionPoint(if_lt8.else_block):
-            scf.yield_([c0_i32, c0_i32])
-        wa_tot, wb_tot = if_lt8.results[0], if_lt8.results[1]
-        wa_inc = _mlir_warp_scan_inc(wa_tot, lane_i32, 3)
-        wb_inc = _mlir_warp_scan_inc(wb_tot, lane_i32, 3)
-        if_st = scf.IfOp(lt8)
-        with ir.InsertionPoint(if_st.then_block):
-            l_idx = arith.index_cast(idx_ty, lane_i32)
-            memref_d.store(arith.subi(wa_inc, wa_tot), s_scan, [l_idx])
-            memref_d.store(arith.subi(wb_inc, wb_tot), s_scan, [arith.addi(c8_idx, l_idx)])
-            scf.yield_([])
-        scf.yield_([])
-    gpu_d.barrier()
-
-    pref_a = arith.subi(arith.addi(memref_d.load(s_scan, [warp_idx]), inc_a), val_a)
-    pref_b = arith.subi(
-        arith.addi(memref_d.load(s_scan, [arith.addi(c8_idx, warp_idx)]), inc_b), val_b
+    # The eight sums stay read-only until the scatter barrier. In each
+    # warp only lanes below its warp index contribute to the carry.
+    src = arith.index_cast(idx_ty, arith.andi(lane_i32, arith.constant(i32, 7)))
+    before = arith.cmpi(arith.CmpIPredicate.slt, lane_i32, warp_i32)
+    wa = memref_d.load(s_scan, [src])
+    wb = memref_d.load(s_scan, [arith.addi(c8_idx, src)])
+    base_a = _warp_sum_i32(arith.select(before, wa, c0_i32))
+    base_b = _warp_sum_i32(arith.select(before, wb, c0_i32))
+    return arith.subi(arith.addi(base_a, inc_a), val_a), arith.subi(
+        arith.addi(base_b, inc_b), val_b
     )
-    return pref_a, pref_b
 
 
 def _radix_sort_pairs_onesweep_pallas(
@@ -4955,7 +4882,7 @@ def _radix_sort_pairs_pallas(
             ),
             grid=(radix_r,),
             input_output_aliases={0: 0},
-            scratch_types=(plgpu.SMEM((warps + 1,), jnp.int32),),
+            scratch_types=(plgpu.SMEM((warps,), jnp.int32),),
             num_threads=2,
             pdl_wait=True,
             pdl_launch=True,
@@ -5531,7 +5458,7 @@ def _scan_block_sums_pallas(
         ),
         grid=(1,),
         input_output_aliases={0: 0},
-        scratch_types=(plgpu.SMEM((warps + 1,), jnp.int32),),
+        scratch_types=(plgpu.SMEM((warps,), jnp.int32),),
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
@@ -5625,7 +5552,7 @@ def _compact_vis_depth_pallas(
         count_kernel,
         out_shape=jax.ShapeDtypeStruct((n_blocks + 1,), jnp.int32),
         grid=(n_blocks,),
-        scratch_types=(plgpu.SMEM((9,), jnp.int32),),
+        scratch_types=(plgpu.SMEM((8,), jnp.int32),),
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
@@ -5804,7 +5731,7 @@ def _compact_vis_depth_pallas(
         jax.ShapeDtypeStruct((n_entries,), jnp.int32),
     ) + ((jax.ShapeDtypeStruct((n_entries,), jnp.int32),) if emit_compact_meta else ())
     smem_types = (
-        plgpu.SMEM((9,), jnp.int32),
+        plgpu.SMEM((8,), jnp.int32),
         plgpu.SMEM((chunk,), jnp.int32),
         plgpu.SMEM((chunk,), jnp.int32),
     ) + ((plgpu.SMEM((chunk,), jnp.int32),) if emit_compact_meta else ())
@@ -5943,7 +5870,7 @@ def _gather_scan_counts_pallas(
             jax.ShapeDtypeStruct((n_blocks + 1,), jnp.int32),
         ),
         grid=(n_blocks,),
-        scratch_types=(plgpu.SMEM((9,), jnp.int32),),
+        scratch_types=(plgpu.SMEM((8,), jnp.int32),),
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
@@ -6053,7 +5980,7 @@ def _gather_scan_counts_pallas(
         scan_active_kernel,
         out_shape=jax.ShapeDtypeStruct((n_entries,), jnp.int32),
         grid=(n_blocks,),
-        scratch_types=(plgpu.SMEM((9,), jnp.int32),),
+        scratch_types=(plgpu.SMEM((8,), jnp.int32),),
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,

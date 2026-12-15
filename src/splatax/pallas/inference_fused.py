@@ -193,11 +193,11 @@ def _ptx_st_global_u64_f16(
 
 
 def _fmax(a: ir.Value, b: ir.Value) -> ir.Value:
-    return arith.select(arith.cmpf(arith.CmpFPredicate.OGT, a, b), a, b)
+    return arith.maxnumf(a, b)
 
 
 def _fmin(a: ir.Value, b: ir.Value) -> ir.Value:
-    return arith.select(arith.cmpf(arith.CmpFPredicate.OLT, a, b), a, b)
+    return arith.minnumf(a, b)
 
 
 def _mlir_decode_ho_u(
@@ -434,7 +434,6 @@ def _mlir_eval_pixel_step(
     """Evaluate one Gaussian contribution for one pixel; returns ``[alive, r, g, b, T]``."""
     f32 = ir.F32Type.get()
     c0_f = arith.constant(f32, 0.0)
-    c1_f = arith.constant(f32, 1.0)
     c_neg20 = arith.constant(f32, -20.0)
     c_neg_log2e = arith.constant(f32, float(_NEG_LOG2E))
     c_max_alpha = arith.constant(f32, float(MAX_ALPHA))
@@ -446,19 +445,19 @@ def _mlir_eval_pixel_step(
     ex = _ptx_ex2_approx_f16(e) if use_f16 else _ptx_ex2_approx(e)
     alpha = _fmin(arith.mulf(op_k, ex), c_max_alpha)
     hit = arith.andi(ok, arith.cmpf(arith.CmpFPredicate.OGE, alpha, c_alpha_thr))
-    next_T = arith.mulf(T, arith.subf(c1_f, alpha))
+    fac = arith.mulf(alpha, T)
+    next_T = arith.subf(T, fac)
     keep = arith.andi(hit, arith.cmpf(arith.CmpFPredicate.OGT, next_T, c_t_thr))
     nal = arith.select(hit, keep, alive)
 
     if_keep = scf.IfOp(keep, [f32] * 4, has_else=True)
     with ir.InsertionPoint(if_keep.then_block):
-        vis = arith.mulf(alpha, T)
         cr, cg, cb = load_rgb_fn()
         scf.yield_(
             [
-                math_d.fma(cr, vis, r),
-                math_d.fma(cg, vis, g),
-                math_d.fma(cb, vis, b),
+                math_d.fma(cr, fac, r),
+                math_d.fma(cg, fac, g),
+                math_d.fma(cb, fac, b),
                 next_T,
             ]
         )
@@ -488,7 +487,6 @@ def _mlir_eval_pixel_pair(
     """Evaluate 2 pixels with 1 shared RGB decode (uses ``ex2.approx.f16x2`` for FP16 RGBT)."""
     f32 = ir.F32Type.get()
     c0_f = arith.constant(f32, 0.0)
-    c1_f = arith.constant(f32, 1.0)
     c_neg20 = arith.constant(f32, -20.0)
     c_neg_log2e = arith.constant(f32, float(_NEG_LOG2E))
     c_max_alpha = arith.constant(f32, float(MAX_ALPHA))
@@ -509,8 +507,10 @@ def _mlir_eval_pixel_pair(
     hit0 = arith.andi(ok0, arith.cmpf(arith.CmpFPredicate.OGE, a0, c_alpha_thr))
     hit1 = arith.andi(ok1, arith.cmpf(arith.CmpFPredicate.OGE, a1, c_alpha_thr))
 
-    nT0 = arith.mulf(T0, arith.subf(c1_f, a0))
-    nT1 = arith.mulf(T1, arith.subf(c1_f, a1))
+    fac0 = arith.mulf(a0, T0)
+    fac1 = arith.mulf(a1, T1)
+    nT0 = arith.subf(T0, fac0)
+    nT1 = arith.subf(T1, fac1)
     keep0 = arith.andi(hit0, arith.cmpf(arith.CmpFPredicate.OGT, nT0, c_t_thr))
     keep1 = arith.andi(hit1, arith.cmpf(arith.CmpFPredicate.OGT, nT1, c_t_thr))
     nal0 = arith.select(hit0, keep0, al0)
@@ -519,8 +519,8 @@ def _mlir_eval_pixel_pair(
     if_any = scf.IfOp(arith.ori(keep0, keep1), [f32] * 8, has_else=True)
     with ir.InsertionPoint(if_any.then_block):
         cr, cg, cb = load_rgb_fn()
-        vis0 = arith.select(keep0, arith.mulf(a0, T0), c0_f)
-        vis1 = arith.select(keep1, arith.mulf(a1, T1), c0_f)
+        vis0 = arith.select(keep0, fac0, c0_f)
+        vis1 = arith.select(keep1, fac1, c0_f)
         scf.yield_(
             [
                 math_d.fma(cr, vis0, r0),

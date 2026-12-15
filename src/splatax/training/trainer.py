@@ -700,6 +700,7 @@ class Trainer:
         self._shn_v_thr_arr: Array = jnp.asarray(-1.0, dtype=jnp.float32)
         self._n_scalar_cache: tuple[int, Array] | None = None
         self._sh_deg_scalar_cache: dict[int, Array] = {}
+        self._reg_w_scalar_cache: dict[float, Array] = {}
         self._owned_param_ids: set[int] = set()
         self._dummy_grad2d_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
         self._dummy_count_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
@@ -970,9 +971,12 @@ class Trainer:
             return max_isects
         return min(max(self._max_isects_demand, max_isects or static), bound)
 
-    def _note_isect_stat(self, isect_stat: Array, max_isects: int | None, bound: int) -> int:
+    def _note_isect_stat(
+        self, isect_stat: Array | np.ndarray, max_isects: int | None, bound: int
+    ) -> int:
         """Record a pair-arena overflow reported by a jitted step; returns the pairs required."""
-        required, overflowed = (int(v) for v in np.asarray(isect_stat))
+        arr = np.asarray(isect_stat)
+        required, overflowed = int(arr[0]), int(arr[1])
         if overflowed:
             self._max_isects_demand = max(
                 self._max_isects_demand, min(self._bucket_pair_cap(required * 2), bound)
@@ -1891,9 +1895,15 @@ class Trainer:
                 if step < mcmc_noise_stop and not should_refine_mcmc:
                     lr_means_val = float(self.optimizers["means"].param_groups[0]["lr"])
                     ns_val = lr_means_val * float(self.strategy.noise_lr)
-                    if self._mcmc_scale_cache is None or self._mcmc_scale_cache[0] != ns_val:
-                        self._mcmc_scale_cache = (ns_val, jnp.asarray(ns_val, dtype=jnp.float32))
-                    mcmc_noise_scale_arr = self._mcmc_scale_cache[1]
+                    if self._final_means_lr is not None:
+                        mcmc_noise_scale_arr = np.asarray(ns_val, dtype=np.float32)
+                    else:
+                        if self._mcmc_scale_cache is None or self._mcmc_scale_cache[0] != ns_val:
+                            self._mcmc_scale_cache = (
+                                ns_val,
+                                jnp.asarray(ns_val, dtype=jnp.float32),
+                            )
+                        mcmc_noise_scale_arr = self._mcmc_scale_cache[1]
                 else:
                     mcmc_noise_scale_arr = self._zero_f32_scalar
 
@@ -2142,12 +2152,15 @@ class Trainer:
             if has_aux:
                 extra_args.append(aux_in)
             if self.cfg.mode == "2dgs" and (eff_normal_w > 0.0 or eff_dist_w > 0.0):
-                extra_args.extend(
-                    (
-                        jnp.asarray(eff_normal_w, dtype=jnp.float32),
-                        jnp.asarray(eff_dist_w, dtype=jnp.float32),
-                    )
-                )
+                nw_arr = self._reg_w_scalar_cache.get(eff_normal_w)
+                if nw_arr is None:
+                    nw_arr = jnp.asarray(eff_normal_w, dtype=jnp.float32)
+                    self._reg_w_scalar_cache[eff_normal_w] = nw_arr
+                dw_arr = self._reg_w_scalar_cache.get(eff_dist_w)
+                if dw_arr is None:
+                    dw_arr = jnp.asarray(eff_dist_w, dtype=jnp.float32)
+                    self._reg_w_scalar_cache[eff_dist_w] = dw_arr
+                extra_args.extend((nw_arr, dw_arr))
             if can_dyn_sh:
                 sh_arr = self._sh_deg_scalar_cache.get(sh_degree)
                 if sh_arr is None:
@@ -2236,8 +2249,12 @@ class Trainer:
                     and step % self.strategy.refine_every == 0
                 )
             )
+            synced_loss_val: float | None = None
             if should_check_pc:
-                pc_val = self._note_isect_stat(isect_stat, max_isects_for_step, max_isects_bound)
+                isect_host = np.asarray(isect_stat, dtype=np.int32)
+                if sync_loss and loss.dtype == jnp.float32 and isect_host.size >= 3:
+                    synced_loss_val = float(isect_host[2:3].view(np.float32)[0])
+                pc_val = self._note_isect_stat(isect_host, max_isects_for_step, max_isects_bound)
                 if (
                     max_isects_for_step is not None
                     and max_isects_for_step < max_isects_upper
@@ -2846,7 +2863,9 @@ class Trainer:
                         self.strategy_state["_rng_key"] = new_mcmc_rng
 
             return {
-                "loss": float(loss) if sync_loss else loss,
+                "loss": (synced_loss_val if synced_loss_val is not None else float(loss))
+                if sync_loss
+                else loss,
                 "num_gaussians": n,
             }
 

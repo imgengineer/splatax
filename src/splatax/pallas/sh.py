@@ -501,6 +501,75 @@ def _mlir_ptr_aligned_16(m_ref: ir.Value, align_bytes: int = 16) -> ir.Value:
     )
 
 
+def _sh_rgb3_masked_pallas(
+    means: Array,
+    camera: Array,
+    coeffs: Array,
+    radii: Array,
+    n: int,
+    clamp_rgb: bool,
+    inline_vm: bool,
+) -> Array:
+    """Evaluate one masked degree-3 RGB row per lane in the dense SH kernel's FMA order."""
+    block = 256
+
+    def kernel(m_ref, oc_ref, c_ref, rad_ref, out_ref):
+        @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_RO, _REF_WO), return_type=())
+        def _run(ctx, mr, ocr, cr, rr, outr):
+            del ctx
+            idx = ir.IndexType.get()
+            i32 = ir.IntegerType.get_signless(32)
+            i64 = ir.IntegerType.get_signless(64)
+            f32 = ir.F32Type.get()
+            c0_i32 = arith.constant(i32, 0)
+            c0_f32 = arith.constant(f32, 0.0)
+            half = arith.constant(f32, 0.5)
+            tid = gpu_d.thread_id(gpu_d.Dimension.x)
+            bid = gpu_d.block_id(gpu_d.Dimension.x)
+            row = arith.addi(arith.muli(bid, arith.constant(idx, block)), tid)
+            active = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, row, arith.constant(idx, n)))
+            with ir.InsertionPoint(active.then_block):
+                offset = arith.muli(row, arith.constant(idx, 2))
+                rx, ry = _ptx_ld_global_v2_i32(rr, arith.index_cast(i64, offset))
+                visible = arith.andi(
+                    arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
+                    arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
+                )
+                start = arith.muli(row, arith.constant(idx, 3))
+                show = scf.IfOp(visible, [f32] * 3, has_else=True)
+                with ir.InsertionPoint(show.then_block):
+                    bases = _mlir_view_sh_bases(mr, start, ocr, c0_i32, inline_vm, 3, None)
+                    base = arith.muli(row, arith.constant(idx, 16 * 3))
+                    rgb = [c0_f32] * 3
+                    for k, basis in enumerate(bases):
+                        for ch in range(3):
+                            pos = arith.addi(base, arith.constant(idx, 3 * k + ch))
+                            rgb[ch] = math_d.fma(basis, memref_d.load(cr, [pos]), rgb[ch])
+                    if clamp_rgb:
+                        for ch, v in enumerate(rgb):
+                            val = arith.addf(v, half)
+                            rgb[ch] = arith.select(
+                                arith.cmpf(arith.CmpFPredicate.OGT, val, c0_f32), val, c0_f32
+                            )
+                    scf.yield_(rgb)
+                with ir.InsertionPoint(show.else_block):
+                    scf.yield_([half if clamp_rgb else c0_f32] * 3)
+                for ch, v in enumerate(show.results):
+                    memref_d.store(v, outr, [arith.addi(start, arith.constant(idx, ch))])
+                scf.yield_([])
+
+        _run(m_ref, oc_ref, c_ref, rad_ref, out_ref)
+
+    return mgpu_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((n * 3,), jnp.float32),
+        grid=(cdiv(n, block),),
+        num_threads=block // 128,
+        pdl_wait=True,
+        pdl_launch=True,
+    )(means, camera, coeffs, radii)
+
+
 def _sh_dense_fwd_coalesced_pallas(
     means_1d: Array,
     ocam_1d: Array,
@@ -525,6 +594,20 @@ def _sh_dense_fwd_coalesced_pallas(
     """Overlapped 32-row SMEM SH forward with 1D TMA bulk load (Hopper+) & active-row compaction."""
     m_count = B * C * N
     is_rad_mask = bool(has_mask and mask_1d.dtype == jnp.int32)
+    # Large single-camera views often cull most rows. Load only the visible
+    # coefficients there and keep coalesced staging for smaller or split inputs.
+    if (
+        N >= 1_000_000
+        and B * C == 1
+        and not is_split
+        and deg == 3
+        and k_stride == 16
+        and cdim == 3
+        and is_rad_mask
+        and active_deg_1d is None
+        and _is_blackwell()
+    ):
+        return _sh_rgb3_masked_pallas(means_1d, ocam_1d, c0_1d, mask_1d, N, clamp_rgb, inline_vm)
     has_v_gate = bool(v_gate_1d is not None and has_mask and is_split and B * C == 1)
     has_act_deg = active_deg_1d is not None and (not has_v_gate or int(active_deg_1d.size) >= 2)
     act_deg_arg = active_deg_1d if active_deg_1d is not None else jnp.zeros((1,), dtype=jnp.int32)

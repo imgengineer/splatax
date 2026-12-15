@@ -210,6 +210,10 @@ def mgpu_build_tile_order_lpt(
     band = max(1, min(int(tile_width), int(tw)))
     strip_sz = int(th) * band
 
+    warps = 32
+    block = warps * 32
+    steps = pl.cdiv(total_tiles, block)
+
     def kernel(off_ref, pc_ref, out_ref, s_off_ref, s_wcnt_ref):
         @plgpu.inline_mgpu(
             arg_types=(_REF_RO, _REF_RO, _REF_WO, _REF_RW, _REF_RW),
@@ -229,7 +233,7 @@ def mgpu_build_tile_order_lpt(
             c30 = arith.constant(i32, 30)
             c31 = arith.constant(i32, 31)
             cm1 = arith.constant(i32, -1)
-            c256 = arith.constant(i32, 256)
+            c32 = arith.constant(i32, 32)
             c_tot = arith.constant(i32, total_tiles)
             c_ntpi = arith.constant(i32, ntpi)
             c_th = arith.constant(i32, int(th))
@@ -246,11 +250,13 @@ def mgpu_build_tile_order_lpt(
 
             soff_base = _smem_base_u32(soff_ir)
             swcnt_base = _smem_base_u32(swcnt_ir)
-            if_w0_init = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp_i32, c0))
-            with ir.InsertionPoint(if_w0_init.then_block):
-                _ptx_st_shared_i32(c0, _smem_addr_u32(soff_base, lane_i32, 2))
-                scf.yield_([])
-            gpu_d.barrier()
+            # Each warp owns a consecutive part of the snake traversal.
+            # Its per-bucket counters are private until the prefix scan.
+            start = arith.muli(warp32, arith.constant(i32, steps))
+            limit = arith.minsi(arith.addi(start, arith.constant(i32, 32 * steps)), c_tot)
+            _ptx_st_shared_i32(c0, _smem_addr_u32(swcnt_base, tid_i32, 2))
+            _ptx_bar_warp_sync()
+            below = _ptx_lanemask_lt()
 
             def _snake_tile_and_bucket(pos: ir.Value) -> tuple[ir.Value, ir.Value]:
                 if n_imgs == 1:
@@ -262,8 +268,16 @@ def mgpu_build_tile_order_lpt(
                 band_id = arith.divui(loc, c_strip)
                 in_band = arith.subi(loc, arith.muli(band_id, c_strip))
                 bx0 = arith.muli(band_id, c_band)
-                w_band = arith.minsi(c_band, arith.subi(c_tw, bx0))
-                r = arith.divui(in_band, w_band)
+                # Use constant divisors for both full bands and the shorter final band.
+                w_band = c_band
+                r = arith.divui(in_band, c_band)
+                if tw % band:
+                    last = arith.cmpi(
+                        arith.CmpIPredicate.eq, band_id, arith.constant(i32, tw // band)
+                    )
+                    tail = arith.constant(i32, tw % band)
+                    r = arith.select(last, arith.divui(in_band, tail), r)
+                    w_band = arith.select(last, tail, c_band)
                 c = arith.subi(in_band, arith.muli(r, w_band))
                 odd_b = arith.cmpi(arith.CmpIPredicate.ne, arith.andi(band_id, c1), c0)
                 ty = arith.select(odd_b, arith.subi(arith.subi(c_th, c1), r), r)
@@ -299,31 +313,29 @@ def mgpu_build_tile_order_lpt(
                 )
                 return tg, b
 
-            # Pass 1: count tiles per half-octave length bucket.
-            l1 = scf.WhileOp([i32], [c0])
-            l1_b = l1.before.blocks.append(i32)
-            with ir.InsertionPoint(l1_b):
-                scf.condition(
-                    arith.cmpi(arith.CmpIPredicate.slt, l1_b.arguments[0], c_tot),
-                    [l1_b.arguments[0]],
-                )
-            l1_a = l1.after.blocks.append(i32)
-            with ir.InsertionPoint(l1_a):
-                base = l1_a.arguments[0]
-                pos = arith.addi(base, tid_i32)
-                if_in = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, pos, c_tot))
+            count_loop = scf.ForOp(start, limit, c32)
+            with ir.InsertionPoint(count_loop.body):
+                pos = arith.addi(count_loop.induction_variable, lane_i32)
+                in_t = arith.cmpi(arith.CmpIPredicate.slt, pos, c_tot)
+                if_in = scf.IfOp(in_t)
                 with ir.InsertionPoint(if_in.then_block):
                     _, b = _snake_tile_and_bucket(pos)
-                    _ptx_red_shared_add_u32_1(_smem_addr_u32(soff_base, b, 2))
+                    addr = _smem_addr_u32(swcnt_base, arith.addi(warp32, b), 2)
+                    _ptx_red_shared_add_u32_1(addr)
                     scf.yield_([])
-                scf.yield_([arith.addi(base, c256)])
+                scf.yield_([])
             gpu_d.barrier()
 
-            # Single-warp exclusive prefix sum over the 32 bucket counts.
+            # Warp 0 scans each bucket in traversal order, then scans bucket totals.
             if_scan = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp_i32, c0))
             with ir.InsertionPoint(if_scan.then_block):
                 addr_l = _smem_addr_u32(soff_base, lane_i32, 2)
-                hv = _ptx_ld_shared_i32(addr_l)
+                col = _smem_addr_u32(swcnt_base, lane_i32, 2)
+                hv = c0
+                for w in range(warps):
+                    count = _ptx_ld_shared_i32(col, w * 32 * 4)
+                    _ptx_st_shared_i32(hv, col, w * 32 * 4)
+                    hv = arith.addi(hv, count)
                 sv = hv
                 for delta in (1, 2, 4, 8, 16):
                     up = mgpu.utils.inline_ptx(
@@ -342,22 +354,11 @@ def mgpu_build_tile_order_lpt(
                 scf.yield_([])
             gpu_d.barrier()
 
-            # Pass 2: wave-sequential stable scatter keeping snake order within each bucket.
-            below = _ptx_lanemask_lt()
-            swcnt_tid_addr = _smem_addr_u32(swcnt_base, tid_i32, 2)
-            l2 = scf.WhileOp([i32], [c0])
-            l2_b = l2.before.blocks.append(i32)
-            with ir.InsertionPoint(l2_b):
-                scf.condition(
-                    arith.cmpi(arith.CmpIPredicate.slt, l2_b.arguments[0], c_tot),
-                    [l2_b.arguments[0]],
-                )
-            l2_a = l2.after.blocks.append(i32)
-            with ir.InsertionPoint(l2_a):
-                base = l2_a.arguments[0]
-                _ptx_st_shared_i32(c0, swcnt_tid_addr)
-                gpu_d.barrier()
-                pos = arith.addi(base, tid_i32)
+            # Each warp advances only its own offsets. Read the old offset in
+            # every lane before the leader advances it for the next 32 tiles.
+            scatter = scf.ForOp(start, limit, c32)
+            with ir.InsertionPoint(scatter.body):
+                pos = arith.addi(scatter.induction_variable, lane_i32)
                 in_t = arith.cmpi(arith.CmpIPredicate.slt, pos, c_tot)
                 if_tb = scf.IfOp(in_t, [i32, i32], has_else=True)
                 with ir.InsertionPoint(if_tb.then_block):
@@ -375,37 +376,22 @@ def mgpu_build_tile_order_lpt(
                 )
                 lt_mask = arith.andi(peers, below)
                 lrank = _ptx_popc(lt_mask)
-                if_ld = scf.IfOp(arith.andi(in_t, arith.cmpi(arith.CmpIPredicate.eq, lt_mask, c0)))
-                with ir.InsertionPoint(if_ld.then_block):
-                    _ptx_st_shared_i32(
-                        _ptx_popc(peers), _smem_addr_u32(swcnt_base, arith.addi(warp32, b_r), 2)
-                    )
+                addr = _smem_addr_u32(swcnt_base, arith.addi(warp32, arith.andi(b_r, c31)), 2)
+                prefix = _ptx_ld_shared_i32(addr)
+                local_rank = arith.addi(prefix, lrank)
+                _ptx_bar_warp_sync()
+                leader = scf.IfOp(arith.andi(in_t, arith.cmpi(arith.CmpIPredicate.eq, lt_mask, c0)))
+                with ir.InsertionPoint(leader.then_block):
+                    _ptx_st_shared_i32(arith.addi(prefix, _ptx_popc(peers)), addr)
                     scf.yield_([])
-                gpu_d.barrier()
-                if_w0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, warp_i32, c0))
-                with ir.InsertionPoint(if_w0.then_block):
-                    off_addr = _smem_addr_u32(soff_base, lane_i32, 2)
-                    cur = _ptx_ld_shared_i32(off_addr)
-                    for w in range(8):
-                        w_addr = _smem_addr_u32(
-                            swcnt_base, arith.addi(arith.constant(i32, w * 32), lane_i32), 2
-                        )
-                        cnt = _ptx_ld_shared_i32(w_addr)
-                        _ptx_st_shared_i32(cur, w_addr)
-                        cur = arith.addi(cur, cnt)
-                    _ptx_st_shared_i32(cur, off_addr)
-                    scf.yield_([])
-                gpu_d.barrier()
+                _ptx_bar_warp_sync()
                 if_wr = scf.IfOp(in_t)
                 with ir.InsertionPoint(if_wr.then_block):
-                    w_base = _ptx_ld_shared_i32(
-                        _smem_addr_u32(swcnt_base, arith.addi(warp32, b_r), 2)
-                    )
-                    dst = arith.addi(w_base, lrank)
+                    bucket_start = _ptx_ld_shared_i32(_smem_addr_u32(soff_base, b_r, 2))
+                    dst = arith.addi(bucket_start, local_rank)
                     memref_d.store(tg_r, out_ir, [arith.index_cast(idx_ty, dst)])
                     scf.yield_([])
-                gpu_d.barrier()
-                scf.yield_([arith.addi(base, c256)])
+                scf.yield_([])
 
         _run_lpt(off_ref, pc_ref, out_ref, s_off_ref, s_wcnt_ref)
 
@@ -413,8 +399,8 @@ def mgpu_build_tile_order_lpt(
         kernel,
         out_shape=jax.ShapeDtypeStruct((total_tiles,), jnp.int32),
         grid=(1,),
-        scratch_types=(plgpu.SMEM((32,), jnp.int32), plgpu.SMEM((256,), jnp.int32)),
-        num_threads=2,
+        scratch_types=(plgpu.SMEM((32,), jnp.int32), plgpu.SMEM((block,), jnp.int32)),
+        num_threads=warps // 4,
         pdl_wait=True,
         pdl_launch=True,
     )(off_1d, pc_1d)
