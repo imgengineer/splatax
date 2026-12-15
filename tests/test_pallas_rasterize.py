@@ -559,6 +559,80 @@ def test_cute_3dgs_aos_forward_determinism():
 
 
 @pytest.mark.gpu
+def test_cute_3dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.MonkeyPatch):
+    """The longest-first tile order only changes which block renders a tile.
+
+    The forward is bit-identical to raster order and the gradients agree up to the order of
+    the atomic adds.
+    """
+    import splatax.kernels.rasterize as r3d
+    from splatax._ops import isect_offset_encode, isect_tiles
+
+    rng = np.random.default_rng(760)
+    m_cnt, w_px, h_px, ts = 3000, 320, 256, 16
+    tw, th = w_px // ts, h_px // ts
+    # Half of the Gaussians crowd one corner, so the tiles differ a lot in depth.
+    m2d_np = rng.uniform([0.0, 0.0], [w_px, h_px], size=(m_cnt, 2))
+    m2d_np[: m_cnt // 2] = rng.uniform([0.0, 0.0], [64.0, 64.0], size=(m_cnt // 2, 2))
+    m2d = jnp.asarray(m2d_np[None], dtype=jnp.float32)
+    rad = jnp.full((1, m_cnt, 2), 24, dtype=jnp.int32)
+    dep = jnp.asarray(rng.uniform(1.0, 10.0, size=(1, m_cnt)), dtype=jnp.float32)
+    con = jnp.asarray(
+        np.broadcast_to(np.array([0.01, 0.002, 0.012], dtype=np.float32), (1, m_cnt, 3))
+    )
+    col = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, m_cnt, 3)), dtype=jnp.float32)
+    opa = jnp.asarray(rng.uniform(0.02, 0.2, size=(1, m_cnt)), dtype=jnp.float32)
+    _, isect_ids, fids, pc = isect_tiles(
+        m2d, rad, dep, tile_size=ts, tile_width=tw, tile_height=th, _return_pair_count=True
+    )
+    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    assert int(np.asarray(pc).item()) >= 64 * tw * th
+    assert r3d._should_use_lpt(ts, tw * th, int(fids.shape[0]))
+    w_rgb = jnp.asarray(rng.normal(size=(1, h_px, w_px, 3)), dtype=jnp.float32)
+
+    # The order sorts the tiles by half-octave bucket of their pair count, longest first, and
+    # keeps raster order within a bucket.
+    offs_1d = offs.reshape(-1).astype(jnp.int32)
+    order = np.asarray(
+        r3d._lpt_tile_order(offs_1d, pc.reshape(1).astype(jnp.int32), int(fids.shape[0]), True)
+    )
+    lens = np.diff(np.append(np.asarray(offs_1d), int(np.asarray(pc).item())))
+    safe = np.maximum(lens, 2)
+    msb = np.floor(np.log2(safe)).astype(np.int64)
+    bucket = 30 - np.minimum(30, 2 * msb + ((safe >> (msb - 1)) & 1) - 2)
+    bucket = np.where(lens <= 2, 30, bucket)
+    bucket = np.where(lens <= 0, 31, bucket)
+    np.testing.assert_array_equal(order, np.argsort(bucket, kind="stable"))
+    assert len(np.unique(bucket)) > 4
+
+    def run() -> tuple[list[np.ndarray], list[np.ndarray]]:
+        def loss(m, c, cl, o):
+            rgb, alpha = r3d.rasterize_3dgs_cute(
+                m, c, cl, o, w_px, h_px, ts, offs, fids, pair_count=pc
+            )
+            return jnp.sum(rgb * w_rgb) + jnp.sum(alpha), (rgb, alpha)
+
+        (_, outs), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2, 3), has_aux=True))(
+            m2d, con, col, opa
+        )
+        return [np.asarray(x) for x in outs], [np.asarray(g) for g in grads]
+
+    outs_lpt, grads_lpt = run()
+    # The cached calls hold the LPT decision, so drop them around the raster-order run.
+    monkeypatch.setattr(r3d, "_should_use_lpt", lambda *_: False)
+    r3d._get_rast3d_fwd_call.cache_clear()
+    r3d._get_rast3d_bwd_call.cache_clear()
+    outs_ref, grads_ref = run()
+    r3d._get_rast3d_fwd_call.cache_clear()
+    r3d._get_rast3d_bwd_call.cache_clear()
+
+    for got, ref in zip(outs_lpt, outs_ref, strict=True):
+        assert np.array_equal(got, ref)
+    for got, ref in zip(grads_lpt, grads_ref, strict=True):
+        np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-6 * float(np.abs(ref).max()))
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize(("backend", "ts"), [("cute", 16), ("pallas", 16), ("pallas", 8)])
 @pytest.mark.parametrize("seed", [730, 731])
 def test_3dgs_aos_forward_culling_is_exact(

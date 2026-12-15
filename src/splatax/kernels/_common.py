@@ -214,6 +214,31 @@ def _ld_global_v2_f32(ptr, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _ld_shared_v4_f32(ptr, *, loc=None, ip=None):
+    """Load 4 float32s (16 bytes, 16-byte aligned) from shared memory via ld.shared.v4.f32.
+
+    Marked as having side effects so the load is never moved across a barrier.
+    """
+    f32_ty = cutlass.Float32.mlir_type
+    st_ty = ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [cutlass.Int32(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+        "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [1], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [2], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _ld_global_v4_i32(ptr, *, loc=None, ip=None):
     """Load 4 32-bit integers (16 bytes) via a single 128-bit ld.global.v4.b32."""
     i32_ty = cutlass.Int32.mlir_type
