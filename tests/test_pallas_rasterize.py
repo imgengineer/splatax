@@ -24,6 +24,39 @@ from splatax import (
 
 
 @pytest.mark.gpu
+def test_lpt_stable_snake_order():
+    """Include equal buckets across warps, multiple cameras and a short last band."""
+    from splatax.pallas._mgpu import mgpu_build_tile_order_lpt
+
+    images, th, tw, band = 2, 33, 83, 8
+    tiles = np.arange(images * th * tw).reshape(images, th, tw)
+    path = []
+    for image in tiles:
+        for i, left in enumerate(range(0, tw, band)):
+            rows = range(th) if i % 2 == 0 else reversed(range(th))
+            for row in rows:
+                strip = image[row, left : left + band]
+                path.extend(strip if row % 2 == 0 else strip[::-1])
+
+    # Each length below starts a new bucket except 1 and 2, which share one.
+    lengths = np.resize(np.array([0, 1, 2, 3, 4, 6, 8, 12, 16], np.int32), tiles.size)
+    counts = np.cumsum(lengths, dtype=np.int32)
+    order = mgpu_build_tile_order_lpt(
+        jnp.asarray(counts - lengths),
+        jnp.array([counts[-1]], dtype=jnp.int32),
+        n_imgs=images,
+        th=th,
+        tw=tw,
+        n_isects=int(counts[-1]) + 128,
+        has_pair_count=True,
+        tile_width=band,
+    )
+    priority = np.where(lengths == 1, 2, lengths)
+    expected = sorted(path, key=lambda tile: -priority[tile])
+    np.testing.assert_array_equal(order, expected)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("rasterize_mode", ["classic", "antialiased"])
 @pytest.mark.parametrize("tile_size", [8, 16])
 @pytest.mark.parametrize("split_sh", [False, True])
@@ -526,13 +559,15 @@ def test_cute_3dgs_aos_forward_determinism():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("backend", ["cute", "pallas"])
+@pytest.mark.parametrize(("backend", "ts"), [("cute", 16), ("pallas", 16), ("pallas", 8)])
 @pytest.mark.parametrize("seed", [730, 731])
-def test_3dgs_aos_forward_culling_is_exact(seed: int, backend: str):
+def test_3dgs_aos_forward_culling_is_exact(
+    seed: int, backend: str, ts: int, monkeypatch: pytest.MonkeyPatch
+):
     """The AoS forward, which skips Gaussians per warp, is bit-identical to the SoA forward.
 
-    The Pallas AoS forward culls with extents precomputed by the AoS pack kernel, while its SoA
-    forward computes them in every warp.
+    Compare Pallas against an unculled pass as well. Its 16x16 AoS path packs a sigma
+    limit and tests individual 4x4 regions. The 8x8 path packs bounding box extents.
     """
     if backend == "cute":
         from splatax.kernels.rasterize import _should_use_aos, rasterize_3dgs_cute
@@ -548,10 +583,10 @@ def test_3dgs_aos_forward_culling_is_exact(seed: int, backend: str):
         rasterize = rasterize_3dgs_pallas
 
         def uses_aos(m_rows: int, n_pairs: int) -> bool:
-            return _should_use_aos_3dgs(16, 3, m_rows, n_pairs, False)
+            return _should_use_aos_3dgs(ts, 3, m_rows, n_pairs, False)
 
     rng = np.random.default_rng(seed)
-    m_cnt, w_px, h_px, ts = 3000, 96, 64, 16
+    m_cnt, w_px, h_px = 3000, 96, 64
     tw, th = w_px // ts, h_px // ts
     # Sizes from a twentieth of a pixel to the whole image, needles, opacities around the alpha
     # threshold, means on pixel centres and pixel borders, and a few broken conics.
@@ -625,6 +660,16 @@ def test_3dgs_aos_forward_culling_is_exact(seed: int, backend: str):
     assert float(alpha_aos.min()) > 0.5
     assert np.array_equal(rgb_aos, rgb_soa)
     assert np.array_equal(alpha_aos, alpha_soa)
+
+    if backend == "pallas":
+        import splatax.pallas.rasterize as r3d
+
+        # Force the conservative fallback for every conic. This also catches
+        # false negatives shared by the packed and unpacked paths.
+        monkeypatch.setattr(r3d, "_CULL_Q_MAX", 0.0)
+        rgb_all, alpha_all = render(m_cnt)
+        np.testing.assert_array_equal(rgb_aos, rgb_all)
+        np.testing.assert_array_equal(alpha_aos, alpha_all)
 
 
 @pytest.mark.gpu
@@ -998,6 +1043,48 @@ def test_pallas_eval3d_warp_culling_is_exact(
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("ts", [8, 16])
+def test_pallas_eval3d_chunk_terminators(ts: int):
+    """A negative id ends the entire tile, including the rest of a 64-entry chunk."""
+    from splatax.pallas.rasterize_eval3d import rasterize_eval3d_pallas
+
+    # Every Gaussian reaches every pixel. Leave valid ids after each terminator,
+    # and limit the final partial tile by pair_count alone.
+    counts = np.array([0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 71], np.int32)
+    width, height = counts.size * ts - 1, 5
+    capacity = 73
+    ids = np.tile(np.arange(capacity, dtype=np.int32), (counts.size, 1))
+    ids[np.arange(counts.size - 1), counts[:-1]] = -1
+    offsets = jnp.arange(counts.size, dtype=jnp.int32).reshape(1, 1, -1) * capacity
+    pair_count = jnp.array([ids.size - capacity + counts[-1]], jnp.int32)
+    cam = jnp.array(
+        [[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1 / 512, 1 / 512, width / 2, 2]], jnp.float32
+    )
+    expected = np.repeat(counts, ts)[:width]
+    for n in (capacity, ids.size):  # AoS and SoA forward paths
+        _, _, last, samples, _ = rasterize_eval3d_pallas(
+            jnp.tile(jnp.array([[0.0, 0.0, 2.0]], jnp.float32), (n, 1)),
+            jnp.tile(jnp.array([[1.0, 0.0, 0.0, 0.0]], jnp.float32), (n, 1)),
+            jnp.ones((n, 3), jnp.float32),
+            jnp.ones((1, n, 3), jnp.float32),
+            jnp.full((1, n), 0.01, jnp.float32),
+            None,
+            None,
+            None,
+            width,
+            height,
+            ts,
+            offsets,
+            jnp.asarray(ids.ravel()),
+            pinhole_cam=cam,
+            pair_count=pair_count,
+            return_sample_counts=True,
+        )
+        np.testing.assert_array_equal(samples, np.broadcast_to(expected, (1, height, width)))
+        np.testing.assert_array_equal(last, np.broadcast_to(expected - 1, (1, height, width)))
+
+
+@pytest.mark.gpu
 def test_pallas_eval3d_fused_bwd_variants():
     """Fused MLIR Eval3D fwd+bwd matches CuTe across pinhole/dense rays, hit_dist, normals, bg."""
     from splatax._ops import isect_offset_encode, isect_tiles
@@ -1139,7 +1226,7 @@ def test_pallas_eval3d_fused_bwd_variants():
             np.testing.assert_array_equal(np.asarray(pf_v), np.asarray(pf2_v))
             np.testing.assert_allclose(np.asarray(pf_v), np.asarray(cf_v), rtol=1e-4, atol=1e-4)
 
-        def _vjp_run(fn):
+        def _vjp_run(fn, cotangents):
             def _c(m, q, s, cl, op, bg_i):
                 rgb, alp, _lid, _cnt, nor = fn(
                     m,
@@ -1167,10 +1254,13 @@ def test_pallas_eval3d_fused_bwd_variants():
                 return rgb, alp, (nor if ret_nor else jnp.zeros((1,), dtype=jnp.float32))
 
             f_out, vfn = jax.vjp(_c, means, quats, scales, cols, opas, bg)
-            return f_out, vfn((v_rgb, v_alp, v_nor))
+            return f_out, vfn(cotangents)
 
-        cf, cg = jax.jit(lambda: _vjp_run(rasterize_eval3d_cute))()
-        pf, pg = jax.jit(lambda: _vjp_run(rasterize_eval3d_pallas))()
+        cute_vjp = jax.jit(lambda ct: _vjp_run(rasterize_eval3d_cute, ct))
+        pallas_vjp = jax.jit(lambda ct: _vjp_run(rasterize_eval3d_pallas, ct))
+        cotangents = (v_rgb, v_alp, v_nor)
+        cf, cg = cute_vjp(cotangents)
+        pf, pg = pallas_vjp(cotangents)
         for cf_v, pf_v in zip(cf, pf, strict=True):
             np.testing.assert_allclose(np.asarray(pf_v), np.asarray(cf_v), rtol=1e-4, atol=1e-4)
         if empty and has_bg:
@@ -1183,6 +1273,20 @@ def test_pallas_eval3d_fused_bwd_variants():
                 if c_g is None and p_g is None:
                     continue
                 np.testing.assert_allclose(np.asarray(p_g), np.asarray(c_g), rtol=5e-4, atol=2e-4)
+
+        if idx == 0:
+            # Tile columns receive only color/depth, only alpha, only normals, or nothing.
+            tile = jnp.arange(w_px) // ts
+            partial = tuple(
+                jnp.where((tile == i)[:, None], v, 0.0) for i, v in enumerate(cotangents)
+            )
+            _, cg = cute_vjp(partial)
+            _, pg = pallas_vjp(partial)
+            for c_g, p_g in zip(cg, pg, strict=True):
+                np.testing.assert_allclose(p_g, c_g, rtol=5e-4, atol=2e-4)
+            _, zeros = pallas_vjp(jax.tree.map(jnp.zeros_like, cotangents))
+            for g in zeros:
+                np.testing.assert_array_equal(g, 0.0)
 
 
 @pytest.mark.gpu
@@ -1476,7 +1580,7 @@ def test_rasterize_3dgs_absgrad_scalar_back_parity():
 
 @pytest.mark.gpu
 def test_rasterize_3dgs_halfwarp_4x4_and_topbot_8x4_parity():
-    """4x4 half-warp lockstep fwd (+ Split-K) and Top/Bot 8x4 bwd match pure-JAX reference."""
+    """4x4 half-warp fwd (+ Split-K) and Top/Bot 8x4 bwd match pure-JAX reference."""
     from splatax._impl.rasterize import _rasterize_to_pixels
     from splatax.pallas.isect import isect_offset_encode_pallas, isect_tiles_pallas
     from splatax.pallas.rasterize import rasterize_3dgs_pallas

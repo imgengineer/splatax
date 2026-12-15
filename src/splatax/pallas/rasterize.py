@@ -129,8 +129,8 @@ _CULL_EXTENT_ABS: float = 1.0e-3
 
 def _mlir_cull_terms(
     c0: ir.Value, c1: ir.Value, c2: ir.Value, op: ir.Value
-) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value]:
-    """Return ``(ex, ey, s2, pos_def)``, the Gaussian-only terms of the culling bound."""
+) -> tuple[ir.Value, ir.Value, ir.Value]:
+    """Return the squared radius bound, reciprocal determinant and validity flag."""
     f32 = ir.F32Type.get()
     c0_f = arith.constant(f32, 0.0)
     c1_f = arith.constant(f32, 1.0)
@@ -146,9 +146,6 @@ def _mlir_cull_terms(
     )
     s2_den = math_d.fma(arith.constant(f32, float(-_CULL_SIGMA_REL)), arith.mulf(cc, inv), c1_f)
     s2 = arith.mulf(s2_num, _ptx_rcp_approx(s2_den))
-    s2_inv = arith.mulf(s2, inv)
-    ex = _ptx_sqrt_approx(arith.mulf(s2_inv, c2))
-    ey = _ptx_sqrt_approx(arith.mulf(s2_inv, c0))
     pos_def = arith.andi(
         arith.andi(
             arith.cmpf(arith.CmpFPredicate.OGT, c0, c0_f),
@@ -156,16 +153,18 @@ def _mlir_cull_terms(
         ),
         arith.cmpf(arith.CmpFPredicate.OLT, cc, arith.mulf(arith.constant(f32, _CULL_Q_MAX), det)),
     )
-    return ex, ey, s2, pos_def
+    return s2, inv, pos_def
 
 
-def _mlir_rect_reach(e: ir.Value, h: float) -> ir.Value:
-    """Return the culling half-extent along one axis for a rectangle of half-size ``h``."""
+def _mlir_cull_limit(c0: ir.Value, c1: ir.Value, c2: ir.Value, op: ir.Value) -> ir.Value:
+    """Store the maximum contributing sigma, leaving unsafe conics to the pixel test."""
     f32 = ir.F32Type.get()
-    return math_d.fma(
-        e,
-        arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
-        arith.constant(f32, float(h + _CULL_EXTENT_ABS)),
+    c0_f = arith.constant(f32, 0.0)
+    s2, _, pos_def = _mlir_cull_terms(c0, c1, c2, op)
+    half_s2 = arith.mulf(arith.constant(f32, 0.5 * (1.0 + _CULL_EXTENT_REL)), s2)
+    limit = arith.select(pos_def, half_s2, arith.constant(f32, math.inf))
+    return arith.select(
+        arith.cmpf(arith.CmpFPredicate.OLE, op, c0_f), arith.constant(f32, -math.inf), limit
     )
 
 
@@ -175,19 +174,18 @@ def _mlir_ellipse_min_sigma_le(
     c0: ir.Value,
     c1: ir.Value,
     c2: ir.Value,
-    half_s2: ir.Value,
+    limit: ir.Value,
     cx: ir.Value,
     cy: ir.Value,
     hx: float,
     hy: float,
 ) -> ir.Value:
-    """Exact 2-edge convex minimum test: ``min_R 0.5*(c0*dx^2 + c2*dy^2) + c1*dx*dy <= half_s2``.
+    """Test the minimum of the SPD conic over a rectangle with one quadratic evaluation.
 
-    For a strictly convex quadratic centered at ``(mx, my)`` and axis-aligned box
-    ``R = [cx - hx_p, cx + hx_p] x [cy - hy_p, cy + hy_p]``, the minimizer on ``R``
-    always lies on the clamped vertical line ``x = clamp(mx, x_min, x_max)`` or the
-    clamped horizontal line ``y = clamp(my, y_min, y_max)`` (covering interior centers
-    with ``min = 0`` without branching). Caller guarantees ``c0 > 0, c2 > 0, det > 0``.
+    Clamp the center to the box, then minimize along each axis through this point.
+    Moving both coordinates away from their clamped values would require
+    |c1*dy| > c0*|dx| and |c1*dx| > c2*|dy|, contradicting c1**2 < c0*c2.
+    The two coordinates together therefore give the constrained minimizer.
     """
     f32 = ir.F32Type.get()
     c05_f = arith.constant(f32, 0.5)
@@ -199,12 +197,7 @@ def _mlir_ellipse_min_sigma_le(
     y_max = arith.addf(cy, c_hy)
 
     def _clamp(v: ir.Value, lo: ir.Value, hi: ir.Value) -> ir.Value:
-        v_lo = arith.select(arith.cmpf(arith.CmpFPredicate.OGT, v, lo), v, lo)
-        return arith.select(arith.cmpf(arith.CmpFPredicate.OLT, v_lo, hi), v_lo, hi)
-
-    def _quad(dx_v: ir.Value, dy_v: ir.Value) -> ir.Value:
-        diag = math_d.fma(c0, arith.mulf(dx_v, dx_v), arith.mulf(c2, arith.mulf(dy_v, dy_v)))
-        return math_d.fma(c1, arith.mulf(dx_v, dy_v), arith.mulf(c05_f, diag))
+        return arith.minnumf(arith.maxnumf(v, lo), hi)
 
     xe = _clamp(mx, x_min, x_max)
     ye = _clamp(my, y_min, y_max)
@@ -213,60 +206,38 @@ def _mlir_ellipse_min_sigma_le(
 
     dx_v = arith.subf(mx, xe)
     py_v = _clamp(math_d.fma(c1_inv_c2, dx_v, my), y_min, y_max)
-    s_v = _quad(dx_v, arith.subf(my, py_v))
 
     dy_h = arith.subf(my, ye)
     px_h = _clamp(math_d.fma(c1_inv_c0, dy_h, mx), x_min, x_max)
-    s_h = _quad(arith.subf(mx, px_h), dy_h)
+    dx = arith.subf(mx, px_h)
+    dy = arith.subf(my, py_v)
+    diag = math_d.fma(c0, arith.mulf(dx, dx), arith.mulf(c2, arith.mulf(dy, dy)))
+    s_min = math_d.fma(c1, arith.mulf(dx, dy), arith.mulf(c05_f, diag))
+    unbounded = arith.cmpf(arith.CmpFPredicate.OEQ, limit, arith.constant(f32, math.inf))
+    return arith.ori(unbounded, arith.cmpf(arith.CmpFPredicate.OLE, s_min, limit))
 
-    s_min = arith.select(arith.cmpf(arith.CmpFPredicate.OLT, s_v, s_h), s_v, s_h)
-    return arith.cmpf(arith.CmpFPredicate.OLE, s_min, half_s2)
 
-
-def _mlir_ellipse_refine_rect(
-    mx: ir.Value,
-    my: ir.Value,
-    c0: ir.Value,
-    c1: ir.Value,
-    c2: ir.Value,
-    op: ir.Value,
+def _mlir_subtile_hits(
+    addr: ir.Value,
+    cull_slot: int,
     cx: ir.Value,
     cy: ir.Value,
-    hx: float,
-    hy: float,
-) -> ir.Value:
-    """Strictly conservative exact ellipse-vs-rectangle test for lanes passing AABB rejection."""
-    f32 = ir.F32Type.get()
-    c0_f = arith.constant(f32, 0.0)
-    c1_f = arith.constant(f32, 1.0)
-    cc = arith.mulf(c0, c2)
-    det = arith.subf(cc, arith.mulf(c1, c1))
-    pos_def = arith.andi(
-        arith.andi(
-            arith.cmpf(arith.CmpFPredicate.OGT, c0, c0_f),
-            arith.cmpf(arith.CmpFPredicate.OGT, det, c0_f),
-        ),
-        arith.cmpf(arith.CmpFPredicate.OLT, cc, arith.mulf(arith.constant(f32, _CULL_Q_MAX), det)),
-    )
-    inv = _ptx_rcp_approx(det)
-    s2_num = math_d.fma(
-        arith.constant(f32, float(2.0 * math.log(2.0))),
-        _ptx_lg2_approx(arith.mulf(op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD)))),
-        arith.constant(f32, float(2.0 * _CULL_SIGMA_ABS)),
-    )
-    s2_den = math_d.fma(arith.constant(f32, float(-_CULL_SIGMA_REL)), arith.mulf(cc, inv), c1_f)
-    half_s2 = arith.mulf(
-        arith.constant(f32, float(0.5 * (1.0 + _CULL_EXTENT_REL))),
-        arith.mulf(s2_num, _ptx_rcp_approx(s2_den)),
-    )
-    hits_pd = arith.andi(
-        arith.cmpf(arith.CmpFPredicate.OGE, half_s2, c0_f),
-        _mlir_ellipse_min_sigma_le(mx, my, c0, c1, c2, half_s2, cx, cy, hx, hy),
-    )
-    return arith.andi(
-        arith.cmpf(arith.CmpFPredicate.OGT, op, c0_f),
-        arith.select(pos_def, hits_pd, arith.constant(ir.IntegerType.get_signless(1), 1)),
-    )
+    *,
+    split_x: bool,
+) -> tuple[ir.Value, ir.Value]:
+    """Cull two 4x4 forward half-warps or the top and bottom 8x4 backward regions."""
+    mx, my, c0, c1 = _ptx_ld_shared_v4_f32(addr, 0)
+    c2 = _ptx_ld_shared_f32(addr, 16)
+    limit = _ptx_ld_shared_f32(addr, cull_slot * 4)
+    hx = 1.5 if split_x else 3.5
+
+    def _hits(offset: float) -> ir.Value:
+        shift = arith.constant(ir.F32Type.get(), offset)
+        x = arith.addf(cx, shift) if split_x else cx
+        y = cy if split_x else arith.addf(cy, shift)
+        return _mlir_ellipse_min_sigma_le(mx, my, c0, c1, c2, limit, x, y, hx, 1.5)
+
+    return _hits(-2.0), _hits(2.0)
 
 
 def _mlir_reaches_rect(
@@ -281,31 +252,19 @@ def _mlir_reaches_rect(
     hx: float,
     hy: float,
 ) -> ir.Value:
-    """Return ``i1``: False only if Gaussian cannot reach ``alpha >= ALPHA_THRESHOLD`` in ``(cx+-hx, cy+-hy)``."""
-    f32 = ir.F32Type.get()
-    i1 = ir.IntegerType.get_signless(1)
-    c0_f = arith.constant(f32, 0.0)
-    c1_i1 = arith.constant(i1, 1)
+    """Compute the culling limit inline for records without padding."""
+    limit = _mlir_cull_limit(c0, c1, c2, op)
+    return _mlir_ellipse_min_sigma_le(mx, my, c0, c1, c2, limit, cx, cy, hx, hy)
 
-    ex, ey, s2, pos_def = _mlir_cull_terms(c0, c1, c2, op)
-    rx = _mlir_rect_reach(ex, hx)
-    ry = _mlir_rect_reach(ey, hy)
-    out_box = arith.ori(
-        arith.ori(
-            arith.cmpf(arith.CmpFPredicate.OLT, s2, c0_f),
-            arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(arith.subf(mx, cx)), rx),
-        ),
-        arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(arith.subf(my, cy)), ry),
+
+def _mlir_rect_reach(e: ir.Value, h: float) -> ir.Value:
+    """Return the culling half-extent along one axis for a rectangle of half-size ``h``."""
+    f32 = ir.F32Type.get()
+    return math_d.fma(
+        e,
+        arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
+        arith.constant(f32, float(h + _CULL_EXTENT_ABS)),
     )
-    half_s2 = arith.mulf(arith.constant(f32, float(0.5 * (1.0 + _CULL_EXTENT_REL))), s2)
-    out_ell = arith.xori(
-        _mlir_ellipse_min_sigma_le(mx, my, c0, c1, c2, half_s2, cx, cy, hx, hy), c1_i1
-    )
-    miss = arith.ori(
-        arith.cmpf(arith.CmpFPredicate.OLE, op, c0_f),
-        arith.andi(pos_def, arith.ori(out_box, out_ell)),
-    )
-    return arith.xori(miss, c1_i1)
 
 
 def _mlir_cull_extents(
@@ -322,7 +281,10 @@ def _mlir_cull_extents(
     pos_inf = arith.constant(f32, math.inf)
     neg_inf = arith.constant(f32, -math.inf)
 
-    ex, ey, s2, pos_def = _mlir_cull_terms(c0, c1, c2, op)
+    s2, inv, pos_def = _mlir_cull_terms(c0, c1, c2, op)
+    s2_inv = arith.mulf(s2, inv)
+    ex = _ptx_sqrt_approx(arith.mulf(s2_inv, c2))
+    ey = _ptx_sqrt_approx(arith.mulf(s2_inv, c0))
     never = arith.ori(
         arith.cmpf(arith.CmpFPredicate.OLE, op, c0_f),
         arith.andi(pos_def, arith.cmpf(arith.CmpFPredicate.OLT, s2, c0_f)),
@@ -343,10 +305,7 @@ def _mlir_reaches_rect_ext(
     hx: float,
     hy: float,
 ) -> ir.Value:
-    """`_mlir_reaches_rect` from extents precomputed by `_mlir_cull_extents`.
-
-    The result matches `_mlir_reaches_rect` for every Gaussian with a finite mean.
-    """
+    """Conservative box test for the warp-per-tile 8x8 kernels."""
     i1 = ir.IntegerType.get_signless(1)
     out_box = arith.ori(
         arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(arith.subf(mx, cx)), _mlir_rect_reach(ex, hx)),
@@ -363,11 +322,8 @@ _L2_RADII_SKIP_MAX_BYTES: int = 32_000_000
 _L2_RADII_SKIP_MAX_BYTES_BLACKWELL: int = 96_000_000
 
 
-def _aos_cull_ext_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
-    """Slot of the ``(ex, ey)`` culling extents in an AoS record, or None without two free slots.
-
-    The extents occupy the last two slots, so they are 8-byte aligned for ``ld.shared.v2``.
-    """
+def _aos_cull_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
+    """The final two padding slots store 8x8 extents or a 16x16 sigma limit."""
     slot = aos_stride - 2
     return slot if slot >= 6 + cdim else None
 
@@ -375,8 +331,8 @@ def _aos_cull_ext_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
 def _aos_gid_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
     """Free padding slot inside a 3DGS AoS record used to store the original Gaussian index."""
     used = 6 + cdim
-    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride)
-    limit = aos_stride if ext_slot is None else ext_slot
+    cull_slot = _aos_cull_slot_3dgs(cdim, aos_stride)
+    limit = aos_stride if cull_slot is None else cull_slot
     return used if used < limit else None
 
 
@@ -433,6 +389,7 @@ def _pack_aos_3dgs_pallas(
     m_count: int,
     cdim: int,
     aos_stride: int,
+    tile_size: int = 16,
     vis_order_1d: Array | None = None,
     vis_count_1d: Array | None = None,
     radii_1d: Array | None = None,
@@ -444,10 +401,8 @@ def _pack_aos_3dgs_pallas(
     When ``vis_order_1d`` and ``vis_count_1d`` are provided, packs only visible primitives
     ``vid in [0, vis_count)`` gathered from ``gid = vis_order_1d[vid]`` into sequential
     compact slots with early CTA exit. Otherwise, when ``radii_1d`` is provided, skips
-    culled Gaussians (``rx <= 0`` or ``ry <= 0``). When `_aos_cull_ext_slot_3dgs` finds two free
-    slots, they hold the culling extents from `_mlir_cull_extents`, so the fused kernels cull
-    without recomputing them per warp. In deferred SH3 training ``col_1d`` holds SH0;
-    evaluate the clamped RGB directly for each compact row instead of gathering dense RGB.
+    culled Gaussians (``rx <= 0`` or ``ry <= 0``). When padding permits, store the
+    8x8 box extents or 16x16 sigma limit once for reuse by all intersected tiles.
     """
     if m_count <= 0:
         return jnp.zeros((1,), dtype=jnp.float32)
@@ -458,7 +413,7 @@ def _pack_aos_3dgs_pallas(
     cnt_arg = vis_count_1d if use_compact else jnp.zeros((1,), dtype=jnp.int32)
     rad_arg = radii_1d if use_radii else jnp.zeros((1,), dtype=jnp.int32)
     use_bw_v8 = bool(_is_blackwell() and aos_stride % 8 == 0)
-    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride)
+    cull_slot = _aos_cull_slot_3dgs(cdim, aos_stride)
 
     sh_args = () if sh3 is None else sh3
     n_inputs = 7 + len(sh_args)
@@ -595,8 +550,13 @@ def _pack_aos_3dgs_pallas(
                             vals.append(c0_f32)
                         if use_compact and gid_slot is not None:
                             vals[gid_slot] = arith.bitcast(f32, src_i32)
-                        if ext_slot is not None:
-                            vals[ext_slot], vals[ext_slot + 1] = _mlir_cull_extents(c0, c1, c2, op)
+                        if cull_slot is not None:
+                            if tile_size == 8:
+                                vals[cull_slot], vals[cull_slot + 1] = _mlir_cull_extents(
+                                    c0, c1, c2, op
+                                )
+                            else:
+                                vals[cull_slot] = _mlir_cull_limit(c0, c1, c2, op)
                         if use_bw_v8:
                             for v_i in range(aos_stride // 8):
                                 off_i64 = (
@@ -648,12 +608,21 @@ def _pack_aos_3dgs_pallas(
     )(m2d_1d, con_1d, col_1d, opa_1d, ord_arg, cnt_arg, rad_arg, *sh_args)
 
 
-def _store_rgb_warp_grads(grads: list[ir.Value], lane: ir.Value, row_u32: ir.Value) -> None:
-    """Reduce 9 (RGB) or 11 (RGB+absgrad) warp fields and store ``[k, field, warp]``."""
+def _store_rgb_warp_grads(
+    grads: list[ir.Value], lane: ir.Value, row_base_u32: ir.Value, warp: ir.Value
+) -> None:
+    """Reduce 9 (RGB) or 11 (RGB+absgrad) warp fields and store ``[k, field, warp]``.
+
+    Fields ``>= 8`` rotate their warp slot by ``(warp + 1) & 3`` so field 8/9/10 never
+    collide on the same SMEM bank as field 0/1/2 (eliminates 2-way STS bank conflicts).
+    """
     n_f = len(grads)
     assert n_f in (9, 11)
     i32 = ir.IntegerType.get_signless(32)
     zero = arith.constant(i32, 0)
+    one = arith.constant(i32, 1)
+    two = arith.constant(i32, 2)
+    three = arith.constant(i32, 3)
     # Pair fields by lane bit at each step. For 9 fields: 9→5→3→2→1 (12 shfl).
     # For 11 fields: 11→6→3→2→1 (13 shfl).
     level = grads
@@ -674,16 +643,17 @@ def _store_rgb_warp_grads(grads: list[ir.Value], lane: ir.Value, row_u32: ir.Val
         level = merged
     value = arith.addf(level[0], _shfl_bfly(level[0], 1))
 
-    two = arith.constant(i32, 2)
-    first = arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane, arith.constant(i32, 3)), zero)
+    first = arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane, three), zero)
+    w_rot = arith.andi(arith.addi(warp, one), three)
     if n_f == 9:
-        # Lanes 0,4,...,28 write fields 0..7. Only lane 2 writes the replicated tail.
+        # Lanes 0,4,...,28 write fields 0..7. Only lane 2 writes the replicated tail (field 8).
         extra = arith.cmpi(arith.CmpIPredicate.eq, lane, two)
         if_st = scf.IfOp(arith.ori(first, extra))
         with ir.InsertionPoint(if_st.then_block):
             field = arith.select(extra, arith.constant(i32, 8), arith.shrui(lane, two))
-            # [candidate, field, warp]: successive fields are 16 bytes apart.
-            _ptx_st_shared_f32(value, _smem_addr_u32(row_u32, field, elem_shift=4))
+            w_slot = arith.select(extra, w_rot, warp)
+            slot_i32 = arith.ori(arith.shli(field, two), w_slot)
+            _ptx_st_shared_f32(value, _smem_addr_u32(row_base_u32, slot_i32))
             scf.yield_([])
     else:
         # Lanes 0,4,...,28 hold fields {0,1,3,4,5,6,8,9} = q + (q>>2) + ((q>>1)&1).
@@ -696,7 +666,7 @@ def _store_rgb_warp_grads(grads: list[ir.Value], lane: ir.Value, row_u32: ir.Val
         with ir.InsertionPoint(if_st.then_block):
             q = arith.shrui(lane, two)
             b4 = arith.shrui(q, two)
-            b3 = arith.andi(arith.shrui(q, arith.constant(i32, 1)), arith.constant(i32, 1))
+            b3 = arith.andi(arith.shrui(q, one), one)
             f_first = arith.addi(arith.addi(q, b4), b3)
             f_extra = arith.select(
                 l10,
@@ -704,7 +674,10 @@ def _store_rgb_warp_grads(grads: list[ir.Value], lane: ir.Value, row_u32: ir.Val
                 arith.select(l18, arith.constant(i32, 7), two),
             )
             field = arith.select(first, f_first, f_extra)
-            _ptx_st_shared_f32(value, _smem_addr_u32(row_u32, field, elem_shift=4))
+            is_hi = arith.cmpi(arith.CmpIPredicate.uge, field, arith.constant(i32, 8))
+            w_slot = arith.select(is_hi, w_rot, warp)
+            slot_i32 = arith.ori(arith.shli(field, two), w_slot)
+            _ptx_st_shared_f32(value, _smem_addr_u32(row_base_u32, slot_i32))
             scf.yield_([])
 
 
@@ -774,7 +747,7 @@ def _backward_3dgs_pallas_fused(
     n_grad_bufs = len(zero_sizes)
     last_isect = max(n_isects - 1, 0)
     n_vecs = aos_stride // 4
-    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride) if use_aos else None
+    cull_slot = _aos_cull_slot_3dgs(cdim, aos_stride) if use_aos else None
 
     # Pass ONLY live read-only buffers so unused 64-bit GMEM pointers never occupy kernel params/regs.
     ro_arrays: list[Array] = [off_1d, fid_1d, final_t_1d, last_local_1d, v_rgb_1d]
@@ -984,7 +957,6 @@ def _backward_3dgs_pallas_fused(
             cm1_f32 = arith.constant(f32, -1.0)
             c_neg_log2e = arith.constant(f32, float(_NEG_LOG2E))
             c_max_alpha = arith.constant(f32, float(MAX_ALPHA))
-            c_min_oma = arith.constant(f32, float(MIN_ONE_MINUS_ALPHA))
             c_alpha_thr = arith.constant(f32, float(ALPHA_THRESHOLD))
 
             c_ntpi = arith.constant(i32, num_tiles_per_img)
@@ -1130,7 +1102,6 @@ def _backward_3dgs_pallas_fused(
                         scf.yield_([])
 
             if n_isects > 0:
-                my_pair_max = arith.maxsi(pix_lasts[0], pix_lasts[1])
                 wm_top_v = _ptx_redux_max_s32(pix_lasts[0])
                 wm_bot_v = _ptx_redux_max_s32(pix_lasts[1])
                 warp_max = arith.maxsi(wm_top_v, wm_bot_v)
@@ -1560,73 +1531,17 @@ def _backward_3dgs_pallas_fused(
                                     bot_step_ok = arith.cmpi(
                                         arith.CmpIPredicate.sle, step_l, wm_b_c
                                     )
-                                    if ext_slot is not None:
+                                    if cull_slot is not None:
                                         assert b_aos is not None
                                         sb_l = _smem_addr_u32(
                                             b_aos,
                                             arith.muli(slot_l, arith.constant(i32, aos_stride)),
                                         )
-                                        mx_l, my_l = _ptx_ld_shared_v2_f32(sb_l, 0)
-                                        ex_l, ey_l = _ptx_ld_shared_v2_f32(sb_l, ext_slot * 4)
-                                        reach_box = _mlir_reaches_rect_ext(
-                                            mx_l, my_l, ex_l, ey_l, w_cx_c, w_cy_c, 3.5, 3.5
+                                        top_hit, bot_hit = _mlir_subtile_hits(
+                                            sb_l, cull_slot, w_cx_c, w_cy_c, split_x=False
                                         )
-                                        outside_box = arith.ori(
-                                            arith.cmpf(
-                                                arith.CmpFPredicate.OGT,
-                                                _ptx_abs(arith.subf(mx_l, w_cx_c)),
-                                                arith.constant(f32, 3.5),
-                                            ),
-                                            arith.cmpf(
-                                                arith.CmpFPredicate.OGT,
-                                                _ptx_abs(arith.subf(my_l, w_cy_c)),
-                                                arith.constant(f32, 3.5),
-                                            ),
-                                        )
-                                        if_ref = scf.IfOp(
-                                            arith.andi(reach_box, outside_box), [i1], has_else=True
-                                        )
-                                        with ir.InsertionPoint(if_ref.then_block):
-                                            c0_r, c1_r = _ptx_ld_shared_v2_f32(sb_l, 8)
-                                            c2_r, op_r = _ptx_ld_shared_v2_f32(sb_l, 16)
-                                            scf.yield_(
-                                                [
-                                                    _mlir_ellipse_refine_rect(
-                                                        mx_l,
-                                                        my_l,
-                                                        c0_r,
-                                                        c1_r,
-                                                        c2_r,
-                                                        op_r,
-                                                        w_cx_c,
-                                                        w_cy_c,
-                                                        3.5,
-                                                        3.5,
-                                                    )
-                                                ]
-                                            )
-                                        with ir.InsertionPoint(if_ref.else_block):
-                                            scf.yield_([reach_box])
-                                        reach_l = if_ref.results[0]
-                                        ry_h = _mlir_rect_reach(ey_l, 1.5)
-                                        dy_c = arith.subf(my_l, w_cy_c)
-                                        c2_f = arith.constant(f32, 2.0)
-                                        rt_l = arith.andi(
-                                            arith.andi(reach_l, top_step_ok),
-                                            arith.cmpf(
-                                                arith.CmpFPredicate.OLE,
-                                                _ptx_abs(arith.addf(dy_c, c2_f)),
-                                                ry_h,
-                                            ),
-                                        )
-                                        rb_l = arith.andi(
-                                            arith.andi(reach_l, bot_step_ok),
-                                            arith.cmpf(
-                                                arith.CmpFPredicate.OLE,
-                                                _ptx_abs(arith.subf(dy_c, c2_f)),
-                                                ry_h,
-                                            ),
-                                        )
+                                        rt_l = arith.andi(top_hit, top_step_ok)
+                                        rb_l = arith.andi(bot_hit, bot_step_ok)
                                     elif use_aos:
                                         assert b_aos is not None
                                         sb_l = _smem_addr_u32(
@@ -1644,7 +1559,7 @@ def _backward_3dgs_pallas_fused(
                                         c1_l = _ptx_ld_shared_f32(sa_l, 3 * chunk_sz * 4)
                                         c2_l = _ptx_ld_shared_f32(sa_l, 4 * chunk_sz * 4)
                                         op_l = _ptx_ld_shared_f32(sa_l, 5 * chunk_sz * 4)
-                                    if ext_slot is None:
+                                    if cull_slot is None:
                                         reach_l = _mlir_reaches_rect(
                                             mx_l,
                                             my_l,
@@ -1712,16 +1627,9 @@ def _backward_3dgs_pallas_fused(
                                     list(k_after.arguments[4 + back_dim :]),
                                 ]
                                 step_k = arith.subi(base_step, k_i32)
-                                pair_tys = [i1, *in_tys, *([f32] * n_fields)]
-                                if_pair = scf.IfOp(
-                                    # Both pixels already check their own last step below.
-                                    c1_i1
-                                    if scalar_back
-                                    else arith.cmpi(arith.CmpIPredicate.sle, step_k, my_pair_max),
-                                    pair_tys,
-                                    has_else=True,
-                                )
-                                with ir.InsertionPoint(if_pair.then_block):
+
+                                def _eval_pair():
+                                    # Both pixels check their own last step below.
                                     if use_aos:
                                         assert b_aos_c is not None
                                         sb_k = _smem_addr_u32(
@@ -1759,6 +1667,7 @@ def _backward_3dgs_pallas_fused(
                                     pair_rgb = _ld_cols() if scalar_back else None
                                     dx = arith.subf(mx, px_f)
                                     half_c0 = arith.mulf(c05_f32, c0_attr)
+                                    half_c2 = arith.mulf(c05_f32, c2_attr)
                                     dy0 = arith.subf(my, py0_f)
 
                                     any_p = c0_i1
@@ -1782,7 +1691,7 @@ def _backward_3dgs_pallas_fused(
                                                 else arith.subf(dy0, arith.constant(f32, 4.0))
                                             )
                                             half_tyy = arith.mulf(
-                                                arith.mulf(c05_f32, c2_attr),
+                                                half_c2,
                                                 arith.mulf(dy_p, dy_p),
                                             )
                                             c1_dy = arith.mulf(c1_attr, dy_p)
@@ -1817,16 +1726,8 @@ def _backward_3dgs_pallas_fused(
                                                     pair_rgb if pair_rgb is not None else _ld_cols()
                                                 )
                                                 one_minus_a = arith.subf(c1_f32, a_p)
-                                                denom = arith.select(
-                                                    arith.cmpf(
-                                                        arith.CmpFPredicate.OGT,
-                                                        c_min_oma,
-                                                        one_minus_a,
-                                                    ),
-                                                    c_min_oma,
-                                                    one_minus_a,
-                                                )
-                                                ra = _ptx_rcp_approx(denom)
+                                                # MAX_ALPHA = 0.99 keeps this denominator well above MIN_ONE_MINUS_ALPHA.
+                                                ra = _ptx_rcp_approx(one_minus_a)
                                                 t_prev = arith.mulf(cur_t, ra)
                                                 fac = arith.mulf(a_p, t_prev)
                                                 if scalar_back:
@@ -1862,9 +1763,7 @@ def _backward_3dgs_pallas_fused(
                                                     c_max_alpha,
                                                 )
                                                 va_m = arith.select(unclamped, va_term, c0_f32)
-                                                v_sigma = arith.mulf(
-                                                    cm1_f32, arith.mulf(ra_p, va_m)
-                                                )
+                                                v_sigma = arith.negf(arith.mulf(ra_p, va_m))
                                                 vx = arith.mulf(v_sigma, dx)
                                                 vy = arith.mulf(v_sigma, dy_p)
                                                 if compute_absgrad:
@@ -1981,43 +1880,16 @@ def _backward_3dgs_pallas_fused(
                                         t_pair[p] = pr[1]
                                         b_pair[p] = pr[2 : 2 + back_dim]
                                         grads = pr[2 + back_dim :]
-                                    scf.yield_(
-                                        [
-                                            any_p,
-                                            t_pair[0],
-                                            t_pair[1],
-                                            *b_pair[0],
-                                            *b_pair[1],
-                                            *grads,
-                                        ]
-                                    )
-                                with ir.InsertionPoint(if_pair.else_block):
-                                    scf.yield_(
-                                        [
-                                            c0_i1,
-                                            cur_ts[0],
-                                            cur_ts[1],
-                                            *cur_bufs[0],
-                                            *cur_bufs[1],
-                                            *([c0_f32] * n_fields),
-                                        ]
-                                    )
-                                p_out = list(if_pair.results)
-                                any_p_w = p_out[0]
-                                t0_out = p_out[1]
-                                t1_out = p_out[2]
-                                b0_out = p_out[3 : 3 + back_dim]
-                                b1_out = p_out[3 + back_dim : 3 + 2 * back_dim]
-                                grads_out = p_out[3 + 2 * back_dim :]
+                                    return any_p, *t_pair, *b_pair, grads
+
+                                any_p_w, t0_out, t1_out, b0_out, b1_out, grads_out = _eval_pair()
 
                                 if scalar_back:
-                                    row = arith.addi(
+                                    row_base = _smem_addr_u32(
+                                        b_grad,
                                         arith.muli(k_i32, arith.constant(i32, 4 * grad_stride)),
-                                        warp,
                                     )
-                                    _store_rgb_warp_grads(
-                                        grads_out, lane, _smem_addr_u32(b_grad, row)
-                                    )
+                                    _store_rgb_warp_grads(grads_out, lane, row_base, warp)
                                 else:
                                     _mlir_warp_reduce_store_packed(
                                         any_p_w,
@@ -2114,10 +1986,11 @@ def _backward_3dgs_pallas_fused(
 
                                     def _sum_4w(f_idx: int) -> ir.Value:
                                         if scalar_back:
-                                            # One aligned load; retain the order ((w0+w1)+w2)+w3.
-                                            # Each (warp, lane) owns its fields during flush, so
-                                            # re-zero in place before the chunk-end AoS barrier.
-                                            acc, *rest = _ptx_ld_shared_v4_f32(sg_lane, f_idx * 16)
+                                            # One aligned load; retain the exact ((w0+w1)+w2)+w3
+                                            # order (fields >= 8 rotate warp slots by +1 mod 4).
+                                            v0, v1, v2, v3 = _ptx_ld_shared_v4_f32(
+                                                sg_lane, f_idx * 16
+                                            )
                                             _ptx_st_shared_v4_f32(
                                                 c0_f32,
                                                 c0_f32,
@@ -2126,7 +1999,11 @@ def _backward_3dgs_pallas_fused(
                                                 sg_lane,
                                                 f_idx * 16,
                                             )
-                                            for v in rest:
+                                            order = (
+                                                (v1, v2, v3, v0) if f_idx >= 8 else (v0, v1, v2, v3)
+                                            )
+                                            acc = order[0]
+                                            for v in order[1:]:
                                                 acc = arith.addf(acc, v)
                                             return acc
                                         acc_v = arith.select(
@@ -2523,7 +2400,7 @@ def _forward_3dgs_pallas_fused(
     n_ck_ch = 1 + cdim
     n_attr = 6 + cdim
     n_vecs = aos_stride // 4
-    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride) if use_aos else None
+    cull_slot = _aos_cull_slot_3dgs(cdim, aos_stride) if use_aos else None
     has_to = tile_order_1d is not None
     n_ro = 11 if has_to else 10
     n_alias = 1 if use_split else 0
@@ -2618,7 +2495,7 @@ def _forward_3dgs_pallas_fused(
             c0_f32 = arith.constant(f32, 0.0)
             c05_f32 = arith.constant(f32, 0.5)
             c1_f32 = arith.constant(f32, 1.0)
-            c_neg_half_log2e = arith.constant(f32, float(0.5 * _NEG_LOG2E))
+            c_neg_log2e = arith.constant(f32, float(_NEG_LOG2E))
             c_max_alpha = arith.constant(f32, float(MAX_ALPHA))
             c_alpha_thr = arith.constant(f32, float(ALPHA_THRESHOLD))
             c_t_thr = arith.constant(f32, float(TRANSMITTANCE_THRESHOLD))
@@ -2628,7 +2505,7 @@ def _forward_3dgs_pallas_fused(
             tx = arith.remui(tile_local, arith.constant(i32, tw))
 
             # 8 warps of 8x4, each split into left/right 4x4 half-warps (lanes 0..15 / 16..31)
-            # so both half-warps consume independent 4x4 Gaussian streams in lockstep.
+            # with a separate visibility mask for each half-warp.
             wx_base = arith.addi(
                 arith.muli(tx, arith.constant(i32, 16)),
                 arith.muli(arith.andi(warp, c1_i32), arith.constant(i32, 8)),
@@ -2723,18 +2600,13 @@ def _forward_3dgs_pallas_fused(
 
                     def _issue_fwd_aos_chunk(buf_off: ir.Value, rel_base_v: ir.Value) -> None:
                         assert b_aos_f is not None
-                        # 8 warps split into 2 x 4-warp halves: warps 0..3 load 0..31, warps 4..7 load 32..63!
-                        half_w = arith.shrui(warp, arith.constant(i32, 2))
-                        vec_w = arith.andi(warp, arith.constant(i32, 3))
-                        if_vecs = scf.IfOp(
-                            arith.cmpi(arith.CmpIPredicate.slt, vec_w, arith.constant(i32, n_vecs))
-                        )
-                        with ir.InsertionPoint(if_vecs.then_block):
+                        # One lane issues all 16-byte copies for one Gaussian.
+                        load = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tid_i32, c_chunk_i32))
+                        with ir.InsertionPoint(load.then_block):
                             start_s = _ptx_ld_shared_i32(b_meta_f, 12)
                             end_rel_s = _ptx_ld_shared_i32(b_meta_f, 16)
                             b_idx_s = _ptx_ld_shared_i32(b_meta_f, 24)
-                            local_k = arith.addi(arith.shli(half_w, arith.constant(i32, 5)), lane)
-                            rel_pos = arith.addi(rel_base_v, local_k)
+                            rel_pos = arith.addi(rel_base_v, tid_i32)
                             p_valid = arith.cmpi(arith.CmpIPredicate.slt, rel_pos, end_rel_s)
                             if_pv = scf.IfOp(p_valid, [i32], has_else=True)
                             with ir.InsertionPoint(if_pv.then_block):
@@ -2745,27 +2617,19 @@ def _forward_3dgs_pallas_fused(
                             with ir.InsertionPoint(if_pv.else_block):
                                 scf.yield_([cm1_i32])
                             p_gid = if_pv.results[0]
-                            s_idx_off = arith.addi(buf_off, local_k)
-                            if_v0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, vec_w, c0_i32))
-                            with ir.InsertionPoint(if_v0.then_block):
-                                _ptx_st_shared_i32(p_gid, _smem_addr_u32(b_idx_s, s_idx_off))
-                                scf.yield_([])
+                            s_idx_off = arith.addi(buf_off, tid_i32)
+                            _ptx_st_shared_i32(p_gid, _smem_addr_u32(b_idx_s, s_idx_off))
                             if_pg = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, p_gid, c0_i32))
                             with ir.InsertionPoint(if_pg.then_block):
                                 s_aos_u32 = _smem_addr_u32(
-                                    b_aos_f,
-                                    arith.addi(
-                                        arith.muli(s_idx_off, arith.constant(i32, aos_stride)),
-                                        arith.shli(vec_w, arith.constant(i32, 2)),
-                                    ),
+                                    b_aos_f, arith.muli(s_idx_off, arith.constant(i32, aos_stride))
                                 )
-                                g_off_i64 = arith.addi(
-                                    arith.muli(
-                                        arith.extsi(i64, p_gid), arith.constant(i64, aos_stride)
-                                    ),
-                                    arith.extsi(i64, arith.shli(vec_w, arith.constant(i32, 2))),
+                                g_base = arith.muli(
+                                    arith.extsi(i64, p_gid), arith.constant(i64, aos_stride)
                                 )
-                                _ptx_cp_async_16_u32(s_aos_u32, packed_ir, g_off_i64)
+                                for v in range(n_vecs):
+                                    g_off = arith.addi(g_base, arith.constant(i64, 4 * v))
+                                    _ptx_cp_async_16_u32(s_aos_u32, packed_ir, g_off, v * 16)
                                 scf.yield_([])
                             scf.yield_([])
                         _ptx_cp_async_commit()
@@ -2993,71 +2857,13 @@ def _forward_3dgs_pallas_fused(
                                 with ir.InsertionPoint(if_gl.then_block):
                                     w_cx_c = _ptx_ld_shared_f32(_smem_addr_u32(b_meta_f, warp), 32)
                                     w_cy_c = _ptx_ld_shared_f32(_smem_addr_u32(b_meta_f, warp), 64)
-                                    if ext_slot is not None:
+                                    if cull_slot is not None:
                                         assert b_aos_f is not None
                                         sb_l_u32 = _smem_addr_u32(
                                             b_aos_f, arith.muli(slot_l_i32, c_aos_str_i32)
                                         )
-                                        mx_l, my_l = _ptx_ld_shared_v2_f32(sb_l_u32, 0)
-                                        ex_l, ey_l = _ptx_ld_shared_v2_f32(sb_l_u32, ext_slot * 4)
-                                        reach_box = _mlir_reaches_rect_ext(
-                                            mx_l, my_l, ex_l, ey_l, w_cx_c, w_cy_c, 3.5, 1.5
-                                        )
-                                        outside_box = arith.ori(
-                                            arith.cmpf(
-                                                arith.CmpFPredicate.OGT,
-                                                _ptx_abs(arith.subf(mx_l, w_cx_c)),
-                                                arith.constant(f32, 3.5),
-                                            ),
-                                            arith.cmpf(
-                                                arith.CmpFPredicate.OGT,
-                                                _ptx_abs(arith.subf(my_l, w_cy_c)),
-                                                arith.constant(f32, 1.5),
-                                            ),
-                                        )
-                                        if_ref = scf.IfOp(
-                                            arith.andi(reach_box, outside_box), [i1], has_else=True
-                                        )
-                                        with ir.InsertionPoint(if_ref.then_block):
-                                            c0_r, c1_r = _ptx_ld_shared_v2_f32(sb_l_u32, 8)
-                                            c2_r, op_r = _ptx_ld_shared_v2_f32(sb_l_u32, 16)
-                                            scf.yield_(
-                                                [
-                                                    _mlir_ellipse_refine_rect(
-                                                        mx_l,
-                                                        my_l,
-                                                        c0_r,
-                                                        c1_r,
-                                                        c2_r,
-                                                        op_r,
-                                                        w_cx_c,
-                                                        w_cy_c,
-                                                        3.5,
-                                                        1.5,
-                                                    )
-                                                ]
-                                            )
-                                        with ir.InsertionPoint(if_ref.else_block):
-                                            scf.yield_([reach_box])
-                                        reach_l = if_ref.results[0]
-                                        rx_hw = _mlir_rect_reach(ex_l, 1.5)
-                                        dx_c = arith.subf(mx_l, w_cx_c)
-                                        c2_f = arith.constant(f32, 2.0)
-                                        rl_l = arith.andi(
-                                            reach_l,
-                                            arith.cmpf(
-                                                arith.CmpFPredicate.OLE,
-                                                _ptx_abs(arith.addf(dx_c, c2_f)),
-                                                rx_hw,
-                                            ),
-                                        )
-                                        rr_l = arith.andi(
-                                            reach_l,
-                                            arith.cmpf(
-                                                arith.CmpFPredicate.OLE,
-                                                _ptx_abs(arith.subf(dx_c, c2_f)),
-                                                rx_hw,
-                                            ),
+                                        rl_l, rr_l = _mlir_subtile_hits(
+                                            sb_l_u32, cull_slot, w_cx_c, w_cy_c, split_x=True
                                         )
                                     elif use_aos:
                                         assert b_aos_f is not None
@@ -3075,7 +2881,7 @@ def _forward_3dgs_pallas_fused(
                                         c1_l = _ptx_ld_shared_f32(sa_l_u32, 3 * chunk_sz * 4)
                                         c2_l = _ptx_ld_shared_f32(sa_l_u32, 4 * chunk_sz * 4)
                                         op_l = _ptx_ld_shared_f32(sa_l_u32, 5 * chunk_sz * 4)
-                                    if ext_slot is None:
+                                    if cull_slot is None:
                                         reach_l = _mlir_reaches_rect(
                                             mx_l,
                                             my_l,
@@ -3139,17 +2945,14 @@ def _forward_3dgs_pallas_fused(
                                     my_act = arith.andi(
                                         ka, arith.cmpi(arith.CmpIPredicate.ne, m_cur, c0_i32)
                                     )
-                                    scf.condition(
-                                        _ptx_vote_any(my_act),
-                                        list(k_before.arguments),
-                                    )
+                                    # No warp collectives in the loop. Each pixel can stop
+                                    # at its own transmittance cutoff or an empty mask.
+                                    scf.condition(my_act, list(k_before.arguments))
                                 k_after = k_loop.after.blocks.append(*k_tys)
                                 with ir.InsertionPoint(k_after):
                                     m_v = k_after.arguments[0]
-                                    has_k = arith.cmpi(arith.CmpIPredicate.ne, m_v, c0_i32)
-                                    k_rel = arith.select(has_k, _ptx_clz(_ptx_brev(m_v)), c0_i32)
+                                    k_rel = _ptx_clz(_ptx_brev(m_v))
                                     next_m = arith.andi(m_v, arith.subi(m_v, c1_i32))
-                                    cur_alive = k_after.arguments[1]
                                     cur_t = k_after.arguments[2]
                                     cur_last = k_after.arguments[3]
                                     cur_acc = list(k_after.arguments[4 : 4 + cdim])
@@ -3183,21 +2986,26 @@ def _forward_3dgs_pallas_fused(
                                                 sa_k_u32, (6 + c_i) * chunk_sz * 4
                                             )
 
+                                    cols = [_ld_col(c) for c in range(cdim)] if cdim == 3 else None
                                     dx = arith.subf(mx_k, px_f)
                                     dy = arith.subf(my_k, py_f)
-                                    c1_dy = arith.mulf(c1_attr, dy)
-                                    q_x = arith.addf(math_d.fma(c0_attr, dx, c1_dy), c1_dy)
-                                    q2 = math_d.fma(
-                                        q_x, dx, arith.mulf(c2_attr, arith.mulf(dy, dy))
+                                    q_diag = math_d.fma(
+                                        c0_attr,
+                                        arith.mulf(dx, dx),
+                                        arith.mulf(c2_attr, arith.mulf(dy, dy)),
                                     )
-                                    ok_p = arith.andi(
-                                        arith.andi(cur_alive, has_k),
-                                        arith.cmpf(arith.CmpFPredicate.OGE, q2, c0_f32),
+                                    sig_p = math_d.fma(
+                                        c1_attr, arith.mulf(dx, dy), arith.mulf(c05_f32, q_diag)
                                     )
+                                    ok_p = arith.cmpf(arith.CmpFPredicate.OGE, sig_p, c0_f32)
                                     ra_p = arith.mulf(
-                                        op_attr, _ptx_ex2_approx(arith.mulf(c_neg_half_log2e, q2))
+                                        op_attr, _ptx_ex2_approx(arith.mulf(c_neg_log2e, sig_p))
                                     )
-                                    a_p = arith.minnumf(ra_p, c_max_alpha)
+                                    a_p = arith.select(
+                                        arith.cmpf(arith.CmpFPredicate.OLT, ra_p, c_max_alpha),
+                                        ra_p,
+                                        c_max_alpha,
+                                    )
                                     hit_p = arith.andi(
                                         ok_p, arith.cmpf(arith.CmpFPredicate.OGE, a_p, c_alpha_thr)
                                     )
@@ -3206,11 +3014,15 @@ def _forward_3dgs_pallas_fused(
                                     keep_p = arith.andi(
                                         hit_p, arith.cmpf(arith.CmpFPredicate.OGT, next_t, c_t_thr)
                                     )
-                                    n_alive = arith.select(hit_p, keep_p, cur_alive)
+                                    n_alive = arith.select(hit_p, keep_p, arith.constant(i1, 1))
                                     if_keep = scf.IfOp(keep_p, ep_tys, has_else=True)
                                     with ir.InsertionPoint(if_keep.then_block):
                                         new_acc = [
-                                            math_d.fma(fac, _ld_col(c), cur_acc[c])
+                                            math_d.fma(
+                                                fac,
+                                                cols[c] if cols is not None else _ld_col(c),
+                                                cur_acc[c],
+                                            )
                                             for c in range(cdim)
                                         ]
                                         cur_step = arith.addi(rel_h, k_rel)
@@ -3452,7 +3264,7 @@ def _mlir_load_3dgs_t8_lane(
     cdim: int,
     use_aos: bool,
     aos_stride: int,
-    ext_slot: int | None,
+    cull_slot: int | None,
     gid_slot: int | None,
 ) -> tuple[ir.Value, ir.Value, list[ir.Value]]:
     """Load one Gaussian per warp lane (zero SMEM) and test reachability against its 8x8 tile."""
@@ -3476,7 +3288,7 @@ def _mlir_load_3dgs_t8_lane(
             if use_aos:
                 need = max(
                     n_attr,
-                    (ext_slot + 2) if ext_slot is not None else 0,
+                    (cull_slot + 2) if cull_slot is not None else 0,
                     (gid_slot + 1) if gid_slot is not None else 0,
                 )
                 n_v4 = (need + 3) // 4
@@ -3487,9 +3299,9 @@ def _mlir_load_3dgs_t8_lane(
                     raw.extend(_ptx_ld_global_v4_f32(packed_ir, off64))
                 attrs = raw[:n_attr]
                 out_gid = arith.bitcast(i32, raw[gid_slot]) if gid_slot is not None else gid_l
-                if ext_slot is not None:
+                if cull_slot is not None:
                     reach = _mlir_reaches_rect_ext(
-                        attrs[0], attrs[1], raw[ext_slot], raw[ext_slot + 1], w_cx, w_cy, 3.5, 3.5
+                        attrs[0], attrs[1], raw[cull_slot], raw[cull_slot + 1], w_cx, w_cy, 3.5, 3.5
                     )
                 else:
                     reach = _mlir_reaches_rect(
@@ -3567,7 +3379,7 @@ def _forward_3dgs_pallas_t8(
     num_tiles_per_img = tw * th
     total_tiles = n_imgs * num_tiles_per_img
     num_groups = (total_tiles + 3) // 4
-    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride) if use_aos else None
+    cull_slot = _aos_cull_slot_3dgs(cdim, aos_stride) if use_aos else None
 
     def kernel(*k_args):
         ro_refs = k_args[:10]
@@ -3718,7 +3530,7 @@ def _forward_3dgs_pallas_t8(
                             cdim=cdim,
                             use_aos=use_aos,
                             aos_stride=aos_stride,
-                            ext_slot=ext_slot,
+                            cull_slot=cull_slot,
                             gid_slot=None,
                         )
                         hit_mask0 = _ptx_vote_ballot(reach_l)
@@ -3917,7 +3729,7 @@ def _backward_3dgs_pallas_t8(
     num_tiles_per_img = tw * th
     total_tiles = n_imgs * num_tiles_per_img
     num_groups = (total_tiles + 3) // 4
-    ext_slot = _aos_cull_ext_slot_3dgs(cdim, aos_stride) if use_aos else None
+    cull_slot = _aos_cull_slot_3dgs(cdim, aos_stride) if use_aos else None
     n_ro = 13
     n_grad_bufs = len(zero_sizes)
     n_fields = 6 + cdim + (2 if compute_absgrad else 0)
@@ -4170,7 +3982,7 @@ def _backward_3dgs_pallas_t8(
                             cdim=cdim,
                             use_aos=use_aos,
                             aos_stride=aos_stride,
-                            ext_slot=ext_slot,
+                            cull_slot=cull_slot,
                             gid_slot=gid_slot,
                         )
                         hit_mask0 = _ptx_vote_ballot(reach_l)
@@ -5365,6 +5177,7 @@ def _rast3d_pallas_op(
             m_count=m_count,
             cdim=cdim,
             aos_stride=aos_stride,
+            tile_size=tile_size,
             radii_1d=rad_a if has_radii else None,
         )
     total_tiles = n_imgs * tw * th
@@ -5486,6 +5299,7 @@ def _rast3d_pallas_fwd(
             m_count=m_count,
             cdim=cdim,
             aos_stride=aos_stride,
+            tile_size=tile_size,
             radii_1d=rad_v if has_radii else None,
         )
     total_tiles = n_imgs * tw * th
@@ -5819,6 +5633,7 @@ def rasterize_3dgs_pallas(
             m_count=M,
             cdim=D,
             aos_stride=aos_stride_req,
+            tile_size=tile_size,
             vis_order_1d=compact_vis[0].astype(jnp.int32).reshape(-1),
             vis_count_1d=jnp.asarray(compact_vis[1], dtype=jnp.int32).reshape(1),
             gid_slot=_aos_gid_slot_3dgs(D, aos_stride_req),

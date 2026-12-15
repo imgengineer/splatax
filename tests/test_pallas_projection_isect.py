@@ -291,8 +291,37 @@ def test_trainer_visible_only_projection(monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("clamp_rgb", [False, True])
+def test_masked_sh3_rgb_matches_coalesced(clamp_rgb):
+    """Preserve FMA order, the masked output and the partial last block."""
+    from splatax.pallas.sh import _sh_rgb3_masked_pallas, spherical_harmonics_pallas
+
+    n = 269
+    xyz, _, _, _, coeffs, vm, _, _ = _make_scene(seed=806, n=n, c=1)
+    xyz = xyz.at[-1].set(0.0)  # zero-length view direction
+    coeffs = coeffs.at[::2, 0, 0].set(-4.0)
+    radii = jnp.ones((n, 2), jnp.int32).at[:32].set(0)
+    radii = radii.at[32:64:2, 0].set(-1).at[64:96:3, 1].set(0)
+    expected = spherical_harmonics_pallas(
+        3, xyz, vm, coeffs, masks=jnp.all(radii > 0, axis=1)[None], clamp_rgb=clamp_rgb
+    )
+    got = _sh_rgb3_masked_pallas(
+        xyz.reshape(-1),
+        vm.reshape(-1),
+        coeffs.reshape(-1),
+        radii.reshape(-1),
+        n,
+        clamp_rgb,
+        inline_vm=True,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint32), np.asarray(expected).reshape(-1).view(np.uint32)
+    )
+
+
+@pytest.mark.gpu
 def test_trainer_compact_sh3_records():
-    """Every live AoS field must match separate SH + packing, including gid and cull extents."""
+    """Every live AoS field must match separate SH + packing, including gid and the culling limit."""
     from splatax.pallas.rasterize import _pack_aos_3dgs_pallas
 
     n = 269
@@ -705,6 +734,45 @@ def test_pallas_radix_sort_all_bit_widths():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("tw,th,capacity", [(4, 4, 8193 * 16 + 3), (39, 35, 17 * 39 * 35 + 7)])
+def test_isect_large_footprint_queue(tw, th, capacity):
+    """Check repeated queue strides, partial scanline groups and a clipped last footprint."""
+    from splatax.pallas.isect import isect_tiles_pallas
+
+    n = 8193
+    # Every ellipse covers the whole grid, including its corners.
+    xy = jnp.zeros((1, n, 2), jnp.float32)
+    radii = jnp.full((1, n, 2), 4096, jnp.int32)
+    conics = jnp.broadcast_to(jnp.array([1e-6, 0.0, 1e-6], jnp.float32), (1, n, 3))
+    ones = jnp.ones((1, n), jnp.float32)
+    counts, keys, ids, pc, required = isect_tiles_pallas(
+        xy,
+        radii,
+        ones,
+        16,
+        tw,
+        th,
+        sort=False,
+        conics=conics,
+        opacities=ones,
+        max_isects=capacity,
+        return_required=True,
+    )
+    area = tw * th
+    size = min(capacity, n * area)
+    np.testing.assert_array_equal(counts, area)
+    assert int(pc[0]) == size and int(required[0]) == n * area
+    # The short axis is traversed first, with x winning ties.
+    tiles = np.arange(area).reshape(th, tw)
+    order = (tiles.T if tw <= th else tiles).ravel()
+    slots = np.arange(size)
+    np.testing.assert_array_equal(keys[:size], order[slots % area])
+    np.testing.assert_array_equal(ids[:size], slots // area)
+    np.testing.assert_array_equal(keys[size:], np.uint32(0xFFFFFFFF))
+    np.testing.assert_array_equal(ids[size:], -1)
+
+
+@pytest.mark.gpu
 def test_isect_inline_footprint_parity(monkeypatch):
     """3x3 inline tile-footprint encoding, SMEM coalesced emit, and iota radix sort must be bit-exact."""
     from splatax.pallas import isect
@@ -715,7 +783,7 @@ def test_isect_inline_footprint_parity(monkeypatch):
     tw, th = (w_px + ts - 1) // ts, (h_px + ts - 1) // ts
 
     # Mix invisible (cnt=0), tiny 1x1, elongated horizontal/vertical 1x2..3x3 (both is_y=True/False),
-    # medium (10..31 tiles, Phase A fallback), and huge (>=32 tiles, Phase B warp-coop fallback).
+    # non-inline per-thread footprints and larger cooperative footprints.
     m2d = rng.uniform(0.0, 1.0, (1, n, 2)).astype(np.float32)
     m2d[..., 0] *= w_px
     m2d[..., 1] *= h_px
@@ -770,10 +838,11 @@ def test_isect_inline_footprint_parity(monkeypatch):
         np.testing.assert_array_equal(np.asarray(pc_i), np.asarray(pc_r))
         pc = int(pc_i[0])
         assert pc > 0
-        # Verify coverage of small (<=9), medium (10..31), and huge (>=32) Gaussians
+        # Cover inline masks, both sides of the 16-pair cutoff, and longer spans.
         cnt_np = np.asarray(cnt_i).reshape(-1)
         assert (cnt_np == 0).any() and ((cnt_np >= 1) & (cnt_np <= 9)).any()
-        assert ((cnt_np >= 10) & (cnt_np < 32)).any() and (cnt_np >= 32).any()
+        assert ((cnt_np >= 10) & (cnt_np < 16)).any()
+        assert ((cnt_np >= 16) & (cnt_np < 32)).any() and (cnt_np >= 32).any()
         np.testing.assert_array_equal(np.asarray(keys_i[:pc]), np.asarray(keys_r[:pc]))
         np.testing.assert_array_equal(np.asarray(fids_i[:pc]), np.asarray(fids_r[:pc]))
         if compact_vis:
@@ -1044,6 +1113,29 @@ def test_fused_projection_3dgs_count_tiles_parity():
 
 
 @pytest.mark.gpu
+def test_isect_block_scan_partial_and_reused_scratch():
+    """Exercise the carry and shared-memory reuse across 1024-block scan iterations."""
+    from splatax.pallas.isect import _scan_block_sums_pallas
+
+    chunk = 2048
+    n_blocks = 2051
+    rng = np.random.default_rng(448)
+    sums = rng.integers(0, 100_000, n_blocks + 1, dtype=np.int32)
+    sums[::3] = 0
+    expected = np.r_[np.int32(0), np.cumsum(sums[:-1], dtype=np.int32)]
+
+    @jax.jit
+    def scan(x, n):
+        return _scan_block_sums_pallas(x, n, n_blocks * chunk, chunk)
+
+    for blocks in (0, 1, 127, 128, 129, 1023, 1024, 1025, n_blocks):
+        active = max(0, blocks * chunk - 7)
+        prefix, total = scan(jnp.asarray(sums), jnp.array([active], dtype=jnp.int32))
+        np.testing.assert_array_equal(np.asarray(prefix)[: blocks + 1], expected[: blocks + 1])
+        assert int(total) == expected[blocks]
+
+
+@pytest.mark.gpu
 def test_isect_radix_sort_packed_ranks_and_implicit_iota_parity():
     """Packed 8-bit ranks and Pass-0 implicit iota match stable lexsort on OneSweep & standard paths."""
     from splatax.pallas.isect import (
@@ -1058,6 +1150,7 @@ def test_isect_radix_sort_packed_ranks_and_implicit_iota_parity():
         keys_np[:n_items] = rng.integers(0, 1 << 31, size=n_items, dtype=np.uint32)
         # Inject duplicate keys to verify strict stability across 8-bit rank packing.
         keys_np[: min(64, n_items)] = keys_np[0]
+        keys_np[:n_items:31] = keys_np[0]
         vals_np[:n_items] = rng.integers(0, 100_000, size=n_items, dtype=np.int32)
 
         order_exp = np.argsort(keys_np[:n_items], kind="stable")
@@ -1086,10 +1179,17 @@ def test_isect_radix_sort_packed_ranks_and_implicit_iota_parity():
         np.testing.assert_array_equal(np.asarray(ok2)[:n_items], ref_k)
         np.testing.assert_array_equal(np.asarray(ov2)[:n_items], ref_iota)
 
-        # 2. Non-OneSweep 8-bit radix sort with packed ranks (explicit and implicit iota).
+        # Three or more passes always dispatch to OneSweep. Use two 8-bit passes
+        # on tile keys to exercise the standard histogram / scan / scatter path.
+        tile_keys = keys_np.astype(np.uint16)
+        order_exp = np.argsort(tile_keys[:n_items], kind="stable")
+        ref_k = tile_keys[:n_items][order_exp]
+        ref_v = vals_np[:n_items][order_exp]
+        ref_iota = order_exp.astype(np.int32)
+        keys_j = jnp.asarray(tile_keys)
         sk1, sv1 = jax.jit(
             lambda k, v, p: _radix_sort_pairs_pallas(
-                k, v, p, n_alloc, 1 << 31, force_passes=(4, 8), implicit_iota_vals=False
+                k, v, p, n_alloc, 1 << 16, implicit_iota_vals=False
             )
         )(keys_j, vals_j, pc_j)
         np.testing.assert_array_equal(np.asarray(sk1)[:n_items], ref_k)
@@ -1097,7 +1197,7 @@ def test_isect_radix_sort_packed_ranks_and_implicit_iota_parity():
 
         sk2, sv2 = jax.jit(
             lambda k, v, p: _radix_sort_pairs_pallas(
-                k, v, p, n_alloc, 1 << 31, force_passes=(4, 8), implicit_iota_vals=True
+                k, v, p, n_alloc, 1 << 16, implicit_iota_vals=True
             )
         )(keys_j, vals_j, pc_j)
         np.testing.assert_array_equal(np.asarray(sk2)[:n_items], ref_k)

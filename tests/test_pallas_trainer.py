@@ -284,7 +284,7 @@ def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
     n_act_arr = jnp.array([n_act], dtype=jnp.int32)
     lrs = jnp.array([1.6e-4, 5e-3, 5e-2, 1e-3, 2.5e-3, 1.25e-4], dtype=jnp.float32)
 
-    def _run_tail(fn, sh_colors=None, acts=activations):
+    def _run_tail(fn, sh_colors=None, acts=activations, **kwargs):
         p_o, m_o, v_o, g2_o, cnt_o, rs_o = fn(
             params,
             grads,
@@ -313,6 +313,7 @@ def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
             need_radii_stat=True,
             is_bucketed=True,
             sh_colors=sh_colors,
+            **kwargs,
         )
         for k in range(6):
             np.testing.assert_array_equal(np.asarray(p_o[k][n_act:]), np.asarray(params[k][n_act:]))
@@ -341,6 +342,20 @@ def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
         recomputed = _run_tail(adam.selective_adam_trainer_tail_pallas, colors, (None, None))
         for x, y in zip(jax.tree.leaves(recomputed), jax.tree.leaves(streaming), strict=True):
             np.testing.assert_array_equal(x, y)
+
+    # A zero active degree or a fully clamped CTA must still apply historical moments.
+    for degree, color in ((0, 1.0), (3, 0.0)):
+        p, m, v = _run_tail(
+            adam.selective_adam_trainer_tail_pallas,
+            jnp.full((cap, 3), color, jnp.float32),
+            active_sh_degree=jnp.int32(degree),
+        )
+        visible = np.all(np.asarray(radii) > 0, axis=1) & (np.arange(cap) < n_act)
+        np.testing.assert_allclose(m[5][visible], 0.9 * ms[5][visible], rtol=1e-6)
+        np.testing.assert_allclose(v[5][visible], 0.999 * vs[5][visible], rtol=1e-6)
+        assert np.any(np.asarray(p[5][visible]) != np.asarray(params[5][visible]))
+        for actual, original in zip((p, m, v), (params, ms, vs), strict=True):
+            np.testing.assert_array_equal(actual[5][~visible], original[5][~visible])
 
     # Explicit activations, even if unrelated to params, must still control the chain rule.
     zeros = tuple(jnp.zeros_like(x) for x in activations)
