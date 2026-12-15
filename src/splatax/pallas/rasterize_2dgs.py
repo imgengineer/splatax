@@ -541,7 +541,10 @@ def _pack_aos_2dgs_pallas(
     )(m2d_1d, rt_1d, col_1d, opa_1d, nor_1d, ord_arg, cnt_arg, rad_arg, dep_arg)
 
 
-_BWD_SPLIT_STRIDE: int = 512
+# Length of the fixed Split-K segments (and of the forward split segments). On a 3M-surfel
+# garden state, 256 beat 512 by 0.75% per step and 128 and 1024 were slower; a larger
+# checkpoint cap did not help and costs memory.
+_BWD_SPLIT_STRIDE: int = 256
 _BWD_MAX_CKPTS_CAP: int = 16_384
 _FWD_SPLIT_MIN_LEN_2DGS: int = 1536
 _FWD_SPLIT_MAX_TILES_2DGS: int = 256
