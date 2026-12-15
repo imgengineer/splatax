@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from splatax import (
@@ -103,6 +104,79 @@ def test_2dgs_forward_and_backward(packed, render_mode):
     if not packed:
         assert grads[5].shape == (2, 16, 2)
         assert jnp.all(jnp.isfinite(grads[5]))
+
+
+def _rotated_view_2dgs():
+    """One scene and a world-to-camera rotation about all three axes (scene still in view)."""
+    means, quats, scales, opacities, colors, _, Ks = _make_2dgs_scene(N=16, C=1)
+    a, b = 0.6, 0.15
+    rz = jnp.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
+    rx = jnp.array([[1.0, 0.0, 0.0], [0.0, np.cos(b), -np.sin(b)], [0.0, np.sin(b), np.cos(b)]])
+    viewmats = jnp.eye(4, dtype=jnp.float32).at[:3, :3].set((rz @ rx).astype(jnp.float32))[None]
+    kw = dict(
+        means=means,
+        quats=quats,
+        scales=scales,
+        opacities=opacities,
+        colors=colors,
+        viewmats=viewmats,
+        Ks=Ks,
+        width=32,
+        height=32,
+        sh_degree=1,
+        distloss=True,
+        render_mode="RGB+ED",
+    )
+    return kw, viewmats[0, :3, :3]
+
+
+def test_2dgs_camera_space_normals_and_raw_depth():
+    """The Trainer's flags give camera-space normals and the raw (alpha-weighted) depth."""
+    kw, rot = _rotated_view_2dgs()
+    ref = rasterization_2dgs(**kw)
+    cam = rasterization_2dgs(**kw, _camera_space_normals=True)
+    raw = rasterization_2dgs(**kw, _camera_space_normals=True, _skip_depth_normal=True)
+    to_cam = lambda n: jnp.einsum(  # noqa: E731
+        "ij,...j->...i", rot, n, precision=jax.lax.Precision.HIGHEST
+    )
+    assert float(jnp.max(jnp.abs(ref[2]))) > 0.1
+    np.testing.assert_allclose(cam[2], to_cam(ref[2]), atol=2e-6)
+    np.testing.assert_allclose(cam[3], to_cam(ref[3]), atol=1e-4)
+    np.testing.assert_array_equal(cam[0], ref[0])
+    assert raw[3] is None
+    np.testing.assert_array_equal(raw[0][..., :3], ref[0][..., :3])
+    np.testing.assert_allclose(raw[0][..., 3:], ref[0][..., 3:] * ref[1], rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.gpu
+def test_fused_2dgs_geom_loss_matches_world_space_reference():
+    """The Trainer's fused normal + distortion loss equals the world-space reference loss."""
+    from splatax.pallas.fused_loss import fused_2dgs_geom_loss_pallas
+
+    kw, rot = _rotated_view_2dgs()
+    ref = rasterization_2dgs(**kw)
+    raw = rasterization_2dgs(**kw, _camera_space_normals=True, _skip_depth_normal=True)
+    w_n, w_d = 0.05, 0.01
+    n_depth = jax.lax.stop_gradient(ref[3] * ref[1][0])
+
+    def ref_loss(normals):
+        return w_n * jnp.mean(1.0 - jnp.sum(normals * n_depth, axis=-1)) + w_d * jnp.mean(ref[4])
+
+    def fused_loss(normals):
+        return fused_2dgs_geom_loss_pallas(
+            raw[0], raw[1], normals, raw[4], kw["Ks"], jnp.float32(w_n), jnp.float32(w_d)
+        )
+
+    l_ref, g_ref = jax.value_and_grad(ref_loss)(ref[2])
+    l_fused, g_fused = jax.value_and_grad(fused_loss)(raw[2])
+    np.testing.assert_allclose(l_fused, l_ref, rtol=1e-5)
+    # dL/dn_cam = R dL/dn_world
+    np.testing.assert_allclose(
+        g_fused,
+        jnp.einsum("ij,...j->...i", rot, g_ref, precision=jax.lax.Precision.HIGHEST),
+        rtol=1e-4,
+        atol=1e-9,
+    )
 
 
 def test_2dgs_distloss_finite_difference_grad():

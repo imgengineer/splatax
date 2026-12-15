@@ -42,7 +42,7 @@ from ._ops import (
 )
 from .profile import capture_inputs
 from .trace import trace_function
-from .utils import depth_to_normal
+from .utils import depth_to_normal, depth_to_normal_cam
 
 #: Render modes accepted by :func:`~splatax.rasterization`. ``"RGB"`` renders color, ``"D"``
 #: accumulated depth and ``"ED"`` expected depth, i.e. accumulated depth divided by the
@@ -1851,7 +1851,9 @@ def rasterization_2dgs(
     )
 
     raw_render_colors = render_colors
-    if has_exp_depth:
+    # The Trainer's fused geometry loss reads the raw (alpha-weighted) depth channel and
+    # computes the depth normals itself (``_skip_depth_normal``).
+    if has_exp_depth and not _skip_depth_normal:
         depth_ch = raw_render_colors[..., -1:] / jnp.maximum(render_alphas, 1e-10)
         render_colors = (
             jnp.concatenate([raw_render_colors[..., :-1], depth_ch], axis=-1)
@@ -1859,48 +1861,62 @@ def rasterization_2dgs(
             else depth_ch
         )
 
-    camtoworlds = _analytic_inv_4x4(viewmats)
     render_normals_from_depth = None
-    if has_depth and has_color:
-        if use_pallas_2d and raw_render_colors.dtype == jnp.float32:
-            from .pallas.post_process import depth_to_normal_pallas
-
-            if depth_mode == "median":
-                render_normals_from_depth = depth_to_normal_pallas(render_median, camtoworlds, Ks)
-            else:
-                render_normals_from_depth = depth_to_normal_pallas(
-                    raw_render_colors[..., -1:],
-                    camtoworlds,
-                    Ks,
-                    alphas=render_alphas,
-                    div_alpha=has_exp_depth,
-                )
-        else:
+    if _camera_space_normals:
+        # Camera-space mode (the Trainer with fixed viewmats): R is orthogonal, so
+        # <R n_cam, R n_depth_cam> == <n_cam, n_depth_cam>; skip the world transforms.
+        if has_depth and has_color and not _skip_depth_normal:
             depth_for_norm = render_median if depth_mode == "median" else render_colors[..., -1:]
-            render_normals_from_depth = depth_to_normal(depth_for_norm, camtoworlds, Ks)
-        if render_normals_from_depth.ndim > 3 and render_normals_from_depth.shape[0] == 1:
-            render_normals_from_depth = render_normals_from_depth[0]
+            render_normals_from_depth = depth_to_normal_cam(depth_for_norm, Ks)
+            if render_normals_from_depth.ndim > 3 and render_normals_from_depth.shape[0] == 1:
+                render_normals_from_depth = render_normals_from_depth[0]
+        render_normals = render_normals_cam
+    else:
+        camtoworlds = _analytic_inv_4x4(viewmats)
+        if has_depth and has_color:
+            if use_pallas_2d and raw_render_colors.dtype == jnp.float32:
+                from .pallas.post_process import depth_to_normal_pallas
 
-    # Rotate camera-space rendered normals to world space via elementwise 3x3 matvec
-    # (avoids XLA lowering einsum to padded GEMM kernels in both fwd and bwd).
-    rot_c2w = camtoworlds[..., :3, :3]
-    nx_c = render_normals_cam[..., 0]
-    ny_c = render_normals_cam[..., 1]
-    nz_c = render_normals_cam[..., 2]
-    render_normals = jnp.stack(
-        [
-            rot_c2w[..., 0, 0][..., None, None] * nx_c
-            + rot_c2w[..., 0, 1][..., None, None] * ny_c
-            + rot_c2w[..., 0, 2][..., None, None] * nz_c,
-            rot_c2w[..., 1, 0][..., None, None] * nx_c
-            + rot_c2w[..., 1, 1][..., None, None] * ny_c
-            + rot_c2w[..., 1, 2][..., None, None] * nz_c,
-            rot_c2w[..., 2, 0][..., None, None] * nx_c
-            + rot_c2w[..., 2, 1][..., None, None] * ny_c
-            + rot_c2w[..., 2, 2][..., None, None] * nz_c,
-        ],
-        axis=-1,
-    )
+                if depth_mode == "median":
+                    render_normals_from_depth = depth_to_normal_pallas(
+                        render_median, camtoworlds, Ks
+                    )
+                else:
+                    render_normals_from_depth = depth_to_normal_pallas(
+                        raw_render_colors[..., -1:],
+                        camtoworlds,
+                        Ks,
+                        alphas=render_alphas,
+                        div_alpha=has_exp_depth,
+                    )
+            else:
+                depth_for_norm = (
+                    render_median if depth_mode == "median" else render_colors[..., -1:]
+                )
+                render_normals_from_depth = depth_to_normal(depth_for_norm, camtoworlds, Ks)
+            if render_normals_from_depth.ndim > 3 and render_normals_from_depth.shape[0] == 1:
+                render_normals_from_depth = render_normals_from_depth[0]
+
+        # Rotate camera-space rendered normals to world space via elementwise 3x3 matvec
+        # (avoids XLA lowering einsum to padded GEMM kernels in both fwd and bwd).
+        rot_c2w = camtoworlds[..., :3, :3]
+        nx_c = render_normals_cam[..., 0]
+        ny_c = render_normals_cam[..., 1]
+        nz_c = render_normals_cam[..., 2]
+        render_normals = jnp.stack(
+            [
+                rot_c2w[..., 0, 0][..., None, None] * nx_c
+                + rot_c2w[..., 0, 1][..., None, None] * ny_c
+                + rot_c2w[..., 0, 2][..., None, None] * nz_c,
+                rot_c2w[..., 1, 0][..., None, None] * nx_c
+                + rot_c2w[..., 1, 1][..., None, None] * ny_c
+                + rot_c2w[..., 1, 2][..., None, None] * nz_c,
+                rot_c2w[..., 2, 0][..., None, None] * nx_c
+                + rot_c2w[..., 2, 1][..., None, None] * ny_c
+                + rot_c2w[..., 2, 2][..., None, None] * nz_c,
+            ],
+            axis=-1,
+        )
 
     meta_isect_ids, meta_flatten_ids = _finalize_isect_meta(
         isect_ids,
