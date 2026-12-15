@@ -1754,8 +1754,13 @@ def _emit_tiles_pallas(
     has_ell = bool(use_accutile and ell_m2d_1d is not None)
     has_lp = bool(use_accutile and lp_filter_inv_sq is not None and lp_filter_inv_sq > 0.0)
     # Limit divergent per-thread loops. A separate warp handles each large footprint.
+    # Only the per-entry emitter (2DGS) gains from it (2DGS step -1.7%); on the inline-meta
+    # path (3DGS training and inference) the split made a 1M synthetic inference frame 8-9%
+    # slower and left training unchanged, so that path keeps the single kernel.
     large_min = 16
-    split_big = (not coalesced_emit) and (n_entries >= 4096) and (max_pairs >= 16384)
+    split_big = (
+        (not coalesced_emit) and (not inline_meta) and (n_entries >= 4096) and (max_pairs >= 16384)
+    )
     # The queued spans are disjoint. At most one straddles the arena boundary.
     big_cap = min(n_entries, cdiv(max_pairs, large_min)) if split_big else 1
     vids_in = emit_vis_ids_1d if has_vids else jnp.zeros((1,), dtype=jnp.int32)
