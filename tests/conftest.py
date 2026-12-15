@@ -4,9 +4,14 @@
 """Shared test markers for optional CUDA and CUTLASS coverage."""
 
 import importlib.util
+import os
 
 import jax
 import pytest
+
+# Tests that call the CLIs must not turn on the persistent compilation cache for the rest of the
+# session (it would also write to the user's cache directory).
+os.environ.setdefault("SPLATAX_COMPILATION_CACHE", "0")
 
 
 def pytest_collection_modifyitems(items):

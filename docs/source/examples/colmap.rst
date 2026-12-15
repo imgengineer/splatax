@@ -85,12 +85,12 @@
 ``TrainConfig(use_bucketing=True, bucket_step=1 << 20)``。固定大步长减少换桶和重编译，
 但会增加填充和显存开销；小场景或显存受限时建议保留几何分桶。
 
-同机重复训练可选用 JAX 持久化编译缓存。首次运行仍需编译；缓存目录仅应允许可信用户写入。
-
-.. code-block:: bash
-
-   export JAX_COMPILATION_CACHE_DIR="$HOME/.cache/splatax/jax"
-   export JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0.02
+``splatax-train`` 与 ``examples/benchmarks/eval_m360.py`` 默认把 JAX 持久化编译缓存放在
+``~/.cache/splatax/jax``（``$XDG_CACHE_HOME/splatax/jax``），同机重复训练时直接加载各容量分桶已编译的
+kernel，不再重新编译（garden ``default``：30k 步由 107 s 降至 89 s，前 7k 步由 31 s 降至 17 s）。首次运行
+仍需编译。传入 ``--no-compilation-cache`` 或设置 ``SPLATAX_COMPILATION_CACHE=0`` 可关闭；设置
+``JAX_COMPILATION_CACHE_DIR`` 可改用其他目录。缓存目录仅应允许可信用户写入。在 Python 中训练时，先调用
+:func:`splatax.utils.enable_compilation_cache`。
 
 高阶球谐优化器状态压缩（``--shN-moment-dtype``）
 ------------------------------------------------

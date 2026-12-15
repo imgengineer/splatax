@@ -1043,3 +1043,46 @@ def test_pose_hexplane_init_utils_and_misc(tmp_path):
     assert EndoNeRFDataset(parser, "train")[0]["mask"].shape == (4, 4)
     with pytest.raises(ValueError, match="unknown split"):
         EndoNeRFDataset(parser, "val")
+
+
+def test_enable_compilation_cache(tmp_path, monkeypatch):
+    """The cache goes to a private per-user directory, honors the opt-out and a configured dir."""
+    import os
+    import warnings
+
+    from jax.experimental.compilation_cache import compilation_cache as jax_cc
+
+    keys = ("jax_compilation_cache_dir", "jax_persistent_cache_min_compile_time_secs")
+    saved = {k: getattr(jax.config, k) for k in keys}
+    for env in ("SPLATAX_COMPILATION_CACHE", "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    try:
+        jax.config.update("jax_compilation_cache_dir", None)
+        monkeypatch.setenv("SPLATAX_COMPILATION_CACHE", "off")
+        assert utils.enable_compilation_cache() is None
+        assert jax.config.jax_compilation_cache_dir is None
+        monkeypatch.delenv("SPLATAX_COMPILATION_CACHE")
+
+        path = utils.enable_compilation_cache()
+        assert path == str(tmp_path / "xdg" / "splatax" / "jax")
+        assert jax.config.jax_compilation_cache_dir == path
+        assert os.stat(path).st_mode & 0o777 == 0o700
+        assert jax.config.jax_persistent_cache_min_compile_time_secs == 0.02
+
+        # An already configured directory is kept.
+        assert utils.enable_compilation_cache(tmp_path / "other") == path
+
+        jax.config.update("jax_compilation_cache_dir", None)
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert utils.enable_compilation_cache(shared) is None
+        assert any("other users can write" in str(w.message) for w in caught)
+        assert jax.config.jax_compilation_cache_dir is None
+    finally:
+        for k, v in saved.items():
+            jax.config.update(k, v)
+        jax_cc.reset_cache()

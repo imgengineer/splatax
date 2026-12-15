@@ -3816,7 +3816,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--checkpoint-dir", type=Path, default=None)
     parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=Path("splats.ply"))
+    parser.add_argument(
+        "--no-compilation-cache",
+        action="store_true",
+        help="Do not use the persistent compilation cache (see splatax.utils."
+        "enable_compilation_cache; SPLATAX_COMPILATION_CACHE=0 does the same)",
+    )
     args = parser.parse_args(argv)
+    if not args.no_compilation_cache:
+        from ..utils import enable_compilation_cache
+
+        enable_compilation_cache()
     if args.bucket_step is not None and args.bucket_step <= 0:
         parser.error("--bucket-step must be positive")
     try:

@@ -926,6 +926,8 @@ def run_train(
         "post_prune_stop_iter": post_prune_stop_iter,
         "post_prune_opa": post_prune_opa,
         "preload_s": load_s,
+        # Training times include compilation; a warm persistent cache removes most of it.
+        "compilation_cache_dir": jax.config.jax_compilation_cache_dir,
         "checkpoints": checkpoints,
     }
     (scene_out / "train_stats.json").write_text(json.dumps(train_stats, indent=2))
@@ -1409,7 +1411,16 @@ def main() -> None:
         action="store_true",
         help="Use raw JPEG images_{factor} instead of gsplat-style lossless images_{factor}_png",
     )
+    ap.add_argument(
+        "--no-compilation-cache",
+        action="store_true",
+        help="Compile from scratch (no persistent compilation cache) to time cold runs",
+    )
     args = ap.parse_args()
+    if not args.no_compilation_cache:
+        from splatax.utils import enable_compilation_cache
+
+        enable_compilation_cache()
     if args.bucket_step is not None and args.bucket_step <= 0:
         ap.error("--bucket-step must be positive")
 

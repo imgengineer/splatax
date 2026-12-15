@@ -95,6 +95,8 @@ Geometry & Utility Helpers
 
 .. autofunction:: save_ply
 
+.. autofunction:: enable_compilation_cache
+
 Package Version & Feature Flags
 -------------------------------
 

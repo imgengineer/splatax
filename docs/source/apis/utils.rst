@@ -93,6 +93,8 @@
 
 .. autofunction:: save_ply
 
+.. autofunction:: enable_compilation_cache
+
 包版本与功能标志
 ----------------
 

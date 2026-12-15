@@ -102,13 +102,14 @@ bucketing), equivalent to ``TrainConfig(use_bucketing=True, bucket_step=1 << 20)
 Larger fixed steps reduce recompilation but increase padding and VRAM usage. Prefer geometric
 buckets for small scenes or tight memory budgets.
 
-Repeated runs on the same machine can reuse the JAX persistent compilation cache. The first
-run still compiles. Only allow trusted users to write to the cache directory.
-
-.. code-block:: bash
-
-   export JAX_COMPILATION_CACHE_DIR="$HOME/.cache/splatax/jax"
-   export JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0.02
+``splatax-train`` and ``examples/benchmarks/eval_m360.py`` keep the JAX persistent compilation
+cache in ``~/.cache/splatax/jax`` (``$XDG_CACHE_HOME/splatax/jax``), so repeated runs on the same
+machine load the kernels compiled for each capacity bucket instead of compiling them again
+(garden ``default``: 30k steps in 89 s instead of 107 s, the first 7k in 17 s instead of 31 s).
+The first run still compiles. Pass ``--no-compilation-cache`` or set
+``SPLATAX_COMPILATION_CACHE=0`` to turn it off; set ``JAX_COMPILATION_CACHE_DIR`` to use another
+directory. Only allow trusted users to write to the cache directory. From Python, call
+:func:`splatax.utils.enable_compilation_cache` before training.
 
 Higher-Order SH Optimizer Moment Compression (``--shN-moment-dtype``)
 ---------------------------------------------------------------------
