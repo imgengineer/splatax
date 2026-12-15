@@ -1068,11 +1068,16 @@ def test_projection_2dgs_vis_words_and_visible_only(n, c):
     g_ref = ref_vjp(tuple(cots))
     g_out = out_vjp((*cots, jnp.zeros(out[7].shape, jax.dtypes.float0)))
     # With one camera the gradients of culled rows are left unwritten. Several cameras add
-    # their gradients atomically (in no fixed order).
+    # their gradients atomically (in no fixed order), so a sum whose per-camera terms cancel
+    # can differ by a rounding step of the largest term.
     rows = vis[0] if c == 1 else np.ones(n, bool)
     for a, b in zip(g_out, g_ref, strict=True):
+        b_rows = np.asarray(b)[rows]
         np.testing.assert_allclose(
-            np.asarray(a)[rows], np.asarray(b)[rows], rtol=0 if c == 1 else 2e-6, atol=0
+            np.asarray(a)[rows],
+            b_rows,
+            rtol=0 if c == 1 else 1e-5,
+            atol=0 if c == 1 else 1e-6 * float(np.abs(b_rows).max()),
         )
 
 
