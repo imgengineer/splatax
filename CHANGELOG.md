@@ -8,6 +8,39 @@
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-15
+
+### 性能优化
+- **合并 `g4` 分支的 Blackwell G4 核函数优化**（`4a6e46e`、`6980f69`，合并提交 `daa0d6f`）：
+  - 将 `_COMPACT_DEPTH_MIN` / `_COMPACT_VIS_IDS_MIN` 由 1M 降至 131,072，使 128k–524k 容量桶也保持单个 CUDA Graph、内联 3×3 位掩码、仅可见 AoS 打包与内联 SH3。
+  - 以确定性的单 CTA `_fixed_order_sum_pallas` 取代融合损失中的 4 级 XLA 瓦片归约（约 5 μs，原约 16 μs）。
+  - 3DGS 前向光栅化：无分支 Horner 形式、单指令 `minnumf`，`T − fac` 复用 `fac = α·T`（48 寄存器，无溢出）。3DGS/Eval3D：拆分的瓦片发射、持久化基数排序、轮转梯度布局、并行的协作瓦片写入与前缀扫描、稳定的 LPT 调度、保守的子瓦片裁剪，以及精简的带掩码 SH3 路径。
+  - 2DGS：以闭式 `_analytic_inv_4x4` 取代 `jnp.linalg.inv(viewmats)`（不再调用 cuSOLVER，保持单个 CUDA Graph），新增带精确 custom VJP 的 Mosaic GPU `depth_to_normal_pallas`。
+  - 训练步：损失位随 12 字节的 `isect_stat` 一并读回，2DGS 正则权重缓存为设备标量，MCMC 噪声标量批量处理。
+  - garden `default` 30k 训练（合并结果对比 v0.1.5 的 `main`）：110.8 → 106.8 s（−3.6%）。
+- **可见性位字**（`81d090b`）：tile-count 模式的融合 3DGS 投影每 32 行写一个 `int32`（对 `rx > 0 && ry > 0` 做 warp ballot），反向清零、投影–Adam 回传与 Adam 尾部改读位字，不再各读一遍 42 MB 的 radii（garden 30k 状态每步 −1.8%）。
+- **2DGS 深度通道单独传入**（`0daa1b1`）：同时渲染颜色与深度时，`rasterization_2dgs` 不再拼成 `(N, 4)` 特征；AoS 打包直接读深度，融合反向把深度梯度写入单独缓冲（省去 XLA 拼接与梯度切片）。2DGS 每步 −3.5%，garden `2dgs_reg` 训练 −2.6%。
+- **inline-meta 路径恢复单一瓦片发射核函数**（`8a1e3f3`）：拆分发射（大足迹每个高斯单独一个 warp）只保留给 2DGS 的逐条目发射；1M 高斯合成场景推理一帧快 8–9%，训练不变。
+- **2DGS 训练投影只写可见行**（`10fdd7d`）：garden `2dgs_reg` 30k 状态每个视角只有约 26% 的面元可见。在 `Trainer` 路径（单相机、紧凑可见 ID）上，2DGS 投影对被剔除的行只写 radii，其反向不再为这些行写梯度，SH 前向也跳过它们，投影同时输出可见性位字供反向清零、投影反向与 Adam 尾部使用。每步 3.575 → 3.311 ms（−7.4%）；garden 训练 `2dgs_reg` −5.3%，`2dgs_noreg` −6.0%。
+- **2DGS Split-K 段长 512 → 256**（`ab31a66`）：每步 −0.75%（128 与 1024 都更慢）；garden `2dgs_reg` −0.6%，`2dgs_noreg` −0.9%。
+- **恢复 `g4` 合并时丢失的 v0.1.5 2DGS 光栅化改动**（`001de37`）：反向重新把逐像素颜色与法线的回传累加器折叠为一个标量点积、`g_den` 延迟到 flush、cofactor 16B 对齐、颜色梯度成对原子加；前向按 `T − α·T` 更新透射率。2DGS 反向光栅化 1216 → 1009 μs、寄存器 105 → 92；`2dgs_reg` 每步 −6.6%，`2dgs_noreg` −1.8%。
+- 合计：garden 30k 状态下 `2dgs_reg` 每步由 3.575 ms（合并后）降至 3.015 ms（−15.7%）。
+
+### 新增
+- **JAX 持久化编译缓存**（`39504e3`）：`splatax.utils.enable_compilation_cache()` 把 JAX 持久化缓存指向 `$XDG_CACHE_HOME/splatax/jax`（或 `~/.cache/splatax/jax`），缓存编译耗时不少于 0.02 s 的核函数。`splatax-train` 与 `examples/benchmarks/eval_m360.py` 默认开启（`--no-compilation-cache` 或 `SPLATAX_COMPILATION_CACHE=0` 关闭；已设置的 `jax_compilation_cache_dir` 保持不变）。garden `default` 在缓存命中时：30k 106.5 → 89.4 s，7k 30.7 → 17.3 s。
+
+### 修复
+- **`Trainer` 中的 2DGS 法线一致性损失**（`e961df6`；v0.1.5 之后 `g4` 合并引入的回退，未进入任何发布版本）：`rasterization_2dgs` 忽略了 `_camera_space_normals` 与 `_skip_depth_normal`，融合 2DGS 几何损失因此拿世界空间的渲染法线与相机空间的深度法线比较，且深度被除了两次 alpha。恢复 v0.1.5 的行为；garden `2dgs_reg` PSNR 27.10 → 27.18 dB（与 v0.1.5 一致）。新增两个测试，在旋转相机下检查这两个参数，并将融合损失与世界空间参考实现对照。
+
+### 重构、测试与 CI
+- **发布流程**：PyPI 发布受仓库变量 `ENABLE_PYPI_PUBLISH` 控制，未配置 Trusted Publishing 时 `v*` 标签不再导致发布流程失败（`5bc9898`）。
+- **测试**：RTX 5090 上 474 个测试全部通过（v0.1.5 为 454 个），新增的 NaN 投毒测试检查只写可见行的 2DGS 训练路径从不读取被剔除的行。
+
+### 文档与基准评测
+- 以 `v0.1.6` 刷新同一台 RTX 5090 上对照 `gsplat 1.6.0` 的完整 140 组 Mip-NeRF 360 评测（`README.md`、`README_EN.md`、`docs/eval.md`、`docs/eval_en.md` 与中英双语 Sphinx 文档）。`splatax` 全部 70 组来自提交 `001de37` 上的同一次全量评测，开启持久化编译缓存（开始时为空）；更早的版本每次运行都重新编译全部核函数。
+  - 63 次可比 30k 运行纯训练总耗时 **1.30 h**（77.8 min），`gsplat 1.6.0` 为 6.52 h，**总体加速 5.03×**（`v0.1.5` 为 1.43 h、4.54×）；全部 70 组合计 1.47 h。默认 3DGS 以 3.05 GB（−33.9%）峰值显存在 70.0 s（5.71×）内达到 29.18 dB / 0.879 SSIM。9 组可比配置中 6 组 PSNR、全部 9 组 SSIM 持平或高于 `gsplat`，峰值显存在每组配置上降低 6.7%–33.9%。
+  - `gsplat 1.6.0` 的 2DGS 法线 + 畸变正则一行改为使用其不产生 NaN 的 Python `depth_to_normal` 重跑的结果（28.09 dB，`splatax` 为 28.61 dB），因为发布版训练脚本会发散：其融合 C++ 深度转法线算子的反向在法线长度为 0 处返回 NaN。这组重跑的耗时不参与比较。
+
 ## [0.1.5] - 2026-12-14
 
 ### 性能优化

@@ -8,6 +8,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-15
+
+### Performance
+- **Blackwell G4 kernel work merged from the `g4` branch** (`4a6e46e`, `6980f69`, merge `daa0d6f`):
+  - Lowered `_COMPACT_DEPTH_MIN` / `_COMPACT_VIS_IDS_MIN` from 1M to 131,072 so that 128k–524k buckets keep a single CUDA graph, inline 3×3 bitmasks, visible-only AoS packing, and inline SH3.
+  - Replaced the 4-stage XLA tile reduction of the fused loss with a deterministic single-CTA `_fixed_order_sum_pallas` (about 5 μs instead of 16 μs).
+  - 3DGS forward rasterizer: branchless Horner form, single-instruction `minnumf`, and a shared `fac = α·T` for `T − fac` (48 registers, no spills). 3DGS/Eval3D: split tile emitter, persistent radix sort, rotated gradient layout, parallel cooperative tile writes and prefix scans, stable LPT scheduling, conservative sub-tile culling, and a streamlined masked SH3 path.
+  - 2DGS: closed-form `_analytic_inv_4x4` instead of `jnp.linalg.inv(viewmats)` (no cuSOLVER launches, single CUDA graph) and a Mosaic GPU `depth_to_normal_pallas` with an exact custom VJP.
+  - Training step: the loss bits ride along in the 12-byte `isect_stat` readout, 2DGS regularization weights are cached device scalars, and the MCMC noise scalars are batched.
+  - Garden `default` 30k training (merge against v0.1.5 `main`): 110.8 → 106.8 s (−3.6%).
+- **Visibility words** (`81d090b`): the fused 3DGS projection in tile-count mode writes one `int32` per 32 rows (a warp ballot of `rx > 0 && ry > 0`), which the backward zero fill, the projection–Adam pullback, and the Adam tail read instead of 42 MB of radii each (−1.8% per training step at the garden 30k state).
+- **2DGS depth channel passed separately** (`0daa1b1`): with color and depth, `rasterization_2dgs` no longer concatenates them into an `(N, 4)` feature array; the AoS pack reads the depth directly and the fused backward writes its gradient to a separate buffer (no XLA concat or gradient slices). 2DGS step −3.5%, garden `2dgs_reg` training −2.6%.
+- **Single tile emitter on the inline-meta path** (`8a1e3f3`): the split emitter (a separate warp per large footprint) is kept only for the per-entry 2DGS emitter; a 1M-Gaussian synthetic inference frame is 8–9% faster and training is unchanged.
+- **2DGS trainer projection writes only visible rows** (`10fdd7d`): only about 26% of the surfels are visible per view on the garden `2dgs_reg` 30k state. On the Trainer path (one camera, compact visible IDs) the 2DGS projection leaves culled rows unwritten except for radii, its backward writes no gradients for them, the SH forward skips them, and the projection emits visibility words for the zero fill, projection backward, and Adam tail. Step 3.575 → 3.311 ms (−7.4%); garden training `2dgs_reg` −5.3%, `2dgs_noreg` −6.0%.
+- **2DGS Split-K segment length 512 → 256** (`ab31a66`): −0.75% per step (128 and 1024 were slower); garden `2dgs_reg` −0.6%, `2dgs_noreg` −0.9%.
+- **Restored the v0.1.5 2DGS rasterizer kernel work that the `g4` merge had dropped** (`001de37`): the backward pass again collapses the per-pixel color and normal back-accumulators into one scalar dot, defers `g_den` to the flush, stores 16B-aligned cofactors, and flushes color gradients with paired atomics; the forward updates `T − α·T`. 2DGS backward rasterizer 1216 → 1009 μs and 105 → 92 registers; `2dgs_reg` step −6.6%, `2dgs_noreg` −1.8%.
+- Together, the `2dgs_reg` training step at the garden 30k state goes from 3.575 ms (after the merge) to 3.015 ms (−15.7%).
+
+### Added
+- **Persistent JAX compilation cache** (`39504e3`): `splatax.utils.enable_compilation_cache()` points JAX's persistent cache at `$XDG_CACHE_HOME/splatax/jax` (or `~/.cache/splatax/jax`) and caches kernels that take at least 0.02 s to compile. `splatax-train` and `examples/benchmarks/eval_m360.py` enable it by default (`--no-compilation-cache` or `SPLATAX_COMPILATION_CACHE=0` turns it off; an existing `jax_compilation_cache_dir` is kept). Garden `default` training on a warm cache: 30k 106.5 → 89.4 s, 7k 30.7 → 17.3 s.
+
+### Fixed
+- **2DGS normal-consistency loss in the `Trainer`** (`e961df6`; a regression of the `g4` merge after v0.1.5 that no release contains): `rasterization_2dgs` ignored `_camera_space_normals` and `_skip_depth_normal`, so the fused 2DGS geometry loss compared world-space rendered normals with camera-space depth normals and divided the depth by alpha twice. Restored the v0.1.5 behavior; garden `2dgs_reg` PSNR 27.10 → 27.18 dB (as in v0.1.5). Two new tests cover the flags under a rotated camera and the fused loss against a world-space reference.
+
+### Refactoring, Testing & CI
+- **Release workflow**: PyPI publishing is gated behind the `ENABLE_PYPI_PUBLISH` repository variable, so `v*` tags no longer fail while Trusted Publishing is not configured (`5bc9898`).
+- **Tests**: 474 tests pass on the RTX 5090 (454 in v0.1.5), including NaN-poisoning tests that check the visible-only 2DGS trainer path never reads culled rows.
+
+### Documentation & Benchmarks
+- Refreshed the complete 140-run same-GPU Mip-NeRF 360 comparison with `gsplat 1.6.0` on the RTX 5090 for `v0.1.6` (`README.md`, `README_EN.md`, `docs/eval.md`, `docs/eval_en.md`, and the bilingual Sphinx pages). All 70 `splatax` runs come from one full-suite run at commit `001de37` with the persistent compilation cache on (empty at the start); earlier versions compiled every kernel in every run.
+  - The 63 comparable 30k runs take **1.30 h** (77.8 min) vs. 6.52 h for `gsplat 1.6.0`, a **5.03× overall speedup** (1.43 h and 4.54× in `v0.1.5`); all 70 runs take 1.47 h. Default 3DGS reaches 29.18 dB / 0.879 SSIM in 70.0 s (5.71×) at 3.05 GB (−33.9%). PSNR matches or exceeds `gsplat` on 6 of 9 comparable configurations and SSIM on all 9, and peak memory is 6.7%–33.9% lower on every configuration.
+  - `gsplat 1.6.0`'s 2DGS normal + distortion row now shows re-runs with its NaN-safe Python `depth_to_normal` (28.09 dB vs. 28.61 dB for `splatax`), because the released trainer diverges: the backward pass of its fused C++ depth-to-normal operator returns NaN for zero-length normals. Their times are not compared.
+
 ## [0.1.5] - 2026-12-14
 
 ### Performance
