@@ -2327,6 +2327,7 @@ def rasterize_to_pixels_2dgs(
     _skip_invisible_zero: bool = False,
     _skip_aux_outputs: bool = False,
     _skip_median: bool = False,
+    _depth_feature: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Rasterize 2D Gaussian surfels (2DGS) into images by tile-based alpha compositing.
 
@@ -2373,6 +2374,9 @@ def rasterize_to_pixels_2dgs(
             forward register pressure when only color/alpha are consumed.
         _skip_median: Internal. When ``True`` on the fused Pallas path, permit sparse Split-K
             forward merging when normals/distortion are computed without exact median depth.
+        _depth_feature: Internal. Per-Gaussian values rendered as one more channel after
+            ``colors`` (same result as concatenating them); the Pallas backend avoids building
+            the concatenated array on its compact path.
 
     Returns:
         ``(render_colors, render_alphas, render_normals, render_distort, render_median)`` with
@@ -2386,7 +2390,7 @@ def rasterize_to_pixels_2dgs(
     opacities = jnp.asarray(opacities)
     normals = jnp.asarray(normals)
     densify = jnp.asarray(densify)
-    cdim = int(colors.shape[-1])
+    cdim = int(colors.shape[-1]) + (0 if _depth_feature is None else 1)
     if _use_pallas(colors.dtype) and tile_size <= 16 and cdim <= 64:
         from .pallas.rasterize_2dgs import rasterize_2dgs_pallas
 
@@ -2412,6 +2416,11 @@ def rasterize_to_pixels_2dgs(
             skip_invisible_zero=_skip_invisible_zero,
             skip_aux_outputs=_skip_aux_outputs,
             skip_median=_skip_median,
+            depth_feature=_depth_feature,
+        )
+    if _depth_feature is not None:
+        colors = jnp.concatenate(
+            [colors, jnp.asarray(_depth_feature)[..., None].astype(colors.dtype)], axis=-1
         )
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
         from .kernels.rasterize_2dgs import rasterize_2dgs_cute

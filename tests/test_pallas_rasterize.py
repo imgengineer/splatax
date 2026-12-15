@@ -823,6 +823,68 @@ def test_pallas_2dgs_fused_bwd_variants():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("distloss", [False, True])
+def test_pallas_2dgs_depth_feature_split_matches_concat(distloss, monkeypatch):
+    """depth_feature on the compact path renders and differentiates like the concatenated channel."""
+    import splatax.pallas.rasterize_2dgs as r2d
+    from splatax._ops import isect_offset_encode, isect_tiles
+
+    rng = np.random.default_rng(321)
+    m_cnt, w_px, h_px, ts = 700, 80, 64, 16
+    tw, th = w_px // ts, h_px // ts
+    m2_np = np.stack(
+        [rng.uniform(0, w_px, (1, m_cnt)), rng.uniform(0, h_px, (1, m_cnt))], axis=-1
+    ).astype(np.float32)
+    ang = rng.uniform(0.0, 2.0 * np.pi, size=(1, m_cnt))
+    su, sv = rng.uniform(1.0, 4.0, size=(2, 1, m_cnt))
+    rt_np = np.zeros((1, m_cnt, 3, 3), dtype=np.float32)
+    rt_np[..., 0, 0], rt_np[..., 0, 1] = np.cos(ang) / su, -np.sin(ang) / sv
+    rt_np[..., 1, 0], rt_np[..., 1, 1] = np.sin(ang) / su, np.cos(ang) / sv
+    rt_np[..., 0, 2], rt_np[..., 1, 2], rt_np[..., 2, 2] = m2_np[..., 0], m2_np[..., 1], 1.0
+    m2d, rt = jnp.asarray(m2_np), jnp.asarray(rt_np)
+    col = jnp.asarray(rng.uniform(0.1, 1.0, size=(1, m_cnt, 3)), dtype=jnp.float32)
+    dep = jnp.asarray(rng.uniform(0.5, 10.0, size=(1, m_cnt)), dtype=jnp.float32)
+    opa = jnp.asarray(rng.uniform(0.1, 0.9, size=(1, m_cnt)), dtype=jnp.float32)
+    nor = jnp.asarray(rng.normal(size=(1, m_cnt, 3)), dtype=jnp.float32)
+    den = jnp.zeros((1, m_cnt, 2), dtype=jnp.float32)
+    rad = jnp.full((1, m_cnt, 2), 6, dtype=jnp.int32)
+    _, isect_ids, fids, pc = isect_tiles(m2d, rad, dep, ts, tw, th, _return_pair_count=True)
+    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    vis = (jnp.arange(m_cnt, dtype=jnp.int32), jnp.array([m_cnt], dtype=jnp.int32))
+    cots = tuple(
+        jnp.asarray(rng.normal(size=(1, h_px, w_px, c)), dtype=jnp.float32) for c in (4, 1, 3, 1)
+    ) + (jnp.zeros((1, h_px, w_px, 1), dtype=jnp.float32),)
+    splits = []
+    orig_op = r2d._rast2d_pallas_op
+
+    def spy(*a):
+        splits.append(a[-1])
+        return orig_op(*a)
+
+    monkeypatch.setattr(r2d, "_rast2d_pallas_op", spy)
+
+    def run(m, r, c, d, o, n, e, split):
+        kw = dict(distloss=distloss, pair_count=pc, compact_vis=vis)
+        if split:
+            return r2d.rasterize_2dgs_pallas(
+                m, r, c, o, n, e, w_px, h_px, ts, offs, fids, depth_feature=d, **kw
+            )
+        feats = jnp.concatenate([c, d[..., None]], axis=-1)
+        return r2d.rasterize_2dgs_pallas(m, r, feats, o, n, e, w_px, h_px, ts, offs, fids, **kw)
+
+    outs, grads = [], []
+    for split in (False, True):
+        out, vfn = jax.vjp(lambda *a, s=split: run(*a, s), m2d, rt, col, dep, opa, nor, den)
+        outs.append(out)
+        grads.append(vfn(cots))
+    assert splits == [False, True]
+    for a, b in zip(*outs, strict=True):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    for a, b in zip(*grads, strict=True):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("seed", [750, 751])
 def test_pallas_2dgs_warp_culling_is_exact(seed: int, monkeypatch: pytest.MonkeyPatch):
     """Per-warp culling in the fused 2DGS kernels never drops a contributing surfel.

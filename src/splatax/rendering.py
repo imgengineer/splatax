@@ -1708,8 +1708,13 @@ def rasterization_2dgs(
             colors, batch_shape, C, N, packed, batch_ids, camera_ids, gaussian_ids
         )
 
+    # With color and depth, the rasterizer renders depth as one more channel after the colors.
+    # It takes the depth values separately so the concatenated features (and the split of their
+    # gradient) need not be materialized.
+    depth_feature: Array | None = None
     if has_color and has_depth:
-        features = jnp.concatenate([c_eval, depths[..., None]], axis=-1)
+        features = c_eval
+        depth_feature = depths
     elif has_depth:
         features = depths[..., None]
     else:
@@ -1717,7 +1722,7 @@ def rasterization_2dgs(
 
     tile_width = math.ceil(width / tile_size)
     tile_height = math.ceil(height / tile_size)
-    feat_cdim_2d = int(features.shape[-1])
+    feat_cdim_2d = int(features.shape[-1]) + (0 if depth_feature is None else 1)
     use_pallas_2d = (
         _use_pallas(features.dtype)
         and _use_pallas(depths.dtype)
@@ -1799,8 +1804,8 @@ def rasterization_2dgs(
     bg_full = None
     if backgrounds is not None:
         bg_arr = jnp.asarray(backgrounds, dtype=features.dtype)
-        if bg_arr.shape[-1] < features.shape[-1]:
-            pad_ch = features.shape[-1] - bg_arr.shape[-1]
+        if bg_arr.shape[-1] < feat_cdim_2d:
+            pad_ch = feat_cdim_2d - bg_arr.shape[-1]
             bg_full = jnp.concatenate(
                 [bg_arr, jnp.zeros((*bg_arr.shape[:-1], pad_ch), dtype=bg_arr.dtype)], axis=-1
             )
@@ -1842,6 +1847,7 @@ def rasterization_2dgs(
         ),
         _skip_aux_outputs=bool(_skip_aux_outputs and (not has_depth) and render_mode == "RGB"),
         _skip_median=bool(_skip_median and depth_mode != "median"),
+        _depth_feature=depth_feature,
     )
 
     raw_render_colors = render_colors

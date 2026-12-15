@@ -350,10 +350,17 @@ def _pack_aos_2dgs_pallas(
     vis_count_1d: Array | None = None,
     radii_1d: Array | None = None,
     gid_slot: int | None = None,
+    dep_1d: Array | None = None,
 ) -> Array:
-    """Pack SoA 2DGS attributes into 16B-aligned AoS tuples (16 or 20 f32s) via v4/v8 stores."""
+    """Pack SoA 2DGS attributes into 16B-aligned AoS tuples (16 or 20 f32s) via v4/v8 stores.
+
+    With ``dep_1d``, ``col_1d`` holds the first ``cdim - 1`` channels and ``dep_1d`` the last.
+    """
     if m_count <= 0:
         return jnp.zeros((1,), dtype=jnp.float32)
+    dep_split = dep_1d is not None
+    col_dim = cdim - 1 if dep_split else cdim
+    dep_arg = dep_1d if dep_split else jnp.zeros((1,), dtype=jnp.float32)
 
     use_compact = vis_order_1d is not None and vis_count_1d is not None
     use_radii = (not use_compact) and radii_1d is not None
@@ -362,11 +369,14 @@ def _pack_aos_2dgs_pallas(
     rad_arg = radii_1d if use_radii else jnp.zeros((1,), dtype=jnp.int32)
     use_bw_v8 = bool(_is_blackwell() and aos_stride % 8 == 0)
 
-    def kernel(m2d_ref, rt_ref, col_ref, opa_ref, nor_ref, ord_ref, cnt_ref, rad_ref, out_ref):
+    def kernel(
+        m2d_ref, rt_ref, col_ref, opa_ref, nor_ref, ord_ref, cnt_ref, rad_ref, dep_ref, out_ref
+    ):
         block_id_arg = mgpu_program_id(0)
 
         @plgpu.inline_mgpu(
             arg_types=(
+                _REF_RO,
                 _REF_RO,
                 _REF_RO,
                 _REF_RO,
@@ -381,7 +391,18 @@ def _pack_aos_2dgs_pallas(
             return_type=(),
         )
         def _pack(
-            ctx, m2d_ir, rt_ir, col_ir, opa_ir, nor_ir, ord_ir, cnt_ir, rad_ir, out_ir, bid_fa
+            ctx,
+            m2d_ir,
+            rt_ir,
+            col_ir,
+            opa_ir,
+            nor_ir,
+            ord_ir,
+            cnt_ir,
+            rad_ir,
+            dep_ir,
+            out_ir,
+            bid_fa,
         ):
             del ctx
             idx_ty = ir.IndexType.get()
@@ -420,7 +441,7 @@ def _pack_aos_2dgs_pallas(
                         )
                         g9 = arith.muli(gi, arith.constant(idx_ty, 9))
                         g3 = arith.muli(gi, arith.constant(idx_ty, 3))
-                        gc = gi if cdim == 1 else arith.muli(gi, arith.constant(idx_ty, cdim))
+                        gc = gi if col_dim == 1 else arith.muli(gi, arith.constant(idx_ty, col_dim))
 
                         rt_vals = [
                             memref_d.load(
@@ -444,13 +465,15 @@ def _pack_aos_2dgs_pallas(
                                 memref_d.load(nor_ir, [arith.addi(g3, arith.constant(idx_ty, 2))]),
                             )
                         )
-                        for c in range(cdim):
+                        for c in range(col_dim):
                             vals.append(
                                 memref_d.load(
                                     col_ir,
                                     [gc if c == 0 else arith.addi(gc, arith.constant(idx_ty, c))],
                                 )
                             )
+                        if dep_split:
+                            vals.append(memref_d.load(dep_ir, [gi]))
                         while len(vals) < aos_stride:
                             vals.append(c0_f32)
                         if use_compact and gid_slot is not None:
@@ -503,6 +526,7 @@ def _pack_aos_2dgs_pallas(
             ord_ref,
             cnt_ref,
             rad_ref,
+            dep_ref,
             out_ref,
             block_id_arg,
         )
@@ -514,7 +538,7 @@ def _pack_aos_2dgs_pallas(
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
-    )(m2d_1d, rt_1d, col_1d, opa_1d, nor_1d, ord_arg, cnt_arg, rad_arg)
+    )(m2d_1d, rt_1d, col_1d, opa_1d, nor_1d, ord_arg, cnt_arg, rad_arg, dep_arg)
 
 
 _BWD_SPLIT_STRIDE: int = 512
@@ -1145,8 +1169,15 @@ def _backward_2dgs_pallas_fused(
     split_stride: int = _BWD_SPLIT_STRIDE,
     ckpt_has_dist: bool = False,
     ckpt_has_nor: bool = True,
-) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
-    """Fused MLIR 8x8 quadrant 2DGS backward with SMEM cofactors, cp.async AoS & 2-barrier flush."""
+    dep_split: bool = False,
+) -> tuple[Array, ...]:
+    """Fused MLIR 8x8 quadrant 2DGS backward with SMEM cofactors, cp.async AoS & 2-barrier flush.
+
+    With ``dep_split`` the last feature channel's gradient goes to its own buffer (the last of
+    ``zero_bufs``, one float per row) and is returned eighth; the color buffer holds the other
+    ``cdim - 1`` channels.
+    """
+    assert not dep_split or use_aos, "dep_split reads feature values from the AoS records"
     num_tiles_per_img = tw * th
     total_tiles = n_imgs * num_tiles_per_img
     chunk_sz = _BWD_CHUNK_2DGS
@@ -1299,6 +1330,7 @@ def _backward_2dgs_pallas_fused(
             g_out = ir_args[n_ro : n_ro + n_grad_bufs]
             g_m2d_ir, g_rt_ir, g_col_ir, g_opa_ir, g_nor_ir, g_den_ir = g_out[:6]
             g_bg_ir = g_out[6] if has_bg else None
+            g_dep_ir = g_out[n_grad_bufs - 1] if dep_split else None
 
             smem_ir = ir_args[n_ro + n_grad_bufs]
 
@@ -1820,8 +1852,12 @@ def _backward_2dgs_pallas_fused(
                                 arith.cmpi(arith.CmpIPredicate.eq, warp, arith.constant(i32, 3))
                             )
                             with ir.InsertionPoint(if_w3.then_block):
-                                for c in range(cdim):
-                                    _flush_4w(g_col_ir, cdim, c, col_off + c)
+                                col_dim = cdim - 1 if dep_split else cdim
+                                for c in range(col_dim):
+                                    _flush_4w(g_col_ir, col_dim, c, col_off + c)
+                                if dep_split:
+                                    assert g_dep_ir is not None
+                                    _flush_4w(g_dep_ir, 1, 0, col_off + cdim - 1)
                                 if split_nor:
                                     for n_i in range(1, 3):
                                         _flush_4w(g_nor_ir, 3, n_i, nor_off + n_i)
@@ -3125,6 +3161,8 @@ def _backward_2dgs_pallas_fused(
     )(*ro_arrays, *zero_bufs)
     gm, grt, gcol, gop, gnor, gden = res[:6]
     gbg = res[6] if has_bg else jnp.zeros((1,), dtype=jnp.float32)
+    if dep_split:
+        return gm, grt, gcol, gop, gnor, gden, gbg, res[n_grad_bufs - 1]
     return gm, grt, gcol, gop, gnor, gden, gbg
 
 
@@ -4818,36 +4856,45 @@ def _backward_2dgs_pallas(
     ckpt_has_dist: bool = False,
     ckpt_has_nor: bool = True,
     zero_radii_1d: Array | None = None,
+    dep_split: bool = False,
 ):
+    """2DGS backward. ``dep_split`` (fused 16x16 AoS path only) returns the last feature
+    channel's gradient as an eighth output and the other channels in the color gradient."""
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
     fused_16 = tile_size == 16 and cdim <= 4
+    assert not dep_split or (fused_16 and use_aos)
+    col_dim = cdim - 1 if dep_split else cdim
     alloc_nor = has_normal_grad or not fused_16
     nor_alloc = m_alloc * 3 if alloc_nor else 1
 
     if n_isects == 0 and not has_bg:
-        return (
+        empty = (
             jnp.zeros((m_alloc * 2,), dtype=jnp.float32),
             jnp.zeros((m_alloc * 9,), dtype=jnp.float32),
-            jnp.zeros((m_alloc * cdim,), dtype=jnp.float32),
+            jnp.zeros((m_alloc * col_dim,), dtype=jnp.float32),
             jnp.zeros((m_alloc,), dtype=jnp.float32),
             jnp.zeros((m_alloc * 3,), dtype=jnp.float32),
             jnp.zeros((m_alloc * 2,), dtype=jnp.float32),
             jnp.zeros((bg_alloc,), dtype=jnp.float32),
         )
+        return (*empty, jnp.zeros((m_alloc,), dtype=jnp.float32)) if dep_split else empty
 
     zero_sizes = [
         m_alloc * 2,
         m_alloc * 9,
-        m_alloc * cdim,
+        m_alloc * col_dim,
         m_alloc,
         nor_alloc,
         m_alloc * 2,
     ]
-    row_mults = [2, 9, cdim, -1, 3 if alloc_nor else 0, 2]
+    row_mults = [2, 9, col_dim, -1, 3 if alloc_nor else 0, 2]
     if has_bg:
         zero_sizes.append(bg_alloc)
         row_mults.append(0)
+    if dep_split:
+        zero_sizes.append(m_alloc)
+        row_mults.append(1)
     zero_bufs = (
         mgpu_zero_buffers_warp32(zero_sizes, row_mults, zero_radii_1d, m_count)
         if zero_radii_1d is not None and m_count > 0
@@ -4898,6 +4945,7 @@ def _backward_2dgs_pallas(
             split_stride=split_stride,
             ckpt_has_dist=ckpt_has_dist,
             ckpt_has_nor=ckpt_has_nor,
+            dep_split=dep_split,
         )
 
     num_tiles_per_img = tw * th
@@ -5359,13 +5407,14 @@ def _backward_2dgs_pallas(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(14, 33)),
+    nondiff_argnums=tuple(range(15, 35)),
 )
 @vary_outputs
 def _rast2d_pallas_op(
     m2d,
     rt,
     col,
+    dep,
     opa,
     nor,
     den,
@@ -5396,6 +5445,7 @@ def _rast2d_pallas_op(
     has_zero_radii: bool,
     compute_aux: bool,
     skip_median: bool,
+    dep_split: bool,
 ):
     del den, absgrad, has_zero_radii
     m2d_1d = m2d.reshape(-1)
@@ -5419,6 +5469,7 @@ def _rast2d_pallas_op(
             vis_order_1d=vis_ord if has_compact_vis else None,
             vis_count_1d=vis_cnt if has_compact_vis else None,
             radii_1d=rad_a if has_radii else None,
+            dep_1d=dep.reshape(-1) if dep_split else None,
         )
         if use_aos
         else jnp.zeros((1,), dtype=jnp.float32)
@@ -5494,6 +5545,7 @@ def _rast2d_pallas_fwd(
     m2d,
     rt,
     col,
+    dep,
     opa,
     nor,
     den,
@@ -5524,11 +5576,13 @@ def _rast2d_pallas_fwd(
     has_zero_radii,
     compute_aux,
     skip_median,
+    dep_split,
 ):
     del den, absgrad
     m2d = m2d.value
     rt = rt.value
     col = col.value
+    dep = dep.value
     opa = opa.value
     nor = nor.value
     bg = bg.value
@@ -5562,6 +5616,7 @@ def _rast2d_pallas_fwd(
             vis_count_1d=vis_cnt_v if has_compact_vis else None,
             radii_1d=rad_v if has_radii else None,
             gid_slot=gid_slot,
+            dep_1d=dep.reshape(-1) if dep_split else None,
         )
         if use_aos
         else jnp.zeros((1,), dtype=jnp.float32)
@@ -5700,6 +5755,7 @@ def _rast2d_pallas_bwd(
     has_zero_radii,
     compute_aux,
     skip_median,
+    dep_split,
     res,
     cotangents,
 ):
@@ -5765,7 +5821,7 @@ def _rast2d_pallas_bwd(
         else v_dist.astype(jnp.float32).reshape(-1)
     )
     m_alloc = max(m_count, 1)
-    gm, grt, gcol, gop, gnor, gden, gbg = _backward_2dgs_pallas(
+    bwd_out = _backward_2dgs_pallas(
         m2d.reshape(-1),
         rt.reshape(-1),
         col.reshape(-1),
@@ -5810,11 +5866,15 @@ def _rast2d_pallas_bwd(
         ckpt_has_dist=distloss,
         ckpt_has_nor=compute_aux,
         zero_radii_1d=zero_rad_v if has_zero_radii else None,
+        dep_split=dep_split,
     )
+    gm, grt, gcol, gop, gnor, gden, gbg = bwd_out[:7]
+    col_dim = cdim - 1 if dep_split else cdim
     return (
         gm.reshape(m_alloc, 2),
         grt.reshape(m_alloc, 3, 3),
-        gcol.reshape(m_alloc, cdim),
+        gcol.reshape(m_alloc, col_dim),
+        bwd_out[7].reshape(m_alloc) if dep_split else jnp.zeros((1,), dtype=jnp.float32),
         gop.reshape(m_alloc),
         gnor.reshape(m_alloc, 3)
         if (has_normal_grad or not fused_16)
@@ -5853,18 +5913,37 @@ def rasterize_2dgs_pallas(
     skip_invisible_zero: bool = False,
     skip_aux_outputs: bool = False,
     skip_median: bool = False,
+    depth_feature: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
-    """Pallas Mosaic GPU 2DGS surfel rasterizer with exact custom_vjp."""
+    """Pallas Mosaic GPU 2DGS surfel rasterizer with exact custom_vjp.
+
+    ``depth_feature`` (one value per Gaussian) is rendered as one more channel after
+    ``colors``, like ``concatenate([colors, depth_feature[..., None]], -1)``. On the compact
+    16x16 AoS path it is packed from its own array and gets its own gradient buffer, which
+    avoids materializing the concatenated features and slicing their gradient apart.
+    """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
     n_imgs = int(math.prod(batch_img_shape)) if batch_img_shape else 1
     D = int(colors.shape[-1])
     M = int(opacities.size)
     n_isects = int(flatten_ids.shape[0])
+    dep_split = bool(
+        depth_feature is not None
+        and compact_vis is not None
+        and n_isects > 0
+        and M > 0
+        and tile_size == 16
+        and 2 <= D + 1 <= 4
+    )
+    if depth_feature is not None and not dep_split:
+        colors = jnp.concatenate([colors, depth_feature[..., None].astype(colors.dtype)], axis=-1)
+        D = int(colors.shape[-1])
+    D_tot = D + 1 if dep_split else D
     if n_imgs == 0 or image_width == 0 or image_height == 0 or TH == 0 or TW == 0:
         out_hw = (*batch_img_shape, image_height, image_width)
         return (
-            jnp.zeros((*out_hw, D), dtype=jnp.float32),
+            jnp.zeros((*out_hw, D_tot), dtype=jnp.float32),
             jnp.zeros((*out_hw, 1), dtype=jnp.float32),
             jnp.zeros((*out_hw, 3), dtype=jnp.float32),
             jnp.zeros((*out_hw, 1), dtype=jnp.float32),
@@ -5881,6 +5960,11 @@ def rasterize_2dgs_pallas(
     m2d_safe = jnp.zeros((1, 2), dtype=jnp.float32) if M == 0 else m2d_flat
     rt_safe = jnp.zeros((1, 3, 3), dtype=jnp.float32) if M == 0 else rt_flat
     col_safe = jnp.zeros((1, D), dtype=jnp.float32) if M == 0 else col_flat
+    dep_arg = (
+        depth_feature.astype(jnp.float32).reshape(-1)
+        if dep_split and depth_feature is not None
+        else jnp.zeros((1,), dtype=jnp.float32)
+    )
     opa_safe = jnp.zeros((1,), dtype=jnp.float32) if M == 0 else opa_flat
     nor_safe = jnp.zeros((1, 3), dtype=jnp.float32) if M == 0 else nor_flat
     den_safe = jnp.zeros((1, 2), dtype=jnp.float32) if M == 0 else den_flat
@@ -5895,9 +5979,9 @@ def rasterize_2dgs_pallas(
     bg_arg = (
         jnp.zeros((1,), dtype=jnp.float32)
         if not has_bg
-        else _normalize_backgrounds(backgrounds, batch_img_shape, n_imgs, D, jnp.float32).reshape(
-            -1
-        )
+        else _normalize_backgrounds(
+            backgrounds, batch_img_shape, n_imgs, D_tot, jnp.float32
+        ).reshape(-1)
     )
     has_mask = masks is not None
     mask_arg = (
@@ -5913,9 +5997,9 @@ def rasterize_2dgs_pallas(
     )
 
     has_compact_vis = compact_vis is not None and n_isects > 0 and M > 0
-    aos_stride_req = _aos_stride_2dgs(D)
+    aos_stride_req = _aos_stride_2dgs(D_tot)
     if has_compact_vis:
-        if tile_size != 16 or D > 4 or _aos_gid_slot_2dgs(D, aos_stride_req) is None:
+        if tile_size != 16 or D_tot > 4 or _aos_gid_slot_2dgs(D_tot, aos_stride_req) is None:
             raise ValueError("compact_vis for 2DGS requires tile_size=16 and channels in {2, 3, 4}")
         assert compact_vis is not None
         vis_ord_arg = compact_vis[0].astype(jnp.int32).reshape(-1)
@@ -5945,6 +6029,7 @@ def rasterize_2dgs_pallas(
         m2d_safe,
         rt_safe,
         col_safe,
+        dep_arg,
         opa_safe,
         nor_safe,
         den_safe,
@@ -5964,7 +6049,7 @@ def rasterize_2dgs_pallas(
         TW,
         TH,
         n_isects,
-        D,
+        D_tot,
         has_bg,
         has_mask,
         distloss,
@@ -5975,9 +6060,10 @@ def rasterize_2dgs_pallas(
         has_zero_radii,
         not skip_aux_outputs,
         skip_median,
+        dep_split,
     )
     return (
-        rgb.reshape(*batch_img_shape, image_height, image_width, D),
+        rgb.reshape(*batch_img_shape, image_height, image_width, D_tot),
         alpha.reshape(*batch_img_shape, image_height, image_width, 1),
         rnor.reshape(*batch_img_shape, image_height, image_width, 3),
         distort.reshape(*batch_img_shape, image_height, image_width, 1),
