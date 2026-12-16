@@ -191,6 +191,8 @@ def _make_pure_render_splats_fn(
                 _camera_space_normals=_camera_space_normals,
                 _skip_depth_normal=_skip_depth_normal,
                 _visible_only_projection=visible_only_projection,
+                _defer_activation_bwd=_raw_scales_opacities is not None,
+                _projection_grad_carriers=_projection_grad_carriers,
             )
         has_non_pinhole = (
             camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
@@ -1070,8 +1072,10 @@ class Trainer:
         # projection gradients. When scale_reg > 0, scales updates all active rows in fused Adam.
         fuse_projection_activations = (
             can_share
-            and fused6_backend in ("pallas", "cute")
-            and self.cfg.mode == "3dgs"
+            and (
+                (fused6_backend == "pallas" and self.cfg.mode in ("3dgs", "2dgs"))
+                or (fused6_backend == "cute" and self.cfg.mode == "3dgs")
+            )
             and self.cfg.strategy in ("default", "mcmc")
             and not self.cfg.packed
         )

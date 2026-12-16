@@ -17,7 +17,7 @@ from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
-from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
+from .._constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from .._math import _fixed_order_sum
 from ._mgpu import (
     _REF_RO,
@@ -31,6 +31,7 @@ from ._mgpu import (
     _ptx_ld_global_v4_f32,
     _ptx_lg2_approx,
     _ptx_rcp_approx,
+    _ptx_rcp_rn,
     _ptx_rsqrt_approx,
     _ptx_sqrt_approx,
     _ptx_st_global_v2_f32,
@@ -302,10 +303,10 @@ def _proj_3dgs_fwd_pallas(
                             tz,
                             c1_f,
                         )
-                        rz = arith.divf(c1_f, safe_tz)
+                        rz = _ptx_rcp_rn(safe_tz)
                         rz2 = arith.mulf(rz, rz)
-                        inv_fx = arith.divf(c1_f, fx)
-                        inv_fy = arith.divf(c1_f, fy)
+                        inv_fx = _ptx_rcp_rn(fx)
+                        inv_fy = _ptx_rcp_rn(fy)
                         tan_fovx = arith.mulf(arith.constant(f32, 0.5 * width), inv_fx)
                         tan_fovy = arith.mulf(arith.constant(f32, 0.5 * height), inv_fy)
                         c03_f = arith.constant(f32, 0.3)
@@ -1051,62 +1052,49 @@ def _proj_3dgs_bwd_pallas(
                         arith.constant(f32, float(scale_reg)), _ptx_rcp_approx(denom_s)
                     )
 
-            def _load_cam_params(bc_val: ir.Value):
+            def _load_cam_rot_f(bc_val: ir.Value):
                 vb = arith.muli(arith.index_cast(idx_ty, bc_val), arith.constant(idx_ty, 16))
                 R00_ = memref_d.load(vm_ir, [vb])
                 R01_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 1))])
                 R02_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 2))])
-                t0_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 3))])
                 R10_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 4))])
                 R11_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 5))])
                 R12_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 6))])
-                t1_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 7))])
                 R20_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 8))])
                 R21_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 9))])
                 R22_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 10))])
-                t2_ = memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 11))])
                 kb = arith.muli(arith.index_cast(idx_ty, bc_val), arith.constant(idx_ty, 9))
                 fx_ = memref_d.load(k_ir, [kb])
                 fy_ = memref_d.load(k_ir, [arith.addi(kb, arith.constant(idx_ty, 4))])
-                cx_ = memref_d.load(k_ir, [arith.addi(kb, c2_idx)])
-                cy_ = memref_d.load(k_ir, [arith.addi(kb, arith.constant(idx_ty, 5))])
-                if is_ortho:
-                    lxp_ = nlxn_ = lyp_ = nlyn_ = c0_f
-                else:
-                    inv_fx_ = arith.divf(c1_f, fx_)
-                    inv_fy_ = arith.divf(c1_f, fy_)
-                    c_w_f = arith.constant(f32, float(width))
-                    c_h_f = arith.constant(f32, float(height))
-                    tan_fovx = arith.mulf(arith.constant(f32, 0.5 * width), inv_fx_)
-                    tan_fovy = arith.mulf(arith.constant(f32, 0.5 * height), inv_fy_)
-                    c03_f = arith.constant(f32, 0.3)
-                    lxp_ = math_d.fma(c03_f, tan_fovx, arith.mulf(arith.subf(c_w_f, cx_), inv_fx_))
-                    nlxn_ = arith.negf(math_d.fma(c03_f, tan_fovx, arith.mulf(cx_, inv_fx_)))
-                    lyp_ = math_d.fma(c03_f, tan_fovy, arith.mulf(arith.subf(c_h_f, cy_), inv_fy_))
-                    nlyn_ = arith.negf(math_d.fma(c03_f, tan_fovy, arith.mulf(cy_, inv_fy_)))
+                return R00_, R01_, R02_, R10_, R11_, R12_, R20_, R21_, R22_, fx_, fy_
+
+            def _load_cam_t(bc_val: ir.Value):
+                vb = arith.muli(arith.index_cast(idx_ty, bc_val), arith.constant(idx_ty, 16))
                 return (
-                    R00_,
-                    R01_,
-                    R02_,
-                    t0_,
-                    R10_,
-                    R11_,
-                    R12_,
-                    t1_,
-                    R20_,
-                    R21_,
-                    R22_,
-                    t2_,
-                    fx_,
-                    fy_,
-                    lxp_,
-                    nlxn_,
-                    lyp_,
-                    nlyn_,
+                    memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 3))]),
+                    memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 7))]),
+                    memref_d.load(vm_ir, [arith.addi(vb, arith.constant(idx_ty, 11))]),
                 )
 
-            # Hoist CTA-uniform camera matrix, intrinsics & frustum limits into uniform registers.
-            u_cam = None if is_packed else _load_cam_params(bc_grid)
+            def _load_cam_limits(bc_val: ir.Value, fx_: ir.Value, fy_: ir.Value):
+                kb = arith.muli(arith.index_cast(idx_ty, bc_val), arith.constant(idx_ty, 9))
+                cx_ = memref_d.load(k_ir, [arith.addi(kb, c2_idx)])
+                cy_ = memref_d.load(k_ir, [arith.addi(kb, arith.constant(idx_ty, 5))])
+                inv_fx_ = _ptx_rcp_rn(fx_)
+                inv_fy_ = _ptx_rcp_rn(fy_)
+                c_w_f = arith.constant(f32, float(width))
+                c_h_f = arith.constant(f32, float(height))
+                tan_fovx = arith.mulf(arith.constant(f32, 0.5 * width), inv_fx_)
+                tan_fovy = arith.mulf(arith.constant(f32, 0.5 * height), inv_fy_)
+                c03_f = arith.constant(f32, 0.3)
+                lxp_ = math_d.fma(c03_f, tan_fovx, arith.mulf(arith.subf(c_w_f, cx_), inv_fx_))
+                nlxn_ = arith.negf(math_d.fma(c03_f, tan_fovx, arith.mulf(cx_, inv_fx_)))
+                lyp_ = math_d.fma(c03_f, tan_fovy, arith.mulf(arith.subf(c_h_f, cy_), inv_fy_))
+                nlyn_ = arith.negf(math_d.fma(c03_f, tan_fovy, arith.mulf(cy_, inv_fy_)))
+                return lxp_, nlxn_, lyp_, nlyn_
+
+            # Keep only R (9) + fx, fy (2) hoisted; load t (3) & frustum limits (4) locally to stay <=64 regs.
+            u_cam = None if is_packed else _load_cam_rot_f(bc_grid)
 
             cam_res_tys = [f32] * 12 if use_smem_cam else []
             if_in = scf.IfOp(in_b, cam_res_tys, has_else=use_smem_cam)
@@ -1176,11 +1164,43 @@ def _proj_3dgs_bwd_pallas(
                     if eff_cmp:
                         cmag = arith.addf(cmag, _ptx_abs(v_comp))
                     has_g = arith.cmpf(arith.CmpFPredicate.OGT, cmag, c0_f)
-                    scf.yield_([has_g, vc0, vc1, vc2, vu, vv, vtz_in, v_comp])
+                    # Compute v_cov2d = -C @ dC @ C inside if_vis so CFG separates _conic_dot
+                    # from the T/J/B math in if_act (cuts peak register overlap).
+                    if_con_g = scf.IfOp(has_g, [f32, f32, f32], has_else=True)
+                    with ir.InsertionPoint(if_con_g.then_block):
+                        idx3_c = arith.muli(idx_i, c3_idx)
+                        c0 = memref_d.load(con_ir, [idx3_c])
+                        c1 = memref_d.load(con_ir, [arith.addi(idx3_c, c1_idx)])
+                        c2 = memref_d.load(con_ir, [arith.addi(idx3_c, c2_idx)])
+
+                        def _conic_dot(a, b, c, d):
+                            cd = arith.mulf(c, d)
+                            dot = math_d.fma(a, b, cd)
+                            if visible_only:
+                                dot = arith.addf(dot, math_d.fma(c, d, arith.negf(cd)))
+                            return dot
+
+                        t00 = _conic_dot(c0, vc0, c1, vc1)
+                        t01 = _conic_dot(c0, vc1, c1, vc2)
+                        t10 = _conic_dot(c1, vc0, c2, vc1)
+                        t11 = _conic_dot(c1, vc1, c2, vc2)
+                        scf.yield_(
+                            [
+                                arith.negf(_conic_dot(t00, c0, t01, c1)),
+                                arith.negf(_conic_dot(t00, c1, t01, c2)),
+                                arith.negf(_conic_dot(t10, c1, t11, c2)),
+                            ]
+                        )
+                    with ir.InsertionPoint(if_con_g.else_block):
+                        scf.yield_([c0_f, c0_f, c0_f])
+                    vc2d0, vc2d1, vc2d2 = list(if_con_g.results)
+                    scf.yield_([has_g, vc2d0, vc2d1, vc2d2, vu, vv, vtz_in, v_comp])
                 with ir.InsertionPoint(if_vis.else_block):
                     scf.yield_([c0_i1, c0_f, c0_f, c0_f, c0_f, c0_f, c0_f, c0_f])
 
-                act, vc0, vc1, vc2, vu, vv, vtz_in, v_comp = list(if_vis.results)
+                act, v_cov2d_00, v_cov2d_01, v_cov2d_11, vu, vv, vtz_in, v_comp = list(
+                    if_vis.results
+                )
                 # Return the seven gradients in registers to a common Adam epilogue.
                 act_tys = [f32] * 7 if fuse_adam else cam_res_tys
                 if_act = scf.IfOp(act, act_tys, has_else=(single_cam or use_smem_cam))
@@ -1189,22 +1209,16 @@ def _proj_3dgs_bwd_pallas(
                         R00,
                         R01,
                         R02,
-                        t0,
                         R10,
                         R11,
                         R12,
-                        t1,
                         R20,
                         R21,
                         R22,
-                        t2,
                         fx,
                         fy,
-                        lim_xp,
-                        neg_lxn,
-                        lim_yp,
-                        neg_lyn,
-                    ) = _load_cam_params(bc) if u_cam is None else u_cam
+                    ) = _load_cam_rot_f(bc) if u_cam is None else u_cam
+                    t0, t1, t2 = _load_cam_t(bc)
 
                     bn3 = arith.muli(bn_i, c3_idx)
                     mx = memref_d.load(m_ir, [bn3])
@@ -1213,6 +1227,7 @@ def _proj_3dgs_bwd_pallas(
                     tx = math_d.fma(R00, mx, math_d.fma(R01, my, math_d.fma(R02, mz, t0)))
                     ty = math_d.fma(R10, mx, math_d.fma(R11, my, math_d.fma(R12, mz, t1)))
                     tz = math_d.fma(R20, mx, math_d.fma(R21, my, math_d.fma(R22, mz, t2)))
+                    del t0, t1, t2
 
                     # Only keep (q_inv, w, x, y, z, sx, sy, sz) across Jacobian/conic math;
                     # drop Q (9), M (9), Sigma (6), and A=R@Sigma (9) to cut register pressure.
@@ -1225,6 +1240,38 @@ def _proj_3dgs_bwd_pallas(
                         s11 = memref_d.load(cov_ir, [arith.addi(bn6, c3_idx)])
                         s12 = memref_d.load(cov_ir, [arith.addi(bn6, arith.constant(idx_ty, 4))])
                         s22 = memref_d.load(cov_ir, [arith.addi(bn6, arith.constant(idx_ty, 5))])
+                        a00 = math_d.fma(R00, s00, math_d.fma(R01, s01, arith.mulf(R02, s02)))
+                        a01 = math_d.fma(R00, s01, math_d.fma(R01, s11, arith.mulf(R02, s12)))
+                        a02 = math_d.fma(R00, s02, math_d.fma(R01, s12, arith.mulf(R02, s22)))
+                        a10 = math_d.fma(R10, s00, math_d.fma(R11, s01, arith.mulf(R12, s02)))
+                        a11 = math_d.fma(R10, s01, math_d.fma(R11, s11, arith.mulf(R12, s12)))
+                        a12 = math_d.fma(R10, s02, math_d.fma(R11, s12, arith.mulf(R12, s22)))
+                        a20 = math_d.fma(R20, s00, math_d.fma(R21, s01, arith.mulf(R22, s02)))
+                        a21 = math_d.fma(R20, s01, math_d.fma(R21, s11, arith.mulf(R22, s12)))
+                        a22 = math_d.fma(R20, s02, math_d.fma(R21, s12, arith.mulf(R22, s22)))
+                        cc00 = math_d.fma(a00, R00, math_d.fma(a01, R01, arith.mulf(a02, R02)))
+                        cc01 = math_d.fma(a00, R10, math_d.fma(a01, R11, arith.mulf(a02, R12)))
+                        cc02 = math_d.fma(a00, R20, math_d.fma(a01, R21, arith.mulf(a02, R22)))
+                        cc11 = math_d.fma(a10, R10, math_d.fma(a11, R11, arith.mulf(a12, R12)))
+                        cc12 = math_d.fma(a10, R20, math_d.fma(a11, R21, arith.mulf(a12, R22)))
+                        cc22 = math_d.fma(a20, R20, math_d.fma(a21, R21, arith.mulf(a22, R22)))
+                        del (
+                            a00,
+                            a01,
+                            a02,
+                            a10,
+                            a11,
+                            a12,
+                            a20,
+                            a21,
+                            a22,
+                            s00,
+                            s01,
+                            s02,
+                            s11,
+                            s12,
+                            s22,
+                        )
                     else:
                         bn4_i64 = arith.muli(arith.extsi(i64, bn_i32), arith.constant(i64, 4))
                         qw, qx, qy, qz = _ptx_ld_global_v4_f32(q_ir, bn4_i64)
@@ -1248,33 +1295,82 @@ def _proj_3dgs_bwd_pallas(
                         sz = memref_d.load(s_ir, [arith.addi(bn3, c2_idx)])
                         if fuse_activations:
                             sx, sy, sz = math_d.exp(sx), math_d.exp(sy), math_d.exp(sz)
-                        q_init = _mlir_quat_to_rot(w, x, y, z, c1_f, c2_f, cm2_f)
-                        s00, s01, s02, s11, s12, s22 = _mlir_cov_from_rot_scale(*q_init, sx, sy, sz)
-                        del q_init
-
-                    a00 = math_d.fma(R00, s00, math_d.fma(R01, s01, arith.mulf(R02, s02)))
-                    a01 = math_d.fma(R00, s01, math_d.fma(R01, s11, arith.mulf(R02, s12)))
-                    a02 = math_d.fma(R00, s02, math_d.fma(R01, s12, arith.mulf(R02, s22)))
-                    a10 = math_d.fma(R10, s00, math_d.fma(R11, s01, arith.mulf(R12, s02)))
-                    a11 = math_d.fma(R10, s01, math_d.fma(R11, s11, arith.mulf(R12, s12)))
-                    a12 = math_d.fma(R10, s02, math_d.fma(R11, s12, arith.mulf(R12, s22)))
-                    a20 = math_d.fma(R20, s00, math_d.fma(R21, s01, arith.mulf(R22, s02)))
-                    a21 = math_d.fma(R20, s01, math_d.fma(R21, s11, arith.mulf(R22, s12)))
-                    a22 = math_d.fma(R20, s02, math_d.fma(R21, s12, arith.mulf(R22, s22)))
-
-                    cc00 = math_d.fma(a00, R00, math_d.fma(a01, R01, arith.mulf(a02, R02)))
-                    cc01 = math_d.fma(a00, R10, math_d.fma(a01, R11, arith.mulf(a02, R12)))
-                    cc02 = math_d.fma(a00, R20, math_d.fma(a01, R21, arith.mulf(a02, R22)))
-                    cc11 = math_d.fma(a10, R10, math_d.fma(a11, R11, arith.mulf(a12, R12)))
-                    cc12 = math_d.fma(a10, R20, math_d.fma(a11, R21, arith.mulf(a12, R22)))
-                    cc22 = math_d.fma(a20, R20, math_d.fma(a21, R21, arith.mulf(a22, R22)))
-                    del a00, a01, a02, a10, a11, a12, a20, a21, a22, s00, s01, s02, s11, s12, s22
+                        r00, r01, r02, r10, r11, r12, r20, r21, r22 = _mlir_quat_to_rot(
+                            w, x, y, z, c1_f, c2_f, cm2_f
+                        )
+                        # T = R @ Q @ diag(s) -> cov_cam = T @ T^T (saves 6 regs & 18 FMAs vs R @ Sigma @ R^T).
+                        t00_m = arith.mulf(
+                            math_d.fma(R00, r00, math_d.fma(R01, r10, arith.mulf(R02, r20))), sx
+                        )
+                        t01_m = arith.mulf(
+                            math_d.fma(R00, r01, math_d.fma(R01, r11, arith.mulf(R02, r21))), sy
+                        )
+                        t02_m = arith.mulf(
+                            math_d.fma(R00, r02, math_d.fma(R01, r12, arith.mulf(R02, r22))), sz
+                        )
+                        t10_m = arith.mulf(
+                            math_d.fma(R10, r00, math_d.fma(R11, r10, arith.mulf(R12, r20))), sx
+                        )
+                        t11_m = arith.mulf(
+                            math_d.fma(R10, r01, math_d.fma(R11, r11, arith.mulf(R12, r21))), sy
+                        )
+                        t12_m = arith.mulf(
+                            math_d.fma(R10, r02, math_d.fma(R11, r12, arith.mulf(R12, r22))), sz
+                        )
+                        t20_m = arith.mulf(
+                            math_d.fma(R20, r00, math_d.fma(R21, r10, arith.mulf(R22, r20))), sx
+                        )
+                        t21_m = arith.mulf(
+                            math_d.fma(R20, r01, math_d.fma(R21, r11, arith.mulf(R22, r21))), sy
+                        )
+                        t22_m = arith.mulf(
+                            math_d.fma(R20, r02, math_d.fma(R21, r12, arith.mulf(R22, r22))), sz
+                        )
+                        cc00 = math_d.fma(
+                            t00_m, t00_m, math_d.fma(t01_m, t01_m, arith.mulf(t02_m, t02_m))
+                        )
+                        cc01 = math_d.fma(
+                            t00_m, t10_m, math_d.fma(t01_m, t11_m, arith.mulf(t02_m, t12_m))
+                        )
+                        cc02 = math_d.fma(
+                            t00_m, t20_m, math_d.fma(t01_m, t21_m, arith.mulf(t02_m, t22_m))
+                        )
+                        cc11 = math_d.fma(
+                            t10_m, t10_m, math_d.fma(t11_m, t11_m, arith.mulf(t12_m, t12_m))
+                        )
+                        cc12 = math_d.fma(
+                            t10_m, t20_m, math_d.fma(t11_m, t21_m, arith.mulf(t12_m, t22_m))
+                        )
+                        cc22 = math_d.fma(
+                            t20_m, t20_m, math_d.fma(t21_m, t21_m, arith.mulf(t22_m, t22_m))
+                        )
+                        del (
+                            r00,
+                            r01,
+                            r02,
+                            r10,
+                            r11,
+                            r12,
+                            r20,
+                            r21,
+                            r22,
+                            t00_m,
+                            t01_m,
+                            t02_m,
+                            t10_m,
+                            t11_m,
+                            t12_m,
+                            t20_m,
+                            t21_m,
+                            t22_m,
+                        )
 
                     rz = rz2 = tx_c = ty_c = c0_f
                     tx_in = ty_in = c0_i1
                     if is_ortho:
                         j00, j02, j11, j12 = fx, c0_f, fy, c0_f
                     else:
+                        lim_xp, neg_lxn, lim_yp, neg_lyn = _load_cam_limits(bc, fx, fy)
                         safe_tz = arith.select(
                             arith.cmpf(
                                 arith.CmpFPredicate.OGT, _ptx_abs(tz), arith.constant(f32, 1e-8)
@@ -1282,7 +1378,7 @@ def _proj_3dgs_bwd_pallas(
                             tz,
                             c1_f,
                         )
-                        rz = arith.divf(c1_f, safe_tz)
+                        rz = _ptx_rcp_rn(safe_tz)
                         rz2 = arith.mulf(rz, rz)
                         rx_r = arith.mulf(tx, rz)
                         ry_r = arith.mulf(ty, rz)
@@ -1319,28 +1415,6 @@ def _proj_3dgs_bwd_pallas(
                     b10 = math_d.fma(j11, cc01, arith.mulf(j12, cc02))
                     b11 = math_d.fma(j11, cc11, arith.mulf(j12, cc12))
                     b12 = math_d.fma(j11, cc12, arith.mulf(j12, cc22))
-
-                    idx3 = arith.muli(idx_i, c3_idx)
-                    c0 = memref_d.load(con_ir, [idx3])
-                    c1 = memref_d.load(con_ir, [arith.addi(idx3, c1_idx)])
-                    c2 = memref_d.load(con_ir, [arith.addi(idx3, c2_idx)])
-
-                    def _conic_dot(a, b, c, d):
-                        cd = arith.mulf(c, d)
-                        dot = math_d.fma(a, b, cd)
-                        if visible_only:
-                            # Thin splats can nearly cancel both terms in -C @ dC @ C.
-                            # Recover the rounded product's low bits in the trainer only.
-                            dot = arith.addf(dot, math_d.fma(c, d, arith.negf(cd)))
-                        return dot
-
-                    t00 = _conic_dot(c0, vc0, c1, vc1)
-                    t01 = _conic_dot(c0, vc1, c1, vc2)
-                    t10 = _conic_dot(c1, vc0, c2, vc1)
-                    t11 = _conic_dot(c1, vc1, c2, vc2)
-                    v_cov2d_00 = arith.negf(_conic_dot(t00, c0, t01, c1))
-                    v_cov2d_01 = arith.negf(_conic_dot(t00, c1, t01, c2))
-                    v_cov2d_11 = arith.negf(_conic_dot(t10, c1, t11, c2))
 
                     if calc_comp and has_cmp_grad:
                         v00 = math_d.fma(b00, j00, arith.mulf(b02, j02))
@@ -1382,7 +1456,7 @@ def _proj_3dgs_bwd_pallas(
                             c0_f,
                         )
                         inv_db = arith.select(
-                            cmp_ok, arith.divf(c1_f, arith.select(cmp_ok, det_b, c1_f)), c0_f
+                            cmp_ok, _ptx_rcp_rn(arith.select(cmp_ok, det_b, c1_f)), c0_f
                         )
                         v_do = arith.mulf(v_ratio, inv_db)
                         v_db = arith.negf(
@@ -1538,11 +1612,13 @@ def _proj_3dgs_bwd_pallas(
                         wq00 = math_d.fma(vs00, q00, math_d.fma(vs01, q10, arith.mulf(vs02, q20)))
                         wq10 = math_d.fma(vs01, q00, math_d.fma(vs11, q10, arith.mulf(vs12, q20)))
                         wq20 = math_d.fma(vs02, q00, math_d.fma(vs12, q10, arith.mulf(vs22, q20)))
+                        fuse_log_s = fuse_adam and (s_reg_c is None)
                         s2x = arith.mulf(c2_f, sx)
-                        gsx = arith.mulf(
-                            s2x, math_d.fma(wq00, q00, math_d.fma(wq10, q10, arith.mulf(wq20, q20)))
-                        )
                         s2x2 = arith.mulf(s2x, sx)
+                        dot_x = math_d.fma(wq00, q00, math_d.fma(wq10, q10, arith.mulf(wq20, q20)))
+                        gsx = arith.mulf(s2x, dot_x)
+                        if fuse_log_s:
+                            gsx = arith.mulf(gsx, sx)
                         vr00, vr10, vr20 = (
                             arith.mulf(s2x2, wq00),
                             arith.mulf(s2x2, wq10),
@@ -1553,10 +1629,11 @@ def _proj_3dgs_bwd_pallas(
                         wq11 = math_d.fma(vs01, q01, math_d.fma(vs11, q11, arith.mulf(vs12, q21)))
                         wq21 = math_d.fma(vs02, q01, math_d.fma(vs12, q11, arith.mulf(vs22, q21)))
                         s2y = arith.mulf(c2_f, sy)
-                        gsy = arith.mulf(
-                            s2y, math_d.fma(wq01, q01, math_d.fma(wq11, q11, arith.mulf(wq21, q21)))
-                        )
                         s2y2 = arith.mulf(s2y, sy)
+                        dot_y = math_d.fma(wq01, q01, math_d.fma(wq11, q11, arith.mulf(wq21, q21)))
+                        gsy = arith.mulf(s2y, dot_y)
+                        if fuse_log_s:
+                            gsy = arith.mulf(gsy, sy)
                         vr01, vr11, vr21 = (
                             arith.mulf(s2y2, wq01),
                             arith.mulf(s2y2, wq11),
@@ -1567,10 +1644,11 @@ def _proj_3dgs_bwd_pallas(
                         wq12 = math_d.fma(vs01, q02, math_d.fma(vs11, q12, arith.mulf(vs12, q22)))
                         wq22 = math_d.fma(vs02, q02, math_d.fma(vs12, q12, arith.mulf(vs22, q22)))
                         s2z = arith.mulf(c2_f, sz)
-                        gsz = arith.mulf(
-                            s2z, math_d.fma(wq02, q02, math_d.fma(wq12, q12, arith.mulf(wq22, q22)))
-                        )
                         s2z2 = arith.mulf(s2z, sz)
+                        dot_z = math_d.fma(wq02, q02, math_d.fma(wq12, q12, arith.mulf(wq22, q22)))
+                        gsz = arith.mulf(s2z, dot_z)
+                        if fuse_log_s:
+                            gsz = arith.mulf(gsz, sz)
                         vr02, vr12, vr22 = (
                             arith.mulf(s2z2, wq02),
                             arith.mulf(s2z2, wq12),
@@ -1875,18 +1953,29 @@ def _proj_3dgs_bwd_pallas(
                         bn3 = arith.muli(bn_i, c3_idx)
                         for i, g in enumerate(grads[4:]):
                             idx = arith.addi(bn3, arith.constant(idx_ty, i))
-                            log_s = memref_d.load(s_ir, [idx])
-                            g_tot = arith.addf(g, s_reg_c) if s_reg_c is not None else g
-                            _mlir_adam_elem(
-                                s_ir,
-                                out_map["ms"],
-                                out_map["vs"],
-                                idx,
-                                arith.mulf(g_tot, math_d.exp(log_s)),
-                                lr_s,
-                                *coeffs,
-                                pv_pre_val=log_s,
-                            )
+                            if s_reg_c is not None:
+                                log_s = memref_d.load(s_ir, [idx])
+                                gv_s = arith.mulf(arith.addf(g, s_reg_c), math_d.exp(log_s))
+                                _mlir_adam_elem(
+                                    s_ir,
+                                    out_map["ms"],
+                                    out_map["vs"],
+                                    idx,
+                                    gv_s,
+                                    lr_s,
+                                    *coeffs,
+                                    pv_pre_val=log_s,
+                                )
+                            else:
+                                _mlir_adam_elem(
+                                    s_ir,
+                                    out_map["ms"],
+                                    out_map["vs"],
+                                    idx,
+                                    g,
+                                    lr_s,
+                                    *coeffs,
+                                )
 
                     # Even zero cotangents can move visible rows via historical moments.
                     update = scf.IfOp(vis)
@@ -1901,12 +1990,15 @@ def _proj_3dgs_bwd_pallas(
                             memref_d.load(lr_ir, [c2_idx]),
                             *coeffs,
                         )
-                        if scale_reg == 0.0:
-                            _emit_scales_adam()
                         scf.yield_([])
                     if scale_reg > 0.0:
                         # Scale regularization updates every active row (in_b checks elem_i32 < n_act).
                         _emit_scales_adam()
+                    else:
+                        update_s = scf.IfOp(vis)
+                        with ir.InsertionPoint(update_s.then_block):
+                            _emit_scales_adam()
+                            scf.yield_([])
                 scf.yield_(list(if_act.results) if use_smem_cam else [])
             if use_smem_cam:
                 with ir.InsertionPoint(if_in.else_block):
@@ -2833,23 +2925,33 @@ def _proj_2dgs_fwd_pallas(
     ell_include_lp_pad: bool = True,
     visible_only: bool = False,
     emit_words: bool = False,
+    fuse_activations: bool = False,
+    tile_count_spec: tuple[int, int, int] | None = None,
 ):
     """Dense or packed 2DGS projection.
 
-    Dense only: ``visible_only`` leaves culled rows unwritten except for radii, and
-    ``emit_words`` appends one visibility word per 32 rows of each camera (bit ``j`` of word
-    ``w`` is ``radii[32 * w + j] > 0``, both axes) as the last output.
+    Dense only: ``visible_only`` leaves culled rows unwritten except for radii (and fused tile
+    counts), ``emit_words`` appends one visibility word per 32 rows of each camera as the last
+    output, ``fuse_activations`` activates raw log-scales and logit-opacities inline and emits
+    the activated opacities, and ``tile_count_spec = (tile_size, tile_width, tile_height)``
+    fuses 2DGS AccuTile + low-pass disk tile counting.
     """
     n_total = B * C * N
     block = 128
-    assert packed_mode == 0 or not (visible_only or emit_words)
+    assert packed_mode == 0 or not (visible_only or emit_words or fuse_activations)
+    assert (not fuse_activations) or (packed_mode == 0 and ell_opa_1d is not None)
+    assert (tile_count_spec is None) or (packed_mode == 0 and ell_opa_1d is not None)
     n_vis_words = cdiv(N, 32)
     has_ell_opa = packed_mode == 0 and ell_opa_1d is not None
+    has_tc = tile_count_spec is not None
     slots_arg = jnp.zeros((1,), dtype=jnp.int32) if slots_1d is None else slots_1d
     eopa_arg = ell_opa_1d if has_ell_opa else jnp.zeros((1,), dtype=jnp.float32)
     store_ell_fn = None
     if has_ell_opa:
         from .isect import _mlir_store_2dgs_ell_conic as store_ell_fn
+    tc_spec_4 = (
+        (*tile_count_spec, float(FILTER_INV_SQUARE_2DGS)) if tile_count_spec is not None else None
+    )
 
     def kernel(*k_args):
         m_ref, q_ref, s_ref, vm_ref, k_ref, sl_ref, eop_ref = k_args[:7]
@@ -2958,8 +3060,15 @@ def _proj_2dgs_fwd_pallas(
                     k20, k21, k22 = _lk(6), _lk(7), _lk(8)
                     sx = memref_d.load(s_ir, [m_b])
                     sy = memref_d.load(s_ir, [arith.addi(m_b, c1_idx)])
-                    asx, asy = _ptx_abs(sx), _ptx_abs(sy)
-                    s_max = arith.select(arith.cmpf(arith.CmpFPredicate.OGT, asx, asy), asx, asy)
+                    if fuse_activations:
+                        sx = math_d.exp(sx)
+                        sy = math_d.exp(sy)
+                        s_max = arith.select(arith.cmpf(arith.CmpFPredicate.OGT, sx, sy), sx, sy)
+                    else:
+                        asx, asy = _ptx_abs(sx), _ptx_abs(sy)
+                        s_max = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OGT, asx, asy), asx, asy
+                        )
                     spec2 = _mlir_rot_spec2_bound(R00, R01, R02, R10, R11, R12, R20, R21, R22, c1_f)
                     rs2 = arith.mulf(arith.mulf(s_max, s_max), spec2)
                     mc2_2 = arith.mulf(mc2, mc2)
@@ -2989,9 +3098,9 @@ def _proj_2dgs_fwd_pallas(
                     c_rc = arith.constant(f32, float(radius_clip))
                     if_sc = scf.IfOp(can_sphere_cull, [i1], has_else=True)
                     with ir.InsertionPoint(if_sc.then_block):
-                        inv_z = arith.divf(c1_f, mc2)
+                        inv_z = _ptx_rcp_rn(mc2)
                         denom_d = arith.subf(mc2_2, rs2)
-                        inv_dd = arith.divf(c1_f, denom_d)
+                        inv_dd = _ptx_rcp_rn(denom_d)
                         inv_dd2 = arith.mulf(inv_dd, inv_dd)
                         ak00, ak11 = _ptx_abs(k00), _ptx_abs(k11)
                         u0_p = math_d.fma(k00, arith.mulf(mc0, inv_z), k02)
@@ -3075,6 +3184,8 @@ def _proj_2dgs_fwd_pallas(
                         if_op_chk = scf.IfOp(keep_fr, [i1, f32], has_else=True)
                         with ir.InsertionPoint(if_op_chk.then_block):
                             opa_loaded = memref_d.load(eop_ir, [arith.index_cast(idx_ty, bn_i32)])
+                            if fuse_activations:
+                                opa_loaded = _mlir_sigmoid(opa_loaded)
                             opa_ok = arith.cmpf(
                                 arith.CmpFPredicate.OGE,
                                 opa_loaded,
@@ -3173,9 +3284,7 @@ def _proj_2dgs_fwd_pallas(
                             M20, M20, math_d.fma(M21, M21, arith.negf(arith.mulf(M22, M22)))
                         )
                         d_ok = arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(d), c_qeps)
-                        inv_d = arith.select(
-                            d_ok, arith.divf(c1_f, arith.select(d_ok, d, c1_f)), c0_f
-                        )
+                        inv_d = arith.select(d_ok, _ptx_rcp_rn(arith.select(d_ok, d, c1_f)), c0_f)
                         mean_x = arith.mulf(
                             inv_d,
                             math_d.fma(
@@ -3325,11 +3434,22 @@ def _proj_2dgs_fwd_pallas(
                     )
                 else:
                     o_dense = o_irs[:-1] if emit_words else o_irs
+                    o_rad, o_m2d, o_dep, o_rt, o_nor = o_dense[:5]
+                    o_idx = 5
                     if has_ell_opa:
-                        o_rad, o_m2d, o_dep, o_rt, o_nor, o_em2, o_econ = o_dense
+                        o_em2, o_econ = o_dense[o_idx], o_dense[o_idx + 1]
+                        o_idx += 2
                     else:
-                        o_rad, o_m2d, o_dep, o_rt, o_nor = o_dense
                         o_em2 = o_econ = None
+                    if fuse_activations:
+                        o_opa = o_dense[o_idx]
+                        o_idx += 1
+                    else:
+                        o_opa = None
+                    if has_tc:
+                        o_cnt = o_dense[o_idx]
+                    else:
+                        o_cnt = None
                     if emit_words:
                         # Valid rows have rx, ry >= 1, so the bit is the consumers' radii test.
                         # Every lane with n < N gets here (block % 32 == 0: warps hold one camera).
@@ -3376,13 +3496,16 @@ def _proj_2dgs_fwd_pallas(
                         memref_d.store(nor0_v, o_nor, [i3])
                         memref_d.store(nor1_v, o_nor, [arith.addi(i3, c1_idx)])
                         memref_d.store(nor2_v, o_nor, [arith.addi(i3, c2_idx)])
+                        if fuse_activations:
+                            assert o_opa is not None
+                            memref_d.store(opa_v, o_opa, [idx_v])
                         if has_ell_opa:
                             assert (
                                 store_ell_fn is not None
                                 and o_em2 is not None
                                 and o_econ is not None
                             )
-                            store_ell_fn(
+                            tc_val = store_ell_fn(
                                 mean_x_v,
                                 mean_y_v,
                                 rx_i,
@@ -3394,10 +3517,17 @@ def _proj_2dgs_fwd_pallas(
                                 i2_i64,
                                 i3,
                                 include_lp_pad=ell_include_lp_pad,
+                                tile_count_spec=tc_spec_4,
                             )
+                            if has_tc:
+                                assert o_cnt is not None and tc_val is not None
+                                memref_d.store(tc_val, o_cnt, [idx_v])
                         scf.yield_([])
                     with ir.InsertionPoint(if_st.else_block):
                         _ptx_st_global_v2_i32(c0_i32, c0_i32, o_rad, i2_i64)
+                        if has_tc:
+                            assert o_cnt is not None
+                            memref_d.store(c0_i32, o_cnt, [idx_v])
                         if not visible_only:
                             _ptx_st_global_v2_f32(c0_f, c0_f, o_m2d, i2_i64)
                             memref_d.store(c0_f, o_dep, [idx_v])
@@ -3410,6 +3540,9 @@ def _proj_2dgs_fwd_pallas(
                             memref_d.store(c0_f, o_nor, [i3])
                             memref_d.store(c0_f, o_nor, [arith.addi(i3, c1_idx)])
                             memref_d.store(c0_f, o_nor, [arith.addi(i3, c2_idx)])
+                            if fuse_activations:
+                                assert o_opa is not None
+                                memref_d.store(c0_f, o_opa, [idx_v])
                             if has_ell_opa:
                                 assert o_em2 is not None and o_econ is not None
                                 _ptx_st_global_v2_f32(c0_f, c0_f, o_em2, i2_i64)
@@ -3450,6 +3583,10 @@ def _proj_2dgs_fwd_pallas(
             if has_ell_opa
             else ()
         )
+        if fuse_activations:
+            out_shape += (jax.ShapeDtypeStruct((n_total,), jnp.float32),)
+        if has_tc:
+            out_shape += (jax.ShapeDtypeStruct((n_total,), jnp.int32),)
         if emit_words:
             out_shape += (jax.ShapeDtypeStruct((B * C * n_vis_words,), jnp.int32),)
 
@@ -3488,12 +3625,18 @@ def _proj_2dgs_bwd_pallas(
     has_nor_grad: bool = True,
     vis_words_1d: Array | None = None,
     visible_only: bool = False,
+    fuse_activations: bool = False,
+    adam: tuple[tuple[Array, Array, Array, Array], Array, Array, float, float, float] | None = None,
+    scale_reg: float = 0.0,
 ):
     """2DGS projection pullback to means, quaternions, scales (and optionally the viewmats).
 
     ``vis_words_1d`` (the dense projection's visibility words) replaces the radii read.
     ``visible_only`` (one dense camera) leaves the gradients of culled rows unwritten, for a
     consumer that reads only visible rows.
+    With ``adam = (moments, lrs, n_active, b1, b2, eps)`` (one camera, ``visible_only``,
+    ``fuse_activations``), updates ``quats`` and ``scales`` and their moments in place instead
+    of writing ``gq`` and ``gs``.
     """
     bn_count = max(B * N, 1)
     bc_count = max(B * C, 1)
@@ -3508,6 +3651,7 @@ def _proj_2dgs_bwd_pallas(
         rad_f = vis_words_1d
     block = 128
 
+    fuse_adam = adam is not None
     out_specs: list[tuple[str, int]] = [
         ("gm", bn_count * 3),
         ("gq", bn_count * 4),
@@ -3517,6 +3661,44 @@ def _proj_2dgs_bwd_pallas(
         out_specs.append(("gvm", bc_count * 16))
     d_i32 = jnp.zeros((1,), dtype=jnp.int32)
     b_ids_a, c_ids_a, g_ids_a = packed_ids if packed_ids is not None else (d_i32, d_i32, d_i32)
+    alias_gm_vnor = bool(fuse_adam and has_nor_grad and int(v_nor_f.size) == bn_count * 3)
+    if adam is not None:
+        assert B == 1 and single_cam and visible_only and fuse_activations and not compute_cam_grad
+        moments, lrs, n_active, b1, b2, eps = adam
+        out_specs.extend(
+            (name, int(x.size)) for name, x in zip(("mq", "vq", "ms", "vs"), moments, strict=True)
+        )
+        # One thread owns each row. Read aliased parameters/v_nor only via the RW refs.
+        if alias_gm_vnor:
+            state_inputs: tuple[Array, ...] = (
+                v_nor_f,
+                q_f,
+                s_f,
+                *(x.reshape(-1) for x in moments),
+            )
+            alias_indices = list(range(len(out_specs)))
+            v_nor_f = jnp.zeros((1,), dtype=jnp.float32)
+        else:
+            state_inputs = (
+                q_f,
+                s_f,
+                *(x.reshape(-1) for x in moments),
+            )
+            alias_indices = list(range(1, len(out_specs)))
+        q_f = s_f = jnp.zeros((1,), dtype=jnp.float32)
+        adam_inputs: tuple[Array, ...] = (lrs, n_active.reshape(1))
+    else:
+        adam_inputs = ()
+        # Non-empty dense grids unconditionally overwrite every CTA's 12 gvm slots.
+        gvm_needs_zero = is_packed or (B * C == 0) or (N == 0)
+        alias_indices = [
+            i
+            for i, (name, _) in enumerate(out_specs)
+            if ((name == "gvm" and gvm_needs_zero) or not single_cam)
+        ]
+        state_inputs = (
+            mgpu_zero_buffers([out_specs[i][1] for i in alias_indices]) if alias_indices else ()
+        )
     ro_args = (
         m_f,
         q_f,
@@ -3533,30 +3715,19 @@ def _proj_2dgs_bwd_pallas(
         b_ids_a,
         c_ids_a,
         g_ids_a,
+        *adam_inputs,
     )
     n_ro = len(ro_args)
     n_out = len(out_specs)
-    # Non-empty dense grids unconditionally overwrite every CTA's 12 gvm slots.
-    gvm_needs_zero = is_packed or (B * C == 0) or (N == 0)
-    zero_out_indices = [
-        i
-        for i, (name, _) in enumerate(out_specs)
-        if ((name == "gvm" and gvm_needs_zero) or not single_cam)
-    ]
-    zero_bufs = (
-        mgpu_zero_buffers([out_specs[i][1] for i in zero_out_indices]) if zero_out_indices else ()
-    )
-    n_zb = len(zero_bufs)
-    aliases = (
-        {n_ro + k: out_i for k, out_i in enumerate(zero_out_indices)} if zero_out_indices else None
-    )
+    n_state = len(state_inputs)
+    aliases = {n_ro + k: out_i for k, out_i in enumerate(alias_indices)} if alias_indices else None
 
-    aliased_out_set = set(zero_out_indices)
+    aliased_out_set = set(alias_indices)
 
     def kernel(*k_args):
         ro_refs = k_args[:n_ro]
-        out_refs = k_args[n_ro + n_zb : n_ro + n_zb + n_out]
-        s_cam_refs = k_args[n_ro + n_zb + n_out :]
+        out_refs = k_args[n_ro + n_state : n_ro + n_state + n_out]
+        s_cam_refs = k_args[n_ro + n_state + n_out :]
         bc_arg = mgpu_program_id(0)
         nb_arg = mgpu_program_id(1)
         out_arg_types = tuple(_REF_RW if i in aliased_out_set else _REF_WO for i in range(n_out))
@@ -3589,10 +3760,17 @@ def _proj_2dgs_bwd_pallas(
                 bids_ir,
                 cids_ir,
                 gids_ir,
+                *adam_refs,
             ) = ir_args[:n_ro]
             o_irs = ir_args[n_ro : n_ro + n_out]
-            gm_ir, gq_ir, gs_ir = o_irs[0], o_irs[1], o_irs[2]
-            gvm_ir = o_irs[3] if compute_cam_grad else None
+            out_map = {name: ref for (name, _), ref in zip(out_specs, o_irs, strict=True)}
+            gm_ir, gq_ir, gs_ir = out_map["gm"], out_map["gq"], out_map["gs"]
+            gvm_ir = out_map.get("gvm")
+            if fuse_adam:
+                lr_ir, active_ir = adam_refs
+                q_ir, s_ir = gq_ir, gs_ir
+                if alias_gm_vnor:
+                    vnor_ir = gm_ir
             scam_ir = ir_args[n_ro + n_out] if use_smem_cam else None
             bc_blk = _extract_splat(ir_args[-2])
             nb_blk = _extract_splat(ir_args[-1])
@@ -3652,7 +3830,23 @@ def _proj_2dgs_bwd_pallas(
                 act_v, bc_v, bn_i32 = if_pk.results[0], if_pk.results[1], if_pk.results[2]
             else:
                 n_i32 = arith.addi(arith.muli(nb_blk, arith.constant(i32, block)), tid_i32)
-                in_b = arith.cmpi(arith.CmpIPredicate.slt, n_i32, c_N)
+                if fuse_adam:
+                    n_act_v = memref_d.load(active_ir, [arith.constant(idx_ty, 0)])
+                    n_lim = arith.minsi(n_act_v, c_N)
+                    s_reg_c = (
+                        arith.mulf(
+                            arith.constant(f32, float(scale_reg) / 3.0),
+                            _ptx_rcp_rn(
+                                arith.sitofp(f32, arith.maxsi(n_act_v, c1_i32)),
+                            ),
+                        )
+                        if scale_reg > 0.0
+                        else None
+                    )
+                else:
+                    n_lim = c_N
+                    s_reg_c = None
+                in_b = arith.cmpi(arith.CmpIPredicate.slt, n_i32, n_lim)
                 bc_v = bc_blk
                 b_idx = c0_i32 if B == 1 else arith.divui(bc_blk, c_C)
                 idx_i32 = arith.addi(arith.muli(bc_blk, c_N), n_i32)
@@ -3738,8 +3932,8 @@ def _proj_2dgs_bwd_pallas(
             vM00, vM01, vM02, vM10, vM11, vM12, vM20, vM21, vM22 = c2_res[1:10]
             vmx, vmy, vdep_in, vn0_in, vn1_in, vn2_in = c2_res[10:16]
 
-            cam_tys = [f32] * 12 if use_smem_cam else []
-            if_act = scf.IfOp(act_v, cam_tys, has_else=(single_cam or use_smem_cam))
+            act_tys = [f32] * 12 if use_smem_cam else ([f32] * 7 if fuse_adam else [])
+            if_act = scf.IfOp(act_v, act_tys, has_else=(single_cam or use_smem_cam))
             with ir.InsertionPoint(if_act.then_block):
                 vb_i32 = arith.shli(bc_v, c4_i32)
                 vb_idx = arith.index_cast(idx_ty, vb_i32)
@@ -3785,6 +3979,9 @@ def _proj_2dgs_bwd_pallas(
 
                 sx = memref_d.load(s_ir, [bn3])
                 sy = memref_d.load(s_ir, [arith.addi(bn3, c1_idx)])
+                if fuse_activations:
+                    sx = math_d.exp(sx)
+                    sy = math_d.exp(sy)
                 n0 = _dot3(R00, R01, R02, rq02, rq12, rq22)
                 n1 = _dot3(R10, R11, R12, rq02, rq12, rq22)
                 n2 = _dot3(R20, R21, R22, rq02, rq12, rq22)
@@ -3805,7 +4002,7 @@ def _proj_2dgs_bwd_pallas(
 
                 d = math_d.fma(M20, M20, math_d.fma(M21, M21, arith.negf(arith.mulf(M22, M22))))
                 d_ok = arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(d), c_eps)
-                inv_d = arith.select(d_ok, arith.divf(c1_f, arith.select(d_ok, d, c1_f)), c0_f)
+                inv_d = arith.select(d_ok, _ptx_rcp_rn(arith.select(d_ok, d, c1_f)), c0_f)
                 ninv_d = arith.negf(inv_d)
                 vmx_id = arith.mulf(vmx, inv_d)
                 vmy_id = arith.mulf(vmy, inv_d)
@@ -3960,10 +4157,11 @@ def _proj_2dgs_bwd_pallas(
                     memref_d.store(gmx, gm_ir, [bn3])
                     memref_d.store(gmy, gm_ir, [arith.addi(bn3, c1_idx)])
                     memref_d.store(gmz, gm_ir, [arith.addi(bn3, c2_idx)])
-                    _ptx_st_global_v4_f32(gqw, gqx, gqy, gqz, gq_ir, q_off_i64)
-                    memref_d.store(gsx, gs_ir, [bn3])
-                    memref_d.store(gsy, gs_ir, [arith.addi(bn3, c1_idx)])
-                    memref_d.store(c0_f, gs_ir, [arith.addi(bn3, c2_idx)])
+                    if not fuse_adam:
+                        _ptx_st_global_v4_f32(gqw, gqx, gqy, gqz, gq_ir, q_off_i64)
+                        memref_d.store(gsx, gs_ir, [bn3])
+                        memref_d.store(gsy, gs_ir, [arith.addi(bn3, c1_idx)])
+                        memref_d.store(c0_f, gs_ir, [arith.addi(bn3, c2_idx)])
                 else:
                     bn4_i32 = arith.shli(bn_i32, arith.constant(i32, 2))
                     _emit_atomic_add_elem(gm_ir, bn3_i32, gmx, True)
@@ -4018,6 +4216,22 @@ def _proj_2dgs_bwd_pallas(
                         scf.yield_([])
                     else:
                         scf.yield_(vr_vals)
+                elif fuse_adam:
+                    if scale_reg == 0.0:
+                        # Pass dL/d(log_s) directly so _emit_scales_adam skips exp(log_s).
+                        scf.yield_(
+                            [
+                                gqw,
+                                gqx,
+                                gqy,
+                                gqz,
+                                arith.mulf(gsx, sx),
+                                arith.mulf(gsy, sy),
+                                c0_f,
+                            ]
+                        )
+                    else:
+                        scf.yield_([gqw, gqx, gqy, gqz, gsx, gsy, c0_f])
                 else:
                     scf.yield_([])
 
@@ -4029,16 +4243,75 @@ def _proj_2dgs_bwd_pallas(
                         if_zst = scf.IfOp(vis_row if visible_only else in_b)
                         with ir.InsertionPoint(if_zst.then_block):
                             bn3_z = arith.index_cast(idx_ty, arith.muli(bn_i32, c3_i32))
-                            q_z_i64 = arith.shli(arith.extsi(i64, bn_i32), arith.constant(i64, 2))
                             memref_d.store(c0_f, gm_ir, [bn3_z])
                             memref_d.store(c0_f, gm_ir, [arith.addi(bn3_z, c1_idx)])
                             memref_d.store(c0_f, gm_ir, [arith.addi(bn3_z, c2_idx)])
-                            _ptx_st_global_v4_f32(c0_f, c0_f, c0_f, c0_f, gq_ir, q_z_i64)
-                            memref_d.store(c0_f, gs_ir, [bn3_z])
-                            memref_d.store(c0_f, gs_ir, [arith.addi(bn3_z, c1_idx)])
-                            memref_d.store(c0_f, gs_ir, [arith.addi(bn3_z, c2_idx)])
+                            if not fuse_adam:
+                                q_z_i64 = arith.shli(
+                                    arith.extsi(i64, bn_i32), arith.constant(i64, 2)
+                                )
+                                _ptx_st_global_v4_f32(c0_f, c0_f, c0_f, c0_f, gq_ir, q_z_i64)
+                                memref_d.store(c0_f, gs_ir, [bn3_z])
+                                memref_d.store(c0_f, gs_ir, [arith.addi(bn3_z, c1_idx)])
+                                memref_d.store(c0_f, gs_ir, [arith.addi(bn3_z, c2_idx)])
                             scf.yield_([])
-                    scf.yield_([c0_f] * 12 if use_smem_cam else [])
+                    scf.yield_([c0_f] * len(act_tys))
+
+            if fuse_adam:
+                from .selective_adam import _mlir_adam_elem, _mlir_adam_vec
+
+                coeffs = tuple(arith.constant(f32, x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps))
+                grads = tuple(if_act.results)
+
+                def _emit_scales_adam() -> None:
+                    lr_s = memref_d.load(lr_ir, [c1_idx])
+                    bn3_a = arith.index_cast(idx_ty, arith.muli(bn_i32, c3_i32))
+                    for i, g in enumerate(grads[4:]):
+                        idx_s = bn3_a if i == 0 else arith.addi(bn3_a, arith.constant(idx_ty, i))
+                        if s_reg_c is not None:
+                            log_s = memref_d.load(s_ir, [idx_s])
+                            gv_s = arith.mulf(arith.addf(g, s_reg_c), math_d.exp(log_s))
+                            _mlir_adam_elem(
+                                s_ir,
+                                out_map["ms"],
+                                out_map["vs"],
+                                idx_s,
+                                gv_s,
+                                lr_s,
+                                *coeffs,
+                                pv_pre_val=log_s,
+                            )
+                        else:
+                            _mlir_adam_elem(
+                                s_ir,
+                                out_map["ms"],
+                                out_map["vs"],
+                                idx_s,
+                                g,
+                                lr_s,
+                                *coeffs,
+                            )
+
+                if_uq = scf.IfOp(vis_row)
+                with ir.InsertionPoint(if_uq.then_block):
+                    q_a_i64 = arith.shli(arith.extsi(i64, bn_i32), arith.constant(i64, 2))
+                    _mlir_adam_vec(
+                        q_ir,
+                        out_map["mq"],
+                        out_map["vq"],
+                        q_a_i64,
+                        grads[:4],
+                        memref_d.load(lr_ir, [c2_idx]),
+                        *coeffs,
+                    )
+                    if scale_reg == 0.0:
+                        _emit_scales_adam()
+                    scf.yield_([])
+                if scale_reg > 0.0:
+                    if_us = scf.IfOp(in_b)
+                    with ir.InsertionPoint(if_us.then_block):
+                        _emit_scales_adam()
+                        scf.yield_([])
 
             if use_smem_cam:
                 assert scam_ir is not None and gvm_ir is not None
@@ -4110,8 +4383,10 @@ def _proj_2dgs_bwd_pallas(
         uninit_outputs=True,
         pdl_wait=True,
         pdl_launch=True,
-    )(*ro_args, *zero_bufs)
+    )(*ro_args, *state_inputs)
     res_t = tuple(res) if isinstance(res, (tuple, list)) else (res,)
+    if fuse_adam:
+        return res_t
     out_vals = {name: arr for (name, _), arr in zip(out_specs, res_t, strict=True)}
     return (
         out_vals["gm"],
@@ -4121,7 +4396,72 @@ def _proj_2dgs_bwd_pallas(
     )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18))
+def _projection_2dgs_adam_pallas(
+    params: dict[str, Array],
+    exp_avgs: dict[str, Array],
+    exp_avg_sqs: dict[str, Array],
+    viewmats: Array,
+    Ks: Array,
+    radii: Array,
+    ray_transforms: Array,
+    means2d: Array,
+    g_means2d: Array,
+    g_depths: Array,
+    g_ray_transforms: Array,
+    g_normals: Array,
+    *,
+    n_active: Array,
+    lrs: Array,
+    b1: float,
+    b2: float,
+    eps: float,
+    scale_reg: float = 0.0,
+    vis_words: Array | None = None,
+    has_dep_grad: bool = True,
+    has_nor_grad: bool = True,
+):
+    """Trainer-only 2DGS projection pullback with fused quats/scales Adam."""
+    n = params["means"].shape[0]
+    moments = (exp_avgs["quats"], exp_avg_sqs["quats"], exp_avgs["scales"], exp_avg_sqs["scales"])
+    dummy = jnp.zeros((1,), jnp.float32)
+    gm, q, s, mq, vq, ms, vs = _proj_2dgs_bwd_pallas(
+        params["means"].reshape(-1),
+        params["quats"].reshape(-1),
+        params["scales"].reshape(-1),
+        viewmats.astype(jnp.float32).reshape(-1),
+        Ks.astype(jnp.float32).reshape(-1),
+        radii.reshape(-1),
+        ray_transforms.reshape(-1),
+        means2d.reshape(-1),
+        g_means2d.reshape(-1),
+        g_depths.reshape(-1) if has_dep_grad else dummy,
+        g_ray_transforms.reshape(-1),
+        g_normals.reshape(-1) if has_nor_grad else dummy,
+        B=1,
+        C=1,
+        N=n,
+        compute_cam_grad=False,
+        has_m2d_grad=True,
+        has_dep_grad=has_dep_grad,
+        has_rt_grad=True,
+        has_nor_grad=has_nor_grad,
+        vis_words_1d=None if vis_words is None else vis_words.reshape(-1),
+        visible_only=True,
+        fuse_activations=True,
+        adam=(moments, lrs.astype(jnp.float32), jnp.asarray(n_active, jnp.int32), b1, b2, eps),
+        scale_reg=scale_reg,
+    )
+    return (
+        gm.reshape(n, 3),
+        {**params, "quats": q.reshape(n, 4), "scales": s.reshape(n, 3)},
+        {**exp_avgs, "quats": mq.reshape(n, 4), "scales": ms.reshape(n, 3)},
+        {**exp_avg_sqs, "quats": vq.reshape(n, 4), "scales": vs.reshape(n, 3)},
+    )
+
+
+@functools.partial(
+    jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+)
 @vary_outputs
 def _proj_2dgs_pallas_op(
     m_f,
@@ -4143,6 +4483,8 @@ def _proj_2dgs_pallas_op(
     ell_include_lp_pad: bool,
     visible_only: bool,
     emit_words: bool,
+    defer_activation_bwd: bool,
+    tile_count_spec: tuple[int, int, int] | None,
 ):
     del compute_cam_grad
     return _proj_2dgs_fwd_pallas(
@@ -4163,6 +4505,8 @@ def _proj_2dgs_pallas_op(
         ell_include_lp_pad=ell_include_lp_pad,
         visible_only=visible_only,
         emit_words=emit_words,
+        fuse_activations=defer_activation_bwd,
+        tile_count_spec=tile_count_spec,
     )
 
 
@@ -4186,6 +4530,8 @@ def _proj_2dgs_pallas_fwd(
     ell_include_lp_pad,
     visible_only,
     emit_words,
+    defer_activation_bwd,
+    tile_count_spec,
 ):
     del compute_cam_grad
     m_f, q_f, s_f, vm_f, k_f, op_f = (
@@ -4214,6 +4560,8 @@ def _proj_2dgs_pallas_fwd(
         ell_include_lp_pad=ell_include_lp_pad,
         visible_only=visible_only,
         emit_words=emit_words,
+        fuse_activations=defer_activation_bwd,
+        tile_count_spec=tile_count_spec,
     )
     rad, m2d, _dep, rt, _nor = out[:5]
     # With words the backward reads its visibility from them, not from the radii.
@@ -4234,10 +4582,12 @@ def _proj_2dgs_pallas_bwd(
     ell_include_lp_pad,
     visible_only,
     emit_words,
+    defer_activation_bwd,
+    tile_count_spec,
     res,
     cotangents,
 ):
-    del width, height, near_plane, far_plane, radius_clip, ell_include_lp_pad
+    del width, height, near_plane, far_plane, radius_clip, ell_include_lp_pad, tile_count_spec
     m_f, q_f, s_f, vm_f, k_f, rad, rt, m2d = res
     _, v_m2d, v_dep, v_rt, v_nor = cotangents[:5]
     hm2d, vm2d_a = _unpack_cot_f32(v_m2d)
@@ -4267,14 +4617,20 @@ def _proj_2dgs_pallas_bwd(
         has_nor_grad=hnor,
         vis_words_1d=rad if emit_words else None,
         visible_only=visible_only,
+        fuse_activations=defer_activation_bwd,
     )
+    if defer_activation_bwd:
+        hop, vop_a = _unpack_cot_f32(cotangents[7])
+        g_op = vop_a if hop else jnp.broadcast_to(jnp.float32(0.0), (B * N,))
+    else:
+        g_op = jnp.broadcast_to(jnp.float32(0.0), (B * N,) if has_ell_opa else (1,))
     return (
         gm,
         gq,
         gs,
         gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_f.shape),
         jnp.broadcast_to(jnp.float32(0.0), k_f.shape),
-        jnp.broadcast_to(jnp.float32(0.0), (B * N,) if has_ell_opa else (1,)),
+        g_op,
     )
 
 
@@ -4460,21 +4816,32 @@ def fully_fused_projection_2dgs_pallas(
     ell_include_lp_pad: bool = True,
     visible_only: bool = False,
     vis_words: bool = False,
+    defer_activation_bwd: bool = False,
+    tile_count_spec: tuple[int, int, int] | None = None,
 ):
     """Pallas Mosaic GPU fused 2DGS projection (dense & packed) matching fully_fused_projection_2dgs_cute.
 
-    Dense only (both are for the fused trainer): ``visible_only`` leaves the outputs of culled
-    rows (and, with one camera, their gradients) unwritten except for radii, so consumers must
-    mask by the radii. ``vis_words`` appends visibility words (``int32``, shape
-    ``(*batch_shape, C, ceil(N / 32))``): bit ``j`` of word ``w`` is set when both radii of
-    Gaussian ``32 * w + j`` are positive.
+    Dense only (for the fused trainer): ``visible_only`` leaves the outputs of culled rows
+    (and, with one camera, their gradients) unwritten except for radii and fused tile counts.
+    ``vis_words`` appends visibility words (``int32``, shape ``(*batch_shape, C, ceil(N / 32))``).
+    ``defer_activation_bwd`` fuses ``exp(scales)`` and ``sigmoid(ell_opacities)`` and appends
+    the activated opacities; ``tile_count_spec = (tile_size, tile_width, tile_height)`` appends
+    inline 2DGS AccuTile tile counts.
     """
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
-    if packed and (visible_only or vis_words):
-        raise ValueError("visible_only and vis_words need the dense projection")
     N = int(means.shape[-2])
     C = int(viewmats.shape[-3])
+    if packed and (
+        visible_only or vis_words or defer_activation_bwd or tile_count_spec is not None
+    ):
+        raise ValueError(
+            "visible_only, vis_words, defer_activation_bwd and tile_count_spec need dense projection"
+        )
+    if defer_activation_bwd and (ell_opacities is None or C != 1):
+        raise ValueError("defer_activation_bwd requires ell_opacities and single camera")
+    if tile_count_spec is not None and ell_opacities is None:
+        raise ValueError("tile_count_spec for 2DGS requires ell_opacities")
     out_prefix = (*batch_shape, C, N)
     if B * C * N == 0:
         if count_only:
@@ -4504,6 +4871,10 @@ def fully_fused_projection_2dgs_pallas(
                 jnp.zeros((*out_prefix, 2), dtype=jnp.float32),
                 jnp.zeros((*out_prefix, 3), dtype=jnp.float32),
             )
+        if defer_activation_bwd:
+            base_empty = (*base_empty, jnp.zeros(out_prefix, dtype=jnp.float32))
+        if tile_count_spec is not None:
+            base_empty = (*base_empty, jnp.zeros(out_prefix, dtype=jnp.int32))
         if vis_words:
             base_empty = (*base_empty, jnp.zeros((*out_prefix[:-1], cdiv(N, 32)), jnp.int32))
         return base_empty
@@ -4598,7 +4969,9 @@ def fully_fused_projection_2dgs_pallas(
 
     has_ell_opa = ell_opacities is not None
     op_f = (
-        jax.lax.stop_gradient(ell_opacities).astype(jnp.float32).reshape(-1)
+        (ell_opacities if defer_activation_bwd else jax.lax.stop_gradient(ell_opacities))
+        .astype(jnp.float32)
+        .reshape(-1)
         if has_ell_opa
         else jnp.zeros((1,), dtype=jnp.float32)
     )
@@ -4622,6 +4995,8 @@ def fully_fused_projection_2dgs_pallas(
         bool(ell_include_lp_pad),
         bool(visible_only),
         bool(vis_words),
+        bool(defer_activation_bwd),
+        tile_count_spec,
     )
     rad, m2d, dep, rt, nor = out[:5]
     base_out = (
@@ -4631,12 +5006,20 @@ def fully_fused_projection_2dgs_pallas(
         rt.reshape(*out_prefix, 3, 3),
         nor.reshape(*out_prefix, 3),
     )
+    o_idx = 5
     if has_ell_opa:
         base_out = (
             *base_out,
-            jax.lax.stop_gradient(out[5].reshape(*out_prefix, 2)),
-            jax.lax.stop_gradient(out[6].reshape(*out_prefix, 3)),
+            jax.lax.stop_gradient(out[o_idx].reshape(*out_prefix, 2)),
+            jax.lax.stop_gradient(out[o_idx + 1].reshape(*out_prefix, 3)),
         )
+        o_idx += 2
+    if defer_activation_bwd:
+        base_out = (*base_out, out[o_idx].reshape(*out_prefix))
+        o_idx += 1
+    if tile_count_spec is not None:
+        base_out = (*base_out, jax.lax.stop_gradient(out[o_idx].reshape(*out_prefix)))
+        o_idx += 1
     if vis_words:
         base_out = (*base_out, out[-1].reshape(*out_prefix[:-1], cdiv(N, 32)))
     return base_out

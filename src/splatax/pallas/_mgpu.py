@@ -1690,6 +1690,21 @@ def _ptx_rcp_approx(val: ir.Value) -> ir.Value:
     return mgpu.utils.inline_ptx("rcp.approx.ftz.f32 $0, $1;", val, result_types=ir.F32Type.get())
 
 
+def _ptx_rcp_rn(val: ir.Value) -> ir.Value:
+    """Emit IEEE-754 exact round-to-nearest-even reciprocal ``rcp.rn.f32``."""
+    return mgpu.utils.inline_ptx("rcp.rn.f32 $0, $1;", val, result_types=ir.F32Type.get())
+
+
+def _ptx_fns_b32(mask: ir.Value, offset_1based: ir.Value) -> ir.Value:
+    """Return 0-based bit index of the ``offset_1based``-th set bit in ``mask`` via ``fns.b32``."""
+    return mgpu.utils.inline_ptx(
+        "fns.b32 $0, $1, 0, $2;",
+        mask,
+        offset_1based,
+        result_types=ir.IntegerType.get_signless(32),
+    )
+
+
 def _ptx_rsqrt_approx(val: ir.Value) -> ir.Value:
     """Emit fast hardware approximate reciprocal square root ``rsqrt.approx.ftz.f32``."""
     return mgpu.utils.inline_ptx("rsqrt.approx.ftz.f32 $0, $1;", val, result_types=ir.F32Type.get())

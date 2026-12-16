@@ -12,7 +12,6 @@ from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
-from .._math import _fixed_order_sum
 from ._mgpu import (
     _REF_RO,
     _REF_RW,
@@ -27,6 +26,8 @@ from ._mgpu import (
     _ptx_ld_shared_v2_f32,
     _ptx_ld_shared_v4_f32,
     _ptx_rcp_approx,
+    _ptx_rcp_rn,
+    _ptx_st_global_v4_f32,
     _ptx_st_shared_f32,
     _ptx_st_shared_v2_f32,
     _ptx_st_shared_v4_f32,
@@ -130,19 +131,26 @@ def _single_pass_fused_loss_pallas(
     height: int,
     width: int,
     uint8_target: bool,
+    pred_stride: int = 3,
 ) -> tuple[Array, Array]:
-    """Single-pass 256-thread 32x16 SMEM-resident L1+SSIM forward loss and image gradient."""
+    """Single-pass 256-thread 32x16 SMEM-resident L1+SSIM forward loss and image gradient.
+
+    Supports ``pred_stride=3`` (RGB) with warp-SMEM coalesced gradient flush, and
+    ``pred_stride=4`` (2DGS RGBD) with 128-bit ``st.global.v4.f32(gR, gG, gB, 0)`` stores
+    to eliminate XLA slice/pad overhead.
+    """
     gx_tiles = cdiv(width, _TILE_W)
     gy_tiles = cdiv(height, _TILE_H)
-    # Packed single 48 KB SMEM workspace (48,752 B <= 49,152 B -> 2 CTAs/SM on 100 KB SMEM)
+    # Packed single 48 KB SMEM workspace (48,720 B <= 49,152 B -> 2 CTAs/SM on 100 KB SMEM)
     # using 16B-aligned float4 AoS planes to cut SMEM MIO instructions ~2.5x via LDS.128/STS.128:
     # - s_first (4476 f32 = 17,904 B, 16B-aligned):
     #     Stages 1-3: 2 image planes of 36 x 54 f32 (3888 f32)
     #     Stages 4-5: (26 * 43 + 1) float4(p0, p1, p2, 0) (4476 f32; last slot = branchless scratch)
+    #     Epilogue (pred_stride==3): 8 warps * 96 f32 (768 f32) coalesced RGB gradient staging
     # - s_second (7704 f32 = 30,816 B, 16B-aligned):
     #     Stages 2-4: 36 * 43 float4(x, x^2, y, y^2) (6192 f32) + 36 * 42 f32 xy (1512 f32)
     #     Stages 5-6: 26 * 33 float4(b0, b1, b2, 0) (3432 f32)
-    # - s_wl: 8 warp loss accumulators (32 B)
+    #     Epilogue: 8 warp loss accumulators (32 B)
     image_size = _IMAGE_H * _IMAGE_STRIDE  # 1944 (8B aligned)
     stat_f4_slots = _STAT_H * _STAT_STRIDE + 1  # 1119 (slot 1118 = branchless scratch)
     rsum_f4_floats = _IMAGE_H * _STAT_STRIDE * 4  # 6192 (16B aligned)
@@ -150,7 +158,7 @@ def _single_pass_fused_loss_pallas(
     blur_f4_floats = _STAT_H * _BLUR_STRIDE * 4  # 3432
     first_elems = max(2 * image_size, stat_f4_slots * 4)  # 4476 (17,904 B, mult of 4)
     second_elems = max(rsum_f4_floats + rsum_xy_floats, blur_f4_floats)  # 7704 (30,816 B)
-    total_smem_elems = first_elems + second_elems + _WARPS  # 12188 (48,752 B <= 48 KB)
+    total_smem_elems = first_elems + second_elems  # 12180 (48,720 B <= 48 KB)
 
     copy_rows = _THREADS // _IMAGE_W  # 4
     copy_threads = copy_rows * _IMAGE_W  # 208
@@ -217,7 +225,8 @@ def _single_pass_fused_loss_pallas(
             b_first = _smem_base_u32(s_work)
             b_second = arith.addi(b_first, arith.constant(i32, first_elems * 4))
             b_xy = arith.addi(b_second, arith.constant(i32, rsum_f4_floats * 4))
-            b_wl = arith.addi(b_first, arith.constant(i32, (first_elems + second_elems) * 4))
+            b_wl = b_second  # Reused after ch_loop finishes (disjoint from b_first grad staging).
+            c_pstride = arith.constant(i32, pred_stride)
             c_img_w = arith.constant(i32, _IMAGE_W)
             c_img_s = arith.constant(i32, _IMAGE_STRIDE)
             c_stat_s = arith.constant(i32, _STAT_STRIDE)
@@ -251,11 +260,20 @@ def _single_pass_fused_loss_pallas(
                                 arith.cmpi(arith.CmpIPredicate.slt, gy_ld, c_h),
                             ),
                         )
-                        p_valid = arith.addi(
-                            arith.muli(arith.addi(arith.muli(gy_ld, c_w), gx_ld), c3_i32), c_val
+                        pix_ld = arith.addi(arith.muli(gy_ld, c_w), gx_ld)
+                        p_valid = arith.addi(arith.muli(pix_ld, c_pstride), c_val)
+                        t_valid = (
+                            p_valid
+                            if pred_stride == 3
+                            else arith.addi(arith.muli(pix_ld, c3_i32), c_val)
                         )
                         p_safe = arith.select(in_xy, p_valid, c_val)
                         p_i64 = arith.extsi(i64, p_safe)
+                        t_i64 = (
+                            p_i64
+                            if pred_stride == 3
+                            else arith.extsi(i64, arith.select(in_xy, t_valid, c_val))
+                        )
                         sz_i32 = arith.select(in_xy, c4_i32, c0_i32)
                         s_addr = _smem_addr_u32(
                             b_first, arith.addi(arith.muli(r_v, c_img_s), col_ld)
@@ -264,7 +282,7 @@ def _single_pass_fused_loss_pallas(
                         if uint8_target:
                             if_u8 = scf.IfOp(in_xy, [f32], has_else=True)
                             with ir.InsertionPoint(if_u8.then_block):
-                                u8v = memref_d.load(tr, [arith.index_cast(idx_ty, p_valid)])
+                                u8v = memref_d.load(tr, [arith.index_cast(idx_ty, t_valid)])
                                 scf.yield_(
                                     [arith.mulf(arith.uitofp(f32, arith.extui(i32, u8v)), c_u8s)]
                                 )
@@ -272,7 +290,7 @@ def _single_pass_fused_loss_pallas(
                                 scf.yield_([c0_f32])
                             _ptx_st_shared_f32(if_u8.results[0], s_addr, img_plane_b)
                         else:
-                            _ptx_cp_async_4_u32(s_addr, tr, p_i64, sz_i32, img_plane_b)
+                            _ptx_cp_async_4_u32(s_addr, tr, t_i64, sz_i32, img_plane_b)
                         scf.yield_([])
                     scf.yield_([])
                 _ptx_cp_async_commit()
@@ -369,10 +387,20 @@ def _single_pass_fused_loss_pallas(
                 b_second, arith.addi(arith.muli(out_row, c_bstride), out_col), 4
             )
 
-            ch_loop = scf.ForOp(c0_i32, c3_i32, c1_i32, [c0_f32])
+            ch_loop = scf.ForOp(
+                c0_i32, c3_i32, c1_i32, [c0_f32, c0_f32, c0_f32, c0_f32, c0_f32, c0_f32, c0_f32]
+            )
             with ir.InsertionPoint(ch_loop.body):
                 c_ch = ch_loop.induction_variable
-                loss_acc = ch_loop.inner_iter_args[0]
+                (
+                    loss_acc,
+                    _g0_r0,
+                    g1_r0,
+                    g2_r0,
+                    _g0_r1,
+                    g1_r1,
+                    g2_r1,
+                ) = ch_loop.inner_iter_args
 
                 # 1. Wait for current channel's tile prefetch in s_first.
                 _ptx_cp_async_wait_all()
@@ -572,10 +600,11 @@ def _single_pass_fused_loss_pallas(
                 px_out = arith.addi(x0, out_col)
                 in_x_out = arith.cmpi(arith.CmpIPredicate.slt, px_out, c_w)
                 loss_ch_end = loss_next
+                g_cur: list[ir.Value] = []
                 for r in range(_COLUMN_PARTIALS):
                     py_out = arith.addi(y0, arith.addi(out_row, arith.constant(i32, r)))
                     in_out = arith.andi(in_x_out, arith.cmpi(arith.CmpIPredicate.slt, py_out, c_h))
-                    if_wr = scf.IfOp(in_out, [f32], has_else=True)
+                    if_wr = scf.IfOp(in_out, [f32, f32], has_else=True)
                     with ir.InsertionPoint(if_wr.then_block):
                         av = out_pix_a[r]
                         bv = out_pix_b[r]
@@ -595,20 +624,64 @@ def _single_pass_fused_loss_pallas(
                                 math_d.fma(arith.mulf(c2_f32, av), s1_a[r], s0_a[r]),
                             ),
                         )
-                        g_idx = arith.addi(
-                            arith.muli(arith.addi(arith.muli(py_out, c_w), px_out), c3_i32), c_ch
-                        )
-                        memref_d.store(g_val, gr, [arith.index_cast(idx_ty, g_idx)])
-                        scf.yield_([math_d.fma(c08_f32, l1_v, loss_ch_end)])
+                        scf.yield_([math_d.fma(c08_f32, l1_v, loss_ch_end), g_val])
                     with ir.InsertionPoint(if_wr.else_block):
-                        scf.yield_([loss_ch_end])
+                        scf.yield_([loss_ch_end, c0_f32])
                     loss_ch_end = if_wr.results[0]
+                    g_cur.append(if_wr.results[1])
 
-                scf.yield_([loss_ch_end])
+                scf.yield_([loss_ch_end, g1_r0, g2_r0, g_cur[0], g1_r1, g2_r1, g_cur[1]])
 
-            # 7. Reduce loss across 256 threads (8 warps) -> block_loss[by * gx + bx]
-            loss_sum = ch_loop.results[0]
+            # 7. Coalesced gradient flush + tile loss reduction (32B/32B stores!).
+            loss_sum, gr_r0, gg_r0, gb_r0, gr_r1, gg_r1, gb_r1 = ch_loop.results
+            px_out_f = arith.addi(x0, out_col)
+            in_x_f = arith.cmpi(arith.CmpIPredicate.slt, px_out_f, c_w)
+            if pred_stride == 4:
+                for r, (gv0, gv1, gv2) in enumerate(((gr_r0, gg_r0, gb_r0), (gr_r1, gg_r1, gb_r1))):
+                    py_f = arith.addi(y0, arith.addi(out_row, arith.constant(i32, r)))
+                    if_st4 = scf.IfOp(
+                        arith.andi(in_x_f, arith.cmpi(arith.CmpIPredicate.slt, py_f, c_h))
+                    )
+                    with ir.InsertionPoint(if_st4.then_block):
+                        off4_i64 = arith.shli(
+                            arith.extsi(i64, arith.addi(arith.muli(py_f, c_w), px_out_f)),
+                            arith.constant(i64, 2),
+                        )
+                        _ptx_st_global_v4_f32(gv0, gv1, gv2, c0_f32, gr, off4_i64)
+                        scf.yield_([])
+            else:
+                # Stage 32 RGB pixels/warp into b_first (96 f32/warp) and flush contiguously.
+                c32_i32 = arith.constant(i32, 32)
+                w_g_off = arith.muli(warp_i32, arith.constant(i32, 96))
+                l3_off = arith.addi(w_g_off, arith.muli(lane_i32, c3_i32))
+                row_n_f = arith.minsi(c32_i32, arith.subi(c_w, x0))
+                n_f32_f = arith.muli(row_n_f, c3_i32)
+                for r, (gv0, gv1, gv2) in enumerate(((gr_r0, gg_r0, gb_r0), (gr_r1, gg_r1, gb_r1))):
+                    py_f = arith.addi(y0, arith.addi(out_row, arith.constant(i32, r)))
+                    if_row = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, py_f, c_h))
+                    with ir.InsertionPoint(if_row.then_block):
+                        _ptx_st_shared_f32(gv0, _smem_addr_u32(b_first, l3_off, 2))
+                        _ptx_st_shared_f32(gv1, _smem_addr_u32(b_first, l3_off, 2), 4)
+                        _ptx_st_shared_f32(gv2, _smem_addr_u32(b_first, l3_off, 2), 8)
+                        _ptx_bar_warp_sync()
+                        g_row_base = arith.muli(arith.addi(arith.muli(py_f, c_w), x0), c3_i32)
+                        fl_for = scf.ForOp(lane_i32, n_f32_f, c32_i32)
+                        with ir.InsertionPoint(fl_for.body):
+                            fv_i = fl_for.induction_variable
+                            val_g = _ptx_ld_shared_f32(
+                                _smem_addr_u32(b_first, arith.addi(w_g_off, fv_i), 2)
+                            )
+                            memref_d.store(
+                                val_g, gr, [arith.index_cast(idx_ty, arith.addi(g_row_base, fv_i))]
+                            )
+                            scf.yield_([])
+                        if r == 0:
+                            _ptx_bar_warp_sync()
+                        scf.yield_([])
+
+            # Reduce loss across 256 threads (8 warps) -> block_loss[by * gx + bx]
             loss_sum = _mlir_warp_sum_f32(loss_sum)
+            gpu_d.barrier()  # Ensure ch_loop Stage 6 reads of b_second finished before b_wl write.
             if_l0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, lane_i32, c0_i32))
             with ir.InsertionPoint(if_l0.then_block):
                 _ptx_st_shared_f32(loss_sum, _smem_addr_u32(b_wl, warp_i32))
@@ -632,7 +705,7 @@ def _single_pass_fused_loss_pallas(
         kernel,
         out_shape=(
             jax.ShapeDtypeStruct((gy_tiles * gx_tiles,), jnp.float32),
-            jax.ShapeDtypeStruct((height * width * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((height * width * pred_stride,), jnp.float32),
         ),
         grid=(gy_tiles * gx_tiles,),
         uninit_outputs=True,
@@ -645,17 +718,24 @@ def _single_pass_fused_loss_pallas(
 
 
 def fused_loss_and_grad_pallas(prediction: Array, target: Array) -> tuple[Array, Array]:
-    """Mean 0.8 * L1 + 0.2 * (1 - SSIM) and its image gradient via single-pass Mosaic GPU."""
+    """Mean 0.8 * L1 + 0.2 * (1 - SSIM) and its image gradient via single-pass Mosaic GPU.
+
+    Accepts ``prediction`` of shape ``(H, W, 3)`` (RGB) or ``(H, W, 4)`` (2DGS RGBD, where
+    channel 3 is ignored in the loss and receives exact zero gradient) with RGB ``target``
+    of shape ``(H, W, 3)``.
+    """
     height, width, channels = prediction.shape
-    if channels != 3 or target.shape != prediction.shape:
-        raise ValueError("L1+SSIM expects matching HWC RGB images")
+    if channels not in (3, 4) or target.shape != (height, width, 3):
+        raise ValueError("L1+SSIM expects HWC RGB(D) prediction and matching HWC RGB target")
     if height == 0 or width == 0:
         return jnp.float32(0.0), jnp.zeros_like(prediction, dtype=jnp.float32)
     uint8_target = target.dtype == jnp.uint8
     p_1d = prediction.astype(jnp.float32).reshape(-1)
     t_1d = target.reshape(-1) if uint8_target else target.astype(jnp.float32).reshape(-1)
 
-    loss_1, grad = _single_pass_fused_loss_pallas(p_1d, t_1d, height, width, uint8_target)
+    loss_1, grad = _single_pass_fused_loss_pallas(
+        p_1d, t_1d, height, width, uint8_target, pred_stride=channels
+    )
     return loss_1[0], grad.reshape(prediction.shape)
 
 
@@ -677,6 +757,9 @@ def _fused_2dgs_geom_loss_impl(
     d_stride = d_w + 1  # 35 (odd stride: zero SMEM bank conflicts)
     d_elems = d_h * d_stride  # 350
     vn_elems = 256 * 3  # 768 (per-warp 96-f32 coalesced store staging)
+    off_svn_b = cdiv(d_elems, 4) * 16  # 16B-aligned offset inside single packed SMEM
+    off_swl_b = off_svn_b + vn_elems * 4
+    geom_smem_f32 = off_swl_b // 4 + 8
     gx_tiles = cdiv(width, tw_b)
     gy_tiles = cdiv(height, th_b)
     n_tiles = gy_tiles * gx_tiles
@@ -691,9 +774,7 @@ def _fused_2dgs_geom_loss_impl(
         w_ref,
         tile_loss_ref,
         vn_out_ref,
-        s_d_ref,
-        s_vn_ref,
-        s_wl_ref,
+        s_work_ref,
     ):
         bx_arg, by_arg = mgpu_planar_snake_2d(mgpu_program_id(0), gx_tiles, gy_tiles)
 
@@ -702,7 +783,7 @@ def _fused_2dgs_geom_loss_impl(
                 *(_REF_RO,) * 6,
                 _REF_WO,
                 _REF_WO,
-                *(_REF_RW,) * 3,
+                _REF_RW,
                 plgpu.Layout.WG_SPLAT,
                 plgpu.Layout.WG_SPLAT,
             ),
@@ -718,9 +799,7 @@ def _fused_2dgs_geom_loss_impl(
             wr,
             tlossr,
             vnoutr,
-            sdr,
-            svnr,
-            swlr,
+            sworkr,
             bx_fa,
             by_fa,
         ):
@@ -755,17 +834,17 @@ def _fused_2dgs_geom_loss_impl(
             x0 = arith.muli(bx, c32_i32)
             y0 = arith.muli(by, arith.constant(i32, th_b))
 
-            b_sd = _smem_base_u32(sdr)
-            b_svn = _smem_base_u32(svnr)
-            b_swl = _smem_base_u32(swlr)
+            b_sd = _smem_base_u32(sworkr)
+            b_svn = arith.addi(b_sd, arith.constant(i32, off_svn_b))
+            b_swl = arith.addi(b_sd, arith.constant(i32, off_swl_b))
 
             # Camera intrinsics & positive-clamped loss weights (branchless NaN-safe).
             fx = memref_d.load(kr, [arith.constant(idx_ty, 0)])
             cx = memref_d.load(kr, [arith.constant(idx_ty, 2)])
             fy = memref_d.load(kr, [arith.constant(idx_ty, 4)])
             cy = memref_d.load(kr, [arith.constant(idx_ty, 5)])
-            inv_fx = arith.divf(c1_f32, fx)
-            inv_fy = arith.divf(c1_f32, fy)
+            inv_fx = _ptx_rcp_rn(fx)
+            inv_fy = _ptx_rcp_rn(fy)
             inv_fxfy = arith.mulf(inv_fx, inv_fy)
 
             w_n_raw = memref_d.load(wr, [arith.constant(idx_ty, 0)])
@@ -968,9 +1047,7 @@ def _fused_2dgs_geom_loss_impl(
             w_ref,
             tile_loss_ref,
             vn_out_ref,
-            s_d_ref,
-            s_vn_ref,
-            s_wl_ref,
+            s_work_ref,
             bx_arg,
             by_arg,
         )
@@ -983,16 +1060,12 @@ def _fused_2dgs_geom_loss_impl(
         ),
         grid=(n_tiles,),
         uninit_outputs=True,
-        scratch_types=(
-            plgpu.SMEM((d_elems,), jnp.float32),
-            plgpu.SMEM((vn_elems,), jnp.float32),
-            plgpu.SMEM((8,), jnp.float32),
-        ),
+        scratch_types=(plgpu.SMEM((geom_smem_f32,), jnp.float32),),
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
     )(raw_colors_1d, alphas_1d, normals_1d, distort_1d, k_1d, weights_1d)
-    return _fixed_order_sum(tile_losses, axis=0), vn_grad
+    return _fixed_order_sum_pallas(tile_losses)[0], vn_grad
 
 
 @jax.custom_vjp

@@ -220,11 +220,13 @@ def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 
             for i in range(pred.shape[0])
         ]
         return jnp.mean(jnp.stack(losses))
-    if abs(ssim_lambda - 0.2) < 1e-7 and pred.ndim == 3 and pred.shape[-1] == 3:
-        if _use_pallas(pred.dtype):
+    if abs(ssim_lambda - 0.2) < 1e-7 and pred.ndim == 3 and target.shape == (*pred.shape[:2], 3):
+        if pred.shape[-1] in (3, 4) and _use_pallas(pred.dtype):
             return _fused_l1_ssim_pallas_op(pred, target)
-        if _use_cute(pred.dtype):
+        if pred.shape[-1] == 3 and _use_cute(pred.dtype):
             return _fused_l1_ssim_cute_op(pred, target)
+    if pred.shape[-1] == 4 and target.shape[-1] == 3:
+        pred = pred[..., :3]
 
     t_f = (
         target.astype(jnp.float32) / 255.0

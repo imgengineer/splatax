@@ -22,6 +22,7 @@ from ._mgpu import (
     _is_blackwell,
     _mlir_sigmoid,
     _ptx_ex2_approx,
+    _ptx_fns_b32,
     _ptx_ld_global_bf16_as_f32,
     _ptx_ld_global_cs_f32,
     _ptx_ld_global_l2_last_f32,
@@ -936,9 +937,15 @@ def selective_adam_trainer_tail_pallas(
                 cur += 1
         else:
             og2d_ref = ocnt_ref = orstat_ref = None
-        s_rows_ref = refs[cur]
-        s_meta_ref = refs[cur + 1]
-        cur += 2
+        s_rows_ref = None
+        if not use_words:
+            s_rows_ref = refs[cur]
+            cur += 1
+        need_s_meta = (not use_words) or need_shn_recon
+        s_meta_ref = None
+        if need_s_meta:
+            s_meta_ref = refs[cur]
+            cur += 1
         s_means_ref = s_vo_ref = s_bv_ref = s_dir_ref = s_c_ref = s_mpre_ref = s_vden_ref = None
         if need_shn_recon:
             s_vo_ref, s_bv_ref = refs[cur], refs[cur + 1]
@@ -971,8 +978,10 @@ def selective_adam_trainer_tail_pallas(
             _add_ref(f"ov{k}", ovs[k], writable=True)
         _add_ref("rad", rad_ref, writable=False)
         _add_ref("lrs", lrs_ref, writable=False)
-        _add_ref("s_rows", s_rows_ref, writable=True)
-        _add_ref("s_meta", s_meta_ref, writable=True)
+        if not use_words:
+            _add_ref("s_rows", s_rows_ref, writable=True)
+        if need_s_meta:
+            _add_ref("s_meta", s_meta_ref, writable=True)
         if load_scales:
             _add_ref("sa", sa_ref, writable=False)
         if load_opacities:
@@ -1058,27 +1067,40 @@ def selective_adam_trainer_tail_pallas(
             g_base_idx = arith.index_cast(idx_ty, g_base_i32)
             c_n_rows_i32 = arith.constant(i32, n_rows)
 
-            s_rows_r = ir_r("s_rows")
-            s_meta_r = ir_r("s_meta")
+            s_rows_r = None if use_words else ir_r("s_rows")
+            s_meta_r = ir_r("s_meta") if need_s_meta else None
             lrs_r = ir_r("lrs")
 
-            # Phase 0: Warp 0 ONLY checks radii, builds vis_mask & compacts active row indices.
-            # Stats are moved into Pass 2 (Warp 3) so Warps 1..7 don't wait on stats before Pass 1!
-            if_t32 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32))
-            with ir.InsertionPoint(if_t32.then_block):
-                g_i32 = arith.addi(g_base_i32, tid_i32)
-                in_act = arith.cmpi(arith.CmpIPredicate.slt, g_i32, c_n_rows_i32)
+            # Phase 0: build vis_mask, n_act_cta & act_mask.
+            # When vis_words is provided, every thread loads the single CTA word directly
+            # (uniform broadcast) and empty CTAs exit immediately with ZERO barriers and ZERO s_rows!
+            if use_words:
+                raw_word = memref_d.load(ir_r("rad"), [arith.index_cast(idx_ty, pid_i32)])
+                n_lim = c_n_rows_i32
                 if is_bucketed:
-                    n_act_v = memref_d.load(ir_r("n_act"), [c0_idx])
-                    in_act = arith.andi(in_act, arith.cmpi(arith.CmpIPredicate.slt, g_i32, n_act_v))
-                if_in = scf.IfOp(in_act, [i1], has_else=True)
-                with ir.InsertionPoint(if_in.then_block):
-                    if use_words:
-                        # This CTA's 32 rows are word ``pid``; every lane reads the same word.
-                        word = memref_d.load(ir_r("rad"), [arith.index_cast(idx_ty, pid_i32)])
-                        bit = arith.andi(arith.shrui(word, tid_i32), c1_i32)
-                        scf.yield_([arith.cmpi(arith.CmpIPredicate.ne, bit, c0_i32)])
-                    else:
+                    n_lim = arith.minsi(n_lim, memref_d.load(ir_r("n_act"), [c0_idx]))
+                rem_c = arith.maxsi(arith.subi(n_lim, g_base_i32), c0_i32)
+                full32 = arith.cmpi(arith.CmpIPredicate.sge, rem_c, c32_i32)
+                sh_amt = arith.andi(rem_c, arith.constant(i32, 31))
+                part_mask = arith.subi(arith.shli(c1_i32, sh_amt), c1_i32)
+                act_mask_all = arith.select(full32, arith.constant(i32, -1), part_mask)
+                vis_mask = arith.andi(raw_word, act_mask_all)
+                n_act_cta = _ptx_popc(vis_mask)
+                act_mask = act_mask_all if has_dense_reg else vis_mask
+            else:
+                assert s_rows_r is not None and s_meta_r is not None
+                # Warp 0 checks radii, builds vis_mask & compacts active row indices.
+                if_t32 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ult, tid_i32, c32_i32))
+                with ir.InsertionPoint(if_t32.then_block):
+                    g_i32 = arith.addi(g_base_i32, tid_i32)
+                    in_act = arith.cmpi(arith.CmpIPredicate.slt, g_i32, c_n_rows_i32)
+                    if is_bucketed:
+                        n_act_v = memref_d.load(ir_r("n_act"), [c0_idx])
+                        in_act = arith.andi(
+                            in_act, arith.cmpi(arith.CmpIPredicate.slt, g_i32, n_act_v)
+                        )
+                    if_in = scf.IfOp(in_act, [i1], has_else=True)
+                    with ir.InsertionPoint(if_in.then_block):
                         g2_idx = arith.muli(arith.index_cast(idx_ty, g_i32), c2_idx)
                         rx = memref_d.load(ir_r("rad"), [g2_idx])
                         ry = memref_d.load(ir_r("rad"), [arith.addi(g2_idx, c1_idx)])
@@ -1090,30 +1112,30 @@ def selective_adam_trainer_tail_pallas(
                                 )
                             ]
                         )
-                with ir.InsertionPoint(if_in.else_block):
-                    scf.yield_([c0_i1])
-                v_out = if_in.results[0]
-                vmask = _ptx_vote_ballot(v_out)
-                amask = _ptx_vote_ballot(in_act) if has_dense_reg else None
-                below = arith.subi(arith.shli(c1_i32, tid_i32), c1_i32)
-                rank = _ptx_popc(arith.andi(vmask, below))
-                if_vr = scf.IfOp(v_out)
-                with ir.InsertionPoint(if_vr.then_block):
-                    memref_d.store(tid_i32, s_rows_r, [arith.index_cast(idx_ty, rank)])
+                    with ir.InsertionPoint(if_in.else_block):
+                        scf.yield_([c0_i1])
+                    v_out = if_in.results[0]
+                    vmask = _ptx_vote_ballot(v_out)
+                    amask = _ptx_vote_ballot(in_act) if has_dense_reg else None
+                    below = arith.subi(arith.shli(c1_i32, tid_i32), c1_i32)
+                    rank = _ptx_popc(arith.andi(vmask, below))
+                    if_vr = scf.IfOp(v_out)
+                    with ir.InsertionPoint(if_vr.then_block):
+                        memref_d.store(tid_i32, s_rows_r, [arith.index_cast(idx_ty, rank)])
+                        scf.yield_([])
+                    if_l0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
+                    with ir.InsertionPoint(if_l0.then_block):
+                        memref_d.store(vmask, s_meta_r, [c0_idx])
+                        memref_d.store(_ptx_popc(vmask), s_meta_r, [c1_idx])
+                        if amask is not None:
+                            memref_d.store(amask, s_meta_r, [c3_idx])
+                        scf.yield_([])
                     scf.yield_([])
-                if_l0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
-                with ir.InsertionPoint(if_l0.then_block):
-                    memref_d.store(vmask, s_meta_r, [c0_idx])
-                    memref_d.store(_ptx_popc(vmask), s_meta_r, [c1_idx])
-                    if amask is not None:
-                        memref_d.store(amask, s_meta_r, [c3_idx])
-                    scf.yield_([])
-                scf.yield_([])
-            gpu_d.barrier()
+                gpu_d.barrier()
 
-            vis_mask = memref_d.load(s_meta_r, [c0_idx])
-            n_act_cta = memref_d.load(s_meta_r, [c1_idx])
-            act_mask = memref_d.load(s_meta_r, [c3_idx]) if has_dense_reg else vis_mask
+                vis_mask = memref_d.load(s_meta_r, [c0_idx])
+                n_act_cta = memref_d.load(s_meta_r, [c1_idx])
+                act_mask = memref_d.load(s_meta_r, [c3_idx]) if has_dense_reg else vis_mask
 
             def _row_visible(row_i32: ir.Value) -> ir.Value:
                 return arith.cmpi(
@@ -1815,7 +1837,11 @@ def selective_adam_trainer_tail_pallas(
                             k_val = after_b.arguments[0]
                             ai = arith.divui(k_val, c_d_shn_i32)
                             col_n = arith.subi(k_val, arith.muli(ai, c_d_shn_i32))
-                            r_n = memref_d.load(s_rows_r, [arith.index_cast(idx_ty, ai)])
+                            if use_words:
+                                r_n = _ptx_fns_b32(vis_mask, arith.addi(ai, c1_i32))
+                            else:
+                                assert s_rows_r is not None
+                                r_n = memref_d.load(s_rows_r, [arith.index_cast(idx_ty, ai)])
                             r_n_idx = arith.index_cast(idx_ty, r_n)
                             col_n_idx = arith.index_cast(idx_ty, col_n)
                             g_idx_n = arith.addi(
@@ -2363,10 +2389,11 @@ def selective_adam_trainer_tail_pallas(
 
         _tail_mgpu(*active_refs)
 
-    scratch_list: list[Any] = [
-        plgpu.SMEM((rows_per_cta,), jnp.int32),
-        plgpu.SMEM((4 if has_dense_reg else 3,), jnp.int32),
-    ]
+    scratch_list: list[Any] = []
+    if not use_words:
+        scratch_list.append(plgpu.SMEM((rows_per_cta,), jnp.int32))
+    if (not use_words) or need_shn_recon:
+        scratch_list.append(plgpu.SMEM((4 if has_dense_reg else 3,), jnp.int32))
     if need_shn_recon:
         scratch_list.extend(
             (

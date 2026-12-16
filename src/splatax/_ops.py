@@ -982,6 +982,8 @@ def fully_fused_projection_2dgs(
     _ell_include_lp_pad: bool = True,
     _visible_only: bool = False,
     _vis_words: bool = False,
+    _defer_activation_bwd: bool = False,
+    _tile_count_spec: tuple[int, int, int] | None = None,
 ):
     """Project 2D Gaussian surfels (2DGS) onto the image plane of every camera.
 
@@ -1064,7 +1066,13 @@ def fully_fused_projection_2dgs(
             ell_include_lp_pad=_ell_include_lp_pad,
             visible_only=_visible_only,
             vis_words=_vis_words,
+            defer_activation_bwd=_defer_activation_bwd,
+            tile_count_spec=_tile_count_spec,
         )
+    if _defer_activation_bwd:
+        raise ValueError("_defer_activation_bwd for 2DGS is only supported on the Pallas backend")
+    if _tile_count_spec is not None:
+        raise ValueError("_tile_count_spec for 2DGS is only supported on the Pallas backend")
     if _packed_slots is not None:
         raise ValueError("_packed_slots is only supported on the Pallas backend")
     if _use_cute(means.dtype) and proj2d_base_supported:
@@ -2371,6 +2379,8 @@ def rasterize_to_pixels_2dgs(
     _skip_median: bool = False,
     _depth_feature: Array | None = None,
     _vis_words: Array | None = None,
+    _mask_sh_grad: bool = False,
+    _pack_sh3: tuple[Array, Array, Array, Array] | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Rasterize 2D Gaussian surfels (2DGS) into images by tile-based alpha compositing.
 
@@ -2464,7 +2474,13 @@ def rasterize_to_pixels_2dgs(
             skip_median=_skip_median,
             depth_feature=_depth_feature,
             vis_words=_vis_words,
+            mask_sh_grad=_mask_sh_grad,
+            sh3=_pack_sh3,
         )
+    if _pack_sh3 is not None:
+        raise ValueError("_pack_sh3 for 2DGS is only supported on the Pallas backend")
+    if _mask_sh_grad:
+        raise ValueError("_mask_sh_grad for 2DGS is only supported on the Pallas backend")
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
         from .kernels.rasterize_2dgs import rasterize_2dgs_cute
 

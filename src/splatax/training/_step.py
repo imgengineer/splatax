@@ -257,7 +257,20 @@ def build_compiled_train_step(
                 extra_render_kw["_skip_aux_outputs"] = True
 
         def _base_loss(out: tuple[Any, ...], pp: Any) -> Array:
-            renders = out[0][..., :3]
+            can_pass_rgbd = (
+                post_mode == "none"
+                and not (
+                    enable_tile_bwd_sampling
+                    and tile_bwd_keep is not None
+                    and tile_bwd_seed is not None
+                )
+                and out[0].shape[-1] == 4
+                and target_rgb.shape[-1] == 3
+                and abs(ssim_lambda - 0.2) < 1e-7
+                and fused6_backend == "pallas"
+                and _use_pallas(jnp.float32)
+            )
+            renders = out[0] if can_pass_rgbd else out[0][..., :3]
             if post_mode == "bilateral_grid":
                 renders = apply_bilateral_grid(pp, renders, image_ids)
             elif post_mode == "ppisp":
@@ -396,8 +409,7 @@ def build_compiled_train_step(
             # (including antialiased compensation and inline scale/opacity regularization).
             fuse_activations = (
                 fuse_projection_activations
-                and fused6_backend in ("pallas", "cute")
-                and not is_2dgs
+                and (fused6_backend == "pallas" or (fused6_backend == "cute" and not is_2dgs))
                 and all(params[k].dtype == jnp.float32 for k in ("means", "scales", "opacities"))
             )
             scales_in, opacities_in = params["scales"], params["opacities"]
@@ -507,6 +519,7 @@ def build_compiled_train_step(
                     isect_stat,
                     info["sh_colors"] if fuse_sh_bwd else None,
                     info.get("_projection_conics"),
+                    info.get("_projection_2dgs_state"),
                     info.get("_vis_words"),
                 )
 
@@ -524,7 +537,7 @@ def build_compiled_train_step(
             # The renderer accepts these zero carriers only on its compact RGB path.
             # Keep optimizer state out of the VJP and leave ordinary projection AD intact.
             if (
-                fused6_backend in ("pallas", "cute")
+                (fused6_backend == "pallas" or (fused6_backend == "cute" and not is_2dgs))
                 and fuse_activations
                 and fuse_sh_bwd
                 and not has_aux
@@ -535,19 +548,34 @@ def build_compiled_train_step(
                 )
             ):
                 diff_nums.append(7)
-                proj_carriers_arg: tuple[Array, ...] = (
-                    jnp.zeros((1, cap, 3), dtype=jnp.float32),
-                    jnp.zeros((1, cap), dtype=jnp.float32),
-                )
-                if absgrad:
-                    proj_carriers_arg = (
-                        *proj_carriers_arg,
+                if is_2dgs:
+                    proj_carriers_arg: tuple[Array, ...] = (
                         jnp.zeros((1, cap, 2), dtype=jnp.float32),
+                        jnp.zeros((1, cap, 3, 3), dtype=jnp.float32),
+                        jnp.zeros((1, cap), dtype=jnp.float32),
+                        jnp.zeros((1, cap), dtype=jnp.float32),
+                        jnp.zeros((1, cap, 3), dtype=jnp.float32),
                     )
+                else:
+                    proj_carriers_arg = (
+                        jnp.zeros((1, cap, 3), dtype=jnp.float32),
+                        jnp.zeros((1, cap), dtype=jnp.float32),
+                    )
+                    if absgrad:
+                        proj_carriers_arg = (
+                            *proj_carriers_arg,
+                            jnp.zeros((1, cap, 2), dtype=jnp.float32),
+                        )
                 diff_args.append(proj_carriers_arg)
-            (loss, (radii, isect_stat, sh_colors, conics, vis_words)), grads_t = jax.value_and_grad(
-                _loss_fn_fused, argnums=tuple(diff_nums), has_aux=True
-            )(*diff_args)
+            (
+                (
+                    loss,
+                    (radii, isect_stat, sh_colors, conics, proj_2d_state, vis_words),
+                ),
+                grads_t,
+            ) = jax.value_and_grad(_loss_fn_fused, argnums=tuple(diff_nums), has_aux=True)(
+                *diff_args
+            )
             sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad = grads_t[:5]
             g_idx = 5
             if split_means_sh:
@@ -607,6 +635,43 @@ def build_compiled_train_step(
                 )
                 assert g_op_proj is not None
                 g_opacities_act = g_op_proj
+            elif proj_2d_state is not None:
+                from ..pallas.projection import _projection_2dgs_adam_pallas
+
+                rt_2d, m2d_2d = proj_2d_state
+                g_m2d_2d, g_rt_2d, g_op_2d, g_dep_2d, g_nor_2d = grads_t[-1]
+                has_dep_2d = render_mode_override in ("RGB+D", "RGB+ED", "D", "ED")
+                has_nor_2d = not extra_render_kw.get("_skip_aux_outputs", False)
+                (
+                    sub_grads["means"],
+                    params,
+                    exp_avgs,
+                    exp_avg_sqs,
+                ) = _projection_2dgs_adam_pallas(
+                    params,
+                    exp_avgs,
+                    exp_avg_sqs,
+                    viewmats,
+                    Ks,
+                    radii,
+                    rt_2d,
+                    m2d_2d,
+                    g_m2d_2d,
+                    g_dep_2d,
+                    g_rt_2d,
+                    g_nor_2d,
+                    n_active=n_active if is_bucketed else jnp.int32(cap),
+                    lrs=lr_vec,
+                    b1=shared_b1,
+                    b2=shared_b2,
+                    eps=shared_eps,
+                    scale_reg=scale_reg,
+                    vis_words=vis_words,
+                    has_dep_grad=has_dep_2d,
+                    has_nor_grad=has_nor_2d,
+                )
+                g_opacities_act = g_op_2d
+            proj_updated = (conics is not None) or (proj_2d_state is not None)
             p_tup = tuple(params[k] for k in _CANON_6)
             g_tup = (
                 sub_grads["means"].astype(params["means"].dtype),
@@ -646,15 +711,15 @@ def build_compiled_train_step(
                 need_radii_stat=need_radii_stat,
                 is_bucketed=is_bucketed,
                 g_means_extra=g_means_extra,
-                dense_scales=(scale_reg > 0.0 and conics is None),
+                dense_scales=(scale_reg > 0.0 and not proj_updated),
                 dense_opacities=(opacity_reg > 0.0),
                 **(
                     {
-                        "scale_reg": 0.0 if conics is not None else scale_reg,
+                        "scale_reg": 0.0 if proj_updated else scale_reg,
                         "opacity_reg": opacity_reg,
                         "sh_grad_masked": fuse_sh_bwd and sh_colors is None,
                         "vis_words": vis_words,
-                        "projection_updated": conics is not None,
+                        "projection_updated": proj_updated,
                     }
                     if fused6_backend in ("pallas", "cute")
                     else {}

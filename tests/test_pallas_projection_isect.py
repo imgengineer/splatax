@@ -302,7 +302,7 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
     gradients; the compact trainer path must not read them."""
     from collections import OrderedDict
 
-    from splatax.pallas import isect, projection, rasterize_2dgs, sh
+    from splatax.pallas import _mgpu, isect, projection, rasterize_2dgs, sh
     from splatax.training import trainer
 
     pts, _, _, _, _, vm, ks, _ = _make_scene(seed=92, n=97, c=1)
@@ -312,6 +312,7 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
     orig_fwd = projection._proj_2dgs_fwd_pallas
     orig_bwd = projection._proj_2dgs_bwd_pallas
     orig_sh = sh._sh_dense_fwd_coalesced_pallas
+    orig_pack = rasterize_2dgs._pack_aos_2dgs_pallas
     orig_raster_bwd = rasterize_2dgs._backward_2dgs_pallas
     calls = []
 
@@ -323,14 +324,23 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         if not kwargs.get("visible_only"):
             return out
         calls.append("fwd")
-        rad, *rows, words = out
+        rad = out[0]
+        words = out[-1]
+        has_tc = kwargs.get("tile_count_spec") is not None
+        mid_end = -2 if has_tc else -1
         vis = jnp.all(rad.reshape(-1, 2) > 0, axis=1)
         # Words that disagree with the radii poison every row.
         vis = vis & jnp.all(_unpack_vis_words(words, len(vis)) == vis)
-        return rad, *(poison(x, vis) for x in rows), words
+        poisoned = tuple(poison(x, vis) for x in out[1:mid_end])
+        return (rad, *poisoned, *out[mid_end:])
 
     def bwd(*args, **kwargs):
-        gm, gq, gs, gvm = orig_bwd(*args, **kwargs)
+        result = orig_bwd(*args, **kwargs)
+        if kwargs.get("adam") is not None:
+            calls.append("adam")
+            vis = _unpack_vis_words(kwargs["vis_words_1d"], int(result[0].size) // 3)
+            return poison(result[0], vis), *result[1:]
+        gm, gq, gs, gvm = result
         if not kwargs.get("visible_only"):
             return gm, gq, gs, gvm
         calls.append("bwd")
@@ -344,9 +354,16 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         calls.append("sh")
         return poison(rgb, jnp.all(args[4].reshape(-1, 2) > 0, axis=1))
 
+    def pack(*args, **kwargs):
+        if kwargs.get("sh3") is not None:
+            calls.append("pack_sh3")
+        return orig_pack(*args, **kwargs)
+
     def raster_bwd(*args, **kwargs):
         if kwargs.get("zero_words"):
             calls.append("zero_words")
+        if kwargs.get("mask_sh_grad"):
+            calls.append("mask")
         return orig_raster_bwd(*args, **kwargs)
 
     def run(strategy="default", scale_reg=0.0, geom=False):
@@ -369,6 +386,8 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
             ),
         )
         scene = create_splats_from_points(pts, colors)
+        sh0 = scene.splats["sh0"]
+        sh0.set_value(sh0.get_value().at[1::2, :, 0].set(-3.0))  # clamp red for half the rows
         tr = Trainer(scene, cfg)
         losses = [
             tr.train_step(i, view, ks, target)["loss"]
@@ -381,16 +400,33 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         monkeypatch.setattr(projection, "_proj_2dgs_fwd_pallas", fwd)
         monkeypatch.setattr(projection, "_proj_2dgs_bwd_pallas", bwd)
         monkeypatch.setattr(sh, "_sh_dense_fwd_coalesced_pallas", sh_fwd)
+        monkeypatch.setattr(rasterize_2dgs, "_pack_aos_2dgs_pallas", pack)
         monkeypatch.setattr(rasterize_2dgs, "_backward_2dgs_pallas", raster_bwd)
-        cases = [dict(), dict(geom=True), dict(strategy="mcmc", geom=True)]
+        cases = [dict(), dict(geom=True), dict(strategy="mcmc", geom=True), dict(scale_reg=0.01)]
         refs = []
         for kw in cases:
             refs.append(run(**kw))
             assert not calls  # dense depth sort below _COMPACT_VIS_IDS_MIN rows
         monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 65_536)
+        paths = ("pack_sh3", "sh") if _mgpu._is_blackwell() else ("sh",)
+        for path in paths:
+            with monkeypatch.context() as m:
+                if path == "sh":
+                    m.setattr(_mgpu, "_is_blackwell", lambda: False)
+                out = run(**cases[1])
+            assert set(calls) == {"fwd", "adam", path, "mask", "zero_words"}
+            (loss_a, p_a, *rest_a), (loss_r, p_r, *rest_r) = out, refs[1]
+            for actual, expected in zip(
+                jax.tree.leaves((loss_a, rest_a)), jax.tree.leaves((loss_r, rest_r)), strict=True
+            ):
+                np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-6, equal_nan=False)
+            for actual, expected in zip(jax.tree.leaves(p_a), jax.tree.leaves(p_r), strict=True):
+                np.testing.assert_allclose(actual, expected, rtol=0, atol=2.5e-3, equal_nan=False)
+            calls.clear()
+        expected_path = "pack_sh3" if _mgpu._is_blackwell() else "sh"
         for kw, ref in zip(cases, refs, strict=True):
             out = run(**kw)
-            assert set(calls) == {"fwd", "bwd", "sh", "zero_words"}
+            assert set(calls) == {"fwd", "adam", expected_path, "mask", "zero_words"}
             # Atomic summation order can flip the sign of a near-zero quaternion gradient, and
             # Adam's first steps then move it by +-lr either way (also between two reference
             # runs). The moments and statistics hold the gradients linearly.
@@ -402,8 +438,6 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
             for actual, expected in zip(jax.tree.leaves(p_a), jax.tree.leaves(p_r), strict=True):
                 np.testing.assert_allclose(actual, expected, rtol=0, atol=2.5e-3, equal_nan=False)
             calls.clear()
-        run(scale_reg=0.01)  # dense scale updates read every row's gradient
-        assert not calls
 
 
 @pytest.mark.gpu

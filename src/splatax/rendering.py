@@ -1616,6 +1616,8 @@ def rasterization_2dgs(
     _camera_space_normals: bool = False,
     _skip_depth_normal: bool = False,
     _visible_only_projection: bool = False,
+    _defer_activation_bwd: bool = False,
+    _projection_grad_carriers: tuple[Array, ...] | None = None,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
     means = jnp.asarray(means)
@@ -1680,6 +1682,18 @@ def rasterization_2dgs(
             and N >= _vis_min_2d
             and math.ceil(width / 16) * math.ceil(height / 16) <= 1 << 24
         )
+    defer_act_2d = bool(
+        _defer_activation_bwd
+        and want_fused_ell_2d
+        and C == 1
+        and not batch_shape
+        and _use_pallas(means.dtype)
+    )
+    tile_count_spec_2d: tuple[int, int, int] | None = (
+        (tile_size, math.ceil(width / tile_size), math.ceil(height / tile_size))
+        if (want_fused_ell_2d and _use_pallas(means.dtype) and tile_size <= 16)
+        else None
+    )
     proj_out = fully_fused_projection_2dgs(
         means,
         quats,
@@ -1696,14 +1710,21 @@ def rasterization_2dgs(
         sparse_grad=sparse_grad,
         _compute_cam_grad=_compute_cam_grad,
         _packed_slots=_packed_slots if packed else None,
-        _ell_opacities=jax.lax.stop_gradient(opacities) if want_fused_ell_2d else None,
+        _ell_opacities=(opacities if defer_act_2d else jax.lax.stop_gradient(opacities))
+        if want_fused_ell_2d
+        else None,
         _ell_include_lp_pad=False,
         _visible_only=vis_only_2d,
         _vis_words=vis_only_2d,
+        _defer_activation_bwd=defer_act_2d,
+        _tile_count_spec=tile_count_spec_2d,
     )
     vis_words_2d: Array | None = None
     if vis_only_2d:
         *proj_out, vis_words_2d = proj_out
+    tile_counts_2d: Array | None = None
+    if tile_count_spec_2d is not None:
+        *proj_out, tile_counts_2d = proj_out
     fused_ell_m2d_2d: Array | None = None
     fused_ell_con_2d: Array | None = None
     if packed:
@@ -1721,7 +1742,18 @@ def rasterization_2dgs(
         proj_opacities = opacities.reshape(B, N)[batch_ids, gaussian_ids]
     else:
         batch_ids = camera_ids = gaussian_ids = None
-        if want_fused_ell_2d:
+        if defer_act_2d:
+            (
+                radii,
+                means2d,
+                depths,
+                ray_transforms,
+                normals,
+                fused_ell_m2d_2d,
+                fused_ell_con_2d,
+                proj_opacities,
+            ) = proj_out
+        elif want_fused_ell_2d:
             (
                 radii,
                 means2d,
@@ -1731,9 +1763,34 @@ def rasterization_2dgs(
                 fused_ell_m2d_2d,
                 fused_ell_con_2d,
             ) = proj_out
+            proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
         else:
             radii, means2d, depths, ray_transforms, normals = proj_out
-        proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
+            proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
+
+    proj_2d_state: tuple[Array, Array] | None = None
+    if (
+        _projection_grad_carriers is not None
+        and len(_projection_grad_carriers) == 5
+        and vis_only_2d
+        and defer_act_2d
+        and not packed
+        and _use_pallas(means.dtype)
+    ):
+        proj_2d_state = (jax.lax.stop_gradient(ray_transforms), jax.lax.stop_gradient(means2d))
+        means2d = jax.lax.stop_gradient(means2d) + _projection_grad_carriers[0]
+        ray_transforms = jax.lax.stop_gradient(ray_transforms) + _projection_grad_carriers[1]
+        proj_opacities = jax.lax.stop_gradient(proj_opacities) + _projection_grad_carriers[2]
+        depths = (
+            jax.lax.stop_gradient(depths) + _projection_grad_carriers[3]
+            if has_depth
+            else jax.lax.stop_gradient(depths)
+        )
+        normals = (
+            jax.lax.stop_gradient(normals) + _projection_grad_carriers[4]
+            if not _skip_aux_outputs
+            else jax.lax.stop_gradient(normals)
+        )
 
     if gradient_2dgs_carrier is not None:
         densify = (
@@ -1750,7 +1807,44 @@ def rasterization_2dgs(
         densify = jnp.zeros_like(means2d)
 
     valid_gauss = jnp.all(radii > 0, axis=-1)
-    if sh_degree is not None:
+    pack_sh3_2d: tuple[Array, Array, Array, Array] | None = None
+    mask_sh_grad_2d = False
+    if (
+        vis_only_2d
+        and has_color
+        and sh_degree is not None
+        and _use_pallas(means.dtype)
+        and _use_pallas(depths.dtype)
+        and not bool(jax.config.jax_enable_x64)
+    ):
+        mask_sh_grad_2d = True
+        if (
+            sh_degree == 3
+            and _shn_v_gate is None
+            and _means_sh is None
+            and isinstance(colors, tuple)
+            and colors[0].shape == (N, 1, 3)
+            and colors[1].shape == (N, 15, 3)
+            and means.dtype == colors[0].dtype == colors[1].dtype == jnp.float32
+        ):
+            from .pallas._mgpu import _is_blackwell
+
+            if _is_blackwell():
+                act_deg_arr = (
+                    jnp.asarray(_active_sh_degree, dtype=jnp.int32).reshape(1)
+                    if _active_sh_degree is not None
+                    else jnp.full((1,), 3, dtype=jnp.int32)
+                )
+                pack_sh3_2d = (
+                    means.reshape(-1),
+                    viewmats.astype(jnp.float32).reshape(-1),
+                    colors[1].reshape(-1),
+                    act_deg_arr,
+                )
+    if pack_sh3_2d is not None:
+        assert isinstance(colors, tuple)
+        c_eval = colors[0].reshape(1, N, 3)
+    elif sh_degree is not None:
         sh_coeffs_2d: Any = (
             _gather_packed_sh(colors, batch_shape, C, N, batch_ids, camera_ids, gaussian_ids)
             if (packed and gaussian_ids is not None)
@@ -1869,6 +1963,7 @@ def rasterization_2dgs(
         _return_compact_vis=can_compact_2d,
         _ell_means2d=isect_ell_m2d_2d,
         _lp_filter_inv_sq=lp_inv_sq_2d,
+        _precomputed_counts=(tile_counts_2d, False) if tile_counts_2d is not None else None,
     )
     compact_vis_2d = None
     if can_compact_2d:
@@ -1933,6 +2028,8 @@ def rasterization_2dgs(
         _skip_median=bool(_skip_median and depth_mode != "median"),
         _depth_feature=depth_feature,
         _vis_words=vis_words_2d,
+        _mask_sh_grad=mask_sh_grad_2d,
+        _pack_sh3=pack_sh3_2d,
     )
 
     raw_render_colors = render_colors
@@ -2038,10 +2135,12 @@ def rasterization_2dgs(
     meta["max_isects_required"] = isect_required[0]
     meta["isect_overflow"] = isect_overflow[0]
     if _defer_sh_bwd:
-        meta["sh_colors"] = c_eval
+        meta["sh_colors"] = None if mask_sh_grad_2d else c_eval
     if vis_words_2d is not None:
         # Same layout as radii > 0 (one camera): the trainer's Adam tail reads them instead.
         meta["_vis_words"] = vis_words_2d
+    if proj_2d_state is not None:
+        meta["_projection_2dgs_state"] = proj_2d_state
     return (
         render_colors,
         render_alphas,
