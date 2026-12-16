@@ -1679,8 +1679,8 @@ def rasterize_to_pixels(
         _compact_vis: Internal. Optional ``(vis_ids, vis_count)`` pair returned by
             ``isect_tiles(..., _return_compact_vis=True)`` on the Pallas backend when
             ``flatten_ids`` stores ascending compact visible indices.
-        _radii: Internal. Optional projected radii used on the Pallas backend to skip culled
-            entries during uncompacted AoS attribute packing.
+        _radii: Internal. Optional projected radii used on the Pallas and CuTe backends to skip
+            culled entries during uncompacted AoS attribute packing.
         _vis_words: Internal. Optional visibility words of ``_radii`` (one bit per entry, as
             returned by the Pallas projection with a tile-count spec); the Pallas backward zero
             fill reads them instead of ``_radii``.
@@ -1752,6 +1752,8 @@ def rasterize_to_pixels(
             absgrad_carrier=absgrad_carrier,
             pair_count=_pair_count,
             has_alpha_grad=_has_alpha_grad,
+            radii=_radii,
+            skip_invisible_zero=_skip_invisible_zero,
         )
     return _rasterize_to_pixels(
         means2d,

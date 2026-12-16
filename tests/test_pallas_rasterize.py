@@ -633,6 +633,77 @@ def test_cute_3dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.Monke
 
 
 @pytest.mark.gpu
+def test_cute_3dgs_radii_gated_pack_and_zero_fill():
+    """With radii, the CuTe AoS pack skips culled rows and the backward zeroes the wide
+    gradients only on 32-row groups with a visible row.
+
+    Culled rows (radii 0, no tiles) hold NaN inputs. The forward is bit-identical to the ungated
+    path, the visible rows' gradients agree up to atomic order, and the opacity gradient of a
+    culled row is zero (it is always zeroed).
+    """
+    from splatax._ops import isect_offset_encode, isect_tiles
+    from splatax.kernels.rasterize import rasterize_3dgs_cute
+
+    rng = np.random.default_rng(780)
+    m_cnt, w_px, h_px, ts = 3000, 320, 256, 16
+    tw, th = w_px // ts, h_px // ts
+    culled = rng.random(m_cnt) < 1.0 / 3.0
+    culled[64:96] = True  # one whole 32-row group without a visible row
+    m2d_np = rng.uniform([0.0, 0.0], [w_px, h_px], size=(m_cnt, 2))
+    con_np = np.broadcast_to(np.array([0.01, 0.002, 0.012]), (m_cnt, 3)).copy()
+    col_np = rng.uniform(0.0, 1.0, size=(m_cnt, 3))
+    opa_np = rng.uniform(0.02, 0.2, size=m_cnt)
+    for arr in (m2d_np, con_np, col_np):
+        arr[culled] = np.nan
+    opa_np[culled] = np.nan
+    rad = jnp.asarray(np.where(culled, 0, 24)[None, :, None].repeat(2, -1), dtype=jnp.int32)
+    m2d = jnp.asarray(m2d_np[None], dtype=jnp.float32)
+    con = jnp.asarray(con_np[None], dtype=jnp.float32)
+    col = jnp.asarray(col_np[None], dtype=jnp.float32)
+    opa = jnp.asarray(opa_np[None], dtype=jnp.float32)
+    dep = jnp.asarray(rng.uniform(1.0, 10.0, size=(1, m_cnt)), dtype=jnp.float32)
+    _, isect_ids, fids, pc = isect_tiles(
+        m2d, rad, dep, tile_size=ts, tile_width=tw, tile_height=th, _return_pair_count=True
+    )
+    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    w_rgb = jnp.asarray(rng.normal(size=(1, h_px, w_px, 3)), dtype=jnp.float32)
+
+    def run(gated: bool) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        def loss(m, c, cl, o):
+            rgb, alpha = rasterize_3dgs_cute(
+                m,
+                c,
+                cl,
+                o,
+                w_px,
+                h_px,
+                ts,
+                offs,
+                fids,
+                pair_count=pc,
+                radii=rad if gated else None,
+                skip_invisible_zero=gated,
+            )
+            return jnp.sum(rgb * w_rgb) + jnp.sum(alpha), (rgb, alpha)
+
+        (_, outs), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2, 3), has_aux=True))(
+            m2d, con, col, opa
+        )
+        return [np.asarray(x) for x in outs], [np.asarray(g)[0] for g in grads]
+
+    outs_gated, grads_gated = run(True)
+    outs_ref, grads_ref = run(False)
+    assert np.isfinite(outs_ref[0]).all() and float(outs_ref[1].max()) > 0.5
+    for got, ref in zip(outs_gated, outs_ref, strict=True):
+        assert np.array_equal(got, ref)
+    for got, ref in zip(grads_gated, grads_ref, strict=True):
+        np.testing.assert_allclose(
+            got[~culled], ref[~culled], rtol=1e-4, atol=1e-6 * float(np.abs(ref[~culled]).max())
+        )
+    assert np.all(grads_gated[3][culled] == 0.0)
+
+
+@pytest.mark.gpu
 def test_cute_2dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.MonkeyPatch):
     """The fused 2DGS kernels in longest-first tile order match raster order.
 

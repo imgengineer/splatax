@@ -28,6 +28,7 @@ from . import half2
 from ._common import (
     _NEG_LOG2E,
     _cp_async_16,
+    _ld_global_v4_i32,
     _ld_shared_v4_f32,
     _red_add_gpu,
     _st_global_v4_f32,
@@ -205,18 +206,31 @@ def _pack_aos_3dgs_kernel(
     colors: cute.Tensor,
     opacities: cute.Tensor,
     packed_attrs: cute.Tensor,
+    radii: cute.Tensor,
     n_gauss: int,
     cdim: cutlass.Constexpr,
     aos_stride: cutlass.Constexpr,
+    has_radii: cutlass.Constexpr,
 ):
     """Pack SoA rasterizer inputs into 16B-aligned AoS tuples (8 or 12 float32s per Gaussian).
 
-    A 12-float record also carries the Gaussian's `_cull_limit` in slot `_AOS_CULL_SLOT`.
+    A 12-float record also carries the Gaussian's `_cull_limit` in slot `_AOS_CULL_SLOT`. With
+    ``has_radii``, pairs of rows without a visible Gaussian are skipped: only rows with tiles are
+    ever read, and a pair of records fills whole 32-byte sectors.
     """
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     i = bidx * 256 + tid
-    if i < n_gauss:
+    keep = i < n_gauss
+    if cutlass.const_expr(has_radii):
+        if keep:
+            pr = i >> 1
+            if 2 * pr + 1 < n_gauss:
+                r0, r1, r2, r3 = _ld_global_v4_i32(radii.iterator + pr * 4)
+                keep = (r0 > 0 and r1 > 0) or (r2 > 0 and r3 > 0)
+            else:
+                keep = radii[pr * 4] > 0 and radii[pr * 4 + 1] > 0
+    if keep:
         base = i * aos_stride
         c_base = i * cdim
         c0 = conics[i * 3]
@@ -386,6 +400,61 @@ def _zero_rast_grads_kernel(
     if cutlass.const_expr(not compute_absgrad):
         if i == 0:
             g_absgrad[0] = z
+
+
+@cute.kernel
+def _zero_rast_grads_vis_kernel(
+    g_means2d: cute.Tensor,
+    g_conics: cute.Tensor,
+    g_colors: cute.Tensor,
+    g_opacities: cute.Tensor,
+    g_bg: cute.Tensor,
+    g_absgrad: cute.Tensor,
+    radii: cute.Tensor,
+    n_gauss: int,
+    bg_elems: int,
+    cdim: cutlass.Constexpr,
+    has_bg: cutlass.Constexpr,
+    compute_absgrad: cutlass.Constexpr,
+):
+    """Zero the per-row gradient buffers only on 32-row groups with a visible Gaussian.
+
+    One warp per group. The trainer reads the means2d, conic, colour and absgrad gradients only
+    where ``radii > 0`` (projection backward and Adam tail), so the rows of other groups keep
+    stale values. Opacity gradients are zeroed everywhere (the MCMC regularizers read every row).
+    """
+    tid, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    lane = tid & 31
+    grp = bidx * 8 + (tid >> 5)
+    row = grp * 32 + lane
+    vis = False
+    if row < n_gauss:
+        vis = radii[row * 2] > 0 and radii[row * 2 + 1] > 0
+    z = cute.Float32(0.0)
+    if lane < 8:
+        _zero_vec4(g_opacities, n_gauss, grp * 8 + lane, z)
+    if cute.arch.vote_any_sync(vis):
+        if lane < 16:
+            _zero_vec4(g_means2d, n_gauss * 2, grp * 16 + lane, z)
+            if cutlass.const_expr(compute_absgrad):
+                _zero_vec4(g_absgrad, n_gauss * 2, grp * 16 + lane, z)
+        if lane < 24:
+            _zero_vec4(g_conics, n_gauss * 3, grp * 24 + lane, z)
+        for v in cutlass.range_constexpr(0, 8 * cdim, 32):
+            if v + lane < 8 * cdim:
+                _zero_vec4(g_colors, n_gauss * cdim, grp * 8 * cdim + v + lane, z)
+    if bidx == 0:
+        if cutlass.const_expr(has_bg):
+            v = tid
+            while v < (bg_elems + 3) // 4:
+                _zero_vec4(g_bg, bg_elems, v, z)
+                v += 256
+        elif tid == 0:
+            g_bg[0] = z
+        if cutlass.const_expr(not compute_absgrad):
+            if tid == 0:
+                g_absgrad[0] = z
 
 
 # Margins that keep `_cull_limit` and `_rect_min_sigma_le` conservative in float32.
@@ -1682,6 +1751,7 @@ def launch_forward_3dgs(
     masks: cute.Tensor,
     pair_count: cute.Tensor,
     tile_order: cute.Tensor,
+    radii: cute.Tensor,
     out_rgb: cute.Tensor,
     out_alpha: cute.Tensor,
     out_final_t: cute.Tensor,
@@ -1704,10 +1774,20 @@ def launch_forward_3dgs(
     use_aos: cutlass.Constexpr,
     aos_stride: cutlass.Constexpr,
     use_lpt: cutlass.Constexpr,
+    has_radii: cutlass.Constexpr,
 ):
     if cutlass.const_expr(use_aos) and n_gauss > 0 and n_isects > 0:
         _pack_aos_3dgs_kernel(
-            means2d, conics, colors, opacities, out_packed, n_gauss, cdim, aos_stride
+            means2d,
+            conics,
+            colors,
+            opacities,
+            out_packed,
+            radii,
+            n_gauss,
+            cdim,
+            aos_stride,
+            has_radii,
         ).launch(grid=[(n_gauss + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
     block_sz: cutlass.Constexpr = min(256, ((tile_size * tile_size + 31) // 32) * 32)
     _forward_3dgs_kernel(
@@ -1762,6 +1842,7 @@ def launch_backward_3dgs(
     v_rgb: cute.Tensor,
     v_alpha: cute.Tensor,
     tile_order: cute.Tensor,
+    radii: cute.Tensor,
     g_means2d: cute.Tensor,
     g_conics: cute.Tensor,
     g_colors: cute.Tensor,
@@ -1785,23 +1866,40 @@ def launch_backward_3dgs(
     aos_stride: cutlass.Constexpr,
     has_alpha_grad: cutlass.Constexpr,
     use_lpt: cutlass.Constexpr,
+    skip_zero: cutlass.Constexpr,
 ):
     bg_z = n_images * cdim if has_bg else 1
-    max_z = max(n_gauss * max(cdim, 3), bg_z)
-    z_grid = max(((max_z + 3) // 4 + 255) // 256, 1)
-    _zero_rast_grads_kernel(
-        g_means2d,
-        g_conics,
-        g_colors,
-        g_opacities,
-        g_bg,
-        g_absgrad,
-        n_gauss,
-        bg_z,
-        cdim,
-        has_bg,
-        compute_absgrad,
-    ).launch(grid=[z_grid, 1, 1], block=[256, 1, 1], stream=stream)
+    if cutlass.const_expr(skip_zero):
+        _zero_rast_grads_vis_kernel(
+            g_means2d,
+            g_conics,
+            g_colors,
+            g_opacities,
+            g_bg,
+            g_absgrad,
+            radii,
+            n_gauss,
+            bg_z,
+            cdim,
+            has_bg,
+            compute_absgrad,
+        ).launch(grid=[max((n_gauss + 255) // 256, 1), 1, 1], block=[256, 1, 1], stream=stream)
+    else:
+        max_z = max(n_gauss * max(cdim, 3), bg_z)
+        z_grid = max(((max_z + 3) // 4 + 255) // 256, 1)
+        _zero_rast_grads_kernel(
+            g_means2d,
+            g_conics,
+            g_colors,
+            g_opacities,
+            g_bg,
+            g_absgrad,
+            n_gauss,
+            bg_z,
+            cdim,
+            has_bg,
+            compute_absgrad,
+        ).launch(grid=[z_grid, 1, 1], block=[256, 1, 1], stream=stream)
 
     if n_isects > 0 or has_bg:
         if cutlass.const_expr(tile_size == 16 and use_aos):
@@ -1897,6 +1995,7 @@ def _get_rast3d_fwd_call(
     has_mask: bool,
     has_pair_count: bool,
     save_bwd_state: bool,
+    has_radii: bool = False,
 ):
     from cutlass.jax import cutlass_call
 
@@ -1934,6 +2033,7 @@ def _get_rast3d_fwd_call(
         use_aos=use_aos,
         aos_stride=aos_stride,
         use_lpt=use_lpt,
+        has_radii=has_radii and use_aos,
     )
 
 
@@ -1952,6 +2052,7 @@ def _get_rast3d_bwd_call(
     has_mask: bool,
     has_carrier: bool,
     has_alpha_grad: bool,
+    skip_zero: bool = False,
 ):
     from cutlass.jax import cutlass_call
 
@@ -1988,12 +2089,13 @@ def _get_rast3d_bwd_call(
         aos_stride=aos_stride,
         has_alpha_grad=has_alpha_grad,
         use_lpt=use_lpt,
+        skip_zero=skip_zero,
     )
 
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(10, 24)),
+    nondiff_argnums=tuple(range(11, 27)),
 )
 @vary_outputs
 def _rast3d_cute_op(
@@ -2007,6 +2109,7 @@ def _rast3d_cute_op(
     fid_a,
     msk_a,
     pc_a,
+    rad_a,
     m_count: int,
     n_imgs: int,
     width: int,
@@ -2021,8 +2124,10 @@ def _rast3d_cute_op(
     has_carrier: bool,
     has_pair_count: bool,
     has_alpha_grad: bool,
+    has_radii: bool,
+    skip_zero: bool,
 ):
-    del carrier, has_carrier, has_alpha_grad
+    del carrier, has_carrier, has_alpha_grad, skip_zero
     fwd = _get_rast3d_fwd_call(
         m_count,
         n_imgs,
@@ -2037,6 +2142,7 @@ def _rast3d_cute_op(
         has_mask,
         has_pair_count,
         False,
+        has_radii,
     )
     order = _tile_order_arg(off_a, pc_a, tile_size, n_imgs * tw * th, n_isects, has_pair_count)
     rgb, alpha, _, _, _ = fwd(
@@ -2050,6 +2156,7 @@ def _rast3d_cute_op(
         msk_a,
         pc_a,
         order,
+        rad_a,
     )
     return (
         rgb.reshape(n_imgs, height, width, cdim),
@@ -2068,6 +2175,7 @@ def _rast3d_cute_fwd(
     fid_a,
     msk_a,
     pc_a,
+    rad_a,
     m_count,
     n_imgs,
     width,
@@ -2082,8 +2190,11 @@ def _rast3d_cute_fwd(
     has_carrier,
     has_pair_count,
     has_alpha_grad,
+    has_radii,
+    skip_zero,
 ):
     del carrier, has_carrier, has_alpha_grad
+    rad_a = rad_a.value
     m2d = m2d.value
     con = con.value
     col = col.value
@@ -2107,6 +2218,7 @@ def _rast3d_cute_fwd(
         has_mask,
         has_pair_count,
         True,
+        has_radii,
     )
     order = _tile_order_arg(off_a, pc_a, tile_size, n_imgs * tw * th, n_isects, has_pair_count)
     rgb, alpha, final_t, last_local, packed_attrs = fwd(
@@ -2120,6 +2232,7 @@ def _rast3d_cute_fwd(
         msk_a,
         pc_a,
         order,
+        rad_a,
     )
     use_aos = _should_use_aos(cdim, m_count, n_isects, True)
     dummy1 = jnp.zeros((1,), dtype=jnp.float32)
@@ -2131,7 +2244,18 @@ def _rast3d_cute_fwd(
     return (
         rgb.reshape(n_imgs, height, width, cdim),
         alpha.reshape(n_imgs, height, width, 1),
-    ), (*saved_soa, packed_attrs, bg, off_a, fid_a, msk_a, final_t, last_local, order)
+    ), (
+        *saved_soa,
+        packed_attrs,
+        bg,
+        off_a,
+        fid_a,
+        msk_a,
+        final_t,
+        last_local,
+        order,
+        rad_a if skip_zero else jnp.zeros((1,), dtype=jnp.int32),
+    )
 
 
 def _rast3d_cute_bwd(
@@ -2149,11 +2273,27 @@ def _rast3d_cute_bwd(
     has_carrier,
     has_pair_count,
     has_alpha_grad,
+    has_radii,
+    skip_zero,
     res,
     cotangents,
 ):
-    del has_pair_count
-    m2d, con, col, opa, packed_attrs, bg, off_a, fid_a, msk_a, final_t, last_local, order = res
+    del has_pair_count, has_radii
+    (
+        m2d,
+        con,
+        col,
+        opa,
+        packed_attrs,
+        bg,
+        off_a,
+        fid_a,
+        msk_a,
+        final_t,
+        last_local,
+        order,
+        rad_a,
+    ) = res
     v_rgb, v_alpha = cotangents
     SymZero = jax.custom_derivatives.SymbolicZero
     eff_alpha_grad = bool(has_alpha_grad) and (not isinstance(v_alpha, SymZero))
@@ -2182,6 +2322,7 @@ def _rast3d_cute_bwd(
         has_mask,
         has_carrier,
         eff_alpha_grad,
+        skip_zero,
     )
     gm, gc, gcol, gop, gbg, gabs = bwd(
         m2d.reshape(-1),
@@ -2198,6 +2339,7 @@ def _rast3d_cute_bwd(
         v_rgb_arr,
         v_alpha_arg,
         order,
+        rad_a,
     )
     return (
         gm.reshape(m_alloc, 2),
@@ -2206,6 +2348,7 @@ def _rast3d_cute_bwd(
         gop.reshape(m_alloc),
         gbg if has_bg else jnp.zeros_like(bg),
         gabs.reshape(m_alloc, 2) if has_carrier else jnp.zeros((1, 2), dtype=jnp.float32),
+        None,
         None,
         None,
         None,
@@ -2233,8 +2376,16 @@ def rasterize_3dgs_cute(
     *,
     pair_count: Array | None = None,
     has_alpha_grad: bool = True,
+    radii: Array | None = None,
+    skip_invisible_zero: bool = False,
 ) -> tuple[Array, Array]:
-    """CuTe GPU 3DGS rasterizer with SMEM batching, warp-vote skip, and exact custom_vjp."""
+    """CuTe GPU 3DGS rasterizer with SMEM batching, warp-vote skip, and exact custom_vjp.
+
+    ``radii`` (the projected radii of ``means2d``, ``int32 (..., 2)``) lets the AoS pack skip
+    rows without a visible Gaussian. With ``skip_invisible_zero`` the backward zeroes the means2d,
+    conic, colour and absgrad gradients only on 32-row groups with ``radii > 0``; only safe when
+    every consumer reads those gradients only where ``radii > 0``, as in the trainer.
+    """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
     n_imgs = int(math.prod(batch_img_shape)) if batch_img_shape else 1
@@ -2289,6 +2440,13 @@ def rasterize_3dgs_cute(
         if has_pc
         else jnp.zeros((1,), dtype=jnp.int32)
     )
+    has_radii = radii is not None and M > 0 and int(radii.size) == 2 * M
+    rad_arg = (
+        jnp.asarray(radii, dtype=jnp.int32).reshape(-1)
+        if has_radii
+        else jnp.zeros((1,), dtype=jnp.int32)
+    )
+    skip_zero = bool(skip_invisible_zero) and has_radii
 
     rgb, alpha = _rast3d_cute_op(
         m2d_safe,
@@ -2301,6 +2459,7 @@ def rasterize_3dgs_cute(
         fids_safe,
         mask_arg,
         pc_arg,
+        rad_arg,
         M,
         n_imgs,
         image_width,
@@ -2315,6 +2474,8 @@ def rasterize_3dgs_cute(
         has_carrier,
         has_pc,
         bool(has_alpha_grad),
+        has_radii,
+        skip_zero,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),
