@@ -16,10 +16,250 @@ import jax.numpy as jnp
 from cutlass.memory import SmemAllocator
 from jax import Array
 
-from .._constants import GAUSSIAN_EXTEND
+from .._constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, GAUSSIAN_EXTEND
 from ..pallas._vma import vary_outputs, vma_bwd, vma_fwd
-from ._common import _warp_sum, _zero_vec4
+from ._common import _ld_global_v4_f32, _st_global_v4_f32, _warp_sum, _zero_vec4
 from .isect import _bucket_pairs
+
+
+@cute.jit
+def _eval_2dgs_ell_conic(
+    mx: cute.Float32,
+    my: cute.Float32,
+    rx,
+    ry,
+    M00: cute.Float32,
+    M01: cute.Float32,
+    M02: cute.Float32,
+    M10: cute.Float32,
+    M11: cute.Float32,
+    M12: cute.Float32,
+    M20: cute.Float32,
+    M21: cute.Float32,
+    M22: cute.Float32,
+    t: cute.Float32,
+    include_lp_pad: cutlass.Constexpr,
+):
+    """Conservative opacity-aware enclosing ellipse ``(ex, ey, a, b, c)`` for a 2DGS surfel."""
+    m2_sq = M20 * M20 + M21 * M21
+    d_t = t * m2_sq - M22 * M22
+    d_ok = d_t < cute.Float32(-1e-5)
+    safe_dt = d_t if d_ok else cute.Float32(-1.0)
+    inv_dt = cute.Float32(1.0) / safe_dt
+    ex = inv_dt * (t * (M00 * M20 + M01 * M21) - M02 * M22)
+    ey = inv_dt * (t * (M10 * M20 + M11 * M21) - M12 * M22)
+    q00 = t * (M00 * M00 + M01 * M01) - M02 * M02
+    q01 = t * (M00 * M10 + M01 * M11) - M02 * M12
+    q11 = t * (M10 * M10 + M11 * M11) - M12 * M12
+    s00 = ex * ex - inv_dt * q00
+    s01 = ex * ey - inv_dt * q01
+    s11 = ey * ey - inv_dt * q11
+    pad = cute.Float32(1e-4)
+    if cutlass.const_expr(include_lp_pad):
+        ddx = ex - mx
+        ddy = ey - my
+        dm = cute.sqrt(ddx * ddx + ddy * ddy)
+        r_lp = cute.sqrt(t * cute.Float32(1.0 / FILTER_INV_SQUARE_2DGS))
+        r2 = r_lp + dm
+        pad = r2 * r2 + cute.Float32(1e-4)
+    inv_t = cute.Float32(1.005) / t
+    e00 = s00 + pad
+    e11 = s11 + pad
+    c00 = e00 * inv_t
+    c01 = s01 * inv_t
+    c11 = e11 * inv_t
+    det = c00 * c11 - c01 * c01
+    rx_f = cute.Float32(rx)
+    ry_f = cute.Float32(ry)
+    lim_x = rx_f * cute.Float32(1.25)
+    lim_y = ry_f * cute.Float32(1.25)
+    fin_ok = (
+        ((det - det) == cute.Float32(0.0))
+        and ((ex - ex) == cute.Float32(0.0))
+        and ((ey - ey) == cute.Float32(0.0))
+    )
+    use_ell = (
+        d_ok
+        and fin_ok
+        and (s00 > cute.Float32(-1e-4))
+        and (s11 > cute.Float32(-1e-4))
+        and (det > cute.Float32(1e-12))
+        and (e00 <= lim_x * lim_x)
+        and (e11 <= lim_y * lim_y)
+    )
+    safe_det = det if use_ell else cute.Float32(1.0)
+    inv_det = cute.Float32(1.0) / safe_det
+    rx_fb = rx_f + cute.Float32(1.0)
+    ry_fb = ry_f + cute.Float32(1.0)
+    t_half = cute.Float32(0.5) * t
+    fb_a = t_half / (rx_fb * rx_fb)
+    fb_c = t_half / (ry_fb * ry_fb)
+    omx = ex if use_ell else mx
+    omy = ey if use_ell else my
+    oa = c11 * inv_det if use_ell else fb_a
+    ob = -c01 * inv_det if use_ell else cute.Float32(0.0)
+    oc = c00 * inv_det if use_ell else fb_c
+    return omx, omy, oa, ob, oc
+
+
+@cute.jit
+def _store_2dgs_ell_conic(
+    mx: cute.Float32,
+    my: cute.Float32,
+    rx,
+    ry,
+    M00: cute.Float32,
+    M01: cute.Float32,
+    M02: cute.Float32,
+    M10: cute.Float32,
+    M11: cute.Float32,
+    M12: cute.Float32,
+    M20: cute.Float32,
+    M21: cute.Float32,
+    M22: cute.Float32,
+    opa: cute.Float32,
+    out_ell_m2d: cute.Tensor,
+    out_ell_con: cute.Tensor,
+    idx,
+    include_lp_pad: cutlass.Constexpr,
+):
+    if opa >= cute.Float32(ALPHA_THRESHOLD):
+        t_raw = cute.Float32(2.0) * cute.log(opa * cute.Float32(1.0 / ALPHA_THRESHOLD))
+        t = cute.min(t_raw, cute.Float32(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND))
+        if t > cute.Float32(0.0):
+            omx, omy, oa, ob, oc = _eval_2dgs_ell_conic(
+                mx,
+                my,
+                rx,
+                ry,
+                M00,
+                M01,
+                M02,
+                M10,
+                M11,
+                M12,
+                M20,
+                M21,
+                M22,
+                t,
+                include_lp_pad,
+            )
+            out_ell_m2d[idx * 2] = omx
+            out_ell_m2d[idx * 2 + 1] = omy
+            out_ell_con[idx * 3] = oa
+            out_ell_con[idx * 3 + 1] = ob
+            out_ell_con[idx * 3 + 2] = oc
+
+
+@cute.kernel
+def _conics_from_2dgs_kernel(
+    means2d: cute.Tensor,
+    radii: cute.Tensor,
+    ray_transforms: cute.Tensor,
+    opacities: cute.Tensor,
+    out_ell_m2d: cute.Tensor,
+    out_ell_con: cute.Tensor,
+    n_entries: int,
+    include_lp_pad: cutlass.Constexpr,
+):
+    tid, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    i = bidx * 256 + tid
+    if i < n_entries:
+        rx = radii[i * 2]
+        ry = radii[i * 2 + 1]
+        if rx > 0 and ry > 0:
+            rb = i * 9
+            _store_2dgs_ell_conic(
+                means2d[i * 2],
+                means2d[i * 2 + 1],
+                rx,
+                ry,
+                ray_transforms[rb],
+                ray_transforms[rb + 1],
+                ray_transforms[rb + 2],
+                ray_transforms[rb + 3],
+                ray_transforms[rb + 4],
+                ray_transforms[rb + 5],
+                ray_transforms[rb + 6],
+                ray_transforms[rb + 7],
+                ray_transforms[rb + 8],
+                opacities[i],
+                out_ell_m2d,
+                out_ell_con,
+                i,
+                include_lp_pad,
+            )
+
+
+@cute.jit
+def launch_conics_from_2dgs(
+    stream: cuda.CUstream,
+    means2d: cute.Tensor,
+    radii: cute.Tensor,
+    ray_transforms: cute.Tensor,
+    opacities: cute.Tensor,
+    out_ell_m2d: cute.Tensor,
+    out_ell_con: cute.Tensor,
+    *,
+    n_entries: int,
+    include_lp_pad: cutlass.Constexpr,
+):
+    if n_entries > 0:
+        _conics_from_2dgs_kernel(
+            means2d,
+            radii,
+            ray_transforms,
+            opacities,
+            out_ell_m2d,
+            out_ell_con,
+            n_entries,
+            include_lp_pad,
+        ).launch(grid=[(n_entries + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
+
+
+@functools.lru_cache(maxsize=64)
+def _get_conics_from_2dgs_call(n_entries: int, include_lp_pad: bool):
+    from cutlass.jax import cutlass_call
+
+    return cutlass_call(
+        launch_conics_from_2dgs,
+        compile_key=launch_conics_from_2dgs,
+        output_shape_dtype=(
+            jax.ShapeDtypeStruct((n_entries * 2,), jnp.float32),
+            jax.ShapeDtypeStruct((n_entries * 3,), jnp.float32),
+        ),
+        use_static_tensors=True,
+        vmap_method="sequential",
+        n_entries=n_entries,
+        include_lp_pad=include_lp_pad,
+    )
+
+
+def conics_from_2dgs_cute(
+    means2d: Array,
+    radii: Array,
+    ray_transforms: Array,
+    opacities: Array,
+    *,
+    include_lp_pad: bool = True,
+) -> tuple[Array, Array]:
+    """Build conservative opacity-aware enclosing AccuTile ellipses for 2DGS surfels."""
+    orig_m2d_shape = means2d.shape
+    n_entries = int(opacities.size)
+    if n_entries == 0:
+        return (
+            means2d.astype(jnp.float32),
+            jnp.zeros((*orig_m2d_shape[:-1], 3), dtype=jnp.float32),
+        )
+    call = _get_conics_from_2dgs_call(n_entries, bool(include_lp_pad))
+    em2, econ = call(
+        means2d.astype(jnp.float32).reshape(-1),
+        radii.astype(jnp.int32).reshape(-1),
+        ray_transforms.astype(jnp.float32).reshape(-1),
+        opacities.astype(jnp.float32).reshape(-1),
+    )
+    return em2.reshape(orig_m2d_shape), econ.reshape(*orig_m2d_shape[:-1], 3)
 
 
 @cute.kernel
@@ -31,6 +271,7 @@ def _proj_2dgs_fwd_kernel(
     Ks: cute.Tensor,  # [B * C * 9]
     in_vis: cute.Tensor,  # [B * C * N] i8 if packed_mode == 2 else [1]
     in_slots: cute.Tensor,  # [B * C * N] i32 if packed_mode == 2 else [1]
+    ell_opa: cute.Tensor,  # [B * N] f32 if has_ell_opa else [1]
     out_vis: cute.Tensor,  # [B * C * N] i8 if packed_mode == 1 else [1]
     out_b: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
     out_c: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
@@ -40,38 +281,37 @@ def _proj_2dgs_fwd_kernel(
     out_depths: cute.Tensor,  # [out_n] f32
     out_rt: cute.Tensor,  # [out_n * 9] f32
     out_normals: cute.Tensor,  # [out_n * 3] f32
-    n_total: int,
+    out_ell_m2d: cute.Tensor,  # [out_n * 2] f32 if has_ell_opa else [1]
+    out_ell_con: cute.Tensor,  # [out_n * 3] f32 if has_ell_opa else [1]
+    out_vis_words: cute.Tensor,  # [B * C * n_vis_words] i32 if emit_words else [1]
     n_cams: int,
     n_gauss: int,
+    n_vis_words: int,
     width: int,
     height: int,
     near_plane: float,
     far_plane: float,
     radius_clip: float,
     packed_mode: cutlass.Constexpr,  # 0: dense, 1: vis-probe, 2: packed emit
+    has_ell_opa: cutlass.Constexpr,
+    ell_include_lp_pad: cutlass.Constexpr,
+    visible_only: cutlass.Constexpr,
+    emit_words: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
-    bidx, _, _ = cute.arch.block_idx()
-    idx = bidx * 256 + tid
-    run_entry = idx < n_total
+    bc, bid_y, _ = cute.arch.block_idx()
+    n = bid_y * 128 + tid
+    idx = bc * n_gauss + n
+    run_entry = n < n_gauss
     if cutlass.const_expr(packed_mode == 2):
         if run_entry:
             run_entry = in_vis[idx] != 0
+    vis_bit = False
     if run_entry:
-        bc = idx // n_gauss
         b = bc // n_cams
-        n = idx - bc * n_gauss
         bn = b * n_gauss + n
 
         vm_b = bc * 16
-        R00 = viewmats[vm_b]
-        R01 = viewmats[vm_b + 1]
-        R02 = viewmats[vm_b + 2]
-        t0 = viewmats[vm_b + 3]
-        R10 = viewmats[vm_b + 4]
-        R11 = viewmats[vm_b + 5]
-        R12 = viewmats[vm_b + 6]
-        t1 = viewmats[vm_b + 7]
         R20 = viewmats[vm_b + 8]
         R21 = viewmats[vm_b + 9]
         R22 = viewmats[vm_b + 10]
@@ -80,8 +320,6 @@ def _proj_2dgs_fwd_kernel(
         mx = means[bn * 3]
         my = means[bn * 3 + 1]
         mz = means[bn * 3 + 2]
-        mc0 = R00 * mx + R01 * my + R02 * mz + t0
-        mc1 = R10 * mx + R11 * my + R12 * mz + t1
         mc2 = R20 * mx + R21 * my + R22 * mz + t2
 
         valid = mc2 > near_plane and mc2 < far_plane
@@ -103,10 +341,18 @@ def _proj_2dgs_fwd_kernel(
         nor2 = cute.Float32(0.0)
 
         if valid:
-            qw = quats[bn * 4]
-            qx = quats[bn * 4 + 1]
-            qy = quats[bn * 4 + 2]
-            qz = quats[bn * 4 + 3]
+            R00 = viewmats[vm_b]
+            R01 = viewmats[vm_b + 1]
+            R02 = viewmats[vm_b + 2]
+            t0 = viewmats[vm_b + 3]
+            R10 = viewmats[vm_b + 4]
+            R11 = viewmats[vm_b + 5]
+            R12 = viewmats[vm_b + 6]
+            t1 = viewmats[vm_b + 7]
+            mc0 = R00 * mx + R01 * my + R02 * mz + t0
+            mc1 = R10 * mx + R11 * my + R12 * mz + t1
+
+            qw, qx, qy, qz = _ld_global_v4_f32(quats.iterator + bn * 4)
             q_inv = cute.rsqrt(cute.max(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12)))
             w = qw * q_inv
             x = qx * q_inv
@@ -195,6 +441,7 @@ def _proj_2dgs_fwd_kernel(
             else:
                 valid = False
 
+        vis_bit = valid
         if cutlass.const_expr(packed_mode == 1):
             out_vis[idx] = cutlass.Int8(1) if valid else cutlass.Int8(0)
         elif cutlass.const_expr(packed_mode == 2):
@@ -239,19 +486,54 @@ def _proj_2dgs_fwd_kernel(
             out_normals[idx * 3] = nor0
             out_normals[idx * 3 + 1] = nor1
             out_normals[idx * 3 + 2] = nor2
+            if cutlass.const_expr(has_ell_opa):
+                _store_2dgs_ell_conic(
+                    mean_x,
+                    mean_y,
+                    rx,
+                    ry,
+                    M00,
+                    M01,
+                    M02,
+                    M10,
+                    M11,
+                    M12,
+                    M20,
+                    M21,
+                    M22,
+                    ell_opa[bn],
+                    out_ell_m2d,
+                    out_ell_con,
+                    idx,
+                    ell_include_lp_pad,
+                )
         else:
-            z0 = cute.Float32(0.0)
             out_radii[idx * 2] = cutlass.Int32(0)
             out_radii[idx * 2 + 1] = cutlass.Int32(0)
-            out_means2d[idx * 2] = z0
-            out_means2d[idx * 2 + 1] = z0
-            out_depths[idx] = z0
-            rb = idx * 9
-            for j in cutlass.range_constexpr(9):
-                out_rt[rb + j] = z0
-            out_normals[idx * 3] = z0
-            out_normals[idx * 3 + 1] = z0
-            out_normals[idx * 3 + 2] = z0
+            if cutlass.const_expr(not visible_only):
+                z0 = cute.Float32(0.0)
+                out_means2d[idx * 2] = z0
+                out_means2d[idx * 2 + 1] = z0
+                out_depths[idx] = z0
+                rb = idx * 9
+                for j in cutlass.range_constexpr(9):
+                    out_rt[rb + j] = z0
+                out_normals[idx * 3] = z0
+                out_normals[idx * 3 + 1] = z0
+                out_normals[idx * 3 + 2] = z0
+                if cutlass.const_expr(has_ell_opa):
+                    out_ell_m2d[idx * 2] = z0
+                    out_ell_m2d[idx * 2 + 1] = z0
+                    out_ell_con[idx * 3] = z0
+                    out_ell_con[idx * 3 + 1] = z0
+                    out_ell_con[idx * 3 + 2] = z0
+
+    if cutlass.const_expr(emit_words):
+        w_vis = cutlass.Uint32(cute.arch.vote_ballot_sync(vis_bit))
+        if (tid & 31) == 0:
+            w_col = n >> 5
+            if w_col < n_vis_words:
+                out_vis_words[bc * n_vis_words + w_col] = cutlass.Int32(w_vis)
 
 
 @cute.kernel
@@ -278,9 +560,12 @@ def _proj_2dgs_bwd_kernel(
     n_total: int,
     n_cams: int,
     n_gauss: int,
+    n_vis_words: int,
     single_cam: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
     packed: cutlass.Constexpr,
+    visible_only: cutlass.Constexpr,
+    has_vis_words: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -348,7 +633,12 @@ def _proj_2dgs_bwd_kernel(
         vn_in1 = cute.Float32(0.0)
         vn_in2 = cute.Float32(0.0)
         rb = idx * 9
-        if radii[idx * 2] > 0 and radii[idx * 2 + 1] > 0:
+        if cutlass.const_expr(has_vis_words):
+            w_vis = cutlass.Uint32(radii[bc * n_vis_words + (n >> 5)])
+            vis_row = ((w_vis >> cutlass.Uint32(n & 31)) & cutlass.Uint32(1)) != cutlass.Uint32(0)
+        else:
+            vis_row = radii[idx * 2] > 0 and radii[idx * 2 + 1] > 0
+        if vis_row:
             vmx = v_means2d[idx * 2]
             vmy = v_means2d[idx * 2 + 1]
             vdep = v_depths[idx]
@@ -405,10 +695,7 @@ def _proj_2dgs_bwd_kernel(
             mc1 = R10 * mx + R11 * my + R12 * mz + t1
             mc2 = R20 * mx + R21 * my + R22 * mz + t2
 
-            qw = quats[bn * 4]
-            qx = quats[bn * 4 + 1]
-            qy = quats[bn * 4 + 2]
-            qz = quats[bn * 4 + 3]
+            qw, qx, qy, qz = _ld_global_v4_f32(quats.iterator + bn * 4)
             q_inv = cute.rsqrt(cute.max(qw * qw + qx * qx + qy * qy + qz * qz, cute.Float32(1e-12)))
             w = qw * q_inv
             x = qx * q_inv
@@ -602,10 +889,7 @@ def _proj_2dgs_bwd_kernel(
                 g_means[bn * 3] = gmx
                 g_means[bn * 3 + 1] = gmy
                 g_means[bn * 3 + 2] = gmz
-                g_quats[bn * 4] = gqw
-                g_quats[bn * 4 + 1] = gqx
-                g_quats[bn * 4 + 2] = gqy
-                g_quats[bn * 4 + 3] = gqz
+                _st_global_v4_f32(g_quats.iterator + bn * 4, gqw, gqx, gqy, gqz)
                 g_scales[bn * 3] = gsx
                 g_scales[bn * 3 + 1] = gsy
                 g_scales[bn * 3 + 2] = cute.Float32(0.0)
@@ -621,17 +905,15 @@ def _proj_2dgs_bwd_kernel(
                 cute.arch.atomic_add(g_scales.iterator + bn * 3 + 1, gsy)
         else:
             if cutlass.const_expr((not packed) and single_cam):
-                z0 = cute.Float32(0.0)
-                g_means[bn * 3] = z0
-                g_means[bn * 3 + 1] = z0
-                g_means[bn * 3 + 2] = z0
-                g_quats[bn * 4] = z0
-                g_quats[bn * 4 + 1] = z0
-                g_quats[bn * 4 + 2] = z0
-                g_quats[bn * 4 + 3] = z0
-                g_scales[bn * 3] = z0
-                g_scales[bn * 3 + 1] = z0
-                g_scales[bn * 3 + 2] = z0
+                if vis_row or cutlass.const_expr(not visible_only):
+                    z0 = cute.Float32(0.0)
+                    g_means[bn * 3] = z0
+                    g_means[bn * 3 + 1] = z0
+                    g_means[bn * 3 + 2] = z0
+                    _st_global_v4_f32(g_quats.iterator + bn * 4, z0, z0, z0, z0)
+                    g_scales[bn * 3] = z0
+                    g_scales[bn * 3 + 1] = z0
+                    g_scales[bn * 3 + 2] = z0
 
     # 2-level warp + SMEM block reduction for g_viewmats (256x fewer atomics)
     if cutlass.const_expr(compute_cam_grad):
@@ -695,6 +977,7 @@ def launch_proj_2dgs_fwd(
     Ks: cute.Tensor,
     in_vis: cute.Tensor,
     in_slots: cute.Tensor,
+    ell_opa: cute.Tensor,
     out_vis: cute.Tensor,
     out_b: cute.Tensor,
     out_c: cute.Tensor,
@@ -704,18 +987,26 @@ def launch_proj_2dgs_fwd(
     out_depths: cute.Tensor,
     out_rt: cute.Tensor,
     out_normals: cute.Tensor,
+    out_ell_m2d: cute.Tensor,
+    out_ell_con: cute.Tensor,
+    out_vis_words: cute.Tensor,
     *,
-    n_total: int,
+    n_bc: int,
     n_cams: int,
     n_gauss: int,
+    n_vis_words: int,
     width: int,
     height: int,
     near_plane: float,
     far_plane: float,
     radius_clip: float,
     packed_mode: cutlass.Constexpr,
+    has_ell_opa: cutlass.Constexpr,
+    ell_include_lp_pad: cutlass.Constexpr,
+    visible_only: cutlass.Constexpr,
+    emit_words: cutlass.Constexpr,
 ):
-    if n_total > 0:
+    if n_bc > 0 and n_gauss > 0:
         _proj_2dgs_fwd_kernel(
             means,
             quats,
@@ -724,6 +1015,7 @@ def launch_proj_2dgs_fwd(
             Ks,
             in_vis,
             in_slots,
+            ell_opa,
             out_vis,
             out_b,
             out_c,
@@ -733,16 +1025,23 @@ def launch_proj_2dgs_fwd(
             out_depths,
             out_rt,
             out_normals,
-            n_total,
+            out_ell_m2d,
+            out_ell_con,
+            out_vis_words,
             n_cams,
             n_gauss,
+            n_vis_words,
             width,
             height,
             near_plane,
             far_plane,
             radius_clip,
             packed_mode,
-        ).launch(grid=[(n_total + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
+            has_ell_opa,
+            ell_include_lp_pad,
+            visible_only,
+            emit_words,
+        ).launch(grid=[n_bc, (n_gauss + 127) // 128, 1], block=[128, 1, 1], stream=stream)
 
 
 @cute.kernel
@@ -798,9 +1097,12 @@ def launch_proj_2dgs_bwd(
     bc_count: int,
     n_cams: int,
     n_gauss: int,
+    n_vis_words: int,
     single_cam: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
     packed: cutlass.Constexpr,
+    visible_only: cutlass.Constexpr,
+    has_vis_words: cutlass.Constexpr,
 ):
     zero_geom: cutlass.Constexpr = packed or not single_cam
     if cutlass.const_expr(zero_geom or compute_cam_grad) or n_total == 0:
@@ -844,15 +1146,18 @@ def launch_proj_2dgs_bwd(
             n_total,
             n_cams,
             n_gauss,
+            n_vis_words,
             single_cam,
             compute_cam_grad,
             packed,
+            visible_only,
+            has_vis_words,
         ).launch(grid=[(n_total + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
 @functools.lru_cache(maxsize=256)
 def _get_proj_2dgs_fwd_call(
-    n_total: int,
+    n_bc: int,
     n_cams: int,
     n_gauss: int,
     width: int,
@@ -862,13 +1167,22 @@ def _get_proj_2dgs_fwd_call(
     radius_clip: float,
     packed_mode: int = 0,
     out_n: int = 0,
+    has_ell_opa: bool = False,
+    ell_include_lp_pad: bool = True,
+    visible_only: bool = False,
+    emit_words: bool = False,
 ):
     from cutlass.jax import cutlass_call
 
+    n_total = n_bc * n_gauss
+    n_vis_words = (n_gauss + 31) // 32
     n_o = n_total if packed_mode == 0 else max(out_n, 1)
     vis_n = n_total if packed_mode == 1 else 1
     bcg_n = n_o if packed_mode == 2 else 1
     geom_n = 1 if packed_mode == 1 else n_o
+    ell_m_n = n_total * 2 if (packed_mode == 0 and has_ell_opa) else 1
+    ell_c_n = n_total * 3 if (packed_mode == 0 and has_ell_opa) else 1
+    vw_n = n_bc * n_vis_words if (packed_mode == 0 and emit_words) else 1
     return cutlass_call(
         launch_proj_2dgs_fwd,
         compile_key=launch_proj_2dgs_fwd,
@@ -882,18 +1196,26 @@ def _get_proj_2dgs_fwd_call(
             jax.ShapeDtypeStruct((geom_n,), jnp.float32),
             jax.ShapeDtypeStruct((geom_n * 9,), jnp.float32),
             jax.ShapeDtypeStruct((geom_n * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((ell_m_n,), jnp.float32),
+            jax.ShapeDtypeStruct((ell_c_n,), jnp.float32),
+            jax.ShapeDtypeStruct((vw_n,), jnp.int32),
         ),
         use_static_tensors=True,
         vmap_method="sequential",
-        n_total=n_total,
+        n_bc=n_bc,
         n_cams=n_cams,
         n_gauss=n_gauss,
+        n_vis_words=n_vis_words,
         width=width,
         height=height,
         near_plane=near_plane,
         far_plane=far_plane,
         radius_clip=radius_clip,
         packed_mode=packed_mode,
+        has_ell_opa=has_ell_opa and packed_mode == 0,
+        ell_include_lp_pad=ell_include_lp_pad,
+        visible_only=visible_only and packed_mode == 0,
+        emit_words=emit_words and packed_mode == 0,
     )
 
 
@@ -907,10 +1229,13 @@ def _get_proj_2dgs_bwd_call(
     single_cam: bool,
     compute_cam_grad: bool,
     packed: bool = False,
+    visible_only: bool = False,
+    has_vis_words: bool = False,
 ):
     from cutlass.jax import cutlass_call
 
     gvm_alloc = bc_count * 16 if compute_cam_grad else 1
+    n_vis_words = (n_gauss + 31) // 32
     return cutlass_call(
         launch_proj_2dgs_bwd,
         compile_key=launch_proj_2dgs_bwd,
@@ -927,13 +1252,16 @@ def _get_proj_2dgs_bwd_call(
         bc_count=bc_count,
         n_cams=n_cams,
         n_gauss=n_gauss,
+        n_vis_words=n_vis_words,
         single_cam=single_cam,
         compute_cam_grad=compute_cam_grad,
         packed=packed,
+        visible_only=visible_only,
+        has_vis_words=has_vis_words,
     )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(6, 19)))
 @vary_outputs
 def _proj_2dgs_cute_op(
     m_f,
@@ -941,6 +1269,7 @@ def _proj_2dgs_cute_op(
     s_f,
     vm_f,
     k_f,
+    ell_opa_f,
     B: int,
     C: int,
     N: int,
@@ -950,16 +1279,41 @@ def _proj_2dgs_cute_op(
     far_plane: float,
     radius_clip: float,
     compute_cam_grad: bool,
+    has_ell_opa: bool,
+    ell_include_lp_pad: bool,
+    visible_only: bool,
+    vis_words: bool,
 ):
     del compute_cam_grad
-    n_total = B * C * N
+    n_bc = B * C
+    n_total = n_bc * N
     fwd = _get_proj_2dgs_fwd_call(
-        n_total, C, N, width, height, near_plane, far_plane, radius_clip, 0, n_total
+        n_bc,
+        C,
+        N,
+        width,
+        height,
+        near_plane,
+        far_plane,
+        radius_clip,
+        0,
+        n_total,
+        has_ell_opa,
+        ell_include_lp_pad,
+        visible_only,
+        vis_words,
     )
     d_i8 = jnp.zeros((1,), dtype=jnp.int8)
     d_i32 = jnp.zeros((1,), dtype=jnp.int32)
-    _, _, _, _, radii, m2d, depths, rt, normals = fwd(m_f, q_f, s_f, vm_f, k_f, d_i8, d_i32)
-    return radii, m2d, depths, rt, normals
+    _, _, _, _, radii, m2d, depths, rt, normals, ell_m2d, ell_con, vw = fwd(
+        m_f, q_f, s_f, vm_f, k_f, d_i8, d_i32, ell_opa_f
+    )
+    out: tuple[Array, ...] = (radii, m2d, depths, rt, normals)
+    if has_ell_opa:
+        out = (*out, ell_m2d, ell_con)
+    if vis_words:
+        out = (*out, vw)
+    return out
 
 
 def _proj_2dgs_cute_fwd(
@@ -968,6 +1322,7 @@ def _proj_2dgs_cute_fwd(
     s_f,
     vm_f,
     k_f,
+    ell_opa_f,
     B,
     C,
     N,
@@ -977,6 +1332,10 @@ def _proj_2dgs_cute_fwd(
     far_plane,
     radius_clip,
     compute_cam_grad,
+    has_ell_opa,
+    ell_include_lp_pad,
+    visible_only,
+    vis_words,
 ):
     out = _proj_2dgs_cute_op(
         m_f,
@@ -984,6 +1343,7 @@ def _proj_2dgs_cute_fwd(
         s_f,
         vm_f,
         k_f,
+        ell_opa_f,
         B,
         C,
         N,
@@ -993,20 +1353,48 @@ def _proj_2dgs_cute_fwd(
         far_plane,
         radius_clip,
         compute_cam_grad,
+        has_ell_opa,
+        ell_include_lp_pad,
+        visible_only,
+        vis_words,
     )
-    radii, m2d, _, rt, _ = out
-    return out, (m_f, q_f, s_f, vm_f, k_f, radii, rt, m2d)
+    radii, m2d, _, rt, _ = out[:5]
+    rad_or_vw = out[-1] if vis_words else radii
+    return out, (m_f, q_f, s_f, vm_f, k_f, rad_or_vw, rt, m2d)
 
 
 def _proj_2dgs_cute_bwd(
-    B, C, N, width, height, near_plane, far_plane, radius_clip, compute_cam_grad, res, g_out
+    B,
+    C,
+    N,
+    width,
+    height,
+    near_plane,
+    far_plane,
+    radius_clip,
+    compute_cam_grad,
+    has_ell_opa,
+    ell_include_lp_pad,
+    visible_only,
+    vis_words,
+    res,
+    g_out,
 ):
-    del width, height, near_plane, far_plane, radius_clip
-    m_f, q_f, s_f, vm_f, k_f, radii, rt, m2d = res
-    _, v_m2d, v_dep, v_rt, v_nor = g_out
+    del width, height, near_plane, far_plane, radius_clip, has_ell_opa, ell_include_lp_pad
+    m_f, q_f, s_f, vm_f, k_f, rad_or_vw, rt, m2d = res
+    _, v_m2d, v_dep, v_rt, v_nor = g_out[:5]
     n_total = B * C * N
     bwd = _get_proj_2dgs_bwd_call(
-        n_total, max(B * N, 1), max(B * C, 1), C, N, C == 1, compute_cam_grad, False
+        n_total,
+        max(B * N, 1),
+        max(B * C, 1),
+        C,
+        N,
+        C == 1,
+        compute_cam_grad,
+        False,
+        visible_only,
+        vis_words,
     )
     d_i32 = jnp.zeros((1,), dtype=jnp.int32)
     gm, gq, gs, gvm = bwd(
@@ -1018,7 +1406,7 @@ def _proj_2dgs_cute_bwd(
         d_i32,
         d_i32,
         d_i32,
-        radii,
+        rad_or_vw,
         rt,
         m2d,
         v_m2d.astype(jnp.float32).reshape(-1),
@@ -1027,7 +1415,7 @@ def _proj_2dgs_cute_bwd(
         v_nor.astype(jnp.float32).reshape(-1),
     )
     gvm_ret = gvm if compute_cam_grad else jnp.zeros_like(vm_f)
-    return gm, gq, gs, gvm_ret, jnp.zeros_like(k_f)
+    return gm, gq, gs, gvm_ret, jnp.zeros_like(k_f), None
 
 
 _proj_2dgs_cute_op.defvjp(vma_fwd(_proj_2dgs_cute_fwd), vma_bwd(_proj_2dgs_cute_bwd))
@@ -1055,13 +1443,14 @@ def _proj_2dgs_packed_op(
     compute_cam_grad: bool,
 ):
     del compute_cam_grad
-    n_total = B * C * N
+    n_bc = B * C
     alloc_nnz = _bucket_pairs(nnz)
     fwd = _get_proj_2dgs_fwd_call(
-        n_total, C, N, width, height, near_plane, far_plane, radius_clip, 2, alloc_nnz
+        n_bc, C, N, width, height, near_plane, far_plane, radius_clip, 2, alloc_nnz
     )
-    _, b_ids, c_ids, g_ids, radii, m2d, depths, rt, normals = fwd(
-        m_f, q_f, s_f, vm_f, k_f, vis_a, slots_a
+    d_f32 = jnp.zeros((1,), dtype=jnp.float32)
+    _, b_ids, c_ids, g_ids, radii, m2d, depths, rt, normals, _, _, _ = fwd(
+        m_f, q_f, s_f, vm_f, k_f, vis_a, slots_a, d_f32
     )
     return (
         b_ids[:nnz],
@@ -1181,13 +1570,21 @@ def fully_fused_projection_2dgs_cute(
     radius_clip: float = 0.0,
     compute_cam_grad: bool = True,
     packed: bool = False,
+    *,
+    ell_opacities: Array | None = None,
+    ell_include_lp_pad: bool = True,
+    visible_only: bool = False,
+    vis_words: bool = False,
 ):
     """CuTe GPU fused 2DGS dense or packed projection with exact analytical custom_vjp."""
+    if packed and (ell_opacities is not None or visible_only or vis_words):
+        raise ValueError("ell_opacities/visible_only/vis_words require packed=False")
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
     C = int(viewmats.shape[-3])
     out_prefix = (*batch_shape, C, N)
+    n_vis_words = (N + 31) // 32
     if B * C * N == 0:
         if packed:
             return (
@@ -1201,13 +1598,22 @@ def fully_fused_projection_2dgs_cute(
                 jnp.zeros((0, 3, 3), dtype=jnp.float32),
                 jnp.zeros((0, 3), dtype=jnp.float32),
             )
-        return (
+        base_empty: tuple[Array, ...] = (
             jnp.zeros((*out_prefix, 2), dtype=jnp.int32),
             jnp.zeros((*out_prefix, 2), dtype=jnp.float32),
             jnp.zeros(out_prefix, dtype=jnp.float32),
             jnp.zeros((*out_prefix, 3, 3), dtype=jnp.float32),
             jnp.zeros((*out_prefix, 3), dtype=jnp.float32),
         )
+        if ell_opacities is not None:
+            base_empty = (
+                *base_empty,
+                jnp.zeros((*out_prefix, 2), dtype=jnp.float32),
+                jnp.zeros((*out_prefix, 3), dtype=jnp.float32),
+            )
+        if vis_words:
+            base_empty = (*base_empty, jnp.zeros((*out_prefix[:-1], n_vis_words), dtype=jnp.int32))
+        return base_empty
 
     m_f = means.astype(jnp.float32).reshape(-1)
     q_f = quats.astype(jnp.float32).reshape(-1)
@@ -1218,9 +1624,9 @@ def fully_fused_projection_2dgs_cute(
     )
 
     if packed:
-        n_total = B * C * N
+        n_bc = B * C
         vis_call = _get_proj_2dgs_fwd_call(
-            n_total,
+            n_bc,
             C,
             N,
             int(width),
@@ -1233,6 +1639,7 @@ def fully_fused_projection_2dgs_cute(
         )
         d_i8 = jnp.zeros((1,), dtype=jnp.int8)
         d_i32 = jnp.zeros((1,), dtype=jnp.int32)
+        d_f32 = jnp.zeros((1,), dtype=jnp.float32)
         vis_u8 = vis_call(
             jax.lax.stop_gradient(m_f),
             jax.lax.stop_gradient(q_f),
@@ -1241,6 +1648,7 @@ def fully_fused_projection_2dgs_cute(
             k_f,
             d_i8,
             d_i32,
+            d_f32,
         )[0]
         slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
         indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
@@ -1293,12 +1701,19 @@ def fully_fused_projection_2dgs_cute(
             normals.reshape(nnz, 3),
         )
 
-    radii, m2d, depths, rt, normals = _proj_2dgs_cute_op(
+    has_ell_opa = ell_opacities is not None
+    ell_opa_f = (
+        jax.lax.stop_gradient(ell_opacities).astype(jnp.float32).reshape(-1)
+        if has_ell_opa
+        else jnp.zeros((1,), dtype=jnp.float32)
+    )
+    out = _proj_2dgs_cute_op(
         m_f,
         q_f,
         s_f,
         vm_f,
         k_f,
+        ell_opa_f,
         B,
         C,
         N,
@@ -1308,14 +1723,28 @@ def fully_fused_projection_2dgs_cute(
         float(far_plane),
         float(radius_clip),
         bool(compute_cam_grad),
+        has_ell_opa,
+        bool(ell_include_lp_pad),
+        bool(visible_only),
+        bool(vis_words),
     )
-    return (
+    radii, m2d, depths, rt, normals = out[:5]
+    base_out: tuple[Array, ...] = (
         radii.reshape(*out_prefix, 2),
         m2d.reshape(*out_prefix, 2),
         depths.reshape(*out_prefix),
         rt.reshape(*out_prefix, 3, 3),
         normals.reshape(*out_prefix, 3),
     )
+    if has_ell_opa:
+        base_out = (
+            *base_out,
+            jax.lax.stop_gradient(out[5].reshape(*out_prefix, 2)),
+            jax.lax.stop_gradient(out[6].reshape(*out_prefix, 3)),
+        )
+    if vis_words:
+        base_out = (*base_out, out[-1].reshape(*out_prefix[:-1], n_vis_words))
+    return base_out
 
 
-__all__ = ["fully_fused_projection_2dgs_cute"]
+__all__ = ["conics_from_2dgs_cute", "fully_fused_projection_2dgs_cute"]

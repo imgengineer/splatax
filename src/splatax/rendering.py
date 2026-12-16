@@ -928,26 +928,31 @@ def rasterization(
     # The fused SH trainer supplies FP32 RGB. Only skip writes when both depth sorting
     # and AoS packing use compact visible IDs; a dense depth sort reads every row.
     visible_only = False
-    if _visible_only_projection and _defer_sh_bwd and compact_layout and _use_pallas(means.dtype):
-        from .pallas.isect import _COMPACT_VIS_IDS_MIN
+    if _visible_only_projection and _defer_sh_bwd and compact_layout:
+        _vis_min: int | None = None
+        if _use_pallas(means.dtype):
+            from .pallas.isect import _COMPACT_VIS_IDS_MIN as _vis_min
+        elif _use_cute(means.dtype):
+            from .kernels.isect import _COMPACT_VIS_IDS_MIN as _vis_min
 
-        visible_only = (
-            C == 1
-            and not (batch_shape or distributed or jax.config.jax_enable_x64)
-            and not (_compute_cam_grad or _has_alpha_grad)
-            and sh_degree is not None
-            and render_mode == "RGB"
-            and isinstance(colors, tuple)
-            and colors[0].shape[-1] == 3
-            and extra_signals is None
-            and channel_chunk >= 3
-            and lidar_coeffs is None
-            and not segmented
-            and max_isects is not None
-            and max_isects > 0
-            and N >= _COMPACT_VIS_IDS_MIN
-            and math.ceil(width / 16) * math.ceil(height / 16) <= 1 << 24
-        )
+        if _vis_min is not None:
+            visible_only = (
+                C == 1
+                and not (batch_shape or distributed or jax.config.jax_enable_x64)
+                and not (_compute_cam_grad or _has_alpha_grad)
+                and sh_degree is not None
+                and render_mode == "RGB"
+                and isinstance(colors, tuple)
+                and colors[0].shape[-1] == 3
+                and extra_signals is None
+                and channel_chunk >= 3
+                and lidar_coeffs is None
+                and not segmented
+                and max_isects is not None
+                and max_isects > 0
+                and N >= _vis_min
+                and math.ceil(width / 16) * math.ceil(height / 16) <= 1 << 24
+            )
 
     if not (
         visible_only
@@ -967,7 +972,6 @@ def rasterization(
     if (
         visible_only
         and sh_degree == 3
-        and _active_sh_degree is not None
         and _shn_v_gate is None
         and _means_sh is None
         and isinstance(colors, tuple)
@@ -975,48 +979,76 @@ def rasterization(
         and colors[1].shape == (N, 15, 3)
         and means.dtype == colors[0].dtype == colors[1].dtype == jnp.float32
     ):
-        from .pallas._mgpu import _is_blackwell
+        if _use_pallas(means.dtype) and _active_sh_degree is not None:
+            from .pallas._mgpu import _is_blackwell
 
-        if _is_blackwell():
+            if _is_blackwell():
+                pack_sh3 = (
+                    means.reshape(-1),
+                    proj_viewmats.astype(jnp.float32).reshape(-1),
+                    colors[1].reshape(-1),
+                    jnp.asarray(_active_sh_degree, dtype=jnp.int32).reshape(1),
+                )
+        elif _use_cute(means.dtype):
+            act_deg_arr = (
+                jnp.asarray(_active_sh_degree, dtype=jnp.int32).reshape(1)
+                if _active_sh_degree is not None
+                else jnp.full((1,), 3, dtype=jnp.int32)
+            )
             pack_sh3 = (
                 means.reshape(-1),
                 proj_viewmats.astype(jnp.float32).reshape(-1),
                 colors[1].reshape(-1),
-                jnp.asarray(_active_sh_degree, dtype=jnp.int32).reshape(1),
+                act_deg_arr,
             )
 
     tile_count_spec: tuple[int, int, int, bool] | None = None
+    _tc_pallas = _use_pallas(means.dtype)
+    _tc_cute = (not _tc_pallas) and _use_cute(means.dtype)
     if (
         not with_ut
         and not effective_packed
         and not distributed
         and lidar_coeffs is None
         and camera_model in ("pinhole", "ortho")
-        and _use_pallas(means.dtype)
+        and (_tc_pallas or _tc_cute)
         and not bool(jax.config.jax_enable_x64)
         and B * C * N > 0
         and means.shape[:-2] == proj_viewmats.shape[:-3] == proj_Ks.shape[:-3]
     ):
-        from .pallas.isect import should_use_inline_meta_3dgs
-
         tw_proj = math.ceil(width / resolved_tile_size)
         th_proj = math.ceil(height / resolved_tile_size)
-        use_inl_proj = should_use_inline_meta_3dgs(
-            B * C * N,
-            B * C,
-            tw_proj,
-            th_proj,
-            sort=True,
-            packed=False,
-            x64=False,
-            is_padded_call=(
-                max_isects is not None
-                or isinstance(means, jax.core.Tracer)
-                or isinstance(viewmats, jax.core.Tracer)
-            ),
-            return_det_perm=deterministic,
-            return_compact_vis=compact_layout,
-        )
+        if _tc_pallas:
+            from .pallas.isect import should_use_inline_meta_3dgs
+
+            use_inl_proj = should_use_inline_meta_3dgs(
+                B * C * N,
+                B * C,
+                tw_proj,
+                th_proj,
+                sort=True,
+                packed=False,
+                x64=False,
+                is_padded_call=(
+                    max_isects is not None
+                    or isinstance(means, jax.core.Tracer)
+                    or isinstance(viewmats, jax.core.Tracer)
+                ),
+                return_det_perm=deterministic,
+                return_compact_vis=compact_layout,
+            )
+        else:
+            from .kernels.isect import should_use_inline_meta_3dgs_cute
+
+            use_inl_proj = should_use_inline_meta_3dgs_cute(
+                B * C * N,
+                B * C,
+                tw_proj,
+                th_proj,
+                sort=True,
+                packed=False,
+                x64=False,
+            )
         tile_count_spec = (resolved_tile_size, tw_proj, th_proj, use_inl_proj)
 
     def _project_and_assemble(
@@ -1275,11 +1307,14 @@ def rasterization(
             and _use_pallas(depths.dtype)
             and not bool(jax.config.jax_enable_x64)
         )
+        use_cute_3d = (
+            (not use_pallas_3d)
+            and _use_cute(features.dtype)
+            and _use_cute(depths.dtype)
+            and not bool(jax.config.jax_enable_x64)
+        )
         can_skip_tail = (
-            (
-                use_pallas_3d
-                or (_skip_isect_tail and _use_cute(features.dtype) and _use_cute(depths.dtype))
-            )
+            (use_pallas_3d or use_cute_3d)
             and resolved_tile_size <= 16
             and min(total_ch, channel_chunk) <= 64
             and not bool(jax.config.jax_enable_x64)
@@ -1287,10 +1322,12 @@ def rasterization(
         )
         can_compact_3d = (
             can_skip_tail
-            and use_pallas_3d
             and compact_layout
             and total_ch <= channel_chunk
-            and total_ch in (1, 3, 5, 6, 7)
+            and (
+                (use_pallas_3d and total_ch in (1, 3, 5, 6, 7))
+                or (use_cute_3d and total_ch in (3, 4))
+            )
         )
         use_ut_pinhole_ell = (
             with_ut
@@ -1528,9 +1565,9 @@ def rasterization(
     if _projection_grad_carriers is not None:
         # The pullback checks radii before reading unmasked conics.
         meta["_projection_conics"] = conics
-        if vis_words is not None:
-            # The same visibility as radii, one bit per Gaussian (see the projection kernel).
-            meta["_vis_words"] = vis_words
+    if vis_words is not None:
+        # The same visibility as radii, one bit per Gaussian (see the projection kernel).
+        meta["_vis_words"] = vis_words
     if _defer_sh_bwd:
         meta["sh_colors"] = sh_colors
     if render_extra is not None:
@@ -1608,8 +1645,10 @@ def rasterization_2dgs(
     want_fused_ell_2d = (
         (not packed)
         and N > 0
-        and _use_pallas(means.dtype)
-        and _use_pallas(opacities.dtype)
+        and (
+            (_use_pallas(means.dtype) and _use_pallas(opacities.dtype))
+            or (_use_cute(means.dtype) and _use_cute(opacities.dtype))
+        )
         and not bool(jax.config.jax_enable_x64)
         and means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
         and quats.shape[:-2] == means.shape[:-2]
@@ -1622,7 +1661,10 @@ def rasterization_2dgs(
     # give the zero fill, projection backward and Adam tail 32-row visibility words, not radii.
     vis_only_2d = False
     if _visible_only_projection and want_fused_ell_2d and _defer_sh_bwd:
-        from .pallas.isect import _COMPACT_VIS_IDS_MIN
+        if _use_pallas(means.dtype):
+            from .pallas.isect import _COMPACT_VIS_IDS_MIN as _vis_min_2d
+        else:
+            from .kernels.isect import _COMPACT_VIS_IDS_MIN as _vis_min_2d
 
         vis_only_2d = bool(
             C == 1
@@ -1635,7 +1677,7 @@ def rasterization_2dgs(
             and colors[0].shape[-1] == 3
             and max_isects is not None
             and max_isects > 0
-            and N >= _COMPACT_VIS_IDS_MIN
+            and N >= _vis_min_2d
             and math.ceil(width / 16) * math.ceil(height / 16) <= 1 << 24
         )
     proj_out = fully_fused_projection_2dgs(
@@ -1757,24 +1799,36 @@ def rasterization_2dgs(
         and _use_pallas(depths.dtype)
         and not bool(jax.config.jax_enable_x64)
     )
+    use_cute_2d = (
+        _use_cute(features.dtype)
+        and _use_cute(depths.dtype)
+        and not bool(jax.config.jax_enable_x64)
+    )
     can_skip_tail_2d = (
-        (
-            use_pallas_2d
-            or (_skip_isect_tail and _use_cute(features.dtype) and _use_cute(depths.dtype))
-        )
+        (use_pallas_2d or use_cute_2d)
         and tile_size <= 16
         and feat_cdim_2d <= 64
         and not bool(jax.config.jax_enable_x64)
     )
     lp_inv_sq_2d: float | None = None
-    if use_pallas_2d and int(depths.size) > 0:
+    if (use_pallas_2d or use_cute_2d) and int(depths.size) > 0:
         lp_inv_sq_2d = float(FILTER_INV_SQUARE_2DGS)
         if fused_ell_m2d_2d is not None and fused_ell_con_2d is not None:
             isect_ell_m2d_2d, isect_con_2d = fused_ell_m2d_2d, fused_ell_con_2d
-        else:
+        elif use_pallas_2d:
             from .pallas.isect import conics_from_2dgs_pallas
 
             isect_ell_m2d_2d, isect_con_2d = conics_from_2dgs_pallas(
+                jax.lax.stop_gradient(means2d),
+                radii,
+                jax.lax.stop_gradient(ray_transforms),
+                jax.lax.stop_gradient(proj_opacities),
+                include_lp_pad=False,
+            )
+        else:
+            from .kernels.projection_2dgs import conics_from_2dgs_cute
+
+            isect_ell_m2d_2d, isect_con_2d = conics_from_2dgs_cute(
                 jax.lax.stop_gradient(means2d),
                 radii,
                 jax.lax.stop_gradient(ray_transforms),
@@ -1788,7 +1842,7 @@ def rasterization_2dgs(
         isect_opa_2d = None
     can_compact_2d = (
         can_skip_tail_2d
-        and use_pallas_2d
+        and (use_pallas_2d or use_cute_2d)
         and (not packed)
         and tile_size == 16
         and feat_cdim_2d in (2, 3, 4)

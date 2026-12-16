@@ -81,7 +81,7 @@ def depth_to_points(
 
     rot = camtoworlds[..., :3, :3]  # [..., 3, 3]
     trans = camtoworlds[..., :3, 3]  # [..., 3]
-    dirs_world = jnp.einsum("...ij,...hwj->...hwi", rot, dirs_cam)
+    dirs_world = jnp.einsum("...ij,...hwj->...hwi", rot, dirs_cam, precision="highest")
     if not z_depth:
         dirs_world = _safe_normalize(dirs_world)
     return trans[..., None, None, :] + depths * dirs_world

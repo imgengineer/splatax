@@ -220,46 +220,47 @@ def _infer_gpu_pipeline(
             return_compact_vis=False,
             coalesced_emit=None,
         )
-        proj_kw["skip_culled_writes"] = True
-        proj_kw["tile_count_spec"] = (eff_ts, eff_tw, eff_th, use_inl)
-        proj_kw["skip_soa_when_aos"] = use_fused_aos
-        proj_out = _proj_sh_fn(
-            means_planar,
-            qso_packed,
-            colors_packed,
-            viewmat,
-            K,
-            width,
-            height,
-            **proj_kw,
-        )
-        radii, means2d, depths, conics, opacities, colors_or_aos = proj_out[:6]
-        if len(proj_out) > 6:
-            precomputed_counts = (proj_out[6], use_inl)
     else:
-        radii, means2d, depths, conics, opacities, colors_or_aos = _proj_sh_fn(
-            means_planar,
-            qso_packed,
-            colors_packed,
-            viewmat,
-            K,
-            width,
-            height,
-            **proj_kw,
+        from splatax.kernels.isect import should_use_inline_meta_3dgs_cute
+
+        use_inl = should_use_inline_meta_3dgs_cute(
+            int(qso_packed.shape[0]),
+            1,
+            eff_tw,
+            eff_th,
+            sort=True,
+            packed=False,
+            x64=bool(jax.config.jax_enable_x64),
+            use_accutile=True,
+            has_ell=False,
+            has_lp=False,
+            coalesced_emit=None,
         )
+    proj_kw["skip_culled_writes"] = True
+    proj_kw["tile_count_spec"] = (eff_ts, eff_tw, eff_th, use_inl)
+    proj_kw["skip_soa_when_aos"] = use_fused_aos
+    proj_out = _proj_sh_fn(
+        means_planar,
+        qso_packed,
+        colors_packed,
+        viewmat,
+        K,
+        width,
+        height,
+        **proj_kw,
+    )
+    radii, means2d, depths, conics, opacities, colors_or_aos = proj_out[:6]
+    if len(proj_out) > 6:
+        precomputed_counts = (proj_out[6], use_inl)
     colors = colors_or_aos
     packed_aos = colors_or_aos if use_fused_aos else None
     can_skip_tail = not bool(jax.config.jax_enable_x64)
     bg = None if background is None else jnp.asarray(background, dtype=jnp.float32).reshape(1, 3)
-    isect_extra: dict[str, Any] = (
-        {
-            "_coalesced_emit": None,
-            "_precomputed_counts": precomputed_counts,
-            "_packed_aos": packed_aos,
-        }
-        if backend == "pallas"
-        else {"_coalesced_emit": True}
-    )
+    isect_extra: dict[str, Any] = {
+        "_coalesced_emit": None,
+        "_precomputed_counts": precomputed_counts,
+        "_packed_aos": packed_aos,
+    }
 
     if tile_size == 8:
         # HiGS two-level macro-tile pipeline: coarse 16x16 isect/sort + 4-warp 8x8 sub-tile culling

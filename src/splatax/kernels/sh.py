@@ -601,6 +601,8 @@ def _sh_dense_fwd_kernel(
     cdim: cutlass.Constexpr,
     coeff_mode: cutlass.Constexpr,  # 0: per-entry [M], 1: [B, N], 2: [N]
     has_mask: cutlass.Constexpr,
+    mask_is_radii: cutlass.Constexpr,
+    visible_only: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
     clamp_rgb: cutlass.Constexpr,
 ):
@@ -609,12 +611,15 @@ def _sh_dense_fwd_kernel(
     idx = bidx * 256 + tid
     if idx < m_count:
         active = True
-        if cutlass.const_expr(has_mask):
+        if cutlass.const_expr(mask_is_radii):
+            active = (masks[idx * 2] > 0) and (masks[idx * 2 + 1] > 0)
+        elif cutlass.const_expr(has_mask):
             active = masks[idx] != 0
         if not active:
-            fill_val = cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
-            for d in cutlass.range_constexpr(cdim):
-                out[idx * cdim + d] = fill_val
+            if cutlass.const_expr(not visible_only):
+                fill_val = cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
+                for d in cutlass.range_constexpr(cdim):
+                    out[idx * cdim + d] = fill_val
         else:
             bc = idx // n_gauss
             n = idx - bc * n_gauss
@@ -726,6 +731,7 @@ def _sh_dense_bwd_kernel(
     cdim: cutlass.Constexpr,
     coeff_mode: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
+    mask_is_radii: cutlass.Constexpr,
     direct_coeff_store: cutlass.Constexpr,
     single_cam: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
@@ -778,7 +784,9 @@ def _sh_dense_bwd_kernel(
                 gc0_reg[d] = cute.Float32(0.0)
 
         active = True
-        if cutlass.const_expr(has_mask):
+        if cutlass.const_expr(mask_is_radii):
+            active = (masks[idx * 2] > 0) and (masks[idx * 2 + 1] > 0)
+        elif cutlass.const_expr(has_mask):
             active = masks[idx] != 0
         if active:
             vo_reg = cute.make_rmem_tensor(cdim, cutlass.Float32)
@@ -1066,6 +1074,8 @@ def _sh_dense_fwd_coalesced_kernel(
     degree: cutlass.Constexpr,
     cdim: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
+    mask_is_radii: cutlass.Constexpr,
+    visible_only: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
     clamp_rgb: cutlass.Constexpr,
 ):
@@ -1090,15 +1100,21 @@ def _sh_dense_fwd_coalesced_kernel(
     idx_l = g_base + lane
     active_l = False
     if idx_l < m_count:
-        active_l = (masks[idx_l] != 0) if cutlass.const_expr(has_mask) else True
+        if cutlass.const_expr(mask_is_radii):
+            active_l = (masks[idx_l * 2] > 0) and (masks[idx_l * 2 + 1] > 0)
+        elif cutlass.const_expr(has_mask):
+            active_l = masks[idx_l] != 0
+        else:
+            active_l = True
     act_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(active_l))
     n_act = cutlass.Int32(cute.arch.popc(act_mask))
 
     if n_act == 0:
-        if tid < block_rows * cdim:
-            out[g_base * cdim + tid] = (
-                cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
-            )
+        if cutlass.const_expr(not visible_only):
+            if tid < block_rows * cdim:
+                out[g_base * cdim + tid] = (
+                    cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
+                )
     else:
         # Overlap Warp 0 SH basis computation with Warps 1..7 streaming coefficient loads
         if warp == 0:
@@ -1247,7 +1263,7 @@ def _sh_dense_fwd_coalesced_kernel(
                 if cutlass.const_expr(clamp_rgb):
                     acc = cute.arch.fmax(acc + cute.Float32(0.5), cute.Float32(0.0))
                 out[g_base * cdim + tid] = acc
-            else:
+            elif cutlass.const_expr(not visible_only):
                 out[g_base * cdim + tid] = (
                     cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
                 )
@@ -1272,6 +1288,7 @@ def _sh_dense_bwd_coalesced_kernel(
     degree: cutlass.Constexpr,
     cdim: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
+    mask_is_radii: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
     clamp_rgb: cutlass.Constexpr,
     skip_shN_grad: cutlass.Constexpr,
@@ -1329,7 +1346,12 @@ def _sh_dense_bwd_coalesced_kernel(
 
     if tid < 32:
         if in_r:
-            active = (masks[idx] != 0) if cutlass.const_expr(has_mask) else True
+            if cutlass.const_expr(mask_is_radii):
+                active = (masks[idx * 2] > 0) and (masks[idx * 2 + 1] > 0)
+            elif cutlass.const_expr(has_mask):
+                active = masks[idx] != 0
+            else:
+                active = True
             if active:
                 for d in cutlass.range_constexpr(cdim):
                     v_d = v_out[idx * cdim + d]
@@ -1623,6 +1645,8 @@ def launch_sh_dense_fwd(
     cdim: cutlass.Constexpr,
     coeff_mode: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
+    mask_is_radii: cutlass.Constexpr,
+    visible_only: cutlass.Constexpr,
     direct_coeff_store: cutlass.Constexpr,
     single_cam: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
@@ -1645,6 +1669,8 @@ def launch_sh_dense_fwd(
                 degree,
                 cdim,
                 has_mask,
+                mask_is_radii,
+                visible_only,
                 split_sh,
                 clamp_rgb,
             ).launch(grid=[(m_count + 31) // 32, 1, 1], block=[256, 1, 1], stream=stream)
@@ -1664,6 +1690,8 @@ def launch_sh_dense_fwd(
                 cdim,
                 coeff_mode,
                 has_mask,
+                mask_is_radii,
+                visible_only,
                 split_sh,
                 clamp_rgb,
             ).launch(grid=[(m_count + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
@@ -1725,6 +1753,7 @@ def launch_sh_dense_bwd(
     cdim: cutlass.Constexpr,
     coeff_mode: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
+    mask_is_radii: cutlass.Constexpr,
     direct_coeff_store: cutlass.Constexpr,
     single_cam: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
@@ -1796,6 +1825,7 @@ def launch_sh_dense_bwd(
                 degree,
                 cdim,
                 has_mask,
+                mask_is_radii,
                 split_sh,
                 clamp_rgb,
                 skip_shN_grad,
@@ -1849,6 +1879,7 @@ def launch_sh_dense_bwd(
                 cdim,
                 coeff_mode,
                 has_mask,
+                mask_is_radii,
                 direct_coeff_store,
                 single_cam,
                 split_sh,
@@ -1872,6 +1903,8 @@ def _get_sh_dense_fwd_call(
     cdim: int,
     coeff_mode: int,
     has_mask: bool,
+    mask_is_radii: bool,
+    visible_only: bool,
     direct_coeff_store: bool,
     single_cam: bool,
     split_sh: bool,
@@ -1893,6 +1926,8 @@ def _get_sh_dense_fwd_call(
         cdim=cdim,
         coeff_mode=coeff_mode,
         has_mask=has_mask,
+        mask_is_radii=mask_is_radii,
+        visible_only=visible_only,
         direct_coeff_store=direct_coeff_store,
         single_cam=single_cam,
         split_sh=split_sh,
@@ -1914,6 +1949,7 @@ def _get_sh_dense_bwd_call(
     cdim: int,
     coeff_mode: int,
     has_mask: bool,
+    mask_is_radii: bool,
     direct_coeff_store: bool,
     single_cam: bool,
     split_sh: bool,
@@ -1950,6 +1986,7 @@ def _get_sh_dense_bwd_call(
         cdim=cdim,
         coeff_mode=coeff_mode,
         has_mask=has_mask,
+        mask_is_radii=mask_is_radii,
         direct_coeff_store=direct_coeff_store,
         single_cam=single_cam,
         split_sh=split_sh,
@@ -1969,7 +2006,7 @@ def _get_sh_dense_bwd_call(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23),
+    nondiff_argnums=tuple(range(5, 26)),
 )
 @vary_outputs
 def _sh_dense_cute_op(
@@ -1990,6 +2027,8 @@ def _sh_dense_cute_op(
     cdim: int,
     coeff_mode: int,
     has_mask: bool,
+    mask_is_radii: bool,
+    visible_only: bool,
     direct_coeff_store: bool,
     single_cam: bool,
     split_sh: bool,
@@ -2016,6 +2055,8 @@ def _sh_dense_cute_op(
         cdim,
         coeff_mode,
         has_mask,
+        mask_is_radii,
+        visible_only,
         direct_coeff_store,
         single_cam,
         split_sh,
@@ -2042,6 +2083,8 @@ def _sh_dense_cute_fwd(
     cdim,
     coeff_mode,
     has_mask,
+    mask_is_radii,
+    visible_only,
     direct_coeff_store,
     single_cam,
     split_sh,
@@ -2068,6 +2111,8 @@ def _sh_dense_cute_fwd(
         cdim,
         coeff_mode,
         has_mask,
+        mask_is_radii,
+        visible_only,
         direct_coeff_store,
         single_cam,
         split_sh,
@@ -2093,6 +2138,8 @@ def _sh_dense_cute_bwd(
     cdim,
     coeff_mode,
     has_mask,
+    mask_is_radii,
+    visible_only,
     direct_coeff_store,
     single_cam,
     split_sh,
@@ -2103,6 +2150,7 @@ def _sh_dense_cute_bwd(
     res,
     v_out,
 ):
+    del visible_only
     m_flat, ocam_flat, c0_flat, cn_flat, m_arg, saved_out = res
     if defer_bwd:
         # The caller does the backward pass itself (the trainer's fused tail kernel, which loads
@@ -2121,6 +2169,7 @@ def _sh_dense_cute_bwd(
         cdim,
         coeff_mode,
         has_mask,
+        mask_is_radii,
         direct_coeff_store,
         single_cam,
         split_sh,
@@ -2175,6 +2224,8 @@ def spherical_harmonics_cute(
     skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
     defer_bwd: bool = False,
+    visible_only: bool = False,
+    radii_mask: Array | None = None,
 ) -> Array:
     """CuTe GPU Spherical Harmonics evaluation with fused view-dir & optional split (sh0, shN).
 
@@ -2236,12 +2287,18 @@ def spherical_harmonics_cute(
         ):
             coeff_mode = 2
         if coeff_mode is not None:
-            has_mask = masks is not None
-            mask_arg = (
-                jnp.zeros((1,), dtype=jnp.int8)
-                if not has_mask
-                else jnp.broadcast_to(masks, out_batch_shape).astype(jnp.int8).reshape(-1)
+            use_radii_mask = radii_mask is not None and tuple(radii_mask.shape) == (
+                *out_batch_shape,
+                2,
             )
+            has_mask = use_radii_mask or (masks is not None)
+            if use_radii_mask:
+                assert radii_mask is not None
+                mask_arg = radii_mask.astype(jnp.int32).reshape(-1)
+            elif masks is not None:
+                mask_arg = jnp.broadcast_to(masks, out_batch_shape).astype(jnp.int8).reshape(-1)
+            else:
+                mask_arg = jnp.zeros((1,), dtype=jnp.int8)
             direct_coeff_store = (
                 coeff_mode == 0
                 or (coeff_mode == 1 and n_cams == 1)
@@ -2311,6 +2368,8 @@ def spherical_harmonics_cute(
                 cdim,
                 coeff_mode,
                 has_mask,
+                use_radii_mask,
+                bool(visible_only and has_mask),
                 direct_coeff_store,
                 n_cams == 1,
                 is_split,

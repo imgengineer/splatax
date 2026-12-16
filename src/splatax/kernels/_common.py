@@ -214,6 +214,185 @@ def _ld_global_v2_f32(ptr, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _st_global_v2_f32(ptr, v0, v1, *, loc=None, ip=None):
+    """Store 2 float32s (8 bytes) to global memory using a single 64-bit st.global.v2.f32."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v2.f32 [$0], {$1, $2};",
+        "l,f,f",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_v2_i32(ptr, *, loc=None, ip=None):
+    """Load 2 32-bit integers (8 bytes) via a single 64-bit ld.global.v2.b32."""
+    i32_ty = cutlass.Int32.mlir_type
+    st_ty = ir.Type.parse("!llvm.struct<(i32, i32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+        "ld.global.v2.b32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Int32(llvm.extractvalue(i32_ty, res, [0], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(i32_ty, res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_v2_i32(ptr, v0, v1, *, loc=None, ip=None):
+    """Store 2 32-bit integers (8 bytes) to global memory using st.global.v2.b32."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v2.b32 [$0], {$1, $2};",
+        "l,r,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _rcp_rn(val, *, loc=None, ip=None):
+    """IEEE-754 round-to-nearest-even reciprocal (PTX rcp.rn.f32, sm_20+)."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "rcp.rn.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _i32_as_f32(val, *, loc=None, ip=None):
+    """Bitcast Int32 to Float32 (PTX mov.b32)."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Int32(val).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=f,r",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _f32_as_i32(val, *, loc=None, ip=None):
+    """Bitcast Float32 to Int32 (PTX mov.b32)."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            cutlass.Int32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=r,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _sigmoid(x):
+    """Numerically stable float32 sigmoid matching ``jax.nn.sigmoid``."""
+    res = cute.Float32(0.0)
+    if x >= cute.Float32(0.0):
+        res = cute.Float32(1.0) / (cute.Float32(1.0) + cute.exp(-x))
+    else:
+        ex = cute.exp(x)
+        res = ex / (cute.Float32(1.0) + ex)
+    return res
+
+
+@dsl_user_op
+def _ld_shared_v2_f32(ptr, *, loc=None, ip=None):
+    """Load 2 float32s (8 bytes, 8-byte aligned) from shared memory via ld.shared.v2.f32."""
+    f32_ty = cutlass.Float32.mlir_type
+    st_ty = ir.Type.parse("!llvm.struct<(f32, f32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [cutlass.Int32(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+        "ld.shared.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ex2_approx_f16(val, *, loc=None, ip=None):
+    """Compute ``2^val`` via SM75+/PTX7.0+ ``ex2.approx.f16`` (caller clamps val to [-20, 0])."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 h0, h1; cvt.rn.f16.f32 h0, $1; ex2.approx.f16 h1, h0; cvt.f32.f16 $0, h1; }",
+            "=f,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ex2_approx_f16x2(a, b, *, loc=None, ip=None):
+    """Compute ``(2^a, 2^b)`` via SM80+/PTX7.0+ ``ex2.approx.f16x2`` (caller clamps to [-20, 0])."""
+    f32_ty = cutlass.Float32.mlir_type
+    st_ty = ir.Type.parse("!llvm.struct<(f32, f32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [
+            cutlass.Float32(a).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(b).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .b32 h0, h1; .reg .b16 lo, hi; "
+        "cvt.rn.f16x2.f32 h0, $3, $2; "
+        "ex2.approx.f16x2 h1, h0; "
+        "mov.b32 {lo, hi}, h1; "
+        "cvt.f32.f16 $0, lo; cvt.f32.f16 $1, hi; }",
+        "=f,=f,f,f",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _ld_shared_v4_f32(ptr, *, loc=None, ip=None):
     """Load 4 float32s (16 bytes, 16-byte aligned) from shared memory via ld.shared.v4.f32.
 
@@ -235,6 +414,26 @@ def _ld_shared_v4_f32(ptr, *, loc=None, ip=None):
         cutlass.Float32(llvm.extractvalue(f32_ty, res, [1], loc=loc, ip=ip)),
         cutlass.Float32(llvm.extractvalue(f32_ty, res, [2], loc=loc, ip=ip)),
         cutlass.Float32(llvm.extractvalue(f32_ty, res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_shared_v4_f32(ptr, v0, v1, v2, v3, *, loc=None, ip=None):
+    """Store 4 float32s (16 bytes, 16-byte aligned) to shared memory via st.shared.v4.f32."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int32(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.v4.f32 [$0], {$1, $2, $3, $4};",
+        "r,f,f,f,f",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -341,6 +540,41 @@ def _red_add_gpu(ptr, val):
 def _red_add_cta(ptr, val):
     """Fire-and-forget CTA-scope relaxed float32 atomic reduction to shared memory."""
     cute.arch.red(ptr, val, op="add", dtype="f32", sem="relaxed", scope="cta")
+
+
+@dsl_user_op
+def _atomic_add_u32(ptr, val, *, loc=None, ip=None):
+    """Global atomic uint32 add returning the previous value (PTX atom.global.add.u32)."""
+    return cutlass.Uint32(
+        llvm.inline_asm(
+            cutlass.Uint32.mlir_type,
+            [
+                cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+                cutlass.Uint32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.global.add.u32 $0, [$1], $2;",
+            "=r,l,r",
+            has_side_effects=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _lanemask_lt(*, loc=None, ip=None):
+    """Return bitmask of lanes strictly less than the current lane (%lanemask_lt)."""
+    return cutlass.Uint32(
+        llvm.inline_asm(
+            cutlass.Uint32.mlir_type,
+            [],
+            "mov.u32 $0, %lanemask_lt;",
+            "=r",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 _CUTLASS_JAX_RULES_INSTALLED = False
@@ -470,17 +704,34 @@ __all__ = [
     "_C4_4B",
     "_NEG_HALF_LOG2E",
     "_NEG_LOG2E",
+    "_atomic_add_u32",
     "_cp_async_16",
     "_cp_async_16_cg",
+    "_ex2_approx_f16",
+    "_ex2_approx_f16x2",
+    "_f32_as_i32",
     "_fill_vec4_f32",
     "_fill_vec4_i32",
     "_fns_b32",
+    "_i32_as_f32",
+    "_lanemask_lt",
+    "_ld_global_v2_f32",
+    "_ld_global_v2_i32",
+    "_ld_global_v4_f32",
+    "_ld_global_v4_f32_cs",
     "_ld_global_v4_i32",
+    "_ld_shared_v2_f32",
+    "_ld_shared_v4_f32",
+    "_rcp_rn",
     "_red_add_cta",
     "_red_add_gpu",
+    "_sigmoid",
     "_st_global_u64",
+    "_st_global_v2_f32",
+    "_st_global_v2_i32",
     "_st_global_v4_f32",
     "_st_global_v4_i32",
+    "_st_shared_v4_f32",
     "_syncthreads_or",
     "_warp_sum",
     "_zero_buf",

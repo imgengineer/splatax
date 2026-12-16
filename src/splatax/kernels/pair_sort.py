@@ -63,52 +63,61 @@ def _histogram(
     histograms: cute.Tensor,
     max_pairs: int,
     hist_stride: int,
+    grid_size: int,
     digit_bits: cutlass.Constexpr,
 ):
     """histograms[digit * hist_stride + block]: the block's pairs with that digit."""
     tid, _, _ = cute.arch.thread_idx()
-    block, _, _ = cute.arch.block_idx()
+    bidx, _, _ = cute.arch.block_idx()
     radix = 1 << digit_bits
     u_mask = cutlass.Uint32(radix - 1)
     counters = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(radix))
     count = _pair_count(pair_count, max_pairs)
-    first = block * _BLOCK_PAIRS
-    if first < count:
-        if tid < radix:
-            counters[tid] = cutlass.Int32(0)
-        cute.arch.sync_threads()
-
+    active_blocks = (count + _BLOCK_PAIRS - 1) // _BLOCK_PAIRS
+    if bidx < active_blocks:
         u_shift = cutlass.Uint32(shift_buf[0])
         is_u16: cutlass.Constexpr = keys.element_type in (cutlass.Uint16, cutlass.Int16)
         use_v4: cutlass.Constexpr = keys.element_type in (cutlass.Uint32, cutlass.Int32)
-        if is_u16 and first + _BLOCK_PAIRS <= count:
-            for k in cutlass.range_constexpr(_ITEMS // 8):
-                w0, w1, w2, w3 = _ld_global_v4_i32(keys.iterator + first + (k * _THREADS + tid) * 8)
-                for wv in (w0, w1, w2, w3):
-                    wu = cutlass.Uint32(wv)
-                    d0 = cutlass.Int32(((wu & cutlass.Uint32(0xFFFF)) >> u_shift) & u_mask)
-                    d1 = cutlass.Int32(((wu >> cutlass.Uint32(16)) >> u_shift) & u_mask)
-                    cute.arch.atomic_add(counters.iterator + d0, cutlass.Int32(1))
-                    cute.arch.atomic_add(counters.iterator + d1, cutlass.Int32(1))
-        elif use_v4 and first + _BLOCK_PAIRS <= count:
-            for k in cutlass.range_constexpr(_ITEMS // 4):
-                k0, k1, k2, k3 = _ld_global_v4_i32(keys.iterator + first + (k * _THREADS + tid) * 4)
-                for kv in (k0, k1, k2, k3):
-                    digit = cutlass.Int32((cutlass.Uint32(kv) >> u_shift) & u_mask)
-                    cute.arch.atomic_add(counters.iterator + digit, cutlass.Int32(1))
-        else:
-            for k in cutlass.range_constexpr(_ITEMS):
-                i = first + k * _THREADS + tid
-                if i < count:
-                    ku = cutlass.Uint32(keys[i])
-                    if cutlass.const_expr(is_u16):
-                        ku = ku & cutlass.Uint32(0xFFFF)
-                    digit = cutlass.Int32((ku >> u_shift) & u_mask)
-                    cute.arch.atomic_add(counters.iterator + digit, cutlass.Int32(1))
+        block = bidx
+        while block < active_blocks:
+            first = block * _BLOCK_PAIRS
+            if tid < radix:
+                counters[tid] = cutlass.Int32(0)
+            cute.arch.sync_threads()
 
-        cute.arch.sync_threads()
-        if tid < radix:
-            histograms[tid * hist_stride + block] = counters[tid]
+            if is_u16 and first + _BLOCK_PAIRS <= count:
+                for k in cutlass.range_constexpr(_ITEMS // 8):
+                    w0, w1, w2, w3 = _ld_global_v4_i32(
+                        keys.iterator + first + (k * _THREADS + tid) * 8
+                    )
+                    for wv in (w0, w1, w2, w3):
+                        wu = cutlass.Uint32(wv)
+                        d0 = cutlass.Int32(((wu & cutlass.Uint32(0xFFFF)) >> u_shift) & u_mask)
+                        d1 = cutlass.Int32(((wu >> cutlass.Uint32(16)) >> u_shift) & u_mask)
+                        cute.arch.atomic_add(counters.iterator + d0, cutlass.Int32(1))
+                        cute.arch.atomic_add(counters.iterator + d1, cutlass.Int32(1))
+            elif use_v4 and first + _BLOCK_PAIRS <= count:
+                for k in cutlass.range_constexpr(_ITEMS // 4):
+                    k0, k1, k2, k3 = _ld_global_v4_i32(
+                        keys.iterator + first + (k * _THREADS + tid) * 4
+                    )
+                    for kv in (k0, k1, k2, k3):
+                        digit = cutlass.Int32((cutlass.Uint32(kv) >> u_shift) & u_mask)
+                        cute.arch.atomic_add(counters.iterator + digit, cutlass.Int32(1))
+            else:
+                for k in cutlass.range_constexpr(_ITEMS):
+                    i = first + k * _THREADS + tid
+                    if i < count:
+                        ku = cutlass.Uint32(keys[i])
+                        if cutlass.const_expr(is_u16):
+                            ku = ku & cutlass.Uint32(0xFFFF)
+                        digit = cutlass.Int32((ku >> u_shift) & u_mask)
+                        cute.arch.atomic_add(counters.iterator + digit, cutlass.Int32(1))
+
+            cute.arch.sync_threads()
+            if tid < radix:
+                histograms[tid * hist_stride + block] = counters[tid]
+            block += grid_size
 
 
 @cute.jit
@@ -248,11 +257,13 @@ def _scatter(
     digit_totals: cute.Tensor,
     max_pairs: int,
     hist_stride: int,
+    grid_size: int,
     digit_bits: cutlass.Constexpr,
+    implicit_iota: cutlass.Constexpr,
 ):
     """Write the block's pairs to their stable positions for this digit."""
     tid, _, _ = cute.arch.thread_idx()
-    block, _, _ = cute.arch.block_idx()
+    bidx, _, _ = cute.arch.block_idx()
     lane, warp = tid & 31, tid >> 5
     radix = 1 << digit_bits
     u_mask = cutlass.Uint32(radix - 1)
@@ -270,15 +281,9 @@ def _scatter(
         cutlass.Int32, cute.make_layout(_BLOCK_PAIRS), byte_alignment=16
     )
     count = _pair_count(pair_count, max_pairs)
-    first = block * _BLOCK_PAIRS
-    if first < count:
+    active_blocks = (count + _BLOCK_PAIRS - 1) // _BLOCK_PAIRS
+    if bidx < active_blocks:
         u_shift = cutlass.Uint32(shift_buf[0])
-        for idx in cutlass.range_constexpr((n_wc + _THREADS - 1) // _THREADS):
-            pos = idx * _THREADS + tid
-            if pos < n_wc:
-                warp_counts[pos] = cutlass.Uint16(0)
-        cute.arch.sync_threads()
-
         own_keys = cute.make_rmem_tensor(_WARP_ROUNDS, keys.element_type)
         own_values = cute.make_rmem_tensor(_WARP_ROUNDS, cutlass.Int32)
         digits = cute.make_rmem_tensor(_WARP_ROUNDS, cutlass.Int32)
@@ -287,68 +292,78 @@ def _scatter(
         w_off = warp * radix
         is_u16: cutlass.Constexpr = keys.element_type in (cutlass.Uint16, cutlass.Int16)
 
-        for r in cutlass.range_constexpr(_WARP_ROUNDS):
-            i = first + (warp * _WARP_ROUNDS + r) * 32 + lane
-            digit = cutlass.Int32(-1)
-            if i < count:
-                k_val = keys[i]
-                own_keys[r] = k_val
-                own_values[r] = values[i]
-                ku = cutlass.Uint32(k_val)
-                if cutlass.const_expr(is_u16):
-                    ku = ku & cutlass.Uint32(0xFFFF)
-                digit = cutlass.Int32((ku >> u_shift) & u_mask)
-            digits[r] = digit
-            peers = cute.arch.match_sync(0xFFFFFFFF, digit, "any")
-            rank = cutlass.Int32(0)
-            base = cutlass.Int32(0)
-            if digit >= 0:
-                base = cutlass.Int32(warp_counts[w_off + digit])
-                rank = base + cutlass.Int32(cute.arch.popc(peers & below))
-            ranks[r] = rank
-            cute.arch.sync_warp()
-            if digit >= 0 and (peers & below) == 0:
-                warp_counts[w_off + digit] = cutlass.Uint16(
-                    base + cutlass.Int32(cute.arch.popc(peers))
-                )
-            cute.arch.sync_warp()
-        cute.arch.sync_threads()
+        block = bidx
+        while block < active_blocks:
+            first = block * _BLOCK_PAIRS
+            for idx in cutlass.range_constexpr((n_wc + _THREADS - 1) // _THREADS):
+                pos = idx * _THREADS + tid
+                if pos < n_wc:
+                    warp_counts[pos] = cutlass.Uint16(0)
+            cute.arch.sync_threads()
 
-        # Fused scan of warp totals -> block_offsets & digit_totals -> out_minus_blk (radix <= 256).
-        total = cutlass.Int32(0)
-        glob_tot = cutlass.Int32(0)
-        if tid < radix:
-            for w in cutlass.range_constexpr(_WARPS):
-                pairs = cutlass.Int32(warp_counts[w * radix + tid])
-                warp_counts[w * radix + tid] = cutlass.Uint16(total)
-                total += pairs
-            glob_tot = digit_totals[tid]
-        p_blk, p_out = _exclusive_scan_2(total, glob_tot, shared, shared_out)
-        if tid < radix:
-            block_offsets[tid] = p_blk
-            out_minus_blk[tid] = p_out + histograms[tid * hist_stride + block] - p_blk
-        cute.arch.sync_threads()
+            for r in cutlass.range_constexpr(_WARP_ROUNDS):
+                i = first + (warp * _WARP_ROUNDS + r) * 32 + lane
+                digit = cutlass.Int32(-1)
+                if i < count:
+                    k_val = keys[i]
+                    own_keys[r] = k_val
+                    own_values[r] = i if cutlass.const_expr(implicit_iota) else values[i]
+                    ku = cutlass.Uint32(k_val)
+                    if cutlass.const_expr(is_u16):
+                        ku = ku & cutlass.Uint32(0xFFFF)
+                    digit = cutlass.Int32((ku >> u_shift) & u_mask)
+                digits[r] = digit
+                peers = cute.arch.match_sync(0xFFFFFFFF, digit, "any")
+                rank = cutlass.Int32(0)
+                base = cutlass.Int32(0)
+                if digit >= 0:
+                    base = cutlass.Int32(warp_counts[w_off + digit])
+                    rank = base + cutlass.Int32(cute.arch.popc(peers & below))
+                ranks[r] = rank
+                cute.arch.sync_warp()
+                if digit >= 0 and (peers & below) == 0:
+                    warp_counts[w_off + digit] = cutlass.Uint16(
+                        base + cutlass.Int32(cute.arch.popc(peers))
+                    )
+                cute.arch.sync_warp()
+            cute.arch.sync_threads()
 
-        for r in cutlass.range_constexpr(_WARP_ROUNDS):
-            d_r = digits[r]
-            if d_r >= 0:
-                slot = block_offsets[d_r] + cutlass.Int32(warp_counts[w_off + d_r]) + ranks[r]
-                staged_keys[slot] = own_keys[r]
-                staged_values[slot] = own_values[r]
-        cute.arch.sync_threads()
+            # Fused scan of warp totals -> block_offsets & digit_totals -> out_minus_blk (radix <= 256).
+            total = cutlass.Int32(0)
+            glob_tot = cutlass.Int32(0)
+            if tid < radix:
+                for w in cutlass.range_constexpr(_WARPS):
+                    pairs = cutlass.Int32(warp_counts[w * radix + tid])
+                    warp_counts[w * radix + tid] = cutlass.Uint16(total)
+                    total += pairs
+                glob_tot = digit_totals[tid]
+            p_blk, p_out = _exclusive_scan_2(total, glob_tot, shared, shared_out)
+            if tid < radix:
+                block_offsets[tid] = p_blk
+                out_minus_blk[tid] = p_out + histograms[tid * hist_stride + block] - p_blk
+            cute.arch.sync_threads()
 
-        size = count - first
-        for k in cutlass.range_constexpr(_ITEMS):
-            slot = k * _THREADS + tid
-            if slot < size:
-                key = staged_keys[slot]
-                ku = cutlass.Uint32(key)
-                if cutlass.const_expr(is_u16):
-                    ku = ku & cutlass.Uint32(0xFFFF)
-                d_s = cutlass.Int32((ku >> u_shift) & u_mask)
-                position = out_minus_blk[d_s] + slot
-                sorted_keys[position] = key
-                sorted_values[position] = staged_values[slot]
+            for r in cutlass.range_constexpr(_WARP_ROUNDS):
+                d_r = digits[r]
+                if d_r >= 0:
+                    slot = block_offsets[d_r] + cutlass.Int32(warp_counts[w_off + d_r]) + ranks[r]
+                    staged_keys[slot] = own_keys[r]
+                    staged_values[slot] = own_values[r]
+            cute.arch.sync_threads()
+
+            size = count - first
+            for k in cutlass.range_constexpr(_ITEMS):
+                slot = k * _THREADS + tid
+                if slot < size:
+                    key = staged_keys[slot]
+                    ku = cutlass.Uint32(key)
+                    if cutlass.const_expr(is_u16):
+                        ku = ku & cutlass.Uint32(0xFFFF)
+                    d_s = cutlass.Int32((ku >> u_shift) & u_mask)
+                    position = out_minus_blk[d_s] + slot
+                    sorted_keys[position] = key
+                    sorted_values[position] = staged_values[slot]
+            block += grid_size
 
 
 @cute.jit
@@ -364,14 +379,17 @@ def launch_radix_pass(
     digit_totals: cute.Tensor,
     *,
     max_pairs: int,
+    hist_grid: int,
+    scatter_grid: int,
     digit_bits: cutlass.Constexpr,
+    implicit_iota: cutlass.Constexpr = False,
 ):
     """Single stable counting-sort pass on [0..pair_count-1] by the digit at shift_buf[0]."""
     max_blocks = (max_pairs + _BLOCK_PAIRS - 1) // _BLOCK_PAIRS
     hist_stride = (max_blocks + 3) & ~3
-    _histogram(keys, pair_count, shift_buf, histograms, max_pairs, hist_stride, digit_bits).launch(
-        grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream
-    )
+    _histogram(
+        keys, pair_count, shift_buf, histograms, max_pairs, hist_stride, hist_grid, digit_bits
+    ).launch(grid=[hist_grid, 1, 1], block=[_THREADS, 1, 1], stream=stream)
     _scan_blocks(histograms, pair_count, digit_totals, max_pairs, hist_stride).launch(
         grid=[1 << digit_bits, 1, 1], block=[_THREADS, 1, 1], stream=stream
     )
@@ -386,8 +404,10 @@ def launch_radix_pass(
         digit_totals,
         max_pairs,
         hist_stride,
+        scatter_grid,
         digit_bits,
-    ).launch(grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)
+        implicit_iota,
+    ).launch(grid=[scatter_grid, 1, 1], block=[_THREADS, 1, 1], stream=stream)
 
 
 @cute.kernel
@@ -429,11 +449,16 @@ def launch_fill_tail(
 
 
 @functools.lru_cache(maxsize=256)
-def _get_radix_pass_call(max_pairs: int, key_dtype, val_dtype, digit_bits: int):
+def _get_radix_pass_call(
+    max_pairs: int, key_dtype, val_dtype, digit_bits: int, implicit_iota: bool = False
+):
     from cutlass.jax import cutlass_call
 
     max_blocks = -(-max_pairs // _BLOCK_PAIRS)
     hist_stride = (max_blocks + 3) & ~3
+    sm_count = int(getattr(jax.devices()[0], "core_count", 0) or 128)
+    hist_grid = min(max_blocks, max(512, 6 * sm_count))
+    scatter_grid = min(max_blocks, max(512, 4 * sm_count))
     return cutlass_call(
         launch_radix_pass,
         compile_key=launch_radix_pass,
@@ -446,7 +471,10 @@ def _get_radix_pass_call(max_pairs: int, key_dtype, val_dtype, digit_bits: int):
         use_static_tensors=True,
         vmap_method="sequential",
         max_pairs=max_pairs,
+        hist_grid=hist_grid,
+        scatter_grid=scatter_grid,
         digit_bits=digit_bits,
+        implicit_iota=implicit_iota,
     )
 
 
@@ -524,13 +552,24 @@ def _float_to_sortable_u32(val, *, loc=None, ip=None):
     )
 
 
+@cute.jit
+def _decode_inline_count(c_raw):
+    """Decode raw count or negative 3x3 inline tile bitmask word into its tile count."""
+    res = c_raw
+    if c_raw < cutlass.Int32(0):
+        m = (cutlass.Uint32(c_raw) >> cutlass.Uint32(16)) & cutlass.Uint32(0x1FF)
+        res = cutlass.Int32(cute.arch.popc(m))
+    return res
+
+
 @cute.kernel
 def _compact_vis_count_kernel(
     counts: cute.Tensor,
     block_vis_offsets: cute.Tensor,
     n_entries: int,
+    inline_meta: cutlass.Constexpr = False,
 ):
-    """Pass 1: count visible entries (counts[i] > 0) per 2048-element block."""
+    """Pass 1: count visible entries per 2048-element block."""
     tid, _, _ = cute.arch.thread_idx()
     block, _, _ = cute.arch.block_idx()
     shared = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
@@ -541,13 +580,14 @@ def _compact_vis_count_kernel(
         c0, c1, c2, c3 = _ld_global_v4_i32(counts.iterator + base)
         c4, c5, c6, c7 = _ld_global_v4_i32(counts.iterator + base + 4)
         for cv in (c0, c1, c2, c3, c4, c5, c6, c7):
-            if cv > 0:
+            if (cv != 0) if cutlass.const_expr(inline_meta) else (cv > 0):
                 c_t += 1
     else:
         for k in cutlass.range_constexpr(_ITEMS):
             idx = base + k
             if idx < n_entries:
-                if counts[idx] > 0:
+                cv = counts[idx]
+                if (cv != 0) if cutlass.const_expr(inline_meta) else (cv > 0):
                     c_t += 1
     _, total = _exclusive_scan(c_t, shared)
     if tid == 0:
@@ -614,53 +654,96 @@ def _compact_vis_scatter_kernel(
     block_vis_offsets: cute.Tensor,
     out_keys: cute.Tensor,
     out_ids: cute.Tensor,
+    out_vis_ids: cute.Tensor,
+    out_vis_cnts: cute.Tensor,
     n_entries: int,
+    emit_compact_meta: cutlass.Constexpr,
+    inline_meta: cutlass.Constexpr = False,
 ):
-    """Pass 3: deterministically compact visible (sortable_depth_u32, orig_id) in ascending order."""
+    """Pass 3: SMEM-staged coalesced compaction of visible entries in ascending order.
+
+    When ``emit_compact_meta`` is True, writes only ``out_keys``, ``out_vis_ids`` (orig flat gid),
+    and ``out_vis_cnts`` (tile count or packed inline meta); the first radix pass supplies
+    implicit ``0..vis_count-1`` compact indices without reading or writing ``out_ids``.
+    """
     tid, _, _ = cute.arch.thread_idx()
     block, _, _ = cute.arch.block_idx()
+    smem = SmemAllocator()
+    shared = smem.allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
+    s_keys = smem.allocate_tensor(cutlass.Uint32, cute.make_layout(_BLOCK_PAIRS), byte_alignment=16)
+    s_ids = smem.allocate_tensor(cutlass.Int32, cute.make_layout(_BLOCK_PAIRS), byte_alignment=16)
+    if cutlass.const_expr(emit_compact_meta):
+        s_cnts = smem.allocate_tensor(
+            cutlass.Int32, cute.make_layout(_BLOCK_PAIRS), byte_alignment=16
+        )
     b_start = block_vis_offsets[block]
     b_end = block_vis_offsets[block + 1]
     if b_end > b_start:
-        shared = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(_WARPS + 1))
         first = block * _BLOCK_PAIRS
         base = first + tid * _ITEMS
         mask = cutlass.Uint32(0)
+        c_vals = cute.make_rmem_tensor(_ITEMS, cutlass.Int32)
         if first + _BLOCK_PAIRS <= n_entries:
             c0, c1, c2, c3 = _ld_global_v4_i32(counts.iterator + base)
             c4, c5, c6, c7 = _ld_global_v4_i32(counts.iterator + base + 4)
-            if c0 > 0:
+            if cutlass.const_expr(emit_compact_meta):
+                c_vals[0] = c0
+                c_vals[1] = c1
+                c_vals[2] = c2
+                c_vals[3] = c3
+                c_vals[4] = c4
+                c_vals[5] = c5
+                c_vals[6] = c6
+                c_vals[7] = c7
+            if (c0 != 0) if cutlass.const_expr(inline_meta) else (c0 > 0):
                 mask = mask | cutlass.Uint32(1)
-            if c1 > 0:
+            if (c1 != 0) if cutlass.const_expr(inline_meta) else (c1 > 0):
                 mask = mask | cutlass.Uint32(2)
-            if c2 > 0:
+            if (c2 != 0) if cutlass.const_expr(inline_meta) else (c2 > 0):
                 mask = mask | cutlass.Uint32(4)
-            if c3 > 0:
+            if (c3 != 0) if cutlass.const_expr(inline_meta) else (c3 > 0):
                 mask = mask | cutlass.Uint32(8)
-            if c4 > 0:
+            if (c4 != 0) if cutlass.const_expr(inline_meta) else (c4 > 0):
                 mask = mask | cutlass.Uint32(16)
-            if c5 > 0:
+            if (c5 != 0) if cutlass.const_expr(inline_meta) else (c5 > 0):
                 mask = mask | cutlass.Uint32(32)
-            if c6 > 0:
+            if (c6 != 0) if cutlass.const_expr(inline_meta) else (c6 > 0):
                 mask = mask | cutlass.Uint32(64)
-            if c7 > 0:
+            if (c7 != 0) if cutlass.const_expr(inline_meta) else (c7 > 0):
                 mask = mask | cutlass.Uint32(128)
         else:
             for k in cutlass.range_constexpr(_ITEMS):
                 idx = base + k
                 if idx < n_entries:
-                    if counts[idx] > 0:
+                    cv = counts[idx]
+                    if cutlass.const_expr(emit_compact_meta):
+                        c_vals[k] = cv
+                    if (cv != 0) if cutlass.const_expr(inline_meta) else (cv > 0):
                         mask = mask | (cutlass.Uint32(1) << cutlass.Uint32(k))
         c_t = cutlass.Int32(cute.arch.popc(mask))
         prefix, _ = _exclusive_scan(c_t, shared)
         if mask != cutlass.Uint32(0):
-            slot = b_start + prefix
+            l_slot = prefix
             for k in cutlass.range_constexpr(_ITEMS):
                 if (mask & (cutlass.Uint32(1) << cutlass.Uint32(k))) != cutlass.Uint32(0):
                     idx = base + k
-                    out_keys[slot] = _float_to_sortable_u32(depths[idx])
-                    out_ids[slot] = idx
-                    slot += 1
+                    s_keys[l_slot] = _float_to_sortable_u32(depths[idx])
+                    s_ids[l_slot] = idx
+                    if cutlass.const_expr(emit_compact_meta):
+                        s_cnts[l_slot] = c_vals[k]
+                    l_slot += 1
+        cute.arch.sync_threads()
+        n_vis = b_end - b_start
+        p = tid
+        while p < n_vis:
+            dst = b_start + p
+            out_keys[dst] = s_keys[p]
+            if cutlass.const_expr(emit_compact_meta):
+                out_vis_ids[dst] = s_ids[p]
+                out_vis_cnts[dst] = s_cnts[p]
+            else:
+                out_ids[dst] = s_ids[p]
+            p += _THREADS
 
 
 @cute.kernel
@@ -671,6 +754,7 @@ def _gather_counts_block_sum_kernel(
     counts_ord: cute.Tensor,
     block_pair_sums: cute.Tensor,
     n_entries: int,
+    inline_meta: cutlass.Constexpr = False,
 ):
     """Gather counts[sorted_ids[j]] for j < vis_count and compute per-block pair sums."""
     tid, _, _ = cute.arch.thread_idx()
@@ -694,14 +778,26 @@ def _gather_counts_block_sum_kernel(
             v7 = counts[g7]
             _st_global_v4_i32(counts_ord.iterator + base, v0, v1, v2, v3)
             _st_global_v4_i32(counts_ord.iterator + base + 4, v4, v5, v6, v7)
-            s_t = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7
+            if cutlass.const_expr(inline_meta):
+                s_t = (
+                    _decode_inline_count(v0)
+                    + _decode_inline_count(v1)
+                    + _decode_inline_count(v2)
+                    + _decode_inline_count(v3)
+                    + _decode_inline_count(v4)
+                    + _decode_inline_count(v5)
+                    + _decode_inline_count(v6)
+                    + _decode_inline_count(v7)
+                )
+            else:
+                s_t = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7
         else:
             for k in cutlass.range_constexpr(_ITEMS):
                 idx = base + k
                 if idx < vis_n:
                     v = counts[sorted_ids[idx]]
                     counts_ord[idx] = v
-                    s_t += v
+                    s_t += _decode_inline_count(v) if cutlass.const_expr(inline_meta) else v
         _, total = _exclusive_scan(s_t, shared)
         if tid == 0:
             block_pair_sums[block] = total
@@ -714,6 +810,7 @@ def _scan_counts_ord_kernel(
     vis_count: cute.Tensor,
     end_offsets_ord: cute.Tensor,
     n_entries: int,
+    inline_meta: cutlass.Constexpr = False,
 ):
     """Compute inclusive prefix sum end_offsets_ord[j] for j < vis_count."""
     tid, _, _ = cute.arch.thread_idx()
@@ -725,8 +822,16 @@ def _scan_counts_ord_kernel(
         b_off = block_pair_sums[block]
         base = first + tid * _ITEMS
         if first + _BLOCK_PAIRS <= vis_n:
-            v0, v1, v2, v3 = _ld_global_v4_i32(counts_ord.iterator + base)
-            v4, v5, v6, v7 = _ld_global_v4_i32(counts_ord.iterator + base + 4)
+            r0, r1, r2, r3 = _ld_global_v4_i32(counts_ord.iterator + base)
+            r4, r5, r6, r7 = _ld_global_v4_i32(counts_ord.iterator + base + 4)
+            v0 = _decode_inline_count(r0) if cutlass.const_expr(inline_meta) else r0
+            v1 = _decode_inline_count(r1) if cutlass.const_expr(inline_meta) else r1
+            v2 = _decode_inline_count(r2) if cutlass.const_expr(inline_meta) else r2
+            v3 = _decode_inline_count(r3) if cutlass.const_expr(inline_meta) else r3
+            v4 = _decode_inline_count(r4) if cutlass.const_expr(inline_meta) else r4
+            v5 = _decode_inline_count(r5) if cutlass.const_expr(inline_meta) else r5
+            v6 = _decode_inline_count(r6) if cutlass.const_expr(inline_meta) else r6
+            v7 = _decode_inline_count(r7) if cutlass.const_expr(inline_meta) else r7
             prefix, _ = _exclusive_scan(v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7, shared)
             p0 = b_off + prefix + v0
             p1 = p0 + v1
@@ -743,7 +848,10 @@ def _scan_counts_ord_kernel(
             s_t = cutlass.Int32(0)
             for k in cutlass.range_constexpr(_ITEMS):
                 idx = base + k
-                v = counts_ord[idx] if idx < vis_n else cutlass.Int32(0)
+                v = cutlass.Int32(0)
+                if idx < vis_n:
+                    rv = counts_ord[idx]
+                    v = _decode_inline_count(rv) if cutlass.const_expr(inline_meta) else rv
                 vals[k] = v
                 s_t += v
             prefix, _ = _exclusive_scan(s_t, shared)
@@ -762,9 +870,10 @@ def launch_compact_vis_count(
     block_vis_offsets: cute.Tensor,
     *,
     n_entries: int,
+    inline_meta: cutlass.Constexpr = False,
 ):
     max_blocks = (n_entries + _BLOCK_PAIRS - 1) // _BLOCK_PAIRS
-    _compact_vis_count_kernel(counts, block_vis_offsets, n_entries).launch(
+    _compact_vis_count_kernel(counts, block_vis_offsets, n_entries, inline_meta).launch(
         grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream
     )
 
@@ -792,12 +901,25 @@ def launch_compact_vis_scatter(
     block_vis_offsets: cute.Tensor,
     out_keys: cute.Tensor,
     out_ids: cute.Tensor,
+    out_vis_ids: cute.Tensor,
+    out_vis_cnts: cute.Tensor,
     *,
     n_entries: int,
+    emit_compact_meta: cutlass.Constexpr = False,
+    inline_meta: cutlass.Constexpr = False,
 ):
     max_blocks = (n_entries + _BLOCK_PAIRS - 1) // _BLOCK_PAIRS
     _compact_vis_scatter_kernel(
-        depths, counts, block_vis_offsets, out_keys, out_ids, n_entries
+        depths,
+        counts,
+        block_vis_offsets,
+        out_keys,
+        out_ids,
+        out_vis_ids,
+        out_vis_cnts,
+        n_entries,
+        emit_compact_meta,
+        inline_meta,
     ).launch(grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)
 
 
@@ -811,10 +933,11 @@ def launch_gather_counts_block_sum(
     block_pair_sums: cute.Tensor,
     *,
     n_entries: int,
+    inline_meta: cutlass.Constexpr = False,
 ):
     max_blocks = (n_entries + _BLOCK_PAIRS - 1) // _BLOCK_PAIRS
     _gather_counts_block_sum_kernel(
-        counts, order_vis, vis_count, counts_ord, block_pair_sums, n_entries
+        counts, order_vis, vis_count, counts_ord, block_pair_sums, n_entries, inline_meta
     ).launch(grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)
 
 
@@ -827,15 +950,16 @@ def launch_scan_counts_ord(
     end_offsets_ord: cute.Tensor,
     *,
     n_entries: int,
+    inline_meta: cutlass.Constexpr = False,
 ):
     max_blocks = (n_entries + _BLOCK_PAIRS - 1) // _BLOCK_PAIRS
     _scan_counts_ord_kernel(
-        counts_ord, block_pair_sums, vis_count, end_offsets_ord, n_entries
+        counts_ord, block_pair_sums, vis_count, end_offsets_ord, n_entries, inline_meta
     ).launch(grid=[max_blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)
 
 
 @functools.lru_cache(maxsize=256)
-def _get_compact_vis_count_call(n_entries: int):
+def _get_compact_vis_count_call(n_entries: int, inline_meta: bool = False):
     from cutlass.jax import cutlass_call
 
     max_blocks = -(-n_entries // _BLOCK_PAIRS)
@@ -847,6 +971,7 @@ def _get_compact_vis_count_call(n_entries: int):
         use_static_tensors=True,
         vmap_method="sequential",
         n_entries=n_entries,
+        inline_meta=inline_meta,
     )
 
 
@@ -871,24 +996,32 @@ def _get_scan_block_sums_call(n_entries: int):
 
 
 @functools.lru_cache(maxsize=256)
-def _get_compact_vis_scatter_call(n_entries: int):
+def _get_compact_vis_scatter_call(
+    n_entries: int, emit_compact_meta: bool = False, inline_meta: bool = False
+):
     from cutlass.jax import cutlass_call
 
+    ids_len = 1 if emit_compact_meta else n_entries
+    meta_len = n_entries if emit_compact_meta else 1
     return cutlass_call(
         launch_compact_vis_scatter,
         compile_key=launch_compact_vis_scatter,
         output_shape_dtype=(
             jax.ShapeDtypeStruct((n_entries,), jnp.uint32),
-            jax.ShapeDtypeStruct((n_entries,), jnp.int32),
+            jax.ShapeDtypeStruct((ids_len,), jnp.int32),
+            jax.ShapeDtypeStruct((meta_len,), jnp.int32),
+            jax.ShapeDtypeStruct((meta_len,), jnp.int32),
         ),
         use_static_tensors=True,
         vmap_method="sequential",
         n_entries=n_entries,
+        emit_compact_meta=emit_compact_meta,
+        inline_meta=inline_meta,
     )
 
 
 @functools.lru_cache(maxsize=256)
-def _get_gather_counts_block_sum_call(n_entries: int):
+def _get_gather_counts_block_sum_call(n_entries: int, inline_meta: bool = False):
     from cutlass.jax import cutlass_call
 
     max_blocks = -(-n_entries // _BLOCK_PAIRS)
@@ -903,11 +1036,12 @@ def _get_gather_counts_block_sum_call(n_entries: int):
         use_static_tensors=True,
         vmap_method="sequential",
         n_entries=n_entries,
+        inline_meta=inline_meta,
     )
 
 
 @functools.lru_cache(maxsize=256)
-def _get_scan_counts_ord_call(n_entries: int):
+def _get_scan_counts_ord_call(n_entries: int, inline_meta: bool = False):
     from cutlass.jax import cutlass_call
 
     return cutlass_call(
@@ -917,32 +1051,51 @@ def _get_scan_counts_ord_call(n_entries: int):
         use_static_tensors=True,
         vmap_method="sequential",
         n_entries=n_entries,
+        inline_meta=inline_meta,
     )
 
 
 def compact_sort_scan_by_depth(
     depths: chex.Array,
     counts: chex.Array,
-) -> tuple[chex.Array, chex.Array, chex.Array, chex.Array, chex.Array]:
-    """Compact ``counts > 0``, stably depth-sort only visible rows, and scan ``counts_ord``."""
+    *,
+    return_compact_vis: bool = False,
+    inline_meta: bool = False,
+):
+    """Compact visible entries, stably depth-sort only visible rows, and scan ``counts_ord``."""
     n_entries = int(depths.shape[0])
     scan_blocks = _get_scan_block_sums_call(n_entries)
 
     # 1. Deterministic visible stream compaction -> (keys, order_vis) [0..vis_count-1]
-    blk_vis = _get_compact_vis_count_call(n_entries)(counts)
+    blk_vis = _get_compact_vis_count_call(n_entries, inline_meta)(counts)
     blk_vis, vis_count = scan_blocks(blk_vis, jnp.array([n_entries], dtype=jnp.int32))
-    keys, order_vis = _get_compact_vis_scatter_call(n_entries)(depths, counts, blk_vis)
+    keys, order_vis, vis_ids, vis_cnts = _get_compact_vis_scatter_call(
+        n_entries, return_compact_vis, inline_meta
+    )(depths, counts, blk_vis)
 
-    # 2. 4-pass 8-bit dynamic-count stable radix sort on [0..vis_count-1] (single compiled pass)
+    # 2. 4-pass 8-bit dynamic-count stable radix sort on [0..vis_count-1]
     radix_pass = _get_radix_pass_call(n_entries, jnp.uint32, jnp.int32, 8)
-    for p in range(4):
+    if return_compact_vis:
+        radix_pass0 = _get_radix_pass_call(n_entries, jnp.uint32, jnp.int32, 8, implicit_iota=True)
+        keys, order_vis, _, _ = radix_pass0(
+            keys, order_vis, vis_count, jnp.array([0], dtype=jnp.int32)
+        )
+        start_p = 1
+    else:
+        start_p = 0
+    for p in range(start_p, 4):
         shift_buf = jnp.array([p * 8], dtype=jnp.int32)
         keys, order_vis, _, _ = radix_pass(keys, order_vis, vis_count, shift_buf)
 
     # 3. Fused gather counts[order_vis] + inclusive scan on [0..vis_count-1]
-    counts_ord, blk_pairs = _get_gather_counts_block_sum_call(n_entries)(
-        counts, order_vis, vis_count
+    cnt_src = vis_cnts if return_compact_vis else counts
+    counts_ord, blk_pairs = _get_gather_counts_block_sum_call(n_entries, inline_meta)(
+        cnt_src, order_vis, vis_count
     )
     blk_pairs, pair_count = scan_blocks(blk_pairs, vis_count)
-    end_offsets_ord = _get_scan_counts_ord_call(n_entries)(counts_ord, blk_pairs, vis_count)
+    end_offsets_ord = _get_scan_counts_ord_call(n_entries, inline_meta)(
+        counts_ord, blk_pairs, vis_count
+    )
+    if return_compact_vis:
+        return order_vis, counts_ord, end_offsets_ord, vis_count, pair_count, vis_ids
     return order_vis, counts_ord, end_offsets_ord, vis_count, pair_count

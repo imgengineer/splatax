@@ -1070,13 +1070,18 @@ class Trainer:
         # projection gradients. When scale_reg > 0, scales updates all active rows in fused Adam.
         fuse_projection_activations = (
             can_share
-            and fused6_backend == "pallas"
+            and fused6_backend in ("pallas", "cute")
             and self.cfg.mode == "3dgs"
             and self.cfg.strategy in ("default", "mcmc")
             and not self.cfg.packed
         )
         visible_only_projection = (
             fused6_backend == "pallas"
+            and self.cfg.mode in ("3dgs", "2dgs")
+            and self.cfg.strategy in ("default", "mcmc")
+            and (self.cfg.scale_reg == 0.0 or (fuse_projection_activations and sh_degree > 0))
+        ) or (
+            fused6_backend == "cute"
             and self.cfg.mode in ("3dgs", "2dgs")
             and self.cfg.strategy in ("default", "mcmc")
             and (self.cfg.scale_reg == 0.0 or (fuse_projection_activations and sh_degree > 0))

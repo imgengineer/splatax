@@ -183,10 +183,10 @@ def test_trainer_multistep_modes_reg_and_mcmc(mode):
         mj = _run_trainer_multistep(
             pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_mcmc, [0, 1], "jax"
         )
-        _assert_trainer_state_close(mj, mc)
-        # Pallas uses in-kernel Philox4x32-10 + Box-Muller for MCMC noise (distinct PRNG stream
-        # from JAX/CuTe Threefry): check exact state parity with noise_lr=0 and verify the noisy
-        # Pallas path actually perturbs means while matching step-0 loss.
+        # Both Pallas and CuTe use in-kernel Philox4x32-10 + Box-Muller for MCMC noise
+        # (distinct PRNG stream from JAX Threefry): check CuTe vs Pallas parity directly,
+        # exact state parity with JAX at noise_lr=0, and verify noisy paths perturb means.
+        _assert_trainer_state_close(mp, mc)
         mj0 = _run_trainer_multistep(
             pts,
             cols,
@@ -198,6 +198,19 @@ def test_trainer_multistep_modes_reg_and_mcmc(mode):
             cfg_mcmc,
             [0, 1],
             "jax",
+            mcmc_noise_lr=0.0,
+        )
+        mc0 = _run_trainer_multistep(
+            pts,
+            cols,
+            aniso_scales,
+            rand_quats,
+            viewmats,
+            Ks,
+            tgt,
+            cfg_mcmc,
+            [0, 1],
+            "cute",
             mcmc_noise_lr=0.0,
         )
         mp0 = _run_trainer_multistep(
@@ -213,12 +226,15 @@ def test_trainer_multistep_modes_reg_and_mcmc(mode):
             "pallas",
             mcmc_noise_lr=0.0,
         )
+        _assert_trainer_state_close(mj0, mc0)
         _assert_trainer_state_close(mj0, mp0)
         mp2 = _run_trainer_multistep(
             pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_mcmc, [0, 1], "pallas"
         )
         _assert_trainer_state_close(mp, mp2, rel_tol=1e-5)
+        assert abs(mc[0][0] - mj[0][0]) < 1e-5
         assert abs(mp[0][0] - mj[0][0]) < 1e-5
+        assert _rel_l2(mc[1]["means"], mc0[1]["means"]) > 0.0
         assert _rel_l2(mp[1]["means"], mp0[1]["means"]) > 0.0
 
 

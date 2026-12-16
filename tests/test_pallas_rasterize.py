@@ -704,6 +704,79 @@ def test_cute_3dgs_radii_gated_pack_and_zero_fill():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("cap", [None, 3])
+def test_cute_3dgs_splitk_backward_matches_unsplit(
+    cap: int | None, monkeypatch: pytest.MonkeyPatch
+):
+    """The Split-K backward of the CuTe 3DGS rasterizer matches the single-block backward.
+
+    Deep tiles store checkpoints every 128 entries, and the backward runs the entries before
+    each checkpoint in its own block. With a background and an alpha cotangent, the forward is
+    bit-identical and the gradients agree up to the order of the atomic adds, also when only
+    ``cap`` checkpoint slots exist (the remaining deep tiles run unsplit).
+    """
+    import splatax.kernels.rasterize as r3d
+    from splatax._ops import isect_offset_encode, isect_tiles
+
+    rng = np.random.default_rng(790)
+    m_cnt, w_px, h_px, ts = 3000, 320, 256, 16
+    tw, th = w_px // ts, h_px // ts
+    m2d_np = rng.uniform([0.0, 0.0], [w_px, h_px], size=(m_cnt, 2))
+    # Half of the Gaussians crowd one corner, so its tiles list over a thousand entries.
+    m2d_np[: m_cnt // 2] = rng.uniform([0.0, 0.0], [64.0, 64.0], size=(m_cnt // 2, 2))
+    m2d = jnp.asarray(m2d_np[None], dtype=jnp.float32)
+    rad = jnp.full((1, m_cnt, 2), 24, dtype=jnp.int32)
+    dep = jnp.asarray(rng.uniform(1.0, 10.0, size=(1, m_cnt)), dtype=jnp.float32)
+    con = jnp.asarray(
+        np.broadcast_to(np.array([0.01, 0.002, 0.012], dtype=np.float32), (1, m_cnt, 3))
+    )
+    col = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, m_cnt, 3)), dtype=jnp.float32)
+    # Low opacities keep the transmittance above the cutoff deep into the lists.
+    opa = jnp.asarray(rng.uniform(0.005, 0.05, size=(1, m_cnt)), dtype=jnp.float32)
+    bg = jnp.asarray([[0.2, 0.5, 0.7]], dtype=jnp.float32)
+    _, isect_ids, fids, pc = isect_tiles(
+        m2d, rad, dep, tile_size=ts, tile_width=tw, tile_height=th, _return_pair_count=True
+    )
+    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    lens = np.diff(np.append(np.asarray(offs).reshape(-1), int(np.asarray(pc).item())))
+    assert lens.max() > 8 * r3d._BWD_SPLIT_STRIDE
+    assert r3d._bwd_split_ckpts(ts, 3, True, int(fids.shape[0])) > 0
+    w_rgb = jnp.asarray(rng.normal(size=(1, h_px, w_px, 3)), dtype=jnp.float32)
+    w_alp = jnp.asarray(rng.normal(size=(1, h_px, w_px, 1)), dtype=jnp.float32)
+
+    def run() -> tuple[list[np.ndarray], list[np.ndarray]]:
+        def loss(m, c, cl, o, b):
+            rgb, alpha = r3d.rasterize_3dgs_cute(
+                m, c, cl, o, w_px, h_px, ts, offs, fids, backgrounds=b, pair_count=pc
+            )
+            return jnp.sum(rgb * w_rgb) + jnp.sum(alpha * w_alp), (rgb, alpha)
+
+        (_, outs), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4), has_aux=True))(
+            m2d, con, col, opa, bg
+        )
+        return [np.asarray(x) for x in outs], [np.asarray(g) for g in grads]
+
+    def use_split(n_slots) -> None:
+        # The cached calls hold the Split-K decision.
+        monkeypatch.setattr(r3d, "_bwd_split_ckpts", n_slots)
+        r3d._get_rast3d_fwd_call.cache_clear()
+        r3d._get_rast3d_bwd_call.cache_clear()
+
+    gate = r3d._bwd_split_ckpts
+    if cap is not None:
+        use_split(lambda *a: min(gate(*a), cap))
+    outs_split, grads_split = run()
+    use_split(lambda *_: 0)
+    outs_ref, grads_ref = run()
+    use_split(gate)
+
+    for got, ref in zip(outs_split, outs_ref, strict=True):
+        assert np.array_equal(got, ref)
+    for got, ref in zip(grads_split, grads_ref, strict=True):
+        np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5 * float(np.abs(ref).max()))
+
+
+@pytest.mark.gpu
 def test_cute_2dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.MonkeyPatch):
     """The fused 2DGS kernels in longest-first tile order match raster order.
 

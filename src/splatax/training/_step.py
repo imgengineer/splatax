@@ -135,14 +135,17 @@ def build_compiled_train_step(
         mcmc_rng_key: Array,
     ) -> tuple[dict[str, Array], Array]:
         m_cur = new_params["means"]
-        if fused6_backend == "pallas" and m_cur.dtype == jnp.float32:
-            from ..pallas.selective_adam import mcmc_inject_noise_pallas
+        if fused6_backend in ("pallas", "cute") and m_cur.dtype == jnp.float32:
+            if fused6_backend == "pallas":
+                from ..pallas.selective_adam import mcmc_inject_noise_pallas as _noise_fn
+            else:
+                from ..kernels.selective_adam import mcmc_inject_noise_cute as _noise_fn
 
             next_key, subkey = jax.random.split(mcmc_rng_key)
             seed_u32 = jax.random.bits(subkey, shape=(2,), dtype=jnp.uint32)
             # Early-exit inside the kernel when noise_scale <= 0 so XLA aliases `means`
             # in place without inserting a lax.cond copy buffer.
-            new_params["means"] = mcmc_inject_noise_pallas(
+            new_params["means"] = _noise_fn(
                 m_cur,
                 new_params["scales"].astype(jnp.float32),
                 new_params["quats"].astype(jnp.float32),
@@ -231,7 +234,7 @@ def build_compiled_train_step(
             image_ids = camera_ids = depth_points = depth_values = None
             extra_render_kw = {}
 
-        from .._ops import _use_pallas
+        from .._ops import _use_cute, _use_pallas
 
         use_fused_2dgs_geom = (
             is_2dgs
@@ -239,8 +242,10 @@ def build_compiled_train_step(
             and (not use_pose_opt)
             and c == 1
             and depth_m == 0
-            and fused6_backend == "pallas"
-            and _use_pallas(jnp.float32)
+            and (
+                (fused6_backend == "pallas" and _use_pallas(jnp.float32))
+                or (fused6_backend == "cute" and _use_cute(jnp.float32))
+            )
         )
         if is_2dgs:
             extra_render_kw["_skip_median"] = True
@@ -264,12 +269,19 @@ def build_compiled_train_step(
             loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
             if is_2dgs:
                 if use_fused_2dgs_geom:
-                    from ..pallas.fused_loss import fused_2dgs_geom_loss_pallas
+                    if fused6_backend == "cute":
+                        from ..kernels.fused_loss import (
+                            fused_2dgs_geom_loss_cute as _geom_loss_fn,
+                        )
+                    else:
+                        from ..pallas.fused_loss import (
+                            fused_2dgs_geom_loss_pallas as _geom_loss_fn,
+                        )
 
                     wn_arg = dyn_normal_w if dynamic_2d_weights else jnp.float32(normal_loss_weight)
                     wd_arg = dyn_dist_w if dynamic_2d_weights else jnp.float32(dist_loss_weight)
                     assert wn_arg is not None and wd_arg is not None
-                    loss = loss + fused_2dgs_geom_loss_pallas(
+                    loss = loss + _geom_loss_fn(
                         jax.lax.stop_gradient(out[0]),
                         jax.lax.stop_gradient(out[1]),
                         out[2],
@@ -384,7 +396,7 @@ def build_compiled_train_step(
             # (including antialiased compensation and inline scale/opacity regularization).
             fuse_activations = (
                 fuse_projection_activations
-                and fused6_backend == "pallas"
+                and fused6_backend in ("pallas", "cute")
                 and not is_2dgs
                 and all(params[k].dtype == jnp.float32 for k in ("means", "scales", "opacities"))
             )
@@ -456,9 +468,9 @@ def build_compiled_train_step(
                 )
                 info = out[-1]
                 loss = _base_loss(out, pp)
-                inline_pallas_reg = fused6_backend == "pallas"
+                inline_tail_reg = fused6_backend in ("pallas", "cute")
                 if opacity_reg > 0.0:
-                    op_for_loss = jax.lax.stop_gradient(op_in) if inline_pallas_reg else op_in
+                    op_for_loss = jax.lax.stop_gradient(op_in) if inline_tail_reg else op_in
                     if fuse_activations:
                         op_for_loss = jax.nn.sigmoid(op_for_loss)
                     if active_mask is not None:
@@ -469,7 +481,7 @@ def build_compiled_train_step(
                     else:
                         loss = loss + opacity_reg * jnp.mean(op_for_loss)
                 if scale_reg > 0.0:
-                    sc_for_loss = jax.lax.stop_gradient(sc_in) if inline_pallas_reg else sc_in
+                    sc_for_loss = jax.lax.stop_gradient(sc_in) if inline_tail_reg else sc_in
                     if fuse_activations:
                         sc_for_loss = jnp.exp(sc_for_loss)
                     if active_mask is not None:
@@ -512,7 +524,8 @@ def build_compiled_train_step(
             # The renderer accepts these zero carriers only on its compact RGB path.
             # Keep optimizer state out of the VJP and leave ordinary projection AD intact.
             if (
-                fuse_activations
+                fused6_backend in ("pallas", "cute")
+                and fuse_activations
                 and fuse_sh_bwd
                 and not has_aux
                 and all(
@@ -556,7 +569,10 @@ def build_compiled_train_step(
             )
             lr_vec = jnp.stack([lrs[k] for k in _CANON_6])
             if conics is not None:
-                from ..pallas.projection import _projection_adam_pallas
+                if fused6_backend == "pallas":
+                    from ..pallas.projection import _projection_adam_pallas as _proj_adam_fn
+                else:
+                    from ..kernels.projection import _projection_adam_cute as _proj_adam_fn
 
                 proj_grads = grads_t[-1]
                 g_conics, g_opacities_act = proj_grads[0], proj_grads[1]
@@ -567,7 +583,7 @@ def build_compiled_train_step(
                     params,
                     exp_avgs,
                     exp_avg_sqs,
-                ) = _projection_adam_pallas(
+                ) = _proj_adam_fn(
                     params,
                     exp_avgs,
                     exp_avg_sqs,
@@ -637,10 +653,10 @@ def build_compiled_train_step(
                         "scale_reg": 0.0 if conics is not None else scale_reg,
                         "opacity_reg": opacity_reg,
                         "sh_grad_masked": fuse_sh_bwd and sh_colors is None,
-                        "projection_updated": conics is not None,
                         "vis_words": vis_words,
+                        "projection_updated": conics is not None,
                     }
-                    if fused6_backend == "pallas"
+                    if fused6_backend in ("pallas", "cute")
                     else {}
                 ),
                 # Deferred SH: sh0 carries dL/dcolors, masked upstream if sh_colors is None.

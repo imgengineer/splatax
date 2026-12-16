@@ -427,6 +427,8 @@ def spherical_harmonics(
             skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
             defer_bwd=_defer_bwd,
+            visible_only=_visible_only,
+            radii_mask=_radii_mask,
         )
     if _defer_bwd:
         raise ValueError("_defer_bwd is only implemented by the CuTe and Pallas backends")
@@ -652,10 +654,6 @@ def fully_fused_projection(
             defer_activation_bwd=_defer_activation_bwd,
             tile_count_spec=_tile_count_spec,
         )
-    if _tile_count_spec is not None:
-        raise ValueError("_tile_count_spec is only supported on the Pallas backend")
-    if _defer_activation_bwd:
-        raise ValueError("_defer_activation_bwd is only supported on the Pallas backend")
     if _packed_slots is not None:
         raise ValueError("_packed_slots is only supported on the Pallas backend")
     if _use_cute(means.dtype) and proj_base_supported:
@@ -679,7 +677,14 @@ def fully_fused_projection(
             opacities=opacities,
             compute_cam_grad=_compute_cam_grad,
             packed=packed,
+            visible_only=_visible_only,
+            defer_activation_bwd=_defer_activation_bwd,
+            tile_count_spec=_tile_count_spec,
         )
+    if _tile_count_spec is not None:
+        raise ValueError("_tile_count_spec is only supported on the Pallas and CuTe backends")
+    if _defer_activation_bwd:
+        raise ValueError("_defer_activation_bwd is only supported on the Pallas and CuTe backends")
 
     vm_fb = viewmats if _compute_cam_grad else jax.lax.stop_gradient(viewmats)
     return _fully_fused_projection(
@@ -1062,13 +1067,13 @@ def fully_fused_projection_2dgs(
         )
     if _packed_slots is not None:
         raise ValueError("_packed_slots is only supported on the Pallas backend")
-    if _ell_opacities is not None:
-        raise ValueError("_ell_opacities is only supported on the unpacked Pallas backend")
-    if _visible_only or _vis_words:
-        raise ValueError("_visible_only and _vis_words are only supported on the Pallas backend")
     if _use_cute(means.dtype) and proj2d_base_supported:
         from .kernels.projection_2dgs import fully_fused_projection_2dgs_cute
 
+        if packed and (_ell_opacities is not None or _visible_only or _vis_words):
+            raise ValueError(
+                "_ell_opacities, _visible_only and _vis_words require packed=False on the CuTe or Pallas backend"
+            )
         return fully_fused_projection_2dgs_cute(
             means,
             quats,
@@ -1082,6 +1087,16 @@ def fully_fused_projection_2dgs(
             radius_clip=radius_clip,
             compute_cam_grad=_compute_cam_grad,
             packed=packed,
+            ell_opacities=_ell_opacities if not packed else None,
+            ell_include_lp_pad=_ell_include_lp_pad,
+            visible_only=_visible_only,
+            vis_words=_vis_words,
+        )
+    if _ell_opacities is not None:
+        raise ValueError("_ell_opacities is only supported on the unpacked CuTe or Pallas backend")
+    if _visible_only or _vis_words:
+        raise ValueError(
+            "_visible_only and _vis_words are only supported on the CuTe or Pallas backend"
         )
     vm_fb = viewmats if _compute_cam_grad else jax.lax.stop_gradient(viewmats)
     return _fully_fused_projection_2dgs(
@@ -1264,11 +1279,19 @@ def isect_tiles(
             return_pair_count=_return_pair_count,
             return_required=_return_overflow,
             coalesced_emit=_coalesced_emit,
+            return_compact_vis=_return_compact_vis,
+            ell_means2d=_ell_means2d,
+            lp_filter_inv_sq=_lp_filter_inv_sq,
+            precomputed_counts=_precomputed_counts,
+            packed_aos=_packed_aos,
         )
-        out = (*res, res[4] > res[3]) if _return_overflow else res
+        comp = None
+        if _return_compact_vis:
+            *res, comp = res
+        out = (*res, res[4] > res[3]) if _return_overflow else tuple(res)
         if _return_det_perm:
             out = (*out, None)
-        return (*out, None) if _return_compact_vis else out
+        return (*out, comp) if _return_compact_vis else out
     res = _isect_tiles(
         means2d,
         radii,
@@ -1729,8 +1752,6 @@ def rasterize_to_pixels(
             mask_sh_grad=_mask_sh_grad,
             sh3=_pack_sh3,
         )
-    if _mask_sh_grad or _pack_sh3 is not None:
-        raise ValueError("_mask_sh_grad and _pack_sh3 are only supported on the Pallas backend")
     if deterministic:
         _require_deterministic_fallback("rasterize_to_pixels")
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
@@ -1752,9 +1773,17 @@ def rasterize_to_pixels(
             absgrad_carrier=absgrad_carrier,
             pair_count=_pair_count,
             has_alpha_grad=_has_alpha_grad,
+            compact_vis=_compact_vis,
             radii=_radii,
+            vis_words=_vis_words,
             skip_invisible_zero=_skip_invisible_zero,
+            mask_sh_grad=_mask_sh_grad,
+            sh3=_pack_sh3,
         )
+    if _pack_sh3 is not None:
+        raise ValueError("_pack_sh3 is only supported on the CuTe or Pallas backend")
+    if _mask_sh_grad:
+        raise ValueError("_mask_sh_grad is only supported on the Pallas and CuTe backends")
     return _rasterize_to_pixels(
         means2d,
         conics,
@@ -2436,10 +2465,6 @@ def rasterize_to_pixels_2dgs(
             depth_feature=_depth_feature,
             vis_words=_vis_words,
         )
-    if _depth_feature is not None:
-        colors = jnp.concatenate(
-            [colors, jnp.asarray(_depth_feature)[..., None].astype(colors.dtype)], axis=-1
-        )
     if _use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
         from .kernels.rasterize_2dgs import rasterize_2dgs_cute
 
@@ -2460,6 +2485,17 @@ def rasterize_to_pixels_2dgs(
             absgrad=absgrad,
             distloss=distloss,
             pair_count=_pair_count,
+            compact_vis=_compact_vis,
+            radii=_radii,
+            skip_invisible_zero=_skip_invisible_zero,
+            skip_aux_outputs=_skip_aux_outputs,
+            skip_median=_skip_median,
+            depth_feature=_depth_feature,
+            vis_words=_vis_words,
+        )
+    if _depth_feature is not None:
+        colors = jnp.concatenate(
+            [colors, jnp.asarray(_depth_feature)[..., None].astype(colors.dtype)], axis=-1
         )
     return _rasterize_to_pixels_2dgs(
         means2d,
