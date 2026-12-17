@@ -89,6 +89,7 @@ from ._mgpu import (
 
 _LN2: float = 0.6931471805599453
 _NEG_LOG2E: float = -1.4426950408889634
+_NEG_HALF_LOG2E: float = -0.5 * 1.4426950408889634
 
 # Conservative float32 rounding margins for 8x4 warp-rect culling (matching rasterize.py / CuTe)
 _CULL_Q_MAX: float = 1.0e4
@@ -466,8 +467,13 @@ def _mlir_ellipse_min_sigma_le_pair_x(
     x_shift: float = 2.0,
     *,
     limit_override: ir.Value | None = None,
+    scaled_conic: bool = False,
 ) -> tuple[ir.Value, ir.Value]:
-    """Conservative exact ellipse culling for left/right half-warp boxes sharing ``cy`` and ``hy``."""
+    """Conservative exact ellipse culling for left/right half-warp boxes sharing ``cy`` and ``hy``.
+
+    When ``scaled_conic=True``, ``(c0, c1, c2)`` carry pre-scaled log2-exponent coefficients
+    ``(-0.5*LOG2E*a, -LOG2E*b, -0.5*LOG2E*c)`` and ``limit_override`` carries ``-LOG2E*limit``.
+    """
     f32 = ir.F32Type.get()
     c05_f = arith.constant(f32, 0.5)
     c_inf = arith.constant(f32, math.inf)
@@ -477,8 +483,12 @@ def _mlir_ellipse_min_sigma_le_pair_x(
     else:
         assert op is not None
         limit = _mlir_cull_limit_f16_safe(c0, c1, c2, op)
-    lim_valid = arith.cmpf(arith.CmpFPredicate.OGT, limit, arith.constant(f32, -1.0e30))
-    unbounded = arith.cmpf(arith.CmpFPredicate.OEQ, limit, c_inf)
+    if scaled_conic:
+        lim_valid = arith.cmpf(arith.CmpFPredicate.OLT, limit, arith.constant(f32, 1.0e30))
+        unbounded = arith.cmpf(arith.CmpFPredicate.OEQ, limit, arith.constant(f32, -math.inf))
+    else:
+        lim_valid = arith.cmpf(arith.CmpFPredicate.OGT, limit, arith.constant(f32, -1.0e30))
+        unbounded = arith.cmpf(arith.CmpFPredicate.OEQ, limit, c_inf)
 
     def _clamp(v: ir.Value, lo: ir.Value, hi: ir.Value) -> ir.Value:
         return arith.minnumf(arith.maxnumf(v, lo), hi)
@@ -487,8 +497,9 @@ def _mlir_ellipse_min_sigma_le_pair_x(
     y_min = arith.subf(cy, c_hy)
     y_max = arith.addf(cy, c_hy)
     ye = _clamp(my, y_min, y_max)
-    c1_inv_c2 = arith.mulf(c1, _ptx_rcp_approx(c2))
-    c1_inv_c0 = arith.mulf(c1, _ptx_rcp_approx(c0))
+    c1_eff = arith.mulf(c05_f, c1) if scaled_conic else c1
+    c1_inv_c2 = arith.mulf(c1_eff, _ptx_rcp_approx(c2))
+    c1_inv_c0 = arith.mulf(c1_eff, _ptx_rcp_approx(c0))
     px_h_base = math_d.fma(c1_inv_c0, arith.subf(my, ye), mx)
     c_hx = arith.constant(f32, float(hx_half + _CULL_EXTENT_ABS))
 
@@ -501,11 +512,18 @@ def _mlir_ellipse_min_sigma_le_pair_x(
         px_h = _clamp(px_h_base, x_min, x_max)
         dx = arith.subf(mx, px_h)
         dy = arith.subf(my, py_v)
-        diag = math_d.fma(c0, arith.mulf(dx, dx), arith.mulf(c2, arith.mulf(dy, dy)))
-        s_min = math_d.fma(c1, arith.mulf(dx, dy), arith.mulf(c05_f, diag))
-        return arith.andi(
-            lim_valid, arith.ori(unbounded, arith.cmpf(arith.CmpFPredicate.OLE, s_min, limit))
-        )
+        if scaled_conic:
+            e_min = math_d.fma(
+                dx,
+                math_d.fma(c0, dx, arith.mulf(c1, dy)),
+                arith.mulf(arith.mulf(c2, dy), dy),
+            )
+            in_ell = arith.cmpf(arith.CmpFPredicate.OGE, e_min, limit)
+        else:
+            diag = math_d.fma(c0, arith.mulf(dx, dx), arith.mulf(c2, arith.mulf(dy, dy)))
+            s_min = math_d.fma(c1, arith.mulf(dx, dy), arith.mulf(c05_f, diag))
+            in_ell = arith.cmpf(arith.CmpFPredicate.OLE, s_min, limit)
+        return arith.andi(lim_valid, arith.ori(unbounded, in_ell))
 
     return _hit_half(-x_shift), _hit_half(x_shift)
 
@@ -521,19 +539,29 @@ def _mlir_eval_pixel_step(
     load_rgb_fn,
     *,
     use_f16: bool = False,
+    prescaled_e: bool = False,
+    alive_always_true: bool = False,
 ) -> list[ir.Value]:
     """Evaluate one Gaussian contribution for one pixel; returns ``[alive, r, g, b, T]``."""
     f32 = ir.F32Type.get()
     c0_f = arith.constant(f32, 0.0)
-    c_neg20 = arith.constant(f32, -20.0)
-    c_neg_log2e = arith.constant(f32, float(_NEG_LOG2E))
     c_max_alpha = arith.constant(f32, float(MAX_ALPHA))
     c_alpha_thr = arith.constant(f32, float(ALPHA_THRESHOLD))
     c_t_thr = arith.constant(f32, float(TRANSMITTANCE_THRESHOLD))
 
-    ok = arith.andi(alive, arith.cmpf(arith.CmpFPredicate.OGE, sig, c0_f))
-    e = arith.select(ok, _fmax(arith.mulf(sig, c_neg_log2e), c_neg20), c_neg20)
-    ex = _ptx_ex2_approx_f16(e) if use_f16 else _ptx_ex2_approx(e)
+    if prescaled_e:
+        # ``sig`` already holds e_raw = -LOG2E * sigma; ex2.approx.ftz.f32 flushes e_raw < -126
+        # to +0.0 without clamping, and ok=(e_raw <= 0.0) rejects negative sigma or NaN.
+        e_ok = arith.cmpf(arith.CmpFPredicate.OLE, sig, c0_f)
+        ok = e_ok if alive_always_true else arith.andi(alive, e_ok)
+        ex = _ptx_ex2_approx_f16(sig) if use_f16 else _ptx_ex2_approx(sig)
+    else:
+        c_neg20 = arith.constant(f32, -20.0)
+        c_neg_log2e = arith.constant(f32, float(_NEG_LOG2E))
+        e_ok = arith.cmpf(arith.CmpFPredicate.OGE, sig, c0_f)
+        ok = e_ok if alive_always_true else arith.andi(alive, e_ok)
+        e = arith.select(ok, _fmax(arith.mulf(sig, c_neg_log2e), c_neg20), c_neg20)
+        ex = _ptx_ex2_approx_f16(e) if use_f16 else _ptx_ex2_approx(e)
     alpha = _fmin(arith.mulf(op_k, ex), c_max_alpha)
     hit = arith.andi(ok, arith.cmpf(arith.CmpFPredicate.OGE, alpha, c_alpha_thr))
     fac = arith.mulf(alpha, T)
@@ -1468,16 +1496,31 @@ def infer_proj_sh_pallas(
                         if write_aos:
                             aos_base = arith.muli(i_i64, arith.constant(i64, 8))
                             rg_f = arith.bitcast(f32, _ptx_half2_pack(rgb_r, rgb_g))
+                            c_neg_half_l2e = arith.constant(f32, float(_NEG_HALF_LOG2E))
+                            c_neg_l2e = arith.constant(f32, float(_NEG_LOG2E))
                             cull_lim = _mlir_cull_limit_f16_safe(con0, con1, con2, opac)
-                            b0_f = arith.bitcast(f32, _ptx_half2_pack(rgb_b, cull_lim))
+                            s0_aos = arith.mulf(con0, c_neg_half_l2e)
+                            s1_aos = arith.mulf(con1, c_neg_l2e)
+                            s2_aos = arith.mulf(con2, c_neg_half_l2e)
+                            lim_e = arith.mulf(cull_lim, c_neg_l2e)
+                            b0_f = arith.bitcast(f32, _ptx_half2_pack(rgb_b, lim_e))
                             if use_bw_v8:
                                 _ptx_st_global_v8_f32(
-                                    u2d, v2d, con0, con1, con2, opac, rg_f, b0_f, last_o, aos_base
+                                    u2d,
+                                    v2d,
+                                    s0_aos,
+                                    s1_aos,
+                                    s2_aos,
+                                    opac,
+                                    rg_f,
+                                    b0_f,
+                                    last_o,
+                                    aos_base,
                                 )
                             else:
-                                _ptx_st_global_v4_f32(u2d, v2d, con0, con1, last_o, aos_base)
+                                _ptx_st_global_v4_f32(u2d, v2d, s0_aos, s1_aos, last_o, aos_base)
                                 _ptx_st_global_v4_f32(
-                                    con2,
+                                    s2_aos,
                                     opac,
                                     rg_f,
                                     b0_f,
@@ -2520,6 +2563,7 @@ def _infer_rasterize_pallas_impl(
                                                     1.5,
                                                     1.5,
                                                     limit_override=lim_l,
+                                                    scaled_conic=True,
                                                 )
                                             else:
                                                 mx_l = memref_d.load(s_attr_ir, [kl_idx])
@@ -2731,25 +2775,48 @@ def _infer_rasterize_pallas_impl(
 
                                             dx = arith.subf(mx_k, px_f)
                                             dy = arith.subf(my_k, py_f)
-                                            q_diag = math_d.fma(
-                                                c0_k,
-                                                arith.mulf(dx, dx),
-                                                arith.mulf(c2_k, arith.mulf(dy, dy)),
-                                            )
-                                            sig = math_d.fma(
-                                                c1_k, arith.mulf(dx, dy), arith.mulf(c05_f, q_diag)
-                                            )
-                                            n_st = _mlir_eval_pixel_step(
-                                                arith.constant(i1, 1),
-                                                r_v,
-                                                g_v,
-                                                b_v,
-                                                T_v,
-                                                sig,
-                                                op_k,
-                                                _ld_rgb16,
-                                                use_f16=out_f16,
-                                            )
+                                            if use_aos:
+                                                e_raw = math_d.fma(
+                                                    dx,
+                                                    math_d.fma(c0_k, dx, arith.mulf(c1_k, dy)),
+                                                    arith.mulf(arith.mulf(c2_k, dy), dy),
+                                                )
+                                                n_st = _mlir_eval_pixel_step(
+                                                    arith.constant(i1, 1),
+                                                    r_v,
+                                                    g_v,
+                                                    b_v,
+                                                    T_v,
+                                                    e_raw,
+                                                    op_k,
+                                                    _ld_rgb16,
+                                                    use_f16=False,
+                                                    prescaled_e=True,
+                                                    alive_always_true=True,
+                                                )
+                                            else:
+                                                q_diag = math_d.fma(
+                                                    c0_k,
+                                                    arith.mulf(dx, dx),
+                                                    arith.mulf(c2_k, arith.mulf(dy, dy)),
+                                                )
+                                                sig = math_d.fma(
+                                                    c1_k,
+                                                    arith.mulf(dx, dy),
+                                                    arith.mulf(c05_f, q_diag),
+                                                )
+                                                n_st = _mlir_eval_pixel_step(
+                                                    arith.constant(i1, 1),
+                                                    r_v,
+                                                    g_v,
+                                                    b_v,
+                                                    T_v,
+                                                    sig,
+                                                    op_k,
+                                                    _ld_rgb16,
+                                                    use_f16=False,
+                                                    alive_always_true=True,
+                                                )
                                             scf.yield_([next_rem, *n_st])
 
                                         scf.yield_(list(k_loop.results[1:]))
@@ -2941,17 +3008,22 @@ def _infer_rasterize_pallas_impl(
 
                                             dx = arith.subf(mx_k, px_f)
                                             dy = arith.subf(my_k, py_f)
-                                            q_diag = math_d.fma(
-                                                c0_k,
-                                                arith.mulf(dx, dx),
-                                                arith.mulf(c2_k, arith.mulf(dy, dy)),
-                                            )
-                                            sig = math_d.fma(
-                                                c1_k, arith.mulf(dx, dy), arith.mulf(c05_f, q_diag)
+                                            e_raw = math_d.fma(
+                                                dx,
+                                                math_d.fma(c0_k, dx, arith.mulf(c1_k, dy)),
+                                                arith.mulf(arith.mulf(c2_k, dy), dy),
                                             )
                                             scf.yield_(
                                                 _mlir_eval_pixel_step(
-                                                    al, r_v, g_v, b_v, T_v, sig, op_k, _ld_aos_g
+                                                    al,
+                                                    r_v,
+                                                    g_v,
+                                                    b_v,
+                                                    T_v,
+                                                    e_raw,
+                                                    op_k,
+                                                    _ld_aos_g,
+                                                    prescaled_e=True,
                                                 )
                                             )
                                         with ir.InsertionPoint(if_ok.else_block):

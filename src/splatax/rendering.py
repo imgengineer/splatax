@@ -1689,11 +1689,41 @@ def rasterization_2dgs(
         and not batch_shape
         and _use_pallas(means.dtype)
     )
-    tile_count_spec_2d: tuple[int, int, int] | None = (
-        (tile_size, math.ceil(width / tile_size), math.ceil(height / tile_size))
-        if (want_fused_ell_2d and _use_pallas(means.dtype) and tile_size <= 16)
-        else None
-    )
+    tile_count_spec_2d: tuple[int, int, int, bool] | None = None
+    if want_fused_ell_2d and _use_pallas(means.dtype) and tile_size <= 16:
+        from .pallas.isect import should_use_inline_meta_3dgs
+
+        tw_2d_p = math.ceil(width / tile_size)
+        th_2d_p = math.ceil(height / tile_size)
+        is_pad_2d_p = (
+            max_isects is not None
+            or isinstance(means, jax.core.Tracer)
+            or isinstance(viewmats, jax.core.Tracer)
+        )
+        c_dim_2d_est = (
+            0
+            if not has_color
+            else int(colors[0].shape[-1] if isinstance(colors, tuple) else colors.shape[-1])
+        )
+        feat_cdim_2d_est = c_dim_2d_est + (1 if has_depth else 0)
+        can_cmp_2d_est = (
+            is_pad_2d_p and (not packed) and tile_size == 16 and feat_cdim_2d_est in (2, 3, 4)
+        )
+        use_inl_2d = should_use_inline_meta_3dgs(
+            B * C * N,
+            B * C,
+            tw_2d_p,
+            th_2d_p,
+            sort=True,
+            packed=False,
+            x64=False,
+            use_accutile=True,
+            has_lp=True,
+            is_padded_call=is_pad_2d_p,
+            return_det_perm=False,
+            return_compact_vis=can_cmp_2d_est,
+        )
+        tile_count_spec_2d = (tile_size, tw_2d_p, th_2d_p, use_inl_2d)
     proj_out = fully_fused_projection_2dgs(
         means,
         quats,
@@ -1963,7 +1993,11 @@ def rasterization_2dgs(
         _return_compact_vis=can_compact_2d,
         _ell_means2d=isect_ell_m2d_2d,
         _lp_filter_inv_sq=lp_inv_sq_2d,
-        _precomputed_counts=(tile_counts_2d, False) if tile_counts_2d is not None else None,
+        _precomputed_counts=(
+            (tile_counts_2d, tile_count_spec_2d[3])
+            if (tile_counts_2d is not None and tile_count_spec_2d is not None)
+            else None
+        ),
     )
     compact_vis_2d = None
     if can_compact_2d:

@@ -2926,7 +2926,7 @@ def _proj_2dgs_fwd_pallas(
     visible_only: bool = False,
     emit_words: bool = False,
     fuse_activations: bool = False,
-    tile_count_spec: tuple[int, int, int] | None = None,
+    tile_count_spec: tuple[int, int, int] | tuple[int, int, int, bool] | None = None,
 ):
     """Dense or packed 2DGS projection.
 
@@ -2950,7 +2950,15 @@ def _proj_2dgs_fwd_pallas(
     if has_ell_opa:
         from .isect import _mlir_store_2dgs_ell_conic as store_ell_fn
     tc_spec_4 = (
-        (*tile_count_spec, float(FILTER_INV_SQUARE_2DGS)) if tile_count_spec is not None else None
+        (
+            tile_count_spec[0],
+            tile_count_spec[1],
+            tile_count_spec[2],
+            float(FILTER_INV_SQUARE_2DGS),
+            bool(tile_count_spec[3]) if len(tile_count_spec) > 3 else False,
+        )
+        if tile_count_spec is not None
+        else None
     )
 
     def kernel(*k_args):
@@ -4484,7 +4492,7 @@ def _proj_2dgs_pallas_op(
     visible_only: bool,
     emit_words: bool,
     defer_activation_bwd: bool,
-    tile_count_spec: tuple[int, int, int] | None,
+    tile_count_spec: tuple[int, int, int] | tuple[int, int, int, bool] | None,
 ):
     del compute_cam_grad
     return _proj_2dgs_fwd_pallas(
@@ -4817,7 +4825,7 @@ def fully_fused_projection_2dgs_pallas(
     visible_only: bool = False,
     vis_words: bool = False,
     defer_activation_bwd: bool = False,
-    tile_count_spec: tuple[int, int, int] | None = None,
+    tile_count_spec: tuple[int, int, int] | tuple[int, int, int, bool] | None = None,
 ):
     """Pallas Mosaic GPU fused 2DGS projection (dense & packed) matching fully_fused_projection_2dgs_cute.
 

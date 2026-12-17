@@ -983,7 +983,7 @@ def fully_fused_projection_2dgs(
     _visible_only: bool = False,
     _vis_words: bool = False,
     _defer_activation_bwd: bool = False,
-    _tile_count_spec: tuple[int, int, int] | None = None,
+    _tile_count_spec: tuple[int, int, int] | tuple[int, int, int, bool] | None = None,
 ):
     """Project 2D Gaussian surfels (2DGS) onto the image plane of every camera.
 

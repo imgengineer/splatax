@@ -3345,6 +3345,7 @@ def _mlir_splitk_store_planes(
     split_max_ckpts: int,
     *,
     half_warp_4x4: bool = False,
+    double_stride_tag: bool = False,
 ) -> None:
     """Append a row-major 16x16 checkpoint slice for a 256-thread (8x4-warp) forward CTA."""
     idx_ty = ir.IndexType.get()
@@ -3369,9 +3370,14 @@ def _mlir_splitk_store_planes(
             ci64 = arith.extui(i64, ci)
             if_m0 = scf.IfOp(is_t0)
             with ir.InsertionPoint(if_m0.then_block):
+                se_meta = (
+                    arith.ori(rel_next, arith.constant(i32, -2147483648))
+                    if double_stride_tag
+                    else rel_next
+                )
                 _ptx_st_global_v2_i32(
                     tile_global,
-                    rel_next,
+                    se_meta,
                     ckpt_meta_ir,
                     arith.shli(ci64, arith.constant(i64, 1)),
                 )
@@ -3418,6 +3424,8 @@ def _mlir_splitk_dispatch_bwd(
     split_stride: int,
     n_isects: int,
     total_tiles: int,
+    *,
+    allow_double_stride: bool = False,
 ) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value, ir.Value]:
     """Dispatch variable-length LPT tile tails ahead of fixed-length interior checkpoint segments.
 
@@ -3449,16 +3457,39 @@ def _mlir_splitk_dispatch_bwd(
         ck_id = arith.subi(raw_bid_i32, c_ntiles)
         ck_tot = arith.minui(memref_d.load(ckpt_cnt_ro_ir, [arith.constant(idx_ty, 0)]), c_max_ck)
         ck_ok = arith.cmpi(arith.CmpIPredicate.ult, ck_id, ck_tot)
+        if allow_double_stride:
+            # Schedule trailing checkpoints appended by combine_fwd_split (2x stride) first so
+            # heavy 2x segments never land in the tail wave of backward.
+            r_head = arith.minui(ck_tot, arith.constant(i32, 512))
+            in_head = arith.cmpi(arith.CmpIPredicate.ult, ck_id, r_head)
+            eff_ck = arith.select(
+                in_head,
+                arith.subi(arith.subi(ck_tot, arith.constant(i32, 1)), ck_id),
+                arith.subi(ck_id, r_head),
+            )
+        else:
+            eff_ck = ck_id
         if_cok = scf.IfOp(ck_ok, [i32, i32], has_else=True)
         with ir.InsertionPoint(if_cok.then_block):
-            ci2_i64 = arith.shli(arith.extui(i64, ck_id), arith.constant(i64, 1))
+            ci2_i64 = arith.shli(arith.extui(i64, eff_ck), arith.constant(i64, 1))
             tg_c, se_c = _ptx_ld_global_v2_i32(ckpt_meta_ro_ir, ci2_i64)
             scf.yield_([tg_c, se_c])
         with ir.InsertionPoint(if_cok.else_block):
             scf.yield_([c0_i32, c0_i32])
-        tg_ci, se_ci = if_cok.results[0], if_cok.results[1]
-        ss_ci = arith.subi(se_ci, arith.constant(i32, split_stride))
-        scf.yield_([ck_ok, tg_ci, ss_ci, se_ci, ck_id])
+        tg_ci, se_raw = if_cok.results[0], if_cok.results[1]
+        if allow_double_stride:
+            is_2x = arith.cmpi(arith.CmpIPredicate.slt, se_raw, c0_i32)
+            se_ci = arith.andi(se_raw, arith.constant(i32, 0x7FFFFFFF))
+            stride_ci = arith.select(
+                is_2x,
+                arith.constant(i32, 2 * split_stride),
+                arith.constant(i32, split_stride),
+            )
+            ss_ci = arith.subi(se_ci, stride_ci)
+        else:
+            se_ci = se_raw
+            ss_ci = arith.subi(se_ci, arith.constant(i32, split_stride))
+        scf.yield_([ck_ok, tg_ci, ss_ci, se_ci, eff_ck])
     r = list(if_tail.results)
     return r[0], r[1], r[2], r[3], r[4]
 

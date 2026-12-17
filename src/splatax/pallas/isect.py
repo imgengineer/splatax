@@ -335,12 +335,12 @@ def _mlir_store_2dgs_ell_conic(
     g3_idx: ir.Value,
     *,
     include_lp_pad: bool = True,
-    tile_count_spec: tuple[int, int, int, float] | None = None,
+    tile_count_spec: tuple[int, int, int, float] | tuple[int, int, int, float, bool] | None = None,
 ) -> ir.Value | None:
     """Compute and store ``(ell_m2d, ell_con)`` for a visible 2DGS surfel when above alpha cutoff.
 
-    When ``tile_count_spec = (tile_size, tile_width, tile_height, lp_filter_inv_sq)`` is given,
-    also returns the inline AccuTile + low-pass disk tile count (``i32``).
+    When ``tile_count_spec = (tile_size, tile_width, tile_height, lp_filter_inv_sq[, inline_meta])``
+    is given, also returns the inline AccuTile + low-pass disk tile count (``i32``).
     """
     idx_ty = ir.IndexType.get()
     i32 = ir.IntegerType.get_signless(32)
@@ -374,7 +374,8 @@ def _mlir_store_2dgs_ell_conic(
             memref_d.store(ob, ocon_ir, [arith.addi(g3_idx, arith.constant(idx_ty, 1))])
             memref_d.store(oc, ocon_ir, [arith.addi(g3_idx, arith.constant(idx_ty, 2))])
             if tile_count_spec is not None:
-                tc_ts, tc_tw, tc_th, lp_inv_sq = tile_count_spec
+                tc_ts, tc_tw, tc_th, lp_inv_sq = tile_count_spec[:4]
+                tc_inl = bool(tile_count_spec[4]) if len(tile_count_spec) > 4 else False
                 cnt_v = _mlir_accutile_count_2dgs(
                     mx,
                     my,
@@ -390,6 +391,7 @@ def _mlir_store_2dgs_ell_conic(
                     tile_width=tc_tw,
                     tile_height=tc_th,
                     lp_filter_inv_sq=lp_inv_sq,
+                    inline_meta=tc_inl,
                 )
                 scf.yield_([cnt_v])
             else:
@@ -1137,9 +1139,9 @@ def should_use_inline_meta_3dgs(
     )
     eff_coalesced = (not use_accutile) if coalesced_emit is None else bool(coalesced_emit)
     compact_thresh = _COMPACT_VIS_IDS_MIN if want_compact_emit else _COMPACT_DEPTH_MIN
+    del has_lp  # Both 3DGS and 2DGS (with low-pass disk union) support 3x3 inline bitmasks.
     return (
         use_accutile
-        and (not has_lp)
         and (not packed)
         and (not x64)
         and n_imgs_total == 1
@@ -1365,8 +1367,9 @@ def _mlir_accutile_count_2dgs(
     tile_width: int,
     tile_height: int,
     lp_filter_inv_sq: float,
+    inline_meta: bool = False,
 ) -> ir.Value:
-    """Emit per-surfel 2DGS AccuTile + low-pass disk tile count in MLIR."""
+    """Emit per-surfel 2DGS AccuTile + low-pass disk tile count (or 3x3 inline bitmask) in MLIR."""
     i32 = ir.IntegerType.get_signless(32)
     f32 = ir.F32Type.get()
     c0_i32 = arith.constant(i32, 0)
@@ -1407,10 +1410,12 @@ def _mlir_accutile_count_2dgs(
         tile_width,
         tile_height,
     )
-    d_val, d_u0, d_u1 = d_state[0], d_state[4], d_state[5]
+    d_val, d_u0, d_u1, d_v0, d_v1 = d_state[0], d_state[4], d_state[5], d_state[6], d_state[7]
     any_valid = arith.ori(valid, d_val)
     lu0 = arith.select(valid, arith.select(d_val, arith.minsi(u0, d_u0), u0), d_u0)
     lu1 = arith.select(valid, arith.select(d_val, arith.maxsi(u1, d_u1), u1), d_u1)
+    lv0 = arith.select(valid, arith.select(d_val, arith.minsi(v0, d_v0), v0), d_v0)
+    lv1 = arith.select(valid, arith.select(d_val, arith.maxsi(v1, d_v1), v1), d_v1)
 
     if_v = scf.IfOp(any_valid, [i32], has_else=True)
     with ir.InsertionPoint(if_v.then_block):
@@ -1425,16 +1430,34 @@ def _mlir_accutile_count_2dgs(
         cmin0, cmax0 = _mlir_accutile_chord(px, py, sa, sb, sc, sdisc, t, is_y, line0)
         lmin0 = arith.select(in_ch0, cmin0, bv_max)
         lmax0 = arith.select(in_ch0, cmax0, bv_min)
-        w_op = scf.WhileOp([i32, f32, f32, f32, i32], [lu0, line0, lmin0, lmax0, c0_i32])
-        wb = w_op.before.blocks.append(i32, f32, f32, f32, i32)
-        wa = w_op.after.blocks.append(i32, f32, f32, f32, i32)
+        if inline_meta:
+            c3_i32 = arith.constant(i32, 3)
+            can_inl = arith.andi(
+                arith.cmpi(arith.CmpIPredicate.sle, arith.subi(lu1, lu0), c3_i32),
+                arith.cmpi(arith.CmpIPredicate.sle, arith.subi(lv1, lv0), c3_i32),
+            )
+            w_op = scf.WhileOp(
+                [i32, f32, f32, f32, i32, i32],
+                [lu0, line0, lmin0, lmax0, c0_i32, c0_i32],
+            )
+            wb = w_op.before.blocks.append(i32, f32, f32, f32, i32, i32)
+            wa = w_op.after.blocks.append(i32, f32, f32, f32, i32, i32)
+        else:
+            can_inl = None
+            w_op = scf.WhileOp([i32, f32, f32, f32, i32], [lu0, line0, lmin0, lmax0, c0_i32])
+            wb = w_op.before.blocks.append(i32, f32, f32, f32, i32)
+            wa = w_op.after.blocks.append(i32, f32, f32, f32, i32)
         with ir.InsertionPoint(wb):
             scf.ConditionOp(
                 arith.cmpi(arith.CmpIPredicate.slt, wb.arguments[0], lu1),
                 list(wb.arguments),
             )
         with ir.InsertionPoint(wa):
-            u, line, lmin, lmax, cnt = wa.arguments
+            if inline_meta:
+                u, line, lmin, lmax, cnt, fmask = wa.arguments
+            else:
+                u, line, lmin, lmax, cnt = wa.arguments
+                fmask = c0_i32
             next_line = arith.addf(line, c_ts)
             in_ch = arith.andi(
                 arith.cmpf(arith.CmpFPredicate.OLE, bu_min, next_line),
@@ -1472,9 +1495,73 @@ def _mlir_accutile_count_2dgs(
             ef = arith.select(e_in, first, c0_i32)
             ee = arith.select(e_in, end, c0_i32)
             df, de = _mlir_lp_disk_span(u, line, c_tsm1, c_inv_ts, c1_f, d_state)
-            _, _, _, _, span = _mlir_union_spans(ef, ee, df, de)
-            scf.yield_([arith.addi(u, c1_i32), next_line, umin, umax, arith.addi(cnt, span)])
-        scf.yield_([w_op.results[4]])
+            a0, l0, a1, l1, span = _mlir_union_spans(ef, ee, df, de)
+            if inline_meta:
+                assert can_inl is not None
+                c2_i32 = arith.constant(i32, 2)
+                c3_i32_l = arith.constant(i32, 3)
+
+                def _seg_bits(st_v: ir.Value, ln_v: ir.Value) -> ir.Value:
+                    sp_c = arith.minsi(ln_v, c3_i32_l)
+                    v_rel = arith.minsi(arith.maxsi(arith.subi(st_v, lv0), c0_i32), c2_i32)
+                    return arith.shli(arith.subi(arith.shli(c1_i32, sp_c), c1_i32), v_rel)
+
+                v_bits = arith.ori(_seg_bits(a0, l0), _seg_bits(a1, l1))
+                u_rel = arith.minsi(arith.maxsi(arith.subi(u, lu0), c0_i32), c2_i32)
+                row_bits = arith.shli(v_bits, arith.muli(u_rel, c3_i32_l))
+                col_pat = arith.ori(
+                    arith.ori(
+                        arith.andi(v_bits, c1_i32),
+                        arith.shli(arith.andi(v_bits, c2_i32), c2_i32),
+                    ),
+                    arith.shli(arith.andi(v_bits, arith.constant(i32, 4)), arith.constant(i32, 4)),
+                )
+                col_bits = arith.shli(col_pat, u_rel)
+                step_bits = arith.select(
+                    arith.andi(can_inl, arith.cmpi(arith.CmpIPredicate.sgt, span, c0_i32)),
+                    arith.select(is_y, row_bits, col_bits),
+                    c0_i32,
+                )
+                scf.yield_(
+                    [
+                        arith.addi(u, c1_i32),
+                        next_line,
+                        umin,
+                        umax,
+                        arith.addi(cnt, span),
+                        arith.ori(fmask, step_bits),
+                    ]
+                )
+            else:
+                scf.yield_([arith.addi(u, c1_i32), next_line, umin, umax, arith.addi(cnt, span)])
+        if inline_meta:
+            assert can_inl is not None
+            fin_cnt = w_op.results[4]
+            fin_mask = w_op.results[5]
+            ty0 = arith.select(is_y, lu0, lv0)
+            tx0 = arith.select(is_y, lv0, lu0)
+            t0 = arith.addi(arith.muli(ty0, arith.constant(i32, tile_width)), tx0)
+            packed_meta = arith.ori(
+                arith.ori(
+                    arith.constant(i32, -2147483648),
+                    arith.shli(fin_mask, arith.constant(i32, 16)),
+                ),
+                t0,
+            )
+            scf.yield_(
+                [
+                    arith.select(
+                        arith.andi(
+                            can_inl,
+                            arith.cmpi(arith.CmpIPredicate.ne, fin_mask, c0_i32),
+                        ),
+                        packed_meta,
+                        fin_cnt,
+                    )
+                ]
+            )
+        else:
+            scf.yield_([w_op.results[4]])
     with ir.InsertionPoint(if_v.else_block):
         scf.yield_([c0_i32])
     return if_v.results[0]
@@ -1540,10 +1627,15 @@ def _count_tiles_pallas(
                 with ir.InsertionPoint(if_vis.then_block):
                     if aos_geom:
                         aos_base = arith.shli(arith.extsi(i64, g_i32), arith.constant(i64, 3))
-                        mx, my, a, b = _ptx_ld_global_v4_f32(m2r, aos_base)
-                        c, opa = _ptx_ld_global_v2_f32(
+                        mx, my, a_s, b_s = _ptx_ld_global_v4_f32(m2r, aos_base)
+                        c_s, opa = _ptx_ld_global_v2_f32(
                             m2r, arith.addi(aos_base, arith.constant(i64, 4))
                         )
+                        c_un2 = arith.constant(f32, -1.3862943611198906)
+                        c_un1 = arith.constant(f32, -0.6931471805599453)
+                        a = arith.mulf(a_s, c_un2)
+                        b = arith.mulf(b_s, c_un1)
+                        c = arith.mulf(c_s, c_un2)
                     else:
                         mx = memref_d.load(m2r, [g2])
                         my = memref_d.load(m2r, [arith.addi(g2, c1_idx)])
@@ -1623,7 +1715,13 @@ def _count_tiles_pallas(
                                     tile_width,
                                     tile_height,
                                 )
-                                d_val, d_u0, d_u1 = d_state[0], d_state[4], d_state[5]
+                                d_val, d_u0, d_u1, d_v0, d_v1 = (
+                                    d_state[0],
+                                    d_state[4],
+                                    d_state[5],
+                                    d_state[6],
+                                    d_state[7],
+                                )
                                 any_valid = arith.ori(valid, d_val)
                                 lu0 = arith.select(
                                     valid, arith.select(d_val, arith.minsi(u0, d_u0), u0), d_u0
@@ -1631,10 +1729,17 @@ def _count_tiles_pallas(
                                 lu1 = arith.select(
                                     valid, arith.select(d_val, arith.maxsi(u1, d_u1), u1), d_u1
                                 )
+                                lv0 = arith.select(
+                                    valid, arith.select(d_val, arith.minsi(v0, d_v0), v0), d_v0
+                                )
+                                lv1 = arith.select(
+                                    valid, arith.select(d_val, arith.maxsi(v1, d_v1), v1), d_v1
+                                )
                             else:
                                 d_state = ()
                                 any_valid = valid
                                 lu0, lu1 = u0, u1
+                                lv0, lv1 = v0, v1
                             if_v = scf.IfOp(any_valid, [i32], has_else=True)
                             with ir.InsertionPoint(if_v.then_block):
                                 c_ts = arith.constant(f32, float(tile_size))
@@ -1651,15 +1756,15 @@ def _count_tiles_pallas(
                                 lmin0 = arith.select(in_ch0, cmin0, bv_max)
                                 lmax0 = arith.select(in_ch0, cmax0, bv_min)
                                 # Independent per-thread loop — ZERO CTA barriers!
-                                use_inl = bool(inline_meta and (not has_lp))
+                                use_inl = bool(inline_meta)
                                 if use_inl:
                                     c3_i32 = arith.constant(i32, 3)
                                     can_inl = arith.andi(
                                         arith.cmpi(
-                                            arith.CmpIPredicate.sle, arith.subi(u1, u0), c3_i32
+                                            arith.CmpIPredicate.sle, arith.subi(lu1, lu0), c3_i32
                                         ),
                                         arith.cmpi(
-                                            arith.CmpIPredicate.sle, arith.subi(v1, v0), c3_i32
+                                            arith.CmpIPredicate.sle, arith.subi(lv1, lv0), c3_i32
                                         ),
                                     )
                                     w_op = scf.WhileOp(
@@ -1735,32 +1840,44 @@ def _count_tiles_pallas(
                                         df, de = _mlir_lp_disk_span(
                                             u, line, c_tsm1, c_inv_ts, c1_f, d_state
                                         )
-                                        _, _, _, _, span = _mlir_union_spans(ef, ee, df, de)
+                                        a0, l0, a1, l1, span = _mlir_union_spans(ef, ee, df, de)
                                     else:
-                                        span = arith.maxsi(arith.subi(end, first), c0_i32)
+                                        a0 = first
+                                        l0 = arith.maxsi(arith.subi(end, first), c0_i32)
+                                        a1 = c0_i32
+                                        l1 = c0_i32
+                                        span = l0
                                     if use_inl:
                                         assert can_inl is not None
-                                        sp_c = arith.minsi(span, arith.constant(i32, 3))
-                                        v_rel = arith.minsi(
-                                            arith.maxsi(arith.subi(first, v0), c0_i32),
-                                            arith.constant(i32, 2),
+                                        c2_i32_l = arith.constant(i32, 2)
+                                        c3_i32_l = arith.constant(i32, 3)
+
+                                        def _seg_b(st_v: ir.Value, ln_v: ir.Value) -> ir.Value:
+                                            sp_c = arith.minsi(ln_v, c3_i32_l)
+                                            v_rel = arith.minsi(
+                                                arith.maxsi(arith.subi(st_v, lv0), c0_i32),
+                                                c2_i32_l,
+                                            )
+                                            return arith.shli(
+                                                arith.subi(arith.shli(c1_i32, sp_c), c1_i32), v_rel
+                                            )
+
+                                        v_bits = (
+                                            arith.ori(_seg_b(a0, l0), _seg_b(a1, l1))
+                                            if has_lp
+                                            else _seg_b(a0, l0)
                                         )
                                         u_rel = arith.minsi(
-                                            arith.maxsi(arith.subi(u, u0), c0_i32),
-                                            arith.constant(i32, 2),
+                                            arith.maxsi(arith.subi(u, lu0), c0_i32),
+                                            c2_i32_l,
                                         )
-                                        v_bits = arith.shli(
-                                            arith.subi(arith.shli(c1_i32, sp_c), c1_i32), v_rel
-                                        )
-                                        row_bits = arith.shli(
-                                            v_bits, arith.muli(u_rel, arith.constant(i32, 3))
-                                        )
+                                        row_bits = arith.shli(v_bits, arith.muli(u_rel, c3_i32_l))
                                         col_pat = arith.ori(
                                             arith.ori(
                                                 arith.andi(v_bits, c1_i32),
                                                 arith.shli(
-                                                    arith.andi(v_bits, arith.constant(i32, 2)),
-                                                    arith.constant(i32, 2),
+                                                    arith.andi(v_bits, c2_i32_l),
+                                                    c2_i32_l,
                                                 ),
                                             ),
                                             arith.shli(
@@ -1801,8 +1918,8 @@ def _count_tiles_pallas(
                                     assert can_inl is not None
                                     fin_cnt = w_op.results[4]
                                     fin_mask = w_op.results[5]
-                                    ty0 = arith.select(is_y, u0, v0)
-                                    tx0 = arith.select(is_y, v0, u0)
+                                    ty0 = arith.select(is_y, lu0, lv0)
+                                    tx0 = arith.select(is_y, lv0, lu0)
                                     t0 = arith.addi(
                                         arith.muli(ty0, arith.constant(i32, tile_width)), tx0
                                     )
@@ -1936,7 +2053,10 @@ def _emit_tiles_pallas(
     # slower and left training unchanged, so that path keeps the single kernel.
     large_min = 16
     split_big = (
-        (not coalesced_emit) and (not inline_meta) and (n_entries >= 4096) and (max_pairs >= 16384)
+        (not coalesced_emit)
+        and ((not inline_meta) or has_lp)
+        and (n_entries >= 4096)
+        and (max_pairs >= 16384)
     )
     # The queued spans are disjoint. At most one straddles the arena boundary.
     big_cap = min(n_entries, cdiv(max_pairs, large_min)) if split_big else 1
@@ -2046,8 +2166,13 @@ def _emit_tiles_pallas(
             f2 = arith.muli(flat_idx, c2_idx)
             if aos_geom:
                 aos_base = arith.shli(arith.extsi(i64, flat_id), arith.constant(i64, 3))
-                mx, my, a, b = _ptx_ld_global_v4_f32(m2r, aos_base)
-                c, opa = _ptx_ld_global_v2_f32(m2r, arith.addi(aos_base, arith.constant(i64, 4)))
+                mx, my, a_s, b_s = _ptx_ld_global_v4_f32(m2r, aos_base)
+                c_s, opa = _ptx_ld_global_v2_f32(m2r, arith.addi(aos_base, arith.constant(i64, 4)))
+                c_un2 = arith.constant(f32, -1.3862943611198906)
+                c_un1 = arith.constant(f32, -0.6931471805599453)
+                a = arith.mulf(a_s, c_un2)
+                b = arith.mulf(b_s, c_un1)
+                c = arith.mulf(c_s, c_un2)
             else:
                 mx = memref_d.load(m2r, [f2])
                 my = memref_d.load(m2r, [arith.addi(f2, c1_idx)])
@@ -2274,10 +2399,15 @@ def _emit_tiles_pallas(
                 b_f2 = arith.muli(b_fidx, c2_idx)
                 if aos_geom:
                     b_aos = arith.shli(arith.extsi(i64, b_fid), arith.constant(i64, 3))
-                    b_mx, b_my, b_a, b_b = _ptx_ld_global_v4_f32(m2r, b_aos)
-                    b_c, b_opa = _ptx_ld_global_v2_f32(
+                    b_mx, b_my, b_as, b_bs = _ptx_ld_global_v4_f32(m2r, b_aos)
+                    b_cs, b_opa = _ptx_ld_global_v2_f32(
                         m2r, arith.addi(b_aos, arith.constant(i64, 4))
                     )
+                    c_un2 = arith.constant(f32, -1.3862943611198906)
+                    c_un1 = arith.constant(f32, -0.6931471805599453)
+                    b_a = arith.mulf(b_as, c_un2)
+                    b_b = arith.mulf(b_bs, c_un1)
+                    b_c = arith.mulf(b_cs, c_un2)
                 else:
                     b_mx = memref_d.load(m2r, [b_f2])
                     b_my = memref_d.load(m2r, [arith.addi(b_f2, c1_idx)])
@@ -6693,10 +6823,7 @@ def isect_tiles_pallas(
     if (
         precomputed_counts is not None
         and use_accutile
-        and (
-            ((not has_lp) and (ell_m2d_1d is None))
-            or (has_lp and (ell_m2d_1d is not None) and (not use_inline_meta))
-        )
+        and (((not has_lp) and (ell_m2d_1d is None)) or (has_lp and (ell_m2d_1d is not None)))
         and bool(precomputed_counts[1]) == use_inline_meta
         and int(precomputed_counts[0].size) == n_entries
     ):
