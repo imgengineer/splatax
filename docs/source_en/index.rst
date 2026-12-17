@@ -35,13 +35,14 @@ and is compatible with ``gsplat 1.6.0``. Key features:
   ``SPLATAX_BACKEND=auto|pallas|cute|jax`` environment variable.
 
 * **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
-  30k steps, lossless PNG), ``splatax v0.1.6`` (Pallas backend, persistent compilation cache on) trains **5.03× faster
-  overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam; **1.30 h vs. 6.52 h** of pure
-  training time across 63 comparable runs). The default 3DGS configuration reaches
-  **29.18 dB PSNR / 0.879 SSIM** in **1m10s** (**5.71×**) at
-  **3.05 GB** peak VRAM (**33.9% less** than ``gsplat 1.6.0``'s 4.61 GB, **66.0% less** than
-  Inria 3DGS's 8.95 GB), while ``mcmc (3M)`` reaches **29.99 dB / 0.895 SSIM**. See
-  :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
+  30k steps, lossless PNG), ``splatax main`` (``c5a4cca``, Pallas backend, default warm compilation
+  cache) trains **5.56× faster overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam;
+  **1.35 h vs. 7.49 h** across all 70 runs; **1.20 h vs. 6.52 h** / **5.44×** across the 63-run
+  subset). The default 3DGS configuration reaches **29.16 dB PSNR / 0.879 SSIM** in **1m03s**
+  (**6.37×**) at **3.09 GB** peak VRAM (**33.0% less** than ``gsplat 1.6.0``'s 4.61 GB, **65.5%
+  less** than Inria 3DGS's 8.95 GB), 2DGS drops to **1m07s** (**6.67×**) unregularized and
+  **1m16s** (**6.54×**, **28.69 dB**) regularized, and ``mcmc (3M)`` reaches **29.93 dB / 0.895
+  SSIM**. See :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
 
 * **Zero-Unpack Compressed Inference (1,740+ FPS)**: ``GaussianInferenceScene`` and
   ``GaussianInferenceRenderer`` decode FP16 / ``32b`` / ``16b`` YCoCg SH3 bitstreams
