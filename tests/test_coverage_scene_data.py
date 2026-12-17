@@ -374,8 +374,11 @@ def test_experimental_inference_functional_and_renderer(monkeypatch):
     fake_c.infer_proj_sh_cute = fake_proj_sh
     fake_c.infer_rasterize_macro16_cute = lambda *a, **kw: jnp.zeros((1, 8, 8, 4), jnp.float16)
     fake_c.infer_rasterize_rgbt_f16_cute = lambda *a, **kw: jnp.zeros((1, 8, 8, 4), jnp.float16)
+    fake_c_isect = types.ModuleType("splatax.kernels.isect")
+    fake_c_isect.should_use_inline_meta_3dgs_cute = lambda *a, **kw: False
     monkeypatch.setitem(sys.modules, "splatax.pallas.inference_fused", fake_p)
     monkeypatch.setitem(sys.modules, "splatax.kernels.inference_fused", fake_c)
+    monkeypatch.setitem(sys.modules, "splatax.kernels.isect", fake_c_isect)
     monkeypatch.setattr(
         gi_fn,
         "isect_tiles",

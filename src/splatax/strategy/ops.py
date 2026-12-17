@@ -892,7 +892,7 @@ def plan_default_refine_device(
             and next_cap == cap
         ):
             return means, scales, opacities, None, None, None, n_new, 0, 0, 0, {}
-        layout = _gpu_default_refine_layout(
+        new_means, new_scales, new_opas, src_idx, valid, keep_mom = _gpu_default_refine_layout(
             code,
             means,
             scales,
@@ -903,12 +903,24 @@ def plan_default_refine_device(
             next_cap=next_cap,
             revised_opacity=revised_opacity,
         )
-        return (*layout, n_new, n_dupli, n_split, n_prune, {})
+        return (
+            new_means,
+            new_scales,
+            new_opas,
+            src_idx,
+            valid,
+            keep_mom,
+            n_new,
+            n_dupli,
+            n_split,
+            n_prune,
+            {},
+        )
 
     events, n_dupli, n_split, n_prune, _ = _default_refine_events_host(np.asarray(code)[:n])
     n_new = n + n_dupli + n_split - n_prune
 
-    layout = _gpu_default_refine_layout(
+    new_means, new_scales, new_opas, src_idx, valid, keep_mom = _gpu_default_refine_layout(
         code,
         means,
         scales,
@@ -919,7 +931,19 @@ def plan_default_refine_device(
         next_cap=capacity(n_new),
         revised_opacity=revised_opacity,
     )
-    return (*layout, n_new, n_dupli, n_split, n_prune, events)
+    return (
+        new_means,
+        new_scales,
+        new_opas,
+        src_idx,
+        valid,
+        keep_mom,
+        n_new,
+        n_dupli,
+        n_split,
+        n_prune,
+        events,
+    )
 
 
 @functools.partial(jax.jit, static_argnames=("pad_kind",))
@@ -1165,7 +1189,7 @@ def plan_mcmc_refine_device(
         events["sample_add"] = add_idx
 
     cap = int(scales.shape[0])
-    layout = _gpu_mcmc_refine_layout(
+    new_scales, new_opas, src_idx_param, src_idx_mom, valid, keep_mom = _gpu_mcmc_refine_layout(
         scales,
         opacities,
         _put_like(_pad_plan_rows(reloc_idx, cap), scales),
@@ -1176,7 +1200,18 @@ def plan_mcmc_refine_device(
         n_add,
         next_cap=capacity(n + n_add),
     )
-    return (*layout, n + n_add, n_reloc, n_add, events)
+    return (
+        new_scales,
+        new_opas,
+        src_idx_param,
+        src_idx_mom,
+        valid,
+        keep_mom,
+        n + n_add,
+        n_reloc,
+        n_add,
+        events,
+    )
 
 
 _MCMC_SAMPLE_BLOCK = 1024
