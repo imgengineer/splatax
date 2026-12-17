@@ -641,6 +641,9 @@ _BWD_MAX_CKPTS_CAP: int = 16_384
 _FWD_SPLIT_MIN_LEN_2DGS: int = 1536
 _FWD_SPLIT_MAX_TILES_2DGS: int = 256
 _FWD_SPLIT_MAX_TASKS_2DGS: int = 4096
+_FWD_SPLIT_HI_MIN_LEN_2DGS: int = 3072
+_FWD_SPLIT_HI_MAX_TILES_2DGS: int = 64
+_FWD_SPLIT_HI_MAX_TASKS_2DGS: int = 1024
 
 
 def _plan_fwd_split_2dgs(
@@ -4638,16 +4641,24 @@ def _forward_2dgs_pallas(
         total_tiles_f = n_imgs * tw * th
         use_split_f = split_max_ckpts > 0 and use_aos and save_bwd_state and n_isects > 0
         fwd_seg_f = split_stride if use_split_f else _BWD_SPLIT_STRIDE
+        hi_res_fwd_split = total_tiles_f >= 1024
+        fs_min_len = _FWD_SPLIT_HI_MIN_LEN_2DGS if hi_res_fwd_split else _FWD_SPLIT_MIN_LEN_2DGS
+        fs_tiles_cap = (
+            _FWD_SPLIT_HI_MAX_TILES_2DGS if hi_res_fwd_split else _FWD_SPLIT_MAX_TILES_2DGS
+        )
+        fs_tasks_cap = (
+            _FWD_SPLIT_HI_MAX_TASKS_2DGS if hi_res_fwd_split else _FWD_SPLIT_MAX_TASKS_2DGS
+        )
         use_fwd_split = (
             use_aos
             and tile_order_1d is not None
             and ((not compute_aux) or skip_median)
             and (not has_mask)
-            and 256 <= total_tiles_f < 1024
-            and n_isects >= _FWD_SPLIT_MIN_LEN_2DGS * 4
+            and 256 <= total_tiles_f <= 8192
+            and n_isects >= fs_min_len * 4
         )
-        fs_max_tiles = min(_FWD_SPLIT_MAX_TILES_2DGS, total_tiles_f)
-        fs_max_tasks = min(_FWD_SPLIT_MAX_TASKS_2DGS, max(cdiv(n_isects, fwd_seg_f), 1))
+        fs_max_tiles = min(fs_tiles_cap, total_tiles_f)
+        fs_max_tasks = min(fs_tasks_cap, max(cdiv(n_isects, fwd_seg_f), 1))
         fs_meta = fs_tinfo = fs_task = fs_flag = None
         if use_fwd_split:
             assert tile_order_1d is not None
@@ -4659,7 +4670,7 @@ def _forward_2dgs_pallas(
                 n_isects=n_isects,
                 has_pair_count=has_pair_count,
                 fwd_seg=fwd_seg_f,
-                min_len=_FWD_SPLIT_MIN_LEN_2DGS,
+                min_len=fs_min_len,
                 max_tiles=fs_max_tiles,
                 max_tasks=fs_max_tasks,
             )

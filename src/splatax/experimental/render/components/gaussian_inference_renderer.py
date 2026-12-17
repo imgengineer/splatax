@@ -18,7 +18,11 @@ from splatax._ops import _use_cute, _use_pallas
 from splatax.scene import GaussianInferenceScene
 
 from .._validation import RENDERER_UNSUPPORTED_KWARGS, normalize_single_camera_matrix
-from ..functional.gaussian_inference import _get_cached_sh_compressed, _render_inference_rgbt_f16
+from ..functional.gaussian_inference import (
+    _get_cached_block_aabb,
+    _get_cached_sh_compressed,
+    _render_inference_rgbt_f16,
+)
 from ..types import RenderReturn
 
 _RENDERER_UNSUPPORTED_KWARGS = RENDERER_UNSUPPORTED_KWARGS
@@ -52,6 +56,7 @@ class GaussianInferenceRenderer:
         self._jit_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._jit_cache_maxsize: int = 32
         self._sh_compressed: tuple[Array, Array] | None = _get_cached_sh_compressed(scene)
+        self._block_aabb: Array | None = _get_cached_block_aabb(scene)
 
     def _get_compiled(
         self,
@@ -103,6 +108,7 @@ class GaussianInferenceRenderer:
             K: Array,
             bg: Array | None,
             sh_compressed: tuple[Array, Array] | None,
+            block_aabb: Array | None,
         ) -> Array:
             return _render_inference_rgbt_f16(
                 means_planar,
@@ -122,6 +128,7 @@ class GaussianInferenceRenderer:
                 comp_mode,
                 bg,
                 sh_compressed=sh_compressed,
+                block_aabb=block_aabb,
             )
 
         fn = _impl
@@ -230,6 +237,7 @@ class GaussianInferenceRenderer:
             K_t,
             bg_arr,
             self._sh_compressed,
+            self._block_aabb,
         )
 
         metadata = {"format": "RGBT", "channels": "RGBT"}
@@ -250,6 +258,7 @@ class GaussianInferenceRenderer:
         self._scene = None
         self._num_gaussians = 0
         self._sh_compressed = None
+        self._block_aabb = None
         self._jit_cache.clear()
 
     @property

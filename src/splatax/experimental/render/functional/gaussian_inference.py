@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from splatax._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND
 from splatax._ops import (
     _use_cute,
     _use_pallas,
@@ -130,6 +131,81 @@ def _get_cached_sh_compressed(
     return comp
 
 
+_INFER_PROJ_BLOCK = 128
+
+
+def _compute_block_aabb(
+    means_planar: Array,
+    qso_packed: Array,
+    block: int = _INFER_PROJ_BLOCK,
+) -> Array:
+    """Precompute per-128-Gaussian world-space AABB + conservative max 3D extent.
+
+    Layout per block (8 float32s, 32-byte aligned):
+    ``[min_x, min_y, min_z, max_r3d, max_x, max_y, max_z, 0.0]``.
+    ``max_r3d < 0`` marks an opacity-empty block; ``max_r3d = +inf`` marks an
+    uncullable block containing non-finite active means or scales.
+    """
+    n = int(qso_packed.shape[0])
+    n_blocks = (n + block - 1) // block
+    pad = n_blocks * block - n
+    mp = means_planar.astype(jnp.float32)  # [3, N]
+    qso_so = qso_packed[:, 4:8].astype(jnp.float32)  # [N, 4] = [sx, sy, sz, opac]
+    opac = qso_so[:, 3]
+    s_max = jnp.max(jnp.abs(qso_so[:, 0:3]), axis=1)
+    log_arg = jnp.maximum(opac * jnp.float32(1.0 / ALPHA_THRESHOLD), jnp.float32(1.0))
+    ext = jnp.minimum(
+        jnp.float32(GAUSSIAN_EXTEND),
+        jnp.sqrt(jnp.maximum(jnp.float32(2.0) * jnp.log(log_arg), jnp.float32(0.0))),
+    )
+    r3d = ext * s_max
+
+    active = opac >= jnp.float32(ALPHA_THRESHOLD)
+    finite_m = jnp.all(jnp.isfinite(mp), axis=0)
+    finite_r = jnp.isfinite(r3d)
+    bad = active & ~(finite_m & finite_r)
+    good = active & finite_m & finite_r
+
+    if pad > 0:
+        mp = jnp.pad(mp, ((0, 0), (0, pad)), constant_values=jnp.float32(0.0))
+        r3d = jnp.pad(r3d, (0, pad), constant_values=jnp.float32(0.0))
+        good = jnp.pad(good, (0, pad), constant_values=False)
+        bad = jnp.pad(bad, (0, pad), constant_values=False)
+
+    mp_b = mp.reshape(3, n_blocks, block)
+    r3d_b = r3d.reshape(n_blocks, block)
+    good_b = good.reshape(n_blocks, block)
+    bad_b = bad.reshape(n_blocks, block)
+
+    has_any = jnp.any(good_b, axis=1)
+    has_bad = jnp.any(bad_b, axis=1)
+
+    cmin = jnp.min(jnp.where(good_b[None, :, :], mp_b, jnp.float32(jnp.inf)), axis=2).T
+    cmax = jnp.max(jnp.where(good_b[None, :, :], mp_b, jnp.float32(-jnp.inf)), axis=2).T
+    rmax = jnp.max(jnp.where(good_b, r3d_b, jnp.float32(0.0)), axis=1)
+
+    cmin = jnp.where(has_any[:, None], cmin - jnp.float32(1e-5), jnp.float32(0.0))
+    cmax = jnp.where(has_any[:, None], cmax + jnp.float32(1e-5), jnp.float32(0.0))
+    rmax = rmax * jnp.float32(1.0005) + jnp.float32(1e-5)
+    rmax = jnp.where(has_bad, jnp.float32(jnp.inf), jnp.where(has_any, rmax, jnp.float32(-1.0)))
+
+    zpad = jnp.zeros((n_blocks, 1), dtype=jnp.float32)
+    return jnp.concatenate([cmin, rmax[:, None], cmax, zpad], axis=1)
+
+
+def _get_cached_block_aabb(scene: GaussianInferenceScene) -> Array | None:
+    """Return cached ``[n_blocks, 8]`` world-space block AABBs for frustum culling."""
+    if scene.num_gaussians == 0 or scene.means_planar is None or scene.qso_packed is None:
+        return None
+    cache_key = (id(scene.means_planar), id(scene.qso_packed))
+    cached = getattr(scene, "_block_aabb_cache", None)
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
+    aabb = _compute_block_aabb(scene.means_planar, scene.qso_packed)
+    scene._block_aabb_cache = (cache_key, aabb)
+    return aabb
+
+
 def _infer_gpu_pipeline(
     means_planar: Array,
     qso_packed: Array,
@@ -150,6 +226,7 @@ def _infer_gpu_pipeline(
     *,
     backend: Literal["pallas", "cute"],
     sh_compressed: tuple[Array, Array] | None = None,
+    block_aabb: Array | None = None,
     output_rgbt_f16: bool = False,
 ):
     _proj_sh_fn: Any
@@ -239,6 +316,8 @@ def _infer_gpu_pipeline(
     proj_kw["skip_culled_writes"] = True
     proj_kw["tile_count_spec"] = (eff_ts, eff_tw, eff_th, use_inl)
     proj_kw["skip_soa_when_aos"] = use_fused_aos
+    if backend == "pallas" and block_aabb is not None:
+        proj_kw["block_aabb"] = block_aabb
     proj_out = _proj_sh_fn(
         means_planar,
         qso_packed,
@@ -362,6 +441,7 @@ def _render_inference_raw(
     background: Array | None,
     *,
     sh_compressed: tuple[Array, Array] | None = None,
+    block_aabb: Array | None = None,
 ) -> tuple[Array, Array]:
     if tile_size in (8, 16) and (_use_pallas(jnp.float32) or _use_cute(jnp.float32)):
         return _infer_gpu_pipeline(
@@ -383,6 +463,7 @@ def _render_inference_raw(
             background,
             backend="pallas" if _use_pallas(jnp.float32) else "cute",
             sh_compressed=sh_compressed,
+            block_aabb=block_aabb,
             output_rgbt_f16=False,
         )
 
@@ -446,6 +527,7 @@ def _render_inference_rgbt_f16(
     background: Array | None,
     *,
     sh_compressed: tuple[Array, Array] | None = None,
+    block_aabb: Array | None = None,
 ) -> Array:
     """Zero-unpack inference render returning ``[1, H, W, 4]`` float16 RGBT directly."""
     if tile_size in (8, 16) and (_use_pallas(jnp.float32) or _use_cute(jnp.float32)):
@@ -468,6 +550,7 @@ def _render_inference_rgbt_f16(
             background,
             backend="pallas" if _use_pallas(jnp.float32) else "cute",
             sh_compressed=sh_compressed,
+            block_aabb=block_aabb,
             output_rgbt_f16=True,
         )
     renders, alphas = _render_inference_raw(
@@ -608,6 +691,7 @@ def rasterize_gaussian_inference_scene(
 
     assert scene.sh_degree is not None and scene.sh_compression_mode is not None
     sh_comp = _get_cached_sh_compressed(scene)
+    block_aabb = _get_cached_block_aabb(scene)
     renders, alphas = _render_inference_raw(
         scene.means_planar,
         scene.qso_packed,
@@ -626,6 +710,7 @@ def rasterize_gaussian_inference_scene(
         scene.sh_compression_mode,
         rest["background"],
         sh_compressed=sh_comp,
+        block_aabb=block_aabb,
     )
 
     if out is None:

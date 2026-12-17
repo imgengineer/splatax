@@ -38,6 +38,7 @@ class GaussianInferenceScene(Scene):
         self.component_names: list[str] = []
         self.component_index: Array = jnp.zeros((0,), dtype=_idx_dtype())
         self._sh_compressed_cache: tuple[tuple[Any, ...], tuple[Array, Array]] | None = None
+        self._block_aabb_cache: tuple[tuple[Any, ...], Array] | None = None
 
     def is_empty(self) -> bool:
         """Return ``True`` if the scene holds no packed Gaussians, as after :meth:`release`."""
@@ -62,6 +63,7 @@ class GaussianInferenceScene(Scene):
         self.component_names = []
         self.component_index = jnp.zeros((0,), dtype=_idx_dtype())
         self._sh_compressed_cache = None
+        self._block_aabb_cache = None
 
     def put(self, name: str, component: dict) -> None:
         """Add a packed component to the scene.
@@ -132,6 +134,7 @@ class GaussianInferenceScene(Scene):
             )
             self.num_gaussians += n_local
         self._sh_compressed_cache = None
+        self._block_aabb_cache = None
 
     @staticmethod
     def _validate_packed_component(
