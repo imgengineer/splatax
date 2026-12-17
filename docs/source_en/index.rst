@@ -35,21 +35,21 @@ and is compatible with ``gsplat 1.6.0``. Key features:
   ``SPLATAX_BACKEND=auto|pallas|cute|jax`` environment variable.
 
 * **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
-  30k steps, lossless PNG), ``splatax main`` (``c5a4cca``, Pallas backend, default warm compilation
+  30k steps, lossless PNG), ``splatax v0.1.7`` (Pallas backend, default warm compilation
   cache) trains **5.56× faster overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam;
   **1.35 h vs. 7.49 h** across all 70 runs; **1.20 h vs. 6.52 h** / **5.44×** across the 63-run
-  subset). The default 3DGS configuration reaches **29.16 dB PSNR / 0.879 SSIM** in **1m03s**
-  (**6.37×**) at **3.09 GB** peak VRAM (**33.0% less** than ``gsplat 1.6.0``'s 4.61 GB, **65.5%
-  less** than Inria 3DGS's 8.95 GB), 2DGS drops to **1m07s** (**6.67×**) unregularized and
-  **1m16s** (**6.54×**, **28.69 dB**) regularized, and ``mcmc (3M)`` reaches **29.93 dB / 0.895
+  subset). The default 3DGS configuration reaches **29.17 dB PSNR / 0.878 SSIM** in **1m02s**
+  (**6.40×**) at **3.05 GB** peak VRAM (**33.9% less** than ``gsplat 1.6.0``'s 4.61 GB, **66.0%
+  less** than Inria 3DGS's 8.95 GB), 2DGS drops to **1m07s** (**6.70×**) unregularized and
+  **1m16s** (**6.56×**, **28.72 dB**) regularized, and ``mcmc (3M)`` reaches **29.97 dB / 0.895
   SSIM**. See :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
 
-* **Zero-Unpack Compressed Inference (1,740+ FPS)**: ``GaussianInferenceScene`` and
+* **Zero-Unpack Compressed Inference (2,000–2,168 FPS 7-Scene Mean)**: ``GaussianInferenceScene`` and
   ``GaussianInferenceRenderer`` decode FP16 / ``32b`` / ``16b`` YCoCg SH3 bitstreams
-  directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL, reaching
-  **1,676–1,741 FPS** (Pallas) and **1,657–1,718 FPS** (CuTe) at 1M Gaussians @ 720p on
-  RTX 5090 (up to **3.62×** faster than ``gsplat 1.6.0`` ``rasterization()``, and up to
-  **4.19×** at 1080p). See :doc:`examples/large_scale` and :doc:`tests/profile`.
+  directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL. Across all 7 real
+  Mip-NeRF 360 30k checkpoints on RTX 5090, Pallas exceeds **2,000 FPS** across all 6
+  configurations (**2,000–2,168 FPS** mean; up to **2,925 FPS** on ``bonsai``; **1.23×–1.42×**
+  faster than CuTe). See :doc:`tests/eval`, :doc:`examples/large_scale`, and :doc:`tests/profile`.
 
 * **Sensor & Modality Coverage**: Supports **3DGS** (:cite:p:`kerbl3Dgaussians`),
   **2DGS** surfels (:cite:p:`huang20242dgs`), **AbsGS** (:cite:p:`ye2024absgs`),

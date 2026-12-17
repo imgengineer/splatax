@@ -90,7 +90,7 @@ GitHub Actions CI verifies ``uv lock --check`` and inspects the ``uv build`` dis
 
 .. code-block:: bash
 
-   git archive --format=tar.gz --prefix=splatax-0.1.6/ v0.1.6 -o splatax-0.1.6.tar.gz
+   git archive --format=tar.gz --prefix=splatax-0.1.7/ v0.1.7 -o splatax-0.1.7.tar.gz
 
 Citation
 --------

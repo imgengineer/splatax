@@ -8,6 +8,34 @@
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-17
+
+### 性能优化
+- **Pallas Mosaic GPU Phase 1 核函数优化**（`f17773d`）：
+  - **2DGS 全管线融合与光栅化重写**：将 SH3 评估融合进零屏障 `pack_aos_2dgs`（`47 regs`，`1,519 GB/s`），在 2DGS 反向中支持 `mask_sh_grad`，将 `exp/sigmoid` 与内联 AccuTile 计数融合进 `proj_2dgs_fwd`（`56 regs`），在 `proj_2dgs_bwd` 中就地融合 `quats/scales` Adam（`72 regs`）；为 `forward_2dgs` 关闭高分辨率破坏性全量 Split-K 并引入 `skip_median` 与 `2×32b` 零集体通信半循环（NCU `-37.9%`），在 `backward_2dgs` 中预计算 `s_cof[9]` 的 `s2_hi` 并向量化 `if_3d` 加载（NCU `-26.0%`）；同时为 RGBD 融合损失新增原生 `pred_stride=4` `v4` 梯度写与确定性 2DGS 几何损失归约（2DGS 消除 7 个 XLA 核函数，garden `2dgs_reg` 单步 `3.012 → 2.782 ms`，`-7.64%`，峰值显存 `-102 MB`）。
+  - **OneSweep 基数排序、融合推理裁剪与训练尾部优化**：OneSweep 排序改为单块打包 SMEM + 64 寄存器移位寄存器 scatter + 1D TMA 键预取与 4-wide 值加载（占用率翻倍 `33.3% → 66.7%`，6 遍 NCU `-22.4%`）；融合推理将保守 FP16 `cull_limit` 打包入 AoS 槽位 7 并引入单二次型 `4×4/4×8` half-warp 椭圆裁剪（全 6 组配置 `-12.2%` 至 `-14.0%`）；训练尾部通过 `vis_words + fns.b32` 消除 Phase-0 屏障（屏障停顿 `-49%`），3DGS 投影反向改为 `rcp.rn` 与无 `exp` 的 `log_s` 梯度（MCMC 寄存器 `72 → 64`）。
+- **Pallas Mosaic GPU Phase 2 核函数优化**（`c5a4cca`）：
+  - **流式单遍融合损失**：将 `single_pass_fused_loss_pallas` 重写为 16 行多输出滑动寄存器 `32×112` 竖条流式核函数（`328 CTAs`，`26` 行 `48.1 KB` SMEM 环、`LDS.128` Stage 2、252 线程 Stage 4），warp 指令 `-21.7%`，3DGS / 2DGS / MCMC 3M 净降 `7.8–11.2 μs`。
+  - **统一 39 寄存器推理光栅化、Block-128 视锥早退与手术式离群 Split-K**：将 `infer_rasterize_macro16_pallas`（`ts=8`）统一路由至 256 线程 `4×4` half-warp `_infer_rasterize_pallas_impl`（删除 782 行重复代码，`ts=8` 降 `129–134 μs`）；在 `GaussianInferenceScene` 惰性缓存每 128 高斯世界空间 AABB + 最大半径并在 `infer_proj_sh_pallas` 中执行 6 平面视锥早退（剔除 `51.8%–64.3%` 块、零误剔除、逐位一致）；新增单 CTA `mgpu_build_tile_worklist_splitk`（`7.0 μs`）与 PDL 重叠 FP32 就地 `_infer_splitk_combine_pallas`（`3.6 μs`），将 View 120 SM 偏斜由 `+68.2% / +122.7%` 压至 `+7.4% / +7.9%`；并为 `1024 <= total_tiles <= 8192` 的高分辨率 2DGS 启用手术式离群瓦片前向 Split-K。
+- **Pallas Mosaic GPU Phase 3 核函数优化**（`445d56d`）：
+  - **2DGS 内联 `3×3` 合并瓦片发射**：保留 `split_big` 通道并内联打包 `3×3` 椭圆+低通并集位掩码，2DGS `emit_tiles` 由 `62.7` 降至 `35.5 μs`（`1.77×`，DRAM 读由 `58.4` 降至 `16.9 MB` / `3.46×`）。
+  - **融合推理预缩放锥曲线与 Horner 评估**：在 `packed_aos` 中预缩放 `(-0.5*LOG2E, -LOG2E, -0.5*LOG2E)` 锥曲线与 `e_lim`，光栅化 `k_loop` 改用 5 指令 Horner + 单指令 `ex2.approx.ftz.f32`（`40 regs` 满占用率，`_infer_rasterize_pallas_impl` `217.4 → 193.6 μs`，6 组推理配置再提速 `-3.8%` 至 `-4.5%`）。
+  - **3DGS 手术式前向 Split-K 与预缩放 AoS 锥曲线**：为极端长尾瓦片启用 `_plan_fwd_split_3dgs` + `_combine_fwd_split_3dgs`（`min_len=3584`、`fwd_seg=256`、`v4` 缓冲），以 `bit-31` 双步长编码（`fwd=256 / bwd=128`）与尾部 `2×` 检查点头部调度避免反向长尾，结合预缩放 `tile_size=16` AoS 锥曲线、共享 `rcp`/轴子瓦片裁剪与 5 指令 Horner + `minnumf`（`AoS == SoA` 逐位一致，`_forward_3dgs_pallas_fused` `242.1 → 197.4 μs`，`3dgs_100` `-1.15%`，`mcmc3m_100` `-1.29%`）。
+  - **MCMC 噪声注入精调**：`mcmc_inject_noise_pallas` 新增 CTA 级 `n_active` 与 `noise_scale > 0` 早退、logit 空间早跳过、`ld.global.v4.f32` 四元数加载与硬件 `sin/cos.approx.ftz.f32`（`32 → 30 regs`，`84.6 μs` 达 `99.5%` GDDR7 屋顶线）。
+- **CuTe DSL 全管线算子系统优化（SM80+ 兼容）**（`bce22c2`、`2515a58`、`c00cc25`、`1db7e3b`）：
+  - 引入 3DGS/2DGS half-warp 子瓦片裁剪与 32 桶 LPT 瓦片排序、仅可见行打包与清零、40 寄存器 3DGS 前向与蝶形归约 Split-K 反向、融合 `proj_3dgs_fwd` / `proj_3dgs_adam` / `pack_aos_3dgs_sh3` / 2 屏障 `SelectiveAdam` 尾部 / `Philox4x32-10` MCMC 噪声、2DGS 融合投影/`split_big` 瓦片发射/`fused_2dgs_geom_loss_cute`/256 线程双缓冲前向与 256 行 Split-K 反向，以及持久化网格基数排序、内联 `3×3` 瓦片发射与 40 寄存器 LPT 融合推理。
+  - RTX 5090 garden 30k 交替 A/B 实测：3DGS 单步 `3.793 → 3.080 ms`（`1.231×`，显存 `-188 MB`）、2DGS 单步 `4.523 → 3.075 ms`（`1.471×`）、MCMC 3M 单步 `4.211 → 3.348 ms`（`1.258×`）、3DGS 融合推理全 6 组配置加速 `1.66×–2.24×`（所有内联 PTX 经 `ptxas --gpu-name sm_80` 验证兼容）。
+
+### 修复与测试
+- **多相机 2DGS 投影原子累加容差**（`29d04ad`）：放宽 `test_projection_2dgs_vis_words_and_visible_only` 多相机大数相消场景下的原子序舍入容差（单相机仍保持精确断言）。
+- **测试套件**：RTX 5090 上全部 **479 项 GPU 测试**（`SPLATAX_BACKEND=pallas`）与 **8 项 CPU 分布式测试**（`JAX_PLATFORMS=cpu`）共 487 项全部通过；CuTe GPU 套件 218 项全部通过。
+
+### 文档与基准评测
+- 以 `v0.1.7` 刷新同一台 RTX 5090 上对照 `gsplat 1.6.0` 的完整 140 组 Mip-NeRF 360 默认 `float32` 评测（基于默认开启且预热的持久化编译缓存 `~/.cache/splatax/jax`，`gsplat 1.6.0` `2dgs_reg` 采用原生 1 行 C++ NaN 修复重跑使全部 70 组耗时直接可比），并补充全 7 场景 `GaussianInferenceRenderer` 融合推理 Pallas vs CuTe 对比（覆盖 `README.md`、`README_EN.md`、`docs/eval.md`、`docs/eval_en.md` 与双语 Sphinx 文档）：
+  - **全部 70 组 30k 运行纯训练总耗时**：**`1.35 h`（`80.8 min`）** vs `gsplat 1.6.0` **`7.49 h`（`449.3 min`）** → **总体加速 `5.56×`**（较 `v0.1.6` 的 `1.47 h` 减少 `7.2 min` / `-8.2%`）；历史 63 组口径（不含 `2dgs_reg`）为 **`1.20 h`（`71.9 min`）vs `6.52 h`（`5.44×`）**。
+  - **配置亮点**：默认 3DGS 降至 **`1m02s`（`62.4 s`，`6.40×`）** / `3.05 GB`（`-33.9%` vs `gsplat`，`-66.0%` vs Inria）/ `29.17 dB` / 验证渲染 `0.81 ms/张`（`8.02×`），7k 步仅需 `13.1 s`（`5.55×`）；`mcmc_1m`（`53.9 s`）、`mcmc_antialiased`（`54.6 s`）、`absgrad_antialiased`（`59.0 s`）、`absgrad`（`59.2 s`）与 `antialiased`（`59.7 s`）五组 30k 全部进入 **1 分钟以内**；2DGS 无正则化降至 **`1m07s`（`66.6 s`，`-20.3%` vs `v0.1.6`，`6.70×`）**，带正则化降至 **`1m16s`（`76.1 s`，`-12.5%` vs `v0.1.6`，`6.56×`，`28.72 dB` 领先 `gsplat` `+0.69 dB`）**。全部 10 组配置中 6 组 PSNR、9 组 SSIM 持平或领先 `gsplat`，峰值显存全部降低 `6.4%–34.1%`。
+  - **全 7 场景 3DGS 融合推理（`default` 30k 检查点）**：Pallas 全部 6 组配置均值突破 **2,000 FPS**（`none/ts16` `0.500 ms` / `2,001 FPS`、`32b/ts16` `0.477 ms` / `2,094 FPS`、`16b/ts16` 与 `16b/ts8` `0.461 ms` / **`2,168 FPS`**），较 CuTe 加速 **`1.23×–1.42×`**，单场景 `bonsai` 最高达 **`2,925 FPS`**，跨后端最小 PSNR `≥ 75.25 dB`。
+
 ## [0.1.6] - 2026-12-15
 
 ### 性能优化
