@@ -31,7 +31,6 @@ import numpy as np
 from jax import Array
 
 from .color_correct import color_correct_quadratic
-from .losses import _cached_ssim_window, torch_ssim_loss
 
 #: LPIPS backbones accepted by :class:`LPIPS`, either ``"alex"`` (AlexNet) or ``"vgg"`` (VGG16).
 LPIPSNet = Literal["alex", "vgg"]
@@ -101,30 +100,66 @@ def psnr(
     return 10.0 * jnp.log10(dr2 / jnp.maximum(mse, jnp.asarray(eps, dtype=jnp.float32)))
 
 
+def _gaussian_window(window_size: int, sigma: float = 1.5) -> np.ndarray:
+    """2D Gaussian window built as in TorchMetrics (``torchmetrics.functional.image.utils._gaussian``)."""
+    d = np.arange((1 - window_size) / 2, (1 + window_size) / 2, 1, dtype=np.float32)
+    g = np.exp(-np.square(d / np.float32(sigma)) / 2)
+    g = g / g.sum()
+    return np.outer(g, g).astype(np.float32)
+
+
 def ssim(
     pred: Array,
     target: Array,
     *,
     window_size: int = 11,
 ) -> Array:
-    """Compute scalar mean SSIM similarity in ``[-1, 1]`` on ``[H, W, C]`` or ``[B, H, W, C]``."""
+    """Compute scalar mean SSIM similarity in ``[-1, 1]`` on ``[H, W, C]`` or ``[B, H, W, C]`` images in ``[0, 1]``.
+
+    Matches TorchMetrics ``StructuralSimilarityIndexMeasure(data_range=1.0)``, which gsplat's trainers use for
+    evaluation: a Gaussian window with sigma 1.5 (11x11 by default), images padded by reflection, local variances
+    clamped at zero, and the mean over all pixels. The SSIM term of the training loss (:mod:`splatax.losses`) keeps
+    the zero-padded 3DGS form.
+    """
     p = jnp.asarray(pred, dtype=jnp.float32)
     t = jnp.asarray(target, dtype=jnp.float32)
     if p.shape != t.shape:
         raise ValueError(f"pred and target shapes must match, got {p.shape} vs {t.shape}")
     if p.ndim == 3:
-        p_nchw = jnp.moveaxis(p, -1, 0)[None]
-        t_nchw = jnp.moveaxis(t, -1, 0)[None]
-    elif p.ndim == 4:
-        p_nchw = jnp.moveaxis(p, -1, 1)
-        t_nchw = jnp.moveaxis(t, -1, 1)
-    else:
+        p, t = p[None], t[None]
+    elif p.ndim != 4:
         raise ValueError(f"Expected 3D [H,W,C] or 4D [B,H,W,C] image, got shape {p.shape}")
-    channel = int(p_nchw.shape[1])
-    window = _cached_ssim_window(window_size, channel)
-    return jnp.mean(
-        torch_ssim_loss(p_nchw, t_nchw, window, window_size=window_size, channel=channel)
+    pad = window_size // 2
+    if min(p.shape[1], p.shape[2]) <= pad:
+        raise ValueError(
+            f"Images must be more than {pad} pixels high and wide, got shape {p.shape}"
+        )
+    widths = ((0, 0), (pad, pad), (pad, pad), (0, 0))
+    p, t = jnp.pad(p, widths, mode="reflect"), jnp.pad(t, widths, mode="reflect")
+    channel = int(p.shape[-1])
+    window = _gaussian_window(window_size)[:, :, None, None]
+    kernel = jnp.asarray(np.tile(window, (1, 1, 1, channel)))
+
+    def blur(x: Array) -> Array:
+        return jax.lax.conv_general_dilated(
+            x,
+            kernel,
+            window_strides=(1, 1),
+            padding="VALID",
+            dimension_numbers=("NHWC", "HWIO", "NHWC"),
+            feature_group_count=channel,
+            precision=jax.lax.Precision.HIGHEST,
+        )
+
+    mu_p, mu_t = blur(p), blur(t)
+    var_p = jnp.maximum(blur(p * p) - mu_p * mu_p, 0.0)
+    var_t = jnp.maximum(blur(t * t) - mu_t * mu_t, 0.0)
+    cov = blur(p * t) - mu_p * mu_t
+    c1, c2 = 0.01**2, 0.03**2
+    ssim_map = ((2.0 * mu_p * mu_t + c1) * (2.0 * cov + c2)) / (
+        (mu_p * mu_p + mu_t * mu_t + c1) * (var_p + var_t + c2)
     )
+    return jnp.mean(ssim_map)
 
 
 def default_lpips_weights_path(net: LPIPSNet = "alex") -> Path:

@@ -48,6 +48,7 @@ from splatax import (
     SelectiveAdam,
     export_splats,
     rasterization,
+    ssim,
 )
 from splatax.data import (
     DEFAULT_NUM_WORKERS,
@@ -63,7 +64,6 @@ from splatax.losses import (
     fused_l1_ssim_loss,
     opacity_reg_loss,
     scale_reg_loss,
-    ssim_loss,
 )
 from splatax.training.checkpoint import (
     load_checkpoint as load_orbax_checkpoint,
@@ -675,13 +675,7 @@ def run_training(cfg: Config) -> dict[str, float]:
                 pred_clip = jnp.clip(pred, 0.0, 1.0)
                 mse = float(jnp.mean((pred_clip - target_rgb) ** 2))
                 last_psnr = -10.0 * math.log10(max(mse, 1e-10))
-                last_ssim = float(
-                    1.0
-                    - ssim_loss(
-                        jnp.moveaxis(pred_clip, -1, 1),
-                        jnp.moveaxis(target_rgb, -1, 1),
-                    )
-                )
+                last_ssim = float(ssim(pred_clip, target_rgb))
                 print(
                     f"Step {step + 1:5d}/{cfg.max_steps} | N={scene.num_gaussians():7d} | "
                     f"Loss={last_loss:.4f} | PSNR={last_psnr:.2f} dB | SSIM={last_ssim:.4f}"

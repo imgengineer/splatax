@@ -8,6 +8,9 @@
 
 ## [Unreleased]
 
+### 变更
+- **评测 SSIM 与 TorchMetrics 一致**：`splatax.metrics.ssim` 以及随之调用它的 `compute_image_metrics`、`Trainer.evaluate`、`examples/benchmarks/eval_m360.py` 和 `examples/simple_trainer.py` 日志中的 SSIM，现在按 TorchMetrics `StructuralSimilarityIndexMeasure(data_range=1.0)` 的方式计算：11×11、σ = 1.5 的高斯窗，图像边界反射填充（原为补零），局部方差截断为非负，对所有像素取平均。gsplat 训练脚本报告的正是这一 SSIM，改用它之后两个库的 SSIM 可以直接比较。原来的补零 SSIM 在 Mip-NeRF 360 验证视角上高 0.0004–0.004，与 splatax 和 gsplat 之间大多数 SSIM 差距相当。训练损失中的 SSIM 项不变。`tests/test_metrics_ssim.py` 用 TorchMetrics 的结果核对数值。
+
 ## [0.1.7] - 2026-12-17
 
 ### 性能优化

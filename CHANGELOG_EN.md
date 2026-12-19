@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **Evaluation SSIM matches TorchMetrics**: `splatax.metrics.ssim`, and with it `compute_image_metrics`, `Trainer.evaluate`, `examples/benchmarks/eval_m360.py`, and the logged SSIM of `examples/simple_trainer.py`, now computes SSIM as TorchMetrics `StructuralSimilarityIndexMeasure(data_range=1.0)` does: an 11×11 Gaussian window with σ = 1.5, images padded by reflection instead of with zeros, local variances clamped at zero, and the mean over all pixels. gsplat's trainers report this SSIM, so the SSIM of the two libraries is now directly comparable. The zero-padded SSIM read 0.0004–0.004 higher on the Mip-NeRF 360 validation views, about as large as most SSIM differences between splatax and gsplat. The SSIM term of the training loss is unchanged. `tests/test_metrics_ssim.py` checks the values against TorchMetrics.
+
 ## [0.1.7] - 2026-12-17
 
 ### Performance
