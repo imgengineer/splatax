@@ -1,0 +1,146 @@
+# SPDX-FileCopyrightText: Copyright 2024-2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unified public low-level primitive dispatcher matching gsplat.cuda._wrapper."""
+
+from __future__ import annotations
+
+from .._cameras import (
+    BivariateWindshieldModelParameters,
+    CameraModel,
+    ExternalDistortionModelMeta,
+    ExternalDistortionModelParameters,
+    ExternalDistortionReferencePolynomial,
+    FThetaCameraDistortionParameters,
+    FThetaPolynomialType,
+    RollingShutterType,
+    UnscentedTransformParameters,
+    create_camera_model,
+)
+from .._impl import (
+    _rasterize_to_pixels as _rasterize_to_pixels,
+    accumulate,
+    accumulate_2dgs,
+    accumulate_eval3d,
+)
+from .._lidar import (
+    FOV,
+    LidarTiling,
+    RowOffsetStructuredSpinningLidarModelParameters,
+    RowOffsetStructuredSpinningLidarModelParametersExt,
+    SpinningDirection,
+)
+from ._backend import (
+    _cute_available as _cute_available,
+    _pallas_available as _pallas_available,
+    _require_deterministic_fallback as _require_deterministic_fallback,
+    _use_cute as _use_cute,
+    _use_pallas as _use_pallas,
+    adam,
+    has_2dgs,
+    has_3dgs,
+    has_3dgut,
+    has_adam,
+    has_camera_wrappers,
+    has_losses,
+    has_reloc,
+    persp_proj,
+    proj,
+    quat_scale_to_covar_preci,
+    renderer_config_mixed_batch,
+    renderer_config_parallel_batch,
+    world_to_cam,
+)
+from ._isect import (
+    build_sparse_tile_layout,
+    isect_offset_encode,
+    isect_tiles,
+    isect_tiles_lidar,
+    isect_tiles_sparse,
+)
+from ._projection import (
+    fully_fused_projection,
+    fully_fused_projection_2dgs,
+    fully_fused_projection_with_ut,
+    spherical_harmonics,
+    spherical_harmonics_l0,
+    spherical_harmonics_l1_plus,
+)
+from ._queries import (
+    rasterize_contributing_gaussian_ids,
+    rasterize_contributing_gaussian_ids_sparse,
+    rasterize_num_contributing_gaussians,
+    rasterize_num_contributing_gaussians_sparse,
+    rasterize_to_indices_in_range,
+    rasterize_to_indices_in_range_2dgs,
+    rasterize_top_contributing_gaussian_ids,
+    rasterize_top_contributing_gaussian_ids_sparse,
+)
+from ._rasterize import (
+    rasterize_to_pixels,
+    rasterize_to_pixels_2dgs,
+    rasterize_to_pixels_eval3d,
+    rasterize_to_pixels_eval3d_extra,
+    rasterize_to_pixels_sparse,
+)
+
+__all__ = [
+    "FOV",
+    "BivariateWindshieldModelParameters",
+    "CameraModel",
+    "ExternalDistortionModelMeta",
+    "ExternalDistortionModelParameters",
+    "ExternalDistortionReferencePolynomial",
+    "FThetaCameraDistortionParameters",
+    "FThetaPolynomialType",
+    "LidarTiling",
+    "RollingShutterType",
+    "RowOffsetStructuredSpinningLidarModelParameters",
+    "RowOffsetStructuredSpinningLidarModelParametersExt",
+    "SpinningDirection",
+    "UnscentedTransformParameters",
+    "accumulate",
+    "accumulate_2dgs",
+    "accumulate_eval3d",
+    "adam",
+    "build_sparse_tile_layout",
+    "create_camera_model",
+    "fully_fused_projection",
+    "fully_fused_projection_2dgs",
+    "fully_fused_projection_with_ut",
+    "has_2dgs",
+    "has_3dgs",
+    "has_3dgut",
+    "has_adam",
+    "has_camera_wrappers",
+    "has_losses",
+    "has_reloc",
+    "isect_offset_encode",
+    "isect_tiles",
+    "isect_tiles_lidar",
+    "isect_tiles_sparse",
+    "persp_proj",
+    "proj",
+    "quat_scale_to_covar_preci",
+    "rasterize_contributing_gaussian_ids",
+    "rasterize_contributing_gaussian_ids_sparse",
+    "rasterize_num_contributing_gaussians",
+    "rasterize_num_contributing_gaussians_sparse",
+    "rasterize_to_indices_in_range",
+    "rasterize_to_indices_in_range_2dgs",
+    "rasterize_to_pixels",
+    "rasterize_to_pixels_2dgs",
+    "rasterize_to_pixels_eval3d",
+    "rasterize_to_pixels_eval3d_extra",
+    "rasterize_to_pixels_sparse",
+    "rasterize_top_contributing_gaussian_ids",
+    "rasterize_top_contributing_gaussian_ids_sparse",
+    "renderer_config_mixed_batch",
+    "renderer_config_parallel_batch",
+    "spherical_harmonics",
+    "spherical_harmonics_l0",
+    "spherical_harmonics_l1_plus",
+    "world_to_cam",
+]

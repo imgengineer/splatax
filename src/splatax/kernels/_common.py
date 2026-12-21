@@ -577,6 +577,48 @@ def _lanemask_lt(*, loc=None, ip=None):
     )
 
 
+@cute.jit
+def _sum_4w_field(
+    s_wgrad: cute.Tensor,
+    w0,
+    w1,
+    w2,
+    w3,
+    f_idx: cutlass.Constexpr,
+    h0,
+    h1,
+    h2,
+    h3,
+):
+    """Combine 4 per-warp SMEM gradient slots for one field."""
+    return (
+        (s_wgrad[w0 + f_idx] if h0 != 0 else cute.Float32(0.0))
+        + (s_wgrad[w1 + f_idx] if h1 != 0 else cute.Float32(0.0))
+        + (s_wgrad[w2 + f_idx] if h2 != 0 else cute.Float32(0.0))
+        + (s_wgrad[w3 + f_idx] if h3 != 0 else cute.Float32(0.0))
+    )
+
+
+@cute.jit
+def _flush_4w_field(
+    ptr_out,
+    s_wgrad: cute.Tensor,
+    w0,
+    w1,
+    w2,
+    w3,
+    f_idx: cutlass.Constexpr,
+    h0,
+    h1,
+    h2,
+    h3,
+):
+    """Combine 4 per-warp SMEM gradient slots for one field and emit red.gpu if nonzero."""
+    v = _sum_4w_field(s_wgrad, w0, w1, w2, w3, f_idx, h0, h1, h2, h3)
+    if v != 0.0:
+        _red_add_gpu(ptr_out, v)
+
+
 _CUTLASS_JAX_RULES_INSTALLED = False
 
 
@@ -712,6 +754,7 @@ __all__ = [
     "_f32_as_i32",
     "_fill_vec4_f32",
     "_fill_vec4_i32",
+    "_flush_4w_field",
     "_fns_b32",
     "_i32_as_f32",
     "_lanemask_lt",
@@ -732,6 +775,7 @@ __all__ = [
     "_st_global_v4_f32",
     "_st_global_v4_i32",
     "_st_shared_v4_f32",
+    "_sum_4w_field",
     "_syncthreads_or",
     "_warp_sum",
     "_zero_buf",

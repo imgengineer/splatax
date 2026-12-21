@@ -636,7 +636,7 @@ def build_compiled_train_step(
                 assert g_op_proj is not None
                 g_opacities_act = g_op_proj
             elif proj_2d_state is not None:
-                from ..pallas.projection import _projection_2dgs_adam_pallas
+                from ..pallas.projection_2dgs import _projection_2dgs_adam_pallas
 
                 rt_2d, m2d_2d = proj_2d_state
                 g_m2d_2d, g_rt_2d, g_op_2d, g_dep_2d, g_nor_2d = grads_t[-1]

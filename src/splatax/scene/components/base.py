@@ -7,7 +7,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any
 
+import jax
+import jax.numpy as jnp
 from jax import Array
+
+
+def _idx_dtype() -> Any:
+    """Return index integer dtype matching ``jax_enable_x64``."""
+    return jnp.int64 if jax.config.jax_enable_x64 else jnp.int32
 
 
 class Scene(ABC):

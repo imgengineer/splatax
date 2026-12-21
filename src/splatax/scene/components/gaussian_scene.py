@@ -14,11 +14,7 @@ from flax import nnx
 from jax import Array
 
 from ...utils import _unwrap_array as _unwrap
-from .base import Scene
-
-
-def _idx_dtype():
-    return jnp.int64 if jax.config.jax_enable_x64 else jnp.int32
+from .base import Scene, _idx_dtype
 
 
 def _wrap_param(value: Any, requires_grad: bool = True) -> nnx.Variable:

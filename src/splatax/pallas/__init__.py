@@ -8,9 +8,9 @@ from __future__ import annotations
 _EXPORTS = {
     "fused_loss_and_grad_pallas": ".fused_loss",
     "fully_fused_projection_pallas": ".projection",
-    "fully_fused_projection_2dgs_pallas": ".projection",
+    "fully_fused_projection_2dgs_pallas": ".projection_2dgs",
     "fully_fused_projection_ut_pallas": ".projection_ut",
-    "fully_fused_projection_ut_pinhole_pallas": ".projection",
+    "fully_fused_projection_ut_pinhole_pallas": ".projection_ut",
     "infer_proj_sh_pallas": ".inference_fused",
     "infer_rasterize_macro16_pallas": ".inference_fused",
     "infer_rasterize_rgbt_f16_pallas": ".inference_fused",

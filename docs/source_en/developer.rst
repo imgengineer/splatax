@@ -22,14 +22,14 @@ The library source lives under ``src/splatax/`` and is organized into the follow
      - Responsibility
    * - ``rendering.py``, ``cuda.py``
      - Public functional rendering APIs (3DGS, 2DGS, 3DGUT / Eval3D, spinning LiDAR, sparse active-tile queries, and ``distributed=True`` multi-GPU rendering), together with ``gsplat.cuda``-compatible wrappers.
-   * - ``_ops.py``
-     - Mutually exclusive backend dispatcher. Under ``SPLATAX_BACKEND=auto``, it picks a single GPU backend by compute capability (``pallas`` on ``sm_90+``, ``cute`` on pre-Hopper NVIDIA GPUs; ``jax`` on CPU, ``float64``, or unsupported GPU parameter regimes). No cross-GPU per-operator fallback is permitted.
+   * - ``_ops/``
+     - Mutually exclusive backend dispatcher package (split into ``_backend.py``, ``_projection.py``, ``_isect.py``, ``_rasterize.py``, and ``_queries.py``). Under ``SPLATAX_BACKEND=auto``, it picks a single GPU backend by compute capability (``pallas`` on ``sm_90+``, ``cute`` on pre-Hopper NVIDIA GPUs; ``jax`` on CPU, ``float64``, or unsupported GPU parameter regimes). No cross-GPU per-operator fallback is permitted.
    * - ``_impl/``
      - Portable Pure JAX reference implementations for CPU execution, ``float64`` verification, and reference VJP semantics, with zero dependency on proprietary GPU software stacks.
    * - ``pallas/``
-     - Standalone Pallas Mosaic GPU backend (``jax.pallas.mosaic_gpu``) targeting Hopper / Blackwell (``sm_90+``) GPUs, including fused forward/backward kernels, bitwise-deterministic gradient reductions, and ``post_process.py`` kernels.
+     - Standalone Pallas Mosaic GPU backend (``jax.pallas.mosaic_gpu``) targeting Hopper / Blackwell (``sm_90+``) GPUs, including fused forward/backward kernels, bitwise-deterministic gradient reductions, and ``post_process.py`` kernels, organized symmetrically with ``kernels/`` (e.g. ``projection_2dgs.py`` and ``pair_sort.py``).
    * - ``kernels/``
-     - Standalone NVIDIA CUTLASS CuTe DSL backend targeting pre-Hopper NVIDIA GPUs, matching the operator coverage of ``pallas/``.
+     - Standalone NVIDIA CUTLASS CuTe DSL backend targeting pre-Hopper NVIDIA GPUs, matching the operator coverage and module layout of ``pallas/`` (shared pure Python/JAX helpers live in ``_backend_utils.py``).
    * - ``training/``, ``strategy/``, ``optimizers/``, ``losses.py``, ``metrics.py``
      - Flax NNX zero-copy ``Trainer``, quarter-octave capacity bucketing (``BucketedSplats``), on-device densification strategies (``DefaultStrategy``, ``MCMCStrategy``), ``SelectiveAdam``, fused L1+SSIM loss, and image-quality metrics.
    * - ``scene/``, ``stage/``, ``sensors/``, ``geometry/``, ``io_manager/``
@@ -43,7 +43,7 @@ Extending Operators and Strategies
 When adding or modifying a differentiable operator:
 
 1. Implement the Pure JAX reference forward pass (and ``jax.custom_vjp`` when needed) in ``src/splatax/_impl/``.
-2. Implement matching GPU kernels in both ``src/splatax/pallas/`` and ``src/splatax/kernels/``, and wire dispatch in ``src/splatax/_ops.py`` so both GPU backends retain full parity without cross-GPU fallback.
+2. Implement matching GPU kernels in both ``src/splatax/pallas/`` and ``src/splatax/kernels/``, and wire dispatch in ``src/splatax/_ops/`` so both GPU backends retain full parity without cross-GPU fallback.
 3. Keep tensor shapes static under ``@jax.jit``. Report dynamic buffer overflow (such as tile-Gaussian intersections) explicitly instead of truncating silently, and raise a clear ``ValueError`` for traced ``packed=True`` calls.
 4. Add tests under ``tests/`` checking forward and backward numerical parity against Pure JAX (and ``float64`` finite differences where appropriate), plus ``jax.vmap`` / ``shard_map(check_vma=True)`` compatibility.
 5. Export public symbols in ``__all__``, provide docstrings, and register them in both ``docs/source/apis/`` and ``docs/source_en/apis/`` (enforced by ``tests/test_api_docs_coverage.py``).

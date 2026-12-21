@@ -302,15 +302,15 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
     gradients; the compact trainer path must not read them."""
     from collections import OrderedDict
 
-    from splatax.pallas import _mgpu, isect, projection, rasterize_2dgs, sh
+    from splatax.pallas import _mgpu, isect, projection_2dgs, rasterize_2dgs, sh
     from splatax.training import trainer
 
     pts, _, _, _, _, vm, ks, _ = _make_scene(seed=92, n=97, c=1)
     pts = pts.at[::3, 2].set(-1.0)
     colors = jnp.full_like(pts, 0.5)
     target = jnp.full((1, 80, 96, 3), 0.25, jnp.float32)
-    orig_fwd = projection._proj_2dgs_fwd_pallas
-    orig_bwd = projection._proj_2dgs_bwd_pallas
+    orig_fwd = projection_2dgs._proj_2dgs_fwd_pallas
+    orig_bwd = projection_2dgs._proj_2dgs_bwd_pallas
     orig_sh = sh._sh_dense_fwd_coalesced_pallas
     orig_pack = rasterize_2dgs._pack_aos_2dgs_pallas
     orig_raster_bwd = rasterize_2dgs._backward_2dgs_pallas
@@ -397,8 +397,8 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         return losses, b["params"], b["exp_avgs"], b["exp_avg_sqs"], b["grad2d"], b["count"]
 
     with _backend_env("pallas"):
-        monkeypatch.setattr(projection, "_proj_2dgs_fwd_pallas", fwd)
-        monkeypatch.setattr(projection, "_proj_2dgs_bwd_pallas", bwd)
+        monkeypatch.setattr(projection_2dgs, "_proj_2dgs_fwd_pallas", fwd)
+        monkeypatch.setattr(projection_2dgs, "_proj_2dgs_bwd_pallas", bwd)
         monkeypatch.setattr(sh, "_sh_dense_fwd_coalesced_pallas", sh_fwd)
         monkeypatch.setattr(rasterize_2dgs, "_pack_aos_2dgs_pallas", pack)
         monkeypatch.setattr(rasterize_2dgs, "_backward_2dgs_pallas", raster_bwd)

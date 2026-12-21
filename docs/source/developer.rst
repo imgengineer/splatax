@@ -18,14 +18,14 @@
      - 职责
    * - ``rendering.py``、``cuda.py``
      - 公开函数式渲染 API（3DGS、2DGS、3DGUT / Eval3D、旋转式激光雷达、稀疏瓦片查询与 ``distributed=True`` 多卡渲染），以及与 ``gsplat.cuda`` 兼容的接口封装。
-   * - ``_ops.py``
-     - 后端互斥调度层。在 ``SPLATAX_BACKEND=auto`` 下按设备架构选择唯一 GPU 后端（``sm_90+`` 使用 ``pallas``，Hopper 之前 NVIDIA GPU 使用 ``cute``；CPU、``float64`` 与 GPU 核函数未覆盖的参数组合使用 ``jax``），不在两套 GPU 后端之间进行逐算子回退。
+   * - ``_ops/``
+     - 后端互斥调度包（按职责拆分为 ``_backend.py``、``_projection.py``、``_isect.py``、``_rasterize.py`` 与 ``_queries.py``）。在 ``SPLATAX_BACKEND=auto`` 下按设备架构选择唯一 GPU 后端（``sm_90+`` 使用 ``pallas``，Hopper 之前 NVIDIA GPU 使用 ``cute``；CPU、``float64`` 与 GPU 核函数未覆盖的参数组合使用 ``jax``），不在两套 GPU 后端之间进行逐算子回退。
    * - ``_impl/``
      - 可移植的纯 JAX 参考实现，用于 CPU 执行、``float64`` 数值校验与参考 VJP 定义，不依赖任何专有 GPU 软件栈。
    * - ``pallas/``
-     - 面向 Hopper / Blackwell（``sm_90+``）的独立 Pallas Mosaic GPU 后端（基于 ``jax.pallas.mosaic_gpu``），包含融合前/反向核函数、逐位确定性归约路径与 ``post_process.py`` 后处理核函数。
+     - 面向 Hopper / Blackwell（``sm_90+``）的独立 Pallas Mosaic GPU 后端（基于 ``jax.pallas.mosaic_gpu``），包含融合前/反向核函数、逐位确定性归约路径与 ``post_process.py`` 后处理核函数，并与 ``kernels/`` 保持对称模块布局（如 ``projection_2dgs.py``、``pair_sort.py`` 等）。
    * - ``kernels/``
-     - 面向 Hopper 之前 NVIDIA GPU 的独立 CUTLASS CuTe DSL 后端，覆盖与 ``pallas/`` 一致的全部算子。
+     - 面向 Hopper 之前 NVIDIA GPU 的独立 CUTLASS CuTe DSL 后端，与 ``pallas/`` 保持模块布局与算子覆盖的完整对等（共享纯 Python/JAX 辅助函数位于 ``_backend_utils.py``）。
    * - ``training/``、``strategy/``、``optimizers/``、``losses.py``、``metrics.py``
      - Flax NNX 零拷贝 ``Trainer``、四分之一倍频容量分桶 ``BucketedSplats``、设备端致密化策略（``DefaultStrategy``、``MCMCStrategy``）、``SelectiveAdam``、融合 L1+SSIM 损失与评估指标。
    * - ``scene/``、``stage/``、``sensors/``、``geometry/``、``io_manager/``
@@ -39,7 +39,7 @@
 新增或修改可微算子时，建议遵循以下步骤：
 
 1. 先在 ``src/splatax/_impl/`` 中实现纯 JAX 参考前向计算及（如需要）\ ``jax.custom_vjp`` 反向传播。
-2. 在 ``src/splatax/pallas/`` 与 ``src/splatax/kernels/`` 中补充对应的 GPU 实现，并在 ``src/splatax/_ops.py`` 中注册调度分支，保持两套 GPU 后端的完整对等覆盖。
+2. 在 ``src/splatax/pallas/`` 与 ``src/splatax/kernels/`` 中补充对应的 GPU 实现，并在 ``src/splatax/_ops/`` 中注册调度分支，保持两套 GPU 后端的完整对等覆盖。
 3. 保证 ``@jax.jit`` 下的静态张量形状约定；若存在动态中间缓冲容量（如瓦片-高斯相交数），需显式上报溢出标志而非静默截断，并在追踪模式下对 ``packed=True`` 抛出明确的 ``ValueError``。
 4. 在 ``tests/`` 中补充与纯 JAX 参考后端（以及必要的 ``float64`` 有限差分）的前/反向数值一致性测试，以及 ``jax.vmap`` / ``shard_map(check_vma=True)`` 回归测试。
 5. 将公开符号加入所在模块的 ``__all__``，补充 docstring，并同步登记至 ``docs/source/apis/`` 与 ``docs/source_en/apis/``（由 ``tests/test_api_docs_coverage.py`` 自动检查）。
