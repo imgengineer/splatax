@@ -40,9 +40,9 @@ dependencies = [
     "chex>=0.1.92",
     "flax>=0.12.12",
     "grain>=0.2.19",
-    "jax[cuda13]>=0.12.1; sys_platform == 'linux'",
-    "jax>=0.12.1; sys_platform != 'linux'",
-    "nvidia-cutlass-dsl[cu13]>=4.9.0; sys_platform == 'linux'",
+    # flax 0.12.12, the latest release, cannot be imported under jax 0.12.2.
+    "jax[cuda13]>=0.12.1,<0.12.2; sys_platform == 'linux'",
+    "jax>=0.12.1,<0.12.2; sys_platform != 'linux'",
     "optax>=0.2.8",
     "orbax-checkpoint>=0.12.12",
     "pillow>=12.3.0",
@@ -60,6 +60,10 @@ Changelog = "https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md"
 Releases = "https://github.com/imgengineer/splatax/releases"
 
 [project.optional-dependencies]
+# CuTe backend: GPUs older than sm_90, or SPLATAX_BACKEND=cute. Proprietary NVIDIA license.
+cute = [
+    "nvidia-cutlass-dsl[cu13]>=4.9.0; sys_platform == 'linux'",
+]
 ncore = [
     "universal-pathlib",
     "zarr<3",

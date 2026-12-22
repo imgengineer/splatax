@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+import warnings
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 import splatax._ops as ops
+import splatax._ops._backend as ops_backend
 from _pallas_helpers import (
     _backend_env,
     _make_scene,
@@ -70,9 +73,20 @@ def test_backend_dispatch_priority(monkeypatch):
     # Case 4: Neither Pallas nor CuTe available -> auto falls back to pure JAX
     monkeypatch.setattr(ops, "_pallas_available", lambda: False)
     monkeypatch.setattr(ops, "_cute_available", lambda: False)
-    with _backend_env("auto"):
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    with _backend_env("auto"), warnings.catch_warnings():
+        warnings.simplefilter("error")
         assert ops._use_pallas(jnp.float32) is False
         assert ops._use_cute(jnp.float32) is False
+    # On a GPU, that fallback is slow and only a missing package away from CuTe: say so, once.
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    ops_backend._warn_cute_missing.cache_clear()
+    with _backend_env("auto"), pytest.warns(RuntimeWarning, match="`cute` extra") as record:
+        assert ops._use_cute(jnp.float64) is False
+        assert len(record) == 0
+        assert ops._use_cute(jnp.float32) is False
+        assert ops._use_cute(jnp.float32) is False
+    assert len(record) == 1
 
     # Case 5: Invalid SPLATAX_BACKEND raises ValueError
     with _backend_env("unknown_backend"):

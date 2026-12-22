@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import sys
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -93,13 +94,28 @@ def _require_deterministic_fallback(op: str) -> None:
         )
 
 
+@functools.cache
+def _warn_cute_missing() -> None:
+    """Say once that this GPU runs pure JAX only because the optional CuTe backend is missing."""
+    warnings.warn(
+        "splatax runs its slow pure JAX backend: Pallas Mosaic GPU needs an sm_90 or newer GPU, and "
+        "the CuTe backend for older GPUs needs nvidia-cutlass-dsl. Install the `cute` extra "
+        "(`uv sync --extra cute` or `pip install -e '.[cute]'`).",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+
+
 def _use_cute(dtype=jnp.float32) -> bool:
     backend = get_backend()
     if backend in ("jax", "pallas"):
         return False
     if backend == "cute":
         if not _resolve_cute_available():
-            raise RuntimeError("SPLATAX_BACKEND=cute requested, but CUDA/CUTLASS is unavailable")
+            raise RuntimeError(
+                "SPLATAX_BACKEND=cute requested, but CUDA/CUTLASS is unavailable "
+                "(nvidia-cutlass-dsl comes with the `cute` extra)"
+            )
         return dtype == jnp.float32
     if backend != "auto":
         raise ValueError(
@@ -109,7 +125,13 @@ def _use_cute(dtype=jnp.float32) -> bool:
     # sm_90+), auto selects Pallas exclusively across the entire operator set without per-op
     # fallback to CuTe DSL. CuTe DSL is selected only when Pallas is unavailable (e.g. pre-Hopper
     # GPUs) or when SPLATAX_BACKEND=cute is explicitly requested.
-    return (not _resolve_pallas_available()) and _resolve_cute_available() and dtype == jnp.float32
+    if _resolve_pallas_available() or dtype != jnp.float32:
+        return False
+    if _resolve_cute_available():
+        return True
+    if jax.default_backend() == "gpu":
+        _warn_cute_missing()
+    return False
 
 
 def has_3dgs() -> bool:

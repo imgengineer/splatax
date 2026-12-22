@@ -3280,7 +3280,6 @@ dependencies = [
     { name = "grain" },
     { name = "jax" },
     { name = "jax", extra = ["cuda13"], marker = "sys_platform == 'linux'" },
-    { name = "nvidia-cutlass-dsl", extra = ["cu13"], marker = "sys_platform == 'linux'" },
     { name = "optax" },
     { name = "orbax-checkpoint" },
     { name = "pillow" },
@@ -3290,6 +3289,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+cute = [
+    { name = "nvidia-cutlass-dsl", extra = ["cu13"], marker = "sys_platform == 'linux'" },
+]
 ncore = [
     { name = "cbor2" },
     { name = "dataclasses-json" },
@@ -3321,9 +3323,9 @@ requires-dist = [
     { name = "dataclasses-json", marker = "extra == 'ncore'" },
     { name = "flax", specifier = ">=0.12.12" },
     { name = "grain", specifier = ">=0.2.19" },
-    { name = "jax", marker = "sys_platform != 'linux'", specifier = ">=0.12.1" },
-    { name = "jax", extras = ["cuda13"], marker = "sys_platform == 'linux'", specifier = ">=0.12.1" },
-    { name = "nvidia-cutlass-dsl", extras = ["cu13"], marker = "sys_platform == 'linux'", specifier = ">=4.9.0" },
+    { name = "jax", marker = "sys_platform != 'linux'", specifier = ">=0.12.1,<0.12.2" },
+    { name = "jax", extras = ["cuda13"], marker = "sys_platform == 'linux'", specifier = ">=0.12.1,<0.12.2" },
+    { name = "nvidia-cutlass-dsl", extras = ["cu13"], marker = "sys_platform == 'linux' and extra == 'cute'", specifier = ">=4.9.0" },
     { name = "optax", specifier = ">=0.2.8" },
     { name = "orbax-checkpoint", specifier = ">=0.12.12" },
     { name = "pillow", specifier = ">=12.3.0" },
@@ -3334,7 +3336,7 @@ requires-dist = [
     { name = "viser", specifier = ">=1.1.1" },
     { name = "zarr", marker = "extra == 'ncore'", specifier = "<3" },
 ]
-provides-extras = ["ncore"]
+provides-extras = ["cute", "ncore"]
 
 [package.metadata.requires-dev]
 dev = [

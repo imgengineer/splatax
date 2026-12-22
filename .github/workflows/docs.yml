@@ -41,8 +41,6 @@ jobs:
           deps = []
           for raw in data["project"]["dependencies"]:
               base = raw.split(";", 1)[0].strip()
-              if base.startswith("nvidia-cutlass-dsl"):
-                  continue
               if base.startswith("jax[cuda"):
                   base = "jax" + base[base.index("]") + 1:]
               if base not in deps:
