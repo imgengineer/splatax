@@ -36,12 +36,12 @@ and is compatible with ``gsplat 1.6.0``. Key features:
 
 * **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
   30k steps, lossless PNG), ``splatax v0.1.7`` (Pallas backend, default warm compilation
-  cache) trains **5.56× faster overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam;
-  **1.35 h vs. 7.49 h** across all 70 runs; **1.20 h vs. 6.52 h** / **5.44×** across the 63-run
-  subset). The default 3DGS configuration reaches **29.17 dB PSNR / 0.878 SSIM** in **1m02s**
-  (**6.40×**) at **3.05 GB** peak VRAM (**33.9% less** than ``gsplat 1.6.0``'s 4.61 GB, **66.0%
-  less** than Inria 3DGS's 8.95 GB), 2DGS drops to **1m07s** (**6.70×**) unregularized and
-  **1m16s** (**6.56×**, **28.72 dB**) regularized, and ``mcmc (3M)`` reaches **29.97 dB / 0.895
+  cache) trains **5.57× faster overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam;
+  **1.34 h vs. 7.49 h** across all 70 runs; **1.20 h vs. 6.52 h** / **5.45×** across the 63-run
+  subset). The default 3DGS configuration reaches **29.21 dB PSNR / 0.878 SSIM** in **1m02s**
+  (**6.40×**) at **3.07 GB** peak VRAM (**33.3% less** than ``gsplat 1.6.0``'s 4.61 GB, **65.7%
+  less** than Inria 3DGS's 8.95 GB), 2DGS drops to **1m07s** (**6.69×**) unregularized and
+  **1m16s** (**6.56×**, **28.70 dB**) regularized, and ``mcmc (3M)`` reaches **29.97 dB / 0.894
   SSIM**. See :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
 
 * **Zero-Unpack Compressed Inference (2,000–2,168 FPS 7-Scene Mean)**: ``GaussianInferenceScene`` and
@@ -62,26 +62,36 @@ Installation
 ------------
 
 *splatax* requires **Python >= 3.12**. On Linux with CUDA 13,
-`uv <https://docs.astral.sh/uv/>`_ automatically installs ``jax[cuda13]>=0.12.1``,
-``nvidia-cutlass-dsl[cu13]>=4.9.0``, ``flax>=0.12.12``, ``grain>=0.2.19``, and
-``orbax-checkpoint>=0.12.12``:
+`uv <https://docs.astral.sh/uv/>`_ automatically installs ``jax[cuda13]>=0.12.1,<0.12.2``,
+``flax>=0.12.12``, ``grain>=0.2.19``, and ``orbax-checkpoint>=0.12.12``. CUDA 13 needs NVIDIA
+driver 580 or newer. The GPU tests and benchmarks run on an RTX 5090.
+
+The CuTe DSL backend is optional: the ``cute`` extra installs ``nvidia-cutlass-dsl[cu13]>=4.9.0``,
+which has a proprietary NVIDIA license. GPUs older than ``sm_90`` need it, as does
+``SPLATAX_BACKEND=cute``.
+
+To install *splatax* from source:
 
 .. code-block:: bash
 
    git clone https://github.com/imgengineer/splatax.git
    cd splatax
 
-   # Default install (CUDA 13 + CuTe DSL + Pallas Mosaic GPU)
+   # Default install (CUDA 13 + Pallas Mosaic GPU)
    uv sync
 
-   # Optional: include NVIDIA NCore v4 dataset support and dev tools
-   uv sync --extra ncore --group dev
+   # Optional: include the CuTe DSL backend
+   uv sync --extra cute
+
+   # Optional: include the CuTe DSL backend, NVIDIA NCore v4 dataset support, and dev tools
+   uv sync --extra cute --extra ncore --group dev
 
 Alternatively, install in editable mode with ``pip``:
 
 .. code-block:: bash
 
-   pip install -e .           # Default install (CUDA 13 + CuTe DSL)
+   pip install -e .           # Default install (CUDA 13 + Pallas Mosaic GPU)
+   pip install -e ".[cute]"   # With the CuTe DSL backend
    pip install -e ".[ncore]"  # With NVIDIA NCore v4 support
 
 .. note::
@@ -92,8 +102,11 @@ Alternatively, install in editable mode with ``pip``:
 
    .. code-block:: bash
 
-      pip install chex flax grain jax optax orbax-checkpoint pillow plyfile scipy viser
+      pip install chex flax grain "jax>=0.12.1,<0.12.2" optax orbax-checkpoint pillow plyfile scipy viser
       pip install --no-deps -e .
+
+   **JAX version**: JAX 0.12.2 is not supported yet, because ``flax 0.12.12``, the latest
+   release, cannot be imported with it.
 
 Quickstart
 ----------

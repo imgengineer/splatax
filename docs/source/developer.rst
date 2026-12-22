@@ -16,7 +16,7 @@
 
    * - 包 / 模块
      - 职责
-   * - ``rendering.py``、``cuda.py``
+   * - ``rendering.py``、``cuda/``
      - 公开函数式渲染 API（3DGS、2DGS、3DGUT / Eval3D、旋转式激光雷达、稀疏瓦片查询与 ``distributed=True`` 多卡渲染），以及与 ``gsplat.cuda`` 兼容的接口封装。
    * - ``_ops/``
      - 后端互斥调度包（按职责拆分为 ``_backend.py``、``_projection.py``、``_isect.py``、``_rasterize.py`` 与 ``_queries.py``）。在 ``SPLATAX_BACKEND=auto`` 下按设备架构选择唯一 GPU 后端（``sm_90+`` 使用 ``pallas``，Hopper 之前 NVIDIA GPU 使用 ``cute``；CPU、``float64`` 与 GPU 核函数未覆盖的参数组合使用 ``jax``），不在两套 GPU 后端之间进行逐算子回退。
@@ -50,7 +50,7 @@
 ----------------------
 
 * **开源核心与 CPU 可移植性**：``splatax`` 以 Apache-2.0 协议发布（见仓库根目录 ``LICENSE``）；CuTe 融合 L1+SSIM 损失的 MIT 许可声明位于 ``src/splatax/kernels/LICENSE.fused_ssim``。所有核心 Python 依赖（JAX、Flax NNX、Optax、Grain、Orbax、SciPy、Viser 等）均为开源软件；通过纯 JAX 后端（``SPLATAX_BACKEND=jax``），库可在 Linux 与 macOS CPU 上运行，无需安装任何专有 GPU 组件。
-* **可选 GPU 加速依赖**：Linux 上的 GPU 加速依赖 NVIDIA CUDA 13 运行时（经由 ``jax[cuda13]``）与 ``nvidia-cutlass-dsl[cu13]``。
+* **GPU 加速依赖**：Linux 上的 GPU 加速依赖 580 或更新版本的 NVIDIA 驱动与 CUDA 13 运行时（经由 ``jax[cuda13]``）。可选的 CuTe DSL 后端另需采用 NVIDIA 专有许可的 ``nvidia-cutlass-dsl[cu13]``\ （``cute`` 附加依赖）。
 * **SPDX 文件头约定**：仓库中每个受版本控制的 Python 源文件均须在文件头部声明 ``SPDX-FileCopyrightText`` 与 ``SPDX-License-Identifier: Apache-2.0``\ （由 GitHub Actions CI 自动检查）。仅接受与 Apache-2.0 兼容的 OSI 认证开源代码，禁止引入仅限非商业用途的第三方代码。
 
 开发环境、测试与文档构建
@@ -58,8 +58,8 @@
 
 .. code-block:: bash
 
-   # 安装开发与文档构建依赖（Linux + CUDA 13）
-   uv sync --group dev --group docs
+   # 安装开发与文档构建依赖（Linux + CUDA 13；GPU 测试需要 CuTe DSL 后端）
+   uv sync --extra cute --group dev --group docs
 
    # 静态检查与格式校验
    uv run ruff check src tests examples
@@ -83,7 +83,7 @@ GitHub Actions 会自动验证 ``uv lock --check``、``uv build`` 产物完整�
 
 .. code-block:: bash
 
-   git archive --format=tar.gz --prefix=splatax-0.1.7/ v0.1.7 -o splatax-0.1.7.tar.gz
+   git archive --format=tar.gz --prefix=splatax-0.1.7.1/ v0.1.7.1 -o splatax-0.1.7.1.tar.gz
 
 引用方式
 --------

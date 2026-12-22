@@ -8,8 +8,20 @@
 
 ## [Unreleased]
 
+## [0.1.7.1] - 2026-12-21
+
 ### 变更
+- **`nvidia-cutlass-dsl` 改为可选依赖**：默认安装不再包含它（NVIDIA 专有许可）。CuTe DSL 后端改由 `cute` 附加依赖安装（`uv sync --extra cute` 或 `pip install -e ".[cute]"`），早于 `sm_90` 的 GPU 以及 `SPLATAX_BACKEND=cute` 需要它。在这类 GPU 上缺少该依赖时，`SPLATAX_BACKEND=auto` 会给出一次警告，然后使用 Pure JAX。
+- **源码模块化**（`86df289`）：`_ops.py`、`rendering.py`、`strategy/ops.py`、`training/trainer.py` 以及 Pallas 与 CuTe 的大型核函数模块拆分为多个较小的文件，单个文件最多由 7,100 行降至 2,175 行。公开 API 与导入路径不变。全部评测配置编译出的 GPU 代码与 `v0.1.7` 完全相同，因此 `v0.1.7` 的评测结果同样适用于本版本。
 - **评测 SSIM 与 TorchMetrics 一致**：`splatax.metrics.ssim` 以及随之调用它的 `compute_image_metrics`、`Trainer.evaluate`、`examples/benchmarks/eval_m360.py` 和 `examples/simple_trainer.py` 日志中的 SSIM，现在按 TorchMetrics `StructuralSimilarityIndexMeasure(data_range=1.0)` 的方式计算：11×11、σ = 1.5 的高斯窗，图像边界反射填充（原为补零），局部方差截断为非负，对所有像素取平均。gsplat 训练脚本报告的正是这一 SSIM，改用它之后两个库的 SSIM 可以直接比较。原来的补零 SSIM 在 Mip-NeRF 360 验证视角上高 0.0004–0.004，与 splatax 和 gsplat 之间大多数 SSIM 差距相当。训练损失中的 SSIM 项不变。`tests/test_metrics_ssim.py` 用 TorchMetrics 的结果核对数值。
+
+### 修复
+- **新环境无法导入 `splatax`**：在 JAX 0.12.2（2026-12-21 发布）下，目前最新的 `flax 0.12.12` 执行 `import flax` 会抛出 `ImportError`。JAX 的版本范围改为 `>=0.12.1,<0.12.2`。
+
+### 文档与评测
+- 评测页与 README 的 `v0.1.7` 数值改用 `v0.1.7` 标签（`ddc2179`）的完整 70 组评测，SSIM 用 TorchMetrics 计算；此前的数值来自发布前的提交 `445d56d`，SSIM 在图像边界补零。
+- 新增 `examples/benchmarks/warm_cache.py`：在计时之前填满 JAX 持久化编译缓存，评测页的训练耗时即按此方式测得。
+- 安装说明写明了 NVIDIA 驱动要求（580 或更新版本）；`CONTRIBUTING.md` 说明了每次发布前的 GPU 测试流程；README 与测试文档更新了测试数量与覆盖率。
 
 ## [0.1.7] - 2026-12-17
 

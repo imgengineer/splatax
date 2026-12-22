@@ -20,7 +20,7 @@ The library source lives under ``src/splatax/`` and is organized into the follow
 
    * - Package / Module
      - Responsibility
-   * - ``rendering.py``, ``cuda.py``
+   * - ``rendering.py``, ``cuda/``
      - Public functional rendering APIs (3DGS, 2DGS, 3DGUT / Eval3D, spinning LiDAR, sparse active-tile queries, and ``distributed=True`` multi-GPU rendering), together with ``gsplat.cuda``-compatible wrappers.
    * - ``_ops/``
      - Mutually exclusive backend dispatcher package (split into ``_backend.py``, ``_projection.py``, ``_isect.py``, ``_rasterize.py``, and ``_queries.py``). Under ``SPLATAX_BACKEND=auto``, it picks a single GPU backend by compute capability (``pallas`` on ``sm_90+``, ``cute`` on pre-Hopper NVIDIA GPUs; ``jax`` on CPU, ``float64``, or unsupported GPU parameter regimes). No cross-GPU per-operator fallback is permitted.
@@ -57,7 +57,7 @@ Supported Platforms & Licensing Transparency
 --------------------------------------------
 
 * **Open-source core and CPU portability**: ``splatax`` is licensed under the Apache License 2.0 (see ``LICENSE`` at the repository root). The MIT license notice for the CuTe fused L1+SSIM loss port resides in ``src/splatax/kernels/LICENSE.fused_ssim``. All core Python dependencies (JAX, Flax NNX, Optax, Grain, Orbax, SciPy, Viser, etc.) are open source, and the Pure JAX backend (``SPLATAX_BACKEND=jax``) runs on Linux and macOS CPUs without proprietary GPU components.
-* **Optional GPU acceleration**: GPU acceleration on Linux relies on the NVIDIA CUDA 13 runtime (via ``jax[cuda13]``) and ``nvidia-cutlass-dsl[cu13]``.
+* **GPU acceleration**: GPU acceleration on Linux relies on NVIDIA driver 580 or newer and the CUDA 13 runtime (via ``jax[cuda13]``). The optional CuTe DSL backend also needs ``nvidia-cutlass-dsl[cu13]`` (the ``cute`` extra), which has a proprietary NVIDIA license.
 * **SPDX file headers**: Every tracked Python source file must begin with ``SPDX-FileCopyrightText`` and ``SPDX-License-Identifier: Apache-2.0`` headers (verified in GitHub Actions CI). Only OSI-approved licenses compatible with Apache-2.0 are accepted; non-commercial third-party code is not permitted.
 
 Development Setup, Testing & Docs Build
@@ -65,8 +65,8 @@ Development Setup, Testing & Docs Build
 
 .. code-block:: bash
 
-   # Install development and documentation dependencies (Linux + CUDA 13)
-   uv sync --group dev --group docs
+   # Install development and documentation dependencies (Linux + CUDA 13; the GPU tests need the CuTe DSL backend)
+   uv sync --extra cute --group dev --group docs
 
    # Static analysis and formatting checks
    uv run ruff check src tests examples
@@ -90,7 +90,7 @@ GitHub Actions CI verifies ``uv lock --check`` and inspects the ``uv build`` dis
 
 .. code-block:: bash
 
-   git archive --format=tar.gz --prefix=splatax-0.1.7/ v0.1.7 -o splatax-0.1.7.tar.gz
+   git archive --format=tar.gz --prefix=splatax-0.1.7.1/ v0.1.7.1 -o splatax-0.1.7.1.tar.gz
 
 Citation
 --------

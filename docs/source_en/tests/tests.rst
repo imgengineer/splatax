@@ -14,7 +14,7 @@ lint checks:
 
 .. code-block:: bash
 
-   uv sync --group dev
+   uv sync --extra cute --group dev  # the GPU tests need the CuTe DSL backend
 
    # Full test suite (on CUDA GPU)
    uv run pytest tests -v
@@ -56,11 +56,11 @@ Statement and branch coverage (combined per ``coverage.py``) is measured with ``
    XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-branch
    JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q --cov=splatax --cov-branch
 
-For ``v0.1.2``, the full test suite (408 tests) passes on an RTX 5090 with **82.98%** combined
-coverage (85.57% statements, 69.14% branches). The CPU test subset (194 passed, 21 GPU-only
-regression tests skipped automatically) reaches **32.48%** combined coverage (32.55% statements,
-32.07% branches); the difference comes mainly from ``splatax.pallas`` and ``splatax.kernels``
-(60.6% of all statements), whose kernels run only on a GPU. Every
+For ``v0.1.7.1``, the full test suite (483 tests) passes on an RTX 5090 with **87.35%** combined
+coverage (89.20% statements, 77.67% branches). The CPU test subset (223 passed, 21 GPU-only
+regression tests skipped automatically) reaches **32.78%** combined coverage (32.47% statements,
+34.43% branches); the difference comes mainly from ``splatax.pallas`` and ``splatax.kernels``
+(65.3% of all statements), whose kernels run only on a GPU. Every
 `GitHub Actions CI <https://github.com/imgengineer/splatax/actions/workflows/ci.yml>`_ run reports
 the CPU coverage for Python 3.12 and 3.13 in the job summary and uploads ``coverage.xml`` and an
 HTML report as artifacts.

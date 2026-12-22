@@ -16,16 +16,18 @@ Thank you for your interest in contributing to `splatax`. Contributions of bug r
 ```bash
 git clone https://github.com/imgengineer/splatax.git
 cd splatax
-uv sync --group dev --group docs
+uv sync --extra cute --group dev --group docs
 # Optional: NVIDIA NCore v4 dataset dependencies
-uv sync --extra ncore --group dev --group docs
+uv sync --extra cute --extra ncore --group dev --group docs
 ```
+
+CUDA 13 needs NVIDIA driver 580 or newer. The `cute` extra installs `nvidia-cutlass-dsl` (proprietary NVIDIA license) for the CuTe DSL backend. The GPU tests need it, because they check the Pallas and CuTe kernels against each other.
 
 ### CPU-Only Linux (No Proprietary CUDA Dependencies)
 
 ```bash
 uv venv --python 3.12
-uv pip install chex flax grain jax optax orbax-checkpoint pillow plyfile scipy viser pytest pytest-cov ruff
+uv pip install chex flax grain "jax>=0.12.1,<0.12.2" optax orbax-checkpoint pillow plyfile scipy viser pytest pytest-cov ruff
 uv pip install --no-deps -e .
 ```
 
@@ -37,8 +39,8 @@ The source tree lives under `src/splatax/`:
 
 | Package / Module | Responsibility |
 | :--- | :--- |
-| `rendering.py`, `cuda.py` | Public functional rendering APIs (3DGS, 2DGS, 3DGUT / Eval3D, spinning LiDAR, sparse queries, distributed rendering) and `gsplat.cuda`-compatible wrappers. |
-| `_ops.py` | Backend dispatch layer enforcing mutually exclusive selection under `SPLATAX_BACKEND=auto` (`pallas` on `sm_90+`, `cute` on pre-Hopper NVIDIA GPUs, `jax` on CPU or `float64`). No cross-GPU per-operator fallback is allowed. |
+| `rendering.py`, `cuda/` | Public functional rendering APIs (3DGS, 2DGS, 3DGUT / Eval3D, spinning LiDAR, sparse queries, distributed rendering) and `gsplat.cuda`-compatible wrappers. |
+| `_ops/` | Backend dispatch layer enforcing mutually exclusive selection under `SPLATAX_BACKEND=auto` (`pallas` on `sm_90+`, `cute` on pre-Hopper NVIDIA GPUs, `jax` on CPU or `float64`). No cross-GPU per-operator fallback is allowed. |
 | `_impl/` | Portable Pure JAX reference implementations for CPU, `float64`, and unsupported GPU parameter regimes (such as `tile_size > 16`). |
 | `pallas/` | Standalone Pallas Mosaic GPU backend (`jax.experimental.pallas.mosaic_gpu`) targeting Hopper / Blackwell (`sm_90+`) GPUs. |
 | `kernels/` | Standalone NVIDIA CUTLASS CuTe DSL backend targeting pre-Hopper NVIDIA GPUs. |
@@ -49,7 +51,7 @@ The source tree lives under `src/splatax/`:
 ### Adding or Modifying an Operator
 
 1. Implement the reference forward pass (and `jax.custom_vjp` when needed) in `src/splatax/_impl/`.
-2. Maintain backend parity: add matching GPU implementations in both `src/splatax/pallas/` and `src/splatax/kernels/` (plus dispatch wiring in `src/splatax/_ops.py`) so `auto` never falls back from one GPU backend to the other.
+2. Maintain backend parity: add matching GPU implementations in both `src/splatax/pallas/` and `src/splatax/kernels/` (plus dispatch wiring in `src/splatax/_ops/`) so `auto` never falls back from one GPU backend to the other.
 3. Preserve `@jax.jit` compatibility with static shapes. If an operation depends on dynamic intermediate counts (such as tile intersections), report overflow explicitly rather than truncating silently; reject traced `packed=True` calls with a clear `ValueError`.
 4. Add unit tests verifying forward/backward parity against the Pure JAX reference (and `float64` finite differences where applicable), as well as `jax.vmap` / `shard_map(check_vma=True)` compatibility where supported.
 5. Export public symbols in `__all__` with accurate NumPy/Google-style docstrings and register them in both `docs/source/apis/` and `docs/source_en/apis/` (enforced by `tests/test_api_docs_coverage.py`).
@@ -90,6 +92,17 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 JAX_PLATFORMS=cpu uv run pytest tests/test_api_docs_coverage.py -q
 ```
 
+### GPU Tests
+
+GitHub Actions has no GPU, so CI runs only the CPU subset. That subset covers about a third of the code, because the kernels in `splatax.pallas` and `splatax.kernels` run only on a GPU. The full test suite is therefore run by hand on an NVIDIA RTX 5090 before every release:
+
+```bash
+uv sync --extra cute --group dev
+XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-branch
+```
+
+A version is tagged only after every test passes. The number of tests and the coverage of that run go into the README and the [test documentation](https://imgengineer.github.io/splatax/en/tests/tests.html). If a pull request changes GPU code, run the same command and state the GPU model and the result in the pull request.
+
 ## Building Documentation
 
 The online documentation is published automatically to GitHub Pages in Simplified Chinese (default) and English from `docs/source/` and `docs/source_en/`. Both builds must succeed with warnings treated as errors:
@@ -107,7 +120,7 @@ uv lock --check
 uv build
 
 # Create a clean archival source tarball from a release tag (no .git or untracked files)
-git archive --format=tar.gz --prefix=splatax-0.1.2/ v0.1.2 -o splatax-0.1.2.tar.gz
+git archive --format=tar.gz --prefix=splatax-0.1.7.1/ v0.1.7.1 -o splatax-0.1.7.1.tar.gz
 ```
 
 ## Pull Request Process

@@ -14,6 +14,6 @@ Inria 兼容封装函数
 迁移至 ``splatax`` 的收益
 -------------------------
 
-* **峰值显存最高降低 66.0%**：在 Mip-NeRF 360 默认 30k 步评测中，``splatax v0.1.7`` 的平均峰值显存为 **3.05 GB**，较同一 GPU 上的 ``gsplat 1.6.0``\ （4.61 GB）降低 **33.9%**，较 Inria 3DGS\ （8.95 GB）降低 **66.0%**\ （详见 :doc:`../tests/eval`）。
+* **峰值显存最高降低 65.7%**：在 Mip-NeRF 360 默认 30k 步评测中，``splatax v0.1.7`` 的平均峰值显存为 **3.07 GB**，较同一 GPU 上的 ``gsplat 1.6.0``\ （4.61 GB）降低 **33.3%**，较 Inria 3DGS\ （8.95 GB）降低 **65.7%**\ （详见 :doc:`../tests/eval`）。
 * **纯 Python + JAX 端到端栈**：无需编译 C++ / NVCC 扩展；Pallas Mosaic GPU（Hopper / Blackwell ``sm_90+`` 上自动启用）与 NVIDIA CUTLASS CuTe DSL（Hopper 之前的 NVIDIA GPU 上自动启用）各自提供完整、独立的算子集，并配套纯 JAX 的 CPU / ``float64`` 参考后端。
 * **更丰富的原生特性**：内置批量多相机渲染、稀疏打包相交、N 维特征渲染、3DGS-MCMC、AbsGS、Mip-Splatting 抗锯齿、3DGUT 畸变 / 卷帘快门相机、旋转式激光雷达以及多卡分布式渲染。

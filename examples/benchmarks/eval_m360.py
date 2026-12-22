@@ -706,7 +706,9 @@ def run_train(
     post_prune_every: int = 0,
     post_prune_stop_iter: int = 0,
     post_prune_opa: float = 0.015,
+    stop_step: int | None = None,
 ) -> dict[str, Any]:
+    """Train one scene; ``stop_step`` ends it early on the unchanged ``max_steps`` schedule."""
     import jax
     import jax.numpy as jnp
 
@@ -743,7 +745,7 @@ def run_train(
     loader = train_ds.to_grain_dataloader(
         shuffle=True,
         seed=seed,
-        steps=max_steps,
+        steps=stop_step or max_steps,
         cache_images=cache_images,
         pin_memory=True,
         worker_count=num_workers,

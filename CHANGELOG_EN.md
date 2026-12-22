@@ -8,8 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.7.1] - 2026-12-21
+
 ### Changed
+- **`nvidia-cutlass-dsl` is now optional**: The default install no longer includes it (proprietary NVIDIA license). The `cute` extra installs it for the CuTe DSL backend (`uv sync --extra cute` or `pip install -e ".[cute]"`), which GPUs older than `sm_90` and `SPLATAX_BACKEND=cute` need. If it is missing on such a GPU, `SPLATAX_BACKEND=auto` warns once and uses Pure JAX.
+- **Modular source tree** (`86df289`): `_ops.py`, `rendering.py`, `strategy/ops.py`, `training/trainer.py`, and the large Pallas and CuTe kernel modules are split into smaller files, and the largest file shrinks from 7,100 to 2,175 lines. The public API and the import paths are unchanged. Every benchmark configuration compiles to the same GPU code as in `v0.1.7`, so the `v0.1.7` benchmark results also hold for this version.
 - **Evaluation SSIM matches TorchMetrics**: `splatax.metrics.ssim`, and with it `compute_image_metrics`, `Trainer.evaluate`, `examples/benchmarks/eval_m360.py`, and the logged SSIM of `examples/simple_trainer.py`, now computes SSIM as TorchMetrics `StructuralSimilarityIndexMeasure(data_range=1.0)` does: an 11×11 Gaussian window with σ = 1.5, images padded by reflection instead of with zeros, local variances clamped at zero, and the mean over all pixels. gsplat's trainers report this SSIM, so the SSIM of the two libraries is now directly comparable. The zero-padded SSIM read 0.0004–0.004 higher on the Mip-NeRF 360 validation views, about as large as most SSIM differences between splatax and gsplat. The SSIM term of the training loss is unchanged. `tests/test_metrics_ssim.py` checks the values against TorchMetrics.
+
+### Fixed
+- **Fresh installs could not import `splatax`**: With JAX 0.12.2, released on 2026-12-21, importing `flax 0.12.12`, the latest release, raises an `ImportError`. The JAX requirement is now `>=0.12.1,<0.12.2`.
+
+### Documentation & Benchmarks
+- The `v0.1.7` numbers on the evaluation page and in the README now come from a complete 70-run suite of the `v0.1.7` tag (`ddc2179`), with SSIM computed by TorchMetrics. They previously came from the pre-release commit `445d56d`, with an SSIM that pads images with zeros.
+- Added `examples/benchmarks/warm_cache.py`, which fills the persistent JAX compilation cache before timing. The training times on the evaluation page were measured this way.
+- The installation instructions state the required NVIDIA driver (580 or newer), `CONTRIBUTING.md` describes the GPU tests run before every release, and the README and the test documentation report current test counts and coverage.
 
 ## [0.1.7] - 2026-12-17
 

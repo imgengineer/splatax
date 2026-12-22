@@ -22,7 +22,7 @@ splatax
 
 * **三层独立后端调度**\ （``@jax.jit``）：按 GPU 架构自动选择单一完整后端，不进行跨 GPU 后端的逐算子回退——**Pallas Mosaic GPU**\ （``splatax.pallas``，Hopper / Blackwell ``sm_90+`` 完整算子集）→ **CuTe DSL**\ （``splatax.kernels``，Hopper 之前 NVIDIA GPU 完整算子集）→ **纯 JAX**\ （``splatax._impl``，CPU 与 ``float64`` 参考实现）。运行时可通过环境变量 ``SPLATAX_BACKEND=auto|pallas|cute|jax`` 显式指定。
 
-* **显存与训练效率**：在同一台 NVIDIA RTX 5090（Mip-NeRF 360，7 场景 30k 步、无损 PNG）上，``splatax v0.1.7``\ （Pallas 后端，默认热编译缓存）相对 ``gsplat 1.6.0``\ （启用 ``fused-ssim`` 与 fused Adam）的 **总体加速比为 5.56×**\ （全部 70 组纯训练耗时 **1.35 h vs 7.49 h**；63 组不含 ``2dgs_reg`` 为 **1.20 h vs 6.52 h** / **5.44×**），默认 3DGS 达到 **29.17 dB PSNR / 0.878 SSIM**、耗时 **1m02s**\ （**6.40×**）、峰值显存 **3.05 GB**\ （较 ``gsplat 1.6.0`` 的 4.61 GB 降低 **33.9%**，较 Inria 3DGS 的 8.95 GB 降低 **66.0%**），2DGS 无正则化与带正则化分别降至 **1m07s**\ （**6.70×**）与 **1m16s**\ （**6.56×**，**28.72 dB**），``mcmc (3M)`` 达到 **29.97 dB / 0.895 SSIM**。完整的 140 组同一 GPU 对比见 :doc:`tests/eval`。
+* **显存与训练效率**：在同一台 NVIDIA RTX 5090（Mip-NeRF 360，7 场景 30k 步、无损 PNG）上，``splatax v0.1.7``\ （Pallas 后端，默认热编译缓存）相对 ``gsplat 1.6.0``\ （启用 ``fused-ssim`` 与 fused Adam）的 **总体加速比为 5.57×**\ （全部 70 组纯训练耗时 **1.34 h vs 7.49 h**；63 组不含 ``2dgs_reg`` 为 **1.20 h vs 6.52 h** / **5.45×**），默认 3DGS 达到 **29.21 dB PSNR / 0.878 SSIM**、耗时 **1m02s**\ （**6.40×**）、峰值显存 **3.07 GB**\ （较 ``gsplat 1.6.0`` 的 4.61 GB 降低 **33.3%**，较 Inria 3DGS 的 8.95 GB 降低 **65.7%**），2DGS 无正则化与带正则化分别降至 **1m07s**\ （**6.69×**）与 **1m16s**\ （**6.56×**，**28.70 dB**），``mcmc (3M)`` 达到 **29.97 dB / 0.894 SSIM**。完整的 140 组同一 GPU 对比见 :doc:`tests/eval`。
 
 * **零解包压缩推理（2,000–2,168 FPS 真实场景均值）**：``GaussianInferenceScene`` 与 ``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 与 CuTe DSL 上均可在 GPU 寄存器内解码 FP16 / ``32b`` / ``16b`` YCoCg SH3 比特流；在 RTX 5090 上 Mip-NeRF 360 全部 7 个真实场景 30k 检查点上，Pallas 全部 6 组推理配置均值达 **2,000–2,168 FPS**\ （单场景 ``bonsai`` 最高达 **2,925 FPS**，较 CuTe 加速 **1.23×–1.42×**）。详见 :doc:`tests/eval`、:doc:`examples/large_scale` 与 :doc:`tests/profile`。
 
@@ -31,24 +31,32 @@ splatax
 安装
 ----
 
-*splatax* 需要 **Python >= 3.12**。在配置 CUDA 13 的 Linux 环境中，使用 `uv <https://docs.astral.sh/uv/>`_ 会自动安装 ``jax[cuda13]>=0.12.1``、``nvidia-cutlass-dsl[cu13]>=4.9.0``、``flax>=0.12.12``、``grain>=0.2.19`` 与 ``orbax-checkpoint>=0.12.12``：
+*splatax* 需要 **Python >= 3.12**。在配置 CUDA 13 的 Linux 环境中，使用 `uv <https://docs.astral.sh/uv/>`_ 会自动安装 ``jax[cuda13]>=0.12.1,<0.12.2``、``flax>=0.12.12``、``grain>=0.2.19`` 与 ``orbax-checkpoint>=0.12.12``。CUDA 13 需要 580 或更新版本的 NVIDIA 驱动；GPU 测试与评测均在 RTX 5090 上进行。
+
+CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-dsl[cu13]>=4.9.0``\ （NVIDIA 专有许可）。早于 ``sm_90`` 的 GPU 以及 ``SPLATAX_BACKEND=cute`` 需要它。
+
+安装命令如下：
 
 .. code-block:: bash
 
    git clone https://github.com/imgengineer/splatax.git
    cd splatax
 
-   # 默认安装（CUDA 13 + Pallas Mosaic GPU + CuTe DSL）
+   # 默认安装（CUDA 13 + Pallas Mosaic GPU）
    uv sync
 
-   # 可选：安装 NVIDIA NCore v4 数据集支持与开发工具
-   uv sync --extra ncore --group dev
+   # 可选：附加 CuTe DSL 后端
+   uv sync --extra cute
+
+   # 可选：附加 CuTe DSL 后端、NVIDIA NCore v4 数据集支持与开发工具
+   uv sync --extra cute --extra ncore --group dev
 
 也可使用 ``pip`` 以可编辑模式安装：
 
 .. code-block:: bash
 
-   pip install -e .           # 默认安装（CUDA 13 + CuTe DSL）
+   pip install -e .           # 默认安装（CUDA 13 + Pallas Mosaic GPU）
+   pip install -e ".[cute]"   # 包含 CuTe DSL 后端
    pip install -e ".[ncore]"  # 包含 NVIDIA NCore v4 支持
 
 .. note::
@@ -57,8 +65,10 @@ splatax
 
    .. code-block:: bash
 
-      pip install chex flax grain jax optax orbax-checkpoint pillow plyfile scipy viser
+      pip install chex flax grain "jax>=0.12.1,<0.12.2" optax orbax-checkpoint pillow plyfile scipy viser
       pip install --no-deps -e .
+
+   **JAX 版本**：暂不支持 JAX 0.12.2。目前最新的 ``flax 0.12.12`` 在 JAX 0.12.2 下无法导入。
 
 快速上手
 --------
