@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -557,6 +557,127 @@ def _project_gaussians(
     )
 
 
+class _ProjectionLayout(NamedTuple):
+    """Projection indices for viewing per-Gaussian or per-camera features."""
+
+    batch_shape: tuple[int, ...]
+    cameras: int
+    gaussians: int
+    packed: bool
+    batch_ids: Array | None
+    camera_ids: Array | None
+    gaussian_ids: Array | None
+
+    def features(self, values: Array) -> Array:
+        return _normalize_feature_layout(
+            values,
+            self.batch_shape,
+            self.cameras,
+            self.gaussians,
+            self.packed,
+            self.batch_ids,
+            self.camera_ids,
+            self.gaussian_ids,
+        )
+
+    def sh_coeffs(self, values: Array | tuple[Array, Array]) -> Array | tuple[Array, Array]:
+        if not self.packed or self.gaussian_ids is None:
+            return values
+        return _gather_packed_sh(
+            values,
+            self.batch_shape,
+            self.cameras,
+            self.gaussians,
+            self.batch_ids,
+            self.camera_ids,
+            self.gaussian_ids,
+        )
+
+
+def _evaluate_colors(
+    layout: _ProjectionLayout,
+    colors: Array | tuple[Array, Array],
+    sh_degree: int | None,
+    means: Array,
+    viewmats: Array,
+    radii: Array,
+    valid_gauss: Array | None,
+    *,
+    viewmats_rs: Array | None = None,
+    skip_shN_grad: bool,
+    compute_cam_grad: bool,
+    defer_sh_bwd: bool,
+    visible_only: bool,
+    active_sh_degree: Array | None,
+    shn_v_gate: tuple[Array, Array] | None,
+) -> Array:
+    """Evaluate RGB or gather direct features in the projected layout."""
+    if sh_degree is None:
+        assert not isinstance(colors, tuple)
+        return layout.features(colors)
+    return spherical_harmonics(
+        sh_degree,
+        means,
+        viewmats,
+        layout.sh_coeffs(colors),
+        masks=valid_gauss,
+        batch_ids=layout.batch_ids,
+        camera_ids=layout.camera_ids,
+        gaussian_ids=layout.gaussian_ids,
+        viewmats_rs=viewmats_rs,
+        clamp_rgb=True,
+        _skip_shN_grad=skip_shN_grad,
+        _compute_cam_grad=compute_cam_grad,
+        _defer_bwd=defer_sh_bwd,
+        _visible_only=visible_only,
+        _radii_mask=None if layout.packed else radii,
+        _active_sh_degree=active_sh_degree,
+        _shn_v_gate=shn_v_gate,
+    )
+
+
+def _pack_sh3_inputs(
+    means: Array,
+    viewmats: Array,
+    colors: Array | tuple[Array, Array] | None,
+    sh_degree: int | None,
+    active_degree: Array | None,
+    *,
+    pallas: bool,
+    is_2dgs: bool,
+) -> tuple[Array, Array, Array, Array] | None:
+    """Defer eligible SH3 evaluation to the compact rasterizer's packing kernel."""
+    n = means.shape[-2]
+    if not (
+        sh_degree == 3
+        and isinstance(colors, tuple)
+        and colors[0].shape == (n, 1, 3)
+        and colors[1].shape == (n, 15, 3)
+        and means.dtype == colors[0].dtype == colors[1].dtype == jnp.float32
+    ):
+        return None
+    if pallas:
+        from .pallas._mgpu import _is_blackwell
+
+        if not _is_blackwell():
+            return None
+
+    def degree_array() -> Array:
+        if active_degree is None:
+            return jnp.full((1,), 3, dtype=jnp.int32)
+        return jnp.asarray(active_degree, dtype=jnp.int32).reshape(1)
+
+    # Preserve the existing StableHLO operation order and compilation cache keys.
+    # Blackwell 3DGS reshapes the degree after the three feature buffers.
+    degree = None if pallas and not is_2dgs else degree_array()
+    return (
+        means.reshape(-1),
+        viewmats.astype(jnp.float32).reshape(-1),
+        colors[1].reshape(-1),
+        degree if degree is not None else degree_array(),
+    )
+
+
 def _assemble_render_features(
     *,
     means: Array,
@@ -567,20 +688,14 @@ def _assemble_render_features(
     extra_signals: Array | None,
     extra_signals_sh_degree: int | None,
     depths: Array,
-    valid_gauss: Array,
+    valid_gauss: Array | None,
     render_mode: RenderMode,
-    batch_shape: tuple[int, ...],
-    C: int,
-    N: int,
-    effective_packed: bool,
-    batch_ids: Array | None,
-    camera_ids: Array | None,
-    gaussian_ids: Array | None,
+    layout: _ProjectionLayout,
+    radii: Array,
     skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
     defer_sh_bwd: bool = False,
     visible_only: bool = False,
-    radii: Array | None = None,
     active_sh_degree: Array | None = None,
     shn_v_gate: tuple[Array, Array] | None = None,
 ) -> tuple[Array, int, int]:
@@ -594,74 +709,45 @@ def _assemble_render_features(
     if has_color:
         if colors is None:
             raise ValueError(f"colors must be provided for render_mode={render_mode!r}")
-        if sh_degree is not None:
-            sh_coeffs: Any = (
-                _gather_packed_sh(colors, batch_shape, C, N, batch_ids, camera_ids, gaussian_ids)
-                if (effective_packed and gaussian_ids is not None)
-                else colors
-            )
-            c_eval = spherical_harmonics(
-                sh_degree,
-                means,
-                proj_viewmats,
-                sh_coeffs,
-                masks=valid_gauss,
-                batch_ids=batch_ids,
-                camera_ids=camera_ids,
-                gaussian_ids=gaussian_ids,
-                viewmats_rs=viewmats_rs,
-                clamp_rgb=True,
-                _skip_shN_grad=skip_shN_grad,
-                _compute_cam_grad=compute_cam_grad,
-                _defer_bwd=defer_sh_bwd,
-                _visible_only=visible_only,
-                _radii_mask=None if effective_packed else radii,
-                _active_sh_degree=active_sh_degree,
-                _shn_v_gate=shn_v_gate,
-            )
-        else:
-            c_eval = _normalize_feature_layout(
-                colors, batch_shape, C, N, effective_packed, batch_ids, camera_ids, gaussian_ids
-            )
+        c_eval = _evaluate_colors(
+            layout,
+            colors,
+            sh_degree,
+            means,
+            proj_viewmats,
+            radii,
+            valid_gauss,
+            viewmats_rs=viewmats_rs,
+            skip_shN_grad=skip_shN_grad,
+            compute_cam_grad=compute_cam_grad,
+            defer_sh_bwd=defer_sh_bwd,
+            visible_only=visible_only,
+            active_sh_degree=active_sh_degree,
+            shn_v_gate=shn_v_gate,
+        )
         color_dim = int(c_eval.shape[-1])
         feat_parts.append(c_eval)
 
     extra_dim = 0
     if extra_signals is not None:
         if extra_signals_sh_degree is not None:
-            ex_coeffs = (
-                _gather_packed_sh(
-                    extra_signals, batch_shape, C, N, batch_ids, camera_ids, gaussian_ids
-                )
-                if (effective_packed and gaussian_ids is not None)
-                else extra_signals
-            )
             ex_eval = (
                 spherical_harmonics(
                     extra_signals_sh_degree,
                     means,
                     proj_viewmats,
-                    ex_coeffs,
+                    layout.sh_coeffs(extra_signals),
                     masks=valid_gauss,
-                    batch_ids=batch_ids,
-                    camera_ids=camera_ids,
-                    gaussian_ids=gaussian_ids,
+                    batch_ids=layout.batch_ids,
+                    camera_ids=layout.camera_ids,
+                    gaussian_ids=layout.gaussian_ids,
                     viewmats_rs=viewmats_rs,
                     _compute_cam_grad=compute_cam_grad,
                 )
                 + 0.5
             )
         else:
-            ex_eval = _normalize_feature_layout(
-                extra_signals,
-                batch_shape,
-                C,
-                N,
-                effective_packed,
-                batch_ids,
-                camera_ids,
-                gaussian_ids,
-            )
+            ex_eval = layout.features(extra_signals)
         extra_dim = int(ex_eval.shape[-1])
         feat_parts.append(ex_eval)
 
@@ -682,49 +768,6 @@ def _pad_background(backgrounds: Array | None, total_ch: int, dtype) -> Array | 
             [bg_arr, jnp.zeros((*bg_arr.shape[:-1], pad_ch), dtype=bg_arr.dtype)], axis=-1
         )
     return bg_arr
-
-
-def _finalize_isect_meta(
-    isect_ids: Array,
-    flatten_ids: Array,
-    pair_count: Array,
-    *,
-    lazy_tail_mask: bool,
-    compact_vis: tuple[Array, Array] | None,
-    n_entries: int,
-) -> tuple[Array, Array]:
-    """Lazily restore public ``uint32`` / ``-1`` padding and uncompacted ids in ``meta``.
-
-    Under ``jax.jit``, XLA eliminates these elementwise masks whenever callers ignore
-    ``meta["isect_ids"]`` and ``meta["flatten_ids"]``.
-    """
-    n_slots = int(flatten_ids.shape[0])
-    pair_in_range: Array | None = None
-    if lazy_tail_mask and n_slots > 0:
-        pair_in_range = jnp.arange(n_slots, dtype=jnp.int32) < pair_count
-        meta_isect_ids = jnp.where(
-            pair_in_range, isect_ids.astype(jnp.uint32), jnp.uint32(0xFFFFFFFF)
-        )
-    elif lazy_tail_mask and isect_ids.dtype != jnp.uint32:
-        meta_isect_ids = isect_ids.astype(jnp.uint32)
-    else:
-        meta_isect_ids = isect_ids
-    if compact_vis is not None and n_slots > 0:
-        in_range = (
-            pair_in_range
-            if pair_in_range is not None
-            else (jnp.arange(n_slots, dtype=jnp.int32) < pair_count)
-        )
-        meta_flatten_ids = jnp.where(
-            in_range,
-            compact_vis[0][jnp.clip(flatten_ids, 0, max(n_entries - 1, 0))],
-            jnp.int32(-1),
-        )
-    elif pair_in_range is not None:
-        meta_flatten_ids = jnp.where(pair_in_range, flatten_ids, jnp.int32(-1))
-    else:
-        meta_flatten_ids = flatten_ids
-    return meta_isect_ids, meta_flatten_ids
 
 
 def _slice_rendered_outputs(

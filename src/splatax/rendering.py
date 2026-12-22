@@ -23,11 +23,7 @@ from ._cameras import (
 )
 from ._lidar import RowOffsetStructuredSpinningLidarModelParametersExt
 from ._ops import (
-    _use_cute,
     _use_pallas,
-    isect_offset_encode,
-    isect_tiles,
-    isect_tiles_lidar,
     rasterize_to_pixels,
     rasterize_to_pixels_eval3d_extra,
 )
@@ -39,11 +35,12 @@ from ._rendering_common import (
     RendererConfig_ParallelBatch,
     RenderMode,
     _assemble_render_features,
-    _finalize_isect_meta,
     _gather_packed_sh as _gather_packed_sh,
     _normalize_feature_layout as _normalize_feature_layout,
+    _pack_sh3_inputs,
     _pad_background,
     _project_gaussians,
+    _ProjectionLayout,
     _resolve_distributed_axis,
     _scatter_distributed_dense,
     _slice_rendered_outputs,
@@ -57,6 +54,7 @@ from ._rendering_common import (
     render_mode_has_only_color,
     render_mode_has_only_depth_channel,
 )
+from ._rendering_tiles import _intersect_tiles, _tile_backend, _TileGrid
 from .profile import capture_inputs
 from .trace import trace_function
 
@@ -185,7 +183,15 @@ def rasterization(
     N = int(means.shape[-2])
     local_C = int(viewmats.shape[-3])
     C = local_C
-    n_imgs = B * local_C
+    grid = (
+        _TileGrid.for_image(width, height, resolved_tile_size)
+        if lidar_coeffs is None
+        else _TileGrid(
+            resolved_tile_size,
+            lidar_coeffs.tiling.n_bins_azimuth,
+            lidar_coeffs.tiling.n_bins_elevation,
+        )
+    )
     calc_comp = rasterize_mode == "antialiased"
     if deterministic:
         # A batch of scenes, 3DGUT, sparse gradients and the distributed path accumulate
@@ -224,34 +230,21 @@ def rasterization(
     compact_layout = resolved_tile_size == 16 and not (
         effective_packed or with_ut or with_eval3d or deterministic
     )
-    # The fused SH trainer supplies FP32 RGB. Only skip writes when both depth sorting
-    # and AoS packing use compact visible IDs; a dense depth sort reads every row.
-    visible_only = False
-    if _visible_only_projection and _defer_sh_bwd and compact_layout:
-        _vis_min: int | None = None
-        if _use_pallas(means.dtype):
-            from .pallas.isect import _COMPACT_VIS_IDS_MIN as _vis_min
-        elif _use_cute(means.dtype):
-            from .kernels.isect import _COMPACT_VIS_IDS_MIN as _vis_min
-
-        if _vis_min is not None:
-            visible_only = (
-                C == 1
-                and not (batch_shape or distributed or jax.config.jax_enable_x64)
-                and not (_compute_cam_grad or _has_alpha_grad)
-                and sh_degree is not None
-                and render_mode == "RGB"
-                and isinstance(colors, tuple)
-                and colors[0].shape[-1] == 3
-                and extra_signals is None
-                and channel_chunk >= 3
-                and lidar_coeffs is None
-                and not segmented
-                and max_isects is not None
-                and max_isects > 0
-                and N >= _vis_min
-                and math.ceil(width / 16) * math.ceil(height / 16) <= 1 << 24
-            )
+    projection_backend = _tile_backend(means)
+    visible_only = (
+        _visible_only_projection
+        and _defer_sh_bwd
+        and compact_layout
+        and C == 1
+        and not distributed
+        and not (_compute_cam_grad or _has_alpha_grad)
+        and render_mode == "RGB"
+        and extra_signals is None
+        and channel_chunk >= 3
+        and lidar_coeffs is None
+        and not segmented
+        and grid.visible_only(projection_backend, means, colors, sh_degree, max_isects)
+    )
 
     if not (
         visible_only
@@ -270,85 +263,40 @@ def rasterization(
     pack_sh3 = None
     if (
         visible_only
-        and sh_degree == 3
         and _shn_v_gate is None
         and _means_sh is None
-        and isinstance(colors, tuple)
-        and colors[0].shape == (N, 1, 3)
-        and colors[1].shape == (N, 15, 3)
-        and means.dtype == colors[0].dtype == colors[1].dtype == jnp.float32
+        and (projection_backend == "cute" or _active_sh_degree is not None)
     ):
-        if _use_pallas(means.dtype) and _active_sh_degree is not None:
-            from .pallas._mgpu import _is_blackwell
-
-            if _is_blackwell():
-                pack_sh3 = (
-                    means.reshape(-1),
-                    proj_viewmats.astype(jnp.float32).reshape(-1),
-                    colors[1].reshape(-1),
-                    jnp.asarray(_active_sh_degree, dtype=jnp.int32).reshape(1),
-                )
-        elif _use_cute(means.dtype):
-            act_deg_arr = (
-                jnp.asarray(_active_sh_degree, dtype=jnp.int32).reshape(1)
-                if _active_sh_degree is not None
-                else jnp.full((1,), 3, dtype=jnp.int32)
-            )
-            pack_sh3 = (
-                means.reshape(-1),
-                proj_viewmats.astype(jnp.float32).reshape(-1),
-                colors[1].reshape(-1),
-                act_deg_arr,
-            )
+        pack_sh3 = _pack_sh3_inputs(
+            means,
+            proj_viewmats,
+            colors,
+            sh_degree,
+            _active_sh_degree,
+            pallas=projection_backend == "pallas",
+            is_2dgs=False,
+        )
 
     tile_count_spec: tuple[int, int, int, bool] | None = None
-    _tc_pallas = _use_pallas(means.dtype)
-    _tc_cute = (not _tc_pallas) and _use_cute(means.dtype)
     if (
         not with_ut
         and not effective_packed
         and not distributed
         and lidar_coeffs is None
         and camera_model in ("pinhole", "ortho")
-        and (_tc_pallas or _tc_cute)
-        and not bool(jax.config.jax_enable_x64)
+        and projection_backend is not None
         and B * C * N > 0
         and means.shape[:-2] == proj_viewmats.shape[:-3] == proj_Ks.shape[:-3]
     ):
-        tw_proj = math.ceil(width / resolved_tile_size)
-        th_proj = math.ceil(height / resolved_tile_size)
-        if _tc_pallas:
-            from .pallas.isect import should_use_inline_meta_3dgs
-
-            use_inl_proj = should_use_inline_meta_3dgs(
-                B * C * N,
-                B * C,
-                tw_proj,
-                th_proj,
-                sort=True,
-                packed=False,
-                x64=False,
-                is_padded_call=(
-                    max_isects is not None
-                    or isinstance(means, jax.core.Tracer)
-                    or isinstance(viewmats, jax.core.Tracer)
-                ),
-                return_det_perm=deterministic,
-                return_compact_vis=compact_layout,
-            )
-        else:
-            from .kernels.isect import should_use_inline_meta_3dgs_cute
-
-            use_inl_proj = should_use_inline_meta_3dgs_cute(
-                B * C * N,
-                B * C,
-                tw_proj,
-                th_proj,
-                sort=True,
-                packed=False,
-                x64=False,
-            )
-        tile_count_spec = (resolved_tile_size, tw_proj, th_proj, use_inl_proj)
+        tile_count_spec = grid.projection_counts(
+            means,
+            viewmats,
+            B * C,
+            pallas=projection_backend == "pallas",
+            max_isects=max_isects,
+            compact=compact_layout,
+            deterministic=deterministic,
+        )
 
     def _project_and_assemble(
         vms,
@@ -405,9 +353,11 @@ def rasterization(
         )
         b_ids, c_ids, g_ids, cam_radii, _, cam_depths = proj[:6]
 
+        layout = _ProjectionLayout(batch_shape, n_cams, N, effective_packed, b_ids, c_ids, g_ids)
+
         # 2. Feature assembly
         if pack_sh3 is not None:
-            return proj, (cols[0].reshape(1, N, 3), 3, 0)
+            return proj, (cols[0].reshape(1, N, 3), 3, 0), layout
         feats = _assemble_render_features(
             means=(means if _means_sh is None else _means_sh),
             proj_viewmats=vms,
@@ -417,15 +367,11 @@ def rasterization(
             extra_signals=extras,
             extra_signals_sh_degree=extra_signals_sh_degree,
             depths=cam_depths,
-            valid_gauss=jnp.all(cam_radii > 0, axis=-1),
+            valid_gauss=jnp.all(cam_radii > 0, axis=-1)
+            if sh_degree is not None or extra_signals_sh_degree is not None
+            else None,
             render_mode=render_mode,
-            batch_shape=batch_shape,
-            C=n_cams,
-            N=N,
-            effective_packed=effective_packed,
-            batch_ids=b_ids,
-            camera_ids=c_ids,
-            gaussian_ids=g_ids,
+            layout=layout,
             skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
             defer_sh_bwd=_defer_sh_bwd,
@@ -434,7 +380,7 @@ def rasterization(
             active_sh_degree=_active_sh_degree,
             shn_v_gate=_shn_v_gate,
         )
-        return proj, feats
+        return proj, feats, layout
 
     if deterministic and C > 1:
         # The projection and SH backward passes add a Gaussian's gradients from the cameras of
@@ -481,15 +427,16 @@ def rasterization(
         # Packed outputs list each camera's entries in turn, as one call orders them for B == 1.
         cat_ax = 0 if effective_packed else cam_ax
         proj_out = [
-            None if p0 is None else jnp.concatenate([p[i] for p, _ in parts], axis=cat_ax)
+            None if p0 is None else jnp.concatenate([p[i] for p, _, _ in parts], axis=cat_ax)
             for i, p0 in enumerate(parts[0][0])
         ]
         if effective_packed:
-            proj_out[1] = jnp.concatenate([p[1] + c for c, (p, _) in enumerate(parts)])
-        features = jnp.concatenate([f[0] for _, f in parts], axis=cat_ax)
+            proj_out[1] = jnp.concatenate([p[1] + c for c, (p, _, _) in enumerate(parts)])
+        features = jnp.concatenate([f[0] for _, f, _ in parts], axis=cat_ax)
         color_dim, extra_dim = parts[0][1][1:]
+        layout = _ProjectionLayout(batch_shape, C, N, effective_packed, *proj_out[:3])
     else:
-        proj_out, (features, color_dim, extra_dim) = _project_and_assemble(
+        proj_out, (features, color_dim, extra_dim), layout = _project_and_assemble(
             proj_viewmats,
             proj_Ks,
             viewmats_rs,
@@ -560,63 +507,20 @@ def rasterization(
         if abs_carrier is not None:
             abs_carrier = _scatter_distributed_dense(abs_carrier, world_size, local_C, N, dist_axis)
         C = local_C
+        layout = layout._replace(cameras=local_C, gaussians=N * world_size)
 
     assert depths is not None
     bg_full = _pad_background(backgrounds, total_ch, features.dtype)
 
     # 3. Tile intersection & offset encoding
-    pair_count: Array | None = None
-    det_perm = None  # deterministic row layout of the pairs, when the isect backend provides it
-    compact_vis_3d = None  # optional (vis_order, vis_count) for compacted Pallas rasterization
-    if lidar_coeffs is not None:
-        tile_width = lidar_coeffs.tiling.n_bins_azimuth
-        tile_height = lidar_coeffs.tiling.n_bins_elevation
-        (
-            tiles_per_gauss,
-            isect_ids,
-            flatten_ids,
-            pair_count,
-            isect_required,
-            isect_overflow,
-        ) = isect_tiles_lidar(
-            lidar_coeffs,
-            jax.lax.stop_gradient(means2d),
-            radii,
-            jax.lax.stop_gradient(depths),
-            sort=True,
-            segmented=segmented,
-            packed=effective_packed,
-            n_images=n_imgs if effective_packed else None,
-            image_ids=(
-                (batch_ids * C + camera_ids)
-                if (effective_packed and batch_ids is not None and camera_ids is not None)
-                else None
-            ),
-            gaussian_ids=gaussian_ids,
-            max_isects=max_isects,
-            _return_pair_count=True,
-            _return_overflow=True,
-        )
-        can_skip_tail = False
-    else:
-        tile_width = math.ceil(width / resolved_tile_size)
-        tile_height = math.ceil(height / resolved_tile_size)
-        use_pallas_3d = (
-            _use_pallas(features.dtype)
-            and _use_pallas(depths.dtype)
-            and not bool(jax.config.jax_enable_x64)
-        )
-        use_cute_3d = (
-            (not use_pallas_3d)
-            and _use_cute(features.dtype)
-            and _use_cute(depths.dtype)
-            and not bool(jax.config.jax_enable_x64)
-        )
+    can_skip_tail = can_compact_3d = False
+    isect_ell_m2d = isect_con = isect_opa = None
+    if lidar_coeffs is None:
+        backend = _tile_backend(features, depths)
         can_skip_tail = (
-            (use_pallas_3d or use_cute_3d)
-            and resolved_tile_size <= 16
+            backend is not None
+            and grid.size <= 16
             and min(total_ch, channel_chunk) <= 64
-            and not bool(jax.config.jax_enable_x64)
             and (not with_eval3d or N > 0)
         )
         can_compact_3d = (
@@ -624,8 +528,8 @@ def rasterization(
             and compact_layout
             and total_ch <= channel_chunk
             and (
-                (use_pallas_3d and total_ch in (1, 3, 5, 6, 7))
-                or (use_cute_3d and total_ch in (3, 4))
+                (backend == "pallas" and total_ch in (1, 3, 5, 6, 7))
+                or (backend == "cute" and total_ch in (3, 4))
             )
         )
         use_ut_pinhole_ell = (
@@ -643,12 +547,10 @@ def rasterization(
             and rolling_shutter == RollingShutterType.GLOBAL
             and viewmats_rs is None
             and rays is None
-            and not bool(jax.config.jax_enable_x64)
-            and _use_pallas(means.dtype)
+            and projection_backend == "pallas"
             and _use_pallas(depths.dtype)
             and N > 0
         )
-        isect_ell_m2d: Array | None = None
         if use_ut_pinhole_ell:
             from .pallas.isect import conics_from_3dgut_pinhole_pallas
 
@@ -662,62 +564,28 @@ def rasterization(
                 radii,
                 jax.lax.stop_gradient(proj_opacities),
             )
-            isect_opa: Array | None = jax.lax.stop_gradient(proj_opacities)
-        elif with_ut:
-            isect_con = None
-            isect_opa = None
-        else:
+            isect_opa = jax.lax.stop_gradient(proj_opacities)
+        elif not with_ut:
             isect_con = jax.lax.stop_gradient(conics)
             isect_opa = jax.lax.stop_gradient(proj_opacities)
-        isect_res = isect_tiles(
-            jax.lax.stop_gradient(means2d),
-            radii,
-            jax.lax.stop_gradient(depths),
-            resolved_tile_size,
-            tile_width,
-            tile_height,
-            sort=True,
-            segmented=segmented,
-            packed=effective_packed,
-            n_images=n_imgs if effective_packed else None,
-            image_ids=(
-                (batch_ids * C + camera_ids)
-                if (effective_packed and batch_ids is not None and camera_ids is not None)
-                else None
-            ),
-            gaussian_ids=gaussian_ids,
-            conics=isect_con,
-            opacities=isect_opa,
-            max_isects=max_isects,
-            _skip_tail=can_skip_tail,
-            _return_pair_count=True,
-            _return_overflow=True,
-            _return_det_perm=deterministic,
-            _return_compact_vis=can_compact_3d,
-            _ell_means2d=isect_ell_m2d,
-            _precomputed_counts=(
-                (tile_counts, tile_count_spec[3])
-                if (tile_counts is not None and tile_count_spec is not None)
-                else None
-            ),
-        )
-        compact_vis_3d = None
-        if can_compact_3d:
-            *isect_res, compact_vis_3d = isect_res
-        if deterministic:
-            *isect_res, det_perm = isect_res
-        (
-            tiles_per_gauss,
-            isect_ids,
-            flatten_ids,
-            pair_count,
-            isect_required,
-            isect_overflow,
-        ) = isect_res
-
-    isect_offsets = isect_offset_encode(
-        isect_ids, n_imgs, tile_width, tile_height, _pair_count=pair_count
-    ).reshape(*batch_shape, C, tile_height, tile_width)
+    tiles = _intersect_tiles(
+        grid,
+        means2d,
+        radii,
+        depths,
+        layout=layout,
+        max_isects=max_isects,
+        segmented=segmented,
+        lidar=lidar_coeffs,
+        skip_tail=can_skip_tail,
+        deterministic=deterministic,
+        compact=can_compact_3d,
+        conics=isect_con,
+        opacities=isect_opa,
+        ellipse_means=isect_ell_m2d,
+        tile_counts=tile_counts,
+        count_spec=tile_count_spec,
+    )
 
     # 4. Chunked rasterization
     has_hit = render_mode_has_hit_distance(render_mode)
@@ -743,8 +611,8 @@ def rasterization(
                 width,
                 height,
                 resolved_tile_size,
-                isect_offsets,
-                flatten_ids,
+                tiles.offsets,
+                tiles.flatten_ids,
                 backgrounds=bg_chunk,
                 camera_model=camera_model,
                 ut_params=ut_params,
@@ -761,7 +629,7 @@ def rasterization(
                 return_normals=return_normals and (chunk_idx == 0),
                 renderer_config=rc_type,
                 return_last_ids=False,
-                _pair_count=pair_count,
+                _pair_count=tiles.pair_count,
                 _compute_cam_grad=_compute_cam_grad,
             )
             if chunk_idx == 0 and return_normals:
@@ -778,17 +646,17 @@ def rasterization(
                 width,
                 height,
                 resolved_tile_size,
-                isect_offsets,
-                flatten_ids,
+                tiles.offsets,
+                tiles.flatten_ids,
                 backgrounds=bg_chunk,
                 packed=effective_packed,
                 absgrad=absgrad,
                 absgrad_carrier=abs_carrier,
                 deterministic=deterministic,
-                _pair_count=pair_count,
+                _pair_count=tiles.pair_count,
                 _has_alpha_grad=eff_alpha_grad,
-                _det_perm=det_perm,
-                _compact_vis=compact_vis_3d,
+                _det_perm=tiles.det_perm,
+                _compact_vis=tiles.compact_vis,
                 _radii=radii,
                 _vis_words=vis_words,
                 _mask_sh_grad=visible_only,
@@ -825,14 +693,6 @@ def rasterization(
         has_extra=extra_signals is not None,
     )
 
-    meta_isect_ids, meta_flatten_ids = _finalize_isect_meta(
-        isect_ids,
-        flatten_ids,
-        pair_count,
-        lazy_tail_mask=(not _skip_isect_tail) and can_skip_tail,
-        compact_vis=compact_vis_3d,
-        n_entries=int(depths.size),
-    )
     meta: dict[str, Any] = {
         "batch_ids": batch_ids,
         "camera_ids": camera_ids,
@@ -842,25 +702,23 @@ def rasterization(
         "depths": meta_depths,
         "conics": meta_conics,
         "opacities": meta_opacities,
-        "tile_width": tile_width,
-        "tile_height": tile_height,
-        "tiles_per_gauss": tiles_per_gauss,
-        "isect_ids": meta_isect_ids,
-        "flatten_ids": meta_flatten_ids,
-        "isect_offsets": isect_offsets,
-        "width": width,
-        "height": height,
-        "tile_size": resolved_tile_size,
-        "n_batches": B,
-        "n_cameras": meta_n_cameras,
     }
+    tiles.add_metadata(
+        meta, lazy_tail_mask=not _skip_isect_tail and can_skip_tail, n_entries=int(depths.size)
+    )
+    meta.update(
+        {
+            "width": width,
+            "height": height,
+            "tile_size": resolved_tile_size,
+            "n_batches": B,
+            "n_cameras": meta_n_cameras,
+        }
+    )
     if distributed and world_size > 1:
         meta["n_local_cameras"] = local_C
         meta["world_size"] = world_size
-    if pair_count is not None:
-        meta["pair_count"] = pair_count
-    meta["max_isects_required"] = isect_required[0]
-    meta["isect_overflow"] = isect_overflow[0]
+    tiles.add_counts(meta)
     if _projection_grad_carriers is not None:
         # The pullback checks radii before reading unmasked conics.
         meta["_projection_conics"] = conics

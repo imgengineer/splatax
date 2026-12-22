@@ -307,6 +307,49 @@ def test_multiscene_batched_packed_sh_3dgs_and_2dgs():
     np.testing.assert_allclose(np.asarray(rc2_pack), np.asarray(rc2_dense), atol=1e-4)
 
 
+@pytest.mark.parametrize("render", [rasterization, rasterization_2dgs])
+def test_packed_camera_features_and_tile_metadata_match_dense(render):
+    means, quats, scales, opacities, sh0, shN, viewmats, Ks = _make_scene_tensors(
+        B=2, C=2, N=12, sh_degree=2, seed=23
+    )
+    # Each camera has different colors. Culling a row also changes the packed IDs.
+    means = means.at[0, 0, 2].set(-1.0)
+    dc = jnp.stack([sh0, sh0 + 0.1], axis=1)
+    rest = jnp.stack([shN, -shN], axis=1)
+    background = jnp.full((2, 2, 3), 0.25)
+
+    def loss(colors, packed):
+        out = render(
+            means,
+            quats,
+            scales,
+            opacities,
+            (colors, rest),
+            viewmats,
+            Ks,
+            33,
+            27,
+            sh_degree=2,
+            packed=packed,
+            render_mode="RGB+ED",
+            backgrounds=background,
+            max_isects=320,
+        )
+        return out[0][..., :3].sum(), (out[0], out[1], out[-1])
+
+    (_, (rgbd, alpha, meta)), grad = jax.value_and_grad(loss, has_aux=True)(dc, True)
+    (_, (ref, ref_alpha, ref_meta)), ref_grad = jax.value_and_grad(loss, has_aux=True)(dc, False)
+    np.testing.assert_allclose(rgbd, ref, atol=1e-4)
+    np.testing.assert_allclose(alpha, ref_alpha, atol=1e-5)
+    np.testing.assert_allclose(grad, ref_grad, rtol=1e-4, atol=1e-4)
+    assert meta["isect_offsets"].shape == (2, 2, 2, 3)
+    for key in ("isect_offsets", "isect_ids", "pair_count", "max_isects_required"):
+        np.testing.assert_array_equal(meta[key], ref_meta[key])
+    count = int(meta["pair_count"][0])
+    assert not bool(meta["isect_overflow"]) and 0 < count < 320
+    assert jnp.all(meta["flatten_ids"][count:] == -1)
+
+
 def test_chunked_absgrad_accumulates_all_chunks():
     means, quats, scales, opacities, _, _, viewmats, Ks = _make_scene_tensors(
         B=1, C=1, N=12, sh_degree=0, seed=31

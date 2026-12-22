@@ -16,24 +16,22 @@ from jax import Array
 
 from ._constants import FILTER_INV_SQUARE_2DGS
 from ._ops import (
-    _use_cute,
     _use_pallas,
     fully_fused_projection_2dgs,
-    isect_offset_encode,
-    isect_tiles,
     rasterize_to_pixels_2dgs,
-    spherical_harmonics,
 )
 from ._rendering_common import (
     RenderMode,
     _analytic_inv_4x4,
-    _finalize_isect_meta,
-    _gather_packed_sh,
-    _normalize_feature_layout,
+    _evaluate_colors,
+    _pack_sh3_inputs,
+    _pad_background,
+    _ProjectionLayout,
     render_mode_has_color,
     render_mode_has_depth,
     render_mode_has_expected_depth,
 )
+from ._rendering_tiles import _intersect_tiles, _tile_backend, _TileGrid
 from .utils import depth_to_normal, depth_to_normal_cam
 
 
@@ -94,7 +92,6 @@ def rasterization_2dgs(
 
     has_color = render_mode_has_color(render_mode)
     has_depth = render_mode_has_depth(render_mode)
-    has_exp_depth = render_mode_has_expected_depth(render_mode)
     if distloss and not has_depth:
         raise ValueError("distloss=True requires a depth render_mode (D, ED, RGB+D, RGB+ED)")
 
@@ -102,88 +99,49 @@ def rasterization_2dgs(
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
     C = int(viewmats.shape[-3])
-    n_imgs = B * C
+    grid = _TileGrid.for_image(width, height, tile_size)
 
+    projection_backend = _tile_backend(means, opacities) if not packed and N > 0 else None
     want_fused_ell_2d = (
-        (not packed)
-        and N > 0
-        and (
-            (_use_pallas(means.dtype) and _use_pallas(opacities.dtype))
-            or (_use_cute(means.dtype) and _use_cute(opacities.dtype))
-        )
-        and not bool(jax.config.jax_enable_x64)
+        projection_backend is not None
         and means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
         and quats.shape[:-2] == means.shape[:-2]
         and scales.shape[:-2] == means.shape[:-2]
         and opacities.shape == (*batch_shape, N)
     )
-    # Fused trainer only. Tile counting gates by radii and, from _COMPACT_VIS_IDS_MIN rows on,
-    # depth sorting and AoS packing use compact visible IDs, so the culled rows of the
-    # projection and SH outputs (and of their gradients) are never read: skip writing them, and
-    # give the zero fill, projection backward and Adam tail 32-row visibility words, not radii.
-    vis_only_2d = False
-    if _visible_only_projection and want_fused_ell_2d and _defer_sh_bwd:
-        if _use_pallas(means.dtype):
-            from .pallas.isect import _COMPACT_VIS_IDS_MIN as _vis_min_2d
-        else:
-            from .kernels.isect import _COMPACT_VIS_IDS_MIN as _vis_min_2d
-
-        vis_only_2d = bool(
-            C == 1
-            and not batch_shape
-            and not _compute_cam_grad
-            and tile_size == 16
-            and sh_degree is not None
-            and render_mode in ("RGB", "RGB+D", "RGB+ED")
-            and isinstance(colors, tuple)
-            and colors[0].shape[-1] == 3
-            and max_isects is not None
-            and max_isects > 0
-            and N >= _vis_min_2d
-            and math.ceil(width / 16) * math.ceil(height / 16) <= 1 << 24
-        )
+    vis_only_2d = (
+        _visible_only_projection
+        and want_fused_ell_2d
+        and _defer_sh_bwd
+        and C == 1
+        and not _compute_cam_grad
+        and render_mode in ("RGB", "RGB+D", "RGB+ED")
+        and grid.visible_only(projection_backend, means, colors, sh_degree, max_isects)
+    )
     defer_act_2d = bool(
         _defer_activation_bwd
         and want_fused_ell_2d
         and C == 1
         and not batch_shape
-        and _use_pallas(means.dtype)
+        and projection_backend == "pallas"
     )
     tile_count_spec_2d: tuple[int, int, int, bool] | None = None
-    if want_fused_ell_2d and _use_pallas(means.dtype) and tile_size <= 16:
-        from .pallas.isect import should_use_inline_meta_3dgs
-
-        tw_2d_p = math.ceil(width / tile_size)
-        th_2d_p = math.ceil(height / tile_size)
-        is_pad_2d_p = (
-            max_isects is not None
-            or isinstance(means, jax.core.Tracer)
-            or isinstance(viewmats, jax.core.Tracer)
-        )
+    if want_fused_ell_2d and projection_backend == "pallas" and tile_size <= 16:
         c_dim_2d_est = (
             0
             if not has_color
             else int(colors[0].shape[-1] if isinstance(colors, tuple) else colors.shape[-1])
         )
         feat_cdim_2d_est = c_dim_2d_est + (1 if has_depth else 0)
-        can_cmp_2d_est = (
-            is_pad_2d_p and (not packed) and tile_size == 16 and feat_cdim_2d_est in (2, 3, 4)
-        )
-        use_inl_2d = should_use_inline_meta_3dgs(
-            B * C * N,
+        tile_count_spec_2d = grid.projection_counts(
+            means,
+            viewmats,
             B * C,
-            tw_2d_p,
-            th_2d_p,
-            sort=True,
-            packed=False,
-            x64=False,
-            use_accutile=True,
-            has_lp=True,
-            is_padded_call=is_pad_2d_p,
-            return_det_perm=False,
-            return_compact_vis=can_cmp_2d_est,
+            pallas=True,
+            max_isects=max_isects,
+            compact=tile_size == 16 and feat_cdim_2d_est in (2, 3, 4),
+            low_pass=True,
         )
-        tile_count_spec_2d = (tile_size, tw_2d_p, th_2d_p, use_inl_2d)
     proj_out = fully_fused_projection_2dgs(
         means,
         quats,
@@ -215,48 +173,23 @@ def rasterization_2dgs(
     tile_counts_2d: Array | None = None
     if tile_count_spec_2d is not None:
         *proj_out, tile_counts_2d = proj_out
-    fused_ell_m2d_2d: Array | None = None
-    fused_ell_con_2d: Array | None = None
+    # Packed projections prefix their row indices. The dense GPU path can append
+    # ellipse data and already activated opacities after the same five outputs.
     if packed:
-        (
-            batch_ids,
-            camera_ids,
-            gaussian_ids,
-            _indptr,
-            radii,
-            means2d,
-            depths,
-            ray_transforms,
-            normals,
-        ) = proj_out
-        proj_opacities = opacities.reshape(B, N)[batch_ids, gaussian_ids]
+        batch_ids, camera_ids, gaussian_ids, _indptr, *proj_out = proj_out
     else:
         batch_ids = camera_ids = gaussian_ids = None
-        if defer_act_2d:
-            (
-                radii,
-                means2d,
-                depths,
-                ray_transforms,
-                normals,
-                fused_ell_m2d_2d,
-                fused_ell_con_2d,
-                proj_opacities,
-            ) = proj_out
-        elif want_fused_ell_2d:
-            (
-                radii,
-                means2d,
-                depths,
-                ray_transforms,
-                normals,
-                fused_ell_m2d_2d,
-                fused_ell_con_2d,
-            ) = proj_out
-            proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
-        else:
-            radii, means2d, depths, ray_transforms, normals = proj_out
-            proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
+    if defer_act_2d:
+        *proj_out, proj_opacities = proj_out
+    elif packed:
+        proj_opacities = opacities.reshape(B, N)[batch_ids, gaussian_ids]
+    else:
+        proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
+    if want_fused_ell_2d:
+        *proj_out, ellipse_means, ellipse_conics = proj_out
+    else:
+        ellipse_means = ellipse_conics = None
+    radii, means2d, depths, ray_transforms, normals = proj_out
 
     proj_2d_state: tuple[Array, Array] | None = None
     if (
@@ -264,8 +197,6 @@ def rasterization_2dgs(
         and len(_projection_grad_carriers) == 5
         and vis_only_2d
         and defer_act_2d
-        and not packed
-        and _use_pallas(means.dtype)
     ):
         proj_2d_state = (jax.lax.stop_gradient(ray_transforms), jax.lax.stop_gradient(means2d))
         means2d = jax.lax.stop_gradient(means2d) + _projection_grad_carriers[0]
@@ -282,137 +213,71 @@ def rasterization_2dgs(
             else jax.lax.stop_gradient(normals)
         )
 
-    if gradient_2dgs_carrier is not None:
-        densify = (
-            gradient_2dgs_carrier.reshape(B, C, N, 2)[batch_ids, camera_ids, gaussian_ids]
-            if (
-                packed
-                and batch_ids is not None
-                and camera_ids is not None
-                and gaussian_ids is not None
-            )
-            else gradient_2dgs_carrier
-        )
-    else:
+    if gradient_2dgs_carrier is None:
         densify = jnp.zeros_like(means2d)
+    elif packed:
+        densify = gradient_2dgs_carrier.reshape(B, C, N, 2)[batch_ids, camera_ids, gaussian_ids]
+    else:
+        densify = gradient_2dgs_carrier
 
-    valid_gauss = jnp.all(radii > 0, axis=-1)
-    pack_sh3_2d: tuple[Array, Array, Array, Array] | None = None
-    mask_sh_grad_2d = False
-    if (
+    layout = _ProjectionLayout(batch_shape, C, N, packed, batch_ids, camera_ids, gaussian_ids)
+    valid_gauss = jnp.all(radii > 0, axis=-1) if sh_degree is not None else None
+    mask_sh_grad_2d = (
         vis_only_2d
         and has_color
         and sh_degree is not None
-        and _use_pallas(means.dtype)
+        and projection_backend == "pallas"
         and _use_pallas(depths.dtype)
-        and not bool(jax.config.jax_enable_x64)
-    ):
-        mask_sh_grad_2d = True
-        if (
-            sh_degree == 3
-            and _shn_v_gate is None
-            and _means_sh is None
-            and isinstance(colors, tuple)
-            and colors[0].shape == (N, 1, 3)
-            and colors[1].shape == (N, 15, 3)
-            and means.dtype == colors[0].dtype == colors[1].dtype == jnp.float32
-        ):
-            from .pallas._mgpu import _is_blackwell
-
-            if _is_blackwell():
-                act_deg_arr = (
-                    jnp.asarray(_active_sh_degree, dtype=jnp.int32).reshape(1)
-                    if _active_sh_degree is not None
-                    else jnp.full((1,), 3, dtype=jnp.int32)
-                )
-                pack_sh3_2d = (
-                    means.reshape(-1),
-                    viewmats.astype(jnp.float32).reshape(-1),
-                    colors[1].reshape(-1),
-                    act_deg_arr,
-                )
+    )
+    pack_sh3_2d = None
+    if mask_sh_grad_2d and _shn_v_gate is None and _means_sh is None:
+        pack_sh3_2d = _pack_sh3_inputs(
+            means,
+            viewmats,
+            colors,
+            sh_degree,
+            _active_sh_degree,
+            pallas=True,
+            is_2dgs=True,
+        )
     if pack_sh3_2d is not None:
         assert isinstance(colors, tuple)
         c_eval = colors[0].reshape(1, N, 3)
-    elif sh_degree is not None:
-        sh_coeffs_2d: Any = (
-            _gather_packed_sh(colors, batch_shape, C, N, batch_ids, camera_ids, gaussian_ids)
-            if (packed and gaussian_ids is not None)
-            else colors
-        )
-        c_eval = spherical_harmonics(
+    else:
+        c_eval = _evaluate_colors(
+            layout,
+            colors,
             sh_degree,
             means if _means_sh is None else _means_sh,
             viewmats,
-            sh_coeffs_2d,
-            masks=valid_gauss,
-            batch_ids=batch_ids,
-            camera_ids=camera_ids,
-            gaussian_ids=gaussian_ids,
-            clamp_rgb=True,
-            _skip_shN_grad=_skip_shN_grad,
-            _compute_cam_grad=_compute_cam_grad,
-            _defer_bwd=_defer_sh_bwd,
-            _visible_only=vis_only_2d,
-            _radii_mask=None if packed else radii,
-            _active_sh_degree=_active_sh_degree,
-            _shn_v_gate=_shn_v_gate,
-        )
-    else:
-        c_eval = _normalize_feature_layout(
-            colors, batch_shape, C, N, packed, batch_ids, camera_ids, gaussian_ids
+            radii,
+            valid_gauss,
+            skip_shN_grad=_skip_shN_grad,
+            compute_cam_grad=_compute_cam_grad,
+            defer_sh_bwd=_defer_sh_bwd,
+            visible_only=vis_only_2d,
+            active_sh_degree=_active_sh_degree,
+            shn_v_gate=_shn_v_gate,
         )
 
     # With color and depth, the rasterizer renders depth as one more channel after the colors.
     # It takes the depth values separately so the concatenated features (and the split of their
     # gradient) need not be materialized.
-    depth_feature: Array | None = None
-    if has_color and has_depth:
-        features = c_eval
-        depth_feature = depths
-    elif has_depth:
-        features = depths[..., None]
-    else:
-        features = c_eval
+    features = depths[..., None] if has_depth and not has_color else c_eval
+    depth_feature = depths if has_color and has_depth else None
 
-    tile_width = math.ceil(width / tile_size)
-    tile_height = math.ceil(height / tile_size)
     feat_cdim_2d = int(features.shape[-1]) + (0 if depth_feature is None else 1)
-    use_pallas_2d = (
-        _use_pallas(features.dtype)
-        and _use_pallas(depths.dtype)
-        and not bool(jax.config.jax_enable_x64)
-    )
-    use_cute_2d = (
-        _use_cute(features.dtype)
-        and _use_cute(depths.dtype)
-        and not bool(jax.config.jax_enable_x64)
-    )
-    can_skip_tail_2d = (
-        (use_pallas_2d or use_cute_2d)
-        and tile_size <= 16
-        and feat_cdim_2d <= 64
-        and not bool(jax.config.jax_enable_x64)
-    )
+    backend = _tile_backend(features, depths)
+    can_skip_tail_2d = backend is not None and tile_size <= 16 and feat_cdim_2d <= 64
     lp_inv_sq_2d: float | None = None
-    if (use_pallas_2d or use_cute_2d) and int(depths.size) > 0:
+    if backend is not None and int(depths.size) > 0:
         lp_inv_sq_2d = float(FILTER_INV_SQUARE_2DGS)
-        if fused_ell_m2d_2d is not None and fused_ell_con_2d is not None:
-            isect_ell_m2d_2d, isect_con_2d = fused_ell_m2d_2d, fused_ell_con_2d
-        elif use_pallas_2d:
-            from .pallas.isect import conics_from_2dgs_pallas
-
-            isect_ell_m2d_2d, isect_con_2d = conics_from_2dgs_pallas(
-                jax.lax.stop_gradient(means2d),
-                radii,
-                jax.lax.stop_gradient(ray_transforms),
-                jax.lax.stop_gradient(proj_opacities),
-                include_lp_pad=False,
-            )
-        else:
-            from .kernels.projection_2dgs import conics_from_2dgs_cute
-
-            isect_ell_m2d_2d, isect_con_2d = conics_from_2dgs_cute(
+        if ellipse_means is None or ellipse_conics is None:
+            if backend == "pallas":
+                from .pallas.isect import conics_from_2dgs_pallas as build_conics
+            else:
+                from .kernels.projection_2dgs import conics_from_2dgs_cute as build_conics
+            ellipse_means, ellipse_conics = build_conics(
                 jax.lax.stop_gradient(means2d),
                 radii,
                 jax.lax.stop_gradient(ray_transforms),
@@ -421,69 +286,31 @@ def rasterization_2dgs(
             )
         isect_opa_2d: Array | None = jax.lax.stop_gradient(proj_opacities)
     else:
-        isect_ell_m2d_2d = None
-        isect_con_2d = None
+        ellipse_means = None
+        ellipse_conics = None
         isect_opa_2d = None
     can_compact_2d = (
-        can_skip_tail_2d
-        and (use_pallas_2d or use_cute_2d)
-        and (not packed)
-        and tile_size == 16
-        and feat_cdim_2d in (2, 3, 4)
+        can_skip_tail_2d and (not packed) and tile_size == 16 and feat_cdim_2d in (2, 3, 4)
     )
     assert can_compact_2d or not vis_only_2d
-    isect_res_2d = isect_tiles(
-        jax.lax.stop_gradient(means2d),
+    tiles = _intersect_tiles(
+        grid,
+        means2d,
         radii,
-        jax.lax.stop_gradient(depths),
-        tile_size,
-        tile_width,
-        tile_height,
-        sort=True,
-        packed=packed,
-        n_images=n_imgs if packed else None,
-        image_ids=(batch_ids * C + camera_ids) if packed else None,
-        gaussian_ids=gaussian_ids,
-        conics=isect_con_2d,
-        opacities=isect_opa_2d,
+        depths,
+        layout=layout,
         max_isects=max_isects,
-        _skip_tail=can_skip_tail_2d,
-        _return_pair_count=True,
-        _return_overflow=True,
-        _return_compact_vis=can_compact_2d,
-        _ell_means2d=isect_ell_m2d_2d,
-        _lp_filter_inv_sq=lp_inv_sq_2d,
-        _precomputed_counts=(
-            (tile_counts_2d, tile_count_spec_2d[3])
-            if (tile_counts_2d is not None and tile_count_spec_2d is not None)
-            else None
-        ),
+        skip_tail=can_skip_tail_2d,
+        compact=can_compact_2d,
+        conics=ellipse_conics,
+        opacities=isect_opa_2d,
+        ellipse_means=ellipse_means,
+        low_pass_inv_sq=lp_inv_sq_2d,
+        tile_counts=tile_counts_2d,
+        count_spec=tile_count_spec_2d,
     )
-    compact_vis_2d = None
-    if can_compact_2d:
-        *isect_res_2d, compact_vis_2d = isect_res_2d
-    (
-        tiles_per_gauss,
-        isect_ids,
-        flatten_ids,
-        pair_count_2d,
-        isect_required,
-        isect_overflow,
-    ) = isect_res_2d
-    isect_offsets = isect_offset_encode(
-        isect_ids, n_imgs, tile_width, tile_height, _pair_count=pair_count_2d
-    ).reshape(*batch_shape, C, tile_height, tile_width)
 
-    bg_full = None
-    if backgrounds is not None:
-        bg_arr = jnp.asarray(backgrounds, dtype=features.dtype)
-        if bg_arr.shape[-1] < feat_cdim_2d:
-            pad_ch = feat_cdim_2d - bg_arr.shape[-1]
-            bg_full = jnp.concatenate(
-                [bg_arr, jnp.zeros((*bg_arr.shape[:-1], pad_ch), dtype=bg_arr.dtype)], axis=-1
-            )
-        else:
-            bg_full = bg_arr
+    bg_full = _pad_background(backgrounds, feat_cdim_2d, features.dtype)
 
     (
         render_colors,
@@ -501,14 +328,14 @@ def rasterization_2dgs(
         width,
         height,
         tile_size,
-        isect_offsets,
-        flatten_ids,
+        tiles.offsets,
+        tiles.flatten_ids,
         backgrounds=bg_full,
         packed=packed,
         absgrad=absgrad,
         distloss=distloss,
-        _pair_count=pair_count_2d,
-        _compact_vis=compact_vis_2d,
+        _pair_count=tiles.pair_count,
+        _compact_vis=tiles.compact_vis,
         _radii=radii,
         _skip_invisible_zero=bool(
             _defer_sh_bwd
@@ -526,10 +353,84 @@ def rasterization_2dgs(
         _pack_sh3=pack_sh3_2d,
     )
 
+    render_colors, render_normals, render_normals_from_depth = _finish_geometry(
+        render_colors,
+        render_alphas,
+        render_normals_cam,
+        render_median,
+        viewmats,
+        Ks,
+        render_mode=render_mode,
+        depth_mode=depth_mode,
+        camera_space=_camera_space_normals,
+        skip_depth_normal=_skip_depth_normal,
+        pallas=backend == "pallas",
+    )
+
+    meta: dict[str, Any] = {
+        "camera_ids": camera_ids,
+        "gaussian_ids": gaussian_ids,
+        "radii": radii,
+        "means2d": means2d,
+        "depths": depths,
+        "ray_transforms": ray_transforms,
+        "opacities": proj_opacities,
+        "normals": normals,
+    }
+    tiles.add_metadata(
+        meta, lazy_tail_mask=not _skip_isect_tail and can_skip_tail_2d, n_entries=int(depths.size)
+    )
+    meta.update(
+        {
+            "width": width,
+            "height": height,
+            "tile_size": tile_size,
+            "n_cameras": C,
+            "render_distort": render_distort,
+            "gradient_2dgs": densify,
+        }
+    )
+    tiles.add_counts(meta)
+    if _defer_sh_bwd:
+        meta["sh_colors"] = None if mask_sh_grad_2d else c_eval
+    if vis_words_2d is not None:
+        # Same layout as radii > 0 (one camera): the trainer's Adam tail reads them instead.
+        meta["_vis_words"] = vis_words_2d
+    if proj_2d_state is not None:
+        meta["_projection_2dgs_state"] = proj_2d_state
+    return (
+        render_colors,
+        render_alphas,
+        render_normals,
+        render_normals_from_depth,
+        render_distort,
+        render_median,
+        meta,
+    )
+
+
+def _finish_geometry(
+    render_colors: Array,
+    render_alphas: Array,
+    render_normals_cam: Array,
+    render_median: Array,
+    viewmats: Array,
+    Ks: Array,
+    *,
+    render_mode: RenderMode,
+    depth_mode: Literal["expected", "median"],
+    camera_space: bool,
+    skip_depth_normal: bool,
+    pallas: bool,
+) -> tuple[Array, Array, Array | None]:
+    """Normalize depth and return normals in the requested coordinate system."""
+    has_depth = render_mode_has_depth(render_mode)
+    has_color = render_mode_has_color(render_mode)
+    has_exp_depth = render_mode_has_expected_depth(render_mode)
     raw_render_colors = render_colors
     # The Trainer's fused geometry loss reads the raw (alpha-weighted) depth channel and
-    # computes the depth normals itself (``_skip_depth_normal``).
-    if has_exp_depth and not _skip_depth_normal:
+    # computes the depth normals itself (``skip_depth_normal``).
+    if has_exp_depth and not skip_depth_normal:
         depth_ch = raw_render_colors[..., -1:] / jnp.maximum(render_alphas, 1e-10)
         render_colors = (
             jnp.concatenate([raw_render_colors[..., :-1], depth_ch], axis=-1)
@@ -538,10 +439,10 @@ def rasterization_2dgs(
         )
 
     render_normals_from_depth = None
-    if _camera_space_normals:
+    if camera_space:
         # Camera-space mode (the Trainer with fixed viewmats): R is orthogonal, so
         # <R n_cam, R n_depth_cam> == <n_cam, n_depth_cam>; skip the world transforms.
-        if has_depth and has_color and not _skip_depth_normal:
+        if has_depth and has_color and not skip_depth_normal:
             depth_for_norm = render_median if depth_mode == "median" else render_colors[..., -1:]
             render_normals_from_depth = depth_to_normal_cam(depth_for_norm, Ks)
             if render_normals_from_depth.ndim > 3 and render_normals_from_depth.shape[0] == 1:
@@ -550,7 +451,7 @@ def rasterization_2dgs(
     else:
         camtoworlds = _analytic_inv_4x4(viewmats)
         if has_depth and has_color:
-            if use_pallas_2d and raw_render_colors.dtype == jnp.float32:
+            if pallas and raw_render_colors.dtype == jnp.float32:
                 from .pallas.post_process import depth_to_normal_pallas
 
                 if depth_mode == "median":
@@ -594,56 +495,7 @@ def rasterization_2dgs(
             axis=-1,
         )
 
-    meta_isect_ids, meta_flatten_ids = _finalize_isect_meta(
-        isect_ids,
-        flatten_ids,
-        pair_count_2d,
-        lazy_tail_mask=(not _skip_isect_tail) and can_skip_tail_2d,
-        compact_vis=compact_vis_2d,
-        n_entries=int(depths.size),
-    )
-    meta: dict[str, Any] = {
-        "camera_ids": camera_ids,
-        "gaussian_ids": gaussian_ids,
-        "radii": radii,
-        "means2d": means2d,
-        "depths": depths,
-        "ray_transforms": ray_transforms,
-        "opacities": proj_opacities,
-        "normals": normals,
-        "tile_width": tile_width,
-        "tile_height": tile_height,
-        "tiles_per_gauss": tiles_per_gauss,
-        "isect_ids": meta_isect_ids,
-        "flatten_ids": meta_flatten_ids,
-        "isect_offsets": isect_offsets,
-        "width": width,
-        "height": height,
-        "tile_size": tile_size,
-        "n_cameras": C,
-        "render_distort": render_distort,
-        "gradient_2dgs": densify,
-    }
-    if pair_count_2d is not None:
-        meta["pair_count"] = pair_count_2d
-    meta["max_isects_required"] = isect_required[0]
-    meta["isect_overflow"] = isect_overflow[0]
-    if _defer_sh_bwd:
-        meta["sh_colors"] = None if mask_sh_grad_2d else c_eval
-    if vis_words_2d is not None:
-        # Same layout as radii > 0 (one camera): the trainer's Adam tail reads them instead.
-        meta["_vis_words"] = vis_words_2d
-    if proj_2d_state is not None:
-        meta["_projection_2dgs_state"] = proj_2d_state
-    return (
-        render_colors,
-        render_alphas,
-        render_normals,
-        render_normals_from_depth,
-        render_distort,
-        render_median,
-        meta,
-    )
+    return render_colors, render_normals, render_normals_from_depth
 
 
 def rasterization_2dgs_inria_wrapper(
