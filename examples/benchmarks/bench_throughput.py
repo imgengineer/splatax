@@ -12,6 +12,10 @@ Usage:
     # Quick sanity benchmark (~10s)
     uv run python examples/benchmarks/bench_throughput.py --quick
 
+    # Repeat the same workloads on the same idle device before and after a change
+    uv run python examples/benchmarks/bench_throughput.py --quick --output-json /tmp/before.json
+    uv run python examples/benchmarks/bench_throughput.py --quick --baseline /tmp/before.json
+
     # Full README-scale benchmark (300k/1M Gaussians @ 720p/1080p)
     uv run python examples/benchmarks/bench_throughput.py --output-json results/bench_throughput.json
 """
@@ -23,6 +27,7 @@ import contextlib
 import json
 import os
 import time
+from itertools import cycle
 from pathlib import Path
 from typing import Any
 
@@ -62,11 +67,13 @@ def _time_fn(fn, *, warmup: int = 3, iters: int = 10) -> dict[str, float]:
         out = fn()
         jax.block_until_ready(out)
     times_ms: list[float] = []
-    for _ in range(iters):
-        t0 = time.perf_counter()
-        out = fn()
-        jax.block_until_ready(out)
-        times_ms.append((time.perf_counter() - t0) * 1000.0)
+    # Fail if a steady-state iteration would trace another JAX program.
+    with jax.no_tracing(warmup > 0):
+        for _ in range(iters):
+            t0 = time.perf_counter()
+            out = fn()
+            jax.block_until_ready(out)
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
     arr = np.asarray(times_ms, dtype=np.float64)
     return {
         "min_ms": float(np.min(arr)),
@@ -232,21 +239,18 @@ def bench_trainer(
                 tr = Trainer(scene, cfg)
                 # Steady-state SH3 step (avoid refine cadence)
                 step_idx = 3001
-                for _ in range(warmup):
-                    tr.train_step(step_idx, viewmat, K, target, sync_loss=True)
-                times_ms = []
-                for _ in range(iters):
-                    t0 = time.perf_counter()
-                    tr.train_step(step_idx, viewmat, K, target, sync_loss=True)
-                    times_ms.append((time.perf_counter() - t0) * 1000.0)
-                arr = np.asarray(times_ms, dtype=np.float64)
-                med = float(np.median(arr))
+                stats = _time_fn(
+                    lambda: tr.train_step(step_idx, viewmat, K, target, sync_loss=True)["loss"],
+                    warmup=warmup,
+                    iters=iters,
+                )
+                med = stats["median_ms"]
                 rows.append(
                     {
                         "suite": "trainer",
                         "mode": f"{mode} ({n} @ {W}x{H}, {strat})",
                         "backend": backend,
-                        "min_ms": float(np.min(arr)),
+                        "min_ms": stats["min_ms"],
                         "median_ms": med,
                         "steps_per_sec": 1000.0 / max(med, 1e-9),
                     }
@@ -254,7 +258,7 @@ def bench_trainer(
     return rows
 
 
-def bench_inference(*, quick: bool, warmup: int, iters: int) -> list[dict[str, Any]]:
+def bench_inference(*, backend: str, quick: bool, warmup: int, iters: int) -> list[dict[str, Any]]:
     cases = (
         [(16_384, 256, 144, 16), (16_384, 256, 144, 8)]
         if quick
@@ -268,6 +272,8 @@ def bench_inference(*, quick: bool, warmup: int, iters: int) -> list[dict[str, A
     rows: list[dict[str, Any]] = []
     for n, W, H, ts in cases:
         means, quats, scales, opacities, sh, viewmat, K, _ = _make_random_scene(n, W, H, seed=23)
+        viewmat, K = viewmat[0], K[0]
+        moved = viewmat.at[0, 3].add(0.012)
         for comp in ("none", "32b", "16b"):
             inf_scene = GaussianInferenceScene.from_gaussian_tensors(
                 means=means,
@@ -280,22 +286,27 @@ def bench_inference(*, quick: bool, warmup: int, iters: int) -> list[dict[str, A
                 id=f"bench_{comp}",
             )
             with GaussianInferenceRenderer(inf_scene, tile_size=ts) as renderer:
-                stats = _time_fn(
-                    lambda: renderer.render(viewmat=viewmat, K=K, width=W, height=H).frame,
-                    warmup=warmup,
-                    iters=iters,
-                )
-            med = stats["median_ms"]
-            rows.append(
-                {
-                    "suite": "inference",
-                    "case": f"{n} @ {W}x{H} (ts={ts})",
-                    "compression": comp,
-                    "min_ms": stats["min_ms"],
-                    "median_ms": med,
-                    "fps": 1000.0 / max(med, 1e-9),
-                }
-            )
+                for label, views in (("fixed", (viewmat,)), ("moving", (moved, viewmat))):
+                    cameras = cycle(views)
+                    stats = _time_fn(
+                        lambda: (
+                            renderer.render(viewmat=next(cameras), K=K, width=W, height=H).frame
+                        ),
+                        warmup=warmup,
+                        iters=iters,
+                    )
+                    med = stats["median_ms"]
+                    rows.append(
+                        {
+                            "suite": "inference",
+                            "backend": backend,
+                            "case": f"{n} @ {W}x{H} (ts={ts}, {label})",
+                            "compression": comp,
+                            "min_ms": stats["min_ms"],
+                            "median_ms": med,
+                            "fps": 1000.0 / max(med, 1e-9),
+                        }
+                    )
     return rows
 
 
@@ -321,11 +332,11 @@ def _format_markdown(results: dict[str, list[dict[str, Any]]]) -> str:
         lines.append("")
     if results.get("inference"):
         lines.append("### Compressed Inference Rendering")
-        lines.append("| Workload | Compression | Min (ms) | Median (ms) | FPS |")
-        lines.append("| :--- | :--- | ---: | ---: | ---: |")
+        lines.append("| Workload | Backend | Compression | Min (ms) | Median (ms) | FPS |")
+        lines.append("| :--- | :--- | :--- | ---: | ---: | ---: |")
         for r in results["inference"]:
             lines.append(
-                f"| {r['case']} | `{r['compression']}` | {r['min_ms']:.3f} | "
+                f"| {r['case']} | `{r['backend']}` | `{r['compression']}` | {r['min_ms']:.3f} | "
                 f"{r['median_ms']:.3f} | {r['fps']:.1f} |"
             )
         lines.append("")
@@ -341,6 +352,8 @@ def run_benchmark(
     iters: int = 8,
     output_json: Path | None = None,
 ) -> dict[str, Any]:
+    if warmup < 0 or iters <= 0:
+        raise ValueError("warmup must be non-negative and iters must be positive")
     if backends is None:
         detected: list[str] = []
         if _cute_available():
@@ -351,6 +364,10 @@ def run_benchmark(
 
     report: dict[str, Any] = {
         "device": str(jax.devices()[0]),
+        "device_kind": jax.devices()[0].device_kind,
+        "jax_version": jax.__version__,
+        "warmup": warmup,
+        "iters": iters,
         "backends": backends,
         "quick": quick,
         "results": {},
@@ -364,15 +381,61 @@ def run_benchmark(
             backends=backends, quick=quick, warmup=warmup, iters=iters
         )
     if "inference" in suites:
-        report["results"]["inference"] = bench_inference(quick=quick, warmup=warmup, iters=iters)
+        report["results"]["inference"] = []
+        for backend in backends:
+            with _use_backend(backend):
+                report["results"]["inference"].extend(
+                    bench_inference(backend=backend, quick=quick, warmup=warmup, iters=iters)
+                )
+    memory = jax.devices()[0].memory_stats() or {}
+    report["peak_bytes_in_use"] = memory.get("peak_bytes_in_use")
 
     md = _format_markdown(report["results"])
     print(f"Device: {report['device']}\n")
     print(md)
+    if report["peak_bytes_in_use"] is not None:
+        print(f"Peak JAX allocator usage: {report['peak_bytes_in_use'] / 2**20:.1f} MiB")
     if output_json is not None:
         output_json.parent.mkdir(parents=True, exist_ok=True)
         output_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
+
+
+def _measurements(report: dict[str, Any]) -> dict[str, float]:
+    metrics = {}
+    for suite, rows in report["results"].items():
+        for row in rows:
+            case = " ".join(
+                str(row[k]) for k in ("backend", "op", "mode", "case", "compression") if k in row
+            )
+            for field in ("median_ms", "fwd_ms", "fwd_bwd_ms"):
+                if field in row and not (field == "fwd_ms" and np.isnan(row[field])):
+                    metrics[f"{suite} {case} {field}"] = row[field]
+    if report.get("peak_bytes_in_use") is not None:
+        metrics["peak_bytes_in_use"] = report["peak_bytes_in_use"]
+    return metrics
+
+
+def check_regressions(baseline: dict[str, Any], current: dict[str, Any], tolerance: float) -> None:
+    """Compare identical benchmark workloads and process-wide JAX allocator peaks."""
+    if not np.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("Regression tolerance must be finite and non-negative")
+    for key in ("device_kind", "jax_version", "quick", "warmup", "iters", "backends"):
+        if key not in baseline or baseline[key] != current[key]:
+            raise ValueError(f"Incompatible benchmark baseline for {key}")
+    before, after = _measurements(baseline), _measurements(current)
+    if not before or before.keys() != after.keys():
+        raise ValueError("Benchmark workloads or available metrics differ")
+    regressions = []
+    for name, old in before.items():
+        new = after[name]
+        if not (0 < old < float("inf") and 0 < new < float("inf")):
+            raise ValueError(f"Invalid measurement for {name}")
+        delta = (new / old - 1) * 100
+        if new > old * (1 + tolerance / 100):
+            regressions.append(f"{name} {old:.4g} -> {new:.4g} ({delta:+.1f}%)")
+    if regressions:
+        raise RuntimeError("Performance regression\n" + "\n".join(regressions))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -388,8 +451,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--iters", type=int, default=8)
     parser.add_argument("--output-json", type=Path, default=None)
+    parser.add_argument("--baseline", type=Path, help="Compare with a previous JSON report")
+    parser.add_argument(
+        "--max-regression-pct",
+        type=float,
+        default=5.0,
+        help="Maximum increase in latency or peak memory (default 5%%)",
+    )
     args = parser.parse_args(argv)
-    run_benchmark(
+    if args.baseline and args.output_json and args.baseline.resolve() == args.output_json.resolve():
+        parser.error("Use a separate --output-json file to preserve the baseline")
+    baseline = json.loads(args.baseline.read_text()) if args.baseline else None
+    report = run_benchmark(
         suites=args.suites,
         backends=args.backends,
         quick=args.quick,
@@ -397,6 +470,8 @@ def main(argv: list[str] | None = None) -> None:
         iters=args.iters,
         output_json=args.output_json,
     )
+    if baseline is not None:
+        check_regressions(baseline, report, args.max_regression_pct)
 
 
 if __name__ == "__main__":

@@ -554,6 +554,42 @@ def load_colmap(
     return load_colmap_text(scene_dir, downsample, undistort=undistort)
 
 
+def _resize_training_frame(
+    frame: Frame, resolution: int, size: tuple[int, int] | None = None
+) -> Frame:
+    """Apply the CLI resolution convention to intrinsics and image-space observations."""
+    camera = frame.camera
+    width, height = size or (camera.width, camera.height)
+    if resolution in (1, 2, 4, 8):
+        width, height = round(width / resolution), round(height / resolution)
+    else:
+        scale = (width / 1600 if width > 1600 else 1) if resolution == -1 else width / resolution
+        width, height = int(width / scale), int(height / scale)
+    width, height = max(1, width), max(1, height)
+    sx, sy = width / camera.width, height / camera.height
+    camera = camera.replace(
+        width=width,
+        height=height,
+        fx=camera.fx * sx,
+        fy=camera.fy * sy,
+        cx=camera.cx * sx,
+        cy=camera.cy * sy,
+    )
+    depth_points = frame.depth_points
+    if depth_points is not None:
+        depth_points = depth_points * np.asarray([sx, sy], dtype=depth_points.dtype)
+    mask = frame.mask
+    if mask is not None and mask.shape != (height, width):
+        mask = np.asarray(Image.fromarray(mask).resize((width, height), Image.Resampling.NEAREST))
+    return replace(
+        frame,
+        camera=camera,
+        depth_points=depth_points,
+        mask=mask,
+        resample=Image.Resampling.BICUBIC,
+    )
+
+
 def load_colmap_images(
     scene_dir: str | Path,
     images: str = "images",
@@ -575,31 +611,8 @@ def load_colmap_images(
             width, height = int(roi[2]), int(roi[3])
         else:
             width, height = raw_w, raw_h
-        if resolution in (1, 2, 4, 8):
-            width, height = round(width / resolution), round(height / resolution)
-        else:
-            scale = (
-                (width / 1600 if width > 1600 else 1) if resolution == -1 else width / resolution
-            )
-            width, height = int(width / scale), int(height / scale)
-        width, height = max(1, width), max(1, height)
-        camera = frame.camera
-        sx, sy = width / camera.width, height / camera.height
-        camera = camera.replace(
-            width=width,
-            height=height,
-            fx=camera.fx * sx,
-            fy=camera.fy * sy,
-            cx=camera.cx * sx,
-            cy=camera.cy * sy,
-        )
         result.append(
-            replace(
-                frame,
-                image_path=path,
-                camera=camera,
-                resample=Image.Resampling.BICUBIC,
-            )
+            _resize_training_frame(replace(frame, image_path=path), resolution, (width, height))
         )
     return result
 

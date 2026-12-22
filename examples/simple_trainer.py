@@ -66,6 +66,7 @@ from splatax.losses import (
     scale_reg_loss,
 )
 from splatax.training.checkpoint import (
+    _restore_optax_adam_state,
     load_checkpoint as load_orbax_checkpoint,
     save_checkpoint as save_orbax_checkpoint,
 )
@@ -284,16 +285,22 @@ def run_training(cfg: Config) -> dict[str, float]:
     start_step = 0
     if cfg.resume_from is not None:
         loaded = load_orbax_checkpoint(cfg.resume_from)
+        saved_strategy = loaded["metadata"].get("strategy")
+        if saved_strategy is not None and saved_strategy != cfg.strategy:
+            raise ValueError(
+                f"Checkpoint strategy {saved_strategy!r} does not match {cfg.strategy!r}"
+            )
         for name, arr in loaded["splats"].items():
             if name in scene.splats:
                 scene.splats[name].set_value(jnp.asarray(arr, dtype=jnp.float32))
+        scene.resize_trivial_topology(loaded["num_gaussians"])
         for name, opt in optimizers.items():
             if name in loaded["opt_lrs"]:
                 opt.param_groups[0]["lr"] = float(loaded["opt_lrs"][name])
             if name in loaded["opt_exp_avg"] and name in scene.splats:
                 p = opt.param_groups[0]["params"][0]
                 opt.state[opt._param_key(p)] = {
-                    "step": jnp.asarray(float(loaded["step"]), dtype=jnp.float32),
+                    "step": jnp.float32(loaded["opt_steps"].get(name, loaded["step"] + 1)),
                     "exp_avg": jnp.asarray(loaded["opt_exp_avg"][name], dtype=jnp.float32),
                     "exp_avg_sq": jnp.asarray(loaded["opt_exp_avg_sq"][name], dtype=jnp.float32),
                 }
@@ -302,9 +309,12 @@ def run_training(cfg: Config) -> dict[str, float]:
         start_step = int(loaded["step"]) + 1
         aux_loaded = loaded.get("aux") or {}
         if bil_grids is not None and "bilateral_grid" in aux_loaded:
-            bil_grids.grids.set_value(
-                jnp.asarray(aux_loaded["bilateral_grid"]["params"]["grids"], dtype=jnp.float32)
-            )
+            grid_state = aux_loaded["bilateral_grid"]
+            bil_grids.grids.set_value(jnp.asarray(grid_state["params"]["grids"], dtype=jnp.float32))
+            if bil_opt is not None and "opt_leaves" in grid_state:
+                nnx.update(
+                    bil_opt, _restore_optax_adam_state(nnx.state(bil_opt), grid_state["opt_leaves"])
+                )
         print(
             f"Resumed Orbax checkpoint from {cfg.resume_from} "
             f"(start_step={start_step}, N={scene.num_gaussians()})"
@@ -689,13 +699,18 @@ def run_training(cfg: Config) -> dict[str, float]:
             close_dataloader_iterator(colmap_iter)
 
     elapsed = time.perf_counter() - t0
-    if cfg.checkpoint_dir is not None:
+    if cfg.checkpoint_dir is not None and cfg.max_steps > start_step:
         aux_state = (
-            {"bilateral_grid": {"params": {"grids": bil_grids.grids.get_value()}}}
-            if bil_grids is not None
+            {
+                "bilateral_grid": {
+                    "params": {"grids": bil_grids.grids.get_value()},
+                    "opt_state": nnx.state(bil_opt),
+                }
+            }
+            if bil_grids is not None and bil_opt is not None
             else None
         )
-        ckpt_step = max(cfg.max_steps - 1, start_step)
+        ckpt_step = cfg.max_steps - 1
         ckpt_path = cfg.checkpoint_dir / f"step_{ckpt_step + 1:06d}"
         save_orbax_checkpoint(
             ckpt_path,

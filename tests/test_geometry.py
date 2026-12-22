@@ -18,6 +18,26 @@ def _rand_quat_xyzw(key: jax.Array, shape: tuple[int, ...]) -> jax.Array:
     return geom_quat.quat_normalize_safe(q)
 
 
+def test_pose_interpolation_preserves_time_differences():
+    t = jnp.zeros((1, 3))
+    q = jnp.array([[0.0, 0.0, 0.0, 1.0]])
+    with jax.enable_x64(True):
+        start = jnp.array([1_700_000_000_000_000])
+        out = geom_pose.trajectory_transform_point_2poses(
+            t, q, start, t + 1, q, start + 10000, t, start + 5000
+        )
+        np.testing.assert_allclose(out["point"], 0.5)
+    mid, _ = geom_pose.se3_interpolate_tracks(
+        jnp.concatenate([t, t + 1]),
+        jnp.concatenate([q, q]),
+        jnp.array([0, 1]),
+        jnp.array([0]),
+        jnp.array([2]),
+        0.5,
+    )
+    np.testing.assert_allclose(mid, 0.5)
+
+
 def test_quaternion_all_ops_and_grads():
     k1, k2, k3 = jax.random.split(jax.random.key(0), 3)
     q1 = _rand_quat_xyzw(k1, (16,))

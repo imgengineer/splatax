@@ -147,5 +147,11 @@ def test_gaussian_inference_scene_and_experimental_render(sh_compression):
             inf_scene, viewmat=vm, K=K, width=32, height=32, packed=True
         )
 
+    component = inf_scene.get(0)
+    stale = GaussianInferenceRenderer(inf_scene)
+    inf_scene.release()
+    inf_scene.put("replacement", component)
+    with pytest.raises(RuntimeError, match="mutated"):
+        stale.render(viewmat=vm, K=K, width=32, height=32)
     inf_scene.release()
     assert inf_scene.is_empty()

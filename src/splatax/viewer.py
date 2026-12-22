@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import math
+from functools import partial
 from pathlib import Path
 from threading import Event, Lock
 from time import perf_counter
@@ -18,6 +19,7 @@ import numpy as np
 import viser
 import viser.transforms as tf
 
+from ._rendering_tiles import _render_with_retry
 from .data import ColmapCamera
 from .exporter import load_ply_to_splats
 from .io_manager.colmap import load_colmap_images
@@ -101,10 +103,9 @@ class SplatViewRenderer:
         if fn is None:
             render_mode = "RGB+ED" if mode == "Expected Depth" else "RGB"
             sh_degree = self.sh_degree
-            max_isects = self._max_isects
 
-            @jax.jit
-            def _render_impl(means, quats, scales, opacities, colors, viewmats, Ks):
+            @partial(jax.jit, static_argnames=("max_isects",))
+            def _render_impl(means, quats, scales, opacities, colors, viewmats, Ks, *, max_isects):
                 renders, alphas, meta = rasterization(
                     means=means,
                     quats=quats,
@@ -146,13 +147,9 @@ class SplatViewRenderer:
             jnp.asarray(camera.viewmat[None], dtype=jnp.float32),
             jnp.asarray(camera.K[None], dtype=jnp.float32),
         )
-        img_u8, required, overflow = self._get_render_fn(width, height, mode)(*args)
-        if bool(overflow):
-            # This view needs more tile-Gaussian pairs than the static arena holds: grow it
-            # (power of two, to bound recompiles) and render again instead of dropping splats.
-            self._max_isects = 1 << (int(required) - 1).bit_length()
-            self._jit_cache.clear()
-            img_u8, _, _ = self._get_render_fn(width, height, mode)(*args)
+        img_u8, self._max_isects = _render_with_retry(
+            self._get_render_fn(width, height, mode), *args, max_isects=self._max_isects
+        )
         return np.asarray(jax.device_get(img_u8))
 
 

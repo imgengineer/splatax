@@ -9,6 +9,7 @@ import math
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 from splatax.sensors import functional as SF
 from splatax.sensors.models import (
@@ -99,6 +100,26 @@ def test_opencv_pinhole_roundtrip_jacobians_shutter_and_transform():
         return_timestamps=True,
     )
     assert wr.world_rays.shape == (2, 6)
+
+    start = 1_700_000_000_000_000
+    rows = jnp.array([[320.5, 0.5], [320.5, 479.5]])
+    with jax.enable_x64(True):
+        stamps = cam.image_points_to_world_rays_shutter_pose(
+            rows,
+            dyn,
+            start_timestamp_us=start,
+            end_timestamp_us=start + 10000,
+            return_timestamps=True,
+        ).timestamps_us
+        assert stamps.tolist() == [start, start + 10000]
+    with jax.enable_x64(False), pytest.raises(ValueError, match="x64"):
+        cam.image_points_to_world_rays_shutter_pose(
+            rows,
+            dyn,
+            start_timestamp_us=start,
+            end_timestamp_us=start + 10000,
+            return_timestamps=True,
+        )
 
     # Transform (half scale)
     cam_half = cam.transform(0.5)

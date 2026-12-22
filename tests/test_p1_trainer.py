@@ -27,6 +27,7 @@ from splatax.data import (
     training_frame_dataloader,
 )
 from splatax.io_manager.colmap import ColmapDataset, ColmapParser
+from splatax.scene import GaussianScene
 from splatax.strategy.ops import (
     DEFAULT_MCMC_OPACITY_K,
     DEFAULT_MCMC_OPACITY_T,
@@ -55,6 +56,50 @@ def _build_scene(pts, cols, scales, quats, sh_degree: int = 2):
     scene.splats["scales"].set_value(scales)
     scene.splats["quats"].set_value(quats)
     return scene
+
+
+@pytest.mark.parametrize("bucket", [False, True])
+@pytest.mark.parametrize("strategy", ["default", "mcmc"])
+def test_frozen_splats_survive_donation_and_refinement(bucket, strategy):
+    pts, cols, scales, quats, vm, ks, target = _make_trainer_inputs(n=22)
+    state = _build_scene(pts, cols, scales, quats).state_dict()
+    frozen = ("means", "sh0", "shN")
+    for name in frozen:
+        state["splats_requires_grad"][name] = False
+    scene = GaussianScene.from_state_dict(state)
+    trainer = Trainer(
+        scene,
+        TrainConfig(
+            strategy=strategy,
+            use_bucketing=bucket,
+            bucket_min_size=32,
+            sh_degree=2,
+            sh_degree_interval=1,
+        ),
+    )
+    assert not set(frozen).intersection(trainer.optimizers)
+    trainer.strategy.refine_start_iter = 0
+    trainer.strategy.refine_every = 3
+    if strategy == "default":
+        trainer.strategy.grow_grad2d = -1.0
+        trainer.strategy.grow_scale3d = 10.0
+    for step in range(1, 5):
+        metrics = trainer.train_step(step, vm, ks, target)
+        if step in (2, 4):
+            for name in frozen:
+                values = scene.splats[name].get_value()
+                assert len(values) == metrics["num_gaussians"]
+                np.testing.assert_array_equal(values[:22], state["splats"][name])
+            scene.validate()
+    assert scene.num_gaussians() > 22
+
+
+def test_training_empty_scene_is_rejected_before_compilation():
+    pts, cols, _, _, vm, ks, target = _make_trainer_inputs(n=0)
+    trainer = Trainer(create_splats_from_points(pts, cols))
+    with pytest.raises(ValueError, match="empty Gaussian"):
+        trainer.train_step(0, vm, ks, target)
+    assert not trainer._jit_step_cache
 
 
 def test_2dgs_geometry_schedule_parity():

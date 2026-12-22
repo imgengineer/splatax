@@ -32,6 +32,22 @@ intersections; 5 warmup + median of 25 synchronized iterations), comparing ``spl
 ``gsplat 1.6.0`` (PyTorch ``2.15.0+cu132``, ``fused-ssim==1.0.0``, ``Adam(..., fused=True)``,
 ``packed=False``).
 
+Performance regression checks
+------------------------------
+
+Use the same idle GPU, benchmark script and JAX version for both runs. Save the baseline
+with the first command and run the second command after changing the code.
+
+.. code-block:: bash
+
+   uv run python examples/benchmarks/bench_throughput.py --quick --warmup 5 --iters 50 --output-json before.json
+   uv run python examples/benchmarks/bench_throughput.py --quick --warmup 5 --iters 50 --baseline before.json --output-json after.json
+
+A new JAX trace after warmup fails the run. The script measures fixed and alternating
+views separately. It exits with a nonzero status if any median latency or the process-wide
+JAX allocator peak grows by more than 5%. Use ``--max-regression-pct`` to adjust the limit.
+On devices without memory statistics the comparison covers latency only.
+
 End-to-End ``Trainer`` Step (1280×720)
 --------------------------------------
 

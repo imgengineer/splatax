@@ -14,6 +14,20 @@
 
 以下所有性能数据均在\ **同一空闲 NVIDIA GeForce RTX 5090**\ （32 GB，``sm_120a``）上使用完全相同的 NumPy 随机种子（``7/11/19/23``，``4,172,895`` 相交对，5 次预热 + 25 次同步迭代中位数）实测，对比双方为 ``splatax v0.1.3``\ （``Python 3.12``、``jax[cuda13] >= 0.12.1``、``nvidia-cutlass-dsl[cu13] >= 4.9.0``）与同卡测得的 ``gsplat 1.6.0``\ （PyTorch ``2.15.0+cu132``、``fused-ssim==1.0.0``、``Adam(..., fused=True)``、``packed=False``）。
 
+性能回归检查
+------------
+
+在同一块空闲 GPU 上，用相同版本的基准脚本和 JAX 分别运行两版代码。第一条命令保存基线，第二条命令比较结果。
+
+.. code-block:: bash
+
+   uv run python examples/benchmarks/bench_throughput.py --quick --warmup 5 --iters 50 --output-json before.json
+   uv run python examples/benchmarks/bench_throughput.py --quick --warmup 5 --iters 50 --baseline before.json --output-json after.json
+
+预热后再次追踪 JAX 程序会导致测试失败。脚本分别测量固定视角和交替视角。
+任一工作负载的中位延迟或整个进程的 JAX 分配器峰值显存超过基线 5% 时，脚本返回非零退出码。
+可用 ``--max-regression-pct`` 修改阈值。设备未提供显存统计时只比较延迟。
+
 端到端 ``Trainer`` 训练步（1280×720）
 --------------------------------------
 

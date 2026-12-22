@@ -219,6 +219,27 @@ def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
     assert len(frames) == 9
     assert frames[0].depth_points is not None and frames[0].depth_values is not None
 
+    from splatax.training import trainer
+
+    with patch.object(trainer, "train") as run:
+        trainer.main(
+            [
+                str(scene_dir),
+                "--normalize",
+                "--test-every",
+                "4",
+                "--depth-loss",
+                "--resolution",
+                "2",
+                "--no-compilation-cache",
+            ]
+        )
+    resized = run.call_args.args[0][0]
+    assert resized.load_rgb().shape == (24, 24, 3)
+    assert run.call_args.kwargs["val_frames"][0].camera.width == 24
+    np.testing.assert_allclose(resized.camera.K[:2], frames[0].camera.K[:2] / 2)
+    np.testing.assert_allclose(resized.depth_points, frames[0].depth_points / 2)
+
 
 def test_endonerf_parser_dataset_and_dynamic_surgical_trainer(tmp_path: Path):
     endo_dir = tmp_path / "endonerf_sample"
@@ -330,6 +351,24 @@ def test_means_lr_exponential_decay_zero_recompilation():
     assert len(tr._jit_step_cache) == 1
 
 
+def test_checkpoint_overwrite_protects_unrelated_files(tmp_path: Path):
+    target = tmp_path / "results"
+    target.mkdir()
+    splats = {"means": jnp.zeros((1, 3))}
+    marker = target / "notes.txt"
+    marker.write_text("keep")
+    with pytest.raises(FileExistsError):
+        save_checkpoint(target, splats=splats)
+    assert marker.read_text() == "keep"
+    marker.unlink()
+    save_checkpoint(target, splats=splats)
+    marker.write_text("keep")
+    with pytest.raises(FileExistsError):
+        save_checkpoint(target, splats=splats)
+    assert marker.read_text() == "keep"
+    assert load_checkpoint(target)["step"] == 0
+
+
 def test_checkpoint_overwrite_preserves_previous_on_failure(tmp_path: Path):
     path = tmp_path / "run" / "checkpoint"
     splats = {"means": jnp.zeros((1, 3))}
@@ -353,6 +392,27 @@ def test_checkpoint_overwrite_preserves_previous_on_failure(tmp_path: Path):
     save_checkpoint(path, splats=splats, step=3)
     assert load_checkpoint(path)["step"] == 3
     assert list(path.parent.iterdir()) == [path]
+
+
+def test_checkpoint_compatibility_checked_before_losing_live_bucket(tmp_path: Path):
+    points = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
+    scene = create_splats_from_points(points, jnp.ones_like(points))
+    t = Trainer(scene, TrainConfig(use_bucketing=True, bucket_min_size=4))
+    camera = jnp.array([[[16.0, 0, 8.0], [0, 16.0, 8.0], [0, 0, 1.0]]])
+    args = (jnp.eye(4)[None], camera, jnp.ones((1, 16, 16, 3)))
+    t.train_step(0, *args)
+    bucket = t._bucket
+    for name, cfg, message in (
+        ("mcmc", TrainConfig(strategy="mcmc"), "strategy"),
+        ("moment", TrainConfig(shN_moment_dtype="bfloat16_row"), "moments"),
+        ("aux", TrainConfig(pose_opt=True), "pose_opt"),
+    ):
+        other = Trainer(create_splats_from_points(points, jnp.ones_like(points)), cfg)
+        path = other.save_checkpoint(tmp_path / name)
+        with pytest.raises(ValueError, match=message):
+            t.load_checkpoint(path)
+        assert t._bucket is bucket and t._bucket_dirty
+    assert math.isfinite(t.train_step(1, *args)["loss"])
 
 
 def test_checkpoint_restores_components_signals_and_adam_steps(tmp_path: Path):
@@ -703,6 +763,34 @@ def test_m360_cold_cache_flag_reaches_both_workers(tmp_path: Path, monkeypatch):
     assert len(run.call_args_list) == 2
     for call in run.call_args_list:
         assert "--no-compilation-cache" in call.args[0]
+
+
+def test_benchmark_regression_checks():
+    report = dict(
+        device_kind="test GPU",
+        jax_version=jax.__version__,
+        quick=True,
+        warmup=3,
+        iters=50,
+        backends=["pallas"],
+        peak_bytes_in_use=1000,
+        results={
+            "inference": [
+                {"case": "32x32", "compression": "16b", "backend": "pallas", "median_ms": 1.0}
+            ]
+        },
+    )
+    bench_throughput.check_regressions(report, dict(report, peak_bytes_in_use=1050), 5)
+    with pytest.raises(RuntimeError, match="peak_bytes_in_use"):
+        bench_throughput.check_regressions(report, dict(report, peak_bytes_in_use=1051), 5)
+    slow = json.loads(json.dumps(report))
+    slow["results"]["inference"][0]["median_ms"] = 1.1
+    with pytest.raises(RuntimeError, match="16b median_ms"):
+        bench_throughput.check_regressions(report, slow, 5)
+    with pytest.raises(ValueError, match="device_kind"):
+        bench_throughput.check_regressions(report, dict(report, device_kind="cpu"), 5)
+    with pytest.raises(ValueError, match="workloads"):
+        bench_throughput.check_regressions(report, dict(report, results={}), 5)
 
 
 def test_benchmarks_cli_smoke(tmp_path: Path):

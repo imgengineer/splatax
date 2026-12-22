@@ -82,10 +82,30 @@ The returned ``meta`` reports it:
    if bool(meta["isect_overflow"]):
        renders, alphas, meta = make_render(int(meta["max_isects_required"]))(*args)
 
-Reading the flag synchronizes with the device, so the check frequency should reflect the
-synchronization cost the application can tolerate. :class:`splatax.training.Trainer` and the
-``splatax-view`` viewer perform this check automatically: both grow the buffer when a view overflows it, and the trainer emits a ``RuntimeWarning``
-because the steps since its previous check may have rendered without the dropped Gaussians.
+Reading the flag synchronizes with the device. :class:`splatax.training.Trainer` retains
+overflow events and the required capacity on the device between checks. At the next check
+it emits a ``RuntimeWarning`` and grows the buffer for subsequent steps. Earlier updates stand.
+
+Evaluation, ``splatax-view`` and direct calls to ``GaussianInferenceRenderer.render()``
+retry the current frame after growing the buffer. Inside an enclosing ``jax.jit``, return
+the inference overflow metadata to the host and check it as shown above.
+
+For a moving camera, queue a small batch before reading the overflow flags together.
+Here ``renderer`` is a ``GaussianInferenceRenderer`` for a fixed scene and ``views`` is a
+nonempty list of view matrices. Only overflowing views need the automatic retry path.
+
+.. code-block:: python
+
+   @jax.jit
+   def render_view(vm, K):
+       out = renderer.render(viewmat=vm, K=K, width=width, height=height)
+       return out.frame, out.metadata.get("isect_overflow", False)
+
+   frames, flags = zip(*(render_view(vm, K) for vm in views))
+   frames = [
+       renderer.render(viewmat=vm, K=K, width=width, height=height).frame if retry else frame
+       for vm, frame, retry in zip(views, frames, jax.device_get(flags))
+   ]
 
 .. _deterministic-gradients:
 

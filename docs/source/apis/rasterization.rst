@@ -63,7 +63,25 @@
    if bool(meta["isect_overflow"]):
        renders, alphas, meta = make_render(int(meta["max_isects_required"]))(*args)
 
-读取溢出标志会触发一次设备同步，可根据应用容忍度定期检查。:class:`splatax.training.Trainer` 与 ``splatax-view`` 已内置自动处理逻辑：检测到溢出时会自动扩容缓冲区，且 ``Trainer`` 会发出 ``RuntimeWarning`` 提示此前若干步可能丢弃了部分高斯。
+读取溢出标志会触发设备同步。训练时，:class:`splatax.training.Trainer` 在设备端保留两次检查之间的溢出记录和所需容量，在下次检查时发出 ``RuntimeWarning`` 并为后续步骤扩容。已完成的更新不会回滚。
+
+评测、``splatax-view`` 和直接调用 ``GaussianInferenceRenderer.render()`` 会在溢出时扩容并重绘当前帧。
+在外层 ``jax.jit`` 中使用推理接口时，请将溢出元数据一并返回给主机，按上例处理。
+
+对于连续变化的视角，可以让设备先处理一小批视角，再一次读取所有溢出标志。以下示例中，``renderer`` 是固定场景的 ``GaussianInferenceRenderer``，``views`` 是非空的视图矩阵列表。只对溢出的视角调用带自动重试的渲染器。
+
+.. code-block:: python
+
+   @jax.jit
+   def render_view(vm, K):
+       out = renderer.render(viewmat=vm, K=K, width=width, height=height)
+       return out.frame, out.metadata.get("isect_overflow", False)
+
+   frames, flags = zip(*(render_view(vm, K) for vm in views))
+   frames = [
+       renderer.render(viewmat=vm, K=K, width=width, height=height).frame if retry else frame
+       for vm, frame, retry in zip(views, frames, jax.device_get(flags))
+   ]
 
 .. _deterministic-gradients:
 

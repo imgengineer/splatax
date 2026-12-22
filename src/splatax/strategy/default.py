@@ -406,7 +406,7 @@ class DefaultStrategy(Strategy):
             and step % self.refine_every == 0
             and step % self.reset_every >= self.pause_refine_after_reset
         )
-        should_reset = step % self.reset_every == 0 and step > 0
+        should_reset = step % self.reset_every == 0 and step > 0 and "opacities" in optimizers
         if should_refine or should_reset:
             n_dupli, n_split, n_prune = self._refine_and_reset_fused(
                 params,

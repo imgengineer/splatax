@@ -34,18 +34,18 @@ from ._step_types import (
 from .modules import apply_pose_deltas_to_viewmats
 
 
-def _intersection_stats(info: dict[str, Any], loss: Array) -> Array:
+def _intersection_stats(info: dict[str, Any], loss: Array, pending: Array | None) -> Array:
+    required = info["max_isects_required"].astype(jnp.int32)
+    overflow = info["isect_overflow"].astype(jnp.int32)
+    if pending is not None:
+        # Keep transient overflows until the next scheduled host read, even across views.
+        required = jnp.maximum(required, jnp.where(pending[1], pending[0], 0))
+        overflow = overflow | pending[1]
     # Transfer the count, overflow flag and loss in a single 12B device-to-host read.
     loss_bits = jax.lax.bitcast_convert_type(
         jax.lax.stop_gradient(loss).astype(jnp.float32), jnp.int32
     )
-    return jnp.stack(
-        [
-            info["max_isects_required"].astype(jnp.int32),
-            info["isect_overflow"].astype(jnp.int32),
-            loss_bits,
-        ]
-    )
+    return jnp.stack([required, overflow, loss_bits])
 
 
 _CANON_6 = ("means", "scales", "quats", "opacities", "sh0", "shN")
@@ -390,7 +390,7 @@ def build_compiled_train_step(
                     active_mask=active_mask,
                     n_active=n_active,
                 )
-                isect_stat = _intersection_stats(info, loss)
+                isect_stat = _intersection_stats(info, loss, inputs.pending_isects)
                 return loss, (
                     info["radii"],
                     isect_stat,
@@ -665,7 +665,7 @@ def build_compiled_train_step(
                 active_mask=active_mask,
                 n_active=n_active,
             )
-            return loss, (info["radii"], _intersection_stats(info, loss))
+            return loss, (info["radii"], _intersection_stats(info, loss, inputs.pending_isects))
 
         values = LossInputs(
             params=params,

@@ -108,6 +108,7 @@ class StepInputs(NamedTuple):
     tile_bwd_keep: Array | None = None
     tile_bwd_seed: Array | None = None
     shn_v_thr: Array | None = None
+    pending_isects: Array | None = None
 
 
 class StepOutput(NamedTuple):

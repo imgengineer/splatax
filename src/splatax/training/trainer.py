@@ -30,6 +30,7 @@ from ..io_manager.colmap import (
 from ..metrics import LPIPS
 from ..optimizers import SelectiveAdam
 from ..scene import GaussianScene
+from ..scene.components.gaussian_scene import _is_trainable
 from ..stage import Stage
 from ..strategy import DefaultStrategy, MCMCStrategy
 from ..strategy.ops import (
@@ -196,7 +197,9 @@ class Trainer:
                 drop_first_moment=shn_drop_m if name == "shN" else False,
             )
             for name, param in self.scene.splats.items()
+            if _is_trainable(param)
         }
+        self._frozen_splats = tuple(k for k in self.scene.splats if k not in self.optimizers)
 
         self.pose_module: CameraOptModule | None = None
         self._pose_tx: optax.GradientTransformation | None = None
@@ -292,6 +295,8 @@ class Trainer:
         self._lpips_fn: LPIPS | None = None
         self._max_isects_cap: int = 0
         self._max_isects_demand: int = 0
+        self._empty_isects = jnp.zeros((3,), dtype=jnp.int32)
+        self._pending_isects = self._empty_isects
         if self.cfg.use_bucketing:
             self._attach_bucket_hooks()
 
@@ -422,6 +427,10 @@ class Trainer:
                     opt.state[opt._param_key(new_p)] = opt.state.pop(old_key)
                     if name in self.scene.splats:
                         self.scene.splats[name] = new_p
+            for name in self._frozen_splats:
+                self.scene.splats[name].set_value(
+                    _put_on_device(np.asarray(new_params[name])[:n], dev)
+                )
             if b["update_default_stats"]:
                 self.strategy_state["grad2d"] = _put_on_device(np.asarray(b["grad2d"])[:n], dev)
                 self.strategy_state["count"] = _put_on_device(np.asarray(b["count"])[:n], dev)
@@ -452,6 +461,9 @@ class Trainer:
                 st = opt.state[opt._param_key(p)]
                 st["exp_avg"] = st["exp_avg"][:0]
                 st["exp_avg_sq"] = st["exp_avg_sq"][:0]
+                p.set_raw_value(p.get_raw_value()[:0])
+            for name in self._frozen_splats:
+                p = self.scene.splats[name]
                 p.set_raw_value(p.get_raw_value()[:0])
             if update_default_stats:
                 self.strategy_state["grad2d"] = None
@@ -498,6 +510,7 @@ class Trainer:
                     on_read=self._on_bucket_read,
                     on_write=self._on_bucket_write,
                 )
+        for p in self.scene.splats.values():
             if isinstance(p, nnx.Variable) and id(p) not in self._hooked_param_ids:
                 meta = p._var_metadata
                 if meta is None:
@@ -553,10 +566,12 @@ class Trainer:
     ) -> int:
         """Record a pair-arena overflow reported by a jitted step; returns the pairs required."""
         arr = np.asarray(isect_stat)
+        self._pending_isects = self._empty_isects
         required, overflowed = int(arr[0]), int(arr[1])
         if overflowed:
             self._max_isects_demand = max(
-                self._max_isects_demand, min(self._bucket_pair_cap(required * 2), bound)
+                self._max_isects_demand,
+                min(self._bucket_pair_cap(required * 2), max(bound, required)),
             )
             arena = "the static default" if max_isects is None else f"max_isects={max_isects:,}"
             warnings.warn(
@@ -752,6 +767,10 @@ class Trainer:
                         depth_points = depth_points.at[..., :2].divide(jnp.float32(ds_factor))
         sh_degree = min(step // max(self.cfg.sh_degree_interval, 1), self.cfg.sh_degree)
         n = self._raw_num_gaussians()
+        if n == 0:
+            raise ValueError(
+                "Cannot train an empty Gaussian scene. Check initialization or pruning."
+            )
         C = int(viewmats.shape[0])
 
         if self._final_means_lr is not None and "means" in self.optimizers:
@@ -846,7 +865,11 @@ class Trainer:
             )
 
         if isinstance(self.strategy, MCMCStrategy):
-            lr_means = self.optimizers["means"].param_groups[0]["lr"]
+            lr_means = (
+                self.optimizers["means"].param_groups[0]["lr"]
+                if "means" in self.optimizers
+                else 0.0
+            )
             self.strategy.step_post_backward(
                 self.scene.splats,
                 self.optimizers,
@@ -961,10 +984,14 @@ class Trainer:
             pose_embeds=aux.pose_embeds,
             post_params=aux.post_params,
         )
-        (loss, (info, isect_stat)), gradients = loss_and_grad(values, batch, packed_slots_arr)
+        (loss, (info, isect_stat)), gradients = loss_and_grad(
+            values, batch, packed_slots_arr, self._pending_isects
+        )
         if compiled:
             if sync_loss or step < 20 or (step < 500 and step % 50 == 0) or step % 500 == 0:
                 isect_check = (isect_stat, max_isects_aux, max_isects_bound)
+            else:
+                self._pending_isects = isect_stat
             info.update(
                 width=width,
                 height=height,

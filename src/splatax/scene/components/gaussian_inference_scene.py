@@ -31,6 +31,7 @@ class GaussianInferenceScene(Scene):
         self.sh_degree: int | None = None
         self.sh_compression_mode: SHCompressionMode | None = None
         self.num_gaussians: int = 0
+        self._revision = 0
         self.component_names: list[str] = []
         self.component_index: Array = jnp.zeros((0,), dtype=_idx_dtype())
         self._sh_compressed_cache: tuple[tuple[Any, ...], tuple[Array, Array]] | None = None
@@ -56,6 +57,7 @@ class GaussianInferenceScene(Scene):
         self.sh_degree = None
         self.sh_compression_mode = None
         self.num_gaussians = 0
+        self._revision += 1
         self.component_names = []
         self.component_index = jnp.zeros((0,), dtype=_idx_dtype())
         self._sh_compressed_cache = None
@@ -129,6 +131,7 @@ class GaussianInferenceScene(Scene):
                 axis=0,
             )
             self.num_gaussians += n_local
+        self._revision += 1
         self._sh_compressed_cache = None
         self._block_aabb_cache = None
 

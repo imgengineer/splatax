@@ -38,6 +38,7 @@ _INFERENCE_ACCEPTED_KWARGS = frozenset(
         "width",
         "height",
         "tile_size",
+        "max_isects",
         "near_plane",
         "far_plane",
         "radius_clip",
@@ -228,6 +229,7 @@ def _infer_gpu_pipeline(
     sh_compressed: tuple[Array, Array] | None = None,
     block_aabb: Array | None = None,
     output_rgbt_f16: bool = False,
+    max_isects: int | None = None,
 ):
     _proj_sh_fn: Any
     _macro16_fn: Any
@@ -260,7 +262,7 @@ def _infer_gpu_pipeline(
         comp = compress_sh3(colors_packed.reshape((-1, 16, 3)), opacities, sh_compression_mode)
 
     use_fused_aos = output_rgbt_f16
-    eff_ts = 16 if tile_size == 8 else tile_size
+    eff_ts = 16  # 8x8 rasterization also uses 16x16 macro-tiles for intersection.
     eff_tw = (width + eff_ts - 1) // eff_ts
     eff_th = (height + eff_ts - 1) // eff_ts
     proj_kw: dict[str, Any] = {
@@ -279,8 +281,10 @@ def _infer_gpu_pipeline(
         from splatax.pallas.isect import should_use_inline_meta_3dgs
 
         n_gauss = int(qso_packed.shape[0])
-        is_padded = isinstance(means_planar, jax.core.Tracer) or isinstance(
-            viewmat, jax.core.Tracer
+        is_padded = (
+            max_isects is not None
+            or isinstance(means_planar, jax.core.Tracer)
+            or isinstance(viewmat, jax.core.Tracer)
         )
         use_inl = should_use_inline_meta_3dgs(
             n_gauss,
@@ -335,64 +339,42 @@ def _infer_gpu_pipeline(
     packed_aos = colors_or_aos if use_fused_aos else None
     can_skip_tail = not bool(jax.config.jax_enable_x64)
     bg = None if background is None else jnp.asarray(background, dtype=jnp.float32).reshape(1, 3)
-    isect_extra: dict[str, Any] = {
-        "_coalesced_emit": None,
-        "_precomputed_counts": precomputed_counts,
-        "_packed_aos": packed_aos,
-    }
-
-    if tile_size == 8:
-        # HiGS two-level macro-tile pipeline: coarse 16x16 isect/sort + 4-warp 8x8 sub-tile culling
-        _, isect_ids, flatten_ids, pair_count = isect_tiles(
-            means2d,
-            radii,
-            depths,
-            16,
-            eff_tw,
-            eff_th,
-            sort=True,
-            packed=False,
-            conics=conics,
-            opacities=opacities,
-            _skip_tail=can_skip_tail,
-            _return_pair_count=True,
-            **isect_extra,
-        )
-        macro_offsets = isect_offset_encode(isect_ids, 1, eff_tw, eff_th, _pair_count=pair_count)
-        return _macro16_fn(
-            means2d,
-            conics,
-            colors,
-            opacities,
-            width,
-            height,
-            macro_offsets,
-            flatten_ids,
-            background=bg,
-            pair_count=pair_count,
-            output_rgbt_f16=output_rgbt_f16,
-            packed_aos=packed_aos,
-        )
-
-    _, isect_ids, flatten_ids, pair_count = isect_tiles(
+    _, isect_ids, flatten_ids, pair_count, required, overflow = isect_tiles(
         means2d,
         radii,
         depths,
-        tile_size,
+        eff_ts,
         eff_tw,
         eff_th,
         sort=True,
         packed=False,
         conics=conics,
         opacities=opacities,
+        max_isects=max_isects,
         _skip_tail=can_skip_tail,
-        _return_pair_count=True,
-        **isect_extra,
+        _return_overflow=True,
+        _precomputed_counts=precomputed_counts,
+        _packed_aos=packed_aos,
     )
     offsets = isect_offset_encode(isect_ids, 1, eff_tw, eff_th, _pair_count=pair_count)
-
-    if output_rgbt_f16:
-        return _rgbt_f16_fn(
+    if tile_size == 8:
+        # HiGS two-level macro-tile pipeline: coarse 16x16 isect/sort + 4-warp 8x8 sub-tile culling
+        result = _macro16_fn(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            width,
+            height,
+            offsets,
+            flatten_ids,
+            background=bg,
+            pair_count=pair_count,
+            output_rgbt_f16=output_rgbt_f16,
+            packed_aos=packed_aos,
+        )
+    elif output_rgbt_f16:
+        result = _rgbt_f16_fn(
             means2d,
             conics,
             colors,
@@ -406,20 +388,24 @@ def _infer_gpu_pipeline(
             pair_count=pair_count,
             packed_aos=packed_aos,
         )
-    return rasterize_to_pixels(
-        means2d,
-        conics,
-        colors,
-        opacities,
-        width,
-        height,
-        tile_size,
-        offsets,
-        flatten_ids,
-        backgrounds=bg,
-        packed=False,
-        _pair_count=pair_count,
-    )
+    else:
+        result = rasterize_to_pixels(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            width,
+            height,
+            tile_size,
+            offsets,
+            flatten_ids,
+            backgrounds=bg,
+            packed=False,
+            _pair_count=pair_count,
+        )
+    if output_rgbt_f16 and flatten_ids.size >= qso_packed.shape[0] * eff_tw * eff_th:
+        return result, None, None
+    return result, required[0], overflow[0]
 
 
 def _render_inference_raw(
@@ -442,7 +428,9 @@ def _render_inference_raw(
     *,
     sh_compressed: tuple[Array, Array] | None = None,
     block_aabb: Array | None = None,
-) -> tuple[Array, Array]:
+    output_rgbt_f16: bool = False,
+    max_isects: int | None = None,
+) -> tuple[Any, Array | None, Array | None]:
     if tile_size in (8, 16) and (_use_pallas(jnp.float32) or _use_cute(jnp.float32)):
         return _infer_gpu_pipeline(
             means_planar,
@@ -464,7 +452,8 @@ def _render_inference_raw(
             backend="pallas" if _use_pallas(jnp.float32) else "cute",
             sh_compressed=sh_compressed,
             block_aabb=block_aabb,
-            output_rgbt_f16=False,
+            output_rgbt_f16=output_rgbt_f16,
+            max_isects=max_isects,
         )
 
     means, quats, scales, opacities, colors, scene_sh = _unpack_inference_scene(
@@ -484,7 +473,8 @@ def _render_inference_raw(
     if background is not None:
         bg = jnp.asarray(background, dtype=jnp.float32).reshape(1, 3)
 
-    renders, alphas, _ = rasterization(
+    renders, alphas, meta = rasterization(
+        max_isects=max_isects,
         means=jax.lax.stop_gradient(means),
         quats=jax.lax.stop_gradient(quats),
         scales=jax.lax.stop_gradient(scales),
@@ -505,75 +495,14 @@ def _render_inference_raw(
         render_mode="RGB",
         camera_model="pinhole",
     )
-    return renders, alphas
-
-
-def _render_inference_rgbt_f16(
-    means_planar: Array,
-    qso_packed: Array,
-    colors_packed: Array,
-    viewmat: Array,
-    K: Array,
-    width: int,
-    height: int,
-    scene_sh_degree: int,
-    effective_sh_degree: int,
-    tile_size: int,
-    near_plane: float,
-    far_plane: float,
-    radius_clip: float,
-    eps2d: float,
-    sh_compression_mode: SHCompressionMode,
-    background: Array | None,
-    *,
-    sh_compressed: tuple[Array, Array] | None = None,
-    block_aabb: Array | None = None,
-) -> Array:
-    """Zero-unpack inference render returning ``[1, H, W, 4]`` float16 RGBT directly."""
-    if tile_size in (8, 16) and (_use_pallas(jnp.float32) or _use_cute(jnp.float32)):
-        return _infer_gpu_pipeline(
-            means_planar,
-            qso_packed,
-            colors_packed,
-            viewmat,
-            K,
-            width,
-            height,
-            scene_sh_degree,
-            effective_sh_degree,
-            tile_size,
-            near_plane,
-            far_plane,
-            radius_clip,
-            eps2d,
-            sh_compression_mode,
-            background,
-            backend="pallas" if _use_pallas(jnp.float32) else "cute",
-            sh_compressed=sh_compressed,
-            block_aabb=block_aabb,
-            output_rgbt_f16=True,
-        )
-    renders, alphas = _render_inference_raw(
-        means_planar,
-        qso_packed,
-        colors_packed,
-        viewmat,
-        K,
-        width,
-        height,
-        scene_sh_degree,
-        effective_sh_degree,
-        tile_size,
-        near_plane,
-        far_plane,
-        radius_clip,
-        eps2d,
-        sh_compression_mode,
-        background,
-        sh_compressed=sh_compressed,
-    )
-    transmittance = 1.0 - alphas
-    return jnp.concatenate([renders, transmittance], axis=-1).astype(jnp.float16)
+    result = (renders, alphas)
+    if output_rgbt_f16:
+        frame = jnp.concatenate([renders, 1.0 - alphas], axis=-1).astype(jnp.float16)
+        # No scalar read on views where the arena fits every possible pair.
+        if meta["flatten_ids"].size >= means.shape[0] * meta["tile_width"] * meta["tile_height"]:
+            return frame, None, None
+        return frame, meta["max_isects_required"], meta["isect_overflow"]
+    return result, meta["max_isects_required"], meta["isect_overflow"]
 
 
 def _validate_inference_request(request: dict[str, Any]) -> dict[str, Any]:
@@ -616,6 +545,7 @@ def _validate_inference_request(request: dict[str, Any]) -> dict[str, Any]:
         "width": request.get("width"),
         "height": request.get("height"),
         "tile_size": tile_size,
+        "max_isects": request.get("max_isects"),
         "near_plane": request.get("near_plane", 0.01),
         "far_plane": request.get("far_plane", 1e10),
         "radius_clip": request.get("radius_clip", 0.0),
@@ -664,7 +594,12 @@ def rasterize_gaussian_inference_scene(
     out: RenderReturn | None = None,
     **request: Any,
 ) -> RenderReturn:
-    """Render a :class:`GaussianInferenceScene` (stateless float32 RGB + alpha path)."""
+    """Render a :class:`GaussianInferenceScene` as float32 RGB with alpha in metadata.
+
+    When tracing with JAX, ``max_isects`` sets the static intersection capacity.
+    Inspect ``isect_overflow`` and ``max_isects_required`` in the returned metadata
+    before using a frame rendered with a limited capacity.
+    """
     if not isinstance(scene, GaussianInferenceScene):
         raise TypeError(
             f"rasterize_gaussian_inference_scene requires a GaussianInferenceScene; "
@@ -692,7 +627,7 @@ def rasterize_gaussian_inference_scene(
     assert scene.sh_degree is not None and scene.sh_compression_mode is not None
     sh_comp = _get_cached_sh_compressed(scene)
     block_aabb = _get_cached_block_aabb(scene)
-    renders, alphas = _render_inference_raw(
+    (renders, alphas), required, overflow = _render_inference_raw(
         scene.means_planar,
         scene.qso_packed,
         scene.colors_packed,
@@ -711,13 +646,15 @@ def rasterize_gaussian_inference_scene(
         rest["background"],
         sh_compressed=sh_comp,
         block_aabb=block_aabb,
+        max_isects=rest["max_isects"],
     )
 
+    metadata = {"alpha": alphas, "max_isects_required": required, "isect_overflow": overflow}
     if out is None:
-        return RenderReturn(frame=renders, metadata={"alpha": alphas})
+        return RenderReturn(frame=renders, metadata=metadata)
     out.frame = renders
     out.metadata.clear()
-    out.metadata["alpha"] = alphas
+    out.metadata.update(metadata)
     return out
 
 

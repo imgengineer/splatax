@@ -5,9 +5,8 @@
 
 from __future__ import annotations
 
-import math
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -17,6 +16,7 @@ import jax.numpy as jnp
 from flax import nnx
 from jax import Array
 
+from .._rendering_tiles import _render_with_retry as _render_eval_frame
 from ..data import Frame
 from ..exporter import export_splats
 from ..metrics import LPIPS, compute_image_metrics
@@ -27,21 +27,6 @@ from .checkpoint import (
     load_checkpoint as _load_orbax_checkpoint,
     save_checkpoint as _save_orbax_checkpoint,
 )
-
-
-def _render_eval_frame(
-    render: Callable[..., tuple[Array, Array, Array]], *args: Any, max_isects: int | None
-) -> tuple[Array, int | None]:
-    """Retry a truncated frame before scoring it, retaining the larger capacity for later views."""
-    image, required, overflow = render(*args, max_isects=max_isects)
-    if bool(overflow):
-        max_isects = 1 << (int(required) - 1).bit_length()
-        image, required, overflow = render(*args, max_isects=max_isects)
-        if bool(overflow):
-            raise RuntimeError(
-                f"Evaluation still overflowed {max_isects=} ({int(required)} required)"
-            )
-    return image, max_isects
 
 
 def evaluate_trainer(
@@ -277,6 +262,37 @@ def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
     # arrays and decode auxiliary states before discarding it or changing any parameters.
     if set(saved_splats) != set(self.scene.splats):
         raise ValueError("Checkpoint splat names do not match the trainer's scene")
+    metadata = ckpt["metadata"]
+    strategy = metadata.get("config", {}).get("strategy", metadata.get("strategy"))
+    if strategy is not None and strategy != self.cfg.strategy:
+        raise ValueError(f"Checkpoint strategy {strategy!r} does not match {self.cfg.strategy!r}")
+    n = ckpt["num_gaussians"]
+    for name, arr in saved_splats.items():
+        entry = self.scene.splats[name]
+        current = entry.get_raw_value() if isinstance(entry, nnx.Variable) else entry
+        if arr.shape != (n, *current.shape[1:]) or arr.dtype != current.dtype:
+            raise ValueError(f"Incompatible checkpoint splat {name}: {arr.shape}, {arr.dtype}")
+
+    stats = ckpt["strategy_state"]
+    if self.cfg.strategy == "default":
+        if not {"grad2d", "count", "scene_scale"} <= stats.keys():
+            raise ValueError("Incompatible checkpoint for default strategy")
+        for key in ("grad2d", "count", "radii"):
+            if stats.get(key) is not None and jnp.shape(stats[key]) != (n,):
+                raise ValueError(f"Incompatible checkpoint strategy statistic {key}")
+    elif jnp.shape(stats.get("binoms")) != (51, 51):
+        raise ValueError("Incompatible checkpoint for MCMC strategy")
+
+    if saved_m.keys() != saved_v.keys() or (saved_m and saved_m.keys() != self.optimizers.keys()):
+        raise ValueError("Incompatible checkpoint optimizer names")
+    for name, opt in self.optimizers.items():
+        m, v = opt._moment_specs(saved_splats[name])
+        for values, spec in ((saved_m, m), (saved_v, v)):
+            if name not in values:
+                values[name] = jnp.zeros(spec.shape, dtype=spec.dtype)
+            elif values[name].shape != spec.shape or values[name].dtype != spec.dtype:
+                raise ValueError(f"Incompatible checkpoint optimizer moments for {name}")
+
     aux = ckpt["aux"]
     restored = GaussianScene(self.scene.id)
     restored.splats = nnx.Dict({k: nnx.Param(v) for k, v in saved_splats.items()})
@@ -297,17 +313,29 @@ def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
         ("bilateral_grid", self.bilateral_grid, self._post_opt_state),
         ("ppisp", self.ppisp, self._post_opt_state),
     ):
-        if module is None or key not in aux:
+        if (module is not None) != (key in aux):
+            raise ValueError(f"Checkpoint and trainer disagree on {key}")
+        if module is None:
             continue
         entry_aux = aux[key]
-        expected = {"pose_opt": {"embeds"}, "bilateral_grid": {"grids"}}
-        keys = set(module.param_dict()) if key == "ppisp" else expected[key]
-        if set(entry_aux["params"]) != keys:
+        if key == "ppisp":
+            expected = module.param_dict()
+        elif key == "pose_opt":
+            expected = {"embeds": module.embeds.get_value()}
+        else:
+            expected = {"grids": module.grids.get_value()}
+        params = entry_aux.get("params", {})
+        if params.keys() != expected.keys() or any(
+            params[k].shape != x.shape or params[k].dtype != x.dtype for k, x in expected.items()
+        ):
             raise ValueError(f"Invalid checkpoint parameters for {key}")
-        if "opt_leaves" in entry_aux and state is not None:
-            entry_aux["opt_state"] = _restore_optax_adam_state(state, entry_aux["opt_leaves"])
+        if state is not None:
+            entry_aux["opt_state"] = _restore_optax_adam_state(
+                state, entry_aux.get("opt_leaves", {})
+            )
 
     self._invalidate_bucket()
+    self._pending_isects = self._empty_isects
     self._syncing_bucket = True
     try:
         for name, arr in saved_splats.items():
@@ -332,27 +360,8 @@ def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
                 st = opt._ensure_state(p, arr)
                 # Older checkpoints only stored the zero-based training step.
                 st["step"] = jnp.float32(ckpt["opt_steps"].get(name, ckpt["step"] + 1))
-                fallback_dtype = opt.moment_dtype if opt.moment_dtype is not None else arr.dtype
-                use_row_v = opt.row_second_moment and arr.ndim > 1 and math.prod(arr.shape[1:]) > 1
-                use_drop_m = use_row_v and opt.drop_first_moment
-                m_fallback_shape = (
-                    (arr.shape[0], 0) + (1,) * (arr.ndim - 2) if use_drop_m else arr.shape
-                )
-                m_fallback_dtype = arr.dtype if use_drop_m else fallback_dtype
-                v_fallback_shape = (
-                    (arr.shape[0],) + (1,) * (arr.ndim - 1) if use_row_v else arr.shape
-                )
-                v_fallback_dtype = arr.dtype if use_row_v else fallback_dtype
-                st["exp_avg"] = (
-                    saved_m[name]
-                    if name in saved_m
-                    else jnp.zeros(m_fallback_shape, dtype=m_fallback_dtype)
-                )
-                st["exp_avg_sq"] = (
-                    saved_v[name]
-                    if name in saved_v
-                    else jnp.zeros(v_fallback_shape, dtype=v_fallback_dtype)
-                )
+                st["exp_avg"] = saved_m[name]
+                st["exp_avg_sq"] = saved_v[name]
 
         self.scene.component_names = restored.component_names
         self.scene.component_index = restored.component_index

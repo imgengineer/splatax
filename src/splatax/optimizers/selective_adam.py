@@ -240,20 +240,28 @@ class SelectiveAdam:
             return p
         return val
 
+    def _moment_specs(self, val: Array) -> tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct]:
+        """Describe Adam buffers without allocating them during checkpoint validation."""
+        m_dtype = self.moment_dtype if self.moment_dtype is not None else val.dtype
+        use_row_v = self.row_second_moment and val.ndim > 1 and math.prod(val.shape[1:]) > 1
+        use_drop_m = use_row_v and self.drop_first_moment
+        m_shape = (val.shape[0], 0) + (1,) * (val.ndim - 2) if use_drop_m else val.shape
+        v_shape = (val.shape[0],) + (1,) * (val.ndim - 1) if use_row_v else val.shape
+        v_dtype = val.dtype if use_row_v else m_dtype
+        return (
+            jax.ShapeDtypeStruct(m_shape, val.dtype if use_drop_m else m_dtype),
+            jax.ShapeDtypeStruct(v_shape, v_dtype),
+        )
+
     def _ensure_state(self, p: Any, val: Array) -> dict[str, Array]:
         key = self._param_key(p)
         st = self.state.get(key)
         if st is None:
-            m_dtype = self.moment_dtype if self.moment_dtype is not None else val.dtype
-            use_row_v = self.row_second_moment and val.ndim > 1 and math.prod(val.shape[1:]) > 1
-            use_drop_m = use_row_v and self.drop_first_moment
-            m_shape = (val.shape[0], 0) + (1,) * (val.ndim - 2) if use_drop_m else val.shape
-            v_shape = (val.shape[0],) + (1,) * (val.ndim - 1) if use_row_v else val.shape
-            v_dtype = val.dtype if use_row_v else m_dtype
+            m, v = self._moment_specs(val)
             st = {
                 "step": jnp.zeros((), dtype=jnp.float32),
-                "exp_avg": jnp.zeros(m_shape, dtype=val.dtype if use_drop_m else m_dtype),
-                "exp_avg_sq": jnp.zeros(v_shape, dtype=v_dtype),
+                "exp_avg": jnp.zeros(m.shape, dtype=m.dtype),
+                "exp_avg_sq": jnp.zeros(v.shape, dtype=v.dtype),
             }
             self.state[key] = st
         return st

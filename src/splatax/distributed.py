@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import multiprocessing as mp
 import os
 import socket
@@ -76,7 +77,7 @@ def all_gather_tensor_list(
         return [jax.lax.all_gather(t, axis_name=axis_name, tiled=True) for t in tensors]
 
     trailing = [t.shape[1:] for t in tensors]
-    widths = [int(t.size // max(n, 1)) for t in tensors]
+    widths = [math.prod(shape) for shape in trailing]
     packed = jnp.concatenate(
         [t.reshape(n, w) for t, w in zip(tensors, widths, strict=True)], axis=-1
     )
@@ -118,7 +119,8 @@ def _exchange_single_dtype_variable(
     r_idx = jnp.searchsorted(out_ends, slots, side="right")
     in_bounds = r_idx < world_size
     safe_r = jnp.minimum(r_idx, world_size - 1)
-    c_idx = jnp.clip(slots - out_starts[safe_r], 0, max(cap_chunk - 1, 0))
+    c_idx = slots - out_starts[safe_r]
+    in_bounds &= c_idx < cap_chunk
     compacted = recv_buf[safe_r, c_idx]
     return jnp.where(in_bounds[:, None], compacted, jnp.zeros((), dtype=packed.dtype))
 
@@ -143,6 +145,8 @@ def all_to_all_tensor_list(
       exchanges via ``jax.lax.all_to_all``, and compactly gathers valid received rows into
       the prefix ``[0 : sum(output_splits))`` (zero-padded up to ``output_size`` if static
       SPMD shapes exceed a rank's received count).
+    - ``splits`` must partition the input rows. ``max_chunk`` must accommodate every
+      split and ``output_size`` must accommodate the received rows.
     """
     if world_size == 1 or axis_name is None:
         return [jnp.asarray(t) for t in tensor_list]
@@ -156,15 +160,12 @@ def all_to_all_tensor_list(
     if any(int(t.shape[0]) != n for t in tensors):
         raise ValueError("All tensors in tensor_list must share the same leading dimension N")
 
-    splits_arr = jnp.asarray(splits, dtype=jnp.int32).reshape(world_size)
-    if output_splits is not None:
-        if len(output_splits) != world_size:
-            raise ValueError(f"Expected {world_size} output_splits, got {len(output_splits)}")
-        out_splits_arr = jnp.asarray(output_splits, dtype=jnp.int32).reshape(world_size)
-    else:
-        out_splits_arr = jax.lax.all_to_all(
-            splits_arr, axis_name=axis_name, split_axis=0, concat_axis=0
-        )
+    if max_chunk is not None and (max_chunk < 1 or max_chunk * world_size < n):
+        raise ValueError("max_chunk is too small to partition the input rows")
+    if output_size is not None and output_size < 0:
+        raise ValueError("output_size must be non-negative")
+    if output_splits is not None and len(output_splits) != world_size:
+        raise ValueError(f"Expected {world_size} output_splits, got {len(output_splits)}")
 
     # Check if we statically know splits and output_splits are uniform equal splits.
     static_splits = (
@@ -202,13 +203,52 @@ def all_to_all_tensor_list(
     else:
         out_len = world_size * cap_chunk
 
+    if static_splits is not None:
+        if min(static_splits) < 0 or sum(static_splits) != n:
+            raise ValueError("splits must be non-negative and sum to the input row count")
+        if max(static_splits) > cap_chunk:
+            raise ValueError("max_chunk is smaller than a split")
+    if static_out_splits is not None:
+        if min(static_out_splits) < 0 or max(static_out_splits) > cap_chunk:
+            raise ValueError("output_splits must be between zero and max_chunk")
+        if sum(static_out_splits) > out_len:
+            raise ValueError("output_size is smaller than the received row count")
+
+    splits_arr = jnp.asarray(splits, dtype=jnp.int32).reshape(world_size)
+    if output_splits is not None:
+        out_splits_arr = jnp.asarray(output_splits, dtype=jnp.int32).reshape(world_size)
+    else:
+        out_splits_arr = jax.lax.all_to_all(
+            splits_arr, axis_name=axis_name, split_axis=0, concat_axis=0
+        )
+
+    if static_splits is None or (
+        static_out_splits is None and (output_splits is not None or output_size is not None)
+    ):
+        invalid = (
+            (jnp.sum(splits_arr) != n)
+            | jnp.any((splits_arr < 0) | (splits_arr > cap_chunk))
+            | jnp.any((out_splits_arr < 0) | (out_splits_arr > cap_chunk))
+            | (jnp.sum(out_splits_arr) > out_len)
+        )
+
+        def fail_if_invalid(flag):
+            # vmap may evaluate both arms of a batched conditional.
+            if flag:
+                raise ValueError(
+                    "Invalid splits or insufficient max_chunk/output_size for all-to-all"
+                )
+
+        # A traced split cannot be checked in Python. Only the error path calls the host.
+        jax.lax.cond(invalid, lambda: jax.debug.callback(fail_if_invalid, invalid), lambda: None)
+
     # Group by dtype if mixed dtypes are supplied; single concatenated collective otherwise.
     dtypes = {t.dtype for t in tensors}
     if len(dtypes) > 1:
         results: list[Array] = []
         for t in tensors:
             tail = t.shape[1:]
-            w = int(t.size // max(n, 1)) if n > 0 else 1
+            w = math.prod(tail)
             flat = t.reshape(n, w)
             if equal_fast:
                 ex = jax.lax.all_to_all(
@@ -225,10 +265,7 @@ def all_to_all_tensor_list(
         return results
 
     trailing = [t.shape[1:] for t in tensors]
-    widths = [
-        int(t.size // max(n, 1)) if n > 0 else int(jnp.prod(jnp.array(t.shape[1:] or (1,))))
-        for t in tensors
-    ]
+    widths = [math.prod(shape) for shape in trailing]
     packed = jnp.concatenate(
         [t.reshape(n, w) for t, w in zip(tensors, widths, strict=True)], axis=-1
     )

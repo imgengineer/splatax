@@ -56,7 +56,7 @@ def sort_centers(centers: Array | np.ndarray, indices: Array | np.ndarray) -> Ar
     max_vals = np.max(c, axis=0)
     lengths = max_vals - min_vals
     lengths = np.where(lengths == 0.0, 1.0, lengths)
-    scaled = np.floor((c - min_vals) / lengths * 1024.0).astype(np.int32)
+    scaled = np.minimum(np.floor((c - min_vals) / lengths * 1024.0), 1023).astype(np.int32)
     morton = encode_morton3_vec(scaled[:, 0], scaled[:, 1], scaled[:, 2])
     order = np.argsort(morton, kind="stable")
     return jnp.asarray(idx[order], dtype=jnp.int32)
@@ -590,7 +590,7 @@ def export_splats(
     )
 
     sh0_flat = sh0_np[:, 0, :]
-    shN_flat = shN_np.transpose(0, 2, 1).reshape(total_splats, -1)
+    shN_flat = shN_np.transpose(0, 2, 1).reshape(total_splats, shN_np.shape[1] * 3)
 
     invalid_mask = (
         ~np.isfinite(means_np).all(axis=1)

@@ -181,7 +181,7 @@ def se3_interpolate_tracks(
     offsets = jnp.asarray(pose_offsets, dtype=jnp.int32).reshape(-1)
     counts = jnp.asarray(pose_counts, dtype=jnp.int32).reshape(-1)
     num_tracks = offsets.shape[0]
-    qt = jnp.asarray(query_time, dtype=times.dtype)
+    qt = jnp.asarray(query_time)
     if qt.size == 1:
         qt = jnp.broadcast_to(qt.reshape(()), (num_tracks,))
     else:
@@ -235,9 +235,9 @@ def se3_interpolate_tracks(
 def _two_pose_interp(trans0, rot0, time0, trans1, rot1, time1, query_time):
     t0, q0 = _check_t_q(trans0, rot0)
     t1, q1 = _check_t_q(trans1, rot1)
-    tm0 = jnp.asarray(time0, dtype=jnp.float32).reshape(-1)
-    tm1 = jnp.asarray(time1, dtype=jnp.float32).reshape(-1)
-    qt = jnp.asarray(query_time, dtype=jnp.float32).reshape(-1)
+    tm0 = jnp.asarray(time0).reshape(-1)
+    tm1 = jnp.asarray(time1).reshape(-1)
+    qt = jnp.asarray(query_time).reshape(-1)
     swap = tm0 > tm1
     t_a = jnp.where(swap[:, None], t1, t0)
     t_b = jnp.where(swap[:, None], t0, t1)
@@ -245,9 +245,10 @@ def _two_pose_interp(trans0, rot0, time0, trans1, rot1, time1, query_time):
     q_b = jnp.where(swap[:, None], q0, q1)
     tm_a = jnp.where(swap, tm1, tm0)
     tm_b = jnp.where(swap, tm0, tm1)
-    span = tm_b - tm_a
+    # Subtract before casting so that nearby absolute timestamps remain distinct.
+    span = (tm_b - tm_a).astype(t_a.dtype)
     safe_span = jnp.where(span != 0.0, span, 1.0)
-    alpha = jnp.where(span != 0.0, (qt - tm_a) / safe_span, 0.0)
+    alpha = jnp.where(span != 0.0, (qt - tm_a).astype(t_a.dtype) / safe_span, 0.0)
     out_of_bounds = (qt < tm_a) | (qt > tm_b)
     interp_t = (1.0 - alpha[:, None]) * t_a + alpha[:, None] * t_b
     interp_q = quat_slerp(q_a, q_b, alpha)
@@ -293,8 +294,8 @@ def trajectory_transform_point_1pose(
 ) -> dict[str, Array]:
     """Transform point by a single static pose; out_of_bounds if query_time != time."""
     t, q = _check_t_q(trans, rot)
-    tm = jnp.asarray(time, dtype=jnp.float32).reshape(-1)
-    qt = jnp.asarray(query_time, dtype=jnp.float32).reshape(-1)
+    tm = jnp.asarray(time).reshape(-1)
+    qt = jnp.asarray(query_time).reshape(-1)
     out_point = se3pose_transform_point(t, q, jnp.asarray(point, dtype=jnp.float32))
     return {"point": out_point, "out_of_bounds": qt != tm}
 

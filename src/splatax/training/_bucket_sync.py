@@ -261,6 +261,9 @@ def publish_step_state(
             group["params"][0] = updated_p
             opt.state[opt._param_key(updated_p)] = opt.state.pop(old_key)
             trainer.scene.splats[name] = updated_p
+    # Frozen values also passed through the donated pytree. Keep their returned buffers.
+    for name in trainer._frozen_splats:
+        trainer.scene.splats[name].set_value(state.params[name])
     trainer._owned_param_ids = {id(v) for v in state.params.values()}
 
     if spec.update_default_stats:

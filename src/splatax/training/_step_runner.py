@@ -67,6 +67,8 @@ def _mcmc_schedule(self: Any, step: int):
             if self.strategy.noise_injection_stop_iter >= 0
             else float("inf")
         )
+        if "means" not in self.optimizers:
+            mcmc_noise_stop = 0.0
         if step < mcmc_noise_stop and not should_refine_mcmc:
             lr_means_val = float(self.optimizers["means"].param_groups[0]["lr"])
             ns_val = lr_means_val * float(self.strategy.noise_lr)
@@ -254,6 +256,7 @@ def _step_inputs(
         tile_bwd_keep=tile_keep,
         tile_bwd_seed=tile_seed,
         shn_v_thr=self._shn_v_thr_arr if spec.shn_gate else None,
+        pending_isects=self._pending_isects,
     )
 
 
@@ -282,7 +285,9 @@ def _check_intersections(
         )
     )
     synced_loss_val: float | None = None
-    if should_check_pc:
+    if not should_check_pc:
+        self._pending_isects = isect_stat
+    else:
         isect_host = np.asarray(isect_stat, dtype=np.int32)
         if sync_loss and loss.dtype == jnp.float32 and isect_host.size >= 3:
             synced_loss_val = float(isect_host[2:3].view(np.float32)[0])

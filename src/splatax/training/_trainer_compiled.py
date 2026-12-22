@@ -15,7 +15,7 @@ import jax.numpy as jnp
 from .._ops import _use_cute, _use_pallas
 from ._loss import LossConfig, image_loss, regularize_splats
 from ._render import make_trainer_render
-from ._step import build_compiled_train_step
+from ._step import _intersection_stats, build_compiled_train_step
 from ._step_types import LossInputs, StepSpec, TrainBatch
 from .modules import (
     apply_pose_deltas_to_viewmats,
@@ -255,7 +255,7 @@ def get_trainer_loss_and_grad(
     normal_w, dist_w = geometry_weights
     use_geom = trainer.cfg.mode == "2dgs" and (normal_w > 0 or dist_w > 0)
 
-    def _loss_and_grad(values: LossInputs, batch: TrainBatch, packed_slots_arr):
+    def _loss_and_grad(values: LossInputs, batch: TrainBatch, packed_slots_arr, pending_isects):
         packed_slots = None if packed_cap is None else (packed_slots_arr, packed_cap)
 
         def _loss_fn(args: LossInputs):
@@ -298,9 +298,7 @@ def get_trainer_loss_and_grad(
             if not compiled:
                 return loss, (info, None)
             # Keep the large intersection buffers inside the compiled computation.
-            isect_stat = jnp.stack([info["max_isects_required"], info["isect_overflow"]]).astype(
-                jnp.int32
-            )
+            isect_stat = _intersection_stats(info, loss, pending_isects)
             compact = {"radii": info["radii"]}
             if packed_cap is not None:
                 for name in ("batch_ids", "camera_ids", "gaussian_ids"):

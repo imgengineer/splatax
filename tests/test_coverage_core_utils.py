@@ -326,8 +326,9 @@ def test_viewer_camera_initial_renderer_server_and_main(tmp_path, monkeypatch, c
     def fake_get_render_fn(width, height, mode):
         del width, height, mode
 
-        def _fn(*args):
+        def _fn(*args, max_isects):
             del args
+            assert max_isects == (None if calls["n"] == 0 else 512)
             calls["n"] += 1
             return (
                 jnp.zeros((16, 16, 3), dtype=jnp.uint8),

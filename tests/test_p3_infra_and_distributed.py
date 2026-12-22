@@ -92,6 +92,29 @@ assert jnp.allclose(gy[0], jnp.array([1.0, 2.0, 3.0, 5.0]))
 assert jnp.allclose(gy[1], jnp.array([4.0, 6.0, 7.0, 8.0]))
 assert jnp.allclose(gx[0, :, 0], jnp.array([1.0, 2.0, 3.0, 5.0]))
 assert jnp.allclose(gx[1, :, 0], jnp.array([4.0, 6.0, 7.0, 8.0]))
+
+def exchange(x, splits):
+    return all_to_all_tensor_list(
+        2, [x], splits, axis_name="dp", max_chunk=1, output_size=4
+    )[0]
+
+try:
+    jax.pmap(exchange, axis_name="dp")(x_sh[:, :3], jnp.array([[2,1],[2,1]]))
+except ValueError as exc:
+    assert "max_chunk" in str(exc)
+else:
+    raise AssertionError("Expected capacity check")
+
+empty = x_sh[:, :0]
+zero = jnp.zeros((2,2), jnp.int32)
+out = jax.pmap(exchange, axis_name="dp")(empty, zero)
+assert out.shape == (2,4,2) and not out.any()
+def mixed(x, splits):
+    return all_to_all_tensor_list(
+        2, [x, x.astype(jnp.int32)], splits, axis_name="dp", output_size=4
+    )
+for out in jax.pmap(mixed, axis_name="dp")(empty, zero):
+    assert out.shape == (2,4,2) and not out.any()
 print("VAR_A2A_OK")
 """
     env = os.environ.copy()
@@ -221,6 +244,23 @@ def test_kmeans_memory_bounded_and_png_compression(tmp_path: Path):
     for k, v in splats.items():
         assert restored[k].shape == v.shape
         assert bool(jnp.all(jnp.isfinite(restored[k])))
+
+
+def test_morton_maximum_and_empty_exports():
+    centers = np.array([[0.0] * 3, [0.5] * 3, [1.0] * 3])
+    np.testing.assert_array_equal(sort_centers(centers, np.arange(3)), np.arange(3))
+    empty = (
+        np.empty((0, 3)),
+        np.empty((0, 3)),
+        np.empty((0, 4)),
+        np.empty(0),
+        np.empty((0, 1, 3)),
+        np.empty((0, 15, 3)),
+    )
+    assert export_splats(*empty, format="splat") == b""
+    for fmt in ("ply", "ply_compressed"):
+        result = export_splats(*empty, format=fmt)
+        assert b"element vertex 0\n" in result and result.endswith(b"end_header\n")
 
 
 @pytest.mark.parametrize("k_shn", [15, 0])

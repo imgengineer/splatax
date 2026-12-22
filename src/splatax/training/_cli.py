@@ -23,6 +23,7 @@ from ..data import (
     prefetch_to_device,
     training_frame_dataloader,
 )
+from ..io_manager.colmap import _resize_training_frame
 from ._config import TrainConfig, create_splats_from_points, parse_resolution_schedule_arg
 
 
@@ -186,8 +187,13 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Train 3DGS/2DGS/3DGUT with splatax")
     parser.add_argument("scene", type=Path, help="COLMAP scene directory")
     parser.add_argument("--images", default="images")
-    parser.add_argument("--resolution", type=int, default=-1)
-    parser.add_argument(
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument(
+        "--resolution",
+        type=int,
+        help="Downsample by 1, 2, 4 or 8, set a target width, or -1 for auto",
+    )
+    size.add_argument(
         "--factor", type=int, default=None, help="COLMAP downscale factor (uses ColmapParser)"
     )
     parser.add_argument("--normalize", action="store_true", help="Normalize COLMAP world space")
@@ -344,6 +350,8 @@ def main(argv: list[str] | None = None) -> None:
         from ..utils import enable_compilation_cache
 
         enable_compilation_cache()
+    if args.resolution is not None and args.resolution != -1 and args.resolution <= 0:
+        parser.error("--resolution must be -1 or positive")
     if args.bucket_step is not None and args.bucket_step <= 0:
         parser.error("--bucket-step must be positive")
     try:
@@ -369,11 +377,18 @@ def main(argv: list[str] | None = None) -> None:
         ).to_frames()
         if args.test_every > 0:
             val_frames = _trainer_mod.ColmapDataset(colmap_parser, split="val").to_frames()
+        if args.resolution is not None:
+            frames = [_resize_training_frame(f, args.resolution) for f in frames]
+            if val_frames:
+                val_frames = [_resize_training_frame(f, args.resolution) for f in val_frames]
         points = jnp.asarray(colmap_parser.points, dtype=jnp.float32)
         colors = jnp.asarray(colmap_parser.points_rgb, dtype=jnp.float32) / 255.0
     else:
         frames = _trainer_mod.load_colmap_images(
-            args.scene, args.images, resolution=args.resolution, undistort=not args.no_undistort
+            args.scene,
+            args.images,
+            resolution=args.resolution or -1,
+            undistort=not args.no_undistort,
         )
         points, colors = _trainer_mod.load_colmap_points(args.scene)
 

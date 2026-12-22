@@ -134,12 +134,16 @@ def test_example_simple_trainer_bilagrid_orbax_and_colmap_val_smoke(tmp_path: Pa
             use_bilateral_grid=True,
             means_lr_final=1.6e-5,
             resume_from=ckpt_dir / "step_000002",
+            checkpoint_dir=ckpt_dir,
             result_dir=tmp_path / "out2",
             cache_images=True,
             log_every=1,
         )
     )
     assert math.isfinite(res2["loss"]) and res2["num_gaussians"] > 0
+    saved = simple_trainer.load_orbax_checkpoint(ckpt_dir / "step_000004")
+    assert set(saved["opt_steps"].values()) == {4}
+    assert int(saved["aux"]["bilateral_grid"]["opt_leaves"]["leaf_0"]) == 4
 
     with pytest.raises(ValueError, match="cache_images"):
         simple_trainer.run_training(

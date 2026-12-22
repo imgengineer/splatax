@@ -387,6 +387,8 @@ def test_experimental_inference_functional_and_renderer(monkeypatch):
             jnp.zeros((1,), jnp.int32),
             jnp.zeros((1,), jnp.int32),
             jnp.array([1]),
+            jnp.array([1]),
+            jnp.array([False]),
         ),
     )
     monkeypatch.setattr(
@@ -397,7 +399,7 @@ def test_experimental_inference_functional_and_renderer(monkeypatch):
         "rasterize_to_pixels",
         lambda *a, **kw: (jnp.zeros((1, 8, 8, 3)), jnp.zeros((1, 8, 8, 1))),
     )
-    r8 = gi_fn._infer_gpu_pipeline(
+    r8, _, _ = gi_fn._infer_gpu_pipeline(
         s_32.means_planar,
         s_32.qso_packed,
         s_32.colors_packed,
@@ -417,7 +419,7 @@ def test_experimental_inference_functional_and_renderer(monkeypatch):
         backend="pallas",
         output_rgbt_f16=True,
     )
-    r16_f16 = gi_fn._infer_gpu_pipeline(
+    r16_f16, _, _ = gi_fn._infer_gpu_pipeline(
         s_0.means_planar,
         s_0.qso_packed,
         s_0.colors_packed,
@@ -437,7 +439,7 @@ def test_experimental_inference_functional_and_renderer(monkeypatch):
         backend="cute",
         output_rgbt_f16=True,
     )
-    r16_rgb, _ = gi_fn._infer_gpu_pipeline(
+    (r16_rgb, _), _, _ = gi_fn._infer_gpu_pipeline(
         s_0.means_planar,
         s_0.qso_packed,
         s_0.colors_packed,

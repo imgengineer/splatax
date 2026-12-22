@@ -51,7 +51,9 @@ _FISHEYE_IFT_DF_EPS = 1e-10
 _MAX_ROLLING_SHUTTER_ITERATIONS = 12
 
 
-def _ts_dtype():
+def _ts_dtype(*timestamps: int):
+    if not jax.config.jax_enable_x64 and any(not -(1 << 31) <= t < 1 << 31 for t in timestamps):
+        raise ValueError("Timestamps exceed int32. Enable JAX x64 or use relative microseconds.")
     return jnp.int64 if jax.config.jax_enable_x64 else jnp.int32
 
 
@@ -137,9 +139,11 @@ def relative_frame_times(
 
 
 def _timestamps_from_relative(rel_times: Array, start_us: int, end_us: int) -> Array:
-    duration = float(end_us - start_us)
-    ts_f = float(start_us) + rel_times * duration
-    return jnp.asarray(ts_f, dtype=_ts_dtype())
+    duration = end_us - start_us
+    dtype = _ts_dtype(start_us, end_us, duration)
+    # Keep absolute microseconds out of the float32 shutter calculation.
+    offset = (rel_times * duration).astype(dtype)
+    return jnp.asarray(start_us, dtype=dtype) + offset
 
 
 # ---------------------------------------------------------------------------
@@ -695,7 +699,7 @@ def project_world_points_mean_pose(
     timestamps_us = None
     if return_timestamps:
         mean_ts = (start_us + end_us) // 2
-        timestamps_us = jnp.full((N,), mean_ts, dtype=_ts_dtype())
+        timestamps_us = jnp.full((N,), mean_ts, dtype=_ts_dtype(mean_ts))
 
     return WorldPointsToImagePointsReturn(
         image_points=image_points,
@@ -830,7 +834,7 @@ def image_points_to_world_rays_static_pose(
     timestamps_us = None
     if return_timestamps:
         ts = 0 if timestamp_us is None else int(timestamp_us)
-        timestamps_us = jnp.full((N,), ts, dtype=_ts_dtype())
+        timestamps_us = jnp.full((N,), ts, dtype=_ts_dtype(ts))
 
     return WorldRaysReturn(
         world_rays=world_rays,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 from collections import OrderedDict
+from functools import partial
 from typing import Any
 
 import jax
@@ -15,13 +16,14 @@ import jax.numpy as jnp
 from jax import Array
 
 from splatax._ops import _use_cute, _use_pallas
+from splatax._rendering_tiles import _render_with_retry
 from splatax.scene import GaussianInferenceScene
 
 from .._validation import RENDERER_UNSUPPORTED_KWARGS, normalize_single_camera_matrix
 from ..functional.gaussian_inference import (
     _get_cached_block_aabb,
     _get_cached_sh_compressed,
-    _render_inference_rgbt_f16,
+    _render_inference_raw,
 )
 from ..types import RenderReturn
 
@@ -51,10 +53,12 @@ class GaussianInferenceRenderer:
 
         self._scene: GaussianInferenceScene | None = scene
         self._num_gaussians: int = int(scene.num_gaussians)
+        self._scene_revision = scene._revision
         self._tile_size: int = int(tile_size)
         self._released: bool = False
         self._jit_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._jit_cache_maxsize: int = 32
+        self._checked_view: tuple[Any, Array, Array] | None = None
         self._sh_compressed: tuple[Array, Array] | None = _get_cached_sh_compressed(scene)
         self._block_aabb: Array | None = _get_cached_block_aabb(scene)
 
@@ -86,10 +90,10 @@ class GaussianInferenceRenderer:
             use_pallas_f32,
             bool(jax.config.jax_enable_x64),
         )
-        fn = self._jit_cache.get(key)
-        if fn is not None:
+        cached = self._jit_cache.get(key)
+        if cached is not None:
             self._jit_cache.move_to_end(key)
-            return fn
+            return key, *cached
         scene = self._scene
         assert (
             scene is not None
@@ -99,7 +103,7 @@ class GaussianInferenceRenderer:
         scene_sh = int(scene.sh_degree)
         comp_mode = scene.sh_compression_mode
 
-        @jax.jit
+        @partial(jax.jit, static_argnames=("max_isects",))
         def _impl(
             means_planar: Array,
             qso_packed: Array,
@@ -109,8 +113,10 @@ class GaussianInferenceRenderer:
             bg: Array | None,
             sh_compressed: tuple[Array, Array] | None,
             block_aabb: Array | None,
-        ) -> Array:
-            return _render_inference_rgbt_f16(
+            *,
+            max_isects: int | None,
+        ):
+            return _render_inference_raw(
                 means_planar,
                 qso_packed,
                 colors_packed,
@@ -129,15 +135,17 @@ class GaussianInferenceRenderer:
                 bg,
                 sh_compressed=sh_compressed,
                 block_aabb=block_aabb,
+                output_rgbt_f16=True,
+                max_isects=max_isects,
             )
 
         fn = _impl
-        self._jit_cache[key] = fn
+        self._jit_cache[key] = (fn, None)
         while len(self._jit_cache) > self._jit_cache_maxsize:
-            _, evicted = self._jit_cache.popitem(last=False)
+            _, (evicted, _) = self._jit_cache.popitem(last=False)
             if hasattr(evicted, "clear_cache"):
                 evicted.clear_cache()
-        return fn
+        return key, fn, None
 
     def render(
         self,
@@ -166,7 +174,9 @@ class GaussianInferenceRenderer:
         the scene, and ``background`` is an optional RGB color. ``near_plane``,
         ``far_plane``, ``radius_clip`` and ``eps2d`` have the same meaning as in
         :func:`~splatax.rasterization`. The compiled function is cached for each combination
-        of image size and settings.
+        of image size and settings. If intersections overflow, the renderer grows
+        the buffer, retries the frame and reuses the new capacity for later views.
+        Inside an enclosing JIT, check the returned overflow metadata on the host.
 
         Args:
             out: Optional result object to fill instead of creating a new one. Its ``frame``
@@ -179,19 +189,20 @@ class GaussianInferenceRenderer:
             last channel.
 
         Raises:
-            RuntimeError: If the renderer was released, the number of Gaussians in the scene
-                changed after construction, the camera arguments are invalid, or ``out`` has
+            RuntimeError: If the renderer was released, the scene changed after
+                construction, the camera arguments are invalid, or ``out`` has
                 the wrong shape or dtype.
             TypeError: If an unsupported or unknown keyword argument is passed.
             ValueError: If ``tile_size`` is not 8 or 16.
         """
         if self._released or self._scene is None:
             raise RuntimeError("GaussianInferenceRenderer has been released; cannot render")
-        if self._scene.num_gaussians != self._num_gaussians:
+        if (
+            self._scene._revision != self._scene_revision
+            or self._scene.num_gaussians != self._num_gaussians
+        ):
             raise RuntimeError(
-                f"Scene was mutated after renderer creation "
-                f"(scene has {self._scene.num_gaussians} Gaussians, "
-                f"renderer was built for {self._num_gaussians}). "
+                "Scene was mutated after renderer creation. "
                 "Create a new GaussianInferenceRenderer after modifying the scene."
             )
 
@@ -218,7 +229,7 @@ class GaussianInferenceRenderer:
             self._validate_half4_out_buffer(out, height, width)
 
         bg_arr = jnp.asarray(background, dtype=jnp.float32) if background is not None else None
-        fn = self._get_compiled(
+        key, fn, capacity = self._get_compiled(
             int(width),
             int(height),
             int(effective_tile_size),
@@ -229,7 +240,8 @@ class GaussianInferenceRenderer:
             float(radius_clip),
             float(eps2d),
         )
-        rgbt = fn(
+        metadata = {"format": "RGBT", "channels": "RGBT"}
+        args = (
             self._scene.means_planar,
             self._scene.qso_packed,
             self._scene.colors_packed,
@@ -239,8 +251,24 @@ class GaussianInferenceRenderer:
             self._sh_compressed,
             self._block_aabb,
         )
+        # JAX matrices are immutable. The same projection and static settings have
+        # the same intersection count, even when the background changes.
+        vm = viewmat if viewmat is not None else viewmats
+        intrinsics = K if K is not None else Ks
+        last = self._checked_view
+        if last is not None and last[0] is fn and last[1] is vm and last[2] is intrinsics:
+            rgbt, _, _ = fn(*args, max_isects=capacity)
+        else:
+            rgbt, grown = _render_with_retry(fn, *args, max_isects=capacity, metadata=metadata)
+            if grown != capacity:
+                self._jit_cache[key] = (fn, grown)
+            if (
+                isinstance(vm, Array)
+                and isinstance(intrinsics, Array)
+                and not isinstance(rgbt, jax.core.Tracer)
+            ):
+                self._checked_view = (fn, vm, intrinsics)
 
-        metadata = {"format": "RGBT", "channels": "RGBT"}
         if out is None:
             return RenderReturn(frame=rgbt, metadata=metadata)
         out.frame = rgbt
@@ -259,6 +287,7 @@ class GaussianInferenceRenderer:
         self._num_gaussians = 0
         self._sh_compressed = None
         self._block_aabb = None
+        self._checked_view = None
         self._jit_cache.clear()
 
     @property

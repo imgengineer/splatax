@@ -54,10 +54,14 @@ def _restore_optax_adam_state(template_state: Any, saved: dict[str, Any]) -> Any
     """Restore an Optax optimizer state matching ``template_state`` pytree structure."""
     treedef = jax.tree_util.tree_structure(template_state)
     template_leaves = jax.tree_util.tree_leaves(template_state)
-    restored_leaves = [
-        jnp.asarray(saved[f"leaf_{i}"], dtype=jnp.asarray(t).dtype)
-        for i, t in enumerate(template_leaves)
-    ]
+    if set(saved) != {f"leaf_{i}" for i in range(len(template_leaves))}:
+        raise ValueError("Incompatible checkpoint optimizer tree")
+    restored_leaves = []
+    for i, template in enumerate(template_leaves):
+        arr = jnp.asarray(saved[f"leaf_{i}"])
+        if arr.shape != template.shape or arr.dtype != template.dtype:
+            raise ValueError(f"Incompatible checkpoint optimizer leaf {i}")
+        restored_leaves.append(arr)
     return jax.tree_util.tree_unflatten(treedef, restored_leaves)
 
 
@@ -97,6 +101,27 @@ def _restore_empty_arrays(tree: dict[str, Any], empty_specs: dict[str, dict[str,
         cur[parts[-1]] = jnp.zeros(tuple(spec["shape"]), dtype=jnp.dtype(spec["dtype"]))
 
 
+def _check_checkpoint_target(path: Path, overwrite: bool) -> None:
+    if path.is_symlink():
+        raise FileExistsError(f"Refusing to replace a checkpoint through a symlink: {path}")
+    if not path.exists():
+        return
+    if not overwrite:
+        raise FileExistsError(f"Checkpoint directory already exists: {path}")
+    if not path.is_dir():
+        raise NotADirectoryError(path)
+    entries = {entry.name for entry in path.iterdir()}
+    if not entries:
+        return
+    if entries == {"metadata.json", "arrays"} and (path / "arrays").is_dir():
+        metadata = path / "metadata.json"
+        if metadata.is_file():
+            payload = json.loads(metadata.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and payload.get("format") == "splatax_orbax_v1":
+                return
+    raise FileExistsError(f"Refusing to replace a non-checkpoint directory: {path}")
+
+
 def save_checkpoint(
     path: str | Path,
     *,
@@ -110,18 +135,17 @@ def save_checkpoint(
 ) -> Path:
     """Save splat parameters, optimizer moments, strategy state, and aux modules via Orbax.
 
+    Overwrite only replaces an empty directory or an existing splatax checkpoint
+    containing no other top-level entries.
+
     Layout on disk::
 
         <path>/
           arrays/         # Orbax StandardCheckpointer array PyTree
           metadata.json   # step, scalars, PRNG key registry, config metadata
     """
-    ckpt_dir = Path(path).resolve()
-    if ckpt_dir.exists():
-        if not overwrite:
-            raise FileExistsError(f"Checkpoint directory already exists: {ckpt_dir}")
-        if not ckpt_dir.is_dir():
-            raise NotADirectoryError(ckpt_dir)
+    ckpt_dir = Path(path).absolute()
+    _check_checkpoint_target(ckpt_dir, overwrite)
 
     splat_arrays: dict[str, Array] = {}
     for name, val in splats.items():
@@ -209,7 +233,8 @@ def save_checkpoint(
         (staged / "metadata.json").write_text(
             json.dumps(meta_payload, indent=2, sort_keys=True), encoding="utf-8"
         )
-        if overwrite and ckpt_dir.exists():
+        if ckpt_dir.exists() or ckpt_dir.is_symlink():
+            _check_checkpoint_target(ckpt_dir, overwrite)
             previous = ckpt_dir.rename(staged.with_name(staged.name + ".previous"))
             try:
                 staged.rename(ckpt_dir)

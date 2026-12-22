@@ -24,6 +24,11 @@ from splatax import (
 )
 from splatax._ops import _cute_available, _pallas_available
 from splatax.data import ColmapCamera
+from splatax.experimental.render import (
+    GaussianInferenceRenderer,
+    rasterize_gaussian_inference_scene,
+)
+from splatax.scene import GaussianInferenceScene
 from splatax.training import TrainConfig, Trainer, create_splats_from_points
 from splatax.viewer import SplatViewRenderer
 
@@ -269,6 +274,57 @@ def _huge_trainer(n: int, **cfg) -> Trainer:
     splats = create_splats_from_points(scene["means"], scene["colors"], sh_degree=1)
     splats.splats["scales"].set_value(jnp.log(scene["scales"]))
     return Trainer(splats, TrainConfig(max_steps=4, sh_degree=1, **cfg), num_views=1)
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+@pytest.mark.parametrize("tile_size", [8, 16])
+def test_inference_retries_and_reuses_capacity(monkeypatch, backend, tile_size):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    data = _scene(_HUGE)
+    camera = dict(viewmats=data.pop("viewmats"), Ks=data.pop("Ks"), width=W, height=H)
+    scene = GaussianInferenceScene.from_gaussian_tensors(
+        **data, id="oversized", sh_degree=None, sh_compression="none"
+    )
+    reference = rasterize_gaussian_inference_scene(scene, **camera, tile_size=tile_size)
+    with GaussianInferenceRenderer(scene, tile_size=tile_size) as renderer:
+
+        @jax.jit
+        def traced(vm, ks):
+            out = renderer.render(viewmats=vm, Ks=ks, width=W, height=H)
+            return out.metadata["isect_overflow"], out.metadata["max_isects_required"]
+
+        overflow, required = traced(camera["viewmats"], camera["Ks"])
+        assert bool(overflow) and int(required) == int(reference.metadata["max_isects_required"])
+        far = dict(camera, viewmats=camera["viewmats"].at[0, 2, 3].set(100.0))
+        renderer.render(**far)
+        assert next(iter(renderer._jit_cache.values()))[1] is None
+        with jax.no_tracing(), jax.transfer_guard_device_to_host("disallow"):
+            renderer.render(**far).frame.block_until_ready()
+        first = renderer.render(**camera)
+        np.testing.assert_allclose(first.frame[..., :3], reference.frame, atol=0.002)
+        fn, capacity = next(iter(renderer._jit_cache.values()))
+        assert capacity >= int(reference.metadata["max_isects_required"])
+        traces = fn._cache_size()
+        second = renderer.render(**camera)
+        np.testing.assert_array_equal(second.frame, first.frame)
+        assert fn._cache_size() == traces
+
+
+def test_transient_overflow_survives_until_next_training_check(monkeypatch):
+    monkeypatch.setenv("SPLATAX_BACKEND", "jax")
+    trainer = _huge_trainer(40)
+    near = jnp.eye(4)[None]
+    far = near.at[0, 2, 3].set(100.0)
+    args = (_scene(_HUGE, n=1)["Ks"], jnp.zeros((1, H, W, 3)))
+    trainer.train_step(21, near, *args, sync_loss=False)
+    trainer.train_step(22, far, *args, sync_loss=False)
+    assert trainer._max_isects_demand == 0
+    with pytest.warns(RuntimeWarning, match="max_isects"):
+        trainer.train_step(50, far, *args, sync_loss=False)
+    assert trainer._max_isects_demand >= 40 * 16 * 16
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        trainer.train_step(51, near, *args)
 
 
 @pytest.mark.parametrize("mode", ["3dgs", "2dgs"])

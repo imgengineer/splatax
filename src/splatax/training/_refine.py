@@ -302,7 +302,9 @@ def refine_after_step(
                 and step % strategy.refine_every == 0
                 and step % strategy.reset_every >= strategy.pause_refine_after_reset
             )
-            reset = step > 0 and step % strategy.reset_every == 0
+            reset = (
+                step > 0 and step % strategy.reset_every == 0 and "opacities" in trainer.optimizers
+            )
         elif spec.is_bucketed:
             post_prune = (
                 strategy.post_prune_every > 0
@@ -347,6 +349,8 @@ def refine_after_step(
             trainer.strategy_state,
             step,
             {},
-            lr=trainer.optimizers["means"].param_groups[0]["lr"],
+            lr=trainer.optimizers["means"].param_groups[0]["lr"]
+            if "means" in trainer.optimizers
+            else 0.0,
             scene=trainer.scene,
         )

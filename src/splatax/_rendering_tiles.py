@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any, Literal, NamedTuple
 
 import jax
@@ -17,6 +18,30 @@ from jax import Array
 from ._lidar import RowOffsetStructuredSpinningLidarModelParametersExt
 from ._ops import _use_cute, _use_pallas, isect_offset_encode, isect_tiles, isect_tiles_lidar
 from ._rendering_common import _ProjectionLayout
+
+
+def _render_with_retry(
+    render: Callable[..., tuple[Array, Array | None, Array | None]],
+    *args: Any,
+    max_isects: int | None,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[Array, int | None]:
+    """Retry a truncated frame once and retain its larger static capacity for later views."""
+    image, required, overflow = render(*args, max_isects=max_isects)
+    if metadata is not None and isinstance(overflow, jax.core.Tracer):
+        # An enclosing JIT must decide when to grow its static capacity.
+        metadata.update(max_isects_required=required, isect_overflow=overflow)
+        return image, max_isects
+    if overflow is not None and bool(overflow):
+        assert required is not None
+        max_isects = 1 << (int(required) - 1).bit_length()
+        image, required, overflow = render(*args, max_isects=max_isects)
+        if overflow is not None and bool(overflow):
+            assert required is not None
+            raise RuntimeError(
+                f"Rendering still overflowed {max_isects=} ({int(required)} required)"
+            )
+    return image, max_isects
 
 
 def _tile_backend(values: Array, other: Array | None = None) -> Literal["pallas", "cute"] | None:
