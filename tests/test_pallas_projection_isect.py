@@ -549,7 +549,9 @@ def test_trainer_compact_sh3_records():
 def test_trainer_projection_adam(monkeypatch):
     """Compare both complete steps on identical raster cotangents, including visible padding."""
     from splatax.pallas import isect, projection, rasterize
+    from splatax.training._loss import LossConfig
     from splatax.training._step import build_compiled_train_step
+    from splatax.training._step_types import StepInputs, StepSpec, StepState, TrainBatch
     from splatax.training.trainer import _make_pure_render_splats_fn
 
     n, cap = 259, 269  # partial last CTA; even the padding projects into the image
@@ -603,28 +605,31 @@ def test_trainer_projection_adam(monkeypatch):
 
     def run(fn):
         step = build_compiled_train_step(
+            spec=StepSpec(
+                cap=cap,
+                cameras=1,
+                height=80,
+                width=96,
+                sh_degree=3,
+                update_default_stats=True,
+                need_radii_stat=True,
+                is_bucketed=True,
+                opt_hparams=tuple((k, 0.83, 0.97, 1e-7) for k in params),
+                max_isects=65536,
+            ),
             render_splats_fn=fn,
             is_2dgs=False,
-            cap=cap,
-            c=1,
-            height=80,
-            width=96,
-            sh_degree=3,
-            ssim_lambda=0.2,
-            opacity_reg=0.0,
-            scale_reg=0.0,
-            update_default_stats=True,
-            need_radii_stat=True,
-            use_g2d_grad=False,
-            is_bucketed=True,
+            loss_cfg=LossConfig(ssim_lambda=0.2, opacity_reg=0.0, scale_reg=0.0),
             fused6_backend="pallas",
-            opt_hparams=tuple((k, 0.83, 0.97, 1e-7) for k in params),
-            max_isects=65536,
             fuse_projection_activations=True,
         )
         stats = [jnp.zeros(cap, jnp.float32) for _ in range(3)]
         inputs = jax.tree.map(lambda x: x.copy(), (params, m, v))
-        return step(*inputs, rates, vm, ks, target, *stats, jnp.int32(n))
+        return step(
+            StepState(*inputs, *stats),
+            TrainBatch(vm, ks, target),
+            StepInputs(lrs=rates, n_active=jnp.int32(n)),
+        )
 
     with _backend_env("pallas"):
         expected, actual = run(original), run(render)
@@ -632,8 +637,12 @@ def test_trainer_projection_adam(monkeypatch):
     for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         np.testing.assert_array_equal(np.asarray(x).view(np.uint32), np.asarray(y).view(np.uint32))
     for k in ("scales", "quats"):
-        assert jnp.any(actual[1][k][1] != params[k][1])
-        for old, new in zip((params, m, v), actual[1:4], strict=True):
+        assert jnp.any(actual.state.params[k][1] != params[k][1])
+        for old, new in zip(
+            (params, m, v),
+            (actual.state.params, actual.state.exp_avgs, actual.state.exp_avg_sqs),
+            strict=True,
+        ):
             np.testing.assert_array_equal(new[k][2], old[k][2])
             np.testing.assert_array_equal(new[k][:n:7], old[k][:n:7])
             np.testing.assert_array_equal(new[k][n:], old[k][n:])
@@ -656,7 +665,9 @@ def test_trainer_projection_adam_extended(
 ):
     """Verify fused projection Adam + compact_vis + mask_sh_grad across reg, AA, and absgrad."""
     from splatax.pallas import isect, projection, rasterize
+    from splatax.training._loss import LossConfig
     from splatax.training._step import build_compiled_train_step
+    from splatax.training._step_types import StepInputs, StepSpec, StepState, TrainBatch
     from splatax.training.trainer import _make_pure_render_splats_fn
 
     n, cap = 259, 269
@@ -708,30 +719,33 @@ def test_trainer_projection_adam_extended(
                 visible_only_projection=fast,
             )
             step = build_compiled_train_step(
+                spec=StepSpec(
+                    cap=cap,
+                    cameras=1,
+                    height=80,
+                    width=96,
+                    sh_degree=3,
+                    update_default_stats=True,
+                    need_radii_stat=True,
+                    is_bucketed=True,
+                    opt_hparams=tuple((k, 0.83, 0.97, 1e-7) for k in params),
+                    max_isects=65536,
+                ),
                 render_splats_fn=render,
                 is_2dgs=False,
-                cap=cap,
-                c=1,
-                height=80,
-                width=96,
-                sh_degree=3,
-                ssim_lambda=0.2,
-                opacity_reg=opacity_reg,
-                scale_reg=scale_reg,
-                update_default_stats=True,
-                need_radii_stat=True,
-                use_g2d_grad=False,
-                is_bucketed=True,
+                loss_cfg=LossConfig(ssim_lambda=0.2, opacity_reg=opacity_reg, scale_reg=scale_reg),
                 fused6_backend="pallas",
-                opt_hparams=tuple((k, 0.83, 0.97, 1e-7) for k in params),
-                max_isects=65536,
                 fuse_projection_activations=fast,
                 antialiased=antialiased,
                 absgrad=absgrad,
             )
             stats = [jnp.zeros(cap, jnp.float32) for _ in range(3)]
             inputs = jax.tree.map(lambda x: x.copy(), (params, m, v))
-            return step(*inputs, rates, vm, ks, target, *stats, jnp.int32(n))
+            return step(
+                StepState(*inputs, *stats),
+                TrainBatch(vm, ks, target),
+                StepInputs(lrs=rates, n_active=jnp.int32(n)),
+            )
 
     with _backend_env("pallas"):
         expected, actual = run(False), run(True)
@@ -740,13 +754,17 @@ def test_trainer_projection_adam_extended(
         np.testing.assert_allclose(x, y, rtol=1e-4, atol=1e-6, equal_nan=False)
     # Padding rows [n, cap) must remain untouched even when scale_reg/opacity_reg > 0.
     for k in ("scales", "quats", "opacities"):
-        for old, new in zip((params, m, v), actual[1:4], strict=True):
+        for old, new in zip(
+            (params, m, v),
+            (actual.state.params, actual.state.exp_avgs, actual.state.exp_avg_sqs),
+            strict=True,
+        ):
             np.testing.assert_array_equal(new[k][n:], old[k][n:])
     if scale_reg > 0.0:
         # Invisible active rows (:n:7) must still move for scales due to scale_reg.
-        assert jnp.any(actual[1]["scales"][:n:7] != params["scales"][:n:7])
+        assert jnp.any(actual.state.params["scales"][:n:7] != params["scales"][:n:7])
         # Invisible active rows must NOT move for quats.
-        np.testing.assert_array_equal(actual[1]["quats"][:n:7], params["quats"][:n:7])
+        np.testing.assert_array_equal(actual.state.params["quats"][:n:7], params["quats"][:n:7])
 
 
 @pytest.mark.gpu

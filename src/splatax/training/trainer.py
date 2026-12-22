@@ -27,13 +27,6 @@ from ..io_manager.colmap import (
     load_colmap_images as load_colmap_images,
     load_colmap_points as load_colmap_points,
 )
-from ..losses import (
-    depth_l1_loss,
-    fused_l1_ssim_loss,
-    opacity_reg_loss,
-    scale_reg_loss,
-    total_variation_loss,
-)
 from ..metrics import LPIPS
 from ..optimizers import SelectiveAdam
 from ..scene import GaussianScene
@@ -45,15 +38,11 @@ from ..strategy.ops import (
     _gpu_permute_bucket_array,
     _put_on_device,
 )
-from ._bucket_sync import (
-    _BucketSyncDict,
-    _make_pure_render_splats_fn as _make_pure_render_splats_fn,
-)
+from ._bucket_sync import _BucketSyncDict
 from ._cli import main as main, train as train
 from ._config import (
     TrainConfig as TrainConfig,
     _downsample_view as _downsample_view,
-    _sample_depth_at_points,
     _xla_deterministic_ops_enabled,
     create_splats_from_points as create_splats_from_points,
     parse_resolution_schedule_arg as parse_resolution_schedule_arg,
@@ -64,23 +53,23 @@ from ._eval import (
     load_trainer_checkpoint,
     save_trainer_checkpoint,
 )
+from ._render import (
+    _make_pure_render_splats_fn as _make_pure_render_splats_fn,
+    make_trainer_render,
+)
 from ._step_runner import run_compiled_train_step
+from ._step_types import AuxState, LossInputs, StepSpec, TrainBatch
 from ._trainer_compiled import (
-    get_trainer_aux_jit_fn,
     get_trainer_jit_step,
+    get_trainer_loss_and_grad,
     get_trainer_packed_count_fn,
-    render_trainer_splats,
 )
 from .modules import (
     PPISP,
     BilateralGrid,
     CameraOptModule,
     PPISPConfig,
-    apply_bilateral_grid,
-    apply_pose_deltas_to_viewmats,
-    apply_ppisp,
     exponential_lr_decay,
-    ppisp_regularization_loss,
 )
 
 _SHARED_JIT_STEP_CACHE_MAXSIZE = 32
@@ -579,125 +568,40 @@ class Trainer:
             )
         return required
 
-    def _get_jit_step(
-        self,
-        *,
-        cap: int,
-        c: int,
-        height: int,
-        width: int,
-        sh_degree: int,
-        update_default_stats: bool,
-        need_radii_stat: bool,
-        use_g2d_grad: bool,
-        is_bucketed: bool,
-        opt_hparams: tuple[tuple[str, float, float, float], ...],
-        normal_loss_weight: float = 0.0,
-        dist_loss_weight: float = 0.0,
-        max_isects: int | None = None,
-        enable_mcmc_noise: bool = False,
-        mcmc_noise_t: float = 0.005,
-        mcmc_noise_k: float = 100.0,
-        aux_key: tuple[Any, ...] | None = None,
-        aux_config: dict[str, Any] | None = None,
-        dynamic_sh_degree: bool = False,
-        shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
-        enable_tile_bwd_sampling: bool = False,
-        enable_shn_v_gate: bool = False,
-    ):
+    def _get_jit_step(self, spec: StepSpec, aux_key: tuple[Any, ...] | None):
         return get_trainer_jit_step(
             self,
             trainer_cls=Trainer,
             shared_cache=_SHARED_JIT_STEP_CACHE,
             shared_maxsize=_SHARED_JIT_STEP_CACHE_MAXSIZE,
-            cap=cap,
-            c=c,
-            height=height,
-            width=width,
-            sh_degree=sh_degree,
-            update_default_stats=update_default_stats,
-            need_radii_stat=need_radii_stat,
-            use_g2d_grad=use_g2d_grad,
-            is_bucketed=is_bucketed,
-            opt_hparams=opt_hparams,
-            normal_loss_weight=normal_loss_weight,
-            dist_loss_weight=dist_loss_weight,
-            max_isects=max_isects,
-            enable_mcmc_noise=enable_mcmc_noise,
-            mcmc_noise_t=mcmc_noise_t,
-            mcmc_noise_k=mcmc_noise_k,
+            spec=spec,
             aux_key=aux_key,
-            aux_config=aux_config,
-            dynamic_sh_degree=dynamic_sh_degree,
-            shn_moment_mode=shn_moment_mode,
-            enable_tile_bwd_sampling=enable_tile_bwd_sampling,
-            enable_shn_v_gate=enable_shn_v_gate,
         )
 
     def _render_splats(
         self,
         *,
         splats: dict[str, Any],
-        viewmats: Array,
-        Ks: Array,
-        width: int,
-        height: int,
-        sh_degree: int,
-        means2d_grad_carrier: Array | None = None,
-        gradient_2dgs_carrier: Array | None = None,
-        scales_activated: Array | None = None,
-        opacities_activated: Array | None = None,
         render_mode_override: str | None = None,
         distloss_override: bool | None = None,
-        max_isects: int | None = None,
-        camera_model: str = "pinhole",
-        radial_coeffs: Array | None = None,
-        tangential_coeffs: Array | None = None,
-        _skip_shN_grad: bool = False,
-        _compute_cam_grad: bool = True,
-        _has_alpha_grad: bool = True,
-        _means_sh: Array | None = None,
-        _skip_isect_tail: bool = False,
-        _defer_sh_bwd: bool = False,
-        _packed_slots: tuple[Array, int] | None = None,
-        _active_sh_degree: Array | None = None,
-        _shn_v_gate: tuple[Array, Array] | None = None,
-        _skip_aux_outputs: bool = False,
-        _skip_median: bool = False,
-        _camera_space_normals: bool = False,
-        _skip_depth_normal: bool = False,
+        **kwargs: Any,
     ):
-        return render_trainer_splats(
-            self,
-            splats=splats,
-            viewmats=viewmats,
-            Ks=Ks,
-            width=width,
-            height=height,
-            sh_degree=sh_degree,
-            means2d_grad_carrier=means2d_grad_carrier,
-            gradient_2dgs_carrier=gradient_2dgs_carrier,
-            scales_activated=scales_activated,
-            opacities_activated=opacities_activated,
+        """Unwrap NNX parameters for the stage and for non-shared training calls."""
+        if splats is self.scene.splats:
+            self._flush_bucket()
+        if self.cfg.mode == "2dgs":
+            if render_mode_override is None:
+                need_depth = self.cfg.normal_loss_weight > 0 or self.cfg.dist_loss_weight > 0
+                render_mode_override = "RGB+ED" if need_depth else "RGB"
+            if distloss_override is None:
+                distloss_override = self.cfg.dist_loss_weight > 0
+        return make_trainer_render(self.cfg)(
+            splats={
+                k: v.get_value() if isinstance(v, nnx.Variable) else v for k, v in splats.items()
+            },
             render_mode_override=render_mode_override,
             distloss_override=distloss_override,
-            max_isects=max_isects,
-            camera_model=camera_model,
-            radial_coeffs=radial_coeffs,
-            tangential_coeffs=tangential_coeffs,
-            _skip_shN_grad=_skip_shN_grad,
-            _compute_cam_grad=_compute_cam_grad,
-            _has_alpha_grad=_has_alpha_grad,
-            _means_sh=_means_sh,
-            _skip_isect_tail=_skip_isect_tail,
-            _defer_sh_bwd=_defer_sh_bwd,
-            _packed_slots=_packed_slots,
-            _active_sh_degree=_active_sh_degree,
-            _shn_v_gate=_shn_v_gate,
-            _skip_aux_outputs=_skip_aux_outputs,
-            _skip_median=_skip_median,
-            _camera_space_normals=_camera_space_normals,
-            _skip_depth_normal=_skip_depth_normal,
+            **kwargs,
         )
 
     def _take_dummy_stat(self, attr: str, device: Any | None = None) -> Array:
@@ -790,41 +694,32 @@ class Trainer:
             use_pose_opt=use_pose_opt,
         )
 
-    def _get_aux_jit_fn(
-        self,
-        *,
-        n: int,
-        c: int,
-        height: int,
-        width: int,
-        sh_degree: int,
-        camera_model: str,
-        has_radial: bool,
-        has_tangential: bool,
-        use_pose_opt: bool,
-        post_mode: Literal["none", "bilateral_grid", "ppisp"],
-        depth_m: int,
-        geometry_weights: tuple[float, float],
-        max_isects: int | None = None,
-        packed_cap: int | None = None,
-    ):
-        return get_trainer_aux_jit_fn(
-            self,
-            n=n,
-            c=c,
-            height=height,
-            width=width,
-            sh_degree=sh_degree,
-            camera_model=camera_model,
-            has_radial=has_radial,
-            has_tangential=has_tangential,
-            use_pose_opt=use_pose_opt,
-            post_mode=post_mode,
-            depth_m=depth_m,
-            geometry_weights=geometry_weights,
-            max_isects=max_isects,
-            packed_cap=packed_cap,
+    def _read_aux_state(self) -> AuxState:
+        if self.bilateral_grid is not None:
+            post = self.bilateral_grid.grids.get_value()
+        elif self.ppisp is not None:
+            post = self.ppisp.param_dict()
+        else:
+            post = None
+        return AuxState(
+            pose_embeds=self.pose_module.embeds.get_value()
+            if self.pose_module is not None
+            else None,
+            pose_opt_state=self._pose_opt_state,
+            post_params=post,
+            post_opt_state=self._post_opt_state,
         )
+
+    def _write_aux_state(self, aux: AuxState) -> None:
+        if self.pose_module is not None:
+            self.pose_module.embeds.set_value(aux.pose_embeds)
+            self._pose_opt_state = aux.pose_opt_state
+        if self.bilateral_grid is not None:
+            self.bilateral_grid.grids.set_value(aux.post_params)
+            self._post_opt_state = aux.post_opt_state
+        elif self.ppisp is not None:
+            self.ppisp.set_param_dict(aux.post_params)
+            self._post_opt_state = aux.post_opt_state
 
     def train_step(
         self,
@@ -855,7 +750,6 @@ class Trainer:
                     target_rgb, Ks = _downsample_view(target_rgb, Ks, ds_factor)
                     if depth_points is not None:
                         depth_points = depth_points.at[..., :2].divide(jnp.float32(ds_factor))
-        height, width = int(target_rgb.shape[-3]), int(target_rgb.shape[-2])
         sh_degree = min(step // max(self.cfg.sh_degree_interval, 1), self.cfg.sh_degree)
         n = self._raw_num_gaussians()
         C = int(viewmats.shape[0])
@@ -881,97 +775,139 @@ class Trainer:
             or tangential_coeffs is not None
         )
 
+        img_ids_arr = cam_ids_arr = None
+        if has_aux:
+            img_ids_arr = (
+                jnp.asarray(image_ids, dtype=jnp.int32).reshape(C)
+                if image_ids is not None
+                else jnp.zeros((C,), dtype=jnp.int32)
+            )
+            cam_ids_arr = (
+                jnp.asarray(camera_ids, dtype=jnp.int32).reshape(C)
+                if camera_ids is not None
+                else jnp.zeros((C,), dtype=jnp.int32)
+            )
+        batch = TrainBatch(
+            viewmats=viewmats,
+            Ks=Ks,
+            target_rgb=target_rgb,
+            image_ids=img_ids_arr,
+            camera_ids=cam_ids_arr,
+            radial_coeffs=jnp.asarray(radial_coeffs, dtype=jnp.float32)
+            if radial_coeffs is not None
+            else None,
+            tangential_coeffs=jnp.asarray(tangential_coeffs, dtype=jnp.float32)
+            if tangential_coeffs is not None
+            else None,
+            depth_points=jnp.asarray(depth_points, dtype=jnp.float32) if has_depth else None,
+            depth_values=jnp.asarray(depth_values, dtype=jnp.float32) if has_depth else None,
+        )
+
         if self.cfg.use_jit and not self.cfg.packed and (is_default or is_mcmc):
             return run_compiled_train_step(
                 self,
                 Trainer,
                 step,
-                viewmats,
-                Ks,
-                target_rgb,
-                height=height,
-                width=width,
+                batch,
                 sh_degree=sh_degree,
                 n=n,
-                C=C,
-                is_default=is_default,
-                is_mcmc=is_mcmc,
-                has_depth=has_depth,
                 has_aux=has_aux,
                 sync_loss=sync_loss,
-                image_ids=image_ids,
-                camera_ids=camera_ids,
-                depth_points=depth_points,
-                depth_values=depth_values,
                 camera_model=camera_model,
-                radial_coeffs=radial_coeffs,
-                tangential_coeffs=tangential_coeffs,
             )
 
         if self._bucket is not None:
             self._flush_and_drop_bucket()
             n = self._raw_num_gaussians()
+        aux = self._read_aux_state()
+        loss, info, gradients, isect_check = self._fallback_gradients(
+            step,
+            batch,
+            aux,
+            n=n,
+            sh_degree=sh_degree,
+            camera_model=camera_model,
+            sync_loss=sync_loss,
+        )
+
+        self.strategy.step_pre_backward(
+            self.scene.splats, self.optimizers, self.strategy_state, step, info
+        )
+
+        self._apply_splat_gradients(step, n, info, gradients.params)
+        if self._pose_tx is not None or self._post_tx is not None:
+            self._write_aux_state(
+                aux.apply_gradients(
+                    gradients.pose_embeds,
+                    gradients.post_params,
+                    pose_tx=self._pose_tx,
+                    post_tx=self._post_tx,
+                )
+            )
+
+        if isinstance(self.strategy, MCMCStrategy):
+            lr_means = self.optimizers["means"].param_groups[0]["lr"]
+            self.strategy.step_post_backward(
+                self.scene.splats,
+                self.optimizers,
+                self.strategy_state,
+                step,
+                info,
+                lr=lr_means,
+                scene=self.scene,
+            )
+        else:
+            self.strategy.step_post_backward(
+                self.scene.splats,
+                self.optimizers,
+                self.strategy_state,
+                step,
+                info,
+                packed=self.cfg.packed,
+                scene=self.scene,
+            )
+        if isect_check is not None:
+            # Read only now: reading right after the backward pass would keep the host from
+            # queueing the parameter updates that follow while the device is still busy.
+            self._note_isect_stat(*isect_check)
+
+        return {
+            "loss": float(loss) if sync_loss else loss,
+            "num_gaussians": self.scene.num_gaussians(),
+        }
+
+    def _fallback_gradients(
+        self,
+        step: int,
+        batch: TrainBatch,
+        aux: AuxState,
+        *,
+        n: int,
+        sh_degree: int,
+        camera_model: str,
+        sync_loss: bool,
+    ):
+        """Render and differentiate packed, eager or custom-strategy training steps."""
+        height, width = int(batch.target_rgb.shape[-3]), int(batch.target_rgb.shape[-2])
+        C = int(batch.viewmats.shape[0])
         raw_params = {k: v.get_value() for k, v in self.scene.splats.items()}
         carrier = jnp.zeros((C, n, 2), dtype=jnp.float32) if self.cfg.mode != "2dgs" else None
         grad2d_carrier = (
             jnp.zeros((C, n, 2), dtype=jnp.float32) if self.cfg.mode == "2dgs" else None
         )
         use_pose_opt = self.pose_module is not None
-        post_mode = self.cfg.post_processing
-        img_ids_arr = (
-            jnp.asarray(image_ids, dtype=jnp.int32).reshape(C)
-            if image_ids is not None
-            else jnp.zeros((C,), dtype=jnp.int32)
-        )
-        cam_ids_arr = (
-            jnp.asarray(camera_ids, dtype=jnp.int32).reshape(C)
-            if camera_ids is not None
-            else jnp.zeros((C,), dtype=jnp.int32)
-        )
-        pose_embeds_val = (
-            self.pose_module.embeds.get_value()
-            if self.pose_module is not None
-            else jnp.zeros((1, 9), dtype=jnp.float32)
-        )
-        if post_mode == "bilateral_grid" and self.bilateral_grid is not None:
-            post_params_val = self.bilateral_grid.grids.get_value()
-        elif post_mode == "ppisp" and self.ppisp is not None:
-            post_params_val = self.ppisp.param_dict()
-        else:
-            post_params_val = jnp.zeros((1,), dtype=jnp.float32)
-
-        depth_m = int(depth_points.shape[0]) if has_depth and depth_points is not None else 0
-        dp_arr = (
-            jnp.asarray(depth_points, dtype=jnp.float32)
-            if has_depth and depth_points is not None
-            else jnp.zeros((0, 2), dtype=jnp.float32)
-        )
-        dv_arr = (
-            jnp.asarray(depth_values, dtype=jnp.float32)
-            if has_depth and depth_values is not None
-            else jnp.zeros((0,), dtype=jnp.float32)
-        )
-        rad_arr = (
-            jnp.asarray(radial_coeffs, dtype=jnp.float32)
-            if radial_coeffs is not None
-            else jnp.zeros((1,), dtype=jnp.float32)
-        )
-        tan_arr = (
-            jnp.asarray(tangential_coeffs, dtype=jnp.float32)
-            if tangential_coeffs is not None
-            else jnp.zeros((1,), dtype=jnp.float32)
-        )
-
         isect_check: tuple[Array, int | None, int] | None = None
         packed_slots_arr = jnp.zeros((0,), dtype=jnp.int32)
         packed_cap: int | None = None
         has_non_pinhole = (
-            camera_model != "pinhole" or radial_coeffs is not None or tangential_coeffs is not None
+            camera_model != "pinhole"
+            or batch.radial_coeffs is not None
+            or batch.tangential_coeffs is not None
         )
         can_packed_jit = (
             self.cfg.use_jit
             and self.cfg.packed
-            and (is_default or is_mcmc)
+            and type(self.strategy) in (DefaultStrategy, MCMCStrategy)
             and self.cfg.mode in ("3dgs", "2dgs")
             and not has_non_pinhole
             and n > 0
@@ -991,151 +927,61 @@ class Trainer:
                 raw_params["quats"],
                 raw_params["scales"],
                 raw_params["opacities"],
-                pose_embeds_val,
-                viewmats,
-                Ks,
-                img_ids_arr,
+                aux.pose_embeds,
+                batch.viewmats,
+                batch.Ks,
+                batch.image_ids,
             )
             nnz_pk = int(packed_slots_arr[-1])
             if nnz_pk > 0:
                 packed_cap = min(self._bucket_pair_cap(nnz_pk), n * C)
 
-        normal_w, dist_w = self.cfg._geometry_weights(step)
-        if self.cfg.use_jit and (not self.cfg.packed or packed_cap is not None):
+        compiled = self.cfg.use_jit and (not self.cfg.packed or packed_cap is not None)
+        max_isects_aux = None
+        if compiled:
             arena_entries = packed_cap if packed_cap is not None else n * C
             max_isects_static, _ = self._pair_arena_bounds(arena_entries, width, height)
             _, max_isects_bound = self._pair_arena_bounds(n * C, width, height)
             max_isects_aux = self._with_isect_demand(None, max_isects_static, max_isects_bound)
-            aux_fn = self._get_aux_jit_fn(
-                n=n,
-                c=C,
-                height=height,
-                width=width,
-                sh_degree=sh_degree,
-                camera_model=camera_model,
-                has_radial=(radial_coeffs is not None),
-                has_tangential=(tangential_coeffs is not None),
-                use_pose_opt=use_pose_opt,
-                post_mode=post_mode,
-                depth_m=depth_m,
-                geometry_weights=(normal_w, dist_w),
-                max_isects=max_isects_aux,
-                packed_cap=packed_cap,
-            )
-            (
-                (loss, (radii_out, isect_stat, b_ids_out, c_ids_out, g_ids_out)),
-                (param_grads, m2d_grad, g2d_grad, pose_grad, post_grad),
-            ) = aux_fn(
-                raw_params,
-                carrier,
-                grad2d_carrier,
-                pose_embeds_val,
-                post_params_val,
-                viewmats,
-                Ks,
-                target_rgb,
-                img_ids_arr,
-                cam_ids_arr,
-                rad_arr,
-                tan_arr,
-                dp_arr,
-                dv_arr,
-                packed_slots_arr,
-            )
+        loss_and_grad = get_trainer_loss_and_grad(
+            self,
+            n=n,
+            batch=batch,
+            sh_degree=sh_degree,
+            camera_model=camera_model,
+            geometry_weights=self.cfg._geometry_weights(step),
+            max_isects=max_isects_aux,
+            packed_cap=packed_cap,
+            compiled=compiled,
+        )
+        values = LossInputs(
+            params=raw_params,
+            means2d=carrier,
+            gradient_2dgs=grad2d_carrier,
+            pose_embeds=aux.pose_embeds,
+            post_params=aux.post_params,
+        )
+        (loss, (info, isect_stat)), gradients = loss_and_grad(values, batch, packed_slots_arr)
+        if compiled:
             if sync_loss or step < 20 or (step < 500 and step % 50 == 0) or step % 500 == 0:
                 isect_check = (isect_stat, max_isects_aux, max_isects_bound)
-            info: dict[str, Any] = {
-                "radii": radii_out,
-                "width": width,
-                "height": height,
-                "n_cameras": C,
-                "n_batches": 1,
-                "means2d": carrier,
-                "gradient_2dgs": grad2d_carrier,
-            }
-            if packed_cap is not None:
-                if b_ids_out is not None:
-                    info["batch_ids"] = b_ids_out
-                info["camera_ids"] = c_ids_out
-                info["gaussian_ids"] = g_ids_out
-        else:
-            ppisp_cfg = self.ppisp.config if self.ppisp is not None else PPISPConfig()
-
-            def _loss_fn(p_dict, c_m2d, c_g2d, pe, pp):
-                vm_eff = (
-                    apply_pose_deltas_to_viewmats(pe, viewmats, img_ids_arr)
-                    if use_pose_opt
-                    else viewmats
-                )
-                out = self._render_splats(
-                    splats=p_dict,
-                    viewmats=vm_eff,
-                    Ks=Ks,
-                    width=width,
-                    height=height,
-                    sh_degree=sh_degree,
-                    means2d_grad_carrier=c_m2d,
-                    gradient_2dgs_carrier=c_g2d,
-                    render_mode_override="RGB+ED" if has_depth or normal_w or dist_w else "RGB",
-                    distloss_override=dist_w > 0,
-                    camera_model=camera_model,
-                    radial_coeffs=radial_coeffs,
-                    tangential_coeffs=tangential_coeffs,
-                    _compute_cam_grad=use_pose_opt,
-                )
-                renders = out[0][..., :3]
-                out_info = out[-1]
-                if post_mode == "bilateral_grid":
-                    renders = apply_bilateral_grid(pp, renders, img_ids_arr)
-                elif post_mode == "ppisp":
-                    renders = apply_ppisp(pp, renders, img_ids_arr, cam_ids_arr)
-                loss_val = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=self.cfg.ssim_lambda)
-                if self.cfg.mode == "2dgs":
-                    if normal_w > 0.0 and out[3] is not None:
-                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3] * out[1]), axis=-1)
-                        loss_val = loss_val + normal_w * jnp.mean(1.0 - n_dot)
-                    if dist_w > 0.0 and out[4] is not None:
-                        loss_val = loss_val + dist_w * jnp.mean(out[4])
-                if has_depth:
-                    pred_depth = out[0][0, ..., 3]
-                    sampled = _sample_depth_at_points(pred_depth, dp_arr)
-                    loss_val = loss_val + self.cfg.depth_lambda * depth_l1_loss(
-                        sampled, dv_arr, scene_scale=self.scene_scale
-                    )
-                if post_mode == "bilateral_grid" and self.cfg.bilateral_grid_tv_weight > 0.0:
-                    loss_val = loss_val + self.cfg.bilateral_grid_tv_weight * total_variation_loss(
-                        pp
-                    )
-                elif post_mode == "ppisp" and self.cfg.ppisp_reg_weight > 0.0:
-                    loss_val = loss_val + self.cfg.ppisp_reg_weight * ppisp_regularization_loss(
-                        pp, ppisp_cfg
-                    )
-                if self.cfg.opacity_reg > 0.0:
-                    loss_val = loss_val + self.cfg.opacity_reg * opacity_reg_loss(
-                        p_dict["opacities"]
-                    )
-                if self.cfg.scale_reg > 0.0:
-                    loss_val = loss_val + self.cfg.scale_reg * scale_reg_loss(p_dict["scales"])
-                return loss_val, out_info
-
-            (loss, info), (param_grads, m2d_grad, g2d_grad, pose_grad, post_grad) = (
-                jax.value_and_grad(_loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True)(
-                    raw_params, carrier, grad2d_carrier, pose_embeds_val, post_params_val
-                )
+            info.update(
+                width=width,
+                height=height,
+                n_cameras=C,
+                n_batches=1,
+                means2d=carrier,
+                gradient_2dgs=grad2d_carrier,
             )
+        if gradients.means2d is not None:
+            info["means2d_absgrad" if self.cfg.absgrad else "means2d_grad"] = gradients.means2d
+        if gradients.gradient_2dgs is not None:
+            info["gradient_2dgs_grad"] = gradients.gradient_2dgs
+        return loss, info, gradients, isect_check
 
-        if m2d_grad is not None:
-            if self.cfg.absgrad:
-                info["means2d_absgrad"] = m2d_grad
-            else:
-                info["means2d_grad"] = m2d_grad
-        if g2d_grad is not None:
-            info["gradient_2dgs_grad"] = g2d_grad
-
-        self.strategy.step_pre_backward(
-            self.scene.splats, self.optimizers, self.strategy_state, step, info
-        )
-
+    def _apply_splat_gradients(
+        self, step: int, n: int, info: dict[str, Any], param_grads: dict[str, Array]
+    ) -> None:
         # Visibility mask for SelectiveAdam
         radii = info.get("radii")
         if radii is not None:
@@ -1168,58 +1014,6 @@ class Trainer:
                     opt.step(visibility=vis_for_opt, grads=param_grads[name])
                 finally:
                     group["lr"] = orig_lr
-
-        if use_pose_opt and self.pose_module is not None and self._pose_tx is not None:
-            updates, self._pose_opt_state = self._pose_tx.update(
-                pose_grad, self._pose_opt_state, pose_embeds_val
-            )
-            self.pose_module.embeds.set_value(optax.apply_updates(pose_embeds_val, updates))
-
-        if (
-            post_mode == "bilateral_grid"
-            and self.bilateral_grid is not None
-            and self._post_tx is not None
-        ):
-            updates, self._post_opt_state = self._post_tx.update(
-                post_grad, self._post_opt_state, post_params_val
-            )
-            self.bilateral_grid.grids.set_value(optax.apply_updates(post_params_val, updates))
-        elif post_mode == "ppisp" and self.ppisp is not None and self._post_tx is not None:
-            updates, self._post_opt_state = self._post_tx.update(
-                post_grad, self._post_opt_state, post_params_val
-            )
-            self.ppisp.set_param_dict(optax.apply_updates(post_params_val, updates))
-
-        if isinstance(self.strategy, MCMCStrategy):
-            lr_means = self.optimizers["means"].param_groups[0]["lr"]
-            self.strategy.step_post_backward(
-                self.scene.splats,
-                self.optimizers,
-                self.strategy_state,
-                step,
-                info,
-                lr=lr_means,
-                scene=self.scene,
-            )
-        else:
-            self.strategy.step_post_backward(
-                self.scene.splats,
-                self.optimizers,
-                self.strategy_state,
-                step,
-                info,
-                packed=self.cfg.packed,
-                scene=self.scene,
-            )
-        if isect_check is not None:
-            # Read only now: reading right after the backward pass would keep the host from
-            # queueing the parameter updates that follow while the device is still busy.
-            self._note_isect_stat(*isect_check)
-
-        return {
-            "loss": float(loss) if sync_loss else loss,
-            "num_gaussians": self.scene.num_gaussians(),
-        }
 
     def evaluate(
         self,

@@ -31,7 +31,9 @@ from splatax.training import (
     modules as tmods,
     trainer as tr_mod,
 )
+from splatax.training._loss import LossConfig
 from splatax.training._step import build_compiled_train_step
+from splatax.training._step_types import StepInputs, StepSpec, StepState, TrainBatch
 
 
 def _has_cuda_sm90() -> bool:
@@ -449,26 +451,23 @@ def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch)
         (k, 0.9, 0.999, 1e-15) for k in ("means", "scales", "quats", "opacities", "sh0", "shN")
     )
     step_fn = build_compiled_train_step(
+        spec=StepSpec(
+            cap=2,
+            cameras=1,
+            height=16,
+            width=16,
+            sh_degree=1,
+            use_2d_geometry=True,
+            dynamic_sh_degree=True,
+            update_default_stats=True,
+            need_radii_stat=True,
+            is_bucketed=True,
+            opt_hparams=opt_hp,
+        ),
         render_splats_fn=fake_render_2d,
         is_2dgs=True,
-        cap=2,
-        c=1,
-        height=16,
-        width=16,
-        sh_degree=1,
-        ssim_lambda=0.2,
-        opacity_reg=0.01,
-        scale_reg=0.01,
-        normal_loss_weight=0.05,
-        dist_loss_weight=0.01,
-        dynamic_2d_weights=True,
-        dynamic_sh_degree=True,
-        update_default_stats=True,
-        need_radii_stat=True,
-        use_g2d_grad=True,
-        is_bucketed=True,
+        loss_cfg=LossConfig(ssim_lambda=0.2, opacity_reg=0.01, scale_reg=0.01),
         fused6_backend="pallas",
-        opt_hparams=opt_hp,
     )
     params = {
         "means": jnp.zeros((2, 3), dtype=jnp.float32),
@@ -481,22 +480,21 @@ def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch)
     zeros = jax.tree.map(jnp.zeros_like, params)
     lrs = {k: jnp.float32(1e-3) for k in params}
     out = step_fn(
-        jax.tree.map(jnp.copy, params),
-        jax.tree.map(jnp.copy, zeros),
-        jax.tree.map(jnp.copy, zeros),
-        lrs,
-        jnp.eye(4, dtype=jnp.float32)[None],
-        jnp.eye(3, dtype=jnp.float32)[None],
-        jnp.full((1, 16, 16, 3), 0.5, dtype=jnp.float32),
-        jnp.zeros((2,), dtype=jnp.float32),
-        jnp.zeros((2,), dtype=jnp.float32),
-        jnp.zeros((2,), dtype=jnp.float32),
-        jnp.int32(2),
-        jnp.float32(0.05),
-        jnp.float32(0.01),
-        jnp.int32(0),
+        StepState(
+            jax.tree.map(jnp.copy, params),
+            jax.tree.map(jnp.copy, zeros),
+            jax.tree.map(jnp.copy, zeros),
+            *(jnp.zeros(2) for _ in range(3)),
+        ),
+        TrainBatch(jnp.eye(4)[None], jnp.eye(3)[None], jnp.full((1, 16, 16, 3), 0.5)),
+        StepInputs(
+            lrs=lrs,
+            n_active=jnp.int32(2),
+            geometry_weights=(jnp.float32(0.05), jnp.float32(0.01)),
+            sh_degree=jnp.int32(0),
+        ),
     )
-    assert out[0].shape == ()
+    assert out.loss.shape == ()
 
     # train() loop forwarding (view_ids, distortion, export, and iterator close on error) + main() CLI.
     img_p = tmp_path / "0.png"

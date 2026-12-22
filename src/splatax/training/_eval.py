@@ -21,7 +21,7 @@ from ..data import Frame
 from ..exporter import export_splats
 from ..metrics import LPIPS, compute_image_metrics
 from ..scene import GaussianScene
-from ._bucket_sync import _make_pure_render_splats_fn
+from ._render import make_trainer_render
 from .checkpoint import (
     _restore_optax_adam_state,
     load_checkpoint as _load_orbax_checkpoint,
@@ -129,16 +129,7 @@ def evaluate_trainer(
             )
             cached = self._jit_eval_cache.get(ev_key)
             if cached is None:
-                pure_render = _make_pure_render_splats_fn(
-                    mode=self.cfg.mode,
-                    packed=False,
-                    absgrad=bool(self.cfg.absgrad),
-                    tile_size=int(self.cfg.tile_size),
-                    antialiased=bool(self.cfg.antialiased),
-                    deterministic=bool(self.cfg.deterministic),
-                    near_plane=self.cfg.near_plane,
-                    far_plane=self.cfg.far_plane,
-                )
+                pure_render = make_trainer_render(self.cfg)
                 w_i, h_i, cm_s = int(cam.width), int(cam.height), str(cam.camera_model)
 
                 @partial(jax.jit, static_argnames=("max_isects",))

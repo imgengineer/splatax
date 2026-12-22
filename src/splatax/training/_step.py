@@ -8,7 +8,7 @@ from __future__ import annotations
 import functools
 import math
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -16,87 +16,84 @@ import optax
 from jax import Array
 
 from .._ops import adam as _selective_adam_op
-from ..losses import (
-    _mask_tile_gradients_unbiased,
-    fused_l1_ssim_loss,
-    opacity_reg_loss,
-    scale_reg_loss,
-    total_variation_loss,
-)
 from ..strategy.ops import (
     DEFAULT_MCMC_OPACITY_K,
     DEFAULT_MCMC_OPACITY_T,
     _inject_noise_means,
 )
-from .modules import (
-    apply_bilateral_grid,
-    apply_pose_deltas_to_viewmats,
-    apply_ppisp,
-    ppisp_regularization_loss,
+from ._loss import LossConfig, image_loss, regularize_splats
+from ._step_types import (
+    AuxState,
+    LossInputs,
+    StepInputs,
+    StepOutput,
+    StepSpec,
+    StepState,
+    TrainBatch,
 )
+from .modules import apply_pose_deltas_to_viewmats
+
+
+def _intersection_stats(info: dict[str, Any], loss: Array) -> Array:
+    # Transfer the count, overflow flag and loss in a single 12B device-to-host read.
+    loss_bits = jax.lax.bitcast_convert_type(
+        jax.lax.stop_gradient(loss).astype(jnp.float32), jnp.int32
+    )
+    return jnp.stack(
+        [
+            info["max_isects_required"].astype(jnp.int32),
+            info["isect_overflow"].astype(jnp.int32),
+            loss_bits,
+        ]
+    )
+
 
 _CANON_6 = ("means", "scales", "quats", "opacities", "sh0", "shN")
 
 
+class _FusedInputs(NamedTuple):
+    """Differentiable inputs to the fused rendering loss and its matching gradients."""
+
+    params: dict[str, Array]
+    scales: Array
+    opacities: Array
+    means2d: Array | None
+    gradient_2dgs: Array | None
+    means_sh: Array | None
+    post_params: Any
+    projection: tuple[Array, ...] | None
+
+
 def build_compiled_train_step(
     *,
+    spec: StepSpec,
     render_splats_fn: Callable[..., Any],
     is_2dgs: bool,
-    cap: int,
-    c: int,
-    height: int,
-    width: int,
-    sh_degree: int,
-    ssim_lambda: float,
-    opacity_reg: float,
-    scale_reg: float,
-    normal_loss_weight: float = 0.0,
-    dist_loss_weight: float = 0.0,
-    dynamic_2d_weights: bool = False,
-    dynamic_sh_degree: bool = False,
-    update_default_stats: bool,
-    need_radii_stat: bool,
-    use_g2d_grad: bool,
-    is_bucketed: bool,
+    loss_cfg: LossConfig,
     fused6_backend: Literal["none", "cute", "pallas"],
-    opt_hparams: tuple[tuple[str, float, float, float], ...],
-    max_isects: int | None = None,
-    enable_mcmc_noise: bool = False,
-    mcmc_noise_t: float = DEFAULT_MCMC_OPACITY_T,
-    mcmc_noise_k: float = DEFAULT_MCMC_OPACITY_K,
-    aux_config: dict[str, Any] | None = None,
-    shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
-    enable_tile_bwd_sampling: bool = False,
+    pose_tx: optax.GradientTransformation | None = None,
+    post_tx: optax.GradientTransformation | None = None,
     tile_size: int = 16,
-    enable_shn_v_gate: bool = False,
     fuse_projection_activations: bool = False,
     antialiased: bool = False,
     absgrad: bool = False,
 ):
-    """Build a `@jax.jit` render + loss + SelectiveAdam + stats/MCMC-noise training step.
-
-    When ``aux_config`` is provided, pose optimization, bilateral-grid / PPISP post-processing,
-    depth supervision, and non-pinhole camera parameters (including the Optax updates for pose
-    and post-processing states) are fused into the same compiled step.
-    """
-    has_aux = aux_config is not None
-    aux_camera_model: str = str(aux_config["camera_model"]) if aux_config is not None else "pinhole"
-    has_radial = bool(aux_config["has_radial"]) if aux_config is not None else False
-    has_tangential = bool(aux_config["has_tangential"]) if aux_config is not None else False
-    use_pose_opt = bool(aux_config["use_pose_opt"]) if aux_config is not None else False
-    post_mode: Literal["none", "bilateral_grid", "ppisp"] = (
-        aux_config["post_mode"] if aux_config is not None else "none"
-    )
-    depth_m = int(aux_config["depth_m"]) if aux_config is not None else 0
-    depth_w = float(aux_config["depth_lambda"]) if aux_config is not None else 0.0
-    depth_loss_fn = aux_config["depth_loss_fn"] if aux_config is not None else None
-    bg_tv_w = float(aux_config["bilateral_grid_tv_weight"]) if aux_config is not None else 0.0
-    ppisp_reg_w = float(aux_config["ppisp_reg_weight"]) if aux_config is not None else 0.0
-    ppisp_cfg = aux_config["ppisp_cfg"] if aux_config is not None else None
-    pose_tx = aux_config["pose_tx"] if aux_config is not None else None
-    post_tx = aux_config["post_tx"] if aux_config is not None else None
-    update_pose = use_pose_opt and pose_tx is not None
-    update_post = post_mode != "none" and post_tx is not None
+    """Trace the render, loss, gradients, optimizer and strategy statistics as one JIT."""
+    cap, c, height, width = spec.cap, spec.cameras, spec.height, spec.width
+    sh_degree, opt_hparams, max_isects = spec.sh_degree, spec.opt_hparams, spec.max_isects
+    update_default_stats, need_radii_stat = spec.update_default_stats, spec.need_radii_stat
+    use_g2d_grad = is_2dgs and update_default_stats
+    is_bucketed, has_aux = spec.is_bucketed, spec.has_aux
+    enable_mcmc_noise = spec.mcmc_noise is not None
+    mcmc_noise_t, mcmc_noise_k = spec.mcmc_noise or (DEFAULT_MCMC_OPACITY_T, DEFAULT_MCMC_OPACITY_K)
+    shn_moment_mode = spec.shn_moment_mode
+    dynamic_sh_degree = spec.dynamic_sh_degree
+    enable_tile_bwd_sampling, enable_shn_v_gate = spec.tile_sampling, spec.shn_gate
+    use_pose_opt = pose_tx is not None
+    post_mode = loss_cfg.post_mode
+    opacity_reg, scale_reg = loss_cfg.opacity_reg, loss_cfg.scale_reg
+    depth_m = spec.depth_samples
+    update_post = post_tx is not None
 
     scale_x = float(width) / 2.0 * float(c)
     scale_y = float(height) / 2.0 * float(c)
@@ -116,10 +113,8 @@ def build_compiled_train_step(
         and set(names_6) == set(_CANON_6)
         and 0 <= sh_degree <= 4
     )
-    need_2d_geom = is_2dgs and (
-        dynamic_2d_weights or normal_loss_weight > 0.0 or dist_loss_weight > 0.0
-    )
-    use_2d_dist = is_2dgs and (dynamic_2d_weights or dist_loss_weight > 0.0)
+    need_2d_geom = is_2dgs and spec.use_2d_geometry
+    use_2d_dist = need_2d_geom
     if depth_m > 0:
         render_mode_override: str | None = "RGB+ED"
     elif is_2dgs:
@@ -187,52 +182,29 @@ def build_compiled_train_step(
         new_params["means"] = new_means
         return new_params, new_key
 
-    def _step_body(
-        params: dict[str, Array],
-        exp_avgs: dict[str, Array],
-        exp_avg_sqs: dict[str, Array],
-        lrs: dict[str, Array],
-        viewmats: Array,
-        Ks: Array,
-        target_rgb: Array,
-        grad2d: Array,
-        count: Array,
-        radii_stat: Array,
-        n_active: Array,
-        mcmc_noise_scale: Array | None = None,
-        mcmc_rng_key: Array | None = None,
-        aux_in: tuple[Any, ...] | None = None,
-        dyn_normal_w: Array | None = None,
-        dyn_dist_w: Array | None = None,
-        dyn_sh_deg: Array | None = None,
-        shn_sr_seed: Array | None = None,
-        tile_bwd_keep: Array | None = None,
-        tile_bwd_seed: Array | None = None,
-        shn_v_thr: Array | None = None,
-    ):
+    @functools.partial(jax.jit, donate_argnums=(0,))
+    def _compiled_step(state: StepState, batch: TrainBatch, inputs: StepInputs) -> StepOutput:
+        params, exp_avgs, exp_avg_sqs = state.params, state.exp_avgs, state.exp_avg_sqs
+        grad2d, count, radii_stat = state.grad2d, state.count, state.radii
+        viewmats, Ks, target_rgb = batch.viewmats, batch.Ks, batch.target_rgb
+        n_active = inputs.n_active
+        lrs = inputs.lrs
+        if not isinstance(lrs, dict):
+            # Optimizer order may differ from the fused tail's canonical order.
+            lrs = dict(zip(names_6, lrs, strict=True))
+        mcmc_noise_scale, mcmc_rng_key = inputs.mcmc_noise_scale, inputs.mcmc_rng_key
+        dyn_sh_deg, shn_sr_seed = inputs.sh_degree, inputs.shn_sr_seed
+        tile_bwd_keep, tile_bwd_seed = inputs.tile_bwd_keep, inputs.tile_bwd_seed
+        shn_v_thr = inputs.shn_v_thr
+        aux = inputs.aux or AuxState()
+        pose_embeds, post_params = aux.pose_embeds, aux.post_params
+        extra_render_kw: dict[str, Any] = {}
         if has_aux:
-            assert aux_in is not None
-            (
-                pose_embeds,
-                pose_opt_state,
-                post_params,
-                post_opt_state,
-                image_ids,
-                camera_ids,
-                radial_coeffs,
-                tangential_coeffs,
-                depth_points,
-                depth_values,
-            ) = aux_in
-            extra_render_kw: dict[str, Any] = {
-                "camera_model": aux_camera_model,
-                "radial_coeffs": radial_coeffs if has_radial else None,
-                "tangential_coeffs": tangential_coeffs if has_tangential else None,
-            }
-        else:
-            pose_embeds = pose_opt_state = post_params = post_opt_state = None
-            image_ids = camera_ids = depth_points = depth_values = None
-            extra_render_kw = {}
+            extra_render_kw.update(
+                camera_model=spec.camera_model,
+                radial_coeffs=batch.radial_coeffs,
+                tangential_coeffs=batch.tangential_coeffs,
+            )
 
         from .._ops import _use_cute, _use_pallas
 
@@ -266,118 +238,45 @@ def build_compiled_train_step(
                 )
                 and out[0].shape[-1] == 4
                 and target_rgb.shape[-1] == 3
-                and abs(ssim_lambda - 0.2) < 1e-7
+                and abs(loss_cfg.ssim_lambda - 0.2) < 1e-7
                 and fused6_backend == "pallas"
                 and _use_pallas(jnp.float32)
             )
-            renders = out[0] if can_pass_rgbd else out[0][..., :3]
-            if post_mode == "bilateral_grid":
-                renders = apply_bilateral_grid(pp, renders, image_ids)
-            elif post_mode == "ppisp":
-                renders = apply_ppisp(pp, renders, image_ids, camera_ids)
-            if enable_tile_bwd_sampling and tile_bwd_keep is not None and tile_bwd_seed is not None:
-                renders = _mask_tile_gradients_unbiased(
-                    renders, tile_bwd_keep, tile_bwd_seed, tile_size=tile_size, reweight=False
-                )
-            loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
-            if is_2dgs:
-                if use_fused_2dgs_geom:
-                    if fused6_backend == "cute":
-                        from ..kernels.fused_loss import (
-                            fused_2dgs_geom_loss_cute as _geom_loss_fn,
-                        )
-                    else:
-                        from ..pallas.fused_loss import (
-                            fused_2dgs_geom_loss_pallas as _geom_loss_fn,
-                        )
-
-                    wn_arg = dyn_normal_w if dynamic_2d_weights else jnp.float32(normal_loss_weight)
-                    wd_arg = dyn_dist_w if dynamic_2d_weights else jnp.float32(dist_loss_weight)
-                    assert wn_arg is not None and wd_arg is not None
-                    loss = loss + _geom_loss_fn(
-                        jax.lax.stop_gradient(out[0]),
-                        jax.lax.stop_gradient(out[1]),
-                        out[2],
-                        out[4],
-                        Ks,
-                        wn_arg,
-                        wd_arg,
-                    )
-                elif dynamic_2d_weights:
-                    assert dyn_normal_w is not None and dyn_dist_w is not None
-                    if out[3] is not None:
-                        n_depth = out[3] * out[1][0] if out[3].ndim == 3 else out[3] * out[1]
-                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(n_depth), axis=-1)
-                        n_term = jnp.mean(1.0 - n_dot)
-                        n_on = dyn_normal_w > 0.0
-                        loss = loss + jnp.where(n_on, dyn_normal_w, jnp.float32(0.0)) * jnp.where(
-                            n_on, n_term, jnp.float32(0.0)
-                        )
-                    if out[4] is not None:
-                        d_term = jnp.mean(out[4])
-                        d_on = dyn_dist_w > 0.0
-                        loss = loss + jnp.where(d_on, dyn_dist_w, jnp.float32(0.0)) * jnp.where(
-                            d_on, d_term, jnp.float32(0.0)
-                        )
-                else:
-                    if normal_loss_weight > 0.0 and out[3] is not None:
-                        n_depth = out[3] * out[1][0] if out[3].ndim == 3 else out[3] * out[1]
-                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(n_depth), axis=-1)
-                        loss = loss + normal_loss_weight * jnp.mean(1.0 - n_dot)
-                    if dist_loss_weight > 0.0 and out[4] is not None:
-                        loss = loss + dist_loss_weight * jnp.mean(out[4])
-            if depth_m > 0:
-                assert depth_loss_fn is not None
-                loss = loss + depth_w * depth_loss_fn(out[0][0, ..., 3], depth_points, depth_values)
-            if post_mode == "bilateral_grid" and bg_tv_w > 0.0:
-                loss = loss + bg_tv_w * total_variation_loss(pp)
-            elif post_mode == "ppisp" and ppisp_reg_w > 0.0:
-                assert ppisp_cfg is not None
-                loss = loss + ppisp_reg_w * ppisp_regularization_loss(pp, ppisp_cfg)
-            return loss
-
-        def _update_aux(pose_grad: Any, post_grad: Any) -> tuple[Any, Any, Any, Any]:
-            new_pe, new_pe_st = pose_embeds, pose_opt_state
-            new_pp, new_pp_st = post_params, post_opt_state
-            if update_pose and pose_tx is not None:
-                updates, new_pe_st = pose_tx.update(pose_grad, pose_opt_state, pose_embeds)
-                new_pe = optax.apply_updates(pose_embeds, updates)
-            if update_post and post_tx is not None:
-                updates, new_pp_st = post_tx.update(post_grad, post_opt_state, post_params)
-                new_pp = optax.apply_updates(post_params, updates)
-            return (new_pe, new_pe_st, new_pp, new_pp_st)
+            return image_loss(
+                out,
+                batch,
+                loss_cfg,
+                post_params=pp,
+                geometry_weights=inputs.geometry_weights,
+                geometry_backend=fused6_backend if use_fused_2dgs_geom else None,
+                allow_rgbd=can_pass_rgbd,
+                tile_sampling=(tile_bwd_keep, tile_bwd_seed, tile_size)
+                if enable_tile_bwd_sampling
+                and tile_bwd_keep is not None
+                and tile_bwd_seed is not None
+                else None,
+            )
 
         def _finish(
             loss: Array,
-            new_params: dict[str, Array],
-            new_exp_avgs: dict[str, Array],
-            new_exp_avg_sqs: dict[str, Array],
-            new_grad2d: Array,
-            new_count: Array,
-            new_radii_stat: Array,
+            updated: StepState,
             isect_stat: Array,
-            aux_out: tuple[Any, Any, Any, Any] | None,
-        ) -> tuple[Any, ...]:
-            items: list[Any] = [
-                loss,
-                new_params,
-                new_exp_avgs,
-                new_exp_avg_sqs,
-                new_grad2d,
-                new_count,
-                new_radii_stat,
-            ]
+            *,
+            pose_grad: Any = None,
+            post_grad: Any = None,
+        ) -> StepOutput:
+            aux_out = (
+                aux.apply_gradients(pose_grad, post_grad, pose_tx=pose_tx, post_tx=post_tx)
+                if has_aux
+                else None
+            )
+            new_rng_key = None
             if enable_mcmc_noise:
                 assert mcmc_noise_scale is not None and mcmc_rng_key is not None
-                new_params, new_rng_key = _apply_mcmc_noise(
-                    new_params, active_mask, n_active, mcmc_noise_scale, mcmc_rng_key
+                _, new_rng_key = _apply_mcmc_noise(
+                    updated.params, active_mask, n_active, mcmc_noise_scale, mcmc_rng_key
                 )
-                items[1] = new_params
-                items.append(new_rng_key)
-            items.append(isect_stat)
-            if has_aux:
-                items.append(aux_out)
-            return tuple(items)
+            return StepOutput(loss, updated, new_rng_key, isect_stat, aux_out)
 
         carrier = None if is_2dgs else jnp.zeros((c, cap, 2), dtype=jnp.float32)
         grad2d_carrier = jnp.zeros((c, cap, 2), dtype=jnp.float32) if is_2dgs else None
@@ -432,9 +331,10 @@ def build_compiled_train_step(
                 "shN": params["shN"],
             }
 
-            def _loss_fn_fused(
-                p_dict, sc_in, op_in, c_m2d, c_g2d, m_sh=None, pp=None, proj_carriers=None
-            ):
+            def _loss_fn_fused(args: _FusedInputs):
+                p_dict, sc_in, op_in = args.params, args.scales, args.opacities
+                c_m2d, c_g2d = args.means2d, args.gradient_2dgs
+                m_sh, pp, proj_carriers = args.means_sh, args.post_params, args.projection
                 out = render_splats_fn(
                     splats=p_dict,
                     viewmats=viewmats,
@@ -480,40 +380,17 @@ def build_compiled_train_step(
                 )
                 info = out[-1]
                 loss = _base_loss(out, pp)
-                inline_tail_reg = fused6_backend in ("pallas", "cute")
-                if opacity_reg > 0.0:
-                    op_for_loss = jax.lax.stop_gradient(op_in) if inline_tail_reg else op_in
-                    if fuse_activations:
-                        op_for_loss = jax.nn.sigmoid(op_for_loss)
-                    if active_mask is not None:
-                        op_sum = jnp.sum(jnp.where(active_mask, op_for_loss, 0.0))
-                        loss = loss + opacity_reg * (
-                            op_sum / jnp.maximum(n_active.astype(jnp.float32), 1.0)
-                        )
-                    else:
-                        loss = loss + opacity_reg * jnp.mean(op_for_loss)
-                if scale_reg > 0.0:
-                    sc_for_loss = jax.lax.stop_gradient(sc_in) if inline_tail_reg else sc_in
-                    if fuse_activations:
-                        sc_for_loss = jnp.exp(sc_for_loss)
-                    if active_mask is not None:
-                        sc_sum = jnp.sum(jnp.where(active_mask[:, None], sc_for_loss, 0.0))
-                        loss = loss + scale_reg * (
-                            sc_sum / jnp.maximum(3.0 * n_active.astype(jnp.float32), 1.0)
-                        )
-                    else:
-                        loss = loss + scale_reg * jnp.mean(sc_for_loss)
-                # [pairs required, overflowed, loss_f32_bits]: single 12B D2H readout.
-                loss_bits = jax.lax.bitcast_convert_type(
-                    jax.lax.stop_gradient(loss).astype(jnp.float32), jnp.int32
+                loss = regularize_splats(
+                    loss,
+                    loss_cfg,
+                    sc_in,
+                    op_in,
+                    activated=not fuse_activations,
+                    fused_adam=True,
+                    active_mask=active_mask,
+                    n_active=n_active,
                 )
-                isect_stat = jnp.stack(
-                    [
-                        info["max_isects_required"].astype(jnp.int32),
-                        info["isect_overflow"].astype(jnp.int32),
-                        loss_bits,
-                    ]
-                )
+                isect_stat = _intersection_stats(info, loss)
                 return loss, (
                     info["radii"],
                     isect_stat,
@@ -523,17 +400,7 @@ def build_compiled_train_step(
                     info.get("_vis_words"),
                 )
 
-            post_grad = None
-            diff_args: list[Any] = [p_sub, scales_in, opacities_in, carrier, grad2d_carrier]
-            diff_nums = [0, 1, 2, 3, 4]
-            if split_means_sh:
-                diff_args.append(params["means"])
-                diff_nums.append(5)
-            else:
-                diff_args.append(None)
-            diff_args.append(post_params)
-            if update_post:
-                diff_nums.append(6)
+            proj_carriers_arg: tuple[Array, ...] | None = None
             # The renderer accepts these zero carriers only on its compact RGB path.
             # Keep optimizer state out of the VJP and leave ordinary projection AD intact.
             if (
@@ -547,9 +414,8 @@ def build_compiled_train_step(
                     for k in ("quats", "scales")
                 )
             ):
-                diff_nums.append(7)
                 if is_2dgs:
-                    proj_carriers_arg: tuple[Array, ...] = (
+                    proj_carriers_arg = (
                         jnp.zeros((1, cap, 2), dtype=jnp.float32),
                         jnp.zeros((1, cap, 3, 3), dtype=jnp.float32),
                         jnp.zeros((1, cap), dtype=jnp.float32),
@@ -566,25 +432,23 @@ def build_compiled_train_step(
                             *proj_carriers_arg,
                             jnp.zeros((1, cap, 2), dtype=jnp.float32),
                         )
-                diff_args.append(proj_carriers_arg)
-            (
-                (
-                    loss,
-                    (radii, isect_stat, sh_colors, conics, proj_2d_state, vis_words),
-                ),
-                grads_t,
-            ) = jax.value_and_grad(_loss_fn_fused, argnums=tuple(diff_nums), has_aux=True)(
-                *diff_args
+            diff_args = _FusedInputs(
+                params=p_sub,
+                scales=scales_in,
+                opacities=opacities_in,
+                means2d=carrier,
+                gradient_2dgs=grad2d_carrier,
+                means_sh=params["means"] if split_means_sh else None,
+                post_params=post_params if update_post else None,
+                projection=proj_carriers_arg,
             )
-            sub_grads, g_scales_act, g_opacities_act, m2d_grad, g2d_grad = grads_t[:5]
-            g_idx = 5
-            if split_means_sh:
-                g_means_extra = grads_t[g_idx].astype(params["means"].dtype)
-                g_idx += 1
-            else:
-                g_means_extra = None
-            if update_post:
-                post_grad = grads_t[g_idx]
+            (loss, (radii, isect_stat, sh_colors, conics, proj_2d_state, vis_words)), grads = (
+                jax.value_and_grad(_loss_fn_fused, has_aux=True)(diff_args)
+            )
+            sub_grads, g_scales_act, g_opacities_act = grads.params, grads.scales, grads.opacities
+            m2d_grad, g2d_grad = grads.means2d, grads.gradient_2dgs
+            g_means_extra = grads.means_sh.astype(params["means"].dtype) if split_means_sh else None
+            post_grad = grads.post_params
 
             vm0 = viewmats.reshape(-1, 4, 4)[0]
             o_cam_plus = jnp.einsum(
@@ -602,7 +466,7 @@ def build_compiled_train_step(
                 else:
                     from ..kernels.projection import _projection_adam_cute as _proj_adam_fn
 
-                proj_grads = grads_t[-1]
+                proj_grads = grads.projection
                 g_conics, g_opacities_act = proj_grads[0], proj_grads[1]
                 g_m2d_proj = proj_grads[2] if absgrad else m2d_grad
                 (
@@ -639,7 +503,7 @@ def build_compiled_train_step(
                 from ..pallas.projection_2dgs import _projection_2dgs_adam_pallas
 
                 rt_2d, m2d_2d = proj_2d_state
-                g_m2d_2d, g_rt_2d, g_op_2d, g_dep_2d, g_nor_2d = grads_t[-1]
+                g_m2d_2d, g_rt_2d, g_op_2d, g_dep_2d, g_nor_2d = grads.projection
                 has_dep_2d = render_mode_override in ("RGB+D", "RGB+ED", "D", "ED")
                 has_nor_2d = not extra_render_kw.get("_skip_aux_outputs", False)
                 (
@@ -758,22 +622,22 @@ def build_compiled_train_step(
                 new_params[k_name] = p_out[idx_k]
                 new_exp_avgs[k_name] = m_out[idx_k]
                 new_exp_avg_sqs[k_name] = v_out[idx_k]
-            aux_out = _update_aux(None, post_grad) if has_aux else None
             return _finish(
                 loss,
-                new_params,
-                new_exp_avgs,
-                new_exp_avg_sqs,
-                new_grad2d,
-                new_count,
-                new_radii_stat,
+                StepState(
+                    new_params, new_exp_avgs, new_exp_avg_sqs, new_grad2d, new_count, new_radii_stat
+                ),
                 isect_stat,
-                aux_out,
+                post_grad=post_grad,
             )
 
-        def _loss_fn(p_dict, c_m2d, c_g2d, pe=None, pp=None):
+        def _loss_fn(args: LossInputs):
+            p_dict, c_m2d, c_g2d = args.params, args.means2d, args.gradient_2dgs
+            pe, pp = args.pose_embeds, args.post_params
             vm_eff = (
-                apply_pose_deltas_to_viewmats(pe, viewmats, image_ids) if use_pose_opt else viewmats
+                apply_pose_deltas_to_viewmats(pe, viewmats, batch.image_ids)
+                if use_pose_opt
+                else viewmats
             )
             out = render_splats_fn(
                 splats=p_dict,
@@ -793,59 +657,27 @@ def build_compiled_train_step(
                 **extra_render_kw,
             )
             info = out[-1]
-            loss = _base_loss(out, pp)
-            if opacity_reg > 0.0:
-                if active_mask is not None:
-                    op_sum = jnp.sum(
-                        jnp.where(active_mask, jax.nn.sigmoid(p_dict["opacities"]), 0.0)
-                    )
-                    loss = loss + opacity_reg * (
-                        op_sum / jnp.maximum(n_active.astype(jnp.float32), 1.0)
-                    )
-                else:
-                    loss = loss + opacity_reg * opacity_reg_loss(p_dict["opacities"])
-            if scale_reg > 0.0:
-                if active_mask is not None:
-                    sc_sum = jnp.sum(
-                        jnp.where(active_mask[:, None], jnp.exp(p_dict["scales"]), 0.0)
-                    )
-                    loss = loss + scale_reg * (
-                        sc_sum / jnp.maximum(3.0 * n_active.astype(jnp.float32), 1.0)
-                    )
-                else:
-                    loss = loss + scale_reg * scale_reg_loss(p_dict["scales"])
-            # [pairs required, overflowed, loss_f32_bits]: single 12B D2H readout.
-            loss_bits = jax.lax.bitcast_convert_type(
-                jax.lax.stop_gradient(loss).astype(jnp.float32), jnp.int32
+            loss = regularize_splats(
+                _base_loss(out, pp),
+                loss_cfg,
+                p_dict["scales"],
+                p_dict["opacities"],
+                active_mask=active_mask,
+                n_active=n_active,
             )
-            isect_stat = jnp.stack(
-                [
-                    info["max_isects_required"].astype(jnp.int32),
-                    info["isect_overflow"].astype(jnp.int32),
-                    loss_bits,
-                ]
-            )
-            return loss, (info["radii"], isect_stat)
+            return loss, (info["radii"], _intersection_stats(info, loss))
 
-        pose_grad = None
-        post_grad = None
-        if has_aux:
-            (
-                (loss, (radii, isect_stat)),
-                (
-                    param_grads,
-                    m2d_grad,
-                    g2d_grad,
-                    pose_grad,
-                    post_grad,
-                ),
-            ) = jax.value_and_grad(_loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True)(
-                params, carrier, grad2d_carrier, pose_embeds, post_params
-            )
-        else:
-            (loss, (radii, isect_stat)), (param_grads, m2d_grad, g2d_grad) = jax.value_and_grad(
-                _loss_fn, argnums=(0, 1, 2), has_aux=True
-            )(params, carrier, grad2d_carrier)
+        values = LossInputs(
+            params=params,
+            means2d=carrier,
+            gradient_2dgs=grad2d_carrier,
+            pose_embeds=pose_embeds,
+            post_params=post_params,
+        )
+        (loss, (radii, isect_stat)), gradients = jax.value_and_grad(_loss_fn, has_aux=True)(values)
+        param_grads = gradients.params
+        m2d_grad, g2d_grad = gradients.means2d, gradients.gradient_2dgs
+        pose_grad, post_grad = gradients.pose_embeds, gradients.post_params
 
         radii_f = jnp.asarray(radii, dtype=jnp.float32)
         sel_2d = jnp.all(radii_f > 0.0, axis=-1).reshape(-1, cap)
@@ -963,84 +795,14 @@ def build_compiled_train_step(
                 rad_2d = jnp.where(sel_2d, jnp.max(radii_f.reshape(-1, cap, 2), axis=-1), 0.0)
                 new_radii_stat = jnp.maximum(radii_stat, jnp.max(rad_2d, axis=0) * inv_max_wh)
 
-        aux_out = _update_aux(pose_grad, post_grad) if has_aux else None
         return _finish(
             loss,
-            new_params,
-            new_exp_avgs,
-            new_exp_avg_sqs,
-            new_grad2d,
-            new_count,
-            new_radii_stat,
+            StepState(
+                new_params, new_exp_avgs, new_exp_avg_sqs, new_grad2d, new_count, new_radii_stat
+            ),
             isect_stat,
-            aux_out,
-        )
-
-    @functools.partial(jax.jit, donate_argnums=(0, 1, 2, 7, 8, 9))
-    def _compiled_step(
-        params: dict[str, Array],
-        exp_avgs: dict[str, Array],
-        exp_avg_sqs: dict[str, Array],
-        lrs: dict[str, Array] | Array,
-        viewmats: Array,
-        Ks: Array,
-        target_rgb: Array,
-        grad2d: Array,
-        count: Array,
-        radii_stat: Array,
-        n_active: Array,
-        *extra: Any,
-    ):
-        if not isinstance(lrs, dict):
-            # Optimizer order may differ from the fused tail's canonical order.
-            lrs = dict(zip(names_6, lrs, strict=True))
-        idx = 0
-        mcmc_noise_scale = mcmc_rng_key = aux_in = dyn_normal_w = dyn_dist_w = dyn_sh_deg = None
-        shn_sr_seed = tile_bwd_keep = tile_bwd_seed = None
-        if enable_mcmc_noise:
-            mcmc_noise_scale, mcmc_rng_key = extra[0], extra[1]
-            idx = 2
-        if has_aux:
-            aux_in = extra[idx]
-            idx += 1
-        if is_2dgs and dynamic_2d_weights:
-            dyn_normal_w, dyn_dist_w = extra[idx], extra[idx + 1]
-            idx += 2
-        if dynamic_sh_degree:
-            dyn_sh_deg = extra[idx]
-            idx += 1
-        if shn_moment_mode == "bfloat16":
-            shn_sr_seed = extra[idx]
-            idx += 1
-        if enable_tile_bwd_sampling:
-            tile_bwd_keep, tile_bwd_seed = extra[idx], extra[idx + 1]
-            idx += 2
-        shn_v_thr = extra[idx] if enable_shn_v_gate else None
-        return _step_body(
-            params,
-            exp_avgs,
-            exp_avg_sqs,
-            lrs,
-            viewmats,
-            Ks,
-            target_rgb,
-            grad2d,
-            count,
-            radii_stat,
-            n_active,
-            mcmc_noise_scale,
-            mcmc_rng_key,
-            aux_in,
-            dyn_normal_w,
-            dyn_dist_w,
-            dyn_sh_deg,
-            shn_sr_seed,
-            tile_bwd_keep,
-            tile_bwd_seed,
-            shn_v_thr,
+            pose_grad=pose_grad,
+            post_grad=post_grad,
         )
 
     return _compiled_step
-
-
-__all__ = ["build_compiled_train_step"]

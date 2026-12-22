@@ -402,6 +402,76 @@ def _live_bytes() -> int:
     return sum(a.nbytes for a in jax.live_arrays())
 
 
+@pytest.mark.parametrize("strategy,stop", [("default", 10), ("default", 1), ("mcmc", 10)])
+def test_failed_step_keeps_live_bucket_and_can_retry(strategy, stop):
+    pts, cols, scales, quats, vm, ks, target = _make_trainer_inputs(n=12)
+    cfg = TrainConfig(strategy=strategy, sh_degree=2, use_bucketing=True, bucket_min_size=16)
+    tr = Trainer(_build_scene(pts, cols, scales, quats), cfg)
+    tr.strategy.refine_stop_iter = stop
+    tr.train_step(0, vm, ks, target)
+    before = tr._bucket
+    assert before is not None and tr._bucket_dirty
+    with pytest.raises((TypeError, ValueError)):
+        tr.train_step(1, vm, ks, target[..., :2])
+    assert tr._bucket is before and tr._bucket_dirty
+    assert tr._raw_num_gaussians() == 12
+    assert tr.train_step(1, vm, ks, target)["num_gaussians"] == 12
+    tr.sync_bucket()
+    tr.scene.validate()
+
+
+def test_error_after_donation_keeps_completed_step(monkeypatch):
+    pts, cols, scales, quats, vm, ks, target = _make_trainer_inputs(n=12)
+    cfg = TrainConfig(sh_degree=2, use_bucketing=True, bucket_min_size=16)
+    tr = Trainer(_build_scene(pts, cols, scales, quats), cfg)
+    tr.train_step(0, vm, ks, target)
+    before = np.asarray(tr._bucket["params"]["means"][:12]).copy()
+
+    def fail_check(*args):
+        raise RuntimeError("post-step check failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tr, "_note_isect_stat", fail_check)
+        with pytest.raises(RuntimeError, match="post-step check failed"):
+            tr.train_step(1, vm, ks, target)
+    tr.sync_bucket()
+    after = np.asarray(tr.scene.splats["means"].get_value())
+    assert after.shape == before.shape and not np.array_equal(before, after)
+    assert tr.train_step(2, vm, ks, target)["num_gaussians"] == 12
+
+
+def test_compiled_step_combines_optional_inputs_without_recompiling():
+    pts, cols, scales, quats, vm, ks, target = _make_trainer_inputs(n=12)
+    cfg = TrainConfig(
+        strategy="mcmc",
+        sh_degree=2,
+        use_bucketing=True,
+        bucket_min_size=16,
+        pose_opt=True,
+        post_processing="ppisp",
+        depth_loss=True,
+        shN_moment_dtype="bfloat16",
+        tile_bwd_keep_ratio=0.75,
+        tile_bwd_start_iter=1,
+    )
+    tr = Trainer(_build_scene(pts, cols, scales, quats), cfg)
+    for step in range(2):
+        result = tr.train_step(
+            step,
+            vm,
+            ks,
+            target,
+            depth_points=jnp.array([[24.0, 20.0]]),
+            depth_values=jnp.array([3.0]),
+        )
+        assert np.isfinite(result["loss"])
+    assert len(tr._jit_step_cache) == 1
+    assert tr._bucket["exp_avg_sqs"]["shN"].dtype == jnp.bfloat16
+    assert tr._bucket["mcmc_rng_key"] is not None
+    assert jnp.any(tr.pose_module.embeds.get_value() != 0)
+    assert jnp.any(tr.ppisp.exposure.get_value() != 0)
+
+
 @pytest.mark.parametrize("strategy", ["default", "mcmc"])
 def test_trainer_bucketed_keeps_no_copy_of_the_state_next_to_the_bucket(strategy: str):
     """While it trains, a bucketed trainer holds the bucket and no second copy of the state."""
