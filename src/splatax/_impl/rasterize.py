@@ -91,7 +91,7 @@ def _rasterize_3dgs_fwd_core(
             start,
             jnp.zeros((D,), dtype=dtype),
             jnp.asarray(1.0, dtype=dtype),
-            jnp.asarray(-1, dtype=jnp.int32),
+            jnp.asarray(-1, dtype=start.dtype),
         )
         init = vary_like(init, end, px_f, py_f, safe_m2d, safe_con, safe_col, safe_opa, safe_fids)
         _, pix_out, final_T, last_id = jax.lax.while_loop(cond_fn, body_fn, init)

@@ -24,6 +24,7 @@ from splatax import (
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_lpt_stable_snake_order():
     """Include equal buckets across warps, multiple cameras and a short last band."""
     from splatax.pallas._mgpu import mgpu_build_tile_order_lpt
@@ -57,6 +58,8 @@ def test_lpt_stable_snake_order():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 @pytest.mark.parametrize("rasterize_mode", ["classic", "antialiased"])
 @pytest.mark.parametrize("tile_size", [8, 16])
 @pytest.mark.parametrize("split_sh", [False, True])
@@ -119,6 +122,8 @@ def test_pallas_3dgs_parity_fwd_bwd(rasterize_mode, tile_size, split_sh):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_pallas_2dgs_parity_fwd_bwd():
     """Pallas 2DGS projection + rasterizer (distloss, normals, absgrad) match CuTe."""
     means, quats, scales, opacities, coeffs, viewmats, Ks, bg = _make_scene(
@@ -179,6 +184,8 @@ def test_pallas_2dgs_parity_fwd_bwd():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 @pytest.mark.parametrize("camera_model", ["pinhole", "fisheye"])
 def test_pallas_3dgut_eval3d_parity_fwd_bwd(camera_model):
     """Pallas UT projection + Eval3D rasterizer (inline pinhole & fisheye rays) match CuTe."""
@@ -239,7 +246,13 @@ def test_pallas_3dgut_eval3d_parity_fwd_bwd(camera_model):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("backend", ["cute", "pallas"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("cute", marks=pytest.mark.cute),
+        pytest.param("pallas", marks=pytest.mark.pallas),
+    ],
+)
 def test_has_alpha_grad_false_parity(backend: str):
     """_has_alpha_grad=False matches _has_alpha_grad=True when loss only depends on rgb."""
     w, h, tile_size = 64, 48, 16
@@ -288,6 +301,8 @@ def test_has_alpha_grad_false_parity(backend: str):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_pallas_3dgs_fused_bwd_variants():
     """Fused MLIR 3DGS backward matches CuTe across cdim=1..4, flags, and empty has_bg."""
     from splatax._ops import isect_offset_encode, isect_tiles
@@ -387,6 +402,7 @@ def test_pallas_3dgs_fused_bwd_variants():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 @pytest.mark.parametrize("slots", [385, 8192], ids=["single", "split-k"])
 def test_pallas_trainer_rgb_backward(slots):
     """Compare scalar and RGB accumulators on a partial tile with long, occluded rays."""
@@ -453,6 +469,7 @@ def test_pallas_trainer_rgb_backward(slots):
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 @pytest.mark.parametrize("max_ckpts", [1, 512], ids=["overflow", "spare-slots"])
 def test_trainer_split_k_short_tail_and_overflow(monkeypatch, max_ckpts):
     """Reserve slots for long tiles; an overflowing tail still produces all gradients."""
@@ -514,6 +531,8 @@ def test_trainer_split_k_short_tail_and_overflow(monkeypatch, max_ckpts):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_cute_3dgs_aos_forward_determinism():
     """CuTe AoS double-buffered forward rasterizer is deterministic and matches Pallas."""
     from splatax._ops import isect_offset_encode, isect_tiles
@@ -559,6 +578,7 @@ def test_cute_3dgs_aos_forward_determinism():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 def test_cute_3dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.MonkeyPatch):
     """The longest-first tile order only changes which block renders a tile.
 
@@ -633,6 +653,7 @@ def test_cute_3dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.Monke
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 def test_cute_3dgs_radii_gated_pack_and_zero_fill():
     """With radii, the CuTe AoS pack skips culled rows and the backward zeroes the wide
     gradients only on 32-row groups with a visible row.
@@ -704,6 +725,7 @@ def test_cute_3dgs_radii_gated_pack_and_zero_fill():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 @pytest.mark.parametrize("cap", [None, 3])
 def test_cute_3dgs_splitk_backward_matches_unsplit(
     cap: int | None, monkeypatch: pytest.MonkeyPatch
@@ -777,6 +799,7 @@ def test_cute_3dgs_splitk_backward_matches_unsplit(
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 def test_cute_2dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.MonkeyPatch):
     """The fused 2DGS kernels in longest-first tile order match raster order.
 
@@ -851,7 +874,14 @@ def test_cute_2dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.Monke
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize(("backend", "ts"), [("cute", 16), ("pallas", 16), ("pallas", 8)])
+@pytest.mark.parametrize(
+    ("backend", "ts"),
+    [
+        pytest.param("cute", 16, marks=pytest.mark.cute),
+        pytest.param("pallas", 16, marks=pytest.mark.pallas),
+        pytest.param("pallas", 8, marks=pytest.mark.pallas),
+    ],
+)
 @pytest.mark.parametrize("seed", [730, 731])
 def test_3dgs_aos_forward_culling_is_exact(
     seed: int, backend: str, ts: int, monkeypatch: pytest.MonkeyPatch
@@ -965,6 +995,8 @@ def test_3dgs_aos_forward_culling_is_exact(
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_pallas_2dgs_fused_bwd_variants():
     """Fused MLIR 2DGS fwd+bwd matches CuTe across cdim=1..4, distloss, absgrad, and empty bg."""
     from splatax._ops import isect_offset_encode, isect_tiles
@@ -1115,6 +1147,7 @@ def test_pallas_2dgs_fused_bwd_variants():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 @pytest.mark.parametrize("distloss", [False, True])
 def test_pallas_2dgs_depth_feature_split_matches_concat(distloss, monkeypatch):
     """depth_feature on the compact path renders and differentiates like the concatenated channel."""
@@ -1177,7 +1210,13 @@ def test_pallas_2dgs_depth_feature_split_matches_concat(distloss, monkeypatch):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("backend", ["pallas", "cute"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("pallas", marks=pytest.mark.pallas),
+        pytest.param("cute", marks=pytest.mark.cute),
+    ],
+)
 @pytest.mark.parametrize("seed", [750, 751])
 def test_2dgs_warp_culling_is_exact(seed: int, backend: str, monkeypatch: pytest.MonkeyPatch):
     """Per-warp culling in the fused 2DGS kernels never drops a contributing surfel.
@@ -1297,6 +1336,7 @@ def test_2dgs_warp_culling_is_exact(seed: int, backend: str, monkeypatch: pytest
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 @pytest.mark.parametrize("pinhole", [True, False])
 @pytest.mark.parametrize("ts", [8, 16])
 def test_pallas_eval3d_warp_culling_is_exact(
@@ -1414,6 +1454,7 @@ def test_pallas_eval3d_warp_culling_is_exact(
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 @pytest.mark.parametrize("ts", [8, 16])
 def test_pallas_eval3d_chunk_terminators(ts: int):
     """A negative id ends the entire tile, including the rest of a 64-entry chunk."""
@@ -1456,6 +1497,8 @@ def test_pallas_eval3d_chunk_terminators(ts: int):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_pallas_eval3d_fused_bwd_variants():
     """Fused MLIR Eval3D fwd+bwd matches CuTe across pinhole/dense rays, hit_dist, normals, bg."""
     from splatax._ops import isect_offset_encode, isect_tiles
@@ -1661,6 +1704,8 @@ def test_pallas_eval3d_fused_bwd_variants():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_3dgs_aos_cp_async_fwd_bwd_parity_and_determinism():
     """Verify CuTe and Pallas 3DGS AoS/cp.async and SoA paths match pure JAX across features."""
     from splatax.kernels.rasterize import rasterize_3dgs_cute
@@ -1860,6 +1905,7 @@ def test_3dgs_aos_cp_async_fwd_bwd_parity_and_determinism():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_rasterize_3dgs_absgrad_scalar_back_parity():
     """scalar_back + 11-field butterfly + in-place flush zeroing must match non-scalar_back absgrad."""
     from splatax.pallas.isect import isect_offset_encode_pallas, isect_tiles_pallas
@@ -1950,6 +1996,7 @@ def test_rasterize_3dgs_absgrad_scalar_back_parity():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_rasterize_3dgs_halfwarp_4x4_and_topbot_8x4_parity():
     """4x4 half-warp fwd (+ Split-K) and Top/Bot 8x4 bwd match pure-JAX reference."""
     from splatax._impl.rasterize import _rasterize_to_pixels
@@ -2080,6 +2127,8 @@ def test_rasterize_3dgs_halfwarp_4x4_and_topbot_8x4_parity():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_pallas_2dgs_fused_bwd_splitk_soa_and_partial_cotangents(monkeypatch: pytest.MonkeyPatch):
     """2DGS fused backward matches CuTe on Split-K, SoA, and zero normal/alpha cotangents."""
     import splatax.pallas.rasterize_2dgs as r2d

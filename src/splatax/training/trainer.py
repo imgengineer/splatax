@@ -804,6 +804,7 @@ class Trainer:
         use_pose_opt: bool,
         post_mode: Literal["none", "bilateral_grid", "ppisp"],
         depth_m: int,
+        geometry_weights: tuple[float, float],
         max_isects: int | None = None,
         packed_cap: int | None = None,
     ):
@@ -820,6 +821,7 @@ class Trainer:
             use_pose_opt=use_pose_opt,
             post_mode=post_mode,
             depth_m=depth_m,
+            geometry_weights=geometry_weights,
             max_isects=max_isects,
             packed_cap=packed_cap,
         )
@@ -998,6 +1000,7 @@ class Trainer:
             if nnz_pk > 0:
                 packed_cap = min(self._bucket_pair_cap(nnz_pk), n * C)
 
+        normal_w, dist_w = self.cfg._geometry_weights(step)
         if self.cfg.use_jit and (not self.cfg.packed or packed_cap is not None):
             arena_entries = packed_cap if packed_cap is not None else n * C
             max_isects_static, _ = self._pair_arena_bounds(arena_entries, width, height)
@@ -1015,6 +1018,7 @@ class Trainer:
                 use_pose_opt=use_pose_opt,
                 post_mode=post_mode,
                 depth_m=depth_m,
+                geometry_weights=(normal_w, dist_w),
                 max_isects=max_isects_aux,
                 packed_cap=packed_cap,
             )
@@ -1072,7 +1076,8 @@ class Trainer:
                     sh_degree=sh_degree,
                     means2d_grad_carrier=c_m2d,
                     gradient_2dgs_carrier=c_g2d,
-                    render_mode_override="RGB+ED" if has_depth else None,
+                    render_mode_override="RGB+ED" if has_depth or normal_w or dist_w else "RGB",
+                    distloss_override=dist_w > 0,
                     camera_model=camera_model,
                     radial_coeffs=radial_coeffs,
                     tangential_coeffs=tangential_coeffs,
@@ -1086,11 +1091,11 @@ class Trainer:
                     renders = apply_ppisp(pp, renders, img_ids_arr, cam_ids_arr)
                 loss_val = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=self.cfg.ssim_lambda)
                 if self.cfg.mode == "2dgs":
-                    if self.cfg.normal_loss_weight > 0.0 and out[3] is not None:
-                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3]), axis=-1)
-                        loss_val = loss_val + self.cfg.normal_loss_weight * jnp.mean(1.0 - n_dot)
-                    if self.cfg.dist_loss_weight > 0.0 and out[4] is not None:
-                        loss_val = loss_val + self.cfg.dist_loss_weight * jnp.mean(out[4])
+                    if normal_w > 0.0 and out[3] is not None:
+                        n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3] * out[1]), axis=-1)
+                        loss_val = loss_val + normal_w * jnp.mean(1.0 - n_dot)
+                    if dist_w > 0.0 and out[4] is not None:
+                        loss_val = loss_val + dist_w * jnp.mean(out[4])
                 if has_depth:
                     pred_depth = out[0][0, ..., 3]
                     sampled = _sample_depth_at_points(pred_depth, dp_arr)

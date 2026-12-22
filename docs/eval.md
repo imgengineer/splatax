@@ -23,7 +23,7 @@
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.25** | **0.879** | **0.124** | 4.61 | 6m39s *(399.3 s)* | 3.08 | 6.52 |
 | **`splatax v0.1.7-30k`** *(RTX 5090, PNG)* | 29.21 | 0.878 | 0.130 | **3.07** *(-33.3%)* | **1m02s *(62.4 s, 6.40×)*** | 2.78 | **0.81** *(8.08×)* |
 
-本仓库提供独立评测脚本 [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py)（默认无损 `PIL.Image.BICUBIC` `images_{f}_png`，可通过 `--no-prefer-png` 复现旧 JPEG 协议）。在同一 RTX 5090 上，`splatax v0.1.7`（热缓存默认）的 30k 步默认训练相对 `gsplat 1.6.0` 加速 **6.40×**（`1m02s` vs `6m39s`），7k 步仅需 **13.2 s**（`5.50×`），峰值显存降低 **33.3%**（`3.07 GB` vs `4.61 GB`，7 个场景均更低），纯验证集渲染加速 **8.08×**（**0.81 ms/张** / 1,239 FPS 均值 vs `6.52 ms/张` / 153 FPS 均值，`bonsai` 达 1,901 FPS）。
+本仓库提供独立评测脚本 [`examples/benchmarks/eval_m360.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py)（默认无损 `PIL.Image.BICUBIC` `images_{f}_png`，可通过 `--no-prefer-png` 复现旧 JPEG 协议）。在同一 RTX 5090 上，`splatax v0.1.7`（热缓存默认）的 30k 步默认训练相对 `gsplat 1.6.0` 加速 **6.40×**（`1m02s` vs `6m39s`），7k 步仅需 **13.2 s**（`5.50×`），峰值显存降低 **33.3%**（`3.07 GB` vs `4.61 GB`，7 个场景均更低），纯验证集渲染加速 **8.08×**（**0.81 ms/张** / 1,239 FPS 均值 vs `6.52 ms/张` / 153 FPS 均值，`bonsai` 达 1,901 FPS）。
 
 ### 特性消融实验（同一 RTX 5090，对比 `gsplat 1.6.0`）
 
@@ -362,9 +362,9 @@
 
 ## 复现方式
 
-以上全部表格均可由 [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py) 复现。自 `v0.1.6` 起，脚本把编译好的核函数保存在 JAX 持久化缓存中（`$XDG_CACHE_HOME/splatax/jax` 或 `~/.cache/splatax/jax`）；传入 `--no-compilation-cache` 则与早期版本一样每次运行都重新编译全部核函数。
+以上全部表格均可由 [`examples/benchmarks/eval_m360.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) 复现。自 `v0.1.6` 起，脚本把编译好的核函数保存在 JAX 持久化缓存中（`$XDG_CACHE_HOME/splatax/jax` 或 `~/.cache/splatax/jax`）；传入 `--no-compilation-cache` 则与早期版本一样每次运行都重新编译全部核函数。
 
-上面的训练耗时是先预热编译缓存、再计时测得的。预热脚本 [`examples/benchmarks/warm_cache.py`](../examples/benchmarks/warm_cache.py) 以相同设置训练每组配置与场景，到致密化结束后 500 步为止，因此之后计时的运行几乎不再编译。缓存为空时，`garden` 默认配置训练到 7k 步多花 14.5 s，训练到 30k 步多花 18.1 s：
+上面的训练耗时是先预热编译缓存、再计时测得的。预热脚本 [`examples/benchmarks/warm_cache.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/warm_cache.py) 以相同设置训练每组配置与场景，到致密化结束后 500 步为止，因此之后计时的运行几乎不再编译。缓存为空时，`garden` 默认配置训练到 7k 步多花 14.5 s，训练到 30k 步多花 18.1 s：
 
 ```bash
 # 0. 预热编译缓存（只影响训练耗时，可跳过）

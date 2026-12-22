@@ -21,6 +21,8 @@ from splatax.training import TrainConfig, Trainer, create_splats_from_points
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_trainer_multistep_sh_ramp_and_sh0():
     """CuTe, Pallas, and pure JAX Trainer agree across SH ramp 0..4 and sh_degree=0."""
     rng = np.random.default_rng(101)
@@ -125,6 +127,8 @@ def test_trainer_multistep_sh_ramp_and_sh0():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 @pytest.mark.parametrize("mode", ["3dgs", "2dgs", "3dgut"])
 def test_trainer_multistep_modes_reg_and_mcmc(mode):
     """Multi-step Trainer parity for 3DGS/2DGS/3DGUT with regularization and MCMC strategy."""
@@ -239,6 +243,8 @@ def test_trainer_multistep_modes_reg_and_mcmc(mode):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
     """Bucketed Trainer matches unbucketed and tail kernels never modify padded rows."""
     from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
@@ -381,6 +387,8 @@ def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_trainer_tail_uses_pre_update_means():
     """SH-N gradient reconstruction must read pre-update means even under large lr_means + jit donate."""
     from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
@@ -453,6 +461,8 @@ def test_trainer_tail_uses_pre_update_means():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_trainer_tail_dense_reg_pallas_matches_cute():
     """dense_scales / dense_opacities update invisible active rows (incl. all-invisible CTAs)."""
     from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
@@ -514,6 +524,7 @@ def test_trainer_tail_dense_reg_pallas_matches_cute():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 def test_trainer_persistent_bucket_lazy_sync_and_mutation():
     """Persistent bucket skips per-step pad/slice while honoring lazy read/write/refine sync."""
     rng = np.random.default_rng(142)
@@ -592,6 +603,8 @@ def test_trainer_persistent_bucket_lazy_sync_and_mutation():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_trainer_tail_g_means_extra_parity():
     """g_means_extra fused addition matches pre-summed g_means across CuTe and Pallas tails."""
     from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
@@ -639,6 +652,8 @@ def test_trainer_tail_g_means_extra_parity():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 @pytest.mark.parametrize("sh_degree", [0, 1, 2, 3, 4])
 def test_trainer_tail_sh_backward_matches_the_separate_kernel(sh_degree: int):
     """Check the deferred SH backward, with and without an upstream clamp derivative."""

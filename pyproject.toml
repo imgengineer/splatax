@@ -98,7 +98,8 @@ docs = [
 
 [tool.pytest.ini_options]
 markers = [
-    "gpu: requires a JAX CUDA device and NVIDIA CUTLASS DSL",
+    "gpu: requires a JAX CUDA device",
+    "pallas: requires Pallas Mosaic GPU (sm_90+)",
     "cute: requires NVIDIA CUTLASS DSL GPU kernels",
 ]
 

@@ -190,6 +190,25 @@ def _rasterize_to_pixels_eval3d_extra(
     D = colors.shape[-1]
     dtype = jnp.result_type(colors.dtype, means.dtype, quats.dtype, scales.dtype, opacities.dtype)
     n_isects = flatten_ids.shape[0]
+    out_shape = (*batch_shape, C, image_height, image_width)
+    has_bg = backgrounds is not None
+    bg_arg = (
+        jnp.zeros((n_imgs, D), dtype=dtype)
+        if not has_bg
+        else _normalize_backgrounds(backgrounds, (*batch_shape, C), n_imgs, D, dtype).reshape(
+            n_imgs, D
+        )
+    )
+    if N == 0 or n_isects == 0:
+        # Even a zero-trip while_loop traces the gather from the empty geometry arrays.
+        # Broadcasting directly also preserves the background gradient.
+        return (
+            jnp.broadcast_to(bg_arg.reshape(*batch_shape, C, 1, 1, D), (*out_shape, D)),
+            jnp.zeros((*out_shape, 1), dtype=dtype),
+            jnp.full(out_shape, -1, dtype=jnp.int32) if return_last_ids else None,
+            jnp.zeros(out_shape, dtype=jnp.int32) if return_sample_counts else None,
+            jnp.zeros((*out_shape, 3), dtype=dtype) if return_normals else None,
+        )
 
     ray_o, ray_d, ray_valid = _eval3d_rays(
         viewmats,
@@ -214,14 +233,6 @@ def _rasterize_to_pixels_eval3d_extra(
     colors_in = colors.astype(dtype).reshape(n_imgs * N, D)
     opacities_in = opacities.astype(dtype).reshape(n_imgs * N)
     offsets_3d = isect_offsets.reshape(n_imgs, TH, TW)
-    has_bg = backgrounds is not None
-    bg_arg = (
-        jnp.zeros((n_imgs, D), dtype=dtype)
-        if not has_bg
-        else _normalize_backgrounds(backgrounds, (*batch_shape, C), n_imgs, D, dtype).reshape(
-            n_imgs, D
-        )
-    )
     masks_3d = (
         None
         if masks is None
@@ -381,22 +392,6 @@ def _rasterize_to_pixels_eval3d_extra(
             last_local,
         ) = res
         v_rgb, v_alpha, v_rnor, _, _ = cotangents
-        if n_isects == 0:
-            return (
-                jnp.zeros_like(m_bn),
-                jnp.zeros_like(q_bn),
-                jnp.zeros_like(s_bn),
-                jnp.zeros_like(col_in),
-                jnp.zeros_like(opa_in),
-                jnp.zeros_like(bg),
-                None,
-                None,
-                jnp.zeros_like(ro_a),
-                jnp.zeros_like(rd_a),
-                None,
-                None,
-            )
-
         safe_col = jnp.concatenate([col_in, jnp.zeros((1, D), dtype=dtype)], axis=0)
         safe_opa = jnp.concatenate([opa_in, jnp.zeros((1,), dtype=dtype)], axis=0)
         safe_fids = jnp.concatenate([fid_a, jnp.array([n_imgs * N], dtype=jnp.int32)])
@@ -565,7 +560,6 @@ def _rasterize_to_pixels_eval3d_extra(
         ray_valid,
         masks_arg,
     )
-    out_shape = (*batch_shape, C, image_height, image_width)
     return (
         rgb.reshape(*out_shape, D),
         alpha.reshape(*out_shape, 1),

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import tempfile
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -119,8 +120,8 @@ def save_checkpoint(
     if ckpt_dir.exists():
         if not overwrite:
             raise FileExistsError(f"Checkpoint directory already exists: {ckpt_dir}")
-        shutil.rmtree(ckpt_dir)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
+        if not ckpt_dir.is_dir():
+            raise NotADirectoryError(ckpt_dir)
 
     splat_arrays: dict[str, Array] = {}
     for name, val in splats.items():
@@ -129,6 +130,7 @@ def save_checkpoint(
 
     opt_exp_avg: dict[str, Array] = {}
     opt_exp_avg_sq: dict[str, Array] = {}
+    opt_steps: dict[str, int] = {}
     opt_lrs: dict[str, float] = {}
     if optimizers is not None:
         for name, opt in optimizers.items():
@@ -138,6 +140,7 @@ def save_checkpoint(
             opt_lrs[str(name)] = float(group["lr"])
             p = group["params"][0]
             st = opt._ensure_state(p, splat_arrays[str(name)])
+            opt_steps[str(name)] = int(st["step"])
             opt_exp_avg[str(name)] = jnp.asarray(st["exp_avg"])
             opt_exp_avg_sq[str(name)] = jnp.asarray(st["exp_avg_sq"])
 
@@ -177,19 +180,12 @@ def save_checkpoint(
         array_tree["aux"] = aux_tree
 
     cleaned_tree, empty_specs = _strip_empty_arrays(array_tree)
-    arrays_dir = ckpt_dir / "arrays"
-    if cleaned_tree:
-        with ocp.StandardCheckpointer() as checkpointer:
-            checkpointer.save(arrays_dir, cleaned_tree)
-            checkpointer.wait_until_finished()
-    else:
-        arrays_dir.mkdir(parents=True, exist_ok=True)
-
     meta_payload: dict[str, Any] = {
         "format": "splatax_orbax_v1",
         "step": int(step),
         "num_gaussians": int(splat_arrays["means"].shape[0]) if "means" in splat_arrays else 0,
         "opt_lrs": opt_lrs,
+        "opt_steps": opt_steps,
         "strategy_scalars": _to_jsonable(strategy_scalars),
         "strategy_prng_keys": strategy_prng_keys,
         "aux_modules": sorted(aux_tree.keys()),
@@ -199,10 +195,30 @@ def save_checkpoint(
     if metadata:
         meta_payload["metadata"] = _to_jsonable(metadata)
 
-    (ckpt_dir / "metadata.json").write_text(
-        json.dumps(meta_payload, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    # Finish both files on the destination filesystem before moving the previous checkpoint.
+    ckpt_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ckpt_dir.parent, prefix=f".{ckpt_dir.name}-") as tmp:
+        staged = Path(tmp)
+        arrays_dir = staged / "arrays"
+        if cleaned_tree:
+            with ocp.StandardCheckpointer() as checkpointer:
+                checkpointer.save(arrays_dir, cleaned_tree)
+                checkpointer.wait_until_finished()
+        else:
+            arrays_dir.mkdir()
+        (staged / "metadata.json").write_text(
+            json.dumps(meta_payload, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        if overwrite and ckpt_dir.exists():
+            previous = ckpt_dir.rename(staged.with_name(staged.name + ".previous"))
+            try:
+                staged.rename(ckpt_dir)
+            except BaseException:
+                previous.rename(ckpt_dir)
+                raise
+            shutil.rmtree(previous)
+        else:
+            staged.rename(ckpt_dir)
     return ckpt_dir
 
 
@@ -210,7 +226,7 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
     """Load an Orbax checkpoint saved by :func:`save_checkpoint`.
 
     Returns a dictionary containing ``step``, ``splats``, ``opt_exp_avg``,
-    ``opt_exp_avg_sq``, ``opt_lrs``, ``strategy_state``, ``aux``, and ``metadata``.
+    ``opt_exp_avg_sq``, ``opt_steps``, ``opt_lrs``, ``strategy_state``, ``aux``, and ``metadata``.
     """
     ckpt_dir = Path(path).resolve()
     meta_path = ckpt_dir / "metadata.json"
@@ -253,7 +269,8 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
         "splats": splats,
         "opt_exp_avg": opt_exp_avg,
         "opt_exp_avg_sq": opt_exp_avg_sq,
-        "opt_lrs": dict(meta.get("opt_lrs", {})),
+        "opt_lrs": {k: float(v) for k, v in meta.get("opt_lrs", {}).items()},
+        "opt_steps": {k: int(v) for k, v in meta.get("opt_steps", {}).items()},
         "strategy_state": strategy_state,
         "aux": aux,
         "metadata": dict(meta.get("metadata", {})),

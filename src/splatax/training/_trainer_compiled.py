@@ -471,6 +471,7 @@ def get_trainer_aux_jit_fn(
     use_pose_opt: bool,
     post_mode: Literal["none", "bilateral_grid", "ppisp"],
     depth_m: int,
+    geometry_weights: tuple[float, float],
     max_isects: int | None = None,
     packed_cap: int | None = None,
 ):
@@ -489,8 +490,7 @@ def get_trainer_aux_jit_fn(
         depth_m,
         _use_cute(jnp.float32),
         _use_pallas(jnp.float32),
-        float(trainer.cfg.normal_loss_weight),
-        float(trainer.cfg.dist_loss_weight),
+        geometry_weights,
         float(trainer.cfg.depth_lambda) if depth_m > 0 else 0.0,
         max_isects,
         packed_cap,
@@ -504,8 +504,7 @@ def get_trainer_aux_jit_fn(
     ssim_lambda = float(trainer.cfg.ssim_lambda)
     opacity_reg = float(trainer.cfg.opacity_reg)
     scale_reg = float(trainer.cfg.scale_reg)
-    normal_w = float(trainer.cfg.normal_loss_weight)
-    dist_w = float(trainer.cfg.dist_loss_weight)
+    normal_w, dist_w = geometry_weights
     depth_w = float(trainer.cfg.depth_lambda)
     bg_tv_w = float(trainer.cfg.bilateral_grid_tv_weight)
     ppisp_reg_w = float(trainer.cfg.ppisp_reg_weight)
@@ -545,7 +544,8 @@ def get_trainer_aux_jit_fn(
                 sh_degree=sh_degree,
                 means2d_grad_carrier=cm,
                 gradient_2dgs_carrier=cg,
-                render_mode_override="RGB+ED" if depth_m > 0 else None,
+                render_mode_override="RGB+ED" if depth_m or normal_w or dist_w else "RGB",
+                distloss_override=dist_w > 0,
                 max_isects=max_isects,
                 camera_model=camera_model,
                 radial_coeffs=radial_coeffs if has_radial else None,
@@ -565,7 +565,7 @@ def get_trainer_aux_jit_fn(
             loss = fused_l1_ssim_loss(renders, target_rgb, ssim_lambda=ssim_lambda)
             if is_2dgs:
                 if normal_w > 0.0 and out[3] is not None:
-                    n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3]), axis=-1)
+                    n_dot = jnp.sum(out[2] * jax.lax.stop_gradient(out[3] * out[1]), axis=-1)
                     loss = loss + normal_w * jnp.mean(1.0 - n_dot)
                 if dist_w > 0.0 and out[4] is not None:
                     loss = loss + dist_w * jnp.mean(out[4])

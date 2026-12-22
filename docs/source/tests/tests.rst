@@ -10,7 +10,7 @@
 
 .. code-block:: bash
 
-   uv sync --extra cute --group dev  # GPU 测试需要 CuTe DSL 后端
+   uv sync --extra cute --group dev  # CuTe 及跨后端对照测试需要 cute
 
    # 完整测试集（需 CUDA GPU）
    uv run pytest tests -v

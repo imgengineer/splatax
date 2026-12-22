@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 import struct
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
@@ -32,6 +34,8 @@ from splatax.training import (
     Trainer,
     create_splats_from_points,
     exponential_lr_decay,
+    load_checkpoint,
+    save_checkpoint,
     train,
 )
 
@@ -163,6 +167,28 @@ def test_colmap_all_camera_models_txt_and_bin_and_undistort(
     assert roi == (0, 0, w, h) and mask is None
     np.testing.assert_allclose(K_u, frames_bin[0].camera.K, atol=1e-6)
     assert mapx.shape == (h, w) and mapy.shape == (h, w)
+
+
+@pytest.mark.parametrize(
+    "model,params,x",
+    [
+        (2, (100, 100, 80, 0.2), 0.7 * (1 + 0.2 * 0.7**2)),
+        (4, (100, 100, 100, 80, 0, 0, 0, 0.1), 0.7 + 0.3 * 0.7**2),
+        (5, (100, 100, 100, 80, 0, 0, 0, 0), math.atan(0.7)),
+    ],
+)
+def test_colmap_sparse_depths_use_native_camera(tmp_path: Path, model, params, x):
+    _write_colmap_binary_scene(
+        tmp_path,
+        [(1, model, 200, 160, params)],
+        [(1, (1, 0, 0, 0), (0, 0, 0), 1, "frame.png")],
+        [(1, (1.4, 0, 2), (10, 20, 30), [(1, 0)])],
+    )
+    _write_dummy_rgb(tmp_path / "images" / "frame.png", 200, 160)
+    parser = ColmapParser(tmp_path, normalize=False, undistort=False)
+    uv, depths = parser.project_sparse_depths(0)
+    np.testing.assert_allclose(uv, [[100 + 100 * x, 80]], atol=1e-4)
+    np.testing.assert_array_equal(depths, [2])
 
 
 def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
@@ -304,6 +330,73 @@ def test_means_lr_exponential_decay_zero_recompilation():
     assert len(tr._jit_step_cache) == 1
 
 
+def test_checkpoint_overwrite_preserves_previous_on_failure(tmp_path: Path):
+    path = tmp_path / "run" / "checkpoint"
+    splats = {"means": jnp.zeros((1, 3))}
+    save_checkpoint(path, splats=splats, step=1)
+    with patch("orbax.checkpoint.StandardCheckpointer.save", side_effect=OSError("write failed")):
+        with pytest.raises(OSError, match="write failed"):
+            save_checkpoint(path, splats=splats, step=2)
+    assert load_checkpoint(path)["step"] == 1
+
+    rename = Path.rename
+
+    def fail_publish(source, target):
+        if target == path and not source.name.endswith(".previous"):
+            raise OSError("rename failed")
+        return rename(source, target)
+
+    with patch.object(Path, "rename", fail_publish):
+        with pytest.raises(OSError, match="rename failed"):
+            save_checkpoint(path, splats=splats, step=2)
+    assert load_checkpoint(path)["step"] == 1
+    save_checkpoint(path, splats=splats, step=3)
+    assert load_checkpoint(path)["step"] == 3
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_checkpoint_restores_components_signals_and_adam_steps(tmp_path: Path):
+    pts = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
+    scene = create_splats_from_points(pts, jnp.ones_like(pts))
+    scene.component_names = ["left", "right"]
+    scene.component_index = jnp.array([0, 1])
+    scene.signal = {"tag": jnp.array([11, 22])}
+    cfg = TrainConfig(use_jit=False, shN_moment_dtype="bfloat16")
+    trainer = Trainer(scene, cfg)
+    opt = trainer.optimizers["shN"]
+    grad = jnp.full_like(scene.splats["shN"].get_value(), 0.13)
+    opt.step(grads=grad)
+    path = trainer.save_checkpoint(tmp_path / "ckpt", step=7)
+    resumed = Trainer(create_splats_from_points(pts[:1], pts[:1]), cfg)
+    resumed.load_checkpoint(path)
+    resumed.scene.validate()
+    np.testing.assert_array_equal(resumed.scene.get("right")["signal"]["tag"], [22])
+    resumed_opt = resumed.optimizers["shN"]
+    for optimizer in (opt, resumed_opt):
+        optimizer.step(grads=grad)
+    state = resumed_opt.state[id(resumed.scene.splats["shN"])]
+    assert int(state["step"]) == 2
+    np.testing.assert_array_equal(
+        state["exp_avg_sq"], opt.state[id(scene.splats["shN"])]["exp_avg_sq"]
+    )
+
+
+def test_legacy_checkpoint_restores_single_component_and_step(tmp_path: Path):
+    pts = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
+    trainer = Trainer(create_splats_from_points(pts, jnp.ones_like(pts)))
+    path = trainer.save_checkpoint(tmp_path / "legacy", step=7)
+    metadata = path / "metadata.json"
+    payload = json.loads(metadata.read_text())
+    del payload["opt_steps"], payload["metadata"]["component_names"]
+    metadata.write_text(json.dumps(payload))
+
+    resumed = Trainer(create_splats_from_points(pts[:1], jnp.ones_like(pts[:1])))
+    assert resumed.load_checkpoint(path) == 7
+    resumed.scene.validate()
+    assert resumed.scene.num_gaussians() == 2
+    assert int(resumed.optimizers["means"].state[id(resumed.scene.splats["means"])]["step"]) == 8
+
+
 @pytest.mark.parametrize("strategy", ["default", "mcmc"])
 def test_orbax_checkpoint_save_and_resume_exact_parity(tmp_path: Path, strategy: str):
     rng = np.random.default_rng(123)
@@ -333,6 +426,9 @@ def test_orbax_checkpoint_save_and_resume_exact_parity(tmp_path: Path, strategy:
         tr_split.train_step(s, vm, K, tgt)
 
     ckpt_path = tmp_path / f"orbax_{strategy}"
+    with pytest.raises(FileNotFoundError):
+        tr_split.load_checkpoint(ckpt_path)
+    assert tr_split.scene.num_gaussians() == 48
     tr_split.save_checkpoint(ckpt_path, step=2)
 
     # Restore into a fresh trainer initialized with DIFFERENT Gaussian count (16 vs 48)
@@ -340,6 +436,8 @@ def test_orbax_checkpoint_save_and_resume_exact_parity(tmp_path: Path, strategy:
     loaded_step = tr_resumed.load_checkpoint(ckpt_path)
     assert loaded_step == 2
     assert tr_resumed.scene.num_gaussians() == 48
+    tr_resumed.scene.validate()
+    assert tr_resumed.scene.get(0)["splats"]["means"].shape == (48, 3)
 
     for s in range(3, 6):
         m_c = tr_cont.train_step(s, vm, K, tgt)
@@ -582,6 +680,29 @@ def test_trainer_sparse_depth_loss_and_train_resume(tmp_path: Path):
         log_every=2,
     )
     assert tr2.last_eval_metrics is not None and math.isfinite(tr2.last_eval_metrics["lpips"])
+
+
+def test_m360_cold_cache_flag_reaches_both_workers(tmp_path: Path, monkeypatch):
+    import eval_m360
+
+    argv = [
+        "eval_m360.py",
+        "--mode",
+        "run-configs",
+        "--configs",
+        "default",
+        "--scenes",
+        "garden",
+        "--out-dir",
+        str(tmp_path),
+        "--no-compilation-cache",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with patch("subprocess.run") as run:
+        eval_m360.main()
+    assert len(run.call_args_list) == 2
+    for call in run.call_args_list:
+        assert "--no-compilation-cache" in call.args[0]
 
 
 def test_benchmarks_cli_smoke(tmp_path: Path):

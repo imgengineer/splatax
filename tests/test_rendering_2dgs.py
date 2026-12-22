@@ -149,6 +149,7 @@ def test_2dgs_camera_space_normals_and_raw_depth():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_fused_2dgs_geom_loss_matches_world_space_reference():
     """The Trainer's fused normal + distortion loss equals the world-space reference loss."""
     from splatax.pallas.fused_loss import fused_2dgs_geom_loss_pallas

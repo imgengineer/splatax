@@ -274,22 +274,7 @@ def run_compiled_train_step(
         else:
             mcmc_noise_scale_arr = self._zero_f32_scalar
 
-    eff_normal_w = (
-        float(self.cfg.normal_loss_weight)
-        if (
-            self.cfg.normal_loss_weight > 0.0
-            and (self.cfg.normal_start_iter <= 0 or step > self.cfg.normal_start_iter)
-        )
-        else 0.0
-    )
-    eff_dist_w = (
-        float(self.cfg.dist_loss_weight)
-        if (
-            self.cfg.dist_loss_weight > 0.0
-            and (self.cfg.dist_start_iter <= 0 or step > self.cfg.dist_start_iter)
-        )
-        else 0.0
-    )
+    eff_normal_w, eff_dist_w = self.cfg._geometry_weights(step)
 
     max_isects_for_step: int | None = None
     max_isects_upper, max_isects_bound = self._pair_arena_bounds(cap * C, width, height)

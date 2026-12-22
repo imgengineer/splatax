@@ -93,6 +93,7 @@ def test_rasterization_modes_and_grads(packed, render_mode, rasterize_mode):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("absgrad", [False, True])
 def test_cute_vs_jax_3dgs_parity(packed, absgrad, monkeypatch):
@@ -297,6 +298,7 @@ def test_primitives_accumulate_jit_and_bucketed_splats():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 def test_cute_3dgs_edge_case_parity(monkeypatch):
     import numpy as np
 

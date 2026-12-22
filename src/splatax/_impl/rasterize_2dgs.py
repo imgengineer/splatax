@@ -234,7 +234,7 @@ def _rasterize_2dgs_fwd_core(
             jnp.asarray(0.0, dtype=dtype),
             jnp.asarray(0.0, dtype=dtype),
             jnp.asarray(0.0, dtype=dtype),
-            jnp.asarray(-1, dtype=jnp.int32),
+            jnp.asarray(-1, dtype=start.dtype),
         )
         init = vary_like(
             init, end, px_f, py_f, safe_m2d, safe_rt, safe_col, safe_opa, safe_nor, safe_fids
@@ -387,7 +387,7 @@ def _rasterize_to_pixels_2dgs(
                 jnp.zeros_like(opa),
                 jnp.zeros_like(nor),
                 jnp.zeros_like(m2d),
-                jnp.zeros_like(bg),
+                jnp.sum(v_rgb, axis=(1, 2)) if has_bg else jnp.zeros_like(bg),
                 None,
                 None,
                 None,

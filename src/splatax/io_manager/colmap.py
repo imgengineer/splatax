@@ -164,34 +164,14 @@ def _parse_camera_params(
     )
 
 
-def compute_undistort_maps(
-    K: np.ndarray,
-    width: int,
-    height: int,
+def _distort_normalized(
+    x: np.ndarray,
+    y: np.ndarray,
     camera_model: str,
-    radial_coeffs: np.ndarray | None = None,
-    tangential_coeffs: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int], np.ndarray | None]:
-    """Compute pure-NumPy undistortion remap tables, updated ``K``, ROI, and valid mask.
-
-    Supports OpenCV perspective radial/tangential models (``SIMPLE_RADIAL``,
-    ``RADIAL``, ``OPENCV``, ``FULL_OPENCV``) and equidistant fisheye
-    (``OPENCV_FISHEYE``).
-
-    Returns:
-        ``(mapx, mapy, K_undist, roi, mask)`` where ``roi = (x, y, w, h)`` and
-        ``mask`` is ``(h, w)`` bool (or ``None`` when every pixel in ROI is valid).
-    """
-    K = np.asarray(K, dtype=np.float64)
-    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
-    grid_x, grid_y = np.meshgrid(
-        np.arange(width, dtype=np.float64),
-        np.arange(height, dtype=np.float64),
-        indexing="xy",
-    )
-    x = (grid_x - cx) / max(fx, 1e-12)
-    y = (grid_y - cy) / max(fy, 1e-12)
-
+    radial_coeffs: np.ndarray | None,
+    tangential_coeffs: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Map normalized pinhole coordinates into the camera's native image model."""
     if camera_model == "fisheye":
         r = np.hypot(x, y)
         theta = np.arctan(r)
@@ -221,7 +201,38 @@ def compute_undistort_maps(
         radial = num / np.where(np.abs(den) > 1e-12, den, 1.0)
         xd = x * radial + 2.0 * p[0] * x * y + p[1] * (r2 + 2.0 * x * x)
         yd = y * radial + p[0] * (r2 + 2.0 * y * y) + 2.0 * p[1] * x * y
+    return xd, yd
 
+
+def compute_undistort_maps(
+    K: np.ndarray,
+    width: int,
+    height: int,
+    camera_model: str,
+    radial_coeffs: np.ndarray | None = None,
+    tangential_coeffs: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int], np.ndarray | None]:
+    """Compute pure-NumPy undistortion remap tables, updated ``K``, ROI, and valid mask.
+
+    Supports OpenCV perspective radial/tangential models (``SIMPLE_RADIAL``,
+    ``RADIAL``, ``OPENCV``, ``FULL_OPENCV``) and equidistant fisheye
+    (``OPENCV_FISHEYE``).
+
+    Returns:
+        ``(mapx, mapy, K_undist, roi, mask)`` where ``roi = (x, y, w, h)`` and
+        ``mask`` is ``(h, w)`` bool (or ``None`` when every pixel in ROI is valid).
+    """
+    K = np.asarray(K, dtype=np.float64)
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    grid_x, grid_y = np.meshgrid(
+        np.arange(width, dtype=np.float64),
+        np.arange(height, dtype=np.float64),
+        indexing="xy",
+    )
+    x = (grid_x - cx) / max(fx, 1e-12)
+    y = (grid_y - cy) / max(fy, 1e-12)
+
+    xd, yd = _distort_normalized(x, y, camera_model, radial_coeffs, tangential_coeffs)
     mapx = (fx * xd + cx).astype(np.float32)
     mapy = (fy * yd + cy).astype(np.float32)
 
@@ -874,8 +885,12 @@ class ColmapParser:
         depths = depths[valid_z]
         if len(depths) == 0:
             return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=np.float32)
-        proj = (K @ pts_c.T).T
-        uv = proj[:, :2] / proj[:, 2:3]
+        x, y = pts_c[:, :2].T / depths
+        radial = self.radial_coeffs_dict[cid]
+        tangential = self.tangential_coeffs_dict[cid]
+        if self.camtype_dict[cid] == "fisheye" or radial is not None or tangential is not None:
+            x, y = _distort_normalized(x, y, self.camtype_dict[cid], radial, tangential)
+        uv = np.stack([K[0, 0] * x + K[0, 2], K[1, 1] * y + K[1, 2]], axis=-1)
         in_bounds = (
             (uv[:, 0] >= 0.0) & (uv[:, 0] < float(w)) & (uv[:, 1] >= 0.0) & (uv[:, 1] < float(h))
         )

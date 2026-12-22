@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import warnings
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -71,6 +72,42 @@ def _render_fn(mode: str, max_isects: int | None = None):
         return out[0], out[1], out[-1]
 
     return render
+
+
+@pytest.mark.parametrize("render", [rasterization, rasterization_2dgs])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_jax_x64_rasterization_and_grad(monkeypatch, render, dtype):
+    monkeypatch.setenv("SPLATAX_BACKEND", "jax")
+    with jax.enable_x64():
+        scene = {k: v.astype(dtype) for k, v in _scene(_HUGE, n=2).items()}
+        means = scene.pop("means")
+
+        def loss(m):
+            return render(means=m, **scene, width=16, height=16, packed=False)[0].sum()
+
+        value, grad = jax.jit(jax.value_and_grad(loss))(means)
+        assert value.dtype == grad.dtype == dtype
+        assert value > 0 and jnp.isfinite(grad).all()
+
+
+@pytest.mark.parametrize("mode", ["2dgs", "eval3d"])
+@pytest.mark.parametrize("n", [0, 2])
+def test_jax_empty_render_and_background_gradient(monkeypatch, mode, n):
+    monkeypatch.setenv("SPLATAX_BACKEND", "jax")
+    scene = _scene(_THIN, n=n)
+    scene["means"] = scene["means"].at[:, 2].set(-2)
+    render = rasterization_2dgs if mode == "2dgs" else rasterization
+    options = dict(with_ut=True, with_eval3d=True) if mode == "eval3d" else {}
+    bg = jnp.array([[0.25, 0.125, 0.5]])
+
+    def loss(background):
+        out = render(**scene, width=16, height=16, backgrounds=background, packed=False, **options)
+        return out[0].sum(), out[1]
+
+    (value, alpha), grad = jax.value_and_grad(loss, has_aux=True)(bg)
+    assert value == 256 * bg.sum()
+    assert not jnp.any(alpha)
+    np.testing.assert_array_equal(grad, jnp.full_like(bg, 256))
 
 
 @pytest.mark.parametrize("backend", _available_backends())
@@ -232,6 +269,24 @@ def _huge_trainer(n: int, **cfg) -> Trainer:
     splats = create_splats_from_points(scene["means"], scene["colors"], sh_degree=1)
     splats.splats["scales"].set_value(jnp.log(scene["scales"]))
     return Trainer(splats, TrainConfig(max_steps=4, sh_degree=1, **cfg), num_views=1)
+
+
+@pytest.mark.parametrize("mode", ["3dgs", "2dgs"])
+def test_evaluation_retries_truncated_views(monkeypatch, mode):
+    monkeypatch.setenv("SPLATAX_BACKEND", "jax")
+    trainer = _huge_trainer(40, mode=mode)
+    camera = ColmapCamera(np.eye(4, dtype=np.float32), FOCAL, FOCAL, W / 2, H / 2, W, H)
+    ref = trainer._render_splats(
+        splats=trainer.scene.splats,
+        viewmats=jnp.asarray(camera.viewmat)[None],
+        Ks=jnp.asarray(camera.K)[None],
+        width=W,
+        height=H,
+        sh_degree=1,
+    )
+    frame = SimpleNamespace(camera=camera, load_image=lambda: ref[0][0, ..., :3])
+    scores = trainer.evaluate([frame, frame], lpips_fn=lambda x, y: jnp.mean(jnp.abs(x - y)))
+    assert scores["psnr"] > 90
 
 
 def _train_twice_expecting_one_overflow_warning(trainer: Trainer, **step_kwargs) -> None:

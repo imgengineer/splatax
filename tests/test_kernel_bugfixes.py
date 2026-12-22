@@ -1184,14 +1184,15 @@ def test_sparse_bugfixes():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("backend", ["cute", "pallas"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("cute", marks=pytest.mark.cute),
+        pytest.param("pallas", marks=pytest.mark.pallas),
+    ],
+)
 def test_rasterize_to_indices_in_range_huge_range(backend: str):
     """A huge range must not wrap the kernels' int32 offsets ``range * tile_size**2``."""
-    if backend == "cute" and not _HAS_CUTE:
-        pytest.skip("CuTe GPU required")
-    if backend == "pallas" and not _HAS_PALLAS:
-        pytest.skip("Pallas GPU required")
-
     W, H, ts = 32, 32, 16
     means, quats, scales, opacities, _, viewmats, Ks = _make_scene(seed=11, W=W, H=H)
     trans = jnp.ones((1, H, W), dtype=jnp.float32)

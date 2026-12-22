@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,12 +20,28 @@ from jax import Array
 from ..data import Frame
 from ..exporter import export_splats
 from ..metrics import LPIPS, compute_image_metrics
+from ..scene import GaussianScene
 from ._bucket_sync import _make_pure_render_splats_fn
 from .checkpoint import (
     _restore_optax_adam_state,
     load_checkpoint as _load_orbax_checkpoint,
     save_checkpoint as _save_orbax_checkpoint,
 )
+
+
+def _render_eval_frame(
+    render: Callable[..., tuple[Array, Array, Array]], *args: Any, max_isects: int | None
+) -> tuple[Array, int | None]:
+    """Retry a truncated frame before scoring it, retaining the larger capacity for later views."""
+    image, required, overflow = render(*args, max_isects=max_isects)
+    if bool(overflow):
+        max_isects = 1 << (int(required) - 1).bit_length()
+        image, required, overflow = render(*args, max_isects=max_isects)
+        if bool(overflow):
+            raise RuntimeError(
+                f"Evaluation still overflowed {max_isects=} ({int(required)} required)"
+            )
+    return image, max_isects
 
 
 def evaluate_trainer(
@@ -110,8 +127,8 @@ def evaluate_trainer(
                 None if tan is None else (tuple(tan.shape), tan.dtype),
                 bool(jax.config.jax_enable_x64),
             )
-            ev_fn = self._jit_eval_cache.get(ev_key)
-            if ev_fn is None:
+            cached = self._jit_eval_cache.get(ev_key)
+            if cached is None:
                 pure_render = _make_pure_render_splats_fn(
                     mode=self.cfg.mode,
                     packed=False,
@@ -124,20 +141,22 @@ def evaluate_trainer(
                 )
                 w_i, h_i, cm_s = int(cam.width), int(cam.height), str(cam.camera_model)
 
-                @jax.jit
+                @partial(jax.jit, static_argnames=("max_isects",))
                 def _ev_compiled(
                     sp: dict[str, Array],
                     vm_in: Array,
                     k_in: Array,
                     rad_in: Array | None,
                     tan_in: Array | None,
+                    *,
+                    max_isects: int | None,
                     _pr: Any = pure_render,
                     _w: int = w_i,
                     _h: int = h_i,
                     _deg: int = deg,
                     _cm: str = cm_s,
                     _is_2d: bool = is_2dgs,
-                ) -> Array:
+                ) -> tuple[Array, Array, Array]:
                     out_j = _pr(
                         splats=sp,
                         viewmats=vm_in,
@@ -148,24 +167,31 @@ def evaluate_trainer(
                         camera_model=_cm,
                         radial_coeffs=rad_in,
                         tangential_coeffs=tan_in,
+                        max_isects=max_isects,
                         _compute_cam_grad=False,
                         _has_alpha_grad=False,
                         render_mode_override="RGB" if _is_2d else None,
                         distloss_override=False if _is_2d else None,
                         _skip_aux_outputs=_is_2d,
                     )
-                    return jnp.clip(out_j[0][0, ..., :3], 0.0, 1.0)
+                    meta = out_j[-1]
+                    image = jnp.clip(out_j[0][0, ..., :3], 0.0, 1.0)
+                    return image, meta["max_isects_required"], meta["isect_overflow"]
 
                 ev_fn = _ev_compiled
-                self._jit_eval_cache[ev_key] = ev_fn
+                capacity = None
                 max_ev = max(int(self.cfg.jit_cache_maxsize), 1)
-                while len(self._jit_eval_cache) > max_ev:
-                    _, evicted = self._jit_eval_cache.popitem(last=False)
+                while len(self._jit_eval_cache) >= max_ev:
+                    _, (evicted, _) = self._jit_eval_cache.popitem(last=False)
                     if hasattr(evicted, "clear_cache"):
                         evicted.clear_cache()
             else:
+                ev_fn, capacity = cached
                 self._jit_eval_cache.move_to_end(ev_key)
-            pred = ev_fn(splat_vals, vm, K, rad, tan)
+            pred, capacity = _render_eval_frame(
+                ev_fn, splat_vals, vm, K, rad, tan, max_isects=capacity
+            )
+            self._jit_eval_cache[ev_key] = (ev_fn, capacity)
         else:
             out = self._render_splats(
                 splats=self.scene.splats,
@@ -211,6 +237,10 @@ def save_trainer_checkpoint(
     """Persist full training state (splats, moments, strategy, aux modules) via Orbax."""
     self._flush_bucket()
     aux_state: dict[str, Any] = {}
+    if not self.scene._is_trivial_topology():
+        aux_state["scene"] = {"params": {"component_index": self.scene.component_index}}
+        if self.scene.signal:
+            aux_state["signal"] = {"params": self.scene.signal}
     if self.pose_module is not None:
         aux_state["pose_opt"] = {
             "params": {"embeds": self.pose_module.embeds.get_value()},
@@ -234,6 +264,7 @@ def save_trainer_checkpoint(
         strategy_state=dict(self.strategy_state),
         aux_state=aux_state or None,
         metadata={
+            "component_names": list(self.scene.component_names),
             "scene_scale": self.scene_scale,
             "num_views": self.num_views,
             "num_cameras": self.num_cameras,
@@ -245,13 +276,47 @@ def save_trainer_checkpoint(
 
 def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
     """Restore full training state from an Orbax checkpoint and return its saved ``step``."""
-    self._invalidate_bucket()
     ckpt = _load_orbax_checkpoint(path)
     saved_splats: dict[str, Array] = ckpt["splats"]
     saved_m: dict[str, Array] = ckpt["opt_exp_avg"]
     saved_v: dict[str, Array] = ckpt["opt_exp_avg_sq"]
     saved_lrs: dict[str, float] = ckpt["opt_lrs"]
 
+    # The bucket may hold the only copy of the current model. Validate the incoming
+    # arrays and decode auxiliary states before discarding it or changing any parameters.
+    if set(saved_splats) != set(self.scene.splats):
+        raise ValueError("Checkpoint splat names do not match the trainer's scene")
+    aux = ckpt["aux"]
+    restored = GaussianScene(self.scene.id)
+    restored.splats = nnx.Dict({k: nnx.Param(v) for k, v in saved_splats.items()})
+    restored.component_names = ckpt["metadata"].get("component_names", self.scene.component_names)
+    if "scene" in aux:
+        restored.component_index = aux["scene"]["params"]["component_index"]
+        restored.signal = aux.get("signal", {}).get("params", {})
+    elif "component_names" not in ckpt["metadata"] and not self.scene._is_trivial_topology():
+        # Legacy checkpoints have no topology. Only reuse a compatible existing layout.
+        restored.component_index = self.scene.component_index
+        restored.signal = self.scene.signal
+    else:
+        restored.resize_trivial_topology(ckpt["num_gaussians"])
+    restored.validate()
+
+    for key, module, state in (
+        ("pose_opt", self.pose_module, self._pose_opt_state),
+        ("bilateral_grid", self.bilateral_grid, self._post_opt_state),
+        ("ppisp", self.ppisp, self._post_opt_state),
+    ):
+        if module is None or key not in aux:
+            continue
+        entry_aux = aux[key]
+        expected = {"pose_opt": {"embeds"}, "bilateral_grid": {"grids"}}
+        keys = set(module.param_dict()) if key == "ppisp" else expected[key]
+        if set(entry_aux["params"]) != keys:
+            raise ValueError(f"Invalid checkpoint parameters for {key}")
+        if "opt_leaves" in entry_aux and state is not None:
+            entry_aux["opt_state"] = _restore_optax_adam_state(state, entry_aux["opt_leaves"])
+
+    self._invalidate_bucket()
     self._syncing_bucket = True
     try:
         for name, arr in saved_splats.items():
@@ -274,6 +339,8 @@ def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
                     opt.state[opt._param_key(arr)] = st
                     p = arr
                 st = opt._ensure_state(p, arr)
+                # Older checkpoints only stored the zero-based training step.
+                st["step"] = jnp.float32(ckpt["opt_steps"].get(name, ckpt["step"] + 1))
                 fallback_dtype = opt.moment_dtype if opt.moment_dtype is not None else arr.dtype
                 use_row_v = opt.row_second_moment and arr.ndim > 1 and math.prod(arr.shape[1:]) > 1
                 use_drop_m = use_row_v and opt.drop_first_moment
@@ -296,28 +363,21 @@ def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
                     else jnp.zeros(v_fallback_shape, dtype=v_fallback_dtype)
                 )
 
+        self.scene.component_names = restored.component_names
+        self.scene.component_index = restored.component_index
+        self.scene.signal = restored.signal
         self.strategy_state.clear()
         self.strategy_state.update(ckpt["strategy_state"])
 
-        aux = ckpt.get("aux", {})
         if "pose_opt" in aux and self.pose_module is not None:
             self.pose_module.embeds.set_value(aux["pose_opt"]["params"]["embeds"])
-            if "opt_leaves" in aux["pose_opt"] and self._pose_opt_state is not None:
-                self._pose_opt_state = _restore_optax_adam_state(
-                    self._pose_opt_state, aux["pose_opt"]["opt_leaves"]
-                )
+            self._pose_opt_state = aux["pose_opt"].get("opt_state", self._pose_opt_state)
         if "bilateral_grid" in aux and self.bilateral_grid is not None:
             self.bilateral_grid.grids.set_value(aux["bilateral_grid"]["params"]["grids"])
-            if "opt_leaves" in aux["bilateral_grid"] and self._post_opt_state is not None:
-                self._post_opt_state = _restore_optax_adam_state(
-                    self._post_opt_state, aux["bilateral_grid"]["opt_leaves"]
-                )
+            self._post_opt_state = aux["bilateral_grid"].get("opt_state", self._post_opt_state)
         if "ppisp" in aux and self.ppisp is not None:
             self.ppisp.set_param_dict(aux["ppisp"]["params"])
-            if "opt_leaves" in aux["ppisp"] and self._post_opt_state is not None:
-                self._post_opt_state = _restore_optax_adam_state(
-                    self._post_opt_state, aux["ppisp"]["opt_leaves"]
-                )
+            self._post_opt_state = aux["ppisp"].get("opt_state", self._post_opt_state)
     finally:
         self._syncing_bucket = False
 

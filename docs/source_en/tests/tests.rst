@@ -14,7 +14,7 @@ lint checks:
 
 .. code-block:: bash
 
-   uv sync --extra cute --group dev  # the GPU tests need the CuTe DSL backend
+   uv sync --extra cute --group dev  # CuTe and cross-backend comparisons need the cute extra
 
    # Full test suite (on CUDA GPU)
    uv run pytest tests -v

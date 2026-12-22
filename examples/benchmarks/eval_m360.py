@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -952,6 +953,7 @@ def run_eval(
     from splatax.io_manager.colmap import ColmapDataset, ColmapParser
     from splatax.metrics import LPIPS, compute_image_metrics
     from splatax.rendering import rasterization, rasterization_2dgs
+    from splatax.training._eval import _render_eval_frame
 
     scene_out = out_dir / config_name / scene_name
     train_stats = json.loads((scene_out / "train_stats.json").read_text())
@@ -985,8 +987,10 @@ def run_eval(
         colors = jnp.concatenate([sh0, shN], axis=1)
         n_gs = int(means.shape[0])
 
-        @jax.jit
-        def _render_fixed(vm: jax.Array, K: jax.Array) -> jax.Array:
+        @partial(jax.jit, static_argnames=("max_isects",))
+        def _render_fixed(
+            vm: jax.Array, K: jax.Array, *, max_isects: int | None
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
             if mode == "2dgs":
                 out = rasterization_2dgs(
                     means=means,
@@ -1003,10 +1007,16 @@ def run_eval(
                     sh_degree=3,
                     render_mode="RGB",
                     packed=False,
+                    max_isects=max_isects,
                     _skip_aux_outputs=True,
                 )
-                return jnp.clip(out[0][0, ..., :3], 0.0, 1.0)
-            renders, _, _ = rasterization(
+                meta = out[-1]
+                return (
+                    jnp.clip(out[0][0, ..., :3], 0.0, 1.0),
+                    meta["max_isects_required"],
+                    meta["isect_overflow"],
+                )
+            renders, _, meta = rasterization(
                 means=means,
                 quats=quats,
                 scales=scales,
@@ -1018,14 +1028,20 @@ def run_eval(
                 height=h0,
                 sh_degree=3,
                 packed=False,
+                max_isects=max_isects,
                 rasterize_mode=rasterize_mode,  # type: ignore[arg-type]
             )
-            return jnp.clip(renders[0, ..., :3], 0.0, 1.0)
+            return (
+                jnp.clip(renders[0, ..., :3], 0.0, 1.0),
+                meta["max_isects_required"],
+                meta["isect_overflow"],
+            )
 
         psnrs: list[float] = []
         ssims: list[float] = []
         lpipss: list[float] = []
         render_ms_total = 0.0
+        capacity = None
         for i, item in enumerate(val_items):
             gt = jnp.asarray(item["image"], dtype=jnp.float32)
             vm = jnp.asarray(
@@ -1035,7 +1051,7 @@ def run_eval(
             )
             K = jnp.asarray(np.asarray(item["K"], dtype=np.float32)[None])
             t_r0 = time.perf_counter()
-            pred = _render_fixed(vm, K)
+            pred, capacity = _render_eval_frame(_render_fixed, vm, K, max_isects=capacity)
             jax.block_until_ready(pred)
             if i > 0:
                 render_ms_total += (time.perf_counter() - t_r0) * 1000.0
@@ -1419,7 +1435,11 @@ def main() -> None:
         help="Compile from scratch (no persistent compilation cache) to time cold runs",
     )
     args = ap.parse_args()
-    if not args.no_compilation_cache:
+    if args.no_compilation_cache and args.mode in ("train", "eval"):
+        import jax
+
+        jax.config.update("jax_enable_compilation_cache", False)
+    elif not args.no_compilation_cache:
         from splatax.utils import enable_compilation_cache
 
         enable_compilation_cache()
@@ -1473,6 +1493,7 @@ def main() -> None:
         print(format_report(args.out_dir, args.scenes))
     elif args.mode == "run-configs":
         env = dict(os.environ)
+        cache_args = ["--no-compilation-cache"] if args.no_compilation_cache else []
         for cfg_name in args.configs:
             for s in args.scenes:
                 stats_file = args.out_dir / cfg_name / s / "stats.json"
@@ -1541,6 +1562,7 @@ def main() -> None:
                         "--post-prune-opa",
                         str(args.post_prune_opa),
                         *(["--no-prefer-png"] if args.no_prefer_png else []),
+                        *cache_args,
                     ],
                     check=True,
                     env=env,
@@ -1560,6 +1582,7 @@ def main() -> None:
                     str(args.out_dir),
                     "--lpips-backend",
                     args.lpips_backend,
+                    *cache_args,
                 ]
                 if args.keep_ckpts:
                     cmd_eval.append("--keep-ckpts")

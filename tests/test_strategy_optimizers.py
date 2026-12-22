@@ -38,6 +38,7 @@ def test_compute_relocation_values():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 def test_selective_adam_cute_vs_jax_and_optax(monkeypatch):
     k1, k2 = jax.random.split(jax.random.key(50))
     p0 = jax.random.normal(k1, (64, 3), dtype=jnp.float32)
@@ -499,6 +500,7 @@ def _jax_selective_adam_ref(
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 @pytest.mark.parametrize("shape_tail", [(), (3,), (4,), (15, 3), (24, 3)])
 def test_selective_adam_cute_warp_row_and_scalar(shape_tail):
     """CuTe SelectiveAdam matches pure JAX across scalar (<16) and warp-row (>=16) paths."""
@@ -526,6 +528,7 @@ def test_selective_adam_cute_warp_row_and_scalar(shape_tail):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 @pytest.mark.parametrize("shN_tail", [(0, 3), (3,), (15, 3), (24, 3)])
 @pytest.mark.parametrize("vis_mode", ["half", "zero", "all"])
 def test_selective_adam_fused6_cute_parity(shN_tail, vis_mode):

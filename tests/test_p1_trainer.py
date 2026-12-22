@@ -57,6 +57,32 @@ def _build_scene(pts, cols, scales, quats, sh_degree: int = 2):
     return scene
 
 
+def test_2dgs_geometry_schedule_parity():
+    pts = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
+    vm = jnp.eye(4)[None]
+    K = jnp.array([[[16.0, 0, 8], [0, 16.0, 8], [0, 0, 1]]])
+    target = jnp.ones((1, 16, 16, 3))
+
+    def losses(jit, packed):
+        cfg = TrainConfig(
+            mode="2dgs",
+            use_jit=jit,
+            packed=packed,
+            sh_degree=1,
+            normal_loss_weight=0.5,
+            normal_start_iter=2,
+            dist_loss_weight=1.0,
+            dist_start_iter=1,
+        )
+        scene = create_splats_from_points(pts, jnp.ones_like(pts), sh_degree=1, init_opacity=0.7)
+        trainer = Trainer(scene, cfg)
+        return [trainer.train_step(i, vm, K, target)["loss"] for i in (1, 2, 3)]
+
+    reference = losses(True, False)
+    np.testing.assert_allclose(losses(False, False), reference, atol=1e-5)
+    np.testing.assert_allclose(losses(True, True), reference, atol=1e-5)
+
+
 def test_inject_noise_to_position_jit_matches_explicit_covar():
     """JITted inject_noise_to_position matches explicit Sigma = R diag(s^2) R^T formulation."""
     rng = np.random.default_rng(17)

@@ -174,6 +174,22 @@ class TrainConfig:
     cache_images: bool | Literal["auto"] = False
     num_workers: int = DEFAULT_NUM_WORKERS
 
+    def _geometry_weights(self, step: int) -> tuple[float, float]:
+        """Return the 2DGS weights active at this step on every training path."""
+        if self.mode != "2dgs":
+            return 0.0, 0.0
+        normal = (
+            self.normal_loss_weight
+            if self.normal_start_iter <= 0 or step > self.normal_start_iter
+            else 0.0
+        )
+        dist = (
+            self.dist_loss_weight
+            if self.dist_start_iter <= 0 or step > self.dist_start_iter
+            else 0.0
+        )
+        return max(float(normal), 0.0), max(float(dist), 0.0)
+
 
 def _rgb_to_sh0(rgb: Array) -> Array:
     C0 = 0.28209479177387814

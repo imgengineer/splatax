@@ -3,7 +3,6 @@
 
 """Shared test markers for optional CUDA and CUTLASS coverage."""
 
-import importlib.util
 import os
 
 import jax
@@ -16,10 +15,13 @@ os.environ.setdefault("SPLATAX_COMPILATION_CACHE", "0")
 
 def pytest_collection_modifyitems(items):
     """Skip optional backend tests once, after pytest has collected them."""
-    has_cute = importlib.util.find_spec("cutlass") is not None
-    has_gpu = has_cute and jax.default_backend() == "gpu"
+    from splatax._ops import _cute_available, _pallas_available
+
+    has_gpu = jax.default_backend() == "gpu"
     for item in items:
         if item.get_closest_marker("gpu") and not has_gpu:
-            item.add_marker(pytest.mark.skip(reason="requires JAX CUDA and CuTe"))
-        elif item.get_closest_marker("cute") and not has_cute:
+            item.add_marker(pytest.mark.skip(reason="requires JAX CUDA"))
+        elif item.get_closest_marker("cute") and not _cute_available():
             item.add_marker(pytest.mark.skip(reason="requires NVIDIA CUTLASS DSL"))
+        elif item.get_closest_marker("pallas") and not _pallas_available():
+            item.add_marker(pytest.mark.skip(reason="requires Pallas Mosaic GPU (sm_90+)"))

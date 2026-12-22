@@ -103,6 +103,7 @@ def test_fused_gaussian_losses_visibility_keeps_density_shape(density_shape):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
 def test_fused_l1_ssim_cute_vs_jax(monkeypatch):
     k1, k2 = jax.random.split(jax.random.key(71))
     pred = jax.random.uniform(k1, (48, 64, 3), dtype=jnp.float32)

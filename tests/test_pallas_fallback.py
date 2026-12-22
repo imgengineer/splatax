@@ -125,6 +125,8 @@ def test_pallas_available_checks_compute_capability(monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
     """Under SPLATAX_BACKEND=auto, Pallas runs completely without CuTe on sm_90+, else CuTe."""
     import splatax.kernels.inference_fused as cute_infer
@@ -327,6 +329,8 @@ def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_pallas_fused_loss_and_trainer_step():
     """Pallas fused L1+SSIM loss and Trainer.train_step (fused6 SelectiveAdam) match CuTe."""
     rng = np.random.default_rng(41)
@@ -375,6 +379,8 @@ def test_pallas_fused_loss_and_trainer_step():
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 @pytest.mark.parametrize("sh_compression", ["none", "32b", "16b"])
 def test_pallas_inference_renderer(sh_compression):
     """GaussianInferenceRenderer works seamlessly under SPLATAX_BACKEND=pallas."""
@@ -405,6 +411,8 @@ def test_pallas_inference_renderer(sh_compression):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_pallas_fused_loss_shapes_and_uint8(monkeypatch):
     """Single-pass 2D SMEM Pallas L1+SSIM matches CuTe and pure JAX for float32/uint8 targets."""
     from splatax.kernels.fused_loss import fused_loss_and_grad as fused_loss_cute

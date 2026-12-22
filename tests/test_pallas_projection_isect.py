@@ -16,6 +16,7 @@ from splatax.training import TrainConfig, Trainer, create_splats_from_points
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_trainer_conic_vjp_thin_gaussian():
     """Check cancellation along the long axis against a float64 inverse VJP."""
     from splatax.pallas.projection import fully_fused_projection_pallas
@@ -57,6 +58,7 @@ def test_trainer_conic_vjp_thin_gaussian():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_trainer_projection_activations():
     """The fused projection must hand the same values and activated-space VJP to Adam."""
     from splatax.pallas.projection import fully_fused_projection_pallas
@@ -157,6 +159,7 @@ def test_trainer_projection_activations():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_trainer_visible_only_projection(monkeypatch):
     """Poison culled rows: neither compact rasterization nor the Adam tail may use them."""
     from collections import OrderedDict
@@ -297,6 +300,7 @@ def _unpack_vis_words(words: jax.Array, n_rows: int) -> jax.Array:
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_trainer_visible_only_projection_2dgs(monkeypatch):
     """2DGS: poison the culled rows of the projection and SH outputs and of the projection
     gradients; the compact trainer path must not read them."""
@@ -441,6 +445,7 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 @pytest.mark.parametrize("clamp_rgb", [False, True])
 def test_masked_sh3_rgb_matches_coalesced(clamp_rgb):
     """Preserve FMA order, the masked output and the partial last block."""
@@ -470,6 +475,7 @@ def test_masked_sh3_rgb_matches_coalesced(clamp_rgb):
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_trainer_compact_sh3_records():
     """Every live AoS field must match separate SH + packing, including gid and the culling limit."""
     from splatax.pallas.rasterize import _pack_aos_3dgs_pallas
@@ -539,6 +545,7 @@ def test_trainer_compact_sh3_records():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_trainer_projection_adam(monkeypatch):
     """Compare both complete steps on identical raster cotangents, including visible padding."""
     from splatax.pallas import isect, projection, rasterize
@@ -633,6 +640,7 @@ def test_trainer_projection_adam(monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 @pytest.mark.parametrize(
     "scale_reg,opacity_reg,antialiased,absgrad",
     [
@@ -742,7 +750,13 @@ def test_trainer_projection_adam_extended(
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("backend", ["cute", "pallas"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("cute", marks=pytest.mark.cute),
+        pytest.param("pallas", marks=pytest.mark.pallas),
+    ],
+)
 def test_compute_cam_grad_false_parity(backend: str):
     """_compute_cam_grad=False preserves all param grads and zeroes viewmats grad."""
     w, h = 80, 64
@@ -843,6 +857,8 @@ def test_compute_cam_grad_false_parity(backend: str):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_pallas_radix_sort_all_bit_widths():
     """Pallas radix sort matches CuTe bit-for-bit across 1/2/3-pass tile counts, empty, and ties."""
     from splatax.kernels.isect import isect_tiles_cute
@@ -884,6 +900,7 @@ def test_pallas_radix_sort_all_bit_widths():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 @pytest.mark.parametrize("tw,th,capacity", [(4, 4, 8193 * 16 + 3), (39, 35, 17 * 39 * 35 + 7)])
 def test_isect_large_footprint_queue(tw, th, capacity):
     """Check repeated queue strides, partial scanline groups and a clipped last footprint."""
@@ -923,6 +940,7 @@ def test_isect_large_footprint_queue(tw, th, capacity):
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_isect_inline_footprint_parity(monkeypatch):
     """3x3 inline tile-footprint encoding, SMEM coalesced emit, and iota radix sort must be bit-exact."""
     from splatax.pallas import isect
@@ -1004,6 +1022,7 @@ def test_isect_inline_footprint_parity(monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_projection_vis_words_partial_warp():
     """Visibility words cover a partial last warp (N % 32 != 0) and several cameras exactly."""
     from splatax.pallas.projection import fully_fused_projection_pallas
@@ -1046,6 +1065,7 @@ def test_projection_vis_words_partial_warp():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 @pytest.mark.parametrize("n,c", [(45, 1), (160, 3), (333, 1)])
 def test_projection_2dgs_vis_words_and_visible_only(n, c):
     """2DGS words match the radii (partial last warp, several cameras); visible-only rows and
@@ -1116,6 +1136,8 @@ def test_projection_2dgs_vis_words_and_visible_only(n, c):
 
 
 @pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_fused_projection_3dgs_count_tiles_parity():
     """Fused projection_3dgs_fwd + count_tiles is bit-exact on counts/outputs and matches VJP."""
     from splatax.pallas.isect import _count_tiles_pallas, isect_tiles_pallas
@@ -1384,6 +1406,7 @@ def test_fused_projection_3dgs_count_tiles_parity():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_isect_block_scan_partial_and_reused_scratch():
     """Exercise the carry and shared-memory reuse across 1024-block scan iterations."""
     from splatax.pallas.isect import _scan_block_sums_pallas
@@ -1407,6 +1430,7 @@ def test_isect_block_scan_partial_and_reused_scratch():
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
 def test_isect_radix_sort_packed_ranks_and_implicit_iota_parity():
     """Packed 8-bit ranks and Pass-0 implicit iota match stable lexsort on OneSweep & standard paths."""
     from splatax.pallas.isect import (

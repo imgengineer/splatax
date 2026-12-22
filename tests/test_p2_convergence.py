@@ -11,7 +11,7 @@ from pathlib import Path
 import jax.numpy as jnp
 import pytest
 
-from splatax._ops import _cute_available
+from splatax._ops import _cute_available, _pallas_available
 from splatax.io_manager import ColmapDataset, ColmapParser
 from splatax.training import TrainConfig, Trainer, create_splats_from_points, train
 
@@ -23,7 +23,10 @@ import bench_dataset  # noqa: E402
 
 pytestmark = [
     pytest.mark.gpu,
-    pytest.mark.skipif(not _cute_available(), reason="GPU backend required for convergence tests"),
+    pytest.mark.skipif(
+        not (_pallas_available() or _cute_available()),
+        reason="GPU backend required for convergence tests",
+    ),
 ]
 
 

@@ -21,7 +21,7 @@ uv sync --extra cute --group dev --group docs
 uv sync --extra cute --extra ncore --group dev --group docs
 ```
 
-CUDA 13 needs NVIDIA driver 580 or newer. The `cute` extra installs `nvidia-cutlass-dsl` (proprietary NVIDIA license) for the CuTe DSL backend. The GPU tests need it, because they check the Pallas and CuTe kernels against each other.
+CUDA 13 needs NVIDIA driver 580 or newer. The `cute` extra installs `nvidia-cutlass-dsl` (proprietary NVIDIA license) for the CuTe DSL backend. CuTe tests and cross-backend comparisons need this extra. On an sm_90+ GPU, Pallas-only tests also run with the default installation.
 
 ### CPU-Only Linux (No Proprietary CUDA Dependencies)
 

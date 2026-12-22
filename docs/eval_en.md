@@ -23,7 +23,7 @@ Performance on [Mip-NeRF 360 Captures](https://jonbarron.info/mipnerf360/) (aver
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.25** | **0.879** | **0.124** | 4.61 | 6m39s *(399.3 s)* | 3.08 | 6.52 |
 | **`splatax v0.1.7-30k`** *(RTX 5090, PNG)* | 29.21 | 0.878 | 0.130 | **3.07** *(-33.3%)* | **1m02s *(62.4 s, 6.40×)*** | 2.78 | **0.81** *(8.08×)* |
 
-This repository includes a standalone script ([`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py)) defaulting to lossless `PIL.Image.BICUBIC` `images_{f}_png` (pass `--no-prefer-png` for legacy JPEG runs). On the same RTX 5090, `splatax v0.1.7` (warm default cache) trains **6.40× faster** than `gsplat 1.6.0` at 30k (`1m02s` vs. `6m39s`) and **5.50× faster** at 7k (`13.2 s` vs. `72.4 s`), uses **33.3% less peak GPU memory** (`3.07 GB` vs. `4.61 GB`, lower on all 7 scenes), and renders validation frames **8.08× faster** (**0.81 ms/img** / 1,239 FPS mean vs. `6.52 ms/img` / 153 FPS mean; up to 1,901 FPS on `bonsai`).
+This repository includes a standalone script ([`examples/benchmarks/eval_m360.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py)) defaulting to lossless `PIL.Image.BICUBIC` `images_{f}_png` (pass `--no-prefer-png` for legacy JPEG runs). On the same RTX 5090, `splatax v0.1.7` (warm default cache) trains **6.40× faster** than `gsplat 1.6.0` at 30k (`1m02s` vs. `6m39s`) and **5.50× faster** at 7k (`13.2 s` vs. `72.4 s`), uses **33.3% less peak GPU memory** (`3.07 GB` vs. `4.61 GB`, lower on all 7 scenes), and renders validation frames **8.08× faster** (**0.81 ms/img** / 1,239 FPS mean vs. `6.52 ms/img` / 153 FPS mean; up to 1,901 FPS on `bonsai`).
 
 ### Feature Ablation (Same-GPU RTX 5090 vs. `gsplat 1.6.0`)
 
@@ -362,9 +362,9 @@ Measured across all validation cameras of all 7 Mip-NeRF 360 scenes using the `v
 
 ## Reproducing These Results
 
-All tables above can be reproduced with [`examples/benchmarks/eval_m360.py`](../examples/benchmarks/eval_m360.py). Since `v0.1.6` the script keeps compiled kernels in a persistent JAX cache (`$XDG_CACHE_HOME/splatax/jax` or `~/.cache/splatax/jax`); pass `--no-compilation-cache` to compile every kernel in every run, as earlier versions did.
+All tables above can be reproduced with [`examples/benchmarks/eval_m360.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py). Since `v0.1.6` the script keeps compiled kernels in a persistent JAX cache (`$XDG_CACHE_HOME/splatax/jax` or `~/.cache/splatax/jax`); pass `--no-compilation-cache` to compile every kernel in every run, as earlier versions did.
 
-The training times above were measured with a compilation cache that was filled beforehand. The warm-up script, [`examples/benchmarks/warm_cache.py`](../examples/benchmarks/warm_cache.py), trains each configuration and scene with the same settings until 500 steps after densification ends, so the timed runs that follow compile very little. With an empty cache, `garden` with the default settings takes 14.5 s longer to reach 7k steps and 18.1 s longer to reach 30k:
+The training times above were measured with a compilation cache that was filled beforehand. The warm-up script, [`examples/benchmarks/warm_cache.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/warm_cache.py), trains each configuration and scene with the same settings until 500 steps after densification ends, so the timed runs that follow compile very little. With an empty cache, `garden` with the default settings takes 14.5 s longer to reach 7k steps and 18.1 s longer to reach 30k:
 
 ```bash
 # 0. Fill the compilation cache (affects only the training times; can be skipped)
