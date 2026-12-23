@@ -124,6 +124,18 @@ def test_training_step_compiles_once_per_shape(monkeypatch, bucket, committed):
     assert compiled._cache_size() == 1
 
 
+def test_checked_steps_reuse_the_empty_intersection_record(monkeypatch):
+    """Sending a new empty record to the GPU for every checked step costs about 0.07 ms."""
+    pts, cols, _, _, *batch = _make_trainer_inputs(n=64)
+    trainer = Trainer(create_splats_from_points(pts, cols), TrainConfig())
+    trainer.train_step(0, *batch)
+    put, transfers = trainer_module._put_on_device, []
+    monkeypatch.setattr(trainer_module, "_put_on_device", lambda *a: transfers.append(a) or put(*a))
+    for step in (1, 2, 3):  # with sync_loss=True, every step is checked
+        trainer.train_step(step, *batch)
+    assert not transfers
+
+
 @pytest.mark.parametrize("depth", ["expected", "accumulated"])
 def test_2dgs_geometry_schedule_parity(depth):
     pts = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])

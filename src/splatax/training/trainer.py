@@ -305,6 +305,7 @@ class Trainer:
         self._max_isects_cap: int = 0
         self._max_isects_demand: int = 0
         self._pending_isects: Array | None = None
+        self._empty_isects: tuple[Any, Array] | None = None
         if self.cfg.use_bucketing:
             self._attach_bucket_hooks()
 
@@ -614,7 +615,9 @@ class Trainer:
         if self._pending_isects is not None:
             return self._pending_isects
         dev = next((_array_device(x) for x in step_inputs if getattr(x, "committed", False)), None)
-        return _put_on_device(np.zeros((3,), dtype=np.int32), dev)
+        if self._empty_isects is None or self._empty_isects[0] != dev:
+            self._empty_isects = (dev, _put_on_device(np.zeros((3,), dtype=np.int32), dev))
+        return self._empty_isects[1]
 
     def _get_jit_step(self, spec: StepSpec, aux_key: tuple[Any, ...] | None):
         return get_trainer_jit_step(
