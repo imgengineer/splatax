@@ -34,6 +34,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.memory import SmemAllocator
 
+from .._backend_utils import _hold_isect_offsets
 from ._common import _ld_global_v4_i32, _st_global_v4_i32
 
 _THREADS = 256
@@ -1092,7 +1093,9 @@ def compact_sort_scan_by_depth(
     counts_ord, blk_pairs = _get_gather_counts_block_sum_call(n_entries, inline_meta)(
         cnt_src, order_vis, vis_count
     )
-    blk_pairs, pair_count = scan_blocks(blk_pairs, vis_count)
+    blk_pairs, _ = scan_blocks(blk_pairs, vis_count)
+    blk_pairs = _hold_isect_offsets(blk_pairs)
+    pair_count = blk_pairs[-(-vis_count // _BLOCK_PAIRS)]
     end_offsets_ord = _get_scan_counts_ord_call(n_entries, inline_meta)(
         counts_ord, blk_pairs, vis_count
     )

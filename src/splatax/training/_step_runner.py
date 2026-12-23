@@ -205,6 +205,7 @@ def _step_inputs(
     mcmc_rng_in: Array | None,
     aux_in: AuxState | None,
     geometry_weights: tuple[float, float],
+    pending_isects: Array,
 ) -> StepInputs:
     eff_normal_w, eff_dist_w = geometry_weights
     if self._n_scalar_cache is None or self._n_scalar_cache[0] != n:
@@ -256,7 +257,7 @@ def _step_inputs(
         tile_bwd_keep=tile_keep,
         tile_bwd_seed=tile_seed,
         shn_v_thr=self._shn_v_thr_arr if spec.shn_gate else None,
-        pending_isects=self._pending_isects,
+        pending_isects=pending_isects,
     )
 
 
@@ -391,6 +392,7 @@ def run_compiled_train_step(
         mcmc_rng,
         aux_in,
         (eff_normal_w, eff_dist_w),
+        self._isect_record(state.params["means"], batch.target_rgb),
     )
     result = compiled_step(state, batch, inputs)
     publish_step_state(self, spec, result, n, param_ids)

@@ -54,6 +54,7 @@ Minimal Code Pattern
                Ks=K[None],
                width=gt_image.shape[1],
                height=gt_image.shape[0],
+               packed=False,
            )
            return jnp.mean((renders[0] - gt_image) ** 2)
 

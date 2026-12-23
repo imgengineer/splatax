@@ -462,15 +462,11 @@ def _backward_2dgs_kernel(
                                 gm[6] = px_f * v_hu0 + py_f * v_hv0
                                 gm[7] = px_f * v_hu1 + py_f * v_hv1
                                 gm[8] = px_f * v_hu2 + py_f * v_hv2
-                                v_px = v_hu0 * m20 + v_hu1 * m21 + v_hu2 * m22
-                                v_py = v_hv0 * m20 + v_hv1 * m21 + v_hv2 * m22
-                                g_dx = -v_px
-                                g_dy = -v_py
+                                g_dx = -v_hu2 * m22
+                                g_dy = -v_hv2 * m22
                             else:
                                 g_mx = v_sigma * cute.Float32(FILTER_INV_SQUARE_2DGS) * dx
                                 g_my = v_sigma * cute.Float32(FILTER_INV_SQUARE_2DGS) * dy
-                                g_dx = g_mx
-                                g_dy = g_my
                             if cutlass.const_expr(absgrad):
                                 g_dx = cute.abs(g_dx)
                                 g_dy = cute.abs(g_dy)

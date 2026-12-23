@@ -156,6 +156,52 @@ def test_example_simple_trainer_bilagrid_orbax_and_colmap_val_smoke(tmp_path: Pa
         )
 
 
+def test_example_simple_trainer_saves_steps_and_resumes_in_the_same_frame(tmp_path: Path):
+    import simple_trainer
+
+    def config(**kwargs):
+        return simple_trainer.Config(
+            data_dir=tmp_path / "colmap",
+            resolution=1,
+            sh_degree=0,
+            checkpoint_dir=tmp_path / "ckpts",
+            result_dir=tmp_path / "out",
+            num_workers=0,
+            **kwargs,
+        )
+
+    _write_mini_colmap_scene(tmp_path / "colmap")
+    simple_trainer.run_training(config(max_steps=3, save_steps=[1], normalize=True))
+    names = sorted(p.name for p in (tmp_path / "ckpts").iterdir())
+    assert names == ["step_000001", "step_000003"]
+
+    resume = {"max_steps": 2, "resume_from": tmp_path / "ckpts" / "step_000001"}
+    with pytest.raises(ValueError, match="normalize"):
+        simple_trainer.run_training(config(**resume))
+    simple_trainer.run_training(config(**resume, normalize=True))
+    assert (tmp_path / "ckpts" / "step_000002").exists()
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], (0.1, 1.0, 0.0, 0.0)),
+        (["--strategy", "mcmc"], (0.5, 0.1, 0.01, 0.01)),
+        (["--init_scale", "0.7", "--strategy", "mcmc"], (0.5, 0.7, 0.01, 0.01)),
+    ],
+)
+def test_example_simple_trainer_uses_the_settings_of_the_strategy(monkeypatch, options, expected):
+    import simple_trainer
+
+    configs = []
+    monkeypatch.setattr(simple_trainer, "run_training", configs.append)
+    monkeypatch.setattr(sys, "argv", ["simple_trainer.py", "--cap_max", "5000", *options])
+    simple_trainer.main()
+    cfg = configs[0]
+    assert (cfg.init_opacity, cfg.init_scale, cfg.opacity_reg, cfg.scale_reg) == expected
+    assert cfg.cap_max == 5000 and cfg.means_lr_final == 1.6e-6
+
+
 def test_example_simple_trainer_2dgs_and_dynamic_smoke(tmp_path: Path):
     import dynamic_surgical_trainer
     import simple_trainer_2dgs

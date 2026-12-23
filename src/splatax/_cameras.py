@@ -301,7 +301,7 @@ def viewmat_to_pose7(viewmat: Array) -> Array:
 
 
 def interpolate_pose7(pose0: Array, pose1: Array, tau: Array) -> Array:
-    """Interpolate two 7D W2C poses at relative time tau in [0, 1]."""
+    """Interpolate two 7D W2C poses at relative time tau, extrapolating outside [0, 1]."""
     tau_col = tau[..., None]
     t = (1.0 - tau_col) * pose0[..., :3] + tau_col * pose1[..., :3]
     q = _quat_slerp(pose0[..., 3:7], pose1[..., 3:7], tau)
@@ -399,6 +399,12 @@ class _BaseCamera:
     def camera_ray_to_image_point(
         self, cam_pts: Array, margin_factor: float = 0.0
     ) -> tuple[Array, Array]:
+        """Return (uv [..., 2], valid [...]).
+
+        A point outside the margin or the lens model's range is invalid but keeps its coordinates:
+        the unscented transform averages all sigma points when only some of them are valid. Points
+        without a projection, such as those behind the camera, are at (0, 0).
+        """
         raise NotImplementedError
 
     def image_point_to_camera_ray(self, px: Array, py: Array) -> tuple[Array, Array, Array | None]:
@@ -411,6 +417,15 @@ class _BaseCamera:
     def relative_time(self, px: Array, py: Array) -> Array:
         return shutter_relative_frame_time(px, py, self.width, self.height, self.rolling_shutter)
 
+    def world_point_to_image_point(
+        self, world_pts: Array, pose: Array, margin_factor: float = 0.0
+    ) -> tuple[Array, Array]:
+        cam_pts = world_point_to_cam_pose7(pose, world_pts)
+        uv, valid = self.camera_ray_to_image_point(cam_pts, margin_factor)
+        # Close to the camera plane, distortion polynomials overflow. The bound keeps the squares of
+        # the coordinates finite, and with them the gradients.
+        return jnp.clip(uv, -1e7, 1e7), valid
+
     def world_point_to_image_point_shutter_pose(
         self,
         world_pts: Array,
@@ -419,28 +434,18 @@ class _BaseCamera:
         margin_factor: float = 0.0,
         n_iters: int = 10,
     ) -> tuple[Array, Array]:
+        uv_s, valid_s = self.world_point_to_image_point(world_pts, pose_start, margin_factor)
         if self.rolling_shutter == RollingShutterType.GLOBAL or pose_end is None:
-            cam_pts = world_point_to_cam_pose7(pose_start, world_pts)
-            return self.camera_ray_to_image_point(cam_pts, margin_factor)
+            return uv_s, valid_s
 
-        uv_s, valid_s = self.camera_ray_to_image_point(
-            world_point_to_cam_pose7(pose_start, world_pts), margin_factor
-        )
-        uv_e, valid_e = self.camera_ray_to_image_point(
-            world_point_to_cam_pose7(pose_end, world_pts), margin_factor
-        )
-        uv = jnp.where(valid_s[..., None], uv_s, uv_e)
+        uv_e, valid_e = self.world_point_to_image_point(world_pts, pose_end, margin_factor)
         any_valid = valid_s | valid_e
-        last_valid = any_valid
+        uv, valid = jnp.where(valid_s[..., None], uv_s, uv_e), any_valid
         for _ in range(n_iters):
-            tau = jnp.clip(self.relative_time(uv[..., 0], uv[..., 1]), 0.0, 1.0)
+            tau = self.relative_time(uv[..., 0], uv[..., 1])
             pose_t = interpolate_pose7(pose_start, pose_end, tau)
-            cam_pts = world_point_to_cam_pose7(pose_t, world_pts)
-            uv_next, valid_next = self.camera_ray_to_image_point(cam_pts, margin_factor)
-            uv = jnp.where(valid_next[..., None], uv_next, uv)
-            last_valid = valid_next
-        valid = any_valid & last_valid
-        return jnp.where(valid[..., None], uv, 0.0), valid
+            uv, valid = self.world_point_to_image_point(world_pts, pose_t, margin_factor)
+        return jnp.where(any_valid[..., None], uv, uv_e), any_valid & valid
 
     def element_to_world_ray_shutter_pose(
         self,
@@ -484,8 +489,7 @@ class PerfectPinholeCameraModel(_BaseCamera):
         u = (x / safe_z) * self.fx + self.cx
         v = (y / safe_z) * self.fy + self.cy
         valid = pos_z & _in_bounds(u, v, self.width, self.height, margin_factor)
-        uv = jnp.stack([u, v], axis=-1)
-        return jnp.where(valid[..., None], uv, 0.0), valid
+        return jnp.where(pos_z[..., None], jnp.stack([u, v], axis=-1), 0.0), valid
 
     def image_point_to_camera_ray(self, px: Array, py: Array):
         d = _safe_normalize(
@@ -526,8 +530,7 @@ class OrthographicCameraModel(_BaseCamera):
         u = x * self.fx + self.cx
         v = y * self.fy + self.cy
         valid = pos_z & _in_bounds(u, v, self.width, self.height, margin_factor)
-        uv = jnp.stack([u, v], axis=-1)
-        return jnp.where(valid[..., None], uv, 0.0), valid
+        return jnp.where(pos_z[..., None], jnp.stack([u, v], axis=-1), 0.0), valid
 
     def image_point_to_camera_ray(self, px: Array, py: Array):
         ox = (px - self.cx) / self.fx
@@ -589,7 +592,7 @@ class OpenCVPinholeCameraModel(_BaseCamera):
         px = ud * self.fx + self.cx
         py = vd * self.fy + self.cy
         valid = pos_z & (icd > 0.8) & _in_bounds(px, py, self.width, self.height, margin_factor)
-        return jnp.where(valid[..., None], jnp.stack([px, py], axis=-1), 0.0), valid
+        return jnp.where(pos_z[..., None], jnp.stack([px, py], axis=-1), 0.0), valid
 
     def image_point_to_camera_ray(self, px: Array, py: Array):
         xd = (px - self.cx) / self.fx
@@ -756,13 +759,13 @@ class OpenCVFisheyeCameraModel(_BaseCamera):
         delta = self.fwd_poly.eval_horner(theta) / r_xy
         px = delta * x * self.fx + self.cx
         py = delta * y * self.fy + self.cy
+        projects = pos_z & (delta > 0.0)
         valid = (
-            pos_z
-            & (delta > 0.0)
+            projects
             & (theta_full < self.max_angle)
             & _in_bounds(px, py, self.width, self.height, margin_factor)
         )
-        return jnp.where(valid[..., None], jnp.stack([px, py], axis=-1), 0.0), valid
+        return jnp.where(projects[..., None], jnp.stack([px, py], axis=-1), 0.0), valid
 
     def image_point_to_camera_ray(self, px: Array, py: Array):
         ux = (px - self.cx) / self.fx
@@ -834,7 +837,7 @@ class FThetaCameraModel(_BaseCamera):
         valid = (theta_full < self.max_angle) & _in_bounds(
             px, py, self.width, self.height, margin_factor
         )
-        return jnp.where(valid[..., None], jnp.stack([px, py], axis=-1), 0.0), valid
+        return jnp.stack([px, py], axis=-1), valid
 
     def image_point_to_camera_ray(self, px: Array, py: Array):
         dx = px - self.cx
@@ -894,10 +897,10 @@ class SpinningLidarCameraModel(_BaseCamera):
         el_ok = (rel_el <= self.lidar.fov_vert_rad.span + margin_el) | (
             rel_el >= 2.0 * math.pi - margin_el
         )
-        valid = az_ok & el_ok & (jnp.linalg.norm(cam_pts, axis=-1) > 1e-8)
+        nonzero = jnp.linalg.norm(cam_pts, axis=-1) > 1e-8
         s = ANGLE_TO_PIXEL_SCALING_FACTOR
         uv = jnp.stack([az * s, el * s], axis=-1)
-        return jnp.where(valid[..., None], uv, 0.0), valid
+        return jnp.where(nonzero[..., None], uv, 0.0), az_ok & el_ok & nonzero
 
     def element_to_image_point(self, col: Array, row: Array) -> tuple[Array, Array]:
         r = jnp.clip(row.astype(jnp.int32), 0, self.lidar.n_rows - 1)

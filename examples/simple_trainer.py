@@ -9,7 +9,7 @@ Supports:
   :class:`splatax.io_manager.ColmapDataset` (``--data_type colmap --data_dir ...``),
   NVIDIA NCore v4 captures (``--data_type ncore --data_dir /path/to/sequence.json``),
   OR a built-in synthetic multi-view scene when ``--data_dir`` is omitted.
-- ``DefaultStrategy`` and ``MCMCStrategy`` with ``SelectiveAdam`` and optional
+- ``DefaultStrategy`` and ``MCMCStrategy`` with ``SelectiveAdam`` and
   exponential ``means_lr`` decay (``--means_lr_final``).
 - Classic 3DGS (``--with_ut`` off) and 3DGUT / Eval3D (``--with_ut --with_eval3d``;
   auto-enabled for NCore FTheta/Fisheye/distorted cameras).
@@ -92,6 +92,7 @@ class Config:
     ncore_rolling_shutter: bool = False
     result_dir: Path = Path("results/simple_trainer")
     checkpoint_dir: Path | None = None
+    save_steps: list[int] = field(default_factory=lambda: [7000])
     resume_from: Path | None = None
     max_steps: int = 1000
     sh_degree: int = 3
@@ -99,7 +100,7 @@ class Config:
     init_opacity: float = 0.1
     init_scale: float = 1.0
     means_lr: float = 1.6e-4
-    means_lr_final: float | None = None
+    means_lr_final: float | None = 1.6e-6
     scales_lr: float = 5e-3
     opacities_lr: float = 5e-2
     quats_lr: float = 1e-3
@@ -282,6 +283,7 @@ def run_training(cfg: Config) -> dict[str, float]:
     bil_grids = BilateralGrid(num_views=num_views) if cfg.use_bilateral_grid else None
     bil_opt = nnx.Optimizer(bil_grids, optax.adam(2e-3), wrt=nnx.Param) if bil_grids else None
 
+    normalize = cfg.ncore_normalize_world_space if cfg.data_type == "ncore" else cfg.normalize
     start_step = 0
     if cfg.resume_from is not None:
         loaded = load_orbax_checkpoint(cfg.resume_from)
@@ -289,6 +291,12 @@ def run_training(cfg: Config) -> dict[str, float]:
         if saved_strategy is not None and saved_strategy != cfg.strategy:
             raise ValueError(
                 f"Checkpoint strategy {saved_strategy!r} does not match {cfg.strategy!r}"
+            )
+        saved_normalize = loaded["metadata"].get("normalize")
+        if saved_normalize is not None and saved_normalize != normalize:
+            raise ValueError(
+                f"The checkpoint was trained with normalize={saved_normalize}, this run has "
+                f"normalize={normalize}, so its cameras are in another coordinate frame"
             )
         for name, arr in loaded["splats"].items():
             if name in scene.splats:
@@ -690,6 +698,29 @@ def run_training(cfg: Config) -> dict[str, float]:
                     f"Step {step + 1:5d}/{cfg.max_steps} | N={scene.num_gaussians():7d} | "
                     f"Loss={last_loss:.4f} | PSNR={last_psnr:.2f} dB | SSIM={last_ssim:.4f}"
                 )
+            if cfg.checkpoint_dir is not None and step + 1 in (*cfg.save_steps, cfg.max_steps):
+                save_orbax_checkpoint(
+                    cfg.checkpoint_dir / f"step_{step + 1:06d}",
+                    splats=scene.splats,
+                    step=step,
+                    optimizers=optimizers,
+                    strategy_state=strategy_state,
+                    aux_state=(
+                        {
+                            "bilateral_grid": {
+                                "params": {"grids": bil_grids.grids.get_value()},
+                                "opt_state": nnx.state(bil_opt),
+                            }
+                        }
+                        if bil_grids is not None and bil_opt is not None
+                        else None
+                    ),
+                    metadata={
+                        "sh_degree": cfg.sh_degree,
+                        "strategy": cfg.strategy,
+                        "normalize": normalize,
+                    },
+                )
         if colmap_iter is not None:
             # Exhaust StopIteration so Grain's multiprocessing iterator shuts down cleanly.
             next(colmap_iter, None)
@@ -699,29 +730,6 @@ def run_training(cfg: Config) -> dict[str, float]:
             close_dataloader_iterator(colmap_iter)
 
     elapsed = time.perf_counter() - t0
-    if cfg.checkpoint_dir is not None and cfg.max_steps > start_step:
-        aux_state = (
-            {
-                "bilateral_grid": {
-                    "params": {"grids": bil_grids.grids.get_value()},
-                    "opt_state": nnx.state(bil_opt),
-                }
-            }
-            if bil_grids is not None and bil_opt is not None
-            else None
-        )
-        ckpt_step = cfg.max_steps - 1
-        ckpt_path = cfg.checkpoint_dir / f"step_{ckpt_step + 1:06d}"
-        save_orbax_checkpoint(
-            ckpt_path,
-            splats=scene.splats,
-            step=ckpt_step,
-            optimizers=optimizers,
-            strategy_state=strategy_state,
-            aux_state=aux_state,
-            metadata={"sh_degree": cfg.sh_degree, "strategy": cfg.strategy},
-        )
-
     if cfg.save_ply or cfg.compress_png:
         cfg.result_dir.mkdir(parents=True, exist_ok=True)
         splats_np = {k: v.get_value() for k, v in scene.splats.items()}
@@ -798,11 +806,46 @@ def main() -> None:
     parser.add_argument("--ncore_rolling_shutter", action="store_true")
     parser.add_argument("--result_dir", type=Path, default=Path("results/simple_trainer"))
     parser.add_argument("--checkpoint_dir", type=Path, default=None)
+    parser.add_argument(
+        "--save_steps",
+        type=int,
+        nargs="*",
+        default=[7000],
+        help="Steps after which to save a checkpoint to --checkpoint_dir, in addition to the "
+        "last step (default: 7000)",
+    )
     parser.add_argument("--resume_from", type=Path, default=None)
     parser.add_argument("--max_steps", type=int, default=200)
     parser.add_argument("--sh_degree", type=int, default=3)
-    parser.add_argument("--means_lr_final", type=float, default=None)
+    parser.add_argument(
+        "--means_lr_final",
+        type=float,
+        default=1.6e-6,
+        help="Learning rate of the positions at the last step, after an exponential decay from "
+        "1.6e-4 (default: 1.6e-6)",
+    )
     parser.add_argument("--strategy", choices=["default", "mcmc"], default="default")
+    parser.add_argument(
+        "--init_opacity", type=float, default=0.1, help="Default: 0.1, with --strategy mcmc 0.5"
+    )
+    parser.add_argument(
+        "--init_scale",
+        type=float,
+        default=1.0,
+        help="Factor on the initial scales (default: 1.0, with --strategy mcmc 0.1)",
+    )
+    parser.add_argument(
+        "--opacity_reg", type=float, default=0.0, help="Default: 0, with --strategy mcmc 0.01"
+    )
+    parser.add_argument(
+        "--scale_reg", type=float, default=0.0, help="Default: 0, with --strategy mcmc 0.01"
+    )
+    parser.add_argument(
+        "--cap_max",
+        type=int,
+        default=1_000_000,
+        help="Maximum number of Gaussians with --strategy mcmc (default: 1000000)",
+    )
     parser.add_argument("--packed", action="store_true")
     parser.add_argument("--absgrad", action="store_true")
     parser.add_argument("--antialiased", action="store_true")
@@ -832,6 +875,10 @@ def main() -> None:
         help="Number of Grain DataLoader worker processes when streaming from disk (default: 4)",
     )
     args = parser.parse_args()
+    if args.strategy == "mcmc":
+        # The settings of 3DGS-MCMC. Options given on the command line take precedence.
+        parser.set_defaults(init_opacity=0.5, init_scale=0.1, opacity_reg=0.01, scale_reg=0.01)
+        args = parser.parse_args()
     cfg_kwargs = vars(args)
     cfg_kwargs["cache_images"] = parse_cache_images_arg(cfg_kwargs["cache_images"])
     run_training(Config(**cfg_kwargs))

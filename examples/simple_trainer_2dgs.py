@@ -171,7 +171,7 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
             colors = jnp.concatenate([p_dict["sh0"], p_dict["shN"]], axis=1)
             (
                 renders,
-                _alphas,
+                alphas,
                 normals,
                 surf_normals,
                 render_distort,
@@ -197,8 +197,10 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
             rgb_pred = renders[..., :3]
             loss = fused_l1_ssim_loss(rgb_pred, target_rgb, ssim_lambda=cfg.ssim_lambda)
             if use_normal:
-                # 1 - dot(n_render, n_surf) matching gsplat's 2DGS normal consistency
-                n_dot = jnp.sum(normals * jax.lax.stop_gradient(surf_normals), axis=-1)
+                # 2DGS normal consistency. Only alpha is a constant: the gradient also flows through
+                # the depth normals.
+                n_depth = surf_normals * jax.lax.stop_gradient(alphas)
+                n_dot = jnp.sum(normals * n_depth, axis=-1)
                 loss = loss + cfg.normal_lambda * jnp.mean(1.0 - n_dot)
             if use_dist and render_distort is not None:
                 loss = loss + cfg.dist_lambda * jnp.mean(render_distort)

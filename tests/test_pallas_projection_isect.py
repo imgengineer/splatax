@@ -425,22 +425,23 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
             ):
                 np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-6, equal_nan=False)
             for actual, expected in zip(jax.tree.leaves(p_a), jax.tree.leaves(p_r), strict=True):
-                np.testing.assert_allclose(actual, expected, rtol=0, atol=2.5e-3, equal_nan=False)
+                np.testing.assert_allclose(actual, expected, rtol=0, atol=3.5e-3, equal_nan=False)
             calls.clear()
         expected_path = "pack_sh3" if _mgpu._is_blackwell() else "sh"
         for kw, ref in zip(cases, refs, strict=True):
             out = run(**kw)
             assert set(calls) == {"fwd", "adam", expected_path, "mask", "zero_words"}
-            # Atomic summation order can flip the sign of a near-zero quaternion gradient, and
-            # Adam's first steps then move it by +-lr either way (also between two reference
-            # runs). The moments and statistics hold the gradients linearly.
+            # Atomic summation order can flip the sign of a near-zero quaternion gradient (turning
+            # an isotropic surfel in its plane has none), and Adam's two steps then move it by
+            # 1.7e-3 either way (also between two reference runs). The moments and statistics hold
+            # the gradients linearly.
             (loss_a, p_a, *rest_a), (loss_r, p_r, *rest_r) = out, ref
             for actual, expected in zip(
                 jax.tree.leaves((loss_a, rest_a)), jax.tree.leaves((loss_r, rest_r)), strict=True
             ):
                 np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-6, equal_nan=False)
             for actual, expected in zip(jax.tree.leaves(p_a), jax.tree.leaves(p_r), strict=True):
-                np.testing.assert_allclose(actual, expected, rtol=0, atol=2.5e-3, equal_nan=False)
+                np.testing.assert_allclose(actual, expected, rtol=0, atol=3.5e-3, equal_nan=False)
             calls.clear()
 
 

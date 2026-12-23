@@ -19,6 +19,8 @@ from splatax import (
     rasterization_2dgs_inria_wrapper,
     rasterize_to_indices_in_range_2dgs,
 )
+from splatax.training._loss import fused_geometry_loss
+from splatax.utils import depth_to_normal_cam
 
 
 def _make_2dgs_scene(N: int = 16, C: int = 2):
@@ -148,36 +150,71 @@ def test_2dgs_camera_space_normals_and_raw_depth():
     np.testing.assert_allclose(raw[0][..., 3:], ref[0][..., 3:] * ref[1], rtol=1e-6, atol=1e-6)
 
 
+def test_2dgs_normal_loss_same_in_camera_and_world_space():
+    """The Trainer renders camera-space normals. The loss equals the one in world space."""
+    kw, _ = _rotated_view_2dgs()
+
+    def loss(means, camera_space):
+        out = rasterization_2dgs(**kw | {"means": means}, _camera_space_normals=camera_space)
+        alpha = jax.lax.stop_gradient(out[1].reshape(*out[3].shape[:-1], 1))
+        return jnp.mean(1.0 - jnp.sum(out[2] * out[3] * alpha, axis=-1))
+
+    l_cam, g_cam = jax.value_and_grad(loss)(kw["means"], True)
+    l_world, g_world = jax.value_and_grad(loss)(kw["means"], False)
+    np.testing.assert_allclose(l_cam, l_world, rtol=1e-5)
+    np.testing.assert_allclose(g_cam, g_world, atol=2e-4 * float(jnp.abs(g_world).max()))
+
+
 @pytest.mark.gpu
-@pytest.mark.pallas
-def test_fused_2dgs_geom_loss_matches_world_space_reference():
-    """The Trainer's fused normal + distortion loss equals the world-space reference loss."""
-    from splatax.pallas.fused_loss import fused_2dgs_geom_loss_pallas
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("cute", marks=pytest.mark.cute),
+        pytest.param("pallas", marks=pytest.mark.pallas),
+    ],
+)
+@pytest.mark.parametrize("expected", [True, False])
+@pytest.mark.parametrize("size", [(37, 53), (40, 96), (8, 32), (3, 3), (2, 65)])
+def test_fused_geometry_loss_matches_autodiff(backend, expected, size):
+    """The kernels give the loss and every gradient of the formula they replace."""
+    height, width = size
+    rng = np.random.default_rng(height * width)
+    alphas = rng.uniform(0.1, 1.0, (1, height, width, 1))
+    alphas[:, : height // 3, : width // 3] = 0.0  # nothing was hit here
+    raw = np.concatenate(
+        [rng.uniform(size=(1, height, width, 3)), alphas * rng.uniform(2.0, 2.2, alphas.shape)], -1
+    )
+    args = tuple(
+        jnp.asarray(x, dtype=jnp.float32)
+        for x in (
+            raw,
+            alphas,
+            rng.normal(size=(1, height, width, 3)),
+            rng.uniform(size=alphas.shape),
+        )
+    )
+    Ks = jnp.array([[[60.0, 0, width / 2 + 1], [0, 55.0, height / 2 - 1], [0, 0, 1]]], jnp.float32)
 
-    kw, rot = _rotated_view_2dgs()
-    ref = rasterization_2dgs(**kw)
-    raw = rasterization_2dgs(**kw, _camera_space_normals=True, _skip_depth_normal=True)
-    w_n, w_d = 0.05, 0.01
-    n_depth = jax.lax.stop_gradient(ref[3] * ref[1][0])
+    def reference(raw, alphas, normals, distort, w_n, w_d):
+        depth = raw[..., 3:] / jnp.maximum(alphas, 1e-10) if expected else raw[..., 3:]
+        n_depth = depth_to_normal_cam(depth, Ks) * jax.lax.stop_gradient(alphas)
+        return w_n * jnp.mean(1.0 - jnp.sum(normals * n_depth, -1)) + w_d * jnp.mean(distort)
 
-    def ref_loss(normals):
-        return w_n * jnp.mean(1.0 - jnp.sum(normals * n_depth, axis=-1)) + w_d * jnp.mean(ref[4])
-
-    def fused_loss(normals):
-        return fused_2dgs_geom_loss_pallas(
-            raw[0], raw[1], normals, raw[4], kw["Ks"], jnp.float32(w_n), jnp.float32(w_d)
+    def fused(raw, alphas, normals, distort, w_n, w_d):
+        return fused_geometry_loss(
+            raw, alphas, normals, distort, Ks, jnp.stack([w_n, w_d]), expected, backend
         )
 
-    l_ref, g_ref = jax.value_and_grad(ref_loss)(ref[2])
-    l_fused, g_fused = jax.value_and_grad(fused_loss)(raw[2])
-    np.testing.assert_allclose(l_fused, l_ref, rtol=1e-5)
-    # dL/dn_cam = R dL/dn_world
-    np.testing.assert_allclose(
-        g_fused,
-        jnp.einsum("ij,...j->...i", rot, g_ref, precision=jax.lax.Precision.HIGHEST),
-        rtol=1e-4,
-        atol=1e-9,
-    )
+    covered = alphas > 0
+    for weights in ((0.05, 0.01), (0.05, 0.0), (0.0, 0.01)):
+        w = tuple(map(jnp.float32, weights))
+        l_ref, g_ref = jax.value_and_grad(reference, argnums=(0, 1, 2, 3))(*args, *w)
+        l_fused, g_fused = jax.jit(jax.value_and_grad(fused, argnums=(0, 1, 2, 3)))(*args, *w)
+        np.testing.assert_allclose(l_fused, l_ref, rtol=2e-6)
+        for ref, got in zip(g_ref, g_fused, strict=True):
+            # No surfel receives the gradient of a pixel that nothing covers.
+            ref, got = np.where(covered, ref, 0.0), np.where(covered, got, 0.0)
+            np.testing.assert_allclose(got, ref, atol=2e-5 * np.abs(ref).max())
 
 
 def test_2dgs_distloss_finite_difference_grad():

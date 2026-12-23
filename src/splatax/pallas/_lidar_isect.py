@@ -23,6 +23,7 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
+from .._backend_utils import _check_isects, _isect_end_offsets
 from .._constants import (
     ANGLE_TO_PIXEL_SCALING_FACTOR,
     bits_for_count,
@@ -618,7 +619,7 @@ def isect_tiles_lidar_pallas(
         order = jnp.zeros((1,), dtype=jnp.int32)
         counts_ord = counts
 
-    end_offsets_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
+    end_offsets_ord = _isect_end_offsets(counts_ord, num_tiles)
     pair_count = end_offsets_ord[-1]
 
     slice_exact: int | None = None
@@ -628,7 +629,7 @@ def isect_tiles_lidar_pallas(
             alloc_pairs = min(m_entries * num_tiles, max(m_entries * 64, 8192))
             is_padded = True
         else:
-            total = int(pair_count)
+            total = _check_isects(int(pair_count))
             if total == 0:
                 res_zero = (
                     counts.reshape(orig_shape),

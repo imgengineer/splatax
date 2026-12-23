@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from _pallas_helpers import _backend_env
 from splatax import (
     BivariateWindshieldModelParameters,
     FThetaCameraDistortionParameters,
@@ -24,6 +25,7 @@ from splatax import (
     compute_lidar_tiling,
     rasterization,
 )
+from splatax._ops import fully_fused_projection_with_ut
 
 
 def _make_ut_scene(N: int = 16):
@@ -120,6 +122,30 @@ def test_3dgut_ftheta_windshield_and_rolling_shutter():
     assert renders.shape == (1, height, width, 3)
     assert alphas.shape == (1, height, width, 1)
     assert jnp.all(jnp.isfinite(renders))
+
+
+def test_ut_gradient_stays_finite_near_the_camera_plane():
+    """Far off the axis, the distortion polynomial gives coordinates whose squares overflow."""
+    means = jnp.array([[0.0, 0.0, 2.0], [3.0, 0.0, 1e-3]])
+    Ks = jnp.array([[[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]]])
+    radial = jnp.array([[0.1, -0.05, 0.02, 0.0, 0.0, 0.0]])
+
+    def loss(viewmats):
+        _, means2d, _, conics, _ = fully_fused_projection_with_ut(
+            means,
+            jnp.array([[1.0, 0.0, 0.0, 0.0]] * 2),
+            jnp.full((2, 3), 0.05),
+            None,
+            viewmats,
+            Ks,
+            32,
+            32,
+            radial_coeffs=radial,
+        )
+        return jnp.sum(means2d) + jnp.sum(conics)
+
+    with _backend_env("jax"):  # the only backend with gradients of this projection
+        assert jnp.all(jnp.isfinite(jax.grad(loss)(jnp.eye(4)[None])))
 
 
 def test_lidar_tiling_isect_and_eval3d_render():

@@ -8,6 +8,49 @@
 
 ## [Unreleased]
 
+### 变更
+- **2DGS 致密化统计量**：`default` 策略对 2DGS 场景改用 gsplat 1.6.0 的屏幕空间梯度。原来的统计量偏大，训练会多生成高斯。在 Mip-NeRF 360 上，`2dgs_noreg` 的平均高斯数由 214 万降为 186 万（gsplat：185 万），平均 PSNR 由 29.00 dB 变为 28.95 dB（gsplat：29.04 dB）。
+- **2DGS 法线一致性损失**：梯度现在也传到深度图，与 2DGS 官方实现和 gsplat 一致；此前只传到渲染法线。深度法线由期望深度计算，与官方实现一致；新增的 `TrainConfig.normal_loss_depth="accumulated"` 改用累积深度，与 gsplat 一致。`eval_m360.py` 的 `2dgs_reg` 配置使用后者，平均 PSNR 由 28.70 dB 变为 28.09 dB（gsplat：28.03 dB）。
+- **`splatax-train` 与 `examples/simple_trainer.py` 的默认值**：
+  - `--strategy mcmc` 采用 3DGS-MCMC 的设置：初始不透明度 0.5、初始尺度系数 0.1、不透明度与尺度正则权重 0.01。此前用的是 `default` 策略的设置。PSNR 在 Room 上由 32.44 升至 33.32 dB，在 Counter 上由 29.52 升至 29.99 dB。
+  - 位置学习率衰减到 1.6e-6，与 gsplat 一致；此前不写 `--means-lr-final` 就保持恒定。使用 `--strategy default` 时，PSNR 在 Room 上由 31.44 升至 32.22 dB，在 Counter 上由 28.55 升至 29.56 dB，高斯数减少约三分之一。（以上四组均为 `--factor 4`、30k 步。`TrainConfig` 本身的默认值不变。）
+- `splatax-train --resolution` 与 `--test-every`、`--normalize`、`--depth-loss` 同时使用时也会生效，此前会被忽略；它不能与 `--factor` 同时使用。
+
+### 新增
+- `splatax-train` 在训练途中也会保存检查点，步数由 `--save-steps` 指定（默认 7000）；新增 `--init-opacity`、`--init-scale`、`--opacity-reg`、`--scale-reg`、`--cap-max` 选项。`examples/simple_trainer.py` 有相同的选项（用下划线拼写）。
+- `splatax-view` 与 `examples/simple_viewer.py` 新增 `--normalize`，用于查看以 `--normalize` 训练的模型。不加它时，`--scene` 选定的初始视角处在另一个坐标系中，看不到场景的大部分。
+- `examples/benchmarks/bench_throughput.py --baseline` 与先前的报告比较，任何延迟或显存峰值的增幅超过 `--max-regression-pct`（默认 5）即报错退出。
+- `tests/test_gsplat_reference.py` 用 gsplat 1.6.0 算出的数值核对每个后端：2DGS 的图像、梯度、致密化统计量与法线损失，以及 3DGUT 的投影与图像。
+
+### 修复
+- **渲染**
+  - 开启 `jax_enable_x64`（float64）时，`rasterization` 与 `rasterization_2dgs` 在此前所有版本中都会报错。
+  - 3DGUT（`with_ut=True`）把图像边缘的高斯放错位置，部分半径达数千像素，原因是图像外的 sigma 点被当作像素 (0, 0)。它们现在保留自己的坐标，与 gsplat 一致。卷帘快门下，这些点的曝光时刻按外推计算，同样与 gsplat 一致。
+  - 某个视角需要的瓦片-高斯相交数超过缓冲区容量时，评测、`GaussianInferenceRenderer` 与查看器可能返回不完整的图像。现在会用更大的缓冲区重新渲染。`Trainer` 也会报告发生在两次检查之间的溢出。
+  - 相交数超过 `2**31`（例如传入未激活的尺度）时计数回绕：溢出不会被发现，Pallas Mosaic GPU 核函数还可能写到缓冲区之外。现在会报告为溢出；超过缓冲区容量上限 `2**30` 时，凡是需要完整缓冲区的地方都会报错。
+  - 没有可见高斯的 2DGS 与 3DGUT 视角在 Pure JAX 下报错。现在返回背景，背景也能得到梯度。
+  - `GaussianInferenceRenderer` 创建之后，如果场景被替换为高斯数相同的另一个场景，会把旧颜色与新位置混在一起渲染。现在会报错。
+  - 在早于 `sm_80` 的 GPU（如 T4 与 RTX 20 系列）上，`SPLATAX_BACKEND=auto` 选择了并不支持它们的 CuTe DSL 后端。现在使用 Pure JAX。
+- **训练与检查点**
+  - 训练步失败（例如显存不足）后不再丢失模型，可以重试该步。
+  - 训练没有高斯的场景时，报错会说明原因；此前是 `ZeroDivisionError`。
+  - 分桶训练一步之后，用 `nnx.state`、`nnx.split` 或 `jax.tree` 读取场景会得到空数组而没有任何提示。现在会报错，直到调用 `Trainer.sync_bucket()`。
+  - 使用位姿优化、后处理或深度监督时，2DGS 正则项忽略 `normal_start_iter` 与 `dist_start_iter`，深度法线也没有乘以 alpha。
+  - 以 `requires_grad=False` 冻结的高斯参数在编译训练步或致密化时丢失数值。
+  - 检查点完整写好之后才替换已有的检查点，并额外保存场景的组件与信号以及 Adam 步数。加载与训练器不符的检查点（策略、参数、优化器、可选模块或 `--normalize`）会报错，训练器保持不变。覆盖保存时，拒绝含有其他文件的目录。
+  - `examples/simple_trainer.py --resume_from` 同时恢复 bilateral grid 的优化器状态。
+- **数据与评测**
+  - `ColmapParser` 总是把图像缩放到 `cameras.bin` 记录的尺寸，即使图像文件更小（如 Tanks and Temples）。现在以图像文件的尺寸为准。
+  - 稀疏深度监督在图像未去畸变时忽略镜头畸变。
+  - 图像大于约 256×256 时，`color_correct_quadratic` 会丢掉必要的项，使颜色校正后的指标远低于实际。
+  - `eval_m360.py --mode run-configs --no-compilation-cache` 没有把该选项传给各次训练。
+  - 超出 int32 的时间戳在未开启 x64 时报错；位姿插值先求时间差，再转换为 float32。
+  - `export_splats` 在空场景上报错；`splatax.distributed` 接受会丢失行的划分。
+
+### 文档
+- 三段示例（自定义策略、图像拟合、NCore）因缺少 `packed=False` 而报错。NCore 页的 LiDAR 示例改为渲染 `RGB-Ed`，即沿光线的距离，与其损失函数的要求一致。
+- 补全了 `examples/simple_trainer.py` 的续训命令与查看归一化模型的命令。
+
 ## [0.1.7.1] - 2026-12-21
 
 ### 变更

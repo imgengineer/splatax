@@ -16,6 +16,7 @@ import jax.numpy as jnp
 from cutlass.memory import SmemAllocator
 from jax import Array
 
+from .._backend_utils import _check_isects, _isect_end_offsets
 from .._constants import (
     ALPHA_THRESHOLD,
     MAX_ALPHA,
@@ -347,7 +348,7 @@ def isect_tiles_sparse_cute(
 
     order = jnp.argsort(dep, stable=True).astype(jnp.int32)
     counts_ord = counts[order]
-    cum_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
+    cum_ord = _isect_end_offsets(counts_ord, at)
     offsets_ord = cum_ord - counts_ord
     pair_count = cum_ord[-1]
 
@@ -360,7 +361,7 @@ def isect_tiles_sparse_cute(
     elif is_traced:
         alloc = min(M * at, 4_000_000)
     else:
-        total = int(pair_count)
+        total = _check_isects(int(pair_count))
         if total == 0:
             return jnp.zeros((at + 1,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.int32)
         alloc = _bucket_pairs(total)

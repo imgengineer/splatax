@@ -248,8 +248,8 @@ def fully_fused_projection_ut_pinhole_pallas(
                             ),
                         )
                         return (
-                            arith.select(p_ok, u_s, c0_f),
-                            arith.select(p_ok, v_s, c0_f),
+                            arith.select(pz_ok, u_s, c0_f),
+                            arith.select(pz_ok, v_s, c0_f),
                             p_ok,
                         )
 

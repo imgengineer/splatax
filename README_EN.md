@@ -145,7 +145,7 @@ pip install -e ".[ncore]"  # With NVIDIA NCore v4 support
 > **JAX version**: JAX 0.12.2 is not supported yet, because `flax 0.12.12`, the latest release, cannot be imported with it.
 
 The runtime backend is controlled by the `SPLATAX_BACKEND` environment variable. Pallas Mosaic GPU and CuTe DSL each implement the complete operator set; `auto` selects exactly one of them according to the device architecture and never falls back from one GPU backend to the other on a per-operator basis:
-- `auto` *(default)*: uses Pallas Mosaic GPU on Hopper/Blackwell (`sm_90+`) and newer GPUs, CuTe DSL on earlier NVIDIA GPUs (for example Ampere/Ada, `sm_8x`; without the `cute` extra it warns and uses Pure JAX), and Pure JAX on CPU, for `float64` inputs, and for parameter combinations that the GPU kernels do not support (for example `tile_size > 16`).
+- `auto` *(default)*: uses Pallas Mosaic GPU on Hopper/Blackwell (`sm_90+`) and newer GPUs, CuTe DSL on Ampere/Ada GPUs (`sm_8x`; without the `cute` extra it warns and uses Pure JAX), and Pure JAX on older GPUs, on CPU, for `float64` inputs, and for parameter combinations that the GPU kernels do not support (for example `tile_size > 16`).
 - `pallas`: forces Pallas Mosaic GPU kernels.
 - `cute`: forces CuTe DSL GPU kernels.
 - `jax`: forces the Pure JAX reference implementation everywhere.
@@ -270,7 +270,9 @@ def render_3dgs(means, quats, scales, opacities, colors, viewmats, Ks):
 from splatax.training import TrainConfig, Trainer, create_splats_from_points
 
 scene = create_splats_from_points(points, colors, sh_degree=3)
-config = TrainConfig(mode="3dgs", sh_degree=3, max_steps=30_000, use_bucketing=True)
+config = TrainConfig(
+    mode="3dgs", sh_degree=3, max_steps=30_000, means_lr_final=1.6e-6, use_bucketing=True
+)
 trainer = Trainer(scene, config=config)
 
 stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_rgb)
@@ -313,7 +315,7 @@ uv run python examples/simple_trainer.py \
 # Dynamic 4DGS and interactive viewers
 uv run python examples/dynamic_surgical_trainer.py --coarse_steps 50 --fine_steps 200
 uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode 3dgs
-uv run splatax-view /path/to/splats.ply --scene /path/to/colmap
+uv run splatax-view /path/to/splats.ply --scene /path/to/colmap --normalize
 ```
 
 ## Inference Rendering

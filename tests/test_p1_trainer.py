@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import gc
+from collections import OrderedDict
 from pathlib import Path
 
 import grain
@@ -13,6 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import nnx
 from PIL import Image
 
 from splatax.data import (
@@ -33,7 +35,13 @@ from splatax.strategy.ops import (
     DEFAULT_MCMC_OPACITY_T,
     inject_noise_to_position,
 )
-from splatax.training import TrainConfig, Trainer, create_splats_from_points, train
+from splatax.training import (
+    TrainConfig,
+    Trainer,
+    create_splats_from_points,
+    train,
+    trainer as trainer_module,
+)
 from splatax.utils import normalized_quat_to_rotmat
 
 
@@ -102,7 +110,22 @@ def test_training_empty_scene_is_rejected_before_compilation():
     assert not trainer._jit_step_cache
 
 
-def test_2dgs_geometry_schedule_parity():
+@pytest.mark.parametrize("bucket,committed", [(True, True), (True, False), (False, False)])
+def test_training_step_compiles_once_per_shape(monkeypatch, bucket, committed):
+    """A step reads the intersection record of the last one, or an empty record after a check."""
+    monkeypatch.setattr(trainer_module, "_SHARED_JIT_STEP_CACHE", OrderedDict())
+    pts, cols, _, _, *batch = _make_trainer_inputs(n=64)
+    if committed:  # as the data loader does
+        batch = jax.device_put(batch, jax.devices()[0])
+    trainer = Trainer(create_splats_from_points(pts, cols), TrainConfig(use_bucketing=bucket))
+    for step in (0, 21, 22, 23):  # only step 0 is checked
+        trainer.train_step(step, *batch, sync_loss=False)
+    (compiled,) = trainer._jit_step_cache.values()
+    assert compiled._cache_size() == 1
+
+
+@pytest.mark.parametrize("depth", ["expected", "accumulated"])
+def test_2dgs_geometry_schedule_parity(depth):
     pts = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
     vm = jnp.eye(4)[None]
     K = jnp.array([[[16.0, 0, 8], [0, 16.0, 8], [0, 0, 1]]])
@@ -115,6 +138,7 @@ def test_2dgs_geometry_schedule_parity():
             packed=packed,
             sh_degree=1,
             normal_loss_weight=0.5,
+            normal_loss_depth=depth,
             normal_start_iter=2,
             dist_loss_weight=1.0,
             dist_start_iter=1,
@@ -566,7 +590,12 @@ def test_trainer_bucketed_keeps_no_copy_of_the_state_next_to_the_bucket(strategy
     del means
     bucket, rest = bucket_and_rest()
     assert rest < 0.2 * bucket, "the synced arrays stayed next to the bucket"
-    assert tr.scene.num_gaussians() == metrics["num_gaussians"]
+    # nnx.state does not run the hooks that synchronize. It must not return empty arrays silently.
+    with pytest.raises(RuntimeError, match="deleted"):
+        jax.device_get(nnx.state(tr.scene))
+    tr.sync_bucket()
+    state = jax.device_get(nnx.state(tr.scene))
+    assert {len(x) for x in jax.tree.leaves(state)} == {metrics["num_gaussians"]}
 
 
 def test_trainer_bounded_lru_jit_step_cache():

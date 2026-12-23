@@ -114,6 +114,7 @@ CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-d
        strategy="default",
        sh_degree=3,
        max_steps=30_000,
+       means_lr_final=1.6e-6,  # 位置学习率指数衰减到该值
        use_bucketing=True,
        cache_images=False,  # 默认使用 4 进程 Grain DataLoader 流式加载
        num_workers=4,

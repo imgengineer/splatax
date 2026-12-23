@@ -195,13 +195,10 @@ def _proj_ut_pinhole_kernel(
                         inv_z = cute.Float32(1.0) / pz_c
                         u_s = px_c * inv_z * fx + cx
                         v_s = py_c * inv_z * fy + cy
+                        pu[s_idx] = u_s
+                        pv[s_idx] = v_s
                         if u_s >= x_lo and u_s < x_hi and v_s >= y_lo and v_s < y_hi:
-                            pu[s_idx] = u_s
-                            pv[s_idx] = v_s
                             n_valid_pts += 1
-                        else:
-                            pu[s_idx] = cute.Float32(0.0)
-                            pv[s_idx] = cute.Float32(0.0)
                     else:
                         pu[s_idx] = cute.Float32(0.0)
                         pv[s_idx] = cute.Float32(0.0)

@@ -145,7 +145,7 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 > **JAX 版本**：暂不支持 JAX 0.12.2。目前最新的 `flax 0.12.12` 在 JAX 0.12.2 下无法导入。
 
 运行时后端由环境变量 `SPLATAX_BACKEND` 控制。Pallas Mosaic GPU 与 CuTe DSL 均完整覆盖全部算子；`auto` 模式按设备架构互斥选择其一，不会在两套 GPU 后端之间逐算子回退：
-- `auto` *（默认）*：在 Hopper/Blackwell（`sm_90+`）及更新架构的 GPU 上统一使用 Pallas Mosaic GPU；在更早架构的 GPU（如 Ampere/Ada `sm_8x`）上统一使用 CuTe DSL（未安装 `cute` 附加依赖时给出警告并使用 Pure JAX）；在 CPU 上、`float64` 精度下，以及 GPU 核函数不支持的参数组合（如 `tile_size > 16`）下使用 Pure JAX。
+- `auto` *（默认）*：在 Hopper/Blackwell（`sm_90+`）及更新架构的 GPU 上统一使用 Pallas Mosaic GPU；在 Ampere/Ada（`sm_8x`）GPU 上统一使用 CuTe DSL（未安装 `cute` 附加依赖时给出警告并使用 Pure JAX）；在更早架构的 GPU 与 CPU 上、`float64` 精度下，以及 GPU 核函数不支持的参数组合（如 `tile_size > 16`）下使用 Pure JAX。
 - `pallas`：强制使用 Pallas Mosaic GPU 核函数。
 - `cute`：强制使用 CuTe DSL GPU 核函数。
 - `jax`：全局强制使用 Pure JAX 参考后端。
@@ -270,7 +270,9 @@ def render_3dgs(means, quats, scales, opacities, colors, viewmats, Ks):
 from splatax.training import TrainConfig, Trainer, create_splats_from_points
 
 scene = create_splats_from_points(points, colors, sh_degree=3)
-config = TrainConfig(mode="3dgs", sh_degree=3, max_steps=30_000, use_bucketing=True)
+config = TrainConfig(
+    mode="3dgs", sh_degree=3, max_steps=30_000, means_lr_final=1.6e-6, use_bucketing=True
+)
 # 可选高阶球谐（shN）优化器状态压缩：默认 "float32"；"rmsprop_row"（去掉一阶矩，仅保留逐高斯 FP32 标量二阶矩并跳过零梯度 shN 读写）；
 # "bfloat16_row"（BF16 一阶矩 + 逐高斯 FP32 二阶矩）或 "bfloat16"（逐元素 BF16，v 随机舍入）；CLI 对应 --shN-moment-dtype。
 # 其余 opt-in 训练加速/控显存项（shn_active_ratio、tile_bwd_keep_ratio、resolution_schedule、grow_budget_max、post_prune_*）
@@ -317,7 +319,7 @@ uv run python examples/simple_trainer.py \
 # 动态 4DGS 与交互式查看器
 uv run python examples/dynamic_surgical_trainer.py --coarse_steps 50 --fine_steps 200
 uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode 3dgs
-uv run splatax-view /path/to/splats.ply --scene /path/to/colmap
+uv run splatax-view /path/to/splats.ply --scene /path/to/colmap --normalize
 ```
 
 ## 压缩推理渲染

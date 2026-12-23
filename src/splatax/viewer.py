@@ -22,7 +22,7 @@ import viser.transforms as tf
 from ._rendering_tiles import _render_with_retry
 from .data import ColmapCamera
 from .exporter import load_ply_to_splats
-from .io_manager.colmap import load_colmap_images
+from .io_manager.colmap import ColmapDataset, ColmapParser, load_colmap_images
 from .rendering import rasterization
 
 RESOLUTIONS: dict[str, tuple[int, int]] = {
@@ -57,8 +57,13 @@ def initial_view(
     splats: dict[str, jax.Array],
     scene: Path | None = None,
     images: str = "images",
+    normalize: bool = False,
 ):
-    """Use the first COLMAP camera when provided, otherwise fit scene bounds."""
+    """Use the first COLMAP camera when provided, otherwise fit scene bounds.
+
+    ``normalize`` must be set for a model trained with ``--normalize``, whose coordinates are not
+    those of the COLMAP files.
+    """
     xyz = np.asarray(splats["means"])
     low, high = np.quantile(xyz, [0.05, 0.95], axis=0)
     center = (low + high) / 2.0
@@ -70,7 +75,11 @@ def initial_view(
             np.array([0.0, -1.0, 0.0]),
             math.pi / 3.0,
         )
-    frames = load_colmap_images(scene, images, resolution=-1)
+    if normalize:
+        parser = ColmapParser(scene, normalize=True, images_dir=images)
+        frames = ColmapDataset(parser, split="all").to_frames()
+    else:
+        frames = load_colmap_images(scene, images, resolution=-1)
     if not frames:
         raise ValueError("scene has no registered cameras")
     camera = frames[0].camera
@@ -266,6 +275,9 @@ def main(argv: list[str] | None = None) -> None:
         "--scene", type=Path, help="Use the first COLMAP camera as the initial view"
     )
     parser.add_argument("--images", default="images")
+    parser.add_argument(
+        "--normalize", action="store_true", help="The model was trained with --normalize"
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--resolution", choices=tuple(RESOLUTIONS), default="1280x720")
@@ -273,7 +285,7 @@ def main(argv: list[str] | None = None) -> None:
 
     splats = load_ply_to_splats(str(args.model))
     renderer = SplatViewRenderer(splats)
-    initial = initial_view(splats, args.scene, args.images)
+    initial = initial_view(splats, args.scene, args.images, args.normalize)
     server = viser.ViserServer(host=args.host, port=args.port, label="splatax", verbose=False)
     print(f"Viewer: http://{args.host}:{server.get_port()}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):

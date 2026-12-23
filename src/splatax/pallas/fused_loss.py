@@ -18,7 +18,6 @@ from ._mgpu import (
     _REF_WO,
     _extract_splat,
     _ptx_abs,
-    _ptx_bar_warp_sync,
     _ptx_cp_async_4_u32,
     _ptx_cp_async_commit,
     _ptx_cp_async_wait_all,
@@ -832,31 +831,44 @@ def fused_loss_and_grad_pallas(prediction: Array, target: Array) -> tuple[Array,
     return loss_1[0], grad.reshape(prediction.shape)
 
 
-def _fused_2dgs_geom_loss_impl(
-    raw_colors_1d: Array,
-    alphas_1d: Array,
-    normals_1d: Array,
-    distort_1d: Array,
-    k_1d: Array,
-    weights_1d: Array,
+def fused_2dgs_geom_loss_and_grad_pallas(
+    raw_colors: Array,
+    alphas: Array,
+    normals_cam: Array,
+    distort: Array,
+    Ks: Array,
+    weights: Array,
     *,
-    height: int,
-    width: int,
-    color_stride: int,
-) -> tuple[Array, Array]:
-    """Single-pass 32x8 SMEM fused 2DGS camera-space normal consistency + distortion loss & grad."""
+    expected: bool,
+) -> tuple[Array, Array, Array, Array]:
+    """Single-pass 32x8 SMEM fused 2DGS camera-space normal consistency + distortion loss & grad.
+
+    Returns the loss and its flat gradients for ``normals_cam``, the depth in channel 3 of
+    ``raw_colors``, and ``alphas`` (one unused element unless ``expected``). The gradient of
+    ``distort`` is constant.
+
+    The depth normal of a pixel reads the depth of its four neighbors. A block therefore stages
+    depth with a 2-pixel halo, evaluates the normals of its pixels and of a 1-pixel halo, keeps the
+    four partial derivatives of each in SMEM and gathers the depth gradient of its own pixels.
+    """
+    height, width = alphas.shape[-3:-1]
+    color_stride = int(raw_colors.shape[-1])
     tw_b, th_b = 32, 8
-    d_w, d_h = tw_b + 2, th_b + 2  # 34, 10
-    d_stride = d_w + 1  # 35 (odd stride: zero SMEM bank conflicts)
-    d_elems = d_h * d_stride  # 350
+    d_w, d_h = tw_b + 4, th_b + 4  # 36, 12
+    d_stride = d_w + 1  # 37 (odd strides: zero SMEM bank conflicts)
+    p_stride = tw_b + 3  # 35 (34x10 pixels, 4 partials each)
+    n_ring = 2 * (tw_b + th_b)  # 80 halo pixels, the corners are not needed
     vn_elems = 256 * 3  # 768 (per-warp 96-f32 coalesced store staging)
-    off_svn_b = cdiv(d_elems, 4) * 16  # 16B-aligned offset inside single packed SMEM
+    # Offsets inside one packed SMEM allocation. The partials come first (16B aligned).
+    off_sd_b = (th_b + 2) * p_stride * 16
+    off_svn_b = cdiv(off_sd_b + d_h * d_stride * 4, 16) * 16
     off_swl_b = off_svn_b + vn_elems * 4
     geom_smem_f32 = off_swl_b // 4 + 8
     gx_tiles = cdiv(width, tw_b)
     gy_tiles = cdiv(height, th_b)
     n_tiles = gy_tiles * gx_tiles
-    inv_hw = 1.0 / float(max(height * width, 1))
+    n_pix = height * width
+    inv_hw = 1.0 / float(max(n_pix, 1))
 
     def kernel(
         col_ref,
@@ -867,6 +879,8 @@ def _fused_2dgs_geom_loss_impl(
         w_ref,
         tile_loss_ref,
         vn_out_ref,
+        vd_out_ref,
+        va_out_ref,
         s_work_ref,
     ):
         bx_arg, by_arg = mgpu_planar_snake_2d(mgpu_program_id(0), gx_tiles, gy_tiles)
@@ -874,8 +888,7 @@ def _fused_2dgs_geom_loss_impl(
         @plgpu.inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 6,
-                _REF_WO,
-                _REF_WO,
+                *(_REF_WO,) * 4,
                 _REF_RW,
                 plgpu.Layout.WG_SPLAT,
                 plgpu.Layout.WG_SPLAT,
@@ -892,6 +905,8 @@ def _fused_2dgs_geom_loss_impl(
             wr,
             tlossr,
             vnoutr,
+            vdoutr,
+            vaoutr,
             sworkr,
             bx_fa,
             by_fa,
@@ -900,235 +915,227 @@ def _fused_2dgs_geom_loss_impl(
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
             f32 = ir.F32Type.get()
-            c0_i32 = arith.constant(i32, 0)
-            c1_i32 = arith.constant(i32, 1)
-            c2_i32 = arith.constant(i32, 2)
-            c3_i32 = arith.constant(i32, 3)
-            c32_i32 = arith.constant(i32, 32)
-            c_dw = arith.constant(i32, d_w)
-            c_ds = arith.constant(i32, d_stride)
-            c_w = arith.constant(i32, width)
-            c_h = arith.constant(i32, height)
-            c_wm1 = arith.constant(i32, width - 1)
-            c_hm1 = arith.constant(i32, height - 1)
-            c_cs = arith.constant(i32, color_stride)
+            fma = math_d.fma
+            mul, add, sub, neg = arith.mulf, arith.addf, arith.subf, arith.negf
             c0_f32 = arith.constant(f32, 0.0)
-            c05_f32 = arith.constant(f32, 0.5)
             c1_f32 = arith.constant(f32, 1.0)
             c_eps_a = arith.constant(f32, 1e-10)
             c_eps_n = arith.constant(f32, 1e-12)
-            c_inv_hw = arith.constant(f32, inv_hw)
+            c0_i32 = arith.constant(i32, 0)
+
+            def _ci(v: int) -> ir.Value:
+                return arith.constant(i32, v)
+
+            def _lt(x: ir.Value, y: ir.Value) -> ir.Value:
+                return arith.cmpi(arith.CmpIPredicate.slt, x, y)
+
+            def _within(x: ir.Value, y: ir.Value, border: int) -> ir.Value:
+                """Pixel (x, y) lies in the image and at least ``border`` pixels from its edge."""
+                lo = _ci(border - 1)
+                return arith.andi(
+                    arith.andi(_lt(lo, x), _lt(x, _ci(width - border))),
+                    arith.andi(_lt(lo, y), _lt(y, _ci(height - border))),
+                )
+
+            def _at(ref: ir.Value, i: ir.Value) -> ir.Value:
+                return memref_d.load(ref, [arith.index_cast(idx_ty, i)])
+
+            def _put(val: ir.Value, ref: ir.Value, i: ir.Value) -> None:
+                memref_d.store(val, ref, [arith.index_cast(idx_ty, i)])
 
             tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
-            lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
-            warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
+            lane_i32 = arith.andi(tid_i32, _ci(31))
+            warp_i32 = arith.shrui(tid_i32, _ci(5))
             bx = _extract_splat(bx_fa)
             by = _extract_splat(by_fa)
-            x0 = arith.muli(bx, c32_i32)
-            y0 = arith.muli(by, arith.constant(i32, th_b))
+            x0 = arith.muli(bx, _ci(tw_b))
+            y0 = arith.muli(by, _ci(th_b))
 
-            b_sd = _smem_base_u32(sworkr)
-            b_svn = arith.addi(b_sd, arith.constant(i32, off_svn_b))
-            b_swl = arith.addi(b_sd, arith.constant(i32, off_swl_b))
+            b_sp = _smem_base_u32(sworkr)
+            b_sd = arith.addi(b_sp, _ci(off_sd_b))
+            b_svn = arith.addi(b_sp, _ci(off_svn_b))
+            b_swl = arith.addi(b_sp, _ci(off_swl_b))
 
             # Camera intrinsics & positive-clamped loss weights (branchless NaN-safe).
-            fx = memref_d.load(kr, [arith.constant(idx_ty, 0)])
-            cx = memref_d.load(kr, [arith.constant(idx_ty, 2)])
-            fy = memref_d.load(kr, [arith.constant(idx_ty, 4)])
-            cy = memref_d.load(kr, [arith.constant(idx_ty, 5)])
-            inv_fx = _ptx_rcp_rn(fx)
-            inv_fy = _ptx_rcp_rn(fy)
-            inv_fxfy = arith.mulf(inv_fx, inv_fy)
+            cx, cy = _at(kr, _ci(2)), _at(kr, _ci(5))
+            inv_fx = _ptx_rcp_rn(_at(kr, _ci(0)))
+            inv_fy = _ptx_rcp_rn(_at(kr, _ci(4)))
+            inv_fxfy = mul(inv_fx, inv_fy)
 
-            w_n_raw = memref_d.load(wr, [arith.constant(idx_ty, 0)])
-            w_d_raw = memref_d.load(wr, [arith.constant(idx_ty, 1)])
+            w_n_raw, w_d_raw = _at(wr, _ci(0)), _at(wr, _ci(1))
             wn_on = arith.cmpf(arith.CmpFPredicate.OGT, w_n_raw, c0_f32)
             wd_on = arith.cmpf(arith.CmpFPredicate.OGT, w_d_raw, c0_f32)
-            wn_eff = arith.select(wn_on, w_n_raw, c0_f32)
-            wd_eff = arith.select(wd_on, w_d_raw, c0_f32)
-            wn_scale = arith.mulf(wn_eff, c_inv_hw)
-            wd_scale = arith.mulf(wd_eff, c_inv_hw)
-            neg_wn_scale = arith.negf(wn_scale)
+            c_inv_hw = arith.constant(f32, inv_hw)
+            wn_scale = mul(arith.select(wn_on, w_n_raw, c0_f32), c_inv_hw)
+            wd_scale = mul(arith.select(wd_on, w_d_raw, c0_f32), c_inv_hw)
+            neg_wn_scale = neg(wn_scale)
 
-            # Stage 34x10 depth tile (d = raw_colors[..., 3] / max(alpha, 1e-10)) into SMEM.
+            # Stage the 36x12 depth tile into SMEM, divided by max(alpha, 1e-10) for expected depth.
             def _load_halo(k_i32: ir.Value) -> None:
-                sy = arith.divui(k_i32, c_dw)
-                sx = arith.subi(k_i32, arith.muli(sy, c_dw))
-                gy = arith.subi(arith.addi(y0, sy), c1_i32)
-                gx = arith.subi(arith.addi(x0, sx), c1_i32)
-                in_img = arith.andi(
-                    arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sge, gx, c0_i32),
-                        arith.cmpi(arith.CmpIPredicate.slt, gx, c_w),
-                    ),
-                    arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sge, gy, c0_i32),
-                        arith.cmpi(arith.CmpIPredicate.slt, gy, c_h),
-                    ),
-                )
-                if_h = scf.IfOp(in_img, [f32], has_else=True)
+                sy = arith.divui(k_i32, _ci(d_w))
+                sx = arith.subi(k_i32, arith.muli(sy, _ci(d_w)))
+                gy = arith.subi(arith.addi(y0, sy), _ci(2))
+                gx = arith.subi(arith.addi(x0, sx), _ci(2))
+                if_h = scf.IfOp(_within(gx, gy, 0), [f32], has_else=True)
                 with ir.InsertionPoint(if_h.then_block):
-                    pix = arith.addi(arith.muli(gy, c_w), gx)
-                    d_raw = memref_d.load(
-                        colr, [arith.index_cast(idx_ty, arith.addi(arith.muli(pix, c_cs), c3_i32))]
-                    )
-                    a_v = memref_d.load(alpr, [arith.index_cast(idx_ty, pix)])
-                    a_safe = arith.select(
-                        arith.cmpf(arith.CmpFPredicate.OGT, a_v, c_eps_a), a_v, c_eps_a
-                    )
-                    scf.yield_([arith.divf(d_raw, a_safe)])
+                    pix = arith.addi(arith.muli(gy, _ci(width)), gx)
+                    d_v = _at(colr, arith.addi(arith.muli(pix, _ci(color_stride)), _ci(3)))
+                    if expected:
+                        d_v = arith.divf(d_v, arith.maxnumf(_at(alpr, pix), c_eps_a))
+                    scf.yield_([d_v])
                 with ir.InsertionPoint(if_h.else_block):
                     scf.yield_([c0_f32])
-                _ptx_st_shared_f32(
-                    if_h.results[0], _smem_addr_u32(b_sd, arith.addi(arith.muli(sy, c_ds), sx), 2)
-                )
+                s_off = arith.addi(arith.muli(sy, _ci(d_stride)), sx)
+                _ptx_st_shared_f32(if_h.results[0], _smem_addr_u32(b_sd, s_off))
 
             _load_halo(tid_i32)
-            k_hi = arith.addi(tid_i32, arith.constant(i32, 256))
-            if_hi = scf.IfOp(
-                arith.cmpi(arith.CmpIPredicate.slt, k_hi, arith.constant(i32, d_w * d_h))
-            )
+            k_hi = arith.addi(tid_i32, _ci(256))
+            if_hi = scf.IfOp(_lt(k_hi, _ci(d_w * d_h)))
             with ir.InsertionPoint(if_hi.then_block):
                 _load_halo(k_hi)
                 scf.yield_([])
             gpu_d.barrier()
 
-            # Each warp computes one contiguous row of 32 pixels.
-            gx = arith.addi(x0, lane_i32)
-            gy = arith.addi(y0, warp_i32)
-            in_row = arith.cmpi(arith.CmpIPredicate.slt, gy, c_h)
-            in_pix = arith.andi(in_row, arith.cmpi(arith.CmpIPredicate.slt, gx, c_w))
-            w_vn_off = arith.muli(warp_i32, arith.constant(i32, 96))
-
-            if_p = scf.IfOp(in_pix, [f32], has_else=True)
-            with ir.InsertionPoint(if_p.then_block):
-                pix = arith.addi(arith.muli(gy, c_w), gx)
-                pix_idx = arith.index_cast(idx_ty, pix)
-                a_v = memref_d.load(alpr, [pix_idx])
-                dist_v = memref_d.load(dstr, [pix_idx])
-
-                in_inner = arith.andi(
-                    arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sgt, gx, c0_i32),
-                        arith.cmpi(arith.CmpIPredicate.slt, gx, c_wm1),
-                    ),
-                    arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sgt, gy, c0_i32),
-                        arith.cmpi(arith.CmpIPredicate.slt, gy, c_hm1),
-                    ),
-                )
-                if_in = scf.IfOp(in_inner, [f32, f32, f32], has_else=True)
+            def _eval_pixel(px: ir.Value, py: ir.Value) -> list[ir.Value]:
+                """Weighted depth normal (3), its product with the rendered one; store partials."""
+                gx, gy = arith.addi(x0, px), arith.addi(y0, py)
+                if_in = scf.IfOp(arith.andi(wn_on, _within(gx, gy, 1)), [f32] * 8, has_else=True)
                 with ir.InsertionPoint(if_in.then_block):
-                    sx_c = arith.addi(lane_i32, c1_i32)
-                    sy_c = arith.addi(warp_i32, c1_i32)
-                    d_up = _ptx_ld_shared_f32(
-                        _smem_addr_u32(b_sd, arith.addi(arith.muli(warp_i32, c_ds), sx_c), 2)
+                    pix = arith.addi(arith.muli(gy, _ci(width)), gx)
+                    p3 = arith.muli(pix, _ci(3))
+                    a_v = _at(alpr, pix)
+                    ncx, ncy, ncz = (_at(nrmr, arith.addi(p3, _ci(j))) for j in range(3))
+                    s_c = arith.addi(arith.muli(arith.addi(py, _ci(2)), _ci(d_stride)), px)
+                    s_c = _smem_addr_u32(b_sd, s_c)
+                    d_up = _ptx_ld_shared_f32(s_c, (2 - d_stride) * 4)
+                    d_dn = _ptx_ld_shared_f32(s_c, (2 + d_stride) * 4)
+                    d_lt = _ptx_ld_shared_f32(s_c, 1 * 4)
+                    d_rt = _ptx_ld_shared_f32(s_c, 3 * 4)
+                    dd_y, s_y = sub(d_dn, d_up), add(d_dn, d_up)
+                    dd_x, s_x = sub(d_rt, d_lt), add(d_rt, d_lt)
+                    c05 = arith.constant(f32, 0.5)
+                    u_v = mul(sub(add(arith.sitofp(f32, gx), c05), cx), inv_fx)
+                    v_v = mul(sub(add(arith.sitofp(f32, gy), c05), cy), inv_fy)
+                    cx_n = mul(mul(inv_fy, s_y), dd_x)
+                    cy_n = mul(mul(inv_fx, s_x), dd_y)
+                    cz_n = neg(fma(u_v, cx_n, fma(v_v, cy_n, mul(inv_fxfy, mul(s_x, s_y)))))
+                    norm = math_d.sqrt(fma(cz_n, cz_n, fma(cy_n, cy_n, mul(cx_n, cx_n))))
+                    inv_n = arith.divf(c1_f32, arith.maxnumf(norm, c_eps_n))
+                    ux, uy, uz = mul(cx_n, inv_n), mul(cy_n, inv_n), mul(cz_n, inv_n)
+                    n_u = fma(ncz, uz, fma(ncy, uy, mul(ncx, ux)))
+                    # dL/dN of the unnormalized normal N (zero where N vanishes), then the chain
+                    # rule to the four neighbors.
+                    g_s = arith.select(
+                        arith.cmpf(arith.CmpFPredicate.OGT, norm, c_eps_n),
+                        mul(mul(neg_wn_scale, a_v), inv_n),
+                        c0_f32,
                     )
-                    d_dn = _ptx_ld_shared_f32(
-                        _smem_addr_u32(
-                            b_sd,
-                            arith.addi(arith.muli(arith.addi(warp_i32, c2_i32), c_ds), sx_c),
-                            2,
-                        )
-                    )
-                    row_c = arith.muli(sy_c, c_ds)
-                    d_lt = _ptx_ld_shared_f32(_smem_addr_u32(b_sd, arith.addi(row_c, lane_i32), 2))
-                    d_rt = _ptx_ld_shared_f32(
-                        _smem_addr_u32(b_sd, arith.addi(row_c, arith.addi(lane_i32, c2_i32)), 2)
-                    )
-                    dd_y = arith.subf(d_dn, d_up)
-                    s_y = arith.addf(d_dn, d_up)
-                    dd_x = arith.subf(d_rt, d_lt)
-                    s_x = arith.addf(d_rt, d_lt)
-                    u_v = arith.mulf(
-                        arith.subf(arith.addf(arith.sitofp(f32, gx), c05_f32), cx), inv_fx
-                    )
-                    v_v = arith.mulf(
-                        arith.subf(arith.addf(arith.sitofp(f32, gy), c05_f32), cy), inv_fy
-                    )
-                    cx_n = arith.mulf(arith.mulf(inv_fy, s_y), dd_x)
-                    cy_n = arith.mulf(arith.mulf(inv_fx, s_x), dd_y)
-                    cz_n = arith.negf(
-                        math_d.fma(
-                            u_v,
-                            cx_n,
-                            math_d.fma(v_v, cy_n, arith.mulf(inv_fxfy, arith.mulf(s_x, s_y))),
-                        )
-                    )
-                    n2 = math_d.fma(cz_n, cz_n, math_d.fma(cy_n, cy_n, arith.mulf(cx_n, cx_n)))
-                    norm = math_d.sqrt(n2)
-                    denom = arith.select(
-                        arith.cmpf(arith.CmpFPredicate.OGT, norm, c_eps_n), norm, c_eps_n
-                    )
-                    inv_n = arith.divf(a_v, denom)
+                    neg_nu = neg(n_u)
+                    g_nx = mul(g_s, fma(neg_nu, ux, ncx))
+                    g_ny = mul(g_s, fma(neg_nu, uy, ncy))
+                    g_nz = mul(g_s, fma(neg_nu, uz, ncz))
+                    neg_gnz = neg(g_nz)
+                    g_cx = mul(fma(u_v, neg_gnz, g_nx), inv_fy)
+                    g_cy = mul(fma(v_v, neg_gnz, g_ny), inv_fx)
+                    g_ss = mul(inv_fxfy, neg_gnz)
+                    g_sx = fma(g_cy, dd_y, mul(g_ss, s_y))
+                    g_sy = fma(g_cx, dd_x, mul(g_ss, s_x))
+                    g_dx, g_dy = mul(g_cx, s_y), mul(g_cy, s_x)
                     scf.yield_(
-                        [arith.mulf(cx_n, inv_n), arith.mulf(cy_n, inv_n), arith.mulf(cz_n, inv_n)]
+                        [
+                            *(mul(a_v, x) for x in (ux, uy, uz, n_u)),
+                            add(g_sx, g_dx),
+                            sub(g_sx, g_dx),
+                            add(g_sy, g_dy),
+                            sub(g_sy, g_dy),
+                        ]
                     )
                 with ir.InsertionPoint(if_in.else_block):
-                    scf.yield_([c0_f32, c0_f32, c0_f32])
-                nwx, nwy, nwz = if_in.results[0], if_in.results[1], if_in.results[2]
+                    scf.yield_([c0_f32] * 8)
+                out = list(if_in.results)
+                _ptx_st_shared_v4_f32(*out[4:], _partials_addr(px, py))
+                return out[:4]
 
-                # Stage v_normals in warp SMEM for coalesced contiguous global flush.
-                l3 = arith.addi(w_vn_off, arith.muli(lane_i32, c3_i32))
-                _ptx_st_shared_f32(arith.mulf(neg_wn_scale, nwx), _smem_addr_u32(b_svn, l3, 2))
-                _ptx_st_shared_f32(
-                    arith.mulf(neg_wn_scale, nwy), _smem_addr_u32(b_svn, arith.addi(l3, c1_i32), 2)
-                )
-                _ptx_st_shared_f32(
-                    arith.mulf(neg_wn_scale, nwz), _smem_addr_u32(b_svn, arith.addi(l3, c2_i32), 2)
-                )
+            def _partials_addr(px: ir.Value, py: ir.Value) -> ir.Value:
+                s_i = arith.addi(arith.muli(arith.addi(py, _ci(1)), _ci(p_stride)), px)
+                return _smem_addr_u32(b_sp, arith.addi(s_i, _ci(1)), 4)
 
-                p3 = arith.index_cast(idx_ty, arith.muli(pix, c3_i32))
-                ncx = memref_d.load(nrmr, [p3])
-                ncy = memref_d.load(nrmr, [arith.addi(p3, arith.constant(idx_ty, 1))])
-                ncz = memref_d.load(nrmr, [arith.addi(p3, arith.constant(idx_ty, 2))])
-                ndot = math_d.fma(ncz, nwz, math_d.fma(ncy, nwy, arith.mulf(ncx, nwx)))
-                n_err = arith.subf(c1_f32, ndot)
-                pix_loss = math_d.fma(
-                    wn_scale,
-                    arith.select(wn_on, n_err, c0_f32),
-                    arith.mulf(wd_scale, arith.select(wd_on, dist_v, c0_f32)),
+            # The 32x8 pixels of the block, one row per warp.
+            gx, gy = arith.addi(x0, lane_i32), arith.addi(y0, warp_i32)
+            nwx, nwy, nwz, ndot = _eval_pixel(lane_i32, warp_i32)
+            w_vn_off = arith.muli(warp_i32, _ci(96))
+            vn_addr = _smem_addr_u32(b_svn, arith.addi(w_vn_off, arith.muli(lane_i32, _ci(3))))
+            for j, nw in enumerate((nwx, nwy, nwz)):
+                _ptx_st_shared_f32(mul(neg_wn_scale, nw), vn_addr, j * 4)
+
+            # The halo: rows -1 and 8, then columns -1 and 32.
+            if_ring = scf.IfOp(_lt(tid_i32, _ci(n_ring)))
+            with ir.InsertionPoint(if_ring.then_block):
+                in_rows = _lt(tid_i32, _ci(64))
+                col = arith.select(_lt(tid_i32, _ci(72)), _ci(-1), _ci(tw_b))
+                row = arith.select(_lt(tid_i32, _ci(32)), _ci(-1), _ci(th_b))
+                _eval_pixel(
+                    arith.select(in_rows, lane_i32, col),
+                    arith.select(in_rows, row, arith.andi(tid_i32, _ci(7))),
                 )
-                scf.yield_([pix_loss])
+                scf.yield_([])
+            gpu_d.barrier()
+
+            in_row = _lt(gy, _ci(height))
+            if_p = scf.IfOp(arith.andi(in_row, _lt(gx, _ci(width))), [f32], has_else=True)
+            with ir.InsertionPoint(if_p.then_block):
+                pix = arith.addi(arith.muli(gy, _ci(width)), gx)
+                s_i = _partials_addr(lane_i32, warp_i32)
+                g_d = add(
+                    add(
+                        _ptx_ld_shared_f32(s_i, -16),
+                        _ptx_ld_shared_f32(s_i, 16 + 4),
+                    ),
+                    add(
+                        _ptx_ld_shared_f32(s_i, -16 * p_stride + 8),
+                        _ptx_ld_shared_f32(s_i, 16 * p_stride + 12),
+                    ),
+                )
+                if expected:
+                    a_v = _at(alpr, pix)
+                    g_d = arith.divf(g_d, arith.maxnumf(a_v, c_eps_a))
+                    s_c = arith.addi(arith.muli(warp_i32, _ci(d_stride)), lane_i32)
+                    d_v = _ptx_ld_shared_f32(_smem_addr_u32(b_sd, s_c), (2 * d_stride + 2) * 4)
+                    a_on = arith.cmpf(arith.CmpFPredicate.OGT, a_v, c_eps_a)
+                    _put(arith.select(a_on, neg(mul(g_d, d_v)), c0_f32), vaoutr, pix)
+                _put(g_d, vdoutr, pix)
+                l_n = mul(wn_scale, arith.select(wn_on, sub(c1_f32, ndot), c0_f32))
+                l_d = arith.select(wd_on, _at(dstr, pix), c0_f32)
+                scf.yield_([fma(wd_scale, l_d, l_n)])
             with ir.InsertionPoint(if_p.else_block):
                 scf.yield_([c0_f32])
-            pix_loss = if_p.results[0]
 
             # Coalesced row flush of v_normals from warp SMEM to global memory.
-            _ptx_bar_warp_sync()
             if_fl = scf.IfOp(in_row)
             with ir.InsertionPoint(if_fl.then_block):
-                row_n = arith.minsi(c32_i32, arith.subi(c_w, x0))
-                n_f32 = arith.muli(row_n, c3_i32)
-                g_row_base = arith.muli(arith.addi(arith.muli(gy, c_w), x0), c3_i32)
-                fl_for = scf.ForOp(lane_i32, n_f32, c32_i32)
+                row_n = arith.minsi(_ci(tw_b), arith.subi(_ci(width), x0))
+                g_row_base = arith.muli(arith.addi(arith.muli(gy, _ci(width)), x0), _ci(3))
+                fl_for = scf.ForOp(lane_i32, arith.muli(row_n, _ci(3)), _ci(32))
                 with ir.InsertionPoint(fl_for.body):
                     fv_i = fl_for.induction_variable
-                    val_vn = _ptx_ld_shared_f32(
-                        _smem_addr_u32(b_svn, arith.addi(w_vn_off, fv_i), 2)
-                    )
-                    memref_d.store(
-                        val_vn, vnoutr, [arith.index_cast(idx_ty, arith.addi(g_row_base, fv_i))]
-                    )
+                    val_vn = _ptx_ld_shared_f32(_smem_addr_u32(b_svn, arith.addi(w_vn_off, fv_i)))
+                    _put(val_vn, vnoutr, arith.addi(g_row_base, fv_i))
                     scf.yield_([])
                 scf.yield_([])
 
             # Deterministic tile loss reduction (warp sum -> SMEM -> thread 0).
-            w_sum = _mlir_warp_sum_f32(pix_loss)
+            w_sum = _mlir_warp_sum_f32(if_p.results[0])
             if_l0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, lane_i32, c0_i32))
             with ir.InsertionPoint(if_l0.then_block):
-                _ptx_st_shared_f32(w_sum, _smem_addr_u32(b_swl, warp_i32, 2))
+                _ptx_st_shared_f32(w_sum, _smem_addr_u32(b_swl, warp_i32))
                 scf.yield_([])
             gpu_d.barrier()
             if_t0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
             with ir.InsertionPoint(if_t0.then_block):
                 tot = _ptx_ld_shared_f32(b_swl)
                 for w_i in range(1, 8):
-                    tot = arith.addf(
-                        tot, _ptx_ld_shared_f32(_smem_addr_u32(b_swl, arith.constant(i32, w_i), 2))
-                    )
-                tile_i = arith.addi(arith.muli(by, arith.constant(i32, gx_tiles)), bx)
-                memref_d.store(tot, tlossr, [arith.index_cast(idx_ty, tile_i)])
+                    tot = add(tot, _ptx_ld_shared_f32(b_swl, w_i * 4))
+                _put(tot, tlossr, arith.addi(arith.muli(by, _ci(gx_tiles)), bx))
                 scf.yield_([])
 
         _run_geom(
@@ -1140,16 +1147,18 @@ def _fused_2dgs_geom_loss_impl(
             w_ref,
             tile_loss_ref,
             vn_out_ref,
+            vd_out_ref,
+            va_out_ref,
             s_work_ref,
             bx_arg,
             by_arg,
         )
 
-    tile_losses, vn_grad = mgpu_call(
+    tile_losses, g_normals, g_depth, g_alphas = mgpu_call(
         kernel,
-        out_shape=(
-            jax.ShapeDtypeStruct((n_tiles,), jnp.float32),
-            jax.ShapeDtypeStruct((height * width * 3,), jnp.float32),
+        out_shape=tuple(
+            jax.ShapeDtypeStruct((sz,), jnp.float32)
+            for sz in (n_tiles, n_pix * 3, n_pix, n_pix if expected else 1)
         ),
         grid=(n_tiles,),
         uninit_outputs=True,
@@ -1157,97 +1166,13 @@ def _fused_2dgs_geom_loss_impl(
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
-    )(raw_colors_1d, alphas_1d, normals_1d, distort_1d, k_1d, weights_1d)
-    return _fixed_order_sum_pallas(tile_losses)[0], vn_grad
-
-
-@jax.custom_vjp
-def fused_2dgs_geom_loss_pallas(
-    raw_colors: Array,
-    alphas: Array,
-    normals_cam: Array,
-    distort: Array,
-    Ks: Array,
-    w_norm: Array,
-    w_dist: Array,
-) -> Array:
-    """Single-pass Pallas 2DGS camera-space normal consistency + distortion loss."""
-    h, w = int(alphas.shape[-3]), int(alphas.shape[-2])
-    c_stride = int(raw_colors.shape[-1])
-    weights = jnp.stack([jnp.asarray(w_norm, jnp.float32), jnp.asarray(w_dist, jnp.float32)])
-    loss, _ = _fused_2dgs_geom_loss_impl(
-        jax.lax.stop_gradient(raw_colors).astype(jnp.float32).reshape(-1),
-        jax.lax.stop_gradient(alphas).astype(jnp.float32).reshape(-1),
-        normals_cam.astype(jnp.float32).reshape(-1),
-        distort.astype(jnp.float32).reshape(-1),
-        Ks.astype(jnp.float32).reshape(-1),
-        weights,
-        height=h,
-        width=w,
-        color_stride=c_stride,
-    )
-    return loss
-
-
-def _fused_2dgs_geom_loss_fwd(
-    raw_colors: Array,
-    alphas: Array,
-    normals_cam: Array,
-    distort: Array,
-    Ks: Array,
-    w_norm: Array,
-    w_dist: Array,
-):
-    h, w = int(alphas.shape[-3]), int(alphas.shape[-2])
-    c_stride = int(raw_colors.shape[-1])
-    weights = jnp.stack([jnp.asarray(w_norm, jnp.float32), jnp.asarray(w_dist, jnp.float32)])
-    loss, vn_1d = _fused_2dgs_geom_loss_impl(
-        jax.lax.stop_gradient(raw_colors).astype(jnp.float32).reshape(-1),
-        jax.lax.stop_gradient(alphas).astype(jnp.float32).reshape(-1),
-        normals_cam.astype(jnp.float32).reshape(-1),
-        distort.astype(jnp.float32).reshape(-1),
-        Ks.astype(jnp.float32).reshape(-1),
-        weights,
-        height=h,
-        width=w,
-        color_stride=c_stride,
-    )
-    inv_hw = jnp.float32(1.0 / float(max(h * w, 1)))
-    wd_s = (
-        jnp.where(
-            jnp.asarray(w_dist, jnp.float32) > 0.0,
-            jnp.asarray(w_dist, jnp.float32),
-            jnp.float32(0.0),
+    )(
+        *(
+            x.astype(jnp.float32).reshape(-1)
+            for x in (raw_colors, alphas, normals_cam, distort, Ks, weights)
         )
-        * inv_hw
     )
-    return loss, (
-        vn_1d.reshape(normals_cam.shape),
-        wd_s,
-        distort.shape,
-        raw_colors.shape,
-        alphas.shape,
-        Ks.shape,
-    )
+    return _fixed_order_sum_pallas(tile_losses)[0], g_normals, g_depth, g_alphas
 
 
-def _fused_2dgs_geom_loss_bwd(res, g_loss: Array):
-    vn_grad, wd_s, dst_shape, col_shape, alp_shape, k_shape = res
-    g_f = g_loss.astype(jnp.float32)
-    g_n = vn_grad * g_f
-    g_d = jnp.broadcast_to(wd_s * g_f, dst_shape)
-    return (
-        jnp.broadcast_to(jnp.float32(0.0), col_shape),
-        jnp.broadcast_to(jnp.float32(0.0), alp_shape),
-        g_n,
-        g_d,
-        jnp.broadcast_to(jnp.float32(0.0), k_shape),
-        jnp.float32(0.0),
-        jnp.float32(0.0),
-    )
-
-
-fused_2dgs_geom_loss_pallas.defvjp(_fused_2dgs_geom_loss_fwd, _fused_2dgs_geom_loss_bwd)
-
-
-__all__ = ["fused_2dgs_geom_loss_pallas", "fused_loss_and_grad_pallas"]
+__all__ = ["fused_2dgs_geom_loss_and_grad_pallas", "fused_loss_and_grad_pallas"]

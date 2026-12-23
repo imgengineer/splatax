@@ -464,14 +464,22 @@ def _fused_2dgs_geom_loss_kernel(
     weights: cute.Tensor,
     tile_loss: cute.Tensor,
     vn_out: cute.Tensor,
+    vd_out: cute.Tensor,
+    va_out: cute.Tensor,
     height: int,
     width: int,
     gx_tiles: int,
     gy_tiles: int,
     color_stride: cutlass.Constexpr,
+    expected: cutlass.Constexpr,
     inv_hw: float,
 ):
-    """Single-pass 32x8 SMEM fused 2DGS camera-space normal consistency + distortion loss & grad."""
+    """Single-pass 32x8 SMEM fused 2DGS camera-space normal consistency + distortion loss & grad.
+
+    The depth normal of a pixel reads the depth of its four neighbors. A block therefore stages
+    depth with a 2-pixel halo, evaluates the normals of its pixels and of a 1-pixel halo, keeps the
+    four partial derivatives of each in SMEM and gathers the depth gradient of its own pixels.
+    """
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     lane = tid & 31
@@ -488,11 +496,15 @@ def _fused_2dgs_geom_loss_kernel(
     x0 = bx * 32
     y0 = by * 8
 
-    d_w: cutlass.Constexpr = 34
-    d_h: cutlass.Constexpr = 10
-    d_stride: cutlass.Constexpr = 35  # odd stride: zero SMEM bank conflicts
+    d_w: cutlass.Constexpr = 36
+    d_h: cutlass.Constexpr = 12
+    d_stride: cutlass.Constexpr = 37  # odd strides: zero SMEM bank conflicts
+    p_stride: cutlass.Constexpr = 35  # 34x10 pixels, 4 partials each
 
     smem = SmemAllocator()
+    s_p = smem.allocate_tensor(
+        cutlass.Float32, cute.make_layout(10 * p_stride * 4), byte_alignment=16
+    )
     s_d = smem.allocate_tensor(cutlass.Float32, cute.make_layout(d_h * d_stride), byte_alignment=16)
     s_vn = smem.allocate_tensor(cutlass.Float32, cute.make_layout(256 * 3), byte_alignment=16)
     s_wl = smem.allocate_tensor(cutlass.Float32, cute.make_layout(8))
@@ -515,82 +527,134 @@ def _fused_2dgs_geom_loss_kernel(
     wd_scale = wd_eff * cute.Float32(inv_hw)
     neg_wn_scale = -wn_scale
 
-    # Stage 34x10 depth tile (d = raw_colors[..., 3] / max(alpha, 1e-10)) into SMEM.
+    # Stage the 36x12 depth tile into SMEM, divided by max(alpha, 1e-10) for expected depth.
     for h_it in cutlass.range_constexpr(2):
         k_i = tid if cutlass.const_expr(h_it == 0) else (tid + 256)
         if cutlass.const_expr(h_it == 0) or k_i < d_w * d_h:
             sy = k_i // d_w
             sx = k_i - sy * d_w
-            gy_h = y0 + sy - 1
-            gx_h = x0 + sx - 1
+            gy_h = y0 + sy - 2
+            gx_h = x0 + sx - 2
             d_val = cute.Float32(0.0)
             if gx_h >= 0 and gx_h < width and gy_h >= 0 and gy_h < height:
                 pix_h = gy_h * width + gx_h
-                d_raw = raw_colors[pix_h * color_stride + 3]
-                a_h = alphas[pix_h]
-                a_safe = cutlass.select_(a_h > cute.Float32(1e-10), a_h, cute.Float32(1e-10))
-                d_val = d_raw / a_safe
+                d_val = raw_colors[pix_h * color_stride + 3]
+                if cutlass.const_expr(expected):
+                    d_val = d_val / cute.arch.fmax(alphas[pix_h], cute.Float32(1e-10))
             s_d[sy * d_stride + sx] = d_val
     cute.arch.sync_threads()
 
-    gx = x0 + lane
-    gy = y0 + warp
-    in_row = gy < height
-    in_pix = in_row and gx < width
+    in_row = y0 + warp < height
+    in_pix = in_row and x0 + lane < width
     w_vn_off = warp * 96
     pix_loss = cute.Float32(0.0)
 
+    # Pass 0: the 32x8 pixels of the block, one row per warp. Pass 1: the 80 halo pixels.
+    for pas in cutlass.range_constexpr(2):
+        px = lane
+        py = warp
+        if cutlass.const_expr(pas == 1):
+            px = lane if tid < 64 else (cutlass.Int32(-1) if tid < 72 else cutlass.Int32(32))
+            py = (tid - 64) & 7
+            if tid < 64:
+                py = cutlass.Int32(-1) if tid < 32 else cutlass.Int32(8)
+        if cutlass.const_expr(pas == 0) or tid < 80:
+            gx = x0 + px
+            gy = y0 + py
+            nwx = cute.Float32(0.0)
+            nwy = cute.Float32(0.0)
+            nwz = cute.Float32(0.0)
+            ndot = cute.Float32(0.0)
+            g_rt = cute.Float32(0.0)
+            g_lt = cute.Float32(0.0)
+            g_dn = cute.Float32(0.0)
+            g_up = cute.Float32(0.0)
+            if wn_on and gx > 0 and gx < width - 1 and gy > 0 and gy < height - 1:
+                pix = gy * width + gx
+                a_v = alphas[pix]
+                ncx = normals_cam[pix * 3]
+                ncy = normals_cam[pix * 3 + 1]
+                ncz = normals_cam[pix * 3 + 2]
+                s_c = (py + 2) * d_stride + px + 2
+                d_up = s_d[s_c - d_stride]
+                d_dn = s_d[s_c + d_stride]
+                d_lt = s_d[s_c - 1]
+                d_rt = s_d[s_c + 1]
+                dd_y = d_dn - d_up
+                s_y = d_dn + d_up
+                dd_x = d_rt - d_lt
+                s_x = d_rt + d_lt
+                u_v = (cute.Float32(gx) + cute.Float32(0.5) - cx) * inv_fx
+                v_v = (cute.Float32(gy) + cute.Float32(0.5) - cy) * inv_fy
+                cx_n = (inv_fy * s_y) * dd_x
+                cy_n = (inv_fx * s_x) * dd_y
+                cz_n = -(u_v * cx_n + v_v * cy_n + inv_fxfy * (s_x * s_y))
+                norm = cute.sqrt(cx_n * cx_n + cy_n * cy_n + cz_n * cz_n)
+                inv_n = cute.Float32(1.0) / cute.arch.fmax(norm, cute.Float32(1e-12))
+                ux = cx_n * inv_n
+                uy = cy_n * inv_n
+                uz = cz_n * inv_n
+                nwx = a_v * ux
+                nwy = a_v * uy
+                nwz = a_v * uz
+                n_u = ncx * ux + ncy * uy + ncz * uz
+                ndot = a_v * n_u
+                if norm > cute.Float32(1e-12):
+                    # dL/dN of the unnormalized normal N, then the chain rule to the neighbors.
+                    g_s = neg_wn_scale * a_v * inv_n
+                    g_nx = g_s * (ncx - n_u * ux)
+                    g_ny = g_s * (ncy - n_u * uy)
+                    g_nz = g_s * (ncz - n_u * uz)
+                    g_cx = (g_nx - u_v * g_nz) * inv_fy
+                    g_cy = (g_ny - v_v * g_nz) * inv_fx
+                    g_ss = -inv_fxfy * g_nz
+                    g_sx = g_cy * dd_y + g_ss * s_y
+                    g_sy = g_cx * dd_x + g_ss * s_x
+                    g_dx = g_cx * s_y
+                    g_dy = g_cy * s_x
+                    g_rt = g_sx + g_dx
+                    g_lt = g_sx - g_dx
+                    g_dn = g_sy + g_dy
+                    g_up = g_sy - g_dy
+
+            s_i = ((py + 1) * p_stride + px + 1) * 4
+            s_p[s_i] = g_rt
+            s_p[s_i + 1] = g_lt
+            s_p[s_i + 2] = g_dn
+            s_p[s_i + 3] = g_up
+
+            if cutlass.const_expr(pas == 0):
+                l3 = w_vn_off + lane * 3
+                s_vn[l3] = neg_wn_scale * nwx
+                s_vn[l3 + 1] = neg_wn_scale * nwy
+                s_vn[l3 + 2] = neg_wn_scale * nwz
+                if in_pix:
+                    dist_v = distort[gy * width + gx]
+                    pix_loss = wn_scale * (cute.Float32(1.0) - ndot) + wd_scale * cutlass.select_(
+                        wd_on, dist_v, cute.Float32(0.0)
+                    )
+    cute.arch.sync_threads()
+
     if in_pix:
-        pix = gy * width + gx
-        a_v = alphas[pix]
-        dist_v = distort[pix]
-        nwx = cute.Float32(0.0)
-        nwy = cute.Float32(0.0)
-        nwz = cute.Float32(0.0)
-        if gx > 0 and gx < width - 1 and gy > 0 and gy < height - 1:
-            sx_c = lane + 1
-            row_c = (warp + 1) * d_stride
-            d_up = s_d[warp * d_stride + sx_c]
-            d_dn = s_d[(warp + 2) * d_stride + sx_c]
-            d_lt = s_d[row_c + lane]
-            d_rt = s_d[row_c + lane + 2]
-            dd_y = d_dn - d_up
-            s_y = d_dn + d_up
-            dd_x = d_rt - d_lt
-            s_x = d_rt + d_lt
-            u_v = (cute.Float32(gx) + cute.Float32(0.5) - cx) * inv_fx
-            v_v = (cute.Float32(gy) + cute.Float32(0.5) - cy) * inv_fy
-            cx_n = (inv_fy * s_y) * dd_x
-            cy_n = (inv_fx * s_x) * dd_y
-            cz_n = -(u_v * cx_n + v_v * cy_n + inv_fxfy * (s_x * s_y))
-            n2 = cx_n * cx_n + cy_n * cy_n + cz_n * cz_n
-            norm = cute.sqrt(n2)
-            denom = cutlass.select_(norm > cute.Float32(1e-12), norm, cute.Float32(1e-12))
-            inv_n = a_v / denom
-            nwx = cx_n * inv_n
-            nwy = cy_n * inv_n
-            nwz = cz_n * inv_n
+        pix = (y0 + warp) * width + x0 + lane
+        s_i = ((warp + 1) * p_stride + lane + 1) * 4
+        g_d = (
+            s_p[s_i - 4]
+            + s_p[s_i + 4 + 1]
+            + s_p[s_i - p_stride * 4 + 2]
+            + s_p[s_i + p_stride * 4 + 3]
+        )
+        if cutlass.const_expr(expected):
+            a_v = alphas[pix]
+            g_d = g_d / cute.arch.fmax(a_v, cute.Float32(1e-10))
+            g_a = -g_d * s_d[(warp + 2) * d_stride + lane + 2]
+            va_out[pix] = cutlass.select_(a_v > cute.Float32(1e-10), g_a, cute.Float32(0.0))
+        vd_out[pix] = g_d
 
-        l3 = w_vn_off + lane * 3
-        s_vn[l3] = neg_wn_scale * nwx
-        s_vn[l3 + 1] = neg_wn_scale * nwy
-        s_vn[l3 + 2] = neg_wn_scale * nwz
-
-        p3 = pix * 3
-        ncx = normals_cam[p3]
-        ncy = normals_cam[p3 + 1]
-        ncz = normals_cam[p3 + 2]
-        ndot = ncx * nwx + ncy * nwy + ncz * nwz
-        n_err = cute.Float32(1.0) - ndot
-        pix_loss = wn_scale * cutlass.select_(
-            wn_on, n_err, cute.Float32(0.0)
-        ) + wd_scale * cutlass.select_(wd_on, dist_v, cute.Float32(0.0))
-
-    cute.arch.sync_warp()
     if in_row:
         row_n = cute.min(cutlass.Int32(32), width - x0)
         n_f32 = row_n * 3
-        g_row_base = (gy * width + x0) * 3
+        g_row_base = ((y0 + warp) * width + x0) * 3
         fv_i = lane
         while fv_i < n_f32:
             vn_out[g_row_base + fv_i] = s_vn[w_vn_off + fv_i]
@@ -618,6 +682,8 @@ def _launch_fused_2dgs_geom_loss(
     weights: cute.Tensor,
     out_loss: cute.Tensor,
     out_vn: cute.Tensor,
+    out_vd: cute.Tensor,
+    out_va: cute.Tensor,
     tile_loss: cute.Tensor,
     *,
     height: int,
@@ -625,6 +691,7 @@ def _launch_fused_2dgs_geom_loss(
     gx_tiles: int,
     gy_tiles: int,
     color_stride: cutlass.Constexpr,
+    expected: cutlass.Constexpr,
     inv_hw: float,
 ):
     n_tiles = gx_tiles * gy_tiles
@@ -637,11 +704,14 @@ def _launch_fused_2dgs_geom_loss(
         weights,
         tile_loss,
         out_vn,
+        out_vd,
+        out_va,
         height,
         width,
         gx_tiles,
         gy_tiles,
         color_stride,
+        expected,
         inv_hw,
     ).launch(grid=[n_tiles, 1, 1], block=[256, 1, 1], stream=stream)
     _fixed_order_sum_1d_kernel(tile_loss, out_loss, n_tiles).launch(
@@ -650,19 +720,21 @@ def _launch_fused_2dgs_geom_loss(
 
 
 @functools.lru_cache(maxsize=64)
-def _get_fused_2dgs_geom_loss_call(height: int, width: int, color_stride: int):
+def _get_fused_2dgs_geom_loss_call(height: int, width: int, color_stride: int, expected: bool):
     from cutlass.jax import cutlass_call
 
     gx_tiles = (width + 31) // 32
     gy_tiles = (height + 7) // 8
     n_tiles = gx_tiles * gy_tiles
-    inv_hw = 1.0 / float(max(height * width, 1))
+    n_pix = height * width
     return cutlass_call(
         _launch_fused_2dgs_geom_loss,
         compile_key=_launch_fused_2dgs_geom_loss,
         output_shape_dtype=(
             jax.ShapeDtypeStruct((1,), jnp.float32),
-            jax.ShapeDtypeStruct((height * width * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((n_pix * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((n_pix,), jnp.float32),
+            jax.ShapeDtypeStruct((n_pix if expected else 1,), jnp.float32),
             jax.ShapeDtypeStruct((n_tiles,), jnp.float32),
         ),
         use_static_tensors=True,
@@ -672,113 +744,28 @@ def _get_fused_2dgs_geom_loss_call(height: int, width: int, color_stride: int):
         gx_tiles=gx_tiles,
         gy_tiles=gy_tiles,
         color_stride=color_stride,
-        inv_hw=inv_hw,
+        expected=expected,
+        inv_hw=1.0 / float(max(n_pix, 1)),
     )
 
 
-def _fused_2dgs_geom_loss_cute_impl(
-    raw_colors_1d: chex.Array,
-    alphas_1d: chex.Array,
-    normals_1d: chex.Array,
-    distort_1d: chex.Array,
-    k_1d: chex.Array,
-    weights_1d: chex.Array,
+def fused_2dgs_geom_loss_and_grad_cute(
+    raw_colors: chex.Array,
+    alphas: chex.Array,
+    normals_cam: chex.Array,
+    distort: chex.Array,
+    Ks: chex.Array,
+    weights: chex.Array,
     *,
-    height: int,
-    width: int,
-    color_stride: int,
-) -> tuple[chex.Array, chex.Array]:
-    if height == 0 or width == 0:
-        return jnp.float32(0.0), jnp.zeros((height * width * 3,), dtype=jnp.float32)
-    call = _get_fused_2dgs_geom_loss_call(height, width, color_stride)
-    loss_1, vn_grad, _ = call(raw_colors_1d, alphas_1d, normals_1d, distort_1d, k_1d, weights_1d)
-    return loss_1[0], vn_grad
-
-
-@jax.custom_vjp
-def fused_2dgs_geom_loss_cute(
-    raw_colors: chex.Array,
-    alphas: chex.Array,
-    normals_cam: chex.Array,
-    distort: chex.Array,
-    Ks: chex.Array,
-    w_norm: chex.Array,
-    w_dist: chex.Array,
-) -> chex.Array:
-    """Single-pass CuTe 2DGS camera-space normal consistency + distortion loss."""
-    h_img, w_img = int(alphas.shape[-3]), int(alphas.shape[-2])
-    c_stride = int(raw_colors.shape[-1])
-    weights = jnp.stack([jnp.asarray(w_norm, jnp.float32), jnp.asarray(w_dist, jnp.float32)])
-    loss, _ = _fused_2dgs_geom_loss_cute_impl(
-        jax.lax.stop_gradient(raw_colors).astype(jnp.float32).reshape(-1),
-        jax.lax.stop_gradient(alphas).astype(jnp.float32).reshape(-1),
-        normals_cam.astype(jnp.float32).reshape(-1),
-        distort.astype(jnp.float32).reshape(-1),
-        Ks.astype(jnp.float32).reshape(-1),
-        weights,
-        height=h_img,
-        width=w_img,
-        color_stride=c_stride,
-    )
-    return loss
-
-
-def _fused_2dgs_geom_loss_cute_fwd(
-    raw_colors: chex.Array,
-    alphas: chex.Array,
-    normals_cam: chex.Array,
-    distort: chex.Array,
-    Ks: chex.Array,
-    w_norm: chex.Array,
-    w_dist: chex.Array,
-):
-    h_img, w_img = int(alphas.shape[-3]), int(alphas.shape[-2])
-    c_stride = int(raw_colors.shape[-1])
-    weights = jnp.stack([jnp.asarray(w_norm, jnp.float32), jnp.asarray(w_dist, jnp.float32)])
-    loss, vn_1d = _fused_2dgs_geom_loss_cute_impl(
-        jax.lax.stop_gradient(raw_colors).astype(jnp.float32).reshape(-1),
-        jax.lax.stop_gradient(alphas).astype(jnp.float32).reshape(-1),
-        normals_cam.astype(jnp.float32).reshape(-1),
-        distort.astype(jnp.float32).reshape(-1),
-        Ks.astype(jnp.float32).reshape(-1),
-        weights,
-        height=h_img,
-        width=w_img,
-        color_stride=c_stride,
-    )
-    inv_hw = jnp.float32(1.0 / float(max(h_img * w_img, 1)))
-    wd_s = (
-        jnp.where(
-            jnp.asarray(w_dist, jnp.float32) > 0.0,
-            jnp.asarray(w_dist, jnp.float32),
-            jnp.float32(0.0),
+    expected: bool,
+) -> tuple[chex.Array, chex.Array, chex.Array, chex.Array]:
+    """CuTe version of ``splatax.pallas.fused_loss.fused_2dgs_geom_loss_and_grad_pallas``."""
+    height, width = alphas.shape[-3:-1]
+    call = _get_fused_2dgs_geom_loss_call(height, width, raw_colors.shape[-1], expected)
+    loss_1, vn, vd, va, _ = call(
+        *(
+            x.astype(jnp.float32).reshape(-1)
+            for x in (raw_colors, alphas, normals_cam, distort, Ks, weights)
         )
-        * inv_hw
     )
-    return loss, (
-        vn_1d.reshape(normals_cam.shape),
-        wd_s,
-        distort.shape,
-        raw_colors.shape,
-        alphas.shape,
-        Ks.shape,
-    )
-
-
-def _fused_2dgs_geom_loss_cute_bwd(res, g_loss: chex.Array):
-    vn_grad, wd_s, dst_shape, col_shape, alp_shape, k_shape = res
-    g_f = g_loss.astype(jnp.float32)
-    g_n = vn_grad * g_f
-    g_d = jnp.broadcast_to(wd_s * g_f, dst_shape)
-    return (
-        jnp.broadcast_to(jnp.float32(0.0), col_shape),
-        jnp.broadcast_to(jnp.float32(0.0), alp_shape),
-        g_n,
-        g_d,
-        jnp.broadcast_to(jnp.float32(0.0), k_shape),
-        jnp.float32(0.0),
-        jnp.float32(0.0),
-    )
-
-
-fused_2dgs_geom_loss_cute.defvjp(_fused_2dgs_geom_loss_cute_fwd, _fused_2dgs_geom_loss_cute_bwd)
+    return loss_1[0], vn, vd, va

@@ -33,6 +33,15 @@ def _resolve_cute_available() -> bool:
     return bool(fn())
 
 
+def _gpu_older_than(major: int) -> bool:
+    """Whether the GPU reports a compute capability below ``major``.0."""
+    try:
+        cc = getattr(jax.devices("gpu")[0], "compute_capability", None)
+        return bool(cc) and int(str(cc).split(".")[0]) < major
+    except Exception:
+        return False
+
+
 @functools.cache
 def _cute_available() -> bool:
     if jax.default_backend() != "gpu":
@@ -41,7 +50,8 @@ def _cute_available() -> bool:
         import cutlass.jax  # noqa: F401
     except ImportError:
         return False
-    return True
+    # CuTe DSL compiles for Ampere (sm_80) or newer.
+    return not _gpu_older_than(8)
 
 
 @functools.cache
@@ -54,17 +64,7 @@ def _pallas_available() -> bool:
         return False
     # Mosaic GPU requires Hopper (sm_90a, compute capability >= 9.0) or newer
     # (e.g. Blackwell sm_100a / sm_120a); older NVIDIA GPUs fall back to CuTe DSL.
-    try:
-        devs = jax.devices("gpu")
-        if devs:
-            cc = getattr(devs[0], "compute_capability", None)
-            if cc:
-                parts = tuple(int(p) for p in str(cc).split(".")[:2])
-                if parts < (9, 0):
-                    return False
-    except Exception:
-        pass
-    return True
+    return not _gpu_older_than(9)
 
 
 def _use_pallas(dtype=jnp.float32) -> bool:
@@ -96,11 +96,11 @@ def _require_deterministic_fallback(op: str) -> None:
 
 @functools.cache
 def _warn_cute_missing() -> None:
-    """Say once that this GPU runs pure JAX only because the optional CuTe backend is missing."""
+    """Say once that this GPU runs pure JAX because the CuTe backend is missing or unsupported."""
     warnings.warn(
         "splatax runs its slow pure JAX backend: Pallas Mosaic GPU needs an sm_90 or newer GPU, and "
-        "the CuTe backend for older GPUs needs nvidia-cutlass-dsl. Install the `cute` extra "
-        "(`uv sync --extra cute` or `pip install -e '.[cute]'`).",
+        "the CuTe backend needs an sm_80 or newer GPU and nvidia-cutlass-dsl, which comes with the "
+        "`cute` extra (`uv sync --extra cute` or `pip install -e '.[cute]'`).",
         RuntimeWarning,
         stacklevel=3,
     )
@@ -114,7 +114,7 @@ def _use_cute(dtype=jnp.float32) -> bool:
         if not _resolve_cute_available():
             raise RuntimeError(
                 "SPLATAX_BACKEND=cute requested, but CUDA/CUTLASS is unavailable "
-                "(nvidia-cutlass-dsl comes with the `cute` extra)"
+                "(it needs an sm_80 or newer GPU and nvidia-cutlass-dsl from the `cute` extra)"
             )
         return dtype == jnp.float32
     if backend != "auto":

@@ -974,14 +974,10 @@ def _backward_2dgs_pallas(
                         gmx_pix = v_sig_2d * jnp.float32(FILTER_INV_SQUARE_2DGS) * dx
                         gmy_pix = v_sig_2d * jnp.float32(FILTER_INV_SQUARE_2DGS) * dy
 
+                        gdx_p = grt2_p * m22
+                        gdy_p = grt5_p * m22
                         if absgrad:
-                            v_px = v_hu0 * m20 + v_hu1 * m21 + v_hu2 * m22
-                            v_py = v_hv0 * m20 + v_hv1 * m21 + v_hv2 * m22
-                            gdx_p = jnp.abs(jnp.where(use_3d, jnp.float32(0.0) - v_px, gmx_pix))
-                            gdy_p = jnp.abs(jnp.where(use_3d, jnp.float32(0.0) - v_py, gmy_pix))
-                        else:
-                            gdx_p = m20 * grt0_p + m21 * grt1_p + m22 * grt2_p + gmx_pix
-                            gdy_p = m20 * grt3_p + m21 * grt4_p + m22 * grt5_p + gmy_pix
+                            gdx_p, gdy_p = jnp.abs(gdx_p), jnp.abs(gdy_p)
 
                         pack_vecs = [
                             gmx_pix,

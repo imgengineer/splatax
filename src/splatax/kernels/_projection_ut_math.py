@@ -179,12 +179,9 @@ def _project_cam_pt_cute(
             fy = cam_params[cam_base + 1]
             cx = cam_params[cam_base + 2]
             cy = cam_params[cam_base + 3]
-            u = dx * inv_z * fx + cx
-            v = dy * inv_z * fy + cy
-            if u >= x_lo and u < x_hi and v >= y_lo and v < y_hi:
-                u_out = u
-                v_out = v
-                ok = True
+            u_out = dx * inv_z * fx + cx
+            v_out = dy * inv_z * fy + cy
+            ok = u_out >= x_lo and u_out < x_hi and v_out >= y_lo and v_out < y_hi
 
     elif cutlass.const_expr(cam_mode == _CAM_OPENCV_PINHOLE):
         dx = px_c
@@ -213,22 +210,17 @@ def _project_cam_pt_cute(
             den = one + r2 * (k4 + r2 * (k5 + r2 * k6))
             safe_den = den if cmath.absf(den) > cute.Float32(1e-12) else one
             icd = num / safe_den
+            two = cute.Float32(2.0)
+            ddx = two * p1 * u0 * v0 + p2 * (r2 + two * u0 * u0) + r2 * (s1 + r2 * s2)
+            ddy = p1 * (r2 + two * v0 * v0) + two * p2 * u0 * v0 + r2 * (s3 + r2 * s4)
+            fx = cam_params[cam_base]
+            fy = cam_params[cam_base + 1]
+            cx = cam_params[cam_base + 2]
+            cy = cam_params[cam_base + 3]
+            u_out = (icd * u0 + ddx) * fx + cx
+            v_out = (icd * v0 + ddy) * fy + cy
             if icd > cute.Float32(0.8):
-                two = cute.Float32(2.0)
-                ddx = two * p1 * u0 * v0 + p2 * (r2 + two * u0 * u0) + r2 * (s1 + r2 * s2)
-                ddy = p1 * (r2 + two * v0 * v0) + two * p2 * u0 * v0 + r2 * (s3 + r2 * s4)
-                ud = icd * u0 + ddx
-                vd = icd * v0 + ddy
-                fx = cam_params[cam_base]
-                fy = cam_params[cam_base + 1]
-                cx = cam_params[cam_base + 2]
-                cy = cam_params[cam_base + 3]
-                u = ud * fx + cx
-                v = vd * fy + cy
-                if u >= x_lo and u < x_hi and v >= y_lo and v < y_hi:
-                    u_out = u
-                    v_out = v
-                    ok = True
+                ok = u_out >= x_lo and u_out < x_hi and v_out >= y_lo and v_out < y_hi
 
     elif cutlass.const_expr(cam_mode == _CAM_ORTHO):
         if pz_c > zero:
@@ -251,12 +243,9 @@ def _project_cam_pt_cute(
                 fy = cam_params[cam_base + 1]
                 cx = cam_params[cam_base + 2]
                 cy = cam_params[cam_base + 3]
-                u = ox * fx + cx
-                v = oy * fy + cy
-                if u >= x_lo and u < x_hi and v >= y_lo and v < y_hi:
-                    u_out = u
-                    v_out = v
-                    ok = True
+                u_out = ox * fx + cx
+                v_out = oy * fy + cy
+                ok = u_out >= x_lo and u_out < x_hi and v_out >= y_lo and v_out < y_hi
 
     elif cutlass.const_expr(cam_mode == _CAM_FISHEYE):
         dx = px_c
@@ -268,25 +257,23 @@ def _project_cam_pt_cute(
             r_xy = cute.max(cute.sqrt(dx * dx + dy * dy), eps_f)
             theta_full = cmath.atan2(r_xy, dz)
             max_ang = cam_params[cam_base + 8]
-            if theta_full < max_ang:
-                t2 = theta_full * theta_full
-                k1 = cam_params[cam_base + 4]
-                k2 = cam_params[cam_base + 5]
-                k3 = cam_params[cam_base + 6]
-                k4 = cam_params[cam_base + 7]
-                poly_val = theta_full * (one + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))))
-                delta = poly_val / r_xy
-                if delta > zero:
-                    fx = cam_params[cam_base]
-                    fy = cam_params[cam_base + 1]
-                    cx = cam_params[cam_base + 2]
-                    cy = cam_params[cam_base + 3]
-                    u = delta * dx * fx + cx
-                    v = delta * dy * fy + cy
-                    if u >= x_lo and u < x_hi and v >= y_lo and v < y_hi:
-                        u_out = u
-                        v_out = v
-                        ok = True
+            theta = cute.min(theta_full, max_ang)
+            t2 = theta * theta
+            k1 = cam_params[cam_base + 4]
+            k2 = cam_params[cam_base + 5]
+            k3 = cam_params[cam_base + 6]
+            k4 = cam_params[cam_base + 7]
+            poly_val = theta * (one + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))))
+            delta = poly_val / r_xy
+            if delta > zero:
+                fx = cam_params[cam_base]
+                fy = cam_params[cam_base + 1]
+                cx = cam_params[cam_base + 2]
+                cy = cam_params[cam_base + 3]
+                u_out = delta * dx * fx + cx
+                v_out = delta * dy * fy + cy
+                if theta_full < max_ang:
+                    ok = u_out >= x_lo and u_out < x_hi and v_out >= y_lo and v_out < y_hi
 
     elif cutlass.const_expr(cam_mode == _CAM_FTHETA):
         dx = px_c
@@ -297,61 +284,57 @@ def _project_cam_pt_cute(
         r_xy = cute.max(cute.sqrt(dx * dx + dy * dy), eps_f)
         theta_full = cmath.atan2(r_xy, dz)
         max_ang = extra_params[12]
-        if theta_full < max_ang:
-            a0 = extra_params[6]
-            a1 = extra_params[7]
-            a2 = extra_params[8]
-            a3 = extra_params[9]
-            a4 = extra_params[10]
-            a5 = extra_params[11]
-            delta = a0 + theta_full * (
-                a1 + theta_full * (a2 + theta_full * (a3 + theta_full * (a4 + theta_full * a5)))
-            )
-            if cutlass.const_expr(ftheta_ref_poly == 0):
-                # PIXELDIST_TO_ANGLE: 3-iter Newton inversion starting from a2p(theta)
-                p0 = extra_params[0]
-                p1 = extra_params[1]
-                p2 = extra_params[2]
-                p3 = extra_params[3]
-                p4 = extra_params[4]
-                p5 = extra_params[5]
-                conv = False
-                for _n_it in cutlass.range_constexpr(3):
-                    if not conv:
-                        fv = (
-                            p0
-                            + delta * (p1 + delta * (p2 + delta * (p3 + delta * (p4 + delta * p5))))
-                            - theta_full
+        theta = cute.min(theta_full, max_ang)
+        a0 = extra_params[6]
+        a1 = extra_params[7]
+        a2 = extra_params[8]
+        a3 = extra_params[9]
+        a4 = extra_params[10]
+        a5 = extra_params[11]
+        delta = a0 + theta * (a1 + theta * (a2 + theta * (a3 + theta * (a4 + theta * a5))))
+        if cutlass.const_expr(ftheta_ref_poly == 0):
+            # PIXELDIST_TO_ANGLE: 3-iter Newton inversion starting from a2p(theta)
+            p0 = extra_params[0]
+            p1 = extra_params[1]
+            p2 = extra_params[2]
+            p3 = extra_params[3]
+            p4 = extra_params[4]
+            p5 = extra_params[5]
+            conv = False
+            for _n_it in cutlass.range_constexpr(3):
+                if not conv:
+                    fv = (
+                        p0
+                        + delta * (p1 + delta * (p2 + delta * (p3 + delta * (p4 + delta * p5))))
+                        - theta
+                    )
+                    dfv = p1 + delta * (
+                        cute.Float32(2.0) * p2
+                        + delta
+                        * (
+                            cute.Float32(3.0) * p3
+                            + delta * (cute.Float32(4.0) * p4 + delta * cute.Float32(5.0) * p5)
                         )
-                        dfv = p1 + delta * (
-                            cute.Float32(2.0) * p2
-                            + delta
-                            * (
-                                cute.Float32(3.0) * p3
-                                + delta * (cute.Float32(4.0) * p4 + delta * cute.Float32(5.0) * p5)
-                            )
-                        )
-                        if cmath.absf(dfv) > cute.Float32(1e-12):
-                            step_d = fv / dfv
-                            delta = delta - step_d
-                            if cmath.absf(step_d) < cute.Float32(1e-6):
-                                conv = True
-                        else:
+                    )
+                    if cmath.absf(dfv) > cute.Float32(1e-12):
+                        step_d = fv / dfv
+                        delta = delta - step_d
+                        if cmath.absf(step_d) < cute.Float32(1e-6):
                             conv = True
-            inv_r = one / r_xy
-            ox = delta * dx * inv_r
-            oy = delta * dy * inv_r
-            lin_c = extra_params[13]
-            lin_d = extra_params[14]
-            lin_e = extra_params[15]
-            cx = cam_params[cam_base + 2]
-            cy = cam_params[cam_base + 3]
-            u = lin_c * ox + lin_d * oy + cx
-            v = lin_e * ox + oy + cy
-            if u >= x_lo and u < x_hi and v >= y_lo and v < y_hi:
-                u_out = u
-                v_out = v
-                ok = True
+                    else:
+                        conv = True
+        inv_r = one / r_xy
+        ox = delta * dx * inv_r
+        oy = delta * dy * inv_r
+        lin_c = extra_params[13]
+        lin_d = extra_params[14]
+        lin_e = extra_params[15]
+        cx = cam_params[cam_base + 2]
+        cy = cam_params[cam_base + 3]
+        u_out = lin_c * ox + lin_d * oy + cx
+        v_out = lin_e * ox + oy + cy
+        if theta_full < max_ang:
+            ok = u_out >= x_lo and u_out < x_hi and v_out >= y_lo and v_out < y_hi
 
     elif cutlass.const_expr(cam_mode == _CAM_LIDAR):
         n2 = px_c * px_c + py_c * py_c + pz_c * pz_c
@@ -374,11 +357,10 @@ def _project_cam_pt_cute(
             two_pi = cute.Float32(_TWO_PI)
             az_ok = (rel_az <= h_span + m_az) or (rel_az >= two_pi - m_az)
             el_ok = (rel_el <= v_span + m_el) or (rel_el >= two_pi - m_el)
-            if az_ok and el_ok:
-                s = cute.Float32(ANGLE_TO_PIXEL_SCALING_FACTOR)
-                u_out = az * s
-                v_out = el * s
-                ok = True
+            s = cute.Float32(ANGLE_TO_PIXEL_SCALING_FACTOR)
+            u_out = az * s
+            v_out = el * s
+            ok = az_ok and el_ok
 
     return u_out, v_out, ok
 
@@ -437,5 +419,4 @@ def _relative_time_cute(
         elif cutlass.const_expr(rs_mode == 3):
             if width > 1:
                 tau = (cute.Float32(width) - cmath.ceil(u)) / cute.Float32(width - 1)
-        tau = cute.max(zero, cute.min(one, tau))
     return tau

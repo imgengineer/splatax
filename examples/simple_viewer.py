@@ -198,6 +198,9 @@ def main() -> None:
     parser.add_argument("--ply", type=Path, default=None)
     parser.add_argument("--ckpt", type=Path, default=None)
     parser.add_argument("--scene", type=Path, default=None, help="Optional COLMAP scene dir")
+    parser.add_argument(
+        "--normalize", action="store_true", help="The model was trained with --normalize"
+    )
     parser.add_argument("--mode", choices=["3dgs", "2dgs", "3dgut", "inference"], default="3dgs")
     parser.add_argument("--sh_compression", choices=["none", "32b", "16b"], default="32b")
     parser.add_argument("--host", type=str, default="0.0.0.0")
@@ -206,7 +209,9 @@ def main() -> None:
 
     splats = load_splats(args.ply, args.ckpt)
     renderer = UnifiedViewerRenderer(splats, mode=args.mode, sh_compression=args.sh_compression)
-    init_pos, init_look, init_up, init_fov = initial_view(splats, scene=args.scene)
+    init_pos, init_look, init_up, init_fov = initial_view(
+        splats, scene=args.scene, normalize=args.normalize
+    )
 
     server = viser.ViserServer(host=args.host, port=args.port)
     res_dropdown = server.gui.add_dropdown(

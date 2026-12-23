@@ -46,6 +46,10 @@ SH_C4_4B: float = 1.006230589874905
 #   SPLATAX_BACKEND=jax    : force pure-JAX reference implementation everywhere
 DEFAULT_BACKEND_ENV = "SPLATAX_BACKEND"
 
+# Largest capacity of the tile-Gaussian intersection buffer: its offsets are int32, and it grows
+# in powers of two.
+MAX_ISECTS: int = 1 << 30
+
 
 def get_backend() -> str:
     return os.environ.get(DEFAULT_BACKEND_ENV, "auto").lower()

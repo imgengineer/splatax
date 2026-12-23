@@ -11,9 +11,10 @@ captures.
 Quick Training with ``splatax-train``
 -------------------------------------
 
-``splatax-train`` runs the full compiled :class:`splatax.training.Trainer` with
-quarter-octave capacity bucketing, fused 6-tensor :class:`SelectiveAdam`, exponential
-``means_lr`` decay, optional Orbax checkpoints, and 4-worker Grain streaming:
+``splatax-train`` runs the full compiled :class:`splatax.training.Trainer` with fused
+6-tensor :class:`SelectiveAdam`, exponential ``means_lr`` decay (to ``1.6e-6``, see
+``--means-lr-final``), and 4-worker Grain streaming. Capacity bucketing (``--use-bucketing``) and
+Orbax checkpoints (``--checkpoint-dir``) are optional:
 
 .. code-block:: bash
 
@@ -41,6 +42,17 @@ quarter-octave capacity bucketing, fused 6-tensor :class:`SelectiveAdam`, expone
    uv run splatax-train /path/to/360_v2/garden \
        --factor 4 --normalize --test-every 8 \
        --deterministic --steps 30000 --output results/garden_det.ply
+
+``--strategy mcmc`` also applies the initialization and regularization of 3DGS-MCMC
+(``--init-opacity 0.5 --init-scale 0.1 --opacity-reg 0.01 --scale-reg 0.01``) and adds
+Gaussians up to ``--cap-max`` (default ``1000000``). Options given on the command line take
+precedence. In Python, set these fields of :class:`splatax.training.TrainConfig` yourself, since
+they do not depend on ``strategy``.
+
+With ``--checkpoint-dir``, checkpoints are saved after the steps listed in ``--save-steps``
+(default ``7000``) and after the last step. To resume, repeat the original command and add
+``--resume-from results/garden/ckpts/step_007000``. Resuming fails if ``--normalize`` differs from
+the original command, because the cameras would then not match the Gaussians.
 
 With ``--deterministic``, which ``examples/simple_trainer.py`` also accepts, two runs on the
 same data write bit-identical splats, at the cost of about 8% more GPU time per training step.
@@ -70,10 +82,12 @@ For research prototyping, run ``examples/simple_trainer.py``. Omitting
        --strategy mcmc --normalize --test_every 8 --max_steps 30000 \
        --checkpoint_dir results/garden/ckpts --compress_png
 
-   # Resume from an Orbax checkpoint
+   # Resume from an Orbax checkpoint: the original command plus --resume_from
    uv run python examples/simple_trainer.py \
        --data_dir /path/to/360_v2/garden --resolution 4 \
-       --resume_from results/garden/ckpts/step_007000 --max_steps 30000
+       --strategy mcmc --normalize --test_every 8 --max_steps 30000 \
+       --checkpoint_dir results/garden/ckpts --compress_png \
+       --resume_from results/garden/ckpts/step_007000
 
    # 2DGS standalone script (normal consistency + distortion regularization)
    uv run python examples/simple_trainer_2dgs.py --max_steps 500
@@ -187,7 +201,7 @@ viewer:
 
 .. code-block:: bash
 
-   uv run splatax-view results/garden/splats.ply --scene /path/to/360_v2/garden
+   uv run splatax-view results/garden/splats.ply --scene /path/to/360_v2/garden --normalize
    # Or via the standalone viewer script
    uv run python examples/simple_viewer.py --ply results/garden/splats.ply --mode 3dgs
 

@@ -61,7 +61,8 @@ The returned ``meta`` reports it:
 
 - ``meta["isect_overflow"]``: boolean scalar, ``True`` when intersections were dropped.
 - ``meta["max_isects_required"]``: integer scalar, the ``max_isects`` that holds every
-  intersection of this input on the active backend.
+  intersection of this input on the active backend. The largest supported ``max_isects`` is
+  ``2**30``; the value ``2**30 + 1`` means that this view needs more.
 - ``meta["pair_count"]``: the number of intersections actually rasterized.
 
 ``max_isects`` is a static argument, so recovery requires tracing again with a larger value:

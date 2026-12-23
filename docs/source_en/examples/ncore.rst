@@ -86,5 +86,6 @@ Native Spinning LiDAR Rendering API
        lidar_coeffs=lidar_params_ext,
        with_ut=True,
        with_eval3d=True,
-       render_mode="RGB+ED",
+       packed=False,
+       render_mode="RGB-Ed",  # distance along the ray, for lidar_distance_loss
    )

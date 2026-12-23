@@ -84,6 +84,7 @@ def get_trainer_jit_step(
             float(trainer.cfg.ssim_lambda),
             float(trainer.cfg.opacity_reg),
             float(trainer.cfg.scale_reg),
+            trainer.cfg.normal_loss_depth,
             bool(jax.config.jax_enable_x64),
             visible_only_projection,
             fuse_projection_activations,
@@ -273,7 +274,9 @@ def get_trainer_loss_and_grad(
                 sh_degree=sh_degree,
                 means2d_grad_carrier=args.means2d,
                 gradient_2dgs_carrier=args.gradient_2dgs,
-                render_mode_override="RGB+ED" if depth_m or normal_w or dist_w else "RGB",
+                render_mode_override=(
+                    loss_cfg.geometry_render_mode if depth_m or normal_w or dist_w else "RGB"
+                ),
                 distloss_override=dist_w > 0,
                 max_isects=max_isects,
                 camera_model=camera_model,

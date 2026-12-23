@@ -134,6 +134,7 @@ class TrainConfig:
     opacity_reg: float = 0.0
     scale_reg: float = 0.0
     normal_loss_weight: float = 0.0
+    normal_loss_depth: Literal["expected", "accumulated"] = "expected"
     normal_start_iter: int = 0
     dist_loss_weight: float = 0.0
     dist_start_iter: int = 0
@@ -173,6 +174,9 @@ class TrainConfig:
     adaptive_max_isects: bool = True
     cache_images: bool | Literal["auto"] = False
     num_workers: int = DEFAULT_NUM_WORKERS
+    # Whether the input cameras and points were normalized (None: unknown). Training does not use
+    # it. It is stored in checkpoints, which can then only be resumed in the same frame.
+    normalize: bool | None = None
 
     def _geometry_weights(self, step: int) -> tuple[float, float]:
         """Return the 2DGS weights active at this step on every training path."""

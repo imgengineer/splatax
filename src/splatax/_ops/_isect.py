@@ -10,6 +10,7 @@ from __future__ import annotations
 import jax.numpy as jnp
 from jax import Array
 
+from .._backend_utils import _check_isects, _isect_end_offsets
 from .._impl import (
     _build_sparse_tile_layout,
     _isect_offset_encode,
@@ -120,9 +121,11 @@ def isect_tiles(
     """
     # ``_return_overflow=True`` returns ``(tiles_per_gauss, isect_ids, flatten_ids, pair_count,
     # required, overflow)``: ``required`` is the ``max_isects`` that holds every intersection of
-    # this input on the active backend, ``overflow`` whether the arena in use was smaller.
+    # this input on the active backend (``MAX_ISECTS + 1`` if that is too large), ``overflow``
+    # whether the arena in use was smaller.
     # ``_return_det_perm=True`` appends the ``DetPerm`` row layout for
     # ``rasterize_to_pixels(deterministic=True)``, or ``None`` when the backend has none.
+    _check_isects(max_isects or 0)
     means2d = jnp.asarray(means2d)
     radii = jnp.asarray(radii)
     depths = jnp.asarray(depths)
@@ -280,6 +283,7 @@ def isect_tiles_lidar(
         ``(tiles_per_gauss, isect_ids, flatten_ids)`` as described in :func:`isect_tiles`,
         extended as requested by the internal options.
     """
+    _check_isects(max_isects or 0)
     depths = jnp.asarray(depths)
     if _use_pallas(depths.dtype):
         from ..pallas.lidar import isect_tiles_lidar_pallas
@@ -333,7 +337,10 @@ def isect_tiles_lidar(
     if _return_overflow:
         pair_count = jnp.sum(res[2] >= 0, dtype=jnp.int32).reshape(1)
         # tiles_per_gauss is exact (never truncated) here, so its sum is the required arena.
-        required = jnp.sum(res[0], dtype=jnp.int32).reshape(1)
+        num_tiles = lidar.tiling.n_bins_elevation * lidar.tiling.n_bins_azimuth
+        required = jnp.max(
+            _isect_end_offsets(res[0].reshape(-1), num_tiles), initial=0, keepdims=True
+        )
         return (*res, pair_count, required, required > pair_count)
     if _return_pair_count:
         pair_count = jnp.sum(res[2] >= 0, dtype=jnp.int32).reshape(1)

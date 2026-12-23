@@ -221,6 +221,8 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "prune_opa": 0.05,
         "cap_max": 1_000_000,
         "normal_loss_weight": 0.05,
+        # gsplat's simple_trainer_2dgs.py takes the depth normals from the accumulated depth.
+        "normal_loss_depth": "accumulated",
         "normal_start_iter": 7_000,
         "dist_loss_weight": 0.01,
         "dist_start_iter": 3_000,
@@ -805,6 +807,7 @@ def run_train(
         opacity_reg=float(spec["opacity_reg"]),
         scale_reg=float(spec["scale_reg"]),
         normal_loss_weight=float(spec["normal_loss_weight"]),
+        normal_loss_depth=spec.get("normal_loss_depth", "expected"),
         normal_start_iter=int(spec["normal_start_iter"]),
         dist_loss_weight=float(spec["dist_loss_weight"]),
         dist_start_iter=int(spec["dist_start_iter"]),

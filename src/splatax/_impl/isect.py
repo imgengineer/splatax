@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from .._backend_utils import _check_isects, _isect_end_offsets
 from .._constants import ALPHA_THRESHOLD, bits_for_count
 
 
@@ -142,7 +143,7 @@ def _isect_tiles(
     w_tiles = jnp.maximum(tx_max - tx_min, 0)
     h_tiles = jnp.maximum(ty_max - ty_min, 0)
     aabb_counts = jnp.where(valid, w_tiles * h_tiles, 0)
-    cum = jnp.cumsum(aabb_counts, dtype=jnp.int32)
+    cum = _isect_end_offsets(aabb_counts, num_tiles)
     starts = cum - aabb_counts
 
     is_traced = isinstance(cum, jax.core.Tracer)
@@ -162,7 +163,7 @@ def _isect_tiles(
     elif is_traced:
         alloc = min(m_entries * num_tiles, max(m_entries * 64, 4096))
     else:
-        total = int(cum[-1])
+        total = _check_isects(int(cum[-1]))
         if total == 0:
             return _done(
                 (

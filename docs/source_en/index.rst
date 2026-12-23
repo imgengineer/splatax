@@ -152,6 +152,7 @@ Zero-Copy End-to-End Training with ``Trainer``
        strategy="default",
        sh_degree=3,
        max_steps=30_000,
+       means_lr_final=1.6e-6,  # exponential decay of the position learning rate
        use_bucketing=True,
        cache_images=False,  # 4-worker Grain DataLoader streaming by default
        num_workers=4,

@@ -42,10 +42,12 @@ def color_correct_quadratic(
             mask = mask0[:, c] & _is_unclipped(img_mat[:, c]) & _is_unclipped(ref_mat[:, c])
             ma = jnp.where(mask[:, None], a_mat, 0.0)
             mb = jnp.where(mask, ref_mat[:, c], 0.0)
-            w_c, _, _, _ = jnp.linalg.lstsq(ma, mb, rcond=None)
+            # The default cutoff grows with the number of pixels and drops needed terms.
+            w_c, _, _, _ = jnp.linalg.lstsq(ma, mb, rcond=-1)
             weights.append(w_c)
         w_mat = jnp.stack(weights, axis=-1)
-        img_mat = jnp.clip(a_mat @ w_mat, 0.0, 1.0)
+        # The default precision of a large product on GPUs is TF32, with an error of about 1e-4.
+        img_mat = jnp.clip(jnp.matmul(a_mat, w_mat, precision="highest"), 0.0, 1.0)
     return img_mat.reshape(img.shape)
 
 

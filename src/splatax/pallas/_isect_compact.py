@@ -21,6 +21,7 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
+from .._backend_utils import _hold_isect_offsets
 from ._isect_accutile import _mlir_decode_inline_count
 from ._mgpu import (
     _REF_RO,
@@ -450,7 +451,9 @@ def _gather_scan_counts_pallas(
         pdl_wait=True,
         pdl_launch=True,
     )(counts, order, vc_arr)
-    blk_offs, pair_count = _scan_block_sums_pallas(blk_sum, vc_arr, n_entries, chunk)
+    blk_offs, _ = _scan_block_sums_pallas(blk_sum, vc_arr, n_entries, chunk)
+    blk_offs = _hold_isect_offsets(blk_offs)
+    pair_count = blk_offs[cdiv(vc_arr[0], chunk)]
 
     def scan_active_kernel(cnt_ord_ref, blk_off_ref, vc_ref, end_off_out, s_scan_ref):
         @plgpu.inline_mgpu(

@@ -8,7 +8,7 @@
 使用 ``splatax-train`` 快速训练
 -------------------------------
 
-``splatax-train`` 运行完整的编译版 :class:`splatax.training.Trainer`，内置四分之一倍频容量分桶、融合 6 张量 :class:`SelectiveAdam`、``means_lr`` 指数衰减、可选 Orbax 检查点以及 4 进程 Grain 数据流：
+``splatax-train`` 运行完整的编译版 :class:`splatax.training.Trainer`，内置融合 6 张量 :class:`SelectiveAdam`、``means_lr`` 指数衰减（默认降至 ``1.6e-6``，见 ``--means-lr-final``）与 4 进程 Grain 数据流；容量分桶（``--use-bucketing``）与 Orbax 检查点（``--checkpoint-dir``）为可选项：
 
 .. code-block:: bash
 
@@ -37,6 +37,10 @@
        --factor 4 --normalize --test-every 8 \
        --deterministic --steps 30000 --output results/garden_det.ply
 
+``--strategy mcmc`` 同时采用 3DGS-MCMC 的初始化与正则化设置（``--init-opacity 0.5 --init-scale 0.1 --opacity-reg 0.01 --scale-reg 0.01``），高斯数量最多增长到 ``--cap-max``\ （默认 ``1000000``）；命令行中显式给出的选项优先。在 Python 中需自行设置 :class:`splatax.training.TrainConfig` 的这些字段，它们不随 ``strategy`` 改变。
+
+指定 ``--checkpoint-dir`` 后，会在 ``--save-steps``\ （默认 ``7000``）列出的步数之后以及最后一步之后保存检查点。续训时重复原命令并加上 ``--resume-from results/garden/ckpts/step_007000``。若 ``--normalize`` 与原命令不一致，续训会报错，因为此时相机与高斯不在同一坐标系。
+
 使用 ``--deterministic``\ （``examples/simple_trainer.py`` 同样支持）时，在相同数据上的两次训练输出逐位相同的高斯参数，代价是每个训练步的 GPU 时间增加约 8%。该选项支持 3DGS 训练，包括 ``--pose-opt`` 与 ``--post-processing ppisp``；``--post-processing bilateral_grid`` 暂不支持，``--depth-loss`` 还需设置 ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``。适用范围详见 :ref:`deterministic-gradients`。
 
 独立研究脚本 ``examples/simple_trainer.py``
@@ -59,10 +63,12 @@
        --strategy mcmc --normalize --test_every 8 --max_steps 30000 \
        --checkpoint_dir results/garden/ckpts --compress_png
 
-   # 从 Orbax 检查点恢复训练
+   # 从 Orbax 检查点恢复训练：原命令加上 --resume_from
    uv run python examples/simple_trainer.py \
        --data_dir /path/to/360_v2/garden --resolution 4 \
-       --resume_from results/garden/ckpts/step_007000 --max_steps 30000
+       --strategy mcmc --normalize --test_every 8 --max_steps 30000 \
+       --checkpoint_dir results/garden/ckpts --compress_png \
+       --resume_from results/garden/ckpts/step_007000
 
    # 2DGS 独立训练脚本（含法线一致性与畸变正则）
    uv run python examples/simple_trainer_2dgs.py --max_steps 500
@@ -135,7 +141,7 @@ kernel，不再重新编译（garden ``default``：30k 步由 107 s 降至 89 s�
 
 .. code-block:: bash
 
-   uv run splatax-view results/garden/splats.ply --scene /path/to/360_v2/garden
+   uv run splatax-view results/garden/splats.ply --scene /path/to/360_v2/garden --normalize
    # 或使用独立预览脚本
    uv run python examples/simple_viewer.py --ply results/garden/splats.ply --mode 3dgs
 

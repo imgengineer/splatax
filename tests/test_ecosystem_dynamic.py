@@ -92,6 +92,12 @@ def test_png_compression_roundtrip(tmp_path):
         assert jnp.all(jnp.isfinite(restored[k]))
 
 
+def test_color_correct_quadratic_recovers_a_quadratic_change_at_image_size():
+    img = np.random.default_rng(0).uniform(0.2, 0.8, (400, 500, 3)).astype(np.float32)
+    ref = 0.1 + 0.6 * img + 0.15 * img**2 + 0.05 * img * np.roll(img, 1, axis=-1)
+    np.testing.assert_allclose(color_correct_quadratic(img, ref), ref, atol=1e-4)
+
+
 def test_color_correct_init_utils_and_utils():
     k1 = jax.random.key(92)
     ref = jax.random.uniform(k1, (16, 16, 3), dtype=jnp.float32)

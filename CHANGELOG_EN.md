@@ -8,6 +8,49 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **2DGS densification statistic**: The `default` strategy now densifies 2DGS scenes with the screen-space gradient that gsplat 1.6.0 uses. The previous one was larger, so training added more Gaussians. On Mip-NeRF 360, `2dgs_noreg` now ends with 1.86M Gaussians on average instead of 2.14M (gsplat: 1.85M), and its mean PSNR is 28.95 dB instead of 29.00 dB (gsplat: 29.04 dB).
+- **2DGS normal consistency loss**: Its gradient now also reaches the depth map, as in the official 2DGS implementation and gsplat. Before, it only reached the rendered normals. The depth normals come from the expected depth, as in the official implementation. The new `TrainConfig.normal_loss_depth="accumulated"` uses the accumulated depth, as gsplat does. The `2dgs_reg` configuration of `eval_m360.py` uses it and now reaches a mean PSNR of 28.09 dB instead of 28.70 dB (gsplat: 28.03 dB).
+- **Defaults of `splatax-train` and `examples/simple_trainer.py`**:
+  - `--strategy mcmc` uses the settings of 3DGS-MCMC: initial opacity 0.5, initial scale factor 0.1, and weights of 0.01 for the opacity and scale regularization. It used those of the `default` strategy before. PSNR rises from 32.44 to 33.32 dB on Room and from 29.52 to 29.99 dB on Counter.
+  - The learning rate of the positions decays to 1.6e-6, as in gsplat. It was constant without `--means-lr-final`. With `--strategy default`, PSNR rises from 31.44 to 32.22 dB on Room and from 28.55 to 29.56 dB on Counter, with a third fewer Gaussians. (All four at `--factor 4` after 30k steps. `TrainConfig` itself keeps its defaults.)
+- `splatax-train --resolution` also takes effect together with `--test-every`, `--normalize`, and `--depth-loss`, which used to ignore it. It cannot be combined with `--factor`.
+
+### Added
+- `splatax-train` also saves checkpoints during training, after the steps in `--save-steps` (default 7000). It has the new options `--init-opacity`, `--init-scale`, `--opacity-reg`, `--scale-reg`, and `--cap-max`. `examples/simple_trainer.py` has the same options, spelled with underscores.
+- `splatax-view` and `examples/simple_viewer.py` have the option `--normalize` for models trained with `--normalize`. Without it, the initial view that `--scene` selects is in the wrong coordinate frame and misses most of the scene.
+- `examples/benchmarks/bench_throughput.py --baseline` compares a run with an earlier report and fails if a latency or the peak memory grew by more than `--max-regression-pct` (default 5).
+- `tests/test_gsplat_reference.py` checks every backend against values computed with gsplat 1.6.0: 2DGS images, gradients, densification statistic, and normal loss, and 3DGUT projections and images.
+
+### Fixed
+- **Rendering**
+  - `rasterization` and `rasterization_2dgs` failed with `jax_enable_x64` (float64) in every release so far.
+  - 3DGUT (`with_ut=True`) misplaced Gaussians at the image border and gave some of them radii of thousands of pixels, because sigma points outside the image counted as pixel (0, 0). They now keep their coordinates, as in gsplat. With a rolling shutter, the exposure time of such points is extrapolated, also as in gsplat.
+  - Evaluation, `GaussianInferenceRenderer`, and the viewer could return incomplete images if a view needed more tile-Gaussian intersections than the buffer holds. They now render it again with a larger buffer. `Trainer` also reports overflows that occur between two of its checks.
+  - More than `2**31` intersections, for example with scales that are not activated, wrapped around the counter: the overflow went unnoticed, and the Pallas Mosaic GPU kernels could write outside the buffer. They are now reported as an overflow, and more than `2**30`, the largest supported buffer, raise an error where the full buffer is needed.
+  - 2DGS and 3DGUT views without visible Gaussians failed in pure JAX. They now return the background, which receives its gradient.
+  - A `GaussianInferenceRenderer` mixed old colors with new positions if its scene was replaced by one with as many Gaussians. It now raises an error.
+  - On GPUs older than `sm_80`, such as the T4 and the RTX 20 series, `SPLATAX_BACKEND=auto` selected the CuTe DSL backend, which does not support them. It now uses Pure JAX.
+- **Training and checkpoints**
+  - A training step that fails, for example because the GPU runs out of memory, no longer loses the model. The step can be repeated.
+  - Training a scene without Gaussians raises an error that says so, instead of a `ZeroDivisionError`.
+  - After a bucketed training step, `nnx.state`, `nnx.split`, and `jax.tree` returned empty arrays for the scene without notice. Reading these arrays now raises an error until `Trainer.sync_bucket()` is called.
+  - With pose optimization, post-processing, or depth supervision, the 2DGS regularizers ignored `normal_start_iter` and `dist_start_iter`, and the depth normals were not weighted by alpha.
+  - Splats frozen with `requires_grad=False` lost their values in the compiled training step or at refinement.
+  - Checkpoints are written completely before they replace an existing one, and they also contain the components and signals of the scene and the Adam step counts. Loading a checkpoint that does not match the trainer (strategy, parameters, optimizers, optional modules, or `--normalize`) raises an error and leaves the trainer unchanged. Overwriting refuses directories that contain anything but a checkpoint.
+  - `examples/simple_trainer.py --resume_from` also restores the optimizer of the bilateral grid.
+- **Data and evaluation**
+  - `ColmapParser` scaled images to the size in `cameras.bin` even if the image files are smaller, as in Tanks and Temples. It now uses the size of the files.
+  - Sparse depth supervision ignored the lens distortion of images that are not undistorted.
+  - `color_correct_quadratic` dropped needed terms on images larger than about 256×256, so the color-corrected metrics were far too low.
+  - `eval_m360.py --mode run-configs --no-compilation-cache` did not pass the option on to the training runs.
+  - Timestamps that do not fit into int32 raise an error unless x64 is enabled, and pose interpolation subtracts timestamps before converting them to float32.
+  - `export_splats` failed on empty scenes, and `splatax.distributed` accepted row splits that lose rows.
+
+### Documentation
+- Three examples (custom strategies, image fitting, NCore) failed because they lacked `packed=False`. The LiDAR example of the NCore page now renders `RGB-Ed`, the distance along the ray, which its loss expects.
+- The commands that resume `examples/simple_trainer.py` and view a normalized model are complete.
+
 ## [0.1.7.1] - 2026-12-21
 
 ### Changed

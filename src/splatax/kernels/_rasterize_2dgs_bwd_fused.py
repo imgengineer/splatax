@@ -617,18 +617,8 @@ def _backward_2dgs_fused_kernel(
                                                         gm[7] = gm[7] + px_f * v_hu1 + py_f * v_hv1
                                                         gm[8] = gm[8] + px_f * v_hu2 + py_f * v_hv2
                                                         if cutlass.const_expr(absgrad):
-                                                            pdx = -(
-                                                                v_hu0 * m20
-                                                                + v_hu1 * m21
-                                                                + v_hu2 * m22
-                                                            )
-                                                            pdy = -(
-                                                                v_hv0 * m20
-                                                                + v_hv1 * m21
-                                                                + v_hv2 * m22
-                                                            )
-                                                            g_dx = g_dx + cute.abs(pdx)
-                                                            g_dy = g_dy + cute.abs(pdy)
+                                                            g_dx = g_dx + cute.abs(v_hu2 * m22)
+                                                            g_dy = g_dy + cute.abs(v_hv2 * m22)
                                                     else:
                                                         pmx = (
                                                             v_sigma
@@ -642,9 +632,6 @@ def _backward_2dgs_fused_kernel(
                                                         )
                                                         g_mx = g_mx + pmx
                                                         g_my = g_my + pmy
-                                                        if cutlass.const_expr(absgrad):
-                                                            g_dx = g_dx + cute.abs(pmx)
-                                                            g_dy = g_dy + cute.abs(pmy)
 
                         if cute.arch.vote_any_sync(any_p):
                             warp_hit_mask = warp_hit_mask | bit_k
@@ -778,30 +765,13 @@ def _backward_2dgs_fused_kernel(
                                         h3,
                                     )
                                 else:
-                                    sb_o = (cur_off + lane) * aos_stride
-                                    m20_o = s_aos[sb_o + 6]
-                                    m21_o = s_aos[sb_o + 7]
-                                    m22_o = s_aos[sb_o + 8]
-                                    gm0_v = _sum_4w_field(
-                                        s_wgrad, w0, w1, w2, w3, 3, h0, h1, h2, h3
-                                    )
-                                    gm1_v = _sum_4w_field(
-                                        s_wgrad, w0, w1, w2, w3, 4, h0, h1, h2, h3
-                                    )
-                                    gm2_v = _sum_4w_field(
+                                    m22_o = s_aos[(cur_off + lane) * aos_stride + 8]
+                                    dx_v = m22_o * _sum_4w_field(
                                         s_wgrad, w0, w1, w2, w3, 5, h0, h1, h2, h3
                                     )
-                                    gm3_v = _sum_4w_field(
-                                        s_wgrad, w0, w1, w2, w3, 6, h0, h1, h2, h3
-                                    )
-                                    gm4_v = _sum_4w_field(
-                                        s_wgrad, w0, w1, w2, w3, 7, h0, h1, h2, h3
-                                    )
-                                    gm5_v = _sum_4w_field(
+                                    dy_v = m22_o * _sum_4w_field(
                                         s_wgrad, w0, w1, w2, w3, 8, h0, h1, h2, h3
                                     )
-                                    dx_v = mx_v + gm0_v * m20_o + gm1_v * m21_o + gm2_v * m22_o
-                                    dy_v = my_v + gm3_v * m20_o + gm4_v * m21_o + gm5_v * m22_o
                                     if dx_v != 0.0:
                                         _red_add_gpu(g_densify.iterator + g_out * 2, dx_v)
                                     if dy_v != 0.0:

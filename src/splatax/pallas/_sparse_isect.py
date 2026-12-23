@@ -21,6 +21,7 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
+from .._backend_utils import _check_isects, _isect_end_offsets
 from ._mgpu import (
     _REF_RO,
     _REF_WO,
@@ -382,7 +383,7 @@ def isect_tiles_sparse_pallas(
         offsets_ord = end_offsets_ord - counts_ord
     else:
         counts_ord = counts[order]
-        cum_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
+        cum_ord = _isect_end_offsets(counts_ord, at)
         offsets_ord = cum_ord - counts_ord
         pair_count = cum_ord[-1]
 
@@ -395,7 +396,7 @@ def isect_tiles_sparse_pallas(
     elif is_traced:
         alloc = min(M * at, 4_000_000)
     else:
-        total = int(pair_count)
+        total = _check_isects(int(pair_count))
         if total == 0:
             return jnp.zeros((at + 1,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.int32)
         alloc = _bucket_pairs(total)

@@ -430,8 +430,8 @@ def _rasterize_to_pixels_2dgs(
             v_bg = jnp.zeros_like(bg)
             bg_dot = jnp.zeros((n_imgs, image_height, image_width), dtype=dtype)
 
-        def _alpha_fn(m2d_g, rt_g, opa_g, pxf, pyf):
-            a, _, _ = _eval_2dgs_splat(m2d_g, rt_g, opa_g, pxf, pyf)
+        def _alpha_fn(m2d_g, rt_g, opa_g):
+            a, _, _ = _eval_2dgs_splat(m2d_g, rt_g, opa_g, px_f, py_f)
             return a
 
         init = (
@@ -511,10 +511,10 @@ def _rasterize_to_pixels_2dgs(
                 new_buf_dist = buf_dist
 
             va_term = jnp.where(valid, va_term, 0.0)
-            _, vjp_fn = jax.vjp(_alpha_fn, m2d_g, rt_g, opa_g, px_f, py_f)
-            gm_g, grt_g, gopa_g, gpx_g, gpy_g = vjp_fn(va_term)
-            # Screen-space gradient for densification is -dL/d(px, py)
-            gden_g = jnp.stack([-gpx_g, -gpy_g], axis=-1)
+            _, vjp_fn = jax.vjp(_alpha_fn, m2d_g, rt_g, opa_g)
+            gm_g, grt_g, gopa_g = vjp_fn(va_term)
+            # gsplat's densification statistic. The low-pass branch does not depend on rt.
+            gden_g = grt_g[..., :2, 2] * rt_g[..., 2, 2, None]
             if absgrad:
                 gden_g = jnp.abs(gden_g)
 

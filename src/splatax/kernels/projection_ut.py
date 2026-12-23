@@ -279,13 +279,10 @@ def _proj_ut_general_kernel(
                             lidar_h_ccw,
                             lidar_v_ccw,
                         )
+                        pu[slot] = u_s
+                        pv[slot] = v_s
                         if ok_s:
-                            pu[slot] = u_s
-                            pv[slot] = v_s
                             n_valid_pts += 1
-                        else:
-                            pu[slot] = cute.Float32(0.0)
-                            pv[slot] = cute.Float32(0.0)
                 else:
                     r00 = cute.Float32(1.0) - cute.Float32(2.0) * (y * y + z * z)
                     r01 = cute.Float32(2.0) * (x * y - w * z)
@@ -523,20 +520,13 @@ def _proj_ut_general_kernel(
                                         lidar_v_ccw,
                                     )
                                     last_ok = okn
-                                    if okn:
-                                        u_cur = un
-                                        v_cur = vn
-                                    else:
-                                        rs_done = True
+                                    u_cur = un
+                                    v_cur = vn
                                 rs_it += cutlass.Int32(1)
-                        ok_s = any_ok and last_ok
-                        if ok_s:
-                            pu[s_idx] = u_cur
-                            pv[s_idx] = v_cur
+                        pu[s_idx] = u_cur
+                        pv[s_idx] = v_cur
+                        if any_ok and last_ok:
                             n_valid_pts += 1
-                        else:
-                            pu[s_idx] = cute.Float32(0.0)
-                            pv[s_idx] = cute.Float32(0.0)
 
                 if cutlass.const_expr(require_all_valid):
                     valid = n_valid_pts == 7

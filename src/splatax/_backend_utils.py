@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure Python/JAX helpers shared across the Pallas Mosaic GPU and CuTe DSL backends."""
+"""Pure Python/JAX helpers shared across the backends."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import Array
+
+from ._constants import MAX_ISECTS
 
 
 def _accutile_tsm1(tile_size: int) -> float:
@@ -28,6 +30,35 @@ def _bucket_pairs(n: int) -> int:
     bit = 1 << (n - 1).bit_length()
     half = (bit >> 1) + (bit >> 2)
     return half if n <= half else bit
+
+
+def _check_isects(n: int) -> int:
+    """Return a number of tile-Gaussian intersections, or raise if no buffer can hold them."""
+    if n > MAX_ISECTS:
+        raise ValueError(
+            "More than 2**30 tile-Gaussian intersections are not supported. Most Gaussians of "
+            "such a view cover a large part of the image: check that the scales are activated "
+            "(not log-scales) and that training did not diverge."
+        )
+    return n
+
+
+def _hold_isect_offsets(offsets: Array) -> Array:
+    """Hold int32 prefix sums of tile counts at ``MAX_ISECTS + 1`` once they exceed ``MAX_ISECTS``.
+
+    They would wrap around at ``2**31``, and a negative offset passes every ``slot < capacity``
+    test. No step is long enough to jump over the range that is detected here.
+    """
+    index = jnp.arange(offsets.size, dtype=jnp.int32)
+    above = (offsets < 0) | (offsets > MAX_ISECTS)
+    first = jnp.min(jnp.where(above, index, offsets.size))
+    return jnp.where(index < first, offsets, MAX_ISECTS + 1)
+
+
+def _isect_end_offsets(counts: Array, num_tiles: int) -> Array:
+    """Inclusive int32 prefix sum of the tile counts, held as in :func:`_hold_isect_offsets`."""
+    ends = jnp.cumsum(counts, dtype=jnp.int32)
+    return ends if counts.size * num_tiles <= MAX_ISECTS else _hold_isect_offsets(ends)
 
 
 def _safe_contrib_inputs(

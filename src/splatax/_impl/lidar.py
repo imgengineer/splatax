@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from .._backend_utils import _check_isects, _isect_end_offsets
 from .._constants import ANGLE_TO_PIXEL_SCALING_FACTOR, bits_for_count
 from .._lidar import (
     RowOffsetStructuredSpinningLidarModelParametersExt,
@@ -193,7 +194,7 @@ def _isect_tiles_lidar(
     tile_hit = el_mask[:, :, None] & az_mask[:, None, :]  # [M, n_el, n_az]
     tile_hit_flat = tile_hit.reshape(m_entries, num_tiles)
     tiles_per_gauss = jnp.sum(tile_hit_flat.astype(jnp.int32), axis=-1)
-    cum = jnp.cumsum(tiles_per_gauss, dtype=jnp.int32)
+    cum = _isect_end_offsets(tiles_per_gauss, num_tiles)
     starts = cum - tiles_per_gauss
 
     is_padded = max_isects is not None
@@ -202,7 +203,7 @@ def _isect_tiles_lidar(
             alloc = min(m_entries * num_tiles, max(m_entries * 64, 4096))
             is_padded = True
         else:
-            total = int(cum[-1])
+            total = _check_isects(int(cum[-1]))
             if total == 0:
                 return (
                     tiles_per_gauss.reshape(orig_shape),

@@ -181,8 +181,10 @@ def main(argv: list[str] | None = None) -> None:
     the positional argument, builds a :class:`~splatax.training.TrainConfig` from the options
     and calls :func:`~splatax.training.train`. The trained splats are written as PLY to
     ``--output`` (``splats.ply`` by default). With ``--checkpoint-dir``, a checkpoint is saved
-    after the last step; with ``--test-every N``, every ``N``-th view is held out and evaluated
-    after the last step. ``splatax-train --help`` lists all options.
+    after each step in ``--save-steps`` (7000 by default) and after the last step; with
+    ``--test-every N``, every ``N``-th view is held out and evaluated after the last step.
+    ``--strategy mcmc`` also selects the initialization and the regularization of 3DGS-MCMC.
+    ``splatax-train --help`` lists all options.
     """
     parser = argparse.ArgumentParser(description="Train 3DGS/2DGS/3DGUT with splatax")
     parser.add_argument("scene", type=Path, help="COLMAP scene directory")
@@ -206,7 +208,40 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--steps", type=int, default=30_000)
     parser.add_argument("--mode", choices=("3dgs", "2dgs", "3dgut"), default="3dgs")
     parser.add_argument("--strategy", choices=("default", "mcmc"), default="default")
-    parser.add_argument("--means-lr-final", type=float, default=None)
+    parser.add_argument(
+        "--init-opacity", type=float, default=0.1, help="Default: 0.1, with --strategy mcmc 0.5"
+    )
+    parser.add_argument(
+        "--init-scale",
+        type=float,
+        default=1.0,
+        help="Factor on the initial scales (default: 1.0, with --strategy mcmc 0.1)",
+    )
+    parser.add_argument(
+        "--opacity-reg",
+        type=float,
+        default=0.0,
+        help="Weight of the opacity regularization (default: 0, with --strategy mcmc 0.01)",
+    )
+    parser.add_argument(
+        "--scale-reg",
+        type=float,
+        default=0.0,
+        help="Weight of the scale regularization (default: 0, with --strategy mcmc 0.01)",
+    )
+    parser.add_argument(
+        "--cap-max",
+        type=int,
+        default=1_000_000,
+        help="Maximum number of Gaussians with --strategy mcmc (default: 1000000)",
+    )
+    parser.add_argument(
+        "--means-lr-final",
+        type=float,
+        default=1.6e-6,
+        help="Learning rate of the positions at the last step, after an exponential decay from "
+        "1.6e-4 (default: 1.6e-6)",
+    )
     parser.add_argument(
         "--shN-moment-dtype",
         dest="shN_moment_dtype",
@@ -337,6 +372,14 @@ def main(argv: list[str] | None = None) -> None:
         help="Number of Grain DataLoader worker processes when streaming from disk (default: 4)",
     )
     parser.add_argument("--checkpoint-dir", type=Path, default=None)
+    parser.add_argument(
+        "--save-steps",
+        type=int,
+        nargs="*",
+        default=[7000],
+        help="Steps after which to save a checkpoint to --checkpoint-dir, in addition to the "
+        "last step (default: 7000)",
+    )
     parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=Path("splats.ply"))
     parser.add_argument(
@@ -346,6 +389,10 @@ def main(argv: list[str] | None = None) -> None:
         "enable_compilation_cache; SPLATAX_COMPILATION_CACHE=0 does the same)",
     )
     args = parser.parse_args(argv)
+    if args.strategy == "mcmc":
+        # The settings of 3DGS-MCMC. Options given on the command line take precedence.
+        parser.set_defaults(init_opacity=0.5, init_scale=0.1, opacity_reg=0.01, scale_reg=0.01)
+        args = parser.parse_args(argv)
     if not args.no_compilation_cache:
         from ..utils import enable_compilation_cache
 
@@ -396,6 +443,11 @@ def main(argv: list[str] | None = None) -> None:
         max_steps=args.steps,
         mode=args.mode,
         strategy=args.strategy,
+        init_opacity=args.init_opacity,
+        init_scale=args.init_scale,
+        opacity_reg=args.opacity_reg,
+        scale_reg=args.scale_reg,
+        cap_max=args.cap_max,
         means_lr_final=args.means_lr_final,
         shN_moment_dtype=args.shN_moment_dtype,
         shn_active_ratio=args.shn_active_ratio,
@@ -417,8 +469,9 @@ def main(argv: list[str] | None = None) -> None:
         deterministic=args.deterministic,
         cache_images=parse_cache_images_arg(args.cache_images),
         num_workers=args.num_workers,
+        normalize=args.normalize,
     )
-    save_steps = (args.steps,) if args.checkpoint_dir is not None else ()
+    save_steps = (*args.save_steps, args.steps) if args.checkpoint_dir is not None else ()
     eval_steps = (args.steps,) if val_frames else ()
     _trainer_mod.train(
         frames,

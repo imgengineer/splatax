@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -34,6 +35,7 @@ class LossConfig:
     bilateral_grid_tv_weight: float = 0.0
     ppisp_reg_weight: float = 0.0
     ppisp_cfg: PPISPConfig | None = None
+    normal_loss_depth: Literal["expected", "accumulated"] = "expected"
 
     @classmethod
     def from_trainer(cls, trainer: Any) -> LossConfig:
@@ -48,7 +50,13 @@ class LossConfig:
             bilateral_grid_tv_weight=cfg.bilateral_grid_tv_weight,
             ppisp_reg_weight=cfg.ppisp_reg_weight,
             ppisp_cfg=trainer.ppisp.config if trainer.ppisp is not None else None,
+            normal_loss_depth=cfg.normal_loss_depth,
         )
+
+    @property
+    def geometry_render_mode(self) -> str:
+        """2DGS render mode whose depth gives the normals of the normal loss."""
+        return "RGB+ED" if self.normal_loss_depth == "expected" else "RGB+D"
 
 
 def _weighted_term(weight: float | Array, term: Array) -> Array:
@@ -57,6 +65,56 @@ def _weighted_term(weight: float | Array, term: Array) -> Array:
     # A disabled term may be non-finite. Mask both factors for dynamic JIT weights.
     enabled = weight > 0
     return jnp.where(enabled, weight, 0.0) * jnp.where(enabled, term, 0.0)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7))
+def fused_geometry_loss(
+    raw_colors: Array,
+    alphas: Array,
+    normals: Array,
+    distort: Array,
+    Ks: Array,
+    weights: Array,
+    expected: bool,
+    backend: str,
+) -> Array:
+    """2DGS normal consistency + distortion loss of one image in a single kernel.
+
+    Channel 3 of ``raw_colors`` is the accumulated depth. The depth normals come from it, divided
+    by ``alphas`` if ``expected``. ``weights`` holds the normal and the distortion weight.
+    """
+    return _fused_geometry_loss_fwd(
+        raw_colors, alphas, normals, distort, Ks, weights, expected, backend
+    )[0]
+
+
+def _fused_geometry_loss_fwd(
+    raw_colors, alphas, normals, distort, Ks, weights, expected: bool, backend: str
+):
+    if backend == "cute":
+        from ..kernels.fused_loss import fused_2dgs_geom_loss_and_grad_cute as kernel
+    else:
+        from ..pallas.fused_loss import fused_2dgs_geom_loss_and_grad_pallas as kernel
+    loss, g_normals, g_depth, g_alphas = kernel(
+        raw_colors, alphas, normals, distort, Ks, weights, expected=expected
+    )
+    no_pad = [(0, 0)] * (raw_colors.ndim - 1)
+    return loss, (
+        jnp.pad(g_depth.reshape(alphas.shape), [*no_pad, (3, raw_colors.shape[-1] - 4)]),
+        g_alphas.reshape(alphas.shape) if expected else None,
+        g_normals.reshape(normals.shape),
+        jnp.full(distort.shape, jnp.maximum(weights[1], 0.0) / alphas.size),
+        None,
+        None,
+    )
+
+
+def _fused_geometry_loss_bwd(expected: bool, backend: str, grads, g: Array):
+    del expected, backend
+    return jax.tree.map(lambda x: x * g, grads)
+
+
+fused_geometry_loss.defvjp(_fused_geometry_loss_fwd, _fused_geometry_loss_bwd)
 
 
 def image_loss(
@@ -85,23 +143,23 @@ def image_loss(
     if geometry_weights is not None:
         normal_w, dist_w = geometry_weights
         if geometry_backend is not None:
-            if geometry_backend == "cute":
-                from ..kernels.fused_loss import fused_2dgs_geom_loss_cute as geom_loss
-            else:
-                from ..pallas.fused_loss import fused_2dgs_geom_loss_pallas as geom_loss
-            loss = loss + geom_loss(
-                jax.lax.stop_gradient(out[0]),
-                jax.lax.stop_gradient(out[1]),
+            # The alpha that weights the depth normals is a constant, so alpha only has a gradient
+            # where the expected depth divides by it.
+            expected = cfg.normal_loss_depth == "expected"
+            loss = loss + fused_geometry_loss(
+                out[0],
+                out[1] if expected else jax.lax.stop_gradient(out[1]),
                 out[2],
                 out[4],
                 batch.Ks,
-                jnp.float32(normal_w),
-                jnp.float32(dist_w),
+                jnp.stack([jnp.float32(normal_w), jnp.float32(dist_w)]),
+                expected,
+                geometry_backend,
             )
         else:
             if out[3] is not None:
                 alpha = out[1][0] if out[3].ndim == 3 else out[1]
-                n_depth = jax.lax.stop_gradient(out[3] * alpha)
+                n_depth = out[3] * jax.lax.stop_gradient(alpha)
                 n_dot = jnp.sum(out[2] * n_depth, axis=-1)
                 loss = loss + _weighted_term(normal_w, jnp.mean(1.0 - n_dot))
             if out[4] is not None:

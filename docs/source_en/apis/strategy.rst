@@ -48,6 +48,7 @@ Training Loop Pattern
                width=width,
                height=height,
                sh_degree=3,
+               packed=False,
                means2d_grad_carrier=c_m2d,
            )
            return jnp.mean(jnp.abs(renders - target_rgb)), info

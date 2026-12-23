@@ -492,8 +492,8 @@ def _proj_ut_general_pallas(
                                         margin_factor,
                                         **proj_kw,
                                     )
-                                    pu.append(arith.select(ok_s, u_s, c0_f))
-                                    pv.append(arith.select(ok_s, v_s, c0_f))
+                                    pu.append(u_s)
+                                    pv.append(v_s)
                                     n_valid_pts = arith.addi(n_valid_pts, arith.extui(i32, ok_s))
                             else:
                                 init_args = [c0_f] * 14 + [c0_i32]
@@ -538,8 +538,6 @@ def _proj_ut_general_pallas(
                                         margin_factor,
                                         **proj_kw,
                                     )
-                                    u_v = arith.select(ok_s, u_s, c0_f)
-                                    v_v = arith.select(ok_s, v_s, c0_f)
                                     nxt_pu: list[ir.Value] = []
                                     nxt_pv: list[ir.Value] = []
                                     for k_s in range(7):
@@ -548,8 +546,8 @@ def _proj_ut_general_pallas(
                                             s_iv,
                                             arith.constant(idx_ty, k_s),
                                         )
-                                        nxt_pu.append(arith.select(eq_k, u_v, cur_pu[k_s]))
-                                        nxt_pv.append(arith.select(eq_k, v_v, cur_pv[k_s]))
+                                        nxt_pu.append(arith.select(eq_k, u_s, cur_pu[k_s]))
+                                        nxt_pv.append(arith.select(eq_k, v_s, cur_pv[k_s]))
                                     nxt_nv = arith.addi(cur_nv, arith.extui(i32, ok_s))
                                     scf.yield_([*nxt_pu, *nxt_pv, nxt_nv])
                                 pu = list(for_s.results[:7])
@@ -762,10 +760,7 @@ def _proj_ut_general_pallas(
                                                 margin_factor,
                                                 **proj_kw,
                                             )
-                                            nu = arith.select(okn, un, w_u)
-                                            nv = arith.select(okn, vn, w_v)
-                                            ndone = arith.xori(okn, c1_i1)
-                                            scf.yield_([ndone, nu, nv, tau, okn])
+                                            scf.yield_([c0_i1, un, vn, tau, okn])
                                         scf.YieldOp(
                                             [
                                                 arith.addi(w_it, c1_i32),
@@ -776,16 +771,9 @@ def _proj_ut_general_pallas(
                                                 if_ct.results[4],
                                             ]
                                         )
-                                    ok_f = wh.results[5]
-                                    scf.yield_(
-                                        [
-                                            arith.select(ok_f, wh.results[2], c0_f),
-                                            arith.select(ok_f, wh.results[3], c0_f),
-                                            ok_f,
-                                        ]
-                                    )
+                                    scf.yield_([wh.results[2], wh.results[3], wh.results[5]])
                                 with ir.InsertionPoint(if_any.else_block):
-                                    scf.yield_([c0_f, c0_f, c0_i1])
+                                    scf.yield_([u_init, v_init, c0_i1])
 
                                 u_v, v_v, ok_s = (
                                     if_any.results[0],

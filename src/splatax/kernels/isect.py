@@ -15,6 +15,8 @@ from jax import Array
 from .._backend_utils import (
     _accutile_tsm1,
     _bucket_pairs,
+    _check_isects,
+    _isect_end_offsets,
 )
 from .._constants import bits_for_count
 from ._isect_kernels import (
@@ -469,14 +471,14 @@ def isect_tiles_cute(
             (dep_1d, jnp.arange(n_entries, dtype=jnp.int32)), num_keys=1, is_stable=True
         )
         counts_ord = counts[order]
-        end_offsets_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
+        end_offsets_ord = _isect_end_offsets(counts_ord, tile_width * tile_height)
         pair_count = end_offsets_ord[-1]
         vis_count_arg = jnp.zeros((1,), dtype=jnp.int32)
         has_vis_count = False
     else:
         order = jnp.zeros((1,), dtype=jnp.int32)
         counts_ord = counts
-        end_offsets_ord = jnp.cumsum(counts_ord, dtype=jnp.int32)
+        end_offsets_ord = _isect_end_offsets(counts_ord, tile_width * tile_height)
         pair_count = end_offsets_ord[-1]
         vis_count_arg = jnp.zeros((1,), dtype=jnp.int32)
         has_vis_count = False
@@ -491,7 +493,7 @@ def isect_tiles_cute(
             )
             is_padded = True
         else:
-            total_isects = int(pair_count)
+            total_isects = _check_isects(int(pair_count))
             if total_isects == 0:
                 res_zero = (
                     _plain_counts().reshape(orig_shape),

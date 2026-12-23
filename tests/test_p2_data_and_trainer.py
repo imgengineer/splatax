@@ -191,6 +191,22 @@ def test_colmap_sparse_depths_use_native_camera(tmp_path: Path, model, params, x
     np.testing.assert_array_equal(depths, [2])
 
 
+@pytest.mark.parametrize("factor,size,focal", [(1, (100, 50), 90.0), (2, (50, 25), 45.0)])
+def test_colmap_parser_uses_the_size_of_the_image_files(tmp_path: Path, factor, size, focal):
+    # Tanks and Temples: the reconstruction was computed on images of twice the size.
+    _write_colmap_binary_scene(
+        tmp_path,
+        [(1, 1, 200, 100, (180, 180, 100, 50))],
+        [(1, (1, 0, 0, 0), (0, 0, 0), 1, "frame.png")],
+        [(1, (0, 0, 2), (10, 20, 30), [(1, 0)])],
+    )
+    _write_dummy_rgb(tmp_path / "images" / "frame.png", 100, 50)
+    parser = ColmapParser(tmp_path, factor=factor)
+    assert parser.imsize_dict[1] == size
+    np.testing.assert_allclose(parser.Ks_dict[1][:2, :2], np.diag([focal, focal]))
+    assert ColmapDataset(parser, split="all").to_frames()[0].load_rgb().shape[:2] == size[::-1]
+
+
 def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
     scene_dir = bench_dataset.build_synthetic_colmap_scene(
         tmp_path / "syn", num_views=12, width=48, height=48, num_gt_splats=40, seed=5
@@ -239,6 +255,69 @@ def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
     assert run.call_args.kwargs["val_frames"][0].camera.width == 24
     np.testing.assert_allclose(resized.camera.K[:2], frames[0].camera.K[:2] / 2)
     np.testing.assert_allclose(resized.depth_points, frames[0].depth_points / 2)
+
+
+def test_train_command_saves_steps_and_resumes_in_the_same_frame(tmp_path: Path):
+    from splatax.training import trainer
+
+    scene = bench_dataset.build_synthetic_colmap_scene(
+        tmp_path / "syn", num_views=4, width=32, height=32, num_gt_splats=16, seed=5
+    )
+    ckpts = tmp_path / "ckpts"
+    common = [str(scene), "--checkpoint-dir", str(ckpts), "--output", str(tmp_path / "out.ply")]
+    common += ["--num-workers", "0", "--no-compilation-cache"]
+    trainer.main([*common, "--normalize", "--steps", "3", "--save-steps", "1", "2"])
+    assert sorted(p.name for p in ckpts.iterdir()) == ["step_000001", "step_000002", "step_000003"]
+
+    # Without --normalize the cameras are in another frame than the Gaussians of the checkpoint.
+    resume = ["--resume-from", str(ckpts / "step_000001"), "--steps", "4"]
+    with pytest.raises(ValueError, match="normalize"):
+        trainer.main([*common, *resume])
+    assert not (ckpts / "step_000004").exists()
+    trainer.main([*common, *resume, "--normalize"])
+    assert load_checkpoint(ckpts / "step_000004")["step"] == 3
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], (0.1, 1.0, 0.0, 0.0)),
+        (["--strategy", "mcmc"], (0.5, 0.1, 0.01, 0.01)),
+        (["--init-scale", "0.7", "--strategy", "mcmc"], (0.5, 0.7, 0.01, 0.01)),
+    ],
+)
+def test_train_command_uses_the_settings_of_the_strategy(tmp_path: Path, options, expected):
+    from splatax.training import trainer
+
+    with (
+        patch.object(trainer, "load_colmap_images"),
+        patch.object(trainer, "load_colmap_points", return_value=(None, None)),
+        patch.object(trainer, "train") as run,
+    ):
+        trainer.main([str(tmp_path), "--no-compilation-cache", "--cap-max", "5000", *options])
+    cfg = run.call_args.args[3]
+    assert (cfg.init_opacity, cfg.init_scale, cfg.opacity_reg, cfg.scale_reg) == expected
+    assert cfg.cap_max == 5000 and cfg.means_lr_final == 1.6e-6
+
+
+def test_view_command_starts_at_the_first_camera_of_a_normalized_model(tmp_path: Path):
+    from splatax import viewer
+
+    scene = bench_dataset.build_synthetic_colmap_scene(
+        tmp_path / "syn", num_views=4, width=32, height=32, num_gt_splats=16, seed=5
+    )
+    parser = ColmapParser(scene, normalize=True)
+    with (
+        patch.object(viewer, "load_ply_to_splats", return_value={"means": parser.points}),
+        patch.object(viewer, "SplatViewRenderer"),
+        patch.object(viewer.viser, "ViserServer"),
+        patch.object(viewer, "Viewer") as view,
+    ):
+        viewer.main(["model.ply", "--scene", str(scene), "--normalize"])
+    position, look_at, _, _ = view.call_args.args[2]
+    np.testing.assert_allclose(position, parser.camtoworlds[0][:3, 3], atol=1e-5)
+    direction = (look_at - position) / np.linalg.norm(look_at - position)
+    np.testing.assert_allclose(direction, parser.camtoworlds[0][:3, 2], atol=1e-5)
 
 
 def test_endonerf_parser_dataset_and_dynamic_surgical_trainer(tmp_path: Path):

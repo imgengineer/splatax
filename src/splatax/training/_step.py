@@ -118,7 +118,7 @@ def build_compiled_train_step(
     if depth_m > 0:
         render_mode_override: str | None = "RGB+ED"
     elif is_2dgs:
-        render_mode_override = "RGB+ED" if need_2d_geom else "RGB"
+        render_mode_override = loss_cfg.geometry_render_mode if need_2d_geom else "RGB"
     else:
         render_mode_override = None
 

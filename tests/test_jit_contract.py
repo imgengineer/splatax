@@ -19,10 +19,12 @@ from splatax import (
     SpinningDirection,
     compute_lidar_angles_to_columns_map,
     compute_lidar_tiling,
+    isect_tiles,
     rasterization,
     rasterization_2dgs,
 )
 from splatax._ops import _cute_available, _pallas_available
+from splatax._rendering_tiles import _render_with_retry
 from splatax.data import ColmapCamera
 from splatax.experimental.render import (
     GaussianInferenceRenderer,
@@ -162,6 +164,63 @@ def test_explicit_max_isects_overflow_is_reported_eagerly(monkeypatch, backend):
     assert int(meta_small["max_isects_required"]) == required
     _, _, meta_fit = _render_fn("3dgs", max_isects=required)(**scene)
     assert not bool(meta_fit["isect_overflow"])
+
+
+def _full_screen_isects(n: int, width: int, height: int, *, ellipse: bool, max_isects: int | None):
+    """Intersections of ``n`` Gaussians that all cover the whole image; the last is the nearest."""
+    return isect_tiles(
+        jnp.broadcast_to(jnp.array([width / 2, height / 2]), (1, n, 2)),
+        jnp.full((1, n, 2), 3 * width, dtype=jnp.int32),
+        jnp.arange(n, 0, -1, dtype=jnp.float32)[None],
+        16,
+        width // 16,
+        -(-height // 16),
+        conics=jnp.broadcast_to(jnp.array([1e-8, 0.0, 1e-8]), (1, n, 3)) if ellipse else None,
+        opacities=jnp.full((1, n), 0.9) if ellipse else None,
+        max_isects=max_isects,
+        _return_overflow=True,
+    )
+
+
+# Above 2**30, 2**31, 2**32 and 2 * 2**32 intersections, the last on the kernels for large scenes.
+@pytest.mark.parametrize("backend", _available_backends())
+@pytest.mark.parametrize("ellipse", [False, True])
+@pytest.mark.parametrize(
+    "n, width, height",
+    [(33_141, 3840, 2160), (66_283, 3840, 2160), (132_565, 3840, 2160), (1_060_000, 1920, 1080)],
+)
+def test_more_intersections_than_int32_holds_are_an_overflow(
+    monkeypatch, backend, ellipse, n, width, height
+):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    max_isects = 40_000
+    _, ids, gaussians, count, required, overflow = _full_screen_isects(
+        n, width, height, ellipse=ellipse, max_isects=max_isects
+    )
+    num_tiles = (width // 16) * -(-height // 16)
+    assert bool(overflow[0]) and int(required[0]) == 2**30 + 1
+    # The buffer is filled as in any other overflow: each entry is a different pair.
+    assert int(count[0]) == max_isects
+    pairs = np.stack([np.asarray(ids), np.asarray(gaussians)], axis=1)
+    assert pairs.min() >= 0 and pairs[:, 0].max() < num_tiles and pairs[:, 1].max() < n
+    assert len(np.unique(pairs, axis=0)) == max_isects
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_more_intersections_than_the_largest_buffer_raise(monkeypatch, backend):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    n, size = 530_000, (1920, 1080)  # 2**32 + 29,832,704 intersections
+
+    def render(max_isects):
+        out = _full_screen_isects(n, *size, ellipse=False, max_isects=max_isects)
+        return out[2], out[4][0], out[5][0]
+
+    with pytest.raises(ValueError, match="2\\*\\*30 tile-Gaussian intersections"):
+        render(None)  # exact size
+    with pytest.raises(ValueError, match="2\\*\\*30 tile-Gaussian intersections"):
+        _render_with_retry(render, max_isects=1 << 20)
+    with pytest.raises(ValueError, match="2\\*\\*30 tile-Gaussian intersections"):
+        _huge_trainer(4)._note_isect_stat(np.array([2**30 + 1, 1]), None, n * 120 * 68)
 
 
 @pytest.mark.parametrize("backend", _available_backends())

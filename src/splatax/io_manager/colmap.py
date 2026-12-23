@@ -776,13 +776,15 @@ class ColmapParser:
             int, tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]] | None
         ] = {}
 
-        # Match actual on-disk image dimensions if pre-downsampled images differ from `width/factor`.
+        # Match actual on-disk image dimensions if they differ from `width/factor`: pre-downsampled
+        # images, or a reconstruction of resized images (2x in Tanks and Temples).
         with Image.open(image_paths[0]) as probe:
             actual_w, actual_h = probe.size
+        if img_root == self.data_dir / "images":
+            actual_w, actual_h = max(1, round(actual_w / factor)), max(1, round(actual_h / factor))
         ref_cam = cameras[camera_ids[0]]
-        using_pre_downsampled = img_root != (self.data_dir / "images")
-        s_w = (actual_w / ref_cam.width) if using_pre_downsampled else 1.0
-        s_h = (actual_h / ref_cam.height) if using_pre_downsampled else 1.0
+        s_w = actual_w / ref_cam.width
+        s_h = actual_h / ref_cam.height
 
         for cid, cam in cameras.items():
             w = max(1, round(cam.width * s_w))

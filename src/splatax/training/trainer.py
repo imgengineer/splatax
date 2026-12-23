@@ -19,6 +19,8 @@ import optax
 from flax import nnx
 from jax import Array
 
+from .._backend_utils import _check_isects
+from .._constants import MAX_ISECTS
 from .._ops import _use_pallas
 from ..data import Frame
 from ..io_manager.colmap import (
@@ -160,6 +162,13 @@ class Trainer:
             raise ValueError(
                 f"tile_bwd_keep_ratio must be in (0, 1], got {self.cfg.tile_bwd_keep_ratio!r}"
             )
+        if self.cfg.normal_loss_depth not in ("expected", "accumulated"):
+            raise ValueError(
+                "normal_loss_depth must be 'expected' or 'accumulated', "
+                f"got {self.cfg.normal_loss_depth!r}"
+            )
+        if self.cfg.normal_loss_depth == "accumulated" and self.cfg.depth_loss:
+            raise ValueError("depth_loss=True requires normal_loss_depth='expected'")
         if self.cfg.grow_budget_max is not None and int(self.cfg.grow_budget_max) < 1:
             raise ValueError(f"grow_budget_max must be >= 1, got {self.cfg.grow_budget_max!r}")
         if int(self.cfg.post_prune_every) < 0 or int(self.cfg.post_prune_stop_iter) < 0:
@@ -295,8 +304,7 @@ class Trainer:
         self._lpips_fn: LPIPS | None = None
         self._max_isects_cap: int = 0
         self._max_isects_demand: int = 0
-        self._empty_isects = jnp.zeros((3,), dtype=jnp.int32)
-        self._pending_isects = self._empty_isects
+        self._pending_isects: Array | None = None
         if self.cfg.use_bucketing:
             self._attach_bucket_hooks()
 
@@ -450,8 +458,16 @@ class Trainer:
 
         Reading a hooked parameter, an optimizer state or ``strategy_state`` flushes the bucket
         first, so these arrays are not read again. Kept, they are a second copy of every parameter
-        and Adam moment on the device.
+        and Adam moment on the device. The placeholders are deleted arrays, so that a read without
+        the hooks (``nnx.state``, ``jax.tree``) raises instead of returning an empty model.
         """
+
+        def placeholder(x: Array) -> Array:
+            # Not x.delete(): the caller may still hold x.
+            empty = x[:0]
+            empty.delete()
+            return empty
+
         self._syncing_bucket = True
         try:
             for name, opt in self.optimizers.items():
@@ -459,12 +475,12 @@ class Trainer:
                 if name not in self.scene.splats or id(p) not in self._hooked_param_ids:
                     continue
                 st = opt.state[opt._param_key(p)]
-                st["exp_avg"] = st["exp_avg"][:0]
-                st["exp_avg_sq"] = st["exp_avg_sq"][:0]
-                p.set_raw_value(p.get_raw_value()[:0])
+                st["exp_avg"] = placeholder(st["exp_avg"])
+                st["exp_avg_sq"] = placeholder(st["exp_avg_sq"])
+                p.set_raw_value(placeholder(p.get_raw_value()))
             for name in self._frozen_splats:
                 p = self.scene.splats[name]
-                p.set_raw_value(p.get_raw_value()[:0])
+                p.set_raw_value(placeholder(p.get_raw_value()))
             if update_default_stats:
                 self.strategy_state["grad2d"] = None
                 self.strategy_state["count"] = None
@@ -478,7 +494,13 @@ class Trainer:
         self._invalidate_bucket()
 
     def sync_bucket(self) -> None:
-        """Synchronize any buffered bucketed state back into ``scene``, ``optimizers``, and ``strategy_state``."""
+        """Synchronize any buffered bucketed state back into ``scene``, ``optimizers``, and ``strategy_state``.
+
+        ``get_value()`` of a parameter, :meth:`evaluate`, :meth:`export` and :meth:`save_checkpoint`
+        do this themselves. Call it before reading the model with functions that bypass
+        ``get_value()``, such as ``nnx.state``, ``nnx.split`` and ``jax.tree.leaves``. Otherwise
+        they return deleted arrays.
+        """
         self._flush_bucket()
 
     @staticmethod
@@ -546,7 +568,7 @@ class Trainer:
             return 1024
         bit = 1 << (n - 1).bit_length()
         half = (bit >> 1) + (bit >> 2)
-        return half if n <= half else bit
+        return min(half if n <= half else bit, MAX_ISECTS)
 
     def _pair_arena_bounds(self, n_entries: int, width: int, height: int) -> tuple[int, int]:
         """Static default and physical upper bound of the tile-Gaussian pair arena."""
@@ -566,8 +588,8 @@ class Trainer:
     ) -> int:
         """Record a pair-arena overflow reported by a jitted step; returns the pairs required."""
         arr = np.asarray(isect_stat)
-        self._pending_isects = self._empty_isects
-        required, overflowed = int(arr[0]), int(arr[1])
+        self._pending_isects = None
+        required, overflowed = _check_isects(int(arr[0])), int(arr[1])
         if overflowed:
             self._max_isects_demand = max(
                 self._max_isects_demand,
@@ -582,6 +604,17 @@ class Trainer:
                 stacklevel=3,
             )
         return required
+
+    def _isect_record(self, *step_inputs: Array) -> Array:
+        """Return the record of the last unchecked step, or an empty one after a check.
+
+        JAX compiles a step again when an input changes from uncommitted to committed. The empty
+        record is therefore committed like the outputs of a step on ``step_inputs``.
+        """
+        if self._pending_isects is not None:
+            return self._pending_isects
+        dev = next((_array_device(x) for x in step_inputs if getattr(x, "committed", False)), None)
+        return _put_on_device(np.zeros((3,), dtype=np.int32), dev)
 
     def _get_jit_step(self, spec: StepSpec, aux_key: tuple[Any, ...] | None):
         return get_trainer_jit_step(
@@ -985,7 +1018,10 @@ class Trainer:
             post_params=aux.post_params,
         )
         (loss, (info, isect_stat)), gradients = loss_and_grad(
-            values, batch, packed_slots_arr, self._pending_isects
+            values,
+            batch,
+            packed_slots_arr,
+            self._isect_record(raw_params["means"], batch.target_rgb),
         )
         if compiled:
             if sync_loss or step < 20 or (step < 500 and step % 50 == 0) or step % 500 == 0:

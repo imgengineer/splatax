@@ -101,6 +101,14 @@ def test_ops_backend_detection_and_feature_flags(monkeypatch):
         )
         _ops._pallas_available.cache_clear()
         assert _ops._pallas_available() is False
+        _ops._cute_available.cache_clear()
+        assert _ops._cute_available() is True
+
+        monkeypatch.setattr(  # Turing, for example the T4: older than CuTe supports
+            jax, "devices", lambda kind=None: [SimpleNamespace(compute_capability="7.5")]
+        )
+        _ops._cute_available.cache_clear()
+        assert _ops._cute_available() is False
 
         monkeypatch.setattr(
             jax, "devices", lambda kind=None: (_ for _ in ()).throw(RuntimeError("x"))
@@ -568,7 +576,7 @@ def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch)
             "2",
         ]
     )
-    assert len(calls) == 2 and calls[1]["save_steps"] == (2,) and calls[1]["eval_steps"] == (2,)
+    assert len(calls) == 2 and calls[1]["save_steps"][-1] == 2 and calls[1]["eval_steps"] == (2,)
 
 
 def test_trainer_bucket_packed_and_post_modes(tmp_path):

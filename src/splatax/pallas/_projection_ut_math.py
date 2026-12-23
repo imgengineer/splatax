@@ -310,8 +310,7 @@ def _mlir_project_cam_pt(
             cy = _load_off(cam_params_ir, cam_base_idx, 3)
             u = arith.addf(arith.mulf(arith.mulf(dx, inv_z), fx), cx)
             v = arith.addf(arith.mulf(arith.mulf(dy, inv_z), fy), cy)
-            ok = _mlir_in_bounds(u, v, x_lo, x_hi, y_lo, y_hi)
-            scf.yield_([arith.select(ok, u, c0), arith.select(ok, v, c0), ok])
+            scf.yield_([u, v, _mlir_in_bounds(u, v, x_lo, x_hi, y_lo, y_hi)])
         with ir.InsertionPoint(if_z.else_block):
             scf.yield_([c0, c0, c0_i1])
         return if_z.results[0], if_z.results[1], if_z.results[2]
@@ -343,47 +342,41 @@ def _mlir_project_cam_pt(
             den_ok = arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(den), arith.constant(f32, 1e-12))
             safe_den = arith.select(den_ok, den, c1)
             icd = arith.divf(num, safe_den)
-            if_icd = scf.IfOp(
-                arith.cmpf(arith.CmpFPredicate.OGT, icd, arith.constant(f32, 0.8)),
-                [f32, f32, i1],
-                has_else=True,
+            p1 = _load_off(cam_params_ir, cam_base_idx, 10)
+            p2 = _load_off(cam_params_ir, cam_base_idx, 11)
+            s1 = _load_off(cam_params_ir, cam_base_idx, 12)
+            s2 = _load_off(cam_params_ir, cam_base_idx, 13)
+            s3 = _load_off(cam_params_ir, cam_base_idx, 14)
+            s4 = _load_off(cam_params_ir, cam_base_idx, 15)
+            c2 = arith.constant(f32, 2.0)
+            u0v0_2 = arith.mulf(c2, arith.mulf(u0, v0))
+            ddx = arith.addf(
+                arith.addf(
+                    arith.mulf(p1, u0v0_2),
+                    arith.mulf(p2, arith.addf(r2, arith.mulf(c2, arith.mulf(u0, u0)))),
+                ),
+                arith.mulf(r2, arith.addf(s1, arith.mulf(r2, s2))),
             )
-            with ir.InsertionPoint(if_icd.then_block):
-                p1 = _load_off(cam_params_ir, cam_base_idx, 10)
-                p2 = _load_off(cam_params_ir, cam_base_idx, 11)
-                s1 = _load_off(cam_params_ir, cam_base_idx, 12)
-                s2 = _load_off(cam_params_ir, cam_base_idx, 13)
-                s3 = _load_off(cam_params_ir, cam_base_idx, 14)
-                s4 = _load_off(cam_params_ir, cam_base_idx, 15)
-                c2 = arith.constant(f32, 2.0)
-                u0v0_2 = arith.mulf(c2, arith.mulf(u0, v0))
-                ddx = arith.addf(
-                    arith.addf(
-                        arith.mulf(p1, u0v0_2),
-                        arith.mulf(p2, arith.addf(r2, arith.mulf(c2, arith.mulf(u0, u0)))),
-                    ),
-                    arith.mulf(r2, arith.addf(s1, arith.mulf(r2, s2))),
-                )
-                ddy = arith.addf(
-                    arith.addf(
-                        arith.mulf(p1, arith.addf(r2, arith.mulf(c2, arith.mulf(v0, v0)))),
-                        arith.mulf(p2, u0v0_2),
-                    ),
-                    arith.mulf(r2, arith.addf(s3, arith.mulf(r2, s4))),
-                )
-                ud = arith.addf(arith.mulf(icd, u0), ddx)
-                vd = arith.addf(arith.mulf(icd, v0), ddy)
-                fx = _load_off(cam_params_ir, cam_base_idx, 0)
-                fy = _load_off(cam_params_ir, cam_base_idx, 1)
-                cx = _load_off(cam_params_ir, cam_base_idx, 2)
-                cy = _load_off(cam_params_ir, cam_base_idx, 3)
-                u = arith.addf(arith.mulf(ud, fx), cx)
-                v = arith.addf(arith.mulf(vd, fy), cy)
-                ok = _mlir_in_bounds(u, v, x_lo, x_hi, y_lo, y_hi)
-                scf.yield_([arith.select(ok, u, c0), arith.select(ok, v, c0), ok])
-            with ir.InsertionPoint(if_icd.else_block):
-                scf.yield_([c0, c0, c0_i1])
-            scf.yield_([if_icd.results[0], if_icd.results[1], if_icd.results[2]])
+            ddy = arith.addf(
+                arith.addf(
+                    arith.mulf(p1, arith.addf(r2, arith.mulf(c2, arith.mulf(v0, v0)))),
+                    arith.mulf(p2, u0v0_2),
+                ),
+                arith.mulf(r2, arith.addf(s3, arith.mulf(r2, s4))),
+            )
+            ud = arith.addf(arith.mulf(icd, u0), ddx)
+            vd = arith.addf(arith.mulf(icd, v0), ddy)
+            fx = _load_off(cam_params_ir, cam_base_idx, 0)
+            fy = _load_off(cam_params_ir, cam_base_idx, 1)
+            cx = _load_off(cam_params_ir, cam_base_idx, 2)
+            cy = _load_off(cam_params_ir, cam_base_idx, 3)
+            u = arith.addf(arith.mulf(ud, fx), cx)
+            v = arith.addf(arith.mulf(vd, fy), cy)
+            ok = arith.andi(
+                arith.cmpf(arith.CmpFPredicate.OGT, icd, arith.constant(f32, 0.8)),
+                _mlir_in_bounds(u, v, x_lo, x_hi, y_lo, y_hi),
+            )
+            scf.yield_([u, v, ok])
         with ir.InsertionPoint(if_z.else_block):
             scf.yield_([c0, c0, c0_i1])
         return if_z.results[0], if_z.results[1], if_z.results[2]
@@ -421,8 +414,7 @@ def _mlir_project_cam_pt(
                 cy = _load_off(cam_params_ir, cam_base_idx, 3)
                 u = arith.addf(arith.mulf(ox, fx), cx)
                 v = arith.addf(arith.mulf(oy, fy), cy)
-                ok = _mlir_in_bounds(u, v, x_lo, x_hi, y_lo, y_hi)
-                scf.yield_([arith.select(ok, u, c0), arith.select(ok, v, c0), ok])
+                scf.yield_([u, v, _mlir_in_bounds(u, v, x_lo, x_hi, y_lo, y_hi)])
             with ir.InsertionPoint(if_eo.else_block):
                 scf.yield_([c0, c0, c0_i1])
             scf.yield_([if_eo.results[0], if_eo.results[1], if_eo.results[2]])
@@ -439,56 +431,49 @@ def _mlir_project_cam_pt(
             r_xy = _f32_max(math_d.sqrt(arith.addf(arith.mulf(dx, dx), arith.mulf(dy, dy))), c_eps)
             theta_full = math_d.atan2(r_xy, dz)
             max_ang = _load_off(cam_params_ir, cam_base_idx, 8)
-            if_ang = scf.IfOp(
-                arith.cmpf(arith.CmpFPredicate.OLT, theta_full, max_ang),
-                [f32, f32, i1],
-                has_else=True,
-            )
-            with ir.InsertionPoint(if_ang.then_block):
-                t2 = arith.mulf(theta_full, theta_full)
-                k1 = _load_off(cam_params_ir, cam_base_idx, 4)
-                k2 = _load_off(cam_params_ir, cam_base_idx, 5)
-                k3 = _load_off(cam_params_ir, cam_base_idx, 6)
-                k4 = _load_off(cam_params_ir, cam_base_idx, 7)
-                poly = arith.mulf(
-                    theta_full,
-                    arith.addf(
-                        c1,
-                        arith.mulf(
-                            t2,
-                            arith.addf(
-                                k1,
-                                arith.mulf(
-                                    t2,
-                                    arith.addf(
-                                        k2, arith.mulf(t2, arith.addf(k3, arith.mulf(t2, k4)))
-                                    ),
-                                ),
+            theta = _f32_min(theta_full, max_ang)
+            t2 = arith.mulf(theta, theta)
+            k1 = _load_off(cam_params_ir, cam_base_idx, 4)
+            k2 = _load_off(cam_params_ir, cam_base_idx, 5)
+            k3 = _load_off(cam_params_ir, cam_base_idx, 6)
+            k4 = _load_off(cam_params_ir, cam_base_idx, 7)
+            poly = arith.mulf(
+                theta,
+                arith.addf(
+                    c1,
+                    arith.mulf(
+                        t2,
+                        arith.addf(
+                            k1,
+                            arith.mulf(
+                                t2,
+                                arith.addf(k2, arith.mulf(t2, arith.addf(k3, arith.mulf(t2, k4)))),
                             ),
                         ),
                     ),
+                ),
+            )
+            delta = arith.divf(poly, r_xy)
+            if_del = scf.IfOp(
+                arith.cmpf(arith.CmpFPredicate.OGT, delta, c0),
+                [f32, f32, i1],
+                has_else=True,
+            )
+            with ir.InsertionPoint(if_del.then_block):
+                fx = _load_off(cam_params_ir, cam_base_idx, 0)
+                fy = _load_off(cam_params_ir, cam_base_idx, 1)
+                cx = _load_off(cam_params_ir, cam_base_idx, 2)
+                cy = _load_off(cam_params_ir, cam_base_idx, 3)
+                u = arith.addf(arith.mulf(arith.mulf(delta, dx), fx), cx)
+                v = arith.addf(arith.mulf(arith.mulf(delta, dy), fy), cy)
+                ok = arith.andi(
+                    arith.cmpf(arith.CmpFPredicate.OLT, theta_full, max_ang),
+                    _mlir_in_bounds(u, v, x_lo, x_hi, y_lo, y_hi),
                 )
-                delta = arith.divf(poly, r_xy)
-                if_del = scf.IfOp(
-                    arith.cmpf(arith.CmpFPredicate.OGT, delta, c0),
-                    [f32, f32, i1],
-                    has_else=True,
-                )
-                with ir.InsertionPoint(if_del.then_block):
-                    fx = _load_off(cam_params_ir, cam_base_idx, 0)
-                    fy = _load_off(cam_params_ir, cam_base_idx, 1)
-                    cx = _load_off(cam_params_ir, cam_base_idx, 2)
-                    cy = _load_off(cam_params_ir, cam_base_idx, 3)
-                    u = arith.addf(arith.mulf(arith.mulf(delta, dx), fx), cx)
-                    v = arith.addf(arith.mulf(arith.mulf(delta, dy), fy), cy)
-                    ok = _mlir_in_bounds(u, v, x_lo, x_hi, y_lo, y_hi)
-                    scf.yield_([arith.select(ok, u, c0), arith.select(ok, v, c0), ok])
-                with ir.InsertionPoint(if_del.else_block):
-                    scf.yield_([c0, c0, c0_i1])
-                scf.yield_([if_del.results[0], if_del.results[1], if_del.results[2]])
-            with ir.InsertionPoint(if_ang.else_block):
+                scf.yield_([u, v, ok])
+            with ir.InsertionPoint(if_del.else_block):
                 scf.yield_([c0, c0, c0_i1])
-            scf.yield_([if_ang.results[0], if_ang.results[1], if_ang.results[2]])
+            scf.yield_([if_del.results[0], if_del.results[1], if_del.results[2]])
         with ir.InsertionPoint(if_z.else_block):
             scf.yield_([c0, c0, c0_i1])
         return if_z.results[0], if_z.results[1], if_z.results[2]
@@ -500,78 +485,70 @@ def _mlir_project_cam_pt(
         r_xy = _f32_max(math_d.sqrt(arith.addf(arith.mulf(dx, dx), arith.mulf(dy, dy))), c_eps)
         theta_full = math_d.atan2(r_xy, dz)
         max_ang = _load_const_idx(extra_params_ir, 12)
-        if_ang = scf.IfOp(
-            arith.cmpf(arith.CmpFPredicate.OLT, theta_full, max_ang),
-            [f32, f32, i1],
-            has_else=True,
-        )
-        with ir.InsertionPoint(if_ang.then_block):
-            a0 = _load_const_idx(extra_params_ir, 6)
-            a1 = _load_const_idx(extra_params_ir, 7)
-            a2 = _load_const_idx(extra_params_ir, 8)
-            a3 = _load_const_idx(extra_params_ir, 9)
-            a4 = _load_const_idx(extra_params_ir, 10)
-            a5 = _load_const_idx(extra_params_ir, 11)
-            delta = arith.addf(
-                a0,
-                arith.mulf(
-                    theta_full,
-                    arith.addf(
-                        a1,
-                        arith.mulf(
-                            theta_full,
-                            arith.addf(
-                                a2,
-                                arith.mulf(
-                                    theta_full,
-                                    arith.addf(
-                                        a3,
-                                        arith.mulf(
-                                            theta_full, arith.addf(a4, arith.mulf(theta_full, a5))
-                                        ),
-                                    ),
+        theta = _f32_min(theta_full, max_ang)
+        a0 = _load_const_idx(extra_params_ir, 6)
+        a1 = _load_const_idx(extra_params_ir, 7)
+        a2 = _load_const_idx(extra_params_ir, 8)
+        a3 = _load_const_idx(extra_params_ir, 9)
+        a4 = _load_const_idx(extra_params_ir, 10)
+        a5 = _load_const_idx(extra_params_ir, 11)
+        delta = arith.addf(
+            a0,
+            arith.mulf(
+                theta,
+                arith.addf(
+                    a1,
+                    arith.mulf(
+                        theta,
+                        arith.addf(
+                            a2,
+                            arith.mulf(
+                                theta,
+                                arith.addf(
+                                    a3,
+                                    arith.mulf(theta, arith.addf(a4, arith.mulf(theta, a5))),
                                 ),
                             ),
                         ),
                     ),
                 ),
-            )
-            if ftheta_ref_poly == 0:
-                p0 = _load_const_idx(extra_params_ir, 0)
-                p1 = _load_const_idx(extra_params_ir, 1)
-                p2 = _load_const_idx(extra_params_ir, 2)
-                p3 = _load_const_idx(extra_params_ir, 3)
-                p4 = _load_const_idx(extra_params_ir, 4)
-                p5 = _load_const_idx(extra_params_ir, 5)
-                c2 = arith.constant(f32, 2.0)
-                c3 = arith.constant(f32, 3.0)
-                c4 = arith.constant(f32, 4.0)
-                c5 = arith.constant(f32, 5.0)
-                c_df_eps = arith.constant(f32, 1e-12)
-                c_st_eps = arith.constant(f32, 1e-6)
-                conv = c0_i1
-                for _ in range(3):
-                    if_nc = scf.IfOp(arith.xori(conv, c1_i1), [f32, i1], has_else=True)
-                    with ir.InsertionPoint(if_nc.then_block):
-                        fv = arith.subf(
-                            arith.addf(
-                                p0,
-                                arith.mulf(
-                                    delta,
-                                    arith.addf(
-                                        p1,
-                                        arith.mulf(
-                                            delta,
-                                            arith.addf(
-                                                p2,
-                                                arith.mulf(
-                                                    delta,
-                                                    arith.addf(
-                                                        p3,
-                                                        arith.mulf(
-                                                            delta,
-                                                            arith.addf(p4, arith.mulf(delta, p5)),
-                                                        ),
+            ),
+        )
+        if ftheta_ref_poly == 0:
+            p0 = _load_const_idx(extra_params_ir, 0)
+            p1 = _load_const_idx(extra_params_ir, 1)
+            p2 = _load_const_idx(extra_params_ir, 2)
+            p3 = _load_const_idx(extra_params_ir, 3)
+            p4 = _load_const_idx(extra_params_ir, 4)
+            p5 = _load_const_idx(extra_params_ir, 5)
+            c2 = arith.constant(f32, 2.0)
+            c3 = arith.constant(f32, 3.0)
+            c4 = arith.constant(f32, 4.0)
+            c5 = arith.constant(f32, 5.0)
+            c_df_eps = arith.constant(f32, 1e-12)
+            c_st_eps = arith.constant(f32, 1e-6)
+            conv = c0_i1
+            for _ in range(3):
+                if_nc = scf.IfOp(arith.xori(conv, c1_i1), [f32, i1], has_else=True)
+                with ir.InsertionPoint(if_nc.then_block):
+                    fv = arith.subf(
+                        arith.addf(
+                            p0,
+                            arith.mulf(
+                                delta,
+                                arith.addf(
+                                    p1,
+                                    arith.mulf(
+                                        delta,
+                                        arith.addf(
+                                            p2,
+                                            arith.mulf(
+                                                delta,
+                                                arith.addf(
+                                                    p3,
+                                                    arith.mulf(
+                                                        delta,
+                                                        arith.addf(p4, arith.mulf(delta, p5)),
                                                     ),
                                                 ),
                                             ),
@@ -579,62 +556,63 @@ def _mlir_project_cam_pt(
                                     ),
                                 ),
                             ),
-                            theta_full,
-                        )
-                        dfv = arith.addf(
-                            p1,
-                            arith.mulf(
-                                delta,
-                                arith.addf(
-                                    arith.mulf(c2, p2),
-                                    arith.mulf(
-                                        delta,
-                                        arith.addf(
-                                            arith.mulf(c3, p3),
-                                            arith.mulf(
-                                                delta,
-                                                arith.addf(
-                                                    arith.mulf(c4, p4),
-                                                    arith.mulf(delta, arith.mulf(c5, p5)),
-                                                ),
+                        ),
+                        theta,
+                    )
+                    dfv = arith.addf(
+                        p1,
+                        arith.mulf(
+                            delta,
+                            arith.addf(
+                                arith.mulf(c2, p2),
+                                arith.mulf(
+                                    delta,
+                                    arith.addf(
+                                        arith.mulf(c3, p3),
+                                        arith.mulf(
+                                            delta,
+                                            arith.addf(
+                                                arith.mulf(c4, p4),
+                                                arith.mulf(delta, arith.mulf(c5, p5)),
                                             ),
                                         ),
                                     ),
                                 ),
                             ),
-                        )
-                        if_df = scf.IfOp(
-                            arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(dfv), c_df_eps),
-                            [f32, i1],
-                            has_else=True,
-                        )
-                        with ir.InsertionPoint(if_df.then_block):
-                            step_d = arith.divf(fv, dfv)
-                            new_d = arith.subf(delta, step_d)
-                            new_c = arith.cmpf(arith.CmpFPredicate.OLT, _ptx_abs(step_d), c_st_eps)
-                            scf.yield_([new_d, new_c])
-                        with ir.InsertionPoint(if_df.else_block):
-                            scf.yield_([delta, c1_i1])
-                        scf.yield_([if_df.results[0], if_df.results[1]])
-                    with ir.InsertionPoint(if_nc.else_block):
-                        scf.yield_([delta, conv])
-                    delta, conv = if_nc.results[0], if_nc.results[1]
+                        ),
+                    )
+                    if_df = scf.IfOp(
+                        arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(dfv), c_df_eps),
+                        [f32, i1],
+                        has_else=True,
+                    )
+                    with ir.InsertionPoint(if_df.then_block):
+                        step_d = arith.divf(fv, dfv)
+                        new_d = arith.subf(delta, step_d)
+                        new_c = arith.cmpf(arith.CmpFPredicate.OLT, _ptx_abs(step_d), c_st_eps)
+                        scf.yield_([new_d, new_c])
+                    with ir.InsertionPoint(if_df.else_block):
+                        scf.yield_([delta, c1_i1])
+                    scf.yield_([if_df.results[0], if_df.results[1]])
+                with ir.InsertionPoint(if_nc.else_block):
+                    scf.yield_([delta, conv])
+                delta, conv = if_nc.results[0], if_nc.results[1]
 
-            inv_r = arith.divf(c1, r_xy)
-            ox = arith.mulf(arith.mulf(delta, dx), inv_r)
-            oy = arith.mulf(arith.mulf(delta, dy), inv_r)
-            lin_c = _load_const_idx(extra_params_ir, 13)
-            lin_d = _load_const_idx(extra_params_ir, 14)
-            lin_e = _load_const_idx(extra_params_ir, 15)
-            cx = _load_off(cam_params_ir, cam_base_idx, 2)
-            cy = _load_off(cam_params_ir, cam_base_idx, 3)
-            u = arith.addf(arith.addf(arith.mulf(lin_c, ox), arith.mulf(lin_d, oy)), cx)
-            v = arith.addf(arith.addf(arith.mulf(lin_e, ox), oy), cy)
-            ok = _mlir_in_bounds(u, v, x_lo, x_hi, y_lo, y_hi)
-            scf.yield_([arith.select(ok, u, c0), arith.select(ok, v, c0), ok])
-        with ir.InsertionPoint(if_ang.else_block):
-            scf.yield_([c0, c0, c0_i1])
-        return if_ang.results[0], if_ang.results[1], if_ang.results[2]
+        inv_r = arith.divf(c1, r_xy)
+        ox = arith.mulf(arith.mulf(delta, dx), inv_r)
+        oy = arith.mulf(arith.mulf(delta, dy), inv_r)
+        lin_c = _load_const_idx(extra_params_ir, 13)
+        lin_d = _load_const_idx(extra_params_ir, 14)
+        lin_e = _load_const_idx(extra_params_ir, 15)
+        cx = _load_off(cam_params_ir, cam_base_idx, 2)
+        cy = _load_off(cam_params_ir, cam_base_idx, 3)
+        u = arith.addf(arith.addf(arith.mulf(lin_c, ox), arith.mulf(lin_d, oy)), cx)
+        v = arith.addf(arith.addf(arith.mulf(lin_e, ox), oy), cy)
+        ok = arith.andi(
+            arith.cmpf(arith.CmpFPredicate.OLT, theta_full, max_ang),
+            _mlir_in_bounds(u, v, x_lo, x_hi, y_lo, y_hi),
+        )
+        return u, v, ok
 
     # _CAM_LIDAR
     n2 = math_d.fma(px_c, px_c, math_d.fma(py_c, py_c, arith.mulf(pz_c, pz_c)))
@@ -672,11 +650,8 @@ def _mlir_project_cam_pt(
             arith.cmpf(arith.CmpFPredicate.OLE, rel_el, arith.addf(v_span, m_el)),
             arith.cmpf(arith.CmpFPredicate.OGE, rel_el, arith.subf(c_2pi, m_el)),
         )
-        ok = arith.andi(az_ok, el_ok)
         c_s = arith.constant(f32, float(ANGLE_TO_PIXEL_SCALING_FACTOR))
-        u = arith.mulf(az, c_s)
-        v = arith.mulf(el, c_s)
-        scf.yield_([arith.select(ok, u, c0), arith.select(ok, v, c0), ok])
+        scf.yield_([arith.mulf(az, c_s), arith.mulf(el, c_s), arith.andi(az_ok, el_ok)])
     with ir.InsertionPoint(if_rn.else_block):
         scf.yield_([c0, c0, c0_i1])
     return if_rn.results[0], if_rn.results[1], if_rn.results[2]
@@ -697,7 +672,7 @@ def _mlir_relative_time(
     lidar_h_map: int,
     lidar_w_map: int,
 ) -> ir.Value:
-    """Compute per-point relative frame time tau in [0, 1] for rolling shutter."""
+    """Compute per-point relative frame time, in [0, 1] inside the image, for rolling shutter."""
     idx_ty = ir.IndexType.get()
     i32 = ir.IntegerType.get_signless(32)
     f32 = ir.F32Type.get()
@@ -766,7 +741,7 @@ def _mlir_relative_time(
                 arith.subf(arith.constant(f32, float(width)), math_d.ceil(u)),
                 arith.constant(f32, 1.0 / float(width - 1)),
             )
-    return _f32_clamp(tau, c0, c1)
+    return tau
 
 
 def _select_sigma_point(

@@ -263,9 +263,16 @@ def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
     if set(saved_splats) != set(self.scene.splats):
         raise ValueError("Checkpoint splat names do not match the trainer's scene")
     metadata = ckpt["metadata"]
-    strategy = metadata.get("config", {}).get("strategy", metadata.get("strategy"))
+    saved_cfg = metadata.get("config", {})
+    strategy = saved_cfg.get("strategy", metadata.get("strategy"))
     if strategy is not None and strategy != self.cfg.strategy:
         raise ValueError(f"Checkpoint strategy {strategy!r} does not match {self.cfg.strategy!r}")
+    normalize = saved_cfg.get("normalize", metadata.get("normalize"))
+    if None not in (normalize, self.cfg.normalize) and normalize != self.cfg.normalize:
+        raise ValueError(
+            f"The checkpoint was trained with normalize={normalize}, this run has "
+            f"normalize={self.cfg.normalize}, so its cameras are in another coordinate frame"
+        )
     n = ckpt["num_gaussians"]
     for name, arr in saved_splats.items():
         entry = self.scene.splats[name]
@@ -335,7 +342,7 @@ def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
             )
 
     self._invalidate_bucket()
-    self._pending_isects = self._empty_isects
+    self._pending_isects = None
     self._syncing_bucket = True
     try:
         for name, arr in saved_splats.items():
