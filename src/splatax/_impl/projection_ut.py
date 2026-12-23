@@ -23,7 +23,7 @@ from .._cameras import (
 )
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from .._lidar import RowOffsetStructuredSpinningLidarModelParametersExt
-from .._math import _quat_to_rotmat
+from .._math import _mask_nonfinite_rows, _quat_to_rotmat
 
 
 def _fully_fused_projection_with_ut(
@@ -60,6 +60,7 @@ def _fully_fused_projection_with_ut(
     scales = jnp.asarray(scales, dtype=dtype)
     viewmats = jnp.asarray(viewmats, dtype=dtype)
     Ks = jnp.asarray(Ks, dtype=dtype)
+    finite, means, quats, scales = _mask_nonfinite_rows(means, quats, scales)
 
     D = 3.0
     lam = ut.alpha * ut.alpha * (D + ut.kappa) - D
@@ -159,7 +160,7 @@ def _fully_fused_projection_with_ut(
     eps_f32 = float(jnp.finfo(dtype).eps)
     q_ok = jnp.sum(quats * quats, axis=-1) > eps_f32
     s_ok = jnp.all(scales > eps_f32, axis=-1)
-    geom_ok = jnp.broadcast_to((q_ok & s_ok)[..., None, :], depths.shape)
+    geom_ok = jnp.broadcast_to((finite & q_ok & s_ok)[..., None, :], depths.shape)
 
     det_orig = cov00 * cov11 - cov01 * cov01
     c00 = cov00 + eps2d

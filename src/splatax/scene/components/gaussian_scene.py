@@ -47,7 +47,8 @@ class GaussianScene(Scene, nnx.Module):
     def put(self, name: str, component: Mapping[str, Any]) -> None:
         """Add a named component to the scene.
 
-        Pads existing signal rows for the new component to keep everything aligned.
+        Pads existing signal rows for the new component to keep everything aligned. A component
+        that does not fit raises an error and leaves the scene unchanged.
         """
         if not name:
             raise ValueError("component name must not be empty")
@@ -57,6 +58,12 @@ class GaussianScene(Scene, nnx.Module):
             raise ValueError("component splats must not be empty")
 
         n_new = int(_unwrap(component["means"]).shape[0])
+        previous = (
+            self.splats,
+            dict(self.signal),
+            list(self.component_names),
+            self.component_index,
+        )
         if len(self.splats) == 0:
             self.splats = nnx.Dict({k: _wrap_param(v) for k, v in component.items()})
             self.component_names = [name]
@@ -84,7 +91,11 @@ class GaussianScene(Scene, nnx.Module):
                 pad = jnp.zeros((n_new, *value.shape[1:]), dtype=value.dtype)
                 self.signal[key] = jnp.concatenate([value, pad], axis=0)
 
-        self.validate()
+        try:
+            self.validate()
+        except Exception:
+            self.splats, self.signal, self.component_names, self.component_index = previous
+            raise
 
     @classmethod
     def from_splats(

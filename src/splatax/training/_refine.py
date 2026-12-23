@@ -125,7 +125,7 @@ def _refine_default(trainer: Any, step: int, *, reset: bool, post_prune: bool) -
         grow_scale3d=strategy.grow_scale3d,
         grow_scale2d=strategy.grow_scale2d,
         prune_opa=strategy.post_prune_opa if post_prune else strategy.prune_opa,
-        prune_scale3d=strategy.prune_scale3d,
+        prune_scale3d=float("inf") if post_prune else strategy.prune_scale3d,
         prune_scale2d=strategy.prune_scale2d,
         refine_scale2d_stop_iter=strategy.refine_scale2d_stop_iter,
         reset_every=strategy.reset_every,

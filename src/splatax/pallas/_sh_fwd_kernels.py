@@ -414,7 +414,7 @@ def _sh_dense_fwd_coalesced_pallas(
                         with ir.InsertionPoint(if_w0s.else_block):
                             w_tid = arith.subi(tid_i32, c32_i32)
                             total_act = arith.muli(n_act, c_act_e)
-                            base_e_idx = arith.index_cast(idx_ty, arith.muli(g_base, c_row_e))
+                            base_e_idx = arith.index_cast(idx_ty, base_e_i64)
                             w_ld = scf.WhileOp([i32], [w_tid])
                             wb = w_ld.before.blocks.append(i32)
                             wa = w_ld.after.blocks.append(i32)
@@ -553,7 +553,7 @@ def _sh_dense_fwd_coalesced_pallas(
                             scf.yield_([])
                         with ir.InsertionPoint(if_v4.else_block):
                             total_act = arith.muli(n_act, c_act_e)
-                            base_e_idx = arith.index_cast(idx_ty, arith.muli(g_base, c_row_e))
+                            base_e_idx = arith.index_cast(idx_ty, base_e_i64)
                             w_ld = scf.WhileOp([i32], [w_tid])
                             wb = w_ld.before.blocks.append(i32)
                             wa = w_ld.after.blocks.append(i32)

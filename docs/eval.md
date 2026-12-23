@@ -364,7 +364,22 @@
 
 ## 复现方式
 
-以上全部表格均可由 [`examples/benchmarks/eval_m360.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) 复现。自 `v0.1.6` 起，脚本把编译好的核函数保存在 JAX 持久化缓存中（`$XDG_CACHE_HOME/splatax/jax` 或 `~/.cache/splatax/jax`）；传入 `--no-compilation-cache` 则与早期版本一样每次运行都重新编译全部核函数。
+上文 3DGS、特性消融、2DGS 各表与分场景表中的 `splatax` 各行由 [`examples/benchmarks/eval_m360.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) 训练并评测。其余数据的来源如下：
+
+- **RTX 5090 上的 `gsplat 1.6.0`**：由 `gsplat` 自带的训练脚本（提交 `512d366`）测得，室外场景用 `--data_factor 4`，室内场景用 `--data_factor 2`。3DGS 配置使用 `examples/simple_trainer.py default` 或 `mcmc --strategy.cap-max N`，并按配置名称加上 `--strategy.absgrad --strategy.grow-grad2d 0.0006` 与 `--antialiased`。2DGS 配置使用 `examples/simple_trainer_2dgs.py --model_type 2dgs`；带正则化的一组再加 `--normal_loss --dist_loss`，并需要该表下方说明的一行修复。本仓库既不包含这处修复，也不包含启动这些运行的脚本。
+- **TITAN RTX 与 RTX 4090**：`gsplat` 公布的结果。
+- **更早的 `splatax` 版本**：对应发布标签中的 `eval_m360.py`。
+- **推理表**：由另一个脚本测得，本仓库不包含该脚本；[`bench_throughput.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_throughput.py) 在合成场景上测量同一个渲染器。
+
+LPIPS 使用 `lpips` 包的预训练 AlexNet 权重，需要先导出一次。导出需要 PyTorch，`--with lpips` 只为这一条命令提供它：
+
+```bash
+uv run --with lpips python -c "from splatax.metrics import export_torch_lpips_weights as export; print(export('alex'))"
+```
+
+权重保存在 `~/.cache/splatax/lpips_alex.npz`（或 `$XDG_CACHE_HOME/splatax/lpips_alex.npz`），也可以用 `SPLATAX_LPIPS_ALEX_WEIGHTS` 指定其他文件。找不到权重时，`eval_m360.py --mode run-configs` 会在第一次训练开始前停止。`--lpips-backend gabor` 不需要权重，但其数值不能与表中的 LPIPS 比较。
+
+自 `v0.1.6` 起，脚本把编译好的核函数保存在 JAX 持久化缓存中（`$XDG_CACHE_HOME/splatax/jax` 或 `~/.cache/splatax/jax`）；传入 `--no-compilation-cache` 则与早期版本一样每次运行都重新编译全部核函数。
 
 上面的训练耗时是先预热编译缓存、再计时测得的。预热脚本 [`examples/benchmarks/warm_cache.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/warm_cache.py) 以相同设置训练每组配置与场景，到致密化结束后 500 步为止，因此之后计时的运行几乎不再编译。缓存为空时，`garden` 默认配置训练到 7k 步多花 15.1 s，训练到 30k 步多花 19.4 s：
 
@@ -383,7 +398,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false SPLATAX_BACKEND=pallas uv run python example
   --mode run-configs --skip-existing \
   --data-root /path/to/MipNerf360 --out-dir results/m360_eval
 
-# 3. 从已保存的 JSON 统计重新生成 Markdown 表格
+# 3. 从已保存的 JSON 统计重新打印表格，并列出 gsplat 公布的结果
 uv run python examples/benchmarks/eval_m360.py \
   --mode report --out-dir results/m360_eval
 ```

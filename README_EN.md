@@ -167,7 +167,7 @@ The Mip-NeRF 360 end-to-end results below were measured on the **same idle NVIDI
 
 ### Mip-NeRF 360 End-to-End Evaluation (7-Scene Mean, Same RTX 5090)
 
-The evaluation uses the standalone script [examples/benchmarks/eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) on all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; LPIPS with pretrained AlexNet; training and evaluation run in separate processes), with 70 runs per library and **140 runs** in total. Over all 70 30k-step runs (including native NaN-fixed `gsplat` `2dgs_reg`), total pure training time is **`1.34 h` (`80.6 min`), compared with `7.49 h` (`449.3 min`) for `gsplat 1.6.0` (5.58× overall speedup)** (`1.19 h` vs. `6.52 h`, **5.48×** across the 63-run subset). For default 3DGS at 30k steps, training finishes in **`1m02s` (`62.4 s`, 6.40×)** with **33.3% less** peak GPU memory than `gsplat 1.6.0` and **65.7% less** than Inria 3DGS, while 2DGS takes **`1m03s` (7.05×)** unregularized and **`1m19s` (6.35×)** regularized. Per-scene results for all 10 configurations, the `v0.1.1 → … → v0.1.6 → v0.1.7` progression, and 7-scene fused inference benchmarks with `v0.1.7` (**`2,000–2,168 FPS`**, up to **`2,925 FPS`**) are given in **[docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)**.
+The evaluation runs `splatax` with the standalone script [examples/benchmarks/eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) and `gsplat 1.6.0` with its own trainers, on all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; LPIPS with pretrained AlexNet; training and evaluation run in separate processes), with 70 runs per library and **140 runs** in total. Over all 70 30k-step runs (including native NaN-fixed `gsplat` `2dgs_reg`), total pure training time is **`1.34 h` (`80.6 min`), compared with `7.49 h` (`449.3 min`) for `gsplat 1.6.0` (5.58× overall speedup)** (`1.19 h` vs. `6.52 h`, **5.48×** across the 63-run subset). For default 3DGS at 30k steps, training finishes in **`1m02s` (`62.4 s`, 6.40×)** with **33.3% less** peak GPU memory than `gsplat 1.6.0` and **65.7% less** than Inria 3DGS, while 2DGS takes **`1m03s` (7.05×)** unregularized and **`1m19s` (6.35×)** regularized. Per-scene results for all 10 configurations, the `v0.1.1 → … → v0.1.6 → v0.1.7` progression, and 7-scene fused inference benchmarks with `v0.1.7` (**`2,000–2,168 FPS`**, up to **`2,925 FPS`**) are given in **[docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)**.
 
 #### 3DGS Default (7k & 30k)
 
@@ -237,7 +237,7 @@ Training, the reproducible benchmarks, and the built-in profiler are run as foll
 uv run splatax-train /path/to/colmap --mode 3dgs --strategy mcmc --normalize --test-every 8 \
   --means-lr-final 1.6e-6 --checkpoint-dir results/ckpts --output splats.ply
 
-# Reproducible throughput / inference benchmarks and the full Mip-NeRF 360 evaluation suite
+# Reproducible throughput / inference benchmarks and the Mip-NeRF 360 evaluation suite (eval_m360.py needs the LPIPS weights, see docs/eval_en.md)
 uv run python examples/benchmarks/bench_throughput.py --quick
 uv run python examples/benchmarks/bench_dataset.py --synthetic --steps 200
 uv run python examples/benchmarks/eval_m360.py --mode run-configs --configs default --data-root /path/to/MipNerf360
@@ -289,14 +289,14 @@ stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_r
 
 ## Examples
 
-The [`examples/`](https://github.com/imgengineer/splatax/tree/main/examples) directory contains the following self-contained scripts. Each script supports real datasets and uses a synthetic scene when no dataset path is given:
+The [`examples/`](https://github.com/imgengineer/splatax/tree/main/examples) directory contains the following self-contained scripts. The scripts support real datasets and use a synthetic scene when no dataset path is given, with three exceptions: `av_trainer.py` needs `--scene`, `eval_m360.py` needs the Mip-NeRF 360 data, and `bench_dataset.py` uses its synthetic scene only with `--synthetic`:
 
 - **[Train 3DGS / 3DGUT on a COLMAP capture](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py)**: Supports the full-model `ColmapParser`, Bilateral Grid appearance compensation, exponential learning-rate decay, resuming from Orbax checkpoints, `DefaultStrategy` / `MCMCStrategy`, and PNG compression export.
-- **[Train 2DGS surfels for surface reconstruction](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer_2dgs.py)**: 2DGS training for geometric surface reconstruction, with normal consistency loss and depth distortion regularization enabled by default.
+- **[Train 2DGS surfels for surface reconstruction](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer_2dgs.py)**: 2DGS training for geometric surface reconstruction, with normal consistency loss after step 7,000 and depth distortion regularization after step 3,000 as in `gsplat` (`--normal_start_iter` and `--dist_start_iter` change this).
 - **[Train on NCore v4 & Autonomous-Driving Captures](https://github.com/imgengineer/splatax/blob/main/examples/av_trainer.py)**: Multi-camera F-Theta 3DGUT, native rolling-shutter LiDAR rendering supervision (`--lidar-render`), sky and dynamic-object masking, MCMC, PandaSet NPZ support, and checkpoint evaluation (`--ckpt`). NCore v4 captures can also be loaded in [examples/simple_trainer.py](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py) with `--data_type ncore`.
 - **[Fit a 2D image with 3D/2D Gaussians](https://github.com/imgengineer/splatax/blob/main/examples/image_fitting.py)**: Fits a single 2D image with 3DGS or 2DGS.
 - **[Reconstruct dynamic 4DGS surgical scenes (G-SHARP)](https://github.com/imgengineer/splatax/blob/main/examples/dynamic_surgical_trainer.py)**: Two-stage coarse-to-fine training of a spatio-temporal deformation field; supports real EndoNeRF captures (`--data_dir`) and uses synthetic data otherwise.
-- **[Reproducible throughput & dataset benchmarks](https://github.com/imgengineer/splatax/tree/main/examples/benchmarks)**: [bench_throughput.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_throughput.py) (kernel / Trainer / compressed inference microbenchmarks), [bench_dataset.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_dataset.py) (single-scene / multi-scene COLMAP and Orbax checkpoint benchmarks), and [eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) (reproduces all 70 Mip-NeRF 360 3DGS / feature-ablation / 2DGS evaluation tables in [docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)).
+- **[Reproducible throughput & dataset benchmarks](https://github.com/imgengineer/splatax/tree/main/examples/benchmarks)**: [bench_throughput.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_throughput.py) (kernel / Trainer / compressed inference microbenchmarks), [bench_dataset.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_dataset.py) (single-scene / multi-scene COLMAP and Orbax checkpoint benchmarks), and [eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) (repeats the 70 `splatax` runs behind the Mip-NeRF 360 3DGS / feature-ablation / 2DGS tables in [docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md), which also names the sources of the other rows).
 - **[Render with zero-unpack compressed inference](https://github.com/imgengineer/splatax/blob/main/examples/sample_inference.py)**: Multi-view inference rendering with `Stage`, `GaussianInferenceScene`, and `GaussianInferenceRenderer`; the SH3 compression mode (`none`, `32b`, or `16b`) is selected with `--sh_compression`.
 - **[Inspect scenes interactively with Viser](https://github.com/imgengineer/splatax/blob/main/examples/simple_viewer.py)**: Real-time viewer supporting the `3dgs`, `2dgs`, `3dgut`, and `inference` rendering modes.
 
@@ -305,7 +305,7 @@ The [`examples/`](https://github.com/imgengineer/splatax/tree/main/examples) dir
 uv run python examples/simple_trainer.py --max_steps 500 --use_bilateral_grid
 
 # 2DGS training & 2D image fitting
-uv run python examples/simple_trainer_2dgs.py --max_steps 500
+uv run python examples/simple_trainer_2dgs.py --max_steps 500 --normal_start_iter 50 --dist_start_iter 50
 uv run python examples/image_fitting.py --model_type 3dgs
 
 # NCore v4 multi-camera training with native LiDAR rendering supervision and MCMC
@@ -385,10 +385,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # Install the full test dependencies (CuTe and cross-backend comparisons need the cute extra)
 uv sync --extra cute --group dev
 
-# Full test suite (629 tests, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
+# Full test suite (629 tests in v0.1.8, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU test subset (323 tests, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 23 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
+# CPU test subset (323 tests in v0.1.8, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 23 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # Statement and branch coverage of the full test suite (the same options apply to the CPU test subset)

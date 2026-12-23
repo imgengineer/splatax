@@ -5,9 +5,13 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The tests install the newest releases that pyproject.toml allows, not those of uv.lock, so a
+  # weekly run shows when a new release of a dependency breaks them.
+  schedule:
+    - cron: "17 4 * * 1"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -82,7 +86,7 @@ jobs:
         env:
           JAX_PLATFORMS: cpu
         run: >-
-          uv run --no-sync pytest tests -m "not gpu and not cute" -q
+          uv run --no-sync pytest tests -m "not gpu and not cute" -q -n 4
           --cov=splatax --cov-branch --cov-report=xml --cov-report=html
       - name: Publish coverage summary
         run: |

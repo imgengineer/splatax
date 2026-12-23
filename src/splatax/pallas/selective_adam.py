@@ -32,6 +32,7 @@ from ._mgpu import (
     _REF_RO,
     _REF_RW,
     _REF_WO,
+    _check_i32_offsets,
     _is_blackwell,
     _mlir_sigmoid,
     _ptx_ld_global_cs_f32,
@@ -205,6 +206,7 @@ def selective_adam_pallas(
     n_elems = int(param.size)
     if n_elems == 0:
         return param, exp_avg, exp_avg_sq
+    _check_i32_offsets(n_elems)
     row_dim = n_elems // max(n_rows, 1)
     has_valid = valid is not None
     use_cs = row_dim >= 16
@@ -368,6 +370,7 @@ def selective_adam_fused6_pallas(
     k_act = len(active_ids)
     shapes = tuple(p.shape for p in params)
     elems_act = tuple(int(params[i].size) for i in active_ids)
+    _check_i32_offsets(*elems_act)
     cols_act = tuple(elems_act[s] // n_rows for s in range(k_act))
     has_valid = valid is not None
     block = 256

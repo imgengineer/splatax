@@ -43,6 +43,8 @@ dependencies = [
     # flax 0.12.12, the latest release, cannot be imported under jax 0.12.2.
     "jax[cuda13]>=0.12.1,<0.12.2; sys_platform == 'linux'",
     "jax>=0.12.1,<0.12.2; sys_platform != 'linux'",
+    "jaxlib>=0.12.1,<0.12.2",
+    "numpy>=2.2",
     "optax>=0.2.8",
     "orbax-checkpoint>=0.12.12",
     "pillow>=12.3.0",
@@ -85,6 +87,7 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.9.0",
     "ruff>=0.16.9",
 ]
 docs = [

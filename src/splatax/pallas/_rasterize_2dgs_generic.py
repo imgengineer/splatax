@@ -254,8 +254,9 @@ def _forward_2dgs_pallas(
         s_idx_ref,
         s_attr_ref,
     ):
-        tile_global = mgpu_program_id(0)
-        sub_id = mgpu_program_id(1)
+        block_id = mgpu_program_id(0)
+        tile_global = block_id // jnp.int32(subs_per_tile)
+        sub_id = block_id % jnp.int32(subs_per_tile)
         sub_y = sub_id // jnp.int32(subs_x)
         sub_x = sub_id % jnp.int32(subs_x)
         img_id = tile_global // jnp.int32(num_tiles_per_img)
@@ -487,7 +488,7 @@ def _forward_2dgs_pallas(
             jax.ShapeDtypeStruct((bwd_pixels,), jnp.float32),
             jax.ShapeDtypeStruct((bwd_pixels,), jnp.int32),
         ),
-        grid=(total_tiles, subs_per_tile),
+        grid=(total_tiles * subs_per_tile,),  # CUDA caps the y and z axes at 65,535 blocks
         scratch_types=(
             plgpu.SMEM((chunk_sz,), jnp.int32),
             plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),
@@ -679,8 +680,9 @@ def _backward_2dgs_pallas(
         s_idx_ref, s_attr_ref, s_grad_ref = k_args[n_ro + 2 * n_grad_bufs :]
         g_m2d_ref, g_rt_ref, g_col_ref, g_opa_ref, g_nor_ref, g_den_ref = out_refs[:6]
         g_bg_ref = out_refs[6] if has_bg else None
-        tile_global = mgpu_program_id(0)
-        sub_id = mgpu_program_id(1)
+        block_id = mgpu_program_id(0)
+        tile_global = block_id // jnp.int32(subs_per_tile)
+        sub_id = block_id % jnp.int32(subs_per_tile)
         sub_y = sub_id // jnp.int32(subs_x)
         sub_x = sub_id % jnp.int32(subs_x)
         img_id = tile_global // jnp.int32(num_tiles_per_img)
@@ -1062,7 +1064,7 @@ def _backward_2dgs_pallas(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for sz in zero_sizes),
-        grid=(total_tiles, subs_per_tile),
+        grid=(total_tiles * subs_per_tile,),  # CUDA caps the y and z axes at 65,535 blocks
         input_output_aliases={n_ro + i: i for i in range(n_grad_bufs)},
         scratch_types=(
             plgpu.SMEM((chunk_sz,), jnp.int32),

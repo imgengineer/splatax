@@ -225,7 +225,7 @@ def get_trainer_loss_and_grad(
     packed_cap: int | None = None,
 ):
     height, width = batch.target_rgb.shape[-3:-1]
-    depth_m = batch.depth_points.shape[0] if batch.depth_points is not None else 0
+    depth_m = batch.depth_values.shape[-1] if batch.depth_values is not None else 0
     use_pose_opt = trainer.pose_module is not None
     key = (
         "aux",

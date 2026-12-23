@@ -164,15 +164,16 @@ class RowOffsetStructuredSpinningLidarModelParameters(StructuredSpinningLidarMod
         )
         fov_vert = FOV(start=vert_start, span=vert_span, direction=SpinningDirection.CLOCKWISE)
 
-        # Horizontal FOV from first/last columns shifted by row offsets
-        first_az = np.mod(ca[0] + ro + math.pi, 2.0 * math.pi) - math.pi
-        last_az = np.mod(ca[-1] + ro + math.pi, 2.0 * math.pi) - math.pi
+        # Horizontal FOV from first/last columns shifted by row offsets. The azimuths stay
+        # unwrapped, because a view that starts near +-pi has rows on both sides of it.
+        first_az, last_az = ca[0] + ro, ca[-1] + ro
         if spinning_direction == SpinningDirection.COUNTER_CLOCKWISE:
             horiz_start = float(np.min(first_az))
             rels = np.mod(last_az - horiz_start, 2.0 * math.pi)
         else:
             horiz_start = float(np.max(first_az))
             rels = np.mod(horiz_start - last_az, 2.0 * math.pi)
+        horiz_start = float(np.mod(horiz_start + math.pi, 2.0 * math.pi) - math.pi)
         # Check if full 360 coverage or partial span
         col_steps = (
             np.mod(np.diff(ca), 2.0 * math.pi)
@@ -516,7 +517,10 @@ def compute_tiling(
     """Compute equalized elevation tiling and dense occupancy CDF for a spinning LiDAR."""
     elements = np.asarray(lidar_params.create_elements(), dtype=np.int32).reshape(-1, 2)
     angles = np.asarray(lidar_params.elements_to_sensor_angles(elements), dtype=np.float32)
-    rel = np.asarray(relative_sensor_angles(angles, lidar_params), dtype=np.float64)
+    rel = np.array(relative_sensor_angles(angles, lidar_params), dtype=np.float64)
+    # Rounding can put a ray of the first column just before the start of a partial view, at
+    # almost 2 pi. It belongs to the first azimuth tile, not to the last one.
+    rel[rel[:, 0] > 0.5 * lidar_params.fov_horiz_rad.span + math.pi, 0] = 0.0
 
     n_bins_el = min(n_bins_elevation, lidar_params.n_rows)
     cdf_el = compute_histogram_equalization(

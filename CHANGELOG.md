@@ -8,6 +8,65 @@
 
 ## [Unreleased]
 
+### 变更
+- `splatax-train` 与 `examples/simple_trainer.py`
+  - COLMAP 数据的场景尺度改为相机到其中心最大距离的 1.1 倍，与 3DGS 和 gsplat 一致，`examples/simple_trainer_2dgs.py` 相同。此前没有系数 1.1，并且不小于 1.0，对相机范围更小的场景来说偏大。把 Room 的坐标除以 50 之后，`default` 策略的 PSNR 由 30.56 变为 32.04 dB，高斯数减少 22%；`mcmc` 由 33.15 变为 32.95 dB（`--factor 4`，30k 步，各一次）。Mip-NeRF 360 原有坐标下的变化不超过重复训练的波动。
+  - `splatax-train` 默认把宽度超过 1600 像素的图像缩小到该宽度，现在与 `--normalize`、`--test-every`、`--depth-loss` 同时使用时也一样。`--resolution 1` 或 `--factor 1` 保留原尺寸。
+- 创建 `Trainer` 之后修改 `trainer.cfg` 的字段会报错，此前大多被忽略。请用 `dataclasses.replace(trainer.cfg, ...)` 创建新的训练器。
+- `TrainConfig.seed` 也决定高斯分裂与 MCMC 策略的随机数，此前它们总是相同。默认种子的结果不变。
+- `ExternalDistortionReferencePolynomial.BACKWARD` 不再交换风挡畸变的两组多项式，图像与 `FORWARD` 相同，与 gsplat 一致。
+- `splatax.cuda._math` 与 `splatax.cuda._lidar` 补上了 gsplat 中有而此前缺少的函数；`splatax.cuda._lidar` 的角度函数采用 gsplat 的参数顺序。
+- `PngCompression` 的 K-means 对全部高斯迭代 10 轮。100 万高斯的 Garden 模型压缩后，PSNR 由 26.73 升至 26.84 dB，文件大小不变。
+- `examples/simple_trainer_2dgs.py` 的法线与畸变正则分别从第 7,000 步与第 3,000 步之后开始，与 gsplat 一致，此前是第 50 步；可用新增的 `--normal_start_iter` 与 `--dist_start_iter` 修改。
+- `examples/simple_viewer.py` 默认只监听 `127.0.0.1`，从其他机器访问需加 `--host 0.0.0.0`。`examples/av_trainer.py` 训练时必须给出 `--scene`，并拒绝含有 pickle 数据的 NPZ 文件。
+- `numpy` 与 `jaxlib` 列为直接依赖。
+
+### 新增
+- `splatax-train` 新增选项 `--seed`、`--sh-degree`、`--antialiased`、`--absgrad`、`--grow-grad2d`、`--prune-opa`、`--normal-loss-weight`、`--normal-start-iter`、`--dist-loss-weight`、`--dist-start-iter` 与 `--eval-steps`。`TrainConfig` 新增字段 `grow_grad2d` 与 `prune_opa`，全部字段都有文档。
+- `Trainer` 在以下情况给出警告：`shn_active_ratio` 不起作用（Pallas 以外的后端）；`packed=True` 的训练步没有编译，因而很慢（同样的后端，以及 3DGUT 与带畸变的相机）。
+- `GSPLAT_INPUT_CAPTURE_RASTERIZATION_2DGS` 捕获 `rasterization_2dgs` 的输入，供 `splatax-profile --2dgs` 回放。
+- `rasterization_inria_wrapper` 与 `rasterization_2dgs_inria_wrapper` 接受 `packed=True`。
+
+### 修复
+- **渲染**
+  - 只渲染深度的模式把 `backgrounds` 的第一个颜色当作深度：背景为 0.7 时，空像素的 `D` 为 0.7，`ED` 约为 7e9。3DGS 的深度现在没有背景；2DGS 的单通道背景表示空像素的深度，与 gsplat 一致。通道数不符的背景会报错。
+  - `rasterization_2dgs` 接受拼错的 `render_mode`，在 `d`、`Ed`、`RGB-d`、`RGB-Ed` 模式下返回错误的通道。现在拼错的模式会报错，这四种模式渲染投影深度，与 gsplat 一致。
+  - 传入球谐系数而没有给出 `sh_degree` 时，图像可能出错而没有提示，现在会报错。多个场景共用一组球谐系数时，`packed=True` 不再失败。
+  - `distributed=True` 找不到映射轴时，每个设备只渲染自己的高斯，没有提示。现在会报错。`splatax.distributed` 的函数在设备多于一个而没有给出 `axis_name` 时同样报错。
+  - 在 GPU 后端上，只有 `with_ut=True` 而没有 `with_eval3d=True` 时，位置、旋转与尺度的梯度为零。现在请求这些梯度会给出警告。
+  - 2DGS 的中值深度没有梯度。现在梯度传给深度被选为中值的面元。
+  - 相交列表很长时，`accumulate`、`accumulate_2dgs` 与 `accumulate_eval3d` 的舍入误差很大（1,980 万项时为 0.39，现在为 7e-7），多个场景或相机只返回一部分图像。
+  - 方位角不满 360° 的 LiDAR 会丢失部分光线，或把它们分到错误的瓦片。
+  - 在 GPU 后端上，`isect_tiles`、`isect_tiles_lidar` 与 `isect_tiles_sparse` 不能在被求导的函数中调用。
+  - 有三种 GPU 核函数在输入规模较大时启动失败，现在都能运行：Pallas 后端在瓦片较小或通道较多时使用的光栅化器（瓦片数 × 相机数超过 65,535，例如 `tile_size=4` 的 1080p 图像），Pallas 后端的 3DGUT 投影（超过 16,776,960 个高斯），以及 CuTe 后端的 2DGS 投影（超过 8,388,480 个高斯）。
+  - 数组达到 2^31 个元素时，GPU 核函数会读写错误的地址，没有提示，例如约 4,470 万个高斯的三阶球谐系数。现在 Pallas 后端的球谐核函数对单个相机使用 64 位偏移；偏移仍会溢出的情况报错。
+  - 图像的宽或高为 0 时，`rasterize_to_pixels_eval3d_extra` 在 GPU 后端上返回的各项输出顺序不对。
+  - Pure JAX 后端：一个数值为 NaN 或无穷的高斯会使全部相机位姿的梯度变为 NaN；`isect_tiles_sparse` 把非活跃瓦片的相交也计入 `max_isects`，可能丢掉需要的相交。
+- **训练与检查点**
+  - 一批含多台相机时，`depth_loss` 只在第一台相机的深度图上采样。现在每台相机用自己的深度图：`depth_points` 的形状为 `[C, M, 2]`，`depth_values` 为 `[C, M]`，不符时报错。
+  - `Trainer.evaluate()` 没有使用 PPISP 学到的暗角与响应曲线。现在应用每个视角所属相机的参数，与 gsplat 一致；针对单张训练图像的校正不用于评测。
+  - `post_prune_*` 还会删除大而不透明的高斯，现在只按不透明度删除。
+  - 检查点保存 `shn_active_ratio` 的阈值。此前续训之后，评测与导出会用到训练中已停用的球谐系数。检查点目录的权限遵循 umask，此前总是 0700。
+  - 不使用分桶时，训练步可能释放调用者的数组。
+- **数据与评测**
+  - 每张图像各存一份去畸变映射表，占用大量内存。同一相机的图像现在共用一份：200 张 2000×1500 的图像由 5.85 GiB 降为 0.38 GiB，加载由 14.3 秒降为 0.2 秒。
+  - 相机带畸变时，`images_4` 等目录中的图像按全分辨率训练。现在按图像文件的尺寸训练。
+  - F-theta 相机在主点附近的投影误差（最多 0.23 像素）与 NaN 梯度；LiDAR 正上方与正下方的 NaN 梯度。
+  - 未开启 x64 时，时间戳跨过 2^31 微秒会使位姿插值出错。时间差小于 35 分钟时，现在结果正确。
+  - `NCoreDataset` 不能用于多进程加载；`load_ncore_lidar_gt` 忽略解析器的 `seek_offset_sec`。读不出的点云被跳过时，现在会给出警告。
+  - 没有通道权重的 LPIPS 权重文件得到错误的数值，现在会报错。
+  - `jax.jit` 内的 `knn_scale_init` 对远离原点的点云误差很大。
+  - `GaussianScene.put()` 失败后，场景只改了一半。现在保持不变。
+- **命令行工具与示例**
+  - `splatax-profile` 无法回放以默认参数捕获的输入，也不对 `(sh0, shN)` 求导；在 `jax.jit` 内捕获会报错。现在前两种情况正常（编译回放时使用 `packed=False`），后一种给出警告并跳过。输出中写明回放是否经过编译。
+  - 某次渲染失败后，查看器停止服务所有客户端。现在只向该客户端报告错误。
+  - `examples/simple_trainer.py --antialiased` 用经典光栅化器验证模型。
+  - `eval_m360.py --mode run-configs` 在训练开始之前检查 LPIPS 权重，此前训练结束后才报错。
+
+### 文档与评测
+- 迁移指南列出了参数与 gsplat 不同的函数。`--deterministic` 的开销在 COLMAP 示例页上仍是旧数字（约 8%），已改为约 29%。评测页写明了 LPIPS 权重的导出方法，以及各行数据的来源。
+- CI 分四个进程运行测试，并且每周用允许范围内最新的依赖运行一次。
+
 ## [0.1.8] - 2026-12-22
 
 ### 变更

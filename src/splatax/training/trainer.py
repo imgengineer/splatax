@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import warnings
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -80,7 +81,10 @@ _SHARED_JIT_STEP_CACHE: OrderedDict[Any, Callable[..., Any]] = OrderedDict()
 
 
 class Trainer:
-    """End-to-end Flax NNX Gaussian Splatting trainer using ``Stage`` & ``Strategy``."""
+    """End-to-end Flax NNX Gaussian Splatting trainer using ``Stage`` & ``Strategy``.
+
+    The trainer keeps a copy of ``config`` as ``cfg``, whose fields cannot be changed.
+    """
 
     def __init__(
         self,
@@ -92,7 +96,7 @@ class Trainer:
         num_cameras: int = 1,
     ) -> None:
         self.scene = scene
-        self.cfg = config or TrainConfig()
+        self.cfg = (config or TrainConfig())._fixed_copy()
         if self.cfg.deterministic:
             # The bilateral grid, 2DGS and 3DGUT still accumulate gradients with float atomics
             # or scatter-adds. The depth loss samples the rendered depth bilinearly, whose
@@ -157,6 +161,13 @@ class Trainer:
         ):
             raise ValueError(
                 "shn_active_ratio < 1.0 requires shN_moment_dtype='bfloat16_row' or 'rmsprop_row'"
+            )
+        if float(self.cfg.shn_active_ratio) < 1.0 and not _use_pallas(jnp.float32):
+            warnings.warn(
+                "TrainConfig.shn_active_ratio has no effect: only the Pallas backend can drop "
+                "higher-order SH coefficients during training.",
+                UserWarning,
+                stacklevel=2,
             )
         if not (0.0 < float(self.cfg.tile_bwd_keep_ratio) <= 1.0):
             raise ValueError(
@@ -264,6 +275,8 @@ class Trainer:
             )
             self.strategy = DefaultStrategy(
                 absgrad=self.cfg.absgrad,
+                grow_grad2d=float(self.cfg.grow_grad2d),
+                prune_opa=float(self.cfg.prune_opa),
                 grow_budget_max=self.cfg.grow_budget_max,
                 post_prune_every=int(self.cfg.post_prune_every),
                 post_prune_stop_iter=int(self.cfg.post_prune_stop_iter),
@@ -277,6 +290,8 @@ class Trainer:
             if isinstance(self.strategy, MCMCStrategy)
             else self.strategy.initialize_state(scene_scale=self.scene_scale)
         )
+        # The default seed (42) keeps the key that strategies start from without one, key(0).
+        self.strategy_state["_rng_key"] = jax.random.key(int(self.cfg.seed) ^ 42)
 
         self.stage = Stage()
         self.stage.add_scene(self.scene, self._render_splats)
@@ -285,12 +300,12 @@ class Trainer:
         self._lr_cache: tuple[tuple[float, ...], Array] | None = None
         self._mcmc_scale_cache: tuple[float, Array] | None = None
         self._zero_f32_scalar: Array = jnp.asarray(0.0, dtype=jnp.float32)
-        self._shn_v_thr: float = -1.0
-        self._shn_v_thr_arr: Array = jnp.asarray(-1.0, dtype=jnp.float32)
+        self._set_shn_threshold(-1.0)
         self._n_scalar_cache: tuple[int, Array] | None = None
         self._sh_deg_scalar_cache: dict[int, Array] = {}
         self._reg_w_scalar_cache: dict[float, Array] = {}
-        self._owned_param_ids: set[int] = set()
+        # The parameters that the last step returned: the next one may donate them.
+        self._owned_params: dict[str, weakref.ref[Array]] = {}
         self._dummy_grad2d_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
         self._dummy_count_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
         self._dummy_radii_1: Array | None = jnp.zeros((1,), dtype=jnp.float32)
@@ -308,6 +323,11 @@ class Trainer:
         self._empty_isects: tuple[Any, Array] | None = None
         if self.cfg.use_bucketing:
             self._attach_bucket_hooks()
+
+    def _set_shn_threshold(self, value: float) -> None:
+        """Set the second moment up to which rows of ``shN`` are dropped (negative: keep all)."""
+        self._shn_v_thr = value
+        self._shn_v_thr_arr = jnp.asarray(value, dtype=jnp.float32)
 
     def current_means_lr(self, step: int) -> float:
         """Compute current learning rate for ``means`` (with optional exponential decay)."""
@@ -788,7 +808,12 @@ class Trainer:
         radial_coeffs: Array | None = None,
         tangential_coeffs: Array | None = None,
     ) -> dict[str, Any]:
-        """Run one forward + backward + optimizer + densification step."""
+        """Run one forward + backward + optimizer + densification step.
+
+        With ``TrainConfig.depth_loss``, ``depth_points`` holds the pixel coordinates ``(u, v)`` of
+        the depth samples of every camera, ``[C, M, 2]``, and ``depth_values`` their depths
+        ``[C, M]``. For a single camera, the first axis can be left out.
+        """
         if self._res_schedule:
             ds_factor = 1
             for until_s, ds_f in self._res_schedule:
@@ -818,8 +843,18 @@ class Trainer:
             self.cfg.depth_loss
             and depth_points is not None
             and depth_values is not None
-            and int(depth_points.shape[0]) > 0
+            and depth_points.size > 0
         )
+        if has_depth:
+            assert depth_points is not None and depth_values is not None
+            shape = depth_values.shape
+            if C > 1 or len(shape) > 1:
+                shape = (C, shape[-1])
+            if depth_values.shape != shape or depth_points.shape != (*shape, 2):
+                raise ValueError(
+                    f"depth_points {depth_points.shape} and depth_values {depth_values.shape} "
+                    f"must have the shapes [C, M, 2] and [C, M] for the C={C} cameras"
+                )
         has_aux = (
             self.pose_module is not None
             or self.bilateral_grid is not None
@@ -994,6 +1029,14 @@ class Trainer:
             nnz_pk = int(packed_slots_arr[-1])
             if nnz_pk > 0:
                 packed_cap = min(self._bucket_pair_cap(nnz_pk), n * C)
+        elif self.cfg.use_jit and self.cfg.packed:
+            warnings.warn(
+                "TrainConfig(packed=True) runs this training step without compilation, which is "
+                "much slower: only the Pallas backend compiles packed steps, for 3DGS and 2DGS "
+                "with pinhole cameras. Use packed=False.",
+                UserWarning,
+                stacklevel=3,
+            )
 
         compiled = self.cfg.use_jit and (not self.cfg.packed or packed_cap is not None)
         max_isects_aux = None
@@ -1089,7 +1132,13 @@ class Trainer:
         color_correct: bool | None = None,
         lpips_fn: LPIPS | None = None,
     ) -> dict[str, float]:
-        """Evaluate rendered novel views on ``val_frames`` using PSNR, SSIM, and LPIPS."""
+        """Evaluate rendered novel views on ``val_frames`` using PSNR, SSIM, and LPIPS.
+
+        With ``post_processing="ppisp"``, the renders get the learned vignetting and response curve
+        of the camera ``Frame.camera_idx``. Corrections of single training images (the exposure and
+        colors of the PPISP, the bilateral grid and the camera poses) are not applied, because
+        held-out views have none.
+        """
         return evaluate_trainer(
             self,
             Trainer,

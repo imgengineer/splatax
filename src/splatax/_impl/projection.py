@@ -14,7 +14,7 @@ import jax.numpy as jnp
 from jax import Array
 
 from .._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
-from .._math import _quat_scale_to_covar_preci
+from .._math import _mask_nonfinite_rows, _quat_scale_to_covar_preci
 
 
 def _world_to_cam(
@@ -141,11 +141,18 @@ def _fully_fused_projection(
     if covars is None:
         if quats is None or scales is None:
             raise ValueError("Provide either covars or (quats, scales)")
+        # The covariances hold the squares of the scales, which may overflow.
+        finite, means, quats, scales, _ = _mask_nonfinite_rows(
+            means, quats, scales, scales * scales
+        )
         covars_3x3, _ = _quat_scale_to_covar_preci(
             quats, scales, compute_covar=True, compute_preci=False, triu=False
         )
     else:
         covars_3x3 = _triu_to_full_3x3(covars) if covars.shape[-1] == 6 else covars
+        rows = covars_3x3.reshape(*covars_3x3.shape[:-2], 9)
+        finite, means, rows = _mask_nonfinite_rows(means, rows)
+        covars_3x3 = rows.reshape(covars_3x3.shape)
 
     means_c, covars_c = _world_to_cam(means, covars_3x3, viewmats)
     means2d, covars2d = _proj(means_c, covars_c, Ks, width, height, camera_model=camera_model)
@@ -156,18 +163,18 @@ def _fully_fused_projection(
     c11 = covars2d[..., 1, 1] + eps2d
     det_blur = c00 * c11 - c01 * c01
 
-    valid_det = det_blur > 0.0
+    valid_det = (det_blur > 0.0) & jnp.isfinite(det_blur)
     safe_det = jnp.where(valid_det, det_blur, 1.0)
     inv_det = jnp.where(valid_det, 1.0 / safe_det, 0.0)
     conics = jnp.stack([c11 * inv_det, -c01 * inv_det, c00 * inv_det], axis=-1)
 
     compensations = None
     if calc_compensations:
-        ratio = jnp.where(valid_det, det_orig / safe_det, 0.0)
+        ratio = jnp.where(valid_det, det_orig, 0.0) / safe_det
         compensations = jnp.sqrt(jnp.maximum(MIN_COMPENSATION * MIN_COMPENSATION, ratio))
 
     depths = means_c[..., 2]
-    valid = valid_det & (depths >= near_plane) & (depths <= far_plane)
+    valid = finite[..., None, :] & valid_det & (depths >= near_plane) & (depths <= far_plane)
 
     extend = jnp.full_like(depths, GAUSSIAN_EXTEND)
     if opacities is not None:

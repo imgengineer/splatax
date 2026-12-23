@@ -32,6 +32,7 @@ from .._constants import (
 from ._mgpu import (
     _REF_RO,
     _REF_WO,
+    _check_i32_offsets,
     _extract_splat,
     _mlir_sigmoid,
     _ptx_abs,
@@ -743,6 +744,7 @@ def _proj_2dgs_fwd_pallas(
         if emit_words:
             out_shape += (jax.ShapeDtypeStruct((B * C * n_vis_words,), jnp.int32),)
 
+    _check_i32_offsets(*(spec.size for spec in jax.tree.leaves(out_shape)))
     return mgpu_call(
         kernel,
         out_shape=out_shape,

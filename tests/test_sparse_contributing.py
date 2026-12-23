@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
+from _pallas_helpers import _backend_env
 from splatax import (
     build_sparse_tile_layout,
     fully_fused_projection,
@@ -330,3 +332,93 @@ def test_rasterize_to_indices_in_range_rejects_negative_range_start():
         rasterize_to_indices_in_range(-1, 1, trans, m2d, conics, opac, 16, 16, 16, offs, ids)
     with pytest.raises(ValueError, match="range_start must be >= 0"):
         rasterize_to_indices_in_range_2dgs(-1, 1, trans, m2d, ray_tf, opac, 16, 16, 16, offs, ids)
+
+
+_BACKENDS = [
+    "jax",
+    pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
+    pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
+]
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_intersections_can_be_computed_inside_a_loss(backend):
+    """They have no gradient; on the GPU, differentiating through them used to raise an error."""
+    *_, opacities, colors, _, _, radii, means2d, depths, conics, W, H, ts, tw, th = (
+        _setup_sparse_test()
+    )
+
+    def intersect(m2d, dep, con, opa):
+        _, ids, fids = isect_tiles(m2d, radii, dep, ts, tw, th, conics=con, opacities=opa)
+        return isect_offset_encode(ids, 1, tw, th), fids
+
+    def loss(m2d, con, opa, tiles=None):
+        tiles = intersect(m2d, depths * con[..., 0], con, opa) if tiles is None else tiles
+        return jnp.sum(rasterize_to_pixels(m2d, con, colors, opa, W, H, ts, *tiles)[0])
+
+    with _backend_env(backend):
+        args = (means2d, conics, opacities)
+        tiles = intersect(means2d, depths * conics[..., 0], conics, opacities)
+        want = jax.grad(loss, argnums=(0, 1, 2))(*args, tiles)
+        got = jax.jit(jax.grad(loss, argnums=(0, 1, 2)))(*args)
+        for g, w in zip(got, want, strict=True):
+            assert np.any(w)
+            np.testing.assert_allclose(g, w, rtol=1e-4, atol=1e-4)
+
+        active = jnp.arange(tw * th)
+        mask = jnp.ones((1, th, tw), dtype=bool)
+
+        def total(m2d, dep):
+            _, ids = isect_tiles_sparse(m2d, radii, dep, mask, active, 1, ts, tw, th)
+            return jnp.sum(m2d) + jnp.sum(dep) + jnp.sum(ids)
+
+        assert all(np.all(g == 1.0) for g in jax.grad(total, argnums=(0, 1))(means2d, depths))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_sparse_intersection_capacity_is_for_active_tiles_only(backend, packed):
+    """The pure JAX backend used to fill the capacity with the pairs of all tiles."""
+    rng = np.random.default_rng(0)
+    n_images, n, tile_size, tile_w, tile_h = 2, 200, 16, 40, 24
+    size = np.array([tile_w, tile_h]) * tile_size
+    means2d = rng.uniform(-30, size + 30, (n_images * n, 2)).astype(np.float32)
+    radii = rng.integers(0, 120, (n_images * n, 2)).astype(np.int32)
+    depths = rng.uniform(-1.0, 5.0, n_images * n).astype(np.float32)
+    image_ids = np.repeat(np.arange(n_images, dtype=np.int32), n)
+    pixels = np.unique(rng.integers((0, 100, 200), (n_images, 150, 290), (90, 3)), axis=0)
+    active, tile_mask, *_ = build_sparse_tile_layout(
+        jnp.asarray(pixels[:, 1:]), jnp.asarray(pixels[:, 0]), n_images, tile_size, tile_w, tile_h
+    )
+
+    want = []
+    order = np.argsort(depths, kind="stable")
+    for tile in np.asarray(active):
+        image, row, col = np.unravel_index(tile, (n_images, tile_h, tile_w))
+        start = np.array([col, row]) * tile_size
+        hit = (means2d - radii < start + tile_size) & (means2d + radii > start) & (radii > 0)
+        want.append([g for g in order if image_ids[g] == image and hit[g].all()])
+    total = sum(map(len, want))
+    assert 0 < total < 0.1 * np.sum(np.prod(np.ceil(2 * radii / tile_size), axis=-1))
+
+    shape = () if packed else (n_images, n)
+    inputs = [
+        jnp.asarray(a.reshape(*shape, *a.shape[1:]) if shape else a)
+        for a in (means2d, radii, depths)
+    ]
+    grid = (n_images, tile_size, tile_w, tile_h, jnp.asarray(image_ids) if packed else None)
+
+    def lists(offsets, ids):
+        assert np.all(np.asarray(ids)[int(offsets[-1]) :] == -1)
+        return [list(x) for x in np.split(np.asarray(ids), offsets)[1:-1]]
+
+    with _backend_env(backend):
+        assert lists(*isect_tiles_sparse(*inputs, tile_mask, active, *grid)) == want
+        exact = isect_tiles_sparse(*inputs, tile_mask, active, *grid, max_isects=total)
+        assert lists(*exact) == want
+        traced = jax.jit(lambda *a: isect_tiles_sparse(*a, tile_mask, active, *grid))(*inputs)
+        assert lists(*traced) == want
+        # Too small a capacity drops the pairs of the most distant Gaussians.
+        kept = lists(*isect_tiles_sparse(*inputs, tile_mask, active, *grid, max_isects=total // 2))
+        assert sum(map(len, kept)) == total // 2
+        assert all(got == full[: len(got)] for got, full in zip(kept, want, strict=True))

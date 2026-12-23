@@ -7,9 +7,11 @@
 Includes surface normal consistency loss (rendered normals vs depth-derived
 surface normals), depth distortion regularization (``distloss=True``), and
 ``DefaultStrategy(key_for_gradient="gradient_2dgs")`` with ``SelectiveAdam``.
+As in gsplat, the two regularizers start after steps 7,000 and 3,000, so a short run needs
+``--normal_start_iter`` and ``--dist_start_iter`` to use them.
 
 Usage:
-    uv run python examples/simple_trainer_2dgs.py --max_steps 100
+    uv run python examples/simple_trainer_2dgs.py --max_steps 100 --normal_start_iter 50 --dist_start_iter 50
     uv run python examples/simple_trainer_2dgs.py --data_dir data/garden --max_steps 30000
 """
 
@@ -51,10 +53,10 @@ class Config2DGS:
     ssim_lambda: float = 0.2
     normal_loss: bool = True
     normal_lambda: float = 0.05
-    normal_start_iter: int = 50
+    normal_start_iter: int = 7000
     dist_loss: bool = True
     dist_lambda: float = 0.01
-    dist_start_iter: int = 50
+    dist_start_iter: int = 3000
     absgrad: bool = False
     save_ply: bool = False
     log_every: int = 25
@@ -121,7 +123,9 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
             for f in frames
         ]
         centers = np.stack([np.asarray(f.camera.center, dtype=np.float32) for f in frames], axis=0)
-        scene_scale = max(float(np.linalg.norm(centers - centers.mean(axis=0), axis=-1).max()), 1.0)
+        extent = float(np.linalg.norm(centers - centers.mean(axis=0), axis=-1).max())
+        # As in gsplat. The cameras of a single position have no extent.
+        scene_scale = 1.1 * extent if extent > 0.0 else 1.0
         init_pts, init_rgb = jnp.asarray(pts), jnp.asarray(cols)
 
     scene = create_splats_from_points(
@@ -164,8 +168,8 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
 
         raw_params = {k: v.get_value() for k, v in scene.splats.items()}
         g2d_carrier = jnp.zeros((1, n, 2), dtype=jnp.float32)
-        use_dist = cfg.dist_loss and step >= cfg.dist_start_iter
-        use_normal = cfg.normal_loss and step >= cfg.normal_start_iter
+        use_dist = cfg.dist_loss and step > cfg.dist_start_iter
+        use_normal = cfg.normal_loss and step > cfg.normal_start_iter
 
         def _loss_fn(p_dict, c_g2d):
             colors = jnp.concatenate([p_dict["sh0"], p_dict["shN"]], axis=1)
@@ -274,6 +278,18 @@ def main() -> None:
     parser.add_argument("--result_dir", type=Path, default=Path("results/simple_trainer_2dgs"))
     parser.add_argument("--max_steps", type=int, default=200)
     parser.add_argument("--sh_degree", type=int, default=3)
+    parser.add_argument(
+        "--normal_start_iter",
+        type=int,
+        default=7000,
+        help="Step after which the normal consistency loss is used (default: 7000)",
+    )
+    parser.add_argument(
+        "--dist_start_iter",
+        type=int,
+        default=3000,
+        help="Step after which the depth distortion loss is used (default: 3000)",
+    )
     parser.add_argument("--absgrad", action="store_true")
     parser.add_argument("--save_ply", action="store_true")
     parser.add_argument("--log_every", type=int, default=25)

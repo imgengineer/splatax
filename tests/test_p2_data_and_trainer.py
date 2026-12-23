@@ -26,7 +26,9 @@ from splatax.io_manager import (
     EndoNeRFDataset,
     EndoNeRFParser,
     compute_undistort_maps,
+    load_colmap,
     load_colmap_binary,
+    load_colmap_images,
     load_colmap_text,
 )
 from splatax.training import (
@@ -207,6 +209,46 @@ def test_colmap_parser_uses_the_size_of_the_image_files(tmp_path: Path, factor, 
     assert ColmapDataset(parser, split="all").to_frames()[0].load_rgb().shape[:2] == size[::-1]
 
 
+def _write_distorted_scene(root: Path, num_images: int = 3) -> None:
+    """Images of one SIMPLE_RADIAL camera in ``images`` and, at a quarter of the size, ``images_4``."""
+    pose = ((1, 0, 0, 0), (0, 0, 0), 1)
+    _write_colmap_binary_scene(
+        root,
+        [(1, 2, 400, 200, (360, 200, 100, 0.05))],
+        [(i + 1, *pose, f"im{i}.png") for i in range(num_images)],
+        [(1, (0, 0, 2), (10, 20, 30), [(1, 0)])],
+    )
+    (root / "images_4").mkdir()
+    for i in range(num_images):
+        _write_dummy_rgb(root / "images" / f"im{i}.png", 400, 200, seed=i)
+        _write_dummy_rgb(root / "images_4" / f"im{i}.png", 100, 50, seed=i)
+
+
+def test_images_of_a_camera_share_its_undistortion_maps(tmp_path: Path):
+    _write_distorted_scene(tmp_path)
+    for frames in (
+        load_colmap(tmp_path, undistort=True),
+        load_colmap_images(tmp_path, undistort=True),
+    ):
+        maps = frames[0].undistort_maps
+        assert maps is not None and maps[0].shape == (200, 400)
+        for frame in frames[1:]:
+            assert frame.undistort_maps is not None
+            assert frame.undistort_maps[0] is maps[0] and frame.undistort_maps[1] is maps[1]
+            assert frame.mask is frames[0].mask
+
+
+def test_undistorted_images_keep_the_size_of_a_downsampled_folder(tmp_path: Path):
+    _write_distorted_scene(tmp_path)
+    parser = ColmapParser(tmp_path, factor=4, undistort=True)
+    frame = load_colmap_images(tmp_path, "images_4", undistort=True)[0]
+    # The loader trained on images_4 upsampled to the 400 x 200 pixels of the reconstruction.
+    assert (frame.camera.width, frame.camera.height) == parser.imsize_dict[1] == (98, 48)
+    np.testing.assert_allclose(frame.camera.K, parser.Ks_dict[1], rtol=1e-6)
+    want = ColmapDataset(parser, split="all").to_frames()[0].load_rgb()
+    np.testing.assert_array_equal(frame.load_rgb(), want)
+
+
 def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
     scene_dir = bench_dataset.build_synthetic_colmap_scene(
         tmp_path / "syn", num_views=12, width=48, height=48, num_gt_splats=40, seed=5
@@ -247,9 +289,12 @@ def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
                 "--depth-loss",
                 "--resolution",
                 "2",
+                "--eval-steps",
+                "100",
                 "--no-compilation-cache",
             ]
         )
+    assert run.call_args.kwargs["eval_steps"] == (100, 30_000)
     resized = run.call_args.args[0][0]
     assert resized.load_rgb().shape == (24, 24, 3)
     assert run.call_args.kwargs["val_frames"][0].camera.width == 24
@@ -298,6 +343,89 @@ def test_train_command_uses_the_settings_of_the_strategy(tmp_path: Path, options
     cfg = run.call_args.args[3]
     assert (cfg.init_opacity, cfg.init_scale, cfg.opacity_reg, cfg.scale_reg) == expected
     assert cfg.cap_max == 5000 and cfg.means_lr_final == 1.6e-6
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], {"seed": 42, "sh_degree": 3, "grow_grad2d": 0.0002, "prune_opa": 0.005}),
+        (["--seed", "7", "--sh-degree", "1", "--prune-opa", "0.05"], {"seed": 7, "sh_degree": 1}),
+        (["--absgrad", "--antialiased"], {"grow_grad2d": 0.0006, "antialiased": True}),
+        (["--absgrad", "--grow-grad2d", "0.0008"], {"absgrad": True, "grow_grad2d": 0.0008}),
+        (
+            ["--mode", "2dgs", "--normal-loss-weight", "0.05", "--dist-loss-weight", "0.01"],
+            {"normal_loss_weight": 0.05, "normal_start_iter": 7000}
+            | {"dist_loss_weight": 0.01, "dist_start_iter": 3000},
+        ),
+        (
+            ["--normal-start-iter", "10", "--dist-start-iter", "20"],
+            {"normal_loss_weight": 0.0, "normal_start_iter": 10, "dist_start_iter": 20},
+        ),
+    ],
+)
+def test_train_command_passes_its_options_to_the_config(tmp_path: Path, options, expected):
+    from splatax.training import trainer
+
+    with (
+        patch.object(trainer, "load_colmap_images"),
+        patch.object(trainer, "load_colmap_points", return_value=(None, None)),
+        patch.object(trainer, "train") as run,
+    ):
+        trainer.main([str(tmp_path), "--no-compilation-cache", *options])
+    cfg = run.call_args.args[3]
+    assert {name: getattr(cfg, name) for name in expected} == expected
+    scene = create_splats_from_points(jnp.zeros((4, 3)), jnp.zeros((4, 3)), sh_degree=cfg.sh_degree)
+    strategy = Trainer(scene, cfg).strategy
+    assert (strategy.grow_grad2d, strategy.prune_opa) == (cfg.grow_grad2d, cfg.prune_opa)
+
+
+def test_train_command_rejects_antialiasing_that_would_have_no_effect(tmp_path: Path, capsys):
+    from splatax.training import trainer
+
+    with pytest.raises(SystemExit):
+        trainer.main([str(tmp_path), "--mode", "2dgs", "--antialiased"])
+    assert "--antialiased requires --mode 3dgs" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "options,width",
+    [
+        ([], 1600),
+        (["--normalize"], 1600),
+        (["--test-every", "2"], 1600),
+        (["--depth-loss"], 1600),
+        (["--normalize", "--resolution", "1"], 1700),
+        (["--factor", "1"], 1700),
+        (["--factor", "2"], 850),
+    ],
+)
+def test_train_command_limits_the_image_width_with_every_option(tmp_path: Path, options, width):
+    from splatax.training import trainer
+
+    scene = bench_dataset.build_synthetic_colmap_scene(
+        tmp_path / "syn", num_views=4, width=1700, height=32, num_gt_splats=16, seed=5
+    )
+    with patch.object(trainer, "train") as run:
+        trainer.main([str(scene), "--no-compilation-cache", *options])
+    frames = [*run.call_args.args[0], *(run.call_args.kwargs["val_frames"] or [])]
+    assert len(frames) == 4
+    for frame in frames:
+        assert frame.camera.width == frame.load_rgb().shape[1] == width
+
+
+@pytest.mark.parametrize("radius,expected", [(5.0, 5.5), (0.05, 0.055), (0.0, 1.0)])
+def test_train_uses_the_scene_scale_of_gsplat(radius: float, expected: float):
+    """1.1 times the largest distance of a camera from their mean, in any unit of length."""
+    from splatax.training import trainer
+
+    frames = []
+    for angle in np.linspace(0.0, 2.0 * np.pi, 4, endpoint=False):
+        pose = np.eye(4)
+        pose[:2, 3] = radius * np.cos(angle), radius * np.sin(angle)
+        frames.append(Frame(Path("unused.png"), ColmapCamera(pose, 20.0, 20.0, 8.0, 8.0, 16, 16)))
+    points = np.random.default_rng(0).uniform(size=(8, 3))
+    result = trainer.train(frames, points, points, TrainConfig(max_steps=0, sh_degree=0))
+    assert result.scene_scale == pytest.approx(expected)
 
 
 def test_view_command_starts_at_the_first_camera_of_a_normalized_model(tmp_path: Path):
@@ -835,6 +963,8 @@ def test_m360_cold_cache_flag_reaches_both_workers(tmp_path: Path, monkeypatch):
         "--out-dir",
         str(tmp_path),
         "--no-compilation-cache",
+        "--lpips-backend",
+        "gabor",
     ]
     monkeypatch.setattr(sys, "argv", argv)
     with patch("subprocess.run") as run:

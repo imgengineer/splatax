@@ -108,11 +108,6 @@ def minimum(a, b):
 
 
 @cute.jit
-def gt_mask(a, b):
-    return binary(a, b, "set.gt.u32.f16x2")
-
-
-@cute.jit
 def exp(a):
     return exp2(mul(a, pack(1.4426950409, 1.4426950409)))
 

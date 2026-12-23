@@ -20,8 +20,14 @@ from .._constants import (
     MIN_ONE_MINUS_ALPHA,
     TRANSMITTANCE_THRESHOLD,
 )
-from .._math import _normalize_backgrounds, _normalize_tile_masks, _quat_to_rotmat
+from .._math import (
+    _mask_nonfinite_rows,
+    _normalize_backgrounds,
+    _normalize_tile_masks,
+    _quat_to_rotmat,
+)
 from ..pallas._vma import vary_like, vary_outputs, vma_bwd, vma_fwd
+from .rasterize import _composite_weights
 
 
 def _fully_fused_projection_2dgs(
@@ -41,6 +47,7 @@ def _fully_fused_projection_2dgs(
 ):
     """Differentiable 2DGS projection returning ray_transforms [..., 3, 3] and cam normals."""
     del eps2d, sparse_grad
+    finite, means, quats, scales = _mask_nonfinite_rows(means, quats, scales)
     R_cw = viewmats[..., :3, :3]  # [..., C, 3, 3]
     t_cw = viewmats[..., :3, 3]  # [..., C, 3]
 
@@ -83,7 +90,8 @@ def _fully_fused_projection_2dgs(
     ry = jnp.ceil(GAUSSIAN_EXTEND * jnp.sqrt(jnp.maximum(1e-4, half_ext_y)))
 
     valid = (
-        valid_d
+        finite[..., None, :]
+        & valid_d
         & (depths > near_plane)
         & (depths < far_plane)
         & ~((rx <= radius_clip) & (ry <= radius_clip))
@@ -665,7 +673,7 @@ def accumulate_2dgs(
     image_height: int,
 ) -> tuple[Array, Array, Array]:
     """Differentiable 2DGS accumulation over explicit (gaussian, pixel, image) lists."""
-    C = colors.shape[0]
+    out_shape = (*colors.shape[:-2], image_height, image_width)
     D = colors.shape[-1]
     dtype = colors.dtype
     m2d = means2d.reshape(-1, 2)
@@ -676,9 +684,9 @@ def accumulate_2dgs(
 
     if gaussian_ids.shape[0] == 0:
         return (
-            jnp.zeros((C, image_height, image_width, D), dtype=dtype),
-            jnp.zeros((C, image_height, image_width, 1), dtype=dtype),
-            jnp.zeros((C, image_height, image_width, 3), dtype=dtype),
+            jnp.zeros((*out_shape, D), dtype=dtype),
+            jnp.zeros((*out_shape, 1), dtype=dtype),
+            jnp.zeros((*out_shape, 3), dtype=dtype),
         )
 
     px = (pixel_ids % image_width).astype(dtype) + 0.5
@@ -691,25 +699,15 @@ def accumulate_2dgs(
     flat_pix = image_ids * (image_height * image_width) + pixel_ids
     order = jnp.argsort(flat_pix, stable=True)
     spix = flat_pix[order]
-    sa = alphas[order]
     sg = gaussian_ids[order]
+    weights = _composite_weights(alphas[order], spix)
 
-    log_oma = jnp.log(jnp.maximum(1.0 - sa, MIN_ONE_MINUS_ALPHA))
-    is_new = jnp.concatenate([jnp.array([True]), spix[1:] != spix[:-1]])
-    cum_log = jnp.cumsum(log_oma)
-    seg_start = jax.lax.associative_scan(
-        jnp.maximum, jnp.where(is_new, jnp.arange(spix.shape[0]), 0)
-    )
-    prev_cum = jnp.where(seg_start > 0, cum_log[jnp.maximum(seg_start - 1, 0)], 0.0)
-    trans = jnp.exp((cum_log - log_oma) - prev_cum)
-    weights = sa * trans
-
-    total_pix = C * image_height * image_width
+    total_pix = math.prod(out_shape)
     out_rgb = jnp.zeros((total_pix, D), dtype=dtype).at[spix].add(weights[:, None] * col[sg])
     out_alpha = jnp.zeros((total_pix,), dtype=dtype).at[spix].add(weights)
     out_nor = jnp.zeros((total_pix, 3), dtype=dtype).at[spix].add(weights[:, None] * nor[sg])
     return (
-        out_rgb.reshape(C, image_height, image_width, D),
-        out_alpha.reshape(C, image_height, image_width, 1),
-        out_nor.reshape(C, image_height, image_width, 3),
+        out_rgb.reshape(*out_shape, D),
+        out_alpha.reshape(*out_shape, 1),
+        out_nor.reshape(*out_shape, 3),
     )

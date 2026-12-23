@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 from jax import Array
 
@@ -129,6 +130,10 @@ def isect_tiles(
     means2d = jnp.asarray(means2d)
     radii = jnp.asarray(radii)
     depths = jnp.asarray(depths)
+    # The outputs are integers, and the GPU kernels have no differentiation rule.
+    means2d, depths, conics, opacities, _ell_means2d = jax.lax.stop_gradient(
+        (means2d, depths, conics, opacities, _ell_means2d)
+    )
     if _use_pallas(depths.dtype):
         from ..pallas.isect import isect_tiles_pallas
 
@@ -285,6 +290,7 @@ def isect_tiles_lidar(
     """
     _check_isects(max_isects or 0)
     depths = jnp.asarray(depths)
+    means2d, depths = jax.lax.stop_gradient((means2d, depths))
     if _use_pallas(depths.dtype):
         from ..pallas.lidar import isect_tiles_lidar_pallas
 
@@ -490,6 +496,7 @@ def isect_tiles_sparse(
     means2d = jnp.asarray(means2d)
     radii = jnp.asarray(radii)
     depths = jnp.asarray(depths)
+    means2d, depths = jax.lax.stop_gradient((means2d, depths))
     if _use_pallas(depths.dtype):
         from ..pallas.sparse import isect_tiles_sparse_pallas
 

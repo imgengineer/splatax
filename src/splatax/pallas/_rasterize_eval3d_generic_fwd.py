@@ -157,8 +157,9 @@ def _forward_eval3d_pallas(
         s_idx_ref,
         s_attr_ref,
     ):
-        tile_global = mgpu_program_id(0)
-        sub_id = mgpu_program_id(1)
+        block_id = mgpu_program_id(0)
+        tile_global = block_id // jnp.int32(subs_per_tile)
+        sub_id = block_id % jnp.int32(subs_per_tile)
         sub_y = sub_id // jnp.int32(subs_x)
         sub_x = sub_id % jnp.int32(subs_x)
         img_id = tile_global // jnp.int32(num_tiles_per_img)
@@ -337,7 +338,7 @@ def _forward_eval3d_pallas(
                                 s_attr_ref, jnp.int32(col_row[c] * chunk_sz) + k_i32
                             )
                             if prefetch_col
-                            else col_ref[base_c + jnp.int32(c)]
+                            else mgpu_load(col_ref, base_c + jnp.int32(c))
                         )
                         acc_list.append(acc_s[c] + fac * cv)
 
@@ -403,7 +404,7 @@ def _forward_eval3d_pallas(
             jax.ShapeDtypeStruct((pixels,), jnp.int32),
             jax.ShapeDtypeStruct((pixels,), jnp.int32),
         ),
-        grid=(total_tiles, subs_per_tile),
+        grid=(total_tiles * subs_per_tile,),  # CUDA caps the y and z axes at 65,535 blocks
         scratch_types=(
             plgpu.SMEM((2 * chunk_sz,), jnp.int32),
             plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),

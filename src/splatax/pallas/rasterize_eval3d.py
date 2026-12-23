@@ -611,11 +611,9 @@ def rasterize_eval3d_pallas(
         return (
             jnp.zeros((*out_shape, D), dtype=jnp.float32),
             jnp.zeros((*out_shape, 1), dtype=jnp.float32),
-            jnp.zeros((*out_shape, 3), dtype=jnp.float32) if return_normals else None,
-            jnp.zeros((n_imgs * image_height * image_width,), dtype=jnp.int32)
-            if return_last_ids
-            else None,
+            jnp.full(out_shape, -1, dtype=jnp.int32) if return_last_ids else None,
             jnp.zeros(out_shape, dtype=jnp.int32) if return_sample_counts else None,
+            jnp.zeros((*out_shape, 3), dtype=jnp.float32) if return_normals else None,
         )
 
     means_bn = means.astype(jnp.float32).reshape(B, N, 3)

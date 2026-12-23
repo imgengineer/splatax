@@ -29,7 +29,6 @@ from .._cameras import (
     BivariateWindshieldModelParameters,
     CameraModel,
     ExternalDistortionModelParameters,
-    ExternalDistortionReferencePolynomial,
     FThetaCameraDistortionParameters,
     FThetaPolynomialType,
     OpenCVFisheyeCameraModel,
@@ -136,7 +135,7 @@ def _proj_ut_general_pallas(
 ) -> tuple[Array, Array, Array, Array, Array]:
     n_total = B * C * N
     block = 256
-    use_2d_grid = B * C <= 65535
+    use_2d_grid = cdiv(N, block) <= 65535  # CUDA caps the y axis, which is the first grid axis
     grid: tuple[int, ...] = (cdiv(N, block), B * C) if use_2d_grid else (cdiv(n_total, block),)
     use_radial_cull = (not global_z_order) and (cam_mode in (_CAM_LIDAR, _CAM_FTHETA))
     unroll_non_rs = (not has_rs) and (not has_ext_dist) and (cam_mode in (_CAM_PINHOLE, _CAM_ORTHO))
@@ -1271,15 +1270,8 @@ def fully_fused_projection_ut_pallas(
             raise TypeError(
                 f"Unsupported external distortion type: {type(external_distortion_coeffs).__name__}"
             )
-        if (
-            external_distortion_coeffs.reference_poly
-            == ExternalDistortionReferencePolynomial.BACKWARD
-        ):
-            hp = external_distortion_coeffs.horizontal_poly_inverse
-            vp = external_distortion_coeffs.vertical_poly_inverse
-        else:
-            hp = external_distortion_coeffs.horizontal_poly
-            vp = external_distortion_coeffs.vertical_poly
+        hp = external_distortion_coeffs.horizontal_poly
+        vp = external_distortion_coeffs.vertical_poly
         ext_h_order = ref_compute_order(int(hp.shape[-1]))
         ext_v_order = ref_compute_order(int(vp.shape[-1]))
         hp_pad = jnp.pad(hp.astype(jnp.float32), (0, 21 - int(hp.shape[-1])))

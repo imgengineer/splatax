@@ -5,11 +5,12 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import math
 import os
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import FrozenInstanceError, dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -105,7 +106,117 @@ def parse_resolution_schedule_arg(spec: str) -> tuple[tuple[int, int], ...]:
 
 @dataclass
 class TrainConfig:
-    """Configuration for 3DGS / 2DGS / 3DGUT training."""
+    """Configuration for 3DGS / 2DGS / 3DGUT training.
+
+    Attributes:
+        max_steps: Number of steps of :func:`train`, and length of the decay to ``means_lr_final``.
+        sh_degree: Highest degree of the spherical harmonics (SH) that represent the colors.
+        sh_degree_interval: Steps between the activations of two SH degrees, starting with
+            degree 0.
+        init_opacity: Opacity of the initial Gaussians. Used by :func:`train` only.
+        init_scale: Factor on the initial scales, which are the RMS distances of the points to
+            their three nearest neighbors. Used by :func:`train` only.
+        means_lr: Learning rate of the positions, multiplied by the ``scene_scale`` of the
+            :class:`Trainer`.
+        means_lr_final: Learning rate of the positions after an exponential decay over
+            ``max_steps``, also multiplied by the scene scale. ``None`` keeps ``means_lr``.
+        means_lr_delay_steps: Length of a warm-up of the decaying learning rate in steps.
+        means_lr_delay_mult: Factor on the learning rate at the start of this warm-up.
+        scales_lr: Learning rate of the logarithmic scales.
+        opacities_lr: Learning rate of the opacity logits.
+        quats_lr: Learning rate of the quaternions.
+        sh0_lr: Learning rate of the SH coefficients of degree 0.
+        shN_lr: Learning rate of the SH coefficients of higher degrees, ``shN``.
+        shN_moment_dtype: Storage of the Adam moments of ``shN``: ``"float32"``, ``"bfloat16"``,
+            ``"bfloat16_row"`` (bfloat16 first moments and one second moment per Gaussian) or
+            ``"rmsprop_row"`` (only the second moment per Gaussian).
+        shn_active_ratio: Fraction of the Gaussians whose ``shN`` is rendered and trained: those
+            with the largest second moments. Values below 1 require ``"bfloat16_row"`` or
+            ``"rmsprop_row"`` moments and have an effect only on the Pallas backend with one
+            camera per step.
+        shn_active_start_iter: First step with this selection.
+        shn_active_update_every: Steps between two updates of its threshold.
+        resolution_schedule: Pairs ``(until_step, factor)``. The images are downsampled by the
+            ``factor`` of the first pair with ``step < until_step``, unless a side would become
+            shorter than 16 pixels.
+        tile_bwd_keep_ratio: Expected fraction of the screen tiles that pass on their gradient.
+            Tiles with a large gradient are kept more often.
+        tile_bwd_start_iter: First step with this sampling.
+        tile_bwd_stop_iter: First step after this sampling. ``None`` samples until the end.
+        adam_bias_correction: Whether to correct the bias of the Adam moments.
+        ssim_lambda: Weight of the SSIM term in the image loss
+            ``(1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM)``.
+        opacity_reg: Weight of the mean opacity in the loss.
+        scale_reg: Weight of the mean scale in the loss.
+        normal_loss_weight: Weight of the loss between the rendered normals and the normals of the
+            depth map. 2DGS only.
+        normal_loss_depth: Depth map that these normals are computed from, ``"expected"`` or
+            ``"accumulated"``.
+        normal_start_iter: Step after which the normal loss is active, or 0 for all steps.
+        dist_loss_weight: Weight of the depth distortion loss. 2DGS only.
+        dist_start_iter: Step after which the distortion loss is active, or 0 for all steps.
+        near_plane: Smallest rendered depth. ``None`` selects 0.2 for 2DGS and 0.01 otherwise.
+        far_plane: Largest rendered depth. ``None`` selects 200 for 2DGS and 1e10 otherwise.
+        depth_loss: Whether to compare the rendered depth with the sparse depths given to
+            :meth:`Trainer.train_step`: the L1 distance of the inverse depths times the scene
+            scale.
+        depth_lambda: Weight of the depth loss.
+        pose_opt: Whether to optimize a correction of the camera pose of every training image.
+        pose_opt_lr: Learning rate of the pose corrections.
+        pose_opt_reg: Weight decay of the pose corrections.
+        post_processing: Color correction of the renders in the loss: ``"none"``,
+            ``"bilateral_grid"`` (see :class:`BilateralGrid`) or ``"ppisp"`` (see :class:`PPISP`).
+        bilateral_grid_shape: Number of grid cells in x, y and luminance.
+        bilateral_grid_lr: Learning rate of the bilateral grids.
+        bilateral_grid_tv_weight: Weight of the total variation of the grids in the loss.
+        ppisp_lr: Learning rate of the PPISP parameters.
+        ppisp_reg_weight: Factor on the regularization of :class:`PPISPConfig` in the loss.
+        lpips_net: Network of the LPIPS metric in :meth:`Trainer.evaluate`, ``"alex"`` or ``"vgg"``.
+        eval_color_correct: Whether :meth:`Trainer.evaluate` also reports the metrics of
+            color-corrected renders.
+        strategy: ``"default"`` for :class:`~splatax.DefaultStrategy` or ``"mcmc"`` for
+            :class:`~splatax.MCMCStrategy`.
+        mode: ``"3dgs"``, ``"2dgs"`` or ``"3dgut"``. In the last mode, only the MCMC strategy adds
+            Gaussians.
+        packed: Whether the projection returns only the visible Gaussians. Such steps are compiled
+            only on the Pallas backend, for 3DGS and 2DGS with pinhole cameras. They ignore
+            ``shn_active_ratio`` and ``tile_bwd_keep_ratio``.
+        absgrad: Whether the default strategy uses sums of absolute gradients (AbsGS). It then
+            needs a larger ``grow_grad2d``, for example 0.0006.
+        grow_grad2d: Gradient above which the default strategy clones or splits a Gaussian.
+        prune_opa: Opacity below which the default strategy removes a Gaussian.
+        antialiased: Whether to use the antialiasing of Mip-Splatting. 3DGS only.
+        tile_size: Side length of the screen tiles in pixels.
+        cap_max: Largest number of Gaussians of the MCMC strategy.
+        grow_budget_max: Largest number of Gaussians after the densification of the default
+            strategy. The limit rises to this value from the initial number, and the Gaussians with
+            the largest gradients are preferred. ``None`` sets no limit. Requires
+            ``use_bucketing``.
+        post_prune_every: Steps between removals of transparent Gaussians after the densification
+            of the default strategy, or 0 for none. Requires ``use_bucketing``.
+        post_prune_stop_iter: Last step with such a removal.
+        post_prune_opa: Opacity below which they remove a Gaussian.
+        seed: Seed of the image order in :func:`train` and of the random numbers of the strategy,
+            the tile sampling and the rounding of bfloat16 second moments.
+        deterministic: Whether to use bitwise-reproducible gradients. 3DGS only, see
+            :func:`~splatax.rasterization`.
+        use_jit: Whether to compile the training step and the evaluation. Uncompiled steps ignore
+            ``shn_active_ratio`` and ``tile_bwd_keep_ratio``.
+        use_bucketing: Whether to pad the arrays to a capacity (see :func:`bucket_capacity`), so
+            that a new number of Gaussians does not always need a new compilation.
+        bucket_min_size: Smallest capacity.
+        bucket_step: Distance between the capacities. ``None`` selects powers of two and, for large
+            scenes, quarters between them.
+        jit_cache_maxsize: Number of compiled functions that the trainer keeps.
+        adaptive_max_isects: Whether to start with a small buffer for the intersections of
+            Gaussians and tiles, which grows on demand.
+        cache_images: Whether to keep the decoded images in host memory. ``"auto"`` does so up to
+            4 GiB. Used by :func:`train` only.
+        num_workers: Number of processes that load images otherwise. Used by :func:`train` only.
+        normalize: Whether the input cameras and points were normalized (``None``: unknown).
+            Training does not use it. It is stored in checkpoints, which can then only be resumed
+            in the same frame.
+    """
 
     max_steps: int = 30_000
     sh_degree: int = 3
@@ -157,6 +268,8 @@ class TrainConfig:
     mode: Literal["3dgs", "2dgs", "3dgut"] = "3dgs"
     packed: bool = False
     absgrad: bool = False
+    grow_grad2d: float = 0.0002
+    prune_opa: float = 0.005
     antialiased: bool = False
     tile_size: int = 16
     cap_max: int = 1_000_000
@@ -174,9 +287,24 @@ class TrainConfig:
     adaptive_max_isects: bool = True
     cache_images: bool | Literal["auto"] = False
     num_workers: int = DEFAULT_NUM_WORKERS
-    # Whether the input cameras and points were normalized (None: unknown). Training does not use
-    # it. It is stored in checkpoints, which can then only be resumed in the same frame.
     normalize: bool | None = None
+
+    def _fixed_copy(self) -> TrainConfig:
+        """Return a copy that refuses changes, as a trainer would ignore most of them."""
+        fixed = copy.copy(self)
+        fixed.__dict__["_fixed"] = True
+        return fixed
+
+    if not TYPE_CHECKING:  # Seeing this method, type checkers would accept misspelled fields.
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            if "_fixed" in self.__dict__:
+                raise FrozenInstanceError(
+                    f"Cannot change {name!r}: a Trainer reads its configuration when it is "
+                    "created. Create a new Trainer with dataclasses.replace(trainer.cfg, ...) "
+                    "instead, and load a checkpoint of the old one to continue its training"
+                )
+            super().__setattr__(name, value)
 
     def _geometry_weights(self, step: int) -> tuple[float, float]:
         """Return the 2DGS weights active at this step on every training path."""

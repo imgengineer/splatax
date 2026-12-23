@@ -8,6 +8,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from splatax._math import SafeNormalize, compute_inverse_polynomial, safe_normalize
 from splatax.geometry.functional import pose as geom_pose, quaternion as geom_quat
@@ -36,6 +37,26 @@ def test_pose_interpolation_preserves_time_differences():
         0.5,
     )
     np.testing.assert_allclose(mid, 0.5)
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+@pytest.mark.parametrize("boundary", [2**31, 2**32])
+def test_pose_interpolation_of_times_that_wrap_around(dtype, boundary):
+    # Without x64, 64-bit microseconds wrap around to 32 bits every 72 minutes.
+    times = np.array([boundary - 100_000, boundary + 100_000], dtype)
+    query = np.array([boundary + d for d in (-150_000, -50_000, 50_000, 150_000)], dtype)
+    fraction = np.array([-0.25, 0.25, 0.75, 1.25])
+    q = jnp.tile(jnp.array([0.0, 0.0, 0.0, 1.0]), (4, 1))
+    start = (jnp.zeros((4, 3)), q, np.repeat(times[:1], 4))
+    end = (jnp.ones((4, 3)), q, np.repeat(times[1:], 4))
+    for poses in ((*start, *end), (*end, *start)):
+        out = geom_pose.trajectory_transform_point_2poses(*poses, jnp.zeros((4, 3)), query)
+        np.testing.assert_allclose(out["point"][:, 0], fraction, atol=1e-6)
+        assert out["out_of_bounds"].tolist() == [True, False, False, True]
+    t, _ = geom_pose.se3_interpolate_tracks(
+        jnp.array([[0.0] * 3, [1.0] * 3]), q[:2], times, [0] * 4, [2] * 4, query
+    )
+    np.testing.assert_allclose(t[:, 0], fraction.clip(0, 1), atol=1e-6)
 
 
 def test_quaternion_all_ops_and_grads():

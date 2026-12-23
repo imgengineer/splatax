@@ -9,6 +9,7 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env
@@ -25,6 +26,8 @@ from splatax import (
     compute_lidar_tiling,
     rasterization,
 )
+from splatax._cameras import ExternalDistortionReferencePolynomial
+from splatax._lidar import sensor_angles_to_rays
 from splatax._ops import fully_fused_projection_with_ut
 
 
@@ -124,6 +127,48 @@ def test_3dgut_ftheta_windshield_and_rolling_shutter():
     assert jnp.all(jnp.isfinite(renders))
 
 
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "jax",
+        pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
+        pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
+    ],
+)
+def test_windshield_reference_does_not_change_the_image(backend):
+    """As in gsplat, the forward polynomials distort the rays, whichever pair is the reference."""
+    means, quats, scales, opacities, colors, viewmats, Ks = _make_ut_scene(N=12)
+
+    def render(reference):
+        windshield = BivariateWindshieldModelParameters(
+            horizontal_poly=(0.05, 1.1, 0.0),
+            vertical_poly=(0.0, 0.0, 0.9),
+            horizontal_poly_inverse=(-0.05 / 1.1, 1 / 1.1, 0.0),
+            vertical_poly_inverse=(0.0, 0.0, 1 / 0.9),
+            reference_poly=reference,
+        )
+        return rasterization(
+            means,
+            quats,
+            scales,
+            opacities,
+            colors,
+            viewmats,
+            Ks,
+            24,
+            24,
+            packed=False,
+            with_ut=True,
+            with_eval3d=True,
+            external_distortion_coeffs=windshield,
+        )[0]
+
+    with _backend_env(backend):
+        forward, backward = map(render, ExternalDistortionReferencePolynomial)
+    assert jnp.max(forward) > 0.1
+    np.testing.assert_array_equal(forward, backward)
+
+
 def test_ut_gradient_stays_finite_near_the_camera_plane():
     """Far off the axis, the distortion polynomial gives coordinates whose squares overflow."""
     means = jnp.array([[0.0, 0.0, 2.0], [3.0, 0.0, 1e-3]])
@@ -201,3 +246,35 @@ def test_lidar_tiling_isect_and_eval3d_render():
     assert alphas.shape == (1, n_rows, n_cols, 1)
     assert jnp.all(jnp.isfinite(renders))
     assert float(jnp.max(alphas)) > 0.0
+
+
+@pytest.mark.parametrize("clockwise", [False, True])
+def test_lidar_partial_view_keeps_every_ray_in_its_azimuth_tile(clockwise):
+    """Also when the row offsets put the first column on both sides of +-180 degrees."""
+    rng = np.random.default_rng(0)
+    sign = -1.0 if clockwise else 1.0
+    direction = SpinningDirection.CLOCKWISE if clockwise else SpinningDirection.COUNTER_CLOCKWISE
+    for start in (179.5, -179.5, 180.0, *rng.uniform(-180.0, 180.0, 20)):
+        for max_offset in (0.0, 2.0):
+            azimuths = np.deg2rad(start + sign * np.linspace(0.0, 120.0, 32))
+            offsets = np.deg2rad(rng.uniform(-max_offset, max_offset, 8))
+            params = RowOffsetStructuredSpinningLidarModelParameters(
+                row_elevations_rad=np.deg2rad(np.linspace(10.0, -20.0, 8)),
+                column_azimuths_rad=azimuths,
+                row_azimuth_offsets_rad=offsets,
+                spinning_frequency_hz=10.0,
+                spinning_direction=direction,
+            )
+            # Distance of every ray from the start of the view, without any wrapping.
+            rel = sign * (azimuths[None, :] + offsets[:, None])
+            rel -= rel.min()
+            assert params.fov_horiz_rad.span == pytest.approx(rel.max(), abs=1e-5)
+            angles = params.elements_to_sensor_angles(params.create_elements())
+            assert np.all(sensor_angles_to_rays(angles, params).valid)
+
+            tiling = compute_lidar_tiling(params, n_bins_elevation=4, max_pts_per_tile=16)
+            n_tiles = tiling.n_bins_azimuth
+            tile = np.repeat(np.arange(4 * n_tiles) % n_tiles, tiling.tiles_pack_info[:, 1])
+            column, row = np.asarray(tiling.tiles_to_elements_map).T
+            position = rel[row, column] / rel.max() * n_tiles
+            assert np.all((tile - 1e-4 <= position) & (position <= tile + 1 + 1e-4)), start

@@ -10,6 +10,7 @@ import functools
 import inspect
 import os
 import pickle
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -102,7 +103,13 @@ def _parse_capture_spec(spec: str) -> list[tuple[Path, range]]:
 
 
 def capture_inputs(*, envvar: str) -> Callable[[_F], _F]:
-    """Decorator that captures bound arguments to disk when `envvar` is set."""
+    """Decorator that captures bound arguments to disk when `envvar` is set.
+
+    The value of ``envvar`` is ``path:stop``, ``path:start:stop`` or ``path:start:stop:step``, or
+    several of these separated by commas, and selects the calls to capture by their index. Calls
+    inside ``jax.jit`` or ``jax.vmap`` have no values to save: they are skipped with a warning and
+    not counted.
+    """
 
     def decorator(fn: _F) -> _F:
         spec = os.environ.get(envvar, "").strip()
@@ -114,15 +121,26 @@ def capture_inputs(*, envvar: str) -> Callable[[_F], _F]:
 
         @functools.wraps(fn)
         def wrapped(*args, **kwargs):
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            # stop_gradient returns the concrete values of a call inside jax.grad.
+            inputs = jax.tree.map(
+                lambda x: jax.lax.stop_gradient(x) if isinstance(x, jax.Array) else x,
+                dict(bound.arguments),
+            )
+            if any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(inputs)):
+                warnings.warn(
+                    f"{envvar}: skipped a call of {fn.__name__} inside jax.jit or jax.vmap, where "
+                    "the inputs have no values to save.",
+                    stacklevel=2,
+                )
+                return fn(*args, **kwargs)
             idx = counter[0]
             counter[0] += 1
             for out_path, call_range in entries:
                 if idx in call_range:
-                    bound = sig.bind(*args, **kwargs)
-                    bound.apply_defaults()
                     payload = jax.tree.map(
-                        lambda x: np.asarray(x) if isinstance(x, jax.Array) else x,
-                        dict(bound.arguments),
+                        lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, inputs
                     )
                     out_path.parent.mkdir(parents=True, exist_ok=True)
                     dest = out_path.with_name(
@@ -192,8 +210,17 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     op = rasterization_2dgs if args.use_2dgs else rasterization
+    if args.jit:
+        if inputs.get("packed"):
+            print("Replaying with packed=False: packed=True cannot be compiled (see --no-jit).")
+        inputs.update(packed=False, sparse_grad=False)
 
-    array_keys = [k for k, v in inputs.items() if isinstance(v, jax.Array)]
+    array_keys = [
+        k
+        for k, v in inputs.items()
+        if isinstance(v, jax.Array)
+        or (isinstance(v, tuple) and all(isinstance(x, jax.Array) for x in v))  # (sh0, shN)
+    ]
     static_kwargs = {k: v for k, v in inputs.items() if k not in array_keys}
     array_inputs = {k: inputs[k] for k in array_keys}
     grad_keys = [k for k in ("means", "quats", "scales", "opacities", "colors") if k in inputs]
@@ -215,6 +242,7 @@ def main(argv: list[str] | None = None) -> None:
         for _ in range(args.warmup):
             jax.block_until_ready(run_fn(array_inputs))
     except jax.errors.ConcretizationTypeError:
+        args.jit = False
         run_fn = _run_arrays
         for _ in range(args.warmup):
             jax.block_until_ready(run_fn(array_inputs))
@@ -224,7 +252,10 @@ def main(argv: list[str] | None = None) -> None:
         with trace_range("iteration", payload=i):
             jax.block_until_ready(run_fn(array_inputs))
     elapsed = (perf_counter() - start) * 1000.0 / max(args.iterations, 1)
-    print(f"Mean latency over {args.iterations} iters (grad={args.grad}): {elapsed:.3f} ms")
+    print(
+        f"Mean latency over {args.iterations} iters (grad={args.grad}, jit={args.jit}): "
+        f"{elapsed:.3f} ms"
+    )
 
 
 __all__ = ["ProfileWorkload", "capture_inputs", "main", "profiler", "timeit"]

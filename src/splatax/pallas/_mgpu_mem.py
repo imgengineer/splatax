@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -35,6 +36,15 @@ _REF_WO = plgpu.RefType(read=False)
 
 
 _REF_RW = plgpu.RefType()
+
+
+def _check_i32_offsets(*sizes: int) -> None:
+    """Reject arrays with elements that a kernel's 32-bit offsets cannot reach (they would wrap)."""
+    if max(sizes) > 2**31 - 1:
+        raise ValueError(
+            f"This Pallas kernel uses 32-bit element offsets, at most {2**31 - 1:,}, but an array "
+            f"has {max(sizes):,} elements. Use fewer Gaussians, channels, or cameras per call."
+        )
 
 
 def _scalar_from_reg(reg: ir.Value) -> ir.Value:
@@ -74,6 +84,7 @@ def mgpu_load(
     upcast_i8_to_i32: bool = False,
 ) -> Array:
     """OOB-safe GMEM load supporting scalar or 1D ``WG_STRIDED`` vector indices."""
+    _check_i32_offsets(math.prod(ref.shape))
     ref_dtype = ref.dtype
     out_dtype = (
         jnp.int32 if (upcast_i8_to_i32 and ref_dtype in (jnp.int8, jnp.uint8)) else ref_dtype
@@ -168,6 +179,7 @@ def mgpu_load(
 
 def mgpu_store(ref: Any, idx: Array, val: Array, mask: Array | None = None) -> None:
     """OOB-safe GMEM store supporting scalar or 1D ``WG_STRIDED`` vector indices & int8 trunc."""
+    _check_i32_offsets(math.prod(ref.shape))
     ref_dtype = ref.dtype
     val_arr = jnp.asarray(
         val, dtype=(jnp.int32 if ref_dtype in (jnp.int8, jnp.uint8) else ref_dtype)
@@ -291,6 +303,7 @@ def _emit_atomic_add_v4_f32(
 
 def mgpu_atomic_add(ref: Any, idx: Array, val: Array, mask: Array | None = None) -> None:
     """Emit relaxed GPU global reduction atomic (``red.relaxed.gpu`` for f32, ``atomic_rmw`` for i32)."""
+    _check_i32_offsets(math.prod(ref.shape))
     dtype = ref.dtype
     if dtype not in (jnp.float32, jnp.int32, jnp.uint32):
         raise TypeError(f"mgpu_atomic_add supports float32/int32/uint32, got {dtype}")

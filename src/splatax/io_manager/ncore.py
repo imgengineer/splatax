@@ -17,6 +17,7 @@ import importlib
 import json
 import os
 import threading
+import warnings
 from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -394,6 +395,11 @@ class NCoreParser:
                 f"{len(self.frame_list)} frames across {self.num_cameras} cameras, "
                 f"{len(self.points)} init points, scene_scale={self.scene_scale:.3f}"
             )
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Modules cannot be pickled. These are used only while parsing.
+        modules = ("_ncore_data", "_ncore_v4", "_ncore_xform")
+        return {k: v for k, v in self.__dict__.items() if k not in modules}
 
     # ------------------------------------------------------------------
     # Public coordinate helper
@@ -811,11 +817,10 @@ class NCoreParser:
                 try:
                     pc = source.get_pc(pc_idx)
                 except Exception as exc:
-                    if self._verbose:
-                        print(
-                            f"[NCoreParser] Warning: failed to load point cloud "
-                            f"{pc_idx} from '{source_id}': {exc}"
-                        )
+                    warnings.warn(
+                        f"NCoreParser skips point cloud {pc_idx} of {source_id!r}: {exc}",
+                        stacklevel=2,
+                    )
                     continue
 
                 pc_world = pc.transform(
@@ -933,7 +938,12 @@ class NCoreParser:
                     continue
                 try:
                     pc = source.get_pc(pc_idx)
-                except Exception:
+                except Exception as exc:
+                    warnings.warn(
+                        f"NCoreParser skips point cloud {pc_idx} of {source_id!r} for the rigid "
+                        f"tracks: {exc}",
+                        stacklevel=2,
+                    )
                     continue
 
                 dyn_mask = np.asarray(source.get_pc_generic_data(pc_idx, "dynamic_flag")) == 1
@@ -1039,6 +1049,17 @@ class NCoreDataset:
 
         self._worker_lock = threading.Lock()
         self._worker_resources: dict[tuple[int, int], tuple[Any, dict[str, Any]]] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        # A worker process opens its own sequence loaders.
+        state = self.__dict__.copy()
+        del state["_worker_lock"], state["_worker_resources"]
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._worker_lock = threading.Lock()
+        self._worker_resources = {}
 
     def _get_camera_sensors(self) -> dict[str, Any]:
         worker_key = (os.getpid(), threading.get_ident())
@@ -1184,6 +1205,9 @@ def load_ncore_lidar_gt(
     Aligns poses with ``parser`` (including ``world -> world_global -> scene``
     and optional ``normalize_world_space`` similarity scaling) so LiDAR distance
     supervision matches camera poses directly.
+
+    The sweeps cover the time range that ``parser`` selected with ``seek_offset_sec`` and
+    ``duration_sec``. A ``duration_sec`` given here replaces the duration of the parser.
     """
     ncore_data, ncore_v4, _ = _import_ncore()
     ncore_lidar_cls = getattr(ncore_data, "RowOffsetStructuredSpinningLidarModelParameters", None)
@@ -1206,14 +1230,17 @@ def load_ncore_lidar_gt(
     if ncore_lidar_cls is not None and not isinstance(lidar_model, ncore_lidar_cls):
         return None
 
-    n_lidar = int(lidar_sensor.frames_count)
+    window = parser.time_range_us
+    stop_us = int(window.stop)
     if duration_sec is not None and duration_sec > 0 and parser.camera_ids:
         cam0 = loader.get_camera_sensor(parser.camera_ids[0])
         cam_ts = cam0.frames_timestamps_us
-        start_us = int(cam_ts[0, 0])
+        start_us = max(int(window.start), int(cam_ts[0, 0]))
         stop_us = min(start_us + int(duration_sec * 1e6), int(cam_ts[-1, 1]))
-        lidar_ts = lidar_sensor.frames_timestamps_us[:, 1]
-        n_lidar = min(n_lidar, int(np.searchsorted(lidar_ts, stop_us)) + 1)
+    sweep_ends = lidar_sensor.frames_timestamps_us[:, 1]
+    first = int(np.searchsorted(sweep_ends, window.start, side="right"))
+    stop = min(int(lidar_sensor.frames_count), int(np.searchsorted(sweep_ends, stop_us)) + 1)
+    n_lidar = max(stop - first, 0)
 
     lidar_coeffs = build_ncore_lidar_model_ext(lidar_model)
     n_rows = int(lidar_model.n_rows)
@@ -1230,7 +1257,8 @@ def load_ncore_lidar_gt(
     viewmats_rs = np.zeros((n_lidar, 4, 4), dtype=np.float32)
     ft = ncore_data.FrameTimepoint
 
-    for lfi in range(n_lidar):
+    for i in range(n_lidar):
+        lfi = first + i
         me = lidar_sensor.get_frame_ray_bundle_model_element(lfi)
         if me is None:
             continue
@@ -1240,8 +1268,8 @@ def load_ncore_lidar_gt(
         )
         rows = np.asarray(me[:, 0], dtype=np.int64)
         cols = np.asarray(me[:, 1], dtype=np.int64)
-        gt_dist[lfi, rows, cols, 0] = dist * dist_scale
-        valid[lfi, rows, cols, 0] = True
+        gt_dist[i, rows, cols, 0] = dist * dist_scale
+        valid[i, rows, cols, 0] = True
 
         T_start = np.asarray(
             lidar_sensor.get_frames_T_sensor_target("world", lfi, frame_timepoint=ft.START),
@@ -1250,7 +1278,7 @@ def load_ncore_lidar_gt(
         T_start_scene = parser.world_to_scene_poses(
             T_start, apply_normalization=parser.normalize_world_space
         )[0]
-        viewmats[lfi] = np.linalg.inv(T_start_scene.astype(np.float64)).astype(np.float32)
+        viewmats[i] = np.linalg.inv(T_start_scene.astype(np.float64)).astype(np.float32)
 
         T_end = np.asarray(
             lidar_sensor.get_frames_T_sensor_target("world", lfi, frame_timepoint=ft.END),
@@ -1259,7 +1287,7 @@ def load_ncore_lidar_gt(
         T_end_scene = parser.world_to_scene_poses(
             T_end, apply_normalization=parser.normalize_world_space
         )[0]
-        viewmats_rs[lfi] = np.linalg.inv(T_end_scene.astype(np.float64)).astype(np.float32)
+        viewmats_rs[i] = np.linalg.inv(T_end_scene.astype(np.float64)).astype(np.float32)
 
     return LidarGroundTruth(
         lidar_id=target_lidar,

@@ -391,6 +391,19 @@ def _quat_scale_to_covar_preci(
     return covars, precis
 
 
+def _mask_nonfinite_rows(*params: Array) -> tuple[Array, ...]:
+    """Mask of the Gaussians that are finite in all parameters, followed by the parameters.
+
+    The parameters of the other Gaussians become ones. These Gaussians are not rendered, but if
+    their values took part in the computation, the gradients of everything that the Gaussians
+    share, such as the cameras, would be NaN.
+    """
+    finite = jnp.ones(params[0].shape[:-1], dtype=bool)
+    for p in params:
+        finite &= jnp.all(jnp.isfinite(p), axis=-1)
+    return finite, *(jnp.where(finite[..., None], p, 1.0) for p in params)
+
+
 def _normalize_backgrounds(
     backgrounds: Array,
     batch_img_shape: tuple[int, ...],

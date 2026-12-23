@@ -57,19 +57,31 @@ def _check_lidar_projection(projection: object) -> None:
         raise TypeError(f"Unsupported LiDAR projection: {type(projection).__name__}")
 
 
+def _ray_angles(rays: Array) -> Array:
+    x, y, z = rays[..., 0], rays[..., 1], rays[..., 2]
+    return jnp.stack([jnp.arctan2(z, jnp.hypot(x, y)), jnp.arctan2(y, x)], axis=-1)
+
+
 def sensor_rays_to_sensor_angles(
     sensor_rays: Array,
     *,
     allow_device_transfer: bool = False,
 ) -> SensorAnglesReturn:
-    """Convert sensor-frame ray directions ``(N, 3)`` to ``[elevation, azimuth]`` ``(N, 2)``."""
+    """Convert sensor-frame ray directions ``(N, 3)`` to ``[elevation, azimuth]`` ``(N, 2)``.
+
+    The gradient of a ray along the z axis, whose azimuth is undefined, is zero.
+    """
     del allow_device_transfer
     rays = jnp.asarray(sensor_rays)
-    x, y, z = rays[..., 0], rays[..., 1], rays[..., 2]
-    xy = jnp.hypot(x, y)
-    elev = jnp.arctan2(z, xy)
-    az = jnp.arctan2(y, x)
-    return SensorAnglesReturn(sensor_angles=jnp.stack([elev, az], axis=-1))
+    eps = 1e-12 if rays.dtype == jnp.float64 else 1e-8
+    xy_sq = jnp.sum(rays[..., :2] ** 2, axis=-1, keepdims=True)
+    on_axis = xy_sq <= eps * jnp.sum(rays**2, axis=-1, keepdims=True)
+    angles = jnp.where(
+        on_axis,
+        jax.lax.stop_gradient(_ray_angles(rays)),
+        _ray_angles(jnp.where(on_axis, 1.0, rays)),
+    )
+    return SensorAnglesReturn(sensor_angles=angles)
 
 
 def sensor_angles_to_sensor_rays(

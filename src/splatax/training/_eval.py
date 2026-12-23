@@ -27,6 +27,15 @@ from .checkpoint import (
     load_checkpoint as _load_orbax_checkpoint,
     save_checkpoint as _save_orbax_checkpoint,
 )
+from .modules import apply_ppisp
+
+
+def _final_image(rgb: Array, isp: tuple[dict[str, Array], Array] | None) -> Array:
+    """Apply the camera's part of the PPISP, if any, to one render and clip it, as in training."""
+    if isp is not None:
+        params, camera_ids = isp
+        rgb = apply_ppisp(params, rgb, jnp.zeros_like(camera_ids), camera_ids)
+    return jnp.clip(rgb[0], 0.0, 1.0)
 
 
 def evaluate_trainer(
@@ -85,9 +94,19 @@ def evaluate_trainer(
         else ()
     )
     is_2dgs = self.cfg.mode == "2dgs"
+    isp_params = None
+    if self.ppisp is not None:
+        # Held-out views have a known camera, but no exposure or color correction of their own.
+        isp_params = {
+            k: v if k in ("vignetting", "crf_gamma_delta") else jnp.zeros_like(v[:1])
+            for k, v in self.ppisp.param_dict().items()
+        }
 
     for frame in val_frames:
         cam = frame.camera
+        isp = None
+        if isp_params is not None and frame.camera_idx < self.num_cameras:
+            isp = (isp_params, jnp.asarray([frame.camera_idx], dtype=jnp.int32))
         vm = jnp.asarray(cam.viewmat[None], dtype=jnp.float32)
         K = jnp.asarray(cam.K[None], dtype=jnp.float32)
         rad = (
@@ -124,6 +143,7 @@ def evaluate_trainer(
                     k_in: Array,
                     rad_in: Array | None,
                     tan_in: Array | None,
+                    isp_in: tuple[dict[str, Array], Array] | None,
                     *,
                     max_isects: int | None,
                     _pr: Any = pure_render,
@@ -151,7 +171,7 @@ def evaluate_trainer(
                         _skip_aux_outputs=_is_2d,
                     )
                     meta = out_j[-1]
-                    image = jnp.clip(out_j[0][0, ..., :3], 0.0, 1.0)
+                    image = _final_image(out_j[0][..., :3], isp_in)
                     return image, meta["max_isects_required"], meta["isect_overflow"]
 
                 ev_fn = _ev_compiled
@@ -165,7 +185,7 @@ def evaluate_trainer(
                 ev_fn, capacity = cached
                 self._jit_eval_cache.move_to_end(ev_key)
             pred, capacity = _render_eval_frame(
-                ev_fn, splat_vals, vm, K, rad, tan, max_isects=capacity
+                ev_fn, splat_vals, vm, K, rad, tan, isp, max_isects=capacity
             )
             self._jit_eval_cache[ev_key] = (ev_fn, capacity)
         else:
@@ -185,7 +205,7 @@ def evaluate_trainer(
                 distloss_override=False if is_2dgs else None,
                 _skip_aux_outputs=is_2dgs,
             )
-            pred = jnp.clip(out[0][0, ..., :3], 0.0, 1.0)
+            pred = _final_image(out[0][..., :3], isp)
         jax.block_until_ready(pred)
         render_ms_total += (time.perf_counter() - t0) * 1000.0
 
@@ -244,6 +264,7 @@ def save_trainer_checkpoint(
             "scene_scale": self.scene_scale,
             "num_views": self.num_views,
             "num_cameras": self.num_cameras,
+            "shn_v_thr": self._shn_v_thr,
             "config": self.cfg,
         },
         overwrite=overwrite,
@@ -388,7 +409,8 @@ def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
     finally:
         self._syncing_bucket = False
 
-    self._owned_param_ids = set()
+    self._set_shn_threshold(float(metadata.get("shn_v_thr", -1.0)))
+    self._owned_params = {}
     if self.cfg.use_bucketing:
         self._attach_bucket_hooks()
     return int(ckpt["step"])

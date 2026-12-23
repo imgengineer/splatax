@@ -43,6 +43,19 @@ API Mapping at a Glance
      - :class:`splatax.PngCompression`
      - Compatible PNG codebook compression & decompression
 
+Arguments That Differ
+---------------------
+
+- LiDAR elements are ``(row, column)`` pairs; in ``gsplat`` they are ``(column, row)`` pairs.
+  ``create_elements()`` returns them with shape ``[n_rows, n_columns, 2]`` instead of
+  ``[n_rows * n_columns, 2]``.
+- The dense contributor queries, such as
+  :func:`splatax.rasterize_num_contributing_gaussians`, take ``image_width``,
+  ``image_height`` and ``tile_size`` before ``tile_offsets`` and ``flatten_ids``. With keyword
+  arguments, the same call works in both libraries.
+- ``distributed=True`` needs a call inside ``jax.shard_map`` or ``jax.pmap``. Pass the name of
+  the mapped axis as ``distributed_axis_name``.
+
 Capturing ``means2d`` Gradients in JAX
 --------------------------------------
 

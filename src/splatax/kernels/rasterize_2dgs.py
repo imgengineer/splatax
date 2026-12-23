@@ -76,15 +76,6 @@ def _aos_gid_slot_2dgs(cdim: int, aos_stride: int) -> int:
     return aos_stride - 1 if 15 + cdim < aos_stride else -1
 
 
-def _use_lpt_2dgs(
-    tile_size: int, n_tiles: int, cdim: int, m_count: int, n_isects: int, save_bwd_state: bool
-) -> bool:
-    """Longest-first tile order for the fused AoS kernels (see `_should_use_lpt`)."""
-    return _should_use_aos_2dgs(
-        tile_size, cdim, m_count, n_isects, save_bwd_state
-    ) and _should_use_lpt(tile_size, n_tiles, n_isects)
-
-
 # Test hook: False makes the fused kernels walk every staged surfel, as before culling.
 _CULL_2DGS = True
 
@@ -724,6 +715,8 @@ def rasterize_2dgs_cute(
     vis_words: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """CuTe GPU 2DGS rasterizer with SMEM batching, compact AoS, Split-K bwd, and exact VJP."""
+    if tile_size > 16:
+        raise ValueError(f"rasterize_2dgs_cute supports tile_size <= 16, got {tile_size}")
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
     n_imgs = int(math.prod(batch_img_shape)) if batch_img_shape else 1

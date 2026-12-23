@@ -39,9 +39,13 @@
 
 ``--strategy mcmc`` 同时采用 3DGS-MCMC 的初始化与正则化设置（``--init-opacity 0.5 --init-scale 0.1 --opacity-reg 0.01 --scale-reg 0.01``），高斯数量最多增长到 ``--cap-max``\ （默认 ``1000000``）；命令行中显式给出的选项优先。在 Python 中需自行设置 :class:`splatax.training.TrainConfig` 的这些字段，它们不随 ``strategy`` 改变。
 
+``--seed``、``--sh-degree``、``--antialiased``\ （仅限 3DGS）、``--absgrad``、``--grow-grad2d`` 与 ``--prune-opa`` 设置 :class:`splatax.training.TrainConfig` 的同名字段；``--absgrad`` 还会把 ``--grow-grad2d`` 的默认值由 0.0002 提高到 0.0006。使用 ``--mode 2dgs`` 时，``--normal-loss-weight 0.05`` 与 ``--dist-loss-weight 0.01`` 启用 2DGS 的正则项，默认分别在第 7000 步与第 3000 步之后生效（由 ``--normal-start-iter`` 与 ``--dist-start-iter`` 指定）。``--eval-steps`` 在训练途中也评测验证视角。
+
+未指定 ``--factor`` 或 ``--resolution`` 时，宽度超过 1600 像素的图像会缩小到该宽度。
+
 指定 ``--checkpoint-dir`` 后，会在 ``--save-steps``\ （默认 ``7000``）列出的步数之后以及最后一步之后保存检查点。续训时重复原命令并加上 ``--resume-from results/garden/ckpts/step_007000``。若 ``--normalize`` 与原命令不一致，续训会报错，因为此时相机与高斯不在同一坐标系。
 
-使用 ``--deterministic``\ （``examples/simple_trainer.py`` 同样支持）时，在相同数据上的两次训练输出逐位相同的高斯参数，代价是每个训练步的 GPU 时间增加约 8%。该选项支持 3DGS 训练，包括 ``--pose-opt`` 与 ``--post-processing ppisp``；``--post-processing bilateral_grid`` 暂不支持，``--depth-loss`` 还需设置 ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``。适用范围详见 :ref:`deterministic-gradients`。
+使用 ``--deterministic``\ （``examples/simple_trainer.py`` 同样支持）时，在相同数据上的两次训练输出逐位相同的高斯参数，代价是每个训练步的 GPU 时间增加（RTX 5090 上 30 万个高斯、1280×720 时约 29%）。该选项支持 3DGS 训练，包括 ``--pose-opt`` 与 ``--post-processing ppisp``；``--post-processing bilateral_grid`` 暂不支持，``--depth-loss`` 还需设置 ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``。适用范围详见 :ref:`deterministic-gradients`。
 
 独立研究脚本 ``examples/simple_trainer.py``
 -------------------------------------------
@@ -70,8 +74,10 @@
        --checkpoint_dir results/garden/ckpts --compress_png \
        --resume_from results/garden/ckpts/step_007000
 
-   # 2DGS 独立训练脚本（含法线一致性与畸变正则）
-   uv run python examples/simple_trainer_2dgs.py --max_steps 500
+   # 2DGS 独立训练脚本；法线一致性与畸变正则默认在第 7000 与第 3000 步之后启用，
+   # 短训练需要提前启用
+   uv run python examples/simple_trainer_2dgs.py --max_steps 500 \
+       --normal_start_iter 50 --dist_start_iter 50
 
 数据加载模式（Grain 4 进程流式读取与主机缓存）
 ----------------------------------------------
@@ -113,7 +119,7 @@ kernel，不再重新编译（garden ``default``：30k 步由 107 s 降至 89 s�
 
 以下算法级优化默认全部关闭（不改变默认精度与高斯数量），均可通过 ``TrainConfig``、``splatax-train`` 与 ``examples/benchmarks/eval_m360.py`` 按需组合启用：
 
-* **动态 ``v_row`` Fisher 门控跳过漫反射 ``shN``**\ ：``--shn-active-ratio``\ （默认 ``1.0``，范围 ``(0, 1]``）、``--shn-active-start-iter``\ （默认 ``15000``）、``--shn-active-update-every``\ （默认 ``500``）。小于 ``1.0`` 时需搭配 ``--shN-moment-dtype bfloat16_row`` 或 ``rmsprop_row``；复用逐高斯二阶矩 ``v_row`` 跳过低敏感度高斯的 ``shN`` 前向读取与权重更新，同时保留 ``v_row`` 更新以允许重新激活，且 ``evaluate()``、``export()`` 与 ``eval_m360.py`` 快照会自动对非活跃 ``shN`` 置零。
+* **动态 ``v_row`` Fisher 门控跳过漫反射 ``shN``**\ ：``--shn-active-ratio``\ （默认 ``1.0``，范围 ``(0, 1]``）、``--shn-active-start-iter``\ （默认 ``15000``）、``--shn-active-update-every``\ （默认 ``500``）。小于 ``1.0`` 时需搭配 ``--shN-moment-dtype bfloat16_row`` 或 ``rmsprop_row``；复用逐高斯二阶矩 ``v_row`` 跳过低敏感度高斯的 ``shN`` 前向读取与权重更新，同时保留 ``v_row`` 更新以允许重新激活，且 ``evaluate()``、``export()`` 与 ``eval_m360.py`` 快照会自动对非活跃 ``shN`` 置零。仅 Pallas 后端支持该选项，其他后端会给出警告，并训练全部高斯的 ``shN``。
 * **重要性 Tile 反向采样**：``--tile-bwd-keep-ratio``\ （默认 ``1.0``，范围 ``(0, 1]``）、``--tile-bwd-start-iter``\ （默认 ``0``）、``--tile-bwd-stop-iter``\ （默认不停止，可设如 ``28000`` 留出末尾全图微调窗口）。按 16×16 tile 梯度 L2 范数筛选参与光栅化反向的 tile（零 cotangent 像素/tile 早退在 3DGS/2DGS 反向中始终开启且保持精确）。``default`` 策略建议在致密化结束（``15000`` 步）后开启。
 * **离散多分辨率课程调度**：``--resolution-schedule``\ （默认为空，格式 ``until_step:factor,...``，如 ``4000:4,10000:2``）。使用缓存 JIT 盒式降采样同步缩放图像与相机内参（及存在时的稀疏深度坐标）。
 * **预算受限致密化与后期不透明度裁剪**：``--grow-budget-max``\ （``DefaultStrategy`` 二次预算上限，按设备端 top-k ``grad2d / count`` 限流）、``--post-prune-every``\ （默认 ``0`` 关闭）、``--post-prune-stop-iter``\ （默认 ``0``，启用裁剪时需大于 ``0``，通常设为 ``24000``）、``--post-prune-opa``\ （默认 ``0.015``）。仅支持 ``--strategy default`` 且需开启 ``--use-bucketing``\ （``eval_m360.py`` 已默认启用分桶）。

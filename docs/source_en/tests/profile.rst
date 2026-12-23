@@ -360,11 +360,12 @@ Built-In Profiler & Runners
 
 .. code-block:: bash
 
-   # Built-in replay profiler: re-runs captured rasterization() inputs on the backend selected by
-   # SPLATAX_BACKEND; --input is a .pkl written by rasterization() when
-   # GSPLAT_INPUT_CAPTURE_RASTERIZATION is set
-   uv run splatax-profile --help
-   SPLATAX_BACKEND=pallas uv run splatax-profile --input /path/to/capture.pkl
+   # Built-in replay profiler. First save the inputs of a script's first rasterization() call
+   # (GSPLAT_INPUT_CAPTURE_RASTERIZATION_2DGS does the same for rasterization_2dgs()). Calls
+   # inside jax.jit, such as those of the Trainer, have no values to save and are skipped.
+   GSPLAT_INPUT_CAPTURE_RASTERIZATION=/path/to/capture:1 uv run python render.py
+   # Then re-run the call on the backend selected by SPLATAX_BACKEND (--2dgs for 2DGS captures)
+   SPLATAX_BACKEND=pallas uv run splatax-profile --input /path/to/capture_p*_000000.pkl
 
    # Quick throughput sanity benchmark (~10s)
    uv run python examples/benchmarks/bench_throughput.py --quick

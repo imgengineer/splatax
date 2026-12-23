@@ -27,14 +27,47 @@ from ._rendering_common import (
     _pack_sh3_inputs,
     _pad_background,
     _ProjectionLayout,
+    _validate_render_mode,
     render_mode_has_color,
     render_mode_has_depth,
+    render_mode_has_depth_channel,
     render_mode_has_expected_depth,
 )
 from ._rendering_tiles import _intersect_tiles, _tile_backend, _TileGrid
+from .pallas._vma import vary_outputs, vma_bwd, vma_fwd
+from .profile import capture_inputs
 from .utils import depth_to_normal, depth_to_normal_cam
 
 
+@jax.custom_vjp
+@vary_outputs
+def _median_of_depths(median: Array, depths: Array) -> Array:
+    """Median depth of the pixels ``[I, P]`` as a function of the surfel depths ``[I, N]``.
+
+    The median depth of a pixel is the depth of one surfel, which receives its gradient.
+    """
+    del depths
+    return median
+
+
+def _median_of_depths_fwd(median: Array, depths: Array):
+    return median, (median, depths)
+
+
+def _median_of_depths_bwd(res, g: Array):
+    def image_grad(median: Array, depths: Array, g: Array) -> Array:
+        order = jnp.argsort(depths)
+        rank = jnp.searchsorted(depths, median, sorter=order)
+        surfel = order[jnp.minimum(rank, depths.size - 1)]
+        return jnp.zeros_like(depths).at[surfel].add(jnp.where(depths[surfel] == median, g, 0.0))
+
+    return None, jax.vmap(image_grad)(*res, g)
+
+
+_median_of_depths.defvjp(vma_fwd(_median_of_depths_fwd), vma_bwd(_median_of_depths_bwd))
+
+
+@capture_inputs(envvar="GSPLAT_INPUT_CAPTURE_RASTERIZATION_2DGS")
 def rasterization_2dgs(
     means: Array,
     quats: Array,
@@ -77,7 +110,14 @@ def rasterization_2dgs(
     _defer_activation_bwd: bool = False,
     _projection_grad_carriers: tuple[Array, ...] | None = None,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
-    """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat."""
+    """Differentiable 2D Gaussian Splatting (surfel) rasterization matching gsplat.
+
+    ``backgrounds`` of shape ``[..., C, D]`` hold one value for each color channel, or the depth
+    of empty pixels in the depth-only modes. As in gsplat, the hit-distance modes ``"d"``,
+    ``"Ed"``, ``"RGB-d"`` and ``"RGB-Ed"`` render the projection depth of ``"D"``, ``"ED"``,
+    ``"RGB+D"`` and ``"RGB+ED"``, without normals from depth. The gradient of the median depth
+    goes to the surfel whose depth it is.
+    """
     means = jnp.asarray(means)
     _means_sh = None if _means_sh is None else jnp.asarray(_means_sh)
     quats = jnp.asarray(quats)
@@ -90,8 +130,9 @@ def rasterization_2dgs(
     viewmats = jnp.asarray(viewmats)
     Ks = jnp.asarray(Ks)
 
+    _validate_render_mode(render_mode)
     has_color = render_mode_has_color(render_mode)
-    has_depth = render_mode_has_depth(render_mode)
+    has_depth = render_mode_has_depth_channel(render_mode)
     if distloss and not has_depth:
         raise ValueError("distloss=True requires a depth render_mode (D, ED, RGB+D, RGB+ED)")
 
@@ -310,7 +351,11 @@ def rasterization_2dgs(
         count_spec=tile_count_spec_2d,
     )
 
-    bg_full = _pad_background(backgrounds, feat_cdim_2d, features.dtype)
+    skip_median = _skip_median and depth_mode != "median"
+    # As in gsplat, the background of a depth-only mode is the depth of empty pixels.
+    bg_full = _pad_background(
+        backgrounds, int(features.shape[-1]), 0, depth_feature is not None, features.dtype
+    )
 
     (
         render_colors,
@@ -346,12 +391,22 @@ def rasterization_2dgs(
             and render_mode in ("RGB", "RGB+ED", "RGB+D")
         ),
         _skip_aux_outputs=bool(_skip_aux_outputs and (not has_depth) and render_mode == "RGB"),
-        _skip_median=bool(_skip_median and depth_mode != "median"),
+        _skip_median=skip_median,
         _depth_feature=depth_feature,
         _vis_words=vis_words_2d,
         _mask_sh_grad=mask_sh_grad_2d,
         _pack_sh3=pack_sh3_2d,
     )
+    if has_depth and not skip_median and N > 0:
+        if packed:
+            image_ids = batch_ids * C + camera_ids
+            surfel_depths = jnp.zeros((B * C, N), depths.dtype)
+            surfel_depths = surfel_depths.at[image_ids, gaussian_ids].set(depths)
+        else:
+            surfel_depths = depths.reshape(B * C, N)
+        render_median = _median_of_depths(
+            render_median.reshape(B * C, height * width), surfel_depths
+        ).reshape(render_median.shape)
 
     render_colors, render_normals, render_normals_from_depth = _finish_geometry(
         render_colors,
@@ -514,6 +569,7 @@ def rasterization_2dgs_inria_wrapper(
     sh_degree: int | None = None,
     backgrounds: Array | None = None,
     depth_ratio: int = 0,
+    packed: bool = False,
     **kwargs: Any,
 ) -> tuple[Array, Array, Array, Array | None, Array, Array, dict[str, Any]]:
     """API-compatible wrapper delegating to `rasterization_2dgs` (INRIA 2DGS shim)."""
@@ -533,7 +589,7 @@ def rasterization_2dgs_inria_wrapper(
         eps2d=eps2d,
         sh_degree=sh_degree,
         backgrounds=backgrounds,
-        packed=False,
+        packed=packed,
         depth_mode=kwargs.pop("depth_mode", depth_mode),
         **kwargs,
     )

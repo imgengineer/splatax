@@ -49,16 +49,27 @@ Gaussians up to ``--cap-max`` (default ``1000000``). Options given on the comman
 precedence. In Python, set these fields of :class:`splatax.training.TrainConfig` yourself, since
 they do not depend on ``strategy``.
 
+``--seed``, ``--sh-degree``, ``--antialiased`` (3DGS only), ``--absgrad``, ``--grow-grad2d``, and
+``--prune-opa`` set the fields of :class:`splatax.training.TrainConfig` with the same names.
+``--absgrad`` also raises the default of ``--grow-grad2d`` from 0.0002 to 0.0006. With
+``--mode 2dgs``, ``--normal-loss-weight 0.05`` and ``--dist-loss-weight 0.01`` enable the
+regularization of 2DGS, by default after steps 7000 and 3000 (``--normal-start-iter`` and
+``--dist-start-iter``). ``--eval-steps`` also evaluates the validation views during training.
+
+Images wider than 1600 pixels are reduced to that width unless ``--factor`` or ``--resolution`` is
+given.
+
 With ``--checkpoint-dir``, checkpoints are saved after the steps listed in ``--save-steps``
 (default ``7000``) and after the last step. To resume, repeat the original command and add
 ``--resume-from results/garden/ckpts/step_007000``. Resuming fails if ``--normalize`` differs from
 the original command, because the cameras would then not match the Gaussians.
 
 With ``--deterministic``, which ``examples/simple_trainer.py`` also accepts, two runs on the
-same data write bit-identical splats, at the cost of about 8% more GPU time per training step.
-The option supports 3DGS training, including ``--pose-opt`` and ``--post-processing ppisp``;
-``--post-processing bilateral_grid`` is not supported yet, and ``--depth-loss`` additionally
-requires ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``. :ref:`deterministic-gradients` describes
+same data write bit-identical splats, at the cost of more GPU time per training step (about 29%
+with 300,000 Gaussians at 1280×720 on an RTX 5090). The option supports 3DGS training, including
+``--pose-opt`` and ``--post-processing ppisp``; ``--post-processing bilateral_grid`` is not
+supported yet, and ``--depth-loss`` additionally requires
+``XLA_FLAGS=--xla_gpu_deterministic_ops=true``. :ref:`deterministic-gradients` describes
 its scope.
 
 Standalone ``examples/simple_trainer.py``
@@ -89,8 +100,10 @@ For research prototyping, run ``examples/simple_trainer.py``. Omitting
        --checkpoint_dir results/garden/ckpts --compress_png \
        --resume_from results/garden/ckpts/step_007000
 
-   # 2DGS standalone script (normal consistency + distortion regularization)
-   uv run python examples/simple_trainer_2dgs.py --max_steps 500
+   # 2DGS standalone script. Normal consistency and distortion regularization start after
+   # steps 7000 and 3000 by default, so a short run has to start them earlier
+   uv run python examples/simple_trainer_2dgs.py --max_steps 500 \
+       --normal_start_iter 50 --dist_start_iter 50
 
 Data Loading Options (Grain 4-Worker Streaming vs. Host Cache)
 --------------------------------------------------------------
@@ -162,6 +175,7 @@ counts unchanged) and are exposed uniformly on ``TrainConfig``, ``splatax-train`
   moment ``v_row`` to skip higher-order SH reads and weight updates for low-sensitivity diffuse
   Gaussians while still updating ``v_row`` so newly glossy Gaussians revive. ``evaluate()``,
   ``export()``, and ``eval_m360.py`` snapshots zero out inactive ``shN`` rows to match training.
+  Only the Pallas backend supports it. The others warn and train ``shN`` of all Gaussians.
 * **Importance-sampled tile backward**: ``--tile-bwd-keep-ratio`` (default ``1.0``, in
   ``(0, 1]``), ``--tile-bwd-start-iter`` (default ``0``), and ``--tile-bwd-stop-iter`` (default
   unset; e.g. ``28000`` for a full-image cooldown window). Retains 16x16 tiles by gradient L2

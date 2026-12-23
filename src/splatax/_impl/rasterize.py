@@ -501,6 +501,23 @@ def _rasterize_to_indices_in_range(
     )
 
 
+def _composite_weights(alphas: Array, pixels: Array) -> Array:
+    """Return ``alpha_i * prod_{j<i} (1 - alpha_j)`` within each run of equal ``pixels``.
+
+    The scan restarts at every pixel. One cumulative sum over the whole list would lose the
+    terms of the last pixels to rounding.
+    """
+    first = jnp.concatenate([jnp.array([True]), pixels[1:] != pixels[:-1]])
+    # Transmittance of the entry before, so that the product leaves out the entry itself.
+    before = jnp.concatenate([jnp.ones((1,), dtype=alphas.dtype), 1.0 - alphas[:-1]])
+
+    def combine(a, b):
+        return jnp.where(b[1], b[0], a[0] * b[0]), a[1] | b[1]
+
+    trans, _ = jax.lax.associative_scan(combine, (jnp.where(first, 1.0, before), first))
+    return alphas * trans
+
+
 def accumulate(
     means2d: Array,
     conics: Array,
@@ -513,7 +530,7 @@ def accumulate(
     image_height: int,
 ) -> tuple[Array, Array]:
     """Differentiable alpha-blending accumulation over explicit (gaussian, pixel, image) lists."""
-    C = colors.shape[0]
+    out_shape = (*colors.shape[:-2], image_height, image_width)
     D = colors.shape[-1]
     dtype = colors.dtype
     m2d = means2d.reshape(-1, 2)
@@ -523,8 +540,8 @@ def accumulate(
 
     if gaussian_ids.shape[0] == 0:
         return (
-            jnp.zeros((C, image_height, image_width, D), dtype=dtype),
-            jnp.zeros((C, image_height, image_width, 1), dtype=dtype),
+            jnp.zeros((*out_shape, D), dtype=dtype),
+            jnp.zeros((*out_shape, 1), dtype=dtype),
         )
 
     px = (pixel_ids % image_width).astype(dtype) + 0.5
@@ -536,30 +553,17 @@ def accumulate(
     alphas = jnp.clip(opa[gaussian_ids] * jnp.exp(-jnp.maximum(sigma, 0.0)), 0.0, MAX_ALPHA)
     alphas = jnp.where(sigma >= 0.0, alphas, 0.0)
 
-    # Group by (image_id, pixel_id) using cumulative log(1 - alpha)
+    # Group by (image_id, pixel_id)
     flat_pix = image_ids * (image_height * image_width) + pixel_ids
     order = jnp.argsort(flat_pix, stable=True)
     spix = flat_pix[order]
-    sa = alphas[order]
     scol = col[gaussian_ids[order]]
+    weights = _composite_weights(alphas[order], spix)
 
-    # Segment exclusive cumprod of (1 - alpha)
-    log_oma = jnp.log(jnp.maximum(1.0 - sa, MIN_ONE_MINUS_ALPHA))
-    # Compute segment starts
-    is_new = jnp.concatenate([jnp.array([True]), spix[1:] != spix[:-1]])
-    cum_log = jnp.cumsum(log_oma)
-    # Subtract prefix before each segment start
-    seg_start_idx = jnp.where(is_new, jnp.arange(spix.shape[0]), 0)
-    seg_start_idx = jax.lax.associative_scan(jnp.maximum, seg_start_idx)
-    prev_cum = jnp.where(seg_start_idx > 0, cum_log[jnp.maximum(seg_start_idx - 1, 0)], 0.0)
-    excl_log = (cum_log - log_oma) - prev_cum
-    trans = jnp.exp(excl_log)
-    weights = sa * trans
-
-    total_pix = C * image_height * image_width
+    total_pix = math.prod(out_shape)
     out_rgb = jnp.zeros((total_pix, D), dtype=dtype).at[spix].add(weights[:, None] * scol)
     out_alpha = jnp.zeros((total_pix,), dtype=dtype).at[spix].add(weights)
     return (
-        out_rgb.reshape(C, image_height, image_width, D),
-        out_alpha.reshape(C, image_height, image_width, 1),
+        out_rgb.reshape(*out_shape, D),
+        out_alpha.reshape(*out_shape, 1),
     )

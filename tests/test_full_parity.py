@@ -20,6 +20,8 @@ from flax import nnx
 
 import splatax
 import splatax.cuda as splatax_cuda
+import splatax.cuda._lidar as splatax_cuda_lidar
+import splatax.cuda._math as splatax_cuda_math
 import splatax.cuda._wrapper as splatax_cuda_wrapper
 import splatax.experimental as experimental
 import splatax.experimental.render.functional as exp_func
@@ -158,6 +160,74 @@ def test_no_gsplat_filename_prefix():
                 assert not path.name.startswith("gsplat_"), (
                     f"Unexpected gsplat_-prefixed file: {path}"
                 )
+
+
+def test_cuda_math_shim_has_the_quaternion_helpers_of_gsplat():
+    m = splatax_cuda_math
+    one, i, j, k = jnp.eye(4)  # wxyz
+    np.testing.assert_array_equal(m._quat_multiply(i, j), k)
+    np.testing.assert_array_equal(m._quat_multiply(j, i), -k)
+    np.testing.assert_array_equal(m._quat_multiply(i, i), -one)
+
+    quats = m._quat_normalize_rotation(jax.random.normal(jax.random.PRNGKey(0), (5, 4)))
+    scales = jax.random.uniform(jax.random.PRNGKey(1), (5, 3), minval=0.5, maxval=2.0)
+    v = jax.random.normal(jax.random.PRNGKey(2), (5, 3))
+    pure = jnp.concatenate([jnp.zeros((5, 1)), v], axis=-1)
+    rotated = m._quat_multiply(m._quat_multiply(quats, pure), m._quat_inverse(quats))
+    np.testing.assert_allclose(rotated[:, 1:], m._quat_rotate(quats, v), atol=1e-6)
+
+    covars, precis = m._quat_scale_to_covar_preci(quats, scales)
+    for half, full in (
+        (m._quat_scale_to_matrix(quats, scales), covars),
+        (m._quat_scale_to_preci_half(quats, scales), precis),
+    ):
+        half = np.asarray(half)
+        np.testing.assert_allclose(half @ half.swapaxes(-1, -2), full, atol=2e-6)
+
+
+def test_cuda_lidar_shim_takes_the_arguments_of_gsplat():
+    m = splatax_cuda_lidar
+    cw, ccw = SpinningDirection.CLOCKWISE, SpinningDirection.COUNTER_CLOCKWISE
+    two_pi = 2.0 * np.pi
+
+    # The reference comes first, and the rotation is not wrapped.
+    assert m.relative_clock_rotation(1.0, 3.0, ccw) == 2.0
+    assert m.relative_clock_rotation(1.0, 3.0, cw) == -2.0
+    for actual, expected in (
+        (m.relative_angle(1.0, jnp.array([3.0, 0.5]), cw), [two_pi - 2.0, 0.5]),
+        (m.relative_angle(10.0, 30.0, cw, scale=10), 10.0 * two_pi - 20.0),
+        (m.normalize_angle(4.0, start=-np.pi), 4.0 - two_pi),
+        (m.normalize_azimuth(-1.0), two_pi - 1.0),
+        (m.normalize_elevation(jnp.array([2.0, -0.5])), [np.pi / 2, -0.5]),
+    ):
+        np.testing.assert_allclose(actual, expected, rtol=1e-6)
+    assert not m.angle_range_wrap_around(0.0, 6.0)
+    assert m.angle_range_wrap_around(0.0, -6.5)
+
+    lidar = m.RowOffsetStructuredSpinningLidarModelParameters(
+        row_elevations_rad=jnp.array([0.2, 0.0, -0.3]),
+        column_azimuths_rad=jnp.array([0.5, 0.0, -0.5]),
+        row_azimuth_offsets_rad=jnp.zeros(3),
+        spinning_frequency_hz=10.0,
+        spinning_direction=cw,
+    )
+    # First and last ray, then one ray outside of the view on each side of both intervals.
+    angles = jnp.array([[0.5, 0.2], [-0.5, -0.3], [0.6, 0.0], [-0.6, 0.0], [0.0, 0.3], [0.0, -0.4]])
+    np.testing.assert_allclose(
+        m.relative_sensor_angles(lidar, angles),
+        [[0, 0], [1, 0.5], [two_pi - 0.1, 0.2], [1.1, 0.2], [0.5, -0.1], [0.5, 0.6]],
+        atol=1e-6,
+    )
+    inside = [True, True, False, False, True, False]  # gsplat accepts rays above the first row
+    assert m.valid_sensor_angles(lidar, angles).tolist() == inside
+    assert m.valid_sensor_angles(lidar, 1024 * angles, scale=1024).tolist() == inside
+    out = m.sensor_angles_to_rays(lidar, angles)
+    assert out.valid_flag.tolist() == inside
+    np.testing.assert_allclose(
+        out.sensor_rays[0],
+        [np.cos(0.5) * np.cos(0.2), np.sin(0.5) * np.cos(0.2), np.sin(0.2)],
+        atol=1e-6,
+    )
 
 
 # ---------------------------------------------------------------------------

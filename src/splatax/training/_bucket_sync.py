@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -212,8 +213,11 @@ def _state_from_scene(
     else:
         # Copy any un-owned external param array once so donate_argnums never
         # frees a caller-retained input buffer (e.g. pts passed to init).
-        owned = trainer._owned_param_ids
-        params_in = {k: (arr if id(arr) in owned else arr.copy()) for k, arr in raw_params.items()}
+        owned = trainer._owned_params
+        params_in = {
+            k: arr if k in owned and owned[k]() is arr else arr.copy()
+            for k, arr in raw_params.items()
+        }
         m_in, v_in = exp_avgs, exp_avg_sqs
 
     return StepState(params_in, m_in, v_in, grad2d_in, count_in, radii_in), mcmc_rng_in
@@ -242,7 +246,7 @@ def publish_step_state(
             "radii": state.radii,
         }
         trainer._bucket_dirty = True
-        trainer._owned_param_ids = set()
+        trainer._owned_params = {}
         if was_synced:
             trainer._release_synced_arrays(spec.update_default_stats, spec.need_radii_stat)
         return
@@ -264,7 +268,7 @@ def publish_step_state(
     # Frozen values also passed through the donated pytree. Keep their returned buffers.
     for name in trainer._frozen_splats:
         trainer.scene.splats[name].set_value(state.params[name])
-    trainer._owned_param_ids = {id(v) for v in state.params.values()}
+    trainer._owned_params = {k: weakref.ref(v) for k, v in state.params.items()}
 
     if spec.update_default_stats:
         trainer.strategy_state["grad2d"] = state.grad2d

@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 import tomllib
-import tracemalloc
 from pathlib import Path
 
 import jax
@@ -17,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import PartitionSpec as P
+from scipy.spatial.distance import cdist
 
 from splatax import (
     PngCompression,
@@ -27,7 +27,7 @@ from splatax import (
     rasterization_2dgs,
 )
 from splatax._ops import _cute_available, _pallas_available
-from splatax.compression.png_compression import _fit_kmeans
+from splatax.compression.png_compression import _fit_kmeans, _nearest_centroids
 from splatax.distributed import cli, create_device_mesh
 from splatax.exporter import (
     pack_8888,
@@ -209,23 +209,22 @@ if __name__ == "__main__":
 
 
 def test_kmeans_memory_bounded_and_png_compression(tmp_path: Path):
-    """cdist-based _fit_kmeans stays under strict memory budget even for high-dim SH3 (D=45)."""
+    """K-means runs full passes over the data without holding the (B, K, D) differences."""
     rng = np.random.default_rng(12)
-    n, dim = 12_000, 45
-    x = rng.standard_normal((n, dim)).astype(np.float32) * 0.25
+    x = rng.standard_normal((2000, 45)).astype(np.float32) * 0.25
 
-    tracemalloc.start()
-    labels, centroids = _fit_kmeans(
-        x, n_clusters=128, max_iter=5, seed=0, max_work_bytes=4 * 1024 * 1024
-    )
-    _, peak_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    labels, centroids = _fit_kmeans(x, n_clusters=100, max_iter=5, seed=0)
+    expected = x[np.random.default_rng(0).choice(2000, size=100, replace=False)]
+    for _ in range(5):
+        nearest = cdist(x, expected, "cityblock").argmin(axis=1)
+        expected = np.stack([x[nearest == i].mean(axis=0) for i in range(100)])
+    np.testing.assert_allclose(centroids, expected, atol=1e-5)
+    assert labels.dtype == np.uint16
+    np.testing.assert_array_equal(labels, cdist(x, expected, "cityblock").argmin(axis=1))
 
-    assert labels.shape == (n,) and labels.dtype == np.uint16
-    assert centroids.shape == (128, dim)
-    assert int(labels.max()) < 128
-    # Previously (8192 * 1024 * 45 * 4 = 1.5 GB); must stay tiny (< 48 MiB even with overhead).
-    assert peak_bytes < 48 * 1024 * 1024, f"Peak K-means RAM too high: {peak_bytes / 1e6:.1f} MB"
+    # 256 rows against 4096 centroids: 4 MB of distances, 189 MB of differences.
+    lowered = _nearest_centroids.lower(jnp.asarray(x), jnp.zeros((4096, 45)), 256)
+    assert lowered.compile().memory_analysis().temp_size_in_bytes < 16 * 1024 * 1024
 
     # End-to-end PngCompression round-trip
     n_sq = 64  # 8x8

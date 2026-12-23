@@ -222,7 +222,9 @@ def _load_dataset(cfg: Config):
     ]
     pts = jnp.asarray(colmap_parser.points, dtype=jnp.float32)
     cols = jnp.asarray(colmap_parser.points_rgb, dtype=jnp.float32) / 255.0
-    scene_scale = max(float(colmap_parser.scene_scale), 1.0)
+    # As in gsplat. ColmapParser gives cameras that share one position an extent of 1e-6.
+    extent = float(colmap_parser.scene_scale)
+    scene_scale = 1.1 * extent if extent > 1e-6 else 1.0
     return None, val_frames, colmap_trainset, colmap_cameras, None, None, pts, cols, scene_scale
 
 
@@ -776,6 +778,9 @@ def run_training(cfg: Config) -> dict[str, float]:
                 height=h,
                 sh_degree=cfg.sh_degree,
                 packed=False,
+                rasterize_mode="antialiased"
+                if (cfg.antialiased and not cfg.with_ut)
+                else "classic",
                 with_ut=cfg.with_ut,
                 with_eval3d=cfg.with_eval3d,
             )

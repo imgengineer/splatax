@@ -333,6 +333,15 @@ def _build_sparse_tile_layout(
     return active_tiles, active_tile_mask, tile_pixel_mask, tile_pixel_cumsum, pixel_map
 
 
+def _bisect(count_below, target: Array, lo: Array, hi: Array, max_len: int) -> Array:
+    """Largest index in ``[lo, hi)`` with at most ``target`` items below it."""
+    for _ in range(max_len.bit_length()):
+        mid = (lo + hi) // 2
+        right = count_below(mid) <= target
+        lo, hi = jnp.where(right, mid, lo), jnp.where(right, hi, mid)
+    return lo
+
+
 def _isect_tiles_sparse(
     means2d: Array,
     radii: Array,
@@ -347,78 +356,69 @@ def _isect_tiles_sparse(
     *,
     max_isects: int | None = None,
 ) -> tuple[Array, Array]:
-    """Pure-JAX tile intersection restricted to active tiles -> (tile_offsets [AT+1], flatten_ids)."""
+    """Pure-JAX tile intersection restricted to active tiles -> (tile_offsets [AT+1], flatten_ids).
+
+    As in the GPU backends, ``max_isects`` counts pairs with active tiles only, and a capacity
+    that is too small drops the pairs of the most distant Gaussians.
+    """
     del tile_mask
-    packed = image_ids is not None
-    if packed:
-        g_ids = jnp.arange(depths.shape[0], dtype=jnp.int32)
-        _, isect_ids, flatten_ids = _isect_tiles(
-            means2d,
-            radii,
-            depths,
-            tile_size,
-            tile_width,
-            tile_height,
-            sort=True,
-            packed=True,
-            n_images=n_images,
-            image_ids=image_ids,
-            gaussian_ids=g_ids,
-            max_isects=max_isects,
-        )
-    else:
-        _, isect_ids, flatten_ids = _isect_tiles(
-            means2d,
-            radii,
-            depths,
-            tile_size,
-            tile_width,
-            tile_height,
-            sort=True,
-            packed=False,
-            max_isects=max_isects,
-        )
-
     at = int(active_tiles.shape[0])
-    n_isects = int(flatten_ids.shape[0])
-    if at == 0 or n_isects == 0:
-        return jnp.zeros((at + 1,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.int32)
+    dep = jnp.asarray(depths, dtype=jnp.float32).reshape(-1)
+    m_entries = int(dep.shape[0])
+    empty = jnp.zeros((at + 1,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.int32)
+    if at == 0 or m_entries == 0:
+        return empty
 
-    offsets_dense = (
-        _isect_offset_encode(isect_ids, n_images, tile_width, tile_height)
-        .astype(jnp.int32)
-        .reshape(-1)
-    )
-    total_tiles = int(offsets_dense.shape[0])
-    # Effective end of valid (non-padded) entries
-    n_valid = jnp.sum((flatten_ids >= 0).astype(jnp.int32))
-    at_i32 = jnp.asarray(active_tiles, dtype=jnp.int32)
-    valid_at = at_i32 >= 0
-    safe_at = jnp.where(valid_at, at_i32, 0)
-    starts_dense = offsets_dense[safe_at]
-    next_tids = jnp.minimum(safe_at + 1, total_tiles - 1)
-    ends_dense = jnp.where(safe_at + 1 < total_tiles, offsets_dense[next_tids], n_valid)
-    counts = jnp.where(valid_at, jnp.maximum(ends_dense - starts_dense, 0), 0)
-    cum = jnp.cumsum(counts, dtype=jnp.int32)
-    sparse_offsets = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), cum])
+    # Bounding boxes [x0, x1) x [y0, y1) in tiles, in order of depth
+    order = jnp.argsort(dep, stable=True).astype(jnp.int32)
+    m2d = jnp.asarray(means2d, dtype=jnp.float32).reshape(-1, 2)[order]
+    rad = jnp.asarray(radii, dtype=jnp.int32).reshape(-1, 2)[order].astype(jnp.float32)
+    size = jnp.array([tile_width, tile_height], dtype=jnp.int32)
+    start = jnp.clip(jnp.floor((m2d - rad) / tile_size).astype(jnp.int32), 0, size)
+    end = jnp.clip(jnp.ceil((m2d + rad) / tile_size).astype(jnp.int32), 0, size)
+    end = jnp.where(jnp.all(rad > 0, axis=-1, keepdims=True), jnp.maximum(start, end), start)
+    (x0, y0), (x1, y1) = start.T, end.T
+    img = order // (m_entries // n_images) if image_ids is None else jnp.asarray(image_ids)[order]
 
-    is_traced = isinstance(cum, jax.core.Tracer)
+    # Active tiles left of column x in row y, and left of column x above row y
+    n_tiles = n_images * tile_height * tile_width
+    ids = jnp.asarray(active_tiles, dtype=jnp.int32)
+    ids = jnp.where((ids >= 0) & (ids < n_tiles), ids, n_tiles)
+    active = jnp.zeros((n_tiles + 1,), dtype=jnp.int32).at[ids].set(1)[:n_tiles]
+    active = active.reshape(n_images, tile_height, tile_width)
+    left = jnp.pad(jnp.cumsum(active, axis=2), ((0, 0), (0, 0), (1, 0)))
+    above = jnp.pad(jnp.cumsum(left, axis=1), ((0, 0), (1, 0), (0, 0)))
+
+    def in_rows(g, y):
+        """Number of active tiles in the rows of bounding box ``g`` above row ``y``."""
+        lo, hi, i, top = x0[g], x1[g], img[g], y0[g]
+        return above[i, y, hi] - above[i, y, lo] - above[i, top, hi] + above[i, top, lo]
+
+    counts = in_rows(jnp.arange(m_entries), y1)
+    cum = _isect_end_offsets(counts, at)
     if max_isects is not None:
         alloc = int(max_isects)
-        if alloc <= 0:
-            return jnp.zeros((at + 1,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.int32)
-    elif is_traced:
-        alloc = n_isects
+    elif isinstance(cum, jax.core.Tracer):
+        alloc = min(m_entries * at, 4_000_000)
     else:
-        total_out = int(cum[-1])
-        if total_out == 0:
-            return sparse_offsets, jnp.zeros((0,), dtype=jnp.int32)
-        alloc = total_out
+        alloc = _check_isects(int(cum[-1]))
+    if alloc <= 0:
+        return empty
 
+    # Each slot holds the k-th active tile (in raster order) of bounding box g
     slots = jnp.arange(alloc, dtype=jnp.int32)
-    t_idx = jnp.searchsorted(cum, slots, side="right")
-    in_b = t_idx < at
-    safe_t = jnp.minimum(t_idx, at - 1)
-    src_idx = jnp.minimum(starts_dense[safe_t] + (slots - sparse_offsets[safe_t]), n_isects - 1)
-    out_flat = jnp.where(in_b, flatten_ids[src_idx], jnp.int32(-1))
-    return sparse_offsets, out_flat
+    g = jnp.searchsorted(cum, slots, side="right")
+    used = g < m_entries
+    g = jnp.minimum(g, m_entries - 1)
+    k = slots - (cum[g] - counts[g])
+    y = _bisect(lambda row: in_rows(g, row), k, y0[g], y1[g], tile_height)
+    k = k - in_rows(g, y) + left[img[g], y, x0[g]]
+    x = _bisect(lambda col: left[img[g], y, col], k, x0[g], x1[g], tile_width)
+
+    index = jnp.zeros((n_tiles + 1,), dtype=jnp.int32).at[ids].set(jnp.arange(at, dtype=jnp.int32))
+    tile = jnp.where(used, index[(img[g] * tile_height + y) * tile_width + x], at)
+    tile, flatten_ids = jax.lax.sort(
+        (tile, jnp.where(used, order[g], jnp.int32(-1))), num_keys=1, is_stable=True
+    )
+    offsets = jnp.searchsorted(tile, jnp.arange(at + 1, dtype=jnp.int32), side="left")
+    return offsets.astype(jnp.int32), flatten_ids

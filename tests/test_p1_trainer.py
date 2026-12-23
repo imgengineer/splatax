@@ -5,9 +5,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import gc
+import inspect
+import os
+import re
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 
 import grain
 import jax
@@ -38,6 +43,7 @@ from splatax.strategy.ops import (
 from splatax.training import (
     TrainConfig,
     Trainer,
+    apply_ppisp,
     create_splats_from_points,
     train,
     trainer as trainer_module,
@@ -963,3 +969,187 @@ def test_trainer_reg_updates_invisible_gaussians_and_bias_correction():
     for k in ("scales", "opacities", "quats", "sh0", "shN"):
         np.testing.assert_allclose(out_jit[k], out_eager[k], atol=1e-4, rtol=1e-4)
         np.testing.assert_allclose(out_bkt[k], out_eager[k], atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("options", [{"use_jit": False}, {}, {"use_bucketing": True}])
+def test_depth_loss_samples_every_camera_at_its_own_points(options):
+    """The depth loss of a batch is the mean of the depth losses of its cameras."""
+    pts, cols, scales, quats, vm, ks, target = _make_trainer_inputs(n=40)
+    viewmats = jnp.concatenate([vm, vm.at[0, 2, 3].set(2.0)])  # the second camera is farther away
+    points = jnp.array([[[20.0, 18.0], [24.0, 20.0]], [[26.0, 22.0], [22.0, 21.0]]])
+    depths = jnp.full((2, 2), 3.0)
+
+    def depth_term(cameras, depth_points, depth_values):
+        losses = []
+        for weight in (1.0, 0.0):
+            cfg = TrainConfig(sh_degree=2, depth_loss=True, depth_lambda=weight, **options)
+            trainer = Trainer(_build_scene(pts, cols, scales, quats), cfg)
+            batch = (viewmats[cameras], ks[0 * cameras], target[0 * cameras])
+            metrics = trainer.train_step(
+                0, *batch, depth_points=depth_points, depth_values=depth_values
+            )
+            losses.append(metrics["loss"])
+        return losses[0] - losses[1]
+
+    cameras = np.arange(2)
+    first, second = (depth_term(cameras[[i]], points[i], depths[i]) for i in cameras)
+    assert abs(first - second) > 0.01
+    assert depth_term(cameras[:1], points[:1], depths[:1]) == pytest.approx(first, abs=1e-5)
+    both = depth_term(cameras, points, depths)
+    assert both == pytest.approx((first + second) / 2, abs=1e-5)
+    with pytest.raises(ValueError, match="depth_points"):
+        depth_term(cameras, points[0], depths[0])
+
+
+def test_checkpoint_restores_the_shn_threshold(tmp_path: Path):
+    """Evaluation and export drop the rows of shN below the threshold, also after a resume."""
+    pts, cols, *batch = _make_trainer_inputs(n=8)
+    batch = batch[2:]
+    gated, resumed = (Trainer(create_splats_from_points(pts, cols)) for _ in range(2))
+    gated._set_shn_threshold(0.5)
+    resumed.load_checkpoint(gated.save_checkpoint(tmp_path / "gated"))
+    assert resumed._shn_v_thr == float(resumed._shn_v_thr_arr) == 0.5
+    # A step without the gate trains all rows, so that evaluation must keep them all.
+    resumed.train_step(0, *batch)
+    assert resumed._shn_v_thr == float(resumed._shn_v_thr_arr) == -1.0
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o002])
+def test_checkpoint_directory_follows_the_umask(tmp_path: Path, umask: int):
+    pts, cols, *_ = _make_trainer_inputs(n=8)
+    trainer = Trainer(create_splats_from_points(pts, cols))
+    plain = tmp_path / "plain"
+    previous = os.umask(umask)
+    try:
+        plain.mkdir()  # shows the expected mode, also where a default ACL replaces the umask
+        for _ in range(2):  # new, then replacing the first one
+            path = trainer.save_checkpoint(tmp_path / "ckpt")
+            assert path.stat().st_mode == plain.stat().st_mode
+    finally:
+        os.umask(previous)
+    plain.rmdir()
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_options_that_need_the_pallas_backend_warn(monkeypatch):
+    monkeypatch.setattr(trainer_module, "_use_pallas", lambda dtype: False)
+    pts, cols, _, _, *batch = _make_trainer_inputs(n=8)
+    with pytest.warns(UserWarning, match="shn_active_ratio"):
+        Trainer(
+            create_splats_from_points(pts, cols),
+            TrainConfig(shN_moment_dtype="rmsprop_row", shn_active_ratio=0.5),
+        )
+    trainer = Trainer(create_splats_from_points(pts, cols), TrainConfig(packed=True))
+    with pytest.warns(UserWarning, match="packed=False"):
+        trainer.train_step(0, *batch)
+
+
+def test_trainer_refuses_changes_of_its_configuration():
+    """The compiled step has the weights of the configuration built in, so a change had no effect."""
+    pts, cols, *_ = _make_trainer_inputs(n=8)
+    cfg = TrainConfig()
+    trainer = Trainer(create_splats_from_points(pts, cols), cfg)
+    with pytest.raises(AttributeError, match="ssim_lambda"):
+        trainer.cfg.ssim_lambda = 0.9
+    cfg.ssim_lambda = 0.9  # for the next trainer
+    assert trainer.cfg.ssim_lambda == 0.2
+    changed = dataclasses.replace(trainer.cfg, ssim_lambda=0.5)
+    changed.ssim_lambda = 0.6
+
+
+def test_every_configuration_field_is_documented():
+    documented = re.findall(r"^ {4}(\w+): ", inspect.getdoc(TrainConfig), re.MULTILINE)
+    assert documented == [field.name for field in dataclasses.fields(TrainConfig)]
+
+
+def test_post_pruning_keeps_large_opaque_gaussians():
+    pts, cols, _, quats, *batch = _make_trainer_inputs(n=20)
+    scales = jnp.full((20, 3), jnp.log(0.05)).at[:5].set(jnp.log(0.5))
+    cfg = TrainConfig(
+        sh_degree=2,
+        use_bucketing=True,
+        bucket_min_size=32,
+        post_prune_every=100,
+        post_prune_stop_iter=20_000,
+    )
+    scene = _build_scene(pts, cols, scales, quats)
+    # The last Gaussian is the only one below post_prune_opa.
+    scene.splats["opacities"].set_value(jnp.full(20, 3.0).at[-1].set(-6.0))
+    trainer = Trainer(scene, cfg)
+    assert trainer.train_step(16_000, *batch)["num_gaussians"] == 19
+    assert float(scene.splats["scales"].get_value().max()) > jnp.log(0.4)
+
+
+@pytest.mark.parametrize("bucket", [False, True])
+def test_seed_sets_the_random_numbers_of_the_strategy(bucket: bool):
+    pts, cols, scales, quats, *batch = _make_trainer_inputs(n=30)
+
+    def means(seed: int) -> np.ndarray:
+        cfg = TrainConfig(strategy="mcmc", sh_degree=2, use_bucketing=bucket, seed=seed)
+        trainer = Trainer(_build_scene(pts, cols, scales, quats), cfg)
+        trainer.train_step(1, *batch)
+        return np.asarray(trainer.scene.splats["means"].get_value())
+
+    np.testing.assert_allclose(means(7), means(7), atol=1e-6)
+    assert np.abs(means(7) - means(8)).max() > 1e-4
+
+
+def test_default_seed_keeps_the_random_numbers_of_earlier_versions():
+    pts, cols, *_ = _make_trainer_inputs(n=8)
+    trainer = Trainer(create_splats_from_points(pts, cols), TrainConfig(strategy="mcmc"))
+    key = jax.random.key_data(trainer.strategy_state["_rng_key"])
+    np.testing.assert_array_equal(key, jax.random.key_data(jax.random.key(0)))
+
+
+def test_trainer_never_donates_an_array_that_reuses_the_address_of_its_own():
+    """The trainer donates the arrays it made. A freed one leaves its id to an array of the caller."""
+    pts, cols, scales, quats, *batch = _make_trainer_inputs(n=12)
+    trainer = Trainer(_build_scene(pts, cols, scales, quats), TrainConfig(sh_degree=2))
+    means = trainer.scene.splats["means"]
+    source = np.asarray(pts)
+    for step in range(50):
+        trainer.train_step(step, *batch)
+        old_id = id(means.get_value())
+        means.set_value(jnp.zeros((1, 3)))  # frees the array of the trainer
+        mine = [jnp.array(source) for _ in range(8)]
+        reused = next((a for a in mine if id(a) == old_id), None)
+        means.set_value(mine[0] if reused is None else reused)
+        if reused is not None:
+            break
+    assert reused is not None, "no array got the id of a freed one"
+    trainer.train_step(step + 1, *batch)
+    np.testing.assert_array_equal(reused, source)
+
+
+@pytest.mark.parametrize("use_jit", [False, True])
+def test_evaluation_applies_the_isp_of_the_camera_but_not_of_training_images(use_jit: bool):
+    """A held-out view has a known camera, but no exposure or color correction of its own."""
+    pts, cols, scales, quats, viewmats, Ks, _ = _make_trainer_inputs(n=60)
+    scene = _build_scene(pts, cols, scales, quats)
+    # Raw colors above 1 show that the image is clipped after the ISP, as in training.
+    scene.splats["sh0"].set_value(4.0 * cols[:, None])
+    scene.splats["opacities"].set_value(jnp.full(60, 3.0))
+    cfg = TrainConfig(sh_degree=2, post_processing="ppisp", use_jit=use_jit)
+    trainer = Trainer(scene, cfg, num_views=3, num_cameras=2)
+    isp = trainer.ppisp.param_dict()
+    isp["vignetting"] = isp["vignetting"].at[1, 0].set(-0.4)
+    isp["crf_gamma_delta"] = isp["crf_gamma_delta"].at[1].set(0.3)
+    trainer.ppisp.set_param_dict(
+        isp | {k: isp[k] + 0.5 for k in ("exposure", "color_bias", "color_matrix_delta")}
+    )
+    raw = trainer._render_splats(
+        splats=scene.splats, viewmats=viewmats, Ks=Ks, width=48, height=40, sh_degree=2
+    )[0][..., :3]
+    assert float(raw.max()) > 1.1
+    camera = ColmapCamera(np.eye(4), 64.0, 64.0, 24.0, 20.0, 48, 40)
+    images = {
+        0: jnp.clip(raw, 0.0, 1.0),
+        1: apply_ppisp(isp, raw, jnp.array([0]), jnp.array([1])),
+        2: jnp.clip(raw, 0.0, 1.0),  # a camera without training images
+    }
+    for camera_idx, image in images.items():
+        frame = SimpleNamespace(
+            camera=camera, camera_idx=camera_idx, load_image=lambda image=image: image[0]
+        )
+        metrics = trainer.evaluate([frame], lpips_fn=lambda a, b: jnp.float32(0.0))
+        assert metrics["psnr"] > 80.0, camera_idx

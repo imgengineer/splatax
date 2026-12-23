@@ -9,8 +9,8 @@ loaders, and validates numerical accuracy (**6.3e-8 forward RGB MAE** and
 Running the Test Suite
 ----------------------
 
-Install the development dependencies (``pytest``, ``pytest-cov``, ``ruff``), then run the tests and
-lint checks:
+Install the development dependencies (``pytest``, ``pytest-cov``, ``pytest-xdist``, ``ruff``), then
+run the tests and lint checks:
 
 .. code-block:: bash
 
@@ -19,8 +19,8 @@ lint checks:
    # Full test suite (on CUDA GPU)
    uv run pytest tests -v
 
-   # CPU-only fallback test subset (runs in GitHub Actions CI without a GPU)
-   JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
+   # CPU-only fallback test subset in four processes (as in GitHub Actions CI, which has no GPU)
+   JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q -n 4
 
    # Lint & formatting checks
    uv run ruff check src tests examples

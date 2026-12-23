@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from _pallas_helpers import _backend_env
 from splatax import (
     accumulate_2dgs,
     fully_fused_projection_2dgs,
@@ -247,6 +248,78 @@ def test_2dgs_distloss_finite_difference_grad():
         g_fd.append((dist_only(opacities + e) - dist_only(opacities - e)) / (2 * eps))
     g_fd = jnp.stack(g_fd)
     assert jnp.allclose(g_ad, g_fd, atol=2e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "jax",
+        pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
+        pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
+    ],
+)
+def test_2dgs_median_depth_gradient_goes_to_the_median_surfel(backend, packed):
+    means, quats, scales, opacities, colors, viewmats, Ks = _make_2dgs_scene(N=24, C=2)
+    means = means.at[0].set(jnp.array([0.0, 0.0, -2.0]))  # behind the cameras
+    weights = np.random.default_rng(0).normal(size=(2, 48, 64, 1)).astype(np.float32)
+
+    def median(means, viewmats):
+        return rasterization_2dgs(
+            means,
+            quats,
+            scales,
+            opacities,
+            colors[:, 0],
+            viewmats,
+            Ks,
+            64,
+            48,
+            render_mode="RGB+ED",
+            packed=packed,
+        )[5]
+
+    with _backend_env(backend):
+        depth = np.asarray(median(means, viewmats))
+        g_means, g_views = jax.grad(lambda *a: jnp.sum(weights * median(*a)), argnums=(0, 1))(
+            means, viewmats
+        )
+    # The cameras look along +z from z = 0, so the depth of a surfel is its z.
+    hit = depth == np.asarray(means[:, 2])
+    assert 0.2 < hit.any(-1).mean() < 0.9 and np.sum(hit.any((0, 1, 2))) > 10
+    np.testing.assert_allclose(g_means[:, 2], (weights * hit).sum((0, 1, 2)), atol=1e-3)
+    np.testing.assert_allclose(g_means[:, :2], 0.0, atol=1e-3)
+    want = (weights[..., 0] * hit.any(-1)).sum((1, 2))
+    np.testing.assert_allclose(g_views[:, 2, 3], want, atol=1e-3)
+
+
+def test_2dgs_normals_from_median_depth_match_finite_differences():
+    with jax.enable_x64(True):
+        scene = [jnp.asarray(np.asarray(x), jnp.float64) for x in _make_2dgs_scene(N=16, C=1)]
+        rng = np.random.default_rng(0)
+        weights, step = rng.normal(size=(32, 32, 3)), 1e-7 * rng.normal(size=(16, 3))
+
+        def loss(means):
+            _, quats, scales, opacities, colors, viewmats, Ks = scene
+            normals = rasterization_2dgs(
+                means,
+                quats,
+                scales,
+                opacities,
+                colors[:, 0],
+                viewmats,
+                Ks,
+                32,
+                32,
+                render_mode="RGB+ED",
+                depth_mode="median",
+            )[3]
+            return jnp.sum(weights * normals)
+
+        got = jnp.sum(jax.grad(loss)(scene[0]) * step)
+        want = (loss(scene[0] + step) - loss(scene[0] - step)) / 2
+        assert abs(want) > 1e-7
+        np.testing.assert_allclose(got, want, rtol=1e-4)
 
 
 def test_2dgs_accumulate_and_inria_wrapper():

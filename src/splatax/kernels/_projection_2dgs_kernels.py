@@ -241,6 +241,7 @@ def _proj_2dgs_fwd_kernel(
     out_ell_m2d: cute.Tensor,  # [out_n * 2] f32 if has_ell_opa else [1]
     out_ell_con: cute.Tensor,  # [out_n * 3] f32 if has_ell_opa else [1]
     out_vis_words: cute.Tensor,  # [B * C * n_vis_words] i32 if emit_words else [1]
+    n_bc: int,
     n_cams: int,
     n_gauss: int,
     n_vis_words: int,
@@ -256,8 +257,10 @@ def _proj_2dgs_fwd_kernel(
     emit_words: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
-    bc, bid_y, _ = cute.arch.block_idx()
-    n = bid_y * 128 + tid
+    bidx, _, _ = cute.arch.block_idx()
+    n_block = bidx // n_bc
+    bc = bidx - n_block * n_bc
+    n = n_block * 128 + tid
     idx = bc * n_gauss + n
     run_entry = n < n_gauss
     if cutlass.const_expr(packed_mode == 2):
@@ -985,6 +988,7 @@ def launch_proj_2dgs_fwd(
             out_ell_m2d,
             out_ell_con,
             out_vis_words,
+            n_bc,
             n_cams,
             n_gauss,
             n_vis_words,
@@ -998,7 +1002,13 @@ def launch_proj_2dgs_fwd(
             ell_include_lp_pad,
             visible_only,
             emit_words,
-        ).launch(grid=[n_bc, (n_gauss + 127) // 128, 1], block=[128, 1, 1], stream=stream)
+        ).launch(
+            # Cameras vary fastest, so that they share the loaded Gaussians. All blocks are on the
+            # x axis because CUDA caps the y and z axes at 65,535.
+            grid=[(n_gauss + 127) // 128 * n_bc, 1, 1],
+            block=[128, 1, 1],
+            stream=stream,
+        )
 
 
 @cute.kernel

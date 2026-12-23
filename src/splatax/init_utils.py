@@ -116,21 +116,19 @@ def knn_scale_init(
     xyz_j = jnp.asarray(xyz, dtype=jnp.float32)
     # Bound pairwise matrix to <= ~16 MB per chunk so GPU fallback never spikes VRAM.
     eff_chunk = max(1, min(int(chunk_size), max(64, 4_000_000 // max(n, 1))))
-    pts_norm2 = jnp.sum(xyz_j * xyz_j, axis=-1)
 
     @jax.jit
-    def _chunk_knn(chunk: Array, all_pts: Array, all_norm2: Array) -> Array:
-        c_norm2 = jnp.sum(chunk * chunk, axis=-1, keepdims=True)
-        dist2 = jnp.maximum(c_norm2 + all_norm2[None, :] - 2.0 * (chunk @ all_pts.T), 0.0)
+    def _chunk_knn(chunk: Array, all_pts: Array) -> Array:
+        # Expanding the square would cancel most digits of the distance between near points.
+        dist2 = jnp.sum((chunk[:, None] - all_pts) ** 2, axis=-1)
         neg_top, _ = jax.lax.top_k(-dist2, k + 1)
-        knn_dist2 = jnp.maximum(-neg_top[:, 1:], 0.0)
-        rms = jnp.sqrt(jnp.mean(knn_dist2, axis=-1))
+        rms = jnp.sqrt(jnp.mean(-neg_top[:, 1:], axis=-1))
         return jnp.log(jnp.maximum(rms, eps))
 
     chunks = []
     for start in range(0, n, eff_chunk):
         end = min(start + eff_chunk, n)
-        chunks.append(_chunk_knn(xyz_j[start:end], xyz_j, pts_norm2))
+        chunks.append(_chunk_knn(xyz_j[start:end], xyz_j))
     return jnp.concatenate(chunks, axis=0)
 
 

@@ -126,7 +126,7 @@ def _infer_rast_rgbt_f16_kernel(
     T = cute.Float32(1.0)
     done = not in_image
 
-    if cutlass.const_expr(use_aos and tile_size == 16):
+    if cutlass.const_expr(use_aos):
         fwd_batch: cutlass.Constexpr = 64
         # Split 32B AoS into two 16B-aligned SMEM planes (p0: mx,my,c0,c1; p1: c2,op,rg,b0)
         # to halve warp-cull SMEM bank conflicts from 8-way to 4-way.
@@ -270,112 +270,6 @@ def _infer_rast_rgbt_f16_kernel(
                 ) != cutlass.Int32(0)
                 cur = nxt
                 rel_base = next_rel
-                batch_len = next_len
-    elif cutlass.const_expr(use_aos):
-        fwd_batch: cutlass.Constexpr = 32
-        n_warps_blk: cutlass.Constexpr = block_sz // 32
-        s_gid = smem.allocate_tensor(
-            cutlass.Int32, cute.make_layout(2 * fwd_batch), byte_alignment=16
-        )
-        s_aos = smem.allocate_tensor(
-            cutlass.Float32, cute.make_layout(2 * fwd_batch * 8), byte_alignment=16
-        )
-        batch_start = start
-        if batch_start < end:
-            cur = cutlass.Int32(0)
-            batch_len = cute.min(cutlass.Int32(fwd_batch), end - batch_start)
-            if warp < 2 and lane < batch_len:
-                g0 = flatten_ids[batch_start + lane]
-                if warp == 0:
-                    s_gid[lane] = g0
-                if g0 >= 0:
-                    if cutlass.const_expr(n_warps_blk >= 2):
-                        _cp_async_16(
-                            s_aos.iterator + lane * 8 + warp * 4,
-                            packed_aos.iterator + g0 * 8 + warp * 4,
-                        )
-                    else:
-                        _cp_async_16(s_aos.iterator + lane * 8, packed_aos.iterator + g0 * 8)
-                        _cp_async_16(
-                            s_aos.iterator + lane * 8 + 4, packed_aos.iterator + g0 * 8 + 4
-                        )
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(0)
-            cute.arch.sync_threads()
-
-            block_active = True
-            while batch_start < end and block_active:
-                nxt = cutlass.Int32(1) - cur
-                next_start = batch_start + fwd_batch
-                has_next = next_start < end
-                next_len = (
-                    cute.min(cutlass.Int32(fwd_batch), end - next_start)
-                    if has_next
-                    else cutlass.Int32(0)
-                )
-                if has_next:
-                    nxt_off = nxt * fwd_batch
-                    if warp < 2 and lane < next_len:
-                        g_n = flatten_ids[next_start + lane]
-                        if warp == 0:
-                            s_gid[nxt_off + lane] = g_n
-                        if g_n >= 0:
-                            sm_n = (nxt_off + lane) * 8
-                            gm_n = g_n * 8
-                            if cutlass.const_expr(n_warps_blk >= 2):
-                                _cp_async_16(
-                                    s_aos.iterator + sm_n + warp * 4,
-                                    packed_aos.iterator + gm_n + warp * 4,
-                                )
-                            else:
-                                _cp_async_16(s_aos.iterator + sm_n, packed_aos.iterator + gm_n)
-                                _cp_async_16(
-                                    s_aos.iterator + sm_n + 4, packed_aos.iterator + gm_n + 4
-                                )
-                    cute.arch.cp_async_commit_group()
-
-                cur_off = cur * fwd_batch
-                if not done:
-                    t_idx = cutlass.Int32(0)
-                    while t_idx < batch_len and not done:
-                        if s_gid[cur_off + t_idx] < 0:
-                            done = True
-                        else:
-                            sb = (cur_off + t_idx) * 8
-                            mx_k, my_k, c0_k, c1_k = _ld_shared_v4_f32(s_aos.iterator + sb)
-                            c2_k, op_k, rg_f, b0_f = _ld_shared_v4_f32(s_aos.iterator + sb + 4)
-                            dx = mx_k - px_f
-                            dy = my_k - py_f
-                            sigma = (
-                                cute.Float32(0.5) * (c0_k * dx * dx + c2_k * dy * dy)
-                                + c1_k * dx * dy
-                            )
-                            if sigma >= cute.Float32(0.0):
-                                alpha = cute.arch.fmin(
-                                    cute.Float32(MAX_ALPHA),
-                                    op_k * cute.exp2(sigma * cute.Float32(_NEG_LOG2E)),
-                                )
-                                if alpha >= cute.Float32(ALPHA_THRESHOLD):
-                                    fac = alpha * T
-                                    next_T = T - fac
-                                    if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
-                                        done = True
-                                    else:
-                                        rg_u = half2.float_bits(rg_f)
-                                        b0_u = half2.float_bits(b0_f)
-                                        acc_r += half2.get(rg_u, False) * fac
-                                        acc_g += half2.get(rg_u, True) * fac
-                                        acc_b += half2.get(b0_u, False) * fac
-                                        T = next_T
-                        t_idx += 1
-
-                if has_next:
-                    cute.arch.cp_async_wait_group(0)
-                block_active = _syncthreads_or(
-                    cutlass.Int32(0) if done else cutlass.Int32(1)
-                ) != cutlass.Int32(0)
-                cur = nxt
-                batch_start = next_start
                 batch_len = next_len
     else:
         fwd_batch: cutlass.Constexpr = 64
@@ -564,6 +458,8 @@ def infer_rasterize_rgbt_f16_cute(
     packed_aos: Array | None = None,
 ) -> Array:
     """Direct-to-FP16 RGBT forward-only 3DGS rasterizer for GaussianInferenceRenderer."""
+    if packed_aos is not None and tile_size != 16:
+        raise ValueError(f"packed_aos requires tile_size=16, got {tile_size}")
     th, tw = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
     n_isects = int(flatten_ids.shape[0])
     if image_width == 0 or image_height == 0 or th == 0 or tw == 0:

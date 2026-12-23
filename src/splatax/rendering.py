@@ -23,6 +23,7 @@ from ._cameras import (
 )
 from ._lidar import RowOffsetStructuredSpinningLidarModelParametersExt
 from ._ops import (
+    _use_cute,
     _use_pallas,
     rasterize_to_pixels,
     rasterize_to_pixels_eval3d_extra,
@@ -46,6 +47,7 @@ from ._rendering_common import (
     _slice_rendered_outputs,
     _validate_rasterization_args,
     _validate_renderer_config,
+    _warn_ut_gradient,
     render_mode_has_color,
     render_mode_has_depth,
     render_mode_has_depth_channel,
@@ -55,6 +57,7 @@ from ._rendering_common import (
     render_mode_has_only_depth_channel,
 )
 from ._rendering_tiles import _intersect_tiles, _tile_backend, _TileGrid
+from .pallas._vma import _axes
 from .profile import capture_inputs
 from .trace import trace_function
 
@@ -125,6 +128,17 @@ def rasterization(
 ) -> tuple[Array, Array, dict[str, Any]]:
     """Differentiable 3D Gaussian Splatting / 3DGUT rasterization matching gsplat.rasterization.
 
+    ``backgrounds`` of shape ``[..., C, D]`` hold one value for each color channel, optionally
+    followed by one for each extra signal. The depth channel has no background.
+
+    ``with_ut=True`` alone is meant for rendering: on the Pallas and CuTe backends, only
+    ``with_eval3d=True`` provides gradients with respect to ``means``, ``quats`` and ``scales``.
+
+    ``distributed=True`` renders the Gaussians that the devices of a mapped axis hold together.
+    Call it inside ``jax.shard_map`` or ``jax.pmap`` and pass the name of that axis as
+    ``distributed_axis_name``; without it, ``"dp"``, ``"data"``, ``"devices"`` and ``"batch"``
+    are tried.
+
     ``deterministic=True`` (a splatax extension) makes the gradients bitwise reproducible: the
     3DGS backward adds each Gaussian's per-tile gradients in a fixed order instead of with float
     atomics. It renders the cameras of one scene per call and raises ``NotImplementedError`` for
@@ -178,6 +192,9 @@ def rasterization(
         rc=rc,
     )
 
+    if with_ut and not with_eval3d and (_use_pallas(means.dtype) or _use_cute(means.dtype)):
+        means, quats, scales = map(_warn_ut_gradient, (means, quats, scales))
+
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
@@ -220,7 +237,7 @@ def rasterization(
     world_size = 1
     proj_viewmats, proj_Ks, effective_packed = viewmats, Ks, packed
     if distributed:
-        dist_axis, world_size = _resolve_distributed_axis(distributed_axis_name)
+        dist_axis, world_size = _resolve_distributed_axis(distributed_axis_name, _axes(means))
         if world_size > 1 and dist_axis is not None:
             proj_viewmats = jax.lax.all_gather(viewmats, axis_name=dist_axis, tiled=True)
             proj_Ks = jax.lax.all_gather(Ks, axis_name=dist_axis, tiled=True)
@@ -510,7 +527,13 @@ def rasterization(
         layout = layout._replace(cameras=local_C, gaussians=N * world_size)
 
     assert depths is not None
-    bg_full = _pad_background(backgrounds, total_ch, features.dtype)
+    bg_full = _pad_background(
+        backgrounds,
+        color_dim,
+        extra_dim,
+        render_mode_has_depth_channel(render_mode),
+        features.dtype,
+    )
 
     # 3. Tile intersection & offset encoding
     can_skip_tail = can_compact_3d = False
@@ -749,6 +772,7 @@ def rasterization_inria_wrapper(
     eps2d: float = 0.3,
     sh_degree: int | None = None,
     backgrounds: Array | None = None,
+    packed: bool = False,
     **kwargs: Any,
 ) -> tuple[Array, Array, dict[str, Any]]:
     """API-compatible wrapper delegating to `rasterization` (INRIA comparison shim)."""
@@ -767,7 +791,7 @@ def rasterization_inria_wrapper(
         eps2d=eps2d,
         sh_degree=sh_degree,
         backgrounds=backgrounds,
-        packed=False,
+        packed=packed,
         **kwargs,
     )
 

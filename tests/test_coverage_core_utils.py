@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import builtins
+import os
 import pickle
+import subprocess
 import sys
 import types
 from contextlib import nullcontext
@@ -87,9 +89,15 @@ def _tiny_cam(w: int = 16, h: int = 16) -> ColmapCamera:
 
 def test_distributed_collectives_and_mesh(monkeypatch):
     assert distributed.all_gather_int32(1, 7) == [7]
-    assert distributed.all_gather_int32(3, 7) == [7, 7, 7]
     assert distributed.all_to_all_int32(1, [5]) == [5]
-    assert distributed.all_to_all_int32(2, [5, 9]) == [5, 9]
+    for call in (
+        lambda: distributed.all_gather_int32(3, 7),
+        lambda: distributed.all_to_all_int32(2, [5, 9]),
+        lambda: distributed.all_gather_tensor_list(2, [jnp.zeros((2, 3))]),
+        lambda: distributed.all_to_all_tensor_list(2, [jnp.zeros((2, 3))], [1, 1]),
+    ):
+        with pytest.raises(ValueError, match="axis_name is required"):
+            call()
     with pytest.raises(ValueError, match="Expected 2 values"):
         distributed.all_to_all_int32(2, [5])
 
@@ -442,6 +450,25 @@ def test_viewer_camera_initial_renderer_server_and_main(tmp_path, monkeypatch, c
     srv.disconnect_cb(c1)
     assert 1 not in v.pending
 
+    # A view that cannot be rendered is reported to its client, and the other clients go on.
+    images = iter([None, np.zeros((4, 4, 3), np.uint8)])
+
+    def fail_first(c, mode="RGB"):
+        image = next(images)
+        if image is None:
+            raise RuntimeError("out of memory")
+        return image
+
+    monkeypatch.setattr(renderer, "render", fail_first)
+    v_ref[0] = v = viewer.Viewer(srv, renderer, (pos, look, up, fov), "640x360")
+    c1, c2 = FakeClient(1), FakeClient(2)
+    srv.clients = {1: c1, 2: c2}
+    srv.connect_cb(c1)
+    srv.connect_cb(c2)
+    v.run()
+    assert "out of memory" in c1.status_handle.content and not c1.images
+    assert len(c2.images) == 1
+
     # CLI main() with stubbed loader and server raising KeyboardInterrupt in Viewer.run().
     monkeypatch.setattr(viewer, "load_ply_to_splats", lambda p: splats)
     monkeypatch.setattr(viewer.viser, "ViserServer", lambda **kw: FakeServer())
@@ -524,53 +551,14 @@ def test_profile_and_trace(tmp_path, monkeypatch, capsys):
     dumps = list(tmp_path.glob("cap_p*.pkl"))
     assert len(dumps) == 1
 
-    # CLI main(): describe, grad + jit, no-grad + no-jit, and ConcretizationTypeError fallback.
-    splats = _tiny_splats(2)
-    payload = {
-        "means": np.asarray(splats["means"]),
-        "quats": np.asarray(splats["quats"]),
-        "scales": np.asarray(jnp.exp(splats["scales"])),
-        "opacities": np.asarray(jax.nn.sigmoid(splats["opacities"])),
-        "colors": np.zeros((2, 3), dtype=np.float32),
-        "viewmats": np.eye(4, dtype=np.float32)[None],
-        "Ks": _tiny_cam().K[None],
-        "width": 16,
-        "height": 16,
-    }
+    # CLI main(): describe, and the fallback to eager calls when an input must be concrete.
     in_file = tmp_path / "replay.pkl"
     with in_file.open("wb") as f:
-        pickle.dump(payload, f)
+        pickle.dump({k: np.asarray(v) for k, v in _render_args().items()}, f)
+    profile.main(["--input", str(in_file), "--describe"])
+    assert "means: (4, 3) float32" in capsys.readouterr().out
 
     import splatax.rendering as sr
-
-    monkeypatch.setattr(
-        sr,
-        "rasterization",
-        lambda **kw: (jnp.sum(kw["means"]) * jnp.ones((1, 1, 1, 3)), None, {}),
-    )
-    monkeypatch.setattr(
-        sr,
-        "rasterization_2dgs",
-        lambda **kw: (jnp.sum(kw["means"]) * jnp.ones((1, 1, 1, 3)),),
-    )
-    profile.main(["--input", str(in_file), "--describe"])
-    assert "means:" in capsys.readouterr().out
-    profile.main(["--input", str(in_file), "--warmup", "1", "--iterations", "1", "--grad", "--jit"])
-    assert "grad=True" in capsys.readouterr().out
-    profile.main(
-        [
-            "--input",
-            str(in_file),
-            "--warmup",
-            "1",
-            "--iterations",
-            "1",
-            "--no-grad",
-            "--no-jit",
-            "--2dgs",
-        ]
-    )
-    assert "grad=False" in capsys.readouterr().out
 
     def _concretize_in_jit(**kw):
         if bool(kw["means"][0, 0] > -999):
@@ -581,7 +569,92 @@ def test_profile_and_trace(tmp_path, monkeypatch, capsys):
     profile.main(
         ["--input", str(in_file), "--warmup", "1", "--iterations", "1", "--no-grad", "--jit"]
     )
-    assert "Mean latency" in capsys.readouterr().out
+    assert "jit=False" in capsys.readouterr().out
+
+
+def _render_args(sh: bool = False) -> dict:
+    """Arguments for a small render, everything else at its default."""
+    splats = _tiny_splats(sh_degree=1)
+    return {
+        "means": splats["means"],
+        "quats": splats["quats"],
+        "scales": jnp.exp(splats["scales"]),
+        "opacities": jax.nn.sigmoid(splats["opacities"]),
+        "colors": (splats["sh0"], splats["shN"]) if sh else splats["sh0"][:, 0] + 0.5,
+        "viewmats": jnp.eye(4, dtype=jnp.float32)[None],
+        "Ks": jnp.asarray(_tiny_cam().K[None]),
+        "width": 16,
+        "height": 16,
+    }
+
+
+@pytest.mark.parametrize("name", ["rasterization", "rasterization_2dgs"])
+def test_profile_captures_and_replays_a_render(name, tmp_path, monkeypatch, capsys):
+    """Calls with default arguments, alone and inside jax.grad. Inside jit there is nothing to save."""
+    import splatax.rendering as sr
+
+    monkeypatch.setenv("TEST_CAP_ENV", f"{tmp_path / 'cap'}:2")
+    render = profile.capture_inputs(envvar="TEST_CAP_ENV")(getattr(sr, name))
+    args = _render_args()
+
+    def loss(means):
+        return jnp.sum(render(**{**args, "means": means}, packed=False)[0])
+
+    with pytest.warns(UserWarning, match=r"inside jax\.jit"):
+        jax.jit(loss)(args["means"])
+    assert not list(tmp_path.iterdir())
+    render(**args)
+    jax.grad(loss)(args["means"])
+    default, in_grad = sorted(tmp_path.glob("cap_p*.pkl"))
+    with default.open("rb") as f:
+        assert pickle.load(f)["packed"] is (name == "rasterization")
+    with in_grad.open("rb") as f:
+        np.testing.assert_array_equal(pickle.load(f)["means"], args["means"])
+
+    options = ["--warmup", "1", "--iterations", "1"] + (["--2dgs"] if "2dgs" in name else [])
+    for mode in (["--jit", "--grad"], ["--jit", "--no-grad"], ["--no-jit", "--grad"]):
+        profile.main(["--input", str(default), *options, *mode])
+        out = capsys.readouterr().out
+        assert f"grad={'--grad' in mode}, jit={'--jit' in mode}" in out
+
+
+def test_profile_replay_differentiates_split_sh_coefficients(tmp_path, monkeypatch):
+    import splatax.rendering as sr
+
+    real, traced = sr.rasterization, []
+
+    def spy(**kwargs):
+        traced.append([isinstance(c, jax.core.Tracer) for c in kwargs["colors"]])
+        return real(**kwargs)
+
+    monkeypatch.setenv("TEST_CAP_ENV", f"{tmp_path / 'cap'}:1")
+    profile.capture_inputs(envvar="TEST_CAP_ENV")(real)(**_render_args(sh=True), sh_degree=1)
+    monkeypatch.setattr(sr, "rasterization", spy)
+    (capture,) = tmp_path.glob("cap_p*.pkl")
+    profile.main(["--input", str(capture), "--warmup", "1", "--iterations", "1", "--no-jit"])
+    assert traced == [[True, True]] * 2
+
+
+def test_profile_capture_variables(tmp_path):
+    """The two environment variables are read when splatax is imported."""
+    code = """
+import jax.numpy as jnp
+import splatax
+args = (jnp.array([[0.0, 0.0, 2.0]]), jnp.array([[1.0, 0.0, 0.0, 0.0]]), jnp.full((1, 3), 0.1),
+        jnp.ones(1), jnp.ones((1, 3)), jnp.eye(4)[None],
+        jnp.array([[[20.0, 0.0, 8.0], [0.0, 20.0, 8.0], [0.0, 0.0, 1.0]]]), 16, 16)
+splatax.rasterization(*args)
+splatax.rasterization_2dgs(*args)
+"""
+    env = {
+        **os.environ,
+        "GSPLAT_INPUT_CAPTURE_DIR": str(tmp_path),
+        "GSPLAT_INPUT_CAPTURE_RASTERIZATION": "3dgs:1",
+        "GSPLAT_INPUT_CAPTURE_RASTERIZATION_2DGS": "2dgs:1",
+        "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
+    }
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+    assert sorted(p.name.split("_p")[0] for p in tmp_path.iterdir()) == ["2dgs", "3dgs"]
 
 
 # ---------------------------------------------------------------------------
@@ -623,9 +696,6 @@ def test_metrics_validation_npz_formats_and_export(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Unrecognized LPIPS weights archive"):
         metrics._parse_pretrained_npz(real_npz, "alex")
 
-    # _read_lin_weight uniform fallback.
-    np.testing.assert_allclose(metrics._read_lin_weight({}, 0, 4), np.full(4, 0.25))
-
     # Format 1 (torchvision features.* without explicit arch -> inferred alex vs mismatch vgg).
     f1_alex = tmp_path / "alex_f1.npz"
     d1 = {}
@@ -636,6 +706,10 @@ def test_metrics_validation_npz_formats_and_export(tmp_path, monkeypatch):
             d1[f"features.{fi}.bias"] = np.zeros((2,), np.float32)
             in_c = 2
     np.savez(f1_alex, **d1)
+    # The backbone without the learned channel weights gave values that are not LPIPS.
+    with pytest.raises(ValueError, match="lin0_weight"):
+        metrics.LPIPS("alex", weights_path=f1_alex)
+    np.savez(f1_alex, **d1, **{f"lin{s}_weight": np.ones((2,), np.float32) for s in range(5)})
     assert len(metrics._parse_pretrained_npz(f1_alex, "alex")) == 5
 
     # Format 2 (structured multi-conv stages with explicit pool_kernel <= 0, > 0, and default).
@@ -652,6 +726,7 @@ def test_metrics_validation_npz_formats_and_export(tmp_path, monkeypatch):
         stage2_conv0_bias=np.zeros((2,), np.float32),
         stage3_conv0_weight=np.zeros((2, 2, 1, 1), np.float32),
         stage3_conv0_bias=np.zeros((2,), np.float32),
+        **{f"lin{s}_weight": np.ones((2,), np.float32) for s in range(4)},
     )
     st2 = metrics._parse_pretrained_npz(f2, "alex")
     assert len(st2) == 4 and st2[0].pool_kernel is None and st2[1].pool_kernel == 2
@@ -865,6 +940,12 @@ def test_losses_fused_and_regularizers(tmp_path):
 # splatax.geometry.functional.pose, hexplane, init_utils, utils, endonerf,
 # schedulers, relocation
 # ---------------------------------------------------------------------------
+
+
+def test_knn_scale_init_under_jit_is_exact():
+    """Away from the origin, the traced version used to be wrong by a large factor."""
+    pts = np.random.default_rng(0).uniform(-1.0, 1.0, (3000, 3)).astype(np.float32) + 50.0
+    np.testing.assert_allclose(jax.jit(knn_scale_init)(pts), knn_scale_init(pts), atol=1e-3)
 
 
 def test_pose_hexplane_init_utils_and_misc(tmp_path):

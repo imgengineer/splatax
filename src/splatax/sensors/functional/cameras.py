@@ -409,10 +409,10 @@ def _project_ftheta(
         jnp.broadcast_to(jnp.asarray([0.0, 0.0, 1.0], dtype=dtype), rays.shape),
     )
     ray_norm = _normalize3(safe_rays)
-    cz = jnp.clip(ray_norm[..., 2], -1.0, 1.0)
-    # Guard arccos gradient near +/-1
-    cz_safe = jnp.clip(cz, -1.0 + 1e-7, 1.0 - 1e-7)
-    theta = jnp.where(jnp.abs(cz) < 1.0 - 1e-7, jnp.arccos(cz_safe), jnp.arccos(cz))
+    xy_sq = ray_norm[..., 0] ** 2 + ray_norm[..., 1] ** 2
+    xy_norm = jnp.sqrt(jnp.maximum(xy_sq, 1e-24))
+    # arccos(z) would round to 0 close to the axis, where its gradient is not finite either.
+    theta = jnp.arctan2(xy_norm, ray_norm[..., 2])
     angle_ok = theta <= proj.max_angle
 
     if int(proj.reference_polynomial) == int(ReferencePolynomial.FORWARD):
@@ -427,8 +427,6 @@ def _project_ftheta(
         safe_df = jnp.where(jnp.abs(df_val) > _FTHETA_IFT_DF_EPS, df_val, 1.0)
         r = r_star - (f_val - theta) / safe_df
 
-    xy_sq = ray_norm[..., 0] ** 2 + ray_norm[..., 1] ** 2
-    xy_norm = jnp.sqrt(jnp.maximum(xy_sq, 1e-24))
     min2d_clamped = xy_norm <= proj.min_2d_norm
     safe_xy_norm = jnp.where(min2d_clamped, 1.0, xy_norm)
     scale = r / safe_xy_norm

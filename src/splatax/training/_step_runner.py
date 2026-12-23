@@ -96,7 +96,7 @@ def _auxiliary_inputs(self: Any, batch: TrainBatch, camera_model: str, has_aux: 
         use_pose_opt = self.pose_module is not None
         has_radial = batch.radial_coeffs is not None
         has_tangential = batch.tangential_coeffs is not None
-        depth_m = int(batch.depth_points.shape[0]) if batch.depth_points is not None else 0
+        depth_m = int(batch.depth_values.shape[-1]) if batch.depth_values is not None else 0
         ppisp_cfg = self.ppisp.config if self.ppisp is not None else None
         ppisp_cfg_key = (
             (
@@ -189,8 +189,10 @@ def _sh_options(
         upd_every = max(int(self.cfg.shn_active_update_every), 1)
         if self._shn_v_thr < 0.0 or ((step - int(self.cfg.shn_active_start_iter)) % upd_every == 0):
             q_val = 1.0 - float(self.cfg.shn_active_ratio)
-            self._shn_v_thr = float(jnp.quantile(v_in["shN"][:n].reshape(-1), q_val))
-            self._shn_v_thr_arr = jnp.asarray(self._shn_v_thr, dtype=jnp.float32)
+            self._set_shn_threshold(float(jnp.quantile(v_in["shN"][:n].reshape(-1), q_val)))
+    elif not use_shn_v_gate and self._shn_v_thr >= 0.0:
+        # This step trains all rows, so evaluation must not drop the rows of an earlier threshold.
+        self._set_shn_threshold(-1.0)
     return can_dyn_sh, shn_mode, use_shn_v_gate
 
 

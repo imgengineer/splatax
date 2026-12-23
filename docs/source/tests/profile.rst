@@ -331,10 +331,12 @@
 
 .. code-block:: bash
 
-   # 内置性能剖析 CLI：重放已捕获的 rasterization() 输入，后端由 SPLATAX_BACKEND 选择；
-   # --input 为设置 GSPLAT_INPUT_CAPTURE_RASTERIZATION 后由 rasterization() 写出的 .pkl 文件
-   uv run splatax-profile --help
-   SPLATAX_BACKEND=pallas uv run splatax-profile --input /path/to/capture.pkl
+   # 内置回放剖析器。先保存脚本中第一次 rasterization() 调用的输入
+   # （GSPLAT_INPUT_CAPTURE_RASTERIZATION_2DGS 对应 rasterization_2dgs()）。
+   # jax.jit 内的调用（例如 Trainer 的调用）没有可保存的数值，会被跳过。
+   GSPLAT_INPUT_CAPTURE_RASTERIZATION=/path/to/capture:1 uv run python render.py
+   # 再用 SPLATAX_BACKEND 选择的后端重放该调用（2DGS 的捕获加 --2dgs）
+   SPLATAX_BACKEND=pallas uv run splatax-profile --input /path/to/capture_p*_000000.pkl
 
    # 快速吞吐冒烟测试（约 10 秒）
    uv run python examples/benchmarks/bench_throughput.py --quick

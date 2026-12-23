@@ -162,6 +162,18 @@ def se3pose_from_matrix(matrix: Array) -> tuple[Array, Array]:
     return t, quat_normalize_safe(q)
 
 
+def _signed_times(times: float | Array) -> Array:
+    """Return times as a flat array of a signed type.
+
+    Without x64, 64-bit microseconds wrap around to 32 bits. Differences below 2^31 us (35
+    minutes) stay right, so the callers compare ``a - b < 0`` instead of ``a < b``.
+    """
+    t = jnp.asarray(times).reshape(-1)
+    if jnp.issubdtype(t.dtype, jnp.unsignedinteger):
+        t = t.astype(jnp.int64 if jax.config.jax_enable_x64 else jnp.int32)
+    return t
+
+
 def se3_interpolate_tracks(
     pose_translations: Array,
     pose_rotations: Array,
@@ -177,11 +189,11 @@ def se3_interpolate_tracks(
     Returns (translations (C, 3), rotations (C, 4) xyzw).
     """
     trans, rots = _check_t_q(pose_translations, pose_rotations)
-    times = jnp.asarray(pose_times).reshape(-1)
+    times = _signed_times(pose_times)
     offsets = jnp.asarray(pose_offsets, dtype=jnp.int32).reshape(-1)
     counts = jnp.asarray(pose_counts, dtype=jnp.int32).reshape(-1)
     num_tracks = offsets.shape[0]
-    qt = jnp.asarray(query_time)
+    qt = _signed_times(query_time)
     if qt.size == 1:
         qt = jnp.broadcast_to(qt.reshape(()), (num_tracks,))
     else:
@@ -189,8 +201,8 @@ def se3_interpolate_tracks(
 
     def _interp_one(offset, count, qtime):
         end = offset + count - 1
-        t_first = times[offset]
-        t_last = times[end]
+        before = qtime - times[offset] <= 0
+        after = qtime - times[end] >= 0
 
         # Binary search lower_bound in [offset, end]
         def cond(state):
@@ -200,7 +212,7 @@ def se3_interpolate_tracks(
         def body(state):
             lo, hi = state
             mid = (lo + hi) // 2
-            return jax.lax.cond(times[mid] < qtime, lambda: (mid + 1, hi), lambda: (lo, mid))
+            return jax.lax.cond(times[mid] - qtime < 0, lambda: (mid + 1, hi), lambda: (lo, mid))
 
         hi_idx, _ = jax.lax.while_loop(cond, body, (offset, end))
         hi_idx = jnp.clip(hi_idx, offset, end)
@@ -211,10 +223,10 @@ def se3_interpolate_tracks(
         denom = (t1 - t0).astype(trans.dtype)
         safe_denom = jnp.where(jnp.abs(denom) > 0, denom, 1.0)
         alpha = jnp.where(
-            (count <= 1) | (qtime <= t_first),
+            (count <= 1) | before,
             jnp.asarray(0.0, dtype=trans.dtype),
             jnp.where(
-                qtime >= t_last,
+                after,
                 jnp.asarray(1.0, dtype=trans.dtype),
                 jnp.where(
                     jnp.abs(denom) > 0,
@@ -223,8 +235,8 @@ def se3_interpolate_tracks(
                 ),
             ),
         )
-        i0 = jnp.where(qtime <= t_first, offset, jnp.where(qtime >= t_last, end, lo_idx))
-        i1 = jnp.where(qtime <= t_first, offset, jnp.where(qtime >= t_last, end, hi_idx))
+        i0 = jnp.where(before, offset, jnp.where(after, end, lo_idx))
+        i1 = jnp.where(before, offset, jnp.where(after, end, hi_idx))
         out_t = (1.0 - alpha) * trans[i0] + alpha * trans[i1]
         out_q = quat_slerp(rots[i0], rots[i1], alpha)
         return out_t, out_q
@@ -235,10 +247,10 @@ def se3_interpolate_tracks(
 def _two_pose_interp(trans0, rot0, time0, trans1, rot1, time1, query_time):
     t0, q0 = _check_t_q(trans0, rot0)
     t1, q1 = _check_t_q(trans1, rot1)
-    tm0 = jnp.asarray(time0).reshape(-1)
-    tm1 = jnp.asarray(time1).reshape(-1)
-    qt = jnp.asarray(query_time).reshape(-1)
-    swap = tm0 > tm1
+    tm0 = _signed_times(time0)
+    tm1 = _signed_times(time1)
+    qt = _signed_times(query_time)
+    swap = tm1 - tm0 < 0
     t_a = jnp.where(swap[:, None], t1, t0)
     t_b = jnp.where(swap[:, None], t0, t1)
     q_a = jnp.where(swap[:, None], q1, q0)
@@ -249,7 +261,7 @@ def _two_pose_interp(trans0, rot0, time0, trans1, rot1, time1, query_time):
     span = (tm_b - tm_a).astype(t_a.dtype)
     safe_span = jnp.where(span != 0.0, span, 1.0)
     alpha = jnp.where(span != 0.0, (qt - tm_a).astype(t_a.dtype) / safe_span, 0.0)
-    out_of_bounds = (qt < tm_a) | (qt > tm_b)
+    out_of_bounds = (qt - tm_a < 0) | (qt - tm_b > 0)
     interp_t = (1.0 - alpha[:, None]) * t_a + alpha[:, None] * t_b
     interp_q = quat_slerp(q_a, q_b, alpha)
     return interp_t, interp_q, out_of_bounds

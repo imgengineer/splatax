@@ -8,8 +8,9 @@
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, get_args
 
 import jax
 import jax.numpy as jnp
@@ -64,6 +65,13 @@ class RendererConfig_MixedBatch(RendererConfig):
 @dataclass
 class RendererConfig_ParallelBatch(RendererConfig):
     """Eval3d rasterizer: batch-parallel forward and backward."""
+
+
+def _validate_render_mode(render_mode: RenderMode) -> None:
+    if render_mode not in get_args(RenderMode):
+        raise ValueError(
+            f"Unsupported render_mode {render_mode!r}; expected one of {get_args(RenderMode)}"
+        )
 
 
 def _validate_renderer_config(renderer_config: RendererConfig) -> str:
@@ -216,6 +224,8 @@ def _gather_packed_sh(
 ) -> Array:
     """Gather packed SH coefficients supporting arbitrary leading ``batch_shape``."""
     arr = jnp.concatenate([coeffs[0], coeffs[1]], axis=-2) if isinstance(coeffs, tuple) else coeffs
+    if arr.ndim == 3:  # shared by all scenes
+        return arr[gaussian_ids]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     K, D = int(arr.shape[-2]), int(arr.shape[-1])
     if arr.ndim == len(batch_shape) + 4 and batch_ids is not None and camera_ids is not None:
@@ -239,6 +249,12 @@ def _normalize_feature_layout(
     B = int(math.prod(batch_shape)) if batch_shape else 1
     D = feats.shape[-1]
     has_c_dim = feats.ndim == len(batch_shape) + 3
+    if feats.shape[-3 if has_c_dim else -2 : -1] != ((C, N) if has_c_dim else (N,)):
+        raise ValueError(
+            f"Expected features of shape [..., N, D] or [..., C, N, D] with C={C} and N={N}, got "
+            f"{feats.shape}. SH coefficients [N, K, D] need sh_degree "
+            "(or extra_signals_sh_degree)."
+        )
     if packed:
         assert batch_ids is not None and camera_ids is not None and gaussian_ids is not None
         if has_c_dim:
@@ -250,9 +266,13 @@ def _normalize_feature_layout(
 
 
 def _resolve_distributed_axis(
-    distributed_axis_name: str | None,
+    distributed_axis_name: str | None, varying: frozenset = frozenset()
 ) -> tuple[str | None, int]:
-    """Return ``(axis_name, world_size)`` when inside a JAX collective context."""
+    """Return ``(axis_name, world_size)`` of the mapped axis that shards the Gaussians.
+
+    ``varying`` holds the mapped axes over which the Gaussians differ. Outside ``shard_map``
+    and without a name there is one device, which holds the whole scene.
+    """
     candidates = (
         (distributed_axis_name,)
         if distributed_axis_name is not None
@@ -264,7 +284,13 @@ def _resolve_distributed_axis(
             return name, ws
         except NameError:
             continue
-    return distributed_axis_name, 1
+    if distributed_axis_name is not None or varying:
+        raise ValueError(
+            f"distributed=True found no mapped axis named {' or '.join(map(repr, candidates))}. "
+            "Pass the axis of the enclosing jax.shard_map or jax.pmap as distributed_axis_name"
+            + (f"; the Gaussians vary over {sorted(varying)}." if varying else ".")
+        )
+    return None, 1
 
 
 def _scatter_distributed_dense(
@@ -322,6 +348,7 @@ def _validate_rasterization_args(
         if rolling_shutter != RollingShutterType.GLOBAL:
             raise ValueError("distributed=True requires RollingShutterType.GLOBAL")
 
+    _validate_render_mode(render_mode)
     if rasterize_mode not in ("classic", "antialiased"):
         raise ValueError(f"Unsupported rasterize_mode: {rasterize_mode!r}")
     if (with_ut or with_eval3d) and rasterize_mode != "classic":
@@ -372,6 +399,24 @@ def _validate_rasterization_args(
     if not with_eval3d and resolved_tile_size not in (4, 8, 16):
         raise ValueError(f"3DGS supports tile_size in {{4, 8, 16}}, got {resolved_tile_size}")
     return resolved_tile_size
+
+
+@jax.custom_vjp
+def _warn_ut_gradient(x: Array) -> Array:
+    """Identity that warns when a gradient with respect to ``x`` is requested."""
+    return x
+
+
+def _warn_ut_gradient_fwd(x: Array) -> tuple[Array, None]:
+    warnings.warn(
+        "with_ut=True on the Pallas and CuTe backends has no gradient with respect to means, "
+        "quats and scales; pass with_eval3d=True as well to train the geometry.",
+        stacklevel=2,
+    )
+    return x, None
+
+
+_warn_ut_gradient.defvjp(_warn_ut_gradient_fwd, lambda _, g: (g,))
 
 
 def _project_gaussians(
@@ -613,7 +658,8 @@ def _evaluate_colors(
 ) -> Array:
     """Evaluate RGB or gather direct features in the projected layout."""
     if sh_degree is None:
-        assert not isinstance(colors, tuple)
+        if isinstance(colors, tuple):
+            raise ValueError("colors=(sh0, shN) are SH coefficients and need sh_degree")
         return layout.features(colors)
     return spherical_harmonics(
         sh_degree,
@@ -758,12 +804,21 @@ def _assemble_render_features(
     return features, color_dim, extra_dim
 
 
-def _pad_background(backgrounds: Array | None, total_ch: int, dtype) -> Array | None:
-    if backgrounds is None:
+def _pad_background(
+    backgrounds: Array | None, color_dim: int, extra_dim: int, has_depth: bool, dtype
+) -> Array | None:
+    """Extend ``backgrounds`` with zeros for the depth channel and, if left out, extra signals."""
+    if backgrounds is None or color_dim + extra_dim == 0:
         return None
     bg_arr = jnp.asarray(backgrounds, dtype=dtype)
-    if bg_arr.shape[-1] < total_ch:
-        pad_ch = total_ch - bg_arr.shape[-1]
+    if bg_arr.shape[-1] not in (color_dim or extra_dim, color_dim + extra_dim):
+        raise ValueError(
+            f"backgrounds need one value for each of the {color_dim} color channels"
+            + (f", optionally followed by the {extra_dim} extra signals" if extra_dim else "")
+            + f", got shape {bg_arr.shape}"
+        )
+    pad_ch = color_dim + extra_dim + int(has_depth) - bg_arr.shape[-1]
+    if pad_ch:
         return jnp.concatenate(
             [bg_arr, jnp.zeros((*bg_arr.shape[:-1], pad_ch), dtype=bg_arr.dtype)], axis=-1
         )

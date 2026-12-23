@@ -167,7 +167,7 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 
 ### Mip-NeRF 360 端到端评估（7 个场景均值，同一 RTX 5090）
 
-评测使用独立脚本 [examples/benchmarks/eval_m360.py](examples/benchmarks/eval_m360.py)，覆盖全部 7 个标准场景（`bicycle`、`bonsai`、`counter`、`garden`、`kitchen`、`room`、`stump`；LPIPS 使用预训练 AlexNet，训练与评估在相互隔离的进程中执行），双方各 70 组，共 **140 组**。在全部 70 次 30k 步运行（含原生 NaN 修复版 `gsplat` `2dgs_reg`）中，纯训练总耗时为 **`1.34 h`（`80.6 min`），`gsplat 1.6.0` 为 `7.49 h`（`449.3 min`，总体加速 5.58×）**（63 组不含 `2dgs_reg` 为 **`1.19 h` vs `6.52 h`，5.48×**）；30k 步默认 3DGS 耗时 **`1m02s`（`62.4 s`，6.40×）**，峰值显存较 `gsplat 1.6.0` 降低 **33.3%**，较 Inria 3DGS 降低 **65.7%**，2DGS 无正则化与带正则化分别为 **`1m03s`（7.05×）** 与 **`1m19s`（6.35×）**。全部 10 组配置的分场景明细、`v0.1.1 → … → v0.1.6 → v0.1.7` 版本演进及 `v0.1.7` 全 7 场景融合推理对比（**`2,000–2,168 FPS`**，最高 **`2,925 FPS`**）见 **[docs/eval.md](docs/eval.md)**。
+`splatax` 使用独立脚本 [examples/benchmarks/eval_m360.py](examples/benchmarks/eval_m360.py) 评测，`gsplat 1.6.0` 使用其自带的训练脚本，覆盖全部 7 个标准场景（`bicycle`、`bonsai`、`counter`、`garden`、`kitchen`、`room`、`stump`；LPIPS 使用预训练 AlexNet，训练与评估在相互隔离的进程中执行），双方各 70 组，共 **140 组**。在全部 70 次 30k 步运行（含原生 NaN 修复版 `gsplat` `2dgs_reg`）中，纯训练总耗时为 **`1.34 h`（`80.6 min`），`gsplat 1.6.0` 为 `7.49 h`（`449.3 min`，总体加速 5.58×）**（63 组不含 `2dgs_reg` 为 **`1.19 h` vs `6.52 h`，5.48×**）；30k 步默认 3DGS 耗时 **`1m02s`（`62.4 s`，6.40×）**，峰值显存较 `gsplat 1.6.0` 降低 **33.3%**，较 Inria 3DGS 降低 **65.7%**，2DGS 无正则化与带正则化分别为 **`1m03s`（7.05×）** 与 **`1m19s`（6.35×）**。全部 10 组配置的分场景明细、`v0.1.1 → … → v0.1.6 → v0.1.7` 版本演进及 `v0.1.7` 全 7 场景融合推理对比（**`2,000–2,168 FPS`**，最高 **`2,925 FPS`**）见 **[docs/eval.md](docs/eval.md)**。
 
 #### 3DGS 默认配置（7k 与 30k）
 
@@ -237,7 +237,7 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 uv run splatax-train /path/to/colmap --mode 3dgs --strategy mcmc --normalize --test-every 8 \
   --means-lr-final 1.6e-6 --checkpoint-dir results/ckpts --output splats.ply
 
-# 可复现吞吐 / 推理微基准与完整 Mip-NeRF 360 评测套件
+# 可复现吞吐 / 推理微基准与 Mip-NeRF 360 评测套件（eval_m360.py 需要 LPIPS 权重，见 docs/eval.md）
 uv run python examples/benchmarks/bench_throughput.py --quick
 uv run python examples/benchmarks/bench_dataset.py --synthetic --steps 200
 uv run python examples/benchmarks/eval_m360.py --mode run-configs --configs default --data-root /path/to/MipNerf360
@@ -293,14 +293,14 @@ stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_r
 
 ## 示例
 
-[`examples/`](examples/) 目录提供以下自包含示例脚本。各脚本均支持真实数据集；未指定数据路径时，自动使用合成场景：
+[`examples/`](examples/) 目录提供以下自包含示例脚本。各脚本均支持真实数据集，未指定数据路径时自动使用合成场景，但有三个例外：`av_trainer.py` 需要 `--scene`，`eval_m360.py` 需要 Mip-NeRF 360 数据，`bench_dataset.py` 只在指定 `--synthetic` 时使用合成场景：
 
 - **[COLMAP 3DGS / 3DGUT 多视角训练](examples/simple_trainer.py)**：支持全模型 `ColmapParser`、Bilateral Grid 外观补偿、学习率指数衰减、从 Orbax 检查点恢复训练、`DefaultStrategy` / `MCMCStrategy` 与 PNG 压缩导出。
-- **[2DGS 表面面元训练](examples/simple_trainer_2dgs.py)**：面向几何表面重建的 2DGS 训练流程，默认启用法线一致性损失与深度畸变正则化。
+- **[2DGS 表面面元训练](examples/simple_trainer_2dgs.py)**：面向几何表面重建的 2DGS 训练流程，与 `gsplat` 相同，第 7,000 步之后启用法线一致性损失，第 3,000 步之后启用深度畸变正则化（可用 `--normal_start_iter` 与 `--dist_start_iter` 修改）。
 - **[NCore v4 与自动驾驶多相机 / LiDAR 训练](examples/av_trainer.py)**：支持 NCore v4 F-Theta 3DGUT 多相机、原生 LiDAR 卷帘快门距离监督（`--lidar-render`）、天空与动态目标掩码、MCMC、PandaSet NPZ 数据以及基于检查点的评估（`--ckpt`）；也可在 [examples/simple_trainer.py](examples/simple_trainer.py) 中通过 `--data_type ncore` 加载 NCore 场景。
 - **[二维图像高斯拟合](examples/image_fitting.py)**：使用 3DGS 或 2DGS 拟合单张二维图像。
 - **[动态 4DGS 手术场景重建（G-SHARP）](examples/dynamic_surgical_trainer.py)**：基于时空形变场的粗-精两阶段训练，支持真实 EndoNeRF 数据（`--data_dir`），未指定时使用合成数据。
-- **[可复现吞吐与数据集基准测试](examples/benchmarks/)**：包含 [bench_throughput.py](examples/benchmarks/bench_throughput.py)（核函数、Trainer 与压缩推理微基准测试）、[bench_dataset.py](examples/benchmarks/bench_dataset.py)（单场景 / 多场景 COLMAP 与 Orbax 检查点基准测试）与 [eval_m360.py](examples/benchmarks/eval_m360.py)（用于完整复现 [docs/eval.md](docs/eval.md) 中全部 70 组 Mip-NeRF 360 3DGS / 消融 / 2DGS 评测表）。
+- **[可复现吞吐与数据集基准测试](examples/benchmarks/)**：包含 [bench_throughput.py](examples/benchmarks/bench_throughput.py)（核函数、Trainer 与压缩推理微基准测试）、[bench_dataset.py](examples/benchmarks/bench_dataset.py)（单场景 / 多场景 COLMAP 与 Orbax 检查点基准测试）与 [eval_m360.py](examples/benchmarks/eval_m360.py)（重复运行 [docs/eval.md](docs/eval.md) 中 Mip-NeRF 360 3DGS / 消融 / 2DGS 各表的 70 组 `splatax` 训练；其余各行的来源见该页）。
 - **[压缩推理渲染示例](examples/sample_inference.py)**：基于 `Stage`、`GaussianInferenceScene` 与 `GaussianInferenceRenderer` 的多视角推理渲染，可通过 `--sh_compression` 选择 `none` / `32b` / `16b` SH3 压缩模式。
 - **[交互式 Viser 可视化查看器](examples/simple_viewer.py)**：支持 `3dgs`、`2dgs`、`3dgut` 与 `inference` 四种实时渲染模式。
 
@@ -309,7 +309,7 @@ stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_r
 uv run python examples/simple_trainer.py --max_steps 500 --use_bilateral_grid
 
 # 2DGS 训练与二维图像拟合
-uv run python examples/simple_trainer_2dgs.py --max_steps 500
+uv run python examples/simple_trainer_2dgs.py --max_steps 500 --normal_start_iter 50 --dist_start_iter 50
 uv run python examples/image_fitting.py --model_type 3dgs
 
 # NCore v4 多相机、原生 LiDAR 渲染监督与 MCMC 自动驾驶场景训练
@@ -389,10 +389,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # 安装完整测试依赖（CuTe 及跨后端对照测试需要 cute）
 uv sync --extra cute --group dev
 
-# 完整测试套件（共 629 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
+# 完整测试套件（v0.1.8 共 629 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU 测试子集（共 323 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 23 项在 CPU 上自动跳过，主要是 GPU 核函数回归测试）
+# CPU 测试子集（v0.1.8 共 323 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 23 项在 CPU 上自动跳过，主要是 GPU 核函数回归测试）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 完整测试套件的语句与分支覆盖率（CPU 测试子集可附加相同参数）

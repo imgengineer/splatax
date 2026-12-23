@@ -245,7 +245,7 @@ def _make_gabor_bank(
     return kernels
 
 
-def _read_lin_weight(data: Any, stage_idx: int, out_channels: int) -> np.ndarray:
+def _read_lin_weight(data: Any, path: Path, stage_idx: int) -> np.ndarray:
     for key in (
         f"lin{stage_idx}_weight",
         f"lin{stage_idx}.model.1.weight",
@@ -253,7 +253,10 @@ def _read_lin_weight(data: Any, stage_idx: int, out_channels: int) -> np.ndarray
     ):
         if key in data:
             return np.asarray(data[key], dtype=np.float32).reshape(-1)
-    return np.ones((out_channels,), dtype=np.float32) / float(out_channels)
+    raise ValueError(
+        f"LPIPS weights archive {path} has no 'lin{stage_idx}_weight'. The backbone alone does "
+        "not give LPIPS values; export the archive with export_torch_lpips_weights()."
+    )
 
 
 def _parse_pretrained_npz(
@@ -285,7 +288,7 @@ def _parse_pretrained_npz(
                     w = np.asarray(data[f"features.{feat_idx}.weight"], dtype=np.float32)
                     b = np.asarray(data[f"features.{feat_idx}.bias"], dtype=np.float32)
                     convs.append(_ConvOp(weight=w, bias=b, stride=stride, padding=pad))
-                lw = _read_lin_weight(data, s_idx, convs[-1].weight.shape[0])
+                lw = _read_lin_weight(data, path, s_idx)
                 pk, ps = pool_spec if pool_spec is not None else (None, None)
                 stages.append(
                     _LPIPSStage(
@@ -332,7 +335,7 @@ def _parse_pretrained_npz(
                     pk, ps = pool_default if pool_default is not None else (None, None)
                 else:
                     pk, ps = None, None
-                lw = _read_lin_weight(data, s_idx, convs[-1].weight.shape[0])
+                lw = _read_lin_weight(data, path, s_idx)
                 stages.append(
                     _LPIPSStage(
                         pool_kernel=pk,
@@ -355,7 +358,7 @@ def _parse_pretrained_npz(
                 pad_f3: int | Literal["SAME"] = (
                     int(data[f"conv{idx}_pad"]) if f"conv{idx}_pad" in keys else "SAME"
                 )
-                lw = _read_lin_weight(data, idx, w.shape[0])
+                lw = _read_lin_weight(data, path, idx)
                 stages.append(
                     _LPIPSStage(
                         pool_kernel=None,

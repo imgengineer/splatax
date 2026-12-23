@@ -885,269 +885,170 @@ def _forward_2dgs_kernel(
         end = start
 
     pixels_per_tile = tile_size * tile_size
-    if cutlass.const_expr(pixels_per_tile <= 256):
-        smem = SmemAllocator()
-        fwd_batch: cutlass.Constexpr = 64 if block_sz >= 64 else block_sz
-        s_gid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(fwd_batch))
-        s_mx = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
-        s_my = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
-        s_op = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
-        s_rt = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch * 9))
-        s_nor = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch * 3))
-        cache_col = cdim <= 4
-        s_col = smem.allocate_tensor(
-            cutlass.Float32, cute.make_layout(fwd_batch * cdim if cache_col else 1)
-        )
+    smem = SmemAllocator()
+    fwd_batch: cutlass.Constexpr = 64 if block_sz >= 64 else block_sz
+    s_gid = smem.allocate_tensor(cutlass.Int32, cute.make_layout(fwd_batch))
+    s_mx = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_my = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_op = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch))
+    s_rt = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch * 9))
+    s_nor = smem.allocate_tensor(cutlass.Float32, cute.make_layout(fwd_batch * 3))
+    cache_col = cdim <= 4
+    s_col = smem.allocate_tensor(
+        cutlass.Float32, cute.make_layout(fwd_batch * cdim if cache_col else 1)
+    )
 
-        in_tile = tid < pixels_per_tile
-        if cutlass.const_expr(tile_size == 16):
-            warp = tid // 32
-            px = tx * 16 + (warp & 1) * 8 + (lane & 7)
-            py = ty * 16 + (warp >> 1) * 4 + (lane >> 3)
-        else:
-            ly = tid // tile_size
-            px = tx * tile_size + (tid - ly * tile_size)
-            py = ty * tile_size + ly
-        in_image = in_tile and px < width and py < height
-        px_f = cute.Float32(px) + 0.5
-        py_f = cute.Float32(py) + 0.5
-
-        acc = cute.make_rmem_tensor(cdim, cutlass.Float32)
-        for c in cutlass.range_constexpr(cdim):
-            acc[c] = cute.Float32(0.0)
-        n0 = cute.Float32(0.0)
-        n1 = cute.Float32(0.0)
-        n2 = cute.Float32(0.0)
-        T = cute.Float32(1.0)
-        distort = cute.Float32(0.0)
-        accum_wz = cute.Float32(0.0)
-        med_d = cute.Float32(0.0)
-        last_local = cutlass.Int32(-1)
-        done = not in_image
-
-        batch_start = start
-        block_active = True
-        while batch_start < end and block_active:
-            batch_len = cute.min(cutlass.Int32(fwd_batch), end - batch_start)
-            if tid < batch_len:
-                g = flatten_ids[batch_start + tid]
-                s_gid[tid] = g
-                if g >= 0:
-                    s_mx[tid] = means2d[g * 2]
-                    s_my[tid] = means2d[g * 2 + 1]
-                    s_op[tid] = opacities[g]
-                    gm_b = g * 9
-                    sm_b = tid * 9
-                    m00 = ray_transforms[gm_b]
-                    m01 = ray_transforms[gm_b + 1]
-                    m02 = ray_transforms[gm_b + 2]
-                    m10 = ray_transforms[gm_b + 3]
-                    m11 = ray_transforms[gm_b + 4]
-                    m12 = ray_transforms[gm_b + 5]
-                    m20 = ray_transforms[gm_b + 6]
-                    m21 = ray_transforms[gm_b + 7]
-                    m22 = ray_transforms[gm_b + 8]
-                    # Precompute cofactors: hu x hv = (r0 x r1) + px*(r1 x r2) + py*(r2 x r0)
-                    s_rt[sm_b] = m01 * m12 - m02 * m11
-                    s_rt[sm_b + 1] = m02 * m10 - m00 * m12
-                    s_rt[sm_b + 2] = m00 * m11 - m01 * m10
-                    s_rt[sm_b + 3] = m11 * m22 - m12 * m21
-                    s_rt[sm_b + 4] = m12 * m20 - m10 * m22
-                    s_rt[sm_b + 5] = m10 * m21 - m11 * m20
-                    s_rt[sm_b + 6] = m21 * m02 - m22 * m01
-                    s_rt[sm_b + 7] = m22 * m00 - m20 * m02
-                    s_rt[sm_b + 8] = m20 * m01 - m21 * m00
-                    s_nor[tid * 3] = normals[g * 3]
-                    s_nor[tid * 3 + 1] = normals[g * 3 + 1]
-                    s_nor[tid * 3 + 2] = normals[g * 3 + 2]
-                    if cutlass.const_expr(cache_col):
-                        gc_b = g * cdim
-                        sc_b = tid * cdim
-                        for c in cutlass.range_constexpr(cdim):
-                            s_col[sc_b + c] = colors[gc_b + c]
-            cute.arch.sync_threads()
-
-            if not done:
-                k = cutlass.Int32(0)
-                while k < batch_len and not done:
-                    g = s_gid[k]
-                    if g < 0:
-                        done = True
-                    else:
-                        sm_b = k * 9
-                        zx = s_rt[sm_b] + px_f * s_rt[sm_b + 3] + py_f * s_rt[sm_b + 6]
-                        zy = s_rt[sm_b + 1] + px_f * s_rt[sm_b + 4] + py_f * s_rt[sm_b + 7]
-                        zz = s_rt[sm_b + 2] + px_f * s_rt[sm_b + 5] + py_f * s_rt[sm_b + 8]
-
-                        if cute.abs(zz) > cute.Float32(1e-12):
-                            inv_zz = cute.Float32(1.0) / zz
-                            u = zx * inv_zz
-                            v = zy * inv_zz
-                            gw_3d = u * u + v * v
-                            dx = s_mx[k] - px_f
-                            dy = s_my[k] - py_f
-                            gw_2d = cute.Float32(FILTER_INV_SQUARE_2DGS) * (dx * dx + dy * dy)
-                            sigma = cute.Float32(0.5) * cute.arch.fmin(gw_3d, gw_2d)
-                            if sigma >= cute.Float32(0.0):
-                                alpha = cute.arch.fmin(
-                                    cute.Float32(MAX_ALPHA),
-                                    s_op[k] * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
-                                )
-                                if alpha >= cute.Float32(ALPHA_THRESHOLD):
-                                    next_T = T * (cute.Float32(1.0) - alpha)
-                                    if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
-                                        done = True
-                                    else:
-                                        fac = alpha * T
-                                        z_g = cute.Float32(0.0)
-                                        if cutlass.const_expr(cache_col):
-                                            sc_b = k * cdim
-                                            for c in cutlass.range_constexpr(cdim):
-                                                cv = s_col[sc_b + c]
-                                                acc[c] = acc[c] + fac * cv
-                                                if cutlass.const_expr(c == cdim - 1):
-                                                    z_g = cv
-                                        else:
-                                            gc_b = g * cdim
-                                            for c in cutlass.range_constexpr(cdim):
-                                                cv = colors[gc_b + c]
-                                                acc[c] = acc[c] + fac * cv
-                                                if cutlass.const_expr(c == cdim - 1):
-                                                    z_g = cv
-                                        n0 = n0 + fac * s_nor[k * 3]
-                                        n1 = n1 + fac * s_nor[k * 3 + 1]
-                                        n2 = n2 + fac * s_nor[k * 3 + 2]
-                                        if cutlass.const_expr(distloss):
-                                            distort = distort + cute.Float32(2.0) * (
-                                                fac * z_g * (cute.Float32(1.0) - T) - fac * accum_wz
-                                            )
-                                            accum_wz = accum_wz + fac * z_g
-                                        if T > cute.Float32(0.5):
-                                            med_d = z_g
-                                        T = next_T
-                                        last_local = (batch_start - start) + k
-                    k += 1
-
-            block_active = _syncthreads_or(
-                cutlass.Int32(0) if done else cutlass.Int32(1)
-            ) != cutlass.Int32(0)
-            batch_start += fwd_batch
-
-        if in_image:
-            pix_idx = (img_id * height + py) * width + px
-            for c in cutlass.range_constexpr(cdim):
-                val = acc[c]
-                if cutlass.const_expr(has_bg):
-                    val = val + T * backgrounds[img_id * cdim + c]
-                out_rgb[pix_idx * cdim + c] = val
-            out_alpha[pix_idx] = cute.Float32(1.0) - T
-            out_normals[pix_idx * 3] = n0
-            out_normals[pix_idx * 3 + 1] = n1
-            out_normals[pix_idx * 3 + 2] = n2
-            out_distort[pix_idx] = distort
-            out_median[pix_idx] = med_d
-            if cutlass.const_expr(save_bwd_state):
-                out_final_t[pix_idx] = T
-                out_accum_wz[pix_idx] = accum_wz
-                out_last_local[pix_idx] = last_local
+    in_tile = tid < pixels_per_tile
+    if cutlass.const_expr(tile_size == 16):
+        warp = tid // 32
+        px = tx * 16 + (warp & 1) * 8 + (lane & 7)
+        py = ty * 16 + (warp >> 1) * 4 + (lane >> 3)
     else:
-        for local in range(tid, pixels_per_tile, block_sz):
-            ly = local // tile_size
-            px = tx * tile_size + (local - ly * tile_size)
-            py = ty * tile_size + ly
-            if px < width and py < height:
-                pix_idx = (img_id * height + py) * width + px
-                px_f = cute.Float32(px) + 0.5
-                py_f = cute.Float32(py) + 0.5
-                acc = cute.make_rmem_tensor(cdim, cutlass.Float32)
-                for c in cutlass.range_constexpr(cdim):
-                    acc[c] = cute.Float32(0.0)
-                n0 = cute.Float32(0.0)
-                n1 = cute.Float32(0.0)
-                n2 = cute.Float32(0.0)
-                T = cute.Float32(1.0)
-                distort = cute.Float32(0.0)
-                accum_wz = cute.Float32(0.0)
-                med_d = cute.Float32(0.0)
-                last_local = cutlass.Int32(-1)
-                idx = start
-                done = False
-                while idx < end and not done:
-                    g = flatten_ids[idx]
-                    if g < 0:
-                        done = True
-                    else:
-                        base_m = g * 9
-                        m00 = ray_transforms[base_m]
-                        m01 = ray_transforms[base_m + 1]
-                        m02 = ray_transforms[base_m + 2]
-                        m10 = ray_transforms[base_m + 3]
-                        m11 = ray_transforms[base_m + 4]
-                        m12 = ray_transforms[base_m + 5]
-                        m20 = ray_transforms[base_m + 6]
-                        m21 = ray_transforms[base_m + 7]
-                        m22 = ray_transforms[base_m + 8]
-                        hu0 = px_f * m20 - m00
-                        hu1 = px_f * m21 - m01
-                        hu2 = px_f * m22 - m02
-                        hv0 = py_f * m20 - m10
-                        hv1 = py_f * m21 - m11
-                        hv2 = py_f * m22 - m12
-                        zx = hu1 * hv2 - hu2 * hv1
-                        zy = hu2 * hv0 - hu0 * hv2
-                        zz = hu0 * hv1 - hu1 * hv0
-                        if cute.abs(zz) > cute.Float32(1e-12):
-                            inv_zz = cute.Float32(1.0) / zz
-                            u = zx * inv_zz
-                            v = zy * inv_zz
-                            gw_3d = u * u + v * v
-                            dx = means2d[g * 2] - px_f
-                            dy = means2d[g * 2 + 1] - py_f
-                            gw_2d = cute.Float32(FILTER_INV_SQUARE_2DGS) * (dx * dx + dy * dy)
-                            sigma = cute.Float32(0.5) * cute.min(gw_3d, gw_2d)
-                            if sigma >= cute.Float32(0.0):
-                                alpha = cute.arch.fmin(
-                                    cute.Float32(MAX_ALPHA),
-                                    opacities[g] * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
-                                )
-                                if alpha >= cute.Float32(ALPHA_THRESHOLD):
-                                    next_T = T * (cute.Float32(1.0) - alpha)
-                                    if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
-                                        done = True
-                                    else:
-                                        fac = alpha * T
-                                        for c in cutlass.range_constexpr(cdim):
-                                            acc[c] = acc[c] + fac * colors[g * cdim + c]
-                                        n0 = n0 + fac * normals[g * 3]
-                                        n1 = n1 + fac * normals[g * 3 + 1]
-                                        n2 = n2 + fac * normals[g * 3 + 2]
-                                        z_g = colors[g * cdim + (cdim - 1)]
-                                        if cutlass.const_expr(distloss):
-                                            distort = distort + cute.Float32(2.0) * (
-                                                fac * z_g * (cute.Float32(1.0) - T) - fac * accum_wz
-                                            )
-                                            accum_wz = accum_wz + fac * z_g
-                                        if T > cute.Float32(0.5):
-                                            med_d = z_g
-                                        T = next_T
-                                        last_local = idx - start
-                    idx += 1
+        ly = tid // tile_size
+        px = tx * tile_size + (tid - ly * tile_size)
+        py = ty * tile_size + ly
+    in_image = in_tile and px < width and py < height
+    px_f = cute.Float32(px) + 0.5
+    py_f = cute.Float32(py) + 0.5
 
-                for c in cutlass.range_constexpr(cdim):
-                    val = acc[c]
-                    if cutlass.const_expr(has_bg):
-                        val = val + T * backgrounds[img_id * cdim + c]
-                    out_rgb[pix_idx * cdim + c] = val
-                out_alpha[pix_idx] = cute.Float32(1.0) - T
-                out_normals[pix_idx * 3] = n0
-                out_normals[pix_idx * 3 + 1] = n1
-                out_normals[pix_idx * 3 + 2] = n2
-                out_distort[pix_idx] = distort
-                out_median[pix_idx] = med_d
-                if cutlass.const_expr(save_bwd_state):
-                    out_final_t[pix_idx] = T
-                    out_accum_wz[pix_idx] = accum_wz
-                    out_last_local[pix_idx] = last_local
+    acc = cute.make_rmem_tensor(cdim, cutlass.Float32)
+    for c in cutlass.range_constexpr(cdim):
+        acc[c] = cute.Float32(0.0)
+    n0 = cute.Float32(0.0)
+    n1 = cute.Float32(0.0)
+    n2 = cute.Float32(0.0)
+    T = cute.Float32(1.0)
+    distort = cute.Float32(0.0)
+    accum_wz = cute.Float32(0.0)
+    med_d = cute.Float32(0.0)
+    last_local = cutlass.Int32(-1)
+    done = not in_image
+
+    batch_start = start
+    block_active = True
+    while batch_start < end and block_active:
+        batch_len = cute.min(cutlass.Int32(fwd_batch), end - batch_start)
+        if tid < batch_len:
+            g = flatten_ids[batch_start + tid]
+            s_gid[tid] = g
+            if g >= 0:
+                s_mx[tid] = means2d[g * 2]
+                s_my[tid] = means2d[g * 2 + 1]
+                s_op[tid] = opacities[g]
+                gm_b = g * 9
+                sm_b = tid * 9
+                m00 = ray_transforms[gm_b]
+                m01 = ray_transforms[gm_b + 1]
+                m02 = ray_transforms[gm_b + 2]
+                m10 = ray_transforms[gm_b + 3]
+                m11 = ray_transforms[gm_b + 4]
+                m12 = ray_transforms[gm_b + 5]
+                m20 = ray_transforms[gm_b + 6]
+                m21 = ray_transforms[gm_b + 7]
+                m22 = ray_transforms[gm_b + 8]
+                # Precompute cofactors: hu x hv = (r0 x r1) + px*(r1 x r2) + py*(r2 x r0)
+                s_rt[sm_b] = m01 * m12 - m02 * m11
+                s_rt[sm_b + 1] = m02 * m10 - m00 * m12
+                s_rt[sm_b + 2] = m00 * m11 - m01 * m10
+                s_rt[sm_b + 3] = m11 * m22 - m12 * m21
+                s_rt[sm_b + 4] = m12 * m20 - m10 * m22
+                s_rt[sm_b + 5] = m10 * m21 - m11 * m20
+                s_rt[sm_b + 6] = m21 * m02 - m22 * m01
+                s_rt[sm_b + 7] = m22 * m00 - m20 * m02
+                s_rt[sm_b + 8] = m20 * m01 - m21 * m00
+                s_nor[tid * 3] = normals[g * 3]
+                s_nor[tid * 3 + 1] = normals[g * 3 + 1]
+                s_nor[tid * 3 + 2] = normals[g * 3 + 2]
+                if cutlass.const_expr(cache_col):
+                    gc_b = g * cdim
+                    sc_b = tid * cdim
+                    for c in cutlass.range_constexpr(cdim):
+                        s_col[sc_b + c] = colors[gc_b + c]
+        cute.arch.sync_threads()
+
+        if not done:
+            k = cutlass.Int32(0)
+            while k < batch_len and not done:
+                g = s_gid[k]
+                if g < 0:
+                    done = True
+                else:
+                    sm_b = k * 9
+                    zx = s_rt[sm_b] + px_f * s_rt[sm_b + 3] + py_f * s_rt[sm_b + 6]
+                    zy = s_rt[sm_b + 1] + px_f * s_rt[sm_b + 4] + py_f * s_rt[sm_b + 7]
+                    zz = s_rt[sm_b + 2] + px_f * s_rt[sm_b + 5] + py_f * s_rt[sm_b + 8]
+
+                    if cute.abs(zz) > cute.Float32(1e-12):
+                        inv_zz = cute.Float32(1.0) / zz
+                        u = zx * inv_zz
+                        v = zy * inv_zz
+                        gw_3d = u * u + v * v
+                        dx = s_mx[k] - px_f
+                        dy = s_my[k] - py_f
+                        gw_2d = cute.Float32(FILTER_INV_SQUARE_2DGS) * (dx * dx + dy * dy)
+                        sigma = cute.Float32(0.5) * cute.arch.fmin(gw_3d, gw_2d)
+                        if sigma >= cute.Float32(0.0):
+                            alpha = cute.arch.fmin(
+                                cute.Float32(MAX_ALPHA),
+                                s_op[k] * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
+                            )
+                            if alpha >= cute.Float32(ALPHA_THRESHOLD):
+                                next_T = T * (cute.Float32(1.0) - alpha)
+                                if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
+                                    done = True
+                                else:
+                                    fac = alpha * T
+                                    z_g = cute.Float32(0.0)
+                                    if cutlass.const_expr(cache_col):
+                                        sc_b = k * cdim
+                                        for c in cutlass.range_constexpr(cdim):
+                                            cv = s_col[sc_b + c]
+                                            acc[c] = acc[c] + fac * cv
+                                            if cutlass.const_expr(c == cdim - 1):
+                                                z_g = cv
+                                    else:
+                                        gc_b = g * cdim
+                                        for c in cutlass.range_constexpr(cdim):
+                                            cv = colors[gc_b + c]
+                                            acc[c] = acc[c] + fac * cv
+                                            if cutlass.const_expr(c == cdim - 1):
+                                                z_g = cv
+                                    n0 = n0 + fac * s_nor[k * 3]
+                                    n1 = n1 + fac * s_nor[k * 3 + 1]
+                                    n2 = n2 + fac * s_nor[k * 3 + 2]
+                                    if cutlass.const_expr(distloss):
+                                        distort = distort + cute.Float32(2.0) * (
+                                            fac * z_g * (cute.Float32(1.0) - T) - fac * accum_wz
+                                        )
+                                        accum_wz = accum_wz + fac * z_g
+                                    if T > cute.Float32(0.5):
+                                        med_d = z_g
+                                    T = next_T
+                                    last_local = (batch_start - start) + k
+                k += 1
+
+        block_active = _syncthreads_or(
+            cutlass.Int32(0) if done else cutlass.Int32(1)
+        ) != cutlass.Int32(0)
+        batch_start += fwd_batch
+
+    if in_image:
+        pix_idx = (img_id * height + py) * width + px
+        for c in cutlass.range_constexpr(cdim):
+            val = acc[c]
+            if cutlass.const_expr(has_bg):
+                val = val + T * backgrounds[img_id * cdim + c]
+            out_rgb[pix_idx * cdim + c] = val
+        out_alpha[pix_idx] = cute.Float32(1.0) - T
+        out_normals[pix_idx * 3] = n0
+        out_normals[pix_idx * 3 + 1] = n1
+        out_normals[pix_idx * 3 + 2] = n2
+        out_distort[pix_idx] = distort
+        out_median[pix_idx] = med_d
+        if cutlass.const_expr(save_bwd_state):
+            out_final_t[pix_idx] = T
+            out_accum_wz[pix_idx] = accum_wz
+            out_last_local[pix_idx] = last_local
 
 
 @cute.jit

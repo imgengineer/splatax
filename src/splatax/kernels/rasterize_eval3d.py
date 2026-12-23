@@ -542,6 +542,8 @@ def rasterize_eval3d_cute(
     compute_ray_grad: bool = True,
 ) -> tuple[Array, Array, Array | None, Array | None, Array | None]:
     """CuTe GPU Eval3D rasterizer with SMEM precompute, warp-vote skip, and exact custom_vjp."""
+    if tile_size > 16:
+        raise ValueError(f"rasterize_eval3d_cute supports tile_size <= 16, got {tile_size}")
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
@@ -555,11 +557,9 @@ def rasterize_eval3d_cute(
         return (
             jnp.zeros((*out_shape, D), dtype=jnp.float32),
             jnp.zeros((*out_shape, 1), dtype=jnp.float32),
-            jnp.zeros((*out_shape, 3), dtype=jnp.float32) if return_normals else None,
-            jnp.zeros((n_imgs * image_height * image_width,), dtype=jnp.int32)
-            if return_last_ids
-            else None,
+            jnp.full(out_shape, -1, dtype=jnp.int32) if return_last_ids else None,
             jnp.zeros(out_shape, dtype=jnp.int32) if return_sample_counts else None,
+            jnp.zeros((*out_shape, 3), dtype=jnp.float32) if return_normals else None,
         )
 
     means_bn = means.astype(jnp.float32).reshape(B, N, 3)

@@ -45,6 +45,7 @@ from splatax._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND
 from splatax._ops import (
     _cute_available,
     _pallas_available,
+    adam,
     rasterize_to_pixels_eval3d_extra,
 )
 
@@ -467,10 +468,17 @@ def test_pallas_aos_consistency_and_zero_size_guards():
             )
             assert r2.shape == (1, 0, 0, 3) and a2.shape == (1, 0, 0, 1)
 
-            re, ae, *_ = rasterize_to_pixels_eval3d_extra(
-                means, quats, scales, colors, opas_cn, viewmats, Ks, 0, 0, 8, zero_offs, zero_fids
+            e3_args = (means, quats, scales, colors, opas_cn, viewmats, Ks, 0, 0, 8, zero_offs)
+            re, ae, last0, cnt0, nor0 = rasterize_to_pixels_eval3d_extra(
+                *e3_args,
+                zero_fids,
+                return_last_ids=True,
+                return_sample_counts=True,
+                return_normals=True,
             )
             assert re.shape == (1, 0, 0, 3) and ae.shape == (1, 0, 0, 1)
+            assert last0.shape == cnt0.shape == (1, 0, 0) and nor0.shape == (1, 0, 0, 3)
+            assert last0.dtype == cnt0.dtype == jnp.int32
 
     if _HAS_CUTE:
         from splatax import fused_l1_ssim_loss
@@ -1282,3 +1290,98 @@ def test_cute_compact_sort_scan_by_depth_and_fill_tail():
         np.testing.assert_array_equal(np.asarray(sv[:5]), np.array([40, 20, 50, 10, 30]))
         np.testing.assert_array_equal(np.asarray(sk[5:]), np.array([sentinel, sentinel]))
         np.testing.assert_array_equal(np.asarray(sv[5:]), np.array([-1, -1]))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "backend, block",
+    [
+        pytest.param("cute", 128, marks=pytest.mark.cute),
+        pytest.param("pallas", 256, marks=pytest.mark.pallas),
+    ],
+)
+def test_projection_above_65535_gaussian_blocks(backend: str, block: int):
+    """CuTe 2DGS and Pallas UT had the Gaussians on a grid axis that CUDA caps at 65,535 blocks."""
+    n_small = 100
+    *scene, _, viewmats, Ks = _make_scene(seed=12, N=n_small)
+    n_pad = 65_535 * block
+
+    def project(means, quats, scales, opacities):
+        if backend == "cute":
+            return fully_fused_projection_2dgs(means, quats, scales, viewmats, Ks, 32, 32)
+        return fully_fused_projection_with_ut(
+            means, quats, scales, opacities, viewmats, Ks, 32, 32, camera_model="fisheye"
+        )[:4]
+
+    def project_padded(*scene):
+        padded = (jnp.concatenate([jnp.zeros((n_pad, *x.shape[1:])), x]) for x in scene)
+        return [x[:, n_pad:] for x in project(*padded)]
+
+    with backend_override(backend):
+        want = [np.asarray(x) for x in project(*scene)]
+        got = [np.asarray(x) for x in jax.jit(project_padded)(*scene)]
+    assert np.any(want[0] > 0)
+    for a, b in zip(got, want, strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("cute", marks=pytest.mark.cute),
+        pytest.param("pallas", marks=pytest.mark.pallas),
+    ],
+)
+@pytest.mark.parametrize("case", ["sh", "image", "adam"])
+def test_arrays_beyond_32bit_offsets_raise(backend: str, case: str):
+    """Element offsets of arrays with 2**31 elements or more wrapped around without an error."""
+
+    def spec(*shape, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    n = 50_000_000  # 48 SH coefficients each: 2.4e9 floats
+    C, W, H, D = 17, 1920, 1080, 64  # 2.3e9 output floats
+    with backend_override(backend), pytest.raises(ValueError, match="32-bit element offsets"):
+        # Shapes only: nothing is allocated or launched.
+        if case == "sh":
+            viewmats = jnp.tile(jnp.eye(4)[None], (2, 1, 1))
+            jax.eval_shape(
+                lambda m, c: spherical_harmonics(3, m, viewmats, c), spec(n, 3), spec(n, 16, 3)
+            )
+        elif case == "image":
+            jax.eval_shape(
+                lambda *a: rasterize_to_pixels(*a[:4], W, H, 16, *a[4:]),
+                spec(C, 100, 2),
+                spec(C, 100, 3),
+                spec(C, 100, D),
+                spec(C, 100),
+                spec(C, 68, 120, dtype=jnp.int32),
+                spec(1000, dtype=jnp.int32),
+            )
+        else:
+            x = spec(n, 15, 3)
+            jax.eval_shape(lambda *a: adam(*a, None, 1e-3, 0.9, 0.999, 1e-15), x, x, x, x)
+
+
+@pytest.mark.gpu
+@pytest.mark.cute
+def test_cute_rasterizers_reject_unsupported_tile_sizes():
+    """One block shades at most 16x16 pixels: a larger tile would be left partly unshaded."""
+    from splatax.kernels.inference_fused import infer_rasterize_rgbt_f16_cute
+    from splatax.kernels.rasterize import rasterize_3dgs_cute
+    from splatax.kernels.rasterize_2dgs import rasterize_2dgs_cute
+    from splatax.kernels.rasterize_eval3d import rasterize_eval3d_cute
+
+    # The size is checked before the arrays are used.
+    for rasterize, n_arrays in (
+        (rasterize_3dgs_cute, 4),
+        (rasterize_2dgs_cute, 6),
+        (rasterize_eval3d_cute, 8),
+    ):
+        with pytest.raises(ValueError, match="supports tile_size <= 16, got 32"):
+            rasterize(*(None,) * n_arrays, 64, 64, 32, None, None)
+    with pytest.raises(ValueError, match="packed_aos requires tile_size=16, got 8"):
+        infer_rasterize_rgbt_f16_cute(
+            *(None,) * 4, 64, 64, 8, None, None, packed_aos=jnp.zeros((8,))
+        )

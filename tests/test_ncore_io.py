@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import json
+import pickle
 import sys
 import types
 from pathlib import Path
@@ -744,6 +745,66 @@ def test_ncore_lidar_gt_and_splatax_rasterization_integration(fake_ncore_env: Pa
     assert lidar_render.shape == (1, 8, 16, 4)
     assert lidar_alpha.shape == (1, 8, 16, 1)
     assert bool(jnp.all(jnp.isfinite(lidar_render)))
+
+
+def test_ncore_dataset_can_be_sent_to_worker_processes(fake_ncore_env: Path) -> None:
+    _, train_ds, _ = load_ncore_sequence(
+        fake_ncore_env, camera_ids=["cam_ftheta"], lidar_ids=["lidar_top"], verbose=False
+    )
+    want = train_ds[1]  # opens a sequence loader in this process
+    copy = pickle.loads(pickle.dumps(train_ds))
+    assert not copy._worker_resources
+    got = copy[1]
+    assert got.keys() == want.keys()
+    np.testing.assert_array_equal(got["image"], want["image"])
+    np.testing.assert_array_equal(got["viewmat"], want["viewmat"])
+
+
+@pytest.mark.parametrize(
+    "window,sweeps",
+    [
+        ({}, [0, 1, 2, 3]),
+        ({"duration_sec": 0.12}, [0, 1]),
+        ({"seek_offset_sec": 0.12}, [1, 2, 3]),
+        ({"seek_offset_sec": 0.12, "duration_sec": 0.1}, [1, 2]),
+        ({"seek_offset_sec": 0.25, "duration_sec": 0.2}, [3]),
+    ],
+)
+def test_ncore_lidar_covers_the_time_window_of_the_parser(
+    fake_ncore_env: Path, window: dict[str, float], sweeps: list[int]
+) -> None:
+    parser = NCoreParser(
+        fake_ncore_env, camera_ids=["cam_pinhole"], lidar_ids=["lidar_top"], verbose=False, **window
+    )
+    for duration in (None, window.get("duration_sec")):
+        gt = load_ncore_lidar_gt(parser, duration_sec=duration)
+        assert gt is not None
+        # The first return of sweep i is at 5 + i meters.
+        np.testing.assert_allclose(gt.gt_distance[:, 0, 0, 0], 5.0 + np.asarray(sweeps))
+        assert len(gt.viewmats) == len(gt.viewmats_rs) == len(gt.valid_mask) == len(sweeps)
+
+
+@pytest.mark.parametrize("dynamic", [None, ["vehicle"]])
+def test_ncore_unreadable_point_clouds_are_reported(
+    fake_ncore_env: Path, monkeypatch: pytest.MonkeyPatch, dynamic: list[str] | None
+) -> None:
+    get_pc = _FakeLidarSensor.get_pc
+
+    def broken(self, pc_idx: int):
+        if pc_idx == 2:
+            raise OSError("truncated chunk")
+        return get_pc(self, pc_idx)
+
+    monkeypatch.setattr(_FakeLidarSensor, "get_pc", broken)
+    with pytest.warns(UserWarning, match="point cloud 2 of 'lidar_top'.*truncated chunk") as record:
+        NCoreParser(
+            fake_ncore_env,
+            camera_ids=["cam_pinhole"],
+            lidar_ids=["lidar_top"],
+            rigid_dynamic_track_class_ids=dynamic,
+            verbose=False,
+        )
+    assert len(record) == (1 if dynamic is None else 2)
 
 
 def test_simple_trainer_ncore_smoke(fake_ncore_env: Path) -> None:

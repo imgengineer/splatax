@@ -6,7 +6,7 @@
 运行完整测试集
 --------------
 
-安装开发依赖（``pytest``、``pytest-cov``、``ruff``）后即可执行测试与代码规范检查：
+安装开发依赖（``pytest``、``pytest-cov``、``pytest-xdist``、``ruff``）后即可执行测试与代码规范检查：
 
 .. code-block:: bash
 
@@ -15,8 +15,8 @@
    # 完整测试集（需 CUDA GPU）
    uv run pytest tests -v
 
-   # 仅 CPU 测试子集（在无 GPU 的 GitHub Actions CI 中运行）
-   JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
+   # 仅 CPU 测试子集，分四个进程运行（与无 GPU 的 GitHub Actions CI 相同）
+   JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q -n 4
 
    # 代码检查与格式校验
    uv run ruff check src tests examples

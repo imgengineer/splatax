@@ -222,7 +222,9 @@ def save_checkpoint(
     # Finish both files on the destination filesystem before moving the previous checkpoint.
     ckpt_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ckpt_dir.parent, prefix=f".{ckpt_dir.name}-") as tmp:
-        staged = Path(tmp)
+        # The temporary directory is private (0700). Its subdirectory follows the umask.
+        staged = Path(tmp) / ckpt_dir.name
+        staged.mkdir()
         arrays_dir = staged / "arrays"
         if cleaned_tree:
             with ocp.StandardCheckpointer() as checkpointer:
@@ -235,7 +237,7 @@ def save_checkpoint(
         )
         if ckpt_dir.exists() or ckpt_dir.is_symlink():
             _check_checkpoint_target(ckpt_dir, overwrite)
-            previous = ckpt_dir.rename(staged.with_name(staged.name + ".previous"))
+            previous = ckpt_dir.rename(Path(f"{tmp}.previous"))
             try:
                 staged.rename(ckpt_dir)
             except BaseException:

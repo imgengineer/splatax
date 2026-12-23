@@ -9,6 +9,7 @@ import warnings
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from splatax import (
@@ -16,6 +17,7 @@ from splatax import (
     RendererConfig_MixedBatch,
     RendererConfig_ParallelBatch,
     accumulate,
+    accumulate_2dgs,
     fully_fused_projection,
     isect_offset_encode,
     isect_tiles,
@@ -29,6 +31,7 @@ from splatax import (
     spherical_harmonics_l1_plus,
     world_to_cam,
 )
+from splatax._ops import accumulate_eval3d
 from splatax.training import BucketedSplats, pad_splats_to_bucket, unpad_grads_from_bucket
 
 
@@ -295,6 +298,52 @@ def test_primitives_accumulate_jit_and_bucketed_splats():
     cfg_m = RendererConfig_MixedBatch()
     cfg_p = RendererConfig_ParallelBatch()
     assert isinstance(cfg_m, RendererConfig) and isinstance(cfg_p, RendererConfig)
+
+
+@pytest.mark.parametrize("kind", ["3dgs", "2dgs", "eval3d"])
+def test_accumulate_long_lists(kind):
+    """Two scenes with two images each, every pixel covered by the same eight Gaussians.
+
+    One float32 sum over all two million intersections used to get the last pixels wrong, and
+    only one image per scene was returned.
+    """
+    B, C, N, S = 2, 2, 8, 256
+    rng = np.random.default_rng(0)
+    opacities = rng.uniform(0.2, 0.7, (B, C, N)).astype(np.float32)
+    colors = rng.uniform(size=(B, C, N, 3)).astype(np.float32)
+    image_ids, pixel_ids, local_ids = np.meshgrid(
+        np.arange(B * C), np.arange(S * S), np.arange(N), indexing="ij"
+    )
+    lists = [
+        jnp.asarray(ids.reshape(-1), dtype=jnp.int32)
+        for ids in (image_ids * N + local_ids, pixel_ids, image_ids)
+    ]
+    if kind == "3dgs":  # a zero conic: the whole image lies at the center of the Gaussian
+        geometry = (np.zeros((B, C, N, 2)), np.zeros((B, C, N, 3)))
+        out = accumulate(*map(jnp.float32, geometry), opacities, colors, *lists, S, S)
+    elif kind == "2dgs":
+        ray_transforms = np.broadcast_to(np.diag([1e6, 1e6, 1.0]), (B, C, N, 3, 3))
+        geometry = (np.zeros((B, C, N, 2)), ray_transforms)
+        normals = jnp.asarray(colors)
+        out = accumulate_2dgs(*map(jnp.float32, geometry), opacities, colors, normals, *lists, S, S)
+        np.testing.assert_allclose(out[2], out[0], atol=1e-6)
+    else:
+        quats = np.broadcast_to([1.0, 0.0, 0.0, 0.0], (B, N, 4))
+        geometry = (np.zeros((B, N, 3)), quats, np.full((B, N, 3), 1e6))
+        rays = np.broadcast_to([0.0, 0.0, -1.0, 0.0, 0.0, 1.0], (B * C, S * S, 6))
+        out = accumulate_eval3d(
+            *map(jnp.float32, geometry), opacities, colors, jnp.float32(rays), *lists, S, S
+        )
+    before = np.cumprod(np.concatenate([np.ones((B, C, 1)), 1 - opacities[..., :-1]], -1), -1)
+    weights = opacities * before
+    rgb = np.sum(weights[..., None] * colors, axis=-2)
+    assert out[0].shape == (B, C, S, S, 3) and out[1].shape == (B, C, S, S, 1)
+    np.testing.assert_allclose(
+        out[0], np.broadcast_to(rgb[:, :, None, None], out[0].shape), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        out[1], np.broadcast_to(weights.sum(-1)[:, :, None, None, None], out[1].shape), atol=1e-6
+    )
 
 
 @pytest.mark.gpu

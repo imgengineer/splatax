@@ -20,6 +20,15 @@ from jax import Array
 from jax.sharding import Mesh
 
 
+def _require_axis(axis_name: str | None) -> str:
+    if axis_name is None:
+        raise ValueError(
+            "axis_name is required when world_size > 1: it names the jax.shard_map or jax.pmap "
+            "axis to communicate over"
+        )
+    return axis_name
+
+
 def all_gather_int32(
     world_size: int,
     value: int | Array,
@@ -31,8 +40,7 @@ def all_gather_int32(
     del device
     if world_size == 1:
         return [value]
-    if axis_name is None:
-        return [value] * world_size
+    axis_name = _require_axis(axis_name)
     gathered = jax.lax.all_gather(jnp.asarray(value, dtype=jnp.int32), axis_name=axis_name)
     return [gathered[i] for i in range(world_size)]
 
@@ -50,8 +58,7 @@ def all_to_all_int32(
         raise ValueError(f"Expected {world_size} values, got {len(values)}")
     if world_size == 1:
         return [values[0]]
-    if axis_name is None:
-        return list(values)
+    axis_name = _require_axis(axis_name)
     stacked = jnp.asarray(values, dtype=jnp.int32)
     exchanged = jax.lax.all_to_all(stacked, axis_name=axis_name, split_axis=0, concat_axis=0)
     return [exchanged[i] for i in range(world_size)]
@@ -64,8 +71,9 @@ def all_gather_tensor_list(
     axis_name: str | None = None,
 ) -> list[Array]:
     """Differentiable all-gather over a list of tensors sharing leading dimension N."""
-    if world_size == 1 or axis_name is None:
+    if world_size == 1:
         return [jnp.asarray(t) for t in tensor_list]
+    axis_name = _require_axis(axis_name)
     if not tensor_list:
         return []
     tensors = [jnp.asarray(t) for t in tensor_list]
@@ -148,8 +156,9 @@ def all_to_all_tensor_list(
     - ``splits`` must partition the input rows. ``max_chunk`` must accommodate every
       split and ``output_size`` must accommodate the received rows.
     """
-    if world_size == 1 or axis_name is None:
+    if world_size == 1:
         return [jnp.asarray(t) for t in tensor_list]
+    axis_name = _require_axis(axis_name)
     if len(splits) != world_size:
         raise ValueError(f"Expected {world_size} splits, got {len(splits)}")
     if not tensor_list:

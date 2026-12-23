@@ -38,7 +38,6 @@ from ._isect_accutile import (
 from ._isect_emit_split import (
     _emit_tiles_accutile_big_kernel as _emit_tiles_accutile_big_kernel,
     _emit_tiles_accutile_small_kernel as _emit_tiles_accutile_small_kernel,
-    _fill_unsorted_tail_kernel as _fill_unsorted_tail_kernel,
     _isect_offset_encode_kernel as _isect_offset_encode_kernel,
     _zero_u32_one_kernel as _zero_u32_one_kernel,
     launch_emit_tiles_split as launch_emit_tiles_split,
@@ -963,7 +962,6 @@ def launch_emit_tiles(
     inv_ts: float,
     inv_lp_sq: float,
     use_accutile: cutlass.Constexpr,
-    fill_tail: cutlass.Constexpr = False,
     coalesced_emit: cutlass.Constexpr = False,
     has_vis_count: cutlass.Constexpr = False,
     has_compact_vis: cutlass.Constexpr = False,
@@ -1037,8 +1035,4 @@ def launch_emit_tiles(
             grid=[(n_entries + _EMIT_THREADS - 1) // _EMIT_THREADS, 1, 1],
             block=[_EMIT_THREADS, 1, 1],
             stream=stream,
-        )
-    if cutlass.const_expr(fill_tail):
-        _fill_unsorted_tail_kernel(out_tile_keys, out_fids, end_offsets_ord, max_pairs).launch(
-            grid=[(max_pairs + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
         )

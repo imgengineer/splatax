@@ -103,6 +103,8 @@ def _sh_view_dirs(
     else:
         # Dense mode: [..., C, N, 3]
         dirs = means[..., None, :, :] + o_cam[..., :, None, :]
+        # A mean that is not finite must not make the gradients of the cameras NaN.
+        dirs = jnp.where(jnp.isfinite(dirs), dirs, 0.0)
     return _safe_normalize(dirs)
 
 

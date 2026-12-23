@@ -323,8 +323,10 @@ def _sh_dense_bwd_coalesced_pallas(
             if_p2 = scf.IfOp(need_p2)
             with ir.InsertionPoint(if_p2.then_block):
                 total_e = arith.muli(block_rows, c_row_e)
-                base_e_i32 = arith.muli(g_base, c_row_e)
-                base_e = arith.index_cast(idx_ty, base_e_i32)
+                # 64-bit: rows x coefficients passes 2**31 at 44.7 million degree-3 Gaussians.
+                base_e = arith.muli(
+                    arith.index_cast(idx_ty, g_base), arith.constant(idx_ty, row_elems)
+                )
 
                 def _emit_p2_active() -> None:
                     w_st = scf.WhileOp([i32], [tid_i32])
@@ -405,12 +407,12 @@ def _sh_dense_bwd_coalesced_pallas(
                     with ir.InsertionPoint(if_av2.else_block):
                         # Fast vectorized zero-fill when all 32 rows in the CTA are inactive.
                         i64 = ir.IntegerType.get_signless(64)
-                        base_e_i64 = arith.extsi(i64, base_e_i32)
+                        base_e_i64 = arith.index_cast(i64, base_e)
                         al_ok = arith.andi(
                             arith.cmpi(
                                 arith.CmpIPredicate.eq,
-                                arith.andi(base_e_i32, arith.constant(i32, 3)),
-                                c0_i32,
+                                arith.andi(base_e_i64, arith.constant(i64, 3)),
+                                arith.constant(i64, 0),
                             ),
                             _mlir_ptr_aligned_16(gc_dst),
                         )

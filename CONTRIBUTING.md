@@ -27,9 +27,11 @@ CUDA 13 needs NVIDIA driver 580 or newer. The `cute` extra installs `nvidia-cutl
 
 ```bash
 uv venv --python 3.12
-uv pip install chex flax grain "jax>=0.12.1,<0.12.2" optax orbax-checkpoint pillow plyfile scipy viser pytest pytest-cov ruff
+uv pip install chex flax grain "jax>=0.12.1,<0.12.2" optax orbax-checkpoint pillow plyfile scipy viser pytest pytest-cov pytest-xdist ruff
 uv pip install --no-deps -e .
 ```
+
+Run commands in this environment with `uv run --no-sync`; a plain `uv run` installs the CUDA packages first.
 
 On macOS, `uv sync --group dev` resolves CPU-only `jax` automatically. Use `JAX_PLATFORMS=cpu` when running the CPU reference test subset on a machine with GPUs.
 
@@ -79,17 +81,17 @@ For a deeper overview, see the hosted developer guide at <https://imgengineer.gi
 ## Running Tests and Coverage
 
 ```bash
-# CPU fallback test subset (matches GitHub Actions CI on Python 3.12 and 3.13)
-JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
+# CPU fallback test subset in four processes (matches GitHub Actions CI on Python 3.12 and 3.13)
+JAX_PLATFORMS=cpu uv run --no-sync pytest tests -m "not gpu and not cute" -q -n 4
 
 # CPU subset with statement and branch coverage
-JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q --cov=splatax --cov-branch
+JAX_PLATFORMS=cpu uv run --no-sync pytest tests -m "not gpu and not cute" -q -n 4 --cov=splatax --cov-branch
 
 # Full test suite on a CUDA GPU (Pallas Mosaic GPU, CuTe DSL, Pure JAX, and smoke tests)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
 # Public API docstring and documentation coverage check
-JAX_PLATFORMS=cpu uv run pytest tests/test_api_docs_coverage.py -q
+JAX_PLATFORMS=cpu uv run --no-sync pytest tests/test_api_docs_coverage.py -q
 ```
 
 ### GPU Tests

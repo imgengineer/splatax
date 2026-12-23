@@ -38,6 +38,13 @@
      - :class:`splatax.PngCompression`
      - 兼容的 PNG 码本压缩与解压
 
+参数上的差异
+------------
+
+- 激光雷达单元用 ``(行, 列)`` 表示，``gsplat`` 中是 ``(列, 行)``。``create_elements()`` 返回的形状是 ``[n_rows, n_columns, 2]``，而不是 ``[n_rows * n_columns, 2]``。
+- 稠密的贡献查询函数（如 :func:`splatax.rasterize_num_contributing_gaussians`）把 ``image_width``、``image_height``、``tile_size`` 放在 ``tile_offsets``、``flatten_ids`` 之前。使用关键字参数时，同一调用在两个库中都有效。
+- ``distributed=True`` 需要在 ``jax.shard_map`` 或 ``jax.pmap`` 内调用，并用 ``distributed_axis_name`` 传入映射轴的名称。
+
 在 JAX 中捕获 ``means2d`` 梯度
 ------------------------------
 

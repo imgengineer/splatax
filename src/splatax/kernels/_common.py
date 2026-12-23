@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir import ir
@@ -49,16 +51,6 @@ def _warp_sum(value):
     return value
 
 
-@cute.kernel
-def _zero_buf(buf: cute.Tensor, count: int):
-    """Zero-initialize a flat float32 GPU tensor."""
-    tid, _, _ = cute.arch.thread_idx()
-    bidx, _, _ = cute.arch.block_idx()
-    i = bidx * 256 + tid
-    if i < count:
-        buf[i] = cute.Float32(0.0)
-
-
 @dsl_user_op
 def _cp_async_16(destination, source, *, loc=None, ip=None):
     """cp.async of 16 bytes (4 float32s) from global to shared memory cached at all levels (.ca)."""
@@ -69,23 +61,6 @@ def _cp_async_16(destination, source, *, loc=None, ip=None):
             cutlass.Int64(source.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
         ],
         "cp.async.ca.shared.global [$0], [$1], 16;",
-        "r,l",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _cp_async_16_cg(destination, source, *, loc=None, ip=None):
-    """cp.async of 16 bytes (4 float32s) from global to shared memory bypassing L1 (.cg)."""
-    llvm.inline_asm(
-        None,
-        [
-            cutlass.Int32(destination.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
-            cutlass.Int64(source.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
-        ],
-        "cp.async.cg.shared.global [$0], [$1], 16;",
         "r,l",
         has_side_effects=True,
         loc=loc,
@@ -536,12 +511,6 @@ def _red_add_gpu(ptr, val):
     cute.arch.red(ptr, val, op="add", dtype="f32", sem="relaxed", scope="gpu")
 
 
-@cute.jit
-def _red_add_cta(ptr, val):
-    """Fire-and-forget CTA-scope relaxed float32 atomic reduction to shared memory."""
-    cute.arch.red(ptr, val, op="add", dtype="f32", sem="relaxed", scope="cta")
-
-
 @dsl_user_op
 def _atomic_add_u32(ptr, val, *, loc=None, ip=None):
     """Global atomic uint32 add returning the previous value (PTX atom.global.add.u32)."""
@@ -623,29 +592,22 @@ _CUTLASS_JAX_RULES_INSTALLED = False
 
 
 def install_cutlass_jax_rules() -> bool:
-    """Register JAX 0.12 ``shard_map`` VMA propagation on ``cutlass_call_inner_p``.
+    """Register a size check and JAX 0.12 ``shard_map`` VMA propagation on ``cutlass_call_inner_p``.
 
-    NVIDIA CUTLASS DSL 4.9 adds native ``vmap_method`` batching and effectful
-    ``has_side_effect`` support on ``cutlass_call_inner_p``, but its abstract
-    eval still drops JAX 0.12 varying manual axis types (breaking ``custom_vjp``
-    inside ``jax.shard_map(check_vma=True)``).
+    The abstract eval of NVIDIA CUTLASS DSL 4.9 drops JAX 0.12 varying manual axis types
+    (breaking ``custom_vjp`` inside ``jax.shard_map(check_vma=True)``).
 
     This idempotent hook installs a VMA-preserving ``def_effectful_abstract_eval``
     that preserves CUTLASS 4.9's ``_CUTLASS_CALL_EFFECT`` while propagating the
-    union of input varying manual axes. On CUTLASS DSL < 4.9 (where ``cutlass_call``
-    lacks ``vmap_method``), it also falls back to installing a sequential
-    ``jax.lax.scan`` batching rule.
+    union of input varying manual axes. It also rejects arrays with more elements than the
+    kernels' 32-bit offsets can address.
     """
     global _CUTLASS_JAX_RULES_INSTALLED
     if _CUTLASS_JAX_RULES_INSTALLED:
         return True
     try:
-        import inspect
-
-        import jax
         from cutlass.jax import primitive as cprim
         from jax._src import core as jax_core
-        from jax._src.interpreters import batching
     except Exception:
         return False
 
@@ -656,6 +618,13 @@ def install_cutlass_jax_rules() -> bool:
     side_effect_token = getattr(cprim, "_CUTLASS_CALL_EFFECT", None)
 
     def _vma_abstract_eval(*avals_in, output_shape_dtype_flat, spec=None, **__):
+        n_elems = max(math.prod(a.shape) for a in (*avals_in, *output_shape_dtype_flat))
+        if n_elems > 2**31 - 1:
+            raise ValueError(
+                f"The CuTe kernels use 32-bit element offsets, at most {2**31 - 1:,}, but an array "
+                f"has {n_elems:,} elements. Use fewer Gaussians, channels, or cameras per call, or "
+                "the Pallas backend."
+            )
         varying = frozenset().union(*(a.mat.varying for a in avals_in if hasattr(a, "mat")))
         if varying:
             sharding = next(
@@ -681,41 +650,6 @@ def install_cutlass_jax_rules() -> bool:
         return outputs, effs
 
     prim.def_effectful_abstract_eval(_vma_abstract_eval)
-
-    # CUTLASS DSL >= 4.9 provides native vmap_method support on cutlass_call;
-    # only install the legacy batcher monkey-patch on older versions.
-    cutlass_call_fn = getattr(cprim, "cutlass_call", None)
-    has_native_vmap = (
-        cutlass_call_fn is not None
-        and "vmap_method" in inspect.signature(cutlass_call_fn).parameters
-    )
-    if not has_native_vmap:
-
-        def _cutlass_vmap_rule(vector_arg_values, batch_axes, **params):
-            axis_size = next(
-                arg.shape[bdim]
-                for arg, bdim in zip(vector_arg_values, batch_axes, strict=True)
-                if bdim is not None
-            )
-            moved_args = [
-                arg if bdim is None else batching.moveaxis(arg, bdim, 0)
-                for arg, bdim in zip(vector_arg_values, batch_axes, strict=True)
-            ]
-            mapped_flags = [bdim is not None for bdim in batch_axes]
-            mapped_only = [a for a, m in zip(moved_args, mapped_flags, strict=True) if m]
-
-            def _scan_body(_, xs):
-                it = iter(xs)
-                sl_args = [
-                    next(it) if m else a for a, m in zip(moved_args, mapped_flags, strict=True)
-                ]
-                outs = prim.bind(*sl_args, **params)
-                return None, outs
-
-            _, stacked_outs = jax.lax.scan(_scan_body, None, mapped_only, length=axis_size)
-            return stacked_outs, [0] * len(stacked_outs)
-
-        batching.primitive_batchers[prim] = _cutlass_vmap_rule
 
     _CUTLASS_JAX_RULES_INSTALLED = True
     return True
@@ -748,7 +682,6 @@ __all__ = [
     "_NEG_LOG2E",
     "_atomic_add_u32",
     "_cp_async_16",
-    "_cp_async_16_cg",
     "_ex2_approx_f16",
     "_ex2_approx_f16x2",
     "_f32_as_i32",
@@ -766,7 +699,6 @@ __all__ = [
     "_ld_shared_v2_f32",
     "_ld_shared_v4_f32",
     "_rcp_rn",
-    "_red_add_cta",
     "_red_add_gpu",
     "_sigmoid",
     "_st_global_u64",
@@ -778,7 +710,6 @@ __all__ = [
     "_sum_4w_field",
     "_syncthreads_or",
     "_warp_sum",
-    "_zero_buf",
     "_zero_vec4",
     "install_cutlass_jax_rules",
 ]

@@ -68,12 +68,6 @@ class _ParsedCamera:
     tangential_coeffs: np.ndarray | None
 
     @property
-    def has_distortion(self) -> bool:
-        has_r = self.radial_coeffs is not None and bool(np.any(self.radial_coeffs != 0.0))
-        has_t = self.tangential_coeffs is not None and bool(np.any(self.tangential_coeffs != 0.0))
-        return has_r or has_t or self.camera_model == "fisheye"
-
-    @property
     def K(self) -> np.ndarray:
         return np.array(
             [
@@ -83,6 +77,13 @@ class _ParsedCamera:
             ],
             dtype=np.float64,
         )
+
+
+def _has_distortion(camera: _ParsedCamera | ColmapCamera) -> bool:
+    return camera.camera_model == "fisheye" or any(
+        coeffs is not None and bool(np.any(coeffs != 0.0))
+        for coeffs in (camera.radial_coeffs, camera.tangential_coeffs)
+    )
 
 
 def _records(path: Path) -> list[str]:
@@ -420,38 +421,20 @@ def _parsed_cam_to_frame(
     *,
     image_id: int = 0,
     camera_idx: int = 0,
-    undistort: bool = False,
 ) -> Frame:
-    width, height = cam.width, cam.height
-    fx, fy, cx, cy = cam.fx, cam.fy, cam.cx, cam.cy
-    camera_model = cam.camera_model
-    radial = cam.radial_coeffs
-    tangential = cam.tangential_coeffs
-    undistort_maps = None
-    mask = None
-    if undistort and cam.has_distortion:
-        mapx, mapy, K_u, roi, mask = compute_undistort_maps(
-            cam.K, width, height, cam.camera_model, cam.radial_coeffs, cam.tangential_coeffs
-        )
-        fx, fy, cx, cy = float(K_u[0, 0]), float(K_u[1, 1]), float(K_u[0, 2]), float(K_u[1, 2])
-        width, height = int(roi[2]), int(roi[3])
-        camera_model = "pinhole"
-        radial = None
-        tangential = None
-        undistort_maps = (mapx, mapy, roi)
     camera = ColmapCamera.from_colmap(
         qvec,
         tvec,
-        fx,
-        fy,
-        cx,
-        cy,
-        width,
-        height,
-        camera_model=camera_model,
+        cam.fx,
+        cam.fy,
+        cam.cx,
+        cam.cy,
+        cam.width,
+        cam.height,
+        camera_model=cam.camera_model,
         colmap_model=cam.colmap_model,
-        radial_coeffs=radial,
-        tangential_coeffs=tangential,
+        radial_coeffs=cam.radial_coeffs,
+        tangential_coeffs=cam.tangential_coeffs,
         camera_id=cam.camera_id,
     )
     return Frame(
@@ -459,9 +442,46 @@ def _parsed_cam_to_frame(
         camera=camera,
         image_id=image_id,
         camera_idx=camera_idx,
-        mask=mask,
-        undistort_maps=undistort_maps,
     )
+
+
+def _undistort_frames(frames: list[Frame]) -> list[Frame]:
+    """Replace distorted cameras by pinhole cameras whose images are remapped on loading.
+
+    The frames of a camera share its remap tables, which take 8 bytes per pixel.
+    """
+    tables: dict[tuple[int, int, int], tuple] = {}
+    out = []
+    for frame in frames:
+        cam = frame.camera
+        if not _has_distortion(cam):
+            out.append(frame)
+            continue
+        key = (cam.camera_id, cam.width, cam.height)
+        if key not in tables:
+            K = np.array([[cam.fx, 0.0, cam.cx], [0.0, cam.fy, cam.cy], [0.0, 0.0, 1.0]])
+            tables[key] = compute_undistort_maps(
+                K,
+                cam.width,
+                cam.height,
+                cam.camera_model,
+                cam.radial_coeffs,
+                cam.tangential_coeffs,
+            )
+        mapx, mapy, K_u, roi, mask = tables[key]
+        pinhole = cam.replace(
+            fx=float(K_u[0, 0]),
+            fy=float(K_u[1, 1]),
+            cx=float(K_u[0, 2]),
+            cy=float(K_u[1, 2]),
+            width=int(roi[2]),
+            height=int(roi[3]),
+            camera_model="pinhole",
+            radial_coeffs=None,
+            tangential_coeffs=None,
+        )
+        out.append(replace(frame, camera=pinhole, mask=mask, undistort_maps=(mapx, mapy, roi)))
+    return out
 
 
 def load_colmap_text(
@@ -486,10 +506,11 @@ def load_colmap_text(
             tvec,
             cameras[cam_id],
             camera_idx=cam_id_to_idx[cam_id],
-            undistort=undistort,
         )
         for _, name, qvec, tvec, cam_id, _ in images
     ]
+    if undistort:
+        frames = _undistort_frames(frames)
     frames = sorted(frames, key=lambda frame: frame.image_path.name)
     return [replace(f, image_id=idx) for idx, f in enumerate(frames)]
 
@@ -516,10 +537,11 @@ def load_colmap_binary(
             tvec,
             cameras[cam_id],
             camera_idx=cam_id_to_idx[cam_id],
-            undistort=undistort,
         )
         for _, name, qvec, tvec, cam_id, _ in images
     ]
+    if undistort:
+        frames = _undistort_frames(frames)
     frames = sorted(frames, key=lambda frame: frame.image_path.name)
     return [replace(f, image_id=idx) for idx, f in enumerate(frames)]
 
@@ -601,20 +623,14 @@ def load_colmap_images(
     if resolution != -1 and resolution <= 0:
         raise ValueError("resolution must be -1 or positive")
     scene_dir = Path(scene_dir)
-    result = []
-    for frame in load_colmap(scene_dir, undistort=undistort):
+    frames = []
+    for frame in load_colmap(scene_dir):
         path = scene_dir / images / frame.image_path.relative_to(scene_dir / "images")
         with Image.open(path) as image:
-            raw_w, raw_h = image.size
-        if frame.undistort_maps is not None:
-            _, _, roi = frame.undistort_maps
-            width, height = int(roi[2]), int(roi[3])
-        else:
-            width, height = raw_w, raw_h
-        result.append(
-            _resize_training_frame(replace(frame, image_path=path), resolution, (width, height))
-        )
-    return result
+            frames.append(_resize_training_frame(replace(frame, image_path=path), 1, image.size))
+    if undistort:  # at the size of the files, which may differ from that of the reconstruction
+        frames = _undistort_frames(frames)
+    return [_resize_training_frame(frame, resolution) for frame in frames]
 
 
 def load_colmap_points(scene_dir: str | Path) -> tuple[jnp.ndarray, jnp.ndarray]:
@@ -793,7 +809,7 @@ class ColmapParser:
             K[0, :] *= w / cam.width
             K[1, :] *= h / cam.height
             colmap_model_dict[cid] = cam.colmap_model
-            if self.undistort and cam.has_distortion:
+            if self.undistort and _has_distortion(cam):
                 mapx, mapy, K_u, roi, mask = compute_undistort_maps(
                     K, w, h, cam.camera_model, cam.radial_coeffs, cam.tangential_coeffs
                 )

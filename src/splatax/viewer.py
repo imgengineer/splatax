@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import math
+import traceback
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock
@@ -255,7 +256,12 @@ class Viewer:
                     if client.client_id not in self.server.get_clients():
                         continue
                     t0 = perf_counter()
-                    image = self.renderer.render(camera, mode=mode)
+                    try:
+                        image = self.renderer.render(camera, mode=mode)
+                    except Exception as exc:  # must not end the service for the other clients
+                        traceback.print_exc()
+                        status.content = f"Rendering failed: {exc}"
+                        continue
                     t1 = perf_counter()
                     client.scene.set_background_image(image, format="jpeg", jpeg_quality=90)
                     client.flush()

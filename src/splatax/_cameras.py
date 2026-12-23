@@ -171,8 +171,8 @@ class BivariateWindshieldModelParameters(ExternalDistortionModelParameters):
         vertical_poly: Forward polynomial of ``theta_d``.
         horizontal_poly_inverse: Inverse polynomial of ``phi_d``.
         vertical_poly_inverse: Inverse polynomial of ``theta_d``.
-        reference_poly: ``FORWARD`` uses the polynomials as described; ``BACKWARD`` swaps the
-            forward and the inverse polynomials.
+        reference_poly: Which pair is the reference, the other one being its approximate inverse.
+            As in ``gsplat``, rendering does not depend on it.
     """
 
     MAX_ORDER: ClassVar[int] = 5
@@ -268,9 +268,6 @@ def distort_camera_ray(
         raise TypeError(f"Unsupported external distortion type: {type(params).__name__}")
     h_poly = params.horizontal_poly_inverse if inverse else params.horizontal_poly
     v_poly = params.vertical_poly_inverse if inverse else params.vertical_poly
-    if params.reference_poly == ExternalDistortionReferencePolynomial.BACKWARD:
-        h_poly = params.horizontal_poly if inverse else params.horizontal_poly_inverse
-        v_poly = params.vertical_poly if inverse else params.vertical_poly_inverse
 
     norm = jnp.linalg.norm(ray, axis=-1, keepdims=True)
     small = norm < 1e-6

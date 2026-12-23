@@ -203,7 +203,9 @@ def main() -> None:
     )
     parser.add_argument("--mode", choices=["3dgs", "2dgs", "3dgut", "inference"], default="3dgs")
     parser.add_argument("--sh_compression", choices=["none", "32b", "16b"], default="32b")
-    parser.add_argument("--host", type=str, default="0.0.0.0")
+    parser.add_argument(
+        "--host", type=str, default="127.0.0.1", help="0.0.0.0 also accepts other machines"
+    )
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
 

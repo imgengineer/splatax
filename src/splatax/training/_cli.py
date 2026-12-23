@@ -41,15 +41,18 @@ def train(
     eval_steps: Sequence[int] = (),
     log_every: int = 500,
 ) -> Any:
-    """Train a Gaussian splat scene from COLMAP frames and initial points."""
+    """Train a Gaussian splat scene from COLMAP frames and initial points.
+
+    The scene scale of the :class:`~splatax.training.Trainer` is 1.1 times the largest distance of
+    a camera from the mean camera position, as in gsplat.
+    """
     cfg = config or TrainConfig()
     if not frames:
         raise ValueError("frames must be non-empty")
     cam_centers = np.stack([f.camera.center for f in frames], axis=0)
-    scene_scale = max(
-        float(np.linalg.norm(cam_centers - cam_centers.mean(axis=0), axis=-1).max()),
-        1.0,
-    )
+    extent = float(np.linalg.norm(cam_centers - cam_centers.mean(axis=0), axis=-1).max())
+    # As in gsplat. The cameras of a single position have no extent.
+    scene_scale = 1.1 * extent if extent > 0.0 else 1.0
     scene = create_splats_from_points(
         points,
         colors,
@@ -193,10 +196,15 @@ def main(argv: list[str] | None = None) -> None:
     size.add_argument(
         "--resolution",
         type=int,
-        help="Downsample by 1, 2, 4 or 8, set a target width, or -1 for auto",
+        default=-1,
+        help="Downsample by 1, 2, 4 or 8, or set a target width. The default (-1) reduces images "
+        "wider than 1600 pixels to that width",
     )
     size.add_argument(
-        "--factor", type=int, default=None, help="COLMAP downscale factor (uses ColmapParser)"
+        "--factor",
+        type=int,
+        default=None,
+        help="COLMAP downscale factor (uses ColmapParser); 1 keeps the full size",
     )
     parser.add_argument("--normalize", action="store_true", help="Normalize COLMAP world space")
     parser.add_argument(
@@ -207,7 +215,32 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--steps", type=int, default=30_000)
     parser.add_argument("--mode", choices=("3dgs", "2dgs", "3dgut"), default="3dgs")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
+    parser.add_argument(
+        "--sh-degree", type=int, choices=range(5), default=3, help="Highest SH degree (default: 3)"
+    )
+    parser.add_argument(
+        "--antialiased", action="store_true", help="Mip-Splatting antialiasing (3DGS only)"
+    )
     parser.add_argument("--strategy", choices=("default", "mcmc"), default="default")
+    parser.add_argument(
+        "--absgrad",
+        action="store_true",
+        help="Densify by the sum of absolute gradients as in AbsGS (--strategy default)",
+    )
+    parser.add_argument(
+        "--grow-grad2d",
+        type=float,
+        default=0.0002,
+        help="Gradient above which --strategy default clones or splits a Gaussian (default: "
+        "0.0002, with --absgrad 0.0006)",
+    )
+    parser.add_argument(
+        "--prune-opa",
+        type=float,
+        default=0.005,
+        help="Opacity below which --strategy default removes a Gaussian (default: 0.005)",
+    )
     parser.add_argument(
         "--init-opacity", type=float, default=0.1, help="Default: 0.1, with --strategy mcmc 0.5"
     )
@@ -228,6 +261,30 @@ def main(argv: list[str] | None = None) -> None:
         type=float,
         default=0.0,
         help="Weight of the scale regularization (default: 0, with --strategy mcmc 0.01)",
+    )
+    parser.add_argument(
+        "--normal-loss-weight",
+        type=float,
+        default=0.0,
+        help="Weight of the normal consistency loss of --mode 2dgs (default: 0, typically 0.05)",
+    )
+    parser.add_argument(
+        "--normal-start-iter",
+        type=int,
+        default=7000,
+        help="Step after which the normal consistency loss starts (default: 7000)",
+    )
+    parser.add_argument(
+        "--dist-loss-weight",
+        type=float,
+        default=0.0,
+        help="Weight of the depth distortion loss of --mode 2dgs (default: 0, typically 0.01)",
+    )
+    parser.add_argument(
+        "--dist-start-iter",
+        type=int,
+        default=3000,
+        help="Step after which the depth distortion loss starts (default: 3000)",
     )
     parser.add_argument(
         "--cap-max",
@@ -380,6 +437,14 @@ def main(argv: list[str] | None = None) -> None:
         help="Steps after which to save a checkpoint to --checkpoint-dir, in addition to the "
         "last step (default: 7000)",
     )
+    parser.add_argument(
+        "--eval-steps",
+        type=int,
+        nargs="*",
+        default=[],
+        help="Steps after which to evaluate the views held out by --test-every, in addition to the "
+        "last step",
+    )
     parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=Path("splats.ply"))
     parser.add_argument(
@@ -392,12 +457,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.strategy == "mcmc":
         # The settings of 3DGS-MCMC. Options given on the command line take precedence.
         parser.set_defaults(init_opacity=0.5, init_scale=0.1, opacity_reg=0.01, scale_reg=0.01)
-        args = parser.parse_args(argv)
+    if args.absgrad:
+        parser.set_defaults(grow_grad2d=0.0006)
+    args = parser.parse_args(argv)
     if not args.no_compilation_cache:
         from ..utils import enable_compilation_cache
 
         enable_compilation_cache()
-    if args.resolution is not None and args.resolution != -1 and args.resolution <= 0:
+    if args.antialiased and args.mode != "3dgs":
+        parser.error("--antialiased requires --mode 3dgs")
+    if args.resolution != -1 and args.resolution <= 0:
         parser.error("--resolution must be -1 or positive")
     if args.bucket_step is not None and args.bucket_step <= 0:
         parser.error("--bucket-step must be positive")
@@ -424,7 +493,7 @@ def main(argv: list[str] | None = None) -> None:
         ).to_frames()
         if args.test_every > 0:
             val_frames = _trainer_mod.ColmapDataset(colmap_parser, split="val").to_frames()
-        if args.resolution is not None:
+        if args.factor is None:
             frames = [_resize_training_frame(f, args.resolution) for f in frames]
             if val_frames:
                 val_frames = [_resize_training_frame(f, args.resolution) for f in val_frames]
@@ -434,19 +503,29 @@ def main(argv: list[str] | None = None) -> None:
         frames = _trainer_mod.load_colmap_images(
             args.scene,
             args.images,
-            resolution=args.resolution or -1,
+            resolution=args.resolution,
             undistort=not args.no_undistort,
         )
         points, colors = _trainer_mod.load_colmap_points(args.scene)
 
     cfg = TrainConfig(
         max_steps=args.steps,
+        seed=args.seed,
         mode=args.mode,
+        sh_degree=args.sh_degree,
+        antialiased=args.antialiased,
         strategy=args.strategy,
+        absgrad=args.absgrad,
+        grow_grad2d=args.grow_grad2d,
+        prune_opa=args.prune_opa,
         init_opacity=args.init_opacity,
         init_scale=args.init_scale,
         opacity_reg=args.opacity_reg,
         scale_reg=args.scale_reg,
+        normal_loss_weight=args.normal_loss_weight,
+        normal_start_iter=args.normal_start_iter,
+        dist_loss_weight=args.dist_loss_weight,
+        dist_start_iter=args.dist_start_iter,
         cap_max=args.cap_max,
         means_lr_final=args.means_lr_final,
         shN_moment_dtype=args.shN_moment_dtype,
@@ -472,7 +551,7 @@ def main(argv: list[str] | None = None) -> None:
         normalize=args.normalize,
     )
     save_steps = (*args.save_steps, args.steps) if args.checkpoint_dir is not None else ()
-    eval_steps = (args.steps,) if val_frames else ()
+    eval_steps = (*args.eval_steps, args.steps) if val_frames else ()
     _trainer_mod.train(
         frames,
         points,

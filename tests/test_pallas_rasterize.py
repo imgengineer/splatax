@@ -301,6 +301,51 @@ def test_has_alpha_grad_false_parity(backend: str):
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize(
+    ("mode", "tile_size", "width", "height"),
+    [("3dgs", 4, 2048, 520), ("2dgs", 4, 2048, 520), ("eval3d", 8, 2048, 2056)],
+)
+def test_generic_rasterizers_above_65535_tiles(mode, tile_size, width, height):
+    """CUDA allows 65,535 blocks on the y and z axes of a grid, so tiles belong on the x axis."""
+    assert (width // tile_size) * (height // tile_size) > 65_535
+    means, quats, scales, opacities, coeffs, viewmats, _, _ = _make_scene(seed=3, n=64, c=1)
+    colors = coeffs[:, :2].reshape(64, 6)
+    K = [[1500.0, 0.0, width / 2], [0.0, 1500.0, height / 2], [0.0, 0.0, 1.0]]
+    render = rasterization_2dgs if mode == "2dgs" else rasterization
+    options = {"with_ut": True, "with_eval3d": True} if mode == "eval3d" else {}
+
+    def run(backend: str):
+        def loss(params, twist):
+            # Backends agree on the gradient of a rigid camera motion, not on that of raw matrix
+            # entries.
+            x, y, z, *shift = twist
+            motion = jnp.array([[0, -z, y], [z, 0, -x], [-y, x, 0], [0, 0, 0]])
+            motion = jnp.column_stack([motion, jnp.array([*shift, 0.0])])
+            rgb, alpha, *_ = render(
+                *params,
+                viewmats + motion @ viewmats,
+                jnp.asarray([K], dtype=jnp.float32),
+                width,
+                height,
+                tile_size=tile_size,
+                packed=False,
+                max_isects=1 << 18,
+                **options,
+            )
+            return jnp.sum(rgb * rgb) + jnp.sum(alpha), (rgb, alpha)
+
+        with _backend_env(backend):
+            return jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(
+                (means, quats, scales * 0.2, opacities, colors), jnp.zeros(6)
+            )
+
+    got, want = run("pallas"), run("jax")
+    for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        assert _rel_l2(a, b) < 2e-3
+
+
+@pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas
 def test_pallas_3dgs_fused_bwd_variants():
@@ -838,7 +883,7 @@ def test_cute_2dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.Monke
     )
     offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
     assert int(np.asarray(pc).item()) >= 64 * tw * th
-    assert r2d._use_lpt_2dgs(ts, tw * th, 3, n, int(fids.shape[0]), True)
+    assert r2d._should_use_lpt(ts, tw * th, int(fids.shape[0]))
     col = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, n, 3)), dtype=jnp.float32)
     opa = jnp.asarray(rng.uniform(0.05, 0.6, size=(1, n)), dtype=jnp.float32)
     den = jnp.zeros_like(m2d)
@@ -858,12 +903,22 @@ def test_cute_2dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.Monke
         )
         return [np.asarray(x) for x in outs], [np.asarray(g) for g in grads]
 
+    order_calls = []
+    lpt_tile_order = r2d._lpt_tile_order
+
+    def counted_tile_order(*args):
+        order_calls.append(args)
+        return lpt_tile_order(*args)
+
+    monkeypatch.setattr(r2d, "_lpt_tile_order", counted_tile_order)
     outs_lpt, grads_lpt = run()
+    assert len(order_calls) == 1
     # The cached calls hold the LPT decision, so drop them around the raster-order run.
-    monkeypatch.setattr(r2d, "_use_lpt_2dgs", lambda *_: False)
+    monkeypatch.setattr(r2d, "_should_use_lpt", lambda *_: False)
     r2d._get_rast2d_fwd_call.cache_clear()
     r2d._get_rast2d_bwd_call.cache_clear()
     outs_ref, grads_ref = run()
+    assert len(order_calls) == 1  # The second run used raster order.
     r2d._get_rast2d_fwd_call.cache_clear()
     r2d._get_rast2d_bwd_call.cache_clear()
 

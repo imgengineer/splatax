@@ -230,8 +230,9 @@ def _backward_eval3d_pallas(
         s_idx_ref, s_attr_ref, s_grad_ref = k_args[n_ro + 2 * n_grad_bufs :]
         g_m_ref, g_q_ref, g_s_ref, g_col_ref, g_opa_ref = out_refs[:5]
         g_bg_ref = out_refs[5] if has_bg else None
-        tile_global = mgpu_program_id(0)
-        sub_id = mgpu_program_id(1)
+        block_id = mgpu_program_id(0)
+        tile_global = block_id // jnp.int32(subs_per_tile)
+        sub_id = block_id % jnp.int32(subs_per_tile)
         sub_y = sub_id // jnp.int32(subs_x)
         sub_x = sub_id % jnp.int32(subs_x)
         img_id = tile_global // jnp.int32(num_tiles_per_img)
@@ -474,7 +475,7 @@ def _backward_eval3d_pallas(
                                         s_attr_ref, jnp.int32(col_row[c] * chunk_sz) + k_i32
                                     )
                                     if prefetch_col
-                                    else col_ref[base_c + jnp.int32(c)]
+                                    else mgpu_load(col_ref, base_c + jnp.int32(c))
                                 )
                                 gc_pix = fac * vr[c]
                                 if batch_col:
@@ -699,7 +700,7 @@ def _backward_eval3d_pallas(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for sz in zero_sizes),
-        grid=(total_tiles, subs_per_tile),
+        grid=(total_tiles * subs_per_tile,),  # CUDA caps the y and z axes at 65,535 blocks
         input_output_aliases={n_ro + i: i for i in range(n_grad_bufs)},
         scratch_types=(
             plgpu.SMEM((2 * chunk_sz,), jnp.int32),
@@ -817,8 +818,9 @@ def _backward_eval3d_ray_grads_pallas(
         g_ro_ref, g_rd_ref = k_args[n_ro + 2 : n_ro + 4]
         s_idx_ref, s_attr_ref = k_args[n_ro + 4 :]
 
-        tile_global = mgpu_program_id(0)
-        sub_id = mgpu_program_id(1)
+        block_id = mgpu_program_id(0)
+        tile_global = block_id // jnp.int32(subs_per_tile)
+        sub_id = block_id % jnp.int32(subs_per_tile)
         sub_y = sub_id // jnp.int32(subs_x)
         sub_x = sub_id % jnp.int32(subs_x)
         img_id = tile_global // jnp.int32(num_tiles_per_img)
@@ -1025,7 +1027,7 @@ def _backward_eval3d_ray_grads_pallas(
                                     s_attr_ref, jnp.int32(col_row[c] * chunk_sz) + k_i32
                                 )
                                 if prefetch_col
-                                else col_ref[base_c + jnp.int32(c)]
+                                else mgpu_load(col_ref, base_c + jnp.int32(c))
                             )
                             va_term = va_term + (col_c * T_b - buf_s[c] * ra) * vr[c]
                             buf_list.append(buf_s[c] + col_c * fac)
@@ -1268,7 +1270,7 @@ def _backward_eval3d_ray_grads_pallas(
             jax.ShapeDtypeStruct((ro_sz,), jnp.float32),
             jax.ShapeDtypeStruct((rd_sz,), jnp.float32),
         ),
-        grid=(total_tiles, subs_per_tile),
+        grid=(total_tiles * subs_per_tile,),  # CUDA caps the y and z axes at 65,535 blocks
         input_output_aliases={n_ro: 0, n_ro + 1: 1},
         scratch_types=(
             plgpu.SMEM((2 * chunk_sz,), jnp.int32),

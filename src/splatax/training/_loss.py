@@ -166,9 +166,11 @@ def image_loss(
                 loss = loss + _weighted_term(dist_w, jnp.mean(out[4]))
     if batch.depth_points is not None:
         assert batch.depth_values is not None
-        sampled = _sample_depth_at_points(out[0][0, ..., 3], batch.depth_points)
+        depth = out[0][..., 3]
+        points = batch.depth_points.reshape(depth.shape[0], -1, 2)
+        sampled = jax.vmap(_sample_depth_at_points)(depth, points)
         loss = loss + cfg.depth_lambda * depth_l1_loss(
-            sampled, batch.depth_values, scene_scale=cfg.scene_scale
+            sampled, batch.depth_values.reshape(sampled.shape), scene_scale=cfg.scene_scale
         )
     if cfg.post_mode == "bilateral_grid" and cfg.bilateral_grid_tv_weight > 0:
         loss = loss + cfg.bilateral_grid_tv_weight * total_variation_loss(post_params)

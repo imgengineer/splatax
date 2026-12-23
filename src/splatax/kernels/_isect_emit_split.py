@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CuTe DSL split small/big AccuTile emit, tail-fill, and offset-encode kernels."""
+"""CuTe DSL split small/big AccuTile emit and offset-encode kernels."""
 
 from __future__ import annotations
 
@@ -21,22 +21,6 @@ from ._isect_accutile import (
     _accutile_ext_strip_spans,
     _store_tile_key,
 )
-
-
-@cute.kernel
-def _fill_unsorted_tail_kernel(
-    tile_keys: cute.Tensor,
-    fids: cute.Tensor,
-    pair_count: cute.Tensor,
-    max_pairs: int,
-):
-    tid, _, _ = cute.arch.thread_idx()
-    bidx, _, _ = cute.arch.block_idx()
-    cnt = cute.min(cute.max(pair_count[0], cutlass.Int32(0)), cutlass.Int32(max_pairs))
-    idx = cnt + bidx * 256 + tid
-    if idx < max_pairs:
-        _store_tile_key(tile_keys, idx, cutlass.Uint32(0xFFFFFFFF))
-        fids[idx] = cutlass.Int32(-1)
 
 
 @cute.kernel
@@ -441,7 +425,6 @@ def launch_emit_tiles_split(
     tsm1: float,
     inv_ts: float,
     inv_lp_sq: float,
-    fill_tail: cutlass.Constexpr = False,
     has_vis_count: cutlass.Constexpr = False,
     has_compact_vis: cutlass.Constexpr = False,
     has_ell: cutlass.Constexpr = False,
@@ -514,10 +497,6 @@ def launch_emit_tiles_split(
         has_ell,
         has_lp,
     ).launch(grid=[big_grid, 1, 1], block=[128, 1, 1], stream=stream)
-    if cutlass.const_expr(fill_tail):
-        _fill_unsorted_tail_kernel(out_tile_keys, out_fids, end_offsets_ord, max_pairs).launch(
-            grid=[(max_pairs + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
-        )
 
 
 @cute.jit

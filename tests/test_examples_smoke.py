@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -202,6 +203,122 @@ def test_example_simple_trainer_uses_the_settings_of_the_strategy(monkeypatch, o
     assert cfg.cap_max == 5000 and cfg.means_lr_final == 1.6e-6
 
 
+def test_examples_use_the_scene_scale_of_gsplat(tmp_path: Path, monkeypatch):
+    """1.1 times the largest distance of a camera from their mean, as in ``splatax-train``."""
+    import simple_trainer
+    import simple_trainer_2dgs
+
+    data_dir = _write_mini_colmap_scene(tmp_path / "colmap")
+    cfg = simple_trainer.Config(data_dir=data_dir, resolution=1)
+    assert simple_trainer._load_dataset(cfg)[-1] == pytest.approx(1.1 * 0.225)
+
+    scales = []
+
+    class Strategy(simple_trainer_2dgs.DefaultStrategy):
+        def initialize_state(self, scene_scale=1.0):
+            scales.append(scene_scale)
+            return super().initialize_state(scene_scale=scene_scale)
+
+    monkeypatch.setattr(simple_trainer_2dgs, "DefaultStrategy", Strategy)
+    simple_trainer_2dgs.run_training_2dgs(
+        simple_trainer_2dgs.Config2DGS(data_dir=data_dir, resolution=1, max_steps=1, sh_degree=0)
+    )
+    assert scales == [pytest.approx(1.1 * 0.225)]
+
+
+def test_example_simple_trainer_validates_as_it_trains(tmp_path: Path, monkeypatch):
+    import simple_trainer
+
+    render, modes = simple_trainer.rasterization, []
+
+    def spy(*args, **kwargs):
+        modes.append(kwargs.get("rasterize_mode", "classic"))
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(simple_trainer, "rasterization", spy)
+    result = simple_trainer.run_training(
+        simple_trainer.Config(
+            data_dir=_write_mini_colmap_scene(tmp_path / "colmap"),
+            resolution=1,
+            test_every=2,
+            max_steps=1,
+            sh_degree=0,
+            antialiased=True,
+            num_workers=0,
+        )
+    )
+    assert "val_psnr" in result
+    assert set(modes) == {"antialiased"}
+
+
+def test_example_simple_trainer_2dgs_starts_the_regularizers_as_gsplat(monkeypatch):
+    import simple_trainer_2dgs
+
+    configs = []
+    with monkeypatch.context() as context:
+        context.setattr(simple_trainer_2dgs, "run_training_2dgs", configs.append)
+        for options in ([], ["--normal_start_iter", "50", "--dist_start_iter", "1"]):
+            context.setattr(sys, "argv", ["simple_trainer_2dgs.py", *options])
+            simple_trainer_2dgs.main()
+    assert [(c.normal_start_iter, c.dist_start_iter) for c in configs] == [(7000, 3000), (50, 1)]
+
+    render, distloss = simple_trainer_2dgs.rasterization_2dgs, []
+
+    def spy(*args, **kwargs):
+        if "distloss" in kwargs:  # not the images of the synthetic scene
+            distloss.append(kwargs["distloss"])
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(simple_trainer_2dgs, "rasterization_2dgs", spy)
+    configs[1].max_steps = 3
+    simple_trainer_2dgs.run_training_2dgs(configs[1])
+    assert distloss == [False, False, True]
+
+
+def test_eval_m360_checks_the_lpips_weights_before_training(tmp_path: Path, monkeypatch):
+    monkeypatch.syspath_prepend(str(_EXAMPLES_DIR / "benchmarks"))
+    import eval_m360
+
+    for variable in ("SPLATAX_LPIPS_ALEX_WEIGHTS", "SPLATAX_LPIPS_WEIGHTS"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    commands = []
+    monkeypatch.setattr(eval_m360.subprocess, "run", lambda cmd, **_: commands.append(cmd))
+    argv = ["eval_m360.py", "--mode", "run-configs", "--configs", "default", "--scenes", "garden"]
+    argv += ["--out-dir", str(tmp_path), "--no-compilation-cache"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(FileNotFoundError, match="export_torch_lpips_weights"):
+        eval_m360.main()
+    assert not commands
+
+    monkeypatch.setattr(sys, "argv", [*argv, "--lpips-backend", "gabor"])
+    eval_m360.main()
+    assert [cmd[cmd.index("--mode") + 1] for cmd in commands] == ["train", "eval"]
+
+
+def test_av_trainer_requires_a_scene_and_refuses_pickled_data(tmp_path: Path, monkeypatch):
+    import av_trainer
+
+    monkeypatch.setattr(sys, "argv", ["av_trainer.py", "--result-dir", str(tmp_path)])
+    with pytest.raises(SystemExit, match="2"):
+        av_trainer.main()
+
+    np.savez(tmp_path / "scene.npz", images=np.array([None], dtype=object))
+    with pytest.raises(ValueError, match="allow_pickle=False"):
+        av_trainer.load_scene_npz(tmp_path / "scene.npz")
+
+
+def test_simple_viewer_listens_on_localhost_by_default(monkeypatch):
+    import simple_viewer
+
+    with patch("viser.ViserServer", side_effect=InterruptedError) as server:
+        for options in ([], ["--host", "0.0.0.0"]):
+            monkeypatch.setattr(sys, "argv", ["simple_viewer.py", *options])
+            with pytest.raises(InterruptedError):
+                simple_viewer.main()
+    assert [call.kwargs["host"] for call in server.call_args_list] == ["127.0.0.1", "0.0.0.0"]
+
+
 def test_example_simple_trainer_2dgs_and_dynamic_smoke(tmp_path: Path):
     import dynamic_surgical_trainer
     import simple_trainer_2dgs
@@ -210,6 +327,8 @@ def test_example_simple_trainer_2dgs_and_dynamic_smoke(tmp_path: Path):
         simple_trainer_2dgs.Config2DGS(
             max_steps=2,
             sh_degree=1,
+            normal_start_iter=0,
+            dist_start_iter=0,
             result_dir=tmp_path / "out_2dgs",
             save_ply=True,
             log_every=1,

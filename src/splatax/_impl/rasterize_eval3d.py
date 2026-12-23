@@ -28,12 +28,14 @@ from .._constants import (
 )
 from .._lidar import RowOffsetStructuredSpinningLidarModelParametersExt
 from .._math import (
+    _mask_nonfinite_rows,
     _normalize_backgrounds,
     _normalize_tile_masks,
     _quat_to_rotmat,
     _safe_normalize,
 )
 from ..pallas._vma import vary_like, vary_outputs, vma_bwd, vma_fwd
+from .rasterize import _composite_weights
 
 
 def _eval3d_rays(
@@ -227,11 +229,15 @@ def _rasterize_to_pixels_eval3d_extra(
         viewmats_rs,
     )
 
-    means_bn = means.astype(dtype).reshape(B, N, 3)
-    quats_bn = quats.astype(dtype).reshape(B, N, 4)
-    scales_bn = scales.astype(dtype).reshape(B, N, 3)
+    # A Gaussian that is not finite is in no tile, but the padding reads Gaussian 0.
+    finite, means_bn, quats_bn, scales_bn = _mask_nonfinite_rows(
+        means.astype(dtype).reshape(B, N, 3),
+        quats.astype(dtype).reshape(B, N, 4),
+        scales.astype(dtype).reshape(B, N, 3),
+    )
     colors_in = colors.astype(dtype).reshape(n_imgs * N, D)
-    opacities_in = opacities.astype(dtype).reshape(n_imgs * N)
+    opacities_in = opacities.astype(dtype).reshape(n_imgs, N)
+    opacities_in = jnp.where(jnp.repeat(finite, C, axis=0), opacities_in, 0.0).reshape(-1)
     offsets_3d = isect_offsets.reshape(n_imgs, TH, TW)
     masks_3d = (
         None
@@ -583,24 +589,27 @@ def accumulate_eval3d(
     image_height: int,
 ) -> tuple[Array, Array]:
     """Differentiable Eval3D accumulation over explicit (gaussian, pixel, image) lists."""
-    C = colors.shape[0]
+    out_shape = (*colors.shape[:-2], image_height, image_width)
+    n_imgs = math.prod(colors.shape[:-2])
     D = colors.shape[-1]
     dtype = colors.dtype
     N = means.shape[-2]
-    m_flat = means.reshape(N, 3)
-    q_flat = quats.reshape(N, 4)
-    s_flat = scales.reshape(N, 3)
+    m_flat = means.reshape(-1, 3)
+    q_flat = quats.reshape(-1, 4)
+    s_flat = scales.reshape(-1, 3)
     opa_flat = opacities.reshape(-1)
     col_flat = colors.reshape(-1, D)
-    rays_flat = rays.reshape(C, image_height * image_width, 6)
+    rays_flat = rays.reshape(n_imgs, image_height * image_width, 6)
 
     if gaussian_ids.shape[0] == 0:
         return (
-            jnp.zeros((C, image_height, image_width, D), dtype=dtype),
-            jnp.zeros((C, image_height, image_width, 1), dtype=dtype),
+            jnp.zeros((*out_shape, D), dtype=dtype),
+            jnp.zeros((*out_shape, 1), dtype=dtype),
         )
 
-    g_local = gaussian_ids % N
+    # The images of one scene share its Gaussians.
+    scene_ids = image_ids // (n_imgs // math.prod(means.shape[:-2]))
+    g_local = scene_ids * N + gaussian_ids % N
     ro = rays_flat[image_ids, pixel_ids, :3]
     rd = _safe_normalize(rays_flat[image_ids, pixel_ids, 3:6])
     alphas, _, _, valid = _eval3d_splat_response(
@@ -611,21 +620,13 @@ def accumulate_eval3d(
     flat_pix = image_ids * (image_height * image_width) + pixel_ids
     order = jnp.argsort(flat_pix, stable=True)
     spix = flat_pix[order]
-    sa = alphas[order]
     sg = gaussian_ids[order]
-    log_oma = jnp.log(jnp.maximum(1.0 - sa, MIN_ONE_MINUS_ALPHA))
-    is_new = jnp.concatenate([jnp.array([True]), spix[1:] != spix[:-1]])
-    cum_log = jnp.cumsum(log_oma)
-    seg_start = jax.lax.associative_scan(
-        jnp.maximum, jnp.where(is_new, jnp.arange(spix.shape[0]), 0)
-    )
-    prev_cum = jnp.where(seg_start > 0, cum_log[jnp.maximum(seg_start - 1, 0)], 0.0)
-    weights = sa * jnp.exp((cum_log - log_oma) - prev_cum)
+    weights = _composite_weights(alphas[order], spix)
 
-    total_pix = C * image_height * image_width
+    total_pix = math.prod(out_shape)
     out_rgb = jnp.zeros((total_pix, D), dtype=dtype).at[spix].add(weights[:, None] * col_flat[sg])
     out_alpha = jnp.zeros((total_pix,), dtype=dtype).at[spix].add(weights)
     return (
-        out_rgb.reshape(C, image_height, image_width, D),
-        out_alpha.reshape(C, image_height, image_width, 1),
+        out_rgb.reshape(*out_shape, D),
+        out_alpha.reshape(*out_shape, 1),
     )

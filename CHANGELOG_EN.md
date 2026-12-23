@@ -8,6 +8,65 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- `splatax-train` and `examples/simple_trainer.py`
+  - The scene scale of COLMAP data is now 1.1 times the largest distance of a camera from the mean camera position, as in 3DGS and gsplat, also in `examples/simple_trainer_2dgs.py`. Before, the factor 1.1 was missing and the scale was at least 1.0, which is large for scenes with a smaller camera extent. With the coordinates of Room divided by 50, PSNR changes from 30.56 to 32.04 dB with the `default` strategy, with 22% fewer Gaussians, and from 33.15 to 32.95 dB with `mcmc` (`--factor 4`, 30k steps, one run each). In the original coordinates of Mip-NeRF 360, the change is within the variation between runs.
+  - `splatax-train` reduces images wider than 1600 pixels to that width by default, now also together with `--normalize`, `--test-every`, and `--depth-loss`. `--resolution 1` or `--factor 1` keeps the full size.
+- Changing a field of `trainer.cfg` after the `Trainer` was created raises an error. Most such changes used to be ignored. Create a new trainer with `dataclasses.replace(trainer.cfg, ...)` instead.
+- `TrainConfig.seed` also sets the random numbers of splitting and of the MCMC strategy, which were always the same. The results of the default seed do not change.
+- `ExternalDistortionReferencePolynomial.BACKWARD` no longer exchanges the two pairs of windshield polynomials. The image is the same as with `FORWARD`, as in gsplat.
+- `splatax.cuda._math` and `splatax.cuda._lidar` gained the functions of gsplat that they lacked, and the angle functions of `splatax.cuda._lidar` take their arguments in the order of gsplat.
+- The K-means of `PngCompression` makes 10 passes over all Gaussians. A Garden model with 1M Gaussians has a PSNR of 26.84 dB after compression instead of 26.73 dB, at the same file size.
+- `examples/simple_trainer_2dgs.py` starts the normal and distortion losses after steps 7,000 and 3,000, as gsplat does. Both started after step 50. The new options `--normal_start_iter` and `--dist_start_iter` change this.
+- `examples/simple_viewer.py` listens on `127.0.0.1` by default. Other machines need `--host 0.0.0.0`. `examples/av_trainer.py` requires `--scene` for training and refuses NPZ files with pickled data.
+- `numpy` and `jaxlib` are declared as direct dependencies.
+
+### Added
+- `splatax-train` has the new options `--seed`, `--sh-degree`, `--antialiased`, `--absgrad`, `--grow-grad2d`, `--prune-opa`, `--normal-loss-weight`, `--normal-start-iter`, `--dist-loss-weight`, `--dist-start-iter`, and `--eval-steps`. `TrainConfig` has the new fields `grow_grad2d` and `prune_opa`, and all its fields are documented.
+- `Trainer` warns if `shn_active_ratio` has no effect (on backends other than Pallas) and if training steps with `packed=True` are slow because they are not compiled (on the same backends, and with 3DGUT or lens distortion).
+- `GSPLAT_INPUT_CAPTURE_RASTERIZATION_2DGS` captures the inputs of `rasterization_2dgs` for `splatax-profile --2dgs`.
+- `rasterization_inria_wrapper` and `rasterization_2dgs_inria_wrapper` accept `packed=True`.
+
+### Fixed
+- **Rendering**
+  - The depth-only modes took the first color of `backgrounds` for a depth: with a background of 0.7, empty pixels had 0.7 in `D` and about 7e9 in `ED`. The depth of 3DGS has no background now. A background with one channel is the depth of empty pixels in 2DGS, as in gsplat. A background with a wrong number of channels raises an error.
+  - `rasterization_2dgs` accepted misspelled values of `render_mode` and returned wrong channels for `d`, `Ed`, `RGB-d`, and `RGB-Ed`. Misspelled modes now raise an error, and these four render the projection depth, as in gsplat.
+  - SH coefficients without `sh_degree` could give a wrong image without notice. They now raise an error. SH coefficients shared by several scenes no longer fail with `packed=True`.
+  - With `distributed=True` and no mapped axis of the expected name, every device rendered only its own Gaussians without notice. This now raises an error, as do the functions of `splatax.distributed` without `axis_name` for more than one device.
+  - On the GPU backends, `with_ut=True` without `with_eval3d=True` gives zero gradients for positions, rotations, and scales. Asking for these gradients now causes a warning.
+  - The median depth of 2DGS had no gradient. The gradient now goes to the surfel whose depth is the median.
+  - `accumulate`, `accumulate_2dgs`, and `accumulate_eval3d` had large rounding errors on long intersection lists (0.39 with 19.8M entries, now 7e-7) and returned only some of the images of several scenes or cameras.
+  - LiDAR sensors that cover less than 360 degrees of azimuth lost some rays or assigned them to the wrong tile.
+  - On the GPU backends, `isect_tiles`, `isect_tiles_lidar`, and `isect_tiles_sparse` could not be called inside a differentiated function.
+  - Three kinds of GPU kernels failed to launch on large inputs and now run: the rasterizers that the Pallas backend uses for small tiles or many channels (above 65,535 tiles × cameras, for example a 1080p image with `tile_size=4`), the 3DGUT projection of the Pallas backend (above 16,776,960 Gaussians), and the 2DGS projection of the CuTe backend (above 8,388,480 Gaussians).
+  - With arrays of 2^31 or more elements, the GPU kernels read and wrote wrong addresses without notice, for example with the degree-3 SH coefficients of about 44.7M Gaussians. The SH kernels of the Pallas backend now use 64-bit offsets for one camera. Inputs whose offsets would still overflow raise an error.
+  - For images of zero width or height, `rasterize_to_pixels_eval3d_extra` returned its outputs in a wrong order on the GPU backends.
+  - Pure JAX backend: one Gaussian with a NaN or infinite value turned the gradients with respect to all camera poses into NaN, and `isect_tiles_sparse` counted the intersections of inactive tiles toward `max_isects`, so needed ones could be dropped.
+- **Training and checkpoints**
+  - With several cameras per batch, `depth_loss` sampled only the depth map of the first one. Each camera now uses its own: `depth_points` has the shape `[C, M, 2]` and `depth_values` `[C, M]`, and other shapes raise an error.
+  - `Trainer.evaluate()` ignored the vignetting and the response curve learned by PPISP. It now applies those of the camera of each view, as gsplat does. Corrections of single training images are not used in the evaluation.
+  - `post_prune_*` also removed large opaque Gaussians. It now removes Gaussians by their opacity only.
+  - Checkpoints contain the threshold of `shn_active_ratio`. Before, evaluation and export after a resume used SH coefficients that training had dropped. The directory of a checkpoint follows the umask. It was always private (0700).
+  - Without bucketing, a training step could free an array of the caller.
+- **Data and evaluation**
+  - Every image had its own undistortion maps, which took much memory. The images of a camera now share them: 200 images of 2000×1500 pixels take 0.38 GiB instead of 5.85 GiB, and load in 0.2 s instead of 14.3 s.
+  - Images from folders such as `images_4` were trained at full resolution if their camera has distortion. They are now trained at the size of the files.
+  - F-theta cameras had projection errors of up to 0.23 pixels and NaN gradients near the principal point. LiDAR rays that point straight up or down had NaN gradients.
+  - Without x64, pose interpolation failed for timestamps on both sides of 2^31 microseconds. It is now right for time differences below 35 minutes.
+  - `NCoreDataset` could not be used with worker processes, and `load_ncore_lidar_gt` ignored the `seek_offset_sec` of the parser. Point clouds that cannot be read are still skipped, but with a warning.
+  - LPIPS weight files without channel weights gave wrong values. They now raise an error.
+  - `knn_scale_init` inside `jax.jit` had large errors for point clouds far from the origin.
+  - A failed `GaussianScene.put()` left the scene half changed. The scene now stays as it was.
+- **Command-line tools and examples**
+  - `splatax-profile` could not replay inputs captured with the default arguments and did not differentiate `(sh0, shN)`, and capturing inside `jax.jit` failed. The first two now work (compiled replays use `packed=False`), and the third warns and skips the call. The output says whether the replay was compiled.
+  - After a failed render, the viewer stopped for all clients. It now reports the error to the client that asked for the view.
+  - `examples/simple_trainer.py --antialiased` validated the model with the classic rasterizer.
+  - `eval_m360.py --mode run-configs` checks the LPIPS weights before training. It used to fail after the training.
+
+### Documentation & Benchmarks
+- The migration guide lists the functions whose arguments differ from gsplat. The COLMAP example page still gave the old cost of `--deterministic`, about 8%. It is about 29%. The evaluation page explains how to export the LPIPS weights and where every row comes from.
+- CI runs the tests in four processes, and once a week with the newest allowed dependencies.
+
 ## [0.1.8] - 2026-12-22
 
 ### Changed

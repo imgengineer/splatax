@@ -48,7 +48,6 @@ from ._rasterize_3dgs_fwd import (
     _pack_aos_3dgs_compact_kernel as _pack_aos_3dgs_compact_kernel,
     _pack_aos_3dgs_kernel as _pack_aos_3dgs_kernel,
     _pack_aos_3dgs_sh3_kernel as _pack_aos_3dgs_sh3_kernel,
-    _rect_min_sigma_le as _rect_min_sigma_le,
     _rect_min_sigma_le_pair_x as _rect_min_sigma_le_pair_x,
     _rect_min_sigma_le_pair_y as _rect_min_sigma_le_pair_y,
     _zero_i32_kernel as _zero_i32_kernel,
@@ -607,6 +606,8 @@ def rasterize_3dgs_cute(
     conic, colour and absgrad gradients only on 32-row groups with ``radii > 0``; only safe when
     every consumer reads those gradients only where ``radii > 0``, as in the trainer.
     """
+    if tile_size > 16:
+        raise ValueError(f"rasterize_3dgs_cute supports tile_size <= 16, got {tile_size}")
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
     n_imgs = int(math.prod(batch_img_shape)) if batch_img_shape else 1

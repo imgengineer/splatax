@@ -38,6 +38,7 @@ from ._mgpu_mem import (
     _REF_RO as _REF_RO,
     _REF_RW as _REF_RW,
     _REF_WO as _REF_WO,
+    _check_i32_offsets as _check_i32_offsets,
     _dedup_refs as _dedup_refs,
     _emit_atomic_add_v2_f32 as _emit_atomic_add_v2_f32,
     _emit_atomic_add_v4_f32 as _emit_atomic_add_v4_f32,
@@ -311,6 +312,7 @@ def mgpu_zero_buffers(sizes: Sequence[int]) -> tuple[Array, ...]:
     sizes_t = tuple(int(s) for s in sizes)
     if not sizes_t:
         return ()
+    _check_i32_offsets(*sizes_t)
     max_sz = max(sizes_t)
     # 256 threads x 4 unroll x (8 floats on Blackwell sm_100+, 4 floats on Hopper)
     use_v8 = _is_blackwell()

@@ -20,7 +20,6 @@ from .._cameras import (
     BivariateWindshieldModelParameters,
     CameraModel,
     ExternalDistortionModelParameters,
-    ExternalDistortionReferencePolynomial,
     FThetaCameraDistortionParameters,
     FThetaPolynomialType,
     OpenCVFisheyeCameraModel,
@@ -1001,15 +1000,8 @@ def fully_fused_projection_ut_cute(
             raise TypeError(
                 f"Unsupported external distortion type: {type(external_distortion_coeffs).__name__}"
             )
-        if (
-            external_distortion_coeffs.reference_poly
-            == ExternalDistortionReferencePolynomial.BACKWARD
-        ):
-            hp = external_distortion_coeffs.horizontal_poly_inverse
-            vp = external_distortion_coeffs.vertical_poly_inverse
-        else:
-            hp = external_distortion_coeffs.horizontal_poly
-            vp = external_distortion_coeffs.vertical_poly
+        hp = external_distortion_coeffs.horizontal_poly
+        vp = external_distortion_coeffs.vertical_poly
         ext_h_order = ref_compute_order(int(hp.shape[-1]))
         ext_v_order = ref_compute_order(int(vp.shape[-1]))
         hp_pad = jnp.pad(hp.astype(jnp.float32), (0, 21 - int(hp.shape[-1])))

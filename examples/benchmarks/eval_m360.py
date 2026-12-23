@@ -1495,6 +1495,8 @@ def main() -> None:
     elif args.mode == "report":
         print(format_report(args.out_dir, args.scenes))
     elif args.mode == "run-configs":
+        from splatax.metrics import LPIPS
+
         env = dict(os.environ)
         cache_args = ["--no-compilation-cache"] if args.no_compilation_cache else []
         for cfg_name in args.configs:
@@ -1503,6 +1505,8 @@ def main() -> None:
                 if args.skip_existing and stats_file.exists():
                     print(f"[SKIP] {cfg_name}/{s}", flush=True)
                     continue
+                # The evaluation after the training needs the weights: fail before, not after it.
+                LPIPS(net="alex", backend=args.lpips_backend)
                 print(f"\n================ {cfg_name} / {s} ================", flush=True)
                 subprocess.run(
                     [

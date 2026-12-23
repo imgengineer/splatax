@@ -28,7 +28,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,7 +61,7 @@ SH_C0 = 0.28209479177387814
 
 def load_scene_npz(path: str | Path) -> SimpleNamespace:
     """Load a PandaSet-style scene from ``.npz`` and prepare JAX arrays."""
-    data = dict(np.load(path, allow_pickle=True))
+    data = dict(np.load(path, allow_pickle=False))
 
     scene = SimpleNamespace()
     scene.images = jnp.asarray(data["images"], dtype=jnp.float32) / 255.0
@@ -978,7 +977,6 @@ def train(
 
 
 def main() -> None:
-    default_scene_path = os.path.join(os.path.dirname(__file__), "../assets/test_pandaset.npz")
     p = argparse.ArgumentParser(description="AV multi-camera trainer with splatax (JAX)")
     p.add_argument("--scene", type=str, default=None, help="NPZ file or NCore v4 JSON manifest")
     p.add_argument("--ckpt", type=str, default=None, help="AV checkpoint (.npz) for eval only")
@@ -1016,6 +1014,8 @@ def main() -> None:
             result_dir=args.result_dir,
         )
         return
+    if args.scene is None:
+        p.error("--scene is required for training")
 
     cameras_list = (
         [c.strip() for c in args.cameras.split(",") if c.strip()] if args.cameras else None
@@ -1027,7 +1027,7 @@ def main() -> None:
         else None
     )
     train(
-        scene_path=args.scene or default_scene_path,
+        scene_path=args.scene,
         max_steps=args.max_steps,
         lr=args.lr,
         log_every=args.log_every,

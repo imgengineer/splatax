@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from flax import nnx
 
@@ -68,6 +69,22 @@ def test_gaussian_scene_components_hooks_and_state_dict():
     s2 = GaussianScene.from_state_dict(sd)
     assert s2.id == s1.id and s2.num_gaussians() == 16
     assert jnp.allclose(s2.splats["means"].get_value(), s1.splats["means"].get_value())
+
+
+def test_rejected_component_leaves_the_scene_unchanged():
+    broken = _make_raw_splats(3, seed=2)
+    broken["scales"] = nnx.Param(broken["scales"][:2])  # one row is missing
+    empty = GaussianScene("empty")
+    filled = GaussianScene.from_splats(
+        _make_raw_splats(5, seed=1), id="bg", signal={"score": jnp.arange(5, dtype=jnp.float32)}
+    )
+    for scene in (empty, filled):
+        before = scene.state_dict()
+        with pytest.raises(ValueError, match="leading dim"):
+            scene.put("fg", broken)
+        assert jax.tree.all(jax.tree.map(np.array_equal, before, scene.state_dict()))
+        scene.put("fg", _make_raw_splats(3, seed=2))
+        scene.validate()
 
 
 def test_stage_dispatches_render():

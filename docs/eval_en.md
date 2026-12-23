@@ -364,7 +364,22 @@ Measured across all validation cameras of all 7 Mip-NeRF 360 scenes using the `v
 
 ## Reproducing These Results
 
-All tables above can be reproduced with [`examples/benchmarks/eval_m360.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py). Since `v0.1.6` the script keeps compiled kernels in a persistent JAX cache (`$XDG_CACHE_HOME/splatax/jax` or `~/.cache/splatax/jax`); pass `--no-compilation-cache` to compile every kernel in every run, as earlier versions did.
+[`examples/benchmarks/eval_m360.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) trains and evaluates the `splatax` rows of the 3DGS, feature-ablation, 2DGS, and per-scene tables above. The other numbers have other sources:
+
+- **`gsplat 1.6.0` on the RTX 5090**: `gsplat`'s own trainers at commit `512d366`, with `--data_factor 4` for the outdoor and `--data_factor 2` for the indoor scenes. The 3DGS configurations use `examples/simple_trainer.py default` or `mcmc --strategy.cap-max N`, plus `--strategy.absgrad --strategy.grow-grad2d 0.0006` and `--antialiased` where the name says so. The 2DGS configurations use `examples/simple_trainer_2dgs.py --model_type 2dgs`; the regularized one adds `--normal_loss --dist_loss` and needs the one-line fix described below its table. This repository contains neither the fix nor the script that started these runs.
+- **TITAN RTX and RTX 4090**: results published by `gsplat`.
+- **Earlier `splatax` versions**: `eval_m360.py` of the release tag in question.
+- **Inference table**: a separate script that is not part of this repository. [`bench_throughput.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_throughput.py) measures the same renderer on synthetic scenes.
+
+LPIPS uses the pretrained AlexNet weights of the `lpips` package, which have to be exported once. The export needs PyTorch, which `--with lpips` provides for this one command:
+
+```bash
+uv run --with lpips python -c "from splatax.metrics import export_torch_lpips_weights as export; print(export('alex'))"
+```
+
+The weights are stored in `~/.cache/splatax/lpips_alex.npz` (or `$XDG_CACHE_HOME/splatax/lpips_alex.npz`); `SPLATAX_LPIPS_ALEX_WEIGHTS` can name another file. `eval_m360.py --mode run-configs` stops before the first training run if they are missing. `--lpips-backend gabor` works without them, but its values are not comparable with those in the tables.
+
+Since `v0.1.6` the script keeps compiled kernels in a persistent JAX cache (`$XDG_CACHE_HOME/splatax/jax` or `~/.cache/splatax/jax`); pass `--no-compilation-cache` to compile every kernel in every run, as earlier versions did.
 
 The training times above were measured with a compilation cache that was filled beforehand. The warm-up script, [`examples/benchmarks/warm_cache.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/warm_cache.py), trains each configuration and scene with the same settings until 500 steps after densification ends, so the timed runs that follow compile very little. With an empty cache, `garden` with the default settings takes 15.1 s longer to reach 7k steps and 19.4 s longer to reach 30k:
 
@@ -383,7 +398,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false SPLATAX_BACKEND=pallas uv run python example
   --mode run-configs --skip-existing \
   --data-root /path/to/MipNerf360 --out-dir results/m360_eval
 
-# 3. Print / regenerate Markdown tables from saved JSON stats
+# 3. Print the tables again from the saved JSON stats, next to the results published by gsplat
 uv run python examples/benchmarks/eval_m360.py \
   --mode report --out-dir results/m360_eval
 ```
