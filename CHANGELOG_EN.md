@@ -51,7 +51,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Data and evaluation**
   - Every image had its own undistortion maps, which took much memory. The images of a camera now share them: 200 images of 2000×1500 pixels take 0.38 GiB instead of 5.85 GiB, and load in 0.2 s instead of 14.3 s.
   - Images from folders such as `images_4` were trained at full resolution if their camera has distortion. They are now trained at the size of the files.
+  - `ColmapParser`, which `splatax-train` uses with `--factor`, `--normalize`, `--test-every`, or `--depth-loss`, took the full-size images without notice if it did not find the downsampled ones, for example because their suffix differs from that in the COLMAP model, or because a conversion to PNG was interrupted. It now looks for the file name without the suffix and raises an error if there is no such image. The PNG folder appears only after all images are converted.
+  - A COLMAP `images.txt` without its last blank line raised an error. It can now be read.
   - F-theta cameras had projection errors of up to 0.23 pixels and NaN gradients near the principal point. LiDAR rays that point straight up or down had NaN gradients.
+  - For a track without poses, `se3_interpolate_tracks` returned a pose of another track. It now returns the identity. For elements with out-of-range indices, `LidarModel.elements_to_world_rays_shutter_pose` still returned a ray. It now returns a zero ray, the identity, and the start time. Both are as in gsplat.
   - Without x64, pose interpolation failed for timestamps on both sides of 2^31 microseconds. It is now right for time differences below 35 minutes.
   - `NCoreDataset` could not be used with worker processes, and `load_ncore_lidar_gt` ignored the `seek_offset_sec` of the parser. Point clouds that cannot be read are still skipped, but with a warning.
   - LPIPS weight files without channel weights gave wrong values. They now raise an error.

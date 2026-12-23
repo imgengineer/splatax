@@ -145,7 +145,11 @@ def generate_spinning_lidar_rays(
     return_timestamps: bool = False,
     allow_device_transfer: bool = False,
 ) -> WorldRaysReturn:
-    """Generate ``(N, 6)`` world-frame rays for a spinning LiDAR with rolling shutter."""
+    """Generate ``(N, 6)`` world-frame rays for a spinning LiDAR with rolling shutter.
+
+    Elements outside the rows and columns of the projection get a zero ray, the identity as
+    ``T_sensor_world``, and the start timestamp.
+    """
     del allow_device_transfer
     _check_lidar_projection(projection)
     start_us, end_us = _timestamp_bounds(start_timestamp_us, end_timestamp_us)
@@ -160,21 +164,27 @@ def generate_spinning_lidar_rays(
     else:
         elems = jnp.asarray(elements, dtype=jnp.int32)
 
-    angles = elements_to_sensor_angles(elems, projection).sensor_angles
-    sensor_rays = sensor_angles_to_sensor_rays(angles).sensor_rays
+    angles = elements_to_sensor_angles(elems, projection, return_valid_flag=True)
+    sensor_rays = sensor_angles_to_sensor_rays(angles.sensor_angles).sensor_rays
+    valid = jnp.asarray(angles.valid_flag)
 
     if n_cols <= 1:
         alpha = jnp.zeros((elems.shape[0],), dtype=jnp.float32)
     else:
-        alpha = jnp.clip(elems[:, 1], 0, n_cols - 1).astype(jnp.float32) / float(n_cols - 1)
+        alpha = jnp.where(valid, elems[:, 1], 0).astype(jnp.float32) / float(n_cols - 1)
     alpha = jax.lax.stop_gradient(alpha)
 
     pose_t, pose_r_wxyz = _interpolate_dynamic_pose(dynamic_pose, alpha)
     pose_r_xyzw = wxyz_to_xyzw(pose_r_wxyz)
     directions = _geom_quat.quat_rotate_vector(pose_r_xyzw, sensor_rays)
     world_rays = jnp.concatenate([pose_t, directions], axis=-1)
+    world_rays = jnp.where(valid[:, None], world_rays, 0.0)
 
-    T_sensor_world = poses_to_matrix(pose_t, pose_r_wxyz) if return_T_sensor_world else None
+    T_sensor_world = None
+    if return_T_sensor_world:
+        identity = jnp.eye(4, dtype=jnp.float32)
+        T_sensor_world = poses_to_matrix(pose_t, pose_r_wxyz)
+        T_sensor_world = jnp.where(valid[:, None, None], T_sensor_world, identity)
     timestamps_us = (
         _timestamps_from_relative(alpha, start_us, end_us) if return_timestamps else None
     )

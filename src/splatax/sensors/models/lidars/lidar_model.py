@@ -139,8 +139,9 @@ class LidarModel(nnx.Module):
         ``column / (n_columns - 1)``, or ``0`` for a single-column LiDAR. Each ray is packed as
         ``[origin_xyz, direction_xyz]``. Timestamps are interpolated between
         ``start_timestamp_us`` and ``end_timestamp_us`` at the same times; the two must be
-        given together, and the timestamps are ``0`` if both are ``None``. Returns a
-        :class:`WorldRaysReturn`.
+        given together, and the timestamps are ``0`` if both are ``None``. An element with
+        out-of-range indices gets a zero ray, the identity as ``T_sensor_world``, and
+        ``start_timestamp_us``. Returns a :class:`WorldRaysReturn`.
 
         Args:
             elements: ``(N, 2)`` integer ``[row, column]`` indices, or ``None`` for all

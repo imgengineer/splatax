@@ -257,6 +257,23 @@ def test_lidar_model_and_frames():
     assert rays_ret.world_rays.shape == (128, 6)
     assert rays_ret.timestamps_us.shape == (128,)
 
+    # As in gsplat, elements outside the 8 x 16 table get a zero ray, the identity, and the start time
+    end = Pose(translation=jnp.array([4.0, 0.0, 0.0]), rotation=_identity_pose().rotation)
+    moving = DynamicPose(start_pose=Pose(end.translation / 2, end.rotation), end_pose=end)
+    options = {"start_timestamp_us": 1_000, "end_timestamp_us": 101_000}
+    options |= {"return_T_sensor_world": True, "return_timestamps": True}
+    table = lidar.elements_to_world_rays_shutter_pose(None, moving, **options)
+    elements = jnp.array([[1, 2], [-1, 2], [8, 3], [0, 16]], dtype=jnp.int32)
+    some = lidar.elements_to_world_rays_shutter_pose(elements, moving, **options)
+    for name, outside in (
+        ("world_rays", jnp.zeros(6)),
+        ("T_sensor_world", jnp.eye(4)),
+        ("timestamps_us", 1_000),
+    ):
+        got = getattr(some, name)
+        assert jnp.array_equal(got[0], getattr(table, name)[1 * 16 + 2])
+        assert jnp.all(got[1:] == outside)
+
     # Inverse-project points along generated rays back to sensor angles
     world_pts = rays_ret.world_rays[:16, :3] + rays_ret.world_rays[:16, 3:] * 10.0
     inv_ret = lidar.world_points_to_sensor_angles_shutter_pose(

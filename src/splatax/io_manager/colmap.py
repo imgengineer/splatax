@@ -11,6 +11,8 @@ zero ``pycolmap`` or OpenCV dependencies across all standard camera models:
 
 from __future__ import annotations
 
+import os
+import shutil
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -307,6 +309,8 @@ def _read_images_text(
     lines = [
         line.strip() for line in path.read_text().splitlines() if not line.lstrip().startswith("#")
     ]
+    if len(lines) % 2 and lines[-1]:
+        lines.append("")  # the last image has no points, and its blank line is missing
     if len(lines) % 2:
         raise ValueError("COLMAP images.txt must contain two lines per image")
     out: list[tuple[int, str, np.ndarray, np.ndarray, int, list[int]]] = []
@@ -653,21 +657,32 @@ def load_colmap_points(scene_dir: str | Path) -> tuple[jnp.ndarray, jnp.ndarray]
 
 
 def _resize_image_folder_png(src_dir: Path, dst_dir: Path, factor: int) -> Path:
-    """Downscale RGB images from ``src_dir`` into lossless PNGs in ``dst_dir`` (matching gsplat)."""
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for src_path in sorted(p for p in src_dir.rglob("*") if p.is_file()):
-        rel = src_path.relative_to(src_dir)
-        dst_path = (dst_dir / rel).with_suffix(".png")
-        if dst_path.is_file():
-            continue
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        with Image.open(src_path) as img:
-            rgb = img.convert("RGB")
-            new_size = (
-                max(1, round(rgb.width / factor)),
-                max(1, round(rgb.height / factor)),
-            )
-            rgb.resize(new_size, Image.Resampling.BICUBIC).save(dst_path)
+    """Downscale RGB images from ``src_dir`` into lossless PNGs in ``dst_dir`` (matching gsplat).
+
+    ``dst_dir`` appears only once all images are written, so that an interrupted conversion is not
+    taken for a complete one.
+    """
+    tmp_dir = dst_dir.with_name(f"{dst_dir.name}.{os.getpid()}.tmp")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for src_path in sorted(p for p in src_dir.rglob("*") if p.is_file()):
+            rel = src_path.relative_to(src_dir)
+            dst_path = (tmp_dir / rel).with_suffix(".png")
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            with Image.open(src_path) as img:
+                rgb = img.convert("RGB")
+                new_size = (
+                    max(1, round(rgb.width / factor)),
+                    max(1, round(rgb.height / factor)),
+                )
+                rgb.resize(new_size, Image.Resampling.BICUBIC).save(dst_path)
+        try:
+            tmp_dir.rename(dst_dir)
+        except OSError:
+            if not dst_dir.is_dir():  # otherwise another process has converted the images
+                raise
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     return dst_dir
 
 
@@ -771,14 +786,22 @@ class ColmapParser:
         if not img_root.exists():
             raise FileNotFoundError(f"COLMAP image directory not found: {img_root}")
 
+        # Downsampled folders often have another suffix, for example .png instead of .JPG.
+        suffixes = Image.registered_extensions()
+        files = {
+            p.relative_to(img_root).with_suffix(""): p
+            for p in sorted(img_root.rglob("*"))
+            if p.suffix.lower() in suffixes
+        }
         image_paths: list[Path] = []
         for name in image_names:
-            cand = img_root / name
-            if not cand.exists():
-                # Pre-downsampled folders often convert .jpg -> .png
-                png_cand = cand.with_suffix(".png")
-                cand = png_cand if png_cand.exists() else (self.data_dir / "images" / name)
-            image_paths.append(cand)
+            path = img_root / name
+            if not path.exists():
+                stem = Path(name).with_suffix("")
+                if stem not in files:
+                    raise FileNotFoundError(f"no image {name!r} of the COLMAP model in {img_root}")
+                path = files[stem]
+            image_paths.append(path)
 
         # Build per-camera intrinsic / distortion / undistortion tables.
         Ks_dict: dict[int, np.ndarray] = {}

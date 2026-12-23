@@ -186,7 +186,7 @@ def se3_interpolate_tracks(
 
     pose_translations: (M, 3), pose_rotations: (M, 4) xyzw, pose_times: (M,)|(M,1)
     pose_offsets: (C,)|(C,1), pose_counts: (C,)|(C,1), query_time: scalar or size 1 or C.
-    Returns (translations (C, 3), rotations (C, 4) xyzw).
+    Returns (translations (C, 3), rotations (C, 4) xyzw), the identity for a track without poses.
     """
     trans, rots = _check_t_q(pose_translations, pose_rotations)
     times = _signed_times(pose_times)
@@ -239,7 +239,8 @@ def se3_interpolate_tracks(
         i1 = jnp.where(before, offset, jnp.where(after, end, hi_idx))
         out_t = (1.0 - alpha) * trans[i0] + alpha * trans[i1]
         out_q = quat_slerp(rots[i0], rots[i1], alpha)
-        return out_t, out_q
+        identity = jnp.array([0.0, 0.0, 0.0, 1.0], dtype=rots.dtype)
+        return jnp.where(count > 0, out_t, 0.0), jnp.where(count > 0, out_q, identity)
 
     return jax.vmap(_interp_one)(offsets, counts, qt)
 

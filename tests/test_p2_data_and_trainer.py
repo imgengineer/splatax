@@ -249,6 +249,65 @@ def test_undistorted_images_keep_the_size_of_a_downsampled_folder(tmp_path: Path
     np.testing.assert_array_equal(frame.load_rgb(), want)
 
 
+def test_colmap_parser_finds_downsampled_images_with_another_suffix(tmp_path: Path):
+    _write_distorted_scene(tmp_path)
+    for path in (tmp_path / "images_4").iterdir():
+        path.rename(path.with_suffix(".PNG"))
+    (tmp_path / "images_4" / "im0.txt").write_text("not an image")
+    parser = ColmapParser(tmp_path, factor=4)
+    assert parser.image_paths[0] == tmp_path / "images_4" / "im0.PNG"
+    assert parser.imsize_dict[1] == (98, 48)
+
+    (tmp_path / "images_4" / "im1.PNG").unlink()
+    with pytest.raises(FileNotFoundError, match=r"im1\.png"):
+        ColmapParser(tmp_path, factor=4)
+
+
+def test_interrupted_png_conversion_is_repeated(tmp_path: Path, monkeypatch):
+    pose = ((1, 0, 0, 0), (0, 0, 0), 1)
+    _write_colmap_binary_scene(
+        tmp_path,
+        [(1, 1, 40, 20, (36, 36, 20, 10))],
+        [(i + 1, *pose, f"im{i}.jpg") for i in range(3)],
+        [],
+    )
+    (tmp_path / "images_2").mkdir()
+    for i in range(3):
+        _write_dummy_rgb(tmp_path / "images" / f"im{i}.jpg", 40, 20, seed=i)
+        _write_dummy_rgb(tmp_path / "images_2" / f"im{i}.jpg", 20, 10, seed=i)
+
+    save, calls = Image.Image.save, []
+
+    def interrupted(self, path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        save(self, path, *args, **kwargs)
+
+    with monkeypatch.context() as patch_save, pytest.raises(KeyboardInterrupt):
+        patch_save.setattr(Image.Image, "save", interrupted)
+        ColmapParser(tmp_path, factor=2)
+    parser = ColmapParser(tmp_path, factor=2)
+    assert parser.image_paths == [tmp_path / "images_2_png" / f"im{i}.png" for i in range(3)]
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("images_2_png")) == [
+        "images_2_png"
+    ]
+
+
+def test_text_model_without_the_last_blank_line(tmp_path: Path):
+    sparse = tmp_path / "sparse"
+    sparse.mkdir()
+    (sparse / "cameras.txt").write_text("1 PINHOLE 40 20 36 36 20 10\n")
+    header = "{} 1 0 0 0 0 0 3 1 im{}.png\n"
+    images = sparse / "images.txt"
+    images.write_text(header.format(1, 0) + "\n" + header.format(2, 1))
+    assert [f.image_path.name for f in load_colmap(tmp_path)] == ["im0.png", "im1.png"]
+    # Without the line of the first image, the second image cannot be told from its points.
+    images.write_text(header.format(1, 0) + header.format(2, 1) + "\n")
+    with pytest.raises(ValueError, match="two lines per image"):
+        load_colmap(tmp_path)
+
+
 def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
     scene_dir = bench_dataset.build_synthetic_colmap_scene(
         tmp_path / "syn", num_views=12, width=48, height=48, num_gt_splats=40, seed=5

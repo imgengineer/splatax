@@ -59,6 +59,21 @@ def test_pose_interpolation_of_times_that_wrap_around(dtype, boundary):
     np.testing.assert_allclose(t[:, 0], fraction.clip(0, 1), atol=1e-6)
 
 
+def test_track_without_poses_is_the_identity():
+    half_turn = jnp.tile(jnp.array([0.0, 0.0, 1.0, 0.0]), (3, 1))
+    t, q = geom_pose.se3_interpolate_tracks(
+        jnp.array([[1.0] * 3, [2.0] * 3, [30.0] * 3]),
+        half_turn,
+        jnp.array([0.0, 1.0, 0.0]),
+        jnp.array([0, 2, 2, 3]),
+        jnp.array([2, 0, 1, 0]),
+        0.5,
+    )
+    np.testing.assert_allclose(t[:, 0], [1.5, 0.0, 30.0, 0.0])
+    np.testing.assert_allclose(q[:, 3], [0.0, 1.0, 0.0, 1.0])
+    np.testing.assert_allclose(q[:, 2], [1.0, 0.0, 1.0, 0.0])
+
+
 def test_quaternion_all_ops_and_grads():
     k1, k2, k3 = jax.random.split(jax.random.key(0), 3)
     q1 = _rand_quat_xyzw(k1, (16,))
