@@ -39,7 +39,7 @@
 
 ``--strategy mcmc`` 同时采用 3DGS-MCMC 的初始化与正则化设置（``--init-opacity 0.5 --init-scale 0.1 --opacity-reg 0.01 --scale-reg 0.01``），高斯数量最多增长到 ``--cap-max``\ （默认 ``1000000``）；命令行中显式给出的选项优先。在 Python 中需自行设置 :class:`splatax.training.TrainConfig` 的这些字段，它们不随 ``strategy`` 改变。
 
-``--seed``、``--sh-degree``、``--antialiased``\ （仅限 3DGS）、``--absgrad``、``--grow-grad2d`` 与 ``--prune-opa`` 设置 :class:`splatax.training.TrainConfig` 的同名字段；``--absgrad`` 还会把 ``--grow-grad2d`` 的默认值由 0.0002 提高到 0.0006。使用 ``--mode 2dgs`` 时，``--normal-loss-weight 0.05`` 与 ``--dist-loss-weight 0.01`` 启用 2DGS 的正则项，默认分别在第 7000 步与第 3000 步之后生效（由 ``--normal-start-iter`` 与 ``--dist-start-iter`` 指定）。``--eval-steps`` 在训练途中也评测验证视角。
+``--seed``、``--sh-degree``、``--antialiased``\ （仅限 3DGS）、``--absgrad``、``--grow-grad2d`` 与 ``--prune-opa`` 设置 :class:`splatax.training.TrainConfig` 的同名字段；``--absgrad`` 还会把 ``--grow-grad2d`` 的默认值由 0.0002 提高到 0.0006。使用 ``--mode 2dgs`` 时，``--prune-opa`` 的默认值由 0.005 提高到 0.05，与 gsplat 一致；``--normal-loss-weight 0.05`` 与 ``--dist-loss-weight 0.01`` 启用 2DGS 的正则项，默认分别在第 7000 步与第 3000 步之后生效（由 ``--normal-start-iter`` 与 ``--dist-start-iter`` 指定）。``--eval-steps`` 在训练途中也评测验证视角。
 
 未指定 ``--factor`` 或 ``--resolution`` 时，宽度超过 1600 像素的图像会缩小到该宽度。
 

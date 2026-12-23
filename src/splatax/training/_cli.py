@@ -239,7 +239,8 @@ def main(argv: list[str] | None = None) -> None:
         "--prune-opa",
         type=float,
         default=0.005,
-        help="Opacity below which --strategy default removes a Gaussian (default: 0.005)",
+        help="Opacity below which --strategy default removes a Gaussian (default: 0.005, with "
+        "--mode 2dgs 0.05)",
     )
     parser.add_argument(
         "--init-opacity", type=float, default=0.1, help="Default: 0.1, with --strategy mcmc 0.5"
@@ -459,6 +460,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.set_defaults(init_opacity=0.5, init_scale=0.1, opacity_reg=0.01, scale_reg=0.01)
     if args.absgrad:
         parser.set_defaults(grow_grad2d=0.0006)
+    if args.mode == "2dgs":
+        parser.set_defaults(prune_opa=0.05)  # as in gsplat and the official 2DGS code
     args = parser.parse_args(argv)
     if not args.no_compilation_cache:
         from ..utils import enable_compilation_cache

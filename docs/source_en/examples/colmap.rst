@@ -51,7 +51,8 @@ they do not depend on ``strategy``.
 
 ``--seed``, ``--sh-degree``, ``--antialiased`` (3DGS only), ``--absgrad``, ``--grow-grad2d``, and
 ``--prune-opa`` set the fields of :class:`splatax.training.TrainConfig` with the same names.
-``--absgrad`` also raises the default of ``--grow-grad2d`` from 0.0002 to 0.0006. With
+``--absgrad`` also raises the default of ``--grow-grad2d`` from 0.0002 to 0.0006, and
+``--mode 2dgs`` that of ``--prune-opa`` from 0.005 to 0.05, as in gsplat. With
 ``--mode 2dgs``, ``--normal-loss-weight 0.05`` and ``--dist-loss-weight 0.01`` enable the
 regularization of 2DGS, by default after steps 7000 and 3000 (``--normal-start-iter`` and
 ``--dist-start-iter``). ``--eval-steps`` also evaluates the validation views during training.

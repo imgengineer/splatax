@@ -148,6 +148,7 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
         for name, param in scene.splats.items()
     }
     strategy = DefaultStrategy(
+        prune_opa=0.05,  # as in gsplat and the official 2DGS code
         absgrad=cfg.absgrad,
         key_for_gradient="gradient_2dgs",
         verbose=False,

@@ -203,8 +203,8 @@ def test_example_simple_trainer_uses_the_settings_of_the_strategy(monkeypatch, o
     assert cfg.cap_max == 5000 and cfg.means_lr_final == 1.6e-6
 
 
-def test_examples_use_the_scene_scale_of_gsplat(tmp_path: Path, monkeypatch):
-    """1.1 times the largest distance of a camera from their mean, as in ``splatax-train``."""
+def test_examples_use_the_scene_scale_and_threshold_of_gsplat(tmp_path: Path, monkeypatch):
+    """1.1 times the largest distance of a camera from their mean, and for 2DGS ``prune_opa=0.05``."""
     import simple_trainer
     import simple_trainer_2dgs
 
@@ -212,18 +212,18 @@ def test_examples_use_the_scene_scale_of_gsplat(tmp_path: Path, monkeypatch):
     cfg = simple_trainer.Config(data_dir=data_dir, resolution=1)
     assert simple_trainer._load_dataset(cfg)[-1] == pytest.approx(1.1 * 0.225)
 
-    scales = []
+    settings = []
 
     class Strategy(simple_trainer_2dgs.DefaultStrategy):
         def initialize_state(self, scene_scale=1.0):
-            scales.append(scene_scale)
+            settings.append((scene_scale, self.prune_opa))
             return super().initialize_state(scene_scale=scene_scale)
 
     monkeypatch.setattr(simple_trainer_2dgs, "DefaultStrategy", Strategy)
     simple_trainer_2dgs.run_training_2dgs(
         simple_trainer_2dgs.Config2DGS(data_dir=data_dir, resolution=1, max_steps=1, sh_degree=0)
     )
-    assert scales == [pytest.approx(1.1 * 0.225)]
+    assert settings == [(pytest.approx(1.1 * 0.225), 0.05)]
 
 
 def test_example_simple_trainer_validates_as_it_trains(tmp_path: Path, monkeypatch):

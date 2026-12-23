@@ -414,8 +414,9 @@ def test_train_command_uses_the_settings_of_the_strategy(tmp_path: Path, options
         (
             ["--mode", "2dgs", "--normal-loss-weight", "0.05", "--dist-loss-weight", "0.01"],
             {"normal_loss_weight": 0.05, "normal_start_iter": 7000}
-            | {"dist_loss_weight": 0.01, "dist_start_iter": 3000},
+            | {"dist_loss_weight": 0.01, "dist_start_iter": 3000, "prune_opa": 0.05},
         ),
+        (["--mode", "2dgs", "--prune-opa", "0.01"], {"prune_opa": 0.01}),
         (
             ["--normal-start-iter", "10", "--dist-start-iter", "20"],
             {"normal_loss_weight": 0.0, "normal_start_iter": 10, "dist_start_iter": 20},

@@ -12,6 +12,7 @@
 - `splatax-train` 与 `examples/simple_trainer.py`
   - COLMAP 数据的场景尺度改为相机到其中心最大距离的 1.1 倍，与 3DGS 和 gsplat 一致，`examples/simple_trainer_2dgs.py` 相同。此前没有系数 1.1，并且不小于 1.0，对相机范围更小的场景来说偏大。把 Room 的坐标除以 50 之后，`default` 策略的 PSNR 由 30.56 变为 32.04 dB，高斯数减少 22%；`mcmc` 由 33.15 变为 32.95 dB（`--factor 4`，30k 步，各一次）。Mip-NeRF 360 原有坐标下的变化不超过重复训练的波动。
   - `splatax-train` 默认把宽度超过 1600 像素的图像缩小到该宽度，现在与 `--normalize`、`--test-every`、`--depth-loss` 同时使用时也一样。`--resolution 1` 或 `--factor 1` 保留原尺寸。
+- `splatax-train --mode 2dgs` 与 `examples/simple_trainer_2dgs.py` 删除不透明度低于 0.05 的高斯，与 gsplat 和 2DGS 官方代码一致，此前的阈值是 0.005。训练 30k 步后（`--factor 4`，各两次），高斯数减少约三分之一，PSNR 的平均值在 Room 上由 32.0 变为 32.1 dB，在 Counter 上由 29.5 变为 29.2 dB。`--prune-opa 0.005` 恢复原来的行为；`TrainConfig.prune_opa` 的默认值仍是 0.005。
 - 创建 `Trainer` 之后修改 `trainer.cfg` 的字段会报错，此前大多被忽略。请用 `dataclasses.replace(trainer.cfg, ...)` 创建新的训练器。
 - `TrainConfig.seed` 也决定高斯分裂与 MCMC 策略的随机数，此前它们总是相同。默认种子的结果不变。
 - `ExternalDistortionReferencePolynomial.BACKWARD` 不再交换风挡畸变的两组多项式，图像与 `FORWARD` 相同，与 gsplat 一致。
