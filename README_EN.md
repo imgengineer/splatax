@@ -28,6 +28,15 @@
 
 ## News
 
+### v0.1.8
+
+- **2DGS Training Matches `gsplat`**: Densification uses the same screen-space gradient as `gsplat 1.6.0`, and the gradient of the normal consistency loss also reaches the depth map. On Mip-NeRF 360, 2DGS reaches 28.97 dB with 1.85M Gaussians (`gsplat`: 29.04 dB with 1.85M), and 28.14 dB with normal and distortion regularization (`gsplat`: 28.03 dB). New tests check 2DGS and 3DGUT against values computed with `gsplat`.
+- **Corrected 3DGUT Projection**: With `with_ut=True`, Gaussians at the image border were misplaced, and some of them got radii of thousands of pixels.
+- **Safer Rendering and Training**: A view that needs more tile-Gaussian intersections than the buffer holds is rendered again instead of losing Gaussians. A failed training step no longer loses the model, and a checkpoint replaces the previous one only after it is complete.
+- **Better Command-Line Defaults**: `splatax-train --strategy mcmc` uses the settings of 3DGS-MCMC, the learning rate of the positions decays as in `gsplat`, and a checkpoint is also saved after 7,000 steps.
+
+See [CHANGELOG_EN.md](https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md) for all changes.
+
 ### v0.1.7.1
 
 - **`nvidia-cutlass-dsl` Is Now Optional**: The default install no longer includes it (proprietary NVIDIA license). Install the `cute` extra for the CuTe DSL backend (`uv sync --extra cute`).
@@ -47,7 +56,7 @@
 ### v0.1.6
 
 - **2DGS Training Speedups**: The 2DGS training projection writes only visible surfels and emits per-warp visibility words that the backward zero fill, the projection backward, and the Adam tail read instead of radii; color and depth reach the rasterizer without a concatenated feature array; Split-K segments shrink to 256 rows; and the `v0.1.5` 2DGS rasterizer optimizations that the `g4` merge had dropped are restored. The `2dgs_reg` training step at the garden 30k state drops from `3.58` to `3.02 ms`.
-- **Blackwell G4 Kernel Work & Visibility Words**: Merged the `g4` branch (compaction thresholds lowered to `131,072` so that 128k–524k buckets stay in a single CUDA graph, a deterministic single-CTA loss reduction, a 3DGS forward register diet, and a split tile emitter, persistent radix sort, and LPT scheduling for 3DGS and Eval3D) and replaced three 3DGS radii reads with per-warp visibility words.
+- **Blackwell G4 Kernel Work & Visibility Words**: Merged the `g4` branch (a deterministic single-CTA loss reduction, a 3DGS forward register diet, and a split tile emitter, persistent radix sort, and LPT scheduling for 3DGS and Eval3D) and replaced three 3DGS radii reads with per-warp visibility words.
 - **Persistent JAX Compilation Cache**: `splatax-train` and `examples/benchmarks/eval_m360.py` reuse compiled kernels across runs by default (`splatax.utils.enable_compilation_cache`; `--no-compilation-cache` or `SPLATAX_COMPILATION_CACHE=0` turns it off). Garden `default` training drops from `106.5` to `89.4 s` on a warm cache.
 - **`v0.1.6` RTX 5090 Full 70-Run Default `float32` Benchmarks**: With the compilation cache, the 63 comparable 30k runs take **`1.30 h` (`77.8 min`) vs. `6.52 h` for `gsplat 1.6.0` (5.03× overall speedup)** (`1.43 h` in `v0.1.5`, which compiled every kernel in every run; all 70 `splatax` runs finish in **`1.47 h`**). Default 3DGS reaches `29.18 dB / 0.879 SSIM` in **`1m10s` (`70.0 s`, 5.71×)** at `3.05 GB` (`-33.9%`); `splatax` matches or exceeds `gsplat`'s PSNR on 6 of 9 comparable configurations and its SSIM on all 9, with `6.7%–33.9%` less peak memory on every configuration. `gsplat 1.6.0`'s regularized 2DGS trainer diverges because the backward pass of its fused depth-to-normal operator returns NaN; re-runs with its NaN-safe Python `depth_to_normal` reach `28.09 dB` (`splatax`: `28.61 dB`). See [CHANGELOG_EN.md](https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md) for the complete list of changes.
 
@@ -154,11 +163,11 @@ The runtime backend is controlled by the `SPLATAX_BACKEND` environment variable.
 
 The rendering output of `splatax` matches that of `gsplat 1.6.0` numerically: at 300k Gaussians and 720p, the forward **RGB MAE is `6.3e-8`** and the **alpha MAE is `1.1e-9`**. The Pallas Mosaic GPU, CuTe DSL, and Pure JAX backends are also cross-validated against one another.
 
-The Mip-NeRF 360 end-to-end results below were measured on the **same idle NVIDIA GeForce RTX 5090 (`sm_120a`)** under identical protocols, comparing **`splatax v0.1.7`** (`Python 3.12`, `jax[cuda13] >= 0.12.1`, `flax >= 0.12.12`, `nvidia-cutlass-dsl[cu13] >= 4.9.0`, `SPLATAX_BACKEND=auto`, which selects the standalone **Pallas Mosaic GPU** backend on this GPU, fast default non-deterministic mode `deterministic=False`, default `float32`, and the default **warm** persistent JAX compilation cache at `~/.cache/splatax/jax`) with **`gsplat 1.6.0`** (PyTorch `2.15.0+cu132`, CUDA `fused-ssim==1.0.0`, `Adam(..., fused=True)`, `packed=False`, `cache_images=False`, `num_workers=4`, lossless `images_{f}_png`). Every benchmark configuration compiles to the same GPU code in `v0.1.7.1`, so these results also hold for `v0.1.7.1`:
+The Mip-NeRF 360 end-to-end results below were measured on the **same idle NVIDIA GeForce RTX 5090 (`sm_120a`)** under identical protocols, comparing **`splatax v0.1.8`** (`Python 3.12`, `jax[cuda13] >= 0.12.1`, `flax >= 0.12.12`, `nvidia-cutlass-dsl[cu13] >= 4.9.0`, `SPLATAX_BACKEND=auto`, which selects the standalone **Pallas Mosaic GPU** backend on this GPU, fast default non-deterministic mode `deterministic=False`, default `float32`, and the default **warm** persistent JAX compilation cache at `~/.cache/splatax/jax`) with **`gsplat 1.6.0`** (PyTorch `2.15.0+cu132`, CUDA `fused-ssim==1.0.0`, `Adam(..., fused=True)`, `packed=False`, `cache_images=False`, `num_workers=4`, lossless `images_{f}_png`). `v0.1.8` changes the GPU kernels of 2DGS but not those of 3DGS, so the 2DGS rows were measured with `v0.1.8` and the 3DGS rows with `v0.1.7`:
 
 ### Mip-NeRF 360 End-to-End Evaluation (7-Scene Mean, Same RTX 5090)
 
-The evaluation uses the standalone script [examples/benchmarks/eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) on all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; LPIPS with pretrained AlexNet; training and evaluation run in separate processes), with 70 runs per library and **140 runs** in total. Over all 70 30k-step runs (including native NaN-fixed `gsplat` `2dgs_reg`), total pure training time is **`1.34 h` (`80.7 min`), compared with `7.49 h` (`449.3 min`) for `gsplat 1.6.0` (5.57× overall speedup)** (`1.20 h` vs. `6.52 h`, **5.45×** across the 63-run subset). For default 3DGS at 30k steps, training finishes in **`1m02s` (`62.4 s`, 6.40×)** with **33.3% less** peak GPU memory than `gsplat 1.6.0` and **65.7% less** than Inria 3DGS, while 2DGS drops to **`1m07s` (6.69×)** unregularized and **`1m16s` (6.56×)** regularized. Per-scene results for all 10 configurations, the `v0.1.1 → … → v0.1.6 → v0.1.7` progression, and 7-scene fused inference benchmarks (**`2,000–2,168 FPS`**, up to **`2,925 FPS`**) are given in **[docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)**.
+The evaluation uses the standalone script [examples/benchmarks/eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) on all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; LPIPS with pretrained AlexNet; training and evaluation run in separate processes), with 70 runs per library and **140 runs** in total. Over all 70 30k-step runs (including native NaN-fixed `gsplat` `2dgs_reg`), total pure training time is **`1.34 h` (`80.6 min`), compared with `7.49 h` (`449.3 min`) for `gsplat 1.6.0` (5.58× overall speedup)** (`1.19 h` vs. `6.52 h`, **5.48×** across the 63-run subset). For default 3DGS at 30k steps, training finishes in **`1m02s` (`62.4 s`, 6.40×)** with **33.3% less** peak GPU memory than `gsplat 1.6.0` and **65.7% less** than Inria 3DGS, while 2DGS takes **`1m03s` (7.05×)** unregularized and **`1m19s` (6.35×)** regularized. Per-scene results for all 10 configurations, the `v0.1.1 → … → v0.1.6 → v0.1.7` progression, and 7-scene fused inference benchmarks with `v0.1.7` (**`2,000–2,168 FPS`**, up to **`2,925 FPS`**) are given in **[docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)**.
 
 #### 3DGS Default (7k & 30k)
 
@@ -190,36 +199,36 @@ The evaluation uses the standalone script [examples/benchmarks/eval_m360.py](htt
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | No Regularization | `inria-30k` *(RTX 4090, hist. JPG)* | 28.73 | 0.860 | 0.148 | 3.73 | 22m16s | — |
 | No Regularization | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.04** | 0.871 | **0.133** | 3.44 | 7m26s *(446.2 s)* | — |
-| **No Regularization** | **`splatax v0.1.7-30k`** *(RTX 5090, PNG)* | 29.00 | **0.873** | 0.134 | **2.56** *(-25.6%)* | **1m07s *(6.69×)*** | **0.87** |
+| **No Regularization** | **`splatax v0.1.8-30k`** *(RTX 5090, PNG)* | 28.97 | 0.871 | 0.137 | **2.29** *(-33.5%)* | **1m03s *(7.05×)*** | **0.89** |
 | Normal + Distortion Reg | `inria-30k` *(RTX 4090, hist. JPG)* | 28.05 | 0.848 | 0.186 | 3.76 | 22m06s | — |
 | Normal + Distortion Reg | `gsplat 1.6.0-30k` *(RTX 5090, PNG)*\* | 28.03\* | 0.853\* | 0.174\* | 3.49\* | 8m19s *(499.4 s)*\* | — |
-| **Normal + Distortion Reg** | **`splatax v0.1.7-30k`** *(RTX 5090, PNG)* | **28.70** | **0.870** | **0.138** | **2.75** *(-21.3%)* | **1m16s *(6.56×)*** | **0.87** |
+| **Normal + Distortion Reg** | **`splatax v0.1.8-30k`** *(RTX 5090, PNG)* | **28.14** | **0.855** | **0.172** | **2.44** *(-30.1%)* | **1m19s *(6.35×)*** | **1.02** |
 
 > \* As released, `gsplat 1.6.0` with `--normal_loss --dist_loss` diverges on all 7 scenes (`5.70–11.41 dB`) because the backward pass of its fused C++ depth-to-normal operator returns NaN for zero-length normals. The row shows a native rebuild with a 1-line C++ NaN fix in `gsplat/cuda/csrc/Rendering.cpp` (`sqrt(sum.clamp_min(1e-24))`, preserving identical forward values with zero extra passes), so the training times are directly comparable (see the [Mip-NeRF 360 evaluation](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)).
 
 ### End-to-End `Trainer` Step Time (1280×720, Same RTX 5090)
 
-| Mode & Scene | Step | `gsplat 1.6.0` (`med`) | Pallas v0.1.3 (`min / med`) | CuTe v0.1.3 (`med`) | Speedup |
+| Mode & Scene | Step | `gsplat 1.6.0` (`med`) | Pallas v0.1.8 (`min / med`) | CuTe v0.1.8 (`med`) | Speedup |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `2dgs` (100k Gaussians) | `step=6` (SH0)\* | `8.571 ms` (117/s) | **`2.040 / 2.111 ms`** (474/s) | `3.120 ms` (321/s) | **4.06×** |
-| `2dgs` (100k Gaussians) | `step=3001` (SH3) | `8.559 ms` (117/s) | **`1.594 / 1.669 ms`** (599/s) | `2.073 ms` (482/s) | **5.13×** |
-| `3dgs` (300k Gaussians) | `step=6` (SH0)\* | `5.295 ms` (189/s) | **`1.641 / 1.708 ms`** (585/s) | `1.943 ms` (515/s) | **3.10×** |
-| `3dgs` (300k Gaussians) | `step=3001` (SH3) | `5.328 ms` (188/s) | **`1.374 / 1.407 ms`** (711/s) | `1.593 ms` (628/s) | **3.79×** |
-| `3dgut / Eval3D` (100k) | `step=6` (SH0)\* | `7.362 ms` (136/s) | **`2.175 / 2.255 ms`** (443/s) | `3.748 ms` (267/s) | **3.26×** |
-| `3dgut / Eval3D` (100k) | `step=3001` (SH3) | `7.379 ms` (136/s) | **`1.622 / 1.679 ms`** (596/s) | `2.278 ms` (439/s) | **4.39×** |
+| `2dgs` (100k Gaussians) | `step=6` (SH0)\* | `8.571 ms` (117/s) | **`1.755 / 1.807 ms`** (553/s) | `2.052 ms` (487/s) | **4.74×** |
+| `2dgs` (100k Gaussians) | `step=3001` (SH3) | `8.559 ms` (117/s) | **`1.341 / 1.378 ms`** (726/s) | `1.616 ms` (619/s) | **6.21×** |
+| `3dgs` (300k Gaussians) | `step=6` (SH0)\* | `5.295 ms` (189/s) | **`1.351 / 1.380 ms`** (724/s) | `1.544 ms` (648/s) | **3.84×** |
+| `3dgs` (300k Gaussians) | `step=3001` (SH3) | `5.328 ms` (188/s) | **`1.144 / 1.179 ms`** (848/s) | `1.344 ms` (744/s) | **4.52×** |
+| `3dgut / Eval3D` (100k) | `step=6` (SH0)\* | `7.362 ms` (136/s) | **`1.938 / 2.004 ms`** (499/s) | `2.747 ms` (364/s) | **3.67×** |
+| `3dgut / Eval3D` (100k) | `step=3001` (SH3) | `7.379 ms` (136/s) | **`1.456 / 1.518 ms`** (659/s) | `2.020 ms` (495/s) | **4.86×** |
 
-> \* At `step=6`, `adam_bias_correction=True` (`t=7`) scales the early effective learning rate by about `0.16×`, so the Gaussians of the synthetic scene shrink more slowly during warm-up and retain more intersections. Relative to `v0.1.2`, Pallas Mosaic GPU improves further on `3dgs step=3001` (`1.461 → 1.407 ms`), `2dgs step=6` (`2.156 → 2.111 ms`), and `3dgut step=6` (`2.375 → 2.255 ms`); `2dgs step=3001` measures `1.669 ms` on the uniform 100k synthetic scene due to exact union/sub-tile culling and Split-K overhead while remaining **5.13×** faster than `gsplat 1.6.0` and dropping from `162.3 s` to `131.4 s` on Mip-NeRF 360.
+> \* At `step=6`, `adam_bias_correction=True` (`t=7`) scales the early effective learning rate by about `0.16×`, so the Gaussians of the synthetic scene shrink more slowly during warm-up and retain more intersections.
 
 ### Core Kernel Microbenchmarks (300k Gaussians, 720p, `4.17M` Pairs, Same RTX 5090)
 
-| Kernel & Workload | `gsplat 1.6.0` | Pallas v0.1.3 | CuTe v0.1.3 | vs `gsplat 1.6` |
+| Kernel & Workload | `gsplat 1.6.0` | Pallas v0.1.8 | CuTe v0.1.8 | vs `gsplat 1.6` |
 | :--- | ---: | ---: | ---: | ---: |
-| `SH3` (`300k`) · fwd / fwd+bwd | **`0.025`** / `0.150 ms` | `0.040` / **`0.124 ms`** | `0.066 / 0.153 ms` | `0.63×` / **1.21×** |
-| `3DGS Rasterizer` (`c=3`) · fwd / fwd+bwd | `0.204 / 1.141 ms` | **`0.134 / 0.378 ms`** | `0.182 / 0.429 ms` | **1.52× / 3.02×** |
-| `3DGS Rasterizer` (`c=4`) · fwd / fwd+bwd | `0.215 / 1.232 ms` | **`0.135 / 0.405 ms`** | `0.185 / 0.455 ms` | **1.60× / 3.04×** |
-| `isect_tiles` (`4.17M` pairs) · med | `0.361 ms` | `0.200 ms` | **`0.194 ms`** | **1.80×** |
-| `Fused L1+SSIM` (`720p`, `f32 / u8`) · med | `0.280 ms` / — | **`0.110 / 0.110 ms`** | `0.118 / 0.112 ms` | **2.53×** |
-| `Fused L1+SSIM` (`1080p`, `f32 / u8`) · med | `0.657 ms` / — | **`0.197 / 0.200 ms`** | `0.214 / 0.203 ms` | **3.34×** |
+| `SH3` (`300k`) · fwd / fwd+bwd | **`0.025`** / `0.150 ms` | `0.046` / **`0.123 ms`** | `0.069 / 0.154 ms` | `0.55×` / **1.21×** |
+| `3DGS Rasterizer` (`c=3`) · fwd / fwd+bwd | `0.204 / 1.141 ms` | **`0.146`** / `0.354 ms` | `0.148` / **`0.344 ms`** | **1.40× / 3.22×** |
+| `3DGS Rasterizer` (`c=4`) · fwd / fwd+bwd | `0.215 / 1.232 ms` | **`0.145 / 0.372 ms`** | `0.150 / 0.376 ms` | **1.48× / 3.32×** |
+| `isect_tiles` (`4.17M` pairs) · med | `0.361 ms` | `0.207 ms` | **`0.203 ms`** | **1.75×** |
+| `Fused L1+SSIM` (`720p`, `f32 / u8`) · med | `0.280 ms` / — | **`0.107 / 0.106 ms`** | `0.119 / 0.112 ms` | **2.63×** |
+| `Fused L1+SSIM` (`1080p`, `f32 / u8`) · med | `0.657 ms` / — | **`0.182 / 0.180 ms`** | `0.201 / 0.198 ms` | **3.61×** |
 
 Training, the reproducible benchmarks, and the built-in profiler are run as follows:
 
@@ -344,23 +353,23 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 
 | Scene & Resolution (RTX 5090) | Backend | `none` (FP16 SH3) | `32b` (32 B/Gaussian) | `16b` (16 B/Gaussian) |
 | :--- | :--- | ---: | ---: | ---: |
-| `300k` · 1280×720 (`ts=16`) | `pallas` | **0.342 ms (2,926 FPS)** | **0.329 ms (3,036 FPS)** | **0.329 ms (3,039 FPS)** |
-| `300k` · 1280×720 (`ts=16`) | `cute` | 0.366 ms (2,731 FPS) | 0.352 ms (2,843 FPS) | 0.359 ms (2,784 FPS) |
+| `300k` · 1280×720 (`ts=16`) | `pallas` | **0.323 ms (3,101 FPS)** | **0.318 ms (3,145 FPS)** | **0.322 ms (3,110 FPS)** |
+| `300k` · 1280×720 (`ts=16`) | `cute` | 0.369 ms (2,713 FPS) | 0.366 ms (2,730 FPS) | 0.367 ms (2,725 FPS) |
 | `300k` · 1280×720 (`ts=16`) | `gsplat 1.6` | 0.347 ms (2,883 FPS) | 0.345 ms (2,899 FPS) | 0.342 ms (2,925 FPS) |
-| `300k` · 1920×1080 (`ts=16`) | `pallas` | 0.471 ms (2,124 FPS) | 0.456 ms (2,191 FPS) | 0.454 ms (2,202 FPS) |
-| `300k` · 1920×1080 (`ts=16`) | `cute` | 0.514 ms (1,947 FPS) | 0.497 ms (2,011 FPS) | 0.494 ms (2,025 FPS) |
+| `300k` · 1920×1080 (`ts=16`) | `pallas` | 0.464 ms (2,156 FPS) | 0.460 ms (2,175 FPS) | 0.449 ms (2,229 FPS) |
+| `300k` · 1920×1080 (`ts=16`) | `cute` | 0.549 ms (1,822 FPS) | 0.538 ms (1,859 FPS) | 0.540 ms (1,853 FPS) |
 | `300k` · 1920×1080 (`ts=16`) | `gsplat 1.6` | **0.395 ms (2,529 FPS)** | **0.393 ms (2,547 FPS)** | **0.391 ms (2,558 FPS)** |
-| `1M` · 1280×720 (`ts=16`) | `pallas` | **0.622 ms (1,607 FPS)** | **0.597 ms (1,676 FPS)** | **0.588 ms (1,702 FPS)** |
-| `1M` · 1280×720 (`ts=16`) | `cute` | 0.640 ms (1,562 FPS) | 0.604 ms (1,657 FPS) | 0.597 ms (1,675 FPS) |
+| `1M` · 1280×720 (`ts=16`) | `pallas` | **0.666 ms (1,502 FPS)** | **0.637 ms (1,570 FPS)** | **0.622 ms (1,607 FPS)** |
+| `1M` · 1280×720 (`ts=16`) | `cute` | 0.735 ms (1,361 FPS) | 0.700 ms (1,429 FPS) | 0.690 ms (1,450 FPS) |
 | `1M` · 1280×720 (`ts=16`) | `gsplat 1.6` | 0.817 ms (1,224 FPS) | 0.783 ms (1,277 FPS) | 0.763 ms (1,311 FPS) |
-| `1M` · 1280×720 (`ts=8`) | `pallas` | **0.617 ms (1,622 FPS)** | 0.581 ms (1,721 FPS) | 0.574 ms (1,741 FPS) |
-| `1M` · 1280×720 (`ts=8`) | `cute` | 0.629 ms (1,590 FPS) | 0.594 ms (1,683 FPS) | 0.582 ms (1,718 FPS) |
-| `1M` · 1280×720 (`ts=8`) | `gsplat 1.6` | 0.626 ms (1,598 FPS) | **0.580 ms (1,726 FPS)** | **0.557 ms (1,794 FPS)** |
-| `1M` · 1920×1080 (`ts=8`) | `pallas` | 0.926 ms (1,080 FPS) | 0.900 ms (1,111 FPS) | 0.889 ms (1,125 FPS) |
-| `1M` · 1920×1080 (`ts=8`) | `cute` | 1.037 ms (964 FPS) | 1.031 ms (970 FPS) | 0.992 ms (1,008 FPS) |
+| `1M` · 1280×720 (`ts=8`) | `pallas` | 0.662 ms (1,511 FPS) | 0.637 ms (1,569 FPS) | 0.623 ms (1,606 FPS) |
+| `1M` · 1280×720 (`ts=8`) | `cute` | 0.719 ms (1,391 FPS) | 0.693 ms (1,442 FPS) | 0.683 ms (1,464 FPS) |
+| `1M` · 1280×720 (`ts=8`) | `gsplat 1.6` | **0.626 ms (1,598 FPS)** | **0.580 ms (1,726 FPS)** | **0.557 ms (1,794 FPS)** |
+| `1M` · 1920×1080 (`ts=8`) | `pallas` | 0.970 ms (1,031 FPS) | 0.955 ms (1,047 FPS) | 0.955 ms (1,047 FPS) |
+| `1M` · 1920×1080 (`ts=8`) | `cute` | 1.248 ms (802 FPS) | 1.235 ms (809 FPS) | 1.218 ms (821 FPS) |
 | `1M` · 1920×1080 (`ts=8`) | `gsplat 1.6` | **0.898 ms (1,114 FPS)** | **0.856 ms (1,168 FPS)** | **0.843 ms (1,186 FPS)** |
 
-> Results for all 8 resolution / `tile_size` combinations (including `1M@1080p` `ts=16`, where Pallas reaches `1,018–1,069 FPS` and leads `gsplat 1.6.0` on all three tiers), together with the `gsplat 1.6.0` `rasterization()` baseline (`269 FPS` at `1M@1080p`; `splatax` `ts=8` is up to **4.19×** faster), are given in [docs/source_en/tests/profile.rst](https://github.com/imgengineer/splatax/blob/main/docs/source_en/tests/profile.rst).
+> Results for all 8 resolution / `tile_size` combinations (including `1M@1080p` `ts=16`, where Pallas reaches `1,005–1,056 FPS` and leads `gsplat 1.6.0` on all three tiers), together with the `gsplat 1.6.0` `rasterization()` baseline (`269 FPS` at `1M@1080p`; `splatax` `ts=8` is up to **3.90×** faster), are given in [docs/source_en/tests/profile.rst](https://github.com/imgengineer/splatax/blob/main/docs/source_en/tests/profile.rst).
 
 ## Architecture & Testing
 
@@ -376,10 +385,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # Install the full test dependencies (CuTe and cross-backend comparisons need the cute extra)
 uv sync --extra cute --group dev
 
-# Full test suite (483 tests, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
+# Full test suite (629 tests, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU test subset (244 tests, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; the 21 GPU kernel regression tests among them are skipped automatically on CPU)
+# CPU test subset (323 tests, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 23 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # Statement and branch coverage of the full test suite (the same options apply to the CPU test subset)
@@ -389,7 +398,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-b
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
 
-Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. For `v0.1.7.1`, the full test suite (483 tests) passes on an RTX 5090 with a total coverage of 87.35% (statements 89.20%, branches 77.67%), and the CPU test subset (244 tests: 223 passed, 21 skipped automatically on CPU) reaches a total of 32.78% (statements 32.47%, branches 34.43%). The gap comes mainly from `splatax.pallas` and `splatax.kernels`: these two packages hold about 65.3% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.
+Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. For `v0.1.8`, the full test suite (629 tests: 627 passed, 2 skipped) passes on an RTX 5090 with a total coverage of 89.66% (statements 91.53%, branches 79.90%), and the CPU test subset (323 tests: 300 passed, 23 skipped automatically on CPU) reaches a total of 33.59% (statements 33.19%, branches 35.72%). The gap comes mainly from `splatax.pallas` and `splatax.kernels`: these two packages hold about 65.0% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.
 
 ## Documentation, Contributing & License
 

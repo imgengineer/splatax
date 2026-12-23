@@ -83,7 +83,7 @@ GitHub Actions 会自动验证 ``uv lock --check``、``uv build`` 产物完整�
 
 .. code-block:: bash
 
-   git archive --format=tar.gz --prefix=splatax-0.1.7.1/ v0.1.7.1 -o splatax-0.1.7.1.tar.gz
+   git archive --format=tar.gz --prefix=splatax-0.1.8/ v0.1.8 -o splatax-0.1.8.tar.gz
 
 引用方式
 --------

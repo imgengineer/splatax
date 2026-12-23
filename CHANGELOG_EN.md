@@ -8,9 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-22
+
 ### Changed
-- **2DGS densification statistic**: The `default` strategy now densifies 2DGS scenes with the screen-space gradient that gsplat 1.6.0 uses. The previous one was larger, so training added more Gaussians. On Mip-NeRF 360, `2dgs_noreg` now ends with 1.86M Gaussians on average instead of 2.14M (gsplat: 1.85M), and its mean PSNR is 28.95 dB instead of 29.00 dB (gsplat: 29.04 dB).
-- **2DGS normal consistency loss**: Its gradient now also reaches the depth map, as in the official 2DGS implementation and gsplat. Before, it only reached the rendered normals. The depth normals come from the expected depth, as in the official implementation. The new `TrainConfig.normal_loss_depth="accumulated"` uses the accumulated depth, as gsplat does. The `2dgs_reg` configuration of `eval_m360.py` uses it and now reaches a mean PSNR of 28.09 dB instead of 28.70 dB (gsplat: 28.03 dB).
+- **2DGS densification statistic**: The `default` strategy now densifies 2DGS scenes with the screen-space gradient that gsplat 1.6.0 uses. The previous one was larger, so training added more Gaussians. On Mip-NeRF 360, `2dgs_noreg` now ends with 1.85M Gaussians on average instead of 2.14M (gsplat: 1.85M), and its mean PSNR is 28.97 dB instead of 29.00 dB (gsplat: 29.04 dB).
+- **2DGS normal consistency loss**: Its gradient now also reaches the depth map, as in the official 2DGS implementation and gsplat. Before, it only reached the rendered normals. The depth normals come from the expected depth, as in the official implementation. The new `TrainConfig.normal_loss_depth="accumulated"` uses the accumulated depth, as gsplat does. The `2dgs_reg` configuration of `eval_m360.py` uses it and now reaches a mean PSNR of 28.14 dB instead of 28.70 dB (gsplat: 28.03 dB).
 - **Defaults of `splatax-train` and `examples/simple_trainer.py`**:
   - `--strategy mcmc` uses the settings of 3DGS-MCMC: initial opacity 0.5, initial scale factor 0.1, and weights of 0.01 for the opacity and scale regularization. It used those of the `default` strategy before. PSNR rises from 32.44 to 33.32 dB on Room and from 29.52 to 29.99 dB on Counter.
   - The learning rate of the positions decays to 1.6e-6, as in gsplat. It was constant without `--means-lr-final`. With `--strategy default`, PSNR rises from 31.44 to 32.22 dB on Room and from 28.55 to 29.56 dB on Counter, with a third fewer Gaussians. (All four at `--factor 4` after 30k steps. `TrainConfig` itself keeps its defaults.)
@@ -47,7 +49,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Timestamps that do not fit into int32 raise an error unless x64 is enabled, and pose interpolation subtracts timestamps before converting them to float32.
   - `export_splats` failed on empty scenes, and `splatax.distributed` accepted row splits that lose rows.
 
-### Documentation
+### Documentation & Benchmarks
+- The 2DGS rows of the evaluation page and the READMEs come from 14 new runs with `v0.1.8`. The 3DGS rows are still those of `v0.1.7`, because the GPU kernels of 3DGS have not changed.
+- All microbenchmarks were measured again with `v0.1.8`. The READMEs, the profiling page, and the large-scene page still showed those of `v0.1.3`.
+- The documentation still gave the cost of `deterministic=True` in `v0.1.2`, about 8% per training step. In `v0.1.8` it is about 29%.
+- The notes on `v0.1.6` said that its compaction thresholds were lowered to 131,072. They are 1,000,000 in every release, so the statement was removed.
 - Three examples (custom strategies, image fitting, NCore) failed because they lacked `packed=False`. The LiDAR example of the NCore page now renders `RGB-Ed`, the distance along the ray, which its loss expects.
 - The commands that resume `examples/simple_trainer.py` and view a normalized model are complete.
 
@@ -98,7 +104,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Performance
 - **Blackwell G4 kernel work merged from the `g4` branch** (`4a6e46e`, `6980f69`, merge `daa0d6f`):
-  - Lowered `_COMPACT_DEPTH_MIN` / `_COMPACT_VIS_IDS_MIN` from 1M to 131,072 so that 128k–524k buckets keep a single CUDA graph, inline 3×3 bitmasks, visible-only AoS packing, and inline SH3.
   - Replaced the 4-stage XLA tile reduction of the fused loss with a deterministic single-CTA `_fixed_order_sum_pallas` (about 5 μs instead of 16 μs).
   - 3DGS forward rasterizer: branchless Horner form, single-instruction `minnumf`, and a shared `fac = α·T` for `T − fac` (48 registers, no spills). 3DGS/Eval3D: split tile emitter, persistent radix sort, rotated gradient layout, parallel cooperative tile writes and prefix scans, stable LPT scheduling, conservative sub-tile culling, and a streamlined masked SH3 path.
   - 2DGS: closed-form `_analytic_inv_4x4` instead of `jnp.linalg.inv(viewmats)` (no cuSOLVER launches, single CUDA graph) and a Mosaic GPU `depth_to_normal_pallas` with an exact custom VJP.

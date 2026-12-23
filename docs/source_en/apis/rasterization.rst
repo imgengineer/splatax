@@ -135,9 +135,9 @@ the pure JAX backend on CPU. Its scope is as follows:
   channels per call; :func:`rasterization` splits wider features into chunks of 8 channels.
 
 For C channels, the mode needs (8 + C) × 4 bytes of additional GPU memory per tile-Gaussian
-intersection, 44 bytes for RGB, and 8 bytes more with ``absgrad=True``. In a training step with
-300,000 Gaussians at 1280×720 on an RTX 5090, it adds about 8% of GPU time (1.30 ms to 1.41 ms
-per step).
+intersection, 44 bytes for RGB, and 8 bytes more with ``absgrad=True``. On an RTX 5090, it adds
+about 29% to a training step with 300,000 Gaussians at 1280×720 (1.14 ms to 1.47 ms). Training
+Garden of Mip-NeRF 360 for 30k steps takes 172.8 s instead of 89.3 s.
 
 :class:`splatax.training.TrainConfig` exposes the mode as ``deterministic=True``. Training with
 it covers camera pose optimization (``pose_opt``), the PPISP post-processing module,

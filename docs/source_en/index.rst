@@ -35,20 +35,20 @@ and is compatible with ``gsplat 1.6.0``. Key features:
   ``SPLATAX_BACKEND=auto|pallas|cute|jax`` environment variable.
 
 * **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
-  30k steps, lossless PNG), ``splatax v0.1.7`` (Pallas backend, default warm compilation
-  cache) trains **5.57× faster overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam;
-  **1.34 h vs. 7.49 h** across all 70 runs; **1.20 h vs. 6.52 h** / **5.45×** across the 63-run
+  30k steps, lossless PNG), ``splatax v0.1.8`` (Pallas backend, default warm compilation
+  cache) trains **5.58× faster overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam;
+  **1.34 h vs. 7.49 h** across all 70 runs; **1.19 h vs. 6.52 h** / **5.48×** across the 63-run
   subset). The default 3DGS configuration reaches **29.21 dB PSNR / 0.878 SSIM** in **1m02s**
   (**6.40×**) at **3.07 GB** peak VRAM (**33.3% less** than ``gsplat 1.6.0``'s 4.61 GB, **65.7%
-  less** than Inria 3DGS's 8.95 GB), 2DGS drops to **1m07s** (**6.69×**) unregularized and
-  **1m16s** (**6.56×**, **28.70 dB**) regularized, and ``mcmc (3M)`` reaches **29.97 dB / 0.894
+  less** than Inria 3DGS's 8.95 GB), 2DGS takes **1m03s** (**7.05×**) unregularized and
+  **1m19s** (**6.35×**, **28.14 dB**) regularized, and ``mcmc (3M)`` reaches **29.97 dB / 0.894
   SSIM**. See :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
 
 * **Zero-Unpack Compressed Inference (2,000–2,168 FPS 7-Scene Mean)**: ``GaussianInferenceScene`` and
   ``GaussianInferenceRenderer`` decode FP16 / ``32b`` / ``16b`` YCoCg SH3 bitstreams
   directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL. Across all 7 real
   Mip-NeRF 360 30k checkpoints on RTX 5090, Pallas exceeds **2,000 FPS** across all 6
-  configurations (**2,000–2,168 FPS** mean; up to **2,925 FPS** on ``bonsai``; **1.23×–1.42×**
+  configurations with ``v0.1.7`` (**2,000–2,168 FPS** mean; up to **2,925 FPS** on ``bonsai``; **1.23×–1.42×**
   faster than CuTe). See :doc:`tests/eval`, :doc:`examples/large_scale`, and :doc:`tests/profile`.
 
 * **Sensor & Modality Coverage**: Supports **3DGS** (:cite:p:`kerbl3Dgaussians`),

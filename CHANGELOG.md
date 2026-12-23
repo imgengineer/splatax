@@ -8,9 +8,11 @@
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-22
+
 ### 变更
-- **2DGS 致密化统计量**：`default` 策略对 2DGS 场景改用 gsplat 1.6.0 的屏幕空间梯度。原来的统计量偏大，训练会多生成高斯。在 Mip-NeRF 360 上，`2dgs_noreg` 的平均高斯数由 214 万降为 186 万（gsplat：185 万），平均 PSNR 由 29.00 dB 变为 28.95 dB（gsplat：29.04 dB）。
-- **2DGS 法线一致性损失**：梯度现在也传到深度图，与 2DGS 官方实现和 gsplat 一致；此前只传到渲染法线。深度法线由期望深度计算，与官方实现一致；新增的 `TrainConfig.normal_loss_depth="accumulated"` 改用累积深度，与 gsplat 一致。`eval_m360.py` 的 `2dgs_reg` 配置使用后者，平均 PSNR 由 28.70 dB 变为 28.09 dB（gsplat：28.03 dB）。
+- **2DGS 致密化统计量**：`default` 策略对 2DGS 场景改用 gsplat 1.6.0 的屏幕空间梯度。原来的统计量偏大，训练会多生成高斯。在 Mip-NeRF 360 上，`2dgs_noreg` 的平均高斯数由 214 万降为 185 万（gsplat：185 万），平均 PSNR 由 29.00 dB 变为 28.97 dB（gsplat：29.04 dB）。
+- **2DGS 法线一致性损失**：梯度现在也传到深度图，与 2DGS 官方实现和 gsplat 一致；此前只传到渲染法线。深度法线由期望深度计算，与官方实现一致；新增的 `TrainConfig.normal_loss_depth="accumulated"` 改用累积深度，与 gsplat 一致。`eval_m360.py` 的 `2dgs_reg` 配置使用后者，平均 PSNR 由 28.70 dB 变为 28.14 dB（gsplat：28.03 dB）。
 - **`splatax-train` 与 `examples/simple_trainer.py` 的默认值**：
   - `--strategy mcmc` 采用 3DGS-MCMC 的设置：初始不透明度 0.5、初始尺度系数 0.1、不透明度与尺度正则权重 0.01。此前用的是 `default` 策略的设置。PSNR 在 Room 上由 32.44 升至 33.32 dB，在 Counter 上由 29.52 升至 29.99 dB。
   - 位置学习率衰减到 1.6e-6，与 gsplat 一致；此前不写 `--means-lr-final` 就保持恒定。使用 `--strategy default` 时，PSNR 在 Room 上由 31.44 升至 32.22 dB，在 Counter 上由 28.55 升至 29.56 dB，高斯数减少约三分之一。（以上四组均为 `--factor 4`、30k 步。`TrainConfig` 本身的默认值不变。）
@@ -47,7 +49,11 @@
   - 超出 int32 的时间戳在未开启 x64 时报错；位姿插值先求时间差，再转换为 float32。
   - `export_splats` 在空场景上报错；`splatax.distributed` 接受会丢失行的划分。
 
-### 文档
+### 文档与评测
+- 评测页与 README 的 2DGS 各行换成 `v0.1.8` 的 14 次新运行。3DGS 的 GPU 核函数没有变化，因此 3DGS 各行仍为 `v0.1.7` 的结果。
+- 全部微基准用 `v0.1.8` 重新测量。README、性能剖析页与大场景示例页此前仍是 `v0.1.3` 的数字。
+- 文档中 `deterministic=True` 的开销此前仍是 `v0.1.2` 的数字（每个训练步约 8%），`v0.1.8` 约为 29%。
+- `v0.1.6` 的说明称紧凑化阈值降到了 131,072，实际上每个版本都是 1,000,000，已删去这一说法。
 - 三段示例（自定义策略、图像拟合、NCore）因缺少 `packed=False` 而报错。NCore 页的 LiDAR 示例改为渲染 `RGB-Ed`，即沿光线的距离，与其损失函数的要求一致。
 - 补全了 `examples/simple_trainer.py` 的续训命令与查看归一化模型的命令。
 
@@ -98,7 +104,6 @@
 
 ### 性能优化
 - **合并 `g4` 分支的 Blackwell G4 核函数优化**（`4a6e46e`、`6980f69`，合并提交 `daa0d6f`）：
-  - 将 `_COMPACT_DEPTH_MIN` / `_COMPACT_VIS_IDS_MIN` 由 1M 降至 131,072，使 128k–524k 容量桶也保持单个 CUDA Graph、内联 3×3 位掩码、仅可见 AoS 打包与内联 SH3。
   - 以确定性的单 CTA `_fixed_order_sum_pallas` 取代融合损失中的 4 级 XLA 瓦片归约（约 5 μs，原约 16 μs）。
   - 3DGS 前向光栅化：无分支 Horner 形式、单指令 `minnumf`，`T − fac` 复用 `fac = α·T`（48 寄存器，无溢出）。3DGS/Eval3D：拆分的瓦片发射、持久化基数排序、轮转梯度布局、并行的协作瓦片写入与前缀扫描、稳定的 LPT 调度、保守的子瓦片裁剪，以及精简的带掩码 SH3 路径。
   - 2DGS：以闭式 `_analytic_inv_4x4` 取代 `jnp.linalg.inv(viewmats)`（不再调用 cuSOLVER，保持单个 CUDA Graph），新增带精确 custom VJP 的 Mosaic GPU `depth_to_normal_pallas`。
