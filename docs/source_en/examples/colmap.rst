@@ -13,8 +13,8 @@ Quick Training with ``splatax-train``
 
 ``splatax-train`` runs the full compiled :class:`splatax.training.Trainer` with fused
 6-tensor :class:`SelectiveAdam`, exponential ``means_lr`` decay (to ``1.6e-6``, see
-``--means-lr-final``), and 4-worker Grain streaming. Capacity bucketing (``--use-bucketing``) and
-Orbax checkpoints (``--checkpoint-dir``) are optional:
+``--means-lr-final``), capacity bucketing, and 4-worker Grain streaming. Orbax checkpoints
+(``--checkpoint-dir``) are optional:
 
 .. code-block:: bash
 
@@ -123,12 +123,18 @@ workers** that stream and decode images without caching them in Host RAM or GPU 
 Reducing JIT compilation during densification
 ---------------------------------------------
 
-``splatax-train --use-bucketing`` rounds the Gaussian count up to geometric capacity buckets.
-``examples/benchmarks/eval_m360.py`` already enables this by default. For scenes expected to
-grow to several million Gaussians, both commands accept ``--bucket-step 1048576`` (implies
-bucketing), equivalent to ``TrainConfig(use_bucketing=True, bucket_step=1 << 20)``.
-Larger fixed steps reduce recompilation but increase padding and VRAM usage. Prefer geometric
-buckets for small scenes or tight memory budgets.
+``splatax-train`` and ``examples/benchmarks/eval_m360.py`` round the Gaussian count up to
+geometric capacity buckets and compile the training step again only when the capacity changes.
+``splatax-train --no-use-bucketing`` turns this off, and every change of the Gaussian count then
+needs a new compilation. Without a compilation cache, compiling takes 209 s of the first 15,000
+steps on Room (``--factor 4``), and 21 s with bucketing. Turning bucketing off does not save memory:
+at 2.1M Gaussians on Garden (``--factor 4``), training reaches a peak of 3.29 GiB, and 2.67 GiB
+with bucketing (both without the LPIPS network).
+
+For scenes expected to grow to several million Gaussians, both commands accept
+``--bucket-step 1048576``. Larger fixed steps reduce recompilation but increase padding and VRAM
+usage. Prefer geometric buckets for small scenes or tight memory budgets. From Python, bucketing is
+off by default. ``TrainConfig(use_bucketing=True)`` enables it, and ``bucket_step`` sets the step.
 
 ``splatax-train`` and ``examples/benchmarks/eval_m360.py`` keep the JAX persistent compilation
 cache in ``~/.cache/splatax/jax`` (``$XDG_CACHE_HOME/splatax/jax``), so repeated runs on the same
@@ -190,20 +196,20 @@ counts unchanged) and are exposed uniformly on ``TrainConfig``, ``splatax-train`
   ``grad2d / count``), ``--post-prune-every`` (default ``0``, disabled),
   ``--post-prune-stop-iter`` (default ``0``; must be ``> 0`` when pruning is enabled, typically
   ``24000``), and ``--post-prune-opa`` (default ``0.015``). Requires ``--strategy default`` and
-  ``--use-bucketing`` (bucketing is already enabled in ``eval_m360.py``).
+  bucketing (``use_bucketing=True`` in Python).
 
 .. code-block:: bash
 
    # Recommended balanced recipe (bfloat16_row + multi-resolution schedule + light post-pruning)
    uv run splatax-train /path/to/360_v2/garden --factor 4 --normalize --test-every 8 \
-     --use-bucketing --shN-moment-dtype bfloat16_row \
+     --shN-moment-dtype bfloat16_row \
      --resolution-schedule 4000:4,10000:2 \
      --post-prune-every 3000 --post-prune-stop-iter 24000 --post-prune-opa 0.015 \
      --output results/garden_fast/splats.ply
 
    # Tightest VRAM with 70% exact shN sparsity (switch to rmsprop_row + 2.5M Gaussian cap)
    uv run splatax-train /path/to/360_v2/bicycle --factor 4 --normalize --test-every 8 \
-     --use-bucketing --shN-moment-dtype rmsprop_row --shn-active-ratio 0.30 \
+     --shN-moment-dtype rmsprop_row --shn-active-ratio 0.30 \
      --resolution-schedule 4000:4,10000:2 --grow-budget-max 2500000 \
      --post-prune-every 3000 --post-prune-stop-iter 24000 \
      --output results/bicycle_compact/splats.ply

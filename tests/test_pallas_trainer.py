@@ -555,11 +555,11 @@ def test_trainer_persistent_bucket_lazy_sync_and_mutation():
     flush_calls = 0
     orig_flush = trainer._flush_bucket
 
-    def _counted_flush():
+    def _counted_flush(**kwargs):
         nonlocal flush_calls
         if trainer._bucket_dirty and not trainer._syncing_bucket:
             flush_calls += 1
-        orig_flush()
+        orig_flush(**kwargs)
 
     trainer._flush_bucket = _counted_flush  # type: ignore[method-assign]
 

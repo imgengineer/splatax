@@ -50,7 +50,7 @@ def evaluate_trainer(
     """Evaluate rendered novel views on ``val_frames`` using PSNR, SSIM, and LPIPS."""
     if not val_frames:
         raise ValueError("val_frames must be non-empty")
-    self._flush_bucket()
+    self._flush_and_drop_bucket()
     deg = self.cfg.sh_degree if sh_degree is None else int(sh_degree)
     do_cc = self.cfg.eval_color_correct if color_correct is None else bool(color_correct)
     if lpips_fn is not None:
@@ -234,7 +234,7 @@ def save_trainer_checkpoint(
     overwrite: bool = True,
 ) -> Path:
     """Persist full training state (splats, moments, strategy, aux modules) via Orbax."""
-    self._flush_bucket()
+    self._flush_and_drop_bucket()
     aux_state: dict[str, Any] = {}
     if not self.scene._is_trivial_topology():
         aux_state["scene"] = {"params": {"component_index": self.scene.component_index}}
@@ -436,7 +436,7 @@ def export_trainer(
     must include ``sh0`` and ``shN``. The encoding is done by
     :func:`~splatax.export_splats`, which omits Gaussians with non-finite values.
     """
-    self._flush_bucket()
+    self._flush_and_drop_bucket()
     s = self.scene.splats
     shn_exp = s["shN"].get_value()
     if self._shn_v_thr >= 0.0 and "shN" in self.optimizers:

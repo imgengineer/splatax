@@ -136,7 +136,9 @@ def prepare_step_state(
             )
             return state, None, param_ids
 
-    state, rng = _state_from_scene(trainer, cap, n, update_default_stats, need_radii_stat, is_mcmc)
+    state, rng = _state_from_scene(
+        trainer, cap, n, param_ids, update_default_stats, need_radii_stat, is_mcmc
+    )
     return state, rng, param_ids
 
 
@@ -144,6 +146,7 @@ def _state_from_scene(
     trainer: Any,
     cap: int,
     n: int,
+    param_ids: dict[str, int],
     update_default_stats: bool,
     need_radii_stat: bool,
     is_mcmc: bool,
@@ -193,10 +196,24 @@ def _state_from_scene(
         mcmc_rng_in = jax.random.key(0) if cur_rng is None else cur_rng
 
     if is_bucketed:
-        params_in, m_in, v_in = trainer._pad_splats_and_moments(
-            raw_params, exp_avgs, exp_avg_sqs, cap - n
+        dev_p = _array_device(raw_params["means"]) if "means" in raw_params else None
+        # The device never holds the model twice: the arrays of the scene are freed before the
+        # padded ones are allocated. The bucket keeps the values if that fails.
+        params_in, m_in, v_in = jax.tree.map(np.asarray, (raw_params, exp_avgs, exp_avg_sqs))
+        del raw_params, exp_avgs, exp_avg_sqs
+        state = StepState(params_in, m_in, v_in, grad2d_in, count_in, radii_in)
+        _set_bucket(
+            trainer,
+            state,
+            mcmc_rng_in,
+            n,
+            param_ids,
+            update_default_stats,
+            need_radii_stat,
+            is_mcmc,
         )
-        dev_p = _array_device(params_in["means"]) if "means" in params_in else None
+        trainer._release_synced_arrays(update_default_stats, need_radii_stat)
+        trainer._pad_splats_and_moments(params_in, m_in, v_in, cap - n, dev_p)
         if update_default_stats:
             grad2d_in = _put_on_device(trainer._pad_zeros_host(np.asarray(grad2d_in), cap), dev_p)
             count_in = _put_on_device(trainer._pad_zeros_host(np.asarray(count_in), cap), dev_p)
@@ -210,6 +227,9 @@ def _state_from_scene(
             radii_in = jax.device_put(radii_in, dev_p)
         if is_mcmc and mcmc_rng_in is not None and dev_p is not None:
             mcmc_rng_in = jax.device_put(mcmc_rng_in, dev_p)
+        trainer._bucket.update(
+            cap=cap, grad2d=grad2d_in, count=count_in, radii=radii_in, mcmc_rng_key=mcmc_rng_in
+        )
     else:
         # Copy any un-owned external param array once so donate_argnums never
         # frees a caller-retained input buffer (e.g. pts passed to init).
@@ -223,6 +243,34 @@ def _state_from_scene(
     return StepState(params_in, m_in, v_in, grad2d_in, count_in, radii_in), mcmc_rng_in
 
 
+def _set_bucket(
+    trainer: Any,
+    state: StepState,
+    mcmc_rng_key: Array | None,
+    n: int,
+    param_ids: dict[str, int],
+    update_default_stats: bool,
+    need_radii_stat: bool,
+    is_mcmc: bool,
+) -> None:
+    trainer._bucket = {
+        "n": n,
+        "cap": int(state.params["means"].shape[0]),
+        "update_default_stats": update_default_stats,
+        "need_radii_stat": need_radii_stat,
+        "has_mcmc_rng": is_mcmc,
+        "mcmc_rng_key": mcmc_rng_key,
+        "param_ids": param_ids,
+        "params": state.params,
+        "exp_avgs": state.exp_avgs,
+        "exp_avg_sqs": state.exp_avg_sqs,
+        "grad2d": state.grad2d,
+        "count": state.count,
+        "radii": state.radii,
+    }
+    trainer._bucket_dirty = True
+
+
 def publish_step_state(
     trainer: Any, spec: StepSpec, result: StepOutput, n: int, param_ids: dict[str, int]
 ) -> None:
@@ -230,22 +278,16 @@ def publish_step_state(
     state = result.state
     if spec.is_bucketed:
         was_synced = not trainer._bucket_dirty
-        trainer._bucket = {
-            "n": n,
-            "cap": spec.cap,
-            "update_default_stats": spec.update_default_stats,
-            "need_radii_stat": spec.need_radii_stat,
-            "has_mcmc_rng": spec.mcmc_noise is not None,
-            "mcmc_rng_key": result.mcmc_rng_key,
-            "param_ids": param_ids,
-            "params": state.params,
-            "exp_avgs": state.exp_avgs,
-            "exp_avg_sqs": state.exp_avg_sqs,
-            "grad2d": state.grad2d,
-            "count": state.count,
-            "radii": state.radii,
-        }
-        trainer._bucket_dirty = True
+        _set_bucket(
+            trainer,
+            state,
+            result.mcmc_rng_key,
+            n,
+            param_ids,
+            spec.update_default_stats,
+            spec.need_radii_stat,
+            spec.mcmc_noise is not None,
+        )
         trainer._owned_params = {}
         if was_synced:
             trainer._release_synced_arrays(spec.update_default_stats, spec.need_radii_stat)

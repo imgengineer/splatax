@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `Trainer` raises an error for `antialiased=True` with `mode="2dgs"` or `mode="3dgut"`, as `splatax-train` already does. In 2DGS, the option had no effect. In 3DGUT, the first training step failed.
 - `--absgrad` in `examples/simple_trainer.py` and `examples/simple_trainer_2dgs.py` raises the gradient threshold of the densification from 0.0002 to 0.0006, as in `splatax-train`.
 - `examples/simple_trainer_2dgs.py` undistorts the images of cameras with lens distortion, as gsplat does. The distortion used to be ignored.
+- `splatax-train` uses capacity buckets by default, so most changes of the number of Gaussians no longer need a new compilation. Without a compilation cache, compiling takes 21 s instead of 209 s in the first 15,000 steps on Room (`--factor 4`). `--no-use-bucketing` restores the old behavior. The default of `TrainConfig.use_bucketing` is still `False`.
 
 ### Added
 - `examples/dynamic_surgical_trainer.py` prints the PSNR of the frames that are left out of the training. `--save_ckpt` saves the trained model, `--save_gif` renders all frames, and `--init_max_points` sets the number of initial Gaussians, which was always 512.
@@ -25,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Two examples trained without compilation. On an RTX 5090, a step of `examples/simple_trainer_2dgs.py` now takes 10 ms instead of 770 ms on Room (`images_4`). The two stages of `examples/dynamic_surgical_trainer.py` take 10 and 16 ms per step instead of 600 and 1,020 ms with 50,000 Gaussians at 640×512.
 - `examples/dynamic_surgical_trainer.py` limits the depth of the initial Gaussians as gsplat does, so that outliers in the stereo depth no longer stretch the scene.
 - `examples/simple_viewer.py` rendered all the time, even if nothing changed, and ended when a frame could not be rendered. It now renders after changes only and shows the error.
+- With capacity buckets, `Trainer` held the model twice in GPU memory while evaluating, saving a checkpoint, or exporting, and in the first step of a resumed run. This could run out of memory with many Gaussians. It now holds one copy. With 2.1M Gaussians on Garden (`--factor 4`), 1.79 GiB are in use while saving a checkpoint instead of 3.33 GiB. The peak of the whole run is 2.67 GiB, and 3.29 GiB without buckets.
 
 ## [0.1.9] - 2026-12-23
 

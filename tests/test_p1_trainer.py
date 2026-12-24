@@ -532,6 +532,37 @@ def test_error_after_donation_keeps_completed_step(monkeypatch):
     assert tr.train_step(2, vm, ks, target)["num_gaussians"] == 12
 
 
+@pytest.mark.parametrize("failing", ["first step", "evaluation"])
+def test_failed_upload_keeps_the_model(monkeypatch, failing):
+    """The model survives if there is no device memory for the arrays that replace the others."""
+    pts, cols, scales, quats, *batch = _make_trainer_inputs(n=12)
+    cfg = TrainConfig(sh_degree=2, use_bucketing=True, bucket_min_size=16)
+    tr = Trainer(_build_scene(pts, cols, scales, quats), cfg)
+    if failing == "evaluation":
+        tr.train_step(0, *batch)
+        want = {k: np.asarray(v)[:12].copy() for k, v in tr._bucket["params"].items()}
+    else:
+        want = {k: np.asarray(p.get_value()).copy() for k, p in tr.scene.splats.items()}
+    put, uploads = trainer_module._put_on_device, []
+
+    def out_of_memory(x, device):
+        uploads.append(x)
+        if len(uploads) == 5:
+            raise RuntimeError("RESOURCE_EXHAUSTED")
+        return put(x, device)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(trainer_module, "_put_on_device", out_of_memory)
+        with pytest.raises(RuntimeError, match="RESOURCE_EXHAUSTED"):
+            if failing == "evaluation":
+                tr.evaluate([SimpleNamespace()])
+            else:
+                tr.train_step(0, *batch)
+    for name, values in want.items():
+        np.testing.assert_array_equal(tr.scene.splats[name].get_value(), values)
+    assert tr.train_step(1, *batch)["num_gaussians"] == 12
+
+
 def test_compiled_step_combines_optional_inputs_without_recompiling():
     pts, cols, scales, quats, vm, ks, target = _make_trainer_inputs(n=12)
     cfg = TrainConfig(
@@ -619,6 +650,42 @@ def test_trainer_bucketed_keeps_no_copy_of_the_state_next_to_the_bucket(strategy
     tr.sync_bucket()
     state = jax.device_get(nnx.state(tr.scene))
     assert {len(x) for x in jax.tree.leaves(state)} == {metrics["num_gaussians"]}
+
+
+@pytest.mark.parametrize("strategy", ["default", "mcmc"])
+def test_bucketed_training_and_evaluation_hold_the_model_once(monkeypatch, strategy):
+    """The padded arrays and those of the scene never take up memory at the same time."""
+    pts, cols, scales, quats, *batch = _make_trainer_inputs(n=900, seed=819)
+    base = _live_bytes()
+    cfg = TrainConfig(strategy=strategy, sh_degree=2, use_bucketing=True)
+    tr = Trainer(_build_scene(pts, cols, scales, quats), cfg)
+    model = 3 * sum(p.get_value().nbytes for p in tr.scene.splats.values())  # with both moments
+    copies = []
+
+    def recording(function):
+        def call(*args):
+            copies.append((_live_bytes() - base) / model)
+            return function(*args)
+
+        return call
+
+    get_step = Trainer._get_jit_step
+    monkeypatch.setattr(Trainer, "_get_jit_step", lambda *args: recording(get_step(*args)))
+    if jax.default_backend() == "gpu":  # On the CPU, an upload can share the memory of its source.
+        put = recording(trainer_module._put_on_device)
+        monkeypatch.setattr(trainer_module, "_put_on_device", put)
+
+    def lpips_fn(*_):
+        assert tr._bucket is None
+        return jnp.float32(0.0)
+
+    camera = ColmapCamera(np.eye(4), 64.0, 64.0, 24.0, 20.0, 48, 40)
+    frame = SimpleNamespace(camera=camera, camera_idx=0, mask=None, load_image=lambda: batch[2][0])
+    tr.train_step(0, *batch)
+    tr.evaluate([frame], lpips_fn=lpips_fn)
+    tr.train_step(1, *batch)
+    tr.export(os.devnull)
+    assert len(copies) >= 2 and max(copies) < 1.5, copies
 
 
 def test_trainer_bounded_lru_jit_step_cache():

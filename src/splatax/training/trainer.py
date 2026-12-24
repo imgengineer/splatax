@@ -437,7 +437,8 @@ class Trainer:
             self._morton_post_refine_done = True
         self._bucket_dirty = True
 
-    def _flush_bucket(self) -> None:
+    def _flush_bucket(self, *, drop: bool = False) -> None:
+        """Write the model back to the scene. ``drop`` frees each padded array before its copy."""
         if not self._bucket_dirty or self._bucket is None or self._syncing_bucket:
             return
         self._syncing_bucket = True
@@ -448,14 +449,21 @@ class Trainer:
             new_m = b["exp_avgs"]
             new_v = b["exp_avg_sqs"]
             dev = _array_device(new_params["means"]) if "means" in new_params else None
+
+            def unpadded(group: dict[str, Any], name: str) -> Array:
+                host = np.asarray(group[name])
+                if drop:
+                    group[name] = host  # Not removed: the bucket stays complete if this fails.
+                return _put_on_device(host[:n], dev)
+
             for name, opt in self.optimizers.items():
                 if name not in new_params:
                     continue
                 p = opt.param_groups[0]["params"][0]
                 st = opt.state[opt._param_key(p)]
-                st["exp_avg"] = _put_on_device(np.asarray(new_m[name])[:n], dev)
-                st["exp_avg_sq"] = _put_on_device(np.asarray(new_v[name])[:n], dev)
-                new_p = opt._set_value(p, _put_on_device(np.asarray(new_params[name])[:n], dev))
+                st["exp_avg"] = unpadded(new_m, name)
+                st["exp_avg_sq"] = unpadded(new_v, name)
+                new_p = opt._set_value(p, unpadded(new_params, name))
                 if new_p is not p:
                     old_key = opt._param_key(p)
                     opt.param_groups[0]["params"][0] = new_p
@@ -463,9 +471,7 @@ class Trainer:
                     if name in self.scene.splats:
                         self.scene.splats[name] = new_p
             for name in self._frozen_splats:
-                self.scene.splats[name].set_value(
-                    _put_on_device(np.asarray(new_params[name])[:n], dev)
-                )
+                self.scene.splats[name].set_value(unpadded(new_params, name))
             if b["update_default_stats"]:
                 self.strategy_state["grad2d"] = _put_on_device(np.asarray(b["grad2d"])[:n], dev)
                 self.strategy_state["count"] = _put_on_device(np.asarray(b["count"])[:n], dev)
@@ -481,7 +487,7 @@ class Trainer:
             self._syncing_bucket = False
 
     def _release_synced_arrays(self, update_default_stats: bool, need_radii_stat: bool) -> None:
-        """Drop what ``_flush_bucket`` writes, once a step has made the bucket newer than it.
+        """Drop what ``_flush_bucket`` writes, once the bucket holds the model.
 
         Reading a hooked parameter, an optimizer state or ``strategy_state`` flushes the bucket
         first, so these arrays are not read again. Kept, they are a second copy of every parameter
@@ -517,7 +523,7 @@ class Trainer:
             self._syncing_bucket = False
 
     def _flush_and_drop_bucket(self) -> None:
-        self._flush_bucket()
+        self._flush_bucket(drop=True)
         self._invalidate_bucket()
 
     def sync_bucket(self) -> None:
@@ -724,27 +730,19 @@ class Trainer:
     @classmethod
     def _pad_splats_and_moments(
         cls,
-        raw_params: dict[str, Array],
-        exp_avgs: dict[str, Array],
-        exp_avg_sqs: dict[str, Array],
+        params: dict[str, Any],
+        exp_avgs: dict[str, Any],
+        exp_avg_sqs: dict[str, Any],
         pad: int,
-    ) -> tuple[dict[str, Array], dict[str, Array], dict[str, Array]]:
-        padded_params: dict[str, Array] = {}
-        padded_m: dict[str, Array] = {}
-        padded_v: dict[str, Array] = {}
-        dev = _array_device(raw_params["means"]) if "means" in raw_params else None
-        for k_name, arr in raw_params.items():
-            arr_np = np.asarray(arr)
-            cap = int(arr_np.shape[0]) + pad
-            padded_params[k_name] = _put_on_device(cls._pad_param_host(k_name, arr_np, cap), dev)
-            if k_name in exp_avgs:
-                padded_m[k_name] = _put_on_device(
-                    cls._pad_zeros_host(np.asarray(exp_avgs[k_name]), cap), dev
-                )
-                padded_v[k_name] = _put_on_device(
-                    cls._pad_zeros_host(np.asarray(exp_avg_sqs[k_name]), cap), dev
-                )
-        return padded_params, padded_m, padded_v
+        dev: jax.Device | None,
+    ) -> None:
+        """Replace the host arrays by padded ones on ``dev``."""
+        for name, arr in params.items():
+            cap = int(arr.shape[0]) + pad
+            params[name] = _put_on_device(cls._pad_param_host(name, arr, cap), dev)
+            if name in exp_avgs:
+                for moments in (exp_avgs, exp_avg_sqs):
+                    moments[name] = _put_on_device(cls._pad_zeros_host(moments[name], cap), dev)
 
     def _cache_put_jit(self, key: tuple[Any, ...], fn: Any) -> Any:
         self._jit_step_cache[key] = fn

@@ -8,7 +8,7 @@
 使用 ``splatax-train`` 快速训练
 -------------------------------
 
-``splatax-train`` 运行完整的编译版 :class:`splatax.training.Trainer`，内置融合 6 张量 :class:`SelectiveAdam`、``means_lr`` 指数衰减（默认降至 ``1.6e-6``，见 ``--means-lr-final``）与 4 进程 Grain 数据流；容量分桶（``--use-bucketing``）与 Orbax 检查点（``--checkpoint-dir``）为可选项：
+``splatax-train`` 运行完整的编译版 :class:`splatax.training.Trainer`，内置融合 6 张量 :class:`SelectiveAdam`、``means_lr`` 指数衰减（默认降至 ``1.6e-6``，见 ``--means-lr-final``）、容量分桶与 4 进程 Grain 数据流；Orbax 检查点（``--checkpoint-dir``）为可选项：
 
 .. code-block:: bash
 
@@ -91,11 +91,15 @@
 减少致密化期间的 JIT 编译
 ---------------------------
 
-``splatax-train --use-bucketing`` 将高斯数量向上取整到几何增长的容量桶，
-``examples/benchmarks/eval_m360.py`` 已默认启用。对预计增长到数百万高斯的场景，
-两个入口都可以改用 ``--bucket-step 1048576`` （隐含启用分桶），等价于
-``TrainConfig(use_bucketing=True, bucket_step=1 << 20)``。固定大步长减少换桶和重编译，
+``splatax-train`` 与 ``examples/benchmarks/eval_m360.py`` 将高斯数量向上取整到几何增长的容量桶，
+只有容量改变时才重新编译训练步。``splatax-train --no-use-bucketing`` 关闭分桶，此时高斯数量每次改变都要
+重新编译：没有编译缓存时，Room（``--factor 4``）前 15,000 步的编译时间为 209 s，启用分桶时为 21 s。
+关闭分桶并不节省显存：Garden（``--factor 4``）训练到 210 万个高斯时，显存峰值为 3.29 GiB，启用分桶时为
+2.67 GiB（均不含 LPIPS 网络）。
+
+对预计增长到数百万高斯的场景，两个入口都可以改用 ``--bucket-step 1048576``。固定大步长减少换桶和重编译，
 但会增加填充和显存开销；小场景或显存受限时建议保留几何分桶。
+在 Python 中，分桶默认关闭，由 ``TrainConfig(use_bucketing=True)`` 启用，``bucket_step`` 设置步长。
 
 ``splatax-train`` 与 ``examples/benchmarks/eval_m360.py`` 默认把 JAX 持久化编译缓存放在
 ``~/.cache/splatax/jax``（``$XDG_CACHE_HOME/splatax/jax``），同机重复训练时直接加载各容量分桶已编译的
@@ -122,20 +126,20 @@ kernel，不再重新编译（garden ``default``：30k 步由 107 s 降至 89 s�
 * **动态 ``v_row`` Fisher 门控跳过漫反射 ``shN``**\ ：``--shn-active-ratio``\ （默认 ``1.0``，范围 ``(0, 1]``）、``--shn-active-start-iter``\ （默认 ``15000``）、``--shn-active-update-every``\ （默认 ``500``）。小于 ``1.0`` 时需搭配 ``--shN-moment-dtype bfloat16_row`` 或 ``rmsprop_row``；复用逐高斯二阶矩 ``v_row`` 跳过低敏感度高斯的 ``shN`` 前向读取与权重更新，同时保留 ``v_row`` 更新以允许重新激活，且 ``evaluate()``、``export()`` 与 ``eval_m360.py`` 快照会自动对非活跃 ``shN`` 置零。仅 Pallas 后端支持该选项，其他后端会给出警告，并训练全部高斯的 ``shN``。
 * **重要性 Tile 反向采样**：``--tile-bwd-keep-ratio``\ （默认 ``1.0``，范围 ``(0, 1]``）、``--tile-bwd-start-iter``\ （默认 ``0``）、``--tile-bwd-stop-iter``\ （默认不停止，可设如 ``28000`` 留出末尾全图微调窗口）。按 16×16 tile 梯度 L2 范数筛选参与光栅化反向的 tile（零 cotangent 像素/tile 早退在 3DGS/2DGS 反向中始终开启且保持精确）。``default`` 策略建议在致密化结束（``15000`` 步）后开启。
 * **离散多分辨率课程调度**：``--resolution-schedule``\ （默认为空，格式 ``until_step:factor,...``，如 ``4000:4,10000:2``）。使用缓存 JIT 盒式降采样同步缩放图像与相机内参（及存在时的稀疏深度坐标）。
-* **预算受限致密化与后期不透明度裁剪**：``--grow-budget-max``\ （``DefaultStrategy`` 二次预算上限，按设备端 top-k ``grad2d / count`` 限流）、``--post-prune-every``\ （默认 ``0`` 关闭）、``--post-prune-stop-iter``\ （默认 ``0``，启用裁剪时需大于 ``0``，通常设为 ``24000``）、``--post-prune-opa``\ （默认 ``0.015``）。仅支持 ``--strategy default`` 且需开启 ``--use-bucketing``\ （``eval_m360.py`` 已默认启用分桶）。
+* **预算受限致密化与后期不透明度裁剪**：``--grow-budget-max``\ （``DefaultStrategy`` 二次预算上限，按设备端 top-k ``grad2d / count`` 限流）、``--post-prune-every``\ （默认 ``0`` 关闭）、``--post-prune-stop-iter``\ （默认 ``0``，启用裁剪时需大于 ``0``，通常设为 ``24000``）、``--post-prune-opa``\ （默认 ``0.015``）。仅支持 ``--strategy default`` 且需启用分桶（在 Python 中设置 ``use_bucketing=True``）。
 
 .. code-block:: bash
 
    # 通用无损加速推荐组合（bfloat16_row + 多分辨率调度 + 后期轻量裁剪）
    uv run splatax-train /path/to/360_v2/garden --factor 4 --normalize --test-every 8 \
-     --use-bucketing --shN-moment-dtype bfloat16_row \
+     --shN-moment-dtype bfloat16_row \
      --resolution-schedule 4000:4,10000:2 \
      --post-prune-every 3000 --post-prune-stop-iter 24000 --post-prune-opa 0.015 \
      --output results/garden_fast/splats.ply
 
    # 极限显存与 70% 精确稀疏 shN（换用 rmsprop_row 并叠加 2.5M 高斯上限）
    uv run splatax-train /path/to/360_v2/bicycle --factor 4 --normalize --test-every 8 \
-     --use-bucketing --shN-moment-dtype rmsprop_row --shn-active-ratio 0.30 \
+     --shN-moment-dtype rmsprop_row --shn-active-ratio 0.30 \
      --resolution-schedule 4000:4,10000:2 --grow-budget-max 2500000 \
      --post-prune-every 3000 --post-prune-stop-iter 24000 \
      --output results/bicycle_compact/splats.ply

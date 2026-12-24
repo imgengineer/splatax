@@ -393,13 +393,15 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--use-bucketing",
-        action="store_true",
-        help="Pad per-Gaussian tensors to capacity buckets (required by grow-budget/post-prune).",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Pad per-Gaussian tensors to capacity buckets, so that a new Gaussian count rarely "
+        "needs a new compilation (default: enabled, required by grow-budget/post-prune).",
     )
     parser.add_argument(
         "--bucket-step",
         type=int,
-        help="Enable fixed-size capacity buckets (e.g. 1048576 for large scenes). "
+        help="Use fixed-size capacity buckets (e.g. 1048576 for large scenes). "
         "Larger steps reduce JIT recompilation at the cost of extra padding.",
     )
     parser.add_argument(
@@ -408,7 +410,7 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help=(
             "Optional DefaultStrategy quadratic Gaussian budget ceiling via top-k grad2d "
-            "(requires --strategy default and --use-bucketing)."
+            "(requires --strategy default and bucketing)."
         ),
     )
     parser.add_argument(
@@ -417,7 +419,7 @@ def main(argv: list[str] | None = None) -> None:
         default=0,
         help=(
             "Opacity pruning interval after refine_stop_iter for DefaultStrategy; "
-            "0 disables (requires --use-bucketing and --post-prune-stop-iter)."
+            "0 disables (requires bucketing and --post-prune-stop-iter)."
         ),
     )
     parser.add_argument(
@@ -501,6 +503,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--resolution must be -1 or positive")
     if args.bucket_step is not None and args.bucket_step <= 0:
         parser.error("--bucket-step must be positive")
+    if args.bucket_step is not None and not args.use_bucketing:
+        parser.error("--bucket-step cannot be used with --no-use-bucketing")
     try:
         resolution_schedule = parse_resolution_schedule_arg(args.resolution_schedule)
     except ValueError as exc:
@@ -567,7 +571,7 @@ def main(argv: list[str] | None = None) -> None:
         tile_bwd_keep_ratio=args.tile_bwd_keep_ratio,
         tile_bwd_start_iter=args.tile_bwd_start_iter,
         tile_bwd_stop_iter=args.tile_bwd_stop_iter,
-        use_bucketing=args.use_bucketing or args.bucket_step is not None,
+        use_bucketing=args.use_bucketing,
         bucket_step=args.bucket_step,
         grow_budget_max=args.grow_budget_max,
         post_prune_every=args.post_prune_every,

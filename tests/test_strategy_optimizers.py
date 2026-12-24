@@ -1093,11 +1093,17 @@ def test_opt_in_training_cli_validation_and_snapshot_mask(tmp_path, monkeypatch)
     assert cfg.post_prune_stop_iter == 800
     assert cfg.post_prune_opa == pytest.approx(0.02)
 
-    captured.clear()
-    trainer_mod.main([str(tmp_path), "--use-bucketing"])
-    assert captured["cfg"].use_bucketing and captured["cfg"].bucket_step is None
-    with pytest.raises(SystemExit, match="2"):
-        trainer_mod.main([str(tmp_path), "--bucket-step", "0"])
+    for options, bucketing in (
+        ([], True),
+        (["--use-bucketing"], True),
+        (["--no-use-bucketing"], False),
+    ):
+        captured.clear()
+        trainer_mod.main([str(tmp_path), *options])
+        assert captured["cfg"].use_bucketing is bucketing and captured["cfg"].bucket_step is None
+    for options in (["--bucket-step", "0"], ["--no-use-bucketing", "--bucket-step", "1048576"]):
+        with pytest.raises(SystemExit, match="2"):
+            trainer_mod.main([str(tmp_path), *options])
 
     eval_path = Path(__file__).resolve().parents[1] / "examples" / "benchmarks" / "eval_m360.py"
     spec = importlib.util.spec_from_file_location("eval_m360_mod", eval_path)
