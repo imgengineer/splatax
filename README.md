@@ -28,6 +28,16 @@
 
 ## 更新动态
 
+### v0.1.9
+
+- **升级时请注意**：`splatax-train --mode 2dgs` 改为删除不透明度低于 0.05 的高斯（此前为 0.005），高斯数减少约三分之一；COLMAP 数据的场景尺度改为相机到其中心最大距离的 1.1 倍。两者都与 `gsplat` 一致。一些此前不报错的输入现在会报错，例如拼错的 `render_mode`、通道数不符的 `backgrounds`，以及没有给出 `sh_degree` 的球谐系数。
+- **修正没有报错、结果却不对的情况**：只渲染深度时把背景颜色当作深度；一批含多台相机时，`depth_loss` 只用第一台相机的深度图；方位角不满 360° 的 LiDAR 丢失部分光线；`Trainer.evaluate()` 没有使用 PPISP 学到的暗角与响应曲线。
+- **支持更大的输入**：瓦片或高斯很多时，有三种 GPU 核函数启动失败，现在都能运行。数组达到 2^31 个元素时，GPU 核函数会读写错误的地址，现在使用 64 位偏移或报错。
+- **加载更省内存，深度监督更快**：同一相机的图像共用一份去畸变映射表，200 张 2000×1500 的图像由 5.85 GiB 降为 0.38 GiB。`--depth-loss` 不再为每种稀疏点数各编译一个训练步，Room 的前 60 步由约 50 秒降为约 9 秒。
+- **更多命令行选项**：`splatax-train` 新增 11 个选项，包括 `--seed`、`--sh-degree`、`--antialiased` 与 `--absgrad`。
+
+评测表沿用此前版本的结果：10 个已训练模型的渲染与 `v0.1.8` 逐位相同，训练步的耗时也没有增加。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+
 ### v0.1.8
 
 - **2DGS 训练与 `gsplat` 一致**：致密化改用与 `gsplat 1.6.0` 相同的屏幕空间梯度，法线一致性损失的梯度也会传到深度图。在 Mip-NeRF 360 上，2DGS 为 28.97 dB、185 万个高斯（`gsplat` 为 29.04 dB、185 万），带法线与畸变正则化时为 28.14 dB（`gsplat` 为 28.03 dB）。新增测试用 `gsplat` 算出的数值核对 2DGS 与 3DGUT。
@@ -389,10 +399,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # 安装完整测试依赖（CuTe 及跨后端对照测试需要 cute）
 uv sync --extra cute --group dev
 
-# 完整测试套件（v0.1.8 共 629 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
+# 完整测试套件（v0.1.9 共 776 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU 测试子集（v0.1.8 共 323 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 23 项在 CPU 上自动跳过，主要是 GPU 核函数回归测试）
+# CPU 测试子集（v0.1.9 共 424 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 23 项在 CPU 上自动跳过，主要是 GPU 核函数回归测试）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 完整测试套件的语句与分支覆盖率（CPU 测试子集可附加相同参数）
@@ -402,7 +412,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-b
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
 
-测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在 `v0.1.8` 上，完整测试套件（629 项，其中 2 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 89.66%（语句 91.53%，分支 79.90%）；CPU 测试子集（323 项，其中 300 项通过、23 项自动跳过）的总覆盖率为 33.59%（语句 33.19%，分支 35.72%）。两者的差距主要来自 `splatax.pallas` 与 `splatax.kernels`：这两个包约占全部语句的 65.0%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。
+测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在 `v0.1.9` 上，完整测试套件（776 项，其中 2 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 91.53%（语句 93.46%，分支 81.46%）；CPU 测试子集（424 项，其中 401 项通过、23 项自动跳过）的总覆盖率为 34.13%（语句 33.70%，分支 36.40%）。两者的差距主要来自 `splatax.pallas` 与 `splatax.kernels`：这两个包约占全部语句的 64.6%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。
 
 ## 文档、社区与开源许可
 

@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-23
+
 ### Changed
 - `splatax-train` and `examples/simple_trainer.py`
   - The scene scale of COLMAP data is now 1.1 times the largest distance of a camera from the mean camera position, as in 3DGS and gsplat, also in `examples/simple_trainer_2dgs.py`. Before, the factor 1.1 was missing and the scale was at least 1.0, which is large for scenes with a smaller camera extent. With the coordinates of Room divided by 50, PSNR changes from 30.56 to 32.04 dB with the `default` strategy, with 22% fewer Gaussians, and from 33.15 to 32.95 dB with `mcmc` (`--factor 4`, 30k steps, one run each). In the original coordinates of Mip-NeRF 360, the change is within the variation between runs.
@@ -69,6 +71,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - `eval_m360.py --mode run-configs` checks the LPIPS weights before training. It used to fail after the training.
 
 ### Documentation & Benchmarks
+- The performance and quality numbers of the evaluation page and the READMEs are those of earlier releases and were not measured again. Renders of 10 trained models and 3DGS training in deterministic mode are bitwise equal to `v0.1.8`, and a training step takes 0.98 to 1.00 times as long.
 - The migration guide lists the functions whose arguments differ from gsplat. The COLMAP example page still gave the old cost of `--deterministic`, about 8%. It is about 29%. The evaluation page explains how to export the LPIPS weights and where every row comes from.
 - CI runs the tests in four processes, and once a week with the newest allowed dependencies.
 
