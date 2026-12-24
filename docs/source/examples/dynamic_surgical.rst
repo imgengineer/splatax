@@ -24,4 +24,18 @@
    # 真实 EndoNeRF 手术采集数据
    uv run python examples/dynamic_surgical_trainer.py \
        --data_dir /path/to/endonerf_scene \
-       --coarse_steps 3000 --fine_steps 15000
+       --coarse_steps 3000 --fine_steps 15000 --init_max_points 50000 \
+       --save_ckpt --save_gif --result_dir results/endonerf
+
+脚本默认最多从 512 个高斯开始，只够合成场景使用；gsplat 从 50,000 个开始。HexPlane 场与形变网络也比 gsplat 的小，大小由脚本中 ``Config`` 的 ``hex_*`` 与 ``deform_*`` 字段设置。
+
+真实数据每八帧留出一帧不参与训练（``--test_every``）。训练结束后，脚本输出这些帧的平均 PSNR，不计手术器械遮挡的像素。``--save_gif`` 把全部帧渲染到结果目录的 ``preview.gif``。``--save_ckpt`` 把高斯、HexPlane 场与形变网络保存到结果目录的 ``ckpt`` 文件夹，可用 :func:`splatax.training.load_checkpoint` 读取：
+
+.. code-block:: python
+
+   from splatax.training import load_checkpoint
+
+   checkpoint = load_checkpoint("results/endonerf/ckpt")
+   means = checkpoint["splats"]["means"]
+   hexplane_params = checkpoint["aux"]["hexplane"]["params"]
+   deform_net_params = checkpoint["aux"]["deform_net"]["params"]

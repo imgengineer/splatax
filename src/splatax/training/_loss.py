@@ -139,7 +139,11 @@ def image_loss(
     if tile_sampling is not None:
         keep, seed, tile_size = tile_sampling
         rgb = _mask_tile_gradients_unbiased(rgb, keep, seed, tile_size=tile_size, reweight=False)
-    loss = fused_l1_ssim_loss(rgb, batch.target_rgb, ssim_lambda=cfg.ssim_lambda)
+    target = batch.target_rgb
+    if batch.mask is not None:
+        rgb = jnp.where(batch.mask[..., None], rgb, 0)
+        target = jnp.where(batch.mask[..., None], target, 0)
+    loss = fused_l1_ssim_loss(rgb, target, ssim_lambda=cfg.ssim_lambda)
     if geometry_weights is not None:
         normal_w, dist_w = geometry_weights
         if geometry_backend is not None:

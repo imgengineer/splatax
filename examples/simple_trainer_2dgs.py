@@ -21,6 +21,7 @@ import argparse
 import math
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import jax
@@ -101,7 +102,7 @@ def _make_synthetic_2dgs_dataset(
         renders, *_ = rasterization_2dgs(
             gt_means, gt_quats, gt_scales, gt_opas, gt_colors, vm[None], K[None], width, height
         )
-        views.append((vm[None], K[None], renders[..., :3]))
+        views.append((vm[None], K[None], renders[..., :3], None))
 
     init_pts = gt_means + jax.random.normal(k1, gt_means.shape) * 0.12
     init_rgb = jnp.full((num_gt, 3), 0.5, dtype=jnp.float32)
@@ -112,13 +113,18 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
     if cfg.data_dir is None:
         views, init_pts, init_rgb, scene_scale = _make_synthetic_2dgs_dataset(seed=cfg.seed)
     else:
-        frames = load_colmap_images(cfg.data_dir, cfg.images, resolution=cfg.resolution)
+        # The 2DGS rasterizer has no lens distortion. The mask leaves out the pixels of an
+        # undistorted image that the original does not show.
+        frames = load_colmap_images(
+            cfg.data_dir, cfg.images, resolution=cfg.resolution, undistort=True
+        )
         pts, cols = load_colmap_points(cfg.data_dir)
         views = [
             (
                 jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32),
                 jnp.asarray(f.camera.K[None], dtype=jnp.float32),
                 f.load_image()[None],
+                jnp.asarray(f.mask[None, ..., None]) if f.mask is not None else None,
             )
             for f in frames
         ]
@@ -150,27 +156,28 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
     strategy = DefaultStrategy(
         prune_opa=0.05,  # as in gsplat and the official 2DGS code
         absgrad=cfg.absgrad,
+        grow_grad2d=0.0006 if cfg.absgrad else 0.0002,
         key_for_gradient="gradient_2dgs",
         verbose=False,
     )
     strategy.check_sanity(scene.splats, optimizers)
     strategy_state = strategy.initialize_state(scene_scale=scene_scale)
 
-    t0 = time.perf_counter()
-    last_loss = 0.0
-    last_psnr = 0.0
-    last_ssim = 0.0
-
-    for step in range(cfg.max_steps):
-        viewmats, Ks, target_rgb = views[step % len(views)]
-        height, width = int(target_rgb.shape[1]), int(target_rgb.shape[2])
-        sh_degree = min(step // max(cfg.sh_degree_interval, 1), cfg.sh_degree)
-        n = scene.num_gaussians()
-
-        raw_params = {k: v.get_value() for k, v in scene.splats.items()}
-        g2d_carrier = jnp.zeros((1, n, 2), dtype=jnp.float32)
-        use_dist = cfg.dist_loss and step > cfg.dist_start_iter
-        use_normal = cfg.normal_loss and step > cfg.normal_start_iter
+    @partial(jax.jit, static_argnames=("sh_degree", "use_normal", "use_dist", "max_isects"))
+    def _value_and_grad(
+        params,
+        carrier,
+        viewmats,
+        Ks,
+        target_rgb,
+        mask,
+        *,
+        sh_degree: int,
+        use_normal: bool,
+        use_dist: bool,
+        max_isects: int | None,
+    ):
+        height, width = target_rgb.shape[1:3]
 
         def _loss_fn(p_dict, c_g2d):
             colors = jnp.concatenate([p_dict["sh0"], p_dict["shN"]], axis=1)
@@ -197,10 +204,14 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
                 packed=False,
                 absgrad=cfg.absgrad,
                 distloss=use_dist,
+                max_isects=max_isects,
                 gradient_2dgs_carrier=c_g2d,
             )
-            rgb_pred = renders[..., :3]
-            loss = fused_l1_ssim_loss(rgb_pred, target_rgb, ssim_lambda=cfg.ssim_lambda)
+            rgb_pred, target = renders[..., :3], target_rgb
+            if mask is not None:
+                rgb_pred = jnp.where(mask, rgb_pred, 0.0)
+                target = jnp.where(mask, target, 0.0)
+            loss = fused_l1_ssim_loss(rgb_pred, target, ssim_lambda=cfg.ssim_lambda)
             if use_normal:
                 # 2DGS normal consistency. Only alpha is a constant: the gradient also flows through
                 # the depth normals.
@@ -209,25 +220,59 @@ def run_training_2dgs(cfg: Config2DGS) -> dict[str, float]:
                 loss = loss + cfg.normal_lambda * jnp.mean(1.0 - n_dot)
             if use_dist and render_distort is not None:
                 loss = loss + cfg.dist_lambda * jnp.mean(render_distort)
-            return loss, (info, rgb_pred)
+            isects = (info["max_isects_required"], info["isect_overflow"])
+            return loss, (rgb_pred, info["radii"], isects)
 
-        (loss, (info, rgb_pred)), (p_grads, g2d_grad) = jax.value_and_grad(
-            _loss_fn, argnums=(0, 1), has_aux=True
-        )(raw_params, g2d_carrier)
-        info["gradient_2dgs_grad"] = g2d_grad
+        return jax.value_and_grad(_loss_fn, argnums=(0, 1), has_aux=True)(params, carrier)
+
+    t0 = time.perf_counter()
+    last_loss = 0.0
+    last_psnr = 0.0
+    last_ssim = 0.0
+    max_isects = None
+
+    for step in range(cfg.max_steps):
+        viewmats, Ks, target_rgb, mask = views[step % len(views)]
+        n = scene.num_gaussians()
+
+        raw_params = {k: v.get_value() for k, v in scene.splats.items()}
+        g2d_carrier = jnp.zeros((1, n, 2), dtype=jnp.float32)
+        overflow = True
+        while overflow:
+            (loss, (rgb_pred, radii, isects)), (p_grads, g2d_grad) = _value_and_grad(
+                raw_params,
+                g2d_carrier,
+                viewmats,
+                Ks,
+                target_rgb,
+                mask,
+                sh_degree=min(step // max(cfg.sh_degree_interval, 1), cfg.sh_degree),
+                use_normal=cfg.normal_loss and step > cfg.normal_start_iter,
+                use_dist=cfg.dist_loss and step > cfg.dist_start_iter,
+                max_isects=max_isects,
+            )
+            required, overflow = (int(value) for value in jax.device_get(isects))
+            if overflow:
+                # A compiled function has a fixed capacity for the tile-Gaussian intersections.
+                max_isects = 1 << (required - 1).bit_length()
+        info = {
+            "radii": radii,
+            "width": target_rgb.shape[2],
+            "height": target_rgb.shape[1],
+            "n_cameras": 1,
+            "gradient_2dgs": g2d_carrier,
+            "gradient_2dgs_grad": g2d_grad,
+        }
 
         strategy.step_pre_backward(scene.splats, optimizers, strategy_state, step, info)
-        radii = info.get("radii")
-        vis = (
-            jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
-            if radii is not None
-            else jnp.ones((n,), dtype=jnp.bool_)
-        )
+        vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
         for name, opt in optimizers.items():
             opt.step(visibility=vis, grads=p_grads[name])
         strategy.step_post_backward(
             scene.splats, optimizers, strategy_state, step, info, packed=False, scene=scene
         )
+        if scene.num_gaussians() != n:
+            _value_and_grad.clear_cache()  # each number of Gaussians compiles its own function
 
         last_loss = float(loss)
         if (step + 1) % max(cfg.log_every, 1) == 0 or step == 0 or step == cfg.max_steps - 1:

@@ -583,7 +583,7 @@ def load_colmap(
 def _resize_training_frame(
     frame: Frame, resolution: int, size: tuple[int, int] | None = None
 ) -> Frame:
-    """Apply the CLI resolution convention to intrinsics and image-space observations."""
+    """Apply the CLI resolution convention to intrinsics and depth samples, but not to the mask."""
     camera = frame.camera
     width, height = size or (camera.width, camera.height)
     if resolution in (1, 2, 4, 8):
@@ -604,16 +604,33 @@ def _resize_training_frame(
     depth_points = frame.depth_points
     if depth_points is not None:
         depth_points = depth_points * np.asarray([sx, sy], dtype=depth_points.dtype)
-    mask = frame.mask
-    if mask is not None and mask.shape != (height, width):
-        mask = np.asarray(Image.fromarray(mask).resize((width, height), Image.Resampling.NEAREST))
     return replace(
         frame,
         camera=camera,
         depth_points=depth_points,
-        mask=mask,
         resample=Image.Resampling.BICUBIC,
     )
+
+
+def _resize_training_frames(frames: list[Frame], resolution: int) -> list[Frame]:
+    """Apply the CLI resolution convention to frames. Those of a camera still share their mask."""
+    masks: dict[tuple[int, int, int], np.ndarray] = {}
+    out = []
+    for frame in frames:
+        resized = _resize_training_frame(frame, resolution)
+        size = (resized.camera.width, resized.camera.height)
+        if frame.mask is not None and frame.mask.shape != size[::-1]:
+            key = (id(frame.mask), *size)
+            if key not in masks:
+                # Keep the pixels to which no masked one contributes when Frame.load_rgb resizes
+                # the image with the same filter.
+                weights = Image.fromarray(frame.mask.astype(np.float32)).resize(
+                    size, Image.Resampling.BICUBIC
+                )
+                masks[key] = np.abs(np.asarray(weights) - 1.0) < 0.01
+            resized = replace(resized, mask=masks[key])
+        out.append(resized)
+    return out
 
 
 def load_colmap_images(
@@ -634,7 +651,7 @@ def load_colmap_images(
             frames.append(_resize_training_frame(replace(frame, image_path=path), 1, image.size))
     if undistort:  # at the size of the files, which may differ from that of the reconstruction
         frames = _undistort_frames(frames)
-    return [_resize_training_frame(frame, resolution) for frame in frames]
+    return _resize_training_frames(frames, resolution)
 
 
 def load_colmap_points(scene_dir: str | Path) -> tuple[jnp.ndarray, jnp.ndarray]:

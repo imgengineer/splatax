@@ -46,6 +46,7 @@ class TrainBatch(NamedTuple):
     tangential_coeffs: Array | None = None
     depth_points: Array | None = None
     depth_values: Array | None = None
+    mask: Array | None = None
 
 
 class LossInputs(NamedTuple):

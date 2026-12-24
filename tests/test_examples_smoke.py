@@ -8,11 +8,18 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import nnx
 from PIL import Image
+
+from splatax.data import Frame
+from splatax.io_manager import load_colmap_images
+from splatax.training import load_checkpoint
 
 _EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 if str(_EXAMPLES_DIR) not in sys.path:
@@ -226,6 +233,47 @@ def test_examples_use_the_scene_scale_and_threshold_of_gsplat(tmp_path: Path, mo
     assert settings == [(pytest.approx(1.1 * 0.225), 0.05)]
 
 
+@pytest.mark.parametrize("absgrad,threshold", [(False, 0.0002), (True, 0.0006)])
+def test_examples_raise_the_gradient_threshold_with_absgrad(monkeypatch, absgrad, threshold):
+    """As ``splatax-train``: sums of absolute gradients are larger."""
+    import simple_trainer
+    import simple_trainer_2dgs
+
+    thresholds = []
+
+    class Strategy(simple_trainer.DefaultStrategy):
+        def initialize_state(self, scene_scale=1.0):
+            thresholds.append(self.grow_grad2d)
+            return super().initialize_state(scene_scale=scene_scale)
+
+    monkeypatch.setattr(simple_trainer, "DefaultStrategy", Strategy)
+    monkeypatch.setattr(simple_trainer_2dgs, "DefaultStrategy", Strategy)
+    simple_trainer.run_training(simple_trainer.Config(max_steps=0, absgrad=absgrad))
+    simple_trainer_2dgs.run_training_2dgs(
+        simple_trainer_2dgs.Config2DGS(max_steps=0, absgrad=absgrad)
+    )
+    assert thresholds == [threshold, threshold]
+
+
+@pytest.mark.parametrize("strategy", ["default", "mcmc"])
+def test_example_simple_trainer_resumes_with_the_scene_scale_of_the_run(
+    tmp_path: Path, monkeypatch, strategy: str
+):
+    import simple_trainer
+
+    config = dict(sh_degree=0, strategy=strategy, checkpoint_dir=tmp_path, means_lr=1.0)
+    simple_trainer.run_training(simple_trainer.Config(max_steps=1, **config))
+    dataset, rates = simple_trainer._load_dataset, []
+    scale = dataset(simple_trainer.Config())[-1]
+    monkeypatch.setattr(simple_trainer, "_load_dataset", lambda cfg: (*dataset(cfg)[:-1], 1.0))
+    monkeypatch.setattr(
+        simple_trainer, "exponential_lr_decay", lambda step, *args: rates.append(args[0]) or 1e-3
+    )
+    resume = simple_trainer.Config(max_steps=2, resume_from=tmp_path / "step_000001", **config)
+    simple_trainer.run_training(resume)
+    assert rates == [scale] and scale != 1.0
+
+
 def test_example_simple_trainer_validates_as_it_trains(tmp_path: Path, monkeypatch):
     import simple_trainer
 
@@ -270,9 +318,60 @@ def test_example_simple_trainer_2dgs_starts_the_regularizers_as_gsplat(monkeypat
         return render(*args, **kwargs)
 
     monkeypatch.setattr(simple_trainer_2dgs, "rasterization_2dgs", spy)
-    configs[1].max_steps = 3
-    simple_trainer_2dgs.run_training_2dgs(configs[1])
-    assert distloss == [False, False, True]
+    # Steps with the same settings share a compiled function, which calls the renderer once.
+    for max_steps, expected in ((2, [False]), (3, [False, True])):
+        distloss.clear()
+        configs[1].max_steps = max_steps
+        simple_trainer_2dgs.run_training_2dgs(configs[1])
+        assert distloss == expected
+
+
+def test_example_simple_trainer_2dgs_repeats_a_step_that_ran_out_of_intersections(monkeypatch):
+    import simple_trainer_2dgs
+
+    render, capacities = simple_trainer_2dgs.rasterization_2dgs, []
+
+    def small(*args, max_isects=None, **kwargs):
+        if "distloss" in kwargs:  # not the images of the synthetic scene
+            capacities.append(max_isects)
+            max_isects = max_isects or 64
+        return render(*args, max_isects=max_isects, **kwargs)
+
+    cfg = simple_trainer_2dgs.Config2DGS(max_steps=3, sh_degree=0)
+    expected = simple_trainer_2dgs.run_training_2dgs(cfg)
+    monkeypatch.setattr(simple_trainer_2dgs, "rasterization_2dgs", small)
+    result = simple_trainer_2dgs.run_training_2dgs(cfg)
+    assert len(capacities) == 2 and capacities[0] is None and capacities[1] > 64
+    assert result["loss"] == pytest.approx(expected["loss"], rel=1e-4)
+
+
+def test_example_simple_trainer_2dgs_undistorts_the_images(tmp_path: Path, monkeypatch):
+    import simple_trainer_2dgs
+
+    scene = _write_mini_colmap_scene(tmp_path / "colmap")
+    camera = "1 SIMPLE_RADIAL 32 32 40.0 16.0 16.0 0.5\n"
+    (scene / "sparse" / "0" / "cameras.txt").write_text(camera, encoding="utf-8")
+    frame = load_colmap_images(scene, undistort=True)[0]
+    assert frame.camera.width < 32 and frame.mask is not None and not frame.mask.all()
+
+    render, sizes = simple_trainer_2dgs.rasterization_2dgs, set()
+
+    def spy(*args, **kwargs):
+        sizes.add((kwargs["width"], kwargs["height"]))
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(simple_trainer_2dgs, "rasterization_2dgs", spy)
+    cfg = simple_trainer_2dgs.Config2DGS(data_dir=scene, resolution=1, max_steps=2, sh_degree=0)
+    load_image, losses = Frame.load_image, []
+    for outside in (0.0, 1.0):  # the color of the pixels that the distorted image does not show
+        monkeypatch.setattr(
+            Frame,
+            "load_image",
+            lambda self, color=outside: jnp.where(self.mask[..., None], load_image(self), color),
+        )
+        losses.append(simple_trainer_2dgs.run_training_2dgs(cfg)["loss"])
+    assert sizes == {(frame.camera.width, frame.camera.height)}
+    assert losses[0] == pytest.approx(losses[1], rel=1e-5)
 
 
 def test_eval_m360_checks_the_lpips_weights_before_training(tmp_path: Path, monkeypatch):
@@ -317,6 +416,177 @@ def test_simple_viewer_listens_on_localhost_by_default(monkeypatch):
             with pytest.raises(InterruptedError):
                 simple_viewer.main()
     assert [call.kwargs["host"] for call in server.call_args_list] == ["127.0.0.1", "0.0.0.0"]
+
+
+def test_simple_viewer_goes_on_after_a_failed_render(monkeypatch, capsys):
+    import simple_viewer
+
+    camera = SimpleNamespace(
+        wxyz=np.array([1.0, 0.0, 0.0, 0.0]), position=np.zeros(3), fov=1.0, aspect=1.0
+    )
+    camera.on_update = lambda callback: setattr(camera, "moved", callback)
+    images = []
+    client = SimpleNamespace(
+        camera=camera,
+        scene=SimpleNamespace(set_background_image=lambda image, **_: images.append(image)),
+    )
+
+    class Server:
+        gui = SimpleNamespace()
+        polls = 0
+
+        def on_client_connect(self, callback):
+            callback(client)
+
+        def get_clients(self):
+            return {0: client}
+
+        def stop(self):
+            pass
+
+    handles = {}
+
+    def add(label, *_, initial_value, **__):
+        handles[label] = SimpleNamespace(value=initial_value, on_update=lambda callback: callback)
+        return handles[label]
+
+    Server.gui.add_dropdown = Server.gui.add_slider = Server.gui.add_text = add
+    calls = []
+
+    def render(self, camera, **_):
+        calls.append(camera)
+        if len(calls) == 1:
+            raise RuntimeError("out of memory")
+        return np.zeros((4, 4, 3), np.uint8)
+
+    class Changes(simple_viewer.Event):
+        """The camera moves in the 20th waiting period, and the user stops the program in the 40th."""
+
+        periods = 0
+
+        def wait(self, timeout=None):
+            self.periods += 1
+            if self.periods == 20:
+                assert len(calls) == 1 and not images
+                assert "out of memory" in handles["Render FPS"].value
+                camera.moved(camera)
+            if self.periods == 40:
+                raise KeyboardInterrupt
+            return self.is_set()
+
+    monkeypatch.setattr(simple_viewer, "Event", Changes)
+    monkeypatch.setattr(simple_viewer.viser, "ViserServer", lambda **_: Server())
+    monkeypatch.setattr(simple_viewer.UnifiedViewerRenderer, "render", render)
+    monkeypatch.setattr(sys, "argv", ["simple_viewer.py"])
+    simple_viewer.main()
+    assert len(images) == 1
+    assert capsys.readouterr().err.count("RuntimeError: out of memory") == 1
+
+
+def _write_mini_endonerf_capture(root: Path, frames: int = 6, size: int = 32) -> Path:
+    """A static camera at z = -2.5 in front of a plane at depth 3 whose color changes with time."""
+    for name in ("images", "depth", "masks"):
+        (root / name).mkdir(parents=True)
+    # LLFF: columns down, right, back, position and (height, width, focal length)
+    pose = np.array([[0, 1, 0, 0, size], [-1, 0, 0, 0, size], [0, 0, 1, -2.5, 36.0]])
+    np.save(
+        root / "poses_bounds.npy", np.tile(np.append(pose.reshape(-1), [0.5, 5.0]), (frames, 1))
+    )
+    mask = np.zeros((size, size), np.uint8)
+    mask[24:, 24:] = 255  # a surgical tool
+    for i in range(frames):
+        color = np.full((size, size, 3), (60 + 30 * i, 120, 90), np.uint8)
+        depth = np.full((size, size), 3, np.uint8)
+        depth[0, 0] = 250  # an outlier far behind the scene
+        for name, array in (("images", color), ("depth", depth), ("masks", mask)):
+            Image.fromarray(array).save(root / name / f"{i:06d}.png")
+    return root
+
+
+def test_example_dynamic_surgical_evaluates_and_saves(tmp_path: Path):
+    import dynamic_surgical_trainer as example
+
+    cfg = example.Config(
+        data_dir=_write_mini_endonerf_capture(tmp_path / "capture"),
+        test_every=3,
+        coarse_steps=2,
+        fine_steps=6,
+        init_max_points=300,
+        lr_hexplane=0.1,
+        lr_deform_mlp=0.05,
+        result_dir=tmp_path / "out",
+        save_ckpt=True,
+        save_gif=True,
+    )
+    result = example.run_dynamic_training(cfg)
+    with Image.open(tmp_path / "out" / "preview.gif") as gif:
+        assert gif.size == (32, 32)
+
+    # The saved model gives the renders of the evaluation, whose frames were not trained on.
+    saved = load_checkpoint(tmp_path / "out" / "ckpt")
+    model = example.build_components(cfg)
+    assert model["data"][-1].tolist() == pytest.approx([0.0, 2 / 6, 3 / 6, 5 / 6])
+    assert model["test_frames"][-1].tolist() == pytest.approx([1 / 6, 4 / 6])
+    assert model["hexplane"].bounds == saved["metadata"]["hex_bounds"]
+    for name in ("hexplane", "deform_net"):
+        params = saved["aux"][name]["params"]
+        for key, value in nnx.to_flat_state(nnx.state(model[name], nnx.Param)):
+            value.set_value(params.pop(".".join(map(str, key))))
+        assert not params
+    psnrs = {"moving": [], "still": []}
+    for image, mask, K, viewmat, t in zip(*model["test_frames"], strict=True):
+        for name, networks in (
+            ("moving", (model["hexplane"], model["deform_net"])),
+            ("still", None),
+        ):
+            render = example.render_frame(saved["splats"], networks, viewmat, K, t, 32, 32)[0]
+            error = (np.clip(render[0, ..., :3], 0.0, 1.0) - np.asarray(image))[np.asarray(mask)]
+            psnrs[name].append(-10.0 * math.log10(np.mean(error**2)))
+    assert result["val_psnr"] == pytest.approx(np.mean(psnrs["moving"]), abs=1e-3)
+    assert abs(result["val_psnr"] - np.mean(psnrs["still"])) > 0.01
+
+
+def test_example_dynamic_surgical_starts_from_the_requested_points(tmp_path: Path, monkeypatch):
+    import dynamic_surgical_trainer as example
+
+    capture = _write_mini_endonerf_capture(tmp_path / "capture")
+    configs = []
+    monkeypatch.setattr(example, "run_dynamic_training", configs.append)
+    argv = ["dynamic_surgical_trainer.py", "--data_dir", str(capture), "--init_max_points", "5000"]
+    monkeypatch.setattr(sys, "argv", argv)
+    example.main()
+    model = example.build_components(configs[0])
+    means = np.asarray(model["params"]["means"].get_value())
+    assert len(means) == 5 * (32 * 32 - 8 * 8)  # all pixels of the five training frames
+    # As in gsplat, outliers of the depth are cut at 1.5 times the far bound.
+    assert means[:, 2].max() == pytest.approx(1.5 * 5.0 - 2.5)
+
+    short = example.Config(data_dir=capture, test_every=2, max_frames=2)
+    model = example.build_components(short)
+    assert model["data"][-1].tolist() == pytest.approx([0.0, 2 / 6])
+    assert model["test_frames"][-1].tolist() == pytest.approx([1 / 6])
+
+
+def test_example_dynamic_surgical_compiles_each_stage_once(monkeypatch):
+    import dynamic_surgical_trainer as example
+
+    render, capacities, initial = example.rasterization, [], None
+
+    def spy(*args, max_isects=None, **kwargs):
+        capacities.append(max_isects)
+        return render(*args, max_isects=max_isects or initial, **kwargs)
+
+    monkeypatch.setattr(example, "rasterization", spy)
+    cfg = example.Config(coarse_steps=3, fine_steps=3, width=32, height=32, init_max_points=256)
+    expected = example.run_dynamic_training(cfg)
+    assert capacities == [None, None]
+
+    # A step that runs out of intersections is repeated with room for all of them.
+    capacities.clear()
+    initial = 64
+    result = example.run_dynamic_training(cfg)
+    assert capacities[0] is None and capacities[1] > 64
+    assert result["loss"] == pytest.approx(expected["loss"], rel=1e-4)
 
 
 def test_example_simple_trainer_2dgs_and_dynamic_smoke(tmp_path: Path):

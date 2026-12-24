@@ -23,7 +23,7 @@ from ..data import (
     prefetch_to_device,
     training_frame_dataloader,
 )
-from ..io_manager.colmap import _resize_training_frame
+from ..io_manager.colmap import _resize_training_frames
 from ._config import TrainConfig, create_splats_from_points, parse_resolution_schedule_arg
 
 
@@ -44,7 +44,8 @@ def train(
     """Train a Gaussian splat scene from COLMAP frames and initial points.
 
     The scene scale of the :class:`~splatax.training.Trainer` is 1.1 times the largest distance of
-    a camera from the mean camera position, as in gsplat.
+    a camera from the mean camera position, as in gsplat. With ``resume_from``, it is that of the
+    checkpoint. The image loss leaves out the pixels where ``Frame.mask`` is false.
     """
     cfg = config or TrainConfig()
     if not frames:
@@ -118,6 +119,20 @@ def train(
                     }
                 )
 
+        masks_dev: list[tuple[Array, int]] = []
+        if any(f.mask is not None for f in frames):
+            # All frames get a mask, so that they share a compiled step. The frames of a camera
+            # have the same one, but every image can have its own camera: store the masks as bits.
+            stored: dict[tuple[int, int, int], tuple[Array, int]] = {}
+            for f in frames:
+                size = (f.camera.height, f.camera.width)
+                key = (id(f.mask), *size)
+                if key not in stored:
+                    mask = np.ones(size, dtype=np.bool_) if f.mask is None else f.mask
+                    bits = jnp.asarray(np.packbits(mask, axis=-1)[None])
+                    stored[key] = (bits, mask.shape[-1])
+                masks_dev.append(stored[key])
+
         u8_to_f32 = make_u8_to_f32_transfer()
         loader = training_frame_dataloader(
             frames,
@@ -147,6 +162,9 @@ def train(
                     step_kwargs["camera_ids"] = cam_ids_dev[f_i]
                 if cfg.depth_loss:
                     step_kwargs.update(depths_dev[f_i])
+                if masks_dev:
+                    bits, width = masks_dev[f_i]
+                    step_kwargs["mask"] = jnp.unpackbits(bits, axis=-1, count=width)
                 if frame_obj.camera.camera_model != "pinhole":
                     step_kwargs["camera_model"] = frame_obj.camera.camera_model
                 if rad_dev[f_i] is not None:
@@ -507,9 +525,9 @@ def main(argv: list[str] | None = None) -> None:
         if args.test_every > 0:
             val_frames = _trainer_mod.ColmapDataset(colmap_parser, split="val").to_frames()
         if args.factor is None:
-            frames = [_resize_training_frame(f, args.resolution) for f in frames]
+            frames = _resize_training_frames(frames, args.resolution)
             if val_frames:
-                val_frames = [_resize_training_frame(f, args.resolution) for f in val_frames]
+                val_frames = _resize_training_frames(val_frames, args.resolution)
         points = jnp.asarray(colmap_parser.points, dtype=jnp.float32)
         colors = jnp.asarray(colmap_parser.points_rgb, dtype=jnp.float32) / 255.0
     else:

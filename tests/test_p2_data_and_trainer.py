@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
+import subprocess
 import sys
+from collections import OrderedDict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +22,7 @@ import pytest
 from PIL import Image
 
 from splatax import LPIPS, compute_image_metrics, lpips, psnr, rasterization, ssim
+from splatax._constants import SH_C0
 from splatax.data import ColmapCamera, Frame
 from splatax.io_manager import (
     ColmapDataset,
@@ -488,6 +492,133 @@ def test_train_uses_the_scene_scale_of_gsplat(radius: float, expected: float):
     assert result.scene_scale == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("mode", ["2dgs", "3dgut"])
+def test_trainer_refuses_antialiasing_outside_3dgs(mode: str):
+    points = jnp.ones((4, 3))
+    scene = create_splats_from_points(points, points, sh_degree=0)
+    cfg = TrainConfig(mode=mode, strategy="mcmc", antialiased=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="antialiased=True requires mode='3dgs'"):
+        Trainer(scene, cfg)
+
+
+@pytest.mark.parametrize("strategy", ["default", "mcmc"])
+def test_resumed_run_keeps_its_scene_scale(tmp_path: Path, strategy: str):
+    """The learning rate of the positions, the depth loss and the strategy use the same scale."""
+    points = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
+    cfg = TrainConfig(sh_degree=0, strategy=strategy, means_lr_final=1.6e-6, depth_loss=True)  # type: ignore[arg-type]
+
+    def trainer(scene_scale: float) -> Trainer:
+        scene = create_splats_from_points(points, jnp.ones_like(points), sh_degree=0)
+        return Trainer(scene, cfg, scene_scale=scene_scale)
+
+    camera = jnp.array([[[16.0, 0.0, 8.0], [0.0, 16.0, 8.0], [0.0, 0.0, 1.0]]])
+    batch = (jnp.eye(4)[None], camera, jnp.ones((1, 16, 16, 3)))
+    depths = {"depth_points": jnp.array([[8.0, 8.0]]), "depth_values": jnp.array([1.0])}
+    original, resumed = trainer(3.0), trainer(1.0)
+    resumed.train_step(0, *batch, **depths)  # compiles the depth loss with the other scale
+    resumed.load_checkpoint(original.save_checkpoint(tmp_path / "ckpt"))
+    assert resumed.scene_scale == 3.0
+    assert resumed.strategy_state.get("scene_scale", 3.0) == 3.0
+    for step in (0, 500):
+        assert resumed.current_means_lr(step) == original.current_means_lr(step)
+    losses = [t.train_step(0, *batch, **depths)["loss"] for t in (original, resumed)]
+    assert losses[0] == pytest.approx(losses[1], rel=1e-5)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"mode": "2dgs", "normal_loss_weight": 0.05, "normal_start_iter": -1},
+        {"mode": "3dgut"},
+        {"packed": True},
+        {"post_processing": "ppisp", "pose_opt": True},
+        {"tile_bwd_keep_ratio": 0.5, "tile_bwd_start_iter": 0},
+        {"resolution_schedule": ((10, 2),)},
+    ],
+    ids=["3dgs", "2dgs", "3dgut", "packed", "aux", "tile-sampling", "half-size"],
+)
+def test_training_leaves_out_masked_pixels(options):
+    """The target at masked pixels and the Gaussians in front of them have no effect."""
+    x = jnp.array([-0.7, -0.6, 0.6, 0.7])
+    points = jnp.stack([x, jnp.zeros(4), jnp.full(4, 2.0)], axis=-1)
+    K = jnp.array([[[40.0, 0.0, 24.0], [0.0, 40.0, 16.0], [0.0, 0.0, 1.0]]])
+    mask = jnp.ones((1, 32, 48), dtype=bool).at[..., :23].set(False)
+    target = jax.random.uniform(jax.random.key(0), (1, 32, 48, 3))
+    runs = []
+    for value in (0.0, 1.0):
+        scene = create_splats_from_points(
+            points, jnp.full((4, 3), 0.5), sh_degree=0, init_scale=0.05
+        )
+        trainer = Trainer(scene, TrainConfig(sh_degree=0, **options), num_views=1)
+        before = scene.splats["sh0"].get_value().copy()
+        masked_target = jnp.where(mask[..., None], target, value)
+        losses = [
+            trainer.train_step(step, jnp.eye(4)[None], K, masked_target, mask=mask)["loss"]
+            for step in range(3)
+        ]
+        change = jnp.abs(scene.splats["sh0"].get_value() - before).max(axis=(1, 2))
+        assert (change[:2] == 0).all() and (change[2:] > 0).all()
+        runs.append(losses)
+    assert runs[0] == pytest.approx(runs[1], rel=1e-5)
+
+
+def test_training_step_requires_a_mask_of_the_size_of_the_image():
+    points = jnp.array([[0.0, 0.0, 2.0]])
+    trainer = Trainer(create_splats_from_points(points, points, sh_degree=0), TrainConfig())
+    batch = (jnp.eye(4)[None], jnp.eye(3)[None], jnp.ones((1, 16, 16, 3)))
+    with pytest.raises(ValueError, match=r"mask \(1, 16, 8\)"):
+        trainer.train_step(0, *batch, mask=jnp.ones((1, 16, 8), dtype=bool))
+
+
+def _undistorted_images_of_a_white_wall(root: Path, resolution: int = 1) -> list[Frame]:
+    """The corners of the images are not in the photos."""
+    pose = (1, 0, 0, 0)
+    _write_colmap_binary_scene(
+        root,
+        [(1, 2, 64, 48, (50, 32, 24, 0.3))],
+        [(i + 1, pose, (0.1 * i - 0.1, 0, 0), 1, f"im{i}.png") for i in range(3)],
+        [(1, (0, 0, 2), (255, 255, 255), [(1, 0)])],
+    )
+    for i in range(3):
+        Image.new("RGB", (64, 48), "white").save(root / "images" / f"im{i}.png")
+    return load_colmap_images(root, resolution=resolution, undistort=True)
+
+
+@pytest.mark.parametrize("resolution", [1, 2, 40])
+def test_mask_keeps_only_pixels_of_the_photo(tmp_path: Path, resolution: int):
+    frames = _undistorted_images_of_a_white_wall(tmp_path, resolution)
+    mask = frames[0].mask
+    assert mask is not None and 0.02 < 1.0 - mask.mean() < 0.2
+    assert all(frame.mask is mask for frame in frames)
+    assert (frames[0].load_rgb()[mask] > 250).all()
+
+
+def test_undistorted_border_is_not_trained_as_black(tmp_path: Path):
+    frames = _undistorted_images_of_a_white_wall(tmp_path)
+    x, y = np.meshgrid(np.linspace(-1.6, 1.6, 24), np.linspace(-1.2, 1.2, 18))
+    points = jnp.asarray(np.stack([x.ravel(), y.ravel(), np.full(x.size, 2.0)], axis=-1))
+    cfg = TrainConfig(max_steps=100, sh_degree=0, num_workers=0)
+    trainer = train(frames, points, jnp.ones_like(points), cfg)
+    corners = trainer.scene.splats["sh0"].get_value()[jnp.array([0, 23, -24, -1])]
+    assert (corners > 0.5 / SH_C0 - 1e-3).all()
+    assert trainer.evaluate(frames)["psnr"] > 30.0
+
+
+def test_images_with_and_without_a_mask_share_a_training_step(tmp_path: Path, monkeypatch):
+    import splatax.training.trainer as trainer_module
+
+    monkeypatch.setattr(trainer_module, "_SHARED_JIT_STEP_CACHE", OrderedDict())
+    Image.new("RGB", (30, 32), "white").save(tmp_path / "image.png")
+    camera = ColmapCamera(np.eye(4, dtype=np.float32), 30.0, 30.0, 15.0, 16.0, 30, 32)
+    masks = [np.tri(32, 30, dtype=bool), None, np.tri(32, 30, dtype=bool)]
+    frames = [Frame(tmp_path / "image.png", camera, mask=mask) for mask in masks]
+    points = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
+    trainer = train(frames, points, points, TrainConfig(max_steps=6, sh_degree=0, num_workers=0))
+    (compiled,) = trainer._jit_step_cache.values()
+    assert compiled._cache_size() == 1
+
+
 def test_view_command_starts_at_the_first_camera_of_a_normalized_model(tmp_path: Path):
     from splatax import viewer
 
@@ -706,6 +837,26 @@ def test_checkpoint_restores_components_signals_and_adam_steps(tmp_path: Path):
     np.testing.assert_array_equal(
         state["exp_avg_sq"], opt.state[id(scene.splats["shN"])]["exp_avg_sq"]
     )
+
+
+def test_checkpoint_loads_without_the_device_that_saved_it(tmp_path: Path):
+    """For example, a checkpoint of a GPU on a computer without one."""
+    code = """
+import sys
+import jax
+from splatax.training import save_checkpoint
+means = jax.device_put(jax.numpy.arange(6.0).reshape(2, 3), jax.devices()[1])
+save_checkpoint(sys.argv[1], splats={"means": means}, step=3)
+"""
+    two_devices = {
+        "JAX_PLATFORMS": "cpu",
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=2",
+    }
+    path = tmp_path / "ckpt"
+    subprocess.run([sys.executable, "-c", code, path], env=os.environ | two_devices, check=True)
+    means = load_checkpoint(path)["splats"]["means"]
+    np.testing.assert_array_equal(means, np.arange(6.0).reshape(2, 3))
+    assert means.devices() == jnp.zeros(()).devices()
 
 
 def test_legacy_checkpoint_restores_single_component_and_step(tmp_path: Path):

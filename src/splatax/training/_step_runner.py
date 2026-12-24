@@ -343,6 +343,12 @@ def run_compiled_train_step(
     lrs, opt_hparams = _optimizer_inputs(self, step)
     refine_mcmc, inject_noise, noise_scale = _mcmc_schedule(self, step)
     aux_key, aux_in, depth_m = _auxiliary_inputs(self, batch, camera_model, has_aux)
+    device = self._step_device(state.params["means"], batch.target_rgb)
+    if device is not None:
+        state, mcmc_rng, aux_in = jax.tree.map(
+            lambda x: x if getattr(x, "committed", True) else jax.device_put(x, device),
+            (state, mcmc_rng, aux_in),
+        )
     can_dyn_sh, shn_mode, use_shn_v_gate = _sh_options(
         self, trainer_cls, step, state, n, C, opt_hparams
     )

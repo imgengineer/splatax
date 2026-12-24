@@ -273,7 +273,9 @@ def run_training(cfg: Config) -> dict[str, float]:
     strategy = (
         MCMCStrategy(cap_max=cfg.cap_max, verbose=False)
         if cfg.strategy == "mcmc"
-        else DefaultStrategy(absgrad=cfg.absgrad, verbose=False)
+        else DefaultStrategy(
+            absgrad=cfg.absgrad, grow_grad2d=0.0006 if cfg.absgrad else 0.0002, verbose=False
+        )
     )
     strategy.check_sanity(scene.splats, optimizers)
     strategy_state = (
@@ -316,6 +318,10 @@ def run_training(cfg: Config) -> dict[str, float]:
                 }
         if loaded.get("strategy_state"):
             strategy_state.update(loaded["strategy_state"])
+        # The learning rate of the positions goes on with the same scale as the strategy.
+        scene_scale = loaded["metadata"].get(
+            "scene_scale", strategy_state.get("scene_scale", scene_scale)
+        )
         start_step = int(loaded["step"]) + 1
         aux_loaded = loaded.get("aux") or {}
         if bil_grids is not None and "bilateral_grid" in aux_loaded:
@@ -721,6 +727,7 @@ def run_training(cfg: Config) -> dict[str, float]:
                         "sh_degree": cfg.sh_degree,
                         "strategy": cfg.strategy,
                         "normalize": normalize,
+                        "scene_scale": scene_scale,
                     },
                 )
         if colmap_iter is not None:

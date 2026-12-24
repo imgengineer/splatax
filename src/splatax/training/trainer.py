@@ -46,6 +46,7 @@ from ._bucket_sync import _BucketSyncDict
 from ._cli import main as main, train as train
 from ._config import (
     TrainConfig as TrainConfig,
+    _downsample_mask,
     _downsample_view as _downsample_view,
     _xla_deterministic_ops_enabled,
     create_splats_from_points as create_splats_from_points,
@@ -123,15 +124,11 @@ class Trainer:
                     "post_processing='bilateral_grid'; on GPU, depth_loss also needs "
                     f"XLA_FLAGS=--xla_gpu_deterministic_ops=true; got {', '.join(unsupported)}"
                 )
-        self.scene_scale = float(scene_scale)
+        if self.cfg.antialiased and self.cfg.mode != "3dgs":
+            raise ValueError(f"antialiased=True requires mode='3dgs', got {self.cfg.mode!r}")
+        self._set_scene_scale(scene_scale)
         self.num_views = max(int(num_views), 1)
         self.num_cameras = max(int(num_cameras), 1)
-        self._base_means_lr = float(self.cfg.means_lr) * self.scene_scale
-        self._final_means_lr = (
-            float(self.cfg.means_lr_final) * self.scene_scale
-            if self.cfg.means_lr_final is not None
-            else None
-        )
         self.last_eval_metrics: dict[str, float] | None = None
 
         lr_map = {
@@ -323,6 +320,15 @@ class Trainer:
         self._empty_isects: tuple[Any, Array] | None = None
         if self.cfg.use_bucketing:
             self._attach_bucket_hooks()
+
+    def _set_scene_scale(self, scene_scale: float) -> None:
+        self.scene_scale = float(scene_scale)
+        self._base_means_lr = float(self.cfg.means_lr) * self.scene_scale
+        self._final_means_lr = (
+            float(self.cfg.means_lr_final) * self.scene_scale
+            if self.cfg.means_lr_final is not None
+            else None
+        )
 
     def _set_shn_threshold(self, value: float) -> None:
         """Set the second moment up to which rows of ``shN`` are dropped (negative: keep all)."""
@@ -626,15 +632,20 @@ class Trainer:
             )
         return required
 
-    def _isect_record(self, *step_inputs: Array) -> Array:
-        """Return the record of the last unchecked step, or an empty one after a check.
+    @staticmethod
+    def _step_device(*step_inputs: Array) -> jax.Device | None:
+        """Return the device to which a step on ``step_inputs`` commits its outputs, if any.
 
-        JAX compiles a step again when an input changes from uncommitted to committed. The empty
-        record is therefore committed like the outputs of a step on ``step_inputs``.
+        JAX compiles a step again when an input changes from uncommitted to committed. The arrays
+        that a step takes from the last one are therefore committed for the first step too.
         """
+        return next((_array_device(x) for x in step_inputs if getattr(x, "committed", False)), None)
+
+    def _isect_record(self, *step_inputs: Array) -> Array:
+        """Return the record of the last unchecked step, or an empty one after a check."""
         if self._pending_isects is not None:
             return self._pending_isects
-        dev = next((_array_device(x) for x in step_inputs if getattr(x, "committed", False)), None)
+        dev = self._step_device(*step_inputs)
         if self._empty_isects is None or self._empty_isects[0] != dev:
             self._empty_isects = (dev, _put_on_device(np.zeros((3,), dtype=np.int32), dev))
         return self._empty_isects[1]
@@ -804,11 +815,15 @@ class Trainer:
         camera_ids: Array | None = None,
         depth_points: Array | None = None,
         depth_values: Array | None = None,
+        mask: Array | None = None,
         camera_model: str = "pinhole",
         radial_coeffs: Array | None = None,
         tangential_coeffs: Array | None = None,
     ) -> dict[str, Any]:
         """Run one forward + backward + optimizer + densification step.
+
+        The image loss leaves out the pixels where ``mask``, ``[C, H, W]``, is false: they are black
+        in both images.
 
         With ``TrainConfig.depth_loss``, ``depth_points`` holds the pixel coordinates ``(u, v)`` of
         the depth samples of every camera, ``[C, M, 2]``, and ``depth_values`` their depths
@@ -816,6 +831,12 @@ class Trainer:
         whose depth is not positive. Each ``M`` compiles its own step, so pad views with fewer
         samples with the depth 0.
         """
+        if mask is not None:
+            mask = jnp.asarray(mask, dtype=jnp.bool_)
+            if mask.shape != target_rgb.shape[:-1]:
+                raise ValueError(
+                    f"mask {mask.shape} must have the shape {target_rgb.shape[:-1]} of target_rgb"
+                )
         if self._res_schedule:
             ds_factor = 1
             for until_s, ds_f in self._res_schedule:
@@ -826,6 +847,8 @@ class Trainer:
                 h_raw, w_raw = int(target_rgb.shape[-3]), int(target_rgb.shape[-2])
                 if h_raw // ds_factor >= 16 and w_raw // ds_factor >= 16:
                     target_rgb, Ks = _downsample_view(target_rgb, Ks, ds_factor)
+                    if mask is not None:
+                        mask = _downsample_mask(mask, ds_factor)
                     if depth_points is not None:
                         depth_points = depth_points.at[..., :2].divide(jnp.float32(ds_factor))
         sh_degree = min(step // max(self.cfg.sh_degree_interval, 1), self.cfg.sh_degree)
@@ -893,6 +916,7 @@ class Trainer:
             else None,
             depth_points=jnp.asarray(depth_points, dtype=jnp.float32) if has_depth else None,
             depth_values=jnp.asarray(depth_values, dtype=jnp.float32) if has_depth else None,
+            mask=mask,
         )
 
         if self.cfg.use_jit and not self.cfg.packed and (is_default or is_mcmc):
@@ -1136,6 +1160,8 @@ class Trainer:
     ) -> dict[str, float]:
         """Evaluate rendered novel views on ``val_frames`` using PSNR, SSIM, and LPIPS.
 
+        Pixels where ``Frame.mask`` is false are black in both images.
+
         With ``post_processing="ppisp"``, the renders get the learned vignetting and response curve
         of the camera ``Frame.camera_idx``. Corrections of single training images (the exposure and
         colors of the PPISP, the bilateral grid and the camera poses) are not applied, because
@@ -1161,7 +1187,10 @@ class Trainer:
         return save_trainer_checkpoint(self, path, step=step, overwrite=overwrite)
 
     def load_checkpoint(self, path: str | Path) -> int:
-        """Restore full training state from an Orbax checkpoint and return its saved ``step``."""
+        """Restore full training state from an Orbax checkpoint and return its saved ``step``.
+
+        This includes the scene scale, which replaces that of the constructor.
+        """
         return load_trainer_checkpoint(self, path)
 
     def export(

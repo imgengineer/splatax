@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import math
 import time
+import traceback
 from pathlib import Path
 from threading import Event, Lock
 from typing import Literal
@@ -251,17 +252,18 @@ def main() -> None:
         def _on_cam(_cam):
             dirty.set()
 
+        dirty.set()
+
     print(
         f"splatax viewer ({args.mode}, {renderer.num_gaussians} Gaussians) "
         f"listening on http://{args.host}:{args.port}"
     )
     try:
         while True:
-            dirty.wait(timeout=0.05)
+            if not dirty.wait(timeout=0.05):
+                continue
             dirty.clear()
             clients = list(server.get_clients().values())
-            if not clients:
-                continue
             w, h = RESOLUTIONS[res_dropdown.value]
             with lock:
                 for client in clients:
@@ -274,9 +276,14 @@ def main() -> None:
                         w,
                         h,
                     )
-                    frame = renderer.render(
-                        cam, display=display_dropdown.value, sh_degree=int(sh_slider.value)
-                    )
+                    try:
+                        frame = renderer.render(
+                            cam, display=display_dropdown.value, sh_degree=int(sh_slider.value)
+                        )
+                    except Exception as exc:  # the next change of the view may render again
+                        traceback.print_exc()
+                        fps_text.value = f"Rendering failed: {exc}"
+                        continue
                     client.scene.set_background_image(frame, format="jpeg")
                     dt = max(time.perf_counter() - t0, 1e-6)
                     fps_text.value = f"{1.0 / dt:.1f}"

@@ -8,6 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- `Trainer` raises an error for `antialiased=True` with `mode="2dgs"` or `mode="3dgut"`, as `splatax-train` already does. In 2DGS, the option had no effect. In 3DGUT, the first training step failed.
+- `--absgrad` in `examples/simple_trainer.py` and `examples/simple_trainer_2dgs.py` raises the gradient threshold of the densification from 0.0002 to 0.0006, as in `splatax-train`.
+- `examples/simple_trainer_2dgs.py` undistorts the images of cameras with lens distortion, as gsplat does. The distortion used to be ignored.
+
+### Added
+- `examples/dynamic_surgical_trainer.py` prints the PSNR of the frames that are left out of the training. `--save_ckpt` saves the trained model, `--save_gif` renders all frames, and `--init_max_points` sets the number of initial Gaussians, which was always 512.
+- `Trainer.train_step` has the new argument `mask`, which leaves pixels out of the image loss. `train` takes it from `Frame.mask`.
+
+### Fixed
+- `splatax-train` trained the pixels of undistorted images that the photo does not show as black. Such pixels occur in the corners with pincushion distortion. They no longer count in the image loss, and `Trainer.evaluate` makes them black in both images. The same holds for the partly black pixels next to them in reduced images.
+- Checkpoints saved on a GPU can be loaded on a computer without one. This used to raise an error.
+- A resumed run goes on with the scene scale of its checkpoint. Before, the learning rate of the positions and the depth loss used the scale of the new run. The two differ for checkpoints of COLMAP data from versions before 0.1.9.
+- The training step was compiled again after steps 1 and 21, and in long `mcmc` runs once more after the first refinement. It is now compiled only when its shapes or options change, which saves about 1 to 1.6 s per run on an RTX 5090. The results are the same.
+- Two examples trained without compilation. On an RTX 5090, a step of `examples/simple_trainer_2dgs.py` now takes 10 ms instead of 770 ms on Room (`images_4`). The two stages of `examples/dynamic_surgical_trainer.py` take 10 and 16 ms per step instead of 600 and 1,020 ms with 50,000 Gaussians at 640×512.
+- `examples/dynamic_surgical_trainer.py` limits the depth of the initial Gaussians as gsplat does, so that outliers in the stereo depth no longer stretch the scene.
+- `examples/simple_viewer.py` rendered all the time, even if nothing changed, and ended when a frame could not be rendered. It now renders after changes only and shows the error.
+
 ## [0.1.9] - 2026-12-23
 
 ### Changed

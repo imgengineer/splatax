@@ -39,6 +39,13 @@ def _downsample_view(target_rgb: Array, Ks: Array, factor: int) -> tuple[Array, 
     return ds, ks_ds
 
 
+def _downsample_mask(mask: Array, factor: int) -> Array:
+    """Keep the pixels of :func:`_downsample_view` whose ``factor ** 2`` pixels are all kept."""
+    h, w = int(mask.shape[-2]) // factor, int(mask.shape[-1]) // factor
+    crop = mask[..., : h * factor, : w * factor]
+    return crop.reshape(*mask.shape[:-2], h, factor, w, factor).all(axis=(-3, -1))
+
+
 def _xla_deterministic_ops_enabled() -> bool:
     """Whether ``XLA_FLAGS`` turns on ``--xla_gpu_deterministic_ops`` (the last setting wins).
 

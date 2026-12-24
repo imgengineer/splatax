@@ -8,6 +8,24 @@
 
 ## [Unreleased]
 
+### 变更
+- `antialiased=True` 与 `mode="2dgs"` 或 `mode="3dgut"` 同时使用时，`Trainer` 会报错，与 `splatax-train` 一致。此前该选项在 2DGS 中不起作用，在 3DGUT 中到第一个训练步才失败。
+- `examples/simple_trainer.py` 与 `examples/simple_trainer_2dgs.py` 的 `--absgrad` 把致密化的梯度阈值由 0.0002 提高到 0.0006，与 `splatax-train` 一致。
+- `examples/simple_trainer_2dgs.py` 对带镜头畸变的相机先去畸变，与 gsplat 一致，此前忽略畸变。
+
+### 新增
+- `examples/dynamic_surgical_trainer.py` 输出未参与训练的帧的 PSNR。`--save_ckpt` 保存训练好的模型，`--save_gif` 渲染全部帧，`--init_max_points` 设置初始高斯数，此前固定为 512。
+- `Trainer.train_step` 新增参数 `mask`，被遮住的像素不计入图像损失。`train` 使用 `Frame.mask`。
+
+### 修复
+- 去畸变图像中照片没有拍到的像素，`splatax-train` 此前当作黑色训练。枕形畸变的图像四角会有这样的像素。现在它们不计入图像损失，`Trainer.evaluate` 把两幅图像中的这些像素都设为黑色；图像缩小后，旁边混入黑色的像素也同样处理。
+- 在 GPU 上保存的检查点可以在没有 GPU 的机器上加载，此前会报错。
+- 续训沿用检查点的场景尺度。此前位置学习率与深度损失采用新一次运行的尺度，对 0.1.9 之前的版本在 COLMAP 数据上保存的检查点，两者不同。
+- 训练步在第 1 步与第 21 步之后会重复编译，较长的 `mcmc` 训练在首次增删高斯之后还会再编译一次。现在只在形状或选项改变时编译，在 RTX 5090 上每次训练省约 1 至 1.6 秒，结果不变。
+- 有两个示例的训练没有编译。在 RTX 5090 上，`examples/simple_trainer_2dgs.py` 在 Room（`images_4`）上的每步耗时由 770 ms 降至 10 ms；`examples/dynamic_surgical_trainer.py` 在 640×512、50,000 个高斯时，两个阶段的每步耗时由 600 与 1,020 ms 降至 10 与 16 ms。
+- `examples/dynamic_surgical_trainer.py` 与 gsplat 一样限制初始高斯的深度，双目深度中的离群值不再拉大场景。
+- `examples/simple_viewer.py` 在画面没有变化时也不停渲染，某一帧渲染失败时直接退出。现在只在有变化时渲染，失败时显示错误信息。
+
 ## [0.1.9] - 2026-12-23
 
 ### 变更

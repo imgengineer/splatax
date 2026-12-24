@@ -399,7 +399,7 @@ def test_evaluation_retries_truncated_views(monkeypatch, mode):
         height=H,
         sh_degree=1,
     )
-    frame = SimpleNamespace(camera=camera, load_image=lambda: ref[0][0, ..., :3])
+    frame = SimpleNamespace(camera=camera, mask=None, load_image=lambda: ref[0][0, ..., :3])
     scores = trainer.evaluate([frame, frame], lpips_fn=lambda x, y: jnp.mean(jnp.abs(x - y)))
     assert scores["psnr"] > 90
 

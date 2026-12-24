@@ -116,16 +116,21 @@ def test_training_empty_scene_is_rejected_before_compilation():
     assert not trainer._jit_step_cache
 
 
-@pytest.mark.parametrize("bucket,committed", [(True, True), (True, False), (False, False)])
-def test_training_step_compiles_once_per_shape(monkeypatch, bucket, committed):
+@pytest.mark.parametrize("options", [{}, {"strategy": "mcmc", "pose_opt": True}])
+@pytest.mark.parametrize("bucket", [False, True])
+@pytest.mark.parametrize("committed", [False, True])
+def test_training_step_compiles_once_per_shape(monkeypatch, bucket, committed, options):
     """A step reads the intersection record of the last one, or an empty record after a check."""
     monkeypatch.setattr(trainer_module, "_SHARED_JIT_STEP_CACHE", OrderedDict())
-    pts, cols, _, _, *batch = _make_trainer_inputs(n=64)
-    if committed:  # as the data loader does
-        batch = jax.device_put(batch, jax.devices()[0])
-    trainer = Trainer(create_splats_from_points(pts, cols), TrainConfig(use_bucketing=bucket))
+    pts, cols, _, _, viewmats, Ks, target = _make_trainer_inputs(n=64)
+    if committed:  # as the data loader does on a GPU
+        mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("host",))
+        target = jax.device_put(target, jax.NamedSharding(mesh, jax.sharding.PartitionSpec()))
+    config = TrainConfig(use_bucketing=bucket, **options)
+    trainer = Trainer(create_splats_from_points(pts, cols), config, num_views=1)
+    image_ids = jnp.zeros(1, dtype=jnp.int32)
     for step in (0, 21, 22, 23):  # only step 0 is checked
-        trainer.train_step(step, *batch, sync_loss=False)
+        trainer.train_step(step, viewmats, Ks, target, image_ids=image_ids, sync_loss=False)
     (compiled,) = trainer._jit_step_cache.values()
     assert compiled._cache_size() == 1
 
@@ -1192,7 +1197,7 @@ def test_evaluation_applies_the_isp_of_the_camera_but_not_of_training_images(use
     }
     for camera_idx, image in images.items():
         frame = SimpleNamespace(
-            camera=camera, camera_idx=camera_idx, load_image=lambda image=image: image[0]
+            camera=camera, camera_idx=camera_idx, mask=None, load_image=lambda image=image: image[0]
         )
         metrics = trainer.evaluate([frame], lpips_fn=lambda a, b: jnp.float32(0.0))
         assert metrics["psnr"] > 80.0, camera_idx

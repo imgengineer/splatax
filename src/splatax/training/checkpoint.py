@@ -265,8 +265,11 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
 
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if meta.get("has_orbax_arrays", True):
-        with ocp.StandardCheckpointer() as checkpointer:
-            raw_tree = checkpointer.restore(arrays_dir)
+        # The default device takes the arrays of devices that do not exist here, for example those
+        # of a GPU on a computer without one.
+        args = ocp.args.StandardRestore(fallback_sharding=jnp.zeros(()).sharding)
+        with ocp.Checkpointer(ocp.StandardCheckpointHandler()) as checkpointer:
+            raw_tree = checkpointer.restore(arrays_dir, args=args)
     else:
         raw_tree = {}
     _restore_empty_arrays(raw_tree, meta.get("empty_arrays", {}))

@@ -210,6 +210,9 @@ def evaluate_trainer(
         render_ms_total += (time.perf_counter() - t0) * 1000.0
 
         gt = frame.load_image()
+        if frame.mask is not None:  # as in the training loss
+            mask = jnp.asarray(frame.mask[..., None])
+            pred, gt = jnp.where(mask, pred, 0), jnp.where(mask, gt, 0)
         m = compute_image_metrics(pred, gt, color_correct=do_cc, lpips_fn=lp)
         for k in totals:
             totals[k] += m[k]
@@ -396,6 +399,12 @@ def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
         self.scene.signal = restored.signal
         self.strategy_state.clear()
         self.strategy_state.update(ckpt["strategy_state"])
+        # The learning rate of the positions and the depth loss go on with the same scale as the
+        # strategy. The steps compiled so far contain that of the depth loss.
+        self._set_scene_scale(
+            metadata.get("scene_scale", stats.get("scene_scale", self.scene_scale))
+        )
+        self._jit_step_cache.clear()
 
         if "pose_opt" in aux and self.pose_module is not None:
             self.pose_module.embeds.set_value(aux["pose_opt"]["params"]["embeds"])
