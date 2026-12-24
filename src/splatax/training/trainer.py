@@ -812,7 +812,9 @@ class Trainer:
 
         With ``TrainConfig.depth_loss``, ``depth_points`` holds the pixel coordinates ``(u, v)`` of
         the depth samples of every camera, ``[C, M, 2]``, and ``depth_values`` their depths
-        ``[C, M]``. For a single camera, the first axis can be left out.
+        ``[C, M]``. For a single camera, the first axis can be left out. The loss ignores samples
+        whose depth is not positive. Each ``M`` compiles its own step, so pad views with fewer
+        samples with the depth 0.
         """
         if self._res_schedule:
             ds_factor = 1

@@ -45,6 +45,7 @@
   - Pure JAX 后端：一个数值为 NaN 或无穷的高斯会使全部相机位姿的梯度变为 NaN；`isect_tiles_sparse` 把非活跃瓦片的相交也计入 `max_isects`，可能丢掉需要的相交。
 - **训练与检查点**
   - 一批含多台相机时，`depth_loss` 只在第一台相机的深度图上采样。现在每台相机用自己的深度图：`depth_points` 的形状为 `[C, M, 2]`，`depth_values` 为 `[C, M]`，不符时报错。
+  - `splatax-train --depth-loss` 为每一种稀疏点数各编译一个训练步，致密化每次改变高斯数之后又要重新编译。现在所有图像共用一个训练步：在 Room 上，前 60 步由约 50 秒降为约 9 秒（不开该选项约 6 秒）。`depth_values` 中不大于 0 的样本不再参与 `Trainer.train_step` 的损失。
   - `Trainer.evaluate()` 没有使用 PPISP 学到的暗角与响应曲线。现在应用每个视角所属相机的参数，与 gsplat 一致；针对单张训练图像的校正不用于评测。
   - `post_prune_*` 还会删除大而不透明的高斯，现在只按不透明度删除。
   - 检查点保存 `shn_active_ratio` 的阈值。此前续训之后，评测与导出会用到训练中已停用的球谐系数。检查点目录的权限遵循 umask，此前总是 0700。

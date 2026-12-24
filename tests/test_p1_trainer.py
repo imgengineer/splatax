@@ -1001,6 +1001,49 @@ def test_depth_loss_samples_every_camera_at_its_own_points(options):
         depth_term(cameras, points[0], depths[0])
 
 
+@pytest.mark.parametrize("options", [{"use_jit": False}, {}, {"use_bucketing": True}])
+def test_depth_loss_leaves_out_samples_without_a_depth(options):
+    """Samples padded with the depth 0 train like the samples alone, and only padding like none."""
+    pts, cols, scales, quats, *batch = _make_trainer_inputs(n=40)
+    points, depths = jnp.array([[20.0, 18.0], [24.0, 20.0]]), jnp.array([3.0, 2.0])
+
+    def run(depth_values, weight=1.0):
+        cfg = TrainConfig(sh_degree=2, depth_loss=True, depth_lambda=weight, **options)
+        trainer = Trainer(_build_scene(pts, cols, scales, quats), cfg)
+        padding = len(depth_values) - len(points)
+        samples = {
+            "depth_points": jnp.pad(points, ((0, padding), (0, 0)), constant_values=22.0),
+            "depth_values": depth_values,
+        }
+        losses = [trainer.train_step(step, *batch, **samples)["loss"] for step in range(3)]
+        trainer.sync_bucket()
+        return losses, trainer.scene.splats["means"].get_value()
+
+    losses, means = run(depths)
+    padded_losses, padded_means = run(jnp.pad(depths, (0, 3)))
+    np.testing.assert_allclose(padded_losses, losses, rtol=1e-5)
+    np.testing.assert_allclose(padded_means, means, atol=1e-6)
+    no_depth, _ = run(depths, weight=0.0)
+    assert losses[0] > no_depth[0] + 0.01
+    np.testing.assert_allclose(run(jnp.zeros(5))[0], no_depth, rtol=1e-5)
+
+
+def test_images_with_different_numbers_of_depth_samples_share_a_step(tmp_path: Path):
+    frames = [
+        frame
+        if count is None
+        else dataclasses.replace(
+            frame,
+            depth_points=np.full((count, 2), 8.0, dtype=np.float32),
+            depth_values=np.full(count, 3.0, dtype=np.float32),
+        )
+        for frame, count in zip(_make_tiny_frames(tmp_path, 4), (5, 3, 0, None), strict=True)
+    ]
+    pts, cols, *_ = _make_trainer_inputs(n=24)
+    trainer = train(frames, pts, cols, TrainConfig(max_steps=8, sh_degree=1, depth_loss=True))
+    assert len(trainer._jit_step_cache) == 1
+
+
 def test_checkpoint_restores_the_shn_threshold(tmp_path: Path):
     """Evaluation and export drop the rows of shN below the threshold, also after a resume."""
     pts, cols, *batch = _make_trainer_inputs(n=8)

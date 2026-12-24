@@ -45,6 +45,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Pure JAX backend: one Gaussian with a NaN or infinite value turned the gradients with respect to all camera poses into NaN, and `isect_tiles_sparse` counted the intersections of inactive tiles toward `max_isects`, so needed ones could be dropped.
 - **Training and checkpoints**
   - With several cameras per batch, `depth_loss` sampled only the depth map of the first one. Each camera now uses its own: `depth_points` has the shape `[C, M, 2]` and `depth_values` `[C, M]`, and other shapes raise an error.
+  - `splatax-train --depth-loss` compiled a training step for every number of sparse points, and all of them again after each densification. All images now share one step: the first 60 steps on Room take about 9 s instead of 50 s (6 s without the option). Samples whose `depth_values` are not positive no longer count in the loss of `Trainer.train_step`.
   - `Trainer.evaluate()` ignored the vignetting and the response curve learned by PPISP. It now applies those of the camera of each view, as gsplat does. Corrections of single training images are not used in the evaluation.
   - `post_prune_*` also removed large opaque Gaussians. It now removes Gaussians by their opacity only.
   - Checkpoints contain the threshold of `shn_active_ratio`. Before, evaluation and export after a resume used SH coefficients that training had dropped. The directory of a checkpoint follows the umask. It was always private (0700).

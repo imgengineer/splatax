@@ -169,9 +169,15 @@ def image_loss(
         depth = out[0][..., 3]
         points = batch.depth_points.reshape(depth.shape[0], -1, 2)
         sampled = jax.vmap(_sample_depth_at_points)(depth, points)
-        loss = loss + cfg.depth_lambda * depth_l1_loss(
-            sampled, batch.depth_values.reshape(sampled.shape), scene_scale=cfg.scene_scale
+        values = batch.depth_values.reshape(sampled.shape)
+        # Samples without a depth only pad the arrays. They add 0 to the sum of the mean, and
+        # the last factor takes them out of its denominator.
+        valid = values > 0
+        num_valid = jnp.maximum(jnp.sum(valid, dtype=sampled.dtype), 1)
+        depth_loss = depth_l1_loss(
+            jnp.where(valid, sampled, 0.0), values, scene_scale=cfg.scene_scale
         )
+        loss = loss + cfg.depth_lambda * depth_loss * (valid.size / num_valid)
     if cfg.post_mode == "bilateral_grid" and cfg.bilateral_grid_tv_weight > 0:
         loss = loss + cfg.bilateral_grid_tv_weight * total_variation_loss(post_params)
     elif cfg.post_mode == "ppisp" and cfg.ppisp_reg_weight > 0:

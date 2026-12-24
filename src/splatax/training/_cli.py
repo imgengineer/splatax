@@ -98,14 +98,25 @@ def train(
         ]
         img_ids_dev = [jnp.asarray([i], dtype=jnp.int32) for i in range(len(frames))]
         cam_ids_dev = [jnp.asarray([int(f.camera_idx)], dtype=jnp.int32) for f in frames]
-        depth_pts_dev = [
-            (jnp.asarray(f.depth_points, dtype=jnp.float32) if f.depth_points is not None else None)
-            for f in frames
-        ]
-        depth_vals_dev = [
-            (jnp.asarray(f.depth_values, dtype=jnp.float32) if f.depth_values is not None else None)
-            for f in frames
-        ]
+        depths_dev: list[dict[str, Array]] = []
+        if cfg.depth_loss:
+            # Pad all frames to the same number of samples, so that they share a compiled step.
+            # The loss leaves out samples with the depth 0.
+            num_samples = max(
+                len(f.depth_values) if f.depth_values is not None else 0 for f in frames
+            )
+            for f in frames:
+                depth_points = np.zeros((num_samples, 2), dtype=np.float32)
+                depth_values = np.zeros((num_samples,), dtype=np.float32)
+                if f.depth_points is not None and f.depth_values is not None:
+                    depth_points[: len(f.depth_values)] = f.depth_points
+                    depth_values[: len(f.depth_values)] = f.depth_values
+                depths_dev.append(
+                    {
+                        "depth_points": jnp.asarray(depth_points),
+                        "depth_values": jnp.asarray(depth_values),
+                    }
+                )
 
         u8_to_f32 = make_u8_to_f32_transfer()
         loader = training_frame_dataloader(
@@ -134,9 +145,8 @@ def train(
                 if need_view_ids:
                     step_kwargs["image_ids"] = img_ids_dev[f_i]
                     step_kwargs["camera_ids"] = cam_ids_dev[f_i]
-                if cfg.depth_loss and depth_pts_dev[f_i] is not None:
-                    step_kwargs["depth_points"] = depth_pts_dev[f_i]
-                    step_kwargs["depth_values"] = depth_vals_dev[f_i]
+                if cfg.depth_loss:
+                    step_kwargs.update(depths_dev[f_i])
                 if frame_obj.camera.camera_model != "pinhole":
                     step_kwargs["camera_model"] = frame_obj.camera.camera_model
                 if rad_dev[f_i] is not None:
