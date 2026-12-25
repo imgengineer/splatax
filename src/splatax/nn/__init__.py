@@ -3,37 +3,22 @@
 
 """Flax NNX modules trained together with the Gaussians, and the functions that apply them."""
 
+from ._bilateral_grid import BilateralGrid, apply_bilateral_grid
 from ._deformation import DeformNetwork
 from ._hexplane import HexPlaneField
-from ._hexplane_losses import hexplane_regularization, plane_smoothness, time_l1, time_smoothness
-from ._image_modules import (
-    PPISP,
-    BilateralGrid,
-    CameraOptModule,
-    PPISPConfig,
-    apply_bilateral_grid,
-    apply_pose_deltas_to_camtoworlds,
-    apply_pose_deltas_to_viewmats,
-    apply_ppisp,
-    ppisp_regularization_loss,
-    rotation_6d_to_matrix,
-)
+from ._pose_correction import PoseCorrection, correct_poses, rotation_6d_to_matrix
+from ._ppisp import PPISP, PPISPConfig, apply_ppisp, ppisp_regularization_loss
 
 __all__ = [
     "PPISP",
     "BilateralGrid",
-    "CameraOptModule",
     "DeformNetwork",
     "HexPlaneField",
     "PPISPConfig",
+    "PoseCorrection",
     "apply_bilateral_grid",
-    "apply_pose_deltas_to_camtoworlds",
-    "apply_pose_deltas_to_viewmats",
     "apply_ppisp",
-    "hexplane_regularization",
-    "plane_smoothness",
+    "correct_poses",
     "ppisp_regularization_loss",
     "rotation_6d_to_matrix",
-    "time_l1",
-    "time_smoothness",
 ]

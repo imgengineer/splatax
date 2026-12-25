@@ -51,7 +51,7 @@ from splatax.losses import (
     pearson_depth_loss,
 )
 from splatax.metrics import psnr
-from splatax.nn import DeformNetwork, HexPlaneField, plane_smoothness, time_l1, time_smoothness
+from splatax.nn import DeformNetwork, HexPlaneField
 from splatax.optim import selective_adam
 from splatax.train import TwoStageScheduler
 
@@ -178,30 +178,14 @@ class Deformation(nnx.Module):
 
     def __init__(self, cfg: Config, bounds: float, rngs: nnx.Rngs) -> None:
         self.hexplane = HexPlaneField(
-            bounds=bounds,
-            planes_config={
-                "grid_dimensions": 2,
-                "input_coordinate_dim": 4,
-                "output_coordinate_dim": cfg.hex_output_dim,
-                "resolution": list(cfg.hex_resolution),
-            },
-            multires=cfg.hex_multires,
-            rngs=rngs,
+            cfg.hex_output_dim, cfg.hex_resolution, cfg.hex_multires, bounds=bounds, rngs=rngs
         )
         self.network = DeformNetwork(
-            feature_dim=self.hexplane.feat_dim,
-            hidden_dim=cfg.deform_hidden_dim,
-            num_layers=cfg.deform_num_layers,
-            rngs=rngs,
+            self.hexplane.out_features, cfg.deform_hidden_dim, cfg.deform_num_layers, rngs=rngs
         )
 
     def __call__(self, gaussians: Gaussians, t: Array) -> Gaussians:
-        times = jnp.full((gaussians.num_gaussians, 1), t, dtype=jnp.float32)
-        features = self.hexplane(jnp.concatenate([gaussians.means, times], axis=-1))
-        means, quats, logit_opacities = self.network(
-            gaussians.means, gaussians.quats, gaussians.logit_opacities, times, features
-        )
-        return gaussians.replace(means=means, quats=quats, logit_opacities=logit_opacities)
+        return self.network(gaussians, self.hexplane(gaussians.means, t))
 
 
 class Model(NamedTuple):
@@ -269,7 +253,7 @@ class Metrics(NamedTuple):
     overflow: Array
 
 
-def make_train_step(cfg: Config, strategy: DefaultStrategy, graphdef: nnx.GraphDef, constants):
+def make_train_step(cfg: Config, strategy: DefaultStrategy, graphdef: nnx.GraphDef):
     """Compiled function for one step, and one that makes the state for the first step."""
     optimizer = selective_adam(
         (
@@ -290,12 +274,9 @@ def make_train_step(cfg: Config, strategy: DefaultStrategy, graphdef: nnx.GraphD
     def loss_fn(params, networks, means2d_perturbation, frame: Frames, is_fine, max_intersections):
         deformation, loss = None, 0.0
         if is_fine:
-            deformation = nnx.merge(graphdef, networks, constants)
-            temporal = deformation.hexplane.temporal_planes()
-            loss = (
-                cfg.lambda_plane_smooth * plane_smoothness(deformation.hexplane.spatial_planes())
-                + cfg.lambda_time_smooth * time_smoothness(temporal)
-                + cfg.lambda_time_l1 * time_l1(temporal)
+            deformation = nnx.merge(graphdef, networks)
+            loss = deformation.hexplane.regularization_loss(
+                cfg.lambda_plane_smooth, cfg.lambda_time_smooth, cfg.lambda_time_l1
             )
         out = render_frame(
             Model(*params, deformation),
@@ -368,9 +349,9 @@ def padded(state: State) -> State:
 def run_dynamic_training(cfg: Config) -> dict[str, float]:
     frames, test_frames, depths = load_frames(cfg)
     model = initial_model(cfg, frames, depths)
-    graphdef, networks, constants = nnx.split(model.deformation, nnx.Param, ...)
+    graphdef, networks = nnx.split(model.deformation)
     strategy = DefaultStrategy()
-    init, train_step = make_train_step(cfg, strategy, graphdef, constants)
+    init, train_step = make_train_step(cfg, strategy, graphdef)
     state = padded(init(model, networks))
     n = model.gaussians.num_gaussians
 
@@ -411,7 +392,7 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
     print(f"4DGS training finished in {time.perf_counter() - t0:.2f}s | Final Loss={loss:.4f}")
 
     result = {"loss": loss, "num_gaussians": float(n)}
-    deformation = nnx.merge(graphdef, state.networks, constants) if cfg.fine_steps > 0 else None
+    deformation = nnx.merge(graphdef, state.networks) if cfg.fine_steps > 0 else None
     model = Model(*unpad(state.params, n), deformation)
     if test_frames is not None:
         errors = []
@@ -444,7 +425,7 @@ def save_model(path: Path, model: Model) -> None:
     """Write the Gaussians, their colors and the parameters of the deformation."""
     networks = {
         "/".join(map(str, name)): np.asarray(param.get_value())
-        for name, param in nnx.to_flat_state(nnx.state(model.deformation, nnx.Param))
+        for name, param in nnx.to_flat_state(nnx.state(model.deformation))
     }
     arrays = serialization.to_state_dict(model._replace(deformation=networks))
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -454,12 +435,12 @@ def save_model(path: Path, model: Model) -> None:
 def load_model(path: Path, model: Model) -> Model:
     """The model of :func:`save_model`. ``model`` is an untrained one with the same settings."""
     saved = serialization.msgpack_restore(path.read_bytes())
-    graphdef, networks, constants = nnx.split(model.deformation, nnx.Param, ...)
+    graphdef, networks = nnx.split(model.deformation)
     networks = nnx.map_state(
         lambda name, param: param.replace(saved["deformation"]["/".join(map(str, name))]), networks
     )
     gaussians = serialization.from_state_dict(model.gaussians, saved["gaussians"])
-    return Model(gaussians, saved["colors"], nnx.merge(graphdef, networks, constants))
+    return Model(gaussians, saved["colors"], nnx.merge(graphdef, networks))
 
 
 def main() -> None:

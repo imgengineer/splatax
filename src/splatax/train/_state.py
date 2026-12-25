@@ -13,14 +13,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from flax import struct
+from flax import nnx, struct
 from jax import Array
 
 from .._src.backend import use_pallas
 from ..densify import DefaultStats, DefaultStrategy, bucket_capacity
 from ..densify._padding import resized, resized_gaussians
 from ..gaussians import Gaussians
-from ..nn._image_modules import PPISP, BilateralGrid, CameraOptModule
+from ..nn import PPISP, BilateralGrid, PoseCorrection
 from ..optim._selective_adam import MomentStorage, moment_specs
 from ._config import TrainConfig
 from ._pairs import PairBuffer, empty_record
@@ -30,8 +30,8 @@ class AuxState(NamedTuple):
     """Corrections of the training images that are optimized together with the Gaussians.
 
     Attributes:
-        pose_embeds: Corrections of the camera poses for
-            :func:`splatax.nn.apply_pose_deltas_to_viewmats`, with ``TrainConfig.pose_opt``.
+        pose_embeds: Corrections of the camera poses for :func:`splatax.nn.correct_poses`, with
+            ``TrainConfig.pose_opt``.
         pose_opt_state: State of their optimizer.
         post_params: Parameters for :func:`splatax.nn.apply_bilateral_grid` or
             :func:`splatax.nn.apply_ppisp`, with ``TrainConfig.post_processing``.
@@ -189,12 +189,12 @@ def post_learning_rate(config: TrainConfig) -> float:
 def _initial_aux(config: TrainConfig, num_views: int, num_cameras: int) -> AuxState:
     pose = post = pose_state = post_state = None
     if config.pose_opt:
-        pose = CameraOptModule(num_views).embeds.get_value()
+        pose = PoseCorrection(num_views).embeds.get_value()
         pose_state = pose_optimizer(config.pose_opt_lr, config.pose_opt_reg).init(pose)
     if config.post_processing == "bilateral_grid":
-        post = BilateralGrid(num_views, *config.bilateral_grid_shape).grids.get_value()
+        post = BilateralGrid(num_views, config.bilateral_grid_shape).grids.get_value()
     elif config.post_processing == "ppisp":
-        post = PPISP(num_cameras, num_views).param_dict()
+        post = nnx.to_pure_dict(nnx.state(PPISP(num_cameras, num_views)))
     if post is not None:
         post_state = post_optimizer(post_learning_rate(config)).init(post)
     return AuxState(pose, pose_state, post, post_state)

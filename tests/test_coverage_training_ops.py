@@ -16,16 +16,18 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import nnx
 from PIL import Image
 
 from _training import record_compiled_steps, run_steps, small_scene
 from splatax import Cameras, Gaussians, RenderConfig, io, render
 from splatax._src import backend
+from splatax._src.numerics import _quat_to_rotmat
 from splatax.cameras import ShutterType, SpinningDirection, SpinningLidar
 from splatax.data import ColmapCamera, Frame
 from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.losses import fused_l1_ssim_loss
-from splatax.nn import PPISP, BilateralGrid, CameraOptModule
+from splatax.nn import PPISP, BilateralGrid, PoseCorrection, PPISPConfig
 from splatax.rendering._common import Rendered
 from splatax.train import (
     AuxState,
@@ -183,24 +185,53 @@ def test_the_end_of_the_densification_frees_statistics_and_padding():
     np.testing.assert_allclose(losses[:5], losses[5:], rtol=5e-4)
 
 
-def test_correction_modules():
-    for module, args in ((CameraOptModule, (0,)), (BilateralGrid, (0,)), (PPISP, (0, 1))):
-        with pytest.raises(ValueError, match="positive"):
-            module(*args)
-    poses = CameraOptModule(2)
-    poses.random_init(0.05, jax.random.key(0))
-    c2w = jnp.eye(4, dtype=jnp.float32)[None]
-    corrected = poses(c2w, jnp.array([0]))
-    assert corrected.shape == (1, 4, 4) and jnp.any(corrected != c2w)
-    assert float(poses.reg_loss()) > 0.0
-    poses.zero_init()
-    assert float(poses.reg_loss()) == 0.0
-    np.testing.assert_allclose(poses(c2w, jnp.array([0])), c2w, atol=1e-7)
+def test_pose_correction():
+    viewmats = jnp.eye(4).at[:3, :3].set(_quat_to_rotmat(jnp.array([0.9, 0.1, -0.3, 0.2])))
+    cameras = Cameras(jnp.stack([viewmats, viewmats]), jnp.stack([jnp.eye(3)] * 2), 8, 8)
+    same = PoseCorrection(3)
+    np.testing.assert_allclose(same(cameras, jnp.array([0, 2])).viewmats, cameras.viewmats)
+    assert same.regularization_loss() == 0
 
-    ppisp = PPISP(1, 2)
-    rgb = jnp.full((1, 4, 4, 3), 0.5, dtype=jnp.float32)
-    np.testing.assert_allclose(ppisp(rgb, jnp.array([0]), jnp.array([0])), rgb, atol=1e-6)
-    assert float(ppisp.regularization_loss()) == 0.0
+    # The first camera moves by (1, 2, 3) in its own frame, where the second one stays.
+    poses = PoseCorrection(3, init=nnx.initializers.normal(0.1), rngs=nnx.Rngs(0))
+    assert poses.embeds.shape == (3, 9) and poses.regularization_loss() > 0
+    poses.embeds.set_value(jnp.zeros((3, 9)).at[2, :3].set(jnp.array([1.0, 2.0, 3.0])))
+    moving = cameras.replace(viewmats_end=cameras.viewmats.at[:, 0, 3].add(0.5))
+    moved = poses(moving, jnp.array([2, 0]))
+    for before, after in (
+        (moving.viewmats, moved.viewmats),
+        (moving.viewmats_end, moved.viewmats_end),
+    ):
+        np.testing.assert_allclose(after[1], before[1])
+        np.testing.assert_allclose(after[0, :3, :3], before[0, :3, :3])
+        np.testing.assert_allclose(before[0, :3, 3] - after[0, :3, 3], [1.0, 2.0, 3.0], atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("module", "ids"),
+    [
+        (BilateralGrid(2, (3, 4, 5)), 1),
+        (PPISP(1, 2, PPISPConfig(exposure_reg=0.3)), 2),
+    ],
+    ids=["bilateral_grid", "ppisp"],
+)
+def test_color_corrections_start_as_the_identity(module, ids):
+    rgb = jax.random.uniform(jax.random.key(0), (1, 4, 6, 3))
+    corrected = module(rgb, *[jnp.array([0])] * ids)
+    np.testing.assert_allclose(corrected, rgb, atol=1e-6)
+    assert module.regularization_loss() == 0
+
+
+def test_color_corrections_have_a_regularization():
+    ppisp = PPISP(1, 2, PPISPConfig(exposure_reg=0.3))
+    ppisp.exposure.set_value(jnp.array([1.0, 3.0]))
+    np.testing.assert_allclose(ppisp.regularization_loss(), 0.3 * 5)
+
+    grid = BilateralGrid(1, (3, 4, 5))
+    assert grid.grids.shape == (1, 12, 5, 4, 3)
+    grid.grids.set_value(grid.grids.get_value() * jnp.arange(3.0))
+    # The three diagonal entries of the twelve grow by one along the width.
+    np.testing.assert_allclose(grid.regularization_loss(), 3 / 12, rtol=1e-6)
 
 
 def test_settings_in_checkpoints():

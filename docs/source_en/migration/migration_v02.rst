@@ -210,6 +210,36 @@ The losses take images with the channels last, as :func:`splatax.render` returns
    * - ``reduce_sum``
      - ``jnp.sum``
 
+Learned Modules
+---------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 46 54
+
+   * - v0.1
+     - v0.2, in :mod:`splatax.nn`
+   * - ``CameraOptModule(n).apply_to_viewmats(viewmats, ids)``
+     - ``PoseCorrection(n)(cameras, ids)``
+   * - ``CameraOptModule.random_init(std, key)``
+     - ``PoseCorrection(n, init=nnx.initializers.normal(std), rngs=rngs)``
+   * - ``apply_pose_deltas_to_viewmats(embeds, viewmats, ids)``
+     - ``correct_poses(embeds, cameras, ids)``
+   * - ``BilateralGrid(n, grid_X, grid_Y, grid_W)``
+     - ``BilateralGrid(n, (width, height, luminance))``
+   * - ``reg_loss()``, ``tv_loss()``
+     - ``regularization_loss()``
+   * - ``PPISP.param_dict()``, ``set_param_dict(params)``
+     - ``nnx.to_pure_dict(nnx.state(ppisp))``, ``nnx.update(ppisp, params)``
+   * - ``HexPlaneField(bounds, planes_config, multires)``
+     - ``HexPlaneField(features, resolution, multires, bounds=bounds, rngs=rngs)``
+   * - ``field(xyzt)``, ``field.feat_dim``
+     - ``field(points, t)``, ``field.out_features``. The old field mirrored the points.
+   * - ``hexplane_regularization(field, ...)``
+     - ``field.regularization_loss(...)``
+   * - ``DeformNetwork(...)(means, quats, opacities, t, features)``
+     - ``DeformNetwork(...)(gaussians, features)``
+
 Sensors and Geometry
 --------------------
 
@@ -293,6 +323,8 @@ Changed Behavior
 - ``TrainConfig`` rounds the number of Gaussians up to capacity buckets by default, as
   ``splatax-train`` did already in v0.1.10.
 - Checkpoints of v0.2 can not be read by v0.1. The other direction works.
+- After ``load_checkpoint``, the learning rates are those of the new ``TrainConfig``, not those of the
+  checkpoint.
 - The environment variables ``GSPLAT_INPUT_CAPTURE_*`` are now ``SPLATAX_CAPTURE_RENDER`` and
   ``SPLATAX_CAPTURE_DIR``.
 - Lens distortion and rolling shutters need ``method="3dgut"``, or ``projection="ut"``. The other

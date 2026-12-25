@@ -12,8 +12,7 @@ Components
   frames, the depth maps of the stereo camera and the masks of the surgical tools.
   :func:`splatax.data.multi_frame_depth_unprojection` makes the initial Gaussians from the depths.
 * :class:`splatax.nn.HexPlaneField` and :class:`splatax.nn.DeformNetwork`, two Flax NNX modules,
-  predict offsets of ``means``, ``quats`` and opacities. :func:`splatax.nn.plane_smoothness`,
-  :func:`splatax.nn.time_smoothness` and :func:`splatax.nn.time_l1` regularize the field.
+  predict offsets of ``means``, ``quats`` and opacities. A regularization keeps the field smooth.
 * :class:`splatax.train.TwoStageScheduler` first fits the first frame without motion, and then all
   frames.
 * :class:`splatax.densify.DefaultStrategy` refines the Gaussians between the compiled steps.

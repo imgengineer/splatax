@@ -154,6 +154,7 @@ ignore = [
 # Frozen dataclasses and NamedTuples, which are safe as default arguments.
 extend-immutable-calls = [
     "splatax._src.cameras.UnscentedTransform",
+    "splatax.nn._ppisp.PPISPConfig",
     "splatax.rendering._common.StepOptions",
     "splatax.rendering._config.RenderConfig",
     "splatax.train._config.TrainConfig",

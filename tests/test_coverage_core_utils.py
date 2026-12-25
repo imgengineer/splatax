@@ -51,7 +51,6 @@ from splatax.losses import (
 )
 from splatax.losses._losses import _apply_loss_fn, _masked_lidar_loss
 from splatax.metrics import _metrics as metrics
-from splatax.nn import _hexplane as hexplane
 from splatax.train import TwoStageScheduler, enable_compilation_cache
 
 
@@ -611,35 +610,7 @@ def test_knn_scale_init_under_jit_is_exact():
     np.testing.assert_allclose(jax.jit(knn_scale_init)(pts), knn_scale_init(pts), atol=1e-3)
 
 
-def test_hexplane_init_utils_and_misc(tmp_path):
-    # HexPlane 2D/3D grid sampling + validation branches.
-    g2 = jnp.ones((2, 4, 4), dtype=jnp.float32)
-    c2 = jnp.array([[0.0, 0.0], [0.5, -0.5]], dtype=jnp.float32)
-    assert hexplane._grid_sample_wrapper(g2, c2, align_corners=False).shape == (2, 2)
-    g3 = jnp.ones((1, 2, 3, 4, 4), dtype=jnp.float32)
-    c3 = jnp.array([[0.0, 0.0, 0.0], [0.5, -0.5, 0.25]], dtype=jnp.float32)
-    assert hexplane._grid_sample_wrapper(g3, c3, align_corners=True).shape == (2, 2)
-    assert hexplane._grid_sample_wrapper(g3, c3, align_corners=False).shape == (2, 2)
-    with pytest.raises(NotImplementedError):
-        hexplane._grid_sample_wrapper(g3, jnp.zeros((2, 4)))
-    from flax import nnx
-
-    with pytest.raises(ValueError, match="in_dim"):
-        hexplane._init_grid_param(2, 4, 2, [4, 4], nnx.Rngs(0))
-    with pytest.raises(ValueError, match="grid_nd"):
-        hexplane._init_grid_param(5, 4, 2, [4, 4, 4, 4], nnx.Rngs(0))
-    hp = hexplane.HexPlaneField(
-        planes_config={
-            "grid_dimensions": 2,
-            "input_coordinate_dim": 4,
-            "output_coordinate_dim": 2,
-            "resolution": [2, 2, 2, 2],
-        },
-        multires=[1],
-    )
-    with pytest.raises(ValueError, match="last dim must be 4"):
-        hp.forward(jnp.zeros((2, 3), dtype=jnp.float32))
-
+def test_init_utils_and_misc(tmp_path):
     # init_utils edge cases + traced JAX chunked kNN fallback.
     imgs_u8 = np.full((2, 2, 2, 3), 255, dtype=np.uint8)
     deps = np.zeros((2, 2, 2), dtype=np.float32)

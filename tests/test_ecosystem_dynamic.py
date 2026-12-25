@@ -8,16 +8,18 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
 from flax import nnx
 
-from splatax import Cameras, Gaussians, io
+from _training import small_scene
+from splatax import Cameras, Gaussians, RenderConfig, io, render
 from splatax._src.numerics import _quat_to_rotmat
 from splatax.data import knn_scale_init, multi_frame_depth_unprojection
-from splatax.densify import DefaultStrategy
+from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.io._png import _inverse_log_transform, _log_transform
 from splatax.metrics import color_correct_affine, color_correct_quadratic
-from splatax.nn import DeformNetwork, HexPlaneField, hexplane_regularization
+from splatax.nn import DeformNetwork, HexPlaneField
 from splatax.ops import depth_to_normals, depth_to_points
 from splatax.optim import selective_adam
 from splatax.train import Batch, TrainConfig, create_state, train_step
@@ -137,40 +139,59 @@ def test_color_correct_init_utils_and_utils():
     assert jnp.allclose(_quat_to_rotmat(q)[0], jnp.eye(3), atol=1e-6)
 
 
-def test_contrib_dynamic_4dgs():
-    field = HexPlaneField(
-        bounds=1.6,
-        planes_config={
-            "grid_dimensions": 2,
-            "input_coordinate_dim": 4,
-            "output_coordinate_dim": 8,
-            "resolution": [8, 8, 8, 5],
-        },
-        multires=(1, 2),
-        rngs=nnx.Rngs(0),
-    )
-    assert field.feat_dim == 16
-    xyzt = jax.random.uniform(
-        jax.random.key(93), (12, 4), minval=-1.0, maxval=1.0, dtype=jnp.float32
-    )
-    feats = field(xyzt)
-    assert feats.shape == (12, 16) and jnp.all(jnp.isfinite(feats))
+def test_hexplane_field():
+    field = HexPlaneField(8, (6, 5, 4, 3), (1, 2), bounds=2.0, rngs=nnx.Rngs(0))
+    shapes = [[plane.shape for plane in level] for level in field.planes]
+    assert shapes[0] == [(5, 6, 8), (4, 6, 8), (3, 6, 8), (4, 5, 8), (3, 5, 8), (3, 4, 8)]
+    assert shapes[1] == [(10, 12, 8), (8, 12, 8), (3, 12, 8), (8, 10, 8), (3, 10, 8), (3, 8, 8)]
 
-    # Zero-initialized DeformNetwork is exact identity
-    net = DeformNetwork(feature_dim=field.feat_dim, hidden_dim=16, num_layers=2, rngs=nnx.Rngs(1))
-    means = xyzt[:, :3]
-    quats = jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0, 0.0], dtype=jnp.float32), (12, 4))
-    opas = jnp.zeros((12, 1), dtype=jnp.float32)
-    m_out, q_out, o_out = net(means, quats, opas, xyzt[:, 3:4], feats)
-    assert jnp.allclose(m_out, means)
-    assert jnp.allclose(q_out, quats)
-    assert jnp.allclose(o_out, opas)
+    # A point of the grid, the middle between two, and a point outside.
+    points = jnp.array([[-2.0, 2.0, -2.0], [-1.6, 2.0, -2.0], [-9.0, 9.0, -9.0]])
+    features = field(points, 1.0)
+    assert features.shape == (3, field.out_features) == (3, 16)
+    xy, xz, _, yz, *_ = (plane.get_value() for plane in field.planes[0])
+    at_corner = xy[4, 0] * xz[0, 0] * yz[0, 4]  # The planes with the time are one.
+    in_between = 0.25 * (xy[4, 0] + xy[4, 1]) * (xz[0, 0] + xz[0, 1]) * yz[0, 4]
+    np.testing.assert_allclose(features[:, :8], [at_corner, in_between, at_corner], rtol=1e-5)
+    np.testing.assert_array_equal(field(points, jnp.array([-1.0, 0.3, 1.0])), features)
 
-    # Regularization & gradients
-    reg = hexplane_regularization(field)
-    assert jnp.isfinite(reg) and float(reg) >= 0.0
+    # Only the spatial planes are rough at first.
+    assert field.regularization_loss() > 0
+    assert field.regularization_loss(spatial_smoothness=0.0) == 0
+    field.planes[0][2].set_value(2.0 + jnp.arange(3.0)[:, None, None] ** 2 * jnp.ones((3, 6, 8)))
+    np.testing.assert_allclose(field.regularization_loss(0.0, 1.0, 0.0), 2.0**2)
+    np.testing.assert_allclose(field.regularization_loss(0.0, 0.0, 1.0), (1 + 2 + 5) / 3, rtol=1e-6)
 
-    # A mask of the Gaussians that move follows them through the densification.
+
+def test_networks_move_gaussians_in_a_compiled_step():
+    field = HexPlaneField(4, (4, 4, 4, 3), rngs=nnx.Rngs(0))
+    network = DeformNetwork(field.out_features, 16, num_layers=2, rngs=nnx.Rngs(1))
+    gaussians, _ = small_scene(12)
+    moved = network(gaussians, field(gaussians.means, 0.5))
+    jax.tree.map(np.testing.assert_array_equal, moved, gaussians)
+
+    modules = nnx.List([field, network])
+    optimizer = nnx.Optimizer(modules, optax.adam(1e-2), wrt=nnx.Param)
+
+    @nnx.jit
+    def step(modules, optimizer, t):
+        def loss_fn(modules):
+            field, network = modules
+            moved = network(gaussians, field(gaussians.means, t))
+            change = jax.tree.map(lambda a, b: jnp.mean((a - b - 0.1) ** 2), moved, gaussians)
+            return change.means + change.quats + change.logit_opacities
+
+        loss, grads = nnx.value_and_grad(loss_fn)(modules)
+        optimizer.update(modules, grads)
+        return loss
+
+    first, *_, last = (float(step(modules, optimizer, 0.5)) for _ in range(20))
+    assert last < 0.1 * first
+
+
+def test_mask_of_moving_gaussians_follows_the_densification():
+    means = jax.random.uniform(jax.random.key(93), (12, 3), minval=-1.0, maxval=1.0)
+    quats = jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0, 0.0]), (12, 4))
     gaussians = Gaussians(
         means, quats, jnp.full((12, 3), -4.0), jnp.ones(12), jnp.zeros((12, 1, 3))
     )
@@ -187,6 +208,40 @@ def test_contrib_dynamic_4dgs():
     params, _, _, parents = strategy.refine(1, params, opt_state, stats, jax.random.key(0))
     assert parents.shape == (24,)
     np.testing.assert_array_equal(params["is_dynamic"], parents % 3 == 0)
+
+
+def test_nnx_network_and_gaussians_train_in_one_step():
+    gaussians, batch = small_scene(60, sh_degree=0, size=(32, 24), focal=40.0)
+    network = nnx.Linear(3, 3, rngs=nnx.Rngs(0))
+    network_optimizer = nnx.Optimizer(network, optax.adam(1e-3), wrt=nnx.Param)
+    optimizer = optax.adam(5e-3)
+
+    @nnx.jit
+    def step(network, network_optimizer, gaussians, opt_state):
+        def loss_fn(network, gaussians):
+            moved = gaussians.replace(means=gaussians.means + 0.1 * network(gaussians.means))
+            out = render(moved, batch.cameras, RenderConfig(sh_degree=0))
+            return jnp.mean(jnp.abs(out.rgb - batch.target_rgb))
+
+        loss, (network_grads, grads) = nnx.value_and_grad(loss_fn, argnums=(0, 1))(
+            network, gaussians
+        )
+        network_optimizer.update(network, network_grads)
+        updates, opt_state = optimizer.update(grads, opt_state, gaussians)
+        return optax.apply_updates(gaussians, updates), opt_state, loss
+
+    kernel = np.array(network.kernel)
+    opt_state = optimizer.init(gaussians)
+    losses = []
+    for i in range(12):
+        gaussians, opt_state, loss = step(network, network_optimizer, gaussians, opt_state)
+        losses.append(float(loss))
+        if i == 5:  # the refinement adds Gaussians and leaves the network alone
+            strategy = MCMCStrategy(refine_start_iter=0, refine_every=1)
+            gaussians, opt_state, _ = strategy.refine(1, gaussians, opt_state, jax.random.key(0))
+            assert gaussians.num_gaussians == 63
+    assert losses[5] < losses[0] and losses[11] < losses[6]
+    assert not np.array_equal(network.kernel, kernel)
 
 
 def test_training_export_and_viewer_smoke(tmp_path):

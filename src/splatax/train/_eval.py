@@ -17,7 +17,7 @@ from jax import Array
 
 from ..data._loading import Frame
 from ..metrics._metrics import LPIPS, LPIPSNet, _resolve_weights_path, compute_image_metrics
-from ..nn._image_modules import apply_ppisp
+from ..nn import apply_ppisp
 from ..rendering import render
 from ._render import render_config
 from ._state import TrainState, rendered_gaussians

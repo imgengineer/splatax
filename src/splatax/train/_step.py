@@ -19,7 +19,7 @@ from .._src.numerics import REPRODUCIBLE
 from .._src.ops.adam import adam
 from ..densify._ops_mcmc import _inject_noise_means
 from ..gaussians import ActivatedGaussians
-from ..nn._image_modules import apply_pose_deltas_to_viewmats
+from ..nn import correct_poses
 from ..optim._selective_adam import MomentStorage, _f32_to_bf16_sr, _selective_adam_row_v_jax
 from ..rendering._common import Rendered, StepOptions
 from ..rendering._config import RenderConfig
@@ -513,13 +513,7 @@ def _update(
     def loss_fn(args: _Inputs):
         params, cameras = args.params, batch.cameras
         if spec.pose_opt is not None:
-
-            def corrected(viewmats: Array) -> Array:
-                return apply_pose_deltas_to_viewmats(args.pose_embeds, viewmats, batch.image_ids)
-
-            cameras = cameras.replace(viewmats=corrected(cameras.viewmats))
-            if cameras.viewmats_end is not None:
-                cameras = cameras.replace(viewmats_end=corrected(cameras.viewmats_end))
+            cameras = correct_poses(args.pose_embeds, cameras, batch.image_ids)
         gaussians = ActivatedGaussians(
             params["means"],
             params["quats"],

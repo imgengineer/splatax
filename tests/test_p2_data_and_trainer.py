@@ -41,7 +41,7 @@ from splatax.data import (
 )
 from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.metrics import LPIPS, compute_image_metrics, lpips, psnr, ssim
-from splatax.nn import apply_pose_deltas_to_viewmats
+from splatax.nn import correct_poses
 from splatax.train import (
     Batch,
     TrainConfig,
@@ -962,10 +962,10 @@ def test_pose_optimization_recovers_perturbed_extrinsics():
     )
     state = create_state(gaussians, config)
     state, losses = run_steps(state, Batch(wrong, target), range(55))
-    corrected = apply_pose_deltas_to_viewmats(state.aux.pose_embeds, wrong.viewmats, jnp.array([0]))
+    corrected = correct_poses(state.aux.pose_embeds, wrong, jnp.array([0]))
     errors = [
-        jnp.linalg.norm((viewmats - right.viewmats)[0, :3, 3])
-        for viewmats in (wrong.viewmats, corrected)
+        jnp.linalg.norm((cameras.viewmats - right.viewmats)[0, :3, 3])
+        for cameras in (wrong, corrected)
     ]
     assert losses[-1] < losses[0] * 0.35
     assert errors[1] < errors[0] * 0.5

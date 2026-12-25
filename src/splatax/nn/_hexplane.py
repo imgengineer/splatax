@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""HexPlane spatio-temporal feature field (4DGS / K-Planes)."""
+"""Features of points in space and time, stored in planes (HexPlane)."""
 
 from __future__ import annotations
 
@@ -14,259 +14,113 @@ import jax.numpy as jnp
 from flax import nnx
 from jax import Array
 
-__all__ = ["HexPlaneField"]
+_AXES = tuple(itertools.combinations(range(4), 2))  # xy, xz, xt, yz, yt, zt
 
 
-def _normalize_aabb(pts: Array, aabb: Array) -> Array:
-    """Linear remap of *pts* into ``[-1, 1]`` using the AABB (matching gsplat)."""
-    return (pts - aabb[0]) * (2.0 / (aabb[1] - aabb[0])) - 1.0
+def _sample(plane: Array, x: Array, y: Array) -> Array:
+    """Interpolate ``plane`` ``(H, W, C)`` at coordinates from -1 to 1, or at its border outside."""
+    height, width = plane.shape[:2]
+    x = jnp.clip((x + 1.0) * 0.5 * (width - 1), 0.0, width - 1)
+    y = jnp.clip((y + 1.0) * 0.5 * (height - 1), 0.0, height - 1)
+    x0, y0 = jnp.floor(x).astype(jnp.int32), jnp.floor(y).astype(jnp.int32)
+    x1, y1 = jnp.minimum(x0 + 1, width - 1), jnp.minimum(y0 + 1, height - 1)
+    wx, wy = (x - x0)[..., None], (y - y0)[..., None]
+    top = plane[y0, x0] * (1.0 - wx) + plane[y0, x1] * wx
+    bottom = plane[y1, x0] * (1.0 - wx) + plane[y1, x1] * wx
+    return top * (1.0 - wy) + bottom * wy
 
 
-def _grid_sample_2d_border(grid: Array, coords: Array, align_corners: bool = True) -> Array:
-    """Exact differentiable bilinear grid_sample with ``padding_mode='border'``.
-
-    Args:
-        grid: ``(1, C, H, W)`` feature plane.
-        coords: ``(N, 2)`` normalized coordinates ``(x, y)`` in ``[-1, 1]``
-            where ``x`` indexes ``W`` and ``y`` indexes ``H`` (PyTorch convention).
-
-    Returns:
-        ``(N, C)`` interpolated features.
-    """
-    _, _C, H, W = grid.shape
-    plane = grid[0]  # (C, H, W)
-    x = coords[..., 0]
-    y = coords[..., 1]
-
-    if align_corners:
-        ix = ((x + 1.0) * 0.5) * float(max(W - 1, 0))
-        iy = ((y + 1.0) * 0.5) * float(max(H - 1, 0))
-    else:
-        ix = ((x + 1.0) * float(W) - 1.0) * 0.5
-        iy = ((y + 1.0) * float(H) - 1.0) * 0.5
-
-    ix = jnp.clip(ix, 0.0, float(max(W - 1, 0)))
-    iy = jnp.clip(iy, 0.0, float(max(H - 1, 0)))
-
-    ix0 = jnp.floor(ix).astype(jnp.int32)
-    iy0 = jnp.floor(iy).astype(jnp.int32)
-    ix1 = jnp.minimum(ix0 + 1, W - 1)
-    iy1 = jnp.minimum(iy0 + 1, H - 1)
-
-    wx = (ix - ix0.astype(ix.dtype))[..., None]
-    wy = (iy - iy0.astype(iy.dtype))[..., None]
-
-    # Gather (N, C) at 4 corners
-    p = jnp.transpose(plane, (1, 2, 0))  # (H, W, C)
-    v00 = p[iy0, ix0]
-    v01 = p[iy0, ix1]
-    v10 = p[iy1, ix0]
-    v11 = p[iy1, ix1]
-
-    top = v00 * (1.0 - wx) + v01 * wx
-    bot = v10 * (1.0 - wx) + v11 * wx
-    return top * (1.0 - wy) + bot * wy
-
-
-def _grid_sample_3d_border(grid: Array, coords: Array, align_corners: bool = True) -> Array:
-    """Exact differentiable trilinear grid_sample with ``padding_mode='border'``."""
-    _, _C, D, H, W = grid.shape
-    vol = jnp.transpose(grid[0], (1, 2, 3, 0))  # (D, H, W, C)
-    x, y, z = coords[..., 0], coords[..., 1], coords[..., 2]
-    if align_corners:
-        ix = ((x + 1.0) * 0.5) * float(max(W - 1, 0))
-        iy = ((y + 1.0) * 0.5) * float(max(H - 1, 0))
-        iz = ((z + 1.0) * 0.5) * float(max(D - 1, 0))
-    else:
-        ix = ((x + 1.0) * float(W) - 1.0) * 0.5
-        iy = ((y + 1.0) * float(H) - 1.0) * 0.5
-        iz = ((z + 1.0) * float(D) - 1.0) * 0.5
-
-    ix = jnp.clip(ix, 0.0, float(max(W - 1, 0)))
-    iy = jnp.clip(iy, 0.0, float(max(H - 1, 0)))
-    iz = jnp.clip(iz, 0.0, float(max(D - 1, 0)))
-
-    ix0, iy0, iz0 = (
-        jnp.floor(ix).astype(jnp.int32),
-        jnp.floor(iy).astype(jnp.int32),
-        jnp.floor(iz).astype(jnp.int32),
-    )
-    ix1 = jnp.minimum(ix0 + 1, W - 1)
-    iy1 = jnp.minimum(iy0 + 1, H - 1)
-    iz1 = jnp.minimum(iz0 + 1, D - 1)
-
-    wx = (ix - ix0.astype(ix.dtype))[..., None]
-    wy = (iy - iy0.astype(iy.dtype))[..., None]
-    wz = (iz - iz0.astype(iz.dtype))[..., None]
-
-    c000 = vol[iz0, iy0, ix0]
-    c001 = vol[iz0, iy0, ix1]
-    c010 = vol[iz0, iy1, ix0]
-    c011 = vol[iz0, iy1, ix1]
-    c100 = vol[iz1, iy0, ix0]
-    c101 = vol[iz1, iy0, ix1]
-    c110 = vol[iz1, iy1, ix0]
-    c111 = vol[iz1, iy1, ix1]
-
-    c00 = c000 * (1.0 - wx) + c001 * wx
-    c01 = c010 * (1.0 - wx) + c011 * wx
-    c10 = c100 * (1.0 - wx) + c101 * wx
-    c11 = c110 * (1.0 - wx) + c111 * wx
-    c0 = c00 * (1.0 - wy) + c01 * wy
-    c1 = c10 * (1.0 - wy) + c11 * wy
-    return c0 * (1.0 - wz) + c1 * wz
-
-
-def _grid_sample_wrapper(grid: Array, coords: Array, align_corners: bool = True) -> Array:
-    grid_dim = coords.shape[-1]
-    if grid.ndim == grid_dim + 1:
-        grid = grid[None]
-    coords_2d = coords.reshape(-1, grid_dim)
-    if grid_dim == 2:
-        return _grid_sample_2d_border(grid, coords_2d, align_corners=align_corners)
-    if grid_dim == 3:
-        return _grid_sample_3d_border(grid, coords_2d, align_corners=align_corners)
-    raise NotImplementedError(
-        f"_grid_sample_wrapper supports 2D / 3D coords only; got {grid_dim}D."
-    )
-
-
-def _init_grid_param(
-    grid_nd: int,
-    in_dim: int,
-    out_dim: int,
-    reso: Sequence[int],
-    rngs: nnx.Rngs,
-    a: float = 0.1,
-    b: float = 0.5,
-) -> nnx.List[nnx.Param]:
-    if in_dim != len(reso):
-        raise ValueError(f"_init_grid_param: in_dim={in_dim} != len(reso)={len(reso)}.")
-    if grid_nd > in_dim:
-        raise ValueError(f"_init_grid_param: grid_nd={grid_nd} > in_dim={in_dim}.")
-    has_time_planes = in_dim == 4
-    coo_combs = list(itertools.combinations(range(in_dim), grid_nd))
-    grid_coefs: list[nnx.Param] = []
-    for coo_comb in coo_combs:
-        shape = [1, out_dim] + [reso[cc] for cc in coo_comb[::-1]]
-        if has_time_planes and 3 in coo_comb:
-            arr = jnp.ones(shape, dtype=jnp.float32)
-        else:
-            arr = jax.random.uniform(
-                rngs.params(), shape=shape, dtype=jnp.float32, minval=a, maxval=b
-            )
-        grid_coefs.append(nnx.Param(arr))
-    return nnx.List(grid_coefs)
-
-
-_DEFAULT_PLANE_CONFIG: dict = {
-    "grid_dimensions": 2,
-    "input_coordinate_dim": 4,
-    "output_coordinate_dim": 32,
-    "resolution": [64, 64, 64, 25],
-}
-_DEFAULT_MULTIRES: tuple[int, ...] = (1, 2)
+def _roughness(plane: Array) -> Array:
+    """Mean square of the second differences along the first axis."""
+    if plane.shape[0] < 3:
+        return jnp.zeros((), plane.dtype)
+    return jnp.mean(jnp.diff(plane, n=2, axis=0) ** 2)
 
 
 class HexPlaneField(nnx.Module):
-    """Multi-resolution 6-plane decomposition of a 4D ``(x, y, z, t)`` feature field."""
+    """Features of points in space and time.
 
-    _SPATIAL_PLANE_IDXS: tuple[int, ...] = (0, 1, 3)  # xy, xz, yz
-    _TEMPORAL_PLANE_IDXS: tuple[int, ...] = (2, 4, 5)  # xt, yt, zt
+    A level has a plane for each pair of the axes x, y, z and t. Its features at a point are the
+    product of the six planes at the projections of the point. Those of all levels are
+    concatenated.
+
+    Args:
+        features: Number of features of each level.
+        resolution: Number of grid points along x, y, z and t.
+        multires: For each level, the factor of the number of grid points along x, y and z.
+        bounds: The planes cover the coordinates from ``-bounds`` to ``bounds``. Points outside get
+            the features of the border.
+        rngs: Random keys for the initial planes without the time. Those with the time are one.
+
+    Attributes:
+        planes: The planes xy, xz, xt, yz, yt and zt of each level, where the plane of the axes
+            ``ab`` has the shape ``(B, A, features)``.
+        out_features: Number of features of a point.
+    """
 
     def __init__(
         self,
-        bounds: float = 1.6,
-        planes_config: dict | None = None,
-        multires: Sequence[int] | None = None,
+        features: int = 32,
+        resolution: Sequence[int] = (64, 64, 64, 25),
+        multires: Sequence[int] = (1, 2),
         *,
-        rngs: nnx.Rngs | None = None,
+        bounds: float = 1.6,
+        rngs: nnx.Rngs,
     ) -> None:
-        if rngs is None:
-            rngs = nnx.Rngs(0)
-        config = dict(planes_config) if planes_config is not None else dict(_DEFAULT_PLANE_CONFIG)
-        multires_seq = list(multires) if multires is not None else list(_DEFAULT_MULTIRES)
+        self.bounds = bounds
+        self.out_features = features * len(multires)
 
-        self.bounds = float(bounds)
-        self.aabb = jnp.asarray(
-            [[bounds, bounds, bounds], [-bounds, -bounds, -bounds]],
-            dtype=jnp.float32,
+        def plane(a: int, b: int, factor: int) -> nnx.Param:
+            sizes = [n * factor for n in resolution[:3]] + [resolution[3]]
+            shape = (sizes[b], sizes[a], features)
+            if b == 3:
+                return nnx.Param(jnp.ones(shape, dtype=jnp.float32))
+            return nnx.Param(jax.random.uniform(rngs.params(), shape, minval=0.1, maxval=0.5))
+
+        self.planes = nnx.List(
+            nnx.List(plane(a, b, factor) for a, b in _AXES) for factor in multires
         )
-        self.grid_config = config
-        self.multires = multires_seq
-        self.concat_features = True
 
-        scale_lists: list[nnx.List[nnx.Param]] = []
-        self.feat_dim = 0
-        for res in self.multires:
-            scale_config = dict(config)
-            base_reso = list(scale_config["resolution"])
-            scale_config["resolution"] = [r * res for r in base_reso[:3]] + base_reso[3:]
-            gp = _init_grid_param(
-                grid_nd=scale_config["grid_dimensions"],
-                in_dim=scale_config["input_coordinate_dim"],
-                out_dim=scale_config["output_coordinate_dim"],
-                reso=scale_config["resolution"],
-                rngs=rngs,
-            )
-            if self.concat_features:
-                self.feat_dim += int(gp[-1].get_value().shape[1])
-            else:
-                self.feat_dim = int(gp[-1].get_value().shape[1])
-            scale_lists.append(gp)
-        self.grids = nnx.List(scale_lists)
+    def __call__(self, points: Array, t: Array | float) -> Array:
+        """Features ``(..., out_features)`` of ``points``, ``(..., 3)``, at the times ``t``.
 
-    def forward(self, xyzt: Array) -> Array:
-        """Sample the multi-resolution HexPlane at 4D points ``(..., 4)``."""
-        xyzt_arr = jnp.asarray(xyzt, dtype=jnp.float32)
-        if xyzt_arr.shape[-1] != 4:
-            raise ValueError(
-                f"HexPlaneField.forward: xyzt last dim must be 4, "
-                f"got shape {tuple(xyzt_arr.shape)}."
-            )
-        xyz = xyzt_arr[..., :3]
-        t = xyzt_arr[..., 3:]
-        xyz_norm = _normalize_aabb(xyz, self.aabb)
-        pts = jnp.concatenate([xyz_norm, t], axis=-1).reshape(-1, 4)
-
-        grid_dim = int(self.grid_config["grid_dimensions"])
-        coo_combs = list(itertools.combinations(range(pts.shape[-1]), grid_dim))
-        multi_scale: list[Array] = []
-        for scale_grids in self.grids:
-            interp_space: Array | float = 1.0
-            for ci, coo_comb in enumerate(coo_combs):
-                grid_val = scale_grids[ci].get_value()
-                interp_plane = _grid_sample_wrapper(grid_val, pts[..., list(coo_comb)])
-                interp_space = interp_space * interp_plane
-            multi_scale.append(jnp.asarray(interp_space))
-        return jnp.concatenate(multi_scale, axis=-1)
-
-    def __call__(self, xyzt: Array) -> Array:
-        return self.forward(xyzt)
-
-    def spatial_planes(self) -> list[Array]:
-        """Return the ``xy``, ``xz`` and ``yz`` feature planes of every resolution level.
-
-        The planes are ordered by resolution level and then as ``xy``, ``xz``, ``yz``; each has
-        shape ``(1, C, H, W)``. :func:`~splatax.nn.hexplane_regularization`
-        applies its spatial smoothness term to them.
+        ``t`` is a number from -1 to 1, or an array of them that broadcasts to ``(...)``.
         """
-        out: list[Array] = []
-        for scale_grids in self.grids:
-            for i in self._SPATIAL_PLANE_IDXS:
-                out.append(scale_grids[i].get_value())
-        return out
+        times = jnp.broadcast_to(jnp.asarray(t, points.dtype), points.shape[:-1])
+        coords = jnp.concatenate([points / self.bounds, times[..., None]], axis=-1)
+        levels = []
+        for planes in self.planes:
+            level = jnp.ones((), points.dtype)
+            for plane, (a, b) in zip(planes, _AXES, strict=True):
+                level = level * _sample(plane.get_value(), coords[..., a], coords[..., b])
+            levels.append(level)
+        return jnp.concatenate(levels, axis=-1)
 
-    def temporal_planes(self) -> list[Array]:
-        """Return the ``xt``, ``yt`` and ``zt`` feature planes of every resolution level.
+    def regularization_loss(
+        self,
+        spatial_smoothness: float = 1.0,
+        temporal_smoothness: float = 1.0,
+        temporal_l1: float = 1.0,
+    ) -> Array:
+        """Weighted sum of three terms, which keep the field smooth.
 
-        The planes are ordered by resolution level and then as ``xt``, ``yt``, ``zt``; each has
-        shape ``(1, C, T, S)``, with the time axis ``T`` before the spatial axis ``S``. They
-        are initialized to ones. :func:`~splatax.nn.hexplane_regularization`
-        applies its temporal smoothness and time L1 terms to them.
+        Args:
+            spatial_smoothness: Weight of the squared second differences of the planes without the
+                time.
+            temporal_smoothness: Weight of the squared second differences along the time.
+            temporal_l1: Weight of the distance of the planes with the time from one, the value for
+                features that do not change.
         """
-        out: list[Array] = []
-        for scale_grids in self.grids:
-            for i in self._TEMPORAL_PLANE_IDXS:
-                out.append(scale_grids[i].get_value())
-        return out
+        loss = jnp.zeros((), dtype=jnp.float32)
+        for planes in self.planes:
+            for param, (_, b) in zip(planes, _AXES, strict=True):
+                plane = param.get_value()
+                if b < 3:
+                    loss += spatial_smoothness * _roughness(plane)
+                else:
+                    loss += temporal_smoothness * _roughness(plane)
+                    loss += temporal_l1 * jnp.mean(jnp.abs(1.0 - plane))
+        return loss
+
+
+__all__ = ["HexPlaneField"]

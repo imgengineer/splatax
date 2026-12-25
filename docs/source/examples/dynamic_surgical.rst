@@ -7,7 +7,7 @@
 --------
 
 * :class:`splatax.data.EndoNeRFParser` 与 :class:`splatax.data.EndoNeRFDataset` 读取位姿、图像帧、立体相机的深度图与手术器械的掩码。:func:`splatax.data.multi_frame_depth_unprojection` 由深度生成初始高斯。
-* :class:`splatax.nn.HexPlaneField` 与 :class:`splatax.nn.DeformNetwork` 是两个 Flax NNX 模块，预测 ``means``、``quats`` 与不透明度的偏移量。:func:`splatax.nn.plane_smoothness`、:func:`splatax.nn.time_smoothness` 与 :func:`splatax.nn.time_l1` 对该场做正则化。
+* :class:`splatax.nn.HexPlaneField` 与 :class:`splatax.nn.DeformNetwork` 是两个 Flax NNX 模块，预测 ``means``、``quats`` 与不透明度的偏移量。正则化项使该场保持平滑。
 * :class:`splatax.train.TwoStageScheduler` 先拟合不含运动的第一帧，再拟合所有帧。
 * :class:`splatax.densify.DefaultStrategy` 在编译好的训练步之间增删高斯。
 

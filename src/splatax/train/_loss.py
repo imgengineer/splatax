@@ -18,12 +18,7 @@ from ..losses._losses import (
     fused_l1_ssim_loss,
     total_variation_loss,
 )
-from ..nn._image_modules import (
-    PPISPConfig,
-    apply_bilateral_grid,
-    apply_ppisp,
-    ppisp_regularization_loss,
-)
+from ..nn import PPISPConfig, apply_bilateral_grid, apply_ppisp, ppisp_regularization_loss
 from ..rendering._common import Rendered
 from ..rendering._config import DepthMode
 from ._batch import Batch

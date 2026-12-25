@@ -204,6 +204,36 @@
    * - ``reduce_sum``
      - ``jnp.sum``
 
+可学习的模块
+------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 46 54
+
+   * - v0.1
+     - v0.2，位于 :mod:`splatax.nn`
+   * - ``CameraOptModule(n).apply_to_viewmats(viewmats, ids)``
+     - ``PoseCorrection(n)(cameras, ids)``
+   * - ``CameraOptModule.random_init(std, key)``
+     - ``PoseCorrection(n, init=nnx.initializers.normal(std), rngs=rngs)``
+   * - ``apply_pose_deltas_to_viewmats(embeds, viewmats, ids)``
+     - ``correct_poses(embeds, cameras, ids)``
+   * - ``BilateralGrid(n, grid_X, grid_Y, grid_W)``
+     - ``BilateralGrid(n, (width, height, luminance))``
+   * - ``reg_loss()``, ``tv_loss()``
+     - ``regularization_loss()``
+   * - ``PPISP.param_dict()``, ``set_param_dict(params)``
+     - ``nnx.to_pure_dict(nnx.state(ppisp))``, ``nnx.update(ppisp, params)``
+   * - ``HexPlaneField(bounds, planes_config, multires)``
+     - ``HexPlaneField(features, resolution, multires, bounds=bounds, rngs=rngs)``
+   * - ``field(xyzt)``, ``field.feat_dim``
+     - ``field(points, t)``、``field.out_features``。旧的场会把坐标取反。
+   * - ``hexplane_regularization(field, ...)``
+     - ``field.regularization_loss(...)``
+   * - ``DeformNetwork(...)(means, quats, opacities, t, features)``
+     - ``DeformNetwork(...)(gaussians, features)``
+
 传感器与几何
 ------------
 
@@ -283,6 +313,7 @@
 - ``train_step`` 会接管旧状态的数组。需要保留较早的状态时，请保存 ``state.gaussians`` 或检查点。
 - ``TrainConfig`` 默认把高斯数量向上取整到容量桶；``splatax-train`` 从 v0.1.10 起就是如此。
 - v0.1 不能读取 v0.2 的检查点，反过来可以。
+- ``load_checkpoint`` 之后，学习率取自新的 ``TrainConfig``，不取自检查点。
 - 环境变量 ``GSPLAT_INPUT_CAPTURE_*`` 改为 ``SPLATAX_CAPTURE_RENDER`` 与 ``SPLATAX_CAPTURE_DIR``。
 - 镜头畸变与卷帘快门需要 ``method="3dgut"`` 或 ``projection="ut"``。其他设置会报错，而不是忽略它们。
 - ``examples/simple_trainer_2dgs.py`` 改为 ``examples/simple_trainer.py --method 2dgs``，``--with_ut --with_eval3d`` 改为 ``--method 3dgut``。

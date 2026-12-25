@@ -15,14 +15,12 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from flax import nnx
 from PIL import Image
 
 from _training import run_steps, small_scene
 from splatax import ActivatedGaussians, Cameras, RenderConfig, ops, render
 from splatax._src.backend import cute_available, pallas_available
 from splatax.losses import fused_l1_ssim_loss, identity_distance
-from splatax.nn import DeformNetwork
 from splatax.optim import selective_adam
 from splatax.profile import main as profile_main, profiler, timeit
 from splatax.train import TrainConfig, create_state
@@ -108,25 +106,6 @@ def test_fused_l1_ssim_loss_non_f32_target():
     assert np.isfinite(float(l16)) and bool(jnp.all(jnp.isfinite(g16)))
     np.testing.assert_allclose(np.asarray(l16), np.asarray(l32), atol=2e-3)
     np.testing.assert_allclose(np.asarray(g16), np.asarray(g32), atol=2e-3)
-
-
-def test_deform_network_1d_opacities():
-    net = DeformNetwork(feature_dim=8, hidden_dim=16, num_layers=2, rngs=nnx.Rngs(0))
-    n = 10
-    means = jnp.zeros((n, 3), dtype=jnp.float32)
-    quats = jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0, 0.0], dtype=jnp.float32), (n, 4))
-    opas_1d = jnp.linspace(-1.0, 1.0, n, dtype=jnp.float32)
-    opas_2d = opas_1d[:, None]
-    t = jnp.zeros((n, 1), dtype=jnp.float32)
-    feats = jnp.ones((n, 8), dtype=jnp.float32)
-
-    m1, q1, o1 = net(means, quats, opas_1d, t, feats)
-    m2, q2, o2 = net(means, quats, opas_2d, t, feats)
-    assert o1.shape == (n,)
-    assert o2.shape == (n, 1)
-    np.testing.assert_allclose(np.asarray(o1), np.asarray(o2[:, 0]))
-    np.testing.assert_allclose(np.asarray(m1), np.asarray(m2))
-    np.testing.assert_allclose(np.asarray(q1), np.asarray(q2))
 
 
 def test_profile_timeit_sync_and_cli_jit(monkeypatch, tmp_path):
