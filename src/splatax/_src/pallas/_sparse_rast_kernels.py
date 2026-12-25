@@ -59,8 +59,6 @@ def _sparse_rast_fwd_pallas(
     cdim: int,
     has_bg: bool,
     has_mask: bool,
-    bg_shared: bool,
-    mask_shared: bool,
     save_bwd: bool,
     n_words_u32: int,
 ) -> tuple[Array, Array, Array, Array]:
@@ -211,14 +209,13 @@ def _sparse_rast_fwd_pallas(
                     tx = arith.subi(rem, arith.muli(ty, c_tw))
 
                     if has_mask:
-                        m_idx = arith.index_cast(idx_ty, rem if mask_shared else tile_id)
+                        m_idx = arith.index_cast(idx_ty, tile_id)
                         m_raw = memref_d.load(mskr, [m_idx])
                         enabled = arith.cmpi(
                             arith.CmpIPredicate.ne, m_raw, arith.constant(m_raw.type, 0)
                         )
                     else:
                         enabled = c1_i1
-                    bg_img = c0_i32 if bg_shared else img_id
 
                     start_raw = memref_d.load(offr, [at_idx])
                     start = arith.minsi(arith.maxsi(start_raw, c0_i32), c_nis)
@@ -542,7 +539,7 @@ def _sparse_rast_fwd_pallas(
                         p_base = op_idx if cdim == 1 else arith.muli(op_idx, c_cdim_idx)
                         if has_bg:
                             bg_base = arith.index_cast(
-                                idx_ty, bg_img if cdim == 1 else arith.muli(bg_img, c_cdim_i32)
+                                idx_ty, img_id if cdim == 1 else arith.muli(img_id, c_cdim_i32)
                             )
                             for c in range(cdim):
                                 c_off = arith.constant(idx_ty, c)
@@ -660,8 +657,6 @@ def _sparse_rast_bwd_pallas(
     cdim: int,
     has_bg: bool,
     has_mask: bool,
-    bg_shared: bool,
-    mask_shared: bool,
     n_words_u32: int,
 ) -> tuple[Array, Array, Array, Array, Array]:
     n_m2 = max(m_count * 2, 1)
@@ -788,20 +783,19 @@ def _sparse_rast_bwd_pallas(
                     tx = arith.subi(rem, arith.muli(ty, c_tw))
 
                     if has_mask:
-                        m_idx = arith.index_cast(idx_ty, rem if mask_shared else tile_id)
+                        m_idx = arith.index_cast(idx_ty, tile_id)
                         m_raw = memref_d.load(mskr, [m_idx])
                         enabled = arith.cmpi(
                             arith.CmpIPredicate.ne, m_raw, arith.constant(m_raw.type, 0)
                         )
                     else:
                         enabled = c1_i1
-                    bg_img = c0_i32 if bg_shared else img_id
                     start = arith.minsi(arith.maxsi(memref_d.load(offr, [at_idx]), c0_i32), c_nis)
                     active_pix = arith.cmpi(arith.CmpIPredicate.slt, tid_i32, n_pix_t)
 
                     # Load per-pixel geometry, final_t, last_local, v_alpha, v_rgb, and bg_dot.
                     load_tys = [f32, f32, f32, f32, f32, i32, *([f32] * cdim)]
-                    bg_base_i32 = bg_img if cdim == 1 else arith.muli(bg_img, c_cdim_i32)
+                    bg_base_i32 = img_id if cdim == 1 else arith.muli(img_id, c_cdim_i32)
                     bg_base_idx = arith.index_cast(idx_ty, bg_base_i32)
                     if_ap = scf.IfOp(active_pix, load_tys, has_else=True)
                     with ir.InsertionPoint(if_ap.then_block):

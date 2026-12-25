@@ -23,6 +23,7 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
+from ..cameras import Cameras, UnscentedTransform
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat
@@ -36,24 +37,19 @@ def fully_fused_projection_ut_pinhole_pallas(
     quats: Array,
     scales: Array,
     opacities: Array | None,
-    viewmats: Array,
-    Ks: Array,
-    width: int,
-    height: int,
+    cameras: Cameras,
     *,
     eps2d: float = 0.3,
     near_plane: float = 0.01,
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
     calc_compensations: bool = False,
-    ut_alpha: float = 0.1,
-    ut_beta: float = 2.0,
-    ut_kappa: float = 0.0,
-    margin_factor: float = 0.1,
-    require_all_valid: bool = True,
+    ut: UnscentedTransform,
     global_z_order: bool = True,
 ) -> tuple[Array, Array, Array, Array, Array | None]:
     """Non-differentiable Pallas Mosaic GPU pinhole Unscented Transform projection."""
+    viewmats, Ks = cameras.viewmats, cameras.Ks
+    width, height = int(cameras.width), int(cameras.height)
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
@@ -69,13 +65,9 @@ def fully_fused_projection_ut_pinhole_pallas(
             jnp.zeros(out_prefix, dtype=jnp.float32) if calc_compensations else None,
         )
 
-    D = 3.0
-    lam = ut_alpha * ut_alpha * (D + ut_kappa) - D
-    denom = D + lam
-    w0_m = float(lam / denom)
-    w0_c = float(lam / denom + (1.0 - ut_alpha * ut_alpha + ut_beta))
-    wi = float(1.0 / (2.0 * denom))
-    sqrt_d_lam = float(math.sqrt(denom))
+    w0_m, w0_c, wi, sqrt_d_lam = ut.weights()
+    margin_factor = float(ut.in_image_margin_factor)
+    require_all_valid = bool(ut.require_all_sigma_points_valid)
     has_opa = opacities is not None
     op_arg = (
         jnp.zeros((1,), dtype=jnp.float32)

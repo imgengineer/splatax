@@ -24,6 +24,8 @@ from jax import Array
 from PIL import Image
 from scipy.ndimage import map_coordinates
 
+from .._src.cameras import CameraModel, Cameras
+
 #: Byte budget of ``cache_images="auto"`` (4 GiB). Decoded ``uint8`` images are cached in host
 #: memory only when their estimated size does not exceed it.
 DEFAULT_AUTO_CACHE_MAX_BYTES = 4 * 1024**3  # 4 GiB decoded uint8 Host RAM cap for "auto"
@@ -175,7 +177,7 @@ def remap_image_bilinear(
 
 @dataclass(frozen=True)
 class ColmapCamera:
-    """Camera container directly compatible with ``splatax.rasterization``.
+    """Camera of one image, with NumPy arrays; :meth:`to_cameras` gives it to the renderer.
 
     Attributes:
         world_to_camera: ``(4, 4)`` float32 world-to-camera matrix (``viewmat``).
@@ -195,7 +197,7 @@ class ColmapCamera:
     cy: float
     width: int
     height: int
-    camera_model: str = "pinhole"
+    camera_model: CameraModel = "pinhole"
     colmap_model: str = "PINHOLE"
     radial_coeffs: np.ndarray | None = None
     tangential_coeffs: np.ndarray | None = None
@@ -213,7 +215,7 @@ class ColmapCamera:
         width: int,
         height: int,
         *,
-        camera_model: str = "pinhole",
+        camera_model: CameraModel = "pinhole",
         colmap_model: str = "PINHOLE",
         radial_coeffs: np.ndarray | None = None,
         tangential_coeffs: np.ndarray | None = None,
@@ -237,7 +239,7 @@ class ColmapCamera:
             cy=float(cy),
             width=int(width),
             height=int(height),
-            camera_model=str(camera_model),
+            camera_model=camera_model,
             colmap_model=str(colmap_model),
             radial_coeffs=(
                 np.asarray(radial_coeffs, dtype=np.float32) if radial_coeffs is not None else None
@@ -281,6 +283,23 @@ class ColmapCamera:
         R = self.world_to_camera[:3, :3]
         t = self.world_to_camera[:3, 3]
         return -(R.T @ t)
+
+    def to_cameras(self) -> Cameras:
+        """:class:`~splatax.Cameras` with this camera only, ``C = 1``."""
+
+        def batch(x: np.ndarray) -> Array:
+            return jnp.asarray(x[None], dtype=jnp.float32)
+
+        radial, tangential = self.radial_coeffs, self.tangential_coeffs
+        return Cameras(
+            viewmats=batch(self.world_to_camera),
+            Ks=batch(self.K),
+            width=self.width,
+            height=self.height,
+            model=self.camera_model,
+            radial_coeffs=None if radial is None else batch(radial),
+            tangential_coeffs=None if tangential is None else batch(tangential),
+        )
 
     def replace(self, **kwargs) -> ColmapCamera:
         """Return a copy with the given fields replaced, as with :func:`dataclasses.replace`."""

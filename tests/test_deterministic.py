@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bitwise-reproducible gradients: ``rasterization(deterministic=True)`` and ``TrainConfig``."""
+"""Bitwise-reproducible gradients: ``RenderConfig`` and ``TrainConfig`` with ``deterministic``."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import os
 import subprocess
@@ -17,11 +18,11 @@ import numpy as np
 import pytest
 
 import splatax._src.ops as ops
+from splatax import ActivatedGaussians, Cameras, RenderConfig, render
 from splatax._src.backend import use_pallas
 from splatax._src.numerics import _take_fixed_order
 from splatax._src.ops.projection import project_3dgs
 from splatax._src.ops.rasterization import rasterize_3dgs
-from splatax._src.rendering.gaussians_3d import rasterization
 from splatax.losses import fused_l1_ssim_loss
 from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
@@ -157,86 +158,59 @@ def test_isect_det_perm_layout(n_entries: int):
     np.testing.assert_array_equal(seg[owner], fids[:pc])
 
 
+def _gaussians(means, quats, scales, logit_opa, sh) -> ActivatedGaussians:
+    return ActivatedGaussians(
+        means, quats, scales, jax.nn.sigmoid(logit_opa), sh[..., :1, :], sh[..., 1:, :]
+    )
+
+
 @pytest.mark.gpu
 @requires_pallas
 @pytest.mark.parametrize("arena", [None, 400_000])
-def test_rasterization_deterministic_gradients(arena: int | None):
-    """``rasterization(deterministic=True)`` repeats bit for bit and matches the atomic backward."""
+def test_render_deterministic_gradients(arena: int | None):
+    """``RenderConfig(deterministic=True)`` repeats bit for bit and matches the atomic backward."""
     w, h = 160, 120
-    means, quats, scales, logit_opa, sh, viewmat, K = _scene(20_000, w, h, 5)
+    *params, viewmat, K = _scene(20_000, w, h, 5)
+    cameras = Cameras(viewmat, K, w, h)
     w_rgb = jnp.asarray(np.random.default_rng(8).uniform(-1, 1, (1, h, w, 3)), jnp.float32)
-    extra = {} if arena is None else {"max_isects": arena, "_skip_isect_tail": True}
 
-    def loss(m, q, s, o, c, *, det):
-        img, alpha, _ = rasterization(
-            m,
-            q,
-            s,
-            jax.nn.sigmoid(o),
-            c,
-            viewmat,
-            K,
-            w,
-            h,
-            sh_degree=3,
-            packed=False,
-            deterministic=det,
-            **extra,
-        )
-        return jnp.sum(img * w_rgb) + jnp.sum(alpha)
+    def loss(params, config):
+        out = render(_gaussians(*params), cameras, config)
+        return jnp.sum(out.rgb * w_rgb) + jnp.sum(out.alpha)
 
-    params = (means, quats, scales, logit_opa, sh)
-    grad_det = jax.jit(jax.grad(functools.partial(loss, det=True), argnums=(0, 1, 2, 3, 4)))
-    grad_atomic = jax.jit(jax.grad(functools.partial(loss, det=False), argnums=(0, 1, 2, 3, 4)))
-    g1 = grad_det(*params)
-    _assert_bitwise(g1, grad_det(*params))
-    _assert_close(g1, grad_atomic(*params))
+    atomic = RenderConfig(max_intersections=arena)
+    deterministic = dataclasses.replace(atomic, deterministic=True)
+    grad = jax.jit(jax.grad(loss), static_argnums=1)
+    g1 = grad(params, deterministic)
+    _assert_bitwise(g1, grad(params, deterministic))
+    _assert_close(g1, grad(params, atomic))
 
 
 @pytest.mark.gpu
 @requires_pallas
-@pytest.mark.parametrize("packed", [False, True])
-def test_rasterization_deterministic_multi_camera(packed: bool):
+def test_render_deterministic_multi_camera():
     """Several cameras per call: all gradients, the camera and absgrad ones too, repeat bit for bit.
 
     The four views are close together, so most Gaussians appear in all of them and receive a
     gradient term from every camera.
     """
     w, h, n_cams = 128, 96, 4
-    means, quats, scales, logit_opa, sh, viewmat, K = _scene(20_000, w, h, 7)
+    *params, viewmat, K = _scene(20_000, w, h, 7)
     vms = jnp.tile(viewmat, (n_cams, 1, 1)).at[:, 0, 3].set((jnp.arange(n_cams) - 1.5) * 0.05)
-    Ks = jnp.tile(K, (n_cams, 1, 1))
+    cameras = Cameras(vms, jnp.tile(K, (n_cams, 1, 1)), w, h)
     w_rgb = jnp.asarray(np.random.default_rng(9).uniform(-1, 1, (n_cams, h, w, 3)), jnp.float32)
 
-    def loss(m, q, s, o, c, vm, car, *, det):
-        img, alpha, _ = rasterization(
-            m,
-            q,
-            s,
-            jax.nn.sigmoid(o),
-            c,
-            vm,
-            Ks,
-            w,
-            h,
-            sh_degree=3,
-            packed=packed,
-            absgrad=True,
-            means2d_grad_carrier=car,
-            deterministic=det,
-        )
-        return jnp.sum(img * w_rgb) + jnp.sum(alpha)
+    def loss(params, cameras, perturbation, config):
+        out = render(_gaussians(*params), cameras, config, means2d_perturbation=perturbation)
+        return jnp.sum(out.rgb * w_rgb) + jnp.sum(out.alpha)
 
-    carrier = jnp.zeros((n_cams, means.shape[0], 2), jnp.float32)
-    params = (means, quats, scales, logit_opa, sh, vms, carrier)
-    argnums = tuple(range(len(params)))
-    wrap = (lambda f: f) if packed else jax.jit  # packed outputs have a data-dependent length
-    grad_det = wrap(jax.grad(functools.partial(loss, det=True), argnums=argnums))
-    grad_atomic = wrap(jax.grad(functools.partial(loss, det=False), argnums=argnums))
-    g1 = grad_det(*params)
+    args = params, cameras, jnp.zeros((n_cams, 20_000, 2), jnp.float32)
+    grad = jax.jit(jax.grad(loss, argnums=(0, 1, 2)), static_argnums=3)
+    deterministic = RenderConfig(absgrad=True, deterministic=True)
+    g1 = grad(*args, deterministic)
     for _ in range(2):
-        _assert_bitwise(g1, grad_det(*params))
-    _assert_close(g1, grad_atomic(*params))
+        _assert_bitwise(g1, grad(*args, deterministic))
+    _assert_close(g1, grad(*args, RenderConfig(absgrad=True)))
 
 
 def test_take_fixed_order_matches_gather():
@@ -255,27 +229,12 @@ def test_take_fixed_order_matches_gather():
 
 def test_deterministic_rejects_unsupported_configurations(monkeypatch: pytest.MonkeyPatch):
     """Paths that still accumulate gradients atomically raise instead of running silently."""
-    means, quats, scales, logit_opa, sh, viewmat, K = _scene(64, 32, 32, 2)
-    opas = jax.nn.sigmoid(logit_opa)
-
-    def two(x):
-        return jnp.stack([x, x])
-
+    *params, viewmat, K = _scene(64, 32, 32, 2)
+    scene = _gaussians(*params), Cameras(viewmat, K, 32, 32)
+    two_scenes = jax.tree.map(lambda x: jnp.stack([x, x]), scene)
     with pytest.raises(NotImplementedError, match="one scene per call"):
-        rasterization(
-            two(means),
-            two(quats),
-            two(scales),
-            two(opas),
-            two(sh),
-            two(viewmat),
-            two(K),
-            32,
-            32,
-            sh_degree=3,
-            packed=False,
-            deterministic=True,
-        )
+        render(*two_scenes, RenderConfig(deterministic=True))
+    means = params[0]
     splats = create_splats_from_points(means[:16], jnp.full((16, 3), 0.5), sh_degree=1)
 
     def make(**kw):
@@ -348,11 +307,10 @@ def _train_twice(cfg_kw: dict, steps: int = 12, depth: bool = False, cams: int =
         pytest.param({"strategy": "default"}, 1, id="default"),
         pytest.param({"strategy": "mcmc"}, 1, id="mcmc"),
         pytest.param({"pose_opt": True}, 1, id="pose_opt"),
-        pytest.param({"pose_opt": True, "packed": True}, 1, id="pose_opt-packed"),
         pytest.param({"post_processing": "ppisp"}, 1, id="ppisp"),
         pytest.param({"absgrad": True}, 1, id="absgrad"),
         pytest.param({"strategy": "default"}, 3, id="3cams"),
-        pytest.param({"pose_opt": True, "packed": True}, 3, id="3cams-pose_opt-packed"),
+        pytest.param({"pose_opt": True}, 3, id="3cams-pose_opt"),
         pytest.param({"post_processing": "ppisp"}, 3, id="3cams-ppisp"),
     ],
 )

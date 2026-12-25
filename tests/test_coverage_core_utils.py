@@ -20,8 +20,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from splatax import profile, viewer
-from splatax._src.ops.depth import depth_to_normal, depth_to_points
+from splatax import Cameras, Gaussians, RenderConfig, ops, profile, render, viewer
 from splatax.data import (
     ColmapCamera,
     EndoNeRFDataset,
@@ -30,7 +29,6 @@ from splatax.data import (
     multi_frame_depth_unprojection,
 )
 from splatax.densify import compute_relocation
-from splatax.geometry import _pose as pose
 from splatax.losses import (
     FusedGaussianLosses,
     LinearLambdaScheduler,
@@ -61,19 +59,15 @@ from splatax.nn import _hexplane as hexplane
 from splatax.train import TwoStageScheduler, enable_compilation_cache
 
 
-def _tiny_splats(n: int = 4, sh_degree: int = 0) -> dict[str, jax.Array]:
-    n_shn = (sh_degree + 1) ** 2 - 1
-    return {
-        "means": jnp.array(
-            [[0.0, 0.0, 2.0], [0.2, -0.1, 2.5], [-0.2, 0.2, 3.0], [0.1, 0.1, 2.2]][:n],
-            dtype=jnp.float32,
-        ),
-        "quats": jnp.tile(jnp.array([[1.0, 0.0, 0.0, 0.0]], dtype=jnp.float32), (n, 1)),
-        "scales": jnp.full((n, 3), -2.0, dtype=jnp.float32),
-        "opacities": jnp.full((n,), 1.0, dtype=jnp.float32),
-        "sh0": jnp.zeros((n, 1, 3), dtype=jnp.float32),
-        "shN": jnp.zeros((n, n_shn, 3), dtype=jnp.float32),
-    }
+def _tiny_gaussians(sh_degree: int = 0) -> Gaussians:
+    return Gaussians(
+        means=jnp.array([[0.0, 0.0, 2.0], [0.2, -0.1, 2.5], [-0.2, 0.2, 3.0], [0.1, 0.1, 2.2]]),
+        quats=jnp.tile(jnp.array([[1.0, 0.0, 0.0, 0.0]]), (4, 1)),
+        log_scales=jnp.full((4, 3), -2.0),
+        logit_opacities=jnp.full((4,), 1.0),
+        sh0=jnp.zeros((4, 1, 3)),
+        shN=jnp.zeros((4, (sh_degree + 1) ** 2 - 1, 3)),
+    )
 
 
 def _tiny_cam(w: int = 16, h: int = 16) -> ColmapCamera:
@@ -97,45 +91,23 @@ def test_viewer_camera_initial_renderer_server_and_main(tmp_path, monkeypatch, c
     cam = viewer.view_camera([1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -2.0], 1.0, 16 / 9, 16, 16)
     assert cam.width == 16 and cam.height == 16
 
-    splats = _tiny_splats(4, sh_degree=0)
-    pos, look, up, fov = viewer.initial_view(splats)
+    gaussians = _tiny_gaussians()
+    pos, look, up, fov = viewer.initial_view(gaussians)
     assert pos.shape == (3,) and look.shape == (3,) and up[1] == -1.0 and fov > 0
 
     monkeypatch.setattr(viewer, "load_colmap_images", lambda *a, **kw: [])
     with pytest.raises(ValueError, match="no registered cameras"):
-        viewer.initial_view(splats, scene=tmp_path)
+        viewer.initial_view(gaussians, scene=tmp_path)
 
     fake_frame = SimpleNamespace(image_path=tmp_path / "a.png", camera=cam)
     monkeypatch.setattr(viewer, "load_colmap_images", lambda *a, **kw: [fake_frame])
-    cpos, clook, cup, cfov = viewer.initial_view(splats, scene=tmp_path)
+    cpos, clook, cup, cfov = viewer.initial_view(gaussians, scene=tmp_path)
     assert cpos.shape == (3,) and clook.shape == (3,) and cup.shape == (3,) and cfov > 0
 
-    renderer = viewer.SplatViewRenderer(splats)
+    renderer = viewer.SplatViewRenderer(gaussians)
     for mode in viewer.VIEW_MODES:
         img = renderer.render(cam, mode=mode)
         assert img.shape == (16, 16, 3) and img.dtype == np.uint8
-
-    # Exercise static arena overflow retry path without allocating a massive scene.
-    calls = {"n": 0}
-
-    def fake_get_render_fn(width, height, mode):
-        del width, height, mode
-
-        def _fn(*args, max_isects):
-            del args
-            assert max_isects == (None if calls["n"] == 0 else 512)
-            calls["n"] += 1
-            return (
-                jnp.zeros((16, 16, 3), dtype=jnp.uint8),
-                jnp.int32(300),
-                jnp.bool_(calls["n"] == 1),
-            )
-
-        return _fn
-
-    monkeypatch.setattr(renderer, "_get_render_fn", fake_get_render_fn)
-    out = renderer.render(cam, mode="RGB")
-    assert out.shape == (16, 16, 3) and renderer._max_isects == 512 and calls["n"] == 2
 
     # Lightweight fake viser server/client to drive Viewer lifecycle.
     class FakeHandle:
@@ -257,7 +229,7 @@ def test_viewer_camera_initial_renderer_server_and_main(tmp_path, monkeypatch, c
     assert len(c2.images) == 1
 
     # CLI main() with stubbed loader and server raising KeyboardInterrupt in Viewer.run().
-    monkeypatch.setattr(viewer, "load_ply_to_splats", lambda p: splats)
+    monkeypatch.setattr(viewer, "load_ply", lambda p: gaussians)
     monkeypatch.setattr(viewer.viser, "ViserServer", lambda **kw: FakeServer())
     monkeypatch.setattr(viewer.Viewer, "run", lambda self: (_ for _ in ()).throw(KeyboardInterrupt))
     viewer.main([str(tmp_path / "model.ply"), "--resolution", "640x360"])
@@ -269,7 +241,7 @@ def test_viewer_camera_initial_renderer_server_and_main(tmp_path, monkeypatch, c
 # ---------------------------------------------------------------------------
 
 
-def test_profile_timers_and_replay(tmp_path, monkeypatch, capsys):
+def test_profile_timers_and_captures(tmp_path, monkeypatch, capsys):
     # timeit disabled & enabled (context manager + decorator).
     profile.profiler.clear()
     monkeypatch.setenv("TIMEIT", "0")
@@ -295,7 +267,7 @@ def test_profile_timers_and_replay(tmp_path, monkeypatch, capsys):
     assert profile.profiler["on"] >= 0.0 and profile.profiler["on_fn"] >= 0.0
 
     # _parse_capture_spec variants and error path.
-    monkeypatch.setenv("GSPLAT_INPUT_CAPTURE_DIR", str(tmp_path))
+    monkeypatch.setenv("SPLATAX_CAPTURE_DIR", str(tmp_path))
     abs_p = tmp_path / "abs.pkl"
     parsed = profile._parse_capture_spec(f" , rel:2, mid:1:3, {abs_p}:0:4:2")
     assert parsed[0] == (tmp_path / "rel.pkl", range(0, 2, 1))
@@ -318,88 +290,44 @@ def test_profile_timers_and_replay(tmp_path, monkeypatch, capsys):
     dumps = list(tmp_path.glob("cap_p*.pkl"))
     assert len(dumps) == 1
 
-    # CLI main(): describe, and the fallback to eager calls when an input must be concrete.
+    # CLI main(): describe.
     in_file = tmp_path / "replay.pkl"
+    gaussians = jax.tree.map(np.asarray, _tiny_gaussians())
     with in_file.open("wb") as f:
-        pickle.dump({k: np.asarray(v) for k, v in _render_args().items()}, f)
+        pickle.dump({"gaussians": gaussians, "config": RenderConfig(method="2dgs")}, f)
     profile.main(["--input", str(in_file), "--describe"])
-    assert "means: (4, 3) float32" in capsys.readouterr().out
-
-    import splatax._src.rendering.gaussians_3d as sr
-
-    def _concretize_in_jit(**kw):
-        if bool(kw["means"][0, 0] > -999):
-            return (jnp.ones((1, 1, 1, 3)), None, {})
-        return (jnp.zeros((1, 1, 1, 3)), None, {})
-
-    monkeypatch.setattr(sr, "rasterization", _concretize_in_jit)
-    profile.main(
-        ["--input", str(in_file), "--warmup", "1", "--iterations", "1", "--no-grad", "--jit"]
-    )
-    assert "jit=False" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "['gaussians'].means: (4, 3) float32" in out and "RenderConfig(method='2dgs'" in out
 
 
-def _render_args(sh: bool = False) -> dict:
-    """Arguments for a small render, everything else at its default."""
-    splats = _tiny_splats(sh_degree=1)
-    return {
-        "means": splats["means"],
-        "quats": splats["quats"],
-        "scales": jnp.exp(splats["scales"]),
-        "opacities": jax.nn.sigmoid(splats["opacities"]),
-        "colors": (splats["sh0"], splats["shN"]) if sh else splats["sh0"][:, 0] + 0.5,
-        "viewmats": jnp.eye(4, dtype=jnp.float32)[None],
-        "Ks": jnp.asarray(_tiny_cam().K[None]),
-        "width": 16,
-        "height": 16,
-    }
-
-
-@pytest.mark.parametrize("name", ["rasterization", "rasterization_2dgs"])
-def test_profile_captures_and_replays_a_render(name, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("method", ["3dgs", "2dgs"])
+def test_profile_captures_and_replays_a_render(method, tmp_path, monkeypatch, capsys):
     """Calls with default arguments, alone and inside jax.grad. Inside jit there is nothing to save."""
-    import splatax._src.rendering.gaussians_3d as sr
-
     monkeypatch.setenv("TEST_CAP_ENV", f"{tmp_path / 'cap'}:2")
-    render = profile.capture_inputs(envvar="TEST_CAP_ENV")(getattr(sr, name))
-    args = _render_args()
+    captured = profile.capture_inputs(envvar="TEST_CAP_ENV")(render)
+    gaussians, cameras = _tiny_gaussians(sh_degree=1), _tiny_cam().to_cameras()
+    config = RenderConfig(method=method)
 
-    def loss(means):
-        return jnp.sum(render(**{**args, "means": means}, packed=False)[0])
+    def loss(gaussians):
+        return jnp.sum(captured(gaussians, cameras, config).rgb)
 
     with pytest.warns(UserWarning, match=r"inside jax\.jit"):
-        jax.jit(loss)(args["means"])
+        jax.jit(loss)(gaussians)
     assert not list(tmp_path.iterdir())
-    render(**args)
-    jax.grad(loss)(args["means"])
-    default, in_grad = sorted(tmp_path.glob("cap_p*.pkl"))
-    with default.open("rb") as f:
-        assert pickle.load(f)["packed"] is (name == "rasterization")
-    with in_grad.open("rb") as f:
-        np.testing.assert_array_equal(pickle.load(f)["means"], args["means"])
+    captured(gaussians, cameras, config)
+    jax.grad(loss)(gaussians)
+    captures = sorted(tmp_path.glob("cap_p*.pkl"))
+    assert len(captures) == 2
+    for path in captures:
+        with path.open("rb") as f:
+            inputs = pickle.load(f)
+        assert inputs["config"] == config and inputs["background"] is None
+        assert (inputs["cameras"].width, inputs["cameras"].height) == (16, 16)
+        jax.tree.map(np.testing.assert_array_equal, inputs["gaussians"], gaussians)
 
-    options = ["--warmup", "1", "--iterations", "1"] + (["--2dgs"] if "2dgs" in name else [])
-    for mode in (["--jit", "--grad"], ["--jit", "--no-grad"], ["--no-jit", "--grad"]):
-        profile.main(["--input", str(default), *options, *mode])
-        out = capsys.readouterr().out
-        assert f"grad={'--grad' in mode}, jit={'--jit' in mode}" in out
-
-
-def test_profile_replay_differentiates_split_sh_coefficients(tmp_path, monkeypatch):
-    import splatax._src.rendering.gaussians_3d as sr
-
-    real, traced = sr.rasterization, []
-
-    def spy(**kwargs):
-        traced.append([isinstance(c, jax.core.Tracer) for c in kwargs["colors"]])
-        return real(**kwargs)
-
-    monkeypatch.setenv("TEST_CAP_ENV", f"{tmp_path / 'cap'}:1")
-    profile.capture_inputs(envvar="TEST_CAP_ENV")(real)(**_render_args(sh=True), sh_degree=1)
-    monkeypatch.setattr(sr, "rasterization", spy)
-    (capture,) = tmp_path.glob("cap_p*.pkl")
-    profile.main(["--input", str(capture), "--warmup", "1", "--iterations", "1", "--no-jit"])
-    assert traced == [[True, True]] * 2
+    for option in ("--grad", "--no-grad"):
+        profile.main(["--input", str(captures[0]), "--warmup", "1", "--iterations", "1", option])
+        assert f"grad={option == '--grad'}" in capsys.readouterr().out
 
 
 def test_profile_capture_variables(tmp_path):
@@ -407,21 +335,21 @@ def test_profile_capture_variables(tmp_path):
     code = """
 import jax.numpy as jnp
 import splatax
-args = (jnp.array([[0.0, 0.0, 2.0]]), jnp.array([[1.0, 0.0, 0.0, 0.0]]), jnp.full((1, 3), 0.1),
-        jnp.ones(1), jnp.ones((1, 3)), jnp.eye(4)[None],
-        jnp.array([[[20.0, 0.0, 8.0], [0.0, 20.0, 8.0], [0.0, 0.0, 1.0]]]), 16, 16)
-splatax.rasterization(*args)
-splatax.rasterization_2dgs(*args)
+gaussians = splatax.ActivatedGaussians(
+    jnp.array([[0.0, 0.0, 2.0]]), jnp.array([[1.0, 0.0, 0.0, 0.0]]), jnp.full((1, 3), 0.1), jnp.ones(1)
+)
+K = jnp.array([[20.0, 0.0, 8.0], [0.0, 20.0, 8.0], [0.0, 0.0, 1.0]])
+cameras = splatax.Cameras(jnp.eye(4)[None], K[None], 16, 16)
+splatax.render(gaussians, cameras, colors=jnp.ones((1, 3)))
 """
     env = {
         **os.environ,
-        "GSPLAT_INPUT_CAPTURE_DIR": str(tmp_path),
-        "GSPLAT_INPUT_CAPTURE_RASTERIZATION": "3dgs:1",
-        "GSPLAT_INPUT_CAPTURE_RASTERIZATION_2DGS": "2dgs:1",
+        "SPLATAX_CAPTURE_DIR": str(tmp_path),
+        "SPLATAX_CAPTURE_RENDER": "capture:1",
         "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
     }
     subprocess.run([sys.executable, "-c", code], env=env, check=True)
-    assert sorted(p.name.split("_p")[0] for p in tmp_path.iterdir()) == ["2dgs", "3dgs"]
+    assert [p.name.split("_p")[0] for p in tmp_path.iterdir()] == ["capture"]
 
 
 # ---------------------------------------------------------------------------
@@ -704,8 +632,7 @@ def test_losses_fused_and_regularizers(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# splatax.geometry.functional.pose, hexplane, init_utils, utils, endonerf,
-# schedulers, relocation
+# hexplane, point clouds, depth maps, schedulers, relocation, endonerf
 # ---------------------------------------------------------------------------
 
 
@@ -715,60 +642,7 @@ def test_knn_scale_init_under_jit_is_exact():
     np.testing.assert_allclose(jax.jit(knn_scale_init)(pts), knn_scale_init(pts), atol=1e-3)
 
 
-def test_pose_hexplane_init_utils_and_misc(tmp_path):
-    t = jnp.array([[1.0, 2.0, 3.0], [0.0, -1.0, 0.5]], dtype=jnp.float32)
-    q = jnp.array([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.70710677, 0.70710677]], dtype=jnp.float32)
-    d = jnp.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float32)
-
-    with pytest.raises(ValueError, match="translation"):
-        pose.se3pose_transform_point(t[0], q, d)
-    with pytest.raises(ValueError, match="rotation"):
-        pose.se3pose_transform_point(t, q[:, :3], d)
-    with pytest.raises(ValueError, match="batch mismatch"):
-        pose.se3pose_transform_point(t[:1], q, d)
-    with pytest.raises(ValueError, match="point must have shape"):
-        pose.se3pose_transform_point(t, q, d[:1])
-    with pytest.raises(ValueError, match="direction must have shape"):
-        pose.se3pose_transform_direction(t, q, d[:1])
-    with pytest.raises(ValueError, match="point must have shape"):
-        pose.se3pose_inverse_transform_point(t, q, d[:1])
-    with pytest.raises(ValueError, match="direction must have shape"):
-        pose.se3pose_inverse_transform_direction(t, q, d[:1])
-    with pytest.raises(ValueError, match="batch mismatch"):
-        pose.se3pose_compose(t[:1], q[:1], t, q)
-
-    rd = pose.se3pose_transform_direction(t, q, d)
-    np.testing.assert_allclose(pose.se3pose_inverse_transform_direction(t, q, rd), d, atol=1e-5)
-
-    mats_flat = pose.se3pose_to_matrix(t, q).reshape(2, 16)
-    t_out, _ = pose.se3pose_from_matrix(mats_flat)
-    np.testing.assert_allclose(t_out, t, atol=1e-5)
-    with pytest.raises(ValueError, match="matrix must have shape"):
-        pose.se3pose_from_matrix(jnp.zeros((2, 3, 3)))
-    et, eq = pose.se3pose_from_matrix(jnp.zeros((0, 4, 4)))
-    assert et.shape == (0, 3) and eq.shape == (0, 4)
-
-    it, iq = pose.se3_interpolate_tracks(
-        t, q, jnp.array([0.0, 1.0]), jnp.array([0]), jnp.array([2]), 0.5
-    )
-    np.testing.assert_allclose(it[0], [0.5, 0.5, 1.75], atol=1e-5)
-    assert iq.shape == (1, 4)
-    it2, _ = pose.se3_interpolate_tracks(
-        t, q, jnp.array([0.0, 1.0]), jnp.array([0, 1]), jnp.array([1, 1]), jnp.array([0.0, 2.0])
-    )
-    assert it2.shape == (2, 3)
-
-    one = pose.trajectory_transform_point_1pose(
-        t[:1], q[:1], jnp.array([1.0]), d[:1], jnp.array([2.0])
-    )
-    assert bool(one["out_of_bounds"][0]) is True
-
-    tq = jnp.concatenate([t, q], axis=-1)
-    ftq = pose.frame_transform_poses_tquat(tq, (0.0, 0.0, 0.0, 1.0), (1.0, 0.0, 0.0), 2.0)
-    np.testing.assert_allclose(ftq[0, :3], [4.0, 4.0, 6.0], atol=1e-5)
-    with pytest.raises(ValueError, match="tquat_poses"):
-        pose.frame_transform_poses_tquat(jnp.zeros((2, 6)), (0, 0, 0, 1), (0, 0, 0), 1.0)
-
+def test_hexplane_init_utils_and_misc(tmp_path):
     # HexPlane 2D/3D grid sampling + validation branches.
     g2 = jnp.ones((2, 4, 4), dtype=jnp.float32)
     c2 = jnp.array([[0.0, 0.0], [0.5, -0.5]], dtype=jnp.float32)
@@ -819,15 +693,12 @@ def test_pose_hexplane_init_utils_and_misc(tmp_path):
         atol=1e-5,
     )
 
-    # depth error branches, ray depth, and a tiny normal map.
-    with pytest.raises(ValueError, match="trailing dim 1"):
-        depth_to_points(jnp.ones((2, 2, 2)), jnp.eye(4), _tiny_cam(2, 2).K)
-    rp = depth_to_points(jnp.ones((2, 2, 1)), jnp.eye(4), _tiny_cam(2, 2).K, z_depth=False)
-    assert rp.shape == (2, 2, 3)
-    assert (
-        float(jnp.sum(jnp.abs(depth_to_normal(jnp.ones((2, 2, 1)), jnp.eye(4), _tiny_cam(2, 2).K))))
-        == 0.0
-    )
+    # Ray depth, and a normal map without neighbors.
+    cameras = Cameras(jnp.eye(4)[None], jnp.asarray(_tiny_cam(2, 2).K)[None], 2, 2)
+    depth = jnp.ones((1, 2, 2, 1))
+    points = ops.depth_to_points(depth, cameras, ray_depth=True)
+    np.testing.assert_allclose(jnp.linalg.norm(points, axis=-1), 1.0, rtol=1e-6)
+    assert not jnp.any(ops.depth_to_normals(depth, cameras))
 
     # TwoStageScheduler & compute_relocation sanity.
     with pytest.raises(ValueError):

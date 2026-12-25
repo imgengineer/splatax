@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared training objective for dense, packed and eager rendering."""
+"""Training objective shared by the fused, the unfused and the eager steps."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from ..nn._image_modules import (
     apply_ppisp,
     ppisp_regularization_loss,
 )
+from ..rendering._common import Rendered
 from ._config import _sample_depth_at_points
 from ._step_types import TrainBatch
 
@@ -57,11 +58,6 @@ class LossConfig:
             ppisp_cfg=trainer.ppisp.config if trainer.ppisp is not None else None,
             normal_loss_depth=cfg.normal_loss_depth,
         )
-
-    @property
-    def geometry_render_mode(self) -> str:
-        """2DGS render mode whose depth gives the normals of the normal loss."""
-        return "RGB+ED" if self.normal_loss_depth == "expected" else "RGB+D"
 
 
 def _weighted_term(weight: float | Array, term: Array) -> Array:
@@ -123,7 +119,7 @@ fused_geometry_loss.defvjp(_fused_geometry_loss_fwd, _fused_geometry_loss_bwd)
 
 
 def image_loss(
-    out: tuple[Any, ...],
+    out: Rendered,
     batch: TrainBatch,
     cfg: LossConfig,
     *,
@@ -134,7 +130,7 @@ def image_loss(
     tile_sampling: tuple[Array, Array, int] | None = None,
 ) -> Array:
     """Apply appearance corrections, then image, geometry and auxiliary losses."""
-    rgb = out[0] if allow_rgbd else out[0][..., :3]
+    rgb = out.image if allow_rgbd else out.image[..., :3]
     if cfg.post_mode == "bilateral_grid":
         assert batch.image_ids is not None
         rgb = apply_bilateral_grid(post_params, rgb, batch.image_ids)
@@ -156,26 +152,25 @@ def image_loss(
             # where the expected depth divides by it.
             expected = cfg.normal_loss_depth == "expected"
             loss = loss + fused_geometry_loss(
-                out[0],
-                out[1] if expected else jax.lax.stop_gradient(out[1]),
-                out[2],
-                out[4],
-                batch.Ks,
+                out.image,
+                out.alpha if expected else jax.lax.stop_gradient(out.alpha),
+                out.normals,
+                out.distortion,
+                batch.cameras.Ks,
                 jnp.stack([jnp.float32(normal_w), jnp.float32(dist_w)]),
                 expected,
                 geometry_backend,
             )
         else:
-            if out[3] is not None:
-                alpha = out[1][0] if out[3].ndim == 3 else out[1]
-                n_depth = out[3] * jax.lax.stop_gradient(alpha)
-                n_dot = jnp.sum(out[2] * n_depth, axis=-1)
-                loss = loss + _weighted_term(normal_w, jnp.mean(1.0 - n_dot))
-            if out[4] is not None:
-                loss = loss + _weighted_term(dist_w, jnp.mean(out[4]))
+            assert out.normals is not None and out.depth_normals is not None
+            assert out.distortion is not None
+            n_depth = out.depth_normals * jax.lax.stop_gradient(out.alpha)
+            n_dot = jnp.sum(out.normals * n_depth, axis=-1)
+            loss = loss + _weighted_term(normal_w, jnp.mean(1.0 - n_dot))
+            loss = loss + _weighted_term(dist_w, jnp.mean(out.distortion))
     if batch.depth_points is not None:
         assert batch.depth_values is not None
-        depth = out[0][..., 3]
+        depth = out.image[..., 3]
         points = batch.depth_points.reshape(depth.shape[0], -1, 2)
         sampled = jax.vmap(_sample_depth_at_points)(depth, points)
         values = batch.depth_values.reshape(sampled.shape)

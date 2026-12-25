@@ -1,89 +1,66 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Projection and back-projection of camera and LiDAR sensors, as functions of parameter pytrees."""
+"""Projection and back-projection of cameras and spinning LiDARs, as differentiable functions."""
 
-from ._camera_types import (
-    BivariateWindshieldDistortion,
+from .._src.cameras import FThetaPolynomialType, ShutterType, WindshieldDistortion
+from .._src.lidar import FOV, SpinningDirection, SpinningLidar
+from ._cameras import (
+    Camera,
+    ImagePoints,
+    WorldRays,
+    camera_rays_to_image_points,
+    image_points_to_camera_rays,
+    image_points_to_world_rays,
+    pixel_centers,
+    shutter_times,
+    world_points_to_image_points,
+)
+from ._frames import ImageFrame, LidarFrame, interpolate_timestamps
+from ._lidars import (
+    LidarPoints,
+    angles_to_rays,
+    elements_to_world_rays,
+    in_field_of_view,
+    rays_to_angles,
+    scan_times,
+    world_points_to_angles,
+)
+from ._projections import (
     CameraProjection,
-    ExternalDistortion,
     FThetaProjection,
-    NoExternalDistortion,
     OpenCVFisheyeProjection,
     OpenCVPinholeProjection,
-    ReferencePolynomial,
-    ShutterType,
 )
-from ._cameras import (
-    camera_rays_to_image_points,
-    generate_image_points,
-    image_points_to_camera_rays,
-    image_points_to_world_rays_shutter_pose,
-    image_points_to_world_rays_static_pose,
-    mean_pose_to_static_pose,
-    pixel_grid_to_world_rays_shutter_pose,
-    project_world_points_mean_pose,
-    project_world_points_shutter_pose,
-    relative_frame_times,
-)
-from ._lidar_types import RowOffsetStructuredSpinningLidarProjection, SpinningDirection
-from ._lidars import (
-    elements_to_sensor_angles,
-    generate_spinning_lidar_rays,
-    inverse_project_spinning_lidar,
-    sensor_angles_to_sensor_rays,
-    sensor_rays_to_sensor_angles,
-)
-from ._poses import DynamicPose, Pose, Trajectory
-from ._returns import (
-    ImagePointsReturn,
-    PixelsReturn,
-    SensorAnglesReturn,
-    SensorRayReturn,
-    WorldPointsToImagePointsReturn,
-    WorldPointsToPixelsReturn,
-    WorldPointsToSensorAnglesReturn,
-    WorldRaysReturn,
-)
-from ._windshield import from_components
 
 __all__ = [
-    "BivariateWindshieldDistortion",
+    "FOV",
+    "Camera",
     "CameraProjection",
-    "DynamicPose",
-    "ExternalDistortion",
+    "FThetaPolynomialType",
     "FThetaProjection",
-    "ImagePointsReturn",
-    "NoExternalDistortion",
+    "ImageFrame",
+    "ImagePoints",
+    "LidarFrame",
+    "LidarPoints",
     "OpenCVFisheyeProjection",
     "OpenCVPinholeProjection",
-    "PixelsReturn",
-    "Pose",
-    "ReferencePolynomial",
-    "RowOffsetStructuredSpinningLidarProjection",
-    "SensorAnglesReturn",
-    "SensorRayReturn",
     "ShutterType",
     "SpinningDirection",
-    "Trajectory",
-    "WorldPointsToImagePointsReturn",
-    "WorldPointsToPixelsReturn",
-    "WorldPointsToSensorAnglesReturn",
-    "WorldRaysReturn",
+    "SpinningLidar",
+    "WindshieldDistortion",
+    "WorldRays",
+    "angles_to_rays",
     "camera_rays_to_image_points",
-    "elements_to_sensor_angles",
-    "from_components",
-    "generate_image_points",
-    "generate_spinning_lidar_rays",
+    "elements_to_world_rays",
     "image_points_to_camera_rays",
-    "image_points_to_world_rays_shutter_pose",
-    "image_points_to_world_rays_static_pose",
-    "inverse_project_spinning_lidar",
-    "mean_pose_to_static_pose",
-    "pixel_grid_to_world_rays_shutter_pose",
-    "project_world_points_mean_pose",
-    "project_world_points_shutter_pose",
-    "relative_frame_times",
-    "sensor_angles_to_sensor_rays",
-    "sensor_rays_to_sensor_angles",
+    "image_points_to_world_rays",
+    "in_field_of_view",
+    "interpolate_timestamps",
+    "pixel_centers",
+    "rays_to_angles",
+    "scan_times",
+    "shutter_times",
+    "world_points_to_angles",
+    "world_points_to_image_points",
 ]

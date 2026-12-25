@@ -5,13 +5,12 @@
 """Dynamic 4DGS surgical scene trainer in JAX + Flax NNX.
 
 Port of ``gsplat/examples/dynamic_surgical_trainer.py`` (G-SHARP recipe) wiring:
-- :func:`splatax.init_utils.multi_frame_depth_unprojection` & ``knn_scale_init``
-- :class:`splatax.contrib.dynamic.HexPlaneField` + ``DeformNetwork``
-- :class:`splatax.contrib.dynamic.DynamicStrategy`
-- :class:`splatax.training.TwoStageScheduler` (coarse static -> fine dynamic)
+- :func:`splatax.data.multi_frame_depth_unprojection` & ``knn_scale_init``
+- :class:`splatax.nn.HexPlaneField` + ``DeformNetwork``
+- :class:`splatax.densify.DynamicStrategy`
+- :class:`splatax.train.TwoStageScheduler` (coarse static -> fine dynamic)
 - :mod:`splatax.losses` (``masked_l1``, ``masked_ssim``, ``binocular_disparity_l1``,
-  ``pearson_depth_loss``) and :mod:`splatax.regularizers` / ``contrib.dynamic`` TV &
-  temporal smoothness regularizers.
+  ``pearson_depth_loss``) and the TV & temporal smoothness regularizers of :mod:`splatax.nn`.
 
 Usage:
     uv run python examples/dynamic_surgical_trainer.py --coarse_steps 10 --fine_steps 20
@@ -34,7 +33,7 @@ import optax
 from flax import nnx
 from PIL import Image
 
-from splatax._src.rendering.gaussians_3d import rasterization
+from splatax import ActivatedGaussians, Cameras, RenderConfig, RenderOutput, render
 from splatax.data import (
     DatasetType,
     EndoNeRFDataset,
@@ -262,7 +261,9 @@ def build_components(cfg: Config):
     }
 
 
-def render_frame(params, networks, viewmat, K, t, width, height, **kwargs):
+def render_frame(
+    params, networks, viewmat, K, t, width, height, *, means2d_perturbation=None, **settings
+) -> RenderOutput:
     """Render the Gaussians at the time ``t``, or without motion if ``networks`` is ``None``."""
     means, quats, opacities = params["means"], params["quats"], params["opacities"]
     if networks is not None:
@@ -271,19 +272,18 @@ def render_frame(params, networks, viewmat, K, t, width, height, **kwargs):
         feats = hexplane(jnp.concatenate([means, t_val], axis=-1))
         means, quats, opacities = deform_net(means, quats, opacities[:, None], t_val, feats)
         opacities = opacities[:, 0]
-    return rasterization(
+    gaussians = ActivatedGaussians(
         means=means,
         quats=quats,
         scales=jnp.exp(params["scales"]),
         opacities=jax.nn.sigmoid(opacities),
+    )
+    return render(
+        gaussians,
+        Cameras(viewmat[None], K[None], width, height),
+        RenderConfig(depth="expected", **settings),
         colors=jax.nn.sigmoid(params["colors"]),
-        viewmats=viewmat[None],
-        Ks=K[None],
-        width=width,
-        height=height,
-        render_mode="RGB+ED",
-        packed=False,
-        **kwargs,
+        means2d_perturbation=means2d_perturbation,
     )
 
 
@@ -310,22 +310,22 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
     # repeats for the new number of Gaussians.
     @partial(
         jax.jit,
-        static_argnames=("fine", "max_isects"),
+        static_argnames=("fine", "max_intersections"),
         compiler_options={"xla_gpu_autotune_level": 0},
     )
     def _value_and_grad(
         raw_params,
-        carrier,
+        perturbation,
         hex_params,
         def_params,
         frame,
         *,
         fine: bool,
-        max_isects: int | None,
+        max_intersections: int | None,
     ):
         gt_rgb, gt_depth, gt_mask, K, viewmat, t = frame
 
-        def _loss_fn(p_dict, c_m2d, h_state, d_state):
+        def _loss_fn(p_dict, perturbation, h_state, d_state):
             reg = jnp.zeros((), dtype=jnp.float32)
             networks = None
             if fine:
@@ -339,7 +339,7 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
                     + cfg.lambda_time_l1 * time_l1(tm_planes)
                 )
 
-            renders, _alphas, info = render_frame(
+            out = render_frame(
                 p_dict,
                 networks,
                 viewmat,
@@ -347,11 +347,12 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
                 t,
                 W,
                 H,
-                means2d_grad_carrier=c_m2d,
-                max_isects=max_isects,
+                means2d_perturbation=perturbation,
+                max_intersections=max_intersections,
+                info=True,
             )
-            pred_rgb = renders[0, ..., :3]
-            pred_depth = renders[0, ..., 3]
+            pred_rgb = out.rgb[0]
+            pred_depth = out.depth[0, ..., 0]
 
             mask_3c = gt_mask[..., None]
             l_photo = cfg.lambda_l1 * masked_l1(
@@ -368,16 +369,16 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
             l_tv = cfg.lambda_tv * compute_tv_loss_targeted(
                 pred_depth[None, None], (~gt_mask)[None, None]
             )
-            isects = (info["max_isects_required"], info["isect_overflow"])
-            return l_photo + cfg.lambda_depth * l_depth + l_tv + reg, (info["radii"], isects)
+            pairs = (out.required_intersections, out.overflow)
+            return l_photo + cfg.lambda_depth * l_depth + l_tv + reg, (out.info.radii, pairs)
 
         return jax.value_and_grad(_loss_fn, argnums=(0, 1, 2, 3), has_aux=True)(
-            raw_params, carrier, hex_params, def_params
+            raw_params, perturbation, hex_params, def_params
         )
 
     t0 = time.perf_counter()
     last_loss = 0.0
-    max_isects = None
+    max_intersections = None
 
     update = nnx.jit(lambda optimizer, module, grads: optimizer.update(module, grads))
 
@@ -387,28 +388,28 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
         n = int(params["means"].get_value().shape[0])
 
         raw_params = {k: v.get_value() for k, v in params.items()}
-        carrier = jnp.zeros((1, n, 2), dtype=jnp.float32)
+        perturbation = jnp.zeros((1, n, 2), dtype=jnp.float32)
         overflow = True
         while overflow:
-            (loss, (radii, isects)), (p_grads, m2d_grad, h_grads, d_grads) = _value_and_grad(
+            (loss, (radii, pairs)), (p_grads, m2d_grad, h_grads, d_grads) = _value_and_grad(
                 raw_params,
-                carrier,
+                perturbation,
                 nnx.state(hexplane, nnx.Param),
                 nnx.state(deform_net, nnx.Param),
                 (images[fi], depths[fi], masks[fi], Ks[fi], viewmats[fi], times[fi]),
                 fine=sched.stage == "fine",
-                max_isects=max_isects,
+                max_intersections=max_intersections,
             )
-            required, overflow = (int(value) for value in jax.device_get(isects))
+            required, overflow = (int(value) for value in jax.device_get(pairs))
             if overflow:
-                # A compiled function has a fixed capacity for the tile-Gaussian intersections.
-                max_isects = 1 << (required - 1).bit_length()
+                # A compiled function has a fixed capacity for the (tile, Gaussian) pairs.
+                max_intersections = 1 << (required - 1).bit_length()
         info = {
             "radii": radii,
             "width": W,
             "height": H,
             "n_cameras": 1,
-            "means2d": carrier,
+            "means2d": perturbation,
             "means2d_grad": m2d_grad,
         }
 
@@ -445,11 +446,9 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
         cameras.append((t_viewmats, t_Ks, t_times))
         psnrs = []
         for i, gt_rgb in enumerate(t_images):
-            renders, *_ = render_frame(
-                raw_params, networks, t_viewmats[i], t_Ks[i], t_times[i], W, H
-            )
+            out = render_frame(raw_params, networks, t_viewmats[i], t_Ks[i], t_times[i], W, H)
             # The mask leaves out the surgical tools.
-            rgb = jnp.clip(renders[0, ..., :3], 0.0, 1.0)
+            rgb = jnp.clip(out.rgb[0], 0.0, 1.0)
             psnrs.append(float(psnr(rgb, gt_rgb, mask=t_masks[i][..., None])))
         result["val_psnr"] = float(np.mean(psnrs))
         print(f"Val ({len(psnrs)} frames) | PSNR={result['val_psnr']:.2f} dB")
@@ -475,10 +474,8 @@ def run_dynamic_training(cfg: Config) -> dict[str, float]:
         gif_viewmats, gif_Ks, gif_times = (jnp.concatenate(x) for x in zip(*cameras, strict=True))
         frames = []
         for i in np.argsort(np.asarray(gif_times)):
-            renders, *_ = render_frame(
-                raw_params, networks, gif_viewmats[i], gif_Ks[i], gif_times[i], W, H
-            )
-            rgb = np.clip(np.asarray(renders[0, ..., :3]) * 255.0, 0.0, 255.0).astype(np.uint8)
+            out = render_frame(raw_params, networks, gif_viewmats[i], gif_Ks[i], gif_times[i], W, H)
+            rgb = np.clip(np.asarray(out.rgb[0]) * 255.0, 0.0, 255.0).astype(np.uint8)
             frames.append(Image.fromarray(rgb))
         cfg.result_dir.mkdir(parents=True, exist_ok=True)
         path = cfg.result_dir / "preview.gif"

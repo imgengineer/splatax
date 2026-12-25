@@ -14,18 +14,10 @@ import jax.numpy as jnp
 from jax import Array
 
 from ..backend import require_deterministic_fallback, use_cute, use_pallas
-from ..cameras import (
-    CameraModel,
-    ExternalDistortionModelParameters,
-    FThetaCameraDistortionParameters,
-    RollingShutterType,
-    UnscentedTransformParameters,
-)
-from ..lidar import RowOffsetStructuredSpinningLidarModelParametersExt
+from ..cameras import Cameras
 from ..pure_jax.rasterize import _rasterize_to_pixels
 from ..pure_jax.rasterize_2dgs import _rasterize_to_pixels_2dgs
 from ..pure_jax.rasterize_eval3d import _eval3d_rays, _rasterize_to_pixels_eval3d_extra
-from ..pure_jax.sparse import _rasterize_to_pixels_sparse
 
 
 def rasterize_3dgs(
@@ -205,421 +197,34 @@ def rasterize_3dgs(
     )
 
 
-def rasterize_3dgs_sparse(
-    means2d: Array,
-    conics: Array,
-    colors: Array,
-    opacities: Array,
-    image_ids: Array,
-    active_tiles: Array,
-    tile_offsets: Array,
-    flatten_ids: Array,
-    tile_pixel_mask: Array,
-    tile_pixel_cumsum: Array,
-    pixel_map: Array,
-    image_width: int,
-    image_height: int,
-    tile_size: int,
-    tile_width: int,
-    tile_height: int,
-    backgrounds: Array | None = None,
-    masks: Array | None = None,
-    packed: bool = False,
-    absgrad: bool = False,
-) -> tuple[Array, Array]:
-    """Rasterize projected 3D Gaussians at a sparse set of pixels.
-
-    Renders only the pixels described by the layout of :func:`sparse_tile_layout`, using
-    the intersections of :func:`intersect_tiles_sparse` and the compositing rules of
-    :func:`rasterize_3dgs`. The outputs follow the order of the ``pixels`` given to
-    :func:`sparse_tile_layout`. Integer and boolean arguments are static.
-
-    Args:
-        means2d: Projected means in pixels, ``(..., C, N, 2)``, or ``(nnz, 2)`` for packed
-            inputs.
-        conics: Upper triangles of the inverse 2D covariances, ``(..., C, N, 3)`` or
-            ``(nnz, 3)``.
-        colors: Colors or features with ``D`` channels, ``(..., C, N, D)`` or ``(nnz, D)``.
-        opacities: Opacities, ``(..., C, N)`` or ``(nnz,)``.
-        image_ids: Image index of each pixel, ``(P,)``; accepted for API compatibility and not
-            read, since the image of each pixel is decoded from ``active_tiles``.
-        active_tiles: Active tile ids from :func:`sparse_tile_layout`, ``(AT,)``.
-        tile_offsets: Per-active-tile offsets from :func:`intersect_tiles_sparse`, ``(AT + 1,)``.
-        flatten_ids: Intersections from :func:`intersect_tiles_sparse`, ``(n_isects,)``.
-        tile_pixel_mask: Requested-pixel bitmask of each active tile, ``(AT, words)``.
-        tile_pixel_cumsum: Inclusive prefix sum of the requested pixels per active tile,
-            ``(AT,)``.
-        pixel_map: Pixel permutation from :func:`sparse_tile_layout`, ``(P,)``.
-        image_width: Accepted for API compatibility; not read.
-        image_height: Accepted for API compatibility; not read.
-        tile_size: Tile edge length in pixels.
-        tile_width: Number of tiles along the image width.
-        tile_height: Number of tiles along the image height.
-        backgrounds: Optional background colors weighted by the final transmittance. With
-            ``packed=False`` and a camera dimension in ``means2d``, ``(..., C, D)``; otherwise a
-            single ``(D,)`` color shared by all images or one per image, ``(n_images, D)``.
-            ``None`` means zero.
-        masks: Optional boolean tile mask. With ``packed=False`` and a camera dimension in
-            ``means2d``, ``(..., C, tile_height, tile_width)``; otherwise a single
-            ``(tile_height, tile_width)`` mask or one per image,
-            ``(n_images, tile_height, tile_width)``. Pixels of masked-out tiles receive only the
-            background.
-        packed: Whether the Gaussian arrays use the packed layout; it selects how
-            ``backgrounds`` and ``masks`` are interpreted.
-        absgrad: Accepted for API compatibility; it has no effect.
-
-    Returns:
-        ``(render_colors, render_alphas)`` of shapes ``(P, D)`` and ``(P, 1)``.
-    """
-    means2d = jnp.asarray(means2d)
-    conics = jnp.asarray(conics)
-    colors = jnp.asarray(colors)
-    opacities = jnp.asarray(opacities)
-    cdim = int(colors.shape[-1])
-    if use_pallas(colors.dtype) and tile_size <= 16 and cdim <= 64:
-        from ..pallas.sparse import rasterize_to_pixels_sparse_pallas
-
-        return rasterize_to_pixels_sparse_pallas(
-            means2d,
-            conics,
-            colors,
-            opacities,
-            image_ids,
-            active_tiles,
-            tile_offsets,
-            flatten_ids,
-            tile_pixel_mask,
-            tile_pixel_cumsum,
-            pixel_map,
-            image_width,
-            image_height,
-            tile_size,
-            tile_width,
-            tile_height,
-            backgrounds=backgrounds,
-            masks=masks,
-            packed=packed,
-            absgrad=absgrad,
-        )
-    if use_cute(colors.dtype) and tile_size <= 16 and cdim <= 64:
-        from ..cute.sparse import rasterize_to_pixels_sparse_cute
-
-        return rasterize_to_pixels_sparse_cute(
-            means2d,
-            conics,
-            colors,
-            opacities,
-            image_ids,
-            active_tiles,
-            tile_offsets,
-            flatten_ids,
-            tile_pixel_mask,
-            tile_pixel_cumsum,
-            pixel_map,
-            image_width,
-            image_height,
-            tile_size,
-            tile_width,
-            tile_height,
-            backgrounds=backgrounds,
-            masks=masks,
-            packed=packed,
-            absgrad=absgrad,
-        )
-    return _rasterize_to_pixels_sparse(
-        means2d,
-        conics,
-        colors,
-        opacities,
-        image_ids,
-        active_tiles,
-        tile_offsets,
-        flatten_ids,
-        tile_pixel_mask,
-        tile_pixel_cumsum,
-        pixel_map,
-        image_width,
-        image_height,
-        tile_size,
-        tile_width,
-        tile_height,
-        backgrounds=backgrounds,
-        masks=masks,
-        packed=packed,
-        absgrad=absgrad,
+def _broadcast_cameras(cameras: Cameras, prefix: tuple[int, ...]) -> Cameras:
+    """``cameras`` with one pose and one set of intrinsics for each image of ``prefix``."""
+    end = cameras.viewmats_end
+    return cameras.replace(
+        viewmats=jnp.broadcast_to(cameras.viewmats, (*prefix, 4, 4)),
+        Ks=jnp.broadcast_to(cameras.Ks, (*prefix, 3, 3)),
+        viewmats_end=None if end is None else jnp.broadcast_to(end, (*prefix, 4, 4)),
     )
 
 
-def rasterize_3dgut_extra(
-    means: Array,
-    quats: Array,
-    scales: Array,
-    colors: Array,
-    opacities: Array,
-    viewmats: Array,
-    Ks: Array,
-    image_width: int,
-    image_height: int,
-    tile_size: int,
-    isect_offsets: Array,
-    flatten_ids: Array,
-    backgrounds: Array | None = None,
-    masks: Array | None = None,
-    camera_model: CameraModel = "pinhole",
-    ut_params: UnscentedTransformParameters | None = None,
-    rays: Array | None = None,
-    radial_coeffs: Array | None = None,
-    tangential_coeffs: Array | None = None,
-    thin_prism_coeffs: Array | None = None,
-    ftheta_coeffs: FThetaCameraDistortionParameters | None = None,
-    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt | None = None,
-    external_distortion_coeffs: ExternalDistortionModelParameters | None = None,
-    rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
-    viewmats_rs: Array | None = None,
-    return_sample_counts: bool = False,
-    use_hit_distance: bool = False,
-    return_normals: bool = False,
-    return_last_ids: bool = True,
-    unsafe_masked_tile_outputs: bool = False,
-    *,
-    _pair_count: Array | None = None,
-    _compute_cam_grad: bool = True,
-):
-    means = jnp.asarray(means)
-    quats = jnp.asarray(quats)
-    scales = jnp.asarray(scales)
-    colors = jnp.asarray(colors)
-    opacities = jnp.asarray(opacities)
-    viewmats = jnp.asarray(viewmats)
-    Ks = jnp.asarray(Ks)
-    cdim = int(colors.shape[-1])
-    use_pallas_lidar = (
-        use_pallas(colors.dtype)
-        and camera_model == "lidar"
-        and lidar_coeffs is not None
-        and cdim <= 64
-        and int(means.shape[-2]) > 0
-    )
-    use_cute_lidar = (
-        not use_pallas_lidar
-        and use_cute(colors.dtype)
-        and camera_model == "lidar"
-        and lidar_coeffs is not None
-        and cdim <= 64
-        and int(means.shape[-2]) > 0
-    )
-    if use_pallas_lidar or use_cute_lidar:
-        if use_pallas_lidar:
-            from ..pallas.lidar import rasterize_eval3d_lidar_pallas as _lidar_gpu_fn
-        else:
-            from ..cute.lidar import rasterize_eval3d_lidar_cute as _lidar_gpu_fn
-
-        cam_prefix = (*means.shape[:-2], int(isect_offsets.shape[-3]))
-        vm_b = jnp.broadcast_to(viewmats, (*cam_prefix, 4, 4))
-        k_b = jnp.broadcast_to(Ks, (*cam_prefix, 3, 3))
-        vm_rs_b = (
-            None if viewmats_rs is None else jnp.broadcast_to(viewmats_rs, (*cam_prefix, 4, 4))
-        )
-        ray_o, ray_d, ray_valid = _eval3d_rays(
-            vm_b,
-            k_b,
-            image_width,
-            image_height,
-            camera_model,
-            rays,
-            radial_coeffs,
-            tangential_coeffs,
-            thin_prism_coeffs,
-            ftheta_coeffs,
-            lidar_coeffs,
-            external_distortion_coeffs,
-            rolling_shutter,
-            vm_rs_b,
-        )
-        assert lidar_coeffs is not None
-        return _lidar_gpu_fn(
-            means,
-            quats,
-            scales,
-            colors,
-            opacities,
-            ray_o,
-            ray_d,
-            ray_valid,
-            lidar_coeffs,
-            image_width,
-            image_height,
-            isect_offsets,
-            flatten_ids,
-            backgrounds=backgrounds,
-            masks=masks,
-            use_hit_distance=use_hit_distance,
-            return_normals=return_normals,
-            return_sample_counts=return_sample_counts,
-            return_last_ids=return_last_ids,
-            pair_count=_pair_count,
-            compute_ray_grad=(_compute_cam_grad or rays is not None),
-        )
-    use_pallas_eval3d = (
-        use_pallas(colors.dtype)
-        and tile_size <= 16
-        and cdim <= 64
-        and camera_model != "lidar"
-        and lidar_coeffs is None
-        and int(means.shape[-2]) > 0
-    )
-    use_cute_eval3d = (
-        not use_pallas_eval3d
-        and use_cute(colors.dtype)
-        and tile_size <= 16
-        and cdim <= 64
-        and camera_model != "lidar"
-        and lidar_coeffs is None
-        and int(means.shape[-2]) > 0
-    )
-    if use_pallas_eval3d or use_cute_eval3d:
-        if use_pallas_eval3d:
-            from ..pallas.rasterize_eval3d import rasterize_eval3d_pallas as _eval3d_gpu_fn
-        else:
-            from ..cute.rasterize_eval3d import rasterize_eval3d_cute as _eval3d_gpu_fn
-
-        use_pinhole_inline = (
-            camera_model == "pinhole"
-            and rays is None
-            and radial_coeffs is None
-            and tangential_coeffs is None
-            and thin_prism_coeffs is None
-            and ftheta_coeffs is None
-            and external_distortion_coeffs is None
-            and RollingShutterType(rolling_shutter) == RollingShutterType.GLOBAL
-            and viewmats_rs is None
-        )
-        if use_pinhole_inline:
-            cam_prefix = (*means.shape[:-2], int(isect_offsets.shape[-3]))
-            vm_f = jnp.broadcast_to(viewmats.astype(jnp.float32), (*cam_prefix, 4, 4))
-            k_f = jnp.broadcast_to(Ks.astype(jnp.float32), (*cam_prefix, 3, 3))
-            R_wc = jnp.swapaxes(vm_f[..., :3, :3], -1, -2)
-            t_cw = vm_f[..., :3, 3]
-            o_w = -jnp.einsum("...ij,...j->...i", R_wc, t_cw)
-            pinhole_cam = jnp.concatenate(
-                [
-                    o_w,
-                    R_wc.reshape(*cam_prefix, 9),
-                    (1.0 / k_f[..., 0, 0])[..., None],
-                    (1.0 / k_f[..., 1, 1])[..., None],
-                    k_f[..., 0, 2][..., None],
-                    k_f[..., 1, 2][..., None],
-                ],
-                axis=-1,
-            )
-            return _eval3d_gpu_fn(
-                means,
-                quats,
-                scales,
-                colors,
-                opacities,
-                None,
-                None,
-                None,
-                image_width,
-                image_height,
-                tile_size,
-                isect_offsets,
-                flatten_ids,
-                backgrounds=backgrounds,
-                masks=masks,
-                use_hit_distance=use_hit_distance,
-                return_normals=return_normals,
-                return_sample_counts=return_sample_counts,
-                return_last_ids=return_last_ids,
-                pinhole_cam=pinhole_cam,
-                pair_count=_pair_count,
-                compute_ray_grad=bool(_compute_cam_grad),
-            )
-
-        cam_prefix = (*means.shape[:-2], int(isect_offsets.shape[-3]))
-        vm_b = jnp.broadcast_to(viewmats, (*cam_prefix, 4, 4))
-        k_b = jnp.broadcast_to(Ks, (*cam_prefix, 3, 3))
-        vm_rs_b = (
-            None if viewmats_rs is None else jnp.broadcast_to(viewmats_rs, (*cam_prefix, 4, 4))
-        )
-        ray_o, ray_d, ray_valid = _eval3d_rays(
-            vm_b,
-            k_b,
-            image_width,
-            image_height,
-            camera_model,
-            rays,
-            radial_coeffs,
-            tangential_coeffs,
-            thin_prism_coeffs,
-            ftheta_coeffs,
-            lidar_coeffs,
-            external_distortion_coeffs,
-            rolling_shutter,
-            vm_rs_b,
-        )
-        return _eval3d_gpu_fn(
-            means,
-            quats,
-            scales,
-            colors,
-            opacities,
-            ray_o,
-            ray_d,
-            ray_valid,
-            image_width,
-            image_height,
-            tile_size,
-            isect_offsets,
-            flatten_ids,
-            backgrounds=backgrounds,
-            masks=masks,
-            use_hit_distance=use_hit_distance,
-            return_normals=return_normals,
-            return_sample_counts=return_sample_counts,
-            return_last_ids=return_last_ids,
-            pair_count=_pair_count,
-            compute_ray_grad=bool(_compute_cam_grad or rays is not None),
-        )
-    cam_prefix = (*means.shape[:-2], int(isect_offsets.shape[-3]))
-    vm_b = jnp.broadcast_to(viewmats, (*cam_prefix, 4, 4))
-    k_b = jnp.broadcast_to(Ks, (*cam_prefix, 3, 3))
-    vm_rs_b = None if viewmats_rs is None else jnp.broadcast_to(viewmats_rs, (*cam_prefix, 4, 4))
-    vm_fb = vm_b if _compute_cam_grad else jax.lax.stop_gradient(vm_b)
-    k_fb = k_b if _compute_cam_grad else jax.lax.stop_gradient(k_b)
-    vm_rs_fb = vm_rs_b if (vm_rs_b is None or _compute_cam_grad) else jax.lax.stop_gradient(vm_rs_b)
-    return _rasterize_to_pixels_eval3d_extra(
-        means,
-        quats,
-        scales,
-        colors,
-        opacities,
-        vm_fb,
-        k_fb,
-        image_width,
-        image_height,
-        tile_size,
-        isect_offsets,
-        flatten_ids,
-        backgrounds=backgrounds,
-        masks=masks,
-        camera_model=camera_model,
-        ut_params=ut_params,
-        rays=rays,
-        radial_coeffs=radial_coeffs,
-        tangential_coeffs=tangential_coeffs,
-        thin_prism_coeffs=thin_prism_coeffs,
-        ftheta_coeffs=ftheta_coeffs,
-        lidar_coeffs=lidar_coeffs,
-        external_distortion_coeffs=external_distortion_coeffs,
-        rolling_shutter=rolling_shutter,
-        viewmats_rs=vm_rs_fb,
-        return_sample_counts=return_sample_counts,
-        use_hit_distance=use_hit_distance,
-        return_normals=return_normals,
-        return_last_ids=return_last_ids,
-        unsafe_masked_tile_outputs=unsafe_masked_tile_outputs,
+def _pinhole_rays(cameras: Cameras) -> Array:
+    """``(..., C, 16)`` ray parameters: origin, rotation, inverse focal lengths and center."""
+    prefix = cameras.viewmats.shape[:-2]
+    vm_f = cameras.viewmats.astype(jnp.float32)
+    k_f = cameras.Ks.astype(jnp.float32)
+    R_wc = jnp.swapaxes(vm_f[..., :3, :3], -1, -2)
+    t_cw = vm_f[..., :3, 3]
+    o_w = -jnp.einsum("...ij,...j->...i", R_wc, t_cw)
+    return jnp.concatenate(
+        [
+            o_w,
+            R_wc.reshape(*prefix, 9),
+            (1.0 / k_f[..., 0, 0])[..., None],
+            (1.0 / k_f[..., 1, 1])[..., None],
+            k_f[..., 0, 2][..., None],
+            k_f[..., 1, 2][..., None],
+        ],
+        axis=-1,
     )
 
 
@@ -629,35 +234,26 @@ def rasterize_3dgut(
     scales: Array,
     colors: Array,
     opacities: Array,
-    viewmats: Array,
-    Ks: Array,
-    image_width: int,
-    image_height: int,
+    cameras: Cameras,
     tile_size: int,
     isect_offsets: Array,
     flatten_ids: Array,
     backgrounds: Array | None = None,
     masks: Array | None = None,
-    camera_model: CameraModel = "pinhole",
-    ut_params: UnscentedTransformParameters | None = None,
-    rays: Array | None = None,
-    radial_coeffs: Array | None = None,
-    tangential_coeffs: Array | None = None,
-    thin_prism_coeffs: Array | None = None,
-    ftheta_coeffs: FThetaCameraDistortionParameters | None = None,
-    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt | None = None,
-    external_distortion_coeffs: ExternalDistortionModelParameters | None = None,
-    rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
-    viewmats_rs: Array | None = None,
+    *,
     use_hit_distance: bool = False,
     return_normals: bool = False,
-) -> tuple[Array, Array]:
+    return_last_ids: bool = False,
+    return_sample_counts: bool = False,
+    _pair_count: Array | None = None,
+    _compute_cam_grad: bool = True,
+) -> tuple[Array, Array, Array | None, Array | None, Array | None]:
     """Rasterize 3D Gaussians by evaluating them along per-pixel rays (3DGUT Eval3D).
 
     Unlike :func:`rasterize_3dgs`, which evaluates projected 2D Gaussians, this function
     generates a world-space ray for every pixel from the camera model, or takes it from
-    ``rays``, and evaluates each Gaussian at the point of maximum density along that ray;
-    Gaussians whose point of maximum density lies behind the ray origin are skipped. The
+    ``cameras.rays``, and evaluates each Gaussian at the point of maximum density along that
+    ray; Gaussians whose point of maximum density lies behind the ray origin are skipped. The
     compositing rules are those of :func:`rasterize_3dgs`. Non-array arguments are static.
 
     Args:
@@ -666,13 +262,9 @@ def rasterize_3dgut(
         scales: Per-axis scales, ``(..., N, 3)``.
         colors: Colors or features with ``D`` channels, ``(..., C, N, D)``.
         opacities: Opacities, ``(..., C, N)``.
-        viewmats: World-to-camera matrices, ``(..., C, 4, 4)``; with a rolling shutter, the
-            poses at the start of the exposure.
-        Ks: Camera intrinsics, ``(..., C, 3, 3)``.
-        image_width: Image width in pixels; for ``"lidar"``, the number of LiDAR columns.
-        image_height: Image height in pixels; for ``"lidar"``, the number of LiDAR rows.
-        tile_size: Tile edge length in pixels; not used for ``"lidar"``, whose tiles follow
-            ``lidar_coeffs.tiling``.
+        cameras: Cameras of any model.
+        tile_size: Tile edge length in pixels; not used for a LiDAR, whose tiles follow
+            ``cameras.lidar.tiling``.
         isect_offsets: Per-tile start offsets from :func:`encode_tile_offsets`,
             ``(..., C, tile_height, tile_width)``.
         flatten_ids: Sorted intersections into the flattened ``(..., C, N)`` arrays,
@@ -681,66 +273,116 @@ def rasterize_3dgut(
             transmittance; ``None`` means zero.
         masks: Optional boolean tile mask, ``(..., C, tile_height, tile_width)``; pixels of
             masked-out tiles receive only the background.
-        camera_model: ``"pinhole"``, ``"ortho"``, ``"fisheye"``, ``"ftheta"`` or ``"lidar"``.
-        ut_params: Accepted for API compatibility; it has no effect.
-        rays: Optional world-space rays, ``(..., C, image_height, image_width, 6)``, holding
-            the origin followed by the direction of each pixel's ray; when given, they replace
-            the rays of the camera model, and the directions are normalized internally.
-        radial_coeffs: Optional radial distortion coefficients, ``(..., C, 6)`` for
-            ``"pinhole"`` or ``(..., C, 4)`` for ``"fisheye"``.
-        tangential_coeffs: Optional tangential distortion coefficients for ``"pinhole"``,
-            ``(..., C, 2)``.
-        thin_prism_coeffs: Optional thin-prism distortion coefficients for ``"pinhole"``,
-            ``(..., C, 4)``.
-        ftheta_coeffs: F-theta distortion parameters, required for ``"ftheta"``.
-        lidar_coeffs: Spinning LiDAR model, required for ``"lidar"``.
-        external_distortion_coeffs: Optional external distortion model applied in addition to
-            the camera model.
-        rolling_shutter: Readout direction of a rolling shutter;
-            ``RollingShutterType.GLOBAL`` uses ``viewmats`` only.
-        viewmats_rs: World-to-camera matrices at the end of the exposure, ``(..., C, 4, 4)``,
-            used with a rolling shutter.
         use_hit_distance: When ``True``, the last channel of ``colors`` is replaced by the
             distance from the ray origin to each Gaussian's point of maximum density.
-        return_normals: Accepted for API compatibility; this function does not return
-            normals.
+        return_normals: When ``True``, also render normals. The normal of a Gaussian is its
+            third principal axis, turned towards the ray origin.
+        return_last_ids: When ``True``, also return the index of the last Gaussian composited
+            into each pixel, ``-1`` where there is none.
+        return_sample_counts: When ``True``, also return the number of Gaussians composited
+            into each pixel.
+        _pair_count: Internal; see :func:`rasterize_3dgs`.
+        _compute_cam_grad: Internal. When ``False``, skip the gradients of the cameras.
 
     Returns:
-        ``(render_colors, render_alphas)`` of shapes ``(..., C, image_height, image_width, D)``
-        and ``(..., C, image_height, image_width, 1)``.
+        ``(colors, alphas, last_ids, sample_counts, normals)`` of shapes ``(..., C, H, W, D)``,
+        ``(..., C, H, W, 1)``, ``(..., C, H, W)``, ``(..., C, H, W)`` and ``(..., C, H, W, 3)``.
+        The last three are ``None`` unless requested.
     """
-    rgb, alpha, _, _, _ = rasterize_3dgut_extra(
+    means = jnp.asarray(means)
+    quats = jnp.asarray(quats)
+    scales = jnp.asarray(scales)
+    colors = jnp.asarray(colors)
+    opacities = jnp.asarray(opacities)
+    cameras = _broadcast_cameras(
+        jax.tree.map(jnp.asarray, cameras),
+        (*means.shape[:-2], int(isect_offsets.shape[-3])),
+    )
+    options: dict[str, Any] = {
+        "backgrounds": backgrounds,
+        "masks": masks,
+        "use_hit_distance": use_hit_distance,
+        "return_normals": return_normals,
+        "return_sample_counts": return_sample_counts,
+        "return_last_ids": return_last_ids,
+    }
+    lidar = cameras.lidar
+    on_gpu = (
+        int(colors.shape[-1]) <= 64
+        and int(means.shape[-2]) > 0
+        and (lidar is not None or tile_size <= 16)
+    )
+    pallas = on_gpu and use_pallas(colors.dtype)
+    if not pallas and not (on_gpu and use_cute(colors.dtype)):
+        if not _compute_cam_grad:
+            cameras = cameras.replace(
+                viewmats=jax.lax.stop_gradient(cameras.viewmats),
+                Ks=jax.lax.stop_gradient(cameras.Ks),
+                viewmats_end=jax.lax.stop_gradient(cameras.viewmats_end),
+            )
+        return _rasterize_to_pixels_eval3d_extra(
+            means,
+            quats,
+            scales,
+            colors,
+            opacities,
+            cameras,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+            **options,
+        )
+
+    options.update(
+        pair_count=_pair_count,
+        compute_ray_grad=bool(_compute_cam_grad or cameras.rays is not None),
+    )
+    if lidar is not None:
+        if pallas:
+            from ..pallas.lidar import rasterize_eval3d_lidar_pallas as _lidar_gpu_fn
+        else:
+            from ..cute.lidar import rasterize_eval3d_lidar_cute as _lidar_gpu_fn
+
+        return _lidar_gpu_fn(
+            means,
+            quats,
+            scales,
+            colors,
+            opacities,
+            *_eval3d_rays(cameras),
+            lidar,
+            cameras.width,
+            cameras.height,
+            isect_offsets,
+            flatten_ids,
+            **options,
+        )
+
+    if pallas:
+        from ..pallas.rasterize_eval3d import rasterize_eval3d_pallas as _eval3d_gpu_fn
+    else:
+        from ..cute.rasterize_eval3d import rasterize_eval3d_cute as _eval3d_gpu_fn
+
+    # The kernels compute the rays of a pinhole themselves.
+    rays: tuple[Any, Any, Any] = (None, None, None)
+    if cameras.is_plain_pinhole and cameras.rays is None:
+        options["pinhole_cam"] = _pinhole_rays(cameras)
+    else:
+        rays = _eval3d_rays(cameras)
+    return _eval3d_gpu_fn(
         means,
         quats,
         scales,
         colors,
         opacities,
-        viewmats,
-        Ks,
-        image_width,
-        image_height,
+        *rays,
+        cameras.width,
+        cameras.height,
         tile_size,
         isect_offsets,
         flatten_ids,
-        backgrounds=backgrounds,
-        masks=masks,
-        camera_model=camera_model,
-        ut_params=ut_params,
-        rays=rays,
-        radial_coeffs=radial_coeffs,
-        tangential_coeffs=tangential_coeffs,
-        thin_prism_coeffs=thin_prism_coeffs,
-        ftheta_coeffs=ftheta_coeffs,
-        lidar_coeffs=lidar_coeffs,
-        external_distortion_coeffs=external_distortion_coeffs,
-        rolling_shutter=rolling_shutter,
-        viewmats_rs=viewmats_rs,
-        return_sample_counts=False,
-        use_hit_distance=use_hit_distance,
-        return_normals=return_normals,
-        return_last_ids=False,
+        **options,
     )
-    return rgb, alpha
 
 
 def rasterize_2dgs(

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for splatax.scene, splatax.stage, and splatax.experimental.render."""
+"""Tests for scenes of several components and for rendering packed Gaussians."""
 
 from __future__ import annotations
 
@@ -11,13 +11,8 @@ import numpy as np
 import pytest
 from flax import nnx
 
-from splatax._src.rendering.inference import rasterize_gaussian_inference_scene
-from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
-from splatax._src.rendering.render_scene import render_scene
-from splatax._src.rendering.types import RenderReturn
+from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, inference, render
 from splatax._src.scene.gaussian_scene import GaussianScene
-from splatax._src.scene.inference_scene import GaussianInferenceScene
-from splatax._src.scene.sh_compression import SHCompressionMode
 
 
 def _make_raw_splats(N: int = 20, sh_degree: int = 3, seed: int = 80):
@@ -85,64 +80,89 @@ def test_rejected_component_leaves_the_scene_unchanged():
         scene.validate()
 
 
-@pytest.mark.parametrize("sh_compression", ["none", "32b", "16b"])
-def test_gaussian_inference_scene_and_experimental_render(sh_compression):
-    train_scene = GaussianScene.from_splats(_make_raw_splats(24, sh_degree=3, seed=4), id="train")
-    inf_scene = GaussianInferenceScene.from_gaussian_scene(
-        train_scene, id="inf", sh_compression=sh_compression
-    )
-    assert not inf_scene.is_empty()
-    assert inf_scene.num_gaussians == 24
-    assert inf_scene.means_planar.shape == (3, 24) and inf_scene.means_planar.dtype == jnp.float32
-    assert inf_scene.qso_packed.shape == (24, 8) and inf_scene.qso_packed.dtype == jnp.float16
-    if sh_compression == "none":
-        assert inf_scene.colors_packed.shape == (24, 16, 3)
-        assert inf_scene.sh_compression_mode == SHCompressionMode.NONE
-    else:
-        assert inf_scene.colors_packed.shape == (24, 48)
+def _gaussians(N: int, seed: int) -> Gaussians:
+    p = {k: v.get_value() for k, v in _make_raw_splats(N, seed=seed).items()}
+    return Gaussians(p["means"], p["quats"], p["scales"], p["opacities"], p["sh0"], p["shN"])
 
-    vm = jnp.eye(4, dtype=jnp.float32)
+
+def _camera(size: int = 32) -> Cameras:
     K = jnp.array([[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]], dtype=jnp.float32)
+    return Cameras(jnp.eye(4, dtype=jnp.float32)[None], K[None], size, size)
 
-    # Stateless render_scene (float32 RGB + alpha + render_path="inference")
-    ret_stateless = render_scene(inf_scene, viewmat=vm, K=K, width=32, height=32, tile_size=16)
-    assert isinstance(ret_stateless, RenderReturn)
-    assert ret_stateless.frame.shape == (1, 32, 32, 3)
-    assert ret_stateless.frame.dtype == jnp.float32
-    assert ret_stateless.metadata["alpha"].shape == (1, 32, 32, 1)
-    assert ret_stateless.metadata["render_path"] == "inference"
 
-    # Stateful GaussianInferenceRenderer (float16 RGBT where ch3 = T = 1 - alpha)
-    with GaussianInferenceRenderer(inf_scene, tile_size=16) as renderer:
-        assert renderer.num_gaussians == 24 and not renderer.is_released
-        ret_stateful = renderer.render(viewmat=vm, K=K, width=32, height=32)
-        assert ret_stateful.frame.shape == (1, 32, 32, 4)
-        assert ret_stateful.frame.dtype == jnp.float16
-        assert ret_stateful.metadata == {"format": "RGBT", "channels": "RGBT"}
-        # Check RGB and T = 1 - alpha parity
-        assert jnp.allclose(
-            ret_stateful.frame[..., :3].astype(jnp.float32),
-            ret_stateless.frame,
-            atol=5e-3,
-        )
-        assert jnp.allclose(
-            ret_stateful.frame[..., 3:4].astype(jnp.float32),
-            1.0 - ret_stateless.metadata["alpha"],
-            atol=5e-3,
-        )
-    assert renderer.is_released
+@pytest.mark.parametrize("sh_compression", ["none", "32b", "16b"])
+def test_inference_matches_render(sh_compression):
+    gaussians, camera = _gaussians(24, seed=4), _camera()
+    if sh_compression == "16b":  # keeps the luminance only
+        gray = jnp.mean(gaussians.shN, axis=-1, keepdims=True)
+        gaussians = gaussians.replace(shN=jnp.repeat(gray, 3, axis=-1))
+    packed = inference.pack(gaussians, sh_compression=sh_compression)
+    assert packed.means.shape == (3, 24) and packed.means.dtype == jnp.float32
+    assert packed.quats_scales_opacities.shape == (24, 8)
+    assert packed.quats_scales_opacities.dtype == jnp.float16
+    colors = {"none": (24, 16, 3), "32b": (48, 4), "16b": (24, 4)}[sh_compression]
+    assert packed.colors.shape == colors
 
-    # Unsupported kwargs raise TypeError
-    with pytest.raises(TypeError):
-        rasterize_gaussian_inference_scene(
-            inf_scene, viewmat=vm, K=K, width=32, height=32, packed=True
-        )
+    background = jnp.array([0.2, 0.5, 0.9])
+    want = render(gaussians, camera, background=background)
+    for dtype in (jnp.float16, jnp.float32):
+        for tile_size in (None, 8, 16):
+            config = RenderConfig(tile_size=tile_size)
+            out = inference.render(packed, camera, config, background=background, dtype=dtype)
+            assert out.rgbt.shape == (1, 32, 32, 4) and out.rgbt.dtype == dtype
+            assert not out.overflow
+            np.testing.assert_allclose(out.rgbt[..., :3], want.rgb, atol=2e-2)
+            np.testing.assert_allclose(out.rgbt[..., 3:], 1.0 - want.alpha, atol=5e-3)
+    traced = jax.jit(inference.render, static_argnums=2)(
+        packed, camera, RenderConfig(), background=background
+    )
+    np.testing.assert_allclose(traced.rgbt[..., :3], want.rgb, atol=2e-2)
 
-    component = inf_scene.get(0)
-    stale = GaussianInferenceRenderer(inf_scene)
-    inf_scene.release()
-    inf_scene.put("replacement", component)
-    with pytest.raises(RuntimeError, match="mutated"):
-        stale.render(viewmat=vm, K=K, width=32, height=32)
-    inf_scene.release()
-    assert inf_scene.is_empty()
+
+def test_inference_of_lower_degrees_and_plain_colors():
+    gaussians, camera = _gaussians(24, seed=4), _camera()
+    for sh_degree in range(4):
+        config = RenderConfig(sh_degree=sh_degree)
+        want = render(gaussians, camera, config).rgb
+        kept = inference.pack(gaussians, sh_degree=sh_degree)
+        np.testing.assert_allclose(inference.render(kept, camera).rgbt[..., :3], want, atol=5e-3)
+        limited = inference.render(inference.pack(gaussians), camera, config)
+        np.testing.assert_allclose(limited.rgbt[..., :3], want, atol=5e-3)
+    with pytest.raises(ValueError, match="sh_degree"):
+        inference.render(inference.pack(gaussians, sh_degree=1), camera, RenderConfig(sh_degree=2))
+
+    colors = jax.random.uniform(jax.random.key(0), (24, 3))
+    want = render(gaussians, camera, colors=colors).rgb
+    plain = inference.pack(gaussians, colors=colors)
+    np.testing.assert_allclose(inference.render(plain, camera).rgbt[..., :3], want, atol=5e-3)
+
+
+def test_inference_rejects_what_it_cannot_render():
+    gaussians, camera = _gaussians(8, seed=4), _camera()
+    packed = inference.pack(gaussians)
+    for config, message in (
+        (RenderConfig(method="2dgs"), "cannot change method"),
+        (RenderConfig(depth="expected"), "cannot change depth"),
+        (RenderConfig(antialiased=True), "cannot change antialiased"),
+        (RenderConfig(tile_size=4), "tile_size=4"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            inference.render(packed, camera, config)
+    two = jax.tree.map(lambda x: jnp.concatenate([x, x]), camera)
+    for bad in (two, camera.replace(model="fisheye")):
+        with pytest.raises(ValueError, match="one pinhole camera"):
+            inference.render(packed, bad)
+    with pytest.raises(ValueError, match="neither float16 nor float32"):
+        inference.render(packed, camera, dtype=jnp.float64)
+    with pytest.raises(ValueError, match="degree 3"):
+        inference.pack(gaussians, sh_degree=2, sh_compression="32b")
+    g = gaussians
+    g = ActivatedGaussians(g.means, g.quats, g.scales, g.opacities, g.sh0, g.shN)
+    for name, value in (("means", jnp.nan), ("scales", -0.1), ("opacities", 1.5)):
+        values = getattr(g, name)
+        broken = g.replace(**{name: values.at[(3, 1)[: values.ndim]].set(value)})
+        with pytest.raises(ValueError, match=f"not finite.*'{name}': 1"):
+            inference.pack(broken)
+    large = g.replace(scales=g.scales.at[3, 1].set(1e6))
+    with pytest.warns(UserWarning, match="range of float16.*'scales': 1"):
+        assert jnp.isfinite(inference.pack(large).quats_scales_opacities).all()

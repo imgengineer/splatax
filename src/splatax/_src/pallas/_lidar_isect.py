@@ -25,7 +25,7 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import ANGLE_TO_PIXEL_SCALING_FACTOR, bits_for_count
 from ..kernel_utils import _bucket_pairs, _check_isects, _isect_end_offsets
-from ..lidar import RowOffsetStructuredSpinningLidarModelParametersExt, SpinningDirection
+from ..lidar import SpinningDirection, SpinningLidar
 from ._isect_compact import _fill_tail_pallas
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_WO
@@ -512,7 +512,7 @@ def _sortable_depth_u32(d: Array) -> Array:
 
 
 def isect_tiles_lidar_pallas(
-    lidar: RowOffsetStructuredSpinningLidarModelParametersExt,
+    lidar: SpinningLidar,
     means2d: Array,
     radii: Array,
     depths: Array,

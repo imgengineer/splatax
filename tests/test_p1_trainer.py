@@ -22,6 +22,7 @@ import pytest
 from flax import nnx
 from PIL import Image
 
+from splatax import Cameras, Gaussians, RenderConfig, render
 from splatax._src.numerics import _quat_to_rotmat
 from splatax._src.scene.gaussian_scene import GaussianScene
 from splatax.data import (
@@ -151,11 +152,10 @@ def test_2dgs_geometry_schedule_parity(depth):
     K = jnp.array([[[16.0, 0, 8], [0, 16.0, 8], [0, 0, 1]]])
     target = jnp.ones((1, 16, 16, 3))
 
-    def losses(jit, packed):
+    def losses(jit):
         cfg = TrainConfig(
             mode="2dgs",
             use_jit=jit,
-            packed=packed,
             sh_degree=1,
             normal_loss_weight=0.5,
             normal_loss_depth=depth,
@@ -167,9 +167,7 @@ def test_2dgs_geometry_schedule_parity(depth):
         trainer = Trainer(scene, cfg)
         return [trainer.train_step(i, vm, K, target)["loss"] for i in (1, 2, 3)]
 
-    reference = losses(True, False)
-    np.testing.assert_allclose(losses(False, False), reference, atol=1e-5)
-    np.testing.assert_allclose(losses(True, True), reference, atol=1e-5)
+    np.testing.assert_allclose(losses(False), losses(True), atol=1e-5)
 
 
 def test_inject_noise_to_position_jit_matches_explicit_covar():
@@ -222,7 +220,6 @@ def test_trainer_mcmc_bucketing_fused_zero_flush_and_parity(mode: str):
         opacity_reg=0.01,
         scale_reg=0.01,
         use_jit=True,
-        packed=False,
         tile_size=16,
         use_bucketing=True,
         bucket_min_size=128,
@@ -234,7 +231,6 @@ def test_trainer_mcmc_bucketing_fused_zero_flush_and_parity(mode: str):
         opacity_reg=0.01,
         scale_reg=0.01,
         use_jit=True,
-        packed=False,
         tile_size=16,
         use_bucketing=False,
     )
@@ -350,7 +346,6 @@ def test_trainer_mcmc_exactly_full_bucket_stays_resident_and_matches_unbucketed(
         opacity_reg=0.01,
         scale_reg=0.01,
         use_jit=True,
-        packed=False,
         tile_size=16,
         cap_max=cap,
     )
@@ -398,7 +393,6 @@ def test_trainer_default_exactly_full_bucket_refines_in_bucket_and_matches_unbuc
         strategy="default",
         sh_degree=2,
         use_jit=True,
-        packed=False,
         tile_size=16,
     )
     trainers = []
@@ -437,7 +431,6 @@ def test_trainer_default_bucketed_refines_match_unbucketed_host_refines():
         strategy="default",
         sh_degree=2,
         use_jit=True,
-        packed=False,
         tile_size=16,
     )
     trainers = []
@@ -604,7 +597,6 @@ def test_trainer_bucketed_keeps_no_copy_of_the_state_next_to_the_bucket(strategy
         strategy=strategy,  # type: ignore[arg-type]
         sh_degree=2,
         use_jit=True,
-        packed=False,
         tile_size=16,
         use_bucketing=True,
         bucket_min_size=64,
@@ -1145,15 +1137,12 @@ def test_checkpoint_directory_follows_the_umask(tmp_path: Path, umask: int):
 
 def test_options_that_need_the_pallas_backend_warn(monkeypatch):
     monkeypatch.setattr(trainer_module, "use_pallas", lambda dtype: False)
-    pts, cols, _, _, *batch = _make_trainer_inputs(n=8)
+    pts, cols, *_ = _make_trainer_inputs(n=8)
     with pytest.warns(UserWarning, match="shn_active_ratio"):
         Trainer(
             create_splats_from_points(pts, cols),
             TrainConfig(shN_moment_dtype="rmsprop_row", shn_active_ratio=0.5),
         )
-    trainer = Trainer(create_splats_from_points(pts, cols), TrainConfig(packed=True))
-    with pytest.warns(UserWarning, match="packed=False"):
-        trainer.train_step(0, *batch)
 
 
 def test_trainer_refuses_changes_of_its_configuration():
@@ -1249,9 +1238,9 @@ def test_evaluation_applies_the_isp_of_the_camera_but_not_of_training_images(use
     trainer.ppisp.set_param_dict(
         isp | {k: isp[k] + 0.5 for k in ("exposure", "color_bias", "color_matrix_delta")}
     )
-    raw = trainer._render_splats(
-        splats=scene.splats, viewmats=viewmats, Ks=Ks, width=48, height=40, sh_degree=2
-    )[0][..., :3]
+    names = ("means", "quats", "scales", "opacities", "sh0", "shN")
+    gaussians = Gaussians(*(scene.splats[name].get_value() for name in names))
+    raw = render(gaussians, Cameras(viewmats, Ks, 48, 40), RenderConfig(sh_degree=2)).rgb
     assert float(raw.max()) > 1.1
     camera = ColmapCamera(np.eye(4), 64.0, 64.0, 24.0, 20.0, 48, 40)
     images = {

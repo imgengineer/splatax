@@ -12,18 +12,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import splatax._src.ops as ops
+import splatax._src.ops as raw_ops
 from _pallas_helpers import (
     _backend_env,
     _make_scene,
     _rel_l2,
 )
+from splatax import ActivatedGaussians, Cameras, RenderConfig, inference, ops, render
 from splatax._src import backend
-from splatax._src.cameras import UnscentedTransformParameters
-from splatax._src.rendering.gaussians_3d import rasterization
-from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
 from splatax._src.scene.gaussian_scene import GaussianScene
-from splatax._src.scene.inference_scene import GaussianInferenceScene
 from splatax.losses import fused_l1_ssim_loss
 from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
@@ -139,33 +136,26 @@ def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
     import splatax._src.pallas.projection_ut as pl_ut
     import splatax._src.pallas.rasterize as pl_rast
 
-    means, quats, scales, opacities, coeffs, viewmats, Ks, bg = _make_scene(seed=7, n=96, c=1)
+    *splats, coeffs, viewmats, Ks, bg = _make_scene(seed=7, n=96, c=1)
+    gaussians = ActivatedGaussians(*splats, coeffs[:, :1], coeffs[:, 1:])
     width, height = 96, 80
+    cameras = Cameras(viewmats, Ks, width, height)
     rng = np.random.default_rng(11)
     w_rgb = jnp.asarray(rng.standard_normal((1, height, width, 4)), dtype=jnp.float32)
 
-    def _run(m, q, s, op, co, vm):
-        rgb, alpha, _ = rasterization(
-            m,
-            q,
-            s,
-            op,
-            co,
-            vm,
-            Ks,
-            width,
-            height,
-            sh_degree=3,
-            packed=False,
-            backgrounds=bg,
-            render_mode="RGB+ED",
+    def _run(gaussians, viewmats):
+        out = render(
+            gaussians,
+            cameras.replace(viewmats=viewmats),
+            RenderConfig(depth="expected"),
+            background=bg,
         )
-        return jnp.sum(rgb * w_rgb) + jnp.sum(alpha), (rgb, alpha)
+        image = jnp.concatenate([out.rgb, out.depth], axis=-1)
+        return jnp.sum(image * w_rgb) + jnp.sum(out.alpha), (image, out.alpha)
 
+    grad = jax.value_and_grad(_run, argnums=(0, 1), has_aux=True)
     with _backend_env("cute"):
-        (lc, (rc, ac)), gc = jax.value_and_grad(_run, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
-            means, quats, scales, opacities, coeffs, viewmats
-        )
+        (lc, (rc, ac)), gc = grad(gaussians, viewmats)
 
     called = {
         "pallas_rasterize": 0,
@@ -218,108 +208,47 @@ def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
 
     # 1. Both available -> auto runs ALL ops exclusively on Pallas with ZERO CuTe calls
     with _backend_env("auto"):
-        (lp, (rp, ap)), gp = jax.value_and_grad(_run, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
-            means, quats, scales, opacities, coeffs, viewmats
+        (lp, (rp, ap)), gp = grad(gaussians, viewmats)
+        # Spherical harmonics in half precision
+        half = gaussians.replace(sh0=gaussians.sh0.astype(jnp.float16), shN=coeffs[:, 1:] / 2)
+        render(half, cameras, RenderConfig(tile_size=16), background=bg)
+        # Another camera model, projected with the unscented transform
+        ops.project_3dgut(*splats[:3], cameras.replace(model="fisheye"))
+        # 32 channels, tiles of 12 pixels (not a power of two), and a query
+        features = jnp.ones((96, 32), dtype=jnp.float32)
+        render(gaussians, cameras, RenderConfig(tile_size=16), colors=features)
+        p = ops.project_3dgs(*splats[:3], cameras)
+        opacities = splats[3][None]
+        _, isect_12, fids_12 = raw_ops.intersect_tiles(p.means2d, p.radii, p.depths, 12, 8, 7)
+        offs_12 = raw_ops.encode_tile_offsets(isect_12, 1, 8, 7)
+        raw_ops.rasterize_3dgs(
+            p.means2d, p.conics, features[None], opacities, width, height, 12, offs_12, fids_12
         )
-        # Packed 3DGS + FP16 SH
-        rasterization(
-            means,
-            quats,
-            scales,
-            opacities,
-            coeffs.astype(jnp.float16),
-            viewmats,
-            Ks,
-            width,
-            height,
-            sh_degree=3,
-            packed=True,
-            tile_size=16,
-            backgrounds=bg,
-        )
-        # Non-pinhole (fisheye) general UT
-        ops.project_3dgut(
-            means,
-            quats,
-            scales,
-            opacities,
-            viewmats,
-            Ks,
-            width,
-            height,
-            camera_model="fisheye",
-            ut_params=UnscentedTransformParameters(),
-        )
-        # High-channel (cdim=32) + non-power-of-two low-level tile_size=12 + contributing query
-        feats32 = jnp.ones((96, 32), dtype=jnp.float32)
-        rasterization(
-            means,
-            quats,
-            scales,
-            opacities,
-            feats32,
-            viewmats,
-            Ks,
-            width,
-            height,
-            sh_degree=None,
-            packed=False,
-            tile_size=16,
-        )
-        rad_q, m2d_q, dep_q, con_q, _ = ops.project_3dgs(
-            means, None, quats, scales, viewmats, Ks, width, height
-        )
-        _, isect_12, fids_12 = ops.intersect_tiles(m2d_q, rad_q, dep_q, 12, 8, 7)
-        offs_12 = ops.encode_tile_offsets(isect_12, 1, 8, 7)
-        ops.rasterize_3dgs(
-            m2d_q,
-            con_q,
-            jnp.broadcast_to(feats32, (1, 96, 32)),
-            jnp.broadcast_to(opacities, (1, 96)),
-            width,
-            height,
-            12,
-            offs_12,
-            fids_12,
-        )
-        _, isect_q, fids_q = ops.intersect_tiles(m2d_q, rad_q, dep_q, 16, 6, 5)
-        offs_q = ops.encode_tile_offsets(isect_q, 1, 6, 5)
-        ops.count_contributing_gaussians(
-            m2d_q, con_q, jnp.broadcast_to(opacities, (1, 96)), width, height, 16, offs_q, fids_q
-        )
-        # Fused inference renderer
-        inf_scene = GaussianInferenceScene.from_gaussian_tensors(
-            means=means,
-            quats=quats,
-            scales=scales,
-            opacities=opacities,
-            colors=coeffs,
-            sh_degree=3,
-            sh_compression="32b",
-            id="auto_inf",
-        )
-        renderer = GaussianInferenceRenderer(inf_scene)
-        _ = renderer.render(viewmat=viewmats[0], K=Ks[0], width=width, height=height, tile_size=8)
+        tiles = ops.intersect_tiles(p.means2d, p.radii, p.depths, width, height)
+        ops.count_contributing(p.means2d, p.conics, opacities, tiles)
+        # Kernels for fixed Gaussians
+        inference.render(inference.pack(gaussians, sh_compression="32b"), cameras)
 
     assert called["pallas_rasterize"] >= 3
     assert called["pallas_proj"] >= 4
     assert called["pallas_ut"] == 1
     assert called["pallas_sparse"] == 1
-    assert called["pallas_infer"] == 1
+    assert called["pallas_infer"] == 2  # once to count the intersections
     assert called["cute_any"] == 0
     assert abs(float(lc) - float(lp)) / max(abs(float(lc)), 1.0) < 1e-5
     assert _rel_l2(rp, rc) < 1e-5
     assert _rel_l2(ap, ac) < 1e-5
-    for g_p, g_c in zip(gp, gc, strict=True):
+    for g_p, g_c in zip(jax.tree.leaves(gp), jax.tree.leaves(gc), strict=True):
         assert _rel_l2(g_p, g_c) < 2e-5
 
     # 2. Pallas unavailable (e.g. pre-Hopper GPU) -> auto falls back cleanly & completely to CuTe
     pallas_before = sum(v for k, v in called.items() if k.startswith("pallas_"))
     monkeypatch.setattr(backend, "pallas_available", lambda: False)
     with _backend_env("auto"):
-        (_l2, (r2, a2)), _ = jax.value_and_grad(_run, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
-            means, quats, scales, opacities, coeffs, viewmats
-        )
+        # Seven more Gaussians that nobody sees, because what is compiled is not traced again.
+        more = jax.tree.map(lambda x: jnp.concatenate([x, x[:7]]), gaussians)
+        more = more.replace(opacities=more.opacities.at[96:].set(0.0))
+        (_l2, (r2, a2)), _ = grad(more, viewmats)
     pallas_after = sum(v for k, v in called.items() if k.startswith("pallas_"))
     assert pallas_after == pallas_before
     assert called["cute_any"] >= 2
@@ -357,7 +286,7 @@ def test_pallas_fused_loss_and_trainer_step():
     Ks = jnp.array([[[120.0, 0.0, 40.0], [0.0, 120.0, 32.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
 
     for mode in ("3dgs", "2dgs"):
-        cfg = TrainConfig(mode=mode, sh_degree=2, use_jit=True, packed=False, tile_size=16)
+        cfg = TrainConfig(mode=mode, sh_degree=2, use_jit=True, tile_size=16)
 
         def _run_trainer(backend: str):
             scene: GaussianScene = create_splats_from_points(pts, cols, sh_degree=2)
@@ -381,32 +310,18 @@ def test_pallas_fused_loss_and_trainer_step():
 @pytest.mark.cute
 @pytest.mark.pallas
 @pytest.mark.parametrize("sh_compression", ["none", "32b", "16b"])
-def test_pallas_inference_renderer(sh_compression):
-    """GaussianInferenceRenderer works seamlessly under SPLATAX_BACKEND=pallas."""
-    means, quats, scales, opacities, coeffs, viewmats, Ks, bg = _make_scene(seed=53, n=128, c=1)
-    inf_scene = GaussianInferenceScene.from_gaussian_tensors(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        colors=coeffs,
-        sh_degree=3,
-        sh_compression=sh_compression,
-        id="pallas_inf",
-    )
-    with _backend_env("cute"):
-        with GaussianInferenceRenderer(inf_scene, tile_size=16) as r_c:
-            f_c = r_c.render(
-                viewmat=viewmats[0], K=Ks[0], width=96, height=80, background=bg[0]
-            ).frame
-    with _backend_env("pallas"):
-        with GaussianInferenceRenderer(inf_scene, tile_size=16) as r_p:
-            f_p = r_p.render(
-                viewmat=viewmats[0], K=Ks[0], width=96, height=80, background=bg[0]
-            ).frame
-    assert f_p.shape == (1, 80, 96, 4)
-    assert f_p.dtype == jnp.float16
-    assert float(jnp.max(jnp.abs(f_p.astype(jnp.float32) - f_c.astype(jnp.float32)))) < 5e-3
+def test_inference_same_on_both_backends(sh_compression):
+    *splats, coeffs, viewmats, Ks, bg = _make_scene(seed=53, n=128, c=1)
+    gaussians = ActivatedGaussians(*splats, coeffs[:, :1], coeffs[:, 1:])
+    packed = inference.pack(gaussians, sh_compression=sh_compression)
+    cameras, config = Cameras(viewmats, Ks, 96, 80), RenderConfig(tile_size=16)
+    images = {}
+    for name in ("cute", "pallas"):
+        with _backend_env(name):
+            images[name] = inference.render(packed, cameras, config, background=bg[0]).rgbt
+        assert images[name].shape == (1, 80, 96, 4) and images[name].dtype == jnp.float16
+    difference = images["pallas"].astype(jnp.float32) - images["cute"].astype(jnp.float32)
+    assert jnp.max(jnp.abs(difference)) < 5e-3
 
 
 @pytest.mark.gpu

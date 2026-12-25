@@ -7,7 +7,7 @@
 Port of ``gsplat/examples/av_trainer.py`` supporting:
 - **NCore v4** multi-camera captures (FTheta / Fisheye / Pinhole with 3DGUT),
   ego/frame masking, optional rigid dynamic tracks, and native structured
-  spinning LiDAR rendering supervision (``camera_model="lidar"`` with
+  spinning LiDAR rendering supervision (``Cameras.from_lidar`` with
   ``lidar_distance_loss``).
 - **PandaSet NPZ** multi-camera captures (pinhole cameras + sparse projected
   LiDAR depth supervision).
@@ -41,9 +41,10 @@ from jax import Array
 from PIL import Image
 
 import splatax
-from splatax._src.cameras import RollingShutterType
+from splatax import ActivatedGaussians, Cameras, RenderConfig, RenderOutput, render
 from splatax._src.scene.gaussian_scene import GaussianScene
-from splatax.data import CameraRenderData, NCoreDataset, NCoreParser, load_ncore_lidar_gt
+from splatax.cameras import ShutterType
+from splatax.data import NCoreDataset, NCoreParser, load_ncore_lidar_gt
 from splatax.densify import MCMCStrategy
 from splatax.optim import SelectiveAdam
 
@@ -110,19 +111,15 @@ def setup_lidar_renderer(
     n_valid = int(gt.valid_mask[0].sum()) if len(gt.valid_mask) else 0
     n_kept = n_valid // max(subsample, 1)
     print(
-        f"  LiDAR renderer ({gt.lidar_id}): {gt.n_rows}x{gt.n_columns}, "
+        f"  LiDAR renderer ({gt.lidar_id}): {gt.lidar.n_rows}x{gt.lidar.n_columns}, "
         f"{len(gt.viewmats)} frames, {n_kept}/{n_valid} rays/frame (sub={subsample}), "
         f"weight={weight}, rolling_shutter=True, far_plane=200m"
     )
     return SimpleNamespace(
-        coeffs=gt.lidar_coeffs,
+        gt=gt,
         gt_distances=jnp.asarray(gt.gt_distance, dtype=jnp.float32),
         valid_masks=jnp.asarray(gt.valid_mask, dtype=jnp.bool_),
-        viewmats=jnp.asarray(gt.viewmats, dtype=jnp.float32),
-        viewmats_rs=jnp.asarray(gt.viewmats_rs, dtype=jnp.float32),
         n_frames=len(gt.viewmats),
-        n_rows=gt.n_rows,
-        n_columns=gt.n_columns,
         subsample=int(subsample),
         loss_weight=float(weight),
     )
@@ -238,67 +235,29 @@ def _unpack_raw_splats(splats: dict[str, Any]) -> dict[str, Array]:
     }
 
 
-def render_gaussians(
-    viewmat: Array,
-    K: Array,
-    W: int,
-    H: int,
-    render_mode: str = "RGB",
-    sh_degree_to_use: int | None = None,
-    camera_model: str = "pinhole",
-    ftheta_coeffs: Any = None,
-    radial_coeffs: Array | None = None,
-    tangential_coeffs: Array | None = None,
-    thin_prism_coeffs: Array | None = None,
-    rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
-    viewmats_rs: Array | None = None,
-    *,
-    splats: dict[str, Any],
-) -> tuple[Array, Array, dict[str, Any], Array, Array]:
-    """Rasterize Gaussians via ``splatax.rasterization`` (``Stage`` callback).
-
-    Returns ``(renders, alphas, info, activated_scales, activated_opacities)``.
-    """
+def activate(splats: dict[str, Any]) -> ActivatedGaussians:
+    """The Gaussians that the parameters of :func:`init_gaussians` stand for."""
     raw = _unpack_raw_splats(splats)
-    if "sh0" in raw:
-        colors = jnp.concatenate([raw["sh0"], raw["shN"]], axis=1)
-    else:
-        colors = raw["colors"]
-
-    use_ut = camera_model in ("ftheta", "fisheye") or any(
-        c is not None for c in (ftheta_coeffs, radial_coeffs, tangential_coeffs, thin_prism_coeffs)
-    )
-    packed = not use_ut
-
     quats = raw["quats"]
-    quats = quats / jnp.maximum(jnp.linalg.norm(quats, axis=-1, keepdims=True), 1e-12)
-    activated_scales = jnp.exp(raw["scales"])
-    activated_opacities = jax.nn.sigmoid(raw["opacities"])
-
-    renders, alphas, info = splatax.rasterization(
+    return ActivatedGaussians(
         means=raw["means"],
-        quats=quats,
-        scales=activated_scales,
-        opacities=activated_opacities,
-        colors=colors,
-        viewmats=viewmat,
-        Ks=K,
-        width=W,
-        height=H,
-        camera_model=camera_model,
-        sh_degree=sh_degree_to_use,
-        packed=packed,
-        render_mode=render_mode,
-        with_ut=use_ut,
-        with_eval3d=use_ut,
-        ftheta_coeffs=ftheta_coeffs,
-        radial_coeffs=radial_coeffs,
-        tangential_coeffs=tangential_coeffs,
-        thin_prism_coeffs=thin_prism_coeffs,
-        rolling_shutter=rolling_shutter,
-        viewmats_rs=viewmats_rs,
+        quats=quats / jnp.maximum(jnp.linalg.norm(quats, axis=-1, keepdims=True), 1e-12),
+        scales=jnp.exp(raw["scales"]),
+        opacities=jax.nn.sigmoid(raw["opacities"]),
+        sh0=raw.get("sh0"),
+        shN=raw.get("shN"),
     )
-    return renders, alphas, info, activated_scales, activated_opacities
+
+
+def render_image(splats: dict[str, Any], cameras: Cameras, **settings) -> RenderOutput:
+    """Render with 3DGS, or with 3DGUT for cameras with lens distortion."""
+    method = "3dgs" if cameras.is_plain_pinhole else "3dgut"
+    return render(
+        activate(splats),
+        cameras,
+        RenderConfig(method=method, **settings),
+        colors=_unpack_raw_splats(splats).get("colors"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -437,16 +396,8 @@ def evaluate(
     for tfid in test_frame_ids:
         for tci in range(scene.n_cams):
             gt = scene.images[tfid, tci][None]
-            vm = scene.viewmats[tfid, tci][None]
-            K = scene.Ks[tci]
-            rd, _, _, _, _ = render_gaussians(
-                splats=gaussian_scene.splats,
-                viewmat=vm,
-                K=K,
-                W=W,
-                H=H,
-                sh_degree_to_use=sh_degree,
-            )
+            cams = Cameras(scene.viewmats[tfid, tci][None], scene.Ks[tci], W, H)
+            rd = render_image(gaussian_scene.splats, cams, sh_degree=sh_degree).rgb
             psnrs.append(compute_psnr(jnp.clip(rd[0], 0.0, 1.0), gt[0]))
             if renders_dir is not None:
                 _save_side_by_side_png(
@@ -555,7 +506,7 @@ def train(
 
     is_ncore = scene_path_str.endswith((".json", ".zarr.itar")) or Path(scene_path_str).is_dir()
 
-    ncore_camera_data: list[CameraRenderData] | None = None
+    ncore_cameras: list[Cameras] | None = None
     lidar_r: SimpleNamespace | None = None
     parser: NCoreParser | None = None
     valset: NCoreDataset | None = None
@@ -598,29 +549,28 @@ def train(
 
         def _stack_samples(samples: list[dict[str, Any]]):
             if not samples:
-                return None, None, None, [], None
+                return None, None, [], None
             images = jnp.asarray(np.stack([d["image"] for d in samples]), dtype=jnp.float32)
             viewmats = jnp.asarray(np.stack([d["viewmat"] for d in samples]), dtype=jnp.float32)
-            Ks = jnp.asarray(np.stack([d["K"] for d in samples]), dtype=jnp.float32)
             cam_idx = [int(d["camera_idx"]) for d in samples]
             masks = (
                 jnp.asarray(np.stack([d["mask"] for d in samples]), dtype=jnp.bool_)
                 if "mask" in samples[0]
                 else None
             )
-            return images, viewmats, Ks, cam_idx, masks
+            return images, viewmats, cam_idx, masks
 
-        train_images, train_viewmats, train_Ks, train_cam_idx, train_masks = _stack_samples(
-            train_raw
-        )
-        val_images, val_viewmats, val_Ks, val_cam_idx, _ = _stack_samples(val_raw)
+        train_images, train_viewmats, train_cam_idx, train_masks = _stack_samples(train_raw)
+        val_images, val_viewmats, val_cam_idx, _ = _stack_samples(val_raw)
         assert train_images is not None
         train_sky_masks = jnp.stack(
             [estimate_sky_mask(train_images[i]) for i in range(len(train_raw))]
         )
         print(f"  Pre-loaded in {time.perf_counter() - t0:.1f}s")
 
-        ncore_camera_data = [parser.camera_render_data[cid] for cid in parser.camera_ids]
+        ncore_cameras = [
+            parser.cameras[cid].replace(shutter=ShutterType.GLOBAL) for cid in parser.camera_ids
+        ]
         points = jnp.asarray(parser.points, dtype=jnp.float32)
         colors = jnp.asarray(parser.points_rgb, dtype=jnp.float32) / 255.0
         params = init_gaussians(points, colors, sh_degree=sh_degree, seed=seed)
@@ -685,16 +635,12 @@ def train(
         current_means_lr = _update_learning_rates(optimizers, base_lrs, step, max_steps)
 
         if is_ncore:
-            assert train_images is not None and train_viewmats is not None and train_Ks is not None
-            assert ncore_camera_data is not None
+            assert train_images is not None and train_viewmats is not None
+            assert ncore_cameras is not None
             idx = step % n_train
             pixels = train_images[idx][None]
-            viewmat = train_viewmats[idx][None]
-            K = train_Ks[idx][None]
+            cams = ncore_cameras[train_cam_idx[idx]].replace(viewmats=train_viewmats[idx][None])
             mask = train_masks[idx] if train_masks is not None else None
-            cam_data = ncore_camera_data[train_cam_idx[idx]]
-            rp = cam_data.to_rasterization_kwargs(use_rolling_shutter=False)
-            cam_model = rp.pop("camera_model")
             sky_mask = train_sky_masks[idx]
             fi = -1
         else:
@@ -703,18 +649,13 @@ def train(
             fi_local, ci = divmod(step % n_train, scene.n_cams)
             fi = train_frames[fi_local % len(train_frames)]
             pixels = scene.images[fi, ci][None]
-            viewmat = scene.viewmats[fi, ci][None]
-            K = scene.Ks[ci]
+            cams = Cameras(scene.viewmats[fi, ci][None], scene.Ks[ci], W, H)
             mask = None
-            cam_model = "pinhole"
-            rp = {}
             sky_mask = estimate_sky_mask(pixels[0])
 
-        height, width = int(pixels.shape[1]), int(pixels.shape[2])
         sh_degree_to_use = (
             min(step // max(sh_degree_interval, 1), sh_degree) if sh_degree > 0 else None
         )
-        render_mode = "RGB" if is_ncore else "RGB+ED"
         non_sky = (~sky_mask).astype(jnp.int32)[None]
         if mask is not None:
             non_sky = non_sky * mask.astype(jnp.int32)[None]
@@ -731,8 +672,7 @@ def train(
                 sub[keep] = True
                 lmask = jnp.asarray(sub.reshape(lmask.shape), dtype=jnp.bool_)
             lidar_step_data = (
-                lidar_r.viewmats[lfi][None],
-                lidar_r.viewmats_rs[lfi][None],
+                lidar_r.gt.cameras(lfi),
                 lidar_r.gt_distances[lfi],
                 lmask,
             )
@@ -746,16 +686,16 @@ def train(
                 homog = np.concatenate(
                     [lidar_world, np.ones((len(lidar_world), 1), dtype=np.float32)], axis=-1
                 )
-                pts_cam = (np.asarray(viewmat[0]) @ homog.T).T[:, :3]
-                uv_hom = (np.asarray(K[0]) @ pts_cam.T).T
+                pts_cam = (np.asarray(cams.viewmats[0]) @ homog.T).T[:, :3]
+                uv_hom = (np.asarray(cams.Ks[0]) @ pts_cam.T).T
                 z = pts_cam[:, 2]
                 safe_z = np.where(z > 1e-6, z, 1.0)
                 uv = uv_hom[:, :2] / safe_z[:, None]
                 keep = (
                     (uv[:, 0] >= 0.0)
-                    & (uv[:, 0] < float(width))
+                    & (uv[:, 0] < float(cams.width))
                     & (uv[:, 1] >= 0.0)
-                    & (uv[:, 1] < float(height))
+                    & (uv[:, 1] < float(cams.height))
                     & (z > 0.0)
                 )
                 if np.any(keep):
@@ -767,19 +707,15 @@ def train(
         raw_params = _unpack_raw_splats(splats)
 
         def _loss_fn(p_dict: dict[str, Array]):
-            renders, alphas, info, act_scales, act_opacities = render_gaussians(
-                viewmat=viewmat,
-                K=K,
-                W=width,
-                H=height,
-                render_mode=render_mode,
-                sh_degree_to_use=sh_degree_to_use,
-                camera_model=cam_model,
-                splats=p_dict,
-                **rp,
+            gaussians = activate(p_dict)
+            out = render_image(
+                p_dict,
+                cams,
+                sh_degree=sh_degree_to_use,
+                depth=None if is_ncore else "expected",
+                info=True,
             )
-            colors_render = renders[..., :3]
-            depths_render = None if is_ncore else renders[..., 3:4]
+            colors_render = out.rgb
 
             per_pixel_l1 = jnp.mean(splatax.losses.l1_loss(colors_render, pixels), axis=-1)
             l1loss = splatax.losses.reduce_mean(per_pixel_l1, mask=non_sky)
@@ -790,66 +726,34 @@ def train(
 
             total_loss = 0.8 * l1loss + 0.2 * ssimloss
             total_loss = total_loss + 0.005 * jnp.mean(
-                splatax.losses.gaussian_scale_reg(act_scales)
+                splatax.losses.gaussian_scale_reg(gaussians.scales)
             )
             total_loss = total_loss + 0.005 * jnp.mean(
-                splatax.losses.gaussian_density_reg(act_opacities)
+                splatax.losses.gaussian_density_reg(gaussians.opacities)
             )
-            coverage = alphas[0, :, :, 0]
+            coverage = out.alpha[0, :, :, 0]
             total_loss = total_loss + 0.001 * jnp.mean(coverage * sky_mask.astype(jnp.float32))
 
             if lidar_r is not None and lidar_step_data is not None:
-                l_vm, l_vm_rs, gt_dist, lmask = lidar_step_data
-                n_gs = p_dict["means"].shape[0]
-                dummy_colors = jnp.zeros((n_gs, 3), dtype=jnp.float32)
-                quats_norm = p_dict["quats"] / jnp.maximum(
-                    jnp.linalg.norm(p_dict["quats"], axis=-1, keepdims=True), 1e-12
+                lidar_cams, gt_dist, lmask = lidar_step_data
+                lidar_config = RenderConfig(
+                    method="3dgut", color=False, depth="expected", ray_depth=True, far=200.0
                 )
-                lidar_renders, _, _ = splatax.rasterization(
-                    means=p_dict["means"],
-                    quats=quats_norm,
-                    scales=act_scales,
-                    opacities=act_opacities,
-                    colors=dummy_colors,
-                    viewmats=l_vm,
-                    Ks=jnp.eye(3, dtype=jnp.float32)[None],
-                    width=lidar_r.n_columns,
-                    height=lidar_r.n_rows,
-                    camera_model="lidar",
-                    lidar_coeffs=lidar_r.coeffs,
-                    with_ut=True,
-                    with_eval3d=True,
-                    packed=False,
-                    render_mode="RGB-Ed",
-                    global_z_order=False,
-                    far_plane=200.0,
-                    rolling_shutter=RollingShutterType.ROLLING_LEFT_TO_RIGHT,
-                    viewmats_rs=l_vm_rs,
-                )
-                pred_dist = lidar_renders[0, :, :, 3:4]
+                pred_dist = render(gaussians, lidar_cams, lidar_config).depth[0]
                 total_loss = total_loss + lidar_r.loss_weight * splatax.losses.lidar_distance_loss(
                     pred_dist, gt_dist, valid_mask=lmask
                 )
 
-            if pandaset_depth_data is not None and depths_render is not None:
+            if pandaset_depth_data is not None:
                 uv_pts, depth_gt = pandaset_depth_data
-                depth_pred = _bilinear_sample_depth(depths_render[0], uv_pts)
+                depth_pred = _bilinear_sample_depth(out.depth[0], uv_pts)
                 total_loss = total_loss + 0.01 * splatax.losses.depth_l1_loss(depth_pred, depth_gt)
 
-            return total_loss, info
+            return total_loss, out.info.radii
 
-        (loss_val, info), grads = jax.value_and_grad(_loss_fn, has_aux=True)(raw_params)
+        (loss_val, radii), grads = jax.value_and_grad(_loss_fn, has_aux=True)(raw_params)
 
-        n_curr = int(splats["means"].get_value().shape[0])
-        radii = info.get("radii")
-        if radii is not None:
-            if info.get("gaussian_ids") is not None:
-                vis = jnp.zeros((n_curr,), dtype=jnp.bool_).at[info["gaussian_ids"]].set(True)
-            else:
-                vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
-        else:
-            vis = jnp.ones((n_curr,), dtype=jnp.bool_)
-
+        vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
         for name, opt in optimizers.items():
             opt.step(visibility=vis, grads=grads[name])
 
@@ -880,27 +784,16 @@ def train(
             is_last = step == max_steps - 1
             psnrs: list[float] = []
             if is_ncore:
-                assert parser is not None and valset is not None and ncore_camera_data is not None
+                assert parser is not None and valset is not None and ncore_cameras is not None
                 for vi in range(n_val):
-                    assert (
-                        val_images is not None and val_viewmats is not None and val_Ks is not None
-                    )
+                    assert val_images is not None and val_viewmats is not None
                     gt = val_images[vi][None]
-                    vm = val_viewmats[vi][None]
-                    Kv = val_Ks[vi][None]
-                    cam_data = ncore_camera_data[val_cam_idx[vi]]
-                    erp = cam_data.to_rasterization_kwargs(use_rolling_shutter=False)
-                    ecm = erp.pop("camera_model")
-                    rd, _, _, _, _ = render_gaussians(
-                        splats=gaussian_scene.splats,
-                        viewmat=vm,
-                        K=Kv,
-                        W=int(gt.shape[2]),
-                        H=int(gt.shape[1]),
-                        sh_degree_to_use=sh_degree_to_use,
-                        camera_model=ecm,
-                        **erp,
+                    val_cams = ncore_cameras[val_cam_idx[vi]].replace(
+                        viewmats=val_viewmats[vi][None]
                     )
+                    rd = render_image(
+                        gaussian_scene.splats, val_cams, sh_degree=sh_degree_to_use
+                    ).rgb
                     psnrs.append(compute_psnr(jnp.clip(rd[0], 0.0, 1.0), gt[0]))
                     if is_last:
                         cam_id, frame_idx = parser.frame_list[valset.indices[vi]]

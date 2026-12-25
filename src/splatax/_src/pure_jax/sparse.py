@@ -21,25 +21,19 @@ def _rasterize_to_pixels_sparse(
     conics: Array,
     colors: Array,
     opacities: Array,
-    image_ids: Array,
     active_tiles: Array,
     tile_offsets: Array,
     flatten_ids: Array,
     tile_pixel_mask: Array,
     tile_pixel_cumsum: Array,
     pixel_map: Array,
-    image_width: int,
-    image_height: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
     backgrounds: Array | None = None,
     masks: Array | None = None,
-    packed: bool = False,
-    absgrad: bool = False,
 ) -> tuple[Array, Array]:
     """Differentiable sparse-pixel 3DGS rasterizer returning ([P, D], [P, 1])."""
-    del absgrad
     P = int(pixel_map.shape[0])
     D = colors.shape[-1]
     dtype = colors.dtype
@@ -47,39 +41,22 @@ def _rasterize_to_pixels_sparse(
     if P == 0 or AT == 0:
         return jnp.zeros((P, D), dtype=dtype), jnp.zeros((P, 1), dtype=dtype)
 
-    if not packed and means2d.ndim >= 3:
-        batch_img_shape = means2d.shape[:-2]
-        n_imgs = int(math.prod(batch_img_shape))
-        masks_norm = (
-            None
-            if masks is None
-            else _normalize_tile_masks(
-                masks, batch_img_shape, n_imgs, tile_height, tile_width, jnp.bool_
-            ).reshape(n_imgs, tile_height, tile_width)
+    batch_img_shape = means2d.shape[:-2]
+    n_imgs = int(math.prod(batch_img_shape))
+    masks_norm = (
+        None
+        if masks is None
+        else _normalize_tile_masks(
+            masks, batch_img_shape, n_imgs, tile_height, tile_width, jnp.bool_
+        ).reshape(n_imgs, tile_height, tile_width)
+    )
+    bg_arg = (
+        jnp.zeros((1, D), dtype=dtype)
+        if backgrounds is None
+        else _normalize_backgrounds(backgrounds, batch_img_shape, n_imgs, D, dtype).reshape(
+            n_imgs, D
         )
-        bg_shared = False
-        bg_arg = (
-            jnp.zeros((1, D), dtype=dtype)
-            if backgrounds is None
-            else _normalize_backgrounds(backgrounds, batch_img_shape, n_imgs, D, dtype).reshape(
-                n_imgs, D
-            )
-        )
-    else:
-        masks_norm = (
-            None
-            if masks is None
-            else jnp.asarray(masks, dtype=jnp.bool_).reshape(-1, tile_height, tile_width)
-        )
-        if backgrounds is None:
-            bg_shared = False
-            bg_arg = jnp.zeros((1, D), dtype=dtype)
-        elif backgrounds.ndim == 1 or int(math.prod(backgrounds.shape[:-1])) == 1:
-            bg_shared = True
-            bg_arg = backgrounds.astype(dtype).reshape(1, D)
-        else:
-            bg_shared = False
-            bg_arg = backgrounds.astype(dtype).reshape(-1, D)
+    )
 
     # Reconstruct (row, col, img, start, end) per original pixel purely in JAX (JIT-compatible)
     orig_rows, orig_cols, orig_imgs, orig_starts, orig_ends = _decode_sparse_pixels_jax(
@@ -101,7 +78,6 @@ def _rasterize_to_pixels_sparse(
     M = m2d_flat.shape[0]
     n_isects = flatten_ids.shape[0]
     has_bg = backgrounds is not None
-    bg_imgs = jnp.zeros_like(orig_imgs) if bg_shared else orig_imgs
 
     @jax.custom_vjp
     @vary_outputs
@@ -157,7 +133,7 @@ def _rasterize_to_pixels_sparse(
             return acc, 1.0 - fT, fT, last_id
 
         rgb, alpha, _, _ = jax.vmap(one_pixel)(
-            orig_rows, orig_cols, bg_imgs, orig_starts, orig_ends
+            orig_rows, orig_cols, orig_imgs, orig_starts, orig_ends
         )
         return rgb, alpha[:, None]
 
@@ -213,7 +189,7 @@ def _rasterize_to_pixels_sparse(
             return acc, 1.0 - fT, fT, last_id
 
         rgb, alpha, fT, last_id = jax.vmap(one_pixel)(
-            orig_rows, orig_cols, bg_imgs, orig_starts, orig_ends
+            orig_rows, orig_cols, orig_imgs, orig_starts, orig_ends
         )
         return (rgb, alpha[:, None]), (m2d, con, col, opa, bg, fT, last_id)
 
@@ -232,8 +208,8 @@ def _rasterize_to_pixels_sparse(
         px_f = orig_cols.astype(dtype) + 0.5
         py_f = orig_rows.astype(dtype) + 0.5
         if has_bg:
-            v_bg = jnp.zeros_like(bg).at[bg_imgs].add(fT[:, None] * v_rgb)
-            bg_dot = jnp.sum(bg[bg_imgs] * v_rgb, axis=-1)
+            v_bg = jnp.zeros_like(bg).at[orig_imgs].add(fT[:, None] * v_rgb)
+            bg_dot = jnp.sum(bg[orig_imgs] * v_rgb, axis=-1)
         else:
             v_bg = jnp.zeros_like(bg)
             bg_dot = jnp.zeros((P,), dtype=dtype)
@@ -248,7 +224,7 @@ def _rasterize_to_pixels_sparse(
             jnp.zeros((M + 1,), dtype=dtype),
         )
         init = vary_like(
-            init, *res, *cotangents, flatten_ids, orig_rows, orig_cols, orig_starts, bg_imgs
+            init, *res, *cotangents, flatten_ids, orig_rows, orig_cols, orig_starts, orig_imgs
         )
 
         def cond(c):
@@ -420,7 +396,7 @@ def _trace_contrib_ids_pixel(
     px: Array,
     py: Array,
     k_cap: int,
-    n_gauss: int | None,
+    n_gauss: int,
 ) -> tuple[Array, Array]:
     px_f = px.astype(jnp.float32) + 0.5
     py_f = py.astype(jnp.float32) + 0.5
@@ -445,7 +421,7 @@ def _trace_contrib_ids_pixel(
         take = valid & (~stop)
         write = take & (cnt < k_cap)
         slot = jnp.minimum(cnt, max(k_cap - 1, 0))
-        gid = g if n_gauss is None else (g % n_gauss)
+        gid = g % n_gauss
         out_ids = jnp.where(write, out_ids.at[slot].set(gid), out_ids)
         out_w = jnp.where(write, out_w.at[slot].set(alpha * T), out_w)
         return (
@@ -483,7 +459,7 @@ def _trace_top_k_pixel(
     px: Array,
     py: Array,
     k_samples: int,
-    n_gauss: int | None,
+    n_gauss: int,
 ) -> tuple[Array, Array]:
     init_ids = jnp.full((k_samples,), -1, dtype=jnp.int32)
     init_w = jnp.zeros((k_samples,), dtype=jnp.float32)
@@ -512,7 +488,7 @@ def _trace_top_k_pixel(
         stop = is_pad | (valid & (next_T <= TRANSMITTANCE_THRESHOLD))
         take = valid & (~stop)
         w = alpha * T
-        gid = g if n_gauss is None else (g % n_gauss)
+        gid = g % n_gauss
 
         min_pos = jnp.argmin(ws)
         has_room = cnt < k_samples
@@ -572,9 +548,7 @@ def _rasterize_num_contributing_gaussians(
     tile_size: int,
     tile_offsets: Array,
     flatten_ids: Array,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
-    del packed
     offsets = jnp.asarray(tile_offsets, dtype=jnp.int32)
     batch_shape = offsets.shape[:-2]
     TH, TW = int(offsets.shape[-2]), int(offsets.shape[-1])
@@ -623,8 +597,7 @@ def _rasterize_contributing_gaussian_ids(
     tile_size: int,
     tile_offsets: Array,
     flatten_ids: Array,
-    num_contributing_gaussians: Array,
-    packed: bool = False,
+    max_per_pixel: int,
 ) -> tuple[Array, Array]:
     offsets = jnp.asarray(tile_offsets, dtype=jnp.int32)
     batch_shape = offsets.shape[:-2]
@@ -636,13 +609,7 @@ def _rasterize_contributing_gaussian_ids(
     safe_m2d, safe_con, safe_opa, safe_fids, m_cnt = _prep_contrib_buffers(
         means2d, conics, opacities, flatten_ids
     )
-    n_gauss = None if packed else int(opacities.shape[-1])
-    if num_contributing_gaussians.size == 0:
-        K = 0
-    elif isinstance(num_contributing_gaussians, jax.core.Tracer):
-        K = min(n_gauss if n_gauss is not None else int(opacities.size), n_isects)
-    else:
-        K = int(jnp.max(num_contributing_gaussians))
+    n_gauss = int(opacities.shape[-1])
 
     def _pix(img_i, py, px):
         tid = img_i * (TH * TW) + (py // tile_size) * TW + (px // tile_size)
@@ -656,7 +623,7 @@ def _rasterize_contributing_gaussian_ids(
             ends_flat[tid],
             px,
             py,
-            K,
+            max_per_pixel,
             n_gauss,
         )
 
@@ -669,8 +636,8 @@ def _rasterize_contributing_gaussian_ids(
         jnp.arange(image_width, dtype=jnp.int32),
     )
     return (
-        out_ids.reshape(*batch_shape, image_height, image_width, K),
-        out_w.reshape(*batch_shape, image_height, image_width, K),
+        out_ids.reshape(*batch_shape, image_height, image_width, max_per_pixel),
+        out_w.reshape(*batch_shape, image_height, image_width, max_per_pixel),
     )
 
 
@@ -684,7 +651,6 @@ def _rasterize_top_contributing_gaussian_ids(
     tile_offsets: Array,
     flatten_ids: Array,
     num_depth_samples: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
     offsets = jnp.asarray(tile_offsets, dtype=jnp.int32)
     batch_shape = offsets.shape[:-2]
@@ -696,7 +662,7 @@ def _rasterize_top_contributing_gaussian_ids(
     safe_m2d, safe_con, safe_opa, safe_fids, m_cnt = _prep_contrib_buffers(
         means2d, conics, opacities, flatten_ids
     )
-    n_gauss = None if packed else int(opacities.shape[-1])
+    n_gauss = int(opacities.shape[-1])
     S = int(num_depth_samples)
 
     def _pix(img_i, py, px):
@@ -739,14 +705,10 @@ def _rasterize_num_contributing_gaussians_sparse(
     tile_pixel_mask: Array,
     tile_pixel_cumsum: Array,
     pixel_map: Array,
-    image_width: int,
-    image_height: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
-    del image_width, image_height, packed
     rows, cols, _, starts, ends = _decode_sparse_pixels_jax(
         active_tiles,
         tile_offsets,
@@ -779,15 +741,11 @@ def _rasterize_contributing_gaussian_ids_sparse(
     tile_pixel_mask: Array,
     tile_pixel_cumsum: Array,
     pixel_map: Array,
-    num_contributing_gaussians: Array,
-    image_width: int,
-    image_height: int,
+    max_per_pixel: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
-    del image_width, image_height
     rows, cols, _, starts, ends = _decode_sparse_pixels_jax(
         active_tiles,
         tile_offsets,
@@ -799,19 +757,15 @@ def _rasterize_contributing_gaussian_ids_sparse(
         tile_height,
     )
     P = int(rows.shape[0])
-    n_gauss = None if packed else int(opacities.shape[-1])
+    n_gauss = int(opacities.shape[-1])
     if P == 0:
         return jnp.zeros((0, 0), dtype=jnp.int32), jnp.zeros((0, 0), dtype=jnp.float32)
-    if isinstance(num_contributing_gaussians, jax.core.Tracer):
-        K = min(n_gauss if n_gauss is not None else int(opacities.size), int(flatten_ids.shape[0]))
-    else:
-        K = int(jnp.max(num_contributing_gaussians))
     safe_m2d, safe_con, safe_opa, safe_fids, m_cnt = _prep_contrib_buffers(
         means2d, conics, opacities, flatten_ids
     )
     return jax.vmap(
         lambda s, e, px, py: _trace_contrib_ids_pixel(
-            safe_m2d, safe_con, safe_opa, safe_fids, m_cnt, s, e, px, py, K, n_gauss
+            safe_m2d, safe_con, safe_opa, safe_fids, m_cnt, s, e, px, py, max_per_pixel, n_gauss
         )
     )(starts, ends, cols, rows)
 
@@ -827,14 +781,10 @@ def _rasterize_top_contributing_gaussian_ids_sparse(
     tile_pixel_cumsum: Array,
     pixel_map: Array,
     num_depth_samples: int,
-    image_width: int,
-    image_height: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
-    del image_width, image_height
     rows, cols, _, starts, ends = _decode_sparse_pixels_jax(
         active_tiles,
         tile_offsets,
@@ -852,7 +802,7 @@ def _rasterize_top_contributing_gaussian_ids_sparse(
     safe_m2d, safe_con, safe_opa, safe_fids, m_cnt = _prep_contrib_buffers(
         means2d, conics, opacities, flatten_ids
     )
-    n_gauss = None if packed else int(opacities.shape[-1])
+    n_gauss = int(opacities.shape[-1])
     return jax.vmap(
         lambda s, e, px, py: _trace_top_k_pixel(
             safe_m2d, safe_con, safe_opa, safe_fids, m_cnt, s, e, px, py, S, n_gauss

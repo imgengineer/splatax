@@ -344,7 +344,6 @@ def _isect_tiles_sparse(
     means2d: Array,
     radii: Array,
     depths: Array,
-    tile_mask: Array,
     active_tiles: Array,
     n_images: int,
     tile_size: int,
@@ -359,7 +358,6 @@ def _isect_tiles_sparse(
     As in the GPU backends, ``max_isects`` counts pairs with active tiles only, and a capacity
     that is too small drops the pairs of the most distant Gaussians.
     """
-    del tile_mask
     at = int(active_tiles.shape[0])
     dep = jnp.asarray(depths, dtype=jnp.float32).reshape(-1)
     m_entries = int(dep.shape[0])

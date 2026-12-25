@@ -20,22 +20,22 @@ import pytest
 from PIL import Image
 
 import splatax
-from splatax._src.cameras import FThetaPolynomialType, RollingShutterType
-from splatax._src.lidar import SpinningDirection
-from splatax._src.rendering.gaussians_3d import rasterization
+from splatax import ActivatedGaussians, RenderConfig, render
+from splatax.cameras import FThetaPolynomialType, ShutterType, SpinningDirection
 from splatax.data import (
     FrameConversion,
     NCoreDataset,
     NCoreParser,
     align_principal_axes,
-    build_ncore_lidar_model_ext,
     load_ncore_lidar_gt,
     load_ncore_sequence,
+    ncore_spinning_lidar,
     normalize,
     similarity_from_cameras,
     transform_cameras,
     transform_points,
 )
+from splatax.sensors import angles_to_rays
 
 # ---------------------------------------------------------------------------
 # Minimal protocol-faithful mock of NVIDIA ncore SDK for offline testing
@@ -583,23 +583,21 @@ def test_ncore_parser_cameras_dataset_and_grain(fake_ncore_env: Path) -> None:
     assert len(train_ds) + len(val_ds) == 18
 
     # Camera models and distortion attributes
-    ft_data = parser.camera_render_data["cam_ftheta"]
-    assert ft_data.camera_model == "ftheta"
-    assert ft_data.requires_ut is True
-    assert ft_data.ftheta_coeffs is not None
-    assert ft_data.ftheta_coeffs.reference_poly == FThetaPolynomialType.ANGLE_TO_PIXELDIST
-    assert ft_data.rolling_shutter == RollingShutterType.ROLLING_TOP_TO_BOTTOM
+    ftheta = parser.cameras["cam_ftheta"]
+    assert ftheta.model == "ftheta" and (ftheta.width, ftheta.height) == (32, 24)
+    assert ftheta.ftheta is not None
+    assert ftheta.ftheta.reference_poly == FThetaPolynomialType.ANGLE_TO_PIXELDIST
+    assert ftheta.shutter == ShutterType.ROLLING_TOP_TO_BOTTOM
 
-    fe_data = parser.camera_render_data["cam_fisheye"]
-    assert fe_data.camera_model == "fisheye"
-    assert fe_data.requires_ut is True
-    assert fe_data.radial_coeffs is not None and fe_data.radial_coeffs.shape == (4,)
+    fisheye = parser.cameras["cam_fisheye"]
+    assert fisheye.model == "fisheye"
+    assert fisheye.radial_coeffs is not None and fisheye.radial_coeffs.shape == (1, 4)
 
-    ph_data = parser.camera_render_data["cam_pinhole"]
-    assert ph_data.camera_model == "pinhole"
-    assert ph_data.radial_coeffs is not None
-    assert ph_data.tangential_coeffs is not None
-    assert ph_data.thin_prism_coeffs is None  # all-zero collapsed to None
+    pinhole = parser.cameras["cam_pinhole"]
+    assert pinhole.model == "pinhole" and not pinhole.is_plain_pinhole
+    assert pinhole.radial_coeffs is not None
+    assert pinhole.tangential_coeffs is not None
+    assert pinhole.thin_prism_coeffs is None  # all-zero collapsed to None
 
     # Scene origin centered near mean camera position
     np.testing.assert_allclose(parser.camtoworlds[:, :3, 3].mean(axis=0), np.zeros(3), atol=1e-4)
@@ -651,7 +649,7 @@ def test_ncore_rigid_dynamic_tracks_and_normalization(fake_ncore_env: Path) -> N
         np.testing.assert_allclose(R.T @ R, np.eye(3), atol=1e-5)
 
 
-def test_ncore_lidar_gt_and_splatax_rasterization_integration(fake_ncore_env: Path) -> None:
+def test_ncore_lidar_gt_and_rendering(fake_ncore_env: Path) -> None:
     parser = NCoreParser(
         fake_ncore_env,
         factor=0.5,
@@ -662,40 +660,37 @@ def test_ncore_lidar_gt_and_splatax_rasterization_integration(fake_ncore_env: Pa
     )
     ds = NCoreDataset(parser, split="train", normalize_image=True)
     sample = ds[0]
-    cam_data = parser.camera_render_data[sample["camera_id"]]
 
-    # End-to-end 3DGUT FTheta rasterization with splatax
-    means = jnp.asarray(parser.points[:16], dtype=jnp.float32)
-    quats = jnp.broadcast_to(jnp.array([[1.0, 0.0, 0.0, 0.0]], dtype=jnp.float32), (16, 4))
-    scales = jnp.full((16, 3), 0.25, dtype=jnp.float32)
-    opacities = jnp.full((16,), 0.8, dtype=jnp.float32)
+    def gaussians_at(points: np.ndarray, viewmat: np.ndarray) -> ActivatedGaussians:
+        """Gaussians at the given points in the coordinates of a sensor."""
+        n = len(points)
+        return ActivatedGaussians(
+            means=jnp.asarray((points - viewmat[:3, 3]) @ viewmat[:3, :3], dtype=jnp.float32),
+            quats=jnp.tile(jnp.array([[1.0, 0.0, 0.0, 0.0]], dtype=jnp.float32), (n, 1)),
+            scales=jnp.full((n, 3), 0.25, dtype=jnp.float32),
+            opacities=jnp.full((n,), 0.8, dtype=jnp.float32),
+        )
+
+    # End-to-end 3DGUT FTheta rendering
+    points = np.random.default_rng(0).uniform(-1.0, 1.0, (16, 3)) + [0.0, 0.0, 5.0]
+    gaussians = gaussians_at(points, sample["viewmat"])
     colors = jnp.asarray(parser.points_rgb[:16], dtype=jnp.float32) / 255.0
 
-    renders, alphas, _ = rasterization(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        colors=colors,
+    cameras = parser.cameras[sample["camera_id"]].replace(
         viewmats=jnp.asarray(sample["viewmat"][None]),
-        Ks=jnp.asarray(sample["K"][None]),
-        width=int(sample["image"].shape[1]),
-        height=int(sample["image"].shape[0]),
-        packed=False,
-        with_ut=True,
-        with_eval3d=True,
-        viewmats_rs=jnp.asarray(sample["viewmat_end"][None]),
-        **cam_data.to_rasterization_kwargs(use_rolling_shutter=True),
+        viewmats_end=jnp.asarray(sample["viewmat_end"][None]),
     )
-    assert renders.shape == (1, 24, 32, 3)
-    assert alphas.shape == (1, 24, 32, 1)
-    assert bool(jnp.all(jnp.isfinite(renders)))
+    np.testing.assert_allclose(cameras.Ks[0], sample["K"])
+    out = render(gaussians, cameras, RenderConfig(method="3dgut"), colors=colors)
+    assert out.rgb.shape == (1, 24, 32, 3)
+    assert out.alpha.shape == (1, 24, 32, 1)
+    assert bool(jnp.all(jnp.isfinite(out.rgb))) and float(out.alpha.max()) > 0.1
 
-    # End-to-end LiDAR model + GT loading + splatax LiDAR rasterization
+    # End-to-end LiDAR model + GT loading + LiDAR rendering
     lidar_gt = load_ncore_lidar_gt(parser)
     assert lidar_gt is not None
     assert lidar_gt.lidar_id == "lidar_top"
-    assert lidar_gt.lidar_coeffs.spinning_direction == SpinningDirection.CLOCKWISE
+    assert lidar_gt.lidar.spinning_direction == SpinningDirection.CLOCKWISE
     assert lidar_gt.gt_distance.shape == (4, 8, 16, 1)
     assert int(lidar_gt.valid_mask[0].sum()) == 3
     np.testing.assert_allclose(lidar_gt.gt_distance[0, 0, 0, 0], 5.0, atol=1e-5)
@@ -716,31 +711,21 @@ def test_ncore_lidar_gt_and_splatax_rasterization_integration(fake_ncore_env: Pa
         norm_lidar_gt.gt_distance[0, 0, 0, 0], 5.0 * expected_scale, rtol=1e-5
     )
 
-    # Also verify build_ncore_lidar_model_ext standalone
-    ext = build_ncore_lidar_model_ext(_FakeLidarSensor().model_parameters)
-    assert ext.n_rows == 8 and ext.n_columns == 16
+    # Also verify ncore_spinning_lidar standalone
+    lidar = ncore_spinning_lidar(_FakeLidarSensor().model_parameters)
+    assert lidar.n_rows == 8 and lidar.n_columns == 16
 
-    # Render LiDAR distance map directly with splatax.rasterization
-    lidar_render, lidar_alpha, _ = rasterization(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        colors=colors,
-        viewmats=jnp.asarray(lidar_gt.viewmats[:1]),
-        Ks=jnp.eye(3, dtype=jnp.float32)[None],
-        width=lidar_gt.n_columns,
-        height=lidar_gt.n_rows,
-        packed=False,
-        camera_model="lidar",
-        lidar_coeffs=lidar_gt.lidar_coeffs,
-        render_mode="RGB-d",
-        with_ut=True,
-        with_eval3d=True,
-    )
-    assert lidar_render.shape == (1, 8, 16, 4)
-    assert lidar_alpha.shape == (1, 8, 16, 1)
-    assert bool(jnp.all(jnp.isfinite(lidar_render)))
+    # Render the distances of one sweep, with a Gaussian 5 m away on some of the rays
+    rows, columns = np.arange(8), np.arange(8) + 4
+    rays = angles_to_rays(lidar_gt.lidar.element_angles(rows, columns))
+    gaussians = gaussians_at(5.0 * np.asarray(rays), lidar_gt.viewmats[0])
+    config = RenderConfig(method="3dgut", color=False, depth="expected", ray_depth=True)
+    cameras = lidar_gt.cameras(0)
+    out = render(gaussians, cameras, config)
+    assert out.depth.shape == out.alpha.shape == lidar_gt.gt_distance[:1].shape == (1, 8, 16, 1)
+    assert float(out.alpha[0, rows, columns].min()) > 0.5
+    # The sensor moves during the sweep, by less than this.
+    np.testing.assert_allclose(out.depth[0, rows, columns], 5.0, atol=0.3)
 
 
 def test_ncore_dataset_can_be_sent_to_worker_processes(fake_ncore_env: Path) -> None:
@@ -777,7 +762,7 @@ def test_ncore_lidar_covers_the_time_window_of_the_parser(
         assert gt is not None
         # The first return of sweep i is at 5 + i meters.
         np.testing.assert_allclose(gt.gt_distance[:, 0, 0, 0], 5.0 + np.asarray(sweeps))
-        assert len(gt.viewmats) == len(gt.viewmats_rs) == len(gt.valid_mask) == len(sweeps)
+        assert len(gt.viewmats) == len(gt.viewmats_end) == len(gt.valid_mask) == len(sweeps)
 
 
 @pytest.mark.parametrize("dynamic", [None, ["vehicle"]])

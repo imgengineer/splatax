@@ -9,27 +9,17 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.cute.math as cmath
 
+from ..cameras import (
+    CAM_FISHEYE,
+    CAM_FTHETA,
+    CAM_LIDAR,
+    CAM_OPENCV_PINHOLE,
+    CAM_ORTHO,
+    CAM_PINHOLE,
+)
 from ..constants import ANGLE_TO_PIXEL_SCALING_FACTOR
 
 _TWO_PI = 6.283185307179586
-
-
-_CAM_PINHOLE = 0
-
-
-_CAM_OPENCV_PINHOLE = 1
-
-
-_CAM_ORTHO = 2
-
-
-_CAM_FISHEYE = 3
-
-
-_CAM_FTHETA = 4
-
-
-_CAM_LIDAR = 5
 
 
 @cute.jit
@@ -167,7 +157,7 @@ def _project_cam_pt_cute(
     v_out = zero
     ok = False
 
-    if cutlass.const_expr(cam_mode == _CAM_PINHOLE):
+    if cutlass.const_expr(cam_mode == CAM_PINHOLE):
         dx = px_c
         dy = py_c
         dz = pz_c
@@ -183,7 +173,7 @@ def _project_cam_pt_cute(
             v_out = dy * inv_z * fy + cy
             ok = u_out >= x_lo and u_out < x_hi and v_out >= y_lo and v_out < y_hi
 
-    elif cutlass.const_expr(cam_mode == _CAM_OPENCV_PINHOLE):
+    elif cutlass.const_expr(cam_mode == CAM_OPENCV_PINHOLE):
         dx = px_c
         dy = py_c
         dz = pz_c
@@ -222,7 +212,7 @@ def _project_cam_pt_cute(
             if icd > cute.Float32(0.8):
                 ok = u_out >= x_lo and u_out < x_hi and v_out >= y_lo and v_out < y_hi
 
-    elif cutlass.const_expr(cam_mode == _CAM_ORTHO):
+    elif cutlass.const_expr(cam_mode == CAM_ORTHO):
         if pz_c > zero:
             ox = px_c
             oy = py_c
@@ -247,7 +237,7 @@ def _project_cam_pt_cute(
                 v_out = oy * fy + cy
                 ok = u_out >= x_lo and u_out < x_hi and v_out >= y_lo and v_out < y_hi
 
-    elif cutlass.const_expr(cam_mode == _CAM_FISHEYE):
+    elif cutlass.const_expr(cam_mode == CAM_FISHEYE):
         dx = px_c
         dy = py_c
         dz = pz_c
@@ -275,7 +265,7 @@ def _project_cam_pt_cute(
                 if theta_full < max_ang:
                     ok = u_out >= x_lo and u_out < x_hi and v_out >= y_lo and v_out < y_hi
 
-    elif cutlass.const_expr(cam_mode == _CAM_FTHETA):
+    elif cutlass.const_expr(cam_mode == CAM_FTHETA):
         dx = px_c
         dy = py_c
         dz = pz_c
@@ -336,7 +326,7 @@ def _project_cam_pt_cute(
         if theta_full < max_ang:
             ok = u_out >= x_lo and u_out < x_hi and v_out >= y_lo and v_out < y_hi
 
-    elif cutlass.const_expr(cam_mode == _CAM_LIDAR):
+    elif cutlass.const_expr(cam_mode == CAM_LIDAR):
         n2 = px_c * px_c + py_c * py_c + pz_c * pz_c
         r_norm = cute.sqrt(n2)
         if r_norm > cute.Float32(1e-8):
@@ -385,7 +375,7 @@ def _relative_time_cute(
     tau = zero
     if cutlass.const_expr(rs_mode == 4):
         tau = zero
-    elif cutlass.const_expr(cam_mode == _CAM_LIDAR):
+    elif cutlass.const_expr(cam_mode == CAM_LIDAR):
         n_cols = extra_params[4]
         if n_cols > one:
             inv_s = cute.Float32(1.0 / ANGLE_TO_PIXEL_SCALING_FACTOR)

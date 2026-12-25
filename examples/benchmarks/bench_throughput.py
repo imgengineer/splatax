@@ -35,12 +35,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from splatax import ActivatedGaussians, Cameras, RenderConfig, inference, ops
 from splatax._src.backend import cute_available, pallas_available
-from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
-from splatax._src.ops.projection import project_3dgs, spherical_harmonics
-from splatax._src.ops.rasterization import rasterize_3dgs
-from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
-from splatax._src.scene.inference_scene import GaussianInferenceScene
 from splatax.losses import fused_l1_ssim_loss
 from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
@@ -78,7 +74,9 @@ def _time_fn(fn, *, warmup: int = 3, iters: int = 10) -> dict[str, float]:
     }
 
 
-def _make_random_scene(n: int, width: int, height: int, seed: int = 0):
+def _make_random_scene(
+    n: int, width: int, height: int, seed: int = 0
+) -> tuple[ActivatedGaussians, Cameras, jax.Array]:
     rng = np.random.default_rng(seed)
     means = jnp.asarray(rng.uniform(-1.5, 1.5, size=(n, 3)), dtype=jnp.float32)
     means = means.at[:, 2].set(jnp.asarray(rng.uniform(2.0, 6.0, size=(n,)), dtype=jnp.float32))
@@ -95,7 +93,8 @@ def _make_random_scene(n: int, width: int, height: int, seed: int = 0):
         dtype=jnp.float32,
     )
     target = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, height, width, 3)), dtype=jnp.float32)
-    return means, quats, scales, opacities, sh, viewmat, K, target
+    gaussians = ActivatedGaussians(means, quats, scales, opacities, sh[:, :1], sh[:, 1:])
+    return gaussians, Cameras(viewmat, K, width, height), target
 
 
 def bench_kernels(
@@ -107,8 +106,8 @@ def bench_kernels(
 ) -> list[dict[str, Any]]:
     n = 16_384 if quick else 300_000
     W, H = (256, 144) if quick else (1280, 720)
-    means, quats, scales, opacities, sh, viewmat, K, target = _make_random_scene(n, W, H, seed=7)
-    sh0, shN = sh[:, :1, :], sh[:, 1:, :]
+    gaussians, cameras, target = _make_random_scene(n, W, H, seed=7)
+    means, sh0, shN = gaussians.means, gaussians.sh0, gaussians.shN
     pred_hwc = target[0]
     tgt_hwc = jnp.clip(target[0] + 0.05, 0.0, 1.0)
     rows: list[dict[str, Any]] = []
@@ -117,20 +116,17 @@ def bench_kernels(
         with _use_backend(backend):
             # 1. SH3 forward + backward
             @jax.jit
-            def _sh_fwd(m, vm, s0, sN):
-                return spherical_harmonics(3, m, vm, (s0, sN))
+            def _sh_fwd(m, s0, sN):
+                return ops.spherical_harmonics((s0, sN), m, cameras)
 
             @jax.jit
-            def _sh_fwd_bwd(m, vm, s0, sN):
-                return jax.value_and_grad(
-                    lambda a, b, c: jnp.sum(spherical_harmonics(3, a, vm, (b, c))),
-                    argnums=(0, 1, 2),
-                )(m, s0, sN)
+            def _sh_fwd_bwd(m, s0, sN):
+                return jax.value_and_grad(lambda *args: jnp.sum(_sh_fwd(*args)), argnums=(0, 1, 2))(
+                    m, s0, sN
+                )
 
-            t_sh_f = _time_fn(lambda: _sh_fwd(means, viewmat, sh0, shN), warmup=warmup, iters=iters)
-            t_sh_fb = _time_fn(
-                lambda: _sh_fwd_bwd(means, viewmat, sh0, shN), warmup=warmup, iters=iters
-            )
+            t_sh_f = _time_fn(lambda: _sh_fwd(means, sh0, shN), warmup=warmup, iters=iters)
+            t_sh_fb = _time_fn(lambda: _sh_fwd_bwd(means, sh0, shN), warmup=warmup, iters=iters)
             rows.append(
                 {
                     "suite": "kernels",
@@ -142,36 +138,30 @@ def bench_kernels(
             )
 
             # 2. 3DGS Rasterizer forward + backward
-            radii, m2d, depths, conics, _ = project_3dgs(
-                means, None, quats, scales, viewmat, K, W, H, packed=False
+            projected = ops.project_3dgs(means, gaussians.quats, gaussians.scales, cameras)
+            tiles = ops.intersect_tiles(
+                projected.means2d, projected.radii, projected.depths, W, H, tile_size=16
             )
-            _, isect_ids, flatten_ids = intersect_tiles(
-                m2d, radii, depths, 16, (W + 15) // 16, (H + 15) // 16, packed=False
+            splats2d = (
+                projected.means2d,
+                projected.conics,
+                ops.spherical_harmonics((sh0, shN), means, cameras),
+                gaussians.opacities[None],
             )
-            offsets = encode_tile_offsets(isect_ids, 1, (W + 15) // 16, (H + 15) // 16)
-            cols = spherical_harmonics(3, means, viewmat, (sh0, shN))
-            opas_c = opacities[None]
-            jax.block_until_ready((offsets, flatten_ids, cols))
+            jax.block_until_ready((tiles, splats2d))
 
             @jax.jit
             def _rast_fwd(xy, con, c, o):
-                return rasterize_3dgs(xy, con, c, o, W, H, 16, offsets, flatten_ids)
+                return ops.rasterize_3dgs(xy, con, c, o, tiles)
 
             @jax.jit
             def _rast_fb(xy, con, c, o):
                 return jax.value_and_grad(
-                    lambda a, b, col, op: jnp.sum(
-                        rasterize_3dgs(a, b, col, op, W, H, 16, offsets, flatten_ids)[0]
-                    ),
-                    argnums=(0, 1, 2, 3),
+                    lambda *args: jnp.sum(_rast_fwd(*args)[0]), argnums=(0, 1, 2, 3)
                 )(xy, con, c, o)
 
-            t_rf = _time_fn(
-                lambda: _rast_fwd(m2d, conics, cols, opas_c), warmup=warmup, iters=iters
-            )
-            t_rfb = _time_fn(
-                lambda: _rast_fb(m2d, conics, cols, opas_c), warmup=warmup, iters=iters
-            )
+            t_rf = _time_fn(lambda: _rast_fwd(*splats2d), warmup=warmup, iters=iters)
+            t_rfb = _time_fn(lambda: _rast_fb(*splats2d), warmup=warmup, iters=iters)
             rows.append(
                 {
                     "suite": "kernels",
@@ -220,11 +210,11 @@ def bench_trainer(
     )
     rows: list[dict[str, Any]] = []
     for mode, n, strat in configs:
-        means, _, _, _, sh, viewmat, K, target = _make_random_scene(n, W, H, seed=11)
-        cols = jnp.clip(sh[:, 0, :], 0.0, 1.0)
+        gaussians, cameras, target = _make_random_scene(n, W, H, seed=11)
+        cols = jnp.clip(gaussians.sh0[:, 0], 0.0, 1.0)
         for backend in backends:
             with _use_backend(backend):
-                scene = create_splats_from_points(means, cols, sh_degree=3)
+                scene = create_splats_from_points(gaussians.means, cols, sh_degree=3)
                 cfg = TrainConfig(
                     mode=mode,  # type: ignore[arg-type]
                     strategy=strat,  # type: ignore[arg-type]
@@ -236,7 +226,9 @@ def bench_trainer(
                 # Steady-state SH3 step (avoid refine cadence)
                 step_idx = 3001
                 stats = _time_fn(
-                    lambda: tr.train_step(step_idx, viewmat, K, target, sync_loss=True)["loss"],
+                    lambda: tr.train_step(
+                        step_idx, cameras.viewmats, cameras.Ks, target, sync_loss=True
+                    )["loss"],
                     warmup=warmup,
                     iters=iters,
                 )
@@ -267,42 +259,29 @@ def bench_inference(*, backend: str, quick: bool, warmup: int, iters: int) -> li
     )
     rows: list[dict[str, Any]] = []
     for n, W, H, ts in cases:
-        means, quats, scales, opacities, sh, viewmat, K, _ = _make_random_scene(n, W, H, seed=23)
-        viewmat, K = viewmat[0], K[0]
-        moved = viewmat.at[0, 3].add(0.012)
+        gaussians, cameras, _ = _make_random_scene(n, W, H, seed=23)
+        moved = cameras.replace(viewmats=cameras.viewmats.at[0, 0, 3].add(0.012))
         for comp in ("none", "32b", "16b"):
-            inf_scene = GaussianInferenceScene.from_gaussian_tensors(
-                means=means,
-                quats=quats,
-                scales=scales,
-                opacities=opacities,
-                colors=sh,
-                sh_degree=3,
-                sh_compression=comp,  # type: ignore[arg-type]
-                id=f"bench_{comp}",
-            )
-            with GaussianInferenceRenderer(inf_scene, tile_size=ts) as renderer:
-                for label, views in (("fixed", (viewmat,)), ("moving", (moved, viewmat))):
-                    cameras = cycle(views)
-                    stats = _time_fn(
-                        lambda: (
-                            renderer.render(viewmat=next(cameras), K=K, width=W, height=H).frame
-                        ),
-                        warmup=warmup,
-                        iters=iters,
-                    )
-                    med = stats["median_ms"]
-                    rows.append(
-                        {
-                            "suite": "inference",
-                            "backend": backend,
-                            "case": f"{n} @ {W}x{H} (ts={ts}, {label})",
-                            "compression": comp,
-                            "min_ms": stats["min_ms"],
-                            "median_ms": med,
-                            "fps": 1000.0 / max(med, 1e-9),
-                        }
-                    )
+            packed = inference.pack(gaussians, sh_compression=comp)
+            for label, views in (("fixed", (cameras,)), ("moving", (moved, cameras))):
+                view = cycle(views)
+                stats = _time_fn(
+                    lambda: inference.render(packed, next(view), RenderConfig(tile_size=ts)).rgbt,
+                    warmup=warmup,
+                    iters=iters,
+                )
+                med = stats["median_ms"]
+                rows.append(
+                    {
+                        "suite": "inference",
+                        "backend": backend,
+                        "case": f"{n} @ {W}x{H} (ts={ts}, {label})",
+                        "compression": comp,
+                        "min_ms": stats["min_ms"],
+                        "median_ms": med,
+                        "fps": 1000.0 / max(med, 1e-9),
+                    }
+                )
     return rows
 
 

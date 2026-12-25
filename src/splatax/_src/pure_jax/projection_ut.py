@@ -5,24 +5,19 @@
 
 from __future__ import annotations
 
-import math
-
 import jax.numpy as jnp
 from jax import Array
 
 from ..cameras import (
-    CameraModel,
-    ExternalDistortionModelParameters,
-    FThetaCameraDistortionParameters,
-    RollingShutterType,
-    UnscentedTransformParameters,
+    Cameras,
+    ShutterType,
+    UnscentedTransform,
     create_camera_model,
     interpolate_pose7,
     viewmat_to_pose7,
     world_point_to_cam_pose7,
 )
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
-from ..lidar import RowOffsetStructuredSpinningLidarModelParametersExt
 from ..numerics import _mask_nonfinite_rows, _quat_to_rotmat
 
 
@@ -31,49 +26,31 @@ def _fully_fused_projection_with_ut(
     quats: Array,  # [..., N, 4]
     scales: Array,  # [..., N, 3]
     opacities: Array | None,  # [..., N] or None
-    viewmats: Array,  # [..., C, 4, 4]
-    Ks: Array,  # [..., C, 3, 3]
-    width: int,
-    height: int,
+    cameras: Cameras,
+    *,
     eps2d: float = 0.3,
     near_plane: float = 0.01,
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
     calc_compensations: bool = False,
-    camera_model: CameraModel = "pinhole",
-    ut_params: UnscentedTransformParameters | None = None,
-    radial_coeffs: Array | None = None,
-    tangential_coeffs: Array | None = None,
-    thin_prism_coeffs: Array | None = None,
-    ftheta_coeffs: FThetaCameraDistortionParameters | None = None,
-    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt | None = None,
-    external_distortion_coeffs: ExternalDistortionModelParameters | None = None,
-    rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
-    viewmats_rs: Array | None = None,
+    ut: UnscentedTransform,
     global_z_order: bool = True,
 ) -> tuple[Array, Array, Array, Array, Array | None]:
     """Non-differentiable Unscented Transform projection for arbitrary distorted/RS/LiDAR cameras."""
-    ut = UnscentedTransformParameters() if ut_params is None else ut_params
     dtype = jnp.float32
     means = jnp.asarray(means, dtype=dtype)
     quats = jnp.asarray(quats, dtype=dtype)
     scales = jnp.asarray(scales, dtype=dtype)
-    viewmats = jnp.asarray(viewmats, dtype=dtype)
-    Ks = jnp.asarray(Ks, dtype=dtype)
+    viewmats = jnp.asarray(cameras.viewmats, dtype=dtype)
+    width, height = cameras.width, cameras.height
     finite, means, quats, scales = _mask_nonfinite_rows(means, quats, scales)
 
-    D = 3.0
-    lam = ut.alpha * ut.alpha * (D + ut.kappa) - D
-    denom = D + lam
-    w0_m = lam / denom
-    w0_c = lam / denom + (1.0 - ut.alpha * ut.alpha + ut.beta)
-    wi = 1.0 / (2.0 * denom)
+    w0_m, w0_c, wi, sqrt_d_lam = ut.weights()
     wm = jnp.array([w0_m, wi, wi, wi, wi, wi, wi], dtype=dtype)  # [7]
     wc = jnp.array([w0_c, wi, wi, wi, wi, wi, wi], dtype=dtype)  # [7]
 
     # 7 world-space sigma points: [..., N, 7, 3]
     R = _quat_to_rotmat(quats)  # [..., N, 3, 3]
-    sqrt_d_lam = math.sqrt(denom)
     deltas = sqrt_d_lam * (R * scales[..., None, :])  # columns are delta_0, delta_1, delta_2
     d0, d1, d2 = deltas[..., :, 0], deltas[..., :, 1], deltas[..., :, 2]
     sigma_pts = jnp.stack(
@@ -87,42 +64,20 @@ def _fully_fused_projection_with_ut(
         sigma_pts[..., None, :, :, :], (*means.shape[:-2], C, means.shape[-2], 7, 3)
     )
     pose0 = viewmat_to_pose7(viewmats)[..., :, None, None, :]  # [..., C, 1, 1, 7]
-    pose1 = (
-        None
-        if viewmats_rs is None
-        else viewmat_to_pose7(jnp.asarray(viewmats_rs, dtype=dtype))[..., :, None, None, :]
-    )
+    viewmats_end = None if cameras.viewmats_end is None else cameras.viewmats_end.astype(dtype)
+    pose1 = None if viewmats_end is None else viewmat_to_pose7(viewmats_end)[..., :, None, None, :]
 
     # Expand camera intrinsics & distortion to broadcast over [N, 7]
-    Ks_exp = Ks[..., :, None, None, :, :]
-    rad_exp = (
-        None
-        if radial_coeffs is None
-        else jnp.asarray(radial_coeffs, dtype=dtype)[..., :, None, None, :]
-    )
-    tan_exp = (
-        None
-        if tangential_coeffs is None
-        else jnp.asarray(tangential_coeffs, dtype=dtype)[..., :, None, None, :]
-    )
-    tp_exp = (
-        None
-        if thin_prism_coeffs is None
-        else jnp.asarray(thin_prism_coeffs, dtype=dtype)[..., :, None, None, :]
-    )
+    def per_point(coeffs: Array | None) -> Array | None:
+        return None if coeffs is None else coeffs.astype(dtype)[..., :, None, None, :]
 
     cam = create_camera_model(
-        Ks_exp,
-        width,
-        height,
-        camera_model=camera_model,
-        radial_coeffs=rad_exp,
-        tangential_coeffs=tan_exp,
-        thin_prism_coeffs=tp_exp,
-        ftheta_coeffs=ftheta_coeffs,
-        lidar_coeffs=lidar_coeffs,
-        external_distortion_coeffs=external_distortion_coeffs,
-        rolling_shutter=rolling_shutter,
+        cameras.replace(
+            Ks=cameras.Ks.astype(dtype)[..., :, None, None, :, :],
+            radial_coeffs=per_point(cameras.radial_coeffs),
+            tangential_coeffs=per_point(cameras.tangential_coeffs),
+            thin_prism_coeffs=per_point(cameras.thin_prism_coeffs),
+        )
     )
 
     proj_pts, valid_pts = cam.world_point_to_image_point_shutter_pose(
@@ -144,16 +99,16 @@ def _fully_fused_projection_with_ut(
     # Center camera-space coordinates for depth & culling
     pose_mid = (
         viewmat_to_pose7(viewmats)
-        if (rolling_shutter == RollingShutterType.GLOBAL or viewmats_rs is None)
+        if (cameras.shutter == ShutterType.GLOBAL or viewmats_end is None)
         else interpolate_pose7(
             viewmat_to_pose7(viewmats),
-            viewmat_to_pose7(jnp.asarray(viewmats_rs, dtype=dtype)),
+            viewmat_to_pose7(viewmats_end),
             jnp.full(viewmats.shape[:-2], 0.5, dtype=dtype),
         )
     )
     means_c = world_point_to_cam_pose7(pose_mid[..., :, None, :], means[..., None, :, :])
     radial_dist = jnp.linalg.norm(means_c, axis=-1)
-    use_radial_culling = (not global_z_order) and (camera_model in ("lidar", "ftheta"))
+    use_radial_culling = (not global_z_order) and (cameras.model in ("lidar", "ftheta"))
     cull_depth = radial_dist if use_radial_culling else means_c[..., 2]
     depths = means_c[..., 2] if global_z_order else radial_dist
 
@@ -199,7 +154,7 @@ def _fully_fused_projection_with_ut(
     ry = jnp.ceil(jnp.minimum(extend * jnp.sqrt(jnp.maximum(0.0, c11)), r1))
 
     valid = valid & (jnp.maximum(rx, ry) > radius_clip)
-    if camera_model != "lidar":
+    if cameras.model != "lidar":
         valid = (
             valid
             & (means2d[..., 0] + rx > 0.0)

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Browse a Gaussian PLY model with viser and the splatax rasterizer."""
+"""Browse a Gaussian PLY model in the browser with viser."""
 
 from __future__ import annotations
 
@@ -20,11 +20,11 @@ import numpy as np
 import viser
 import viser.transforms as tf
 
-from ._src.rendering.gaussians_3d import rasterization
-from ._src.rendering.tiles import _render_with_retry
 from .data._colmap import ColmapDataset, ColmapParser, load_colmap_images
 from .data._loading import ColmapCamera
-from .io._ply import load_ply_to_splats
+from .gaussians import ActivatedGaussians, Gaussians
+from .io._ply import load_ply
+from .rendering import RenderConfig, render
 
 RESOLUTIONS: dict[str, tuple[int, int]] = {
     "640x360": (640, 360),
@@ -55,7 +55,7 @@ def view_camera(wxyz, position, fov: float, aspect: float, width: int, height: i
 
 
 def initial_view(
-    splats: dict[str, jax.Array],
+    gaussians: Gaussians,
     scene: Path | None = None,
     images: str = "images",
     normalize: bool = False,
@@ -65,7 +65,7 @@ def initial_view(
     ``normalize`` must be set for a model trained with ``--normalize``, whose coordinates are not
     those of the COLMAP files.
     """
-    xyz = np.asarray(splats["means"])
+    xyz = np.asarray(gaussians.means)
     low, high = np.quantile(xyz, [0.05, 0.95], axis=0)
     center = (low + high) / 2.0
     distance = max(float(np.linalg.norm(high - low)), 0.01)
@@ -90,77 +90,32 @@ def initial_view(
     return position, position + rotation[2] * distance, -rotation[1], float(fov)
 
 
+@partial(jax.jit, static_argnames=("mode",))
+def _to_uint8(image: jax.Array, mode: str) -> jax.Array:
+    """Image ``[H, W, D]`` for the screen, with the largest depth in white."""
+    if mode == "Expected Depth":
+        image = image / jnp.maximum(jnp.max(image), 1e-6)
+    image = jnp.broadcast_to(image, (*image.shape[:-1], 3))
+    return jnp.clip(jnp.round(image * 255.0), 0.0, 255.0).astype(jnp.uint8)
+
+
 class SplatViewRenderer:
-    """Renders activated splats from a :class:`ColmapCamera` to uint8 RGB."""
+    """Renders a model for a :class:`ColmapCamera` to uint8 RGB."""
 
-    def __init__(self, splats: dict[str, jax.Array]) -> None:
-        self.means = jnp.asarray(splats["means"], dtype=jnp.float32)
-        raw_q = jnp.asarray(splats["quats"], dtype=jnp.float32)
-        self.quats = raw_q / jnp.maximum(jnp.linalg.norm(raw_q, axis=-1, keepdims=True), 1e-12)
-        self.scales = jnp.exp(jnp.asarray(splats["scales"], dtype=jnp.float32))
-        self.opacities = jax.nn.sigmoid(jnp.asarray(splats["opacities"], dtype=jnp.float32))
-        sh0 = jnp.asarray(splats["sh0"], dtype=jnp.float32)
-        shN = jnp.asarray(splats["shN"], dtype=jnp.float32)
-        self.colors = jnp.concatenate([sh0, shN], axis=1)
-        self.sh_degree = math.isqrt(int(self.colors.shape[1])) - 1
-        self.num_gaussians = int(self.means.shape[0])
-        self._jit_cache: dict[tuple[int, int, str], object] = {}
-        self._max_isects: int | None = None
-
-    def _get_render_fn(self, width: int, height: int, mode: str):
-        key = (width, height, mode)
-        fn = self._jit_cache.get(key)
-        if fn is None:
-            render_mode = "RGB+ED" if mode == "Expected Depth" else "RGB"
-            sh_degree = self.sh_degree
-
-            @partial(jax.jit, static_argnames=("max_isects",))
-            def _render_impl(means, quats, scales, opacities, colors, viewmats, Ks, *, max_isects):
-                renders, alphas, meta = rasterization(
-                    means=means,
-                    quats=quats,
-                    scales=scales,
-                    opacities=opacities,
-                    colors=colors,
-                    viewmats=viewmats,
-                    Ks=Ks,
-                    width=width,
-                    height=height,
-                    sh_degree=sh_degree,
-                    packed=False,
-                    render_mode=render_mode,
-                    max_isects=max_isects,
-                )
-                if mode == "Alpha":
-                    img = jnp.repeat(alphas[0], 3, axis=-1)
-                elif mode == "Expected Depth":
-                    depth = renders[0, :, :, 3:4]
-                    d_max = jnp.maximum(jnp.max(depth), 1e-6)
-                    img = jnp.repeat(depth / d_max, 3, axis=-1)
-                else:
-                    img = renders[0, :, :, :3]
-                img_u8 = jnp.clip(jnp.round(img * 255.0), 0.0, 255.0).astype(jnp.uint8)
-                return img_u8, meta["max_isects_required"], meta["isect_overflow"]
-
-            fn = _render_impl
-            self._jit_cache[key] = fn
-        return fn
+    def __init__(self, gaussians: Gaussians) -> None:
+        g = gaussians
+        self.gaussians = ActivatedGaussians(g.means, g.quats, g.scales, g.opacities, g.sh0, g.shN)
+        self.sh_degree = g.sh_degree
+        self.num_gaussians = g.num_gaussians
 
     def render(self, camera: ColmapCamera, mode: str = "RGB") -> np.ndarray:
-        width, height = int(camera.width), int(camera.height)
-        args = (
-            self.means,
-            self.quats,
-            self.scales,
-            self.opacities,
-            self.colors,
-            jnp.asarray(camera.viewmat[None], dtype=jnp.float32),
-            jnp.asarray(camera.K[None], dtype=jnp.float32),
-        )
-        img_u8, self._max_isects = _render_with_retry(
-            self._get_render_fn(width, height, mode), *args, max_isects=self._max_isects
-        )
-        return np.asarray(jax.device_get(img_u8))
+        config = RenderConfig()
+        if mode == "Expected Depth":
+            config = RenderConfig(color=False, depth="expected")
+        out = render(self.gaussians, camera.to_cameras(), config)
+        image = {"RGB": out.rgb, "Expected Depth": out.depth, "Alpha": out.alpha}[mode]
+        assert image is not None
+        return np.asarray(_to_uint8(image[0], mode))
 
 
 class Viewer:
@@ -289,9 +244,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--resolution", choices=tuple(RESOLUTIONS), default="1280x720")
     args = parser.parse_args(argv)
 
-    splats = load_ply_to_splats(str(args.model))
-    renderer = SplatViewRenderer(splats)
-    initial = initial_view(splats, args.scene, args.images, args.normalize)
+    gaussians = load_ply(args.model)
+    renderer = SplatViewRenderer(gaussians)
+    initial = initial_view(gaussians, args.scene, args.images, args.normalize)
     server = viser.ViserServer(host=args.host, port=args.port, label="splatax", verbose=False)
     print(f"Viewer: http://{args.host}:{server.get_port()}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):

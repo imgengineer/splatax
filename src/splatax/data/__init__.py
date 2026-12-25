@@ -35,14 +35,13 @@ from ._loading import (
     training_frame_dataloader,
 )
 from ._ncore import (
-    CameraRenderData,
     LidarGroundTruth,
     NCoreDataset,
     NCoreParser,
     RigidDynamicTrack,
-    build_ncore_lidar_model_ext,
     load_ncore_lidar_gt,
     load_ncore_sequence,
+    ncore_spinning_lidar,
 )
 from ._ncore_utils import FrameConversion
 from ._normalize import (
@@ -58,7 +57,6 @@ __all__ = [
     "DEFAULT_AUTO_CACHE_MAX_BYTES",
     "DEFAULT_NUM_WORKERS",
     "Camera",
-    "CameraRenderData",
     "ColmapCamera",
     "ColmapDataset",
     "ColmapParser",
@@ -74,7 +72,6 @@ __all__ = [
     "RigidDynamicTrack",
     "align_principal_axes",
     "build_index_sampler",
-    "build_ncore_lidar_model_ext",
     "close_dataloader_iterator",
     "compute_undistort_maps",
     "estimate_frames_cache_bytes",
@@ -89,6 +86,7 @@ __all__ = [
     "load_ncore_sequence",
     "make_u8_to_f32_transfer",
     "multi_frame_depth_unprojection",
+    "ncore_spinning_lidar",
     "normalize",
     "parse_cache_images_arg",
     "pinned_host_sharding",

@@ -623,10 +623,8 @@ def rasterize_num_contributing_gaussians_pallas(
     tile_size: int,
     tile_offsets: Array,
     flatten_ids: Array,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU dense per-pixel count & alpha of contributing Gaussians."""
-    del packed
     ts = int(tile_size)
     if ts <= 0 or ts > 16:
         raise ValueError(
@@ -680,8 +678,7 @@ def rasterize_contributing_gaussian_ids_pallas(
     tile_size: int,
     tile_offsets: Array,
     flatten_ids: Array,
-    num_contributing_gaussians: Array,
-    packed: bool = False,
+    max_per_pixel: int,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU dense contributing Gaussian IDs and alpha-blending weights."""
     ts = int(tile_size)
@@ -694,15 +691,9 @@ def rasterize_contributing_gaussian_ids_pallas(
     TH, TW = int(offsets.shape[-2]), int(offsets.shape[-1])
     n_imgs = int(math.prod(batch_shape)) if batch_shape else 1
     n_isects = int(flatten_ids.shape[0])
-    n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
-    if num_contributing_gaussians.size == 0:
-        K = 0
-    elif isinstance(num_contributing_gaussians, jax.core.Tracer):
-        K = min(int(opacities.shape[-1]) if not packed else int(opacities.size), n_isects)
-    else:
-        K = int(jnp.max(num_contributing_gaussians))
+    n_gauss = max(int(opacities.shape[-1]), 1)
     if (
-        K == 0
+        max_per_pixel == 0
         or n_imgs == 0
         or int(image_width) == 0
         or int(image_height) == 0
@@ -710,8 +701,13 @@ def rasterize_contributing_gaussian_ids_pallas(
         or TW == 0
     ):
         return (
-            jnp.zeros((*batch_shape, int(image_height), int(image_width), K), dtype=jnp.int32),
-            jnp.zeros((*batch_shape, int(image_height), int(image_width), K), dtype=jnp.float32),
+            jnp.zeros(
+                (*batch_shape, int(image_height), int(image_width), max_per_pixel), dtype=jnp.int32
+            ),
+            jnp.zeros(
+                (*batch_shape, int(image_height), int(image_width), max_per_pixel),
+                dtype=jnp.float32,
+            ),
         )
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
@@ -733,14 +729,18 @@ def rasterize_contributing_gaussian_ids_pallas(
         tiles_y=TH,
         n_isects=n_isects,
         n_gauss=n_gauss,
-        k_cap=K,
+        k_cap=max_per_pixel,
         mode=1,
-        modulo_n_gauss=not packed,
+        modulo_n_gauss=True,
     )
     pixels = n_imgs * int(image_height) * int(image_width)
     return (
-        ids[: pixels * K].reshape(*batch_shape, int(image_height), int(image_width), K),
-        ws[: pixels * K].reshape(*batch_shape, int(image_height), int(image_width), K),
+        ids[: pixels * max_per_pixel].reshape(
+            *batch_shape, int(image_height), int(image_width), max_per_pixel
+        ),
+        ws[: pixels * max_per_pixel].reshape(
+            *batch_shape, int(image_height), int(image_width), max_per_pixel
+        ),
     )
 
 
@@ -754,7 +754,6 @@ def rasterize_top_contributing_gaussian_ids_pallas(
     tile_offsets: Array,
     flatten_ids: Array,
     num_depth_samples: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU dense top-K contributing Gaussian IDs & weights in arrival order."""
     ts = int(tile_size)
@@ -768,7 +767,7 @@ def rasterize_top_contributing_gaussian_ids_pallas(
     TH, TW = int(offsets.shape[-2]), int(offsets.shape[-1])
     n_imgs = int(math.prod(batch_shape)) if batch_shape else 1
     n_isects = int(flatten_ids.shape[0])
-    n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
+    n_gauss = max(int(opacities.shape[-1]), 1)
     S = int(num_depth_samples)
     if (
         S <= 0
@@ -808,7 +807,7 @@ def rasterize_top_contributing_gaussian_ids_pallas(
         n_gauss=n_gauss,
         k_cap=S,
         mode=2,
-        modulo_n_gauss=not packed,
+        modulo_n_gauss=True,
     )
     pixels = n_imgs * int(image_height) * int(image_width)
     return (

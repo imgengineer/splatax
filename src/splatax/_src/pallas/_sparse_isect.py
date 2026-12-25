@@ -317,7 +317,6 @@ def isect_tiles_sparse_pallas(
     means2d: Array,
     radii: Array,
     depths: Array,
-    tile_mask: Array,
     active_tiles: Array,
     n_images: int,
     tile_size: int,
@@ -328,7 +327,6 @@ def isect_tiles_sparse_pallas(
     max_isects: int | None = None,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU active-tile-only intersection -> ``(tile_offsets [AT+1], flatten_ids)``."""
-    del tile_mask
     packed = image_ids is not None
     at = int(active_tiles.shape[0])
     m2d = jnp.asarray(means2d, dtype=jnp.float32).reshape(-1, 2)

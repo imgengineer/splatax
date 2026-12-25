@@ -13,7 +13,7 @@ from jax import Array
 
 from ..constants import ANGLE_TO_PIXEL_SCALING_FACTOR, bits_for_count
 from ..kernel_utils import _check_isects, _isect_end_offsets
-from ..lidar import RowOffsetStructuredSpinningLidarModelParametersExt, SpinningDirection
+from ..lidar import SpinningDirection, SpinningLidar
 
 
 def has_any_rays_in_tile(
@@ -48,7 +48,7 @@ def has_any_rays_in_tile(
 
 
 def _isect_tiles_lidar(
-    lidar: RowOffsetStructuredSpinningLidarModelParametersExt,
+    lidar: SpinningLidar,
     means2d: Array,
     radii: Array,
     depths: Array,

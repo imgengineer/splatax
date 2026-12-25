@@ -28,18 +28,8 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
-from .._src.cameras import (
-    FThetaCameraDistortionParameters,
-    FThetaPolynomialType,
-    RollingShutterType,
-)
-from .._src.lidar import (
-    RowOffsetStructuredSpinningLidarModelParameters,
-    RowOffsetStructuredSpinningLidarModelParametersExt,
-    SpinningDirection,
-    compute_angles_to_columns_map,
-    compute_tiling,
-)
+from .._src.cameras import Cameras, FThetaLens, FThetaPolynomialType, ShutterType
+from .._src.lidar import SpinningDirection, SpinningLidar
 from ._ncore_utils import FrameConversion
 from ._normalize import (
     align_principal_axes,
@@ -79,56 +69,6 @@ def _import_ncore() -> tuple[Any, Any, Any]:
 
 
 @dataclasses.dataclass
-class CameraRenderData:
-    """Per-camera rendering parameters directly consumable by ``splatax.rasterization``."""
-
-    camera_model: Literal["pinhole", "fisheye", "ftheta"]
-    ftheta_coeffs: FThetaCameraDistortionParameters | None = None
-    radial_coeffs: np.ndarray | None = None  # (4,) fisheye or (4|6,) pinhole float32
-    tangential_coeffs: np.ndarray | None = None  # (2,) pinhole float32 or None
-    thin_prism_coeffs: np.ndarray | None = None  # (4,) pinhole float32 or None
-    rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL
-
-    @property
-    def requires_ut(self) -> bool:
-        """Return True when this camera requires 3DGUT (``with_ut=True, with_eval3d=True``)."""
-        return self.camera_model in ("ftheta", "fisheye") or any(
-            c is not None
-            for c in (
-                self.ftheta_coeffs,
-                self.radial_coeffs,
-                self.tangential_coeffs,
-                self.thin_prism_coeffs,
-            )
-        )
-
-    def to_rasterization_kwargs(self, *, use_rolling_shutter: bool = False) -> dict[str, Any]:
-        """Return keyword arguments ready to unpack into :func:`splatax.rasterization`."""
-        kwargs: dict[str, Any] = {
-            "camera_model": self.camera_model,
-            "ftheta_coeffs": self.ftheta_coeffs,
-            "radial_coeffs": (
-                jnp.asarray(self.radial_coeffs[None], dtype=jnp.float32)
-                if self.radial_coeffs is not None
-                else None
-            ),
-            "tangential_coeffs": (
-                jnp.asarray(self.tangential_coeffs[None], dtype=jnp.float32)
-                if self.tangential_coeffs is not None
-                else None
-            ),
-            "thin_prism_coeffs": (
-                jnp.asarray(self.thin_prism_coeffs[None], dtype=jnp.float32)
-                if self.thin_prism_coeffs is not None
-                else None
-            ),
-        }
-        if use_rolling_shutter:
-            kwargs["rolling_shutter"] = self.rolling_shutter
-        return kwargs
-
-
-@dataclasses.dataclass
 class RigidDynamicTrack:
     """A dynamic object reconstructed as a rigid track in object-local coordinates."""
 
@@ -142,16 +82,33 @@ class RigidDynamicTrack:
 
 @dataclasses.dataclass
 class LidarGroundTruth:
-    """Structured spinning LiDAR ground-truth distance maps and scene-frame viewmats."""
+    """Measured distances and poses of the ``S`` sweeps of a spinning LiDAR.
+
+    Attributes:
+        lidar_id: Name of the sensor.
+        lidar: Model of the sensor.
+        gt_distance: Distances, ``(S, n_rows, n_columns, 1)`` ``float32``, NaN where there is
+            no return.
+        valid_mask: Rays with a return, ``(S, n_rows, n_columns, 1)``.
+        viewmats: World-to-LiDAR matrices at the start of each sweep, ``(S, 4, 4)``.
+        viewmats_end: World-to-LiDAR matrices at the end of each sweep, ``(S, 4, 4)``.
+    """
 
     lidar_id: str
-    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt
-    gt_distance: np.ndarray  # (N_lidar, n_rows, n_columns, 1) float32; NaN where invalid
-    valid_mask: np.ndarray  # (N_lidar, n_rows, n_columns, 1) bool
-    viewmats: np.ndarray  # (N_lidar, 4, 4) float32 (START world-to-lidar)
-    viewmats_rs: np.ndarray  # (N_lidar, 4, 4) float32 (END world-to-lidar)
-    n_rows: int
-    n_columns: int
+    lidar: SpinningLidar
+    gt_distance: np.ndarray
+    valid_mask: np.ndarray
+    viewmats: np.ndarray
+    viewmats_end: np.ndarray
+
+    def cameras(self, sweep: int) -> Cameras:
+        """The LiDAR during one sweep, whose columns see the scene one after the other."""
+        return Cameras.from_lidar(
+            jnp.asarray(self.viewmats[sweep][None]),
+            self.lidar,
+            shutter=ShutterType.ROLLING_LEFT_TO_RIGHT,
+            viewmats_end=jnp.asarray(self.viewmats_end[sweep][None]),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -189,18 +146,9 @@ def _parse_optional_coeffs(coeffs: Any | None) -> np.ndarray | None:
     return arr
 
 
-def _parse_shutter_type(shutter_type: Any | None) -> RollingShutterType:
-    if shutter_type is None:
-        return RollingShutterType.GLOBAL
+def _parse_shutter_type(shutter_type: Any | None) -> ShutterType:
     name = getattr(shutter_type, "name", str(shutter_type)).upper()
-    mapping = {
-        "GLOBAL": RollingShutterType.GLOBAL,
-        "ROLLING_TOP_TO_BOTTOM": RollingShutterType.ROLLING_TOP_TO_BOTTOM,
-        "ROLLING_LEFT_TO_RIGHT": RollingShutterType.ROLLING_LEFT_TO_RIGHT,
-        "ROLLING_BOTTOM_TO_TOP": RollingShutterType.ROLLING_BOTTOM_TO_TOP,
-        "ROLLING_RIGHT_TO_LEFT": RollingShutterType.ROLLING_RIGHT_TO_LEFT,
-    }
-    return mapping.get(name, RollingShutterType.GLOBAL)
+    return ShutterType.__members__.get(name, ShutterType.GLOBAL)
 
 
 def _load_ego_mask(sensor: Any, n_dilation: int) -> np.ndarray | None:
@@ -536,7 +484,9 @@ class NCoreParser:
         self.imsize_dict: dict[str, tuple[int, int]] = {}
         self.mask_dict: dict[str, np.ndarray | None] = {}
         self.camera_model_params: dict[str, Any] = {}
-        self.camera_render_data: dict[str, CameraRenderData] = {}
+        #: Camera model of each sensor as :class:`~splatax.Cameras` with one camera at the
+        #: origin. ``cameras[camera_id].replace(viewmats=...)`` moves it to a frame.
+        self.cameras: dict[str, Cameras] = {}
 
         for camera_id in self.camera_ids:
             sensor = camera_sensors[camera_id]
@@ -553,7 +503,7 @@ class NCoreParser:
             self.camera_model_params[camera_id] = model_params
             width, height = _extract_resolution(model_params)
             self.imsize_dict[camera_id] = (width, height)
-            rolling_shutter = _parse_shutter_type(getattr(model_params, "shutter_type", None))
+            lens: dict[str, Any] = {}
 
             if ftheta_cls is not None and isinstance(model_params, ftheta_cls):
                 pp = np.asarray(model_params.principal_point).reshape(-1)
@@ -564,45 +514,24 @@ class NCoreParser:
                 ref_poly_name = getattr(
                     model_params.reference_poly, "name", str(model_params.reference_poly)
                 )
-                ref_poly = FThetaPolynomialType[ref_poly_name]
-                ftheta_coeffs = FThetaCameraDistortionParameters(
-                    reference_poly=ref_poly,
-                    pixeldist_to_angle_poly=tuple(
-                        float(x) for x in model_params.pixeldist_to_angle_poly
-                    ),
-                    angle_to_pixeldist_poly=tuple(
-                        float(x) for x in model_params.angle_to_pixeldist_poly
-                    ),
+                lens["model"] = "ftheta"
+                lens["ftheta"] = FThetaLens(
+                    reference_poly=FThetaPolynomialType[ref_poly_name],
+                    pixeldist_to_angle_poly=model_params.pixeldist_to_angle_poly,
+                    angle_to_pixeldist_poly=model_params.angle_to_pixeldist_poly,
                     max_angle=float(model_params.max_angle),
-                    linear_cde=tuple(float(x) for x in model_params.linear_cde),
-                )
-                self.camera_render_data[camera_id] = CameraRenderData(
-                    camera_model="ftheta",
-                    ftheta_coeffs=ftheta_coeffs,
-                    rolling_shutter=rolling_shutter,
+                    linear_cde=model_params.linear_cde,
                 )
             elif fisheye_cls is not None and isinstance(model_params, fisheye_cls):
                 self.Ks_dict[camera_id] = _build_pinhole_K(model_params)
-                self.camera_render_data[camera_id] = CameraRenderData(
-                    camera_model="fisheye",
-                    radial_coeffs=np.asarray(model_params.radial_coeffs, dtype=np.float32),
-                    rolling_shutter=rolling_shutter,
-                )
+                lens["model"] = "fisheye"
+                lens["radial_coeffs"] = jnp.asarray(model_params.radial_coeffs, jnp.float32)[None]
             elif pinhole_cls is not None and isinstance(model_params, pinhole_cls):
                 self.Ks_dict[camera_id] = _build_pinhole_K(model_params)
-                self.camera_render_data[camera_id] = CameraRenderData(
-                    camera_model="pinhole",
-                    radial_coeffs=_parse_optional_coeffs(
-                        getattr(model_params, "radial_coeffs", None)
-                    ),
-                    tangential_coeffs=_parse_optional_coeffs(
-                        getattr(model_params, "tangential_coeffs", None)
-                    ),
-                    thin_prism_coeffs=_parse_optional_coeffs(
-                        getattr(model_params, "thin_prism_coeffs", None)
-                    ),
-                    rolling_shutter=rolling_shutter,
-                )
+                for name in ("radial_coeffs", "tangential_coeffs", "thin_prism_coeffs"):
+                    coeffs = _parse_optional_coeffs(getattr(model_params, name, None))
+                    if coeffs is not None:
+                        lens[name] = jnp.asarray(coeffs[None])
             else:
                 self.Ks_dict[camera_id] = np.array(
                     [
@@ -612,11 +541,15 @@ class NCoreParser:
                     ],
                     dtype=np.float32,
                 )
-                self.camera_render_data[camera_id] = CameraRenderData(
-                    camera_model="pinhole",
-                    rolling_shutter=rolling_shutter,
-                )
 
+            self.cameras[camera_id] = Cameras(
+                viewmats=jnp.eye(4, dtype=jnp.float32)[None],
+                Ks=jnp.asarray(self.Ks_dict[camera_id][None]),
+                width=width,
+                height=height,
+                shutter=_parse_shutter_type(getattr(model_params, "shutter_type", None)),
+                **lens,
+            )
             self.mask_dict[camera_id] = _load_ego_mask(sensor, n_dilation)
 
         return camera_sensors
@@ -1165,32 +1098,17 @@ class NCoreDataset:
 # ---------------------------------------------------------------------------
 
 
-def build_ncore_lidar_model_ext(
-    ncore_lidar_model: Any,
-) -> RowOffsetStructuredSpinningLidarModelParametersExt:
-    """Convert an NCore ``RowOffsetStructuredSpinningLidarModelParameters`` to ``splatax``."""
+def ncore_spinning_lidar(ncore_lidar_model: Any) -> SpinningLidar:
+    """Convert an NCore ``RowOffsetStructuredSpinningLidarModelParameters``."""
     raw_dir = getattr(ncore_lidar_model, "spinning_direction", "cw")
     dir_str = getattr(raw_dir, "name", str(raw_dir)).strip().lower()
-    spin_dir = (
+    return SpinningLidar.create(
+        ncore_lidar_model.row_elevations_rad,
+        ncore_lidar_model.column_azimuths_rad,
+        ncore_lidar_model.row_azimuth_offsets_rad,
         SpinningDirection.CLOCKWISE
         if dir_str in ("cw", "clockwise")
-        else SpinningDirection.COUNTER_CLOCKWISE
-    )
-    params = RowOffsetStructuredSpinningLidarModelParameters(
-        row_elevations_rad=jnp.asarray(ncore_lidar_model.row_elevations_rad, dtype=jnp.float32),
-        column_azimuths_rad=jnp.asarray(ncore_lidar_model.column_azimuths_rad, dtype=jnp.float32),
-        row_azimuth_offsets_rad=jnp.asarray(
-            ncore_lidar_model.row_azimuth_offsets_rad, dtype=jnp.float32
-        ),
-        spinning_frequency_hz=float(ncore_lidar_model.spinning_frequency_hz),
-        spinning_direction=spin_dir,
-    )
-    a2c_map = compute_angles_to_columns_map(params)
-    tiling = compute_tiling(params)
-    return RowOffsetStructuredSpinningLidarModelParametersExt(
-        params=params,
-        angles_to_columns_map=a2c_map,
-        tiling=tiling,
+        else SpinningDirection.COUNTER_CLOCKWISE,
     )
 
 
@@ -1242,9 +1160,8 @@ def load_ncore_lidar_gt(
     stop = min(int(lidar_sensor.frames_count), int(np.searchsorted(sweep_ends, stop_us)) + 1)
     n_lidar = max(stop - first, 0)
 
-    lidar_coeffs = build_ncore_lidar_model_ext(lidar_model)
-    n_rows = int(lidar_model.n_rows)
-    n_columns = int(lidar_model.n_columns)
+    lidar = ncore_spinning_lidar(lidar_model)
+    n_rows, n_columns = lidar.n_rows, lidar.n_columns
 
     # Distance scale factor when normalize_world_space=True
     dist_scale = (
@@ -1254,7 +1171,7 @@ def load_ncore_lidar_gt(
     gt_dist = np.full((n_lidar, n_rows, n_columns, 1), np.nan, dtype=np.float32)
     valid = np.zeros((n_lidar, n_rows, n_columns, 1), dtype=bool)
     viewmats = np.zeros((n_lidar, 4, 4), dtype=np.float32)
-    viewmats_rs = np.zeros((n_lidar, 4, 4), dtype=np.float32)
+    viewmats_end = np.zeros((n_lidar, 4, 4), dtype=np.float32)
     ft = ncore_data.FrameTimepoint
 
     for i in range(n_lidar):
@@ -1287,17 +1204,15 @@ def load_ncore_lidar_gt(
         T_end_scene = parser.world_to_scene_poses(
             T_end, apply_normalization=parser.normalize_world_space
         )[0]
-        viewmats_rs[i] = np.linalg.inv(T_end_scene.astype(np.float64)).astype(np.float32)
+        viewmats_end[i] = np.linalg.inv(T_end_scene.astype(np.float64)).astype(np.float32)
 
     return LidarGroundTruth(
         lidar_id=target_lidar,
-        lidar_coeffs=lidar_coeffs,
+        lidar=lidar,
         gt_distance=gt_dist,
         valid_mask=valid,
         viewmats=viewmats,
-        viewmats_rs=viewmats_rs,
-        n_rows=n_rows,
-        n_columns=n_columns,
+        viewmats_end=viewmats_end,
     )
 
 
@@ -1315,13 +1230,12 @@ def load_ncore_sequence(
 
 
 __all__ = [
-    "CameraRenderData",
     "FrameConversion",
     "LidarGroundTruth",
     "NCoreDataset",
     "NCoreParser",
     "RigidDynamicTrack",
-    "build_ncore_lidar_model_ext",
     "load_ncore_lidar_gt",
     "load_ncore_sequence",
+    "ncore_spinning_lidar",
 ]

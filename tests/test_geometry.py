@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for splatax.geometry (xyzw quaternions and SE(3) poses/trajectories) and _math."""
+"""Tests for splatax.geometry (quaternions, poses and their interpolation) and _src.numerics."""
 
 from __future__ import annotations
 
@@ -10,33 +10,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+import splatax.geometry as G
 from splatax._src.numerics import SafeNormalize, compute_inverse_polynomial, safe_normalize
-from splatax.geometry import _pose as geom_pose, _quaternion as geom_quat
+from splatax.geometry import DynamicPose, Pose, interpolate_poses
 
 
-def _rand_quat_xyzw(key: jax.Array, shape: tuple[int, ...]) -> jax.Array:
-    q = jax.random.normal(key, (*shape, 4), dtype=jnp.float32)
-    return geom_quat.quat_normalize_safe(q)
-
-
-def test_pose_interpolation_preserves_time_differences():
-    t = jnp.zeros((1, 3))
-    q = jnp.array([[0.0, 0.0, 0.0, 1.0]])
-    with jax.enable_x64(True):
-        start = jnp.array([1_700_000_000_000_000])
-        out = geom_pose.trajectory_transform_point_2poses(
-            t, q, start, t + 1, q, start + 10000, t, start + 5000
-        )
-        np.testing.assert_allclose(out["point"], 0.5)
-    mid, _ = geom_pose.se3_interpolate_tracks(
-        jnp.concatenate([t, t + 1]),
-        jnp.concatenate([q, q]),
-        jnp.array([0, 1]),
-        jnp.array([0]),
-        jnp.array([2]),
-        0.5,
-    )
-    np.testing.assert_allclose(mid, 0.5)
+def _rand_quat(key: jax.Array, shape: tuple[int, ...]) -> jax.Array:
+    return G.quat_normalize(jax.random.normal(key, (*shape, 4), dtype=jnp.float32))
 
 
 @pytest.mark.parametrize("dtype", [np.int64, np.uint64])
@@ -45,128 +25,120 @@ def test_pose_interpolation_of_times_that_wrap_around(dtype, boundary):
     # Without x64, 64-bit microseconds wrap around to 32 bits every 72 minutes.
     times = np.array([boundary - 100_000, boundary + 100_000], dtype)
     query = np.array([boundary + d for d in (-150_000, -50_000, 50_000, 150_000)], dtype)
-    fraction = np.array([-0.25, 0.25, 0.75, 1.25])
-    q = jnp.tile(jnp.array([0.0, 0.0, 0.0, 1.0]), (4, 1))
-    start = (jnp.zeros((4, 3)), q, np.repeat(times[:1], 4))
-    end = (jnp.ones((4, 3)), q, np.repeat(times[1:], 4))
-    for poses in ((*start, *end), (*end, *start)):
-        out = geom_pose.trajectory_transform_point_2poses(*poses, jnp.zeros((4, 3)), query)
-        np.testing.assert_allclose(out["point"][:, 0], fraction, atol=1e-6)
-        assert out["out_of_bounds"].tolist() == [True, False, False, True]
-    t, _ = geom_pose.se3_interpolate_tracks(
-        jnp.array([[0.0] * 3, [1.0] * 3]), q[:2], times, [0] * 4, [2] * 4, query
-    )
-    np.testing.assert_allclose(t[:, 0], fraction.clip(0, 1), atol=1e-6)
+    keys = Pose(jnp.array([[0.0] * 3, [1.0] * 3]), jnp.array([[1.0, 0.0, 0.0, 0.0]] * 2))
+    pose = interpolate_poses(query, times, keys)
+    np.testing.assert_allclose(pose.translation[:, 0], [0.0, 0.25, 0.75, 1.0], atol=1e-6)
 
 
-def test_track_without_poses_is_the_identity():
-    half_turn = jnp.tile(jnp.array([0.0, 0.0, 1.0, 0.0]), (3, 1))
-    t, q = geom_pose.se3_interpolate_tracks(
-        jnp.array([[1.0] * 3, [2.0] * 3, [30.0] * 3]),
-        half_turn,
-        jnp.array([0.0, 1.0, 0.0]),
-        jnp.array([0, 2, 2, 3]),
-        jnp.array([2, 0, 1, 0]),
-        0.5,
+def test_pose_interpolation_keeps_microseconds():
+    keys = Pose(jnp.array([[0.0] * 3, [1.0] * 3]), jnp.array([[1.0, 0.0, 0.0, 0.0]] * 2))
+    with jax.enable_x64(True):
+        start = 1_700_000_000_000_000
+        pose = interpolate_poses(start + 5000, jnp.array([start, start + 10000]), keys)
+        np.testing.assert_allclose(pose.translation, 0.5)
+
+
+def test_pose_interpolation_of_tracks():
+    # Tracks with 3, 1 and 2 keyframes, padded by the last one.
+    key_times = jnp.array([[0.0, 1.0, 3.0], [1.0, 1.0, 1.0], [0.0, 2.0, 2.0]])
+    x = jnp.array([[0.0, 1.0, 5.0], [7.0, 7.0, 7.0], [0.0, 8.0, 8.0]])
+    half_turns = jnp.array([[0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [0.0, 0.5, 0.5]])
+    keys = Pose(
+        x[..., None] * jnp.ones(3),
+        G.quat_from_axis_angle(jnp.array([0.0, 0.0, 1.0]), jnp.pi * half_turns),
     )
-    np.testing.assert_allclose(t[:, 0], [1.5, 0.0, 30.0, 0.0])
-    np.testing.assert_allclose(q[:, 3], [0.0, 1.0, 0.0, 1.0])
-    np.testing.assert_allclose(q[:, 2], [1.0, 0.0, 1.0, 0.0])
+    interpolate = jax.vmap(interpolate_poses, in_axes=(None, 0, 0))
+    for time, translations, turns in (
+        (-1.0, [0.0, 7.0, 0.0], [0.0, 1.0, 0.0]),
+        (0.5, [0.5, 7.0, 2.0], [0.5, 1.0, 0.125]),
+        (2.0, [3.0, 7.0, 8.0], [1.0, 1.0, 0.5]),
+        (9.0, [5.0, 7.0, 8.0], [1.0, 1.0, 0.5]),
+    ):
+        poses = interpolate(time, key_times, keys)
+        np.testing.assert_allclose(poses.translation[:, 0], translations, atol=1e-6)
+        angles = G.quat_angular_distance(poses.rotation, jnp.array([1.0, 0.0, 0.0, 0.0]))
+        np.testing.assert_allclose(angles, np.pi * np.array(turns), atol=1e-5)
 
 
 def test_quaternion_all_ops_and_grads():
     k1, k2, k3 = jax.random.split(jax.random.key(0), 3)
-    q1 = _rand_quat_xyzw(k1, (16,))
-    q2 = _rand_quat_xyzw(k2, (16,))
+    q1 = _rand_quat(k1, (16,))
+    q2 = _rand_quat(k2, (16,))
     v = jax.random.normal(k3, (16, 3), dtype=jnp.float32)
+    identity = jnp.array([1.0, 0.0, 0.0, 0.0])
 
-    # Identity, inverse, multiply
-    ident = geom_quat.quat_identity((16,), dtype=jnp.float32)
-    assert jnp.allclose(ident[:, 3], 1.0)
-    q1_inv = geom_quat.quat_inverse(q1)
-    prod = geom_quat.quat_multiply(q1, q1_inv)
-    assert jnp.allclose(jnp.abs(prod[:, 3]), 1.0, atol=1e-5)
-    assert jnp.allclose(prod[:, :3], 0.0, atol=1e-5)
+    assert jnp.array_equal(G.quat_normalize(jnp.zeros((2, 4))), jnp.stack([identity] * 2))
+    assert jnp.allclose(G.quat_multiply(q1, G.quat_conjugate(q1)), identity, atol=1e-5)
 
     # Rotate vector matches matrix multiply
-    R1 = geom_quat.quat_to_matrix(q1)
-    v_rot = geom_quat.quat_rotate_vector(q1, v)
-    v_mat = jnp.einsum("nij,nj->ni", R1, v)
-    assert jnp.allclose(v_rot, v_mat, atol=1e-5)
-
-    # Axis-angle and angular distance
-    axes = jax.random.normal(k3, (16, 3), dtype=jnp.float32)
-    axes = axes / jnp.linalg.norm(axes, axis=-1, keepdims=True)
-    angles = jax.random.uniform(k1, (16,), minval=0.1, maxval=1.5, dtype=jnp.float32)
-    q_aa = geom_quat.quat_from_axis_angle(axes, angles)
-    ang_dist = geom_quat.quat_angular_distance(ident, q_aa)
-    assert jnp.allclose(ang_dist, angles, atol=1e-4)
-
-    # SLERP, LERP, manifold interp
-    t0 = jnp.zeros((16,), dtype=jnp.float32)
-    t1 = jnp.ones((16,), dtype=jnp.float32)
-    tm = jnp.full((16,), 0.5, dtype=jnp.float32)
-    assert jnp.allclose(geom_quat.quat_to_matrix(geom_quat.quat_slerp(q1, q2, t0)), R1, atol=1e-5)
+    R1 = G.quat_to_matrix(q1)
+    assert jnp.allclose(G.quat_rotate(q1, v), jnp.einsum("nij,nj->ni", R1, v), atol=1e-5)
     assert jnp.allclose(
-        geom_quat.quat_to_matrix(geom_quat.quat_slerp(q1, q2, t1)),
-        geom_quat.quat_to_matrix(q2),
-        atol=1e-5,
+        G.quat_to_matrix(G.quat_multiply(q1, q2)), R1 @ G.quat_to_matrix(q2), atol=1e-5
     )
-    qm = geom_quat.quat_slerp(q1, q2, tm)
-    ql = geom_quat.quat_lerp(q1, q2, 0.5)
-    qman = geom_quat.quat_manifold_interp(q1, q2, tm)
-    assert jnp.allclose(jnp.linalg.norm(qm, axis=-1), 1.0, atol=1e-5)
-    assert jnp.allclose(jnp.linalg.norm(ql, axis=-1), 1.0, atol=1e-5)
-    assert jnp.allclose(geom_quat.quat_to_matrix(qman), geom_quat.quat_to_matrix(qm), atol=1e-4)
+    assert jnp.allclose(G.quat_to_matrix(G.quat_from_matrix(R1)), R1, atol=1e-5)
+    # Leading dimensions broadcast.
+    assert jnp.allclose(G.quat_rotate(q1[:, None], v)[3, 5], G.quat_rotate(q1[3], v[5]), atol=1e-6)
+
+    # Axis-angle and angular distance, also of angles whose cosine rounds to 1
+    axes = v / jnp.linalg.norm(v, axis=-1, keepdims=True)
+    angles = jnp.geomspace(1e-6, 3.0, 16, dtype=jnp.float32)
+    q_aa = G.quat_from_axis_angle(axes, angles)
+    assert jnp.allclose(G.quat_angular_distance(q1, G.quat_multiply(q1, q_aa)), angles, atol=1e-6)
+    grads = jax.grad(lambda q: jnp.sum(G.quat_angular_distance(q, identity)))(jnp.stack([identity]))
+    assert jnp.all(grads == 0.0)
+
+    # SLERP, LERP
+    assert jnp.allclose(G.quat_to_matrix(G.quat_slerp(q1, q2, 0.0)), R1, atol=1e-5)
+    assert jnp.allclose(
+        G.quat_to_matrix(G.quat_slerp(q1, q2, 1.0)), G.quat_to_matrix(q2), atol=1e-5
+    )
+    total = G.quat_angular_distance(q1, q2)
+    for t in (0.25, 0.5):
+        qm = G.quat_slerp(q1, q2, t)
+        assert jnp.allclose(jnp.linalg.norm(qm, axis=-1), 1.0, atol=1e-5)
+        assert jnp.allclose(G.quat_angular_distance(q1, qm), t * total, atol=1e-5)
+    middle = G.quat_angular_distance(G.quat_lerp(q1, q2, 0.5), G.quat_slerp(q1, q2, 0.5))
+    assert jnp.allclose(middle, 0.0, atol=1e-5)
 
     # Gradients through rotate + slerp
     def loss_fn(qa, qb, vec):
-        q_mid = geom_quat.quat_slerp(qa, qb, tm)
-        return jnp.sum(geom_quat.quat_rotate_vector(q_mid, vec) ** 2)
+        return jnp.sum(G.quat_rotate(G.quat_slerp(qa, qb, 0.5), vec) ** 2)
 
-    g_qa, g_qb, g_v = jax.grad(loss_fn, argnums=(0, 1, 2))(q1, q2, v)
-    assert jnp.all(jnp.isfinite(g_qa))
-    assert jnp.all(jnp.isfinite(g_qb))
-    assert jnp.all(jnp.isfinite(g_v))
+    for grad in jax.grad(loss_fn, argnums=(0, 1, 2))(q1, q2, v):
+        assert jnp.all(jnp.isfinite(grad))
 
 
-def test_se3_pose_and_trajectory_ops():
-    k1, k2, k3 = jax.random.split(jax.random.key(1), 3)
-    t1 = jax.random.normal(k1, (8, 3), dtype=jnp.float32)
-    q1 = _rand_quat_xyzw(k2, (8,))
-    t2 = jax.random.normal(k3, (8, 3), dtype=jnp.float32)
-    q2 = _rand_quat_xyzw(k1, (8,))
+def test_poses():
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(1), 4)
+    a = Pose(jax.random.normal(k1, (8, 3)), _rand_quat(k2, (8,)))
+    b = Pose(jax.random.normal(k3, (8, 3)), _rand_quat(k1, (8,)))
+    points = jax.random.normal(k4, (8, 3))
+    eye = jnp.broadcast_to(jnp.eye(4), (8, 4, 4))
 
-    # Matrix and inverse matrix (xyzw & wxyz)
-    T1 = geom_pose.se3pose_to_matrix(t1, q1)
-    T1_inv = geom_pose.se3pose_to_inverse_matrix(t1, q1, wxyz_format=False)
-    eye = jnp.broadcast_to(jnp.eye(4, dtype=jnp.float32), (8, 4, 4))
-    assert jnp.allclose(T1 @ T1_inv, eye, atol=1e-5)
+    assert jnp.allclose(a.matrix() @ a.inverse().matrix(), eye, atol=1e-5)
+    assert jnp.allclose((a @ a.inverse()).matrix(), eye, atol=1e-5)
+    assert jnp.allclose((a @ b).matrix(), a.matrix() @ b.matrix(), atol=1e-5)
+    assert jnp.allclose(Pose.from_matrix(a.matrix()).matrix(), a.matrix(), atol=1e-5)
+    assert jnp.allclose((a @ Pose.identity()).matrix(), a.matrix(), atol=1e-6)
 
-    q1_wxyz = jnp.concatenate([q1[:, 3:4], q1[:, :3]], axis=-1)
-    T1_inv_wxyz = geom_pose.se3pose_to_inverse_matrix(t1, q1_wxyz, wxyz_format=True)
-    assert jnp.allclose(T1_inv, T1_inv_wxyz, atol=1e-5)
+    moved = a.apply(points)
+    homogeneous = jnp.concatenate([points, jnp.ones((8, 1))], axis=-1)
+    assert jnp.allclose(moved, jnp.einsum("nij,nj->ni", a.matrix(), homogeneous)[:, :3], atol=1e-5)
+    assert jnp.allclose(a.apply_inverse(moved), points, atol=1e-5)
+    assert jnp.allclose(a.rotate(points), moved - a.translation, atol=1e-5)
 
-    # Compose & inverse via se3pose_from_matrix
-    ti, qi = geom_pose.se3pose_from_matrix(T1_inv)
-    tc, qc = geom_pose.se3pose_compose(t1, q1, ti, qi)
-    assert jnp.allclose(tc, 0.0, atol=1e-5)
-    assert jnp.allclose(geom_quat.quat_to_matrix(qc), eye[:, :3, :3], atol=1e-5)
-
-    # Transform points
-    pts = jax.random.normal(k2, (8, 3), dtype=jnp.float32)
-    pts_tf = geom_pose.se3pose_transform_point(t1, q1, pts)
-    pts_inv = geom_pose.se3pose_inverse_transform_point(t1, q1, pts_tf)
-    assert jnp.allclose(pts_inv, pts, atol=1e-5)
-
-    # 2-pose trajectory queries
-    tm0 = jnp.zeros((8,), dtype=jnp.float32)
-    tm1 = jnp.ones((8,), dtype=jnp.float32)
-    qt = jnp.full((8,), 0.5, dtype=jnp.float32)
-    res_pt = geom_pose.trajectory_transform_point_2poses(t1, q1, tm0, t2, q2, tm1, pts, qt)
-    assert res_pt["point"].shape == (8, 3) and not bool(jnp.any(res_pt["out_of_bounds"]))
-    res_rot = geom_pose.trajectory_get_rotation_2poses(t1, q1, tm0, t2, q2, tm1, qt)
-    assert res_rot["quat"].shape == (8, 4)
+    motion = DynamicPose(a, b)
+    assert jnp.allclose(motion.at(0.0).matrix(), a.matrix(), atol=1e-5)
+    assert jnp.allclose(motion.at(1.0).matrix(), b.matrix(), atol=1e-5)
+    assert jnp.allclose(
+        motion.at(1.5).translation, 1.5 * b.translation - 0.5 * a.translation, atol=1e-5
+    )
+    # A pytree, so transformations of JAX apply to it.
+    one = DynamicPose(*jax.tree.map(lambda x: x[0], (a, b)))
+    assert one.at(jnp.linspace(0.0, 1.0, 5)).matrix().shape == (5, 4, 4)
+    grads = jax.grad(lambda m: jnp.sum(m.at(0.3).apply(points) ** 2))(motion)
+    assert all(jnp.all(jnp.isfinite(g)) for g in jax.tree.leaves(grads))
 
 
 def test_safe_normalize_and_inverse_poly():

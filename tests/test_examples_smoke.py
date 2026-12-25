@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -276,13 +277,13 @@ def test_example_simple_trainer_resumes_with_the_scene_scale_of_the_run(
 def test_example_simple_trainer_validates_as_it_trains(tmp_path: Path, monkeypatch):
     import simple_trainer
 
-    render, modes = simple_trainer.rasterization, []
+    render, antialiased = simple_trainer.render, []
 
-    def spy(*args, **kwargs):
-        modes.append(kwargs.get("rasterize_mode", "classic"))
-        return render(*args, **kwargs)
+    def spy(gaussians, cameras, config, **kwargs):
+        antialiased.append(config.antialiased)
+        return render(gaussians, cameras, config, **kwargs)
 
-    monkeypatch.setattr(simple_trainer, "rasterization", spy)
+    monkeypatch.setattr(simple_trainer, "render", spy)
     result = simple_trainer.run_training(
         simple_trainer.Config(
             data_dir=_write_mini_colmap_scene(tmp_path / "colmap"),
@@ -295,7 +296,7 @@ def test_example_simple_trainer_validates_as_it_trains(tmp_path: Path, monkeypat
         )
     )
     assert "val_psnr" in result
-    assert set(modes) == {"antialiased"}
+    assert antialiased == [True] * 3  # the training step and the two validation images
 
 
 def test_example_simple_trainer_2dgs_starts_the_regularizers_as_gsplat(monkeypatch):
@@ -309,36 +310,36 @@ def test_example_simple_trainer_2dgs_starts_the_regularizers_as_gsplat(monkeypat
             simple_trainer_2dgs.main()
     assert [(c.normal_start_iter, c.dist_start_iter) for c in configs] == [(7000, 3000), (50, 1)]
 
-    render, distloss = simple_trainer_2dgs.rasterization_2dgs, []
+    render, distortion = simple_trainer_2dgs.render, []
 
-    def spy(*args, **kwargs):
-        if "distloss" in kwargs:  # not the images of the synthetic scene
-            distloss.append(kwargs["distloss"])
-        return render(*args, **kwargs)
+    def spy(gaussians, cameras, config, **kwargs):
+        if config.info:  # not the images of the synthetic scene
+            distortion.append(config.distortion)
+        return render(gaussians, cameras, config, **kwargs)
 
-    monkeypatch.setattr(simple_trainer_2dgs, "rasterization_2dgs", spy)
+    monkeypatch.setattr(simple_trainer_2dgs, "render", spy)
     # Steps with the same settings share a compiled function, which calls the renderer once.
     for max_steps, expected in ((2, [False]), (3, [False, True])):
-        distloss.clear()
+        distortion.clear()
         configs[1].max_steps = max_steps
         simple_trainer_2dgs.run_training_2dgs(configs[1])
-        assert distloss == expected
+        assert distortion == expected
 
 
 def test_example_simple_trainer_2dgs_repeats_a_step_that_ran_out_of_intersections(monkeypatch):
     import simple_trainer_2dgs
 
-    render, capacities = simple_trainer_2dgs.rasterization_2dgs, []
+    render, capacities = simple_trainer_2dgs.render, []
 
-    def small(*args, max_isects=None, **kwargs):
-        if "distloss" in kwargs:  # not the images of the synthetic scene
-            capacities.append(max_isects)
-            max_isects = max_isects or 64
-        return render(*args, max_isects=max_isects, **kwargs)
+    def small(gaussians, cameras, config, **kwargs):
+        if config.info:  # not the images of the synthetic scene
+            capacities.append(config.max_intersections)
+            config = replace(config, max_intersections=config.max_intersections or 64)
+        return render(gaussians, cameras, config, **kwargs)
 
     cfg = simple_trainer_2dgs.Config2DGS(max_steps=3, sh_degree=0)
     expected = simple_trainer_2dgs.run_training_2dgs(cfg)
-    monkeypatch.setattr(simple_trainer_2dgs, "rasterization_2dgs", small)
+    monkeypatch.setattr(simple_trainer_2dgs, "render", small)
     result = simple_trainer_2dgs.run_training_2dgs(cfg)
     assert len(capacities) == 2 and capacities[0] is None and capacities[1] > 64
     assert result["loss"] == pytest.approx(expected["loss"], rel=1e-4)
@@ -353,13 +354,13 @@ def test_example_simple_trainer_2dgs_undistorts_the_images(tmp_path: Path, monke
     frame = load_colmap_images(scene, undistort=True)[0]
     assert frame.camera.width < 32 and frame.mask is not None and not frame.mask.all()
 
-    render, sizes = simple_trainer_2dgs.rasterization_2dgs, set()
+    render, sizes = simple_trainer_2dgs.render, set()
 
-    def spy(*args, **kwargs):
-        sizes.add((kwargs["width"], kwargs["height"]))
-        return render(*args, **kwargs)
+    def spy(gaussians, cameras, config, **kwargs):
+        sizes.add((cameras.width, cameras.height))
+        return render(gaussians, cameras, config, **kwargs)
 
-    monkeypatch.setattr(simple_trainer_2dgs, "rasterization_2dgs", spy)
+    monkeypatch.setattr(simple_trainer_2dgs, "render", spy)
     cfg = simple_trainer_2dgs.Config2DGS(data_dir=scene, resolution=1, max_steps=2, sh_degree=0)
     load_image, losses = Frame.load_image, []
     for outside in (0.0, 1.0):  # the color of the pixels that the distorted image does not show
@@ -538,7 +539,7 @@ def test_example_dynamic_surgical_evaluates_and_saves(tmp_path: Path):
             ("moving", (model["hexplane"], model["deform_net"])),
             ("still", None),
         ):
-            render = example.render_frame(saved["splats"], networks, viewmat, K, t, 32, 32)[0]
+            render = example.render_frame(saved["splats"], networks, viewmat, K, t, 32, 32).rgb
             error = (np.clip(render[0, ..., :3], 0.0, 1.0) - np.asarray(image))[np.asarray(mask)]
             psnrs[name].append(-10.0 * math.log10(np.mean(error**2)))
     assert result["val_psnr"] == pytest.approx(np.mean(psnrs["moving"]), abs=1e-3)
@@ -569,13 +570,14 @@ def test_example_dynamic_surgical_starts_from_the_requested_points(tmp_path: Pat
 def test_example_dynamic_surgical_compiles_each_stage_once(monkeypatch):
     import dynamic_surgical_trainer as example
 
-    render, capacities, initial = example.rasterization, [], None
+    render, capacities, initial = example.render, [], None
 
-    def spy(*args, max_isects=None, **kwargs):
-        capacities.append(max_isects)
-        return render(*args, max_isects=max_isects or initial, **kwargs)
+    def spy(gaussians, cameras, config, **kwargs):
+        capacities.append(config.max_intersections)
+        config = replace(config, max_intersections=config.max_intersections or initial)
+        return render(gaussians, cameras, config, **kwargs)
 
-    monkeypatch.setattr(example, "rasterization", spy)
+    monkeypatch.setattr(example, "render", spy)
     cfg = example.Config(coarse_steps=3, fine_steps=3, width=32, height=32, init_max_points=256)
     expected = example.run_dynamic_training(cfg)
     assert capacities == [None, None]

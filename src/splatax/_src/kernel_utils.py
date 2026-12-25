@@ -78,18 +78,6 @@ def _safe_contrib_inputs(
     )
 
 
-def _pad_last(arr: Array | None, target_len: int, bc_shape: tuple[int, ...]) -> Array:
-    """Broadcast ``arr`` to ``(*bc_shape, -1)`` and zero-pad or slice its last axis."""
-    if arr is None:
-        return jnp.zeros((*bc_shape, target_len), dtype=jnp.float32)
-    a = jnp.asarray(arr, dtype=jnp.float32)
-    c = jnp.broadcast_to(a, (*bc_shape, a.shape[-1]))
-    if c.shape[-1] < target_len:
-        pad_w = [(0, 0)] * (c.ndim - 1) + [(0, target_len - c.shape[-1])]
-        c = jnp.pad(c, pad_w)
-    return c[..., :target_len]
-
-
 def _unpack_cot_f32(val: Any) -> tuple[bool, Array]:
     """Return ``(has_grad, flat_f32)`` for a cotangent that may be a ``SymbolicZero``."""
     if isinstance(val, jax.custom_derivatives.SymbolicZero):
@@ -140,7 +128,6 @@ __all__ = [
     "_accutile_tsm1",
     "_bucket_pairs",
     "_eval3d_fwd_stride",
-    "_pad_last",
     "_safe_contrib_inputs",
     "_should_use_aos_2dgs",
     "_should_use_aos_eval3d",

@@ -284,7 +284,6 @@ def isect_tiles_sparse_cute(
     means2d: Array,
     radii: Array,
     depths: Array,
-    tile_mask: Array,
     active_tiles: Array,
     n_images: int,
     tile_size: int,
@@ -295,7 +294,6 @@ def isect_tiles_sparse_cute(
     max_isects: int | None = None,
 ) -> tuple[Array, Array]:
     """CuTe GPU active-tile-only intersection -> (tile_offsets [AT+1], flatten_ids)."""
-    del tile_mask
     packed = image_ids is not None
     at = int(active_tiles.shape[0])
     m2d = jnp.asarray(means2d, dtype=jnp.float32).reshape(-1, 2)
@@ -390,8 +388,6 @@ def _sparse_rast_fwd_kernel(
     cdim: cutlass.Constexpr,
     has_bg: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
-    bg_shared: cutlass.Constexpr,
-    mask_shared: cutlass.Constexpr,
     save_bwd: cutlass.Constexpr,
     n_words: cutlass.Constexpr,
     word_bits: cutlass.Constexpr,
@@ -437,9 +433,7 @@ def _sparse_rast_fwd_kernel(
 
             enabled = True
             if cutlass.const_expr(has_mask):
-                mask_idx = rem if cutlass.const_expr(mask_shared) else tile_id
-                enabled = masks[mask_idx] != 0
-            bg_img = cutlass.Int32(0) if cutlass.const_expr(bg_shared) else img_id
+                enabled = masks[tile_id] != 0
 
             start = tile_offsets[at_idx]
             end = tile_offsets[at_idx + 1] if enabled else start
@@ -532,7 +526,7 @@ def _sparse_rast_fwd_kernel(
                 for c in cutlass.range_constexpr(cdim):
                     v = acc[c]
                     if cutlass.const_expr(has_bg):
-                        v = v + T * backgrounds[bg_img * cdim + c]
+                        v = v + T * backgrounds[img_id * cdim + c]
                     out_rgb[orig_p * cdim + c] = v
                 out_alpha[orig_p] = cute.Float32(1.0) - T
                 if cutlass.const_expr(save_bwd):
@@ -570,8 +564,6 @@ def _sparse_rast_bwd_kernel(
     cdim: cutlass.Constexpr,
     has_bg: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
-    bg_shared: cutlass.Constexpr,
-    mask_shared: cutlass.Constexpr,
     n_words: cutlass.Constexpr,
     word_bits: cutlass.Constexpr,
 ):
@@ -619,9 +611,7 @@ def _sparse_rast_bwd_kernel(
 
             enabled = True
             if cutlass.const_expr(has_mask):
-                mask_idx = rem if cutlass.const_expr(mask_shared) else tile_id
-                enabled = masks[mask_idx] != 0
-            bg_img = cutlass.Int32(0) if cutlass.const_expr(bg_shared) else img_id
+                enabled = masks[tile_id] != 0
 
             start = tile_offsets[at_idx]
             active_pix = tid < n_pix
@@ -654,7 +644,7 @@ def _sparse_rast_bwd_kernel(
                     gc = v_rgb[orig_p * cdim + c]
                     vr[c] = gc
                     if cutlass.const_expr(has_bg):
-                        bg_dot = bg_dot + backgrounds[bg_img * cdim + c] * gc
+                        bg_dot = bg_dot + backgrounds[img_id * cdim + c] * gc
                 if enabled:
                     my_last = last_local_buf[orig_p]
 
@@ -662,7 +652,7 @@ def _sparse_rast_bwd_kernel(
                 for c in cutlass.range_constexpr(cdim):
                     bg_g = _warp_sum(T_final * vr[c] if active_pix else cute.Float32(0.0))
                     if lane == 0 and bg_g != cute.Float32(0.0):
-                        _red_add_gpu(g_bg.iterator + bg_img * cdim + c, bg_g)
+                        _red_add_gpu(g_bg.iterator + img_id * cdim + c, bg_g)
 
             w_max = cute.arch.warp_redux_sync(my_last, "max")
             if lane == 0:
@@ -855,8 +845,6 @@ def _launch_sparse_rast_fwd(
     cdim: cutlass.Constexpr,
     has_bg: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
-    bg_shared: cutlass.Constexpr,
-    mask_shared: cutlass.Constexpr,
     save_bwd: cutlass.Constexpr,
     n_words: cutlass.Constexpr,
     word_bits: cutlass.Constexpr,
@@ -893,8 +881,6 @@ def _launch_sparse_rast_fwd(
             cdim,
             has_bg,
             has_mask,
-            bg_shared,
-            mask_shared,
             save_bwd,
             n_words,
             word_bits,
@@ -936,8 +922,6 @@ def _launch_sparse_rast_bwd(
     cdim: cutlass.Constexpr,
     has_bg: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
-    bg_shared: cutlass.Constexpr,
-    mask_shared: cutlass.Constexpr,
     n_words: cutlass.Constexpr,
     word_bits: cutlass.Constexpr,
 ):
@@ -990,8 +974,6 @@ def _launch_sparse_rast_bwd(
             cdim,
             has_bg,
             has_mask,
-            bg_shared,
-            mask_shared,
             n_words,
             word_bits,
         ).launch(grid=[n_at, 1, 1], block=[256, 1, 1], stream=stream)
@@ -1008,8 +990,6 @@ def _get_sparse_rast_fwd_call(
     cdim: int,
     has_bg: bool,
     has_mask: bool,
-    bg_shared: bool,
-    mask_shared: bool,
     save_bwd: bool,
     n_words: int,
     word_bits: int,
@@ -1036,8 +1016,6 @@ def _get_sparse_rast_fwd_call(
         cdim=cdim,
         has_bg=has_bg,
         has_mask=has_mask,
-        bg_shared=bg_shared,
-        mask_shared=mask_shared,
         save_bwd=save_bwd,
         n_words=n_words,
         word_bits=word_bits,
@@ -1056,8 +1034,6 @@ def _get_sparse_rast_bwd_call(
     cdim: int,
     has_bg: bool,
     has_mask: bool,
-    bg_shared: bool,
-    mask_shared: bool,
     n_words: int,
     word_bits: int,
 ):
@@ -1085,14 +1061,12 @@ def _get_sparse_rast_bwd_call(
         cdim=cdim,
         has_bg=has_bg,
         has_mask=has_mask,
-        bg_shared=bg_shared,
-        mask_shared=mask_shared,
         n_words=n_words,
         word_bits=word_bits,
     )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(12, 27)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(12, 25)))
 @vary_outputs
 def _sparse_rast_cute_op(
     m2d,
@@ -1118,8 +1092,6 @@ def _sparse_rast_cute_op(
     cdim: int,
     has_bg: bool,
     has_mask: bool,
-    bg_shared: bool,
-    mask_shared: bool,
     n_words: int,
     word_bits: int,
 ):
@@ -1134,8 +1106,6 @@ def _sparse_rast_cute_op(
         cdim,
         has_bg,
         has_mask,
-        bg_shared,
-        mask_shared,
         False,
         n_words,
         word_bits,
@@ -1170,8 +1140,6 @@ def _sparse_rast_cute_fwd(
     cdim,
     has_bg,
     has_mask,
-    bg_shared,
-    mask_shared,
     n_words,
     word_bits,
 ):
@@ -1186,8 +1154,6 @@ def _sparse_rast_cute_fwd(
         cdim,
         has_bg,
         has_mask,
-        bg_shared,
-        mask_shared,
         True,
         n_words,
         word_bits,
@@ -1225,8 +1191,6 @@ def _sparse_rast_cute_bwd(
     cdim,
     has_bg,
     has_mask,
-    bg_shared,
-    mask_shared,
     n_words,
     word_bits,
     res,
@@ -1246,8 +1210,6 @@ def _sparse_rast_cute_bwd(
         cdim,
         has_bg,
         has_mask,
-        bg_shared,
-        mask_shared,
         n_words,
         word_bits,
     )
@@ -1293,25 +1255,19 @@ def rasterize_to_pixels_sparse_cute(
     conics: Array,
     colors: Array,
     opacities: Array,
-    image_ids: Array,
     active_tiles: Array,
     tile_offsets: Array,
     flatten_ids: Array,
     tile_pixel_mask: Array,
     tile_pixel_cumsum: Array,
     pixel_map: Array,
-    image_width: int,
-    image_height: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
     backgrounds: Array | None = None,
     masks: Array | None = None,
-    packed: bool = False,
-    absgrad: bool = False,
 ) -> tuple[Array, Array]:
     """CuTe GPU differentiable sparse-pixel 3DGS rasterizer returning ([P, D], [P, 1])."""
-    del image_ids, image_width, image_height, absgrad
     P = int(pixel_map.shape[0])
     D = int(colors.shape[-1])
     AT = int(active_tiles.shape[0])
@@ -1337,41 +1293,22 @@ def rasterize_to_pixels_sparse_cute(
 
     has_bg = backgrounds is not None
     has_mask = masks is not None
-    bg_shared = False
-    mask_shared = False
-    if not packed and means2d.ndim >= 3:
-        batch_img_shape = means2d.shape[:-2]
-        n_imgs = int(math.prod(batch_img_shape))
-        bg_arg = (
-            jnp.zeros((1,), dtype=jnp.float32)
-            if not has_bg
-            else _normalize_backgrounds(
-                backgrounds, batch_img_shape, n_imgs, D, jnp.float32
-            ).reshape(-1)
+    batch_img_shape = means2d.shape[:-2]
+    n_imgs = int(math.prod(batch_img_shape))
+    bg_arg = (
+        jnp.zeros((1,), dtype=jnp.float32)
+        if not has_bg
+        else _normalize_backgrounds(backgrounds, batch_img_shape, n_imgs, D, jnp.float32).reshape(
+            -1
         )
-        msk_arg = (
-            jnp.zeros((1,), dtype=jnp.int8)
-            if not has_mask
-            else _normalize_tile_masks(
-                masks, batch_img_shape, n_imgs, int(tile_height), int(tile_width), jnp.int8
-            ).reshape(-1)
-        )
-    else:
-        if not has_bg:
-            bg_arg = jnp.zeros((1,), dtype=jnp.float32)
-        elif backgrounds.ndim == 1 or int(math.prod(backgrounds.shape[:-1])) == 1:
-            bg_shared = True
-            bg_arg = backgrounds.astype(jnp.float32).reshape(D)
-        else:
-            bg_arg = backgrounds.astype(jnp.float32).reshape(-1)
-
-        if not has_mask:
-            msk_arg = jnp.zeros((1,), dtype=jnp.int8)
-        elif masks.ndim == 2 or int(math.prod(masks.shape[:-2])) == 1:
-            mask_shared = True
-            msk_arg = masks.astype(jnp.int8).reshape(int(tile_height) * int(tile_width))
-        else:
-            msk_arg = masks.astype(jnp.int8).reshape(-1)
+    )
+    msk_arg = (
+        jnp.zeros((1,), dtype=jnp.int8)
+        if not has_mask
+        else _normalize_tile_masks(
+            masks, batch_img_shape, n_imgs, int(tile_height), int(tile_width), jnp.int8
+        ).reshape(-1)
+    )
 
     bg_elems = int(bg_arg.size) if has_bg else 1
     word_bits = 64 if tile_pixel_mask.dtype == jnp.uint64 else 32
@@ -1401,8 +1338,6 @@ def rasterize_to_pixels_sparse_cute(
         D,
         has_bg,
         has_mask,
-        bg_shared,
-        mask_shared,
         n_words,
         word_bits,
     )

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for exporter, PngCompression, color_correct, init_utils, utils, contrib.dynamic, trainer, viewer."""
+"""Tests for file formats, color correction, initialization, dynamic scenes, trainer, viewer."""
 
 from __future__ import annotations
 
@@ -11,70 +11,81 @@ import numpy as np
 import pytest
 from flax import nnx
 
+from splatax import Cameras, Gaussians, io
 from splatax._src.numerics import _quat_to_rotmat
-from splatax._src.ops.depth import depth_to_normal, depth_to_points
 from splatax.data import knn_scale_init, multi_frame_depth_unprojection
 from splatax.densify import DynamicStrategy
-from splatax.io import PngCompression, export_splats, load_ply_to_splats
 from splatax.io._png import _inverse_log_transform, _log_transform
 from splatax.metrics import color_correct_affine, color_correct_quadratic
 from splatax.nn import DeformationTable, DeformNetwork, HexPlaneField, hexplane_regularization
+from splatax.ops import depth_to_normals, depth_to_points
 from splatax.optim import SelectiveAdam
 from splatax.train import TrainConfig, Trainer, create_splats_from_points
 from splatax.viewer import SplatViewRenderer, initial_view, view_camera
 
 
-def test_exporter_and_load_ply_roundtrip(tmp_path):
-    N = 16
-    k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(90), 5)
-    means = jax.random.normal(k1, (N, 3), dtype=jnp.float32)
-    scales = jax.random.uniform(k2, (N, 3), minval=-3.0, maxval=-0.5, dtype=jnp.float32)
-    quats = jax.random.normal(k3, (N, 4), dtype=jnp.float32)
-    opacities = jax.random.uniform(k4, (N,), minval=0.0, maxval=2.0, dtype=jnp.float32)
-    sh0 = jax.random.normal(k5, (N, 1, 3), dtype=jnp.float32)
-    shN = jax.random.normal(k1, (N, 15, 3), dtype=jnp.float32) * 0.1
-
-    ply_path = tmp_path / "model.ply"
-    ply_bytes = export_splats(
-        means, scales, quats, opacities, sh0, shN, format="ply", save_to=str(ply_path)
+def _gaussians(n: int, seed: int) -> Gaussians:
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(seed), 5)
+    return Gaussians(
+        means=jax.random.normal(k1, (n, 3), dtype=jnp.float32),
+        quats=jax.random.normal(k3, (n, 4), dtype=jnp.float32),
+        log_scales=jax.random.uniform(k2, (n, 3), minval=-3.0, maxval=-0.5, dtype=jnp.float32),
+        logit_opacities=jax.random.uniform(k4, (n,), minval=0.0, maxval=2.0, dtype=jnp.float32),
+        sh0=jax.random.normal(k5, (n, 1, 3), dtype=jnp.float32),
+        shN=jax.random.normal(k1, (n, 15, 3), dtype=jnp.float32) * 0.1,
     )
-    assert len(ply_bytes) > 0 and ply_path.exists()
-
-    loaded = load_ply_to_splats(str(ply_path))
-    assert jnp.allclose(loaded["means"], means, atol=1e-6)
-    assert jnp.allclose(loaded["scales"], scales, atol=1e-6)
-    assert jnp.allclose(loaded["quats"], quats, atol=1e-6)
-    assert jnp.allclose(loaded["opacities"], opacities, atol=1e-6)
-    assert jnp.allclose(loaded["sh0"], sh0, atol=1e-6)
-    assert jnp.allclose(loaded["shN"], shN, atol=1e-6)
-
-    # Compressed PLY & .splat formats
-    cply = export_splats(means, scales, quats, opacities, sh0, shN, format="ply_compressed")
-    assert cply.startswith(b"ply\n")
-    splat_b = export_splats(means, scales, quats, opacities, sh0, shN, format="splat")
-    assert len(splat_b) == N * 32
 
 
-def test_png_compression_roundtrip(tmp_path):
-    N = 16  # 4x4 square
-    k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(91), 5)
-    splats = {
-        "means": jax.random.normal(k1, (N, 3), dtype=jnp.float32),
-        "scales": jax.random.uniform(k2, (N, 3), minval=-3.0, maxval=-1.0, dtype=jnp.float32),
-        "quats": jax.random.normal(k3, (N, 4), dtype=jnp.float32),
-        "opacities": jax.random.uniform(k4, (N,), minval=-1.0, maxval=2.0, dtype=jnp.float32),
-        "sh0": jax.random.normal(k5, (N, 1, 3), dtype=jnp.float32) * 0.5,
-        "shN": jax.random.normal(k1, (N, 15, 3), dtype=jnp.float32) * 0.1,
-        "extra": jnp.arange(N, dtype=jnp.float32),
-    }
-    comp = PngCompression(use_sort=True, verbose=False)
-    comp_dir = str(tmp_path / "compressed")
-    comp.compress(comp_dir, splats)
-    restored = comp.decompress(comp_dir)
-    assert set(restored.keys()) == set(splats.keys())
-    for k in splats:
-        assert restored[k].shape == splats[k].shape
-        assert jnp.all(jnp.isfinite(restored[k]))
+def test_ply_roundtrip_and_other_formats(tmp_path):
+    gaussians = _gaussians(16, seed=90)
+    path = tmp_path / "model.ply"
+    io.save(path, gaussians)
+    assert path.read_bytes() == io.to_bytes(gaussians)
+    loaded = io.load_ply(path)
+    for got, want in zip(jax.tree.leaves(loaded), jax.tree.leaves(gaussians), strict=True):
+        np.testing.assert_array_equal(got, want)
+
+    assert io.to_bytes(gaussians, "ply_compressed").startswith(b"ply\n")
+    assert len(io.to_bytes(gaussians, "splat")) == 16 * 32
+    with pytest.raises(ValueError, match="Unsupported format"):
+        io.to_bytes(gaussians, "obj")
+
+    # A Gaussian with a value that is not finite is left out.
+    broken = gaussians.replace(shN=gaussians.shN.at[3, 2, 1].set(jnp.nan))
+    io.save(path, broken)
+    kept = np.delete(np.arange(16), 3)
+    np.testing.assert_array_equal(io.load_ply(path).means, gaussians.means[kept])
+    batch = jax.tree.map(lambda x: x[None], gaussians)
+    with pytest.raises(ValueError, match="without batch dimensions"):
+        io.to_bytes(batch)
+
+
+def test_png_roundtrip(tmp_path):
+    gaussians = _gaussians(16, seed=91)
+    label = jnp.arange(16, dtype=jnp.float32)
+    io.save_png(tmp_path / "compressed", gaussians, extras={"label": label})
+    restored, extras = io.load_png(tmp_path / "compressed")
+    assert set(extras) == {"label"}
+    order = np.asarray(extras["label"], dtype=np.int64)
+    np.testing.assert_array_equal(np.sort(order), np.arange(16))
+    unit = gaussians.quats / jnp.linalg.norm(gaussians.quats, axis=-1, keepdims=True)
+    want = jax.tree.map(lambda x: x[order], gaussians.replace(quats=unit))
+    for name, atol in (
+        ("means", 1e-3),
+        ("quats", 5e-3),
+        ("log_scales", 1e-2),
+        ("logit_opacities", 1e-2),
+        ("sh0", 1e-2),
+        ("shN", 1e-2),
+    ):
+        np.testing.assert_allclose(getattr(restored, name), getattr(want, name), atol=atol)
+
+    # Without a square number, the most transparent Gaussians are left out.
+    with pytest.warns(UserWarning, match="not a square number"):
+        io.save_png(tmp_path / "nine", jax.tree.map(lambda x: x[:11], gaussians), sort=False)
+    restored, _ = io.load_png(tmp_path / "nine")
+    kept = np.argsort(-gaussians.logit_opacities[:11])[:9]
+    np.testing.assert_allclose(restored.means, gaussians.means[kept], atol=1e-3)
 
 
 def test_color_correct_quadratic_recovers_a_quadratic_change_at_image_size():
@@ -96,13 +107,14 @@ def test_color_correct_init_utils_and_utils():
     x = jnp.array([-10.0, -0.5, 0.0, 0.5, 10.0], dtype=jnp.float32)
     assert jnp.allclose(_inverse_log_transform(_log_transform(x)), x, atol=1e-5)
 
-    # depth_to_points & depth_to_normal
+    # depth_to_points & depth_to_normals
     K = jnp.array([[32.0, 0.0, 8.0], [0.0, 32.0, 8.0], [0.0, 0.0, 1.0]], dtype=jnp.float32)
     c2w = jnp.eye(4, dtype=jnp.float32)
-    depths = jnp.ones((16, 16, 1), dtype=jnp.float32) * 2.0
-    pts = depth_to_points(depths, c2w, K)
-    normals = depth_to_normal(depths, c2w, K)
-    assert pts.shape == (16, 16, 3) and normals.shape == (16, 16, 3)
+    depths = jnp.ones((1, 16, 16, 1), dtype=jnp.float32) * 2.0
+    cameras = Cameras(c2w[None], K[None], 16, 16)
+    pts = depth_to_points(depths, cameras)
+    normals = depth_to_normals(depths, cameras)
+    assert pts.shape == (1, 16, 16, 3) and normals.shape == (1, 16, 16, 3)
 
     # init_utils
     log_dists = knn_scale_init(pts.reshape(-1, 3), k=3)
@@ -235,7 +247,7 @@ def test_trainer_and_viewer_smoke(tmp_path):
 
     out_ply = tmp_path / "trained.ply"
     trainer.export(out_ply)
-    loaded = load_ply_to_splats(str(out_ply))
+    loaded = io.load_ply(out_ply)
 
     # Viewer renderer smoke test across all 3 visualization modes
     vr = SplatViewRenderer(loaded)

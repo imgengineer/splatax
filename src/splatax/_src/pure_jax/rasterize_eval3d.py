@@ -11,17 +11,8 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from ..cameras import (
-    CameraModel,
-    ExternalDistortionModelParameters,
-    FThetaCameraDistortionParameters,
-    RollingShutterType,
-    UnscentedTransformParameters,
-    create_camera_model,
-    viewmat_to_pose7,
-)
+from ..cameras import Cameras, create_camera_model, viewmat_to_pose7
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, MIN_ONE_MINUS_ALPHA, TRANSMITTANCE_THRESHOLD
-from ..lidar import RowOffsetStructuredSpinningLidarModelParametersExt
 from ..numerics import (
     _mask_nonfinite_rows,
     _normalize_backgrounds,
@@ -33,29 +24,15 @@ from ..vma import vary_like, vary_outputs, vma_bwd, vma_fwd
 from .rasterize import _composite_weights
 
 
-def _eval3d_rays(
-    viewmats: Array,
-    Ks: Array,
-    image_width: int,
-    image_height: int,
-    camera_model: CameraModel,
-    rays: Array | None,
-    radial_coeffs: Array | None,
-    tangential_coeffs: Array | None,
-    thin_prism_coeffs: Array | None,
-    ftheta_coeffs: FThetaCameraDistortionParameters | None,
-    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt | None,
-    external_distortion_coeffs: ExternalDistortionModelParameters | None,
-    rolling_shutter: RollingShutterType,
-    viewmats_rs: Array | None,
-) -> tuple[Array, Array, Array]:
+def _eval3d_rays(cameras: Cameras) -> tuple[Array, Array, Array]:
     """Return per-pixel world rays (ray_o [I,H,W,3], ray_d [I,H,W,3], valid [I,H,W])."""
+    viewmats, image_width, image_height = cameras.viewmats, cameras.width, cameras.height
     dtype = viewmats.dtype
     batch_c = viewmats.shape[:-2]
     n_imgs = int(math.prod(batch_c)) if batch_c else 1
-    if rays is not None:
+    if cameras.rays is not None:
         r = jnp.broadcast_to(
-            jnp.asarray(rays, dtype=dtype), (*batch_c, image_height, image_width, 6)
+            jnp.asarray(cameras.rays, dtype=dtype), (*batch_c, image_height, image_width, 6)
         ).reshape(n_imgs, image_height, image_width, 6)
         ray_o = r[..., :3]
         ray_d = _safe_normalize(r[..., 3:6])
@@ -67,43 +44,26 @@ def _eval3d_rays(
     row_g = jnp.broadcast_to(row_g, (n_imgs, image_height, image_width))
     col_g = jnp.broadcast_to(col_g, (n_imgs, image_height, image_width))
 
-    Ks_flat = Ks.reshape(n_imgs, 1, 1, 3, 3)
+    Ks_flat = cameras.Ks.reshape(n_imgs, 1, 1, 3, 3)
     pose0 = viewmat_to_pose7(viewmats.reshape(n_imgs, 4, 4))[:, None, None, :]
     pose1 = (
         None
-        if viewmats_rs is None
-        else viewmat_to_pose7(jnp.asarray(viewmats_rs, dtype=dtype).reshape(n_imgs, 4, 4))[
+        if cameras.viewmats_end is None
+        else viewmat_to_pose7(cameras.viewmats_end.astype(dtype).reshape(n_imgs, 4, 4))[
             :, None, None, :
         ]
     )
-    rad_f = (
-        None
-        if radial_coeffs is None
-        else jnp.asarray(radial_coeffs, dtype=dtype).reshape(n_imgs, 1, 1, -1)
-    )
-    tan_f = (
-        None
-        if tangential_coeffs is None
-        else jnp.asarray(tangential_coeffs, dtype=dtype).reshape(n_imgs, 1, 1, -1)
-    )
-    tp_f = (
-        None
-        if thin_prism_coeffs is None
-        else jnp.asarray(thin_prism_coeffs, dtype=dtype).reshape(n_imgs, 1, 1, -1)
-    )
+
+    def per_pixel(coeffs: Array | None) -> Array | None:
+        return None if coeffs is None else coeffs.astype(dtype).reshape(n_imgs, 1, 1, -1)
 
     cam = create_camera_model(
-        Ks_flat,
-        image_width,
-        image_height,
-        camera_model=camera_model,
-        radial_coeffs=rad_f,
-        tangential_coeffs=tan_f,
-        thin_prism_coeffs=tp_f,
-        ftheta_coeffs=ftheta_coeffs,
-        lidar_coeffs=lidar_coeffs,
-        external_distortion_coeffs=external_distortion_coeffs,
-        rolling_shutter=rolling_shutter,
+        cameras.replace(
+            Ks=Ks_flat,
+            radial_coeffs=per_pixel(cameras.radial_coeffs),
+            tangential_coeffs=per_pixel(cameras.tangential_coeffs),
+            thin_prism_coeffs=per_pixel(cameras.thin_prism_coeffs),
+        )
     )
     return cam.element_to_world_ray_shutter_pose(col_g, row_g, pose0, pose1)
 
@@ -143,44 +103,46 @@ def _eval3d_splat_response(
     return alpha, hit_dist, n, valid
 
 
+def _pixel_tiles(cameras: Cameras, tile_size: int, columns: int) -> Array:
+    """``int32`` index ``[H, W]`` of the tile of each pixel."""
+    if cameras.lidar is None:
+        rows = jnp.arange(cameras.height, dtype=jnp.int32) // tile_size
+        return rows[:, None] * columns + jnp.arange(cameras.width, dtype=jnp.int32) // tile_size
+    tiling = cameras.lidar.tiling
+    elements = tiling.tiles_to_elements_map
+    tile_of_element = jnp.repeat(
+        jnp.arange(tiling.n_bins_elevation * tiling.n_bins_azimuth, dtype=jnp.int32),
+        tiling.tiles_pack_info[:, 1],
+        total_repeat_length=elements.shape[0],
+    )
+    tiles = jnp.zeros((cameras.height, cameras.width), dtype=jnp.int32)
+    return tiles.at[elements[:, 1], elements[:, 0]].set(tile_of_element)
+
+
 def _rasterize_to_pixels_eval3d_extra(
     means: Array,  # [..., N, 3]
     quats: Array,  # [..., N, 4]
     scales: Array,  # [..., N, 3]
     colors: Array,  # [..., C, N, D]
     opacities: Array,  # [..., C, N]
-    viewmats: Array,  # [..., C, 4, 4]
-    Ks: Array,  # [..., C, 3, 3]
-    image_width: int,
-    image_height: int,
+    cameras: Cameras,  # viewmats [..., C, 4, 4], Ks [..., C, 3, 3]
     tile_size: int,
     isect_offsets: Array,  # [..., C, TH, TW] int64
     flatten_ids: Array,  # [n_isects] int32
     backgrounds: Array | None = None,
     masks: Array | None = None,
-    camera_model: CameraModel = "pinhole",
-    ut_params: UnscentedTransformParameters | None = None,
-    rays: Array | None = None,
-    radial_coeffs: Array | None = None,
-    tangential_coeffs: Array | None = None,
-    thin_prism_coeffs: Array | None = None,
-    ftheta_coeffs: FThetaCameraDistortionParameters | None = None,
-    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt | None = None,
-    external_distortion_coeffs: ExternalDistortionModelParameters | None = None,
-    rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
-    viewmats_rs: Array | None = None,
+    *,
     return_sample_counts: bool = False,
     use_hit_distance: bool = False,
     return_normals: bool = False,
     return_last_ids: bool = True,
-    unsafe_masked_tile_outputs: bool = False,
 ) -> tuple[Array, Array, Array | None, Array | None, Array | None]:
     """Differentiable Eval3D world-space ray-Gaussian rasterizer."""
-    del ut_params, unsafe_masked_tile_outputs
+    image_width, image_height = cameras.width, cameras.height
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = means.shape[-2]
-    C = viewmats.shape[-3]
+    C = cameras.num_cameras
     n_imgs = B * C
     TH, TW = isect_offsets.shape[-2], isect_offsets.shape[-1]
     D = colors.shape[-1]
@@ -206,22 +168,7 @@ def _rasterize_to_pixels_eval3d_extra(
             jnp.zeros((*out_shape, 3), dtype=dtype) if return_normals else None,
         )
 
-    ray_o, ray_d, ray_valid = _eval3d_rays(
-        viewmats,
-        Ks,
-        image_width,
-        image_height,
-        camera_model,
-        rays,
-        radial_coeffs,
-        tangential_coeffs,
-        thin_prism_coeffs,
-        ftheta_coeffs,
-        lidar_coeffs,
-        external_distortion_coeffs,
-        rolling_shutter,
-        viewmats_rs,
-    )
+    ray_o, ray_d, ray_valid = _eval3d_rays(cameras)
 
     # A Gaussian that is not finite is in no tile, but the padding reads Gaussian 0.
     finite, means_bn, quats_bn, scales_bn = _mask_nonfinite_rows(
@@ -243,8 +190,11 @@ def _rasterize_to_pixels_eval3d_extra(
 
     has_mask = masks_3d is not None
     masks_arg = jnp.zeros((1,), dtype=jnp.bool_) if not has_mask else masks_3d
+    pixel_tiles = _pixel_tiles(cameras, tile_size, TW)
 
-    def _run_fwd(m_bn, q_bn, s_bn, col_in, opa_in, bg, off_a, fid_a, ro_a, rd_a, rv_a, msk_a):
+    def _run_fwd(
+        m_bn, q_bn, s_bn, col_in, opa_in, bg, off_a, fid_a, ro_a, rd_a, rv_a, msk_a, tile_a
+    ):
         # Flatten geometry per (I, N) via batch index lookup b = img_id // C
         offsets_flat = off_a.reshape(n_imgs * TH * TW)
         ends_flat = jnp.concatenate([offsets_flat[1:], jnp.array([n_isects], dtype=jnp.int32)])
@@ -252,33 +202,10 @@ def _rasterize_to_pixels_eval3d_extra(
         safe_opa = jnp.concatenate([opa_in, jnp.zeros((1,), dtype=dtype)], axis=0)
         safe_fids = jnp.concatenate([fid_a, jnp.array([n_imgs * N], dtype=jnp.int32)])
 
-        # For lidar tiling, map (py, px) to its tile_id; for cameras, py//T, px//T.
-        if camera_model == "lidar" and lidar_coeffs is not None:
-            # Build pixel -> tile_id map from tiles_pack_info / tiles_to_elements_map
-            tiling = lidar_coeffs.tiling
-            n_tiles_img = tiling.n_bins_elevation * tiling.n_bins_azimuth
-            pix_tile = jnp.zeros((image_height, image_width), dtype=jnp.int32)
-            pack = tiling.tiles_pack_info
-            t2e = tiling.tiles_to_elements_map
-            # Vectorized scatter from tile pack info
-            tile_of_elem = jnp.repeat(
-                jnp.arange(n_tiles_img, dtype=jnp.int32),
-                pack[:, 1],
-                total_repeat_length=t2e.shape[0],
-            )
-            pix_tile = pix_tile.at[t2e[:, 1], t2e[:, 0]].set(tile_of_elem)
-        else:
-            pix_tile = None
-
         def render_pixel(img_id, py, px):
-            if pix_tile is not None:
-                local_tile = pix_tile[py, px]
-                ty = local_tile // TW
-                tx = local_tile % TW
-            else:
-                ty = py // tile_size
-                tx = px // tile_size
-                local_tile = ty * TW + tx
+            local_tile = tile_a[py, px]
+            ty = local_tile // TW
+            tx = local_tile % TW
             tile_idx = img_id * (TH * TW) + local_tile
             enabled = (True if not has_mask else msk_a[img_id, ty, tx]) & rv_a[img_id, py, px]
             start = offsets_flat[tile_idx]
@@ -347,32 +274,13 @@ def _rasterize_to_pixels_eval3d_extra(
 
     @jax.custom_vjp
     @vary_outputs
-    def _eval3d_diff(m_bn, q_bn, s_bn, col_in, opa_in, bg, off_a, fid_a, ro_a, rd_a, rv_a, msk_a):
-        rgb, alpha, norm, _, last_local, cnt = _run_fwd(
-            m_bn, q_bn, s_bn, col_in, opa_in, bg, off_a, fid_a, ro_a, rd_a, rv_a, msk_a
-        )
+    def _eval3d_diff(*args):
+        rgb, alpha, norm, _, last_local, cnt = _run_fwd(*args)
         return rgb, alpha[..., None], norm, last_local, cnt
 
-    def _fwd(m_bn, q_bn, s_bn, col_in, opa_in, bg, off_a, fid_a, ro_a, rd_a, rv_a, msk_a):
-        rgb, alpha, norm, final_T, last_local, cnt = _run_fwd(
-            m_bn, q_bn, s_bn, col_in, opa_in, bg, off_a, fid_a, ro_a, rd_a, rv_a, msk_a
-        )
-        return (rgb, alpha[..., None], norm, last_local, cnt), (
-            m_bn,
-            q_bn,
-            s_bn,
-            col_in,
-            opa_in,
-            bg,
-            off_a,
-            fid_a,
-            ro_a,
-            rd_a,
-            rv_a,
-            msk_a,
-            final_T,
-            last_local,
-        )
+    def _fwd(*args):
+        rgb, alpha, norm, final_T, last_local, cnt = _run_fwd(*args)
+        return (rgb, alpha[..., None], norm, last_local, cnt), (*args, final_T, last_local)
 
     def _bwd(res, cotangents):
         (
@@ -388,6 +296,7 @@ def _rasterize_to_pixels_eval3d_extra(
             rd_a,
             rv_a,
             msk_a,
+            tile_a,
             final_T,
             last_local,
         ) = res
@@ -396,30 +305,8 @@ def _rasterize_to_pixels_eval3d_extra(
         safe_opa = jnp.concatenate([opa_in, jnp.zeros((1,), dtype=dtype)], axis=0)
         safe_fids = jnp.concatenate([fid_a, jnp.array([n_imgs * N], dtype=jnp.int32)])
 
-        if camera_model == "lidar" and lidar_coeffs is not None:
-            tiling = lidar_coeffs.tiling
-            n_tiles_img = tiling.n_bins_elevation * tiling.n_bins_azimuth
-            pack = tiling.tiles_pack_info
-            t2e = tiling.tiles_to_elements_map
-            tile_of_elem = jnp.repeat(
-                jnp.arange(n_tiles_img, dtype=jnp.int32),
-                pack[:, 1],
-                total_repeat_length=t2e.shape[0],
-            )
-            pix_tile = (
-                jnp.zeros((image_height, image_width), dtype=jnp.int32)
-                .at[t2e[:, 1], t2e[:, 0]]
-                .set(tile_of_elem)
-            )
-            ty_grid = pix_tile // TW
-            tx_grid = pix_tile % TW
-        else:
-            ys = jnp.arange(image_height, dtype=jnp.int32)
-            xs = jnp.arange(image_width, dtype=jnp.int32)
-            py_grid, px_grid = jnp.meshgrid(ys, xs, indexing="ij")
-            ty_grid = py_grid // tile_size
-            tx_grid = px_grid // tile_size
-
+        ty_grid = tile_a // TW
+        tx_grid = tile_a % TW
         pix_starts = off_a[:, ty_grid, tx_grid]
         pix_enabled = rv_a if not has_mask else (msk_a[:, ty_grid, tx_grid] & rv_a)
         pix_last_abs = jnp.where(
@@ -543,6 +430,7 @@ def _rasterize_to_pixels_eval3d_extra(
             vrd,
             None,
             None,
+            None,
         )
 
     _eval3d_diff.defvjp(vma_fwd(_fwd), vma_bwd(_bwd))
@@ -559,6 +447,7 @@ def _rasterize_to_pixels_eval3d_extra(
         ray_d,
         ray_valid,
         masks_arg,
+        pixel_tiles,
     )
     return (
         rgb.reshape(*out_shape, D),

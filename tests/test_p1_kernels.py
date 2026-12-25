@@ -5,60 +5,30 @@
 
 from __future__ import annotations
 
-import contextlib
-import os
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from _pallas_helpers import _backend_env as use_backend
+from splatax import ActivatedGaussians, RenderConfig, ops, render
 from splatax._src.backend import cute_available
-from splatax._src.cameras import (
-    BivariateWindshieldModelParameters,
-    ExternalDistortionReferencePolynomial,
-    FThetaCameraDistortionParameters,
-    FThetaPolynomialType,
-    RollingShutterType,
-    UnscentedTransformParameters,
-    make_identity_horizontal_poly,
-    make_identity_vertical_poly,
-)
-from splatax._src.lidar import (
-    RowOffsetStructuredSpinningLidarModelParameters,
-    RowOffsetStructuredSpinningLidarModelParametersExt,
-    SpinningDirection,
-    compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
-    compute_tiling as compute_lidar_tiling,
-)
 from splatax._src.numerics import _quat_to_rotmat
-from splatax._src.ops.intersection import (
-    encode_tile_offsets,
-    intersect_tiles,
-    intersect_tiles_lidar,
+from splatax.cameras import (
+    Cameras,
+    FThetaLens,
+    FThetaPolynomialType,
+    ShutterType,
+    SpinningDirection,
+    SpinningLidar,
+    WindshieldDistortion,
 )
-from splatax._src.ops.projection import project_3dgut
-from splatax._src.ops.rasterization import rasterize_3dgut_extra
-from splatax._src.rendering.gaussians_3d import rasterization
 
 pytestmark = [
     pytest.mark.gpu,
     pytest.mark.cute,
     pytest.mark.skipif(not cute_available(), reason="CuTe GPU backend required"),
 ]
-
-
-@contextlib.contextmanager
-def use_backend(name: str):
-    prev = os.environ.get("SPLATAX_BACKEND")
-    os.environ["SPLATAX_BACKEND"] = name
-    try:
-        yield
-    finally:
-        if prev is None:
-            os.environ.pop("SPLATAX_BACKEND", None)
-        else:
-            os.environ["SPLATAX_BACKEND"] = prev
 
 
 def _make_scene(seed: int = 0, B: int = 1, C: int = 2, N: int = 24, W: int = 32, H: int = 24):
@@ -110,120 +80,83 @@ def _make_se3_viewmat(rotvec: jax.Array, trans: jax.Array) -> jax.Array:
     return jnp.concatenate([top, bot], axis=0)
 
 
-def _make_lidar_model() -> RowOffsetStructuredSpinningLidarModelParametersExt:
-    row_elevations = np.linspace(np.deg2rad(15.0), np.deg2rad(-15.0), 12, dtype=np.float32)
-    col_azimuths = np.linspace(np.pi - 0.1, -np.pi + 0.1, 32, dtype=np.float32)
-    row_az_offsets = np.linspace(-0.015, 0.015, 12, dtype=np.float32)
-    params = RowOffsetStructuredSpinningLidarModelParameters(
-        row_elevations_rad=jnp.asarray(row_elevations),
-        column_azimuths_rad=jnp.asarray(col_azimuths),
-        row_azimuth_offsets_rad=jnp.asarray(row_az_offsets),
+def _make_lidar() -> SpinningLidar:
+    return SpinningLidar.create(
+        row_elevations_rad=np.linspace(np.deg2rad(15.0), np.deg2rad(-15.0), 12, dtype=np.float32),
+        column_azimuths_rad=np.linspace(np.pi - 0.1, -np.pi + 0.1, 32, dtype=np.float32),
+        row_azimuth_offsets_rad=np.linspace(-0.015, 0.015, 12, dtype=np.float32),
         spinning_direction=SpinningDirection.CLOCKWISE,
-        spinning_frequency_hz=10.0,
-    )
-    return RowOffsetStructuredSpinningLidarModelParametersExt(
-        params=params,
-        angles_to_columns_map=compute_lidar_angles_to_columns_map(params),
-        tiling=compute_lidar_tiling(params),
     )
 
 
-def _assert_ut_proj_parity(kwargs: dict, *, atol_xy: float = 2e-3, atol_z: float = 2e-3):
+def _assert_ut_proj_parity(
+    means, quats, scales, opacities, cameras, *, atol_xy=2e-3, atol_z=2e-3, **settings
+):
+    args = means, quats, scales, cameras
     with use_backend("jax"):
-        ref = project_3dgut(**kwargs)
+        ref = ops.project_3dgut(*args, opacities=opacities, **settings)
     with use_backend("cute"):
-        got = project_3dgut(**kwargs)
-    ref_rad, ref_xy, ref_dep, ref_con, ref_comp = ref
-    got_rad, got_xy, got_dep, got_con, got_comp = got
-
-    ref_vis = np.asarray((ref_rad[..., 0] > 0) & (ref_rad[..., 1] > 0))
-    got_vis = np.asarray((got_rad[..., 0] > 0) & (got_rad[..., 1] > 0))
-    assert np.array_equal(got_vis, ref_vis), f"Visibility mismatch: {got_vis ^ ref_vis}"
-    assert np.any(ref_vis), "Expected at least one visible Gaussian in parity test"
-
-    np.testing.assert_allclose(
-        np.asarray(got_rad)[ref_vis], np.asarray(ref_rad)[ref_vis], atol=1, rtol=0
-    )
-    np.testing.assert_allclose(
-        np.asarray(got_xy)[ref_vis], np.asarray(ref_xy)[ref_vis], atol=atol_xy, rtol=1e-3
-    )
-    np.testing.assert_allclose(
-        np.asarray(got_dep)[ref_vis], np.asarray(ref_dep)[ref_vis], atol=atol_z, rtol=1e-3
-    )
-    np.testing.assert_allclose(
-        np.asarray(got_con)[ref_vis], np.asarray(ref_con)[ref_vis], atol=5e-3, rtol=5e-3
-    )
-    if ref_comp is not None:
-        np.testing.assert_allclose(
-            np.asarray(got_comp)[ref_vis], np.asarray(ref_comp)[ref_vis], atol=1e-4, rtol=1e-3
-        )
+        got = ops.project_3dgut(*args, opacities=opacities, **settings)
+    visible = np.all(np.asarray(ref.radii) > 0, axis=-1)
+    np.testing.assert_array_equal(np.all(np.asarray(got.radii) > 0, axis=-1), visible)
+    assert np.any(visible), "Expected at least one visible Gaussian in parity test"
+    for name, atol, rtol in (
+        ("radii", 1, 0),
+        ("means2d", atol_xy, 1e-3),
+        ("depths", atol_z, 1e-3),
+        ("conics", 5e-3, 5e-3),
+    ):
+        a, b = (np.asarray(getattr(p, name))[visible] for p in (got, ref))
+        np.testing.assert_allclose(a, b, atol=atol, rtol=rtol, err_msg=name)
 
 
 @pytest.mark.parametrize(
     "camera_model", ["pinhole", "pinhole_distorted", "ortho", "fisheye", "ftheta_p2a", "ftheta_a2p"]
 )
-@pytest.mark.parametrize("global_z_order", [True, False])
-def test_ut_projection_cute_parity_all_cameras(camera_model: str, global_z_order: bool):
+@pytest.mark.parametrize("depth_order", ["z", "distance"])
+def test_ut_projection_cute_parity_all_cameras(camera_model: str, depth_order: str):
     W, H = 64, 48
     means, quats, scales, opacities, _, viewmats, Ks = _make_scene(seed=7, B=2, C=2, N=32, W=W, H=H)
-    kwargs = dict(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        viewmats=viewmats,
-        Ks=Ks,
-        width=W,
-        height=H,
-        global_z_order=global_z_order,
-        ut_params=UnscentedTransformParameters(),
-    )
-    if camera_model == "pinhole":
-        kwargs["camera_model"] = "pinhole"
-    elif camera_model == "pinhole_distorted":
-        kwargs["camera_model"] = "pinhole"
-        kwargs["radial_coeffs"] = jnp.broadcast_to(
-            jnp.array([-0.08, 0.02, -0.005, 0.01, -0.003, 0.001], dtype=jnp.float32), (2, 2, 6)
-        )
-        kwargs["tangential_coeffs"] = jnp.broadcast_to(
-            jnp.array([0.003, -0.002], dtype=jnp.float32), (2, 2, 2)
-        )
-        kwargs["thin_prism_coeffs"] = jnp.broadcast_to(
-            jnp.array([0.001, -0.001, 0.0005, -0.0005], dtype=jnp.float32), (2, 2, 4)
-        )
-    elif camera_model == "ortho":
-        kwargs["camera_model"] = "ortho"
-        # Ortho projection does not divide by z; scale focal length to map [-0.7, 0.7] into viewport
-        K_ortho = np.array(
-            [[W * 0.32, 0.0, W * 0.5], [0.0, H * 0.32, H * 0.5], [0.0, 0.0, 1.0]],
-            dtype=np.float32,
-        )
-        kwargs["Ks"] = jnp.broadcast_to(jnp.asarray(K_ortho), (2, 2, 3, 3)).copy()
-    elif camera_model == "fisheye":
-        kwargs["camera_model"] = "fisheye"
-        kwargs["radial_coeffs"] = jnp.broadcast_to(
-            jnp.array([0.05, -0.02, 0.004, -0.001], dtype=jnp.float32), (2, 2, 4)
-        )
-    elif camera_model == "ftheta_p2a":
-        kwargs["camera_model"] = "ftheta"
-        kwargs["ftheta_coeffs"] = FThetaCameraDistortionParameters(
-            reference_poly=FThetaPolynomialType.PIXELDIST_TO_ANGLE,
-            pixeldist_to_angle_poly=[0.0, 1.0 / 50.0, 0.0, 1e-6, 0.0, 0.0],
-            angle_to_pixeldist_poly=[0.0, 50.0, 0.0, -50.0 * 1e-6 * 2500.0, 0.0, 0.0],
-            max_angle=1.3,
-            linear_cde=[1.02, 0.01, -0.01],
-        )
-    elif camera_model == "ftheta_a2p":
-        kwargs["camera_model"] = "ftheta"
-        kwargs["ftheta_coeffs"] = FThetaCameraDistortionParameters(
-            reference_poly=FThetaPolynomialType.ANGLE_TO_PIXELDIST,
-            pixeldist_to_angle_poly=[0.0, 1.0 / 50.0, 0.0, 0.0, 0.0, 0.0],
-            angle_to_pixeldist_poly=[0.0, 50.0, 0.0, -3.5, 0.0, 0.2],
-            max_angle=1.3,
-            linear_cde=[0.98, -0.01, 0.02],
-        )
 
-    _assert_ut_proj_parity(kwargs)
+    def of_all(*coeffs: float) -> jax.Array:
+        return jnp.broadcast_to(jnp.array(coeffs, dtype=jnp.float32), (2, 2, len(coeffs)))
+
+    # The ortho projection does not divide by z: scale it so that [-0.7, 0.7] fits into the view.
+    K_ortho = np.array(
+        [[W * 0.32, 0.0, W * 0.5], [0.0, H * 0.32, H * 0.5], [0.0, 0.0, 1.0]], dtype=np.float32
+    )
+    lens = {
+        "pinhole": {},
+        "pinhole_distorted": {
+            "radial_coeffs": of_all(-0.08, 0.02, -0.005, 0.01, -0.003, 0.001),
+            "tangential_coeffs": of_all(0.003, -0.002),
+            "thin_prism_coeffs": of_all(0.001, -0.001, 0.0005, -0.0005),
+        },
+        "ortho": {"model": "ortho", "Ks": jnp.broadcast_to(K_ortho, (2, 2, 3, 3))},
+        "fisheye": {"model": "fisheye", "radial_coeffs": of_all(0.05, -0.02, 0.004, -0.001)},
+        "ftheta_p2a": {
+            "model": "ftheta",
+            "ftheta": FThetaLens(
+                reference_poly=FThetaPolynomialType.PIXELDIST_TO_ANGLE,
+                pixeldist_to_angle_poly=(0.0, 1.0 / 50.0, 0.0, 1e-6, 0.0, 0.0),
+                angle_to_pixeldist_poly=(0.0, 50.0, 0.0, -50.0 * 1e-6 * 2500.0, 0.0, 0.0),
+                max_angle=1.3,
+                linear_cde=(1.02, 0.01, -0.01),
+            ),
+        },
+        "ftheta_a2p": {
+            "model": "ftheta",
+            "ftheta": FThetaLens(
+                reference_poly=FThetaPolynomialType.ANGLE_TO_PIXELDIST,
+                pixeldist_to_angle_poly=(0.0, 1.0 / 50.0, 0.0, 0.0, 0.0, 0.0),
+                angle_to_pixeldist_poly=(0.0, 50.0, 0.0, -3.5, 0.0, 0.2),
+                max_angle=1.3,
+                linear_cde=(0.98, -0.01, 0.02),
+            ),
+        },
+    }[camera_model]
+    cameras = Cameras(viewmats, Ks, W, H).replace(**lens)
+    _assert_ut_proj_parity(means, quats, scales, opacities, cameras, depth_order=depth_order)
 
 
 def test_ut_projection_fisheye_jit_no_host_sync():
@@ -232,37 +165,19 @@ def test_ut_projection_fisheye_jit_no_host_sync():
     means, quats, scales, opacities, _, viewmats, Ks = _make_scene(seed=9, B=1, C=1, N=16, W=W, H=H)
     rad = jnp.array([[[-0.08, 0.01, -0.002, 0.0005]]], dtype=jnp.float32)
 
-    @jax.jit
-    def _proj(m, q, s, o, vm, k, r):
-        return project_3dgut(m, q, s, o, vm, k, W, H, camera_model="fisheye", radial_coeffs=r)
-
+    cameras = Cameras(viewmats, Ks, W, H, model="fisheye", radial_coeffs=rad)
+    project = jax.jit(lambda *a: ops.project_3dgut(*a[:4], opacities=a[4]))
     with use_backend("jax"):
-        ref = _proj(means, quats, scales, opacities, viewmats, Ks, rad)
+        ref = project(means, quats, scales, cameras, opacities)
+    project.clear_cache()
     with use_backend("cute"):
-        got = _proj(means, quats, scales, opacities, viewmats, Ks, rad)
-    np.testing.assert_allclose(np.asarray(got[1]), np.asarray(ref[1]), atol=2e-3, rtol=1e-3)
-    np.testing.assert_allclose(np.asarray(got[2]), np.asarray(ref[2]), atol=2e-3, rtol=1e-3)
+        got = project(means, quats, scales, cameras, opacities)
+    np.testing.assert_allclose(got.means2d, ref.means2d, atol=2e-3, rtol=1e-3)
+    np.testing.assert_allclose(got.depths, ref.depths, atol=2e-3, rtol=1e-3)
 
 
-@pytest.mark.parametrize(
-    "rs",
-    [
-        RollingShutterType.ROLLING_TOP_TO_BOTTOM,
-        RollingShutterType.ROLLING_LEFT_TO_RIGHT,
-        RollingShutterType.ROLLING_BOTTOM_TO_TOP,
-        RollingShutterType.ROLLING_RIGHT_TO_LEFT,
-    ],
-)
-@pytest.mark.parametrize(
-    "ext_ref",
-    [
-        ExternalDistortionReferencePolynomial.FORWARD,
-        ExternalDistortionReferencePolynomial.BACKWARD,
-    ],
-)
-def test_ut_projection_rolling_shutter_and_windshield_cute_parity(
-    rs: RollingShutterType, ext_ref: ExternalDistortionReferencePolynomial
-):
+@pytest.mark.parametrize("shutter", [s for s in ShutterType if s != ShutterType.GLOBAL])
+def test_ut_projection_rolling_shutter_and_windshield_cute_parity(shutter: ShutterType):
     W, H = 64, 48
     means, quats, scales, opacities, _, viewmats, Ks = _make_scene(
         seed=11, B=1, C=2, N=28, W=W, H=H
@@ -278,38 +193,22 @@ def test_ut_projection_rolling_shutter_and_windshield_cute_parity(
     )
     viewmats_rs = viewmats_rs.at[..., 0, 3].add(0.08)
 
-    h_poly = make_identity_horizontal_poly(2).at[2].set(0.03)
-    v_poly = make_identity_vertical_poly(2).at[4].set(-0.02)
-    h_inv = make_identity_horizontal_poly(2).at[2].set(-0.03)
-    v_inv = make_identity_vertical_poly(2).at[4].set(0.02)
-    ext = BivariateWindshieldModelParameters(
-        horizontal_poly=h_poly,
-        vertical_poly=v_poly,
-        horizontal_poly_inverse=h_inv,
-        vertical_poly_inverse=v_inv,
-        reference_poly=ext_ref,
+    # Coefficients of 1, x, x^2, y, x y, y^2. The identity is x for the first and y for the second.
+    windshield = WindshieldDistortion(
+        horizontal_poly=jnp.array([0.0, 1.0, 0.03, 0.0, 0.0, 0.0]),
+        vertical_poly=jnp.array([0.0, 0.0, 0.0, 1.0, -0.02, 0.0]),
+        horizontal_poly_inverse=jnp.array([0.0, 1.0, -0.03, 0.0, 0.0, 0.0]),
+        vertical_poly_inverse=jnp.array([0.0, 0.0, 0.0, 1.0, 0.02, 0.0]),
     )
-    kwargs = dict(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        viewmats=viewmats,
-        Ks=Ks,
-        width=W,
-        height=H,
-        camera_model="pinhole",
-        rolling_shutter=rs,
-        viewmats_rs=viewmats_rs,
-        external_distortion_coeffs=ext,
+    cameras = Cameras(
+        viewmats, Ks, W, H, shutter=shutter, viewmats_end=viewmats_rs, windshield=windshield
     )
-    _assert_ut_proj_parity(kwargs, atol_xy=3e-3, atol_z=3e-3)
+    _assert_ut_proj_parity(means, quats, scales, opacities, cameras, atol_xy=3e-3, atol_z=3e-3)
 
 
 def test_lidar_ut_isect_and_eval3d_cute_vs_jax_parity_and_grads():
     """Verify LiDAR UT projection, angular tiling isect, and Eval3D fwd+bwd CuTe vs Pure JAX."""
-    lidar = _make_lidar_model()
-    W, H = lidar.n_columns, lidar.n_rows
+    lidar = _make_lidar()
     key = jax.random.PRNGKey(21)
     k1, k2, k3, k4, k5 = jax.random.split(key, 5)
     N = 40
@@ -331,98 +230,52 @@ def test_lidar_ut_isect_and_eval3d_cute_vs_jax_parity_and_grads():
 
     rotvec = jnp.array([0.05, -0.03, 0.08], dtype=jnp.float32)
     trans = jnp.array([0.1, -0.15, 0.05], dtype=jnp.float32)
-    viewmats = _make_se3_viewmat(rotvec, trans)[None]
-    Ks = jnp.eye(3, dtype=jnp.float32)[None]
+    cameras = Cameras.from_lidar(_make_se3_viewmat(rotvec, trans)[None], lidar)
 
-    # 1. UT projection parity for lidar
-    _assert_ut_proj_parity(
-        dict(
-            means=means,
-            quats=quats,
-            scales=scales,
-            opacities=opacities,
-            viewmats=viewmats,
-            Ks=Ks,
-            width=W,
-            height=H,
-            camera_model="lidar",
-            lidar_coeffs=lidar,
-        ),
-        atol_xy=5e-3,
-        atol_z=5e-3,
-    )
+    # 1. UT projection
+    _assert_ut_proj_parity(means, quats, scales, opacities, cameras, atol_xy=5e-3, atol_z=5e-3)
 
-    # 2. Angular tiling intersection parity (including fixed max_isects under jit)
+    # 2. Tiles of angles, also with a fixed number of intersections under jit
     with use_backend("jax"):
-        rad_ref, xy_ref, dep_ref, _, _ = project_3dgut(
-            means,
-            quats,
-            scales,
-            opacities,
-            viewmats,
-            Ks,
-            W,
-            H,
-            camera_model="lidar",
-            lidar_coeffs=lidar,
-        )
-        tpg_ref, isect_ids_ref, fids_ref = intersect_tiles_lidar(lidar, xy_ref, rad_ref, dep_ref)
-        off_ref = encode_tile_offsets(
-            isect_ids_ref, 1, lidar.tiling.n_bins_azimuth, lidar.tiling.n_bins_elevation
-        )
-
+        p = ops.project_3dgut(means, quats, scales, cameras, opacities=opacities)
+        args = p.means2d, p.radii, p.depths, cameras.width, cameras.height
+        tiles = ops.intersect_tiles(*args, lidar=lidar)
     with use_backend("cute"):
-        tpg_cute, isect_ids_cute, fids_cute = intersect_tiles_lidar(lidar, xy_ref, rad_ref, dep_ref)
-        off_cute = encode_tile_offsets(
-            isect_ids_cute, 1, lidar.tiling.n_bins_azimuth, lidar.tiling.n_bins_elevation
-        )
+        got = ops.intersect_tiles(*args, lidar=lidar)
+        fixed = jax.jit(
+            lambda *a: ops.intersect_tiles(*a, *args[3:], lidar=lidar, max_intersections=2048)
+        )(*args[:3])
+    n_pairs = int(tiles.num_pairs)
+    for other in (got, fixed):
+        np.testing.assert_array_equal(other.counts, tiles.counts)
+        np.testing.assert_array_equal(other.offsets, tiles.offsets)
+        np.testing.assert_array_equal(other.gaussian_ids[:n_pairs], tiles.gaussian_ids[:n_pairs])
+    assert np.all(np.asarray(fixed.gaussian_ids)[n_pairs:] == -1)
 
-    np.testing.assert_array_equal(np.asarray(tpg_cute), np.asarray(tpg_ref))
-    np.testing.assert_array_equal(np.asarray(off_cute), np.asarray(off_ref))
-    np.testing.assert_array_equal(np.asarray(fids_cute), np.asarray(fids_ref))
-
-    # Fixed max_isects under @jax.jit
-    @jax.jit
-    def _jit_isect(xy, rad, dep):
-        return intersect_tiles_lidar(lidar, xy, rad, dep, max_isects=2048)
-
-    with use_backend("cute"):
-        tpg_jit, _ids_jit, fids_jit = _jit_isect(xy_ref, rad_ref, dep_ref)
-    n_real = int(fids_ref.shape[0])
-    np.testing.assert_array_equal(np.asarray(tpg_jit), np.asarray(tpg_ref))
-    np.testing.assert_array_equal(np.asarray(fids_jit)[:n_real], np.asarray(fids_ref))
-    assert np.all(np.asarray(fids_jit)[n_real:] == -1)
-
-    # 3. Eval3D LiDAR forward + backward (including SE(3) camera pose grads!)
+    # 3. Images and gradients, also with respect to the pose of the sensor
     def _lidar_loss(m, q, s, col, op, b, rv, tr):
-        vm = _make_se3_viewmat(rv, tr)[None]
-        rgb, alpha, last_id, cnt, norm = rasterize_3dgut_extra(
+        moved = Cameras.from_lidar(_make_se3_viewmat(rv, tr)[None], lidar)
+        out = ops.rasterize_3dgut(
             m,
             q,
             s,
             col,
             op[None],
-            vm,
-            Ks,
-            W,
-            H,
-            16,
-            off_ref,
-            fids_ref,
-            backgrounds=b,
-            camera_model="lidar",
-            lidar_coeffs=lidar,
-            use_hit_distance=True,
-            return_normals=True,
-            return_sample_counts=True,
-            return_last_ids=True,
+            moved,
+            tiles,
+            background=b,
+            ray_depth=True,
+            normals=True,
+            last_ids=True,
+            sample_counts=True,
         )
+        rgb = out.colors
         loss = (
             jnp.sum(rgb * jnp.linspace(0.5, 1.5, rgb.size, dtype=jnp.float32).reshape(rgb.shape))
-            + 0.3 * jnp.sum(alpha)
-            + 0.2 * jnp.sum(norm * norm)
+            + 0.3 * jnp.sum(out.alpha)
+            + 0.2 * jnp.sum(out.normals**2)
         )
-        return loss, (rgb, alpha, norm, last_id, cnt)
+        return loss, out
 
     args = (means, quats, scales, colors, opacities, bg, rotvec, trans)
     with use_backend("jax"):
@@ -434,14 +287,12 @@ def test_lidar_ut_isect_and_eval3d_cute_vs_jax_parity_and_grads():
             _lidar_loss, argnums=tuple(range(8)), has_aux=True
         )(*args)
 
-    rgb_ref, a_ref, n_ref, last_ref, cnt_ref = aux_ref
-    rgb_cute, a_cute, n_cute, last_cute, cnt_cute = aux_cute
-    assert float(jnp.sum(a_ref)) > 1.0, "Expected non-trivial LiDAR coverage"
-    np.testing.assert_allclose(np.asarray(rgb_cute), np.asarray(rgb_ref), atol=2e-4, rtol=2e-4)
-    np.testing.assert_allclose(np.asarray(a_cute), np.asarray(a_ref), atol=2e-4, rtol=2e-4)
-    np.testing.assert_allclose(np.asarray(n_cute), np.asarray(n_ref), atol=3e-4, rtol=3e-4)
-    np.testing.assert_array_equal(np.asarray(last_cute), np.asarray(last_ref))
-    np.testing.assert_array_equal(np.asarray(cnt_cute), np.asarray(cnt_ref))
+    assert float(jnp.sum(aux_ref.alpha)) > 1.0, "Expected non-trivial LiDAR coverage"
+    np.testing.assert_allclose(aux_cute.colors, aux_ref.colors, atol=2e-4, rtol=2e-4)
+    np.testing.assert_allclose(aux_cute.alpha, aux_ref.alpha, atol=2e-4, rtol=2e-4)
+    np.testing.assert_allclose(aux_cute.normals, aux_ref.normals, atol=3e-4, rtol=3e-4)
+    np.testing.assert_array_equal(aux_cute.last_ids, aux_ref.last_ids)
+    np.testing.assert_array_equal(aux_cute.sample_counts, aux_ref.sample_counts)
     np.testing.assert_allclose(float(loss_cute), float(loss_ref), atol=1e-3, rtol=1e-4)
 
     names = ("means", "quats", "scales", "colors", "opacities", "bg", "rotvec", "trans")
@@ -478,22 +329,11 @@ def test_eval3d_tile8_aos_and_camera_ray_grads_parity(tile_size: int, cdim: int,
     vm0 = jnp.stack([_make_se3_viewmat(rotvecs[c], transs[c]) for c in range(2)], axis=0)[None]
     rad_fish = jnp.broadcast_to(jnp.array([0.04, -0.01, 0.0, 0.0], dtype=jnp.float32), (1, 2, 4))
 
-    cam_model = "fisheye" if mode == "fisheye" else "pinhole"
+    lens = {"model": "fisheye", "radial_coeffs": rad_fish} if mode == "fisheye" else {}
     with use_backend("cute"):
-        rad, xy, dep, _, _ = project_3dgut(
-            means,
-            quats,
-            scales,
-            opacities,
-            vm0,
-            Ks,
-            W,
-            H,
-            camera_model=cam_model,
-            radial_coeffs=rad_fish if mode == "fisheye" else None,
-        )
-        _, isect_ids, fids = intersect_tiles(xy, rad, dep, tile_size, tw, th)
-        offsets = encode_tile_offsets(isect_ids, 2, tw, th)
+        cameras = Cameras(vm0, Ks, W, H, **lens)
+        p = ops.project_3dgut(means, quats, scales, cameras, opacities=opacities)
+        tiles = ops.intersect_tiles(p.means2d, p.radii, p.depths, W, H, tile_size=tile_size)
 
     # Custom rays for custom_rays mode
     yy, xx = jnp.meshgrid(
@@ -514,28 +354,21 @@ def test_eval3d_tile8_aos_and_camera_ray_grads_parity(tile_size: int, cdim: int,
 
     def _loss(m, q, s, col, op, b, rvs, trs, k_mat, r_custom):
         vm = jnp.stack([_make_se3_viewmat(rvs[c], trs[c]) for c in range(2)], axis=0)[None]
-        rgb, alpha, last_id, cnt, norm = rasterize_3dgut_extra(
+        rays = r_custom if mode == "custom_rays" else None
+        rgb, alpha, norm, last_id, cnt = ops.rasterize_3dgut(
             m,
             q,
             s,
             col,
             op[:, None, :].repeat(2, axis=1),
-            vm,
-            k_mat,
-            W,
-            H,
-            tile_size,
-            offsets,
-            fids,
-            backgrounds=b,
-            masks=masks,
-            camera_model=cam_model,
-            rays=r_custom if mode == "custom_rays" else None,
-            radial_coeffs=rad_fish if mode == "fisheye" else None,
-            use_hit_distance=use_hd,
-            return_normals=True,
-            return_sample_counts=True,
-            return_last_ids=True,
+            Cameras(vm, k_mat, W, H, rays=rays, **lens),
+            tiles,
+            background=b,
+            tile_mask=masks,
+            ray_depth=use_hd,
+            normals=True,
+            last_ids=True,
+            sample_counts=True,
         )
         val = jnp.sum(rgb * w_rgb) + jnp.sum(alpha * w_a) + jnp.sum(norm * w_n)
         return val, (rgb, alpha, norm, last_id, cnt)
@@ -598,9 +431,8 @@ def test_eval3d_camera_grads_finite_diff():
     vm0 = _make_se3_viewmat(rotvec, trans)[None, None]
 
     with use_backend("cute"):
-        rad, xy, dep, _, _ = project_3dgut(means, quats, scales, opacities, vm0, Ks, W, H)
-        _, isect_ids, fids = intersect_tiles(xy, rad, dep, 8, 2, 2)
-        offsets = encode_tile_offsets(isect_ids, 1, 2, 2)
+        p = ops.project_3dgut(means, quats, scales, Cameras(vm0, Ks, W, H), opacities=opacities)
+        tiles = ops.intersect_tiles(p.means2d, p.radii, p.depths, W, H, tile_size=8)
 
     w = jax.random.normal(jax.random.PRNGKey(78), (1, 1, H, W, 3), dtype=jnp.float32)
 
@@ -614,21 +446,11 @@ def test_eval3d_camera_grads_finite_diff():
             ],
             dtype=jnp.float32,
         )[None, None]
-        rgb, _, _, _, _ = rasterize_3dgut_extra(
-            means,
-            quats,
-            scales,
-            colors,
-            opacities[:, None, :],
-            vm,
-            K_mat,
-            W,
-            H,
-            8,
-            offsets,
-            fids,
+        cameras = Cameras(vm, K_mat, W, H)
+        out = ops.rasterize_3dgut(
+            means, quats, scales, colors, opacities[:, None, :], cameras, tiles
         )
-        return jnp.sum(rgb * w)
+        return jnp.sum(out.colors * w)
 
     intr = jnp.array([Ks[0, 0, 0, 0], Ks[0, 0, 1, 1], Ks[0, 0, 0, 2], Ks[0, 0, 1, 2]])
     with use_backend("jax"):
@@ -663,31 +485,19 @@ def test_eval3d_camera_grads_finite_diff():
             )
 
 
-def test_rasterization_3dgut_camera_grad_end_to_end():
-    """High-level rasterization(..., with_eval3d=True) produces exact camera gradients."""
+def test_render_3dgut_camera_grad_end_to_end():
+    """``render(method="3dgut")`` gives the same camera gradients on both back ends."""
     W, H = 24, 24
     means, quats, scales, opacities, colors, _, Ks = _make_scene(seed=88, B=1, C=1, N=12, W=W, H=H)
+    gaussians = ActivatedGaussians(means[0], quats[0], scales[0], opacities[0])
     rotvec = jnp.array([0.02, -0.03, 0.01], dtype=jnp.float32)
     trans = jnp.array([0.0, 0.0, 0.1], dtype=jnp.float32)
 
     def _run(rv, tr, k_mat):
-        vm = _make_se3_viewmat(rv, tr)[None]
-        rgb, alpha, _ = rasterization(
-            means[0],
-            quats[0],
-            scales[0],
-            opacities[0],
-            colors[0, 0],
-            vm,
-            k_mat,
-            W,
-            H,
-            tile_size=8,
-            packed=False,
-            with_ut=True,
-            with_eval3d=True,
-        )
-        return jnp.sum(rgb * rgb) + 0.5 * jnp.sum(alpha)
+        cameras = Cameras(_make_se3_viewmat(rv, tr)[None], k_mat, W, H)
+        config = RenderConfig(method="3dgut", tile_size=8)
+        out = render(gaussians, cameras, config, colors=colors[0, 0])
+        return jnp.sum(out.rgb**2) + 0.5 * jnp.sum(out.alpha)
 
     with use_backend("jax"):
         g_ref = jax.grad(_run, argnums=(0, 1, 2))(rotvec, trans, Ks[0])

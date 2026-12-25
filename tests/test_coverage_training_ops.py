@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests covering _ops dispatch, rendering validation, strategy, training, and Pallas extras."""
+"""Unit tests covering back-end selection, strategy, training, and Pallas extras."""
 
 from __future__ import annotations
 
@@ -19,12 +19,12 @@ import pytest
 from PIL import Image
 
 from splatax._src import backend
-from splatax._src.cameras import RollingShutterType
-from splatax._src.rendering import gaussians_3d as sr
+from splatax.cameras import Cameras
 from splatax.data import ColmapCamera, Frame
 from splatax.densify import DefaultStrategy
 from splatax.nn import _image_modules as tmods
 from splatax.optim import SelectiveAdam
+from splatax.rendering._common import Rendered
 from splatax.train import (
     TrainConfig,
     Trainer,
@@ -128,120 +128,6 @@ def test_backend_detection_and_selection(monkeypatch):
         monkeypatch.undo()
         backend.cute_available.cache_clear()
         backend.pallas_available.cache_clear()
-
-
-# ---------------------------------------------------------------------------
-# splatax.rendering helpers & argument validation
-# ---------------------------------------------------------------------------
-
-
-def test_rendering_helpers_and_validation(monkeypatch):
-    assert sr.render_mode_has_only_depth_channel("D") is True
-    assert sr.render_mode_has_only_depth_channel("RGB") is False
-    assert sr.render_mode_has_only_color("RGB") is True
-    assert sr.render_mode_has_only_color("RGB+D") is False
-
-    bid = jnp.array([0, 0], dtype=jnp.int32)
-    cid = jnp.array([0, 0], dtype=jnp.int32)
-    gid = jnp.array([0, 1], dtype=jnp.int32)
-    c_cnkd = jnp.zeros((1, 2, 1, 3), dtype=jnp.float32)
-    c_nkd = jnp.zeros((2, 1, 3), dtype=jnp.float32)
-    assert sr._gather_packed_sh(c_cnkd, (), 1, 2, bid, cid, gid).shape == (2, 1, 3)
-    assert sr._gather_packed_sh(c_nkd, (), 1, 2, None, None, gid).shape == (2, 1, 3)
-    assert sr._normalize_feature_layout(
-        jnp.zeros((1, 2, 3)), (), 1, 2, True, bid, cid, gid
-    ).shape == (2, 3)
-    assert sr._normalize_feature_layout(jnp.zeros((2, 3)), (), 1, 2, True, bid, cid, gid).shape == (
-        2,
-        3,
-    )
-    assert sr._normalize_feature_layout(
-        jnp.zeros((1, 2, 3)), (), 1, 2, False, None, None, None
-    ).shape == (1, 2, 3)
-
-    assert sr._resolve_distributed_axis(None) == (None, 1)
-    monkeypatch.setattr(
-        jax.lax, "axis_size", lambda name: 2 if name == "dp" else (_ for _ in ()).throw(NameError)
-    )
-    assert sr._resolve_distributed_axis(None) == ("dp", 2)
-    monkeypatch.setattr(jax.lax, "all_to_all", lambda x, **kw: jnp.flip(x, axis=0))
-    sc = sr._scatter_distributed_dense(
-        jnp.arange(12, dtype=jnp.float32).reshape(2, 2, 3), 2, 1, 2, "dp"
-    )
-    assert sc.shape == (1, 4, 3)
-
-    base = dict(
-        means=jnp.zeros((2, 3), dtype=jnp.float32),
-        width=16,
-        height=16,
-        tile_size=16,
-        packed=False,
-        sparse_grad=False,
-        rasterize_mode="classic",
-        render_mode="RGB",
-        distributed=False,
-        camera_model="pinhole",
-        covars=None,
-        with_ut=False,
-        with_eval3d=False,
-        return_normals=False,
-        global_z_order=True,
-        rays=None,
-        radial_coeffs=None,
-        tangential_coeffs=None,
-        thin_prism_coeffs=None,
-        lidar_coeffs=None,
-        external_distortion_coeffs=None,
-        rolling_shutter=RollingShutterType.GLOBAL,
-        viewmats_rs=None,
-    )
-    for override, exc_match in (
-        ({"distributed": True, "means": jnp.zeros((1, 2, 3))}, "unbatched means"),
-        ({"distributed": True, "with_ut": True}, "with_ut=True"),
-        ({"distributed": True, "rays": jnp.zeros((1, 16, 16, 6))}, "custom rays"),
-        (
-            {"distributed": True, "rolling_shutter": RollingShutterType.ROLLING_TOP_TO_BOTTOM},
-            "GLOBAL",
-        ),
-        ({"rasterize_mode": "bogus"}, "Unsupported rasterize_mode"),
-        ({"with_ut": True, "rasterize_mode": "antialiased"}, "classic"),
-        ({"with_ut": True, "packed": True}, "packed=False"),
-        ({"global_z_order": False}, "with_ut=True"),
-        ({"with_ut": True, "camera_model": "lidar"}, "lidar_coeffs"),
-        ({"with_ut": True, "camera_model": "ortho", "radial_coeffs": jnp.zeros((1, 6))}, "ortho"),
-        ({"viewmats_rs": jnp.eye(4)[None]}, "viewmats_rs must be None"),
-        (
-            {"with_ut": True, "rolling_shutter": RollingShutterType.ROLLING_TOP_TO_BOTTOM},
-            "viewmats_rs is required",
-        ),
-        ({"return_normals": True}, "with_eval3d=True"),
-        ({"sparse_grad": True, "packed": False}, "sparse_grad=True"),
-        ({"with_eval3d": True, "tile_size": 4}, "Eval3D supports tile_size"),
-        ({"tile_size": 32}, "3DGS supports tile_size"),
-    ):
-        with pytest.raises(ValueError, match=exc_match):
-            sr._validate_rasterization_args(**{**base, **override})
-
-    # Exercise rasterization distributed Seam A/B orchestration with mocked collectives.
-    monkeypatch.setattr(
-        jax.lax,
-        "all_gather",
-        lambda x, axis_name=None, tiled=False: jnp.concatenate([x, x], axis=0),
-    )
-    m = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 2.5]], dtype=jnp.float32)
-    q = jnp.tile(jnp.array([[1.0, 0.0, 0.0, 0.0]], dtype=jnp.float32), (2, 1))
-    s = jnp.full((2, 3), 0.1, dtype=jnp.float32)
-    o = jnp.full((2,), 0.8, dtype=jnp.float32)
-    c = jnp.full((2, 3), 0.5, dtype=jnp.float32)
-    vm = jnp.eye(4, dtype=jnp.float32)[None]
-    K = jnp.array([[[20.0, 0.0, 8.0], [0.0, 20.0, 8.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    rgb, alpha, _ = sr.rasterization(
-        m, q, s, o, c, vm, K, 16, 16, packed=False, absgrad=True, distributed=True
-    )
-    assert rgb.shape == (1, 16, 16, 3) and alpha.shape == (1, 16, 16, 1)
-
-    with pytest.raises(ValueError, match="distloss=True"):
-        sr.rasterization_2dgs(m, q, s, o, c, vm, K, 16, 16, distloss=True, render_mode="RGB")
 
 
 # ---------------------------------------------------------------------------
@@ -413,27 +299,26 @@ def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch)
     for module in ("selective_adam", "_adam_tail"):
         monkeypatch.setitem(sys.modules, f"splatax._src.pallas.{module}", fake_sa)
 
-    def fake_render_2d(splats, scales_activated, opacities_activated, **kw):
-        del kw
-        s = (
-            jnp.sum(splats["means"])
-            + jnp.sum(splats["quats"])
-            + jnp.sum(splats["sh0"])
-            + jnp.sum(scales_activated)
-            + jnp.sum(opacities_activated)
+    def fake_render_2d(splats, cameras, config, **kw):
+        del cameras, config, kw
+        s = sum(
+            jnp.sum(x)
+            for x in (splats.means, splats.quats, splats.scales, splats.opacities, splats.sh0)
         )
-        rgb_ed = jnp.broadcast_to(s * 0.0 + 0.5, (1, 16, 16, 4)) + s * 1e-4
-        alphas = jnp.ones((1, 16, 16, 1), dtype=jnp.float32)
         normals = jnp.zeros((1, 16, 16, 3), dtype=jnp.float32)
-        dist = jnp.zeros((1, 16, 16, 1), dtype=jnp.float32)
-        info = {
-            "radii": jnp.ones((1, 2, 2), dtype=jnp.int32),
-            "sh_colors": jnp.zeros((1, 2, 3), dtype=jnp.float32),
-            "max_isects_required": jnp.int32(1),
-            "isect_overflow": jnp.bool_(False),
-        }
-        return rgb_ed, alphas, normals, dist, normals, normals, info
+        return Rendered(
+            image=jnp.full((1, 16, 16, 4), 0.5, dtype=jnp.float32) + s * 1e-4,
+            alpha=jnp.ones((1, 16, 16, 1), dtype=jnp.float32),
+            radii=jnp.ones((1, 2, 2), dtype=jnp.int32),
+            required=jnp.int32(1),
+            overflow=jnp.bool_(False),
+            normals=normals,
+            depth_normals=normals,
+            distortion=jnp.zeros((1, 16, 16, 1), dtype=jnp.float32),
+            sh_colors=jnp.zeros((1, 2, 3), dtype=jnp.float32),
+        )
 
+    monkeypatch.setattr("splatax.train._step.render_2d", fake_render_2d)
     opt_hp = tuple(
         (k, 0.9, 0.999, 1e-15) for k in ("means", "scales", "quats", "opacities", "sh0", "shN")
     )
@@ -451,8 +336,7 @@ def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch)
             is_bucketed=True,
             opt_hparams=opt_hp,
         ),
-        render_splats_fn=fake_render_2d,
-        is_2dgs=True,
+        cfg=TrainConfig(mode="2dgs", sh_degree=1),
         loss_cfg=LossConfig(ssim_lambda=0.2, opacity_reg=0.01, scale_reg=0.01),
         fused6_backend="pallas",
     )
@@ -473,7 +357,9 @@ def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch)
             jax.tree.map(jnp.copy, zeros),
             *(jnp.zeros(2) for _ in range(3)),
         ),
-        TrainBatch(jnp.eye(4)[None], jnp.eye(3)[None], jnp.full((1, 16, 16, 3), 0.5)),
+        TrainBatch(
+            Cameras(jnp.eye(4)[None], jnp.eye(3)[None], 16, 16), jnp.full((1, 16, 16, 3), 0.5)
+        ),
         StepInputs(
             lrs=lrs,
             n_active=jnp.int32(2),
@@ -558,15 +444,15 @@ def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch)
     assert len(calls) == 2 and calls[1]["save_steps"][-1] == 2 and calls[1]["eval_steps"] == (2,)
 
 
-def test_trainer_bucket_packed_and_post_modes(tmp_path):
-    """Cover bucket refine_stop transition, packed JIT step, evaluate guards, and eager post ops."""
+def test_trainer_bucket_and_post_modes(tmp_path):
+    """Cover bucket refine_stop transition, evaluate guards, and eager post ops."""
     img_p = tmp_path / "0.png"
     Image.fromarray(np.full((8, 8, 3), 127, dtype=np.uint8)).save(img_p)
     pts = jnp.array([[0, 0, 2], [1, 0, 2], [0, 1, 2], [0, 0, 3]], dtype=jnp.float32)
     cols = jnp.full((4, 3), 0.5, dtype=jnp.float32)
     tr_b = Trainer(
         create_splats_from_points(pts, cols, sh_degree=0),
-        TrainConfig(max_steps=4, sh_degree=0, use_bucketing=True, bucket_min_size=4, packed=False),
+        TrainConfig(max_steps=4, sh_degree=0, use_bucketing=True, bucket_min_size=4),
     )
     vm1 = jnp.eye(4, dtype=jnp.float32)[None]
     K1 = jnp.array([[[20.0, 0.0, 4.0], [0.0, 20.0, 4.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
@@ -587,18 +473,11 @@ def test_trainer_bucket_packed_and_post_modes(tmp_path):
         lpips_fn=lambda a, b: jnp.float32(0.0),
     )
 
-    tr_pk = Trainer(
-        create_splats_from_points(pts, cols, sh_degree=0),
-        TrainConfig(sh_degree=0, packed=True, use_jit=True, tile_size=8),
-    )
-    assert tr_pk.train_step(0, vm1, K1, tgt1)["num_gaussians"] == 4
-
     for post_mode in ("bilateral_grid", "ppisp"):
         tr_post = Trainer(
             create_splats_from_points(pts, cols, sh_degree=0),
             TrainConfig(
                 sh_degree=0,
-                packed=False,
                 use_jit=False,
                 post_processing=post_mode,  # type: ignore[arg-type]
                 tile_size=8,
@@ -693,7 +572,7 @@ def test_pallas_3dgut_pinhole_conics_and_dynamic_sh_cache(monkeypatch):
     tgt = jnp.full((1, 16, 16, 3), 0.5, dtype=jnp.float32)
     tr = Trainer(
         create_splats_from_points(pts, cols, sh_degree=2),
-        TrainConfig(sh_degree=2, sh_degree_interval=1, use_bucketing=False, packed=False),
+        TrainConfig(sh_degree=2, sh_degree_interval=1, use_bucketing=False),
     )
     for st in (0, 1, 2):
         tr.train_step(st, vm[0, :1], K_std[None], tgt)
@@ -710,7 +589,6 @@ def test_pallas_3dgut_pinhole_conics_and_dynamic_sh_cache(monkeypatch):
             dist_loss_weight=0.01,
             dist_start_iter=2,
             use_bucketing=False,
-            packed=False,
         ),
     )
     tr2d.train_step(2, vm[0, :1], K_std[None], tgt)

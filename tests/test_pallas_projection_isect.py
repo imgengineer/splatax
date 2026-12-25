@@ -12,6 +12,7 @@ import pytest
 
 import splatax._src.ops as ops
 from _pallas_helpers import _backend_env, _make_scene, _rel_l2
+from splatax import ActivatedGaussians, Cameras, RenderConfig, render
 from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
 
@@ -551,9 +552,8 @@ def test_trainer_compact_sh3_records():
 def test_trainer_projection_adam(monkeypatch):
     """Compare both complete steps on identical raster cotangents, including visible padding."""
     from splatax._src.pallas import isect, projection, rasterize
+    from splatax.train import _step
     from splatax.train._loss import LossConfig
-    from splatax.train._render import _make_pure_render_splats_fn
-    from splatax.train._step import build_compiled_train_step
     from splatax.train._step_types import StepInputs, StepSpec, StepState, TrainBatch
 
     n, cap = 259, 269  # partial last CTA; even the padding projects into the image
@@ -589,24 +589,14 @@ def test_trainer_projection_adam(monkeypatch):
     monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1)
     monkeypatch.setattr(projection, "_proj_3dgs_bwd_pallas", bwd)
     monkeypatch.setattr(rasterize, "_backward_3dgs_pallas", raster_grads)
-    render = _make_pure_render_splats_fn(
-        mode="3dgs",
-        packed=False,
-        absgrad=False,
-        tile_size=16,
-        antialiased=False,
-        deterministic=False,
-        near_plane=None,
-        far_plane=None,
-        visible_only_projection=True,
-    )
+    render_3d = _step.render_3d
 
-    def original(**kw):
-        kw.pop("_projection_grad_carriers")
-        return render(**kw)
+    def without_carriers(*args, options, **kw):
+        return render_3d(*args, options=options._replace(projection_carriers=None), **kw)
 
     def run(fn):
-        step = build_compiled_train_step(
+        monkeypatch.setattr(_step, "render_3d", fn)
+        step = _step.build_compiled_train_step(
             spec=StepSpec(
                 cap=cap,
                 cameras=1,
@@ -619,22 +609,22 @@ def test_trainer_projection_adam(monkeypatch):
                 opt_hparams=tuple((k, 0.83, 0.97, 1e-7) for k in params),
                 max_isects=65536,
             ),
-            render_splats_fn=fn,
-            is_2dgs=False,
+            cfg=TrainConfig(tile_size=16),
             loss_cfg=LossConfig(ssim_lambda=0.2, opacity_reg=0.0, scale_reg=0.0),
             fused6_backend="pallas",
+            visible_only=True,
             fuse_projection_activations=True,
         )
         stats = [jnp.zeros(cap, jnp.float32) for _ in range(3)]
         inputs = jax.tree.map(lambda x: x.copy(), (params, m, v))
         return step(
             StepState(*inputs, *stats),
-            TrainBatch(vm, ks, target),
+            TrainBatch(Cameras(vm, ks, 96, 80), target),
             StepInputs(lrs=rates, n_active=jnp.int32(n)),
         )
 
     with _backend_env("pallas"):
-        expected, actual = run(original), run(render)
+        expected, actual = run(without_carriers), run(render_3d)
     assert calls == [False, True]
     for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         np.testing.assert_array_equal(np.asarray(x).view(np.uint32), np.asarray(y).view(np.uint32))
@@ -667,9 +657,8 @@ def test_trainer_projection_adam_extended(
 ):
     """Verify fused projection Adam + compact_vis + mask_sh_grad across reg, AA, and absgrad."""
     from splatax._src.pallas import isect, projection, rasterize
+    from splatax.train import _step
     from splatax.train._loss import LossConfig
-    from splatax.train._render import _make_pure_render_splats_fn
-    from splatax.train._step import build_compiled_train_step
     from splatax.train._step_types import StepInputs, StepSpec, StepState, TrainBatch
 
     n, cap = 259, 269
@@ -709,18 +698,7 @@ def test_trainer_projection_adam_extended(
     def run(fast: bool):
         with monkeypatch.context() as mp:
             mp.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1 if fast else 1_000_000)
-            render = _make_pure_render_splats_fn(
-                mode="3dgs",
-                packed=False,
-                absgrad=absgrad,
-                tile_size=16,
-                antialiased=antialiased,
-                deterministic=False,
-                near_plane=None,
-                far_plane=None,
-                visible_only_projection=fast,
-            )
-            step = build_compiled_train_step(
+            step = _step.build_compiled_train_step(
                 spec=StepSpec(
                     cap=cap,
                     cameras=1,
@@ -733,19 +711,17 @@ def test_trainer_projection_adam_extended(
                     opt_hparams=tuple((k, 0.83, 0.97, 1e-7) for k in params),
                     max_isects=65536,
                 ),
-                render_splats_fn=render,
-                is_2dgs=False,
+                cfg=TrainConfig(tile_size=16, antialiased=antialiased, absgrad=absgrad),
                 loss_cfg=LossConfig(ssim_lambda=0.2, opacity_reg=opacity_reg, scale_reg=scale_reg),
                 fused6_backend="pallas",
+                visible_only=fast,
                 fuse_projection_activations=fast,
-                antialiased=antialiased,
-                absgrad=absgrad,
             )
             stats = [jnp.zeros(cap, jnp.float32) for _ in range(3)]
             inputs = jax.tree.map(lambda x: x.copy(), (params, m, v))
             return step(
                 StepState(*inputs, *stats),
-                TrainBatch(vm, ks, target),
+                TrainBatch(Cameras(vm, ks, 96, 80), target),
                 StepInputs(lrs=rates, n_active=jnp.int32(n)),
             )
 
@@ -1162,7 +1138,6 @@ def test_fused_projection_3dgs_count_tiles_parity():
     """Fused projection_3dgs_fwd + count_tiles is bit-exact on counts/outputs and matches VJP."""
     from splatax._src.pallas.isect import _count_tiles_pallas, isect_tiles_pallas
     from splatax._src.pallas.projection import fully_fused_projection_pallas
-    from splatax._src.rendering.gaussians_3d import rasterization
 
     rng = np.random.default_rng(1201)
     n, w_px, h_px, ts = 512, 96, 64, 16
@@ -1373,52 +1348,17 @@ def test_fused_projection_3dgs_count_tiles_parity():
     for gr, gf in zip(g_ref, g_fus, strict=True):
         np.testing.assert_allclose(np.asarray(gf), np.asarray(gr), rtol=1e-6, atol=1e-6)
 
-    # End-to-end rendering.py automatic fusion plumbing check vs CuTe and JAX backends.
+    # The renderer uses the fused counts: compare it with the CuTe and JAX back ends.
     cols = jnp.asarray(rng.uniform(0.05, 0.95, (n, 3)), jnp.float32)
+    gaussians = ActivatedGaussians(means, quats, scales, opacities)
+    cameras = Cameras(viewmats, Ks, w_px, h_px)
     for calc_comp in (False, True):
-        mode = "antialiased" if calc_comp else "classic"
-        with _backend_env("pallas"):
-            p_rgb, p_alp, _ = rasterization(
-                means,
-                quats,
-                scales,
-                opacities,
-                cols,
-                viewmats,
-                Ks,
-                w_px,
-                h_px,
-                packed=False,
-                rasterize_mode=mode,
-            )
-        with _backend_env("cute"):
-            c_rgb, c_alp, _ = rasterization(
-                means,
-                quats,
-                scales,
-                opacities,
-                cols,
-                viewmats,
-                Ks,
-                w_px,
-                h_px,
-                packed=False,
-                rasterize_mode=mode,
-            )
-        with _backend_env("jax"):
-            j_rgb, j_alp, _ = rasterization(
-                means,
-                quats,
-                scales,
-                opacities,
-                cols,
-                viewmats,
-                Ks,
-                w_px,
-                h_px,
-                packed=False,
-                rasterize_mode=mode,
-            )
+        images = []
+        for backend in ("pallas", "cute", "jax"):
+            with _backend_env(backend):
+                out = render(gaussians, cameras, RenderConfig(antialiased=calc_comp), colors=cols)
+            images.append((out.rgb, out.alpha))
+        (p_rgb, p_alp), (c_rgb, c_alp), (j_rgb, j_alp) = images
         np.testing.assert_allclose(np.asarray(p_rgb), np.asarray(c_rgb), rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(np.asarray(p_alp), np.asarray(c_alp), rtol=1e-5, atol=1e-5)
         assert _rel_l2(p_rgb, j_rgb) < 5e-5

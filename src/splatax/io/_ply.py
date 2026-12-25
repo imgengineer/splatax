@@ -2,30 +2,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Export and import utilities for 3D Gaussian Splats (PLY, compressed PLY, SPLAT)."""
+"""PLY, compressed PLY and ``.splat`` files."""
 
 from __future__ import annotations
 
 import math
 from io import BytesIO
+from pathlib import Path
 from typing import Any, Literal
 
 import jax.numpy as jnp
 import numpy as np
-from flax import nnx
 from jax import Array
+
+from ..gaussians import Gaussians
+
+FileFormat = Literal["ply", "ply_compressed", "splat"]
 
 
 def _to_numpy(x: Any, dtype=np.float32) -> np.ndarray:
-    if isinstance(x, nnx.Variable):
-        x = x.get_value()
     return np.asarray(x, dtype=dtype)
 
 
-def sh2rgb(sh: Array) -> Array:
-    """Convert degree-0 Spherical Harmonics to RGB."""
-    C0 = 0.28209479177387814
-    return jnp.asarray(sh) * C0 + 0.5
+def _to_gaussians(**arrays: np.ndarray) -> Gaussians:
+    return Gaussians(
+        **{k: jnp.asarray(np.ascontiguousarray(v, dtype=np.float32)) for k, v in arrays.items()}
+    )
 
 
 def part1by2_vec(x: Array | np.ndarray) -> np.ndarray:
@@ -343,7 +345,7 @@ def unpack_rotation(packed: np.ndarray) -> np.ndarray:
     return q.astype(np.float32)
 
 
-def _load_compressed_ply(ply: Any, chunk_max_size: int = 256) -> dict[str, Array]:
+def _load_compressed_ply(ply: Any, chunk_max_size: int = 256) -> Gaussians:
     """Decode PlayCanvas / SuperSplat compressed PLY elements into standard splat tensors."""
     chunk_el = ply["chunk"]
     vertex_el = ply["vertex"]
@@ -362,14 +364,14 @@ def _load_compressed_ply(ply: Any, chunk_max_size: int = 256) -> dict[str, Array
 
     if n_splats == 0 or n_chunks == 0:
         k_minus_1 = len(sh_names) // 3 if sh_names else 0
-        return {
-            "means": jnp.zeros((0, 3), dtype=jnp.float32),
-            "scales": jnp.zeros((0, 3), dtype=jnp.float32),
-            "quats": jnp.zeros((0, 4), dtype=jnp.float32),
-            "opacities": jnp.zeros((0,), dtype=jnp.float32),
-            "sh0": jnp.zeros((0, 1, 3), dtype=jnp.float32),
-            "shN": jnp.zeros((0, k_minus_1, 3), dtype=jnp.float32),
-        }
+        return _to_gaussians(
+            means=np.zeros((0, 3)),
+            quats=np.zeros((0, 4)),
+            log_scales=np.zeros((0, 3)),
+            logit_opacities=np.zeros(0),
+            sh0=np.zeros((0, 1, 3)),
+            shN=np.zeros((0, k_minus_1, 3)),
+        )
 
     def _chunk_vec(prefix: str) -> np.ndarray:
         return np.stack(
@@ -434,23 +436,18 @@ def _load_compressed_ply(ply: Any, chunk_max_size: int = 256) -> dict[str, Array
     else:
         f_rest = np.zeros((n_splats, 0, 3), dtype=np.float32)
 
-    return {
-        "means": jnp.asarray(np.ascontiguousarray(means, dtype=np.float32)),
-        "scales": jnp.asarray(np.ascontiguousarray(scales, dtype=np.float32)),
-        "quats": jnp.asarray(np.ascontiguousarray(quats, dtype=np.float32)),
-        "opacities": jnp.asarray(np.ascontiguousarray(opacities, dtype=np.float32)),
-        "sh0": jnp.asarray(np.ascontiguousarray(sh0[:, None, :], dtype=np.float32)),
-        "shN": jnp.asarray(np.ascontiguousarray(f_rest, dtype=np.float32)),
-    }
+    return _to_gaussians(
+        means=means,
+        quats=quats,
+        log_scales=scales,
+        logit_opacities=opacities,
+        sh0=sh0[:, None, :],
+        shN=f_rest,
+    )
 
 
-def load_ply_to_splats(path: str) -> dict[str, Array]:
-    """Read a standard or PlayCanvas-compressed 3D Gaussian Splatting PLY file.
-
-    Returns dict with float32 JAX arrays:
-        ``means (N, 3)``, ``scales (N, 3)``, ``quats (N, 4)``,
-        ``opacities (N,)``, ``sh0 (N, 1, 3)``, ``shN (N, K-1, 3)``.
-    """
+def load_ply(path: str | Path) -> Gaussians:
+    """Read a PLY file, either in the standard format or in the compressed one of PlayCanvas."""
     from plyfile import PlyData
 
     ply = PlyData.read(str(path))
@@ -504,14 +501,14 @@ def load_ply_to_splats(path: str) -> dict[str, Array]:
     )
     quats = np.stack([np.asarray(vertex[name]) for name in rot_names], axis=1)
 
-    return {
-        "means": jnp.asarray(np.ascontiguousarray(means, dtype=np.float32)),
-        "scales": jnp.asarray(np.ascontiguousarray(scales, dtype=np.float32)),
-        "quats": jnp.asarray(np.ascontiguousarray(quats, dtype=np.float32)),
-        "opacities": jnp.asarray(np.ascontiguousarray(opacities, dtype=np.float32)),
-        "sh0": jnp.asarray(np.ascontiguousarray(sh0[:, None, :], dtype=np.float32)),
-        "shN": jnp.asarray(np.ascontiguousarray(f_rest, dtype=np.float32)),
-    }
+    return _to_gaussians(
+        means=means,
+        quats=quats,
+        log_scales=scales,
+        logit_opacities=opacities,
+        sh0=sh0[:, None, :],
+        shN=f_rest,
+    )
 
 
 def splat2splat_bytes(
@@ -561,84 +558,63 @@ def splat2splat_bytes(
     return packed.tobytes()
 
 
-def export_splats(
-    means: Array | np.ndarray,
-    scales: Array | np.ndarray,
-    quats: Array | np.ndarray,
-    opacities: Array | np.ndarray,
-    sh0: Array | np.ndarray,
-    shN: Array | np.ndarray,
-    format: Literal["ply", "splat", "ply_compressed"] = "ply",
-    save_to: str | None = None,
-) -> bytes:
-    """Export a Gaussian Splats model to bytes (``ply``, ``splat``, or ``ply_compressed``)."""
-    means_np = _to_numpy(means, np.float32)
-    scales_np = _to_numpy(scales, np.float32)
-    quats_np = _to_numpy(quats, np.float32)
-    opacities_np = _to_numpy(opacities, np.float32)
-    sh0_np = _to_numpy(sh0, np.float32)
-    shN_np = _to_numpy(shN, np.float32)
+def to_bytes(gaussians: Gaussians, format: FileFormat = "ply") -> bytes:
+    """Contents of a file with ``gaussians``. Gaussians with a value that is not finite are left out.
 
-    total_splats = means_np.shape[0]
-    assert means_np.shape == (total_splats, 3), "Means must be of shape (N, 3)"
-    assert scales_np.shape == (total_splats, 3), "Scales must be of shape (N, 3)"
-    assert quats_np.shape == (total_splats, 4), "Quaternions must be of shape (N, 4)"
-    assert opacities_np.shape == (total_splats,), "Opacities must be of shape (N,)"
-    assert sh0_np.shape == (total_splats, 1, 3), "sh0 must be of shape (N, 1, 3)"
-    assert shN_np.ndim == 3 and shN_np.shape[0] == total_splats and shN_np.shape[2] == 3, (
-        f"shN must be of shape (N, K, 3), got {shN_np.shape}"
-    )
-
-    sh0_flat = sh0_np[:, 0, :]
-    shN_flat = shN_np.transpose(0, 2, 1).reshape(total_splats, shN_np.shape[1] * 3)
-
-    invalid_mask = (
-        ~np.isfinite(means_np).all(axis=1)
-        | ~np.isfinite(scales_np).all(axis=1)
-        | ~np.isfinite(quats_np).all(axis=1)
-        | ~np.isfinite(opacities_np)
-        | ~np.isfinite(sh0_flat).all(axis=1)
-        | (~np.isfinite(shN_flat).all(axis=1) if shN_flat.shape[1] > 0 else False)
-    )
-    valid_mask = ~invalid_mask
-    means_np = means_np[valid_mask]
-    scales_np = scales_np[valid_mask]
-    quats_np = quats_np[valid_mask]
-    opacities_np = opacities_np[valid_mask]
-    sh0_flat = sh0_flat[valid_mask]
-    shN_flat = shN_flat[valid_mask]
-
-    if format == "ply":
-        data = splat2ply_bytes(means_np, scales_np, quats_np, opacities_np, sh0_flat, shN_flat)
-    elif format == "splat":
-        data = splat2splat_bytes(means_np, scales_np, quats_np, opacities_np, sh0_flat)
-    elif format == "ply_compressed":
-        data = splat2ply_bytes_compressed(
-            means_np, scales_np, quats_np, opacities_np, sh0_flat, shN_flat
+    Args:
+        gaussians: ``N`` Gaussians, without batch dimensions.
+        format: ``"ply"`` for the standard format of 3D Gaussian Splatting, ``"ply_compressed"``
+            for the quantized one of PlayCanvas and SuperSplat, or ``"splat"`` for the format of
+            the antimatter15 viewer, which has no higher spherical harmonics coefficients.
+    """
+    n = gaussians.num_gaussians
+    if gaussians.means.shape != (n, 3):
+        raise ValueError(
+            f"Expected Gaussians without batch dimensions, got {gaussians.means.shape}"
         )
-    else:
-        raise ValueError(f"Unsupported format: {format}")
+    # Coefficients by color channel first, as in the files.
+    shN = np.swapaxes(_to_numpy(gaussians.shN), 1, 2).reshape(n, 3 * gaussians.shN.shape[1])
+    arrays: list[Any] = [
+        _to_numpy(gaussians.means),
+        _to_numpy(gaussians.log_scales),
+        _to_numpy(gaussians.quats),
+        _to_numpy(gaussians.logit_opacities),
+        _to_numpy(gaussians.sh0)[:, 0, :],
+        shN,
+    ]
+    valid = np.ones(n, dtype=np.bool_)
+    for x in arrays:
+        valid &= np.isfinite(x).reshape(n, math.prod(x.shape[1:])).all(axis=1)
+    arrays = [x[valid] for x in arrays]
+    if format == "ply":
+        return splat2ply_bytes(*arrays)
+    if format == "ply_compressed":
+        return splat2ply_bytes_compressed(*arrays)
+    if format == "splat":
+        return splat2splat_bytes(*arrays[:5])
+    raise ValueError(f"Unsupported format {format!r}")
 
-    if save_to:
-        with open(save_to, "wb") as f:
-            f.write(data)
-    return data
+
+def save(path: str | Path, gaussians: Gaussians, format: FileFormat = "ply") -> None:
+    """Write ``gaussians`` to a file. The formats are those of :func:`to_bytes`."""
+    Path(path).write_bytes(to_bytes(gaussians, format))
 
 
 __all__ = [
+    "FileFormat",
     "encode_morton3_vec",
-    "export_splats",
-    "load_ply_to_splats",
+    "load_ply",
     "pack_8888",
     "pack_111011",
     "pack_rotation",
     "pack_unorm",
     "part1by2_vec",
-    "sh2rgb",
+    "save",
     "sort_centers",
     "splat2ply_bytes",
     "splat2ply_bytes_compressed",
     "splat2splat_bytes",
+    "to_bytes",
     "unpack_8888",
     "unpack_111011",
     "unpack_rotation",

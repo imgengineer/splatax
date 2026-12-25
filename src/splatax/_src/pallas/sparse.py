@@ -50,7 +50,7 @@ from ._sparse_rast_kernels import (
 )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(12, 26)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(12, 24)))
 @vary_outputs
 def _sparse_rast_pallas_op(
     m2d,
@@ -76,8 +76,6 @@ def _sparse_rast_pallas_op(
     cdim: int,
     has_bg: bool,
     has_mask: bool,
-    bg_shared: bool,
-    mask_shared: bool,
     n_words_u32: int,
 ):
     del M, bg_elems
@@ -103,8 +101,6 @@ def _sparse_rast_pallas_op(
         cdim=cdim,
         has_bg=has_bg,
         has_mask=has_mask,
-        bg_shared=bg_shared,
-        mask_shared=mask_shared,
         save_bwd=False,
         n_words_u32=n_words_u32,
     )
@@ -135,8 +131,6 @@ def _sparse_rast_pallas_fwd(
     cdim,
     has_bg,
     has_mask,
-    bg_shared,
-    mask_shared,
     n_words_u32,
 ):
     del M, bg_elems
@@ -162,8 +156,6 @@ def _sparse_rast_pallas_fwd(
         cdim=cdim,
         has_bg=has_bg,
         has_mask=has_mask,
-        bg_shared=bg_shared,
-        mask_shared=mask_shared,
         save_bwd=True,
         n_words_u32=n_words_u32,
     )
@@ -197,8 +189,6 @@ def _sparse_rast_pallas_bwd(
     cdim,
     has_bg,
     has_mask,
-    bg_shared,
-    mask_shared,
     n_words_u32,
     res,
     cotangents,
@@ -248,8 +238,6 @@ def _sparse_rast_pallas_bwd(
         cdim=cdim,
         has_bg=has_bg,
         has_mask=has_mask,
-        bg_shared=bg_shared,
-        mask_shared=mask_shared,
         n_words_u32=n_words_u32,
     )
     return (
@@ -276,25 +264,19 @@ def rasterize_to_pixels_sparse_pallas(
     conics: Array,
     colors: Array,
     opacities: Array,
-    image_ids: Array,
     active_tiles: Array,
     tile_offsets: Array,
     flatten_ids: Array,
     tile_pixel_mask: Array,
     tile_pixel_cumsum: Array,
     pixel_map: Array,
-    image_width: int,
-    image_height: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
     backgrounds: Array | None = None,
     masks: Array | None = None,
-    packed: bool = False,
-    absgrad: bool = False,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU differentiable sparse-pixel 3DGS rasterizer returning ``([P, D], [P, 1])``."""
-    del image_ids, image_width, image_height, absgrad
     ts = int(tile_size)
     if ts <= 0 or ts > 16:
         raise ValueError(
@@ -327,41 +309,22 @@ def rasterize_to_pixels_sparse_pallas(
 
     has_bg = backgrounds is not None
     has_mask = masks is not None
-    bg_shared = False
-    mask_shared = False
-    if not packed and means2d.ndim >= 3:
-        batch_img_shape = means2d.shape[:-2]
-        n_imgs = int(math.prod(batch_img_shape))
-        bg_arg = (
-            jnp.zeros((1,), dtype=jnp.float32)
-            if not has_bg
-            else _normalize_backgrounds(
-                backgrounds, batch_img_shape, n_imgs, D, jnp.float32
-            ).reshape(-1)
+    batch_img_shape = means2d.shape[:-2]
+    n_imgs = int(math.prod(batch_img_shape))
+    bg_arg = (
+        jnp.zeros((1,), dtype=jnp.float32)
+        if not has_bg
+        else _normalize_backgrounds(backgrounds, batch_img_shape, n_imgs, D, jnp.float32).reshape(
+            -1
         )
-        msk_arg = (
-            jnp.zeros((1,), dtype=jnp.int8)
-            if not has_mask
-            else _normalize_tile_masks(
-                masks, batch_img_shape, n_imgs, int(tile_height), int(tile_width), jnp.int8
-            ).reshape(-1)
-        )
-    else:
-        if not has_bg:
-            bg_arg = jnp.zeros((1,), dtype=jnp.float32)
-        elif backgrounds.ndim == 1 or int(math.prod(backgrounds.shape[:-1])) == 1:
-            bg_shared = True
-            bg_arg = backgrounds.astype(jnp.float32).reshape(D)
-        else:
-            bg_arg = backgrounds.astype(jnp.float32).reshape(-1)
-
-        if not has_mask:
-            msk_arg = jnp.zeros((1,), dtype=jnp.int8)
-        elif masks.ndim == 2 or int(math.prod(masks.shape[:-2])) == 1:
-            mask_shared = True
-            msk_arg = masks.astype(jnp.int8).reshape(int(tile_height) * int(tile_width))
-        else:
-            msk_arg = masks.astype(jnp.int8).reshape(-1)
+    )
+    msk_arg = (
+        jnp.zeros((1,), dtype=jnp.int8)
+        if not has_mask
+        else _normalize_tile_masks(
+            masks, batch_img_shape, n_imgs, int(tile_height), int(tile_width), jnp.int8
+        ).reshape(-1)
+    )
 
     bg_elems = int(bg_arg.size) if has_bg else 1
     tpm_u32, n_words_u32 = _tpm_to_u32(tile_pixel_mask)
@@ -390,8 +353,6 @@ def rasterize_to_pixels_sparse_pallas(
         D,
         has_bg,
         has_mask,
-        bg_shared,
-        mask_shared,
         n_words_u32,
     )
 

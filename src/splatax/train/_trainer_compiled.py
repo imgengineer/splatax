@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compiled step, render dispatch, packed-count, and aux-grad builders for Trainer."""
+"""Builders and caches of the compiled functions of :class:`~splatax.train.Trainer`."""
 
 from __future__ import annotations
 
@@ -14,16 +14,18 @@ import jax.numpy as jnp
 
 from .._src.backend import use_cute, use_pallas
 from ..nn._image_modules import apply_pose_deltas_to_viewmats
+from ..rendering._common import StepOptions
+from ..rendering._gaussians_2d import render_2d
+from ..rendering._gaussians_3d import render_3d
 from ._loss import LossConfig, image_loss, regularize_splats
-from ._render import make_trainer_render
-from ._step import _intersection_stats, build_compiled_train_step
+from ._render import render_config
+from ._step import _intersection_stats, activated, build_compiled_train_step
 from ._step_types import LossInputs, StepSpec, TrainBatch
 
 
 def get_trainer_jit_step(
     trainer: Any,
     *,
-    trainer_cls: type[Any],
     shared_cache: OrderedDict[Any, Callable[..., Any]],
     shared_maxsize: int,
     spec: StepSpec,
@@ -40,17 +42,12 @@ def get_trainer_jit_step(
         if (can_fuse6 and use_pallas_f32)
         else ("cute" if (can_fuse6 and use_cute_f32) else "none")
     )
-    is_2dgs = trainer.cfg.mode == "2dgs"
     key = (spec, use_cute_f32, use_pallas_f32, fused6_backend, aux_key)
     fn = trainer._jit_step_cache.get(key)
     if fn is not None:
         trainer._jit_step_cache.move_to_end(key)
         return fn
-    can_share = (
-        not spec.has_aux
-        and type(trainer)._render_splats is trainer_cls._render_splats
-        and "_render_splats" not in trainer.__dict__
-    )
+    can_share = not spec.has_aux
     # Only the fused trainer tail (and fused projection Adam) can consume partially written
     # projection gradients. When scale_reg > 0, scales updates all active rows in fused Adam.
     fuse_projection_activations = (
@@ -60,9 +57,8 @@ def get_trainer_jit_step(
             or (fused6_backend == "cute" and trainer.cfg.mode == "3dgs")
         )
         and trainer.cfg.strategy in ("default", "mcmc")
-        and not trainer.cfg.packed
     )
-    visible_only_projection = (
+    visible_only = (
         fused6_backend in ("pallas", "cute")
         and trainer.cfg.mode in ("3dgs", "2dgs")
         and trainer.cfg.strategy in ("default", "mcmc")
@@ -72,7 +68,6 @@ def get_trainer_jit_step(
     if can_share:
         shared_key = (
             trainer.cfg.mode,
-            bool(trainer.cfg.packed),
             bool(trainer.cfg.absgrad),
             int(trainer.cfg.tile_size),
             bool(trainer.cfg.antialiased),
@@ -84,7 +79,7 @@ def get_trainer_jit_step(
             float(trainer.cfg.scale_reg),
             trainer.cfg.normal_loss_depth,
             bool(jax.config.jax_enable_x64),
-            visible_only_projection,
+            visible_only,
             fuse_projection_activations,
             key,
         )
@@ -92,23 +87,15 @@ def get_trainer_jit_step(
         if fn is not None:
             shared_cache.move_to_end(shared_key)
     if fn is None:
-        render_fn = (
-            make_trainer_render(trainer.cfg, visible_only_projection=visible_only_projection)
-            if can_share
-            else trainer._render_splats
-        )
         fn = build_compiled_train_step(
             spec=spec,
-            render_splats_fn=render_fn,
-            is_2dgs=is_2dgs,
+            cfg=trainer.cfg,
             loss_cfg=LossConfig.from_trainer(trainer),
             fused6_backend=fused6_backend,
-            fuse_projection_activations=fuse_projection_activations,
-            antialiased=trainer.cfg.antialiased,
-            absgrad=trainer.cfg.absgrad,
             pose_tx=trainer._pose_tx,
             post_tx=trainer._post_tx,
-            tile_size=trainer.cfg.tile_size,
+            visible_only=visible_only,
+            fuse_projection_activations=fuse_projection_activations,
         )
         if can_share:
             shared_cache[shared_key] = fn
@@ -126,115 +113,25 @@ def get_trainer_jit_step(
     return fn
 
 
-def get_trainer_packed_count_fn(
-    trainer: Any,
-    *,
-    n: int,
-    c: int,
-    height: int,
-    width: int,
-    camera_model: str,
-    use_pose_opt: bool,
-):
-    key = (
-        "packed_count",
-        n,
-        c,
-        height,
-        width,
-        camera_model,
-        use_pose_opt,
-        trainer.cfg.mode,
-        bool(trainer.cfg.antialiased),
-        trainer.cfg.near_plane,
-        trainer.cfg.far_plane,
-    )
-    fn = trainer._jit_step_cache.get(key)
-    if fn is not None:
-        trainer._jit_step_cache.move_to_end(key)
-        return fn
-
-    is_2dgs = trainer.cfg.mode == "2dgs"
-    calc_comp = bool(trainer.cfg.antialiased)
-    near_2d = 0.2 if trainer.cfg.near_plane is None else float(trainer.cfg.near_plane)
-    far_2d = 200.0 if trainer.cfg.far_plane is None else float(trainer.cfg.far_plane)
-    near_3d = 0.01 if trainer.cfg.near_plane is None else float(trainer.cfg.near_plane)
-    far_3d = 1e10 if trainer.cfg.far_plane is None else float(trainer.cfg.far_plane)
-
-    from .._src.pallas.projection import fully_fused_projection_pallas
-    from .._src.pallas.projection_2dgs import fully_fused_projection_2dgs_pallas
-
-    @jax.jit
-    def _count(means, quats, raw_scales, raw_opacities, pose_embeds, viewmats, Ks, image_ids):
-        vm_eff = (
-            apply_pose_deltas_to_viewmats(pose_embeds, viewmats, image_ids)
-            if use_pose_opt
-            else viewmats
-        )
-        scales = jnp.exp(raw_scales)
-        if is_2dgs:
-            return fully_fused_projection_2dgs_pallas(
-                means,
-                quats,
-                scales,
-                vm_eff,
-                Ks,
-                width,
-                height,
-                near_plane=near_2d,
-                far_plane=far_2d,
-                compute_cam_grad=False,
-                packed=True,
-                count_only=True,
-            )
-        opacities = jax.nn.sigmoid(raw_opacities)
-        return fully_fused_projection_pallas(
-            means,
-            None,
-            quats,
-            scales,
-            vm_eff,
-            Ks,
-            width,
-            height,
-            near_plane=near_3d,
-            far_plane=far_3d,
-            calc_compensations=calc_comp,
-            camera_model=camera_model,
-            opacities=opacities,
-            compute_cam_grad=False,
-            packed=True,
-            count_only=True,
-        )
-
-    return trainer._cache_put_jit(key, _count)
-
-
 def get_trainer_loss_and_grad(
     trainer: Any,
     *,
     n: int,
     batch: TrainBatch,
     sh_degree: int,
-    camera_model: str,
     geometry_weights: tuple[float, float],
     compiled: bool,
     max_isects: int | None = None,
-    packed_cap: int | None = None,
 ):
-    height, width = batch.target_rgb.shape[-3:-1]
+    cameras = batch.cameras
     depth_m = batch.depth_values.shape[-1] if batch.depth_values is not None else 0
     use_pose_opt = trainer.pose_module is not None
     key = (
         "aux",
         n,
-        batch.viewmats.shape[0],
-        height,
-        width,
+        jax.tree.structure(cameras),
+        cameras.num_cameras,
         sh_degree,
-        camera_model,
-        batch.radial_coeffs is not None,
-        batch.tangential_coeffs is not None,
         use_pose_opt,
         trainer.cfg.post_processing,
         depth_m,
@@ -243,7 +140,6 @@ def get_trainer_loss_and_grad(
         geometry_weights,
         float(trainer.cfg.depth_lambda) if depth_m > 0 else 0.0,
         max_isects,
-        packed_cap,
     )
     fn = trainer._jit_step_cache.get(key) if compiled else None
     if fn is not None:
@@ -254,36 +150,32 @@ def get_trainer_loss_and_grad(
     normal_w, dist_w = geometry_weights
     use_geom = trainer.cfg.mode == "2dgs" and (normal_w > 0 or dist_w > 0)
 
-    def _loss_and_grad(values: LossInputs, batch: TrainBatch, packed_slots_arr, pending_isects):
-        packed_slots = None if packed_cap is None else (packed_slots_arr, packed_cap)
+    config = render_config(
+        trainer.cfg,
+        cameras,
+        sh_degree,
+        depth=loss_cfg.normal_loss_depth if depth_m or use_geom else None,
+        geometry=use_geom,
+        max_intersections=max_isects,
+    )
+    options = StepOptions(camera_grad=use_pose_opt, alpha_grad=not compiled, depth_normals=use_geom)
+    render: Any = render_2d if trainer.cfg.mode == "2dgs" else render_3d
 
+    def _loss_and_grad(values: LossInputs, batch: TrainBatch, pending_isects):
         def _loss_fn(args: LossInputs):
-            vm_eff = (
-                apply_pose_deltas_to_viewmats(args.pose_embeds, batch.viewmats, batch.image_ids)
-                if use_pose_opt
-                else batch.viewmats
-            )
-            out = trainer._render_splats(
-                splats=args.params,
-                viewmats=vm_eff,
-                Ks=batch.Ks,
-                width=width,
-                height=height,
-                sh_degree=sh_degree,
-                means2d_grad_carrier=args.means2d,
-                gradient_2dgs_carrier=args.gradient_2dgs,
-                render_mode_override=(
-                    loss_cfg.geometry_render_mode if depth_m or normal_w or dist_w else "RGB"
-                ),
-                distloss_override=dist_w > 0,
-                max_isects=max_isects,
-                camera_model=camera_model,
-                radial_coeffs=batch.radial_coeffs,
-                tangential_coeffs=batch.tangential_coeffs,
-                _compute_cam_grad=use_pose_opt,
-                _has_alpha_grad=not compiled,
-                _skip_isect_tail=compiled,
-                _packed_slots=packed_slots,
+            cams = batch.cameras
+            if use_pose_opt:
+                cams = cams.replace(
+                    viewmats=apply_pose_deltas_to_viewmats(
+                        args.pose_embeds, cams.viewmats, batch.image_ids
+                    )
+                )
+            out = render(
+                activated(args.params),
+                cams,
+                config,
+                means2d_perturbation=args.means2d,
+                options=options,
             )
             loss = image_loss(
                 out,
@@ -295,17 +187,8 @@ def get_trainer_loss_and_grad(
             loss = regularize_splats(
                 loss, loss_cfg, args.params["scales"], args.params["opacities"]
             )
-            info = out[-1]
-            if not compiled:
-                return loss, (info, None)
             # Keep the large intersection buffers inside the compiled computation.
-            isect_stat = _intersection_stats(info, loss, pending_isects)
-            compact = {"radii": info["radii"]}
-            if packed_cap is not None:
-                for name in ("batch_ids", "camera_ids", "gaussian_ids"):
-                    if info.get(name) is not None:
-                        compact[name] = info[name]
-            return loss, (compact, isect_stat)
+            return loss, (out.radii, _intersection_stats(out, loss, pending_isects))
 
         return jax.value_and_grad(_loss_fn, has_aux=True)(values)
 

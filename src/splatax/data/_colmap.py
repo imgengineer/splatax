@@ -59,7 +59,7 @@ _COLMAP_MODEL_BY_ID: dict[int, tuple[str, int]] = {
 class _ParsedCamera:
     camera_id: int
     colmap_model: str
-    camera_model: str  # "pinhole" or "fisheye"
+    camera_model: Literal["pinhole", "fisheye"]
     width: int
     height: int
     fx: float
@@ -113,7 +113,7 @@ def _parse_camera_params(
     p = [float(x) for x in params]
     radial: np.ndarray | None = None
     tangential: np.ndarray | None = None
-    camera_model = "pinhole"
+    camera_model: Literal["pinhole", "fisheye"] = "pinhole"
 
     if model == "SIMPLE_PINHOLE":
         fx = fy = p[0]
@@ -823,7 +823,7 @@ class ColmapParser:
         # Build per-camera intrinsic / distortion / undistortion tables.
         Ks_dict: dict[int, np.ndarray] = {}
         imsize_dict: dict[int, tuple[int, int]] = {}
-        camtype_dict: dict[int, str] = {}
+        camtype_dict: dict[int, Literal["pinhole", "fisheye"]] = {}
         colmap_model_dict: dict[int, str] = {}
         radial_coeffs_dict: dict[int, np.ndarray | None] = {}
         tangential_coeffs_dict: dict[int, np.ndarray | None] = {}

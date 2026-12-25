@@ -11,6 +11,73 @@ from jax import Array
 from ..numerics import _safe_normalize
 
 
+def invert_poses(m: Array) -> Array:
+    """Inverse of ``[..., 4, 4]`` matrices by cofactors.
+
+    Unlike ``jnp.linalg.inv``, it calls no solver library, which would split the CUDA graph of a
+    compiled training step.
+    """
+    m00, m01, m02, m03 = m[..., 0, 0], m[..., 0, 1], m[..., 0, 2], m[..., 0, 3]
+    m10, m11, m12, m13 = m[..., 1, 0], m[..., 1, 1], m[..., 1, 2], m[..., 1, 3]
+    m20, m21, m22, m23 = m[..., 2, 0], m[..., 2, 1], m[..., 2, 2], m[..., 2, 3]
+    m30, m31, m32, m33 = m[..., 3, 0], m[..., 3, 1], m[..., 3, 2], m[..., 3, 3]
+
+    # 2x2 sub-determinants of rows (2, 3) and rows (0, 1)
+    s0 = m00 * m11 - m10 * m01
+    s1 = m00 * m12 - m10 * m02
+    s2 = m00 * m13 - m10 * m03
+    s3 = m01 * m12 - m11 * m02
+    s4 = m01 * m13 - m11 * m03
+    s5 = m02 * m13 - m12 * m03
+
+    c5 = m22 * m33 - m32 * m23
+    c4 = m21 * m33 - m31 * m23
+    c3 = m21 * m32 - m31 * m22
+    c2 = m20 * m33 - m30 * m23
+    c1 = m20 * m32 - m30 * m22
+    c0 = m20 * m31 - m30 * m21
+
+    inv_det = 1.0 / (s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0)
+
+    r0 = jnp.stack(
+        [
+            (m11 * c5 - m12 * c4 + m13 * c3) * inv_det,
+            (-m01 * c5 + m02 * c4 - m03 * c3) * inv_det,
+            (m31 * s5 - m32 * s4 + m33 * s3) * inv_det,
+            (-m21 * s5 + m22 * s4 - m23 * s3) * inv_det,
+        ],
+        axis=-1,
+    )
+    r1 = jnp.stack(
+        [
+            (-m10 * c5 + m12 * c2 - m13 * c1) * inv_det,
+            (m00 * c5 - m02 * c2 + m03 * c1) * inv_det,
+            (-m30 * s5 + m32 * s2 - m33 * s1) * inv_det,
+            (m20 * s5 - m22 * s2 + m23 * s1) * inv_det,
+        ],
+        axis=-1,
+    )
+    r2 = jnp.stack(
+        [
+            (m10 * c4 - m11 * c2 + m13 * c0) * inv_det,
+            (-m00 * c4 + m01 * c2 - m03 * c0) * inv_det,
+            (m30 * s4 - m31 * s2 + m33 * s0) * inv_det,
+            (-m20 * s4 + m21 * s2 - m23 * s0) * inv_det,
+        ],
+        axis=-1,
+    )
+    r3 = jnp.stack(
+        [
+            (-m10 * c3 + m11 * c1 - m12 * c0) * inv_det,
+            (m00 * c3 - m01 * c1 + m02 * c0) * inv_det,
+            (-m30 * s3 + m31 * s1 - m32 * s0) * inv_det,
+            (m20 * s3 - m21 * s1 + m22 * s0) * inv_det,
+        ],
+        axis=-1,
+    )
+    return jnp.stack([r0, r1, r2, r3], axis=-2)
+
+
 def depth_to_points(
     depths: Array,
     camtoworlds: Array,

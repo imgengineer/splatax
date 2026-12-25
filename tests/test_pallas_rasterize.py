@@ -16,9 +16,8 @@ from _pallas_helpers import (
     _make_scene,
     _rel_l2,
 )
-from splatax._src.cameras import UnscentedTransformParameters
-from splatax._src.rendering.gaussians_2d import rasterization_2dgs
-from splatax._src.rendering.gaussians_3d import rasterization
+from splatax import ActivatedGaussians, Cameras, RenderConfig, render
+from splatax.cameras import UnscentedTransform
 
 
 @pytest.mark.gpu
@@ -58,51 +57,31 @@ def test_lpt_stable_snake_order():
 @pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas
-@pytest.mark.parametrize("rasterize_mode", ["classic", "antialiased"])
+@pytest.mark.parametrize("antialiased", [False, True])
 @pytest.mark.parametrize("tile_size", [8, 16])
-@pytest.mark.parametrize("split_sh", [False, True])
-def test_pallas_3dgs_parity_fwd_bwd(rasterize_mode, tile_size, split_sh):
+def test_pallas_3dgs_parity_fwd_bwd(antialiased, tile_size):
     """Pallas 3DGS forward & backward under @jax.jit match CuTe and pure JAX."""
     means, quats, scales, opacities, coeffs, viewmats, Ks, bg = _make_scene(seed=13, n=128, c=2)
     width, height = 96, 80
     rng = np.random.default_rng(19)
     w_rgb = jnp.asarray(rng.standard_normal((2, height, width, 4)), dtype=jnp.float32)
-    carrier = jnp.zeros((2, 128, 2), dtype=jnp.float32)
-    sh0, shN = coeffs[:, :1, :], coeffs[:, 1:, :]
+    perturbation = jnp.zeros((2, 128, 2), dtype=jnp.float32)
+    gaussians = ActivatedGaussians(means, quats, scales, opacities, coeffs[:, :1], coeffs[:, 1:])
+    config = RenderConfig(
+        sh_degree=3, depth="expected", tile_size=tile_size, antialiased=antialiased, absgrad=True
+    )
+
+    def _loss(gaussians, viewmats, perturbation):
+        cameras = Cameras(viewmats, Ks, width, height)
+        out = render(gaussians, cameras, config, background=bg, means2d_perturbation=perturbation)
+        rgb = jnp.concatenate([out.rgb, out.depth], axis=-1)
+        return jnp.sum(rgb * w_rgb) + jnp.sum(out.alpha), (rgb, out.alpha)
 
     def _eval(backend: str):
         with _backend_env(backend):
-
-            @jax.jit
-            def _step(m, q, s, op, c0, cN, vm, car):
-                def _loss(m_, q_, s_, op_, c0_, cN_, vm_, car_):
-                    c_in = (c0_, cN_) if split_sh else jnp.concatenate([c0_, cN_], axis=1)
-                    rgb, alpha, _ = rasterization(
-                        m_,
-                        q_,
-                        s_,
-                        op_,
-                        c_in,
-                        vm_,
-                        Ks,
-                        width,
-                        height,
-                        sh_degree=3,
-                        packed=False,
-                        tile_size=tile_size,
-                        backgrounds=bg,
-                        render_mode="RGB+ED",
-                        rasterize_mode=rasterize_mode,
-                        absgrad=True,
-                        means2d_grad_carrier=car_,
-                    )
-                    return jnp.sum(rgb * w_rgb) + jnp.sum(alpha), (rgb, alpha)
-
-                return jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4, 5, 6, 7), has_aux=True)(
-                    m, q, s, op, c0, cN, vm, car
-                )
-
-            return _step(means, quats, scales, opacities, sh0, shN, viewmats, carrier)
+            step = jax.jit(jax.value_and_grad(_loss, argnums=(0, 1, 2), has_aux=True))
+            value, grads = step(gaussians, viewmats, perturbation)
+            return value, jax.tree.leaves(grads)
 
     (_lc, (rc, ac)), gc = _eval("cute")
     (_lp, (rp, ap)), gp = _eval("pallas")
@@ -111,7 +90,7 @@ def test_pallas_3dgs_parity_fwd_bwd(rasterize_mode, tile_size, split_sh):
     for g_p, g_c in zip(gp, gc, strict=True):
         assert _rel_l2(g_p, g_c) < 5e-5
 
-    if rasterize_mode == "antialiased" and tile_size == 16 and not split_sh:
+    if antialiased and tile_size == 16:
         (_, (rj, aj)), gj = _eval("jax")
         assert _rel_l2(rp, rj) < 1e-5
         assert _rel_l2(ap, aj) < 1e-5
@@ -132,46 +111,36 @@ def test_pallas_2dgs_parity_fwd_bwd():
     w_rgb = jnp.asarray(rng.standard_normal((2, height, width, 4)), dtype=jnp.float32)
     w_nor = jnp.asarray(rng.standard_normal((2, height, width, 3)), dtype=jnp.float32)
     w_dist = jnp.asarray(rng.standard_normal((2, height, width, 1)), dtype=jnp.float32)
-    carrier = jnp.zeros((2, 128, 2), dtype=jnp.float32)
+    perturbation = jnp.zeros((2, 128, 2), dtype=jnp.float32)
+    gaussians = ActivatedGaussians(means, quats, scales, opacities, coeffs[:, :1], coeffs[:, 1:])
+    config = RenderConfig(
+        method="2dgs",
+        sh_degree=2,
+        depth="expected",
+        median_depth=True,
+        normals=True,
+        distortion=True,
+        tile_size=16,
+        absgrad=True,
+    )
+
+    def _loss(gaussians, viewmats, perturbation):
+        cameras = Cameras(viewmats, Ks, width, height)
+        out = render(gaussians, cameras, config, background=bg, means2d_perturbation=perturbation)
+        rgb = jnp.concatenate([out.rgb, out.depth], axis=-1)
+        loss = (
+            jnp.sum(rgb * w_rgb)
+            + jnp.sum(out.alpha)
+            + jnp.sum(out.normals * w_nor)
+            + jnp.sum(out.distortion * w_dist)
+        )
+        return loss, (rgb, out.alpha, out.normals, out.distortion, out.median_depth)
 
     def _eval(backend: str):
         with _backend_env(backend):
-
-            @jax.jit
-            def _step(m, q, s, op, co, vm, car):
-                def _loss(m_, q_, s_, op_, co_, vm_, car_):
-                    rc, ra, rn, _, rd, rmed, _ = rasterization_2dgs(
-                        m_,
-                        q_,
-                        s_,
-                        op_,
-                        co_,
-                        vm_,
-                        Ks,
-                        width,
-                        height,
-                        sh_degree=2,
-                        packed=False,
-                        tile_size=16,
-                        backgrounds=bg,
-                        render_mode="RGB+ED",
-                        absgrad=True,
-                        distloss=True,
-                        gradient_2dgs_carrier=car_,
-                    )
-                    loss = (
-                        jnp.sum(rc * w_rgb)
-                        + jnp.sum(ra)
-                        + jnp.sum(rn * w_nor)
-                        + jnp.sum(rd * w_dist)
-                    )
-                    return loss, (rc, ra, rn, rd, rmed)
-
-                return jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4, 5, 6), has_aux=True)(
-                    m, q, s, op, co, vm, car
-                )
-
-            return _step(means, quats, scales, opacities, coeffs, viewmats, carrier)
+            step = jax.jit(jax.value_and_grad(_loss, argnums=(0, 1, 2), has_aux=True))
+            value, grads = step(gaussians, viewmats, perturbation)
+            return value, jax.tree.leaves(grads)
 
     (_, out_c), gc = _eval("cute")
     (_, out_p), gp = _eval("pallas")
@@ -195,45 +164,29 @@ def test_pallas_3dgut_eval3d_parity_fwd_bwd(camera_model):
     w_rgb = jnp.asarray(rng.standard_normal((1, height, width, 4)), dtype=jnp.float32)
     w_nor = jnp.asarray(rng.standard_normal((1, height, width, 3)), dtype=jnp.float32)
 
+    gaussians = ActivatedGaussians(means, quats, scales, opacities, coeffs[:, :1], coeffs[:, 1:])
+    cameras = Cameras(viewmats, Ks, width, height, model=camera_model)
+    config = RenderConfig(
+        method="3dgut",
+        sh_degree=1,
+        depth="expected",
+        ray_depth=True,
+        normals=True,
+        tile_size=8,
+        unscented=UnscentedTransform(require_all_sigma_points_valid=True),
+    )
+
+    def _loss(gaussians):
+        out = render(gaussians, cameras, config, background=bg)
+        rgb = jnp.concatenate([out.rgb, out.depth], axis=-1)
+        loss = jnp.sum(rgb * w_rgb) + jnp.sum(out.alpha) + jnp.sum(out.normals * w_nor)
+        return loss, (rgb, out.alpha, out.normals)
+
     def _eval(backend: str):
         with _backend_env(backend):
-
-            @jax.jit
-            def _step(m, q, s, op, co):
-                def _loss(m_, q_, s_, op_, co_):
-                    rgb, alpha, meta = rasterization(
-                        m_,
-                        q_,
-                        s_,
-                        op_,
-                        co_,
-                        viewmats,
-                        Ks,
-                        width,
-                        height,
-                        sh_degree=1,
-                        packed=False,
-                        tile_size=8,
-                        backgrounds=bg,
-                        render_mode="RGB-Ed",
-                        camera_model=camera_model,
-                        with_ut=True,
-                        with_eval3d=True,
-                        return_normals=True,
-                        ut_params=UnscentedTransformParameters(require_all_sigma_points_valid=True),
-                    )
-                    nor = meta["normals"]
-                    return jnp.sum(rgb * w_rgb) + jnp.sum(alpha) + jnp.sum(nor * w_nor), (
-                        rgb,
-                        alpha,
-                        nor,
-                    )
-
-                return jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4), has_aux=True)(
-                    m, q, s, op, co
-                )
-
-            return _step(means, quats, scales, opacities, coeffs)
+            step = jax.jit(jax.value_and_grad(_loss, has_aux=True))
+            value, grads = step(gaussians)
+            return value, jax.tree.leaves(grads)
 
     (_, out_c), gc = _eval("cute")
     (_, out_p), gp = _eval("pallas")
@@ -299,44 +252,36 @@ def test_has_alpha_grad_false_parity(backend: str):
 @pytest.mark.gpu
 @pytest.mark.pallas
 @pytest.mark.parametrize(
-    ("mode", "tile_size", "width", "height"),
-    [("3dgs", 4, 2048, 520), ("2dgs", 4, 2048, 520), ("eval3d", 8, 2048, 2056)],
+    ("method", "tile_size", "width", "height"),
+    [("3dgs", 4, 2048, 520), ("2dgs", 4, 2048, 520), ("3dgut", 8, 2048, 2056)],
 )
-def test_generic_rasterizers_above_65535_tiles(mode, tile_size, width, height):
+def test_generic_rasterizers_above_65535_tiles(method, tile_size, width, height):
     """CUDA allows 65,535 blocks on the y and z axes of a grid, so tiles belong on the x axis."""
     assert (width // tile_size) * (height // tile_size) > 65_535
     means, quats, scales, opacities, coeffs, viewmats, _, _ = _make_scene(seed=3, n=64, c=1)
     colors = coeffs[:, :2].reshape(64, 6)
     K = [[1500.0, 0.0, width / 2], [0.0, 1500.0, height / 2], [0.0, 0.0, 1.0]]
-    render = rasterization_2dgs if mode == "2dgs" else rasterization
-    options = {"with_ut": True, "with_eval3d": True} if mode == "eval3d" else {}
+    gaussians = ActivatedGaussians(means, quats, scales * 0.2, opacities)
+    config = RenderConfig(method=method, tile_size=tile_size, max_intersections=1 << 18)
 
     def run(backend: str):
-        def loss(params, twist):
+        def loss(gaussians, colors, twist):
             # Backends agree on the gradient of a rigid camera motion, not on that of raw matrix
             # entries.
             x, y, z, *shift = twist
             motion = jnp.array([[0, -z, y], [z, 0, -x], [-y, x, 0], [0, 0, 0]])
             motion = jnp.column_stack([motion, jnp.array([*shift, 0.0])])
-            rgb, alpha, *_ = render(
-                *params,
-                viewmats + motion @ viewmats,
-                jnp.asarray([K], dtype=jnp.float32),
-                width,
-                height,
-                tile_size=tile_size,
-                packed=False,
-                max_isects=1 << 18,
-                **options,
-            )
-            return jnp.sum(rgb * rgb) + jnp.sum(alpha), (rgb, alpha)
+            moved = viewmats + motion @ viewmats
+            cameras = Cameras(moved, jnp.asarray([K], dtype=jnp.float32), width, height)
+            out = render(gaussians, cameras, config, colors=colors)
+            return jnp.sum(out.rgb**2) + jnp.sum(out.alpha), (out.rgb, out.alpha, out.overflow)
 
         with _backend_env(backend):
-            return jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(
-                (means, quats, scales * 0.2, opacities, colors), jnp.zeros(6)
-            )
+            step = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2), has_aux=True))
+            return step(gaussians, colors, jnp.zeros(6))
 
     got, want = run("pallas"), run("jax")
+    assert not got[0][1][2]
     for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
         assert _rel_l2(a, b) < 2e-3
 

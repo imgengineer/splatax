@@ -18,7 +18,6 @@ import os
 import subprocess
 import sys
 import time
-from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -813,7 +812,6 @@ def run_train(
         dist_start_iter=int(spec["dist_start_iter"]),
         strategy=spec["strategy"],
         mode=spec["mode"],
-        packed=False,
         absgrad=bool(spec["absgrad"]),
         antialiased=bool(spec["antialiased"]),
         cap_max=int(spec["cap_max"]),
@@ -953,17 +951,20 @@ def run_eval(
     import jax.numpy as jnp
     import numpy as np
 
-    from splatax._src.rendering.gaussians_2d import rasterization_2dgs
-    from splatax._src.rendering.gaussians_3d import rasterization
-    from splatax._src.rendering.tiles import _render_with_retry as _render_eval_frame
+    from splatax import Cameras, Gaussians, RenderConfig, render
     from splatax.data import ColmapDataset, ColmapParser
     from splatax.metrics import LPIPS, compute_image_metrics
 
     scene_out = out_dir / config_name / scene_name
     train_stats = json.loads((scene_out / "train_stats.json").read_text())
     factor = int(train_stats["factor"])
-    mode = str(train_stats["mode"])
-    rasterize_mode = "antialiased" if train_stats.get("antialiased", False) else "classic"
+    near, far = (0.2, 200.0) if train_stats["mode"] == "2dgs" else (0.01, 1e10)  # as in training
+    config = RenderConfig(
+        method=train_stats["mode"],
+        near=near,
+        far=far,
+        antialiased=bool(train_stats.get("antialiased", False)),
+    )
 
     lp = LPIPS(net="alex", backend=lpips_backend)  # type: ignore[arg-type]
 
@@ -982,70 +983,14 @@ def run_eval(
     for key, ckpt_info in train_stats["checkpoints"].items():
         ckpt_path = Path(ckpt_info["ckpt_path"])
         data = np.load(ckpt_path)
-        means = jnp.asarray(data["means"], dtype=jnp.float32)
-        scales = jnp.exp(jnp.asarray(data["scales"], dtype=jnp.float32))
-        quats = jnp.asarray(data["quats"], dtype=jnp.float32)
-        opacities = jax.nn.sigmoid(jnp.asarray(data["opacities"], dtype=jnp.float32))
-        sh0 = jnp.asarray(data["sh0"], dtype=jnp.float32)
-        shN = jnp.asarray(data["shN"], dtype=jnp.float32)
-        colors = jnp.concatenate([sh0, shN], axis=1)
-        n_gs = int(means.shape[0])
-
-        @partial(jax.jit, static_argnames=("max_isects",))
-        def _render_fixed(
-            vm: jax.Array, K: jax.Array, *, max_isects: int | None
-        ) -> tuple[jax.Array, jax.Array, jax.Array]:
-            if mode == "2dgs":
-                out = rasterization_2dgs(
-                    means=means,
-                    quats=quats,
-                    scales=scales,
-                    opacities=opacities,
-                    colors=colors,
-                    viewmats=vm,
-                    Ks=K,
-                    width=w0,
-                    height=h0,
-                    near_plane=0.2,
-                    far_plane=200.0,
-                    sh_degree=3,
-                    render_mode="RGB",
-                    packed=False,
-                    max_isects=max_isects,
-                    _skip_aux_outputs=True,
-                )
-                meta = out[-1]
-                return (
-                    jnp.clip(out[0][0, ..., :3], 0.0, 1.0),
-                    meta["max_isects_required"],
-                    meta["isect_overflow"],
-                )
-            renders, _, meta = rasterization(
-                means=means,
-                quats=quats,
-                scales=scales,
-                opacities=opacities,
-                colors=colors,
-                viewmats=vm,
-                Ks=K,
-                width=w0,
-                height=h0,
-                sh_degree=3,
-                packed=False,
-                max_isects=max_isects,
-                rasterize_mode=rasterize_mode,  # type: ignore[arg-type]
-            )
-            return (
-                jnp.clip(renders[0, ..., :3], 0.0, 1.0),
-                meta["max_isects_required"],
-                meta["isect_overflow"],
-            )
+        names = ("means", "quats", "scales", "opacities", "sh0", "shN")
+        gaussians = Gaussians(*(jnp.asarray(data[name], dtype=jnp.float32) for name in names))
+        n_gs = gaussians.num_gaussians
 
         psnrs: list[float] = []
         ssims: list[float] = []
         lpipss: list[float] = []
         render_ms_total = 0.0
-        capacity = None
         for i, item in enumerate(val_items):
             gt = jnp.asarray(item["image"], dtype=jnp.float32)
             vm = jnp.asarray(
@@ -1055,8 +1000,8 @@ def run_eval(
             )
             K = jnp.asarray(np.asarray(item["K"], dtype=np.float32)[None])
             t_r0 = time.perf_counter()
-            pred, capacity = _render_eval_frame(_render_fixed, vm, K, max_isects=capacity)
-            jax.block_until_ready(pred)
+            out = render(gaussians, Cameras(vm, K, w0, h0), config)
+            pred = jax.block_until_ready(jnp.clip(out.rgb[0], 0.0, 1.0))
             if i > 0:
                 render_ms_total += (time.perf_counter() - t_r0) * 1000.0
             m = compute_image_metrics(pred, gt, lpips_fn=lp)

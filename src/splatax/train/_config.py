@@ -185,9 +185,6 @@ class TrainConfig:
             :class:`~splatax.MCMCStrategy`.
         mode: ``"3dgs"``, ``"2dgs"`` or ``"3dgut"``. In the last mode, only the MCMC strategy adds
             Gaussians.
-        packed: Whether the projection returns only the visible Gaussians. Such steps are compiled
-            only on the Pallas backend, for 3DGS and 2DGS with pinhole cameras. They ignore
-            ``shn_active_ratio`` and ``tile_bwd_keep_ratio``.
         absgrad: Whether the default strategy uses sums of absolute gradients (AbsGS). It then
             needs a larger ``grow_grad2d``, for example 0.0006.
         grow_grad2d: Gradient above which the default strategy clones or splits a Gaussian.
@@ -273,7 +270,6 @@ class TrainConfig:
     eval_color_correct: bool = False
     strategy: Literal["default", "mcmc"] = "default"
     mode: Literal["3dgs", "2dgs", "3dgut"] = "3dgs"
-    packed: bool = False
     absgrad: bool = False
     grow_grad2d: float = 0.0002
     prune_opa: float = 0.005

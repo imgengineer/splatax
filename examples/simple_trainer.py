@@ -5,24 +5,24 @@
 """3DGS & 3DGUT multi-view trainer in JAX + Flax NNX (port of gsplat simple_trainer.py).
 
 Supports:
-- Full-model COLMAP datasets via :class:`splatax.io_manager.ColmapParser` /
-  :class:`splatax.io_manager.ColmapDataset` (``--data_type colmap --data_dir ...``),
+- Full-model COLMAP datasets via :class:`splatax.data.ColmapParser` /
+  :class:`splatax.data.ColmapDataset` (``--data_type colmap --data_dir ...``),
   NVIDIA NCore v4 captures (``--data_type ncore --data_dir /path/to/sequence.json``),
   OR a built-in synthetic multi-view scene when ``--data_dir`` is omitted.
 - ``DefaultStrategy`` and ``MCMCStrategy`` with ``SelectiveAdam`` and
   exponential ``means_lr`` decay (``--means_lr_final``).
-- Classic 3DGS (``--with_ut`` off) and 3DGUT / Eval3D (``--with_ut --with_eval3d``;
-  auto-enabled for NCore FTheta/Fisheye/distorted cameras).
+- 3DGS and 3DGUT (``--method 3dgut``), which NCore cameras with lens distortion or a
+  rolling shutter always use.
 - Optional per-view 3D Bilateral Grid (``--use_bilateral_grid``) via
-  :class:`splatax.training.BilateralGrid`.
+  :class:`splatax.nn.BilateralGrid`.
 - Optional Orbax checkpoint save/resume (``--checkpoint_dir`` / ``--resume_from``),
-  ``PngCompression`` export, and ``.ply`` saving.
+  PNG compression, and ``.ply`` saving.
 
 Usage:
     uv run python examples/simple_trainer.py --max_steps 100
     uv run python examples/simple_trainer.py --data_dir data/garden --strategy mcmc --normalize --max_steps 30000
-    uv run python examples/simple_trainer.py --data_type ncore --data_dir seq.json --ncore_camera_ids camera_front --with_ut --with_eval3d
-    uv run python examples/simple_trainer.py --with_ut --with_eval3d --use_bilateral_grid
+    uv run python examples/simple_trainer.py --data_type ncore --data_dir seq.json --ncore_camera_ids camera_front
+    uv run python examples/simple_trainer.py --method 3dgut --use_bilateral_grid
 """
 
 from __future__ import annotations
@@ -30,8 +30,8 @@ from __future__ import annotations
 import argparse
 import math
 import time
-from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -41,10 +41,10 @@ import numpy as np
 import optax
 from flax import nnx
 
-from splatax._src.rendering.gaussians_3d import rasterization
+from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, render
+from splatax.cameras import ShutterType
 from splatax.data import (
     DEFAULT_NUM_WORKERS,
-    CameraRenderData,
     ColmapDataset,
     ColmapParser,
     Frame,
@@ -56,7 +56,7 @@ from splatax.data import (
     prefetch_to_device,
 )
 from splatax.densify import DefaultStrategy, MCMCStrategy
-from splatax.io import PngCompression, export_splats
+from splatax.io import save, save_png
 from splatax.losses import fused_l1_ssim_loss, opacity_reg_loss, scale_reg_loss
 from splatax.metrics import ssim
 from splatax.nn import BilateralGrid
@@ -106,11 +106,9 @@ class Config:
     scale_reg: float = 0.0
     strategy: Literal["default", "mcmc"] = "default"
     cap_max: int = 1_000_000
-    packed: bool = False
     absgrad: bool = False
     antialiased: bool = False
-    with_ut: bool = False
-    with_eval3d: bool = False
+    method: Literal["3dgs", "3dgut"] = "3dgs"
     deterministic: bool = False
     use_bilateral_grid: bool = False
     bilateral_grid_tv_weight: float = 10.0
@@ -138,6 +136,7 @@ def _make_synthetic_dataset(
     gt_scales = jax.random.uniform(k3, (num_gt_splats, 3), minval=0.04, maxval=0.10)
     gt_opas = jax.random.uniform(k4, (num_gt_splats,), minval=0.6, maxval=0.98)
     gt_colors = jax.random.uniform(k5, (num_gt_splats, 3), minval=0.1, maxval=0.95)
+    gt = ActivatedGaussians(gt_means, gt_quats, gt_scales, gt_opas)
 
     focal = 1.0 * float(width)
     K = jnp.array(
@@ -158,10 +157,8 @@ def _make_synthetic_dataset(
         c2w[:3, 2] = fwd
         c2w[:3, 3] = eye
         vm = jnp.asarray(np.linalg.inv(c2w), dtype=jnp.float32)
-        rgb, _, _ = rasterization(
-            gt_means, gt_quats, gt_scales, gt_opas, gt_colors, vm[None], K[None], width, height
-        )
-        views.append((vm[None], K[None], rgb, None))
+        cameras = Cameras(vm[None], K[None], width, height)
+        views.append((cameras, render(gt, cameras, colors=gt_colors).rgb, None))
 
     init_pts = gt_means + jax.random.normal(k1, gt_means.shape) * 0.15
     init_rgb = jnp.full((num_gt_splats, 3), 0.5, dtype=jnp.float32)
@@ -188,7 +185,9 @@ def _load_dataset(cfg: Config):
             seed=cfg.seed,
         )
         trainset = NCoreDataset(parser, split="train", normalize_image=True)
-        cam_data = [parser.camera_render_data[cid] for cid in parser.camera_ids]
+        cam_data = [parser.cameras[cid] for cid in parser.camera_ids]
+        if not cfg.ncore_rolling_shutter:
+            cam_data = [cameras.replace(shutter=ShutterType.GLOBAL) for cameras in cam_data]
         pts = jnp.asarray(parser.points, dtype=jnp.float32)
         cols = jnp.asarray(parser.points_rgb, dtype=jnp.float32) / 255.0
         scene_scale = max(parser.scene_scale * 1.1, 1.0)
@@ -209,8 +208,7 @@ def _load_dataset(cfg: Config):
     )
     colmap_cameras = [
         (
-            jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32),
-            jnp.asarray(f.camera.K[None], dtype=jnp.float32),
+            f.camera.to_cameras(),
             jnp.asarray(f.mask[None], dtype=jnp.bool_) if f.mask is not None else None,
         )
         for f in train_frames
@@ -221,6 +219,32 @@ def _load_dataset(cfg: Config):
     extent = float(colmap_parser.scene_scale)
     scene_scale = 1.1 * extent if extent > 1e-6 else 1.0
     return None, val_frames, colmap_trainset, colmap_cameras, None, None, pts, cols, scene_scale
+
+
+# Names of the trained parameters in :class:`splatax.Gaussians`
+_FIELDS = {
+    "means": "means",
+    "quats": "quats",
+    "scales": "log_scales",
+    "opacities": "logit_opacities",
+    "sh0": "sh0",
+    "shN": "shN",
+}
+
+
+def _gaussians(splats) -> Gaussians:
+    return Gaussians(**{field: splats[name].get_value() for name, field in _FIELDS.items()})
+
+
+def _render_config(cfg: Config, cameras: Cameras, sh_degree: int, **settings) -> RenderConfig:
+    # Lens distortion and rolling shutters need 3DGUT.
+    method = cfg.method if cameras.is_plain_pinhole else "3dgut"
+    return RenderConfig(
+        method=method,
+        sh_degree=sh_degree,
+        antialiased=cfg.antialiased and method == "3dgs",
+        **settings,
+    )
 
 
 def run_training(cfg: Config) -> dict[str, float]:
@@ -281,6 +305,7 @@ def run_training(cfg: Config) -> dict[str, float]:
 
     bil_grids = BilateralGrid(num_views=num_views) if cfg.use_bilateral_grid else None
     bil_opt = nnx.Optimizer(bil_grids, optax.adam(2e-3), wrt=nnx.Param) if bil_grids else None
+    bil_graphdef = nnx.graphdef(bil_grids) if bil_grids is not None else None
 
     normalize = cfg.ncore_normalize_world_space if cfg.data_type == "ncore" else cfg.normalize
     start_step = 0
@@ -353,16 +378,33 @@ def run_training(cfg: Config) -> dict[str, float]:
     last_psnr = 0.0
     last_ssim = 0.0
     completed_loader = False
-    jit_step_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
-    jit_cache_max = 8
-    max_isects_demand = 0
+    max_intersections = None
 
-    def _bucket_isects(count: int) -> int:
-        if count <= 1024:
-            return 1024
-        bit = 1 << (count - 1).bit_length()
-        half = (bit >> 1) + (bit >> 2)
-        return half if count <= half else bit
+    @partial(jax.jit, static_argnames=("config",))
+    def _value_and_grad(
+        gaussians, perturbation, grids, cameras, target_rgb, view, mask, *, config: RenderConfig
+    ):
+        def _loss_fn(gaussians, perturbation, grids):
+            out = render(gaussians, cameras, config, means2d_perturbation=perturbation)
+            pred, target = out.rgb, target_rgb
+            loss = jnp.zeros((), dtype=jnp.float32)
+            if grids is not None:
+                grid = nnx.merge(bil_graphdef, grids)
+                pred = grid(pred, view)
+                loss = cfg.bilateral_grid_tv_weight * grid.tv_loss()
+            if mask is not None:
+                pred = jnp.where(mask[..., None], pred, 0.0)
+                target = jnp.where(mask[..., None], target, 0.0)
+            loss = loss + fused_l1_ssim_loss(pred, target, ssim_lambda=cfg.ssim_lambda)
+            if cfg.opacity_reg > 0.0:
+                loss = loss + cfg.opacity_reg * opacity_reg_loss(gaussians.logit_opacities)
+            if cfg.scale_reg > 0.0:
+                loss = loss + cfg.scale_reg * scale_reg_loss(gaussians.log_scales)
+            return loss, (pred, out.info.radii, (out.required_intersections, out.overflow))
+
+        return jax.value_and_grad(_loss_fn, argnums=(0, 1, 2), has_aux=True)(
+            gaussians, perturbation, grids
+        )
 
     try:
         for step in range(start_step, cfg.max_steps):
@@ -374,298 +416,71 @@ def run_training(cfg: Config) -> dict[str, float]:
                     cfg.max_steps,
                 )
 
-            cam_render: CameraRenderData | None = None
-            viewmats_rs = None
-            valid_mask = None
             if ncore_trainset is not None:
+                assert ncore_cam_data is not None
                 view_idx = step % num_views
                 sample = ncore_trainset[view_idx]
-                viewmats = jnp.asarray(sample["viewmat"][None], dtype=jnp.float32)
-                Ks = jnp.asarray(sample["K"][None], dtype=jnp.float32)
+                cameras = ncore_cam_data[sample["camera_idx"]].replace(
+                    viewmats=jnp.asarray(sample["viewmat"][None], dtype=jnp.float32)
+                )
+                if cameras.shutter != ShutterType.GLOBAL:
+                    end = jnp.asarray(sample["viewmat_end"][None], dtype=jnp.float32)
+                    cameras = cameras.replace(viewmats_end=end)
                 target_rgb = jnp.asarray(sample["image"][None], dtype=jnp.float32)
-                if "mask" in sample:
-                    valid_mask = jnp.asarray(sample["mask"][None], dtype=jnp.bool_)
-                assert ncore_cam_data is not None
-                cam_render = ncore_cam_data[sample["camera_idx"]]
-                if cfg.ncore_rolling_shutter:
-                    viewmats_rs = jnp.asarray(sample["viewmat_end"][None], dtype=jnp.float32)
+                mask = jnp.asarray(sample["mask"][None], dtype=bool) if "mask" in sample else None
             elif colmap_iter is not None:
                 assert colmap_cameras is not None and u8_to_f32 is not None
                 view_idx, rgb_u8 = next(colmap_items)
-                viewmats, Ks, valid_mask = colmap_cameras[int(view_idx)]
+                cameras, mask = colmap_cameras[int(view_idx)]
                 target_rgb = u8_to_f32(rgb_u8)
             else:
                 assert views is not None
                 view_idx = step % num_views
-                viewmats, Ks, target_rgb, valid_mask = views[view_idx]
+                cameras, target_rgb, mask = views[view_idx]
 
-            height, width = int(target_rgb.shape[1]), int(target_rgb.shape[2])
-            sh_degree = min(step // max(cfg.sh_degree_interval, 1), cfg.sh_degree)
             n = scene.num_gaussians()
-
-            extra_rast_kwargs = (
-                cam_render.to_rasterization_kwargs(use_rolling_shutter=cfg.ncore_rolling_shutter)
-                if cam_render is not None
-                else {}
-            )
-            use_ut = cfg.with_ut or (cam_render is not None and cam_render.requires_ut)
-            use_eval3d = cfg.with_eval3d or (cam_render is not None and cam_render.requires_ut)
-            effective_packed = cfg.packed and not (use_ut or use_eval3d)
-            if viewmats_rs is not None:
-                extra_rast_kwargs["viewmats_rs"] = viewmats_rs
-
-            raw_params = {k: v.get_value() for k, v in scene.splats.items()}
-            n_cams = int(viewmats.shape[0])
-            carrier = jnp.zeros((n_cams, n, 2), dtype=jnp.float32)
-            bil_graphdef, bil_state = (
-                nnx.split(bil_grids, nnx.Param) if bil_grids is not None else (None, None)
-            )
-            view_idx_arr = jnp.array([view_idx], dtype=jnp.int32)
-            need_log = (
-                (step + 1) % max(cfg.log_every, 1) == 0
-                or step == start_step
-                or step == cfg.max_steps - 1
-            )
-
-            def _eval_loss(
-                p_dict,
-                c_m2d,
-                b_state,
-                vm,
-                ks,
-                tgt,
-                v_idx,
-                v_mask,
-                rast_kw: dict[str, Any],
-                *,
-                w_img: int,
-                h_img: int,
-                deg: int,
-                ut_on: bool,
-                eval3d_on: bool,
-                packed_on: bool,
-                bg_def: Any,
-                max_isects_arg: int | None = None,
-                jitted: bool = False,
-            ):
-                colors: Any = (
-                    jnp.concatenate([p_dict["sh0"], p_dict["shN"]], axis=1)
-                    if packed_on
-                    else (p_dict["sh0"], p_dict["shN"])
-                )
-                renders, _alphas, info_out = rasterization(
-                    means=p_dict["means"],
-                    quats=p_dict["quats"],
-                    scales=jnp.exp(p_dict["scales"]),
-                    opacities=jax.nn.sigmoid(p_dict["opacities"]),
-                    colors=colors,
-                    viewmats=vm,
-                    Ks=ks,
-                    width=w_img,
-                    height=h_img,
-                    sh_degree=deg,
-                    packed=packed_on,
-                    absgrad=cfg.absgrad,
-                    max_isects=max_isects_arg,
-                    rasterize_mode="antialiased" if (cfg.antialiased and not ut_on) else "classic",
-                    with_ut=ut_on,
-                    with_eval3d=eval3d_on,
-                    means2d_grad_carrier=c_m2d,
-                    deterministic=cfg.deterministic,
-                    _compute_cam_grad=not jitted,
-                    _has_alpha_grad=not jitted,
-                    _skip_isect_tail=jitted,
-                    **rast_kw,
-                )
-                pred_out = renders
-                target = tgt
-                tv = jnp.zeros((), dtype=jnp.float32)
-                if bg_def is not None and b_state is not None:
-                    bg_mod = nnx.merge(bg_def, b_state)
-                    pred_out = bg_mod(pred_out, v_idx)
-                    tv = cfg.bilateral_grid_tv_weight * bg_mod.tv_loss()
-                if v_mask is not None:
-                    pred_out = jnp.where(v_mask[..., None], pred_out, 0.0)
-                    target = jnp.where(v_mask[..., None], target, 0.0)
-                loss_val = fused_l1_ssim_loss(pred_out, target, ssim_lambda=cfg.ssim_lambda) + tv
-                if cfg.opacity_reg > 0.0:
-                    loss_val = loss_val + cfg.opacity_reg * opacity_reg_loss(p_dict["opacities"])
-                if cfg.scale_reg > 0.0:
-                    loss_val = loss_val + cfg.scale_reg * scale_reg_loss(p_dict["scales"])
-                return loss_val, info_out, pred_out
-
-            jit_key: tuple[Any, ...] | None = None
-            static_extra: tuple[tuple[str, Any], ...] = ()
-            dyn_keys: tuple[str, ...] = ()
-            dyn_vals: tuple[jax.Array, ...] = ()
-            max_isects_cur: int | None = None
-            max_isects_bound = 0
-            if not effective_packed and n > 0:
-                s_items: list[tuple[str, Any]] = []
-                d_keys: list[str] = []
-                d_vals: list[jax.Array] = []
-                for k_name in sorted(extra_rast_kwargs):
-                    val = extra_rast_kwargs[k_name]
-                    if isinstance(val, (jax.Array, np.ndarray)):
-                        arr = jnp.asarray(val)
-                        d_keys.append(k_name)
-                        d_vals.append(arr)
-                    else:
-                        s_items.append((k_name, val))
-                static_extra = tuple(s_items)
-                dyn_keys = tuple(d_keys)
-                dyn_vals = tuple(d_vals)
-                dyn_sig = tuple(
-                    (k_n, v_a.shape, str(v_a.dtype))
-                    for k_n, v_a in zip(dyn_keys, dyn_vals, strict=True)
-                )
-                max_isects_bound = n * n_cams * math.ceil(width / 16) * math.ceil(height / 16)
-                max_isects_cur = min(
-                    max_isects_bound, max(n * n_cams * 32, 8192, max_isects_demand)
-                )
-                cand_key = (
-                    n,
-                    n_cams,
-                    height,
-                    width,
+            sh_degree = min(step // max(cfg.sh_degree_interval, 1), cfg.sh_degree)
+            gaussians = _gaussians(scene.splats)
+            perturbation = jnp.zeros((1, n, 2), dtype=jnp.float32)
+            overflow = True
+            while overflow:
+                config = _render_config(
+                    cfg,
+                    cameras,
                     sh_degree,
-                    use_ut,
-                    use_eval3d,
-                    valid_mask is not None,
-                    bil_graphdef is not None,
-                    static_extra,
-                    dyn_sig,
-                    max_isects_cur,
+                    absgrad=cfg.absgrad,
+                    deterministic=cfg.deterministic,
+                    max_intersections=max_intersections,
+                    info=True,
                 )
-                try:
-                    hash(cand_key)
-                except TypeError:
-                    jit_key = None
-                else:
-                    jit_key = cand_key
-
-            if jit_key is not None:
-                step_fn = jit_step_cache.get(jit_key)
-                if step_fn is None:
-                    s_extra_dict = dict(static_extra)
-                    d_keys_cap = dyn_keys
-                    mi_cap = max_isects_cur
-                    w_cap, h_cap, deg_cap = width, height, sh_degree
-                    ut_cap, eval3d_cap, bg_def_cap = use_ut, use_eval3d, bil_graphdef
-
-                    @jax.jit
-                    def _jitted_val_and_grad(
-                        p_dict, c_m2d, b_state, vm, ks, tgt, v_idx, v_mask, d_vals_t
-                    ):
-                        rast_kw = dict(s_extra_dict)
-                        for k_n, v_a in zip(d_keys_cap, d_vals_t, strict=True):
-                            rast_kw[k_n] = v_a
-
-                        def _inner(p_d, cm, bs):
-                            lv, inf, pr = _eval_loss(
-                                p_d,
-                                cm,
-                                bs,
-                                vm,
-                                ks,
-                                tgt,
-                                v_idx,
-                                v_mask,
-                                rast_kw,
-                                w_img=w_cap,
-                                h_img=h_cap,
-                                deg=deg_cap,
-                                ut_on=ut_cap,
-                                eval3d_on=eval3d_cap,
-                                packed_on=False,
-                                bg_def=bg_def_cap,
-                                max_isects_arg=mi_cap,
-                                jitted=True,
-                            )
-                            isect_stat = jnp.stack(
-                                [inf["max_isects_required"], inf["isect_overflow"]]
-                            ).astype(jnp.int32)
-                            return lv, (inf["radii"], isect_stat, pr)
-
-                        return jax.value_and_grad(_inner, argnums=(0, 1, 2), has_aux=True)(
-                            p_dict, c_m2d, b_state
-                        )
-
-                    jit_step_cache[jit_key] = _jitted_val_and_grad
-                    while len(jit_step_cache) > jit_cache_max:
-                        jit_step_cache.popitem(last=False)
-                    step_fn = _jitted_val_and_grad
-                else:
-                    jit_step_cache.move_to_end(jit_key)
-
-                (loss, (radii_out, isect_stat, pred)), (p_grads, m2d_grad, b_grads) = step_fn(
-                    raw_params,
-                    carrier,
-                    bil_state,
-                    viewmats,
-                    Ks,
+                (loss, (pred, radii, pairs)), (grads, m2d_grad, b_grads) = _value_and_grad(
+                    gaussians,
+                    perturbation,
+                    None if bil_grids is None else nnx.state(bil_grids, nnx.Param),
+                    cameras,
                     target_rgb,
-                    view_idx_arr,
-                    valid_mask,
-                    dyn_vals,
+                    jnp.array([view_idx], dtype=jnp.int32),
+                    mask,
+                    config=config,
                 )
-                info: dict[str, Any] = {
-                    "radii": radii_out,
-                    "width": width,
-                    "height": height,
-                    "n_cameras": n_cams,
-                    "n_batches": 1,
-                    "means2d": carrier,
-                }
-                if need_log or step < start_step + 20 or step % 50 == 0:
-                    req_pairs, overflowed = (int(v) for v in np.asarray(isect_stat))
-                    if overflowed:
-                        max_isects_demand = max(
-                            max_isects_demand, min(_bucket_isects(req_pairs * 2), max_isects_bound)
-                        )
-            else:
-
-                def _loss_fn(p_dict, c_m2d, b_state):
-                    lv, inf, pr = _eval_loss(
-                        p_dict,
-                        c_m2d,
-                        b_state,
-                        viewmats,
-                        Ks,
-                        target_rgb,
-                        view_idx_arr,
-                        valid_mask,
-                        extra_rast_kwargs,
-                        w_img=width,
-                        h_img=height,
-                        deg=sh_degree,
-                        ut_on=use_ut,
-                        eval3d_on=use_eval3d,
-                        packed_on=effective_packed,
-                        bg_def=bil_graphdef,
-                    )
-                    return lv, (inf, pr)
-
-                (loss, (info, pred)), (p_grads, m2d_grad, b_grads) = jax.value_and_grad(
-                    _loss_fn, argnums=(0, 1, 2), has_aux=True
-                )(raw_params, carrier, bil_state)
-
-            if m2d_grad is not None:
-                info["means2d_absgrad" if cfg.absgrad else "means2d_grad"] = m2d_grad
+                required, overflow = (int(value) for value in jax.device_get(pairs))
+                if overflow:
+                    # A compiled function has a fixed capacity for the (tile, Gaussian) pairs.
+                    max_intersections = 1 << (required - 1).bit_length()
+            info: dict[str, Any] = {
+                "radii": radii,
+                "width": cameras.width,
+                "height": cameras.height,
+                "n_cameras": 1,
+                "means2d": perturbation,
+                "means2d_absgrad" if cfg.absgrad else "means2d_grad": m2d_grad,
+            }
 
             strategy.step_pre_backward(scene.splats, optimizers, strategy_state, step, info)
 
-            radii = info.get("radii")
-            if radii is not None:
-                if effective_packed and info.get("gaussian_ids") is not None:
-                    vis = jnp.zeros((n,), dtype=jnp.bool_).at[info["gaussian_ids"]].set(True)
-                else:
-                    vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
-            else:
-                vis = jnp.ones((n,), dtype=jnp.bool_)
-
+            vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
             for name, opt in optimizers.items():
-                opt.step(visibility=vis, grads=p_grads[name])
+                opt.step(visibility=vis, grads=getattr(grads, _FIELDS[name]))
 
             if bil_opt is not None and b_grads is not None:
                 bil_opt.update(bil_grids, b_grads)
@@ -682,17 +497,17 @@ def run_training(cfg: Config) -> dict[str, float]:
                 )
             else:
                 strategy.step_post_backward(
-                    scene.splats,
-                    optimizers,
-                    strategy_state,
-                    step,
-                    info,
-                    packed=effective_packed,
-                    scene=scene,
+                    scene.splats, optimizers, strategy_state, step, info, scene=scene
                 )
+            if scene.num_gaussians() != n:
+                _value_and_grad.clear_cache()  # each number of Gaussians compiles its own function
 
             last_loss = float(loss)
-            if need_log:
+            if (
+                (step + 1) % max(cfg.log_every, 1) == 0
+                or step == start_step
+                or step == cfg.max_steps - 1
+            ):
                 pred_clip = jnp.clip(pred, 0.0, 1.0)
                 mse = float(jnp.mean((pred_clip - target_rgb) ** 2))
                 last_psnr = -10.0 * math.log10(max(mse, 1e-10))
@@ -736,20 +551,10 @@ def run_training(cfg: Config) -> dict[str, float]:
     elapsed = time.perf_counter() - t0
     if cfg.save_ply or cfg.compress_png:
         cfg.result_dir.mkdir(parents=True, exist_ok=True)
-        splats_np = {k: v.get_value() for k, v in scene.splats.items()}
         if cfg.save_ply:
-            export_splats(
-                means=splats_np["means"],
-                scales=splats_np["scales"],
-                quats=splats_np["quats"],
-                opacities=splats_np["opacities"],
-                sh0=splats_np["sh0"],
-                shN=splats_np["shN"],
-                format="ply",
-                save_to=str(cfg.result_dir / "splats.ply"),
-            )
+            save(cfg.result_dir / "splats.ply", _gaussians(scene.splats))
         if cfg.compress_png:
-            PngCompression().compress(str(cfg.result_dir / "compressed"), splats_np)
+            save_png(cfg.result_dir / "compressed", _gaussians(scene.splats))
 
     result: dict[str, float] = {
         "loss": last_loss,
@@ -761,32 +566,11 @@ def run_training(cfg: Config) -> dict[str, float]:
     if val_frames:
         assert u8_to_f32 is not None
         val_psnrs: list[float] = []
-        raw_params = {k: v.get_value() for k, v in scene.splats.items()}
-        colors = jnp.concatenate([raw_params["sh0"], raw_params["shN"]], axis=1)
+        gaussians = _gaussians(scene.splats)
         for f in val_frames:
-            vm = jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32)
-            K = jnp.asarray(f.camera.K[None], dtype=jnp.float32)
-            tgt = u8_to_f32(f.load_rgb())
-            h, w = int(tgt.shape[1]), int(tgt.shape[2])
-            pred_val, _, _ = rasterization(
-                means=raw_params["means"],
-                quats=raw_params["quats"],
-                scales=jnp.exp(raw_params["scales"]),
-                opacities=jax.nn.sigmoid(raw_params["opacities"]),
-                colors=colors,
-                viewmats=vm,
-                Ks=K,
-                width=w,
-                height=h,
-                sh_degree=cfg.sh_degree,
-                packed=False,
-                rasterize_mode="antialiased"
-                if (cfg.antialiased and not cfg.with_ut)
-                else "classic",
-                with_ut=cfg.with_ut,
-                with_eval3d=cfg.with_eval3d,
-            )
-            mse_v = float(jnp.mean((jnp.clip(pred_val, 0.0, 1.0) - tgt) ** 2))
+            cameras, tgt = f.camera.to_cameras(), u8_to_f32(f.load_rgb())
+            out = render(gaussians, cameras, _render_config(cfg, cameras, cfg.sh_degree))
+            mse_v = float(jnp.mean((jnp.clip(out.rgb, 0.0, 1.0) - tgt) ** 2))
             val_psnrs.append(-10.0 * math.log10(max(mse_v, 1e-10)))
         result["val_psnr"] = float(np.mean(val_psnrs))
         print(f"Val ({len(val_frames)} views) | PSNR={result['val_psnr']:.2f} dB")
@@ -853,15 +637,18 @@ def main() -> None:
         default=1_000_000,
         help="Maximum number of Gaussians with --strategy mcmc (default: 1000000)",
     )
-    parser.add_argument("--packed", action="store_true")
     parser.add_argument("--absgrad", action="store_true")
     parser.add_argument("--antialiased", action="store_true")
-    parser.add_argument("--with_ut", action="store_true")
-    parser.add_argument("--with_eval3d", action="store_true")
+    parser.add_argument(
+        "--method",
+        choices=["3dgs", "3dgut"],
+        default="3dgs",
+        help="NCore cameras with lens distortion or a rolling shutter always use 3dgut",
+    )
     parser.add_argument(
         "--deterministic",
         action="store_true",
-        help="Bitwise-reproducible 3DGS gradients (rasterization(deterministic=True))",
+        help="Bitwise-reproducible 3DGS gradients (RenderConfig(deterministic=True))",
     )
     parser.add_argument("--use_bilateral_grid", action="store_true")
     parser.add_argument("--compress_png", action="store_true")

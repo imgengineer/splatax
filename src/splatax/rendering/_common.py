@@ -1,0 +1,221 @@
+# SPDX-FileCopyrightText: Copyright 2024-2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Steps shared by the renderers of 3D and of flat Gaussians."""
+
+from __future__ import annotations
+
+import math
+from typing import NamedTuple
+
+import jax.numpy as jnp
+from jax import Array
+
+from .._src.ops.projection import spherical_harmonics
+from ..gaussians import ActivatedGaussians
+from ._config import RenderConfig, RenderInfo
+
+
+class StepOptions(NamedTuple):
+    """What the compiled training step may skip or take over from the renderer.
+
+    Attributes:
+        camera_grad: Compute the gradients of the cameras.
+        alpha_grad: Compute the gradient of the alpha.
+        shN_grad: Compute the gradient of the higher spherical harmonics coefficients.
+        raw_activations: ``scales`` and ``opacities`` are log scales and logits, which the
+            projection kernel activates.
+        visible_only: Write projected values for visible Gaussians only, where possible.
+        projection_carriers: Zeros added to the projected values. Their gradients are those of
+            the projection, which the optimizer kernel then pulls back itself.
+        means_sh: Means that receive the gradient of the view directions.
+        defer_sh_grad: Return the evaluated colors, whose gradient the optimizer kernel pulls
+            back to the coefficients.
+        active_sh_degree: Current degree as an array, to change it without recompiling.
+        shN_gate: Second moments of ``shN`` and the threshold below which its gradient is
+            skipped.
+        camera_space_normals: Leave normals in camera space.
+        depth_normals: Return the normals of the rendered depth.
+        raw_depth: Return the accumulated depth even for ``depth="expected"``.
+    """
+
+    camera_grad: bool = True
+    alpha_grad: bool = True
+    shN_grad: bool = True
+    raw_activations: bool = False
+    visible_only: bool = False
+    projection_carriers: tuple[Array, ...] | None = None
+    means_sh: Array | None = None
+    defer_sh_grad: bool = False
+    active_sh_degree: Array | None = None
+    shN_gate: tuple[Array, Array] | None = None
+    camera_space_normals: bool = False
+    depth_normals: bool = False
+    raw_depth: bool = False
+
+
+class Rendered(NamedTuple):
+    """Result of a renderer.
+
+    Attributes:
+        image: Color channels, followed by the depth if it is rendered, ``(..., C, H, W, D)``.
+        alpha: Alpha, ``(..., C, H, W, 1)``.
+        radii: ``int32`` radii of the projected Gaussians, ``(..., C, N, 2)``.
+        required: Number of (tile, Gaussian) pairs, ``()``.
+        overflow: Whether pairs were dropped, ``()``.
+        extras: Rendered extra channels.
+        normals: Rendered normals.
+        depth_normals: Normals of the rendered depth.
+        distortion: Depth distortion.
+        median_depth: Median depth.
+        sh_colors: Evaluated colors for ``StepOptions.defer_sh_grad``. ``None`` if the gradient
+            is zero for invisible Gaussians.
+        projected: Projected values that ``StepOptions.projection_carriers`` were added to.
+        vis_words: Visibility of the Gaussians, one bit each.
+        info: Projected Gaussians and tile lists.
+    """
+
+    image: Array
+    alpha: Array
+    radii: Array
+    required: Array
+    overflow: Array
+    extras: Array | None = None
+    normals: Array | None = None
+    depth_normals: Array | None = None
+    distortion: Array | None = None
+    median_depth: Array | None = None
+    sh_colors: Array | None = None
+    projected: tuple[Array, ...] | None = None
+    vis_words: Array | None = None
+    info: RenderInfo | None = None
+
+
+def sh_degree_of(splats: ActivatedGaussians, config: RenderConfig) -> int:
+    """Degree up to which the coefficients of ``splats`` are evaluated."""
+    if splats.sh0 is None:
+        raise ValueError("Pass colors, or Gaussians with spherical harmonics coefficients")
+    stored = 1 + (0 if splats.shN is None else int(splats.shN.shape[-2]))
+    degree = math.isqrt(stored) - 1 if config.sh_degree is None else config.sh_degree
+    if (degree + 1) ** 2 > stored:
+        raise ValueError(f"sh_degree={degree} needs {(degree + 1) ** 2} coefficients, got {stored}")
+    return degree
+
+
+def sh_coefficients(splats: ActivatedGaussians) -> tuple[Array, Array]:
+    """``(sh0, shN)``, with an empty ``shN`` if there is none."""
+    assert splats.sh0 is not None
+    sh0, shN = splats.sh0, splats.shN
+    if shN is None:
+        shN = jnp.zeros((*sh0.shape[:-2], 0, sh0.shape[-1]), sh0.dtype)
+    return sh0, shN
+
+
+def per_camera(values: Array, batch_shape: tuple[int, ...], cameras: int, n: int) -> Array:
+    """``values`` of shape ``[..., N, D]`` or ``[..., C, N, D]`` as ``[..., C, N, D]``."""
+    has_c_dim = values.ndim == len(batch_shape) + 3
+    if values.shape[-3 if has_c_dim else -2 : -1] != ((cameras, n) if has_c_dim else (n,)):
+        raise ValueError(
+            f"Expected values of shape [..., N, D] or [..., C, N, D] with C={cameras} and N={n}, "
+            f"got {values.shape}. Spherical harmonics coefficients [N, K, D] need extras_sh_degree."
+        )
+    if has_c_dim:
+        return values
+    return jnp.broadcast_to(values[..., None, :, :], (*batch_shape, cameras, n, values.shape[-1]))
+
+
+def evaluate_colors(
+    coeffs: tuple[Array, Array],
+    sh_degree: int,
+    means: Array,
+    viewmats: Array,
+    viewmats_end: Array | None,
+    radii: Array,
+    visible: Array,
+    options: StepOptions,
+    visible_only: bool,
+) -> Array:
+    """Evaluate spherical harmonics colors ``[..., C, N, 3]``."""
+    return spherical_harmonics(
+        sh_degree,
+        means,
+        viewmats,
+        coeffs,
+        masks=visible,
+        viewmats_rs=viewmats_end,
+        clamp_rgb=True,
+        _skip_shN_grad=not options.shN_grad,
+        _compute_cam_grad=options.camera_grad,
+        _defer_bwd=options.defer_sh_grad,
+        _visible_only=visible_only,
+        _radii_mask=radii,
+        _active_sh_degree=options.active_sh_degree,
+        _shn_v_gate=options.shN_gate,
+    )
+
+
+def pack_sh3_inputs(
+    means: Array,
+    viewmats: Array,
+    coeffs: tuple[Array, Array] | None,
+    sh_degree: int | None,
+    active_degree: Array | None,
+    *,
+    pallas: bool,
+    is_2dgs: bool,
+) -> tuple[Array, Array, Array, Array] | None:
+    """Defer eligible SH3 evaluation to the compact rasterizer's packing kernel."""
+    n = means.shape[-2]
+    if not (
+        sh_degree == 3
+        and coeffs is not None
+        and coeffs[0].shape == (n, 1, 3)
+        and coeffs[1].shape == (n, 15, 3)
+        and means.dtype == coeffs[0].dtype == coeffs[1].dtype == jnp.float32
+    ):
+        return None
+    if pallas:
+        from .._src.pallas._mgpu import _is_blackwell
+
+        if not _is_blackwell():
+            return None
+
+    def degree_array() -> Array:
+        if active_degree is None:
+            return jnp.full((1,), 3, dtype=jnp.int32)
+        return jnp.asarray(active_degree, dtype=jnp.int32).reshape(1)
+
+    # Preserve the existing StableHLO operation order and compilation cache keys.
+    # Blackwell 3DGS reshapes the degree after the three feature buffers.
+    degree = None if pallas and not is_2dgs else degree_array()
+    return (
+        means.reshape(-1),
+        viewmats.astype(jnp.float32).reshape(-1),
+        coeffs[1].reshape(-1),
+        degree if degree is not None else degree_array(),
+    )
+
+
+def pad_background(
+    background: Array | None, color_dim: int, extra_dim: int, has_depth: bool, dtype
+) -> Array | None:
+    """Extend ``background`` with zeros for the depth channel and, if left out, the extras."""
+    if background is None:
+        return None
+    if color_dim + extra_dim == 0:
+        raise ValueError("background needs color or extras, a depth has none")
+    bg_arr = jnp.asarray(background, dtype=dtype)
+    if bg_arr.shape[-1] not in (color_dim or extra_dim, color_dim + extra_dim):
+        raise ValueError(
+            f"background needs one value for each of the {color_dim} color channels"
+            + (f", optionally followed by the {extra_dim} extras" if extra_dim else "")
+            + f", got shape {bg_arr.shape}"
+        )
+    pad_ch = color_dim + extra_dim + int(has_depth) - bg_arr.shape[-1]
+    if pad_ch:
+        return jnp.concatenate(
+            [bg_arr, jnp.zeros((*bg_arr.shape[:-1], pad_ch), dtype=bg_arr.dtype)], axis=-1
+        )
+    return bg_arr

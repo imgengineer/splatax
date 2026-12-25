@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for sparse tile rendering, contributing Gaussian queries, and index-range ops."""
+"""Tests for rendering selected pixels and for queries of the Gaussians that contribute to pixels."""
 
 from __future__ import annotations
+
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -11,327 +13,9 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env
-from splatax._src.ops.intersection import (
-    encode_tile_offsets,
-    intersect_tiles,
-    intersect_tiles_sparse,
-    sparse_tile_layout,
-)
-from splatax._src.ops.projection import project_2dgs, project_3dgs
-from splatax._src.ops.queries import (
-    contributing_gaussian_ids,
-    contributing_gaussian_ids_sparse,
-    count_contributing_gaussians,
-    count_contributing_gaussians_sparse,
-    indices_in_range_2dgs,
-    indices_in_range_3dgs,
-    top_contributing_gaussian_ids,
-    top_contributing_gaussian_ids_sparse,
-)
-from splatax._src.ops.rasterization import rasterize_3dgs, rasterize_3dgs_sparse
+from splatax import Cameras, ops
 
-
-def _setup_sparse_test():
-    k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(40), 5)
-    N = 24
-    width, height, tile_size = 32, 32, 16
-    tile_w, tile_h = width // tile_size, height // tile_size
-    means = jax.random.uniform(k1, (N, 3), minval=-0.8, maxval=0.8, dtype=jnp.float32)
-    means = means.at[:, 2].add(3.5)
-    quats = jax.random.normal(k2, (N, 4), dtype=jnp.float32)
-    quats = quats / jnp.linalg.norm(quats, axis=-1, keepdims=True)
-    scales = jax.random.uniform(k3, (N, 3), minval=0.1, maxval=0.3, dtype=jnp.float32)
-    opacities = jax.random.uniform(k4, (N,), minval=0.2, maxval=0.85, dtype=jnp.float32)
-    colors = jax.random.uniform(k5, (1, N, 3), minval=0.1, maxval=0.9, dtype=jnp.float32)
-    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
-    Ks = jnp.array([[[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    radii, means2d, depths, conics, _ = project_3dgs(
-        means, None, quats, scales, viewmats, Ks, width, height, packed=False
-    )
-    return (
-        means,
-        quats,
-        scales,
-        opacities[None],
-        colors,
-        viewmats,
-        Ks,
-        radii,
-        means2d,
-        depths,
-        conics,
-        width,
-        height,
-        tile_size,
-        tile_w,
-        tile_h,
-    )
-
-
-def test_sparse_tile_rendering_matches_dense_and_grads():
-    (
-        _,
-        _,
-        _,
-        opacities,
-        colors,
-        _,
-        _,
-        radii,
-        means2d,
-        depths,
-        conics,
-        width,
-        height,
-        tile_size,
-        tile_w,
-        tile_h,
-    ) = _setup_sparse_test()
-
-    # Dense reference
-    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, tile_size, tile_w, tile_h)
-    isect_offsets = encode_tile_offsets(isect_ids, 1, tile_w, tile_h)
-    dense_rgb, dense_alpha = rasterize_3dgs(
-        means2d, conics, colors, opacities, width, height, tile_size, isect_offsets, flatten_ids
-    )
-
-    # Sparse subset of pixels across active tiles: (row, col) = (y, x)
-    pixels = jnp.array([[4, 4], [8, 12], [6, 20], [24, 24], [22, 8]], dtype=jnp.int32)
-    image_ids = jnp.zeros((5,), dtype=jnp.int32)
-    active_tiles, tile_mask, tile_pixel_mask, tile_pixel_cumsum, pixel_map = sparse_tile_layout(
-        pixels, image_ids, 1, tile_size, tile_w, tile_h
-    )
-    sp_offsets, sp_flatten_ids = intersect_tiles_sparse(
-        means2d, radii, depths, tile_mask, active_tiles, 1, tile_size, tile_w, tile_h
-    )
-
-    def sp_fn(c, o):
-        return rasterize_3dgs_sparse(
-            means2d,
-            conics,
-            c,
-            o,
-            image_ids,
-            active_tiles,
-            sp_offsets,
-            sp_flatten_ids,
-            tile_pixel_mask,
-            tile_pixel_cumsum,
-            pixel_map,
-            width,
-            height,
-            tile_size,
-            tile_w,
-            tile_h,
-        )
-
-    sp_rgb, sp_alpha = sp_fn(colors, opacities)
-    assert sp_rgb.shape == (5, 3)
-    assert sp_alpha.shape == (5, 1)
-
-    for i in range(5):
-        py, px = int(pixels[i, 0]), int(pixels[i, 1])
-        assert jnp.allclose(sp_rgb[i], dense_rgb[0, py, px], atol=1e-4)
-        assert jnp.allclose(sp_alpha[i], dense_alpha[0, py, px], atol=1e-4)
-
-    # Gradients through sparse rasterizer
-    g_c, g_o = jax.grad(lambda c, o: jnp.sum(sp_fn(c, o)[0] ** 2), argnums=(0, 1))(
-        colors, opacities
-    )
-    assert jnp.all(jnp.isfinite(g_c)) and jnp.all(jnp.isfinite(g_o))
-
-
-def test_contributing_gaussian_queries_dense_and_sparse():
-    (
-        _,
-        _,
-        _,
-        opacities,
-        _,
-        _,
-        _,
-        radii,
-        means2d,
-        depths,
-        conics,
-        width,
-        height,
-        tile_size,
-        tile_w,
-        tile_h,
-    ) = _setup_sparse_test()
-
-    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, tile_size, tile_w, tile_h)
-    isect_offsets = encode_tile_offsets(isect_ids, 1, tile_w, tile_h)
-
-    num_contrib, alphas = count_contributing_gaussians(
-        means2d, conics, opacities, width, height, tile_size, isect_offsets, flatten_ids
-    )
-    assert num_contrib.shape == (1, height, width)
-    assert alphas.shape == (1, height, width)
-
-    ids_dense, weights_dense = contributing_gaussian_ids(
-        means2d,
-        conics,
-        opacities,
-        width,
-        height,
-        tile_size,
-        isect_offsets,
-        flatten_ids,
-        num_contrib,
-    )
-    assert ids_dense.shape[:3] == (1, height, width)
-    assert weights_dense.shape == ids_dense.shape
-
-    top_k = 4
-    top_ids, top_weights = top_contributing_gaussian_ids(
-        means2d,
-        conics,
-        opacities,
-        width,
-        height,
-        tile_size,
-        isect_offsets,
-        flatten_ids,
-        top_k,
-    )
-    assert top_ids.shape == (1, height, width, top_k)
-    assert top_weights.shape == (1, height, width, top_k)
-
-    # Sparse queries at selected pixels: (row, col)
-    pixels = jnp.array([[16, 16], [14, 10], [18, 20]], dtype=jnp.int32)
-    image_ids = jnp.zeros((3,), dtype=jnp.int32)
-    active_tiles, tile_mask, tile_pixel_mask, tile_pixel_cumsum, pixel_map = sparse_tile_layout(
-        pixels, image_ids, 1, tile_size, tile_w, tile_h
-    )
-    sp_offsets, sp_flat = intersect_tiles_sparse(
-        means2d, radii, depths, tile_mask, active_tiles, 1, tile_size, tile_w, tile_h
-    )
-
-    sp_num, sp_alpha = count_contributing_gaussians_sparse(
-        means2d,
-        conics,
-        opacities,
-        active_tiles,
-        sp_offsets,
-        sp_flat,
-        tile_pixel_mask,
-        tile_pixel_cumsum,
-        pixel_map,
-        width,
-        height,
-        tile_size,
-        tile_w,
-        tile_h,
-    )
-    for i in range(3):
-        py, px = int(pixels[i, 0]), int(pixels[i, 1])
-        assert int(sp_num[i]) == int(num_contrib[0, py, px])
-        assert jnp.allclose(sp_alpha[i], alphas[0, py, px], atol=1e-4)
-
-    sp_c_ids, sp_c_w = contributing_gaussian_ids_sparse(
-        means2d,
-        conics,
-        opacities,
-        active_tiles,
-        sp_offsets,
-        sp_flat,
-        tile_pixel_mask,
-        tile_pixel_cumsum,
-        pixel_map,
-        sp_num,
-        width,
-        height,
-        tile_size,
-        tile_w,
-        tile_h,
-    )
-    assert sp_c_ids.shape == sp_c_w.shape
-
-    sp_top_ids, sp_top_w = top_contributing_gaussian_ids_sparse(
-        means2d,
-        conics,
-        opacities,
-        active_tiles,
-        sp_offsets,
-        sp_flat,
-        tile_pixel_mask,
-        tile_pixel_cumsum,
-        pixel_map,
-        top_k,
-        width,
-        height,
-        tile_size,
-        tile_w,
-        tile_h,
-    )
-    assert sp_top_ids.shape == (3, top_k)
-    assert sp_top_w.shape == (3, top_k)
-
-
-def test_rasterize_to_indices_in_range_3dgs_and_2dgs():
-    (
-        means,
-        quats,
-        scales,
-        opacities,
-        _,
-        viewmats,
-        Ks,
-        radii,
-        means2d,
-        depths,
-        conics,
-        width,
-        height,
-        tile_size,
-        tile_w,
-        tile_h,
-    ) = _setup_sparse_test()
-
-    trans = jnp.ones((1, height, width), dtype=jnp.float32)
-    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, tile_size, tile_w, tile_h)
-    isect_offsets = encode_tile_offsets(isect_ids, 1, tile_w, tile_h)
-    g_ids, px_ids, im_ids = indices_in_range_3dgs(
-        0,
-        5,
-        trans,
-        means2d,
-        conics,
-        opacities,
-        width,
-        height,
-        tile_size,
-        isect_offsets,
-        flatten_ids,
-    )
-    assert g_ids.shape == px_ids.shape == im_ids.shape
-
-    r2, m2, d2, rt2, _ = project_2dgs(means, quats, scales, viewmats, Ks, width, height)
-    _, ids2, flat2 = intersect_tiles(m2, r2, d2, tile_size, tile_w, tile_h)
-    off2 = encode_tile_offsets(ids2, 1, tile_w, tile_h)
-    g2, p2, i2 = indices_in_range_2dgs(
-        0, 5, trans, m2, rt2, opacities, width, height, tile_size, off2, flat2
-    )
-    assert g2.shape == p2.shape == i2.shape
-
-
-def test_rasterize_to_indices_in_range_rejects_negative_range_start():
-    """A negative ``range_start`` made every backend read the entries of the preceding tile."""
-    trans = jnp.ones((1, 16, 16), dtype=jnp.float32)
-    m2d = jnp.zeros((1, 1, 2), dtype=jnp.float32)
-    opac = jnp.ones((1, 1), dtype=jnp.float32)
-    offs = jnp.zeros((1, 1, 1), dtype=jnp.int32)
-    ids = jnp.zeros((1,), dtype=jnp.int32)
-    conics = jnp.zeros((1, 1, 3), dtype=jnp.float32)
-    ray_tf = jnp.zeros((1, 1, 3, 3), dtype=jnp.float32)
-    with pytest.raises(ValueError, match="range_start must be >= 0"):
-        indices_in_range_3dgs(-1, 1, trans, m2d, conics, opac, 16, 16, 16, offs, ids)
-    with pytest.raises(ValueError, match="range_start must be >= 0"):
-        indices_in_range_2dgs(-1, 1, trans, m2d, ray_tf, opac, 16, 16, 16, offs, ids)
-
-
+_SIZE = 40, 32
 _BACKENDS = [
     "jax",
     pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
@@ -339,86 +23,206 @@ _BACKENDS = [
 ]
 
 
+class _Scene(NamedTuple):
+    means: jax.Array
+    quats: jax.Array
+    scales: jax.Array
+    opacities: jax.Array  # of both views
+    colors: jax.Array  # of both views
+    cameras: Cameras
+    projection: ops.Projection3D
+
+
+def _scene(n: int = 24) -> _Scene:
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(40), 5)
+    means = jax.random.uniform(k1, (n, 3), minval=-0.8, maxval=0.8, dtype=jnp.float32)
+    means = means.at[:, 2].add(3.5)
+    quats = jax.random.normal(k2, (n, 4), dtype=jnp.float32)
+    scales = jax.random.uniform(k3, (n, 3), minval=0.1, maxval=0.3, dtype=jnp.float32)
+    opacities = jax.random.uniform(k4, (2, n), minval=0.2, maxval=0.85, dtype=jnp.float32)
+    colors = jax.random.uniform(k5, (2, n, 3), minval=0.1, maxval=0.9, dtype=jnp.float32)
+    viewmats = jnp.stack([jnp.eye(4)] * 2).at[1, 0, 3].set(0.3)
+    K = jnp.array([[32.0, 0.0, 20.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]], dtype=jnp.float32)
+    cameras = Cameras(viewmats, jnp.stack([K] * 2), *_SIZE)
+    projection = ops.project_3dgs(means, quats, scales, cameras)
+    return _Scene(means, quats, scales, opacities, colors, cameras, projection)
+
+
+# (row, column) of selected pixels and the index of their image, not grouped by tile.
+_PIXELS = jnp.array([[4, 4], [24, 24], [8, 12], [6, 20], [22, 38], [16, 16], [15, 17]])
+_IMAGE_IDS = jnp.array([0, 1, 0, 1, 0, 1, 1])
+
+
+def _tiles(p: ops.Projection3D) -> tuple[ops.TileIntersections, ops.SparseTileIntersections]:
+    """Gaussians of all tiles, and of those with selected pixels."""
+    subset = ops.PixelSubset.create(_PIXELS, _IMAGE_IDS, 2, *_SIZE)
+    args = p.means2d, p.radii, p.depths
+    return ops.intersect_tiles(*args, *_SIZE), ops.intersect_tiles_sparse(*args, subset)
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_selected_pixels_match_the_image(backend):
+    _, _, _, opacities, colors, _, p = _scene()
+    at = _IMAGE_IDS, _PIXELS[:, 0], _PIXELS[:, 1]
+    with _backend_env(backend):
+        dense, sparse = _tiles(p)
+        assert dense.gaussian_ids.dtype == sparse.gaussian_ids.dtype == jnp.int32
+
+        def loss(means2d, conics, colors, opacities, tiles):
+            image, alpha = ops.rasterize_3dgs(means2d, conics, colors, opacities, tiles)
+            if tiles is dense:
+                image, alpha = image[at], alpha[at]
+            return jnp.sum(image**2) + jnp.sum(alpha), (image, alpha)
+
+        grad = jax.grad(loss, argnums=(0, 1, 2, 3), has_aux=True)
+        args = p.means2d, p.conics, colors, opacities
+        want_grads, want = grad(*args, dense)
+        got_grads, got = grad(*args, sparse)
+    assert got[0].shape == (7, 3) and got[1].shape == (7, 1) and jnp.max(got[1]) > 0.5
+    for a, b in zip(got, want, strict=True):
+        np.testing.assert_allclose(a, b, atol=1e-5)
+    for a, b in zip(got_grads, want_grads, strict=True):
+        assert jnp.any(b)
+        np.testing.assert_allclose(a, b, atol=1e-4 * jnp.abs(b).max())
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_contributing_gaussians(backend):
+    _, _, _, opacities, colors, _, p = _scene()
+    args = p.means2d, p.conics, opacities
+    at = _IMAGE_IDS, _PIXELS[:, 0], _PIXELS[:, 1]
+    with _backend_env(backend):
+        dense, sparse = _tiles(p)
+        image, alpha = ops.rasterize_3dgs(p.means2d, p.conics, colors, opacities, dense)
+        for tiles, pixels in ((dense, slice(None)), (sparse, at)):
+            counts, alphas = ops.count_contributing(*args, tiles)
+            ids, weights = ops.contributing_gaussians(*args, tiles)
+            np.testing.assert_allclose(alphas, alpha[..., 0][pixels], atol=1e-5)
+            assert jnp.max(counts) > 3 and ids.shape == weights.shape
+            assert ids.shape == (*counts.shape, jnp.max(counts))
+            np.testing.assert_array_equal(jnp.sum(ids >= 0, axis=-1), counts)
+            np.testing.assert_allclose(jnp.sum(weights, axis=-1), alphas, atol=1e-5)
+            # The weights are those of the colors in the image.
+            ids, weights, rgb = (np.asarray(x) for x in (ids, weights, image[pixels]))
+            views = np.arange(2)[:, None, None] if tiles is dense else np.asarray(_IMAGE_IDS)
+            of_each = np.asarray(colors)[views[..., None], ids]
+            np.testing.assert_allclose((weights[..., None] * of_each).sum(-2), rgb, atol=1e-5)
+
+            few, _ = ops.contributing_gaussians(*args, tiles, max_per_pixel=2)
+            np.testing.assert_array_equal(few, ids[..., :2])
+            top_ids, top_weights = ops.top_contributing_gaussians(*args, tiles, 2)
+            largest = np.sort(weights, axis=-1)[..., -2:]
+            np.testing.assert_allclose(np.sort(top_weights, axis=-1), largest, atol=1e-6)
+            np.testing.assert_array_equal(np.asarray(top_ids) >= 0, np.asarray(top_weights) > 0)
+
+
+@pytest.mark.parametrize("method", ["3dgs", "2dgs"])
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_contributions_composite_to_the_image(backend, method):
+    means, quats, scales, opacities, colors, cameras, p = _scene()
+    if method == "2dgs":
+        flat = ops.project_2dgs(means, quats, scales, cameras)
+        shapes, list_all = flat.ray_transforms, ops.contributions_2dgs
+    else:
+        flat, shapes, list_all = p, p.conics, ops.contributions_3dgs
+    with _backend_env(backend):
+        tiles = ops.intersect_tiles(flat.means2d, flat.radii, flat.depths, *_SIZE)
+        ones = jnp.ones((2, *_SIZE[::-1]))
+        ids = list_all(flat.means2d, shapes, opacities, tiles, ones)
+        assert all(x.dtype == jnp.int32 and x.shape == ids[0].shape for x in ids)
+        if method == "2dgs":
+            args = flat.means2d, shapes, colors, opacities, flat.normals
+            want = ops.rasterize_2dgs(*args, tiles)[:3]
+            got = ops.composite_2dgs(*args, *ids, *_SIZE)
+        else:
+            args = flat.means2d, shapes, colors, opacities
+            want = ops.rasterize_3dgs(*args, tiles)
+            got = ops.composite_3dgs(*args, *ids, *_SIZE)
+        assert list_all(flat.means2d, shapes, opacities, tiles, ones, 1)[0].size == 0
+    for a, b in zip(got, want, strict=True):
+        assert jnp.max(jnp.abs(b)) > 0.1
+        np.testing.assert_allclose(a, b, atol=1e-3)
+
+
+def test_contributions_reject_a_negative_start():
+    """It made every backend read the entries of the preceding tile."""
+    means, quats, scales, opacities, _, cameras, p = _scene()
+    tiles, _ = _tiles(p)
+    trans = jnp.ones((2, *_SIZE[::-1]))
+    flat = ops.project_2dgs(means, quats, scales, cameras)
+    with pytest.raises(ValueError, match="start must not be negative"):
+        ops.contributions_3dgs(p.means2d, p.conics, opacities, tiles, trans, -1, 1)
+    with pytest.raises(ValueError, match="start must not be negative"):
+        ops.contributions_2dgs(flat.means2d, flat.ray_transforms, opacities, tiles, trans, -1, 1)
+
+
 @pytest.mark.parametrize("backend", _BACKENDS)
 def test_intersections_can_be_computed_inside_a_loss(backend):
     """They have no gradient; on the GPU, differentiating through them used to raise an error."""
-    *_, opacities, colors, _, _, radii, means2d, depths, conics, W, H, ts, tw, th = (
-        _setup_sparse_test()
-    )
+    _, _, _, opacities, colors, _, p = _scene()
 
-    def intersect(m2d, dep, con, opa):
-        _, ids, fids = intersect_tiles(m2d, radii, dep, ts, tw, th, conics=con, opacities=opa)
-        return encode_tile_offsets(ids, 1, tw, th), fids
+    def intersect(means2d, depths, conics, opacities):
+        return ops.intersect_tiles(
+            means2d, p.radii, depths, *_SIZE, conics=conics, opacities=opacities
+        )
 
-    def loss(m2d, con, opa, tiles=None):
-        tiles = intersect(m2d, depths * con[..., 0], con, opa) if tiles is None else tiles
-        return jnp.sum(rasterize_3dgs(m2d, con, colors, opa, W, H, ts, *tiles)[0])
+    def loss(means2d, conics, opacities, tiles=None):
+        if tiles is None:
+            tiles = intersect(means2d, p.depths * conics[..., 0], conics, opacities)
+        return jnp.sum(ops.rasterize_3dgs(means2d, conics, colors, opacities, tiles)[0])
 
     with _backend_env(backend):
-        args = (means2d, conics, opacities)
-        tiles = intersect(means2d, depths * conics[..., 0], conics, opacities)
+        args = p.means2d, p.conics, opacities
+        tiles = intersect(p.means2d, p.depths * p.conics[..., 0], p.conics, opacities)
         want = jax.grad(loss, argnums=(0, 1, 2))(*args, tiles)
         got = jax.jit(jax.grad(loss, argnums=(0, 1, 2)))(*args)
         for g, w in zip(got, want, strict=True):
             assert np.any(w)
             np.testing.assert_allclose(g, w, rtol=1e-4, atol=1e-4)
 
-        active = jnp.arange(tw * th)
-        mask = jnp.ones((1, th, tw), dtype=bool)
+        subset = ops.PixelSubset.create(_PIXELS, _IMAGE_IDS, 2, *_SIZE)
 
-        def total(m2d, dep):
-            _, ids = intersect_tiles_sparse(m2d, radii, dep, mask, active, 1, ts, tw, th)
-            return jnp.sum(m2d) + jnp.sum(dep) + jnp.sum(ids)
+        def total(means2d, depths):
+            tiles = ops.intersect_tiles_sparse(means2d, p.radii, depths, subset)
+            return jnp.sum(means2d) + jnp.sum(depths) + jnp.sum(tiles.gaussian_ids)
 
-        assert all(np.all(g == 1.0) for g in jax.grad(total, argnums=(0, 1))(means2d, depths))
+        assert all(np.all(g == 1.0) for g in jax.grad(total, argnums=(0, 1))(p.means2d, p.depths))
 
 
-@pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("backend", _BACKENDS)
-def test_sparse_intersection_capacity_is_for_active_tiles_only(backend, packed):
+def test_sparse_intersection_capacity_is_for_active_tiles_only(backend):
     """The pure JAX backend used to fill the capacity with the pairs of all tiles."""
     rng = np.random.default_rng(0)
     n_images, n, tile_size, tile_w, tile_h = 2, 200, 16, 40, 24
     size = np.array([tile_w, tile_h]) * tile_size
-    means2d = rng.uniform(-30, size + 30, (n_images * n, 2)).astype(np.float32)
-    radii = rng.integers(0, 120, (n_images * n, 2)).astype(np.int32)
-    depths = rng.uniform(-1.0, 5.0, n_images * n).astype(np.float32)
-    image_ids = np.repeat(np.arange(n_images, dtype=np.int32), n)
+    means2d = rng.uniform(-30, size + 30, (n_images, n, 2)).astype(np.float32)
+    radii = rng.integers(0, 120, (n_images, n, 2)).astype(np.int32)
+    depths = rng.uniform(-1.0, 5.0, (n_images, n)).astype(np.float32)
     pixels = np.unique(rng.integers((0, 100, 200), (n_images, 150, 290), (90, 3)), axis=0)
-    active, tile_mask, *_ = sparse_tile_layout(
-        jnp.asarray(pixels[:, 1:]), jnp.asarray(pixels[:, 0]), n_images, tile_size, tile_w, tile_h
-    )
+    subset = ops.PixelSubset.create(pixels[:, 1:], pixels[:, 0], n_images, *map(int, size))
 
     want = []
-    order = np.argsort(depths, kind="stable")
-    for tile in np.asarray(active):
+    for tile in np.asarray(subset.tile_ids):
         image, row, col = np.unravel_index(tile, (n_images, tile_h, tile_w))
-        start = np.array([col, row]) * tile_size
-        hit = (means2d - radii < start + tile_size) & (means2d + radii > start) & (radii > 0)
-        want.append([g for g in order if image_ids[g] == image and hit[g].all()])
+        start, m, r = np.array([col, row]) * tile_size, means2d[image], radii[image]
+        hit = np.all((m - r < start + tile_size) & (m + r > start) & (r > 0), axis=-1)
+        order = np.argsort(depths[image], kind="stable")
+        want.append([image * n + g for g in order if hit[g]])
     total = sum(map(len, want))
     assert 0 < total < 0.1 * np.sum(np.prod(np.ceil(2 * radii / tile_size), axis=-1))
 
-    shape = () if packed else (n_images, n)
-    inputs = [
-        jnp.asarray(a.reshape(*shape, *a.shape[1:]) if shape else a)
-        for a in (means2d, radii, depths)
-    ]
-    grid = (n_images, tile_size, tile_w, tile_h, jnp.asarray(image_ids) if packed else None)
+    def lists(tiles):
+        ids, offsets = np.asarray(tiles.gaussian_ids), np.asarray(tiles.offsets)
+        assert np.all(ids[offsets[-1] :] == -1)
+        return [list(x) for x in np.split(ids, offsets)[1:-1]]
 
-    def lists(offsets, ids):
-        assert np.all(np.asarray(ids)[int(offsets[-1]) :] == -1)
-        return [list(x) for x in np.split(np.asarray(ids), offsets)[1:-1]]
-
+    inputs = [jnp.asarray(x) for x in (means2d, radii, depths)]
+    intersect = ops.intersect_tiles_sparse
     with _backend_env(backend):
-        assert lists(*intersect_tiles_sparse(*inputs, tile_mask, active, *grid)) == want
-        exact = intersect_tiles_sparse(*inputs, tile_mask, active, *grid, max_isects=total)
-        assert lists(*exact) == want
-        traced = jax.jit(lambda *a: intersect_tiles_sparse(*a, tile_mask, active, *grid))(*inputs)
-        assert lists(*traced) == want
+        assert lists(intersect(*inputs, subset)) == want
+        assert lists(intersect(*inputs, subset, max_intersections=total)) == want
+        assert lists(jax.jit(intersect)(*inputs, subset)) == want
         # Too small a capacity drops the pairs of the most distant Gaussians.
-        kept = lists(
-            *intersect_tiles_sparse(*inputs, tile_mask, active, *grid, max_isects=total // 2)
-        )
+        kept = lists(intersect(*inputs, subset, max_intersections=total // 2))
         assert sum(map(len, kept)) == total // 2
         assert all(got == full[: len(got)] for got, full in zip(kept, want, strict=True))

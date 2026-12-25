@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from ..lidar import RowOffsetStructuredSpinningLidarModelParametersExt
+from ..lidar import SpinningLidar
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._lidar_eval3d_kernels import (
@@ -401,7 +401,7 @@ def rasterize_eval3d_lidar_cute(
     ray_o: Array,
     ray_d: Array,
     ray_valid: Array,
-    lidar: RowOffsetStructuredSpinningLidarModelParametersExt,
+    lidar: SpinningLidar,
     image_width: int,
     image_height: int,
     isect_offsets: Array,

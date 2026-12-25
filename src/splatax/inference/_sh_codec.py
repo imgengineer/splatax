@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import jax
 import jax.numpy as jnp
 from jax import Array
 
-from ..scene.sh_compression import SHCompressionMode
+SHCompression = Literal["none", "32b", "16b"]
 
 SH_Y00: float = 0.2820947917738781
 SH_BIAS: float = 0.5
@@ -49,11 +51,11 @@ def _quantize_u1(val: Array, inv_scale: Array, max_q: float) -> Array:
 
 
 def _compute_sh3_scales(
-    coeffs_f16: Array, opacities: Array, mode: SHCompressionMode
+    coeffs_f16: Array, opacities: Array, mode: SHCompression
 ) -> tuple[Array, Array]:
     """Compute per-channel per-basis [3, 16] (inv_scales_f32, decode_scales_f16)."""
     n = coeffs_f16.shape[0]
-    is_32b = mode is SHCompressionMode.PACKED_32B
+    is_32b = mode == "32b"
     inv_scales = jnp.zeros((3, 16), dtype=jnp.float32).at[:, 0].set(1.0)
     dec_scales = jnp.zeros((3, 16), dtype=jnp.float32).at[:, 0].set(1.0)
     if n == 0:
@@ -85,19 +87,19 @@ def _compute_sh3_scales(
     return inv_scales, dec_scales.astype(jnp.float16)
 
 
-def compress_sh3(coeffs: Array, opacities: Array, mode: SHCompressionMode) -> tuple[Array, Array]:
+def compress_sh3(coeffs: Array, opacities: Array, mode: SHCompression) -> tuple[Array, Array]:
     """Compress ``[N, 16, 3]`` SH3 coefficients into 32B ``[2*N, 4]`` or 16B ``[N, 4]`` uint32.
 
     Returns ``(packed_uint32, decode_scales_f16 [3, 16])`` matching ``higs::launch_sh_compress``.
     """
-    if mode not in (SHCompressionMode.PACKED_32B, SHCompressionMode.PACKED_16B):
-        raise ValueError(f"compress_sh3 requires PACKED_32B or PACKED_16B, got {mode}")
+    if mode not in ("32b", "16b"):
+        raise ValueError(f"compress_sh3 needs mode '32b' or '16b', got {mode!r}")
 
     coeffs_f16 = jnp.asarray(coeffs, dtype=jnp.float16).reshape(-1, 16, 3)
     n = coeffs_f16.shape[0]
     inv_scales, decode_scales = _compute_sh3_scales(coeffs_f16, jnp.asarray(opacities), mode)
     if n == 0:
-        rows = 2 * n if mode is SHCompressionMode.PACKED_32B else n
+        rows = 2 * n if mode == "32b" else n
         return jnp.zeros((rows, 4), dtype=jnp.uint32), decode_scales
 
     c = coeffs_f16.astype(jnp.float32)
@@ -110,7 +112,7 @@ def compress_sh3(coeffs: Array, opacities: Array, mode: SHCompressionMode) -> tu
     ho_y, ho_co, ho_cg = _rgb_to_ycocg(c[:, 1:, 0], c[:, 1:, 1], c[:, 1:, 2])  # [N, 15]
     u_y = _quantize_u1(ho_y, inv_scales[0, 1:][None, :], 31.0)  # [N, 15] in [0, 63]
 
-    if mode is SHCompressionMode.PACKED_32B:
+    if mode == "32b":
         u_co = _quantize_u1(ho_co, inv_scales[1, 1:][None, :], 7.0)  # [N, 15] in [0, 15]
         u_cg = _quantize_u1(ho_cg, inv_scales[2, 1:][None, :], 7.0)  # [N, 15] in [0, 15]
 
@@ -186,7 +188,7 @@ def compress_sh3(coeffs: Array, opacities: Array, mode: SHCompressionMode) -> tu
         blk1 = jnp.stack([b4_w, b5_w, b6_w, b7_w], axis=1)
         return jnp.concatenate([blk0, blk1], axis=0), decode_scales
 
-    # PACKED_16B
+    # 16b
     co_r = _round_fp16_mantissa_u16(dc_co.astype(jnp.float16), 5).astype(jnp.uint32)
     cg_r = _round_fp16_mantissa_u16(dc_cg.astype(jnp.float16), 5).astype(jnp.uint32)
     co11 = (co_r >> jnp.uint32(5)) & jnp.uint32(0x7FF)
@@ -220,10 +222,10 @@ def compress_sh3(coeffs: Array, opacities: Array, mode: SHCompressionMode) -> tu
     return jnp.stack([b0_w, b1_w, b2_w, b3_w], axis=1), decode_scales
 
 
-def decompress_sh3(packed: Array, decode_scales: Array, mode: SHCompressionMode) -> Array:
+def decompress_sh3(packed: Array, decode_scales: Array, mode: SHCompression) -> Array:
     """Decompress 32B ``[2*N, 4]`` or 16B ``[N, 4]`` uint32 bitstream to ``[N, 16, 3]`` float16."""
-    if mode not in (SHCompressionMode.PACKED_32B, SHCompressionMode.PACKED_16B):
-        raise ValueError(f"decompress_sh3 requires PACKED_32B or PACKED_16B, got {mode}")
+    if mode not in ("32b", "16b"):
+        raise ValueError(f"decompress_sh3 needs mode '32b' or '16b', got {mode!r}")
 
     packed_u32 = jnp.asarray(packed, dtype=jnp.uint32)
     scales_f16 = jnp.asarray(decode_scales, dtype=jnp.float16)  # [3, 16]
@@ -240,7 +242,7 @@ def decompress_sh3(packed: Array, decode_scales: Array, mode: SHCompressionMode)
         v_sq = jnp.copysign((v * v).astype(jnp.float16), v)
         return (v_sq * scale_15[None, :]).astype(jnp.float16)
 
-    if mode is SHCompressionMode.PACKED_32B:
+    if mode == "32b":
         n = packed_u32.shape[0] // 2
         if n == 0:
             return jnp.zeros((0, 16, 3), dtype=jnp.float16)
@@ -311,7 +313,7 @@ def decompress_sh3(packed: Array, decode_scales: Array, mode: SHCompressionMode)
         dc_fixed = (rgb[:, 0, :] * inv_y00 + neg_bias_y00).astype(jnp.float16)
         return rgb.at[:, 0, :].set(dc_fixed)
 
-    # PACKED_16B
+    # 16b
     n = packed_u32.shape[0]
     if n == 0:
         return jnp.zeros((0, 16, 3), dtype=jnp.float16)
@@ -355,4 +357,4 @@ def decompress_sh3(packed: Array, decode_scales: Array, mode: SHCompressionMode)
     return jnp.concatenate([dc_rgb, ho_rgb], axis=1)
 
 
-__all__ = ["compress_sh3", "decompress_sh3"]
+__all__ = ["SHCompression", "compress_sh3", "decompress_sh3"]

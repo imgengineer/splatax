@@ -7,29 +7,30 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import jax
 import jax.numpy as jnp
 from flax import nnx
 from jax import Array
 
-from .._src.rendering.tiles import _render_with_retry as _render_eval_frame
 from .._src.scene.gaussian_scene import GaussianScene
 from ..data._loading import Frame
-from ..io._ply import export_splats
+from ..gaussians import Gaussians
+from ..io._ply import FileFormat, to_bytes
 from ..metrics._metrics import LPIPS, compute_image_metrics
 from ..nn._image_modules import apply_ppisp
+from ..rendering._render import render
 from ._checkpoint import (
     _restore_optax_adam_state,
     load_checkpoint as _load_orbax_checkpoint,
     save_checkpoint as _save_orbax_checkpoint,
 )
-from ._render import make_trainer_render
+from ._render import render_config
 
 
+@jax.jit
 def _final_image(rgb: Array, isp: tuple[dict[str, Array], Array] | None) -> Array:
     """Apply the camera's part of the PPISP, if any, to one render and clip it, as in training."""
     if isp is not None:
@@ -38,9 +39,28 @@ def _final_image(rgb: Array, isp: tuple[dict[str, Array], Array] | None) -> Arra
     return jnp.clip(rgb[0], 0.0, 1.0)
 
 
+def _trained_gaussians(self: Any) -> Gaussians:
+    """The model as it was trained: without the ``shN`` rows that ``shn_active_ratio`` drops."""
+    self._flush_and_drop_bucket()
+    splats = {k: v.get_value() for k, v in self.scene.splats.items()}
+    if self._shn_v_thr >= 0.0 and "shN" in self.optimizers:
+        opt = self.optimizers["shN"]
+        moments = opt.state.get(opt._param_key(opt.param_groups[0]["params"][0]))
+        if moments is not None and "exp_avg_sq" in moments:
+            active = moments["exp_avg_sq"] > jnp.float32(self._shn_v_thr)
+            splats["shN"] = jnp.where(active, splats["shN"], jnp.float32(0.0))
+    return Gaussians(
+        means=splats["means"],
+        quats=splats["quats"],
+        log_scales=splats["scales"],
+        logit_opacities=splats["opacities"],
+        sh0=splats["sh0"],
+        shN=splats["shN"],
+    )
+
+
 def evaluate_trainer(
     self: Any,
-    trainer_cls: type[Any],
     val_frames: Sequence[Frame],
     *,
     sh_degree: int | None = None,
@@ -50,7 +70,7 @@ def evaluate_trainer(
     """Evaluate rendered novel views on ``val_frames`` using PSNR, SSIM, and LPIPS."""
     if not val_frames:
         raise ValueError("val_frames must be non-empty")
-    self._flush_and_drop_bucket()
+    gaussians = _trained_gaussians(self)
     deg = self.cfg.sh_degree if sh_degree is None else int(sh_degree)
     do_cc = self.cfg.eval_color_correct if color_correct is None else bool(color_correct)
     if lpips_fn is not None:
@@ -64,36 +84,6 @@ def evaluate_trainer(
     if do_cc:
         totals.update({"cc_psnr": 0.0, "cc_ssim": 0.0, "cc_lpips": 0.0})
     render_ms_total = 0.0
-    use_jit_eval = (
-        bool(self.cfg.use_jit)
-        and (not self.cfg.packed)
-        and type(self)._render_splats is trainer_cls._render_splats
-        and "_render_splats" not in self.__dict__
-    )
-    splat_vals: dict[str, Array] | None = (
-        {
-            k: (v.get_value() if isinstance(v, nnx.Variable) else v)
-            for k, v in self.scene.splats.items()
-        }
-        if use_jit_eval
-        else None
-    )
-    if splat_vals is not None and self._shn_v_thr >= 0.0 and "shN" in self.optimizers:
-        opt_s = self.optimizers["shN"]
-        p_s = opt_s.param_groups[0]["params"][0]
-        st_s = opt_s.state.get(opt_s._param_key(p_s))
-        if st_s is not None and "exp_avg_sq" in st_s:
-            splat_vals["shN"] = jnp.where(
-                st_s["exp_avg_sq"] > jnp.float32(self._shn_v_thr),
-                splat_vals["shN"],
-                jnp.float32(0.0),
-            )
-    splat_sig = (
-        tuple((k, tuple(v.shape), v.dtype) for k, v in sorted(splat_vals.items()))
-        if splat_vals is not None
-        else ()
-    )
-    is_2dgs = self.cfg.mode == "2dgs"
     isp_params = None
     if self.ppisp is not None:
         # Held-out views have a known camera, but no exposure or color correction of their own.
@@ -103,109 +93,13 @@ def evaluate_trainer(
         }
 
     for frame in val_frames:
-        cam = frame.camera
         isp = None
         if isp_params is not None and frame.camera_idx < self.num_cameras:
             isp = (isp_params, jnp.asarray([frame.camera_idx], dtype=jnp.int32))
-        vm = jnp.asarray(cam.viewmat[None], dtype=jnp.float32)
-        K = jnp.asarray(cam.K[None], dtype=jnp.float32)
-        rad = (
-            jnp.asarray(cam.radial_coeffs[None], dtype=jnp.float32)
-            if cam.radial_coeffs is not None
-            else None
-        )
-        tan = (
-            jnp.asarray(cam.tangential_coeffs[None], dtype=jnp.float32)
-            if cam.tangential_coeffs is not None
-            else None
-        )
+        cameras = frame.camera.to_cameras()
         t0 = time.perf_counter()
-        if splat_vals is not None:
-            ev_key = (
-                splat_sig,
-                int(cam.width),
-                int(cam.height),
-                deg,
-                str(cam.camera_model),
-                None if rad is None else (tuple(rad.shape), rad.dtype),
-                None if tan is None else (tuple(tan.shape), tan.dtype),
-                bool(jax.config.jax_enable_x64),
-            )
-            cached = self._jit_eval_cache.get(ev_key)
-            if cached is None:
-                pure_render = make_trainer_render(self.cfg)
-                w_i, h_i, cm_s = int(cam.width), int(cam.height), str(cam.camera_model)
-
-                @partial(jax.jit, static_argnames=("max_isects",))
-                def _ev_compiled(
-                    sp: dict[str, Array],
-                    vm_in: Array,
-                    k_in: Array,
-                    rad_in: Array | None,
-                    tan_in: Array | None,
-                    isp_in: tuple[dict[str, Array], Array] | None,
-                    *,
-                    max_isects: int | None,
-                    _pr: Any = pure_render,
-                    _w: int = w_i,
-                    _h: int = h_i,
-                    _deg: int = deg,
-                    _cm: str = cm_s,
-                    _is_2d: bool = is_2dgs,
-                ) -> tuple[Array, Array, Array]:
-                    out_j = _pr(
-                        splats=sp,
-                        viewmats=vm_in,
-                        Ks=k_in,
-                        width=_w,
-                        height=_h,
-                        sh_degree=_deg,
-                        camera_model=_cm,
-                        radial_coeffs=rad_in,
-                        tangential_coeffs=tan_in,
-                        max_isects=max_isects,
-                        _compute_cam_grad=False,
-                        _has_alpha_grad=False,
-                        render_mode_override="RGB" if _is_2d else None,
-                        distloss_override=False if _is_2d else None,
-                        _skip_aux_outputs=_is_2d,
-                    )
-                    meta = out_j[-1]
-                    image = _final_image(out_j[0][..., :3], isp_in)
-                    return image, meta["max_isects_required"], meta["isect_overflow"]
-
-                ev_fn = _ev_compiled
-                capacity = None
-                max_ev = max(int(self.cfg.jit_cache_maxsize), 1)
-                while len(self._jit_eval_cache) >= max_ev:
-                    _, (evicted, _) = self._jit_eval_cache.popitem(last=False)
-                    if hasattr(evicted, "clear_cache"):
-                        evicted.clear_cache()
-            else:
-                ev_fn, capacity = cached
-                self._jit_eval_cache.move_to_end(ev_key)
-            pred, capacity = _render_eval_frame(
-                ev_fn, splat_vals, vm, K, rad, tan, isp, max_isects=capacity
-            )
-            self._jit_eval_cache[ev_key] = (ev_fn, capacity)
-        else:
-            out = self._render_splats(
-                splats=self.scene.splats,
-                viewmats=vm,
-                Ks=K,
-                width=cam.width,
-                height=cam.height,
-                sh_degree=deg,
-                camera_model=cam.camera_model,
-                radial_coeffs=rad,
-                tangential_coeffs=tan,
-                _compute_cam_grad=False,
-                _has_alpha_grad=False,
-                render_mode_override="RGB" if is_2dgs else None,
-                distloss_override=False if is_2dgs else None,
-                _skip_aux_outputs=is_2dgs,
-            )
-            pred = _final_image(out[0][..., :3], isp)
+        out = render(gaussians, cameras, render_config(self.cfg, cameras, deg))
+        pred = _final_image(out.rgb, isp)
         jax.block_until_ready(pred)
         render_ms_total += (time.perf_counter() - t0) * 1000.0
 
@@ -425,35 +319,12 @@ def load_trainer_checkpoint(self: Any, path: str | Path) -> int:
     return int(ckpt["step"])
 
 
-def export_trainer(
-    self: Any,
-    path: str | Path,
-    format: Literal["ply", "splat", "ply_compressed"] = "ply",
-) -> bytes:
+def export_trainer(self: Any, path: str | Path, format: FileFormat = "ply") -> bytes:
     """Write the current splats to ``path`` in ``format`` and return the encoded bytes.
 
-    Buffered bucketed state is synchronized first, as in :meth:`sync_bucket`. The splats
-    must include ``sh0`` and ``shN``. The encoding is done by
-    :func:`~splatax.export_splats`, which omits Gaussians with non-finite values.
+    Buffered bucketed state is synchronized first, as in :meth:`sync_bucket`. The formats are
+    those of :func:`splatax.io.to_bytes`, which omits Gaussians with non-finite values.
     """
-    self._flush_and_drop_bucket()
-    s = self.scene.splats
-    shn_exp = s["shN"].get_value()
-    if self._shn_v_thr >= 0.0 and "shN" in self.optimizers:
-        opt_s = self.optimizers["shN"]
-        p_s = opt_s.param_groups[0]["params"][0]
-        st_s = opt_s.state.get(opt_s._param_key(p_s))
-        if st_s is not None and "exp_avg_sq" in st_s:
-            shn_exp = jnp.where(
-                st_s["exp_avg_sq"] > jnp.float32(self._shn_v_thr), shn_exp, jnp.float32(0.0)
-            )
-    return export_splats(
-        means=s["means"].get_value(),
-        scales=s["scales"].get_value(),
-        quats=s["quats"].get_value(),
-        opacities=s["opacities"].get_value(),
-        sh0=s["sh0"].get_value(),
-        shN=shn_exp,
-        format=format,
-        save_to=str(path),
-    )
+    data = to_bytes(_trained_gaussians(self), format)
+    Path(path).write_bytes(data)
+    return data

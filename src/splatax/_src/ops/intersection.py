@@ -13,12 +13,10 @@ from jax import Array
 
 from ..backend import use_cute, use_pallas
 from ..kernel_utils import _check_isects, _isect_end_offsets
-from ..lidar import RowOffsetStructuredSpinningLidarModelParametersExt
+from ..lidar import SpinningLidar
 from ..pure_jax.isect import (
-    _build_sparse_tile_layout,
     _isect_offset_encode,
     _isect_tiles,
-    _isect_tiles_sparse,
 )
 from ..pure_jax.lidar import _isect_tiles_lidar
 
@@ -234,7 +232,7 @@ def intersect_tiles(
 
 
 def intersect_tiles_lidar(
-    lidar: RowOffsetStructuredSpinningLidarModelParametersExt,
+    lidar: SpinningLidar,
     means2d: Array,
     radii: Array,
     depths: Array,
@@ -392,147 +390,3 @@ def encode_tile_offsets(
             isect_ids, n_images, tile_width, tile_height, pair_count=_pair_count
         )
     return _isect_offset_encode(isect_ids, n_images, tile_width, tile_height)
-
-
-def sparse_tile_layout(
-    pixels: Array,
-    image_ids: Array,
-    n_images: int,
-    tile_size: int,
-    tile_width: int,
-    tile_height: int,
-) -> tuple[Array, Array, Array, Array, Array]:
-    """Build the active-tile layout for rendering a sparse set of pixels.
-
-    Groups the requested pixels by tile and records, for each tile that contains at least one
-    of them, a bitmask of the requested pixels. The outputs drive :func:`intersect_tiles_sparse`
-    and the sparse rasterization functions. The layout is computed in pure JAX on every
-    backend, and the integer arguments are static.
-
-    Args:
-        pixels: Integer pixel coordinates ``(row, col)``, ``(P, 2)``; a pixel of an image must
-            not appear twice.
-        image_ids: Image index of each pixel, ``(P,)``.
-        n_images: Number of images.
-        tile_size: Tile edge length in pixels.
-        tile_width: Number of tiles along the image width.
-        tile_height: Number of tiles along the image height.
-
-    Returns:
-        Five arrays, in this order.
-
-        - ``active_tiles``: ``int32`` ids ``(image * tile_height + ty) * tile_width + tx`` of
-          the tiles that contain requested pixels, in ascending order, ``(AT,)``. Under
-          ``jax.jit``, ``AT`` is ``min(P, n_images * tile_height * tile_width)`` and unused
-          entries are ``-1``.
-        - ``active_tile_mask``: Boolean tile mask, ``(n_images, tile_height, tile_width)``.
-        - ``tile_pixel_mask``: Bitmask of the requested pixels of each active tile in raster
-          order, least significant bit first, ``(AT, words)``. The words are ``uint64`` when
-          ``jax_enable_x64`` is enabled and ``uint32`` otherwise, and ``words`` is the number
-          of them needed for ``tile_size * tile_size`` bits.
-        - ``tile_pixel_cumsum``: ``int32`` inclusive prefix sum of the number of requested
-          pixels per active tile, ``(AT,)``; a single zero when ``P`` is zero.
-        - ``pixel_map``: ``int32`` permutation of the pixels, ``(P,)``; entry ``k`` is the
-          index in ``pixels`` of the ``k``-th pixel ordered by tile and by raster position
-          within the tile.
-    """
-    return _build_sparse_tile_layout(
-        pixels, image_ids, n_images, tile_size, tile_width, tile_height
-    )
-
-
-def intersect_tiles_sparse(
-    means2d: Array,
-    radii: Array,
-    depths: Array,
-    tile_mask: Array,
-    active_tiles: Array,
-    n_images: int,
-    tile_size: int,
-    tile_width: int,
-    tile_height: int,
-    image_ids: Array | None = None,
-    *,
-    max_isects: int | None = None,
-) -> tuple[Array, Array]:
-    """Find tile intersections restricted to the active tiles of a sparse layout.
-
-    The sparse counterpart of :func:`intersect_tiles` followed by :func:`encode_tile_offsets`: only
-    intersections with the tiles in ``active_tiles`` are kept, grouped by active tile and
-    sorted by depth within each tile. Integer arguments are static.
-
-    Args:
-        means2d: Projected means in pixels, ``(..., N, 2)`` with leading dimensions that
-            flatten to ``n_images`` images, or ``(nnz, 2)`` when ``image_ids`` is given.
-        radii: ``int32`` radii in pixels, ``(..., N, 2)`` or ``(nnz, 2)``.
-        depths: Depths, ``(..., N)`` or ``(nnz,)``.
-        tile_mask: Boolean tile mask, ``(n_images, tile_height, tile_width)``; accepted for API
-            compatibility and not read, since ``active_tiles`` defines the active tiles.
-        active_tiles: Ascending ids of the active tiles from
-            :func:`sparse_tile_layout`, ``(AT,)``; negative entries receive no
-            intersections.
-        n_images: Number of images.
-        tile_size: Tile edge length in pixels.
-        tile_width: Number of tiles along the image width.
-        tile_height: Number of tiles along the image height.
-        image_ids: Image index of each packed entry, ``(nnz,)``; when given, the inputs use
-            the packed layout.
-        max_isects: Capacity of ``flatten_ids``. When given, it has exactly this length,
-            intersections beyond it are dropped and unused slots hold ``-1``. When ``None``,
-            the length is exact in eager mode and backend-specific under ``jax.jit``.
-
-    Returns:
-        ``(tile_offsets, flatten_ids)``. ``tile_offsets`` of shape ``(AT + 1,)`` holds the
-        start of the intersections of each active tile in ``flatten_ids``, followed by their
-        total number. ``flatten_ids`` of shape ``(n_isects,)`` holds the ``int32`` index of the
-        Gaussian of each intersection into the flattened inputs.
-    """
-    means2d = jnp.asarray(means2d)
-    radii = jnp.asarray(radii)
-    depths = jnp.asarray(depths)
-    means2d, depths = jax.lax.stop_gradient((means2d, depths))
-    if use_pallas(depths.dtype):
-        from ..pallas._sparse_isect import isect_tiles_sparse_pallas
-
-        return isect_tiles_sparse_pallas(
-            means2d,
-            radii,
-            depths,
-            tile_mask,
-            active_tiles,
-            n_images,
-            tile_size,
-            tile_width,
-            tile_height,
-            image_ids=image_ids,
-            max_isects=max_isects,
-        )
-    if use_cute(depths.dtype):
-        from ..cute.sparse import isect_tiles_sparse_cute
-
-        return isect_tiles_sparse_cute(
-            means2d,
-            radii,
-            depths,
-            tile_mask,
-            active_tiles,
-            n_images,
-            tile_size,
-            tile_width,
-            tile_height,
-            image_ids=image_ids,
-            max_isects=max_isects,
-        )
-    return _isect_tiles_sparse(
-        means2d,
-        radii,
-        depths,
-        tile_mask,
-        active_tiles,
-        n_images,
-        tile_size,
-        tile_width,
-        tile_height,
-        image_ids=image_ids,
-        max_isects=max_isects,
-    )

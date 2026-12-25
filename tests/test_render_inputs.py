@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Render modes, backgrounds, feature layouts and other inputs of the rendering functions."""
+"""Depth modes, backgrounds, feature layouts and other inputs of ``splatax.render``."""
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import subprocess
 import sys
@@ -16,8 +17,7 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env
-from splatax._src.rendering.gaussians_2d import rasterization_2dgs, rasterization_2dgs_inria_wrapper
-from splatax._src.rendering.gaussians_3d import rasterization, rasterization_inria_wrapper
+from splatax import ActivatedGaussians, Cameras, RenderConfig, render
 
 W, H, N, C = 40, 24, 24, 2
 _GPU_BACKENDS = [
@@ -32,216 +32,296 @@ def backend(request):
         yield request.param
 
 
-def _scene(seed: int = 0) -> dict:
+def _gaussians(seed: int = 0) -> tuple[ActivatedGaussians, np.ndarray]:
+    """Gaussians and one color for each."""
     rng = np.random.default_rng(seed)
+    gaussians = ActivatedGaussians(
+        means=rng.uniform(-0.8, 0.8, (N, 3)).astype(np.float32),
+        quats=rng.normal(size=(N, 4)).astype(np.float32),
+        scales=rng.uniform(0.05, 0.2, (N, 3)).astype(np.float32),
+        opacities=rng.uniform(0.3, 0.9, (N,)).astype(np.float32),
+    )
+    return gaussians, rng.uniform(0.0, 1.0, (N, 3)).astype(np.float32)
+
+
+def _cameras() -> Cameras:
     viewmats = np.tile(np.eye(4, dtype=np.float32), (C, 1, 1))
     viewmats[:, 2, 3] = 4.0
     viewmats[1, 0, 3] = 0.1
     K = np.array([[36.0, 0.0, W / 2], [0.0, 36.0, H / 2], [0.0, 0.0, 1.0]], dtype=np.float32)
-    return {
-        "means": rng.uniform(-0.8, 0.8, (N, 3)).astype(np.float32),
-        "quats": rng.normal(size=(N, 4)).astype(np.float32),
-        "scales": rng.uniform(0.05, 0.2, (N, 3)).astype(np.float32),
-        "opacities": rng.uniform(0.3, 0.9, (N,)).astype(np.float32),
-        "colors": rng.uniform(0.0, 1.0, (N, 3)).astype(np.float32),
-        "viewmats": viewmats,
-        "Ks": np.tile(K, (C, 1, 1)),
-        "width": W,
-        "height": H,
-    }
+    return Cameras(viewmats, np.tile(K, (C, 1, 1)), W, H)
 
 
 _BACKGROUND = np.array([[0.7, 0.2, 0.1], [0.3, 0.9, 0.4]], dtype=np.float32)
 
 
-@pytest.mark.parametrize("eval3d", [False, True])
-def test_depth_channels_have_no_background(backend, eval3d):
-    scene, kw = _scene(), {"packed": False, "with_ut": eval3d, "with_eval3d": eval3d}
-    modes = ["D", "ED", "RGB+ED"] + (["d", "Ed", "RGB-Ed"] if eval3d else [])
-    for mode in modes:
-        plain, alpha, _ = rasterization(**scene, render_mode=mode, **kw)
-        image, _, _ = rasterization(**scene, render_mode=mode, backgrounds=_BACKGROUND, **kw)
-        assert np.min(alpha) == 0.0
-        np.testing.assert_allclose(image[..., -1], plain[..., -1], rtol=1e-5, atol=1e-5)
-        if mode.startswith("RGB"):
-            want = plain[..., :3] + (1.0 - alpha) * _BACKGROUND[:, None, None]
-            np.testing.assert_allclose(image[..., :3], want, atol=1e-5)
+@pytest.mark.parametrize("method", ["3dgs", "2dgs", "3dgut"])
+def test_depth_has_no_background(backend, method):
+    (gaussians, colors), cameras = _gaussians(), _cameras()
+    for depth in ("accumulated", "expected"):
+        for ray_depth in (False, True) if method == "3dgut" else (False,):
+            for color in (False, True):
+                config = RenderConfig(method=method, color=color, depth=depth, ray_depth=ray_depth)
+                kw = {"colors": colors} if color else {}
+                plain = render(gaussians, cameras, config, **kw)
+                assert np.min(plain.alpha) == 0.0
+                if not color:
+                    alone = plain.depth
+                    continue
+                out = render(gaussians, cameras, config, **kw, background=_BACKGROUND)
+                for image in (out.depth, alone):
+                    np.testing.assert_allclose(image, plain.depth, rtol=1e-5, atol=1e-5)
+                want = plain.rgb + (1.0 - plain.alpha) * _BACKGROUND[:, None, None]
+                np.testing.assert_allclose(out.rgb, want, atol=1e-5)
 
 
 def test_background_needs_one_value_per_channel():
-    scene, signals = _scene(), np.full((N, 2), 0.5, dtype=np.float32)
+    (gaussians, colors), cameras = _gaussians(), _cameras()
+    extras = np.full((N, 2), 0.5, dtype=np.float32)
     for bad in (_BACKGROUND[:, :1], np.zeros((C, 4), np.float32)):
-        for render in (rasterization, rasterization_2dgs):
-            for mode in ("RGB", "RGB+ED"):
-                with pytest.raises(ValueError, match="backgrounds"):
-                    render(**scene, render_mode=mode, backgrounds=bad, packed=False)
-    with pytest.raises(ValueError, match="backgrounds"):
-        rasterization_2dgs(**scene, render_mode="D", backgrounds=_BACKGROUND)
+        for method in ("3dgs", "2dgs", "3dgut"):
+            for depth in (None, "expected"):
+                config = RenderConfig(method=method, depth=depth)
+                with pytest.raises(ValueError, match="background needs one value for each"):
+                    render(gaussians, cameras, config, colors=colors, background=bad)
+    for method in ("3dgs", "2dgs", "3dgut"):
+        config = RenderConfig(method=method, color=False, depth="accumulated")
+        with pytest.raises(ValueError, match="background needs color or extras"):
+            render(gaussians, cameras, config, background=_BACKGROUND)
 
-    # Extra signals have a zero background unless one is given for them.
-    kw = {"extra_signals": signals, "packed": False, "render_mode": "RGB+D"}
-    _, alpha, meta = rasterization(**scene, backgrounds=_BACKGROUND, **kw)
-    np.testing.assert_allclose(
-        meta["render_extra_signals"], np.broadcast_to(0.5 * alpha, (C, H, W, 2)), atol=1e-6
-    )
+    # Extras have a zero background unless one is given for them.
+    config = RenderConfig(depth="accumulated")
+    kw = {"colors": colors, "extras": extras}
+    out = render(gaussians, cameras, config, **kw, background=_BACKGROUND)
+    want = np.broadcast_to(0.5 * out.alpha, (C, H, W, 2))
+    np.testing.assert_allclose(out.extras, want, atol=1e-6)
     full = np.concatenate([_BACKGROUND, np.full((C, 2), 0.5, np.float32)], axis=-1)
-    _, _, meta = rasterization(**scene, backgrounds=full, **kw)
-    np.testing.assert_allclose(meta["render_extra_signals"], 0.5, atol=1e-6)
+    out = render(gaussians, cameras, config, **kw, background=full)
+    np.testing.assert_allclose(out.extras, 0.5, atol=1e-6)
 
 
-def test_unknown_render_mode_is_rejected():
-    for render in (rasterization, rasterization_2dgs):
-        for mode in ("rgb", "depth", "RGBD"):
-            with pytest.raises(ValueError, match="render_mode"):
-                render(**_scene(), render_mode=mode, packed=False)
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"method": "3DGS"}, "method="),
+        ({"depth": "median"}, "depth="),
+        ({"projection": "eval3d"}, "projection="),
+        ({"depth_order": "radius"}, "depth_order="),
+        ({"tile_size": 12}, "tile_size=12"),
+        ({"method": "3dgut", "tile_size": 4}, "tile_size=4"),
+        ({"max_intersections": 0}, "max_intersections"),
+        ({"channel_chunk": 0}, "channel_chunk"),
+        ({"ray_depth": True, "depth": "expected"}, "ray_depth needs method '3dgut'"),
+        ({"ray_depth": True, "method": "3dgut"}, "ray_depth needs depth"),
+        ({"normals": True}, "normals needs method '2dgs' or '3dgut'"),
+        ({"distortion": True, "method": "3dgut"}, "distortion needs method '2dgs'"),
+        ({"median_depth": True}, "median_depth needs method '2dgs'"),
+        ({"antialiased": True, "method": "2dgs"}, "antialiased needs method '3dgs'"),
+        ({"antialiased": True, "projection": "ut"}, "antialiased needs projection='ewa'"),
+        ({"projection": "ut", "method": "2dgs"}, "projection needs method"),
+        ({"depth_order": "distance"}, "depth_order='distance' needs projection='ut'"),
+        ({"deterministic": True, "method": "2dgs"}, "deterministic needs method='3dgs'"),
+        ({"axis_name": "dp", "method": "3dgut"}, "axis_name needs method='3dgs'"),
+        ({"axis_name": "dp", "deterministic": True}, "does not go together"),
+    ],
+)
+def test_settings_that_do_not_go_together_are_rejected(settings, message):
+    with pytest.raises(ValueError, match=message):
+        RenderConfig(**settings)
 
 
-def test_2dgs_renders_projection_depth_in_hit_distance_modes(backend):
-    """gsplat's 2DGS accepts the hit-distance names, renders depth and returns no depth normals."""
-    scene = _scene()
-    for hit_mode, mode in (("d", "D"), ("Ed", "ED"), ("RGB-d", "RGB+D"), ("RGB-Ed", "RGB+ED")):
-        got = rasterization_2dgs(**scene, render_mode=hit_mode)
-        want = rasterization_2dgs(**scene, render_mode=mode)
-        np.testing.assert_allclose(got[0], want[0], atol=1e-5)
-        assert got[3] is None
+def test_inputs_that_a_method_does_not_take_are_rejected():
+    (gaussians, colors), cameras = _gaussians(), _cameras()
+    fisheye = cameras.replace(model="fisheye")
+    distorted = cameras.replace(radial_coeffs=np.full((C, 2), 0.1, np.float32))
+    covariances = np.tile(0.01 * np.eye(3, dtype=np.float32), (N, 1, 1))
+    for config, bad_cameras, kw, message in (
+        (RenderConfig(method="2dgs"), fisheye, {}, "needs pinhole cameras"),
+        (RenderConfig(method="2dgs"), distorted, {}, "needs pinhole cameras"),
+        (RenderConfig(method="2dgs"), cameras, {"extras": colors}, "neither extras"),
+        (RenderConfig(method="2dgs"), cameras, {"covariances": covariances}, "neither extras"),
+        (RenderConfig(), distorted, {}, "need the unscented transform"),
+        (RenderConfig(method="3dgut"), cameras, {"covariances": covariances}, "covariances need"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            render(gaussians, bad_cameras, config, colors=colors, **kw)
+    assert render(gaussians, fisheye, colors=colors).rgb.shape == (C, H, W, 3)
+    assert jnp.any(render(gaussians, cameras, colors=colors, covariances=covariances).alpha > 0)
 
 
-def test_sh_coefficients_need_a_degree():
-    scene = _scene()
-    scene["colors"] = np.random.default_rng(1).normal(size=(N, 16, 3)).astype(np.float32)
-    for render in (rasterization, rasterization_2dgs):
-        for packed in (False, True):
-            with pytest.raises(ValueError, match="sh_degree"):
-                render(**scene, packed=packed)
-    scene["colors"] = (scene["colors"][:, :1], scene["colors"][:, 1:])
-    with pytest.raises(ValueError, match="sh_degree"):
-        rasterization(**scene, packed=False)
+def test_spherical_harmonics_are_not_colors():
+    (gaussians, _), cameras = _gaussians(), _cameras()
+    coeffs = np.random.default_rng(1).normal(size=(N, 16, 3)).astype(np.float32)
+    for method in ("3dgs", "2dgs", "3dgut"):
+        with pytest.raises(ValueError, match="Expected values of shape"):
+            render(gaussians, cameras, RenderConfig(method=method), colors=coeffs)
 
 
-@pytest.mark.parametrize("render", [rasterization, rasterization_2dgs])
-def test_scenes_of_a_batch_share_sh_coefficients(backend, render):
-    scenes = [_scene(0), _scene(1)]
-    batch = {k: np.stack([s[k] for s in scenes]) for k in ("means", "quats", "scales", "opacities")}
-    batch |= {k: np.stack([scenes[0][k]] * 2) for k in ("viewmats", "Ks")}
+@pytest.mark.parametrize("method", ["3dgs", "2dgs"])
+def test_batch_of_scenes(backend, method):
+    """Every scene has its own Gaussians and cameras. All of them can share colors."""
+    scenes, cameras = [_gaussians(seed)[0] for seed in range(2)], _cameras()
     coeffs = 0.3 * np.random.default_rng(1).normal(size=(N, 9, 3)).astype(np.float32)
-    kw = {"colors": coeffs, "sh_degree": 2, "width": W, "height": H}
-    dense = render(**batch, **kw, packed=False)[0]
-    packed = render(**batch, **kw, packed=True)[0]
-    np.testing.assert_allclose(packed, dense, atol=1e-5)
-    single = render(**{**scenes[1], **kw}, packed=True)[0]
-    np.testing.assert_allclose(packed[1], single, atol=1e-5)
+    scenes = [s.replace(sh0=coeffs[:, :1], shN=coeffs[:, 1:]) for s in scenes]
+    viewmats = np.stack([cameras.viewmats, cameras.viewmats[::-1]])
+    config = RenderConfig(method=method)
+    gaussians = jax.tree.map(lambda *x: np.stack(x), *scenes)
+    batched_cameras = Cameras(viewmats, np.stack([cameras.Ks] * 2), W, H)
+    out = render(gaussians, batched_cameras, config)
+    assert out.rgb.shape == (2, C, H, W, 3)
+    for i, scene in enumerate(scenes):
+        single = render(scene, cameras.replace(viewmats=viewmats[i]), config)
+        np.testing.assert_allclose(out.rgb[i], single.rgb, atol=1e-5)
+        np.testing.assert_allclose(out.alpha[i], single.alpha, atol=1e-5)
 
 
 @pytest.mark.parametrize("backend_name", _GPU_BACKENDS)
-def test_ut_without_eval3d_warns_about_missing_gradients(backend_name):
-    """The GPU projections of 3DGUT are not differentiable; Eval3D supplies the gradients."""
-    scene = _scene()
+def test_ut_without_rays_warns_about_missing_gradients(backend_name):
+    """The unscented projection has no gradient on the GPU. "3dgut" gets it along the rays."""
+    (gaussians, colors), cameras = _gaussians(), _cameras()
+    ewa_rasterizer = RenderConfig(projection="ut")
 
-    def loss(params, eval3d):
-        kw = {"packed": False, "with_ut": True, "with_eval3d": eval3d}
-        return jnp.sum(rasterization(**{**scene, **params}, **kw)[0])
+    def loss(geometry, colors, config):
+        return jnp.sum(render(gaussians.replace(**geometry), cameras, config, colors=colors).rgb)
 
-    geometry = {k: jnp.asarray(scene[k]) for k in ("means", "quats", "scales")}
+    geometry = {k: jnp.asarray(getattr(gaussians, k)) for k in ("means", "quats", "scales")}
+    grad = jax.jit(jax.grad(loss), static_argnums=2)
     with _backend_env(backend_name):
-        with pytest.warns(UserWarning, match="with_eval3d=True"):
-            grads = jax.jit(jax.grad(loss), static_argnums=1)(geometry, False)
+        with pytest.warns(UserWarning, match="method='3dgut'"):
+            grads = grad(geometry, colors, ewa_rasterizer)
         assert all(not np.any(g) for g in grads.values())
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            loss(geometry, False)  # rendering alone needs no gradient
-            jax.grad(loss)({"colors": jnp.asarray(scene["colors"])}, False)
-            grads = jax.grad(loss)(geometry, True)
+            loss(geometry, colors, ewa_rasterizer)  # rendering alone needs no gradient
+            jax.grad(loss, argnums=1)(geometry, jnp.asarray(colors), ewa_rasterizer)
+            grads = jax.grad(loss)(geometry, colors, RenderConfig(method="3dgut"))
         assert all(np.any(g) for g in grads.values())
 
 
-@pytest.mark.parametrize("kind", ["classic", "antialiased", "2dgs", "ut", "ut+eval3d"])
+@pytest.mark.parametrize("kind", ["classic", "antialiased", "2dgs", "ut", "3dgut"])
 def test_gaussians_that_are_not_finite_change_no_gradient(backend, kind):
     """They are not rendered, and used to make the gradients of the cameras NaN."""
-    render = rasterization_2dgs if kind == "2dgs" else rasterization
-    kw = {"with_ut": kind.startswith("ut"), "with_eval3d": kind == "ut+eval3d"}
-    kw |= {"rasterize_mode": "antialiased"} if kind == "antialiased" else {}
-    kw = {} if kind == "2dgs" else kw
-    scene, rng = _scene(), np.random.default_rng(1)
-    scene["colors"] = 0.3 * rng.normal(size=(N, 4, 3)).astype(np.float32)
-    scene["opacities"][0] = 0.0
-    scene["means"][0] = 0.0  # in front of a camera, where the covariance is diagonal
+    config = {
+        "classic": RenderConfig(depth="accumulated"),
+        "antialiased": RenderConfig(depth="accumulated", antialiased=True),
+        "2dgs": RenderConfig(depth="accumulated", method="2dgs"),
+        "ut": RenderConfig(depth="accumulated", projection="ut"),
+        "3dgut": RenderConfig(depth="accumulated", method="3dgut"),
+    }[kind]
+    (gaussians, _), rng = _gaussians(), np.random.default_rng(1)
+    coeffs = 0.3 * rng.normal(size=(N, 4, 3)).astype(np.float32)
+    gaussians.opacities[0] = 0.0
+    gaussians.means[0] = 0.0  # in front of a camera, where the covariance is diagonal
+    gaussians = gaussians.replace(sh0=coeffs[:, :1], shN=coeffs[:, 1:])
     weights = jnp.asarray(rng.normal(size=(C, H, W, 4)).astype(np.float32))
 
-    def loss(params):
-        scene_kw = {**scene, **params, "sh_degree": 1, "render_mode": "RGB+D", "packed": False}
-        return jnp.sum(render(**scene_kw, **kw)[0] * weights)
+    def loss(gaussians, cameras):
+        out = render(gaussians, cameras, config)
+        return jnp.sum(jnp.concatenate([out.rgb, out.depth], axis=-1) * weights)
 
-    grad = jax.jit(jax.grad(loss))
-    params = {k: jnp.asarray(v) for k, v in scene.items() if isinstance(v, np.ndarray)}
+    grad = jax.jit(jax.grad(loss, argnums=(0, 1)))
+    gaussians, cameras = jax.tree.map(jnp.asarray, (gaussians, _cameras()))
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # with_ut without Eval3D has no GPU gradients
-        want = grad(params)
+        warnings.simplefilter("ignore")  # the unscented projection has no GPU gradient
+        want = grad(gaussians, cameras)
         bad = [("means", np.nan), ("means", np.inf), ("quats", np.nan), ("scales", np.nan)]
         bad += [("scales", 1e20), ("scales", 1e12)] if kind in ("classic", "antialiased") else []
         for name, value in bad:
-            got = grad({**params, name: params[name].at[0].set(value)})
-            for key in got:
-                assert np.all(np.isfinite(got[key])), (name, value, key)
-                shared = slice(None) if key in ("viewmats", "Ks") else slice(1, None)
+            changed = getattr(gaussians, name).at[0].set(value)
+            got = grad(gaussians.replace(**{name: changed}), cameras)
+            for (path, w), g in zip(
+                jax.tree.leaves_with_path(want), jax.tree.leaves(got), strict=True
+            ):
+                where = f"{name}={value}: {jax.tree_util.keystr(path)}"
+                assert np.all(np.isfinite(g)), where
+                others = slice(1, None) if path[0].idx == 0 else slice(None)
                 # On a GPU, the order of additions varies. It changes the UT gradients of the pure
                 # JAX backend by up to 2e-5 of the largest one, also with the same inputs.
-                atol = 1e-4 * np.abs(want[key][shared]).max()
-                np.testing.assert_allclose(
-                    got[key][shared], want[key][shared], atol=atol, err_msg=name
-                )
+                atol = 1e-4 * np.abs(w[others]).max()
+                np.testing.assert_allclose(g[others], w[others], atol=atol, err_msg=where)
 
 
-@pytest.mark.parametrize("render", [rasterization_inria_wrapper, rasterization_2dgs_inria_wrapper])
-def test_inria_wrappers_accept_packed(render):
-    want = render(**_scene())[0]
-    for packed in (False, True):
-        np.testing.assert_allclose(render(**_scene(), packed=packed)[0], want, atol=1e-6)
+def test_render_runs_under_vmap(backend):
+    """A batch of scenes made with ``jax.vmap`` gives the images and gradients of single ones."""
+    if backend == "cute":
+        pytest.skip("The CuTe kernels take batches of scenes, not jax.vmap")
+    scenes, cameras = [_gaussians(seed)[0] for seed in range(2)], _cameras()
+    colors = _gaussians()[1]
+    config = RenderConfig(max_intersections=4096)
+
+    def loss(gaussians):
+        out = render(gaussians, cameras, config, colors=colors)
+        return jnp.sum(out.rgb**2), out.rgb
+
+    grad = jax.value_and_grad(loss, has_aux=True)
+    (_, images), grads = jax.vmap(grad)(jax.tree.map(lambda *x: jnp.stack(x), *scenes))
+    for i, scene in enumerate(scenes):
+        (_, image), single = grad(scene)
+        np.testing.assert_allclose(images[i], image, atol=1e-5)
+        for a, b in zip(jax.tree.leaves(grads), jax.tree.leaves(single), strict=True):
+            np.testing.assert_allclose(a[i], b, rtol=1e-3, atol=1e-3)
 
 
-def test_distributed_rendering_needs_the_mapped_axis():
-    """A wrong or missing axis name used to render each device's own Gaussians only."""
+def test_views_that_need_more_memory_are_rendered_again(backend):
+    """The first call reserves memory for its own view. A closer one has more intersections."""
+    (gaussians, colors), cameras = _gaussians(), _cameras()
+    far = cameras.replace(
+        viewmats=cameras.viewmats + np.eye(4, k=1, dtype=np.float32) * [0, 0, 0, 40]
+    )
+    config = RenderConfig(info=True)
+    small = render(gaussians, far, config, colors=colors)
+    out = render(gaussians, cameras, config, colors=colors)
+    assert int(out.required_intersections) > int(small.required_intersections)
+    assert not out.overflow and not small.overflow
+    enough = dataclasses.replace(config, max_intersections=8192)
+    np.testing.assert_allclose(
+        out.rgb, render(gaussians, cameras, enough, colors=colors).rgb, atol=1e-6
+    )
+    few = dataclasses.replace(config, max_intersections=10)
+    cut = render(gaussians, cameras, few, colors=colors)
+    assert cut.overflow and int(cut.required_intersections) == int(out.required_intersections)
+
+
+def test_distributed_rendering():
+    """The devices of the mapped axis render all Gaussians together."""
     script = """
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.sharding import Mesh, PartitionSpec as P
-from splatax import rasterization
+from splatax import ActivatedGaussians, Cameras, RenderConfig, render
 
 n = 8
-arrays = (
-    jnp.tile(jnp.array([[0.0, 0.0, 3.0]]), (n, 1)),
+rng = np.random.default_rng(0)
+gaussians = ActivatedGaussians(
+    jnp.asarray(rng.uniform(-0.5, 0.5, (n, 3)) + [0.0, 0.0, 3.0], jnp.float32),
     jnp.tile(jnp.array([[1.0, 0.0, 0.0, 0.0]]), (n, 1)),
     jnp.full((n, 3), 0.1),
     jnp.full((n,), 0.5),
-    jnp.full((n, 3), 0.5),
-    jnp.tile(jnp.eye(4), (2, 1, 1)),
-    jnp.tile(jnp.array([[16.0, 0.0, 8.0], [0.0, 16.0, 8.0], [0.0, 0.0, 1.0]]), (2, 1, 1)),
 )
+colors = jnp.asarray(rng.uniform(size=(n, 3)), jnp.float32)
+K = jnp.array([[16.0, 0.0, 8.0], [0.0, 16.0, 8.0], [0.0, 0.0, 1.0]])
+cameras = Cameras(jnp.tile(jnp.eye(4), (2, 1, 1)).at[1, 0, 3].set(0.2), jnp.tile(K, (2, 1, 1)), 16, 16)
 
-def render(axis):
+def image(axis):
     return jax.jit(
         jax.shard_map(
-            lambda *a: rasterization(
-                *a, 16, 16, packed=False, distributed=True, distributed_axis_name=axis
-            )[0],
+            lambda g, v, c: render(g, v, RenderConfig(axis_name=axis), colors=c).rgb,
             mesh=Mesh(jax.devices(), ("gpus",)),
             in_specs=P("gpus"),
             out_specs=P("gpus"),
         )
-    )(*arrays)
+    )(gaussians, cameras, colors)
 
-for axis in ("dp", None):  # a wrong name, and none although no usual name is mapped
-    try:
-        render(axis)
-    except ValueError as e:
-        assert "distributed_axis_name" in str(e), e
-    else:
-        raise AssertionError(f"axis {axis!r} was accepted")
-single = rasterization(*arrays, 16, 16, packed=False)[0]
-assert jnp.allclose(render("gpus"), single, atol=1e-5)
-# Without a mapped axis there is one device, which holds the whole scene.
-assert jnp.allclose(
-    rasterization(*arrays, 16, 16, packed=False, distributed=True)[0], single, atol=1e-6
-)
+single = render(gaussians, cameras, colors=colors).rgb
+assert jnp.any(single[0] != single[1])
+assert jnp.allclose(image("gpus"), single, atol=1e-5)
+try:
+    image("dp")
+except NameError as e:
+    assert "dp" in str(e), e
+else:
+    raise AssertionError("an axis that is not mapped was accepted")
 print("AXIS_OK")
 """
     env = {

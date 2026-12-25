@@ -18,12 +18,8 @@ import pytest
 from flax import nnx
 from PIL import Image
 
+from splatax import ActivatedGaussians, Cameras, RenderConfig, ops, render
 from splatax._src.backend import cute_available, pallas_available
-from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
-from splatax._src.ops.projection import project_2dgs, project_3dgs
-from splatax._src.ops.queries import indices_in_range_2dgs, indices_in_range_3dgs
-from splatax._src.rendering.gaussians_2d import rasterization_2dgs
-from splatax._src.rendering.gaussians_3d import rasterization
 from splatax.densify import split as strategy_split
 from splatax.losses import fused_l1_ssim_loss, identity_distance
 from splatax.nn import DeformationTable, DeformNetwork
@@ -62,6 +58,11 @@ def _make_scene_tensors(B: int = 1, C: int = 2, N: int = 16, sh_degree: int = 2,
         jnp.asarray(viewmats),
         jnp.asarray(Ks),
     )
+
+
+def _gaussians_and_cameras(size: tuple[int, int] = (32, 32), **scene):
+    *gaussians, viewmats, Ks = _make_scene_tensors(**scene)
+    return ActivatedGaussians(*gaussians), Cameras(viewmats, Ks, *size)
 
 
 def test_selective_adam_schedule_advances_step():
@@ -169,21 +170,10 @@ def test_profile_timeit_sync_and_cli_jit(monkeypatch, tmp_path):
     assert float(out) == pytest.approx(4096.0)
     assert "p0_test_fn" in profiler and profiler["p0_test_fn"] > 0.0
 
-    means, quats, scales, opacities, sh0, shN, viewmats, Ks = _make_scene_tensors(
-        B=1, C=1, N=8, sh_degree=1
-    )
+    gaussians, cameras = _gaussians_and_cameras(B=1, C=1, N=8, sh_degree=1)
     payload = {
-        "means": np.asarray(means),
-        "quats": np.asarray(quats),
-        "scales": np.asarray(scales),
-        "opacities": np.asarray(opacities),
-        "colors": np.asarray(jnp.concatenate([sh0, shN], axis=-2)),
-        "viewmats": np.asarray(viewmats),
-        "Ks": np.asarray(Ks),
-        "width": 32,
-        "height": 32,
-        "sh_degree": 1,
-        "packed": False,
+        **jax.tree.map(np.asarray, {"gaussians": gaussians, "cameras": cameras}),
+        "config": RenderConfig(sh_degree=1),
     }
     pkl_path = tmp_path / "capture.pkl"
     with pkl_path.open("wb") as f:
@@ -202,52 +192,16 @@ def _available_backends() -> list[str]:
 
 
 @pytest.mark.parametrize("backend", _available_backends())
-@pytest.mark.parametrize("mode", ["3dgs", "2dgs", "eval3d"])
-def test_broadcast_backgrounds_and_masks_fwd_bwd(monkeypatch, backend, mode):
+@pytest.mark.parametrize("method", ["3dgs", "2dgs", "3dgut"])
+def test_broadcast_backgrounds_fwd_bwd(monkeypatch, backend, method):
     monkeypatch.setenv("SPLATAX_BACKEND", backend)
-    means, quats, scales, opacities, sh0, shN, viewmats, Ks = _make_scene_tensors(
-        B=1, C=2, N=12, sh_degree=1, seed=11
-    )
-    colors = jnp.concatenate([sh0, shN], axis=-2)
+    gaussians, cameras = _gaussians_and_cameras(B=1, C=2, N=12, sh_degree=1, seed=11)
+    config = RenderConfig(method=method, tile_size=16)
     bg_1d = jnp.array([0.2, 0.4, 0.6], dtype=jnp.float32)
     bg_2d = jnp.broadcast_to(bg_1d[None, :], (2, 3))
 
     def _run_loss(bg):
-        if mode == "2dgs":
-            rc, _, _, _, _, _, _ = rasterization_2dgs(
-                means,
-                quats,
-                scales,
-                opacities,
-                colors,
-                viewmats,
-                Ks,
-                32,
-                32,
-                sh_degree=1,
-                packed=False,
-                tile_size=16,
-                backgrounds=bg,
-            )
-        else:
-            rc, _, _ = rasterization(
-                means,
-                quats,
-                scales,
-                opacities,
-                colors,
-                viewmats,
-                Ks,
-                32,
-                32,
-                sh_degree=1,
-                packed=False,
-                tile_size=16,
-                with_ut=(mode == "eval3d"),
-                with_eval3d=(mode == "eval3d"),
-                backgrounds=bg,
-            )
-        return jnp.sum(rc)
+        return jnp.sum(render(gaussians, cameras, config, background=bg).rgb)
 
     val_1d, grad_1d = jax.value_and_grad(_run_loss)(bg_1d)
     val_2d, grad_2d = jax.value_and_grad(_run_loss)(bg_2d)
@@ -262,118 +216,64 @@ def test_broadcast_backgrounds_and_masks_fwd_bwd(monkeypatch, backend, mode):
         _run_loss(jnp.zeros((5, 3), dtype=jnp.float32))
 
 
-def test_multiscene_batched_packed_sh_3dgs_and_2dgs():
-    means, quats, scales, opacities, sh0, shN, viewmats, Ks = _make_scene_tensors(
-        B=2, C=2, N=12, sh_degree=2, seed=23
-    )
-    colors = jnp.concatenate([sh0, shN], axis=-2)
-
-    rc_dense, ra_dense, _ = rasterization(
-        means, quats, scales, opacities, colors, viewmats, Ks, 32, 32, sh_degree=2, packed=False
-    )
-    rc_pack, ra_pack, _ = rasterization(
-        means, quats, scales, opacities, colors, viewmats, Ks, 32, 32, sh_degree=2, packed=True
-    )
-    rc_tup, _, _ = rasterization(
-        means,
-        quats,
-        scales,
-        opacities,
-        (sh0, shN),
-        viewmats,
-        Ks,
-        32,
-        32,
-        sh_degree=2,
-        packed=True,
-    )
-    assert rc_pack.shape == (2, 2, 32, 32, 3)
-    np.testing.assert_allclose(np.asarray(rc_pack), np.asarray(rc_dense), atol=1e-4)
-    np.testing.assert_allclose(np.asarray(rc_tup), np.asarray(rc_dense), atol=1e-4)
-    np.testing.assert_allclose(np.asarray(ra_pack), np.asarray(ra_dense), atol=1e-4)
-
-    rc2_dense, _, _, _, _, _, _ = rasterization_2dgs(
-        means, quats, scales, opacities, colors, viewmats, Ks, 32, 32, sh_degree=2, packed=False
-    )
-    rc2_pack, _, _, _, _, _, _ = rasterization_2dgs(
-        means, quats, scales, opacities, colors, viewmats, Ks, 32, 32, sh_degree=2, packed=True
-    )
-    np.testing.assert_allclose(np.asarray(rc2_pack), np.asarray(rc2_dense), atol=1e-4)
-
-
-@pytest.mark.parametrize("render", [rasterization, rasterization_2dgs])
-def test_packed_camera_features_and_tile_metadata_match_dense(render):
-    means, quats, scales, opacities, sh0, shN, viewmats, Ks = _make_scene_tensors(
-        B=2, C=2, N=12, sh_degree=2, seed=23
-    )
-    # Each camera has different colors. Culling a row also changes the packed IDs.
-    means = means.at[0, 0, 2].set(-1.0)
-    dc = jnp.stack([sh0, sh0 + 0.1], axis=1)
-    rest = jnp.stack([shN, -shN], axis=1)
+@pytest.mark.parametrize("backend", _available_backends())
+@pytest.mark.parametrize("method", ["3dgs", "2dgs"])
+def test_batched_colors_of_each_camera_match_single_views(monkeypatch, backend, method):
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    gaussians, cameras = _gaussians_and_cameras((33, 27), B=2, C=2, N=12, sh_degree=2, seed=23)
+    gaussians = gaussians.replace(means=gaussians.means.at[0, 0, 2].set(-1.0))
+    colors = jax.random.uniform(jax.random.key(0), (2, 2, 12, 3))
     background = jnp.full((2, 2, 3), 0.25)
+    config = RenderConfig(method=method, depth="expected", max_intersections=320, info=True)
 
-    def loss(colors, packed):
-        out = render(
-            means,
-            quats,
-            scales,
-            opacities,
-            (colors, rest),
-            viewmats,
-            Ks,
-            33,
-            27,
-            sh_degree=2,
-            packed=packed,
-            render_mode="RGB+ED",
-            backgrounds=background,
-            max_isects=320,
-        )
-        return out[0][..., :3].sum(), (out[0], out[1], out[-1])
+    def loss(gaussians, colors, cameras, background):
+        out = render(gaussians, cameras, config, colors=colors, background=background)
+        return out.rgb.sum() + out.depth.sum(), out
 
-    (_, (rgbd, alpha, meta)), grad = jax.value_and_grad(loss, has_aux=True)(dc, True)
-    (_, (ref, ref_alpha, ref_meta)), ref_grad = jax.value_and_grad(loss, has_aux=True)(dc, False)
-    np.testing.assert_allclose(rgbd, ref, atol=1e-4)
-    np.testing.assert_allclose(alpha, ref_alpha, atol=1e-5)
-    np.testing.assert_allclose(grad, ref_grad, rtol=1e-4, atol=1e-4)
-    assert meta["isect_offsets"].shape == (2, 2, 2, 3)
-    for key in ("isect_offsets", "isect_ids", "pair_count", "max_isects_required"):
-        np.testing.assert_array_equal(meta[key], ref_meta[key])
-    count = int(meta["pair_count"][0])
-    assert not bool(meta["isect_overflow"]) and 0 < count < 320
-    assert jnp.all(meta["flatten_ids"][count:] == -1)
+    grad = jax.grad(loss, argnums=(0, 1), has_aux=True)
+    grads, out = grad(gaussians, colors, cameras, background)
+    assert out.rgb.shape == (2, 2, 27, 33, 3)
+    tiles = out.info.tiles
+    assert tiles.offsets.shape == (2, 2, 2, 3)
+    count = int(tiles.num_pairs)
+    assert not bool(out.overflow) and 0 < count <= int(out.required_intersections) < 320
+    assert jnp.all(tiles.gaussian_ids[count:] == -1)
+    for b in range(2):
+        scene = jax.tree.map(lambda x: x[b], gaussians)
+        want_grad = jax.tree.map(jnp.zeros_like, scene)
+        for c in range(2):
+            camera = cameras.replace(
+                viewmats=cameras.viewmats[b, c][None], Ks=cameras.Ks[b, c][None]
+            )
+            view = colors[b, c][None], camera, background[b, c][None]
+            (of_scene, of_colors), want = grad(scene, *view)
+            np.testing.assert_allclose(out.rgb[b, c], want.rgb[0], atol=1e-4)
+            np.testing.assert_allclose(out.depth[b, c], want.depth[0], atol=1e-4)
+            np.testing.assert_allclose(out.alpha[b, c], want.alpha[0], atol=1e-5)
+            np.testing.assert_allclose(grads[1][b, c], of_colors[0], rtol=1e-4, atol=1e-4)
+            want_grad = jax.tree.map(jnp.add, want_grad, of_scene)
+        got_grad = jax.tree.map(lambda x: x[b], grads[0])
+        for got, want in zip(jax.tree.leaves(got_grad), jax.tree.leaves(want_grad), strict=True):
+            atol = 1e-3 * float(jnp.abs(want).max(initial=0))
+            np.testing.assert_allclose(got, want, rtol=1e-3, atol=atol)
 
 
 def test_chunked_absgrad_accumulates_all_chunks():
-    means, quats, scales, opacities, _, _, viewmats, Ks = _make_scene_tensors(
-        B=1, C=1, N=12, sh_degree=0, seed=31
-    )
+    gaussians, cameras = _gaussians_and_cameras(B=1, C=1, N=12, sh_degree=0, seed=31)
     rng = np.random.default_rng(31)
     feats_4ch = jnp.asarray(rng.uniform(0.1, 0.9, size=(12, 4)), dtype=jnp.float32)
 
     def _run_absgrad(channel_chunk: int):
-        carrier = jnp.zeros((1, 12, 2), dtype=jnp.float32)
+        config = RenderConfig(absgrad=True, channel_chunk=channel_chunk)
 
-        def _loss(c_arg):
-            rc, _, _ = rasterization(
-                means,
-                quats,
-                scales,
-                opacities,
-                feats_4ch,
-                viewmats,
-                Ks,
-                32,
-                32,
-                packed=False,
-                absgrad=True,
-                channel_chunk=channel_chunk,
-                means2d_grad_carrier=c_arg,
+        def _loss(perturbation):
+            out = render(
+                gaussians, cameras, config, colors=feats_4ch, means2d_perturbation=perturbation
             )
             # Only supervise channels 0..1 (chunk 0 when channel_chunk=2).
-            return jnp.sum(rc[..., :2])
+            return jnp.sum(out.rgb[..., :2])
 
-        return jax.grad(_loss)(carrier)
+        return jax.grad(_loss)(jnp.zeros((1, 12, 2), dtype=jnp.float32))
 
     g_single = _run_absgrad(channel_chunk=4)
     g_chunked = _run_absgrad(channel_chunk=2)
@@ -381,78 +281,42 @@ def test_chunked_absgrad_accumulates_all_chunks():
     np.testing.assert_allclose(np.asarray(g_chunked), np.asarray(g_single), rtol=1e-4, atol=1e-4)
 
 
-def test_rasterize_to_indices_in_range_ignores_neg1_sentinels():
-    means, quats, scales, opacities, _, _, viewmats, Ks = _make_scene_tensors(
-        B=1, C=1, N=8, sh_degree=0, seed=41
-    )
-    radii, means2d, depths, conics, _ = project_3dgs(
-        means, None, quats, scales, viewmats, Ks, 32, 32, packed=False
-    )
-    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, 16, 2, 2, sort=True)
-    offsets = encode_tile_offsets(isect_ids, 1, 2, 2).reshape(1, 2, 2)
-    padded_fids = jnp.concatenate([flatten_ids, jnp.full((8,), -1, dtype=jnp.int32)])
-
-    trans = jnp.ones((1, 32, 32), dtype=jnp.float32)
-    g_ref, p_ref, i_ref = indices_in_range_3dgs(
-        0, 4, trans, means2d, conics, opacities[None], 32, 32, 16, offsets, flatten_ids
-    )
-    g_pad, p_pad, i_pad = indices_in_range_3dgs(
-        0, 4, trans, means2d, conics, opacities[None], 32, 32, 16, offsets, padded_fids
-    )
-    np.testing.assert_array_equal(np.asarray(g_pad), np.asarray(g_ref))
-    np.testing.assert_array_equal(np.asarray(p_pad), np.asarray(p_ref))
-    np.testing.assert_array_equal(np.asarray(i_pad), np.asarray(i_ref))
-
-    r2, m2, d2, rt2, _ = project_2dgs(means, quats, scales, viewmats, Ks, 32, 32, packed=False)
-    _, ids2, fids2 = intersect_tiles(m2, r2, d2, 16, 2, 2, sort=True)
-    off2 = encode_tile_offsets(ids2, 1, 2, 2).reshape(1, 2, 2)
-    padded_fids2 = jnp.concatenate([fids2, jnp.full((8,), -1, dtype=jnp.int32)])
-    g2_ref, p2_ref, i2_ref = indices_in_range_2dgs(
-        0, 4, trans, m2, rt2, opacities[None], 32, 32, 16, off2, fids2
-    )
-    g2_pad, p2_pad, i2_pad = indices_in_range_2dgs(
-        0, 4, trans, m2, rt2, opacities[None], 32, 32, 16, off2, padded_fids2
-    )
-    np.testing.assert_array_equal(np.asarray(g2_pad), np.asarray(g2_ref))
-    np.testing.assert_array_equal(np.asarray(p2_pad), np.asarray(p2_ref))
-    np.testing.assert_array_equal(np.asarray(i2_pad), np.asarray(i2_ref))
+def test_contributions_ignore_unused_entries():
+    g, cameras = _gaussians_and_cameras(B=1, C=1, N=8, sh_degree=0, seed=41)
+    ones = jnp.ones((1, 32, 32), dtype=jnp.float32)
+    p3 = ops.project_3dgs(g.means, g.quats, g.scales, cameras)
+    p2 = ops.project_2dgs(g.means, g.quats, g.scales, cameras)
+    for p, shapes, contributions in (
+        (p3, p3.conics, ops.contributions_3dgs),
+        (p2, p2.ray_transforms, ops.contributions_2dgs),
+    ):
+        tiles = ops.intersect_tiles(p.means2d, p.radii, p.depths, 32, 32)
+        unused = jnp.full((8,), -1, dtype=jnp.int32)
+        padded = tiles.replace(gaussian_ids=jnp.concatenate([tiles.gaussian_ids, unused]))
+        args = p.means2d, shapes, g.opacities[None]
+        want = contributions(*args, tiles, ones, 0, 4)
+        assert want[0].size > 0
+        for a, b in zip(contributions(*args, padded, ones, 0, 4), want, strict=True):
+            np.testing.assert_array_equal(a, b)
 
 
-def test_public_jit_meta_tail_safe_and_2dgs_mixed_precision():
-    means, quats, scales, opacities, sh0, shN, viewmats, Ks = _make_scene_tensors(
-        B=1, C=1, N=12, sh_degree=1, seed=51
-    )
-    colors = jnp.concatenate([sh0, shN], axis=-2)
-
-    @jax.jit
-    def _jit_3d(m, q, s, o, c):
-        return rasterization(m, q, s, o, c, viewmats, Ks, 32, 32, sh_degree=1, packed=False)
-
-    _, _, meta3 = _jit_3d(means, quats, scales, opacities, colors)
-    assert "pair_count" in meta3
-    pc3 = int(jnp.asarray(meta3["pair_count"]).reshape(-1)[0])
-    fids3 = np.asarray(meta3["flatten_ids"])
-    if pc3 < fids3.shape[0]:
-        assert np.all(fids3[pc3:] == -1)
-
-    # 2DGS with fp32 means + fp16 colors under @jax.jit must not read uninitialized tail.
-    @jax.jit
-    def _jit_2d_fp16(m, q, s, o, c_f16):
-        return rasterization_2dgs(
-            m, q, s, o, c_f16, viewmats, Ks, 32, 32, sh_degree=None, packed=False
-        )
-
-    c_f16 = jnp.full((12, 3), 0.5, dtype=jnp.float16)
-    rc2, ra2, _, _, _, _, meta2 = _jit_2d_fp16(means, quats, scales, opacities, c_f16)
-    assert bool(jnp.all(jnp.isfinite(rc2))) and bool(jnp.all(jnp.isfinite(ra2)))
-    assert "pair_count" in meta2
-    pc2 = int(jnp.asarray(meta2["pair_count"]).reshape(-1)[0])
-    fids2 = np.asarray(meta2["flatten_ids"])
-    if pc2 < fids2.shape[0]:
-        assert np.all(fids2[pc2:] == -1)
+def test_unused_entries_under_jit_and_mixed_precision_of_2dgs():
+    gaussians, cameras = _gaussians_and_cameras(B=1, C=1, N=12, sh_degree=1, seed=51)
+    half = jnp.full((12, 3), 0.5, dtype=jnp.float16)
+    for config, colors in (
+        (RenderConfig(info=True), None),
+        # float32 means and float16 colors must not read uninitialized entries.
+        (RenderConfig(method="2dgs", info=True), half),
+    ):
+        out = jax.jit(render, static_argnums=2)(gaussians, cameras, config, colors=colors)
+        assert bool(jnp.all(jnp.isfinite(out.rgb))) and bool(jnp.all(jnp.isfinite(out.alpha)))
+        tiles = out.info.tiles
+        used = int(tiles.num_pairs)
+        assert 0 < used < tiles.gaussian_ids.size
+        assert jnp.all(tiles.gaussian_ids[used:] == -1)
 
 
-def test_trainer_packed_default_2dgs_geom_and_3dgut_warning():
+def test_trainer_2dgs_geom_and_3dgut_warning():
     rng = np.random.default_rng(61)
     n = 24
     pts = jnp.asarray(rng.uniform(-0.5, 0.5, size=(n, 3)), dtype=jnp.float32)
@@ -462,17 +326,7 @@ def test_trainer_packed_default_2dgs_geom_and_3dgut_warning():
     Ks = jnp.array([[[48.0, 0.0, 16.0], [0.0, 48.0, 16.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
     tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 32, 32, 3)), dtype=jnp.float32)
 
-    # 1. packed=True + DefaultStrategy must not crash with KeyError.
-    scene_p = create_splats_from_points(pts, cols, sh_degree=1)
-    tr_p = Trainer(
-        scene_p,
-        TrainConfig(mode="3dgs", sh_degree=1, packed=True, strategy="default", use_jit=False),
-    )
-    st0 = tr_p.train_step(0, viewmats, Ks, tgt)
-    assert np.isfinite(st0["loss"])
-    assert float(jnp.sum(tr_p.strategy_state["grad2d"])) > 0.0
-
-    # 2. mode="2dgs" sets key_for_gradient="gradient_2dgs" and supports normal + dist losses.
+    # 1. mode="2dgs" sets key_for_gradient="gradient_2dgs" and supports normal + dist losses.
     for use_jit in (False, True):
         scene_2d = create_splats_from_points(pts, cols, sh_degree=1)
         tr_2d = Trainer(
@@ -490,7 +344,7 @@ def test_trainer_packed_default_2dgs_geom_and_3dgut_warning():
         st_2d = tr_2d.train_step(0, viewmats, Ks, tgt)
         assert np.isfinite(st_2d["loss"]) and float(st_2d["loss"]) > 0.0
 
-    # 3. mode="3dgut" + strategy="default" warns user to use strategy="mcmc".
+    # 2. mode="3dgut" + strategy="default" warns user to use strategy="mcmc".
     scene_ut = create_splats_from_points(pts, cols, sh_degree=1)
     with pytest.warns(UserWarning, match="strategy='mcmc'"):
         Trainer(scene_ut, TrainConfig(mode="3dgut", sh_degree=1, strategy="default"))
@@ -518,7 +372,7 @@ def _write_mini_colmap_dir(root: Path) -> Path:
     return root
 
 
-def test_examples_colmap_loading_packed_and_ssim_layout(tmp_path):
+def test_examples_colmap_loading_and_ssim_layout(tmp_path):
     examples_dir = str(Path(__file__).resolve().parent.parent / "examples")
     if examples_dir not in sys.path:
         sys.path.insert(0, examples_dir)
@@ -534,7 +388,6 @@ def test_examples_colmap_loading_packed_and_ssim_layout(tmp_path):
             data_type="colmap",
             data_dir=colmap_dir,
             resolution=1,
-            packed=True,
             max_steps=2,
             sh_degree=1,
             log_every=1,

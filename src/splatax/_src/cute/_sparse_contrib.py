@@ -665,9 +665,7 @@ def rasterize_num_contributing_gaussians_cute(
     tile_size: int,
     tile_offsets: Array,
     flatten_ids: Array,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
-    del packed
     offsets = jnp.asarray(tile_offsets, dtype=jnp.int32)
     batch_shape = offsets.shape[:-2]
     TH, TW = int(offsets.shape[-2]), int(offsets.shape[-1])
@@ -717,23 +715,16 @@ def rasterize_contributing_gaussian_ids_cute(
     tile_size: int,
     tile_offsets: Array,
     flatten_ids: Array,
-    num_contributing_gaussians: Array,
-    packed: bool = False,
+    max_per_pixel: int,
 ) -> tuple[Array, Array]:
     offsets = jnp.asarray(tile_offsets, dtype=jnp.int32)
     batch_shape = offsets.shape[:-2]
     TH, TW = int(offsets.shape[-2]), int(offsets.shape[-1])
     n_imgs = int(math.prod(batch_shape)) if batch_shape else 1
     n_isects = int(flatten_ids.shape[0])
-    n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
-    if num_contributing_gaussians.size == 0:
-        K = 0
-    elif isinstance(num_contributing_gaussians, jax.core.Tracer):
-        K = min(int(opacities.shape[-1]) if not packed else int(opacities.size), n_isects)
-    else:
-        K = int(jnp.max(num_contributing_gaussians))
+    n_gauss = max(int(opacities.shape[-1]), 1)
     if (
-        K == 0
+        max_per_pixel == 0
         or n_imgs == 0
         or int(image_width) == 0
         or int(image_height) == 0
@@ -741,8 +732,13 @@ def rasterize_contributing_gaussian_ids_cute(
         or TW == 0
     ):
         return (
-            jnp.zeros((*batch_shape, int(image_height), int(image_width), K), dtype=jnp.int32),
-            jnp.zeros((*batch_shape, int(image_height), int(image_width), K), dtype=jnp.float32),
+            jnp.zeros(
+                (*batch_shape, int(image_height), int(image_width), max_per_pixel), dtype=jnp.int32
+            ),
+            jnp.zeros(
+                (*batch_shape, int(image_height), int(image_width), max_per_pixel),
+                dtype=jnp.float32,
+            ),
         )
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
@@ -759,9 +755,9 @@ def rasterize_contributing_gaussian_ids_cute(
         TH,
         n_isects,
         n_gauss,
-        K,
+        max_per_pixel,
         1,
-        not packed,
+        True,
     )(
         m2d_s,
         con_s,
@@ -771,8 +767,12 @@ def rasterize_contributing_gaussian_ids_cute(
     )
     pixels = n_imgs * int(image_height) * int(image_width)
     return (
-        ids[: pixels * K].reshape(*batch_shape, int(image_height), int(image_width), K),
-        ws[: pixels * K].reshape(*batch_shape, int(image_height), int(image_width), K),
+        ids[: pixels * max_per_pixel].reshape(
+            *batch_shape, int(image_height), int(image_width), max_per_pixel
+        ),
+        ws[: pixels * max_per_pixel].reshape(
+            *batch_shape, int(image_height), int(image_width), max_per_pixel
+        ),
     )
 
 
@@ -786,14 +786,13 @@ def rasterize_top_contributing_gaussian_ids_cute(
     tile_offsets: Array,
     flatten_ids: Array,
     num_depth_samples: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
     offsets = jnp.asarray(tile_offsets, dtype=jnp.int32)
     batch_shape = offsets.shape[:-2]
     TH, TW = int(offsets.shape[-2]), int(offsets.shape[-1])
     n_imgs = int(math.prod(batch_shape)) if batch_shape else 1
     n_isects = int(flatten_ids.shape[0])
-    n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
+    n_gauss = max(int(opacities.shape[-1]), 1)
     S = int(num_depth_samples)
     if (
         S <= 0
@@ -828,7 +827,7 @@ def rasterize_top_contributing_gaussian_ids_cute(
         n_gauss,
         S,
         2,
-        not packed,
+        True,
     )(
         m2d_s,
         con_s,
@@ -853,14 +852,10 @@ def rasterize_num_contributing_gaussians_sparse_cute(
     tile_pixel_mask: Array,
     tile_pixel_cumsum: Array,
     pixel_map: Array,
-    image_width: int,
-    image_height: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
-    del image_width, image_height, packed
     P = int(pixel_map.shape[0])
     AT = int(active_tiles.shape[0])
     if P == 0 or AT == 0:
@@ -911,27 +906,21 @@ def rasterize_contributing_gaussian_ids_sparse_cute(
     tile_pixel_mask: Array,
     tile_pixel_cumsum: Array,
     pixel_map: Array,
-    num_contributing_gaussians: Array,
-    image_width: int,
-    image_height: int,
+    max_per_pixel: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
-    del image_width, image_height
     P = int(pixel_map.shape[0])
     AT = int(active_tiles.shape[0])
     if P == 0:
         return jnp.zeros((0, 0), dtype=jnp.int32), jnp.zeros((0, 0), dtype=jnp.float32)
     n_isects = int(flatten_ids.shape[0])
-    n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
-    if isinstance(num_contributing_gaussians, jax.core.Tracer):
-        K = min(int(opacities.shape[-1]) if not packed else int(opacities.size), n_isects)
-    else:
-        K = int(jnp.max(num_contributing_gaussians))
-    if K == 0 or AT == 0:
-        return jnp.full((P, K), -1, dtype=jnp.int32), jnp.zeros((P, K), dtype=jnp.float32)
+    n_gauss = max(int(opacities.shape[-1]), 1)
+    if max_per_pixel == 0 or AT == 0:
+        return jnp.full((P, max_per_pixel), -1, dtype=jnp.int32), jnp.zeros(
+            (P, max_per_pixel), dtype=jnp.float32
+        )
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
         if n_isects == 0
@@ -948,9 +937,9 @@ def rasterize_contributing_gaussian_ids_sparse_cute(
         int(tile_height),
         n_isects,
         n_gauss,
-        K,
+        max_per_pixel,
         1,
-        not packed,
+        True,
         n_words,
         word_bits,
     )(
@@ -964,7 +953,9 @@ def rasterize_contributing_gaussian_ids_sparse_cute(
         tile_pixel_cumsum.astype(jnp.int32).reshape(-1),
         pixel_map.astype(jnp.int32).reshape(-1),
     )
-    return ids[: P * K].reshape(P, K), ws[: P * K].reshape(P, K)
+    return ids[: P * max_per_pixel].reshape(P, max_per_pixel), ws[: P * max_per_pixel].reshape(
+        P, max_per_pixel
+    )
 
 
 def rasterize_top_contributing_gaussian_ids_sparse_cute(
@@ -978,14 +969,10 @@ def rasterize_top_contributing_gaussian_ids_sparse_cute(
     tile_pixel_cumsum: Array,
     pixel_map: Array,
     num_depth_samples: int,
-    image_width: int,
-    image_height: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
-    del image_width, image_height
     P = int(pixel_map.shape[0])
     S = int(num_depth_samples)
     AT = int(active_tiles.shape[0])
@@ -996,7 +983,7 @@ def rasterize_top_contributing_gaussian_ids_sparse_cute(
     if AT == 0:
         return jnp.full((P, S), -1, dtype=jnp.int32), jnp.zeros((P, S), dtype=jnp.float32)
     n_isects = int(flatten_ids.shape[0])
-    n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
+    n_gauss = max(int(opacities.shape[-1]), 1)
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
         if n_isects == 0
@@ -1015,7 +1002,7 @@ def rasterize_top_contributing_gaussian_ids_sparse_cute(
         n_gauss,
         S,
         2,
-        not packed,
+        True,
         n_words,
         word_bits,
     )(

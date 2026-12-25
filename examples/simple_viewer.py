@@ -17,7 +17,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import math
 import time
 import traceback
 from pathlib import Path
@@ -28,49 +27,40 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import viser
-from flax import nnx
 
-from splatax._src.rendering.gaussians_2d import rasterization_2dgs
-from splatax._src.rendering.gaussians_3d import rasterization
-from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
-from splatax._src.scene.gaussian_scene import GaussianScene
-from splatax._src.scene.inference_scene import GaussianInferenceScene
+from splatax import Gaussians, RenderConfig, inference, render
 from splatax.data import ColmapCamera
-from splatax.io import load_ply_to_splats
+from splatax.io import load_ply
 from splatax.viewer import RESOLUTIONS, initial_view, view_camera
 
 ViewerMode = Literal["3dgs", "2dgs", "3dgut", "inference"]
 
 
-def _synthetic_splats(num_points: int = 2000, sh_degree: int = 3) -> dict[str, jax.Array]:
-    key = jax.random.PRNGKey(42)
-    k1, k2, k3, k4, k5 = jax.random.split(key, 5)
-    means = jax.random.uniform(k1, (num_points, 3), minval=-1.0, maxval=1.0)
-    quats = jax.random.normal(k2, (num_points, 4))
-    quats = quats / jnp.maximum(jnp.linalg.norm(quats, axis=-1, keepdims=True), 1e-12)
-    scales = jnp.log(jax.random.uniform(k3, (num_points, 3), minval=0.02, maxval=0.07))
-    opacities = jax.scipy.special.logit(
-        jax.random.uniform(k4, (num_points,), minval=0.35, maxval=0.95)
+def _synthetic_gaussians(num_points: int = 2000, sh_degree: int = 3) -> Gaussians:
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(42), 5)
+    return Gaussians(
+        means=jax.random.uniform(k1, (num_points, 3), minval=-1.0, maxval=1.0),
+        quats=jax.random.normal(k2, (num_points, 4)),
+        log_scales=jnp.log(jax.random.uniform(k3, (num_points, 3), minval=0.02, maxval=0.07)),
+        logit_opacities=jax.scipy.special.logit(
+            jax.random.uniform(k4, (num_points,), minval=0.35, maxval=0.95)
+        ),
+        sh0=jax.random.normal(k5, (num_points, 1, 3)) * 0.5,
+        shN=jax.random.normal(k5, (num_points, (sh_degree + 1) ** 2 - 1, 3)) * 0.1,
     )
-    sh0 = jax.random.normal(k5, (num_points, 1, 3)) * 0.5
-    shN = jax.random.normal(k5, (num_points, (sh_degree + 1) ** 2 - 1, 3)) * 0.1
-    return {
-        "means": means,
-        "quats": quats,
-        "scales": scales,
-        "opacities": opacities,
-        "sh0": sh0,
-        "shN": shN,
-    }
 
 
-def load_splats(ply: Path | None, ckpt: Path | None) -> dict[str, jax.Array]:
+def load_gaussians(ply: Path | None, ckpt: Path | None) -> Gaussians:
+    """Load a PLY file or the parameters in an ``.npz`` file, or make up a scene."""
     if ply is not None:
-        return load_ply_to_splats(ply)
-    if ckpt is not None:
-        data = np.load(ckpt)
-        return {k: jnp.asarray(data[k], dtype=jnp.float32) for k in data.files}
-    return _synthetic_splats()
+        return load_ply(ply)
+    if ckpt is None:
+        return _synthetic_gaussians()
+    data = {k: jnp.asarray(v, dtype=jnp.float32) for k, v in np.load(ckpt).items()}
+    if "colors" in data:  # all spherical harmonics in one array
+        data["sh0"], data["shN"] = data["colors"][:, :1], data["colors"][:, 1:]
+    names = ("means", "quats", "scales", "opacities", "sh0", "shN")
+    return Gaussians(*(data[name] for name in names))
 
 
 class UnifiedViewerRenderer:
@@ -78,41 +68,21 @@ class UnifiedViewerRenderer:
 
     def __init__(
         self,
-        splats: dict[str, jax.Array],
+        gaussians: Gaussians,
         mode: ViewerMode = "3dgs",
-        sh_compression: str = "32b",
+        sh_compression: Literal["none", "32b", "16b"] = "32b",
     ) -> None:
         self.mode = mode
-        self.means = jnp.asarray(splats["means"], dtype=jnp.float32)
-        raw_q = jnp.asarray(splats["quats"], dtype=jnp.float32)
-        self.quats = raw_q / jnp.maximum(jnp.linalg.norm(raw_q, axis=-1, keepdims=True), 1e-12)
-        self.scales = jnp.exp(jnp.asarray(splats["scales"], dtype=jnp.float32))
-        self.opacities = jax.nn.sigmoid(jnp.asarray(splats["opacities"], dtype=jnp.float32))
-        if "colors" in splats:
-            self.colors = jnp.asarray(splats["colors"], dtype=jnp.float32)
-        else:
-            self.colors = jnp.concatenate(
-                [
-                    jnp.asarray(splats["sh0"], dtype=jnp.float32),
-                    jnp.asarray(splats["shN"], dtype=jnp.float32),
-                ],
-                axis=1,
-            )
-        self.sh_degree = math.isqrt(int(self.colors.shape[1])) - 1
-        self.num_gaussians = int(self.means.shape[0])
-
-        self._inf_renderer: GaussianInferenceRenderer | None = None
+        self.gaussians = gaussians
+        self.sh_degree = gaussians.sh_degree
+        self.num_gaussians = gaussians.num_gaussians
         if mode == "inference":
-            scene = GaussianScene.from_splats(
-                {k: nnx.Param(jnp.asarray(v, dtype=jnp.float32)) for k, v in splats.items()},
-                id="viewer_scene",
-            )
-            inf_scene = GaussianInferenceScene.from_gaussian_scene(
-                scene,
-                id="viewer_inf_scene",
+            self.sh_degree = min(self.sh_degree, 3)
+            self.packed = inference.pack(
+                gaussians,
+                sh_degree=self.sh_degree,
                 sh_compression=sh_compression if self.sh_degree == 3 else "none",
             )
-            self._inf_renderer = GaussianInferenceRenderer(inf_scene)
 
     def render(
         self,
@@ -121,79 +91,25 @@ class UnifiedViewerRenderer:
         sh_degree: int | None = None,
     ) -> np.ndarray:
         deg = self.sh_degree if sh_degree is None else min(sh_degree, self.sh_degree)
-        viewmats = jnp.asarray(camera.viewmat[None], dtype=jnp.float32)
-        Ks = jnp.asarray(camera.K[None], dtype=jnp.float32)
-
         if self.mode == "inference":
-            assert self._inf_renderer is not None
-            rgbt = self._inf_renderer.render(
-                viewmat=viewmats[0],
-                K=Ks[0],
-                width=camera.width,
-                height=camera.height,
-                sh_degree=deg,
-            ).frame[0]
-            if display == "Alpha":
-                alpha = 1.0 - np.asarray(rgbt[..., 3], dtype=np.float32)
-                img = np.repeat(alpha[..., None], 3, axis=-1)
-            else:
-                img = np.asarray(rgbt[..., :3], dtype=np.float32)
-            return np.clip(img * 255.0, 0.0, 255.0).astype(np.uint8)
-
-        if self.mode == "2dgs":
-            render_mode = "RGB+ED" if display == "Expected Depth" else "RGB"
-            renders, alphas, normals, _surf_normals, _distort, _median, _meta = rasterization_2dgs(
-                means=self.means,
-                quats=self.quats,
-                scales=self.scales,
-                opacities=self.opacities,
-                colors=self.colors,
-                viewmats=viewmats,
-                Ks=Ks,
-                width=camera.width,
-                height=camera.height,
-                sh_degree=deg,
-                render_mode=render_mode,
-                packed=False,
-            )
-            if display == "Normals":
-                img = np.asarray(normals[0], dtype=np.float32) * 0.5 + 0.5
-            elif display == "Alpha":
-                img = np.repeat(np.asarray(alphas[0], dtype=np.float32), 3, axis=-1)
-            elif display == "Expected Depth":
-                d = np.asarray(renders[0, ..., 3], dtype=np.float32)
-                hi = float(np.percentile(d, 99.0)) if d.size else 1.0
-                img = np.repeat(np.clip(d / max(hi, 1e-6), 0.0, 1.0)[..., None], 3, axis=-1)
-            else:
-                img = np.asarray(renders[0, ..., :3], dtype=np.float32)
-            return np.clip(img * 255.0, 0.0, 255.0).astype(np.uint8)
-
-        use_ut = self.mode == "3dgut"
-        render_mode = "RGB+ED" if display == "Expected Depth" else "RGB"
-        renders, alphas, _meta = rasterization(
-            means=self.means,
-            quats=self.quats,
-            scales=self.scales,
-            opacities=self.opacities,
-            colors=self.colors,
-            viewmats=viewmats,
-            Ks=Ks,
-            width=camera.width,
-            height=camera.height,
-            sh_degree=deg,
-            render_mode=render_mode,
-            packed=False,
-            with_ut=use_ut,
-            with_eval3d=use_ut,
-        )
-        if display == "Alpha":
-            img = np.repeat(np.asarray(alphas[0], dtype=np.float32), 3, axis=-1)
-        elif display == "Expected Depth":
-            d = np.asarray(renders[0, ..., 3], dtype=np.float32)
-            hi = float(np.percentile(d, 99.0)) if d.size else 1.0
-            img = np.repeat(np.clip(d / max(hi, 1e-6), 0.0, 1.0)[..., None], 3, axis=-1)
+            out = inference.render(self.packed, camera.to_cameras(), RenderConfig(sh_degree=deg))
+            rgbt = np.asarray(out.rgbt[0], dtype=np.float32)
+            img = 1.0 - rgbt[..., 3:] if display == "Alpha" else rgbt[..., :3]
         else:
-            img = np.asarray(renders[0, ..., :3], dtype=np.float32)
+            config = RenderConfig(
+                method=self.mode,
+                sh_degree=deg,
+                depth="expected" if display == "Expected Depth" else None,
+                normals=display == "Normals",
+            )
+            out = render(self.gaussians, camera.to_cameras(), config)
+            images = {"Normals": out.normals, "Alpha": out.alpha, "Expected Depth": out.depth}
+            img = np.asarray(images.get(display, out.rgb)[0], dtype=np.float32)
+            if display == "Normals":
+                img = img * 0.5 + 0.5
+            elif display == "Expected Depth":
+                img = img / max(float(np.percentile(img, 99.0)), 1e-6)
+        img = np.broadcast_to(img, (*img.shape[:-1], 3))
         return np.clip(img * 255.0, 0.0, 255.0).astype(np.uint8)
 
 
@@ -213,10 +129,10 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
 
-    splats = load_splats(args.ply, args.ckpt)
-    renderer = UnifiedViewerRenderer(splats, mode=args.mode, sh_compression=args.sh_compression)
+    gaussians = load_gaussians(args.ply, args.ckpt)
+    renderer = UnifiedViewerRenderer(gaussians, mode=args.mode, sh_compression=args.sh_compression)
     init_pos, init_look, init_up, init_fov = initial_view(
-        splats, scene=args.scene, normalize=args.normalize
+        gaussians, scene=args.scene, normalize=args.normalize
     )
 
     server = viser.ViserServer(host=args.host, port=args.port)

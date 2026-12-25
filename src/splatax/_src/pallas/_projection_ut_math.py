@@ -13,6 +13,14 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
+from ..cameras import (
+    CAM_FISHEYE,
+    CAM_FTHETA,
+    CAM_LIDAR,
+    CAM_OPENCV_PINHOLE,
+    CAM_ORTHO,
+    CAM_PINHOLE,
+)
 from ..constants import ANGLE_TO_PIXEL_SCALING_FACTOR
 from ._ptx import _ptx_abs
 
@@ -26,24 +34,6 @@ _INV_TWO_PI: float = 1.0 / _TWO_PI
 
 
 _EPS_F32: float = 1.1920929e-7
-
-
-_CAM_PINHOLE: int = 0
-
-
-_CAM_OPENCV_PINHOLE: int = 1
-
-
-_CAM_ORTHO: int = 2
-
-
-_CAM_FISHEYE: int = 3
-
-
-_CAM_FTHETA: int = 4
-
-
-_CAM_LIDAR: int = 5
 
 
 def _f32_min(a: ir.Value, b: ir.Value) -> ir.Value:
@@ -297,7 +287,7 @@ def _mlir_project_cam_pt(
     c1 = arith.constant(f32, 1.0)
     c_eps = arith.constant(f32, _EPS_F32)
 
-    if cam_mode == _CAM_PINHOLE:
+    if cam_mode == CAM_PINHOLE:
         dx, dy, dz = px_c, py_c, pz_c
         if has_ext_dist:
             dx, dy, dz = _mlir_distort_ext_ray(dx, dy, dz, ext_coeffs_ir, ext_h_order, ext_v_order)
@@ -315,7 +305,7 @@ def _mlir_project_cam_pt(
             scf.yield_([c0, c0, c0_i1])
         return if_z.results[0], if_z.results[1], if_z.results[2]
 
-    if cam_mode == _CAM_OPENCV_PINHOLE:
+    if cam_mode == CAM_OPENCV_PINHOLE:
         dx, dy, dz = px_c, py_c, pz_c
         if has_ext_dist:
             dx, dy, dz = _mlir_distort_ext_ray(dx, dy, dz, ext_coeffs_ir, ext_h_order, ext_v_order)
@@ -381,7 +371,7 @@ def _mlir_project_cam_pt(
             scf.yield_([c0, c0, c0_i1])
         return if_z.results[0], if_z.results[1], if_z.results[2]
 
-    if cam_mode == _CAM_ORTHO:
+    if cam_mode == CAM_ORTHO:
         if_z = scf.IfOp(
             arith.cmpf(arith.CmpFPredicate.OGT, pz_c, c0), [f32, f32, i1], has_else=True
         )
@@ -422,7 +412,7 @@ def _mlir_project_cam_pt(
             scf.yield_([c0, c0, c0_i1])
         return if_z.results[0], if_z.results[1], if_z.results[2]
 
-    if cam_mode == _CAM_FISHEYE:
+    if cam_mode == CAM_FISHEYE:
         dx, dy, dz = px_c, py_c, pz_c
         if has_ext_dist:
             dx, dy, dz = _mlir_distort_ext_ray(dx, dy, dz, ext_coeffs_ir, ext_h_order, ext_v_order)
@@ -478,7 +468,7 @@ def _mlir_project_cam_pt(
             scf.yield_([c0, c0, c0_i1])
         return if_z.results[0], if_z.results[1], if_z.results[2]
 
-    if cam_mode == _CAM_FTHETA:
+    if cam_mode == CAM_FTHETA:
         dx, dy, dz = px_c, py_c, pz_c
         if has_ext_dist:
             dx, dy, dz = _mlir_distort_ext_ray(dx, dy, dz, ext_coeffs_ir, ext_h_order, ext_v_order)
@@ -614,7 +604,7 @@ def _mlir_project_cam_pt(
         )
         return u, v, ok
 
-    # _CAM_LIDAR
+    # CAM_LIDAR
     n2 = math_d.fma(px_c, px_c, math_d.fma(py_c, py_c, arith.mulf(pz_c, pz_c)))
     if_rn = scf.IfOp(
         arith.cmpf(arith.CmpFPredicate.OGT, n2, arith.constant(f32, 1e-16)),
@@ -682,7 +672,7 @@ def _mlir_relative_time(
     if rs_mode == 4:
         return c0
 
-    if cam_mode == _CAM_LIDAR:
+    if cam_mode == CAM_LIDAR:
         n_cols = _load_const_idx(extra_params_ir, 4)
         if_nc = scf.IfOp(arith.cmpf(arith.CmpFPredicate.OGT, n_cols, c1), [f32], has_else=True)
         with ir.InsertionPoint(if_nc.then_block):

@@ -13,10 +13,10 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env, _rel_l2
-from splatax._src.cameras import FThetaCameraDistortionParameters, RollingShutterType
-from splatax._src.ops.projection import project_3dgut
-from splatax._src.rendering.gaussians_2d import rasterization_2dgs
-from splatax._src.rendering.gaussians_3d import rasterization
+from splatax import ActivatedGaussians, RenderConfig, ops, render
+from splatax.cameras import Cameras, FThetaLens, FThetaPolynomialType, ShutterType
+from splatax.rendering._common import StepOptions
+from splatax.rendering._gaussians_2d import render_2d
 from splatax.train._loss import LossConfig, image_loss
 from splatax.train._step_types import TrainBatch
 
@@ -40,9 +40,13 @@ def _section(name: str) -> dict[str, np.ndarray]:
     return {k[len(name) + 1 :]: v for k, v in _REFERENCE.items() if k.startswith(name + "/")}
 
 
-def _render(fn, ref: dict, params: dict, height: int = 40, width: int = 48, **kw):
-    args = (params[k] for k in _PARAMS)
-    return fn(*args, ref["viewmats"], ref["Ks"], width, height, sh_degree=0, packed=False, **kw)
+def _splats(params: dict) -> ActivatedGaussians:
+    means, quats, scales, opacities, colors = (params[k] for k in _PARAMS)
+    return ActivatedGaussians(means, quats, scales, opacities, colors, colors[:, :0])
+
+
+def _cameras(ref: dict, **lens) -> Cameras:
+    return Cameras(jnp.asarray(ref["viewmats"]), jnp.asarray(ref["Ks"]), 48, 40, **lens)
 
 
 @pytest.mark.parametrize("tile_size", [16, 8])  # fused and generic kernels
@@ -53,18 +57,17 @@ def test_2dgs_matches_gsplat(backend, tile_size):
     leaves them out of the statistic.
     """
     ref = _section("surfels")
+    config = RenderConfig(method="2dgs", tile_size=tile_size)
 
-    def loss(params, carrier):
-        out = _render(
-            rasterization_2dgs, ref, params, tile_size=tile_size, gradient_2dgs_carrier=carrier
-        )
-        return jnp.sum(out[0] * ref["weight"]), out[0]
+    def loss(params, perturbation):
+        out = render(_splats(params), _cameras(ref), config, means2d_perturbation=perturbation)
+        return jnp.sum(out.rgb * ref["weight"]), out.rgb
 
     params = {k: jnp.asarray(ref[k]) for k in _PARAMS}
-    carrier = jnp.zeros((1, len(ref["means"]), 2), dtype=jnp.float32)
+    perturbation = jnp.zeros((1, len(ref["means"]), 2), dtype=jnp.float32)
     (_, image), (grads, statistic) = jax.jit(
         jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)
-    )(params, carrier)
+    )(params, perturbation)
     want = _section(f"surfels/tile{tile_size}")
     np.testing.assert_allclose(image, want["image"], atol=2e-5)
     for name in _PARAMS:
@@ -76,27 +79,22 @@ def test_2dgs_matches_gsplat(backend, tile_size):
 @pytest.mark.parametrize("depth", ["expected", "accumulated"])
 @pytest.mark.parametrize("fused", [False, True])
 def test_2dgs_normal_loss_matches_gsplat(backend, fused, depth):
-    """The Trainer's normal loss and its gradient, which also flows through the depth normals."""
+    """The normal loss of training and its gradient, which also flows through the depth normals."""
     if fused and backend == "jax":
         pytest.skip("the pure JAX backend has no fused geometry loss")
     ref = _section("normal_loss")
     # With a target equal to the image, 1 - SSIM and its gradient vanish. Only the normal loss is left.
     cfg = LossConfig(ssim_lambda=1.0, opacity_reg=0.0, scale_reg=0.0, normal_loss_depth=depth)
+    config = RenderConfig(method="2dgs", depth=depth, normals=True, distortion=True)
+    options = StepOptions(camera_space_normals=True, depth_normals=not fused, raw_depth=fused)
 
     def loss(params):
-        out = _render(
-            rasterization_2dgs,
-            ref,
-            params,
-            render_mode=cfg.geometry_render_mode,
-            distloss=True,
-            _camera_space_normals=True,
-            _skip_depth_normal=fused,
-        )
-        target = jax.lax.stop_gradient(out[0][..., :3])
+        cameras = _cameras(ref)
+        out = render_2d(_splats(params), cameras, config, options=options)
+        target = jax.lax.stop_gradient(out.image[..., :3])
         return image_loss(
             out,
-            TrainBatch(jnp.asarray(ref["viewmats"]), jnp.asarray(ref["Ks"]), target),
+            TrainBatch(cameras, target),
             cfg,
             post_params=None,
             geometry_weights=(1.0, 0.0),
@@ -113,43 +111,47 @@ def test_2dgs_normal_loss_matches_gsplat(backend, fused, depth):
 
 
 @pytest.mark.parametrize(
-    "camera,model,kw",
+    "camera,lens",
     [
-        ("pinhole", "pinhole", {}),
-        ("shutter", "pinhole", {"rolling_shutter": RollingShutterType.ROLLING_TOP_TO_BOTTOM}),
-        ("distorted", "pinhole", {}),
-        ("ortho", "ortho", {}),
-        ("fisheye", "fisheye", {}),
+        ("pinhole", {}),
+        ("shutter", {"shutter": ShutterType.ROLLING_TOP_TO_BOTTOM}),
+        ("distorted", {}),
+        ("ortho", {"model": "ortho"}),
+        ("fisheye", {"model": "fisheye"}),
         (
             "ftheta",
-            "ftheta",
             {
-                "ftheta_coeffs": FThetaCameraDistortionParameters(
-                    reference_poly=1,
-                    angle_to_pixeldist_poly=[0, 25, 0, -2, 0, 0],
+                "model": "ftheta",
+                "ftheta": FThetaLens(
+                    reference_poly=FThetaPolynomialType.ANGLE_TO_PIXELDIST,
+                    pixeldist_to_angle_poly=(0, 0, 0, 0, 0, 0),
+                    angle_to_pixeldist_poly=(0, 25, 0, -2, 0, 0),
                     max_angle=0.5,
-                    linear_cde=[1.01, 0.01, 0.02],
-                )
+                    linear_cde=(1.01, 0.01, 0.02),
+                ),
             },
         ),
     ],
 )
-def test_unscented_projection_matches_gsplat(backend, camera, model, kw):
+def test_unscented_projection_matches_gsplat(backend, camera, lens):
     """Gaussians across the image border have sigma points on both sides of the culling margin."""
     ref, want = _section("unscented"), _section(f"unscented/{camera}")
-    kw = kw | {k: jnp.asarray(v) for k, v in want.items() if k not in ("radii", "means2d")}
-    params = {k: jnp.asarray(ref[k]) for k in ("means", "quats", "scales", "viewmats", "Ks")}
-    radii, means2d, *_ = project_3dgut(
-        **{**params, **kw}, opacities=None, width=48, height=40, camera_model=model
-    )
-    np.testing.assert_allclose(radii, want["radii"], atol=1, rtol=1e-2)
+    names = {"viewmats_rs": "viewmats_end"}
+    lens = lens | {
+        names.get(k, k): jnp.asarray(v)
+        for k, v in want.items()
+        if k not in ("radii", "means2d", "Ks")
+    }
+    cameras = _cameras({"viewmats": ref["viewmats"], "Ks": want.get("Ks", ref["Ks"])}, **lens)
+    p = ops.project_3dgut(*(jnp.asarray(ref[k]) for k in ("means", "quats", "scales")), cameras)
+    np.testing.assert_allclose(p.radii, want["radii"], atol=1, rtol=1e-2)
     visible = np.all(want["radii"] > 0, axis=-1)
-    np.testing.assert_array_equal(np.all(np.asarray(radii) > 0, axis=-1), visible)
-    np.testing.assert_allclose(means2d[visible], want["means2d"][visible], atol=5e-3)
+    np.testing.assert_array_equal(np.all(np.asarray(p.radii) > 0, axis=-1), visible)
+    np.testing.assert_allclose(p.means2d[visible], want["means2d"][visible], atol=5e-3)
 
 
 def test_3dgut_image_matches_gsplat(backend):
     ref = _section("unscented")
-    params = {k: jnp.asarray(ref[k]) for k in _PARAMS}
-    image, *_ = _render(rasterization, ref, params, with_ut=True, with_eval3d=True)
+    splats = _splats({k: jnp.asarray(ref[k]) for k in _PARAMS})
+    image = render(splats, _cameras(ref), RenderConfig(method="3dgut")).rgb
     np.testing.assert_allclose(image, ref["image"], atol=2e-3)

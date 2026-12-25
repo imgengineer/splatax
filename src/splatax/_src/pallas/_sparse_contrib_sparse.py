@@ -557,15 +557,11 @@ def rasterize_num_contributing_gaussians_sparse_pallas(
     tile_pixel_mask: Array,
     tile_pixel_cumsum: Array,
     pixel_map: Array,
-    image_width: int,
-    image_height: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU sparse-pixel count & alpha of contributing Gaussians."""
-    del image_width, image_height, packed
     ts = int(tile_size)
     if ts <= 0 or ts > 16:
         raise ValueError(
@@ -619,16 +615,12 @@ def rasterize_contributing_gaussian_ids_sparse_pallas(
     tile_pixel_mask: Array,
     tile_pixel_cumsum: Array,
     pixel_map: Array,
-    num_contributing_gaussians: Array,
-    image_width: int,
-    image_height: int,
+    max_per_pixel: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU sparse-pixel contributing Gaussian IDs and weights."""
-    del image_width, image_height
     ts = int(tile_size)
     if ts <= 0 or ts > 16:
         raise ValueError(
@@ -640,13 +632,11 @@ def rasterize_contributing_gaussian_ids_sparse_pallas(
     if P == 0:
         return jnp.zeros((0, 0), dtype=jnp.int32), jnp.zeros((0, 0), dtype=jnp.float32)
     n_isects = int(flatten_ids.shape[0])
-    n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
-    if isinstance(num_contributing_gaussians, jax.core.Tracer):
-        K = min(int(opacities.shape[-1]) if not packed else int(opacities.size), n_isects)
-    else:
-        K = int(jnp.max(num_contributing_gaussians))
-    if K == 0 or AT == 0:
-        return jnp.full((P, K), -1, dtype=jnp.int32), jnp.zeros((P, K), dtype=jnp.float32)
+    n_gauss = max(int(opacities.shape[-1]), 1)
+    if max_per_pixel == 0 or AT == 0:
+        return jnp.full((P, max_per_pixel), -1, dtype=jnp.int32), jnp.zeros(
+            (P, max_per_pixel), dtype=jnp.float32
+        )
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
         if n_isects == 0
@@ -671,12 +661,14 @@ def rasterize_contributing_gaussian_ids_sparse_pallas(
         tiles_y=int(tile_height),
         n_isects=n_isects,
         n_gauss=n_gauss,
-        k_cap=K,
+        k_cap=max_per_pixel,
         mode=1,
-        modulo_n_gauss=not packed,
+        modulo_n_gauss=True,
         n_words_u32=n_words_u32,
     )
-    return ids[: P * K].reshape(P, K), ws[: P * K].reshape(P, K)
+    return ids[: P * max_per_pixel].reshape(P, max_per_pixel), ws[: P * max_per_pixel].reshape(
+        P, max_per_pixel
+    )
 
 
 def rasterize_top_contributing_gaussian_ids_sparse_pallas(
@@ -690,15 +682,11 @@ def rasterize_top_contributing_gaussian_ids_sparse_pallas(
     tile_pixel_cumsum: Array,
     pixel_map: Array,
     num_depth_samples: int,
-    image_width: int,
-    image_height: int,
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool = False,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU sparse-pixel top-K contributing Gaussian IDs & weights in arrival order."""
-    del image_width, image_height
     ts = int(tile_size)
     if ts <= 0 or ts > 16:
         raise ValueError(
@@ -715,7 +703,7 @@ def rasterize_top_contributing_gaussian_ids_sparse_pallas(
     if AT == 0:
         return jnp.full((P, S), -1, dtype=jnp.int32), jnp.zeros((P, S), dtype=jnp.float32)
     n_isects = int(flatten_ids.shape[0])
-    n_gauss = 1 if packed else max(int(opacities.shape[-1]), 1)
+    n_gauss = max(int(opacities.shape[-1]), 1)
     fids_safe = (
         jnp.zeros((1,), dtype=jnp.int32)
         if n_isects == 0
@@ -742,7 +730,7 @@ def rasterize_top_contributing_gaussian_ids_sparse_pallas(
         n_gauss=n_gauss,
         k_cap=S,
         mode=2,
-        modulo_n_gauss=not packed,
+        modulo_n_gauss=True,
         n_words_u32=n_words_u32,
     )
     return ids[: P * S].reshape(P, S), ws[: P * S].reshape(P, S)

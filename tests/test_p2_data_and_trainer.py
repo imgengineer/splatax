@@ -13,6 +13,7 @@ import subprocess
 import sys
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import jax
@@ -21,8 +22,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from splatax import Cameras, Gaussians, render
 from splatax._src.constants import SH_C0
-from splatax._src.rendering.gaussians_3d import rasterization
 from splatax.data import (
     ColmapCamera,
     ColmapDataset,
@@ -533,12 +534,11 @@ def test_resumed_run_keeps_its_scene_scale(tmp_path: Path, strategy: str):
         {},
         {"mode": "2dgs", "normal_loss_weight": 0.05, "normal_start_iter": -1},
         {"mode": "3dgut"},
-        {"packed": True},
         {"post_processing": "ppisp", "pose_opt": True},
         {"tile_bwd_keep_ratio": 0.5, "tile_bwd_start_iter": 0},
         {"resolution_schedule": ((10, 2),)},
     ],
-    ids=["3dgs", "2dgs", "3dgut", "packed", "aux", "tile-sampling", "half-size"],
+    ids=["3dgs", "2dgs", "3dgut", "aux", "tile-sampling", "half-size"],
 )
 def test_training_leaves_out_masked_pixels(options):
     """The target at masked pixels and the Gaussians in front of them have no effect."""
@@ -629,7 +629,7 @@ def test_view_command_starts_at_the_first_camera_of_a_normalized_model(tmp_path:
     )
     parser = ColmapParser(scene, normalize=True)
     with (
-        patch.object(viewer, "load_ply_to_splats", return_value={"means": parser.points}),
+        patch.object(viewer, "load_ply", return_value=SimpleNamespace(means=parser.points)),
         patch.object(viewer, "SplatViewRenderer"),
         patch.object(viewer.viser, "ViserServer"),
         patch.object(viewer, "Viewer") as view,
@@ -982,6 +982,14 @@ def test_metrics_psnr_ssim_lpips_and_trainer_evaluate(tmp_path: Path):
         assert k in ev and math.isfinite(ev[k])
 
 
+def _render_scene(scene, cameras: Cameras) -> jax.Array:
+    names = ("means", "quats", "scales", "opacities", "sh0", "shN")
+    gaussians = Gaussians(*(scene.splats[name].get_value() for name in names))
+    rgb = render(gaussians, cameras).rgb
+    assert rgb is not None
+    return rgb
+
+
 def test_trainer_pose_opt_recovers_perturbed_extrinsics():
     # Ground-truth Gaussian cluster rendered from known camera
     key = jax.random.PRNGKey(31)
@@ -998,19 +1006,7 @@ def test_trainer_pose_opt_recovers_perturbed_extrinsics():
     vm_gt = jnp.eye(4, dtype=jnp.float32)[None]
 
     # Render exact GT target
-    gt_rgb, _, _ = rasterization(
-        scene.splats["means"].get_value(),
-        scene.splats["quats"].get_value(),
-        jnp.exp(scene.splats["scales"].get_value()),
-        jax.nn.sigmoid(scene.splats["opacities"].get_value()),
-        (scene.splats["sh0"].get_value(), scene.splats["shN"].get_value()),
-        vm_gt,
-        K,
-        W,
-        H,
-        sh_degree=0,
-        packed=False,
-    )
+    gt_rgb = _render_scene(scene, Cameras(vm_gt, K, W, H))
 
     # Perturb camera translation so loss is initially high, freeze splats with lr=0
     vm_noisy = vm_gt.at[0, 0, 3].set(0.18).at[0, 1, 3].set(-0.12)
@@ -1055,19 +1051,7 @@ def test_trainer_bilateral_grid_and_ppisp_compensate_color_shift(tmp_path: Path,
     K = jnp.array([[[48.0, 0.0, 20.0], [0.0, 48.0, 20.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
     vm = jnp.eye(4, dtype=jnp.float32)[None]
 
-    base_rgb, _, _ = rasterization(
-        scene.splats["means"].get_value(),
-        scene.splats["quats"].get_value(),
-        jnp.exp(scene.splats["scales"].get_value()),
-        jax.nn.sigmoid(scene.splats["opacities"].get_value()),
-        (scene.splats["sh0"].get_value(), scene.splats["shN"].get_value()),
-        vm,
-        K,
-        W,
-        H,
-        sh_degree=0,
-        packed=False,
-    )
+    base_rgb = _render_scene(scene, Cameras(vm, K, W, H))
     # Apply global exposure + channel tint to simulate uncalibrated camera view
     shifted_target = jnp.clip(
         base_rgb * jnp.array([1.35, 0.85, 0.70], dtype=jnp.float32) + 0.05, 0.0, 1.0

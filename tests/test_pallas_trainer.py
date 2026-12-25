@@ -45,7 +45,6 @@ def test_trainer_multistep_sh_ramp_and_sh0():
         opacity_reg=0.01,
         scale_reg=0.01,
         use_jit=True,
-        packed=False,
         tile_size=16,
     )
     res_ramp = {
@@ -79,7 +78,6 @@ def test_trainer_multistep_sh_ramp_and_sh0():
         opacity_reg=0.01,
         scale_reg=0.01,
         use_jit=True,
-        packed=False,
         tile_size=16,
     )
     res_sh0 = {
@@ -97,7 +95,6 @@ def test_trainer_multistep_sh_ramp_and_sh0():
         sh_degree=3,
         sh_degree_interval=1,
         use_jit=True,
-        packed=False,
         tile_size=16,
     )
     m_seed = jnp.asarray(rng.standard_normal((n, 15, 3)) * 0.05, dtype=jnp.float32)
@@ -151,7 +148,6 @@ def test_trainer_multistep_modes_reg_and_mcmc(mode):
         scale_reg=0.01,
         strategy="default",
         use_jit=True,
-        packed=False,
         tile_size=16,
     )
     res_c = _run_trainer_multistep(
@@ -175,7 +171,6 @@ def test_trainer_multistep_modes_reg_and_mcmc(mode):
             scale_reg=0.01,
             strategy="mcmc",
             use_jit=True,
-            packed=False,
             tile_size=16,
         )
         mc = _run_trainer_multistep(
@@ -268,7 +263,6 @@ def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
         opacity_reg=0.01,
         scale_reg=0.01,
         use_jit=True,
-        packed=False,
         tile_size=16,
         use_bucketing=True,
         bucket_min_size=128,
@@ -543,7 +537,6 @@ def test_trainer_persistent_bucket_lazy_sync_and_mutation():
         mode="3dgs",
         sh_degree=3,
         use_jit=True,
-        packed=False,
         tile_size=16,
         use_bucketing=True,
         bucket_min_size=128,

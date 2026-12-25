@@ -12,21 +12,12 @@ import jax.numpy as jnp
 from jax import Array
 
 from ..backend import use_cute, use_pallas
-from ..cameras import (
-    CameraModel,
-    ExternalDistortionModelParameters,
-    FThetaCameraDistortionParameters,
-    RollingShutterType,
-    UnscentedTransformParameters,
-)
-from ..lidar import RowOffsetStructuredSpinningLidarModelParametersExt
+from ..cameras import CameraModel, Cameras, UnscentedTransform
 from ..pure_jax.projection import _fully_fused_projection
 from ..pure_jax.projection_ut import _fully_fused_projection_with_ut
 from ..pure_jax.rasterize_2dgs import _fully_fused_projection_2dgs
 from ..pure_jax.sh import (
     _spherical_harmonics,
-    _spherical_harmonics_l0,
-    _spherical_harmonics_l1_plus,
 )
 
 
@@ -185,72 +176,6 @@ def spherical_harmonics(
         viewmats_rs=vm_rs_fb,
     )
     return jnp.maximum(out + 0.5, 0.0) if clamp_rgb else out
-
-
-def spherical_harmonics_l0(sh0: Array) -> Array:
-    """Evaluate the degree-0 (view-independent) spherical harmonics term.
-
-    Multiplies the coefficients by the constant degree-0 basis value ``0.28209479177387814``.
-    Adding :func:`spherical_harmonics_l1_plus` reproduces :func:`spherical_harmonics` without
-    ``masks`` and ``clamp_rgb``. The computation runs in pure JAX on every backend.
-
-    Args:
-        sh0: Degree-0 coefficients, ``(..., 1, D)``.
-
-    Returns:
-        ``float32`` values of shape ``(..., D)``.
-    """
-    return _spherical_harmonics_l0(jnp.asarray(sh0))
-
-
-def spherical_harmonics_l1_plus(
-    degrees_to_use: int,
-    means: Array,
-    viewmats: Array,
-    shN: Array,
-    masks: Array | None = None,
-    batch_ids: Array | None = None,
-    camera_ids: Array | None = None,
-    gaussian_ids: Array | None = None,
-    viewmats_rs: Array | None = None,
-) -> Array:
-    """Evaluate the spherical harmonics terms of degree 1 and higher.
-
-    Computes the view-dependent part of :func:`spherical_harmonics` from the coefficients
-    without the degree-0 term; view directions, masks and the dense and packed layouts are
-    handled as in :func:`spherical_harmonics`. The computation runs in pure JAX on every
-    backend, and ``degrees_to_use`` is static.
-
-    Args:
-        degrees_to_use: Highest SH degree to evaluate, from 0 to 4; ``0`` returns zeros.
-        means: World-space means, ``(..., N, 3)``.
-        viewmats: World-to-camera matrices, ``(..., C, 4, 4)``.
-        shN: Coefficients of degree 1 and higher, at least ``(degrees_to_use + 1) ** 2 - 1``
-            bases: ``(N, K - 1, D)``, ``(..., N, K - 1, D)`` or ``(..., C, N, K - 1, D)`` when
-            dense, or ``(nnz, K - 1, D)`` when packed.
-        masks: Optional boolean mask, ``(..., C, N)`` or ``(nnz,)``; masked-out entries are
-            zero.
-        batch_ids: Batch index of each packed entry, ``(nnz,)``; zero when omitted.
-        camera_ids: Camera index of each packed entry, ``(nnz,)``; zero when omitted.
-        gaussian_ids: Gaussian index of each packed entry, ``(nnz,)``; selects packed mode.
-        viewmats_rs: Optional world-to-camera matrices at the end of a rolling-shutter
-            exposure, ``(..., C, 4, 4)``; when given, the camera center is the mean of both
-            centers.
-
-    Returns:
-        Values of shape ``(..., C, N, D)`` when dense or ``(nnz, D)`` when packed.
-    """
-    return _spherical_harmonics_l1_plus(
-        degrees_to_use,
-        jnp.asarray(means),
-        jnp.asarray(viewmats),
-        jnp.asarray(shN),
-        masks=masks,
-        batch_ids=batch_ids,
-        camera_ids=camera_ids,
-        gaussian_ids=gaussian_ids,
-        viewmats_rs=viewmats_rs,
-    )
 
 
 def project_3dgs(
@@ -443,36 +368,25 @@ def project_3dgut(
     quats: Array,
     scales: Array,
     opacities: Array | None,
-    viewmats: Array,
-    Ks: Array,
-    width: int,
-    height: int,
+    cameras: Cameras,
+    *,
     eps2d: float = 0.3,
     near_plane: float = 0.01,
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
     calc_compensations: bool = False,
-    camera_model: CameraModel = "pinhole",
-    ut_params: UnscentedTransformParameters | None = None,
-    radial_coeffs: Array | None = None,
-    tangential_coeffs: Array | None = None,
-    thin_prism_coeffs: Array | None = None,
-    ftheta_coeffs: FThetaCameraDistortionParameters | None = None,
-    lidar_coeffs: RowOffsetStructuredSpinningLidarModelParametersExt | None = None,
-    external_distortion_coeffs: ExternalDistortionModelParameters | None = None,
-    rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
-    viewmats_rs: Array | None = None,
+    ut: UnscentedTransform | None = None,
     global_z_order: bool = True,
-):
+) -> tuple[Array, Array, Array, Array, Array | None]:
     """Project 3D Gaussians with the unscented transform (3DGUT) for general camera models.
 
     Each Gaussian is represented by seven sigma points that are projected through the full
-    camera model, including lens distortion, rolling shutter and external distortion; their
+    camera model, including lens distortion, rolling shutter and a windshield; their
     weighted mean and covariance give the 2D mean and covariance, to which ``eps2d`` is added
     before inversion into a conic. A Gaussian is culled when its sigma points do not project
-    validly (see ``ut_params``), its quaternion, scales or 2D covariance are degenerate, its
+    validly (see ``ut``), its quaternion, scales or 2D covariance are degenerate, its
     depth lies outside ``[near_plane, far_plane]``, its bounding box lies outside the image
-    (except for ``"lidar"``), both radii are at most ``radius_clip`` or, with ``opacities``, it
+    (except for a LiDAR), both radii are at most ``radius_clip`` or, with ``opacities``, it
     is too transparent; culled entries have zero radii and zero outputs. The Pallas and CuTe
     backends stop gradients at the inputs. Non-array arguments are static.
 
@@ -482,212 +396,64 @@ def project_3dgut(
         scales: Per-axis scales, ``(..., N, 3)``.
         opacities: Optional opacities, ``(..., N)``, used for culling and tighter radii as in
             :func:`project_3dgs`.
-        viewmats: World-to-camera matrices, ``(..., C, 4, 4)``; with a rolling shutter, the
-            poses at the start of the exposure.
-        Ks: Camera intrinsics, ``(..., C, 3, 3)``.
-        width: Image width in pixels.
-        height: Image height in pixels.
+        cameras: Cameras of any model. ``rays`` has no effect.
         eps2d: Value added to the diagonal of each 2D covariance.
         near_plane: Near clipping depth.
         far_plane: Far clipping depth.
         radius_clip: Gaussians whose radii are both at most this many pixels are culled.
         calc_compensations: When ``True``, also return the opacity compensation of
             :func:`project_3dgs`.
-        camera_model: ``"pinhole"``, ``"ortho"``, ``"fisheye"``, ``"ftheta"`` or ``"lidar"``.
-        ut_params: Sigma-point parameters and validity rules; ``None`` uses the defaults of
-            :class:`UnscentedTransformParameters`.
-        radial_coeffs: Optional radial distortion coefficients, ``(..., C, 6)`` for
-            ``"pinhole"`` or ``(..., C, 4)`` for ``"fisheye"``.
-        tangential_coeffs: Optional tangential distortion coefficients for ``"pinhole"``,
-            ``(..., C, 2)``.
-        thin_prism_coeffs: Optional thin-prism distortion coefficients for ``"pinhole"``,
-            ``(..., C, 4)``.
-        ftheta_coeffs: F-theta distortion parameters, required for ``"ftheta"``.
-        lidar_coeffs: Spinning LiDAR model, required for ``"lidar"``.
-        external_distortion_coeffs: Optional external distortion model applied in addition to
-            the camera model.
-        rolling_shutter: Readout direction of a rolling shutter;
-            ``RollingShutterType.GLOBAL`` projects with ``viewmats`` only.
-        viewmats_rs: World-to-camera matrices at the end of the exposure, ``(..., C, 4, 4)``,
-            used with a rolling shutter.
+        ut: Sigma-point parameters and validity rules; ``None`` uses the defaults of
+            :class:`UnscentedTransform`.
         global_z_order: When ``True``, ``depths`` are camera-space ``z``; when ``False``, they
-            are Euclidean distances from the camera center, which ``"lidar"`` and ``"ftheta"``
-            then also use for near and far culling.
+            are Euclidean distances from the camera center, which ``"ftheta"`` cameras then also
+            use for near and far culling. LiDARs always use distances for both.
 
     Returns:
         ``(radii, means2d, depths, conics, compensations)`` with the shapes of the
-        ``packed=False`` output of :func:`project_3dgs`. For ``"lidar"``,
-        ``means2d`` and ``radii`` are (azimuth, elevation) angles in radians multiplied by
-        ``1024``.
+        ``packed=False`` output of :func:`project_3dgs`. For a LiDAR, ``means2d`` and ``radii``
+        are (azimuth, elevation) angles in radians multiplied by ``1024``.
     """
     means = jnp.asarray(means)
     quats = jnp.asarray(quats)
     scales = jnp.asarray(scales)
     opacities = None if opacities is None else jnp.asarray(opacities)
-    viewmats = jnp.asarray(viewmats)
-    Ks = jnp.asarray(Ks)
+    cameras = jax.tree.map(jnp.asarray, cameras)
     batch_match = (
-        means.shape[:-2] == viewmats.shape[:-3] == Ks.shape[:-3]
+        means.shape[:-2] == cameras.viewmats.shape[:-3] == cameras.Ks.shape[:-3]
         and quats.shape[:-2] == means.shape[:-2]
         and scales.shape[:-2] == means.shape[:-2]
         and (opacities is None or opacities.shape[:-1] == means.shape[:-2])
     )
-    ut_pinhole_fast = (
-        camera_model == "pinhole"
-        and radial_coeffs is None
-        and tangential_coeffs is None
-        and thin_prism_coeffs is None
-        and ftheta_coeffs is None
-        and lidar_coeffs is None
-        and external_distortion_coeffs is None
-        and RollingShutterType(rolling_shutter) == RollingShutterType.GLOBAL
-        and viewmats_rs is None
-        and batch_match
-    )
-    if use_pallas(means.dtype) and ut_pinhole_fast:
-        from ..pallas._projection_ut_pinhole import fully_fused_projection_ut_pinhole_pallas
-
-        ut = UnscentedTransformParameters() if ut_params is None else ut_params
-        return fully_fused_projection_ut_pinhole_pallas(
-            means,
-            quats,
-            scales,
-            opacities,
-            viewmats,
-            Ks,
-            width,
-            height,
-            eps2d=eps2d,
-            near_plane=near_plane,
-            far_plane=far_plane,
-            radius_clip=radius_clip,
-            calc_compensations=calc_compensations,
-            ut_alpha=float(ut.alpha),
-            ut_beta=float(ut.beta),
-            ut_kappa=float(ut.kappa),
-            margin_factor=float(ut.in_image_margin_factor),
-            require_all_valid=bool(ut.require_all_sigma_points_valid),
-            global_z_order=global_z_order,
-        )
-    if use_cute(means.dtype) and ut_pinhole_fast:
-        from ..cute._projection_ut_pinhole import fully_fused_projection_ut_pinhole_cute
-
-        ut = UnscentedTransformParameters() if ut_params is None else ut_params
-        return fully_fused_projection_ut_pinhole_cute(
-            means,
-            quats,
-            scales,
-            opacities,
-            viewmats,
-            Ks,
-            width,
-            height,
-            eps2d=eps2d,
-            near_plane=near_plane,
-            far_plane=far_plane,
-            radius_clip=radius_clip,
-            calc_compensations=calc_compensations,
-            ut_alpha=float(ut.alpha),
-            ut_beta=float(ut.beta),
-            ut_kappa=float(ut.kappa),
-            margin_factor=float(ut.in_image_margin_factor),
-            require_all_valid=bool(ut.require_all_sigma_points_valid),
-            global_z_order=global_z_order,
-        )
     if use_pallas(means.dtype) and batch_match:
-        from ..pallas.projection_ut import fully_fused_projection_ut_pallas
-
-        ut = UnscentedTransformParameters() if ut_params is None else ut_params
-        return fully_fused_projection_ut_pallas(
-            means,
-            quats,
-            scales,
-            opacities,
-            viewmats,
-            Ks,
-            width,
-            height,
-            eps2d=eps2d,
-            near_plane=near_plane,
-            far_plane=far_plane,
-            radius_clip=radius_clip,
-            calc_compensations=calc_compensations,
-            camera_model=camera_model,
-            radial_coeffs=radial_coeffs,
-            tangential_coeffs=tangential_coeffs,
-            thin_prism_coeffs=thin_prism_coeffs,
-            ftheta_coeffs=ftheta_coeffs,
-            lidar_coeffs=lidar_coeffs,
-            external_distortion_coeffs=external_distortion_coeffs,
-            rolling_shutter=rolling_shutter,
-            viewmats_rs=viewmats_rs,
-            ut_alpha=float(ut.alpha),
-            ut_beta=float(ut.beta),
-            ut_kappa=float(ut.kappa),
-            margin_factor=float(ut.in_image_margin_factor),
-            require_all_valid=bool(ut.require_all_sigma_points_valid),
-            global_z_order=global_z_order,
-        )
-    if use_cute(means.dtype) and batch_match:
-        from ..cute.projection_ut import fully_fused_projection_ut_cute
-
-        ut = UnscentedTransformParameters() if ut_params is None else ut_params
-        return fully_fused_projection_ut_cute(
-            means,
-            quats,
-            scales,
-            opacities,
-            viewmats,
-            Ks,
-            width,
-            height,
-            eps2d=eps2d,
-            near_plane=near_plane,
-            far_plane=far_plane,
-            radius_clip=radius_clip,
-            calc_compensations=calc_compensations,
-            camera_model=camera_model,
-            radial_coeffs=radial_coeffs,
-            tangential_coeffs=tangential_coeffs,
-            thin_prism_coeffs=thin_prism_coeffs,
-            ftheta_coeffs=ftheta_coeffs,
-            lidar_coeffs=lidar_coeffs,
-            external_distortion_coeffs=external_distortion_coeffs,
-            rolling_shutter=rolling_shutter,
-            viewmats_rs=viewmats_rs,
-            ut_alpha=float(ut.alpha),
-            ut_beta=float(ut.beta),
-            ut_kappa=float(ut.kappa),
-            margin_factor=float(ut.in_image_margin_factor),
-            require_all_valid=bool(ut.require_all_sigma_points_valid),
-            global_z_order=global_z_order,
-        )
-
-    return _fully_fused_projection_with_ut(
+        if cameras.is_plain_pinhole:
+            from ..pallas._projection_ut_pinhole import (
+                fully_fused_projection_ut_pinhole_pallas as project,
+            )
+        else:
+            from ..pallas.projection_ut import fully_fused_projection_ut_pallas as project
+    elif use_cute(means.dtype) and batch_match:
+        if cameras.is_plain_pinhole:
+            from ..cute._projection_ut_pinhole import (
+                fully_fused_projection_ut_pinhole_cute as project,
+            )
+        else:
+            from ..cute.projection_ut import fully_fused_projection_ut_cute as project
+    else:
+        project = _fully_fused_projection_with_ut
+    return project(
         means,
         quats,
         scales,
         opacities,
-        viewmats,
-        Ks,
-        width,
-        height,
+        cameras,
         eps2d=eps2d,
         near_plane=near_plane,
         far_plane=far_plane,
         radius_clip=radius_clip,
         calc_compensations=calc_compensations,
-        camera_model=camera_model,
-        ut_params=ut_params,
-        radial_coeffs=radial_coeffs,
-        tangential_coeffs=tangential_coeffs,
-        thin_prism_coeffs=thin_prism_coeffs,
-        ftheta_coeffs=ftheta_coeffs,
-        lidar_coeffs=lidar_coeffs,
-        external_distortion_coeffs=external_distortion_coeffs,
-        rolling_shutter=rolling_shutter,
-        viewmats_rs=viewmats_rs,
-        global_z_order=global_z_order,
+        ut=UnscentedTransform() if ut is None else ut,
+        global_z_order=global_z_order and cameras.model != "lidar",
     )
 
 

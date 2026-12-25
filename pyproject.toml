@@ -152,6 +152,14 @@ ignore = [
     "C408",  # Readable keyword-arg dict(...) builders in tests/helpers
 ]
 
+[tool.ruff.lint.flake8-bugbear]
+# Frozen dataclasses and NamedTuples, which are safe as default arguments.
+extend-immutable-calls = [
+    "splatax._src.cameras.UnscentedTransform",
+    "splatax.rendering._common.StepOptions",
+    "splatax.rendering._config.RenderConfig",
+]
+
 [tool.ruff.lint.isort]
 combine-as-imports = true
 

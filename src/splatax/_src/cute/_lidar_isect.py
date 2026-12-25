@@ -18,7 +18,7 @@ from jax import Array
 
 from ..constants import ANGLE_TO_PIXEL_SCALING_FACTOR, bits_for_count
 from ..kernel_utils import _bucket_pairs, _check_isects, _isect_end_offsets
-from ..lidar import RowOffsetStructuredSpinningLidarModelParametersExt, SpinningDirection
+from ..lidar import SpinningDirection, SpinningLidar
 from .pair_sort import sort_pairs_by_tile
 
 _TWO_PI = 6.283185307179586
@@ -436,7 +436,7 @@ def _get_lidar_emit_call(
 
 
 def isect_tiles_lidar_cute(
-    lidar: RowOffsetStructuredSpinningLidarModelParametersExt,
+    lidar: SpinningLidar,
     means2d: Array,
     radii: Array,
     depths: Array,

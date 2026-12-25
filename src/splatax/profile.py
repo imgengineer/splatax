@@ -1,18 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Profiling, input capture, and replay utilities matching gsplat.profile."""
+"""Timers, and capture and replay of the inputs of :func:`~splatax.render`."""
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import functools
 import inspect
 import os
 import pickle
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
 from typing import Any, TypeVar
@@ -77,7 +77,7 @@ class timeit:
 
 def _parse_capture_spec(spec: str) -> list[tuple[Path, range]]:
     entries = []
-    base_dir = Path(os.environ.get("GSPLAT_INPUT_CAPTURE_DIR", "."))
+    base_dir = Path(os.environ.get("SPLATAX_CAPTURE_DIR", "."))
     for item in spec.split(","):
         item = item.strip()
         if not item:
@@ -153,108 +153,58 @@ def capture_inputs(*, envvar: str) -> Callable[[_F], _F]:
     return decorator
 
 
-@dataclass
-class ProfileWorkload:
-    """Description of one profiling workload: an operator and the inputs to replay it with.
-
-    This is a plain data container; the replay command :func:`~splatax.profile.main` does not
-    use it.
-
-    Attributes:
-        name: Name of the workload.
-        operator_name: Name of the operator.
-        operator: Callable to profile.
-        replay_inputs: Arguments for ``operator``, keyed by parameter name.
-        losses: Names of the losses included in the workload; empty by default.
-        loss_contribution: Optional callable that computes a loss term from the output of
-            ``operator``; ``None`` by default.
-        expected_kernel_families: Names of the kernel families the workload is expected to
-            launch; empty by default.
-        notes: Free-form notes; empty by default.
-    """
-
-    name: str
-    operator_name: str
-    operator: Callable[..., Any]
-    replay_inputs: dict[str, Any]
-    losses: list[str] = field(default_factory=list)
-    loss_contribution: Callable[[Any], Any] | None = None
-    expected_kernel_families: list[str] = field(default_factory=list)
-    notes: str = ""
-
-
 def main(argv: list[str] | None = None) -> None:
-    """Standalone replay profiler CLI matching `python -m gsplat.profile`."""
-    from ._src.rendering.gaussians_2d import rasterization_2dgs
-    from ._src.rendering.gaussians_3d import rasterization
+    """Time calls of :func:`~splatax.render` whose inputs :func:`capture_inputs` saved."""
+    from .gaussians import ActivatedGaussians
+    from .rendering import RenderOutput, render
 
-    parser = argparse.ArgumentParser(description="Replay captured splatax/gsplat workloads.")
+    parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=20)
-    parser.add_argument("--grad", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--jit", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--2dgs", dest="use_2dgs", action="store_true")
-    parser.add_argument("--describe", action="store_true")
+    parser.add_argument(
+        "--grad",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="also compute the gradients of the Gaussians",
+    )
+    parser.add_argument("--describe", action="store_true", help="only show the inputs")
     args = parser.parse_args(argv)
 
     with args.input.open("rb") as f:
-        raw = pickle.load(f)
-    inputs = jax.tree.map(lambda x: jnp.asarray(x) if isinstance(x, np.ndarray) else x, raw)
+        inputs = pickle.load(f)
+    config = inputs.pop("config")
     if args.describe:
-        for k, v in inputs.items():
-            shape = getattr(v, "shape", type(v).__name__)
-            dtype = getattr(v, "dtype", "")
-            print(f"  {k}: {shape} {dtype}")
+        for path, x in jax.tree_util.tree_leaves_with_path(inputs):
+            print(f"  {jax.tree_util.keystr(path)}: {jnp.shape(x)} {jnp.result_type(x)}")
+        print(f"  {config}")
         return
 
-    op = rasterization_2dgs if args.use_2dgs else rasterization
-    if args.jit:
-        if inputs.get("packed"):
-            print("Replaying with packed=False: packed=True cannot be compiled (see --no-jit).")
-        inputs.update(packed=False, sparse_grad=False)
+    gaussians = inputs.pop("gaussians")
+    # Reserve the memory that the capture needs, as the compiled steps of a training do.
+    if config.max_intersections is None:
+        required = render(gaussians, config=config, **inputs).required_intersections
+        config = dataclasses.replace(config, max_intersections=int(required))
 
-    array_keys = [
-        k
-        for k, v in inputs.items()
-        if isinstance(v, jax.Array)
-        or (isinstance(v, tuple) and all(isinstance(x, jax.Array) for x in v))  # (sh0, shN)
-    ]
-    static_kwargs = {k: v for k, v in inputs.items() if k not in array_keys}
-    array_inputs = {k: inputs[k] for k in array_keys}
-    grad_keys = [k for k in ("means", "quats", "scales", "opacities", "colors") if k in inputs]
+    def images(g: ActivatedGaussians) -> RenderOutput:
+        return render(g, config=config, **inputs)
 
-    def _run_arrays(arr_dict: dict[str, jax.Array]):
-        if args.grad:
-            params = {k: arr_dict[k] for k in grad_keys if k in arr_dict}
-            other = {k: v for k, v in arr_dict.items() if k not in params}
+    def loss(g: ActivatedGaussians) -> jax.Array:
+        out = images(g)
+        return jnp.stack(
+            [jnp.sum(x) for x in (out.rgb, out.depth, out.extras) if x is not None]
+        ).sum()
 
-            def loss_fn(p):
-                out = op(**static_kwargs, **other, **p)
-                return jnp.sum(out[0])
-
-            return jax.value_and_grad(loss_fn)(params)
-        return op(**static_kwargs, **arr_dict)
-
-    run_fn = jax.jit(_run_arrays) if args.jit else _run_arrays
-    try:
-        for _ in range(args.warmup):
-            jax.block_until_ready(run_fn(array_inputs))
-    except jax.errors.ConcretizationTypeError:
-        args.jit = False
-        run_fn = _run_arrays
-        for _ in range(args.warmup):
-            jax.block_until_ready(run_fn(array_inputs))
-
+    run = jax.jit(jax.value_and_grad(loss) if args.grad else images)
+    gaussians = jax.tree.map(jnp.asarray, gaussians)
+    for _ in range(max(args.warmup, 1)):
+        jax.block_until_ready(run(gaussians))
     start = perf_counter()
     for i in range(args.iterations):
         with jax.profiler.StepTraceAnnotation("iteration", step_num=i):
-            jax.block_until_ready(run_fn(array_inputs))
+            jax.block_until_ready(run(gaussians))
     elapsed = (perf_counter() - start) * 1000.0 / max(args.iterations, 1)
-    print(
-        f"Mean latency over {args.iterations} iters (grad={args.grad}, jit={args.jit}): "
-        f"{elapsed:.3f} ms"
-    )
+    print(f"Mean latency over {args.iterations} iterations (grad={args.grad}): {elapsed:.3f} ms")
 
 
-__all__ = ["ProfileWorkload", "capture_inputs", "main", "profiler", "timeit"]
+__all__ = ["capture_inputs", "main", "profiler", "timeit"]

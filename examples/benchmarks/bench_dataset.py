@@ -34,7 +34,7 @@ import jax.numpy as jnp
 import numpy as np
 from PIL import Image
 
-from splatax._src.rendering.gaussians_3d import rasterization
+from splatax import ActivatedGaussians, Cameras, render
 from splatax.data import ColmapDataset, ColmapParser
 from splatax.train import TrainConfig, Trainer, create_splats_from_points, train
 
@@ -95,6 +95,7 @@ def build_synthetic_colmap_scene(
     gt_scales = jax.random.uniform(k3, (num_gt_splats, 3), minval=0.04, maxval=0.09)
     gt_opas = jax.random.uniform(k4, (num_gt_splats,), minval=0.75, maxval=0.98)
     gt_colors = jax.random.uniform(k5, (num_gt_splats, 3), minval=0.1, maxval=0.95)
+    gt = ActivatedGaussians(gt_means, gt_quats, gt_scales, gt_opas)
 
     focal = 1.0 * float(width)
     K = jnp.array(
@@ -133,18 +134,8 @@ def build_synthetic_colmap_scene(
         qvec = _rotmat_to_qvec(w2c[:3, :3])
         tvec = w2c[:3, 3]
 
-        rgb, _, _ = rasterization(
-            gt_means,
-            gt_quats,
-            gt_scales,
-            gt_opas,
-            gt_colors,
-            jnp.asarray(w2c[None], dtype=jnp.float32),
-            K[None],
-            width,
-            height,
-            packed=False,
-        )
+        cameras = Cameras(jnp.asarray(w2c, dtype=jnp.float32)[None], K[None], width, height)
+        rgb = render(gt, cameras, colors=gt_colors).rgb
         rgb_u8 = np.clip(np.rint(np.asarray(rgb[0]) * 255.0), 0, 255).astype(np.uint8)
         name = f"frame_{i:04d}.png"
         Image.fromarray(rgb_u8).save(scene_dir / "images" / name)

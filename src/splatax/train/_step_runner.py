@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compiled non-packed fast-path runner for Trainer.train_step."""
+"""Runner of the compiled training step."""
 
 from __future__ import annotations
 
@@ -88,15 +88,13 @@ def _mcmc_schedule(self: Any, step: int):
     return should_refine_mcmc, step < mcmc_noise_stop, mcmc_noise_scale_arr
 
 
-def _auxiliary_inputs(self: Any, batch: TrainBatch, camera_model: str, has_aux: bool):
+def _auxiliary_inputs(self: Any, batch: TrainBatch, has_aux: bool):
     aux_key: tuple[Any, ...] | None = None
     aux_in = None
     depth_m = 0
     post_mode = self.cfg.post_processing
     if has_aux:
         use_pose_opt = self.pose_module is not None
-        has_radial = batch.radial_coeffs is not None
-        has_tangential = batch.tangential_coeffs is not None
         depth_m = int(batch.depth_values.shape[-1]) if batch.depth_values is not None else 0
         ppisp_cfg = self.ppisp.config if self.ppisp is not None else None
         ppisp_cfg_key = (
@@ -116,9 +114,7 @@ def _auxiliary_inputs(self: Any, batch: TrainBatch, camera_model: str, has_aux: 
         pose_tx = self._pose_tx if use_pose_opt else None
         post_tx = self._post_tx if post_mode != "none" else None
         aux_key = (
-            camera_model,
-            has_radial,
-            has_tangential,
+            jax.tree.structure(batch.cameras),
             use_pose_opt,
             post_mode,
             depth_m,
@@ -134,20 +130,15 @@ def _auxiliary_inputs(self: Any, batch: TrainBatch, camera_model: str, has_aux: 
     return aux_key, aux_in, depth_m
 
 
-def _sh_options(
-    self: Any, trainer_cls: type[Any], step: int, state: StepState, n: int, C: int, opt_hparams_list
-):
+def _sh_options(self: Any, step: int, state: StepState, n: int, C: int, opt_hparams_list):
     params_in, m_in, v_in = state.params, state.exp_avgs, state.exp_avg_sqs
     cap = int(params_in["means"].shape[0])
     can_dyn_sh = (
         use_pallas(jnp.float32)
         and not bool(jax.config.jax_enable_x64)
-        and not self.cfg.packed
         and 1 <= self.cfg.sh_degree <= 4
         and C == 1
         and cap > 0
-        and type(self)._render_splats is trainer_cls._render_splats
-        and "_render_splats" not in self.__dict__
         and self.pose_module is None
         and len(opt_hparams_list) == 6
         and {name for name, _, _, _ in opt_hparams_list}
@@ -311,7 +302,6 @@ def _check_intersections(
 
 def run_compiled_train_step(
     self: Any,
-    trainer_cls: type[Any],
     step: int,
     batch: TrainBatch,
     *,
@@ -319,11 +309,10 @@ def run_compiled_train_step(
     n: int,
     has_aux: bool,
     sync_loss: bool,
-    camera_model: str,
 ) -> dict[str, Any]:
     is_mcmc = isinstance(self.strategy, MCMCStrategy)
-    height, width = int(batch.target_rgb.shape[-3]), int(batch.target_rgb.shape[-2])
-    C = int(batch.viewmats.shape[0])
+    height, width = batch.cameras.height, batch.cameras.width
+    C = batch.cameras.num_cameras
     update_default_stats = (
         isinstance(self.strategy, DefaultStrategy) and step < self.strategy.refine_stop_iter
     )
@@ -343,16 +332,14 @@ def run_compiled_train_step(
     cap = int(state.params["means"].shape[0])
     lrs, opt_hparams = _optimizer_inputs(self, step)
     refine_mcmc, inject_noise, noise_scale = _mcmc_schedule(self, step)
-    aux_key, aux_in, depth_m = _auxiliary_inputs(self, batch, camera_model, has_aux)
+    aux_key, aux_in, depth_m = _auxiliary_inputs(self, batch, has_aux)
     device = self._step_device(state.params["means"], batch.target_rgb)
     if device is not None:
         state, mcmc_rng, aux_in = jax.tree.map(
             lambda x: x if getattr(x, "committed", True) else jax.device_put(x, device),
             (state, mcmc_rng, aux_in),
         )
-    can_dyn_sh, shn_mode, use_shn_v_gate = _sh_options(
-        self, trainer_cls, step, state, n, C, opt_hparams
-    )
+    can_dyn_sh, shn_mode, use_shn_v_gate = _sh_options(self, step, state, n, C, opt_hparams)
     eff_normal_w, eff_dist_w = self.cfg._geometry_weights(step)
     max_isects_for_step: int | None = None
     max_isects_upper, max_isects_bound = self._pair_arena_bounds(cap * C, width, height)
@@ -383,7 +370,6 @@ def run_compiled_train_step(
         use_2d_geometry=use_geometry,
         dynamic_sh_degree=can_dyn_sh,
         shn_moment_mode=shn_mode,
-        camera_model=camera_model,
         has_aux=has_aux,
         depth_samples=depth_m,
         tile_sampling=float(self.cfg.tile_bwd_keep_ratio) < 1.0,

@@ -1,163 +1,125 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for 2DGS projection, rasterization, normals, distloss finite-diff gradients, and accumulate_2dgs."""
+"""Tests for 2DGS: images, normals, median depth, distortion, and lists of contributions."""
 
 from __future__ import annotations
+
+import dataclasses
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from _pallas_helpers import _backend_env
+from _pallas_helpers import _backend_env, _rel_l2
+from splatax import ActivatedGaussians, Cameras, RenderConfig, ops, render
 from splatax._src.ops.depth import depth_to_normal_cam
-from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
-from splatax._src.ops.projection import project_2dgs
-from splatax._src.ops.queries import indices_in_range_2dgs
-from splatax._src.pure_jax.rasterize_2dgs import accumulate_2dgs
-from splatax._src.rendering.gaussians_2d import rasterization_2dgs, rasterization_2dgs_inria_wrapper
+from splatax.rendering._common import StepOptions
+from splatax.rendering._gaussians_2d import render_2d
 from splatax.train._loss import fused_geometry_loss
 
 
-def _make_2dgs_scene(N: int = 16, C: int = 2):
+def _make_scene(N: int = 16, C: int = 2, size=(32, 32)):
+    """Gaussians with spherical harmonics of degree 1, one color for each, and cameras."""
     k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(20), 5)
     means = jax.random.uniform(k1, (N, 3), minval=-0.8, maxval=0.8, dtype=jnp.float32)
-    means = means.at[:, 2].add(3.5)
-    quats = jax.random.normal(k2, (N, 4), dtype=jnp.float32)
-    quats = quats / jnp.linalg.norm(quats, axis=-1, keepdims=True)
-    scales = jax.random.uniform(k3, (N, 3), minval=0.1, maxval=0.35, dtype=jnp.float32)
-    opacities = jax.random.uniform(k4, (N,), minval=0.3, maxval=0.85, dtype=jnp.float32)
-    colors = jax.random.uniform(k5, (N, 4, 3), minval=0.1, maxval=0.9, dtype=jnp.float32)
+    coeffs = jax.random.uniform(k5, (N, 4, 3), minval=0.1, maxval=0.9, dtype=jnp.float32)
+    gaussians = ActivatedGaussians(
+        means=means.at[:, 2].add(3.5),
+        quats=jax.random.normal(k2, (N, 4), dtype=jnp.float32),
+        scales=jax.random.uniform(k3, (N, 3), minval=0.1, maxval=0.35, dtype=jnp.float32),
+        opacities=jax.random.uniform(k4, (N,), minval=0.3, maxval=0.85, dtype=jnp.float32),
+        sh0=coeffs[:, :1],
+        shN=coeffs[:, 1:],
+    )
     viewmats = jnp.broadcast_to(jnp.eye(4, dtype=jnp.float32), (C, 4, 4)).copy()
     if C > 1:
         viewmats = viewmats.at[1, 0, 3].set(0.2)
-    Ks = jnp.broadcast_to(
-        jnp.array([[36.0, 0.0, 16.0], [0.0, 36.0, 16.0], [0.0, 0.0, 1.0]], dtype=jnp.float32),
-        (C, 3, 3),
+    K = jnp.array([[36.0, 0.0, 16.0], [0.0, 36.0, 16.0], [0.0, 0.0, 1.0]], dtype=jnp.float32)
+    return gaussians, coeffs[:, 0], Cameras(viewmats, jnp.broadcast_to(K, (C, 3, 3)), *size)
+
+
+@pytest.mark.parametrize("depth", [None, "accumulated", "expected"])
+def test_2dgs_forward_and_backward(depth):
+    gaussians, _, cameras = _make_scene()
+    config = RenderConfig(
+        method="2dgs", depth=depth, normals=True, median_depth=True, distortion=depth is not None
     )
-    return means, quats, scales, opacities, colors, viewmats, Ks
 
+    def loss_fn(gaussians, perturbation):
+        out = render(gaussians, cameras, config, means2d_perturbation=perturbation)
+        images = [out.rgb, out.alpha, out.normals, out.median_depth]
+        images += [] if depth is None else [out.depth, out.distortion]
+        return sum(jnp.sum(image**2) for image in images), out
 
-@pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("render_mode", ["RGB", "RGB+D", "RGB+ED"])
-def test_2dgs_forward_and_backward(packed, render_mode):
-    means, quats, scales, opacities, colors, viewmats, Ks = _make_2dgs_scene(N=16, C=2)
-    width, height = 32, 32
-    use_dist = render_mode != "RGB"
-
-    def loss_fn(m, q, s, o, c, g2d_car):
-        (
-            renders,
-            alphas,
-            normals,
-            normals_from_depth,
-            render_distort,
-            render_median,
-            meta,
-        ) = rasterization_2dgs(
-            means=m,
-            quats=q,
-            scales=s,
-            opacities=o,
-            colors=c,
-            viewmats=viewmats,
-            Ks=Ks,
-            width=width,
-            height=height,
-            sh_degree=1,
-            packed=packed,
-            distloss=use_dist,
-            depth_mode="expected",
-            render_mode=render_mode,
-            gradient_2dgs_carrier=g2d_car,
-        )
-        loss = jnp.sum(renders**2) + jnp.sum(alphas**2) + jnp.sum(normals**2)
-        if render_distort is not None:
-            loss = loss + jnp.sum(render_distort)
-        return loss, (
-            renders,
-            alphas,
-            normals,
-            normals_from_depth,
-            render_distort,
-            render_median,
-            meta,
-        )
-
-    g2d_car = jnp.zeros((2, 16, 2), dtype=jnp.float32) if not packed else None
-    (loss, outs), grads = jax.value_and_grad(
-        loss_fn, argnums=(0, 1, 2, 3, 4, 5), has_aux=True, allow_int=True
-    )(means, quats, scales, opacities, colors, g2d_car)
-
-    _renders, alphas, normals, normals_from_depth, render_distort, render_median, _ = outs
+    (loss, out), grads = jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(
+        gaussians, jnp.zeros((2, 16, 2))
+    )
     assert jnp.isfinite(loss)
-    assert alphas.shape == (2, height, width, 1)
-    assert normals.shape == (2, height, width, 3)
-    assert render_median.shape == (2, height, width, 1)
-    if use_dist:
-        assert render_distort.shape == (2, height, width, 1)
-        assert normals_from_depth.shape == (2, height, width, 3)
-    for g in grads[:5]:
-        assert jnp.all(jnp.isfinite(g))
-    if not packed:
-        assert grads[5].shape == (2, 16, 2)
-        assert jnp.all(jnp.isfinite(grads[5]))
+    for name, channels in (("rgb", 3), ("alpha", 1), ("normals", 3), ("median_depth", 1)):
+        assert getattr(out, name).shape == (2, 32, 32, channels)
+    for image in (out.depth, out.distortion):
+        assert image is None if depth is None else image.shape == (2, 32, 32, 1)
+    for grad in jax.tree.leaves(grads):
+        assert jnp.all(jnp.isfinite(grad)) and jnp.any(grad)
+    # Nothing depends on the third scale.
+    assert not jnp.any(grads[0].scales[:, 2]) and jnp.all(jnp.any(grads[1], axis=(0, 1)))
 
 
-def _rotated_view_2dgs():
-    """One scene and a world-to-camera rotation about all three axes (scene still in view)."""
-    means, quats, scales, opacities, colors, _, Ks = _make_2dgs_scene(N=16, C=1)
+def _rotated_view():
+    """One scene and a camera rotated about all three axes, which still sees the scene."""
+    gaussians, _, cameras = _make_scene(C=1)
     a, b = 0.6, 0.15
-    rz = jnp.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
-    rx = jnp.array([[1.0, 0.0, 0.0], [0.0, np.cos(b), -np.sin(b)], [0.0, np.sin(b), np.cos(b)]])
-    viewmats = jnp.eye(4, dtype=jnp.float32).at[:3, :3].set((rz @ rx).astype(jnp.float32))[None]
-    kw = dict(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        colors=colors,
-        viewmats=viewmats,
-        Ks=Ks,
-        width=32,
-        height=32,
-        sh_degree=1,
-        distloss=True,
-        render_mode="RGB+ED",
-    )
-    return kw, viewmats[0, :3, :3]
+    rz = np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, np.cos(b), -np.sin(b)], [0.0, np.sin(b), np.cos(b)]])
+    rotation = jnp.asarray(rz @ rx, dtype=jnp.float32)
+    viewmats = jnp.eye(4, dtype=jnp.float32).at[:3, :3].set(rotation)[None]
+    config = RenderConfig(method="2dgs", depth="expected", normals=True, distortion=True)
+    return gaussians, cameras.replace(viewmats=viewmats), config, rotation
 
 
 def test_2dgs_camera_space_normals_and_raw_depth():
-    """The Trainer's flags give camera-space normals and the raw (alpha-weighted) depth."""
-    kw, rot = _rotated_view_2dgs()
-    ref = rasterization_2dgs(**kw)
-    cam = rasterization_2dgs(**kw, _camera_space_normals=True)
-    raw = rasterization_2dgs(**kw, _camera_space_normals=True, _skip_depth_normal=True)
-    to_cam = lambda n: jnp.einsum(  # noqa: E731
-        "ij,...j->...i", rot, n, precision=jax.lax.Precision.HIGHEST
+    """The training step gets camera-space normals and the accumulated depth."""
+    gaussians, cameras, config, rotation = _rotated_view()
+    ref = render(gaussians, cameras, config)
+    ref_depth_normals = ops.depth_to_normals(ref.depth, cameras)
+    options = StepOptions(camera_space_normals=True, depth_normals=True)
+    cam = render_2d(gaussians, cameras, config, options=options)
+    raw = render_2d(
+        gaussians, cameras, config, options=StepOptions(camera_space_normals=True, raw_depth=True)
     )
-    assert float(jnp.max(jnp.abs(ref[2]))) > 0.1
-    np.testing.assert_allclose(cam[2], to_cam(ref[2]), atol=2e-6)
-    np.testing.assert_allclose(cam[3], to_cam(ref[3]), atol=1e-4)
-    np.testing.assert_array_equal(cam[0], ref[0])
-    assert raw[3] is None
-    np.testing.assert_array_equal(raw[0][..., :3], ref[0][..., :3])
-    np.testing.assert_allclose(raw[0][..., 3:], ref[0][..., 3:] * ref[1], rtol=1e-6, atol=1e-6)
+    to_cam = lambda n: jnp.einsum(  # noqa: E731
+        "ij,...j->...i", rotation, n, precision=jax.lax.Precision.HIGHEST
+    )
+    assert float(jnp.max(jnp.abs(ref.normals))) > 0.1
+    np.testing.assert_allclose(cam.normals, to_cam(ref.normals), atol=2e-6)
+    np.testing.assert_allclose(cam.depth_normals, to_cam(ref_depth_normals), atol=2e-4)
+    np.testing.assert_allclose(cam.image[..., :3], ref.rgb, atol=1e-6)
+    np.testing.assert_allclose(cam.image[..., 3:], ref.depth, rtol=2e-5)
+    assert raw.depth_normals is None
+    np.testing.assert_array_equal(raw.image[..., :3], cam.image[..., :3])
+    np.testing.assert_allclose(raw.image[..., 3:], ref.depth * ref.alpha, rtol=2e-5, atol=1e-6)
 
 
 def test_2dgs_normal_loss_same_in_camera_and_world_space():
-    """The Trainer renders camera-space normals. The loss equals the one in world space."""
-    kw, _ = _rotated_view_2dgs()
+    """The training step compares normals in camera space. The loss equals that in world space."""
+    gaussians, cameras, config, _ = _rotated_view()
 
     def loss(means, camera_space):
-        out = rasterization_2dgs(**kw | {"means": means}, _camera_space_normals=camera_space)
-        alpha = jax.lax.stop_gradient(out[1].reshape(*out[3].shape[:-1], 1))
-        return jnp.mean(1.0 - jnp.sum(out[2] * out[3] * alpha, axis=-1))
+        moved = gaussians.replace(means=means)
+        if camera_space:
+            options = StepOptions(camera_space_normals=True, depth_normals=True)
+            out = render_2d(moved, cameras, config, options=options)
+            depth_normals = out.depth_normals
+        else:
+            out = render(moved, cameras, config)
+            depth_normals = ops.depth_to_normals(out.depth, cameras)
+        alpha = jax.lax.stop_gradient(out.alpha)
+        return jnp.mean(1.0 - jnp.sum(out.normals * depth_normals * alpha, axis=-1))
 
-    l_cam, g_cam = jax.value_and_grad(loss)(kw["means"], True)
-    l_world, g_world = jax.value_and_grad(loss)(kw["means"], False)
+    l_cam, g_cam = jax.value_and_grad(loss)(gaussians.means, True)
+    l_world, g_world = jax.value_and_grad(loss)(gaussians.means, False)
     np.testing.assert_allclose(l_cam, l_world, rtol=1e-5)
     np.testing.assert_allclose(g_cam, g_world, atol=2e-4 * float(jnp.abs(g_world).max()))
 
@@ -214,39 +176,21 @@ def test_fused_geometry_loss_matches_autodiff(backend, expected, size):
             np.testing.assert_allclose(got, ref, atol=2e-5 * np.abs(ref).max())
 
 
-def test_2dgs_distloss_finite_difference_grad():
-    means, quats, scales, opacities, colors, viewmats, Ks = _make_2dgs_scene(N=6, C=1)
-    width, height = 16, 16
-    rgb = colors[:, 0, :]
+def test_2dgs_distortion_gradient_matches_finite_differences():
+    gaussians, colors, cameras = _make_scene(N=6, C=1, size=(16, 16))
+    config = RenderConfig(method="2dgs", distortion=True)
 
-    def dist_only(o):
-        _, _, _, _, dist, _, _ = rasterization_2dgs(
-            means=means,
-            quats=quats,
-            scales=scales,
-            opacities=o,
-            colors=rgb,
-            viewmats=viewmats,
-            Ks=Ks,
-            width=width,
-            height=height,
-            sh_degree=None,
-            render_mode="RGB+ED",
-            distloss=True,
-        )
-        return jnp.sum(dist)
+    def loss(opacities):
+        changed = gaussians.replace(opacities=opacities)
+        return jnp.sum(render(changed, cameras, config, colors=colors).distortion)
 
-    g_ad = jax.grad(dist_only)(opacities)
-    eps = 1e-3
-    g_fd = []
-    for i in range(opacities.shape[0]):
-        e = jnp.zeros_like(opacities).at[i].set(eps)
-        g_fd.append((dist_only(opacities + e) - dist_only(opacities - e)) / (2 * eps))
-    g_fd = jnp.stack(g_fd)
-    assert jnp.allclose(g_ad, g_fd, atol=2e-2, rtol=5e-2)
+    got, eps = jax.grad(loss)(gaussians.opacities), 1e-3
+    steps = eps * jnp.eye(6)
+    want = [(loss(gaussians.opacities + d) - loss(gaussians.opacities - d)) / 2 for d in steps]
+    assert jnp.any(got)
+    np.testing.assert_allclose(got, jnp.stack(want) / eps, atol=2e-2, rtol=5e-2)
 
 
-@pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize(
     "backend",
     [
@@ -255,30 +199,21 @@ def test_2dgs_distloss_finite_difference_grad():
         pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
     ],
 )
-def test_2dgs_median_depth_gradient_goes_to_the_median_surfel(backend, packed):
-    means, quats, scales, opacities, colors, viewmats, Ks = _make_2dgs_scene(N=24, C=2)
-    means = means.at[0].set(jnp.array([0.0, 0.0, -2.0]))  # behind the cameras
+def test_2dgs_median_depth_gradient_goes_to_the_median_surfel(backend):
+    gaussians, colors, cameras = _make_scene(N=24, C=2, size=(64, 48))
+    means = gaussians.means.at[0].set(jnp.array([0.0, 0.0, -2.0]))  # behind the cameras
     weights = np.random.default_rng(0).normal(size=(2, 48, 64, 1)).astype(np.float32)
+    config = RenderConfig(method="2dgs", median_depth=True)
 
     def median(means, viewmats):
-        return rasterization_2dgs(
-            means,
-            quats,
-            scales,
-            opacities,
-            colors[:, 0],
-            viewmats,
-            Ks,
-            64,
-            48,
-            render_mode="RGB+ED",
-            packed=packed,
-        )[5]
+        moved = gaussians.replace(means=means)
+        views = cameras.replace(viewmats=viewmats)
+        return render(moved, views, config, colors=colors).median_depth
 
     with _backend_env(backend):
-        depth = np.asarray(median(means, viewmats))
+        depth = np.asarray(median(means, cameras.viewmats))
         g_means, g_views = jax.grad(lambda *a: jnp.sum(weights * median(*a)), argnums=(0, 1))(
-            means, viewmats
+            means, cameras.viewmats
         )
     # The cameras look along +z from z = 0, so the depth of a surfel is its z.
     hit = depth == np.asarray(means[:, 2])
@@ -291,95 +226,42 @@ def test_2dgs_median_depth_gradient_goes_to_the_median_surfel(backend, packed):
 
 def test_2dgs_normals_from_median_depth_match_finite_differences():
     with jax.enable_x64(True):
-        scene = [jnp.asarray(np.asarray(x), jnp.float64) for x in _make_2dgs_scene(N=16, C=1)]
+        to_double = lambda x: jnp.asarray(np.asarray(x), jnp.float64)  # noqa: E731
+        gaussians, _, cameras = jax.tree.map(to_double, _make_scene(C=1))
         rng = np.random.default_rng(0)
         weights, step = rng.normal(size=(32, 32, 3)), 1e-7 * rng.normal(size=(16, 3))
+        config = RenderConfig(method="2dgs", median_depth=True)
 
         def loss(means):
-            _, quats, scales, opacities, colors, viewmats, Ks = scene
-            normals = rasterization_2dgs(
-                means,
-                quats,
-                scales,
-                opacities,
-                colors[:, 0],
-                viewmats,
-                Ks,
-                32,
-                32,
-                render_mode="RGB+ED",
-                depth_mode="median",
-            )[3]
-            return jnp.sum(weights * normals)
+            out = render(gaussians.replace(means=means), cameras, config)
+            return jnp.sum(weights * ops.depth_to_normals(out.median_depth, cameras))
 
-        got = jnp.sum(jax.grad(loss)(scene[0]) * step)
-        want = (loss(scene[0] + step) - loss(scene[0] - step)) / 2
+        means = gaussians.means
+        got = jnp.sum(jax.grad(loss)(means) * step)
+        want = (loss(means + step) - loss(means - step)) / 2
         assert abs(want) > 1e-7
         np.testing.assert_allclose(got, want, rtol=1e-4)
 
 
-def test_2dgs_accumulate_and_inria_wrapper():
-    means, quats, scales, opacities, colors, viewmats, Ks = _make_2dgs_scene(N=10, C=1)
-    width, height = 24, 24
-    radii, means2d, depths, ray_transforms, normals = project_2dgs(
-        means, quats, scales, viewmats, Ks, width, height
-    )
-    assert ray_transforms.shape == (1, 10, 3, 3)
-    assert normals.shape == (1, 10, 3)
+def test_2dgs_contributions_composite_to_the_image():
+    gaussians, colors, cameras = _make_scene(N=10, C=2, size=(24, 40))
+    p = ops.project_2dgs(gaussians.means, gaussians.quats, gaussians.scales, cameras)
+    assert p.ray_transforms.shape == (2, 10, 3, 3) and p.normals.shape == (2, 10, 3)
+    colors, opacities = (jnp.stack([x] * 2) for x in (colors, gaussians.opacities))
+    tiles = ops.intersect_tiles(p.means2d, p.radii, p.depths, 24, 40)
+    want = ops.rasterize_2dgs(p.means2d, p.ray_transforms, colors, opacities, p.normals, tiles)
 
-    t_w, t_h = (width + 15) // 16, (height + 15) // 16
-    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, 16, t_w, t_h)
-    offsets = encode_tile_offsets(isect_ids, 1, t_w, t_h)
-    g_ids, px_ids, im_ids = indices_in_range_2dgs(
-        0,
-        5,
-        jnp.ones((1, height, width), dtype=jnp.float32),
-        means2d,
-        ray_transforms,
-        opacities[None],
-        width,
-        height,
-        16,
-        offsets,
-        flatten_ids,
-    )
-    acc_c, acc_a, acc_n = accumulate_2dgs(
-        means2d,
-        ray_transforms,
-        opacities[None],
-        colors[:, 0, :][None],
-        normals,
-        g_ids,
-        px_ids,
-        im_ids,
-        width,
-        height,
-    )
-    assert acc_c.shape == (1, height, width, 3)
-    assert acc_a.shape == (1, height, width, 1)
-    assert acc_n.shape == (1, height, width, 3)
-
-    outs = rasterization_2dgs_inria_wrapper(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        colors=colors,
-        viewmats=viewmats,
-        Ks=Ks,
-        width=width,
-        height=height,
-        sh_degree=1,
-    )
-    assert len(outs) == 7
-    assert outs[0].shape == (1, height, width, 3)
+    surfels = p.means2d, p.ray_transforms, opacities
+    ids = ops.contributions_2dgs(*surfels, tiles, jnp.ones((2, 40, 24)))
+    got = ops.composite_2dgs(*surfels[:2], colors, opacities, p.normals, *ids, 24, 40)
+    for image, name in zip(got, ("colors", "alpha", "normals"), strict=True):
+        assert jnp.max(jnp.abs(image)) > 0.1
+        np.testing.assert_allclose(image, getattr(want, name), atol=1e-3)
 
 
 @pytest.mark.gpu
 def test_2dgs_sparse_fwd_split_planner_and_parity():
     """Sparse Split-K 2DGS forward splits outlier depth tiles within the transmittance bound."""
-    import numpy as np
-
     from splatax._src.backend import use_pallas
     from splatax._src.pallas._rasterize_2dgs_aux import _plan_fwd_split_2dgs
     from splatax._src.pallas._worklist import mgpu_build_tile_order_lpt
@@ -421,135 +303,43 @@ def test_2dgs_sparse_fwd_split_planner_and_parity():
     scales = jnp.asarray(rng.uniform(0.05, 0.12, (5600, 3)).astype(np.float32))
     opas = jnp.asarray(rng.uniform(0.0045, 0.015, (5600,)).astype(np.float32))
     cols = jnp.asarray(rng.uniform(0.05, 0.95, (5600, 3)).astype(np.float32))
-    vm = jnp.eye(4, dtype=jnp.float32)[None]
+    gaussians = ActivatedGaussians(means, quats, scales, opas)
     K = jnp.array([[[260.0, 0.0, 130.0], [0.0, 260.0, 125.0], [0.0, 0.0, 1.0]]], jnp.float32)
+    cameras = Cameras(jnp.eye(4, dtype=jnp.float32)[None], K, 260, 250)
     bg = jnp.array([[0.2, 0.4, 0.7]], jnp.float32)
 
-    def _loss(m, q, s, o, c, skip):
-        rc, ra, *_ = rasterization_2dgs(
-            m,
-            q,
-            s,
-            o,
-            c,
-            vm,
-            K,
-            260,
-            250,
-            backgrounds=bg,
-            render_mode="RGB",
-            _skip_aux_outputs=skip,
-        )
-        return jnp.sum(rc * rc) + 0.1 * jnp.sum(ra), (rc, ra)
+    def outputs(gaussians, colors, config):
+        return render(gaussians, cameras, config, colors=colors, background=bg)
 
-    (_, (rc_ref, ra_ref)), g_ref = jax.jit(
-        jax.value_and_grad(lambda *a: _loss(*a, False), argnums=(0, 1, 2, 3, 4), has_aux=True)
-    )(means, quats, scales, opas, cols)
-    (_, (rc_sp, ra_sp)), g_sp = jax.jit(
-        jax.value_and_grad(lambda *a: _loss(*a, True), argnums=(0, 1, 2, 3, 4), has_aux=True)
-    )(means, quats, scales, opas, cols)
-    assert float(jnp.max(jnp.abs(rc_ref - rc_sp))) < 2e-4
-    assert float(jnp.max(jnp.abs(ra_ref - ra_sp))) < 2e-4
-    for a, b in zip(g_ref, g_sp, strict=True):
-        assert float(jnp.linalg.norm(a - b) / jnp.maximum(jnp.linalg.norm(a), 1e-8)) < 5e-4
+    def loss(gaussians, colors, config):
+        out = outputs(gaussians, colors, config)
+        value = jnp.sum(out.rgb**2) + 0.1 * jnp.sum(out.alpha)
+        if config.distortion:
+            value += jnp.sum(out.depth**2) + 0.25 * jnp.sum(out.normals**2)
+            value += 1.5 * jnp.sum(out.distortion)
+        return value, out
 
-    # Aux + distortion loss forward/backward parity with _skip_median=True
-    def _loss_aux(m, q, s, o, c, skip_med):
-        rc, ra, rn, _, rdist, _, _ = rasterization_2dgs(
-            m,
-            q,
-            s,
-            o,
-            c,
-            vm,
-            K,
-            260,
-            250,
-            backgrounds=bg,
-            render_mode="RGB+ED",
-            distloss=True,
-            _skip_median=skip_med,
-        )
-        loss = jnp.sum(rc * rc) + 0.1 * jnp.sum(ra) + 0.25 * jnp.sum(rn * rn) + 1.5 * jnp.sum(rdist)
-        return loss, (rc, ra, rn, rdist)
+    grad = jax.jit(jax.grad(loss, argnums=(0, 1), has_aux=True), static_argnums=2)
+    plain = RenderConfig(method="2dgs")
+    normals = RenderConfig(method="2dgs", normals=True)
+    regularized = RenderConfig(method="2dgs", normals=True, depth="expected", distortion=True)
+    # Without normals, and without the median depth, the kernel may split the longest tiles.
+    for few, many in (
+        (plain, normals),
+        (regularized, dataclasses.replace(regularized, median_depth=True)),
+    ):
+        g_ref, ref = grad(gaussians, cols, many)
+        g_got, got = grad(gaussians, cols, few)
+        assert jnp.max(jnp.abs(ref.rgb - got.rgb)) < 2e-4
+        assert jnp.max(jnp.abs(ref.alpha - got.alpha)) < 2e-4
+        if few.distortion:
+            assert jnp.max(jnp.abs(ref.depth - got.depth)) < 5e-4
+            assert _rel_l2(got.normals, ref.normals) < 2e-4
+            assert _rel_l2(got.distortion, ref.distortion) < 6e-4
+        for a, b in zip(jax.tree.leaves(g_got), jax.tree.leaves(g_ref), strict=True):
+            assert _rel_l2(a, b) < 5e-4
 
-    (_, aux_ref), ga_ref = jax.jit(
-        jax.value_and_grad(lambda *a: _loss_aux(*a, False), argnums=(0, 1, 2, 3, 4), has_aux=True)
-    )(means, quats, scales, opas, cols)
-    (_, aux_sp), ga_sp = jax.jit(
-        jax.value_and_grad(lambda *a: _loss_aux(*a, True), argnums=(0, 1, 2, 3, 4), has_aux=True)
-    )(means, quats, scales, opas, cols)
-    assert float(jnp.max(jnp.abs(aux_ref[0] - aux_sp[0]))) < 5e-4
-    assert float(jnp.max(jnp.abs(aux_ref[1] - aux_sp[1]))) < 2e-4
-    assert (
-        float(
-            jnp.linalg.norm(aux_ref[2] - aux_sp[2]) / jnp.maximum(jnp.linalg.norm(aux_ref[2]), 1e-8)
-        )
-        < 2e-4
-    )
-    assert (
-        float(
-            jnp.linalg.norm(aux_ref[3] - aux_sp[3]) / jnp.maximum(jnp.linalg.norm(aux_ref[3]), 1e-8)
-        )
-        < 6e-4
-    )
-    for a, b in zip(ga_ref, ga_sp, strict=True):
-        assert float(jnp.linalg.norm(a - b) / jnp.maximum(jnp.linalg.norm(a), 1e-8)) < 5e-4
-
-    # Inference (save_bwd_state=False) parity and exact median-depth gate
-    ev_ref = jax.jit(
-        lambda: rasterization_2dgs(
-            means, quats, scales, opas, cols, vm, K, 260, 250, backgrounds=bg, render_mode="RGB"
-        )[:2]
-    )()
-    ev_sp = jax.jit(
-        lambda: rasterization_2dgs(
-            means,
-            quats,
-            scales,
-            opas,
-            cols,
-            vm,
-            K,
-            260,
-            250,
-            backgrounds=bg,
-            render_mode="RGB",
-            _skip_aux_outputs=True,
-        )[:2]
-    )()
-    assert float(jnp.max(jnp.abs(ev_ref[0] - ev_sp[0]))) < 2e-4
-    assert float(jnp.max(jnp.abs(ev_ref[1] - ev_sp[1]))) < 2e-4
-    med_ref = jax.jit(
-        lambda: rasterization_2dgs(
-            means,
-            quats,
-            scales,
-            opas,
-            cols,
-            vm,
-            K,
-            260,
-            250,
-            render_mode="RGB+D",
-            depth_mode="median",
-            _skip_median=False,
-        )[5]
-    )()
-    med_chk = jax.jit(
-        lambda: rasterization_2dgs(
-            means,
-            quats,
-            scales,
-            opas,
-            cols,
-            vm,
-            K,
-            260,
-            250,
-            render_mode="RGB+D",
-            depth_mode="median",
-            _skip_median=True,
-        )[5]
-    )()
-    np.testing.assert_array_equal(np.asarray(med_ref), np.asarray(med_chk))
+    # Without a gradient, the forward pass keeps no state for the backward pass.
+    ref, got = (jax.jit(outputs, static_argnums=2)(gaussians, cols, c) for c in (normals, plain))
+    assert jnp.max(jnp.abs(ref.rgb - got.rgb)) < 2e-4
+    assert jnp.max(jnp.abs(ref.alpha - got.alpha)) < 2e-4

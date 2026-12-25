@@ -12,24 +12,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
-from splatax._src.ops.projection import (
-    project_3dgs,
-    spherical_harmonics,
-    spherical_harmonics_l0,
-    spherical_harmonics_l1_plus,
-)
-from splatax._src.ops.queries import indices_in_range_3dgs
-from splatax._src.ops.rasterization import rasterize_3dgs
-from splatax._src.ops.transforms import quat_scale_to_covar_preci, world_to_cam
-from splatax._src.pure_jax.rasterize import accumulate
-from splatax._src.pure_jax.rasterize_2dgs import accumulate_2dgs
+from splatax import ActivatedGaussians, Cameras, RenderConfig, ops, render
+from splatax._src.ops import encode_tile_offsets, intersect_tiles, project_3dgs, rasterize_3dgs
 from splatax._src.pure_jax.rasterize_eval3d import accumulate_eval3d
-from splatax._src.rendering.gaussians_3d import rasterization, rasterization_inria_wrapper
 from splatax.train import BucketedSplats, pad_splats_to_bucket, unpad_grads_from_bucket
 
 
-def _make_scene(N: int = 48, C: int = 2, sh_degree: int = 3, seed: int = 0):
+def _make_scene(N: int = 48, C: int = 2, sh_degree: int = 3, seed: int = 0, size=(64, 48)):
     k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(seed), 5)
     means = jax.random.uniform(k1, (N, 3), minval=-1.2, maxval=1.2, dtype=jnp.float32)
     means = means.at[:, 2].add(4.0)
@@ -48,233 +37,149 @@ def _make_scene(N: int = 48, C: int = 2, sh_degree: int = 3, seed: int = 0):
         jnp.array([[48.0, 0.0, 32.0], [0.0, 48.0, 24.0], [0.0, 0.0, 1.0]], dtype=jnp.float32),
         (C, 3, 3),
     )
-    return means, quats, scales, opacities, colors, viewmats, Ks
+    gaussians = ActivatedGaussians(means, quats, scales, opacities, colors[:, :1], colors[:, 1:])
+    return gaussians, Cameras(viewmats, Ks, *size)
 
 
-@pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("render_mode", ["RGB", "D", "ED", "RGB+D", "RGB+ED"])
-@pytest.mark.parametrize("rasterize_mode", ["classic", "antialiased"])
-def test_rasterization_modes_and_grads(packed, render_mode, rasterize_mode):
-    means, quats, scales, opacities, colors, viewmats, Ks = _make_scene(N=32, C=2, sh_degree=2)
-    width, height = 64, 48
+@pytest.mark.parametrize("color", [True, False])
+@pytest.mark.parametrize("depth", [None, "accumulated", "expected"])
+@pytest.mark.parametrize("antialiased", [False, True])
+def test_render_modes_and_grads(color, depth, antialiased):
+    gaussians, cameras = _make_scene(N=32, C=2, sh_degree=2)
+    config = RenderConfig(sh_degree=2, color=color, depth=depth, antialiased=antialiased)
+    if not color and depth is None:
+        with pytest.raises(ValueError, match="Nothing to render"):
+            render(gaussians, cameras, config)
+        return
 
-    def fn(m, q, s, o, c):
-        renders, alphas, meta = rasterization(
-            means=m,
-            quats=q,
-            scales=s,
-            opacities=o,
-            colors=c,
-            viewmats=viewmats,
-            Ks=Ks,
-            width=width,
-            height=height,
-            sh_degree=2,
-            packed=packed,
-            render_mode=render_mode,
-            rasterize_mode=rasterize_mode,
-        )
-        return jnp.sum(renders**2) + jnp.sum(alphas**2), (renders, alphas, meta)
+    def loss_fn(gaussians):
+        out = render(gaussians, cameras, config)
+        images = [image for image in (out.rgb, out.depth, out.alpha) if image is not None]
+        return sum(jnp.sum(image**2) for image in images), out
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
-        (loss, (renders, alphas, _meta)), grads = jax.value_and_grad(
-            fn, argnums=(0, 1, 2, 3, 4), has_aux=True
-        )(means, quats, scales, opacities, colors)
+        (loss, out), grads = jax.value_and_grad(loss_fn, has_aux=True)(gaussians)
 
-    expected_c = {"RGB": 3, "D": 1, "ED": 1, "RGB+D": 4, "RGB+ED": 4}[render_mode]
-    assert renders.shape == (2, height, width, expected_c)
-    assert alphas.shape == (2, height, width, 1)
+    assert out.rgb.shape == (2, 48, 64, 3) if color else out.rgb is None
+    assert out.depth is None if depth is None else out.depth.shape == (2, 48, 64, 1)
+    assert out.alpha.shape == (2, 48, 64, 1) and not out.overflow
     assert jnp.isfinite(loss)
-    assert all(jnp.all(jnp.isfinite(g)) for g in grads)
+    assert all(jnp.all(jnp.isfinite(g)) for g in jax.tree.leaves(grads))
 
 
 @pytest.mark.gpu
 @pytest.mark.cute
-@pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("absgrad", [False, True])
-def test_cute_vs_jax_3dgs_parity(packed, absgrad, monkeypatch):
-    means, quats, scales, opacities, colors, viewmats, Ks = _make_scene(N=40, C=2, sh_degree=2)
-    width, height = 64, 48
+def test_cute_vs_jax_3dgs_parity(absgrad, monkeypatch):
+    gaussians, cameras = _make_scene(N=40, C=2, sh_degree=2)
     bg = jnp.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], dtype=jnp.float32)
+    config = RenderConfig(absgrad=absgrad)
 
     def run_backend(backend_name: str):
         monkeypatch.setenv("SPLATAX_BACKEND", backend_name)
-        carrier = jnp.zeros((2, 40, 2), dtype=jnp.float32) if not packed else None
 
-        def loss_fn(m, q, s, o, c, car):
-            renders, alphas, _ = rasterization(
-                means=m,
-                quats=q,
-                scales=s,
-                opacities=o,
-                colors=c,
-                viewmats=viewmats,
-                Ks=Ks,
-                width=width,
-                height=height,
-                sh_degree=2,
-                packed=packed,
-                absgrad=absgrad,
-                backgrounds=bg,
-                means2d_grad_carrier=car,
+        def loss_fn(gaussians, perturbation):
+            out = render(
+                gaussians, cameras, config, background=bg, means2d_perturbation=perturbation
             )
-            return jnp.sum(renders**2) + 0.5 * jnp.sum(alphas**2), (renders, alphas)
+            return jnp.sum(out.rgb**2) + 0.5 * jnp.sum(out.alpha**2), (out.rgb, out.alpha)
 
-        return jax.value_and_grad(
-            loss_fn, argnums=(0, 1, 2, 3, 4, 5), has_aux=True, allow_int=True
-        )(means, quats, scales, opacities, colors, carrier)
+        return jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(
+            gaussians, jnp.zeros((2, 40, 2), dtype=jnp.float32)
+        )
 
-    (_, (r_jax, a_jax)), g_jax = run_backend("jax")
-    (_, (r_cute, a_cute)), g_cute = run_backend("cute")
-
-    assert jnp.allclose(r_cute, r_jax, atol=2e-4, rtol=1e-3)
-    assert jnp.allclose(a_cute, a_jax, atol=2e-4, rtol=1e-3)
-    for gj, gc in zip(g_jax[:5], g_cute[:5], strict=True):
-        assert jnp.allclose(gc, gj, atol=2e-3, rtol=2e-2)
-    if not packed:
-        assert jnp.allclose(g_cute[5], g_jax[5], atol=2e-3, rtol=2e-2)
-        if absgrad:
-            assert jnp.all(g_cute[5] >= -1e-6)
+    (_, images_jax), grads_jax = run_backend("jax")
+    (_, images_cute), grads_cute = run_backend("cute")
+    for a, b in zip(images_cute, images_jax, strict=True):
+        assert jnp.allclose(a, b, atol=2e-4, rtol=1e-3)
+    for a, b in zip(jax.tree.leaves(grads_cute), jax.tree.leaves(grads_jax), strict=True):
+        assert jnp.allclose(a, b, atol=2e-3, rtol=2e-2)
+    if absgrad:
+        assert jnp.all(grads_cute[1] >= -1e-6)
 
 
-def test_sh_degrees_0_to_4_and_split_l0_l1():
+def test_sh_degrees_0_to_4():
     k1, k2 = jax.random.split(jax.random.key(7))
     means = jax.random.normal(k1, (32, 3), dtype=jnp.float32)
-    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
-    for deg in range(5):
-        K = (deg + 1) ** 2
-        coeffs = jax.random.normal(k2, (32, K, 3), dtype=jnp.float32)
-        rgb = spherical_harmonics(deg, means, viewmats, coeffs)
-        assert rgb.shape == (1, 32, 3)
-        assert jnp.all(jnp.isfinite(rgb))
-
-        l0 = spherical_harmonics_l0(coeffs[:, :1, :])
-        if deg == 0:
-            assert jnp.allclose(rgb[0], l0, atol=1e-6)
-        else:
-            l1p = spherical_harmonics_l1_plus(deg, means, viewmats, coeffs[:, 1:, :])
-            assert jnp.allclose(rgb, l0[None] + l1p, atol=1e-5)
-
-
-def test_extra_signals_masks_and_inria_wrapper():
-    means, quats, scales, opacities, colors, viewmats, Ks = _make_scene(N=24, C=1, sh_degree=1)
-    width, height = 32, 32
-    extra = jax.random.uniform(jax.random.key(9), (24, 4), dtype=jnp.float32)
-
-    renders, _alphas, meta = rasterization(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        colors=colors,
-        viewmats=viewmats,
-        Ks=Ks,
-        width=width,
-        height=height,
-        sh_degree=1,
-        extra_signals=extra,
+    cameras = Cameras(jnp.eye(4)[None], jnp.eye(3)[None], 1, 1)
+    coeffs = jax.random.normal(k2, (32, 25, 3), dtype=jnp.float32)
+    assert jnp.allclose(
+        ops.spherical_harmonics(coeffs[:, :1], means, cameras), 0.2820948 * coeffs[None, :, 0]
     )
-    assert renders.shape == (1, height, width, 3)
-    assert "render_extra_signals" in meta and meta["render_extra_signals"].shape == (
-        1,
-        height,
-        width,
-        4,
-    )
-
-    # Tile masks on rasterize_3dgs
-    radii, means2d, depths, conics, _ = project_3dgs(
-        means, None, quats, scales, viewmats, Ks, width, height, packed=False
-    )
-    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, 16, 2, 2)
-    isect_offsets = encode_tile_offsets(isect_ids, 1, 2, 2)
-    masks = jnp.ones((1, 2, 2), dtype=jnp.bool_).at[0, 0, 0].set(False)
-    r_masked, _ = rasterize_3dgs(
-        means2d,
-        conics,
-        jnp.ones((1, 24, 3), dtype=jnp.float32),
-        opacities[None],
-        width,
-        height,
-        16,
-        isect_offsets,
-        flatten_ids,
-        masks=masks,
-    )
-    assert jnp.allclose(r_masked[0, :16, :16, :], 0.0)
-
-    # INRIA wrapper
-    rgb_inria, alpha_inria, _ = rasterization_inria_wrapper(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        colors=colors,
-        viewmats=viewmats,
-        Ks=Ks,
-        width=width,
-        height=height,
-        sh_degree=1,
-    )
-    assert rgb_inria.shape == (1, height, width, 3)
-    assert alpha_inria.shape == (1, height, width, 1)
+    for degree in range(5):
+        used = coeffs[:, : (degree + 1) ** 2]
+        values = ops.spherical_harmonics(used, means, cameras)
+        assert values.shape == (1, 32, 3) and jnp.all(jnp.isfinite(values))
+        # Higher coefficients can be given but not used, and degree 0 can be separate.
+        split = coeffs[:, :1], coeffs[:, 1:]
+        for given in (coeffs, split):
+            limited = ops.spherical_harmonics(given, means, cameras, sh_degree=degree)
+            assert jnp.allclose(limited, values, atol=1e-5)
+        assert jnp.allclose(
+            ops.spherical_harmonics(used, means, cameras, rgb=True),
+            jnp.maximum(values + 0.5, 0.0),
+            atol=1e-6,
+        )
 
 
-def test_primitives_accumulate_jit_and_bucketed_splats():
-    means, quats, scales, opacities, colors, viewmats, Ks = _make_scene(N=20, C=1, sh_degree=0)
-    width, height = 32, 32
-    covars, precis = quat_scale_to_covar_preci(quats, scales)
-    assert covars.shape == (20, 3, 3) and precis.shape == (20, 3, 3)
-    mc, cc = world_to_cam(means, covars, viewmats)
-    assert mc.shape == (1, 20, 3) and cc.shape == (1, 20, 3, 3)
+def test_extras_and_tile_masks():
+    gaussians, cameras = _make_scene(N=24, C=1, sh_degree=1, size=(32, 32))
+    extras = jax.random.uniform(jax.random.key(9), (24, 4), dtype=jnp.float32)
+    out = render(gaussians, cameras, extras=extras)
+    assert out.rgb.shape == (1, 32, 32, 3) and out.extras.shape == (1, 32, 32, 4)
+    alone = render(gaussians, cameras, colors=extras)
+    assert jnp.allclose(out.extras, alone.rgb, atol=1e-6)
 
-    # Accumulate helper via indices_in_range_3dgs
-    radii, means2d, depths, conics, _ = project_3dgs(
-        means, None, quats, scales, viewmats, Ks, width, height, packed=False
-    )
-    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, 16, 2, 2)
-    offsets = encode_tile_offsets(isect_ids, 1, 2, 2)
-    g_ids, px_ids, im_ids = indices_in_range_3dgs(
-        0,
-        5,
-        jnp.ones((1, height, width), dtype=jnp.float32),
-        means2d,
-        conics,
-        opacities[None],
-        width,
-        height,
-        16,
-        offsets,
-        flatten_ids,
-    )
-    rgb0 = spherical_harmonics(0, means, viewmats, colors)
-    acc_r, acc_a = accumulate(
-        means2d,
-        conics,
-        opacities[None],
-        rgb0,
-        g_ids,
-        px_ids,
-        im_ids,
-        width,
-        height,
-    )
-    assert acc_r.shape == (1, height, width, 3) and acc_a.shape == (1, height, width, 1)
+    p = ops.project_3dgs(gaussians.means, gaussians.quats, gaussians.scales, cameras)
+    tiles = ops.intersect_tiles(p.means2d, p.radii, p.depths, 32, 32)
+    mask = jnp.ones((1, 2, 2), dtype=jnp.bool_).at[0, 0, 0].set(False)
+    colors = jnp.ones((1, 24, 3), dtype=jnp.float32)
+    args = p.means2d, p.conics, colors, gaussians.opacities[None], tiles
+    image, _ = ops.rasterize_3dgs(*args)
+    masked, _ = ops.rasterize_3dgs(*args, tile_mask=mask)
+    assert jnp.any(image[0, :16, :16] > 0.0) and jnp.all(masked[0, :16, :16] == 0.0)
+    assert jnp.allclose(masked[0, 16:], image[0, 16:])
 
-    # Static max_isects under @jax.jit
+
+def test_primitives_composite_jit_and_bucketed_splats():
+    gaussians, cameras = _make_scene(N=20, C=1, sh_degree=0, size=(32, 32))
+    means, quats = gaussians.means, gaussians.quats
+    scales, opacities = gaussians.scales, gaussians.opacities
+    covariances = ops.covariances(quats, scales)
+    precisions = ops.covariances(quats, scales, inverse=True)
+    assert jnp.allclose(covariances @ precisions, jnp.eye(3), atol=1e-4)
+    triangles = ops.covariances(quats, scales, upper_triangle=True)
+    assert jnp.allclose(triangles[:, 1], covariances[:, 0, 1])
+    in_camera = ops.world_to_camera(means, covariances, cameras)
+    assert [x.shape for x in in_camera] == [(1, 20, 3), (1, 20, 3, 3)]
+    xy, covariances2d = ops.project_covariances(*in_camera, cameras)
+
+    # The steps one by one give the image of the rasterizer.
+    p = ops.project_3dgs(means, quats, scales, cameras)
+    visible = jnp.all(p.radii > 0, axis=-1)
+    assert jnp.sum(visible) > 10
+    assert jnp.allclose(p.means2d[visible], xy[visible], atol=1e-3)
+    conics = p.conics[visible][:, jnp.array([[0, 1], [1, 2]])]
+    expected = covariances2d[visible] + 0.3 * jnp.eye(2)
+    assert jnp.allclose(jnp.linalg.inv(conics), expected, rtol=1e-3, atol=1e-3)
+    tiles = ops.intersect_tiles(p.means2d, p.radii, p.depths, 32, 32)
+    colors = ops.spherical_harmonics(gaussians.sh0, means, cameras)
+    ids = ops.contributions_3dgs(p.means2d, p.conics, opacities[None], tiles, jnp.ones((1, 32, 32)))
+    rgb, alpha = ops.composite_3dgs(p.means2d, p.conics, colors, opacities[None], *ids, 32, 32)
+    expected = ops.rasterize_3dgs(p.means2d, p.conics, colors, opacities[None], tiles)
+    assert jnp.allclose(rgb, expected[0], atol=1e-5) and jnp.allclose(alpha, expected[1], atol=1e-5)
+
+    # Static max_intersections under @jax.jit
     @jax.jit
     def jit_render(m, q, s, o, c):
-        r, m2d, d, cn, _ = project_3dgs(m, None, q, s, viewmats, Ks, width, height, packed=False)
-        t_w = (width + 15) // 16
-        t_h = (height + 15) // 16
-        _, isect_i, flat_i = intersect_tiles(m2d, r, d, 16, t_w, t_h, max_isects=4096)
-        offs = encode_tile_offsets(isect_i, 1, t_w, t_h)
-        return rasterize_3dgs(m2d, cn, c[None], o[None], width, height, 16, offs, flat_i)
+        p = ops.project_3dgs(m, q, s, cameras)
+        tiles = ops.intersect_tiles(p.means2d, p.radii, p.depths, 32, 32, max_intersections=4096)
+        return ops.rasterize_3dgs(p.means2d, p.conics, c, o[None], tiles), tiles.overflow
 
-    out_rgb, out_a = jit_render(means, quats, scales, opacities, jnp.ones((20, 3)))
-    assert out_rgb.shape == (1, height, width, 3) and jnp.all(jnp.isfinite(out_rgb))
-    assert out_a.shape == (1, height, width, 1)
+    (rgb, alpha), overflow = jit_render(means, quats, scales, opacities, colors)
+    assert not overflow
+    assert jnp.allclose(rgb, expected[0], atol=1e-5) and jnp.allclose(alpha, expected[1], atol=1e-5)
 
     # BucketedSplats
     bucketed = pad_splats_to_bucket({"means": means, "opacities": opacities}, min_bucket=32)
@@ -286,7 +191,7 @@ def test_primitives_accumulate_jit_and_bucketed_splats():
 
 
 @pytest.mark.parametrize("kind", ["3dgs", "2dgs", "eval3d"])
-def test_accumulate_long_lists(kind):
+def test_composite_long_lists(kind):
     """Two scenes with two images each, every pixel covered by the same eight Gaussians.
 
     One float32 sum over all two million intersections used to get the last pixels wrong, and
@@ -305,12 +210,14 @@ def test_accumulate_long_lists(kind):
     ]
     if kind == "3dgs":  # a zero conic: the whole image lies at the center of the Gaussian
         geometry = (np.zeros((B, C, N, 2)), np.zeros((B, C, N, 3)))
-        out = accumulate(*map(jnp.float32, geometry), opacities, colors, *lists, S, S)
+        out = ops.composite_3dgs(*map(jnp.float32, geometry), colors, opacities, *lists, S, S)
     elif kind == "2dgs":
         ray_transforms = np.broadcast_to(np.diag([1e6, 1e6, 1.0]), (B, C, N, 3, 3))
         geometry = (np.zeros((B, C, N, 2)), ray_transforms)
         normals = jnp.asarray(colors)
-        out = accumulate_2dgs(*map(jnp.float32, geometry), opacities, colors, normals, *lists, S, S)
+        out = ops.composite_2dgs(
+            *map(jnp.float32, geometry), colors, opacities, normals, *lists, S, S
+        )
         np.testing.assert_allclose(out[2], out[0], atol=1e-6)
     else:
         quats = np.broadcast_to([1.0, 0.0, 0.0, 0.0], (B, N, 4))
@@ -360,11 +267,18 @@ def test_cute_3dgs_edge_case_parity(monkeypatch):
     ]
 
     for idx, (C, width, height, ts, cdim, absgrad, has_bg, has_mask, empty) in enumerate(cases):
-        means, quats, scales, opacities, _, viewmats, Ks = _make_scene(
-            N=64, C=C, sh_degree=0, seed=idx
-        )
+        gaussians, cameras = _make_scene(N=64, C=C, sh_degree=0, seed=idx)
+        opacities = gaussians.opacities
         rad, means2d, depths, conics, _ = project_3dgs(
-            means, None, quats, scales, viewmats, Ks, width, height, opacities=opacities
+            gaussians.means,
+            None,
+            gaussians.quats,
+            gaussians.scales,
+            cameras.viewmats,
+            cameras.Ks,
+            width,
+            height,
+            opacities=opacities,
         )
         col = jax.random.uniform(
             jax.random.key(100 + idx), (C, 64, cdim), minval=0.05, maxval=0.95, dtype=jnp.float32

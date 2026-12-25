@@ -23,8 +23,7 @@ import numpy as np
 import optax
 from PIL import Image
 
-from splatax._src.rendering.gaussians_2d import rasterization_2dgs
-from splatax._src.rendering.gaussians_3d import rasterization
+from splatax import ActivatedGaussians, Cameras, RenderConfig, render
 from splatax.losses import mse_loss
 
 
@@ -102,28 +101,19 @@ class SimpleTrainer:
     ) -> tuple[jax.Array, float]:
         optimizer = optax.adam(lr)
         opt_state = optimizer.init(self.params)
-        viewmats = self.viewmat[None]
-        Ks = self.K[None]
-        W, H = self.W, self.H
+        cameras = Cameras(self.viewmat[None], self.K[None], self.W, self.H)
+        config = RenderConfig(method=model_type)
         gt = self.gt_image
-        rasterize_fn = rasterization if model_type == "3dgs" else rasterization_2dgs
 
         def _render(params: dict[str, jax.Array]) -> jax.Array:
-            quats = params["quats"]
-            quats = quats / jnp.maximum(jnp.linalg.norm(quats, axis=-1, keepdims=True), 1e-12)
-            out = rasterize_fn(
-                params["means"],
-                quats,
-                jnp.abs(params["scales"]) + 1e-4,
-                jax.nn.sigmoid(params["opacities"]),
-                jax.nn.sigmoid(params["rgbs"]),
-                viewmats,
-                Ks,
-                W,
-                H,
-                packed=False,
+            gaussians = ActivatedGaussians(
+                means=params["means"],
+                quats=params["quats"],
+                scales=jnp.abs(params["scales"]) + 1e-4,
+                opacities=jax.nn.sigmoid(params["opacities"]),
             )
-            return out[0][0]
+            colors = jax.nn.sigmoid(params["rgbs"])
+            return render(gaussians, cameras, config, colors=colors).rgb[0]
 
         def _loss_fn(params: dict[str, jax.Array]):
             out_img = _render(params)

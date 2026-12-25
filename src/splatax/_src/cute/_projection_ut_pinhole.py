@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from ..cameras import Cameras, UnscentedTransform
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ._common import install_cutlass_jax_rules
 
@@ -440,24 +441,19 @@ def fully_fused_projection_ut_pinhole_cute(
     quats: Array,
     scales: Array,
     opacities: Array | None,
-    viewmats: Array,
-    Ks: Array,
-    width: int,
-    height: int,
+    cameras: Cameras,
     *,
     eps2d: float = 0.3,
     near_plane: float = 0.01,
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
     calc_compensations: bool = False,
-    ut_alpha: float = 0.1,
-    ut_beta: float = 2.0,
-    ut_kappa: float = 0.0,
-    margin_factor: float = 0.1,
-    require_all_valid: bool = True,
+    ut: UnscentedTransform,
     global_z_order: bool = True,
 ) -> tuple[Array, Array, Array, Array, Array | None]:
     """Non-differentiable CuTe GPU pinhole Unscented Transform projection."""
+    viewmats, Ks = cameras.viewmats, cameras.Ks
+    width, height = int(cameras.width), int(cameras.height)
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
@@ -473,13 +469,9 @@ def fully_fused_projection_ut_pinhole_cute(
             jnp.zeros(out_prefix, dtype=jnp.float32) if calc_compensations else None,
         )
 
-    D = 3.0
-    lam = ut_alpha * ut_alpha * (D + ut_kappa) - D
-    denom = D + lam
-    w0_m = lam / denom
-    w0_c = lam / denom + (1.0 - ut_alpha * ut_alpha + ut_beta)
-    wi = 1.0 / (2.0 * denom)
-    sqrt_d_lam = math.sqrt(denom)
+    w0_m, w0_c, wi, sqrt_d_lam = ut.weights()
+    margin_factor = float(ut.in_image_margin_factor)
+    require_all_valid = bool(ut.require_all_sigma_points_valid)
 
     has_op = opacities is not None
     op_arg = (
@@ -494,18 +486,18 @@ def fully_fused_projection_ut_pinhole_cute(
         n_total,
         C,
         N,
-        int(width),
-        int(height),
+        width,
+        height,
         float(eps2d),
         float(near_plane),
         float(far_plane),
         float(radius_clip),
-        float(w0_m),
-        float(w0_c),
-        float(wi),
-        float(sqrt_d_lam),
-        float(margin_factor),
-        bool(require_all_valid),
+        w0_m,
+        w0_c,
+        wi,
+        sqrt_d_lam,
+        margin_factor,
+        require_all_valid,
         has_op,
         bool(calc_compensations),
         bool(global_z_order),

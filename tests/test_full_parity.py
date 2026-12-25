@@ -16,44 +16,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import nnx
 
-from splatax._src.cameras import RollingShutterType
-from splatax._src.lidar import (
-    RowOffsetStructuredSpinningLidarModelParameters,
-    RowOffsetStructuredSpinningLidarModelParametersExt,
-    SpinningDirection,
-    compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
-    compute_tiling as compute_lidar_tiling,
-)
-from splatax._src.ops.intersection import (
-    encode_tile_offsets,
-    intersect_tiles,
-    intersect_tiles_lidar,
-    intersect_tiles_sparse,
-    sparse_tile_layout,
-)
-from splatax._src.ops.projection import (
-    project_3dgs,
-    project_3dgut,
-)
-from splatax._src.ops.queries import (
-    contributing_gaussian_ids,
-    contributing_gaussian_ids_sparse,
-    count_contributing_gaussians,
-    count_contributing_gaussians_sparse,
-    top_contributing_gaussian_ids,
-    top_contributing_gaussian_ids_sparse,
-)
-from splatax._src.ops.rasterization import rasterize_3dgs_sparse
-from splatax._src.rendering.gaussians_2d import rasterization_2dgs
-from splatax._src.rendering.gaussians_3d import rasterization
-from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
-from splatax._src.rendering.sh_codec import compress_sh3, decompress_sh3
-from splatax._src.scene.gaussian_scene import GaussianScene
-from splatax._src.scene.inference_scene import GaussianInferenceScene
-from splatax._src.scene.sh_compression import SHCompressionMode
+from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, inference, ops, render
+from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+from splatax.cameras import SpinningDirection, SpinningLidar
 from splatax.data import ColmapCamera
+from splatax.inference._sh_codec import compress_sh3, decompress_sh3
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -86,71 +54,44 @@ def _sample_scene(n: int = 48, width: int = 64, height: int = 64, seed: int = 0)
 
 
 # ---------------------------------------------------------------------------
-# 2. Bit-exact SH3 PACKED_32B / PACKED_16B codec & InferenceRenderer
+# 2. Compressed spherical harmonics of degree 3
 # ---------------------------------------------------------------------------
 
 
-def test_sh3_packed_32b_and_16b_codec_and_renderer():
+def test_sh3_codec_and_inference():
     n = 128
-    key = jax.random.PRNGKey(123)
-    k1, k2, k3, k4, k5 = jax.random.split(key, 5)
-    means = jax.random.uniform(k1, (n, 3), minval=-0.8, maxval=0.8)
-    quats = jax.random.normal(k2, (n, 4))
-    quats = quats / jnp.linalg.norm(quats, axis=-1, keepdims=True)
-    scales = jnp.log(jax.random.uniform(k3, (n, 3), minval=0.04, maxval=0.09))
-    opas_prob = jax.random.uniform(k4, (n,), minval=0.3, maxval=0.95)
-    opas_logit = jax.scipy.special.logit(opas_prob)
-    sh0 = jax.random.normal(k5, (n, 1, 3)) * 0.4
-    shN = jax.random.normal(jax.random.PRNGKey(99), (n, 15, 3)) * 0.08
-    sh_full = jnp.concatenate([sh0, shN], axis=1)
-
-    for mode, expected_bpg, max_dc_err in [
-        (SHCompressionMode.PACKED_32B, 32, 0.01),
-        (SHCompressionMode.PACKED_16B, 16, 0.03),
-    ]:
-        packed, scales_ycocg = compress_sh3(sh_full, opas_prob, mode)
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(123), 5)
+    opacities = jax.random.uniform(k4, (n,), minval=0.3, maxval=0.95)
+    gaussians = Gaussians(
+        means=jax.random.uniform(k1, (n, 3), minval=-0.8, maxval=0.8),
+        quats=jax.random.normal(k2, (n, 4)),
+        log_scales=jnp.log(jax.random.uniform(k3, (n, 3), minval=0.04, maxval=0.09)),
+        logit_opacities=jax.scipy.special.logit(opacities),
+        sh0=jax.random.normal(k5, (n, 1, 3)) * 0.4,
+        shN=jax.random.normal(jax.random.PRNGKey(99), (n, 15, 3)) * 0.08,
+    )
+    sh_full = jnp.concatenate([gaussians.sh0, gaussians.shN], axis=1)
+    for mode, bytes_per_gaussian, max_dc_err in (("32b", 32, 0.01), ("16b", 16, 0.03)):
+        packed, scales_ycocg = compress_sh3(sh_full, opacities, mode)
         assert packed.dtype == jnp.uint32
-        assert packed.nbytes == n * expected_bpg
+        assert packed.nbytes == n * bytes_per_gaussian
         recon = decompress_sh3(packed, scales_ycocg, mode)
         assert recon.shape == (n, 16, 3)
-        dc_err = float(jnp.max(jnp.abs(recon[:, 0, :] - sh_full[:, 0, :])))
-        assert dc_err < max_dc_err
+        assert jnp.max(jnp.abs(recon[:, 0] - sh_full[:, 0])) < max_dc_err
 
-    scene = GaussianScene.from_splats(
-        {
-            "means": nnx.Param(means),
-            "quats": nnx.Param(quats),
-            "scales": nnx.Param(scales),
-            "opacities": nnx.Param(opas_logit),
-            "sh0": nnx.Param(sh0),
-            "shN": nnx.Param(shN),
-        },
-        id="sh3_test",
-    )
-    vm = jnp.eye(4, dtype=jnp.float32).at[2, 3].set(3.2)
     K = jnp.array([[64.0, 0.0, 32.0], [0.0, 64.0, 32.0], [0.0, 0.0, 1.0]], dtype=jnp.float32)
-
-    ref_inf = GaussianInferenceScene.from_gaussian_scene(scene, id="ref", sh_compression="none")
-    ref_rend = GaussianInferenceRenderer(ref_inf)
-    ref_rgb = ref_rend.render(viewmat=vm, K=K, width=64, height=64, sh_degree=3).frame[0, ..., :3]
-    ref_rend.release()
-
-    for mode_str, min_psnr in (("32b", 40.0), ("16b", 25.0)):
-        inf = GaussianInferenceScene.from_gaussian_scene(
-            scene, id=mode_str, sh_compression=mode_str
-        )
-        rend = GaussianInferenceRenderer(inf)
-        assert rend._sh_compressed is not None
-        rgb = rend.render(viewmat=vm, K=K, width=64, height=64, sh_degree=3).frame[0, ..., :3]
-        mse = float(jnp.mean((ref_rgb.astype(jnp.float32) - rgb.astype(jnp.float32)) ** 2))
-        psnr = -10.0 * np.log10(max(mse, 1e-10))
-        assert psnr > min_psnr, f"SH3 {mode_str} PSNR too low: {psnr:.2f} dB"
-        rend.release()
-        assert rend._sh_compressed is None
+    camera = Cameras(jnp.eye(4).at[2, 3].set(3.2)[None], K[None], 64, 64)
+    images = {}
+    for mode in ("none", "32b", "16b"):
+        packed = inference.pack(gaussians, sh_compression=mode)
+        images[mode] = np.asarray(inference.render(packed, camera).rgbt[..., :3], np.float32)
+    for mode, min_psnr in (("32b", 40.0), ("16b", 25.0)):
+        mse = np.mean((images["none"] - images[mode]) ** 2)
+        assert -10.0 * np.log10(max(mse, 1e-10)) > min_psnr, mode
 
 
 # ---------------------------------------------------------------------------
-# 3. Multi-device distributed=True forward & backward parity
+# 3. Rendering on several devices: images and gradients
 # ---------------------------------------------------------------------------
 
 
@@ -158,62 +99,40 @@ def test_distributed_multidevice_forward_and_backward():
     script = """
 import jax
 import jax.numpy as jnp
-from splatax import rasterization
+from jax.sharding import Mesh, PartitionSpec as P
+from splatax import ActivatedGaussians, Cameras, RenderConfig, render
 
 assert len(jax.devices()) == 2
-key = jax.random.PRNGKey(0)
 N, C, W, H = 64, 4, 48, 48
-k1, k2, k3, k4, k5 = jax.random.split(key, 5)
-means = jax.random.uniform(k1, (N, 3), minval=-0.6, maxval=0.6)
-quats = jax.random.normal(k2, (N, 4))
-quats = quats / jnp.linalg.norm(quats, axis=-1, keepdims=True)
-scales = jax.random.uniform(k3, (N, 3), minval=0.04, maxval=0.10)
-opas = jax.random.uniform(k4, (N,), minval=0.35, maxval=0.95)
-colors = jax.random.uniform(k5, (N, 3), minval=0.1, maxval=0.95)
-vms = jnp.stack([jnp.eye(4, dtype=jnp.float32).at[0, 3].set(0.15 * (i - 1.5)).at[2, 3].set(3.2) for i in range(C)])
-Ks = jnp.broadcast_to(jnp.array([[48.0, 0.0, 24.0], [0.0, 48.0, 24.0], [0.0, 0.0, 1.0]], dtype=jnp.float32), (C, 3, 3))
-w_rgb = jax.random.normal(k1, (C, H, W, 3))
-w_alp = jax.random.normal(k2, (C, H, W, 1))
-
-def ref_fn(m, q, s, o, c):
-    rgb, alp, _ = rasterization(m, q, s, o, c, vms, Ks, W, H, packed=False, distributed=False)
-    return jnp.sum(rgb * w_rgb) + jnp.sum(alp * w_alp), (rgb, alp)
-
-(ref_loss, (ref_rgb, ref_alp)), ref_grads = jax.value_and_grad(
-    ref_fn, argnums=(0, 1, 2, 3, 4), has_aux=True
-)(means, quats, scales, opas, colors)
-
-def dist_step(m, q, s, o, c, vm, K, wr, wa):
-    def _loss(m_, q_, s_, o_, c_):
-        rgb, alp, _ = rasterization(
-            m_, q_, s_, o_, c_, vm, K, W, H,
-            packed=False, distributed=True, distributed_axis_name="dp",
-        )
-        return jnp.sum(rgb * wr) + jnp.sum(alp * wa), (rgb, alp)
-    (l, (rgb, alp)), grads = jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4), has_aux=True)(m, q, s, o, c)
-    return rgb, alp, grads
-
-m_sh = means.reshape(2, N // 2, 3)
-q_sh = quats.reshape(2, N // 2, 4)
-s_sh = scales.reshape(2, N // 2, 3)
-o_sh = opas.reshape(2, N // 2)
-c_sh = colors.reshape(2, N // 2, 3)
-vm_sh = vms.reshape(2, C // 2, 4, 4)
-K_sh = Ks.reshape(2, C // 2, 3, 3)
-wr_sh = w_rgb.reshape(2, C // 2, H, W, 3)
-wa_sh = w_alp.reshape(2, C // 2, H, W, 1)
-
-d_rgb, d_alp, d_grads = jax.pmap(dist_step, axis_name="dp")(
-    m_sh, q_sh, s_sh, o_sh, c_sh, vm_sh, K_sh, wr_sh, wa_sh
+k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(0), 5)
+gaussians = ActivatedGaussians(
+    means=jax.random.uniform(k1, (N, 3), minval=-0.6, maxval=0.6),
+    quats=jax.random.normal(k2, (N, 4)),
+    scales=jax.random.uniform(k3, (N, 3), minval=0.04, maxval=0.10),
+    opacities=jax.random.uniform(k4, (N,), minval=0.35, maxval=0.95),
 )
-d_rgb = d_rgb.reshape(C, H, W, 3)
-d_alp = d_alp.reshape(C, H, W, 1)
-assert float(jnp.max(jnp.abs(d_rgb - ref_rgb))) < 1e-5
-assert float(jnp.max(jnp.abs(d_alp - ref_alp))) < 1e-5
-for dg, rg in zip(d_grads, ref_grads):
-    dg_flat = dg.reshape(rg.shape)
-    rel = float(jnp.max(jnp.abs(dg_flat - rg)) / jnp.maximum(jnp.max(jnp.abs(rg)), 1.0))
-    assert rel < 1e-4, f"rel diff {rel}"
+colors = jax.random.uniform(k5, (N, 3), minval=0.1, maxval=0.95)
+viewmats = jnp.stack([jnp.eye(4).at[0, 3].set(0.15 * (i - 1.5)).at[2, 3].set(3.2) for i in range(C)])
+K = jnp.array([[48.0, 0.0, 24.0], [0.0, 48.0, 24.0], [0.0, 0.0, 1.0]])
+cameras = Cameras(viewmats, jnp.broadcast_to(K, (C, 3, 3)), W, H)
+weights = jax.random.normal(k1, (C, H, W, 3)), jax.random.normal(k2, (C, H, W, 1))
+
+def step(gaussians, colors, cameras, weights, axis=None):
+    def loss(gaussians, colors):
+        out = render(gaussians, cameras, RenderConfig(axis_name=axis), colors=colors)
+        total = jnp.sum(out.rgb * weights[0]) + jnp.sum(out.alpha * weights[1])
+        return total, (out.rgb, out.alpha)
+    return jax.grad(loss, argnums=(0, 1), has_aux=True)(gaussians, colors)
+
+args = gaussians, colors, cameras, weights
+want = step(*args)
+got = jax.jit(jax.shard_map(
+    lambda *a: step(*a, "dp"), mesh=Mesh(jax.devices(), ("dp",)), in_specs=P("dp"), out_specs=P("dp")
+))(*args)
+assert jnp.max(want[1][1]) > 0.5
+for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+    difference = float(jnp.max(jnp.abs(a - b)) / jnp.maximum(jnp.max(jnp.abs(b)), 1.0))
+    assert difference < 1e-4, difference
 print("DIST_OK")
 """
     env = os.environ.copy()
@@ -231,160 +150,69 @@ print("DIST_OK")
 
 
 # ---------------------------------------------------------------------------
-# 4. Full @jax.jit compilation across ALL pipelines (zero host NumPy)
+# 4. Everything runs inside jax.jit
 # ---------------------------------------------------------------------------
 
 
 def test_full_jit_all_pipelines():
     means, quats, scales, opas, colors, vm, K = _sample_scene(32, 48, 48)
+    gaussians, cameras = ActivatedGaussians(means, quats, scales, opas), Cameras(vm, K, 48, 48)
+
+    def loss(gaussians, colors, config):
+        out = render(gaussians, cameras, config, colors=colors)
+        images = out.rgb, out.alpha, out.depth, out.normals, out.distortion, out.median_depth
+        return sum(jnp.mean(image) for image in images if image is not None)
+
+    for config in (
+        RenderConfig(),
+        RenderConfig(
+            method="2dgs", depth="expected", normals=True, distortion=True, median_depth=True
+        ),
+        RenderConfig(method="3dgut", depth="expected", normals=True),
+    ):
+        value, grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1)), static_argnums=2)(
+            gaussians, colors, config
+        )
+        assert jnp.isfinite(value) and value != 0
+        assert all(jnp.all(jnp.isfinite(g)) and jnp.any(g) for g in jax.tree.leaves(grads))
+
+    pixels = jnp.array([[10, 12], [20, 25], [30, 31], [40, 42]], dtype=jnp.int32)
 
     @jax.jit
-    def jit_3dgs(m, q, s, o, c):
-        rgb, alp, _ = rasterization(m, q, s, o, c, vm, K, 48, 48, packed=False)
-        return jnp.mean(rgb) + jnp.mean(alp)
+    def queries(means, quats, scales, opacities, colors):
+        p = ops.project_3dgs(means, quats, scales, cameras)
+        subset = ops.PixelSubset.create(pixels, jnp.zeros(4, jnp.int32), 1, 48, 48)
+        out = []
+        for tiles in (
+            ops.intersect_tiles(p.means2d, p.radii, p.depths, 48, 48),
+            ops.intersect_tiles_sparse(p.means2d, p.radii, p.depths, subset),
+        ):
+            args = p.means2d, p.conics, opacities[None], tiles
+            out.append(ops.rasterize_3dgs(*args[:2], colors[None], *args[2:]))
+            out.append(ops.count_contributing(*args))
+            out.append(ops.contributing_gaussians(*args, max_per_pixel=8))
+            out.append(ops.top_contributing_gaussians(*args, 4))
+        return out
 
-    @jax.jit
-    def jit_2dgs(m, q, s, o, c):
-        rgb, alp, nor, _snor, dist, med, _ = rasterization_2dgs(
-            m, q, s, o, c, vm, K, 48, 48, packed=False, distloss=True, render_mode="RGB+ED"
-        )
-        return jnp.mean(rgb) + jnp.mean(alp) + jnp.mean(nor) + jnp.mean(dist) + jnp.mean(med)
+    dense, selected = jnp.split(jnp.arange(8), 2)
+    out = queries(means, quats, scales, opas, colors)
+    for i, j in zip(dense, selected, strict=True):
+        for a, b in zip(out[i], out[j], strict=True):
+            np.testing.assert_allclose(a[0, pixels[:, 0], pixels[:, 1]], b, atol=1e-5)
 
-    @jax.jit
-    def jit_eval3d(m, q, s, o, c):
-        rgb, alp, _ = rasterization(
-            m, q, s, o, c, vm, K, 48, 48, packed=False, with_ut=True, with_eval3d=True
-        )
-        return jnp.mean(rgb) + jnp.mean(alp)
-
-    for fn in (jit_3dgs, jit_2dgs, jit_eval3d):
-        val, grads = jax.jit(jax.value_and_grad(fn, argnums=(0, 1, 2, 3, 4)))(
-            means, quats, scales, opas, colors
-        )
-        assert jnp.isfinite(val)
-        assert all(bool(jnp.all(jnp.isfinite(g))) for g in grads)
-
-    # Sparse rendering & dense/sparse contributing queries under @jax.jit
-    pix_coords = jnp.array([[10, 12], [20, 25], [30, 31], [40, 42]], dtype=jnp.int32)
-    img_ids = jnp.zeros((4,), dtype=jnp.int32)
-
-    @jax.jit
-    def jit_sparse_and_queries(m, q, s, o, c):
-        radii, m2d, depths, conics, _ = project_3dgs(m, None, q, s, vm, K, 48, 48)
-        n_t, isect_ids, fids = intersect_tiles(m2d, radii, depths, 16, 3, 3)
-        offsets = encode_tile_offsets(isect_ids, 1, 3, 3)
-        del n_t
-        num_d, _ = count_contributing_gaussians(m2d, conics, o[None], 48, 48, 16, offsets, fids)
-        ids_d, w_d = contributing_gaussian_ids(
-            m2d, conics, o[None], 48, 48, 16, offsets, fids, num_d
-        )
-        top_d, topw_d = top_contributing_gaussian_ids(
-            m2d, conics, o[None], 48, 48, 16, offsets, fids, 4
-        )
-
-        active, tile_mask, tile_pix_mask, tile_pix_cs, pix_map = sparse_tile_layout(
-            pix_coords, img_ids, 1, 16, 3, 3
-        )
-        s_off, s_fids = intersect_tiles_sparse(m2d, radii, depths, tile_mask, active, 1, 16, 3, 3)
-        s_rgb, s_alp = rasterize_3dgs_sparse(
-            m2d,
-            conics,
-            c[None],
-            o[None],
-            img_ids,
-            active,
-            s_off,
-            s_fids,
-            tile_pix_mask,
-            tile_pix_cs,
-            pix_map,
-            48,
-            48,
-            16,
-            3,
-            3,
-        )
-        num_s, _ = count_contributing_gaussians_sparse(
-            m2d,
-            conics,
-            o[None],
-            active,
-            s_off,
-            s_fids,
-            tile_pix_mask,
-            tile_pix_cs,
-            pix_map,
-            48,
-            48,
-            16,
-            3,
-            3,
-        )
-        ids_s, _ = contributing_gaussian_ids_sparse(
-            m2d,
-            conics,
-            o[None],
-            active,
-            s_off,
-            s_fids,
-            tile_pix_mask,
-            tile_pix_cs,
-            pix_map,
-            num_s,
-            48,
-            48,
-            16,
-            3,
-            3,
-        )
-        top_s, _ = top_contributing_gaussian_ids_sparse(
-            m2d,
-            conics,
-            o[None],
-            active,
-            s_off,
-            s_fids,
-            tile_pix_mask,
-            tile_pix_cs,
-            pix_map,
-            4,
-            48,
-            48,
-            16,
-            3,
-            3,
-        )
-        return s_rgb, s_alp, num_d, ids_d, w_d, top_d, topw_d, num_s, ids_s, top_s
-
-    outs = jit_sparse_and_queries(means, quats, scales, opas, colors)
-    assert outs[0].shape == (4, 3)
-    assert outs[7].shape == (4,)
-
-    # LiDAR intersect_tiles_lidar under @jax.jit
-    n_rows, n_cols = 8, 16
-    lidar_base = RowOffsetStructuredSpinningLidarModelParameters(
-        row_elevations_rad=jnp.linspace(0.3, -0.3, n_rows, dtype=jnp.float32),
-        column_azimuths_rad=jnp.linspace(0.4, -0.4, n_cols, dtype=jnp.float32),
-        row_azimuth_offsets_rad=jnp.zeros((n_rows,), dtype=jnp.float32),
+    lidar = SpinningLidar.create(
+        row_elevations_rad=jnp.linspace(0.3, -0.3, 8, dtype=jnp.float32),
+        column_azimuths_rad=jnp.linspace(0.4, -0.4, 16, dtype=jnp.float32),
+        row_azimuth_offsets_rad=jnp.zeros((8,), dtype=jnp.float32),
         spinning_direction=SpinningDirection.CLOCKWISE,
-        spinning_frequency_hz=10.0,
     )
-    a2c = compute_lidar_angles_to_columns_map(lidar_base)
-    tiling = compute_lidar_tiling(lidar_base)
-    lidar_ext = RowOffsetStructuredSpinningLidarModelParametersExt(
-        params=lidar_base, angles_to_columns_map=a2c, tiling=tiling
+    tiles = jax.jit(lambda *a: ops.intersect_tiles(*a[:3], 16, 8, lidar=a[3]))(
+        jnp.zeros((1, 8, 2)),
+        jnp.full((1, 8, 2), 50, jnp.int32),
+        jnp.linspace(1.0, 5.0, 8)[None],
+        lidar,
     )
-
-    @jax.jit
-    def jit_lidar_isect(m2d_l, rad_l, dep_l):
-        return intersect_tiles_lidar(lidar_ext, m2d_l, rad_l, dep_l, sort=True)
-
-    m2d_l = jnp.zeros((1, 8, 2), dtype=jnp.float32)
-    rad_l = jnp.full((1, 8, 2), 0.05, dtype=jnp.float32)
-    dep_l = jnp.linspace(1.0, 5.0, 8, dtype=jnp.float32)[None]
-    nt_l, ids_l, fids_l = jit_lidar_isect(m2d_l, rad_l, dep_l)
-    assert nt_l.shape == (1, 8)
-    assert ids_l.shape == fids_l.shape
+    assert tiles.counts.shape == (1, 8) and jnp.all(tiles.counts > 0)
 
 
 # ---------------------------------------------------------------------------
@@ -499,26 +327,12 @@ def test_cute_eval3d_parity_fwd_bwd():
     )
 
     means, quats, scales, opas, colors, vm, K = _sample_scene(48, 64, 64, seed=19)
-    radii, m2d, depths, _, _ = project_3dgut(means, quats, scales, opas, vm, K, 64, 64)
-    _, isect_ids, fids = intersect_tiles(m2d, radii, depths, 16, 4, 4)
+    cameras = Cameras(vm, K, 64, 64)
+    p = ops.project_3dgut(means, quats, scales, cameras, opacities=opas)
+    _, isect_ids, fids = intersect_tiles(p.means2d, p.radii, p.depths, 16, 4, 4)
     offsets = encode_tile_offsets(isect_ids, 1, 4, 4)
     bg = jnp.array([[0.15, 0.25, 0.35]], dtype=jnp.float32)
-    ray_o, ray_d, ray_valid = _eval3d_rays(
-        vm,
-        K,
-        64,
-        64,
-        "pinhole",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        RollingShutterType.GLOBAL,
-        None,
-    )
+    ray_o, ray_d, ray_valid = _eval3d_rays(cameras)
 
     oj = _rasterize_to_pixels_eval3d_extra(
         means,
@@ -526,10 +340,7 @@ def test_cute_eval3d_parity_fwd_bwd():
         scales,
         colors[None],
         opas[None],
-        vm,
-        K,
-        64,
-        64,
+        cameras,
         16,
         offsets,
         fids,
@@ -570,10 +381,7 @@ def test_cute_eval3d_parity_fwd_bwd():
             s_,
             c_,
             o_,
-            vm,
-            K,
-            64,
-            64,
+            cameras,
             16,
             offsets,
             fids,
@@ -786,7 +594,7 @@ def test_examples_smoke(tmp_path: Path):
     from sample_inference import run_inference_demo
     from simple_trainer import Config as Train3DConfig, run_training
     from simple_trainer_2dgs import Config2DGS, run_training_2dgs
-    from simple_viewer import UnifiedViewerRenderer, _synthetic_splats
+    from simple_viewer import UnifiedViewerRenderer, _synthetic_gaussians
 
     bg = BilateralGrid(num=2, grid_X=4, grid_Y=4, grid_W=4)
     out = bg_slice(bg, jnp.ones((8, 8, 2)) * 0.5, jnp.ones((8, 8, 3)) * 0.3, jnp.array([0]))
@@ -804,7 +612,7 @@ def test_examples_smoke(tmp_path: Path):
     )
     assert m_inf["sh_bytes_per_gaussian"] <= 32.1
 
-    spl = _synthetic_splats(num_points=64)
+    gaussians = _synthetic_gaussians(num_points=64)
     cam = ColmapCamera(
         world_to_camera=np.eye(4, dtype=np.float32)
         + np.array([[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 3.2], [0, 0, 0, 0]], dtype=np.float32),
@@ -815,7 +623,7 @@ def test_examples_smoke(tmp_path: Path):
         width=48,
         height=48,
     )
-    assert UnifiedViewerRenderer(spl, mode="3dgs").render(cam).shape == (48, 48, 3)
+    assert UnifiedViewerRenderer(gaussians, mode="3dgs").render(cam).shape == (48, 48, 3)
 
     r3 = run_training(Train3DConfig(max_steps=2, use_bilateral_grid=True, log_every=2))
     r2 = run_training_2dgs(

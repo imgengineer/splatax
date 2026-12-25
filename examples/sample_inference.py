@@ -2,14 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Render a Gaussian scene from multiple viewpoints using Stage + GaussianInferenceRenderer.
+"""Render a Gaussian scene from multiple viewpoints with packed Gaussians.
 
-Demonstrates:
-1. Loading a PLY file, ``.npz`` checkpoint, or built-in synthetic test scene into
-   :class:`splatax.scene.GaussianScene` + :class:`splatax.stage.Stage`.
-2. Packing into :class:`splatax.GaussianInferenceScene` with SH3
-   compression modes (``"none"``, ``"32b"``, ``"16b"``) and rendering with
-   :class:`splatax.GaussianInferenceRenderer`.
+Loads a PLY file or an ``.npz`` file with the parameters, or makes up a scene, packs it with
+:func:`splatax.inference.pack` (spherical harmonics of degree 3 can be compressed to 32 or 16 bytes),
+and compares :func:`splatax.inference.render` with :func:`splatax.render`.
 
 Usage:
     uv run python examples/sample_inference.py --output_dir results/inference_demo
@@ -26,59 +23,40 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import nnx
 from PIL import Image
 
-from splatax._src.rendering.gaussians_3d import rasterization
-from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
-from splatax._src.scene.gaussian_scene import GaussianScene
-from splatax._src.scene.inference_scene import GaussianInferenceScene
-from splatax.io import load_ply_to_splats
+from splatax import Cameras, Gaussians, RenderConfig, inference, render
+from splatax.io import load_ply
 
 
-def _make_synthetic_scene(num_gaussians: int = 2000, sh_degree: int = 3, seed: int = 42):
+def _make_synthetic_scene(
+    num_gaussians: int = 2000, sh_degree: int = 3, seed: int = 42
+) -> Gaussians:
     """Build a colorful synthetic 3D Gaussian scene for zero-setup inference demos."""
-    key = jax.random.PRNGKey(seed)
-    k1, k2, k3, k4, k5 = jax.random.split(key, 5)
-    means = jax.random.uniform(k1, (num_gaussians, 3), minval=-1.2, maxval=1.2)
-    quats = jax.random.normal(k2, (num_gaussians, 4))
-    quats = quats / jnp.maximum(jnp.linalg.norm(quats, axis=-1, keepdims=True), 1e-12)
-    scales = jnp.log(jax.random.uniform(k3, (num_gaussians, 3), minval=0.02, maxval=0.08))
-    opacities = jax.scipy.special.logit(
-        jax.random.uniform(k4, (num_gaussians,), minval=0.3, maxval=0.95)
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(seed), 5)
+    return Gaussians(
+        means=jax.random.uniform(k1, (num_gaussians, 3), minval=-1.2, maxval=1.2),
+        quats=jax.random.normal(k2, (num_gaussians, 4)),
+        log_scales=jnp.log(jax.random.uniform(k3, (num_gaussians, 3), minval=0.02, maxval=0.08)),
+        logit_opacities=jax.scipy.special.logit(
+            jax.random.uniform(k4, (num_gaussians,), minval=0.3, maxval=0.95)
+        ),
+        sh0=jax.random.normal(k5, (num_gaussians, 1, 3)) * 0.5,
+        shN=jax.random.normal(k5, (num_gaussians, (sh_degree + 1) ** 2 - 1, 3)) * 0.1,
     )
-    num_bases = (sh_degree + 1) ** 2
-    sh0 = jax.random.normal(k5, (num_gaussians, 1, 3)) * 0.5
-    shN = jax.random.normal(k5, (num_gaussians, num_bases - 1, 3)) * 0.1
-
-    splats = {
-        "means": nnx.Param(means),
-        "quats": nnx.Param(quats),
-        "scales": nnx.Param(scales),
-        "opacities": nnx.Param(opacities),
-        "sh0": nnx.Param(sh0),
-        "shN": nnx.Param(shN),
-    }
-    return GaussianScene.from_splats(splats, id="synthetic_scene"), sh_degree
 
 
-def load_scene(ply_path: Path | None, ckpt_path: Path | None) -> tuple[GaussianScene, int]:
-    """Load a :class:`GaussianScene` from ``.ply``, ``.npz`` checkpoint, or synthetic fallback."""
+def load_gaussians(ply_path: Path | None, ckpt_path: Path | None) -> Gaussians:
+    """Load a PLY file or the parameters in an ``.npz`` file, or make up a scene."""
     if ply_path is not None:
-        raw = load_ply_to_splats(ply_path)
-    elif ckpt_path is not None:
-        data = np.load(ckpt_path)
-        raw = {k: jnp.asarray(data[k]) for k in data.files}
-    else:
+        return load_ply(ply_path)
+    if ckpt_path is None:
         return _make_synthetic_scene()
-
-    splats = {k: nnx.Param(jnp.asarray(v, dtype=jnp.float32)) for k, v in raw.items()}
-    sh_degree = 0
-    if "shN" in raw:
-        sh_degree = math.isqrt(int(raw["shN"].shape[1]) + 1) - 1
-    elif "colors" in raw and raw["colors"].ndim == 3:
-        sh_degree = math.isqrt(int(raw["colors"].shape[1])) - 1
-    return GaussianScene.from_splats(splats, id="loaded_scene"), sh_degree
+    data = {k: jnp.asarray(v, dtype=jnp.float32) for k, v in np.load(ckpt_path).items()}
+    if "colors" in data:  # all spherical harmonics in one array
+        data["sh0"], data["shN"] = data["colors"][:, :1], data["colors"][:, 1:]
+    names = ("means", "quats", "scales", "opacities", "sh0", "shN")
+    return Gaussians(*(data[name] for name in names))
 
 
 def _orbit_cameras(num_views: int, width: int, height: int, radius: float = 4.0):
@@ -103,32 +81,8 @@ def _orbit_cameras(num_views: int, width: int, height: int, radius: float = 4.0)
         c2w[:3, 2] = forward
         c2w[:3, 3] = eye
         viewmat = jnp.asarray(np.linalg.inv(c2w), dtype=jnp.float32)
-        cams.append((f"orbit_{i:02d}", viewmat, K))
+        cams.append((f"orbit_{i:02d}", Cameras(viewmat[None], K[None], width, height)))
     return cams
-
-
-def _render(*, splats, viewmat, K, width, height, sh_degree):
-    means = splats["means"].get_value()
-    quats = splats["quats"].get_value()
-    scales = jnp.exp(splats["scales"].get_value())
-    opacities = jax.nn.sigmoid(splats["opacities"].get_value())
-    if "colors" in splats:
-        colors = splats["colors"].get_value()
-    else:
-        colors = jnp.concatenate([splats["sh0"].get_value(), splats["shN"].get_value()], axis=1)
-    return rasterization(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        colors=colors,
-        viewmats=viewmat[None],
-        Ks=K[None],
-        width=width,
-        height=height,
-        sh_degree=sh_degree,
-        packed=False,
-    )
 
 
 def run_inference_demo(
@@ -140,25 +94,20 @@ def run_inference_demo(
     num_views: int = 4,
     sh_compression: str = "32b",
 ) -> dict[str, float]:
-    """Run the GaussianInferenceRenderer demo and return quality/speed metrics."""
-    scene, sh_degree = load_scene(ply, ckpt)
-
-    inf_scene = GaussianInferenceScene.from_gaussian_scene(
-        scene,
-        id="inference_scene",
+    """Render the scene with full and with reduced precision and return quality/speed metrics."""
+    gaussians = load_gaussians(ply, ckpt)
+    n, sh_degree = gaussians.num_gaussians, min(gaussians.sh_degree, 3)
+    packed = inference.pack(
+        gaussians,
+        sh_degree=sh_degree,
         sh_compression=sh_compression if sh_degree == 3 else "none",
     )
-    renderer = GaussianInferenceRenderer(inf_scene)
-
-    sh_bytes = (
-        int(renderer._sh_compressed[0].nbytes + renderer._sh_compressed[1].nbytes)
-        if renderer._sh_compressed is not None
-        else int(inf_scene.colors_packed.nbytes)
-    )
+    sh_bytes = packed.colors.nbytes
+    if packed.sh_scales is not None:
+        sh_bytes += packed.sh_scales.nbytes
     print(
-        f"Loaded {scene.num_gaussians()} Gaussians (sh_degree={sh_degree}, "
-        f"sh_compression={inf_scene.sh_compression_mode.value}, "
-        f"SH payload={sh_bytes / max(scene.num_gaussians(), 1):.1f} B/Gaussian)"
+        f"Loaded {n} Gaussians (sh_degree={sh_degree}, sh_compression={packed.sh_compression}, "
+        f"SH payload={sh_bytes / max(n, 1):.1f} B/Gaussian)"
     )
 
     cams = _orbit_cameras(num_views, width, height)
@@ -167,25 +116,11 @@ def run_inference_demo(
 
     psnrs: list[float] = []
     t0 = time.perf_counter()
-    for name, viewmat, K in cams:
-        ref_rgb, _ref_alpha, _ = _render(
-            splats=scene.splats,
-            viewmat=viewmat,
-            K=K,
-            width=width,
-            height=height,
-            sh_degree=sh_degree,
-        )
-        ret = renderer.render(
-            viewmat=viewmat,
-            K=K,
-            width=width,
-            height=height,
-            sh_degree=sh_degree,
-        )
-        rgbt = ret.frame[0].astype(jnp.float32)
+    for name, cameras in cams:
+        reference = render(gaussians, cameras, RenderConfig(sh_degree=sh_degree)).rgb[0]
+        rgbt = inference.render(packed, cameras).rgbt[0].astype(jnp.float32)
         inf_rgb = rgbt[..., :3]
-        mse = float(jnp.mean((jnp.clip(ref_rgb[0], 0.0, 1.0) - jnp.clip(inf_rgb, 0.0, 1.0)) ** 2))
+        mse = float(jnp.mean((jnp.clip(reference, 0.0, 1.0) - jnp.clip(inf_rgb, 0.0, 1.0)) ** 2))
         psnr = -10.0 * math.log10(max(mse, 1e-10))
         psnrs.append(psnr)
 
@@ -196,21 +131,17 @@ def run_inference_demo(
             Image.fromarray(alpha_u8).save(output_dir / f"{name}_alpha.png")
 
     elapsed = time.perf_counter() - t0
-    renderer.release()
     mean_psnr = float(np.mean(psnrs)) if psnrs else 0.0
-    print(
-        f"Rendered {num_views} views in {elapsed:.3f}s | "
-        f"Mean PSNR vs FP32 Stage: {mean_psnr:.2f} dB"
-    )
+    print(f"Rendered {num_views} views in {elapsed:.3f}s | Mean PSNR vs FP32: {mean_psnr:.2f} dB")
     return {
         "mean_psnr": mean_psnr,
         "elapsed_s": elapsed,
-        "sh_bytes_per_gaussian": sh_bytes / max(scene.num_gaussians(), 1),
+        "sh_bytes_per_gaussian": sh_bytes / max(n, 1),
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Render a scene with Stage & InferenceRenderer.")
+    parser = argparse.ArgumentParser(description="Render a scene with packed Gaussians.")
     parser.add_argument("--ply", type=Path, default=None, help="Path to Gaussian .ply file")
     parser.add_argument("--ckpt", type=Path, default=None, help="Path to .npz checkpoint")
     parser.add_argument("--output_dir", type=Path, default=Path("results/inference"))

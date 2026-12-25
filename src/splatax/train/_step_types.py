@@ -11,6 +11,8 @@ import numpy as np
 import optax
 from jax import Array
 
+from .._src.cameras import Cameras
+
 
 class StepSpec(NamedTuple):
     """Hashable, static configuration of one compiled step."""
@@ -29,7 +31,6 @@ class StepSpec(NamedTuple):
     use_2d_geometry: bool = False
     dynamic_sh_degree: bool = False
     shn_moment_mode: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32"
-    camera_model: str = "pinhole"
     has_aux: bool = False
     depth_samples: int = 0
     tile_sampling: bool = False
@@ -37,13 +38,10 @@ class StepSpec(NamedTuple):
 
 
 class TrainBatch(NamedTuple):
-    viewmats: Array
-    Ks: Array
+    cameras: Cameras
     target_rgb: Array
     image_ids: Array | None = None
     camera_ids: Array | None = None
-    radial_coeffs: Array | None = None
-    tangential_coeffs: Array | None = None
     depth_points: Array | None = None
     depth_values: Array | None = None
     mask: Array | None = None
@@ -53,8 +51,7 @@ class LossInputs(NamedTuple):
     """Trainable values and gradient carriers for the unfused loss."""
 
     params: dict[str, Array]
-    means2d: Array | None
-    gradient_2dgs: Array | None
+    means2d: Array
     pose_embeds: Array | None
     post_params: Any
 
