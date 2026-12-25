@@ -17,6 +17,12 @@ from jax._src import core as _jax_core
 # (~500-1600 elements), inflating compile time by hundreds of milliseconds per call.
 _FIXED_SUM_BARRIER_STRIDE = 3
 
+# Compiler options for results that do not depend on the load of the GPU. While XLA compiles, it
+# times its implementations of small sums and matrix products and keeps the fastest, but they round
+# differently. The second option also gives scatters a fixed order.
+NO_AUTOTUNING = {"xla_gpu_autotune_level": 0}
+REPRODUCIBLE = {"xla_gpu_deterministic_ops": True}
+
 
 def _fixed_order_sum_impl(x: Array, axis: int) -> Array:
     depth = 0

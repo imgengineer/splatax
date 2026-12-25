@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from .._src.numerics import _quat_to_rotmat
+from .._src.numerics import NO_AUTOTUNING, _quat_to_rotmat
 from ..gaussians import Gaussians
 from ._ops_common import (
     KeySequence,
@@ -538,7 +538,7 @@ def _inject_noise_means(
     return means + delta
 
 
-@functools.partial(jax.jit, static_argnames=("t", "k"))
+@functools.partial(jax.jit, static_argnames=("t", "k"), compiler_options=NO_AUTOTUNING)
 def _inject_noise_means_bucket_jit(
     means: Array,
     log_scales: Array,

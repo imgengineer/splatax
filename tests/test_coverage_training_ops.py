@@ -21,6 +21,7 @@ from PIL import Image
 from _training import record_compiled_steps, run_steps, small_scene
 from splatax import Cameras, Gaussians, RenderConfig, io, render
 from splatax._src import backend
+from splatax.cameras import ShutterType, SpinningDirection, SpinningLidar
 from splatax.data import ColmapCamera, Frame
 from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.losses import fused_l1_ssim_loss
@@ -33,7 +34,6 @@ from splatax.train import (
     TrainConfig,
     _checkpoint,
     _loop,
-    _state,
     _step,
     create_state,
     train_and_evaluate,
@@ -203,19 +203,10 @@ def test_correction_modules():
     assert float(ppisp.regularization_loss()) == 0.0
 
 
-def test_settings_in_checkpoints_and_xla_flags(monkeypatch):
+def test_settings_in_checkpoints():
     values = {"path": Path("a/b"), "int": np.int32(3), "float": np.float32(1.5)}
     encoded = json.dumps(values, default=_checkpoint._to_json)
     assert json.loads(encoded) == {"path": "a/b", "int": 3, "float": 1.5}
-
-    for flags, expected in (
-        ("--foo=bar --xla_gpu_deterministic_ops=true", True),
-        ("--xla_gpu_deterministic_ops", True),
-        ("--xla_gpu_deterministic_ops=true --xla_gpu_deterministic_ops=0", False),
-        ("", False),
-    ):
-        monkeypatch.setenv("XLA_FLAGS", flags)
-        assert _state._xla_deterministic_ops_enabled() is expected
 
 
 @pytest.mark.parametrize("has_aux", [False, True])
@@ -373,6 +364,31 @@ def test_training_with_a_fisheye_camera(tmp_path: Path):
     state, _ = train_and_evaluate([_fisheye_frame(tmp_path)], points, jnp.full((4, 3), 0.5), config)
     assert state.step == 2 and jnp.all(jnp.isfinite(state.gaussians.means))
     assert jnp.any(state.exp_avg.sh0 != 0.0)
+
+
+@pytest.mark.parametrize("kind", ["rolling shutter", "lidar"])
+def test_training_step_with_other_sensors(kind):
+    gaussians, batch = small_scene(sh_degree=0)
+    if kind == "lidar":
+        lidar = SpinningLidar.create(
+            row_elevations_rad=jnp.linspace(0.3, -0.3, 8),
+            column_azimuths_rad=jnp.linspace(0.3, -0.3, 16),
+            row_azimuth_offsets_rad=jnp.zeros(8),
+            spinning_direction=SpinningDirection.CLOCKWISE,
+        )
+        # Its x axis, the middle of the scan, is the z axis of the scene.
+        viewmat = jnp.array([[0.0, 0, 1, 0], [-1, 0, 0, 0], [0, -1, 0, 0], [0, 0, 0, 1]])
+        cameras = Cameras.from_lidar(viewmat[None], lidar)
+    else:
+        cameras = batch.cameras.replace(
+            shutter=ShutterType.ROLLING_TOP_TO_BOTTOM,
+            viewmats_end=batch.cameras.viewmats.at[:, 0, 3].add(0.1),
+        )
+    moved = gaussians.replace(means=gaussians.means + 0.02)
+    target = render(moved, cameras, RenderConfig(method="3dgut")).rgb
+    config = TrainConfig(method="3dgut", strategy=MCMCStrategy(), sh_degree=0)
+    _, losses = run_steps(create_state(gaussians, config), Batch(cameras, target), range(8))
+    assert losses[-1] < 0.8 * losses[0]
 
 
 # ---------------------------------------------------------------------------

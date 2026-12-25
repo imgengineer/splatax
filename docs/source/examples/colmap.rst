@@ -45,7 +45,7 @@
 
 指定 ``--checkpoint-dir`` 后，会在 ``--save-steps``\ （默认 ``7000``）列出的步数之后以及最后一步之后保存检查点。续训时重复原命令并加上 ``--resume-from results/garden/ckpts/step_007000``。若 ``--normalize`` 与原命令不一致，续训会报错，因为此时相机与高斯不在同一坐标系。
 
-使用 ``--deterministic``\ （``examples/simple_trainer.py`` 同样支持）时，在相同数据上的两次训练输出逐位相同的高斯参数，代价是每个训练步的 GPU 时间增加（RTX 5090 上 30 万个高斯、1280×720 时约 29%）。该选项支持 3DGS 训练，包括 ``--pose-opt`` 与 ``--post-processing ppisp``；``--post-processing bilateral_grid`` 暂不支持，``--depth-loss`` 还需设置 ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``。适用范围见 :ref:`deterministic-gradients`。
+使用 ``--deterministic``\ （``examples/simple_trainer.py`` 同样支持）时，在相同数据上的两次训练输出逐位相同的高斯参数，代价是每个训练步的 GPU 时间增加（RTX 5090 上 30 万个高斯、1280×720 时约 29%）。该选项支持 3DGS 训练，包括 ``--pose-opt``、``--post-processing ppisp`` 与 ``--depth-loss``；``--post-processing bilateral_grid`` 暂不支持。适用范围见 :ref:`deterministic-gradients`。
 
 自己的训练循环：``examples/simple_trainer.py``
 ----------------------------------------------

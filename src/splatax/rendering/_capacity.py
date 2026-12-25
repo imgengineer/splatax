@@ -15,13 +15,16 @@ import jax.numpy as jnp
 
 from .._src.backend import get_backend
 from .._src.kernel_utils import _check_isects
+from .._src.numerics import REPRODUCIBLE
 from ._config import RenderConfig
 
 _capacities: dict[Hashable, int] = {}
 
 
 @functools.cache
-def _compiled(render: Callable[..., Any], count: bool = False) -> Callable[..., Any]:
+def _compiled(
+    render: Callable[..., Any], *, count: bool = False, deterministic: bool = False
+) -> Callable[..., Any]:
     """``render``, or with ``count`` only its number of pairs, whose program contains no more."""
 
     def call(inputs: Any, config: RenderConfig, static: tuple[Hashable, ...], backend: str) -> Any:
@@ -30,7 +33,8 @@ def _compiled(render: Callable[..., Any], count: bool = False) -> Callable[..., 
         return out.required_intersections if count else out
 
     call.__name__ = "count" if count else "render"
-    return jax.jit(call, static_argnums=(1, 2, 3))
+    options = REPRODUCIBLE if deterministic else None
+    return jax.jit(call, static_argnums=(1, 2, 3), compiler_options=options)
 
 
 def _round_up(required: int) -> int:
@@ -55,13 +59,14 @@ def render_compiled(
         config: Settings, whose ``max_intersections`` is replaced if it is ``None``.
         static: Further static arguments of ``render``.
     """
-    # Values under differentiation alone are known, and stop_gradient gives access to them.
+    # Values under differentiation alone are known, and stop_gradient gives access to them. Inside
+    # jax.jit, it returns tracers even for constants.
     known = jax.lax.stop_gradient(inputs)
     leaves, treedef = jax.tree.flatten(known)
     if any(isinstance(leaf, jax.core.Tracer) for leaf in leaves):
         return render(inputs, config, *static)
     backend = get_backend()
-    compiled = _compiled(render)
+    compiled = _compiled(render, deterministic=config.deterministic)
     if config.max_intersections is not None:
         return compiled(inputs, config, static, backend)
 
@@ -71,8 +76,6 @@ def render_compiled(
     if capacity is None:
         one_pair = dataclasses.replace(config, max_intersections=1)
         required = _compiled(render, count=True)(known, one_pair, static, backend)
-        if isinstance(required, jax.core.Tracer):  # Known inputs inside an enclosing jax.jit.
-            return render(inputs, config, *static)
         capacity = _round_up(int(required))
     while True:
         enough = dataclasses.replace(config, max_intersections=capacity)

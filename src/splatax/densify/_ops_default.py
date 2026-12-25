@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from .._src.numerics import NO_AUTOTUNING
 from ..gaussians import Gaussians
 from ._ops_common import (
     PaddedChange,
@@ -288,7 +289,9 @@ def _gpu_default_refine_code(
     return code.astype(jnp.uint8), jnp.stack([n_dupli, n_split, n_prune])
 
 
-@functools.partial(jax.jit, static_argnames=("next_cap", "revised_opacity"))
+@functools.partial(
+    jax.jit, static_argnames=("next_cap", "revised_opacity"), compiler_options=NO_AUTOTUNING
+)
 def _gpu_default_refine_layout(
     code: Array,
     means: Array,

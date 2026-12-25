@@ -89,12 +89,10 @@ after, on an idle GPU:
 
 - the compiled programs. If a refactoring changes neither the optimized HLO nor the kernels, no
   measurement is necessary.
+- the PLY file of a short training with ``--deterministic``, of which a refactoring should not change
+  a single bit,
 - ``examples/benchmarks/bench_throughput.py``, see :ref:`profiling`,
 - ``examples/benchmarks/eval_m360.py`` for training time, peak memory and quality.
-
-XLA picks some GPU algorithms by timing them, so two compilations of the same program can round
-differently. ``XLA_FLAGS=--xla_gpu_autotune_level=0`` turns this off for comparisons of training runs
-with ``deterministic=True``.
 
 Supported Platforms & Licensing Transparency
 --------------------------------------------

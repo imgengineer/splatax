@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import os
 import warnings
 from collections.abc import Mapping
 from typing import Any, NamedTuple
@@ -204,22 +203,16 @@ def _initial_aux(config: TrainConfig, num_views: int, num_cameras: int) -> AuxSt
 def _check_platform(config: TrainConfig) -> None:
     """Raise or warn if ``config`` asks for something that this computer cannot do."""
     if config.deterministic:
-        # The bilateral grid, 2DGS and 3DGUT still accumulate gradients with float atomics or
-        # scatter-adds. The depth loss samples the rendered depth bilinearly, whose backward pass
-        # is an XLA scatter-add: reproducible on the CPU or with XLA's deterministic operations.
-        depth_ok = jax.default_backend() == "cpu" or _xla_deterministic_ops_enabled()
+        # The bilateral grid, 2DGS and 3DGUT still accumulate gradients with float atomics.
         unsupported = []
         if config.method != "3dgs":
             unsupported.append(f"method={config.method!r}")
         if config.post_processing == "bilateral_grid":
             unsupported.append("post_processing='bilateral_grid'")
-        if config.depth_loss and not depth_ok:
-            unsupported.append("depth_loss without XLA_FLAGS=--xla_gpu_deterministic_ops=true")
         if unsupported:
             raise ValueError(
                 "deterministic=True supports method='3dgs' without post_processing="
-                "'bilateral_grid'; on the GPU, depth_loss also needs "
-                f"XLA_FLAGS=--xla_gpu_deterministic_ops=true; got {', '.join(unsupported)}"
+                f"'bilateral_grid'; got {', '.join(unsupported)}"
             )
     if config.shn_active_ratio < 1.0 and not use_pallas(jnp.float32):
         warnings.warn(
@@ -235,19 +228,6 @@ def _check_platform(config: TrainConfig) -> None:
             UserWarning,
             stacklevel=3,
         )
-
-
-def _xla_deterministic_ops_enabled() -> bool:
-    """Whether ``XLA_FLAGS`` turns on ``--xla_gpu_deterministic_ops`` (the last setting wins).
-
-    XLA reads the variable when JAX initializes its GPU backend, so it must be set before that.
-    """
-    enabled = False
-    for token in os.environ.get("XLA_FLAGS", "").split():
-        name, _, value = token.partition("=")
-        if name == "--xla_gpu_deterministic_ops":
-            enabled = value.lower() in ("", "true", "1")
-    return enabled
 
 
 def create_state(

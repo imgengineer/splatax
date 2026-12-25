@@ -378,7 +378,11 @@ def make_train_step(cfg: Config, strategy: DefaultStrategy | MCMCStrategy, scene
             loss += cfg.scale_reg * jnp.sum(gaussians.scales) / (3 * n)
         return loss, (rgb, out)
 
-    @functools.partial(jax.jit, static_argnames="config", donate_argnames="state")
+    options = {"xla_gpu_deterministic_ops": True} if cfg.deterministic else None
+
+    @functools.partial(
+        jax.jit, static_argnames="config", donate_argnames="state", compiler_options=options
+    )
     def train_step(
         state: State, view: View, n: int, step: int, key: Array, *, config: RenderConfig
     ) -> tuple[State, Metrics]:

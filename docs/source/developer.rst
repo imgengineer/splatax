@@ -67,10 +67,9 @@
 编译好的训练步是一个程序，其中投影、光栅化、损失与优化器的核函数共用数据。改动不应使它变慢。请在空闲的 GPU 上比较改动前后的：
 
 - 编译出的程序。如果重构既没有改变优化后的 HLO，也没有改变核函数，就不需要测量。
+- 用 ``--deterministic`` 做一次短训练得到的 PLY 文件。重构不应改变其中任何一位，
 - ``examples/benchmarks/bench_throughput.py``，见 :ref:`profiling`，
 - ``examples/benchmarks/eval_m360.py``：训练耗时、显存峰值与画质。
-
-XLA 会通过实测耗时选择部分 GPU 算法，因此同一个程序两次编译的舍入结果可能不同。对比 ``deterministic=True`` 的训练时，用 ``XLA_FLAGS=--xla_gpu_autotune_level=0`` 关闭这一行为。
 
 支持的平台与许可证
 ------------------

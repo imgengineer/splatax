@@ -238,12 +238,28 @@ about 29% to a training step with 300,000 Gaussians at 1280×720 (1.14 ms to 1.4
 Garden of Mip-NeRF 360 for 30k steps takes 172.8 s instead of 89.3 s.
 
 :class:`splatax.train.TrainConfig` exposes the mode as ``deterministic=True``. Training with
-it covers camera pose optimization (``pose_opt``), the PPISP color correction, ``absgrad`` and steps
-with several cameras. Camera gradients and fused L1+SSIM loss values are summed in a fixed order in
-either mode. The bilateral grid (``post_processing="bilateral_grid"``) is not supported yet. On the
-GPU, the depth loss (``depth_loss``) additionally requires
-``XLA_FLAGS=--xla_gpu_deterministic_ops=true``, set before JAX starts, because its backward pass is
-an XLA scatter-add.
+it covers camera pose optimization (``pose_opt``), the PPISP color correction, the depth loss
+(``depth_loss``), ``absgrad`` and steps with several cameras. Camera gradients and fused L1+SSIM loss
+values are summed in a fixed order in either mode. The bilateral grid
+(``post_processing="bilateral_grid"``) is not supported yet.
+
+Two habits of XLA also make runs on a GPU differ. The backward pass of an array lookup such as
+``x[index]`` adds in random order, and while XLA compiles, it times several implementations of small
+sums and matrix products and keeps the fastest, although they round differently. The option
+``xla_gpu_deterministic_ops`` turns both off. ``train_step``, and ``render`` outside ``jax.jit``, use
+it in this mode. Pass it to ``jax.jit`` for functions of your own:
+
+.. code-block:: python
+
+   config = RenderConfig(sh_degree=3, deterministic=True)
+
+   def loss(gaussians, cameras, target):
+       return jnp.mean(jnp.abs(render(gaussians, cameras, config).rgb - target))
+
+   gradient = jax.jit(jax.grad(loss), compiler_options={"xla_gpu_deterministic_ops": True})
+
+JAX accepts such options only for the outermost ``jax.jit``. ``nnx.jit`` has no argument for them. Set
+``XLA_FLAGS=--xla_gpu_deterministic_ops=true`` before JAX starts there.
 
 Bitwise reproducibility presumes the same code, the same compiled program and the same GPU
 model: another version of ``splatax``, JAX or XLA can change the order of floating-point

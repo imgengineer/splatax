@@ -192,7 +192,20 @@
 
 对 C 个通道，该模式在每个瓦片-高斯相交对上额外占用 (8 + C) × 4 字节显存，RGB 时为 44 字节；``absgrad=True`` 时再增加 8 字节。在 RTX 5090 上以 1280×720 分辨率训练 30 万个高斯时，该模式使每个训练步的耗时增加约 29%（由 1.14 ms 增至 1.47 ms）。将 Mip-NeRF 360 的 ``garden`` 场景训练 30k 步，耗时由 89.3 s 增至 172.8 s。
 
-:class:`splatax.train.TrainConfig` 以 ``deterministic=True`` 提供该模式。训练时该模式覆盖相机位姿优化（``pose_opt``）、PPISP 色彩校正、``absgrad`` 以及每步多个相机的训练；相机梯度与融合 L1+SSIM 损失值在两种模式下均按固定顺序求和。双边网格（``post_processing="bilateral_grid"``）暂不支持。在 GPU 上，深度损失（``depth_loss``）的反向传播是 XLA scatter-add，因此还需在 JAX 启动前设置 ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``。
+:class:`splatax.train.TrainConfig` 以 ``deterministic=True`` 提供该模式。训练时该模式覆盖相机位姿优化（``pose_opt``）、PPISP 色彩校正、深度损失（``depth_loss``）、``absgrad`` 以及每步多个相机的训练；相机梯度与融合 L1+SSIM 损失值在两种模式下均按固定顺序求和。双边网格（``post_processing="bilateral_grid"``）暂不支持。
+
+在 GPU 上，XLA 还有两种做法会使各次运行的结果不同：``x[index]`` 这类数组查找的反向传播以随机顺序累加；编译时，XLA 对小规模的求和与矩阵乘法的几种实现计时，保留最快的一种，而它们的舍入不同。选项 ``xla_gpu_deterministic_ops`` 会关闭这两种做法。在该模式下，``train_step`` 以及在 ``jax.jit`` 之外调用的 ``render`` 都使用该选项。编译自己的函数时，请把它传给 ``jax.jit``：
+
+.. code-block:: python
+
+   config = RenderConfig(sh_degree=3, deterministic=True)
+
+   def loss(gaussians, cameras, target):
+       return jnp.mean(jnp.abs(render(gaussians, cameras, config).rgb - target))
+
+   gradient = jax.jit(jax.grad(loss), compiler_options={"xla_gpu_deterministic_ops": True})
+
+JAX 只接受最外层 ``jax.jit`` 的编译选项。``nnx.jit`` 没有对应的参数，此时请在 JAX 启动前设置 ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``。
 
 逐位复现以相同的代码、相同的编译结果与相同型号的 GPU 为前提：``splatax``、JAX 或 XLA 的版本不同，可能改变程序其他部分的浮点运算顺序。
 

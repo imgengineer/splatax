@@ -13,6 +13,7 @@ import jax.numpy as jnp
 from jax import Array
 
 from .._src.cameras import Cameras
+from .._src.numerics import NO_AUTOTUNING
 from ._config import TrainConfig
 
 
@@ -100,7 +101,7 @@ def prepared(batch: Batch, config: TrainConfig, step: int) -> Batch:
     return Batch(cameras, rgb, image_ids, camera_ids, points, values, mask)
 
 
-@functools.partial(jax.jit, static_argnums=2)
+@functools.partial(jax.jit, static_argnums=2, compiler_options=NO_AUTOTUNING)
 def _downsample(rgb: Array, Ks: Array, factor: int) -> tuple[Array, Array]:
     """Average blocks of ``factor`` times ``factor`` pixels, and adapt the intrinsics."""
     cameras, height, width = rgb.shape[0], rgb.shape[1] // factor, rgb.shape[2] // factor

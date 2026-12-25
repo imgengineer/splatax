@@ -7,10 +7,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import os
-import subprocess
-import sys
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -21,12 +17,13 @@ import splatax._src.ops as ops
 from _training import run_steps, state_arrays
 from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, render
 from splatax._src.backend import use_pallas
-from splatax._src.numerics import _take_fixed_order
+from splatax._src.numerics import REPRODUCIBLE, _take_fixed_order
 from splatax._src.ops.projection import project_3dgs
 from splatax._src.ops.rasterization import rasterize_3dgs
 from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.losses import fused_l1_ssim_loss
-from splatax.train import Batch, TrainConfig, create_state
+from splatax.rendering import _capacity
+from splatax.train import Batch, TrainConfig, _step, create_state
 
 requires_pallas = pytest.mark.skipif(
     not use_pallas(jnp.float32), reason="deterministic GPU backward is Pallas-only"
@@ -229,7 +226,7 @@ def test_take_fixed_order_matches_gather():
     np.testing.assert_allclose(grad, grad_ref, rtol=1e-6, atol=1e-6)
 
 
-def test_deterministic_rejects_unsupported_configurations(monkeypatch: pytest.MonkeyPatch):
+def test_deterministic_rejects_unsupported_configurations():
     """Paths that still accumulate gradients atomically raise instead of running silently."""
     *params, viewmat, K = _scene(64, 32, 32, 2)
     scene = _gaussians(*params), Cameras(viewmat, K, 32, 32)
@@ -247,19 +244,10 @@ def test_deterministic_rejects_unsupported_configurations(monkeypatch: pytest.Mo
     make(strategy=DefaultStrategy(absgrad=True))
     make(pose_opt=True)
     make(post_processing="ppisp")
-    # The depth loss needs XLA's deterministic scatter on GPU (XLA reads the flag at startup;
-    # `create_state` only checks that it is set).
-    monkeypatch.setenv("XLA_FLAGS", "--xla_gpu_deterministic_ops=true")
     make(depth_loss=True)
-    monkeypatch.delenv("XLA_FLAGS")
-    if jax.default_backend() == "cpu":
-        make(depth_loss=True)
-    else:
-        with pytest.raises(ValueError, match="xla_gpu_deterministic_ops"):
-            make(depth_loss=True)
 
 
-def _train_twice(options: dict, steps: int = 12, depth: bool = False, cams: int = 1):
+def _train_twice(options: dict, steps: int = 12, cams: int = 1):
     """Train twice for ``steps`` steps; return the final arrays of both runs.
 
     Each step renders ``cams`` images of one physical camera from nearby positions.
@@ -273,7 +261,7 @@ def _train_twice(options: dict, steps: int = 12, depth: bool = False, cams: int 
     K = jnp.tile(jnp.array([[64.0, 0.0, 24.0], [0.0, 64.0, 24.0], [0.0, 0.0, 1.0]]), (cams, 1, 1))
     tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(cams, 48, 48, 3)), jnp.float32)
     batch = Batch(Cameras(vm, K, 48, 48), tgt, jnp.arange(cams, dtype=jnp.int32))
-    if depth:
+    if options.get("depth_loss"):
         batch = batch._replace(
             depth_points=jnp.asarray(rng.uniform(0.0, 47.0, size=(cams, 64, 2)), jnp.float32),
             depth_values=jnp.asarray(rng.uniform(2.5, 4.0, size=(cams, 64)), jnp.float32),
@@ -301,6 +289,7 @@ def _train_twice(options: dict, steps: int = 12, depth: bool = False, cams: int 
         ),
         pytest.param({"pose_opt": True}, 1, id="pose_opt"),
         pytest.param({"post_processing": "ppisp"}, 1, id="ppisp"),
+        pytest.param({"depth_loss": True}, 1, id="depth_loss"),
         pytest.param(
             {"strategy": DefaultStrategy(absgrad=True, refine_start_iter=4, refine_every=4)},
             1,
@@ -319,33 +308,21 @@ def test_trainer_deterministic_runs_are_bitwise_identical(options: dict, cams: i
         np.testing.assert_array_equal(_bits(a[k]), _bits(b[k]), err_msg=k)
 
 
-@pytest.mark.gpu
-@requires_pallas
-def test_trainer_depth_loss_reproducible_with_xla_deterministic_ops():
-    """With XLA's deterministic scatter, depth-supervised training repeats bit for bit.
+def test_deterministic_programs_are_compiled_without_measurements(monkeypatch):
+    """XLA otherwise keeps the fastest of several implementations, which round differently."""
+    options, jit = [], jax.jit
 
-    XLA reads ``XLA_FLAGS`` once, when JAX starts, so the run happens in a fresh interpreter.
-    """
-    code = (
-        "import numpy as np\n"
-        "from test_deterministic import _bits, _train_twice\n"
-        "a, b = _train_twice({'depth_loss': True}, depth=True)\n"
-        "same = all(np.array_equal(_bits(a[k]), _bits(b[k])) for k in a)\n"
-        "print('IDENTICAL' if same else 'DIFFER')\n"
-    )
-    env = {
-        **os.environ,
-        "XLA_FLAGS": "--xla_gpu_deterministic_ops=true",
-        "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
-    }
-    env["PYTHONPATH"] = os.pathsep.join(
-        p for p in (str(Path(__file__).parent), env.get("PYTHONPATH", "")) if p
-    )
-    res = subprocess.run(
-        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=900
-    )
-    assert res.returncode == 0, res.stderr[-3000:]
-    assert res.stdout.strip().splitlines()[-1] == "IDENTICAL", res.stdout[-2000:]
+    def recorded_jit(function, **kwargs):
+        options.append(kwargs["compiler_options"])
+        return jit(function, **kwargs)
+
+    monkeypatch.setattr(jax, "jit", recorded_jit)
+    for deterministic in (False, True):
+        config = RenderConfig(deterministic=deterministic)
+        spec = _step.StepSpec("jax", config, None, 1, False, 1, 1, 1)
+        _step.compiled_step.__wrapped__(spec)
+        _capacity._compiled.__wrapped__(render, deterministic=deterministic)
+    assert options == [None, None, REPRODUCIBLE, REPRODUCIBLE]
 
 
 @pytest.mark.gpu
