@@ -60,6 +60,34 @@ def test_inference_matches_render(sh_compression):
     np.testing.assert_allclose(traced.rgbt[..., :3], want.rgb, atol=2e-2)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("cute", marks=pytest.mark.cute),
+        pytest.param("pallas", marks=pytest.mark.pallas),
+    ],
+)
+def test_inference_of_a_crowded_tile(monkeypatch, backend):
+    """With Pallas, several blocks share the work of a tile with more than 3,072 Gaussians."""
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    gaussians, camera = _gaussians(5000, seed=6), _camera(128)
+    # Small and faint, so that the last ones in the tile still contribute.
+    gaussians = gaussians.replace(
+        log_scales=gaussians.log_scales - 1, logit_opacities=jnp.full((5000,), -3.5)
+    )
+    camera = camera.replace(Ks=camera.Ks.at[:, :2, 2].set(24.0))  # middle of the tile
+    want = render(gaussians, camera, RenderConfig(tile_size=16, info=True))
+    tiles = want.info.tiles
+    assert jnp.diff(tiles.offsets.ravel(), append=tiles.num_pairs).max() > 4500
+    assert want.alpha[0, 24, 24] < 0.95
+    packed = inference.pack(gaussians)
+    for tile_size in (8, 16):
+        got = inference.render(packed, camera, RenderConfig(tile_size=tile_size))
+        np.testing.assert_allclose(got.rgbt[..., :3], want.rgb, atol=5e-3)
+        np.testing.assert_allclose(got.rgbt[..., 3:], 1.0 - want.alpha, atol=5e-3)
+
+
 def test_inference_of_lower_degrees_and_plain_colors():
     gaussians, camera = _gaussians(24, seed=4), _camera()
     for sh_degree in range(4):

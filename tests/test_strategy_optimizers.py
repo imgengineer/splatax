@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import math
 from pathlib import Path
@@ -616,12 +617,19 @@ def test_selective_adam_cute_vs_jax(monkeypatch):
     assert jnp.allclose(p_cute[~vis], p0[~vis])
 
 
+_KERNELS = [
+    pytest.param("cute", marks=pytest.mark.cute),
+    pytest.param("pallas", marks=pytest.mark.pallas),
+]
+
+
 @pytest.mark.gpu
-@pytest.mark.cute
+@pytest.mark.parametrize("backend", _KERNELS)
 @pytest.mark.parametrize("shape_tail", [(), (3,), (4,), (15, 3), (24, 3)])
-def test_selective_adam_cute_warp_row_and_scalar(shape_tail):
-    """CuTe SelectiveAdam matches pure JAX across scalar (<16) and warp-row (>=16) paths."""
-    from splatax._src.cute.selective_adam import selective_adam_cute
+def test_selective_adam_kernels_for_short_and_long_rows(backend, shape_tail):
+    """The kernels match pure JAX for rows below and above 16 values, with and without a mask."""
+    module = importlib.import_module(f"splatax._src.{backend}.selective_adam")
+    selective_adam_kernel = getattr(module, f"selective_adam_{backend}")
 
     rng = np.random.default_rng(7 + len(shape_tail) + (shape_tail[0] if shape_tail else 1))
     n = 259
@@ -637,7 +645,7 @@ def test_selective_adam_cute_warp_row_and_scalar(shape_tail):
     vis_all = jnp.ones((n,), dtype=jnp.bool_)
 
     for valid in (vis_half, vis_none, vis_all, None):
-        pc, mc, vc = selective_adam_cute(p0, g, m0, v0, valid, lr, b1, b2, eps)
+        pc, mc, vc = selective_adam_kernel(p0, g, m0, v0, valid, lr, b1, b2, eps)
         pr, mr, vr = _jax_selective_adam_ref(p0, g, m0, v0, valid, lr, b1, b2, eps)
         assert float(jnp.max(jnp.abs(pc - pr))) < 1e-5
         assert float(jnp.max(jnp.abs(mc - mr))) < 1e-5
@@ -645,12 +653,13 @@ def test_selective_adam_cute_warp_row_and_scalar(shape_tail):
 
 
 @pytest.mark.gpu
-@pytest.mark.cute
+@pytest.mark.parametrize("backend", _KERNELS)
 @pytest.mark.parametrize("shN_tail", [(0, 3), (3,), (15, 3), (24, 3)])
 @pytest.mark.parametrize("vis_mode", ["half", "zero", "all"])
-def test_selective_adam_fused6_cute_parity(shN_tail, vis_mode):
-    """Fused 6-tensor CuTe SelectiveAdam matches pure JAX including empty shN and all vis modes."""
-    from splatax._src.cute.selective_adam import selective_adam_fused6_cute
+def test_fused_selective_adam_kernels_match_jax(backend, shN_tail, vis_mode):
+    """One kernel updates all six arrays, also with an empty ``shN``."""
+    module = importlib.import_module(f"splatax._src.{backend}.selective_adam")
+    selective_adam_fused6 = getattr(module, f"selective_adam_fused6_{backend}")
 
     rng = np.random.default_rng(19 + (shN_tail[0] if shN_tail else 0))
     n = 261
@@ -676,7 +685,7 @@ def test_selective_adam_fused6_cute_parity(shN_tail, vis_mode):
     else:
         valid = jnp.ones((n,), dtype=jnp.bool_)
 
-    p_c, m_c, v_c = selective_adam_fused6_cute(params, grads, ms, vs, valid, lrs, b1, b2, eps)
+    p_c, m_c, v_c = selective_adam_fused6(params, grads, ms, vs, valid, lrs, b1, b2, eps)
     for k in range(6):
         pr, mr, vr = _jax_selective_adam_ref(
             params[k], grads[k], ms[k], vs[k], valid, float(lrs[k]), b1, b2, eps

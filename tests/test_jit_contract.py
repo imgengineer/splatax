@@ -68,9 +68,14 @@ _THIN = (0.4, 0.02, 0.02)
 _FAR = jnp.eye(4)[None].at[0, 2, 3].set(100.0)
 
 
+def _jit(render):
+    """Compile ``render`` again for each test, because the back end is chosen while tracing."""
+    return jax.jit(lambda *args, **kwargs: render(*args, **kwargs), static_argnums=2)
+
+
 def _render(scene, method: str = "3dgs", *, jit: bool = False, **settings):
     gaussians, camera, colors = scene
-    fn = jax.jit(render, static_argnums=2) if jit else render
+    fn = _jit(render) if jit else render
     config = RenderConfig(method=method, info=True, **settings)
     return fn(gaussians, camera, config, colors=colors)
 
@@ -302,7 +307,7 @@ def test_inference_finds_and_reuses_capacity(monkeypatch, backend, tile_size):
     config = RenderConfig(tile_size=tile_size)
     reference = render(gaussians, camera, config, colors=colors)
 
-    traced = jax.jit(inference.render, static_argnums=2)(packed, camera, config)
+    traced = _jit(inference.render)(packed, camera, config)
     assert traced.overflow
     required = int(traced.required_intersections)
     first_far = inference.render(packed, far, config)
