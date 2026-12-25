@@ -19,6 +19,7 @@ import pytest
 from flax import nnx
 from PIL import Image
 
+from _pallas_helpers import _backend_env
 from _training import record_compiled_steps, run_steps, small_scene
 from splatax import Cameras, Gaussians, RenderConfig, io, render
 from splatax._src import backend
@@ -232,6 +233,35 @@ def test_color_corrections_have_a_regularization():
     grid.grids.set_value(grid.grids.get_value() * jnp.arange(3.0))
     # The three diagonal entries of the twelve grow by one along the width.
     np.testing.assert_allclose(grid.regularization_loss(), 3 / 12, rtol=1e-6)
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize("kind", ["bilateral_grid", "ppisp"])
+def test_color_corrections_of_the_kernels_agree_with_pure_jax(kind):
+    views, cameras = jnp.array([2, 0, 2]), jnp.array([1, 0, 1])
+    module, ids = {
+        "bilateral_grid": (BilateralGrid(3, (4, 5, 6)), [views]),
+        "ppisp": (PPISP(2, 3), [views, cameras]),
+    }[kind]
+    rng = np.random.default_rng(0)
+    graphdef, params = nnx.split(module)
+    params = jax.tree.map(lambda x: x + jnp.float32(0.1 * rng.normal(size=x.shape)), params)
+    rgb = jnp.float32(rng.uniform(0.05, 0.95, (3, 37, 53, 3)))
+    weights = jnp.float32(rng.normal(size=rgb.shape))
+
+    def loss(params, rgb):
+        image = nnx.merge(graphdef, params)(rgb, *ids)
+        return jnp.sum(image * weights), image
+
+    grad = jax.grad(loss, argnums=(0, 1), has_aux=True)
+    with _backend_env("jax"):
+        want = grad(params, rgb)
+    with _backend_env("pallas"):
+        got = grad(params, rgb)
+    for (path, w), g in zip(jax.tree.leaves_with_path(want), jax.tree.leaves(got), strict=True):
+        atol = 1e-4 * float(jnp.abs(w).max())
+        np.testing.assert_allclose(g, w, atol=atol, err_msg=jax.tree_util.keystr(path))
 
 
 def test_settings_in_checkpoints():
