@@ -8,6 +8,50 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians, cameras, and the state of a training are immutable pytrees, and pure functions map them to new ones. The old names are gone, and programs that need them can stay on 0.1.10. The [migration guide](docs/source_en/migration/migration_v02.rst) lists the new name for each old one. The options of `splatax-train` and `splatax-view`, PLY files, and the checkpoints of `splatax-train` 0.1 still work. In the other direction, 0.1.10 cannot read new checkpoints.
+
+### Changed
+- **Rendering**: `splatax.render(gaussians, cameras, config)` replaces `rasterization` and `rasterization_2dgs`. `RenderConfig` selects 3DGS, 2DGS, or 3DGUT and the images to compute, and the result has them by name, such as `out.rgb` and `out.depth`. Settings that do not go together raise an error.
+- **Training**: `create_state`, `train_step`, `evaluate`, and `save_checkpoint` of `splatax.train` replace the class `Trainer`. A step takes over the memory of the old state, whose arrays cannot be used afterwards. `TrainConfig` holds the strategy with all its parameters, and `use_bucketing` is on by default, as in `splatax-train`.
+- **Densification and optimizers**: `DefaultStrategy` and `MCMCStrategy` are immutable, and their functions take and return the Gaussians, the state of any Optax optimizer, and the statistics. `selective_adam` is an Optax transformation.
+- **Learned modules** in `splatax.nn` are Flax NNX modules with the conventions of `flax.nnx`. `PoseCorrection` replaces `CameraOptModule` and moves `Cameras`, `HexPlaneField` takes its sizes as arguments, and `DeformNetwork` maps Gaussians to Gaussians.
+- **Losses** take images with the channels last, as `render` returns them.
+- **Sensors and geometry**: quaternions are `(w, x, y, z)` and LiDAR angles `(azimuth, elevation)` everywhere. LiDARs are sorted and culled by distance. The default used to drop everything below the sensor.
+- Training with `method="2dgs"` and distorted cameras raises an error. The distortion used to be ignored.
+- The metric `render_time_ms` no longer contains the clipping and the color correction of the image, nor earlier work that is still running on the GPU.
+- `examples/simple_trainer.py --method 2dgs` replaces `examples/simple_trainer_2dgs.py`, and `--method 3dgut` replaces `--with_ut --with_eval3d`. The checkpoints of the examples have a new format.
+- The environment variables `GSPLAT_INPUT_CAPTURE_*` are now `SPLATAX_CAPTURE_RENDER` and `SPLATAX_CAPTURE_DIR`.
+
+### Added
+- `train_step` takes cameras of every model, also with lens distortion, a rolling shutter, or as a LiDAR.
+- Further arrays with one row per Gaussian, such as labels, follow the Gaussians through the densification: `create_state(extras=...)`, and any pytree in the functions of `splatax.densify`.
+- `splatax.densify.pad`, `unpad`, and `bucket_capacity` bring the capacity buckets of the training to other training loops.
+- `grow_budget_max` and `post_prune_every` also work without buckets.
+- Deterministic training with the depth loss no longer needs `XLA_FLAGS=--xla_gpu_deterministic_ops=true`.
+
+### Removed
+- The packed layout (`packed=True`) of the projected Gaussians. In all measurements, it was slower than the dense layout or equally fast, and it did not need less memory.
+- The wrappers with the interface of the Inria code, `splatax.distributed` (`jax.lax` has the same collectives), `splatax.trace`, and `splatax.cuda`. The kernels of the back ends are private, and `splatax.ops` runs those of the selected one.
+
+### Performance
+- Outside `jax.jit`, `render` runs a compiled function and reserves as much memory for pairs of tiles and Gaussians as the view needs. On an RTX 5090 that other programs used as well, a view of Counter (`--factor 4`, 1.2M Gaussians) takes 3 ms instead of 28 ms and 0.28 GB instead of 0.69 GB, and 7 ms instead of 48 ms with its gradient. The first call takes 2 to 5 s instead of 17 to 26 s.
+- Training steps take as long as in 0.1.10, because the compiled programs are the same.
+- The image metrics are compiled, and XLA no longer compares implementations of their convolutions. An evaluation on Counter (1558 × 1038 pixels) takes 43 ms per image instead of 80 ms. The first call of the metrics takes 0.4 s instead of 8 s, and their peak memory is 0.2 GB instead of 0.8 GB.
+- After an evaluation, a checkpoint, or an export, the training goes on at once. The next step used to upload the model again, which took 0.4 s with 2.1M Gaussians.
+- `examples/simple_trainer.py` pads the Gaussians to capacity buckets like `splatax-train`, so that it compiles fewer steps. 3,000 steps on Garden (`--resolution 4`) take 49 s instead of 97 s with 3DGS, 31 s instead of 91 s with MCMC, and 27 s instead of 78 s with 3DGUT, at the same PSNR.
+- `examples/av_trainer.py` trained without compilation. A step now takes 22 ms instead of 2.9 s.
+
+### Fixed
+- The model of a `--deterministic` run could differ in its last bits between two runs on a busy GPU, because XLA measures while it compiles which implementation of a small sum is faster. The steps are now compiled without these measurements. For 0.1.10, `XLA_FLAGS=--xla_gpu_autotune_level=0` has the same effect, and the models of the two versions are then bitwise equal.
+- On a GPU, `spherical_harmonics` read beyond the end of the coefficients for some shapes that need broadcasting, such as `(2, 1, N, K, 3)` with a batch of `(2, 3)` scenes. `splatax.ops.spherical_harmonics` evaluates these shapes in pure JAX.
+- A batch of scenes that share cameras with lens distortion got wrong images from the unscented transform (3DGUT).
+- On Hopper and Blackwell GPUs, the gradient of the camera in 2DGS was added to whatever was in memory if a step had one camera (0.1.2 to 0.1.10). Trainings with `pose_opt` could therefore learn wrong poses. A training on Counter was not affected.
+- On a GPU, the gradient of the depth image of 3DGUT did not contain the depths of the Gaussians. In trainings on Counter with the depth loss, this made no difference to the PSNR and the error of the depths.
+
+### Documentation & Benchmarks
+- The documentation describes the new API in both languages, and its samples have been run. New sections explain training loops with `splatax.densify` and how to train a Flax NNX network together with Gaussians.
+- The performance and quality numbers of the evaluation page and the READMEs are those of earlier releases and were not measured again.
+
 ## [0.1.10] - 2026-12-24
 
 ### Changed
