@@ -129,11 +129,13 @@ def render(
 ) -> RenderOutput:
     """Render Gaussians.
 
-    A pure function that ``jax.grad`` differentiates with respect to every floating-point input.
+    A pure function that ``jax.grad`` differentiates with respect to every floating-point input,
+    except on a GPU ``Cameras.Ks`` of ``"3dgs"`` and ``"2dgs"``.
     Outside ``jax.jit``, it runs a compiled function, which is kept for further calls with the
-    same settings and shapes. The first call counts the (tile, Gaussian) pairs to reserve memory
-    for them, and a view that needs more is rendered again with more memory. Inside ``jax.jit``,
-    ``config.max_intersections`` has to be large enough; ``overflow`` of the result tells.
+    same settings and shapes. The first call counts the (tile, Gaussian) pairs and reserves memory
+    for 1.5 times as many. A view that needs more is rendered again with more memory. Inside
+    ``jax.jit``, ``config.max_intersections`` has to be large enough; ``overflow`` of the result
+    tells.
 
     Args:
         gaussians: :class:`~splatax.Gaussians`, or another pytree with the attributes ``means``,

@@ -38,7 +38,8 @@ def _compiled(
 
 
 def _capacity_for(required: int) -> int:
-    return round_up_isects(max(_check_isects(required), 4096))
+    """Memory for half as many pairs again, enough for almost all other views of a scene."""
+    return round_up_isects(max(_check_isects(required) * 3 // 2, 4096))
 
 
 def render_compiled(

@@ -181,6 +181,19 @@ def test_render_reuses_what_it_compiled(monkeypatch, backend):
         np.testing.assert_allclose(_render((gaussians, far, colors)).rgb, first.rgb, atol=1e-6)
 
 
+@pytest.mark.parametrize("backend", _available_backends())
+def test_render_has_room_for_similar_views(monkeypatch, backend):
+    """A view with up to 1.5 times as many pairs as the first one does not compile again."""
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    gaussians, camera, colors = _scene(_HUGE, n=42)
+    far, near = (camera.replace(viewmats=_FAR.at[0, 2, 3].set(z)) for z in (12.0, 10.0))
+    first = _render((gaussians, far, colors))
+    with jax.no_tracing():
+        second = _render((gaussians, near, colors))
+    assert not second.overflow
+    assert 1.2 < second.required_intersections / first.required_intersections <= 1.5
+
+
 def _full_screen_isects(n: int, width: int, height: int, *, ellipse: bool, max_isects: int | None):
     """Intersections of ``n`` Gaussians that all cover the whole image; the last is the nearest."""
     return intersect_tiles(

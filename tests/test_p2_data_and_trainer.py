@@ -47,6 +47,7 @@ from splatax.train import (
     TrainConfig,
     _checkpoint,
     _cli,
+    _eval,
     create_state,
     evaluate,
     load_checkpoint,
@@ -884,7 +885,7 @@ def test_resumed_training_matches_bit_for_bit(tmp_path: Path, strategy):
         np.testing.assert_array_equal(got[name], x, err_msg=name)
 
 
-def test_metrics_psnr_ssim_lpips_and_evaluate(tmp_path: Path):
+def test_metrics_psnr_ssim_lpips_and_evaluate(tmp_path: Path, monkeypatch):
     rng = np.random.default_rng(77)
     img = jnp.asarray(rng.uniform(0.1, 0.9, size=(32, 32, 3)), dtype=jnp.float32)
     noisy_small = jnp.clip(
@@ -936,6 +937,11 @@ def test_metrics_psnr_ssim_lpips_and_evaluate(tmp_path: Path):
     assert result["psnr"] == pytest.approx(float(want), abs=1e-3)
     with pytest.raises(ValueError, match="frames must not be empty"):
         evaluate(state, [])
+
+    # A compilation during one of the renders does not count.
+    clock = iter([0.0, 5.0, 10.0, 10.002, 20.0, 20.004])
+    monkeypatch.setattr(_eval, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    assert evaluate(state, [frame] * 3)["render_time_ms"] == pytest.approx(4.0)
 
 
 #: Settings that keep the Gaussians as they are.

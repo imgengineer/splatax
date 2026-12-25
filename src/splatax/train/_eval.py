@@ -11,6 +11,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 from ..data._loading import Frame
@@ -56,8 +57,8 @@ def evaluate(
         lpips_fn: LPIPS metric. ``None`` uses the network ``TrainConfig.lpips_net``.
 
     Returns:
-        Means of ``"psnr"``, ``"ssim"``, ``"lpips"`` and ``"render_time_ms"``, and ``"num_frames"``
-        and ``"num_gaussians"``.
+        Means of ``"psnr"``, ``"ssim"`` and ``"lpips"``, ``"render_time_ms"`` as the median, so that
+        a few compilations do not count, and ``"num_frames"`` and ``"num_gaussians"``.
     """
     if not frames:
         raise ValueError("frames must not be empty")
@@ -81,6 +82,7 @@ def evaluate(
         num_cameras = isp_params["vignetting"].shape[0]
 
     totals: dict[str, float] = {}
+    render_times: list[float] = []
     for frame in frames:
         isp = None
         if frame.camera_idx < num_cameras:
@@ -89,7 +91,7 @@ def evaluate(
         start = time.perf_counter()
         out = render(gaussians, cameras, render_config(config, cameras, sh_degree))
         jax.block_until_ready(out)
-        milliseconds = (time.perf_counter() - start) * 1000.0
+        render_times.append((time.perf_counter() - start) * 1000.0)
 
         assert out.rgb is not None
         pred, target = _final_image(out.rgb, isp), frame.load_image()
@@ -99,12 +101,13 @@ def evaluate(
         metrics = compute_image_metrics(
             pred, target, color_correct=color_correct, lpips_fn=lpips_fn
         )
-        for name, value in {**metrics, "render_time_ms": milliseconds}.items():
+        for name, value in metrics.items():
             totals[name] = totals.get(name, 0.0) + value
 
     means = {name: total / len(frames) for name, total in totals.items()}
     return {
         **means,
+        "render_time_ms": float(np.median(render_times)),
         "num_frames": float(len(frames)),
         "num_gaussians": float(state.num_gaussians),
     }

@@ -976,22 +976,24 @@ def run_eval(
         gaussians = Gaussians(*(jnp.asarray(data[name], dtype=jnp.float32) for name in names))
         n_gs = gaussians.num_gaussians
 
+        cameras = []
+        for item in val_items:
+            vm = np.linalg.inv(np.asarray(item["camtoworld"], dtype=np.float64))[None]
+            K = np.asarray(item["K"])[None]
+            cameras.append(
+                Cameras(jnp.asarray(vm, jnp.float32), jnp.asarray(K, jnp.float32), w0, h0)
+            )
+            render(gaussians, cameras[-1], config)  # Compiles, with enough memory for every view.
+
         psnrs: list[float] = []
         ssims: list[float] = []
         lpipss: list[float] = []
         render_ms_total = 0.0
-        for i, item in enumerate(val_items):
+        for camera, item in zip(cameras, val_items, strict=True):
             gt = jnp.asarray(item["image"], dtype=jnp.float32)
-            vm = jnp.asarray(
-                np.linalg.inv(np.asarray(item["camtoworld"], dtype=np.float64)).astype(np.float32)[
-                    None
-                ]
-            )
-            K = jnp.asarray(np.asarray(item["K"], dtype=np.float32)[None])
             t_r0 = time.perf_counter()
-            out = jax.block_until_ready(render(gaussians, Cameras(vm, K, w0, h0), config))
-            if i > 0:
-                render_ms_total += (time.perf_counter() - t_r0) * 1000.0
+            out = jax.block_until_ready(render(gaussians, camera, config))
+            render_ms_total += (time.perf_counter() - t_r0) * 1000.0
             m = compute_image_metrics(jnp.clip(out.rgb[0], 0.0, 1.0), gt, lpips_fn=lp)
             psnrs.append(m["psnr"])
             ssims.append(m["ssim"])
@@ -1000,7 +1002,7 @@ def run_eval(
         avg_psnr = float(np.mean(psnrs))
         avg_ssim = float(np.mean(ssims))
         avg_lpips = float(np.mean(lpipss))
-        avg_render_ms = render_ms_total / max(len(val_items) - 1, 1)
+        avg_render_ms = render_ms_total / len(val_items)
         eval_results[key] = {
             "step": ckpt_info["step"],
             "psnr": avg_psnr,

@@ -18,7 +18,7 @@
 - **损失**接收通道在最后一维的图像，与 `render` 的输出一致。
 - **传感器与几何**：四元数一律为 `(w, x, y, z)`，LiDAR 角度一律为 `(方位角, 仰角)`。LiDAR 按距离排序与剔除，此前默认会丢掉传感器下方的全部内容。
 - 用 `method="2dgs"` 训练带畸变的相机会报错，此前忽略畸变。
-- 指标 `render_time_ms` 不再包含图像的截断与颜色校正，也不再包含 GPU 上尚未完成的其他工作。
+- 指标 `render_time_ms` 改为所有图像的中位数，不再包含编译、图像的截断与颜色校正，也不再包含 GPU 上尚未完成的其他工作。
 - `examples/simple_trainer.py --method 2dgs` 取代 `examples/simple_trainer_2dgs.py`，`--method 3dgut` 取代 `--with_ut --with_eval3d`。示例的检查点改用新格式。
 - 环境变量 `GSPLAT_INPUT_CAPTURE_*` 改为 `SPLATAX_CAPTURE_RENDER` 与 `SPLATAX_CAPTURE_DIR`。
 
@@ -34,7 +34,7 @@
 - Inria 接口的包装函数、`splatax.distributed`（`jax.lax` 有相同的集合通信）、`splatax.trace` 与 `splatax.cuda`。各后端的核函数改为私有，由 `splatax.ops` 调用所选后端的核函数。
 
 ### 性能优化
-- 在 `jax.jit` 之外，`render` 运行编译好的函数，并按视图的需要为瓦片与高斯的配对预留显存。在一块同时运行其他程序的 RTX 5090 上，渲染 Counter（`--factor 4`，120 万个高斯）的一个视图由 28 ms 降至 3 ms，显存由 0.69 GB 降至 0.28 GB；连同梯度由 48 ms 降至 7 ms。首次调用由 17 至 26 秒降至 2 至 5 秒。
+- 在 `jax.jit` 之外，`render` 运行编译好的函数，并按视图所需的 1.5 倍为瓦片与高斯的配对预留显存。在一块同时运行其他程序的 RTX 5090 上，渲染 Counter（`--factor 4`，120 万个高斯）的一个视图由 28 ms 降至 3 ms，显存由 0.69 GB 降至 0.28 GB；连同梯度由 48 ms 降至 7 ms。首次调用由 17 至 26 秒降至 2 至 5 秒。
 - 训练步的耗时与 0.1.10 相同，因为编译出的程序相同。
 - 图像指标改为编译后运行，XLA 不再为其中的卷积比较各种实现。在 Counter（1558 × 1038 像素）上，评测每张图由 80 ms 降至 43 ms；指标的首次调用由 8 秒降至 0.4 秒，显存峰值由 0.8 GB 降至 0.2 GB。
 - 评测、保存检查点或导出之后，训练可以立即继续。此前下一步要重新上传模型，210 万个高斯时需要 0.4 秒。
