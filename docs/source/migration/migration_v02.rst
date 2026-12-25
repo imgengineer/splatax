@@ -314,6 +314,6 @@
 - ``TrainConfig`` 默认把高斯数量向上取整到容量桶；``splatax-train`` 从 v0.1.10 起就是如此。
 - v0.1 不能读取 v0.2 的检查点，反过来可以。
 - ``load_checkpoint`` 之后，学习率取自新的 ``TrainConfig``，不取自检查点。
-- 环境变量 ``GSPLAT_INPUT_CAPTURE_*`` 改为 ``SPLATAX_CAPTURE_RENDER`` 与 ``SPLATAX_CAPTURE_DIR``。
+- 环境变量 ``GSPLAT_INPUT_CAPTURE_*`` 改为 ``SPLATAX_CAPTURE_RENDER`` 与 ``SPLATAX_CAPTURE_DIR``。``splatax-profile`` 去掉了选项 ``--2dgs`` 与 ``--jit``，因为捕获的文件已包含渲染设置，且 ``render`` 总是编译后运行。它不能读取 v0.1 捕获的文件。
 - 镜头畸变与卷帘快门需要 ``method="3dgut"`` 或 ``projection="ut"``。其他设置会报错，而不是忽略它们。
 - ``examples/simple_trainer_2dgs.py`` 改为 ``examples/simple_trainer.py --method 2dgs``，``--with_ut --with_eval3d`` 改为 ``--method 3dgut``。

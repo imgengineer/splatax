@@ -158,7 +158,9 @@ def main(argv: list[str] | None = None) -> None:
     from .gaussians import ActivatedGaussians
     from .rendering import RenderOutput, render
 
-    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser = argparse.ArgumentParser(
+        description="Repeat a call of splatax.render saved with SPLATAX_CAPTURE_RENDER and time it."
+    )
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=20)

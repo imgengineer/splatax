@@ -326,7 +326,9 @@ Changed Behavior
 - After ``load_checkpoint``, the learning rates are those of the new ``TrainConfig``, not those of the
   checkpoint.
 - The environment variables ``GSPLAT_INPUT_CAPTURE_*`` are now ``SPLATAX_CAPTURE_RENDER`` and
-  ``SPLATAX_CAPTURE_DIR``.
+  ``SPLATAX_CAPTURE_DIR``. ``splatax-profile`` has lost the options ``--2dgs`` and ``--jit``, because
+  the captured files contain the settings and ``render`` is always compiled. It can not read files
+  of v0.1.
 - Lens distortion and rolling shutters need ``method="3dgut"``, or ``projection="ut"``. The other
   settings raise an error instead of ignoring them.
 - ``examples/simple_trainer_2dgs.py`` is now ``examples/simple_trainer.py --method 2dgs``, and
