@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for scenes of several components and for rendering packed Gaussians."""
+"""Tests for rendering packed Gaussians."""
 
 from __future__ import annotations
 
@@ -9,80 +9,21 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import nnx
 
 from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, inference, render
-from splatax._src.scene.gaussian_scene import GaussianScene
 
 
-def _make_raw_splats(N: int = 20, sh_degree: int = 3, seed: int = 80):
+def _gaussians(n: int, seed: int) -> Gaussians:
     k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(seed), 5)
-    means = jax.random.uniform(k1, (N, 3), minval=-0.8, maxval=0.8, dtype=jnp.float32)
-    means = means.at[:, 2].add(3.5)
-    quats = jax.random.normal(k2, (N, 4), dtype=jnp.float32)
-    scales = jax.random.uniform(k3, (N, 3), minval=-2.5, maxval=-1.2, dtype=jnp.float32)
-    opacities = jax.random.uniform(k4, (N,), minval=-0.5, maxval=1.5, dtype=jnp.float32)
-    sh0 = jax.random.normal(k5, (N, 1, 3), dtype=jnp.float32) * 0.2
-    K_rest = (sh_degree + 1) ** 2 - 1
-    shN = jax.random.normal(k1, (N, K_rest, 3), dtype=jnp.float32) * 0.05
-    return {
-        "means": nnx.Param(means),
-        "quats": nnx.Param(quats),
-        "scales": nnx.Param(scales),
-        "opacities": nnx.Param(opacities),
-        "sh0": nnx.Param(sh0),
-        "shN": nnx.Param(shN),
-    }
-
-
-def test_gaussian_scene_components_hooks_and_state_dict():
-    s1 = GaussianScene.from_splats(
-        _make_raw_splats(10, seed=1),
-        id="bg",
-        signal={"score": jnp.arange(10, dtype=jnp.float32)},
+    means = jax.random.uniform(k1, (n, 3), minval=-0.8, maxval=0.8, dtype=jnp.float32)
+    return Gaussians(
+        means=means.at[:, 2].add(3.5),
+        quats=jax.random.normal(k2, (n, 4), dtype=jnp.float32),
+        log_scales=jax.random.uniform(k3, (n, 3), minval=-2.5, maxval=-1.2, dtype=jnp.float32),
+        logit_opacities=jax.random.uniform(k4, (n,), minval=-0.5, maxval=1.5, dtype=jnp.float32),
+        sh0=jax.random.normal(k5, (n, 1, 3), dtype=jnp.float32) * 0.2,
+        shN=jax.random.normal(k1, (n, 15, 3), dtype=jnp.float32) * 0.05,
     )
-    s1.put("fg", _make_raw_splats(6, seed=2))
-    assert s1.num_gaussians() == 16
-    assert s1.component_names == ["bg", "fg"]
-
-    bg = s1.get("bg")
-    assert bg["splats"]["means"].shape == (10, 3)
-    assert s1.get(1)["name"] == "fg"
-
-    # Topology hooks
-    s1.on_duplicate(jnp.array([0, 1], dtype=jnp.int32))
-    assert s1.component_index.shape == (18,) and s1.signal["score"].shape == (18,)
-    s1.on_remove(jnp.zeros((18,), dtype=jnp.bool_).at[-2:].set(True))
-    assert s1.component_index.shape == (16,)
-    s1.on_relocate(jnp.array([0], dtype=jnp.int32), jnp.array([15], dtype=jnp.int32))
-    assert int(s1.component_index[0]) == 1
-
-    # State dict roundtrip
-    sd = s1.state_dict()
-    s2 = GaussianScene.from_state_dict(sd)
-    assert s2.id == s1.id and s2.num_gaussians() == 16
-    assert jnp.allclose(s2.splats["means"].get_value(), s1.splats["means"].get_value())
-
-
-def test_rejected_component_leaves_the_scene_unchanged():
-    broken = _make_raw_splats(3, seed=2)
-    broken["scales"] = nnx.Param(broken["scales"][:2])  # one row is missing
-    empty = GaussianScene("empty")
-    filled = GaussianScene.from_splats(
-        _make_raw_splats(5, seed=1), id="bg", signal={"score": jnp.arange(5, dtype=jnp.float32)}
-    )
-    for scene in (empty, filled):
-        before = scene.state_dict()
-        with pytest.raises(ValueError, match="leading dim"):
-            scene.put("fg", broken)
-        assert jax.tree.all(jax.tree.map(np.array_equal, before, scene.state_dict()))
-        scene.put("fg", _make_raw_splats(3, seed=2))
-        scene.validate()
-
-
-def _gaussians(N: int, seed: int) -> Gaussians:
-    p = {k: v.get_value() for k, v in _make_raw_splats(N, seed=seed).items()}
-    return Gaussians(p["means"], p["quats"], p["scales"], p["opacities"], p["sh0"], p["shN"])
 
 
 def _camera(size: int = 32) -> Cameras:

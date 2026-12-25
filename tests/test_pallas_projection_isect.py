@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -12,8 +14,12 @@ import pytest
 
 import splatax._src.ops as ops
 from _pallas_helpers import _backend_env, _make_scene, _rel_l2
-from splatax import ActivatedGaussians, Cameras, RenderConfig, render
-from splatax.train import TrainConfig, Trainer, create_splats_from_points
+from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, render
+from splatax.densify import DefaultStrategy, MCMCStrategy
+from splatax.train import AuxState, Batch, TrainConfig, _step, _train_step, create_state, train_step
+from splatax.train._loss import loss_config
+from splatax.train._pairs import empty_record
+from splatax.train._render import render_config
 
 
 @pytest.mark.gpu
@@ -159,19 +165,29 @@ def test_trainer_projection_activations():
     np.testing.assert_array_equal(np.asarray(op_raw[culled]), 0.0)
 
 
+def _train_two_steps(monkeypatch, config: TrainConfig, seed: int):
+    """Train on two views in which a third of the Gaussians is invisible, with new compilations."""
+    new_cache = functools.lru_cache(_step.compiled_step.__wrapped__)
+    monkeypatch.setattr(_train_step, "compiled_step", new_cache)
+    pts, _, _, _, _, vm, ks, _ = _make_scene(seed=seed, n=97, c=1)
+    pts = pts.at[::3, 2].set(-1.0)
+    gaussians = Gaussians.from_points(pts, jnp.full_like(pts, 0.5))
+    # Clamp red for half the rows.
+    gaussians = gaussians.replace(sh0=gaussians.sh0.at[1::2, :, 0].set(-3.0))
+    target = jnp.full((1, 80, 96, 3), 0.25, jnp.float32)
+    state, losses = create_state(gaussians, config), []
+    for view in (vm, vm.at[0, 0, 3].set(1.5)):
+        state, metrics = train_step(state, Batch(Cameras(view, ks, 96, 80), target))
+        losses.append(metrics.loss)
+    return losses, state.params, state.exp_avg, state.exp_avg_sq, state.stats
+
+
 @pytest.mark.gpu
 @pytest.mark.pallas
 def test_trainer_visible_only_projection(monkeypatch):
     """Poison culled rows: neither compact rasterization nor the Adam tail may use them."""
-    from collections import OrderedDict
-
     from splatax._src.pallas import _mgpu, isect, projection, rasterize, sh
-    from splatax.train import _trainer as trainer
 
-    pts, _, _, _, _, vm, ks, _ = _make_scene(seed=91, n=97, c=1)
-    pts = pts.at[::3, 2].set(-1.0)
-    colors = jnp.full_like(pts, 0.5)
-    target = jnp.full((1, 80, 96, 3), 0.25, jnp.float32)
     orig_fwd = projection._proj_3dgs_fwd_pallas
     orig_bwd = projection._proj_3dgs_bwd_pallas
     calls = []
@@ -223,35 +239,12 @@ def test_trainer_visible_only_projection(monkeypatch):
             calls.append("mask")
         return orig_raster(*args, **kwargs)
 
-    def run(
-        scale_reg=0.0,
-        opacity_reg=0.0,
-        antialiased=False,
-        absgrad=False,
-        strategy="default",
-    ):
-        monkeypatch.setattr(trainer, "_SHARED_JIT_STEP_CACHE", OrderedDict())
-        cfg = TrainConfig(
-            strategy=strategy,
-            use_bucketing=True,
-            bucket_min_size=65_536,
-            scale_reg=scale_reg,
-            opacity_reg=opacity_reg,
-            antialiased=antialiased,
-            absgrad=absgrad,
-        )
-        scene = create_splats_from_points(pts, colors)
-        sh0 = scene.splats["sh0"]
-        sh0.set_value(sh0.get_value().at[1::2, :, 0].set(-3.0))  # clamp red for half the rows
-        tr = Trainer(scene, cfg)
-        losses = [
-            tr.train_step(i, view, ks, target)["loss"]
-            for i, view in enumerate((vm, vm.at[0, 0, 3].set(1.5)))
-        ]
+    def run(**settings):
+        config = TrainConfig(bucket_min_size=65_536, **settings)
+        out = _train_two_steps(monkeypatch, config, seed=91)
         assert set(fused) == {True}
         fused.clear()
-        b = tr._bucket
-        return losses, b["params"], b["exp_avgs"], b["exp_avg_sqs"], b["grad2d"], b["count"]
+        return out
 
     with _backend_env("pallas"):
         monkeypatch.setattr(projection, "_proj_3dgs_fwd_pallas", fwd)
@@ -259,14 +252,15 @@ def test_trainer_visible_only_projection(monkeypatch):
         monkeypatch.setattr(sh, "_sh_dense_fwd_coalesced_pallas", sh_fwd)
         monkeypatch.setattr(rasterize, "_pack_aos_3dgs_pallas", pack)
         monkeypatch.setattr(rasterize, "_backward_3dgs_pallas", raster_bwd)
+        absgrad = DefaultStrategy(absgrad=True)
         cases = [
             dict(),
             dict(scale_reg=0.01, opacity_reg=0.01),
-            dict(strategy="mcmc", scale_reg=0.01, opacity_reg=0.01),
+            dict(strategy=MCMCStrategy(), scale_reg=0.01, opacity_reg=0.01),
             dict(antialiased=True),
             dict(antialiased=True, scale_reg=0.01, opacity_reg=0.01),
-            dict(absgrad=True),
-            dict(absgrad=True, antialiased=True, scale_reg=0.01, opacity_reg=0.01),
+            dict(strategy=absgrad),
+            dict(strategy=absgrad, antialiased=True, scale_reg=0.01, opacity_reg=0.01),
         ]
         refs = []
         for kw in cases:
@@ -305,15 +299,8 @@ def _unpack_vis_words(words: jax.Array, n_rows: int) -> jax.Array:
 def test_trainer_visible_only_projection_2dgs(monkeypatch):
     """2DGS: poison the culled rows of the projection and SH outputs and of the projection
     gradients; the compact trainer path must not read them."""
-    from collections import OrderedDict
-
     from splatax._src.pallas import _mgpu, isect, projection_2dgs, rasterize_2dgs, sh
-    from splatax.train import _trainer as trainer
 
-    pts, _, _, _, _, vm, ks, _ = _make_scene(seed=92, n=97, c=1)
-    pts = pts.at[::3, 2].set(-1.0)
-    colors = jnp.full_like(pts, 0.5)
-    target = jnp.full((1, 80, 96, 3), 0.25, jnp.float32)
     orig_fwd = projection_2dgs._proj_2dgs_fwd_pallas
     orig_bwd = projection_2dgs._proj_2dgs_bwd_pallas
     orig_sh = sh._sh_dense_fwd_coalesced_pallas
@@ -371,35 +358,9 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
             calls.append("mask")
         return orig_raster_bwd(*args, **kwargs)
 
-    def run(strategy="default", scale_reg=0.0, geom=False):
-        monkeypatch.setattr(trainer, "_SHARED_JIT_STEP_CACHE", OrderedDict())
-        cfg = TrainConfig(
-            mode="2dgs",
-            strategy=strategy,
-            use_bucketing=True,
-            bucket_min_size=65_536,
-            scale_reg=scale_reg,
-            **(
-                dict(
-                    normal_loss_weight=0.05,
-                    normal_start_iter=0,
-                    dist_loss_weight=0.01,
-                    dist_start_iter=0,
-                )
-                if geom
-                else {}
-            ),
-        )
-        scene = create_splats_from_points(pts, colors)
-        sh0 = scene.splats["sh0"]
-        sh0.set_value(sh0.get_value().at[1::2, :, 0].set(-3.0))  # clamp red for half the rows
-        tr = Trainer(scene, cfg)
-        losses = [
-            tr.train_step(i, view, ks, target)["loss"]
-            for i, view in enumerate((vm, vm.at[0, 0, 3].set(1.5)))
-        ]
-        b = tr._bucket
-        return losses, b["params"], b["exp_avgs"], b["exp_avg_sqs"], b["grad2d"], b["count"]
+    def run(**settings):
+        config = TrainConfig(method="2dgs", bucket_min_size=65_536, **settings)
+        return _train_two_steps(monkeypatch, config, seed=92)
 
     with _backend_env("pallas"):
         monkeypatch.setattr(projection_2dgs, "_proj_2dgs_fwd_pallas", fwd)
@@ -407,7 +368,13 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         monkeypatch.setattr(sh, "_sh_dense_fwd_coalesced_pallas", sh_fwd)
         monkeypatch.setattr(rasterize_2dgs, "_pack_aos_2dgs_pallas", pack)
         monkeypatch.setattr(rasterize_2dgs, "_backward_2dgs_pallas", raster_bwd)
-        cases = [dict(), dict(geom=True), dict(strategy="mcmc", geom=True), dict(scale_reg=0.01)]
+        geometry = dict(normal_loss_weight=0.05, dist_loss_weight=0.01)
+        cases = [
+            dict(),
+            geometry,
+            dict(strategy=MCMCStrategy(), **geometry),
+            dict(scale_reg=0.01),
+        ]
         refs = []
         for kw in cases:
             refs.append(run(**kw))
@@ -547,14 +514,43 @@ def test_trainer_compact_sh3_records():
         )
 
 
+def _projection_adam_step(params, m, v, rates, n: int, vm, ks, config: TrainConfig):
+    """One step for the first ``n`` rows of the arrays, compiled anew."""
+    cap = params["means"].shape[0]
+    cameras, target = Cameras(vm, ks, 96, 80), jnp.full((1, 80, 96, 3), 0.4, jnp.float32)
+    spec = _step.StepSpec(
+        backend="pallas",
+        render=render_config(
+            config, cameras, 3, depth=None, geometry=False, max_intersections=65536
+        ),
+        loss=loss_config(config, 1.0, has_depth=False),
+        capacity=cap,
+        is_padded=True,
+        num_cameras=1,
+        height=80,
+        width=96,
+        has_stats=True,
+        has_radii=True,
+    )
+    stats = [jnp.zeros(cap, jnp.float32) for _ in range(3)]
+    inputs = _step.StepInputs(*[None] * len(_step.StepInputs._fields))._replace(
+        learning_rates=rates,
+        num_gaussians=jnp.int32(n),
+        aux=AuxState(),
+        record=empty_record(jax.devices()[0]),
+    )
+    return _step.compiled_step.__wrapped__(spec)(
+        _step.StepState(*jax.tree.map(jnp.copy, (params, m, v)), *stats),
+        Batch(cameras, target),
+        inputs,
+    )
+
+
 @pytest.mark.gpu
 @pytest.mark.pallas
 def test_trainer_projection_adam(monkeypatch):
     """Compare both complete steps on identical raster cotangents, including visible padding."""
     from splatax._src.pallas import isect, projection, rasterize
-    from splatax.train import _step
-    from splatax.train._loss import LossConfig
-    from splatax.train._step_types import StepInputs, StepSpec, StepState, TrainBatch
 
     n, cap = 259, 269  # partial last CTA; even the padding projects into the image
     xyz, q, s, _, sh, vm, ks, _ = _make_scene(seed=119, n=cap, c=1)
@@ -571,8 +567,7 @@ def test_trainer_projection_adam(monkeypatch):
     # A single zero-state component in an otherwise nonzero vector must stay untouched.
     for state in (m, v):
         state["quats"] = state["quats"].at[1, 0].set(0.0)
-    rates = jnp.array([0.007, 0.001, 0.05, 0.003, 0.002, 0.0001], jnp.float32)
-    target = jnp.full((1, 80, 96, 3), 0.4, jnp.float32)
+    rates = np.array([0.007, 0.001, 0.05, 0.003, 0.002, 0.0001], np.float32)
     calls = []
     orig_bwd = projection._proj_3dgs_bwd_pallas
 
@@ -596,32 +591,7 @@ def test_trainer_projection_adam(monkeypatch):
 
     def run(fn):
         monkeypatch.setattr(_step, "render_3d", fn)
-        step = _step.build_compiled_train_step(
-            spec=StepSpec(
-                cap=cap,
-                cameras=1,
-                height=80,
-                width=96,
-                sh_degree=3,
-                update_default_stats=True,
-                need_radii_stat=True,
-                is_bucketed=True,
-                opt_hparams=tuple((k, 0.83, 0.97, 1e-7) for k in params),
-                max_isects=65536,
-            ),
-            cfg=TrainConfig(tile_size=16),
-            loss_cfg=LossConfig(ssim_lambda=0.2, opacity_reg=0.0, scale_reg=0.0),
-            fused6_backend="pallas",
-            visible_only=True,
-            fuse_projection_activations=True,
-        )
-        stats = [jnp.zeros(cap, jnp.float32) for _ in range(3)]
-        inputs = jax.tree.map(lambda x: x.copy(), (params, m, v))
-        return step(
-            StepState(*inputs, *stats),
-            TrainBatch(Cameras(vm, ks, 96, 80), target),
-            StepInputs(lrs=rates, n_active=jnp.int32(n)),
-        )
+        return _projection_adam_step(params, m, v, rates, n, vm, ks, TrainConfig())
 
     with _backend_env("pallas"):
         expected, actual = run(without_carriers), run(render_3d)
@@ -657,9 +627,6 @@ def test_trainer_projection_adam_extended(
 ):
     """Verify fused projection Adam + compact_vis + mask_sh_grad across reg, AA, and absgrad."""
     from splatax._src.pallas import isect, projection, rasterize
-    from splatax.train import _step
-    from splatax.train._loss import LossConfig
-    from splatax.train._step_types import StepInputs, StepSpec, StepState, TrainBatch
 
     n, cap = 259, 269
     xyz, q, s, _, sh, vm, ks, _ = _make_scene(seed=127, n=cap, c=1)
@@ -673,8 +640,7 @@ def test_trainer_projection_adam_extended(
     }
     m = {k: jnp.full_like(x, 0.02).at[2].set(0.0) for k, x in params.items()}
     v = {k: jnp.full_like(x, 0.01).at[2].set(0.0) for k, x in params.items()}
-    rates = jnp.array([0.007, 0.001, 0.05, 0.003, 0.002, 0.0001], jnp.float32)
-    target = jnp.full((1, 80, 96, 3), 0.4, jnp.float32)
+    rates = np.array([0.007, 0.001, 0.05, 0.003, 0.002, 0.0001], np.float32)
     calls = []
     orig_bwd = projection._proj_3dgs_bwd_pallas
 
@@ -695,35 +661,21 @@ def test_trainer_projection_adam_extended(
     monkeypatch.setattr(projection, "_proj_3dgs_bwd_pallas", bwd)
     monkeypatch.setattr(rasterize, "_backward_3dgs_pallas", raster_grads)
 
+    config = TrainConfig(
+        strategy=DefaultStrategy(absgrad=absgrad),
+        antialiased=antialiased,
+        opacity_reg=opacity_reg,
+        scale_reg=scale_reg,
+    )
+    options = _step._options
+
     def run(fast: bool):
         with monkeypatch.context() as mp:
             mp.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1 if fast else 1_000_000)
-            step = _step.build_compiled_train_step(
-                spec=StepSpec(
-                    cap=cap,
-                    cameras=1,
-                    height=80,
-                    width=96,
-                    sh_degree=3,
-                    update_default_stats=True,
-                    need_radii_stat=True,
-                    is_bucketed=True,
-                    opt_hparams=tuple((k, 0.83, 0.97, 1e-7) for k in params),
-                    max_isects=65536,
-                ),
-                cfg=TrainConfig(tile_size=16, antialiased=antialiased, absgrad=absgrad),
-                loss_cfg=LossConfig(ssim_lambda=0.2, opacity_reg=opacity_reg, scale_reg=scale_reg),
-                fused6_backend="pallas",
-                visible_only=fast,
-                fuse_projection_activations=fast,
-            )
-            stats = [jnp.zeros(cap, jnp.float32) for _ in range(3)]
-            inputs = jax.tree.map(lambda x: x.copy(), (params, m, v))
-            return step(
-                StepState(*inputs, *stats),
-                TrainBatch(Cameras(vm, ks, 96, 80), target),
-                StepInputs(lrs=rates, n_active=jnp.int32(n)),
-            )
+            if not fast:
+                mp.setattr(_step.StepSpec, "fuses_projection", False)
+                mp.setattr(_step, "_options", lambda s: options(s)._replace(visible_only=False))
+            return _projection_adam_step(params, m, v, rates, n, vm, ks, config)
 
     with _backend_env("pallas"):
         expected, actual = run(False), run(True)

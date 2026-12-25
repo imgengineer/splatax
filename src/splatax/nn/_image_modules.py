@@ -101,7 +101,7 @@ class CameraOptModule(nnx.Module):
 
         ``viewmats`` has shape ``(..., 4, 4)`` and ``embed_ids`` the batch shape ``...``. The
         result ``inv(delta) @ viewmats`` is the inverse of the corrected pose
-        ``camtoworlds @ delta``; see :func:`~splatax.training.apply_pose_deltas_to_viewmats`.
+        ``camtoworlds @ delta``; see :func:`~splatax.nn.apply_pose_deltas_to_viewmats`.
         """
         return apply_pose_deltas_to_viewmats(self.embeds.get_value(), viewmats, embed_ids)
 
@@ -112,7 +112,7 @@ class CameraOptModule(nnx.Module):
         Returns ``camtoworlds @ delta``, where ``delta`` is the rigid transform built from
         the translation in the first three entries of each embedding and the 6D rotation,
         offset from the identity, in the last six; see
-        :func:`~splatax.training.apply_pose_deltas_to_camtoworlds`.
+        :func:`~splatax.nn.apply_pose_deltas_to_camtoworlds`.
         """
         return apply_pose_deltas_to_camtoworlds(self.embeds.get_value(), camtoworlds, embed_ids)
 
@@ -354,7 +354,7 @@ class PPISP(nnx.Module):
         The keys are ``exposure`` ``(num_frames,)``, ``vignetting`` ``(num_cameras, 3)``,
         ``color_matrix_delta`` ``(num_frames, 3, 3)``, ``color_bias`` ``(num_frames, 3)`` and
         ``crf_gamma_delta`` ``(num_cameras, 3)``, the layout that
-        :func:`~splatax.training.apply_ppisp` takes.
+        :func:`~splatax.nn.apply_ppisp` takes.
         """
         return {
             "exposure": self.exposure.get_value(),
@@ -379,7 +379,7 @@ class PPISP(nnx.Module):
         """Return the quadratic regularization of the parameters, weighted by ``config``.
 
         Each parameter contributes the mean of its squared values times its weight; see
-        :func:`~splatax.training.ppisp_regularization_loss`.
+        :func:`~splatax.nn.ppisp_regularization_loss`.
         """
         return ppisp_regularization_loss(self.param_dict(), self.config)
 

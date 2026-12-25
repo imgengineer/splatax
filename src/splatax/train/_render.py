@@ -6,12 +6,13 @@
 from __future__ import annotations
 
 from .._src.cameras import Cameras
-from ..rendering._config import DepthMode, RenderConfig, RenderMethod
+from ..densify import DefaultStrategy
+from ..rendering._config import DepthMode, RenderConfig
 from ._config import TrainConfig
 
 
 def render_config(
-    cfg: TrainConfig,
+    config: TrainConfig,
     cameras: Cameras,
     sh_degree: int,
     *,
@@ -19,27 +20,28 @@ def render_config(
     geometry: bool = False,
     max_intersections: int | None = None,
 ) -> RenderConfig:
-    """Settings that render ``cameras`` in the mode of ``cfg``.
+    """Settings that render ``cameras`` with the method of ``config``.
 
     ``geometry`` asks for the normals and the depth distortion of the 2DGS losses.
     """
-    method: RenderMethod = cfg.mode
+    method = config.method
     if not cameras.is_plain_pinhole:
-        if cfg.mode == "2dgs":
-            raise ValueError("mode='2dgs' needs pinhole cameras without distortion")
+        if method == "2dgs":
+            raise ValueError("method='2dgs' needs pinhole cameras without distortion")
         method = "3dgut"
     near, far = (0.2, 200.0) if method == "2dgs" else (0.01, 1e10)
+    strategy = config.strategy
     return RenderConfig(
         method=method,
         sh_degree=sh_degree,
         depth=depth,
         normals=geometry,
         distortion=geometry,
-        near=near if cfg.near_plane is None else float(cfg.near_plane),
-        far=far if cfg.far_plane is None else float(cfg.far_plane),
-        antialiased=cfg.antialiased,
-        tile_size=cfg.tile_size,
+        near=near if config.near is None else config.near,
+        far=far if config.far is None else config.far,
+        antialiased=config.antialiased,
+        tile_size=config.tile_size,
         max_intersections=max_intersections,
-        absgrad=cfg.absgrad,
-        deterministic=cfg.deterministic,
+        absgrad=isinstance(strategy, DefaultStrategy) and strategy.absgrad,
+        deterministic=config.deterministic,
     )

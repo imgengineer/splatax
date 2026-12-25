@@ -18,13 +18,15 @@ import numpy as np
 import pytest
 
 import splatax._src.ops as ops
-from splatax import ActivatedGaussians, Cameras, RenderConfig, render
+from _training import run_steps, state_arrays
+from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, render
 from splatax._src.backend import use_pallas
 from splatax._src.numerics import _take_fixed_order
 from splatax._src.ops.projection import project_3dgs
 from splatax._src.ops.rasterization import rasterize_3dgs
+from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.losses import fused_l1_ssim_loss
-from splatax.train import TrainConfig, Trainer, create_splats_from_points
+from splatax.train import Batch, TrainConfig, create_state
 
 requires_pallas = pytest.mark.skipif(
     not use_pallas(jnp.float32), reason="deterministic GPU backward is Pallas-only"
@@ -234,20 +236,19 @@ def test_deterministic_rejects_unsupported_configurations(monkeypatch: pytest.Mo
     two_scenes = jax.tree.map(lambda x: jnp.stack([x, x]), scene)
     with pytest.raises(NotImplementedError, match="one scene per call"):
         render(*two_scenes, RenderConfig(deterministic=True))
-    means = params[0]
-    splats = create_splats_from_points(means[:16], jnp.full((16, 3), 0.5), sh_degree=1)
+    gaussians = Gaussians.from_points(params[0][:16], jnp.full((16, 3), 0.5), sh_degree=1)
 
     def make(**kw):
-        return Trainer(splats, TrainConfig(sh_degree=1, deterministic=True, **kw))
+        return create_state(gaussians, TrainConfig(sh_degree=1, deterministic=True, **kw))
 
-    for bad in ({"mode": "2dgs"}, {"post_processing": "bilateral_grid"}):
+    for bad in ({"method": "2dgs"}, {"post_processing": "bilateral_grid"}):
         with pytest.raises(ValueError, match="deterministic=True"):
             make(**bad)
-    make(absgrad=True)
+    make(strategy=DefaultStrategy(absgrad=True))
     make(pose_opt=True)
     make(post_processing="ppisp")
     # The depth loss needs XLA's deterministic scatter on GPU (XLA reads the flag at startup;
-    # the trainer only checks that it is set).
+    # `create_state` only checks that it is set).
     monkeypatch.setenv("XLA_FLAGS", "--xla_gpu_deterministic_ops=true")
     make(depth_loss=True)
     monkeypatch.delenv("XLA_FLAGS")
@@ -258,8 +259,8 @@ def test_deterministic_rejects_unsupported_configurations(monkeypatch: pytest.Mo
             make(depth_loss=True)
 
 
-def _train_twice(cfg_kw: dict, steps: int = 12, depth: bool = False, cams: int = 1):
-    """Train two identical trainers for ``steps`` steps; return both final parameter dicts.
+def _train_twice(options: dict, steps: int = 12, depth: bool = False, cams: int = 1):
+    """Train twice for ``steps`` steps; return the final arrays of both runs.
 
     Each step renders ``cams`` images of one physical camera from nearby positions.
     """
@@ -271,53 +272,50 @@ def _train_twice(cfg_kw: dict, steps: int = 12, depth: bool = False, cams: int =
     vm = vm.at[:, 0, 3].set((jnp.arange(cams) - (cams - 1) / 2) * 0.05)
     K = jnp.tile(jnp.array([[64.0, 0.0, 24.0], [0.0, 64.0, 24.0], [0.0, 0.0, 1.0]]), (cams, 1, 1))
     tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(cams, 48, 48, 3)), jnp.float32)
-    image_ids = jnp.arange(cams, dtype=jnp.int32)
-    camera_ids = jnp.zeros((cams,), jnp.int32)
-    extra = {}
+    batch = Batch(Cameras(vm, K, 48, 48), tgt, jnp.arange(cams, dtype=jnp.int32))
     if depth:
-        extra = {
-            "depth_points": jnp.asarray(rng.uniform(0.0, 47.0, size=(64, 2)), jnp.float32),
-            "depth_values": jnp.asarray(rng.uniform(2.5, 4.0, size=(64,)), jnp.float32),
-        }
-    cfg = TrainConfig(
+        batch = batch._replace(
+            depth_points=jnp.asarray(rng.uniform(0.0, 47.0, size=(cams, 64, 2)), jnp.float32),
+            depth_values=jnp.asarray(rng.uniform(2.5, 4.0, size=(cams, 64)), jnp.float32),
+        )
+    config = TrainConfig(
+        **{"strategy": DefaultStrategy(refine_start_iter=4, refine_every=4), **options},
         max_steps=steps,
         sh_degree=1,
         deterministic=True,
-        cap_max=320,
-        use_bucketing=True,
         bucket_min_size=64,
-        **cfg_kw,
     )
-    out = []
-    for _ in range(2):
-        splats = create_splats_from_points(jnp.asarray(pts), jnp.asarray(cols), sh_degree=1)
-        tr = Trainer(splats, cfg, num_views=cams)
-        tr.strategy.refine_start_iter = 4
-        tr.strategy.refine_every = 4
-        for s in range(steps):
-            tr.train_step(s, vm, K, tgt, image_ids=image_ids, camera_ids=camera_ids, **extra)
-        tr.sync_bucket()
-        out.append({k: np.asarray(v.get_value()) for k, v in tr.scene.splats.items()})
-    return out
+    gaussians = Gaussians.from_points(pts, cols, sh_degree=1)
+    states = [create_state(gaussians, config, num_views=cams) for _ in range(2)]
+    return [state_arrays(run_steps(state, batch, range(steps))[0]) for state in states]
 
 
 @pytest.mark.parametrize(
-    ("cfg_kw", "cams"),
+    ("options", "cams"),
     [
-        pytest.param({"strategy": "default"}, 1, id="default"),
-        pytest.param({"strategy": "mcmc"}, 1, id="mcmc"),
+        pytest.param({}, 1, id="default"),
+        pytest.param(
+            {"strategy": MCMCStrategy(cap_max=320, refine_start_iter=4, refine_every=4)},
+            1,
+            id="mcmc",
+        ),
         pytest.param({"pose_opt": True}, 1, id="pose_opt"),
         pytest.param({"post_processing": "ppisp"}, 1, id="ppisp"),
-        pytest.param({"absgrad": True}, 1, id="absgrad"),
-        pytest.param({"strategy": "default"}, 3, id="3cams"),
+        pytest.param(
+            {"strategy": DefaultStrategy(absgrad=True, refine_start_iter=4, refine_every=4)},
+            1,
+            id="absgrad",
+        ),
+        pytest.param({}, 3, id="3cams"),
         pytest.param({"pose_opt": True}, 3, id="3cams-pose_opt"),
         pytest.param({"post_processing": "ppisp"}, 3, id="3cams-ppisp"),
     ],
 )
-def test_trainer_deterministic_runs_are_bitwise_identical(cfg_kw: dict, cams: int):
-    """Two trainers fed the same steps end with bit-identical parameters, through refinement."""
-    a, b = _train_twice(cfg_kw, cams=cams)
-    for k in ("means", "scales", "quats", "opacities", "sh0", "shN"):
+def test_trainer_deterministic_runs_are_bitwise_identical(options: dict, cams: int):
+    """Two runs of the same steps end with bit-identical arrays, through refinement."""
+    a, b = _train_twice(options, cams=cams)
+    assert a["params.means"].shape[0] != 256, "the strategy did not change the Gaussians"
+    for k in a:
         np.testing.assert_array_equal(_bits(a[k]), _bits(b[k]), err_msg=k)
 
 

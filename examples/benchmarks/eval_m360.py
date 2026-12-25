@@ -651,37 +651,30 @@ GSPLAT_REF_2DGS: dict[str, dict[str, dict[str, float]]] = {
 }
 
 
-def _snapshot_active_splats(trainer: Any, n_active: int, out_path: Path) -> None:
-    """Write active [:n_active] splat arrays to .npz without mutating GPU bucket state."""
-    import numpy as np
-    from flax import nnx
+def _save_gaussians(state: Any, out_path: Path) -> None:
+    """Write the Gaussians of a ``TrainState`` to an .npz file.
 
-    arrays: dict[str, np.ndarray] = {}
-    if trainer._bucket is not None:
-        for k, v in trainer._bucket["params"].items():
-            arrays[k] = np.asarray(v)[:n_active].copy()
-    else:
-        for k, v in trainer.scene.splats.items():
-            val = v.get_value() if isinstance(v, nnx.Variable) else v
-            arrays[k] = np.asarray(val)[:n_active].copy()
-    if float(getattr(trainer, "_shn_v_thr", -1.0)) >= 0.0 and "shN" in arrays:
-        v_row: np.ndarray | None = None
-        if trainer._bucket is not None:
-            v_shn = trainer._bucket.get("exp_avg_sqs", {}).get("shN")
-            if v_shn is not None:
-                v_row = np.asarray(v_shn)[:n_active]
-        elif "shN" in trainer.optimizers:
-            opt_s = trainer.optimizers["shN"]
-            p_s = opt_s.param_groups[0]["params"][0]
-            st_s = opt_s.state.get(opt_s._param_key(p_s))
-            if st_s is not None and "exp_avg_sq" in st_s:
-                v_row = np.asarray(st_s["exp_avg_sq"])[:n_active]
-        if v_row is not None:
-            arrays["shN"] = np.where(
-                v_row > np.float32(trainer._shn_v_thr), arrays["shN"], np.float32(0.0)
-            )
+    Unlike ``state.gaussians``, this needs no memory on the GPU, which would add to the peak that
+    is reported later.
+    """
+    import numpy as np
+
+    from splatax.densify import unpad
+
+    params, moments = unpad((state.params, state.exp_avg_sq.shN), state.num_gaussians)
+    shN = params.shN
+    if state.shn_threshold >= 0.0:  # The training renders without the other rows.
+        shN = np.where(moments > np.float32(state.shn_threshold), shN, np.float32(0.0))
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(out_path, **arrays)
+    np.savez(
+        out_path,
+        means=params.means,
+        quats=params.quats,
+        scales=params.log_scales,
+        opacities=params.logit_opacities,
+        sh0=params.sh0,
+        shN=shN,
+    )
 
 
 def run_train(
@@ -712,8 +705,8 @@ def run_train(
 ) -> dict[str, Any]:
     """Train one scene; ``stop_step`` ends it early on the unchanged ``max_steps`` schedule."""
     import jax
-    import jax.numpy as jnp
 
+    from splatax import Gaussians
     from splatax.data import (
         ColmapDataset,
         ColmapParser,
@@ -721,10 +714,25 @@ def run_train(
         make_u8_to_f32_transfer,
         prefetch_to_device,
     )
-    from splatax.densify import DefaultStrategy
-    from splatax.train import TrainConfig, Trainer, bucket_capacity, create_splats_from_points
+    from splatax.densify import DefaultStrategy, MCMCStrategy, bucket_capacity
+    from splatax.train import Batch, TrainConfig, create_state, train_step
 
     spec = CONFIGS[config_name]
+    strategy: DefaultStrategy | MCMCStrategy
+    if spec["strategy"] == "mcmc":
+        if grow_budget_max is not None or post_prune_every:
+            raise ValueError("grow_budget_max and post_prune_every need the default strategy")
+        strategy = MCMCStrategy(cap_max=int(spec["cap_max"]))
+    else:
+        strategy = DefaultStrategy(
+            absgrad=bool(spec["absgrad"]),
+            grow_grad2d=float(spec["grow_grad2d"]),
+            prune_opa=float(spec["prune_opa"]),
+            grow_budget_max=grow_budget_max,
+            post_prune_every=post_prune_every,
+            post_prune_stop_iter=post_prune_stop_iter,
+            post_prune_opa=post_prune_opa,
+        )
     factor = SCENE_FACTORS[scene_name]
     scene_dir = data_root / scene_name
     scene_out = out_dir / config_name / scene_name
@@ -740,8 +748,7 @@ def run_train(
     n_val = len(val_ds)
 
     train_frames = train_ds.to_frames(load_depths=False)
-    train_vms = [jnp.asarray(f.camera.viewmat[None], dtype=jnp.float32) for f in train_frames]
-    train_Ks = [jnp.asarray(f.camera.K[None], dtype=jnp.float32) for f in train_frames]
+    train_cameras = [f.camera.to_cameras() for f in train_frames]
     h, w = int(train_frames[0].camera.height), int(train_frames[0].camera.width)
 
     loader = train_ds.to_grain_dataloader(
@@ -759,13 +766,12 @@ def run_train(
     load_s = time.perf_counter() - t_load0
 
     scene_scale = float(parser.scene_scale) * 1.1
-    scene = create_splats_from_points(
+    gaussians = Gaussians.from_points(
         parser.points,
         parser.points_rgb / 255.0,
         sh_degree=3,
-        init_opacity=float(spec["init_opacity"]),
-        init_scale=float(spec["init_scale"]),
-        scene_id=scene_name,
+        opacity=float(spec["init_opacity"]),
+        scale=float(spec["init_scale"]),
     )
     # Every change of capacity bucket recompiles the CuTe kernels (~2.5 s), so skip the early ones
     # where that leaves the reported peak memory alone. MCMC grows to exactly cap_max: start one
@@ -782,11 +788,11 @@ def run_train(
     else:
         bucket_min_size = 1024
     cfg = TrainConfig(
+        method=spec["mode"],
+        strategy=strategy,
         max_steps=max_steps,
         sh_degree=3,
         sh_degree_interval=1000,
-        init_opacity=float(spec["init_opacity"]),
-        init_scale=float(spec["init_scale"]),
         means_lr=1.6e-4,
         means_lr_final=1.6e-6,
         scales_lr=5e-3,
@@ -794,7 +800,7 @@ def run_train(
         quats_lr=1e-3,
         sh0_lr=2.5e-3,
         shN_lr=2.5e-3 / 20.0,
-        shN_moment_dtype=shN_moment_dtype,
+        shN_moments=shN_moment_dtype,
         shn_active_ratio=shn_active_ratio,
         shn_active_start_iter=shn_active_start_iter,
         shn_active_update_every=shn_active_update_every,
@@ -810,28 +816,13 @@ def run_train(
         normal_start_iter=int(spec["normal_start_iter"]),
         dist_loss_weight=float(spec["dist_loss_weight"]),
         dist_start_iter=int(spec["dist_start_iter"]),
-        strategy=spec["strategy"],
-        mode=spec["mode"],
-        absgrad=bool(spec["absgrad"]),
         antialiased=bool(spec["antialiased"]),
-        cap_max=int(spec["cap_max"]),
-        grow_budget_max=grow_budget_max,
-        post_prune_every=post_prune_every,
-        post_prune_stop_iter=post_prune_stop_iter,
-        post_prune_opa=post_prune_opa,
         seed=seed,
-        use_jit=True,
-        use_bucketing=True,
         bucket_min_size=bucket_min_size,
         bucket_step=bucket_step,
-        adaptive_max_isects=True,
-        cache_images=cache_images,
-        num_workers=num_workers,
     )
-    trainer = Trainer(scene, cfg, scene_scale=scene_scale, num_views=n_train)
-    if isinstance(trainer.strategy, DefaultStrategy):
-        trainer.strategy.grow_grad2d = float(spec["grow_grad2d"])
-        trainer.strategy.prune_opa = float(spec["prune_opa"])
+    state = create_state(gaussians, cfg, scene_scale=scene_scale, num_views=n_train)
+    del gaussians
 
     eval_steps = [s for s in spec["eval_steps"] if s <= max_steps]
     if max_steps not in eval_steps:
@@ -848,24 +839,22 @@ def run_train(
 
     t0 = time.perf_counter()
     paused_s = 0.0
-    last_res: dict[str, Any] = {}
     completed = False
     try:
         for step, (idx, rgb_u8) in enumerate(prefetch_to_device(data_iter)):
-            tgt = u8_to_f32(rgb_u8)
-            last_res = trainer.train_step(step, train_vms[idx], train_Ks[idx], tgt, sync_loss=False)
+            state, metrics = train_step(state, Batch(train_cameras[idx], u8_to_f32(rgb_u8)))
 
             if step in save_targets:
                 target_step = save_targets[step]
-                jax.block_until_ready(last_res["loss"])
+                jax.block_until_ready(metrics.loss)
                 elapsed_s = (time.perf_counter() - t0) - paused_s
                 peak_mem_gb = float(gpu.memory_stats()["peak_bytes_in_use"]) / (1024**3)
-                n_gs = int(last_res["num_gaussians"])
-                loss_val = float(last_res["loss"])
+                n_gs = metrics.num_gaussians
+                loss_val = float(metrics.loss)
 
                 t_save0 = time.perf_counter()
                 ckpt_path = scene_out / f"ckpt_{target_step}.npz"
-                _snapshot_active_splats(trainer, n_gs, ckpt_path)
+                _save_gaussians(state, ckpt_path)
                 save_dt = time.perf_counter() - t_save0
                 paused_s += save_dt
 
@@ -876,23 +865,23 @@ def run_train(
                     "peak_mem_gb": peak_mem_gb,
                     "num_gs": n_gs,
                     "loss": loss_val,
-                    "max_isects_cap": int(trainer._max_isects_cap),
+                    "max_isects_cap": state.pairs.size,
                     "ckpt_path": str(ckpt_path),
                 }
                 print(
                     f"  [{config_name}/{scene_name} @ {key}] time={elapsed_s:.1f}s "
-                    f"mem={peak_mem_gb:.2f}GB #GS={n_gs:,} isect_cap={trainer._max_isects_cap:,} "
+                    f"mem={peak_mem_gb:.2f}GB #GS={n_gs:,} isect_cap={state.pairs.size:,} "
                     f"loss={loss_val:.4f}",
                     flush=True,
                 )
             elif (step + 1) % 10000 == 0:
-                jax.block_until_ready(last_res["loss"])
+                jax.block_until_ready(metrics.loss)
                 elapsed_s = (time.perf_counter() - t0) - paused_s
                 peak_mem_gb = float(gpu.memory_stats()["peak_bytes_in_use"]) / (1024**3)
                 print(
                     f"  [{config_name}/{scene_name} @ {step + 1:5d}] time={elapsed_s:.1f}s "
-                    f"mem={peak_mem_gb:.2f}GB #GS={int(last_res['num_gaussians']):,} "
-                    f"loss={float(last_res['loss']):.4f}",
+                    f"mem={peak_mem_gb:.2f}GB #GS={metrics.num_gaussians:,} "
+                    f"loss={float(metrics.loss):.4f}",
                     flush=True,
                 )
         completed = True

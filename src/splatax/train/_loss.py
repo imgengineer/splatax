@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Training objective shared by the fused, the unfused and the eager steps."""
+"""Objective of the training."""
 
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -26,44 +25,63 @@ from ..nn._image_modules import (
     ppisp_regularization_loss,
 )
 from ..rendering._common import Rendered
-from ._config import _sample_depth_at_points
-from ._step_types import TrainBatch
+from ..rendering._config import DepthMode
+from ._batch import Batch
+from ._config import PostProcessing, TrainConfig
 
 
-@dataclass(frozen=True)
-class LossConfig:
+class LossConfig(NamedTuple):
+    """Settings of the loss that a step is compiled for."""
+
     ssim_lambda: float
     opacity_reg: float
     scale_reg: float
-    post_mode: str = "none"
-    depth_lambda: float = 0.0
-    scene_scale: float = 1.0
-    bilateral_grid_tv_weight: float = 0.0
-    ppisp_reg_weight: float = 0.0
-    ppisp_cfg: PPISPConfig | None = None
-    normal_loss_depth: Literal["expected", "accumulated"] = "expected"
-
-    @classmethod
-    def from_trainer(cls, trainer: Any) -> LossConfig:
-        cfg = trainer.cfg
-        return cls(
-            ssim_lambda=cfg.ssim_lambda,
-            opacity_reg=cfg.opacity_reg,
-            scale_reg=cfg.scale_reg,
-            post_mode=cfg.post_processing,
-            depth_lambda=cfg.depth_lambda,
-            scene_scale=trainer.scene_scale,
-            bilateral_grid_tv_weight=cfg.bilateral_grid_tv_weight,
-            ppisp_reg_weight=cfg.ppisp_reg_weight,
-            ppisp_cfg=trainer.ppisp.config if trainer.ppisp is not None else None,
-            normal_loss_depth=cfg.normal_loss_depth,
-        )
+    normal_loss_depth: DepthMode
+    post_processing: PostProcessing
+    post_reg: float
+    depth_weight: float
+    depth_scale: float
 
 
-def _weighted_term(weight: float | Array, term: Array) -> Array:
-    if isinstance(weight, float):
-        return weight * term if weight > 0 else jnp.float32(0)
-    # A disabled term may be non-finite. Mask both factors for dynamic JIT weights.
+def loss_config(config: TrainConfig, scene_scale: float, *, has_depth: bool) -> LossConfig:
+    """Settings of ``config``. Those of a term that is off have a fixed value."""
+    post_reg = {
+        "none": 0.0,
+        "bilateral_grid": config.bilateral_grid_tv_weight,
+        "ppisp": config.ppisp_reg_weight,
+    }[config.post_processing]
+    return LossConfig(
+        ssim_lambda=config.ssim_lambda,
+        opacity_reg=config.opacity_reg,
+        scale_reg=config.scale_reg,
+        normal_loss_depth=config.normal_loss_depth,
+        post_processing=config.post_processing,
+        post_reg=post_reg,
+        depth_weight=config.depth_lambda if has_depth else 0.0,
+        depth_scale=scene_scale if has_depth else 1.0,
+    )
+
+
+def _sample_depth_at_points(depth_map: Array, points_2d: Array) -> Array:
+    """Differentiable bilinear sampling of ``depth_map [H, W]`` at ``points_2d [M, 2]`` ``(u, v)``."""
+    h, w = int(depth_map.shape[0]), int(depth_map.shape[1])
+    u = jnp.clip(points_2d[:, 0], 0.0, float(max(w - 1, 0)))
+    v = jnp.clip(points_2d[:, 1], 0.0, float(max(h - 1, 0)))
+    u0 = jnp.floor(u).astype(jnp.int32)
+    v0 = jnp.floor(v).astype(jnp.int32)
+    u1 = jnp.minimum(u0 + 1, w - 1)
+    v1 = jnp.minimum(v0 + 1, h - 1)
+    wu = u - u0.astype(jnp.float32)
+    wv = v - v0.astype(jnp.float32)
+    d00 = depth_map[v0, u0]
+    d01 = depth_map[v0, u1]
+    d10 = depth_map[v1, u0]
+    d11 = depth_map[v1, u1]
+    return (1.0 - wv) * ((1.0 - wu) * d00 + wu * d01) + wv * ((1.0 - wu) * d10 + wu * d11)
+
+
+def _weighted(weight: Array, term: Array) -> Array:
+    """``weight * term``, or 0 for the weight 0 even if ``term`` is not finite."""
     enabled = weight > 0
     return jnp.where(enabled, weight, 0.0) * jnp.where(enabled, term, 0.0)
 
@@ -120,44 +138,57 @@ fused_geometry_loss.defvjp(_fused_geometry_loss_fwd, _fused_geometry_loss_bwd)
 
 def image_loss(
     out: Rendered,
-    batch: TrainBatch,
-    cfg: LossConfig,
+    batch: Batch,
+    config: LossConfig,
     *,
-    post_params: Any,
-    geometry_weights: tuple[float | Array, float | Array] | None,
+    post_params: Any = None,
+    geometry_weights: tuple[Array, Array] | None = None,
     geometry_backend: str | None = None,
-    allow_rgbd: bool = False,
+    accepts_depth: bool = False,
     tile_sampling: tuple[Array, Array, int] | None = None,
 ) -> Array:
-    """Apply appearance corrections, then image, geometry and auxiliary losses."""
-    rgb = out.image if allow_rgbd else out.image[..., :3]
-    if cfg.post_mode == "bilateral_grid":
+    """Loss of the rendered images after the color corrections.
+
+    Args:
+        out: Rendered images.
+        batch: Training images.
+        config: Settings.
+        post_params: Parameters of the color corrections.
+        geometry_weights: Weights of the normal and the distortion loss of 2DGS.
+        geometry_backend: Back end whose kernel computes these two losses.
+        accepts_depth: The kernel of the image loss skips a fourth channel of the rendered images.
+        tile_sampling: Fraction of the tiles that pass on their gradient, seed and tile size.
+    """
+    rgb = out.image if accepts_depth else out.image[..., :3]
+    if config.post_processing == "bilateral_grid":
         assert batch.image_ids is not None
         rgb = apply_bilateral_grid(post_params, rgb, batch.image_ids)
-    elif cfg.post_mode == "ppisp":
+    elif config.post_processing == "ppisp":
         assert batch.image_ids is not None and batch.camera_ids is not None
         rgb = apply_ppisp(post_params, rgb, batch.image_ids, batch.camera_ids)
     if tile_sampling is not None:
-        keep, seed, tile_size = tile_sampling
-        rgb = _mask_tile_gradients_unbiased(rgb, keep, seed, tile_size=tile_size, reweight=False)
+        keep_ratio, seed, tile_size = tile_sampling
+        rgb = _mask_tile_gradients_unbiased(
+            rgb, keep_ratio, seed, tile_size=tile_size, reweight=False
+        )
     target = batch.target_rgb
     if batch.mask is not None:
         rgb = jnp.where(batch.mask[..., None], rgb, 0)
         target = jnp.where(batch.mask[..., None], target, 0)
-    loss = fused_l1_ssim_loss(rgb, target, ssim_lambda=cfg.ssim_lambda)
+    loss = fused_l1_ssim_loss(rgb, target, ssim_lambda=config.ssim_lambda)
     if geometry_weights is not None:
-        normal_w, dist_w = geometry_weights
+        normal_weight, dist_weight = geometry_weights
         if geometry_backend is not None:
             # The alpha that weights the depth normals is a constant, so alpha only has a gradient
             # where the expected depth divides by it.
-            expected = cfg.normal_loss_depth == "expected"
+            expected = config.normal_loss_depth == "expected"
             loss = loss + fused_geometry_loss(
                 out.image,
                 out.alpha if expected else jax.lax.stop_gradient(out.alpha),
                 out.normals,
                 out.distortion,
                 batch.cameras.Ks,
-                jnp.stack([jnp.float32(normal_w), jnp.float32(dist_w)]),
+                jnp.stack([normal_weight, dist_weight]),
                 expected,
                 geometry_backend,
             )
@@ -166,65 +197,56 @@ def image_loss(
             assert out.distortion is not None
             n_depth = out.depth_normals * jax.lax.stop_gradient(out.alpha)
             n_dot = jnp.sum(out.normals * n_depth, axis=-1)
-            loss = loss + _weighted_term(normal_w, jnp.mean(1.0 - n_dot))
-            loss = loss + _weighted_term(dist_w, jnp.mean(out.distortion))
+            loss = loss + _weighted(normal_weight, jnp.mean(1.0 - n_dot))
+            loss = loss + _weighted(dist_weight, jnp.mean(out.distortion))
     if batch.depth_points is not None:
         assert batch.depth_values is not None
-        depth = out.image[..., 3]
-        points = batch.depth_points.reshape(depth.shape[0], -1, 2)
-        sampled = jax.vmap(_sample_depth_at_points)(depth, points)
-        values = batch.depth_values.reshape(sampled.shape)
+        values = batch.depth_values
+        sampled = jax.vmap(_sample_depth_at_points)(out.image[..., 3], batch.depth_points)
         # Samples without a depth only pad the arrays. They add 0 to the sum of the mean, and
         # the last factor takes them out of its denominator.
         valid = values > 0
         num_valid = jnp.maximum(jnp.sum(valid, dtype=sampled.dtype), 1)
         depth_loss = depth_l1_loss(
-            jnp.where(valid, sampled, 0.0), values, scene_scale=cfg.scene_scale
+            jnp.where(valid, sampled, 0.0), values, scene_scale=config.depth_scale
         )
-        loss = loss + cfg.depth_lambda * depth_loss * (valid.size / num_valid)
-    if cfg.post_mode == "bilateral_grid" and cfg.bilateral_grid_tv_weight > 0:
-        loss = loss + cfg.bilateral_grid_tv_weight * total_variation_loss(post_params)
-    elif cfg.post_mode == "ppisp" and cfg.ppisp_reg_weight > 0:
-        assert cfg.ppisp_cfg is not None
-        loss = loss + cfg.ppisp_reg_weight * ppisp_regularization_loss(post_params, cfg.ppisp_cfg)
+        loss = loss + config.depth_weight * depth_loss * (valid.size / num_valid)
+    if config.post_processing == "bilateral_grid" and config.post_reg > 0:
+        loss = loss + config.post_reg * total_variation_loss(post_params)
+    elif config.post_processing == "ppisp" and config.post_reg > 0:
+        loss = loss + config.post_reg * ppisp_regularization_loss(post_params, PPISPConfig())
     return loss
 
 
-def regularize_splats(
+def regularization(
     loss: Array,
-    cfg: LossConfig,
+    config: LossConfig,
     scales: Array,
     opacities: Array,
     *,
-    activated: bool = False,
-    fused_adam: bool = False,
-    active_mask: Array | None = None,
-    n_active: Array | None = None,
+    activated: bool,
+    is_active: Array | None,
+    num_gaussians: Array,
 ) -> Array:
-    """Exclude bucket padding from both the sums and their denominators."""
-    # The fused Adam tail already adds these derivatives during the parameter update.
-    if cfg.opacity_reg > 0:
-        if fused_adam:
-            opacities = jax.lax.stop_gradient(opacities)
-        op = opacities if activated else jax.nn.sigmoid(opacities)
-        if active_mask is None:
-            mean_op = jnp.mean(op)
+    """Add the weighted mean opacity and scale to ``loss``.
+
+    ``activated`` tells whether ``scales`` and ``opacities`` are those values, or their logarithms
+    and logits. ``is_active`` marks the rows that are not padding.
+    """
+    if config.opacity_reg > 0:
+        opacities = opacities if activated else jax.nn.sigmoid(opacities)
+        if is_active is None:
+            mean = jnp.mean(opacities)
         else:
-            assert n_active is not None
-            mean_op = jnp.sum(jnp.where(active_mask, op, 0.0)) / jnp.maximum(
-                n_active.astype(jnp.float32), 1.0
-            )
-        loss = loss + cfg.opacity_reg * mean_op
-    if cfg.scale_reg > 0:
-        if fused_adam:
-            scales = jax.lax.stop_gradient(scales)
-        sc = scales if activated else jnp.exp(scales)
-        if active_mask is None:
-            mean_sc = jnp.mean(sc)
+            total = jnp.sum(jnp.where(is_active, opacities, 0.0))
+            mean = total / jnp.maximum(num_gaussians.astype(jnp.float32), 1.0)
+        loss = loss + config.opacity_reg * mean
+    if config.scale_reg > 0:
+        scales = scales if activated else jnp.exp(scales)
+        if is_active is None:
+            mean = jnp.mean(scales)
         else:
-            assert n_active is not None
-            mean_sc = jnp.sum(jnp.where(active_mask[:, None], sc, 0.0)) / jnp.maximum(
-                3.0 * n_active.astype(jnp.float32), 1.0
-            )
-        loss = loss + cfg.scale_reg * mean_sc
+            total = jnp.sum(jnp.where(is_active[:, None], scales, 0.0))
+            mean = total / jnp.maximum(3.0 * num_gaussians.astype(jnp.float32), 1.0)
+        loss = loss + config.scale_reg * mean
     return loss

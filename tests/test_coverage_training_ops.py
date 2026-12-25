@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests covering back-end selection, strategy, training, and Pallas extras."""
+"""Unit tests covering back-end selection, parts of the training, and Pallas extras."""
 
 from __future__ import annotations
 
 import builtins
+import json
 import sys
 import types
-from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,23 +18,29 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from _training import record_compiled_steps, run_steps, small_scene
+from splatax import Cameras, Gaussians, RenderConfig, io, render
 from splatax._src import backend
-from splatax.cameras import Cameras
 from splatax.data import ColmapCamera, Frame
-from splatax.densify import DefaultStrategy
-from splatax.nn import _image_modules as tmods
-from splatax.optim import SelectiveAdam
+from splatax.densify import DefaultStrategy, MCMCStrategy
+from splatax.losses import fused_l1_ssim_loss
+from splatax.nn import PPISP, BilateralGrid, CameraOptModule
 from splatax.rendering._common import Rendered
 from splatax.train import (
+    AuxState,
+    Batch,
+    Metrics,
     TrainConfig,
-    Trainer,
-    _checkpoint as checkpoint,
-    _trainer as tr_mod,
-    create_splats_from_points,
+    _checkpoint,
+    _loop,
+    _state,
+    _step,
+    create_state,
+    train_and_evaluate,
 )
-from splatax.train._loss import LossConfig
-from splatax.train._step import build_compiled_train_step
-from splatax.train._step_types import StepInputs, StepSpec, StepState, TrainBatch
+from splatax.train._loss import loss_config
+from splatax.train._pairs import empty_record
+from splatax.train._step import StepInputs, StepSpec, StepState
 
 
 def _has_cuda_sm90() -> bool:
@@ -44,11 +50,6 @@ def _has_cuda_sm90() -> bool:
     cc = getattr(devs[0], "compute_capability", "0.0") if devs else "0.0"
     parts = tuple(int(p) for p in str(cc).split(".")[:2])
     return parts >= (9, 0)
-
-
-# ---------------------------------------------------------------------------
-# splatax._src.backend
-# ---------------------------------------------------------------------------
 
 
 def test_backend_detection_and_selection(monkeypatch):
@@ -130,249 +131,187 @@ def test_backend_detection_and_selection(monkeypatch):
         backend.pallas_available.cache_clear()
 
 
-# ---------------------------------------------------------------------------
-# splatax.strategy.default
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("absgrad", [False, True])
+def test_custom_loop_collects_the_statistics_of_the_training(absgrad):
+    """``DefaultStrategy.accumulate`` takes the gradients of ``render``, here for two cameras."""
+    gaussians, batch = small_scene(sh_degree=0)
+    eye = jnp.eye(4)
+    # The second camera is farther away, and does not see the Gaussians in front of its plane.
+    viewmats = jnp.stack([eye, eye.at[2, 3].set(-3.0)])
+    cameras = batch.cameras.replace(viewmats=viewmats, Ks=jnp.tile(batch.cameras.Ks, (2, 1, 1)))
+    target = jnp.concatenate([batch.target_rgb, 1.0 - batch.target_rgb])
+    strategy = DefaultStrategy(absgrad=absgrad, refine_scale2d_stop_iter=100)
+    config = TrainConfig(sh_degree=0, strategy=strategy)
+    state, (loss,) = run_steps(create_state(gaussians, config), Batch(cameras, target), [0])
+
+    def loss_fn(perturbation):
+        out = render(
+            gaussians,
+            cameras,
+            RenderConfig(absgrad=absgrad, info=True),
+            means2d_perturbation=perturbation,
+        )
+        return fused_l1_ssim_loss(out.rgb, target), out.info.radii
+
+    n = gaussians.num_gaussians
+    (want, radii), gradient = jax.value_and_grad(loss_fn, has_aux=True)(jnp.zeros((2, n, 2)))
+    assert loss == pytest.approx(float(want), rel=1e-5)
+    stats = strategy.accumulate(strategy.init(gaussians), gradient, radii, width=48, height=40)
+    assert set(np.asarray(stats.count)) == {1.0, 2.0} and stats.radii.max() > 0.05
+    for name in ("grad2d", "count", "radii"):
+        got = getattr(state.stats, name)[:n]
+        np.testing.assert_allclose(got, getattr(stats, name), rtol=1e-3, atol=1e-7, err_msg=name)
 
 
-def test_default_strategy_extract_update_grow_prune_and_reset():
-    strat = DefaultStrategy(
-        absgrad=True,
-        refine_scale2d_stop_iter=1000,
-        grow_grad2d=0.0002,
-        grow_scale3d=0.05,
-        grow_scale2d=0.2,
-        prune_opa=0.1,
-        prune_scale3d=0.5,
-        prune_scale2d=0.8,
-        reset_every=100,
+def test_the_end_of_the_densification_frees_statistics_and_padding():
+    gaussians, batch = small_scene(40)
+    faint = jnp.arange(40) >= 30
+    gaussians = gaussians.replace(logit_opacities=jnp.where(faint, -9.0, 0.0))
+    strategy = DefaultStrategy(
+        grow_grad2d=1.0, refine_start_iter=0, refine_every=1, refine_stop_iter=3
     )
-    params = {
-        "means": jnp.zeros((3, 3), dtype=jnp.float32),
-        "scales": jnp.log(jnp.array([[0.01, 0.01, 0.01], [0.2, 0.2, 0.2], [0.9, 0.9, 0.9]])),
-        "quats": jnp.tile(jnp.array([[1.0, 0.0, 0.0, 0.0]]), (3, 1)),
-        "opacities": jnp.array([2.0, 2.0, -5.0], dtype=jnp.float32),
-    }
-    opts = {k: SelectiveAdam([params[k]], lr=1e-3) for k in params}
-    state = strat.initialize_state(scene_scale=1.0)
-
-    with pytest.raises(KeyError):
-        strat.step_pre_backward(params, opts, state, 0, {})
-    retained = {"flag": False}
-    shim = SimpleNamespace(
-        retain_grad=lambda: retained.__setitem__("flag", True),
-        absgrad=np.ones((1, 3, 2), dtype=np.float32) * 0.01,
-        grad=np.ones((1, 3, 2), dtype=np.float32) * 0.02,
-    )
-    strat.step_pre_backward(params, opts, state, 0, {"means2d": shim})
-    assert retained["flag"] is True
-    assert strat._extract_grads({"means2d": shim}).shape == (1, 3, 2)
-    assert strat._extract_grads({"means2d_absgrad": shim.absgrad}).shape == (1, 3, 2)
-    shim_grad_only = SimpleNamespace(grad=shim.grad)
-    assert strat._extract_grads({"means2d": shim_grad_only}).shape == (1, 3, 2)
-    with pytest.raises(KeyError, match="Missing 2D gradient"):
-        strat._extract_grads({})
-    with pytest.raises(KeyError, match="Missing required key"):
-        strat._update_state(params, state, {"width": 16})
-
-    # Packed update with 4D grads + batch_ids + radii tracking, and with 2D grads.
-    strat._update_state(
-        params,
-        state,
-        {
-            "width": 16,
-            "height": 16,
-            "n_cameras": 1,
-            "radii": jnp.array([[4, 4], [10, 10]], dtype=jnp.float32),
-            "gaussian_ids": jnp.array([0, 1], dtype=jnp.int32),
-            "camera_ids": jnp.array([0, 0], dtype=jnp.int32),
-            "batch_ids": jnp.array([0, 0], dtype=jnp.int32),
-            "means2d_grad": jnp.ones((1, 1, 3, 2), dtype=jnp.float32) * 0.05,
-        },
-        packed=True,
-    )
-    strat._update_state(
-        params,
-        state,
-        {
-            "width": 16,
-            "height": 16,
-            "n_cameras": 1,
-            "radii": jnp.array([[4, 4]], dtype=jnp.float32),
-            "gaussian_ids": jnp.array([0], dtype=jnp.int32),
-            "means2d_grad": jnp.ones((1, 2), dtype=jnp.float32) * 0.05,
-        },
-        packed=True,
-    )
-    # Dense update with refine_scale2d_stop_iter > 0.
-    strat._update_state(
-        params,
-        state,
-        {
-            "width": 16,
-            "height": 16,
-            "n_cameras": 1,
-            "radii": jnp.array([[[2, 2], [6, 6], [15, 15]]], dtype=jnp.float32),
-            "means2d_grad": jnp.ones((1, 3, 2), dtype=jnp.float32) * 0.05,
-        },
-        packed=False,
-    )
-    n_dupli, n_split = strat._grow_gs(params, opts, state, step=10)
-    assert n_dupli >= 1 and n_split >= 1
-    n_pruned = strat._prune_gs(params, opts, state, step=200)
-    assert n_pruned >= 1
-    assert strat._refine_and_reset_fused(
-        params, opts, state, step=200, should_refine=False, should_reset=True
-    ) == (0, 0, 0)
+    shapes, losses = [], []
+    for options in ({"bucket_min_size": 1, "bucket_step": 16}, {"use_bucketing": False}):
+        state = create_state(gaussians, TrainConfig(sh_degree=2, strategy=strategy, **options))
+        for step in range(5):
+            state, loss = run_steps(state, batch, [step])
+            losses += loss
+            shapes.append((state.num_gaussians, len(state.params.means), len(state.stats.count)))
+    # The capacity stays while Gaussians may come back.
+    assert shapes[:5] == [(40, 48, 48), (30, 48, 48), (30, 32, 1), (30, 32, 1), (30, 32, 1)]
+    assert shapes[5:] == [(40, 40, 40), (30, 30, 30), (30, 30, 1), (30, 30, 1), (30, 30, 1)]
+    np.testing.assert_allclose(losses[:5], losses[5:], rtol=5e-4)
 
 
-# ---------------------------------------------------------------------------
-# splatax.training modules, checkpoint, _step fused tail, and trainer helpers/CLI
-# ---------------------------------------------------------------------------
+def test_correction_modules():
+    for module, args in ((CameraOptModule, (0,)), (BilateralGrid, (0,)), (PPISP, (0, 1))):
+        with pytest.raises(ValueError, match="positive"):
+            module(*args)
+    poses = CameraOptModule(2)
+    poses.random_init(0.05, jax.random.key(0))
+    c2w = jnp.eye(4, dtype=jnp.float32)[None]
+    corrected = poses(c2w, jnp.array([0]))
+    assert corrected.shape == (1, 4, 4) and jnp.any(corrected != c2w)
+    assert float(poses.reg_loss()) > 0.0
+    poses.zero_init()
+    assert float(poses.reg_loss()) == 0.0
+    np.testing.assert_allclose(poses(c2w, jnp.array([0])), c2w, atol=1e-7)
 
-
-def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch):
-    with pytest.raises(ValueError, match="positive"):
-        tmods.CameraOptModule(0)
-    cam_opt = tmods.CameraOptModule(2)
-    cam_opt.random_init(0.05, jax.random.key(0))
-    c2w = jnp.broadcast_to(jnp.eye(4, dtype=jnp.float32), (1, 4, 4))
-    assert cam_opt(c2w, jnp.array([0])).shape == (1, 4, 4)
-    assert float(cam_opt.reg_loss()) > 0.0
-    cam_opt.zero_init()
-    assert float(cam_opt.reg_loss()) == 0.0
-
-    with pytest.raises(ValueError, match="positive"):
-        tmods.BilateralGrid(0)
-    with pytest.raises(ValueError, match="positive"):
-        tmods.PPISP(0, 1)
-    ppisp = tmods.PPISP(1, 2)
+    ppisp = PPISP(1, 2)
     rgb = jnp.full((1, 4, 4, 3), 0.5, dtype=jnp.float32)
-    assert ppisp(rgb, jnp.array([0]), jnp.array([0])).shape == (1, 4, 4, 3)
+    np.testing.assert_allclose(ppisp(rgb, jnp.array([0]), jnp.array([0])), rgb, atol=1e-6)
     assert float(ppisp.regularization_loss()) == 0.0
 
-    @dataclass
-    class _DC:
-        p: Path
-        i: np.int32
-        f: np.float32
-        other: object
 
-    enc = checkpoint._to_jsonable(_DC(tmp_path, np.int32(3), np.float32(1.5), object()))
-    assert enc["p"] == str(tmp_path) and enc["i"] == 3 and isinstance(enc["other"], str)
-    ck = tmp_path / "ckpt"
-    ck.mkdir()
-    with pytest.raises(FileExistsError):
-        checkpoint.save_checkpoint(ck, splats={"means": jnp.zeros((1, 3))}, overwrite=False)
+def test_settings_in_checkpoints_and_xla_flags(monkeypatch):
+    values = {"path": Path("a/b"), "int": np.int32(3), "float": np.float32(1.5)}
+    encoded = json.dumps(values, default=_checkpoint._to_json)
+    assert json.loads(encoded) == {"path": "a/b", "int": 3, "float": 1.5}
 
-    # _BucketSyncDict & _xla_deterministic_ops_enabled.
-    counts = {"r": 0, "w": 0}
-    bd = tr_mod._BucketSyncDict(
-        {"a": 1, "b": 2},
-        on_read=lambda: counts.__setitem__("r", counts["r"] + 1),
-        on_write=lambda: counts.__setitem__("w", counts["w"] + 1),
-    )
-    _ = list(bd.items()), list(bd.values()), bd.copy()
-    bd["c"] = 3
-    bd.update({"d": 4})
-    assert bd.setdefault("e", 5) == 5
-    assert bd.pop("e") == 5
-    bd.popitem()
-    bd.clear()
-    assert counts["r"] >= 3 and counts["w"] >= 5
+    for flags, expected in (
+        ("--foo=bar --xla_gpu_deterministic_ops=true", True),
+        ("--xla_gpu_deterministic_ops", True),
+        ("--xla_gpu_deterministic_ops=true --xla_gpu_deterministic_ops=0", False),
+        ("", False),
+    ):
+        monkeypatch.setenv("XLA_FLAGS", flags)
+        assert _state._xla_deterministic_ops_enabled() is expected
 
-    monkeypatch.setenv("XLA_FLAGS", "--foo=bar --xla_gpu_deterministic_ops=true")
-    assert tr_mod._xla_deterministic_ops_enabled() is True
-    monkeypatch.setenv("XLA_FLAGS", "--xla_gpu_deterministic_ops=0")
-    assert tr_mod._xla_deterministic_ops_enabled() is False
 
-    # Exercise build_compiled_train_step fused-tail + dynamic_sh_degree + dynamic_2d_weights wiring.
-    fake_sa = types.ModuleType("splatax._src.pallas.selective_adam")
-    fake_sa.prep_scales_opacities_pallas = lambda sc, op: (jnp.exp(sc), jax.nn.sigmoid(op))
+@pytest.mark.parametrize("has_aux", [False, True])
+@pytest.mark.parametrize("method", ["3dgs", "2dgs"])
+def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, has_aux):
+    """With stand-ins for the renderer and the kernels, so that it runs without a GPU."""
+    names = ("means", "scales", "quats", "opacities", "sh0", "shN")
+    weights = dict(zip(names, (1.0, 2.0, 3.0, 4.0, 5.0, 6.0), strict=True))
+    activated = []
 
-    def fake_tail(p_tup, g_tup, m_tup, v_tup, *, grad2d, count, radii_stat, **kw):
-        del g_tup, kw
-        return p_tup, m_tup, v_tup, grad2d, count, radii_stat
+    def activate(scales, opacities):
+        activated.append(True)
+        return jnp.exp(scales), jax.nn.sigmoid(opacities)
 
-    fake_sa.selective_adam_trainer_tail_pallas = fake_tail
-    fake_sa.selective_adam_fused6_pallas = lambda p, g, m, v, vis, lr, b1, b2, eps: (p, m, v)
+    def optimizer(params, grads, m, v, *, lrs, n_active, grad2d, count, radii_stat, **options):
+        assert options["fuse_stats"] and options["need_radii_stat"] and options["is_bucketed"]
+        assert (options["scales_act"] is None) == (options["opacities_act"] is None) != has_aux
+        params = tuple(p - lrs[i] * g for i, (p, g) in enumerate(zip(params, grads, strict=True)))
+        return params, m, v, grad2d + 1.0, count + n_active, radii_stat + options["inv_max_wh"]
+
+    kernels = types.ModuleType("stand-in")
+    kernels.prep_scales_opacities_pallas = activate
+    kernels.selective_adam_trainer_tail_pallas = optimizer
     for module in ("selective_adam", "_adam_tail"):
-        monkeypatch.setitem(sys.modules, f"splatax._src.pallas.{module}", fake_sa)
+        monkeypatch.setitem(sys.modules, f"splatax._src.pallas.{module}", kernels)
 
-    def fake_render_2d(splats, cameras, config, **kw):
-        del cameras, config, kw
-        s = sum(
-            jnp.sum(x)
-            for x in (splats.means, splats.quats, splats.scales, splats.opacities, splats.sh0)
+    def renderer(gaussians, cameras, config, *, means2d_perturbation, options):
+        assert options.defer_sh_grad and options.active_sh_degree is not None
+        assert options.raw_activations != has_aux
+        arrays = (
+            gaussians.means,
+            gaussians.scales,
+            gaussians.quats,
+            gaussians.opacities,
+            gaussians.sh0,
+            gaussians.shN,
         )
-        normals = jnp.zeros((1, 16, 16, 3), dtype=jnp.float32)
+        total = sum(w * jnp.sum(x) for w, x in zip(weights.values(), arrays, strict=True))
         return Rendered(
-            image=jnp.full((1, 16, 16, 4), 0.5, dtype=jnp.float32) + s * 1e-4,
-            alpha=jnp.ones((1, 16, 16, 1), dtype=jnp.float32),
+            image=0.5 + 1e-3 * jnp.broadcast_to(total, (1, 16, 16, 3)),
+            alpha=jnp.ones((1, 16, 16, 1)),
             radii=jnp.ones((1, 2, 2), dtype=jnp.int32),
-            required=jnp.int32(1),
+            required=jnp.int32(7),
             overflow=jnp.bool_(False),
-            normals=normals,
-            depth_normals=normals,
-            distortion=jnp.zeros((1, 16, 16, 1), dtype=jnp.float32),
-            sh_colors=jnp.zeros((1, 2, 3), dtype=jnp.float32),
         )
 
-    monkeypatch.setattr("splatax.train._step.render_2d", fake_render_2d)
-    opt_hp = tuple(
-        (k, 0.9, 0.999, 1e-15) for k in ("means", "scales", "quats", "opacities", "sh0", "shN")
+    monkeypatch.setattr(_step, "render_2d", renderer)
+    monkeypatch.setattr(_step, "render_3d", renderer)
+    spec = StepSpec(
+        backend="pallas",
+        render=RenderConfig(method=method, sh_degree=1),
+        loss=loss_config(TrainConfig(sh_degree=1), 1.0, has_depth=False),
+        capacity=2,
+        is_padded=True,
+        num_cameras=1,
+        height=16,
+        width=16,
+        has_aux=has_aux,
+        has_stats=True,
+        has_radii=True,
+        dynamic_sh_degree=True,
     )
-    step_fn = build_compiled_train_step(
-        spec=StepSpec(
-            cap=2,
-            cameras=1,
-            height=16,
-            width=16,
-            sh_degree=1,
-            use_2d_geometry=True,
-            dynamic_sh_degree=True,
-            update_default_stats=True,
-            need_radii_stat=True,
-            is_bucketed=True,
-            opt_hparams=opt_hp,
-        ),
-        cfg=TrainConfig(mode="2dgs", sh_degree=1),
-        loss_cfg=LossConfig(ssim_lambda=0.2, opacity_reg=0.01, scale_reg=0.01),
-        fused6_backend="pallas",
-    )
-    params = {
-        "means": jnp.zeros((2, 3), dtype=jnp.float32),
-        "scales": jnp.full((2, 3), -2.0, dtype=jnp.float32),
-        "quats": jnp.tile(jnp.array([[1.0, 0.0, 0.0, 0.0]]), (2, 1)),
-        "opacities": jnp.zeros((2,), dtype=jnp.float32),
-        "sh0": jnp.zeros((2, 1, 3), dtype=jnp.float32),
-        "shN": jnp.zeros((2, 3, 3), dtype=jnp.float32),
-    }
-    zeros = jax.tree.map(jnp.zeros_like, params)
-    lrs = {k: jnp.float32(1e-3) for k in params}
-    out = step_fn(
-        StepState(
-            jax.tree.map(jnp.copy, params),
-            jax.tree.map(jnp.copy, zeros),
-            jax.tree.map(jnp.copy, zeros),
-            *(jnp.zeros(2) for _ in range(3)),
-        ),
-        TrainBatch(
-            Cameras(jnp.eye(4)[None], jnp.eye(3)[None], 16, 16), jnp.full((1, 16, 16, 3), 0.5)
-        ),
-        StepInputs(
-            lrs=lrs,
-            n_active=jnp.int32(2),
-            geometry_weights=(jnp.float32(0.05), jnp.float32(0.01)),
-            sh_degree=jnp.int32(0),
-        ),
-    )
-    assert out.loss.shape == ()
+    shapes = ((2, 3), (2, 3), (2, 4), (2,), (2, 1, 3), (2, 3, 3))
 
-    # train() loop forwarding (view_ids, distortion, export, and iterator close on error) + main() CLI.
-    img_p = tmp_path / "0.png"
-    Image.fromarray(np.full((8, 8, 3), 127, dtype=np.uint8)).save(img_p)
-    cam = ColmapCamera(
+    def zeros():
+        return {name: jnp.zeros(shape) for name, shape in zip(names, shapes, strict=True)}
+
+    cameras = Cameras(jnp.eye(4)[None], jnp.eye(3)[None], 16, 16)
+    rates = np.array([1.0, 0.5, 2.0, 0.25, 4.0, 8.0], dtype=np.float32)
+    values = dict.fromkeys(StepInputs._fields) | {
+        "learning_rates": rates,
+        "num_gaussians": jnp.int32(2),
+        "sh_degree": jnp.int32(0),
+        "aux": AuxState(),
+        "record": empty_record(jax.devices()[0]),
+    }
+    out = _step.compiled_step.__wrapped__(spec)(
+        StepState(zeros(), zeros(), zeros(), *(jnp.zeros(2) for _ in range(3))),
+        Batch(cameras, jnp.zeros((1, 16, 16, 3))),
+        StepInputs(**values),
+    )
+    assert len(activated) == (1 if has_aux else 0)
+    assert out.record[0] == 7 and out.record[1] == 0
+    assert out.state.grad2d.tolist() == [1.0, 1.0] and out.state.count.tolist() == [2.0, 2.0]
+    assert out.state.radii.tolist() == [1 / 16, 1 / 16]
+    steps = [
+        -np.unique(out.state.params[name]) / (rate * weights[name])
+        for name, rate in zip(names, rates, strict=True)
+    ]
+    np.testing.assert_allclose(np.concatenate(steps), steps[0][0], rtol=1e-5)
+    assert steps[0][0] > 0.0
+
+
+def _fisheye_frame(tmp_path: Path) -> Frame:
+    Image.fromarray(np.full((8, 8, 3), 127, dtype=np.uint8)).save(tmp_path / "0.png")
+    camera = ColmapCamera(
         np.eye(4, dtype=np.float32),
         10.0,
         10.0,
@@ -381,121 +320,69 @@ def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch)
         8,
         8,
         camera_model="fisheye",
-        radial_coeffs=np.zeros((4,), dtype=np.float32),
+        radial_coeffs=np.array([0.1, 0.0, 0.0, 0.0], dtype=np.float32),
         tangential_coeffs=np.zeros((2,), dtype=np.float32),
     )
-    frame = Frame(image_path=img_p, camera=cam, image_id=0)
-    pts = jnp.array([[0, 0, 2], [1, 0, 2], [0, 1, 2], [0, 0, 3]], dtype=jnp.float32)
-    cols = jnp.full((4, 3), 0.5, dtype=jnp.float32)
-    seen_kw = []
-    exported = []
-    monkeypatch.setattr(
-        Trainer,
-        "train_step",
-        lambda self, step, vm, K, tgt, **kw: (
-            seen_kw.append(kw),
-            {"loss": 0.1, "num_gaussians": 4},
-        )[1],
-    )
-    monkeypatch.setattr(Trainer, "export", lambda self, path: exported.append(Path(path)))
-    tr_mod.train(
-        [frame],
-        pts,
-        cols,
-        TrainConfig(max_steps=1, mode="3dgut", pose_opt=True, num_workers=0, cache_images=True),
-        output_ply=tmp_path / "out.ply",
-    )
-    assert seen_kw and seen_kw[0]["camera_model"] == "fisheye" and "image_ids" in seen_kw[0]
-    assert exported == [tmp_path / "out.ply"]
+    return Frame(image_path=tmp_path / "0.png", camera=camera, image_id=0)
 
-    monkeypatch.setattr(
-        Trainer,
-        "train_step",
-        lambda self, *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")),
+
+def test_loop_passes_on_the_frames_and_closes_the_loader(tmp_path: Path, monkeypatch):
+    points = jnp.array([[0, 0, 2], [1, 0, 2], [0, 1, 2], [0, 0, 3]], dtype=jnp.float32)
+    frames = [_fisheye_frame(tmp_path)]
+    config = TrainConfig(
+        max_steps=2,
+        method="3dgut",
+        strategy=MCMCStrategy(),
+        pose_opt=True,
+        num_workers=0,
+        cache_images=True,
     )
+    closed, batches = [], []
+    close = _loop.close_dataloader_iterator
+    monkeypatch.setattr(
+        _loop, "close_dataloader_iterator", lambda loader: closed.append(close(loader))
+    )
+
+    def train_step(state, batch):
+        batches.append(batch)
+        return state.replace(step=state.step + 1), Metrics(jnp.float32(0.1), 4)
+
+    monkeypatch.setattr(_loop, "train_step", train_step)
+    out_ply = tmp_path / "out.ply"
+    train_and_evaluate(frames, points, jnp.full((4, 3), 0.5), config, output_ply=out_ply)
+    assert len(batches) == 2 and len(closed) == 1
+    cameras = batches[0].cameras
+    assert cameras.model == "fisheye" and cameras.radial_coeffs[0, 0] == jnp.float32(0.1)
+    assert batches[0].image_ids.tolist() == batches[0].camera_ids.tolist() == [0]
+    np.testing.assert_allclose(batches[0].target_rgb, 127 / 255, rtol=1e-6)
+    np.testing.assert_array_equal(io.load_ply(out_ply).means, points)
+
+    def failing_step(state, batch):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(_loop, "train_step", failing_step)
     with pytest.raises(RuntimeError, match="boom"):
-        tr_mod.train([frame], pts, cols, TrainConfig(max_steps=1, num_workers=0, cache_images=True))
-
-    calls = []
-    monkeypatch.setattr(tr_mod, "load_colmap_images", lambda *a, **kw: [frame])
-    monkeypatch.setattr(tr_mod, "load_colmap_points", lambda *a, **kw: (pts, cols))
-    monkeypatch.setattr(tr_mod, "train", lambda *a, **kw: calls.append(kw))
-    tr_mod.main([str(tmp_path), "--steps", "1", "--output", str(tmp_path / "a.ply")])
-    fake_parser = SimpleNamespace(points=np.asarray(pts), points_rgb=np.full((4, 3), 128, np.uint8))
-    monkeypatch.setattr(tr_mod, "ColmapParser", lambda *a, **kw: fake_parser)
-    monkeypatch.setattr(
-        tr_mod,
-        "ColmapDataset",
-        lambda *a, **kw: SimpleNamespace(to_frames=lambda: [frame]),
-    )
-    tr_mod.main(
-        [
-            str(tmp_path),
-            "--factor",
-            "2",
-            "--test-every",
-            "2",
-            "--checkpoint-dir",
-            str(tmp_path / "ck"),
-            "--steps",
-            "2",
-        ]
-    )
-    assert len(calls) == 2 and calls[1]["save_steps"][-1] == 2 and calls[1]["eval_steps"] == (2,)
+        train_and_evaluate(frames, points, points, config)
+    assert len(closed) == 2
 
 
-def test_trainer_bucket_and_post_modes(tmp_path):
-    """Cover bucket refine_stop transition, evaluate guards, and eager post ops."""
-    img_p = tmp_path / "0.png"
-    Image.fromarray(np.full((8, 8, 3), 127, dtype=np.uint8)).save(img_p)
-    pts = jnp.array([[0, 0, 2], [1, 0, 2], [0, 1, 2], [0, 0, 3]], dtype=jnp.float32)
-    cols = jnp.full((4, 3), 0.5, dtype=jnp.float32)
-    tr_b = Trainer(
-        create_splats_from_points(pts, cols, sh_degree=0),
-        TrainConfig(max_steps=4, sh_degree=0, use_bucketing=True, bucket_min_size=4),
-    )
-    vm1 = jnp.eye(4, dtype=jnp.float32)[None]
-    K1 = jnp.array([[[20.0, 0.0, 4.0], [0.0, 20.0, 4.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    tgt1 = jnp.full((1, 8, 8, 3), 0.5, dtype=jnp.float32)
-    with pytest.raises(ValueError, match="val_frames must be non-empty"):
-        tr_b.evaluate([])
-    tr_b.strategy.refine_stop_iter = 2
-    tr_b.strategy.refine_scale2d_stop_iter = 2
-    tr_b.train_step(1, vm1, K1, tgt1)
-    tr_b.train_step(2, vm1, K1, tgt1)  # triggers bucket_stop_stats_hit flush
-    tr_b.evaluate(
-        [
-            Frame(
-                image_path=img_p,
-                camera=ColmapCamera(np.eye(4, dtype=np.float32), 20.0, 20.0, 4.0, 4.0, 8, 8),
-            )
-        ],
-        lpips_fn=lambda a, b: jnp.float32(0.0),
-    )
-
-    for post_mode in ("bilateral_grid", "ppisp"):
-        tr_post = Trainer(
-            create_splats_from_points(pts, cols, sh_degree=0),
-            TrainConfig(
-                sh_degree=0,
-                use_jit=False,
-                post_processing=post_mode,  # type: ignore[arg-type]
-                tile_size=8,
-            ),
-            num_views=1,
-            num_cameras=1,
-        )
-        tr_post.train_step(0, vm1, K1, tgt1, image_ids=jnp.array([0]), camera_ids=jnp.array([0]))
+def test_training_with_a_fisheye_camera(tmp_path: Path):
+    """The cameras of the images reach the renderer with their distortion."""
+    points = jnp.array([[0, 0, 2], [0.5, 0, 2], [0, 0.5, 2], [0, 0, 3]], dtype=jnp.float32)
+    config = TrainConfig(max_steps=2, method="3dgut", strategy=MCMCStrategy(), num_workers=0)
+    state, _ = train_and_evaluate([_fisheye_frame(tmp_path)], points, jnp.full((4, 3), 0.5), config)
+    assert state.step == 2 and jnp.all(jnp.isfinite(state.gaussians.means))
+    assert jnp.any(state.exp_avg.sh0 != 0.0)
 
 
 # ---------------------------------------------------------------------------
-# Lightweight GPU tests for Pallas silhouette conics, dynamic SH & cache reuse
+# GPU tests for the silhouette conics of Pallas and the number of compiled steps
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _has_cuda_sm90(), reason="Requires sm_90+ CUDA GPU for Pallas Mosaic GPU")
-def test_pallas_3dgut_pinhole_conics_and_dynamic_sh_cache(monkeypatch):
+def test_pallas_conics_and_active_degree(monkeypatch):
     from splatax._src.pallas._conics import (
         conics_from_2dgs_pallas,
         conics_from_3dgut_pinhole_pallas,
@@ -566,31 +453,35 @@ def test_pallas_3dgut_pinhole_conics_and_dynamic_sh_cache(monkeypatch):
             defer_bwd=False,
         )
 
-    # Progressive SH warmup shares 1 compiled JIT step; 2DGS dynamic_2d_weights shares 1 step.
-    pts = jnp.array([[0, 0, 2], [0.2, 0, 2], [0, 0.2, 2], [0.1, 0.1, 2.5]], dtype=jnp.float32)
-    cols = jnp.full((4, 3), 0.5, dtype=jnp.float32)
-    tgt = jnp.full((1, 16, 16, 3), 0.5, dtype=jnp.float32)
-    tr = Trainer(
-        create_splats_from_points(pts, cols, sh_degree=2),
-        TrainConfig(sh_degree=2, sh_degree_interval=1, use_bucketing=False),
-    )
-    for st in (0, 1, 2):
-        tr.train_step(st, vm[0, :1], K_std[None], tgt)
-    assert len(tr._jit_step_cache) == 1
 
-    tr2d = Trainer(
-        create_splats_from_points(pts, cols, sh_degree=1),
-        TrainConfig(
-            mode="2dgs",
-            sh_degree=1,
-            sh_degree_interval=1,
-            normal_loss_weight=0.05,
-            normal_start_iter=1,
-            dist_loss_weight=0.01,
-            dist_start_iter=2,
-            use_bucketing=False,
+@pytest.mark.gpu
+@pytest.mark.skipif(not _has_cuda_sm90(), reason="Requires sm_90+ CUDA GPU for Pallas Mosaic GPU")
+@pytest.mark.parametrize(
+    "options,schedule",
+    [
+        ({"sh_degree": 2}, (0, 1, 2)),
+        (
+            {
+                "method": "2dgs",
+                "sh_degree": 1,
+                "normal_loss_weight": 0.05,
+                "normal_start_iter": 1,
+                "dist_loss_weight": 0.01,
+                "dist_start_iter": 2,
+            },
+            (2, 3),
         ),
-    )
-    tr2d.train_step(2, vm[0, :1], K_std[None], tgt)
-    tr2d.train_step(3, vm[0, :1], K_std[None], tgt)
-    assert len(tr2d._jit_step_cache) == 1
+    ],
+    ids=["sh_degree", "geometry"],
+)
+def test_pallas_schedules_share_one_compiled_step(monkeypatch, options, schedule):
+    """Neither the next SH degree nor the start of a second geometry loss needs a compilation."""
+    monkeypatch.setenv("SPLATAX_BACKEND", "pallas")
+    steps = record_compiled_steps(monkeypatch)
+    points = jnp.array([[0, 0, 2], [0.2, 0, 2], [0, 0.2, 2], [0.1, 0.1, 2.5]], dtype=jnp.float32)
+    config = TrainConfig(sh_degree_interval=1, use_bucketing=False, **options)
+    gaussians = Gaussians.from_points(points, jnp.full((4, 3), 0.5), sh_degree=config.sh_degree)
+    K = jnp.array([[[40.0, 0.0, 16.0], [0.0, 40.0, 16.0], [0.0, 0.0, 1.0]]], jnp.float32)
+    batch = Batch(Cameras(jnp.eye(4)[None], K, 16, 16), jnp.full((1, 16, 16, 3), 0.5))
+    run_steps(create_state(gaussians, config), batch, schedule)
+    assert [step._cache_size() for step in steps.values()] == [1]

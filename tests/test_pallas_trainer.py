@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for Pallas Trainer multistep parity, bucketing, persistent buffers, and tail ops."""
+"""Tests for Pallas training parity over several steps, bucketing, and tail ops."""
 
 from __future__ import annotations
+
+import dataclasses
 
 import jax
 import jax.numpy as jnp
@@ -11,275 +13,118 @@ import numpy as np
 import pytest
 
 import splatax._src.ops as ops
-from _pallas_helpers import (
-    _assert_trainer_state_close,
-    _backend_env,
-    _rel_l2,
-    _run_trainer_multistep,
-)
-from splatax.train import TrainConfig, Trainer, create_splats_from_points
+from _pallas_helpers import _assert_training_close, _backend_env, _rel_l2, _train_on
+from _training import small_scene
+from splatax.densify import MCMCStrategy
+from splatax.train import TrainConfig
+
+_BACKENDS = ("jax", "cute", "pallas")
 
 
 @pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas
 def test_trainer_multistep_sh_ramp_and_sh0():
-    """CuTe, Pallas, and pure JAX Trainer agree across SH ramp 0..4 and sh_degree=0."""
-    rng = np.random.default_rng(101)
-    n = 96
-    pts = jnp.asarray(rng.uniform(-0.8, 0.8, size=(n, 3)), dtype=jnp.float32)
-    pts = pts.at[:, 2].set(jnp.asarray(rng.uniform(2.5, 5.0, size=(n,)), dtype=jnp.float32))
-    cols = jnp.asarray(rng.uniform(0.1, 0.9, size=(n, 3)), dtype=jnp.float32)
-    aniso_scales = jnp.asarray(rng.uniform(-3.0, -1.5, size=(n, 3)), dtype=jnp.float32)
-    rand_quats = jnp.asarray(rng.standard_normal((n, 4)), dtype=jnp.float32)
-    rand_quats = rand_quats / jnp.linalg.norm(rand_quats, axis=-1, keepdims=True)
-    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
-    Ks = jnp.array([[[120.0, 0.0, 40.0], [0.0, 120.0, 32.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 64, 80, 3)), dtype=jnp.float32)
+    """CuTe, Pallas, and pure JAX steps agree across SH ramp 0..4 and sh_degree=0."""
+    gaussians, batch = small_scene(96, seed=101, sh_degree=4, size=(80, 64), focal=120.0)
+    config = TrainConfig(opacity_reg=0.01, scale_reg=0.01, use_bucketing=False)
 
     # Ramp active SH degree 0 -> 1 -> 2 -> 3 -> 4 (inactive bands remain zeroed/untouched)
-    cfg_ramp = TrainConfig(
-        mode="3dgs",
-        sh_degree=4,
-        sh_degree_interval=1,
-        opacity_reg=0.01,
-        scale_reg=0.01,
-        use_jit=True,
-        tile_size=16,
-    )
-    res_ramp = {
-        b: _run_trainer_multistep(
-            pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_ramp, [0, 1, 2], b
-        )
-        for b in ("jax", "cute", "pallas")
-    }
-    _assert_trainer_state_close(res_ramp["jax"], res_ramp["cute"])
-    _assert_trainer_state_close(res_ramp["jax"], res_ramp["pallas"])
+    ramp = dataclasses.replace(config, sh_degree=4, sh_degree_interval=1)
+    results = {b: _train_on(b, gaussians, batch, ramp, range(3)) for b in _BACKENDS}
+    _assert_training_close(results["jax"], results["cute"])
+    _assert_training_close(results["jax"], results["pallas"])
     # Steps 0..2 reach active_sh_degree=2 -> bands 3,4 (shN[:, 8:]) must stay untouched zeros
-    for b in ("jax", "cute", "pallas"):
-        _, sp, mom, _ = res_ramp[b]
-        assert float(np.max(np.abs(sp["shN"][:, 8:, :]))) == 0.0
-        assert float(np.max(np.abs(mom["shN"][0][:, 8:, :]))) == 0.0
-        assert float(np.max(np.abs(mom["shN"][1][:, 8:, :]))) == 0.0
+    for _, arrays in results.values():
+        for name in ("params.shN", "exp_avg.shN", "exp_avg_sq.shN"):
+            assert not np.any(arrays[name][:, 8:]) and np.any(arrays[name][:, :8]), name
 
     # Continue full ramp through active degree 3 and 4 for cute vs pallas
-    res_full = {
-        b: _run_trainer_multistep(
-            pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_ramp, [0, 1, 2, 3, 4], b
-        )
-        for b in ("cute", "pallas")
-    }
-    _assert_trainer_state_close(res_full["cute"], res_full["pallas"])
+    results = {b: _train_on(b, gaussians, batch, ramp, range(5)) for b in ("cute", "pallas")}
+    _assert_training_close(results["cute"], results["pallas"])
 
     # sh_degree = 0 edge case (empty shN with shape (n, 0, 3))
-    cfg_sh0 = TrainConfig(
-        mode="3dgs",
-        sh_degree=0,
-        opacity_reg=0.01,
-        scale_reg=0.01,
-        use_jit=True,
-        tile_size=16,
-    )
-    res_sh0 = {
-        b: _run_trainer_multistep(
-            pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_sh0, [0, 1], b
-        )
-        for b in ("jax", "cute", "pallas")
-    }
-    _assert_trainer_state_close(res_sh0["jax"], res_sh0["cute"])
-    _assert_trainer_state_close(res_sh0["jax"], res_sh0["pallas"])
+    constant = dataclasses.replace(config, sh_degree=0)
+    colored = gaussians.replace(shN=None)
+    results = {b: _train_on(b, colored, batch, constant, range(2)) for b in _BACKENDS}
+    _assert_training_close(results["jax"], results["cute"])
+    _assert_training_close(results["jax"], results["pallas"])
 
     # Non-zero moments on inactive SH bands when active_sh_degree=1 < max_sh_degree=3
-    cfg_decay = TrainConfig(
-        mode="3dgs",
-        sh_degree=3,
-        sh_degree_interval=1,
-        use_jit=True,
-        tile_size=16,
+    rng = np.random.default_rng(101)
+    moments = (
+        jnp.asarray(rng.standard_normal((96, 15, 3)) * 0.05, dtype=jnp.float32),
+        jnp.asarray(rng.uniform(0.001, 0.02, size=(96, 15, 3)), dtype=jnp.float32),
     )
-    m_seed = jnp.asarray(rng.standard_normal((n, 15, 3)) * 0.05, dtype=jnp.float32)
-    v_seed = jnp.asarray(rng.uniform(0.001, 0.02, size=(n, 15, 3)), dtype=jnp.float32)
-    res_decay = {
-        b: _run_trainer_multistep(
-            pts,
-            cols,
-            aniso_scales,
-            rand_quats,
-            viewmats,
-            Ks,
-            tgt,
-            cfg_decay,
-            [1],
-            b,
-            init_shn_moments=(m_seed, v_seed),
-        )
-        for b in ("jax", "cute", "pallas")
-    }
-    _assert_trainer_state_close(res_decay["jax"], res_decay["cute"])
-    _assert_trainer_state_close(res_decay["jax"], res_decay["pallas"])
+    gaussians = gaussians.replace(shN=gaussians.shN[:, :15])
+    decay = TrainConfig(sh_degree=3, sh_degree_interval=1, use_bucketing=False)
+    results = {b: _train_on(b, gaussians, batch, decay, [1], moments) for b in _BACKENDS}
+    _assert_training_close(results["jax"], results["cute"])
+    _assert_training_close(results["jax"], results["pallas"])
     # Inactive bands [:, 3:, :] on visible Gaussians must strictly decay from seeded moments
-    assert float(np.linalg.norm(res_decay["cute"][2]["shN"][0][:, 3:, :])) < float(
-        np.linalg.norm(np.asarray(m_seed[:, 3:, :]))
-    )
+    after = results["cute"][1]["exp_avg.shN"]
+    assert np.linalg.norm(after[:, 3:]) < np.linalg.norm(moments[0][:, 3:])
 
 
 @pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas
-@pytest.mark.parametrize("mode", ["3dgs", "2dgs", "3dgut"])
-def test_trainer_multistep_modes_reg_and_mcmc(mode):
-    """Multi-step Trainer parity for 3DGS/2DGS/3DGUT with regularization and MCMC strategy."""
-    rng = np.random.default_rng(202)
-    n = 96
-    pts = jnp.asarray(rng.uniform(-0.8, 0.8, size=(n, 3)), dtype=jnp.float32)
-    pts = pts.at[:, 2].set(jnp.asarray(rng.uniform(2.5, 5.0, size=(n,)), dtype=jnp.float32))
-    cols = jnp.asarray(rng.uniform(0.1, 0.9, size=(n, 3)), dtype=jnp.float32)
-    aniso_scales = jnp.asarray(rng.uniform(-3.0, -1.5, size=(n, 3)), dtype=jnp.float32)
-    rand_quats = jnp.asarray(rng.standard_normal((n, 4)), dtype=jnp.float32)
-    rand_quats = rand_quats / jnp.linalg.norm(rand_quats, axis=-1, keepdims=True)
-    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
-    Ks = jnp.array([[[120.0, 0.0, 40.0], [0.0, 120.0, 32.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 64, 80, 3)), dtype=jnp.float32)
+@pytest.mark.parametrize("method", ["3dgs", "2dgs", "3dgut"])
+@pytest.mark.filterwarnings("ignore:DefaultStrategy does not add Gaussians")
+def test_trainer_multistep_modes_reg(method):
+    """Multi-step parity of the back ends for 3DGS/2DGS/3DGUT with regularization."""
+    gaussians, batch = small_scene(96, seed=202, sh_degree=3, size=(80, 64), focal=120.0)
+    config = TrainConfig(method=method, opacity_reg=0.01, scale_reg=0.01, use_bucketing=False)
+    cute = _train_on("cute", gaussians, batch, config, range(2))
+    _assert_training_close(cute, _train_on("pallas", gaussians, batch, config, range(2)))
+    if method != "3dgut":
+        _assert_training_close(_train_on("jax", gaussians, batch, config, range(2)), cute)
 
-    cfg = TrainConfig(
-        mode=mode,
-        sh_degree=3,
-        opacity_reg=0.01,
-        scale_reg=0.01,
-        strategy="default",
-        use_jit=True,
-        tile_size=16,
-    )
-    res_c = _run_trainer_multistep(
-        pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg, [0, 1], "cute"
-    )
-    res_p = _run_trainer_multistep(
-        pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg, [0, 1], "pallas"
-    )
-    _assert_trainer_state_close(res_c, res_p)
-    if mode != "3dgut":
-        res_j = _run_trainer_multistep(
-            pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg, [0, 1], "jax"
-        )
-        _assert_trainer_state_close(res_j, res_c)
 
-    if mode == "3dgs":
-        cfg_mcmc = TrainConfig(
-            mode="3dgs",
-            sh_degree=3,
-            opacity_reg=0.01,
-            scale_reg=0.01,
-            strategy="mcmc",
-            use_jit=True,
-            tile_size=16,
+@pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
+def test_trainer_multistep_mcmc():
+    """The back ends agree without the noise of MCMC, and the kernels also with it."""
+    gaussians, batch = small_scene(96, seed=202, sh_degree=3, size=(80, 64), focal=120.0)
+
+    def run(backend: str, **strategy):
+        config = TrainConfig(
+            strategy=MCMCStrategy(**strategy), opacity_reg=0.01, scale_reg=0.01, use_bucketing=False
         )
-        mc = _run_trainer_multistep(
-            pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_mcmc, [0, 1], "cute"
-        )
-        mp = _run_trainer_multistep(
-            pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_mcmc, [0, 1], "pallas"
-        )
-        mj = _run_trainer_multistep(
-            pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_mcmc, [0, 1], "jax"
-        )
-        # Both Pallas and CuTe use in-kernel Philox4x32-10 + Box-Muller for MCMC noise
-        # (distinct PRNG stream from JAX Threefry): check CuTe vs Pallas parity directly,
-        # exact state parity with JAX at noise_lr=0, and verify noisy paths perturb means.
-        _assert_trainer_state_close(mp, mc)
-        mj0 = _run_trainer_multistep(
-            pts,
-            cols,
-            aniso_scales,
-            rand_quats,
-            viewmats,
-            Ks,
-            tgt,
-            cfg_mcmc,
-            [0, 1],
-            "jax",
-            mcmc_noise_lr=0.0,
-        )
-        mc0 = _run_trainer_multistep(
-            pts,
-            cols,
-            aniso_scales,
-            rand_quats,
-            viewmats,
-            Ks,
-            tgt,
-            cfg_mcmc,
-            [0, 1],
-            "cute",
-            mcmc_noise_lr=0.0,
-        )
-        mp0 = _run_trainer_multistep(
-            pts,
-            cols,
-            aniso_scales,
-            rand_quats,
-            viewmats,
-            Ks,
-            tgt,
-            cfg_mcmc,
-            [0, 1],
-            "pallas",
-            mcmc_noise_lr=0.0,
-        )
-        _assert_trainer_state_close(mj0, mc0)
-        _assert_trainer_state_close(mj0, mp0)
-        mp2 = _run_trainer_multistep(
-            pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_mcmc, [0, 1], "pallas"
-        )
-        _assert_trainer_state_close(mp, mp2, rel_tol=1e-5)
-        assert abs(mc[0][0] - mj[0][0]) < 1e-5
-        assert abs(mp[0][0] - mj[0][0]) < 1e-5
-        assert _rel_l2(mc[1]["means"], mc0[1]["means"]) > 0.0
-        assert _rel_l2(mp[1]["means"], mp0[1]["means"]) > 0.0
+        return _train_on(backend, gaussians, batch, config, range(2))
+
+    # Both Pallas and CuTe use in-kernel Philox4x32-10 + Box-Muller for MCMC noise
+    # (distinct PRNG stream from JAX Threefry): check CuTe vs Pallas parity directly,
+    # exact state parity with JAX at noise_lr=0, and verify noisy paths perturb means.
+    noisy = {b: run(b) for b in _BACKENDS}
+    still = {b: run(b, noise_lr=0.0) for b in _BACKENDS}
+    _assert_training_close(noisy["pallas"], noisy["cute"])
+    _assert_training_close(noisy["pallas"], run("pallas"), rel_tol=1e-5)
+    _assert_training_close(still["jax"], still["cute"])
+    _assert_training_close(still["jax"], still["pallas"])
+    for backend in ("cute", "pallas"):
+        assert abs(noisy[backend][0][0] - noisy["jax"][0][0]) < 1e-5
+        means, still_means = (x[backend][1]["params.means"] for x in (noisy, still))
+        assert _rel_l2(means, still_means) > 0.0
 
 
 @pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas
 def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
-    """Bucketed Trainer matches unbucketed and tail kernels never modify padded rows."""
+    """Bucketed steps match on all back ends, and tail kernels never modify padded rows."""
     from splatax._src.cute._adam_tail import selective_adam_trainer_tail_cute
     from splatax._src.pallas import selective_adam as adam
 
-    rng = np.random.default_rng(303)
-    n = 73
-    pts = jnp.asarray(rng.uniform(-0.8, 0.8, size=(n, 3)), dtype=jnp.float32)
-    pts = pts.at[:, 2].set(jnp.asarray(rng.uniform(2.5, 5.0, size=(n,)), dtype=jnp.float32))
-    cols = jnp.asarray(rng.uniform(0.1, 0.9, size=(n, 3)), dtype=jnp.float32)
-    aniso_scales = jnp.asarray(rng.uniform(-3.0, -1.5, size=(n, 3)), dtype=jnp.float32)
-    rand_quats = jnp.asarray(rng.standard_normal((n, 4)), dtype=jnp.float32)
-    rand_quats = rand_quats / jnp.linalg.norm(rand_quats, axis=-1, keepdims=True)
-    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
-    Ks = jnp.array([[[120.0, 0.0, 40.0], [0.0, 120.0, 32.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 64, 80, 3)), dtype=jnp.float32)
-
-    cfg_b = TrainConfig(
-        mode="3dgs",
-        sh_degree=3,
-        opacity_reg=0.01,
-        scale_reg=0.01,
-        use_jit=True,
-        tile_size=16,
-        use_bucketing=True,
-        bucket_min_size=128,
-    )
-    res_b_c = _run_trainer_multistep(
-        pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_b, [0, 1], "cute"
-    )
-    res_b_p = _run_trainer_multistep(
-        pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_b, [0, 1], "pallas"
-    )
-    res_b_j = _run_trainer_multistep(
-        pts, cols, aniso_scales, rand_quats, viewmats, Ks, tgt, cfg_b, [0, 1], "jax"
-    )
-    _assert_trainer_state_close(res_b_j, res_b_c)
-    _assert_trainer_state_close(res_b_j, res_b_p)
+    gaussians, batch = small_scene(73, seed=303, sh_degree=3, size=(80, 64), focal=120.0)
+    config = TrainConfig(opacity_reg=0.01, scale_reg=0.01, bucket_min_size=128)
+    results = {b: _train_on(b, gaussians, batch, config, range(2)) for b in _BACKENDS}
+    _assert_training_close(results["jax"], results["cute"])
+    _assert_training_close(results["jax"], results["pallas"])
 
     # Direct tail kernel test: sentinel padded rows [n_act:cap] must stay bit-for-bit untouched
+    rng = np.random.default_rng(303)
     cap, n_act = 128, 73
     shapes = ((cap, 3), (cap, 3), (cap, 4), (cap,), (cap, 1, 3), (cap, 15, 3))
     params = tuple(jnp.asarray(rng.standard_normal(s), dtype=jnp.float32) for s in shapes)
@@ -515,84 +360,6 @@ def test_trainer_tail_dense_reg_pallas_matches_cute():
         np.testing.assert_array_equal(
             np.asarray(rp[0][k][n_active:]), np.asarray(params[k][n_active:])
         )
-
-
-@pytest.mark.gpu
-@pytest.mark.cute
-def test_trainer_persistent_bucket_lazy_sync_and_mutation():
-    """Persistent bucket skips per-step pad/slice while honoring lazy read/write/refine sync."""
-    rng = np.random.default_rng(142)
-    n = 73
-    pts = jnp.asarray(rng.uniform(-0.8, 0.8, size=(n, 3)), dtype=jnp.float32)
-    pts = pts.at[:, 2].set(jnp.asarray(rng.uniform(2.5, 5.0, size=(n,)), dtype=jnp.float32))
-    cols = jnp.asarray(rng.uniform(0.1, 0.9, size=(n, 3)), dtype=jnp.float32)
-    aniso_scales = jnp.asarray(rng.uniform(-3.0, -1.5, size=(n, 3)), dtype=jnp.float32)
-    rand_quats = jnp.asarray(rng.standard_normal((n, 4)), dtype=jnp.float32)
-    rand_quats = rand_quats / jnp.linalg.norm(rand_quats, axis=-1, keepdims=True)
-    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
-    Ks = jnp.array([[[120.0, 0.0, 40.0], [0.0, 120.0, 32.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 64, 80, 3)), dtype=jnp.float32)
-
-    cfg = TrainConfig(
-        mode="3dgs",
-        sh_degree=3,
-        use_jit=True,
-        tile_size=16,
-        use_bucketing=True,
-        bucket_min_size=128,
-    )
-    scene = create_splats_from_points(pts, cols, sh_degree=cfg.sh_degree)
-    scene.splats["scales"].set_value(aniso_scales)
-    scene.splats["quats"].set_value(rand_quats)
-    trainer = Trainer(scene, cfg)
-    flush_calls = 0
-    orig_flush = trainer._flush_bucket
-
-    def _counted_flush(**kwargs):
-        nonlocal flush_calls
-        if trainer._bucket_dirty and not trainer._syncing_bucket:
-            flush_calls += 1
-        orig_flush(**kwargs)
-
-    trainer._flush_bucket = _counted_flush  # type: ignore[method-assign]
-
-    with _backend_env("cute"):
-        for s in (0, 1, 2, 3):
-            metrics = trainer.train_step(s, viewmats, Ks, tgt, sync_loss=False)
-            assert metrics["num_gaussians"] == n
-        assert flush_calls == 0
-
-        # Reading any splat, optimizer moment, or strategy state flushes exact (n, ...) view once.
-        m_val = scene.splats["means"].get_value()
-        assert flush_calls == 1
-        assert m_val.shape == (n, 3)
-        st_m = trainer.optimizers["means"].state[
-            trainer.optimizers["means"]._param_key(
-                trainer.optimizers["means"].param_groups[0]["params"][0]
-            )
-        ]
-        assert st_m["exp_avg"].shape == (n, 3)
-        assert trainer.strategy_state["grad2d"].shape == (n,)
-        assert flush_calls == 1
-
-        # External mutation invalidates the persistent bucket without dropping other updated splats.
-        ref_opac = np.asarray(scene.splats["opacities"].get_value())
-        new_means = m_val + 0.05
-        scene.splats["means"].set_value(new_means)
-        assert trainer._bucket is None
-        np.testing.assert_allclose(np.asarray(scene.splats["opacities"].get_value()), ref_opac)
-        trainer.train_step(4, viewmats, Ks, tgt, sync_loss=False)
-        assert trainer._bucket is not None
-        assert not jnp.allclose(scene.splats["means"].get_value(), new_means)
-
-        # Densification / prune step flushes cleanly, updates n, and stays consistent with JAX ref.
-        trainer.strategy.refine_start_iter = 0
-        trainer.strategy.refine_every = 5
-        trainer.strategy.grow_grad2d = 1e-6
-        m_ref = trainer.train_step(5, viewmats, Ks, tgt, sync_loss=True)
-        assert m_ref["num_gaussians"] != n
-        assert scene.splats["means"].get_value().shape[0] == m_ref["num_gaussians"]
-        assert trainer.strategy_state["grad2d"].shape[0] == m_ref["num_gaussians"]
 
 
 @pytest.mark.gpu

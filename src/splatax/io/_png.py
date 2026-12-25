@@ -79,7 +79,9 @@ def save_png(
     os.makedirs(directory, exist_ok=True)
     quats = gaussians.quats
     arrays: dict[str, Array] = {
-        file: getattr(gaussians, field) for field, file in _FILE_NAMES.items()
+        file: value
+        for field, file in _FILE_NAMES.items()
+        if (value := getattr(gaussians, field)) is not None
     }
     arrays |= extras or {}
     arrays["means"] = _log_transform(gaussians.means)
@@ -114,7 +116,7 @@ def load_png(directory: str | Path) -> tuple[Gaussians, dict[str, Array]]:
         meta = json.load(f)
     arrays = {k: _CODECS.get(k, _NPZ)[1](directory, k, v) for k, v in meta.items()}
     arrays["means"] = _inverse_log_transform(arrays["means"])
-    fields = {field: arrays.pop(file) for field, file in _FILE_NAMES.items()}
+    fields = {field: arrays.pop(file) for field, file in _FILE_NAMES.items() if file in arrays}
     return Gaussians(**fields), arrays
 
 

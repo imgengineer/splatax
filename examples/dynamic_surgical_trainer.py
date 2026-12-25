@@ -2,15 +2,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Dynamic 4DGS surgical scene trainer in JAX + Flax NNX.
+"""Gaussians that move with time, for videos of deforming tissue (G-SHARP recipe).
 
-Port of ``gsplat/examples/dynamic_surgical_trainer.py`` (G-SHARP recipe) wiring:
-- :func:`splatax.data.multi_frame_depth_unprojection` & ``knn_scale_init``
-- :class:`splatax.nn.HexPlaneField` + ``DeformNetwork``
-- :class:`splatax.densify.DynamicStrategy`
-- :class:`splatax.train.TwoStageScheduler` (coarse static -> fine dynamic)
-- :mod:`splatax.losses` (``masked_l1``, ``masked_ssim``, ``binocular_disparity_l1``,
-  ``pearson_depth_loss``) and the TV & temporal smoothness regularizers of :mod:`splatax.nn`.
+A HexPlane field and a small network, both Flax NNX modules, map the position of a Gaussian and the
+time to its motion. They are trained together with the Gaussians in one compiled step:
+
+- The initial Gaussians come from the depth maps (:func:`splatax.data.multi_frame_depth_unprojection`).
+- The coarse stage fits the first frame without motion. The fine stage trains on all frames
+  (:class:`splatax.train.TwoStageScheduler`).
+- The losses leave out the surgical tools, and compare the rendered depth to that of the stereo
+  camera.
 
 Usage:
     uv run python examples/dynamic_surgical_trainer.py --coarse_steps 10 --fine_steps 20
@@ -19,29 +20,29 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import math
 import time
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from flax import nnx
+from flax import nnx, serialization
+from jax import Array
 from PIL import Image
 
-from splatax import ActivatedGaussians, Cameras, RenderConfig, RenderOutput, render
+from splatax import Cameras, Gaussians, RenderConfig, RenderOutput, render
 from splatax.data import (
     DatasetType,
     EndoNeRFDataset,
     EndoNeRFParser,
-    knn_scale_init,
     multi_frame_depth_unprojection,
 )
-from splatax.densify import DynamicStrategy
+from splatax.densify import DefaultStats, DefaultStrategy, bucket_capacity, pad, unpad
 from splatax.losses import (
     binocular_disparity_l1,
     compute_tv_loss_targeted,
@@ -51,8 +52,8 @@ from splatax.losses import (
 )
 from splatax.metrics import psnr
 from splatax.nn import DeformNetwork, HexPlaneField, plane_smoothness, time_l1, time_smoothness
-from splatax.optim import SelectiveAdam
-from splatax.train import TwoStageScheduler, save_checkpoint
+from splatax.optim import selective_adam
+from splatax.train import TwoStageScheduler
 
 
 @dataclass
@@ -97,391 +98,372 @@ class Config:
     seed: int = 42
 
 
-def _make_synthetic_endoscopic_sequence(num_frames: int, height: int, width: int, seed: int = 42):
-    """Build a synthetic deformable RGB-D + tool-mask sequence for self-contained demos."""
-    key = jax.random.PRNGKey(seed)
-    focal = 1.1 * float(width)
-    K = jnp.array(
-        [[focal, 0.0, width / 2.0], [0.0, focal, height / 2.0], [0.0, 0.0, 1.0]],
-        dtype=jnp.float32,
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
+
+
+class Frames(NamedTuple):
+    """``T`` frames of a video, or a single one without the leading axis.
+
+    ``masks`` is false where a surgical tool hides the tissue.
+    """
+
+    images: Array  # (T, H, W, 3)
+    depths: Array  # (T, H, W)
+    masks: Array  # (T, H, W)
+    viewmats: Array  # (T, 4, 4)
+    Ks: Array  # (T, 3, 3)
+    times: Array  # (T,)
+
+
+def synthetic_frames(num_frames: int, height: int, width: int) -> Frames:
+    """A waving surface with a tool in the lower right corner."""
+    K = jnp.array([[1.1 * width, 0, width / 2], [0, 1.1 * width, height / 2], [0, 0, 1]])
+    viewmat = jnp.eye(4).at[2, 3].set(2.5)
+    y, x = jnp.meshgrid(jnp.linspace(-1, 1, height), jnp.linspace(-1, 1, width), indexing="ij")
+    frames = []
+    for i in range(num_frames):
+        phase = 2.0 * math.pi * i / num_frames
+        depth = 2.4 + 0.15 * jnp.sin(2.0 * x + phase) * jnp.cos(2.0 * y)
+        rgb = [
+            0.6 + 0.25 * jnp.sin(3.0 * x + phase),
+            0.35 + 0.15 * jnp.cos(3.0 * y),
+            0.4 + 0.2 * jnp.sin(2.0 * (x + y)),
+        ]
+        mask = ~((x > 0.65) & (y > 0.65))
+        frames.append(Frames(jnp.stack(rgb, -1), depth, mask, viewmat, K, i / num_frames))
+    return jax.tree.map(lambda *x: jnp.stack(x), *frames)
+
+
+def load_frames(cfg: Config) -> tuple[Frames, Frames | None, Array]:
+    """The training and test frames, and training depths without outliers."""
+    if cfg.data_dir is None:
+        frames = synthetic_frames(cfg.num_frames, cfg.height, cfg.width)
+        return frames, None, frames.depths
+    parser = EndoNeRFParser(
+        data_dir=cfg.data_dir, dataset_type=cfg.dataset_type, test_every=cfg.test_every
     )
-    c2w = jnp.eye(4, dtype=jnp.float32).at[2, 3].set(-2.5)
-    viewmat = jnp.linalg.inv(c2w)
-
-    yy, xx = jnp.meshgrid(
-        jnp.linspace(-1.0, 1.0, height, dtype=jnp.float32),
-        jnp.linspace(-1.0, 1.0, width, dtype=jnp.float32),
-        indexing="ij",
-    )
-    images, depths, masks, c2ws, Ks = [], [], [], [], []
-    for f in range(num_frames):
-        phase = 2.0 * math.pi * f / max(num_frames, 1)
-        depth = 2.4 + 0.15 * jnp.sin(2.0 * xx + phase) * jnp.cos(2.0 * yy)
-        r = 0.6 + 0.25 * jnp.sin(3.0 * xx + phase)
-        g = 0.35 + 0.15 * jnp.cos(3.0 * yy)
-        b = 0.4 + 0.2 * jnp.sin(2.0 * (xx + yy))
-        rgb = jnp.clip(jnp.stack([r, g, b], axis=-1), 0.0, 1.0)
-        # Simulated surgical tool occlusion mask in bottom-right corner
-        mask = ~((xx > 0.65) & (yy > 0.65))
-        images.append(rgb)
-        depths.append(depth)
-        masks.append(mask)
-        c2ws.append(c2w)
-        Ks.append(K)
-
-    del key
-    viewmats = jnp.broadcast_to(viewmat[None], (num_frames, 4, 4))
-    times = jnp.arange(num_frames, dtype=jnp.float32) / float(max(num_frames, 1))
-    return (
-        jnp.stack(images, axis=0),  # (T, H, W, 3)
-        jnp.stack(depths, axis=0),  # (T, H, W)
-        jnp.stack(masks, axis=0),  # (T, H, W)
-        jnp.stack(c2ws, axis=0),  # (T, 4, 4)
-        jnp.stack(Ks, axis=0),  # (T, 3, 3)
-        viewmats,  # (T, 4, 4)
-        times,  # (T,)
-    )
-
-
-def _load_endonerf_frames(parser: EndoNeRFParser, idxs: list[int]):
-    """Stack the frames ``idxs`` of a real EndoNeRF capture."""
     dataset = EndoNeRFDataset(parser, split="video")  # all frames in the order of time
-    samples = [dataset[i] for i in idxs]
-    images = jnp.asarray(np.stack([s["image"] for s in samples], axis=0), dtype=jnp.float32)
-    depths = jnp.asarray(np.stack([s["depth"] for s in samples], axis=0), dtype=jnp.float32)
-    masks = jnp.asarray(np.stack([s["mask"] > 0.5 for s in samples], axis=0), dtype=jnp.bool_)
-    c2ws = jnp.asarray(np.stack([s["camtoworld"] for s in samples], axis=0), dtype=jnp.float32)
-    viewmats = jnp.asarray(np.stack([s["viewmat"] for s in samples], axis=0), dtype=jnp.float32)
-    Ks = jnp.asarray(np.stack([s["K"] for s in samples], axis=0), dtype=jnp.float32)
-    times = jnp.asarray(np.array([float(s["time"]) for s in samples], dtype=np.float32))
-    return images, depths, masks, c2ws, Ks, viewmats, times
+
+    def stacked(indices: list[int]) -> Frames:
+        samples = [dataset[i] for i in indices]
+
+        def stack(name: str) -> Array:
+            return jnp.asarray(np.stack([s[name] for s in samples]), dtype=jnp.float32)
+
+        names = ("image", "depth", "mask", "viewmat", "K", "time")
+        frames = Frames(*(stack(name) for name in names))
+        return frames._replace(masks=frames.masks > 0.5)
+
+    train, test = parser.train_idxs, parser.test_idxs
+    if not train:
+        raise ValueError(f"EndoNeRF train split at {cfg.data_dir} is empty.")
+    if cfg.max_frames > 0:
+        train = train[: cfg.max_frames]
+        test = [i for i in test if i < train[-1]]
+    frames = stacked(train)
+    # As in gsplat: outliers of the stereo depth would stretch the scene and the HexPlane field.
+    depths = jnp.minimum(frames.depths, 1.5 * float(parser.bounds.max()))
+    return frames, stacked(test) if test else None, depths
 
 
-def build_components(cfg: Config):
-    """Build splats, HexPlaneField, DeformNetwork, optimizers, DynamicStrategy, and scheduler."""
-    test_frames = None
-    if cfg.data_dir is not None:
-        parser = EndoNeRFParser(
-            data_dir=cfg.data_dir, dataset_type=cfg.dataset_type, test_every=cfg.test_every
+# ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
+
+
+class Deformation(nnx.Module):
+    """Moves Gaussians to where they are at the time ``t``."""
+
+    def __init__(self, cfg: Config, bounds: float, rngs: nnx.Rngs) -> None:
+        self.hexplane = HexPlaneField(
+            bounds=bounds,
+            planes_config={
+                "grid_dimensions": 2,
+                "input_coordinate_dim": 4,
+                "output_coordinate_dim": cfg.hex_output_dim,
+                "resolution": list(cfg.hex_resolution),
+            },
+            multires=cfg.hex_multires,
+            rngs=rngs,
         )
-        train_idxs, test_idxs = parser.train_idxs, parser.test_idxs
-        if not train_idxs:
-            raise ValueError(f"EndoNeRF train split at {cfg.data_dir} is empty.")
-        if cfg.max_frames > 0:
-            train_idxs = train_idxs[: cfg.max_frames]
-            test_idxs = [i for i in test_idxs if i < train_idxs[-1]]
-        images, depths, masks, c2ws, Ks, viewmats, times = _load_endonerf_frames(parser, train_idxs)
-        if test_idxs:
-            t_images, _, t_masks, _, *t_cameras = _load_endonerf_frames(parser, test_idxs)
-            test_frames = (t_images, t_masks, *t_cameras)
-        # As in gsplat: outliers of the stereo depth would stretch the scene and the HexPlane field.
-        init_depths = jnp.minimum(depths, 1.5 * float(parser.bounds.max()))
-    else:
-        images, depths, masks, c2ws, Ks, viewmats, times = _make_synthetic_endoscopic_sequence(
-            cfg.num_frames, cfg.height, cfg.width, seed=cfg.seed
+        self.network = DeformNetwork(
+            feature_dim=self.hexplane.feat_dim,
+            hidden_dim=cfg.deform_hidden_dim,
+            num_layers=cfg.deform_num_layers,
+            rngs=rngs,
         )
-        init_depths = depths
-    pts, cols = multi_frame_depth_unprojection(
-        images=images,
-        depths=init_depths,
-        masks=masks,
-        poses=c2ws,
-        intrinsics=Ks,
+
+    def __call__(self, gaussians: Gaussians, t: Array) -> Gaussians:
+        times = jnp.full((gaussians.num_gaussians, 1), t, dtype=jnp.float32)
+        features = self.hexplane(jnp.concatenate([gaussians.means, times], axis=-1))
+        means, quats, logit_opacities = self.network(
+            gaussians.means, gaussians.quats, gaussians.logit_opacities, times, features
+        )
+        return gaussians.replace(means=means, quats=quats, logit_opacities=logit_opacities)
+
+
+class Model(NamedTuple):
+    """Gaussians, the logits of their colors ``(N, 3)``, and their motion, if there is one."""
+
+    gaussians: Gaussians
+    colors: Array
+    deformation: Deformation | None
+
+
+def initial_model(cfg: Config, frames: Frames, depths: Array) -> Model:
+    points, colors = multi_frame_depth_unprojection(
+        images=frames.images,
+        depths=depths,
+        masks=frames.masks,
+        poses=jnp.linalg.inv(frames.viewmats),
+        intrinsics=frames.Ks,
         max_points=cfg.init_max_points,
-        key=jax.random.PRNGKey(cfg.seed),
+        key=jax.random.key(cfg.seed),
     )
-    n = int(pts.shape[0])
-    log_knn = knn_scale_init(pts, k=3)
-    scales = jnp.broadcast_to(
-        (log_knn + math.log(max(cfg.init_scale_multiplier, 1e-6)))[:, None], (n, 3)
+    gaussians = Gaussians.from_points(
+        points, colors, opacity=cfg.init_opacity, scale=cfg.init_scale_multiplier
     )
-    quats = jnp.zeros((n, 4), dtype=jnp.float32).at[:, 0].set(1.0)
-    opa_p = max(1e-6, min(1.0 - 1e-6, cfg.init_opacity))
-    opacities = jnp.full((n,), math.log(opa_p / (1.0 - opa_p)), dtype=jnp.float32)
-
-    params = {
-        "means": nnx.Param(pts.astype(jnp.float32)),
-        "quats": nnx.Param(quats),
-        "scales": nnx.Param(scales.astype(jnp.float32)),
-        "opacities": nnx.Param(opacities),
-        "colors": nnx.Param(cols.astype(jnp.float32)),
-    }
-
-    derived_bound = float(jnp.max(jnp.abs(pts))) * 2.0 + 0.1
-    hex_bounds = max(cfg.hex_bounds, derived_bound)
-    rngs = nnx.Rngs(cfg.seed)
-    hexplane = HexPlaneField(
-        bounds=hex_bounds,
-        planes_config={
-            "grid_dimensions": 2,
-            "input_coordinate_dim": 4,
-            "output_coordinate_dim": cfg.hex_output_dim,
-            "resolution": list(cfg.hex_resolution),
-        },
-        multires=cfg.hex_multires,
-        rngs=rngs,
-    )
-    deform_net = DeformNetwork(
-        feature_dim=hexplane.feat_dim,
-        hidden_dim=cfg.deform_hidden_dim,
-        num_layers=cfg.deform_num_layers,
-        rngs=rngs,
-    )
-
-    lr_map = {
-        "means": cfg.lr_means,
-        "quats": cfg.lr_quats,
-        "scales": cfg.lr_scales,
-        "opacities": cfg.lr_opacities,
-        "colors": cfg.lr_colors,
-    }
-    splat_opts = {
-        name: SelectiveAdam([p], lr=lr_map[name], eps=1e-15) for name, p in params.items()
-    }
-    hex_opt = nnx.Optimizer(hexplane, optax.adam(cfg.lr_hexplane), wrt=nnx.Param)
-    deform_opt = nnx.Optimizer(deform_net, optax.adam(cfg.lr_deform_mlp), wrt=nnx.Param)
-
-    strategy = DynamicStrategy(verbose=False)
-    strategy.check_sanity(params, splat_opts)
-    strategy_state = strategy.initialize_state(scene_scale=1.0, num_gaussians=n, init_dynamic=True)
-    scheduler = TwoStageScheduler(coarse_steps=cfg.coarse_steps, fine_steps=cfg.fine_steps)
-
-    return {
-        "data": (images, depths, masks, Ks, viewmats, times),
-        "test_frames": test_frames,
-        "params": params,
-        "hexplane": hexplane,
-        "deform_net": deform_net,
-        "splat_opts": splat_opts,
-        "hex_opt": hex_opt,
-        "deform_opt": deform_opt,
-        "strategy": strategy,
-        "strategy_state": strategy_state,
-        "scheduler": scheduler,
-    }
+    bounds = max(cfg.hex_bounds, 2.0 * float(jnp.max(jnp.abs(points))) + 0.1)
+    deformation = Deformation(cfg, bounds, nnx.Rngs(cfg.seed))
+    # The colors do not depend on the direction, so there are no spherical harmonics.
+    return Model(gaussians.replace(sh0=None, shN=None), colors, deformation)
 
 
 def render_frame(
-    params, networks, viewmat, K, t, width, height, *, means2d_perturbation=None, **settings
+    model: Model, frame: Frames, *, means2d_perturbation: Array | None = None, **settings
 ) -> RenderOutput:
-    """Render the Gaussians at the time ``t``, or without motion if ``networks`` is ``None``."""
-    means, quats, opacities = params["means"], params["quats"], params["opacities"]
-    if networks is not None:
-        hexplane, deform_net = networks
-        t_val = jnp.full((means.shape[0], 1), t, dtype=jnp.float32)
-        feats = hexplane(jnp.concatenate([means, t_val], axis=-1))
-        means, quats, opacities = deform_net(means, quats, opacities[:, None], t_val, feats)
-        opacities = opacities[:, 0]
-    gaussians = ActivatedGaussians(
-        means=means,
-        quats=quats,
-        scales=jnp.exp(params["scales"]),
-        opacities=jax.nn.sigmoid(opacities),
-    )
+    """Render the Gaussians for a single frame."""
+    gaussians = model.gaussians
+    if model.deformation is not None:
+        gaussians = model.deformation(gaussians, frame.times)
+    height, width = frame.images.shape[:2]
     return render(
         gaussians,
-        Cameras(viewmat[None], K[None], width, height),
+        Cameras(frame.viewmats[None], frame.Ks[None], width, height),
         RenderConfig(depth="expected", **settings),
-        colors=jax.nn.sigmoid(params["colors"]),
+        colors=jax.nn.sigmoid(model.colors),
         means2d_perturbation=means2d_perturbation,
     )
 
 
-def run_dynamic_training(cfg: Config) -> dict[str, float]:
-    bundle = build_components(cfg)
-    images, depths, masks, Ks, viewmats, times = bundle["data"]
-    params = bundle["params"]
-    hexplane: HexPlaneField = bundle["hexplane"]
-    deform_net: DeformNetwork = bundle["deform_net"]
-    splat_opts = bundle["splat_opts"]
-    hex_opt = bundle["hex_opt"]
-    deform_opt = bundle["deform_opt"]
-    strategy: DynamicStrategy = bundle["strategy"]
-    strategy_state = bundle["strategy_state"]
-    scheduler: TwoStageScheduler = bundle["scheduler"]
+# ---------------------------------------------------------------------------
+# Training
+# ---------------------------------------------------------------------------
 
-    total_steps = cfg.coarse_steps + cfg.fine_steps
-    num_frames = int(images.shape[0])
-    H, W = int(images.shape[1]), int(images.shape[2])
-    hex_graphdef, _, hex_rest = nnx.split(hexplane, nnx.Param, ...)
-    def_graphdef, _, def_rest = nnx.split(deform_net, nnx.Param, ...)
 
-    # XLA's autotuning would take most of the time of a compilation, which each densification
-    # repeats for the new number of Gaussians.
-    @partial(
-        jax.jit,
-        static_argnames=("fine", "max_intersections"),
-        compiler_options={"xla_gpu_autotune_level": 0},
-    )
-    def _value_and_grad(
-        raw_params,
-        perturbation,
-        hex_params,
-        def_params,
-        frame,
-        *,
-        fine: bool,
-        max_intersections: int | None,
-    ):
-        gt_rgb, gt_depth, gt_mask, K, viewmat, t = frame
+class State(NamedTuple):
+    """What a step changes. The arrays of the first three fields are padded to a capacity."""
 
-        def _loss_fn(p_dict, perturbation, h_state, d_state):
-            reg = jnp.zeros((), dtype=jnp.float32)
-            networks = None
-            if fine:
-                hp_mod = nnx.merge(hex_graphdef, h_state, hex_rest)
-                networks = (hp_mod, nnx.merge(def_graphdef, d_state, def_rest))
-                sp_planes = hp_mod.spatial_planes()
-                tm_planes = hp_mod.temporal_planes()
-                reg = (
-                    cfg.lambda_plane_smooth * plane_smoothness(sp_planes)
-                    + cfg.lambda_time_smooth * time_smoothness(tm_planes)
-                    + cfg.lambda_time_l1 * time_l1(tm_planes)
-                )
+    params: tuple[Gaussians, Array]
+    opt_state: Any
+    stats: DefaultStats
+    networks: nnx.State
+    networks_opt_state: Any
 
-            out = render_frame(
-                p_dict,
-                networks,
-                viewmat,
-                K,
-                t,
-                W,
-                H,
-                means2d_perturbation=perturbation,
-                max_intersections=max_intersections,
-                info=True,
-            )
-            pred_rgb = out.rgb[0]
-            pred_depth = out.depth[0, ..., 0]
 
-            mask_3c = gt_mask[..., None]
-            l_photo = cfg.lambda_l1 * masked_l1(
-                pred_rgb, gt_rgb, mask_3c
-            ) + cfg.lambda_ssim * masked_ssim(
-                jnp.moveaxis(pred_rgb, -1, 0),
-                jnp.moveaxis(gt_rgb, -1, 0),
-                jnp.moveaxis(mask_3c, -1, 0),
-            )
-            if cfg.depth_mode == "binocular":
-                l_depth = binocular_disparity_l1(pred_depth, gt_depth, gt_mask)
-            else:
-                l_depth = pearson_depth_loss(pred_depth, gt_depth, gt_mask)
-            l_tv = cfg.lambda_tv * compute_tv_loss_targeted(
-                pred_depth[None, None], (~gt_mask)[None, None]
-            )
-            pairs = (out.required_intersections, out.overflow)
-            return l_photo + cfg.lambda_depth * l_depth + l_tv + reg, (out.info.radii, pairs)
+class Metrics(NamedTuple):
+    loss: Array
+    required_intersections: Array
+    overflow: Array
 
-        return jax.value_and_grad(_loss_fn, argnums=(0, 1, 2, 3), has_aux=True)(
-            raw_params, perturbation, hex_params, def_params
+
+def make_train_step(cfg: Config, strategy: DefaultStrategy, graphdef: nnx.GraphDef, constants):
+    """Compiled function for one step, and one that makes the state for the first step."""
+    optimizer = selective_adam(
+        (
+            Gaussians(
+                means=cfg.lr_means,
+                quats=cfg.lr_quats,
+                log_scales=cfg.lr_scales,
+                logit_opacities=cfg.lr_opacities,
+            ),
+            cfg.lr_colors,
         )
+    )
+    networks_optimizer = optax.partition(
+        {"hexplane": optax.adam(cfg.lr_hexplane), "network": optax.adam(cfg.lr_deform_mlp)},
+        lambda networks: nnx.State({name: name for name in networks}),
+    )
 
-    t0 = time.perf_counter()
-    last_loss = 0.0
+    def loss_fn(params, networks, means2d_perturbation, frame: Frames, is_fine, max_intersections):
+        deformation, loss = None, 0.0
+        if is_fine:
+            deformation = nnx.merge(graphdef, networks, constants)
+            temporal = deformation.hexplane.temporal_planes()
+            loss = (
+                cfg.lambda_plane_smooth * plane_smoothness(deformation.hexplane.spatial_planes())
+                + cfg.lambda_time_smooth * time_smoothness(temporal)
+                + cfg.lambda_time_l1 * time_l1(temporal)
+            )
+        out = render_frame(
+            Model(*params, deformation),
+            frame,
+            means2d_perturbation=means2d_perturbation,
+            max_intersections=max_intersections,
+            info=True,
+        )
+        rgb, depth, mask = out.rgb[0], out.depth[0, ..., 0], frame.masks[..., None]
+        loss += cfg.lambda_l1 * masked_l1(rgb, frame.images, mask)
+        loss += cfg.lambda_ssim * masked_ssim(
+            *(jnp.moveaxis(x, -1, 0) for x in (rgb, frame.images, mask))
+        )
+        is_binocular = cfg.depth_mode == "binocular"
+        depth_loss = binocular_disparity_l1 if is_binocular else pearson_depth_loss
+        loss += cfg.lambda_depth * depth_loss(depth, frame.depths, frame.masks)
+        # Fill in smooth depth behind the tools.
+        loss += cfg.lambda_tv * compute_tv_loss_targeted(
+            depth[None, None], ~frame.masks[None, None]
+        )
+        return loss, out
+
+    @functools.partial(
+        jax.jit, static_argnames=("is_fine", "max_intersections"), donate_argnames="state"
+    )
+    def train_step(
+        state: State, frames: Frames, i: int, *, is_fine: bool, max_intersections: int | None
+    ) -> tuple[State, Metrics]:
+        params, opt_state, stats, networks, networks_opt_state = state
+        perturbation = jnp.zeros((1, params[0].num_gaussians, 2))
+        (loss, out), grads = jax.value_and_grad(loss_fn, argnums=(0, 1, 2), has_aux=True)(
+            params,
+            networks,
+            perturbation,
+            jax.tree.map(lambda x: x[i], frames),
+            is_fine,
+            max_intersections,
+        )
+        radii = out.info.radii
+        updates, opt_state = optimizer.update(
+            grads[0], opt_state, visibility=jnp.all(radii[0] > 0, axis=-1)
+        )
+        params = optax.apply_updates(params, updates)
+        if is_fine:
+            updates, networks_opt_state = networks_optimizer.update(grads[1], networks_opt_state)
+            networks = optax.apply_updates(networks, updates)
+        height, width = frames.images.shape[1:3]
+        stats = strategy.accumulate(stats, grads[2], radii, width=width, height=height)
+
+        # Without enough memory for the (tile, Gaussian) pairs, the image is incomplete. Keep the
+        # old state then, so that the step can be repeated.
+        new_state = jax.tree.map(
+            lambda new, old: jnp.where(out.overflow, old, new),
+            State(params, opt_state, stats, networks, networks_opt_state),
+            state,
+        )
+        return new_state, Metrics(loss, out.required_intersections, out.overflow)
+
+    def init(model: Model, networks: nnx.State) -> State:
+        params = (model.gaussians, model.colors)
+        stats, networks_opt_state = strategy.init(params), networks_optimizer.init(networks)
+        return State(params, optimizer.init(params), stats, networks, networks_opt_state)
+
+    return init, train_step
+
+
+def padded(state: State) -> State:
+    """``state`` with invisible Gaussians up to a capacity that many numbers of them share."""
+    capacity = bucket_capacity(state.params[0].num_gaussians)
+    params, others = pad(state.params, state[1:3], capacity)
+    return State(params, *others, *state[3:])
+
+
+def run_dynamic_training(cfg: Config) -> dict[str, float]:
+    frames, test_frames, depths = load_frames(cfg)
+    model = initial_model(cfg, frames, depths)
+    graphdef, networks, constants = nnx.split(model.deformation, nnx.Param, ...)
+    strategy = DefaultStrategy()
+    init, train_step = make_train_step(cfg, strategy, graphdef, constants)
+    state = padded(init(model, networks))
+    n = model.gaussians.num_gaussians
+
+    scheduler = TwoStageScheduler(coarse_steps=cfg.coarse_steps, fine_steps=cfg.fine_steps)
+    total_steps = cfg.coarse_steps + cfg.fine_steps
+    key = jax.random.key(cfg.seed)
     max_intersections = None
-
-    update = nnx.jit(lambda optimizer, module, grads: optimizer.update(module, grads))
-
+    loss = 0.0
+    t0 = time.perf_counter()
     for step in range(total_steps):
-        sched = scheduler.step(step, num_frames)
-        fi = sched.frame_index
-        n = int(params["means"].get_value().shape[0])
-
-        raw_params = {k: v.get_value() for k, v in params.items()}
-        perturbation = jnp.zeros((1, n, 2), dtype=jnp.float32)
+        schedule = scheduler.step(step, len(frames.images))
         overflow = True
         while overflow:
-            (loss, (radii, pairs)), (p_grads, m2d_grad, h_grads, d_grads) = _value_and_grad(
-                raw_params,
-                perturbation,
-                nnx.state(hexplane, nnx.Param),
-                nnx.state(deform_net, nnx.Param),
-                (images[fi], depths[fi], masks[fi], Ks[fi], viewmats[fi], times[fi]),
-                fine=sched.stage == "fine",
+            state, metrics = train_step(
+                state,
+                frames,
+                schedule.frame_index,
+                is_fine=schedule.stage == "fine",
                 max_intersections=max_intersections,
             )
-            required, overflow = (int(value) for value in jax.device_get(pairs))
+            overflow = bool(metrics.overflow)
             if overflow:
                 # A compiled function has a fixed capacity for the (tile, Gaussian) pairs.
+                required = int(metrics.required_intersections)
                 max_intersections = 1 << (required - 1).bit_length()
-        info = {
-            "radii": radii,
-            "width": W,
-            "height": H,
-            "n_cameras": 1,
-            "means2d": perturbation,
-            "means2d_grad": m2d_grad,
-        }
+        if strategy.refines_at(step) or strategy.resets_at(step):
+            step_key = jax.random.fold_in(key, step)
+            params, opt_state, stats, _ = strategy.refine(step, *unpad(state[:3], n), step_key)
+            n = params[0].num_gaussians
+            state = padded(State(params, opt_state, stats, *state[3:]))
 
-        strategy.step_pre_backward(params, splat_opts, strategy_state, step, info)
-        vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
-        for name, opt in splat_opts.items():
-            opt.step(visibility=vis, grads=p_grads[name])
-        if sched.stage == "fine":
-            update(hex_opt, hexplane, h_grads)
-            update(deform_opt, deform_net, d_grads)
-        strategy.step_post_backward(params, splat_opts, strategy_state, step, info, packed=False)
-        if params["means"].get_value().shape[0] != n:
-            _value_and_grad.clear_cache()  # each number of Gaussians compiles its own function
-
-        last_loss = float(loss)
+        loss = float(metrics.loss)
         if (step + 1) % max(cfg.log_every, 1) == 0 or step == 0 or step == total_steps - 1:
             print(
-                f"4DGS [{sched.stage:6s}] Step {step + 1:4d}/{total_steps} | "
-                f"frame={fi} | N={params['means'].get_value().shape[0]} | Loss={last_loss:.4f}"
+                f"4DGS [{schedule.stage:6s}] Step {step + 1:4d}/{total_steps} | "
+                f"frame={schedule.frame_index} | N={n} | Loss={loss:.4f}"
             )
+    print(f"4DGS training finished in {time.perf_counter() - t0:.2f}s | Final Loss={loss:.4f}")
 
-    elapsed = time.perf_counter() - t0
-    print(f"4DGS training finished in {elapsed:.2f}s | Final Loss={last_loss:.4f}")
-    result = {
-        "loss": last_loss,
-        "num_gaussians": float(params["means"].get_value().shape[0]),
-    }
-
-    raw_params = {k: v.get_value() for k, v in params.items()}
-    networks = (hexplane, deform_net) if cfg.fine_steps > 0 else None
-    cameras = [(viewmats, Ks, times)]
-    if bundle["test_frames"] is not None:
-        t_images, t_masks, t_Ks, t_viewmats, t_times = bundle["test_frames"]
-        cameras.append((t_viewmats, t_Ks, t_times))
-        psnrs = []
-        for i, gt_rgb in enumerate(t_images):
-            out = render_frame(raw_params, networks, t_viewmats[i], t_Ks[i], t_times[i], W, H)
-            # The mask leaves out the surgical tools.
-            rgb = jnp.clip(out.rgb[0], 0.0, 1.0)
-            psnrs.append(float(psnr(rgb, gt_rgb, mask=t_masks[i][..., None])))
-        result["val_psnr"] = float(np.mean(psnrs))
-        print(f"Val ({len(psnrs)} frames) | PSNR={result['val_psnr']:.2f} dB")
-
+    result = {"loss": loss, "num_gaussians": float(n)}
+    deformation = nnx.merge(graphdef, state.networks, constants) if cfg.fine_steps > 0 else None
+    model = Model(*unpad(state.params, n), deformation)
+    if test_frames is not None:
+        errors = []
+        for frame in unstacked(test_frames):
+            rgb = jnp.clip(render_frame(model, frame).rgb[0], 0.0, 1.0)
+            errors.append(float(psnr(rgb, frame.images, mask=frame.masks[..., None])))
+        result["val_psnr"] = float(np.mean(errors))
+        print(f"Val ({len(errors)} frames) | PSNR={result['val_psnr']:.2f} dB")
     if cfg.save_ckpt:
-        path = save_checkpoint(
-            cfg.result_dir / "ckpt",
-            splats=params,
-            step=total_steps - 1,
-            aux_state={
-                name: {
-                    "params": {
-                        ".".join(map(str, key)): value.get_value()
-                        for key, value in nnx.to_flat_state(nnx.state(module, nnx.Param))
-                    }
-                }
-                for name, module in (("hexplane", hexplane), ("deform_net", deform_net))
-            },
-            metadata={"config": cfg, "hex_bounds": hexplane.bounds},
-        )
-        print(f"Saved the model to {path}")
+        save_model(cfg.result_dir / "model.msgpack", model)
+        print(f"Saved the model to {cfg.result_dir / 'model.msgpack'}")
     if cfg.save_gif:
-        gif_viewmats, gif_Ks, gif_times = (jnp.concatenate(x) for x in zip(*cameras, strict=True))
-        frames = []
-        for i in np.argsort(np.asarray(gif_times)):
-            out = render_frame(raw_params, networks, gif_viewmats[i], gif_Ks[i], gif_times[i], W, H)
-            rgb = np.clip(np.asarray(out.rgb[0]) * 255.0, 0.0, 255.0).astype(np.uint8)
-            frames.append(Image.fromarray(rgb))
+        shown = unstacked(frames) + ([] if test_frames is None else unstacked(test_frames))
+        images = []
+        for frame in sorted(shown, key=lambda frame: float(frame.times)):
+            rgb = np.asarray(jnp.clip(render_frame(model, frame).rgb[0], 0.0, 1.0))
+            images.append(Image.fromarray((255.0 * rgb).astype(np.uint8)))
         cfg.result_dir.mkdir(parents=True, exist_ok=True)
         path = cfg.result_dir / "preview.gif"
-        frames[0].save(path, save_all=True, append_images=frames[1:], duration=100, loop=0)
-        print(f"Saved {len(frames)} frames to {path}")
+        images[0].save(path, save_all=True, append_images=images[1:], duration=100, loop=0)
+        print(f"Saved {len(images)} frames to {path}")
     return result
+
+
+def unstacked(frames: Frames) -> list[Frames]:
+    return [jax.tree.map(lambda x, i=i: x[i], frames) for i in range(len(frames.images))]
+
+
+def save_model(path: Path, model: Model) -> None:
+    """Write the Gaussians, their colors and the parameters of the deformation."""
+    networks = {
+        "/".join(map(str, name)): np.asarray(param.get_value())
+        for name, param in nnx.to_flat_state(nnx.state(model.deformation, nnx.Param))
+    }
+    arrays = serialization.to_state_dict(model._replace(deformation=networks))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(serialization.msgpack_serialize(jax.device_get(arrays)))
+
+
+def load_model(path: Path, model: Model) -> Model:
+    """The model of :func:`save_model`. ``model`` is an untrained one with the same settings."""
+    saved = serialization.msgpack_restore(path.read_bytes())
+    graphdef, networks, constants = nnx.split(model.deformation, nnx.Param, ...)
+    networks = nnx.map_state(
+        lambda name, param: param.replace(saved["deformation"]["/".join(map(str, name))]), networks
+    )
+    gaussians = serialization.from_state_dict(model.gaussians, saved["gaussians"])
+    return Model(gaussians, saved["colors"], nnx.merge(graphdef, networks, constants))
 
 
 def main() -> None:
@@ -509,7 +491,7 @@ def main() -> None:
         "--save_ckpt",
         action="store_true",
         help="Save the Gaussians, the HexPlane field and the deformation network to "
-        "<result_dir>/ckpt",
+        "<result_dir>/model.msgpack",
     )
     parser.add_argument(
         "--save_gif", action="store_true", help="Render all frames to <result_dir>/preview.gif"

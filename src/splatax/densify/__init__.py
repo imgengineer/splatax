@@ -3,35 +3,27 @@
 
 """Densification and pruning of the Gaussians during training."""
 
-from ._base import Strategy
-from ._default import DefaultStrategy
-from ._dynamic import DynamicStrategy
+from ._default import DefaultStats, DefaultStrategy
 from ._mcmc import MCMCStrategy
-from ._ops_common import remove, reset_opa
-from ._ops_default import duplicate, refine_default_host_arrays, split
-from ._ops_mcmc import (
-    DEFAULT_MCMC_OPACITY_K,
-    DEFAULT_MCMC_OPACITY_T,
-    inject_noise_to_position,
-    relocate,
-    sample_add,
-)
+from ._ops_common import remove, reset_opacities
+from ._ops_default import duplicate, split
+from ._ops_mcmc import add_noise, relocate, sample_add
+from ._padding import bucket_capacity, pad, unpad
 from ._relocation import compute_relocation
 
 __all__ = [
-    "DEFAULT_MCMC_OPACITY_K",
-    "DEFAULT_MCMC_OPACITY_T",
+    "DefaultStats",
     "DefaultStrategy",
-    "DynamicStrategy",
     "MCMCStrategy",
-    "Strategy",
+    "add_noise",
+    "bucket_capacity",
     "compute_relocation",
     "duplicate",
-    "inject_noise_to_position",
-    "refine_default_host_arrays",
+    "pad",
     "relocate",
     "remove",
-    "reset_opa",
+    "reset_opacities",
     "sample_add",
     "split",
+    "unpad",
 ]

@@ -45,7 +45,8 @@ class Gaussians(struct.PyTreeNode):
 
     An immutable pytree that ``jax.grad`` and Optax work on directly. Scales are stored as
     logarithms and opacities as logits, as in PLY files, so that a gradient step keeps them
-    valid. Leading dimensions ``...`` are a batch of scenes.
+    valid. Leading dimensions ``...`` are a batch of scenes. Without ``sh0``, colors have to be
+    passed to :func:`~splatax.render` separately.
 
     Attributes:
         means: Means in world space, ``(..., N, 3)``.
@@ -62,8 +63,8 @@ class Gaussians(struct.PyTreeNode):
     quats: Array
     log_scales: Array
     logit_opacities: Array
-    sh0: Array
-    shN: Array
+    sh0: Array | None = None
+    shN: Array | None = None
 
     @classmethod
     def create(
@@ -151,6 +152,8 @@ class Gaussians(struct.PyTreeNode):
     @property
     def rgb(self) -> Array:
         """Colors of degree 0, ``(..., N, 3)``."""
+        if self.sh0 is None:
+            raise ValueError("These Gaussians have no colors")
         return self.sh0[..., 0, :] * _SH_C0 + 0.5
 
     @property
@@ -161,7 +164,7 @@ class Gaussians(struct.PyTreeNode):
     @property
     def sh_degree(self) -> int:
         """Degree of the stored spherical harmonics."""
-        return math.isqrt(1 + int(self.shN.shape[-2])) - 1
+        return 0 if self.shN is None else math.isqrt(1 + int(self.shN.shape[-2])) - 1
 
 
 __all__ = ["ActivatedGaussians", "Gaussians"]

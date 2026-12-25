@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Deformation network and per-Gaussian deformation table (4DGS)."""
+"""Deformation network (4DGS)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import jax.numpy as jnp
 from flax import nnx
 from jax import Array
 
-__all__ = ["DeformNetwork", "DeformationTable"]
+__all__ = ["DeformNetwork"]
 
 
 class DeformNetwork(nnx.Module):
@@ -122,57 +122,3 @@ class DeformNetwork(nnx.Module):
         plane_features: Array,
     ) -> tuple[Array, Array, Array]:
         return self.forward(means, quats, opacities, t, plane_features)
-
-
-class DeformationTable:
-    """Per-Gaussian boolean table marking which Gaussians are dynamic."""
-
-    def __init__(self, num_gaussians: int, device: object | None = None) -> None:
-        del device
-        if num_gaussians < 0:
-            raise ValueError(f"DeformationTable: num_gaussians must be >= 0, got {num_gaussians}.")
-        self.mask: Array = jnp.zeros((num_gaussians,), dtype=jnp.bool_)
-
-    def __len__(self) -> int:
-        return int(self.mask.shape[0])
-
-    def set_indices(self, indices: Array, value: bool = True) -> None:
-        """Set the entries of ``mask`` at ``indices`` to ``value``."""
-        self.mask = self.mask.at[jnp.asarray(indices)].set(bool(value))
-
-    def prune(self, keep_mask: Array) -> None:
-        """Keep only the entries where the boolean ``keep_mask`` is ``True``.
-
-        ``keep_mask`` marks the entries to keep, the complement of the mask passed to
-        :func:`~splatax.strategy.ops.remove`, and must have the shape of ``mask``; otherwise
-        ``ValueError`` is raised.
-        """
-        km = jnp.asarray(keep_mask, dtype=jnp.bool_)
-        if km.shape != self.mask.shape:
-            raise ValueError(
-                f"DeformationTable.prune: keep_mask shape {tuple(km.shape)} "
-                f"!= table shape {tuple(self.mask.shape)}."
-            )
-        self.mask = self.mask[km]
-
-    def duplicate(self, indices: Array) -> None:
-        """Append copies of the entries at ``indices`` to the end of ``mask``.
-
-        This matches the layout produced by :func:`~splatax.strategy.ops.duplicate`.
-        """
-        idx = jnp.asarray(indices)
-        self.mask = jnp.concatenate([self.mask, self.mask[idx]], axis=0)
-
-    def split(self, indices: Array, factor: int = 2) -> None:
-        """Replace the entries at ``indices`` by ``factor`` copies each.
-
-        The remaining entries come first, followed by ``factor`` blocks that each hold the
-        entries at ``indices`` in order; with ``factor=2`` this matches the layout produced by
-        :func:`~splatax.strategy.ops.split`. ``factor`` must be at least 1.
-        """
-        if factor < 1:
-            raise ValueError(f"DeformationTable.split: factor must be >= 1, got {factor}.")
-        idx = jnp.asarray(indices)
-        keep = jnp.ones(self.mask.shape[0], dtype=jnp.bool_).at[idx].set(False)
-        children = jnp.tile(self.mask[idx], factor)
-        self.mask = jnp.concatenate([self.mask[keep], children], axis=0)

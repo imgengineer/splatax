@@ -14,15 +14,17 @@ import pytest
 
 import splatax._src.ops as raw_ops
 from _pallas_helpers import (
+    _assert_training_close,
     _backend_env,
     _make_scene,
     _rel_l2,
+    _train_on,
 )
+from _training import small_scene
 from splatax import ActivatedGaussians, Cameras, RenderConfig, inference, ops, render
 from splatax._src import backend
-from splatax._src.scene.gaussian_scene import GaussianScene
 from splatax.losses import fused_l1_ssim_loss
-from splatax.train import TrainConfig, Trainer, create_splats_from_points
+from splatax.train import TrainConfig
 
 
 def test_backend_dispatch_priority(monkeypatch):
@@ -260,7 +262,7 @@ def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
 @pytest.mark.cute
 @pytest.mark.pallas
 def test_pallas_fused_loss_and_trainer_step():
-    """Pallas fused L1+SSIM loss and Trainer.train_step (fused6 SelectiveAdam) match CuTe."""
+    """Pallas fused L1+SSIM loss and the training step match CuTe."""
     rng = np.random.default_rng(41)
     pred = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 64, 80, 3)), dtype=jnp.float32)
     tgt_f = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 64, 80, 3)), dtype=jnp.float32)
@@ -274,36 +276,14 @@ def test_pallas_fused_loss_and_trainer_step():
         assert abs(float(lc) - float(lp)) < 1e-5
         assert _rel_l2(gp, gc) < 1e-5
 
-    # End-to-end Trainer.train_step parity (3DGS + 2DGS) with fused6 SelectiveAdam
-    n = 128
-    pts = jnp.asarray(rng.uniform(-0.8, 0.8, size=(n, 3)), dtype=jnp.float32)
-    pts = pts.at[:, 2].set(jnp.asarray(rng.uniform(2.5, 5.0, size=(n,)), dtype=jnp.float32))
-    cols = jnp.asarray(rng.uniform(0.1, 0.9, size=(n, 3)), dtype=jnp.float32)
-    aniso_scales = jnp.asarray(rng.uniform(-3.0, -1.5, size=(n, 3)), dtype=jnp.float32)
-    rand_quats = jnp.asarray(rng.standard_normal((n, 4)), dtype=jnp.float32)
-    rand_quats = rand_quats / jnp.linalg.norm(rand_quats, axis=-1, keepdims=True)
-    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
-    Ks = jnp.array([[[120.0, 0.0, 40.0], [0.0, 120.0, 32.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-
-    for mode in ("3dgs", "2dgs"):
-        cfg = TrainConfig(mode=mode, sh_degree=2, use_jit=True, tile_size=16)
-
-        def _run_trainer(backend: str):
-            scene: GaussianScene = create_splats_from_points(pts, cols, sh_degree=2)
-            scene.splats["scales"].set_value(aniso_scales)
-            scene.splats["quats"].set_value(rand_quats)
-            trainer = Trainer(scene, cfg)
-            with _backend_env(backend):
-                m0 = trainer.train_step(0, viewmats, Ks, tgt_f)
-                m1 = trainer.train_step(1, viewmats, Ks, tgt_f)
-            return m0["loss"], m1["loss"], {k: v.get_value() for k, v in scene.splats.items()}
-
-        l0_c, l1_c, sp_c = _run_trainer("cute")
-        l0_p, l1_p, sp_p = _run_trainer("pallas")
-        assert abs(l0_c - l0_p) < 1e-5
-        assert abs(l1_c - l1_p) < 1e-5
-        for k in sp_c:
-            assert _rel_l2(sp_p[k], sp_c[k]) < 2e-5
+    # End-to-end parity of the training step (3DGS + 2DGS)
+    gaussians, batch = small_scene(128, seed=41, sh_degree=2, size=(80, 64), focal=120.0)
+    for method in ("3dgs", "2dgs"):
+        config = TrainConfig(method=method, sh_degree=2, use_bucketing=False)
+        cute, pallas = (
+            _train_on(b, gaussians, batch, config, range(2)) for b in ("cute", "pallas")
+        )
+        _assert_training_close(cute, pallas, rel_tol=2e-5)
 
 
 @pytest.mark.gpu

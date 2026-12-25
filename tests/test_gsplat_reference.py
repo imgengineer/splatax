@@ -17,8 +17,8 @@ from splatax import ActivatedGaussians, RenderConfig, ops, render
 from splatax.cameras import Cameras, FThetaLens, FThetaPolynomialType, ShutterType
 from splatax.rendering._common import StepOptions
 from splatax.rendering._gaussians_2d import render_2d
-from splatax.train._loss import LossConfig, image_loss
-from splatax.train._step_types import TrainBatch
+from splatax.train import Batch, TrainConfig
+from splatax.train._loss import image_loss, loss_config
 
 _REFERENCE = np.load(Path(__file__).parent / "data" / "reference_gsplat.npz")
 _PARAMS = ("means", "quats", "scales", "opacities", "colors")
@@ -84,7 +84,7 @@ def test_2dgs_normal_loss_matches_gsplat(backend, fused, depth):
         pytest.skip("the pure JAX backend has no fused geometry loss")
     ref = _section("normal_loss")
     # With a target equal to the image, 1 - SSIM and its gradient vanish. Only the normal loss is left.
-    cfg = LossConfig(ssim_lambda=1.0, opacity_reg=0.0, scale_reg=0.0, normal_loss_depth=depth)
+    settings = TrainConfig(ssim_lambda=1.0, normal_loss_depth=depth)
     config = RenderConfig(method="2dgs", depth=depth, normals=True, distortion=True)
     options = StepOptions(camera_space_normals=True, depth_normals=not fused, raw_depth=fused)
 
@@ -94,8 +94,8 @@ def test_2dgs_normal_loss_matches_gsplat(backend, fused, depth):
         target = jax.lax.stop_gradient(out.image[..., :3])
         return image_loss(
             out,
-            TrainBatch(cameras, target),
-            cfg,
+            Batch(cameras, target),
+            loss_config(settings, 1.0, has_depth=False),
             post_params=None,
             geometry_weights=(1.0, 0.0),
             geometry_backend=backend if fused else None,

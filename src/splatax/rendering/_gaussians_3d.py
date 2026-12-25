@@ -191,7 +191,6 @@ def project_3d(
     if (
         visible_only
         and options.shN_gate is None
-        and options.means_sh is None
         and (projection_backend == "cute" or options.active_sh_degree is not None)
     ):
         pack_sh3 = pack_sh3_inputs(
@@ -305,7 +304,6 @@ def project_3d(
         if pack_sh3 is not None:
             assert coeffs is not None
             return coeffs[0].reshape(1, N, 3), 3, 0
-        sh_means = means if options.means_sh is None else options.means_sh
         visible = (
             jnp.all(proj.radii > 0, axis=-1)
             if coeffs is not None or config.extras_sh_degree is not None
@@ -319,7 +317,7 @@ def project_3d(
                 rgb = evaluate_colors(
                     coeffs,
                     sh_degree,
-                    sh_means,
+                    means,
                     cams.viewmats,
                     cams.viewmats_end,
                     proj.radii,
@@ -337,7 +335,7 @@ def project_3d(
                 extras = (
                     spherical_harmonics(
                         config.extras_sh_degree,
-                        sh_means,
+                        means,
                         cams.viewmats,
                         extras,
                         masks=visible,

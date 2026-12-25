@@ -1,71 +1,95 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""3DGS-MCMC Gaussian relocation math (Eq. 9) matching gsplat.relocation."""
+"""Opacity and size of the copies of a Gaussian (3DGS-MCMC, equation 9)."""
 
 from __future__ import annotations
 
+import functools
+import math
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
+
+_MAX_COPIES = 51
+_EPS = float(np.finfo(np.float32).eps)
+
+
+@functools.lru_cache(maxsize=1)
+def _binomials() -> np.ndarray:
+    """Binomial coefficients of ``n + 1`` and ``k + 1`` at ``[n, k]``."""
+    size = range(_MAX_COPIES)
+    return np.array([[math.comb(n + 1, k + 1) for k in size] for n in size], dtype=np.float64)
+
+
+def relocation_factors(
+    opacities: Array, ratios: Array, min_opacity: float | Array
+) -> tuple[Array, Array]:
+    """New opacities, and the factors of the scales, of Gaussians that become ``ratios`` copies."""
+    binomials = jnp.asarray(_binomials(), dtype=jnp.float32)
+    copies = jnp.clip(ratios, 1, _MAX_COPIES)
+    new_opacities = jnp.clip(
+        1.0
+        - jnp.power(
+            jnp.maximum(1.0 - opacities, jnp.float32(1e-12)), 1.0 / copies.astype(jnp.float32)
+        ),
+        jnp.asarray(min_opacity, dtype=jnp.float32),
+        jnp.float32(1.0 - _EPS),
+    )
+
+    def denominator(n: Array, opacity: Array) -> Array:
+        def body(k, carry):
+            acc, power = carry
+            sign = jnp.where((k & 1) == 0, jnp.float32(1.0), jnp.float32(-1.0))
+            term = binomials[n - 1, k] * (sign * jax.lax.rsqrt((k + 1).astype(jnp.float32))) * power
+            return acc + term, power * opacity
+
+        return jax.lax.fori_loop(0, n, body, (jnp.float32(0.0), opacity))[0]
+
+    denominators = jax.vmap(denominator)(copies, new_opacities)
+    return new_opacities, opacities / jnp.maximum(denominators, jnp.float32(1e-12))
+
+
+def np_relocation_factors(
+    opacities: np.ndarray, ratios: np.ndarray, min_opacity: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """:func:`relocation_factors` with NumPy, which has nothing to compile for each new shape."""
+    copies = np.clip(ratios, 1, _MAX_COPIES)
+    new_opacities = np.clip(
+        1.0 - np.power(np.maximum(1.0 - opacities, 1e-12), 1.0 / copies.astype(np.float32)),
+        min_opacity,
+        1.0 - _EPS,
+    ).astype(np.float32)
+    base = new_opacities.astype(np.float64)
+    power = base.copy()
+    denominators = np.zeros_like(base)
+    for k in range(int(copies.max(initial=0))):
+        sign = 1.0 if (k & 1) == 0 else -1.0
+        denominators += _binomials()[copies - 1, k] * (sign / math.sqrt(k + 1)) * power
+        power *= base
+    return new_opacities, opacities / np.maximum(denominators.astype(np.float32), np.float32(1e-12))
 
 
 def compute_relocation(
-    opacities: Array,
-    scales: Array,
-    ratios: Array,
-    binoms: Array,
-    min_opacity: float = 0.005,
+    opacities: Array, scales: Array, ratios: Array, *, min_opacity: float = 0.005
 ) -> tuple[Array, Array]:
-    """Compute opacity- and scale-preserving relocation parameters (3DGS-MCMC Eq. 9).
+    """Opacities and scales with which copies of a Gaussian look like the original.
+
+    See equation 9 of "3D Gaussian Splatting as Markov Chain Monte Carlo".
 
     Args:
-        opacities: [N] or [N, 1] post-sigmoid opacities.
-        scales: [N, 3] post-exp scales.
-        ratios: [N] integer replication counts (>= 1).
-        binoms: [n_max, n_max] Pascal triangle table where binoms[n, k] = comb(n, k).
-        min_opacity: minimum clamped opacity.
+        opacities: Opacities of the originals, ``(N,)``.
+        scales: Standard deviations of the originals, ``(N, 3)``.
+        ratios: Number of copies that replace each original, ``(N,)``, from 1 to 51.
+        min_opacity: Smallest opacity of a copy.
+
     Returns:
-        (new_opacities matching opacities.shape, new_scales [N, 3]).
+        Opacities, ``(N,)``, and standard deviations, ``(N, 3)``, of the copies.
     """
-    orig_opa_shape = opacities.shape
-    opa = jnp.asarray(opacities, dtype=jnp.float32).reshape(-1)
-    scl = jnp.asarray(scales, dtype=jnp.float32)
-    n_max = int(binoms.shape[0])
-    n_clamped = jnp.clip(jnp.asarray(ratios, dtype=jnp.int32).reshape(-1), 1, n_max)
-    binoms_f = jnp.asarray(binoms, dtype=jnp.float32)
-
-    eps = float(jnp.finfo(jnp.float32).eps)
-    new_opa = jnp.clip(
-        1.0 - jnp.power(jnp.maximum(1.0 - opa, 1e-12), 1.0 / n_clamped.astype(jnp.float32)),
-        min_opacity,
-        1.0 - eps,
+    new_opacities, factors = relocation_factors(
+        opacities.astype(jnp.float32), jnp.asarray(ratios, dtype=jnp.int32), min_opacity
     )
-
-    # Vectorized double sum:
-    # D(n, o_new) = sum_{i=1..n} sum_{k=0..i-1} binoms[i-1, k] * (-1)^k / sqrt(k+1) * o_new^(k+1)
-    def _one_denom(n_val, o_val):
-        def outer_body(i, acc):
-            # i runs 0 .. n_val - 1 (represents i_1based = i + 1)
-            def inner_body(k, inner_acc):
-                sign = jnp.where((k & 1) == 0, 1.0, -1.0)
-                term = (
-                    binoms_f[i, k]
-                    * (sign / jnp.sqrt((k + 1).astype(jnp.float32)))
-                    * jnp.power(o_val, (k + 1).astype(jnp.float32))
-                )
-                return inner_acc + term
-
-            return acc + jax.lax.fori_loop(
-                0, i + 1, inner_body, jnp.asarray(0.0, dtype=jnp.float32)
-            )
-
-        return jax.lax.fori_loop(0, n_val, outer_body, jnp.asarray(0.0, dtype=jnp.float32))
-
-    denom = jax.vmap(_one_denom)(n_clamped, new_opa)
-    coeff = opa / jnp.maximum(denom, 1e-12)
-    new_scales = scl * coeff[:, None]
-    return new_opa.reshape(orig_opa_shape).astype(opacities.dtype), new_scales.astype(scales.dtype)
-
-
-__all__ = ["compute_relocation"]
+    new_scales = scales.astype(jnp.float32) * factors[:, None]
+    return new_opacities.astype(opacities.dtype), new_scales.astype(scales.dtype)

@@ -12,14 +12,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import nnx
 from PIL import Image
 
-from splatax.data import Frame, load_colmap_images
-from splatax.train import load_checkpoint
+from splatax.data import load_colmap_images
 
 _EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 if str(_EXAMPLES_DIR) not in sys.path:
@@ -88,7 +87,7 @@ def test_example_sample_inference_smoke(tmp_path: Path, sh_compression: str):
     assert (out_dir / "orbit_00_alpha.png").exists()
 
 
-def test_example_simple_trainer_bilagrid_orbax_and_colmap_val_smoke(tmp_path: Path):
+def test_example_simple_trainer_bilateral_grid_checkpoint_and_colmap_val_smoke(tmp_path: Path):
     import simple_trainer
 
     # 1. Synthetic fallback smoke (1 step)
@@ -103,7 +102,7 @@ def test_example_simple_trainer_bilagrid_orbax_and_colmap_val_smoke(tmp_path: Pa
     )
     assert math.isfinite(res_syn["loss"]) and res_syn["num_gaussians"] > 0
 
-    # 2. COLMAP via ColmapParser/ColmapDataset with normalize + val split + Orbax save & resume
+    # 2. COLMAP via ColmapParser/ColmapDataset with normalize + val split + save & resume
     colmap_dir = _write_mini_colmap_scene(tmp_path / "colmap4", num_views=4)
     ckpt_dir = tmp_path / "ckpts"
     res1 = simple_trainer.run_training(
@@ -126,7 +125,7 @@ def test_example_simple_trainer_bilagrid_orbax_and_colmap_val_smoke(tmp_path: Pa
     )
     assert math.isfinite(res1["loss"]) and res1["num_gaussians"] > 0
     assert "val_psnr" in res1 and math.isfinite(res1["val_psnr"])
-    assert (ckpt_dir / "step_000002" / "metadata.json").exists()
+    assert (ckpt_dir / "step_000002.msgpack").exists()
     assert (tmp_path / "out1" / "splats.ply").exists()
 
     res2 = simple_trainer.run_training(
@@ -141,7 +140,7 @@ def test_example_simple_trainer_bilagrid_orbax_and_colmap_val_smoke(tmp_path: Pa
             strategy="mcmc",
             use_bilateral_grid=True,
             means_lr_final=1.6e-5,
-            resume_from=ckpt_dir / "step_000002",
+            resume_from=ckpt_dir / "step_000002.msgpack",
             checkpoint_dir=ckpt_dir,
             result_dir=tmp_path / "out2",
             cache_images=True,
@@ -149,9 +148,9 @@ def test_example_simple_trainer_bilagrid_orbax_and_colmap_val_smoke(tmp_path: Pa
         )
     )
     assert math.isfinite(res2["loss"]) and res2["num_gaussians"] > 0
-    saved = simple_trainer.load_orbax_checkpoint(ckpt_dir / "step_000004")
-    assert set(saved["opt_steps"].values()) == {4}
-    assert int(saved["aux"]["bilateral_grid"]["opt_leaves"]["leaf_0"]) == 4
+    saved = simple_trainer.load_checkpoint(ckpt_dir / "step_000004.msgpack")
+    assert saved["step"] == 4 and saved["state"]["opt_state"]["step"] == 4
+    assert saved["state"]["grids_opt_state"]["0"]["count"] == 4
 
     with pytest.raises(ValueError, match="cache_images"):
         simple_trainer.run_training(
@@ -181,13 +180,63 @@ def test_example_simple_trainer_saves_steps_and_resumes_in_the_same_frame(tmp_pa
     _write_mini_colmap_scene(tmp_path / "colmap")
     simple_trainer.run_training(config(max_steps=3, save_steps=[1], normalize=True))
     names = sorted(p.name for p in (tmp_path / "ckpts").iterdir())
-    assert names == ["step_000001", "step_000003"]
+    assert names == ["step_000001.msgpack", "step_000003.msgpack"]
 
-    resume = {"max_steps": 2, "resume_from": tmp_path / "ckpts" / "step_000001"}
+    resume = {"max_steps": 2, "resume_from": tmp_path / "ckpts" / "step_000001.msgpack"}
     with pytest.raises(ValueError, match="normalize"):
         simple_trainer.run_training(config(**resume))
     simple_trainer.run_training(config(**resume, normalize=True))
-    assert (tmp_path / "ckpts" / "step_000002").exists()
+    assert (tmp_path / "ckpts" / "step_000002.msgpack").exists()
+
+
+@pytest.mark.parametrize("strategy", ["default", "mcmc"])
+def test_example_simple_trainer_refines_and_resumes_exactly(tmp_path: Path, monkeypatch, strategy):
+    """Refinements change the padded arrays, and a continued run gives the same Gaussians."""
+    import simple_trainer
+
+    make_strategy = simple_trainer.make_strategy
+    schedule = {"refine_start_iter": 1, "refine_every": 2, "grow_grad2d": 1e-6}
+    if strategy == "mcmc":
+        schedule.pop("grow_grad2d")
+    monkeypatch.setattr(
+        simple_trainer, "make_strategy", lambda cfg: replace(make_strategy(cfg), **schedule)
+    )
+    capacities, bucket_capacity = set(), simple_trainer.bucket_capacity
+
+    def small_steps(n):
+        capacities.add(n)
+        return bucket_capacity(n, min_size=1, step=100)
+
+    monkeypatch.setattr(simple_trainer, "bucket_capacity", small_steps)
+
+    def run(name, max_steps, **kwargs):
+        return simple_trainer.run_training(
+            simple_trainer.Config(
+                max_steps=max_steps,
+                sh_degree=1,
+                strategy=strategy,
+                means_lr_final=1.6e-4,
+                checkpoint_dir=tmp_path / name,
+                save_steps=[4],
+                log_every=1,
+                # Atomic gradient accumulation on the GPU would make the last bits differ.
+                deterministic=True,
+                **kwargs,
+            )
+        )
+
+    result = run("whole", 8)
+    assert result["num_gaussians"] > 128 and len(capacities) >= 3
+    resumed = run("resumed", 8, resume_from=tmp_path / "whole" / "step_000004.msgpack")
+    assert resumed == result
+    for a, b in zip(
+        *(
+            jax.tree.leaves(simple_trainer.load_checkpoint(tmp_path / x / "step_000008.msgpack"))
+            for x in ("whole", "resumed")
+        ),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize(
@@ -210,49 +259,24 @@ def test_example_simple_trainer_uses_the_settings_of_the_strategy(monkeypatch, o
     assert cfg.cap_max == 5000 and cfg.means_lr_final == 1.6e-6
 
 
-def test_examples_use_the_scene_scale_and_threshold_of_gsplat(tmp_path: Path, monkeypatch):
+def test_examples_use_the_scene_scale_and_threshold_of_gsplat(tmp_path: Path):
     """1.1 times the largest distance of a camera from their mean, and for 2DGS ``prune_opa=0.05``."""
     import simple_trainer
-    import simple_trainer_2dgs
 
     data_dir = _write_mini_colmap_scene(tmp_path / "colmap")
     cfg = simple_trainer.Config(data_dir=data_dir, resolution=1)
-    assert simple_trainer._load_dataset(cfg)[-1] == pytest.approx(1.1 * 0.225)
-
-    settings = []
-
-    class Strategy(simple_trainer_2dgs.DefaultStrategy):
-        def initialize_state(self, scene_scale=1.0):
-            settings.append((scene_scale, self.prune_opa))
-            return super().initialize_state(scene_scale=scene_scale)
-
-    monkeypatch.setattr(simple_trainer_2dgs, "DefaultStrategy", Strategy)
-    simple_trainer_2dgs.run_training_2dgs(
-        simple_trainer_2dgs.Config2DGS(data_dir=data_dir, resolution=1, max_steps=1, sh_degree=0)
-    )
-    assert settings == [(pytest.approx(1.1 * 0.225), 0.05)]
+    assert simple_trainer.load_dataset(cfg).scene_scale == pytest.approx(1.1 * 0.225)
+    assert simple_trainer.make_strategy(cfg).prune_opa == 0.005
+    assert simple_trainer.make_strategy(replace(cfg, method="2dgs")).prune_opa == 0.05
 
 
 @pytest.mark.parametrize("absgrad,threshold", [(False, 0.0002), (True, 0.0006)])
-def test_examples_raise_the_gradient_threshold_with_absgrad(monkeypatch, absgrad, threshold):
+def test_examples_raise_the_gradient_threshold_with_absgrad(absgrad, threshold):
     """As ``splatax-train``: sums of absolute gradients are larger."""
     import simple_trainer
-    import simple_trainer_2dgs
 
-    thresholds = []
-
-    class Strategy(simple_trainer.DefaultStrategy):
-        def initialize_state(self, scene_scale=1.0):
-            thresholds.append(self.grow_grad2d)
-            return super().initialize_state(scene_scale=scene_scale)
-
-    monkeypatch.setattr(simple_trainer, "DefaultStrategy", Strategy)
-    monkeypatch.setattr(simple_trainer_2dgs, "DefaultStrategy", Strategy)
-    simple_trainer.run_training(simple_trainer.Config(max_steps=0, absgrad=absgrad))
-    simple_trainer_2dgs.run_training_2dgs(
-        simple_trainer_2dgs.Config2DGS(max_steps=0, absgrad=absgrad)
-    )
-    assert thresholds == [threshold, threshold]
+    strategy = simple_trainer.make_strategy(simple_trainer.Config(absgrad=absgrad))
+    assert (strategy.absgrad, strategy.grow_grad2d) == (absgrad, threshold)
 
 
 @pytest.mark.parametrize("strategy", ["default", "mcmc"])
@@ -261,17 +285,28 @@ def test_example_simple_trainer_resumes_with_the_scene_scale_of_the_run(
 ):
     import simple_trainer
 
-    config = dict(sh_degree=0, strategy=strategy, checkpoint_dir=tmp_path, means_lr=1.0)
+    config = dict(sh_degree=0, strategy=strategy, checkpoint_dir=tmp_path)
     simple_trainer.run_training(simple_trainer.Config(max_steps=1, **config))
-    dataset, rates = simple_trainer._load_dataset, []
-    scale = dataset(simple_trainer.Config())[-1]
-    monkeypatch.setattr(simple_trainer, "_load_dataset", lambda cfg: (*dataset(cfg)[:-1], 1.0))
-    monkeypatch.setattr(
-        simple_trainer, "exponential_lr_decay", lambda step, *args: rates.append(args[0]) or 1e-3
+    load_dataset, make_train_step, scales = (
+        simple_trainer.load_dataset,
+        simple_trainer.make_train_step,
+        [],
     )
-    resume = simple_trainer.Config(max_steps=2, resume_from=tmp_path / "step_000001", **config)
-    simple_trainer.run_training(resume)
-    assert rates == [scale] and scale != 1.0
+    scale = load_dataset(simple_trainer.Config()).scene_scale
+    monkeypatch.setattr(
+        simple_trainer, "load_dataset", lambda cfg: load_dataset(cfg)._replace(scene_scale=1.0)
+    )
+
+    def spy(cfg, strategy, scene_scale):
+        scales.append(scene_scale)
+        return make_train_step(cfg, strategy, scene_scale)
+
+    monkeypatch.setattr(simple_trainer, "make_train_step", spy)
+    checkpoint = tmp_path / "step_000001.msgpack"
+    simple_trainer.run_training(
+        simple_trainer.Config(max_steps=2, resume_from=checkpoint, **config)
+    )
+    assert scales == [scale] and scale != 1.0
 
 
 def test_example_simple_trainer_validates_as_it_trains(tmp_path: Path, monkeypatch):
@@ -300,36 +335,37 @@ def test_example_simple_trainer_validates_as_it_trains(tmp_path: Path, monkeypat
 
 
 def test_example_simple_trainer_2dgs_starts_the_regularizers_as_gsplat(monkeypatch):
-    import simple_trainer_2dgs
+    import simple_trainer
 
     configs = []
     with monkeypatch.context() as context:
-        context.setattr(simple_trainer_2dgs, "run_training_2dgs", configs.append)
+        context.setattr(simple_trainer, "run_training", configs.append)
         for options in ([], ["--normal_start_iter", "50", "--dist_start_iter", "1"]):
-            context.setattr(sys, "argv", ["simple_trainer_2dgs.py", *options])
-            simple_trainer_2dgs.main()
+            context.setattr(sys, "argv", ["simple_trainer.py", "--method", "2dgs", *options])
+            simple_trainer.main()
     assert [(c.normal_start_iter, c.dist_start_iter) for c in configs] == [(7000, 3000), (50, 1)]
 
-    render, distortion = simple_trainer_2dgs.render, []
+    render, distortion = simple_trainer.render, []
 
     def spy(gaussians, cameras, config, **kwargs):
         if config.info:  # not the images of the synthetic scene
             distortion.append(config.distortion)
         return render(gaussians, cameras, config, **kwargs)
 
-    monkeypatch.setattr(simple_trainer_2dgs, "render", spy)
+    monkeypatch.setattr(simple_trainer, "render", spy)
     # Steps with the same settings share a compiled function, which calls the renderer once.
     for max_steps, expected in ((2, [False]), (3, [False, True])):
         distortion.clear()
         configs[1].max_steps = max_steps
-        simple_trainer_2dgs.run_training_2dgs(configs[1])
+        simple_trainer.run_training(configs[1])
         assert distortion == expected
 
 
-def test_example_simple_trainer_2dgs_repeats_a_step_that_ran_out_of_intersections(monkeypatch):
-    import simple_trainer_2dgs
+@pytest.mark.parametrize("method", ["3dgs", "2dgs"])
+def test_example_simple_trainer_repeats_a_step_that_ran_out_of_intersections(monkeypatch, method):
+    import simple_trainer
 
-    render, capacities = simple_trainer_2dgs.render, []
+    render, capacities = simple_trainer.render, []
 
     def small(gaussians, cameras, config, **kwargs):
         if config.info:  # not the images of the synthetic scene
@@ -337,16 +373,16 @@ def test_example_simple_trainer_2dgs_repeats_a_step_that_ran_out_of_intersection
             config = replace(config, max_intersections=config.max_intersections or 64)
         return render(gaussians, cameras, config, **kwargs)
 
-    cfg = simple_trainer_2dgs.Config2DGS(max_steps=3, sh_degree=0)
-    expected = simple_trainer_2dgs.run_training_2dgs(cfg)
-    monkeypatch.setattr(simple_trainer_2dgs, "render", small)
-    result = simple_trainer_2dgs.run_training_2dgs(cfg)
+    cfg = simple_trainer.Config(method=method, max_steps=3, sh_degree=0)
+    expected = simple_trainer.run_training(cfg)
+    monkeypatch.setattr(simple_trainer, "render", small)
+    result = simple_trainer.run_training(cfg)
     assert len(capacities) == 2 and capacities[0] is None and capacities[1] > 64
     assert result["loss"] == pytest.approx(expected["loss"], rel=1e-4)
 
 
-def test_example_simple_trainer_2dgs_undistorts_the_images(tmp_path: Path, monkeypatch):
-    import simple_trainer_2dgs
+def test_example_simple_trainer_undistorts_the_images(tmp_path: Path, monkeypatch):
+    import simple_trainer
 
     scene = _write_mini_colmap_scene(tmp_path / "colmap")
     camera = "1 SIMPLE_RADIAL 32 32 40.0 16.0 16.0 0.5\n"
@@ -354,22 +390,30 @@ def test_example_simple_trainer_2dgs_undistorts_the_images(tmp_path: Path, monke
     frame = load_colmap_images(scene, undistort=True)[0]
     assert frame.camera.width < 32 and frame.mask is not None and not frame.mask.all()
 
-    render, sizes = simple_trainer_2dgs.render, set()
+    render, sizes = simple_trainer.render, set()
 
     def spy(gaussians, cameras, config, **kwargs):
         sizes.add((cameras.width, cameras.height))
         return render(gaussians, cameras, config, **kwargs)
 
-    monkeypatch.setattr(simple_trainer_2dgs, "render", spy)
-    cfg = simple_trainer_2dgs.Config2DGS(data_dir=scene, resolution=1, max_steps=2, sh_degree=0)
-    load_image, losses = Frame.load_image, []
+    monkeypatch.setattr(simple_trainer, "render", spy)
+    load_dataset, losses = simple_trainer.load_dataset, []
     for outside in (0.0, 1.0):  # the color of the pixels that the distorted image does not show
-        monkeypatch.setattr(
-            Frame,
-            "load_image",
-            lambda self, color=outside: jnp.where(self.mask[..., None], load_image(self), color),
+
+        def dataset(cfg, color=outside):
+            data = load_dataset(cfg)
+
+            def views(start):
+                for view in data.views(start):
+                    yield view._replace(rgb=jnp.where(view.mask[..., None], view.rgb, color))
+
+            return data._replace(views=views)
+
+        monkeypatch.setattr(simple_trainer, "load_dataset", dataset)
+        cfg = simple_trainer.Config(
+            data_dir=scene, resolution=1, max_steps=2, sh_degree=0, method="2dgs", num_workers=0
         )
-        losses.append(simple_trainer_2dgs.run_training_2dgs(cfg)["loss"])
+        losses.append(simple_trainer.run_training(cfg)["loss"])
     assert sizes == {(frame.camera.width, frame.camera.height)}
     assert losses[0] == pytest.approx(losses[1], rel=1e-5)
 
@@ -523,24 +567,16 @@ def test_example_dynamic_surgical_evaluates_and_saves(tmp_path: Path):
         assert gif.size == (32, 32)
 
     # The saved model gives the renders of the evaluation, whose frames were not trained on.
-    saved = load_checkpoint(tmp_path / "out" / "ckpt")
-    model = example.build_components(cfg)
-    assert model["data"][-1].tolist() == pytest.approx([0.0, 2 / 6, 3 / 6, 5 / 6])
-    assert model["test_frames"][-1].tolist() == pytest.approx([1 / 6, 4 / 6])
-    assert model["hexplane"].bounds == saved["metadata"]["hex_bounds"]
-    for name in ("hexplane", "deform_net"):
-        params = saved["aux"][name]["params"]
-        for key, value in nnx.to_flat_state(nnx.state(model[name], nnx.Param)):
-            value.set_value(params.pop(".".join(map(str, key))))
-        assert not params
+    frames, test_frames, depths = example.load_frames(cfg)
+    assert frames.times.tolist() == pytest.approx([0.0, 2 / 6, 3 / 6, 5 / 6])
+    assert test_frames.times.tolist() == pytest.approx([1 / 6, 4 / 6])
+    initial = example.initial_model(cfg, frames, depths)
+    model = example.load_model(tmp_path / "out" / "model.msgpack", initial)
     psnrs = {"moving": [], "still": []}
-    for image, mask, K, viewmat, t in zip(*model["test_frames"], strict=True):
-        for name, networks in (
-            ("moving", (model["hexplane"], model["deform_net"])),
-            ("still", None),
-        ):
-            render = example.render_frame(saved["splats"], networks, viewmat, K, t, 32, 32).rgb
-            error = (np.clip(render[0, ..., :3], 0.0, 1.0) - np.asarray(image))[np.asarray(mask)]
+    for frame in example.unstacked(test_frames):
+        for name, shown in (("moving", model), ("still", model._replace(deformation=None))):
+            rgb = np.clip(example.render_frame(shown, frame).rgb[0], 0.0, 1.0)
+            error = (rgb - np.asarray(frame.images))[np.asarray(frame.masks)]
             psnrs[name].append(-10.0 * math.log10(np.mean(error**2)))
     assert result["val_psnr"] == pytest.approx(np.mean(psnrs["moving"]), abs=1e-3)
     assert abs(result["val_psnr"] - np.mean(psnrs["still"])) > 0.01
@@ -555,16 +591,26 @@ def test_example_dynamic_surgical_starts_from_the_requested_points(tmp_path: Pat
     argv = ["dynamic_surgical_trainer.py", "--data_dir", str(capture), "--init_max_points", "5000"]
     monkeypatch.setattr(sys, "argv", argv)
     example.main()
-    model = example.build_components(configs[0])
-    means = np.asarray(model["params"]["means"].get_value())
+    frames, _, depths = example.load_frames(configs[0])
+    means = np.asarray(example.initial_model(configs[0], frames, depths).gaussians.means)
     assert len(means) == 5 * (32 * 32 - 8 * 8)  # all pixels of the five training frames
     # As in gsplat, outliers of the depth are cut at 1.5 times the far bound.
     assert means[:, 2].max() == pytest.approx(1.5 * 5.0 - 2.5)
 
     short = example.Config(data_dir=capture, test_every=2, max_frames=2)
-    model = example.build_components(short)
-    assert model["data"][-1].tolist() == pytest.approx([0.0, 2 / 6])
-    assert model["test_frames"][-1].tolist() == pytest.approx([1 / 6])
+    frames, test_frames, _ = example.load_frames(short)
+    assert frames.times.tolist() == pytest.approx([0.0, 2 / 6])
+    assert test_frames.times.tolist() == pytest.approx([1 / 6])
+
+
+def test_example_dynamic_surgical_moves_all_gaussians_through_a_refinement(monkeypatch):
+    import dynamic_surgical_trainer as example
+
+    strategy = example.DefaultStrategy(refine_start_iter=1, refine_every=2, grow_grad2d=1e-7)
+    monkeypatch.setattr(example, "DefaultStrategy", lambda: strategy)
+    cfg = example.Config(coarse_steps=3, fine_steps=3, width=32, height=32, init_max_points=256)
+    result = example.run_dynamic_training(cfg)
+    assert math.isfinite(result["loss"]) and result["num_gaussians"] > 256
 
 
 def test_example_dynamic_surgical_compiles_each_stage_once(monkeypatch):
@@ -592,10 +638,11 @@ def test_example_dynamic_surgical_compiles_each_stage_once(monkeypatch):
 
 def test_example_simple_trainer_2dgs_and_dynamic_smoke(tmp_path: Path):
     import dynamic_surgical_trainer
-    import simple_trainer_2dgs
+    import simple_trainer
 
-    res_2d = simple_trainer_2dgs.run_training_2dgs(
-        simple_trainer_2dgs.Config2DGS(
+    res_2d = simple_trainer.run_training(
+        simple_trainer.Config(
+            method="2dgs",
             max_steps=2,
             sh_degree=1,
             normal_start_iter=0,
@@ -606,7 +653,7 @@ def test_example_simple_trainer_2dgs_and_dynamic_smoke(tmp_path: Path):
         )
     )
     assert math.isfinite(res_2d["loss"])
-    assert (tmp_path / "out_2dgs" / "splats_2dgs.ply").exists()
+    assert (tmp_path / "out_2dgs" / "splats.ply").exists()
 
     res_4d = dynamic_surgical_trainer.run_dynamic_training(
         dynamic_surgical_trainer.Config(

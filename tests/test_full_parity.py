@@ -593,7 +593,6 @@ def test_examples_smoke(tmp_path: Path):
     from lib_bilagrid import BilateralGrid, BilateralGridCP4D, slice as bg_slice, slice4d
     from sample_inference import run_inference_demo
     from simple_trainer import Config as Train3DConfig, run_training
-    from simple_trainer_2dgs import Config2DGS, run_training_2dgs
     from simple_viewer import UnifiedViewerRenderer, _synthetic_gaussians
 
     bg = BilateralGrid(num=2, grid_X=4, grid_Y=4, grid_W=4)
@@ -626,8 +625,8 @@ def test_examples_smoke(tmp_path: Path):
     assert UnifiedViewerRenderer(gaussians, mode="3dgs").render(cam).shape == (48, 48, 3)
 
     r3 = run_training(Train3DConfig(max_steps=2, use_bilateral_grid=True, log_every=2))
-    r2 = run_training_2dgs(
-        Config2DGS(max_steps=2, normal_start_iter=0, dist_start_iter=0, log_every=2)
+    r2 = run_training(
+        Train3DConfig(method="2dgs", max_steps=2, normal_start_iter=0, dist_start_iter=0)
     )
     rd = run_dynamic_training(
         DynConfig(

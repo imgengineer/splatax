@@ -1,303 +1,208 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DefaultStrategy duplicate, split, prune, and device-side refine planning ops."""
+"""Duplicate, split and prune Gaussians."""
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, MutableMapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, NamedTuple, TypeVar
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from .._src.params import _unwrap_array as _unwrap
+from ..gaussians import Gaussians
 from ._ops_common import (
-    _key_seed,
-    _next_rng_key,
-    _np_append_zeros,
-    _np_duplicate_arr,
+    PaddedChange,
+    RowChange,
     _np_logit,
     _np_max_scale,
     _np_quat_to_rotmat,
     _np_sigmoid,
-    _np_split_arr,
-    _np_split_zeros,
     _quat_rotate_vec,
     _rng_key_to_u32x2_jit,
     _split_noise_3,
-    _update_param_with_optimizer,
-    _update_state_tensors,
+    apply_change,
+    find_gaussians,
 )
 
+_Params = TypeVar("_Params")
 
-def duplicate(
-    params: MutableMapping[str, Any],
-    optimizers: MutableMapping[str, Any],
-    state: MutableMapping[str, Any],
-    mask: Array,
-    scene: Any | None = None,
-) -> None:
-    """Duplicate Gaussians selected by boolean `mask`."""
-    m_np = np.asarray(mask, dtype=np.bool_)
-    expected_n = int(m_np.shape[0])
-    sel_np = np.flatnonzero(m_np)
-    n_sel = int(sel_np.shape[0])
-    if n_sel == 0:
-        return
 
-    _update_param_with_optimizer(
-        lambda name, p: _np_duplicate_arr(p, sel_np),
-        lambda k, v: _np_append_zeros(v, n_sel),
-        params,
-        optimizers,
+class RefinementLimits(NamedTuple):
+    """Thresholds of one refinement, with the scale of the scene in the 3D sizes."""
+
+    grow_grad2d: float
+    grow_scale3d: float
+    grow_scale2d: float
+    prune_opa: float
+    prune_scale3d: float
+    prune_scale2d: float
+    prune_too_big: bool
+    max_gaussians: int | Array | None
+
+
+def duplicate(params: _Params, opt_state: Any, mask: Array) -> tuple[_Params, Any, Array]:
+    """Append a copy of each Gaussian where ``mask`` is true.
+
+    The optimizer moments of the copies start from zero.
+
+    Args:
+        params: :class:`~splatax.Gaussians`, or a pytree that contains them and other arrays with
+            one row per Gaussian.
+        opt_state: State of an Optax optimizer of ``params``.
+        mask: Boolean array, ``(N,)``.
+
+    Returns:
+        New parameters, new optimizer state, and the former index of each Gaussian, ``(M,)``. An
+        original has its own index, and a copy that of its original.
+    """
+    mask = np.asarray(mask, dtype=np.bool_)
+    none = np.zeros(0, dtype=np.int64)
+    change = _change(
+        find_gaussians(params), np.arange(mask.size), np.flatnonzero(mask), none, none, {}
     )
-    _update_state_tensors(state, lambda k, v: _np_duplicate_arr(v, sel_np), expected_n=expected_n)
-    if scene is not None and hasattr(scene, "on_duplicate"):
-        scene.on_duplicate(jnp.asarray(sel_np, dtype=jnp.int32))
+    return (*apply_change(params, opt_state, change), jnp.asarray(change.parents, jnp.int32))
 
 
 def split(
-    params: MutableMapping[str, Any],
-    optimizers: MutableMapping[str, Any],
-    state: MutableMapping[str, Any],
-    mask: Array,
-    revised_opacity: bool = False,
-    scene: Any | None = None,
+    params: _Params, opt_state: Any, mask: Array, key: Array, *, revised_opacity: bool = False
+) -> tuple[_Params, Any, Array]:
+    """Replace each Gaussian where ``mask`` is true by two smaller ones.
+
+    The centers of the two are drawn from the original, and their scales are those of the original
+    divided by 1.6. Their optimizer moments start from zero.
+
+    Args:
+        params: :class:`~splatax.Gaussians`, or a pytree that contains them and other arrays with
+            one row per Gaussian.
+        opt_state: State of an Optax optimizer of ``params``.
+        mask: Boolean array, ``(N,)``.
+        key: Random key.
+        revised_opacity: Lower the opacity of the two so that they cover as much as the original.
+
+    Returns:
+        New parameters, new optimizer state, and the former index of each Gaussian, ``(M,)``: first
+        the Gaussians that are not split, then the first and then the second halves.
+    """
+    gaussians = find_gaussians(params)
+    mask = np.asarray(mask, dtype=np.bool_)
+    rows = np.flatnonzero(mask)
+    children = _children(gaussians, rows, key, revised_opacity)
+    none = np.zeros(0, dtype=np.int64)
+    change = _change(gaussians, np.flatnonzero(~mask), none, rows, np.arange(rows.size), children)
+    return (*apply_change(params, opt_state, change), jnp.asarray(change.parents, jnp.int32))
+
+
+def _children(
+    gaussians: Gaussians, rows: np.ndarray, key: Array, revised_opacity: bool
+) -> dict[str, np.ndarray]:
+    """Fields in which the two halves of the Gaussians ``rows`` differ from them, ``(2, M, …)``."""
+    scales = np.exp(np.asarray(gaussians.log_scales)[rows].astype(np.float32))
+    rotations = _np_quat_to_rotmat(np.asarray(gaussians.quats)[rows])
+    k0, k1 = np.asarray(_rng_key_to_u32x2_jit(key), dtype=np.uint32)
+    noise = np.stack([_split_noise_3(k0, k1, rows, np.full_like(rows, i), np) for i in range(2)])
+    offsets = np.einsum("nij,bnj->bni", rotations, scales[None] * noise, optimize=True)
+    log_scales = np.log(scales / np.float32(1.6)).astype(np.float32)
+    children = {
+        "means": np.asarray(gaussians.means)[rows] + offsets,
+        "log_scales": np.stack([log_scales, log_scales]),
+    }
+    if revised_opacity:
+        opacities = _np_sigmoid(np.asarray(gaussians.logit_opacities)[rows])
+        logits = _np_logit(1.0 - np.sqrt(np.maximum(1.0 - opacities, np.float32(1e-7))))
+        children["logit_opacities"] = np.stack([logits, logits])
+    return children
+
+
+def _change(
+    gaussians: Gaussians,
+    kept: np.ndarray,
+    copied: np.ndarray,
+    parents: np.ndarray,
+    child_ids: np.ndarray,
+    children: Mapping[str, np.ndarray],
+) -> RowChange:
+    """Rows ``kept``, copies of ``copied``, and ``children[:, child_ids]`` of ``parents``."""
+    old = np.concatenate([kept, copied])
+    rows = np.concatenate([old, parents, parents])
+    values = {}
+    for name, new in children.items():
+        x = np.asarray(getattr(gaussians, name))
+        values[name] = np.concatenate([x[old], *new[:, child_ids]]).astype(x.dtype, copy=False)
+    return RowChange(rows, values, rows, np.arange(rows.size) >= kept.size)
+
+
+def plan_refinement(
+    gaussians: Gaussians,
+    grad2d: Array,
+    count: Array,
+    radii: Array | None,
+    limits: RefinementLimits,
+    key: Array,
     *,
-    key: Array | None = None,
-) -> None:
-    """Split Gaussians selected by boolean `mask` into 2 children each."""
-    m_np = np.asarray(mask, dtype=np.bool_)
-    sel_np = np.flatnonzero(m_np)
-    n_sel = int(sel_np.shape[0])
-    if n_sel == 0:
-        return
-    rest_np = np.flatnonzero(~m_np)
-    nr = int(rest_np.shape[0])
-
-    scales_sel = np.exp(np.asarray(_unwrap(params["scales"]))[sel_np].astype(np.float32))  # [M, 3]
-    quats_sel = np.asarray(_unwrap(params["quats"]))[sel_np].astype(np.float32)
-    rotmats = _np_quat_to_rotmat(quats_sel)  # [M, 3, 3]
-    rng_key = _next_rng_key(state, key)
-    rng = np.random.default_rng(_key_seed(rng_key))
-    z = rng.standard_normal((2, n_sel, 3)).astype(np.float32)
-    # samples[b, n, i] = sum_j rotmats[n, i, j] * (scales_sel[n, j] * z[b, n, j])
-    samples = np.einsum("nij,bnj->bni", rotmats, scales_sel[None, :, :] * z, optimize=True)
-    log_scales_child = np.log(scales_sel / np.float32(1.6)).astype(np.float32)
-
-    def param_fn(name: str, p: np.ndarray) -> np.ndarray:
-        if name == "means":
-            out = np.empty((nr + 2 * n_sel, 3), dtype=p.dtype)
-            out[:nr] = p[rest_np]
-            base = p[sel_np]
-            out[nr : nr + n_sel] = base + samples[0]
-            out[nr + n_sel :] = base + samples[1]
-            return out
-        if name == "scales":
-            out = np.empty((nr + 2 * n_sel, 3), dtype=p.dtype)
-            out[:nr] = p[rest_np]
-            out[nr : nr + n_sel] = log_scales_child
-            out[nr + n_sel :] = log_scales_child
-            return out
-        if name == "opacities" and revised_opacity:
-            alpha_sel = _np_sigmoid(p[sel_np])
-            alpha_new = 1.0 - np.sqrt(np.maximum(1.0 - alpha_sel, np.float32(1e-7)))
-            logit_new = _np_logit(alpha_new).astype(p.dtype)
-            out = np.empty((nr + 2 * n_sel, *p.shape[1:]), dtype=p.dtype)
-            out[:nr] = p[rest_np]
-            out[nr : nr + n_sel] = logit_new
-            out[nr + n_sel :] = logit_new
-            return out
-        return _np_split_arr(p, sel_np, rest_np)
-
-    _update_param_with_optimizer(
-        param_fn,
-        lambda k, v: _np_split_zeros(v, rest_np, n_sel),
-        params,
-        optimizers,
-    )
-    _update_state_tensors(
-        state,
-        lambda k, v: _np_split_arr(v, sel_np, rest_np),
-        expected_n=int(m_np.shape[0]),
-    )
-    if scene is not None and hasattr(scene, "on_split"):
-        scene.on_split(jnp.asarray(sel_np, dtype=jnp.int32), jnp.asarray(rest_np, dtype=jnp.int32))
-
-
-def refine_default_host_arrays(
-    params_np: dict[str, np.ndarray],
-    exp_avgs_np: dict[str, np.ndarray],
-    exp_avg_sqs_np: dict[str, np.ndarray],
-    state_np: dict[str, np.ndarray],
-    *,
-    scene_scale: float,
-    step: int,
-    should_refine: bool,
-    should_reset: bool,
-    grow_grad2d: float,
-    grow_scale3d: float,
-    grow_scale2d: float,
-    prune_opa: float,
-    prune_scale3d: float,
-    prune_scale2d: float,
-    refine_scale2d_stop_iter: int,
-    reset_every: int,
     revised_opacity: bool,
-    rng_seed: int = 0,
-    rng_key: Array | None = None,
-) -> tuple[
-    dict[str, np.ndarray],
-    dict[str, np.ndarray],
-    dict[str, np.ndarray],
-    dict[str, np.ndarray],
-    int,
-    int,
-    int,
-    dict[str, Any],
-]:
-    """Single-pass host NumPy duplicate + split + prune + opacity reset (zero XLA compiles)."""
-    p_cur = dict(params_np)
-    m_cur = dict(exp_avgs_np)
-    v_cur = dict(exp_avg_sqs_np)
-    s_cur = dict(state_np)
-    events: dict[str, Any] = {}
-    n_dupli = 0
-    n_split = 0
-    n_prune = 0
+) -> RowChange | None:
+    """Choose with NumPy which Gaussians to duplicate, split and prune. ``None`` if nothing changes.
 
-    if should_refine:
-        count = np.maximum(s_cur["count"], np.float32(1.0))
-        grads = s_cur["grad2d"] / count
-        is_grad_high = grads > grow_grad2d
-        max_scale = _np_max_scale(p_cur["scales"])
-        is_small = max_scale <= grow_scale3d * scene_scale
-        is_dupli = is_grad_high & is_small
-        dupli_sel = np.flatnonzero(is_dupli)
-        n_dupli = int(dupli_sel.shape[0])
+    ``radii`` is ``None`` unless this refinement uses the sizes in the images.
+    """
+    logits = np.asarray(gaussians.logit_opacities)
+    n = logits.shape[0]
+    grads = np.asarray(grad2d) / np.maximum(np.asarray(count), np.float32(1.0))
+    max_scales = _np_max_scale(gaussians.log_scales)
+    sizes = None if radii is None else np.asarray(radii)
 
-        is_split = is_grad_high & (~is_small)
-        if step < refine_scale2d_stop_iter and "radii" in s_cur:
-            is_split = is_split | (s_cur["radii"] > grow_scale2d)
-        n_split = int(np.count_nonzero(is_split))
+    is_high = grads > limits.grow_grad2d
+    is_small = max_scales <= limits.grow_scale3d
+    is_copied = is_high & is_small
+    is_split = is_high & ~is_small
+    if sizes is not None:
+        is_split |= sizes > limits.grow_scale2d
 
-        # 1. Duplicate
-        if n_dupli > 0:
-            for k in list(p_cur.keys()):
-                p_cur[k] = _np_duplicate_arr(p_cur[k], dupli_sel)
-                if k in m_cur:
-                    m_cur[k] = _np_append_zeros(m_cur[k], n_dupli)
-                    v_cur[k] = _np_append_zeros(v_cur[k], n_dupli)
-            for k in list(s_cur.keys()):
-                s_cur[k] = _np_duplicate_arr(s_cur[k], dupli_sel)
-            events["duplicate"] = dupli_sel
+    def pruned(logits: np.ndarray, max_scales: np.ndarray, sizes: np.ndarray | None) -> np.ndarray:
+        mask = _np_sigmoid(logits) < limits.prune_opa
+        if limits.prune_too_big:
+            mask |= max_scales > limits.prune_scale3d
+            if sizes is not None:
+                mask |= sizes > limits.prune_scale2d
+        return mask
 
-        # 2. Split
-        if n_split > 0:
-            if n_dupli > 0:
-                is_split_full = np.concatenate(
-                    [is_split, np.zeros((n_dupli,), dtype=np.bool_)], axis=0
-                )
-            else:
-                is_split_full = is_split
-            split_sel = np.flatnonzero(is_split_full)
-            split_rest = np.flatnonzero(~is_split_full)
-            nr = int(split_rest.shape[0])
-            ns = int(split_sel.shape[0])
+    # A copy is pruned with its original, and the two halves of a Gaussian together.
+    split_rows = np.flatnonzero(is_split)
+    children = _children(gaussians, split_rows, key, revised_opacity)
+    prune_self = pruned(logits, max_scales, sizes)
+    prune_children = np.zeros(n, dtype=np.bool_)
+    prune_children[split_rows] = pruned(
+        children["logit_opacities"][0] if revised_opacity else logits[split_rows],
+        _np_max_scale(children["log_scales"][0]),
+        None if sizes is None else sizes[split_rows],
+    )
+    if limits.max_gaussians is not None:
+        # The Gaussians with the largest gradients use up what is left of the budget.
+        is_new = (is_copied & ~prune_self) | (is_split & ~prune_children)
+        room = max(int(limits.max_gaussians) - int(np.count_nonzero(~prune_self)), 0)
+        if np.count_nonzero(is_new) > room:
+            scores = np.where(is_new, grads, np.float32(-1.0))
+            is_new = scores > (np.sort(scores)[n - room - 1] if room > 0 else np.inf)
+        is_copied &= is_new
+        is_split &= is_new
 
-            scales_sel = np.exp(p_cur["scales"][split_sel].astype(np.float32))
-            rotmats = _np_quat_to_rotmat(p_cur["quats"][split_sel])
-            key_dev = jax.random.key(rng_seed) if rng_key is None else rng_key
-            kb = np.asarray(_rng_key_to_u32x2_jit(key_dev), dtype=np.uint32)
-            z0 = _split_noise_3(kb[0], kb[1], split_sel, np.zeros_like(split_sel), np)
-            z1 = _split_noise_3(kb[0], kb[1], split_sel, np.ones_like(split_sel), np)
-            z = np.stack([z0, z1], axis=0)
-            samples = np.einsum("nij,bnj->bni", rotmats, scales_sel[None, :, :] * z, optimize=True)
-            log_scales_child = np.log(scales_sel / np.float32(1.6)).astype(np.float32)
-
-            for k in list(p_cur.keys()):
-                p = p_cur[k]
-                if k == "means":
-                    out = np.empty((nr + 2 * ns, 3), dtype=p.dtype)
-                    out[:nr] = p[split_rest]
-                    base = p[split_sel]
-                    out[nr : nr + ns] = base + samples[0]
-                    out[nr + ns :] = base + samples[1]
-                    p_cur[k] = out
-                elif k == "scales":
-                    out = np.empty((nr + 2 * ns, 3), dtype=p.dtype)
-                    out[:nr] = p[split_rest]
-                    out[nr : nr + ns] = log_scales_child
-                    out[nr + ns :] = log_scales_child
-                    p_cur[k] = out
-                elif k == "opacities" and revised_opacity:
-                    alpha_sel = _np_sigmoid(p[split_sel])
-                    alpha_new = 1.0 - np.sqrt(np.maximum(1.0 - alpha_sel, np.float32(1e-7)))
-                    logit_new = _np_logit(alpha_new).astype(p.dtype)
-                    out = np.empty((nr + 2 * ns, *p.shape[1:]), dtype=p.dtype)
-                    out[:nr] = p[split_rest]
-                    out[nr : nr + ns] = logit_new
-                    out[nr + ns :] = logit_new
-                    p_cur[k] = out
-                else:
-                    p_cur[k] = _np_split_arr(p, split_sel, split_rest)
-                if k in m_cur:
-                    m_cur[k] = _np_split_zeros(m_cur[k], split_rest, ns)
-                    v_cur[k] = _np_split_zeros(v_cur[k], split_rest, ns)
-            for k in list(s_cur.keys()):
-                s_cur[k] = _np_split_arr(s_cur[k], split_sel, split_rest)
-            events["split"] = (split_sel, split_rest)
-
-        # 3. Prune
-        is_prune = _np_sigmoid(p_cur["opacities"].reshape(-1)) < prune_opa
-        if step > reset_every:
-            is_too_big = _np_max_scale(p_cur["scales"]) > prune_scale3d * scene_scale
-            if step < refine_scale2d_stop_iter and "radii" in s_cur:
-                is_too_big = is_too_big | (s_cur["radii"] > prune_scale2d)
-            is_prune = is_prune | is_too_big
-        n_prune = int(np.count_nonzero(is_prune))
-        if n_prune > 0:
-            keep = np.flatnonzero(~is_prune)
-            for k in list(p_cur.keys()):
-                p_cur[k] = p_cur[k][keep]
-                if k in m_cur:
-                    m_cur[k] = m_cur[k][keep]
-                    v_cur[k] = v_cur[k][keep]
-            for k in list(s_cur.keys()):
-                s_cur[k] = s_cur[k][keep]
-            events["remove"] = is_prune
-
-        # Reset accumulated DefaultStrategy statistics
-        n_after = int(p_cur["means"].shape[0])
-        s_cur["grad2d"] = np.zeros((n_after,), dtype=np.float32)
-        s_cur["count"] = np.zeros((n_after,), dtype=np.float32)
-        if refine_scale2d_stop_iter > 0 and "radii" in s_cur:
-            s_cur["radii"] = np.zeros((n_after,), dtype=np.float32)
-
-    if should_reset:
-        v_clamped = max(1e-6, min(1.0 - 1e-6, float(prune_opa * 2.0)))
-        max_logit = np.float32(np.log(v_clamped / (1.0 - v_clamped)))
-        p_cur["opacities"] = np.minimum(p_cur["opacities"], max_logit)
-        if "opacities" in m_cur:
-            m_cur["opacities"] = np.zeros_like(m_cur["opacities"])
-            v_cur["opacities"] = np.zeros_like(v_cur["opacities"])
-
-    return p_cur, m_cur, v_cur, s_cur, n_dupli, n_split, n_prune, events
+    kept = np.flatnonzero(~is_split & ~prune_self)
+    copied = np.flatnonzero(is_copied & ~prune_self)
+    parents = np.flatnonzero(is_split & ~prune_children)
+    if kept.size == n and copied.size == 0:
+        return None
+    child_ids = np.searchsorted(split_rows, parents)
+    return _change(gaussians, kept, copied, parents, child_ids, children)
 
 
 _REFINE_DUPLICATE = 1
-
-
 _REFINE_SPLIT = 2
-
-
 _REFINE_PRUNE = 4  # the row itself and its duplicate
-
-
 _REFINE_PRUNE_CHILD = 8  # both children of a split row
 
 
@@ -317,38 +222,31 @@ def _gpu_default_refine_code(
     count: Array,
     radii: Array | None,
     n: Array,
-    grow_grad2d: Array,
-    grow_scale3d: Array,
-    grow_scale2d: Array,
-    prune_opa: Array,
-    prune_scale3d: Array,
-    prune_scale2d: Array,
-    prune_too_big: Array,
-    target_budget: Array | None = None,
+    limits: RefinementLimits,
     *,
     revised_opacity: bool,
 ) -> tuple[Array, Array]:
-    """Decide a DefaultStrategy refine per bucket row and return ``(code, [n_dupli, n_split, n_prune])``.
+    """What happens to each row of a bucket, and how many rows are duplicated, split and pruned.
 
-    Rows from ``n`` on are inactive and come out as pruned. The 3D scale thresholds are already
-    multiplied by the scene scale, and ``radii`` is ``None`` outside the screen-size window.
+    Rows from ``n`` on are inactive and come out as pruned. ``radii`` is ``None`` unless this
+    refinement uses the sizes in the images.
     """
     active = jnp.arange(scales.shape[0], dtype=jnp.int32) < n
     grad_avg = grad2d / jnp.maximum(count, 1.0)
-    is_grad_high = grad_avg > grow_grad2d
+    is_grad_high = grad_avg > limits.grow_grad2d
     scale = jnp.exp(scales)
     max_scale = jnp.max(scale, axis=-1)
-    is_small = max_scale <= grow_scale3d
+    is_small = max_scale <= limits.grow_scale3d
     is_dupli = is_grad_high & is_small
     is_split = is_grad_high & ~is_small
     if radii is not None:
-        is_split = is_split | (radii > grow_scale2d)
+        is_split = is_split | (radii > limits.grow_scale2d)
 
     def is_prune(opa: Array, max_scale: Array) -> Array:
-        is_too_big = max_scale > prune_scale3d
+        is_too_big = max_scale > limits.prune_scale3d
         if radii is not None:
-            is_too_big = is_too_big | (radii > prune_scale2d)
-        return (jax.nn.sigmoid(opa) < prune_opa) | (prune_too_big & is_too_big)
+            is_too_big = is_too_big | (radii > limits.prune_scale2d)
+        return (jax.nn.sigmoid(opa) < limits.prune_opa) | (limits.prune_too_big & is_too_big)
 
     # A duplicate is pruned with its original, and the two children of a split row together.
     child_opa = _revised_split_opacity(opacities) if revised_opacity else opacities
@@ -357,10 +255,10 @@ def _gpu_default_refine_code(
     act_split = active & is_split
     prune_self = is_prune(opacities, max_scale)
     prune_child = is_prune(child_opa, child_max_scale)
-    if target_budget is not None:
+    if limits.max_gaussians is not None:
         cap_len = int(scales.shape[0])
         base_alive = jnp.sum(active & ~prune_self, dtype=jnp.int32)
-        k_keep = jnp.clip(target_budget - base_alive, jnp.int32(0), jnp.int32(cap_len))
+        k_keep = jnp.clip(limits.max_gaussians - base_alive, jnp.int32(0), jnp.int32(cap_len))
         surv_cand = (act_dupli & ~prune_self) | (act_split & ~prune_child)
         n_cand = jnp.sum(surv_cand, dtype=jnp.int32)
         scores = jnp.where(surv_cand, grad_avg, jnp.float32(-1.0))
@@ -388,34 +286,6 @@ def _gpu_default_refine_code(
         + 2 * jnp.sum(act_split & prune_child, dtype=jnp.int32)
     )
     return code.astype(jnp.uint8), jnp.stack([n_dupli, n_split, n_prune])
-
-
-def _default_refine_events_host(
-    code: np.ndarray,
-) -> tuple[dict[str, Any], int, int, int, np.ndarray]:
-    """Scene events and counts of a DefaultStrategy refine from the codes of the active rows.
-
-    The order is that of ``refine_default_host_arrays``: the rows that are not split, the
-    duplicates, then the first and the second child of every split row; ``events["remove"]``
-    is a mask over that order. Returns ``(events, n_dupli, n_split, n_prune, child_pruned)``.
-    """
-    dupli_sel = np.flatnonzero((code & _REFINE_DUPLICATE) != 0).astype(np.int32)
-    split_sel = np.flatnonzero((code & _REFINE_SPLIT) != 0).astype(np.int32)
-    child_pruned = (code[split_sel] & _REFINE_PRUNE_CHILD) != 0
-    # The rows followed by their duplicates, as they stand when the split rows are taken out.
-    is_prune = (code & _REFINE_PRUNE) != 0
-    is_prune = np.concatenate([is_prune, is_prune[dupli_sel]])
-    events: dict[str, Any] = {}
-    if dupli_sel.size > 0:
-        events["duplicate"] = dupli_sel
-    if split_sel.size > 0:
-        rest = np.delete(np.arange(is_prune.size, dtype=np.int32), split_sel)
-        events["split"] = (split_sel, rest)
-    remove = np.concatenate([np.delete(is_prune, split_sel), child_pruned, child_pruned])
-    n_prune = int(np.count_nonzero(remove))
-    if n_prune > 0:
-        events["remove"] = remove
-    return events, int(dupli_sel.size), int(split_sel.size), n_prune, child_pruned
 
 
 @functools.partial(jax.jit, static_argnames=("next_cap", "revised_opacity"))
@@ -451,7 +321,7 @@ def _gpu_default_refine_layout(
     is_child = valid & (slot >= ends[1])
 
     mean, log_scale, opa = means[src_idx], scales[src_idx], opacities[src_idx]
-    # Zero-alloc counter-based noise fused elementwise; matches refine_default_host_arrays bit-for-bit.
+    # The noise is a function of the row and the child: the same as that of `plan_refinement`.
     kb = jax.random.bits(rng_key, (2,), dtype=jnp.uint32)
     child_id = (slot >= ends[2]).astype(jnp.uint32)
     noise = _split_noise_3(kb[0], kb[1], src_idx, child_id, jnp)
@@ -473,141 +343,45 @@ def _gpu_default_refine_layout(
     )
 
 
-def plan_default_refine_device(
-    means: Array,
-    scales: Array,
-    quats: Array,
-    opacities: Array,
+def plan_refinement_on_device(
+    params: Mapping[str, Array],
     grad2d: Array,
     count: Array,
     radii: Array | None,
     n: int,
     capacity: Callable[[int], int],
+    limits: RefinementLimits,
+    key: Array,
     *,
-    scene_scale: float,
-    step: int,
-    should_reset: bool,
-    grow_grad2d: float,
-    grow_scale3d: float,
-    grow_scale2d: float,
-    prune_opa: float,
-    prune_scale3d: float,
-    prune_scale2d: float,
-    refine_scale2d_stop_iter: int,
-    reset_every: int,
+    max_logit: float | None,
     revised_opacity: bool,
-    target_budget: int | None = None,
-    rng_seed: int = 0,
-    need_events: bool = True,
-    rng_key: Array | None = None,
-) -> tuple[
-    Array,
-    Array,
-    Array,
-    Array | None,
-    Array | None,
-    Array | None,
-    int,
-    int,
-    int,
-    int,
-    dict[str, Any],
-]:
-    """Refine a capacity bucket on device as ``refine_default_host_arrays`` refines host arrays.
+) -> tuple[PaddedChange | None, int]:
+    """:func:`plan_refinement` for arrays that are padded to a capacity.
 
-    Split noise is generated on device with zero extra global buffer (matching
-    ``refine_default_host_arrays`` across any bucket capacity). When ``need_events=False``, avoids
-    transferring the per-Gaussian ``code`` array to host, skips host ``events`` construction, and
-    short-circuits idle refines (returning ``src_idx=None``).
+    ``max_logit`` limits the opacities afterwards. Returns ``None`` if nothing changes, and the new
+    number of Gaussians.
     """
-    use_radii = radii is not None and step < refine_scale2d_stop_iter
-    code, counts_dev = _gpu_default_refine_code(
-        scales,
-        opacities,
-        grad2d,
-        count,
-        radii if use_radii else None,
-        n,
-        grow_grad2d,
-        grow_scale3d * scene_scale,
-        grow_scale2d,
-        prune_opa,
-        prune_scale3d * scene_scale,
-        prune_scale2d,
-        step > reset_every,
-        jnp.asarray(target_budget, dtype=jnp.int32) if target_budget is not None else None,
-        revised_opacity=revised_opacity,
+    scales, opacities = params["scales"], params["opacities"]
+    if limits.max_gaussians is not None:
+        limits = limits._replace(max_gaussians=jnp.asarray(limits.max_gaussians, dtype=jnp.int32))
+    code, counts = _gpu_default_refine_code(
+        scales, opacities, grad2d, count, radii, n, limits, revised_opacity=revised_opacity
     )
-    cap = int(means.shape[0])
-    max_logit = np.inf
-    if should_reset:
-        v_clamped = max(1e-6, min(1.0 - 1e-6, float(prune_opa * 2.0)))
-        max_logit = float(np.log(v_clamped / (1.0 - v_clamped)))
-
-    key_dev = jax.random.key(rng_seed) if rng_key is None else rng_key
-
-    if not need_events:
-        counts_np = np.asarray(counts_dev)
-        n_dupli, n_split, n_prune = int(counts_np[0]), int(counts_np[1]), int(counts_np[2])
-        n_new = n + n_dupli + n_split - n_prune
-        next_cap = capacity(n_new)
-        if (
-            n_dupli == 0
-            and n_split == 0
-            and n_prune == 0
-            and (not should_reset)
-            and next_cap == cap
-        ):
-            return means, scales, opacities, None, None, None, n_new, 0, 0, 0, {}
-        new_means, new_scales, new_opas, src_idx, valid, keep_mom = _gpu_default_refine_layout(
-            code,
-            means,
-            scales,
-            quats,
-            opacities,
-            key_dev,
-            max_logit,
-            next_cap=next_cap,
-            revised_opacity=revised_opacity,
-        )
-        return (
-            new_means,
-            new_scales,
-            new_opas,
-            src_idx,
-            valid,
-            keep_mom,
-            n_new,
-            n_dupli,
-            n_split,
-            n_prune,
-            {},
-        )
-
-    events, n_dupli, n_split, n_prune, _ = _default_refine_events_host(np.asarray(code)[:n])
+    n_dupli, n_split, n_prune = np.asarray(counts).tolist()
     n_new = n + n_dupli + n_split - n_prune
-
-    new_means, new_scales, new_opas, src_idx, valid, keep_mom = _gpu_default_refine_layout(
+    next_cap = capacity(n_new)
+    if n_dupli == n_split == n_prune == 0 and max_logit is None and next_cap == scales.shape[0]:
+        return None, n
+    means, scales, opacities, rows, valid, keep_moments = _gpu_default_refine_layout(
         code,
-        means,
+        params["means"],
         scales,
-        quats,
+        params["quats"],
         opacities,
-        key_dev,
-        max_logit,
-        next_cap=capacity(n_new),
+        key,
+        np.inf if max_logit is None else max_logit,
+        next_cap=next_cap,
         revised_opacity=revised_opacity,
     )
-    return (
-        new_means,
-        new_scales,
-        new_opas,
-        src_idx,
-        valid,
-        keep_mom,
-        n_new,
-        n_dupli,
-        n_split,
-        n_prune,
-        events,
-    )
+    values = {"means": means, "scales": scales, "opacities": opacities}
+    return PaddedChange(values, rows, rows, valid, keep_moments), n_new

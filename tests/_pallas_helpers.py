@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import contextlib
 import os
+from collections.abc import Iterable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from splatax._src.scene.gaussian_scene import GaussianScene
-from splatax.train import TrainConfig, Trainer, create_splats_from_points
+from _training import run_steps, state_arrays
+from splatax import Gaussians
+from splatax.train import Batch, TrainConfig, create_state
 
 
 @contextlib.contextmanager
@@ -64,65 +66,30 @@ def _make_scene(seed: int = 0, n: int = 128, c: int = 2, sh_degree: int = 3):
     return means, quats, scales, opacities, coeffs, viewmats, Ks, bg
 
 
-def _run_trainer_multistep(
-    pts: jax.Array,
-    cols: jax.Array,
-    aniso_scales: jax.Array,
-    rand_quats: jax.Array,
-    viewmats: jax.Array,
-    Ks: jax.Array,
-    tgt: jax.Array,
-    cfg: TrainConfig,
-    steps: list[int],
+def _train_on(
     backend: str,
-    init_shn_moments: tuple[jax.Array, jax.Array] | None = None,
-    mcmc_noise_lr: float | None = None,
-):
-    scene: GaussianScene = create_splats_from_points(pts, cols, sh_degree=cfg.sh_degree)
-    scene.splats["scales"].set_value(aniso_scales)
-    scene.splats["quats"].set_value(rand_quats)
-    trainer = Trainer(scene, cfg)
-    if mcmc_noise_lr is not None:
-        from splatax.densify import MCMCStrategy
-
-        if isinstance(trainer.strategy, MCMCStrategy):
-            trainer.strategy.noise_lr = float(mcmc_noise_lr)
-    if init_shn_moments is not None:
-        opt_shn = trainer.optimizers["shN"]
-        p_shn = opt_shn.param_groups[0]["params"][0]
-        st_shn = opt_shn._ensure_state(p_shn, p_shn.get_value())
-        st_shn["exp_avg"] = jnp.array(init_shn_moments[0], copy=True)
-        st_shn["exp_avg_sq"] = jnp.array(init_shn_moments[1], copy=True)
-    losses = []
+    gaussians: Gaussians,
+    batch: Batch,
+    config: TrainConfig,
+    steps: Iterable[int],
+    shN_moments: tuple[jax.Array, jax.Array] | None = None,
+) -> tuple[list[float], dict[str, np.ndarray]]:
+    """Losses, and the arrays of ``state_arrays`` after the steps."""
     with _backend_env(backend):
-        for s in steps:
-            metrics = trainer.train_step(s, viewmats, Ks, tgt, sync_loss=True)
-            losses.append(float(metrics["loss"]))
-    splats = {k: np.asarray(v.get_value()) for k, v in scene.splats.items()}
-    moments = {}
-    for k, opt in trainer.optimizers.items():
-        p = opt.param_groups[0]["params"][0]
-        st = opt.state[opt._param_key(p)]
-        moments[k] = (np.asarray(st["exp_avg"]), np.asarray(st["exp_avg_sq"]))
-    strat = {
-        sk: np.asarray(sv)
-        for sk, sv in trainer.strategy_state.items()
-        if sk in ("grad2d", "count", "radii") and sv is not None
-    }
-    return losses, splats, moments, strat
+        state = create_state(gaussians, config)
+        if shN_moments is not None:
+            first, second = (jnp.array(x) for x in shN_moments)  # The step overwrites the copies.
+            state = state.replace(
+                exp_avg=state.exp_avg.replace(shN=first),
+                exp_avg_sq=state.exp_avg_sq.replace(shN=second),
+            )
+        state, losses = run_steps(state, batch, steps)
+    return losses, state_arrays(state)
 
 
-def _assert_trainer_state_close(ref, cand, rel_tol: float = 5e-5, loss_tol: float = 1e-5):
-    losses_r, sp_r, mom_r, st_r = ref
-    losses_c, sp_c, mom_c, st_c = cand
-    for lr, lc in zip(losses_r, losses_c, strict=True):
-        assert abs(lr - lc) < loss_tol
-    for k in sp_r:
-        assert _rel_l2(sp_c[k], sp_r[k]) < rel_tol, f"splat {k} mismatch"
-        mr, vr = mom_r[k]
-        mc, vc = mom_c[k]
-        assert _rel_l2(mc, mr) < rel_tol, f"exp_avg {k} mismatch"
-        assert _rel_l2(vc, vr) < rel_tol, f"exp_avg_sq {k} mismatch"
-    assert set(st_r.keys()) == set(st_c.keys())
-    for sk in st_r:
-        assert _rel_l2(st_c[sk], st_r[sk]) < rel_tol, f"strategy_state {sk} mismatch"
+def _assert_training_close(ref, cand, rel_tol: float = 5e-5, loss_tol: float = 1e-5):
+    (ref_losses, ref_arrays), (losses, arrays) = ref, cand
+    np.testing.assert_allclose(losses, ref_losses, rtol=0.0, atol=loss_tol)
+    assert arrays.keys() == ref_arrays.keys()
+    for name, x in arrays.items():
+        assert _rel_l2(x, ref_arrays[name]) < rel_tol, name

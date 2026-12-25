@@ -220,7 +220,7 @@ def project_2d(
         and use_pallas(depths.dtype)
     )
     pack_sh3 = None
-    if mask_sh_grad and options.shN_gate is None and options.means_sh is None:
+    if mask_sh_grad and options.shN_gate is None:
         pack_sh3 = pack_sh3_inputs(
             means,
             viewmats,
@@ -245,7 +245,7 @@ def project_2d(
         features = evaluate_colors(
             coeffs,
             sh_degree,
-            means if options.means_sh is None else options.means_sh,
+            means,
             viewmats,
             None,
             radii,
@@ -379,8 +379,8 @@ def render_2d(
             median.reshape(n_images, height * width), p.depths.reshape(n_images, N)
         ).reshape(median.shape)
 
-    # The Trainer's fused geometry loss reads the accumulated depth and computes the normals of
-    # the expected depth itself.
+    # The fused geometry loss of the training reads the accumulated depth and computes the normals
+    # of the expected depth itself.
     raw_image = image
     if config.depth == "expected" and not options.raw_depth:
         depth = raw_image[..., -1:] / jnp.maximum(alpha, 1e-10)

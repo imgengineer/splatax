@@ -1129,7 +1129,7 @@ class ColmapDataset:
         )
 
     def to_frames(self, *, load_depths: bool | None = None) -> list[Frame]:
-        """Materialize :class:`Frame` objects directly usable by ``Trainer`` / ``train()``."""
+        """The images as :class:`Frame` objects, for :func:`splatax.train.train_and_evaluate`."""
         inc_d = self.load_depths if load_depths is None else bool(load_depths)
         return [self._build_frame(i, include_depths=inc_d) for i in range(len(self))]
 

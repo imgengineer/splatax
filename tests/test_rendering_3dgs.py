@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for 3DGS rendering: CuTe vs JAX parity, all RenderModes, absgrad, JIT, BucketedSplats."""
+"""Tests for 3DGS rendering: CuTe vs JAX parity, all RenderModes, absgrad, JIT."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ import pytest
 from splatax import ActivatedGaussians, Cameras, RenderConfig, ops, render
 from splatax._src.ops import encode_tile_offsets, intersect_tiles, project_3dgs, rasterize_3dgs
 from splatax._src.pure_jax.rasterize_eval3d import accumulate_eval3d
-from splatax.train import BucketedSplats, pad_splats_to_bucket, unpad_grads_from_bucket
 
 
 def _make_scene(N: int = 48, C: int = 2, sh_degree: int = 3, seed: int = 0, size=(64, 48)):
@@ -142,7 +141,7 @@ def test_extras_and_tile_masks():
     assert jnp.allclose(masked[0, 16:], image[0, 16:])
 
 
-def test_primitives_composite_jit_and_bucketed_splats():
+def test_primitives_composite_and_jit():
     gaussians, cameras = _make_scene(N=20, C=1, sh_degree=0, size=(32, 32))
     means, quats = gaussians.means, gaussians.quats
     scales, opacities = gaussians.scales, gaussians.opacities
@@ -180,14 +179,6 @@ def test_primitives_composite_jit_and_bucketed_splats():
     (rgb, alpha), overflow = jit_render(means, quats, scales, opacities, colors)
     assert not overflow
     assert jnp.allclose(rgb, expected[0], atol=1e-5) and jnp.allclose(alpha, expected[1], atol=1e-5)
-
-    # BucketedSplats
-    bucketed = pad_splats_to_bucket({"means": means, "opacities": opacities}, min_bucket=32)
-    assert isinstance(bucketed, BucketedSplats)
-    assert bucketed.capacity == 32
-    assert bucketed.n_active == 20
-    unpacked = unpad_grads_from_bucket(bucketed.padded, bucketed.n_active)
-    assert jnp.allclose(unpacked["means"], means)
 
 
 @pytest.mark.parametrize("kind", ["3dgs", "2dgs", "eval3d"])

@@ -829,7 +829,6 @@ def test_av_trainer_ncore_lidar_render_and_mcmc_smoke(fake_ncore_env: Path, tmp_
         cap_max=64,
         sh_degree=1,
         sh_degree_interval=1,
-        save_model=True,
         cameras=["cam_ftheta"],
         lidars=["lidar_top"],
         downscale=2,
@@ -895,7 +894,6 @@ def test_av_trainer_pandaset_npz_and_checkpoint_eval(tmp_path: Path) -> None:
         eval_every=0,
         result_dir=train_dir,
         sh_degree=0,
-        save_model=True,
         seed=0,
     )
     assert len(losses) == 2 and all(np.isfinite(v) for v in losses)
@@ -903,7 +901,7 @@ def test_av_trainer_pandaset_npz_and_checkpoint_eval(tmp_path: Path) -> None:
 
     eval_dir = tmp_path / "av_pandaset_eval"
     eval_res = av_trainer.evaluate_checkpoint(
-        ckpt_path=ckpts[0]["checkpoint_path"],
+        path=ckpts[0]["checkpoint_path"],
         scene_path=str(npz_path),
         result_dir=eval_dir,
     )

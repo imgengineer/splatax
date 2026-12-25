@@ -3,7 +3,7 @@
 
 """Flax NNX modules trained together with the Gaussians, and the functions that apply them."""
 
-from ._deformation import DeformationTable, DeformNetwork
+from ._deformation import DeformNetwork
 from ._hexplane import HexPlaneField
 from ._hexplane_losses import hexplane_regularization, plane_smoothness, time_l1, time_smoothness
 from ._image_modules import (
@@ -24,7 +24,6 @@ __all__ = [
     "BilateralGrid",
     "CameraOptModule",
     "DeformNetwork",
-    "DeformationTable",
     "HexPlaneField",
     "PPISPConfig",
     "apply_bilateral_grid",

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Two-stage coarse-to-fine training scheduler matching gsplat.training.schedulers."""
+"""Coarse-to-fine schedule for the training of dynamic scenes."""
 
 from __future__ import annotations
 
@@ -24,7 +24,15 @@ class TwoStageScheduleStep:
 
 
 class TwoStageScheduler:
-    """Stateless coarse-then-fine frame schedule matching gsplat.training.TwoStageScheduler."""
+    """Which frame of a dynamic scene each step trains on.
+
+    The coarse stage fits a single frame, and the fine stage all of them.
+
+    Args:
+        coarse_steps: Number of steps of the coarse stage.
+        fine_steps: Number of steps of the fine stage.
+        coarse_frame_index: Frame of the coarse stage.
+    """
 
     def __init__(
         self,

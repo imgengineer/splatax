@@ -1,37 +1,29 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SelectiveAdam matching gsplat.optimizers.SelectiveAdam (Optax + Flax NNX + CuTe)."""
+"""Adam that updates only the visible Gaussians."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
-from flax import nnx
 from jax import Array
 
-from .._src.backend import use_pallas
-from .._src.ops.adam import adam as _selective_adam_op
-
-# Called eagerly, the Pallas kernel is traced, lowered and compiled again on every call; jitted,
-# it compiles once per shape. The CuTe and pure JAX paths do not recompile and stay eager, also
-# because the jitted pure JAX update rounds differently on XLA:CPU.
-_selective_adam_op_jit = jax.jit(_selective_adam_op, static_argnames=("b1", "b2", "eps"))
+#: Storage of the moments, see :func:`selective_adam`.
+MomentStorage = Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"]
 
 
 class SelectiveAdamState(NamedTuple):
-    """Optimizer state of the Optax transformation returned by :func:`~splatax.selective_adam`.
+    """Optimizer state of :func:`selective_adam`.
 
     Attributes:
-        exp_avg: First-moment estimates, a pytree with the structure of the parameters.
-        exp_avg_sq: Second-moment estimates, with the same structure as ``exp_avg``.
-        step: Scalar ``int32`` count of the updates applied so far; a learning-rate schedule
-            is evaluated at this value.
+        exp_avg: First moments, a pytree with the structure of the parameters.
+        exp_avg_sq: Second moments, with the same structure.
+        step: ``int32`` number of updates so far, at which learning-rate schedules are evaluated.
     """
 
     exp_avg: Any
@@ -39,60 +31,86 @@ class SelectiveAdamState(NamedTuple):
     step: Array
 
 
+def moment_specs(
+    param: Array | jax.ShapeDtypeStruct, storage: MomentStorage
+) -> tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct]:
+    """Shapes and types of the first and second moments of ``param``."""
+    shape, dtype = param.shape, param.dtype
+    m_dtype = jnp.bfloat16 if storage in ("bfloat16", "bfloat16_row") else dtype
+    if storage in ("bfloat16_row", "rmsprop_row") and math.prod(shape[1:]) > 1:
+        m_shape = (shape[0], 0) + (1,) * (len(shape) - 2) if storage == "rmsprop_row" else shape
+        v_shape = (shape[0],) + (1,) * (len(shape) - 1)
+        return jax.ShapeDtypeStruct(m_shape, m_dtype), jax.ShapeDtypeStruct(v_shape, dtype)
+    return jax.ShapeDtypeStruct(shape, m_dtype), jax.ShapeDtypeStruct(shape, m_dtype)
+
+
 def selective_adam(
-    learning_rate: float | optax.Schedule,
+    learning_rate: Any,
     b1: float = 0.9,
     b2: float = 0.999,
     eps: float = 1e-15,
+    *,
+    moments: MomentStorage = "float32",
 ) -> optax.GradientTransformationExtraArgs:
-    """Optax GradientTransformationExtraArgs implementing gsplat's SelectiveAdam.
+    """Adam that leaves the Gaussians that no camera sees as they are.
 
-    No bias correction, no weight decay; rows where ``visibility[i]`` is False
-    keep their parameters and moments unchanged.
+    ``update(grads, state, params, visibility=visibility)`` takes a boolean array ``(N,)``. Rows
+    where it is false get no update and keep their moments, which the zero gradients would
+    otherwise shrink. There is no bias correction.
+
+    Args:
+        learning_rate: Number, Optax schedule, or a pytree of them with the structure of the
+            parameters, for example ``Gaussians(means=schedule, quats=1e-3, ...)``.
+        b1: Decay of the first moments.
+        b2: Decay of the second moments.
+        eps: Added to the square root of the second moments.
+        moments: Storage of the moments. ``"bfloat16"`` halves the memory, with stochastically
+            rounded second moments. ``"bfloat16_row"`` stores ``bfloat16`` first moments and one
+            ``float32`` second moment per Gaussian, ``"rmsprop_row"`` only the latter. They are
+            meant for the higher spherical harmonics coefficients, which :func:`optax.partition`
+            can give an optimizer of their own.
     """
 
     def init_fn(params):
-        return SelectiveAdamState(
-            exp_avg=jax.tree.map(jnp.zeros_like, params),
-            exp_avg_sq=jax.tree.map(jnp.zeros_like, params),
-            step=jnp.zeros((), dtype=jnp.int32),
-        )
+        specs = jax.tree.map(lambda p: moment_specs(p, moments), params)
+        zeros = [
+            jax.tree.map(lambda p, s, i=i: jnp.zeros(s[i].shape, s[i].dtype), params, specs)
+            for i in range(2)
+        ]
+        return SelectiveAdamState(*zeros, step=jnp.zeros((), dtype=jnp.int32))
 
-    def update_fn(updates, state, params=None, *, visibility: Array | None = None):
-        del params
-        lr = learning_rate(state.step) if callable(learning_rate) else learning_rate
-        vis_mask = None if visibility is None else jnp.asarray(visibility, dtype=jnp.bool_)
-
-        def _step_leaf(g, m, v):
-            m_new = b1 * m + (1.0 - b1) * g
-            v_new = b2 * v + (1.0 - b2) * (g * g)
-            upd = -lr * m_new / (jnp.sqrt(v_new) + eps)
-            if vis_mask is not None:
-                mask = vis_mask.reshape((-1,) + (1,) * (g.ndim - 1))
-                return (
-                    jnp.where(mask, upd, jnp.zeros_like(upd)),
-                    jnp.where(mask, m_new, m),
-                    jnp.where(mask, v_new, v),
-                )
-            return upd, m_new, v_new
-
-        leaves_g, treedef = jax.tree.flatten(updates)
-        leaves_m = treedef.flatten_up_to(state.exp_avg)
-        leaves_v = treedef.flatten_up_to(state.exp_avg_sq)
-        out_u, out_m, out_v = [], [], []
-        for g, m, v in zip(leaves_g, leaves_m, leaves_v, strict=True):
-            u_i, m_i, v_i = _step_leaf(g, m, v)
-            out_u.append(u_i)
-            out_m.append(m_i)
-            out_v.append(v_i)
+    def update_leaf(g, m, v, rate, step, mask):
+        lr = rate(step) if callable(rate) else rate
+        if v.shape != g.shape:
+            return _selective_adam_row_v_jax(jnp.zeros_like(g), g, m, v, mask, lr, b1, b2, eps)
+        m_new = b1 * m.astype(g.dtype) + (1.0 - b1) * g
+        v_new = b2 * v.astype(g.dtype) + (1.0 - b2) * (g * g)
+        update = -lr * m_new / (jnp.sqrt(v_new) + eps)
+        if v.dtype == jnp.bfloat16 and g.dtype != jnp.bfloat16:
+            m_new, v_new = m_new.astype(m.dtype), _f32_to_bf16_sr(v_new, step)
+        if mask is None:
+            return update, m_new, v_new
+        rows = mask.reshape((-1,) + (1,) * (g.ndim - 1))
         return (
-            treedef.unflatten(out_u),
-            SelectiveAdamState(
-                exp_avg=treedef.unflatten(out_m),
-                exp_avg_sq=treedef.unflatten(out_v),
-                step=state.step + jnp.int32(1),
-            ),
+            jnp.where(rows, update, jnp.zeros_like(update)),
+            jnp.where(rows, m_new, m),
+            jnp.where(rows, v_new, v),
         )
+
+    def update_fn(updates, state, params=None, *, visibility: Array | None = None, **extra_args):
+        del params, extra_args
+        mask = None if visibility is None else jnp.asarray(visibility, dtype=jnp.bool_)
+        grads, treedef = jax.tree.flatten(updates)
+        one_rate = jax.tree_util.treedef_is_leaf(jax.tree.structure(learning_rate))
+        rates = [learning_rate] * len(grads) if one_rate else treedef.flatten_up_to(learning_rate)
+        exp_avg = treedef.flatten_up_to(state.exp_avg)
+        exp_avg_sq = treedef.flatten_up_to(state.exp_avg_sq)
+        new = [
+            update_leaf(g, m, v, rate, state.step, mask)
+            for g, m, v, rate in zip(grads, exp_avg, exp_avg_sq, rates, strict=True)
+        ]
+        out, m_out, v_out = (treedef.unflatten([leaf[i] for leaf in new]) for i in range(3))
+        return out, SelectiveAdamState(m_out, v_out, state.step + jnp.int32(1))
 
     return optax.GradientTransformationExtraArgs(init_fn, update_fn)
 
@@ -172,174 +190,4 @@ def _selective_adam_row_v_jax(
     return p_out, m_out, v_out.astype(exp_avg_sq_row.dtype)
 
 
-class SelectiveAdam:
-    """Stateful SelectiveAdam matching gsplat's SelectiveAdam(params, eps, betas) API.
-
-    Works seamlessly with Flax ``nnx.Param`` objects or raw ``jax.Array`` dicts
-    and pairs directly with ``DefaultStrategy`` and ``MCMCStrategy`` state mutations.
-    """
-
-    def __init__(
-        self,
-        params: Iterable[Any],
-        eps: float = 1e-15,
-        betas: tuple[float, float] = (0.9, 0.999),
-        lr: float = 1e-3,
-        moment_dtype: Any | None = None,
-        row_second_moment: bool = False,
-        drop_first_moment: bool = False,
-    ) -> None:
-        """Initialize SelectiveAdam optimizer with optional compressed ``moment_dtype``."""
-        self.eps = float(eps)
-        self.betas = (float(betas[0]), float(betas[1]))
-        self.moment_dtype = None if moment_dtype is None else jnp.dtype(moment_dtype)
-        self.row_second_moment = bool(row_second_moment)
-        self.drop_first_moment = bool(drop_first_moment)
-        self.param_groups: list[dict[str, Any]] = []
-        self.state: dict[int, dict[str, Array]] = {}
-
-        entries = list(params)
-        if entries and isinstance(entries[0], dict):
-            for group in entries:
-                p_list = list(group["params"])
-                if len(p_list) != 1:
-                    raise ValueError("SelectiveAdam requires exactly one parameter per param_group")
-                self.param_groups.append(
-                    {
-                        "params": p_list,
-                        "lr": float(group.get("lr", lr)),
-                        "eps": float(group.get("eps", self.eps)),
-                        "betas": tuple(group.get("betas", self.betas)),
-                        "name": group.get("name"),
-                    }
-                )
-        else:
-            if len(entries) != 1:
-                raise ValueError("SelectiveAdam requires exactly one parameter per param_group")
-            self.param_groups.append(
-                {
-                    "params": entries,
-                    "lr": float(lr),
-                    "eps": self.eps,
-                    "betas": self.betas,
-                    "name": None,
-                }
-            )
-
-    @staticmethod
-    def _param_key(p: Any) -> int:
-        return id(p)
-
-    @staticmethod
-    def _get_value(p: Any) -> Array:
-        return p.get_value() if isinstance(p, nnx.Variable) else jnp.asarray(p)
-
-    @staticmethod
-    def _set_value(p: Any, val: Array) -> Any:
-        if isinstance(p, nnx.Variable):
-            p.set_value(val)
-            return p
-        return val
-
-    def _moment_specs(self, val: Array) -> tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct]:
-        """Describe Adam buffers without allocating them during checkpoint validation."""
-        m_dtype = self.moment_dtype if self.moment_dtype is not None else val.dtype
-        use_row_v = self.row_second_moment and val.ndim > 1 and math.prod(val.shape[1:]) > 1
-        use_drop_m = use_row_v and self.drop_first_moment
-        m_shape = (val.shape[0], 0) + (1,) * (val.ndim - 2) if use_drop_m else val.shape
-        v_shape = (val.shape[0],) + (1,) * (val.ndim - 1) if use_row_v else val.shape
-        v_dtype = val.dtype if use_row_v else m_dtype
-        return (
-            jax.ShapeDtypeStruct(m_shape, val.dtype if use_drop_m else m_dtype),
-            jax.ShapeDtypeStruct(v_shape, v_dtype),
-        )
-
-    def _ensure_state(self, p: Any, val: Array) -> dict[str, Array]:
-        key = self._param_key(p)
-        st = self.state.get(key)
-        if st is None:
-            m, v = self._moment_specs(val)
-            st = {
-                "step": jnp.zeros((), dtype=jnp.float32),
-                "exp_avg": jnp.zeros(m.shape, dtype=m.dtype),
-                "exp_avg_sq": jnp.zeros(v.shape, dtype=v.dtype),
-            }
-            self.state[key] = st
-        return st
-
-    def step(
-        self,
-        visibility: Array | None = None,
-        grads: Array | None = None,
-    ) -> Array | None:
-        """Apply one SelectiveAdam step using CuTe kernel on GPU or pure JAX on CPU.
-
-        When ``grads`` is omitted, reads ``param.grad`` if attached (PyTorch-style).
-        Mutates ``nnx.Param`` in-place and returns the updated array.
-        """
-        updated_val = None
-        for group in self.param_groups:
-            assert len(group["params"]) == 1
-            p = group["params"][0]
-            g = grads if grads is not None else getattr(p, "grad", None)
-            if g is None:
-                continue
-            val = self._get_value(p)
-            st = self._ensure_state(p, val)
-            b1, b2 = group["betas"]
-            adam_op = _selective_adam_op_jit if use_pallas(val.dtype) else _selective_adam_op
-            m_cur = st["exp_avg"]
-            v_cur = st["exp_avg_sq"]
-            is_row_v = (
-                v_cur.ndim == val.ndim
-                and val.ndim > 1
-                and math.prod(v_cur.shape[1:]) == 1
-                and math.prod(val.shape[1:]) > 1
-            )
-            if is_row_v:
-                p_new, m_new, v_new = _selective_adam_row_v_jax(
-                    val,
-                    g,
-                    m_cur,
-                    v_cur,
-                    visibility,
-                    float(group["lr"]),
-                    float(b1),
-                    float(b2),
-                    float(group["eps"]),
-                )
-            else:
-                cast_m = m_cur.dtype != val.dtype or v_cur.dtype != val.dtype
-                p_new, m_new, v_new = adam_op(
-                    val,
-                    jnp.asarray(g, dtype=val.dtype),
-                    m_cur.astype(val.dtype) if cast_m else m_cur,
-                    v_cur.astype(val.dtype) if cast_m else v_cur,
-                    visibility,
-                    float(group["lr"]),
-                    b1=float(b1),
-                    b2=float(b2),
-                    eps=float(group["eps"]),
-                )
-                if m_cur.dtype == jnp.bfloat16 and val.dtype == jnp.float32:
-                    m_new = m_new.astype(jnp.bfloat16)
-                elif m_cur.dtype != m_new.dtype:
-                    m_new = m_new.astype(m_cur.dtype)
-                if v_cur.dtype == jnp.bfloat16 and val.dtype == jnp.float32:
-                    v_new = _f32_to_bf16_sr(v_new, st["step"].astype(jnp.int32))
-                elif v_cur.dtype != v_new.dtype:
-                    v_new = v_new.astype(v_cur.dtype)
-            st["step"] = st["step"] + jnp.float32(1.0)
-            st["exp_avg"] = m_new
-            st["exp_avg_sq"] = v_new
-            new_p = self._set_value(p, p_new)
-            if new_p is not p:
-                # Re-key state when parameter is an immutable jax.Array
-                old_key = self._param_key(p)
-                group["params"][0] = new_p
-                self.state[self._param_key(new_p)] = self.state.pop(old_key)
-            updated_val = p_new
-        return updated_val
-
-
-__all__ = ["SelectiveAdam", "SelectiveAdamState", "selective_adam"]
+__all__ = ["SelectiveAdamState", "selective_adam"]

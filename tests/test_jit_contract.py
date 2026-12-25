@@ -19,8 +19,17 @@ from splatax._src.backend import cute_available, pallas_available
 from splatax._src.ops.intersection import intersect_tiles
 from splatax.cameras import SpinningDirection, SpinningLidar
 from splatax.data import ColmapCamera
-from splatax.train import TrainConfig, Trainer, create_splats_from_points
-from splatax.train._eval import _trained_gaussians
+from splatax.densify import DefaultStrategy, MCMCStrategy
+from splatax.train import (
+    Batch,
+    PairBuffer,
+    TrainConfig,
+    TrainState,
+    create_state,
+    evaluate,
+    train_step,
+)
+from splatax.train._pairs import PairLimits, check_pairs
 from splatax.viewer import SplatViewRenderer
 
 W = H = 256
@@ -219,8 +228,9 @@ def test_more_intersections_than_the_largest_buffer_raise(monkeypatch, backend):
     camera = camera.replace(Ks=K, width=size[0], height=size[1])
     with pytest.raises(ValueError, match=message):
         render(gaussians, camera, colors=colors)
+    pairs = PairBuffer(jnp.array([2**30 + 1, 1, 0], dtype=jnp.int32))
     with pytest.raises(ValueError, match=message):
-        _huge_trainer(4)._note_isect_stat(np.array([2**30 + 1, 1]), None, n * 120 * 68)
+        check_pairs(pairs, PairLimits(None, 40_000, n * 120 * 68))
 
 
 @pytest.mark.parametrize("backend", _available_backends())
@@ -274,11 +284,12 @@ def test_viewer_grows_arena_instead_of_dropping_gaussians(monkeypatch, backend):
     np.testing.assert_allclose(img[..., :1].astype(np.float32), ref_u8, atol=1.0)
 
 
-def _huge_trainer(n: int, **cfg) -> Trainer:
-    gaussians, _, colors = _scene(_HUGE, n=n)
-    splats = create_splats_from_points(gaussians.means, colors, sh_degree=1)
-    splats.splats["scales"].set_value(jnp.log(gaussians.scales))
-    return Trainer(splats, TrainConfig(max_steps=4, sh_degree=1, **cfg), num_views=1)
+def _huge_state(n: int, **settings) -> TrainState:
+    activated, _, colors = _scene(_HUGE, n=n)
+    gaussians = Gaussians.from_points(activated.means, colors, sh_degree=1)
+    gaussians = gaussians.replace(log_scales=jnp.log(activated.scales))
+    config = TrainConfig(max_steps=4, sh_degree=1, use_bucketing=False, **settings)
+    return create_state(gaussians, config)
 
 
 @pytest.mark.parametrize("backend", _available_backends())
@@ -312,63 +323,58 @@ def test_inference_finds_and_reuses_capacity(monkeypatch, backend, tile_size):
 
 def test_transient_overflow_survives_until_next_training_check(monkeypatch):
     monkeypatch.setenv("SPLATAX_BACKEND", "jax")
-    trainer = _huge_trainer(40)
-    near, far = jnp.eye(4)[None], _FAR
-    args = (_scene(_HUGE, n=1)[1].Ks, jnp.zeros((1, H, W, 3)))
-    trainer.train_step(21, near, *args, sync_loss=False)
-    trainer.train_step(22, far, *args, sync_loss=False)
-    assert trainer._max_isects_demand == 0
-    with pytest.warns(RuntimeWarning, match="max_isects"):
-        trainer.train_step(50, far, *args, sync_loss=False)
-    assert trainer._max_isects_demand >= 40 * 16 * 16
+    state = _huge_state(40)
+    near = Batch(_scene(_HUGE, n=1)[1], jnp.zeros((1, H, W, 3)))
+    far = near._replace(cameras=near.cameras.replace(viewmats=_FAR))
+    # The host reads the number of pairs after step 50, but not after the steps before.
+    state, _ = train_step(state.replace(step=21), near)
+    state, _ = train_step(state, far)
+    assert state.pairs.demand == 0
+    with pytest.warns(RuntimeWarning, match="dropped"):
+        state, _ = train_step(state.replace(step=50), far)
+    assert state.pairs.demand >= 40 * 16 * 16
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        trainer.train_step(51, near, *args)
+        train_step(state.replace(step=100), near)
 
 
-@pytest.mark.parametrize("mode", ["3dgs", "2dgs"])
-def test_evaluation_retries_truncated_views(monkeypatch, mode):
+@pytest.mark.parametrize("method", ["3dgs", "2dgs"])
+def test_evaluation_retries_truncated_views(monkeypatch, method):
     monkeypatch.setenv("SPLATAX_BACKEND", "jax")
-    trainer = _huge_trainer(40, mode=mode)
+    state = _huge_state(40, method=method)
     camera = ColmapCamera(np.eye(4, dtype=np.float32), FOCAL, FOCAL, W / 2, H / 2, W, H)
-    config = RenderConfig(method=mode)
-    image = render(_trained_gaussians(trainer), camera.to_cameras(), config).rgb[0]
-    frame = SimpleNamespace(camera=camera, mask=None, load_image=lambda: image)
-    scores = trainer.evaluate([frame, frame], lpips_fn=lambda x, y: jnp.mean(jnp.abs(x - y)))
+    image = render(state.gaussians, camera.to_cameras(), RenderConfig(method=method)).rgb[0]
+    frame = SimpleNamespace(camera=camera, camera_idx=0, mask=None, load_image=lambda: image)
+    scores = evaluate(state, [frame, frame], lpips_fn=lambda x, y: jnp.mean(jnp.abs(x - y)))
     assert scores["psnr"] > 90
 
 
-def _train_twice_expecting_one_overflow_warning(trainer: Trainer, **step_kwargs) -> None:
-    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
-    Ks = _scene(_HUGE, n=1)[1].Ks
-    target = jnp.full((1, H, W, 3), 0.5, dtype=jnp.float32)
-
+def _train_twice_expecting_one_overflow_warning(state: TrainState) -> None:
+    batch = Batch(_scene(_HUGE, n=1)[1], jnp.full((1, H, W, 3), 0.5, dtype=jnp.float32))
     # The first step runs on the default arena, overflows, and must say so ...
-    with pytest.warns(RuntimeWarning, match="max_isects"):
-        m0 = trainer.train_step(0, viewmats, Ks, target, **step_kwargs)
+    with pytest.warns(RuntimeWarning, match="dropped"):
+        state, first = train_step(state, batch)
     # ... after which the arena is large enough for the same view.
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        m1 = trainer.train_step(1, viewmats, Ks, target, **step_kwargs)
-    assert np.isfinite(float(m0["loss"])) and np.isfinite(float(m1["loss"]))
+        _, second = train_step(state, batch)
+    assert np.isfinite(float(first.loss)) and np.isfinite(float(second.loss))
 
 
 @pytest.mark.parametrize("backend", _available_backends())
-@pytest.mark.parametrize("strategy", ["default", "mcmc"])
+@pytest.mark.parametrize("strategy", [DefaultStrategy(), MCMCStrategy()], ids=["default", "mcmc"])
 def test_trainer_grows_arena_after_overflow(monkeypatch, backend, strategy):
     monkeypatch.setenv("SPLATAX_BACKEND", backend)
-    _train_twice_expecting_one_overflow_warning(_huge_trainer(40, strategy=strategy))
+    _train_twice_expecting_one_overflow_warning(_huge_state(40, strategy=strategy))
 
 
 @pytest.mark.parametrize("backend", _available_backends())
 def test_trainer_aux_path_grows_arena_after_overflow(monkeypatch, backend):
     monkeypatch.setenv("SPLATAX_BACKEND", backend)
-    _train_twice_expecting_one_overflow_warning(
-        _huge_trainer(40, pose_opt=True), image_ids=jnp.zeros((1,), dtype=jnp.int32)
-    )
+    _train_twice_expecting_one_overflow_warning(_huge_state(40, pose_opt=True))
 
 
 @pytest.mark.gpu
 def test_trainer_adaptive_arena_grows_past_static_default():
     # cap > 8192 selects the adaptive arena, whose growth used to stop at the static default.
-    _train_twice_expecting_one_overflow_warning(_huge_trainer(9000))
+    _train_twice_expecting_one_overflow_warning(_huge_state(9000))

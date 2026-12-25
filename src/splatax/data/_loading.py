@@ -325,8 +325,9 @@ class Frame:
         mask: Optional boolean mask of the size of the image that marks the pixels to use. The
             COLMAP loaders mark the pixels of an undistorted image whose source coordinates lie
             inside the distorted image; ``None`` when every pixel does or no undistortion is
-            applied. Training and :meth:`~splatax.training.Trainer.evaluate` leave out the other
-            pixels. :meth:`load_rgb` does not apply the mask.
+            applied. :func:`~splatax.train.train_and_evaluate` and
+            :func:`~splatax.train.evaluate` leave out the other pixels. :meth:`load_rgb` does not
+            apply the mask.
         undistort_maps: Optional ``(mapx, mapy, roi)`` applied by :meth:`load_rgb`: ``float32``
             source-pixel coordinate maps of the distorted image size, and the crop
             ``roi = (x, y, w, h)`` taken from the remapped image.

@@ -2,46 +2,49 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""3DGS & 3DGUT multi-view trainer in JAX + Flax NNX (port of gsplat simple_trainer.py).
+"""A training loop of your own for 3DGS, 2DGS and 3DGUT.
 
-Supports:
-- Full-model COLMAP datasets via :class:`splatax.data.ColmapParser` /
-  :class:`splatax.data.ColmapDataset` (``--data_type colmap --data_dir ...``),
-  NVIDIA NCore v4 captures (``--data_type ncore --data_dir /path/to/sequence.json``),
-  OR a built-in synthetic multi-view scene when ``--data_dir`` is omitted.
-- ``DefaultStrategy`` and ``MCMCStrategy`` with ``SelectiveAdam`` and
-  exponential ``means_lr`` decay (``--means_lr_final``).
-- 3DGS and 3DGUT (``--method 3dgut``), which NCore cameras with lens distortion or a
-  rolling shutter always use.
-- Optional per-view 3D Bilateral Grid (``--use_bilateral_grid``) via
-  :class:`splatax.nn.BilateralGrid`.
-- Optional Orbax checkpoint save/resume (``--checkpoint_dir`` / ``--resume_from``),
-  PNG compression, and ``.ply`` saving.
+``splatax-train`` and :func:`splatax.train.train_step` are faster and need less code. This script
+shows what such a loop consists of, to change the loss, the data or what is trained:
+
+- one compiled step with :func:`splatax.render`, the loss and an Optax optimizer
+- :class:`~splatax.densify.DefaultStrategy` or :class:`~splatax.densify.MCMCStrategy`, which
+  change the number of Gaussians between the steps
+- padded arrays, so that a new number of Gaussians rarely needs a new compilation
+- a bilateral grid for each image as an example of further parameters (``--use_bilateral_grid``)
+- checkpoints (``--checkpoint_dir`` and ``--resume_from``)
+
+The images come from a COLMAP scene or an NVIDIA NCore v4 capture, whose cameras can have lens
+distortion and a rolling shutter. Without ``--data_dir``, the script renders a small scene itself.
 
 Usage:
     uv run python examples/simple_trainer.py --max_steps 100
     uv run python examples/simple_trainer.py --data_dir data/garden --strategy mcmc --normalize --max_steps 30000
+    uv run python examples/simple_trainer.py --data_dir data/garden --method 2dgs --max_steps 30000
     uv run python examples/simple_trainer.py --data_type ncore --data_dir seq.json --ncore_camera_ids camera_front
-    uv run python examples/simple_trainer.py --method 3dgut --use_bilateral_grid
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import functools
+import itertools
 import math
 import time
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from flax import nnx
+from flax import serialization
+from jax import Array
 
-from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, render
+from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, ops, render
 from splatax.cameras import ShutterType
 from splatax.data import (
     DEFAULT_NUM_WORKERS,
@@ -55,18 +58,19 @@ from splatax.data import (
     parse_cache_images_arg,
     prefetch_to_device,
 )
-from splatax.densify import DefaultStrategy, MCMCStrategy
-from splatax.io import save, save_png
-from splatax.losses import fused_l1_ssim_loss, opacity_reg_loss, scale_reg_loss
-from splatax.metrics import ssim
-from splatax.nn import BilateralGrid
-from splatax.optim import SelectiveAdam, exponential_lr_decay
-from splatax.train import (
-    create_splats_from_points,
-    load_checkpoint as load_orbax_checkpoint,
-    save_checkpoint as save_orbax_checkpoint,
+from splatax.densify import (
+    DefaultStats,
+    DefaultStrategy,
+    MCMCStrategy,
+    bucket_capacity,
+    pad,
+    unpad,
 )
-from splatax.train._checkpoint import _restore_optax_adam_state
+from splatax.io import save, save_png
+from splatax.losses import fused_l1_ssim_loss, total_variation_loss
+from splatax.metrics import psnr, ssim
+from splatax.nn import BilateralGrid, apply_bilateral_grid
+from splatax.optim import selective_adam
 
 
 @dataclass
@@ -95,7 +99,7 @@ class Config:
     init_opacity: float = 0.1
     init_scale: float = 1.0
     means_lr: float = 1.6e-4
-    means_lr_final: float | None = 1.6e-6
+    means_lr_final: float = 1.6e-6
     scales_lr: float = 5e-3
     opacities_lr: float = 5e-2
     quats_lr: float = 1e-3
@@ -104,11 +108,15 @@ class Config:
     ssim_lambda: float = 0.2
     opacity_reg: float = 0.0
     scale_reg: float = 0.0
+    normal_lambda: float = 0.05
+    normal_start_iter: int = 7000
+    dist_lambda: float = 0.01
+    dist_start_iter: int = 3000
     strategy: Literal["default", "mcmc"] = "default"
     cap_max: int = 1_000_000
     absgrad: bool = False
     antialiased: bool = False
-    method: Literal["3dgs", "3dgut"] = "3dgs"
+    method: Literal["3dgs", "2dgs", "3dgut"] = "3dgs"
     deterministic: bool = False
     use_bilateral_grid: bool = False
     bilateral_grid_tv_weight: float = 10.0
@@ -120,123 +128,217 @@ class Config:
     num_workers: int = DEFAULT_NUM_WORKERS
 
 
-def _make_synthetic_dataset(
-    num_views: int = 8,
-    width: int = 96,
-    height: int = 96,
-    num_gt_splats: int = 128,
-    seed: int = 0,
-):
-    """Create a synthetic multi-view dataset rendered from ground-truth Gaussians."""
-    key = jax.random.PRNGKey(seed)
-    k1, k2, k3, k4, k5 = jax.random.split(key, 5)
-    gt_means = jax.random.uniform(k1, (num_gt_splats, 3), minval=-0.8, maxval=0.8)
-    gt_quats = jax.random.normal(k2, (num_gt_splats, 4))
-    gt_quats = gt_quats / jnp.maximum(jnp.linalg.norm(gt_quats, axis=-1, keepdims=True), 1e-12)
-    gt_scales = jax.random.uniform(k3, (num_gt_splats, 3), minval=0.04, maxval=0.10)
-    gt_opas = jax.random.uniform(k4, (num_gt_splats,), minval=0.6, maxval=0.98)
-    gt_colors = jax.random.uniform(k5, (num_gt_splats, 3), minval=0.1, maxval=0.95)
-    gt = ActivatedGaussians(gt_means, gt_quats, gt_scales, gt_opas)
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
 
-    focal = 1.0 * float(width)
-    K = jnp.array(
-        [[focal, 0.0, width / 2.0], [0.0, focal, height / 2.0], [0.0, 0.0, 1.0]],
-        dtype=jnp.float32,
+
+class View(NamedTuple):
+    """A training image ``(1, H, W, 3)``. The loss leaves out pixels where ``mask`` is false."""
+
+    index: int
+    cameras: Cameras
+    rgb: Array
+    mask: Array | None = None
+
+
+class Dataset(NamedTuple):
+    """What a training needs. ``views`` yields the images of all steps from the given one on."""
+
+    views: Callable[[int], Generator[View, None, None]]
+    num_views: int
+    points: Array
+    colors: Array
+    scene_scale: float
+    val_frames: list[Frame] = []
+
+
+def synthetic_dataset(cfg: Config, num_views: int = 8, size: int = 96, n: int = 128) -> Dataset:
+    """Renders of random Gaussians from a circle around them."""
+    key = jax.random.key(cfg.seed)
+    k1, k2, k3, k4, k5, k6 = jax.random.split(key, 6)
+    means = jax.random.uniform(k1, (n, 3), minval=-0.8, maxval=0.8)
+    gaussians = ActivatedGaussians(
+        means,
+        jax.random.normal(k2, (n, 4)),
+        jax.random.uniform(k3, (n, 3), minval=0.04, maxval=0.10),
+        jax.random.uniform(k4, (n,), minval=0.6, maxval=0.98),
     )
+    colors = jax.random.uniform(k5, (n, 3), minval=0.1, maxval=0.95)
+    K = np.array([[size, 0, size / 2], [0, size, size / 2], [0, 0, 1]], dtype=np.float32)
     views = []
     for i in range(num_views):
-        az = 2.0 * math.pi * i / num_views
-        eye = np.array([3.2 * math.sin(az), 0.35, 3.2 * math.cos(az)], dtype=np.float32)
-        fwd = -eye / np.linalg.norm(eye)
-        right = np.cross(fwd, np.array([0.0, 1.0, 0.0], dtype=np.float32))
+        azimuth = 2.0 * math.pi * i / num_views
+        eye = np.array([3.2 * math.sin(azimuth), 0.35, 3.2 * math.cos(azimuth)])
+        forward = -eye / np.linalg.norm(eye)
+        right = np.cross(forward, [0.0, 1.0, 0.0])
         right /= np.linalg.norm(right)
-        up = np.cross(right, fwd)
-        c2w = np.eye(4, dtype=np.float32)
-        c2w[:3, 0] = right
-        c2w[:3, 1] = -up
-        c2w[:3, 2] = fwd
-        c2w[:3, 3] = eye
-        vm = jnp.asarray(np.linalg.inv(c2w), dtype=jnp.float32)
-        cameras = Cameras(vm[None], K[None], width, height)
-        views.append((cameras, render(gt, cameras, colors=gt_colors).rgb, None))
+        rotation = np.stack([right, np.cross(forward, right), forward])  # rows: right, down, front
+        viewmat = np.eye(4, dtype=np.float32)
+        viewmat[:3, :3], viewmat[:3, 3] = rotation, -rotation @ eye
+        cameras = Cameras(jnp.asarray(viewmat[None]), jnp.asarray(K[None]), size, size)
+        rgb = render(gaussians, cameras, RenderConfig(method=cfg.method), colors=colors).rgb
+        views.append(View(i, cameras, rgb))
 
-    init_pts = gt_means + jax.random.normal(k1, gt_means.shape) * 0.15
-    init_rgb = jnp.full((num_gt_splats, 3), 0.5, dtype=jnp.float32)
-    return views, init_pts, init_rgb, 3.2
+    def repeated(start: int):
+        yield from (views[step % num_views] for step in itertools.count(start))
+
+    points = means + jax.random.normal(k6, means.shape) * 0.15
+    return Dataset(repeated, num_views, points, jnp.full((n, 3), 0.5), scene_scale=3.2)
 
 
-def _load_dataset(cfg: Config):
-    if cfg.data_dir is None:
-        views, pts, cols, scale = _make_synthetic_dataset(seed=cfg.seed)
-        return views, [], None, None, None, None, pts, cols, scale
-
-    if cfg.data_type == "ncore":
-        if cfg.cache_images is not False:
-            raise ValueError("cache_images is not supported for data_type='ncore'.")
-        parser = NCoreParser(
-            meta_json_path=cfg.data_dir,
-            factor=1.0 / cfg.data_factor if cfg.data_factor > 1 else 1.0,
-            camera_ids=cfg.ncore_camera_ids or None,
-            lidar_ids=cfg.ncore_lidar_ids or None,
-            seek_offset_sec=cfg.ncore_seek_offset_sec,
-            duration_sec=cfg.ncore_duration_sec,
-            max_lidar_points=cfg.ncore_max_lidar_points,
-            normalize_world_space=cfg.ncore_normalize_world_space,
-            seed=cfg.seed,
-        )
-        trainset = NCoreDataset(parser, split="train", normalize_image=True)
-        cam_data = [parser.cameras[cid] for cid in parser.camera_ids]
-        if not cfg.ncore_rolling_shutter:
-            cam_data = [cameras.replace(shutter=ShutterType.GLOBAL) for cameras in cam_data]
-        pts = jnp.asarray(parser.points, dtype=jnp.float32)
-        cols = jnp.asarray(parser.points_rgb, dtype=jnp.float32) / 255.0
-        scene_scale = max(parser.scene_scale * 1.1, 1.0)
-        return None, [], None, None, trainset, cam_data, pts, cols, scene_scale
-
-    colmap_parser = ColmapParser(
+def colmap_dataset(cfg: Config) -> Dataset:
+    """The images of a COLMAP scene in random order."""
+    parser = ColmapParser(
         cfg.data_dir,
-        factor=max(int(cfg.resolution), 1),
+        factor=max(cfg.resolution, 1),
         normalize=cfg.normalize,
-        test_every=max(int(cfg.test_every), 1),
+        test_every=max(cfg.test_every, 1),
         images_dir=None if cfg.images == "images" else cfg.images,
     )
-    use_split = cfg.test_every > 0 and len(colmap_parser.image_names) > 1
-    colmap_trainset = ColmapDataset(colmap_parser, split="train" if use_split else "all")
-    train_frames = colmap_trainset.to_frames(load_depths=False)
-    val_frames: list[Frame] = (
-        ColmapDataset(colmap_parser, split="val").to_frames(load_depths=False) if use_split else []
-    )
-    colmap_cameras = [
-        (
-            f.camera.to_cameras(),
-            jnp.asarray(f.mask[None], dtype=jnp.bool_) if f.mask is not None else None,
-        )
-        for f in train_frames
+    has_val = cfg.test_every > 0 and len(parser.image_names) > 1
+    trainset = ColmapDataset(parser, split="train" if has_val else "all")
+    views = [
+        (f.camera.to_cameras(), None if f.mask is None else jnp.asarray(f.mask[None]))
+        for f in trainset.to_frames(load_depths=False)
     ]
-    pts = jnp.asarray(colmap_parser.points, dtype=jnp.float32)
-    cols = jnp.asarray(colmap_parser.points_rgb, dtype=jnp.float32) / 255.0
-    # As in gsplat. ColmapParser gives cameras that share one position an extent of 1e-6.
-    extent = float(colmap_parser.scene_scale)
-    scene_scale = 1.1 * extent if extent > 1e-6 else 1.0
-    return None, val_frames, colmap_trainset, colmap_cameras, None, None, pts, cols, scene_scale
+
+    def loaded(start: int):
+        if start >= cfg.max_steps:
+            return
+        loader = iter(
+            trainset.to_grain_dataloader(
+                shuffle=True,
+                seed=cfg.seed,
+                steps=cfg.max_steps,
+                start_step=start,
+                cache_images=cfg.cache_images,
+                worker_count=cfg.num_workers,
+                include_metadata=False,
+            )
+        )
+        loader.start_prefetch()
+        as_float = make_u8_to_f32_transfer()
+        try:
+            for index, rgb in prefetch_to_device(loader):
+                cameras, mask = views[int(index)]
+                yield View(int(index), cameras, as_float(rgb), mask)
+        finally:
+            close_dataloader_iterator(loader)
+
+    # Cameras at a single position have no extent.
+    extent = float(parser.scene_scale)
+    return Dataset(
+        loaded,
+        len(trainset),
+        jnp.asarray(parser.points, dtype=jnp.float32),
+        jnp.asarray(parser.points_rgb, dtype=jnp.float32) / 255.0,
+        scene_scale=1.1 * extent if extent > 1e-6 else 1.0,
+        val_frames=ColmapDataset(parser, split="val").to_frames(load_depths=False)
+        if has_val
+        else [],
+    )
 
 
-# Names of the trained parameters in :class:`splatax.Gaussians`
-_FIELDS = {
-    "means": "means",
-    "quats": "quats",
-    "scales": "log_scales",
-    "opacities": "logit_opacities",
-    "sh0": "sh0",
-    "shN": "shN",
-}
+def ncore_dataset(cfg: Config) -> Dataset:
+    """The images of an NCore v4 capture in their order."""
+    if cfg.cache_images is not False:
+        raise ValueError("cache_images is not supported for data_type='ncore'.")
+    parser = NCoreParser(
+        meta_json_path=cfg.data_dir,
+        factor=1.0 / cfg.data_factor if cfg.data_factor > 1 else 1.0,
+        camera_ids=cfg.ncore_camera_ids or None,
+        lidar_ids=cfg.ncore_lidar_ids or None,
+        seek_offset_sec=cfg.ncore_seek_offset_sec,
+        duration_sec=cfg.ncore_duration_sec,
+        max_lidar_points=cfg.ncore_max_lidar_points,
+        normalize_world_space=cfg.ncore_normalize_world_space,
+        seed=cfg.seed,
+    )
+    trainset = NCoreDataset(parser, split="train", normalize_image=True)
+    all_cameras = [parser.cameras[cid] for cid in parser.camera_ids]
+    if not cfg.ncore_rolling_shutter:
+        all_cameras = [cameras.replace(shutter=ShutterType.GLOBAL) for cameras in all_cameras]
+
+    def loaded(start: int):
+        for step in itertools.count(start):
+            sample = trainset[step % len(trainset)]
+            cameras = all_cameras[sample["camera_idx"]]
+            cameras = cameras.replace(viewmats=jnp.asarray(sample["viewmat"][None]))
+            if cameras.shutter != ShutterType.GLOBAL:
+                cameras = cameras.replace(viewmats_end=jnp.asarray(sample["viewmat_end"][None]))
+            mask = jnp.asarray(sample["mask"][None], dtype=bool) if "mask" in sample else None
+            yield View(step % len(trainset), cameras, jnp.asarray(sample["image"][None]), mask)
+
+    return Dataset(
+        loaded,
+        len(trainset),
+        jnp.asarray(parser.points, dtype=jnp.float32),
+        jnp.asarray(parser.points_rgb, dtype=jnp.float32) / 255.0,
+        scene_scale=max(parser.scene_scale * 1.1, 1.0),
+    )
 
 
-def _gaussians(splats) -> Gaussians:
-    return Gaussians(**{field: splats[name].get_value() for name, field in _FIELDS.items()})
+def load_dataset(cfg: Config) -> Dataset:
+    if cfg.data_dir is None:
+        return synthetic_dataset(cfg)
+    return ncore_dataset(cfg) if cfg.data_type == "ncore" else colmap_dataset(cfg)
 
 
-def _render_config(cfg: Config, cameras: Cameras, sh_degree: int, **settings) -> RenderConfig:
+# ---------------------------------------------------------------------------
+# Training
+# ---------------------------------------------------------------------------
+
+
+class State(NamedTuple):
+    """What a step changes. The arrays of the first three fields are padded to a capacity."""
+
+    gaussians: Gaussians
+    opt_state: Any
+    stats: DefaultStats | None = None
+    grids: Array | None = None
+    grids_opt_state: Any = None
+
+
+class Metrics(NamedTuple):
+    loss: Array
+    rgb: Array
+    required_intersections: Array
+    overflow: Array
+
+
+def make_strategy(cfg: Config) -> DefaultStrategy | MCMCStrategy:
+    if cfg.strategy == "mcmc":
+        return MCMCStrategy(cap_max=cfg.cap_max)
+    return DefaultStrategy(
+        absgrad=cfg.absgrad,
+        # Sums of absolute gradients are larger.
+        grow_grad2d=0.0006 if cfg.absgrad else 0.0002,
+        # As in gsplat and the official 2DGS code.
+        prune_opa=0.05 if cfg.method == "2dgs" else 0.005,
+    )
+
+
+def make_optimizer(cfg: Config, scene_scale: float) -> optax.GradientTransformationExtraArgs:
+    """Adam for the visible Gaussians, with a learning rate for each kind of parameter."""
+    return selective_adam(
+        Gaussians(
+            means=means_learning_rate(cfg, scene_scale),
+            quats=cfg.quats_lr,
+            log_scales=cfg.scales_lr,
+            logit_opacities=cfg.opacities_lr,
+            sh0=cfg.sh0_lr,
+            shN=cfg.shN_lr,
+        )
+    )
+
+
+def means_learning_rate(cfg: Config, scene_scale: float) -> optax.Schedule:
+    decay = cfg.means_lr_final / cfg.means_lr
+    return optax.exponential_decay(cfg.means_lr * scene_scale, max(cfg.max_steps, 1), decay)
+
+
+def render_config(cfg: Config, cameras: Cameras, sh_degree: int, **settings) -> RenderConfig:
     # Lens distortion and rolling shutters need 3DGUT.
     method = cfg.method if cameras.is_plain_pinhole else "3dgut"
     return RenderConfig(
@@ -247,340 +349,221 @@ def _render_config(cfg: Config, cameras: Cameras, sh_degree: int, **settings) ->
     )
 
 
+def make_train_step(cfg: Config, strategy: DefaultStrategy | MCMCStrategy, scene_scale: float):
+    """Compiled function for one step. ``config`` selects what it renders."""
+    optimizer = make_optimizer(cfg, scene_scale)
+    grids_optimizer = optax.adam(2e-3)
+
+    def loss_fn(gaussians, grids, means2d_perturbation, view, n, config):
+        out = render(gaussians, view.cameras, config, means2d_perturbation=means2d_perturbation)
+        rgb, target, loss = out.rgb, view.rgb, 0.0
+        if grids is not None:
+            rgb = apply_bilateral_grid(grids, rgb, jnp.asarray(view.index)[None])
+            loss = cfg.bilateral_grid_tv_weight * total_variation_loss(grids)
+        if view.mask is not None:
+            rgb = jnp.where(view.mask[..., None], rgb, 0.0)
+            target = jnp.where(view.mask[..., None], target, 0.0)
+        loss += fused_l1_ssim_loss(rgb, target, ssim_lambda=cfg.ssim_lambda)
+        if config.normals:
+            # Only alpha is a constant. The gradient also flows through the normals of the depth.
+            normals = ops.depth_to_normals(out.depth, view.cameras)
+            normals = normals * jax.lax.stop_gradient(out.alpha)
+            loss += cfg.normal_lambda * jnp.mean(1.0 - jnp.sum(out.normals * normals, axis=-1))
+        if config.distortion:
+            loss += cfg.dist_lambda * jnp.mean(out.distortion)
+        # Means over the Gaussians. The padding adds almost nothing to the sums.
+        if cfg.opacity_reg > 0.0:
+            loss += cfg.opacity_reg * jnp.sum(gaussians.opacities) / n
+        if cfg.scale_reg > 0.0:
+            loss += cfg.scale_reg * jnp.sum(gaussians.scales) / (3 * n)
+        return loss, (rgb, out)
+
+    @functools.partial(jax.jit, static_argnames="config", donate_argnames="state")
+    def train_step(
+        state: State, view: View, n: int, step: int, key: Array, *, config: RenderConfig
+    ) -> tuple[State, Metrics]:
+        gaussians, opt_state, stats, grids, grids_opt_state = state
+        perturbation = jnp.zeros((1, gaussians.num_gaussians, 2))
+        (loss, (rgb, out)), grads = jax.value_and_grad(loss_fn, argnums=(0, 1, 2), has_aux=True)(
+            gaussians, grids, perturbation, view, n, config
+        )
+
+        radii = out.info.radii
+        updates, opt_state = optimizer.update(
+            grads[0], opt_state, visibility=jnp.all(radii[0] > 0, axis=-1)
+        )
+        gaussians = optax.apply_updates(gaussians, updates)
+        if isinstance(strategy, MCMCStrategy):
+            means_lr = means_learning_rate(cfg, scene_scale)(step)
+            gaussians = strategy.add_noise(step, gaussians, key, means_lr)
+        else:
+            size = {"width": view.cameras.width, "height": view.cameras.height}
+            stats = strategy.accumulate(stats, grads[2], radii, **size)
+        if grids is not None:
+            updates, grids_opt_state = grids_optimizer.update(grads[1], grids_opt_state)
+            grids = optax.apply_updates(grids, updates)
+
+        # Without enough memory for the (tile, Gaussian) pairs, the image is incomplete. Keep the
+        # old state then, so that the step can be repeated.
+        new_state = jax.tree.map(
+            lambda new, old: jnp.where(out.overflow, old, new),
+            State(gaussians, opt_state, stats, grids, grids_opt_state),
+            state,
+        )
+        return new_state, Metrics(loss, rgb, out.required_intersections, out.overflow)
+
+    def init(gaussians: Gaussians, num_views: int) -> State:
+        """The state of the first step, without padding."""
+        state = State(gaussians, optimizer.init(gaussians))
+        if isinstance(strategy, DefaultStrategy):
+            state = state._replace(stats=strategy.init(gaussians))
+        if cfg.use_bilateral_grid:
+            grids = BilateralGrid(num_views).grids.get_value()
+            state = state._replace(grids=grids, grids_opt_state=grids_optimizer.init(grids))
+        return state
+
+    return init, train_step
+
+
+def padded(state: State) -> State:
+    """``state`` with invisible Gaussians up to a capacity that many numbers of them share."""
+    gaussians, *others = state[:3]
+    capacity = bucket_capacity(gaussians.num_gaussians)
+    gaussians, others = pad(gaussians, others, capacity)
+    return State(gaussians, *others, *state[3:])
+
+
+def refine(state: State, n: int, step: int, strategy, key: Array, scene_scale: float) -> State:
+    """Densify and prune the ``n`` Gaussians between two steps."""
+    gaussians, opt_state, stats = unpad(state[:3], n)
+    if isinstance(strategy, MCMCStrategy):
+        gaussians, opt_state, _ = strategy.refine(step, gaussians, opt_state, key)
+    else:
+        gaussians, opt_state, stats, _ = strategy.refine(
+            step, gaussians, opt_state, stats, key, scene_scale=scene_scale
+        )
+    return State(gaussians, opt_state, stats, *state[3:])
+
+
+def save_checkpoint(path: Path, state: State, n: int, **settings: Any) -> None:
+    """Write the state and the settings that a continued training has to share."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arrays = serialization.to_state_dict(State(*unpad(state[:3], n), *jax.device_get(state[3:])))
+    path.write_bytes(serialization.msgpack_serialize({"state": arrays, **settings}))
+
+
+def load_checkpoint(path: Path, **settings: Any) -> dict[str, Any]:
+    saved = serialization.msgpack_restore(path.read_bytes())
+    for name, value in settings.items():
+        if saved[name] != value:
+            raise ValueError(f"{path} was trained with {name}={saved[name]!r}, not {value!r}")
+    return saved
+
+
 def run_training(cfg: Config) -> dict[str, float]:
     if cfg.deterministic and cfg.use_bilateral_grid:
         # The bilateral grid's backward scatter-adds every pixel's gradient into its cells.
         raise ValueError("--deterministic does not support --use_bilateral_grid")
-    (
-        views,
-        val_frames,
-        colmap_trainset,
-        colmap_cameras,
-        ncore_trainset,
-        ncore_cam_data,
-        init_pts,
-        init_rgb,
-        scene_scale,
-    ) = _load_dataset(cfg)
-    if ncore_trainset is not None:
-        num_views = len(ncore_trainset)
-    elif colmap_trainset is not None:
-        num_views = len(colmap_trainset)
-    else:
-        assert views is not None
-        num_views = len(views)
-    scene = create_splats_from_points(
-        init_pts,
-        init_rgb,
-        sh_degree=cfg.sh_degree,
-        init_opacity=cfg.init_opacity,
-        init_scale=cfg.init_scale,
-    )
-
-    lr_map = {
-        "means": cfg.means_lr * scene_scale,
-        "scales": cfg.scales_lr,
-        "quats": cfg.quats_lr,
-        "opacities": cfg.opacities_lr,
-        "sh0": cfg.sh0_lr,
-        "shN": cfg.shN_lr,
-    }
-    optimizers = {
-        name: SelectiveAdam([param], lr=lr_map[name], eps=1e-15)
-        for name, param in scene.splats.items()
-    }
-    strategy = (
-        MCMCStrategy(cap_max=cfg.cap_max, verbose=False)
-        if cfg.strategy == "mcmc"
-        else DefaultStrategy(
-            absgrad=cfg.absgrad, grow_grad2d=0.0006 if cfg.absgrad else 0.0002, verbose=False
-        )
-    )
-    strategy.check_sanity(scene.splats, optimizers)
-    strategy_state = (
-        strategy.initialize_state()
-        if isinstance(strategy, MCMCStrategy)
-        else strategy.initialize_state(scene_scale=scene_scale)
-    )
-
-    bil_grids = BilateralGrid(num_views=num_views) if cfg.use_bilateral_grid else None
-    bil_opt = nnx.Optimizer(bil_grids, optax.adam(2e-3), wrt=nnx.Param) if bil_grids else None
-    bil_graphdef = nnx.graphdef(bil_grids) if bil_grids is not None else None
-
+    dataset = load_dataset(cfg)
     normalize = cfg.ncore_normalize_world_space if cfg.data_type == "ncore" else cfg.normalize
-    start_step = 0
-    if cfg.resume_from is not None:
-        loaded = load_orbax_checkpoint(cfg.resume_from)
-        saved_strategy = loaded["metadata"].get("strategy")
-        if saved_strategy is not None and saved_strategy != cfg.strategy:
-            raise ValueError(
-                f"Checkpoint strategy {saved_strategy!r} does not match {cfg.strategy!r}"
-            )
-        saved_normalize = loaded["metadata"].get("normalize")
-        if saved_normalize is not None and saved_normalize != normalize:
-            raise ValueError(
-                f"The checkpoint was trained with normalize={saved_normalize}, this run has "
-                f"normalize={normalize}, so its cameras are in another coordinate frame"
-            )
-        for name, arr in loaded["splats"].items():
-            if name in scene.splats:
-                scene.splats[name].set_value(jnp.asarray(arr, dtype=jnp.float32))
-        scene.resize_trivial_topology(loaded["num_gaussians"])
-        for name, opt in optimizers.items():
-            if name in loaded["opt_lrs"]:
-                opt.param_groups[0]["lr"] = float(loaded["opt_lrs"][name])
-            if name in loaded["opt_exp_avg"] and name in scene.splats:
-                p = opt.param_groups[0]["params"][0]
-                opt.state[opt._param_key(p)] = {
-                    "step": jnp.float32(loaded["opt_steps"].get(name, loaded["step"] + 1)),
-                    "exp_avg": jnp.asarray(loaded["opt_exp_avg"][name], dtype=jnp.float32),
-                    "exp_avg_sq": jnp.asarray(loaded["opt_exp_avg_sq"][name], dtype=jnp.float32),
-                }
-        if loaded.get("strategy_state"):
-            strategy_state.update(loaded["strategy_state"])
-        # The learning rate of the positions goes on with the same scale as the strategy.
-        scene_scale = loaded["metadata"].get(
-            "scene_scale", strategy_state.get("scene_scale", scene_scale)
-        )
-        start_step = int(loaded["step"]) + 1
-        aux_loaded = loaded.get("aux") or {}
-        if bil_grids is not None and "bilateral_grid" in aux_loaded:
-            grid_state = aux_loaded["bilateral_grid"]
-            bil_grids.grids.set_value(jnp.asarray(grid_state["params"]["grids"], dtype=jnp.float32))
-            if bil_opt is not None and "opt_leaves" in grid_state:
-                nnx.update(
-                    bil_opt, _restore_optax_adam_state(nnx.state(bil_opt), grid_state["opt_leaves"])
-                )
-        print(
-            f"Resumed Orbax checkpoint from {cfg.resume_from} "
-            f"(start_step={start_step}, N={scene.num_gaussians()})"
-        )
+    shared = {"method": cfg.method, "strategy": cfg.strategy, "normalize": normalize}
+    saved = None if cfg.resume_from is None else load_checkpoint(cfg.resume_from, **shared)
 
-    u8_to_f32 = make_u8_to_f32_transfer() if (colmap_trainset is not None or val_frames) else None
-    colmap_iter = None
-    if colmap_trainset is not None and cfg.max_steps > start_step:
-        colmap_loader = colmap_trainset.to_grain_dataloader(
-            shuffle=True,
-            seed=cfg.seed,
-            steps=cfg.max_steps,
-            start_step=start_step,
-            cache_images=cfg.cache_images,
-            pin_memory=True,
-            worker_count=cfg.num_workers,
-            include_metadata=False,
-        )
-        colmap_iter = iter(colmap_loader)
-        colmap_iter.start_prefetch()
-        colmap_items = prefetch_to_device(colmap_iter)
+    # A continued training keeps its learning rates.
+    scene_scale = dataset.scene_scale if saved is None else saved["scene_scale"]
+    strategy = make_strategy(cfg)
+    init, train_step = make_train_step(cfg, strategy, scene_scale)
+    gaussians = Gaussians.from_points(
+        dataset.points,
+        dataset.colors,
+        sh_degree=cfg.sh_degree,
+        opacity=cfg.init_opacity,
+        scale=cfg.init_scale,
+    )
+    state, start = init(gaussians, dataset.num_views), 0
+    if saved is not None:
+        state, start = serialization.from_state_dict(state, saved["state"]), saved["step"]
+        print(f"Resumed from {cfg.resume_from} (step {start}, N={state.gaussians.num_gaussians})")
+    n = state.gaussians.num_gaussians
+    state = padded(state)
 
-    t0 = time.perf_counter()
-    last_loss = 0.0
-    last_psnr = 0.0
-    last_ssim = 0.0
-    completed_loader = False
+    key = jax.random.key(cfg.seed)
     max_intersections = None
-
-    @partial(jax.jit, static_argnames=("config",))
-    def _value_and_grad(
-        gaussians, perturbation, grids, cameras, target_rgb, view, mask, *, config: RenderConfig
-    ):
-        def _loss_fn(gaussians, perturbation, grids):
-            out = render(gaussians, cameras, config, means2d_perturbation=perturbation)
-            pred, target = out.rgb, target_rgb
-            loss = jnp.zeros((), dtype=jnp.float32)
-            if grids is not None:
-                grid = nnx.merge(bil_graphdef, grids)
-                pred = grid(pred, view)
-                loss = cfg.bilateral_grid_tv_weight * grid.tv_loss()
-            if mask is not None:
-                pred = jnp.where(mask[..., None], pred, 0.0)
-                target = jnp.where(mask[..., None], target, 0.0)
-            loss = loss + fused_l1_ssim_loss(pred, target, ssim_lambda=cfg.ssim_lambda)
-            if cfg.opacity_reg > 0.0:
-                loss = loss + cfg.opacity_reg * opacity_reg_loss(gaussians.logit_opacities)
-            if cfg.scale_reg > 0.0:
-                loss = loss + cfg.scale_reg * scale_reg_loss(gaussians.log_scales)
-            return loss, (pred, out.info.radii, (out.required_intersections, out.overflow))
-
-        return jax.value_and_grad(_loss_fn, argnums=(0, 1, 2), has_aux=True)(
-            gaussians, perturbation, grids
-        )
-
-    try:
-        for step in range(start_step, cfg.max_steps):
-            if cfg.means_lr_final is not None:
-                optimizers["means"].param_groups[0]["lr"] = exponential_lr_decay(
-                    step,
-                    cfg.means_lr * scene_scale,
-                    cfg.means_lr_final * scene_scale,
-                    cfg.max_steps,
-                )
-
-            if ncore_trainset is not None:
-                assert ncore_cam_data is not None
-                view_idx = step % num_views
-                sample = ncore_trainset[view_idx]
-                cameras = ncore_cam_data[sample["camera_idx"]].replace(
-                    viewmats=jnp.asarray(sample["viewmat"][None], dtype=jnp.float32)
-                )
-                if cameras.shutter != ShutterType.GLOBAL:
-                    end = jnp.asarray(sample["viewmat_end"][None], dtype=jnp.float32)
-                    cameras = cameras.replace(viewmats_end=end)
-                target_rgb = jnp.asarray(sample["image"][None], dtype=jnp.float32)
-                mask = jnp.asarray(sample["mask"][None], dtype=bool) if "mask" in sample else None
-            elif colmap_iter is not None:
-                assert colmap_cameras is not None and u8_to_f32 is not None
-                view_idx, rgb_u8 = next(colmap_items)
-                cameras, mask = colmap_cameras[int(view_idx)]
-                target_rgb = u8_to_f32(rgb_u8)
-            else:
-                assert views is not None
-                view_idx = step % num_views
-                cameras, target_rgb, mask = views[view_idx]
-
-            n = scene.num_gaussians()
-            sh_degree = min(step // max(cfg.sh_degree_interval, 1), cfg.sh_degree)
-            gaussians = _gaussians(scene.splats)
-            perturbation = jnp.zeros((1, n, 2), dtype=jnp.float32)
+    result = {"loss": 0.0, "psnr": 0.0, "ssim": 0.0}
+    t0 = time.perf_counter()
+    with contextlib.closing(dataset.views(start)) as views:
+        for step, view in zip(range(start, cfg.max_steps), views, strict=False):
+            noise_key, refine_key = jax.random.split(jax.random.fold_in(key, step))
             overflow = True
             while overflow:
-                config = _render_config(
+                has_normals = cfg.method == "2dgs" and step > cfg.normal_start_iter
+                config = render_config(
                     cfg,
-                    cameras,
-                    sh_degree,
+                    view.cameras,
+                    min(step // max(cfg.sh_degree_interval, 1), cfg.sh_degree),
+                    depth="expected" if has_normals else None,
+                    normals=has_normals,
+                    distortion=cfg.method == "2dgs" and step > cfg.dist_start_iter,
                     absgrad=cfg.absgrad,
                     deterministic=cfg.deterministic,
                     max_intersections=max_intersections,
                     info=True,
                 )
-                (loss, (pred, radii, pairs)), (grads, m2d_grad, b_grads) = _value_and_grad(
-                    gaussians,
-                    perturbation,
-                    None if bil_grids is None else nnx.state(bil_grids, nnx.Param),
-                    cameras,
-                    target_rgb,
-                    jnp.array([view_idx], dtype=jnp.int32),
-                    mask,
-                    config=config,
-                )
-                required, overflow = (int(value) for value in jax.device_get(pairs))
+                state, metrics = train_step(state, view, n, step, noise_key, config=config)
+                overflow = bool(metrics.overflow)
                 if overflow:
                     # A compiled function has a fixed capacity for the (tile, Gaussian) pairs.
+                    required = int(metrics.required_intersections)
                     max_intersections = 1 << (required - 1).bit_length()
-            info: dict[str, Any] = {
-                "radii": radii,
-                "width": cameras.width,
-                "height": cameras.height,
-                "n_cameras": 1,
-                "means2d": perturbation,
-                "means2d_absgrad" if cfg.absgrad else "means2d_grad": m2d_grad,
-            }
 
-            strategy.step_pre_backward(scene.splats, optimizers, strategy_state, step, info)
+            resets = isinstance(strategy, DefaultStrategy) and strategy.resets_at(step)
+            if resets or strategy.refines_at(step):
+                state = refine(state, n, step, strategy, refine_key, scene_scale)
+                n = state.gaussians.num_gaussians
+                state = padded(state)
 
-            vis = jnp.any(jnp.all(radii > 0, axis=-1), axis=0)
-            for name, opt in optimizers.items():
-                opt.step(visibility=vis, grads=getattr(grads, _FIELDS[name]))
-
-            if bil_opt is not None and b_grads is not None:
-                bil_opt.update(bil_grids, b_grads)
-
-            if isinstance(strategy, MCMCStrategy):
-                strategy.step_post_backward(
-                    scene.splats,
-                    optimizers,
-                    strategy_state,
-                    step,
-                    info,
-                    lr=optimizers["means"].param_groups[0]["lr"],
-                    scene=scene,
-                )
-            else:
-                strategy.step_post_backward(
-                    scene.splats, optimizers, strategy_state, step, info, scene=scene
-                )
-            if scene.num_gaussians() != n:
-                _value_and_grad.clear_cache()  # each number of Gaussians compiles its own function
-
-            last_loss = float(loss)
-            if (
-                (step + 1) % max(cfg.log_every, 1) == 0
-                or step == start_step
-                or step == cfg.max_steps - 1
-            ):
-                pred_clip = jnp.clip(pred, 0.0, 1.0)
-                mse = float(jnp.mean((pred_clip - target_rgb) ** 2))
-                last_psnr = -10.0 * math.log10(max(mse, 1e-10))
-                last_ssim = float(ssim(pred_clip, target_rgb))
+            is_last = step + 1 == cfg.max_steps
+            if (step + 1) % max(cfg.log_every, 1) == 0 or step == start or is_last:
+                rgb = jnp.clip(metrics.rgb, 0.0, 1.0)
+                result = {
+                    "loss": float(metrics.loss),
+                    "psnr": float(psnr(rgb, view.rgb)),
+                    "ssim": float(ssim(rgb, view.rgb)),
+                }
                 print(
-                    f"Step {step + 1:5d}/{cfg.max_steps} | N={scene.num_gaussians():7d} | "
-                    f"Loss={last_loss:.4f} | PSNR={last_psnr:.2f} dB | SSIM={last_ssim:.4f}"
+                    f"Step {step + 1:5d}/{cfg.max_steps} | N={n:7d} | Loss={result['loss']:.4f} | "
+                    f"PSNR={result['psnr']:.2f} dB | SSIM={result['ssim']:.4f}"
                 )
-            if cfg.checkpoint_dir is not None and step + 1 in (*cfg.save_steps, cfg.max_steps):
-                save_orbax_checkpoint(
-                    cfg.checkpoint_dir / f"step_{step + 1:06d}",
-                    splats=scene.splats,
-                    step=step,
-                    optimizers=optimizers,
-                    strategy_state=strategy_state,
-                    aux_state=(
-                        {
-                            "bilateral_grid": {
-                                "params": {"grids": bil_grids.grids.get_value()},
-                                "opt_state": nnx.state(bil_opt),
-                            }
-                        }
-                        if bil_grids is not None and bil_opt is not None
-                        else None
-                    ),
-                    metadata={
-                        "sh_degree": cfg.sh_degree,
-                        "strategy": cfg.strategy,
-                        "normalize": normalize,
-                        "scene_scale": scene_scale,
-                    },
+            if cfg.checkpoint_dir is not None and (step + 1 in cfg.save_steps or is_last):
+                save_checkpoint(
+                    cfg.checkpoint_dir / f"step_{step + 1:06d}.msgpack",
+                    state,
+                    n,
+                    step=step + 1,
+                    scene_scale=scene_scale,
+                    **shared,
                 )
-        if colmap_iter is not None:
-            # Exhaust StopIteration so Grain's multiprocessing iterator shuts down cleanly.
-            next(colmap_iter, None)
-        completed_loader = True
-    finally:
-        if not completed_loader:
-            close_dataloader_iterator(colmap_iter)
-
     elapsed = time.perf_counter() - t0
-    if cfg.save_ply or cfg.compress_png:
-        cfg.result_dir.mkdir(parents=True, exist_ok=True)
-        if cfg.save_ply:
-            save(cfg.result_dir / "splats.ply", _gaussians(scene.splats))
-        if cfg.compress_png:
-            save_png(cfg.result_dir / "compressed", _gaussians(scene.splats))
 
-    result: dict[str, float] = {
-        "loss": last_loss,
-        "psnr": last_psnr,
-        "ssim": last_ssim,
-        "num_gaussians": float(scene.num_gaussians()),
-    }
-
-    if val_frames:
-        assert u8_to_f32 is not None
-        val_psnrs: list[float] = []
-        gaussians = _gaussians(scene.splats)
-        for f in val_frames:
-            cameras, tgt = f.camera.to_cameras(), u8_to_f32(f.load_rgb())
-            out = render(gaussians, cameras, _render_config(cfg, cameras, cfg.sh_degree))
-            mse_v = float(jnp.mean((jnp.clip(out.rgb, 0.0, 1.0) - tgt) ** 2))
-            val_psnrs.append(-10.0 * math.log10(max(mse_v, 1e-10)))
-        result["val_psnr"] = float(np.mean(val_psnrs))
-        print(f"Val ({len(val_frames)} views) | PSNR={result['val_psnr']:.2f} dB")
-
-    print(f"Done in {elapsed:.2f}s | Final N={scene.num_gaussians()} | PSNR={last_psnr:.2f} dB")
+    result["num_gaussians"] = float(n)
+    if dataset.val_frames:
+        errors = []
+        for frame in dataset.val_frames:
+            cameras = frame.camera.to_cameras()
+            out = render(state.gaussians, cameras, render_config(cfg, cameras, cfg.sh_degree))
+            errors.append(float(psnr(jnp.clip(out.rgb, 0.0, 1.0), frame.load_image()[None])))
+        result["val_psnr"] = float(np.mean(errors))
+        print(f"Val ({len(errors)} views) | PSNR={result['val_psnr']:.2f} dB")
+    if cfg.save_ply:
+        save(cfg.result_dir / "splats.ply", unpad(state.gaussians, n))
+    if cfg.compress_png:
+        save_png(cfg.result_dir / "compressed", unpad(state.gaussians, n))
+    print(f"Done in {elapsed:.2f}s | Final N={n} | PSNR={result['psnr']:.2f} dB")
     return result
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="3DGS / 3DGUT trainer in JAX + Flax NNX.")
+    parser = argparse.ArgumentParser(description="A training loop for 3DGS, 2DGS and 3DGUT.")
     parser.add_argument("--data_type", choices=["colmap", "ncore"], default="colmap")
     parser.add_argument("--data_dir", type=Path, default=None)
     parser.add_argument("--images", type=str, default="images")
@@ -605,7 +588,9 @@ def main() -> None:
         help="Steps after which to save a checkpoint to --checkpoint_dir, in addition to the "
         "last step (default: 7000)",
     )
-    parser.add_argument("--resume_from", type=Path, default=None)
+    parser.add_argument(
+        "--resume_from", type=Path, default=None, help="Checkpoint file of an earlier training"
+    )
     parser.add_argument("--max_steps", type=int, default=200)
     parser.add_argument("--sh_degree", type=int, default=3)
     parser.add_argument(
@@ -632,6 +617,18 @@ def main() -> None:
         "--scale_reg", type=float, default=0.0, help="Default: 0, with --strategy mcmc 0.01"
     )
     parser.add_argument(
+        "--normal_start_iter",
+        type=int,
+        default=7000,
+        help="Step after which --method 2dgs uses the normal consistency loss (default: 7000)",
+    )
+    parser.add_argument(
+        "--dist_start_iter",
+        type=int,
+        default=3000,
+        help="Step after which --method 2dgs uses the depth distortion loss (default: 3000)",
+    )
+    parser.add_argument(
         "--cap_max",
         type=int,
         default=1_000_000,
@@ -641,9 +638,9 @@ def main() -> None:
     parser.add_argument("--antialiased", action="store_true")
     parser.add_argument(
         "--method",
-        choices=["3dgs", "3dgut"],
+        choices=["3dgs", "2dgs", "3dgut"],
         default="3dgs",
-        help="NCore cameras with lens distortion or a rolling shutter always use 3dgut",
+        help="Cameras with lens distortion or a rolling shutter always use 3dgut",
     )
     parser.add_argument(
         "--deterministic",
@@ -673,9 +670,8 @@ def main() -> None:
         # The settings of 3DGS-MCMC. Options given on the command line take precedence.
         parser.set_defaults(init_opacity=0.5, init_scale=0.1, opacity_reg=0.01, scale_reg=0.01)
         args = parser.parse_args()
-    cfg_kwargs = vars(args)
-    cfg_kwargs["cache_images"] = parse_cache_images_arg(cfg_kwargs["cache_images"])
-    run_training(Config(**cfg_kwargs))
+    args.cache_images = parse_cache_images_arg(args.cache_images)
+    run_training(Config(**vars(args)))
 
 
 if __name__ == "__main__":

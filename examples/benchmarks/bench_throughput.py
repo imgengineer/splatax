@@ -3,7 +3,7 @@
 
 """Reproducible GPU/CPU throughput benchmark suite for splatax.
 
-Reproduces the README microbenchmarks, end-to-end ``Trainer`` step latencies,
+Reproduces the README microbenchmarks, the latencies of complete training steps,
 and zero-unpack compressed inference FPS (``none`` / ``32b`` / ``16b``,
 ``tile_size=16`` and HiGS two-level ``tile_size=8``), outputting both Markdown
 tables and optional JSON reports.
@@ -35,10 +35,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from splatax import ActivatedGaussians, Cameras, RenderConfig, inference, ops
+from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, inference, ops
 from splatax._src.backend import cute_available, pallas_available
+from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.losses import fused_l1_ssim_loss
-from splatax.train import TrainConfig, Trainer, create_splats_from_points
+from splatax.train import Batch, TrainConfig, create_state, train_step
 
 
 @contextlib.contextmanager
@@ -214,24 +215,21 @@ def bench_trainer(
         cols = jnp.clip(gaussians.sh0[:, 0], 0.0, 1.0)
         for backend in backends:
             with _use_backend(backend):
-                scene = create_splats_from_points(gaussians.means, cols, sh_degree=3)
                 cfg = TrainConfig(
-                    mode=mode,  # type: ignore[arg-type]
-                    strategy=strat,  # type: ignore[arg-type]
-                    sh_degree=3,
+                    method=mode,  # type: ignore[arg-type]
+                    strategy=MCMCStrategy() if strat == "mcmc" else DefaultStrategy(),
                     max_steps=5000,
-                    use_bucketing=True,
                 )
-                tr = Trainer(scene, cfg)
-                # Steady-state SH3 step (avoid refine cadence)
-                step_idx = 3001
-                stats = _time_fn(
-                    lambda: tr.train_step(
-                        step_idx, cameras.viewmats, cameras.Ks, target, sync_loss=True
-                    )["loss"],
-                    warmup=warmup,
-                    iters=iters,
-                )
+                state = create_state(Gaussians.from_points(gaussians.means, cols), cfg)
+                batch = Batch(cameras, target)
+
+                def step(batch: Batch = batch) -> jax.Array:
+                    nonlocal state
+                    # Repeat one step that uses all SH degrees and does not densify.
+                    state, metrics = train_step(state.replace(step=3001), batch)
+                    return metrics.loss
+
+                stats = _time_fn(step, warmup=warmup, iters=iters)
                 med = stats["median_ms"]
                 rows.append(
                     {

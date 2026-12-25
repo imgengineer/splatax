@@ -34,9 +34,16 @@ import jax.numpy as jnp
 import numpy as np
 from PIL import Image
 
-from splatax import ActivatedGaussians, Cameras, render
+from splatax import ActivatedGaussians, Cameras, Gaussians, render
 from splatax.data import ColmapDataset, ColmapParser
-from splatax.train import TrainConfig, Trainer, create_splats_from_points, train
+from splatax.densify import DefaultStrategy, MCMCStrategy
+from splatax.train import (
+    TrainConfig,
+    create_state,
+    evaluate,
+    load_checkpoint,
+    train_and_evaluate,
+)
 
 INDOOR_360_SCENES = {"bonsai", "counter", "kitchen", "room"}
 DEFAULT_360_SCENES = ["garden", "bicycle", "stump", "bonsai", "counter", "kitchen", "room"]
@@ -217,8 +224,8 @@ def run_scene_benchmark(
         max_steps=steps,
         sh_degree=sh_degree,
         sh_degree_interval=max(1, min(1000, steps // 3)),
-        mode=mode,
-        strategy=strategy,
+        method=mode,
+        strategy=MCMCStrategy() if strategy == "mcmc" else DefaultStrategy(),
         means_lr_final=means_lr_final,
         pose_opt=pose_opt,
         post_processing=post_processing,
@@ -231,18 +238,17 @@ def run_scene_benchmark(
     final_ckpt = ckpt_dir / f"step_{steps:06d}"
     t0 = time.perf_counter()
     if eval_only:
-        scene = create_splats_from_points(points, colors, sh_degree=cfg.sh_degree)
-        trainer = Trainer(
-            scene,
+        state = create_state(
+            Gaussians.from_points(points, colors, sh_degree=cfg.sh_degree),
             cfg,
-            scene_scale=max(parser.scene_scale, 1.0),
             num_views=len(train_frames),
             num_cameras=parser.num_cameras,
         )
-        trainer.load_checkpoint(final_ckpt)
+        state = load_checkpoint(final_ckpt, state)
+        metrics = evaluate(state, val_frames)
         train_sec = 0.0
     else:
-        trainer = train(
+        _, evaluations = train_and_evaluate(
             train_frames,
             points,
             colors,
@@ -253,13 +259,9 @@ def run_scene_benchmark(
             eval_steps=(steps,),
             log_every=max(steps // 4, 1),
         )
+        metrics = evaluations[steps]
         train_sec = time.perf_counter() - t0
 
-    metrics = (
-        trainer.last_eval_metrics
-        if trainer.last_eval_metrics is not None
-        else trainer.evaluate(val_frames)
-    )
     summary: dict[str, Any] = {
         "scene": scene_name,
         "mode": mode,
@@ -323,7 +325,7 @@ def main(argv: list[str] | None = None) -> list[dict[str, Any]]:
     )
     parser.add_argument("--depth-loss", action="store_true")
     parser.add_argument("--eval-color-correct", action="store_true")
-    parser.add_argument("--use-bucketing", action="store_true")
+    parser.add_argument("--use-bucketing", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)

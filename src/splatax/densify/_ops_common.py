@@ -1,21 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared host/device array, PRNG, bucket gather, Morton, and prune helpers for strategies."""
+"""Changes of the set of Gaussians, and helpers of the strategies."""
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, MutableMapping
-from typing import Any
+from typing import Any, NamedTuple, TypeVar
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import nnx
 from jax import Array
 
-from .._src.params import _unwrap_array as _unwrap
+from ..gaussians import Gaussians
+
+_Params = TypeVar("_Params")
 
 
 @jax.jit
@@ -27,6 +27,17 @@ def _split_rng_key_jit(cur: Array) -> tuple[Array, Array]:
 @jax.jit
 def _rng_key_to_u32x2_jit(key: Array) -> Array:
     return jax.random.bits(key, (2,), dtype=jnp.uint32)
+
+
+class KeySequence:
+    """Hands out one random key after the other. ``key`` is the state of the sequence."""
+
+    def __init__(self, key: Array) -> None:
+        self.key = key
+
+    def next(self) -> Array:
+        self.key, key = _split_rng_key_jit(self.key)
+        return key
 
 
 _TF2X32_ROT = (13, 15, 26, 6, 17, 29, 16, 24)
@@ -68,21 +79,6 @@ def _split_noise_3(k0: Any, k1: Any, parent_idx: Any, child_id: Any, xp: Any) ->
     return xp.stack([m0 * xp.cos(a0), m0 * xp.sin(a0), m1 * xp.cos(a1)], axis=-1)
 
 
-def _next_rng_key(state: MutableMapping[str, Any], key: Array | None = None) -> Array:
-    if key is not None:
-        return key
-    cur = state.get("_rng_key")
-    if cur is None:
-        cur = jax.random.key(0)
-    cur, sub = _split_rng_key_jit(cur)
-    state["_rng_key"] = cur
-    return sub
-
-
-def _key_seed(key: Array) -> int:
-    return int(_rng_key_to_u32x2_jit(key)[0])
-
-
 def _array_device(ref: Any) -> Any | None:
     try:
         devs = ref.devices()
@@ -91,14 +87,6 @@ def _array_device(ref: Any) -> Any | None:
     except Exception:
         pass
     return None
-
-
-def _put_like(arr_np: np.ndarray, ref: Any) -> Array:
-    arr_c = np.ascontiguousarray(arr_np)
-    dev = _array_device(ref)
-    if dev is not None:
-        return jax.device_put(arr_c, dev)
-    return jnp.asarray(arr_c)
 
 
 def _put_on_device(arr_np: np.ndarray, dev: Any | None) -> Array:
@@ -150,120 +138,142 @@ def _np_quat_to_rotmat(quats: np.ndarray) -> np.ndarray:
     return out
 
 
-def _update_param_with_optimizer(
-    param_fn: Callable[[str, np.ndarray], np.ndarray],
-    optimizer_fn: Callable[[str, np.ndarray], np.ndarray],
-    params: MutableMapping[str, Any],
-    optimizers: MutableMapping[str, Any],
-    names: list[str] | None = None,
-) -> None:
-    """Apply host `param_fn` to params and `optimizer_fn` to optimizer moments (zero XLA compiles)."""
-    target_names = list(params.keys()) if names is None else list(names)
-    for name in target_names:
-        old_p = params[name]
-        old_val = _unwrap(old_p)
-        dev = _array_device(old_val)
-        new_np = param_fn(name, np.asarray(old_val))
-        new_val = _put_on_device(new_np, dev)
-
-        if isinstance(old_p, nnx.Variable):
-            old_p.set_value(new_val)
-            new_p = old_p
-        else:
-            params[name] = new_val
-            new_p = new_val
-
-        opt = optimizers.get(name)
-        if opt is None:
-            continue
-        old_key = id(old_p)
-        new_key = id(new_p)
-        if hasattr(opt, "state"):
-            st = opt.state.pop(old_key, None)
-            if st is not None:
-                for k, v in list(st.items()):
-                    if k != "step" and isinstance(v, (jax.Array, np.ndarray)):
-                        v_dev = _array_device(v) if isinstance(v, jax.Array) else dev
-                        st[k] = _put_on_device(optimizer_fn(k, np.asarray(v)), v_dev)
-                opt.state[new_key] = st
-        if hasattr(opt, "param_groups"):
-            for group in opt.param_groups:
-                group["params"] = [new_p]
+def max_logit(opacity: float) -> np.float32:
+    """Logit of an opacity that is kept ``1e-6`` away from 0 and 1."""
+    opacity = max(1e-6, min(1.0 - 1e-6, float(opacity)))
+    return np.float32(np.log(opacity / (1.0 - opacity)))
 
 
-def _is_per_gaussian_state_tensor(k: str, v: Any, expected_n: int | None = None) -> bool:
-    if k.startswith("_") or k in ("binoms", "rng_key"):
-        return False
-    if not isinstance(v, (jax.Array, np.ndarray)) or v.ndim < 1:
-        return False
-    if isinstance(v, jax.Array) and jnp.issubdtype(v.dtype, jax.dtypes.prng_key):
-        return False
-    return not (expected_n is not None and int(v.shape[0]) != expected_n)
+class RowChange(NamedTuple):
+    """New rows of all arrays with one row per Gaussian.
+
+    Attributes:
+        parents: Gaussian that each new row is a copy of.
+        values: New arrays of the fields of :class:`~splatax.Gaussians` that are more than copies.
+        moment_rows: Gaussian whose optimizer moments each new row takes over.
+        new_moments: Rows whose moments start from zero instead.
+    """
+
+    parents: np.ndarray
+    values: dict[str, np.ndarray]
+    moment_rows: np.ndarray
+    new_moments: np.ndarray
 
 
-def _update_state_tensors(
-    state: MutableMapping[str, Any],
-    fn: Callable[[str, np.ndarray], np.ndarray],
-    *,
-    expected_n: int | None = None,
-) -> None:
-    for k, v in list(state.items()):
-        if _is_per_gaussian_state_tensor(k, v, expected_n=expected_n):
-            dev = _array_device(v) if isinstance(v, jax.Array) else None
-            state[k] = _put_on_device(fn(k, np.asarray(v)), dev)
+class PaddedChange(NamedTuple):
+    """:class:`RowChange` of arrays that are padded to a capacity, on the device.
+
+    Attributes:
+        values: New arrays of the parameters that are more than copies.
+        param_rows: Row that each new row is a copy of.
+        moment_rows: Row whose optimizer moments each new row takes over.
+        valid: Rows that hold a Gaussian.
+        keep_moments: Rows whose moments do not start from zero.
+    """
+
+    values: dict[str, Array]
+    param_rows: Array
+    moment_rows: Array
+    valid: Array
+    keep_moments: Array
 
 
-def _np_duplicate_arr(arr: np.ndarray, sel: np.ndarray) -> np.ndarray:
-    n = arr.shape[0]
-    m = sel.shape[0]
-    out = np.empty((n + m, *arr.shape[1:]), dtype=arr.dtype)
-    out[:n] = arr
-    out[n:] = arr[sel]
-    return out
+def _is_gaussians(x: Any) -> bool:
+    return isinstance(x, Gaussians)
 
 
-def _np_append_zeros(arr: np.ndarray, m: int) -> np.ndarray:
-    n = arr.shape[0]
-    out = np.empty((n + m, *arr.shape[1:]), dtype=arr.dtype)
-    out[:n] = arr
-    out[n:] = 0
-    return out
+def find_gaussians(params: Any) -> Gaussians:
+    """The :class:`~splatax.Gaussians` in a pytree of arrays with one row per Gaussian."""
+    found = [x for x in jax.tree.leaves(params, is_leaf=_is_gaussians) if _is_gaussians(x)]
+    if len(found) != 1:
+        raise ValueError(f"The parameters must contain one Gaussians object, got {len(found)}")
+    n = found[0].means.shape[0]
+    for x in jax.tree.leaves(params):
+        if x.shape[:1] != (n,):
+            raise ValueError(f"All parameters need {n} rows, one per Gaussian, got {x.shape}")
+    return found[0]
 
 
-def _np_split_arr(arr: np.ndarray, sel: np.ndarray, rest: np.ndarray) -> np.ndarray:
-    nr = rest.shape[0]
-    ns = sel.shape[0]
-    out = np.empty((nr + 2 * ns, *arr.shape[1:]), dtype=arr.dtype)
-    out[:nr] = arr[rest]
-    picked = arr[sel]
-    out[nr : nr + ns] = picked
-    out[nr + ns :] = picked
-    return out
+def replace_gaussians(params: _Params, **values: Any) -> _Params:
+    """``params`` with new fields of its :class:`~splatax.Gaussians`."""
+    return jax.tree.map(
+        lambda x: x.replace(**values) if _is_gaussians(x) else x, params, is_leaf=_is_gaussians
+    )
 
 
-def _np_split_zeros(arr: np.ndarray, rest: np.ndarray, n_sel: int) -> np.ndarray:
-    nr = rest.shape[0]
-    out = np.empty((nr + 2 * n_sel, *arr.shape[1:]), dtype=arr.dtype)
-    out[:nr] = arr[rest]
-    out[nr:] = 0
-    return out
+def apply_change(params: _Params, opt_state: Any, change: RowChange) -> tuple[_Params, Any]:
+    """Carry out ``change`` with NumPy, which has nothing to compile for each new shape.
+
+    The arrays of ``params`` and those of ``opt_state``, except for scalars, have one row per
+    Gaussian.
+    """
+    n = find_gaussians(params).means.shape[0]
+
+    def copied(x: Array) -> Array:
+        return _put_on_device(np.asarray(x)[change.parents], _array_device(x))
+
+    def changed(x: Any) -> Any:
+        if not _is_gaussians(x):
+            return copied(x)
+        device = _array_device(x.means)
+        copies = jax.tree.map(copied, x.replace(**dict.fromkeys(change.values)))
+        return copies.replace(**{k: _put_on_device(v, device) for k, v in change.values.items()})
+
+    def moments(x: Any) -> Any:
+        if jnp.ndim(x) == 0:
+            return x
+        if x.shape[0] != n:
+            raise ValueError(
+                f"The arrays of opt_state need {n} rows, one per Gaussian, got {x.shape}. Give "
+                "parameters of another kind an optimizer of their own"
+            )
+        rows = np.asarray(x)[change.moment_rows]
+        rows[change.new_moments] = 0
+        return _put_on_device(rows, _array_device(x))
+
+    params = jax.tree.map(changed, params, is_leaf=_is_gaussians)
+    return params, jax.tree.map(moments, opt_state)
 
 
-def _np_zero_at(v: np.ndarray, idxs: np.ndarray) -> np.ndarray:
-    out = v.copy()
-    out[idxs] = 0
-    return out
+def remove(params: _Params, opt_state: Any, mask: Array) -> tuple[_Params, Any, Array]:
+    """Remove the Gaussians where ``mask`` is true.
+
+    Args:
+        params: :class:`~splatax.Gaussians`, or a pytree that contains them and other arrays with
+            one row per Gaussian.
+        opt_state: State of an Optax optimizer of ``params``.
+        mask: Boolean array, ``(N,)``.
+
+    Returns:
+        New parameters, new optimizer state, and the former index of each Gaussian, ``(M,)``.
+    """
+    rows = np.flatnonzero(~np.asarray(mask, dtype=np.bool_))
+    change = RowChange(rows, {}, rows, np.zeros(rows.size, dtype=np.bool_))
+    return (*apply_change(params, opt_state, change), jnp.asarray(rows, dtype=jnp.int32))
 
 
-_PLAN_MIN_ROWS = 65536
+def reset_opacities(params: _Params, opt_state: Any, value: float) -> tuple[_Params, Any]:
+    """Limit the opacities to ``value`` and set their optimizer moments to zero.
 
+    Args:
+        params: :class:`~splatax.Gaussians`, or a pytree that contains them.
+        opt_state: State of an Optax optimizer of ``params``.
+        value: Largest opacity.
 
-def _pad_plan_rows(arr: np.ndarray, fill: float = 0) -> np.ndarray:
-    """Pad a host array along its first axis to a power of two of at least ``_PLAN_MIN_ROWS``."""
-    rows = max(_PLAN_MIN_ROWS, 1 << (arr.shape[0] - 1).bit_length())
-    out = np.full((rows, *arr.shape[1:]), fill, dtype=arr.dtype)
-    out[: arr.shape[0]] = arr
-    return out
+    Returns:
+        New parameters and new optimizer state.
+    """
+    logits = jnp.minimum(find_gaussians(params).logit_opacities, max_logit(value))
+    opt_state = jax.tree.map(
+        lambda x: (
+            x.replace(logit_opacities=jax.tree.map(jnp.zeros_like, x.logit_opacities))
+            if _is_gaussians(x)
+            else x
+        ),
+        opt_state,
+        is_leaf=_is_gaussians,
+    )
+    return replace_gaussians(params, logit_opacities=logits), opt_state
 
 
 def _quat_rotate_vec(quats: Array, vecs: Array) -> Array:
@@ -399,45 +409,3 @@ def _gpu_permute_bucket_array(arr: Array, order: Array) -> Array:
                     )
                 return out
     return _gpu_permute_axis0(arr, order)
-
-
-def remove(
-    params: MutableMapping[str, Any],
-    optimizers: MutableMapping[str, Any],
-    state: MutableMapping[str, Any],
-    mask: Array,
-    scene: Any | None = None,
-) -> None:
-    """Remove Gaussians where boolean `mask` is True."""
-    m_np = np.asarray(mask, dtype=np.bool_)
-    sel_np = np.flatnonzero(~m_np)
-
-    _update_param_with_optimizer(
-        lambda name, p: p[sel_np],
-        lambda k, v: v[sel_np],
-        params,
-        optimizers,
-    )
-    _update_state_tensors(state, lambda k, v: v[sel_np], expected_n=int(m_np.shape[0]))
-    if scene is not None and hasattr(scene, "on_remove"):
-        scene.on_remove(jnp.asarray(m_np, dtype=jnp.bool_))
-
-
-def reset_opa(
-    params: MutableMapping[str, Any],
-    optimizers: MutableMapping[str, Any],
-    state: MutableMapping[str, Any],
-    value: float,
-) -> None:
-    """Clamp opacity logits to <= logit(value) and zero opacity optimizer moments."""
-    del state
-    v_clamped = max(1e-6, min(1.0 - 1e-6, float(value)))
-    max_logit = np.float32(np.log(v_clamped / (1.0 - v_clamped)))
-
-    _update_param_with_optimizer(
-        lambda name, p: np.minimum(p, max_logit),
-        lambda k, v: np.zeros_like(v),
-        params,
-        optimizers,
-        names=["opacities"],
-    )

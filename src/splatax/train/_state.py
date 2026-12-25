@@ -1,0 +1,353 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The state that training steps take and return."""
+
+from __future__ import annotations
+
+import os
+import warnings
+from collections.abc import Mapping
+from typing import Any, NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+from flax import struct
+from jax import Array
+
+from .._src.backend import use_pallas
+from ..densify import DefaultStats, DefaultStrategy, bucket_capacity
+from ..densify._padding import resized, resized_gaussians
+from ..gaussians import Gaussians
+from ..nn._image_modules import PPISP, BilateralGrid, CameraOptModule
+from ..optim._selective_adam import MomentStorage, moment_specs
+from ._config import TrainConfig
+from ._pairs import PairBuffer, empty_record
+
+
+class AuxState(NamedTuple):
+    """Corrections of the training images that are optimized together with the Gaussians.
+
+    Attributes:
+        pose_embeds: Corrections of the camera poses for
+            :func:`splatax.nn.apply_pose_deltas_to_viewmats`, with ``TrainConfig.pose_opt``.
+        pose_opt_state: State of their optimizer.
+        post_params: Parameters for :func:`splatax.nn.apply_bilateral_grid` or
+            :func:`splatax.nn.apply_ppisp`, with ``TrainConfig.post_processing``.
+        post_opt_state: State of their optimizer.
+    """
+
+    pose_embeds: Array | None = None
+    pose_opt_state: Any = None
+    post_params: Any = None
+    post_opt_state: Any = None
+
+
+class TrainState(struct.PyTreeNode):
+    """Model, optimizer and strategy between two training steps.
+
+    An immutable pytree that :func:`create_state` makes and :func:`train_step` maps to the next one.
+    All arrays with one row per Gaussian are padded to the same capacity with
+    ``TrainConfig.use_bucketing``. Only their first ``num_gaussians`` rows are meaningful, which
+    :attr:`gaussians` returns.
+
+    Attributes:
+        step: Number of steps so far.
+        num_gaussians: Number of Gaussians.
+        params: Trained parameters, padded.
+        exp_avg: First moments of Adam, padded.
+        exp_avg_sq: Second moments of Adam, padded.
+        stats: Statistics of :class:`~splatax.densify.DefaultStrategy`, padded. Arrays that are not
+            in use have one element.
+        key: Random key of the strategy.
+        aux: Corrections of the training images.
+        extras: Further arrays with one row per Gaussian, padded with zeros. A new Gaussian gets a
+            copy of the row of the one it comes from.
+        shn_threshold: Second moment up to which the row of ``shN`` is left out, see
+            ``TrainConfig.shn_active_ratio``. Negative if all are in use.
+        sorted_at: Step after which the Gaussians were last sorted along a space-filling curve, or
+            -1. This speeds up the rendering of large scenes.
+        pairs: Memory for the (tile, Gaussian) pairs.
+        config: Settings.
+        scene_scale: Size of the scene, which multiplies the learning rate of the positions and the
+            size thresholds of the strategy.
+    """
+
+    step: int
+    num_gaussians: int
+    params: Gaussians
+    exp_avg: Gaussians
+    exp_avg_sq: Gaussians
+    stats: DefaultStats
+    key: Array
+    aux: AuxState
+    extras: dict[str, Array]
+    shn_threshold: float
+    sorted_at: int
+    pairs: PairBuffer
+    config: TrainConfig = struct.field(pytree_node=False)
+    scene_scale: float = struct.field(pytree_node=False)
+
+    @property
+    def gaussians(self) -> Gaussians:
+        """The trained Gaussians, in new arrays that later training steps leave alone."""
+        device = array_device(self.params.means)
+        return jax.tree.map(
+            lambda x: jax.device_put(resized(np.asarray(x), self.num_gaussians), device),
+            rendered_gaussians(self),
+        )
+
+
+#: Names of the parameters in the compiled step, its kernels and the checkpoints, in the order of
+#: the learning rates, and the fields of :class:`~splatax.Gaussians`.
+FIELDS = {
+    "means": "means",
+    "scales": "log_scales",
+    "quats": "quats",
+    "opacities": "logit_opacities",
+    "sh0": "sh0",
+    "shN": "shN",
+}
+NAMES = tuple(FIELDS)
+
+
+def to_dict(gaussians: Gaussians) -> dict[str, Array]:
+    return {name: getattr(gaussians, field) for name, field in FIELDS.items()}
+
+
+def from_dict(arrays: Mapping[str, Array]) -> Gaussians:
+    return Gaussians(**{field: arrays[name] for name, field in FIELDS.items()})
+
+
+def array_device(x: Array) -> jax.Device:
+    """The device of an array that is not sharded."""
+    return next(iter(x.devices()))
+
+
+def rendered_gaussians(state: TrainState) -> Gaussians:
+    """``state.params`` without the rows of ``shN`` that ``shn_active_ratio`` leaves out."""
+    params = state.params
+    if state.shn_threshold >= 0.0:
+        assert state.exp_avg_sq.shN is not None
+        active = state.exp_avg_sq.shN > jnp.float32(state.shn_threshold)
+        params = params.replace(shN=jnp.where(active, params.shN, jnp.float32(0.0)))
+    return params
+
+
+def training_capacity(config: TrainConfig, n: int, previous: int = 0) -> int:
+    """Number of rows for ``n`` Gaussians. ``previous`` stays while more than half of it is used."""
+    if not config.use_bucketing:
+        return n
+    capacity = bucket_capacity(n, min_size=config.bucket_min_size, step=config.bucket_step)
+    return previous if capacity < previous and n > previous // 2 else capacity
+
+
+def uses_stats(config: TrainConfig, step: int) -> bool:
+    """Whether step ``step`` collects statistics for the strategy."""
+    strategy = config.strategy
+    return isinstance(strategy, DefaultStrategy) and step < strategy.refine_stop_iter
+
+
+def uses_radii(config: TrainConfig, step: int) -> bool:
+    """Whether they include the largest radius of each Gaussian in the images."""
+    strategy = config.strategy
+    return (
+        isinstance(strategy, DefaultStrategy)
+        and strategy.refine_scale2d_stop_iter > 0
+        and uses_stats(config, step)
+    )
+
+
+def empty_stats(
+    config: TrainConfig, step: int, capacity: int, device: jax.Device, num_initial: int
+) -> DefaultStats:
+    """Statistics of no steps, for step ``step``."""
+
+    def zeros(is_used: bool) -> Array:
+        return jnp.zeros(capacity if is_used else 1, dtype=jnp.float32, device=device)
+
+    has_stats = uses_stats(config, step)
+    return DefaultStats(
+        zeros(has_stats), zeros(has_stats), zeros(uses_radii(config, step)), num_initial
+    )
+
+
+def pose_optimizer(learning_rate: float, weight_decay: float) -> optax.GradientTransformation:
+    return optax.adamw(learning_rate, weight_decay=weight_decay, eps=1e-15)
+
+
+def post_optimizer(learning_rate: float) -> optax.GradientTransformation:
+    return optax.adam(learning_rate, eps=1e-15)
+
+
+def post_learning_rate(config: TrainConfig) -> float:
+    is_grid = config.post_processing == "bilateral_grid"
+    return config.bilateral_grid_lr if is_grid else config.ppisp_lr
+
+
+def _initial_aux(config: TrainConfig, num_views: int, num_cameras: int) -> AuxState:
+    pose = post = pose_state = post_state = None
+    if config.pose_opt:
+        pose = CameraOptModule(num_views).embeds.get_value()
+        pose_state = pose_optimizer(config.pose_opt_lr, config.pose_opt_reg).init(pose)
+    if config.post_processing == "bilateral_grid":
+        post = BilateralGrid(num_views, *config.bilateral_grid_shape).grids.get_value()
+    elif config.post_processing == "ppisp":
+        post = PPISP(num_cameras, num_views).param_dict()
+    if post is not None:
+        post_state = post_optimizer(post_learning_rate(config)).init(post)
+    return AuxState(pose, pose_state, post, post_state)
+
+
+def _check_platform(config: TrainConfig) -> None:
+    """Raise or warn if ``config`` asks for something that this computer cannot do."""
+    if config.deterministic:
+        # The bilateral grid, 2DGS and 3DGUT still accumulate gradients with float atomics or
+        # scatter-adds. The depth loss samples the rendered depth bilinearly, whose backward pass
+        # is an XLA scatter-add: reproducible on the CPU or with XLA's deterministic operations.
+        depth_ok = jax.default_backend() == "cpu" or _xla_deterministic_ops_enabled()
+        unsupported = []
+        if config.method != "3dgs":
+            unsupported.append(f"method={config.method!r}")
+        if config.post_processing == "bilateral_grid":
+            unsupported.append("post_processing='bilateral_grid'")
+        if config.depth_loss and not depth_ok:
+            unsupported.append("depth_loss without XLA_FLAGS=--xla_gpu_deterministic_ops=true")
+        if unsupported:
+            raise ValueError(
+                "deterministic=True supports method='3dgs' without post_processing="
+                "'bilateral_grid'; on the GPU, depth_loss also needs "
+                f"XLA_FLAGS=--xla_gpu_deterministic_ops=true; got {', '.join(unsupported)}"
+            )
+    if config.shn_active_ratio < 1.0 and not use_pallas(jnp.float32):
+        warnings.warn(
+            "TrainConfig.shn_active_ratio has no effect: only the Pallas backend can drop "
+            "higher-order SH coefficients during training.",
+            UserWarning,
+            stacklevel=3,
+        )
+    if config.method == "3dgut" and isinstance(config.strategy, DefaultStrategy):
+        warnings.warn(
+            "DefaultStrategy does not add Gaussians with method='3dgut', which has no gradient "
+            "for the projected centers. Use MCMCStrategy.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _xla_deterministic_ops_enabled() -> bool:
+    """Whether ``XLA_FLAGS`` turns on ``--xla_gpu_deterministic_ops`` (the last setting wins).
+
+    XLA reads the variable when JAX initializes its GPU backend, so it must be set before that.
+    """
+    enabled = False
+    for token in os.environ.get("XLA_FLAGS", "").split():
+        name, _, value = token.partition("=")
+        if name == "--xla_gpu_deterministic_ops":
+            enabled = value.lower() in ("", "true", "1")
+    return enabled
+
+
+def create_state(
+    gaussians: Gaussians,
+    config: TrainConfig = TrainConfig(),
+    *,
+    scene_scale: float = 1.0,
+    num_views: int = 1,
+    num_cameras: int = 1,
+    extras: Mapping[str, Array] | None = None,
+) -> TrainState:
+    """State before the first :func:`train_step`.
+
+    Args:
+        gaussians: Initial Gaussians, for example of :meth:`splatax.Gaussians.from_points`. They
+            are copied.
+        config: Settings.
+        scene_scale: Size of the scene, which multiplies the learning rate of the positions and the
+            size thresholds of the strategy. :func:`train_and_evaluate` uses 1.1 times the largest
+            distance of a camera from the mean camera position.
+        num_views: Number of training images, for corrections of each image.
+        num_cameras: Number of cameras that took them, for corrections of each camera.
+        extras: Further arrays with one row per Gaussian that follow the Gaussians through the
+            densification, such as labels.
+    """
+    _check_platform(config)
+    n = gaussians.means.shape[0]
+    if gaussians.means.ndim != 2 or n == 0:
+        raise ValueError(f"Training needs Gaussians of shape (N, 3), got {gaussians.means.shape}")
+    if gaussians.sh0 is None or not config.sh_degree <= gaussians.sh_degree <= 4:
+        raise ValueError(
+            f"TrainConfig.sh_degree={config.sh_degree} needs Gaussians with spherical harmonics "
+            "coefficients of this degree, or of a higher one up to 4"
+        )
+    if gaussians.shN is None:
+        gaussians = gaussians.replace(shN=np.zeros((n, 0, 3), dtype=np.float32))
+    params = jax.tree.map(lambda x: np.asarray(x, dtype=np.float32), gaussians)
+    moments = [
+        jax.tree.map(lambda s: np.zeros(s.shape, s.dtype), specs)
+        for specs in moment_shapes(params, config.shN_moments)
+    ]
+    device = array_device(jnp.asarray(gaussians.means))
+    capacity = training_capacity(config, n)
+    return place_state(
+        TrainState(
+            step=0,
+            num_gaussians=n,
+            params=params,
+            exp_avg=moments[0],
+            exp_avg_sq=moments[1],
+            stats=empty_stats(config, 0, capacity, device, n),
+            # The default seed (42) gives key(0).
+            key=jax.random.key(config.seed ^ 42),
+            aux=_initial_aux(config, max(num_views, 1), max(num_cameras, 1)),
+            extras={name: np.asarray(x) for name, x in (extras or {}).items()},
+            shn_threshold=-1.0,
+            sorted_at=-1,
+            pairs=PairBuffer(empty_record(device)),
+            config=config,
+            scene_scale=float(scene_scale),
+        ),
+        device,
+    )
+
+
+def moment_shapes(params: Gaussians, storage: MomentStorage) -> tuple[Gaussians, Gaussians]:
+    """Shapes and types of the first and the second moments of ``params``."""
+    specs = {
+        # The kernels expect plain moments of the empty array for degree 0.
+        name: moment_specs(x, storage if name == "shN" and x.size > 0 else "float32")
+        for name, x in vars(params).items()
+    }
+    first, second = (Gaussians(**{name: s[i] for name, s in specs.items()}) for i in range(2))
+    return first, second
+
+
+def place_state(state: TrainState, device: jax.Device) -> TrainState:
+    """Pad the NumPy arrays of ``state`` to its capacity and move everything to ``device``.
+
+    The new arrays do not share memory with the old ones, because the training steps overwrite them.
+    They are committed to the device from the beginning, because the results of a compiled step are:
+    JAX would compile it again for the second step otherwise.
+    """
+    n = state.num_gaussians
+    capacity = training_capacity(state.config, n)
+    for name, x in state.extras.items():
+        if x.shape[:1] != (n,):
+            raise ValueError(f"extras[{name!r}] needs {n} rows, one per Gaussian, got {x.shape}")
+
+    def put(tree: Any) -> Any:
+        return jax.tree.map(lambda x: jax.device_put(x, device), tree)
+
+    def zero_padded(tree: Any) -> Any:
+        return put(jax.tree.map(lambda x: resized(x, capacity), tree))
+
+    return state.replace(
+        params=put(resized_gaussians(state.params, capacity)),
+        exp_avg=zero_padded(state.exp_avg),
+        exp_avg_sq=zero_padded(state.exp_avg_sq),
+        key=put(state.key),
+        aux=put(state.aux),
+        extras=zero_padded(state.extras),
+    )

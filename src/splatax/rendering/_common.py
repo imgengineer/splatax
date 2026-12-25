@@ -24,13 +24,11 @@ class StepOptions(NamedTuple):
     Attributes:
         camera_grad: Compute the gradients of the cameras.
         alpha_grad: Compute the gradient of the alpha.
-        shN_grad: Compute the gradient of the higher spherical harmonics coefficients.
         raw_activations: ``scales`` and ``opacities`` are log scales and logits, which the
             projection kernel activates.
         visible_only: Write projected values for visible Gaussians only, where possible.
         projection_carriers: Zeros added to the projected values. Their gradients are those of
             the projection, which the optimizer kernel then pulls back itself.
-        means_sh: Means that receive the gradient of the view directions.
         defer_sh_grad: Return the evaluated colors, whose gradient the optimizer kernel pulls
             back to the coefficients.
         active_sh_degree: Current degree as an array, to change it without recompiling.
@@ -43,11 +41,9 @@ class StepOptions(NamedTuple):
 
     camera_grad: bool = True
     alpha_grad: bool = True
-    shN_grad: bool = True
     raw_activations: bool = False
     visible_only: bool = False
     projection_carriers: tuple[Array, ...] | None = None
-    means_sh: Array | None = None
     defer_sh_grad: bool = False
     active_sh_degree: Array | None = None
     shN_gate: tuple[Array, Array] | None = None
@@ -146,7 +142,7 @@ def evaluate_colors(
         masks=visible,
         viewmats_rs=viewmats_end,
         clamp_rgb=True,
-        _skip_shN_grad=not options.shN_grad,
+        _skip_shN_grad=options.defer_sh_grad,
         _compute_cam_grad=options.camera_grad,
         _defer_bwd=options.defer_sh_grad,
         _visible_only=visible_only,

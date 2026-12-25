@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression tests covering P0 correctness fixes across optimizers, rendering, Trainer, and examples."""
+"""Regression tests of optimizers, losses, rendering, training, and examples."""
 
 from __future__ import annotations
 
@@ -18,14 +18,14 @@ import pytest
 from flax import nnx
 from PIL import Image
 
+from _training import run_steps, small_scene
 from splatax import ActivatedGaussians, Cameras, RenderConfig, ops, render
 from splatax._src.backend import cute_available, pallas_available
-from splatax.densify import split as strategy_split
 from splatax.losses import fused_l1_ssim_loss, identity_distance
-from splatax.nn import DeformationTable, DeformNetwork
-from splatax.optim import SelectiveAdam, selective_adam
+from splatax.nn import DeformNetwork
+from splatax.optim import selective_adam
 from splatax.profile import main as profile_main, profiler, timeit
-from splatax.train import TrainConfig, Trainer, create_splats_from_points
+from splatax.train import TrainConfig, create_state
 
 
 def _make_scene_tensors(B: int = 1, C: int = 2, N: int = 16, sh_degree: int = 2, seed: int = 0):
@@ -82,13 +82,6 @@ def test_selective_adam_schedule_advances_step():
     assert float(jnp.abs(u1[0, 0])) < float(jnp.abs(u0[0, 0]))
     assert jnp.all(u0[1] == 0.0) and jnp.all(u1[1] == 0.0)
 
-    # Stateful SelectiveAdam also increments its step counter.
-    param = nnx.Param(jnp.ones((4, 3), dtype=jnp.float32))
-    opt = SelectiveAdam([param], lr=1e-2)
-    opt.step(visibility=vis, grads=g)
-    opt.step(visibility=vis, grads=g)
-    assert float(opt.state[opt._param_key(param)]["step"]) == pytest.approx(2.0)
-
 
 def test_identity_distance_zero_diff_finite_grad():
     eye = jnp.eye(3, 4, dtype=jnp.float32).reshape(1, 12, 1, 1, 1)
@@ -117,7 +110,7 @@ def test_fused_l1_ssim_loss_non_f32_target():
     np.testing.assert_allclose(np.asarray(g16), np.asarray(g32), atol=2e-3)
 
 
-def test_deform_network_1d_opacities_and_table_split_order():
+def test_deform_network_1d_opacities():
     net = DeformNetwork(feature_dim=8, hidden_dim=16, num_layers=2, rngs=nnx.Rngs(0))
     n = 10
     means = jnp.zeros((n, 3), dtype=jnp.float32)
@@ -134,28 +127,6 @@ def test_deform_network_1d_opacities_and_table_split_order():
     np.testing.assert_allclose(np.asarray(o1), np.asarray(o2[:, 0]))
     np.testing.assert_allclose(np.asarray(m1), np.asarray(m2))
     np.testing.assert_allclose(np.asarray(q1), np.asarray(q2))
-
-    # DeformationTable.split child ordering must match strategy.ops.split (tiled, not interleaved).
-    tbl = DeformationTable(6)
-    tbl.set_indices(jnp.array([1, 4]), True)  # mask = [F, T, F, F, T, F]
-    sel_mask = jnp.array([False, True, True, False, True, False])  # indices [1, 2, 4] -> [T, F, T]
-    tbl.split(jnp.where(sel_mask)[0], factor=2)
-
-    params = {
-        "means": nnx.Param(jnp.zeros((6, 3), dtype=jnp.float32)),
-        "scales": nnx.Param(jnp.full((6, 3), -3.0, dtype=jnp.float32)),
-        "quats": nnx.Param(
-            jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0, 0.0], dtype=jnp.float32), (6, 4))
-        ),
-        "opacities": nnx.Param(jnp.zeros((6,), dtype=jnp.float32)),
-    }
-    opts = {k: SelectiveAdam([v], lr=1e-3) for k, v in params.items()}
-    state = {
-        "dynamic_mask": jnp.array([False, True, False, False, True, False]),
-        "rng_key": jax.random.PRNGKey(0),
-    }
-    strategy_split(params, opts, state, sel_mask)
-    np.testing.assert_array_equal(np.asarray(tbl.mask), np.asarray(state["dynamic_mask"]))
 
 
 def test_profile_timeit_sync_and_cli_jit(monkeypatch, tmp_path):
@@ -316,38 +287,14 @@ def test_unused_entries_under_jit_and_mixed_precision_of_2dgs():
         assert jnp.all(tiles.gaussian_ids[used:] == -1)
 
 
-def test_trainer_2dgs_geom_and_3dgut_warning():
-    rng = np.random.default_rng(61)
-    n = 24
-    pts = jnp.asarray(rng.uniform(-0.5, 0.5, size=(n, 3)), dtype=jnp.float32)
-    pts = pts.at[:, 2].set(jnp.asarray(rng.uniform(2.5, 4.0, size=(n,)), dtype=jnp.float32))
-    cols = jnp.asarray(rng.uniform(0.1, 0.9, size=(n, 3)), dtype=jnp.float32)
-    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
-    Ks = jnp.array([[[48.0, 0.0, 16.0], [0.0, 48.0, 16.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 32, 32, 3)), dtype=jnp.float32)
-
-    # 1. mode="2dgs" sets key_for_gradient="gradient_2dgs" and supports normal + dist losses.
-    for use_jit in (False, True):
-        scene_2d = create_splats_from_points(pts, cols, sh_degree=1)
-        tr_2d = Trainer(
-            scene_2d,
-            TrainConfig(
-                mode="2dgs",
-                sh_degree=1,
-                strategy="default",
-                normal_loss_weight=0.05,
-                dist_loss_weight=0.01,
-                use_jit=use_jit,
-            ),
-        )
-        assert tr_2d.strategy.key_for_gradient == "gradient_2dgs"
-        st_2d = tr_2d.train_step(0, viewmats, Ks, tgt)
-        assert np.isfinite(st_2d["loss"]) and float(st_2d["loss"]) > 0.0
-
-    # 2. mode="3dgut" + strategy="default" warns user to use strategy="mcmc".
-    scene_ut = create_splats_from_points(pts, cols, sh_degree=1)
-    with pytest.warns(UserWarning, match="strategy='mcmc'"):
-        Trainer(scene_ut, TrainConfig(mode="3dgut", sh_degree=1, strategy="default"))
+def test_training_with_geometry_losses_and_the_warning_of_3dgut():
+    gaussians, batch = small_scene(24, seed=61, sh_degree=1, size=(32, 32), focal=48.0)
+    config = TrainConfig(method="2dgs", sh_degree=1, normal_loss_weight=0.05, dist_loss_weight=0.01)
+    state, losses = run_steps(create_state(gaussians, config), batch, [0])
+    assert 0.0 < losses[0] < np.inf
+    assert jnp.any(state.stats.grad2d > 0.0)
+    with pytest.warns(UserWarning, match="Use MCMCStrategy"):
+        create_state(gaussians, TrainConfig(method="3dgut", sh_degree=1))
 
 
 def _write_mini_colmap_dir(root: Path) -> Path:
@@ -379,7 +326,6 @@ def test_examples_colmap_loading_and_ssim_layout(tmp_path):
 
     from dynamic_surgical_trainer import Config as DynamicConfig, run_dynamic_training
     from simple_trainer import Config as SimpleConfig, run_training
-    from simple_trainer_2dgs import Config2DGS, run_training_2dgs
 
     colmap_dir = _write_mini_colmap_dir(tmp_path / "colmap_scene")
 
@@ -398,8 +344,9 @@ def test_examples_colmap_loading_and_ssim_layout(tmp_path):
     assert np.isfinite(res_3d["loss"])
     assert -1.0 <= res_3d["ssim"] <= 1.0
 
-    res_2d = run_training_2dgs(
-        Config2DGS(
+    res_2d = run_training(
+        SimpleConfig(
+            method="2dgs",
             data_dir=colmap_dir,
             resolution=1,
             max_steps=2,

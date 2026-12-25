@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""P2 tests: COLMAP all-camera/normalize/depth, EndoNeRF, Orbax checkpoints, metrics, pose/appearance opt, benchmarks."""
+"""Tests of COLMAP and EndoNeRF data, the training command, checkpoints, metrics, corrections of
+the training images, and benchmarks."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
 import struct
 import subprocess
 import sys
-from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,6 +23,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from _training import record_compiled_steps, run_steps, small_scene, state_arrays
 from splatax import Cameras, Gaussians, render
 from splatax._src.constants import SH_C0
 from splatax.data import (
@@ -37,16 +39,23 @@ from splatax.data import (
     load_colmap_images,
     load_colmap_text,
 )
+from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.metrics import LPIPS, compute_image_metrics, lpips, psnr, ssim
-from splatax.optim import exponential_lr_decay
+from splatax.nn import apply_pose_deltas_to_viewmats
 from splatax.train import (
+    Batch,
     TrainConfig,
-    Trainer,
-    create_splats_from_points,
+    _checkpoint,
+    _cli,
+    create_state,
+    evaluate,
     load_checkpoint,
+    main,
     save_checkpoint,
-    train,
+    train_and_evaluate,
+    train_step,
 )
+from splatax.train._config import means_learning_rate
 
 _EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
 _BENCH_DIR = _EXAMPLES_DIR / "benchmarks"
@@ -343,23 +352,9 @@ def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
     assert len(frames) == 9
     assert frames[0].depth_points is not None and frames[0].depth_values is not None
 
-    from splatax.train import _trainer as trainer
-
-    with patch.object(trainer, "train") as run:
-        trainer.main(
-            [
-                str(scene_dir),
-                "--normalize",
-                "--test-every",
-                "4",
-                "--depth-loss",
-                "--resolution",
-                "2",
-                "--eval-steps",
-                "100",
-                "--no-compilation-cache",
-            ]
-        )
+    options = ["--normalize", "--test-every", "4", "--depth-loss", "--resolution", "2"]
+    with patch.object(_cli, "train_and_evaluate") as run:
+        main([str(scene_dir), *options, "--eval-steps", "100", "--no-compilation-cache"])
     assert run.call_args.kwargs["eval_steps"] == (100, 30_000)
     resized = run.call_args.args[0][0]
     assert resized.load_rgb().shape == (24, 24, 3)
@@ -369,53 +364,65 @@ def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
 
 
 def test_train_command_saves_steps_and_resumes_in_the_same_frame(tmp_path: Path):
-    from splatax.train import _trainer as trainer
-
     scene = bench_dataset.build_synthetic_colmap_scene(
         tmp_path / "syn", num_views=4, width=32, height=32, num_gt_splats=16, seed=5
     )
     ckpts = tmp_path / "ckpts"
     common = [str(scene), "--checkpoint-dir", str(ckpts), "--output", str(tmp_path / "out.ply")]
     common += ["--num-workers", "0", "--no-compilation-cache"]
-    trainer.main([*common, "--normalize", "--steps", "3", "--save-steps", "1", "2"])
+    main([*common, "--normalize", "--steps", "3", "--save-steps", "1", "2"])
     assert sorted(p.name for p in ckpts.iterdir()) == ["step_000001", "step_000002", "step_000003"]
+    assert (tmp_path / "out.ply").stat().st_size > 0
 
     # Without --normalize the cameras are in another frame than the Gaussians of the checkpoint.
     resume = ["--resume-from", str(ckpts / "step_000001"), "--steps", "4"]
     with pytest.raises(ValueError, match="normalize"):
-        trainer.main([*common, *resume])
+        main([*common, *resume])
     assert not (ckpts / "step_000004").exists()
-    trainer.main([*common, *resume, "--normalize"])
-    assert load_checkpoint(ckpts / "step_000004")["step"] == 3
+    main([*common, *resume, "--normalize"])
+    assert _checkpoint._read(ckpts / "step_000004")["step"] == 3
+
+
+def _config_of_the_command(*options: str) -> TrainConfig:
+    """Settings that ``splatax-train`` passes to the training."""
+    with (
+        patch.object(_cli, "load_colmap_images"),
+        patch.object(_cli, "load_colmap_points", return_value=(None, None)),
+        patch.object(_cli, "train_and_evaluate") as run,
+    ):
+        main(["scene", "--no-compilation-cache", *options])
+    return run.call_args.args[3]
 
 
 @pytest.mark.parametrize(
     "options,expected",
     [
         ([], (0.1, 1.0, 0.0, 0.0)),
-        (["--strategy", "mcmc"], (0.5, 0.1, 0.01, 0.01)),
+        (["--strategy", "mcmc", "--cap-max", "5000"], (0.5, 0.1, 0.01, 0.01)),
         (["--init-scale", "0.7", "--strategy", "mcmc"], (0.5, 0.7, 0.01, 0.01)),
     ],
 )
-def test_train_command_uses_the_settings_of_the_strategy(tmp_path: Path, options, expected):
-    from splatax.train import _trainer as trainer
-
-    with (
-        patch.object(trainer, "load_colmap_images"),
-        patch.object(trainer, "load_colmap_points", return_value=(None, None)),
-        patch.object(trainer, "train") as run,
-    ):
-        trainer.main([str(tmp_path), "--no-compilation-cache", "--cap-max", "5000", *options])
-    cfg = run.call_args.args[3]
-    assert (cfg.init_opacity, cfg.init_scale, cfg.opacity_reg, cfg.scale_reg) == expected
-    assert cfg.cap_max == 5000 and cfg.means_lr_final == 1.6e-6
+def test_train_command_uses_the_settings_of_the_strategy(options, expected):
+    config = _config_of_the_command(*options)
+    assert (
+        config.init_opacity,
+        config.init_scale,
+        config.opacity_reg,
+        config.scale_reg,
+    ) == expected
+    assert config.means_lr_final == 1.6e-6
+    if "--cap-max" in options:
+        assert config.strategy == MCMCStrategy(cap_max=5000)
 
 
 @pytest.mark.parametrize(
     "options,expected",
     [
         ([], {"seed": 42, "sh_degree": 3, "grow_grad2d": 0.0002, "prune_opa": 0.005}),
-        (["--seed", "7", "--sh-degree", "1", "--prune-opa", "0.05"], {"seed": 7, "sh_degree": 1}),
+        (
+            ["--seed", "7", "--sh-degree", "1", "--prune-opa", "0.05"],
+            {"seed": 7, "sh_degree": 1, "prune_opa": 0.05},
+        ),
         (["--absgrad", "--antialiased"], {"grow_grad2d": 0.0006, "antialiased": True}),
         (["--absgrad", "--grow-grad2d", "0.0008"], {"absgrad": True, "grow_grad2d": 0.0008}),
         (
@@ -423,34 +430,22 @@ def test_train_command_uses_the_settings_of_the_strategy(tmp_path: Path, options
             {"normal_loss_weight": 0.05, "normal_start_iter": 7000}
             | {"dist_loss_weight": 0.01, "dist_start_iter": 3000, "prune_opa": 0.05},
         ),
-        (["--mode", "2dgs", "--prune-opa", "0.01"], {"prune_opa": 0.01}),
+        (["--mode", "2dgs", "--prune-opa", "0.01"], {"method": "2dgs", "prune_opa": 0.01}),
         (
             ["--normal-start-iter", "10", "--dist-start-iter", "20"],
             {"normal_loss_weight": 0.0, "normal_start_iter": 10, "dist_start_iter": 20},
         ),
     ],
 )
-def test_train_command_passes_its_options_to_the_config(tmp_path: Path, options, expected):
-    from splatax.train import _trainer as trainer
-
-    with (
-        patch.object(trainer, "load_colmap_images"),
-        patch.object(trainer, "load_colmap_points", return_value=(None, None)),
-        patch.object(trainer, "train") as run,
-    ):
-        trainer.main([str(tmp_path), "--no-compilation-cache", *options])
-    cfg = run.call_args.args[3]
-    assert {name: getattr(cfg, name) for name in expected} == expected
-    scene = create_splats_from_points(jnp.zeros((4, 3)), jnp.zeros((4, 3)), sh_degree=cfg.sh_degree)
-    strategy = Trainer(scene, cfg).strategy
-    assert (strategy.grow_grad2d, strategy.prune_opa) == (cfg.grow_grad2d, cfg.prune_opa)
+def test_train_command_passes_its_options_to_the_config(options, expected):
+    config = _config_of_the_command(*options)
+    values = vars(config.strategy) | vars(config)
+    assert {name: values[name] for name in expected} == expected
 
 
 def test_train_command_rejects_antialiasing_that_would_have_no_effect(tmp_path: Path, capsys):
-    from splatax.train import _trainer as trainer
-
     with pytest.raises(SystemExit):
-        trainer.main([str(tmp_path), "--mode", "2dgs", "--antialiased"])
+        main([str(tmp_path), "--mode", "2dgs", "--antialiased"])
     assert "--antialiased requires --mode 3dgs" in capsys.readouterr().err
 
 
@@ -467,75 +462,63 @@ def test_train_command_rejects_antialiasing_that_would_have_no_effect(tmp_path: 
     ],
 )
 def test_train_command_limits_the_image_width_with_every_option(tmp_path: Path, options, width):
-    from splatax.train import _trainer as trainer
-
     scene = bench_dataset.build_synthetic_colmap_scene(
         tmp_path / "syn", num_views=4, width=1700, height=32, num_gt_splats=16, seed=5
     )
-    with patch.object(trainer, "train") as run:
-        trainer.main([str(scene), "--no-compilation-cache", *options])
-    frames = [*run.call_args.args[0], *(run.call_args.kwargs["val_frames"] or [])]
+    with patch.object(_cli, "train_and_evaluate") as run:
+        main([str(scene), "--no-compilation-cache", *options])
+    frames = [*run.call_args.args[0], *run.call_args.kwargs["val_frames"]]
     assert len(frames) == 4
     for frame in frames:
         assert frame.camera.width == frame.load_rgb().shape[1] == width
 
 
 @pytest.mark.parametrize("radius,expected", [(5.0, 5.5), (0.05, 0.055), (0.0, 1.0)])
-def test_train_uses_the_scene_scale_of_gsplat(radius: float, expected: float):
+def test_scene_scale_follows_from_the_cameras(radius: float, expected: float):
     """1.1 times the largest distance of a camera from their mean, in any unit of length."""
-    from splatax.train import _trainer as trainer
-
     frames = []
     for angle in np.linspace(0.0, 2.0 * np.pi, 4, endpoint=False):
         pose = np.eye(4)
         pose[:2, 3] = radius * np.cos(angle), radius * np.sin(angle)
         frames.append(Frame(Path("unused.png"), ColmapCamera(pose, 20.0, 20.0, 8.0, 8.0, 16, 16)))
     points = np.random.default_rng(0).uniform(size=(8, 3))
-    result = trainer.train(frames, points, points, TrainConfig(max_steps=0, sh_degree=0))
-    assert result.scene_scale == pytest.approx(expected)
+    config = TrainConfig(max_steps=0, sh_degree=0)
+    state, _ = train_and_evaluate(frames, points, points, config)
+    assert state.scene_scale == pytest.approx(expected)
 
 
-@pytest.mark.parametrize("mode", ["2dgs", "3dgut"])
-def test_trainer_refuses_antialiasing_outside_3dgs(mode: str):
-    points = jnp.ones((4, 3))
-    scene = create_splats_from_points(points, points, sh_degree=0)
-    cfg = TrainConfig(mode=mode, strategy="mcmc", antialiased=True)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="antialiased=True requires mode='3dgs'"):
-        Trainer(scene, cfg)
+@pytest.mark.parametrize("method", ["2dgs", "3dgut"])
+def test_antialiasing_needs_3dgs(method: str):
+    with pytest.raises(ValueError, match="antialiased=True requires method='3dgs'"):
+        TrainConfig(method=method, strategy=MCMCStrategy(), antialiased=True)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("strategy", ["default", "mcmc"])
-def test_resumed_run_keeps_its_scene_scale(tmp_path: Path, strategy: str):
+@pytest.mark.parametrize("strategy", [DefaultStrategy(), MCMCStrategy()], ids=["default", "mcmc"])
+def test_resumed_run_keeps_its_scene_scale(tmp_path: Path, strategy):
     """The learning rate of the positions, the depth loss and the strategy use the same scale."""
-    points = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
-    cfg = TrainConfig(sh_degree=0, strategy=strategy, means_lr_final=1.6e-6, depth_loss=True)  # type: ignore[arg-type]
-
-    def trainer(scene_scale: float) -> Trainer:
-        scene = create_splats_from_points(points, jnp.ones_like(points), sh_degree=0)
-        return Trainer(scene, cfg, scene_scale=scene_scale)
-
-    camera = jnp.array([[[16.0, 0.0, 8.0], [0.0, 16.0, 8.0], [0.0, 0.0, 1.0]]])
-    batch = (jnp.eye(4)[None], camera, jnp.ones((1, 16, 16, 3)))
-    depths = {"depth_points": jnp.array([[8.0, 8.0]]), "depth_values": jnp.array([1.0])}
-    original, resumed = trainer(3.0), trainer(1.0)
-    resumed.train_step(0, *batch, **depths)  # compiles the depth loss with the other scale
-    resumed.load_checkpoint(original.save_checkpoint(tmp_path / "ckpt"))
+    gaussians, batch = small_scene(8, sh_degree=0)
+    batch = batch._replace(
+        depth_points=jnp.array([[[24.0, 20.0]]]), depth_values=jnp.array([[1.0]])
+    )
+    config = TrainConfig(sh_degree=0, strategy=strategy, means_lr_final=1.6e-6, depth_loss=True)
+    states = [create_state(gaussians, config, scene_scale=scale) for scale in (3.0, 1.0)]
+    path = save_checkpoint(tmp_path / "ckpt", states[0])
+    original, resumed = states[0], load_checkpoint(path, states[1])
     assert resumed.scene_scale == 3.0
-    assert resumed.strategy_state.get("scene_scale", 3.0) == 3.0
-    for step in (0, 500):
-        assert resumed.current_means_lr(step) == original.current_means_lr(step)
-    losses = [t.train_step(0, *batch, **depths)["loss"] for t in (original, resumed)]
-    assert losses[0] == pytest.approx(losses[1], rel=1e-5)
+    results = [run_steps(state, batch, range(3)) for state in (original, resumed, states[1])]
+    np.testing.assert_allclose(results[1][1], results[0][1], rtol=1e-5)
+    assert results[2][1][0] < results[0][1][0] - 1e-3  # The depth loss has the other scale.
+    np.testing.assert_allclose(results[1][0].params.means, results[0][0].params.means, atol=1e-6)
 
 
 @pytest.mark.parametrize(
     "options",
     [
         {},
-        {"mode": "2dgs", "normal_loss_weight": 0.05, "normal_start_iter": -1},
-        {"mode": "3dgut"},
+        {"method": "2dgs", "normal_loss_weight": 0.05},
+        {"method": "3dgut", "strategy": MCMCStrategy(noise_lr=0.0)},
         {"post_processing": "ppisp", "pose_opt": True},
-        {"tile_bwd_keep_ratio": 0.5, "tile_bwd_start_iter": 0},
+        {"tile_bwd_keep_ratio": 0.5},
         {"resolution_schedule": ((10, 2),)},
     ],
     ids=["3dgs", "2dgs", "3dgut", "aux", "tile-sampling", "half-size"],
@@ -544,33 +527,27 @@ def test_training_leaves_out_masked_pixels(options):
     """The target at masked pixels and the Gaussians in front of them have no effect."""
     x = jnp.array([-0.7, -0.6, 0.6, 0.7])
     points = jnp.stack([x, jnp.zeros(4), jnp.full(4, 2.0)], axis=-1)
+    gaussians = Gaussians.from_points(points, jnp.full((4, 3), 0.5), sh_degree=0, scale=0.05)
     K = jnp.array([[[40.0, 0.0, 24.0], [0.0, 40.0, 16.0], [0.0, 0.0, 1.0]]])
+    cameras = Cameras(jnp.eye(4)[None], K, 48, 32)
     mask = jnp.ones((1, 32, 48), dtype=bool).at[..., :23].set(False)
     target = jax.random.uniform(jax.random.key(0), (1, 32, 48, 3))
     runs = []
     for value in (0.0, 1.0):
-        scene = create_splats_from_points(
-            points, jnp.full((4, 3), 0.5), sh_degree=0, init_scale=0.05
-        )
-        trainer = Trainer(scene, TrainConfig(sh_degree=0, **options), num_views=1)
-        before = scene.splats["sh0"].get_value().copy()
-        masked_target = jnp.where(mask[..., None], target, value)
-        losses = [
-            trainer.train_step(step, jnp.eye(4)[None], K, masked_target, mask=mask)["loss"]
-            for step in range(3)
-        ]
-        change = jnp.abs(scene.splats["sh0"].get_value() - before).max(axis=(1, 2))
+        batch = Batch(cameras, jnp.where(mask[..., None], target, value), mask=mask)
+        state = create_state(gaussians, TrainConfig(sh_degree=0, **options))
+        state, losses = run_steps(state, batch, range(3))
+        change = jnp.abs(state.gaussians.sh0 - gaussians.sh0).max(axis=(1, 2))
         assert (change[:2] == 0).all() and (change[2:] > 0).all()
         runs.append(losses)
     assert runs[0] == pytest.approx(runs[1], rel=1e-5)
 
 
 def test_training_step_requires_a_mask_of_the_size_of_the_image():
-    points = jnp.array([[0.0, 0.0, 2.0]])
-    trainer = Trainer(create_splats_from_points(points, points, sh_degree=0), TrainConfig())
-    batch = (jnp.eye(4)[None], jnp.eye(3)[None], jnp.ones((1, 16, 16, 3)))
-    with pytest.raises(ValueError, match=r"mask \(1, 16, 8\)"):
-        trainer.train_step(0, *batch, mask=jnp.ones((1, 16, 8), dtype=bool))
+    gaussians, batch = small_scene(4, sh_degree=0, size=(16, 16))
+    state = create_state(gaussians, TrainConfig(sh_degree=0))
+    with pytest.raises(ValueError, match=r"mask has the shape \(1, 16, 8\)"):
+        train_step(state, batch._replace(mask=jnp.ones((1, 16, 8), dtype=bool)))
 
 
 def _undistorted_images_of_a_white_wall(root: Path, resolution: int = 1) -> list[Frame]:
@@ -600,25 +577,23 @@ def test_undistorted_border_is_not_trained_as_black(tmp_path: Path):
     frames = _undistorted_images_of_a_white_wall(tmp_path)
     x, y = np.meshgrid(np.linspace(-1.6, 1.6, 24), np.linspace(-1.2, 1.2, 18))
     points = jnp.asarray(np.stack([x.ravel(), y.ravel(), np.full(x.size, 2.0)], axis=-1))
-    cfg = TrainConfig(max_steps=100, sh_degree=0, num_workers=0)
-    trainer = train(frames, points, jnp.ones_like(points), cfg)
-    corners = trainer.scene.splats["sh0"].get_value()[jnp.array([0, 23, -24, -1])]
+    config = TrainConfig(max_steps=100, sh_degree=0, num_workers=0)
+    state, _ = train_and_evaluate(frames, points, jnp.ones_like(points), config)
+    corners = state.gaussians.sh0[jnp.array([0, 23, -24, -1])]
     assert (corners > 0.5 / SH_C0 - 1e-3).all()
-    assert trainer.evaluate(frames)["psnr"] > 30.0
+    assert evaluate(state, frames)["psnr"] > 30.0
 
 
 def test_images_with_and_without_a_mask_share_a_training_step(tmp_path: Path, monkeypatch):
-    import splatax.train._trainer as trainer_module
-
-    monkeypatch.setattr(trainer_module, "_SHARED_JIT_STEP_CACHE", OrderedDict())
+    steps = record_compiled_steps(monkeypatch)
     Image.new("RGB", (30, 32), "white").save(tmp_path / "image.png")
     camera = ColmapCamera(np.eye(4, dtype=np.float32), 30.0, 30.0, 15.0, 16.0, 30, 32)
     masks = [np.tri(32, 30, dtype=bool), None, np.tri(32, 30, dtype=bool)]
     frames = [Frame(tmp_path / "image.png", camera, mask=mask) for mask in masks]
     points = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
-    trainer = train(frames, points, points, TrainConfig(max_steps=6, sh_degree=0, num_workers=0))
-    (compiled,) = trainer._jit_step_cache.values()
-    assert compiled._cache_size() == 1
+    config = TrainConfig(max_steps=6, sh_degree=0, num_workers=0)
+    train_and_evaluate(frames, points, points, config)
+    assert [step._cache_size() for step in steps.values()] == [1]
 
 
 def test_view_command_starts_at_the_first_camera_of_a_normalized_model(tmp_path: Path):
@@ -714,69 +689,59 @@ def test_endonerf_parser_dataset_and_dynamic_surgical_trainer(tmp_path: Path):
     assert math.isfinite(res["loss"]) and res["num_gaussians"] > 0
 
 
-def test_means_lr_exponential_decay_zero_recompilation():
-    lr0 = exponential_lr_decay(0, 1.6e-4, 1.6e-6, 1000)
-    lr_mid = exponential_lr_decay(500, 1.6e-4, 1.6e-6, 1000)
-    lr_end = exponential_lr_decay(1000, 1.6e-4, 1.6e-6, 1000)
-    assert math.isclose(lr0, 1.6e-4, rel_tol=1e-6)
-    assert math.isclose(lr_mid, 1.6e-5, rel_tol=1e-6)
-    assert math.isclose(lr_end, 1.6e-6, rel_tol=1e-6)
+def test_learning_rate_of_the_positions_decays_without_a_compilation(monkeypatch):
+    config = TrainConfig(max_steps=1000, sh_degree=1, means_lr=1.6e-4, means_lr_final=1.6e-6)
+    rates = [means_learning_rate(config, 2.0, step) for step in (0, 500, 1000, 2000)]
+    np.testing.assert_allclose(rates, [3.2e-4, 3.2e-5, 3.2e-6, 3.2e-6], rtol=1e-6)
+    delayed = dataclasses.replace(config, means_lr_delay_steps=100, means_lr_delay_mult=0.01)
+    assert means_learning_rate(delayed, 2.0, 0) == pytest.approx(3.2e-6)
+    assert means_learning_rate(delayed, 2.0, 100) == means_learning_rate(config, 2.0, 100)
+    constant = dataclasses.replace(config, means_lr_final=None)
+    assert means_learning_rate(constant, 2.0, 700) == 3.2e-4
 
-    rng = np.random.default_rng(7)
-    pts = jnp.asarray(rng.uniform(-0.5, 0.5, size=(32, 3)), dtype=jnp.float32)
-    pts = pts.at[:, 2].set(3.0)
-    cols = jnp.asarray(rng.uniform(0.1, 0.9, size=(32, 3)), dtype=jnp.float32)
-    scene = create_splats_from_points(pts, cols, sh_degree=1)
-    cfg = TrainConfig(
-        max_steps=10,
-        sh_degree=1,
-        sh_degree_interval=100,
-        means_lr=1.6e-4,
-        means_lr_final=1.6e-6,
-        use_bucketing=True,
-        bucket_min_size=64,
-    )
-    tr = Trainer(scene, cfg, scene_scale=2.0)
-    vm = jnp.eye(4, dtype=jnp.float32)[None]
-    K = jnp.array([[[48.0, 0.0, 16.0], [0.0, 48.0, 16.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    tgt = jnp.full((1, 32, 32, 3), 0.5, dtype=jnp.float32)
-
-    lrs_seen = []
-    for s in range(5):
-        tr.train_step(s, vm, K, tgt)
-        lrs_seen.append(float(tr.optimizers["means"].param_groups[0]["lr"]))
-    assert lrs_seen[0] > lrs_seen[2] > lrs_seen[4]
-    assert math.isclose(lrs_seen[0], 3.2e-4, rel_tol=1e-5)
-    # Updating dynamic scalar LR must NOT trigger XLA recompilation!
-    assert len(tr._jit_step_cache) == 1
+    steps = record_compiled_steps(monkeypatch)
+    gaussians, batch = small_scene(sh_degree=1)
+    changes = []
+    for step in (0, 500):
+        state, _ = run_steps(create_state(gaussians, config, scene_scale=2.0), batch, [step])
+        changes.append(jnp.max(jnp.abs(state.gaussians.means - gaussians.means)))
+    bias = [(1.0 - 0.999 ** (s + 1)) ** 0.5 / (1.0 - 0.9 ** (s + 1)) for s in (0, 500)]
+    # The first update of Adam is 0.1 / sqrt(0.001) times the learning rate and this correction.
+    want = np.multiply(rates[:2], bias) * 0.1 / 0.001**0.5
+    np.testing.assert_allclose(changes, want, rtol=5e-3)
+    assert [step._cache_size() for step in steps.values()] == [1]
 
 
 def test_checkpoint_overwrite_protects_unrelated_files(tmp_path: Path):
     target = tmp_path / "results"
     target.mkdir()
-    splats = {"means": jnp.zeros((1, 3))}
+    state = create_state(small_scene(4)[0], TrainConfig(sh_degree=2))
     marker = target / "notes.txt"
     marker.write_text("keep")
     with pytest.raises(FileExistsError):
-        save_checkpoint(target, splats=splats)
+        save_checkpoint(target, state)
     assert marker.read_text() == "keep"
     marker.unlink()
-    save_checkpoint(target, splats=splats)
+    save_checkpoint(target, state)
+    with pytest.raises(FileExistsError, match="already exists"):
+        save_checkpoint(target, state, overwrite=False)
     marker.write_text("keep")
     with pytest.raises(FileExistsError):
-        save_checkpoint(target, splats=splats)
+        save_checkpoint(target, state)
     assert marker.read_text() == "keep"
-    assert load_checkpoint(target)["step"] == 0
+    assert load_checkpoint(target, state).step == 0
+    with pytest.raises(FileNotFoundError, match="No checkpoint at"):
+        load_checkpoint(tmp_path, state)
 
 
 def test_checkpoint_overwrite_preserves_previous_on_failure(tmp_path: Path):
     path = tmp_path / "run" / "checkpoint"
-    splats = {"means": jnp.zeros((1, 3))}
-    save_checkpoint(path, splats=splats, step=1)
+    state = create_state(small_scene(4)[0], TrainConfig(sh_degree=2))
+    save_checkpoint(path, state.replace(step=1))
     with patch("orbax.checkpoint.StandardCheckpointer.save", side_effect=OSError("write failed")):
         with pytest.raises(OSError, match="write failed"):
-            save_checkpoint(path, splats=splats, step=2)
-    assert load_checkpoint(path)["step"] == 1
+            save_checkpoint(path, state.replace(step=2))
+    assert load_checkpoint(path, state).step == 1
 
     rename = Path.rename
 
@@ -787,58 +752,60 @@ def test_checkpoint_overwrite_preserves_previous_on_failure(tmp_path: Path):
 
     with patch.object(Path, "rename", fail_publish):
         with pytest.raises(OSError, match="rename failed"):
-            save_checkpoint(path, splats=splats, step=2)
-    assert load_checkpoint(path)["step"] == 1
-    save_checkpoint(path, splats=splats, step=3)
-    assert load_checkpoint(path)["step"] == 3
+            save_checkpoint(path, state.replace(step=2))
+    assert load_checkpoint(path, state).step == 1
+    save_checkpoint(path, state.replace(step=3))
+    assert load_checkpoint(path, state).step == 3
     assert list(path.parent.iterdir()) == [path]
 
 
-def test_checkpoint_compatibility_checked_before_losing_live_bucket(tmp_path: Path):
-    points = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
-    scene = create_splats_from_points(points, jnp.ones_like(points))
-    t = Trainer(scene, TrainConfig(use_bucketing=True, bucket_min_size=4))
-    camera = jnp.array([[[16.0, 0, 8.0], [0, 16.0, 8.0], [0, 0, 1.0]]])
-    args = (jnp.eye(4)[None], camera, jnp.ones((1, 16, 16, 3)))
-    t.train_step(0, *args)
-    bucket = t._bucket
-    for name, cfg, message in (
-        ("mcmc", TrainConfig(strategy="mcmc"), "strategy"),
-        ("moment", TrainConfig(shN_moment_dtype="bfloat16_row"), "moments"),
-        ("aux", TrainConfig(pose_opt=True), "pose_opt"),
+def test_checkpoint_of_other_settings_is_rejected(tmp_path: Path):
+    gaussians, batch = small_scene(8)
+    config = TrainConfig(sh_degree=2)
+    state, _ = train_step(create_state(gaussians, config), batch)
+    for name, options, message in (
+        ("mcmc", {"strategy": MCMCStrategy()}, "strategy 'mcmc', not 'default'"),
+        ("moments", {"shN_moments": "bfloat16_row"}, "optimizer moments of the checkpoint"),
+        ("corrections", {"pose_opt": True}, "corrections"),
+        ("normalize", {"normalize": True}, "normalize=True"),
     ):
-        other = Trainer(create_splats_from_points(points, jnp.ones_like(points)), cfg)
-        path = other.save_checkpoint(tmp_path / name)
+        other = create_state(gaussians, dataclasses.replace(config, **options))
+        path = save_checkpoint(tmp_path / name, other)
+        here = state
+        if name == "normalize":
+            here = state.replace(config=dataclasses.replace(config, normalize=False))
         with pytest.raises(ValueError, match=message):
-            t.load_checkpoint(path)
-        assert t._bucket is bucket and t._bucket_dirty
-    assert math.isfinite(t.train_step(1, *args)["loss"])
+            load_checkpoint(path, here)
+    lower = create_state(small_scene(8, sh_degree=1)[0], TrainConfig(sh_degree=1))
+    with pytest.raises(ValueError, match="parameters of the checkpoint"):
+        load_checkpoint(save_checkpoint(tmp_path / "degree", lower), state)
+    # The state that was to be replaced is still good.
+    _, metrics = train_step(state, batch)
+    assert jnp.isfinite(metrics.loss)
 
 
-def test_checkpoint_restores_components_signals_and_adam_steps(tmp_path: Path):
-    pts = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
-    scene = create_splats_from_points(pts, jnp.ones_like(pts))
-    scene.component_names = ["left", "right"]
-    scene.component_index = jnp.array([0, 1])
-    scene.signal = {"tag": jnp.array([11, 22])}
-    cfg = TrainConfig(use_jit=False, shN_moment_dtype="bfloat16")
-    trainer = Trainer(scene, cfg)
-    opt = trainer.optimizers["shN"]
-    grad = jnp.full_like(scene.splats["shN"].get_value(), 0.13)
-    opt.step(grads=grad)
-    path = trainer.save_checkpoint(tmp_path / "ckpt", step=7)
-    resumed = Trainer(create_splats_from_points(pts[:1], pts[:1]), cfg)
-    resumed.load_checkpoint(path)
-    resumed.scene.validate()
-    np.testing.assert_array_equal(resumed.scene.get("right")["signal"]["tag"], [22])
-    resumed_opt = resumed.optimizers["shN"]
-    for optimizer in (opt, resumed_opt):
-        optimizer.step(grads=grad)
-    state = resumed_opt.state[id(resumed.scene.splats["shN"])]
-    assert int(state["step"]) == 2
-    np.testing.assert_array_equal(
-        state["exp_avg_sq"], opt.state[id(scene.splats["shN"])]["exp_avg_sq"]
+@pytest.mark.parametrize("shN_moments", ["float32", "bfloat16", "bfloat16_row", "rmsprop_row"])
+def test_checkpoint_restores_every_array(tmp_path: Path, shN_moments):
+    gaussians, batch = small_scene(12)
+    config = TrainConfig(
+        sh_degree=2,
+        sh_degree_interval=1,
+        shN_moments=shN_moments,
+        strategy=DefaultStrategy(refine_scale2d_stop_iter=100),
     )
+    extras = {"label": jnp.arange(12), "feature": jnp.ones((12, 2))}
+    state = create_state(gaussians, config, extras=extras)
+    state, _ = run_steps(state, batch, range(3))
+    path = save_checkpoint(tmp_path / "ckpt", state)
+    # The new state only needs to have the same settings.
+    resumed = load_checkpoint(path, create_state(jax.tree.map(lambda x: x[:5], gaussians), config))
+    assert (resumed.step, resumed.num_gaussians, resumed.stats.num_initial) == (3, 12, 12)
+    assert resumed.key == state.key
+    want, got = state_arrays(state), state_arrays(resumed)
+    assert {"stats.radii", "extras.label", "exp_avg_sq.shN"} <= want.keys() == got.keys()
+    for name, x in want.items():
+        assert got[name].dtype == x.dtype, name
+        np.testing.assert_array_equal(got[name], x, err_msg=name)
 
 
 def test_checkpoint_loads_without_the_device_that_saved_it(tmp_path: Path):
@@ -846,9 +813,14 @@ def test_checkpoint_loads_without_the_device_that_saved_it(tmp_path: Path):
     code = """
 import sys
 import jax
-from splatax.train import save_checkpoint
-means = jax.device_put(jax.numpy.arange(6.0).reshape(2, 3), jax.devices()[1])
-save_checkpoint(sys.argv[1], splats={"means": means}, step=3)
+from splatax import Gaussians
+from splatax.train import TrainConfig, create_state, save_checkpoint
+points = jax.device_put(jax.numpy.arange(6.0).reshape(2, 3), jax.devices()[1])
+gaussians = Gaussians.from_points(points, points, sh_degree=0)
+gaussians = jax.device_put(gaussians, jax.devices()[1])
+state = create_state(gaussians, TrainConfig(sh_degree=0))
+assert state.params.means.devices() == {jax.devices()[1]}
+save_checkpoint(sys.argv[1], state.replace(step=4))
 """
     two_devices = {
         "JAX_PLATFORMS": "cpu",
@@ -856,85 +828,63 @@ save_checkpoint(sys.argv[1], splats={"means": means}, step=3)
     }
     path = tmp_path / "ckpt"
     subprocess.run([sys.executable, "-c", code, path], env=os.environ | two_devices, check=True)
-    means = load_checkpoint(path)["splats"]["means"]
-    np.testing.assert_array_equal(means, np.arange(6.0).reshape(2, 3))
-    assert means.devices() == jnp.zeros(()).devices()
+    state = create_state(small_scene(4, sh_degree=0)[0], TrainConfig(sh_degree=0))
+    loaded = load_checkpoint(path, state)
+    assert loaded.step == 4
+    np.testing.assert_array_equal(loaded.gaussians.means, np.arange(6.0).reshape(2, 3))
+    assert loaded.params.means.devices() == state.params.means.devices()
 
 
-def test_legacy_checkpoint_restores_single_component_and_step(tmp_path: Path):
-    pts = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
-    trainer = Trainer(create_splats_from_points(pts, jnp.ones_like(pts)))
-    path = trainer.save_checkpoint(tmp_path / "legacy", step=7)
-    metadata = path / "metadata.json"
-    payload = json.loads(metadata.read_text())
-    del payload["opt_steps"], payload["metadata"]["component_names"]
-    metadata.write_text(json.dumps(payload))
+def test_checkpoints_of_older_versions(tmp_path: Path, monkeypatch):
+    """They lack some values, and kept the extras in two other places."""
+    gaussians, batch = small_scene(8)
+    config = TrainConfig(sh_degree=2)
+    state, _ = train_step(create_state(gaussians, config), batch)
+    file = _checkpoint._read(save_checkpoint(tmp_path / "ckpt", state))
+    tags = np.arange(8)
+    file["aux"] = {
+        "scene": {"params": {"component_index": tags // 4}},
+        "signal": {"params": {"tag": tags}},
+    }
+    file["strategy_scalars"] = {"scene_scale": 2.0}
+    file["metadata"] = {"config": {"strategy": "default"}}
+    monkeypatch.setattr(_checkpoint, "_read", lambda directory: file | {"aux": dict(file["aux"])})
+    resumed = load_checkpoint(tmp_path, create_state(gaussians, config))
+    assert (resumed.step, resumed.scene_scale, resumed.stats.num_initial) == (1, 2.0, 8)
+    assert resumed.shn_threshold == -1.0 and resumed.pairs[1:] == (0, 0)
+    arrays = state_arrays(resumed)
+    np.testing.assert_array_equal(arrays["extras.component_index"], tags // 4)
+    np.testing.assert_array_equal(arrays["extras.tag"], tags)
+    mcmc = dataclasses.replace(config, strategy=MCMCStrategy())
+    with pytest.raises(ValueError, match="strategy 'default', not 'mcmc'"):
+        load_checkpoint(tmp_path, create_state(gaussians, mcmc))
 
-    resumed = Trainer(create_splats_from_points(pts[:1], jnp.ones_like(pts[:1])))
-    assert resumed.load_checkpoint(path) == 7
-    resumed.scene.validate()
-    assert resumed.scene.num_gaussians() == 2
-    assert int(resumed.optimizers["means"].state[id(resumed.scene.splats["means"])]["step"]) == 8
 
-
-@pytest.mark.parametrize("strategy", ["default", "mcmc"])
-def test_orbax_checkpoint_save_and_resume_exact_parity(tmp_path: Path, strategy: str):
-    rng = np.random.default_rng(123)
-    pts = jnp.asarray(rng.uniform(-0.5, 0.5, size=(48, 3)), dtype=jnp.float32)
-    pts = pts.at[:, 2].set(jnp.asarray(rng.uniform(2.5, 4.0, size=(48,)), dtype=jnp.float32))
-    cols = jnp.asarray(rng.uniform(0.1, 0.9, size=(48, 3)), dtype=jnp.float32)
-    vm = jnp.eye(4, dtype=jnp.float32)[None]
-    K = jnp.array([[[48.0, 0.0, 16.0], [0.0, 48.0, 16.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    tgt = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, 32, 32, 3)), dtype=jnp.float32)
-
-    # Atomic gradient accumulation would make the two trainers drift apart regardless of the
-    # checkpoint; with deterministic gradients the resumed run must match bit for bit.
-    cfg = TrainConfig(
+@pytest.mark.parametrize("strategy", [DefaultStrategy(), MCMCStrategy()], ids=["default", "mcmc"])
+def test_resumed_training_matches_bit_for_bit(tmp_path: Path, strategy):
+    gaussians, batch = small_scene(48, seed=123, sh_degree=1, size=(32, 32), focal=48.0)
+    # Atomic gradient accumulation would make the two runs drift apart regardless of the
+    # checkpoint.
+    config = TrainConfig(
         max_steps=10,
         sh_degree=1,
-        strategy=strategy,  # type: ignore[arg-type]
+        strategy=strategy,
         means_lr_final=1.6e-5,
-        use_bucketing=True,
         bucket_min_size=64,
         deterministic=True,
     )
-    tr_cont = Trainer(create_splats_from_points(pts, cols, sh_degree=1), cfg)
-    tr_split = Trainer(create_splats_from_points(pts, cols, sh_degree=1), cfg)
-
-    for s in range(3):
-        tr_cont.train_step(s, vm, K, tgt)
-        tr_split.train_step(s, vm, K, tgt)
-
-    ckpt_path = tmp_path / f"orbax_{strategy}"
-    with pytest.raises(FileNotFoundError):
-        tr_split.load_checkpoint(ckpt_path)
-    assert tr_split.scene.num_gaussians() == 48
-    tr_split.save_checkpoint(ckpt_path, step=2)
-
-    # Restore into a fresh trainer initialized with DIFFERENT Gaussian count (16 vs 48)
-    tr_resumed = Trainer(create_splats_from_points(pts[:16], cols[:16], sh_degree=1), cfg)
-    loaded_step = tr_resumed.load_checkpoint(ckpt_path)
-    assert loaded_step == 2
-    assert tr_resumed.scene.num_gaussians() == 48
-    tr_resumed.scene.validate()
-    assert tr_resumed.scene.get(0)["splats"]["means"].shape == (48, 3)
-
-    for s in range(3, 6):
-        m_c = tr_cont.train_step(s, vm, K, tgt)
-        m_r = tr_resumed.train_step(s, vm, K, tgt)
-        np.testing.assert_allclose(m_r["loss"], m_c["loss"], atol=1e-5, rtol=1e-5)
-
-    tr_cont.sync_bucket()
-    tr_resumed.sync_bucket()
-    for k in ("means", "scales", "quats", "opacities", "sh0", "shN"):
-        np.testing.assert_array_equal(
-            np.asarray(tr_resumed.scene.splats[k].get_value()).view(np.uint32),
-            np.asarray(tr_cont.scene.splats[k].get_value()).view(np.uint32),
-            err_msg=k,
-        )
+    state, _ = run_steps(create_state(gaussians, config), batch, range(3))
+    path = save_checkpoint(tmp_path / "ckpt", state)
+    resumed = load_checkpoint(path, create_state(jax.tree.map(lambda x: x[:16], gaussians), config))
+    assert resumed.step == 3
+    results = [run_steps(run, batch, range(3, 6)) for run in (state, resumed)]
+    assert results[0][1] == results[1][1]
+    want, got = (state_arrays(run) for run, _ in results)
+    for name, x in want.items():
+        np.testing.assert_array_equal(got[name], x, err_msg=name)
 
 
-def test_metrics_psnr_ssim_lpips_and_trainer_evaluate(tmp_path: Path):
+def test_metrics_psnr_ssim_lpips_and_evaluate(tmp_path: Path):
     rng = np.random.default_rng(77)
     img = jnp.asarray(rng.uniform(0.1, 0.9, size=(32, 32, 3)), dtype=jnp.float32)
     noisy_small = jnp.clip(
@@ -966,184 +916,134 @@ def test_metrics_psnr_ssim_lpips_and_trainer_evaluate(tmp_path: Path):
     assert m_cc["cc_psnr"] > m_cc["psnr"] + 5.0
     assert m_cc["cc_lpips"] < m_cc["lpips"]
 
-    # Trainer.evaluate
+    # Metrics of a state
     img_path = tmp_path / "val.png"
     Image.fromarray(np.clip(np.rint(np.asarray(img) * 255.0), 0, 255).astype(np.uint8)).save(
         img_path
     )
-    cam = ColmapCamera(np.eye(4, dtype=np.float32), 40.0, 40.0, 16.0, 16.0, 32, 32)
-    pts = jnp.array(
-        [[0.0, 0.0, 3.0], [0.2, -0.1, 3.2], [-0.2, 0.2, 2.8], [0.1, 0.1, 3.1]], jnp.float32
-    )
-    cols = jnp.full((4, 3), 0.5, dtype=jnp.float32)
-    tr = Trainer(create_splats_from_points(pts, cols, sh_degree=1), TrainConfig(sh_degree=1))
-    ev = tr.evaluate([Frame(img_path, cam)], color_correct=True)
-    for k in ("psnr", "ssim", "lpips", "cc_psnr", "cc_ssim", "cc_lpips", "render_time_ms"):
-        assert k in ev and math.isfinite(ev[k])
+    cam = ColmapCamera(np.eye(4, dtype=np.float32), 64.0, 64.0, 16.0, 16.0, 32, 32)
+    state = create_state(small_scene(sh_degree=1)[0], TrainConfig(sh_degree=1))
+    frame = Frame(img_path, cam)
+    result = evaluate(state, [frame], color_correct=True)
+    names = ("psnr", "ssim", "lpips", "render_time_ms")
+    assert result.keys() == {*names, "cc_psnr", "cc_ssim", "cc_lpips", "num_frames"} | {
+        "num_gaussians"
+    }
+    assert all(math.isfinite(x) for x in result.values())
+    assert result["num_frames"] == 1.0 and result["num_gaussians"] == 73.0
+    rgb = render(state.gaussians, cam.to_cameras()).rgb
+    want = psnr(jnp.clip(rgb[0], 0.0, 1.0), frame.load_image())
+    assert result["psnr"] == pytest.approx(float(want), abs=1e-3)
+    with pytest.raises(ValueError, match="frames must not be empty"):
+        evaluate(state, [])
 
 
-def _render_scene(scene, cameras: Cameras) -> jax.Array:
-    names = ("means", "quats", "scales", "opacities", "sh0", "shN")
-    gaussians = Gaussians(*(scene.splats[name].get_value() for name in names))
-    rgb = render(gaussians, cameras).rgb
-    assert rgb is not None
-    return rgb
+#: Settings that keep the Gaussians as they are.
+_FIXED = dict.fromkeys(
+    ("means_lr", "scales_lr", "quats_lr", "opacities_lr", "sh0_lr", "shN_lr"), 0.0
+)
 
 
-def test_trainer_pose_opt_recovers_perturbed_extrinsics():
-    # Ground-truth Gaussian cluster rendered from known camera
-    key = jax.random.PRNGKey(31)
-    k1, k2, k3 = jax.random.split(key, 3)
+def test_pose_optimization_recovers_perturbed_extrinsics():
+    k1, k2, k3 = jax.random.split(jax.random.key(31), 3)
     n = 36
-    gt_means = jax.random.uniform(k1, (n, 3), minval=-0.6, maxval=0.6)
-    gt_means = gt_means.at[:, 2].set(jax.random.uniform(k2, (n,), minval=1.5, maxval=4.8))
-    gt_cols = jax.random.uniform(k3, (n, 3), minval=0.1, maxval=0.9)
-    scene = create_splats_from_points(
-        gt_means, gt_cols, sh_degree=0, init_opacity=0.85, init_scale=1.2
-    )
-    W, H = 48, 48
+    means = jax.random.uniform(k1, (n, 3), minval=-0.6, maxval=0.6)
+    means = means.at[:, 2].set(jax.random.uniform(k2, (n,), minval=1.5, maxval=4.8))
+    rgb = jax.random.uniform(k3, (n, 3), minval=0.1, maxval=0.9)
+    gaussians = Gaussians.from_points(means, rgb, sh_degree=0, opacity=0.85, scale=1.2)
     K = jnp.array([[[56.0, 0.0, 24.0], [0.0, 56.0, 24.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    vm_gt = jnp.eye(4, dtype=jnp.float32)[None]
+    right = Cameras(jnp.eye(4)[None], K, 48, 48)
+    target = render(gaussians, right).rgb
 
-    # Render exact GT target
-    gt_rgb = _render_scene(scene, Cameras(vm_gt, K, W, H))
-
-    # Perturb camera translation so loss is initially high, freeze splats with lr=0
-    vm_noisy = vm_gt.at[0, 0, 3].set(0.18).at[0, 1, 3].set(-0.12)
-    cfg = TrainConfig(
-        max_steps=60,
-        sh_degree=0,
-        means_lr=0.0,
-        scales_lr=0.0,
-        quats_lr=0.0,
-        opacities_lr=0.0,
-        sh0_lr=0.0,
-        shN_lr=0.0,
-        pose_opt=True,
-        pose_opt_lr=2.5e-2,
-        pose_opt_reg=0.0,
+    # The camera is at another position than that of the image.
+    wrong = right.replace(viewmats=right.viewmats.at[0, :2, 3].set(jnp.array([0.18, -0.12])))
+    config = TrainConfig(
+        max_steps=60, sh_degree=0, pose_opt=True, pose_opt_lr=2.5e-2, pose_opt_reg=0.0, **_FIXED
     )
-    tr = Trainer(scene, cfg, num_views=1)
-    idx0 = jnp.array([0], dtype=jnp.int32)
-    err_before = float(jnp.linalg.norm(vm_noisy[0, :3, 3] - vm_gt[0, :3, 3]))
-    losses = []
-    for s in range(55):
-        m = tr.train_step(s, vm_noisy, K, gt_rgb, image_ids=idx0)
-        losses.append(float(m["loss"]))
-
-    assert tr.pose_module is not None
-    vm_recovered = tr.pose_module.apply_to_viewmats(vm_noisy, idx0)
-    err_after = float(jnp.linalg.norm(vm_recovered[0, :3, 3] - vm_gt[0, :3, 3]))
+    state = create_state(gaussians, config)
+    state, losses = run_steps(state, Batch(wrong, target), range(55))
+    corrected = apply_pose_deltas_to_viewmats(state.aux.pose_embeds, wrong.viewmats, jnp.array([0]))
+    errors = [
+        jnp.linalg.norm((viewmats - right.viewmats)[0, :3, 3])
+        for viewmats in (wrong.viewmats, corrected)
+    ]
     assert losses[-1] < losses[0] * 0.35
-    assert err_after < err_before * 0.5
+    assert errors[1] < errors[0] * 0.5
+    np.testing.assert_array_equal(state.gaussians.means, gaussians.means)
 
 
-@pytest.mark.parametrize("post_mode", ["bilateral_grid", "ppisp"])
-def test_trainer_bilateral_grid_and_ppisp_compensate_color_shift(tmp_path: Path, post_mode: str):
-    key = jax.random.PRNGKey(88)
-    k1, k2, k3 = jax.random.split(key, 3)
+@pytest.mark.parametrize("post_processing", ["bilateral_grid", "ppisp"])
+def test_color_corrections_compensate_a_color_shift(tmp_path: Path, post_processing):
+    k1, k2, k3 = jax.random.split(jax.random.key(88), 3)
     n = 32
-    pts = jax.random.uniform(k1, (n, 3), minval=-0.5, maxval=0.5)
-    pts = pts.at[:, 2].set(jax.random.uniform(k2, (n,), minval=2.5, maxval=3.5))
-    cols = jax.random.uniform(k3, (n, 3), minval=0.2, maxval=0.8)
-    scene = create_splats_from_points(pts, cols, sh_degree=0, init_opacity=0.85, init_scale=1.3)
-    W, H = 40, 40
+    points = jax.random.uniform(k1, (n, 3), minval=-0.5, maxval=0.5)
+    points = points.at[:, 2].set(jax.random.uniform(k2, (n,), minval=2.5, maxval=3.5))
+    rgb = jax.random.uniform(k3, (n, 3), minval=0.2, maxval=0.8)
+    gaussians = Gaussians.from_points(points, rgb, sh_degree=0, opacity=0.85, scale=1.3)
     K = jnp.array([[[48.0, 0.0, 20.0], [0.0, 48.0, 20.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    vm = jnp.eye(4, dtype=jnp.float32)[None]
+    cameras = Cameras(jnp.eye(4)[None], K, 40, 40)
 
-    base_rgb = _render_scene(scene, Cameras(vm, K, W, H))
-    # Apply global exposure + channel tint to simulate uncalibrated camera view
-    shifted_target = jnp.clip(
-        base_rgb * jnp.array([1.35, 0.85, 0.70], dtype=jnp.float32) + 0.05, 0.0, 1.0
-    )
-
-    cfg = TrainConfig(
+    # The second image and camera have another exposure and tint.
+    tint = jnp.array([1.35, 0.85, 0.70], dtype=jnp.float32)
+    target = jnp.clip(render(gaussians, cameras).rgb * tint + 0.05, 0.0, 1.0)
+    batch = Batch(cameras, target, image_ids=jnp.array([1]), camera_ids=jnp.array([1]))
+    config = TrainConfig(
         max_steps=30,
         sh_degree=0,
-        means_lr=0.0,
-        scales_lr=0.0,
-        quats_lr=0.0,
-        opacities_lr=0.0,
-        sh0_lr=0.0,
-        shN_lr=0.0,
-        post_processing=post_mode,  # type: ignore[arg-type]
+        post_processing=post_processing,
         bilateral_grid_lr=2e-2,
         bilateral_grid_tv_weight=0.5,
         ppisp_lr=3e-2,
         ppisp_reg_weight=1e-3,
+        **_FIXED,
     )
-    tr = Trainer(scene, cfg, num_views=1, num_cameras=1)
-    idx0 = jnp.array([0], dtype=jnp.int32)
-    losses = [
-        float(tr.train_step(s, vm, K, shifted_target, image_ids=idx0, camera_ids=idx0)["loss"])
-        for s in range(25)
-    ]
+    first = create_state(gaussians, config, num_views=2, num_cameras=2)
+    initial = jax.tree.map(np.array, first.aux.post_params)
+    state, losses = run_steps(first, batch, range(25))
     assert losses[-1] < losses[0] * 0.45
+    for x, before in zip(
+        jax.tree.leaves(state.aux.post_params), jax.tree.leaves(initial), strict=True
+    ):
+        assert jnp.any(x[1] != before[1]) and jnp.all(x[0] == before[0])
 
-    # Verify Orbax checkpoint round-trip preserves auxiliary module state
-    ckpt = tmp_path / f"ckpt_{post_mode}"
-    tr.save_checkpoint(ckpt, step=24)
-    tr2 = Trainer(
-        create_splats_from_points(pts, cols, sh_degree=0), cfg, num_views=1, num_cameras=1
-    )
-    assert tr2.load_checkpoint(ckpt) == 24
-    l_after = float(
-        tr2.train_step(25, vm, K, shifted_target, image_ids=idx0, camera_ids=idx0)["loss"]
-    )
-    assert math.isfinite(l_after) and l_after < losses[0] * 0.5
+    # A checkpoint keeps the corrections and the state of their optimizer.
+    path = save_checkpoint(tmp_path / "ckpt", state)
+    resumed = load_checkpoint(path, create_state(gaussians, config, num_views=2, num_cameras=2))
+    assert resumed.step == 25
+    for x, want in zip(jax.tree.leaves(resumed.aux), jax.tree.leaves(state.aux), strict=True):
+        np.testing.assert_array_equal(x, want)
+    with pytest.raises(ValueError, match=f"parameters of '{post_processing}'"):
+        load_checkpoint(path, create_state(gaussians, config, num_views=3, num_cameras=3))
 
 
-def test_trainer_sparse_depth_loss_and_train_resume(tmp_path: Path):
-    syn_dir = bench_dataset.build_synthetic_colmap_scene(
+def test_sparse_depth_loss_and_resumed_training(tmp_path: Path):
+    scene = bench_dataset.build_synthetic_colmap_scene(
         tmp_path / "syn_depth", num_views=8, width=32, height=32, num_gt_splats=28, seed=19
     )
-    parser = ColmapParser(syn_dir, factor=1, normalize=True, test_every=4)
-    train_frames = ColmapDataset(parser, split="train", load_depths=True).to_frames()
-    val_frames = ColmapDataset(parser, split="val").to_frames()
-    pts = jnp.asarray(parser.points, dtype=jnp.float32)
-    cols = jnp.asarray(parser.points_rgb, dtype=jnp.float32) / 255.0
-
-    ckpt_dir = tmp_path / "ckpts"
-    cfg = TrainConfig(
-        max_steps=4,
-        sh_degree=1,
-        depth_loss=True,
-        depth_lambda=0.05,
-        means_lr_final=1.6e-5,
-    )
-    tr1 = train(
-        train_frames,
-        pts,
-        cols,
-        cfg,
-        val_frames=val_frames,
-        checkpoint_dir=ckpt_dir,
+    parser = ColmapParser(scene, factor=1, normalize=True, test_every=4)
+    frames = ColmapDataset(parser, split="train", load_depths=True).to_frames()
+    points = jnp.asarray(parser.points, dtype=jnp.float32)
+    rgb = jnp.asarray(parser.points_rgb, dtype=jnp.float32) / 255.0
+    options = dict(
+        val_frames=ColmapDataset(parser, split="val").to_frames(),
+        checkpoint_dir=tmp_path / "ckpts",
         save_steps=(4,),
-        eval_steps=(4,),
+        eval_steps=(4, 6),
         log_every=2,
     )
-    assert (ckpt_dir / "step_000004" / "metadata.json").exists()
-    assert tr1.last_eval_metrics is not None and math.isfinite(tr1.last_eval_metrics["psnr"])
+    config = TrainConfig(
+        max_steps=4, sh_degree=1, depth_loss=True, depth_lambda=0.05, means_lr_final=1.6e-5
+    )
+    state, evaluations = train_and_evaluate(frames, points, rgb, config, **options)
+    assert state.step == 4 and list(evaluations) == [4]
+    checkpoint = tmp_path / "ckpts" / "step_000004"
 
-    # Resume for 2 more steps from Orbax checkpoint
-    cfg2 = TrainConfig(
-        max_steps=6,
-        sh_degree=1,
-        depth_loss=True,
-        depth_lambda=0.05,
-        means_lr_final=1.6e-5,
+    longer = dataclasses.replace(config, max_steps=6)
+    state, evaluations = train_and_evaluate(
+        frames, points, rgb, longer, resume_from=checkpoint, **options
     )
-    tr2 = train(
-        train_frames,
-        pts,
-        cols,
-        cfg2,
-        val_frames=val_frames,
-        resume_from=ckpt_dir / "step_000004",
-        eval_steps=(6,),
-        log_every=2,
-    )
-    assert tr2.last_eval_metrics is not None and math.isfinite(tr2.last_eval_metrics["lpips"])
+    assert state.step == 6 and list(evaluations) == [6]
+    assert math.isfinite(evaluations[6]["psnr"]) and math.isfinite(evaluations[6]["lpips"])
 
 
 def test_m360_cold_cache_flag_reaches_both_workers(tmp_path: Path, monkeypatch):

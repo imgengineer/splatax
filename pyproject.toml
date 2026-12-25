@@ -147,8 +147,6 @@ select = [
 ]
 ignore = [
     "B023",  # Intentional closure captures in JAX/MLIR/CuTe loop factories
-    "B024",  # Base classes with optional override hooks (no required abstract methods)
-    "B027",  # Optional no-op lifecycle hooks in base Strategy/Scene classes
     "C408",  # Readable keyword-arg dict(...) builders in tests/helpers
 ]
 
@@ -158,6 +156,7 @@ extend-immutable-calls = [
     "splatax._src.cameras.UnscentedTransform",
     "splatax.rendering._common.StepOptions",
     "splatax.rendering._config.RenderConfig",
+    "splatax.train._config.TrainConfig",
 ]
 
 [tool.ruff.lint.isort]

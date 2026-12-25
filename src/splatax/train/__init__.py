@@ -1,30 +1,36 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Training of Gaussian scenes."""
+"""Training of Gaussians on posed images."""
 
-from ._bucket import BucketedSplats, bucket_capacity, pad_splats_to_bucket, unpad_grads_from_bucket
+from ._batch import Batch
 from ._checkpoint import load_checkpoint, save_checkpoint
-from ._cli import main, train
+from ._cli import main
 from ._compilation_cache import enable_compilation_cache
-from ._config import TrainConfig, create_splats_from_points, parse_resolution_schedule_arg
+from ._config import TrainConfig, parse_resolution_schedule_arg
+from ._eval import evaluate
+from ._loop import train_and_evaluate
+from ._pairs import PairBuffer
 from ._schedulers import TwoStageScheduler, TwoStageScheduleStep
-from ._trainer import Trainer
+from ._state import AuxState, TrainState, create_state
+from ._train_step import Metrics, train_step
 
 __all__ = [
-    "BucketedSplats",
+    "AuxState",
+    "Batch",
+    "Metrics",
+    "PairBuffer",
     "TrainConfig",
-    "Trainer",
+    "TrainState",
     "TwoStageScheduleStep",
     "TwoStageScheduler",
-    "bucket_capacity",
-    "create_splats_from_points",
+    "create_state",
     "enable_compilation_cache",
+    "evaluate",
     "load_checkpoint",
     "main",
-    "pad_splats_to_bucket",
     "parse_resolution_schedule_arg",
     "save_checkpoint",
-    "train",
-    "unpad_grads_from_bucket",
+    "train_and_evaluate",
+    "train_step",
 ]

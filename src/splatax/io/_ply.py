@@ -572,8 +572,11 @@ def to_bytes(gaussians: Gaussians, format: FileFormat = "ply") -> bytes:
         raise ValueError(
             f"Expected Gaussians without batch dimensions, got {gaussians.means.shape}"
         )
+    if gaussians.sh0 is None:
+        raise ValueError("The file formats need Gaussians with colors, but sh0 is None")
+    shN = np.zeros((n, 0, 3), np.float32) if gaussians.shN is None else _to_numpy(gaussians.shN)
     # Coefficients by color channel first, as in the files.
-    shN = np.swapaxes(_to_numpy(gaussians.shN), 1, 2).reshape(n, 3 * gaussians.shN.shape[1])
+    shN = np.swapaxes(shN, 1, 2).reshape(n, 3 * shN.shape[1])
     arrays: list[Any] = [
         _to_numpy(gaussians.means),
         _to_numpy(gaussians.log_scales),
@@ -596,8 +599,13 @@ def to_bytes(gaussians: Gaussians, format: FileFormat = "ply") -> bytes:
 
 
 def save(path: str | Path, gaussians: Gaussians, format: FileFormat = "ply") -> None:
-    """Write ``gaussians`` to a file. The formats are those of :func:`to_bytes`."""
-    Path(path).write_bytes(to_bytes(gaussians, format))
+    """Write ``gaussians`` to a file, and create its directory if there is none.
+
+    The formats are those of :func:`to_bytes`.
+    """
+    data = to_bytes(gaussians, format)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_bytes(data)
 
 
 __all__ = [

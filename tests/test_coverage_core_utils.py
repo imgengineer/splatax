@@ -28,7 +28,6 @@ from splatax.data import (
     knn_scale_init,
     multi_frame_depth_unprojection,
 )
-from splatax.densify import compute_relocation
 from splatax.losses import (
     FusedGaussianLosses,
     LinearLambdaScheduler,
@@ -700,7 +699,7 @@ def test_hexplane_init_utils_and_misc(tmp_path):
     np.testing.assert_allclose(jnp.linalg.norm(points, axis=-1), 1.0, rtol=1e-6)
     assert not jnp.any(ops.depth_to_normals(depth, cameras))
 
-    # TwoStageScheduler & compute_relocation sanity.
+    # TwoStageScheduler.
     with pytest.raises(ValueError):
         TwoStageScheduler(-1, 5)
     sched = TwoStageScheduler(2, 5, coarse_frame_index=0)
@@ -710,9 +709,6 @@ def test_hexplane_init_utils_and_misc(tmp_path):
             sched.step(*bad_args)
     with pytest.raises(ValueError):
         TwoStageScheduler(1, 1, coarse_frame_index=5).step(0, 3)
-    binoms = jnp.array([[1, 0], [1, 1]], dtype=jnp.float32)
-    no, ns = compute_relocation(jnp.array([0.5]), jnp.ones((1, 3)), jnp.array([2]), binoms)
-    assert no.shape == (1,) and ns.shape == (1, 3)
 
     # EndoNeRF validation branches.
     with pytest.raises(FileNotFoundError):

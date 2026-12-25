@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Orbax-checkpoint persistence for splatax scenes and ``Trainer`` state."""
+"""Checkpoints of the training."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 import tempfile
-from dataclasses import asdict, is_dataclass
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -16,53 +17,293 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
-from flax import nnx
-from jax import Array
+
+from ..densify import DefaultStrategy
+from ..densify._padding import resized
+from ._config import TrainConfig
+from ._pairs import PairBuffer, empty_record
+from ._state import (
+    AuxState,
+    TrainState,
+    array_device,
+    empty_stats,
+    from_dict,
+    moment_shapes,
+    place_state,
+    to_dict,
+    training_capacity,
+    uses_radii,
+    uses_stats,
+)
+
+_FORMAT = "splatax_orbax_v1"
 
 
-def _is_prng_key(val: Any) -> bool:
-    return isinstance(val, jax.Array) and jnp.issubdtype(val.dtype, jax.dtypes.prng_key)
+def save_checkpoint(path: str | Path, state: TrainState, *, overwrite: bool = True) -> Path:
+    """Save the training with Orbax, to continue it with :func:`load_checkpoint`.
+
+    Args:
+        path: Directory to create.
+        state: State of the training.
+        overwrite: Whether to replace a checkpoint at ``path``. Only an empty directory or a
+            checkpoint without other files is replaced, once the new one is complete.
+
+    Returns:
+        The absolute path of the directory. ``arrays/`` holds the arrays, and ``metadata.json`` the
+        settings and all other values.
+    """
+    directory = Path(path).absolute()
+    _check_checkpoint_target(directory, overwrite)
+    config, step, n = state.config, int(state.step), int(state.num_gaussians)
+
+    def unpadded(arrays: Mapping[str, Any]) -> dict[str, np.ndarray]:
+        return {name: np.asarray(x)[:n] for name, x in arrays.items()}
+
+    stats = {name: getattr(state.stats, name) for name in _used_stats(config, step)}
+    tree: dict[str, Any] = {
+        "splats": unpadded(to_dict(state.params)),
+        "opt_exp_avg": unpadded(to_dict(state.exp_avg)),
+        "opt_exp_avg_sq": unpadded(to_dict(state.exp_avg_sq)),
+        "strategy_arrays": {
+            **unpadded(stats),
+            "_rng_key": np.asarray(jax.random.key_data(state.key)),
+        },
+        "aux": {
+            name: {"params": jax.tree.map(np.asarray, params), "opt_leaves": _leaves(opt_state)}
+            for name, (params, opt_state) in _aux_entries(state).items()
+        },
+    }
+    if state.extras:
+        tree["aux"]["extras"] = {"params": unpadded(state.extras)}
+    arrays, empty_arrays = _strip_empty_arrays(tree)
+    metadata = {
+        "format": _FORMAT,
+        "step": step - 1,
+        "num_gaussians": n,
+        "strategy_scalars": {"_budget_init_n": state.stats.num_initial},
+        "strategy_prng_keys": ["_rng_key"],
+        "empty_arrays": empty_arrays,
+        "metadata": {
+            "strategy": _strategy_name(state),
+            "scene_scale": state.scene_scale,
+            "shn_v_thr": float(state.shn_threshold),
+            "pair_buffer": [int(state.pairs.size), int(state.pairs.demand)],
+            "config": dataclasses.asdict(config),
+        },
+    }
+
+    # Finish both files on the destination filesystem before moving the previous checkpoint.
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory.parent, prefix=f".{directory.name}-") as tmp:
+        # The temporary directory is private (0700). Its subdirectory follows the umask.
+        staged = Path(tmp) / directory.name
+        staged.mkdir()
+        with ocp.StandardCheckpointer() as checkpointer:
+            checkpointer.save(staged / "arrays", arrays)
+            checkpointer.wait_until_finished()
+        (staged / "metadata.json").write_text(
+            json.dumps(metadata, indent=2, sort_keys=True, default=_to_json), encoding="utf-8"
+        )
+        if directory.exists() or directory.is_symlink():
+            _check_checkpoint_target(directory, overwrite)
+            previous = directory.rename(Path(f"{tmp}.previous"))
+            try:
+                staged.rename(directory)
+            except BaseException:
+                previous.rename(directory)
+                raise
+            shutil.rmtree(previous)
+        else:
+            staged.rename(directory)
+    return directory
 
 
-def _to_jsonable(obj: Any) -> Any:
-    if isinstance(obj, Path):
-        return str(obj)
-    if isinstance(obj, (bool, int, float, str)) or obj is None:
-        return obj
-    if isinstance(obj, (np.integer,)):
-        return int(obj)
-    if isinstance(obj, (np.floating,)):
-        return float(obj)
-    if isinstance(obj, (list, tuple)):
-        return [_to_jsonable(x) for x in obj]
-    if isinstance(obj, dict):
-        return {str(k): _to_jsonable(v) for k, v in obj.items()}
-    if is_dataclass(obj) and not isinstance(obj, type):
-        return _to_jsonable(asdict(obj))
-    return str(obj)
+def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
+    """Continue a training that :func:`save_checkpoint` has saved.
+
+    Args:
+        path: Directory of the checkpoint.
+        state: State of :func:`create_state` for this training. The result has its settings, which
+            may differ from the saved ones, except for those that decide which arrays there are.
+            Its arrays only tell the expected shapes and the device.
+
+    Returns:
+        The saved state, including the size of the scene.
+    """
+    file = _read(Path(path).resolve())
+    config, scalars, metadata = state.config, file["strategy_scalars"], file["metadata"]
+    saved_config = metadata.get("config", {})
+    strategy = metadata.get("strategy", saved_config.get("strategy"))
+    if strategy not in (None, _strategy_name(state)):
+        raise ValueError(
+            f"The checkpoint was trained with the strategy {strategy!r}, not "
+            f"{_strategy_name(state)!r}"
+        )
+    normalize = saved_config.get("normalize", metadata.get("normalize"))
+    if None not in (normalize, config.normalize) and normalize != config.normalize:
+        raise ValueError(
+            f"The checkpoint was trained with normalize={normalize}, this run has "
+            f"normalize={config.normalize}, so its cameras are in another coordinate frame"
+        )
+
+    # Every array needs the shape and type that the compiled step expects.
+    n, splats = file["num_gaussians"], file["splats"]
+    _check_arrays(
+        "parameters",
+        splats,
+        {
+            name: jax.ShapeDtypeStruct((n, *x.shape[1:]), x.dtype)
+            for name, x in to_dict(state.params).items()
+        },
+    )
+    params = from_dict(splats)
+    moments = []
+    for key, shapes in zip(
+        ("opt_exp_avg", "opt_exp_avg_sq"), moment_shapes(params, config.shN_moments), strict=True
+    ):
+        saved, expected = file.get(key, {}), to_dict(shapes)
+        # Parameters that were not trained have no moments, and those of an empty array hold
+        # nothing that could be incompatible.
+        saved = {
+            name: saved[name] if name in saved and x.size > 0 else np.zeros(x.shape, x.dtype)
+            for name, x in expected.items()
+        }
+        _check_arrays("optimizer moments", saved, expected)
+        moments.append(from_dict(saved))
+
+    step = file["step"] + 1
+    device = array_device(state.params.means)
+    capacity = training_capacity(config, n)
+    strategy_arrays = file.get("strategy_arrays", {})
+    stats = empty_stats(config, step, capacity, device, int(scalars.get("_budget_init_n", n)))
+    for name in _used_stats(config, step):
+        x = strategy_arrays.get(name)
+        if x is None:
+            continue
+        _check_arrays("statistics", {name: x}, {name: jax.ShapeDtypeStruct((n,), jnp.float32)})
+        stats = stats.replace(**{name: jax.device_put(resized(x, capacity), device)})
+    key = state.key
+    if "_rng_key" in strategy_arrays:
+        key = jax.random.wrap_key_data(jnp.asarray(strategy_arrays["_rng_key"]))
+
+    aux: dict[str, Any] = file.get("aux", {})
+    extras: dict[str, Any] = {}
+    # Older versions kept arrays with one row per Gaussian in the last two entries.
+    for name in ("extras", "scene", "signal"):
+        extras.update(aux.pop(name, {}).get("params", {}))
+    size, demand = metadata.get("pair_buffer", (0, 0))
+    return place_state(
+        state.replace(
+            step=step,
+            num_gaussians=n,
+            params=params,
+            exp_avg=moments[0],
+            exp_avg_sq=moments[1],
+            stats=stats,
+            key=key,
+            aux=_restored_aux(state, aux),
+            extras=extras,
+            shn_threshold=float(metadata.get("shn_v_thr", -1.0)),
+            sorted_at=-1,
+            pairs=PairBuffer(empty_record(device), size, demand),
+            scene_scale=float(
+                metadata.get("scene_scale", scalars.get("scene_scale", state.scene_scale))
+            ),
+        ),
+        device,
+    )
 
 
-def _extract_optax_adam_arrays(opt_state: Any) -> dict[str, Any]:
-    """Serialize Optax Adam/AdamW state (count, mu, nu) into a pure array tree."""
-    # Optax chains states in tuples (e.g. (ScaleByAdamState, EmptyState) or
-    # (ScaleByAdamState, ScaleByLearningRateState)).
-    leaves = jax.tree_util.tree_leaves(opt_state)
-    return {f"leaf_{i}": jnp.asarray(v) for i, v in enumerate(leaves)}
+def _strategy_name(state: TrainState) -> str:
+    return "default" if isinstance(state.config.strategy, DefaultStrategy) else "mcmc"
 
 
-def _restore_optax_adam_state(template_state: Any, saved: dict[str, Any]) -> Any:
-    """Restore an Optax optimizer state matching ``template_state`` pytree structure."""
-    treedef = jax.tree_util.tree_structure(template_state)
-    template_leaves = jax.tree_util.tree_leaves(template_state)
-    if set(saved) != {f"leaf_{i}" for i in range(len(template_leaves))}:
-        raise ValueError("Incompatible checkpoint optimizer tree")
-    restored_leaves = []
-    for i, template in enumerate(template_leaves):
-        arr = jnp.asarray(saved[f"leaf_{i}"])
-        if arr.shape != template.shape or arr.dtype != template.dtype:
-            raise ValueError(f"Incompatible checkpoint optimizer leaf {i}")
-        restored_leaves.append(arr)
-    return jax.tree_util.tree_unflatten(treedef, restored_leaves)
+def _used_stats(config: TrainConfig, step: int) -> tuple[str, ...]:
+    """Fields of ``TrainState.stats`` that step ``step`` uses."""
+    if not uses_stats(config, step):
+        return ()
+    return ("grad2d", "count", "radii") if uses_radii(config, step) else ("grad2d", "count")
+
+
+def _to_json(x: Any) -> Any:
+    """A value of the settings that is no Python number, such as a NumPy one."""
+    return x.item() if isinstance(x, np.generic) else str(x)
+
+
+def _aux_entries(state: TrainState) -> dict[str, tuple[dict[str, Any], Any]]:
+    """Named parameters and optimizer state of each kind of correction of the training images."""
+    aux = state.aux
+    entries: dict[str, tuple[dict[str, Any], Any]] = {}
+    if aux.pose_embeds is not None:
+        entries["pose_opt"] = ({"embeds": aux.pose_embeds}, aux.pose_opt_state)
+    if state.config.post_processing == "bilateral_grid":
+        entries["bilateral_grid"] = ({"grids": aux.post_params}, aux.post_opt_state)
+    elif state.config.post_processing == "ppisp":
+        entries["ppisp"] = (aux.post_params, aux.post_opt_state)
+    return entries
+
+
+def _restored_aux(state: TrainState, saved: Mapping[str, Any]) -> AuxState:
+    """Corrections of the training images with the values ``saved``."""
+    expected = _aux_entries(state)
+    if saved.keys() != expected.keys():
+        raise ValueError(
+            f"The checkpoint holds the corrections {sorted(saved)}, and the settings ask for "
+            f"{sorted(expected)}"
+        )
+    aux = state.aux
+    for name, (params, opt_state) in expected.items():
+        arrays, leaves = saved[name].get("params", {}), saved[name].get("opt_leaves", {})
+        _check_arrays(f"parameters of {name!r}", arrays, params)
+        _check_arrays(f"optimizer state of {name!r}", leaves, _leaves(opt_state))
+        treedef = jax.tree.structure(opt_state)
+        opt_state = treedef.unflatten([leaves[f"leaf_{i}"] for i in range(treedef.num_leaves)])
+        if name == "pose_opt":
+            aux = aux._replace(pose_embeds=arrays["embeds"], pose_opt_state=opt_state)
+        else:
+            post_params = arrays["grids"] if name == "bilateral_grid" else arrays
+            aux = aux._replace(post_params=post_params, post_opt_state=opt_state)
+    return aux
+
+
+def _leaves(opt_state: Any) -> dict[str, np.ndarray]:
+    """Arrays of an Optax state by their position."""
+    return {f"leaf_{i}": np.asarray(x) for i, x in enumerate(jax.tree.leaves(opt_state))}
+
+
+def _check_arrays(what: str, saved: Mapping[str, Any], expected: Mapping[str, Any]) -> None:
+    def describe(arrays: Mapping[str, Any]) -> dict[str, str]:
+        return {name: f"{x.dtype}{list(x.shape)}" for name, x in arrays.items()}
+
+    if describe(saved) != describe(expected):
+        raise ValueError(
+            f"The {what} of the checkpoint are {describe(saved)}, and the settings need "
+            f"{describe(expected)}"
+        )
+
+
+def _read(directory: Path) -> dict[str, Any]:
+    """Arrays, as NumPy arrays, and other values of a checkpoint."""
+    metadata_path, arrays_path = directory / "metadata.json", directory / "arrays"
+    if not metadata_path.exists() or not arrays_path.exists():
+        raise FileNotFoundError(
+            f"No checkpoint at {directory}: metadata.json or arrays/ is missing"
+        )
+    file = json.loads(metadata_path.read_text(encoding="utf-8"))
+    tree: dict[str, Any] = {}
+    if file.get("has_orbax_arrays", True):
+        with ocp.PyTreeCheckpointer() as checkpointer:
+            arrays = checkpointer.metadata(arrays_path).item_metadata.tree
+            as_numpy = jax.tree.map(lambda _: ocp.RestoreArgs(restore_type=np.ndarray), arrays)
+            tree = checkpointer.restore(arrays_path, restore_args=as_numpy)
+    _restore_empty_arrays(tree, file.get("empty_arrays", {}))
+    return {
+        **tree,
+        "step": int(file.get("step", 0)),
+        "num_gaussians": int(file.get("num_gaussians", 0)),
+        "strategy_scalars": file.get("strategy_scalars", {}),
+        "metadata": file.get("metadata", {}),
+    }
 
 
 def _strip_empty_arrays(
@@ -80,7 +321,7 @@ def _strip_empty_arrays(
                 cleaned[k] = sub_clean
             empty_specs.update(sub_empty)
         else:
-            arr = jnp.asarray(v)
+            arr = np.asarray(v)
             if arr.size == 0:
                 empty_specs["/".join(path_key)] = {
                     "shape": [int(d) for d in arr.shape],
@@ -98,7 +339,7 @@ def _restore_empty_arrays(tree: dict[str, Any], empty_specs: dict[str, dict[str,
         cur = tree
         for p in parts[:-1]:
             cur = cur.setdefault(p, {})
-        cur[parts[-1]] = jnp.zeros(tuple(spec["shape"]), dtype=jnp.dtype(spec["dtype"]))
+        cur[parts[-1]] = np.zeros(tuple(spec["shape"]), dtype=jnp.dtype(spec["dtype"]))
 
 
 def _check_checkpoint_target(path: Path, overwrite: bool) -> None:
@@ -117,197 +358,6 @@ def _check_checkpoint_target(path: Path, overwrite: bool) -> None:
         metadata = path / "metadata.json"
         if metadata.is_file():
             payload = json.loads(metadata.read_text(encoding="utf-8"))
-            if isinstance(payload, dict) and payload.get("format") == "splatax_orbax_v1":
+            if isinstance(payload, dict) and payload.get("format") == _FORMAT:
                 return
     raise FileExistsError(f"Refusing to replace a non-checkpoint directory: {path}")
-
-
-def save_checkpoint(
-    path: str | Path,
-    *,
-    splats: dict[str, Any],
-    step: int = 0,
-    optimizers: dict[str, Any] | None = None,
-    strategy_state: dict[str, Any] | None = None,
-    aux_state: dict[str, Any] | None = None,
-    metadata: dict[str, Any] | None = None,
-    overwrite: bool = True,
-) -> Path:
-    """Save splat parameters, optimizer moments, strategy state, and aux modules via Orbax.
-
-    Overwrite only replaces an empty directory or an existing splatax checkpoint
-    containing no other top-level entries.
-
-    Layout on disk::
-
-        <path>/
-          arrays/         # Orbax StandardCheckpointer array PyTree
-          metadata.json   # step, scalars, PRNG key registry, config metadata
-    """
-    ckpt_dir = Path(path).absolute()
-    _check_checkpoint_target(ckpt_dir, overwrite)
-
-    splat_arrays: dict[str, Array] = {}
-    for name, val in splats.items():
-        arr = val.get_value() if isinstance(val, nnx.Variable) else jnp.asarray(val)
-        splat_arrays[str(name)] = jnp.asarray(arr)
-
-    opt_exp_avg: dict[str, Array] = {}
-    opt_exp_avg_sq: dict[str, Array] = {}
-    opt_steps: dict[str, int] = {}
-    opt_lrs: dict[str, float] = {}
-    if optimizers is not None:
-        for name, opt in optimizers.items():
-            if name not in splat_arrays:
-                continue
-            group = opt.param_groups[0]
-            opt_lrs[str(name)] = float(group["lr"])
-            p = group["params"][0]
-            st = opt._ensure_state(p, splat_arrays[str(name)])
-            opt_steps[str(name)] = int(st["step"])
-            opt_exp_avg[str(name)] = jnp.asarray(st["exp_avg"])
-            opt_exp_avg_sq[str(name)] = jnp.asarray(st["exp_avg_sq"])
-
-    strategy_arrays: dict[str, Array] = {}
-    strategy_scalars: dict[str, Any] = {}
-    strategy_prng_keys: list[str] = []
-    if strategy_state is not None:
-        for k, v in strategy_state.items():
-            if v is None:
-                strategy_scalars[str(k)] = None
-            elif _is_prng_key(v):
-                strategy_arrays[str(k)] = jax.random.key_data(v)
-                strategy_prng_keys.append(str(k))
-            elif isinstance(v, (jax.Array, np.ndarray)):
-                strategy_arrays[str(k)] = jnp.asarray(v)
-            elif isinstance(v, (bool, int, float, str)):
-                strategy_scalars[str(k)] = v
-
-    array_tree: dict[str, Any] = {"splats": splat_arrays}
-    if opt_exp_avg:
-        array_tree["opt_exp_avg"] = opt_exp_avg
-        array_tree["opt_exp_avg_sq"] = opt_exp_avg_sq
-    if strategy_arrays:
-        array_tree["strategy_arrays"] = strategy_arrays
-
-    aux_tree: dict[str, Any] = {}
-    if aux_state:
-        for mod_name, mod_payload in aux_state.items():
-            entry: dict[str, Any] = {}
-            if "params" in mod_payload:
-                entry["params"] = {str(k): jnp.asarray(v) for k, v in mod_payload["params"].items()}
-            if "opt_state" in mod_payload and mod_payload["opt_state"] is not None:
-                entry["opt_leaves"] = _extract_optax_adam_arrays(mod_payload["opt_state"])
-            if entry:
-                aux_tree[str(mod_name)] = entry
-    if aux_tree:
-        array_tree["aux"] = aux_tree
-
-    cleaned_tree, empty_specs = _strip_empty_arrays(array_tree)
-    meta_payload: dict[str, Any] = {
-        "format": "splatax_orbax_v1",
-        "step": int(step),
-        "num_gaussians": int(splat_arrays["means"].shape[0]) if "means" in splat_arrays else 0,
-        "opt_lrs": opt_lrs,
-        "opt_steps": opt_steps,
-        "strategy_scalars": _to_jsonable(strategy_scalars),
-        "strategy_prng_keys": strategy_prng_keys,
-        "aux_modules": sorted(aux_tree.keys()),
-        "empty_arrays": empty_specs,
-        "has_orbax_arrays": bool(cleaned_tree),
-    }
-    if metadata:
-        meta_payload["metadata"] = _to_jsonable(metadata)
-
-    # Finish both files on the destination filesystem before moving the previous checkpoint.
-    ckpt_dir.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=ckpt_dir.parent, prefix=f".{ckpt_dir.name}-") as tmp:
-        # The temporary directory is private (0700). Its subdirectory follows the umask.
-        staged = Path(tmp) / ckpt_dir.name
-        staged.mkdir()
-        arrays_dir = staged / "arrays"
-        if cleaned_tree:
-            with ocp.StandardCheckpointer() as checkpointer:
-                checkpointer.save(arrays_dir, cleaned_tree)
-                checkpointer.wait_until_finished()
-        else:
-            arrays_dir.mkdir()
-        (staged / "metadata.json").write_text(
-            json.dumps(meta_payload, indent=2, sort_keys=True), encoding="utf-8"
-        )
-        if ckpt_dir.exists() or ckpt_dir.is_symlink():
-            _check_checkpoint_target(ckpt_dir, overwrite)
-            previous = ckpt_dir.rename(Path(f"{tmp}.previous"))
-            try:
-                staged.rename(ckpt_dir)
-            except BaseException:
-                previous.rename(ckpt_dir)
-                raise
-            shutil.rmtree(previous)
-        else:
-            staged.rename(ckpt_dir)
-    return ckpt_dir
-
-
-def load_checkpoint(path: str | Path) -> dict[str, Any]:
-    """Load an Orbax checkpoint saved by :func:`save_checkpoint`.
-
-    Returns a dictionary containing ``step``, ``splats``, ``opt_exp_avg``,
-    ``opt_exp_avg_sq``, ``opt_steps``, ``opt_lrs``, ``strategy_state``, ``aux``, and ``metadata``.
-    """
-    ckpt_dir = Path(path).resolve()
-    meta_path = ckpt_dir / "metadata.json"
-    arrays_dir = ckpt_dir / "arrays"
-    if not meta_path.exists() or not arrays_dir.exists():
-        raise FileNotFoundError(
-            f"Invalid splatax Orbax checkpoint at {ckpt_dir} (missing metadata.json or arrays/)"
-        )
-
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    if meta.get("has_orbax_arrays", True):
-        # The default device takes the arrays of devices that do not exist here, for example those
-        # of a GPU on a computer without one.
-        args = ocp.args.StandardRestore(fallback_sharding=jnp.zeros(()).sharding)
-        with ocp.Checkpointer(ocp.StandardCheckpointHandler()) as checkpointer:
-            raw_tree = checkpointer.restore(arrays_dir, args=args)
-    else:
-        raw_tree = {}
-    _restore_empty_arrays(raw_tree, meta.get("empty_arrays", {}))
-
-    splats = {k: jnp.asarray(v) for k, v in raw_tree.get("splats", {}).items()}
-    opt_exp_avg = {k: jnp.asarray(v) for k, v in raw_tree.get("opt_exp_avg", {}).items()}
-    opt_exp_avg_sq = {k: jnp.asarray(v) for k, v in raw_tree.get("opt_exp_avg_sq", {}).items()}
-
-    prng_keys = set(meta.get("strategy_prng_keys", []))
-    strategy_state: dict[str, Any] = dict(meta.get("strategy_scalars", {}))
-    for k, v in raw_tree.get("strategy_arrays", {}).items():
-        arr = jnp.asarray(v)
-        strategy_state[k] = jax.random.wrap_key_data(arr) if k in prng_keys else arr
-
-    aux: dict[str, Any] = {}
-    for mod_name, entry in raw_tree.get("aux", {}).items():
-        aux_entry: dict[str, Any] = {}
-        if "params" in entry:
-            aux_entry["params"] = {k: jnp.asarray(v) for k, v in entry["params"].items()}
-        if "opt_leaves" in entry:
-            aux_entry["opt_leaves"] = {k: jnp.asarray(v) for k, v in entry["opt_leaves"].items()}
-        aux[mod_name] = aux_entry
-
-    return {
-        "step": int(meta.get("step", 0)),
-        "num_gaussians": int(meta.get("num_gaussians", 0)),
-        "splats": splats,
-        "opt_exp_avg": opt_exp_avg,
-        "opt_exp_avg_sq": opt_exp_avg_sq,
-        "opt_lrs": {k: float(v) for k, v in meta.get("opt_lrs", {}).items()},
-        "opt_steps": {k: int(v) for k, v in meta.get("opt_steps", {}).items()},
-        "strategy_state": strategy_state,
-        "aux": aux,
-        "metadata": dict(meta.get("metadata", {})),
-    }
-
-
-__all__ = [
-    "load_checkpoint",
-    "save_checkpoint",
-]

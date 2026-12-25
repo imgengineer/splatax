@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests covering the scene container and data utilities."""
+"""Unit tests covering the data utilities."""
 
 from __future__ import annotations
 
@@ -13,56 +13,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from splatax._src.scene.gaussian_scene import GaussianScene
 from splatax.data import _loading as sdata
-
-
-def _raw_splats(n: int) -> dict[str, jax.Array]:
-    return {
-        "means": jnp.zeros((n, 3), dtype=jnp.float32),
-        "quats": jnp.tile(jnp.array([[1.0, 0.0, 0.0, 0.0]], jnp.float32), (n, 1)),
-        "scales": jnp.full((n, 3), -2.0, dtype=jnp.float32),
-        "opacities": jnp.zeros((n,), dtype=jnp.float32),
-        "sh0": jnp.zeros((n, 1, 3), dtype=jnp.float32),
-        "shN": jnp.zeros((n, 0, 3), dtype=jnp.float32),
-    }
-
-
-def test_gaussian_scene_validation():
-    empty_gs = GaussianScene("e")
-    assert empty_gs.num_gaussians() == 0
-    with pytest.raises(ValueError, match="from_splats requires"):
-        GaussianScene.from_splats({}, "e")
-    raw_ok = _raw_splats(2)
-    for mut, pattern in (
-        (lambda sc: sc.splats.pop("scales"), "missing required"),
-        (lambda sc: sc.splats.__setitem__("quats", jnp.zeros((3, 4))), "every splat array"),
-        (lambda sc: sc.signal.__setitem__("sig", jnp.zeros((3, 1))), "every signal array"),
-        (
-            lambda sc: setattr(sc, "component_index", jnp.zeros((3,), jnp.int32)),
-            "component_index shape",
-        ),
-        (lambda sc: sc.component_names.clear(), "component_names"),
-        (lambda sc: setattr(sc, "component_index", jnp.array([-1, 0], jnp.int32)), "non-negative"),
-        (
-            lambda sc: setattr(sc, "component_index", jnp.array([0, 9], jnp.int32)),
-            "unknown component",
-        ),
-    ):
-        sc = GaussianScene.from_splats(dict(raw_ok), "ok")
-        mut(sc)
-        with pytest.raises(ValueError, match=pattern):
-            sc.validate()
-    sc_ok = GaussianScene.from_splats(dict(raw_ok), "ok")
-    with pytest.raises(KeyError):
-        sc_ok.get(5)
-    with pytest.raises(KeyError):
-        sc_ok.get("nope")
-
-
-# ---------------------------------------------------------------------------
-# splatax.data
-# ---------------------------------------------------------------------------
 
 
 def test_data_helpers_and_simulated_pinned_transfer(tmp_path, monkeypatch):
