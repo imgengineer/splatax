@@ -118,12 +118,9 @@ def _proj_2dgs_bwd_pallas(
         adam_inputs: tuple[Array, ...] = (lrs, n_active.reshape(1))
     else:
         adam_inputs = ()
-        # Non-empty grids unconditionally overwrite every CTA's 12 gvm slots.
-        gvm_needs_zero = B * C == 0 or N == 0
+        # All blocks of a camera add to its gvm, and all cameras to the rows of the other outputs.
         alias_indices = [
-            i
-            for i, (name, _) in enumerate(out_specs)
-            if ((name == "gvm" and gvm_needs_zero) or not single_cam)
+            i for i, (name, _) in enumerate(out_specs) if name == "gvm" or not single_cam
         ]
         state_inputs = (
             mgpu_zero_buffers([out_specs[i][1] for i in alias_indices]) if alias_indices else ()

@@ -14,9 +14,9 @@ import pytest
 
 import splatax._src.ops as ops
 from _pallas_helpers import _assert_training_close, _backend_env, _rel_l2, _train_on
-from _training import small_scene
+from _training import run_steps, small_scene, state_arrays
 from splatax.densify import MCMCStrategy
-from splatax.train import TrainConfig
+from splatax.train import TrainConfig, create_state
 
 _BACKENDS = ("jax", "cute", "pallas")
 
@@ -79,6 +79,41 @@ def test_trainer_multistep_modes_reg(method):
     _assert_training_close(cute, _train_on("pallas", gaussians, batch, config, range(2)))
     if method != "3dgut":
         _assert_training_close(_train_on("jax", gaussians, batch, config, range(2)), cute)
+
+
+@pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
+@pytest.mark.parametrize(
+    "pose_opt,depth", [(False, "expected"), (True, "expected"), (True, "accumulated")]
+)
+def test_geometry_losses_and_learned_poses_agree(pose_opt, depth):
+    """Without learned poses, one kernel computes the losses. With them, the cameras get gradients."""
+    gaussians, batch = small_scene(96, seed=202, sh_degree=1, size=(80, 64), focal=120.0)
+    config = TrainConfig(
+        method="2dgs",
+        sh_degree=1,
+        normal_loss_weight=0.05,
+        normal_loss_depth=depth,
+        normal_start_iter=0,
+        dist_loss_weight=0.01,
+        dist_start_iter=0,
+        pose_opt=pose_opt,
+        pose_opt_lr=1e-2,
+        use_bucketing=False,
+    )
+    results = {}
+    for backend in _BACKENDS:
+        with _backend_env(backend):
+            state, losses = run_steps(create_state(gaussians, config), batch, (1, 2, 3))
+        arrays = state_arrays(state)
+        if pose_opt:
+            arrays["pose_embeds"] = state.aux.pose_embeds
+            assert jnp.all(state.aux.pose_embeds != 0)
+        results[backend] = losses, arrays
+    rel_tol = 1e-3 if pose_opt else 5e-5  # The poses of the next step amplify rounding errors.
+    _assert_training_close(results["jax"], results["cute"], rel_tol)
+    _assert_training_close(results["jax"], results["pallas"], rel_tol)
 
 
 @pytest.mark.gpu
