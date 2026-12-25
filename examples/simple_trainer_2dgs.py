@@ -28,10 +28,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from splatax import DefaultStrategy, SelectiveAdam, export_splats, rasterization_2dgs
-from splatax.io_manager.colmap import load_colmap_images, load_colmap_points
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+from splatax.data import load_colmap_images, load_colmap_points
+from splatax.densify import DefaultStrategy
+from splatax.io import export_splats
 from splatax.losses import fused_l1_ssim_loss, ssim_loss
-from splatax.training.trainer import create_splats_from_points
+from splatax.optim import SelectiveAdam
+from splatax.train import create_splats_from_points
 
 
 @dataclass

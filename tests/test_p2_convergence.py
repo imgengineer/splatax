@@ -11,9 +11,9 @@ from pathlib import Path
 import jax.numpy as jnp
 import pytest
 
-from splatax._ops import _cute_available, _pallas_available
-from splatax.io_manager import ColmapDataset, ColmapParser
-from splatax.training import TrainConfig, Trainer, create_splats_from_points, train
+from splatax._src.backend import cute_available, pallas_available
+from splatax.data import ColmapDataset, ColmapParser
+from splatax.train import TrainConfig, Trainer, create_splats_from_points, train
 
 _BENCH_DIR = Path(__file__).resolve().parents[1] / "examples" / "benchmarks"
 if str(_BENCH_DIR) not in sys.path:
@@ -24,7 +24,7 @@ import bench_dataset  # noqa: E402
 pytestmark = [
     pytest.mark.gpu,
     pytest.mark.skipif(
-        not (_pallas_available() or _cute_available()),
+        not (pallas_available() or cute_available()),
         reason="GPU backend required for convergence tests",
     ),
 ]

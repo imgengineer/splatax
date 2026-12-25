@@ -30,10 +30,13 @@ import numpy as np
 import viser
 from flax import nnx
 
-import splatax.experimental as experimental
-from splatax import load_ply_to_splats, rasterization, rasterization_2dgs
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
+from splatax._src.scene.gaussian_scene import GaussianScene
+from splatax._src.scene.inference_scene import GaussianInferenceScene
 from splatax.data import ColmapCamera
-from splatax.scene import GaussianScene
+from splatax.io import load_ply_to_splats
 from splatax.viewer import RESOLUTIONS, initial_view, view_camera
 
 ViewerMode = Literal["3dgs", "2dgs", "3dgut", "inference"]
@@ -98,18 +101,18 @@ class UnifiedViewerRenderer:
         self.sh_degree = math.isqrt(int(self.colors.shape[1])) - 1
         self.num_gaussians = int(self.means.shape[0])
 
-        self._inf_renderer: experimental.GaussianInferenceRenderer | None = None
+        self._inf_renderer: GaussianInferenceRenderer | None = None
         if mode == "inference":
             scene = GaussianScene.from_splats(
                 {k: nnx.Param(jnp.asarray(v, dtype=jnp.float32)) for k, v in splats.items()},
                 id="viewer_scene",
             )
-            inf_scene = experimental.GaussianInferenceScene.from_gaussian_scene(
+            inf_scene = GaussianInferenceScene.from_gaussian_scene(
                 scene,
                 id="viewer_inf_scene",
                 sh_compression=sh_compression if self.sh_degree == 3 else "none",
             )
-            self._inf_renderer = experimental.GaussianInferenceRenderer(inf_scene)
+            self._inf_renderer = GaussianInferenceRenderer(inf_scene)
 
     def render(
         self,

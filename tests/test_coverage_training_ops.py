@@ -18,22 +18,23 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from splatax import _ops, rendering as sr
-from splatax._cameras import RollingShutterType
+from splatax._src import backend
+from splatax._src.cameras import RollingShutterType
+from splatax._src.rendering import gaussians_3d as sr
 from splatax.data import ColmapCamera, Frame
-from splatax.optimizers import SelectiveAdam
-from splatax.strategy.default import DefaultStrategy
-from splatax.training import (
+from splatax.densify import DefaultStrategy
+from splatax.nn import _image_modules as tmods
+from splatax.optim import SelectiveAdam
+from splatax.train import (
     TrainConfig,
     Trainer,
-    checkpoint,
+    _checkpoint as checkpoint,
+    _trainer as tr_mod,
     create_splats_from_points,
-    modules as tmods,
-    trainer as tr_mod,
 )
-from splatax.training._loss import LossConfig
-from splatax.training._step import build_compiled_train_step
-from splatax.training._step_types import StepInputs, StepSpec, StepState, TrainBatch
+from splatax.train._loss import LossConfig
+from splatax.train._step import build_compiled_train_step
+from splatax.train._step_types import StepInputs, StepSpec, StepState, TrainBatch
 
 
 def _has_cuda_sm90() -> bool:
@@ -46,21 +47,11 @@ def _has_cuda_sm90() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# splatax._ops dispatch & compatibility flags
+# splatax._src.backend
 # ---------------------------------------------------------------------------
 
 
-def test_ops_backend_detection_and_feature_flags(monkeypatch):
-    assert _ops.has_3dgs() is True
-    assert _ops.has_2dgs() is True
-    assert _ops.has_3dgut() is True
-    assert _ops.has_adam() is True
-    assert _ops.has_reloc() is True
-    assert _ops.has_losses() is True
-    assert _ops.has_camera_wrappers() is True
-    assert _ops.renderer_config_mixed_batch() == "MIXED_BATCH"
-    assert _ops.renderer_config_parallel_batch() == "PARALLEL_BATCH"
-
+def test_backend_detection_and_selection(monkeypatch):
     orig_import = builtins.__import__
     try:
         monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
@@ -71,16 +62,16 @@ def test_ops_backend_detection_and_feature_flags(monkeypatch):
             return orig_import(name, *a, **kw)
 
         monkeypatch.setattr(builtins, "__import__", block_cutlass)
-        _ops._cute_available.cache_clear()
-        assert _ops._cute_available() is False
+        backend.cute_available.cache_clear()
+        assert backend.cute_available() is False
 
         fake_cutlass = types.ModuleType("cutlass")
         fake_cutlass_jax = types.ModuleType("cutlass.jax")
         monkeypatch.setattr(builtins, "__import__", orig_import)
         monkeypatch.setitem(sys.modules, "cutlass", fake_cutlass)
         monkeypatch.setitem(sys.modules, "cutlass.jax", fake_cutlass_jax)
-        _ops._cute_available.cache_clear()
-        assert _ops._cute_available() is True
+        backend.cute_available.cache_clear()
+        assert backend.cute_available() is True
 
         def block_mosaic(name, *a, **kw):
             if "mosaic" in name or name == "jax.pallas":
@@ -88,8 +79,8 @@ def test_ops_backend_detection_and_feature_flags(monkeypatch):
             return orig_import(name, *a, **kw)
 
         monkeypatch.setattr(builtins, "__import__", block_mosaic)
-        _ops._pallas_available.cache_clear()
-        assert _ops._pallas_available() is False
+        backend.pallas_available.cache_clear()
+        assert backend.pallas_available() is False
 
         monkeypatch.setattr(builtins, "__import__", orig_import)
         fake_pl = types.ModuleType("jax.pallas")
@@ -99,44 +90,44 @@ def test_ops_backend_detection_and_feature_flags(monkeypatch):
         monkeypatch.setattr(
             jax, "devices", lambda kind=None: [SimpleNamespace(compute_capability="8.6")]
         )
-        _ops._pallas_available.cache_clear()
-        assert _ops._pallas_available() is False
-        _ops._cute_available.cache_clear()
-        assert _ops._cute_available() is True
+        backend.pallas_available.cache_clear()
+        assert backend.pallas_available() is False
+        backend.cute_available.cache_clear()
+        assert backend.cute_available() is True
 
         monkeypatch.setattr(  # Turing, for example the T4: older than CuTe supports
             jax, "devices", lambda kind=None: [SimpleNamespace(compute_capability="7.5")]
         )
-        _ops._cute_available.cache_clear()
-        assert _ops._cute_available() is False
+        backend.cute_available.cache_clear()
+        assert backend.cute_available() is False
 
         monkeypatch.setattr(
             jax, "devices", lambda kind=None: (_ for _ in ()).throw(RuntimeError("x"))
         )
-        _ops._pallas_available.cache_clear()
-        assert _ops._pallas_available() is True
+        backend.pallas_available.cache_clear()
+        assert backend.pallas_available() is True
 
-        monkeypatch.setattr(_ops, "_pallas_available", lambda: False)
-        monkeypatch.setattr(_ops, "_cute_available", lambda: False)
+        monkeypatch.setattr(backend, "pallas_available", lambda: False)
+        monkeypatch.setattr(backend, "cute_available", lambda: False)
         monkeypatch.setenv("SPLATAX_BACKEND", "pallas")
         with pytest.raises(RuntimeError, match="Pallas GPU is unavailable"):
-            _ops._use_pallas()
+            backend.use_pallas()
         monkeypatch.setenv("SPLATAX_BACKEND", "cute")
         with pytest.raises(RuntimeError, match="CUTLASS is unavailable"):
-            _ops._use_cute()
+            backend.use_cute()
         monkeypatch.setenv("SPLATAX_BACKEND", "invalid_backend")
         with pytest.raises(ValueError, match="Unknown SPLATAX_BACKEND"):
-            _ops._use_pallas()
+            backend.use_pallas()
         with pytest.raises(ValueError, match="Unknown SPLATAX_BACKEND"):
-            _ops._use_cute()
+            backend.use_cute()
         monkeypatch.setenv("SPLATAX_BACKEND", "jax")
-        assert _ops._use_pallas() is False and _ops._use_cute() is False
+        assert backend.use_pallas() is False and backend.use_cute() is False
         with pytest.raises(NotImplementedError, match="deterministic=True"):
-            _ops._require_deterministic_fallback("test_op")
+            backend.require_deterministic_fallback("test_op")
     finally:
         monkeypatch.undo()
-        _ops._cute_available.cache_clear()
-        _ops._pallas_available.cache_clear()
+        backend.cute_available.cache_clear()
+        backend.pallas_available.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -145,18 +136,6 @@ def test_ops_backend_detection_and_feature_flags(monkeypatch):
 
 
 def test_rendering_helpers_and_validation(monkeypatch):
-    class CustomRC(sr.RendererConfig):
-        pass
-
-    with pytest.raises(TypeError, match="got None"):
-        sr._validate_renderer_config(None)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="RendererConfig"):
-        sr._validate_renderer_config("bad")  # type: ignore[arg-type]
-    assert sr._validate_renderer_config(sr.RendererConfig_MixedBatch()) == "MIXED_BATCH"
-    assert sr._validate_renderer_config(sr.RendererConfig_ParallelBatch()) == "PARALLEL_BATCH"
-    with pytest.raises(NotImplementedError, match="Unsupported renderer_config"):
-        sr._validate_renderer_config(CustomRC())
-
     assert sr.render_mode_has_only_depth_channel("D") is True
     assert sr.render_mode_has_only_depth_channel("RGB") is False
     assert sr.render_mode_has_only_color("RGB") is True
@@ -215,7 +194,6 @@ def test_rendering_helpers_and_validation(monkeypatch):
         external_distortion_coeffs=None,
         rolling_shutter=RollingShutterType.GLOBAL,
         viewmats_rs=None,
-        rc=sr.RendererConfig_MixedBatch(),
     )
     for override, exc_match in (
         ({"distributed": True, "means": jnp.zeros((1, 2, 3))}, "unbatched means"),
@@ -423,7 +401,7 @@ def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch)
     assert tr_mod._xla_deterministic_ops_enabled() is False
 
     # Exercise build_compiled_train_step fused-tail + dynamic_sh_degree + dynamic_2d_weights wiring.
-    fake_sa = types.ModuleType("splatax.pallas.selective_adam")
+    fake_sa = types.ModuleType("splatax._src.pallas.selective_adam")
     fake_sa.prep_scales_opacities_pallas = lambda sc, op: (jnp.exp(sc), jax.nn.sigmoid(op))
 
     def fake_tail(p_tup, g_tup, m_tup, v_tup, *, grad2d, count, radii_stat, **kw):
@@ -432,7 +410,8 @@ def test_training_modules_checkpoint_step_and_trainer_cli(tmp_path, monkeypatch)
 
     fake_sa.selective_adam_trainer_tail_pallas = fake_tail
     fake_sa.selective_adam_fused6_pallas = lambda p, g, m, v, vis, lr, b1, b2, eps: (p, m, v)
-    monkeypatch.setitem(sys.modules, "splatax.pallas.selective_adam", fake_sa)
+    for module in ("selective_adam", "_adam_tail"):
+        monkeypatch.setitem(sys.modules, f"splatax._src.pallas.{module}", fake_sa)
 
     def fake_render_2d(splats, scales_activated, opacities_activated, **kw):
         del kw
@@ -638,8 +617,11 @@ def test_trainer_bucket_packed_and_post_modes(tmp_path):
 @pytest.mark.gpu
 @pytest.mark.skipif(not _has_cuda_sm90(), reason="Requires sm_90+ CUDA GPU for Pallas Mosaic GPU")
 def test_pallas_3dgut_pinhole_conics_and_dynamic_sh_cache(monkeypatch):
-    from splatax.pallas.isect import conics_from_2dgs_pallas, conics_from_3dgut_pinhole_pallas
-    from splatax.pallas.sh import spherical_harmonics_pallas
+    from splatax._src.pallas._conics import (
+        conics_from_2dgs_pallas,
+        conics_from_3dgut_pinhole_pallas,
+    )
+    from splatax._src.pallas.sh import spherical_harmonics_pallas
 
     monkeypatch.setenv("SPLATAX_BACKEND", "pallas")
 

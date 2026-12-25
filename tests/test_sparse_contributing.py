@@ -11,24 +11,24 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env
-from splatax import (
-    build_sparse_tile_layout,
-    fully_fused_projection,
-    fully_fused_projection_2dgs,
-    isect_offset_encode,
-    isect_tiles,
-    isect_tiles_sparse,
-    rasterize_contributing_gaussian_ids,
-    rasterize_contributing_gaussian_ids_sparse,
-    rasterize_num_contributing_gaussians,
-    rasterize_num_contributing_gaussians_sparse,
-    rasterize_to_indices_in_range,
-    rasterize_to_indices_in_range_2dgs,
-    rasterize_to_pixels,
-    rasterize_to_pixels_sparse,
-    rasterize_top_contributing_gaussian_ids,
-    rasterize_top_contributing_gaussian_ids_sparse,
+from splatax._src.ops.intersection import (
+    encode_tile_offsets,
+    intersect_tiles,
+    intersect_tiles_sparse,
+    sparse_tile_layout,
 )
+from splatax._src.ops.projection import project_2dgs, project_3dgs
+from splatax._src.ops.queries import (
+    contributing_gaussian_ids,
+    contributing_gaussian_ids_sparse,
+    count_contributing_gaussians,
+    count_contributing_gaussians_sparse,
+    indices_in_range_2dgs,
+    indices_in_range_3dgs,
+    top_contributing_gaussian_ids,
+    top_contributing_gaussian_ids_sparse,
+)
+from splatax._src.ops.rasterization import rasterize_3dgs, rasterize_3dgs_sparse
 
 
 def _setup_sparse_test():
@@ -45,7 +45,7 @@ def _setup_sparse_test():
     colors = jax.random.uniform(k5, (1, N, 3), minval=0.1, maxval=0.9, dtype=jnp.float32)
     viewmats = jnp.eye(4, dtype=jnp.float32)[None]
     Ks = jnp.array([[[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    radii, means2d, depths, conics, _ = fully_fused_projection(
+    radii, means2d, depths, conics, _ = project_3dgs(
         means, None, quats, scales, viewmats, Ks, width, height, packed=False
     )
     return (
@@ -89,24 +89,24 @@ def test_sparse_tile_rendering_matches_dense_and_grads():
     ) = _setup_sparse_test()
 
     # Dense reference
-    _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, tile_size, tile_w, tile_h)
-    isect_offsets = isect_offset_encode(isect_ids, 1, tile_w, tile_h)
-    dense_rgb, dense_alpha = rasterize_to_pixels(
+    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, tile_size, tile_w, tile_h)
+    isect_offsets = encode_tile_offsets(isect_ids, 1, tile_w, tile_h)
+    dense_rgb, dense_alpha = rasterize_3dgs(
         means2d, conics, colors, opacities, width, height, tile_size, isect_offsets, flatten_ids
     )
 
     # Sparse subset of pixels across active tiles: (row, col) = (y, x)
     pixels = jnp.array([[4, 4], [8, 12], [6, 20], [24, 24], [22, 8]], dtype=jnp.int32)
     image_ids = jnp.zeros((5,), dtype=jnp.int32)
-    active_tiles, tile_mask, tile_pixel_mask, tile_pixel_cumsum, pixel_map = (
-        build_sparse_tile_layout(pixels, image_ids, 1, tile_size, tile_w, tile_h)
+    active_tiles, tile_mask, tile_pixel_mask, tile_pixel_cumsum, pixel_map = sparse_tile_layout(
+        pixels, image_ids, 1, tile_size, tile_w, tile_h
     )
-    sp_offsets, sp_flatten_ids = isect_tiles_sparse(
+    sp_offsets, sp_flatten_ids = intersect_tiles_sparse(
         means2d, radii, depths, tile_mask, active_tiles, 1, tile_size, tile_w, tile_h
     )
 
     def sp_fn(c, o):
-        return rasterize_to_pixels_sparse(
+        return rasterize_3dgs_sparse(
             means2d,
             conics,
             c,
@@ -161,16 +161,16 @@ def test_contributing_gaussian_queries_dense_and_sparse():
         tile_h,
     ) = _setup_sparse_test()
 
-    _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, tile_size, tile_w, tile_h)
-    isect_offsets = isect_offset_encode(isect_ids, 1, tile_w, tile_h)
+    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, tile_size, tile_w, tile_h)
+    isect_offsets = encode_tile_offsets(isect_ids, 1, tile_w, tile_h)
 
-    num_contrib, alphas = rasterize_num_contributing_gaussians(
+    num_contrib, alphas = count_contributing_gaussians(
         means2d, conics, opacities, width, height, tile_size, isect_offsets, flatten_ids
     )
     assert num_contrib.shape == (1, height, width)
     assert alphas.shape == (1, height, width)
 
-    ids_dense, weights_dense = rasterize_contributing_gaussian_ids(
+    ids_dense, weights_dense = contributing_gaussian_ids(
         means2d,
         conics,
         opacities,
@@ -185,7 +185,7 @@ def test_contributing_gaussian_queries_dense_and_sparse():
     assert weights_dense.shape == ids_dense.shape
 
     top_k = 4
-    top_ids, top_weights = rasterize_top_contributing_gaussian_ids(
+    top_ids, top_weights = top_contributing_gaussian_ids(
         means2d,
         conics,
         opacities,
@@ -202,14 +202,14 @@ def test_contributing_gaussian_queries_dense_and_sparse():
     # Sparse queries at selected pixels: (row, col)
     pixels = jnp.array([[16, 16], [14, 10], [18, 20]], dtype=jnp.int32)
     image_ids = jnp.zeros((3,), dtype=jnp.int32)
-    active_tiles, tile_mask, tile_pixel_mask, tile_pixel_cumsum, pixel_map = (
-        build_sparse_tile_layout(pixels, image_ids, 1, tile_size, tile_w, tile_h)
+    active_tiles, tile_mask, tile_pixel_mask, tile_pixel_cumsum, pixel_map = sparse_tile_layout(
+        pixels, image_ids, 1, tile_size, tile_w, tile_h
     )
-    sp_offsets, sp_flat = isect_tiles_sparse(
+    sp_offsets, sp_flat = intersect_tiles_sparse(
         means2d, radii, depths, tile_mask, active_tiles, 1, tile_size, tile_w, tile_h
     )
 
-    sp_num, sp_alpha = rasterize_num_contributing_gaussians_sparse(
+    sp_num, sp_alpha = count_contributing_gaussians_sparse(
         means2d,
         conics,
         opacities,
@@ -230,7 +230,7 @@ def test_contributing_gaussian_queries_dense_and_sparse():
         assert int(sp_num[i]) == int(num_contrib[0, py, px])
         assert jnp.allclose(sp_alpha[i], alphas[0, py, px], atol=1e-4)
 
-    sp_c_ids, sp_c_w = rasterize_contributing_gaussian_ids_sparse(
+    sp_c_ids, sp_c_w = contributing_gaussian_ids_sparse(
         means2d,
         conics,
         opacities,
@@ -249,7 +249,7 @@ def test_contributing_gaussian_queries_dense_and_sparse():
     )
     assert sp_c_ids.shape == sp_c_w.shape
 
-    sp_top_ids, sp_top_w = rasterize_top_contributing_gaussian_ids_sparse(
+    sp_top_ids, sp_top_w = top_contributing_gaussian_ids_sparse(
         means2d,
         conics,
         opacities,
@@ -291,9 +291,9 @@ def test_rasterize_to_indices_in_range_3dgs_and_2dgs():
     ) = _setup_sparse_test()
 
     trans = jnp.ones((1, height, width), dtype=jnp.float32)
-    _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, tile_size, tile_w, tile_h)
-    isect_offsets = isect_offset_encode(isect_ids, 1, tile_w, tile_h)
-    g_ids, px_ids, im_ids = rasterize_to_indices_in_range(
+    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, tile_size, tile_w, tile_h)
+    isect_offsets = encode_tile_offsets(isect_ids, 1, tile_w, tile_h)
+    g_ids, px_ids, im_ids = indices_in_range_3dgs(
         0,
         5,
         trans,
@@ -308,12 +308,10 @@ def test_rasterize_to_indices_in_range_3dgs_and_2dgs():
     )
     assert g_ids.shape == px_ids.shape == im_ids.shape
 
-    r2, m2, d2, rt2, _ = fully_fused_projection_2dgs(
-        means, quats, scales, viewmats, Ks, width, height
-    )
-    _, ids2, flat2 = isect_tiles(m2, r2, d2, tile_size, tile_w, tile_h)
-    off2 = isect_offset_encode(ids2, 1, tile_w, tile_h)
-    g2, p2, i2 = rasterize_to_indices_in_range_2dgs(
+    r2, m2, d2, rt2, _ = project_2dgs(means, quats, scales, viewmats, Ks, width, height)
+    _, ids2, flat2 = intersect_tiles(m2, r2, d2, tile_size, tile_w, tile_h)
+    off2 = encode_tile_offsets(ids2, 1, tile_w, tile_h)
+    g2, p2, i2 = indices_in_range_2dgs(
         0, 5, trans, m2, rt2, opacities, width, height, tile_size, off2, flat2
     )
     assert g2.shape == p2.shape == i2.shape
@@ -329,9 +327,9 @@ def test_rasterize_to_indices_in_range_rejects_negative_range_start():
     conics = jnp.zeros((1, 1, 3), dtype=jnp.float32)
     ray_tf = jnp.zeros((1, 1, 3, 3), dtype=jnp.float32)
     with pytest.raises(ValueError, match="range_start must be >= 0"):
-        rasterize_to_indices_in_range(-1, 1, trans, m2d, conics, opac, 16, 16, 16, offs, ids)
+        indices_in_range_3dgs(-1, 1, trans, m2d, conics, opac, 16, 16, 16, offs, ids)
     with pytest.raises(ValueError, match="range_start must be >= 0"):
-        rasterize_to_indices_in_range_2dgs(-1, 1, trans, m2d, ray_tf, opac, 16, 16, 16, offs, ids)
+        indices_in_range_2dgs(-1, 1, trans, m2d, ray_tf, opac, 16, 16, 16, offs, ids)
 
 
 _BACKENDS = [
@@ -349,12 +347,12 @@ def test_intersections_can_be_computed_inside_a_loss(backend):
     )
 
     def intersect(m2d, dep, con, opa):
-        _, ids, fids = isect_tiles(m2d, radii, dep, ts, tw, th, conics=con, opacities=opa)
-        return isect_offset_encode(ids, 1, tw, th), fids
+        _, ids, fids = intersect_tiles(m2d, radii, dep, ts, tw, th, conics=con, opacities=opa)
+        return encode_tile_offsets(ids, 1, tw, th), fids
 
     def loss(m2d, con, opa, tiles=None):
         tiles = intersect(m2d, depths * con[..., 0], con, opa) if tiles is None else tiles
-        return jnp.sum(rasterize_to_pixels(m2d, con, colors, opa, W, H, ts, *tiles)[0])
+        return jnp.sum(rasterize_3dgs(m2d, con, colors, opa, W, H, ts, *tiles)[0])
 
     with _backend_env(backend):
         args = (means2d, conics, opacities)
@@ -369,7 +367,7 @@ def test_intersections_can_be_computed_inside_a_loss(backend):
         mask = jnp.ones((1, th, tw), dtype=bool)
 
         def total(m2d, dep):
-            _, ids = isect_tiles_sparse(m2d, radii, dep, mask, active, 1, ts, tw, th)
+            _, ids = intersect_tiles_sparse(m2d, radii, dep, mask, active, 1, ts, tw, th)
             return jnp.sum(m2d) + jnp.sum(dep) + jnp.sum(ids)
 
         assert all(np.all(g == 1.0) for g in jax.grad(total, argnums=(0, 1))(means2d, depths))
@@ -387,7 +385,7 @@ def test_sparse_intersection_capacity_is_for_active_tiles_only(backend, packed):
     depths = rng.uniform(-1.0, 5.0, n_images * n).astype(np.float32)
     image_ids = np.repeat(np.arange(n_images, dtype=np.int32), n)
     pixels = np.unique(rng.integers((0, 100, 200), (n_images, 150, 290), (90, 3)), axis=0)
-    active, tile_mask, *_ = build_sparse_tile_layout(
+    active, tile_mask, *_ = sparse_tile_layout(
         jnp.asarray(pixels[:, 1:]), jnp.asarray(pixels[:, 0]), n_images, tile_size, tile_w, tile_h
     )
 
@@ -413,12 +411,14 @@ def test_sparse_intersection_capacity_is_for_active_tiles_only(backend, packed):
         return [list(x) for x in np.split(np.asarray(ids), offsets)[1:-1]]
 
     with _backend_env(backend):
-        assert lists(*isect_tiles_sparse(*inputs, tile_mask, active, *grid)) == want
-        exact = isect_tiles_sparse(*inputs, tile_mask, active, *grid, max_isects=total)
+        assert lists(*intersect_tiles_sparse(*inputs, tile_mask, active, *grid)) == want
+        exact = intersect_tiles_sparse(*inputs, tile_mask, active, *grid, max_isects=total)
         assert lists(*exact) == want
-        traced = jax.jit(lambda *a: isect_tiles_sparse(*a, tile_mask, active, *grid))(*inputs)
+        traced = jax.jit(lambda *a: intersect_tiles_sparse(*a, tile_mask, active, *grid))(*inputs)
         assert lists(*traced) == want
         # Too small a capacity drops the pairs of the most distant Gaussians.
-        kept = lists(*isect_tiles_sparse(*inputs, tile_mask, active, *grid, max_isects=total // 2))
+        kept = lists(
+            *intersect_tiles_sparse(*inputs, tile_mask, active, *grid, max_isects=total // 2)
+        )
         assert sum(map(len, kept)) == total // 2
         assert all(got == full[: len(got)] for got, full in zip(kept, want, strict=True))

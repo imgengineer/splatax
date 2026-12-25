@@ -15,21 +15,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.sharding import PartitionSpec as P
+from jax.sharding import Mesh, PartitionSpec as P
 from scipy.spatial.distance import cdist
 
-from splatax import (
-    PngCompression,
-    export_splats,
-    fused_l1_ssim_loss,
-    load_ply_to_splats,
-    rasterization,
-    rasterization_2dgs,
-)
-from splatax._ops import _cute_available, _pallas_available
-from splatax.compression.png_compression import _fit_kmeans, _nearest_centroids
-from splatax.distributed import cli, create_device_mesh
-from splatax.exporter import (
+from splatax._src.backend import cute_available, pallas_available
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax.io import PngCompression, export_splats, load_ply_to_splats
+from splatax.io._ply import (
     pack_8888,
     pack_111011,
     pack_rotation,
@@ -38,91 +31,8 @@ from splatax.exporter import (
     unpack_111011,
     unpack_rotation,
 )
-
-
-def _mp_cli_worker(local_rank: int, world_rank: int, world_size: int, out_dir: str) -> None:
-    p = Path(out_dir) / f"rank_{world_rank}.txt"
-    p.write_text(f"{local_rank},{world_rank},{world_size}\n", encoding="utf-8")
-
-
-def test_variable_length_all_to_all_tensor_list_fwd_and_bwd():
-    """Differentiable variable-length all_to_all_tensor_list across 2 devices with unequal splits."""
-    script = """
-import jax
-import jax.numpy as jnp
-from splatax.distributed import all_to_all_tensor_list
-
-assert len(jax.devices()) == 2
-
-# Rank 0 has [1, 2, 3, 4] with splits=[3, 1] -> sends [1,2,3] to r0, [4] to r1
-# Rank 1 has [5, 6, 7, 8] with splits=[1, 3] -> sends [5] to r0, [6,7,8] to r1
-# Expected on Rank 0: [1, 2, 3, 5] (4 elems); on Rank 1: [4, 6, 7, 8] (4 elems)
-x_sh = jnp.array([
-    [[1.0, 10.0], [2.0, 20.0], [3.0, 30.0], [4.0, 40.0]],
-    [[5.0, 50.0], [6.0, 60.0], [7.0, 70.0], [8.0, 80.0]],
-], dtype=jnp.float32)
-y_sh = jnp.array([[100.0, 200.0, 300.0, 400.0], [500.0, 600.0, 700.0, 800.0]], dtype=jnp.float32)
-splits_sh = jnp.array([[3, 1], [1, 3]], dtype=jnp.int32)
-weights_sh = jnp.array([
-    [1.0, 2.0, 3.0, 4.0],
-    [5.0, 6.0, 7.0, 8.0],
-], dtype=jnp.float32)
-
-def step(x, y, sp, w):
-    def _loss(x_, y_):
-        out_x, out_y = all_to_all_tensor_list(
-            2, [x_, y_], sp, axis_name="dp", max_chunk=3, output_size=4
-        )
-        return jnp.sum(out_x * w[:, None]) + jnp.sum(out_y * w), (out_x, out_y)
-    (l, (ox, oy)), (gx, gy) = jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True)(x, y)
-    return ox, oy, gx, gy
-
-ox, oy, gx, gy = jax.pmap(step, axis_name="dp")(x_sh, y_sh, splits_sh, weights_sh)
-
-# Check exact forward values
-assert jnp.allclose(ox[0, :, 0], jnp.array([1.0, 2.0, 3.0, 5.0]))
-assert jnp.allclose(ox[1, :, 0], jnp.array([4.0, 6.0, 7.0, 8.0]))
-assert jnp.allclose(oy[0], jnp.array([100.0, 200.0, 300.0, 500.0]))
-assert jnp.allclose(oy[1], jnp.array([400.0, 600.0, 700.0, 800.0]))
-
-# Check exact backward gradients routed back to sender positions!
-# Rank 0 inputs [0,1,2] went to r0 slots [0,1,2] (weights 1,2,3); input [3] went to r1 slot [0] (weight 5)
-assert jnp.allclose(gy[0], jnp.array([1.0, 2.0, 3.0, 5.0]))
-# Rank 1 input [0] went to r0 slot [3] (weight 4); inputs [1,2,3] went to r1 slots [1,2,3] (weights 6,7,8)
-assert jnp.allclose(gy[1], jnp.array([4.0, 6.0, 7.0, 8.0]))
-assert jnp.allclose(gx[0, :, 0], jnp.array([1.0, 2.0, 3.0, 5.0]))
-assert jnp.allclose(gx[1, :, 0], jnp.array([4.0, 6.0, 7.0, 8.0]))
-
-def exchange(x, splits):
-    return all_to_all_tensor_list(
-        2, [x], splits, axis_name="dp", max_chunk=1, output_size=4
-    )[0]
-
-try:
-    jax.pmap(exchange, axis_name="dp")(x_sh[:, :3], jnp.array([[2,1],[2,1]]))
-except ValueError as exc:
-    assert "max_chunk" in str(exc)
-else:
-    raise AssertionError("Expected capacity check")
-
-empty = x_sh[:, :0]
-zero = jnp.zeros((2,2), jnp.int32)
-out = jax.pmap(exchange, axis_name="dp")(empty, zero)
-assert out.shape == (2,4,2) and not out.any()
-def mixed(x, splits):
-    return all_to_all_tensor_list(
-        2, [x, x.astype(jnp.int32)], splits, axis_name="dp", output_size=4
-    )
-for out in jax.pmap(mixed, axis_name="dp")(empty, zero):
-    assert out.shape == (2,4,2) and not out.any()
-print("VAR_A2A_OK")
-"""
-    env = os.environ.copy()
-    env["JAX_PLATFORMS"] = "cpu"
-    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
-    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
-    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
-    assert "VAR_A2A_OK" in proc.stdout
+from splatax.io._png import _fit_kmeans, _nearest_centroids
+from splatax.losses import fused_l1_ssim_loss
 
 
 def test_distributed_meta_n_cameras_matches_global_cameras():
@@ -174,38 +84,6 @@ print("META_NCAM_OK")
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
     assert "META_NCAM_OK" in proc.stdout
-
-
-def test_distributed_cli_multiprocess_spawn(tmp_path: Path):
-    """cli(..., num_processes=2, spawn=True) spawns 2 real JAX distributed processes."""
-    script = f"""
-import os
-os.environ["JAX_PLATFORMS"] = "cpu"
-from pathlib import Path
-from splatax.distributed import cli
-
-def worker(local_rank, world_rank, world_size, out_dir):
-    (Path(out_dir) / f"rank_{{world_rank}}.txt").write_text(f"{{local_rank}},{{world_rank}},{{world_size}}")
-
-if __name__ == "__main__":
-    ok = cli(worker, {str(tmp_path)!r}, num_processes=2, spawn=True)
-    assert ok
-"""
-    script_path = tmp_path / "run_mp_cli.py"
-    script_path.write_text(script, encoding="utf-8")
-    env = os.environ.copy()
-    env["JAX_PLATFORMS"] = "cpu"
-    proc = subprocess.run(
-        [sys.executable, str(script_path)], env=env, capture_output=True, text=True, timeout=60
-    )
-    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
-    assert (tmp_path / "rank_0.txt").read_text().strip() == "0,0,2"
-    assert (tmp_path / "rank_1.txt").read_text().strip() == "0,1,2"
-
-    # Single-process passthrough also works cleanly
-    seen = []
-    assert cli(lambda lr, wr, ws, a: seen.append((lr, wr, ws, a)), "payload") is True
-    assert len(seen) == 1 and seen[0][3] == "payload"
 
 
 def test_kmeans_memory_bounded_and_png_compression(tmp_path: Path):
@@ -352,7 +230,7 @@ def test_pyproject_portable_dependencies_and_ci_workflow():
 
 def _use_gpu_backend(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
     """Force ``SPLATAX_BACKEND`` (read on every dispatch), or skip if it is unavailable."""
-    available = _cute_available() if backend == "cute" else _pallas_available()
+    available = cute_available() if backend == "cute" else pallas_available()
     if not available:
         pytest.skip(f"{backend} GPU backend required")
     monkeypatch.setenv("SPLATAX_BACKEND", backend)
@@ -397,7 +275,7 @@ def test_shard_map_vma_gpu(monkeypatch, backend):
     )
 
     # check_vma=True is the shard_map default.
-    mesh = create_device_mesh("dp")
+    mesh = Mesh(jax.devices(), ("dp",))
 
     def _dist_step(m, q, s, o, c, vm, K):
         loss, grads = jax.value_and_grad(
@@ -496,19 +374,18 @@ def test_shard_map_vma_jax_cpu():
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import PartitionSpec as P
+from jax.sharding import Mesh, PartitionSpec as P
 
 from splatax import rasterization, rasterization_2dgs
-from splatax._ops import (
-    build_sparse_tile_layout,
-    fully_fused_projection,
-    isect_tiles_sparse,
-    rasterize_to_pixels_sparse,
+from splatax._src.ops import (
+    sparse_tile_layout,
+    project_3dgs,
+    intersect_tiles_sparse,
+    rasterize_3dgs_sparse,
 )
-from splatax.distributed import create_device_mesh
 
 assert len(jax.devices()) == 2
-mesh = create_device_mesh("dp")
+mesh = Mesh(jax.devices(), ("dp",))
 V, I = P("dp"), P()
 
 N, C, W, H = 32, 2, 32, 32
@@ -584,7 +461,7 @@ check(
 # Sparse: replicated 2D Gaussians, one pixel layout per device. The pixels of both layouts
 # fall in the same tiles, so the layouts have equal shapes and can be stacked and sharded.
 Ks48 = jnp.array([[48.0, 0.0, 24.0], [0.0, 48.0, 24.0], [0.0, 0.0, 1.0]], dtype=jnp.float32)
-radii, m2d, depths, con, _ = fully_fused_projection(
+radii, m2d, depths, con, _ = project_3dgs(
     means, None, quats, scales, vms[:1], Ks48[None], 48, 48
 )
 img_ids = jnp.zeros((5,), dtype=jnp.int32)
@@ -593,16 +470,16 @@ for pix in (
     [[10, 12], [20, 25], [30, 31], [40, 42], [24, 24]],
     [[11, 13], [21, 24], [29, 30], [41, 43], [25, 23]],
 ):
-    active, tile_mask, tpm, tpc, pmap = build_sparse_tile_layout(
+    active, tile_mask, tpm, tpc, pmap = sparse_tile_layout(
         jnp.array(pix, dtype=jnp.int32), img_ids, 1, 16, 3, 3
     )
-    offsets, fids = isect_tiles_sparse(m2d, radii, depths, tile_mask, active, 1, 16, 3, 3)
+    offsets, fids = intersect_tiles_sparse(m2d, radii, depths, tile_mask, active, 1, 16, 3, 3)
     layouts.append((active, offsets, fids, tpm, tpc, pmap))
 stacked = tuple(jnp.stack(xs) for xs in zip(*layouts, strict=True))
 
 
 def sparse_loss(m, c, col, o, *layout):
-    rgb, alpha = rasterize_to_pixels_sparse(
+    rgb, alpha = rasterize_3dgs_sparse(
         m, c, col, o, img_ids, *(x[0] for x in layout), 48, 48, 16, 3, 3
     )
     return jnp.sum(rgb) + jnp.sum(alpha)
@@ -633,23 +510,22 @@ def test_cute_shard_map_vma_independent_of_import_order(first_call):
     """CuTe kernel outputs vary over the mesh axis even in the first CuTe call of a process.
 
     The cutlass_call typing rules are installed once per process, when a kernel module imports
-    ``splatax.kernels._common``. Each case starts a fresh interpreter whose first CuTe kernel
+    ``splatax._src.cute._common``. Each case starts a fresh interpreter whose first CuTe kernel
     comes from a module that uses no helper from ``_common``: the 3DGUT projection, whose
     outputs also feed tile intersection, or the fused L1+SSIM loss.
     """
-    if not _cute_available():
+    if not cute_available():
         pytest.skip("cute GPU backend required")
     script = """
 import sys
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import PartitionSpec as P
+from jax.sharding import Mesh, PartitionSpec as P
 
 from splatax import rasterization
-from splatax.distributed import create_device_mesh
 
-mesh = create_device_mesh("dp")
+mesh = Mesh(jax.devices(), ("dp",))
 untyped = []
 
 
@@ -685,7 +561,7 @@ if sys.argv[1] == "3dgut":
         return jax.lax.psum(jnp.sum(rgb), "dp")
 
 else:
-    from splatax.kernels.fused_loss import fused_loss_and_grad
+    from splatax._src.cute.fused_loss import fused_loss_and_grad
 
     k1, k2 = jax.random.split(jax.random.PRNGKey(0))
     args = (jax.random.uniform(k1, (32, 32, 3)), jax.random.uniform(k2, (32, 32, 3)))

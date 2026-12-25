@@ -13,25 +13,23 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from splatax import (
+from splatax._src.backend import cute_available, pallas_available
+from splatax._src.lidar import (
     RowOffsetStructuredSpinningLidarModelParameters,
     RowOffsetStructuredSpinningLidarModelParametersExt,
     SpinningDirection,
-    compute_lidar_angles_to_columns_map,
-    compute_lidar_tiling,
-    isect_tiles,
-    rasterization,
-    rasterization_2dgs,
+    compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
+    compute_tiling as compute_lidar_tiling,
 )
-from splatax._ops import _cute_available, _pallas_available
-from splatax._rendering_tiles import _render_with_retry
+from splatax._src.ops.intersection import intersect_tiles
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax._src.rendering.inference import rasterize_gaussian_inference_scene
+from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
+from splatax._src.rendering.tiles import _render_with_retry
+from splatax._src.scene.inference_scene import GaussianInferenceScene
 from splatax.data import ColmapCamera
-from splatax.experimental.render import (
-    GaussianInferenceRenderer,
-    rasterize_gaussian_inference_scene,
-)
-from splatax.scene import GaussianInferenceScene
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax.train import TrainConfig, Trainer, create_splats_from_points
 from splatax.viewer import SplatViewRenderer
 
 W = H = 256
@@ -40,9 +38,9 @@ FOCAL = 200.0
 
 def _available_backends() -> list[str]:
     backends = ["jax"]
-    if _cute_available():
+    if cute_available():
         backends.append("cute")
-    if _pallas_available():
+    if pallas_available():
         backends.append("pallas")
     return backends
 
@@ -168,7 +166,7 @@ def test_explicit_max_isects_overflow_is_reported_eagerly(monkeypatch, backend):
 
 def _full_screen_isects(n: int, width: int, height: int, *, ellipse: bool, max_isects: int | None):
     """Intersections of ``n`` Gaussians that all cover the whole image; the last is the nearest."""
-    return isect_tiles(
+    return intersect_tiles(
         jnp.broadcast_to(jnp.array([width / 2, height / 2]), (1, n, 2)),
         jnp.full((1, n, 2), 3 * width, dtype=jnp.int32),
         jnp.arange(n, 0, -1, dtype=jnp.float32)[None],

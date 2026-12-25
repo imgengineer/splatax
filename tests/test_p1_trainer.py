@@ -22,9 +22,13 @@ import pytest
 from flax import nnx
 from PIL import Image
 
+from splatax._src.numerics import _quat_to_rotmat
+from splatax._src.scene.gaussian_scene import GaussianScene
 from splatax.data import (
     DEFAULT_NUM_WORKERS,
     ColmapCamera,
+    ColmapDataset,
+    ColmapParser,
     Frame,
     make_u8_to_f32_transfer,
     parse_cache_images_arg,
@@ -33,22 +37,15 @@ from splatax.data import (
     resolve_cache_images,
     training_frame_dataloader,
 )
-from splatax.io_manager.colmap import ColmapDataset, ColmapParser
-from splatax.scene import GaussianScene
-from splatax.strategy.ops import (
-    DEFAULT_MCMC_OPACITY_K,
-    DEFAULT_MCMC_OPACITY_T,
-    inject_noise_to_position,
-)
-from splatax.training import (
+from splatax.densify import DEFAULT_MCMC_OPACITY_K, DEFAULT_MCMC_OPACITY_T, inject_noise_to_position
+from splatax.nn import apply_ppisp
+from splatax.train import (
     TrainConfig,
     Trainer,
-    apply_ppisp,
+    _trainer as trainer_module,
     create_splats_from_points,
     train,
-    trainer as trainer_module,
 )
-from splatax.utils import normalized_quat_to_rotmat
 
 
 def _make_trainer_inputs(n: int = 73, seed: int = 404):
@@ -189,7 +186,7 @@ def test_inject_noise_to_position_jit_matches_explicit_covar():
     _, sub_ref = jax.random.split(key0)
     opas = jax.nn.sigmoid(opas_logit)
     scales = jnp.exp(log_scales)
-    rot = normalized_quat_to_rotmat(quats)
+    rot = _quat_to_rotmat(quats)
     rs = rot * scales[:, None, :]
     covar = jnp.einsum("nij,nkj->nik", rs, rs)
     w = jax.nn.sigmoid(-DEFAULT_MCMC_OPACITY_K * (opas - DEFAULT_MCMC_OPACITY_T)) * 0.25
@@ -1147,7 +1144,7 @@ def test_checkpoint_directory_follows_the_umask(tmp_path: Path, umask: int):
 
 
 def test_options_that_need_the_pallas_backend_warn(monkeypatch):
-    monkeypatch.setattr(trainer_module, "_use_pallas", lambda dtype: False)
+    monkeypatch.setattr(trainer_module, "use_pallas", lambda dtype: False)
     pts, cols, _, _, *batch = _make_trainer_inputs(n=8)
     with pytest.warns(UserWarning, match="shn_active_ratio"):
         Trainer(

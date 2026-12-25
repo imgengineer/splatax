@@ -21,25 +21,27 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from splatax import LPIPS, compute_image_metrics, lpips, psnr, rasterization, ssim
-from splatax._constants import SH_C0
-from splatax.data import ColmapCamera, Frame
-from splatax.io_manager import (
+from splatax._src.constants import SH_C0
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax.data import (
+    ColmapCamera,
     ColmapDataset,
     ColmapParser,
     EndoNeRFDataset,
     EndoNeRFParser,
+    Frame,
     compute_undistort_maps,
     load_colmap,
     load_colmap_binary,
     load_colmap_images,
     load_colmap_text,
 )
-from splatax.training import (
+from splatax.metrics import LPIPS, compute_image_metrics, lpips, psnr, ssim
+from splatax.optim import exponential_lr_decay
+from splatax.train import (
     TrainConfig,
     Trainer,
     create_splats_from_points,
-    exponential_lr_decay,
     load_checkpoint,
     save_checkpoint,
     train,
@@ -340,7 +342,7 @@ def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
     assert len(frames) == 9
     assert frames[0].depth_points is not None and frames[0].depth_values is not None
 
-    from splatax.training import trainer
+    from splatax.train import _trainer as trainer
 
     with patch.object(trainer, "train") as run:
         trainer.main(
@@ -366,7 +368,7 @@ def test_colmap_parser_normalize_splits_and_sparse_depths(tmp_path: Path):
 
 
 def test_train_command_saves_steps_and_resumes_in_the_same_frame(tmp_path: Path):
-    from splatax.training import trainer
+    from splatax.train import _trainer as trainer
 
     scene = bench_dataset.build_synthetic_colmap_scene(
         tmp_path / "syn", num_views=4, width=32, height=32, num_gt_splats=16, seed=5
@@ -395,7 +397,7 @@ def test_train_command_saves_steps_and_resumes_in_the_same_frame(tmp_path: Path)
     ],
 )
 def test_train_command_uses_the_settings_of_the_strategy(tmp_path: Path, options, expected):
-    from splatax.training import trainer
+    from splatax.train import _trainer as trainer
 
     with (
         patch.object(trainer, "load_colmap_images"),
@@ -428,7 +430,7 @@ def test_train_command_uses_the_settings_of_the_strategy(tmp_path: Path, options
     ],
 )
 def test_train_command_passes_its_options_to_the_config(tmp_path: Path, options, expected):
-    from splatax.training import trainer
+    from splatax.train import _trainer as trainer
 
     with (
         patch.object(trainer, "load_colmap_images"),
@@ -444,7 +446,7 @@ def test_train_command_passes_its_options_to_the_config(tmp_path: Path, options,
 
 
 def test_train_command_rejects_antialiasing_that_would_have_no_effect(tmp_path: Path, capsys):
-    from splatax.training import trainer
+    from splatax.train import _trainer as trainer
 
     with pytest.raises(SystemExit):
         trainer.main([str(tmp_path), "--mode", "2dgs", "--antialiased"])
@@ -464,7 +466,7 @@ def test_train_command_rejects_antialiasing_that_would_have_no_effect(tmp_path: 
     ],
 )
 def test_train_command_limits_the_image_width_with_every_option(tmp_path: Path, options, width):
-    from splatax.training import trainer
+    from splatax.train import _trainer as trainer
 
     scene = bench_dataset.build_synthetic_colmap_scene(
         tmp_path / "syn", num_views=4, width=1700, height=32, num_gt_splats=16, seed=5
@@ -480,7 +482,7 @@ def test_train_command_limits_the_image_width_with_every_option(tmp_path: Path, 
 @pytest.mark.parametrize("radius,expected", [(5.0, 5.5), (0.05, 0.055), (0.0, 1.0)])
 def test_train_uses_the_scene_scale_of_gsplat(radius: float, expected: float):
     """1.1 times the largest distance of a camera from their mean, in any unit of length."""
-    from splatax.training import trainer
+    from splatax.train import _trainer as trainer
 
     frames = []
     for angle in np.linspace(0.0, 2.0 * np.pi, 4, endpoint=False):
@@ -606,7 +608,7 @@ def test_undistorted_border_is_not_trained_as_black(tmp_path: Path):
 
 
 def test_images_with_and_without_a_mask_share_a_training_step(tmp_path: Path, monkeypatch):
-    import splatax.training.trainer as trainer_module
+    import splatax.train._trainer as trainer_module
 
     monkeypatch.setattr(trainer_module, "_SHARED_JIT_STEP_CACHE", OrderedDict())
     Image.new("RGB", (30, 32), "white").save(tmp_path / "image.png")
@@ -844,7 +846,7 @@ def test_checkpoint_loads_without_the_device_that_saved_it(tmp_path: Path):
     code = """
 import sys
 import jax
-from splatax.training import save_checkpoint
+from splatax.train import save_checkpoint
 means = jax.device_put(jax.numpy.arange(6.0).reshape(2, 3), jax.devices()[1])
 save_checkpoint(sys.argv[1], splats={"means": means}, step=3)
 """
@@ -1264,7 +1266,7 @@ def test_lpips_pretrained_alex_and_vgg_architectures_and_fallback_warning(
 ):
     import warnings
 
-    import splatax.metrics as metrics_mod
+    import splatax.metrics._metrics as metrics_mod
 
     # Ensure isolated cache / env for deterministic test behavior
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "empty_cache"))

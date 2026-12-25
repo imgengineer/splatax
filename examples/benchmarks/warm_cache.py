@@ -18,7 +18,7 @@ from pathlib import Path
 
 from eval_m360 import CONFIGS, SCENES, run_train
 
-from splatax.utils import enable_compilation_cache
+from splatax.train import enable_compilation_cache
 
 
 def main() -> None:

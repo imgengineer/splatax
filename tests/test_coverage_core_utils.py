@@ -20,16 +20,21 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from splatax import distributed, metrics, profile, regularizers, trace, utils, viewer
-from splatax.contrib.dynamic import hexplane
-from splatax.data import ColmapCamera
-from splatax.geometry.functional import pose
-from splatax.init_utils import knn_scale_init, multi_frame_depth_unprojection
-from splatax.io_manager.endonerf import EndoNeRFDataset, EndoNeRFParser
+from splatax import profile, viewer
+from splatax._src.ops.depth import depth_to_normal, depth_to_points
+from splatax.data import (
+    ColmapCamera,
+    EndoNeRFDataset,
+    EndoNeRFParser,
+    knn_scale_init,
+    multi_frame_depth_unprojection,
+)
+from splatax.densify import compute_relocation
+from splatax.geometry import _pose as pose
 from splatax.losses import (
+    FusedGaussianLosses,
     LinearLambdaScheduler,
-    _apply_loss_fn,
-    _masked_lidar_loss,
+    _masks as regularizers,
     bce_clipped,
     bilateral_grid_drift_loss,
     binocular_disparity_l1,
@@ -50,9 +55,10 @@ from splatax.losses import (
     total_variation_temporal,
     weights_reg,
 )
-from splatax.losses_fused import FusedGaussianLosses
-from splatax.relocation import compute_relocation
-from splatax.training.schedulers import TwoStageScheduler
+from splatax.losses._losses import _apply_loss_fn, _masked_lidar_loss
+from splatax.metrics import _metrics as metrics
+from splatax.nn import _hexplane as hexplane
+from splatax.train import TwoStageScheduler, enable_compilation_cache
 
 
 def _tiny_splats(n: int = 4, sh_degree: int = 0) -> dict[str, jax.Array]:
@@ -80,225 +86,6 @@ def _tiny_cam(w: int = 16, h: int = 16) -> ColmapCamera:
         width=w,
         height=h,
     )
-
-
-# ---------------------------------------------------------------------------
-# splatax.distributed
-# ---------------------------------------------------------------------------
-
-
-def test_distributed_collectives_and_mesh(monkeypatch):
-    assert distributed.all_gather_int32(1, 7) == [7]
-    assert distributed.all_to_all_int32(1, [5]) == [5]
-    for call in (
-        lambda: distributed.all_gather_int32(3, 7),
-        lambda: distributed.all_to_all_int32(2, [5, 9]),
-        lambda: distributed.all_gather_tensor_list(2, [jnp.zeros((2, 3))]),
-        lambda: distributed.all_to_all_tensor_list(2, [jnp.zeros((2, 3))], [1, 1]),
-    ):
-        with pytest.raises(ValueError, match="axis_name is required"):
-            call()
-    with pytest.raises(ValueError, match="Expected 2 values"):
-        distributed.all_to_all_int32(2, [5])
-
-    # Simulate 2-rank collectives directly on single-device CPU.
-    def fake_all_gather(x, axis_name=None, tiled=False):
-        del axis_name
-        return jnp.concatenate([x, x + 1], axis=0) if tiled else jnp.stack([x, x + 1], axis=0)
-
-    def fake_all_to_all(x, axis_name=None, split_axis=0, concat_axis=0):
-        del axis_name, split_axis, concat_axis
-        return jnp.flip(x, axis=0)
-
-    monkeypatch.setattr(jax.lax, "all_gather", fake_all_gather)
-    monkeypatch.setattr(jax.lax, "all_to_all", fake_all_to_all)
-
-    gi = distributed.all_gather_int32(2, 4, axis_name="dp")
-    assert [int(v) for v in gi] == [4, 5]
-    ai = distributed.all_to_all_int32(2, [1, 2], axis_name="dp")
-    assert [int(v) for v in ai] == [2, 1]
-
-    a = jnp.arange(6, dtype=jnp.float32).reshape(2, 3)
-    b = jnp.arange(2, dtype=jnp.float32)
-    bi = jnp.arange(2, dtype=jnp.int32)
-    assert len(distributed.all_gather_tensor_list(1, [a])) == 1
-    assert distributed.all_gather_tensor_list(2, [], axis_name="dp") == []
-    with pytest.raises(ValueError, match="leading dimension"):
-        distributed.all_gather_tensor_list(2, [a, jnp.zeros((3,))], axis_name="dp")
-    ga, gb = distributed.all_gather_tensor_list(2, [a, b], axis_name="dp")
-    assert ga.shape == (4, 3) and gb.shape == (4,)
-    ga_m, gbi_m = distributed.all_gather_tensor_list(2, [a, bi], axis_name="dp")
-    assert ga_m.shape == (4, 3) and gbi_m.dtype == jnp.int32
-
-    assert len(distributed.all_to_all_tensor_list(1, [a], [2])) == 1
-    assert distributed.all_to_all_tensor_list(2, [], [1, 1], axis_name="dp") == []
-    with pytest.raises(ValueError, match="Expected 2 splits"):
-        distributed.all_to_all_tensor_list(2, [a], [2], axis_name="dp")
-    with pytest.raises(ValueError, match="leading dimension"):
-        distributed.all_to_all_tensor_list(2, [a, jnp.zeros((3,))], [1, 1], axis_name="dp")
-    with pytest.raises(ValueError, match="Expected 2 output_splits"):
-        distributed.all_to_all_tensor_list(2, [a], [1, 1], [2], axis_name="dp")
-
-    # Equal static splits fast path (same dtype and mixed dtype).
-    ea, eb = distributed.all_to_all_tensor_list(2, [a, b], [1, 1], [1, 1], axis_name="dp")
-    assert ea.shape == (2, 3) and eb.shape == (2,)
-    np.testing.assert_allclose(ea[0], a[1])
-    ea_m, ebi_m = distributed.all_to_all_tensor_list(2, [a, bi], [1, 1], [1, 1], axis_name="dp")
-    assert ea_m.shape == (2, 3) and ebi_m.dtype == jnp.int32
-
-    # Variable-length padded exchange with inferred splits, explicit max_chunk, and mixed dtypes.
-    va, vb = distributed.all_to_all_tensor_list(2, [a, b], [2, 0], axis_name="dp")
-    assert va.shape == (4, 3) and vb.shape == (4,)
-    va2, vb2 = distributed.all_to_all_tensor_list(
-        2, [a, b], [2, 0], [0, 2], axis_name="dp", max_chunk=2, output_size=3
-    )
-    assert va2.shape == (3, 3) and vb2.shape == (3,)
-    va3, _ = distributed.all_to_all_tensor_list(2, [a, b], [2, 0], [0, 2], axis_name="dp")
-    assert va3.shape == (2, 3)
-    vm1, vm2 = distributed.all_to_all_tensor_list(
-        2, [a, bi], [jnp.int32(1), jnp.int32(1)], axis_name="dp"
-    )
-    assert vm1.shape == (4, 3) and vm2.dtype == jnp.int32
-
-    # Zero-row variable exchange.
-    za, zb = distributed.all_to_all_tensor_list(
-        2, [jnp.zeros((0, 3)), jnp.zeros((0,), jnp.int32)], [0, 0], [0, 0], axis_name="dp"
-    )
-    assert za.shape == (0, 3) and zb.shape == (0,)
-
-    port = distributed._find_free_port()
-    assert isinstance(port, int) and port > 0
-    mesh = distributed.create_device_mesh("dp")
-    assert mesh.axis_names == ("dp",)
-
-
-def test_initialize_distributed_worker_and_cli(monkeypatch, capsys):
-    for var in (
-        "OMPI_COMM_WORLD_SIZE",
-        "SLURM_NTASKS",
-        "WORLD_SIZE",
-        "JAX_PROCESS_COUNT",
-        "OMPI_COMM_WORLD_RANK",
-        "SLURM_PROCID",
-        "RANK",
-        "JAX_PROCESS_INDEX",
-        "OMPI_COMM_WORLD_LOCAL_RANK",
-        "SLURM_LOCALID",
-        "LOCAL_RANK",
-        "JAX_COORDINATOR_ADDRESS",
-        "MASTER_ADDR",
-        "MASTER_PORT",
-    ):
-        monkeypatch.delenv(var, raising=False)
-
-    state = {"init": False, "kwargs": None, "shutdowns": 0}
-    monkeypatch.setattr(jax.distributed, "is_initialized", lambda: state["init"])
-
-    def fake_init(**kw):
-        state["init"] = True
-        state["kwargs"] = kw
-
-    def fake_shutdown():
-        state["init"] = False
-        state["shutdowns"] += 1
-
-    monkeypatch.setattr(jax.distributed, "initialize", fake_init)
-    monkeypatch.setattr(jax.distributed, "shutdown", fake_shutdown)
-
-    # Missing process_id raises when num_processes > 1.
-    with pytest.raises(ValueError, match="process_id"):
-        distributed.initialize_distributed(num_processes=2)
-
-    # Default coordinator address when omitted.
-    distributed.initialize_distributed(num_processes=2, process_id=0, local_device_ids=[0])
-    assert state["kwargs"] == {
-        "coordinator_address": "127.0.0.1:29500",
-        "num_processes": 2,
-        "process_id": 0,
-        "local_device_ids": [0],
-    }
-
-    # Environment variable discovery via WORLD_SIZE/RANK/LOCAL_RANK/MASTER_ADDR.
-    state["init"] = False
-    monkeypatch.setenv("WORLD_SIZE", "2")
-    monkeypatch.setenv("RANK", "1")
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setenv("MASTER_ADDR", "127.0.0.2")
-    lr, wr, ws = distributed.initialize_distributed()
-    assert lr == 0 and wr == 0 and ws == 1
-    assert state["kwargs"]["coordinator_address"] == "127.0.0.2:29500"
-
-    # External launcher branch in cli().
-    seen = []
-    assert distributed.cli(lambda *a: seen.append(a), "payload", verbose=True) is True
-    assert seen[-1] == (0, 0, 1, "payload")
-    assert state["shutdowns"] == 1
-    assert "local_rank=0" in capsys.readouterr().out
-
-    # Direct _spawn_worker helper.
-    distributed._spawn_worker(0, 2, "127.0.0.1:29501", lambda *a: seen.append(a), "w", True, True)
-    assert state["shutdowns"] == 2
-
-    # In-process verbose branch.
-    for var in ("WORLD_SIZE", "RANK", "LOCAL_RANK", "MASTER_ADDR"):
-        monkeypatch.delenv(var, raising=False)
-    assert distributed.cli(lambda *a: seen.append(a), "local", verbose=True) is True
-    assert "local_rank=0" in capsys.readouterr().out
-
-    # Spawn branch: success, non-zero exit code, and KeyboardInterrupt cleanup.
-    class FakeProc:
-        def __init__(self, exitcode=0, interrupt=False, alive=True):
-            self.exitcode = exitcode
-            self._interrupt = interrupt
-            self._alive = alive
-            self.terminated = False
-            self.started = False
-
-        def start(self):
-            self.started = True
-
-        def join(self):
-            if self._interrupt:
-                self._interrupt = False
-                raise KeyboardInterrupt
-
-        def is_alive(self):
-            return self._alive
-
-        def terminate(self):
-            self.terminated = True
-            self._alive = False
-
-    created: list[FakeProc] = []
-
-    def make_ctx(mode: str):
-        created.clear()
-
-        def factory(target, args):
-            del target, args
-            if mode == "ok":
-                p = FakeProc(exitcode=0)
-            elif mode == "fail":
-                p = FakeProc(exitcode=2)
-            else:
-                p = FakeProc(interrupt=len(created) == 0, alive=len(created) == 1)
-            created.append(p)
-            return p
-
-        return SimpleNamespace(Process=factory)
-
-    monkeypatch.setattr(distributed.mp, "get_context", lambda _: make_ctx("ok"))
-    assert distributed.cli(lambda *a: None, None, num_processes=2) is True
-    assert all(p.started for p in created)
-
-    monkeypatch.setattr(distributed.mp, "get_context", lambda _: make_ctx("fail"))
-    with pytest.raises(RuntimeError, match="exited with codes"):
-        distributed.cli(lambda *a: None, None, num_processes=2)
-
-    monkeypatch.setattr(distributed.mp, "get_context", lambda _: make_ctx("int"))
-    with pytest.raises(KeyboardInterrupt):
-        distributed.cli(lambda *a: None, None, num_processes=2)
-    assert created[1].terminated is True
 
 
 # ---------------------------------------------------------------------------
@@ -478,31 +265,11 @@ def test_viewer_camera_initial_renderer_server_and_main(tmp_path, monkeypatch, c
 
 
 # ---------------------------------------------------------------------------
-# splatax.profile & splatax.trace
+# splatax.profile
 # ---------------------------------------------------------------------------
 
 
-def test_profile_and_trace(tmp_path, monkeypatch, capsys):
-    # trace with fake enabled nvtx module and empty range name.
-    events = []
-    fake_nvtx = SimpleNamespace(
-        enabled=lambda: True,
-        push_range=lambda n: events.append(("push", n)),
-        pop_range=lambda: events.append(("pop",)),
-    )
-    monkeypatch.setattr(trace, "_nvtx", fake_nvtx)
-    with trace.trace_range(""):
-        pass
-    with trace.trace_range("blk"):
-        pass
-
-    @trace.trace_function("fn")
-    def _add1(x):
-        return x + 1
-
-    assert _add1(2) == 3
-    assert events == [("push", "blk"), ("pop",), ("push", "fn"), ("pop",)]
-
+def test_profile_timers_and_replay(tmp_path, monkeypatch, capsys):
     # timeit disabled & enabled (context manager + decorator).
     profile.profiler.clear()
     monkeypatch.setenv("TIMEIT", "0")
@@ -558,7 +325,7 @@ def test_profile_and_trace(tmp_path, monkeypatch, capsys):
     profile.main(["--input", str(in_file), "--describe"])
     assert "means: (4, 3) float32" in capsys.readouterr().out
 
-    import splatax.rendering as sr
+    import splatax._src.rendering.gaussians_3d as sr
 
     def _concretize_in_jit(**kw):
         if bool(kw["means"][0, 0] > -999):
@@ -591,7 +358,7 @@ def _render_args(sh: bool = False) -> dict:
 @pytest.mark.parametrize("name", ["rasterization", "rasterization_2dgs"])
 def test_profile_captures_and_replays_a_render(name, tmp_path, monkeypatch, capsys):
     """Calls with default arguments, alone and inside jax.grad. Inside jit there is nothing to save."""
-    import splatax.rendering as sr
+    import splatax._src.rendering.gaussians_3d as sr
 
     monkeypatch.setenv("TEST_CAP_ENV", f"{tmp_path / 'cap'}:2")
     render = profile.capture_inputs(envvar="TEST_CAP_ENV")(getattr(sr, name))
@@ -619,7 +386,7 @@ def test_profile_captures_and_replays_a_render(name, tmp_path, monkeypatch, caps
 
 
 def test_profile_replay_differentiates_split_sh_coefficients(tmp_path, monkeypatch):
-    import splatax.rendering as sr
+    import splatax._src.rendering.gaussians_3d as sr
 
     real, traced = sr.rasterization, []
 
@@ -1052,26 +819,15 @@ def test_pose_hexplane_init_utils_and_misc(tmp_path):
         atol=1e-5,
     )
 
-    # utils error branches, ray depth, tiny normal map, and deprecated save_ply.
+    # depth error branches, ray depth, and a tiny normal map.
     with pytest.raises(ValueError, match="trailing dim 1"):
-        utils.depth_to_points(jnp.ones((2, 2, 2)), jnp.eye(4), _tiny_cam(2, 2).K)
-    rp = utils.depth_to_points(jnp.ones((2, 2, 1)), jnp.eye(4), _tiny_cam(2, 2).K, z_depth=False)
+        depth_to_points(jnp.ones((2, 2, 2)), jnp.eye(4), _tiny_cam(2, 2).K)
+    rp = depth_to_points(jnp.ones((2, 2, 1)), jnp.eye(4), _tiny_cam(2, 2).K, z_depth=False)
     assert rp.shape == (2, 2, 3)
     assert (
-        float(
-            jnp.sum(
-                jnp.abs(utils.depth_to_normal(jnp.ones((2, 2, 1)), jnp.eye(4), _tiny_cam(2, 2).K))
-            )
-        )
+        float(jnp.sum(jnp.abs(depth_to_normal(jnp.ones((2, 2, 1)), jnp.eye(4), _tiny_cam(2, 2).K))))
         == 0.0
     )
-    sp = _tiny_splats(2)
-    with pytest.warns(DeprecationWarning, match="save_ply"):
-        utils.save_ply(sp, tmp_path / "ply_dir")
-    assert (tmp_path / "ply_dir" / "point_cloud.ply").exists()
-    with pytest.warns(DeprecationWarning, match="save_ply"):
-        utils.save_ply(sp, tmp_path / "direct.ply", colors=jnp.full((2, 3), 0.5))
-    assert (tmp_path / "direct.ply").exists()
 
     # TwoStageScheduler & compute_relocation sanity.
     with pytest.raises(ValueError):
@@ -1142,18 +898,18 @@ def test_enable_compilation_cache(tmp_path, monkeypatch):
     try:
         jax.config.update("jax_compilation_cache_dir", None)
         monkeypatch.setenv("SPLATAX_COMPILATION_CACHE", "off")
-        assert utils.enable_compilation_cache() is None
+        assert enable_compilation_cache() is None
         assert jax.config.jax_compilation_cache_dir is None
         monkeypatch.delenv("SPLATAX_COMPILATION_CACHE")
 
-        path = utils.enable_compilation_cache()
+        path = enable_compilation_cache()
         assert path == str(tmp_path / "xdg" / "splatax" / "jax")
         assert jax.config.jax_compilation_cache_dir == path
         assert os.stat(path).st_mode & 0o777 == 0o700
         assert jax.config.jax_persistent_cache_min_compile_time_secs == 0.02
 
         # An already configured directory is kept.
-        assert utils.enable_compilation_cache(tmp_path / "other") == path
+        assert enable_compilation_cache(tmp_path / "other") == path
 
         jax.config.update("jax_compilation_cache_dir", None)
         shared = tmp_path / "shared"
@@ -1161,7 +917,7 @@ def test_enable_compilation_cache(tmp_path, monkeypatch):
         shared.chmod(0o777)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            assert utils.enable_compilation_cache(shared) is None
+            assert enable_compilation_cache(shared) is None
         assert any("other users can write" in str(w.message) for w in caught)
         assert jax.config.jax_compilation_cache_dir is None
     finally:

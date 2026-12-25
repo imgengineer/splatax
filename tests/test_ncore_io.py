@@ -20,13 +20,10 @@ import pytest
 from PIL import Image
 
 import splatax
-from splatax import (
-    FThetaPolynomialType,
-    RollingShutterType,
-    SpinningDirection,
-    rasterization,
-)
-from splatax.io_manager import (
+from splatax._src.cameras import FThetaPolynomialType, RollingShutterType
+from splatax._src.lidar import SpinningDirection
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax.data import (
     FrameConversion,
     NCoreDataset,
     NCoreParser,
@@ -550,8 +547,7 @@ def test_import_without_ncore_and_actionable_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # Top-level module import always works without ncore installed
-    assert hasattr(splatax, "io_manager")
-    assert hasattr(splatax.io_manager, "NCoreParser")
+    assert hasattr(splatax.data, "NCoreParser")
 
     monkeypatch.setitem(sys.modules, "ncore", None)
     monkeypatch.setitem(sys.modules, "ncore.data", None)

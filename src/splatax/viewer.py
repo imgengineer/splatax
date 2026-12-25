@@ -20,11 +20,11 @@ import numpy as np
 import viser
 import viser.transforms as tf
 
-from ._rendering_tiles import _render_with_retry
-from .data import ColmapCamera
-from .exporter import load_ply_to_splats
-from .io_manager.colmap import ColmapDataset, ColmapParser, load_colmap_images
-from .rendering import rasterization
+from ._src.rendering.gaussians_3d import rasterization
+from ._src.rendering.tiles import _render_with_retry
+from .data._colmap import ColmapDataset, ColmapParser, load_colmap_images
+from .data._loading import ColmapCamera
+from .io._ply import load_ply_to_splats
 
 RESOLUTIONS: dict[str, tuple[int, int]] = {
     "640x360": (640, 360),

@@ -11,17 +11,13 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env
-from splatax import (
-    accumulate_2dgs,
-    fully_fused_projection_2dgs,
-    isect_offset_encode,
-    isect_tiles,
-    rasterization_2dgs,
-    rasterization_2dgs_inria_wrapper,
-    rasterize_to_indices_in_range_2dgs,
-)
-from splatax.training._loss import fused_geometry_loss
-from splatax.utils import depth_to_normal_cam
+from splatax._src.ops.depth import depth_to_normal_cam
+from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+from splatax._src.ops.projection import project_2dgs
+from splatax._src.ops.queries import indices_in_range_2dgs
+from splatax._src.pure_jax.rasterize_2dgs import accumulate_2dgs
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs, rasterization_2dgs_inria_wrapper
+from splatax.train._loss import fused_geometry_loss
 
 
 def _make_2dgs_scene(N: int = 16, C: int = 2):
@@ -325,16 +321,16 @@ def test_2dgs_normals_from_median_depth_match_finite_differences():
 def test_2dgs_accumulate_and_inria_wrapper():
     means, quats, scales, opacities, colors, viewmats, Ks = _make_2dgs_scene(N=10, C=1)
     width, height = 24, 24
-    radii, means2d, depths, ray_transforms, normals = fully_fused_projection_2dgs(
+    radii, means2d, depths, ray_transforms, normals = project_2dgs(
         means, quats, scales, viewmats, Ks, width, height
     )
     assert ray_transforms.shape == (1, 10, 3, 3)
     assert normals.shape == (1, 10, 3)
 
     t_w, t_h = (width + 15) // 16, (height + 15) // 16
-    _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, 16, t_w, t_h)
-    offsets = isect_offset_encode(isect_ids, 1, t_w, t_h)
-    g_ids, px_ids, im_ids = rasterize_to_indices_in_range_2dgs(
+    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, 16, t_w, t_h)
+    offsets = encode_tile_offsets(isect_ids, 1, t_w, t_h)
+    g_ids, px_ids, im_ids = indices_in_range_2dgs(
         0,
         5,
         jnp.ones((1, height, width), dtype=jnp.float32),
@@ -384,11 +380,11 @@ def test_2dgs_sparse_fwd_split_planner_and_parity():
     """Sparse Split-K 2DGS forward splits outlier depth tiles within the transmittance bound."""
     import numpy as np
 
-    from splatax._ops import _use_pallas
-    from splatax.pallas._mgpu import mgpu_build_tile_order_lpt
-    from splatax.pallas.rasterize_2dgs import _plan_fwd_split_2dgs
+    from splatax._src.backend import use_pallas
+    from splatax._src.pallas._rasterize_2dgs_aux import _plan_fwd_split_2dgs
+    from splatax._src.pallas._worklist import mgpu_build_tile_order_lpt
 
-    if not _use_pallas(jnp.float32):
+    if not use_pallas(jnp.float32):
         pytest.skip("Pallas Mosaic GPU backend unavailable")
 
     lens = np.full((256,), 100, dtype=np.int32)

@@ -10,24 +10,22 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import splatax._ops as ops
+import splatax._src.ops as ops
 from _pallas_helpers import (
     _backend_env,
     _make_scene,
     _rel_l2,
 )
-from splatax import (
-    UnscentedTransformParameters,
-    rasterization,
-    rasterization_2dgs,
-)
+from splatax._src.cameras import UnscentedTransformParameters
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+from splatax._src.rendering.gaussians_3d import rasterization
 
 
 @pytest.mark.gpu
 @pytest.mark.pallas
 def test_lpt_stable_snake_order():
     """Include equal buckets across warps, multiple cameras and a short last band."""
-    from splatax.pallas._mgpu import mgpu_build_tile_order_lpt
+    from splatax._src.pallas._worklist import mgpu_build_tile_order_lpt
 
     images, th, tw, band = 2, 33, 83, 8
     tiles = np.arange(images * th * tw).reshape(images, th, tw)
@@ -259,14 +257,12 @@ def test_has_alpha_grad_false_parity(backend: str):
     tw, th = (w + tile_size - 1) // tile_size, (h + tile_size - 1) // tile_size
     means, quats, scales, opa, sh_c, viewmats, Ks, _bg = _make_scene(seed=21, n=96, c=2)
     with _backend_env(backend):
-        rad, m2d, dep, con, _ = ops.fully_fused_projection(
-            means, None, quats, scales, viewmats, Ks, w, h
-        )
+        rad, m2d, dep, con, _ = ops.project_3dgs(means, None, quats, scales, viewmats, Ks, w, h)
         col = ops.spherical_harmonics(3, means, viewmats, sh_c, masks=jnp.all(rad > 0, axis=-1))
-        _, isect_ids, fids, pc = ops.isect_tiles(
+        _, isect_ids, fids, pc = ops.intersect_tiles(
             m2d, rad, dep, tile_size, tw, th, sort=True, _return_pair_count=True
         )
-        offs = ops.isect_offset_encode(isect_ids, 2, tw, th, _pair_count=pc)
+        offs = ops.encode_tile_offsets(isect_ids, 2, tw, th, _pair_count=pc)
         bcast_op = jnp.broadcast_to(opa[None, :], (2, 96))
         rng = np.random.default_rng(22)
         wt = jnp.asarray(rng.uniform(0.1, 1.0, size=(2, h, w, 3)), dtype=jnp.float32)
@@ -274,7 +270,7 @@ def test_has_alpha_grad_false_parity(backend: str):
         for bg in (None, jnp.array([[0.2, 0.4, 0.6], [0.1, 0.3, 0.5]], dtype=jnp.float32)):
 
             def _rast_loss(m, c, cl, op, *, hag: bool, _bg=bg):
-                rgb, _alpha = ops.rasterize_to_pixels(
+                rgb, _alpha = ops.rasterize_3dgs(
                     m,
                     c,
                     cl,
@@ -350,9 +346,9 @@ def test_generic_rasterizers_above_65535_tiles(mode, tile_size, width, height):
 @pytest.mark.pallas
 def test_pallas_3dgs_fused_bwd_variants():
     """Fused MLIR 3DGS backward matches CuTe across cdim=1..4, flags, and empty has_bg."""
-    from splatax._ops import isect_offset_encode, isect_tiles
-    from splatax.kernels.rasterize import rasterize_3dgs_cute
-    from splatax.pallas.rasterize import rasterize_3dgs_pallas
+    from splatax._src.cute.rasterize import rasterize_3dgs_cute
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+    from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
 
     ts = 16
     configs = [
@@ -401,10 +397,10 @@ def test_pallas_3dgs_fused_bwd_variants():
         else:
             radii = jnp.full((n_imgs, m_cnt, 2), 6, dtype=jnp.int32)
             depths = jnp.asarray(rng.uniform(0.5, 10.0, size=(n_imgs, m_cnt)), dtype=jnp.float32)
-            _, isect_ids, fids = isect_tiles(
+            _, isect_ids, fids = intersect_tiles(
                 m2d, radii, depths, tile_size=ts, tile_width=tw, tile_height=th
             )
-            offsets = isect_offset_encode(isect_ids, n_imgs, tw, th)
+            offsets = encode_tile_offsets(isect_ids, n_imgs, tw, th)
 
         v_rgb = jnp.asarray(rng.normal(size=(n_imgs, h_px, w_px, cdim)), dtype=jnp.float32)
         v_alp = jnp.asarray(rng.normal(size=(n_imgs, h_px, w_px, 1)), dtype=jnp.float32)
@@ -451,7 +447,7 @@ def test_pallas_3dgs_fused_bwd_variants():
 @pytest.mark.parametrize("slots", [385, 8192], ids=["single", "split-k"])
 def test_pallas_trainer_rgb_backward(slots):
     """Compare scalar and RGB accumulators on a partial tile with long, occluded rays."""
-    from splatax.pallas.rasterize import rasterize_3dgs_pallas
+    from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
 
     rng = np.random.default_rng(719)
     # Only the first 385 slots are live. A padded capacity of 8192 enables Split-K.
@@ -518,7 +514,7 @@ def test_pallas_trainer_rgb_backward(slots):
 @pytest.mark.parametrize("max_ckpts", [1, 512], ids=["overflow", "spare-slots"])
 def test_trainer_split_k_short_tail_and_overflow(monkeypatch, max_ckpts):
     """Reserve slots for long tiles; an overflowing tail still produces all gradients."""
-    from splatax.pallas import rasterize as rast
+    from splatax._src.pallas import rasterize as rast
 
     # 65,536 live pairs (twice that allocated) give a tail budget of 32. Tile 0
     # has 32 entries after its first boundary, tile 1 has 33 after its second.
@@ -580,9 +576,9 @@ def test_trainer_split_k_short_tail_and_overflow(monkeypatch, max_ckpts):
 @pytest.mark.pallas
 def test_cute_3dgs_aos_forward_determinism():
     """CuTe AoS double-buffered forward rasterizer is deterministic and matches Pallas."""
-    from splatax._ops import isect_offset_encode, isect_tiles
-    from splatax.kernels.rasterize import rasterize_3dgs_cute
-    from splatax.pallas.rasterize import rasterize_3dgs_pallas
+    from splatax._src.cute.rasterize import rasterize_3dgs_cute
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+    from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
 
     rng = np.random.default_rng(720)
     m_cnt, h_px, w_px, ts = 450, 64, 64, 16
@@ -594,10 +590,10 @@ def test_cute_3dgs_aos_forward_determinism():
     col = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, m_cnt, 3)), dtype=jnp.float32)
     opa = jnp.asarray(rng.uniform(0.05, 0.25, size=(1, m_cnt)), dtype=jnp.float32)
 
-    _, isect_ids, fids, pc = isect_tiles(
+    _, isect_ids, fids, pc = intersect_tiles(
         m2d, rad, dep, tile_size=ts, tile_width=tw, tile_height=th, _return_pair_count=True
     )
-    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    offs = encode_tile_offsets(isect_ids, 1, tw, th, _pair_count=pc)
     assert int(np.asarray(pc).item()) >= 2 * m_cnt
 
     j_cute_pc = jax.jit(
@@ -630,8 +626,8 @@ def test_cute_3dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.Monke
     The forward is bit-identical to raster order and the gradients agree up to the order of
     the atomic adds.
     """
-    import splatax.kernels.rasterize as r3d
-    from splatax._ops import isect_offset_encode, isect_tiles
+    import splatax._src.cute.rasterize as r3d
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
 
     rng = np.random.default_rng(760)
     m_cnt, w_px, h_px, ts = 3000, 320, 256, 16
@@ -647,10 +643,10 @@ def test_cute_3dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.Monke
     )
     col = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, m_cnt, 3)), dtype=jnp.float32)
     opa = jnp.asarray(rng.uniform(0.02, 0.2, size=(1, m_cnt)), dtype=jnp.float32)
-    _, isect_ids, fids, pc = isect_tiles(
+    _, isect_ids, fids, pc = intersect_tiles(
         m2d, rad, dep, tile_size=ts, tile_width=tw, tile_height=th, _return_pair_count=True
     )
-    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    offs = encode_tile_offsets(isect_ids, 1, tw, th, _pair_count=pc)
     assert int(np.asarray(pc).item()) >= 64 * tw * th
     assert r3d._should_use_lpt(ts, tw * th, int(fids.shape[0]))
     w_rgb = jnp.asarray(rng.normal(size=(1, h_px, w_px, 3)), dtype=jnp.float32)
@@ -707,8 +703,8 @@ def test_cute_3dgs_radii_gated_pack_and_zero_fill():
     path, the visible rows' gradients agree up to atomic order, and the opacity gradient of a
     culled row is zero (it is always zeroed).
     """
-    from splatax._ops import isect_offset_encode, isect_tiles
-    from splatax.kernels.rasterize import rasterize_3dgs_cute
+    from splatax._src.cute.rasterize import rasterize_3dgs_cute
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
 
     rng = np.random.default_rng(780)
     m_cnt, w_px, h_px, ts = 3000, 320, 256, 16
@@ -728,10 +724,10 @@ def test_cute_3dgs_radii_gated_pack_and_zero_fill():
     col = jnp.asarray(col_np[None], dtype=jnp.float32)
     opa = jnp.asarray(opa_np[None], dtype=jnp.float32)
     dep = jnp.asarray(rng.uniform(1.0, 10.0, size=(1, m_cnt)), dtype=jnp.float32)
-    _, isect_ids, fids, pc = isect_tiles(
+    _, isect_ids, fids, pc = intersect_tiles(
         m2d, rad, dep, tile_size=ts, tile_width=tw, tile_height=th, _return_pair_count=True
     )
-    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    offs = encode_tile_offsets(isect_ids, 1, tw, th, _pair_count=pc)
     w_rgb = jnp.asarray(rng.normal(size=(1, h_px, w_px, 3)), dtype=jnp.float32)
 
     def run(gated: bool) -> tuple[list[np.ndarray], list[np.ndarray]]:
@@ -782,8 +778,8 @@ def test_cute_3dgs_splitk_backward_matches_unsplit(
     bit-identical and the gradients agree up to the order of the atomic adds, also when only
     ``cap`` checkpoint slots exist (the remaining deep tiles run unsplit).
     """
-    import splatax.kernels.rasterize as r3d
-    from splatax._ops import isect_offset_encode, isect_tiles
+    import splatax._src.cute.rasterize as r3d
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
 
     rng = np.random.default_rng(790)
     m_cnt, w_px, h_px, ts = 3000, 320, 256, 16
@@ -801,10 +797,10 @@ def test_cute_3dgs_splitk_backward_matches_unsplit(
     # Low opacities keep the transmittance above the cutoff deep into the lists.
     opa = jnp.asarray(rng.uniform(0.005, 0.05, size=(1, m_cnt)), dtype=jnp.float32)
     bg = jnp.asarray([[0.2, 0.5, 0.7]], dtype=jnp.float32)
-    _, isect_ids, fids, pc = isect_tiles(
+    _, isect_ids, fids, pc = intersect_tiles(
         m2d, rad, dep, tile_size=ts, tile_width=tw, tile_height=th, _return_pair_count=True
     )
-    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    offs = encode_tile_offsets(isect_ids, 1, tw, th, _pair_count=pc)
     lens = np.diff(np.append(np.asarray(offs).reshape(-1), int(np.asarray(pc).item())))
     assert lens.max() > 8 * r3d._BWD_SPLIT_STRIDE
     assert r3d._bwd_split_ckpts(ts, 3, True, int(fids.shape[0])) > 0
@@ -851,9 +847,9 @@ def test_cute_2dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.Monke
     The forward outputs are bit-identical and the gradients agree up to the order of the atomic
     adds.
     """
-    import splatax.kernels.rasterize_2dgs as r2d
-    from splatax._impl.rasterize_2dgs import _fully_fused_projection_2dgs
-    from splatax._ops import isect_offset_encode, isect_tiles
+    import splatax._src.cute.rasterize_2dgs as r2d
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+    from splatax._src.pure_jax.rasterize_2dgs import _fully_fused_projection_2dgs
 
     rng = np.random.default_rng(770)
     n, w_px, h_px, ts = 4000, 320, 256, 16
@@ -878,10 +874,10 @@ def test_cute_2dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.Monke
         w_px,
         h_px,
     )
-    _, isect_ids, fids, pc = isect_tiles(
+    _, isect_ids, fids, pc = intersect_tiles(
         m2d, radii, depths, tile_size=ts, tile_width=tw, tile_height=th, _return_pair_count=True
     )
-    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    offs = encode_tile_offsets(isect_ids, 1, tw, th, _pair_count=pc)
     assert int(np.asarray(pc).item()) >= 64 * tw * th
     assert r2d._should_use_lpt(ts, tw * th, int(fids.shape[0]))
     col = jnp.asarray(rng.uniform(0.0, 1.0, size=(1, n, 3)), dtype=jnp.float32)
@@ -947,7 +943,7 @@ def test_3dgs_aos_forward_culling_is_exact(
     limit and tests individual 4x4 regions. The 8x8 path packs bounding box extents.
     """
     if backend == "cute":
-        from splatax.kernels.rasterize import _should_use_aos, rasterize_3dgs_cute
+        from splatax._src.cute.rasterize import _should_use_aos, rasterize_3dgs_cute
 
         rasterize = rasterize_3dgs_cute
 
@@ -955,7 +951,8 @@ def test_3dgs_aos_forward_culling_is_exact(
             return _should_use_aos(3, m_rows, n_pairs, False)
 
     else:
-        from splatax.pallas.rasterize import _should_use_aos_3dgs, rasterize_3dgs_pallas
+        from splatax._src.pallas._rasterize_3dgs_aux import _should_use_aos_3dgs
+        from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
 
         rasterize = rasterize_3dgs_pallas
 
@@ -1039,7 +1036,7 @@ def test_3dgs_aos_forward_culling_is_exact(
     assert np.array_equal(alpha_aos, alpha_soa)
 
     if backend == "pallas":
-        import splatax.pallas.rasterize as r3d
+        import splatax._src.pallas.rasterize as r3d
 
         # Force the conservative fallback for every conic. This also catches
         # false negatives shared by the packed and unpacked paths.
@@ -1054,9 +1051,9 @@ def test_3dgs_aos_forward_culling_is_exact(
 @pytest.mark.pallas
 def test_pallas_2dgs_fused_bwd_variants():
     """Fused MLIR 2DGS fwd+bwd matches CuTe across cdim=1..4, distloss, absgrad, and empty bg."""
-    from splatax._ops import isect_offset_encode, isect_tiles
-    from splatax.kernels.rasterize_2dgs import rasterize_2dgs_cute
-    from splatax.pallas.rasterize_2dgs import rasterize_2dgs_pallas
+    from splatax._src.cute.rasterize_2dgs import rasterize_2dgs_cute
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+    from splatax._src.pallas.rasterize_2dgs import rasterize_2dgs_pallas
 
     ts = 16
     configs = [
@@ -1120,10 +1117,10 @@ def test_pallas_2dgs_fused_bwd_variants():
         else:
             rad = jnp.full((n_imgs, m_cnt, 2), 6, dtype=jnp.int32)
             dep = jnp.asarray(rng.uniform(0.5, 10.0, size=(n_imgs, m_cnt)), dtype=jnp.float32)
-            _, isect_ids, fids, pc_arr = isect_tiles(
+            _, isect_ids, fids, pc_arr = intersect_tiles(
                 m2d, rad, dep, ts, tw, th, _return_pair_count=True
             )
-            offs = isect_offset_encode(isect_ids, n_imgs, tw, th, _pair_count=pc_arr)
+            offs = encode_tile_offsets(isect_ids, n_imgs, tw, th, _pair_count=pc_arr)
             pc = pc_arr if idx % 2 == 1 else None
             if pc is None:
                 fids = fids[: int(pc_arr[0])]
@@ -1206,8 +1203,8 @@ def test_pallas_2dgs_fused_bwd_variants():
 @pytest.mark.parametrize("distloss", [False, True])
 def test_pallas_2dgs_depth_feature_split_matches_concat(distloss, monkeypatch):
     """depth_feature on the compact path renders and differentiates like the concatenated channel."""
-    import splatax.pallas.rasterize_2dgs as r2d
-    from splatax._ops import isect_offset_encode, isect_tiles
+    import splatax._src.pallas.rasterize_2dgs as r2d
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
 
     rng = np.random.default_rng(321)
     m_cnt, w_px, h_px, ts = 700, 80, 64, 16
@@ -1228,8 +1225,8 @@ def test_pallas_2dgs_depth_feature_split_matches_concat(distloss, monkeypatch):
     nor = jnp.asarray(rng.normal(size=(1, m_cnt, 3)), dtype=jnp.float32)
     den = jnp.zeros((1, m_cnt, 2), dtype=jnp.float32)
     rad = jnp.full((1, m_cnt, 2), 6, dtype=jnp.int32)
-    _, isect_ids, fids, pc = isect_tiles(m2d, rad, dep, ts, tw, th, _return_pair_count=True)
-    offs = isect_offset_encode(isect_ids, 1, tw, th, _pair_count=pc)
+    _, isect_ids, fids, pc = intersect_tiles(m2d, rad, dep, ts, tw, th, _return_pair_count=True)
+    offs = encode_tile_offsets(isect_ids, 1, tw, th, _pair_count=pc)
     vis = (jnp.arange(m_cnt, dtype=jnp.int32), jnp.array([m_cnt], dtype=jnp.int32))
     cots = tuple(
         jnp.asarray(rng.normal(size=(1, h_px, w_px, c)), dtype=jnp.float32) for c in (4, 1, 3, 1)
@@ -1280,11 +1277,11 @@ def test_2dgs_warp_culling_is_exact(seed: int, backend: str, monkeypatch: pytest
     and the gradients agree up to the summation order of the float atomics.
     """
     if backend == "cute":
-        import splatax.kernels.rasterize_2dgs as r2d
+        import splatax._src.cute.rasterize_2dgs as r2d
 
         rasterize = r2d.rasterize_2dgs_cute
     else:
-        import splatax.pallas.rasterize_2dgs as r2d
+        import splatax._src.pallas.rasterize_2dgs as r2d
 
         rasterize = r2d.rasterize_2dgs_pallas
 
@@ -1320,7 +1317,7 @@ def test_2dgs_warp_culling_is_exact(seed: int, backend: str, monkeypatch: pytest
     rt[3] = np.outer([1.0, 2.0, 3.0], [1.0, -1.0, 40.0])
     rt[4] *= 1e30
     rt[5, :, 2] *= -1.0
-    # Projected centres as in fully_fused_projection_2dgs.
+    # Projected centres as in project_2dgs.
     sign = np.array([1.0, 1.0, -1.0])
     with np.errstate(all="ignore"):
         dist = np.sum(sign * rt[:, 2] * rt[:, 2], axis=-1)
@@ -1402,7 +1399,7 @@ def test_pallas_eval3d_warp_culling_is_exact(
     With culling on and off, the forward outputs are bit-identical on the AoS and the SoA path,
     and the gradients agree up to the summation order of the float atomics.
     """
-    import splatax.pallas.rasterize_eval3d as r3d
+    import splatax._src.pallas.rasterize_eval3d as r3d
 
     rng = np.random.default_rng(760 + ts + int(pinhole))
     n_pts, w_px, h_px, cdim, focal = 900, 64, 48, 3, 50.0
@@ -1513,7 +1510,7 @@ def test_pallas_eval3d_warp_culling_is_exact(
 @pytest.mark.parametrize("ts", [8, 16])
 def test_pallas_eval3d_chunk_terminators(ts: int):
     """A negative id ends the entire tile, including the rest of a 64-entry chunk."""
-    from splatax.pallas.rasterize_eval3d import rasterize_eval3d_pallas
+    from splatax._src.pallas.rasterize_eval3d import rasterize_eval3d_pallas
 
     # Every Gaussian reaches every pixel. Leave valid ids after each terminator,
     # and limit the final partial tile by pair_count alone.
@@ -1556,9 +1553,9 @@ def test_pallas_eval3d_chunk_terminators(ts: int):
 @pytest.mark.pallas
 def test_pallas_eval3d_fused_bwd_variants():
     """Fused MLIR Eval3D fwd+bwd matches CuTe across pinhole/dense rays, hit_dist, normals, bg."""
-    from splatax._ops import isect_offset_encode, isect_tiles
-    from splatax.kernels.rasterize_eval3d import rasterize_eval3d_cute
-    from splatax.pallas.rasterize_eval3d import rasterize_eval3d_pallas
+    from splatax._src.cute.rasterize_eval3d import rasterize_eval3d_cute
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+    from splatax._src.pallas.rasterize_eval3d import rasterize_eval3d_pallas
 
     ts = 16
     configs = [
@@ -1643,10 +1640,10 @@ def test_pallas_eval3d_fused_bwd_variants():
             m2d_bc = jnp.broadcast_to(m2d[:, None, :, :], (b_sz, c_sz, n_pts, 2))
             rad = jnp.full((b_sz, c_sz, n_pts, 2), 6, dtype=jnp.int32)
             dep = jnp.broadcast_to(means[:, None, :, 2], (b_sz, c_sz, n_pts))
-            _, isect_ids, fids, pc_arr = isect_tiles(
+            _, isect_ids, fids, pc_arr = intersect_tiles(
                 m2d_bc, rad, dep, ts, tw, th, _return_pair_count=True
             )
-            offs = isect_offset_encode(isect_ids, n_imgs, tw, th, _pair_count=pc_arr).reshape(
+            offs = encode_tile_offsets(isect_ids, n_imgs, tw, th, _pair_count=pc_arr).reshape(
                 b_sz, c_sz, th, tw
             )
             pc = pc_arr if idx % 2 == 0 else None
@@ -1763,8 +1760,9 @@ def test_pallas_eval3d_fused_bwd_variants():
 @pytest.mark.pallas
 def test_3dgs_aos_cp_async_fwd_bwd_parity_and_determinism():
     """Verify CuTe and Pallas 3DGS AoS/cp.async and SoA paths match pure JAX across features."""
-    from splatax.kernels.rasterize import rasterize_3dgs_cute
-    from splatax.pallas.rasterize import rasterize_3dgs_pallas
+    from splatax._src.cute.rasterize import rasterize_3dgs_cute
+    from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
+    from splatax._src.pure_jax.rasterize import _rasterize_to_pixels
 
     rng = np.random.default_rng(2026)
 
@@ -1807,7 +1805,7 @@ def test_3dgs_aos_cp_async_fwd_bwd_parity_and_determinism():
             cdim, m_count=m_count, n_isects=n_isects, h_px=h_px, w_px=w_px
         )
         jr, ja = jax.jit(
-            lambda m, c, cl, o, b: ops._rasterize_to_pixels(
+            lambda m, c, cl, o, b: _rasterize_to_pixels(
                 m, c, cl, o, w_px, h_px, ts, offs, fids, backgrounds=b
             )
         )(m2d, con, col, opa, bg)
@@ -1853,7 +1851,7 @@ def test_3dgs_aos_cp_async_fwd_bwd_parity_and_determinism():
         v_alp = jnp.asarray(rng.standard_normal((1, h_px, w_px, 1)), dtype=jnp.float32)
 
         def _ref_run(m, c, cl, o, b, cr):
-            r, a = ops._rasterize_to_pixels(
+            r, a = _rasterize_to_pixels(
                 m,
                 c,
                 cl,
@@ -1963,8 +1961,8 @@ def test_3dgs_aos_cp_async_fwd_bwd_parity_and_determinism():
 @pytest.mark.pallas
 def test_rasterize_3dgs_absgrad_scalar_back_parity():
     """scalar_back + 11-field butterfly + in-place flush zeroing must match non-scalar_back absgrad."""
-    from splatax.pallas.isect import isect_offset_encode_pallas, isect_tiles_pallas
-    from splatax.pallas.rasterize import rasterize_3dgs_pallas
+    from splatax._src.pallas.isect import isect_offset_encode_pallas, isect_tiles_pallas
+    from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
 
     rng = np.random.default_rng(777)
     n = 384  # > _BWD_SPLIT_STRIDE=128 per dense tile so split-k + multi-chunk in-place zeroing run
@@ -2054,9 +2052,9 @@ def test_rasterize_3dgs_absgrad_scalar_back_parity():
 @pytest.mark.pallas
 def test_rasterize_3dgs_halfwarp_4x4_and_topbot_8x4_parity():
     """4x4 half-warp fwd (+ Split-K) and Top/Bot 8x4 bwd match pure-JAX reference."""
-    from splatax._impl.rasterize import _rasterize_to_pixels
-    from splatax.pallas.isect import isect_offset_encode_pallas, isect_tiles_pallas
-    from splatax.pallas.rasterize import rasterize_3dgs_pallas
+    from splatax._src.pallas.isect import isect_offset_encode_pallas, isect_tiles_pallas
+    from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
+    from splatax._src.pure_jax.rasterize import _rasterize_to_pixels
 
     ts = 16
     # Non-multiple-of-16 dims (53x41) exercise partial OOB 4x4 half-warps, empty tiles,
@@ -2186,9 +2184,9 @@ def test_rasterize_3dgs_halfwarp_4x4_and_topbot_8x4_parity():
 @pytest.mark.pallas
 def test_pallas_2dgs_fused_bwd_splitk_soa_and_partial_cotangents(monkeypatch: pytest.MonkeyPatch):
     """2DGS fused backward matches CuTe on Split-K, SoA, and zero normal/alpha cotangents."""
-    import splatax.pallas.rasterize_2dgs as r2d
-    from splatax._ops import isect_offset_encode, isect_tiles
-    from splatax.kernels.rasterize_2dgs import rasterize_2dgs_cute
+    import splatax._src.pallas.rasterize_2dgs as r2d
+    from splatax._src.cute.rasterize_2dgs import rasterize_2dgs_cute
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
 
     ts, h_px, w_px, cdim = 16, 48, 64, 4
     tw, th = w_px // ts, h_px // ts
@@ -2220,8 +2218,8 @@ def test_pallas_2dgs_fused_bwd_splitk_soa_and_partial_cotangents(monkeypatch: py
         den = jnp.zeros((1, m_cnt, 2), jnp.float32)
         rad = jnp.full((1, m_cnt, 2), rad_val, dtype=jnp.int32)
         dep = jnp.asarray(rng.uniform(0.5, 8.0, (1, m_cnt)), jnp.float32)
-        _, ids, fids, pc = isect_tiles(m2d, rad, dep, ts, tw, th, _return_pair_count=True)
-        offs = isect_offset_encode(ids, 1, tw, th, _pair_count=pc)
+        _, ids, fids, pc = intersect_tiles(m2d, rad, dep, ts, tw, th, _return_pair_count=True)
+        offs = encode_tile_offsets(ids, 1, tw, th, _pair_count=pc)
         return m2d, rt, col, opa, nor, den, offs, fids, pc
 
     v_rgb = jnp.asarray(rng.normal(size=(1, h_px, w_px, cdim)), jnp.float32)

@@ -12,8 +12,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from splatax.scene import GaussianScene
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax._src.scene.gaussian_scene import GaussianScene
+from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
 
 @contextlib.contextmanager
@@ -83,7 +83,7 @@ def _run_trainer_multistep(
     scene.splats["quats"].set_value(rand_quats)
     trainer = Trainer(scene, cfg)
     if mcmc_noise_lr is not None:
-        from splatax.strategy import MCMCStrategy
+        from splatax.densify import MCMCStrategy
 
         if isinstance(trainer.strategy, MCMCStrategy):
             trainer.strategy.noise_lr = float(mcmc_noise_lr)

@@ -11,10 +11,11 @@ import numpy as np
 import pytest
 from flax import nnx
 
-from splatax import DefaultStrategy, MCMCStrategy, SelectiveAdam, adam, compute_relocation
-from splatax.optimizers import selective_adam
-from splatax.scene import GaussianScene
-from splatax.training import Trainer, TwoStageScheduler
+from splatax._src.ops.adam import adam
+from splatax._src.scene.gaussian_scene import GaussianScene
+from splatax.densify import DefaultStrategy, MCMCStrategy, compute_relocation
+from splatax.optim import SelectiveAdam, selective_adam
+from splatax.train import Trainer, TwoStageScheduler
 
 
 def test_compute_relocation_values():
@@ -92,7 +93,7 @@ def _make_splats_and_opts(N: int = 32):
 
 @pytest.mark.parametrize("n_cols", [1, 2, 3])
 def test_np_max_scale_is_bit_identical_to_trailing_axis_max(n_cols):
-    from splatax.strategy.ops import _np_max_scale
+    from splatax.densify._ops_common import _np_max_scale
 
     log_scales = np.random.default_rng(0).normal(-4.0, 3.0, size=(4099, n_cols)).astype(np.float32)
     log_scales[7, 0] = np.nan
@@ -123,12 +124,9 @@ def test_np_max_scale_is_bit_identical_to_trailing_axis_max(n_cols):
 )
 def test_default_refine_device_plan_matches_host_refine(case):
     """The in-bucket device refine gives what ``refine_default_host_arrays`` gives on the host."""
-    from splatax.strategy.ops import (
-        _gpu_gather_bucket_moment,
-        _gpu_gather_bucket_param,
-        plan_default_refine_device,
-        refine_default_host_arrays,
-    )
+    from splatax.densify import refine_default_host_arrays
+    from splatax.densify._ops_common import _gpu_gather_bucket_moment, _gpu_gather_bucket_param
+    from splatax.densify._ops_default import plan_default_refine_device
 
     rng = np.random.default_rng(11)
     n, cap, spare = 700, 1024, 37
@@ -236,13 +234,9 @@ def test_default_refine_device_plan_matches_host_refine(case):
 )
 def test_mcmc_refine_device_plan_matches_host_relocate_and_sample_add(n_dead, cap_max):
     """The in-bucket MCMC refine gives what ``relocate`` + ``sample_add`` give on the host."""
-    from splatax.strategy.ops import (
-        _gpu_gather_bucket_moment,
-        _gpu_gather_bucket_param,
-        plan_mcmc_refine_device,
-        relocate,
-        sample_add,
-    )
+    from splatax.densify import relocate, sample_add
+    from splatax.densify._ops_common import _gpu_gather_bucket_moment, _gpu_gather_bucket_param
+    from splatax.densify._ops_mcmc import plan_mcmc_refine_device
 
     rng = np.random.default_rng(23)
     n, cap, spare, min_opacity = 400, 512, 21, 0.01
@@ -504,7 +498,7 @@ def _jax_selective_adam_ref(
 @pytest.mark.parametrize("shape_tail", [(), (3,), (4,), (15, 3), (24, 3)])
 def test_selective_adam_cute_warp_row_and_scalar(shape_tail):
     """CuTe SelectiveAdam matches pure JAX across scalar (<16) and warp-row (>=16) paths."""
-    from splatax.kernels.selective_adam import selective_adam_cute
+    from splatax._src.cute.selective_adam import selective_adam_cute
 
     rng = np.random.default_rng(7 + len(shape_tail) + (shape_tail[0] if shape_tail else 1))
     n = 259
@@ -533,7 +527,7 @@ def test_selective_adam_cute_warp_row_and_scalar(shape_tail):
 @pytest.mark.parametrize("vis_mode", ["half", "zero", "all"])
 def test_selective_adam_fused6_cute_parity(shN_tail, vis_mode):
     """Fused 6-tensor CuTe SelectiveAdam matches pure JAX including empty shN and all vis modes."""
-    from splatax.kernels.selective_adam import selective_adam_fused6_cute
+    from splatax._src.cute.selective_adam import selective_adam_fused6_cute
 
     rng = np.random.default_rng(19 + (shN_tail[0] if shN_tail else 0))
     n = 261
@@ -574,10 +568,8 @@ def test_selective_adam_fused6_cute_parity(shN_tail, vis_mode):
 @pytest.mark.parametrize("idle", [False, True], ids=["active_overlap", "idle"])
 def test_default_refine_device_no_events_and_idle_short_circuit(idle):
     """``need_events=False`` matches ``need_events=True`` bit-for-bit and short-circuits idle."""
-    from splatax.strategy.ops import (
-        _gpu_reset_bucket_opacity,
-        plan_default_refine_device,
-    )
+    from splatax.densify._ops_common import _gpu_reset_bucket_opacity
+    from splatax.densify._ops_default import plan_default_refine_device
 
     rng = np.random.default_rng(77)
     n, cap = 512, 640
@@ -630,7 +622,7 @@ def test_default_refine_device_no_events_and_idle_short_circuit(idle):
 
 def test_gpu_multinomial_sample_2level_exactness_and_distribution():
     """2-level GPU multinomial never samples dead/zero rows, is cap-invariant, and matches weights."""
-    from splatax.strategy.ops import _gpu_multinomial_sample_2level
+    from splatax.densify._ops_mcmc import _gpu_multinomial_sample_2level
 
     rng = np.random.default_rng(101)
     n = 2500
@@ -684,14 +676,12 @@ def test_gpu_multinomial_sample_2level_exactness_and_distribution():
 )
 def test_mcmc_refine_gpu_matches_host_across_modes(n_dead, cap_max, grow):
     """``plan_mcmc_refine_gpu`` matches host ``relocate`` + ``sample_add`` across idle/inplace/grow."""
-    from splatax.strategy.ops import (
-        _gpu_gather_bucket_moment,
-        _gpu_gather_bucket_param,
+    from splatax.densify import relocate, sample_add
+    from splatax.densify._ops_common import _gpu_gather_bucket_moment, _gpu_gather_bucket_param
+    from splatax.densify._ops_mcmc import (
         _gpu_mcmc_inplace_moment,
         _gpu_mcmc_inplace_param,
         plan_mcmc_refine_gpu,
-        relocate,
-        sample_add,
     )
 
     rng = np.random.default_rng(29)
@@ -853,7 +843,7 @@ def test_gaussian_scene_subclass_trivial_topology_hooks_resize_component_index()
 
 def test_bf16_moments_stochastic_rounding_unbiased():
     """Stochastic rounding prevents b2=0.999 second-moment stalling in bfloat16."""
-    from splatax.optimizers.selective_adam import _f32_to_bf16_sr
+    from splatax.optim._selective_adam import _f32_to_bf16_sr
 
     v = jnp.full((8192,), 1e-8, dtype=jnp.bfloat16)
     v0 = float(v[0].astype(jnp.float32))
@@ -918,8 +908,8 @@ def test_rmsprop_row_second_moment_optimizer():
 
 def test_tile_grad_mask_and_downsample_view():
     """Verify Horvitz-Thompson tile mask unbiasedness/identity and box-downsampled intrinsics."""
-    from splatax.losses import _mask_tile_gradients_unbiased
-    from splatax.training.trainer import _downsample_view
+    from splatax.losses._losses import _mask_tile_gradients_unbiased
+    from splatax.train._config import _downsample_view
 
     rng = np.random.default_rng(1)
     g = jnp.asarray(rng.normal(0.0, 1.0, (1, 32, 48, 3)).astype(np.float32))
@@ -953,7 +943,7 @@ def test_tile_grad_mask_and_downsample_view():
 
 def test_default_refine_target_budget_caps_growth():
     """plan_default_refine_device with target_budget keeps at most target_budget Gaussians."""
-    from splatax.strategy.ops import plan_default_refine_device
+    from splatax.densify._ops_default import plan_default_refine_device
 
     n = 32
     means = jnp.zeros((n, 3), dtype=jnp.float32)
@@ -996,8 +986,8 @@ def test_opt_in_training_cli_validation_and_snapshot_mask(tmp_path, monkeypatch)
     from pathlib import Path
     from types import SimpleNamespace
 
-    import splatax.training.trainer as trainer_mod
-    from splatax.training.trainer import (
+    import splatax.train._trainer as trainer_mod
+    from splatax.train import (
         TrainConfig,
         Trainer,
         create_splats_from_points,
@@ -1129,11 +1119,8 @@ def test_opt_in_training_cli_validation_and_snapshot_mask(tmp_path, monkeypatch)
 
 def test_empty_bucket_moment_ops_preserve_sharding():
     """Zero-width rmsprop_row moment placeholders skip gather/permute/MCMC scatter and keep device commitment."""
-    from splatax.strategy.ops import (
-        _gpu_gather_bucket_moment,
-        _gpu_mcmc_inplace_moment,
-        _gpu_permute_bucket_array,
-    )
+    from splatax.densify._ops_common import _gpu_gather_bucket_moment, _gpu_permute_bucket_array
+    from splatax.densify._ops_mcmc import _gpu_mcmc_inplace_moment
 
     dev = jax.devices()[0]
     empty_m = jnp.zeros((16, 0, 1), dtype=jnp.float32, device=dev)

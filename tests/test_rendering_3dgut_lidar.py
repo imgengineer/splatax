@@ -13,22 +13,24 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env
-from splatax import (
+from splatax._src.cameras import (
     BivariateWindshieldModelParameters,
+    ExternalDistortionReferencePolynomial,
     FThetaCameraDistortionParameters,
     FThetaPolynomialType,
     RollingShutterType,
+    UnscentedTransformParameters,
+)
+from splatax._src.lidar import (
     RowOffsetStructuredSpinningLidarModelParameters,
     RowOffsetStructuredSpinningLidarModelParametersExt,
     SpinningDirection,
-    UnscentedTransformParameters,
-    compute_lidar_angles_to_columns_map,
-    compute_lidar_tiling,
-    rasterization,
+    compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
+    compute_tiling as compute_lidar_tiling,
+    sensor_angles_to_rays,
 )
-from splatax._cameras import ExternalDistortionReferencePolynomial
-from splatax._lidar import sensor_angles_to_rays
-from splatax._ops import fully_fused_projection_with_ut
+from splatax._src.ops.projection import project_3dgut
+from splatax._src.rendering.gaussians_3d import rasterization
 
 
 def _make_ut_scene(N: int = 16):
@@ -176,7 +178,7 @@ def test_ut_gradient_stays_finite_near_the_camera_plane():
     radial = jnp.array([[0.1, -0.05, 0.02, 0.0, 0.0, 0.0]])
 
     def loss(viewmats):
-        _, means2d, _, conics, _ = fully_fused_projection_with_ut(
+        _, means2d, _, conics, _ = project_3dgut(
             means,
             jnp.array([[1.0, 0.0, 0.0, 0.0]] * 2),
             jnp.full((2, 3), 0.05),

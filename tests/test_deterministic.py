@@ -16,14 +16,17 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import splatax._ops as ops
-from splatax import fully_fused_projection, rasterization, rasterize_to_pixels
-from splatax._math import _take_fixed_order
+import splatax._src.ops as ops
+from splatax._src.backend import use_pallas
+from splatax._src.numerics import _take_fixed_order
+from splatax._src.ops.projection import project_3dgs
+from splatax._src.ops.rasterization import rasterize_3dgs
+from splatax._src.rendering.gaussians_3d import rasterization
 from splatax.losses import fused_l1_ssim_loss
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
 requires_pallas = pytest.mark.skipif(
-    not ops._use_pallas(jnp.float32), reason="deterministic GPU backward is Pallas-only"
+    not use_pallas(jnp.float32), reason="deterministic GPU backward is Pallas-only"
 )
 
 
@@ -66,16 +69,14 @@ def test_rasterize_to_pixels_deterministic_backward(absgrad: bool):
     w, h = 128, 96
     tw, th = w // 16, h // 16
     means, quats, scales, logit_opa, sh, viewmat, K = _scene(6000, w, h, 11)
-    radii, m2d, depths, conics, _ = fully_fused_projection(
-        means, None, quats, scales, viewmat, K, w, h
-    )
+    radii, m2d, depths, conics, _ = project_3dgs(means, None, quats, scales, viewmat, K, w, h)
     colors = jax.nn.sigmoid(sh[None, :, 0, :])
     opas = jax.nn.sigmoid(logit_opa)[None]
     bg = jnp.asarray([[0.3, 0.6, 0.1]], jnp.float32)
-    _, ids, fids = ops.isect_tiles(m2d, radii, depths, 16, tw, th)
-    offsets = ops.isect_offset_encode(ids, 1, tw, th)
+    _, ids, fids = ops.intersect_tiles(m2d, radii, depths, 16, tw, th)
+    offsets = ops.encode_tile_offsets(ids, 1, tw, th)
     # A capacity-padded arena whose tail holds valid-looking ids, as during training.
-    res_p = ops.isect_tiles(
+    res_p = ops.intersect_tiles(
         m2d,
         radii,
         depths,
@@ -88,11 +89,11 @@ def test_rasterize_to_pixels_deterministic_backward(absgrad: bool):
     )
     pc = res_p[3]
     fids_p = jnp.where(jnp.arange(res_p[2].shape[0]) < pc[0], res_p[2], 0)
-    offsets_p = ops.isect_offset_encode(res_p[1], 1, tw, th, _pair_count=pc)
+    offsets_p = ops.encode_tile_offsets(res_p[1], 1, tw, th, _pair_count=pc)
     w_rgb = jnp.asarray(np.random.default_rng(3).uniform(-1, 1, (1, h, w, 3)), jnp.float32)
 
     def loss(xy, con, col, opa, b, car, off, ids_, pcount, *, det):
-        rgb, alpha = rasterize_to_pixels(
+        rgb, alpha = rasterize_3dgs(
             xy,
             con,
             col,
@@ -121,7 +122,7 @@ def test_rasterize_to_pixels_deterministic_backward(absgrad: bool):
     _assert_close(g1, grad_atomic(*args, offsets, fids, None))
 
     with pytest.raises(NotImplementedError, match="tile_size=16"):
-        rasterize_to_pixels(m2d, conics, colors, opas, w, h, 8, offsets, fids, deterministic=True)
+        rasterize_3dgs(m2d, conics, colors, opas, w, h, 8, offsets, fids, deterministic=True)
 
 
 @pytest.mark.gpu
@@ -136,7 +137,7 @@ def test_isect_det_perm_layout(n_entries: int):
     radii_np = rng.integers(1, 12, size=(1, n_entries, 2)).astype(np.int32)
     radii_np[rng.random((1, n_entries)) < 0.1] = 0  # invisible entries
     depths = jnp.asarray(rng.uniform(1.0, 9.0, size=(1, n_entries)), jnp.float32)
-    res = ops.isect_tiles(
+    res = ops.intersect_tiles(
         m2d,
         jnp.asarray(radii_np),
         depths,

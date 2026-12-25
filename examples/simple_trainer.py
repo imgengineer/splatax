@@ -41,37 +41,32 @@ import numpy as np
 import optax
 from flax import nnx
 
-from splatax import (
-    DefaultStrategy,
-    MCMCStrategy,
-    PngCompression,
-    SelectiveAdam,
-    export_splats,
-    rasterization,
-    ssim,
-)
+from splatax._src.rendering.gaussians_3d import rasterization
 from splatax.data import (
     DEFAULT_NUM_WORKERS,
+    CameraRenderData,
+    ColmapDataset,
+    ColmapParser,
     Frame,
+    NCoreDataset,
+    NCoreParser,
     close_dataloader_iterator,
     make_u8_to_f32_transfer,
     parse_cache_images_arg,
     prefetch_to_device,
 )
-from splatax.io_manager.colmap import ColmapDataset, ColmapParser
-from splatax.io_manager.ncore import CameraRenderData, NCoreDataset, NCoreParser
-from splatax.losses import (
-    fused_l1_ssim_loss,
-    opacity_reg_loss,
-    scale_reg_loss,
-)
-from splatax.training.checkpoint import (
-    _restore_optax_adam_state,
+from splatax.densify import DefaultStrategy, MCMCStrategy
+from splatax.io import PngCompression, export_splats
+from splatax.losses import fused_l1_ssim_loss, opacity_reg_loss, scale_reg_loss
+from splatax.metrics import ssim
+from splatax.nn import BilateralGrid
+from splatax.optim import SelectiveAdam, exponential_lr_decay
+from splatax.train import (
+    create_splats_from_points,
     load_checkpoint as load_orbax_checkpoint,
     save_checkpoint as save_orbax_checkpoint,
 )
-from splatax.training.modules import BilateralGrid, exponential_lr_decay
-from splatax.training.trainer import create_splats_from_points
+from splatax.train._checkpoint import _restore_optax_adam_state
 
 
 @dataclass

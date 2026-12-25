@@ -7,9 +7,9 @@
 Demonstrates:
 1. Loading a PLY file, ``.npz`` checkpoint, or built-in synthetic test scene into
    :class:`splatax.scene.GaussianScene` + :class:`splatax.stage.Stage`.
-2. Packing into :class:`splatax.experimental.GaussianInferenceScene` with SH3
+2. Packing into :class:`splatax.GaussianInferenceScene` with SH3
    compression modes (``"none"``, ``"32b"``, ``"16b"``) and rendering with
-   :class:`splatax.experimental.GaussianInferenceRenderer`.
+   :class:`splatax.GaussianInferenceRenderer`.
 
 Usage:
     uv run python examples/sample_inference.py --output_dir results/inference_demo
@@ -29,10 +29,11 @@ import numpy as np
 from flax import nnx
 from PIL import Image
 
-import splatax.experimental as experimental
-from splatax import load_ply_to_splats, rasterization
-from splatax.scene import GaussianScene
-from splatax.stage import Stage
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
+from splatax._src.scene.gaussian_scene import GaussianScene
+from splatax._src.scene.inference_scene import GaussianInferenceScene
+from splatax.io import load_ply_to_splats
 
 
 def _make_synthetic_scene(num_gaussians: int = 2000, sh_degree: int = 3, seed: int = 42):
@@ -106,7 +107,7 @@ def _orbit_cameras(num_views: int, width: int, height: int, radius: float = 4.0)
     return cams
 
 
-def _render_stage_fn(*, splats, viewmat, K, width, height, sh_degree):
+def _render(*, splats, viewmat, K, width, height, sh_degree):
     means = splats["means"].get_value()
     quats = splats["quats"].get_value()
     scales = jnp.exp(splats["scales"].get_value())
@@ -139,17 +140,15 @@ def run_inference_demo(
     num_views: int = 4,
     sh_compression: str = "32b",
 ) -> dict[str, float]:
-    """Run Stage + GaussianInferenceRenderer demo and return quality/speed metrics."""
+    """Run the GaussianInferenceRenderer demo and return quality/speed metrics."""
     scene, sh_degree = load_scene(ply, ckpt)
-    stage = Stage()
-    stage.add_scene(scene, _render_stage_fn)
 
-    inf_scene = experimental.GaussianInferenceScene.from_gaussian_scene(
+    inf_scene = GaussianInferenceScene.from_gaussian_scene(
         scene,
         id="inference_scene",
         sh_compression=sh_compression if sh_degree == 3 else "none",
     )
-    renderer = experimental.GaussianInferenceRenderer(inf_scene)
+    renderer = GaussianInferenceRenderer(inf_scene)
 
     sh_bytes = (
         int(renderer._sh_compressed[0].nbytes + renderer._sh_compressed[1].nbytes)
@@ -169,8 +168,8 @@ def run_inference_demo(
     psnrs: list[float] = []
     t0 = time.perf_counter()
     for name, viewmat, K in cams:
-        ref_rgb, _ref_alpha, _ = stage.render(
-            scene.id,
+        ref_rgb, _ref_alpha, _ = _render(
+            splats=scene.splats,
             viewmat=viewmat,
             K=K,
             width=width,

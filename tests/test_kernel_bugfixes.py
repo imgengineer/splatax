@@ -14,44 +14,49 @@ import numpy as np
 import pytest
 
 import splatax
-from splatax import (
+from splatax._src.backend import cute_available, pallas_available
+from splatax._src.constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND
+from splatax._src.lidar import (
     RowOffsetStructuredSpinningLidarModelParameters,
     RowOffsetStructuredSpinningLidarModelParametersExt,
     SpinningDirection,
-    build_sparse_tile_layout,
-    compute_lidar_angles_to_columns_map,
-    compute_lidar_tiling,
-    fully_fused_projection,
-    fully_fused_projection_2dgs,
-    fully_fused_projection_with_ut,
-    isect_offset_encode,
-    isect_tiles,
-    isect_tiles_lidar,
-    isect_tiles_sparse,
-    rasterize_contributing_gaussian_ids,
-    rasterize_contributing_gaussian_ids_sparse,
-    rasterize_num_contributing_gaussians,
-    rasterize_num_contributing_gaussians_sparse,
-    rasterize_to_indices_in_range,
-    rasterize_to_indices_in_range_2dgs,
-    rasterize_to_pixels,
-    rasterize_to_pixels_2dgs,
-    rasterize_to_pixels_sparse,
-    rasterize_top_contributing_gaussian_ids,
-    rasterize_top_contributing_gaussian_ids_sparse,
+    compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
+    compute_tiling as compute_lidar_tiling,
+)
+from splatax._src.ops.adam import adam
+from splatax._src.ops.intersection import (
+    encode_tile_offsets,
+    intersect_tiles,
+    intersect_tiles_lidar,
+    intersect_tiles_sparse,
+    sparse_tile_layout,
+)
+from splatax._src.ops.projection import (
+    project_2dgs,
+    project_3dgs,
+    project_3dgut,
     spherical_harmonics,
 )
-from splatax._constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND
-from splatax._ops import (
-    _cute_available,
-    _pallas_available,
-    adam,
-    rasterize_to_pixels_eval3d_extra,
+from splatax._src.ops.queries import (
+    contributing_gaussian_ids,
+    contributing_gaussian_ids_sparse,
+    count_contributing_gaussians,
+    count_contributing_gaussians_sparse,
+    indices_in_range_2dgs,
+    indices_in_range_3dgs,
+    top_contributing_gaussian_ids,
+    top_contributing_gaussian_ids_sparse,
+)
+from splatax._src.ops.rasterization import (
+    rasterize_2dgs,
+    rasterize_3dgs,
+    rasterize_3dgs_sparse,
+    rasterize_3dgut_extra,
 )
 
 _HAS_GPU = any(d.platform == "gpu" for d in jax.devices())
-_HAS_CUTE = _cute_available()
-_HAS_PALLAS = _pallas_available()
+_HAS_CUTE = cute_available()
+_HAS_PALLAS = pallas_available()
 
 
 @contextlib.contextmanager
@@ -228,15 +233,15 @@ def test_pallas_eval3d_camera_and_ray_grads():
     bgs = jnp.array([[0.2, 0.3, 0.4]], dtype=jnp.float32)
 
     with backend_override("jax"):
-        radii, means2d, depths, _, _ = fully_fused_projection_with_ut(
+        radii, means2d, depths, _, _ = project_3dgut(
             means, quats, scales, opacities, viewmats, Ks, W, H
         )
-        _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, ts, tw, th)
-        offsets = isect_offset_encode(isect_ids, 1, tw, th)
+        _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, ts, tw, th)
+        offsets = encode_tile_offsets(isect_ids, 1, tw, th)
     opas_cn = jnp.broadcast_to(opacities[None], (1, means.shape[0]))
 
     def pinhole_loss(m, q, s, c, o, vm, k, bg):
-        rgb, alp, _, _, nrm = rasterize_to_pixels_eval3d_extra(
+        rgb, alp, _, _, nrm = rasterize_3dgut_extra(
             m,
             q,
             s,
@@ -297,7 +302,7 @@ def test_pallas_eval3d_camera_and_ray_grads():
     rays = jnp.concatenate([ro, rd], axis=-1)[None]
 
     def rays_loss(r):
-        rgb, alp, _, _, _ = rasterize_to_pixels_eval3d_extra(
+        rgb, alp, _, _, _ = rasterize_3dgut_extra(
             means,
             quats,
             scales,
@@ -325,7 +330,7 @@ def test_pallas_eval3d_camera_and_ray_grads():
 
     # _compute_cam_grad=False must zero camera grads across backends
     def no_cam_grad_loss(vm, k):
-        rgb, _, _, _, _ = rasterize_to_pixels_eval3d_extra(
+        rgb, _, _, _, _ = rasterize_3dgut_extra(
             means,
             quats,
             scales,
@@ -363,15 +368,15 @@ def test_cute_non_pow2_tile_size_3dgs_2dgs_eval3d(tile_size: int):
 
     # 3DGS
     with backend_override("jax"):
-        rad, m2d, dep, con, comp = fully_fused_projection(
+        rad, m2d, dep, con, comp = project_3dgs(
             means, None, quats, scales, viewmats, Ks, W, H, calc_compensations=True
         )
-        _, isect_ids, fids = isect_tiles(m2d, rad, dep, tile_size, tw, th)
-        offs = isect_offset_encode(isect_ids, 1, tw, th)
+        _, isect_ids, fids = intersect_tiles(m2d, rad, dep, tile_size, tw, th)
+        offs = encode_tile_offsets(isect_ids, 1, tw, th)
     opas_cn = jnp.broadcast_to(opacities[None], (1, means.shape[0])) * comp
 
     def loss_3d(xy, cn, col, op):
-        rgb, alp = rasterize_to_pixels(xy, cn, col, op, W, H, tile_size, offs, fids)
+        rgb, alp = rasterize_3dgs(xy, cn, col, op, W, H, tile_size, offs, fids)
         return jnp.sum(rgb**2) + 0.3 * jnp.sum(alp**2)
 
     with backend_override("jax"):
@@ -383,16 +388,14 @@ def test_cute_non_pow2_tile_size_3dgs_2dgs_eval3d(tile_size: int):
 
     # 2DGS
     with backend_override("jax"):
-        rad2, m2d2, dep2, rt2, nor2 = fully_fused_projection_2dgs(
-            means, quats, scales, viewmats, Ks, W, H
-        )
-        _, isect_ids2, fids2 = isect_tiles(m2d2, rad2, dep2, tile_size, tw, th)
-        offs2 = isect_offset_encode(isect_ids2, 1, tw, th)
+        rad2, m2d2, dep2, rt2, nor2 = project_2dgs(means, quats, scales, viewmats, Ks, W, H)
+        _, isect_ids2, fids2 = intersect_tiles(m2d2, rad2, dep2, tile_size, tw, th)
+        offs2 = encode_tile_offsets(isect_ids2, 1, tw, th)
     opas2 = jnp.broadcast_to(opacities[None], (1, means.shape[0]))
     dens = jnp.zeros_like(m2d2)
 
     def loss_2d(xy, rt, col, op, nr, dn):
-        rgb, alp, rnrm, rdist, _ = rasterize_to_pixels_2dgs(
+        rgb, alp, rnrm, rdist, _ = rasterize_2dgs(
             xy, rt, col, op, nr, dn, W, H, tile_size, offs2, fids2, distloss=True
         )
         return (
@@ -408,7 +411,7 @@ def test_cute_non_pow2_tile_size_3dgs_2dgs_eval3d(tile_size: int):
 
     # Eval3D
     def loss_e3(m, q, s, col, op):
-        rgb, alp, _, _, _ = rasterize_to_pixels_eval3d_extra(
+        rgb, alp, _, _, _ = rasterize_3dgut_extra(
             m, q, s, col, op, viewmats, Ks, W, H, tile_size, offs, fids
         )
         return jnp.sum(rgb**2) + 0.2 * jnp.sum(alp**2)
@@ -431,15 +434,15 @@ def test_pallas_aos_consistency_and_zero_size_guards():
     tw, th = 2, 2
     means, quats, scales, opacities, colors, viewmats, Ks = _make_scene(seed=6, N=20, C=1, W=W, H=H)
     with backend_override("jax"):
-        rad, m2d, dep, con, comp = fully_fused_projection(
+        rad, m2d, dep, con, comp = project_3dgs(
             means, None, quats, scales, viewmats, Ks, W, H, calc_compensations=True
         )
-        _, isect_ids, fids = isect_tiles(m2d, rad, dep, ts, tw, th)
-        offs = isect_offset_encode(isect_ids, 1, tw, th)
+        _, isect_ids, fids = intersect_tiles(m2d, rad, dep, ts, tw, th)
+        offs = encode_tile_offsets(isect_ids, 1, tw, th)
     opas_cn = jnp.broadcast_to(opacities[None], (1, means.shape[0])) * comp
 
     def loss_fn(xy, cn, col, op):
-        rgb, alp = rasterize_to_pixels(xy, cn, col, op, W, H, ts, offs, fids)
+        rgb, alp = rasterize_3dgs(xy, cn, col, op, W, H, ts, offs, fids)
         return jnp.sum(rgb**2) + jnp.sum(alp**2)
 
     if _HAS_PALLAS:
@@ -456,20 +459,18 @@ def test_pallas_aos_consistency_and_zero_size_guards():
     zero_fids = jnp.zeros((0,), dtype=jnp.int32)
     for bk in [b for b, ok in (("cute", _HAS_CUTE), ("pallas", _HAS_PALLAS)) if ok]:
         with backend_override(bk):
-            rgb0, alp0 = rasterize_to_pixels(
-                m2d, con, colors, opas_cn, 0, 0, 8, zero_offs, zero_fids
-            )
+            rgb0, alp0 = rasterize_3dgs(m2d, con, colors, opas_cn, 0, 0, 8, zero_offs, zero_fids)
             assert rgb0.shape == (1, 0, 0, 3) and alp0.shape == (1, 0, 0, 1)
 
             rt0 = jnp.zeros((1, means.shape[0], 3, 3), dtype=jnp.float32)
             nr0 = jnp.zeros((1, means.shape[0], 3), dtype=jnp.float32)
-            r2, a2, *_ = rasterize_to_pixels_2dgs(
+            r2, a2, *_ = rasterize_2dgs(
                 m2d, rt0, colors, opas_cn, nr0, jnp.zeros_like(m2d), 0, 0, 8, zero_offs, zero_fids
             )
             assert r2.shape == (1, 0, 0, 3) and a2.shape == (1, 0, 0, 1)
 
             e3_args = (means, quats, scales, colors, opas_cn, viewmats, Ks, 0, 0, 8, zero_offs)
-            re, ae, last0, cnt0, nor0 = rasterize_to_pixels_eval3d_extra(
+            re, ae, last0, cnt0, nor0 = rasterize_3dgut_extra(
                 *e3_args,
                 zero_fids,
                 return_last_ids=True,
@@ -481,7 +482,7 @@ def test_pallas_aos_consistency_and_zero_size_guards():
             assert last0.dtype == cnt0.dtype == jnp.int32
 
     if _HAS_CUTE:
-        from splatax import fused_l1_ssim_loss
+        from splatax.losses import fused_l1_ssim_loss
 
         empty_img = jnp.zeros((1, 0, 0, 3), dtype=jnp.float32)
         with backend_override("cute"):
@@ -502,16 +503,16 @@ def test_projection_shared_ks_nan_opacity_and_packed_jit():
     Ks_shared = Ks_full[:1]
 
     with backend_override("jax"):
-        ref_3d = fully_fused_projection(means, None, quats, scales, viewmats, Ks_shared, W, H)
+        ref_3d = project_3dgs(means, None, quats, scales, viewmats, Ks_shared, W, H)
     with backend_override("cute"):
-        got_3d = fully_fused_projection(means, None, quats, scales, viewmats, Ks_shared, W, H)
+        got_3d = project_3dgs(means, None, quats, scales, viewmats, Ks_shared, W, H)
     np.testing.assert_allclose(got_3d[1], ref_3d[1], rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(got_3d[3], ref_3d[3], rtol=1e-4, atol=1e-4)
 
     with backend_override("jax"):
-        ref_2d = fully_fused_projection_2dgs(means, quats, scales, viewmats, Ks_shared, W, H)
+        ref_2d = project_2dgs(means, quats, scales, viewmats, Ks_shared, W, H)
     with backend_override("cute"):
-        got_2d = fully_fused_projection_2dgs(means, quats, scales, viewmats, Ks_shared, W, H)
+        got_2d = project_2dgs(means, quats, scales, viewmats, Ks_shared, W, H)
     np.testing.assert_allclose(got_2d[1], ref_2d[1], rtol=1e-4, atol=1e-4)
 
     means_b = jnp.stack([means, means], axis=0)
@@ -519,22 +520,18 @@ def test_projection_shared_ks_nan_opacity_and_packed_jit():
     scales_b = jnp.stack([scales, scales], axis=0)
     vm_b = jnp.stack([viewmats, viewmats], axis=0)
     with backend_override("jax"):
-        ref_ut = fully_fused_projection_with_ut(
-            means_b, quats_b, scales_b, opacities, vm_b, Ks_shared, W, H
-        )
+        ref_ut = project_3dgut(means_b, quats_b, scales_b, opacities, vm_b, Ks_shared, W, H)
     for bk in ["cute", *(["pallas"] if _HAS_PALLAS else [])]:
         with backend_override(bk):
-            got_ut = fully_fused_projection_with_ut(
-                means_b, quats_b, scales_b, opacities, vm_b, Ks_shared, W, H
-            )
+            got_ut = project_3dgut(means_b, quats_b, scales_b, opacities, vm_b, Ks_shared, W, H)
         np.testing.assert_allclose(got_ut[1], ref_ut[1], rtol=1e-3, atol=1e-3)
 
     opas_nan = opacities.at[0].set(jnp.nan)
     with backend_override("cute"):
-        rad_pin, *_ = fully_fused_projection_with_ut(
+        rad_pin, *_ = project_3dgut(
             means, quats, scales, opas_nan, viewmats, Ks_full, W, H, camera_model="pinhole"
         )
-        rad_fish, *_ = fully_fused_projection_with_ut(
+        rad_fish, *_ = project_3dgut(
             means, quats, scales, opas_nan, viewmats, Ks_full, W, H, camera_model="fisheye"
         )
     assert jnp.all(rad_pin[:, 0] == 0)
@@ -543,20 +540,16 @@ def test_projection_shared_ks_nan_opacity_and_packed_jit():
     with backend_override("cute"):
         with pytest.raises(ValueError, match="packed=True"):
             jax.jit(
-                lambda m: fully_fused_projection(
-                    m, None, quats, scales, viewmats, Ks_full, W, H, packed=True
-                )
+                lambda m: project_3dgs(m, None, quats, scales, viewmats, Ks_full, W, H, packed=True)
             )(means)
         with pytest.raises(ValueError, match="packed=True"):
-            jax.jit(
-                lambda m: fully_fused_projection_2dgs(
-                    m, quats, scales, viewmats, Ks_full, W, H, packed=True
-                )
-            )(means)
+            jax.jit(lambda m: project_2dgs(m, quats, scales, viewmats, Ks_full, W, H, packed=True))(
+                means
+            )
 
 
 # ---------------------------------------------------------------------------
-# 6. isect_tiles: negative depth order, power-of-2 bucket, max_isects clamping
+# 6. intersect_tiles: negative depth order, power-of-2 bucket, max_isects clamping
 # ---------------------------------------------------------------------------
 
 
@@ -573,18 +566,18 @@ def test_isect_tiles_negative_depth_and_bounds(backend: str):
     expected_order = np.argsort(np.asarray(dep[0]))
 
     with backend_override(backend):
-        _, _, fids = isect_tiles(m2d, rad, dep, 8, 2, 2, sort=True)
+        _, _, fids = intersect_tiles(m2d, rad, dep, 8, 2, 2, sort=True)
     np.testing.assert_array_equal(np.asarray(fids), expected_order)
 
     with backend_override(backend):
-        tpg0, ids0, fids0 = isect_tiles(m2d, rad, dep, 8, 2, 2, max_isects=0)
+        tpg0, ids0, fids0 = intersect_tiles(m2d, rad, dep, 8, 2, 2, max_isects=0)
     assert ids0.shape == (0,) and fids0.shape == (0,) and tpg0.shape == (1, 6)
 
     with backend_override(backend):
-        _, ids_cap, _fids_cap, pc_cap = isect_tiles(
+        _, ids_cap, _fids_cap, pc_cap = intersect_tiles(
             m2d, rad, dep, 8, 2, 2, max_isects=3, _return_pair_count=True
         )
-        offs_cap = isect_offset_encode(ids_cap, 1, 2, 2, _pair_count=pc_cap)
+        offs_cap = encode_tile_offsets(ids_cap, 1, 2, 2, _pair_count=pc_cap)
     assert int(pc_cap[0]) == 3
     assert int(jnp.max(offs_cap)) <= 3
 
@@ -592,14 +585,14 @@ def test_isect_tiles_negative_depth_and_bounds(backend: str):
     rad_16 = jnp.full((1, 16, 2), 2, dtype=jnp.int32)
     dep_16 = jnp.linspace(5.0, 1.0, 16, dtype=jnp.float32)[None]
     with backend_override(backend):
-        _, ids_16, fids_16 = isect_tiles(m2d_16, rad_16, dep_16, 8, 2, 2, sort=True)
+        _, ids_16, fids_16 = intersect_tiles(m2d_16, rad_16, dep_16, 8, 2, 2, sort=True)
     np.testing.assert_array_equal(np.asarray(fids_16), np.arange(15, -1, -1))
     assert ids_16.shape == (16,)
 
     if backend == "cute":
         with backend_override("cute"):
             with pytest.raises(ValueError, match="packed=True"):
-                isect_tiles(m2d[0], rad[0], dep[0], 8, 2, 2, packed=True)
+                intersect_tiles(m2d[0], rad[0], dep[0], 8, 2, 2, packed=True)
 
 
 def _knife_edge_gaussians(
@@ -654,7 +647,7 @@ def test_isect_tiles_accutile_emits_the_counted_pairs_at_tile_boundaries(backend
     n = bases * steps
     min_offset = 0.0
     if backend == "pallas":
-        from splatax.pallas.isect import _accutile_tsm1
+        from splatax._src.kernel_utils import _accutile_tsm1
 
         min_offset = _accutile_tsm1(16)
     for coalesced in [False, True] if backend == "cute" else [None]:
@@ -664,7 +657,7 @@ def test_isect_tiles_accutile_emits_the_counted_pairs_at_tile_boundaries(backend
                     edge, end, bases, steps, 16, min_offset=min_offset
                 )
                 with backend_override(backend):
-                    counts, _, fids, pair_count = isect_tiles(
+                    counts, _, fids, pair_count = intersect_tiles(
                         jnp.asarray(means2d)[None],
                         jnp.full((1, n, 2), 5, dtype=jnp.int32),
                         jnp.linspace(1.0, 2.0, n, dtype=jnp.float32)[None],
@@ -696,8 +689,8 @@ def test_isect_tiles_accutile_emits_the_counted_pairs_at_tile_boundaries(backend
 
 @pytest.mark.skipif(not _HAS_CUTE, reason="CuTe GPU required")
 def test_inference_fused_small_tile_empty_and_zero_tz():
-    from splatax.kernels.inference_fused import (
-        infer_proj_sh_cute,
+    from splatax._src.cute._inference_proj import infer_proj_sh_cute
+    from splatax._src.cute.inference_fused import (
         infer_rasterize_macro16_cute,
         infer_rasterize_rgbt_f16_cute,
     )
@@ -707,13 +700,13 @@ def test_inference_fused_small_tile_empty_and_zero_tz():
     means, quats, scales, opacities, colors, viewmats, Ks = _make_scene(seed=8, N=48, C=1, W=W, H=H)
 
     with backend_override("jax"):
-        rad, m2d, dep, con, comp = fully_fused_projection(
+        rad, m2d, dep, con, comp = project_3dgs(
             means, None, quats, scales, viewmats, Ks, W, H, calc_compensations=True
         )
-        _, isect_ids, fids = isect_tiles(m2d, rad, dep, ts, tw, th)
-        offs = isect_offset_encode(isect_ids, 1, tw, th)
+        _, isect_ids, fids = intersect_tiles(m2d, rad, dep, ts, tw, th)
+        offs = encode_tile_offsets(isect_ids, 1, tw, th)
         opas_cn = jnp.broadcast_to(opacities[None], (1, means.shape[0])) * comp
-        rgb_ref, alp_ref = rasterize_to_pixels(m2d, con, colors, opas_cn, W, H, ts, offs, fids)
+        rgb_ref, alp_ref = rasterize_3dgs(m2d, con, colors, opas_cn, W, H, ts, offs, fids)
 
     rgbt_got = infer_rasterize_rgbt_f16_cute(
         m2d, con, colors, opas_cn, W, H, ts, offs, fids
@@ -770,11 +763,8 @@ def test_inference_fused_small_tile_empty_and_zero_tz():
 @pytest.mark.skipif(not _HAS_CUTE, reason="CuTe GPU required")
 @pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16])
 def test_selective_adam_preserves_dtypes(dtype):
-    from splatax.kernels.selective_adam import (
-        selective_adam_cute,
-        selective_adam_fused6_cute,
-        selective_adam_trainer_tail_cute,
-    )
+    from splatax._src.cute._adam_tail import selective_adam_trainer_tail_cute
+    from splatax._src.cute.selective_adam import selective_adam_cute, selective_adam_fused6_cute
 
     N = 16
     p = jnp.ones((N, 3), dtype=dtype)
@@ -856,7 +846,7 @@ def test_lidar_bugfixes():
     bgs = jnp.array([[0.25, 0.5, 0.75]], dtype=jnp.float32)
 
     with backend_override("jax"):
-        rad, m2d, dep, _, _ = fully_fused_projection_with_ut(
+        rad, m2d, dep, _, _ = project_3dgut(
             means,
             quats,
             scales,
@@ -868,11 +858,11 @@ def test_lidar_bugfixes():
             camera_model="lidar",
             lidar_coeffs=lidar,
         )
-        tpg_jax, ids_jax, fids_jax = isect_tiles_lidar(lidar, m2d, rad, dep)
-        offs = isect_offset_encode(ids_jax, 1, n_az, n_el)
+        tpg_jax, ids_jax, fids_jax = intersect_tiles_lidar(lidar, m2d, rad, dep)
+        offs = encode_tile_offsets(ids_jax, 1, n_az, n_el)
 
     with backend_override("cute"):
-        tpg_cute, _ids_cute, _fids_cute = isect_tiles_lidar(lidar, m2d, rad, dep)
+        tpg_cute, _ids_cute, _fids_cute = intersect_tiles_lidar(lidar, m2d, rad, dep)
     np.testing.assert_array_equal(np.asarray(tpg_cute), np.asarray(tpg_jax))
 
     # Partially masked tiles -> g_bg MUST include masked tiles (matching forward & Pure JAX)
@@ -880,7 +870,7 @@ def test_lidar_bugfixes():
     opas_cn = jnp.broadcast_to(opacities[None], (1, N))
 
     def lidar_loss(m, c, bg):
-        rgb, alp, _, _, _ = rasterize_to_pixels_eval3d_extra(
+        rgb, alp, _, _, _ = rasterize_3dgut_extra(
             m,
             quats,
             scales,
@@ -910,15 +900,15 @@ def test_lidar_bugfixes():
     # Negative depth sort + max_isects=0 + clamped pair_count OOB safety
     neg_dep = jnp.array([[-4.0, 1.0, -0.5, -2.0] + [3.0] * (N - 4)], dtype=jnp.float32)
     with backend_override("jax"):
-        _, _, f_neg_ref = isect_tiles_lidar(lidar, m2d, rad, neg_dep, sort=True)
+        _, _, f_neg_ref = intersect_tiles_lidar(lidar, m2d, rad, neg_dep, sort=True)
     with backend_override("cute"):
-        _, _, f_neg_cute = isect_tiles_lidar(lidar, m2d, rad, neg_dep, sort=True)
-        _, ids_zero, fids_zero = isect_tiles_lidar(lidar, m2d, rad, dep, max_isects=0)
-        _, ids_cap, fids_cap, pc_cap = isect_tiles_lidar(
+        _, _, f_neg_cute = intersect_tiles_lidar(lidar, m2d, rad, neg_dep, sort=True)
+        _, ids_zero, fids_zero = intersect_tiles_lidar(lidar, m2d, rad, dep, max_isects=0)
+        _, ids_cap, fids_cap, pc_cap = intersect_tiles_lidar(
             lidar, m2d, rad, dep, max_isects=4, _return_pair_count=True
         )
-        offs_cap = isect_offset_encode(ids_cap, 1, n_az, n_el, _pair_count=pc_cap)
-        rgb_cap, *_ = rasterize_to_pixels_eval3d_extra(
+        offs_cap = encode_tile_offsets(ids_cap, 1, n_az, n_el, _pair_count=pc_cap)
+        rgb_cap, *_ = rasterize_3dgut_extra(
             means,
             quats,
             scales,
@@ -941,16 +931,16 @@ def test_lidar_bugfixes():
     assert jnp.all(jnp.isfinite(rgb_cap))
 
     # Elevation top-margin wrap-around: Gaussian slightly above fov_vert_rad.start with large ry
-    scale = splatax._constants.ANGLE_TO_PIXEL_SCALING_FACTOR
+    scale = splatax._src.constants.ANGLE_TO_PIXEL_SCALING_FACTOR
     el_above = (float(lidar.fov_vert_rad.start) + 0.05) * scale
     az_mid = float(lidar.fov_horiz_rad.start) * scale
     m2d_top = jnp.array([[[az_mid, el_above]]], dtype=jnp.float32)
     rad_top = jnp.array([[[int(0.5 * scale), int(0.15 * scale)]]], dtype=jnp.int32)
     dep_top = jnp.array([[2.0]], dtype=jnp.float32)
     with backend_override("jax"):
-        tpg_top_jax, _, _ = isect_tiles_lidar(lidar, m2d_top, rad_top, dep_top)
+        tpg_top_jax, _, _ = intersect_tiles_lidar(lidar, m2d_top, rad_top, dep_top)
     with backend_override("cute"):
-        tpg_top_cute, _, _ = isect_tiles_lidar(lidar, m2d_top, rad_top, dep_top)
+        tpg_top_cute, _, _ = intersect_tiles_lidar(lidar, m2d_top, rad_top, dep_top)
     assert int(tpg_top_cute[0, 0]) > 0
     np.testing.assert_array_equal(np.asarray(tpg_top_cute), np.asarray(tpg_top_jax))
 
@@ -970,26 +960,24 @@ def test_sparse_bugfixes():
     )
 
     with backend_override("jax"):
-        rad, m2d, dep, con, comp = fully_fused_projection(
+        rad, m2d, dep, con, comp = project_3dgs(
             means, None, quats, scales, viewmats, Ks, W, H, calc_compensations=True
         )
     opas_cn = jnp.broadcast_to(opacities[None], (C, means.shape[0])) * comp
 
     pixels = jnp.array([[2, 3], [5, 11], [10, 4], [12, 13]], dtype=jnp.int32)
     pix_imgs = jnp.array([0, 0, 1, 1], dtype=jnp.int32)
-    active_tiles, tile_mask, tpm, tpc, pmap = build_sparse_tile_layout(
-        pixels, pix_imgs, C, ts, tw, th
-    )
+    active_tiles, tile_mask, tpm, tpc, pmap = sparse_tile_layout(pixels, pix_imgs, C, ts, tw, th)
 
     with backend_override("cute"):
-        t_offs, fids = isect_tiles_sparse(m2d, rad, dep, tile_mask, active_tiles, C, ts, tw, th)
+        t_offs, fids = intersect_tiles_sparse(m2d, rad, dep, tile_mask, active_tiles, C, ts, tw, th)
 
     # Shared backgrounds (1, 3) and shared masks (1, th, tw) across C=2 images
     bg_shared = jnp.array([[0.2, 0.4, 0.6]], dtype=jnp.float32)
     mask_shared = jnp.array([[[True, False], [True, True]]], dtype=jnp.bool_)
 
     def sparse_loss(xy, cn, col, op, bg):
-        rgb, alp = rasterize_to_pixels_sparse(
+        rgb, alp = rasterize_3dgs_sparse(
             xy,
             cn,
             col,
@@ -1030,7 +1018,7 @@ def test_sparse_bugfixes():
     z_off_s = jnp.zeros((active_tiles.shape[0] + 1,), dtype=jnp.int32)
     z_fid = jnp.zeros((0,), dtype=jnp.int32)
     with backend_override("cute"):
-        r0, a0 = rasterize_to_pixels_sparse(
+        r0, a0 = rasterize_3dgs_sparse(
             z_m2d,
             z_con,
             z_col,
@@ -1052,7 +1040,7 @@ def test_sparse_bugfixes():
         assert r0.shape == (4, 3) and a0.shape == (4, 1)
         np.testing.assert_allclose(r0, jnp.broadcast_to(bg_shared, (4, 3)), atol=1e-5)
 
-        r_at0, _a_at0 = rasterize_to_pixels_sparse(
+        r_at0, _a_at0 = rasterize_3dgs_sparse(
             m2d,
             con,
             colors,
@@ -1073,24 +1061,20 @@ def test_sparse_bugfixes():
         assert r_at0.shape == (4, 3) and float(jnp.max(jnp.abs(r_at0))) == 0.0
 
         z_off_d = jnp.zeros((C, th, tw), dtype=jnp.int32)
-        nc_d, al_d = rasterize_num_contributing_gaussians(
-            z_m2d, z_con, z_opa, W, H, ts, z_off_d, z_fid
-        )
+        nc_d, al_d = count_contributing_gaussians(z_m2d, z_con, z_opa, W, H, ts, z_off_d, z_fid)
         assert nc_d.shape == (C, H, W) and al_d.shape == (C, H, W)
-        ids_d, ws_d = rasterize_contributing_gaussian_ids(
-            z_m2d, z_con, z_opa, W, H, ts, z_off_d, z_fid, nc_d
-        )
+        ids_d, ws_d = contributing_gaussian_ids(z_m2d, z_con, z_opa, W, H, ts, z_off_d, z_fid, nc_d)
         assert ids_d.shape == (C, H, W, 0) and ws_d.shape == (C, H, W, 0)
-        tid_d, tws_d = rasterize_top_contributing_gaussian_ids(
+        tid_d, tws_d = top_contributing_gaussian_ids(
             z_m2d, z_con, z_opa, W, H, ts, z_off_d, z_fid, 3
         )
         assert tid_d.shape == (C, H, W, 3) and tws_d.shape == (C, H, W, 3)
 
-        nc_s, al_s = rasterize_num_contributing_gaussians_sparse(
+        nc_s, al_s = count_contributing_gaussians_sparse(
             z_m2d, z_con, z_opa, active_tiles, z_off_s, z_fid, tpm, tpc, pmap, W, H, ts, tw, th
         )
         assert nc_s.shape == (4,) and al_s.shape == (4,)
-        ids_s, ws_s = rasterize_contributing_gaussian_ids_sparse(
+        ids_s, ws_s = contributing_gaussian_ids_sparse(
             z_m2d,
             z_con,
             z_opa,
@@ -1108,7 +1092,7 @@ def test_sparse_bugfixes():
             th,
         )
         assert ids_s.shape == (4, 0) and ws_s.shape == (4, 0)
-        tid_s, tws_s = rasterize_top_contributing_gaussian_ids_sparse(
+        tid_s, tws_s = top_contributing_gaussian_ids_sparse(
             z_m2d, z_con, z_opa, active_tiles, z_off_s, z_fid, tpm, tpc, pmap, 3, W, H, ts, tw, th
         )
         assert tid_s.shape == (4, 3) and tws_s.shape == (4, 3)
@@ -1116,10 +1100,10 @@ def test_sparse_bugfixes():
     # Duplicate sparse pixels must be deterministic & match Pure JAX (no uninitialized SMEM)
     dup_pixels = jnp.array([[3, 4], [3, 4], [1, 2]], dtype=jnp.int32)
     dup_imgs = jnp.array([0, 0, 0], dtype=jnp.int32)
-    at_d, tm_d, tpm_d, tpc_d, pmap_d = build_sparse_tile_layout(dup_pixels, dup_imgs, C, ts, tw, th)
+    at_d, tm_d, tpm_d, tpc_d, pmap_d = sparse_tile_layout(dup_pixels, dup_imgs, C, ts, tw, th)
     with backend_override("jax"):
-        to_d, fi_d = isect_tiles_sparse(m2d, rad, dep, tm_d, at_d, C, ts, tw, th)
-        rgb_dup_ref, alp_dup_ref = rasterize_to_pixels_sparse(
+        to_d, fi_d = intersect_tiles_sparse(m2d, rad, dep, tm_d, at_d, C, ts, tw, th)
+        rgb_dup_ref, alp_dup_ref = rasterize_3dgs_sparse(
             m2d,
             con,
             colors,
@@ -1138,7 +1122,7 @@ def test_sparse_bugfixes():
             th,
         )
     with backend_override("cute"):
-        rgb_dup_cute, alp_dup_cute = rasterize_to_pixels_sparse(
+        rgb_dup_cute, alp_dup_cute = rasterize_3dgs_sparse(
             m2d,
             con,
             colors,
@@ -1159,33 +1143,33 @@ def test_sparse_bugfixes():
     np.testing.assert_allclose(rgb_dup_cute, rgb_dup_ref, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(alp_dup_cute, alp_dup_ref, rtol=1e-3, atol=1e-3)
 
-    # isect_tiles_sparse: negative depths + max_isects=0 + max_isects < total
+    # intersect_tiles_sparse: negative depths + max_isects=0 + max_isects < total
     m2d_n = jnp.array([[[4.0, 4.0]] * 4], dtype=jnp.float32)
     rad_n = jnp.array([[[2, 2]] * 4], dtype=jnp.int32)
     dep_n = jnp.array([[-1.0, -5.0, 2.0, -0.5]], dtype=jnp.float32)
-    at_1, tm_1, _, _, _ = build_sparse_tile_layout(
+    at_1, tm_1, _, _, _ = sparse_tile_layout(
         jnp.array([[4, 4]], dtype=jnp.int32), jnp.array([0], dtype=jnp.int32), 1, ts, tw, th
     )
     with backend_override("cute"):
-        _, f_neg = isect_tiles_sparse(m2d_n, rad_n, dep_n, tm_1, at_1, 1, ts, tw, th)
-        o_zero, f_zero = isect_tiles_sparse(
+        _, f_neg = intersect_tiles_sparse(m2d_n, rad_n, dep_n, tm_1, at_1, 1, ts, tw, th)
+        o_zero, f_zero = intersect_tiles_sparse(
             m2d_n, rad_n, dep_n, tm_1, at_1, 1, ts, tw, th, max_isects=0
         )
-        o_cap, f_cap = isect_tiles_sparse(
+        o_cap, f_cap = intersect_tiles_sparse(
             m2d_n, rad_n, dep_n, tm_1, at_1, 1, ts, tw, th, max_isects=2
         )
     np.testing.assert_array_equal(np.asarray(f_neg), np.array([1, 0, 3, 2]))
     assert f_zero.shape == (0,) and int(o_zero[-1]) == 0
     assert f_cap.shape == (2,) and int(o_cap[-1]) <= 2
 
-    # rasterize_to_indices_in_range inside jax.jit raises clean ValueError
+    # indices_in_range_3dgs inside jax.jit raises clean ValueError
     with backend_override("cute"):
         trans = jnp.ones((1, H, W), dtype=jnp.float32)
-        _, isect_ids_1, fids_1 = isect_tiles(m2d[:1], rad[:1], dep[:1], ts, tw, th)
-        offs_1 = isect_offset_encode(isect_ids_1, 1, tw, th)
+        _, isect_ids_1, fids_1 = intersect_tiles(m2d[:1], rad[:1], dep[:1], ts, tw, th)
+        offs_1 = encode_tile_offsets(isect_ids_1, 1, tw, th)
         with pytest.raises(ValueError, match="cannot be traced"):
             jax.jit(
-                lambda t: rasterize_to_indices_in_range(
+                lambda t: indices_in_range_3dgs(
                     0, 1, t, m2d[:1], con[:1], opas_cn[:1], W, H, ts, offs_1, fids_1
                 )
             )(trans)
@@ -1205,21 +1189,19 @@ def test_rasterize_to_indices_in_range_huge_range(backend: str):
     means, quats, scales, opacities, _, viewmats, Ks = _make_scene(seed=11, W=W, H=H)
     trans = jnp.ones((1, H, W), dtype=jnp.float32)
     with backend_override("jax"):
-        rad, m2d, dep, con, _ = fully_fused_projection(
-            means, None, quats, scales, viewmats, Ks, W, H
-        )
-        _, ids3, fids3 = isect_tiles(m2d, rad, dep, ts, 2, 2)
-        r2, m2, d2, rt2, _ = fully_fused_projection_2dgs(means, quats, scales, viewmats, Ks, W, H)
-        _, ids2, fids2 = isect_tiles(m2, r2, d2, ts, 2, 2)
-        offs3 = isect_offset_encode(ids3, 1, 2, 2)
-        offs2 = isect_offset_encode(ids2, 1, 2, 2)
+        rad, m2d, dep, con, _ = project_3dgs(means, None, quats, scales, viewmats, Ks, W, H)
+        _, ids3, fids3 = intersect_tiles(m2d, rad, dep, ts, 2, 2)
+        r2, m2, d2, rt2, _ = project_2dgs(means, quats, scales, viewmats, Ks, W, H)
+        _, ids2, fids2 = intersect_tiles(m2, r2, d2, ts, 2, 2)
+        offs3 = encode_tile_offsets(ids3, 1, 2, 2)
+        offs2 = encode_tile_offsets(ids2, 1, 2, 2)
 
     def run(be: str, start: int, end: int):
         with backend_override(be):
-            out3 = rasterize_to_indices_in_range(
+            out3 = indices_in_range_3dgs(
                 start, end, trans, m2d, con, opacities[None], W, H, ts, offs3, fids3
             )
-            out2 = rasterize_to_indices_in_range_2dgs(
+            out2 = indices_in_range_2dgs(
                 start, end, trans, m2, rt2, opacities[None], W, H, ts, offs2, fids2
             )
         return [np.asarray(x) for x in (*out3, *out2)]
@@ -1241,7 +1223,7 @@ def test_cute_compact_sort_scan_by_depth_and_fill_tail():
     if not _HAS_CUTE:
         pytest.skip("CuTe GPU required")
 
-    from splatax.kernels.pair_sort import compact_sort_scan_by_depth, sort_pairs_by_tile
+    from splatax._src.cute.pair_sort import compact_sort_scan_by_depth, sort_pairs_by_tile
 
     # Multi-block (> 2048) with negative depths, -0.0/+0.0 ties, zero counts, and tail block.
     rng = np.random.default_rng(7)
@@ -1308,8 +1290,8 @@ def test_projection_above_65535_gaussian_blocks(backend: str, block: int):
 
     def project(means, quats, scales, opacities):
         if backend == "cute":
-            return fully_fused_projection_2dgs(means, quats, scales, viewmats, Ks, 32, 32)
-        return fully_fused_projection_with_ut(
+            return project_2dgs(means, quats, scales, viewmats, Ks, 32, 32)
+        return project_3dgut(
             means, quats, scales, opacities, viewmats, Ks, 32, 32, camera_model="fisheye"
         )[:4]
 
@@ -1351,7 +1333,7 @@ def test_arrays_beyond_32bit_offsets_raise(backend: str, case: str):
             )
         elif case == "image":
             jax.eval_shape(
-                lambda *a: rasterize_to_pixels(*a[:4], W, H, 16, *a[4:]),
+                lambda *a: rasterize_3dgs(*a[:4], W, H, 16, *a[4:]),
                 spec(C, 100, 2),
                 spec(C, 100, 3),
                 spec(C, 100, D),
@@ -1368,10 +1350,10 @@ def test_arrays_beyond_32bit_offsets_raise(backend: str, case: str):
 @pytest.mark.cute
 def test_cute_rasterizers_reject_unsupported_tile_sizes():
     """One block shades at most 16x16 pixels: a larger tile would be left partly unshaded."""
-    from splatax.kernels.inference_fused import infer_rasterize_rgbt_f16_cute
-    from splatax.kernels.rasterize import rasterize_3dgs_cute
-    from splatax.kernels.rasterize_2dgs import rasterize_2dgs_cute
-    from splatax.kernels.rasterize_eval3d import rasterize_eval3d_cute
+    from splatax._src.cute.inference_fused import infer_rasterize_rgbt_f16_cute
+    from splatax._src.cute.rasterize import rasterize_3dgs_cute
+    from splatax._src.cute.rasterize_2dgs import rasterize_2dgs_cute
+    from splatax._src.cute.rasterize_eval3d import rasterize_eval3d_cute
 
     # The size is checked before the arrays are used.
     for rasterize, n_arrays in (

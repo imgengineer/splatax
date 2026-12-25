@@ -716,14 +716,14 @@ def run_train(
     import jax.numpy as jnp
 
     from splatax.data import (
+        ColmapDataset,
+        ColmapParser,
         close_dataloader_iterator,
         make_u8_to_f32_transfer,
         prefetch_to_device,
     )
-    from splatax.io_manager.colmap import ColmapDataset, ColmapParser
-    from splatax.strategy import DefaultStrategy
-    from splatax.training import bucket_capacity
-    from splatax.training.trainer import TrainConfig, Trainer, create_splats_from_points
+    from splatax.densify import DefaultStrategy
+    from splatax.train import TrainConfig, Trainer, bucket_capacity, create_splats_from_points
 
     spec = CONFIGS[config_name]
     factor = SCENE_FACTORS[scene_name]
@@ -953,10 +953,11 @@ def run_eval(
     import jax.numpy as jnp
     import numpy as np
 
-    from splatax.io_manager.colmap import ColmapDataset, ColmapParser
+    from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+    from splatax._src.rendering.gaussians_3d import rasterization
+    from splatax._src.rendering.tiles import _render_with_retry as _render_eval_frame
+    from splatax.data import ColmapDataset, ColmapParser
     from splatax.metrics import LPIPS, compute_image_metrics
-    from splatax.rendering import rasterization, rasterization_2dgs
-    from splatax.training._eval import _render_eval_frame
 
     scene_out = out_dir / config_name / scene_name
     train_stats = json.loads((scene_out / "train_stats.json").read_text())
@@ -1443,14 +1444,14 @@ def main() -> None:
 
         jax.config.update("jax_enable_compilation_cache", False)
     elif not args.no_compilation_cache:
-        from splatax.utils import enable_compilation_cache
+        from splatax.train import enable_compilation_cache
 
         enable_compilation_cache()
     if args.bucket_step is not None and args.bucket_step <= 0:
         ap.error("--bucket-step must be positive")
 
     from splatax.data import parse_cache_images_arg
-    from splatax.training.trainer import parse_resolution_schedule_arg
+    from splatax.train import parse_resolution_schedule_arg
 
     cache_images_val = parse_cache_images_arg(args.cache_images)
     try:

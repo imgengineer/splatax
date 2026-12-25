@@ -10,16 +10,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import splatax._ops as ops
+import splatax._src.ops as ops
 from _pallas_helpers import _backend_env, _make_scene, _rel_l2
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
 
 @pytest.mark.gpu
 @pytest.mark.pallas
 def test_trainer_conic_vjp_thin_gaussian():
     """Check cancellation along the long axis against a float64 inverse VJP."""
-    from splatax.pallas.projection import fully_fused_projection_pallas
+    from splatax._src.pallas.projection import fully_fused_projection_pallas
 
     means = jnp.array([[0.0, 0.0, 1.0]], jnp.float32)
     quats = jnp.array([[1.0, 0.0, 0.0, 0.0]], jnp.float32)
@@ -61,8 +61,8 @@ def test_trainer_conic_vjp_thin_gaussian():
 @pytest.mark.pallas
 def test_trainer_projection_activations():
     """The fused projection must hand the same values and activated-space VJP to Adam."""
-    from splatax.pallas.projection import fully_fused_projection_pallas
-    from splatax.pallas.selective_adam import prep_scales_opacities_pallas
+    from splatax._src.pallas.projection import fully_fused_projection_pallas
+    from splatax._src.pallas.selective_adam import prep_scales_opacities_pallas
 
     means, quats, scales, _, _, vm, ks, _ = _make_scene(seed=83, n=131, c=1)
     means = means.at[::7, 2].set(-1.0)
@@ -164,8 +164,8 @@ def test_trainer_visible_only_projection(monkeypatch):
     """Poison culled rows: neither compact rasterization nor the Adam tail may use them."""
     from collections import OrderedDict
 
-    from splatax.pallas import _mgpu, isect, projection, rasterize, sh
-    from splatax.training import trainer
+    from splatax._src.pallas import _mgpu, isect, projection, rasterize, sh
+    from splatax.train import _trainer as trainer
 
     pts, _, _, _, _, vm, ks, _ = _make_scene(seed=91, n=97, c=1)
     pts = pts.at[::3, 2].set(-1.0)
@@ -306,8 +306,8 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
     gradients; the compact trainer path must not read them."""
     from collections import OrderedDict
 
-    from splatax.pallas import _mgpu, isect, projection_2dgs, rasterize_2dgs, sh
-    from splatax.training import trainer
+    from splatax._src.pallas import _mgpu, isect, projection_2dgs, rasterize_2dgs, sh
+    from splatax.train import _trainer as trainer
 
     pts, _, _, _, _, vm, ks, _ = _make_scene(seed=92, n=97, c=1)
     pts = pts.at[::3, 2].set(-1.0)
@@ -450,7 +450,8 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
 @pytest.mark.parametrize("clamp_rgb", [False, True])
 def test_masked_sh3_rgb_matches_coalesced(clamp_rgb):
     """Preserve FMA order, the masked output and the partial last block."""
-    from splatax.pallas.sh import _sh_rgb3_masked_pallas, spherical_harmonics_pallas
+    from splatax._src.pallas._sh_fwd_kernels import _sh_rgb3_masked_pallas
+    from splatax._src.pallas.sh import spherical_harmonics_pallas
 
     n = 269
     xyz, _, _, _, coeffs, vm, _, _ = _make_scene(seed=806, n=n, c=1)
@@ -479,7 +480,7 @@ def test_masked_sh3_rgb_matches_coalesced(clamp_rgb):
 @pytest.mark.pallas
 def test_trainer_compact_sh3_records():
     """Every live AoS field must match separate SH + packing, including gid and the culling limit."""
-    from splatax.pallas.rasterize import _pack_aos_3dgs_pallas
+    from splatax._src.pallas._rasterize_3dgs_aux import _pack_aos_3dgs_pallas
 
     n = 269
     xyz, _, _, op, coeffs, vm, _, _ = _make_scene(seed=123, n=n, c=1)
@@ -526,7 +527,7 @@ def test_trainer_compact_sh3_records():
                 )
 
     with _backend_env("jax"), pytest.raises(ValueError, match="Pallas backend"):
-        ops.rasterize_to_pixels(
+        ops.rasterize_3dgs(
             xyz[None, :4, :2],
             con.reshape(1, n, 3)[:, :4],
             sh0[None, :4, 0],
@@ -549,11 +550,11 @@ def test_trainer_compact_sh3_records():
 @pytest.mark.pallas
 def test_trainer_projection_adam(monkeypatch):
     """Compare both complete steps on identical raster cotangents, including visible padding."""
-    from splatax.pallas import isect, projection, rasterize
-    from splatax.training._loss import LossConfig
-    from splatax.training._step import build_compiled_train_step
-    from splatax.training._step_types import StepInputs, StepSpec, StepState, TrainBatch
-    from splatax.training.trainer import _make_pure_render_splats_fn
+    from splatax._src.pallas import isect, projection, rasterize
+    from splatax.train._loss import LossConfig
+    from splatax.train._render import _make_pure_render_splats_fn
+    from splatax.train._step import build_compiled_train_step
+    from splatax.train._step_types import StepInputs, StepSpec, StepState, TrainBatch
 
     n, cap = 259, 269  # partial last CTA; even the padding projects into the image
     xyz, q, s, _, sh, vm, ks, _ = _make_scene(seed=119, n=cap, c=1)
@@ -665,11 +666,11 @@ def test_trainer_projection_adam_extended(
     monkeypatch, scale_reg, opacity_reg, antialiased, absgrad
 ):
     """Verify fused projection Adam + compact_vis + mask_sh_grad across reg, AA, and absgrad."""
-    from splatax.pallas import isect, projection, rasterize
-    from splatax.training._loss import LossConfig
-    from splatax.training._step import build_compiled_train_step
-    from splatax.training._step_types import StepInputs, StepSpec, StepState, TrainBatch
-    from splatax.training.trainer import _make_pure_render_splats_fn
+    from splatax._src.pallas import isect, projection, rasterize
+    from splatax.train._loss import LossConfig
+    from splatax.train._render import _make_pure_render_splats_fn
+    from splatax.train._step import build_compiled_train_step
+    from splatax.train._step_types import StepInputs, StepSpec, StepState, TrainBatch
 
     n, cap = 259, 269
     xyz, q, s, _, sh, vm, ks, _ = _make_scene(seed=127, n=cap, c=1)
@@ -784,7 +785,7 @@ def test_compute_cam_grad_false_parity(backend: str):
         masks = jnp.ones((c, 96), dtype=jnp.bool_)
 
         def _proj_loss(m, q, s, vm, *, ccg: bool):
-            rad, m2d, dep, con, _ = ops.fully_fused_projection(
+            rad, m2d, dep, con, _ = ops.project_3dgs(
                 m,
                 None,
                 q,
@@ -801,7 +802,7 @@ def test_compute_cam_grad_false_parity(backend: str):
             ) + jnp.sum(jnp.where(msk, dep * 0.05, 0.0))
 
         def _proj2d_loss(m, q, s, vm, *, ccg: bool):
-            rad, m2d, dep, rt, nor = ops.fully_fused_projection_2dgs(
+            rad, m2d, dep, rt, nor = ops.project_2dgs(
                 m,
                 q,
                 s,
@@ -880,8 +881,8 @@ def test_compute_cam_grad_false_parity(backend: str):
 @pytest.mark.pallas
 def test_pallas_radix_sort_all_bit_widths():
     """Pallas radix sort matches CuTe bit-for-bit across 1/2/3-pass tile counts, empty, and ties."""
-    from splatax.kernels.isect import isect_tiles_cute
-    from splatax.pallas.isect import isect_tiles_pallas
+    from splatax._src.cute.isect import isect_tiles_cute
+    from splatax._src.pallas.isect import isect_tiles_pallas
 
     rng = np.random.default_rng(701)
     ts = 16
@@ -923,7 +924,7 @@ def test_pallas_radix_sort_all_bit_widths():
 @pytest.mark.parametrize("tw,th,capacity", [(4, 4, 8193 * 16 + 3), (39, 35, 17 * 39 * 35 + 7)])
 def test_isect_large_footprint_queue(tw, th, capacity):
     """Check repeated queue strides, partial scanline groups and a clipped last footprint."""
-    from splatax.pallas.isect import isect_tiles_pallas
+    from splatax._src.pallas.isect import isect_tiles_pallas
 
     n = 8193
     # Every ellipse covers the whole grid, including its corners.
@@ -962,7 +963,7 @@ def test_isect_large_footprint_queue(tw, th, capacity):
 @pytest.mark.pallas
 def test_isect_inline_footprint_parity(monkeypatch):
     """3x3 inline tile-footprint encoding, SMEM coalesced emit, and iota radix sort must be bit-exact."""
-    from splatax.pallas import isect
+    from splatax._src.pallas import isect
 
     rng = np.random.default_rng(2026)
     n = 4_321  # non-multiple of 256 / 2048 so partial tail CTAs are exercised
@@ -1044,7 +1045,7 @@ def test_isect_inline_footprint_parity(monkeypatch):
 @pytest.mark.pallas
 def test_projection_vis_words_partial_warp():
     """Visibility words cover a partial last warp (N % 32 != 0) and several cameras exactly."""
-    from splatax.pallas.projection import fully_fused_projection_pallas
+    from splatax._src.pallas.projection import fully_fused_projection_pallas
 
     rng = np.random.default_rng(7)
     w_px, h_px = 96, 64
@@ -1089,7 +1090,7 @@ def test_projection_vis_words_partial_warp():
 def test_projection_2dgs_vis_words_and_visible_only(n, c):
     """2DGS words match the radii (partial last warp, several cameras); visible-only rows and
     their gradients equal the fully written projection."""
-    from splatax.pallas.projection import fully_fused_projection_2dgs_pallas
+    from splatax._src.pallas.projection_2dgs import fully_fused_projection_2dgs_pallas
 
     rng = np.random.default_rng(n + c)
     w_px, h_px = 96, 64
@@ -1159,9 +1160,9 @@ def test_projection_2dgs_vis_words_and_visible_only(n, c):
 @pytest.mark.pallas
 def test_fused_projection_3dgs_count_tiles_parity():
     """Fused projection_3dgs_fwd + count_tiles is bit-exact on counts/outputs and matches VJP."""
-    from splatax.pallas.isect import _count_tiles_pallas, isect_tiles_pallas
-    from splatax.pallas.projection import fully_fused_projection_pallas
-    from splatax.rendering import rasterization
+    from splatax._src.pallas.isect import _count_tiles_pallas, isect_tiles_pallas
+    from splatax._src.pallas.projection import fully_fused_projection_pallas
+    from splatax._src.rendering.gaussians_3d import rasterization
 
     rng = np.random.default_rng(1201)
     n, w_px, h_px, ts = 512, 96, 64, 16
@@ -1428,7 +1429,7 @@ def test_fused_projection_3dgs_count_tiles_parity():
 @pytest.mark.pallas
 def test_isect_block_scan_partial_and_reused_scratch():
     """Exercise the carry and shared-memory reuse across 1024-block scan iterations."""
-    from splatax.pallas.isect import _scan_block_sums_pallas
+    from splatax._src.pallas._pair_sort_scan import _scan_block_sums_pallas
 
     chunk = 2048
     n_blocks = 2051
@@ -1452,10 +1453,8 @@ def test_isect_block_scan_partial_and_reused_scratch():
 @pytest.mark.pallas
 def test_isect_radix_sort_packed_ranks_and_implicit_iota_parity():
     """Packed 8-bit ranks and Pass-0 implicit iota match stable lexsort on OneSweep & standard paths."""
-    from splatax.pallas.isect import (
-        _radix_sort_pairs_onesweep_pallas,
-        _radix_sort_pairs_pallas,
-    )
+    from splatax._src.pallas._pair_sort_onesweep import _radix_sort_pairs_onesweep_pallas
+    from splatax._src.pallas.pair_sort import _radix_sort_pairs_pallas
 
     rng = np.random.default_rng(1202)
     for n_items, n_alloc in ((137, 256), (4321, 5000), (9001, 10240)):

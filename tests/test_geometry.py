@@ -10,8 +10,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from splatax._math import SafeNormalize, compute_inverse_polynomial, safe_normalize
-from splatax.geometry.functional import pose as geom_pose, quaternion as geom_quat
+from splatax._src.numerics import SafeNormalize, compute_inverse_polynomial, safe_normalize
+from splatax.geometry import _pose as geom_pose, _quaternion as geom_quat
 
 
 def _rand_quat_xyzw(key: jax.Array, shape: tuple[int, ...]) -> jax.Array:

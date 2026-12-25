@@ -11,15 +11,11 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from splatax.sensors import functional as SF
-from splatax.sensors.models import (
+import splatax.sensors as SF
+from splatax.sensors import (
     BivariateWindshieldDistortion,
-    CameraModel,
     DynamicPose,
     FThetaProjection,
-    ImageFrame,
-    LidarFrame,
-    LidarModel,
     NoExternalDistortion,
     OpenCVFisheyeProjection,
     OpenCVPinholeProjection,
@@ -30,6 +26,10 @@ from splatax.sensors.models import (
     SpinningDirection,
     from_components,
 )
+from splatax.sensors._camera_model import CameraModel
+from splatax.sensors._image_frame import ImageFrame
+from splatax.sensors._lidar_frame import LidarFrame
+from splatax.sensors._lidar_model import LidarModel
 
 
 def _identity_pose() -> Pose:

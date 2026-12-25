@@ -13,35 +13,38 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from splatax import (
+from splatax._src.backend import cute_available
+from splatax._src.cameras import (
     BivariateWindshieldModelParameters,
+    ExternalDistortionReferencePolynomial,
     FThetaCameraDistortionParameters,
     FThetaPolynomialType,
     RollingShutterType,
-    RowOffsetStructuredSpinningLidarModelParameters,
-    RowOffsetStructuredSpinningLidarModelParametersExt,
     UnscentedTransformParameters,
-    compute_lidar_angles_to_columns_map,
-    compute_lidar_tiling,
-    fully_fused_projection_with_ut,
-    isect_offset_encode,
-    isect_tiles,
-    isect_tiles_lidar,
-    rasterization,
-)
-from splatax._cameras import (
-    ExternalDistortionReferencePolynomial,
     make_identity_horizontal_poly,
     make_identity_vertical_poly,
 )
-from splatax._lidar import SpinningDirection
-from splatax._math import _quat_to_rotmat
-from splatax._ops import _cute_available, rasterize_to_pixels_eval3d_extra
+from splatax._src.lidar import (
+    RowOffsetStructuredSpinningLidarModelParameters,
+    RowOffsetStructuredSpinningLidarModelParametersExt,
+    SpinningDirection,
+    compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
+    compute_tiling as compute_lidar_tiling,
+)
+from splatax._src.numerics import _quat_to_rotmat
+from splatax._src.ops.intersection import (
+    encode_tile_offsets,
+    intersect_tiles,
+    intersect_tiles_lidar,
+)
+from splatax._src.ops.projection import project_3dgut
+from splatax._src.ops.rasterization import rasterize_3dgut_extra
+from splatax._src.rendering.gaussians_3d import rasterization
 
 pytestmark = [
     pytest.mark.gpu,
     pytest.mark.cute,
-    pytest.mark.skipif(not _cute_available(), reason="CuTe GPU backend required"),
+    pytest.mark.skipif(not cute_available(), reason="CuTe GPU backend required"),
 ]
 
 
@@ -127,9 +130,9 @@ def _make_lidar_model() -> RowOffsetStructuredSpinningLidarModelParametersExt:
 
 def _assert_ut_proj_parity(kwargs: dict, *, atol_xy: float = 2e-3, atol_z: float = 2e-3):
     with use_backend("jax"):
-        ref = fully_fused_projection_with_ut(**kwargs)
+        ref = project_3dgut(**kwargs)
     with use_backend("cute"):
-        got = fully_fused_projection_with_ut(**kwargs)
+        got = project_3dgut(**kwargs)
     ref_rad, ref_xy, ref_dep, ref_con, ref_comp = ref
     got_rad, got_xy, got_dep, got_con, got_comp = got
 
@@ -231,9 +234,7 @@ def test_ut_projection_fisheye_jit_no_host_sync():
 
     @jax.jit
     def _proj(m, q, s, o, vm, k, r):
-        return fully_fused_projection_with_ut(
-            m, q, s, o, vm, k, W, H, camera_model="fisheye", radial_coeffs=r
-        )
+        return project_3dgut(m, q, s, o, vm, k, W, H, camera_model="fisheye", radial_coeffs=r)
 
     with use_backend("jax"):
         ref = _proj(means, quats, scales, opacities, viewmats, Ks, rad)
@@ -353,7 +354,7 @@ def test_lidar_ut_isect_and_eval3d_cute_vs_jax_parity_and_grads():
 
     # 2. Angular tiling intersection parity (including fixed max_isects under jit)
     with use_backend("jax"):
-        rad_ref, xy_ref, dep_ref, _, _ = fully_fused_projection_with_ut(
+        rad_ref, xy_ref, dep_ref, _, _ = project_3dgut(
             means,
             quats,
             scales,
@@ -365,14 +366,14 @@ def test_lidar_ut_isect_and_eval3d_cute_vs_jax_parity_and_grads():
             camera_model="lidar",
             lidar_coeffs=lidar,
         )
-        tpg_ref, isect_ids_ref, fids_ref = isect_tiles_lidar(lidar, xy_ref, rad_ref, dep_ref)
-        off_ref = isect_offset_encode(
+        tpg_ref, isect_ids_ref, fids_ref = intersect_tiles_lidar(lidar, xy_ref, rad_ref, dep_ref)
+        off_ref = encode_tile_offsets(
             isect_ids_ref, 1, lidar.tiling.n_bins_azimuth, lidar.tiling.n_bins_elevation
         )
 
     with use_backend("cute"):
-        tpg_cute, isect_ids_cute, fids_cute = isect_tiles_lidar(lidar, xy_ref, rad_ref, dep_ref)
-        off_cute = isect_offset_encode(
+        tpg_cute, isect_ids_cute, fids_cute = intersect_tiles_lidar(lidar, xy_ref, rad_ref, dep_ref)
+        off_cute = encode_tile_offsets(
             isect_ids_cute, 1, lidar.tiling.n_bins_azimuth, lidar.tiling.n_bins_elevation
         )
 
@@ -383,7 +384,7 @@ def test_lidar_ut_isect_and_eval3d_cute_vs_jax_parity_and_grads():
     # Fixed max_isects under @jax.jit
     @jax.jit
     def _jit_isect(xy, rad, dep):
-        return isect_tiles_lidar(lidar, xy, rad, dep, max_isects=2048)
+        return intersect_tiles_lidar(lidar, xy, rad, dep, max_isects=2048)
 
     with use_backend("cute"):
         tpg_jit, _ids_jit, fids_jit = _jit_isect(xy_ref, rad_ref, dep_ref)
@@ -395,7 +396,7 @@ def test_lidar_ut_isect_and_eval3d_cute_vs_jax_parity_and_grads():
     # 3. Eval3D LiDAR forward + backward (including SE(3) camera pose grads!)
     def _lidar_loss(m, q, s, col, op, b, rv, tr):
         vm = _make_se3_viewmat(rv, tr)[None]
-        rgb, alpha, last_id, cnt, norm = rasterize_to_pixels_eval3d_extra(
+        rgb, alpha, last_id, cnt, norm = rasterize_3dgut_extra(
             m,
             q,
             s,
@@ -479,7 +480,7 @@ def test_eval3d_tile8_aos_and_camera_ray_grads_parity(tile_size: int, cdim: int,
 
     cam_model = "fisheye" if mode == "fisheye" else "pinhole"
     with use_backend("cute"):
-        rad, xy, dep, _, _ = fully_fused_projection_with_ut(
+        rad, xy, dep, _, _ = project_3dgut(
             means,
             quats,
             scales,
@@ -491,8 +492,8 @@ def test_eval3d_tile8_aos_and_camera_ray_grads_parity(tile_size: int, cdim: int,
             camera_model=cam_model,
             radial_coeffs=rad_fish if mode == "fisheye" else None,
         )
-        _, isect_ids, fids = isect_tiles(xy, rad, dep, tile_size, tw, th)
-        offsets = isect_offset_encode(isect_ids, 2, tw, th)
+        _, isect_ids, fids = intersect_tiles(xy, rad, dep, tile_size, tw, th)
+        offsets = encode_tile_offsets(isect_ids, 2, tw, th)
 
     # Custom rays for custom_rays mode
     yy, xx = jnp.meshgrid(
@@ -513,7 +514,7 @@ def test_eval3d_tile8_aos_and_camera_ray_grads_parity(tile_size: int, cdim: int,
 
     def _loss(m, q, s, col, op, b, rvs, trs, k_mat, r_custom):
         vm = jnp.stack([_make_se3_viewmat(rvs[c], trs[c]) for c in range(2)], axis=0)[None]
-        rgb, alpha, last_id, cnt, norm = rasterize_to_pixels_eval3d_extra(
+        rgb, alpha, last_id, cnt, norm = rasterize_3dgut_extra(
             m,
             q,
             s,
@@ -597,11 +598,9 @@ def test_eval3d_camera_grads_finite_diff():
     vm0 = _make_se3_viewmat(rotvec, trans)[None, None]
 
     with use_backend("cute"):
-        rad, xy, dep, _, _ = fully_fused_projection_with_ut(
-            means, quats, scales, opacities, vm0, Ks, W, H
-        )
-        _, isect_ids, fids = isect_tiles(xy, rad, dep, 8, 2, 2)
-        offsets = isect_offset_encode(isect_ids, 1, 2, 2)
+        rad, xy, dep, _, _ = project_3dgut(means, quats, scales, opacities, vm0, Ks, W, H)
+        _, isect_ids, fids = intersect_tiles(xy, rad, dep, 8, 2, 2)
+        offsets = encode_tile_offsets(isect_ids, 1, 2, 2)
 
     w = jax.random.normal(jax.random.PRNGKey(78), (1, 1, H, W, 3), dtype=jnp.float32)
 
@@ -615,7 +614,7 @@ def test_eval3d_camera_grads_finite_diff():
             ],
             dtype=jnp.float32,
         )[None, None]
-        rgb, _, _, _, _ = rasterize_to_pixels_eval3d_extra(
+        rgb, _, _, _, _ = rasterize_3dgut_extra(
             means,
             quats,
             scales,

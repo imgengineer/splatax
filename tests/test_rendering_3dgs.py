@@ -12,27 +12,21 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from splatax import (
-    RendererConfig,
-    RendererConfig_MixedBatch,
-    RendererConfig_ParallelBatch,
-    accumulate,
-    accumulate_2dgs,
-    fully_fused_projection,
-    isect_offset_encode,
-    isect_tiles,
-    quat_scale_to_covar_preci,
-    rasterization,
-    rasterization_inria_wrapper,
-    rasterize_to_indices_in_range,
-    rasterize_to_pixels,
+from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+from splatax._src.ops.projection import (
+    project_3dgs,
     spherical_harmonics,
     spherical_harmonics_l0,
     spherical_harmonics_l1_plus,
-    world_to_cam,
 )
-from splatax._ops import accumulate_eval3d
-from splatax.training import BucketedSplats, pad_splats_to_bucket, unpad_grads_from_bucket
+from splatax._src.ops.queries import indices_in_range_3dgs
+from splatax._src.ops.rasterization import rasterize_3dgs
+from splatax._src.ops.transforms import quat_scale_to_covar_preci, world_to_cam
+from splatax._src.pure_jax.rasterize import accumulate
+from splatax._src.pure_jax.rasterize_2dgs import accumulate_2dgs
+from splatax._src.pure_jax.rasterize_eval3d import accumulate_eval3d
+from splatax._src.rendering.gaussians_3d import rasterization, rasterization_inria_wrapper
+from splatax.train import BucketedSplats, pad_splats_to_bucket, unpad_grads_from_bucket
 
 
 def _make_scene(N: int = 48, C: int = 2, sh_degree: int = 3, seed: int = 0):
@@ -189,14 +183,14 @@ def test_extra_signals_masks_and_inria_wrapper():
         4,
     )
 
-    # Tile masks on rasterize_to_pixels
-    radii, means2d, depths, conics, _ = fully_fused_projection(
+    # Tile masks on rasterize_3dgs
+    radii, means2d, depths, conics, _ = project_3dgs(
         means, None, quats, scales, viewmats, Ks, width, height, packed=False
     )
-    _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, 16, 2, 2)
-    isect_offsets = isect_offset_encode(isect_ids, 1, 2, 2)
+    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, 16, 2, 2)
+    isect_offsets = encode_tile_offsets(isect_ids, 1, 2, 2)
     masks = jnp.ones((1, 2, 2), dtype=jnp.bool_).at[0, 0, 0].set(False)
-    r_masked, _ = rasterize_to_pixels(
+    r_masked, _ = rasterize_3dgs(
         means2d,
         conics,
         jnp.ones((1, 24, 3), dtype=jnp.float32),
@@ -235,13 +229,13 @@ def test_primitives_accumulate_jit_and_bucketed_splats():
     mc, cc = world_to_cam(means, covars, viewmats)
     assert mc.shape == (1, 20, 3) and cc.shape == (1, 20, 3, 3)
 
-    # Accumulate helper via rasterize_to_indices_in_range
-    radii, means2d, depths, conics, _ = fully_fused_projection(
+    # Accumulate helper via indices_in_range_3dgs
+    radii, means2d, depths, conics, _ = project_3dgs(
         means, None, quats, scales, viewmats, Ks, width, height, packed=False
     )
-    _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, 16, 2, 2)
-    offsets = isect_offset_encode(isect_ids, 1, 2, 2)
-    g_ids, px_ids, im_ids = rasterize_to_indices_in_range(
+    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, 16, 2, 2)
+    offsets = encode_tile_offsets(isect_ids, 1, 2, 2)
+    g_ids, px_ids, im_ids = indices_in_range_3dgs(
         0,
         5,
         jnp.ones((1, height, width), dtype=jnp.float32),
@@ -271,14 +265,12 @@ def test_primitives_accumulate_jit_and_bucketed_splats():
     # Static max_isects under @jax.jit
     @jax.jit
     def jit_render(m, q, s, o, c):
-        r, m2d, d, cn, _ = fully_fused_projection(
-            m, None, q, s, viewmats, Ks, width, height, packed=False
-        )
+        r, m2d, d, cn, _ = project_3dgs(m, None, q, s, viewmats, Ks, width, height, packed=False)
         t_w = (width + 15) // 16
         t_h = (height + 15) // 16
-        _, isect_i, flat_i = isect_tiles(m2d, r, d, 16, t_w, t_h, max_isects=4096)
-        offs = isect_offset_encode(isect_i, 1, t_w, t_h)
-        return rasterize_to_pixels(m2d, cn, c[None], o[None], width, height, 16, offs, flat_i)
+        _, isect_i, flat_i = intersect_tiles(m2d, r, d, 16, t_w, t_h, max_isects=4096)
+        offs = encode_tile_offsets(isect_i, 1, t_w, t_h)
+        return rasterize_3dgs(m2d, cn, c[None], o[None], width, height, 16, offs, flat_i)
 
     out_rgb, out_a = jit_render(means, quats, scales, opacities, jnp.ones((20, 3)))
     assert out_rgb.shape == (1, height, width, 3) and jnp.all(jnp.isfinite(out_rgb))
@@ -291,13 +283,6 @@ def test_primitives_accumulate_jit_and_bucketed_splats():
     assert bucketed.n_active == 20
     unpacked = unpad_grads_from_bucket(bucketed.padded, bucketed.n_active)
     assert jnp.allclose(unpacked["means"], means)
-
-    # RendererConfig dataclasses
-    with pytest.raises(TypeError):
-        RendererConfig()
-    cfg_m = RendererConfig_MixedBatch()
-    cfg_p = RendererConfig_ParallelBatch()
-    assert isinstance(cfg_m, RendererConfig) and isinstance(cfg_p, RendererConfig)
 
 
 @pytest.mark.parametrize("kind", ["3dgs", "2dgs", "eval3d"])
@@ -351,7 +336,7 @@ def test_accumulate_long_lists(kind):
 def test_cute_3dgs_edge_case_parity(monkeypatch):
     import numpy as np
 
-    from splatax._ops import _rasterize_to_pixels as _rasterize_to_pixels_jax
+    from splatax._src.pure_jax.rasterize import _rasterize_to_pixels as _rasterize_to_pixels_jax
 
     monkeypatch.setenv("SPLATAX_BACKEND", "cute")
 
@@ -378,7 +363,7 @@ def test_cute_3dgs_edge_case_parity(monkeypatch):
         means, quats, scales, opacities, _, viewmats, Ks = _make_scene(
             N=64, C=C, sh_degree=0, seed=idx
         )
-        rad, means2d, depths, conics, _ = fully_fused_projection(
+        rad, means2d, depths, conics, _ = project_3dgs(
             means, None, quats, scales, viewmats, Ks, width, height, opacities=opacities
         )
         col = jax.random.uniform(
@@ -391,8 +376,8 @@ def test_cute_3dgs_edge_case_parity(monkeypatch):
             offsets = jnp.zeros((C, th, tw), dtype=jnp.int32)
             flatten_ids = jnp.zeros((0,), dtype=jnp.int32)
         else:
-            _, isect_ids, flatten_ids = isect_tiles(means2d, rad, depths, ts, tw, th)
-            offsets = isect_offset_encode(isect_ids, C, tw, th)
+            _, isect_ids, flatten_ids = intersect_tiles(means2d, rad, depths, ts, tw, th)
+            offsets = encode_tile_offsets(isect_ids, C, tw, th)
 
         bg = (
             jax.random.uniform(jax.random.key(200 + idx), (C, cdim), dtype=jnp.float32)
@@ -444,7 +429,7 @@ def test_cute_3dgs_edge_case_parity(monkeypatch):
             grads = jax.grad(loss_fn, argnums=argnums)(means2d, conics, col, opa_b, bg, carrier)
             return r, a, grads
 
-        rc, ac, gc = jax.jit(lambda: run_eval(rasterize_to_pixels))()
+        rc, ac, gc = jax.jit(lambda: run_eval(rasterize_3dgs))()
         rj, aj, gj = jax.jit(lambda: run_eval(_rasterize_to_pixels_jax))()
         assert _rel_l2(rc, rj) < 5e-5, f"case {idx} rgb rel_l2={_rel_l2(rc, rj)}"
         assert _rel_l2(ac, aj) < 5e-5, f"case {idx} alpha rel_l2={_rel_l2(ac, aj)}"

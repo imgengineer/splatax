@@ -18,24 +18,18 @@ import pytest
 from flax import nnx
 from PIL import Image
 
-from splatax import (
-    SelectiveAdam,
-    fully_fused_projection,
-    fully_fused_projection_2dgs,
-    isect_offset_encode,
-    isect_tiles,
-    rasterization,
-    rasterization_2dgs,
-    rasterize_to_indices_in_range,
-    rasterize_to_indices_in_range_2dgs,
-    selective_adam,
-)
-from splatax._ops import _cute_available, _pallas_available
-from splatax.contrib.dynamic import DeformationTable, DeformNetwork
+from splatax._src.backend import cute_available, pallas_available
+from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+from splatax._src.ops.projection import project_2dgs, project_3dgs
+from splatax._src.ops.queries import indices_in_range_2dgs, indices_in_range_3dgs
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax.densify import split as strategy_split
 from splatax.losses import fused_l1_ssim_loss, identity_distance
+from splatax.nn import DeformationTable, DeformNetwork
+from splatax.optim import SelectiveAdam, selective_adam
 from splatax.profile import main as profile_main, profiler, timeit
-from splatax.strategy.ops import split as strategy_split
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
 
 def _make_scene_tensors(B: int = 1, C: int = 2, N: int = 16, sh_degree: int = 2, seed: int = 0):
@@ -200,9 +194,9 @@ def test_profile_timeit_sync_and_cli_jit(monkeypatch, tmp_path):
 
 def _available_backends() -> list[str]:
     backends = ["jax"]
-    if _cute_available():
+    if cute_available():
         backends.append("cute")
-    if _pallas_available():
+    if pallas_available():
         backends.append("pallas")
     return backends
 
@@ -391,34 +385,32 @@ def test_rasterize_to_indices_in_range_ignores_neg1_sentinels():
     means, quats, scales, opacities, _, _, viewmats, Ks = _make_scene_tensors(
         B=1, C=1, N=8, sh_degree=0, seed=41
     )
-    radii, means2d, depths, conics, _ = fully_fused_projection(
+    radii, means2d, depths, conics, _ = project_3dgs(
         means, None, quats, scales, viewmats, Ks, 32, 32, packed=False
     )
-    _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, 16, 2, 2, sort=True)
-    offsets = isect_offset_encode(isect_ids, 1, 2, 2).reshape(1, 2, 2)
+    _, isect_ids, flatten_ids = intersect_tiles(means2d, radii, depths, 16, 2, 2, sort=True)
+    offsets = encode_tile_offsets(isect_ids, 1, 2, 2).reshape(1, 2, 2)
     padded_fids = jnp.concatenate([flatten_ids, jnp.full((8,), -1, dtype=jnp.int32)])
 
     trans = jnp.ones((1, 32, 32), dtype=jnp.float32)
-    g_ref, p_ref, i_ref = rasterize_to_indices_in_range(
+    g_ref, p_ref, i_ref = indices_in_range_3dgs(
         0, 4, trans, means2d, conics, opacities[None], 32, 32, 16, offsets, flatten_ids
     )
-    g_pad, p_pad, i_pad = rasterize_to_indices_in_range(
+    g_pad, p_pad, i_pad = indices_in_range_3dgs(
         0, 4, trans, means2d, conics, opacities[None], 32, 32, 16, offsets, padded_fids
     )
     np.testing.assert_array_equal(np.asarray(g_pad), np.asarray(g_ref))
     np.testing.assert_array_equal(np.asarray(p_pad), np.asarray(p_ref))
     np.testing.assert_array_equal(np.asarray(i_pad), np.asarray(i_ref))
 
-    r2, m2, d2, rt2, _ = fully_fused_projection_2dgs(
-        means, quats, scales, viewmats, Ks, 32, 32, packed=False
-    )
-    _, ids2, fids2 = isect_tiles(m2, r2, d2, 16, 2, 2, sort=True)
-    off2 = isect_offset_encode(ids2, 1, 2, 2).reshape(1, 2, 2)
+    r2, m2, d2, rt2, _ = project_2dgs(means, quats, scales, viewmats, Ks, 32, 32, packed=False)
+    _, ids2, fids2 = intersect_tiles(m2, r2, d2, 16, 2, 2, sort=True)
+    off2 = encode_tile_offsets(ids2, 1, 2, 2).reshape(1, 2, 2)
     padded_fids2 = jnp.concatenate([fids2, jnp.full((8,), -1, dtype=jnp.int32)])
-    g2_ref, p2_ref, i2_ref = rasterize_to_indices_in_range_2dgs(
+    g2_ref, p2_ref, i2_ref = indices_in_range_2dgs(
         0, 4, trans, m2, rt2, opacities[None], 32, 32, 16, off2, fids2
     )
-    g2_pad, p2_pad, i2_pad = rasterize_to_indices_in_range_2dgs(
+    g2_pad, p2_pad, i2_pad = indices_in_range_2dgs(
         0, 4, trans, m2, rt2, opacities[None], 32, 32, 16, off2, padded_fids2
     )
     np.testing.assert_array_equal(np.asarray(g2_pad), np.asarray(g2_ref))
@@ -583,13 +575,13 @@ def test_examples_colmap_loading_packed_and_ssim_layout(tmp_path):
 @pytest.mark.gpu
 @pytest.mark.cute
 def test_cute_backend_respects_float64_dtype(monkeypatch):
-    if not _cute_available():
+    if not cute_available():
         pytest.skip("CUDA/CUTLASS unavailable")
     monkeypatch.setenv("SPLATAX_BACKEND", "cute")
-    from splatax._ops import _use_cute
+    from splatax._src.backend import use_cute
 
-    assert _use_cute(jnp.float32) is True
-    assert _use_cute(jnp.float64) is False
-    assert _use_cute(jnp.float16) is False
+    assert use_cute(jnp.float32) is True
+    assert use_cute(jnp.float64) is False
+    assert use_cute(jnp.float16) is False
     # Make sure os import is used / env restored cleanly by monkeypatch
     assert os.environ["SPLATAX_BACKEND"] == "cute"

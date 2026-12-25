@@ -35,18 +35,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from splatax import (
-    fully_fused_projection,
-    fused_l1_ssim_loss,
-    isect_offset_encode,
-    isect_tiles,
-    rasterize_to_pixels,
-    spherical_harmonics,
-)
-from splatax._ops import _cute_available, _pallas_available
-from splatax.experimental.render import GaussianInferenceRenderer
-from splatax.scene import GaussianInferenceScene
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax._src.backend import cute_available, pallas_available
+from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+from splatax._src.ops.projection import project_3dgs, spherical_harmonics
+from splatax._src.ops.rasterization import rasterize_3dgs
+from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
+from splatax._src.scene.inference_scene import GaussianInferenceScene
+from splatax.losses import fused_l1_ssim_loss
+from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
 
 @contextlib.contextmanager
@@ -146,26 +142,26 @@ def bench_kernels(
             )
 
             # 2. 3DGS Rasterizer forward + backward
-            radii, m2d, depths, conics, _ = fully_fused_projection(
+            radii, m2d, depths, conics, _ = project_3dgs(
                 means, None, quats, scales, viewmat, K, W, H, packed=False
             )
-            _, isect_ids, flatten_ids = isect_tiles(
+            _, isect_ids, flatten_ids = intersect_tiles(
                 m2d, radii, depths, 16, (W + 15) // 16, (H + 15) // 16, packed=False
             )
-            offsets = isect_offset_encode(isect_ids, 1, (W + 15) // 16, (H + 15) // 16)
+            offsets = encode_tile_offsets(isect_ids, 1, (W + 15) // 16, (H + 15) // 16)
             cols = spherical_harmonics(3, means, viewmat, (sh0, shN))
             opas_c = opacities[None]
             jax.block_until_ready((offsets, flatten_ids, cols))
 
             @jax.jit
             def _rast_fwd(xy, con, c, o):
-                return rasterize_to_pixels(xy, con, c, o, W, H, 16, offsets, flatten_ids)
+                return rasterize_3dgs(xy, con, c, o, W, H, 16, offsets, flatten_ids)
 
             @jax.jit
             def _rast_fb(xy, con, c, o):
                 return jax.value_and_grad(
                     lambda a, b, col, op: jnp.sum(
-                        rasterize_to_pixels(a, b, col, op, W, H, 16, offsets, flatten_ids)[0]
+                        rasterize_3dgs(a, b, col, op, W, H, 16, offsets, flatten_ids)[0]
                     ),
                     argnums=(0, 1, 2, 3),
                 )(xy, con, c, o)
@@ -356,9 +352,9 @@ def run_benchmark(
         raise ValueError("warmup must be non-negative and iters must be positive")
     if backends is None:
         detected: list[str] = []
-        if _cute_available():
+        if cute_available():
             detected.append("cute")
-        if _pallas_available():
+        if pallas_available():
             detected.append("pallas")
         backends = detected or ["jax"]
 

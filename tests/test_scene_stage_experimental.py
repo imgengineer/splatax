@@ -11,15 +11,13 @@ import numpy as np
 import pytest
 from flax import nnx
 
-from splatax.experimental.render import (
-    GaussianInferenceRenderer,
-    RenderReturn,
-    rasterize_gaussian_inference_scene,
-    render_scene,
-)
-from splatax.rendering import rasterization
-from splatax.scene import GaussianInferenceScene, GaussianScene, SHCompressionMode
-from splatax.stage import Stage
+from splatax._src.rendering.inference import rasterize_gaussian_inference_scene
+from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
+from splatax._src.rendering.render_scene import render_scene
+from splatax._src.rendering.types import RenderReturn
+from splatax._src.scene.gaussian_scene import GaussianScene
+from splatax._src.scene.inference_scene import GaussianInferenceScene
+from splatax._src.scene.sh_compression import SHCompressionMode
 
 
 def _make_raw_splats(N: int = 20, sh_degree: int = 3, seed: int = 80):
@@ -85,30 +83,6 @@ def test_rejected_component_leaves_the_scene_unchanged():
         assert jax.tree.all(jax.tree.map(np.array_equal, before, scene.state_dict()))
         scene.put("fg", _make_raw_splats(3, seed=2))
         scene.validate()
-
-
-def test_stage_dispatches_render():
-    scene = GaussianScene.from_splats(_make_raw_splats(12, seed=3), id="main")
-    stage = Stage()
-
-    def my_render(*, splats, viewmats, Ks, width, height):
-        means = splats["means"].get_value()
-        quats = splats["quats"].get_value()
-        scales = jnp.exp(splats["scales"].get_value())
-        opas = jax.nn.sigmoid(splats["opacities"].get_value())
-        colors = jnp.concatenate([splats["sh0"].get_value(), splats["shN"].get_value()], axis=1)
-        return rasterization(
-            means, quats, scales, opas, colors, viewmats, Ks, width, height, sh_degree=3
-        )
-
-    stage.add_scene(scene, my_render)
-    assert stage.scene_ids() == ["main"]
-    assert stage.get_scene("main") is scene
-
-    vm = jnp.eye(4, dtype=jnp.float32)[None]
-    K = jnp.array([[[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]]], dtype=jnp.float32)
-    renders, alphas, _ = stage.render("main", viewmats=vm, Ks=K, width=32, height=32)
-    assert renders.shape == (1, 32, 32, 3) and alphas.shape == (1, 32, 32, 1)
 
 
 @pytest.mark.parametrize("sh_compression", ["none", "32b", "16b"])

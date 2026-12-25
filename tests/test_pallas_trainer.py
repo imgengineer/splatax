@@ -10,14 +10,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import splatax._ops as ops
+import splatax._src.ops as ops
 from _pallas_helpers import (
     _assert_trainer_state_close,
     _backend_env,
     _rel_l2,
     _run_trainer_multistep,
 )
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
 
 @pytest.mark.gpu
@@ -247,8 +247,8 @@ def test_trainer_multistep_modes_reg_and_mcmc(mode):
 @pytest.mark.pallas
 def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
     """Bucketed Trainer matches unbucketed and tail kernels never modify padded rows."""
-    from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
-    from splatax.pallas import selective_adam as adam
+    from splatax._src.cute._adam_tail import selective_adam_trainer_tail_cute
+    from splatax._src.pallas import selective_adam as adam
 
     rng = np.random.default_rng(303)
     n = 73
@@ -391,8 +391,8 @@ def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
 @pytest.mark.pallas
 def test_trainer_tail_uses_pre_update_means():
     """SH-N gradient reconstruction must read pre-update means even under large lr_means + jit donate."""
-    from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
-    from splatax.pallas.selective_adam import selective_adam_trainer_tail_pallas
+    from splatax._src.cute._adam_tail import selective_adam_trainer_tail_cute
+    from splatax._src.pallas._adam_tail import selective_adam_trainer_tail_pallas
 
     rng = np.random.default_rng(77)
     cap = 96
@@ -465,8 +465,8 @@ def test_trainer_tail_uses_pre_update_means():
 @pytest.mark.pallas
 def test_trainer_tail_dense_reg_pallas_matches_cute():
     """dense_scales / dense_opacities update invisible active rows (incl. all-invisible CTAs)."""
-    from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
-    from splatax.pallas.selective_adam import selective_adam_trainer_tail_pallas
+    from splatax._src.cute._adam_tail import selective_adam_trainer_tail_cute
+    from splatax._src.pallas._adam_tail import selective_adam_trainer_tail_pallas
 
     rng = np.random.default_rng(193)
     cap, n_active = 96, 80
@@ -607,8 +607,8 @@ def test_trainer_persistent_bucket_lazy_sync_and_mutation():
 @pytest.mark.pallas
 def test_trainer_tail_g_means_extra_parity():
     """g_means_extra fused addition matches pre-summed g_means across CuTe and Pallas tails."""
-    from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
-    from splatax.pallas.selective_adam import selective_adam_trainer_tail_pallas
+    from splatax._src.cute._adam_tail import selective_adam_trainer_tail_cute
+    from splatax._src.pallas._adam_tail import selective_adam_trainer_tail_pallas
 
     rng = np.random.default_rng(333)
     cap, n_act = 128, 91
@@ -657,8 +657,8 @@ def test_trainer_tail_g_means_extra_parity():
 @pytest.mark.parametrize("sh_degree", [0, 1, 2, 3, 4])
 def test_trainer_tail_sh_backward_matches_the_separate_kernel(sh_degree: int):
     """Check the deferred SH backward, with and without an upstream clamp derivative."""
-    from splatax.kernels.selective_adam import selective_adam_trainer_tail_cute
-    from splatax.pallas.selective_adam import selective_adam_trainer_tail_pallas
+    from splatax._src.cute._adam_tail import selective_adam_trainer_tail_cute
+    from splatax._src.pallas._adam_tail import selective_adam_trainer_tail_pallas
 
     rng = np.random.default_rng(4100 + sh_degree)
     cap, n_act = 200, 157

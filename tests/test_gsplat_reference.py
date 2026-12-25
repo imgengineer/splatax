@@ -13,15 +13,12 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env, _rel_l2
-from splatax import (
-    FThetaCameraDistortionParameters,
-    RollingShutterType,
-    rasterization,
-    rasterization_2dgs,
-)
-from splatax._ops import fully_fused_projection_with_ut
-from splatax.training._loss import LossConfig, image_loss
-from splatax.training._step_types import TrainBatch
+from splatax._src.cameras import FThetaCameraDistortionParameters, RollingShutterType
+from splatax._src.ops.projection import project_3dgut
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax.train._loss import LossConfig, image_loss
+from splatax.train._step_types import TrainBatch
 
 _REFERENCE = np.load(Path(__file__).parent / "data" / "reference_gsplat.npz")
 _PARAMS = ("means", "quats", "scales", "opacities", "colors")
@@ -142,7 +139,7 @@ def test_unscented_projection_matches_gsplat(backend, camera, model, kw):
     ref, want = _section("unscented"), _section(f"unscented/{camera}")
     kw = kw | {k: jnp.asarray(v) for k, v in want.items() if k not in ("radii", "means2d")}
     params = {k: jnp.asarray(ref[k]) for k in ("means", "quats", "scales", "viewmats", "Ks")}
-    radii, means2d, *_ = fully_fused_projection_with_ut(
+    radii, means2d, *_ = project_3dgut(
         **{**params, **kw}, opacities=None, width=48, height=40, camera_model=model
     )
     np.testing.assert_allclose(radii, want["radii"], atol=1, rtol=1e-2)

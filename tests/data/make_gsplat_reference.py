@@ -20,7 +20,7 @@ from gsplat import rasterization, rasterization_2dgs
 from gsplat.cuda._wrapper import (
     FThetaCameraDistortionParameters,
     RollingShutterType,
-    fully_fused_projection_with_ut,
+    project_3dgut,
 )
 
 WIDTH, HEIGHT, FOCAL = 48, 40, 45.0
@@ -148,7 +148,7 @@ def unscented(rng) -> dict:
             )
         # No opacities: gsplat would shrink the radii by the opacity compensation, unlike splatax.
         means, quats, scales = (t[k].detach() for k in ("means", "quats", "scales"))
-        radii, means2d, *_ = fully_fused_projection_with_ut(
+        radii, means2d, *_ = project_3dgut(
             means, quats, scales, None, t["viewmats"], width=WIDTH, height=HEIGHT, **kw
         )
         result |= {f"{name}/radii": radii, f"{name}/means2d": means2d}

@@ -12,88 +12,87 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import splatax._ops as ops
-import splatax._ops._backend as ops_backend
+import splatax._src.ops as ops
 from _pallas_helpers import (
     _backend_env,
     _make_scene,
     _rel_l2,
 )
-from splatax import (
-    UnscentedTransformParameters,
-    fused_l1_ssim_loss,
-    rasterization,
-)
-from splatax.experimental.render import GaussianInferenceRenderer
-from splatax.scene import GaussianInferenceScene, GaussianScene
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax._src import backend
+from splatax._src.cameras import UnscentedTransformParameters
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
+from splatax._src.scene.gaussian_scene import GaussianScene
+from splatax._src.scene.inference_scene import GaussianInferenceScene
+from splatax.losses import fused_l1_ssim_loss
+from splatax.train import TrainConfig, Trainer, create_splats_from_points
 
 
 def test_backend_dispatch_priority(monkeypatch):
     """Verify strict backend-level selection: Pallas Mosaic GPU (sm_90+) -> CuTe DSL -> JAX."""
     # Case 1: Both Pallas and CuTe available -> auto selects Pallas EXCLUSIVELY (no CuTe fallback)
-    monkeypatch.setattr(ops, "_pallas_available", lambda: True)
-    monkeypatch.setattr(ops, "_cute_available", lambda: True)
+    monkeypatch.setattr(backend, "pallas_available", lambda: True)
+    monkeypatch.setattr(backend, "cute_available", lambda: True)
     with _backend_env("auto"):
-        assert ops._use_pallas(jnp.float32) is True
-        assert ops._use_cute(jnp.float32) is False
-        assert ops._use_pallas(jnp.float64) is False
-        assert ops._use_cute(jnp.float64) is False
+        assert backend.use_pallas(jnp.float32) is True
+        assert backend.use_cute(jnp.float32) is False
+        assert backend.use_pallas(jnp.float64) is False
+        assert backend.use_cute(jnp.float64) is False
     with _backend_env("pallas"):
-        assert ops._use_pallas(jnp.float32) is True
-        assert ops._use_cute(jnp.float32) is False
-        assert ops._use_pallas(jnp.float64) is False
+        assert backend.use_pallas(jnp.float32) is True
+        assert backend.use_cute(jnp.float32) is False
+        assert backend.use_pallas(jnp.float64) is False
     with _backend_env("cute"):
-        assert ops._use_pallas(jnp.float32) is False
-        assert ops._use_cute(jnp.float32) is True
+        assert backend.use_pallas(jnp.float32) is False
+        assert backend.use_cute(jnp.float32) is True
     with _backend_env("jax"):
-        assert ops._use_pallas(jnp.float32) is False
-        assert ops._use_cute(jnp.float32) is False
+        assert backend.use_pallas(jnp.float32) is False
+        assert backend.use_cute(jnp.float32) is False
 
     # Case 2: Pallas unavailable (e.g. pre-Hopper GPU), CuTe available -> auto falls back to CuTe
-    monkeypatch.setattr(ops, "_pallas_available", lambda: False)
-    monkeypatch.setattr(ops, "_cute_available", lambda: True)
+    monkeypatch.setattr(backend, "pallas_available", lambda: False)
+    monkeypatch.setattr(backend, "cute_available", lambda: True)
     with _backend_env("auto"):
-        assert ops._use_pallas(jnp.float32) is False
-        assert ops._use_cute(jnp.float32) is True
+        assert backend.use_pallas(jnp.float32) is False
+        assert backend.use_cute(jnp.float32) is True
     with _backend_env("pallas"):
         with pytest.raises(RuntimeError, match="SPLATAX_BACKEND=pallas"):
-            ops._use_pallas(jnp.float32)
+            backend.use_pallas(jnp.float32)
 
     # Case 3: CuTe unavailable, Pallas available -> auto uses Pallas
-    monkeypatch.setattr(ops, "_pallas_available", lambda: True)
-    monkeypatch.setattr(ops, "_cute_available", lambda: False)
+    monkeypatch.setattr(backend, "pallas_available", lambda: True)
+    monkeypatch.setattr(backend, "cute_available", lambda: False)
     with _backend_env("auto"):
-        assert ops._use_pallas(jnp.float32) is True
-        assert ops._use_cute(jnp.float32) is False
+        assert backend.use_pallas(jnp.float32) is True
+        assert backend.use_cute(jnp.float32) is False
     with _backend_env("cute"):
         with pytest.raises(RuntimeError, match="SPLATAX_BACKEND=cute"):
-            ops._use_cute(jnp.float32)
+            backend.use_cute(jnp.float32)
 
     # Case 4: Neither Pallas nor CuTe available -> auto falls back to pure JAX
-    monkeypatch.setattr(ops, "_pallas_available", lambda: False)
-    monkeypatch.setattr(ops, "_cute_available", lambda: False)
+    monkeypatch.setattr(backend, "pallas_available", lambda: False)
+    monkeypatch.setattr(backend, "cute_available", lambda: False)
     monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
     with _backend_env("auto"), warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert ops._use_pallas(jnp.float32) is False
-        assert ops._use_cute(jnp.float32) is False
+        assert backend.use_pallas(jnp.float32) is False
+        assert backend.use_cute(jnp.float32) is False
     # On a GPU, that fallback is slow and only a missing package away from CuTe: say so, once.
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
-    ops_backend._warn_cute_missing.cache_clear()
+    backend._warn_cute_missing.cache_clear()
     with _backend_env("auto"), pytest.warns(RuntimeWarning, match="`cute` extra") as record:
-        assert ops._use_cute(jnp.float64) is False
+        assert backend.use_cute(jnp.float64) is False
         assert len(record) == 0
-        assert ops._use_cute(jnp.float32) is False
-        assert ops._use_cute(jnp.float32) is False
+        assert backend.use_cute(jnp.float32) is False
+        assert backend.use_cute(jnp.float32) is False
     assert len(record) == 1
 
     # Case 5: Invalid SPLATAX_BACKEND raises ValueError
     with _backend_env("unknown_backend"):
         with pytest.raises(ValueError, match="Unknown SPLATAX_BACKEND"):
-            ops._use_pallas(jnp.float32)
+            backend.use_pallas(jnp.float32)
         with pytest.raises(ValueError, match="Unknown SPLATAX_BACKEND"):
-            ops._use_cute(jnp.float32)
+            backend.use_cute(jnp.float32)
 
 
 def test_pallas_available_checks_compute_capability(monkeypatch):
@@ -105,23 +104,23 @@ def test_pallas_available_checks_compute_capability(monkeypatch):
 
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
     try:
-        ops._pallas_available.cache_clear()
+        backend.pallas_available.cache_clear()
         monkeypatch.setattr(jax, "devices", lambda backend=None: [_FakeDev("8.9")])
-        assert ops._pallas_available() is False
+        assert backend.pallas_available() is False
 
-        ops._pallas_available.cache_clear()
+        backend.pallas_available.cache_clear()
         monkeypatch.setattr(jax, "devices", lambda backend=None: [_FakeDev("8.0")])
-        assert ops._pallas_available() is False
+        assert backend.pallas_available() is False
 
-        ops._pallas_available.cache_clear()
+        backend.pallas_available.cache_clear()
         monkeypatch.setattr(jax, "devices", lambda backend=None: [_FakeDev("9.0")])
-        assert ops._pallas_available() is True
+        assert backend.pallas_available() is True
 
-        ops._pallas_available.cache_clear()
+        backend.pallas_available.cache_clear()
         monkeypatch.setattr(jax, "devices", lambda backend=None: [_FakeDev("12.0")])
-        assert ops._pallas_available() is True
+        assert backend.pallas_available() is True
     finally:
-        ops._pallas_available.cache_clear()
+        backend.pallas_available.cache_clear()
 
 
 @pytest.mark.gpu
@@ -129,16 +128,16 @@ def test_pallas_available_checks_compute_capability(monkeypatch):
 @pytest.mark.pallas
 def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
     """Under SPLATAX_BACKEND=auto, Pallas runs completely without CuTe on sm_90+, else CuTe."""
-    import splatax.kernels.inference_fused as cute_infer
-    import splatax.kernels.projection as cute_proj
-    import splatax.kernels.projection_ut as cute_ut
-    import splatax.kernels.rasterize as cute_rast
-    import splatax.kernels.sparse as cute_sparse
-    import splatax.pallas.inference_fused as pl_infer
-    import splatax.pallas.projection as pl_proj
-    import splatax.pallas.projection_ut as pl_ut
-    import splatax.pallas.rasterize as pl_rast
-    import splatax.pallas.sparse as pl_sparse
+    import splatax._src.cute._inference_proj as cute_infer
+    import splatax._src.cute._sparse_contrib as cute_sparse
+    import splatax._src.cute.projection as cute_proj
+    import splatax._src.cute.projection_ut as cute_ut
+    import splatax._src.cute.rasterize as cute_rast
+    import splatax._src.pallas._inference_proj as pl_infer
+    import splatax._src.pallas._sparse_contrib_dense as pl_sparse
+    import splatax._src.pallas.projection as pl_proj
+    import splatax._src.pallas.projection_ut as pl_ut
+    import splatax._src.pallas.rasterize as pl_rast
 
     means, quats, scales, opacities, coeffs, viewmats, Ks, bg = _make_scene(seed=7, n=96, c=1)
     width, height = 96, 80
@@ -239,7 +238,7 @@ def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
             backgrounds=bg,
         )
         # Non-pinhole (fisheye) general UT
-        ops.fully_fused_projection_with_ut(
+        ops.project_3dgut(
             means,
             quats,
             scales,
@@ -267,12 +266,12 @@ def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
             packed=False,
             tile_size=16,
         )
-        rad_q, m2d_q, dep_q, con_q, _ = ops.fully_fused_projection(
+        rad_q, m2d_q, dep_q, con_q, _ = ops.project_3dgs(
             means, None, quats, scales, viewmats, Ks, width, height
         )
-        _, isect_12, fids_12 = ops.isect_tiles(m2d_q, rad_q, dep_q, 12, 8, 7)
-        offs_12 = ops.isect_offset_encode(isect_12, 1, 8, 7)
-        ops.rasterize_to_pixels(
+        _, isect_12, fids_12 = ops.intersect_tiles(m2d_q, rad_q, dep_q, 12, 8, 7)
+        offs_12 = ops.encode_tile_offsets(isect_12, 1, 8, 7)
+        ops.rasterize_3dgs(
             m2d_q,
             con_q,
             jnp.broadcast_to(feats32, (1, 96, 32)),
@@ -283,9 +282,9 @@ def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
             offs_12,
             fids_12,
         )
-        _, isect_q, fids_q = ops.isect_tiles(m2d_q, rad_q, dep_q, 16, 6, 5)
-        offs_q = ops.isect_offset_encode(isect_q, 1, 6, 5)
-        ops.rasterize_num_contributing_gaussians(
+        _, isect_q, fids_q = ops.intersect_tiles(m2d_q, rad_q, dep_q, 16, 6, 5)
+        offs_q = ops.encode_tile_offsets(isect_q, 1, 6, 5)
+        ops.count_contributing_gaussians(
             m2d_q, con_q, jnp.broadcast_to(opacities, (1, 96)), width, height, 16, offs_q, fids_q
         )
         # Fused inference renderer
@@ -316,7 +315,7 @@ def test_auto_priority_pallas_to_cute_end_to_end(monkeypatch):
 
     # 2. Pallas unavailable (e.g. pre-Hopper GPU) -> auto falls back cleanly & completely to CuTe
     pallas_before = sum(v for k, v in called.items() if k.startswith("pallas_"))
-    monkeypatch.setattr(ops, "_pallas_available", lambda: False)
+    monkeypatch.setattr(backend, "pallas_available", lambda: False)
     with _backend_env("auto"):
         (_l2, (r2, a2)), _ = jax.value_and_grad(_run, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
             means, quats, scales, opacities, coeffs, viewmats
@@ -415,9 +414,9 @@ def test_pallas_inference_renderer(sh_compression):
 @pytest.mark.pallas
 def test_pallas_fused_loss_shapes_and_uint8(monkeypatch):
     """Single-pass 2D SMEM Pallas L1+SSIM matches CuTe and pure JAX for float32/uint8 targets."""
-    from splatax.kernels.fused_loss import fused_loss_and_grad as fused_loss_cute
+    from splatax._src.cute.fused_loss import fused_loss_and_grad as fused_loss_cute
+    from splatax._src.pallas.fused_loss import fused_loss_and_grad_pallas
     from splatax.losses import fused_l1_ssim_loss
-    from splatax.pallas.fused_loss import fused_loss_and_grad_pallas
 
     rng = np.random.default_rng(702)
     for height, width in ((17, 23), (64, 80), (128, 160)):

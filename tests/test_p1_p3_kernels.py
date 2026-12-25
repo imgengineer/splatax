@@ -13,38 +13,36 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import splatax.experimental.render.functional.gaussian_inference as gi_mod
-from splatax import (
-    build_sparse_tile_layout,
-    fully_fused_projection,
-    fully_fused_projection_2dgs,
-    isect_offset_encode,
-    isect_tiles,
-    isect_tiles_sparse,
-    rasterization,
-    rasterization_2dgs,
-    rasterize_contributing_gaussian_ids,
-    rasterize_contributing_gaussian_ids_sparse,
-    rasterize_num_contributing_gaussians,
-    rasterize_num_contributing_gaussians_sparse,
-    rasterize_to_indices_in_range,
-    rasterize_to_indices_in_range_2dgs,
-    rasterize_to_pixels_sparse,
-    rasterize_top_contributing_gaussian_ids,
-    rasterize_top_contributing_gaussian_ids_sparse,
-    spherical_harmonics,
+import splatax._src.rendering.inference as gi_mod
+from splatax._src.backend import cute_available
+from splatax._src.ops.intersection import (
+    encode_tile_offsets,
+    intersect_tiles,
+    intersect_tiles_sparse,
+    sparse_tile_layout,
 )
-from splatax._ops import _cute_available
-from splatax.experimental.render import (
-    GaussianInferenceRenderer,
-    rasterize_gaussian_inference_scene,
+from splatax._src.ops.projection import project_2dgs, project_3dgs, spherical_harmonics
+from splatax._src.ops.queries import (
+    contributing_gaussian_ids,
+    contributing_gaussian_ids_sparse,
+    count_contributing_gaussians,
+    count_contributing_gaussians_sparse,
+    indices_in_range_2dgs,
+    indices_in_range_3dgs,
+    top_contributing_gaussian_ids,
+    top_contributing_gaussian_ids_sparse,
 )
-from splatax.scene import GaussianInferenceScene
+from splatax._src.ops.rasterization import rasterize_3dgs_sparse
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax._src.rendering.inference import rasterize_gaussian_inference_scene
+from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
+from splatax._src.scene.inference_scene import GaussianInferenceScene
 
 pytestmark = [
     pytest.mark.gpu,
     pytest.mark.cute,
-    pytest.mark.skipif(not _cute_available(), reason="CuTe GPU backend required"),
+    pytest.mark.skipif(not cute_available(), reason="CuTe GPU backend required"),
 ]
 
 
@@ -94,7 +92,7 @@ def test_packed_projection_3dgs_cute_parity(B: int, C: int, camera_model: str, u
         covars = jnp.einsum("...ij,...kj->...ik", a, a) + 0.01 * jnp.eye(3, dtype=jnp.float32)
 
     def _loss(m, q, s, cov, v):
-        b_i, c_i, g_i, ind, r, m2d, d, con, comp = fully_fused_projection(
+        b_i, c_i, g_i, ind, r, m2d, d, con, comp = project_3dgs(
             m,
             cov if use_covars else None,
             None if use_covars else q,
@@ -141,9 +139,7 @@ def test_packed_projection_2dgs_and_e2e_rasterization_cute_parity(B: int, C: int
     colors = jax.random.uniform(jax.random.PRNGKey(203), (B, 30, 4, 3), dtype=jnp.float32)
 
     def _loss_proj(m, q, s, v):
-        b_i, c_i, g_i, ind, r, m2d, d, rt, nor = fully_fused_projection_2dgs(
-            m, q, s, v, Ks, W, H, packed=True
-        )
+        b_i, c_i, g_i, ind, r, m2d, d, rt, nor = project_2dgs(m, q, s, v, Ks, W, H, packed=True)
         val = jnp.sum(m2d**2) * 1e-3 + jnp.sum(d**2) + jnp.sum(rt**2) * 1e-3 + jnp.sum(nor**2)
         return val, (b_i, c_i, g_i, ind, r, m2d, d, rt, nor)
 
@@ -250,28 +246,26 @@ def test_sparse_and_contributing_ids_and_indices_cute_vs_jax_parity():
     masks = jnp.ones((2, th, tw), dtype=jnp.bool_).at[1, 0, 0].set(False)
 
     with use_backend("cute"):
-        rad, m2d, dep, con, _ = fully_fused_projection(
-            means, None, quats, scales, vm, Ks, W, H, packed=False
-        )
-        _, isect_ids, fids = isect_tiles(m2d, rad, dep, ts, tw, th)
-        offsets = isect_offset_encode(isect_ids, 2, tw, th)
+        rad, m2d, dep, con, _ = project_3dgs(means, None, quats, scales, vm, Ks, W, H, packed=False)
+        _, isect_ids, fids = intersect_tiles(m2d, rad, dep, ts, tw, th)
+        offsets = encode_tile_offsets(isect_ids, 2, tw, th)
 
     opas_2 = jnp.broadcast_to(opas[None], (2, 40))
     pixels = jnp.array([[2, 3], [10, 12], [18, 22], [30, 40], [5, 7], [25, 35]], dtype=jnp.int32)
     img_ids = jnp.array([0, 0, 0, 1, 1, 1], dtype=jnp.int32)
-    active, tmask, tpm, tpc, pmap = build_sparse_tile_layout(pixels, img_ids, 2, ts, tw, th)
+    active, tmask, tpm, tpc, pmap = sparse_tile_layout(pixels, img_ids, 2, ts, tw, th)
 
-    # 1. isect_tiles_sparse
+    # 1. intersect_tiles_sparse
     with use_backend("jax"):
-        off_j, fids_j = isect_tiles_sparse(m2d, rad, dep, tmask, active, 2, ts, tw, th)
+        off_j, fids_j = intersect_tiles_sparse(m2d, rad, dep, tmask, active, 2, ts, tw, th)
     with use_backend("cute"):
-        off_c, fids_c = isect_tiles_sparse(m2d, rad, dep, tmask, active, 2, ts, tw, th)
+        off_c, fids_c = intersect_tiles_sparse(m2d, rad, dep, tmask, active, 2, ts, tw, th)
     np.testing.assert_array_equal(np.asarray(off_c), np.asarray(off_j))
     np.testing.assert_array_equal(np.asarray(fids_c), np.asarray(fids_j))
 
-    # 2. rasterize_to_pixels_sparse fwd + bwd (with backgrounds & masks)
+    # 2. rasterize_3dgs_sparse fwd + bwd (with backgrounds & masks)
     def _sp_loss(m2, cn, cl, op, b):
-        rgb, alp = rasterize_to_pixels_sparse(
+        rgb, alp = rasterize_3dgs_sparse(
             m2,
             cn,
             cl,
@@ -308,41 +302,29 @@ def test_sparse_and_contributing_ids_and_indices_cute_vs_jax_parity():
 
     # 3. Dense & sparse contributing Gaussian queries (num, all-ids, top-k)
     with use_backend("jax"):
-        num_dj, alp_dj = rasterize_num_contributing_gaussians(
-            m2d, con, opas_2, W, H, ts, offsets, fids
-        )
-        ids_dj, w_dj = rasterize_contributing_gaussian_ids(
-            m2d, con, opas_2, W, H, ts, offsets, fids, num_dj
-        )
-        top_dj, tw_dj = rasterize_top_contributing_gaussian_ids(
-            m2d, con, opas_2, W, H, ts, offsets, fids, 4
-        )
-        num_sj, alp_sj = rasterize_num_contributing_gaussians_sparse(
+        num_dj, alp_dj = count_contributing_gaussians(m2d, con, opas_2, W, H, ts, offsets, fids)
+        ids_dj, w_dj = contributing_gaussian_ids(m2d, con, opas_2, W, H, ts, offsets, fids, num_dj)
+        top_dj, tw_dj = top_contributing_gaussian_ids(m2d, con, opas_2, W, H, ts, offsets, fids, 4)
+        num_sj, alp_sj = count_contributing_gaussians_sparse(
             m2d, con, opas_2, active, off_j, fids_j, tpm, tpc, pmap, W, H, ts, tw, th
         )
-        ids_sj, w_sj = rasterize_contributing_gaussian_ids_sparse(
+        ids_sj, w_sj = contributing_gaussian_ids_sparse(
             m2d, con, opas_2, active, off_j, fids_j, tpm, tpc, pmap, num_sj, W, H, ts, tw, th
         )
-        top_sj, tw_sj = rasterize_top_contributing_gaussian_ids_sparse(
+        top_sj, tw_sj = top_contributing_gaussian_ids_sparse(
             m2d, con, opas_2, active, off_j, fids_j, tpm, tpc, pmap, 4, W, H, ts, tw, th
         )
     with use_backend("cute"):
-        num_dc, alp_dc = rasterize_num_contributing_gaussians(
-            m2d, con, opas_2, W, H, ts, offsets, fids
-        )
-        ids_dc, w_dc = rasterize_contributing_gaussian_ids(
-            m2d, con, opas_2, W, H, ts, offsets, fids, num_dc
-        )
-        top_dc, tw_dc = rasterize_top_contributing_gaussian_ids(
-            m2d, con, opas_2, W, H, ts, offsets, fids, 4
-        )
-        num_sc, alp_sc = rasterize_num_contributing_gaussians_sparse(
+        num_dc, alp_dc = count_contributing_gaussians(m2d, con, opas_2, W, H, ts, offsets, fids)
+        ids_dc, w_dc = contributing_gaussian_ids(m2d, con, opas_2, W, H, ts, offsets, fids, num_dc)
+        top_dc, tw_dc = top_contributing_gaussian_ids(m2d, con, opas_2, W, H, ts, offsets, fids, 4)
+        num_sc, alp_sc = count_contributing_gaussians_sparse(
             m2d, con, opas_2, active, off_c, fids_c, tpm, tpc, pmap, W, H, ts, tw, th
         )
-        ids_sc, w_sc = rasterize_contributing_gaussian_ids_sparse(
+        ids_sc, w_sc = contributing_gaussian_ids_sparse(
             m2d, con, opas_2, active, off_c, fids_c, tpm, tpc, pmap, num_sc, W, H, ts, tw, th
         )
-        top_sc, tw_sc = rasterize_top_contributing_gaussian_ids_sparse(
+        top_sc, tw_sc = top_contributing_gaussian_ids_sparse(
             m2d, con, opas_2, active, off_c, fids_c, tpm, tpc, pmap, 4, W, H, ts, tw, th
         )
 
@@ -360,31 +342,27 @@ def test_sparse_and_contributing_ids_and_indices_cute_vs_jax_parity():
     np.testing.assert_array_equal(np.asarray(top_sc), np.asarray(top_sj))
     np.testing.assert_allclose(np.asarray(tw_sc), np.asarray(tw_sj), atol=2e-4)
 
-    # 4. rasterize_to_indices_in_range (3DGS & 2DGS)
+    # 4. indices_in_range_3dgs (3DGS & 2DGS)
     trans = jnp.ones((2, H, W), dtype=jnp.float32)
     with use_backend("jax"):
-        g3j, p3j, i3j = rasterize_to_indices_in_range(
+        g3j, p3j, i3j = indices_in_range_3dgs(
             0, 1, trans, m2d, con, opas_2, W, H, ts, offsets, fids
         )
     with use_backend("cute"):
-        g3c, p3c, i3c = rasterize_to_indices_in_range(
+        g3c, p3c, i3c = indices_in_range_3dgs(
             0, 1, trans, m2d, con, opas_2, W, H, ts, offsets, fids
         )
     np.testing.assert_array_equal(np.asarray(g3c), np.asarray(g3j))
     np.testing.assert_array_equal(np.asarray(p3c), np.asarray(p3j))
     np.testing.assert_array_equal(np.asarray(i3c), np.asarray(i3j))
 
-    rad2, m2d2, dep2, rt2, _ = fully_fused_projection_2dgs(means, quats, scales, vm, Ks, W, H)
-    _, ids2, fids2 = isect_tiles(m2d2, rad2, dep2, ts, tw, th)
-    off2 = isect_offset_encode(ids2, 2, tw, th)
+    rad2, m2d2, dep2, rt2, _ = project_2dgs(means, quats, scales, vm, Ks, W, H)
+    _, ids2, fids2 = intersect_tiles(m2d2, rad2, dep2, ts, tw, th)
+    off2 = encode_tile_offsets(ids2, 2, tw, th)
     with use_backend("jax"):
-        g2j, p2j, i2j = rasterize_to_indices_in_range_2dgs(
-            0, 1, trans, m2d2, rt2, opas_2, W, H, ts, off2, fids2
-        )
+        g2j, p2j, i2j = indices_in_range_2dgs(0, 1, trans, m2d2, rt2, opas_2, W, H, ts, off2, fids2)
     with use_backend("cute"):
-        g2c, p2c, i2c = rasterize_to_indices_in_range_2dgs(
-            0, 1, trans, m2d2, rt2, opas_2, W, H, ts, off2, fids2
-        )
+        g2c, p2c, i2c = indices_in_range_2dgs(0, 1, trans, m2d2, rt2, opas_2, W, H, ts, off2, fids2)
     np.testing.assert_array_equal(np.asarray(g2c), np.asarray(g2j))
     np.testing.assert_array_equal(np.asarray(p2c), np.asarray(p2j))
     np.testing.assert_array_equal(np.asarray(i2c), np.asarray(i2j))

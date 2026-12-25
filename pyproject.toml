@@ -1,10 +1,10 @@
 [project]
 name = "splatax"
 version = "0.1.10"
-description = "Differentiable Gaussian Splatting in JAX and Flax NNX with Pallas Mosaic GPU and CuTe DSL kernels and a gsplat-compatible API (2DGS, 3DGS, 3DGUT, 4DGS, LiDAR)"
+description = "Differentiable Gaussian Splatting in JAX with Pallas Mosaic GPU and CuTe DSL kernels (2DGS, 3DGS, 3DGUT, 4DGS, LiDAR)"
 readme = "README_EN.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "src/splatax/kernels/LICENSE.*"]
+license-files = ["LICENSE", "src/splatax/_src/cute/LICENSE.*"]
 requires-python = ">=3.12"
 authors = [
     { name = "ImgEngineer", email = "214266631+imgengineer@users.noreply.github.com" },
@@ -75,7 +75,7 @@ ncore = [
 ]
 
 [project.scripts]
-splatax-train = "splatax.training.trainer:main"
+splatax-train = "splatax.train:main"
 splatax-view = "splatax.viewer:main"
 splatax-profile = "splatax.profile:main"
 
@@ -164,8 +164,8 @@ exclude_also = ["@cute\\.(kernel|jit)", "@dsl_user_op"]
 python_version = "3.12"
 ignore_missing_imports = true
 follow_imports = "silent"
-exclude = ["^src/splatax/(pallas|kernels)/"]
+exclude = ["^src/splatax/_src/(pallas|cute)/"]
 
 [[tool.mypy.overrides]]
-module = ["splatax.pallas.*", "splatax.kernels.*"]
+module = ["splatax._src.pallas.*", "splatax._src.cute.*"]
 ignore_errors = true

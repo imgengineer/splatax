@@ -21,8 +21,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .trace import trace_range
-
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 #: Accumulated wall-clock time in seconds for each :class:`~splatax.profile.timeit` name. Only
@@ -187,7 +185,8 @@ class ProfileWorkload:
 
 def main(argv: list[str] | None = None) -> None:
     """Standalone replay profiler CLI matching `python -m gsplat.profile`."""
-    from .rendering import rasterization, rasterization_2dgs
+    from ._src.rendering.gaussians_2d import rasterization_2dgs
+    from ._src.rendering.gaussians_3d import rasterization
 
     parser = argparse.ArgumentParser(description="Replay captured splatax/gsplat workloads.")
     parser.add_argument("--input", type=Path, required=True)
@@ -249,7 +248,7 @@ def main(argv: list[str] | None = None) -> None:
 
     start = perf_counter()
     for i in range(args.iterations):
-        with trace_range("iteration", payload=i):
+        with jax.profiler.StepTraceAnnotation("iteration", step_num=i):
             jax.block_until_ready(run_fn(array_inputs))
     elapsed = (perf_counter() - start) * 1000.0 / max(args.iterations, 1)
     print(

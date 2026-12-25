@@ -15,12 +15,14 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from splatax import data as sdata
-from splatax.experimental import GaussianInferenceRenderer, RenderReturn
-from splatax.experimental.render.functional import gaussian_inference as gi_fn
-from splatax.scene import GaussianInferenceScene, GaussianScene
-from splatax.scene.functional.gaussian_inference import pack_gaussian_inference_scene
-from splatax.scene.sh_compression import SHCompressionMode
+from splatax._src.rendering import inference as gi_fn
+from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
+from splatax._src.rendering.types import RenderReturn
+from splatax._src.scene.gaussian_scene import GaussianScene
+from splatax._src.scene.inference_scene import GaussianInferenceScene
+from splatax._src.scene.packing import pack_gaussian_inference_scene
+from splatax._src.scene.sh_compression import SHCompressionMode
+from splatax.data import _loading as sdata
 
 
 def _act_tensors(n: int = 3, sh_degree: int = 0):
@@ -229,7 +231,7 @@ def test_pack_and_gaussian_inference_scene_paths():
         GaussianInferenceScene.from_gaussian_tensors(
             m, q, jnp.full_like(s, 1e5), o, c0, 0, "none", id="clamp"
         )
-    from splatax.scene.components.gaussian_inference_scene import _check_fp16_range
+    from splatax._src.scene.inference_scene import _check_fp16_range
 
     warns: list = []
     _check_fp16_range(jnp.array([jnp.inf, jnp.nan]), "x", 65504.0, warns)
@@ -366,22 +368,23 @@ def test_experimental_inference_functional_and_renderer(monkeypatch):
             jnp.ones((1, 3, 3), jnp.float32),
         )
 
-    fake_p = types.ModuleType("splatax.pallas.inference_fused")
+    fake_p = types.ModuleType("splatax._src.pallas.inference_fused")
     fake_p.infer_proj_sh_pallas = fake_proj_sh
     fake_p.infer_rasterize_macro16_pallas = lambda *a, **kw: jnp.zeros((1, 8, 8, 4), jnp.float16)
     fake_p.infer_rasterize_rgbt_f16_pallas = lambda *a, **kw: jnp.zeros((1, 8, 8, 4), jnp.float16)
-    fake_c = types.ModuleType("splatax.kernels.inference_fused")
+    fake_c = types.ModuleType("splatax._src.cute.inference_fused")
     fake_c.infer_proj_sh_cute = fake_proj_sh
     fake_c.infer_rasterize_macro16_cute = lambda *a, **kw: jnp.zeros((1, 8, 8, 4), jnp.float16)
     fake_c.infer_rasterize_rgbt_f16_cute = lambda *a, **kw: jnp.zeros((1, 8, 8, 4), jnp.float16)
-    fake_c_isect = types.ModuleType("splatax.kernels.isect")
+    fake_c_isect = types.ModuleType("splatax._src.cute.isect")
     fake_c_isect.should_use_inline_meta_3dgs_cute = lambda *a, **kw: False
-    monkeypatch.setitem(sys.modules, "splatax.pallas.inference_fused", fake_p)
-    monkeypatch.setitem(sys.modules, "splatax.kernels.inference_fused", fake_c)
-    monkeypatch.setitem(sys.modules, "splatax.kernels.isect", fake_c_isect)
+    for module in ("inference_fused", "_inference_proj"):
+        monkeypatch.setitem(sys.modules, f"splatax._src.pallas.{module}", fake_p)
+        monkeypatch.setitem(sys.modules, f"splatax._src.cute.{module}", fake_c)
+    monkeypatch.setitem(sys.modules, "splatax._src.cute.isect", fake_c_isect)
     monkeypatch.setattr(
         gi_fn,
-        "isect_tiles",
+        "intersect_tiles",
         lambda *a, **kw: (
             None,
             jnp.zeros((1,), jnp.int32),
@@ -392,11 +395,11 @@ def test_experimental_inference_functional_and_renderer(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        gi_fn, "isect_offset_encode", lambda *a, **kw: jnp.zeros((1, 1, 1), jnp.int32)
+        gi_fn, "encode_tile_offsets", lambda *a, **kw: jnp.zeros((1, 1, 1), jnp.int32)
     )
     monkeypatch.setattr(
         gi_fn,
-        "rasterize_to_pixels",
+        "rasterize_3dgs",
         lambda *a, **kw: (jnp.zeros((1, 8, 8, 3)), jnp.zeros((1, 8, 8, 1))),
     )
     r8, _, _ = gi_fn._infer_gpu_pipeline(
@@ -577,13 +580,14 @@ def test_data_helpers_and_simulated_pinned_transfer(tmp_path, monkeypatch):
 
 
 def test_sensors_cameras_functional_extras():
-    from splatax.sensors.functional import cameras as scam
-    from splatax.sensors.models.cameras.types import (
+    from splatax.sensors import (
+        DynamicPose,
         NoExternalDistortion,
         OpenCVPinholeProjection,
+        Pose,
         ShutterType,
+        _cameras as scam,
     )
-    from splatax.sensors.models.common.pose import DynamicPose, Pose
 
     pts2 = jnp.array([[1.0, 2.0], [3.0, 4.0]], dtype=jnp.float32)
     for st in (

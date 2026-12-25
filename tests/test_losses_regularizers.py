@@ -9,10 +9,14 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from splatax import (
+from splatax.losses import (
     FusedGaussianLosses,
+    LinearLambdaScheduler,
+    compute_tv_loss_targeted,
+    create_invisible_mask,
     create_ssim_window,
     depth_l1_loss,
+    dilate_mask,
     fused_l1_ssim_loss,
     gaussian_density_reg,
     gaussian_scale_reg,
@@ -29,12 +33,6 @@ from splatax import (
     ssim_loss,
     torch_ssim_loss,
     total_variation_loss,
-)
-from splatax.losses import LinearLambdaScheduler
-from splatax.regularizers import (
-    compute_tv_loss_targeted,
-    create_invisible_mask,
-    dilate_mask,
 )
 
 

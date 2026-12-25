@@ -17,9 +17,8 @@ import pytest
 from flax import nnx
 from PIL import Image
 
-from splatax.data import Frame
-from splatax.io_manager import load_colmap_images
-from splatax.training import load_checkpoint
+from splatax.data import Frame, load_colmap_images
+from splatax.train import load_checkpoint
 
 _EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 if str(_EXAMPLES_DIR) not in sys.path:

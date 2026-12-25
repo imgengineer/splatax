@@ -11,31 +11,16 @@ import numpy as np
 import pytest
 from flax import nnx
 
-from splatax import (
-    PngCompression,
-    color_correct_affine,
-    color_correct_quadratic,
-    export_splats,
-    load_ply_to_splats,
-)
-from splatax.contrib.dynamic import (
-    DeformationTable,
-    DeformNetwork,
-    DynamicStrategy,
-    HexPlaneField,
-    hexplane_regularization,
-)
-from splatax.init_utils import knn_scale_init, multi_frame_depth_unprojection
-from splatax.optimizers import SelectiveAdam
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
-from splatax.utils import (
-    depth_to_normal,
-    depth_to_points,
-    get_projection_matrix,
-    inverse_log_transform,
-    log_transform,
-    normalized_quat_to_rotmat,
-)
+from splatax._src.numerics import _quat_to_rotmat
+from splatax._src.ops.depth import depth_to_normal, depth_to_points
+from splatax.data import knn_scale_init, multi_frame_depth_unprojection
+from splatax.densify import DynamicStrategy
+from splatax.io import PngCompression, export_splats, load_ply_to_splats
+from splatax.io._png import _inverse_log_transform, _log_transform
+from splatax.metrics import color_correct_affine, color_correct_quadratic
+from splatax.nn import DeformationTable, DeformNetwork, HexPlaneField, hexplane_regularization
+from splatax.optim import SelectiveAdam
+from splatax.train import TrainConfig, Trainer, create_splats_from_points
 from splatax.viewer import SplatViewRenderer, initial_view, view_camera
 
 
@@ -109,17 +94,15 @@ def test_color_correct_init_utils_and_utils():
 
     # log_transform roundtrip
     x = jnp.array([-10.0, -0.5, 0.0, 0.5, 10.0], dtype=jnp.float32)
-    assert jnp.allclose(inverse_log_transform(log_transform(x)), x, atol=1e-5)
+    assert jnp.allclose(_inverse_log_transform(_log_transform(x)), x, atol=1e-5)
 
-    # depth_to_points & depth_to_normal & projection matrix
+    # depth_to_points & depth_to_normal
     K = jnp.array([[32.0, 0.0, 8.0], [0.0, 32.0, 8.0], [0.0, 0.0, 1.0]], dtype=jnp.float32)
     c2w = jnp.eye(4, dtype=jnp.float32)
     depths = jnp.ones((16, 16, 1), dtype=jnp.float32) * 2.0
     pts = depth_to_points(depths, c2w, K)
     normals = depth_to_normal(depths, c2w, K)
     assert pts.shape == (16, 16, 3) and normals.shape == (16, 16, 3)
-    P = get_projection_matrix(0.1, 100.0, 1.0, 1.0)
-    assert P.shape == (4, 4)
 
     # init_utils
     log_dists = knn_scale_init(pts.reshape(-1, 3), k=3)
@@ -139,7 +122,7 @@ def test_color_correct_init_utils_and_utils():
 
     # normalized_quat_to_rotmat
     q = jnp.array([[1.0, 0.0, 0.0, 0.0]], dtype=jnp.float32)
-    assert jnp.allclose(normalized_quat_to_rotmat(q)[0], jnp.eye(3), atol=1e-6)
+    assert jnp.allclose(_quat_to_rotmat(q)[0], jnp.eye(3), atol=1e-6)
 
 
 def test_contrib_dynamic_4dgs():

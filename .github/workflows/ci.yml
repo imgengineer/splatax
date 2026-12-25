@@ -95,7 +95,7 @@ jobs:
             echo
             echo "Coverage of \`splatax\` (statements and branches combined): **$(uv run --no-sync coverage report --format=total)%**"
             echo
-            echo "The GPU kernels in \`splatax.pallas\` and \`splatax.kernels\` do not run on this CPU runner; the README reports the full-suite coverage measured on a GPU."
+            echo "The GPU kernels in \`splatax._src.pallas\` and \`splatax._src.cute\` do not run on this CPU runner; the README reports the full-suite coverage measured on a GPU."
             echo
             echo "<details><summary>Per-file report</summary>"
             echo
@@ -132,7 +132,7 @@ jobs:
           with tarfile.open(sdists[0], "r:gz") as tf:
               names = tf.getnames()
           rel = [n.split("/", 1)[1] for n in names if "/" in n]
-          for req in ("LICENSE", "src/splatax/kernels/LICENSE.fused_ssim"):
+          for req in ("LICENSE", "src/splatax/_src/cute/LICENSE.fused_ssim"):
               assert req in rel, f"Missing {req} in {sdists[0]}"
           bad = [
               n for n in names

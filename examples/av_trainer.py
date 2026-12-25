@@ -41,15 +41,11 @@ from jax import Array
 from PIL import Image
 
 import splatax
-from splatax import MCMCStrategy, RollingShutterType, SelectiveAdam
-from splatax.io_manager import (
-    CameraRenderData,
-    NCoreDataset,
-    NCoreParser,
-    load_ncore_lidar_gt,
-)
-from splatax.scene import GaussianScene
-from splatax.stage import Stage
+from splatax._src.cameras import RollingShutterType
+from splatax._src.scene.gaussian_scene import GaussianScene
+from splatax.data import CameraRenderData, NCoreDataset, NCoreParser, load_ncore_lidar_gt
+from splatax.densify import MCMCStrategy
+from splatax.optim import SelectiveAdam
 
 SH_C0 = 0.28209479177387814
 
@@ -428,7 +424,6 @@ def _save_side_by_side_png(path: Path, gt_hwc: Array, pred_hwc: Array) -> None:
 
 
 def evaluate(
-    stage: Stage,
     gaussian_scene: GaussianScene,
     scene: SimpleNamespace,
     test_frame_ids: list[int],
@@ -437,15 +432,15 @@ def evaluate(
     renders_dir: Path | None = None,
     sh_degree: int | None = None,
 ) -> float:
-    """Evaluate a PandaSet scene routed through ``Stage.render``."""
+    """Evaluate a PandaSet scene."""
     psnrs: list[float] = []
     for tfid in test_frame_ids:
         for tci in range(scene.n_cams):
             gt = scene.images[tfid, tci][None]
             vm = scene.viewmats[tfid, tci][None]
             K = scene.Ks[tci]
-            rd, _, _, _, _ = stage.render(
-                scene_id=gaussian_scene.id,
+            rd, _, _, _, _ = render_gaussians(
+                splats=gaussian_scene.splats,
                 viewmat=vm,
                 K=K,
                 W=W,
@@ -484,8 +479,6 @@ def evaluate_checkpoint(
         if "shN" in gaussian_scene.splats
         else None
     )
-    stage = Stage()
-    stage.add_scene(gaussian_scene, render_gaussians)
 
     result: dict[str, Any] = {
         "step": step,
@@ -495,7 +488,6 @@ def evaluate_checkpoint(
     }
     if test_frame_ids:
         result["mean_psnr"] = evaluate(
-            stage,
             gaussian_scene,
             scene,
             test_frame_ids,
@@ -666,8 +658,6 @@ def train(
         )
 
     gaussian_scene = GaussianScene.from_splats(params, id="av_scene")
-    stage = Stage()
-    stage.add_scene(gaussian_scene, render_gaussians)
     splats = gaussian_scene.splats
 
     optimizers, base_lrs = create_optimizers(splats, lr)
@@ -901,8 +891,8 @@ def train(
                     cam_data = ncore_camera_data[val_cam_idx[vi]]
                     erp = cam_data.to_rasterization_kwargs(use_rolling_shutter=False)
                     ecm = erp.pop("camera_model")
-                    rd, _, _, _, _ = stage.render(
-                        scene_id=gaussian_scene.id,
+                    rd, _, _, _, _ = render_gaussians(
+                        splats=gaussian_scene.splats,
                         viewmat=vm,
                         K=Kv,
                         W=int(gt.shape[2]),
@@ -921,7 +911,6 @@ def train(
                 assert scene is not None
                 test_ids = [i for i in range(scene.n_frames) if scene.is_test[i]]
                 mean_psnr = evaluate(
-                    stage,
                     gaussian_scene,
                     scene,
                     test_ids,

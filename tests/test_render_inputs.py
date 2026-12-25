@@ -16,12 +16,8 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env
-from splatax import (
-    rasterization,
-    rasterization_2dgs,
-    rasterization_2dgs_inria_wrapper,
-    rasterization_inria_wrapper,
-)
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs, rasterization_2dgs_inria_wrapper
+from splatax._src.rendering.gaussians_3d import rasterization, rasterization_inria_wrapper
 
 W, H, N, C = 40, 24, 24, 2
 _GPU_BACKENDS = [

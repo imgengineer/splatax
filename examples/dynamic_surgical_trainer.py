@@ -34,25 +34,26 @@ import optax
 from flax import nnx
 from PIL import Image
 
-from splatax import SelectiveAdam, psnr, rasterization
-from splatax.contrib.dynamic import (
-    DeformNetwork,
-    DynamicStrategy,
-    HexPlaneField,
-    plane_smoothness,
-    time_l1,
-    time_smoothness,
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax.data import (
+    DatasetType,
+    EndoNeRFDataset,
+    EndoNeRFParser,
+    knn_scale_init,
+    multi_frame_depth_unprojection,
 )
-from splatax.init_utils import knn_scale_init, multi_frame_depth_unprojection
-from splatax.io_manager.endonerf import DatasetType, EndoNeRFDataset, EndoNeRFParser
+from splatax.densify import DynamicStrategy
 from splatax.losses import (
     binocular_disparity_l1,
+    compute_tv_loss_targeted,
     masked_l1,
     masked_ssim,
     pearson_depth_loss,
 )
-from splatax.regularizers import compute_tv_loss_targeted
-from splatax.training import TwoStageScheduler, save_checkpoint
+from splatax.metrics import psnr
+from splatax.nn import DeformNetwork, HexPlaneField, plane_smoothness, time_l1, time_smoothness
+from splatax.optim import SelectiveAdam
+from splatax.train import TwoStageScheduler, save_checkpoint
 
 
 @dataclass

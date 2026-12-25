@@ -23,7 +23,8 @@ import numpy as np
 import optax
 from PIL import Image
 
-from splatax import rasterization, rasterization_2dgs
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+from splatax._src.rendering.gaussians_3d import rasterization
 from splatax.losses import mse_loss
 
 

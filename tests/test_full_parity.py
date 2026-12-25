@@ -18,39 +18,42 @@ import numpy as np
 import pytest
 from flax import nnx
 
-import splatax
-import splatax.cuda as splatax_cuda
-import splatax.cuda._lidar as splatax_cuda_lidar
-import splatax.cuda._math as splatax_cuda_math
-import splatax.cuda._wrapper as splatax_cuda_wrapper
-import splatax.experimental as experimental
-import splatax.experimental.render.functional as exp_func
-import splatax.sensors.models.cameras as cam_models
-from splatax import (
+from splatax._src.cameras import RollingShutterType
+from splatax._src.lidar import (
     RowOffsetStructuredSpinningLidarModelParameters,
     RowOffsetStructuredSpinningLidarModelParametersExt,
     SpinningDirection,
-    build_sparse_tile_layout,
-    compute_lidar_angles_to_columns_map,
-    compute_lidar_tiling,
-    isect_offset_encode,
-    isect_tiles,
-    isect_tiles_lidar,
-    isect_tiles_sparse,
-    rasterization,
-    rasterization_2dgs,
-    rasterization_2dgs_inria_wrapper,
-    rasterize_contributing_gaussian_ids,
-    rasterize_contributing_gaussian_ids_sparse,
-    rasterize_num_contributing_gaussians,
-    rasterize_num_contributing_gaussians_sparse,
-    rasterize_to_pixels_eval3d,
-    rasterize_to_pixels_sparse,
-    rasterize_top_contributing_gaussian_ids,
-    rasterize_top_contributing_gaussian_ids_sparse,
+    compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
+    compute_tiling as compute_lidar_tiling,
 )
-from splatax.experimental.render._sh_codec import compress_sh3, decompress_sh3
-from splatax.scene import GaussianInferenceScene, GaussianScene, SHCompressionMode
+from splatax._src.ops.intersection import (
+    encode_tile_offsets,
+    intersect_tiles,
+    intersect_tiles_lidar,
+    intersect_tiles_sparse,
+    sparse_tile_layout,
+)
+from splatax._src.ops.projection import (
+    project_3dgs,
+    project_3dgut,
+)
+from splatax._src.ops.queries import (
+    contributing_gaussian_ids,
+    contributing_gaussian_ids_sparse,
+    count_contributing_gaussians,
+    count_contributing_gaussians_sparse,
+    top_contributing_gaussian_ids,
+    top_contributing_gaussian_ids_sparse,
+)
+from splatax._src.ops.rasterization import rasterize_3dgs_sparse
+from splatax._src.rendering.gaussians_2d import rasterization_2dgs
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax._src.rendering.inference_renderer import GaussianInferenceRenderer
+from splatax._src.rendering.sh_codec import compress_sh3, decompress_sh3
+from splatax._src.scene.gaussian_scene import GaussianScene
+from splatax._src.scene.inference_scene import GaussianInferenceScene
+from splatax._src.scene.sh_compression import SHCompressionMode
+from splatax.data import ColmapCamera
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -80,154 +83,6 @@ def _sample_scene(n: int = 48, width: int = 64, height: int = 64, seed: int = 0)
         dtype=jnp.float32,
     )[None]
     return means, quats, scales, opas, colors, vm, K
-
-
-# ---------------------------------------------------------------------------
-# 1. API exports, cuda compat shim, signature parity, filename rule
-# ---------------------------------------------------------------------------
-
-
-def test_subpackage_and_cuda_shim_api_parity():
-    for name in (
-        "GaussianInferenceRenderer",
-        "GaussianInferenceScene",
-        "RenderReturn",
-        "rasterize_gaussian_inference_scene",
-        "render_scene",
-    ):
-        assert hasattr(experimental, name), f"Missing splatax.experimental.{name}"
-    assert hasattr(exp_func, "RenderReturn")
-
-    for name in (
-        "ImagePointsReturn",
-        "PixelsReturn",
-        "WorldPointsToImagePointsReturn",
-        "WorldPointsToPixelsReturn",
-        "WorldRaysReturn",
-    ):
-        assert hasattr(cam_models, name), f"Missing splatax.sensors.models.cameras.{name}"
-
-    assert hasattr(splatax_cuda, "_wrapper")
-    assert splatax_cuda_wrapper.fully_fused_projection is splatax.fully_fused_projection
-    assert splatax_cuda_wrapper.rasterize_to_pixels is splatax.rasterize_to_pixels
-    assert splatax_cuda_wrapper.spherical_harmonics is splatax.spherical_harmonics
-
-    # depth_ratio on rasterization_2dgs_inria_wrapper & return_normals on rasterize_to_pixels_eval3d
-    means, quats, scales, opas, colors, vm, K = _sample_scene(24, 32, 32)
-    rgb0, alpha0, nor0, snor0, dist0, med0, _ = rasterization_2dgs_inria_wrapper(
-        means, quats, scales, opas, colors, vm, K, 32, 32, render_mode="RGB+ED", depth_ratio=0
-    )
-    rgb1, alpha1, nor1, snor1, dist1, med1, _ = rasterization_2dgs_inria_wrapper(
-        means, quats, scales, opas, colors, vm, K, 32, 32, render_mode="RGB+ED", depth_ratio=1
-    )
-    assert rgb0.shape == rgb1.shape == (1, 32, 32, 4)
-    assert alpha0.shape == alpha1.shape == (1, 32, 32, 1)
-    assert nor0.shape == (1, 32, 32, 3)
-    assert snor0.shape == (32, 32, 3)
-    assert med0.shape == med1.shape == (1, 32, 32, 1)
-    del nor1, snor1, dist0, dist1
-
-    radii, m2d, depths, _conics, _ = splatax.fully_fused_projection(
-        means, None, quats, scales, vm, K, 32, 32
-    )
-    t_w, t_h = 2, 2
-    n_t, isect_ids, fids = isect_tiles(m2d, radii, depths, 16, t_w, t_h)
-    offsets = isect_offset_encode(isect_ids, 1, t_w, t_h)
-    del n_t
-    rgb_e, alpha_e = rasterize_to_pixels_eval3d(
-        means,
-        quats,
-        scales,
-        colors[None],
-        opas[None],
-        vm,
-        K,
-        32,
-        32,
-        16,
-        offsets,
-        fids,
-        return_normals=True,
-    )
-    assert rgb_e.shape == (1, 32, 32, 3)
-    assert alpha_e.shape == (1, 32, 32, 1)
-
-
-def test_no_gsplat_filename_prefix():
-    for folder in ("src", "tests", "examples"):
-        for path in (REPO_ROOT / folder).rglob("*"):
-            if path.is_file():
-                assert not path.name.startswith("gsplat_"), (
-                    f"Unexpected gsplat_-prefixed file: {path}"
-                )
-
-
-def test_cuda_math_shim_has_the_quaternion_helpers_of_gsplat():
-    m = splatax_cuda_math
-    one, i, j, k = jnp.eye(4)  # wxyz
-    np.testing.assert_array_equal(m._quat_multiply(i, j), k)
-    np.testing.assert_array_equal(m._quat_multiply(j, i), -k)
-    np.testing.assert_array_equal(m._quat_multiply(i, i), -one)
-
-    quats = m._quat_normalize_rotation(jax.random.normal(jax.random.PRNGKey(0), (5, 4)))
-    scales = jax.random.uniform(jax.random.PRNGKey(1), (5, 3), minval=0.5, maxval=2.0)
-    v = jax.random.normal(jax.random.PRNGKey(2), (5, 3))
-    pure = jnp.concatenate([jnp.zeros((5, 1)), v], axis=-1)
-    rotated = m._quat_multiply(m._quat_multiply(quats, pure), m._quat_inverse(quats))
-    np.testing.assert_allclose(rotated[:, 1:], m._quat_rotate(quats, v), atol=1e-6)
-
-    covars, precis = m._quat_scale_to_covar_preci(quats, scales)
-    for half, full in (
-        (m._quat_scale_to_matrix(quats, scales), covars),
-        (m._quat_scale_to_preci_half(quats, scales), precis),
-    ):
-        half = np.asarray(half)
-        np.testing.assert_allclose(half @ half.swapaxes(-1, -2), full, atol=2e-6)
-
-
-def test_cuda_lidar_shim_takes_the_arguments_of_gsplat():
-    m = splatax_cuda_lidar
-    cw, ccw = SpinningDirection.CLOCKWISE, SpinningDirection.COUNTER_CLOCKWISE
-    two_pi = 2.0 * np.pi
-
-    # The reference comes first, and the rotation is not wrapped.
-    assert m.relative_clock_rotation(1.0, 3.0, ccw) == 2.0
-    assert m.relative_clock_rotation(1.0, 3.0, cw) == -2.0
-    for actual, expected in (
-        (m.relative_angle(1.0, jnp.array([3.0, 0.5]), cw), [two_pi - 2.0, 0.5]),
-        (m.relative_angle(10.0, 30.0, cw, scale=10), 10.0 * two_pi - 20.0),
-        (m.normalize_angle(4.0, start=-np.pi), 4.0 - two_pi),
-        (m.normalize_azimuth(-1.0), two_pi - 1.0),
-        (m.normalize_elevation(jnp.array([2.0, -0.5])), [np.pi / 2, -0.5]),
-    ):
-        np.testing.assert_allclose(actual, expected, rtol=1e-6)
-    assert not m.angle_range_wrap_around(0.0, 6.0)
-    assert m.angle_range_wrap_around(0.0, -6.5)
-
-    lidar = m.RowOffsetStructuredSpinningLidarModelParameters(
-        row_elevations_rad=jnp.array([0.2, 0.0, -0.3]),
-        column_azimuths_rad=jnp.array([0.5, 0.0, -0.5]),
-        row_azimuth_offsets_rad=jnp.zeros(3),
-        spinning_frequency_hz=10.0,
-        spinning_direction=cw,
-    )
-    # First and last ray, then one ray outside of the view on each side of both intervals.
-    angles = jnp.array([[0.5, 0.2], [-0.5, -0.3], [0.6, 0.0], [-0.6, 0.0], [0.0, 0.3], [0.0, -0.4]])
-    np.testing.assert_allclose(
-        m.relative_sensor_angles(lidar, angles),
-        [[0, 0], [1, 0.5], [two_pi - 0.1, 0.2], [1.1, 0.2], [0.5, -0.1], [0.5, 0.6]],
-        atol=1e-6,
-    )
-    inside = [True, True, False, False, True, False]  # gsplat accepts rays above the first row
-    assert m.valid_sensor_angles(lidar, angles).tolist() == inside
-    assert m.valid_sensor_angles(lidar, 1024 * angles, scale=1024).tolist() == inside
-    out = m.sensor_angles_to_rays(lidar, angles)
-    assert out.valid_flag.tolist() == inside
-    np.testing.assert_allclose(
-        out.sensor_rays[0],
-        [np.cos(0.5) * np.cos(0.2), np.sin(0.5) * np.cos(0.2), np.sin(0.2)],
-        atol=1e-6,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +131,7 @@ def test_sh3_packed_32b_and_16b_codec_and_renderer():
     K = jnp.array([[64.0, 0.0, 32.0], [0.0, 64.0, 32.0], [0.0, 0.0, 1.0]], dtype=jnp.float32)
 
     ref_inf = GaussianInferenceScene.from_gaussian_scene(scene, id="ref", sh_compression="none")
-    ref_rend = experimental.GaussianInferenceRenderer(ref_inf)
+    ref_rend = GaussianInferenceRenderer(ref_inf)
     ref_rgb = ref_rend.render(viewmat=vm, K=K, width=64, height=64, sh_degree=3).frame[0, ..., :3]
     ref_rend.release()
 
@@ -284,7 +139,7 @@ def test_sh3_packed_32b_and_16b_codec_and_renderer():
         inf = GaussianInferenceScene.from_gaussian_scene(
             scene, id=mode_str, sh_compression=mode_str
         )
-        rend = experimental.GaussianInferenceRenderer(inf)
+        rend = GaussianInferenceRenderer(inf)
         assert rend._sh_compressed is not None
         rgb = rend.render(viewmat=vm, K=K, width=64, height=64, sh_degree=3).frame[0, ..., :3]
         mse = float(jnp.mean((ref_rgb.astype(jnp.float32) - rgb.astype(jnp.float32)) ** 2))
@@ -415,25 +270,23 @@ def test_full_jit_all_pipelines():
 
     @jax.jit
     def jit_sparse_and_queries(m, q, s, o, c):
-        radii, m2d, depths, conics, _ = splatax.fully_fused_projection(m, None, q, s, vm, K, 48, 48)
-        n_t, isect_ids, fids = isect_tiles(m2d, radii, depths, 16, 3, 3)
-        offsets = isect_offset_encode(isect_ids, 1, 3, 3)
+        radii, m2d, depths, conics, _ = project_3dgs(m, None, q, s, vm, K, 48, 48)
+        n_t, isect_ids, fids = intersect_tiles(m2d, radii, depths, 16, 3, 3)
+        offsets = encode_tile_offsets(isect_ids, 1, 3, 3)
         del n_t
-        num_d, _ = rasterize_num_contributing_gaussians(
-            m2d, conics, o[None], 48, 48, 16, offsets, fids
-        )
-        ids_d, w_d = rasterize_contributing_gaussian_ids(
+        num_d, _ = count_contributing_gaussians(m2d, conics, o[None], 48, 48, 16, offsets, fids)
+        ids_d, w_d = contributing_gaussian_ids(
             m2d, conics, o[None], 48, 48, 16, offsets, fids, num_d
         )
-        top_d, topw_d = rasterize_top_contributing_gaussian_ids(
+        top_d, topw_d = top_contributing_gaussian_ids(
             m2d, conics, o[None], 48, 48, 16, offsets, fids, 4
         )
 
-        active, tile_mask, tile_pix_mask, tile_pix_cs, pix_map = build_sparse_tile_layout(
+        active, tile_mask, tile_pix_mask, tile_pix_cs, pix_map = sparse_tile_layout(
             pix_coords, img_ids, 1, 16, 3, 3
         )
-        s_off, s_fids = isect_tiles_sparse(m2d, radii, depths, tile_mask, active, 1, 16, 3, 3)
-        s_rgb, s_alp = rasterize_to_pixels_sparse(
+        s_off, s_fids = intersect_tiles_sparse(m2d, radii, depths, tile_mask, active, 1, 16, 3, 3)
+        s_rgb, s_alp = rasterize_3dgs_sparse(
             m2d,
             conics,
             c[None],
@@ -451,7 +304,7 @@ def test_full_jit_all_pipelines():
             3,
             3,
         )
-        num_s, _ = rasterize_num_contributing_gaussians_sparse(
+        num_s, _ = count_contributing_gaussians_sparse(
             m2d,
             conics,
             o[None],
@@ -467,7 +320,7 @@ def test_full_jit_all_pipelines():
             3,
             3,
         )
-        ids_s, _ = rasterize_contributing_gaussian_ids_sparse(
+        ids_s, _ = contributing_gaussian_ids_sparse(
             m2d,
             conics,
             o[None],
@@ -484,7 +337,7 @@ def test_full_jit_all_pipelines():
             3,
             3,
         )
-        top_s, _ = rasterize_top_contributing_gaussian_ids_sparse(
+        top_s, _ = top_contributing_gaussian_ids_sparse(
             m2d,
             conics,
             o[None],
@@ -507,7 +360,7 @@ def test_full_jit_all_pipelines():
     assert outs[0].shape == (4, 3)
     assert outs[7].shape == (4,)
 
-    # LiDAR isect_tiles_lidar under @jax.jit
+    # LiDAR intersect_tiles_lidar under @jax.jit
     n_rows, n_cols = 8, 16
     lidar_base = RowOffsetStructuredSpinningLidarModelParameters(
         row_elevations_rad=jnp.linspace(0.3, -0.3, n_rows, dtype=jnp.float32),
@@ -524,7 +377,7 @@ def test_full_jit_all_pipelines():
 
     @jax.jit
     def jit_lidar_isect(m2d_l, rad_l, dep_l):
-        return isect_tiles_lidar(lidar_ext, m2d_l, rad_l, dep_l, sort=True)
+        return intersect_tiles_lidar(lidar_ext, m2d_l, rad_l, dep_l, sort=True)
 
     m2d_l = jnp.zeros((1, 8, 2), dtype=jnp.float32)
     rad_l = jnp.full((1, 8, 2), 0.05, dtype=jnp.float32)
@@ -544,15 +397,18 @@ def test_full_jit_all_pipelines():
 def test_cute_2dgs_parity_fwd_bwd():
     if not _has_cute_gpu():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
-    from splatax._impl.rasterize_2dgs import _fully_fused_projection_2dgs, _rasterize_to_pixels_2dgs
-    from splatax.kernels.rasterize_2dgs import rasterize_2dgs_cute
+    from splatax._src.cute.rasterize_2dgs import rasterize_2dgs_cute
+    from splatax._src.pure_jax.rasterize_2dgs import (
+        _fully_fused_projection_2dgs,
+        _rasterize_to_pixels_2dgs,
+    )
 
     means, quats, scales, opas, colors, vm, K = _sample_scene(48, 64, 64, seed=11)
     radii, m2d, depths, rt, normals = _fully_fused_projection_2dgs(
         means, quats, scales, vm, K, 64, 64
     )
-    _, isect_ids, fids = isect_tiles(m2d, radii, depths, 16, 4, 4)
-    offsets = isect_offset_encode(isect_ids, 1, 4, 4)
+    _, isect_ids, fids = intersect_tiles(m2d, radii, depths, 16, 4, 4)
+    offsets = encode_tile_offsets(isect_ids, 1, 4, 4)
     bg = jnp.array([[0.1, 0.2, 0.3]], dtype=jnp.float32)
     den = jnp.zeros_like(m2d)
     key = jax.random.PRNGKey(5)
@@ -636,15 +492,16 @@ def test_cute_2dgs_parity_fwd_bwd():
 def test_cute_eval3d_parity_fwd_bwd():
     if not _has_cute_gpu():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
-    from splatax._impl.rasterize_eval3d import _eval3d_rays, _rasterize_to_pixels_eval3d_extra
-    from splatax.kernels.rasterize_eval3d import rasterize_eval3d_cute
+    from splatax._src.cute.rasterize_eval3d import rasterize_eval3d_cute
+    from splatax._src.pure_jax.rasterize_eval3d import (
+        _eval3d_rays,
+        _rasterize_to_pixels_eval3d_extra,
+    )
 
     means, quats, scales, opas, colors, vm, K = _sample_scene(48, 64, 64, seed=19)
-    radii, m2d, depths, _, _ = splatax.fully_fused_projection_with_ut(
-        means, quats, scales, opas, vm, K, 64, 64
-    )
-    _, isect_ids, fids = isect_tiles(m2d, radii, depths, 16, 4, 4)
-    offsets = isect_offset_encode(isect_ids, 1, 4, 4)
+    radii, m2d, depths, _, _ = project_3dgut(means, quats, scales, opas, vm, K, 64, 64)
+    _, isect_ids, fids = intersect_tiles(m2d, radii, depths, 16, 4, 4)
+    offsets = encode_tile_offsets(isect_ids, 1, 4, 4)
     bg = jnp.array([[0.15, 0.25, 0.35]], dtype=jnp.float32)
     ray_o, ray_d, ray_valid = _eval3d_rays(
         vm,
@@ -659,7 +516,7 @@ def test_cute_eval3d_parity_fwd_bwd():
         None,
         None,
         None,
-        splatax.RollingShutterType.GLOBAL,
+        RollingShutterType.GLOBAL,
         None,
     )
 
@@ -763,11 +620,11 @@ def test_cute_eval3d_parity_fwd_bwd():
 def test_cute_projection_and_sh_parity_fwd_bwd():
     if not _has_cute_gpu():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
-    from splatax._impl.projection import _fully_fused_projection
-    from splatax._impl.sh import _spherical_harmonics
-    from splatax._math import _quat_scale_to_covar_preci
-    from splatax.kernels.projection import fully_fused_projection_cute
-    from splatax.kernels.sh import spherical_harmonics_cute
+    from splatax._src.cute.projection import fully_fused_projection_cute
+    from splatax._src.cute.sh import spherical_harmonics_cute
+    from splatax._src.numerics import _quat_scale_to_covar_preci
+    from splatax._src.pure_jax.projection import _fully_fused_projection
+    from splatax._src.pure_jax.sh import _spherical_harmonics
 
     key = jax.random.PRNGKey(33)
     B, C, N, W, H = 2, 3, 40, 96, 64
@@ -948,7 +805,7 @@ def test_examples_smoke(tmp_path: Path):
     assert m_inf["sh_bytes_per_gaussian"] <= 32.1
 
     spl = _synthetic_splats(num_points=64)
-    cam = splatax.data.ColmapCamera(
+    cam = ColmapCamera(
         world_to_camera=np.eye(4, dtype=np.float32)
         + np.array([[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 3.2], [0, 0, 0, 0]], dtype=np.float32),
         fx=48.0,

@@ -34,9 +34,9 @@ import jax.numpy as jnp
 import numpy as np
 from PIL import Image
 
-from splatax import rasterization
-from splatax.io_manager.colmap import ColmapDataset, ColmapParser
-from splatax.training import TrainConfig, Trainer, create_splats_from_points, train
+from splatax._src.rendering.gaussians_3d import rasterization
+from splatax.data import ColmapDataset, ColmapParser
+from splatax.train import TrainConfig, Trainer, create_splats_from_points, train
 
 INDOOR_360_SCENES = {"bonsai", "counter", "kitchen", "room"}
 DEFAULT_360_SCENES = ["garden", "bicycle", "stump", "bonsai", "counter", "kitchen", "room"]
