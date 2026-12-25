@@ -34,7 +34,7 @@ Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians,
 - The wrappers with the interface of the Inria code, `splatax.distributed` (`jax.lax` has the same collectives), `splatax.trace`, and `splatax.cuda`. The kernels of the back ends are private, and `splatax.ops` runs those of the selected one.
 
 ### Performance
-- Outside `jax.jit`, `render` runs a compiled function and reserves memory for 1.5 times the pairs of tiles and Gaussians that the view needs. On an RTX 5090 that other programs used as well, a view of Counter (`--factor 4`, 1.2M Gaussians) takes 3 ms instead of 28 ms and 0.28 GB instead of 0.69 GB, and 7 ms instead of 48 ms with its gradient. The first call takes 2 to 5 s instead of 17 to 26 s.
+- Outside `jax.jit`, `render` runs a compiled function and reserves memory for 1.5 times the pairs of tiles and Gaussians that the view needs. On an RTX 5090 that other programs used as well, a view of Counter (`--factor 4`, 1.2M Gaussians) takes 3 ms instead of 28 ms and needs 0.11 GB instead of 0.69 GB besides the model. With its gradient, it takes 7 ms instead of 48 ms. The first call takes 2 to 5 s instead of 17 to 26 s.
 - Training steps take as long as in 0.1.10, because the compiled programs are the same.
 - The image metrics are compiled, and XLA no longer compares implementations of their convolutions. An evaluation on Counter (1558 × 1038 pixels) takes 43 ms per image instead of 80 ms. The first call of the metrics takes 0.4 s instead of 8 s, and their peak memory is 0.2 GB instead of 0.8 GB.
 - After an evaluation, a checkpoint, or an export, the training goes on at once. The next step used to upload the model again, which took 0.4 s with 2.1M Gaussians.
