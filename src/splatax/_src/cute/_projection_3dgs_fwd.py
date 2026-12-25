@@ -102,12 +102,6 @@ def _proj_3dgs_fwd_kernel(
     viewmats: cute.Tensor,  # [B * C * 16] f32
     Ks: cute.Tensor,  # [B * C * 9] f32
     opacities: cute.Tensor,  # [B * N] f32 (or [1])
-    in_vis: cute.Tensor,  # [B * C * N] i8 if packed_mode == 2 else [1]
-    in_slots: cute.Tensor,  # [B * C * N] i32 if packed_mode == 2 else [1]
-    out_vis: cute.Tensor,  # [B * C * N] i8 if packed_mode == 1 else [1]
-    out_b: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
-    out_c: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
-    out_g: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
     out_radii: cute.Tensor,  # [out_n * 2] i32
     out_means2d: cute.Tensor,  # [out_n * 2] f32
     out_depths: cute.Tensor,  # [out_n] f32
@@ -131,7 +125,6 @@ def _proj_3dgs_fwd_kernel(
     calc_comp: cutlass.Constexpr,
     has_opa: cutlass.Constexpr,
     is_ortho: cutlass.Constexpr,
-    packed_mode: cutlass.Constexpr,  # 0: dense, 1: vis-probe, 2: packed emit
     visible_only: cutlass.Constexpr,
     fuse_activations: cutlass.Constexpr,
     has_tc: cutlass.Constexpr,
@@ -143,9 +136,6 @@ def _proj_3dgs_fwd_kernel(
     n = bidx * 128 + tid
     idx = bc * n_gauss + n
     run_entry = n < n_gauss
-    if cutlass.const_expr(packed_mode == 2):
-        if run_entry:
-            run_entry = in_vis[idx] != 0
 
     bit_v = False
     if run_entry:
@@ -359,70 +349,54 @@ def _proj_3dgs_fwd_kernel(
                 ):
                     valid = False
 
-        if cutlass.const_expr(packed_mode == 1):
-            out_vis[idx] = cutlass.Int8(1) if valid else cutlass.Int8(0)
-        elif cutlass.const_expr(packed_mode == 2):
-            slot = in_slots[idx] - cutlass.Int32(1)
-            out_b[slot] = b
-            out_c[slot] = bc - b * n_cams
-            out_g[slot] = n
-            _st_global_v2_i32(out_radii.iterator + slot * 2, cutlass.Int32(rx), cutlass.Int32(ry))
-            _st_global_v2_f32(out_means2d.iterator + slot * 2, u2d, v2d)
-            out_depths[slot] = tz
-            out_conics[slot * 3] = c11 * inv_det
-            out_conics[slot * 3 + 1] = -c01 * inv_det
-            out_conics[slot * 3 + 2] = c00 * inv_det
-            if cutlass.const_expr(calc_comp):
-                out_comps[slot] = comp
-        else:
-            z0 = cute.Float32(0.0)
-            iz0 = cutlass.Int32(0)
-            rx_i = cutlass.Int32(rx) if valid else iz0
-            ry_i = cutlass.Int32(ry) if valid else iz0
-            _st_global_v2_i32(out_radii.iterator + idx * 2, rx_i, ry_i)
-            bit_v = valid and rx_i > iz0 and ry_i > iz0
-            if cutlass.const_expr(not visible_only) or valid:
-                con0 = (c11 * inv_det) if valid else z0
-                con1 = (-c01 * inv_det) if valid else z0
-                con2 = (c00 * inv_det) if valid else z0
-                _st_global_v2_f32(
-                    out_means2d.iterator + idx * 2, u2d if valid else z0, v2d if valid else z0
-                )
-                out_depths[idx] = tz if valid else z0
-                out_conics[idx * 3] = con0
-                out_conics[idx * 3 + 1] = con1
-                out_conics[idx * 3 + 2] = con2
-                out_opac = (raw_opac * comp) if cutlass.const_expr(calc_comp) else raw_opac
-                if cutlass.const_expr(fuse_activations):
-                    out_comps[idx] = out_opac if valid else z0
-                elif cutlass.const_expr(calc_comp):
-                    out_comps[idx] = comp if valid else z0
-                if cutlass.const_expr(has_tc):
-                    cnt_v = iz0
-                    if bit_v:
-                        cnt_v = _accutile_process(
-                            u2d,
-                            v2d,
-                            con0,
-                            con1,
-                            con2,
-                            out_opac,
-                            iz0,
-                            iz0,
-                            iz0,
-                            tc_ts,
-                            tc_tw,
-                            tc_th,
-                            iz0,
-                            iz0,
-                            out_counts,
-                            out_counts,
-                            False,
-                            tc_inl,
-                        )
-                    out_counts[idx] = cnt_v
-            elif cutlass.const_expr(has_tc):
-                out_counts[idx] = iz0
+        z0 = cute.Float32(0.0)
+        iz0 = cutlass.Int32(0)
+        rx_i = cutlass.Int32(rx) if valid else iz0
+        ry_i = cutlass.Int32(ry) if valid else iz0
+        _st_global_v2_i32(out_radii.iterator + idx * 2, rx_i, ry_i)
+        bit_v = valid and rx_i > iz0 and ry_i > iz0
+        if cutlass.const_expr(not visible_only) or valid:
+            con0 = (c11 * inv_det) if valid else z0
+            con1 = (-c01 * inv_det) if valid else z0
+            con2 = (c00 * inv_det) if valid else z0
+            _st_global_v2_f32(
+                out_means2d.iterator + idx * 2, u2d if valid else z0, v2d if valid else z0
+            )
+            out_depths[idx] = tz if valid else z0
+            out_conics[idx * 3] = con0
+            out_conics[idx * 3 + 1] = con1
+            out_conics[idx * 3 + 2] = con2
+            out_opac = (raw_opac * comp) if cutlass.const_expr(calc_comp) else raw_opac
+            if cutlass.const_expr(fuse_activations):
+                out_comps[idx] = out_opac if valid else z0
+            elif cutlass.const_expr(calc_comp):
+                out_comps[idx] = comp if valid else z0
+            if cutlass.const_expr(has_tc):
+                cnt_v = iz0
+                if bit_v:
+                    cnt_v = _accutile_process(
+                        u2d,
+                        v2d,
+                        con0,
+                        con1,
+                        con2,
+                        out_opac,
+                        iz0,
+                        iz0,
+                        iz0,
+                        tc_ts,
+                        tc_tw,
+                        tc_th,
+                        iz0,
+                        iz0,
+                        out_counts,
+                        out_counts,
+                        False,
+                        tc_inl,
+                    )
+                out_counts[idx] = cnt_v
+        elif cutlass.const_expr(has_tc):
+            out_counts[idx] = iz0
 
     if cutlass.const_expr(has_tc):
         # All 32 lanes in each warp converge here (out-of-bounds lanes have bit_v=False).
@@ -441,12 +415,6 @@ def launch_proj_3dgs_fwd(
     viewmats: cute.Tensor,
     Ks: cute.Tensor,
     opacities: cute.Tensor,
-    in_vis: cute.Tensor,
-    in_slots: cute.Tensor,
-    out_vis: cute.Tensor,
-    out_b: cute.Tensor,
-    out_c: cute.Tensor,
-    out_g: cute.Tensor,
     out_radii: cute.Tensor,
     out_means2d: cute.Tensor,
     out_depths: cute.Tensor,
@@ -472,7 +440,6 @@ def launch_proj_3dgs_fwd(
     calc_comp: cutlass.Constexpr,
     has_opa: cutlass.Constexpr,
     is_ortho: cutlass.Constexpr,
-    packed_mode: cutlass.Constexpr,
     visible_only: cutlass.Constexpr,
     fuse_activations: cutlass.Constexpr,
     has_tc: cutlass.Constexpr,
@@ -487,12 +454,6 @@ def launch_proj_3dgs_fwd(
             viewmats,
             Ks,
             opacities,
-            in_vis,
-            in_slots,
-            out_vis,
-            out_b,
-            out_c,
-            out_g,
             out_radii,
             out_means2d,
             out_depths,
@@ -516,7 +477,6 @@ def launch_proj_3dgs_fwd(
             calc_comp,
             has_opa,
             is_ortho,
-            packed_mode,
             visible_only,
             fuse_activations,
             has_tc,

@@ -29,10 +29,6 @@ def intersect_tiles(
     tile_width: int,
     tile_height: int,
     sort: bool = True,
-    packed: bool = False,
-    n_images: int | None = None,
-    image_ids: Array | None = None,
-    gaussian_ids: Array | None = None,
     conics: Array | None = None,
     opacities: Array | None = None,
     *,
@@ -56,28 +52,19 @@ def intersect_tiles(
     rasterizers. Non-array arguments are static.
 
     Args:
-        means2d: Projected means in pixels, ``(..., C, N, 2)``, or ``(nnz, 2)`` when
-            ``packed=True``.
-        radii: ``int32`` radii in pixels, ``(..., C, N, 2)`` or ``(nnz, 2)``; Gaussians with a
-            zero radius are skipped.
-        depths: Depths that order the intersections within a tile, ``(..., C, N)`` or
-            ``(nnz,)``.
+        means2d: Projected means in pixels, ``(..., C, N, 2)``.
+        radii: ``int32`` radii in pixels, ``(..., C, N, 2)``; Gaussians with a zero radius are
+            skipped.
+        depths: Depths that order the intersections within a tile, ``(..., C, N)``.
         tile_size: Tile edge length in pixels.
         tile_width: Number of tiles along the image width.
         tile_height: Number of tiles along the image height.
         sort: When ``True``, sort the intersections by image, tile and depth; when ``False``,
             they are returned unsorted.
-        packed: When ``True``, the inputs use the packed layout of
-            :func:`project_3dgs`.
-        n_images: Number of images; required when ``packed=True`` and ignored otherwise.
-        image_ids: Image index of each packed entry, ``(nnz,)``, for example
-            ``batch_ids * C + camera_ids``; required when ``packed=True``.
-        gaussian_ids: Gaussian index of each packed entry, ``(nnz,)``; required by the pure
-            JAX backend when ``packed=True``, although the outputs do not depend on it.
-        conics: Optional conics, ``(..., C, N, 3)`` or ``(nnz, 3)``; together with
-            ``opacities``, enables the per-tile alpha test.
-        opacities: Optional opacities, ``(..., C, N)`` or ``(nnz,)``; together with
-            ``conics``, enables the per-tile alpha test.
+        conics: Optional conics, ``(..., C, N, 3)``; together with ``opacities``, enables the
+            per-tile alpha test.
+        opacities: Optional opacities, ``(..., C, N)``; together with ``conics``, enables the
+            per-tile alpha test.
         max_isects: Capacity of ``isect_ids`` and ``flatten_ids``. When given, both have
             exactly this length, intersections beyond it are dropped and unused slots are
             padding. When ``None``, the length is exact in eager mode, and under ``jax.jit`` a
@@ -113,8 +100,7 @@ def intersect_tiles(
           ``image_id << tile_bits | tile_id``. Here ``tile_id = ty * tile_width + tx`` and
           ``tile_bits`` is the number of bits needed for ``tile_width * tile_height`` tiles.
         - ``flatten_ids``: ``int32`` index of the Gaussian of each intersection into the
-          flattened ``(..., C, N)`` arrays, or into the packed entries, ``(n_isects,)``;
-          padding slots hold ``-1``.
+          flattened ``(..., C, N)`` arrays, ``(n_isects,)``; padding slots hold ``-1``.
     """
     # ``_return_overflow=True`` returns ``(tiles_per_gauss, isect_ids, flatten_ids, pair_count,
     # required, overflow)``: ``required`` is the ``max_isects`` that holds every intersection of
@@ -141,9 +127,6 @@ def intersect_tiles(
             tile_width,
             tile_height,
             sort=sort,
-            packed=packed,
-            n_images=n_images,
-            image_ids=image_ids,
             conics=conics,
             opacities=opacities,
             max_isects=max_isects,
@@ -178,9 +161,6 @@ def intersect_tiles(
             tile_width,
             tile_height,
             sort=sort,
-            packed=packed,
-            n_images=n_images,
-            image_ids=image_ids,
             conics=conics,
             opacities=opacities,
             max_isects=max_isects,
@@ -209,10 +189,6 @@ def intersect_tiles(
         tile_width,
         tile_height,
         sort=sort,
-        packed=packed,
-        n_images=n_images,
-        image_ids=image_ids,
-        gaussian_ids=gaussian_ids,
         conics=conics,
         opacities=opacities,
         max_isects=max_isects,
@@ -237,10 +213,6 @@ def intersect_tiles_lidar(
     radii: Array,
     depths: Array,
     sort: bool = True,
-    packed: bool = False,
-    n_images: int | None = None,
-    image_ids: Array | None = None,
-    gaussian_ids: Array | None = None,
     *,
     max_isects: int | None = None,
     _skip_tail: bool = False,
@@ -260,18 +232,10 @@ def intersect_tiles_lidar(
     Args:
         lidar: Spinning LiDAR model; its ``tiling`` defines the tile grid.
         means2d: Projected (azimuth, elevation) angles in radians multiplied by ``1024``,
-            ``(..., C, N, 2)`` or ``(nnz, 2)``, as returned by
-            :func:`project_3dgut` with ``camera_model="lidar"``.
-        radii: ``int32`` angular radii in the same units, ``(..., C, N, 2)`` or ``(nnz, 2)``.
-        depths: Depths that order the intersections within a tile, ``(..., C, N)`` or
-            ``(nnz,)``.
+            ``(..., C, N, 2)``, as returned by :func:`project_3dgut` for LiDAR cameras.
+        radii: ``int32`` angular radii in the same units, ``(..., C, N, 2)``.
+        depths: Depths that order the intersections within a tile, ``(..., C, N)``.
         sort: When ``True``, sort the intersections by image, tile and depth.
-        packed: When ``True``, the inputs use the packed layout of
-            :func:`project_3dgs`.
-        n_images: Number of images; required when ``packed=True`` and ignored otherwise.
-        image_ids: Image index of each packed entry, ``(nnz,)``; required when ``packed=True``.
-        gaussian_ids: Gaussian index of each packed entry, ``(nnz,)``; required by the pure
-            JAX backend when ``packed=True``, although the outputs do not depend on it.
         max_isects: Capacity of the intersection arrays, as in :func:`intersect_tiles`.
         _skip_tail: Internal; see :func:`intersect_tiles`.
         _return_pair_count: Internal; see :func:`intersect_tiles`.
@@ -293,9 +257,6 @@ def intersect_tiles_lidar(
             radii,
             depths,
             sort=sort,
-            packed=packed,
-            n_images=n_images,
-            image_ids=image_ids,
             max_isects=max_isects,
             skip_tail=_skip_tail,
             return_pair_count=_return_pair_count,
@@ -311,9 +272,6 @@ def intersect_tiles_lidar(
             radii,
             depths,
             sort=sort,
-            packed=packed,
-            n_images=n_images,
-            image_ids=image_ids,
             max_isects=max_isects,
             skip_tail=_skip_tail,
             return_pair_count=_return_pair_count,
@@ -326,10 +284,6 @@ def intersect_tiles_lidar(
         radii,
         depths,
         sort=sort,
-        packed=packed,
-        n_images=n_images,
-        image_ids=image_ids,
-        gaussian_ids=gaussian_ids,
         max_isects=max_isects,
     )
     if _return_overflow:

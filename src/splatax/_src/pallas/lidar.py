@@ -16,25 +16,10 @@ from ..lidar import SpinningLidar
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._lidar_eval3d_bwd import (
-    _eval3d_lidar_bwd_pallas as _eval3d_lidar_bwd_pallas,
-    _mlir_bfly_reduce_11_and_atomic as _mlir_bfly_reduce_11_and_atomic,
+    _eval3d_lidar_bwd_pallas,
 )
 from ._lidar_eval3d_fwd import (
-    _NEG_HALF_LOG2E as _NEG_HALF_LOG2E,
-    _eval3d_lidar_fwd_pallas as _eval3d_lidar_fwd_pallas,
-    _init_lidar_fwd_pallas as _init_lidar_fwd_pallas,
-)
-from ._lidar_isect import (
-    _TWO_PI as _TWO_PI,
-    _count_lidar_tiles_pallas as _count_lidar_tiles_pallas,
-    _emit_lidar_tiles_pallas as _emit_lidar_tiles_pallas,
-    _mlir_clamp_i32 as _mlir_clamp_i32,
-    _mlir_fmax_f32 as _mlir_fmax_f32,
-    _mlir_fmin_f32 as _mlir_fmin_f32,
-    _mlir_pos_mod_f32 as _mlir_pos_mod_f32,
-    _mlir_region_az_bins as _mlir_region_az_bins,
-    _sortable_depth_u32 as _sortable_depth_u32,
-    isect_tiles_lidar_pallas as isect_tiles_lidar_pallas,
+    _eval3d_lidar_fwd_pallas,
 )
 
 
@@ -493,6 +478,3 @@ def rasterize_eval3d_lidar_pallas(
         cnt.reshape(*out_shape) if return_sample_counts else None,
         rnor.reshape(*out_shape, 3) if return_normals else None,
     )
-
-
-__all__ = ["isect_tiles_lidar_pallas", "rasterize_eval3d_lidar_pallas"]

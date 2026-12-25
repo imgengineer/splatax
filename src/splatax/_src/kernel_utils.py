@@ -124,12 +124,18 @@ def _should_use_aos_eval3d(
     )
 
 
-__all__ = [
-    "_accutile_tsm1",
-    "_bucket_pairs",
-    "_eval3d_fwd_stride",
-    "_safe_contrib_inputs",
-    "_should_use_aos_2dgs",
-    "_should_use_aos_eval3d",
-    "_unpack_cot_f32",
-]
+def _sh_coeff_mode(
+    lead: tuple[int, ...], batch: tuple[int, ...], n_cams: int, n_gauss: int
+) -> int | None:
+    """How the GPU kernels index spherical harmonics coefficients of shape ``(*lead, K, D)``.
+
+    0: own coefficients for each camera, 1: for each batch element, 2: shared by all. ``None``: the
+    kernels cannot broadcast this shape.
+    """
+    if lead == (*batch, n_cams, n_gauss):
+        return 0
+    if lead in ((*batch, n_gauss), (*batch, 1, n_gauss)):
+        return 1
+    if lead[-1:] == (n_gauss,) and all(d == 1 for d in lead[:-1]):
+        return 2
+    return None

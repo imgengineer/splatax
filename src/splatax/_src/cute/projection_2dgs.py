@@ -12,18 +12,11 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from ..kernel_utils import _bucket_pairs
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._projection_2dgs_kernels import (
-    _conics_from_2dgs_kernel as _conics_from_2dgs_kernel,
-    _eval_2dgs_ell_conic as _eval_2dgs_ell_conic,
-    _proj_2dgs_bwd_kernel as _proj_2dgs_bwd_kernel,
-    _proj_2dgs_fwd_kernel as _proj_2dgs_fwd_kernel,
-    _store_2dgs_ell_conic as _store_2dgs_ell_conic,
-    _zero_proj2d_grads_kernel as _zero_proj2d_grads_kernel,
-    launch_conics_from_2dgs as launch_conics_from_2dgs,
-    launch_proj_2dgs_bwd as launch_proj_2dgs_bwd,
-    launch_proj_2dgs_fwd as launch_proj_2dgs_fwd,
+    launch_conics_from_2dgs,
+    launch_proj_2dgs_bwd,
+    launch_proj_2dgs_fwd,
 )
 
 
@@ -81,8 +74,6 @@ def _get_proj_2dgs_fwd_call(
     near_plane: float,
     far_plane: float,
     radius_clip: float,
-    packed_mode: int = 0,
-    out_n: int = 0,
     has_ell_opa: bool = False,
     ell_include_lp_pad: bool = True,
     visible_only: bool = False,
@@ -92,26 +83,18 @@ def _get_proj_2dgs_fwd_call(
 
     n_total = n_bc * n_gauss
     n_vis_words = (n_gauss + 31) // 32
-    n_o = n_total if packed_mode == 0 else max(out_n, 1)
-    vis_n = n_total if packed_mode == 1 else 1
-    bcg_n = n_o if packed_mode == 2 else 1
-    geom_n = 1 if packed_mode == 1 else n_o
-    ell_m_n = n_total * 2 if (packed_mode == 0 and has_ell_opa) else 1
-    ell_c_n = n_total * 3 if (packed_mode == 0 and has_ell_opa) else 1
-    vw_n = n_bc * n_vis_words if (packed_mode == 0 and emit_words) else 1
+    ell_m_n = n_total * 2 if has_ell_opa else 1
+    ell_c_n = n_total * 3 if has_ell_opa else 1
+    vw_n = n_bc * n_vis_words if emit_words else 1
     return cutlass_call(
         launch_proj_2dgs_fwd,
         compile_key=launch_proj_2dgs_fwd,
         output_shape_dtype=(
-            jax.ShapeDtypeStruct((vis_n,), jnp.int8),
-            jax.ShapeDtypeStruct((bcg_n,), jnp.int32),
-            jax.ShapeDtypeStruct((bcg_n,), jnp.int32),
-            jax.ShapeDtypeStruct((bcg_n,), jnp.int32),
-            jax.ShapeDtypeStruct((geom_n * 2,), jnp.int32),
-            jax.ShapeDtypeStruct((geom_n * 2,), jnp.float32),
-            jax.ShapeDtypeStruct((geom_n,), jnp.float32),
-            jax.ShapeDtypeStruct((geom_n * 9,), jnp.float32),
-            jax.ShapeDtypeStruct((geom_n * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
+            jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
+            jax.ShapeDtypeStruct((n_total,), jnp.float32),
+            jax.ShapeDtypeStruct((n_total * 9,), jnp.float32),
+            jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
             jax.ShapeDtypeStruct((ell_m_n,), jnp.float32),
             jax.ShapeDtypeStruct((ell_c_n,), jnp.float32),
             jax.ShapeDtypeStruct((vw_n,), jnp.int32),
@@ -127,11 +110,10 @@ def _get_proj_2dgs_fwd_call(
         near_plane=near_plane,
         far_plane=far_plane,
         radius_clip=radius_clip,
-        packed_mode=packed_mode,
-        has_ell_opa=has_ell_opa and packed_mode == 0,
+        has_ell_opa=has_ell_opa,
         ell_include_lp_pad=ell_include_lp_pad,
-        visible_only=visible_only and packed_mode == 0,
-        emit_words=emit_words and packed_mode == 0,
+        visible_only=visible_only,
+        emit_words=emit_words,
     )
 
 
@@ -144,7 +126,6 @@ def _get_proj_2dgs_bwd_call(
     n_gauss: int,
     single_cam: bool,
     compute_cam_grad: bool,
-    packed: bool = False,
     visible_only: bool = False,
     has_vis_words: bool = False,
 ):
@@ -171,7 +152,6 @@ def _get_proj_2dgs_bwd_call(
         n_vis_words=n_vis_words,
         single_cam=single_cam,
         compute_cam_grad=compute_cam_grad,
-        packed=packed,
         visible_only=visible_only,
         has_vis_words=has_vis_words,
     )
@@ -201,10 +181,8 @@ def _proj_2dgs_cute_op(
     vis_words: bool,
 ):
     del compute_cam_grad
-    n_bc = B * C
-    n_total = n_bc * N
     fwd = _get_proj_2dgs_fwd_call(
-        n_bc,
+        B * C,
         C,
         N,
         width,
@@ -212,18 +190,12 @@ def _proj_2dgs_cute_op(
         near_plane,
         far_plane,
         radius_clip,
-        0,
-        n_total,
         has_ell_opa,
         ell_include_lp_pad,
         visible_only,
         vis_words,
     )
-    d_i8 = jnp.zeros((1,), dtype=jnp.int8)
-    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
-    _, _, _, _, radii, m2d, depths, rt, normals, ell_m2d, ell_con, vw = fwd(
-        m_f, q_f, s_f, vm_f, k_f, d_i8, d_i32, ell_opa_f
-    )
+    radii, m2d, depths, rt, normals, ell_m2d, ell_con, vw = fwd(m_f, q_f, s_f, vm_f, k_f, ell_opa_f)
     out: tuple[Array, ...] = (radii, m2d, depths, rt, normals)
     if has_ell_opa:
         out = (*out, ell_m2d, ell_con)
@@ -308,20 +280,15 @@ def _proj_2dgs_cute_bwd(
         N,
         C == 1,
         compute_cam_grad,
-        False,
         visible_only,
         vis_words,
     )
-    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
     gm, gq, gs, gvm = bwd(
         m_f,
         q_f,
         s_f,
         vm_f,
         k_f,
-        d_i32,
-        d_i32,
-        d_i32,
         rad_or_vw,
         rt,
         m2d,
@@ -337,142 +304,6 @@ def _proj_2dgs_cute_bwd(
 _proj_2dgs_cute_op.defvjp(vma_fwd(_proj_2dgs_cute_fwd), vma_bwd(_proj_2dgs_cute_bwd))
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(7, 17)))
-@vary_outputs
-def _proj_2dgs_packed_op(
-    m_f,
-    q_f,
-    s_f,
-    vm_f,
-    k_f,
-    vis_a,
-    slots_a,
-    B: int,
-    C: int,
-    N: int,
-    width: int,
-    height: int,
-    near_plane: float,
-    far_plane: float,
-    radius_clip: float,
-    nnz: int,
-    compute_cam_grad: bool,
-):
-    del compute_cam_grad
-    n_bc = B * C
-    alloc_nnz = _bucket_pairs(nnz)
-    fwd = _get_proj_2dgs_fwd_call(
-        n_bc, C, N, width, height, near_plane, far_plane, radius_clip, 2, alloc_nnz
-    )
-    d_f32 = jnp.zeros((1,), dtype=jnp.float32)
-    _, b_ids, c_ids, g_ids, radii, m2d, depths, rt, normals, _, _, _ = fwd(
-        m_f, q_f, s_f, vm_f, k_f, vis_a, slots_a, d_f32
-    )
-    return (
-        b_ids[:nnz],
-        c_ids[:nnz],
-        g_ids[:nnz],
-        radii[: nnz * 2],
-        m2d[: nnz * 2],
-        depths[:nnz],
-        rt[: nnz * 9],
-        normals[: nnz * 3],
-    )
-
-
-def _proj_2dgs_packed_fwd(
-    m_f,
-    q_f,
-    s_f,
-    vm_f,
-    k_f,
-    vis_a,
-    slots_a,
-    B,
-    C,
-    N,
-    width,
-    height,
-    near_plane,
-    far_plane,
-    radius_clip,
-    nnz,
-    compute_cam_grad,
-):
-    out = _proj_2dgs_packed_op(
-        m_f,
-        q_f,
-        s_f,
-        vm_f,
-        k_f,
-        vis_a,
-        slots_a,
-        B,
-        C,
-        N,
-        width,
-        height,
-        near_plane,
-        far_plane,
-        radius_clip,
-        nnz,
-        compute_cam_grad,
-    )
-    b_ids, c_ids, g_ids, radii, m2d, _, rt, _ = out
-    return out, (m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, radii, rt, m2d)
-
-
-def _proj_2dgs_packed_bwd(
-    B, C, N, width, height, near_plane, far_plane, radius_clip, nnz, compute_cam_grad, res, g_out
-):
-    del width, height, near_plane, far_plane, radius_clip
-    m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, radii, rt, m2d = res
-    _, _, _, _, v_m2d, v_dep, v_rt, v_nor = g_out
-    alloc_nnz = _bucket_pairs(nnz)
-    pad = alloc_nnz - nnz
-    vm2d_f = v_m2d.astype(jnp.float32).reshape(-1)
-    vdep_f = v_dep.astype(jnp.float32).reshape(-1)
-    vrt_f = v_rt.astype(jnp.float32).reshape(-1)
-    vnor_f = v_nor.astype(jnp.float32).reshape(-1)
-    if pad > 0:
-        id_pad_mode = "edge" if nnz > 0 else "constant"
-        b_ids = jnp.pad(b_ids, (0, pad), mode=id_pad_mode)
-        c_ids = jnp.pad(c_ids, (0, pad), mode=id_pad_mode)
-        g_ids = jnp.pad(g_ids, (0, pad))
-        radii = jnp.pad(radii, (0, pad * 2))
-        rt = jnp.pad(rt, (0, pad * 9))
-        m2d = jnp.pad(m2d, (0, pad * 2))
-        vm2d_f = jnp.pad(vm2d_f, (0, pad * 2))
-        vdep_f = jnp.pad(vdep_f, (0, pad))
-        vrt_f = jnp.pad(vrt_f, (0, pad * 9))
-        vnor_f = jnp.pad(vnor_f, (0, pad * 3))
-    bwd = _get_proj_2dgs_bwd_call(
-        alloc_nnz, max(B * N, 1), max(B * C, 1), C, N, C == 1, compute_cam_grad, True
-    )
-    gm, gq, gs, gvm = bwd(
-        m_f,
-        q_f,
-        s_f,
-        vm_f,
-        k_f,
-        b_ids,
-        c_ids,
-        g_ids,
-        radii,
-        rt,
-        m2d,
-        vm2d_f,
-        vdep_f,
-        vrt_f,
-        vnor_f,
-    )
-    gvm_ret = gvm if compute_cam_grad else jnp.zeros_like(vm_f)
-    return gm, gq, gs, gvm_ret, jnp.zeros_like(k_f), None, None
-
-
-_proj_2dgs_packed_op.defvjp(vma_fwd(_proj_2dgs_packed_fwd), vma_bwd(_proj_2dgs_packed_bwd))
-
-
 def fully_fused_projection_2dgs_cute(
     means: Array,
     quats: Array,
@@ -485,16 +316,13 @@ def fully_fused_projection_2dgs_cute(
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
     compute_cam_grad: bool = True,
-    packed: bool = False,
     *,
     ell_opacities: Array | None = None,
     ell_include_lp_pad: bool = True,
     visible_only: bool = False,
     vis_words: bool = False,
 ):
-    """CuTe GPU fused 2DGS dense or packed projection with exact analytical custom_vjp."""
-    if packed and (ell_opacities is not None or visible_only or vis_words):
-        raise ValueError("ell_opacities/visible_only/vis_words require packed=False")
+    """CuTe GPU fused 2DGS projection with exact analytical custom_vjp."""
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
@@ -502,18 +330,6 @@ def fully_fused_projection_2dgs_cute(
     out_prefix = (*batch_shape, C, N)
     n_vis_words = (N + 31) // 32
     if B * C * N == 0:
-        if packed:
-            return (
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((B * C + 1,), dtype=jnp.int32),
-                jnp.zeros((0, 2), dtype=jnp.int32),
-                jnp.zeros((0, 2), dtype=jnp.float32),
-                jnp.zeros((0,), dtype=jnp.float32),
-                jnp.zeros((0, 3, 3), dtype=jnp.float32),
-                jnp.zeros((0, 3), dtype=jnp.float32),
-            )
         base_empty: tuple[Array, ...] = (
             jnp.zeros((*out_prefix, 2), dtype=jnp.int32),
             jnp.zeros((*out_prefix, 2), dtype=jnp.float32),
@@ -538,84 +354,6 @@ def fully_fused_projection_2dgs_cute(
     k_f = jax.lax.stop_gradient(
         jnp.broadcast_to(Ks, (*batch_shape, C, 3, 3)).astype(jnp.float32).reshape(-1)
     )
-
-    if packed:
-        n_bc = B * C
-        vis_call = _get_proj_2dgs_fwd_call(
-            n_bc,
-            C,
-            N,
-            int(width),
-            int(height),
-            float(near_plane),
-            float(far_plane),
-            float(radius_clip),
-            1,
-            1,
-        )
-        d_i8 = jnp.zeros((1,), dtype=jnp.int8)
-        d_i32 = jnp.zeros((1,), dtype=jnp.int32)
-        d_f32 = jnp.zeros((1,), dtype=jnp.float32)
-        vis_u8 = vis_call(
-            jax.lax.stop_gradient(m_f),
-            jax.lax.stop_gradient(q_f),
-            jax.lax.stop_gradient(s_f),
-            jax.lax.stop_gradient(vm_f),
-            k_f,
-            d_i8,
-            d_i32,
-            d_f32,
-        )[0]
-        slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
-        indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
-        if isinstance(slots, jax.core.Tracer):
-            raise ValueError(
-                "project_2dgs(..., packed=True) has data-dependent output length "
-                "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
-            )
-        nnz = int(slots[-1])
-        if nnz == 0:
-            return (
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                indptr,
-                jnp.zeros((0, 2), dtype=jnp.int32),
-                jnp.zeros((0, 2), dtype=jnp.float32),
-                jnp.zeros((0,), dtype=jnp.float32),
-                jnp.zeros((0, 3, 3), dtype=jnp.float32),
-                jnp.zeros((0, 3), dtype=jnp.float32),
-            )
-        b_ids, c_ids, g_ids, radii, m2d, depths, rt, normals = _proj_2dgs_packed_op(
-            m_f,
-            q_f,
-            s_f,
-            vm_f,
-            k_f,
-            vis_u8,
-            slots,
-            B,
-            C,
-            N,
-            int(width),
-            int(height),
-            float(near_plane),
-            float(far_plane),
-            float(radius_clip),
-            nnz,
-            bool(compute_cam_grad),
-        )
-        return (
-            b_ids,
-            c_ids,
-            g_ids,
-            indptr,
-            radii.reshape(nnz, 2),
-            m2d.reshape(nnz, 2),
-            depths.reshape(nnz),
-            rt.reshape(nnz, 3, 3),
-            normals.reshape(nnz, 3),
-        )
 
     has_ell_opa = ell_opacities is not None
     ell_opa_f = (
@@ -661,6 +399,3 @@ def fully_fused_projection_2dgs_cute(
     if vis_words:
         base_out = (*base_out, out[-1].reshape(*out_prefix[:-1], n_vis_words))
     return base_out
-
-
-__all__ = ["conics_from_2dgs_cute", "fully_fused_projection_2dgs_cute"]

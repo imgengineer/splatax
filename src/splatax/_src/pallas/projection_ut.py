@@ -37,29 +37,16 @@ from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat
 from ._projection_ut_math import (
-    _EPS_F32 as _EPS_F32,
-    _INV_TWO_PI as _INV_TWO_PI,
-    _LN2 as _LN2,
-    _TWO_PI as _TWO_PI,
-    _f32_clamp as _f32_clamp,
-    _f32_max as _f32_max,
-    _f32_min as _f32_min,
-    _i32_max as _i32_max,
-    _i32_min as _i32_min,
-    _load_const_idx as _load_const_idx,
-    _load_off as _load_off,
-    _mlir_distort_ext_ray as _mlir_distort_ext_ray,
-    _mlir_eval_bivariate_poly as _mlir_eval_bivariate_poly,
-    _mlir_in_bounds as _mlir_in_bounds,
-    _mlir_pos_mod_2pi as _mlir_pos_mod_2pi,
-    _mlir_project_cam_pt as _mlir_project_cam_pt,
-    _mlir_quat_rotate as _mlir_quat_rotate,
-    _mlir_quat_slerp as _mlir_quat_slerp,
-    _mlir_relative_time as _mlir_relative_time,
-    _select_sigma_point as _select_sigma_point,
-)
-from ._projection_ut_pinhole import (
-    fully_fused_projection_ut_pinhole_pallas as fully_fused_projection_ut_pinhole_pallas,
+    _EPS_F32,
+    _LN2,
+    _f32_max,
+    _f32_min,
+    _load_off,
+    _mlir_project_cam_pt,
+    _mlir_quat_rotate,
+    _mlir_quat_slerp,
+    _mlir_relative_time,
+    _select_sigma_point,
 )
 from ._ptx import _ptx_abs, _ptx_ld_global_v4_f32, _ptx_st_global_v2_f32, _ptx_st_global_v2_i32
 
@@ -1155,9 +1142,3 @@ def fully_fused_projection_ut_pallas(
         conics.reshape(*out_prefix, 3),
         comp.reshape(*out_prefix) if calc_compensations else None,
     )
-
-
-__all__ = [
-    "fully_fused_projection_ut_pallas",
-    "fully_fused_projection_ut_pinhole_pallas",
-]

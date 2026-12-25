@@ -22,12 +22,8 @@ from jaxlib.mlir.dialects import (
 )
 
 from ._adam_common import (
-    _INV_SH_C0 as _INV_SH_C0,
-    _SHN_CS_MAX_ROWS_BLACKWELL as _SHN_CS_MAX_ROWS_BLACKWELL,
-    _mlir_adam_elem as _mlir_adam_elem,
+    _mlir_adam_elem,
 )
-from ._adam_tail import selective_adam_trainer_tail_pallas as selective_adam_trainer_tail_pallas
-from ._mcmc_noise import mcmc_inject_noise_pallas as mcmc_inject_noise_pallas
 from ._mgpu import _is_blackwell, mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _check_i32_offsets
 from ._ptx import (
@@ -669,12 +665,3 @@ def prep_scales_opacities_pallas(scales_raw: Array, opacities_raw: Array) -> tup
         pdl_launch=True,
     )(sc_flat, op_flat)
     return osc.reshape(scales_raw.shape), oop.reshape(opacities_raw.shape)
-
-
-__all__ = [
-    "mcmc_inject_noise_pallas",
-    "prep_scales_opacities_pallas",
-    "selective_adam_fused6_pallas",
-    "selective_adam_pallas",
-    "selective_adam_trainer_tail_pallas",
-]

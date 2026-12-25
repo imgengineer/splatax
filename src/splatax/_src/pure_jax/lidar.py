@@ -53,10 +53,6 @@ def _isect_tiles_lidar(
     radii: Array,
     depths: Array,
     sort: bool = True,
-    packed: bool = False,
-    n_images: int | None = None,
-    image_ids: Array | None = None,
-    gaussian_ids: Array | None = None,
     *,
     max_isects: int | None = None,
 ) -> tuple[Array, Array, Array]:
@@ -72,22 +68,13 @@ def _isect_tiles_lidar(
     cdf_el = jnp.asarray(tiling.cdf_elevation, dtype=jnp.int32)
     cdf_mask = jnp.asarray(tiling.cdf_dense_ray_mask, dtype=jnp.int32)
 
-    if packed:
-        if n_images is None or image_ids is None or gaussian_ids is None:
-            raise ValueError("packed=True requires n_images, image_ids, and gaussian_ids")
-        m2d = jnp.asarray(means2d, dtype=jnp.float32)
-        rad = jnp.asarray(radii, dtype=jnp.int32)
-        dep = jnp.asarray(depths, dtype=jnp.float32)
-        img_ids = jnp.asarray(image_ids, dtype=jnp.uint32)
-        m_entries = int(dep.shape[0])
-    else:
-        n_gauss = int(depths.shape[-1])
-        n_imgs = int(math.prod(depths.shape[:-1])) if depths.ndim > 1 else 1
-        m_entries = n_imgs * n_gauss
-        m2d = jnp.asarray(means2d, dtype=jnp.float32).reshape(m_entries, 2)
-        rad = jnp.asarray(radii, dtype=jnp.int32).reshape(m_entries, 2)
-        dep = jnp.asarray(depths, dtype=jnp.float32).reshape(m_entries)
-        img_ids = jnp.repeat(jnp.arange(n_imgs, dtype=jnp.uint32), n_gauss)
+    n_gauss = int(depths.shape[-1])
+    n_imgs = int(math.prod(depths.shape[:-1])) if depths.ndim > 1 else 1
+    m_entries = n_imgs * n_gauss
+    m2d = jnp.asarray(means2d, dtype=jnp.float32).reshape(m_entries, 2)
+    rad = jnp.asarray(radii, dtype=jnp.int32).reshape(m_entries, 2)
+    dep = jnp.asarray(depths, dtype=jnp.float32).reshape(m_entries)
+    img_ids = jnp.repeat(jnp.arange(n_imgs, dtype=jnp.uint32), n_gauss)
 
     if m_entries == 0:
         return (
@@ -192,11 +179,9 @@ def _isect_tiles_lidar(
     cum = _isect_end_offsets(tiles_per_gauss, num_tiles)
     starts = cum - tiles_per_gauss
 
-    is_padded = max_isects is not None
     if max_isects is None:
         if isinstance(cum, jax.core.Tracer):
             alloc = min(m_entries * num_tiles, max(m_entries * 64, 4096))
-            is_padded = True
         else:
             total = _check_isects(int(cum[-1]))
             if total == 0:
@@ -242,5 +227,4 @@ def _isect_tiles_lidar(
         isect_out = (tile_keys.astype(jnp.int64) << jnp.int64(32)) | depth_keys.astype(jnp.int64)
     else:
         isect_out = tile_keys
-    del is_padded
     return tiles_per_gauss.reshape(orig_shape), isect_out, flatten_ids

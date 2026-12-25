@@ -39,15 +39,6 @@ from ._common import (
     _st_global_u64,
     _syncthreads_or,
 )
-from ._inference_proj import (
-    _decode_ho_u as _decode_ho_u,
-    _eval_sh_basis_k as _eval_sh_basis_k,
-    _f16_bits_to_f32 as _f16_bits_to_f32,
-    _get_infer_proj_sh_call as _get_infer_proj_sh_call,
-    _infer_proj_sh_kernel as _infer_proj_sh_kernel,
-    infer_proj_sh_cute as infer_proj_sh_cute,
-    launch_infer_proj_sh as launch_infer_proj_sh,
-)
 from ._rasterize_3dgs_fwd import _cull_limit, _rect_min_sigma_le_pair_x
 from .rasterize import _lpt_tile_order, _should_use_lpt
 
@@ -1233,10 +1224,3 @@ def infer_rasterize_macro16_cute(
     return rgb.reshape(1, image_height, image_width, 3), alpha.reshape(
         1, image_height, image_width, 1
     )
-
-
-__all__ = [
-    "infer_proj_sh_cute",
-    "infer_rasterize_macro16_cute",
-    "infer_rasterize_rgbt_f16_cute",
-]

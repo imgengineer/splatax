@@ -391,7 +391,6 @@ def _count_lidar_tiles_pallas(
 
 def _emit_lidar_tiles_pallas(
     bounds: Array,
-    img_1d: Array,
     order: Array,
     counts_ord: Array,
     end_offsets_ord: Array,
@@ -401,17 +400,16 @@ def _emit_lidar_tiles_pallas(
     n_az: int,
     tile_n_bits: int,
     alloc_pairs: int,
-    packed: bool,
     use_radix: bool,
 ) -> tuple[Array, Array]:
     block = 256
 
-    def kernel(bnd_ref, img_ref, ord_ref, cnt_ref, end_ref, out_keys_ref, out_fids_ref):
+    def kernel(bnd_ref, ord_ref, cnt_ref, end_ref, out_keys_ref, out_fids_ref):
         @plgpu.inline_mgpu(
-            arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_RO, _REF_RO, _REF_WO, _REF_WO),
+            arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_RO, _REF_WO, _REF_WO),
             return_type=(),
         )
-        def _run_emit(ctx, bndr, imgr, ordr, cntr, endr, okr, ofr):
+        def _run_emit(ctx, bndr, ordr, cntr, endr, okr, ofr):
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
@@ -434,10 +432,7 @@ def _emit_lidar_tiles_pallas(
                 with ir.InsertionPoint(if_cnt.then_block):
                     g = memref_d.load(ordr, [ord_idx]) if use_radix else ord_i
                     g_idx = arith.index_cast(idx_ty, g)
-                    if packed:
-                        img_id = memref_d.load(imgr, [g_idx])
-                    else:
-                        img_id = arith.divui(g, arith.constant(i32, n_gauss_per_img))
+                    img_id = arith.divui(g, arith.constant(i32, n_gauss_per_img))
                     img_prefix = (
                         img_id
                         if tile_n_bits == 0
@@ -487,7 +482,7 @@ def _emit_lidar_tiles_pallas(
                     scf.yield_([])
                 scf.yield_([])
 
-        _run_emit(bnd_ref, img_ref, ord_ref, cnt_ref, end_ref, out_keys_ref, out_fids_ref)
+        _run_emit(bnd_ref, ord_ref, cnt_ref, end_ref, out_keys_ref, out_fids_ref)
 
     return mgpu_call(
         kernel,
@@ -499,7 +494,7 @@ def _emit_lidar_tiles_pallas(
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
-    )(bounds, img_1d, order, counts_ord, end_offsets_ord)
+    )(bounds, order, counts_ord, end_offsets_ord)
 
 
 def _sortable_depth_u32(d: Array) -> Array:
@@ -517,9 +512,6 @@ def isect_tiles_lidar_pallas(
     radii: Array,
     depths: Array,
     sort: bool = True,
-    packed: bool = False,
-    n_images: int | None = None,
-    image_ids: Array | None = None,
     *,
     max_isects: int | None = None,
     skip_tail: bool = False,
@@ -538,18 +530,9 @@ def isect_tiles_lidar_pallas(
     cdf_el = jnp.asarray(tiling.cdf_elevation, dtype=jnp.int32).reshape(-1)
     cdf_mask = jnp.asarray(tiling.cdf_dense_ray_mask, dtype=jnp.int32).reshape(-1)
 
-    if packed:
-        if n_images is None or image_ids is None:
-            raise ValueError("packed=True requires n_images and image_ids")
-        n_imgs = int(n_images)
-        n_gauss_per_img = 1
-        m_entries = int(depths.shape[0])
-        img_1d = jnp.asarray(image_ids, dtype=jnp.int32).reshape(-1)
-    else:
-        n_gauss_per_img = int(depths.shape[-1])
-        n_imgs = int(math.prod(depths.shape[:-1])) if depths.ndim > 1 else 1
-        m_entries = n_imgs * n_gauss_per_img
-        img_1d = jnp.zeros((1,), dtype=jnp.int32)
+    n_gauss_per_img = int(depths.shape[-1])
+    n_imgs = int(math.prod(depths.shape[:-1])) if depths.ndim > 1 else 1
+    m_entries = n_imgs * n_gauss_per_img
 
     if m_entries == 0:
         res_empty = (
@@ -654,7 +637,6 @@ def isect_tiles_lidar_pallas(
 
     tile_keys, flatten_ids = _emit_lidar_tiles_pallas(
         bounds,
-        img_1d,
         order,
         counts_ord,
         end_offsets_ord,
@@ -663,7 +645,6 @@ def isect_tiles_lidar_pallas(
         n_az=n_az,
         tile_n_bits=tile_n_bits,
         alloc_pairs=alloc_pairs,
-        packed=packed,
         use_radix=use_radix,
     )
 

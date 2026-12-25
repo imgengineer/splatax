@@ -16,28 +16,19 @@ from jax import (
 )
 from jax.pallas import cdiv
 
+from ..kernel_utils import _sh_coeff_mode
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._mgpu import mgpu_arange, mgpu_call, mgpu_full, mgpu_program_id, mgpu_zeros
 from ._mgpu_mem import mgpu_any_cta, mgpu_load, mgpu_store
 from ._sh_bwd_kernels import (
-    _sh_dense_bwd_coalesced_pallas as _sh_dense_bwd_coalesced_pallas,
-    _sh_dense_bwd_pallas as _sh_dense_bwd_pallas,
-    _sh_dirs_bwd_pallas as _sh_dirs_bwd_pallas,
+    _sh_dense_bwd_pallas,
 )
 from ._sh_common import (
-    _compute_o_cam as _compute_o_cam,
-    _mlir_load_ocam as _mlir_load_ocam,
-    _mlir_ptr_aligned_16 as _mlir_ptr_aligned_16,
-    _mlir_sh_bases_eval as _mlir_sh_bases_eval,
-    _mlir_sh_deriv_accum as _mlir_sh_deriv_accum,
-    _mlir_view_sh_bases as _mlir_view_sh_bases,
-    _sh_bases_and_derivs as _sh_bases_and_derivs,
-    _sh_view_dirs as _sh_view_dirs,
+    _compute_o_cam,
+    _sh_bases_and_derivs,
 )
 from ._sh_fwd_kernels import (
-    _sh_dense_fwd_coalesced_pallas as _sh_dense_fwd_coalesced_pallas,
-    _sh_dirs_fwd_pallas as _sh_dirs_fwd_pallas,
-    _sh_rgb3_masked_pallas as _sh_rgb3_masked_pallas,
+    _sh_dense_fwd_coalesced_pallas,
 )
 
 
@@ -278,119 +269,12 @@ def _sh_dense_pallas_bwd(
 _sh_dense_pallas_op.defvjp(vma_fwd(_sh_dense_pallas_fwd), vma_bwd(_sh_dense_pallas_bwd))
 
 
-@functools.partial(
-    jax.custom_vjp,
-    nondiff_argnums=(3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
-)
-@vary_outputs
-def _sh_dirs_pallas_op(
-    dirs_1d,
-    coeffs_1d,
-    mask_1d,
-    m_count: int,
-    c_total_elems: int,
-    n_cams: int,
-    n_gauss: int,
-    k_stride: int,
-    deg: int,
-    cdim: int,
-    coeff_mode: int,
-    has_mask: bool,
-    direct_coeff_store: bool,
-):
-    del c_total_elems, direct_coeff_store
-    return _sh_dirs_fwd_pallas(
-        dirs_1d,
-        coeffs_1d,
-        mask_1d,
-        m_count=m_count,
-        n_cams=n_cams,
-        n_gauss=n_gauss,
-        k_stride=k_stride,
-        deg=deg,
-        cdim=cdim,
-        coeff_mode=coeff_mode,
-        has_mask=has_mask,
-    )
-
-
-def _sh_dirs_pallas_fwd(
-    dirs_1d,
-    coeffs_1d,
-    mask_1d,
-    m_count,
-    c_total_elems,
-    n_cams,
-    n_gauss,
-    k_stride,
-    deg,
-    cdim,
-    coeff_mode,
-    has_mask,
-    direct_coeff_store,
-):
-    out = _sh_dirs_fwd_pallas(
-        dirs_1d,
-        coeffs_1d,
-        mask_1d,
-        m_count=m_count,
-        n_cams=n_cams,
-        n_gauss=n_gauss,
-        k_stride=k_stride,
-        deg=deg,
-        cdim=cdim,
-        coeff_mode=coeff_mode,
-        has_mask=has_mask,
-    )
-    return out, (dirs_1d, coeffs_1d, mask_1d)
-
-
-def _sh_dirs_pallas_bwd(
-    m_count,
-    c_total_elems,
-    n_cams,
-    n_gauss,
-    k_stride,
-    deg,
-    cdim,
-    coeff_mode,
-    has_mask,
-    direct_coeff_store,
-    res,
-    v_out,
-):
-    dirs_1d, coeffs_1d, mask_1d = res
-    gd, gc = _sh_dirs_bwd_pallas(
-        dirs_1d,
-        coeffs_1d,
-        mask_1d,
-        v_out.astype(jnp.float32).reshape(-1),
-        m_count=m_count,
-        c_total_elems=c_total_elems,
-        n_cams=n_cams,
-        n_gauss=n_gauss,
-        k_stride=k_stride,
-        deg=deg,
-        cdim=cdim,
-        coeff_mode=coeff_mode,
-        has_mask=has_mask,
-        direct_coeff_store=direct_coeff_store,
-    )
-    return gd, gc, None
-
-
-_sh_dirs_pallas_op.defvjp(vma_fwd(_sh_dirs_pallas_fwd), vma_bwd(_sh_dirs_pallas_bwd))
-
-
 def spherical_harmonics_pallas(
     degrees_to_use: int,
     means: Array,
     viewmats: Array,
     coeffs: Array | tuple[Array, Array],
     masks: Array | None = None,
-    batch_ids: Array | None = None,
-    camera_ids: Array | None = None,
-    gaussian_ids: Array | None = None,
     viewmats_rs: Array | None = None,
     *,
     clamp_rgb: bool = False,
@@ -402,252 +286,158 @@ def spherical_harmonics_pallas(
     active_degree: Array | None = None,
     shn_v_gate: tuple[Array, Array] | None = None,
 ) -> Array:
-    """Pallas Mosaic GPU spherical harmonics (degrees 0..4, FP32/FP16/BF16, dense & packed)."""
+    """Pallas Mosaic GPU spherical harmonics (degrees 0..4, FP32/FP16/BF16)."""
     if not 0 <= degrees_to_use <= 4:
         raise ValueError(f"degrees_to_use must be in [0, 4], got {degrees_to_use}")
     num_bases = (degrees_to_use + 1) ** 2
     is_split = isinstance(coeffs, tuple)
 
-    # Dense fast path (handles 3DGS / 2DGS / 3DGUT training, rendering, and rolling shutter)
-    if gaussian_ids is None and means.shape[:-2] == viewmats.shape[:-3]:
-        batch_shape = means.shape[:-2]
-        B = int(math.prod(batch_shape)) if batch_shape else 1
-        n_cams = int(viewmats.shape[-3])
-        n_gauss = int(means.shape[-2])
-        out_batch_shape = (*batch_shape, n_cams, n_gauss)
-        if is_split:
-            sh0, shN = coeffs[0], coeffs[1]
-            c_lead_ok = int(sh0.shape[-2]) == 1
-            k_stride = int(sh0.shape[-2]) + int(shN.shape[-2])
-            cdim = int(sh0.shape[-1])
-            c_lead = sh0.shape[:-2]
-            c_dtype = sh0.dtype
-        else:
-            c_lead_ok = True
-            k_stride = int(coeffs.shape[-2])
-            cdim = int(coeffs.shape[-1])
-            c_lead = coeffs.shape[:-2]
-            c_dtype = coeffs.dtype
-        if k_stride < num_bases:
-            raise ValueError(
-                f"coeffs needs at least {num_bases} bases for degree {degrees_to_use}, "
-                f"got {k_stride}"
-            )
-        if B * n_cams * n_gauss == 0:
-            return jnp.zeros((*out_batch_shape, cdim), dtype=jnp.float32)
+    batch_shape = means.shape[:-2]
+    B = int(math.prod(batch_shape)) if batch_shape else 1
+    n_cams = int(viewmats.shape[-3])
+    n_gauss = int(means.shape[-2])
+    out_batch_shape = (*batch_shape, n_cams, n_gauss)
+    if is_split:
+        sh0, shN = coeffs[0], coeffs[1]
+        k_stride = int(sh0.shape[-2]) + int(shN.shape[-2])
+        cdim = int(sh0.shape[-1])
+        c_lead = sh0.shape[:-2]
+        c_dtype = sh0.dtype
+    else:
+        k_stride = int(coeffs.shape[-2])
+        cdim = int(coeffs.shape[-1])
+        c_lead = coeffs.shape[:-2]
+        c_dtype = coeffs.dtype
+    if k_stride < num_bases:
+        raise ValueError(
+            f"coeffs needs at least {num_bases} bases for degree {degrees_to_use}, got {k_stride}"
+        )
+    if B * n_cams * n_gauss == 0:
+        return jnp.zeros((*out_batch_shape, cdim), dtype=jnp.float32)
 
-        coeff_mode: int | None = None
-        if c_lead_ok:
-            if c_lead == out_batch_shape:
-                coeff_mode = 0
-            elif c_lead == (*batch_shape, n_gauss) or (
-                len(c_lead) == len(out_batch_shape)
-                and c_lead[:-2] == batch_shape
-                and c_lead[-2] == 1
-                and c_lead[-1] == n_gauss
-            ):
-                coeff_mode = 1
-            elif c_lead == (n_gauss,) or (
-                len(c_lead) >= 1 and all(d == 1 for d in c_lead[:-1]) and c_lead[-1] == n_gauss
-            ):
-                coeff_mode = 2
-        if coeff_mode is not None:
-            direct_coeff_store = (
-                coeff_mode == 0
-                or (coeff_mode == 1 and n_cams == 1)
-                or (coeff_mode == 2 and B * n_cams == 1)
-            )
+    coeff_mode = _sh_coeff_mode(c_lead, batch_shape, n_cams, n_gauss)
+    if coeff_mode is None:
+        raise ValueError(f"Cannot broadcast coefficients {c_lead} to {out_batch_shape}")
+    direct_coeff_store = (
+        coeff_mode == 0
+        or (coeff_mode == 1 and n_cams == 1)
+        or (coeff_mode == 2 and B * n_cams == 1)
+    )
 
-            vm_o = viewmats if compute_cam_grad else jax.lax.stop_gradient(viewmats)
-            vm_rs_o = (
-                viewmats_rs
-                if (viewmats_rs is None or compute_cam_grad)
-                else jax.lax.stop_gradient(viewmats_rs)
-            )
-            inline_vm = bool(
-                viewmats_rs is None
-                and degrees_to_use >= 1
-                and cdim <= 4
-                and k_stride <= 25
-                and direct_coeff_store
-                and n_cams == 1
-            )
-            if inline_vm:
-                oc_flat = vm_o.astype(jnp.float32).reshape(-1)
-                oc_grad_elems = max(B * n_cams * 3, 1)
-            else:
-                ocam = _compute_o_cam(vm_o, vm_rs_o)
-                oc_flat = ocam.astype(jnp.float32).reshape(-1)
-                oc_grad_elems = max(int(oc_flat.size), 1)
-
-            m_flat = means.astype(jnp.float32).reshape(-1)
-            use_rad_mask = (
-                radii_mask is not None
-                and radii_mask.dtype == jnp.int32
-                and radii_mask.shape == (*out_batch_shape, 2)
-            )
-            has_mask = use_rad_mask or (masks is not None)
-            if use_rad_mask:
-                assert radii_mask is not None
-                mask_arg = radii_mask.reshape(-1)
-            elif masks is not None:
-                mask_arg = jnp.broadcast_to(masks, out_batch_shape).astype(jnp.int8).reshape(-1)
-            else:
-                mask_arg = jnp.zeros((1,), dtype=jnp.int8)
-            if is_split:
-                c0_flat = coeffs[0].astype(jnp.float32).reshape(-1)
-                cN_flat = (
-                    coeffs[1].astype(jnp.float32).reshape(-1)
-                    if coeffs[1].size > 0
-                    else jnp.zeros((1,), dtype=jnp.float32)
-                )
-                c0_elems = max(int(c0_flat.size), 1)
-                cN_elems = max(int(cN_flat.size), 1)
-            else:
-                c0_flat = coeffs.astype(jnp.float32).reshape(-1)
-                cN_flat = jnp.zeros((1,), dtype=jnp.float32)
-                c0_elems = max(int(c0_flat.size), 1)
-                cN_elems = 1
-            if defer_bwd and not (
-                is_split
-                and c_dtype == jnp.float32
-                and n_cams == 1
-                and direct_coeff_store
-                and int(c0_flat.size) == B * n_cams * n_gauss * cdim
-            ):
-                raise ValueError(
-                    "defer_bwd needs split float32 coefficients (sh0, shN) of a single camera"
-                )
-
-            if active_degree is not None and not defer_bwd:
-                raise ValueError("active_degree requires defer_bwd=True")
-            has_act_deg = active_degree is not None
-            has_v_gate = shn_v_gate is not None
-            if has_v_gate and not (defer_bwd and has_mask and is_split and B * n_cams == 1):
-                raise ValueError(
-                    "shn_v_gate requires single-camera masked split SH with defer_bwd=True"
-                )
-            meta_deg: list[Array] = []
-            if active_degree is not None:
-                meta_deg.append(jnp.asarray(active_degree, dtype=jnp.int32).reshape(1))
-            if shn_v_gate is not None:
-                vg_arr, vg_thr = shn_v_gate
-                meta_deg.append(
-                    jax.lax.bitcast_convert_type(
-                        jnp.asarray(vg_thr, dtype=jnp.float32).reshape(1), jnp.int32
-                    )
-                )
-                v_gate_arg = jnp.asarray(vg_arr, dtype=jnp.float32).reshape(-1)
-            else:
-                v_gate_arg = jnp.zeros((1,), dtype=jnp.float32)
-            act_deg_arg = (
-                jnp.concatenate(meta_deg, axis=0) if meta_deg else jnp.zeros((1,), dtype=jnp.int32)
-            )
-            out_flat = _sh_dense_pallas_op(
-                m_flat,
-                oc_flat,
-                c0_flat,
-                cN_flat,
-                mask_arg,
-                act_deg_arg,
-                v_gate_arg,
-                B,
-                n_cams,
-                n_gauss,
-                max(int(m_flat.size), 1),
-                oc_grad_elems,
-                c0_elems,
-                cN_elems,
-                k_stride,
-                degrees_to_use,
-                cdim,
-                coeff_mode,
-                has_mask,
-                direct_coeff_store,
-                n_cams == 1,
-                is_split,
-                clamp_rgb,
-                bool(skip_shN_grad and is_split),
-                bool(compute_cam_grad),
-                bool(defer_bwd),
-                bool(visible_only and defer_bwd and use_rad_mask),
-                inline_vm,
-                has_act_deg,
-                has_v_gate,
-            )
-            return out_flat.reshape(*out_batch_shape, cdim)
-
-    # Packed / broadcast Pallas Mosaic GPU path
-    if defer_bwd:
-        raise ValueError("defer_bwd is not supported for packed or broadcast inputs")
-    vm_d = viewmats if compute_cam_grad else jax.lax.stop_gradient(viewmats)
-    vm_rs_d = (
+    vm_o = viewmats if compute_cam_grad else jax.lax.stop_gradient(viewmats)
+    vm_rs_o = (
         viewmats_rs
         if (viewmats_rs is None or compute_cam_grad)
         else jax.lax.stop_gradient(viewmats_rs)
     )
+    inline_vm = bool(
+        viewmats_rs is None
+        and degrees_to_use >= 1
+        and cdim <= 4
+        and k_stride <= 25
+        and direct_coeff_store
+        and n_cams == 1
+    )
+    if inline_vm:
+        oc_flat = vm_o.astype(jnp.float32).reshape(-1)
+        oc_grad_elems = max(B * n_cams * 3, 1)
+    else:
+        ocam = _compute_o_cam(vm_o, vm_rs_o)
+        oc_flat = ocam.astype(jnp.float32).reshape(-1)
+        oc_grad_elems = max(int(oc_flat.size), 1)
+
+    m_flat = means.astype(jnp.float32).reshape(-1)
+    use_rad_mask = (
+        radii_mask is not None
+        and radii_mask.dtype == jnp.int32
+        and radii_mask.shape == (*out_batch_shape, 2)
+    )
+    has_mask = use_rad_mask or (masks is not None)
+    if use_rad_mask:
+        assert radii_mask is not None
+        mask_arg = radii_mask.reshape(-1)
+    elif masks is not None:
+        mask_arg = jnp.broadcast_to(masks, out_batch_shape).astype(jnp.int8).reshape(-1)
+    else:
+        mask_arg = jnp.zeros((1,), dtype=jnp.int8)
     if is_split:
-        shN_in = jax.lax.stop_gradient(coeffs[1]) if skip_shN_grad else coeffs[1]
-        coeffs_arr = jnp.concatenate([coeffs[0], shN_in], axis=-2)
-    else:
-        coeffs_arr = coeffs
-    if coeffs_arr.shape[-2] < num_bases:
-        raise ValueError(
-            f"coeffs needs at least {num_bases} bases for degree {degrees_to_use}, "
-            f"got {coeffs_arr.shape[-2]}"
+        c0_flat = coeffs[0].astype(jnp.float32).reshape(-1)
+        cN_flat = (
+            coeffs[1].astype(jnp.float32).reshape(-1)
+            if coeffs[1].size > 0
+            else jnp.zeros((1,), dtype=jnp.float32)
         )
-
-    dirs = _sh_view_dirs(means, vm_d, vm_rs_d, batch_ids, camera_ids, gaussian_ids)
-    out_batch_shape = dirs.shape[:-1]
-    m_count = int(math.prod(out_batch_shape)) if out_batch_shape else 1
-    k_stride = int(coeffs_arr.shape[-2])
-    cdim = int(coeffs_arr.shape[-1])
-    if gaussian_ids is not None:
-        coeff_mode = 0
-        n_cams = 1
-        n_gauss = m_count
+        c0_elems = max(int(c0_flat.size), 1)
+        cN_elems = max(int(cN_flat.size), 1)
     else:
-        n_cams = int(viewmats.shape[-3])
-        n_gauss = int(means.shape[-2])
-        if coeffs_arr.ndim == 3 and dirs.ndim >= 4:
-            coeff_mode = 2
-        elif coeffs_arr.ndim == dirs.ndim:
-            coeff_mode = 1
-        else:
-            coeff_mode = 0
+        c0_flat = coeffs.astype(jnp.float32).reshape(-1)
+        cN_flat = jnp.zeros((1,), dtype=jnp.float32)
+        c0_elems = max(int(c0_flat.size), 1)
+        cN_elems = 1
+    if defer_bwd and not (
+        is_split
+        and c_dtype == jnp.float32
+        and n_cams == 1
+        and direct_coeff_store
+        and int(c0_flat.size) == B * n_cams * n_gauss * cdim
+    ):
+        raise ValueError("defer_bwd needs split float32 coefficients (sh0, shN) of a single camera")
 
-    if m_count == 0:
-        return jnp.zeros((*out_batch_shape, cdim), dtype=jnp.float32)
-
-    has_mask = masks is not None
-    mask_arg = (
-        jnp.zeros((1,), dtype=jnp.int8)
-        if not has_mask
-        else jnp.broadcast_to(masks, out_batch_shape).astype(jnp.int8).reshape(-1)
+    if active_degree is not None and not defer_bwd:
+        raise ValueError("active_degree requires defer_bwd=True")
+    has_act_deg = active_degree is not None
+    has_v_gate = shn_v_gate is not None
+    if has_v_gate and not (defer_bwd and has_mask and is_split and B * n_cams == 1):
+        raise ValueError("shn_v_gate requires single-camera masked split SH with defer_bwd=True")
+    meta_deg: list[Array] = []
+    if active_degree is not None:
+        meta_deg.append(jnp.asarray(active_degree, dtype=jnp.int32).reshape(1))
+    if shn_v_gate is not None:
+        vg_arr, vg_thr = shn_v_gate
+        meta_deg.append(
+            jax.lax.bitcast_convert_type(
+                jnp.asarray(vg_thr, dtype=jnp.float32).reshape(1), jnp.int32
+            )
+        )
+        v_gate_arg = jnp.asarray(vg_arr, dtype=jnp.float32).reshape(-1)
+    else:
+        v_gate_arg = jnp.zeros((1,), dtype=jnp.float32)
+    act_deg_arg = (
+        jnp.concatenate(meta_deg, axis=0) if meta_deg else jnp.zeros((1,), dtype=jnp.int32)
     )
-    c_total_elems = int(coeffs_arr.size)
-    direct_coeff_store = (
-        coeff_mode == 0
-        or (coeff_mode == 1 and n_cams == 1)
-        or (coeff_mode == 2 and m_count == n_gauss)
-    )
-    out_flat = _sh_dirs_pallas_op(
-        dirs.astype(jnp.float32).reshape(-1),
-        coeffs_arr.astype(jnp.float32).reshape(-1),
+    out_flat = _sh_dense_pallas_op(
+        m_flat,
+        oc_flat,
+        c0_flat,
+        cN_flat,
         mask_arg,
-        m_count,
-        c_total_elems,
+        act_deg_arg,
+        v_gate_arg,
+        B,
         n_cams,
         n_gauss,
+        max(int(m_flat.size), 1),
+        oc_grad_elems,
+        c0_elems,
+        cN_elems,
         k_stride,
         degrees_to_use,
         cdim,
         coeff_mode,
         has_mask,
         direct_coeff_store,
+        n_cams == 1,
+        is_split,
+        clamp_rgb,
+        bool(skip_shN_grad and is_split),
+        bool(compute_cam_grad),
+        bool(defer_bwd),
+        bool(visible_only and defer_bwd and use_rad_mask),
+        inline_vm,
+        has_act_deg,
+        has_v_gate,
     )
-    out = out_flat.reshape(*out_batch_shape, cdim)
-    return jnp.maximum(out + 0.5, 0.0) if clamp_rgb else out
+    return out_flat.reshape(*out_batch_shape, cdim)
 
 
 def _sh_dense_fwd_pallas(
@@ -815,6 +605,3 @@ def _sh_dense_fwd_pallas(
         grid=(bc_total, n_blocks),
         compiler_params=None,
     )(means_1d, ocam_1d, c0_1d, cN_1d, mask_1d)
-
-
-__all__ = ["spherical_harmonics_pallas"]

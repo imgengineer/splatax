@@ -31,8 +31,8 @@ from ._ptx import (
     _ptx_vote_any,
 )
 from ._sparse_common import (
-    _NEG_LOG2E as _NEG_LOG2E,
-    _mlir_decode_active_tile_pits as _mlir_decode_active_tile_pits,
+    _NEG_LOG2E,
+    _mlir_decode_active_tile_pits,
 )
 
 

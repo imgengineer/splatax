@@ -8,7 +8,7 @@ from __future__ import annotations
 import jax.numpy as jnp
 from jax import Array
 
-from ..numerics import _safe_normalize
+from ..numerics import safe_normalize
 
 
 def invert_poses(m: Array) -> Array:
@@ -118,7 +118,7 @@ def depth_to_points(
     trans = camtoworlds[..., :3, 3]  # [..., 3]
     dirs_world = jnp.einsum("...ij,...hwj->...hwi", rot, dirs_cam, precision="highest")
     if not z_depth:
-        dirs_world = _safe_normalize(dirs_world)
+        dirs_world = safe_normalize(dirs_world)
     return trans[..., None, None, :] + depths * dirs_world
 
 
@@ -164,7 +164,7 @@ def depth_to_normal_cam(depths: Array, Ks: Array) -> Array:
     c_x = inv_fy * s_y * dd_x
     c_y = inv_fx * s_x * dd_y
     c_z = -(u * c_x + v * c_y + (inv_fx * inv_fy) * s_x * s_y)
-    inner = _safe_normalize(jnp.stack([c_x, c_y, c_z], axis=-1))
+    inner = safe_normalize(jnp.stack([c_x, c_y, c_z], axis=-1))
     return normals.at[..., 1:-1, 1:-1, :].set(inner)
 
 
@@ -184,5 +184,5 @@ def depth_to_normal(
         return normals
     dx = points[..., 2:, 1:-1, :] - points[..., :-2, 1:-1, :]
     dy = points[..., 1:-1, 2:, :] - points[..., 1:-1, :-2, :]
-    inner = _safe_normalize(jnp.cross(dx, dy, axis=-1))
+    inner = safe_normalize(jnp.cross(dx, dy, axis=-1))
     return normals.at[..., 1:-1, 1:-1, :].set(inner)

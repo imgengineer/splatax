@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import math
-import sys
 from typing import NamedTuple
 
 import jax
@@ -49,12 +48,6 @@ from ._ptx import (
 )
 from ._sh_common import _mlir_view_sh_bases
 from ._splitk import _mlir_splitk_load_planes, _mlir_splitk_store_planes
-
-
-def _get_cull_q_max() -> float:
-    mod = sys.modules.get("splatax._src.pallas.rasterize")
-    return float(getattr(mod, "_CULL_Q_MAX", 1.0e4)) if mod is not None else 1.0e4
-
 
 _NEG_LOG2E: float = -1.4426950408889634
 
@@ -99,6 +92,10 @@ class DetPerm(NamedTuple):
     limits: Array  # int32[2]: (active segments, rows); later segments and rows are ignored
 
 
+# Margins keeping `_mlir_reaches_rect` strictly conservative in float32 (matching CuTe).
+_CULL_Q_MAX: float = 1.0e4
+
+
 _CULL_SIGMA_REL: float = 4.0e-6
 
 
@@ -135,9 +132,7 @@ def _mlir_cull_terms(
             arith.cmpf(arith.CmpFPredicate.OGT, c0, c0_f),
             arith.cmpf(arith.CmpFPredicate.OGT, det, c0_f),
         ),
-        arith.cmpf(
-            arith.CmpFPredicate.OLT, cc, arith.mulf(arith.constant(f32, _get_cull_q_max()), det)
-        ),
+        arith.cmpf(arith.CmpFPredicate.OLT, cc, arith.mulf(arith.constant(f32, _CULL_Q_MAX), det)),
     )
     return s2, inv, pos_def
 

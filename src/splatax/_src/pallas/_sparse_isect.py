@@ -32,7 +32,6 @@ from .pair_sort import _radix_sort_pairs_pallas
 def _isect_sparse_count_pallas(
     m2d_1d: Array,
     rad_1d: Array,
-    img_1d: Array,
     tile_to_at: Array,
     *,
     m_count: int,
@@ -41,17 +40,16 @@ def _isect_sparse_count_pallas(
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool,
 ) -> Array:
     block = 256
     tiles_per_img = tile_width * tile_height
 
-    def kernel(m2d_ref, rad_ref, img_ref, t2a_ref, out_ref):
+    def kernel(m2d_ref, rad_ref, t2a_ref, out_ref):
         @plgpu.inline_mgpu(
-            arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_RO, _REF_WO),
+            arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_WO),
             return_type=(),
         )
-        def _run_count(ctx, m2r, radr, imgr, t2ar, outr):
+        def _run_count(ctx, m2r, radr, t2ar, outr):
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
@@ -104,11 +102,7 @@ def _isect_sparse_count_pallas(
                         c_th,
                         arith.fptosi(i32, math_d.ceil(arith.mulf(arith.addf(my, ryf), c_inv_ts))),
                     )
-                    img_i = (
-                        memref_d.load(imgr, [i_idx])
-                        if packed
-                        else arith.divui(i_i32, arith.constant(i32, n_gauss_per_img))
-                    )
+                    img_i = arith.divui(i_i32, arith.constant(i32, n_gauss_per_img))
                     in_box = arith.andi(
                         arith.andi(
                             arith.cmpi(arith.CmpIPredicate.sgt, tx1, tx0),
@@ -149,7 +143,7 @@ def _isect_sparse_count_pallas(
                 memref_d.store(if_vis.results[0], outr, [i_idx])
                 scf.yield_([])
 
-        _run_count(m2d_ref, rad_ref, img_ref, t2a_ref, out_ref)
+        _run_count(m2d_ref, rad_ref, t2a_ref, out_ref)
 
     return mgpu_call(
         kernel,
@@ -159,13 +153,12 @@ def _isect_sparse_count_pallas(
         uninit_outputs=True,
         pdl_wait=True,
         pdl_launch=True,
-    )(m2d_1d, rad_1d, img_1d, tile_to_at)
+    )(m2d_1d, rad_1d, tile_to_at)
 
 
 def _isect_sparse_emit_pallas(
     m2d_1d: Array,
     rad_1d: Array,
-    img_1d: Array,
     tile_to_at: Array,
     order: Array,
     offsets_ord: Array,
@@ -177,17 +170,16 @@ def _isect_sparse_emit_pallas(
     tile_width: int,
     tile_height: int,
     alloc: int,
-    packed: bool,
 ) -> tuple[Array, Array]:
     block = 256
     tiles_per_img = tile_width * tile_height
 
-    def kernel(m2d_ref, rad_ref, img_ref, t2a_ref, ord_ref, off_ref, ok_ref, of_ref):
+    def kernel(m2d_ref, rad_ref, t2a_ref, ord_ref, off_ref, ok_ref, of_ref):
         @plgpu.inline_mgpu(
-            arg_types=(*(_REF_RO,) * 6, _REF_WO, _REF_WO),
+            arg_types=(*(_REF_RO,) * 5, _REF_WO, _REF_WO),
             return_type=(),
         )
-        def _run_emit(ctx, m2r, radr, imgr, t2ar, ordr, offr, okr, ofr):
+        def _run_emit(ctx, m2r, radr, t2ar, ordr, offr, okr, ofr):
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
@@ -243,11 +235,7 @@ def _isect_sparse_emit_pallas(
                         c_th,
                         arith.fptosi(i32, math_d.ceil(arith.mulf(arith.addf(my, ryf), c_inv_ts))),
                     )
-                    img_i = (
-                        memref_d.load(imgr, [i_idx])
-                        if packed
-                        else arith.divui(i_i32, arith.constant(i32, n_gauss_per_img))
-                    )
+                    img_i = arith.divui(i_i32, arith.constant(i32, n_gauss_per_img))
                     in_box = arith.andi(
                         arith.andi(
                             arith.cmpi(arith.CmpIPredicate.sgt, tx1, tx0),
@@ -298,7 +286,7 @@ def _isect_sparse_emit_pallas(
                     scf.yield_([])
                 scf.yield_([])
 
-        _run_emit(m2d_ref, rad_ref, img_ref, t2a_ref, ord_ref, off_ref, ok_ref, of_ref)
+        _run_emit(m2d_ref, rad_ref, t2a_ref, ord_ref, off_ref, ok_ref, of_ref)
 
     return mgpu_call(
         kernel,
@@ -310,7 +298,7 @@ def _isect_sparse_emit_pallas(
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
-    )(m2d_1d, rad_1d, img_1d, tile_to_at, order, offsets_ord)
+    )(m2d_1d, rad_1d, tile_to_at, order, offsets_ord)
 
 
 def isect_tiles_sparse_pallas(
@@ -322,12 +310,10 @@ def isect_tiles_sparse_pallas(
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    image_ids: Array | None = None,
     *,
     max_isects: int | None = None,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU active-tile-only intersection -> ``(tile_offsets [AT+1], flatten_ids)``."""
-    packed = image_ids is not None
     at = int(active_tiles.shape[0])
     m2d = jnp.asarray(means2d, dtype=jnp.float32).reshape(-1, 2)
     rad = jnp.asarray(radii, dtype=jnp.int32).reshape(-1, 2)
@@ -337,12 +323,7 @@ def isect_tiles_sparse_pallas(
     if at == 0 or M == 0 or total_tiles == 0:
         return jnp.zeros((at + 1,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.int32)
 
-    n_gauss_per_img = 1 if packed else max(int(depths.shape[-1]), 1)
-    img_arg = (
-        jnp.asarray(image_ids, dtype=jnp.int32).reshape(-1)
-        if packed
-        else jnp.zeros((1,), dtype=jnp.int32)
-    )
+    n_gauss_per_img = max(int(depths.shape[-1]), 1)
     at_i32 = jnp.asarray(active_tiles, dtype=jnp.int32).reshape(-1)
     valid_at = (at_i32 >= 0) & (at_i32 < total_tiles)
     safe_at = jnp.where(valid_at, at_i32, total_tiles)
@@ -355,7 +336,6 @@ def isect_tiles_sparse_pallas(
     counts = _isect_sparse_count_pallas(
         m2d.reshape(-1),
         rad.reshape(-1),
-        img_arg,
         tile_to_at,
         m_count=M,
         n_gauss_per_img=n_gauss_per_img,
@@ -363,7 +343,6 @@ def isect_tiles_sparse_pallas(
         tile_size=int(tile_size),
         tile_width=int(tile_width),
         tile_height=int(tile_height),
-        packed=packed,
     )
 
     _, order = jax.lax.sort((dep, jnp.arange(M, dtype=jnp.int32)), num_keys=1, is_stable=True)
@@ -397,7 +376,6 @@ def isect_tiles_sparse_pallas(
     tkeys, fids = _isect_sparse_emit_pallas(
         m2d.reshape(-1),
         rad.reshape(-1),
-        img_arg,
         tile_to_at,
         order,
         offsets_ord,
@@ -408,7 +386,6 @@ def isect_tiles_sparse_pallas(
         tile_width=int(tile_width),
         tile_height=int(tile_height),
         alloc=alloc,
-        packed=packed,
     )
 
     is_padded = (

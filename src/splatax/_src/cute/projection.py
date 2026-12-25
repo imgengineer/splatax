@@ -12,13 +12,13 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from ..kernel_utils import _bucket_pairs, _unpack_cot_f32
+from ..kernel_utils import _unpack_cot_f32
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._projection_3dgs_bwd import (
-    launch_proj_3dgs_adam as launch_proj_3dgs_adam,
-    launch_proj_3dgs_bwd as launch_proj_3dgs_bwd,
+    launch_proj_3dgs_adam,
+    launch_proj_3dgs_bwd,
 )
-from ._projection_3dgs_fwd import launch_proj_3dgs_fwd as launch_proj_3dgs_fwd
+from ._projection_3dgs_fwd import launch_proj_3dgs_fwd
 
 
 @functools.lru_cache(maxsize=256)
@@ -36,8 +36,6 @@ def _get_proj_fwd_call(
     calc_comp: bool,
     has_opa: bool,
     is_ortho: bool,
-    packed_mode: int = 0,
-    out_n: int = 0,
     visible_only: bool = False,
     fuse_activations: bool = False,
     tc_ts: int = 0,
@@ -48,28 +46,17 @@ def _get_proj_fwd_call(
     from cutlass.jax import cutlass_call
 
     n_total = n_bc * n_gauss
-    n_o = n_total if packed_mode == 0 else max(out_n, 1)
-    vis_n = n_total if packed_mode == 1 else 1
-    bcg_n = n_o if packed_mode == 2 else 1
-    geom_n = 1 if packed_mode == 1 else n_o
-    has_tc = bool(packed_mode == 0 and has_opa and tc_ts > 0)
+    has_tc = bool(has_opa and tc_ts > 0)
     n_vis_words = (n_gauss + 31) // 32
     return cutlass_call(
         launch_proj_3dgs_fwd,
         compile_key=launch_proj_3dgs_fwd,
         output_shape_dtype=(
-            jax.ShapeDtypeStruct((vis_n,), jnp.int8),
-            jax.ShapeDtypeStruct((bcg_n,), jnp.int32),
-            jax.ShapeDtypeStruct((bcg_n,), jnp.int32),
-            jax.ShapeDtypeStruct((bcg_n,), jnp.int32),
-            jax.ShapeDtypeStruct((geom_n * 2,), jnp.int32),
-            jax.ShapeDtypeStruct((geom_n * 2,), jnp.float32),
-            jax.ShapeDtypeStruct((geom_n,), jnp.float32),
-            jax.ShapeDtypeStruct((geom_n * 3,), jnp.float32),
-            jax.ShapeDtypeStruct(
-                (geom_n if ((calc_comp or fuse_activations) and packed_mode != 1) else 1,),
-                jnp.float32,
-            ),
+            jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
+            jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
+            jax.ShapeDtypeStruct((n_total,), jnp.float32),
+            jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((n_total if calc_comp or fuse_activations else 1,), jnp.float32),
             jax.ShapeDtypeStruct((n_total if has_tc else 1,), jnp.int32),
             jax.ShapeDtypeStruct((n_bc * n_vis_words if has_tc else 1,), jnp.int32),
         ),
@@ -92,9 +79,8 @@ def _get_proj_fwd_call(
         calc_comp=calc_comp,
         has_opa=has_opa,
         is_ortho=is_ortho,
-        packed_mode=packed_mode,
-        visible_only=visible_only and packed_mode == 0,
-        fuse_activations=fuse_activations and packed_mode == 0,
+        visible_only=visible_only,
+        fuse_activations=fuse_activations,
         has_tc=has_tc,
         tc_inl=bool(tc_inl and has_tc),
     )
@@ -115,7 +101,6 @@ def _get_proj_bwd_call(
     is_ortho: bool,
     single_cam: bool,
     compute_cam_grad: bool,
-    packed: bool = False,
     has_m2d_grad: bool = True,
     has_dep_grad: bool = True,
     has_con_grad: bool = True,
@@ -159,21 +144,20 @@ def _get_proj_bwd_call(
         is_ortho=is_ortho,
         single_cam=single_cam,
         compute_cam_grad=compute_cam_grad,
-        packed=packed,
         has_m2d_grad=has_m2d_grad,
         has_dep_grad=has_dep_grad,
         has_con_grad=has_con_grad,
         has_cmp_grad=has_cmp_grad,
-        visible_only=visible_only and single_cam and not packed,
+        visible_only=visible_only and single_cam,
         fuse_activations=fuse_activations,
         fuse_comp_opa=fuse_comp_opa,
-        has_vis_words=has_vis_words and not packed,
+        has_vis_words=has_vis_words,
     )
 
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(7, 26)),
+    nondiff_argnums=tuple(range(7, 25)),
 )
 @vary_outputs
 def _proj_3dgs_op(
@@ -198,7 +182,6 @@ def _proj_3dgs_op(
     has_opa: bool,
     is_ortho: bool,
     single_cam: bool,
-    n_total: int,
     compute_cam_grad: bool,
     visible_only: bool,
     defer_activation_bwd: bool,
@@ -229,8 +212,6 @@ def _proj_3dgs_op(
         calc_comp,
         has_opa,
         is_ortho,
-        0,
-        n_total,
         False,
         defer_activation_bwd,
         tc_ts,
@@ -238,11 +219,7 @@ def _proj_3dgs_op(
         tc_th,
         tc_inl,
     )
-    d_i8 = jnp.zeros((1,), dtype=jnp.int8)
-    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
-    _, _, _, _, r, m2d, d, con, comp, counts, vwords = fwd(
-        m_a, q_a, s_a, cov_a, vm_a, ks_a, opa_a, d_i8, d_i32
-    )
+    r, m2d, d, con, comp, counts, vwords = fwd(m_a, q_a, s_a, cov_a, vm_a, ks_a, opa_a)
     if tc_ts > 0:
         return r, m2d, d, con, comp, counts, vwords
     return r, m2d, d, con, comp
@@ -270,7 +247,6 @@ def _proj_3dgs_fwd(
     has_opa,
     is_ortho,
     single_cam,
-    n_total,
     compute_cam_grad,
     visible_only,
     defer_activation_bwd,
@@ -310,8 +286,6 @@ def _proj_3dgs_fwd(
         calc_comp,
         has_opa,
         is_ortho,
-        0,
-        n_total,
         visible_only,
         defer_activation_bwd,
         tc_ts,
@@ -319,11 +293,7 @@ def _proj_3dgs_fwd(
         tc_th,
         tc_inl,
     )
-    d_i8 = jnp.zeros((1,), dtype=jnp.int8)
-    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
-    _, _, _, _, r, m2d, d, con, comp, counts, vwords = fwd(
-        m_a, q_a, s_a, cov_a, vm_a, ks_a, opa_a, d_i8, d_i32
-    )
+    r, m2d, d, con, comp, counts, vwords = fwd(m_a, q_a, s_a, cov_a, vm_a, ks_a, opa_a)
     out = (r, m2d, d, con, comp, counts, vwords) if tc_ts > 0 else (r, m2d, d, con, comp)
     rad_or_words = vwords if tc_ts > 0 else r
     return out, (m_a, q_a, s_a, cov_a, vm_a, ks_a, opa_a, rad_or_words, con, comp)
@@ -344,7 +314,6 @@ def _proj_3dgs_bwd(
     has_opa,
     is_ortho,
     single_cam,
-    n_total,
     compute_cam_grad,
     visible_only,
     defer_activation_bwd,
@@ -370,7 +339,7 @@ def _proj_3dgs_bwd(
     bwd = _get_proj_bwd_call(
         B * N,
         B * C,
-        n_total,
+        B * C * N,
         C,
         N,
         width,
@@ -381,7 +350,6 @@ def _proj_3dgs_bwd(
         is_ortho,
         single_cam,
         compute_cam_grad,
-        False,
         hm2d,
         hdep,
         hcon,
@@ -391,7 +359,6 @@ def _proj_3dgs_bwd(
         fuse_comp_opa,
         has_vis_words,
     )
-    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
     gm, gq, gs, gcov, gvm, gopa = bwd(
         m_a,
         q_a,
@@ -400,9 +367,6 @@ def _proj_3dgs_bwd(
         vm_a,
         ks_a,
         opa_a if fuse_comp_opa else jnp.zeros((1,), dtype=jnp.float32),
-        d_i32,
-        d_i32,
-        d_i32,
         rad_or_words,
         con,
         comp,
@@ -427,262 +391,6 @@ def _proj_3dgs_bwd(
 _proj_3dgs_op.defvjp(vma_fwd(_proj_3dgs_fwd), vma_bwd(_proj_3dgs_bwd), symbolic_zeros=True)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(9, 26)))
-@vary_outputs
-def _proj_3dgs_packed_op(
-    m_a,
-    q_a,
-    s_a,
-    cov_a,
-    vm_a,
-    ks_a,
-    opa_a,
-    vis_a,
-    slots_a,
-    B: int,
-    C: int,
-    N: int,
-    width: int,
-    height: int,
-    eps2d: float,
-    near_plane: float,
-    far_plane: float,
-    radius_clip: float,
-    use_covars: bool,
-    calc_comp: bool,
-    has_opa: bool,
-    is_ortho: bool,
-    single_cam: bool,
-    n_total: int,
-    nnz: int,
-    compute_cam_grad: bool,
-):
-    del single_cam, compute_cam_grad, n_total
-    alloc_nnz = _bucket_pairs(nnz)
-    fwd = _get_proj_fwd_call(
-        B * C,
-        C,
-        N,
-        width,
-        height,
-        eps2d,
-        near_plane,
-        far_plane,
-        radius_clip,
-        use_covars,
-        calc_comp,
-        has_opa,
-        is_ortho,
-        2,
-        alloc_nnz,
-    )
-    _, b_ids, c_ids, g_ids, r, m2d, d, con, comp, _, _ = fwd(
-        m_a, q_a, s_a, cov_a, vm_a, ks_a, opa_a, vis_a, slots_a
-    )
-    return (
-        b_ids[:nnz],
-        c_ids[:nnz],
-        g_ids[:nnz],
-        r[: nnz * 2],
-        m2d[: nnz * 2],
-        d[:nnz],
-        con[: nnz * 3],
-        comp[:nnz] if calc_comp else comp,
-    )
-
-
-def _proj_3dgs_packed_fwd(
-    m_a,
-    q_a,
-    s_a,
-    cov_a,
-    vm_a,
-    ks_a,
-    opa_a,
-    vis_a,
-    slots_a,
-    B,
-    C,
-    N,
-    width,
-    height,
-    eps2d,
-    near_plane,
-    far_plane,
-    radius_clip,
-    use_covars,
-    calc_comp,
-    has_opa,
-    is_ortho,
-    single_cam,
-    n_total,
-    nnz,
-    compute_cam_grad,
-):
-    m_a, q_a, s_a, cov_a, vm_a, ks_a, opa_a, vis_a, slots_a = (
-        m_a.value,
-        q_a.value,
-        s_a.value,
-        cov_a.value,
-        vm_a.value,
-        ks_a.value,
-        opa_a.value,
-        vis_a.value,
-        slots_a.value,
-    )
-    b_ids, c_ids, g_ids, r, m2d, d, con, comp = _proj_3dgs_packed_op(
-        m_a,
-        q_a,
-        s_a,
-        cov_a,
-        vm_a,
-        ks_a,
-        opa_a,
-        vis_a,
-        slots_a,
-        B,
-        C,
-        N,
-        width,
-        height,
-        eps2d,
-        near_plane,
-        far_plane,
-        radius_clip,
-        use_covars,
-        calc_comp,
-        has_opa,
-        is_ortho,
-        single_cam,
-        n_total,
-        nnz,
-        compute_cam_grad,
-    )
-    return (b_ids, c_ids, g_ids, r, m2d, d, con, comp), (
-        m_a,
-        q_a,
-        s_a,
-        cov_a,
-        vm_a,
-        ks_a,
-        opa_a,
-        b_ids,
-        c_ids,
-        g_ids,
-        r,
-        con,
-        comp,
-    )
-
-
-def _proj_3dgs_packed_bwd(
-    B,
-    C,
-    N,
-    width,
-    height,
-    eps2d,
-    near_plane,
-    far_plane,
-    radius_clip,
-    use_covars,
-    calc_comp,
-    has_opa,
-    is_ortho,
-    single_cam,
-    n_total,
-    nnz,
-    compute_cam_grad,
-    res,
-    cotangents,
-):
-    del near_plane, far_plane, radius_clip, has_opa, n_total
-    m_a, q_a, s_a, cov_a, vm_a, ks_a, opa_a, b_ids, c_ids, g_ids, r, con, comp = res
-    _vb, _vc, _vg, _vr, vm2d, vd, vcon, vcomp = cotangents
-    hm2d, vm2d_a = _unpack_cot_f32(vm2d)
-    hdep, vd_a = _unpack_cot_f32(vd)
-    hcon, vcon_a = _unpack_cot_f32(vcon)
-    hcmp, vcomp_a = _unpack_cot_f32(vcomp)
-    alloc_nnz = _bucket_pairs(nnz)
-    pad = alloc_nnz - nnz
-    if pad > 0:
-        id_pad_mode = "edge" if nnz > 0 else "constant"
-        b_ids = jnp.pad(b_ids, (0, pad), mode=id_pad_mode)
-        c_ids = jnp.pad(c_ids, (0, pad), mode=id_pad_mode)
-        g_ids = jnp.pad(g_ids, (0, pad))
-        r = jnp.pad(r, (0, pad * 2))
-        con = jnp.pad(con, (0, pad * 3))
-        if calc_comp:
-            comp = jnp.pad(comp, (0, pad))
-            if hcmp:
-                vcomp_a = jnp.pad(vcomp_a, (0, pad))
-        if hm2d:
-            vm2d_a = jnp.pad(vm2d_a, (0, pad * 2))
-        if hdep:
-            vd_a = jnp.pad(vd_a, (0, pad))
-        if hcon:
-            vcon_a = jnp.pad(vcon_a, (0, pad * 3))
-    bwd = _get_proj_bwd_call(
-        B * N,
-        B * C,
-        alloc_nnz,
-        C,
-        N,
-        width,
-        height,
-        eps2d,
-        use_covars,
-        calc_comp,
-        is_ortho,
-        single_cam,
-        compute_cam_grad,
-        True,
-        hm2d,
-        hdep,
-        hcon,
-        hcmp,
-    )
-    gm, gq, gs, gcov, gvm, _ = bwd(
-        m_a,
-        q_a,
-        s_a,
-        cov_a,
-        vm_a,
-        ks_a,
-        jnp.zeros((1,), dtype=jnp.float32),
-        b_ids,
-        c_ids,
-        g_ids,
-        r,
-        con,
-        comp,
-        vm2d_a,
-        vd_a,
-        vcon_a,
-        vcomp_a,
-    )
-    gq_ret = jnp.zeros_like(q_a) if use_covars else gq
-    gs_ret = jnp.zeros_like(s_a) if use_covars else gs
-    gcov_ret = gcov if use_covars else jnp.zeros_like(cov_a)
-    gvm_ret = gvm if compute_cam_grad else jnp.zeros_like(vm_a)
-    return (
-        gm,
-        gq_ret,
-        gs_ret,
-        gcov_ret,
-        gvm_ret,
-        jnp.zeros_like(ks_a),
-        jnp.zeros_like(opa_a),
-        None,
-        None,
-    )
-
-
-_proj_3dgs_packed_op.defvjp(
-    vma_fwd(_proj_3dgs_packed_fwd), vma_bwd(_proj_3dgs_packed_bwd), symbolic_zeros=True
-)
-
-
 def fully_fused_projection_cute(
     means: Array,
     covars: Array | None,
@@ -700,46 +408,31 @@ def fully_fused_projection_cute(
     camera_model: str = "pinhole",
     opacities: Array | None = None,
     compute_cam_grad: bool = True,
-    packed: bool = False,
     visible_only: bool = False,
     defer_activation_bwd: bool = False,
     tile_count_spec: tuple[int, int, int, bool] | None = None,
 ):
-    """CuTe GPU fused 3DGS dense or packed projection with exact analytical custom_vjp."""
+    """CuTe GPU fused 3DGS projection with exact analytical custom_vjp."""
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
     C = int(viewmats.shape[-3])
-    n_total = B * C * N
     is_ortho = camera_model == "ortho"
     use_covars = covars is not None
     has_opa = opacities is not None
     single_cam = C == 1
-    if tile_count_spec is not None and (packed or not has_opa):
-        raise ValueError("tile_count_spec requires dense projection with opacities")
+    if tile_count_spec is not None and not has_opa:
+        raise ValueError("tile_count_spec requires opacities")
     if defer_activation_bwd and (
-        packed
-        or use_covars
+        use_covars
         or opacities is None
         or C != 1
         or B * N == 0
         or opacities.shape != (*batch_shape, N)
     ):
-        raise ValueError("defer_activation_bwd requires dense single-camera scales and opacities")
+        raise ValueError("defer_activation_bwd requires single-camera scales and opacities")
 
-    if n_total == 0:
-        if packed:
-            return (
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((B * C + 1,), dtype=jnp.int32),
-                jnp.zeros((0, 2), dtype=jnp.int32),
-                jnp.zeros((0, 2), dtype=jnp.float32),
-                jnp.zeros((0,), dtype=jnp.float32),
-                jnp.zeros((0, 3), dtype=jnp.float32),
-                jnp.zeros((0,), dtype=jnp.float32) if calc_compensations else None,
-            )
+    if B * C * N == 0:
         out_b = (*batch_shape, C, N)
         empty_dense = (
             jnp.zeros((*out_b, 2), dtype=jnp.int32),
@@ -793,97 +486,6 @@ def fully_fused_projection_cute(
         q_1d = quats.astype(jnp.float32).reshape(-1)
         s_1d = scales.astype(jnp.float32).reshape(-1)
 
-    if packed:
-        vis_call = _get_proj_fwd_call(
-            B * C,
-            C,
-            N,
-            width,
-            height,
-            float(eps2d),
-            float(near_plane),
-            float(far_plane),
-            float(radius_clip),
-            use_covars,
-            calc_compensations,
-            has_opa,
-            is_ortho,
-            1,
-            1,
-        )
-        d_i8 = jnp.zeros((1,), dtype=jnp.int8)
-        d_i32 = jnp.zeros((1,), dtype=jnp.int32)
-        vis_u8 = vis_call(
-            jax.lax.stop_gradient(means_1d),
-            jax.lax.stop_gradient(q_1d),
-            jax.lax.stop_gradient(s_1d),
-            jax.lax.stop_gradient(cov_1d),
-            jax.lax.stop_gradient(vm_1d),
-            ks_1d,
-            opa_1d,
-            d_i8,
-            d_i32,
-        )[0]
-        slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
-        indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
-        if isinstance(slots, jax.core.Tracer):
-            raise ValueError(
-                "project_3dgs(..., packed=True) has data-dependent output length "
-                "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
-            )
-        nnz = int(slots[-1])
-        if nnz == 0:
-            return (
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                indptr,
-                jnp.zeros((0, 2), dtype=jnp.int32),
-                jnp.zeros((0, 2), dtype=jnp.float32),
-                jnp.zeros((0,), dtype=jnp.float32),
-                jnp.zeros((0, 3), dtype=jnp.float32),
-                jnp.zeros((0,), dtype=jnp.float32) if calc_compensations else None,
-            )
-        b_ids, c_ids, g_ids, r, m2d, d, con, comp = _proj_3dgs_packed_op(
-            means_1d,
-            q_1d,
-            s_1d,
-            cov_1d,
-            vm_1d,
-            ks_1d,
-            opa_1d,
-            vis_u8,
-            slots,
-            B,
-            C,
-            N,
-            width,
-            height,
-            float(eps2d),
-            float(near_plane),
-            float(far_plane),
-            float(radius_clip),
-            use_covars,
-            calc_compensations,
-            has_opa,
-            is_ortho,
-            single_cam,
-            n_total,
-            nnz,
-            bool(compute_cam_grad),
-        )
-        return (
-            b_ids,
-            c_ids,
-            g_ids,
-            indptr,
-            r.reshape(nnz, 2),
-            m2d.reshape(nnz, 2),
-            d.reshape(nnz),
-            con.reshape(nnz, 3),
-            comp.reshape(nnz) if calc_compensations else None,
-        )
-
     op_out = _proj_3dgs_op(
         means_1d,
         q_1d,
@@ -906,7 +508,6 @@ def fully_fused_projection_cute(
         has_opa,
         is_ortho,
         single_cam,
-        n_total,
         bool(compute_cam_grad),
         bool(visible_only),
         bool(defer_activation_bwd),
@@ -1056,6 +657,3 @@ def _projection_adam_cute(
         {**exp_avgs, "quats": mq_new.reshape(n, 4), "scales": ms_new.reshape(n, 3)},
         {**exp_avg_sqs, "quats": vq_new.reshape(n, 4), "scales": vs_new.reshape(n, 3)},
     )
-
-
-__all__ = ["_projection_adam_cute", "fully_fused_projection_cute"]

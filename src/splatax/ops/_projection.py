@@ -13,7 +13,7 @@ from jax import Array
 from .._src import ops
 from .._src.cameras import Cameras, UnscentedTransform
 from .._src.numerics import _quat_scale_to_covar_preci
-from .._src.pure_jax import _proj, _world_to_cam
+from .._src.pure_jax.projection import _proj, _world_to_cam
 
 
 class Projection3D(NamedTuple):

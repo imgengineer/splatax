@@ -19,21 +19,13 @@ from ..cameras import CAM_FTHETA, CAM_LIDAR, Cameras, UnscentedTransform, kernel
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ._common import install_cutlass_jax_rules
 from ._projection_ut_math import (
-    _TWO_PI as _TWO_PI,
-    _distort_ext_ray_cute as _distort_ext_ray_cute,
-    _eval_bivariate_poly_cute as _eval_bivariate_poly_cute,
-    _pos_mod_2pi as _pos_mod_2pi,
-    _project_cam_pt_cute as _project_cam_pt_cute,
-    _quat_rotate_cute as _quat_rotate_cute,
-    _quat_slerp_cute as _quat_slerp_cute,
-    _relative_time_cute as _relative_time_cute,
+    _project_cam_pt_cute,
+    _quat_rotate_cute,
+    _quat_slerp_cute,
+    _relative_time_cute,
 )
 from ._projection_ut_pinhole import (
-    _LN2 as _LN2,
-    _get_proj_ut_pinhole_call as _get_proj_ut_pinhole_call,
-    _proj_ut_pinhole_kernel as _proj_ut_pinhole_kernel,
-    fully_fused_projection_ut_pinhole_cute as fully_fused_projection_ut_pinhole_cute,
-    launch_proj_ut_pinhole as launch_proj_ut_pinhole,
+    _LN2,
 )
 
 # Install the JAX rules for cutlass_call before this module binds a kernel. Under
@@ -878,6 +870,3 @@ def fully_fused_projection_ut_cute(
         conics.reshape(*out_prefix, 3),
         comp.reshape(*out_prefix) if calc_compensations else None,
     )
-
-
-__all__ = ["fully_fused_projection_ut_cute", "fully_fused_projection_ut_pinhole_cute"]

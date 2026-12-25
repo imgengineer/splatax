@@ -22,11 +22,6 @@ from jaxlib.mlir.dialects import (
 )
 
 from ._isect_accutile import _EMIT_WCAP
-from ._isect_compact import (
-    _compact_vis_depth_pallas as _compact_vis_depth_pallas,
-    _fill_tail_pallas as _fill_tail_pallas,
-    _gather_scan_counts_pallas as _gather_scan_counts_pallas,
-)
 from ._isect_emit_helpers import _make_emit_helpers_for_config
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
@@ -50,14 +45,12 @@ def _emit_tiles_pallas(
     rad_1d: Array,
     con_1d: Array,
     opa_1d: Array,
-    img_1d: Array,
     order: Array,
     counts_ord: Array,
     end_offsets_ord: Array,
     *,
     n_entries: int,
     n_gauss_per_img: int,
-    packed: bool,
     ordered: bool,
     tile_size: int,
     tile_width: int,
@@ -113,7 +106,6 @@ def _emit_tiles_pallas(
         lp_filter_inv_sq=lp_filter_inv_sq,
         max_pairs=max_pairs,
         n_gauss_per_img=n_gauss_per_img,
-        packed=packed,
         tile_height=tile_height,
         tile_n_bits=tile_n_bits,
         tile_size=tile_size,
@@ -128,7 +120,6 @@ def _emit_tiles_pallas(
         opar,
         em2r,
         vidsr,
-        imgr,
         ordr,
         cntr,
         endr,
@@ -183,7 +174,7 @@ def _emit_tiles_pallas(
             _emit_one_per_thread,
             _emit_one_coop_large,
         ) = _make_emit_helpers(
-            m2r, radr, conr, opar, em2r, imgr, okr, ofr, s_keys_ir, s_fids_ir, lane_i32, w_sm_i32
+            m2r, radr, conr, opar, em2r, okr, ofr, s_keys_ir, s_fids_ir, lane_i32, w_sm_i32
         )
 
         in_range = arith.cmpi(arith.CmpIPredicate.slt, j_i32, lim)
@@ -561,7 +552,6 @@ def _emit_tiles_pallas(
             opa_ref,
             em2_ref,
             vids_ref,
-            img_ref,
             ord_ref,
             cnt_ref,
             end_ref,
@@ -575,7 +565,7 @@ def _emit_tiles_pallas(
             del _ok_in_ref, _of_in_ref
 
             @plgpu.inline_mgpu(
-                arg_types=(*(_REF_RO,) * 12, _REF_RW, _REF_RW),
+                arg_types=(*(_REF_RO,) * 11, _REF_RW, _REF_RW),
                 return_type=(),
             )
             def _run_big(
@@ -586,7 +576,6 @@ def _emit_tiles_pallas(
                 opar,
                 em2r,
                 vidsr,
-                imgr,
                 ordr,
                 cntr,
                 endr,
@@ -608,7 +597,7 @@ def _emit_tiles_pallas(
 
                 n_big = arith.minsi(memref_d.load(bstr, [c0_idx]), c_bcap)
                 _, _, _, _, _, _, _emit_one_coop_large = _make_emit_helpers(
-                    m2r, radr, conr, opar, em2r, imgr, okr, ofr, None, None, lane_i32, None
+                    m2r, radr, conr, opar, em2r, okr, ofr, None, None, lane_i32, None
                 )
 
                 # Interleave the first warp of each CTA, then stride through the queue.
@@ -637,7 +626,6 @@ def _emit_tiles_pallas(
                 opa_ref,
                 em2_ref,
                 vids_ref,
-                img_ref,
                 ord_ref,
                 cnt_ref,
                 end_ref,
@@ -654,7 +642,7 @@ def _emit_tiles_pallas(
                 jax.ShapeDtypeStruct((max_pairs,), jnp.int32),
             ),
             grid=(big_grid,),
-            input_output_aliases={12: 0, 13: 1},
+            input_output_aliases={11: 0, 12: 1},
             uninit_outputs=True,
             num_threads=1,
             pdl_wait=True,
@@ -666,7 +654,6 @@ def _emit_tiles_pallas(
             opa_1d,
             em2_in,
             vids_in,
-            img_1d,
             order,
             counts_ord,
             end_offsets_ord,
@@ -688,7 +675,6 @@ def _emit_tiles_pallas(
                 opa_ref,
                 em2_ref,
                 vids_ref,
-                img_ref,
                 ord_ref,
                 cnt_ref,
                 end_ref,
@@ -705,7 +691,7 @@ def _emit_tiles_pallas(
 
                 @plgpu.inline_mgpu(
                     arg_types=(
-                        *(_REF_RO,) * 11,
+                        *(_REF_RO,) * 10,
                         _REF_WO,
                         _REF_WO,
                         _REF_WO,
@@ -723,7 +709,6 @@ def _emit_tiles_pallas(
                     opar,
                     em2r,
                     vidsr,
-                    imgr,
                     ordr,
                     cntr,
                     endr,
@@ -743,7 +728,6 @@ def _emit_tiles_pallas(
                         opar,
                         em2r,
                         vidsr,
-                        imgr,
                         ordr,
                         cntr,
                         endr,
@@ -763,7 +747,6 @@ def _emit_tiles_pallas(
                     opa_ref,
                     em2_ref,
                     vids_ref,
-                    img_ref,
                     ord_ref,
                     cnt_ref,
                     end_ref,
@@ -785,7 +768,7 @@ def _emit_tiles_pallas(
                     jax.ShapeDtypeStruct((1,), jnp.uint32),
                 ),
                 grid=(cdiv(n_entries, block),),
-                input_output_aliases={11: 3},
+                input_output_aliases={10: 3},
                 uninit_outputs=True,
                 scratch_types=(
                     plgpu.SMEM((warps * smem_wcap,), key_dtype),
@@ -801,7 +784,6 @@ def _emit_tiles_pallas(
                 opa_1d,
                 em2_in,
                 vids_in,
-                img_1d,
                 order,
                 counts_ord,
                 end_offsets_ord,
@@ -817,7 +799,6 @@ def _emit_tiles_pallas(
             opa_ref,
             em2_ref,
             vids_ref,
-            img_ref,
             ord_ref,
             cnt_ref,
             end_ref,
@@ -829,7 +810,7 @@ def _emit_tiles_pallas(
         ):
             @plgpu.inline_mgpu(
                 arg_types=(
-                    *(_REF_RO,) * 11,
+                    *(_REF_RO,) * 10,
                     _REF_WO,
                     _REF_WO,
                     _REF_RW,
@@ -845,7 +826,6 @@ def _emit_tiles_pallas(
                 opar,
                 em2r,
                 vidsr,
-                imgr,
                 ordr,
                 cntr,
                 endr,
@@ -863,7 +843,6 @@ def _emit_tiles_pallas(
                     opar,
                     em2r,
                     vidsr,
-                    imgr,
                     ordr,
                     cntr,
                     endr,
@@ -881,7 +860,6 @@ def _emit_tiles_pallas(
                 opa_ref,
                 em2_ref,
                 vids_ref,
-                img_ref,
                 ord_ref,
                 cnt_ref,
                 end_ref,
@@ -913,7 +891,6 @@ def _emit_tiles_pallas(
             opa_1d,
             em2_in,
             vids_in,
-            img_1d,
             order,
             counts_ord,
             end_offsets_ord,
@@ -929,7 +906,6 @@ def _emit_tiles_pallas(
             opa_ref,
             em2_ref,
             vids_ref,
-            img_ref,
             ord_ref,
             cnt_ref,
             end_ref,
@@ -944,7 +920,7 @@ def _emit_tiles_pallas(
 
             @plgpu.inline_mgpu(
                 arg_types=(
-                    *(_REF_RO,) * 11,
+                    *(_REF_RO,) * 10,
                     _REF_WO,
                     _REF_WO,
                     _REF_WO,
@@ -960,7 +936,6 @@ def _emit_tiles_pallas(
                 opar,
                 em2r,
                 vidsr,
-                imgr,
                 ordr,
                 cntr,
                 endr,
@@ -978,7 +953,6 @@ def _emit_tiles_pallas(
                     opar,
                     em2r,
                     vidsr,
-                    imgr,
                     ordr,
                     cntr,
                     endr,
@@ -998,7 +972,6 @@ def _emit_tiles_pallas(
                 opa_ref,
                 em2_ref,
                 vids_ref,
-                img_ref,
                 ord_ref,
                 cnt_ref,
                 end_ref,
@@ -1018,7 +991,7 @@ def _emit_tiles_pallas(
                 jax.ShapeDtypeStruct((1,), jnp.uint32),
             ),
             grid=(cdiv(n_entries, block),),
-            input_output_aliases={11: 3},
+            input_output_aliases={10: 3},
             uninit_outputs=True,
             num_threads=2,
             pdl_wait=True,
@@ -1030,7 +1003,6 @@ def _emit_tiles_pallas(
             opa_1d,
             em2_in,
             vids_in,
-            img_1d,
             order,
             counts_ord,
             end_offsets_ord,
@@ -1046,7 +1018,6 @@ def _emit_tiles_pallas(
         opa_ref,
         em2_ref,
         vids_ref,
-        img_ref,
         ord_ref,
         cnt_ref,
         end_ref,
@@ -1056,15 +1027,13 @@ def _emit_tiles_pallas(
     ):
         @plgpu.inline_mgpu(
             arg_types=(
-                *(_REF_RO,) * 11,
+                *(_REF_RO,) * 10,
                 _REF_WO,
                 _REF_WO,
             ),
             return_type=(),
         )
-        def _run_emit(
-            ctx, m2r, radr, conr, opar, em2r, vidsr, imgr, ordr, cntr, endr, acr, okr, ofr
-        ):
+        def _run_emit(ctx, m2r, radr, conr, opar, em2r, vidsr, ordr, cntr, endr, acr, okr, ofr):
             del ctx
             _emit_body(
                 m2r,
@@ -1073,7 +1042,6 @@ def _emit_tiles_pallas(
                 opar,
                 em2r,
                 vidsr,
-                imgr,
                 ordr,
                 cntr,
                 endr,
@@ -1091,7 +1059,6 @@ def _emit_tiles_pallas(
             opa_ref,
             em2_ref,
             vids_ref,
-            img_ref,
             ord_ref,
             cnt_ref,
             end_ref,
@@ -1117,7 +1084,6 @@ def _emit_tiles_pallas(
         opa_1d,
         em2_in,
         vids_in,
-        img_1d,
         order,
         counts_ord,
         end_offsets_ord,

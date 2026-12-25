@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-import jax.numpy as jnp
-from jax import Array
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
     arith,
@@ -89,20 +87,3 @@ def _mlir_cov_from_rot_scale(
         math_d.fma(m10, m20, math_d.fma(m11, m21, arith.mulf(m12, m22))),
         math_d.fma(m20, m20, math_d.fma(m21, m21, arith.mulf(m22, m22))),
     )
-
-
-def _mask_packed_flat(slots: Array, cap: int, items: tuple[Array, ...]) -> tuple[Array, ...]:
-    """Zero uninitialized tail slots ``[slots[-1], cap)`` of bucketed packed outputs."""
-    valid = jnp.arange(cap, dtype=jnp.int32) < slots[-1]
-    masked: list[Array] = []
-    for arr in items:
-        n_el = int(arr.shape[0])
-        z = jnp.zeros((), dtype=arr.dtype)
-        if n_el == cap:
-            masked.append(jnp.where(valid, arr, z))
-        elif n_el > cap and n_el % cap == 0:
-            width = n_el // cap
-            masked.append(jnp.where(valid[:, None], arr.reshape(cap, width), z).reshape(n_el))
-        else:
-            masked.append(arr)
-    return tuple(masked)

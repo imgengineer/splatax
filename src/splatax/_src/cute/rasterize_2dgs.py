@@ -16,28 +16,11 @@ from ..kernel_utils import _should_use_aos_2dgs
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._rasterize_2dgs_bwd import (
-    _backward_2dgs_kernel as _backward_2dgs_kernel,
-    _zero_2dgs_grads_kernel as _zero_2dgs_grads_kernel,
-    _zero_2dgs_grads_vis_kernel as _zero_2dgs_grads_vis_kernel,
-    launch_backward_2dgs as launch_backward_2dgs,
+    launch_backward_2dgs,
 )
-from ._rasterize_2dgs_bwd_fused import _backward_2dgs_fused_kernel as _backward_2dgs_fused_kernel
 from ._rasterize_2dgs_fwd import (
-    _BWD_SPLIT_STRIDE_2DGS as _BWD_SPLIT_STRIDE_2DGS,
-    _CULL2D_S2_ABS as _CULL2D_S2_ABS,
-    _CULL2D_S2_REL as _CULL2D_S2_REL,
-    _CULL2D_Z_REL as _CULL2D_Z_REL,
-    _2dgs_edge_misses as _2dgs_edge_misses,
-    _2dgs_plane_bound as _2dgs_plane_bound,
-    _2dgs_reaches_rect_vals as _2dgs_reaches_rect_vals,
-    _aos_m_to_cofactors_inplace_v4 as _aos_m_to_cofactors_inplace_v4,
-    _clamp0 as _clamp0,
-    _compute_cofactors_to_smem_v4 as _compute_cofactors_to_smem_v4,
-    _forward_2dgs_fused_256_kernel as _forward_2dgs_fused_256_kernel,
-    _forward_2dgs_kernel as _forward_2dgs_kernel,
-    _pack_aos_2dgs_kernel as _pack_aos_2dgs_kernel,
-    _zero_i32_one_kernel as _zero_i32_one_kernel,
-    launch_forward_2dgs as launch_forward_2dgs,
+    _BWD_SPLIT_STRIDE_2DGS,
+    launch_forward_2dgs,
 )
 from .rasterize import _lpt_tile_order, _should_use_lpt
 
@@ -861,6 +844,3 @@ def rasterize_2dgs_cute(
         distort.reshape(*batch_img_shape, image_height, image_width, 1),
         med.reshape(*batch_img_shape, image_height, image_width, 1),
     )
-
-
-__all__ = ["rasterize_2dgs_cute"]

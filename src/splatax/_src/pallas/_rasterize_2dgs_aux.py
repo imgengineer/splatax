@@ -87,6 +87,10 @@ def _mlir_compute_cofactors(
     )
 
 
+# Test hook: False makes the fused kernels visit every Gaussian of each chunk, as before culling.
+_CULL_2DGS: bool = True
+
+
 # Slack keeping `_mlir_2dgs_reaches_rect` conservative against float32 rounding: relative slack on
 # the range of each cofactor plane, and relative and absolute slack on the squared-radius threshold.
 _CULL2D_Z_REL: float = 1.0e-5

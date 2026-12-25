@@ -34,9 +34,6 @@ def _proj_3dgs_bwd_kernel(
     viewmats: cute.Tensor,
     Ks: cute.Tensor,
     opa_in: cute.Tensor,
-    b_ids: cute.Tensor,
-    c_ids: cute.Tensor,
-    g_ids: cute.Tensor,
     radii: cute.Tensor,  # [n_total * 2] i32 or vis_words [B * C * n_vis_words] i32
     conics: cute.Tensor,
     comps: cute.Tensor,
@@ -50,7 +47,6 @@ def _proj_3dgs_bwd_kernel(
     g_covars: cute.Tensor,
     g_viewmats: cute.Tensor,
     g_opa: cute.Tensor,
-    n_total: int,
     n_cams: int,
     n_gauss: int,
     n_vis_words: int,
@@ -62,7 +58,6 @@ def _proj_3dgs_bwd_kernel(
     is_ortho: cutlass.Constexpr,
     single_cam: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
-    packed: cutlass.Constexpr,
     has_m2d_grad: cutlass.Constexpr,
     has_dep_grad: cutlass.Constexpr,
     has_con_grad: cutlass.Constexpr,
@@ -80,20 +75,7 @@ def _proj_3dgs_bwd_kernel(
     vm_smem = SmemAllocator().allocate_tensor(
         cutlass.Float32, cute.make_layout(8 * 12 if compute_cam_grad else 1)
     )
-    if cutlass.const_expr(packed):
-        elem = bidx * 256 + tid
-        in_b = elem < n_total
-        first_idx = bidx * 256
-        last_idx = cute.min(bidx * 256 + 255, n_total - 1)
-        first_bc = b_ids[first_idx] * n_cams + c_ids[first_idx]
-        last_bc = b_ids[last_idx] * n_cams + c_ids[last_idx]
-        same_bc = first_bc == last_bc
-    else:
-        bc_grid = bidy
-        elem = bidx * 256 + tid
-        in_b = elem < n_gauss
-        first_bc = bc_grid
-        same_bc = True
+    n = bidx * 256 + tid
 
     if bidx == 0 and bidy == 0 and tid == 0:
         z0_init = cute.Float32(0.0)
@@ -101,7 +83,7 @@ def _proj_3dgs_bwd_kernel(
             g_viewmats[0] = z0_init
         if cutlass.const_expr(not fuse_comp_opa):
             g_opa[0] = z0_init
-        if cutlass.const_expr(single_cam and not packed):
+        if cutlass.const_expr(single_cam):
             if cutlass.const_expr(use_covars):
                 g_quats[0] = z0_init
                 g_scales[0] = z0_init
@@ -120,20 +102,11 @@ def _proj_3dgs_bwd_kernel(
     vr21 = cute.Float32(0.0)
     vr22 = cute.Float32(0.0)
     vt2 = cute.Float32(0.0)
-    active = False
-    vm_b = cutlass.Int32(0)
 
-    if in_b:
-        if cutlass.const_expr(packed):
-            idx = elem
-            b = b_ids[idx]
-            bc = b * n_cams + c_ids[idx]
-            n = g_ids[idx]
-        else:
-            bc = bidy
-            b = bc // n_cams
-            n = elem
-            idx = bc * n_gauss + n
+    if n < n_gauss:
+        bc = bidy
+        b = bc // n_cams
+        idx = bc * n_gauss + n
         bn = b * n_gauss + n
 
         if cutlass.const_expr(has_vis_words):
@@ -171,7 +144,6 @@ def _proj_3dgs_bwd_kernel(
             has_grad = grad_mag != cute.Float32(0.0)
 
         if has_grad:
-            active = True
             vm_b = bc * 16
             R00 = viewmats[vm_b]
             R01 = viewmats[vm_b + 1]
@@ -512,7 +484,7 @@ def _proj_3dgs_bwd_kernel(
                 vr21 = vtz * my + cute.Float32(2.0) * (p02 * s01 + p12 * s11 + p22 * s12)
                 vr22 = vtz * mz + cute.Float32(2.0) * (p02 * s02 + p12 * s12 + p22 * s22)
                 vt2 = vtz
-        elif cutlass.const_expr((not packed) and single_cam):
+        elif cutlass.const_expr(single_cam):
             z0 = cute.Float32(0.0)
             if cutlass.const_expr(fuse_comp_opa):
                 # Always zero unaliased opacity grad (even invisible rows for opacity_reg).
@@ -532,53 +504,39 @@ def _proj_3dgs_bwd_kernel(
 
     # Block-reduced g_viewmats accumulation (256x fewer global atomics!)
     if cutlass.const_expr(compute_cam_grad):
-        if same_bc:
-            vr00 = _warp_sum(vr00)
-            vr01 = _warp_sum(vr01)
-            vr02 = _warp_sum(vr02)
-            vt0 = _warp_sum(vt0)
-            vr10 = _warp_sum(vr10)
-            vr11 = _warp_sum(vr11)
-            vr12 = _warp_sum(vr12)
-            vt1 = _warp_sum(vt1)
-            vr20 = _warp_sum(vr20)
-            vr21 = _warp_sum(vr21)
-            vr22 = _warp_sum(vr22)
-            vt2 = _warp_sum(vt2)
-            if lane == 0:
-                w_off = warp * 12
-                vm_smem[w_off] = vr00
-                vm_smem[w_off + 1] = vr01
-                vm_smem[w_off + 2] = vr02
-                vm_smem[w_off + 3] = vt0
-                vm_smem[w_off + 4] = vr10
-                vm_smem[w_off + 5] = vr11
-                vm_smem[w_off + 6] = vr12
-                vm_smem[w_off + 7] = vt1
-                vm_smem[w_off + 8] = vr20
-                vm_smem[w_off + 9] = vr21
-                vm_smem[w_off + 10] = vr22
-                vm_smem[w_off + 11] = vt2
-            cute.arch.sync_threads()
-            if tid < 12:
-                acc = cute.Float32(0.0)
-                for w_i in cutlass.range_constexpr(8):
-                    acc = acc + vm_smem[w_i * 12 + tid]
-                if acc != 0.0:
-                    cute.arch.atomic_add(g_viewmats.iterator + first_bc * 16 + tid, acc)
-        elif active:
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b, vr00)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 1, vr01)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 2, vr02)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 3, vt0)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 4, vr10)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 5, vr11)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 6, vr12)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 7, vt1)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 8, vr20)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 9, vr21)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 10, vr22)
-            cute.arch.atomic_add(g_viewmats.iterator + vm_b + 11, vt2)
+        vr00 = _warp_sum(vr00)
+        vr01 = _warp_sum(vr01)
+        vr02 = _warp_sum(vr02)
+        vt0 = _warp_sum(vt0)
+        vr10 = _warp_sum(vr10)
+        vr11 = _warp_sum(vr11)
+        vr12 = _warp_sum(vr12)
+        vt1 = _warp_sum(vt1)
+        vr20 = _warp_sum(vr20)
+        vr21 = _warp_sum(vr21)
+        vr22 = _warp_sum(vr22)
+        vt2 = _warp_sum(vt2)
+        if lane == 0:
+            w_off = warp * 12
+            vm_smem[w_off] = vr00
+            vm_smem[w_off + 1] = vr01
+            vm_smem[w_off + 2] = vr02
+            vm_smem[w_off + 3] = vt0
+            vm_smem[w_off + 4] = vr10
+            vm_smem[w_off + 5] = vr11
+            vm_smem[w_off + 6] = vr12
+            vm_smem[w_off + 7] = vt1
+            vm_smem[w_off + 8] = vr20
+            vm_smem[w_off + 9] = vr21
+            vm_smem[w_off + 10] = vr22
+            vm_smem[w_off + 11] = vt2
+        cute.arch.sync_threads()
+        if tid < 12:
+            acc = cute.Float32(0.0)
+            for w_i in cutlass.range_constexpr(8):
+                acc = acc + vm_smem[w_i * 12 + tid]
+            if acc != 0.0:
+                cute.arch.atomic_add(g_viewmats.iterator + bidy * 16 + tid, acc)
 
 
 @cute.kernel
@@ -637,9 +595,6 @@ def launch_proj_3dgs_bwd(
     viewmats: cute.Tensor,
     Ks: cute.Tensor,
     opa_in: cute.Tensor,
-    b_ids: cute.Tensor,
-    c_ids: cute.Tensor,
-    g_ids: cute.Tensor,
     radii: cute.Tensor,
     conics: cute.Tensor,
     comps: cute.Tensor,
@@ -668,7 +623,6 @@ def launch_proj_3dgs_bwd(
     is_ortho: cutlass.Constexpr,
     single_cam: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
-    packed: cutlass.Constexpr,
     has_m2d_grad: cutlass.Constexpr,
     has_dep_grad: cutlass.Constexpr,
     has_con_grad: cutlass.Constexpr,
@@ -680,7 +634,7 @@ def launch_proj_3dgs_bwd(
 ):
     bn_z = max(bn_count, 1)
     bc_z = max(bc_count, 1)
-    zero_geom: cutlass.Constexpr = packed or not single_cam
+    zero_geom: cutlass.Constexpr = not single_cam
     if cutlass.const_expr(zero_geom or compute_cam_grad):
         max_z = 1
         if cutlass.const_expr(zero_geom):
@@ -703,8 +657,6 @@ def launch_proj_3dgs_bwd(
             fuse_comp_opa,
         ).launch(grid=[(z_vec4 + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
     if n_total > 0:
-        grid_x = (n_total + 255) // 256 if cutlass.const_expr(packed) else (n_gauss + 255) // 256
-        grid_y = 1 if cutlass.const_expr(packed) else bc_count
         _proj_3dgs_bwd_kernel(
             means,
             quats,
@@ -713,9 +665,6 @@ def launch_proj_3dgs_bwd(
             viewmats,
             Ks,
             opa_in,
-            b_ids,
-            c_ids,
-            g_ids,
             radii,
             conics,
             comps,
@@ -729,7 +678,6 @@ def launch_proj_3dgs_bwd(
             g_covars,
             g_viewmats,
             g_opa,
-            n_total,
             n_cams,
             n_gauss,
             n_vis_words,
@@ -741,7 +689,6 @@ def launch_proj_3dgs_bwd(
             is_ortho,
             single_cam,
             compute_cam_grad,
-            packed,
             has_m2d_grad,
             has_dep_grad,
             has_con_grad,
@@ -750,7 +697,7 @@ def launch_proj_3dgs_bwd(
             fuse_activations,
             fuse_comp_opa,
             has_vis_words,
-        ).launch(grid=[grid_x, grid_y, 1], block=[256, 1, 1], stream=stream)
+        ).launch(grid=[(n_gauss + 255) // 256, bc_count, 1], block=[256, 1, 1], stream=stream)
 
 
 @cute.kernel

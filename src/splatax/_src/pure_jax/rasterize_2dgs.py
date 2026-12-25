@@ -38,15 +38,11 @@ def _fully_fused_projection_2dgs(
     Ks: Array,  # [..., C, 3, 3]
     width: int,
     height: int,
-    eps2d: float = 0.3,
     near_plane: float = 0.01,
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
-    packed: bool = False,
-    sparse_grad: bool = False,
 ):
     """Differentiable 2DGS projection returning ray_transforms [..., 3, 3] and cam normals."""
-    del eps2d, sparse_grad
     finite, means, quats, scales = _mask_nonfinite_rows(means, quats, scales)
     R_cw = viewmats[..., :3, :3]  # [..., C, 3, 3]
     t_cw = viewmats[..., :3, 3]  # [..., C, 3]
@@ -107,36 +103,7 @@ def _fully_fused_projection_2dgs(
     ray_transforms = jnp.where(valid[..., None, None], ray_transforms, 0.0)
     normals = jnp.where(valid[..., None], normals, 0.0)
 
-    if not packed:
-        return radii, means2d, depths, ray_transforms, normals
-
-    batch_shape = means.shape[:-2]
-    B = int(math.prod(batch_shape)) if batch_shape else 1
-    C = viewmats.shape[-3]
-    N = means.shape[-2]
-    valid_3d = valid.reshape(B, C, N)
-    if isinstance(valid_3d, jax.core.Tracer):
-        raise ValueError(
-            "project_2dgs(..., packed=True) has data-dependent output length "
-            "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
-        )
-    b_idx, c_idx, g_idx = jnp.where(valid_3d)
-    b_idx = b_idx.astype(jnp.int32)
-    c_idx = c_idx.astype(jnp.int32)
-    g_idx = g_idx.astype(jnp.int32)
-    counts = jnp.sum(valid_3d.reshape(B * C, N), axis=-1, dtype=jnp.int32)
-    indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), jnp.cumsum(counts)])
-    return (
-        b_idx,
-        c_idx,
-        g_idx,
-        indptr,
-        radii.reshape(B, C, N, 2)[b_idx, c_idx, g_idx],
-        means2d.reshape(B, C, N, 2)[b_idx, c_idx, g_idx],
-        depths.reshape(B, C, N)[b_idx, c_idx, g_idx],
-        ray_transforms.reshape(B, C, N, 3, 3)[b_idx, c_idx, g_idx],
-        normals.reshape(B, C, N, 3)[b_idx, c_idx, g_idx],
-    )
+    return radii, means2d, depths, ray_transforms, normals
 
 
 def _eval_2dgs_splat(
@@ -288,12 +255,10 @@ def _rasterize_to_pixels_2dgs(
     flatten_ids: Array,
     backgrounds: Array | None = None,
     masks: Array | None = None,
-    packed: bool = False,
     absgrad: bool = False,
     distloss: bool = False,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Differentiable 2DGS surfel rasterizer returning (colors, alphas, normals, distort, median)."""
-    del packed
     offsets_shape = isect_offsets.shape
     TH, TW = offsets_shape[-2], offsets_shape[-1]
     batch_img_shape = offsets_shape[:-2]

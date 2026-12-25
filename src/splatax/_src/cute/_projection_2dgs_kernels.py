@@ -217,13 +217,7 @@ def _proj_2dgs_fwd_kernel(
     scales: cute.Tensor,  # [B * N * 3]
     viewmats: cute.Tensor,  # [B * C * 16]
     Ks: cute.Tensor,  # [B * C * 9]
-    in_vis: cute.Tensor,  # [B * C * N] i8 if packed_mode == 2 else [1]
-    in_slots: cute.Tensor,  # [B * C * N] i32 if packed_mode == 2 else [1]
     ell_opa: cute.Tensor,  # [B * N] f32 if has_ell_opa else [1]
-    out_vis: cute.Tensor,  # [B * C * N] i8 if packed_mode == 1 else [1]
-    out_b: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
-    out_c: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
-    out_g: cute.Tensor,  # [nnz] i32 if packed_mode == 2 else [1]
     out_radii: cute.Tensor,  # [out_n * 2] i32
     out_means2d: cute.Tensor,  # [out_n * 2] f32
     out_depths: cute.Tensor,  # [out_n] f32
@@ -241,7 +235,6 @@ def _proj_2dgs_fwd_kernel(
     near_plane: float,
     far_plane: float,
     radius_clip: float,
-    packed_mode: cutlass.Constexpr,  # 0: dense, 1: vis-probe, 2: packed emit
     has_ell_opa: cutlass.Constexpr,
     ell_include_lp_pad: cutlass.Constexpr,
     visible_only: cutlass.Constexpr,
@@ -254,9 +247,6 @@ def _proj_2dgs_fwd_kernel(
     n = n_block * 128 + tid
     idx = bc * n_gauss + n
     run_entry = n < n_gauss
-    if cutlass.const_expr(packed_mode == 2):
-        if run_entry:
-            run_entry = in_vis[idx] != 0
     vis_bit = False
     if run_entry:
         b = bc // n_cams
@@ -393,32 +383,7 @@ def _proj_2dgs_fwd_kernel(
                 valid = False
 
         vis_bit = valid
-        if cutlass.const_expr(packed_mode == 1):
-            out_vis[idx] = cutlass.Int8(1) if valid else cutlass.Int8(0)
-        elif cutlass.const_expr(packed_mode == 2):
-            slot = in_slots[idx] - cutlass.Int32(1)
-            out_b[slot] = b
-            out_c[slot] = bc - b * n_cams
-            out_g[slot] = n
-            out_radii[slot * 2] = rx
-            out_radii[slot * 2 + 1] = ry
-            out_means2d[slot * 2] = mean_x
-            out_means2d[slot * 2 + 1] = mean_y
-            out_depths[slot] = mc2
-            rb = slot * 9
-            out_rt[rb] = M00
-            out_rt[rb + 1] = M01
-            out_rt[rb + 2] = M02
-            out_rt[rb + 3] = M10
-            out_rt[rb + 4] = M11
-            out_rt[rb + 5] = M12
-            out_rt[rb + 6] = M20
-            out_rt[rb + 7] = M21
-            out_rt[rb + 8] = M22
-            out_normals[slot * 3] = nor0
-            out_normals[slot * 3 + 1] = nor1
-            out_normals[slot * 3 + 2] = nor2
-        elif valid:
+        if valid:
             out_radii[idx * 2] = rx
             out_radii[idx * 2 + 1] = ry
             out_means2d[idx * 2] = mean_x
@@ -494,9 +459,6 @@ def _proj_2dgs_bwd_kernel(
     scales: cute.Tensor,
     viewmats: cute.Tensor,
     Ks: cute.Tensor,
-    b_ids: cute.Tensor,
-    c_ids: cute.Tensor,
-    g_ids: cute.Tensor,
     radii: cute.Tensor,
     ray_transforms: cute.Tensor,
     means2d: cute.Tensor,
@@ -514,7 +476,6 @@ def _proj_2dgs_bwd_kernel(
     n_vis_words: int,
     single_cam: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
-    packed: cutlass.Constexpr,
     visible_only: cutlass.Constexpr,
     has_vis_words: cutlass.Constexpr,
 ):
@@ -534,12 +495,8 @@ def _proj_2dgs_bwd_kernel(
 
     first_idx = bidx * 256
     last_idx = cute.min(bidx * 256 + 255, n_total - 1)
-    if cutlass.const_expr(packed):
-        first_bc = b_ids[first_idx] * n_cams + c_ids[first_idx]
-        last_bc = b_ids[last_idx] * n_cams + c_ids[last_idx]
-    else:
-        first_bc = first_idx // n_gauss
-        last_bc = last_idx // n_gauss
+    first_bc = first_idx // n_gauss
+    last_bc = last_idx // n_gauss
     same_bc = first_bc == last_bc
 
     vr00 = cute.Float32(0.0)
@@ -558,14 +515,9 @@ def _proj_2dgs_bwd_kernel(
     vm_b = cutlass.Int32(0)
 
     if idx < n_total:
-        if cutlass.const_expr(packed):
-            b = b_ids[idx]
-            bc = b * n_cams + c_ids[idx]
-            n = g_ids[idx]
-        else:
-            bc = idx // n_gauss
-            b = bc // n_cams
-            n = idx - bc * n_gauss
+        bc = idx // n_gauss
+        b = bc // n_cams
+        n = idx - bc * n_gauss
         bn = b * n_gauss + n
         has_grad = False
         vmx = cute.Float32(0.0)
@@ -855,7 +807,7 @@ def _proj_2dgs_bwd_kernel(
                 cute.arch.atomic_add(g_scales.iterator + bn * 3, gsx)
                 cute.arch.atomic_add(g_scales.iterator + bn * 3 + 1, gsy)
         else:
-            if cutlass.const_expr((not packed) and single_cam):
+            if cutlass.const_expr(single_cam):
                 if vis_row or cutlass.const_expr(not visible_only):
                     z0 = cute.Float32(0.0)
                     g_means[bn * 3] = z0
@@ -926,13 +878,7 @@ def launch_proj_2dgs_fwd(
     scales: cute.Tensor,
     viewmats: cute.Tensor,
     Ks: cute.Tensor,
-    in_vis: cute.Tensor,
-    in_slots: cute.Tensor,
     ell_opa: cute.Tensor,
-    out_vis: cute.Tensor,
-    out_b: cute.Tensor,
-    out_c: cute.Tensor,
-    out_g: cute.Tensor,
     out_radii: cute.Tensor,
     out_means2d: cute.Tensor,
     out_depths: cute.Tensor,
@@ -951,7 +897,6 @@ def launch_proj_2dgs_fwd(
     near_plane: float,
     far_plane: float,
     radius_clip: float,
-    packed_mode: cutlass.Constexpr,
     has_ell_opa: cutlass.Constexpr,
     ell_include_lp_pad: cutlass.Constexpr,
     visible_only: cutlass.Constexpr,
@@ -964,13 +909,7 @@ def launch_proj_2dgs_fwd(
             scales,
             viewmats,
             Ks,
-            in_vis,
-            in_slots,
             ell_opa,
-            out_vis,
-            out_b,
-            out_c,
-            out_g,
             out_radii,
             out_means2d,
             out_depths,
@@ -988,7 +927,6 @@ def launch_proj_2dgs_fwd(
             near_plane,
             far_plane,
             radius_clip,
-            packed_mode,
             has_ell_opa,
             ell_include_lp_pad,
             visible_only,
@@ -1035,9 +973,6 @@ def launch_proj_2dgs_bwd(
     scales: cute.Tensor,
     viewmats: cute.Tensor,
     Ks: cute.Tensor,
-    b_ids: cute.Tensor,
-    c_ids: cute.Tensor,
-    g_ids: cute.Tensor,
     radii: cute.Tensor,
     ray_transforms: cute.Tensor,
     means2d: cute.Tensor,
@@ -1058,11 +993,10 @@ def launch_proj_2dgs_bwd(
     n_vis_words: int,
     single_cam: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
-    packed: cutlass.Constexpr,
     visible_only: cutlass.Constexpr,
     has_vis_words: cutlass.Constexpr,
 ):
-    zero_geom: cutlass.Constexpr = packed or not single_cam
+    zero_geom: cutlass.Constexpr = not single_cam
     if cutlass.const_expr(zero_geom or compute_cam_grad) or n_total == 0:
         max_z = 1
         if cutlass.const_expr(zero_geom):
@@ -1087,9 +1021,6 @@ def launch_proj_2dgs_bwd(
             scales,
             viewmats,
             Ks,
-            b_ids,
-            c_ids,
-            g_ids,
             radii,
             ray_transforms,
             means2d,
@@ -1107,7 +1038,6 @@ def launch_proj_2dgs_bwd(
             n_vis_words,
             single_cam,
             compute_cam_grad,
-            packed,
             visible_only,
             has_vis_words,
         ).launch(grid=[(n_total + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)

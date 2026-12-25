@@ -238,7 +238,6 @@ def _lidar_isect_count_kernel(
 @cute.kernel
 def _lidar_isect_emit_kernel(
     bounds: cute.Tensor,  # [M * 6] i32
-    img_ids: cute.Tensor,  # [M] i32 or [1]
     order: cute.Tensor,  # [M] i32 or [1]
     counts_ord: cute.Tensor,  # [M] i32
     end_offsets_ord: cute.Tensor,  # [M] i32
@@ -249,7 +248,6 @@ def _lidar_isect_emit_kernel(
     n_az: int,
     tile_n_bits: cutlass.Constexpr,
     alloc_pairs: int,
-    packed: cutlass.Constexpr,
     use_radix: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
@@ -259,7 +257,7 @@ def _lidar_isect_emit_kernel(
         cnt = counts_ord[ord_i]
         if cnt > cutlass.Int32(0):
             g = order[ord_i] if cutlass.const_expr(use_radix) else ord_i
-            img_id = img_ids[g] if cutlass.const_expr(packed) else (g // n_gauss_per_img)
+            img_id = g // n_gauss_per_img
             img_prefix = cutlass.Uint32(img_id) << cutlass.Uint32(tile_n_bits)
             bb = g * 6
             el_b = bounds[bb]
@@ -331,7 +329,6 @@ def _launch_lidar_count(
 def _launch_lidar_emit(
     stream: cuda.CUstream,
     bounds: cute.Tensor,
-    img_ids: cute.Tensor,
     order: cute.Tensor,
     counts_ord: cute.Tensor,
     end_offsets_ord: cute.Tensor,
@@ -343,13 +340,11 @@ def _launch_lidar_emit(
     n_az: int,
     tile_n_bits: cutlass.Constexpr,
     alloc_pairs: int,
-    packed: cutlass.Constexpr,
     use_radix: cutlass.Constexpr,
 ):
     if m_entries > 0 and alloc_pairs > 0:
         _lidar_isect_emit_kernel(
             bounds,
-            img_ids,
             order,
             counts_ord,
             end_offsets_ord,
@@ -360,7 +355,6 @@ def _launch_lidar_emit(
             n_az,
             tile_n_bits,
             alloc_pairs,
-            packed,
             use_radix,
         ).launch(grid=[(m_entries + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
@@ -411,7 +405,6 @@ def _get_lidar_emit_call(
     n_az: int,
     tile_n_bits: int,
     alloc_pairs: int,
-    packed: bool,
     use_radix: bool,
 ):
     from cutlass.jax import cutlass_call
@@ -430,7 +423,6 @@ def _get_lidar_emit_call(
         n_az=n_az,
         tile_n_bits=tile_n_bits,
         alloc_pairs=alloc_pairs,
-        packed=packed,
         use_radix=use_radix,
     )
 
@@ -441,9 +433,6 @@ def isect_tiles_lidar_cute(
     radii: Array,
     depths: Array,
     sort: bool = True,
-    packed: bool = False,
-    n_images: int | None = None,
-    image_ids: Array | None = None,
     *,
     max_isects: int | None = None,
     skip_tail: bool = False,
@@ -462,18 +451,9 @@ def isect_tiles_lidar_cute(
     cdf_el = jnp.asarray(tiling.cdf_elevation, dtype=jnp.int32).reshape(-1)
     cdf_mask = jnp.asarray(tiling.cdf_dense_ray_mask, dtype=jnp.int32).reshape(-1)
 
-    if packed:
-        if n_images is None or image_ids is None:
-            raise ValueError("packed=True requires n_images and image_ids")
-        n_imgs = int(n_images)
-        n_gauss_per_img = 1
-        m_entries = int(depths.shape[0])
-        img_1d = jnp.asarray(image_ids, dtype=jnp.int32).reshape(-1)
-    else:
-        n_gauss_per_img = int(depths.shape[-1])
-        n_imgs = int(math.prod(depths.shape[:-1])) if depths.ndim > 1 else 1
-        m_entries = n_imgs * n_gauss_per_img
-        img_1d = jnp.zeros((1,), dtype=jnp.int32)
+    n_gauss_per_img = int(depths.shape[-1])
+    n_imgs = int(math.prod(depths.shape[:-1])) if depths.ndim > 1 else 1
+    m_entries = n_imgs * n_gauss_per_img
 
     if m_entries == 0:
         res_empty = (
@@ -577,10 +557,9 @@ def isect_tiles_lidar_cute(
         n_az,
         tile_n_bits,
         alloc_pairs,
-        packed,
         use_radix,
     )
-    tile_keys, flatten_ids = emit_call(bounds, img_1d, order, counts_ord, end_offsets_ord)
+    tile_keys, flatten_ids = emit_call(bounds, order, counts_ord, end_offsets_ord)
 
     def _sortable_depth_u32(d: Array) -> Array:
         raw = jax.lax.bitcast_convert_type(d.astype(jnp.float32), jnp.uint32)

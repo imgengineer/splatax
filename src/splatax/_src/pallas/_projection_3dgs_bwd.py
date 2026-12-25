@@ -68,8 +68,6 @@ def _proj_3dgs_bwd_pallas(
     calc_comp: bool,
     is_ortho: bool,
     compute_cam_grad: bool = True,
-    packed_ids: tuple[Array, Array, Array] | None = None,
-    nnz: int = 0,
     has_m2d_grad: bool = True,
     has_dep_grad: bool = True,
     has_con_grad: bool = True,
@@ -82,15 +80,13 @@ def _proj_3dgs_bwd_pallas(
     vis_words_1d: Array | None = None,
 ):
     # ``vis_words_1d`` (the projection's visibility words: bit ``n % 32`` of word
-    # ``bc * ceil(N / 32) + n // 32``) replaces the radii read; dense layout only.
+    # ``bc * ceil(N / 32) + n // 32``) replaces the radii read.
     vis_words = vis_words_1d is not None
     bn_count = max(B * N, 1)
     bc_count = max(B * C, 1)
-    is_packed = packed_ids is not None
-    single_cam = (C == 1) and (not is_packed)
-    use_smem_cam = compute_cam_grad and (not is_packed)
+    single_cam = C == 1
     block = 256
-    nb_count = cdiv(N, block)  # blocks per camera of the non-packed grid
+    nb_count = cdiv(N, block)  # blocks per camera
 
     out_specs: list[tuple[str, int]] = [("gm", bn_count * 3)]
     if use_covars:
@@ -99,14 +95,11 @@ def _proj_3dgs_bwd_pallas(
         out_specs.append(("gq", bn_count * 4))
         out_specs.append(("gs", bn_count * 3))
     if compute_cam_grad:
-        # Camera gradients are summed over all Gaussians. Each block (or packed entry) writes its
-        # 12 terms to a slot of its own, and the slots are added in a fixed order after the
-        # kernel, so the result does not depend on scheduling as atomic adds would.
-        cam_slots = max(nnz, 1) if is_packed else bc_count * nb_count
-        out_specs.append(("gvm", cam_slots * 12))
+        # Camera gradients are summed over all Gaussians. Each block writes its 12 terms to a
+        # slot of its own, and the slots are added in a fixed order after the kernel, so the
+        # result does not depend on scheduling as atomic adds would.
+        out_specs.append(("gvm", bc_count * nb_count * 12))
 
-    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
-    b_ids_a, c_ids_a, g_ids_a = packed_ids if packed_ids is not None else (d_i32, d_i32, d_i32)
     fuse_adam = adam is not None
     fuse_comp_opa = bool(calc_comp and fuse_activations and has_cmp_grad)
     if fuse_comp_opa:
@@ -137,8 +130,8 @@ def _proj_3dgs_bwd_pallas(
         adam_inputs: tuple[Array, ...] = (lrs, n_active.reshape(1))
     else:
         adam_inputs = ()
-        # Non-empty dense grids unconditionally overwrite every CTA's 12 gvm slots.
-        gvm_needs_zero = is_packed or (B * C == 0) or (N == 0)
+        # Non-empty grids unconditionally overwrite every CTA's 12 gvm slots.
+        gvm_needs_zero = B * C == 0 or N == 0
         alias_indices = [
             i
             for i, (name, _) in enumerate(out_specs)
@@ -161,9 +154,6 @@ def _proj_3dgs_bwd_pallas(
         v_dep_1d,
         v_con_1d,
         v_cmp_1d,
-        b_ids_a,
-        c_ids_a,
-        g_ids_a,
         *opa_inputs,
         *adam_inputs,
     )
@@ -206,9 +196,6 @@ def _proj_3dgs_bwd_pallas(
                 vdep_ir,
                 vcon_ir,
                 vcmp_ir,
-                bids_ir,
-                cids_ir,
-                gids_ir,
                 *extra_ro_refs,
             ) = ir_args[:n_ro]
             opa_ir = extra_ro_refs[0] if fuse_comp_opa else None
@@ -226,7 +213,7 @@ def _proj_3dgs_bwd_pallas(
                     vcmp_ir = gop_ir
             gcov_ir = out_map.get("gcov")
             gvm_ir = out_map.get("gvm")
-            s_cam_ir = ir_args[n_ro + n_out] if use_smem_cam else None
+            s_cam_ir = ir_args[n_ro + n_out] if compute_cam_grad else None
             bc_grid = _extract_splat(ir_args[-2])
             nb = _extract_splat(ir_args[-1])
 
@@ -254,9 +241,7 @@ def _proj_3dgs_bwd_pallas(
             cm2_f = arith.constant(f32, -2.0)
 
             elem_i32 = arith.addi(arith.muli(nb, arith.constant(i32, block)), tid_i32)
-            in_b = arith.cmpi(
-                arith.CmpIPredicate.slt, elem_i32, arith.constant(i32, nnz if is_packed else N)
-            )
+            in_b = arith.cmpi(arith.CmpIPredicate.slt, elem_i32, arith.constant(i32, N))
 
             s_reg_c: ir.Value | None = None
             if fuse_adam:
@@ -313,29 +298,19 @@ def _proj_3dgs_bwd_pallas(
                 return lxp_, nlxn_, lyp_, nlyn_
 
             # Keep only R (9) + fx, fy (2) hoisted; load t (3) & frustum limits (4) locally to stay <=64 regs.
-            u_cam = None if is_packed else _load_cam_rot_f(bc_grid)
+            u_cam = _load_cam_rot_f(bc_grid)
 
-            cam_res_tys = [f32] * 12 if use_smem_cam else []
-            if_in = scf.IfOp(in_b, cam_res_tys, has_else=use_smem_cam)
+            cam_res_tys = [f32] * 12 if compute_cam_grad else []
+            if_in = scf.IfOp(in_b, cam_res_tys, has_else=compute_cam_grad)
             with ir.InsertionPoint(if_in.then_block):
-                if is_packed:
-                    idx_i32 = elem_i32
-                    idx_i = arith.index_cast(idx_ty, idx_i32)
-                    b_idx = memref_d.load(bids_ir, [idx_i])
-                    c_idx = memref_d.load(cids_ir, [idx_i])
-                    n_i32 = memref_d.load(gids_ir, [idx_i])
-                    bc = arith.addi(arith.muli(b_idx, arith.constant(i32, C)), c_idx)
-                    bn_i32 = arith.addi(arith.muli(b_idx, arith.constant(i32, N)), n_i32)
-                else:
-                    bc = bc_grid
-                    n_i32 = elem_i32
-                    b_idx = arith.divui(bc, arith.constant(i32, C))
-                    idx_i32 = arith.addi(arith.muli(bc, arith.constant(i32, N)), n_i32)
-                    bn_i32 = arith.addi(arith.muli(b_idx, arith.constant(i32, N)), n_i32)
-                    idx_i = arith.index_cast(idx_ty, idx_i32)
+                bc = bc_grid
+                n_i32 = elem_i32
+                b_idx = arith.divui(bc, arith.constant(i32, C))
+                idx_i32 = arith.addi(arith.muli(bc, arith.constant(i32, N)), n_i32)
+                bn_i32 = arith.addi(arith.muli(b_idx, arith.constant(i32, N)), n_i32)
+                idx_i = arith.index_cast(idx_ty, idx_i32)
                 bn_i = arith.index_cast(idx_ty, bn_i32)
                 if vis_words:
-                    assert not is_packed
                     w_idx = arith.addi(
                         arith.muli(bc, arith.constant(i32, cdiv(N, 32))),
                         arith.shrui(n_i32, arith.constant(i32, 5)),
@@ -422,7 +397,7 @@ def _proj_3dgs_bwd_pallas(
                 )
                 # Return the seven gradients in registers to a common Adam epilogue.
                 act_tys = [f32] * 7 if fuse_adam else cam_res_tys
-                if_act = scf.IfOp(act, act_tys, has_else=(single_cam or use_smem_cam))
+                if_act = scf.IfOp(act, act_tys, has_else=(single_cam or compute_cam_grad))
                 with ir.InsertionPoint(if_act.then_block):
                     (
                         R00,
@@ -1099,26 +1074,12 @@ def _proj_3dgs_bwd_pallas(
                             ),
                             vtz,
                         ]
-                        if is_packed:
-                            assert gvm_ir is not None
-                            eb_i32 = arith.muli(elem_i32, arith.constant(i32, 12))
-                            for ki in range(12):
-                                slot_ki = (
-                                    eb_i32
-                                    if ki == 0
-                                    else arith.addi(eb_i32, arith.constant(i32, ki))
-                                )
-                                memref_d.store(
-                                    cam12_vals[ki], gvm_ir, [arith.index_cast(idx_ty, slot_ki)]
-                                )
-                            scf.yield_([])
-                        else:
-                            scf.yield_(cam12_vals)
+                        scf.yield_(cam12_vals)
                     elif fuse_adam:
                         scf.yield_([gqw, gqx, gqy, gqz, gsx, gsy, gsz])
                     else:
                         scf.yield_([])
-                if single_cam or use_smem_cam:
+                if single_cam or compute_cam_grad:
                     with contextlib.ExitStack() as zero_stack:
                         zero_stack.enter_context(ir.InsertionPoint(if_act.else_block))
                         zero_stack.callback(scf.yield_, [c0_f] * len(act_tys))
@@ -1219,8 +1180,8 @@ def _proj_3dgs_bwd_pallas(
                         with ir.InsertionPoint(update_s.then_block):
                             _emit_scales_adam()
                             scf.yield_([])
-                scf.yield_(list(if_act.results) if use_smem_cam else [])
-            if use_smem_cam:
+                scf.yield_(list(if_act.results) if compute_cam_grad else [])
+            if compute_cam_grad:
                 with ir.InsertionPoint(if_in.else_block):
                     scf.yield_([c0_f] * 12)
                 assert s_cam_ir is not None and gvm_ir is not None
@@ -1283,9 +1244,9 @@ def _proj_3dgs_bwd_pallas(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
-        grid=(1, cdiv(nnz, block)) if is_packed else (B * C, cdiv(N, block)),
+        grid=(B * C, cdiv(N, block)),
         input_output_aliases=aliases,
-        scratch_types=(plgpu.SMEM((8 * 12,), jnp.float32),) if use_smem_cam else (),
+        scratch_types=(plgpu.SMEM((8 * 12,), jnp.float32),) if compute_cam_grad else (),
         num_threads=2,
         uninit_outputs=True,
         pdl_wait=True,
@@ -1298,23 +1259,7 @@ def _proj_3dgs_bwd_pallas(
     z1 = jnp.zeros((1,), dtype=jnp.float32)
     gvm = out_vals.get("gvm", z1)
     if compute_cam_grad:
-        if is_packed:
-            # Entries of one camera are not contiguous in general: add each camera's slots.
-            part = gvm.reshape(-1, 12)[:nnz]
-            if nnz == 0:
-                gvm = jnp.zeros((bc_count, 12), jnp.float32)
-            elif bc_count == 1:
-                gvm = _fixed_order_sum(part, axis=0)[None]
-            else:
-                cam = (b_ids_a * C + c_ids_a).astype(jnp.int32)[:nnz]
-                gvm = jnp.stack(
-                    [
-                        _fixed_order_sum(jnp.where((cam == c)[:, None], part, 0.0), axis=0)
-                        for c in range(bc_count)
-                    ]
-                )
-        else:
-            gvm = _fixed_order_sum(gvm.reshape(bc_count, nb_count, 12), axis=1)
+        gvm = _fixed_order_sum(gvm.reshape(bc_count, nb_count, 12), axis=1)
         gvm = jnp.pad(gvm, ((0, 0), (0, 4))).reshape(-1)  # [B * C, 16], as before
     if fuse_comp_opa:
         return (

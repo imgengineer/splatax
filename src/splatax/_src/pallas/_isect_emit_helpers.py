@@ -52,7 +52,6 @@ def _make_emit_helpers_for_config(
     lp_filter_inv_sq,
     max_pairs,
     n_gauss_per_img,
-    packed,
     tile_height,
     tile_n_bits,
     tile_size,
@@ -65,7 +64,6 @@ def _make_emit_helpers_for_config(
         conr,
         opar,
         em2r,
-        imgr,
         okr,
         ofr,
         s_keys_ir: ir.Value | None,
@@ -141,10 +139,7 @@ def _make_emit_helpers_for_config(
                 scf.yield_([])
 
         def _prefix_for_fid(flat_id: ir.Value) -> ir.Value:
-            if packed:
-                img_id = memref_d.load(imgr, [arith.index_cast(idx_ty, flat_id)])
-            else:
-                img_id = arith.divui(flat_id, arith.constant(i32, n_gauss_per_img))
+            img_id = arith.divui(flat_id, arith.constant(i32, n_gauss_per_img))
             return (
                 img_id if tile_n_bits == 0 else arith.shli(img_id, arith.constant(i32, tile_n_bits))
             )

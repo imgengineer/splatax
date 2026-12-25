@@ -233,6 +233,10 @@ def _pack_aos_eval3d_pallas(
     )(m_1d, q_1d, s_1d, col_1d, opa_1d, ro_1d)
 
 
+# Test hook: False makes the fused kernels visit every Gaussian of each chunk, as before culling.
+_CULL_EVAL3D: bool = True
+
+
 # Slack keeping `_mlir_eval3d_reaches_box` conservative against float32 rounding: relative slack on
 # every interval and product magnitude, and relative and absolute slack on the threshold.
 _CULL3D_REL: float = 1.0e-5

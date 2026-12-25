@@ -16,24 +16,8 @@ from ..lidar import SpinningLidar
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._lidar_eval3d_kernels import (
-    _eval3d_lidar_bwd_kernel as _eval3d_lidar_bwd_kernel,
-    _eval3d_lidar_fwd_kernel as _eval3d_lidar_fwd_kernel,
-    _init_lidar_fwd_kernel as _init_lidar_fwd_kernel,
-    _launch_eval3d_lidar_bwd as _launch_eval3d_lidar_bwd,
-    _launch_eval3d_lidar_fwd as _launch_eval3d_lidar_fwd,
-    _zero_lidar_bwd_grads_kernel as _zero_lidar_bwd_grads_kernel,
-)
-from ._lidar_isect import (
-    _TWO_PI as _TWO_PI,
-    _get_lidar_count_call as _get_lidar_count_call,
-    _get_lidar_emit_call as _get_lidar_emit_call,
-    _launch_lidar_count as _launch_lidar_count,
-    _launch_lidar_emit as _launch_lidar_emit,
-    _lidar_isect_count_kernel as _lidar_isect_count_kernel,
-    _lidar_isect_emit_kernel as _lidar_isect_emit_kernel,
-    _pos_mod_f32 as _pos_mod_f32,
-    _region_az_bins_cute as _region_az_bins_cute,
-    isect_tiles_lidar_cute as isect_tiles_lidar_cute,
+    _launch_eval3d_lidar_bwd,
+    _launch_eval3d_lidar_fwd,
 )
 
 
@@ -530,6 +514,3 @@ def rasterize_eval3d_lidar_cute(
         cnt.reshape(*out_shape) if return_sample_counts else None,
         rnor.reshape(*out_shape, 3) if return_normals else None,
     )
-
-
-__all__ = ["isect_tiles_lidar_cute", "rasterize_eval3d_lidar_cute"]

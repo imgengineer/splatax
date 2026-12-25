@@ -13,32 +13,17 @@ from cutlass.memory import SmemAllocator
 
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND
 from ._isect_accutile import (
-    _EMIT_THREADS as _EMIT_THREADS,
-    _EMIT_WARPS as _EMIT_WARPS,
-    _EMIT_WCAP as _EMIT_WCAP,
-    _SPLIT_BIG_LARGE_MIN as _SPLIT_BIG_LARGE_MIN,
-    _SPLIT_BIG_MIN_ENTRIES as _SPLIT_BIG_MIN_ENTRIES,
-    _SPLIT_BIG_MIN_PAIRS as _SPLIT_BIG_MIN_PAIRS,
-    _accutile_chord as _accutile_chord,
-    _accutile_disc as _accutile_disc,
-    _accutile_ext_process as _accutile_ext_process,
-    _accutile_ext_setup as _accutile_ext_setup,
-    _accutile_ext_strip_spans as _accutile_ext_strip_spans,
-    _accutile_process as _accutile_process,
-    _accutile_span_bounds as _accutile_span_bounds,
-    _count_tiles_kernel as _count_tiles_kernel,
-    _load_geom_3dgs as _load_geom_3dgs,
-    _store_tile_key as _store_tile_key,
-    _union_spans as _union_spans,
-    launch_count_tiles as launch_count_tiles,
-)
-from ._isect_emit_split import (
-    _emit_tiles_accutile_big_kernel as _emit_tiles_accutile_big_kernel,
-    _emit_tiles_accutile_small_kernel as _emit_tiles_accutile_small_kernel,
-    _isect_offset_encode_kernel as _isect_offset_encode_kernel,
-    _zero_u32_one_kernel as _zero_u32_one_kernel,
-    launch_emit_tiles_split as launch_emit_tiles_split,
-    launch_isect_offset_encode as launch_isect_offset_encode,
+    _EMIT_THREADS,
+    _EMIT_WARPS,
+    _EMIT_WCAP,
+    _accutile_chord,
+    _accutile_disc,
+    _accutile_ext_process,
+    _accutile_ext_setup,
+    _accutile_ext_strip_spans,
+    _accutile_process,
+    _load_geom_3dgs,
+    _store_tile_key,
 )
 
 
@@ -48,7 +33,6 @@ def _emit_one_to_buf(
     radii: cute.Tensor,
     conics: cute.Tensor,
     opacities: cute.Tensor,
-    img_ids: cute.Tensor,
     i,
     fid_out,
     dst_offset,
@@ -56,7 +40,6 @@ def _emit_one_to_buf(
     dst_keys: cute.Tensor,
     dst_fids: cute.Tensor,
     n_gauss_per_img: int,
-    packed: cutlass.Constexpr,
     tile_size: int,
     tile_width: int,
     tile_height: int,
@@ -64,7 +47,7 @@ def _emit_one_to_buf(
     use_accutile: cutlass.Constexpr,
     use_aos_geom: cutlass.Constexpr = False,
 ):
-    img_id = cutlass.Int32(img_ids[i]) if cutlass.const_expr(packed) else (i // n_gauss_per_img)
+    img_id = i // n_gauss_per_img
     if cutlass.const_expr(use_accutile):
         mx, my, a, b, c, op = _load_geom_3dgs(means2d, conics, opacities, i, use_aos_geom)
         _accutile_process(
@@ -112,7 +95,6 @@ def _emit_one_coop(
     radii: cute.Tensor,
     conics: cute.Tensor,
     opacities: cute.Tensor,
-    img_ids: cute.Tensor,
     i_l,
     fid_l,
     off_l,
@@ -123,7 +105,6 @@ def _emit_one_coop(
     out_tile_keys: cute.Tensor,
     out_fids: cute.Tensor,
     n_gauss_per_img: int,
-    packed: cutlass.Constexpr,
     tile_size: int,
     tile_width: int,
     tile_height: int,
@@ -133,7 +114,7 @@ def _emit_one_coop(
     use_aos_geom: cutlass.Constexpr = False,
 ):
     """32-lane warp-cooperative coalesced emit for a single Gaussian."""
-    img_l = cutlass.Int32(img_ids[i_l]) if cutlass.const_expr(packed) else (i_l // n_gauss_per_img)
+    img_l = i_l // n_gauss_per_img
     prefix_l = cutlass.Uint32(img_l) << cutlass.Uint32(tile_n_bits)
     if cutlass.const_expr(not use_accutile):
         mx = means2d[i_l * 2]
@@ -280,7 +261,6 @@ def _emit_tiles_kernel(
     radii: cute.Tensor,
     conics: cute.Tensor,
     opacities: cute.Tensor,
-    img_ids: cute.Tensor,
     order: cute.Tensor,  # [n_entries] i32 (or [1] when ordered=False)
     counts_ord: cute.Tensor,
     end_offsets_ord: cute.Tensor,
@@ -290,7 +270,6 @@ def _emit_tiles_kernel(
     out_fids: cute.Tensor,
     n_entries: int,
     n_gauss_per_img: int,
-    packed: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
     tile_size: int,
     tile_width: int,
@@ -354,7 +333,6 @@ def _emit_tiles_kernel(
                             radii,
                             conics,
                             opacities,
-                            img_ids,
                             i_val,
                             fid_val,
                             w_sm + (offset - w_start),
@@ -362,7 +340,6 @@ def _emit_tiles_kernel(
                             s_keys,
                             s_fids,
                             n_gauss_per_img,
-                            packed,
                             tile_size,
                             tile_width,
                             tile_height,
@@ -397,7 +374,6 @@ def _emit_tiles_kernel(
                                             radii,
                                             conics,
                                             opacities,
-                                            img_ids,
                                             i_val,
                                             fid_val,
                                             w_sm + (offset - q_start),
@@ -405,7 +381,6 @@ def _emit_tiles_kernel(
                                             s_keys,
                                             s_fids,
                                             n_gauss_per_img,
-                                            packed,
                                             tile_size,
                                             tile_width,
                                             tile_height,
@@ -441,7 +416,6 @@ def _emit_tiles_kernel(
                                                 radii,
                                                 conics,
                                                 opacities,
-                                                img_ids,
                                                 i_l,
                                                 fid_l,
                                                 off_l,
@@ -452,7 +426,6 @@ def _emit_tiles_kernel(
                                                 out_tile_keys,
                                                 out_fids,
                                                 n_gauss_per_img,
-                                                packed,
                                                 tile_size,
                                                 tile_width,
                                                 tile_height,
@@ -472,7 +445,6 @@ def _emit_tiles_accutile_kernel(
     conics: cute.Tensor,
     opacities: cute.Tensor,
     ell_means2d: cute.Tensor,
-    img_ids: cute.Tensor,
     order: cute.Tensor,  # [n_entries] i32 (or [1] when ordered=False)
     counts_ord: cute.Tensor,
     end_offsets_ord: cute.Tensor,
@@ -482,7 +454,6 @@ def _emit_tiles_accutile_kernel(
     out_fids: cute.Tensor,
     n_entries: int,
     n_gauss_per_img: int,
-    packed: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
     tile_size: int,
     tile_width: int,
@@ -586,11 +557,7 @@ def _emit_tiles_accutile_kernel(
         # Fast zero-SMEM per-thread path for small Gaussians (0 < cnt < 32).
         if cnt > 0 and cnt < 32:
             i_val = vis_ids[fid_val] if cutlass.const_expr(has_compact_vis) else fid_val
-            img_id = (
-                cutlass.Int32(img_ids[i_val])
-                if cutlass.const_expr(packed)
-                else (i_val // n_gauss_per_img)
-            )
+            img_id = i_val // n_gauss_per_img
             if cutlass.const_expr(has_ell or has_lp):
                 mx_s = means2d[i_val * 2]
                 my_s = means2d[i_val * 2 + 1]
@@ -659,11 +626,7 @@ def _emit_tiles_accutile_kernel(
             i_l = vis_ids[fid_l] if cutlass.const_expr(has_compact_vis) else fid_l
             off_l = cute.arch.shuffle_sync(offset, src_l)
             if off_l < max_pairs:
-                img_l = (
-                    cutlass.Int32(img_ids[i_l])
-                    if cutlass.const_expr(packed)
-                    else (i_l // n_gauss_per_img)
-                )
+                img_l = i_l // n_gauss_per_img
                 prefix_l = cutlass.Uint32(img_l) << cutlass.Uint32(tile_n_bits)
                 mx, my, a, b, c, op = _load_geom_3dgs(means2d, conics, opacities, i_l, use_aos_geom)
                 if cutlass.const_expr(has_ell or has_lp):
@@ -937,7 +900,6 @@ def launch_emit_tiles(
     conics: cute.Tensor,
     opacities: cute.Tensor,
     ell_means2d: cute.Tensor,
-    img_ids: cute.Tensor,
     order: cute.Tensor,
     counts_ord: cute.Tensor,
     end_offsets_ord: cute.Tensor,
@@ -948,7 +910,6 @@ def launch_emit_tiles(
     *,
     n_entries: int,
     n_gauss_per_img: int,
-    packed: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
     tile_size: int,
     tile_width: int,
@@ -974,7 +935,6 @@ def launch_emit_tiles(
             conics,
             opacities,
             ell_means2d,
-            img_ids,
             order,
             counts_ord,
             end_offsets_ord,
@@ -984,7 +944,6 @@ def launch_emit_tiles(
             out_fids,
             n_entries,
             n_gauss_per_img,
-            packed,
             ordered,
             tile_size,
             tile_width,
@@ -1007,7 +966,6 @@ def launch_emit_tiles(
             radii,
             conics,
             opacities,
-            img_ids,
             order,
             counts_ord,
             end_offsets_ord,
@@ -1017,7 +975,6 @@ def launch_emit_tiles(
             out_fids,
             n_entries,
             n_gauss_per_img,
-            packed,
             ordered,
             tile_size,
             tile_width,

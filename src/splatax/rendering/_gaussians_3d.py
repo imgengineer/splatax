@@ -259,7 +259,6 @@ def project_3d(
                 near_plane=config.near,
                 far_plane=config.far,
                 radius_clip=config.radius_clip,
-                packed=False,
                 calc_compensations=calc_comp,
                 camera_model=cams.model,
                 opacities=opacities,

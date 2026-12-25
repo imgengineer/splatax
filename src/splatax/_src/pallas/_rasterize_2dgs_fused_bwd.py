@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import contextlib
 import math
-import sys
 
 import jax
 import jax.numpy as jnp
@@ -23,6 +22,7 @@ from jaxlib.mlir.dialects import (
 )
 
 from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, MAX_ALPHA, MIN_ONE_MINUS_ALPHA
+from . import _rasterize_2dgs_aux as aux
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _emit_atomic_add_v2_f32, _extract_splat
 from ._mlir_math import _mlir_warp_sum_f32
@@ -62,11 +62,6 @@ from ._rasterize_2dgs_aux import (
 )
 from ._splitk import _mlir_butterfly_warp_sums, _mlir_splitk_dispatch_bwd, _mlir_splitk_load_planes
 from ._worklist import mgpu_planar_snake_2d
-
-
-def _get_cull_2dgs() -> bool:
-    mod = sys.modules.get("splatax._src.pallas.rasterize_2dgs")
-    return bool(getattr(mod, "_CULL_2DGS", True)) if mod is not None else True
 
 
 def _backward_2dgs_pallas_fused(
@@ -1267,7 +1262,7 @@ def _backward_2dgs_pallas_fused(
                                 ),
                                 arith.cmpi(arith.CmpIPredicate.sge, g_l, c0_i32),
                             )
-                            if _get_cull_2dgs():
+                            if aux._CULL_2DGS:
                                 if_cull_l = scf.IfOp(in_rng_l, [i1], has_else=True)
                                 with ir.InsertionPoint(if_cull_l.then_block):
                                     cb_l = _smem_addr_u32(

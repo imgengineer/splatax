@@ -9,7 +9,6 @@ import jax
 import jax.numpy as jnp
 from jax import (
     Array,
-    lax,
 )
 from jax.pallas import (
     cdiv,
@@ -27,12 +26,9 @@ from jaxlib.mlir.dialects import (
 from ._mgpu import (
     _is_blackwell,
     _is_hopper_or_newer,
-    mgpu_arange,
     mgpu_call,
-    mgpu_program_id,
-    mgpu_zeros,
 )
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, mgpu_load, mgpu_store
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
 from ._ptx import (
     _ptx_cp_async_4_u32,
     _ptx_cp_async_commit,
@@ -50,7 +46,7 @@ from ._ptx import (
     _smem_addr_u32,
     _smem_base_u32,
 )
-from ._sh_common import _mlir_ptr_aligned_16, _mlir_view_sh_bases, _sh_bases_and_derivs
+from ._sh_common import _mlir_ptr_aligned_16, _mlir_view_sh_bases
 
 
 def _sh_rgb3_masked_pallas(
@@ -674,77 +670,3 @@ def _sh_dense_fwd_coalesced_pallas(
         pdl_wait=True,
         pdl_launch=True,
     )(means_1d, ocam_1d, c0_1d, cN_1d, mask_1d, act_deg_arg, v_gate_arg)
-
-
-def _sh_dirs_fwd_pallas(
-    dirs_1d: Array,
-    coeffs_1d: Array,
-    mask_1d: Array,
-    *,
-    m_count: int,
-    n_cams: int,
-    n_gauss: int,
-    k_stride: int,
-    deg: int,
-    cdim: int,
-    coeff_mode: int,
-    has_mask: bool,
-) -> Array:
-    num_bases = (deg + 1) ** 2
-    block = 128
-    n_blocks = cdiv(m_count, block)
-    out_elems = m_count * cdim
-
-    def kernel(d_ref, c_ref, msk_ref, out_ref):
-        nb = mgpu_program_id(0)
-        idx = nb * jnp.int32(block) + mgpu_arange(block, dtype=jnp.int32)
-        in_b = idx < jnp.int32(m_count)
-        if has_mask:
-            vis = in_b & (mgpu_load(msk_ref, idx, mask=in_b, other=0, upcast_i8_to_i32=True) != 0)
-        else:
-            vis = in_b
-        z0 = jnp.float32(0.0)
-        if deg > 0:
-            dx = mgpu_load(d_ref, idx * jnp.int32(3), mask=vis, other=z0)
-            dy = mgpu_load(d_ref, idx * jnp.int32(3) + jnp.int32(1), mask=vis, other=z0)
-            dz = mgpu_load(d_ref, idx * jnp.int32(3) + jnp.int32(2), mask=vis, other=z0)
-            r2 = dx * dx + dy * dy + dz * dz
-            inv_n = jnp.where(
-                r2 > jnp.float32(1e-24),
-                lax.rsqrt(jnp.maximum(r2, jnp.float32(1e-24))),
-                z0,
-            )
-            x, y, z = dx * inv_n, dy * inv_n, dz * inv_n
-        else:
-            x = mgpu_zeros(block, jnp.float32)
-            y = x
-            z = x
-
-        bases, _, _, _ = _sh_bases_and_derivs(x, y, z, deg)
-        if coeff_mode == 0:
-            g_id = idx
-        elif coeff_mode == 1:
-            bc = idx // jnp.int32(n_gauss)
-            b_idx = bc // jnp.int32(n_cams)
-            n = idx - bc * jnp.int32(n_gauss)
-            g_id = b_idx * jnp.int32(n_gauss) + n
-        else:
-            g_id = idx % jnp.int32(n_gauss)
-
-        accs = [mgpu_zeros(block, jnp.float32) for _ in range(cdim)]
-        for k in range(num_bases):
-            bk = bases[k]
-            base_k = (g_id * jnp.int32(k_stride) + jnp.int32(k)) * jnp.int32(cdim)
-            for ch in range(cdim):
-                ck = mgpu_load(c_ref, base_k + jnp.int32(ch), mask=vis, other=z0)
-                accs[ch] = accs[ch] + bk * ck
-
-        out_base = idx * jnp.int32(cdim)
-        for ch in range(cdim):
-            mgpu_store(out_ref, out_base + jnp.int32(ch), jnp.where(vis, accs[ch], z0), mask=in_b)
-
-    return mgpu_call(
-        kernel,
-        out_shape=jax.ShapeDtypeStruct((out_elems,), jnp.float32),
-        grid=(n_blocks,),
-    )(dirs_1d, coeffs_1d, mask_1d)

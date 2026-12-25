@@ -115,7 +115,8 @@ def test_trainer_multistep_mcmc():
 def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
     """Bucketed steps match on all back ends, and tail kernels never modify padded rows."""
     from splatax._src.cute._adam_tail import selective_adam_trainer_tail_cute
-    from splatax._src.pallas import selective_adam as adam
+    from splatax._src.pallas import _adam_tail as adam
+    from splatax._src.pallas.selective_adam import prep_scales_opacities_pallas
 
     gaussians, batch = small_scene(73, seed=303, sh_degree=3, size=(80, 64), focal=120.0)
     config = TrainConfig(opacity_reg=0.01, scale_reg=0.01, bucket_min_size=128)
@@ -131,7 +132,7 @@ def test_trainer_bucketing_parity_and_tail_untouched(monkeypatch):
     grads = tuple(jnp.asarray(rng.standard_normal(s) * 0.1, dtype=jnp.float32) for s in shapes)
     ms = tuple(jnp.asarray(rng.standard_normal(s) * 0.05, dtype=jnp.float32) for s in shapes)
     vs = tuple(jnp.asarray(rng.uniform(0.0, 0.02, size=s), dtype=jnp.float32) for s in shapes)
-    activations = adam.prep_scales_opacities_pallas(params[1], params[3])
+    activations = prep_scales_opacities_pallas(params[1], params[3])
     # Give padded rows non-zero radii too so only `i < n_active` guards them
     radii = jnp.asarray(rng.integers(0, 16, size=(cap, 2)), dtype=jnp.int32)
     # One full SH3 slab, including a zero-gradient row with nonzero Adam history.

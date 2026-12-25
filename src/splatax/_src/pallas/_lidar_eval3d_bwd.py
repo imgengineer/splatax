@@ -22,7 +22,7 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, MIN_ONE_MINUS_ALPHA
 from ._lidar_eval3d_fwd import _NEG_HALF_LOG2E
-from ._lidar_isect import _mlir_fmax_f32 as _mlir_fmax_f32, _mlir_fmin_f32 as _mlir_fmin_f32
+from ._lidar_isect import _mlir_fmax_f32, _mlir_fmin_f32
 from ._mgpu import mgpu_call, mgpu_program_id, mgpu_zero_buffers
 from ._mgpu_mem import _REF_RO, _REF_RW, _extract_splat
 from ._mlir_math import _mlir_gq_from_vr, _mlir_quat_to_rot, _mlir_warp_max_i32, _mlir_warp_sum_f32

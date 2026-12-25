@@ -981,11 +981,11 @@ def test_3dgs_aos_forward_culling_is_exact(
     assert np.array_equal(alpha_aos, alpha_soa)
 
     if backend == "pallas":
-        import splatax._src.pallas.rasterize as r3d
+        from splatax._src.pallas import _rasterize_3dgs_aux
 
         # Force the conservative fallback for every conic. This also catches
         # false negatives shared by the packed and unpacked paths.
-        monkeypatch.setattr(r3d, "_CULL_Q_MAX", 0.0)
+        monkeypatch.setattr(_rasterize_3dgs_aux, "_CULL_Q_MAX", 0.0)
         rgb_all, alpha_all = render(m_cnt)
         np.testing.assert_array_equal(rgb_aos, rgb_all)
         np.testing.assert_array_equal(alpha_aos, alpha_all)
@@ -1224,9 +1224,10 @@ def test_2dgs_warp_culling_is_exact(seed: int, backend: str, monkeypatch: pytest
     if backend == "cute":
         import splatax._src.cute.rasterize_2dgs as r2d
 
-        rasterize = r2d.rasterize_2dgs_cute
+        rasterize, culling = r2d.rasterize_2dgs_cute, r2d
     else:
         import splatax._src.pallas.rasterize_2dgs as r2d
+        from splatax._src.pallas import _rasterize_2dgs_aux as culling
 
         rasterize = r2d.rasterize_2dgs_pallas
 
@@ -1305,7 +1306,7 @@ def test_2dgs_warp_culling_is_exact(seed: int, backend: str, monkeypatch: pytest
             r2d._get_rast2d_bwd_call.cache_clear()
 
     def run(cull: bool) -> tuple[str, list[np.ndarray], list[np.ndarray]]:
-        monkeypatch.setattr(r2d, "_CULL_2DGS", cull)
+        monkeypatch.setattr(culling, "_CULL_2DGS", cull)
         clear_cute_calls()
         hlo = jax.jit(lambda: render(*inputs(m_cnt))).lower().as_text()
         # The forward pass takes the AoS kernel when the pairs are at least twice the surfels.
@@ -1345,6 +1346,7 @@ def test_pallas_eval3d_warp_culling_is_exact(
     and the gradients agree up to the summation order of the float atomics.
     """
     import splatax._src.pallas.rasterize_eval3d as r3d
+    from splatax._src.pallas import _rasterize_eval3d_aux
 
     rng = np.random.default_rng(760 + ts + int(pinhole))
     n_pts, w_px, h_px, cdim, focal = 900, 64, 48, 3, 50.0
@@ -1426,7 +1428,7 @@ def test_pallas_eval3d_warp_culling_is_exact(
         return tuple(x for x in out if x is not None)
 
     def run(cull: bool) -> tuple[str, list[np.ndarray], list[np.ndarray]]:
-        monkeypatch.setattr(r3d, "_CULL_EVAL3D", cull)
+        monkeypatch.setattr(_rasterize_eval3d_aux, "_CULL_EVAL3D", cull)
         hlo = jax.jit(lambda: render(*inputs(n_pts))).lower().as_text()
         # The forward pass takes the AoS kernel when the pairs are at least twice the Gaussians.
         assert r3d._should_use_aos_eval3d(ts, cdim, n_pts, n_pts, n_isects, False)

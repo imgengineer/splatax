@@ -12,8 +12,6 @@ from typing import TYPE_CHECKING, Any
 import jax.numpy as jnp
 from jax import Array
 
-from .._src.params import _unwrap_array as _unwrap
-
 if TYPE_CHECKING:
     from ._hexplane import HexPlaneField
 
@@ -29,7 +27,7 @@ def _second_difference_squared(planes: Sequence[Any]) -> Array:
     total: Array | None = None
     first_dtype = jnp.float32
     for raw_p in planes:
-        p = _unwrap(raw_p)
+        p = jnp.asarray(raw_p)
         first_dtype = p.dtype
         if p.ndim != 4:
             raise ValueError(
@@ -61,7 +59,7 @@ def time_l1(planes: Sequence[Any]) -> Array:
     total: Array | None = None
     first_dtype = jnp.float32
     for raw_p in planes:
-        p = _unwrap(raw_p)
+        p = jnp.asarray(raw_p)
         first_dtype = p.dtype
         contribution = jnp.mean(jnp.abs(1.0 - p))
         total = contribution if total is None else total + contribution

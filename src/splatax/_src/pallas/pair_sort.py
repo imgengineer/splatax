@@ -25,16 +25,12 @@ from ..vma import vary_like
 from ._mgpu import _is_blackwell, mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
 from ._pair_sort_onesweep import (
-    _radix_sort_pairs_onesweep_pallas as _radix_sort_pairs_onesweep_pallas,
+    _radix_sort_pairs_onesweep_pallas,
 )
 from ._pair_sort_scan import (
-    _digit_plan as _digit_plan,
-    _mlir_dual_exclusive_scan_256 as _mlir_dual_exclusive_scan_256,
-    _mlir_dual_exclusive_scan_256_u32 as _mlir_dual_exclusive_scan_256_u32,
-    _mlir_exclusive_scan_256 as _mlir_exclusive_scan_256,
-    _mlir_warp_scan_inc as _mlir_warp_scan_inc,
-    _scan_block_sums_pallas as _scan_block_sums_pallas,
-    _warp_sum_i32 as _warp_sum_i32,
+    _digit_plan,
+    _mlir_dual_exclusive_scan_256,
+    _mlir_exclusive_scan_256,
 )
 from ._ptx import (
     _inline_ptx,

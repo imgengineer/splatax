@@ -1,15 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Core mathematical primitives for gsplat camera, quaternion, and polynomial ops."""
+"""Reproducible sums, norms, polynomials and quaternions."""
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax import Array
 from jax._src import core as _jax_core
 
@@ -126,88 +125,27 @@ def _safe_normalize_bwd(res, g: Array):
 safe_normalize.defvjp(_safe_normalize_fwd, _safe_normalize_bwd)
 
 
-class SafeNormalize:
-    """API-compatible wrapper matching gsplat's SafeNormalize.apply(v)."""
-
-    @staticmethod
-    def apply(v: Array) -> Array:
-        return safe_normalize(v)
-
-    @staticmethod
-    def forward(v: Array) -> Array:
-        return safe_normalize(v)
+def _horner(coeffs: Array, x: Array) -> Array:
+    """Polynomial ``sum_i coeffs[..., i] * x**i``."""
+    y = jnp.broadcast_to(coeffs[..., -1], x.shape).astype(x.dtype)
+    for i in range(coeffs.shape[-1] - 2, -1, -1):
+        y = y * x + coeffs[..., i]
+    return y
 
 
-def _safe_normalize(v: Array) -> Array:
-    return safe_normalize(v)
-
-
-class PolynomialProxy(ABC):
-    """Abstract base for Horner-evaluated univariate polynomials."""
-
-    def __init__(self, coeffs: Array):
-        self.coeffs = jnp.asarray(coeffs)
-
-    @abstractmethod
-    def eval_horner(self, x: Array) -> Array:
-        raise NotImplementedError
-
-
-class FullPolynomialProxy(PolynomialProxy):
-    """Evaluate sum_{i=0}^{N-1} c_i x^i via Horner's method."""
-
-    def eval_horner(self, x: Array) -> Array:
-        n = self.coeffs.shape[-1]
-        if n == 0:
-            return jnp.zeros_like(x)
-        y = jnp.broadcast_to(self.coeffs[..., n - 1], x.shape).astype(x.dtype)
-        for i in range(n - 2, -1, -1):
-            y = y * x + self.coeffs[..., i]
-        return y
-
-
-class EvenPolynomialProxy(PolynomialProxy):
-    """Evaluate sum_{i=0}^{N-1} c_i x^{2i} via Horner's method."""
-
-    def eval_horner(self, x: Array) -> Array:
-        n = self.coeffs.shape[-1]
-        if n == 0:
-            return jnp.zeros_like(x)
-        x2 = x * x
-        y = jnp.broadcast_to(self.coeffs[..., n - 1], x.shape).astype(x.dtype)
-        for i in range(n - 2, -1, -1):
-            y = y * x2 + self.coeffs[..., i]
-        return y
-
-
-class OddPolynomialProxy(PolynomialProxy):
-    """Evaluate x * sum_{i=0}^{N-1} c_i x^{2i} via Horner's method."""
-
-    def eval_horner(self, x: Array) -> Array:
-        n = self.coeffs.shape[-1]
-        if n == 0:
-            return jnp.zeros_like(x)
-        x2 = x * x
-        y = jnp.broadcast_to(self.coeffs[..., n - 1], x.shape).astype(x.dtype)
-        for i in range(n - 2, -1, -1):
-            y = y * x2 + self.coeffs[..., i]
-        return x * y
-
-
-def _eval_poly_inverse_horner_newton(
-    poly: PolynomialProxy,
-    dpoly: PolynomialProxy,
-    inv_approx: PolynomialProxy,
+def _solve_monotonic(
+    fn: Callable[[Array], Array],
+    derivative: Callable[[Array], Array],
     y: Array,
+    x: Array,
     n_iters: int,
     tol: float = 1e-6,
 ) -> tuple[Array, Array]:
-    """Invert a monotonic polynomial using Newton-Raphson initialized by inv_approx."""
-    x = inv_approx.eval_horner(y)
+    """Solve ``fn(x) = y`` with Newton's method from the guess ``x``: solution, and if it converged."""
     converged = jnp.zeros(y.shape, dtype=jnp.bool_)
     for _ in range(n_iters):
-        f_val = poly.eval_horner(x) - y
-        df_val = dpoly.eval_horner(x)
+        f_val = fn(x) - y
+        df_val = derivative(x)
         safe_df = jnp.where(jnp.abs(df_val) > 1e-12, df_val, 1.0)
         dx = jnp.where(jnp.abs(df_val) > 1e-12, f_val / safe_df, 0.0)
         newly = jnp.abs(dx) < tol
@@ -216,41 +154,9 @@ def _eval_poly_inverse_horner_newton(
     return x, converged
 
 
-def compute_inverse_polynomial(
-    forward_coeffs: Array | np.ndarray | list[float],
-    input_range: tuple[float, float],
-    num_samples: int = 1000,
-) -> np.ndarray:
-    """Compute a degree-5 inverse polynomial via Tikhonov-regularized least squares (k0=0)."""
-    coeffs = np.asarray(forward_coeffs, dtype=np.float64)
-    if coeffs.shape != (6,):
-        raise ValueError(f"forward_coeffs must have shape (6,), got {coeffs.shape}")
-    lo, hi = float(input_range[0]), float(input_range[1])
-    xs = np.linspace(lo, hi, num_samples, dtype=np.float64)
-    ys = np.zeros_like(xs)
-    for i in range(5, -1, -1):
-        ys = ys * xs + coeffs[i]
-    # Design matrix [y^1, y^2, y^3, y^4, y^5] (k0 fixed to 0)
-    design = np.stack([ys**k for k in range(1, 6)], axis=-1)
-    reg = 1e-10 * np.eye(5, dtype=np.float64)
-    inv_1_5 = np.linalg.solve(design.T @ design + reg, design.T @ xs)
-    inv_coeffs = np.concatenate([[0.0], inv_1_5]).astype(np.float64)
-    # Check accuracy
-    x_rec = np.zeros_like(ys)
-    for i in range(5, -1, -1):
-        x_rec = x_rec * ys + inv_coeffs[i]
-    span = max(abs(hi - lo), 1e-12)
-    max_err = float(np.max(np.abs(x_rec - xs)))
-    if max_err > 1e-3 * span:
-        raise ValueError(
-            f"Inverse polynomial fit max error {max_err:.3e} exceeds 1e-3 * span ({span:.3e})"
-        )
-    return inv_coeffs.astype(np.float32)
-
-
 def _quat_to_rotmat(quats: Array) -> Array:
     """Convert wxyz quaternions [..., 4] to rotation matrices [..., 3, 3]."""
-    q = _safe_normalize(quats)
+    q = safe_normalize(quats)
     w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
     r00 = 1.0 - 2.0 * (y * y + z * z)
     r01 = 2.0 * (x * y - w * z)
@@ -303,14 +209,14 @@ def _rotmat_to_quat(rotmat: Array) -> Array:
     idx = jnp.argmax(ts, axis=-1)
     qs = jnp.stack([q0, q1, q2, q3], axis=-2)  # [..., 4, 4]
     out = jnp.take_along_axis(qs, idx[..., None, None], axis=-2)[..., 0, :]
-    return _safe_normalize(out)
+    return safe_normalize(out)
 
 
 def _quat_normalize_rotation(q: Array) -> Array:
     """Normalize wxyz quaternion; map zero vector to (1,0,0,0) and canonicalize w >= 0."""
     sq_norm = jnp.sum(q * q, axis=-1, keepdims=True)
     ident = jnp.zeros_like(q).at[..., 0].set(1.0)
-    qn = jnp.where(sq_norm > 0.0, _safe_normalize(q), ident)
+    qn = jnp.where(sq_norm > 0.0, safe_normalize(q), ident)
     return jnp.where(qn[..., :1] < 0.0, -qn, qn)
 
 
@@ -321,7 +227,7 @@ def _quat_inverse(q: Array) -> Array:
 
 def _quat_rotate(q: Array, v: Array) -> Array:
     """Rotate 3D vector v [..., 3] by wxyz quaternion q [..., 4]."""
-    qn = _safe_normalize(q)
+    qn = safe_normalize(q)
     w = qn[..., :1]
     q_xyz = qn[..., 1:]
     uv = jnp.cross(q_xyz, v)
@@ -343,7 +249,7 @@ def _quat_slerp(q0: Array, q1: Array, t: Array | float) -> Array:
     slerp_val = (jnp.sin((1.0 - t_arr) * theta) * q0 + jnp.sin(t_arr * theta) * q1_eff) / safe_sin
     lerp_val = (1.0 - t_arr) * q0 + t_arr * q1_eff
     out = jnp.where(cos_theta > 1.0 - 1e-6, lerp_val, slerp_val)
-    return _safe_normalize(out)
+    return safe_normalize(out)
 
 
 def _quat_scale_to_covar_preci(

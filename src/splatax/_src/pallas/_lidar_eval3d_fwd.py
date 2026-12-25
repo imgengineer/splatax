@@ -23,9 +23,9 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, TRANSMITTANCE_THRESHOLD
 from ._lidar_isect import (
-    _mlir_clamp_i32 as _mlir_clamp_i32,
-    _mlir_fmax_f32 as _mlir_fmax_f32,
-    _mlir_fmin_f32 as _mlir_fmin_f32,
+    _mlir_clamp_i32,
+    _mlir_fmax_f32,
+    _mlir_fmin_f32,
 )
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat

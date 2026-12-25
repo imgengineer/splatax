@@ -13,6 +13,7 @@ from jax import Array
 
 from ..backend import use_cute, use_pallas
 from ..cameras import CameraModel, Cameras, UnscentedTransform
+from ..kernel_utils import _sh_coeff_mode
 from ..pure_jax.projection import _fully_fused_projection
 from ..pure_jax.projection_ut import _fully_fused_projection_with_ut
 from ..pure_jax.rasterize_2dgs import _fully_fused_projection_2dgs
@@ -27,9 +28,6 @@ def spherical_harmonics(
     viewmats: Array,
     coeffs: Array | tuple[Array, Array],
     masks: Array | None = None,
-    batch_ids: Array | None = None,
-    camera_ids: Array | None = None,
-    gaussian_ids: Array | None = None,
     viewmats_rs: Array | None = None,
     *,
     clamp_rgb: bool = False,
@@ -46,23 +44,18 @@ def spherical_harmonics(
     The view direction is the normalized vector from the camera center to the Gaussian mean,
     where the camera center is recovered from each view matrix as ``-R^T t``; this assumes an
     orthonormal rotation block. Only the first ``(degrees_to_use + 1) ** 2`` coefficients are
-    used. The inputs are dense unless ``gaussian_ids`` is given, which selects the packed
-    layout of :func:`project_3dgs`. ``degrees_to_use`` and the boolean flags are
-    static.
+    used. ``degrees_to_use`` and the boolean flags are static.
 
     Args:
         degrees_to_use: SH degree to evaluate, from 0 to 4.
         means: World-space means, ``(..., N, 3)``.
         viewmats: World-to-camera matrices, ``(..., C, 4, 4)``.
         coeffs: SH coefficients with ``K`` bases and ``D`` channels, ``(N, K, D)``,
-            ``(..., N, K, D)`` or ``(..., C, N, K, D)`` when dense, or ``(nnz, K, D)`` gathered
-            per packed entry. A tuple ``(sh0, shN)`` passes the degree-0 coefficients
-            ``(..., 1, D)`` and the remaining ``(..., K - 1, D)`` separately.
-        masks: Optional boolean mask, ``(..., C, N)`` when dense or ``(nnz,)`` when packed;
-            masked-out entries are zero, or ``0.5`` with ``clamp_rgb=True``.
-        batch_ids: Batch index of each packed entry, ``(nnz,)``; zero when omitted.
-        camera_ids: Camera index of each packed entry, ``(nnz,)``; zero when omitted.
-        gaussian_ids: Gaussian index of each packed entry, ``(nnz,)``; selects packed mode.
+            ``(..., N, K, D)`` or ``(..., C, N, K, D)``. A tuple ``(sh0, shN)`` passes the
+            degree-0 coefficients ``(..., 1, D)`` and the remaining ``(..., K - 1, D)``
+            separately.
+        masks: Optional boolean mask, ``(..., C, N)``; masked-out entries are zero, or ``0.5``
+            with ``clamp_rgb=True``.
         viewmats_rs: Optional world-to-camera matrices at the end of a rolling-shutter
             exposure, ``(..., C, 4, 4)``; when given, the camera center is the mean of the
             centers of ``viewmats`` and ``viewmats_rs``.
@@ -74,53 +67,52 @@ def spherical_harmonics(
             or ``viewmats_rs``.
         _defer_bwd: Internal. When ``True``, the gradient of ``sh0`` is the incoming cotangent
             of the result and all other gradients are zero, so that the caller can perform the
-            SH backward pass itself. Only the Pallas and CuTe backends implement it, for dense
-            split ``float32`` coefficients of a single camera; otherwise ``ValueError`` is
-            raised.
+            SH backward pass itself. Only the Pallas and CuTe backends implement it, for split
+            ``float32`` coefficients of a single camera; otherwise ``ValueError`` is raised.
         _visible_only: Internal. During differentiation let the Pallas trainer leave culled
             SH rows unwritten when rasterization and the deferred backward ignore them.
         _radii_mask: Internal. Optional ``int32`` projected radii ``(..., C, N, 2)`` consumed
-            directly by the dense Pallas SH kernel to avoid materializing a boolean mask buffer.
+            directly by the Pallas SH kernel to avoid materializing a boolean mask buffer.
         _active_sh_degree: Internal. Optional runtime ``int32`` scalar masking SH bases above the
             given degree on the deferred-backward coalesced Pallas forward path so progressive SH
             warmup reuses a single compiled step.
 
     Returns:
-        The evaluated colors, ``(..., C, N, D)`` when dense or ``(nnz, D)`` when packed.
+        The evaluated colors, ``(..., C, N, D)``.
     """
     means = jnp.asarray(means)
     viewmats = jnp.asarray(viewmats)
+    parts: tuple[Array, ...]
     if isinstance(coeffs, tuple):
-        sh0 = jnp.asarray(coeffs[0])
-        shN = jnp.asarray(coeffs[1])
-        coeffs_arg: Array | tuple[Array, Array] = (sh0, shN)
-        c_dtype = sh0.dtype
-        c_dim = int(sh0.shape[-1])
+        coeffs = parts = (jnp.asarray(coeffs[0]), jnp.asarray(coeffs[1]))
     else:
-        coeffs_arr = jnp.asarray(coeffs)
-        coeffs_arg = coeffs_arr
-        c_dtype = coeffs_arr.dtype
-        c_dim = int(coeffs_arr.shape[-1])
+        coeffs = jnp.asarray(coeffs)
+        parts = (coeffs,)
+    batch, n_gauss = means.shape[:-2], means.shape[-2]
+    n_cams = viewmats.shape[-3]
+    lead = parts[0].shape[:-2]
+    # The GPU kernels index the coefficients themselves; pure JAX broadcasts all other shapes.
     sh_supported = (
         0 <= degrees_to_use <= 4
-        and c_dim <= 16
-        and (gaussian_ids is not None or means.shape[:-2] == viewmats.shape[:-3])
+        and parts[0].dtype in (jnp.float32, jnp.float16, jnp.bfloat16)
+        and parts[0].shape[-1] <= 16
+        and batch == viewmats.shape[:-3]
+        and _sh_coeff_mode(lead, batch, n_cams, n_gauss) is not None
     )
-    sh_dtype_ok = c_dtype in (jnp.float32, jnp.float16, jnp.bfloat16) and (
-        not isinstance(coeffs_arg, tuple) or coeffs_arg[0].dtype == coeffs_arg[1].dtype
-    )
-    if use_pallas(means.dtype) and sh_dtype_ok and sh_supported:
+    if len(parts) == 2:
+        sh0, shN = parts
+        sh_supported = sh_supported and (
+            sh0.shape[-2] == 1 and shN.shape[:-2] == lead and shN.dtype == sh0.dtype
+        )
+    if use_pallas(means.dtype) and sh_supported:
         from ..pallas.sh import spherical_harmonics_pallas
 
         return spherical_harmonics_pallas(
             degrees_to_use,
             means,
             viewmats,
-            coeffs_arg,
+            coeffs,
             masks=masks,
-            batch_ids=batch_ids,
-            camera_ids=camera_ids,
-            gaussian_ids=gaussian_ids,
             viewmats_rs=viewmats_rs,
             clamp_rgb=clamp_rgb,
             skip_shN_grad=_skip_shN_grad,
@@ -131,18 +123,15 @@ def spherical_harmonics(
             active_degree=_active_sh_degree,
             shn_v_gate=_shn_v_gate,
         )
-    if use_cute(means.dtype) and sh_dtype_ok and sh_supported:
+    if use_cute(means.dtype) and sh_supported:
         from ..cute.sh import spherical_harmonics_cute
 
         return spherical_harmonics_cute(
             degrees_to_use,
             means,
             viewmats,
-            coeffs_arg,
+            coeffs,
             masks=masks,
-            batch_ids=batch_ids,
-            camera_ids=camera_ids,
-            gaussian_ids=gaussian_ids,
             viewmats_rs=viewmats_rs,
             clamp_rgb=clamp_rgb,
             skip_shN_grad=_skip_shN_grad,
@@ -153,11 +142,7 @@ def spherical_harmonics(
         )
     if _defer_bwd:
         raise ValueError("_defer_bwd is only implemented by the CuTe and Pallas backends")
-    coeffs_flat = (
-        jnp.concatenate([coeffs_arg[0], coeffs_arg[1]], axis=-2)
-        if isinstance(coeffs_arg, tuple)
-        else coeffs_arg
-    )
+    coeffs_flat = jnp.concatenate(parts, axis=-2) if len(parts) == 2 else parts[0]
     vm_fb = viewmats if _compute_cam_grad else jax.lax.stop_gradient(viewmats)
     vm_rs_fb = (
         viewmats_rs
@@ -170,9 +155,6 @@ def spherical_harmonics(
         vm_fb,
         coeffs_flat,
         masks=masks,
-        batch_ids=batch_ids,
-        camera_ids=camera_ids,
-        gaussian_ids=gaussian_ids,
         viewmats_rs=vm_rs_fb,
     )
     return jnp.maximum(out + 0.5, 0.0) if clamp_rgb else out
@@ -191,14 +173,11 @@ def project_3dgs(
     near_plane: float = 0.01,
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
-    packed: bool = False,
-    sparse_grad: bool = False,
     calc_compensations: bool = False,
     camera_model: CameraModel = "pinhole",
     opacities: Array | None = None,
     *,
     _compute_cam_grad: bool = True,
-    _packed_slots: tuple[Array, int] | None = None,
     _visible_only: bool = False,
     _defer_activation_bwd: bool = False,
     _tile_count_spec: tuple[int, int, int, bool] | None = None,
@@ -228,10 +207,6 @@ def project_3dgs(
         near_plane: Near clipping depth.
         far_plane: Far clipping depth.
         radius_clip: Gaussians whose radii are both at most this many pixels are culled.
-        packed: When ``True``, return only the visible (camera, Gaussian) pairs in the packed
-            layout described below. The output length then depends on the data, so this mode
-            cannot be traced under ``jax.jit`` or ``jax.vmap`` and raises ``ValueError`` there.
-        sparse_grad: Accepted for API compatibility; it has no effect.
         calc_compensations: When ``True``, also return the anti-aliasing opacity compensation
             ``sqrt(det(Sigma2d) / det(Sigma2d + eps2d I))``, clamped below at ``0.005``.
         camera_model: ``"pinhole"``, ``"ortho"`` or ``"fisheye"``; the Pallas and CuTe
@@ -246,7 +221,7 @@ def project_3dgs(
             the compensation slot and defer both activation derivatives to SelectiveAdam.
 
     Returns:
-        With ``packed=False``, the tuple ``(radii, means2d, depths, conics, compensations)``.
+        The tuple ``(radii, means2d, depths, conics, compensations)``.
 
         - ``radii``: ``int32`` radii along x and y in pixels, ``(..., C, N, 2)``.
         - ``means2d``: Projected means in pixels, ``(..., C, N, 2)``.
@@ -254,13 +229,6 @@ def project_3dgs(
         - ``conics``: Upper triangles ``(xx, xy, yy)`` of the inverse blurred 2D covariances,
           ``(..., C, N, 3)``.
         - ``compensations``: ``(..., C, N)``, or ``None`` when ``calc_compensations=False``.
-
-        With ``packed=True``, the visible pairs are listed in (batch, camera, Gaussian) order
-        as ``batch_ids``, ``camera_ids``, ``gaussian_ids`` and ``indptr``, followed by the five
-        arrays above with a single leading ``nnz`` dimension. The ids are ``int32`` arrays of
-        shape ``(nnz,)``, where ``batch_ids`` indexes the flattened batch dimensions ``...``.
-        ``indptr`` of shape ``(B * C + 1,)``, with ``B`` the number of batch elements, holds
-        the start of the entries of each (batch, camera) image.
     """
     means = jnp.asarray(means)
     covars = None if covars is None else jnp.asarray(covars)
@@ -303,14 +271,10 @@ def project_3dgs(
             camera_model=camera_model,
             opacities=opacities,
             compute_cam_grad=_compute_cam_grad,
-            packed=packed,
-            packed_slots=_packed_slots,
             visible_only=_visible_only,
             defer_activation_bwd=_defer_activation_bwd,
             tile_count_spec=_tile_count_spec,
         )
-    if _packed_slots is not None:
-        raise ValueError("_packed_slots is only supported on the Pallas backend")
     if use_cute(means.dtype) and proj_base_supported:
         from ..cute.projection import fully_fused_projection_cute
 
@@ -331,7 +295,6 @@ def project_3dgs(
             camera_model=camera_model,
             opacities=opacities,
             compute_cam_grad=_compute_cam_grad,
-            packed=packed,
             visible_only=_visible_only,
             defer_activation_bwd=_defer_activation_bwd,
             tile_count_spec=_tile_count_spec,
@@ -355,8 +318,6 @@ def project_3dgs(
         near_plane=near_plane,
         far_plane=far_plane,
         radius_clip=radius_clip,
-        packed=packed,
-        sparse_grad=sparse_grad,
         calc_compensations=calc_compensations,
         camera_model=camera_model,
         opacities=opacities,
@@ -410,9 +371,9 @@ def project_3dgut(
             use for near and far culling. LiDARs always use distances for both.
 
     Returns:
-        ``(radii, means2d, depths, conics, compensations)`` with the shapes of the
-        ``packed=False`` output of :func:`project_3dgs`. For a LiDAR, ``means2d`` and ``radii``
-        are (azimuth, elevation) angles in radians multiplied by ``1024``.
+        ``(radii, means2d, depths, conics, compensations)`` with the shapes of
+        :func:`project_3dgs`. For a LiDAR, ``means2d`` and ``radii`` are (azimuth, elevation)
+        angles in radians multiplied by ``1024``.
     """
     means = jnp.asarray(means)
     quats = jnp.asarray(quats)
@@ -465,15 +426,11 @@ def project_2dgs(
     Ks: Array,
     width: int,
     height: int,
-    eps2d: float = 0.3,
     near_plane: float = 0.01,
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
-    packed: bool = False,
-    sparse_grad: bool = False,
     *,
     _compute_cam_grad: bool = True,
-    _packed_slots: tuple[Array, int] | None = None,
     _ell_opacities: Array | None = None,
     _ell_include_lp_pad: bool = True,
     _visible_only: bool = False,
@@ -498,26 +455,20 @@ def project_2dgs(
         Ks: Camera intrinsics, ``(..., C, 3, 3)``.
         width: Image width in pixels.
         height: Image height in pixels.
-        eps2d: Accepted for API compatibility; it has no effect.
         near_plane: Near clipping depth.
         far_plane: Far clipping depth.
         radius_clip: Surfels whose radii are both at most this many pixels are culled.
-        packed: When ``True``, return only the visible (camera, surfel) pairs in the packed
-            layout of :func:`project_3dgs`; this mode cannot be traced under
-            ``jax.jit`` or ``jax.vmap``.
-        sparse_grad: Accepted for API compatibility; it has no effect.
         _compute_cam_grad: Internal. When ``False``, no gradient is propagated to ``viewmats``.
-        _packed_slots: Internal. Precomputed packed scatter slots and capacity (Pallas only).
-        _ell_opacities: Internal. Optional ``(..., N)`` opacities on unpacked Pallas calls to fuse
+        _ell_opacities: Internal. Optional ``(..., N)`` opacities on Pallas and CuTe calls to fuse
             conservative enclosing AccuTile ``(ell_means2d, ell_conics)`` emission into projection.
-        _visible_only: Internal, fused trainer only (unpacked Pallas). Leave the outputs of
+        _visible_only: Internal, fused trainer only (Pallas and CuTe). Leave the outputs of
             culled entries, and with one camera their gradients, unwritten except for radii.
-        _vis_words: Internal (unpacked Pallas). Append visibility words, ``int32``
+        _vis_words: Internal (Pallas and CuTe). Append visibility words, ``int32``
             ``(..., C, ceil(N / 32))``: bit ``j`` of word ``w`` is set when both radii of
             surfel ``32 * w + j`` are positive.
 
     Returns:
-        With ``packed=False``, the tuple ``(radii, means2d, depths, ray_transforms, normals)``.
+        The tuple ``(radii, means2d, depths, ray_transforms, normals)``.
 
         - ``radii``: ``int32`` radii along x and y in pixels, ``(..., C, N, 2)``.
         - ``means2d``: Projected centers in pixels, ``(..., C, N, 2)``.
@@ -526,10 +477,6 @@ def project_2dgs(
           axes and the center of the surfel in camera space, ``(..., C, N, 3, 3)``.
         - ``normals``: Surfel normals in camera space, oriented towards the camera,
           ``(..., C, N, 3)``.
-
-        With ``packed=True``, ``batch_ids``, ``camera_ids``, ``gaussian_ids`` and ``indptr``
-        followed by the five arrays above with a single leading ``nnz`` dimension, as in
-        :func:`project_3dgs`.
     """
     means = jnp.asarray(means)
     quats = jnp.asarray(quats)
@@ -556,9 +503,7 @@ def project_2dgs(
             far_plane=far_plane,
             radius_clip=radius_clip,
             compute_cam_grad=_compute_cam_grad,
-            packed=packed,
-            packed_slots=_packed_slots,
-            ell_opacities=_ell_opacities if not packed else None,
+            ell_opacities=_ell_opacities,
             ell_include_lp_pad=_ell_include_lp_pad,
             visible_only=_visible_only,
             vis_words=_vis_words,
@@ -569,15 +514,9 @@ def project_2dgs(
         raise ValueError("_defer_activation_bwd for 2DGS is only supported on the Pallas backend")
     if _tile_count_spec is not None:
         raise ValueError("_tile_count_spec for 2DGS is only supported on the Pallas backend")
-    if _packed_slots is not None:
-        raise ValueError("_packed_slots is only supported on the Pallas backend")
     if use_cute(means.dtype) and proj2d_base_supported:
         from ..cute.projection_2dgs import fully_fused_projection_2dgs_cute
 
-        if packed and (_ell_opacities is not None or _visible_only or _vis_words):
-            raise ValueError(
-                "_ell_opacities, _visible_only and _vis_words require packed=False on the CuTe or Pallas backend"
-            )
         return fully_fused_projection_2dgs_cute(
             means,
             quats,
@@ -590,14 +529,13 @@ def project_2dgs(
             far_plane=far_plane,
             radius_clip=radius_clip,
             compute_cam_grad=_compute_cam_grad,
-            packed=packed,
-            ell_opacities=_ell_opacities if not packed else None,
+            ell_opacities=_ell_opacities,
             ell_include_lp_pad=_ell_include_lp_pad,
             visible_only=_visible_only,
             vis_words=_vis_words,
         )
     if _ell_opacities is not None:
-        raise ValueError("_ell_opacities is only supported on the unpacked CuTe or Pallas backend")
+        raise ValueError("_ell_opacities is only supported on the CuTe or Pallas backend")
     if _visible_only or _vis_words:
         raise ValueError(
             "_visible_only and _vis_words are only supported on the CuTe or Pallas backend"
@@ -611,10 +549,7 @@ def project_2dgs(
         Ks,
         width,
         height,
-        eps2d=eps2d,
         near_plane=near_plane,
         far_plane=far_plane,
         radius_clip=radius_clip,
-        packed=packed,
-        sparse_grad=sparse_grad,
     )

@@ -21,29 +21,7 @@ from ..kernel_utils import _bucket_pairs, _check_isects, _isect_end_offsets
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._common import _red_add_gpu, _syncthreads_or, _warp_sum, _zero_vec4
-from ._sparse_common import _LOG2E as _LOG2E, _decode_active_tile_pits as _decode_active_tile_pits
-from ._sparse_contrib import (
-    _contrib_dense_kernel as _contrib_dense_kernel,
-    _contrib_sparse_kernel as _contrib_sparse_kernel,
-    _get_contrib_dense_call as _get_contrib_dense_call,
-    _get_contrib_sparse_call as _get_contrib_sparse_call,
-    _launch_contrib_dense as _launch_contrib_dense,
-    _launch_contrib_sparse as _launch_contrib_sparse,
-    rasterize_contributing_gaussian_ids_cute as rasterize_contributing_gaussian_ids_cute,
-    rasterize_contributing_gaussian_ids_sparse_cute as rasterize_contributing_gaussian_ids_sparse_cute,
-    rasterize_num_contributing_gaussians_cute as rasterize_num_contributing_gaussians_cute,
-    rasterize_num_contributing_gaussians_sparse_cute as rasterize_num_contributing_gaussians_sparse_cute,
-    rasterize_top_contributing_gaussian_ids_cute as rasterize_top_contributing_gaussian_ids_cute,
-    rasterize_top_contributing_gaussian_ids_sparse_cute as rasterize_top_contributing_gaussian_ids_sparse_cute,
-)
-from ._sparse_indices import (
-    _get_indices_in_range_call as _get_indices_in_range_call,
-    _indices_in_range_kernel as _indices_in_range_kernel,
-    _launch_indices_in_range as _launch_indices_in_range,
-    _rasterize_to_indices_in_range_cute_impl as _rasterize_to_indices_in_range_cute_impl,
-    rasterize_to_indices_in_range_2dgs_cute as rasterize_to_indices_in_range_2dgs_cute,
-    rasterize_to_indices_in_range_cute as rasterize_to_indices_in_range_cute,
-)
+from ._sparse_common import _LOG2E, _decode_active_tile_pits
 from .pair_sort import sort_pairs_by_tile
 
 
@@ -51,7 +29,6 @@ from .pair_sort import sort_pairs_by_tile
 def _isect_sparse_count_kernel(
     means2d: cute.Tensor,  # [M * 2] f32
     radii: cute.Tensor,  # [M * 2] i32
-    image_ids: cute.Tensor,  # [M] i32 (when packed) or [1]
     tile_to_at: cute.Tensor,  # [n_images * TH * TW] i32 (-1 if inactive else 0..AT-1)
     out_counts: cute.Tensor,  # [M] i32
     m_count: int,
@@ -59,7 +36,6 @@ def _isect_sparse_count_kernel(
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -81,7 +57,7 @@ def _isect_sparse_count_kernel(
                 cutlass.Int32(tile_height), cutlass.Int32(cute.ceil((my + ryf) * inv_ts))
             )
             if tx1 > tx0 and ty1 > ty0:
-                img_i = image_ids[i] if cutlass.const_expr(packed) else (i // n_gauss_per_img)
+                img_i = i // n_gauss_per_img
                 base_t = img_i * (tile_width * tile_height)
                 ty = ty0
                 while ty < ty1:
@@ -99,7 +75,6 @@ def _isect_sparse_count_kernel(
 def _isect_sparse_emit_kernel(
     means2d: cute.Tensor,  # [M * 2] f32
     radii: cute.Tensor,  # [M * 2] i32
-    image_ids: cute.Tensor,  # [M] i32 (when packed) or [1]
     tile_to_at: cute.Tensor,  # [n_images * TH * TW] i32
     order: cute.Tensor,  # [M] i32 (Gaussians sorted by depth ascending)
     offsets_ord: cute.Tensor,  # [M] i32 (exclusive prefix sum of counts[order])
@@ -111,7 +86,6 @@ def _isect_sparse_emit_kernel(
     tile_width: int,
     tile_height: int,
     alloc: int,
-    packed: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -133,7 +107,7 @@ def _isect_sparse_emit_kernel(
                 cutlass.Int32(tile_height), cutlass.Int32(cute.ceil((my + ryf) * inv_ts))
             )
             if tx1 > tx0 and ty1 > ty0:
-                img_i = image_ids[i] if cutlass.const_expr(packed) else (i // n_gauss_per_img)
+                img_i = i // n_gauss_per_img
                 base_t = img_i * (tile_width * tile_height)
                 pos = offsets_ord[ord_i]
                 ty = ty0
@@ -156,7 +130,6 @@ def _launch_isect_sparse_count(
     stream: cuda.CUstream,
     means2d: cute.Tensor,
     radii: cute.Tensor,
-    image_ids: cute.Tensor,
     tile_to_at: cute.Tensor,
     out_counts: cute.Tensor,
     *,
@@ -165,13 +138,11 @@ def _launch_isect_sparse_count(
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: cutlass.Constexpr,
 ):
     if m_count > 0:
         _isect_sparse_count_kernel(
             means2d,
             radii,
-            image_ids,
             tile_to_at,
             out_counts,
             m_count,
@@ -179,7 +150,6 @@ def _launch_isect_sparse_count(
             tile_size,
             tile_width,
             tile_height,
-            packed,
         ).launch(grid=[(m_count + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
@@ -188,7 +158,6 @@ def _launch_isect_sparse_emit(
     stream: cuda.CUstream,
     means2d: cute.Tensor,
     radii: cute.Tensor,
-    image_ids: cute.Tensor,
     tile_to_at: cute.Tensor,
     order: cute.Tensor,
     offsets_ord: cute.Tensor,
@@ -201,13 +170,11 @@ def _launch_isect_sparse_emit(
     tile_width: int,
     tile_height: int,
     alloc: int,
-    packed: cutlass.Constexpr,
 ):
     if m_count > 0 and alloc > 0:
         _isect_sparse_emit_kernel(
             means2d,
             radii,
-            image_ids,
             tile_to_at,
             order,
             offsets_ord,
@@ -219,7 +186,6 @@ def _launch_isect_sparse_emit(
             tile_width,
             tile_height,
             alloc,
-            packed,
         ).launch(grid=[(m_count + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
 
 
@@ -230,7 +196,6 @@ def _get_isect_sparse_count_call(
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    packed: bool,
 ):
     from cutlass.jax import cutlass_call
 
@@ -245,7 +210,6 @@ def _get_isect_sparse_count_call(
         tile_size=tile_size,
         tile_width=tile_width,
         tile_height=tile_height,
-        packed=packed,
     )
 
 
@@ -257,7 +221,6 @@ def _get_isect_sparse_emit_call(
     tile_width: int,
     tile_height: int,
     alloc: int,
-    packed: bool,
 ):
     from cutlass.jax import cutlass_call
 
@@ -276,7 +239,6 @@ def _get_isect_sparse_emit_call(
         tile_width=tile_width,
         tile_height=tile_height,
         alloc=alloc,
-        packed=packed,
     )
 
 
@@ -289,12 +251,10 @@ def isect_tiles_sparse_cute(
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    image_ids: Array | None = None,
     *,
     max_isects: int | None = None,
 ) -> tuple[Array, Array]:
     """CuTe GPU active-tile-only intersection -> (tile_offsets [AT+1], flatten_ids)."""
-    packed = image_ids is not None
     at = int(active_tiles.shape[0])
     m2d = jnp.asarray(means2d, dtype=jnp.float32).reshape(-1, 2)
     rad = jnp.asarray(radii, dtype=jnp.int32).reshape(-1, 2)
@@ -303,12 +263,7 @@ def isect_tiles_sparse_cute(
     if at == 0 or M == 0:
         return jnp.zeros((at + 1,), dtype=jnp.int32), jnp.zeros((0,), dtype=jnp.int32)
 
-    n_gauss_per_img = 1 if packed else max(int(depths.shape[-1]), 1)
-    img_arg = (
-        jnp.asarray(image_ids, dtype=jnp.int32).reshape(-1)
-        if packed
-        else jnp.zeros((1,), dtype=jnp.int32)
-    )
+    n_gauss_per_img = max(int(depths.shape[-1]), 1)
     total_tiles = int(n_images) * int(tile_height) * int(tile_width)
     at_i32 = jnp.asarray(active_tiles, dtype=jnp.int32).reshape(-1)
     valid_at = (at_i32 >= 0) & (at_i32 < total_tiles)
@@ -320,8 +275,8 @@ def isect_tiles_sparse_cute(
     )
 
     counts = _get_isect_sparse_count_call(
-        M, n_gauss_per_img, int(tile_size), int(tile_width), int(tile_height), packed
-    )(m2d.reshape(-1), rad.reshape(-1), img_arg, tile_to_at)[:M]
+        M, n_gauss_per_img, int(tile_size), int(tile_width), int(tile_height)
+    )(m2d.reshape(-1), rad.reshape(-1), tile_to_at)[:M]
 
     order = jnp.argsort(dep, stable=True).astype(jnp.int32)
     counts_ord = counts[order]
@@ -347,8 +302,8 @@ def isect_tiles_sparse_cute(
     clamped_pair_count = jnp.minimum(pair_count, jnp.int32(alloc))
 
     tkeys, fids = _get_isect_sparse_emit_call(
-        M, n_gauss_per_img, int(tile_size), int(tile_width), int(tile_height), alloc, packed
-    )(m2d.reshape(-1), rad.reshape(-1), img_arg, tile_to_at, order, offsets_ord)
+        M, n_gauss_per_img, int(tile_size), int(tile_width), int(tile_height), alloc
+    )(m2d.reshape(-1), rad.reshape(-1), tile_to_at, order, offsets_ord)
     tkeys = tkeys[:alloc]
     fids = fids[:alloc]
 
@@ -1341,17 +1296,3 @@ def rasterize_to_pixels_sparse_cute(
         n_words,
         word_bits,
     )
-
-
-__all__ = [
-    "isect_tiles_sparse_cute",
-    "rasterize_contributing_gaussian_ids_cute",
-    "rasterize_contributing_gaussian_ids_sparse_cute",
-    "rasterize_num_contributing_gaussians_cute",
-    "rasterize_num_contributing_gaussians_sparse_cute",
-    "rasterize_to_indices_in_range_2dgs_cute",
-    "rasterize_to_indices_in_range_cute",
-    "rasterize_to_pixels_sparse_cute",
-    "rasterize_top_contributing_gaussian_ids_cute",
-    "rasterize_top_contributing_gaussian_ids_sparse_cute",
-]

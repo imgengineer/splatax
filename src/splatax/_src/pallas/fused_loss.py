@@ -1169,6 +1169,3 @@ def fused_2dgs_geom_loss_and_grad_pallas(
         )
     )
     return _fixed_order_sum_pallas(tile_losses)[0], g_normals, g_depth, g_alphas
-
-
-__all__ = ["fused_2dgs_geom_loss_and_grad_pallas", "fused_loss_and_grad_pallas"]

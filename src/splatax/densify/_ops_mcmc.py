@@ -233,7 +233,7 @@ def _gpu_mcmc_dead_counts(opacities: Array, n: Array, min_opacity: Array) -> Arr
 
 
 def _resampled(
-    scales: Array, opacities: Array, activated: Array, sampled: Array, min_opacity: Array
+    scales: Array, activated: Array, sampled: Array, min_opacity: Array
 ) -> tuple[Array, Array]:
     """Log-scales and opacity logits that the rows ``sampled``, with repetitions, share."""
     cap = scales.shape[0]
@@ -272,7 +272,7 @@ def _relocated(
         jnp.where(active & ~is_dead, act, jnp.float32(0.0)), k_reloc, rng_key, n
     )
     sampled_idx = jnp.where(dead_idx < cap, sampled_raw, cap)
-    new_scales, new_opas = _resampled(scales, opacities, act, sampled_idx, min_opacity)
+    new_scales, new_opas = _resampled(scales, act, sampled_idx, min_opacity)
     for rows in (sampled_idx, dead_idx):
         scales = scales.at[rows].set(new_scales, mode="drop")
         opacities = opacities.at[rows].set(new_opas, mode="drop")
@@ -298,7 +298,7 @@ def _added(
         jnp.where(active, act, jnp.float32(0.0)), k_add, rng_key, n
     )
     sampled_idx = jnp.where(jnp.arange(k_add, dtype=jnp.int32) < n_add, sampled_raw, cap)
-    new_scales, new_opas = _resampled(scales, opacities, act, sampled_idx, min_opacity)
+    new_scales, new_opas = _resampled(scales, act, sampled_idx, min_opacity)
     scales = scales.at[sampled_idx].set(new_scales, mode="drop")
     opacities = opacities.at[sampled_idx].set(new_opas, mode="drop")
     return scales, opacities, sampled_idx, new_scales, new_opas

@@ -20,42 +20,19 @@ from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._mgpu import _is_blackwell
 from ._rasterize_2dgs_aux import (
-    _BWD_CHUNK_2DGS as _BWD_CHUNK_2DGS,
-    _BWD_SPLIT_STRIDE as _BWD_SPLIT_STRIDE,
-    _CULL2D_S2_ABS as _CULL2D_S2_ABS,
-    _CULL2D_S2_REL as _CULL2D_S2_REL,
-    _CULL2D_Z_REL as _CULL2D_Z_REL,
-    _FWD_CHUNK_2DGS as _FWD_CHUNK_2DGS,
-    _FWD_FUSED_SOA_CHUNK_2DGS as _FWD_FUSED_SOA_CHUNK_2DGS,
-    _FWD_SPLIT_HI_MAX_TASKS_2DGS as _FWD_SPLIT_HI_MAX_TASKS_2DGS,
-    _FWD_SPLIT_HI_MAX_TILES_2DGS as _FWD_SPLIT_HI_MAX_TILES_2DGS,
-    _FWD_SPLIT_HI_MIN_LEN_2DGS as _FWD_SPLIT_HI_MIN_LEN_2DGS,
-    _FWD_SPLIT_MAX_TASKS_2DGS as _FWD_SPLIT_MAX_TASKS_2DGS,
-    _FWD_SPLIT_MAX_TILES_2DGS as _FWD_SPLIT_MAX_TILES_2DGS,
-    _FWD_SPLIT_MIN_LEN_2DGS as _FWD_SPLIT_MIN_LEN_2DGS,
-    _L2_RADII_SKIP_MAX_BYTES as _L2_RADII_SKIP_MAX_BYTES,
-    _L2_RADII_SKIP_MAX_BYTES_BLACKWELL as _L2_RADII_SKIP_MAX_BYTES_BLACKWELL,
-    _NEG_LOG2E as _NEG_LOG2E,
-    _aos_gid_slot_2dgs as _aos_gid_slot_2dgs,
-    _aos_stride_2dgs as _aos_stride_2dgs,
-    _combine_fwd_split_2dgs as _combine_fwd_split_2dgs,
-    _mlir_2dgs_reaches_rect as _mlir_2dgs_reaches_rect,
-    _mlir_compute_cofactors as _mlir_compute_cofactors,
-    _pack_aos_2dgs_pallas as _pack_aos_2dgs_pallas,
-    _plan_fwd_split_2dgs as _plan_fwd_split_2dgs,
+    _BWD_SPLIT_STRIDE,
+    _L2_RADII_SKIP_MAX_BYTES,
+    _L2_RADII_SKIP_MAX_BYTES_BLACKWELL,
+    _aos_gid_slot_2dgs,
+    _aos_stride_2dgs,
+    _pack_aos_2dgs_pallas,
 )
-from ._rasterize_2dgs_fused_bwd import _backward_2dgs_pallas_fused as _backward_2dgs_pallas_fused
-from ._rasterize_2dgs_fused_fwd import _forward_2dgs_pallas_fused as _forward_2dgs_pallas_fused
 from ._rasterize_2dgs_generic import (
-    _backward_2dgs_pallas as _backward_2dgs_pallas,
-    _forward_2dgs_pallas as _forward_2dgs_pallas,
+    _backward_2dgs_pallas,
+    _forward_2dgs_pallas,
 )
 from ._splitk import _compute_bwd_split_max_ckpts
 from ._worklist import mgpu_build_tile_order_lpt
-
-# Test hook: False makes the fused kernels visit every Gaussian of each chunk, as before culling.
-_CULL_2DGS: bool = True
-
 
 _BWD_MAX_CKPTS_CAP: int = 16_384
 
@@ -824,6 +801,3 @@ def rasterize_2dgs_pallas(
         distort.reshape(*batch_img_shape, image_height, image_width, 1),
         med.reshape(*batch_img_shape, image_height, image_width, 1),
     )
-
-
-__all__ = ["rasterize_2dgs_pallas"]

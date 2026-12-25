@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import contextlib
-import sys
 
 import jax
 import jax.numpy as jnp
@@ -25,6 +24,7 @@ from jaxlib.mlir.dialects import (
 )
 
 from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, MAX_ALPHA, TRANSMITTANCE_THRESHOLD
+from . import _rasterize_2dgs_aux as aux
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
 from ._ptx import (
@@ -57,11 +57,6 @@ from ._rasterize_2dgs_aux import (
 )
 from ._splitk import _mlir_splitk_store_planes
 from ._worklist import mgpu_planar_snake_2d
-
-
-def _get_cull_2dgs() -> bool:
-    mod = sys.modules.get("splatax._src.pallas.rasterize_2dgs")
-    return bool(getattr(mod, "_CULL_2DGS", True)) if mod is not None else True
 
 
 def _forward_2dgs_pallas_fused(
@@ -763,7 +758,7 @@ def _forward_2dgs_pallas_fused(
                                 with ir.InsertionPoint(if_inl.then_block):
                                     g_l = _ptx_ld_shared_i32(_smem_addr_u32(b_idx_c, k_l))
                                     is_neg = arith.cmpi(arith.CmpIPredicate.slt, g_l, c0_i32)
-                                    if _get_cull_2dgs():
+                                    if aux._CULL_2DGS:
                                         if_cull = scf.IfOp(is_neg, [i1], has_else=True)
                                         with ir.InsertionPoint(if_cull.then_block):
                                             scf.yield_([c0_i1])

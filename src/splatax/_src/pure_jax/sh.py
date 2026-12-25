@@ -5,14 +5,12 @@
 
 from __future__ import annotations
 
-import math
-
 import jax
 import jax.numpy as jnp
 from jax import Array
 
 from ..constants import SH_C0
-from ..numerics import _safe_normalize
+from ..numerics import safe_normalize
 
 
 def _eval_sh_bases(degree: int, dirs: Array) -> Array:
@@ -74,11 +72,8 @@ def _sh_view_dirs(
     means: Array,
     viewmats: Array,
     viewmats_rs: Array | None = None,
-    batch_ids: Array | None = None,
-    camera_ids: Array | None = None,
-    gaussian_ids: Array | None = None,
 ) -> Array:
-    """Compute normalized view directions mu_w + R^T t (matching gsplat)."""
+    """Normalized view directions ``mu_w + R^T t``, ``(..., C, N, 3)``."""
     # Camera offset o_cam = R^T t, so viewdir = mu_w - (-R^T t) = mu_w + R^T t
     p = jax.lax.Precision.HIGHEST
     R0 = viewmats[..., :3, :3]
@@ -90,22 +85,10 @@ def _sh_view_dirs(
         o_cam1 = jnp.einsum("...ji,...j->...i", R1, t1, precision=p)
         o_cam = 0.5 * (o_cam + o_cam1)
 
-    if gaussian_ids is not None:
-        # Packed mode: means [..., N, 3] flattened over batch dims
-        B = int(math.prod(means.shape[:-2])) if means.ndim > 2 else 1
-        N = means.shape[-2]
-        C = viewmats.shape[-3]
-        means_flat = means.reshape(B, N, 3)
-        o_cam_flat = o_cam.reshape(B, C, 3)
-        b_idx = jnp.zeros_like(gaussian_ids) if batch_ids is None else batch_ids
-        c_idx = jnp.zeros_like(gaussian_ids) if camera_ids is None else camera_ids
-        dirs = means_flat[b_idx, gaussian_ids] + o_cam_flat[b_idx, c_idx]
-    else:
-        # Dense mode: [..., C, N, 3]
-        dirs = means[..., None, :, :] + o_cam[..., :, None, :]
-        # A mean that is not finite must not make the gradients of the cameras NaN.
-        dirs = jnp.where(jnp.isfinite(dirs), dirs, 0.0)
-    return _safe_normalize(dirs)
+    dirs = means[..., None, :, :] + o_cam[..., :, None, :]
+    # A mean that is not finite must not make the gradients of the cameras NaN.
+    dirs = jnp.where(jnp.isfinite(dirs), dirs, 0.0)
+    return safe_normalize(dirs)
 
 
 def _spherical_harmonics(
@@ -114,9 +97,6 @@ def _spherical_harmonics(
     viewmats: Array,
     coeffs: Array,
     masks: Array | None = None,
-    batch_ids: Array | None = None,
-    camera_ids: Array | None = None,
-    gaussian_ids: Array | None = None,
     viewmats_rs: Array | None = None,
 ) -> Array:
     """Evaluate spherical harmonics from camera poses and Gaussian means."""
@@ -128,66 +108,19 @@ def _spherical_harmonics(
             f"coeffs needs at least {num_bases} bases for degree {degrees_to_use}, "
             f"got {coeffs.shape[-2]}"
         )
-    dirs = _sh_view_dirs(means, viewmats, viewmats_rs, batch_ids, camera_ids, gaussian_ids)
-    bases = _eval_sh_bases(degrees_to_use, dirs)  # [..., C, N, K] or [nnz, K]
+    dirs = _sh_view_dirs(means, viewmats, viewmats_rs)
+    bases = _eval_sh_bases(degrees_to_use, dirs)  # [..., C, N, K]
     c_used = coeffs[..., :num_bases, :].astype(means.dtype)
     p = jax.lax.Precision.HIGHEST
-    if gaussian_ids is not None:
-        # Packed: bases [nnz, K], c_used [nnz, K, D]
-        out = jnp.einsum("nk,nkd->nd", bases, c_used, precision=p)
+    # c_used is [..., N, K, D], [N, K, D] or [..., C, N, K, D].
+    if c_used.ndim == 3 and bases.ndim >= 4:
+        # Broadcast [N, K, D] over [..., C]
+        out = jnp.einsum("...cnk,nkd->...cnd", bases, c_used, precision=p)
+    elif c_used.ndim == bases.ndim:
+        # c_used [..., N, K, D] -> broadcast over C
+        out = jnp.einsum("...cnk,...nkd->...cnd", bases, c_used, precision=p)
     else:
-        # Dense: bases [..., C, N, K], c_used [..., N, K, D] or [N, K, D]
-        if c_used.ndim == 3 and bases.ndim >= 4:
-            # Broadcast [N, K, D] over [..., C]
-            out = jnp.einsum("...cnk,nkd->...cnd", bases, c_used, precision=p)
-        elif c_used.ndim == bases.ndim:
-            # c_used [..., N, K, D] -> broadcast over C
-            out = jnp.einsum("...cnk,...nkd->...cnd", bases, c_used, precision=p)
-        else:
-            out = jnp.einsum("...cnk,...cnkd->...cnd", bases, c_used, precision=p)
-    if masks is not None:
-        out = jnp.where(masks[..., None], out, 0.0)
-    return out.astype(means.dtype)
-
-
-def _spherical_harmonics_l0(sh0: Array) -> Array:
-    """Evaluate degree-0 SH: sh0 [N, 1, D] -> [N, D] float32."""
-    return sh0[..., 0, :].astype(jnp.float32) * SH_C0
-
-
-def _spherical_harmonics_l1_plus(
-    degrees_to_use: int,
-    means: Array,
-    viewmats: Array,
-    shN: Array,
-    masks: Array | None = None,
-    batch_ids: Array | None = None,
-    camera_ids: Array | None = None,
-    gaussian_ids: Array | None = None,
-    viewmats_rs: Array | None = None,
-) -> Array:
-    """Evaluate SH degrees 1..degrees_to_use using shN [..., K-1, D]."""
-    if degrees_to_use <= 0:
-        if gaussian_ids is not None:
-            return jnp.zeros((gaussian_ids.shape[0], shN.shape[-1]), dtype=means.dtype)
-        batch = means.shape[:-2]
-        C = viewmats.shape[-3]
-        N = means.shape[-2]
-        return jnp.zeros((*batch, C, N, shN.shape[-1]), dtype=means.dtype)
-    num_bases_l1 = (degrees_to_use + 1) ** 2 - 1
-    dirs = _sh_view_dirs(means, viewmats, viewmats_rs, batch_ids, camera_ids, gaussian_ids)
-    bases = _eval_sh_bases(degrees_to_use, dirs)[..., 1 : 1 + num_bases_l1]
-    c_used = shN[..., :num_bases_l1, :].astype(means.dtype)
-    p = jax.lax.Precision.HIGHEST
-    if gaussian_ids is not None:
-        out = jnp.einsum("nk,nkd->nd", bases, c_used, precision=p)
-    else:
-        if c_used.ndim == 3 and bases.ndim >= 4:
-            out = jnp.einsum("...cnk,nkd->...cnd", bases, c_used, precision=p)
-        elif c_used.ndim == bases.ndim:
-            out = jnp.einsum("...cnk,...nkd->...cnd", bases, c_used, precision=p)
-        else:
-            out = jnp.einsum("...cnk,...cnkd->...cnd", bases, c_used, precision=p)
+        out = jnp.einsum("...cnk,...cnkd->...cnd", bases, c_used, precision=p)
     if masks is not None:
         out = jnp.where(masks[..., None], out, 0.0)
     return out.astype(means.dtype)

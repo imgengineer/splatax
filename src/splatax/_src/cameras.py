@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
 from enum import IntEnum
@@ -24,17 +25,15 @@ from .lidar import (
     relative_clock_rotation,
 )
 from .numerics import (
-    EvenPolynomialProxy,
-    FullPolynomialProxy,
-    OddPolynomialProxy,
-    _eval_poly_inverse_horner_newton,
+    _horner,
     _numerically_stable_norm2,
     _quat_inverse,
     _quat_normalize_rotation,
     _quat_rotate,
     _quat_slerp,
     _rotmat_to_quat,
-    _safe_normalize,
+    _solve_monotonic,
+    safe_normalize,
 )
 
 CameraModel = Literal["pinhole", "ortho", "fisheye", "ftheta", "lidar"]
@@ -528,7 +527,7 @@ class _BaseCamera:
             tau = jnp.clip(self.relative_time(px, py), 0.0, 1.0)
             pose = interpolate_pose7(pose_start, pose_end, tau)
         o_w, d_w = cam_ray_to_world_pose7(pose, dir_c, origin_c)
-        return o_w, _safe_normalize(d_w), valid
+        return o_w, safe_normalize(d_w), valid
 
 
 class PerfectPinholeCameraModel(_BaseCamera):
@@ -543,13 +542,13 @@ class PerfectPinholeCameraModel(_BaseCamera):
         return jnp.where(pos_z[..., None], jnp.stack([u, v], axis=-1), 0.0), valid
 
     def image_point_to_camera_ray(self, px: Array, py: Array):
-        d = _safe_normalize(
+        d = safe_normalize(
             jnp.stack(
                 [(px - self.cx) / self.fx, (py - self.cy) / self.fy, jnp.ones_like(px)], axis=-1
             )
         )
         d = distort_camera_ray(d, self.windshield, inverse=True)
-        return _safe_normalize(d), jnp.ones(px.shape, dtype=jnp.bool_), None
+        return safe_normalize(d), jnp.ones(px.shape, dtype=jnp.bool_), None
 
 
 class OrthographicCameraModel(_BaseCamera):
@@ -676,9 +675,9 @@ class OpenCVPinholeCameraModel(_BaseCamera):
             v = jnp.where(converged | ~step_ok, v, v - dv)
             converged = converged | ((jnp.abs(du) < 1e-6) & (jnp.abs(dv) < 1e-6))
 
-        ray = _safe_normalize(jnp.stack([u, v, jnp.ones_like(u)], axis=-1))
+        ray = safe_normalize(jnp.stack([u, v, jnp.ones_like(u)], axis=-1))
         ray = distort_camera_ray(ray, self.windshield, inverse=True)
-        return _safe_normalize(ray), valid, None
+        return safe_normalize(ray), valid, None
 
 
 class OpenCVFisheyeCameraModel(_BaseCamera):
@@ -687,20 +686,18 @@ class OpenCVFisheyeCameraModel(_BaseCamera):
         Ks = cameras.Ks
         batch = Ks.shape[:-2]
         self.radial = _pad_coeffs(cameras.radial_coeffs, 4, batch, Ks.dtype)
-        # Forward odd polynomial: theta * (1 + k1*t^2 + k2*t^4 + k3*t^6 + k4*t^8)
+        # Coefficients in theta**2 of radius(theta) / theta and of the derivative of the radius.
         ones = jnp.ones((*batch, 1), dtype=Ks.dtype)
-        self.fwd_poly = OddPolynomialProxy(jnp.concatenate([ones, self.radial], axis=-1))
-        self.deriv_poly = EvenPolynomialProxy(
-            jnp.concatenate(
-                [
-                    ones,
-                    3.0 * self.radial[..., 0:1],
-                    5.0 * self.radial[..., 1:2],
-                    7.0 * self.radial[..., 2:3],
-                    9.0 * self.radial[..., 3:4],
-                ],
-                axis=-1,
-            )
+        self.coeffs = jnp.concatenate([ones, self.radial], axis=-1)
+        self.derivative_coeffs = jnp.concatenate(
+            [
+                ones,
+                3.0 * self.radial[..., 0:1],
+                5.0 * self.radial[..., 1:2],
+                7.0 * self.radial[..., 2:3],
+                9.0 * self.radial[..., 3:4],
+            ],
+            axis=-1,
         )
         # Compute max_angle per camera (smallest positive root of f'(theta)=0, clamped to diag FOV)
         self.max_angle = self._compute_max_angle(Ks, self.radial, self.width, self.height)
@@ -760,6 +757,9 @@ class OpenCVFisheyeCameraModel(_BaseCamera):
         root = jnp.where(has_root, 0.5 * (lo + hi), math.pi)
         return jnp.minimum(root, bound).astype(dtype)
 
+    def _radius(self, theta: Array) -> Array:
+        return theta * _horner(self.coeffs, theta * theta)
+
     def camera_ray_to_image_point(self, cam_pts: Array, margin_factor: float = 0.0):
         pts = distort_camera_ray(cam_pts, self.windshield, inverse=False)
         x, y, z = pts[..., 0], pts[..., 1], pts[..., 2]
@@ -768,7 +768,7 @@ class OpenCVFisheyeCameraModel(_BaseCamera):
         r_xy = jnp.maximum(_numerically_stable_norm2(x, y), eps)
         theta_full = jnp.arctan2(r_xy, z)
         theta = jnp.minimum(theta_full, self.max_angle)
-        delta = self.fwd_poly.eval_horner(theta) / r_xy
+        delta = self._radius(theta) / r_xy
         px = delta * x * self.fx + self.cx
         py = delta * y * self.fy + self.cy
         projects = pos_z & (delta > 0.0)
@@ -785,9 +785,12 @@ class OpenCVFisheyeCameraModel(_BaseCamera):
         delta = _numerically_stable_norm2(ux, uy)
         max_r = jnp.maximum(self.width / (2.0 * self.fx), self.height / (2.0 * self.fy))
         scale = self.max_angle / jnp.maximum(max_r, 1e-8)
-        inv_approx = FullPolynomialProxy(jnp.stack([jnp.zeros_like(scale), scale], axis=-1))
-        theta, converged = _eval_poly_inverse_horner_newton(
-            self.fwd_poly, self.deriv_poly, inv_approx, delta, n_iters=20
+        theta, converged = _solve_monotonic(
+            self._radius,
+            lambda t: _horner(self.derivative_coeffs, t * t),
+            y=delta,
+            x=scale * delta,
+            n_iters=20,
         )
         small = delta < 1e-6
         safe_delta = jnp.where(small, 1.0, delta)
@@ -798,7 +801,7 @@ class OpenCVFisheyeCameraModel(_BaseCamera):
         ray = jnp.where(small[..., None], ray_zero, ray_nonzero)
         ray = distort_camera_ray(ray, self.windshield, inverse=True)
         valid = small | ((theta >= 0.0) & (theta < self.max_angle) & converged)
-        return _safe_normalize(ray), valid, None
+        return safe_normalize(ray), valid, None
 
 
 class FThetaCameraModel(_BaseCamera):
@@ -818,10 +821,10 @@ class FThetaCameraModel(_BaseCamera):
         dtype = Ks.dtype
         p2a = jnp.asarray(lens.pixeldist_to_angle_poly, dtype=dtype)
         a2p = jnp.asarray(lens.angle_to_pixeldist_poly, dtype=dtype)
-        self.p2a_poly = FullPolynomialProxy(p2a)
-        self.a2p_poly = FullPolynomialProxy(a2p)
-        self.dp2a_poly = FullPolynomialProxy(p2a[1:] * jnp.arange(1, 6, dtype=dtype))
-        self.da2p_poly = FullPolynomialProxy(a2p[1:] * jnp.arange(1, 6, dtype=dtype))
+        self.angle = functools.partial(_horner, p2a)
+        self.distance = functools.partial(_horner, a2p)
+        self.d_angle = functools.partial(_horner, p2a[1:] * jnp.arange(1, 6, dtype=dtype))
+        self.d_distance = functools.partial(_horner, a2p[1:] * jnp.arange(1, 6, dtype=dtype))
 
     def camera_ray_to_image_point(self, cam_pts: Array, margin_factor: float = 0.0):
         pts = distort_camera_ray(cam_pts, self.windshield, inverse=False)
@@ -831,10 +834,10 @@ class FThetaCameraModel(_BaseCamera):
         theta_full = jnp.arctan2(r_xy, z)
         theta = jnp.minimum(theta_full, self.max_angle)
         if self.reference_poly == FThetaPolynomialType.ANGLE_TO_PIXELDIST:
-            delta = self.a2p_poly.eval_horner(theta)
+            delta = self.distance(theta)
         else:
-            delta, _ = _eval_poly_inverse_horner_newton(
-                self.p2a_poly, self.dp2a_poly, self.a2p_poly, theta, n_iters=3
+            delta, _ = _solve_monotonic(
+                self.angle, self.d_angle, y=theta, x=self.distance(theta), n_iters=3
             )
         ox = delta * x / r_xy
         oy = delta * y / r_xy
@@ -853,23 +856,23 @@ class FThetaCameraModel(_BaseCamera):
         uy = (-self.lin_e * dx + self.lin_c * dy) * det_inv
         delta = _numerically_stable_norm2(ux, uy)
         if self.reference_poly == FThetaPolynomialType.PIXELDIST_TO_ANGLE:
-            theta = self.p2a_poly.eval_horner(delta)
+            theta = self.angle(delta)
             converged = jnp.ones(px.shape, dtype=jnp.bool_)
         else:
-            theta, converged = _eval_poly_inverse_horner_newton(
-                self.a2p_poly, self.da2p_poly, self.p2a_poly, delta, n_iters=3
+            theta, converged = _solve_monotonic(
+                self.distance, self.d_distance, y=delta, x=self.angle(delta), n_iters=3
             )
         small = (delta < 1e-6) | (~converged)
         safe_delta = jnp.where(small, 1.0, delta)
         sin_t = jnp.sin(theta)
         cos_t = jnp.cos(theta)
-        ray_nz = _safe_normalize(
+        ray_nz = safe_normalize(
             jnp.stack([sin_t * ux / safe_delta, sin_t * uy / safe_delta, cos_t], axis=-1)
         )
         ray_z = jnp.broadcast_to(jnp.array([0.0, 0.0, 1.0], dtype=px.dtype), ray_nz.shape)
         ray = jnp.where(small[..., None], ray_z, ray_nz)
         ray = distort_camera_ray(ray, self.windshield, inverse=True)
-        return _safe_normalize(ray), converged, None
+        return safe_normalize(ray), converged, None
 
 
 class SpinningLidarCameraModel(_BaseCamera):
@@ -881,7 +884,7 @@ class SpinningLidarCameraModel(_BaseCamera):
         self.lidar = cameras.lidar
 
     def camera_ray_to_image_point(self, cam_pts: Array, margin_factor: float = 0.0):
-        ray = _safe_normalize(cam_pts)
+        ray = safe_normalize(cam_pts)
         az = jnp.arctan2(ray[..., 1], ray[..., 0])
         el = jnp.arcsin(jnp.clip(ray[..., 2], -1.0, 1.0))
         rel_az = relative_clock_rotation(
@@ -918,7 +921,7 @@ class SpinningLidarCameraModel(_BaseCamera):
         az = px / s
         el = py / s
         cos_el = jnp.cos(el)
-        ray = _safe_normalize(
+        ray = safe_normalize(
             jnp.stack([cos_el * jnp.cos(az), cos_el * jnp.sin(az), jnp.sin(el)], axis=-1)
         )
         eps = self.lidar.fov_eps_rad
@@ -1151,28 +1154,3 @@ def kernel_cameras(cameras: Cameras, batch_shape: tuple[int, ...]) -> KernelCame
         lidar_h_map=lidar_h_map,
         lidar_w_map=lidar_w_map,
     )
-
-
-__all__ = [
-    "CAM_FISHEYE",
-    "CAM_FTHETA",
-    "CAM_LIDAR",
-    "CAM_OPENCV_PINHOLE",
-    "CAM_ORTHO",
-    "CAM_PINHOLE",
-    "CameraModel",
-    "Cameras",
-    "FThetaLens",
-    "FThetaPolynomialType",
-    "KernelCameras",
-    "ShutterType",
-    "UnscentedTransform",
-    "WindshieldDistortion",
-    "cam_ray_to_world_pose7",
-    "create_camera_model",
-    "distort_camera_ray",
-    "interpolate_pose7",
-    "kernel_cameras",
-    "viewmat_to_pose7",
-    "world_point_to_cam_pose7",
-]

@@ -7,8 +7,6 @@
 
 from __future__ import annotations
 
-import math
-
 import jax
 import jax.numpy as jnp
 from jax import Array
@@ -130,14 +128,11 @@ def _fully_fused_projection(
     near_plane: float = 0.01,
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
-    packed: bool = False,
-    sparse_grad: bool = False,
     calc_compensations: bool = False,
     camera_model: str = "pinhole",
     opacities: Array | None = None,
 ):
-    """Differentiable 3DGS EWA projection (dense or packed)."""
-    del sparse_grad
+    """Differentiable 3DGS EWA projection."""
     if covars is None:
         if quats is None or scales is None:
             raise ValueError("Provide either covars or (quats, scales)")
@@ -203,31 +198,4 @@ def _fully_fused_projection(
     if compensations is not None:
         compensations = jnp.where(valid, compensations, 0.0)
 
-    if not packed:
-        return radii, means2d, depths, conics, compensations
-
-    # Pack visible entries along flattened (B, C, N)
-    batch_shape = means.shape[:-2]
-    B = int(math.prod(batch_shape)) if batch_shape else 1
-    C = viewmats.shape[-3]
-    N = means.shape[-2]
-    valid_3d = valid.reshape(B, C, N)
-    if isinstance(valid_3d, jax.core.Tracer):
-        raise ValueError(
-            "project_3dgs(..., packed=True) has data-dependent output length "
-            "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
-        )
-    b_idx, c_idx, g_idx = jnp.where(valid_3d)
-    b_idx = b_idx.astype(jnp.int32)
-    c_idx = c_idx.astype(jnp.int32)
-    g_idx = g_idx.astype(jnp.int32)
-    counts_per_img = jnp.sum(valid_3d.reshape(B * C, N), axis=-1, dtype=jnp.int32)
-    indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), jnp.cumsum(counts_per_img)])
-    radii_p = radii.reshape(B, C, N, 2)[b_idx, c_idx, g_idx]
-    means2d_p = means2d.reshape(B, C, N, 2)[b_idx, c_idx, g_idx]
-    depths_p = depths.reshape(B, C, N)[b_idx, c_idx, g_idx]
-    conics_p = conics.reshape(B, C, N, 3)[b_idx, c_idx, g_idx]
-    comps_p = (
-        compensations.reshape(B, C, N)[b_idx, c_idx, g_idx] if compensations is not None else None
-    )
-    return b_idx, c_idx, g_idx, indptr, radii_p, means2d_p, depths_p, conics_p, comps_p
+    return radii, means2d, depths, conics, compensations

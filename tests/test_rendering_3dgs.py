@@ -14,7 +14,6 @@ import pytest
 
 from splatax import ActivatedGaussians, Cameras, RenderConfig, ops, render
 from splatax._src.ops import encode_tile_offsets, intersect_tiles, project_3dgs, rasterize_3dgs
-from splatax._src.pure_jax.rasterize_eval3d import accumulate_eval3d
 
 
 def _make_scene(N: int = 48, C: int = 2, sh_degree: int = 3, seed: int = 0, size=(64, 48)):
@@ -122,6 +121,49 @@ def test_sh_degrees_0_to_4():
         )
 
 
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "jax",
+        pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
+        pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
+    ],
+)
+@pytest.mark.parametrize("split", [False, True])
+def test_sh_coefficients_of_all_shapes_are_broadcast(backend, split, monkeypatch):
+    """The kernels index the coefficients themselves, so that a wrong mode reads past their end."""
+    monkeypatch.setenv("SPLATAX_BACKEND", backend)
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(8), 4)
+    batch, C, N, K = (2, 3), 2, 5, 9
+    means = jax.random.normal(k1, (*batch, N, 3))
+    viewmats = jnp.broadcast_to(jnp.eye(4), (*batch, C, 4, 4))
+    viewmats = viewmats.at[..., :3, 3].set(jax.random.normal(k2, (*batch, C, 3)))
+    cameras = Cameras(viewmats, jnp.broadcast_to(jnp.eye(3), (*batch, C, 3, 3)), 1, 1)
+    weights = jax.random.normal(k3, (*batch, C, N, 3))
+
+    def grads_and_values(coeffs):
+        def loss(coeffs):
+            given = (coeffs[..., :1, :], coeffs[..., 1:, :]) if split else coeffs
+            values = ops.spherical_harmonics(given, means, cameras)
+            return jnp.sum(values * weights), values
+
+        return jax.grad(loss, has_aux=True)(coeffs)
+
+    for lead in [(), (1, 1), (2, 3), (2, 1), (2, 3, 1), (2, 3, 2), (2, 1, 1), (1, 3, 2)]:
+        per_camera = len(lead) == 3
+
+        def expand(coeffs, per_camera=per_camera):
+            coeffs = coeffs if per_camera else coeffs[..., None, :, :, :]
+            return jnp.broadcast_to(coeffs, (*batch, C, N, K, 3))
+
+        coeffs = jax.random.normal(k4, (*lead, N, K, 3))
+        full, vjp = jax.vjp(expand, coeffs)
+        want_grads, want = grads_and_values(full)
+        grads, values = grads_and_values(coeffs)
+        np.testing.assert_allclose(values, want, atol=1e-5, err_msg=str(lead))
+        np.testing.assert_allclose(grads, vjp(want_grads)[0], atol=1e-4, err_msg=str(lead))
+
+
 def test_extras_and_tile_masks():
     gaussians, cameras = _make_scene(N=24, C=1, sh_degree=1, size=(32, 32))
     extras = jax.random.uniform(jax.random.key(9), (24, 4), dtype=jnp.float32)
@@ -181,7 +223,7 @@ def test_primitives_composite_and_jit():
     assert jnp.allclose(rgb, expected[0], atol=1e-5) and jnp.allclose(alpha, expected[1], atol=1e-5)
 
 
-@pytest.mark.parametrize("kind", ["3dgs", "2dgs", "eval3d"])
+@pytest.mark.parametrize("kind", ["3dgs", "2dgs"])
 def test_composite_long_lists(kind):
     """Two scenes with two images each, every pixel covered by the same eight Gaussians.
 
@@ -202,7 +244,7 @@ def test_composite_long_lists(kind):
     if kind == "3dgs":  # a zero conic: the whole image lies at the center of the Gaussian
         geometry = (np.zeros((B, C, N, 2)), np.zeros((B, C, N, 3)))
         out = ops.composite_3dgs(*map(jnp.float32, geometry), colors, opacities, *lists, S, S)
-    elif kind == "2dgs":
+    else:
         ray_transforms = np.broadcast_to(np.diag([1e6, 1e6, 1.0]), (B, C, N, 3, 3))
         geometry = (np.zeros((B, C, N, 2)), ray_transforms)
         normals = jnp.asarray(colors)
@@ -210,13 +252,6 @@ def test_composite_long_lists(kind):
             *map(jnp.float32, geometry), colors, opacities, normals, *lists, S, S
         )
         np.testing.assert_allclose(out[2], out[0], atol=1e-6)
-    else:
-        quats = np.broadcast_to([1.0, 0.0, 0.0, 0.0], (B, N, 4))
-        geometry = (np.zeros((B, N, 3)), quats, np.full((B, N, 3), 1e6))
-        rays = np.broadcast_to([0.0, 0.0, -1.0, 0.0, 0.0, 1.0], (B * C, S * S, 6))
-        out = accumulate_eval3d(
-            *map(jnp.float32, geometry), opacities, colors, jnp.float32(rays), *lists, S, S
-        )
     before = np.cumprod(np.concatenate([np.ones((B, C, 1)), 1 - opacities[..., :-1]], -1), -1)
     weights = opacities * before
     rgb = np.sum(weights[..., None] * colors, axis=-2)

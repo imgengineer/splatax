@@ -25,12 +25,11 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import SH_C0
 from ._adam_common import (
-    _INV_SH_C0 as _INV_SH_C0,
-    _SHN_CS_MAX_ROWS_BLACKWELL as _SHN_CS_MAX_ROWS_BLACKWELL,
-    _mlir_adam_elem as _mlir_adam_elem,
+    _INV_SH_C0,
+    _SHN_CS_MAX_ROWS_BLACKWELL,
+    _mlir_adam_elem,
 )
 from ._adam_tail_shn import _build_shn_phase3_emitters
-from ._mcmc_noise import mcmc_inject_noise_pallas as mcmc_inject_noise_pallas
 from ._mgpu import _is_blackwell, mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW
 from ._ptx import (

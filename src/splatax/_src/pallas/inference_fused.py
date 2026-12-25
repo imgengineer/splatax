@@ -31,30 +31,13 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import TRANSMITTANCE_THRESHOLD
 from ._inference_common import (
-    _CULL_EXTENT_ABS as _CULL_EXTENT_ABS,
-    _CULL_EXTENT_REL as _CULL_EXTENT_REL,
-    _CULL_Q_MAX as _CULL_Q_MAX,
-    _CULL_SIGMA_ABS as _CULL_SIGMA_ABS,
-    _CULL_SIGMA_REL as _CULL_SIGMA_REL,
-    _LN2 as _LN2,
-    _NEG_HALF_LOG2E as _NEG_HALF_LOG2E,
-    _NEG_LOG2E as _NEG_LOG2E,
-    _fmax as _fmax,
-    _fmin as _fmin,
-    _mlir_cull_limit_f16_safe as _mlir_cull_limit_f16_safe,
-    _mlir_decode_ho_u as _mlir_decode_ho_u,
-    _mlir_ellipse_min_sigma_le_pair_x as _mlir_ellipse_min_sigma_le_pair_x,
-    _mlir_eval_pixel_step as _mlir_eval_pixel_step,
-    _mlir_eval_sh_bases_0_to_3 as _mlir_eval_sh_bases_0_to_3,
-    _mlir_reaches_rect as _mlir_reaches_rect,
-    _mlir_tile_range as _mlir_tile_range,
-    _ptx_half2_get as _ptx_half2_get,
-    _ptx_half2_pack as _ptx_half2_pack,
-    _ptx_ld_global_v2_f16_as_i32 as _ptx_ld_global_v2_f16_as_i32,
-    _ptx_ld_global_v4_f16_as_i32 as _ptx_ld_global_v4_f16_as_i32,
-    _ptx_st_global_u64_f16 as _ptx_st_global_u64_f16,
+    _mlir_ellipse_min_sigma_le_pair_x,
+    _mlir_eval_pixel_step,
+    _mlir_tile_range,
+    _ptx_half2_get,
+    _ptx_half2_pack,
+    _ptx_st_global_u64_f16,
 )
-from ._inference_proj import infer_proj_sh_pallas as infer_proj_sh_pallas
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
 from ._ptx import (
@@ -1670,10 +1653,3 @@ def infer_rasterize_rgbt_f16_pallas(
         packed_aos=packed_aos,
         output_rgbt_f16=True,
     )
-
-
-__all__ = [
-    "infer_proj_sh_pallas",
-    "infer_rasterize_macro16_pallas",
-    "infer_rasterize_rgbt_f16_pallas",
-]

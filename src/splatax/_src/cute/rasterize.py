@@ -15,39 +15,14 @@ from jax import Array
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._rasterize_3dgs_bwd import (
-    _backward_3dgs_fused_kernel as _backward_3dgs_fused_kernel,
-    _backward_3dgs_kernel as _backward_3dgs_kernel,
-    _flush_3dgs_wgrad_to_global as _flush_3dgs_wgrad_to_global,
-    _flush_warp_wgrad_field as _flush_warp_wgrad_field,
-    _store_rgb_warp_grads as _store_rgb_warp_grads,
-    _sum_zero_4w as _sum_zero_4w,
-    _zero_rast_grads_kernel as _zero_rast_grads_kernel,
-    _zero_rast_grads_vis_kernel as _zero_rast_grads_vis_kernel,
-    launch_backward_3dgs as launch_backward_3dgs,
+    launch_backward_3dgs,
 )
 from ._rasterize_3dgs_fwd import (
-    _AOS_CULL_SLOT as _AOS_CULL_SLOT,
-    _AOS_GID_SLOT as _AOS_GID_SLOT,
-    _CULL_EXTENT_ABS as _CULL_EXTENT_ABS,
-    _CULL_EXTENT_REL as _CULL_EXTENT_REL,
-    _CULL_Q_MAX as _CULL_Q_MAX,
-    _CULL_SIGMA_ABS as _CULL_SIGMA_ABS,
-    _CULL_SIGMA_REL as _CULL_SIGMA_REL,
-    _LPT_WARPS as _LPT_WARPS,
-    _cull_limit as _cull_limit,
-    _forward_3dgs_kernel as _forward_3dgs_kernel,
-    _lpt_bucket as _lpt_bucket,
-    _lpt_tile_order_kernel as _lpt_tile_order_kernel,
-    _pack_aos_3dgs_compact_kernel as _pack_aos_3dgs_compact_kernel,
-    _pack_aos_3dgs_kernel as _pack_aos_3dgs_kernel,
-    _pack_aos_3dgs_sh3_kernel as _pack_aos_3dgs_sh3_kernel,
-    _rect_min_sigma_le_pair_x as _rect_min_sigma_le_pair_x,
-    _rect_min_sigma_le_pair_y as _rect_min_sigma_le_pair_y,
-    _zero_i32_kernel as _zero_i32_kernel,
-    launch_forward_3dgs as launch_forward_3dgs,
-    launch_lpt_tile_order as launch_lpt_tile_order,
-    launch_pack_aos_compact as launch_pack_aos_compact,
-    launch_pack_aos_sh3 as launch_pack_aos_sh3,
+    _LPT_WARPS,
+    launch_forward_3dgs,
+    launch_lpt_tile_order,
+    launch_pack_aos_compact,
+    launch_pack_aos_sh3,
 )
 
 

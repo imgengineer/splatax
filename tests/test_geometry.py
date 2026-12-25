@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 import splatax.geometry as G
-from splatax._src.numerics import SafeNormalize, compute_inverse_polynomial, safe_normalize
+from splatax._src.numerics import safe_normalize
 from splatax.geometry import DynamicPose, Pose, interpolate_poses
 
 
@@ -141,16 +141,8 @@ def test_poses():
     assert all(jnp.all(jnp.isfinite(g)) for g in jax.tree.leaves(grads))
 
 
-def test_safe_normalize_and_inverse_poly():
+def test_safe_normalize_of_zero():
     z = jnp.zeros((3,), dtype=jnp.float32)
     g = jax.grad(lambda x: jnp.sum(safe_normalize(x) * jnp.array([1.0, 2.0, 3.0])))(z)
     assert jnp.allclose(g, jnp.array([1.0, 2.0, 3.0]), atol=1e-6)
-    assert jnp.allclose(SafeNormalize.apply(z), z)
-
-    # Polynomial inversion test: f(x) = 2x + 0.1x^3
-    fwd = np.array([0.0, 2.0, 0.0, 0.1, 0.0, 0.0], dtype=np.float64)
-    inv = compute_inverse_polynomial(fwd, (0.0, 1.0))
-    xs = np.linspace(0.0, 1.0, 20)
-    ys = np.polyval(fwd[::-1], xs)
-    xs_rt = np.polyval(inv[::-1], ys)
-    assert np.max(np.abs(xs - xs_rt)) < 1e-4
+    assert jnp.allclose(safe_normalize(z), z)

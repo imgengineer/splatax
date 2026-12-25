@@ -13,7 +13,7 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
-from ._adam_common import _mlir_adam_elem as _mlir_adam_elem
+from ._adam_common import _mlir_adam_elem
 from ._ptx import (
     _ptx_fns_b32,
     _ptx_ld_global_bf16_as_f32,

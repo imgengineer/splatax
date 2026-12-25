@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -56,9 +55,6 @@ def _proj_2dgs_fwd_pallas(
     near_plane: float,
     far_plane: float,
     radius_clip: float,
-    packed_mode: int = 0,
-    slots_1d: Array | None = None,
-    nnz: int = 0,
     ell_opa_1d: Array | None = None,
     ell_include_lp_pad: bool = True,
     visible_only: bool = False,
@@ -66,23 +62,20 @@ def _proj_2dgs_fwd_pallas(
     fuse_activations: bool = False,
     tile_count_spec: tuple[int, int, int] | tuple[int, int, int, bool] | None = None,
 ):
-    """Dense or packed 2DGS projection.
+    """2DGS projection.
 
-    Dense only: ``visible_only`` leaves culled rows unwritten except for radii (and fused tile
-    counts), ``emit_words`` appends one visibility word per 32 rows of each camera as the last
-    output, ``fuse_activations`` activates raw log-scales and logit-opacities inline and emits
-    the activated opacities, and ``tile_count_spec = (tile_size, tile_width, tile_height)``
-    fuses 2DGS AccuTile + low-pass disk tile counting.
+    ``visible_only`` leaves culled rows unwritten except for radii (and fused tile counts),
+    ``emit_words`` appends one visibility word per 32 rows of each camera as the last output,
+    ``fuse_activations`` activates raw log-scales and logit-opacities inline and emits the
+    activated opacities, and ``tile_count_spec = (tile_size, tile_width, tile_height)`` fuses
+    2DGS AccuTile + low-pass disk tile counting.
     """
     n_total = B * C * N
     block = 128
-    assert packed_mode == 0 or not (visible_only or emit_words or fuse_activations)
-    assert (not fuse_activations) or (packed_mode == 0 and ell_opa_1d is not None)
-    assert (tile_count_spec is None) or (packed_mode == 0 and ell_opa_1d is not None)
     n_vis_words = cdiv(N, 32)
-    has_ell_opa = packed_mode == 0 and ell_opa_1d is not None
+    has_ell_opa = ell_opa_1d is not None
+    assert has_ell_opa or not (fuse_activations or tile_count_spec)
     has_tc = tile_count_spec is not None
-    slots_arg = jnp.zeros((1,), dtype=jnp.int32) if slots_1d is None else slots_1d
     eopa_arg = ell_opa_1d if has_ell_opa else jnp.zeros((1,), dtype=jnp.float32)
     store_ell_fn = None
     if has_ell_opa:
@@ -100,14 +93,14 @@ def _proj_2dgs_fwd_pallas(
     )
 
     def kernel(*k_args):
-        m_ref, q_ref, s_ref, vm_ref, k_ref, sl_ref, eop_ref = k_args[:7]
-        out_refs = k_args[7:]
+        m_ref, q_ref, s_ref, vm_ref, k_ref, eop_ref = k_args[:6]
+        out_refs = k_args[6:]
         bc_arg = mgpu_program_id(0)
         nb_arg = mgpu_program_id(1)
 
         @plgpu.inline_mgpu(
             arg_types=(
-                *((_REF_RO,) * 7),
+                *((_REF_RO,) * 6),
                 *((_REF_WO,) * len(out_refs)),
                 plgpu.Layout.WG_SPLAT,
                 plgpu.Layout.WG_SPLAT,
@@ -116,14 +109,13 @@ def _proj_2dgs_fwd_pallas(
         )
         def _run_fwd_2dgs_proj(ctx, *ir_args):
             del ctx
-            m_ir, q_ir, s_ir, vm_ir, k_ir, sl_ir, eop_ir = ir_args[:7]
-            o_irs = ir_args[7:-2]
+            m_ir, q_ir, s_ir, vm_ir, k_ir, eop_ir = ir_args[:6]
+            o_irs = ir_args[6:-2]
             bc = _extract_splat(ir_args[-2])
             nb = _extract_splat(ir_args[-1])
 
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
-            i8 = ir.IntegerType.get_signless(8)
             i32 = ir.IntegerType.get_signless(32)
             i64 = ir.IntegerType.get_signless(64)
             f32 = ir.F32Type.get()
@@ -152,18 +144,6 @@ def _proj_2dgs_fwd_pallas(
                 c_N = arith.constant(i32, N)
                 idx_i32 = arith.addi(arith.muli(bc, c_N), n_i32)
                 idx_v = arith.index_cast(idx_ty, idx_i32)
-                if packed_mode == 2:
-                    c0_idx_l = arith.constant(idx_ty, 0)
-                    has_prev = arith.cmpi(arith.CmpIPredicate.ugt, idx_v, c0_idx_l)
-                    prev_idx = arith.select(has_prev, arith.subi(idx_v, c1_idx), c0_idx_l)
-                    cur_slot = memref_d.load(sl_ir, [idx_v])
-                    prev_slot = arith.select(has_prev, memref_d.load(sl_ir, [prev_idx]), c0_i32)
-                    is_new = arith.cmpi(arith.CmpIPredicate.sgt, cur_slot, prev_slot)
-                    if_pv = scf.IfOp(is_new)
-                    in_stack.enter_context(ir.InsertionPoint(if_pv.then_block))
-                    in_stack.callback(scf.yield_, [])
-                else:
-                    cur_slot = c0_i32
                 b_idx = c0_i32 if B == 1 else arith.divui(bc, c_C)
                 bn_i32 = n_i32 if B == 1 else arith.addi(arith.muli(b_idx, c_N), n_i32)
 
@@ -535,206 +515,142 @@ def _proj_2dgs_fwd_pallas(
                 ms_v = r_vals[5:14]
                 nor0_v, nor1_v, nor2_v, opa_v = r_vals[14:18]
 
-                if packed_mode == 1:
-                    memref_d.store(
-                        arith.select(valid_v, arith.constant(i8, 1), arith.constant(i8, 0)),
-                        o_irs[0],
-                        [idx_v],
+                o_all = o_irs[:-1] if emit_words else o_irs
+                o_rad, o_m2d, o_dep, o_rt, o_nor = o_all[:5]
+                o_idx = 5
+                if has_ell_opa:
+                    o_em2, o_econ = o_all[o_idx], o_all[o_idx + 1]
+                    o_idx += 2
+                else:
+                    o_em2 = o_econ = None
+                if fuse_activations:
+                    o_opa = o_all[o_idx]
+                    o_idx += 1
+                else:
+                    o_opa = None
+                if has_tc:
+                    o_cnt = o_all[o_idx]
+                else:
+                    o_cnt = None
+                if emit_words:
+                    # Valid rows have rx, ry >= 1, so the bit is the consumers' radii test.
+                    # Every lane with n < N gets here (block % 32 == 0: warps hold one camera).
+                    c31_i32 = arith.constant(i32, 31)
+                    w_row0 = arith.andi(n_i32, arith.constant(i32, ~31))
+                    if N % 32 == 0:
+                        member = arith.constant(i32, -1)
+                    else:
+                        n_valid = arith.subi(c_N, w_row0)
+                        full_w = arith.cmpi(
+                            arith.CmpIPredicate.sge, n_valid, arith.constant(i32, 32)
+                        )
+                        sh_v = arith.select(full_w, c0_i32, n_valid)
+                        member = arith.select(
+                            full_w,
+                            arith.constant(i32, -1),
+                            arith.subi(arith.shli(c1_i32, sh_v), c1_i32),
+                        )
+                    word = _ptx_vote_ballot_masked(valid_v, member)
+                    if_l0 = scf.IfOp(
+                        arith.cmpi(arith.CmpIPredicate.eq, arith.andi(tid_i32, c31_i32), c0_i32)
                     )
-                elif packed_mode == 2:
-                    o_bids, o_cids, o_gids, o_rad, o_m2d, o_dep, o_rt, o_nor = o_irs
-                    slot_i32 = arith.subi(cur_slot, c1_i32)
-                    slot_idx = arith.index_cast(idx_ty, slot_i32)
-                    slot2_i64 = arith.shli(arith.extsi(i64, slot_i32), arith.constant(i64, 1))
-                    c_idx_v = arith.subi(bc, arith.muli(b_idx, c_C))
-                    memref_d.store(arith.select(valid_v, b_idx, c0_i32), o_bids, [slot_idx])
-                    memref_d.store(arith.select(valid_v, c_idx_v, c0_i32), o_cids, [slot_idx])
-                    memref_d.store(arith.select(valid_v, n_i32, c0_i32), o_gids, [slot_idx])
-                    _ptx_st_global_v2_i32(
-                        arith.select(valid_v, rx_i, c0_i32),
-                        arith.select(valid_v, ry_i, c0_i32),
-                        o_rad,
-                        slot2_i64,
-                    )
-                    _ptx_st_global_v2_f32(
-                        arith.select(valid_v, mean_x_v, c0_f),
-                        arith.select(valid_v, mean_y_v, c0_f),
-                        o_m2d,
-                        slot2_i64,
-                    )
-                    memref_d.store(arith.select(valid_v, mc2, c0_f), o_dep, [slot_idx])
-                    s9 = arith.index_cast(idx_ty, arith.muli(slot_i32, arith.constant(i32, 9)))
+                    with ir.InsertionPoint(if_l0.then_block):
+                        w_idx = arith.addi(
+                            arith.muli(bc, arith.constant(i32, n_vis_words)),
+                            arith.shrui(w_row0, arith.constant(i32, 5)),
+                        )
+                        memref_d.store(word, o_irs[-1], [arith.index_cast(idx_ty, w_idx)])
+                        scf.yield_([])
+                i2_i64 = arith.shli(arith.extsi(i64, idx_i32), arith.constant(i64, 1))
+                i9 = arith.index_cast(idx_ty, arith.muli(idx_i32, arith.constant(i32, 9)))
+                i3 = arith.index_cast(idx_ty, arith.muli(idx_i32, c3_i32))
+                if_st = scf.IfOp(valid_v, has_else=True)
+                with ir.InsertionPoint(if_st.then_block):
+                    _ptx_st_global_v2_i32(rx_i, ry_i, o_rad, i2_i64)
+                    _ptx_st_global_v2_f32(mean_x_v, mean_y_v, o_m2d, i2_i64)
+                    memref_d.store(mc2, o_dep, [idx_v])
                     for j in range(9):
                         memref_d.store(
-                            arith.select(valid_v, ms_v[j], c0_f),
+                            ms_v[j],
                             o_rt,
-                            [s9 if j == 0 else arith.addi(s9, arith.constant(idx_ty, j))],
+                            [i9 if j == 0 else arith.addi(i9, arith.constant(idx_ty, j))],
                         )
-                    s3 = arith.index_cast(idx_ty, arith.muli(slot_i32, c3_i32))
-                    memref_d.store(arith.select(valid_v, nor0_v, c0_f), o_nor, [s3])
-                    memref_d.store(
-                        arith.select(valid_v, nor1_v, c0_f), o_nor, [arith.addi(s3, c1_idx)]
-                    )
-                    memref_d.store(
-                        arith.select(valid_v, nor2_v, c0_f), o_nor, [arith.addi(s3, c2_idx)]
-                    )
-                else:
-                    o_dense = o_irs[:-1] if emit_words else o_irs
-                    o_rad, o_m2d, o_dep, o_rt, o_nor = o_dense[:5]
-                    o_idx = 5
-                    if has_ell_opa:
-                        o_em2, o_econ = o_dense[o_idx], o_dense[o_idx + 1]
-                        o_idx += 2
-                    else:
-                        o_em2 = o_econ = None
+                    memref_d.store(nor0_v, o_nor, [i3])
+                    memref_d.store(nor1_v, o_nor, [arith.addi(i3, c1_idx)])
+                    memref_d.store(nor2_v, o_nor, [arith.addi(i3, c2_idx)])
                     if fuse_activations:
-                        o_opa = o_dense[o_idx]
-                        o_idx += 1
-                    else:
-                        o_opa = None
-                    if has_tc:
-                        o_cnt = o_dense[o_idx]
-                    else:
-                        o_cnt = None
-                    if emit_words:
-                        # Valid rows have rx, ry >= 1, so the bit is the consumers' radii test.
-                        # Every lane with n < N gets here (block % 32 == 0: warps hold one camera).
-                        c31_i32 = arith.constant(i32, 31)
-                        w_row0 = arith.andi(n_i32, arith.constant(i32, ~31))
-                        if N % 32 == 0:
-                            member = arith.constant(i32, -1)
-                        else:
-                            n_valid = arith.subi(c_N, w_row0)
-                            full_w = arith.cmpi(
-                                arith.CmpIPredicate.sge, n_valid, arith.constant(i32, 32)
-                            )
-                            sh_v = arith.select(full_w, c0_i32, n_valid)
-                            member = arith.select(
-                                full_w,
-                                arith.constant(i32, -1),
-                                arith.subi(arith.shli(c1_i32, sh_v), c1_i32),
-                            )
-                        word = _ptx_vote_ballot_masked(valid_v, member)
-                        if_l0 = scf.IfOp(
-                            arith.cmpi(arith.CmpIPredicate.eq, arith.andi(tid_i32, c31_i32), c0_i32)
+                        assert o_opa is not None
+                        memref_d.store(opa_v, o_opa, [idx_v])
+                    if has_ell_opa:
+                        assert store_ell_fn is not None and o_em2 is not None and o_econ is not None
+                        tc_val = store_ell_fn(
+                            mean_x_v,
+                            mean_y_v,
+                            rx_i,
+                            ry_i,
+                            ms_v,
+                            opa_v,
+                            o_em2,
+                            o_econ,
+                            i2_i64,
+                            i3,
+                            include_lp_pad=ell_include_lp_pad,
+                            tile_count_spec=tc_spec_4,
                         )
-                        with ir.InsertionPoint(if_l0.then_block):
-                            w_idx = arith.addi(
-                                arith.muli(bc, arith.constant(i32, n_vis_words)),
-                                arith.shrui(w_row0, arith.constant(i32, 5)),
-                            )
-                            memref_d.store(word, o_irs[-1], [arith.index_cast(idx_ty, w_idx)])
-                            scf.yield_([])
-                    i2_i64 = arith.shli(arith.extsi(i64, idx_i32), arith.constant(i64, 1))
-                    i9 = arith.index_cast(idx_ty, arith.muli(idx_i32, arith.constant(i32, 9)))
-                    i3 = arith.index_cast(idx_ty, arith.muli(idx_i32, c3_i32))
-                    if_st = scf.IfOp(valid_v, has_else=True)
-                    with ir.InsertionPoint(if_st.then_block):
-                        _ptx_st_global_v2_i32(rx_i, ry_i, o_rad, i2_i64)
-                        _ptx_st_global_v2_f32(mean_x_v, mean_y_v, o_m2d, i2_i64)
-                        memref_d.store(mc2, o_dep, [idx_v])
+                        if has_tc:
+                            assert o_cnt is not None and tc_val is not None
+                            memref_d.store(tc_val, o_cnt, [idx_v])
+                    scf.yield_([])
+                with ir.InsertionPoint(if_st.else_block):
+                    _ptx_st_global_v2_i32(c0_i32, c0_i32, o_rad, i2_i64)
+                    if has_tc:
+                        assert o_cnt is not None
+                        memref_d.store(c0_i32, o_cnt, [idx_v])
+                    if not visible_only:
+                        _ptx_st_global_v2_f32(c0_f, c0_f, o_m2d, i2_i64)
+                        memref_d.store(c0_f, o_dep, [idx_v])
                         for j in range(9):
                             memref_d.store(
-                                ms_v[j],
+                                c0_f,
                                 o_rt,
                                 [i9 if j == 0 else arith.addi(i9, arith.constant(idx_ty, j))],
                             )
-                        memref_d.store(nor0_v, o_nor, [i3])
-                        memref_d.store(nor1_v, o_nor, [arith.addi(i3, c1_idx)])
-                        memref_d.store(nor2_v, o_nor, [arith.addi(i3, c2_idx)])
+                        memref_d.store(c0_f, o_nor, [i3])
+                        memref_d.store(c0_f, o_nor, [arith.addi(i3, c1_idx)])
+                        memref_d.store(c0_f, o_nor, [arith.addi(i3, c2_idx)])
                         if fuse_activations:
                             assert o_opa is not None
-                            memref_d.store(opa_v, o_opa, [idx_v])
+                            memref_d.store(c0_f, o_opa, [idx_v])
                         if has_ell_opa:
-                            assert (
-                                store_ell_fn is not None
-                                and o_em2 is not None
-                                and o_econ is not None
-                            )
-                            tc_val = store_ell_fn(
-                                mean_x_v,
-                                mean_y_v,
-                                rx_i,
-                                ry_i,
-                                ms_v,
-                                opa_v,
-                                o_em2,
-                                o_econ,
-                                i2_i64,
-                                i3,
-                                include_lp_pad=ell_include_lp_pad,
-                                tile_count_spec=tc_spec_4,
-                            )
-                            if has_tc:
-                                assert o_cnt is not None and tc_val is not None
-                                memref_d.store(tc_val, o_cnt, [idx_v])
-                        scf.yield_([])
-                    with ir.InsertionPoint(if_st.else_block):
-                        _ptx_st_global_v2_i32(c0_i32, c0_i32, o_rad, i2_i64)
-                        if has_tc:
-                            assert o_cnt is not None
-                            memref_d.store(c0_i32, o_cnt, [idx_v])
-                        if not visible_only:
-                            _ptx_st_global_v2_f32(c0_f, c0_f, o_m2d, i2_i64)
-                            memref_d.store(c0_f, o_dep, [idx_v])
-                            for j in range(9):
-                                memref_d.store(
-                                    c0_f,
-                                    o_rt,
-                                    [i9 if j == 0 else arith.addi(i9, arith.constant(idx_ty, j))],
-                                )
-                            memref_d.store(c0_f, o_nor, [i3])
-                            memref_d.store(c0_f, o_nor, [arith.addi(i3, c1_idx)])
-                            memref_d.store(c0_f, o_nor, [arith.addi(i3, c2_idx)])
-                            if fuse_activations:
-                                assert o_opa is not None
-                                memref_d.store(c0_f, o_opa, [idx_v])
-                            if has_ell_opa:
-                                assert o_em2 is not None and o_econ is not None
-                                _ptx_st_global_v2_f32(c0_f, c0_f, o_em2, i2_i64)
-                                memref_d.store(c0_f, o_econ, [i3])
-                                memref_d.store(c0_f, o_econ, [arith.addi(i3, c1_idx)])
-                                memref_d.store(c0_f, o_econ, [arith.addi(i3, c2_idx)])
-                        scf.yield_([])
+                            assert o_em2 is not None and o_econ is not None
+                            _ptx_st_global_v2_f32(c0_f, c0_f, o_em2, i2_i64)
+                            memref_d.store(c0_f, o_econ, [i3])
+                            memref_d.store(c0_f, o_econ, [arith.addi(i3, c1_idx)])
+                            memref_d.store(c0_f, o_econ, [arith.addi(i3, c2_idx)])
+                    scf.yield_([])
 
-        _run_fwd_2dgs_proj(
-            m_ref, q_ref, s_ref, vm_ref, k_ref, sl_ref, eop_ref, *out_refs, bc_arg, nb_arg
-        )
+        _run_fwd_2dgs_proj(m_ref, q_ref, s_ref, vm_ref, k_ref, eop_ref, *out_refs, bc_arg, nb_arg)
 
-    if packed_mode == 1:
-        out_shape: Any = jax.ShapeDtypeStruct((n_total,), jnp.int8)
-    elif packed_mode == 2:
-        out_shape = (
-            jax.ShapeDtypeStruct((nnz,), jnp.int32),
-            jax.ShapeDtypeStruct((nnz,), jnp.int32),
-            jax.ShapeDtypeStruct((nnz,), jnp.int32),
-            jax.ShapeDtypeStruct((nnz * 2,), jnp.int32),
-            jax.ShapeDtypeStruct((nnz * 2,), jnp.float32),
-            jax.ShapeDtypeStruct((nnz,), jnp.float32),
-            jax.ShapeDtypeStruct((nnz * 9,), jnp.float32),
-            jax.ShapeDtypeStruct((nnz * 3,), jnp.float32),
-        )
-    else:
-        out_shape = (
-            jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
+    out_shape = (
+        jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
+        jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
+        jax.ShapeDtypeStruct((n_total,), jnp.float32),
+        jax.ShapeDtypeStruct((n_total * 9,), jnp.float32),
+        jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
+    ) + (
+        (
             jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
-            jax.ShapeDtypeStruct((n_total,), jnp.float32),
-            jax.ShapeDtypeStruct((n_total * 9,), jnp.float32),
             jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
-        ) + (
-            (
-                jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
-                jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
-            )
-            if has_ell_opa
-            else ()
         )
-        if fuse_activations:
-            out_shape += (jax.ShapeDtypeStruct((n_total,), jnp.float32),)
-        if has_tc:
-            out_shape += (jax.ShapeDtypeStruct((n_total,), jnp.int32),)
-        if emit_words:
-            out_shape += (jax.ShapeDtypeStruct((B * C * n_vis_words,), jnp.int32),)
+        if has_ell_opa
+        else ()
+    )
+    if fuse_activations:
+        out_shape += (jax.ShapeDtypeStruct((n_total,), jnp.float32),)
+    if has_tc:
+        out_shape += (jax.ShapeDtypeStruct((n_total,), jnp.int32),)
+    if emit_words:
+        out_shape += (jax.ShapeDtypeStruct((B * C * n_vis_words,), jnp.int32),)
 
     _check_i32_offsets(*(spec.size for spec in jax.tree.leaves(out_shape)))
     return mgpu_call(
@@ -743,4 +659,4 @@ def _proj_2dgs_fwd_pallas(
         grid=(B * C, cdiv(N, block)),
         pdl_wait=True,
         pdl_launch=True,
-    )(m_f, q_f, s_f, vm_f, k_f, slots_arg, eopa_arg)
+    )(m_f, q_f, s_f, vm_f, k_f, eopa_arg)

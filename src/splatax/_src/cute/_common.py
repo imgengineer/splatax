@@ -13,28 +13,6 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
-from ..constants import (
-    SH_C1 as _C1,
-    SH_C2_0 as _C2_0,
-    SH_C2_2 as _C2_2,
-    SH_C2_2B as _C2_2B,
-    SH_C2_4 as _C2_4,
-    SH_C3_0 as _C3_0,
-    SH_C3_1 as _C3_1,
-    SH_C3_2A as _C3_2A,
-    SH_C3_2B as _C3_2B,
-    SH_C3_3A as _C3_3A,
-    SH_C3_3B as _C3_3B,
-    SH_C4_0 as _C4_0,
-    SH_C4_1 as _C4_1,
-    SH_C4_2A as _C4_2A,
-    SH_C4_2B as _C4_2B,
-    SH_C4_3A as _C4_3A,
-    SH_C4_3B as _C4_3B,
-    SH_C4_4A as _C4_4A,
-    SH_C4_4B as _C4_4B,
-)
-
 # Fast exp2-based Gaussian evaluation constants
 _NEG_LOG2E = -1.4426950408889634
 _NEG_HALF_LOG2E = -0.7213475204444817
@@ -656,60 +634,3 @@ def install_cutlass_jax_rules() -> bool:
 
 
 install_cutlass_jax_rules()
-
-
-__all__ = [
-    "_C1",
-    "_C2_0",
-    "_C2_2",
-    "_C2_2B",
-    "_C2_4",
-    "_C3_0",
-    "_C3_1",
-    "_C3_2A",
-    "_C3_2B",
-    "_C3_3A",
-    "_C3_3B",
-    "_C4_0",
-    "_C4_1",
-    "_C4_2A",
-    "_C4_2B",
-    "_C4_3A",
-    "_C4_3B",
-    "_C4_4A",
-    "_C4_4B",
-    "_NEG_HALF_LOG2E",
-    "_NEG_LOG2E",
-    "_atomic_add_u32",
-    "_cp_async_16",
-    "_ex2_approx_f16",
-    "_ex2_approx_f16x2",
-    "_f32_as_i32",
-    "_fill_vec4_f32",
-    "_fill_vec4_i32",
-    "_flush_4w_field",
-    "_fns_b32",
-    "_i32_as_f32",
-    "_lanemask_lt",
-    "_ld_global_v2_f32",
-    "_ld_global_v2_i32",
-    "_ld_global_v4_f32",
-    "_ld_global_v4_f32_cs",
-    "_ld_global_v4_i32",
-    "_ld_shared_v2_f32",
-    "_ld_shared_v4_f32",
-    "_rcp_rn",
-    "_red_add_gpu",
-    "_sigmoid",
-    "_st_global_u64",
-    "_st_global_v2_f32",
-    "_st_global_v2_i32",
-    "_st_global_v4_f32",
-    "_st_global_v4_i32",
-    "_st_shared_v4_f32",
-    "_sum_4w_field",
-    "_syncthreads_or",
-    "_warp_sum",
-    "_zero_vec4",
-    "install_cutlass_jax_rules",
-]

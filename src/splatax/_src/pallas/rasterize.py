@@ -19,65 +19,23 @@ from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._mgpu import _is_blackwell
 from ._rasterize_3dgs_aux import (
-    _BWD_CHUNK as _BWD_CHUNK,
-    _BWD_SPLIT_STRIDE as _BWD_SPLIT_STRIDE,
-    _CULL_EXTENT_ABS as _CULL_EXTENT_ABS,
-    _CULL_EXTENT_REL as _CULL_EXTENT_REL,
-    _CULL_SIGMA_ABS as _CULL_SIGMA_ABS,
-    _CULL_SIGMA_REL as _CULL_SIGMA_REL,
-    _DET_GROUP as _DET_GROUP,
-    _FWD_CHUNK as _FWD_CHUNK,
-    _FWD_FUSED_AOS_CHUNK as _FWD_FUSED_AOS_CHUNK,
-    _FWD_FUSED_SOA_CHUNK as _FWD_FUSED_SOA_CHUNK,
-    _FWD_SPLIT_MAX_TASKS_3DGS as _FWD_SPLIT_MAX_TASKS_3DGS,
-    _FWD_SPLIT_MAX_TILES_3DGS as _FWD_SPLIT_MAX_TILES_3DGS,
-    _FWD_SPLIT_MIN_LEN_3DGS as _FWD_SPLIT_MIN_LEN_3DGS,
-    _L2_RADII_SKIP_MAX_BYTES as _L2_RADII_SKIP_MAX_BYTES,
-    _L2_RADII_SKIP_MAX_BYTES_BLACKWELL as _L2_RADII_SKIP_MAX_BYTES_BLACKWELL,
-    _NEG_2LN2 as _NEG_2LN2,
-    _NEG_HALF_LOG2E as _NEG_HALF_LOG2E,
-    _NEG_LN2 as _NEG_LN2,
-    _NEG_LOG2E as _NEG_LOG2E,
-    DetPerm as DetPerm,
-    _aos_cull_slot_3dgs as _aos_cull_slot_3dgs,
-    _aos_gid_slot_3dgs as _aos_gid_slot_3dgs,
-    _aos_stride_3dgs as _aos_stride_3dgs,
-    _combine_fwd_split_3dgs as _combine_fwd_split_3dgs,
-    _det_perm_from_ids as _det_perm_from_ids,
-    _det_reduce_rows_pallas as _det_reduce_rows_pallas,
-    _mlir_cull_extents as _mlir_cull_extents,
-    _mlir_cull_limit as _mlir_cull_limit,
-    _mlir_cull_terms as _mlir_cull_terms,
-    _mlir_ellipse_min_sigma_le as _mlir_ellipse_min_sigma_le,
-    _mlir_reaches_rect as _mlir_reaches_rect,
-    _mlir_reaches_rect_ext as _mlir_reaches_rect_ext,
-    _mlir_rect_reach as _mlir_rect_reach,
-    _mlir_subtile_hits as _mlir_subtile_hits,
-    _pack_aos_3dgs_pallas as _pack_aos_3dgs_pallas,
-    _plan_fwd_split_3dgs as _plan_fwd_split_3dgs,
-    _should_use_aos_3dgs as _should_use_aos_3dgs,
-    _should_use_lpt_3dgs as _should_use_lpt_3dgs,
-    _store_rgb_warp_grads as _store_rgb_warp_grads,
+    _BWD_SPLIT_STRIDE,
+    _L2_RADII_SKIP_MAX_BYTES,
+    _L2_RADII_SKIP_MAX_BYTES_BLACKWELL,
+    DetPerm,
+    _aos_gid_slot_3dgs,
+    _aos_stride_3dgs,
+    _det_perm_from_ids,
+    _pack_aos_3dgs_pallas,
+    _should_use_aos_3dgs,
+    _should_use_lpt_3dgs,
 )
-from ._rasterize_3dgs_fused_bwd import _backward_3dgs_pallas_fused as _backward_3dgs_pallas_fused
-from ._rasterize_3dgs_fused_fwd import _forward_3dgs_pallas_fused as _forward_3dgs_pallas_fused
 from ._rasterize_3dgs_generic import (
-    _backward_3dgs_pallas as _backward_3dgs_pallas,
-    _forward_3dgs_pallas as _forward_3dgs_pallas,
-)
-from ._rasterize_3dgs_t8 import (
-    _backward_3dgs_pallas_t8 as _backward_3dgs_pallas_t8,
-    _forward_3dgs_pallas_t8 as _forward_3dgs_pallas_t8,
-    _mlir_load_3dgs_t8_lane as _mlir_load_3dgs_t8_lane,
-    _mlir_shfl_idx_f32 as _mlir_shfl_idx_f32,
-    _t8_group_id_arg as _t8_group_id_arg,
+    _backward_3dgs_pallas,
+    _forward_3dgs_pallas,
 )
 from ._splitk import _compute_bwd_split_max_ckpts
 from ._worklist import mgpu_build_tile_order_lpt
-
-# Margins keeping `_mlir_reaches_rect` strictly conservative in float32 (matching CuTe).
-_CULL_Q_MAX: float = 1.0e4
-
 
 _BWD_MAX_CKPTS_CAP: int = 16_384
 
@@ -704,6 +662,3 @@ def rasterize_3dgs_pallas(
         rgb.reshape(*batch_img_shape, image_height, image_width, D),
         alpha.reshape(*batch_img_shape, image_height, image_width, 1),
     )
-
-
-__all__ = ["rasterize_3dgs_pallas"]

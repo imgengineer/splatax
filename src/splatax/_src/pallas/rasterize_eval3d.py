@@ -18,37 +18,16 @@ from ..kernel_utils import _eval3d_fwd_stride, _should_use_aos_eval3d
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._rasterize_eval3d_aux import (
-    _BWD_CHUNK_EVAL3D as _BWD_CHUNK_EVAL3D,
-    _BWD_SPLIT_STRIDE as _BWD_SPLIT_STRIDE,
-    _CULL3D_REL as _CULL3D_REL,
-    _CULL3D_S2_ABS as _CULL3D_S2_ABS,
-    _CULL3D_S2_REL as _CULL3D_S2_REL,
-    _FWD_CHUNK_EVAL3D as _FWD_CHUNK_EVAL3D,
-    _FWD_FUSED_SOA_CHUNK_EVAL3D as _FWD_FUSED_SOA_CHUNK_EVAL3D,
-    _NEG_HALF_LOG2E as _NEG_HALF_LOG2E,
-    _load_rays as _load_rays,
-    _mlir_eval3d_reaches_box as _mlir_eval3d_reaches_box,
-    _mlir_warp_box as _mlir_warp_box,
-    _pack_aos_eval3d_pallas as _pack_aos_eval3d_pallas,
-    _quat_to_rot as _quat_to_rot,
-)
-from ._rasterize_eval3d_fused_bwd import (
-    _backward_eval3d_pallas_fused as _backward_eval3d_pallas_fused,
-)
-from ._rasterize_eval3d_fused_fwd import (
-    _forward_eval3d_pallas_fused as _forward_eval3d_pallas_fused,
+    _BWD_SPLIT_STRIDE,
+    _pack_aos_eval3d_pallas,
 )
 from ._rasterize_eval3d_generic_bwd import (
-    _backward_eval3d_pallas as _backward_eval3d_pallas,
-    _backward_eval3d_ray_grads_pallas as _backward_eval3d_ray_grads_pallas,
+    _backward_eval3d_pallas,
+    _backward_eval3d_ray_grads_pallas,
 )
-from ._rasterize_eval3d_generic_fwd import _forward_eval3d_pallas as _forward_eval3d_pallas
+from ._rasterize_eval3d_generic_fwd import _forward_eval3d_pallas
 from ._splitk import _compute_bwd_split_max_ckpts
 from ._worklist import mgpu_build_tile_order_lpt
-
-# Test hook: False makes the fused kernels visit every Gaussian of each chunk, as before culling.
-_CULL_EVAL3D: bool = True
-
 
 _BWD_MAX_CKPTS_CAP: int = 16_384
 
@@ -702,6 +681,3 @@ def rasterize_eval3d_pallas(
         cnt.reshape(*out_shape) if return_sample_counts else None,
         rnor.reshape(*out_shape, 3) if return_normals else None,
     )
-
-
-__all__ = ["rasterize_eval3d_pallas"]

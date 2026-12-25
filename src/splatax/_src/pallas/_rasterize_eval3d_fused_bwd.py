@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import contextlib
-import sys
 from typing import Any
 
 import jax
@@ -26,6 +25,7 @@ from jaxlib.mlir.dialects import (
 )
 
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, MIN_ONE_MINUS_ALPHA
+from . import _rasterize_eval3d_aux as aux
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _emit_atomic_add_v4_f32, _extract_splat
 from ._mlir_math import _mlir_warp_sum_f32
@@ -65,11 +65,6 @@ from ._splitk import (
     _mlir_warp_reduce_store_packed,
 )
 from ._worklist import mgpu_planar_snake_2d
-
-
-def _get_cull_eval3d() -> bool:
-    mod = sys.modules.get("splatax._src.pallas.rasterize_eval3d")
-    return bool(getattr(mod, "_CULL_EVAL3D", True)) if mod is not None else True
 
 
 def _backward_eval3d_pallas_fused(
@@ -481,11 +476,9 @@ def _backward_eval3d_pallas_fused(
                     pix_rok.append(arith.andi(in_p, rr[6]))
 
             # Ray boxes of this warp's pixels for the per-warp culling.
-            cull_rd_box = _mlir_warp_box(pix_rd, pix_rok) if _get_cull_eval3d() else None
+            cull_rd_box = _mlir_warp_box(pix_rd, pix_rok) if aux._CULL_EVAL3D else None
             cull_ro_box = (
-                _mlir_warp_box(pix_ro, pix_rok)
-                if _get_cull_eval3d() and not pinhole_inline
-                else None
+                _mlir_warp_box(pix_ro, pix_rok) if aux._CULL_EVAL3D and not pinhole_inline else None
             )
 
             tile_idx = arith.index_cast(idx_ty, tile_global)
@@ -981,7 +974,7 @@ def _backward_eval3d_pallas_fused(
                             lane_g = arith.andi(lane, arith.constant(i32, 15)) if is_t8 else lane
                             slot_l = arith.addi(cur_off_i32, lane_g)
                             g_l = _ptx_ld_shared_i32(_smem_addr_u32(b_sidx, slot_l))
-                            if _get_cull_eval3d():
+                            if aux._CULL_EVAL3D:
                                 assert cull_rd_box is not None
                                 sf_l = _smem_addr_u32(
                                     b_fwd, arith.muli(slot_l, arith.constant(i32, smem_stride))

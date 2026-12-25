@@ -42,7 +42,6 @@ from ..constants import (
     SH_C4_4A as _C4_4A,
     SH_C4_4B as _C4_4B,
 )
-from ..numerics import _take_fixed_order
 from ._ptx import _memref_ptr, _ptx_rsqrt_approx
 
 
@@ -478,25 +477,3 @@ def _compute_o_cam(viewmats: Array, viewmats_rs: Array | None) -> Array:
     t_end = viewmats_rs[..., :3, 3].astype(jnp.float32)
     o_end = -jnp.einsum("...ji,...j->...i", R_end, t_end, precision=p)
     return 0.5 * (o_start + o_end)
-
-
-def _sh_view_dirs(
-    means: Array,
-    viewmats: Array,
-    viewmats_rs: Array | None,
-    batch_ids: Array | None,
-    camera_ids: Array | None,
-    gaussian_ids: Array | None,
-) -> Array:
-    o_cam = _compute_o_cam(viewmats, viewmats_rs)
-    if gaussian_ids is not None:
-        g_idx = gaussian_ids.astype(jnp.int32)
-        c_idx = jnp.zeros_like(g_idx) if camera_ids is None else camera_ids.astype(jnp.int32)
-        b_idx = jnp.zeros_like(g_idx) if batch_ids is None else batch_ids.astype(jnp.int32)
-        m_flat = means.reshape((-1, means.shape[-2], 3))
-        n_cams = int(o_cam.shape[-2])
-        # Every packed entry reads its camera's origin, so the gradient of a plain gather would
-        # be a scatter-add of all entries into a few rows, in no fixed order on GPU.
-        o_sel = _take_fixed_order(o_cam.reshape((-1, 3)), b_idx * n_cams + c_idx)
-        return m_flat[b_idx, g_idx] - o_sel
-    return means[..., None, :, :] - o_cam[..., :, None, :]

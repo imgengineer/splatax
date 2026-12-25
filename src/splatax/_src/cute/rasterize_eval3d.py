@@ -16,19 +16,10 @@ from ..kernel_utils import _eval3d_fwd_stride, _should_use_aos_eval3d
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._rasterize_eval3d_bwd import (
-    _backward_eval3d_kernel as _backward_eval3d_kernel,
-    _zero_eval3d_grads_kernel as _zero_eval3d_grads_kernel,
-    launch_backward_eval3d as launch_backward_eval3d,
-)
-from ._rasterize_eval3d_bwd_fused import (
-    _backward_eval3d_fused_kernel as _backward_eval3d_fused_kernel,
-    _flush_pinhole_cam_grad_warp as _flush_pinhole_cam_grad_warp,
+    launch_backward_eval3d,
 )
 from ._rasterize_eval3d_fwd import (
-    _forward_eval3d_kernel as _forward_eval3d_kernel,
-    _forward_eval3d_multipix_kernel as _forward_eval3d_multipix_kernel,
-    _pack_aos_eval3d_kernel as _pack_aos_eval3d_kernel,
-    launch_forward_eval3d as launch_forward_eval3d,
+    launch_forward_eval3d,
 )
 
 
@@ -652,6 +643,3 @@ def rasterize_eval3d_cute(
         cnt.reshape(*out_shape) if return_sample_counts else None,
         rnor.reshape(*out_shape, 3) if return_normals else None,
     )
-
-
-__all__ = ["rasterize_eval3d_cute"]

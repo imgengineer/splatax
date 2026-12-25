@@ -24,7 +24,7 @@ from jaxlib.mlir.dialects import (
     vector as vec_d,
 )
 
-from ._ptx import _emit_atomic_add_elem as _emit_atomic_add_elem, _ptx_bar_red_or as _ptx_bar_red_or
+from ._ptx import _emit_atomic_add_elem, _ptx_bar_red_or
 
 _REF_RO = plgpu.RefType(write=False)
 

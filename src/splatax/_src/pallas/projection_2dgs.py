@@ -15,9 +15,8 @@ from jax.pallas import cdiv
 
 from ..kernel_utils import _unpack_cot_f32
 from ..vma import vary_outputs, vma_bwd, vma_fwd
-from ._projection_2dgs_bwd import _proj_2dgs_bwd_pallas as _proj_2dgs_bwd_pallas
-from ._projection_2dgs_fwd import _proj_2dgs_fwd_pallas as _proj_2dgs_fwd_pallas
-from ._projection_common import _mask_packed_flat
+from ._projection_2dgs_bwd import _proj_2dgs_bwd_pallas
+from ._projection_2dgs_fwd import _proj_2dgs_fwd_pallas
 
 
 def _projection_2dgs_adam_pallas(
@@ -263,164 +262,6 @@ _proj_2dgs_pallas_op.defvjp(
 )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))
-@vary_outputs
-def _proj_2dgs_packed_pallas_op(
-    m_f,
-    q_f,
-    s_f,
-    vm_f,
-    k_f,
-    slots,
-    B: int,
-    C: int,
-    N: int,
-    nnz: int,
-    width: int,
-    height: int,
-    near_plane: float,
-    far_plane: float,
-    radius_clip: float,
-    compute_cam_grad: bool,
-    padded: bool,
-):
-    del compute_cam_grad
-    out = _proj_2dgs_fwd_pallas(
-        m_f,
-        q_f,
-        s_f,
-        vm_f,
-        k_f,
-        B=B,
-        C=C,
-        N=N,
-        width=width,
-        height=height,
-        near_plane=near_plane,
-        far_plane=far_plane,
-        radius_clip=radius_clip,
-        packed_mode=2,
-        slots_1d=slots,
-        nnz=nnz,
-    )
-    return _mask_packed_flat(slots, nnz, out) if padded else out
-
-
-def _proj_2dgs_packed_pallas_fwd(
-    m_f,
-    q_f,
-    s_f,
-    vm_f,
-    k_f,
-    slots,
-    B,
-    C,
-    N,
-    nnz,
-    width,
-    height,
-    near_plane,
-    far_plane,
-    radius_clip,
-    compute_cam_grad,
-    padded,
-):
-    del compute_cam_grad
-    m_f, q_f, s_f, vm_f, k_f, slots = (
-        m_f.value,
-        q_f.value,
-        s_f.value,
-        vm_f.value,
-        k_f.value,
-        slots.value,
-    )
-    out = _proj_2dgs_fwd_pallas(
-        m_f,
-        q_f,
-        s_f,
-        vm_f,
-        k_f,
-        B=B,
-        C=C,
-        N=N,
-        width=width,
-        height=height,
-        near_plane=near_plane,
-        far_plane=far_plane,
-        radius_clip=radius_clip,
-        packed_mode=2,
-        slots_1d=slots,
-        nnz=nnz,
-    )
-    if padded:
-        out = _mask_packed_flat(slots, nnz, out)
-    b_ids, c_ids, g_ids, rad, m2d, _dep, rt, _nor = out
-    return out, (m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, rad, rt, m2d)
-
-
-def _proj_2dgs_packed_pallas_bwd(
-    B,
-    C,
-    N,
-    nnz,
-    width,
-    height,
-    near_plane,
-    far_plane,
-    radius_clip,
-    compute_cam_grad,
-    padded,
-    res,
-    cotangents,
-):
-    del width, height, near_plane, far_plane, radius_clip, padded
-    m_f, q_f, s_f, vm_f, k_f, b_ids, c_ids, g_ids, rad, rt, m2d = res
-    _, _, _, _, v_m2d, v_dep, v_rt, v_nor = cotangents
-    hm2d, vm2d_a = _unpack_cot_f32(v_m2d)
-    hdep, vdep_a = _unpack_cot_f32(v_dep)
-    hrt, vrt_a = _unpack_cot_f32(v_rt)
-    hnor, vnor_a = _unpack_cot_f32(v_nor)
-    gm, gq, gs, gvm = _proj_2dgs_bwd_pallas(
-        m_f,
-        q_f,
-        s_f,
-        vm_f,
-        k_f,
-        rad,
-        rt,
-        m2d,
-        vm2d_a,
-        vdep_a,
-        vrt_a,
-        vnor_a,
-        B=B,
-        C=C,
-        N=N,
-        compute_cam_grad=compute_cam_grad,
-        packed_ids=(b_ids, c_ids, g_ids),
-        nnz=nnz,
-        has_m2d_grad=hm2d,
-        has_dep_grad=hdep,
-        has_rt_grad=hrt,
-        has_nor_grad=hnor,
-    )
-    return (
-        gm,
-        gq,
-        gs,
-        gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_f.shape),
-        jnp.broadcast_to(jnp.float32(0.0), k_f.shape),
-        None,
-    )
-
-
-_proj_2dgs_packed_pallas_op.defvjp(
-    vma_fwd(_proj_2dgs_packed_pallas_fwd),
-    vma_bwd(_proj_2dgs_packed_pallas_bwd),
-    symbolic_zeros=True,
-)
-
-
 def fully_fused_projection_2dgs_pallas(
     means: Array,
     quats: Array,
@@ -433,9 +274,6 @@ def fully_fused_projection_2dgs_pallas(
     far_plane: float = 1e10,
     radius_clip: float = 0.0,
     compute_cam_grad: bool = True,
-    packed: bool = False,
-    packed_slots: tuple[Array, int] | None = None,
-    count_only: bool = False,
     ell_opacities: Array | None = None,
     ell_include_lp_pad: bool = True,
     visible_only: bool = False,
@@ -443,10 +281,10 @@ def fully_fused_projection_2dgs_pallas(
     defer_activation_bwd: bool = False,
     tile_count_spec: tuple[int, int, int] | tuple[int, int, int, bool] | None = None,
 ):
-    """Pallas Mosaic GPU fused 2DGS projection (dense & packed) matching fully_fused_projection_2dgs_cute.
+    """Pallas Mosaic GPU fused 2DGS projection matching fully_fused_projection_2dgs_cute.
 
-    Dense only (for the fused trainer): ``visible_only`` leaves the outputs of culled rows
-    (and, with one camera, their gradients) unwritten except for radii and fused tile counts.
+    For the fused trainer: ``visible_only`` leaves the outputs of culled rows (and, with one
+    camera, their gradients) unwritten except for radii and fused tile counts.
     ``vis_words`` appends visibility words (``int32``, shape ``(*batch_shape, C, ceil(N / 32))``).
     ``defer_activation_bwd`` fuses ``exp(scales)`` and ``sigmoid(ell_opacities)`` and appends
     the activated opacities; ``tile_count_spec = (tile_size, tile_width, tile_height)`` appends
@@ -456,32 +294,12 @@ def fully_fused_projection_2dgs_pallas(
     B = int(math.prod(batch_shape)) if batch_shape else 1
     N = int(means.shape[-2])
     C = int(viewmats.shape[-3])
-    if packed and (
-        visible_only or vis_words or defer_activation_bwd or tile_count_spec is not None
-    ):
-        raise ValueError(
-            "visible_only, vis_words, defer_activation_bwd and tile_count_spec need dense projection"
-        )
     if defer_activation_bwd and (ell_opacities is None or C != 1):
         raise ValueError("defer_activation_bwd requires ell_opacities and single camera")
     if tile_count_spec is not None and ell_opacities is None:
         raise ValueError("tile_count_spec for 2DGS requires ell_opacities")
     out_prefix = (*batch_shape, C, N)
     if B * C * N == 0:
-        if count_only:
-            return jnp.zeros((0,), dtype=jnp.int32)
-        if packed:
-            return (
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((B * C + 1,), dtype=jnp.int32),
-                jnp.zeros((0, 2), dtype=jnp.int32),
-                jnp.zeros((0, 2), dtype=jnp.float32),
-                jnp.zeros((0,), dtype=jnp.float32),
-                jnp.zeros((0, 3, 3), dtype=jnp.float32),
-                jnp.zeros((0, 3), dtype=jnp.float32),
-            )
         base_empty = (
             jnp.zeros((*out_prefix, 2), dtype=jnp.int32),
             jnp.zeros((*out_prefix, 2), dtype=jnp.float32),
@@ -508,88 +326,6 @@ def fully_fused_projection_2dgs_pallas(
     s_f = scales.astype(jnp.float32).reshape(-1)
     vm_f = viewmats.astype(jnp.float32).reshape(-1)
     k_f = Ks.astype(jnp.float32).reshape(-1)
-
-    if packed:
-        if packed_slots is not None:
-            slots, cap = packed_slots
-            slots = jax.lax.stop_gradient(jnp.asarray(slots, dtype=jnp.int32).reshape(-1))
-            if int(slots.shape[0]) != B * C * N:
-                raise ValueError(
-                    f"packed_slots length {int(slots.shape[0])} does not match B*C*N={B * C * N}"
-                )
-            indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
-            nnz = int(cap)
-            padded = True
-        else:
-            vis_u8 = _proj_2dgs_fwd_pallas(
-                jax.lax.stop_gradient(m_f),
-                jax.lax.stop_gradient(q_f),
-                jax.lax.stop_gradient(s_f),
-                jax.lax.stop_gradient(vm_f),
-                k_f,
-                B=B,
-                C=C,
-                N=N,
-                width=int(width),
-                height=int(height),
-                near_plane=float(near_plane),
-                far_plane=float(far_plane),
-                radius_clip=float(radius_clip),
-                packed_mode=1,
-            )
-            slots = jnp.cumsum(vis_u8.astype(jnp.int32), dtype=jnp.int32)
-            if count_only:
-                return slots
-            indptr = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), slots[N - 1 :: N]])
-            if isinstance(slots, jax.core.Tracer):
-                raise ValueError(
-                    "project_2dgs(..., packed=True) has data-dependent output length "
-                    "and cannot be traced under jax.jit/vmap; pass packed=False inside @jax.jit."
-                )
-            nnz = int(slots[-1])
-            padded = False
-        if nnz == 0:
-            return (
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                jnp.zeros((0,), dtype=jnp.int32),
-                indptr,
-                jnp.zeros((0, 2), dtype=jnp.int32),
-                jnp.zeros((0, 2), dtype=jnp.float32),
-                jnp.zeros((0,), dtype=jnp.float32),
-                jnp.zeros((0, 3, 3), dtype=jnp.float32),
-                jnp.zeros((0, 3), dtype=jnp.float32),
-            )
-        b_ids, c_ids, g_ids, rad, m2d, dep, rt, nor = _proj_2dgs_packed_pallas_op(
-            m_f,
-            q_f,
-            s_f,
-            vm_f,
-            k_f,
-            slots,
-            B,
-            C,
-            N,
-            nnz,
-            int(width),
-            int(height),
-            float(near_plane),
-            float(far_plane),
-            float(radius_clip),
-            bool(compute_cam_grad),
-            padded,
-        )
-        return (
-            b_ids,
-            c_ids,
-            g_ids,
-            indptr,
-            rad.reshape(nnz, 2),
-            m2d.reshape(nnz, 2),
-            dep.reshape(nnz),
-            rt.reshape(nnz, 3, 3),
-            nor.reshape(nnz, 3),
-        )
 
     has_ell_opa = ell_opacities is not None
     op_f = (
@@ -647,6 +383,3 @@ def fully_fused_projection_2dgs_pallas(
     if vis_words:
         base_out = (*base_out, out[-1].reshape(*out_prefix[:-1], cdiv(N, 32)))
     return base_out
-
-
-__all__ = ["fully_fused_projection_2dgs_pallas"]

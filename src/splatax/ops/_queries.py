@@ -11,13 +11,12 @@ import jax.numpy as jnp
 from jax import Array
 
 from .._src.backend import use_cute, use_pallas
-from .._src.pure_jax import (
-    accumulate as _accumulate,
+from .._src.pure_jax import sparse as _pure_jax
+from .._src.pure_jax.rasterize import _rasterize_to_indices_in_range, accumulate as _accumulate
+from .._src.pure_jax.rasterize_2dgs import (
+    _rasterize_to_indices_in_range_2dgs,
     accumulate_2dgs as _accumulate_2dgs,
-    sparse as _pure_jax,
 )
-from .._src.pure_jax.rasterize import _rasterize_to_indices_in_range
-from .._src.pure_jax.rasterize_2dgs import _rasterize_to_indices_in_range_2dgs
 from ._tiles import SparseTileIntersections, TileIntersections, _grid
 
 
@@ -64,20 +63,20 @@ def count_contributing(
     sparse = isinstance(tiles, SparseTileIntersections)
     query: Any
     if use_pallas(means2d.dtype) and _tile_size(tiles) <= 16:
-        from .._src.pallas import sparse as pallas
+        from .._src.pallas import _sparse_contrib_dense, _sparse_contrib_sparse
 
         query = (
-            pallas.rasterize_num_contributing_gaussians_sparse_pallas
+            _sparse_contrib_sparse.rasterize_num_contributing_gaussians_sparse_pallas
             if sparse
-            else pallas.rasterize_num_contributing_gaussians_pallas
+            else _sparse_contrib_dense.rasterize_num_contributing_gaussians_pallas
         )
     elif use_cute(means2d.dtype) and _tile_size(tiles) <= 16:
-        from .._src.cute import sparse as cute
+        from .._src.cute import _sparse_contrib
 
         query = (
-            cute.rasterize_num_contributing_gaussians_sparse_cute
+            _sparse_contrib.rasterize_num_contributing_gaussians_sparse_cute
             if sparse
-            else cute.rasterize_num_contributing_gaussians_cute
+            else _sparse_contrib.rasterize_num_contributing_gaussians_cute
         )
     else:
         query = (
@@ -119,20 +118,20 @@ def contributing_gaussians(
     sparse = isinstance(tiles, SparseTileIntersections)
     query: Any
     if use_pallas(means2d.dtype) and _tile_size(tiles) <= 16:
-        from .._src.pallas import sparse as pallas
+        from .._src.pallas import _sparse_contrib_dense, _sparse_contrib_sparse
 
         query = (
-            pallas.rasterize_contributing_gaussian_ids_sparse_pallas
+            _sparse_contrib_sparse.rasterize_contributing_gaussian_ids_sparse_pallas
             if sparse
-            else pallas.rasterize_contributing_gaussian_ids_pallas
+            else _sparse_contrib_dense.rasterize_contributing_gaussian_ids_pallas
         )
     elif use_cute(means2d.dtype) and _tile_size(tiles) <= 16:
-        from .._src.cute import sparse as cute
+        from .._src.cute import _sparse_contrib
 
         query = (
-            cute.rasterize_contributing_gaussian_ids_sparse_cute
+            _sparse_contrib.rasterize_contributing_gaussian_ids_sparse_cute
             if sparse
-            else cute.rasterize_contributing_gaussian_ids_cute
+            else _sparse_contrib.rasterize_contributing_gaussian_ids_cute
         )
     else:
         query = (
@@ -168,20 +167,20 @@ def top_contributing_gaussians(
     sparse = isinstance(tiles, SparseTileIntersections)
     query: Any
     if use_pallas(means2d.dtype) and _tile_size(tiles) <= 16:
-        from .._src.pallas import sparse as pallas
+        from .._src.pallas import _sparse_contrib_dense, _sparse_contrib_sparse
 
         query = (
-            pallas.rasterize_top_contributing_gaussian_ids_sparse_pallas
+            _sparse_contrib_sparse.rasterize_top_contributing_gaussian_ids_sparse_pallas
             if sparse
-            else pallas.rasterize_top_contributing_gaussian_ids_pallas
+            else _sparse_contrib_dense.rasterize_top_contributing_gaussian_ids_pallas
         )
     elif use_cute(means2d.dtype) and _tile_size(tiles) <= 16 and k <= 32:
-        from .._src.cute import sparse as cute
+        from .._src.cute import _sparse_contrib
 
         query = (
-            cute.rasterize_top_contributing_gaussian_ids_sparse_cute
+            _sparse_contrib.rasterize_top_contributing_gaussian_ids_sparse_cute
             if sparse
-            else cute.rasterize_top_contributing_gaussian_ids_cute
+            else _sparse_contrib.rasterize_top_contributing_gaussian_ids_cute
         )
     else:
         query = (
@@ -226,13 +225,7 @@ def contributions_3dgs(
         ``(..., C, N)`` arrays, that of the pixel, ``row * width + column``, and that of the image.
     """
     return _contributions(
-        _rasterize_to_indices_in_range,
-        "rasterize_to_indices_in_range",
-        (means2d, conics, opacities),
-        tiles,
-        transmittances,
-        start,
-        stop,
+        (means2d, conics, opacities), tiles, transmittances, start, stop, flat=False
     )
 
 
@@ -261,38 +254,41 @@ def contributions_2dgs(
         ``int32`` indices of the Gaussian, the pixel and the image of each contribution, ``(M,)``.
     """
     return _contributions(
-        _rasterize_to_indices_in_range_2dgs,
-        "rasterize_to_indices_in_range_2dgs",
-        (means2d, ray_transforms, opacities),
-        tiles,
-        transmittances,
-        start,
-        stop,
+        (means2d, ray_transforms, opacities), tiles, transmittances, start, stop, flat=True
     )
 
 
 def _contributions(
-    pure_jax: Any,
-    name: str,
     gaussians: tuple[Array, Array, Array],
     tiles: TileIntersections,
     transmittances: Array,
     start: int,
     stop: int,
+    *,
+    flat: bool,
 ) -> tuple[Array, Array, Array]:
     if start < 0:
         raise ValueError(f"start must not be negative, got {start}")
     means2d, shapes, opacities = map(jnp.asarray, gaussians)
-    query = pure_jax
-    if tiles.tile_size <= 16:
-        if use_pallas(means2d.dtype):
-            from .._src.pallas import sparse as pallas
+    query: Any
+    if use_pallas(means2d.dtype) and tiles.tile_size <= 16:
+        from .._src.pallas import _sparse_indices as pallas
 
-            query = getattr(pallas, f"{name}_pallas")
-        elif use_cute(means2d.dtype):
-            from .._src.cute import sparse as cute
+        query = (
+            pallas.rasterize_to_indices_in_range_2dgs_pallas
+            if flat
+            else pallas.rasterize_to_indices_in_range_pallas
+        )
+    elif use_cute(means2d.dtype) and tiles.tile_size <= 16:
+        from .._src.cute import _sparse_indices as cute
 
-            query = getattr(cute, f"{name}_cute")
+        query = (
+            cute.rasterize_to_indices_in_range_2dgs_cute
+            if flat
+            else cute.rasterize_to_indices_in_range_cute
+        )
+    else:
+        query = _rasterize_to_indices_in_range_2dgs if flat else _rasterize_to_indices_in_range
     return query(
         start,
         stop,

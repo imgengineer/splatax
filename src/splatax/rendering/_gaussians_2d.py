@@ -166,11 +166,9 @@ def project_2d(
         Ks,
         width,
         height,
-        eps2d=config.eps2d,
         near_plane=config.near,
         far_plane=config.far,
         radius_clip=config.radius_clip,
-        packed=False,
         _compute_cam_grad=options.camera_grad,
         _ell_opacities=(opacities if raw_activations else jax.lax.stop_gradient(opacities))
         if fuse_ellipses

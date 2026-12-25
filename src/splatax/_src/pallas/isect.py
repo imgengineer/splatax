@@ -24,48 +24,27 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import ALPHA_THRESHOLD, bits_for_count
 from ..kernel_utils import _accutile_tsm1, _bucket_pairs, _check_isects, _isect_end_offsets
-from ._conics import (
-    _mlir_eval_2dgs_ell_conic as _mlir_eval_2dgs_ell_conic,
-    _mlir_store_2dgs_ell_conic as _mlir_store_2dgs_ell_conic,
-    conics_from_2dgs_pallas as conics_from_2dgs_pallas,
-    conics_from_3dgut_pinhole_pallas as conics_from_3dgut_pinhole_pallas,
-)
 from ._isect_accutile import (
-    _EMIT_WCAP as _EMIT_WCAP,
-    _mlir_aabb_tile_bounds as _mlir_aabb_tile_bounds,
-    _mlir_accutile_chord as _mlir_accutile_chord,
-    _mlir_accutile_count_2dgs as _mlir_accutile_count_2dgs,
-    _mlir_accutile_count_3dgs as _mlir_accutile_count_3dgs,
-    _mlir_accutile_setup as _mlir_accutile_setup,
-    _mlir_accutile_span_bounds as _mlir_accutile_span_bounds,
-    _mlir_decode_inline_count as _mlir_decode_inline_count,
-    _mlir_lp_disk_setup as _mlir_lp_disk_setup,
-    _mlir_lp_disk_span as _mlir_lp_disk_span,
-    _mlir_union_spans as _mlir_union_spans,
+    _mlir_aabb_tile_bounds,
+    _mlir_accutile_chord,
+    _mlir_accutile_count_3dgs,
+    _mlir_accutile_setup,
+    _mlir_accutile_span_bounds,
+    _mlir_lp_disk_setup,
+    _mlir_lp_disk_span,
+    _mlir_union_spans,
 )
 from ._isect_compact import (
-    _compact_vis_depth_pallas as _compact_vis_depth_pallas,
-    _fill_tail_pallas as _fill_tail_pallas,
-    _gather_scan_counts_pallas as _gather_scan_counts_pallas,
+    _compact_vis_depth_pallas,
+    _fill_tail_pallas,
+    _gather_scan_counts_pallas,
 )
-from ._isect_emit import _emit_tiles_pallas as _emit_tiles_pallas
+from ._isect_emit import _emit_tiles_pallas
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_WO
-from ._pair_sort_onesweep import (
-    _radix_sort_pairs_onesweep_pallas as _radix_sort_pairs_onesweep_pallas,
-)
-from ._pair_sort_scan import (
-    _digit_plan as _digit_plan,
-    _mlir_dual_exclusive_scan_256 as _mlir_dual_exclusive_scan_256,
-    _mlir_dual_exclusive_scan_256_u32 as _mlir_dual_exclusive_scan_256_u32,
-    _mlir_exclusive_scan_256 as _mlir_exclusive_scan_256,
-    _mlir_warp_scan_inc as _mlir_warp_scan_inc,
-    _scan_block_sums_pallas as _scan_block_sums_pallas,
-    _warp_sum_i32 as _warp_sum_i32,
-)
 from ._ptx import _ptx_ld_global_v2_f32, _ptx_ld_global_v4_f32
 from ._rasterize_3dgs_aux import DetPerm
-from .pair_sort import _radix_sort_pairs_pallas as _radix_sort_pairs_pallas
+from .pair_sort import _radix_sort_pairs_pallas
 
 _COMPACT_DEPTH_MIN = 1_000_000
 
@@ -80,7 +59,6 @@ def should_use_inline_meta_3dgs(
     tile_height: int,
     *,
     sort: bool = True,
-    packed: bool = False,
     x64: bool = False,
     use_accutile: bool = True,
     has_lp: bool = False,
@@ -97,22 +75,20 @@ def should_use_inline_meta_3dgs(
         return_compact_vis
         and is_padded_call
         and use_depth_first
-        and (not packed)
-        and (not return_det_perm)
-        and (not x64)
+        and not return_det_perm
+        and not x64
     )
     eff_coalesced = (not use_accutile) if coalesced_emit is None else bool(coalesced_emit)
     compact_thresh = _COMPACT_VIS_IDS_MIN if want_compact_emit else _COMPACT_DEPTH_MIN
     del has_lp  # Both 3DGS and 2DGS (with low-pass disk union) support 3x3 inline bitmasks.
     return (
         use_accutile
-        and (not packed)
-        and (not x64)
+        and not x64
         and n_imgs_total == 1
         and num_tile_keys <= 65534
         and use_depth_first
         and n_entries >= compact_thresh
-        and (not eff_coalesced)
+        and not eff_coalesced
     )
 
 
@@ -682,9 +658,6 @@ def isect_tiles_pallas(
     tile_width: int,
     tile_height: int,
     sort: bool = True,
-    packed: bool = False,
-    n_images: int | None = None,
-    image_ids: Array | None = None,
     conics: Array | None = None,
     opacities: Array | None = None,
     *,
@@ -707,7 +680,7 @@ def isect_tiles_pallas(
     The pairs are emitted Gaussian-major in depth order before the stable sort by tile, so
     sorting the pre-sort index as the payload gives the layout at the cost of one gather.
 
-    ``return_compact_vis=True`` (when eligible: compacted depth-first sort, unpacked, non-x64,
+    ``return_compact_vis=True`` (when eligible: compacted depth-first sort, non-x64,
     padded arena, and ``return_det_perm=False``) emits monotonically ascending compact visible
     indices in ``[0, vis_count)`` directly into ``flatten_ids`` and appends ``(vis_ids, vis_count)``
     (or ``None`` if compaction was not activated).
@@ -740,12 +713,8 @@ def isect_tiles_pallas(
             return _out((*res_empty, jnp.zeros((1,), dtype=jnp.int32)))
         return _out(res_empty)
 
-    n_gauss_per_img = 1 if packed else int(depths.shape[-1])
-    n_imgs_total = (
-        int(n_images)
-        if (packed and n_images is not None)
-        else (1 if packed else max(n_entries // max(n_gauss_per_img, 1), 1))
-    )
+    n_gauss_per_img = int(depths.shape[-1])
+    n_imgs_total = max(n_entries // max(n_gauss_per_img, 1), 1)
     use_aos_geom = bool(packed_aos is not None and ell_means2d is None)
     use_accutile = (conics is not None and opacities is not None) or use_aos_geom
     tile_n_bits = bits_for_count(tile_width * tile_height)
@@ -768,11 +737,6 @@ def isect_tiles_pallas(
         )
     rad_1d = radii.astype(jnp.int32).reshape(-1)
     dep_1d = depths.astype(jnp.float32).reshape(-1)
-    img_1d = (
-        image_ids.astype(jnp.int32).reshape(-1)
-        if (packed and image_ids is not None)
-        else jnp.zeros((1,), jnp.int32)
-    )
 
     ell_m2d_1d = (
         ell_means2d.astype(jnp.float32).reshape(-1)
@@ -785,9 +749,8 @@ def isect_tiles_pallas(
         return_compact_vis
         and is_padded_call
         and use_depth_first
-        and (not packed)
-        and (not return_det_perm)
-        and (not x64)
+        and not return_det_perm
+        and not x64
     )
     eff_coalesced = (not use_accutile) if coalesced_emit is None else bool(coalesced_emit)
     compact_thresh = _COMPACT_VIS_IDS_MIN if want_compact_emit else _COMPACT_DEPTH_MIN
@@ -798,7 +761,6 @@ def isect_tiles_pallas(
         tile_width,
         tile_height,
         sort=sort,
-        packed=packed,
         x64=x64,
         use_accutile=use_accutile,
         has_lp=has_lp,
@@ -955,13 +917,11 @@ def isect_tiles_pallas(
         rad_1d,
         con_1d,
         opa_1d,
-        img_1d,
         order,
         counts_ord,
         end_offsets_ord,
         n_entries=n_entries,
         n_gauss_per_img=n_gauss_per_img,
-        packed=packed,
         ordered=use_depth_first,
         tile_size=tile_size,
         tile_width=tile_width,
@@ -1077,11 +1037,3 @@ def isect_tiles_pallas(
     if return_pair_count:
         return _out((*base, clamped_pair_count.reshape(1)), det_perm, compact_vis)
     return _out(base, det_perm, compact_vis)
-
-
-__all__ = [
-    "conics_from_2dgs_pallas",
-    "conics_from_3dgut_pinhole_pallas",
-    "isect_offset_encode_pallas",
-    "isect_tiles_pallas",
-]

@@ -13,8 +13,8 @@ from cutlass.memory import SmemAllocator
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, MIN_ONE_MINUS_ALPHA
 from ._common import _NEG_HALF_LOG2E, _red_add_gpu, _warp_sum, _zero_vec4
 from ._rasterize_eval3d_bwd_fused import (
-    _backward_eval3d_fused_kernel as _backward_eval3d_fused_kernel,
-    _flush_pinhole_cam_grad_warp as _flush_pinhole_cam_grad_warp,
+    _backward_eval3d_fused_kernel,
+    _flush_pinhole_cam_grad_warp,
 )
 
 

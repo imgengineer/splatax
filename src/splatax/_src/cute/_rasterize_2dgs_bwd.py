@@ -12,7 +12,7 @@ from cutlass.memory import SmemAllocator
 
 from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, MAX_ALPHA, MIN_ONE_MINUS_ALPHA
 from ._common import _NEG_LOG2E, _red_add_gpu, _warp_sum, _zero_vec4
-from ._rasterize_2dgs_bwd_fused import _backward_2dgs_fused_kernel as _backward_2dgs_fused_kernel
+from ._rasterize_2dgs_bwd_fused import _backward_2dgs_fused_kernel
 from ._rasterize_2dgs_fwd import _BWD_SPLIT_STRIDE_2DGS
 
 

@@ -77,7 +77,6 @@ def _emit_tiles_accutile_small_kernel(
     conics: cute.Tensor,
     opacities: cute.Tensor,
     ell_means2d: cute.Tensor,
-    img_ids: cute.Tensor,
     order: cute.Tensor,
     counts_ord: cute.Tensor,
     end_offsets_ord: cute.Tensor,
@@ -89,7 +88,6 @@ def _emit_tiles_accutile_small_kernel(
     big_count: cute.Tensor,
     n_entries: int,
     n_gauss_per_img: int,
-    packed: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
     tile_size: int,
     tile_width: int,
@@ -126,11 +124,7 @@ def _emit_tiles_accutile_small_kernel(
         if cnt > 0 and cnt < _SPLIT_BIG_LARGE_MIN:
             fid_val = order[j] if cutlass.const_expr(ordered) else j
             i_val = vis_ids[fid_val] if cutlass.const_expr(has_compact_vis) else fid_val
-            img_id = (
-                cutlass.Int32(img_ids[i_val])
-                if cutlass.const_expr(packed)
-                else (i_val // n_gauss_per_img)
-            )
+            img_id = i_val // n_gauss_per_img
             mx_s = means2d[i_val * 2]
             my_s = means2d[i_val * 2 + 1]
             rx_s = radii[i_val * 2] if cutlass.const_expr(has_ell) else cutlass.Int32(0)
@@ -188,7 +182,6 @@ def _emit_tiles_accutile_big_kernel(
     conics: cute.Tensor,
     opacities: cute.Tensor,
     ell_means2d: cute.Tensor,
-    img_ids: cute.Tensor,
     order: cute.Tensor,
     counts_ord: cute.Tensor,
     end_offsets_ord: cute.Tensor,
@@ -198,7 +191,6 @@ def _emit_tiles_accutile_big_kernel(
     out_tile_keys: cute.Tensor,
     out_fids: cute.Tensor,
     n_gauss_per_img: int,
-    packed: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
     tile_size: int,
     tile_width: int,
@@ -232,11 +224,7 @@ def _emit_tiles_accutile_big_kernel(
         if off_l < max_pairs:
             fid_l = order[j_v] if cutlass.const_expr(ordered) else j_v
             i_l = vis_ids[fid_l] if cutlass.const_expr(has_compact_vis) else fid_l
-            img_l = (
-                cutlass.Int32(img_ids[i_l])
-                if cutlass.const_expr(packed)
-                else (i_l // n_gauss_per_img)
-            )
+            img_l = i_l // n_gauss_per_img
             prefix_l = cutlass.Uint32(img_l) << cutlass.Uint32(tile_n_bits)
             mx = means2d[i_l * 2]
             my = means2d[i_l * 2 + 1]
@@ -397,7 +385,6 @@ def launch_emit_tiles_split(
     conics: cute.Tensor,
     opacities: cute.Tensor,
     ell_means2d: cute.Tensor,
-    img_ids: cute.Tensor,
     order: cute.Tensor,
     counts_ord: cute.Tensor,
     end_offsets_ord: cute.Tensor,
@@ -410,7 +397,6 @@ def launch_emit_tiles_split(
     *,
     n_entries: int,
     n_gauss_per_img: int,
-    packed: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
     tile_size: int,
     tile_width: int,
@@ -434,7 +420,6 @@ def launch_emit_tiles_split(
         conics,
         opacities,
         ell_means2d,
-        img_ids,
         order,
         counts_ord,
         end_offsets_ord,
@@ -446,7 +431,6 @@ def launch_emit_tiles_split(
         big_count,
         n_entries,
         n_gauss_per_img,
-        packed,
         ordered,
         tile_size,
         tile_width,
@@ -468,7 +452,6 @@ def launch_emit_tiles_split(
         conics,
         opacities,
         ell_means2d,
-        img_ids,
         order,
         counts_ord,
         end_offsets_ord,
@@ -478,7 +461,6 @@ def launch_emit_tiles_split(
         out_tile_keys,
         out_fids,
         n_gauss_per_img,
-        packed,
         ordered,
         tile_size,
         tile_width,

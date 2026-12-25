@@ -64,10 +64,6 @@ def _isect_tiles(
     tile_width: int,
     tile_height: int,
     sort: bool = True,
-    packed: bool = False,
-    n_images: int | None = None,
-    image_ids: Array | None = None,
-    gaussian_ids: Array | None = None,
     conics: Array | None = None,
     opacities: Array | None = None,
     *,
@@ -86,22 +82,13 @@ def _isect_tiles(
         required = jnp.asarray(required, dtype=jnp.int32)
         return (*res, required, required > capacity)
 
-    if packed:
-        if n_images is None or image_ids is None or gaussian_ids is None:
-            raise ValueError("packed=True requires n_images, image_ids, and gaussian_ids")
-        m_entries = int(depths.shape[0])
-        m2d = jnp.asarray(means2d, dtype=jnp.float32).reshape(m_entries, 2)
-        rad = jnp.asarray(radii, dtype=jnp.int32).reshape(m_entries, 2)
-        dep = jnp.asarray(depths, dtype=jnp.float32).reshape(m_entries)
-        img_ids = jnp.asarray(image_ids, dtype=jnp.uint32).reshape(m_entries)
-    else:
-        n_gauss = int(depths.shape[-1])
-        n_imgs = int(math.prod(depths.shape[:-1])) if depths.ndim > 1 else 1
-        m_entries = n_imgs * n_gauss
-        m2d = jnp.asarray(means2d, dtype=jnp.float32).reshape(m_entries, 2)
-        rad = jnp.asarray(radii, dtype=jnp.int32).reshape(m_entries, 2)
-        dep = jnp.asarray(depths, dtype=jnp.float32).reshape(m_entries)
-        img_ids = jnp.repeat(jnp.arange(n_imgs, dtype=jnp.uint32), n_gauss)
+    n_gauss = int(depths.shape[-1])
+    n_imgs = int(math.prod(depths.shape[:-1])) if depths.ndim > 1 else 1
+    m_entries = n_imgs * n_gauss
+    m2d = jnp.asarray(means2d, dtype=jnp.float32).reshape(m_entries, 2)
+    rad = jnp.asarray(radii, dtype=jnp.int32).reshape(m_entries, 2)
+    dep = jnp.asarray(depths, dtype=jnp.float32).reshape(m_entries)
+    img_ids = jnp.repeat(jnp.arange(n_imgs, dtype=jnp.uint32), n_gauss)
 
     if m_entries == 0:
         return _done(
@@ -349,7 +336,6 @@ def _isect_tiles_sparse(
     tile_size: int,
     tile_width: int,
     tile_height: int,
-    image_ids: Array | None = None,
     *,
     max_isects: int | None = None,
 ) -> tuple[Array, Array]:
@@ -374,7 +360,7 @@ def _isect_tiles_sparse(
     end = jnp.clip(jnp.ceil((m2d + rad) / tile_size).astype(jnp.int32), 0, size)
     end = jnp.where(jnp.all(rad > 0, axis=-1, keepdims=True), jnp.maximum(start, end), start)
     (x0, y0), (x1, y1) = start.T, end.T
-    img = order // (m_entries // n_images) if image_ids is None else jnp.asarray(image_ids)[order]
+    img = order // (m_entries // n_images)
 
     # Active tiles left of column x in row y, and left of column x above row y
     n_tiles = n_images * tile_height * tile_width

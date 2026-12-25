@@ -15,39 +15,17 @@ from jax import Array
 from ..constants import bits_for_count
 from ..kernel_utils import _accutile_tsm1, _bucket_pairs, _check_isects, _isect_end_offsets
 from ._isect_accutile import (
-    _EMIT_THREADS as _EMIT_THREADS,
-    _EMIT_WARPS as _EMIT_WARPS,
-    _EMIT_WCAP as _EMIT_WCAP,
-    _SPLIT_BIG_LARGE_MIN as _SPLIT_BIG_LARGE_MIN,
-    _SPLIT_BIG_MIN_ENTRIES as _SPLIT_BIG_MIN_ENTRIES,
-    _SPLIT_BIG_MIN_PAIRS as _SPLIT_BIG_MIN_PAIRS,
-    _accutile_chord as _accutile_chord,
-    _accutile_disc as _accutile_disc,
-    _accutile_ext_process as _accutile_ext_process,
-    _accutile_ext_setup as _accutile_ext_setup,
-    _accutile_ext_strip_spans as _accutile_ext_strip_spans,
-    _accutile_process as _accutile_process,
-    _accutile_span_bounds as _accutile_span_bounds,
-    _count_tiles_kernel as _count_tiles_kernel,
-    _load_geom_3dgs as _load_geom_3dgs,
-    _store_tile_key as _store_tile_key,
-    _union_spans as _union_spans,
-    launch_count_tiles as launch_count_tiles,
+    _SPLIT_BIG_LARGE_MIN,
+    _SPLIT_BIG_MIN_ENTRIES,
+    _SPLIT_BIG_MIN_PAIRS,
+    launch_count_tiles,
 )
 from ._isect_emit_split import (
-    _emit_tiles_accutile_big_kernel as _emit_tiles_accutile_big_kernel,
-    _emit_tiles_accutile_small_kernel as _emit_tiles_accutile_small_kernel,
-    _isect_offset_encode_kernel as _isect_offset_encode_kernel,
-    _zero_u32_one_kernel as _zero_u32_one_kernel,
-    launch_emit_tiles_split as launch_emit_tiles_split,
-    launch_isect_offset_encode as launch_isect_offset_encode,
+    launch_emit_tiles_split,
+    launch_isect_offset_encode,
 )
 from ._isect_kernels import (
-    _emit_one_coop as _emit_one_coop,
-    _emit_one_to_buf as _emit_one_to_buf,
-    _emit_tiles_accutile_kernel as _emit_tiles_accutile_kernel,
-    _emit_tiles_kernel as _emit_tiles_kernel,
-    launch_emit_tiles as launch_emit_tiles,
+    launch_emit_tiles,
 )
 from .pair_sort import compact_sort_scan_by_depth, sort_pairs_by_tile
 
@@ -94,7 +72,6 @@ def _get_count_call(
 def _get_emit_split_call(
     n_entries: int,
     n_gauss_per_img: int,
-    packed: bool,
     ordered: bool,
     tile_size: int,
     tile_width: int,
@@ -126,7 +103,6 @@ def _get_emit_split_call(
         vmap_method="sequential",
         n_entries=n_entries,
         n_gauss_per_img=n_gauss_per_img,
-        packed=packed,
         ordered=ordered,
         tile_size=tile_size,
         tile_width=tile_width,
@@ -149,7 +125,6 @@ def _get_emit_split_call(
 def _get_emit_call(
     n_entries: int,
     n_gauss_per_img: int,
-    packed: bool,
     ordered: bool,
     tile_size: int,
     tile_width: int,
@@ -181,7 +156,6 @@ def _get_emit_call(
         vmap_method="sequential",
         n_entries=n_entries,
         n_gauss_per_img=n_gauss_per_img,
-        packed=packed,
         ordered=ordered,
         tile_size=tile_size,
         tile_width=tile_width,
@@ -272,7 +246,6 @@ def should_use_inline_meta_3dgs_cute(
     tile_height: int,
     *,
     sort: bool = True,
-    packed: bool = False,
     x64: bool = False,
     use_accutile: bool = True,
     has_ell: bool = False,
@@ -286,15 +259,14 @@ def should_use_inline_meta_3dgs_cute(
     eff_coalesced = (not use_accutile) if coalesced_emit is None else bool(coalesced_emit)
     return (
         use_accutile
-        and (not has_ell)
-        and (not has_lp)
-        and (not packed)
-        and (not x64)
+        and not has_ell
+        and not has_lp
+        and not x64
         and n_imgs_total == 1
         and num_tile_keys <= 65534
         and use_radix
         and n_entries >= _COMPACT_VIS_IDS_MIN
-        and (not eff_coalesced)
+        and not eff_coalesced
     )
 
 
@@ -306,9 +278,6 @@ def isect_tiles_cute(
     tile_width: int,
     tile_height: int,
     sort: bool = True,
-    packed: bool = False,
-    n_images: int | None = None,
-    image_ids: Array | None = None,
     conics: Array | None = None,
     opacities: Array | None = None,
     *,
@@ -346,11 +315,8 @@ def isect_tiles_cute(
         if return_pair_count:
             return _out((*res_empty, jnp.zeros((1,), dtype=jnp.int32)), None)
         return _out(res_empty, None)
-    if packed:
-        if n_images is None or image_ids is None:
-            raise ValueError("packed=True requires n_images and image_ids")
-    n_gauss_per_img = 1 if packed else int(depths.shape[-1])
-    n_imgs_total = int(n_images) if packed else max(n_entries // max(n_gauss_per_img, 1), 1)
+    n_gauss_per_img = int(depths.shape[-1])
+    n_imgs_total = max(n_entries // max(n_gauss_per_img, 1), 1)
     has_lp_raw = lp_filter_inv_sq is not None and lp_filter_inv_sq > 0.0
     use_aos_geom = bool(packed_aos is not None and ell_means2d is None and not has_lp_raw)
     use_accutile = (conics is not None and opacities is not None) or use_aos_geom
@@ -382,11 +348,6 @@ def isect_tiles_cute(
         if (has_ell and ell_means2d is not None)
         else jnp.zeros((1,), jnp.float32)
     )
-    img_1d = (
-        image_ids.astype(jnp.int32).reshape(-1)
-        if (packed and image_ids is not None)
-        else jnp.zeros((1,), jnp.int32)
-    )
 
     use_radix = sort and num_tile_keys <= (1 << 24)
     eff_coalesced = (not use_accutile) if coalesced_emit is None else bool(coalesced_emit)
@@ -396,7 +357,6 @@ def isect_tiles_cute(
         tile_width,
         tile_height,
         sort=sort,
-        packed=packed,
         x64=x64,
         use_accutile=use_accutile,
         has_ell=has_ell,
@@ -440,9 +400,7 @@ def isect_tiles_cute(
     # For smaller/transient densification buckets, precompiled XLA/CUB avoids
     # ~650 ms of per-bucket CuTe compilation overhead.
     is_padded_call = max_isects is not None or isinstance(depths, jax.core.Tracer)
-    want_compact_emit = (
-        return_compact_vis and is_padded_call and use_radix and (not packed) and (not x64)
-    )
+    want_compact_emit = return_compact_vis and is_padded_call and use_radix and not x64
     emit_vis_ids: Array | None = None
     if use_radix and n_entries >= _COMPACT_VIS_IDS_MIN:
         if want_compact_emit:
@@ -546,7 +504,6 @@ def isect_tiles_cute(
         emit_call = _get_emit_split_call(
             n_entries,
             n_gauss_per_img,
-            packed,
             use_radix,
             tile_size,
             tile_width,
@@ -568,7 +525,6 @@ def isect_tiles_cute(
             con_1d,
             opa_1d,
             ell_1d,
-            img_1d,
             order,
             counts_ord,
             end_offsets_ord,
@@ -579,7 +535,6 @@ def isect_tiles_cute(
         emit_call = _get_emit_call(
             n_entries,
             n_gauss_per_img,
-            packed,
             use_radix,
             tile_size,
             tile_width,
@@ -603,7 +558,6 @@ def isect_tiles_cute(
             con_1d,
             opa_1d,
             ell_1d,
-            img_1d,
             order,
             counts_ord,
             end_offsets_ord,
@@ -665,6 +619,3 @@ def isect_tiles_cute(
     if return_pair_count:
         return _out((*base, clamped_pair_count.reshape(1)), compact_vis)
     return _out(base, compact_vis)
-
-
-__all__ = ["isect_offset_encode_cute", "isect_tiles_cute", "should_use_inline_meta_3dgs_cute"]

@@ -18,10 +18,9 @@ from ..numerics import (
     _normalize_backgrounds,
     _normalize_tile_masks,
     _quat_to_rotmat,
-    _safe_normalize,
+    safe_normalize,
 )
 from ..vma import vary_like, vary_outputs, vma_bwd, vma_fwd
-from .rasterize import _composite_weights
 
 
 def _eval3d_rays(cameras: Cameras) -> tuple[Array, Array, Array]:
@@ -35,7 +34,7 @@ def _eval3d_rays(cameras: Cameras) -> tuple[Array, Array, Array]:
             jnp.asarray(cameras.rays, dtype=dtype), (*batch_c, image_height, image_width, 6)
         ).reshape(n_imgs, image_height, image_width, 6)
         ray_o = r[..., :3]
-        ray_d = _safe_normalize(r[..., 3:6])
+        ray_d = safe_normalize(r[..., 3:6])
         return ray_o, ray_d, jnp.ones((n_imgs, image_height, image_width), dtype=jnp.bool_)
 
     ys = jnp.arange(image_height, dtype=dtype)
@@ -84,7 +83,7 @@ def _eval3d_splat_response(
     p = jax.lax.Precision.HIGHEST
     gro = jnp.einsum("...ji,...j->...i", rot, delta, precision=p) * inv_s
     grd_raw = jnp.einsum("...ji,...j->...i", rot, ray_d, precision=p) * inv_s
-    grd = _safe_normalize(grd_raw)
+    grd = safe_normalize(grd_raw)
 
     t_hit = -jnp.sum(grd * gro, axis=-1)
     cross_g = jnp.cross(grd, gro, axis=-1)
@@ -99,7 +98,7 @@ def _eval3d_splat_response(
     # World-space canonical normal = 3rd column of R(q), flipped to face incoming ray
     n = rot[..., :, 2]
     n = jnp.where(jnp.sum(n * ray_d, axis=-1, keepdims=True) > 0.0, -n, n)
-    n = _safe_normalize(n)
+    n = safe_normalize(n)
     return alpha, hit_dist, n, valid
 
 
@@ -455,61 +454,4 @@ def _rasterize_to_pixels_eval3d_extra(
         last_local.reshape(*out_shape) if return_last_ids else None,
         cnt.reshape(*out_shape) if return_sample_counts else None,
         norm.reshape(*out_shape, 3) if return_normals else None,
-    )
-
-
-def accumulate_eval3d(
-    means: Array,
-    quats: Array,
-    scales: Array,
-    opacities: Array,
-    colors: Array,
-    rays: Array,
-    gaussian_ids: Array,
-    pixel_ids: Array,
-    image_ids: Array,
-    image_width: int,
-    image_height: int,
-) -> tuple[Array, Array]:
-    """Differentiable Eval3D accumulation over explicit (gaussian, pixel, image) lists."""
-    out_shape = (*colors.shape[:-2], image_height, image_width)
-    n_imgs = math.prod(colors.shape[:-2])
-    D = colors.shape[-1]
-    dtype = colors.dtype
-    N = means.shape[-2]
-    m_flat = means.reshape(-1, 3)
-    q_flat = quats.reshape(-1, 4)
-    s_flat = scales.reshape(-1, 3)
-    opa_flat = opacities.reshape(-1)
-    col_flat = colors.reshape(-1, D)
-    rays_flat = rays.reshape(n_imgs, image_height * image_width, 6)
-
-    if gaussian_ids.shape[0] == 0:
-        return (
-            jnp.zeros((*out_shape, D), dtype=dtype),
-            jnp.zeros((*out_shape, 1), dtype=dtype),
-        )
-
-    # The images of one scene share its Gaussians.
-    scene_ids = image_ids // (n_imgs // math.prod(means.shape[:-2]))
-    g_local = scene_ids * N + gaussian_ids % N
-    ro = rays_flat[image_ids, pixel_ids, :3]
-    rd = _safe_normalize(rays_flat[image_ids, pixel_ids, 3:6])
-    alphas, _, _, valid = _eval3d_splat_response(
-        m_flat[g_local], q_flat[g_local], s_flat[g_local], opa_flat[gaussian_ids], ro, rd
-    )
-    alphas = jnp.where(valid, alphas, 0.0)
-
-    flat_pix = image_ids * (image_height * image_width) + pixel_ids
-    order = jnp.argsort(flat_pix, stable=True)
-    spix = flat_pix[order]
-    sg = gaussian_ids[order]
-    weights = _composite_weights(alphas[order], spix)
-
-    total_pix = math.prod(out_shape)
-    out_rgb = jnp.zeros((total_pix, D), dtype=dtype).at[spix].add(weights[:, None] * col_flat[sg])
-    out_alpha = jnp.zeros((total_pix,), dtype=dtype).at[spix].add(weights)
-    return (
-        out_rgb.reshape(*out_shape, D),
-        out_alpha.reshape(*out_shape, 1),
     )

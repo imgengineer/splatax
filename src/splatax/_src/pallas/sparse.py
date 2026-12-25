@@ -15,38 +15,11 @@ from jax import Array
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._sparse_common import (
-    _NEG_LOG2E as _NEG_LOG2E,
-    _mlir_decode_active_tile_pits as _mlir_decode_active_tile_pits,
-    _tpm_to_u32 as _tpm_to_u32,
-)
-from ._sparse_contrib_dense import (
-    _contrib_dense_pallas as _contrib_dense_pallas,
-    _mlir_contrib_epilogue as _mlir_contrib_epilogue,
-    _mlir_contrib_inner_step as _mlir_contrib_inner_step,
-    rasterize_contributing_gaussian_ids_pallas as rasterize_contributing_gaussian_ids_pallas,
-    rasterize_num_contributing_gaussians_pallas as rasterize_num_contributing_gaussians_pallas,
-    rasterize_top_contributing_gaussian_ids_pallas as rasterize_top_contributing_gaussian_ids_pallas,
-)
-from ._sparse_contrib_sparse import (
-    _contrib_sparse_pallas as _contrib_sparse_pallas,
-    rasterize_contributing_gaussian_ids_sparse_pallas as rasterize_contributing_gaussian_ids_sparse_pallas,
-    rasterize_num_contributing_gaussians_sparse_pallas as rasterize_num_contributing_gaussians_sparse_pallas,
-    rasterize_top_contributing_gaussian_ids_sparse_pallas as rasterize_top_contributing_gaussian_ids_sparse_pallas,
-)
-from ._sparse_indices import (
-    _indices_in_range_pass_pallas as _indices_in_range_pass_pallas,
-    _rasterize_to_indices_in_range_pallas_impl as _rasterize_to_indices_in_range_pallas_impl,
-    rasterize_to_indices_in_range_2dgs_pallas as rasterize_to_indices_in_range_2dgs_pallas,
-    rasterize_to_indices_in_range_pallas as rasterize_to_indices_in_range_pallas,
-)
-from ._sparse_isect import (
-    _isect_sparse_count_pallas as _isect_sparse_count_pallas,
-    _isect_sparse_emit_pallas as _isect_sparse_emit_pallas,
-    isect_tiles_sparse_pallas as isect_tiles_sparse_pallas,
+    _tpm_to_u32,
 )
 from ._sparse_rast_kernels import (
-    _sparse_rast_bwd_pallas as _sparse_rast_bwd_pallas,
-    _sparse_rast_fwd_pallas as _sparse_rast_fwd_pallas,
+    _sparse_rast_bwd_pallas,
+    _sparse_rast_fwd_pallas,
 )
 
 
@@ -355,17 +328,3 @@ def rasterize_to_pixels_sparse_pallas(
         has_mask,
         n_words_u32,
     )
-
-
-__all__ = [
-    "isect_tiles_sparse_pallas",
-    "rasterize_contributing_gaussian_ids_pallas",
-    "rasterize_contributing_gaussian_ids_sparse_pallas",
-    "rasterize_num_contributing_gaussians_pallas",
-    "rasterize_num_contributing_gaussians_sparse_pallas",
-    "rasterize_to_indices_in_range_2dgs_pallas",
-    "rasterize_to_indices_in_range_pallas",
-    "rasterize_to_pixels_sparse_pallas",
-    "rasterize_top_contributing_gaussian_ids_pallas",
-    "rasterize_top_contributing_gaussian_ids_sparse_pallas",
-]

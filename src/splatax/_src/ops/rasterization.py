@@ -32,7 +32,6 @@ def rasterize_3dgs(
     flatten_ids: Array,
     backgrounds: Array | None = None,
     masks: Array | None = None,
-    packed: bool = False,
     absgrad: bool = False,
     *,
     absgrad_carrier: Array | None = None,
@@ -56,12 +55,11 @@ def rasterize_3dgs(
     boolean arguments are static.
 
     Args:
-        means2d: Projected means in pixels, ``(..., C, N, 2)``, or ``(nnz, 2)`` for packed
-            inputs.
+        means2d: Projected means in pixels, ``(..., C, N, 2)``.
         conics: Upper triangles ``(xx, xy, yy)`` of the inverse 2D covariances,
-            ``(..., C, N, 3)`` or ``(nnz, 3)``.
-        colors: Colors or features with ``D`` channels, ``(..., C, N, D)`` or ``(nnz, D)``.
-        opacities: Opacities, ``(..., C, N)`` or ``(nnz,)``.
+            ``(..., C, N, 3)``.
+        colors: Colors or features with ``D`` channels, ``(..., C, N, D)``.
+        opacities: Opacities, ``(..., C, N)``.
         image_width: Image width in pixels.
         image_height: Image height in pixels.
         tile_size: Tile edge length in pixels.
@@ -74,8 +72,6 @@ def rasterize_3dgs(
             transmittance; ``None`` means zero.
         masks: Optional boolean tile mask, ``(..., C, tile_height, tile_width)``; pixels of
             masked-out tiles receive only the background and zero alpha.
-        packed: Accepted for API compatibility; it has no effect, since ``flatten_ids`` index
-            the flattened inputs of either layout.
         absgrad: When ``True`` and ``absgrad_carrier`` is given, the backward pass also
             accumulates absolute ``means2d`` gradients; without a carrier it has no effect.
         absgrad_carrier: Optional array with the shape of ``means2d`` whose values are not
@@ -191,7 +187,6 @@ def rasterize_3dgs(
         flatten_ids,
         backgrounds=backgrounds,
         masks=masks,
-        packed=packed,
         absgrad=absgrad,
         absgrad_carrier=absgrad_carrier,
     )
@@ -399,7 +394,6 @@ def rasterize_2dgs(
     flatten_ids: Array,
     backgrounds: Array | None = None,
     masks: Array | None = None,
-    packed: bool = False,
     absgrad: bool = False,
     distloss: bool = False,
     *,
@@ -424,13 +418,12 @@ def rasterize_2dgs(
     are static.
 
     Args:
-        means2d: Projected centers in pixels, ``(..., C, N, 2)``, or ``(nnz, 2)`` for packed
-            inputs.
+        means2d: Projected centers in pixels, ``(..., C, N, 2)``.
         ray_transforms: Ray-to-splat transforms from :func:`project_2dgs`,
-            ``(..., C, N, 3, 3)`` or ``(nnz, 3, 3)``.
-        colors: Colors or features with ``D`` channels, ``(..., C, N, D)`` or ``(nnz, D)``.
-        opacities: Opacities, ``(..., C, N)`` or ``(nnz,)``.
-        normals: Camera-space normals, ``(..., C, N, 3)`` or ``(nnz, 3)``.
+            ``(..., C, N, 3, 3)``.
+        colors: Colors or features with ``D`` channels, ``(..., C, N, D)``.
+        opacities: Opacities, ``(..., C, N)``.
+        normals: Camera-space normals, ``(..., C, N, 3)``.
         densify: Array with the shape of ``means2d`` whose values are not read; its gradient
             receives, for each surfel, the accumulated screen-space positional gradient used
             for densification.
@@ -445,7 +438,6 @@ def rasterize_2dgs(
             transmittance; ``None`` means zero.
         masks: Optional boolean tile mask, ``(..., C, tile_height, tile_width)``; pixels of
             masked-out tiles receive only the background.
-        packed: Accepted for API compatibility; it has no effect.
         absgrad: When ``True``, the gradient of ``densify`` accumulates absolute per-pixel
             values.
         distloss: When ``True``, compute the depth distortion term into ``render_distort``;
@@ -559,7 +551,6 @@ def rasterize_2dgs(
         flatten_ids,
         backgrounds=backgrounds,
         masks=masks,
-        packed=packed,
         absgrad=absgrad,
         distloss=distloss,
     )

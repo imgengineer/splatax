@@ -287,7 +287,6 @@ def _rasterize_to_pixels(
     flatten_ids: Array,
     backgrounds: Array | None = None,
     masks: Array | None = None,
-    packed: bool = False,
     absgrad: bool = False,
     *,
     absgrad_carrier: Array | None = None,

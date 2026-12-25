@@ -53,8 +53,6 @@ def _proj_2dgs_bwd_pallas(
     C: int,
     N: int,
     compute_cam_grad: bool = True,
-    packed_ids: tuple[Array, Array, Array] | None = None,
-    nnz: int = 0,
     has_m2d_grad: bool = True,
     has_dep_grad: bool = True,
     has_rt_grad: bool = True,
@@ -67,20 +65,17 @@ def _proj_2dgs_bwd_pallas(
 ):
     """2DGS projection pullback to means, quaternions, scales (and optionally the viewmats).
 
-    ``vis_words_1d`` (the dense projection's visibility words) replaces the radii read.
-    ``visible_only`` (one dense camera) leaves the gradients of culled rows unwritten, for a
-    consumer that reads only visible rows.
+    ``vis_words_1d`` (the projection's visibility words) replaces the radii read.
+    ``visible_only`` (one camera) leaves the gradients of culled rows unwritten, for a consumer
+    that reads only visible rows.
     With ``adam = (moments, lrs, n_active, b1, b2, eps)`` (one camera, ``visible_only``,
     ``fuse_activations``), updates ``quats`` and ``scales`` and their moments in place instead
     of writing ``gq`` and ``gs``.
     """
     bn_count = max(B * N, 1)
     bc_count = max(B * C, 1)
-    is_packed = packed_ids is not None
-    single_cam = (C == 1) and (not is_packed)
-    use_smem_cam = compute_cam_grad and (not is_packed)
+    single_cam = C == 1
     use_words = vis_words_1d is not None
-    assert not (use_words and is_packed)
     visible_only = visible_only and single_cam
     if use_words:
         assert vis_words_1d is not None
@@ -95,8 +90,6 @@ def _proj_2dgs_bwd_pallas(
     ]
     if compute_cam_grad:
         out_specs.append(("gvm", bc_count * 16))
-    d_i32 = jnp.zeros((1,), dtype=jnp.int32)
-    b_ids_a, c_ids_a, g_ids_a = packed_ids if packed_ids is not None else (d_i32, d_i32, d_i32)
     alias_gm_vnor = bool(fuse_adam and has_nor_grad and int(v_nor_f.size) == bn_count * 3)
     if adam is not None:
         assert B == 1 and single_cam and visible_only and fuse_activations and not compute_cam_grad
@@ -125,8 +118,8 @@ def _proj_2dgs_bwd_pallas(
         adam_inputs: tuple[Array, ...] = (lrs, n_active.reshape(1))
     else:
         adam_inputs = ()
-        # Non-empty dense grids unconditionally overwrite every CTA's 12 gvm slots.
-        gvm_needs_zero = is_packed or (B * C == 0) or (N == 0)
+        # Non-empty grids unconditionally overwrite every CTA's 12 gvm slots.
+        gvm_needs_zero = B * C == 0 or N == 0
         alias_indices = [
             i
             for i, (name, _) in enumerate(out_specs)
@@ -148,9 +141,6 @@ def _proj_2dgs_bwd_pallas(
         v_dep_f,
         v_rt_f,
         v_nor_f,
-        b_ids_a,
-        c_ids_a,
-        g_ids_a,
         *adam_inputs,
     )
     n_ro = len(ro_args)
@@ -193,9 +183,6 @@ def _proj_2dgs_bwd_pallas(
                 vdep_ir,
                 vrt_ir,
                 vnor_ir,
-                bids_ir,
-                cids_ir,
-                gids_ir,
                 *adam_refs,
             ) = ir_args[:n_ro]
             o_irs = ir_args[n_ro : n_ro + n_out]
@@ -207,7 +194,7 @@ def _proj_2dgs_bwd_pallas(
                 q_ir, s_ir = gq_ir, gs_ir
                 if alias_gm_vnor:
                     vnor_ir = gm_ir
-            scam_ir = ir_args[n_ro + n_out] if use_smem_cam else None
+            scam_ir = ir_args[n_ro + n_out] if compute_cam_grad else None
             bc_blk = _extract_splat(ir_args[-2])
             nb_blk = _extract_splat(ir_args[-1])
 
@@ -238,84 +225,57 @@ def _proj_2dgs_bwd_pallas(
             def _dot3(a0, a1, a2, b0, b1, b2):
                 return math_d.fma(a0, b0, math_d.fma(a1, b1, arith.mulf(a2, b2)))
 
-            if is_packed:
-                idx_i32 = arith.addi(arith.muli(nb_blk, arith.constant(i32, block)), tid_i32)
-                in_b = arith.cmpi(arith.CmpIPredicate.slt, idx_i32, arith.constant(i32, nnz))
-                idx_v = arith.index_cast(idx_ty, idx_i32)
-                if_pk = scf.IfOp(in_b, [i1, i32, i32], has_else=True)
-                with ir.InsertionPoint(if_pk.then_block):
+            n_i32 = arith.addi(arith.muli(nb_blk, arith.constant(i32, block)), tid_i32)
+            if fuse_adam:
+                n_act_v = memref_d.load(active_ir, [arith.constant(idx_ty, 0)])
+                n_lim = arith.minsi(n_act_v, c_N)
+                s_reg_c = (
+                    arith.mulf(
+                        arith.constant(f32, float(scale_reg) / 3.0),
+                        _ptx_rcp_rn(
+                            arith.sitofp(f32, arith.maxsi(n_act_v, c1_i32)),
+                        ),
+                    )
+                    if scale_reg > 0.0
+                    else None
+                )
+            else:
+                n_lim = c_N
+                s_reg_c = None
+            in_b = arith.cmpi(arith.CmpIPredicate.slt, n_i32, n_lim)
+            bc_v = bc_blk
+            b_idx = c0_i32 if B == 1 else arith.divui(bc_blk, c_C)
+            idx_i32 = arith.addi(arith.muli(bc_blk, c_N), n_i32)
+            bn_i32 = n_i32 if B == 1 else arith.addi(arith.muli(b_idx, c_N), n_i32)
+            idx_v = arith.index_cast(idx_ty, idx_i32)
+            if_chk = scf.IfOp(in_b, [i1], has_else=True)
+            with ir.InsertionPoint(if_chk.then_block):
+                if use_words:
+                    w_idx = arith.addi(
+                        arith.muli(bc_blk, arith.constant(i32, cdiv(N, 32))),
+                        arith.shrui(n_i32, arith.constant(i32, 5)),
+                    )
+                    word = memref_d.load(rad_ir, [arith.index_cast(idx_ty, w_idx)])
+                    bit = arith.andi(
+                        arith.shrui(word, arith.andi(n_i32, arith.constant(i32, 31))),
+                        c1_i32,
+                    )
+                    scf.yield_([arith.cmpi(arith.CmpIPredicate.ne, bit, c0_i32)])
+                else:
                     r_b = arith.index_cast(idx_ty, arith.shli(idx_i32, c1_i32))
                     rx = memref_d.load(rad_ir, [r_b])
                     ry = memref_d.load(rad_ir, [arith.addi(r_b, c1_idx)])
-                    ok_r = arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
-                        arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
-                    )
-                    bi = memref_d.load(bids_ir, [idx_v])
-                    ci = memref_d.load(cids_ir, [idx_v])
-                    gi = memref_d.load(gids_ir, [idx_v])
                     scf.yield_(
                         [
-                            ok_r,
-                            arith.addi(arith.muli(bi, c_C), ci),
-                            arith.addi(arith.muli(bi, c_N), gi),
+                            arith.andi(
+                                arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
+                                arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
+                            )
                         ]
                     )
-                with ir.InsertionPoint(if_pk.else_block):
-                    scf.yield_([c0_i1, c0_i32, c0_i32])
-                act_v, bc_v, bn_i32 = if_pk.results[0], if_pk.results[1], if_pk.results[2]
-            else:
-                n_i32 = arith.addi(arith.muli(nb_blk, arith.constant(i32, block)), tid_i32)
-                if fuse_adam:
-                    n_act_v = memref_d.load(active_ir, [arith.constant(idx_ty, 0)])
-                    n_lim = arith.minsi(n_act_v, c_N)
-                    s_reg_c = (
-                        arith.mulf(
-                            arith.constant(f32, float(scale_reg) / 3.0),
-                            _ptx_rcp_rn(
-                                arith.sitofp(f32, arith.maxsi(n_act_v, c1_i32)),
-                            ),
-                        )
-                        if scale_reg > 0.0
-                        else None
-                    )
-                else:
-                    n_lim = c_N
-                    s_reg_c = None
-                in_b = arith.cmpi(arith.CmpIPredicate.slt, n_i32, n_lim)
-                bc_v = bc_blk
-                b_idx = c0_i32 if B == 1 else arith.divui(bc_blk, c_C)
-                idx_i32 = arith.addi(arith.muli(bc_blk, c_N), n_i32)
-                bn_i32 = n_i32 if B == 1 else arith.addi(arith.muli(b_idx, c_N), n_i32)
-                idx_v = arith.index_cast(idx_ty, idx_i32)
-                if_chk = scf.IfOp(in_b, [i1], has_else=True)
-                with ir.InsertionPoint(if_chk.then_block):
-                    if use_words:
-                        w_idx = arith.addi(
-                            arith.muli(bc_blk, arith.constant(i32, cdiv(N, 32))),
-                            arith.shrui(n_i32, arith.constant(i32, 5)),
-                        )
-                        word = memref_d.load(rad_ir, [arith.index_cast(idx_ty, w_idx)])
-                        bit = arith.andi(
-                            arith.shrui(word, arith.andi(n_i32, arith.constant(i32, 31))),
-                            c1_i32,
-                        )
-                        scf.yield_([arith.cmpi(arith.CmpIPredicate.ne, bit, c0_i32)])
-                    else:
-                        r_b = arith.index_cast(idx_ty, arith.shli(idx_i32, c1_i32))
-                        rx = memref_d.load(rad_ir, [r_b])
-                        ry = memref_d.load(rad_ir, [arith.addi(r_b, c1_idx)])
-                        scf.yield_(
-                            [
-                                arith.andi(
-                                    arith.cmpi(arith.CmpIPredicate.sgt, rx, c0_i32),
-                                    arith.cmpi(arith.CmpIPredicate.sgt, ry, c0_i32),
-                                )
-                            ]
-                        )
-                with ir.InsertionPoint(if_chk.else_block):
-                    scf.yield_([c0_i1])
-                act_v = if_chk.results[0]
+            with ir.InsertionPoint(if_chk.else_block):
+                scf.yield_([c0_i1])
+            act_v = if_chk.results[0]
             vis_row = act_v
 
             # Load cotangents first and skip occluded/zero-gradient surfels before heavy math.
@@ -368,8 +328,8 @@ def _proj_2dgs_bwd_pallas(
             vM00, vM01, vM02, vM10, vM11, vM12, vM20, vM21, vM22 = c2_res[1:10]
             vmx, vmy, vdep_in, vn0_in, vn1_in, vn2_in = c2_res[10:16]
 
-            act_tys = [f32] * 12 if use_smem_cam else ([f32] * 7 if fuse_adam else [])
-            if_act = scf.IfOp(act_v, act_tys, has_else=(single_cam or use_smem_cam))
+            act_tys = [f32] * 12 if compute_cam_grad else ([f32] * 7 if fuse_adam else [])
+            if_act = scf.IfOp(act_v, act_tys, has_else=(single_cam or compute_cam_grad))
             with ir.InsertionPoint(if_act.then_block):
                 vb_i32 = arith.shli(bc_v, c4_i32)
                 vb_idx = arith.index_cast(idx_ty, vb_i32)
@@ -640,18 +600,7 @@ def _proj_2dgs_bwd_pallas(
                         _cam_r(vmc2, vu2, vv2, vn2, mz, w20, w21, rq22),
                         vmc2,
                     ]
-                    if is_packed:
-                        assert gvm_ir is not None
-                        for ki in range(12):
-                            _emit_atomic_add_elem(
-                                gvm_ir,
-                                vb_i32 if ki == 0 else arith.addi(vb_i32, arith.constant(i32, ki)),
-                                vr_vals[ki],
-                                True,
-                            )
-                        scf.yield_([])
-                    else:
-                        scf.yield_(vr_vals)
+                    scf.yield_(vr_vals)
                 elif fuse_adam:
                     if scale_reg == 0.0:
                         # Pass dL/d(log_s) directly so _emit_scales_adam skips exp(log_s).
@@ -671,7 +620,7 @@ def _proj_2dgs_bwd_pallas(
                 else:
                     scf.yield_([])
 
-            if single_cam or use_smem_cam:
+            if single_cam or compute_cam_grad:
                 with ir.InsertionPoint(if_act.else_block):
                     if single_cam:
                         # Visible rows without cotangents still need zeros: SelectiveAdam can
@@ -750,7 +699,7 @@ def _proj_2dgs_bwd_pallas(
                         _emit_scales_adam()
                         scf.yield_([])
 
-            if use_smem_cam:
+            if compute_cam_grad:
                 assert scam_ir is not None and gvm_ir is not None
                 warp_i32 = arith.shrui(tid_i32, arith.constant(i32, 5))
                 lane_i32 = arith.andi(tid_i32, arith.constant(i32, 31))
@@ -814,9 +763,9 @@ def _proj_2dgs_bwd_pallas(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
-        grid=(1, cdiv(nnz, block)) if is_packed else (B * C, cdiv(N, block)),
+        grid=(B * C, cdiv(N, block)),
         input_output_aliases=aliases,
-        scratch_types=(plgpu.SMEM((4 * 12,), jnp.float32),) if use_smem_cam else (),
+        scratch_types=(plgpu.SMEM((4 * 12,), jnp.float32),) if compute_cam_grad else (),
         uninit_outputs=True,
         pdl_wait=True,
         pdl_launch=True,
