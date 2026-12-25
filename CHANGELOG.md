@@ -8,11 +8,13 @@
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-24
+
 ### 变更
 - `antialiased=True` 与 `mode="2dgs"` 或 `mode="3dgut"` 同时使用时，`Trainer` 会报错，与 `splatax-train` 一致。此前该选项在 2DGS 中不起作用，在 3DGUT 中到第一个训练步才失败。
 - `examples/simple_trainer.py` 与 `examples/simple_trainer_2dgs.py` 的 `--absgrad` 把致密化的梯度阈值由 0.0002 提高到 0.0006，与 `splatax-train` 一致。
 - `examples/simple_trainer_2dgs.py` 对带镜头畸变的相机先去畸变，与 gsplat 一致，此前忽略畸变。
-- `splatax-train` 默认启用容量分桶，高斯数改变时大多不再重新编译。没有编译缓存时，Room（`--factor 4`）前 15,000 步的编译时间由 209 秒降至 21 秒。`--no-use-bucketing` 恢复原来的行为；`TrainConfig.use_bucketing` 的默认值仍是 `False`。
+- `splatax-train` 默认启用容量分桶，高斯数改变时大多不再重新编译。没有编译缓存时，Room（`--factor 4`）前 15,000 步的编译时间由 209 秒降至 21 秒。`--no-use-bucketing` 恢复原来的行为；`TrainConfig.use_bucketing` 的默认值仍是 `False`。启用分桶后，`--deterministic` 训练出的模型不再与 0.1.9 逐位相同，要复现旧结果需加 `--no-use-bucketing`。
 
 ### 新增
 - `examples/dynamic_surgical_trainer.py` 输出未参与训练的帧的 PSNR。`--save_ckpt` 保存训练好的模型，`--save_gif` 渲染全部帧，`--init_max_points` 设置初始高斯数，此前固定为 512。
@@ -27,6 +29,10 @@
 - `examples/dynamic_surgical_trainer.py` 与 gsplat 一样限制初始高斯的深度，双目深度中的离群值不再拉大场景。
 - `examples/simple_viewer.py` 在画面没有变化时也不停渲染，某一帧渲染失败时直接退出。现在只在有变化时渲染，失败时显示错误信息。
 - 启用容量分桶时，`Trainer` 在评测、保存检查点与导出期间，以及续训的第一步，会在显存中同时保留两份模型，高斯较多时可能显存不足。现在只保留一份。Garden（`--factor 4`）有 210 万个高斯时，保存检查点时占用的显存由 3.33 GiB 降至 1.79 GiB；整个训练的峰值为 2.67 GiB，不分桶时为 3.29 GiB。
+
+### 文档与评测
+- 评测页与 README 中的性能和质量数字沿用此前版本，没有重测。无论是否分桶，训练步的耗时都是 `v0.1.9` 的 0.98 至 1.00 倍；不分桶时，确定性模式的 3DGS 训练与 `v0.1.9` 逐位相同。
+- GitHub Actions 工作流改用运行在 Node 24 上的 action 版本。
 
 ## [0.1.9] - 2026-12-23
 

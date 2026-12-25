@@ -28,6 +28,16 @@
 
 ## News
 
+### v0.1.10
+
+- **Before You Upgrade**: `splatax-train` uses capacity buckets by default, so the model of a `--deterministic` run differs from that of `v0.1.9`. `--no-use-bucketing` restores the old behavior. `--absgrad` in the two COLMAP examples uses a densification threshold of 0.0006, and `examples/simple_trainer_2dgs.py` undistorts images with lens distortion first.
+- **Far Less Recompilation by Default**: Without a compilation cache, compiling takes 21 s instead of 209 s in the first 15,000 steps on Room.
+- **Less Memory with Buckets**: The trainer no longer holds the model twice while evaluating, saving a checkpoint, or exporting. With 2.1M Gaussians on Garden, the peak memory of the whole run is 2.67 GiB, and 3.29 GiB without buckets.
+- **Corrected Training and Resuming**: Pixels of undistorted images that the photo does not show are no longer trained as black. A resumed run goes on with the scene scale of its checkpoint. Checkpoints saved on a GPU can be loaded on a computer without one.
+- **Two Compiled Examples**: A training step of `examples/simple_trainer_2dgs.py` and `examples/dynamic_surgical_trainer.py` takes 10 to 16 ms instead of 600 to 1,020 ms.
+
+The evaluation tables show the results of earlier releases. Training steps do not take longer than in `v0.1.9`, and without buckets, 3DGS training in deterministic mode is bitwise equal to it. See [CHANGELOG_EN.md](https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md) for all changes.
+
 ### v0.1.9
 
 - **Before You Upgrade**: `splatax-train --mode 2dgs` now removes Gaussians with an opacity below 0.05 instead of 0.005, so models have about a third fewer Gaussians. The scene scale of COLMAP data is now 1.1 times the largest distance of a camera from the mean camera position. Both are as in `gsplat`. Some inputs that used to pass without notice now raise an error, for example a misspelled `render_mode`, `backgrounds` with a wrong number of channels, and SH coefficients without `sh_degree`.
@@ -395,10 +405,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # Install the full test dependencies (CuTe and cross-backend comparisons need the cute extra)
 uv sync --extra cute --group dev
 
-# Full test suite (776 tests in v0.1.9, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
+# Full test suite (813 tests in v0.1.10, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU test subset (424 tests in v0.1.9, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 23 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
+# CPU test subset (461 tests in v0.1.10, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 23 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # Statement and branch coverage of the full test suite (the same options apply to the CPU test subset)
@@ -408,7 +418,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-b
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
 
-Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. For `v0.1.9`, the full test suite (776 tests: 774 passed, 2 skipped) passes on an RTX 5090 with a total coverage of 91.53% (statements 93.46%, branches 81.46%), and the CPU test subset (424 tests: 401 passed, 23 skipped automatically on CPU) reaches a total of 34.13% (statements 33.70%, branches 36.40%). The gap comes mainly from `splatax.pallas` and `splatax.kernels`: these two packages hold about 64.6% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.
+Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. For `v0.1.10`, the full test suite (813 tests: 811 passed, 2 skipped) passes on an RTX 5090 with a total coverage of 91.59% (statements 93.51%, branches 81.62%), and the CPU test subset (461 tests: 438 passed, 23 skipped automatically on CPU) reaches a total of 34.28% (statements 33.82%, branches 36.71%). The gap comes mainly from `splatax.pallas` and `splatax.kernels`: these two packages hold about 64.5% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.
 
 ## Documentation, Contributing & License
 

@@ -52,4 +52,4 @@
    XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-branch
    JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q --cov=splatax --cov-branch
 
-在 ``v0.1.9`` 上，完整测试套件（776 项，其中 2 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 **91.53%**\ （语句 93.46%，分支 81.46%）；CPU 测试子集（401 项通过，23 项自动跳过，主要是仅限 GPU 的回归测试）总覆盖率为 **34.13%**\ （语句 33.70%，分支 36.40%），差距主要来自仅在 GPU 上运行的 ``splatax.pallas`` 与 ``splatax.kernels``\ （合计占全部语句的 64.6%）。`GitHub Actions CI <https://github.com/imgengineer/splatax/actions/workflows/ci.yml>`_ 每次运行都会在作业摘要中报告 Python 3.12 与 3.13 的 CPU 覆盖率，并上传 ``coverage.xml`` 与 HTML 报告。
+在 ``v0.1.10`` 上，完整测试套件（813 项，其中 2 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 **91.59%**\ （语句 93.51%，分支 81.62%）；CPU 测试子集（438 项通过，23 项自动跳过，主要是仅限 GPU 的回归测试）总覆盖率为 **34.28%**\ （语句 33.82%，分支 36.71%），差距主要来自仅在 GPU 上运行的 ``splatax.pallas`` 与 ``splatax.kernels``\ （合计占全部语句的 64.5%）。`GitHub Actions CI <https://github.com/imgengineer/splatax/actions/workflows/ci.yml>`_ 每次运行都会在作业摘要中报告 Python 3.12 与 3.13 的 CPU 覆盖率，并上传 ``coverage.xml`` 与 HTML 报告。
