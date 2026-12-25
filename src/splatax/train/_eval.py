@@ -68,7 +68,8 @@ def evaluate(
         color_correct = config.eval_color_correct
     if lpips_fn is None:
         lpips_fn = LPIPS(config.lpips_net)
-    gaussians = rendered_gaussians(state)
+    # Training steps that are still running do not count as time of the first render.
+    gaussians = jax.block_until_ready(rendered_gaussians(state))
     isp_params: dict[str, Any] = {}
     num_cameras = 0
     if config.post_processing == "ppisp":

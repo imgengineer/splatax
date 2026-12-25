@@ -629,7 +629,8 @@ class LPIPS:
 
         self.weights_path: str | None = str(resolved) if resolved is not None else None
         stages, self._is_pretrained = _load_lpips_stages(net, self.weights_path)
-        self._stages = jax.tree.map(jnp.asarray, stages)
+        # A running upload would delay the next program, such as the first timed render of `evaluate`.
+        self._stages = jax.block_until_ready(jax.tree.map(jnp.asarray, stages))
 
         if not self._is_pretrained and backend == "auto" and warn_on_fallback:
             if net not in _WARNED_FALLBACK_NETS:
