@@ -257,23 +257,11 @@ def project_2d(
     tail_unfilled = backend is not None and grid.size <= 16 and n_channels <= 64
     low_pass: float | None = None
     ellipse_opacities: Array | None = None
-    if backend is not None and int(depths.size) > 0:
-        low_pass = float(FILTER_INV_SQUARE_2DGS)
-        if ellipse_means is None or ellipse_conics is None:
-            if backend == "pallas":
-                from .._src.pallas._conics import conics_from_2dgs_pallas as build_conics
-            else:
-                from .._src.cute.projection_2dgs import conics_from_2dgs_cute as build_conics
-            ellipse_means, ellipse_conics = build_conics(
-                jax.lax.stop_gradient(means2d),
-                radii,
-                jax.lax.stop_gradient(ray_transforms),
-                jax.lax.stop_gradient(proj_opacities),
-                include_lp_pad=False,
-            )
-        ellipse_opacities = jax.lax.stop_gradient(proj_opacities)
-    else:
+    if backend is None:
         ellipse_means = ellipse_conics = None
+    elif ellipse_means is not None:
+        low_pass = float(FILTER_INV_SQUARE_2DGS)
+        ellipse_opacities = jax.lax.stop_gradient(proj_opacities)
     compact = tail_unfilled and grid.size == 16 and n_channels in (2, 3, 4)
     assert compact or not visible_only
     tiles = intersect_grid(

@@ -14,54 +14,9 @@ from jax import Array
 
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._projection_2dgs_kernels import (
-    launch_conics_from_2dgs,
     launch_proj_2dgs_bwd,
     launch_proj_2dgs_fwd,
 )
-
-
-@functools.lru_cache(maxsize=64)
-def _get_conics_from_2dgs_call(n_entries: int, include_lp_pad: bool):
-    from cutlass.jax import cutlass_call
-
-    return cutlass_call(
-        launch_conics_from_2dgs,
-        compile_key=launch_conics_from_2dgs,
-        output_shape_dtype=(
-            jax.ShapeDtypeStruct((n_entries * 2,), jnp.float32),
-            jax.ShapeDtypeStruct((n_entries * 3,), jnp.float32),
-        ),
-        use_static_tensors=True,
-        vmap_method="sequential",
-        n_entries=n_entries,
-        include_lp_pad=include_lp_pad,
-    )
-
-
-def conics_from_2dgs_cute(
-    means2d: Array,
-    radii: Array,
-    ray_transforms: Array,
-    opacities: Array,
-    *,
-    include_lp_pad: bool = True,
-) -> tuple[Array, Array]:
-    """Build conservative opacity-aware enclosing AccuTile ellipses for 2DGS surfels."""
-    orig_m2d_shape = means2d.shape
-    n_entries = int(opacities.size)
-    if n_entries == 0:
-        return (
-            means2d.astype(jnp.float32),
-            jnp.zeros((*orig_m2d_shape[:-1], 3), dtype=jnp.float32),
-        )
-    call = _get_conics_from_2dgs_call(n_entries, bool(include_lp_pad))
-    em2, econ = call(
-        means2d.astype(jnp.float32).reshape(-1),
-        radii.astype(jnp.int32).reshape(-1),
-        ray_transforms.astype(jnp.float32).reshape(-1),
-        opacities.astype(jnp.float32).reshape(-1),
-    )
-    return em2.reshape(orig_m2d_shape), econ.reshape(*orig_m2d_shape[:-1], 3)
 
 
 @functools.lru_cache(maxsize=256)

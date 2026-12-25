@@ -40,6 +40,9 @@ def _validate(x: _Inputs, config: RenderConfig) -> None:
     """Raise ``ValueError`` for cameras and arrays that ``config`` cannot render."""
     cameras = x.cameras
     cameras.validate()
+    scenes, of_cameras = x.gaussians.means.shape[:-2], cameras.viewmats.shape[:-3]
+    if of_cameras not in ((), scenes):
+        raise ValueError(f"Cameras for a batch {of_cameras} of scenes, but Gaussians for {scenes}")
     if config.method == "2dgs":
         if not cameras.is_plain_pinhole:
             raise ValueError("method='2dgs' needs pinhole cameras without distortion")
@@ -63,19 +66,34 @@ def _validate(x: _Inputs, config: RenderConfig) -> None:
 _EWA_MODELS = ("pinhole", "ortho", "fisheye")
 
 
+def _for_each_scene(cameras: Cameras, scenes: tuple[int, ...]) -> Cameras:
+    """Repeat the arrays of ``cameras`` for each scene of the batch, unless it has its own."""
+    dims = {"viewmats": 3, "Ks": 3, "viewmats_end": 3, "rays": 4}
+    dims |= {"radial_coeffs": 2, "tangential_coeffs": 2, "thin_prism_coeffs": 2}
+    arrays = {name: getattr(cameras, name) for name in dims}
+    return cameras.replace(
+        **{
+            name: jnp.broadcast_to(x, (*scenes, *x.shape[x.ndim - dims[name] :]))
+            for name, x in arrays.items()
+            if x is not None
+        }
+    )
+
+
 def _render(x: _Inputs, config: RenderConfig) -> RenderOutput:
     x = jax.tree.map(jnp.asarray, x)
+    cameras = _for_each_scene(x.cameras, x.gaussians.means.shape[:-2])
     common: dict[str, Any] = {
         "colors": x.colors,
         "background": x.background,
         "means2d_perturbation": x.means2d_perturbation,
     }
     if config.method == "2dgs":
-        out = render_2d(x.splats(), x.cameras, config, **common)
+        out = render_2d(x.splats(), cameras, config, **common)
     else:
         out = render_3d(
             x.splats(),
-            x.cameras,
+            cameras,
             config,
             extras=x.extras,
             covariances=x.covariances,
@@ -121,7 +139,8 @@ def render(
         gaussians: :class:`~splatax.Gaussians`, or another pytree with the attributes ``means``,
             ``quats``, ``scales``, ``opacities``, ``sh0`` and ``shN`` of
             :class:`~splatax.ActivatedGaussians`. Leading dimensions ``...`` are a batch of scenes.
-        cameras: Cameras of each scene, with the same leading dimensions.
+        cameras: Cameras of each scene, with the same leading dimensions. Without them, all scenes
+            are seen from the same cameras.
         config: Static settings.
         colors: Colors or features rendered instead of the spherical harmonics, one for each
             Gaussian, ``(..., N, D)``, or for each camera and Gaussian, ``(..., C, N, D)``.

@@ -64,7 +64,7 @@ Array Shapes
 ------------
 
 ``N`` is the number of Gaussians and ``C`` the number of cameras. Leading dimensions ``...`` of the
-Gaussians and cameras are batches of scenes.
+Gaussians and cameras are batches of scenes. All scenes share cameras that have only ``C``.
 
 .. list-table::
    :header-rows: 1

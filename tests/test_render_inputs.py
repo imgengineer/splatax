@@ -157,22 +157,36 @@ def test_spherical_harmonics_are_not_colors():
             render(gaussians, cameras, RenderConfig(method=method), colors=coeffs)
 
 
-@pytest.mark.parametrize("method", ["3dgs", "2dgs"])
+@pytest.mark.parametrize("method", ["3dgs", "2dgs", "3dgut"])
 def test_batch_of_scenes(backend, method):
-    """Every scene has its own Gaussians and cameras. All of them can share colors."""
+    """Every scene has its own Gaussians. All of them can share colors and cameras."""
     scenes, cameras = [_gaussians(seed)[0] for seed in range(2)], _cameras()
+    if method == "3dgut":
+        radial = np.array([[0.05, 0.01], [-0.05, 0.0]], dtype=np.float32)
+        cameras = cameras.replace(radial_coeffs=radial, tangential_coeffs=radial[::-1] / 5)
     coeffs = 0.3 * np.random.default_rng(1).normal(size=(N, 9, 3)).astype(np.float32)
     scenes = [s.replace(sh0=coeffs[:, :1], shN=coeffs[:, 1:]) for s in scenes]
-    viewmats = np.stack([cameras.viewmats, cameras.viewmats[::-1]])
+    gaussians = jax.tree.map(lambda *x: jnp.stack(x), *scenes)
+    own = jax.tree.map(lambda x: np.stack([x, x[::-1]]), cameras)
     config = RenderConfig(method=method)
-    gaussians = jax.tree.map(lambda *x: np.stack(x), *scenes)
-    batched_cameras = Cameras(viewmats, np.stack([cameras.Ks] * 2), W, H)
-    out = render(gaussians, batched_cameras, config)
-    assert out.rgb.shape == (2, C, H, W, 3)
-    for i, scene in enumerate(scenes):
-        single = render(scene, cameras.replace(viewmats=viewmats[i]), config)
-        np.testing.assert_allclose(out.rgb[i], single.rgb, atol=1e-5)
-        np.testing.assert_allclose(out.alpha[i], single.alpha, atol=1e-5)
+
+    def loss(means, gaussians, cameras):
+        out = render(gaussians.replace(means=means), cameras, config)
+        return jnp.sum(out.rgb**2), out
+
+    grad = jax.grad(loss, has_aux=True)
+    for batch in (own, cameras):
+        grads, out = grad(gaussians.means, gaussians, batch)
+        assert out.rgb.shape == (2, C, H, W, 3)
+        for i, scene in enumerate(scenes):
+            single = jax.tree.map(lambda x, i=i: x[i], own) if batch is own else cameras
+            want_grads, want = grad(jnp.asarray(scene.means), scene, single)
+            np.testing.assert_allclose(out.rgb[i], want.rgb, atol=1e-5)
+            np.testing.assert_allclose(out.alpha[i], want.alpha, atol=1e-5)
+            atol = 1e-3 * np.abs(want_grads).max()
+            np.testing.assert_allclose(grads[i], want_grads, atol=atol)
+    with pytest.raises(ValueError, match="Cameras for a batch"):
+        render(scenes[0], own, config)
 
 
 @pytest.mark.parametrize("backend_name", _GPU_BACKENDS)

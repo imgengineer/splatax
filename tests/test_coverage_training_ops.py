@@ -430,22 +430,12 @@ def test_training_step_with_other_sensors(kind):
 @pytest.mark.gpu
 @pytest.mark.skipif(not _has_cuda_sm90(), reason="Requires sm_90+ CUDA GPU for Pallas Mosaic GPU")
 def test_pallas_conics_and_active_degree(monkeypatch):
-    from splatax._src.pallas._conics import (
-        conics_from_2dgs_pallas,
-        conics_from_3dgut_pinhole_pallas,
-    )
+    from splatax._src.pallas._conics import conics_from_3dgut_pinhole_pallas
     from splatax._src.pallas.sh import spherical_harmonics_pallas
 
     monkeypatch.setenv("SPLATAX_BACKEND", "pallas")
 
-    # Empty fast paths.
-    em0, ec0 = conics_from_2dgs_pallas(
-        jnp.zeros((1, 0, 2)),
-        jnp.zeros((1, 0, 2), jnp.int32),
-        jnp.zeros((1, 0, 3, 3)),
-        jnp.zeros((1, 0)),
-    )
-    assert em0.shape == (1, 0, 2) and ec0.shape == (1, 0, 3)
+    # Empty fast path.
     um0, uc0 = conics_from_3dgut_pinhole_pallas(
         jnp.zeros((0, 3)),
         jnp.zeros((0, 4)),
