@@ -232,8 +232,28 @@ def _has_kernels() -> bool:
     return use_pallas(jnp.float32) or use_cute(jnp.float32)
 
 
+def _validate(x: _Inputs, config: RenderConfig, dtype: Any) -> None:
+    """Raise ``ValueError`` for settings and cameras that packed Gaussians do not support."""
+    for field in dataclasses.fields(config):
+        if field.name not in _SETTINGS and getattr(config, field.name) != field.default:
+            raise ValueError(f"inference.render cannot change {field.name}")
+    if config.tile_size not in (None, 8, 16):
+        raise ValueError(f"tile_size={config.tile_size} is not one of (8, 16)")
+    if dtype.name not in ("float16", "float32"):
+        raise ValueError(f"dtype={dtype.name} is neither float16 nor float32")
+    x.cameras.validate()
+    if x.cameras.viewmats.shape != (1, 4, 4) or not x.cameras.is_plain_pinhole:
+        raise ValueError("inference.render needs one pinhole camera without distortion")
+    _sh_degree(x.gaussians, config)
+
+
 def _render(x: _Inputs, config: RenderConfig, dtype: Any) -> InferenceOutput:
+    _validate(x, config, dtype)
+    if config.tile_size is None:
+        config = dataclasses.replace(config, tile_size=8)
     assert config.tile_size is not None
+    if x.background is not None:
+        x = x._replace(background=jnp.asarray(x.background, dtype=jnp.float32))
     if _has_kernels():
         p = _project(x, config, dtype)
         return InferenceOutput(_rasterize(p, x, config.tile_size, dtype), p.overflow, p.required)
@@ -270,24 +290,8 @@ def render(
     Returns:
         The rendered image.
     """
-    for field in dataclasses.fields(config):
-        if field.name not in _SETTINGS and getattr(config, field.name) != field.default:
-            raise ValueError(f"inference.render cannot change {field.name}")
-    if config.tile_size is None:
-        config = dataclasses.replace(config, tile_size=8)
-    if config.tile_size not in (8, 16):
-        raise ValueError(f"tile_size={config.tile_size} is not one of (8, 16)")
-    dtype = jnp.dtype(dtype)
-    if dtype.name not in ("float16", "float32"):
-        raise ValueError(f"dtype={dtype.name} is neither float16 nor float32")
-    cameras.validate()
-    if cameras.viewmats.shape != (1, 4, 4) or not cameras.is_plain_pinhole:
-        raise ValueError("inference.render needs one pinhole camera without distortion")
-    _sh_degree(gaussians, config)
-    if background is not None:
-        background = jnp.asarray(background, dtype=jnp.float32)
     inputs = _Inputs(gaussians, cameras, background)
-    return render_compiled(_render, inputs, config, dtype)
+    return render_compiled(_render, inputs, config, jnp.dtype(dtype))
 
 
 __all__ = ["InferenceOutput", "render"]

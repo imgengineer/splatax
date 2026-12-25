@@ -80,7 +80,9 @@ def _for_each_scene(cameras: Cameras, scenes: tuple[int, ...]) -> Cameras:
     )
 
 
+@jax.named_scope("render")
 def _render(x: _Inputs, config: RenderConfig) -> RenderOutput:
+    _validate(x, config)
     x = jax.tree.map(jnp.asarray, x)
     cameras = _for_each_scene(x.cameras, x.gaussians.means.shape[:-2])
     common: dict[str, Any] = {
@@ -114,7 +116,6 @@ def _render(x: _Inputs, config: RenderConfig) -> RenderOutput:
     )
 
 
-@jax.named_scope("render")
 @capture_inputs(envvar="SPLATAX_CAPTURE_RENDER")
 def render(
     gaussians: Gaussians | ActivatedGaussians,
@@ -162,7 +163,6 @@ def render(
         The rendered images.
     """
     x = _Inputs(gaussians, cameras, colors, extras, covariances, background, means2d_perturbation)
-    _validate(x, config)
     return render_compiled(_render, x, config)
 
 

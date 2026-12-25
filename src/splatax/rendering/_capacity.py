@@ -11,14 +11,15 @@ from collections.abc import Callable, Hashable
 from typing import Any
 
 import jax
-import jax.numpy as jnp
+from jax import Array
 
 from .._src.backend import get_backend
 from .._src.kernel_utils import _check_isects, round_up_isects
 from .._src.numerics import REPRODUCIBLE
 from ._config import RenderConfig
 
-_capacities: dict[Hashable, int] = {}
+# Settings with enough memory, for further calls with the same settings and shapes.
+_configs: dict[Hashable, RenderConfig] = {}
 
 
 @functools.cache
@@ -37,9 +38,10 @@ def _compiled(
     return jax.jit(call, static_argnums=(1, 2, 3), compiler_options=options)
 
 
-def _capacity_for(required: int) -> int:
-    """Memory for half as many pairs again, enough for almost all other views of a scene."""
-    return round_up_isects(max(_check_isects(required) * 3 // 2, 4096))
+def _with_room(config: RenderConfig, required: Array) -> RenderConfig:
+    """Reserve memory for half as many pairs again, enough for almost all other views of a scene."""
+    capacity = round_up_isects(max(_check_isects(int(required)) * 3 // 2, 4096))
+    return dataclasses.replace(config, max_intersections=capacity)
 
 
 def render_compiled(
@@ -54,36 +56,38 @@ def render_compiled(
 
     Args:
         render: Returns an object with the attributes ``overflow`` and
-            ``required_intersections``.
+            ``required_intersections``. It also checks its arguments, which therefore happens
+            only when it is compiled.
         inputs: Pytree of arrays.
         config: Settings, whose ``max_intersections`` is replaced if it is ``None``.
         static: Further static arguments of ``render``.
     """
     # Values under differentiation alone are known, and stop_gradient gives access to them. Inside
-    # jax.jit, it returns tracers even for constants.
-    known = jax.lax.stop_gradient(inputs)
-    leaves, treedef = jax.tree.flatten(known)
-    if any(isinstance(leaf, jax.core.Tracer) for leaf in leaves):
+    # jax.jit, it returns tracers even for constants. Testing only one array for that saves time.
+    leaves, treedef = jax.tree.flatten(inputs)
+    known = [
+        jax.lax.stop_gradient(x) if i == 0 or isinstance(x, jax.core.Tracer) else x
+        for i, x in enumerate(leaves)
+    ]
+    if any(isinstance(x, jax.core.Tracer) for x in known):
         return render(inputs, config, *static)
     backend = get_backend()
     compiled = _compiled(render, deterministic=config.deterministic)
     if config.max_intersections is not None:
         return compiled(inputs, config, static, backend)
 
-    shapes = tuple((jnp.shape(leaf), jnp.result_type(leaf)) for leaf in leaves)
-    key = (render, config, static, backend, treedef, shapes)
-    capacity = _capacities.get(key)
-    if capacity is None:
+    key = (render, config, static, backend, treedef, *map(jax.typeof, known))
+    enough = _configs.get(key)
+    if enough is None:
         one_pair = dataclasses.replace(config, max_intersections=1)
-        required = _compiled(render, count=True)(known, one_pair, static, backend)
-        capacity = _capacity_for(int(required))
+        count = _compiled(render, count=True)
+        required = count(jax.tree.unflatten(treedef, known), one_pair, static, backend)
+        enough = _configs[key] = _with_room(config, required)
     while True:
-        enough = dataclasses.replace(config, max_intersections=capacity)
         out = compiled(inputs, enough, static, backend)
         if not bool(out.overflow):
-            _capacities[key] = capacity
             return out
-        capacity = _capacity_for(int(out.required_intersections))
+        enough = _configs[key] = _with_room(config, out.required_intersections)
 
 
 __all__ = ["render_compiled"]
