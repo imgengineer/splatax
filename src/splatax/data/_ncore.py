@@ -314,10 +314,6 @@ class NCoreParser:
         self._compute_scene_origin(camera_sensors, camera_frame_ranges)
         self._load_poses(camera_sensors, camera_frame_ranges)
 
-        # Compatibility stubs matching gsplat parser attributes
-        self.bounds = np.array([0.01, 1.0], dtype=np.float32)
-        self.extconf = {"spiral_radius_scale": 1.0, "no_factor_suffix": False}
-
         self.points, self.points_rgb = self._load_point_clouds(
             sequence_loader, max_lidar_points, lidar_step_frame
         )
@@ -368,10 +364,6 @@ class NCoreParser:
         if apply_normalization and self.transform is not None:
             out = transform_cameras(self.transform, out.astype(np.float64)).astype(np.float32)
         return out
-
-    def _ncore_world_to_scene_poses(self, T_poses_world: np.ndarray) -> np.ndarray:
-        """Compatibility alias matching ``gsplat``'s ``NCoreParser``."""
-        return self.world_to_scene_poses(T_poses_world, apply_normalization=False)
 
     # ------------------------------------------------------------------
     # Private init helpers

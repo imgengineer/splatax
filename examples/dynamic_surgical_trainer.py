@@ -45,9 +45,9 @@ from splatax.data import (
 from splatax.densify import DefaultStats, DefaultStrategy, bucket_capacity, pad, unpad
 from splatax.losses import (
     binocular_disparity_l1,
-    compute_tv_loss_targeted,
     masked_l1,
     masked_ssim,
+    masked_total_variation,
     pearson_depth_loss,
 )
 from splatax.metrics import psnr
@@ -306,16 +306,12 @@ def make_train_step(cfg: Config, strategy: DefaultStrategy, graphdef: nnx.GraphD
         )
         rgb, depth, mask = out.rgb[0], out.depth[0, ..., 0], frame.masks[..., None]
         loss += cfg.lambda_l1 * masked_l1(rgb, frame.images, mask)
-        loss += cfg.lambda_ssim * masked_ssim(
-            *(jnp.moveaxis(x, -1, 0) for x in (rgb, frame.images, mask))
-        )
+        loss += cfg.lambda_ssim * masked_ssim(rgb, frame.images, mask)
         is_binocular = cfg.depth_mode == "binocular"
         depth_loss = binocular_disparity_l1 if is_binocular else pearson_depth_loss
         loss += cfg.lambda_depth * depth_loss(depth, frame.depths, frame.masks)
         # Fill in smooth depth behind the tools.
-        loss += cfg.lambda_tv * compute_tv_loss_targeted(
-            depth[None, None], ~frame.masks[None, None]
-        )
+        loss += cfg.lambda_tv * masked_total_variation(depth[..., None], ~mask)
         return loss, out
 
     @functools.partial(

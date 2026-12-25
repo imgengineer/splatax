@@ -1,20 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for losses, fused_l1_ssim_loss (CuTe vs JAX), FusedGaussianLosses, and regularizers."""
+"""Tests for the losses and regularizers, and of the fused L1+SSIM loss (CuTe vs. JAX)."""
 
 from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from splatax.losses import (
-    FusedGaussianLosses,
-    LinearLambdaScheduler,
-    compute_tv_loss_targeted,
     create_invisible_mask,
-    create_ssim_window,
     depth_l1_loss,
     dilate_mask,
     fused_l1_ssim_loss,
@@ -26,32 +23,53 @@ from splatax.losses import (
     lidar_distance_loss,
     lidar_intensity_loss,
     lidar_raydrop_loss,
+    masked_total_variation,
     mse_loss,
     opacity_reg_loss,
     out_of_bound_loss,
     scale_reg_loss,
     ssim_loss,
-    torch_ssim_loss,
+    ssim_map,
     total_variation_loss,
 )
 
 
+def _reference_ssim(pred, target) -> np.ndarray:
+    """SSIM of the pixels of two images ``(H, W)`` whose 11x11 windows lie inside, by definition."""
+    window = np.exp(-(np.arange(-5, 6) ** 2) / (2 * 1.5**2))
+    window = np.outer(window, window) / window.sum() ** 2
+    x, y = (
+        np.lib.stride_tricks.sliding_window_view(np.asarray(image, np.float64), (11, 11))
+        for image in (pred, target)
+    )
+
+    def mean(z):
+        return np.sum(z * window, axis=(-2, -1))
+
+    mx, my = mean(x), mean(y)
+    vx, vy, cov = mean(x * x) - mx**2, mean(y * y) - my**2, mean(x * y) - mx * my
+    c1, c2 = 0.01**2, 0.03**2
+    return (2 * mx * my + c1) * (2 * cov + c2) / ((mx**2 + my**2 + c1) * (vx + vy + c2))
+
+
 def test_photometric_depth_lidar_and_reg_losses():
     k1, k2 = jax.random.split(jax.random.key(70))
-    pred_nchw = jax.random.uniform(k1, (1, 3, 32, 32), dtype=jnp.float32)
-    target_nchw = jax.random.uniform(k2, (1, 3, 32, 32), dtype=jnp.float32)
+    pred = jax.random.uniform(k1, (2, 24, 32, 3), dtype=jnp.float32)
+    target = jax.random.uniform(k2, (2, 24, 32, 3), dtype=jnp.float32)
 
-    assert float(jnp.mean(l1_loss(pred_nchw, pred_nchw))) == pytest.approx(0.0, abs=1e-6)
-    assert float(jnp.mean(mse_loss(pred_nchw, pred_nchw))) == pytest.approx(0.0, abs=1e-6)
-    assert float(ssim_loss(pred_nchw, pred_nchw)) == pytest.approx(0.0, abs=1e-5)
+    assert float(jnp.mean(l1_loss(pred, pred))) == pytest.approx(0.0, abs=1e-6)
+    assert float(jnp.mean(mse_loss(pred, pred))) == pytest.approx(0.0, abs=1e-6)
+    assert float(ssim_loss(pred, pred)) == pytest.approx(0.0, abs=1e-5)
 
-    win = create_ssim_window(11, 3)
-    assert jnp.allclose(
-        ssim_loss(pred_nchw, target_nchw),
-        1.0 - jnp.mean(torch_ssim_loss(pred_nchw, target_nchw, win)),
-        atol=1e-5,
+    # Away from the border, the padding makes no difference to the SSIM of the evaluation.
+    similarity = ssim_map(pred, target)
+    assert similarity.shape == pred.shape
+    np.testing.assert_allclose(similarity[0], ssim_map(pred[0], target[0]), rtol=1e-6)
+    np.testing.assert_allclose(ssim_loss(pred, target), 1.0 - jnp.mean(similarity), rtol=1e-6)
+    np.testing.assert_allclose(
+        similarity[1, 5:-5, 5:-5, 2], _reference_ssim(pred[1, ..., 2], target[1, ..., 2]), atol=1e-5
     )
-    assert float(total_variation_loss(pred_nchw)) > 0.0
+    assert float(total_variation_loss(jnp.moveaxis(pred, -1, 1))) > 0.0
 
     # Depth L1 (inverse depth)
     d_pred = jnp.ones((1, 16, 16, 1), dtype=jnp.float32) * 2.0
@@ -78,26 +96,14 @@ def test_photometric_depth_lidar_and_reg_losses():
     assert float(lidar_raydrop_loss(jnp.array([0.2, 0.8]), jnp.array([0.0, 1.0]))) > 0.0
     assert float(lidar_background_loss(jnp.array([0.2, 0.8]), jnp.array([True, False]))) > 0.0
 
-    # FusedGaussianLosses + LinearLambdaScheduler
-    fused = FusedGaussianLosses(z_scale_threshold=0.2)
-    l_s, l_d, l_z, l_o = fused(scales, opas, scales[:, 2], pts, cuboid)
-    assert all(jnp.all(jnp.isfinite(x)) for x in (l_s, l_d, l_z, l_o))
-
-    sched = LinearLambdaScheduler(start=10, end=20, lambda_init=0.0, lambda_end=1.0)
-    assert sched(0, 5) == pytest.approx(0.0)
-    assert sched(0, 15) == pytest.approx(0.5)
-    assert sched(0, 25) == pytest.approx(1.0)
-
 
 @pytest.mark.parametrize("density_shape", [(4,), (4, 1)])
-def test_fused_gaussian_losses_visibility_keeps_density_shape(density_shape):
+def test_density_reg_visibility_keeps_density_shape(density_shape):
     densities = jnp.array([0.1, 0.2, 0.3, 0.4], dtype=jnp.float32).reshape(density_shape)
     visibility = jnp.array([1.0, 0.0, 1.0, 0.0], dtype=jnp.float32)
-    scales = jnp.full((4, 3), 0.5, dtype=jnp.float32)
-    fused = FusedGaussianLosses()
-    _, l_d, _, _ = fused.forward(scales, densities, scales[:, 2], scales, scales, visibility)
-    assert l_d.shape == density_shape
-    assert jnp.allclose(l_d, gaussian_density_reg(densities, visibility=visibility))
+    loss = gaussian_density_reg(densities, visibility=visibility)
+    assert loss.shape == density_shape
+    np.testing.assert_allclose(loss.reshape(-1), [0.1, 0.0, 0.3, 0.0])
 
 
 @pytest.mark.gpu
@@ -117,16 +123,20 @@ def test_fused_l1_ssim_cute_vs_jax(monkeypatch):
     assert jnp.allclose(g_cute, g_jax, atol=5e-3, rtol=5e-2)
 
 
-def test_regularizers_targeted_tv_and_masks():
-    img = jax.random.uniform(jax.random.key(72), (1, 3, 16, 16), dtype=jnp.float32)
+def test_masked_total_variation_and_masks():
+    img = jax.random.uniform(jax.random.key(72), (1, 16, 16, 3), dtype=jnp.float32)
     mask_2d = jnp.zeros((16, 16), dtype=jnp.float32).at[4:12, 4:12].set(1.0)
     dil = dilate_mask(mask_2d, kernel_size=3)
     assert float(jnp.sum(dil)) > float(jnp.sum(mask_2d))
 
-    mask_4d = mask_2d[None, None, :, :]
-    tv = compute_tv_loss_targeted(img, mask_4d)
-    assert float(tv) > 0.0
-    g = jax.grad(compute_tv_loss_targeted)(img, mask_4d)
+    mask = mask_2d[None, ..., None]
+    inside = np.asarray(img)[0, 3:12, 3:12]
+    want = sum(
+        np.mean(np.abs(np.diff(x, axis=axis))) for axis, x in enumerate((inside[:, 1:], inside[1:]))
+    )
+    np.testing.assert_allclose(masked_total_variation(img, mask), want, rtol=1e-5)
+    np.testing.assert_allclose(masked_total_variation(img[0], mask[0]), want, rtol=1e-5)
+    g = jax.grad(masked_total_variation)(img, mask)
     assert jnp.all(jnp.isfinite(g))
 
     m1 = jnp.zeros((16, 16), dtype=jnp.float32).at[0:4, 0:4].set(1.0)

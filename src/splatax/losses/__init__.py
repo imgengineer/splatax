@@ -1,18 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Loss functions, reductions, and regularizers."""
+"""Losses, regularizers and reductions."""
 
-from ._fused_regularizers import FusedGaussianLosses
 from ._losses import (
-    ENFORCE_CONTRACTS,
-    LinearLambdaScheduler,
     bce_clipped,
     bce_loss,
     bce_with_logits_loss,
     bilateral_grid_drift_loss,
     binocular_disparity_l1,
-    create_ssim_window,
     cross_entropy_loss,
     depth_inverse_mse,
     depth_l1_loss,
@@ -37,30 +33,24 @@ from ._losses import (
     pearson_depth_loss,
     reduce_mean,
     reduce_quantile,
-    reduce_sum,
     relu_sum,
     scale_reg_loss,
     smooth_l1_loss,
     ssim_loss,
-    torch_ssim_loss,
+    ssim_map,
     total_variation_loss,
     total_variation_temporal,
     weights_reg,
 )
-from ._masks import compute_tv_loss_targeted, create_invisible_mask, dilate_mask
+from ._masks import create_invisible_mask, dilate_mask, masked_total_variation
 
 __all__ = [
-    "ENFORCE_CONTRACTS",
-    "FusedGaussianLosses",
-    "LinearLambdaScheduler",
     "bce_clipped",
     "bce_loss",
     "bce_with_logits_loss",
     "bilateral_grid_drift_loss",
     "binocular_disparity_l1",
-    "compute_tv_loss_targeted",
     "create_invisible_mask",
-    "create_ssim_window",
     "cross_entropy_loss",
     "depth_inverse_mse",
     "depth_l1_loss",
@@ -79,6 +69,7 @@ __all__ = [
     "log_l1",
     "masked_l1",
     "masked_ssim",
+    "masked_total_variation",
     "mse_loss",
     "normal_cosine_loss",
     "opacity_reg_loss",
@@ -86,12 +77,11 @@ __all__ = [
     "pearson_depth_loss",
     "reduce_mean",
     "reduce_quantile",
-    "reduce_sum",
     "relu_sum",
     "scale_reg_loss",
     "smooth_l1_loss",
     "ssim_loss",
-    "torch_ssim_loss",
+    "ssim_map",
     "total_variation_loss",
     "total_variation_temporal",
     "weights_reg",

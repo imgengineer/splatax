@@ -29,8 +29,6 @@ from splatax.data import (
     multi_frame_depth_unprojection,
 )
 from splatax.losses import (
-    FusedGaussianLosses,
-    LinearLambdaScheduler,
     _masks as regularizers,
     bce_clipped,
     bilateral_grid_drift_loss,
@@ -46,7 +44,6 @@ from splatax.losses import (
     pearson_depth_loss,
     reduce_mean,
     reduce_quantile,
-    reduce_sum,
     relu_sum,
     smooth_l1_loss,
     total_variation_temporal,
@@ -524,11 +521,11 @@ def test_metrics_validation_npz_formats_and_export(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# splatax.losses & losses_fused & regularizers
+# splatax.losses
 # ---------------------------------------------------------------------------
 
 
-def test_losses_fused_and_regularizers(tmp_path):
+def test_losses_and_regularizers(tmp_path):
     p = jnp.array([0.2, 1.5, -0.5], dtype=jnp.float32)
     t = jnp.array([0.0, 0.0, 0.5], dtype=jnp.float32)
     assert huber_loss(p, t, delta=0.5).shape == (3,)
@@ -542,7 +539,7 @@ def test_losses_fused_and_regularizers(tmp_path):
     with pytest.raises(ValueError, match="shapes must match"):
         masked_l1(p, p[:2], jnp.ones_like(p))
     with pytest.raises(ValueError, match="shapes must match"):
-        masked_ssim(jnp.zeros((1, 3, 4, 4)), jnp.zeros((1, 3, 4, 5)), jnp.ones((1, 1, 4, 4)))
+        masked_ssim(jnp.zeros((1, 4, 4, 3)), jnp.zeros((1, 4, 5, 3)), jnp.ones((1, 4, 4, 1)))
     with pytest.raises(ValueError, match="shapes must match"):
         binocular_disparity_l1(p, p[:2])
 
@@ -565,18 +562,11 @@ def test_losses_fused_and_regularizers(tmp_path):
     with pytest.raises(ValueError, match="matching"):
         normal_cosine_loss(n, jnp.zeros((1, 2)))
     assert float(relu_sum(jnp.array([0.1, 1.5]), 0.5)) == pytest.approx(1.0)
-    assert float(weights_reg([jnp.ones((2, 3)), jnp.ones((2, 3))], dim=1)) == pytest.approx(3.0)
+    assert float(weights_reg([jnp.ones((2, 3)), jnp.ones((2, 3))], axis=1)) == pytest.approx(3.0)
 
     assert float(total_variation_temporal(jnp.ones((1, 1, 2, 2, 2)), jnp.ones((1,)))[0]) == 0.0
     tvt = total_variation_temporal(jnp.zeros((3, 1, 2, 2, 2)), jnp.ones((2,)))
     assert tvt.shape == (2,)
-
-    with pytest.raises(ValueError, match="update_frequency"):
-        LinearLambdaScheduler(0, 10, 1.0, update_frequency=0)
-    with pytest.raises(ValueError, match="strictly greater"):
-        LinearLambdaScheduler(10, 10, 1.0)
-    with pytest.raises(ValueError, match="total_stages|update_frequency"):
-        LinearLambdaScheduler(0, 5, 1.0, update_frequency=10)
 
     assert float(reduce_mean(d1)) == pytest.approx(2.5)
     with pytest.raises(ValueError, match="floating point"):
@@ -585,36 +575,16 @@ def test_losses_fused_and_regularizers(tmp_path):
         reduce_quantile(d1, 0.0)
     assert float(reduce_quantile(d1, 0.1)) == 0.0
     assert float(reduce_quantile(d1, 0.5)) == pytest.approx(1.5)
-    assert float(reduce_sum(d1)) == pytest.approx(10.0)
     assert gaussian_scale_reg(jnp.ones((2, 3)), visibility=jnp.array([1.0, 0.0])).sum() == 3.0
     assert bilateral_grid_drift_loss([]).shape == (0,)
 
-    mod = FusedGaussianLosses(z_scale_threshold=0.5)
-    out = mod.forward(
-        jnp.ones((2, 3)),
-        jnp.ones((2,)),
-        jnp.array([0.2, 1.0]),
-        jnp.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
-        jnp.array([2.0, 2.0, 2.0]),
-        visibility=jnp.array([1.0, 0.0]),
-    )
-    assert float(out[0][1].sum()) == 0.0 and float(out[2][1]) == pytest.approx(0.5)
-    assert (
-        float(
-            mod(
-                jnp.ones((2, 3)), jnp.ones((2,)), jnp.zeros((2,)), jnp.zeros((2, 3)), jnp.ones((3,))
-            )[0].sum()
-        )
-        == 6.0
-    )
-
     # Regularizers.
-    with pytest.raises(ValueError, match="4D"):
-        regularizers.compute_tv_loss_targeted(jnp.zeros((4, 4, 3)))
-    assert float(regularizers.compute_tv_loss_targeted(jnp.ones((1, 3, 4, 4)))) == 0.0
+    with pytest.raises(ValueError, match="H, W, C"):
+        regularizers.masked_total_variation(jnp.zeros((4, 4)))
+    assert float(regularizers.masked_total_variation(jnp.ones((1, 4, 4, 3)))) == 0.0
     with pytest.raises(ValueError, match="positive odd int"):
         regularizers.dilate_mask(jnp.ones((4, 4)), kernel_size=2)
-    with pytest.raises(ValueError, match="2D, 3D, or 4D"):
+    with pytest.raises(ValueError, match="H, W"):
         regularizers.dilate_mask(jnp.ones((4,)))
     assert regularizers.dilate_mask(jnp.ones((1, 4, 4))).shape == (1, 4, 4)
     assert regularizers.dilate_mask(jnp.ones((1, 1, 4, 4))).shape == (1, 1, 4, 4)

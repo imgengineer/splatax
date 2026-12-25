@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Loss functions, reductions, and schedulers matching gsplat.losses."""
+"""Losses, regularizers and reductions."""
 
 from __future__ import annotations
 
 import functools
-import os
 from collections.abc import Callable, Sequence
 
 import jax
@@ -16,13 +15,6 @@ from jax import Array
 
 from .._src.backend import use_cute, use_pallas
 from .._src.vma import vary_outputs, vma_bwd, vma_fwd
-
-#: Flag read from the environment at import time, ``True`` when ``GSPLAT_ENFORCE_CONTRACTS`` is
-#: ``"1"`` or ``PYTHONOPTIMIZE`` is ``"0"``. It is kept for compatibility with the gsplat 1.6.0
-#: API; splatax itself does not read it.
-ENFORCE_CONTRACTS: bool = (
-    os.environ.get("GSPLAT_ENFORCE_CONTRACTS") == "1" or os.environ.get("PYTHONOPTIMIZE") == "0"
-)
 
 
 def l1_loss(pred: Array, target: Array) -> Array:
@@ -82,50 +74,44 @@ def bce_clipped(input: Array, target: Array, eps: float = 0.001) -> Array:
     return -(t * jnp.log(p) + (1.0 - t) * jnp.log(1.0 - p))
 
 
-def create_ssim_window(window_size: int, channel: int, device=None) -> Array:
-    """Create 2D Gaussian SSIM window of shape [channel, 1, window_size, window_size]."""
-    del device
-    coords = jnp.arange(window_size, dtype=jnp.float32) - (window_size // 2)
-    gauss = jnp.exp(-(coords * coords) / (2.0 * 1.5 * 1.5))
-    gauss = gauss / jnp.sum(gauss)
+@functools.lru_cache(maxsize=32)
+def _ssim_window(window_size: int, channels: int) -> np.ndarray:
+    coords = np.arange(window_size, dtype=np.float32) - (window_size // 2)
+    gauss = np.exp(-(coords * coords) / (2.0 * 1.5 * 1.5))
+    gauss = gauss / np.sum(gauss)
     kernel_2d = gauss[:, None] * gauss[None, :]
-    return jnp.broadcast_to(kernel_2d[None, None, :, :], (channel, 1, window_size, window_size))
+    return np.broadcast_to(
+        kernel_2d[None, None, :, :], (channels, 1, window_size, window_size)
+    ).copy()
 
 
-def torch_ssim_loss(
-    img1: Array,
-    img2: Array,
-    window: Array,
-    window_size: int = 11,
-    channel: int = 3,
-) -> Array:
-    """Compute unreduced SSIM similarity map [B, C, H, W] (matching gsplat.losses.torch_ssim_loss).
-
-    Note: returns SSIM similarity in [-1, 1] (NOT 1 - SSIM), matching gsplat.
-    """
-    x1 = jnp.asarray(img1)
-    x2 = jnp.asarray(img2, dtype=x1.dtype)
-    w = jnp.asarray(window, dtype=x1.dtype)
+def _ssim_channels_first(pred: Array, target: Array, window_size: int) -> Array:
+    """:func:`ssim_map` in the layout ``(B, C, H, W)`` of the convolution."""
+    x1 = jnp.asarray(pred)
+    x2 = jnp.asarray(target, dtype=x1.dtype)
+    channels = x1.shape[-1]
+    x1, x2 = (jnp.moveaxis(x.reshape(-1, *x.shape[-3:]), -1, 1) for x in (x1, x2))
+    window = jnp.asarray(_ssim_window(window_size, channels), dtype=x1.dtype)
     pad = window_size // 2
 
-    def _conv(x: Array) -> Array:
+    def blur(x: Array) -> Array:
         return jax.lax.conv_general_dilated(
             x,
-            w,
+            window,
             window_strides=(1, 1),
             padding=((pad, pad), (pad, pad)),
             dimension_numbers=("NCHW", "OIHW", "NCHW"),
-            feature_group_count=channel,
+            feature_group_count=channels,
         )
 
-    mu1 = _conv(x1)
-    mu2 = _conv(x2)
+    mu1 = blur(x1)
+    mu2 = blur(x2)
     mu1_sq = mu1 * mu1
     mu2_sq = mu2 * mu2
     mu1_mu2 = mu1 * mu2
-    sigma1_sq = _conv(x1 * x1) - mu1_sq
-    sigma2_sq = _conv(x2 * x2) - mu2_sq
-    sigma12 = _conv(x1 * x2) - mu1_mu2
+    sigma1_sq = blur(x1 * x1) - mu1_sq
+    sigma2_sq = blur(x2 * x2) - mu2_sq
+    sigma12 = blur(x1 * x2) - mu1_mu2
     c1 = 0.01 * 0.01
     c2 = 0.03 * 0.03
     return ((2.0 * mu1_mu2 + c1) * (2.0 * sigma12 + c2)) / (
@@ -133,30 +119,23 @@ def torch_ssim_loss(
     )
 
 
-@functools.lru_cache(maxsize=32)
-def _cached_ssim_window(window_size: int, channel: int) -> np.ndarray:
-    coords = np.arange(window_size, dtype=np.float32) - (window_size // 2)
-    gauss = np.exp(-(coords * coords) / (2.0 * 1.5 * 1.5))
-    gauss = gauss / np.sum(gauss)
-    kernel_2d = gauss[:, None] * gauss[None, :]
-    return np.broadcast_to(
-        kernel_2d[None, None, :, :], (channel, 1, window_size, window_size)
-    ).copy()
+def ssim_map(pred: Array, target: Array, window_size: int = 11) -> Array:
+    """Structural similarity of images ``(..., H, W, C)`` in ``[0, 1]`` at each pixel and channel.
 
-
-def ssim_loss(img1: Array, img2: Array, window_size: int = 11) -> Array:
-    """Scalar structural dissimilarity loss 1 - mean(SSIM) on NCHW [B, C, H, W] images.
-
-    For GPU-fused 11x11 L1+SSIM on HWC images, use :func:`fused_l1_ssim_loss`.
+    As in the training loss of 3DGS, the window is a Gaussian with a standard deviation of 1.5
+    pixels, and the images are padded with zeros. The evaluation uses
+    :func:`splatax.metrics.ssim`, which pads them by reflection.
     """
-    x1 = jnp.asarray(img1)
-    x2 = jnp.asarray(img2, dtype=x1.dtype)
-    if x1.ndim == 3:
-        x1 = x1[None]
-        x2 = x2[None]
-    channel = int(x1.shape[1])
-    window = _cached_ssim_window(window_size, channel)
-    return 1.0 - jnp.mean(torch_ssim_loss(x1, x2, window, window_size=window_size, channel=channel))
+    ssim = _ssim_channels_first(pred, target, window_size)
+    return jnp.moveaxis(ssim, 1, -1).reshape(jnp.shape(pred))
+
+
+def ssim_loss(pred: Array, target: Array, window_size: int = 11) -> Array:
+    """``1 - mean(ssim_map(pred, target))`` for images ``(..., H, W, C)``.
+
+    :func:`fused_l1_ssim_loss` is faster on the GPU.
+    """
+    return 1.0 - jnp.mean(_ssim_channels_first(pred, target, window_size))
 
 
 @jax.custom_vjp
@@ -207,13 +186,18 @@ _fused_l1_ssim_pallas_op.defvjp(
 )
 
 
-def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 0.2) -> Array:
-    """Fast (1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM) on HWC [H, W, 3] or [B, H, W, 3].
+def fused_l1_ssim_loss(pred: Array, target: Array, ssim_lambda: float = 0.2) -> Array:
+    """Loss of 3DGS, ``(1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM)``.
 
-    Uses Pallas Mosaic GPU on Hopper/Blackwell (sm_90+), CuTe DSL on pre-Hopper GPUs, or pure JAX.
+    With ``ssim_lambda=0.2``, one GPU kernel computes the loss and its gradient.
+
+    Args:
+        pred: Images ``(H, W, 3)`` or ``(B, H, W, 3)``. A fourth channel is ignored.
+        target: Images of the same size with values in ``[0, 1]``, or ``uint8`` images.
+        ssim_lambda: Weight of the structural dissimilarity.
     """
-    pred = jnp.asarray(pred_hwc, dtype=jnp.float32)
-    target = jnp.asarray(target_hwc)
+    pred = jnp.asarray(pred, dtype=jnp.float32)
+    target = jnp.asarray(target)
     if pred.ndim == 4:
         losses = [
             fused_l1_ssim_loss(pred[i], target[i], ssim_lambda=ssim_lambda)
@@ -234,9 +218,7 @@ def fused_l1_ssim_loss(pred_hwc: Array, target_hwc: Array, ssim_lambda: float = 
         else target.astype(jnp.float32)
     )
     l1 = jnp.mean(jnp.abs(pred - t_f))
-    pred_nchw = jnp.moveaxis(pred, -1, 0)[None]
-    tgt_nchw = jnp.moveaxis(t_f, -1, 0)[None]
-    return (1.0 - ssim_lambda) * l1 + ssim_lambda * ssim_loss(pred_nchw, tgt_nchw)
+    return (1.0 - ssim_lambda) * l1 + ssim_lambda * ssim_loss(pred, t_f)
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))
@@ -342,7 +324,10 @@ def masked_l1(pred: Array, gt: Array, mask: Array) -> Array:
 
 
 def masked_ssim(pred: Array, gt: Array, mask: Array) -> Array:
-    """SSIM loss on NCHW [B, C, H, W] or CHW [C, H, W] masked images (pred * mask, gt * mask)."""
+    """:func:`ssim_loss` of ``pred * mask`` and ``gt * mask``.
+
+    The images have the shape ``(..., H, W, C)`` and ``mask`` ``(..., H, W, 1)``.
+    """
     p = jnp.asarray(pred)
     g = jnp.asarray(gt, dtype=p.dtype)
     if p.shape != g.shape:
@@ -515,9 +500,14 @@ def lidar_background_loss(
     return _masked_lidar_loss(p, target, valid_mask, loss_fn)
 
 
-def total_variation_loss(x: Array) -> Array:
-    """Squared total variation across spatial dims 2..ndim-1 of (B, C, d_2, ..., d_{k-1})."""
-    x = jnp.asarray(x)
+def total_variation_loss(grids: Array) -> Array:
+    """Mean squared difference between neighboring cells of grids ``(B, C, ...)``.
+
+    For grids with the channels before the spatial axes, such as those of
+    :class:`splatax.nn.BilateralGrid`. The means of the spatial axes are added.
+    :func:`masked_total_variation` is for images.
+    """
+    x = jnp.asarray(grids)
     batch_size = x.shape[0]
     total = jnp.asarray(0.0, dtype=x.dtype)
     for axis in range(2, x.ndim):
@@ -567,13 +557,13 @@ def relu_sum(value: Array, eps: float) -> Array:
     return jnp.sum(jax.nn.relu(jnp.asarray(value) - eps))
 
 
-def weights_reg(weights_list: Sequence[Array], dim: int = 1) -> Array:
-    """Compute the mean squared L2 norm, taken along ``dim``, of a list of weight arrays.
+def weights_reg(weights: Sequence[Array], axis: int = 1) -> Array:
+    """Compute the mean squared L2 norm, taken along ``axis``, of several weight arrays.
 
-    The squared norms of all arrays in ``weights_list`` are concatenated along the first axis
-    and averaged into a scalar.
+    The squared norms of all arrays in ``weights`` are concatenated along the first axis and
+    averaged into a scalar.
     """
-    return jnp.mean(jnp.concatenate([jnp.sum(jnp.asarray(w) ** 2, axis=dim) for w in weights_list]))
+    return jnp.mean(jnp.concatenate([jnp.sum(jnp.asarray(w) ** 2, axis=axis) for w in weights]))
 
 
 def identity_distance(grid: Array, num_rows: int = 3, num_cols: int = 4) -> Array:
@@ -591,48 +581,19 @@ def identity_distance(grid: Array, num_rows: int = 3, num_cols: int = 4) -> Arra
     return jnp.where(sq > 0.0, jnp.sqrt(safe_sq), 0.0)
 
 
-def total_variation_temporal(x: Array, loss_mask: Array) -> Array:
-    """Temporal squared difference along batch dim 0 of (B, C, D, H, W)."""
-    x = jnp.asarray(x)
+def total_variation_temporal(grids: Array, loss_mask: Array) -> Array:
+    """Mean squared difference between consecutive grids along the first axis, times ``loss_mask``.
+
+    Args:
+        grids: Array ``(B, ...)``, such as the bilateral grids of consecutive frames.
+        loss_mask: Weights ``(B - 1,)``.
+    """
+    x = jnp.asarray(grids)
     if x.shape[0] <= 1:
         return jnp.zeros((1,), dtype=x.dtype)
     diff = jnp.diff(x, axis=0)
     reduce_axes = tuple(range(1, x.ndim))
     return jnp.mean(diff * diff, axis=reduce_axes) * jnp.asarray(loss_mask, dtype=x.dtype)
-
-
-class LinearLambdaScheduler:
-    """Piecewise-stepped linear weight scheduler matching gsplat.losses.LinearLambdaScheduler."""
-
-    def __init__(
-        self,
-        start: int,
-        end: int,
-        lambda_init: float,
-        lambda_end: float = 0.0,
-        update_interval: str = "step",
-        update_frequency: int = 1,
-    ) -> None:
-        if update_frequency <= 0:
-            raise ValueError("update_frequency must be positive")
-        if end <= start:
-            raise ValueError("end must be strictly greater than start")
-        total_stages = (end - start) // update_frequency
-        if total_stages <= 0:
-            raise ValueError("(end - start) // update_frequency must be positive")
-        self.start = int(start)
-        self.end = int(end)
-        self.lambda_init = float(lambda_init)
-        self.lambda_end = float(lambda_end)
-        self.update_interval = update_interval
-        self.update_frequency = int(update_frequency)
-        self.total_stages = int(total_stages)
-
-    def __call__(self, epoch: int, global_step: int) -> float:
-        counter = global_step if self.update_interval == "step" else epoch
-        cur_stage = (counter - self.start) // self.update_frequency
-        r = max(0.0, min(1.0, cur_stage / self.total_stages))
-        return (1.0 - r) * self.lambda_init + r * self.lambda_end
 
 
 def reduce_mean(value: Array, mask: Array | None = None) -> Array:
@@ -671,11 +632,6 @@ def reduce_quantile(value: Array, quantile: float) -> Array:
         return jnp.zeros((), dtype=flat.dtype)
     neg_smallest, _ = jax.lax.top_k(-flat, k)
     return jnp.mean(-neg_smallest)
-
-
-def reduce_sum(value: Array) -> Array:
-    """Reduce ``value`` to the sum of its entries."""
-    return jnp.sum(jnp.asarray(value))
 
 
 def gaussian_scale_reg(scales: Array, visibility: Array | None = None) -> Array:
@@ -723,14 +679,11 @@ def bilateral_grid_drift_loss(
 
 
 __all__ = [
-    "ENFORCE_CONTRACTS",
-    "LinearLambdaScheduler",
     "bce_clipped",
     "bce_loss",
     "bce_with_logits_loss",
     "bilateral_grid_drift_loss",
     "binocular_disparity_l1",
-    "create_ssim_window",
     "cross_entropy_loss",
     "depth_inverse_mse",
     "depth_l1_loss",
@@ -755,12 +708,11 @@ __all__ = [
     "pearson_depth_loss",
     "reduce_mean",
     "reduce_quantile",
-    "reduce_sum",
     "relu_sum",
     "scale_reg_loss",
     "smooth_l1_loss",
     "ssim_loss",
-    "torch_ssim_loss",
+    "ssim_map",
     "total_variation_loss",
     "total_variation_temporal",
     "weights_reg",

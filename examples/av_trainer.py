@@ -320,9 +320,7 @@ def make_train_step(max_steps: int, lr: float, max_degree: int, strategy: MCMCSt
 
         is_used = ~view.sky if view.mask is None else ~view.sky & view.mask
         loss = 0.8 * reduce_mean(jnp.mean(l1_loss(out.rgb, view.rgb), axis=-1), mask=is_used)
-        loss += 0.2 * ssim_loss(
-            jnp.moveaxis(jnp.clip(out.rgb, 0.0, 1.0), -1, 1), jnp.moveaxis(view.rgb, -1, 1)
-        )
+        loss += 0.2 * ssim_loss(jnp.clip(out.rgb, 0.0, 1.0), view.rgb)
         loss += 0.001 * jnp.mean(out.alpha[..., 0] * view.sky)
         # Means over the Gaussians without the padding.
         is_active = jnp.arange(gaussians.num_gaussians) < n
