@@ -200,7 +200,8 @@ def project_3dgs(
             is ``None``; they need not be normalized.
         scales: Per-axis scales, ``(..., N, 3)``, used when ``covars`` is ``None``.
         viewmats: World-to-camera matrices, ``(..., C, 4, 4)``.
-        Ks: Camera intrinsics, ``(..., C, 3, 3)``.
+        Ks: Camera intrinsics, ``(..., C, 3, 3)``. The Pallas and CuTe backends have no gradient
+            with respect to them.
         width: Image width in pixels.
         height: Image height in pixels.
         eps2d: Value added to the diagonal of each 2D covariance, acting as a low-pass filter.
@@ -452,7 +453,8 @@ def project_2dgs(
         quats: Rotations as ``(w, x, y, z)`` quaternions, ``(..., N, 4)``.
         scales: Scales, ``(..., N, 3)``; only the two in-plane components are used.
         viewmats: World-to-camera matrices, ``(..., C, 4, 4)``.
-        Ks: Camera intrinsics, ``(..., C, 3, 3)``.
+        Ks: Camera intrinsics, ``(..., C, 3, 3)``. The Pallas and CuTe backends have no gradient
+            with respect to them.
         width: Image width in pixels.
         height: Image height in pixels.
         near_plane: Near clipping depth.

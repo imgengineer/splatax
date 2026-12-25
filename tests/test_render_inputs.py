@@ -18,6 +18,7 @@ import pytest
 
 from _pallas_helpers import _backend_env
 from splatax import ActivatedGaussians, Cameras, RenderConfig, render
+from splatax.nn import correct_poses
 
 W, H, N, C = 40, 24, 24, 2
 _GPU_BACKENDS = [
@@ -253,6 +254,39 @@ def test_gaussians_that_are_not_finite_change_no_gradient(backend, kind):
                 # JAX backend by up to 2e-5 of the largest one, also with the same inputs.
                 atol = 1e-4 * np.abs(w[others]).max()
                 np.testing.assert_allclose(g[others], w[others], atol=atol, err_msg=where)
+
+
+@pytest.mark.parametrize("kind", ["3dgs", "2dgs", "3dgut", "distance", "ray_depth"])
+@pytest.mark.parametrize("backend_name", _GPU_BACKENDS)
+def test_gradients_of_one_view(backend_name, kind):
+    """They agree with pure JAX, also in memory that contains other values before."""
+    config = {
+        "3dgs": RenderConfig(depth="expected"),
+        "2dgs": RenderConfig(depth="expected", method="2dgs"),
+        "3dgut": RenderConfig(depth="expected", method="3dgut"),
+        "distance": RenderConfig(depth="expected", method="3dgut", depth_order="distance"),
+        "ray_depth": RenderConfig(depth="expected", method="3dgut", ray_depth=True),
+    }[kind]
+    (gaussians, colors), cameras = _gaussians(), _cameras()
+    view = cameras.replace(viewmats=cameras.viewmats[1:], Ks=cameras.Ks[1:])
+
+    def loss(gaussians, motion):
+        # The entries of a view matrix have no defined gradient, the motions of a camera do.
+        camera = correct_poses(motion, view, jnp.zeros((1,), jnp.int32))
+        out = render(gaussians, camera, config, colors=colors)
+        return jnp.mean(out.rgb**2) + jnp.mean(out.depth)
+
+    grad = jax.grad(loss, argnums=(0, 1))
+    inputs = jax.tree.map(jnp.asarray, gaussians), jnp.zeros((1, 9))
+    with _backend_env("jax"):
+        want = grad(*inputs)
+    for array in [jnp.full((2**k,), jnp.nan) for k in range(5, 25)]:
+        jax.block_until_ready(array).delete()  # The kernels get this memory again.
+    with _backend_env(backend_name):
+        got = grad(*inputs)
+    for (path, w), g in zip(jax.tree.leaves_with_path(want), jax.tree.leaves(got), strict=True):
+        atol = 1e-3 * float(jnp.abs(w).max())
+        np.testing.assert_allclose(g, w, atol=atol, err_msg=jax.tree_util.keystr(path))
 
 
 def test_render_runs_under_vmap(backend):

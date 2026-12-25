@@ -10,12 +10,10 @@ from jax import Array
 
 from ..cameras import (
     Cameras,
-    ShutterType,
     UnscentedTransform,
     create_camera_model,
-    interpolate_pose7,
+    mid_exposure_points,
     viewmat_to_pose7,
-    world_point_to_cam_pose7,
 )
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ..numerics import _mask_nonfinite_rows, _quat_to_rotmat
@@ -97,16 +95,7 @@ def _fully_fused_projection_with_ut(
     cov11 = jnp.sum(wc * diff[..., 1] * diff[..., 1], axis=-1)
 
     # Center camera-space coordinates for depth & culling
-    pose_mid = (
-        viewmat_to_pose7(viewmats)
-        if (cameras.shutter == ShutterType.GLOBAL or viewmats_end is None)
-        else interpolate_pose7(
-            viewmat_to_pose7(viewmats),
-            viewmat_to_pose7(viewmats_end),
-            jnp.full(viewmats.shape[:-2], 0.5, dtype=dtype),
-        )
-    )
-    means_c = world_point_to_cam_pose7(pose_mid[..., :, None, :], means[..., None, :, :])
+    means_c = mid_exposure_points(cameras, means[..., None, :, :])
     radial_dist = jnp.linalg.norm(means_c, axis=-1)
     use_radial_culling = (not global_z_order) and (cameras.model in ("lidar", "ftheta"))
     cull_depth = radial_dist if use_radial_culling else means_c[..., 2]

@@ -178,13 +178,14 @@ class WindshieldDistortion(struct.PyTreeNode):
 class Cameras(struct.PyTreeNode):
     """``C`` cameras that share an image size and a camera model.
 
-    A pytree: the arrays are leaves, so ``jax.grad`` can optimize poses and intrinsics, and the
-    image size and the camera model are static. Leading dimensions ``...`` render a batch of
-    scenes with their own cameras.
+    A pytree: the arrays are leaves, so ``jax.grad`` can optimize the poses, and the image size and
+    the camera model are static. Leading dimensions ``...`` render a batch of scenes with their own
+    cameras.
 
     Attributes:
         viewmats: World-to-camera matrices, ``[..., C, 4, 4]``.
-        Ks: Intrinsics in pixels, ``[..., C, 3, 3]``. Not used by a LiDAR.
+        Ks: Intrinsics in pixels, ``[..., C, 3, 3]``. Not used by a LiDAR. On a GPU, they only have
+            a gradient with ``method="3dgut"``.
         width: Image width in pixels. The number of columns for a LiDAR.
         height: Image height in pixels. The number of rows for a LiDAR.
         model: ``"pinhole"``, ``"ortho"``, ``"fisheye"``, ``"ftheta"`` or ``"lidar"``.
@@ -365,6 +366,15 @@ def interpolate_pose7(pose0: Array, pose1: Array, tau: Array) -> Array:
 def world_point_to_cam_pose7(pose: Array, point_w: Array) -> Array:
     """Transform world point to camera frame via W2C 7D pose."""
     return _quat_rotate(pose[..., 3:7], point_w) + pose[..., :3]
+
+
+def mid_exposure_points(cameras: Cameras, points: Array) -> Array:
+    """World points [..., C or 1, N, 3] in camera space at half of the exposure, [..., C, N, 3]."""
+    pose = viewmat_to_pose7(cameras.viewmats.astype(points.dtype))
+    if cameras.shutter != ShutterType.GLOBAL and cameras.viewmats_end is not None:
+        end = viewmat_to_pose7(cameras.viewmats_end.astype(points.dtype))
+        pose = interpolate_pose7(pose, end, jnp.full(pose.shape[:-1], 0.5, points.dtype))
+    return world_point_to_cam_pose7(pose[..., None, :], points)
 
 
 def cam_ray_to_world_pose7(

@@ -17,7 +17,7 @@ import jax.numpy as jnp
 from jax import Array
 
 from .._src.backend import use_cute, use_pallas
-from .._src.cameras import Cameras
+from .._src.cameras import Cameras, mid_exposure_points
 from .._src.ops.projection import project_3dgs, project_3dgut, spherical_harmonics
 from .._src.ops.rasterization import rasterize_3dgs, rasterize_3dgut
 from ..gaussians import ActivatedGaussians
@@ -89,6 +89,16 @@ class Projected3D(NamedTuple):
 def _channel_chunk(config: RenderConfig) -> int:
     # Up to 8 channels take the fused backward pass, the only deterministic one.
     return min(config.channel_chunk, 8) if config.deterministic else config.channel_chunk
+
+
+def _center_depths(means: Array, radii: Array, cameras: Cameras, by_z: bool) -> Array:
+    """``depths`` of :func:`project_3dgut`, whose GPU kernels have no gradient."""
+    # Gaussians that are not visible may have values that are not finite.
+    visible = jnp.any(radii > 0, axis=-1, keepdims=True)
+    points = mid_exposure_points(cameras, jnp.where(visible, means[..., None, :, :], 0.0))
+    if by_z and cameras.model != "lidar":
+        return points[..., 2]
+    return jnp.linalg.norm(jnp.where(visible, points, 1.0), axis=-1)
 
 
 def _map_projections(fn: Callable[..., Array], *projections: _Projection) -> _Projection:
@@ -347,8 +357,13 @@ def project_3d(
             extra_dim = int(extras.shape[-1])
             parts.append(extras)
         if config.depth is not None:
-            # The rasterizer replaces this channel by the distance along each ray.
-            z = jnp.zeros_like(proj.depths) if config.ray_depth else proj.depths
+            if config.ray_depth:
+                # The rasterizer replaces this channel by the distance along each ray.
+                z = jnp.zeros_like(proj.depths)
+            elif eval3d:
+                z = _center_depths(means, proj.radii, cams, config.depth_order == "z")
+            else:
+                z = proj.depths
             parts.append(z[..., None])
         if not parts:
             raise ValueError("Nothing to render: enable color or depth, or pass extras")
