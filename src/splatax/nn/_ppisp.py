@@ -70,7 +70,7 @@ def apply_ppisp(params: dict[str, Array], rgb: Array, view_ids: Array, camera_id
     eye3 = jnp.eye(3, dtype=jnp.float32)[None]
     cm = eye3 + _take_fixed_order(params["color_matrix_delta"], img_idx)  # (B, 3, 3)
     cb = _take_fixed_order(params["color_bias"], img_idx)[:, None, None, :]  # (B, 1, 1, 3)
-    x = jnp.einsum("bij,bhwj->bhwi", cm, x) + cb
+    x = jnp.einsum("bij,bhwj->bhwi", cm, x, precision="highest") + cb
 
     # 4. Per-camera smooth CRF gamma curve: safe_pos(x) ** exp(gamma_delta)
     gamma_delta = _take_fixed_order(params["crf_gamma_delta"], cam_idx)
