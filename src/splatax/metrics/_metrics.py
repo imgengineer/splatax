@@ -21,15 +21,17 @@ import functools
 import math
 import os
 import warnings
-from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax import struct
 from jax import Array
 
+from .._src.numerics import NO_AUTOTUNING
 from ._color_correct import color_correct_quadratic
 
 #: LPIPS backbones accepted by :class:`LPIPS`, either ``"alex"`` (AlexNet) or ``"vgg"`` (VGG16).
@@ -61,22 +63,39 @@ _VGG_TORCH_STAGES: tuple[tuple[tuple[int, int] | None, tuple[tuple[int, int, int
 )
 
 
-@dataclass(frozen=True)
-class _ConvOp:
-    weight: np.ndarray  # [O, I, kH, kW]
-    bias: np.ndarray  # [O]
-    stride: int = 1
-    padding: int | Literal["SAME"] = "SAME"
+class _ConvOp(struct.PyTreeNode):
+    weight: Array | np.ndarray  # [O, I, kH, kW]
+    bias: Array | np.ndarray  # [O]
+    stride: int = struct.field(pytree_node=False, default=1)
+    padding: int | Literal["SAME"] = struct.field(pytree_node=False, default="SAME")
 
 
-@dataclass(frozen=True)
-class _LPIPSStage:
-    pool_kernel: int | None
-    pool_stride: int | None
+class _LPIPSStage(struct.PyTreeNode):
+    pool_kernel: int | None = struct.field(pytree_node=False)
+    pool_stride: int | None = struct.field(pytree_node=False)
     convs: tuple[_ConvOp, ...]
-    lin_weight: np.ndarray  # [C_out]
+    lin_weight: Array | np.ndarray  # [C_out]
 
 
+def _compiled_outside_jit(fn: Callable[..., Array], **jit_options: Any) -> Callable[..., Array]:
+    """``fn(image, ...)``, which compiles itself when it is called outside of ``jax.jit``.
+
+    XLA would try several algorithms for each convolution, which takes seconds and up to 1 GB of
+    memory. The option against it is only allowed for the outermost ``jax.jit``.
+    """
+    compiled = jax.jit(fn, compiler_options=NO_AUTOTUNING, **jit_options)
+
+    @functools.wraps(fn)
+    def call(image: Array, *args: Any) -> Array:
+        # Inside of jax.jit, this is a tracer even for a constant. Under differentiation alone, it
+        # is the value.
+        is_inside_jit = isinstance(jax.lax.stop_gradient(image), jax.core.Tracer)
+        return (fn if is_inside_jit else compiled)(image, *args)
+
+    return call
+
+
+@jax.jit
 def psnr(
     pred: Array,
     target: Array,
@@ -96,8 +115,7 @@ def psnr(
         mse = jnp.sum(diff2 * m) / jnp.maximum(jnp.sum(m), 1.0)
     else:
         mse = jnp.mean(diff2)
-    dr2 = jnp.asarray(float(data_range) ** 2, dtype=jnp.float32)
-    return 10.0 * jnp.log10(dr2 / jnp.maximum(mse, jnp.asarray(eps, dtype=jnp.float32)))
+    return 10.0 * jnp.log10(data_range**2 / jnp.maximum(mse, eps))
 
 
 def _gaussian_window(window_size: int, sigma: float = 1.5) -> np.ndarray:
@@ -134,6 +152,12 @@ def ssim(
         raise ValueError(
             f"Images must be more than {pad} pixels high and wide, got shape {p.shape}"
         )
+    return _mean_ssim(p, t, window_size)
+
+
+@functools.partial(_compiled_outside_jit, static_argnums=2)
+def _mean_ssim(p: Array, t: Array, window_size: int) -> Array:
+    pad = window_size // 2
     widths = ((0, 0), (pad, pad), (pad, pad), (0, 0))
     p, t = jnp.pad(p, widths, mode="reflect"), jnp.pad(t, widths, mode="reflect")
     channel = int(p.shape[-1])
@@ -437,9 +461,7 @@ def _max_pool_2d_nchw(x: Array, kernel: int, stride: int) -> Array:
 
 
 def _conv2d_relu_nchw(x: Array, op: _ConvOp) -> Array:
-    w = jnp.asarray(op.weight, dtype=jnp.float32)
-    b = jnp.asarray(op.bias, dtype=jnp.float32)[None, :, None, None]
-    kh, kw = w.shape[2], w.shape[3]
+    kh, kw = op.weight.shape[2:]
     if op.padding == "SAME":
         eff_stride = (
             op.stride if (x.shape[-2] >= 2 * op.stride and x.shape[-1] >= 2 * op.stride) else 1
@@ -457,15 +479,16 @@ def _conv2d_relu_nchw(x: Array, op: _ConvOp) -> Array:
     return jax.nn.relu(
         jax.lax.conv_general_dilated(
             x,
-            w,
+            op.weight,
             window_strides=(eff_stride, eff_stride),
             padding=padding,
             dimension_numbers=("NCHW", "OIHW", "NCHW"),
         )
-        + b
+        + op.bias[:, None, None]
     )
 
 
+@_compiled_outside_jit
 def _lpips_forward(
     pred_nchw: Array,
     target_nchw: Array,
@@ -492,8 +515,8 @@ def _lpips_forward(
         nx = x / jnp.sqrt(jnp.sum(x * x, axis=1, keepdims=True) + eps)
         ny = y / jnp.sqrt(jnp.sum(y * y, axis=1, keepdims=True) + eps)
         diff2 = (nx - ny) ** 2
-        lw = jnp.asarray(stage.lin_weight, dtype=jnp.float32)[None, :, None, None]
-        stage_dist = jnp.mean(jnp.sum(diff2 * lw, axis=1), axis=(1, 2))
+        weighted = diff2 * stage.lin_weight[:, None, None]
+        stage_dist = jnp.mean(jnp.sum(weighted, axis=1), axis=(1, 2))
         total = total + stage_dist
     return jnp.mean(total)
 
@@ -559,6 +582,10 @@ def export_torch_lpips_weights(
 class LPIPS:
     """Pure-JAX multi-scale Learned Perceptual Image Patch Similarity (AlexNet / VGG).
 
+    On a GPU, the convolutions use TF32, as in PyTorch. This hardly changes the value, but the
+    gradient for similar images by a few percent. ``jax.default_matmul_precision("highest")``
+    avoids that.
+
     Args:
         net: Backbone architecture (``"alex"`` or ``"vgg"``).
         weights_path: Optional path to a pretrained ``.npz`` weights archive.
@@ -601,7 +628,8 @@ class LPIPS:
                 )
 
         self.weights_path: str | None = str(resolved) if resolved is not None else None
-        self._stages, self._is_pretrained = _load_lpips_stages(net, self.weights_path)
+        stages, self._is_pretrained = _load_lpips_stages(net, self.weights_path)
+        self._stages = jax.tree.map(jnp.asarray, stages)
 
         if not self._is_pretrained and backend == "auto" and warn_on_fallback:
             if net not in _WARNED_FALLBACK_NETS:
@@ -664,6 +692,9 @@ def lpips(
     )(pred, target)
 
 
+_color_corrected = _compiled_outside_jit(color_correct_quadratic)
+
+
 def compute_image_metrics(
     pred: Array,
     target: Array,
@@ -676,17 +707,11 @@ def compute_image_metrics(
     p = jnp.clip(jnp.asarray(pred, dtype=jnp.float32), 0.0, 1.0)
     t = jnp.clip(jnp.asarray(target, dtype=jnp.float32), 0.0, 1.0)
     lp = lpips_fn if lpips_fn is not None else LPIPS(net=lpips_net)
-    out = {
-        "psnr": float(psnr(p, t)),
-        "ssim": float(ssim(p, t)),
-        "lpips": float(lp(p, t)),
-    }
+    out = {"psnr": psnr(p, t), "ssim": ssim(p, t), "lpips": lp(p, t)}
     if color_correct:
-        p_cc = jnp.clip(color_correct_quadratic(p, t), 0.0, 1.0)
-        out["cc_psnr"] = float(psnr(p_cc, t))
-        out["cc_ssim"] = float(ssim(p_cc, t))
-        out["cc_lpips"] = float(lp(p_cc, t))
-    return out
+        p_cc = _color_corrected(p, t)
+        out |= {"cc_psnr": psnr(p_cc, t), "cc_ssim": ssim(p_cc, t), "cc_lpips": lp(p_cc, t)}
+    return {name: float(value) for name, value in jax.device_get(out).items()}
 
 
 __all__ = [

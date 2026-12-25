@@ -5,10 +5,8 @@
 
 from __future__ import annotations
 
-import functools
 import time
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Any
 
 import jax
@@ -16,16 +14,11 @@ import jax.numpy as jnp
 from jax import Array
 
 from ..data._loading import Frame
-from ..metrics._metrics import LPIPS, LPIPSNet, _resolve_weights_path, compute_image_metrics
+from ..metrics import LPIPS, compute_image_metrics
 from ..nn import apply_ppisp
 from ..rendering import render
 from ._render import render_config
 from ._state import TrainState, rendered_gaussians
-
-
-@functools.lru_cache(maxsize=2)
-def _lpips(net: LPIPSNet, weights_path: Path | None) -> LPIPS:
-    return LPIPS(net, weights_path=weights_path)
 
 
 @jax.jit
@@ -74,7 +67,7 @@ def evaluate(
     if color_correct is None:
         color_correct = config.eval_color_correct
     if lpips_fn is None:
-        lpips_fn = _lpips(config.lpips_net, _resolve_weights_path(config.lpips_net, None))
+        lpips_fn = LPIPS(config.lpips_net)
     gaussians = rendered_gaussians(state)
     isp_params: dict[str, Any] = {}
     num_cameras = 0

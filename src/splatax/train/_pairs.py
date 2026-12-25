@@ -15,8 +15,7 @@ import numpy as np
 from jax import Array
 
 from .._src.cameras import Cameras
-from .._src.constants import MAX_ISECTS
-from .._src.kernel_utils import _check_isects
+from .._src.kernel_utils import _check_isects, round_up_isects
 from ._config import TrainConfig
 
 
@@ -55,15 +54,6 @@ def empty_record(device: jax.Device) -> Array:
     return jax.device_put(np.zeros((2,), dtype=np.int32), device)
 
 
-def _round_up(n: int) -> int:
-    """1 or 1.5 times a power of two, so that few different sizes are compiled."""
-    if n <= 1024:
-        return 1024
-    power = 1 << (n - 1).bit_length()
-    between = 3 * (power >> 2)
-    return min(between if n <= between else power, MAX_ISECTS)
-
-
 def pair_limits(buffer: PairBuffer, config: TrainConfig, cameras: Cameras, rows: int) -> PairLimits:
     """Sizes for a step that renders ``rows`` Gaussians.
 
@@ -76,7 +66,7 @@ def pair_limits(buffer: PairBuffer, config: TrainConfig, cameras: Cameras, rows:
     reserved = None
     if rows > 8192:
         first = max(projected * (8 if config.method == "2dgs" else 4), 1 << 20)
-        reserved = min(_round_up(max(first, buffer.size)), default)
+        reserved = min(round_up_isects(max(first, buffer.size)), default)
     if buffer.demand > 0:
         reserved = min(max(buffer.demand, reserved or default), bound)
     return PairLimits(reserved, default, bound)
@@ -91,7 +81,7 @@ def check_pairs(buffer: PairBuffer, limits: PairLimits) -> PairBuffer:
     required, dropped = _check_isects(int(record[0])), bool(record[1])
     size, demand = buffer.size, buffer.demand
     if dropped:
-        demand = max(demand, min(_round_up(2 * required), max(limits.bound, required)))
+        demand = max(demand, min(round_up_isects(2 * required), max(limits.bound, required)))
         reserved = f"{limits.reserved or limits.default:,}"
         warnings.warn(
             f"The last training steps dropped (tile, Gaussian) pairs: they needed {required:,}, "
@@ -104,5 +94,5 @@ def check_pairs(buffer: PairBuffer, limits: PairLimits) -> PairBuffer:
         and limits.reserved < limits.default
         and required >= int(0.75 * limits.reserved)
     ):
-        size = min(_round_up(max(2 * required, int(1.5 * limits.reserved))), limits.default)
+        size = min(round_up_isects(max(2 * required, int(1.5 * limits.reserved))), limits.default)
     return PairBuffer(empty_record(next(iter(buffer.record.devices()))), size, demand)

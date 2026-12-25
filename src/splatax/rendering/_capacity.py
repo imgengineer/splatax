@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 
 from .._src.backend import get_backend
-from .._src.kernel_utils import _check_isects
+from .._src.kernel_utils import _check_isects, round_up_isects
 from .._src.numerics import REPRODUCIBLE
 from ._config import RenderConfig
 
@@ -37,9 +37,8 @@ def _compiled(
     return jax.jit(call, static_argnums=(1, 2, 3), compiler_options=options)
 
 
-def _round_up(required: int) -> int:
-    """Power of two, so that views with similar counts share a compiled function."""
-    return 1 << max(_check_isects(required) - 1, 4095).bit_length()
+def _capacity_for(required: int) -> int:
+    return round_up_isects(max(_check_isects(required), 4096))
 
 
 def render_compiled(
@@ -76,14 +75,14 @@ def render_compiled(
     if capacity is None:
         one_pair = dataclasses.replace(config, max_intersections=1)
         required = _compiled(render, count=True)(known, one_pair, static, backend)
-        capacity = _round_up(int(required))
+        capacity = _capacity_for(int(required))
     while True:
         enough = dataclasses.replace(config, max_intersections=capacity)
         out = compiled(inputs, enough, static, backend)
         if not bool(out.overflow):
             _capacities[key] = capacity
             return out
-        capacity = _round_up(int(out.required_intersections))
+        capacity = _capacity_for(int(out.required_intersections))
 
 
 __all__ = ["render_compiled"]

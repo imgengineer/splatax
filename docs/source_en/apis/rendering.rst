@@ -168,8 +168,9 @@ Compilation and Memory
 Outside ``jax.jit``, :func:`~splatax.render` compiles itself and keeps the compiled function for
 further calls with the same settings and shapes. JAX fixes the sizes of all arrays at compile time,
 but the number of (tile, Gaussian) pairs depends on the view. The first call therefore counts the
-pairs and reserves memory for them, rounded up to a power of two. A later view that needs more is
-rendered again with more memory, so no pairs are missing from the result.
+pairs and reserves memory for them, rounded up so that similar views can use the same function. A
+later view that needs more is rendered again with more memory, so no pairs are missing from the
+result.
 
 Inside ``jax.jit``, the values are unknown, and ``RenderConfig.max_intersections`` fixes the memory
 in advance. ``None`` reserves 32 pairs for each Gaussian and camera, 64 with tiles of 4 or 8 pixels,

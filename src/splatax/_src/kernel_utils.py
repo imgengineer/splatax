@@ -43,6 +43,15 @@ def _check_isects(n: int) -> int:
     return n
 
 
+def round_up_isects(n: int) -> int:
+    """1 or 1.5 times a power of two, so that few different buffer sizes are compiled."""
+    if n <= 1024:
+        return 1024
+    power = 1 << (n - 1).bit_length()
+    between = 3 * (power >> 2)
+    return min(between if n <= between else power, MAX_ISECTS)
+
+
 def _hold_isect_offsets(offsets: Array) -> Array:
     """Hold int32 prefix sums of tile counts at ``MAX_ISECTS + 1`` once they exceed ``MAX_ISECTS``.
 
