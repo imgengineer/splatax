@@ -200,7 +200,6 @@ def project_3d(
             sh_degree,
             options.active_sh_degree,
             pallas=projection_backend == "pallas",
-            is_2dgs=False,
         )
 
     tile_count_spec: tuple[int, int, int, bool] | None = None

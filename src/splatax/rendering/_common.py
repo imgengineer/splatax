@@ -160,7 +160,6 @@ def pack_sh3_inputs(
     active_degree: Array | None,
     *,
     pallas: bool,
-    is_2dgs: bool,
 ) -> tuple[Array, Array, Array, Array] | None:
     """Defer eligible SH3 evaluation to the compact rasterizer's packing kernel."""
     n = means.shape[-2]
@@ -178,19 +177,11 @@ def pack_sh3_inputs(
         if not _is_blackwell():
             return None
 
-    def degree_array() -> Array:
-        if active_degree is None:
-            return jnp.full((1,), 3, dtype=jnp.int32)
-        return jnp.asarray(active_degree, dtype=jnp.int32).reshape(1)
-
-    # Preserve the existing StableHLO operation order and compilation cache keys.
-    # Blackwell 3DGS reshapes the degree after the three feature buffers.
-    degree = None if pallas and not is_2dgs else degree_array()
     return (
         means.reshape(-1),
         viewmats.astype(jnp.float32).reshape(-1),
         coeffs[1].reshape(-1),
-        degree if degree is not None else degree_array(),
+        jnp.asarray(3 if active_degree is None else active_degree, dtype=jnp.int32).reshape(1),
     )
 
 

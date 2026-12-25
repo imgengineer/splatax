@@ -226,7 +226,6 @@ def project_2d(
             sh_degree,
             options.active_sh_degree,
             pallas=True,
-            is_2dgs=True,
         )
     # The rasterizer renders depth as one more channel after the colors. It takes the depth
     # values separately so the concatenated features (and the split of their gradient) need not
