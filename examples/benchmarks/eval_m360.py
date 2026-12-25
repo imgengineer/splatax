@@ -989,11 +989,10 @@ def run_eval(
             )
             K = jnp.asarray(np.asarray(item["K"], dtype=np.float32)[None])
             t_r0 = time.perf_counter()
-            out = render(gaussians, Cameras(vm, K, w0, h0), config)
-            pred = jax.block_until_ready(jnp.clip(out.rgb[0], 0.0, 1.0))
+            out = jax.block_until_ready(render(gaussians, Cameras(vm, K, w0, h0), config))
             if i > 0:
                 render_ms_total += (time.perf_counter() - t_r0) * 1000.0
-            m = compute_image_metrics(pred, gt, lpips_fn=lp)
+            m = compute_image_metrics(jnp.clip(out.rgb[0], 0.0, 1.0), gt, lpips_fn=lp)
             psnrs.append(m["psnr"])
             ssims.append(m["ssim"])
             lpipss.append(m["lpips"])

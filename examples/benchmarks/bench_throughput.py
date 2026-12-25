@@ -222,6 +222,8 @@ def bench_trainer(
                 )
                 state = create_state(Gaussians.from_points(gaussians.means, cols), cfg)
                 batch = Batch(cameras, target)
+                for _ in range(3):  # The first steps enlarge the memory for the pairs as needed.
+                    state, _ = train_step(state, batch)
 
                 def step(batch: Batch = batch) -> jax.Array:
                     nonlocal state
@@ -294,7 +296,7 @@ def _format_markdown(results: dict[str, list[dict[str, Any]]]) -> str:
             lines.append(f"| {r['op']} | `{r['backend']}` | {fwd} | {r['fwd_bwd_ms']:.3f} |")
         lines.append("")
     if results.get("trainer"):
-        lines.append("### End-to-End Trainer")
+        lines.append("### Training Step")
         lines.append("| Workload | Backend | Min (ms) | Median (ms) | Throughput (step/s) |")
         lines.append("| :--- | :--- | ---: | ---: | ---: |")
         for r in results["trainer"]:

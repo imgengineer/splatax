@@ -9,10 +9,10 @@ import argparse
 import contextlib
 import math
 import traceback
-from functools import partial
 from pathlib import Path
 from threading import Event, Lock
 from time import perf_counter
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -20,11 +20,13 @@ import numpy as np
 import viser
 import viser.transforms as tf
 
+from ._src.cameras import Cameras
 from .data._colmap import ColmapDataset, ColmapParser, load_colmap_images
 from .data._loading import ColmapCamera
 from .gaussians import ActivatedGaussians, Gaussians
 from .io._ply import load_ply
 from .rendering import RenderConfig, render
+from .rendering._capacity import render_compiled
 
 RESOLUTIONS: dict[str, tuple[int, int]] = {
     "640x360": (640, 360),
@@ -90,13 +92,28 @@ def initial_view(
     return position, position + rotation[2] * distance, -rotation[1], float(fov)
 
 
-@partial(jax.jit, static_argnames=("mode",))
-def _to_uint8(image: jax.Array, mode: str) -> jax.Array:
-    """Image ``[H, W, D]`` for the screen, with the largest depth in white."""
+class _Screen(NamedTuple):
+    """Image ``[H, W, 3]`` for the screen, and what :func:`render_compiled` needs."""
+
+    image: jax.Array
+    overflow: jax.Array
+    required_intersections: jax.Array
+
+
+def _render_screen(
+    x: tuple[ActivatedGaussians, Cameras], config: RenderConfig, mode: str
+) -> _Screen:
+    """Render to uint8, with the largest depth in white."""
+    out = render(*x, config)
+    images = {"RGB": out.rgb, "Expected Depth": out.depth, "Alpha": out.alpha}
+    image = images[mode]
+    assert image is not None
+    image = image[0]
     if mode == "Expected Depth":
         image = image / jnp.maximum(jnp.max(image), 1e-6)
     image = jnp.broadcast_to(image, (*image.shape[:-1], 3))
-    return jnp.clip(jnp.round(image * 255.0), 0.0, 255.0).astype(jnp.uint8)
+    image = jnp.clip(jnp.round(image * 255.0), 0.0, 255.0).astype(jnp.uint8)
+    return _Screen(image, out.overflow, out.required_intersections)
 
 
 class SplatViewRenderer:
@@ -112,10 +129,8 @@ class SplatViewRenderer:
         config = RenderConfig()
         if mode == "Expected Depth":
             config = RenderConfig(color=False, depth="expected")
-        out = render(self.gaussians, camera.to_cameras(), config)
-        image = {"RGB": out.rgb, "Expected Depth": out.depth, "Alpha": out.alpha}[mode]
-        assert image is not None
-        return np.asarray(_to_uint8(image[0], mode))
+        x = (self.gaussians, camera.to_cameras())
+        return np.asarray(render_compiled(_render_screen, x, config, mode).image)
 
 
 class Viewer:

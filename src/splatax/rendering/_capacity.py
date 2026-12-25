@@ -12,7 +12,6 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from jax import Array
 
 from .._src.backend import get_backend
 from .._src.kernel_utils import _check_isects
@@ -22,12 +21,15 @@ _capacities: dict[Hashable, int] = {}
 
 
 @functools.cache
-def _compiled(fn: Callable[..., Any]) -> Callable[..., Any]:
+def _compiled(render: Callable[..., Any], count: bool = False) -> Callable[..., Any]:
+    """``render``, or with ``count`` only its number of pairs, whose program contains no more."""
+
     def call(inputs: Any, config: RenderConfig, static: tuple[Hashable, ...], backend: str) -> Any:
         del backend  # Part of the cache key, because it is chosen while tracing.
-        return fn(inputs, config, *static)
+        out = render(inputs, config, *static)
+        return out.required_intersections if count else out
 
-    call.__name__ = fn.__name__.strip("_")
+    call.__name__ = "count" if count else "render"
     return jax.jit(call, static_argnums=(1, 2, 3))
 
 
@@ -37,26 +39,21 @@ def _round_up(required: int) -> int:
 
 
 def render_compiled(
-    render: Callable[..., Any],
-    count: Callable[..., Array],
-    inputs: Any,
-    config: RenderConfig,
-    *static: Hashable,
+    render: Callable[..., Any], inputs: Any, config: RenderConfig, *static: Hashable
 ) -> Any:
     """``render(inputs, config, *static)``, compiled and with room for all pairs.
 
-    Inside ``jax.jit``, where values are unknown, this is a plain call. Otherwise ``count`` gives
-    the number of pairs of the first call, and a call that drops pairs is repeated with more
-    memory. The memory found is used for further calls with the same settings and shapes. Raises
-    ``ValueError`` for more pairs than any buffer can hold.
+    Inside ``jax.jit``, where values are unknown, this is a plain call. Otherwise the first call
+    counts the pairs, and a call that drops pairs is repeated with more memory. The memory found
+    is used for further calls with the same settings and shapes. Raises ``ValueError`` for more
+    pairs than any buffer can hold.
 
     Args:
         render: Returns an object with the attributes ``overflow`` and
             ``required_intersections``.
-        count: Returns the number of pairs for the same arguments.
         inputs: Pytree of arrays.
         config: Settings, whose ``max_intersections`` is replaced if it is ``None``.
-        static: Further static arguments of both functions.
+        static: Further static arguments of ``render``.
     """
     # Values under differentiation alone are known, and stop_gradient gives access to them.
     known = jax.lax.stop_gradient(inputs)
@@ -73,7 +70,7 @@ def render_compiled(
     capacity = _capacities.get(key)
     if capacity is None:
         one_pair = dataclasses.replace(config, max_intersections=1)
-        required = _compiled(count)(known, one_pair, static, backend)
+        required = _compiled(render, count=True)(known, one_pair, static, backend)
         if isinstance(required, jax.core.Tracer):  # Known inputs inside an enclosing jax.jit.
             return render(inputs, config, *static)
         capacity = _round_up(int(required))

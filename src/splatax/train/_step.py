@@ -259,18 +259,13 @@ def _loss(
     )
 
 
-def _pair_record(out: Rendered, loss: Array, record: Array) -> Array:
+def _pair_record(out: Rendered, record: Array) -> Array:
     """Add the number of pairs of a step to ``record``, see ``PairBuffer``."""
     required = out.required.astype(jnp.int32)
     overflow = out.overflow.astype(jnp.int32)
     # Keep an overflow of one step until the host reads the record.
     required = jnp.maximum(required, jnp.where(record[1], record[0], 0))
-    overflow = overflow | record[1]
-    # Transfer the count, overflow flag and loss in a single 12B device-to-host read.
-    loss_bits = jax.lax.bitcast_convert_type(
-        jax.lax.stop_gradient(loss).astype(jnp.float32), jnp.int32
-    )
-    return jnp.stack([required, overflow, loss_bits])
+    return jnp.stack([required, overflow | record[1]])
 
 
 class _FusedInputs(NamedTuple):
@@ -359,7 +354,7 @@ def _fused_update(
             is_active=is_active,
             num_gaussians=inputs.num_gaussians,
         )
-        record = _pair_record(out, loss, inputs.record)
+        record = _pair_record(out, inputs.record)
         return loss, (out.radii, record, out.sh_colors, out.projected, out.vis_words)
 
     args = _FusedInputs(
@@ -546,7 +541,7 @@ def _update(
             is_active=is_active,
             num_gaussians=inputs.num_gaussians,
         )
-        return loss, (out.radii, _pair_record(out, loss, inputs.record))
+        return loss, (out.radii, _pair_record(out, inputs.record))
 
     args = _Inputs(
         params=state.params,

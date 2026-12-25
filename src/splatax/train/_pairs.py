@@ -25,8 +25,7 @@ class PairBuffer(NamedTuple):
 
     Attributes:
         record: Largest number of pairs and whether some were dropped, over the steps since the last
-            :func:`check_pairs`, which spares the host from waiting for each step. The third number
-            holds the bits of the last loss.
+            :func:`check_pairs`, which spares the host from waiting for each step.
         size: Buffer that leaves room for the largest known number of pairs, 0 if the initial size
             does.
         demand: Buffer that an overflow asked for, 0 if there was none.
@@ -53,7 +52,7 @@ class PairLimits(NamedTuple):
 
 @functools.lru_cache(maxsize=16)
 def empty_record(device: jax.Device) -> Array:
-    return jax.device_put(np.zeros((3,), dtype=np.int32), device)
+    return jax.device_put(np.zeros((2,), dtype=np.int32), device)
 
 
 def _round_up(n: int) -> int:

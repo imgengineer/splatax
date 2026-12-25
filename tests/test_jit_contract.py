@@ -228,7 +228,7 @@ def test_more_intersections_than_the_largest_buffer_raise(monkeypatch, backend):
     camera = camera.replace(Ks=K, width=size[0], height=size[1])
     with pytest.raises(ValueError, match=message):
         render(gaussians, camera, colors=colors)
-    pairs = PairBuffer(jnp.array([2**30 + 1, 1, 0], dtype=jnp.int32))
+    pairs = PairBuffer(jnp.array([2**30 + 1, 1], dtype=jnp.int32))
     with pytest.raises(ValueError, match=message):
         check_pairs(pairs, PairLimits(None, 40_000, n * 120 * 68))
 

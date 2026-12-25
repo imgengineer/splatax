@@ -23,7 +23,7 @@ from .._src.ops.rasterization import rasterize_3dgs
 from ..gaussians import ActivatedGaussians
 from ..rendering._capacity import render_compiled
 from ..rendering._config import RenderConfig
-from ..rendering._gaussians_3d import project_3d, render_3d
+from ..rendering._gaussians_3d import render_3d
 from ._pack import PackedGaussians
 from ._sh_codec import decompress_sh3
 
@@ -232,14 +232,6 @@ def _has_kernels() -> bool:
     return use_pallas(jnp.float32) or use_cute(jnp.float32)
 
 
-def _count(x: _Inputs, config: RenderConfig, dtype: Any) -> Array:
-    """Number of (tile, Gaussian) pairs."""
-    if _has_kernels():
-        return _project(x, config, dtype).required
-    splats, colors = _unpack(x.gaussians)
-    return project_3d(splats, x.cameras, config, colors=colors).tiles.required[0]
-
-
 def _render(x: _Inputs, config: RenderConfig, dtype: Any) -> InferenceOutput:
     assert config.tile_size is not None
     if _has_kernels():
@@ -295,7 +287,7 @@ def render(
     if background is not None:
         background = jnp.asarray(background, dtype=jnp.float32)
     inputs = _Inputs(gaussians, cameras, background)
-    return render_compiled(_render, _count, inputs, config, dtype)
+    return render_compiled(_render, inputs, config, dtype)
 
 
 __all__ = ["InferenceOutput", "render"]

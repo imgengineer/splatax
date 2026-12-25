@@ -16,8 +16,8 @@ from ..gaussians import ActivatedGaussians, Gaussians
 from ..profile import capture_inputs
 from ._capacity import render_compiled
 from ._config import RenderConfig, RenderOutput
-from ._gaussians_2d import project_2d, render_2d
-from ._gaussians_3d import project_3d, render_3d
+from ._gaussians_2d import render_2d
+from ._gaussians_3d import render_3d
 
 
 class _Inputs(NamedTuple):
@@ -96,23 +96,6 @@ def _render(x: _Inputs, config: RenderConfig) -> RenderOutput:
     )
 
 
-def _count(x: _Inputs, config: RenderConfig) -> Array:
-    """Number of (tile, Gaussian) pairs."""
-    x = jax.tree.map(jnp.asarray, x)
-    if config.method == "2dgs":
-        projected: Any = project_2d(x.splats(), x.cameras, config, colors=x.colors)
-    else:
-        projected = project_3d(
-            x.splats(),
-            x.cameras,
-            config,
-            colors=x.colors,
-            extras=x.extras,
-            covariances=x.covariances,
-        )
-    return projected.tiles.required[0]
-
-
 @jax.named_scope("render")
 @capture_inputs(envvar="SPLATAX_CAPTURE_RENDER")
 def render(
@@ -159,7 +142,7 @@ def render(
     """
     x = _Inputs(gaussians, cameras, colors, extras, covariances, background, means2d_perturbation)
     _validate(x, config)
-    return render_compiled(_render, _count, x, config)
+    return render_compiled(_render, x, config)
 
 
 __all__ = ["render"]

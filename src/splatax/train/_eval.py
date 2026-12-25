@@ -94,11 +94,11 @@ def evaluate(
         cameras = frame.camera.to_cameras()
         start = time.perf_counter()
         out = render(gaussians, cameras, render_config(config, cameras, sh_degree))
-        assert out.rgb is not None
-        pred = jax.block_until_ready(_final_image(out.rgb, isp))
+        jax.block_until_ready(out)
         milliseconds = (time.perf_counter() - start) * 1000.0
 
-        target = frame.load_image()
+        assert out.rgb is not None
+        pred, target = _final_image(out.rgb, isp), frame.load_image()
         if frame.mask is not None:  # As in the training loss.
             mask = jnp.asarray(frame.mask[..., None])
             pred, target = jnp.where(mask, pred, 0), jnp.where(mask, target, 0)
