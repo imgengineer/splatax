@@ -24,7 +24,9 @@
 
 ---
 
-`splatax` is a high-performance library for differentiable Gaussian Splatting in the JAX ecosystem. It implements the method introduced in the SIGGRAPH 2023 paper [3D Gaussian Splatting for Real-Time Radiance Field Rendering](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) together with its subsequent extensions. The implementation of `splatax` is fully independent; its public API is modeled on [gsplat](https://github.com/nerfstudio-project/gsplat) and is compatible with the functional and training interfaces of `gsplat 1.6.0`. The library supports five modalities: **2DGS**, **3DGS**, **3DGUT / Eval3D**, **dynamic 4DGS**, and **spinning LiDAR**. Every operator runs under `@jax.jit` and is implemented by three mutually independent backends: **Pallas Mosaic GPU → CuTe DSL → Pure JAX**.
+`splatax` is a high-performance library for differentiable Gaussian Splatting in the JAX ecosystem. It implements the method introduced in the SIGGRAPH 2023 paper [3D Gaussian Splatting for Real-Time Radiance Field Rendering](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) together with its subsequent extensions: **3DGS**, **2DGS**, **3DGUT** with distorted and rolling-shutter cameras, **dynamic 4DGS**, and **spinning LiDAR**. Gaussians and cameras are immutable pytrees, rendering is a pure function, and a training step maps one state to the next, so `jax.jit`, `jax.grad`, and Optax apply as in any other JAX program. Three independent backends implement every operator: **Pallas Mosaic GPU**, **CuTe DSL**, and **Pure JAX**.
+
+`splatax` began as a port of [gsplat](https://github.com/nerfstudio-project/gsplat). Since `v0.2.0`, its API follows JAX and Flax instead, and the old names are gone. [Migrate from splatax v0.1](https://imgengineer.github.io/splatax/en/migration/migration_v02.html) lists what replaces them; code that still needs them can stay with `v0.1.10`.
 
 ## News
 
@@ -226,7 +228,7 @@ The evaluation runs `splatax` with the standalone script [examples/benchmarks/ev
 
 > \* As released, `gsplat 1.6.0` with `--normal_loss --dist_loss` diverges on all 7 scenes (`5.70–11.41 dB`) because the backward pass of its fused C++ depth-to-normal operator returns NaN for zero-length normals. The row shows a native rebuild with a 1-line C++ NaN fix in `gsplat/cuda/csrc/Rendering.cpp` (`sqrt(sum.clamp_min(1e-24))`, preserving identical forward values with zero extra passes), so the training times are directly comparable (see the [Mip-NeRF 360 evaluation](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)).
 
-### End-to-End `Trainer` Step Time (1280×720, Same RTX 5090)
+### Training Step Time (1280×720, Same RTX 5090)
 
 | Mode & Scene | Step | `gsplat 1.6.0` (`med`) | Pallas v0.1.8 (`min / med`) | CuTe v0.1.8 (`med`) | Speedup |
 | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -234,8 +236,8 @@ The evaluation runs `splatax` with the standalone script [examples/benchmarks/ev
 | `2dgs` (100k Gaussians) | `step=3001` (SH3) | `8.559 ms` (117/s) | **`1.341 / 1.378 ms`** (726/s) | `1.616 ms` (619/s) | **6.21×** |
 | `3dgs` (300k Gaussians) | `step=6` (SH0)\* | `5.295 ms` (189/s) | **`1.351 / 1.380 ms`** (724/s) | `1.544 ms` (648/s) | **3.84×** |
 | `3dgs` (300k Gaussians) | `step=3001` (SH3) | `5.328 ms` (188/s) | **`1.144 / 1.179 ms`** (848/s) | `1.344 ms` (744/s) | **4.52×** |
-| `3dgut / Eval3D` (100k) | `step=6` (SH0)\* | `7.362 ms` (136/s) | **`1.938 / 2.004 ms`** (499/s) | `2.747 ms` (364/s) | **3.67×** |
-| `3dgut / Eval3D` (100k) | `step=3001` (SH3) | `7.379 ms` (136/s) | **`1.456 / 1.518 ms`** (659/s) | `2.020 ms` (495/s) | **4.86×** |
+| `3dgut` (100k) | `step=6` (SH0)\* | `7.362 ms` (136/s) | **`1.938 / 2.004 ms`** (499/s) | `2.747 ms` (364/s) | **3.67×** |
+| `3dgut` (100k) | `step=3001` (SH3) | `7.379 ms` (136/s) | **`1.456 / 1.518 ms`** (659/s) | `2.020 ms` (495/s) | **4.86×** |
 
 > \* At `step=6`, `adam_bias_correction=True` (`t=7`) scales the early effective learning rate by about `0.16×`, so the Gaussians of the synthetic scene shrink more slowly during warm-up and retain more intersections.
 
@@ -268,56 +270,49 @@ uv run splatax-profile --help
 
 ## Quickstart
 
-### Differentiable Rendering (`@jax.jit`)
+### Rendering
 
 ```python
 import jax
-from splatax import rasterization, rasterization_2dgs
+import jax.numpy as jnp
+from splatax import Cameras, Gaussians, RenderConfig, render
 
-@jax.jit
-def render_3dgs(means, quats, scales, opacities, colors, viewmats, Ks):
-    return rasterization(
-        means=means,          # [N, 3]
-        quats=quats,          # [N, 4] wxyz
-        scales=scales,        # [N, 3]
-        opacities=opacities,  # [N]
-        colors=colors,        # [N, 3], [N, K, 3], or (sh0, shN)
-        viewmats=viewmats,    # [C, 4, 4]
-        Ks=Ks,                # [C, 3, 3]
-        width=1280,
-        height=720,
-        sh_degree=3,
-        packed=False,
-        render_mode="RGB+ED",
-    )
-# For 2DGS call `rasterization_2dgs(...)`; for 3DGUT pass `with_ut=True, with_eval3d=True`.
+gaussians = Gaussians.from_points(points, rgb, sh_degree=3)  # (N, 3) and (N, 3) in [0, 1]
+cameras = Cameras(viewmats, Ks, width=1280, height=720)  # (C, 4, 4) world-to-camera, (C, 3, 3)
+
+out = render(gaussians, cameras, RenderConfig(depth="expected"))
+out.rgb, out.alpha, out.depth  # (C, 720, 1280, 3), (C, 720, 1280, 1), (C, 720, 1280, 1)
+
+# Gradients have the structure of the Gaussians.
+grads = jax.grad(lambda g: jnp.mean(jnp.abs(render(g, cameras).rgb - images)))(gaussians)
 ```
 
-### Zero-Copy End-to-End Training (`Trainer`)
+`RenderConfig(method="2dgs")` renders surfels, and `method="3dgut"` renders distorted cameras, rolling shutters, and LiDARs. The documentation explains [the use inside `jax.jit`](https://imgengineer.github.io/splatax/en/apis/rendering.html#compilation-and-memory).
+
+### Training
 
 ```python
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax import io, train
 
-scene = create_splats_from_points(points, colors, sh_degree=3)
-config = TrainConfig(
-    mode="3dgs", sh_degree=3, max_steps=30_000, means_lr_final=1.6e-6, use_bucketing=True
-)
-trainer = Trainer(scene, config=config)
-
-stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_rgb)
+config = train.TrainConfig(sh_degree=3, max_steps=30_000, means_lr_final=1.6e-6)
+state = train.create_state(gaussians, config, scene_scale=scene_scale)
+for cameras, images in batches:
+    state, metrics = train.train_step(state, train.Batch(cameras, images))
+io.save("splats.ply", state.gaussians)
 ```
+
+The step contains rendering, loss, gradients, and the optimizer in one compiled program, and densifies the Gaussians between two steps. See the [API reference](https://imgengineer.github.io/splatax/en/apis/training.html), or [examples/simple_trainer.py](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py) for a training loop of your own with Optax.
 
 ## Examples
 
 The [`examples/`](https://github.com/imgengineer/splatax/tree/main/examples) directory contains the following self-contained scripts. The scripts support real datasets and use a synthetic scene when no dataset path is given, with three exceptions: `av_trainer.py` needs `--scene`, `eval_m360.py` needs the Mip-NeRF 360 data, and `bench_dataset.py` uses its synthetic scene only with `--synthetic`:
 
-- **[Train 3DGS / 3DGUT on a COLMAP capture](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py)**: Supports the full-model `ColmapParser`, Bilateral Grid appearance compensation, exponential learning-rate decay, resuming from Orbax checkpoints, `DefaultStrategy` / `MCMCStrategy`, and PNG compression export.
-- **[Train 2DGS surfels for surface reconstruction](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer_2dgs.py)**: 2DGS training for geometric surface reconstruction, with normal consistency loss after step 7,000 and depth distortion regularization after step 3,000 as in `gsplat` (`--normal_start_iter` and `--dist_start_iter` change this).
+- **[Train 3DGS, 2DGS, or 3DGUT on a COLMAP capture](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py)**: A training loop with `render`, Optax, and `splatax.densify` to change as needed. `--method 2dgs` adds the normal and distortion losses of surface reconstruction. It supports all COLMAP camera models, a bilateral grid for appearance, checkpoints, and export as PNG files.
 - **[Train on NCore v4 & Autonomous-Driving Captures](https://github.com/imgengineer/splatax/blob/main/examples/av_trainer.py)**: Multi-camera F-Theta 3DGUT, native rolling-shutter LiDAR rendering supervision (`--lidar-render`), sky and dynamic-object masking, MCMC, PandaSet NPZ support, and checkpoint evaluation (`--ckpt`). NCore v4 captures can also be loaded in [examples/simple_trainer.py](https://github.com/imgengineer/splatax/blob/main/examples/simple_trainer.py) with `--data_type ncore`.
 - **[Fit a 2D image with 3D/2D Gaussians](https://github.com/imgengineer/splatax/blob/main/examples/image_fitting.py)**: Fits a single 2D image with 3DGS or 2DGS.
 - **[Reconstruct dynamic 4DGS surgical scenes (G-SHARP)](https://github.com/imgengineer/splatax/blob/main/examples/dynamic_surgical_trainer.py)**: Two-stage coarse-to-fine training of a spatio-temporal deformation field; supports real EndoNeRF captures (`--data_dir`) and uses synthetic data otherwise.
-- **[Reproducible throughput & dataset benchmarks](https://github.com/imgengineer/splatax/tree/main/examples/benchmarks)**: [bench_throughput.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_throughput.py) (kernel / Trainer / compressed inference microbenchmarks), [bench_dataset.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_dataset.py) (single-scene / multi-scene COLMAP and Orbax checkpoint benchmarks), and [eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) (repeats the 70 `splatax` runs behind the Mip-NeRF 360 3DGS / feature-ablation / 2DGS tables in [docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md), which also names the sources of the other rows).
-- **[Render with zero-unpack compressed inference](https://github.com/imgengineer/splatax/blob/main/examples/sample_inference.py)**: Multi-view inference rendering with `Stage`, `GaussianInferenceScene`, and `GaussianInferenceRenderer`; the SH3 compression mode (`none`, `32b`, or `16b`) is selected with `--sh_compression`.
+- **[Reproducible throughput & dataset benchmarks](https://github.com/imgengineer/splatax/tree/main/examples/benchmarks)**: [bench_throughput.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_throughput.py) (microbenchmarks of kernels, training steps, and compressed inference), [bench_dataset.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/bench_dataset.py) (trains and evaluates one or several COLMAP scenes), and [eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) (repeats the 70 `splatax` runs behind the Mip-NeRF 360 3DGS / feature-ablation / 2DGS tables in [docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md), which also names the sources of the other rows).
+- **[Render with zero-unpack compressed inference](https://github.com/imgengineer/splatax/blob/main/examples/sample_inference.py)**: Renders several views with `splatax.inference`; `--sh_compression` selects the compression of the spherical harmonics (`none`, `32b`, or `16b`).
 - **[Inspect scenes interactively with Viser](https://github.com/imgengineer/splatax/blob/main/examples/simple_viewer.py)**: Real-time viewer supporting the `3dgs`, `2dgs`, `3dgut`, and `inference` rendering modes.
 
 ```bash
@@ -325,7 +320,7 @@ The [`examples/`](https://github.com/imgengineer/splatax/tree/main/examples) dir
 uv run python examples/simple_trainer.py --max_steps 500 --use_bilateral_grid
 
 # 2DGS training & 2D image fitting
-uv run python examples/simple_trainer_2dgs.py --max_steps 500 --normal_start_iter 50 --dist_start_iter 50
+uv run python examples/simple_trainer.py --method 2dgs --max_steps 500 --normal_start_iter 50 --dist_start_iter 50
 uv run python examples/image_fitting.py --model_type 3dgs
 
 # NCore v4 multi-camera training with native LiDAR rendering supervision and MCMC
@@ -339,7 +334,7 @@ uv run python examples/av_trainer.py \
 # Train an NCore v4 scene with simple_trainer.py
 uv run python examples/simple_trainer.py \
   --data_type ncore --data_dir /path/to/ncore_scene/meta.json \
-  --ncore_camera_ids camera_front --with_ut --with_eval3d
+  --ncore_camera_ids camera_front --method 3dgut
 
 # Dynamic 4DGS and interactive viewers
 uv run python examples/dynamic_surgical_trainer.py --coarse_steps 50 --fine_steps 200
@@ -349,19 +344,14 @@ uv run splatax-view /path/to/splats.ply --scene /path/to/colmap --normalize
 
 ## Inference Rendering
 
-`splatax` provides a low-latency, inference-only rendering path in `splatax.experimental` whose design follows [HiGS (Hierarchically Tiled Gaussian Splatting)](https://research.nvidia.com/labs/sil/projects/higs/). The pipeline packs the scene into planar FP32 means, compact FP16 `(quat, scale, opacity)` attributes, and cacheable native FP16 / `32b` / `16b` YCoCg SH3 bitstreams. The Pallas Mosaic GPU and CuTe DSL kernels evaluate these bitstreams in registers without unpacking and skip SH loads for Gaussians that lie outside the view frustum or carry low weight. With `tile_size=8`, two-level `16×16` macro-tile → `4×(8×8)` sub-tile exact convex quadratic culling with per-warp early termination is enabled automatically, and the rasterizer writes FP16 RGBT frames:
+`splatax.inference` renders without gradients at low latency. Its design follows [HiGS (Hierarchically Tiled Gaussian Splatting)](https://research.nvidia.com/labs/sil/projects/higs/). The pipeline packs the scene into planar FP32 means, compact FP16 `(quat, scale, opacity)` attributes, and cacheable native FP16 / `32b` / `16b` YCoCg SH3 bitstreams. The Pallas Mosaic GPU and CuTe DSL kernels evaluate these bitstreams in registers without unpacking and skip SH loads for Gaussians that lie outside the view frustum or carry low weight. With `tile_size=8`, two-level `16×16` macro-tile → `4×(8×8)` sub-tile exact convex quadratic culling with per-warp early termination is enabled automatically, and the rasterizer writes FP16 RGBT frames:
 
 ```python
-from splatax.scene import GaussianInferenceScene
-from splatax.experimental.render import GaussianInferenceRenderer
+from splatax import RenderConfig, inference
 
-inf_scene = GaussianInferenceScene.from_gaussian_tensors(
-    means=means, quats=quats, scales=scales, opacities=opacities,
-    colors=sh_coeffs, sh_degree=3, sh_compression="32b", id="scene",
-)
-
-with GaussianInferenceRenderer(inf_scene, tile_size=16) as renderer:
-    frame = renderer.render(viewmat=viewmat, K=K, width=1280, height=720).frame  # [1, H, W, 4] fp16 RGBT
+packed = inference.pack(gaussians, sh_compression="32b")
+out = inference.render(packed, cameras, RenderConfig(tile_size=16))  # one camera
+out.rgbt  # (1, 720, 1280, 4), float16: colors and transmittance
 ```
 
 Run [examples/sample_inference.py](https://github.com/imgengineer/splatax/blob/main/examples/sample_inference.py) to render multiple views with the compression mode selected by `--sh_compression`, or start [examples/simple_viewer.py](https://github.com/imgengineer/splatax/blob/main/examples/simple_viewer.py) with `--mode inference --sh_compression 32b` for interactive viewing:
@@ -393,13 +383,16 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 
 ## Architecture & Testing
 
-| Layer | Modules | Key Capabilities |
-| :--- | :--- | :--- |
-| **Core Rendering & Reference** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 2DGS, 3DGS, 3DGUT / Eval3D, spinning LiDAR, multi-GPU `distributed=True`, sparse tile & contributing-Gaussian ID queries, and the `splatax.cuda` module, which is interface-compatible with `gsplat.cuda` |
-| **Pallas Mosaic GPU Kernels** | `splatax.pallas` | Default backend on Hopper / Blackwell (`sm_90+`) GPUs, built on `jax.pallas.mosaic_gpu` and implementing every operator: dense / `packed` 2DGS/3DGS and all-camera UT projection, FP32/FP16/BF16 SH, AccuTile and radix sort, 3DGS/2DGS/Eval3D/LiDAR/sparse-tile rasterization and contributing-Gaussian ID queries, fused L1+SSIM, `SelectiveAdam` with fused SH backward, and HiGS-style zero-unpack compressed inference |
-| **CuTe DSL GPU Kernels** | `splatax.kernels` | Default backend on pre-Hopper NVIDIA GPUs, with the same operator coverage as the Pallas backend: dense / `packed` 2DGS/3DGS and all-camera UT fused projection, FP32/FP16/BF16 split SH (degrees 0–4), AccuTile and vectorized radix pair sort, 3DGS/2DGS/Eval3D/LiDAR/sparse-tile and contributing-Gaussian ID kernels, fused L1+SSIM, 6-tensor fused `SelectiveAdam`, and HiGS-style two-level zero-unpack compressed inference |
-| **Training, Optimization & I/O** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses`, `splatax.metrics`, `splatax.io_manager` | Flax NNX zero-copy `Trainer` (LRU JIT cache, asynchronous `grain` data loading, `means_lr` decay, `pose_opt`, `BilateralGrid` / `PPISP`, PSNR/SSIM/LPIPS evaluation, Orbax checkpoints), capacity bucketing (`BucketedSplats`), and full-model COLMAP / EndoNeRF / NVIDIA NCore v4 loaders |
-| **Scene, Sensors & Extensions** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`, `GaussianInferenceRenderer`, SE(3) geometry & camera/LiDAR models, PLY/SPLAT/PNG export & compression, Viser viewer, dynamic 4DGS (G-SHARP), and profiling |
+| Package | Content |
+| :--- | :--- |
+| `splatax` | `render`, its settings `RenderConfig`, and the pytrees `Gaussians` and `Cameras` for 3DGS, 2DGS, 3DGUT, and spinning LiDARs, on one GPU or on several inside `jax.shard_map` |
+| `splatax.train`, `splatax.densify`, `splatax.optim` | The compiled training step, its state, checkpoints, evaluation, and `splatax-train`; the densification strategies of 3DGS and 3DGS-MCMC; an Optax optimizer that updates only the visible Gaussians |
+| `splatax.inference` | Compressed Gaussians and their rendering without gradients |
+| `splatax.ops` | The steps of rendering as separate functions, and queries of the Gaussians behind a pixel |
+| `splatax.losses`, `splatax.metrics`, `splatax.nn` | L1, SSIM, depth, and regularization losses; PSNR, SSIM, and LPIPS; Flax NNX modules for poses, appearance, and dynamic scenes |
+| `splatax.data`, `splatax.io` | Loaders for COLMAP, EndoNeRF, and NVIDIA NCore v4; PLY, SPLAT, and PNG files |
+| `splatax.geometry`, `splatax.sensors` | Quaternions, rigid transforms, and the projections of cameras and spinning LiDARs |
+| `splatax._src` | The three backends: `pallas` (default on `sm_90+` GPUs), `cute` (default on older NVIDIA GPUs), and `pure_jax` (CPU and `float64`, the reference for the other two) |
 
 ```bash
 # Install the full test dependencies (CuTe and cross-backend comparisons need the cute extra)
@@ -429,5 +422,5 @@ Test coverage is measured with `pytest-cov`; the total follows coverage.py and c
   ```
 - **Contributing & Issue Tracking**: Bug reports and feature requests are tracked via [GitHub Issues](https://github.com/imgengineer/splatax/issues). See [CONTRIBUTING.md](https://github.com/imgengineer/splatax/blob/main/CONTRIBUTING.md) and the [Developer Guide](https://imgengineer.github.io/splatax/en/developer.html) for environment setup, extending backends, tests, and the pull request workflow. Participation is governed by the [Code of Conduct](https://github.com/imgengineer/splatax/blob/main/CODE_OF_CONDUCT.md).
 - **Platforms & Dependency Transparency**: `splatax` and all core Python dependencies are open source, and the Pure JAX backend (`SPLATAX_BACKEND=jax`) runs on Linux and macOS CPUs with no proprietary GPU dependencies. GPU acceleration on Linux uses the NVIDIA driver and CUDA 13 runtime (`jax[cuda13]`). The optional CuTe DSL backend also needs `nvidia-cutlass-dsl[cu13]` (the `cute` extra), which has a proprietary NVIDIA license.
-- **License**: Released under the [Apache License 2.0](https://github.com/imgengineer/splatax/blob/main/LICENSE), with SPDX copyright and license headers in every tracked Python source file. The MIT license notice for the CuTe fused L1+SSIM loss port is included in [src/splatax/kernels/LICENSE.fused_ssim](https://github.com/imgengineer/splatax/blob/main/src/splatax/kernels/LICENSE.fused_ssim).
+- **License**: Released under the [Apache License 2.0](https://github.com/imgengineer/splatax/blob/main/LICENSE), with SPDX copyright and license headers in every tracked Python source file. The MIT license notice for the CuTe fused L1+SSIM loss port is included in [src/splatax/_src/cute/LICENSE.fused_ssim](https://github.com/imgengineer/splatax/blob/main/src/splatax/_src/cute/LICENSE.fused_ssim).
 - **Citation**: Machine-readable citation metadata (Citation File Format 1.2.0) is available in [CITATION.cff](https://github.com/imgengineer/splatax/blob/main/CITATION.cff).

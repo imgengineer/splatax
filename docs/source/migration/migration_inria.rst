@@ -1,19 +1,31 @@
 从 ``diff-gaussian-rasterization`` 迁移
-========================================
+=======================================
 
 .. currentmodule:: splatax
 
-``splatax`` 提供与原版 Inria `diff-gaussian-rasterization <https://github.com/graphdeco-inria/diff-gaussian-rasterization>`_ 约定兼容的封装接口，便于既有研究代码库以较少的改动迁移至 JAX、Pallas Mosaic GPU 与 CuTe DSL。
+用 `3DGS 原始代码 <https://github.com/graphdeco-inria/gaussian-splatting>`_ 及其光栅化器 `diff-gaussian-rasterization <https://github.com/graphdeco-inria/diff-gaussian-rasterization>`_ 训练的模型可以直接读取：
 
-Inria 兼容封装函数
-------------------
+.. code-block:: python
 
-* :func:`rasterization_inria_wrapper` —— 接收标准 3DGS 输入参数，遵循 ``diff-gaussian-rasterization`` 的投影与着色约定，底层调度至 ``splatax`` 加速后端。
-* :func:`rasterization_2dgs_inria_wrapper` —— 面向 2D 高斯泼溅 :cite:p:`huang20242dgs` 的对应封装接口。
+   from splatax import Cameras, RenderConfig, io, render
 
-迁移至 ``splatax`` 的收益
--------------------------
+   gaussians = io.load_ply("output/garden/point_cloud/iteration_30000/point_cloud.ply")
 
-* **峰值显存最高降低 65.7%**：在 Mip-NeRF 360 默认 30k 步评测中，``splatax v0.1.7`` 的平均峰值显存为 **3.07 GB**，较同一 GPU 上的 ``gsplat 1.6.0``\ （4.61 GB）降低 **33.3%**，较 Inria 3DGS\ （8.95 GB）降低 **65.7%**\ （详见 :doc:`../tests/eval`）。
-* **纯 Python + JAX 端到端栈**：无需编译 C++ / NVCC 扩展；Pallas Mosaic GPU（Hopper / Blackwell ``sm_90+`` 上自动启用）与 NVIDIA CUTLASS CuTe DSL（Hopper 之前的 NVIDIA GPU 上自动启用）各自提供完整、独立的算子集，并配套纯 JAX 的 CPU / ``float64`` 参考后端。
-* **更丰富的原生特性**：内置批量多相机渲染、稀疏打包相交、N 维特征渲染、3DGS-MCMC、AbsGS、Mip-Splatting 抗锯齿、3DGUT 畸变 / 卷帘快门相机、旋转式激光雷达以及多卡分布式渲染。
+``GaussianRasterizationSettings`` 对应 :class:`Cameras`。原始代码中的矩阵是转置的，焦距则由视场角给出：
+
+.. code-block:: python
+
+   import jax.numpy as jnp
+
+   viewmat = settings.viewmatrix.T  # 原始代码中的 world_view_transform
+   fx = settings.image_width / (2 * settings.tanfovx)
+   fy = settings.image_height / (2 * settings.tanfovy)
+   K = jnp.array([[fx, 0, settings.image_width / 2], [0, fy, settings.image_height / 2], [0, 0, 1]])
+
+   cameras = Cameras(viewmat[None], K[None], settings.image_width, settings.image_height)
+   out = render(gaussians, cameras, RenderConfig(sh_degree=settings.sh_degree), background=settings.bg)
+   image = out.rgb[0]  # (H, W, 3)，而不是 (3, H, W)
+
+原始光栅化器除图像之外返回的内容，在使用 ``RenderConfig(info=True)`` 时位于 ``out.info``：``out.info.radii`` 是以像素为单位的半径，半径为正的高斯即为可见。``viewspace_points`` 的梯度就是 ``means2d_perturbation`` 的梯度，见 :doc:`migration_gsplat`。
+
+在 Mip-NeRF 360 基准上，``splatax v0.1.7`` 默认设置的平均显存峰值为 **3.07 GB**，比 Inria 3DGS（8.95 GB）\ **低 65.7%**，见 :doc:`../tests/eval`。

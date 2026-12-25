@@ -6,7 +6,7 @@
 本页记录 **`splatax v0.1.8`**（`SPLATAX_BACKEND=auto`，在该 GPU 上即独立的 Pallas Mosaic GPU 后端；非确定性快速默认模式 `deterministic=False`；默认开启并处于**热缓存**状态的 JAX 持久化编译缓存 `~/.cache/splatax/jax`）与对比基线 **`gsplat 1.6.0`**（PyTorch `2.15.0+cu132` + CUDA `fused-ssim==1.0.0` + `Adam(..., fused=True)`）在**同一台空闲 NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)**、**相同无损 `images_{f}_png` 降采样协议**下的完整 **140 组（各 70 组）** [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) 对比评测结果，并保留历史公开基线（TITAN RTX / RTX 4090，JPEG）以及 `v0.1.1` 至 `v0.1.7` 供连续对照参考。`v0.1.8` 改变了 2DGS 的 GPU 核函数，没有改变 3DGS 的核函数，因此只用 `v0.1.8` 重跑了 14 组 2DGS，56 组 3DGS 沿用 `v0.1.7` 的结果。作为核对，用 `v0.1.8` 重新训练了 `garden`：默认配置耗时 88.0 s（`v0.1.7` 为 87.7 s），`mcmc (1 mill)` 耗时 41.5 s（`v0.1.7` 为 41.1 s）。
 
 - **总体纯训练耗时（全部 70 组 30k 运行，10×7，含原生 NaN 修复版 `gsplat` `2dgs_reg`）**：`gsplat 1.6.0` **7.49 小时（449.3 min）** vs `splatax v0.1.8`（热缓存默认）**1.34 小时（80.6 min）** → **5.58× 总体加速**（较 `v0.1.6` 的 1.47 小时 / 87.9 min 减少 **7.3 min** / `-8.3%`）。按历史口径仅计 63 组（不含 `2dgs_reg`）为 **1.19 小时（71.4 min）vs 6.52 小时（391.0 min）→ 5.48×**（`v0.1.6` 为 1.30 小时 / `5.03×`）。
-- **质量、渲染与显存**：全部 10 组配置中 **7 组 PSNR 高于 `gsplat 1.6.0`**（`mcmc (3 mill)` 达 `29.97 dB / 0.894 SSIM`），**8 组 SSIM 持平或领先**，全部 10 组峰值显存均降低 **6.2%–34.1%**；2DGS 验证集渲染延迟为 `0.89–1.02 ms/张`，全 7 场景 `GaussianInferenceRenderer` 融合推理在 `v0.1.7` 上全部 6 组配置均值突破 **2,000 FPS**（**2,000–2,168 FPS**，较 CuTe 快 **1.23×–1.42×**）。
+- **质量、渲染与显存**：全部 10 组配置中 **7 组 PSNR 高于 `gsplat 1.6.0`**（`mcmc (3 mill)` 达 `29.97 dB / 0.894 SSIM`），**8 组 SSIM 持平或领先**，全部 10 组峰值显存均降低 **6.2%–34.1%**；2DGS 验证集渲染延迟为 `0.89–1.02 ms/张`，全 7 场景 `splatax.inference` 融合推理在 `v0.1.7` 上全部 6 组配置均值突破 **2,000 FPS**（**2,000–2,168 FPS**，较 CuTe 快 **1.23×–1.42×**）。
 
 ## 3DGS
 
@@ -345,9 +345,9 @@
 
 ---
 
-## 全 7 场景 3DGS 融合推理对比（`GaussianInferenceRenderer`，Pallas vs CuTe）
+## 全 7 场景 3DGS 融合推理对比（`splatax.inference`，Pallas vs CuTe）
 
-基于 `v0.1.7` 的 7 个 `default` 30k 检查点，在全部验证集视角上以平衡交替顺序（`pallas, cute, cute, pallas`，每视角 15 轮中位数）测得 `GaussianInferenceRenderer` 的 7 场景平均推理延迟与吞吐（同一 RTX 5090）：
+基于 `v0.1.7` 的 7 个 `default` 30k 检查点，在全部验证集视角上以平衡交替顺序（`pallas, cute, cute, pallas`，每视角 15 轮中位数）测得 `splatax.inference` 的 7 场景平均推理延迟与吞吐（同一 RTX 5090）：
 
 | 推理配置 | Pallas (ms/帧) ↓ | Pallas FPS ↑ | CuTe (ms/帧) ↓ | CuTe FPS ↑ | Pallas vs CuTe | 验证集 PSNR (Pallas / CuTe) | 跨后端最小 PSNR |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

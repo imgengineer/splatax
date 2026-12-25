@@ -23,8 +23,6 @@ import splatax
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 PACKAGE = Path(splatax.__file__).resolve().parent
-# GPU kernel packages, documented through the operators that dispatch to them.
-KERNEL_PACKAGES = {"kernels", "pallas", "cuda"}
 DIRECTIVE = re.compile(
     r"^\s*\.\. (?:py:)?(currentmodule|module|autofunction|autoclass|autodata|autoexception)"
     r"::\s*([\w.]+)",
@@ -33,12 +31,12 @@ DIRECTIVE = re.compile(
 
 
 def public_modules():
-    """Import every module outside private and GPU kernel packages."""
+    """Import every module outside private packages."""
     for path in sorted(PACKAGE.rglob("*.py")):
         parts = path.relative_to(PACKAGE).with_suffix("").parts
         if parts[-1] == "__init__":
             parts = parts[:-1]
-        if parts and (parts[0] in KERNEL_PACKAGES or any(p.startswith("_") for p in parts)):
+        if any(p.startswith("_") for p in parts):
             continue
         yield importlib.import_module(".".join(("splatax", *parts)))
 

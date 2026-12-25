@@ -1,10 +1,10 @@
-Unit Tests & Parity Verification
-================================
+Tests
+=====
 
-``splatax`` cross-verifies **Pallas Mosaic GPU**, **CuTe DSL**, and **Pure JAX** backends
-across forward passes, analytical backward gradients, training strategies, and dataset
-loaders, and validates numerical accuracy (**6.3e-8 forward RGB MAE** and
-**1.1e-9 alpha MAE** at 300k Gaussians @ 720p).
+The tests compare the three backends (Pallas Mosaic GPU, CuTe DSL and pure JAX) with each other:
+images, gradients, training steps, and densification. ``tests/test_gsplat_reference.py`` compares
+each of them with values that gsplat 1.6.0 computed. The images of Pallas and gsplat differ by
+**6.3e-8** on average in the colors and **1.1e-9** in the opacity (300,000 Gaussians, 1280×720).
 
 Running the Test Suite
 ----------------------
@@ -31,19 +31,19 @@ Targeted Test Suites
 
 .. code-block:: bash
 
-   # Trainer bucketing, MCMC parity, Grain IndexSampler + DataLoader & resume tests
+   # Training steps, padded arrays, evaluation, and the loading of images
    uv run pytest tests/test_p1_trainer.py -v
 
-   # All COLMAP camera models, EndoNeRF, Orbax checkpoints & pose/appearance optimization tests
+   # COLMAP camera models, EndoNeRF, checkpoints, pose and appearance optimization
    uv run pytest tests/test_p2_data_and_trainer.py -v
 
-   # NVIDIA NCore v4, spinning LiDAR & av_trainer smoke tests
+   # NVIDIA NCore v4 and spinning LiDARs
    uv run pytest tests/test_ncore_io.py -v
 
-   # End-to-end examples smoke tests (3DGS, 2DGS, 4DGS, inference, simple_trainer)
+   # All scripts in examples/ on small synthetic scenes
    uv run pytest tests/test_examples_smoke.py -v
 
-   # Public API exports and documentation coverage check
+   # Whether both languages of the documentation cover all public names
    JAX_PLATFORMS=cpu uv run pytest tests/test_api_docs_coverage.py -v
 
 Test Coverage
@@ -59,7 +59,7 @@ Statement and branch coverage (combined per ``coverage.py``) is measured with ``
 For ``v0.1.10``, the full test suite (813 tests: 811 passed, 2 skipped) passes on an RTX 5090 with
 **91.59%** combined coverage (93.51% statements, 81.62% branches). The CPU test subset
 (438 passed, 23 skipped automatically, mostly GPU-only regression tests) reaches **34.28%** combined
-coverage (33.82% statements, 36.71% branches); the difference comes mainly from ``splatax.pallas`` and ``splatax.kernels``
+coverage (33.82% statements, 36.71% branches); the difference comes mainly from ``splatax._src.pallas`` and ``splatax._src.cute``
 (64.5% of all statements), whose kernels run only on a GPU. Every
 `GitHub Actions CI <https://github.com/imgengineer/splatax/actions/workflows/ci.yml>`_ run reports
 the CPU coverage for Python 3.12 and 3.13 in the job summary and uploads ``coverage.xml`` and an

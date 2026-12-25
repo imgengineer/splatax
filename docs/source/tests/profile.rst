@@ -1,16 +1,17 @@
 .. _profiling:
 
-性能剖析与微基准测试
-====================
+性能
+====
 
 .. currentmodule:: splatax
 
-``splatax`` 以高效执行为核心设计目标，并提供若干运行时选项，用于权衡编译耗时、显存占用与吞吐量；除 ``sh_compression`` 的量化压缩模式（``"32b"`` / ``"16b"``）外，这些选项均不改变数值结果：
+以下设置影响速度和显存。除 ``sh_compression`` 外，它们不改变计算的内容：
 
-- ``SPLATAX_BACKEND``：选择执行后端（``auto`` | ``pallas`` | ``cute`` | ``jax``）。**Pallas Mosaic GPU**\ （``splatax.pallas``，Hopper / Blackwell ``sm_90+`` 默认）与 **CuTe DSL**\ （``splatax.kernels``，Hopper 之前 NVIDIA GPU 默认）各自实现完整算子集，``auto`` 模式下按架构严格二选一（不做跨 GPU 逐算子回退）。
-- ``packed``：设为 ``True`` 时将投影中间张量压缩为可见的相机-高斯配对，降低大批量多相机场景的显存占用，仅引入少量两遍扫描开销。直接调用 ``rasterization()`` 且位于 ``@jax.jit`` 内时应传入 ``packed=False`` 以保持静态张量形状；在 :class:`splatax.training.Trainer`\ （``use_jit=True``，Pallas 后端）中会自动对 ``nnz`` 容量分桶并复用已编译训练步。
-- ``use_bucketing``：在 :class:`splatax.training.Trainer` 中启用四分之一倍频容量分桶与 GPU 端致密化，消除每次致密化导致的 XLA 重编译与峰值显存抖动。
-- ``sh_compression``：在 :class:`splatax.scene.GaussianInferenceScene` 中选择未压缩 FP16 SH3（``"none"``）、32 字节 YCoCg（``"32b"``）或 16 字节 YCoCg（``"16b"``），在 Pallas Mosaic GPU 与 CuTe DSL 核函数中均于 GPU 寄存器内完成零解包解码。
+- ``SPLATAX_BACKEND``：算子的实现，见 :ref:`backends`。Hopper 与 Blackwell GPU 默认使用 Pallas，更早的 GPU 默认使用 CuTe。
+- ``RenderConfig.max_intersections``：为瓦片与高斯的配对预留的显存。在 ``jax.jit`` 之外，:func:`splatax.render` 会自己找到合适的大小；整体编译的循环应当给出所需的大小，见 :ref:`jit-contract`。
+- ``RenderConfig.tile_size``：训练适合用 16。高斯很小时，用 8 渲染可能更快。
+- ``TrainConfig.use_bucketing``：在所有数组中为以后增加的高斯预留行，这样多数致密化既不必重新编译训练步，也不必把模型经由主机内存复制。默认开启。
+- :func:`splatax.inference.pack` 的 ``sh_compression``：每个高斯的球谐系数用 32 或 16 字节存储，而不是 ``float16`` 系数。
 
 以下所有性能数据均在\ **同一空闲 NVIDIA GeForce RTX 5090**\ （32 GB，``sm_120a``）上使用完全相同的 NumPy 随机种子（``7/11/19/23``，``4,172,895`` 相交对，5 次预热 + 25 次同步迭代中位数）实测，对比双方为 ``splatax v0.1.8``\ （``Python 3.12``、``jax[cuda13] >= 0.12.1``、``nvidia-cutlass-dsl[cu13] >= 4.9.0``）与同卡测得的 ``gsplat 1.6.0``\ （PyTorch ``2.15.0+cu132``、``fused-ssim==1.0.0``、``Adam(..., fused=True)``、``packed=False``）。
 
@@ -24,14 +25,12 @@
    uv run python examples/benchmarks/bench_throughput.py --quick --warmup 5 --iters 50 --output-json before.json
    uv run python examples/benchmarks/bench_throughput.py --quick --warmup 5 --iters 50 --baseline before.json --output-json after.json
 
-预热后再次追踪 JAX 程序会导致测试失败。脚本分别测量固定视角和交替视角。
-任一工作负载的中位延迟或整个进程的 JAX 分配器峰值显存超过基线 5% 时，脚本返回非零退出码。
-可用 ``--max-regression-pct`` 修改阈值。设备未提供显存统计时只比较延迟。
+脚本分别测量固定视角和交替视角。预热之后若 JAX 再次追踪某个函数，或者某项的中位延迟、整个进程的峰值显存增长超过 5%（``--max-regression-pct``），脚本返回非零退出码。设备不提供显存统计时只比较延迟。
 
-端到端 ``Trainer`` 训练步（1280×720）
---------------------------------------
+训练步（1280×720）
+------------------
 
-完整编译训练步（投影、SH、AccuTile 相交与基数排序、前向 + 反向光栅化、融合 L1+SSIM 损失、融合 6 张量 ``SelectiveAdam`` 及内联 SH 反向、策略统计更新），配置 ``tile_size=16``、``use_bucketing=True``：
+一次 :func:`splatax.train.train_step` 调用（投影、球谐函数、AccuTile 相交与基数排序、前向与反向光栅化、融合 L1+SSIM 损失、六个参数的融合更新及其中的球谐函数反向传播、策略的统计量），``tile_size=16``、``use_bucketing=True``：
 
 .. code-block:: bash
 
@@ -165,7 +164,7 @@
 零解包压缩推理（FP16 RGBT）
 ---------------------------
 
-``GaussianInferenceRenderer.render`` 端到端耗时与帧率（25 次同步迭代中位数），覆盖 ``none``\ （FP16 SH3）、``32b``\ （32 B/高斯 YCoCg）与 ``16b``\ （16 B/高斯 YCoCg），并附 ``gsplat 1.6.0`` 的 ``GaussianInferenceRenderer``\ （JIT 编译 ``gsplat_scene_cuda``）与常规 ``rasterization()`` 作为基线：
+:func:`splatax.inference.render` 的延迟与帧率（25 次同步迭代的中位数），``sh_compression`` 分别为 ``none``\ （FP16 SH3）、``32b``\ （32 B/高斯 YCoCg）与 ``16b``\ （16 B/高斯 YCoCg），并与 ``gsplat 1.6.0`` 的 ``GaussianInferenceRenderer``\ （JIT 编译 ``gsplat_scene_cuda``）和 ``rasterization()`` 对比：
 
 .. code-block:: bash
 
@@ -326,20 +325,15 @@
      - **0.843 ms (1,186 FPS)**
      - —
 
-内置性能剖析工具与脚本
-----------------------
+其他基准测试
+------------
 
 .. code-block:: bash
 
-   # 内置回放剖析器。先保存脚本中第一次 rasterization() 调用的输入
-   # （GSPLAT_INPUT_CAPTURE_RASTERIZATION_2DGS 对应 rasterization_2dgs()）。
-   # jax.jit 内的调用（例如 Trainer 的调用）没有可保存的数值，会被跳过。
-   GSPLAT_INPUT_CAPTURE_RASTERIZATION=/path/to/capture:1 uv run python render.py
-   # 再用 SPLATAX_BACKEND 选择的后端重放该调用（2DGS 的捕获加 --2dgs）
-   SPLATAX_BACKEND=pallas uv run splatax-profile --input /path/to/capture_p*_000000.pkl
-
-   # 快速吞吐冒烟测试（约 10 秒）
+   # 吞吐量的快速检查（约 10 秒）
    uv run python examples/benchmarks/bench_throughput.py --quick
 
-   # 合成场景或 COLMAP 数据集端到端基准测试
+   # 用合成场景训练；加上 --data-root 与 --scenes 则使用 COLMAP 场景
    uv run python examples/benchmarks/bench_dataset.py --synthetic --steps 200
+
+``splatax-profile`` 用另一个程序的参数为一次 :func:`splatax.render` 调用计时，见 :mod:`splatax.profile`。

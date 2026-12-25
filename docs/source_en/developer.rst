@@ -9,54 +9,97 @@ tracked through `GitHub Issues <https://github.com/imgengineer/splatax/issues>`_
 ``CONTRIBUTING.md`` at the repository root for the pull request workflow and checklist, and
 ``CODE_OF_CONDUCT.md`` for community standards.
 
-Package Layout & Backend Dispatch
----------------------------------
+Package Layout
+--------------
 
-The library source lives under ``src/splatax/`` and is organized into the following layers:
+The library lives under ``src/splatax/`` and is arranged like JAX and Flax: public packages export
+names from private modules (``_name.py``), and ``_src`` holds what they share.
 
 .. list-table::
    :header-rows: 1
-   :widths: 28 72
+   :widths: 32 68
 
-   * - Package / Module
-     - Responsibility
-   * - ``rendering.py``, ``cuda/``
-     - Public functional rendering APIs (3DGS, 2DGS, 3DGUT / Eval3D, spinning LiDAR, sparse active-tile queries, and ``distributed=True`` multi-GPU rendering), together with ``gsplat.cuda``-compatible wrappers.
-   * - ``_ops/``
-     - Mutually exclusive backend dispatcher package (split into ``_backend.py``, ``_projection.py``, ``_isect.py``, ``_rasterize.py``, and ``_queries.py``). Under ``SPLATAX_BACKEND=auto``, it picks a single GPU backend by compute capability (``pallas`` on ``sm_90+``, ``cute`` on pre-Hopper NVIDIA GPUs; ``jax`` on CPU, ``float64``, or unsupported GPU parameter regimes). No cross-GPU per-operator fallback is permitted.
-   * - ``_impl/``
-     - Portable Pure JAX reference implementations for CPU execution, ``float64`` verification, and reference VJP semantics, with zero dependency on proprietary GPU software stacks.
-   * - ``pallas/``
-     - Standalone Pallas Mosaic GPU backend (``jax.pallas.mosaic_gpu``) targeting Hopper / Blackwell (``sm_90+``) GPUs, including fused forward/backward kernels, bitwise-deterministic gradient reductions, and ``post_process.py`` kernels, organized symmetrically with ``kernels/`` (e.g. ``projection_2dgs.py`` and ``pair_sort.py``).
-   * - ``kernels/``
-     - Standalone NVIDIA CUTLASS CuTe DSL backend targeting pre-Hopper NVIDIA GPUs, matching the operator coverage and module layout of ``pallas/`` (shared pure Python/JAX helpers live in ``_backend_utils.py``).
-   * - ``training/``, ``strategy/``, ``optimizers/``, ``losses.py``, ``metrics.py``
-     - Flax NNX zero-copy ``Trainer``, quarter-octave capacity bucketing (``BucketedSplats``), on-device densification strategies (``DefaultStrategy``, ``MCMCStrategy``), ``SelectiveAdam``, fused L1+SSIM loss, and image-quality metrics.
-   * - ``scene/``, ``stage/``, ``sensors/``, ``geometry/``, ``io_manager/``
-     - Scene and stage abstractions, camera and spinning-LiDAR sensor models, SE(3) geometry ops, and COLMAP, EndoNeRF, and NVIDIA NCore v4 data loaders.
-   * - ``experimental/``, ``contrib/``
-     - Zero-unpack compressed inference rendering pipeline (``GaussianInferenceRenderer``) and dynamic 4DGS extension (``contrib.dynamic``).
+   * - Package
+     - Content
+   * - ``gaussians.py``, ``cameras.py``
+     - The pytrees that everything else works on: ``Gaussians``, ``ActivatedGaussians``, ``Cameras``
+       and the descriptions of lenses, shutters and LiDARs.
+   * - ``rendering/``
+     - ``render`` for 3DGS, 2DGS and 3DGUT, its settings ``RenderConfig``, and its own compilation
+       with the memory for the (tile, Gaussian) pairs (``_capacity.py``).
+   * - ``ops/``
+     - The steps of rendering as separate functions, and queries of the Gaussians behind a pixel.
+   * - ``inference/``
+     - Compact Gaussians and their forward-only rendering.
+   * - ``train/``
+     - ``TrainState``, the compiled step (``_step.py``), the changes between two steps
+       (``_refine.py``), checkpoints, the training loop and ``splatax-train``.
+   * - ``densify/``, ``optim/``
+     - Densification strategies, padding, and the Optax transformation ``selective_adam``.
+   * - ``losses/``, ``metrics/``, ``nn/``
+     - Losses, image metrics and Flax NNX modules.
+   * - ``data/``, ``io/``
+     - COLMAP, EndoNeRF and NVIDIA NCore v4 captures, and files of Gaussians.
+   * - ``geometry/``, ``sensors/``
+     - Quaternions, rigid transforms, and the projections of cameras and spinning LiDARs.
+   * - ``_src/ops/``
+     - Choice of the backend for each operator (``_src/backend.py`` has the rules).
+   * - ``_src/pure_jax/``
+     - Pure JAX implementation, the reference for the other two.
+   * - ``_src/pallas/``
+     - Kernels in Pallas Mosaic GPU for Hopper and Blackwell (``sm_90+``).
+   * - ``_src/cute/``
+     - Kernels in the CuTe DSL for older NVIDIA GPUs.
 
-Extending Operators and Strategies
-----------------------------------
+Principles
+----------
 
-When adding or modifying a differentiable operator:
+- **Pytrees and pure functions.** Data is in immutable pytrees (``flax.struct.PyTreeNode`` or named
+  tuples), settings in frozen dataclasses that can be static arguments of ``jax.jit``. A function
+  returns new values and does not change its arguments. Checks of values belong in a ``validate``
+  method, because JAX also builds pytrees from other objects than arrays.
+- **Static shapes.** If the size of an intermediate array depends on the values, reserve a fixed
+  size, and return how much was needed, as ``render`` does with ``overflow``. Never drop anything
+  silently.
+- **Memory.** Compiled functions of the training donate the arrays that they replace, and large
+  arrays are replaced one after the other, so that no step needs the model twice.
+- **One backend at a time.** Both GPU backends have every operator, and ``auto`` never mixes them.
 
-1. Implement the Pure JAX reference forward pass (and ``jax.custom_vjp`` when needed) in ``src/splatax/_impl/``.
-2. Implement matching GPU kernels in both ``src/splatax/pallas/`` and ``src/splatax/kernels/``, and wire dispatch in ``src/splatax/_ops/`` so both GPU backends retain full parity without cross-GPU fallback.
-3. Keep tensor shapes static under ``@jax.jit``. Report dynamic buffer overflow (such as tile-Gaussian intersections) explicitly instead of truncating silently, and raise a clear ``ValueError`` for traced ``packed=True`` calls.
-4. Add tests under ``tests/`` checking forward and backward numerical parity against Pure JAX (and ``float64`` finite differences where appropriate), plus ``jax.vmap`` / ``shard_map(check_vma=True)`` compatibility.
-5. Export public symbols in ``__all__``, provide docstrings, and register them in both ``docs/source/apis/`` and ``docs/source_en/apis/`` (enforced by ``tests/test_api_docs_coverage.py``).
+Adding an Operator
+------------------
 
-To add a densification strategy, subclass :class:`splatax.strategy.base.Strategy`, implement
-``initialize_state``, ``check_sanity``, ``step_pre_backward``, and ``step_post_backward``, keep
-frozen parameters (``nnx.BatchStat`` or ``requires_grad=False`` metadata) immutable, and test both
-unbucketed and bucketed ``Trainer`` execution.
+1. Write the pure JAX version in ``_src/pure_jax/``, with ``jax.custom_vjp`` if the derivative of the
+   forward pass is slow or unstable.
+2. Write kernels in ``_src/pallas/`` and ``_src/cute/``, and choose between them in ``_src/ops/``.
+3. Test the values and gradients against the pure JAX version, against finite differences in
+   ``float64`` where it makes sense, and inside ``jax.vmap`` and ``jax.shard_map``.
+4. Export it from the public package, and add it to the API reference in ``docs/source/apis/`` and
+   ``docs/source_en/apis/``. ``tests/test_api_docs_coverage.py`` checks this.
+
+A densification strategy is a frozen dataclass like :class:`splatax.densify.DefaultStrategy`: ``init``
+returns its statistics, ``accumulate`` adds those of a step inside ``jax.jit``, and ``refine`` returns
+the changed Gaussians. The operators of :mod:`splatax.densify` do most of the work.
+
+Performance
+-----------
+
+The compiled training step is one program, in which the kernels of projection, rasterization, loss
+and optimizer share their data. A change must not make it slower. Compare the following before and
+after, on an idle GPU:
+
+- the compiled programs. If a refactoring changes neither the optimized HLO nor the kernels, no
+  measurement is necessary.
+- ``examples/benchmarks/bench_throughput.py``, see :ref:`profiling`,
+- ``examples/benchmarks/eval_m360.py`` for training time, peak memory and quality.
+
+XLA picks some GPU algorithms by timing them, so two compilations of the same program can round
+differently. ``XLA_FLAGS=--xla_gpu_autotune_level=0`` turns this off for comparisons of training runs
+with ``deterministic=True``.
 
 Supported Platforms & Licensing Transparency
 --------------------------------------------
 
-* **Open-source core and CPU portability**: ``splatax`` is licensed under the Apache License 2.0 (see ``LICENSE`` at the repository root). The MIT license notice for the CuTe fused L1+SSIM loss port resides in ``src/splatax/kernels/LICENSE.fused_ssim``. All core Python dependencies (JAX, Flax NNX, Optax, Grain, Orbax, SciPy, Viser, etc.) are open source, and the Pure JAX backend (``SPLATAX_BACKEND=jax``) runs on Linux and macOS CPUs without proprietary GPU components.
+* **Open-source core and CPU portability**: ``splatax`` is licensed under the Apache License 2.0 (see ``LICENSE`` at the repository root). The MIT license notice for the CuTe fused L1+SSIM loss port resides in ``src/splatax/_src/cute/LICENSE.fused_ssim``. All core Python dependencies (JAX, Flax NNX, Optax, Grain, Orbax, SciPy, Viser, etc.) are open source, and the Pure JAX backend (``SPLATAX_BACKEND=jax``) runs on Linux and macOS CPUs without proprietary GPU components.
 * **GPU acceleration**: GPU acceleration on Linux relies on NVIDIA driver 580 or newer and the CUDA 13 runtime (via ``jax[cuda13]``). The optional CuTe DSL backend also needs ``nvidia-cutlass-dsl[cu13]`` (the ``cute`` extra), which has a proprietary NVIDIA license.
 * **SPDX file headers**: Every tracked Python source file must begin with ``SPDX-FileCopyrightText`` and ``SPDX-License-Identifier: Apache-2.0`` headers (verified in GitHub Actions CI). Only OSI-approved licenses compatible with Apache-2.0 are accepted; non-commercial third-party code is not permitted.
 
@@ -86,7 +129,7 @@ Development Setup, Testing & Docs Build
 Clean Archival Source Snapshots
 -------------------------------
 
-GitHub Actions CI verifies ``uv lock --check`` and inspects the ``uv build`` distribution archives to confirm that ``LICENSE`` and ``src/splatax/kernels/LICENSE.fused_ssim`` are bundled and that no extraneous files (``.git``, ``__pycache__``, ``.DS_Store``, or ``._*``) are present. To produce a clean full-repository source archive for a release tag (suitable for scholarly archival), run:
+GitHub Actions CI verifies ``uv lock --check`` and inspects the ``uv build`` distribution archives to confirm that ``LICENSE`` and ``src/splatax/_src/cute/LICENSE.fused_ssim`` are bundled and that no extraneous files (``.git``, ``__pycache__``, ``.DS_Store``, or ``._*``) are present. To produce a clean full-repository source archive for a release tag (suitable for scholarly archival), run:
 
 .. code-block:: bash
 

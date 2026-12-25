@@ -16,17 +16,22 @@ splatax
 概述
 ----
 
-*splatax* 是一个基于 **JAX**、**Flax NNX**、**Pallas Mosaic GPU** 与 **NVIDIA CUTLASS CuTe DSL** 构建的开源可微高斯光栅化库，原生支持 **3DGS**、**2DGS**、**3DGUT / Eval3D**、**动态 4DGS** 与 **旋转式激光雷达（Spinning LiDAR）**。
+*splatax* 在 **JAX** 中渲染和训练高斯。高斯与相机是不可变的 pytree，渲染是纯函数，训练步把一个状态变成下一个状态，因此 ``jax.jit``、``jax.grad`` 与 Optax 的用法和其他 JAX 程序完全相同：
 
-*splatax* 实现了 *3D Gaussian Splatting for Real-Time Radiance Field Rendering* :cite:p:`kerbl3Dgaussians` 提出的方法，是一套基于 XLA / JAX 与 CUDA 13 的独立实现；其公开 API 参照 *gsplat* :cite:p:`ye2025gsplat` 设计，与 ``gsplat 1.6.0`` 兼容。主要特性如下：
+.. code-block:: python
 
-* **三层独立后端调度**\ （``@jax.jit``）：按 GPU 架构自动选择单一完整后端，不进行跨 GPU 后端的逐算子回退——**Pallas Mosaic GPU**\ （``splatax.pallas``，Hopper / Blackwell ``sm_90+`` 完整算子集）→ **CuTe DSL**\ （``splatax.kernels``，Hopper 之前 NVIDIA GPU 完整算子集）→ **纯 JAX**\ （``splatax._impl``，CPU 与 ``float64`` 参考实现）。运行时可通过环境变量 ``SPLATAX_BACKEND=auto|pallas|cute|jax`` 显式指定。
+   out = splatax.render(gaussians, cameras, RenderConfig(sh_degree=3))
+   state, metrics = train.train_step(state, train.Batch(cameras, images))
+
+支持 **3DGS**、**2DGS**、可用于畸变与卷帘快门相机的 **3DGUT**、**动态 4DGS** 与 **旋转式激光雷达（Spinning LiDAR）**。*splatax* 是 *3D Gaussian Splatting for Real-Time Radiance Field Rendering* :cite:p:`kerbl3Dgaussians` 所提方法的独立实现。它最初移植自 *gsplat* :cite:p:`ye2025gsplat`，从 v0.2.0 起 API 改为遵循 JAX 与 Flax 的惯例，旧名称的替代写法见 :doc:`migration/migration_v02`。主要特性如下：
+
+* **每代 GPU 使用专门的核函数**：Hopper 与 Blackwell（``sm_90+``）使用 **Pallas Mosaic GPU** 核函数，更早的 NVIDIA GPU 使用 **CuTe DSL** 核函数，CPU 与 ``float64`` 使用纯 JAX 实现。两个 GPU 后端都包含全部算子，见 :ref:`backends`。
 
 * **显存与训练效率**：在同一台 NVIDIA RTX 5090（Mip-NeRF 360，7 场景 30k 步、无损 PNG）上，``splatax v0.1.8``\ （Pallas 后端，默认热编译缓存）相对 ``gsplat 1.6.0``\ （启用 ``fused-ssim`` 与 fused Adam）的 **总体加速比为 5.58×**\ （全部 70 组纯训练耗时 **1.34 h vs 7.49 h**；63 组不含 ``2dgs_reg`` 为 **1.19 h vs 6.52 h** / **5.48×**），默认 3DGS 达到 **29.21 dB PSNR / 0.878 SSIM**、耗时 **1m02s**\ （**6.40×**）、峰值显存 **3.07 GB**\ （较 ``gsplat 1.6.0`` 的 4.61 GB 降低 **33.3%**，较 Inria 3DGS 的 8.95 GB 降低 **65.7%**），2DGS 无正则化与带正则化分别为 **1m03s**\ （**7.05×**）与 **1m19s**\ （**6.35×**，**28.14 dB**），``mcmc (3M)`` 达到 **29.97 dB / 0.894 SSIM**。完整的 140 组同一 GPU 对比见 :doc:`tests/eval`。
 
-* **零解包压缩推理（2,000–2,168 FPS 真实场景均值）**：``GaussianInferenceScene`` 与 ``GaussianInferenceRenderer`` 在 Pallas Mosaic GPU 与 CuTe DSL 上均可在 GPU 寄存器内解码 FP16 / ``32b`` / ``16b`` YCoCg SH3 比特流；在 RTX 5090 上 Mip-NeRF 360 全部 7 个真实场景 30k 检查点上，``v0.1.7`` 的 Pallas 全部 6 组推理配置均值达 **2,000–2,168 FPS**\ （单场景 ``bonsai`` 最高达 **2,925 FPS**，较 CuTe 加速 **1.23×–1.42×**）。详见 :doc:`tests/eval`、:doc:`examples/large_scale` 与 :doc:`tests/profile`。
+* **压缩推理（2,000–2,168 FPS，7 场景均值）**：:func:`splatax.inference.render` 在 GPU 寄存器中解码 ``float16`` 高斯，球谐系数可以压缩为 32 或 16 字节。在 RTX 5090 上，用 Mip-NeRF 360 全部 7 个真实场景的 30k 检查点测试，``v0.1.7`` 的 Pallas 后端在 6 种配置下均超过 **2,000 FPS**\ （均值 **2,000–2,168 FPS**；``bonsai`` 最高 **2,925 FPS**；比 CuTe 快 **1.23×–1.42×**）。详见 :doc:`tests/eval`、:doc:`examples/large_scale` 与 :doc:`tests/profile`。
 
-* **模态与传感器覆盖**：支持 **3DGS** :cite:p:`kerbl3Dgaussians`、**2DGS** 面元 :cite:p:`huang20242dgs`、**AbsGS** :cite:p:`ye2024absgs`、**Mip-Splatting** 抗锯齿 :cite:p:`yu2024mipsplatting`、**3DGS-MCMC** :cite:p:`kheradmand2024mcmc`、**3DGUT / Eval3D** 畸变与卷帘快门相机 :cite:p:`wu20253dgut`、**旋转式激光雷达**、**动态 4DGS** 以及多卡 ``distributed=True`` 分布式渲染。
+* **方法与传感器**：**3DGS** :cite:p:`kerbl3Dgaussians`、**2DGS** 面元 :cite:p:`huang20242dgs`、**AbsGS** :cite:p:`ye2024absgs`、**Mip-Splatting** 抗锯齿 :cite:p:`yu2024mipsplatting`、**3DGS-MCMC** :cite:p:`kheradmand2024mcmc`、可用于畸变与卷帘快门相机的 **3DGUT** :cite:p:`wu20253dgut`、**旋转式激光雷达**、**动态 4DGS**，以及在 ``jax.shard_map`` 中用多块 GPU 渲染。
 
 安装
 ----
@@ -73,63 +78,40 @@ CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-d
 快速上手
 --------
 
-在 ``@jax.jit`` 中调用可微光栅化
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+渲染
+^^^^
 
 .. code-block:: python
 
    import jax
-   from splatax import rasterization, rasterization_2dgs
+   import jax.numpy as jnp
+   from splatax import Cameras, Gaussians, RenderConfig, render
 
-   @jax.jit
-   def render_3dgs(means, quats, scales, opacities, colors, viewmats, Ks):
-       return rasterization(
-           means=means,          # [N, 3]
-           quats=quats,          # [N, 4] wxyz
-           scales=scales,        # [N, 3]
-           opacities=opacities,  # [N]
-           colors=colors,        # [N, 3]、[N, K, 3] 或 (sh0, shN)
-           viewmats=viewmats,    # [C, 4, 4] world-to-camera
-           Ks=Ks,                # [C, 3, 3]
-           width=1280,
-           height=720,
-           sh_degree=3,
-           packed=False,
-           render_mode="RGB+ED",
-       )
+   gaussians = Gaussians.from_points(points, rgb, sh_degree=3)  # (N, 3) 与 [0, 1] 内的 (N, 3)
+   cameras = Cameras(viewmats, Ks, width=1280, height=720)  # (C, 4, 4) 世界到相机，(C, 3, 3)
 
-   # 2DGS 面元渲染可调用 `rasterization_2dgs(...)`；
-   # 3DGUT 畸变 / 卷帘快门相机可传入 `with_ut=True, with_eval3d=True`。
+   out = render(gaussians, cameras, RenderConfig(depth="expected"))
+   out.rgb, out.alpha, out.depth  # (C, 720, 1280, 3)、(C, 720, 1280, 1)、(C, 720, 1280, 1)
 
-使用 ``Trainer`` 进行零拷贝端到端训练
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   # 梯度的结构与高斯相同
+   grads = jax.grad(lambda g: jnp.mean(jnp.abs(render(g, cameras).rgb - images)))(gaussians)
+
+``RenderConfig(method="2dgs")`` 渲染面元，``method="3dgut"`` 渲染畸变相机、卷帘快门与激光雷达。在 ``jax.jit`` 中使用的方法见 :doc:`apis/rendering`。
+
+训练
+^^^^
 
 .. code-block:: python
 
-   from splatax.training import TrainConfig, Trainer, create_splats_from_points
+   from splatax import io, train
 
-   scene = create_splats_from_points(points, colors, sh_degree=3)
-   config = TrainConfig(
-       mode="3dgs",
-       strategy="default",
-       sh_degree=3,
-       max_steps=30_000,
-       means_lr_final=1.6e-6,  # 位置学习率指数衰减到该值
-       use_bucketing=True,
-       cache_images=False,  # 默认使用 4 进程 Grain DataLoader 流式加载
-       num_workers=4,
-   )
-   trainer = Trainer(scene, config=config)
-   metrics = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_rgb)
+   config = train.TrainConfig(sh_degree=3, max_steps=30_000, means_lr_final=1.6e-6)
+   state = train.create_state(gaussians, config, scene_scale=scene_scale)
+   for cameras, images in batches:
+       state, metrics = train.train_step(state, train.Batch(cameras, images))
+   io.save("splats.ply", state.gaussians)
 
-命令行入口
-^^^^^^^^^^
-
-安装 ``splatax`` 后即提供三个内置 CLI 命令：
-
-* ``splatax-train`` —— 端到端 COLMAP 训练器（支持 3DGS / 2DGS / 3DGUT、Default / MCMC、Orbax 检查点、PLY 导出、Grain 4 进程数据流）。
-* ``splatax-view`` —— 基于 Viser 的交互式实时可视化工具，用于浏览 3DGS ``.ply`` 模型（提供 RGB、期望深度（Expected Depth）与 Alpha 三种显示模式）；``3dgs``、``2dgs``、``3dgut`` 及压缩 ``inference`` 模式由 ``examples/simple_viewer.py`` 提供。
-* ``splatax-profile`` —— 光栅化性能剖析工具：回放已捕获的 ``rasterization()`` / ``rasterization_2dgs()`` 输入并报告平均延迟（默认包含反向传播）。
+训练步把渲染、损失、梯度和优化器放在一个编译好的程序中，并在两步之间对高斯做致密化。详细说明见 :doc:`apis/training`；用 Optax 自己编写训练循环见 :doc:`apis/densify`；命令 ``splatax-train`` 直接用 COLMAP 场景训练（:doc:`examples/colmap`）。
 
 目录
 ----
@@ -146,7 +128,7 @@ CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-d
 
 .. toctree::
    :maxdepth: 1
-   :caption: 数据与架构约定
+   :caption: 约定
 
    conventions/data_conventions
 
@@ -154,14 +136,18 @@ CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-d
    :maxdepth: 1
    :caption: Python API 参考
 
-   apis/rasterization
-   apis/strategy
+   apis/rendering
+   apis/inference
+   apis/ops
    apis/training
-   apis/compression
-   apis/contrib
-   apis/utils
+   apis/densify
+   apis/losses
+   apis/nn
+   apis/data
+   apis/io
    apis/sensors
    apis/geometry
+   apis/tools
 
 .. toctree::
    :maxdepth: 1
@@ -175,6 +161,7 @@ CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-d
    :maxdepth: 1
    :caption: 迁移指南
 
+   migration/migration_v02
    migration/migration_gsplat
    migration/migration_inria
 

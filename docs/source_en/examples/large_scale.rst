@@ -3,25 +3,22 @@ Large-Scene & High-FPS Inference
 
 .. currentmodule:: splatax
 
-``splatax`` provides a dedicated low-latency inference rendering stack under
-:mod:`splatax.experimental` and :mod:`splatax.scene`, inspired by
+:mod:`splatax.inference` renders one camera without gradients, inspired by
 `HiGS (Hierarchically Tiled Gaussian Splatting) <https://research.nvidia.com/labs/sil/projects/higs/>`_.
 
-Architecture Highlights
------------------------
+How It Works
+------------
 
-* **Compact Planar + FP16 Packing**: :class:`splatax.scene.GaussianInferenceScene` packs
-  Gaussian attributes into planar FP32 ``means``, compact FP16 ``(quat, scale, opacity)``,
-  and cached SH3 bitstreams (``"none"`` FP16, ``"32b"``, or ``"16b"`` YCoCg).
-* **Zero-Unpack Register Decoding**: Both Pallas Mosaic GPU (``splatax.pallas.inference_fused``)
-  and CuTe DSL (``splatax.kernels.inference_fused``) decode compressed SH3 bitstreams directly
-  in GPU registers, skipping SH loads completely for frustum-culled Gaussians.
-* **Two-Level Hierarchical Culling**: With ``tile_size=8``, ``splatax`` activates a
-  two-level ``16x16`` macro-tile → ``4x(8x8)`` sub-tile exact convex quadratic culler
-  with per-warp early exit and emits FP16 RGBT frames directly.
+* **Compact Gaussians**: :func:`splatax.inference.pack` stores positions in ``float32``, rotations,
+  scales and opacities in ``float16``, and spherical harmonics in ``float16`` or, for degree 3, in
+  32 or 16 bytes for each Gaussian (``sh_compression="32b"`` or ``"16b"``, YCoCg).
+* **Decoding in Registers**: The kernels of both GPU backends decode the coefficients in registers,
+  and do not load them for Gaussians outside the image.
+* **Two-Level Culling**: With ``tile_size=8``, the kernels test Gaussians against 16×16 tiles first,
+  and then against their 8×8 parts. They write ``float16`` images directly.
 * **1,600+ FPS Throughput**: On an NVIDIA RTX 5090 at 1M Gaussians @ 720p (``32b`` / ``16b``
-  SH3), ``GaussianInferenceRenderer`` reaches **1,570 / 1,607 FPS** (``tile_size=16``) and
-  **1,569 / 1,606 FPS** (``tile_size=8``) on Pallas Mosaic GPU. On the same GPU, the
+  SH3), the Pallas backend reaches **1,570 / 1,607 FPS** (``tile_size=16``) and
+  **1,569 / 1,606 FPS** (``tile_size=8``). On the same GPU, the
   ``GaussianInferenceRenderer`` of ``gsplat 1.6.0`` reaches 1,277 / 1,311 FPS at ``tile_size=16``
   and 1,726 / 1,794 FPS at ``tile_size=8``. See
   :doc:`../tests/profile` for the full resolution and compression breakdown.
@@ -31,23 +28,12 @@ Python API Example
 
 .. code-block:: python
 
-   from splatax.scene import GaussianInferenceScene
-   from splatax.experimental.render import GaussianInferenceRenderer
+   from splatax import Cameras, RenderConfig, inference, io
 
-   inf_scene = GaussianInferenceScene.from_gaussian_tensors(
-       means=means,
-       quats=quats,
-       scales=scales,
-       opacities=opacities,
-       colors=sh_coeffs,
-       sh_degree=3,
-       sh_compression="32b",  # "none" | "32b" | "16b"
-       id="scene",
-   )
-
-   with GaussianInferenceRenderer(inf_scene, tile_size=16) as renderer:
-       ret = renderer.render(viewmat=viewmat, K=K, width=1280, height=720)
-       frame_rgbt_fp16 = ret.frame  # [1, H, W, 4] float16 RGBT
+   packed = inference.pack(io.load_ply("splats.ply"), sh_compression="32b")
+   cameras = Cameras(viewmat[None], K[None], width=1280, height=720)
+   out = inference.render(packed, cameras, RenderConfig(tile_size=16))
+   out.rgbt  # (1, 720, 1280, 4), float16: colors and transmittance
 
 Running the Inference Demo & Real-Time Viewer
 ---------------------------------------------
@@ -61,10 +47,11 @@ Running the Inference Demo & Real-Time Viewer
    uv run python examples/simple_viewer.py \
        --ply /path/to/splats.ply --mode inference --sh_compression 32b
 
-Multi-GPU Distributed Rendering
--------------------------------
+Rendering on Several GPUs
+-------------------------
 
-For scenes with tens of millions of Gaussians exceeding single-GPU memory, pass
-``distributed=True`` to :func:`rasterization` (see :mod:`splatax.distributed`) to shard
-Gaussians across JAX devices / processes with differentiable variable-length
-``all_to_all_tensor_list`` communication and ``radius_clip`` culling for distant splats.
+A scene that does not fit on one GPU can be spread over several: with
+``RenderConfig(axis_name=...)`` inside ``jax.shard_map``, each device holds some of the Gaussians and
+renders its own cameras. The devices exchange only the Gaussians that their cameras see, and
+``radius_clip`` leaves out those that are too small in the image. :doc:`../apis/rendering` has an
+example.

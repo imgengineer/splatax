@@ -1,29 +1,24 @@
 .. _profiling:
 
-Profiling
-=========
+Performance
+===========
 
 .. currentmodule:: splatax
 
-``splatax`` is developed with efficiency in mind and exposes runtime options that trade off
-compilation time, memory footprint, and throughput. Apart from the quantized ``sh_compression``
-modes (``"32b"`` / ``"16b"``), these options do not change numerical results:
+These settings affect the speed and the memory. Except for ``sh_compression``, they do not change
+what is computed:
 
-- ``SPLATAX_BACKEND``: Selects the execution backend (``auto`` | ``pallas`` | ``cute`` | ``jax``).
-  Both **Pallas Mosaic GPU** (``splatax.pallas``, default on Hopper/Blackwell ``sm_90+``) and
-  **CuTe DSL** (``splatax.kernels``, default on pre-Hopper NVIDIA GPUs) implement the complete
-  operator set with strict backend-level mutual exclusion under ``auto`` (no per-op cross-GPU fallback).
-- ``packed``: If ``True``, intermediate projected tensors are compacted to visible
-  camera-Gaussian pairs, reducing memory on large multi-camera scenes at the cost of a small
-  two-pass overhead. When calling ``rasterization()`` directly inside ``@jax.jit``, pass
-  ``packed=False`` so all array shapes remain static; in :class:`splatax.training.Trainer`
-  (``use_jit=True``, Pallas backend), ``nnz`` capacity is automatically bucketed to reuse compiled
-  training steps.
-- ``use_bucketing``: Enables quarter-octave capacity bucketing in :class:`splatax.training.Trainer`
-  with on-device GPU densification, eliminating per-refine XLA recompilation and peak VRAM spikes.
-- ``sh_compression``: In :class:`splatax.scene.GaussianInferenceScene`, chooses between
-  uncompressed FP16 SH3 (``"none"``), 32-byte YCoCg (``"32b"``), and 16-byte YCoCg (``"16b"``)
-  decoded directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL.
+- ``SPLATAX_BACKEND``: the implementation of the operators, see :ref:`backends`. The default is
+  Pallas on Hopper and Blackwell GPUs and CuTe on older ones.
+- ``RenderConfig.max_intersections``: memory for the pairs of a tile and a Gaussian.
+  :func:`splatax.render` finds the size itself outside of ``jax.jit``. A loop that is compiled as a
+  whole should pass the size it needs, see :ref:`jit-contract`.
+- ``RenderConfig.tile_size``: 16 suits training. Images of small Gaussians can be faster with 8.
+- ``TrainConfig.use_bucketing``: keeps rows for future Gaussians in all arrays, so that most
+  refinements neither compile the step again nor copy the model through the memory of the host. It
+  is on by default.
+- ``sh_compression`` of :func:`splatax.inference.pack`: 32 or 16 bytes for the spherical harmonics of
+  a Gaussian instead of ``float16`` coefficients.
 
 All profiling numbers below were measured on the **same idle NVIDIA GeForce RTX 5090** (32 GB,
 ``sm_120a``) using identical NumPy RNG seeds (``7/11/19/23``; ``4,172,895`` tile-Gaussian
@@ -35,26 +30,26 @@ intersections; 5 warmup + median of 25 synchronized iterations), comparing ``spl
 Performance regression checks
 ------------------------------
 
-Use the same idle GPU, benchmark script and JAX version for both runs. Save the baseline
-with the first command and run the second command after changing the code.
+Use the same idle GPU, benchmark script and JAX version for both runs. The first command saves the
+baseline. Run the second one after changing the code.
 
 .. code-block:: bash
 
    uv run python examples/benchmarks/bench_throughput.py --quick --warmup 5 --iters 50 --output-json before.json
    uv run python examples/benchmarks/bench_throughput.py --quick --warmup 5 --iters 50 --baseline before.json --output-json after.json
 
-A new JAX trace after warmup fails the run. The script measures fixed and alternating
-views separately. It exits with a nonzero status if any median latency or the process-wide
-JAX allocator peak grows by more than 5%. Use ``--max-regression-pct`` to adjust the limit.
-On devices without memory statistics the comparison covers latency only.
+The script measures fixed and alternating views separately. It exits with a nonzero status if JAX
+traces a function again after the warmup, or if a median latency or the peak memory of the process
+grows by more than 5% (``--max-regression-pct``). On devices without memory statistics it compares
+only the latency.
 
-End-to-End ``Trainer`` Step (1280×720)
---------------------------------------
+Training Step (1280×720)
+------------------------
 
-Full compiled training step (projection, SH, AccuTile intersection and radix sort,
-forward + backward rasterization, fused L1+SSIM loss, fused 6-tensor ``SelectiveAdam``
-with inline SH backward, and strategy statistics update) with ``tile_size=16`` and
-``use_bucketing=True``:
+One call of :func:`splatax.train.train_step` (projection, spherical harmonics, AccuTile intersection
+and radix sort, forward and backward rasterization, fused L1+SSIM loss, fused update of all six
+parameters including the backward pass of the spherical harmonics, and the statistics of the
+strategy) with ``tile_size=16`` and ``use_bucketing=True``:
 
 .. code-block:: bash
 
@@ -191,10 +186,10 @@ Median latency at 300k Gaussians @ 1280×720 (4.17M tile-Gaussian pairs, ``tile_
 Zero-Unpack Compressed Inference (FP16 RGBT)
 --------------------------------------------
 
-End-to-end ``GaussianInferenceRenderer.render`` latency and frame rate (median of 25
-synchronized iterations) across ``none`` (FP16 SH3), ``32b`` (32 B/Gaussian YCoCg), and
-``16b`` (16 B/Gaussian YCoCg), alongside ``gsplat 1.6.0`` ``GaussianInferenceRenderer``
-(JIT-compiled ``gsplat_scene_cuda``) and standard ``rasterization()`` baselines:
+Latency and frame rate of :func:`splatax.inference.render` (median of 25 synchronized iterations)
+with the ``sh_compression`` modes ``none`` (FP16 SH3), ``32b`` (32 B/Gaussian YCoCg), and ``16b``
+(16 B/Gaussian YCoCg), next to ``GaussianInferenceRenderer`` (JIT-compiled ``gsplat_scene_cuda``)
+and ``rasterization()`` of ``gsplat 1.6.0``:
 
 .. code-block:: bash
 
@@ -355,20 +350,16 @@ synchronized iterations) across ``none`` (FP16 SH3), ``32b`` (32 B/Gaussian YCoC
      - **0.843 ms (1,186 FPS)**
      - —
 
-Built-In Profiler & Runners
----------------------------
+Other Benchmarks
+----------------
 
 .. code-block:: bash
 
-   # Built-in replay profiler. First save the inputs of a script's first rasterization() call
-   # (GSPLAT_INPUT_CAPTURE_RASTERIZATION_2DGS does the same for rasterization_2dgs()). Calls
-   # inside jax.jit, such as those of the Trainer, have no values to save and are skipped.
-   GSPLAT_INPUT_CAPTURE_RASTERIZATION=/path/to/capture:1 uv run python render.py
-   # Then re-run the call on the backend selected by SPLATAX_BACKEND (--2dgs for 2DGS captures)
-   SPLATAX_BACKEND=pallas uv run splatax-profile --input /path/to/capture_p*_000000.pkl
-
-   # Quick throughput sanity benchmark (~10s)
+   # Short check of the throughput (about 10 s)
    uv run python examples/benchmarks/bench_throughput.py --quick
 
-   # Synthetic or COLMAP dataset end-to-end benchmark
+   # Training on a synthetic scene, or on COLMAP scenes with --data-root and --scenes
    uv run python examples/benchmarks/bench_dataset.py --synthetic --steps 200
+
+``splatax-profile`` times a single call of :func:`splatax.render` with the arguments of another
+program, see :mod:`splatax.profile`.

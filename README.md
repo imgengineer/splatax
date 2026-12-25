@@ -24,7 +24,9 @@
 
 ---
 
-`splatax` 是面向 JAX 生态的高性能可微高斯泼溅（Gaussian Splatting）库，实现了 SIGGRAPH 2023 论文 [3D Gaussian Splatting for Real-Time Radiance Field Rendering](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) 提出的方法及其后续扩展。`splatax` 的底层实现完全独立，公开 API 参考 [gsplat](https://github.com/nerfstudio-project/gsplat) 设计，并与 `gsplat 1.6.0` 的函数式与训练接口保持兼容。本库支持 **2DGS**、**3DGS**、**3DGUT / Eval3D**、**动态 4DGS** 与 **旋转式激光雷达（Spinning LiDAR）** 五类模态，全部算子均可在 `@jax.jit` 下执行，并由 **Pallas Mosaic GPU → CuTe DSL → Pure JAX** 三层相互独立的后端提供实现。
+`splatax` 是面向 JAX 生态的高性能可微高斯泼溅（Gaussian Splatting）库，实现了 SIGGRAPH 2023 论文 [3D Gaussian Splatting for Real-Time Radiance Field Rendering](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) 提出的方法及其后续扩展：**3DGS**、**2DGS**、可用于畸变与卷帘快门相机的 **3DGUT**、**动态 4DGS** 与 **旋转式激光雷达（Spinning LiDAR）**。高斯与相机是不可变的 pytree，渲染是纯函数，训练步把一个状态变成下一个状态，因此 `jax.jit`、`jax.grad` 与 Optax 的用法和其他 JAX 程序完全相同。全部算子由三个相互独立的后端实现：**Pallas Mosaic GPU**、**CuTe DSL** 与 **Pure JAX**。
+
+`splatax` 最初移植自 [gsplat](https://github.com/nerfstudio-project/gsplat)。从 `v0.2.0` 起，API 改为遵循 JAX 与 Flax 的惯例，旧名称已删除，替代写法见[从 splatax v0.1 迁移](https://imgengineer.github.io/splatax/migration/migration_v02.html)；仍需要旧名称的程序可以继续使用 `v0.1.10`。
 
 ## 更新动态
 
@@ -226,7 +228,7 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 
 > \* 发布版 `gsplat 1.6.0` 在启用 `--normal_loss --dist_loss` 时于全部 7 个场景发散（`5.70–11.41 dB`），原因是其融合 C++ 深度转法线算子的反向在法线长度为 0 处返回 NaN。本行为对 `gsplat/cuda/csrc/Rendering.cpp` 做一行原生 NaN 修复（`sqrt(sum.clamp_min(1e-24))`，前向等价且无额外算子开销）后的本地编译重跑结果，耗时可直接对比（详见 [Mip-NeRF 360 评测](docs/eval.md)）。
 
-### 端到端 `Trainer` 单步训练耗时（1280×720，同一 RTX 5090）
+### 单步训练耗时（1280×720，同一 RTX 5090）
 
 | 模式与场景规模 | 训练阶段 | `gsplat 1.6.0` (`med`) | Pallas v0.1.8 (`min / med`) | CuTe v0.1.8 (`med`) | Pallas 加速比 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -234,8 +236,8 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 | `2dgs`（100k 高斯面元） | `step=3001` (SH3 稳态) | `8.559 ms` (117/s) | **`1.341 / 1.378 ms`** (726/s) | `1.616 ms` (619/s) | **6.21×** |
 | `3dgs`（300k 高斯点） | `step=6` (SH0)\* | `5.295 ms` (189/s) | **`1.351 / 1.380 ms`** (724/s) | `1.544 ms` (648/s) | **3.84×** |
 | `3dgs`（300k 高斯点） | `step=3001` (SH3 稳态) | `5.328 ms` (188/s) | **`1.144 / 1.179 ms`** (848/s) | `1.344 ms` (744/s) | **4.52×** |
-| `3dgut / Eval3D`（100k） | `step=6` (SH0)\* | `7.362 ms` (136/s) | **`1.938 / 2.004 ms`** (499/s) | `2.747 ms` (364/s) | **3.67×** |
-| `3dgut / Eval3D`（100k） | `step=3001` (SH3 稳态) | `7.379 ms` (136/s) | **`1.456 / 1.518 ms`** (659/s) | `2.020 ms` (495/s) | **4.86×** |
+| `3dgut`（100k） | `step=6` (SH0)\* | `7.362 ms` (136/s) | **`1.938 / 2.004 ms`** (499/s) | `2.747 ms` (364/s) | **3.67×** |
+| `3dgut`（100k） | `step=3001` (SH3 稳态) | `7.379 ms` (136/s) | **`1.456 / 1.518 ms`** (659/s) | `2.020 ms` (495/s) | **4.86×** |
 
 > \* 在 `step=6` 时，`adam_bias_correction=True`（`t=7`）使早期有效学习率缩放约 `0.16×`，合成场景中的高斯在预热阶段收缩较慢，保留的相交对更多。
 
@@ -268,60 +270,51 @@ uv run splatax-profile --help
 
 ## 快速上手
 
-### 可微渲染（`@jax.jit`）
+### 渲染
 
 ```python
 import jax
-from splatax import rasterization, rasterization_2dgs
+import jax.numpy as jnp
+from splatax import Cameras, Gaussians, RenderConfig, render
 
-@jax.jit
-def render_3dgs(means, quats, scales, opacities, colors, viewmats, Ks):
-    return rasterization(
-        means=means,          # [N, 3]
-        quats=quats,          # [N, 4] wxyz
-        scales=scales,        # [N, 3]
-        opacities=opacities,  # [N]
-        colors=colors,        # [N, 3], [N, K, 3], or (sh0, shN)
-        viewmats=viewmats,    # [C, 4, 4]
-        Ks=Ks,                # [C, 3, 3]
-        width=1280,
-        height=720,
-        sh_degree=3,
-        packed=False,
-        render_mode="RGB+ED",
-    )
-# 2DGS 请调用 `rasterization_2dgs(...)`；3DGUT 请设置 `with_ut=True, with_eval3d=True`。
+gaussians = Gaussians.from_points(points, rgb, sh_degree=3)  # (N, 3) 与 (N, 3) ，取值 [0, 1]
+cameras = Cameras(viewmats, Ks, width=1280, height=720)  # (C, 4, 4) 世界到相机, (C, 3, 3)
+
+out = render(gaussians, cameras, RenderConfig(depth="expected"))
+out.rgb, out.alpha, out.depth  # (C, 720, 1280, 3), (C, 720, 1280, 1), (C, 720, 1280, 1)
+
+# 梯度的结构与高斯相同
+grads = jax.grad(lambda g: jnp.mean(jnp.abs(render(g, cameras).rgb - images)))(gaussians)
 ```
 
-### 端到端零拷贝训练（`Trainer`）
+`RenderConfig(method="2dgs")` 渲染面元，`method="3dgut"` 渲染畸变相机、卷帘快门与激光雷达。在 `jax.jit` 中使用的方法见[在线文档](https://imgengineer.github.io/splatax/apis/rendering.html)。
+
+### 训练
 
 ```python
-from splatax.training import TrainConfig, Trainer, create_splats_from_points
+from splatax import io, train
 
-scene = create_splats_from_points(points, colors, sh_degree=3)
-config = TrainConfig(
-    mode="3dgs", sh_degree=3, max_steps=30_000, means_lr_final=1.6e-6, use_bucketing=True
-)
-# 可选高阶球谐（shN）优化器状态压缩：默认 "float32"；"rmsprop_row"（去掉一阶矩，仅保留逐高斯 FP32 标量二阶矩并跳过零梯度 shN 读写）；
-# "bfloat16_row"（BF16 一阶矩 + 逐高斯 FP32 二阶矩）或 "bfloat16"（逐元素 BF16，v 随机舍入）；CLI 对应 --shN-moment-dtype。
-# 其余 opt-in 训练加速/控显存项（shn_active_ratio、tile_bwd_keep_ratio、resolution_schedule、grow_budget_max、post_prune_*）
-# 默认均关闭，可在 TrainConfig、splatax-train 与 examples/benchmarks/eval_m360.py 中启用，详见 docs/source/examples/colmap.rst。
-trainer = Trainer(scene, config=config)
-
-stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_rgb)
+config = train.TrainConfig(sh_degree=3, max_steps=30_000, means_lr_final=1.6e-6)
+state = train.create_state(gaussians, config, scene_scale=scene_scale)
+for cameras, images in batches:
+    state, metrics = train.train_step(state, train.Batch(cameras, images))
+io.save("splats.ply", state.gaussians)
 ```
+
+训练步把渲染、损失、梯度和优化器放在一个编译好的程序中，并在两步之间对高斯做致密化。详见 [API 参考](https://imgengineer.github.io/splatax/apis/training.html)；用 Optax 自己编写训练循环可参考 [examples/simple_trainer.py](examples/simple_trainer.py)。
+
+训练提速与节省显存的可选设置（高阶球谐的优化器状态压缩、多分辨率训练、高斯数预算等）默认关闭，见[训练示例](docs/source/examples/colmap.rst)。
 
 ## 示例
 
 [`examples/`](examples/) 目录提供以下自包含示例脚本。各脚本均支持真实数据集，未指定数据路径时自动使用合成场景，但有三个例外：`av_trainer.py` 需要 `--scene`，`eval_m360.py` 需要 Mip-NeRF 360 数据，`bench_dataset.py` 只在指定 `--synthetic` 时使用合成场景：
 
-- **[COLMAP 3DGS / 3DGUT 多视角训练](examples/simple_trainer.py)**：支持全模型 `ColmapParser`、Bilateral Grid 外观补偿、学习率指数衰减、从 Orbax 检查点恢复训练、`DefaultStrategy` / `MCMCStrategy` 与 PNG 压缩导出。
-- **[2DGS 表面面元训练](examples/simple_trainer_2dgs.py)**：面向几何表面重建的 2DGS 训练流程，与 `gsplat` 相同，第 7,000 步之后启用法线一致性损失，第 3,000 步之后启用深度畸变正则化（可用 `--normal_start_iter` 与 `--dist_start_iter` 修改）。
+- **[用 COLMAP 数据训练 3DGS、2DGS 或 3DGUT](examples/simple_trainer.py)**：用 `render`、Optax 与 `splatax.densify` 写成的训练循环，便于修改。`--method 2dgs` 加入表面重建所用的法线与畸变损失。支持全部 COLMAP 相机模型、双边网格外观补偿、检查点与 PNG 压缩导出。
 - **[NCore v4 与自动驾驶多相机 / LiDAR 训练](examples/av_trainer.py)**：支持 NCore v4 F-Theta 3DGUT 多相机、原生 LiDAR 卷帘快门距离监督（`--lidar-render`）、天空与动态目标掩码、MCMC、PandaSet NPZ 数据以及基于检查点的评估（`--ckpt`）；也可在 [examples/simple_trainer.py](examples/simple_trainer.py) 中通过 `--data_type ncore` 加载 NCore 场景。
 - **[二维图像高斯拟合](examples/image_fitting.py)**：使用 3DGS 或 2DGS 拟合单张二维图像。
 - **[动态 4DGS 手术场景重建（G-SHARP）](examples/dynamic_surgical_trainer.py)**：基于时空形变场的粗-精两阶段训练，支持真实 EndoNeRF 数据（`--data_dir`），未指定时使用合成数据。
-- **[可复现吞吐与数据集基准测试](examples/benchmarks/)**：包含 [bench_throughput.py](examples/benchmarks/bench_throughput.py)（核函数、Trainer 与压缩推理微基准测试）、[bench_dataset.py](examples/benchmarks/bench_dataset.py)（单场景 / 多场景 COLMAP 与 Orbax 检查点基准测试）与 [eval_m360.py](examples/benchmarks/eval_m360.py)（重复运行 [docs/eval.md](docs/eval.md) 中 Mip-NeRF 360 3DGS / 消融 / 2DGS 各表的 70 组 `splatax` 训练；其余各行的来源见该页）。
-- **[压缩推理渲染示例](examples/sample_inference.py)**：基于 `Stage`、`GaussianInferenceScene` 与 `GaussianInferenceRenderer` 的多视角推理渲染，可通过 `--sh_compression` 选择 `none` / `32b` / `16b` SH3 压缩模式。
+- **[可复现吞吐与数据集基准测试](examples/benchmarks/)**：包含 [bench_throughput.py](examples/benchmarks/bench_throughput.py)（核函数、训练步与压缩推理的微基准测试）、[bench_dataset.py](examples/benchmarks/bench_dataset.py)（训练并评估一个或多个 COLMAP 场景）与 [eval_m360.py](examples/benchmarks/eval_m360.py)（重复运行 [docs/eval.md](docs/eval.md) 中 Mip-NeRF 360 3DGS / 消融 / 2DGS 各表的 70 组 `splatax` 训练；其余各行的来源见该页）。
+- **[压缩推理渲染示例](examples/sample_inference.py)**：用 `splatax.inference` 渲染多个视角，`--sh_compression` 选择球谐系数的压缩方式（`none`、`32b` 或 `16b`）。
 - **[交互式 Viser 可视化查看器](examples/simple_viewer.py)**：支持 `3dgs`、`2dgs`、`3dgut` 与 `inference` 四种实时渲染模式。
 
 ```bash
@@ -329,7 +322,7 @@ stats = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_r
 uv run python examples/simple_trainer.py --max_steps 500 --use_bilateral_grid
 
 # 2DGS 训练与二维图像拟合
-uv run python examples/simple_trainer_2dgs.py --max_steps 500 --normal_start_iter 50 --dist_start_iter 50
+uv run python examples/simple_trainer.py --method 2dgs --max_steps 500 --normal_start_iter 50 --dist_start_iter 50
 uv run python examples/image_fitting.py --model_type 3dgs
 
 # NCore v4 多相机、原生 LiDAR 渲染监督与 MCMC 自动驾驶场景训练
@@ -343,7 +336,7 @@ uv run python examples/av_trainer.py \
 # 使用 simple_trainer.py 训练 NCore v4 场景
 uv run python examples/simple_trainer.py \
   --data_type ncore --data_dir /path/to/ncore_scene/meta.json \
-  --ncore_camera_ids camera_front --with_ut --with_eval3d
+  --ncore_camera_ids camera_front --method 3dgut
 
 # 动态 4DGS 与交互式查看器
 uv run python examples/dynamic_surgical_trainer.py --coarse_steps 50 --fine_steps 200
@@ -353,19 +346,14 @@ uv run splatax-view /path/to/splats.ply --scene /path/to/colmap --normalize
 
 ## 压缩推理渲染
 
-`splatax` 在 `splatax.experimental` 中提供面向低延迟部署的纯推理渲染路径，其设计参考了 [HiGS](https://research.nvidia.com/labs/sil/projects/higs/)。推理管线将场景打包为平面化 FP32 坐标、紧凑的 FP16 `(quat, scale, opacity)` 以及可缓存的原生 FP16 / `32b` / `16b` YCoCg SH3 码流；Pallas Mosaic GPU 与 CuTe DSL 核函数在寄存器内完成零解包求值，并跳过视锥外及低权重高斯的 SH 读取。当 `tile_size=8` 时，自动启用 `16×16` 宏瓦片 → `4×(8×8)` 子瓦片的两级精确凸二次裁剪与逐 warp 提前终止，光栅化器将结果写入 FP16 RGBT 帧缓冲：
+`splatax.inference` 以低延迟渲染，不计算梯度，其设计参考了 [HiGS](https://research.nvidia.com/labs/sil/projects/higs/)。推理管线将场景打包为平面化 FP32 坐标、紧凑的 FP16 `(quat, scale, opacity)` 以及可缓存的原生 FP16 / `32b` / `16b` YCoCg SH3 码流；Pallas Mosaic GPU 与 CuTe DSL 核函数在寄存器内完成零解包求值，并跳过视锥外及低权重高斯的 SH 读取。当 `tile_size=8` 时，自动启用 `16×16` 宏瓦片 → `4×(8×8)` 子瓦片的两级精确凸二次裁剪与逐 warp 提前终止，光栅化器将结果写入 FP16 RGBT 帧缓冲：
 
 ```python
-from splatax.scene import GaussianInferenceScene
-from splatax.experimental.render import GaussianInferenceRenderer
+from splatax import RenderConfig, inference
 
-inf_scene = GaussianInferenceScene.from_gaussian_tensors(
-    means=means, quats=quats, scales=scales, opacities=opacities,
-    colors=sh_coeffs, sh_degree=3, sh_compression="32b", id="scene",
-)
-
-with GaussianInferenceRenderer(inf_scene, tile_size=16) as renderer:
-    frame = renderer.render(viewmat=viewmat, K=K, width=1280, height=720).frame  # [1, H, W, 4] fp16 RGBT
+packed = inference.pack(gaussians, sh_compression="32b")
+out = inference.render(packed, cameras, RenderConfig(tile_size=16))  # 一台相机
+out.rgbt  # (1, 720, 1280, 4), float16: 颜色与透射率
 ```
 
 可运行 [examples/sample_inference.py](examples/sample_inference.py)，通过 `--sh_compression` 选择压缩模式进行多视角渲染，或在 [examples/simple_viewer.py](examples/simple_viewer.py) 中使用 `--mode inference --sh_compression 32b` 进行实时交互查看：
@@ -397,13 +385,16 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 
 ## 架构总览与测试
 
-| 分层 | 核心模块 | 主要能力 |
-| :--- | :--- | :--- |
-| **核心渲染与参考实现** | `splatax.rendering`, `splatax._ops`, `splatax._impl`, `splatax.cuda` | 2DGS、3DGS、3DGUT / Eval3D、旋转式激光雷达、多卡 `distributed=True`、稀疏瓦片与贡献高斯 ID 查询，以及与 `gsplat.cuda` 接口兼容的 `splatax.cuda` 模块 |
-| **Pallas Mosaic GPU 核函数** | `splatax.pallas` | Hopper / Blackwell（`sm_90+`）GPU 上的默认后端：基于 `jax.pallas.mosaic_gpu` 实现全部算子（密集 / `packed` 2DGS/3DGS 与全相机 UT 投影、FP32/FP16/BF16 SH、AccuTile 与基数排序、3DGS/2DGS/Eval3D/LiDAR/稀疏瓦片光栅化与贡献高斯 ID 查询、融合 L1+SSIM、融合 SH 反向的 `SelectiveAdam`，以及 HiGS 风格零解包压缩推理） |
-| **CuTe DSL GPU 核函数** | `splatax.kernels` | Hopper 之前架构的 GPU 上的默认后端，算子覆盖与 Pallas 后端一致（密集 / `packed` 2DGS/3DGS 与全相机 UT 融合投影、FP32/FP16/BF16 分阶 SH、AccuTile 与向量化基数排序、3DGS/2DGS/Eval3D/LiDAR/稀疏瓦片与贡献高斯 ID 核函数、融合 L1+SSIM、6 张量融合 `SelectiveAdam`，以及 HiGS 风格两级零解包压缩推理） |
-| **训练、优化与数据管线** | `splatax.training`, `splatax.strategy`, `splatax.optimizers`, `splatax.losses`, `splatax.metrics`, `splatax.io_manager` | Flax NNX 零拷贝 `Trainer`（LRU JIT 缓存、异步 `grain` 数据加载、`means_lr` 衰减、`pose_opt`、`BilateralGrid` / `PPISP`、PSNR/SSIM/LPIPS 评估、Orbax 检查点）、容量分桶 `BucketedSplats`，以及全模型 COLMAP / EndoNeRF / NVIDIA NCore v4 数据加载 |
-| **场景、传感器与扩展模块** | `splatax.scene`, `splatax.stage`, `splatax.sensors`, `splatax.geometry`, `splatax.experimental`, `splatax.contrib.dynamic`, `splatax.viewer`, `splatax.profile` | `GaussianScene` / `Stage`、`GaussianInferenceRenderer`、SE(3) 几何与相机 / LiDAR 模型、PLY/SPLAT/PNG 导出与压缩、Viser 查看器、动态 4DGS（G-SHARP）与性能剖析 |
+| 包 | 内容 |
+| :--- | :--- |
+| `splatax` | `render`、它的设置 `RenderConfig`，以及 pytree `Gaussians` 与 `Cameras`，用于 3DGS、2DGS、3DGUT 与旋转式激光雷达；可在一块 GPU 上运行，也可在 `jax.shard_map` 中使用多块 GPU |
+| `splatax.train`、`splatax.densify`、`splatax.optim` | 编译好的训练步、训练状态、检查点、评估与 `splatax-train`；3DGS 与 3DGS-MCMC 的致密化策略；只更新可见高斯的 Optax 优化器 |
+| `splatax.inference` | 压缩存储的高斯，以及不计算梯度的渲染 |
+| `splatax.ops` | 渲染各步骤的独立函数，以及对像素处高斯的查询 |
+| `splatax.losses`、`splatax.metrics`、`splatax.nn` | L1、SSIM、深度与正则化损失；PSNR、SSIM 与 LPIPS；用于位姿、外观与动态场景的 Flax NNX 模块 |
+| `splatax.data`、`splatax.io` | COLMAP、EndoNeRF 与 NVIDIA NCore v4 数据加载；PLY、SPLAT 与 PNG 文件 |
+| `splatax.geometry`、`splatax.sensors` | 四元数、刚体变换，以及相机与旋转式激光雷达的投影 |
+| `splatax._src` | 三个后端：`pallas`（`sm_90+` GPU 默认）、`cute`（更早的 NVIDIA GPU 默认）与 `pure_jax`（CPU 与 `float64`，也是另外两个后端的参考实现） |
 
 ```bash
 # 安装完整测试依赖（CuTe 及跨后端对照测试需要 cute）
@@ -422,7 +413,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-b
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
 
-测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在 `v0.1.10` 上，完整测试套件（813 项，其中 2 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 91.59%（语句 93.51%，分支 81.62%）；CPU 测试子集（461 项，其中 438 项通过、23 项自动跳过）的总覆盖率为 34.28%（语句 33.82%，分支 36.71%）。两者的差距主要来自 `splatax.pallas` 与 `splatax.kernels`：这两个包约占全部语句的 64.5%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。
+测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在 `v0.1.10` 上，完整测试套件（813 项，其中 2 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 91.59%（语句 93.51%，分支 81.62%）；CPU 测试子集（461 项，其中 438 项通过、23 项自动跳过）的总覆盖率为 34.28%（语句 33.82%，分支 36.71%）。两者的差距主要来自 `splatax._src.pallas` 与 `splatax._src.cute`：这两个包约占全部语句的 64.5%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。
 
 ## 文档、社区与开源许可
 
@@ -433,5 +424,5 @@ uv run ruff check src tests examples && uv run ruff format --check src tests exa
   ```
 - **参与贡献与问题反馈**：欢迎通过 [GitHub Issues](https://github.com/imgengineer/splatax/issues) 提交缺陷报告或功能建议。开发环境搭建、后端扩展规范、测试要求与拉取请求流程见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [开发者指南](https://imgengineer.github.io/splatax/developer.html)；社区互动须遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 - **平台与依赖说明**：`splatax` 核心及全部 Python 依赖均为开源软件，纯 JAX 后端（`SPLATAX_BACKEND=jax`）可在 Linux 与 macOS CPU 上运行，不依赖专有 GPU 组件；Linux 上的 GPU 加速依赖 NVIDIA 驱动与 CUDA 13 运行时（`jax[cuda13]`）；可选的 CuTe DSL 后端另需采用 NVIDIA 专有许可的 `nvidia-cutlass-dsl[cu13]`（`cute` 附加依赖）。
-- **开源许可**：本项目采用 [Apache License 2.0](LICENSE) 发布，所有受追踪的 Python 源文件均带有 SPDX 版权与许可证文件头；CuTe 融合 L1+SSIM 损失移植部分的 MIT 许可声明保留于 [src/splatax/kernels/LICENSE.fused_ssim](src/splatax/kernels/LICENSE.fused_ssim)。
+- **开源许可**：本项目采用 [Apache License 2.0](LICENSE) 发布，所有受追踪的 Python 源文件均带有 SPDX 版权与许可证文件头；CuTe 融合 L1+SSIM 损失移植部分的 MIT 许可声明保留于 [src/splatax/_src/cute/LICENSE.fused_ssim](src/splatax/_src/cute/LICENSE.fused_ssim)。
 - **引用元数据**：如需在研究或工程中引用本软件，可使用仓库根目录的 [CITATION.cff](CITATION.cff)（Citation File Format 1.2.0）。

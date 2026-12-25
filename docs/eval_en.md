@@ -6,7 +6,7 @@
 This page reports the complete **140-run (70 runs per library)** controlled **same-GPU** [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) comparison between **`splatax v0.1.8`** (`SPLATAX_BACKEND=auto`, which selects the standalone Pallas Mosaic GPU backend on this GPU, fast default non-deterministic mode `deterministic=False`, and the default **warm** persistent JAX compilation cache at `~/.cache/splatax/jax`) and the comparison baseline **`gsplat 1.6.0`** (PyTorch `2.15.0+cu132` + CUDA `fused-ssim==1.0.0` + `Adam(..., fused=True)`) on an identical idle **NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)** under identical lossless `images_{f}_png` downscaling. Historical published reference baselines (TITAN RTX / RTX 4090, JPEG) plus `v0.1.1` through `v0.1.7` are retained alongside for continuity. `v0.1.8` changes the GPU kernels of 2DGS but not those of 3DGS, so only the 14 2DGS runs were repeated with `v0.1.8`, and the 56 3DGS runs are those of `v0.1.7`. As a check, `garden` was trained again with `v0.1.8`: 88.0 s with the default settings (`v0.1.7`: 87.7 s) and 41.5 s with `mcmc (1 mill)` (`v0.1.7`: 41.1 s).
 
 - **Total pure training time (all 70 30k runs, 10×7, including native NaN-fixed `gsplat` `2dgs_reg`)**: `gsplat 1.6.0` **7.49 h (449.3 min)** vs. `splatax v0.1.8` (warm default cache) **1.34 h (80.6 min)** → **5.58× overall speedup** (**7.3 min** / `-8.3%` less than `v0.1.6`'s 1.47 h / 87.9 min). On the historical 63-run subset (excluding `2dgs_reg`), `splatax v0.1.8` takes **1.19 h (71.4 min) vs. 6.52 h (391.0 min) → 5.48×** (`v0.1.6`: 1.30 h / `5.03×`).
-- **Quality, rendering & VRAM**: Across all 10 configurations, `splatax` **exceeds `gsplat 1.6.0`'s PSNR on 7 of 10** (`mcmc (3 mill)` reaches `29.97 dB / 0.894 SSIM`), **matches or exceeds its SSIM on 8 of 10**, and lowers peak GPU memory by **6.2%–34.1%** on every configuration. 2DGS renders a validation view in `0.89–1.02 ms`, and all 6 configurations of 7-scene `GaussianInferenceRenderer` fused inference exceed **2,000 FPS** with `v0.1.7` (**2,000–2,168 FPS** mean, **1.23×–1.42×** faster than CuTe).
+- **Quality, rendering & VRAM**: Across all 10 configurations, `splatax` **exceeds `gsplat 1.6.0`'s PSNR on 7 of 10** (`mcmc (3 mill)` reaches `29.97 dB / 0.894 SSIM`), **matches or exceeds its SSIM on 8 of 10**, and lowers peak GPU memory by **6.2%–34.1%** on every configuration. 2DGS renders a validation view in `0.89–1.02 ms`, and all 6 configurations of 7-scene `splatax.inference` fused inference exceed **2,000 FPS** with `v0.1.7` (**2,000–2,168 FPS** mean, **1.23×–1.42×** faster than CuTe).
 
 ## 3DGS
 
@@ -345,7 +345,7 @@ Evaluated with `prune_opa=0.05`, `near_plane=0.2`, and `far_plane=200.0`; the re
 
 ---
 
-## 7-Scene 3DGS Fused Inference (`GaussianInferenceRenderer`, Pallas vs. CuTe)
+## 7-Scene 3DGS Fused Inference (`splatax.inference`, Pallas vs. CuTe)
 
 Measured across all validation cameras of all 7 Mip-NeRF 360 scenes using the `v0.1.7` `default` 30k checkpoints on the same RTX 5090 (balanced alternating `pallas, cute, cute, pallas` trials; 15-pass per-view median averaged over each scene's validation split):
 

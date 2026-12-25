@@ -1,225 +1,79 @@
-训练框架、数据集与 Grain 数据加载
-=================================
+训练
+====
 
-本页列出高层 Flax NNX 训练栈（:mod:`splatax.training`）、高斯初始化（:mod:`splatax.init_utils`）、场景容器（:mod:`splatax.scene`、:mod:`splatax.stage`）、数据集解析器（:mod:`splatax.io_manager`）以及统一的 ``grain.samplers.IndexSampler`` + ``grain.DataLoader`` 数据流管线（:mod:`splatax.data`）。
+.. py:module:: splatax.train
 
-Trainer 与辅助模块
-------------------
+:mod:`splatax.train` 用带位姿的图像训练高斯。训练状态是不可变的 pytree，一个训练步就是从一个状态到下一个状态的函数。渲染、损失、梯度、优化器和统计量都在同一个编译好的程序中完成，其中的 GPU 核函数会合并重复的工作。
 
-.. py:module:: splatax.training
+.. code-block:: python
+
+   from splatax import Cameras, Gaussians, io, train
+
+   config = train.TrainConfig(max_steps=30_000, means_lr_final=1.6e-6)
+   state = train.create_state(
+       Gaussians.from_points(points, rgb, sh_degree=config.sh_degree),
+       config,
+       scene_scale=scene_scale,
+   )
+   for viewmats, Ks, images in batches:  # (C, 4, 4), (C, 3, 3), (C, H, W, 3)
+       cameras = Cameras(viewmats, Ks, width=images.shape[2], height=images.shape[1])
+       state, metrics = train.train_step(state, train.Batch(cameras, images))
+
+   io.save("splats.ply", state.gaussians)
+
+.. warning::
+
+   ``train_step`` 会接管旧状态的显存，这样大场景只需占用一份。调用之后，旧状态的数组不能再使用。请用返回的新状态继续；需要保留某个时刻的结果时，用 ``state.gaussians`` 或 :func:`save_checkpoint`。
+
+:func:`train_and_evaluate` 是命令 ``splatax-train`` 所用的训练循环，包含图像加载、检查点和评估。不用这个模块、自己编写训练循环的方法见 :doc:`densify`。
+
+状态与训练步
+------------
+
+.. autofunction:: create_state
+
+.. autofunction:: train_step
+
+.. autoclass:: TrainState
+   :members: gaussians
+
+.. autoclass:: Batch
+
+.. autoclass:: Metrics
+
+.. autoclass:: AuxState
+
+.. autoclass:: PairBuffer
+
+设置
+----
 
 .. autoclass:: TrainConfig
-   :members:
 
-.. autoclass:: Trainer
-   :members: train_step, evaluate, save_checkpoint, load_checkpoint, export, sync_bucket
+.. autofunction:: parse_resolution_schedule_arg
 
-.. autofunction:: train
+评估与检查点
+------------
 
-.. autofunction:: splatax.training.trainer.main
-
-.. autofunction:: create_splats_from_points
-
-.. autoclass:: BucketedSplats
-   :members:
-
-.. autofunction:: bucket_capacity
-
-.. autofunction:: pad_splats_to_bucket
-
-.. autofunction:: unpad_grads_from_bucket
-
-.. autoclass:: BilateralGrid
-   :members:
-
-.. autofunction:: apply_bilateral_grid
-
-.. autoclass:: PPISP
-   :members:
-
-.. autoclass:: PPISPConfig
-   :members:
-
-.. autofunction:: apply_ppisp
-
-.. autofunction:: ppisp_regularization_loss
-
-.. autoclass:: CameraOptModule
-   :members:
-
-.. autofunction:: apply_pose_deltas_to_camtoworlds
-
-.. autofunction:: apply_pose_deltas_to_viewmats
-
-.. autofunction:: rotation_6d_to_matrix
-
-.. autofunction:: exponential_lr_decay
-
-.. autoclass:: TwoStageScheduler
-   :members:
-
-.. autoclass:: TwoStageScheduleStep
+.. autofunction:: evaluate
 
 .. autofunction:: save_checkpoint
 
 .. autofunction:: load_checkpoint
 
-高斯初始化
+在数据集上训练
+--------------
+
+.. autofunction:: train_and_evaluate
+
+.. autofunction:: enable_compilation_cache
+
+.. autofunction:: main
+
+两阶段调度
 ----------
 
-.. py:module:: splatax.init_utils
-
-.. autofunction:: multi_frame_depth_unprojection
-
-.. autofunction:: knn_scale_init
-
-场景容器
---------
-
-.. py:module:: splatax.scene
-
-.. autoclass:: Scene
+.. autoclass:: TwoStageScheduler
    :members:
 
-.. autoclass:: GaussianScene
-   :members:
-
-.. autoclass:: GaussianInferenceScene
-   :members:
-
-.. autoclass:: SHCompressionMode
-   :members:
-
-.. autodata:: splatax.scene.sh_compression.SH_COMPRESSION_MAP
-
-.. autodata:: splatax.scene.sh_compression.SH_COMPRESSION_MODE_VALUES
-
-.. py:module:: splatax.scene.functional
-
-.. autofunction:: pack_gaussian_inference_scene
-
-.. py:module:: splatax.stage
-
-.. autoclass:: Stage
-   :members:
-
-Grain 数据加载与显存传输
-------------------------
-
-.. py:module:: splatax.data
-
-``splatax.data`` 将 ``grain.samplers.IndexSampler``\ （通过 :class:`OffsetIndexSampler` 支持任意训练步数以及从检查点精确恢复训练）与 ``grain.DataLoader`` 整合为统一数据管线。默认配置（``cache_images=False``、``worker_count=4``）下由 4 个独立工作进程通过零拷贝共享内存从磁盘流式解码图像；传入 ``cache_images=True`` 或 ``"auto"`` 时可将紧凑 ``uint8`` 缓冲预解码至 CUDA ``pinned_host`` 内存（零 GPU 显存占用）供进程内零拷贝读取。
-
-.. autoclass:: ColmapCamera
-   :members:
-
-.. autoclass:: Camera
-
-.. autoclass:: Frame
-   :members:
-
-.. autoclass:: OffsetIndexSampler
-   :members:
-
-.. autofunction:: build_index_sampler
-
-.. autofunction:: training_frame_dataloader
-
-.. autofunction:: close_dataloader_iterator
-
-.. autofunction:: image_dataset
-
-.. autofunction:: preload_frames_rgb
-
-.. autofunction:: make_u8_to_f32_transfer
-
-.. autofunction:: prefetch_to_device
-
-.. autofunction:: pinned_host_sharding
-
-.. autofunction:: resolve_cache_images
-
-.. autofunction:: parse_cache_images_arg
-
-.. autofunction:: estimate_frames_cache_bytes
-
-.. autodata:: DEFAULT_NUM_WORKERS
-
-.. autodata:: DEFAULT_AUTO_CACHE_MAX_BYTES
-
-.. autofunction:: remap_image_bilinear
-
-数据集解析器与加载器
---------------------
-
-.. py:module:: splatax.io_manager
-
-COLMAP
-^^^^^^
-
-.. autoclass:: ColmapParser
-   :members:
-
-.. autoclass:: ColmapDataset
-   :members: estimate_cache_bytes, preload_images, to_frames, to_grain_dataloader, to_grain_dataset
-
-.. autofunction:: load_colmap
-
-.. autofunction:: load_colmap_binary
-
-.. autofunction:: load_colmap_text
-
-.. autofunction:: load_colmap_images
-
-.. autofunction:: load_colmap_points
-
-.. autofunction:: compute_undistort_maps
-
-NVIDIA NCore v4
-^^^^^^^^^^^^^^^
-
-.. autoclass:: NCoreParser
-   :members:
-
-.. autoclass:: NCoreDataset
-   :members:
-
-.. autofunction:: load_ncore_lidar_gt
-
-.. autofunction:: load_ncore_sequence
-
-.. autofunction:: build_ncore_lidar_model_ext
-
-.. autoclass:: CameraRenderData
-   :members:
-
-.. autoclass:: LidarGroundTruth
-
-.. autoclass:: RigidDynamicTrack
-
-.. autoclass:: FrameConversion
-   :members:
-
-EndoNeRF（动态手术 4DGS）
-^^^^^^^^^^^^^^^^^^^^^^^^^
-
-.. autoclass:: EndoNeRFParser
-   :members:
-
-.. autoclass:: EndoNeRFDataset
-   :members:
-
-.. autodata:: splatax.io_manager.endonerf.DatasetType
-
-场景归一化
-^^^^^^^^^^
-
-.. autofunction:: normalize
-
-.. autofunction:: similarity_from_cameras
-
-.. autofunction:: align_principal_axes
-
-.. autofunction:: transform_cameras
-
-.. autofunction:: transform_points
+.. autoclass:: TwoStageScheduleStep

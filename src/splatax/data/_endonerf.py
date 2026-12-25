@@ -24,7 +24,7 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image
 
-#: Values of the ``dataset_type`` argument of :class:`~splatax.io_manager.EndoNeRFParser`. Only
+#: Values of the ``dataset_type`` argument of :class:`~splatax.data.EndoNeRFParser`. Only
 #: ``"endonerf"`` is loaded; ``"scared"`` is recognized but raises ``NotImplementedError``.
 DatasetType = Literal["endonerf", "scared"]
 

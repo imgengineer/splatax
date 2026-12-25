@@ -248,7 +248,7 @@ class HexPlaneField(nnx.Module):
         """Return the ``xy``, ``xz`` and ``yz`` feature planes of every resolution level.
 
         The planes are ordered by resolution level and then as ``xy``, ``xz``, ``yz``; each has
-        shape ``(1, C, H, W)``. :func:`~splatax.contrib.dynamic.hexplane_regularization`
+        shape ``(1, C, H, W)``. :func:`~splatax.nn.hexplane_regularization`
         applies its spatial smoothness term to them.
         """
         out: list[Array] = []
@@ -262,7 +262,7 @@ class HexPlaneField(nnx.Module):
 
         The planes are ordered by resolution level and then as ``xt``, ``yt``, ``zt``; each has
         shape ``(1, C, T, S)``, with the time axis ``T`` before the spatial axis ``S``. They
-        are initialized to ones. :func:`~splatax.contrib.dynamic.hexplane_regularization`
+        are initialized to ones. :func:`~splatax.nn.hexplane_regularization`
         applies its temporal smoothness and time L1 terms to them.
         """
         out: list[Array] = []

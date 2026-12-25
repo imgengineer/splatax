@@ -37,30 +37,38 @@ On macOS, `uv sync --group dev` resolves CPU-only `jax` automatically. Use `JAX_
 
 ## Architecture and Extending `splatax`
 
-The source tree lives under `src/splatax/`:
+The library lives under `src/splatax/` and is arranged like JAX and Flax: public packages export names from private modules (`_name.py`), and `_src` holds what they share.
 
-| Package / Module | Responsibility |
+| Package / Module | Content |
 | :--- | :--- |
-| `rendering.py`, `cuda/` | Public functional rendering APIs (3DGS, 2DGS, 3DGUT / Eval3D, spinning LiDAR, sparse queries, distributed rendering) and `gsplat.cuda`-compatible wrappers. |
-| `_ops/` | Backend dispatch layer enforcing mutually exclusive selection under `SPLATAX_BACKEND=auto` (`pallas` on `sm_90+`, `cute` on pre-Hopper NVIDIA GPUs, `jax` on CPU or `float64`). No cross-GPU per-operator fallback is allowed. |
-| `_impl/` | Portable Pure JAX reference implementations for CPU, `float64`, and unsupported GPU parameter regimes (such as `tile_size > 16`). |
-| `pallas/` | Standalone Pallas Mosaic GPU backend (`jax.experimental.pallas.mosaic_gpu`) targeting Hopper / Blackwell (`sm_90+`) GPUs. |
-| `kernels/` | Standalone NVIDIA CUTLASS CuTe DSL backend targeting pre-Hopper NVIDIA GPUs. |
-| `training/`, `strategy/`, `optimizers/`, `losses.py`, `metrics.py` | Flax NNX zero-copy `Trainer`, capacity bucketing (`BucketedSplats`), densification strategies (`DefaultStrategy`, `MCMCStrategy`), `SelectiveAdam`, fused losses, and image-quality metrics. |
-| `scene/`, `stage/`, `sensors/`, `geometry/`, `io_manager/` | Scene abstractions, camera and spinning-LiDAR models, SE(3) transforms, and COLMAP / EndoNeRF / NCore v4 loaders. |
-| `experimental/`, `contrib/` | Zero-unpack compressed inference rendering (`GaussianInferenceRenderer`) and dynamic 4DGS (`contrib.dynamic`). |
+| `gaussians.py`, `cameras.py`, `rendering/` | The pytrees `Gaussians` and `Cameras`, and `render` with its settings `RenderConfig`. |
+| `ops/`, `inference/` | The steps of rendering as separate functions, and the rendering of compressed Gaussians without gradients. |
+| `train/`, `densify/`, `optim/` | The compiled training step and everything around it, densification strategies, and the Optax transformation `selective_adam`. |
+| `losses/`, `metrics/`, `nn/` | Losses, image metrics, and Flax NNX modules. |
+| `data/`, `io/` | COLMAP, EndoNeRF, and NCore v4 loaders, and files of Gaussians. |
+| `geometry/`, `sensors/` | Quaternions, rigid transforms, and the projections of cameras and spinning LiDARs. |
+| `_src/ops/` | Choice of the backend for each operator: `pallas` on `sm_90+`, `cute` on older NVIDIA GPUs, `pure_jax` on CPUs and for `float64`. `SPLATAX_BACKEND=auto` never mixes the two GPU backends. |
+| `_src/pure_jax/` | Pure JAX implementation, the reference for the other two. It also handles settings that the GPU kernels do not support (such as `tile_size > 16`). |
+| `_src/pallas/` | Kernels in Pallas Mosaic GPU for Hopper and Blackwell (`sm_90+`) GPUs. |
+| `_src/cute/` | Kernels in the NVIDIA CUTLASS CuTe DSL for older NVIDIA GPUs. |
+
+Data is in immutable pytrees (`flax.struct.PyTreeNode` or named tuples), settings are frozen dataclasses that can be static arguments of `jax.jit`, and functions return new values instead of changing their arguments.
 
 ### Adding or Modifying an Operator
 
-1. Implement the reference forward pass (and `jax.custom_vjp` when needed) in `src/splatax/_impl/`.
-2. Maintain backend parity: add matching GPU implementations in both `src/splatax/pallas/` and `src/splatax/kernels/` (plus dispatch wiring in `src/splatax/_ops/`) so `auto` never falls back from one GPU backend to the other.
-3. Preserve `@jax.jit` compatibility with static shapes. If an operation depends on dynamic intermediate counts (such as tile intersections), report overflow explicitly rather than truncating silently; reject traced `packed=True` calls with a clear `ValueError`.
-4. Add unit tests verifying forward/backward parity against the Pure JAX reference (and `float64` finite differences where applicable), as well as `jax.vmap` / `shard_map(check_vma=True)` compatibility where supported.
-5. Export public symbols in `__all__` with accurate NumPy/Google-style docstrings and register them in both `docs/source/apis/` and `docs/source_en/apis/` (enforced by `tests/test_api_docs_coverage.py`).
+1. Write the pure JAX version in `src/splatax/_src/pure_jax/`, with `jax.custom_vjp` when needed.
+2. Write matching kernels in both `src/splatax/_src/pallas/` and `src/splatax/_src/cute/`, and choose between them in `src/splatax/_src/ops/`, so that `auto` never falls back from one GPU backend to the other.
+3. Keep shapes static. If the size of an intermediate array depends on the values (such as the number of tile intersections), reserve a fixed size and return how much was needed, as `render` does with `overflow`. Never drop anything silently.
+4. Add tests of values and gradients against the pure JAX version (and `float64` finite differences where applicable), and inside `jax.vmap` and `shard_map(check_vma=True)` where supported.
+5. Export public names in `__all__` with docstrings, and add them to both `docs/source/apis/` and `docs/source_en/apis/` (enforced by `tests/test_api_docs_coverage.py`).
 
 ### Adding a Densification Strategy
 
-Subclass `splatax.strategy.base.Strategy`, implement `initialize_state`, `check_sanity`, `step_pre_backward`, and `step_post_backward`, keep frozen parameters (`nnx.BatchStat` / `requires_grad=False`) unmodified, and add tests for both unbucketed and bucketed `Trainer` execution.
+Write a frozen dataclass like `splatax.densify.DefaultStrategy`: `init` returns its statistics, `accumulate` adds those of a step inside `jax.jit`, and `refine` returns the changed Gaussians, optimizer state, and statistics. The functions of `splatax.densify`, such as `duplicate`, `split`, and `remove`, do most of the work. Test it in a training loop with and without padded arrays (`splatax.densify.pad`).
+
+### Performance
+
+A change must not make rendering or training slower. If the optimized HLO and the kernels are the same as before, no measurement is necessary. Otherwise, compare `examples/benchmarks/bench_throughput.py` before and after on an idle GPU, as described in the [documentation](https://imgengineer.github.io/splatax/en/tests/profile.html).
 
 For a deeper overview, see the hosted developer guide at <https://imgengineer.github.io/splatax/en/developer.html> (Chinese: <https://imgengineer.github.io/splatax/developer.html>).
 
@@ -76,7 +84,7 @@ For a deeper overview, see the hosted developer guide at <https://imgengineer.gi
   # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
   # SPDX-License-Identifier: Apache-2.0
   ```
-- **Third-party code**: Only code compatible with Apache-2.0 (OSI-approved permissive licenses) may be introduced. Do not add non-commercial or copy-left restricted dependencies or snippets. Retain required upstream copyright notices and license files under `src/splatax/kernels/LICENSE.*` when applicable.
+- **Third-party code**: Only code compatible with Apache-2.0 (OSI-approved permissive licenses) may be introduced. Do not add non-commercial or copy-left restricted dependencies or snippets. Retain required upstream copyright notices and license files next to the code, as in `src/splatax/_src/cute/LICENSE.fused_ssim`.
 
 ## Running Tests and Coverage
 
@@ -96,7 +104,7 @@ JAX_PLATFORMS=cpu uv run --no-sync pytest tests/test_api_docs_coverage.py -q
 
 ### GPU Tests
 
-GitHub Actions has no GPU, so CI runs only the CPU subset. That subset covers about a third of the code, because the kernels in `splatax.pallas` and `splatax.kernels` run only on a GPU. The full test suite is therefore run by hand on an NVIDIA RTX 5090 before every release:
+GitHub Actions has no GPU, so CI runs only the CPU subset. That subset covers about a third of the code, because the kernels in `splatax._src.pallas` and `splatax._src.cute` run only on a GPU. The full test suite is therefore run by hand on an NVIDIA RTX 5090 before every release:
 
 ```bash
 uv sync --extra cute --group dev

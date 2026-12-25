@@ -16,23 +16,24 @@ splatax
 Overview
 --------
 
-*splatax* is an open-source **JAX**, **Flax NNX**, **Pallas Mosaic GPU**, and
-**NVIDIA CUTLASS CuTe DSL** library for accelerated differentiable rasterization of
-Gaussians, supporting **3DGS**, **2DGS**, **3DGUT / Eval3D**, **dynamic 4DGS**, and
-**spinning LiDAR**.
+*splatax* renders and trains Gaussian splats in **JAX**. Gaussians and cameras are immutable
+pytrees, rendering is a pure function, and a training step maps one state to the next, so
+``jax.jit``, ``jax.grad`` and Optax apply as in any other JAX program:
 
-*splatax* is an independent implementation, built on XLA / JAX and CUDA 13, of the method
-introduced in *3D Gaussian Splatting for Real-Time Radiance Field Rendering*
-:cite:p:`kerbl3Dgaussians`. Its public API is modeled on *gsplat* :cite:p:`ye2025gsplat`
-and is compatible with ``gsplat 1.6.0``. Key features:
+.. code-block:: python
 
-* **Three-Tier Standalone Backend Dispatch** (``@jax.jit``): Automatically selects
-  one complete backend by device architecture without cross-GPU per-op fallback:
-  **Pallas Mosaic GPU** (``splatax.pallas``, complete operator suite on Hopper/Blackwell
-  ``sm_90+``) → **CuTe DSL** (``splatax.kernels``, complete operator suite on pre-Hopper
-  NVIDIA GPUs) → **Pure JAX** (``splatax._impl``, CPU and ``float64`` reference). The
-  backend can be selected explicitly at runtime through the
-  ``SPLATAX_BACKEND=auto|pallas|cute|jax`` environment variable.
+   out = splatax.render(gaussians, cameras, RenderConfig(sh_degree=3))
+   state, metrics = train.train_step(state, train.Batch(cameras, images))
+
+It covers **3DGS**, **2DGS**, **3DGUT** with distorted and rolling-shutter cameras, **dynamic 4DGS**,
+and **spinning LiDAR**. *splatax* is an independent implementation of the method introduced in *3D
+Gaussian Splatting for Real-Time Radiance Field Rendering* :cite:p:`kerbl3Dgaussians`. It began as
+a port of *gsplat* :cite:p:`ye2025gsplat`, and since v0.2.0 its API follows JAX and Flax instead.
+:doc:`migration/migration_v02` lists what replaces the old names. Key features:
+
+* **GPU Kernels for Each Generation of Hardware**: Rendering runs on **Pallas Mosaic GPU** kernels
+  on Hopper and Blackwell (``sm_90+``), on **CuTe DSL** kernels on older NVIDIA GPUs, and in pure
+  JAX on CPUs and for ``float64``. Both GPU backends have all operators. See :ref:`backends`.
 
 * **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
   30k steps, lossless PNG), ``splatax v0.1.8`` (Pallas backend, default warm compilation
@@ -44,19 +45,18 @@ and is compatible with ``gsplat 1.6.0``. Key features:
   **1m19s** (**6.35×**, **28.14 dB**) regularized, and ``mcmc (3M)`` reaches **29.97 dB / 0.894
   SSIM**. See :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
 
-* **Zero-Unpack Compressed Inference (2,000–2,168 FPS 7-Scene Mean)**: ``GaussianInferenceScene`` and
-  ``GaussianInferenceRenderer`` decode FP16 / ``32b`` / ``16b`` YCoCg SH3 bitstreams
-  directly in GPU registers on both Pallas Mosaic GPU and CuTe DSL. Across all 7 real
-  Mip-NeRF 360 30k checkpoints on RTX 5090, Pallas exceeds **2,000 FPS** across all 6
-  configurations with ``v0.1.7`` (**2,000–2,168 FPS** mean; up to **2,925 FPS** on ``bonsai``; **1.23×–1.42×**
-  faster than CuTe). See :doc:`tests/eval`, :doc:`examples/large_scale`, and :doc:`tests/profile`.
+* **Compressed Inference (2,000–2,168 FPS 7-Scene Mean)**: :func:`splatax.inference.render` decodes
+  Gaussians in ``float16``, or with 32 or 16 bytes for the spherical harmonics, in GPU registers.
+  Across all 7 real Mip-NeRF 360 30k checkpoints on an RTX 5090, Pallas exceeds **2,000 FPS** in
+  all 6 configurations with ``v0.1.7`` (**2,000–2,168 FPS** mean; up to **2,925 FPS** on ``bonsai``;
+  **1.23×–1.42×** faster than CuTe). See :doc:`tests/eval`, :doc:`examples/large_scale`, and
+  :doc:`tests/profile`.
 
-* **Sensor & Modality Coverage**: Supports **3DGS** (:cite:p:`kerbl3Dgaussians`),
-  **2DGS** surfels (:cite:p:`huang20242dgs`), **AbsGS** (:cite:p:`ye2024absgs`),
-  **Mip-Splatting** anti-aliasing (:cite:p:`yu2024mipsplatting`), **3DGS-MCMC**
-  (:cite:p:`kheradmand2024mcmc`), **3DGUT / Eval3D** distorted & rolling-shutter cameras
-  (:cite:p:`wu20253dgut`), **spinning LiDAR**, **dynamic 4DGS**, and multi-GPU
-  ``distributed=True`` rasterization.
+* **Sensors and Methods**: **3DGS** (:cite:p:`kerbl3Dgaussians`), **2DGS** surfels
+  (:cite:p:`huang20242dgs`), **AbsGS** (:cite:p:`ye2024absgs`), **Mip-Splatting** anti-aliasing
+  (:cite:p:`yu2024mipsplatting`), **3DGS-MCMC** (:cite:p:`kheradmand2024mcmc`), **3DGUT** with
+  distorted and rolling-shutter cameras (:cite:p:`wu20253dgut`), **spinning LiDAR**, **dynamic
+  4DGS**, and rendering on several GPUs inside ``jax.shard_map``.
 
 Installation
 ------------
@@ -111,68 +111,44 @@ Alternatively, install in editable mode with ``pip``:
 Quickstart
 ----------
 
-Differentiable Rasterization under ``@jax.jit``
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Rendering
+^^^^^^^^^
 
 .. code-block:: python
 
    import jax
-   from splatax import rasterization, rasterization_2dgs
+   import jax.numpy as jnp
+   from splatax import Cameras, Gaussians, RenderConfig, render
 
-   @jax.jit
-   def render_3dgs(means, quats, scales, opacities, colors, viewmats, Ks):
-       return rasterization(
-           means=means,          # [N, 3]
-           quats=quats,          # [N, 4] wxyz
-           scales=scales,        # [N, 3]
-           opacities=opacities,  # [N]
-           colors=colors,        # [N, 3], [N, K, 3], or (sh0, shN)
-           viewmats=viewmats,    # [C, 4, 4] world-to-camera
-           Ks=Ks,                # [C, 3, 3]
-           width=1280,
-           height=720,
-           sh_degree=3,
-           packed=False,
-           render_mode="RGB+ED",
-       )
+   gaussians = Gaussians.from_points(points, rgb, sh_degree=3)  # (N, 3) and (N, 3) in [0, 1]
+   cameras = Cameras(viewmats, Ks, width=1280, height=720)  # (C, 4, 4) world-to-camera, (C, 3, 3)
 
-   # For 2DGS surfels call `rasterization_2dgs(...)`;
-   # for 3DGUT distorted / rolling-shutter cameras pass `with_ut=True, with_eval3d=True`.
+   out = render(gaussians, cameras, RenderConfig(depth="expected"))
+   out.rgb, out.alpha, out.depth  # (C, 720, 1280, 3), (C, 720, 1280, 1), (C, 720, 1280, 1)
 
-Zero-Copy End-to-End Training with ``Trainer``
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   # Gradients have the structure of the Gaussians.
+   grads = jax.grad(lambda g: jnp.mean(jnp.abs(render(g, cameras).rgb - images)))(gaussians)
+
+``RenderConfig(method="2dgs")`` renders surfels, and ``method="3dgut"`` renders distorted cameras,
+rolling shutters and LiDARs. :doc:`apis/rendering` explains the use inside ``jax.jit``.
+
+Training
+^^^^^^^^
 
 .. code-block:: python
 
-   from splatax.training import TrainConfig, Trainer, create_splats_from_points
+   from splatax import io, train
 
-   scene = create_splats_from_points(points, colors, sh_degree=3)
-   config = TrainConfig(
-       mode="3dgs",
-       strategy="default",
-       sh_degree=3,
-       max_steps=30_000,
-       means_lr_final=1.6e-6,  # exponential decay of the position learning rate
-       use_bucketing=True,
-       cache_images=False,  # 4-worker Grain DataLoader streaming by default
-       num_workers=4,
-   )
-   trainer = Trainer(scene, config=config)
-   metrics = trainer.train_step(step=0, viewmats=viewmats, Ks=Ks, target_rgb=target_rgb)
+   config = train.TrainConfig(sh_degree=3, max_steps=30_000, means_lr_final=1.6e-6)
+   state = train.create_state(gaussians, config, scene_scale=scene_scale)
+   for cameras, images in batches:
+       state, metrics = train.train_step(state, train.Batch(cameras, images))
+   io.save("splats.ply", state.gaussians)
 
-CLI Entrypoints
-^^^^^^^^^^^^^^^
-
-Installing ``splatax`` provides three CLI commands:
-
-* ``splatax-train`` — End-to-end COLMAP trainer (3DGS / 2DGS / 3DGUT, Default / MCMC,
-  Orbax checkpoints, PLY export, Grain 4-worker DataLoader).
-* ``splatax-view`` — Interactive real-time Viser viewer for 3DGS ``.ply`` models (RGB,
-  Expected Depth, and Alpha display modes); the ``3dgs``, ``2dgs``, ``3dgut``, and compressed
-  ``inference`` modes are provided by ``examples/simple_viewer.py``.
-* ``splatax-profile`` — Rasterization profiler that replays captured ``rasterization()`` /
-  ``rasterization_2dgs()`` inputs and reports the mean latency (backward pass included by
-  default).
+The step contains rendering, loss, gradients and the optimizer in one compiled program, and densifies
+the Gaussians between two steps. :doc:`apis/training` has the details, :doc:`apis/densify` shows a
+training loop of your own with Optax, and ``splatax-train`` trains on a COLMAP scene from the command
+line (:doc:`examples/colmap`).
 
 Contents
 --------
@@ -197,14 +173,18 @@ Contents
    :maxdepth: 1
    :caption: Python API
 
-   apis/rasterization
-   apis/strategy
+   apis/rendering
+   apis/inference
+   apis/ops
    apis/training
-   apis/compression
-   apis/contrib
-   apis/utils
+   apis/densify
+   apis/losses
+   apis/nn
+   apis/data
+   apis/io
    apis/sensors
    apis/geometry
+   apis/tools
 
 .. toctree::
    :maxdepth: 1
@@ -218,6 +198,7 @@ Contents
    :maxdepth: 1
    :caption: Migration
 
+   migration/migration_v02
    migration/migration_gsplat
    migration/migration_inria
 

@@ -1,234 +1,85 @@
-Training, Datasets & Grain Data Loading
-=======================================
+Training
+========
 
-This page documents the high-level Flax NNX training stack (:mod:`splatax.training`),
-Gaussian initialization (:mod:`splatax.init_utils`), scene containers (:mod:`splatax.scene`,
-:mod:`splatax.stage`), dataset parsers (:mod:`splatax.io_manager`), and the unified
-``grain.samplers.IndexSampler`` + ``grain.DataLoader`` pipeline (:mod:`splatax.data`).
+.. py:module:: splatax.train
 
-Trainer & Auxiliary Modules
----------------------------
+:mod:`splatax.train` trains Gaussians on posed images. The training state is an immutable pytree, and
+a step is a function from one state to the next. Rendering, loss, gradients, optimizer and
+statistics run in one compiled program, whose GPU kernels share their work.
 
-.. py:module:: splatax.training
+.. code-block:: python
+
+   from splatax import Cameras, Gaussians, io, train
+
+   config = train.TrainConfig(max_steps=30_000, means_lr_final=1.6e-6)
+   state = train.create_state(
+       Gaussians.from_points(points, rgb, sh_degree=config.sh_degree),
+       config,
+       scene_scale=scene_scale,
+   )
+   for viewmats, Ks, images in batches:  # (C, 4, 4), (C, 3, 3), (C, H, W, 3)
+       cameras = Cameras(viewmats, Ks, width=images.shape[2], height=images.shape[1])
+       state, metrics = train.train_step(state, train.Batch(cameras, images))
+
+   io.save("splats.ply", state.gaussians)
+
+.. warning::
+
+   ``train_step`` takes over the memory of the old state, so that large scenes need it only once.
+   Its arrays cannot be used after the call. Continue with the returned state, and use
+   ``state.gaussians`` or :func:`save_checkpoint` to keep something.
+
+:func:`train_and_evaluate` is the loop behind the command ``splatax-train``, with image loading,
+checkpoints and evaluation. :doc:`densify` describes how to write a loop of your own without this
+module.
+
+State and Steps
+---------------
+
+.. autofunction:: create_state
+
+.. autofunction:: train_step
+
+.. autoclass:: TrainState
+   :members: gaussians
+
+.. autoclass:: Batch
+
+.. autoclass:: Metrics
+
+.. autoclass:: AuxState
+
+.. autoclass:: PairBuffer
+
+Settings
+--------
 
 .. autoclass:: TrainConfig
-   :members:
 
-.. autoclass:: Trainer
-   :members: train_step, evaluate, save_checkpoint, load_checkpoint, export, sync_bucket
+.. autofunction:: parse_resolution_schedule_arg
 
-.. autofunction:: train
+Evaluation and Checkpoints
+--------------------------
 
-.. autofunction:: splatax.training.trainer.main
-
-.. autofunction:: create_splats_from_points
-
-.. autoclass:: BucketedSplats
-   :members:
-
-.. autofunction:: bucket_capacity
-
-.. autofunction:: pad_splats_to_bucket
-
-.. autofunction:: unpad_grads_from_bucket
-
-.. autoclass:: BilateralGrid
-   :members:
-
-.. autofunction:: apply_bilateral_grid
-
-.. autoclass:: PPISP
-   :members:
-
-.. autoclass:: PPISPConfig
-   :members:
-
-.. autofunction:: apply_ppisp
-
-.. autofunction:: ppisp_regularization_loss
-
-.. autoclass:: CameraOptModule
-   :members:
-
-.. autofunction:: apply_pose_deltas_to_camtoworlds
-
-.. autofunction:: apply_pose_deltas_to_viewmats
-
-.. autofunction:: rotation_6d_to_matrix
-
-.. autofunction:: exponential_lr_decay
-
-.. autoclass:: TwoStageScheduler
-   :members:
-
-.. autoclass:: TwoStageScheduleStep
+.. autofunction:: evaluate
 
 .. autofunction:: save_checkpoint
 
 .. autofunction:: load_checkpoint
 
-Gaussian Initialization
------------------------
+Training on a Data Set
+----------------------
 
-.. py:module:: splatax.init_utils
+.. autofunction:: train_and_evaluate
 
-.. autofunction:: multi_frame_depth_unprojection
+.. autofunction:: enable_compilation_cache
 
-.. autofunction:: knn_scale_init
+.. autofunction:: main
 
-Scene Containers
-----------------
+Two-Stage Schedules
+-------------------
 
-.. py:module:: splatax.scene
-
-.. autoclass:: Scene
+.. autoclass:: TwoStageScheduler
    :members:
 
-.. autoclass:: GaussianScene
-   :members:
-
-.. autoclass:: GaussianInferenceScene
-   :members:
-
-.. autoclass:: SHCompressionMode
-   :members:
-
-.. autodata:: splatax.scene.sh_compression.SH_COMPRESSION_MAP
-
-.. autodata:: splatax.scene.sh_compression.SH_COMPRESSION_MODE_VALUES
-
-.. py:module:: splatax.scene.functional
-
-.. autofunction:: pack_gaussian_inference_scene
-
-.. py:module:: splatax.stage
-
-.. autoclass:: Stage
-   :members:
-
-Grain Data Loading & Memory Transfer
-------------------------------------
-
-.. py:module:: splatax.data
-
-``splatax.data`` provides a unified Grain data pipeline combining
-``grain.samplers.IndexSampler`` (wrapped in :class:`OffsetIndexSampler` for arbitrary
-step counts and exact checkpoint resume) with ``grain.DataLoader``. By default
-(``cache_images=False``, ``worker_count=4``), images stream from disk across 4 worker
-processes via zero-copy shared memory; passing ``cache_images=True`` or ``"auto"``
-decodes compact ``uint8`` buffers into CUDA ``pinned_host`` memory (zero GPU VRAM) for
-in-process zero-copy access.
-
-.. autoclass:: ColmapCamera
-   :members:
-
-.. autoclass:: Camera
-
-.. autoclass:: Frame
-   :members:
-
-.. autoclass:: OffsetIndexSampler
-   :members:
-
-.. autofunction:: build_index_sampler
-
-.. autofunction:: training_frame_dataloader
-
-.. autofunction:: close_dataloader_iterator
-
-.. autofunction:: image_dataset
-
-.. autofunction:: preload_frames_rgb
-
-.. autofunction:: make_u8_to_f32_transfer
-
-.. autofunction:: prefetch_to_device
-
-.. autofunction:: pinned_host_sharding
-
-.. autofunction:: resolve_cache_images
-
-.. autofunction:: parse_cache_images_arg
-
-.. autofunction:: estimate_frames_cache_bytes
-
-.. autodata:: DEFAULT_NUM_WORKERS
-
-.. autodata:: DEFAULT_AUTO_CACHE_MAX_BYTES
-
-.. autofunction:: remap_image_bilinear
-
-Dataset Parsers & Loaders
--------------------------
-
-.. py:module:: splatax.io_manager
-
-COLMAP
-^^^^^^
-
-.. autoclass:: ColmapParser
-   :members:
-
-.. autoclass:: ColmapDataset
-   :members: estimate_cache_bytes, preload_images, to_frames, to_grain_dataloader, to_grain_dataset
-
-.. autofunction:: load_colmap
-
-.. autofunction:: load_colmap_binary
-
-.. autofunction:: load_colmap_text
-
-.. autofunction:: load_colmap_images
-
-.. autofunction:: load_colmap_points
-
-.. autofunction:: compute_undistort_maps
-
-NVIDIA NCore v4
-^^^^^^^^^^^^^^^
-
-.. autoclass:: NCoreParser
-   :members:
-
-.. autoclass:: NCoreDataset
-   :members:
-
-.. autofunction:: load_ncore_lidar_gt
-
-.. autofunction:: load_ncore_sequence
-
-.. autofunction:: build_ncore_lidar_model_ext
-
-.. autoclass:: CameraRenderData
-   :members:
-
-.. autoclass:: LidarGroundTruth
-
-.. autoclass:: RigidDynamicTrack
-
-.. autoclass:: FrameConversion
-   :members:
-
-EndoNeRF (Surgical 4DGS)
-^^^^^^^^^^^^^^^^^^^^^^^^
-
-.. autoclass:: EndoNeRFParser
-   :members:
-
-.. autoclass:: EndoNeRFDataset
-   :members:
-
-.. autodata:: splatax.io_manager.endonerf.DatasetType
-
-Scene Normalization
-^^^^^^^^^^^^^^^^^^^
-
-.. autofunction:: normalize
-
-.. autofunction:: similarity_from_cameras
-
-.. autofunction:: align_principal_axes
-
-.. autofunction:: transform_cameras
-
-.. autofunction:: transform_points
+.. autoclass:: TwoStageScheduleStep

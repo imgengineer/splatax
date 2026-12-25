@@ -3,85 +3,33 @@ Sensors
 
 .. py:module:: splatax.sensors
 
-:mod:`splatax.sensors` describes cameras and spinning LiDARs in two layers.
-:mod:`splatax.sensors.functional` (layer 1) contains stateless JAX functions for projection,
-back-projection, and ray generation, including rolling-shutter variants.
-:mod:`splatax.sensors.models` (layer 2) contains stateful Flax NNX sensor models and sensor
-frames. The pose types of :mod:`splatax.sensors.models` store rotations as ``wxyz``
-quaternions.
+:mod:`splatax.sensors` projects points to cameras and spinning LiDARs, and casts rays from them, as
+differentiable functions of immutable pytrees. The poses are the types of :mod:`splatax.geometry`:
+a :class:`~splatax.geometry.Pose` for a sensor that stands still, or a
+:class:`~splatax.geometry.DynamicPose` for one that moves while it measures. Every pose maps from
+the sensor to the world.
 
-Camera Functions
-----------------
+.. code-block:: python
 
-.. py:module:: splatax.sensors.functional
+   from splatax import sensors
+   from splatax.geometry import DynamicPose
 
-.. autofunction:: generate_image_points
+   camera = sensors.Camera(projection, shutter=sensors.ShutterType.ROLLING_TOP_TO_BOTTOM)
+   motion = DynamicPose(pose_at_start, pose_at_end)
 
-.. autofunction:: image_points_to_camera_rays
+   points, valid, times = sensors.world_points_to_image_points(world_points, camera, motion)
+   rays, times = sensors.image_points_to_world_rays(points, camera, motion)
 
-.. autofunction:: camera_rays_to_image_points
+``splatax.Cameras(..., rays=rays.reshape(1, height, width, 6))`` with ``method="3dgut"`` renders along
+rays of all pixels, see :func:`pixel_centers`.
 
-.. autofunction:: image_points_to_world_rays_static_pose
+Cameras
+-------
 
-.. autofunction:: image_points_to_world_rays_shutter_pose
-
-.. autofunction:: pixel_grid_to_world_rays_shutter_pose
-
-.. autofunction:: project_world_points_mean_pose
-
-.. autofunction:: project_world_points_shutter_pose
-
-.. autofunction:: splatax.sensors.functional.cameras.mean_pose_to_static_pose
-
-.. autofunction:: splatax.sensors.functional.cameras.relative_frame_times
-
-Spinning LiDAR Functions
-------------------------
-
-.. autofunction:: generate_spinning_lidar_rays
-
-.. autofunction:: elements_to_sensor_angles
-
-.. autofunction:: sensor_angles_to_sensor_rays
-
-.. autofunction:: sensor_rays_to_sensor_angles
-
-.. autofunction:: inverse_project_spinning_lidar
-
-Return Types
-------------
-
-.. autoclass:: ImagePointsReturn
+.. autoclass:: Camera
    :members:
 
-.. autoclass:: PixelsReturn
-   :members:
-
-.. autoclass:: WorldRaysReturn
-   :members:
-
-.. autoclass:: WorldPointsToImagePointsReturn
-   :members:
-
-.. autoclass:: WorldPointsToPixelsReturn
-   :members:
-
-.. autoclass:: SensorAnglesReturn
-   :members:
-
-.. autoclass:: SensorRayReturn
-   :members:
-
-.. autoclass:: WorldPointsToSensorAnglesReturn
-   :members:
-
-Camera Models
--------------
-
-.. py:module:: splatax.sensors.models
-
-.. autoclass:: CameraModel
-   :members:
+.. autodata:: CameraProjection
 
 .. autoclass:: OpenCVPinholeProjection
    :members:
@@ -92,102 +40,55 @@ Camera Models
 .. autoclass:: FThetaProjection
    :members:
 
-.. autoclass:: ReferencePolynomial
+.. autofunction:: world_points_to_image_points
 
-.. autodata:: splatax.sensors.models.cameras.types.CameraProjection
+.. autofunction:: image_points_to_world_rays
 
-.. autoclass:: NoExternalDistortion
-   :members:
+.. autofunction:: camera_rays_to_image_points
 
-.. autoclass:: BivariateWindshieldDistortion
-   :members:
+.. autofunction:: image_points_to_camera_rays
 
-.. autodata:: splatax.sensors.models.cameras.types.ExternalDistortion
+.. autofunction:: pixel_centers
 
-.. autofunction:: from_components
+.. autofunction:: shutter_times
 
-.. autoclass:: ShutterType
+The windshield, the shutter types and the polynomial types of F-Theta lenses are those of
+:mod:`splatax.cameras`.
+
+Spinning LiDARs
+---------------
+
+The angles of a LiDAR are pairs ``(azimuth, elevation)`` in radians, and its elements pairs
+``(row, column)``. :class:`splatax.cameras.SpinningLidar` describes the sensor.
+
+.. autofunction:: world_points_to_angles
+
+.. autofunction:: elements_to_world_rays
+
+.. autofunction:: angles_to_rays
+
+.. autofunction:: rays_to_angles
+
+.. autofunction:: in_field_of_view
+
+.. autofunction:: scan_times
+
+Results
+-------
+
+.. autoclass:: ImagePoints
+
+.. autoclass:: WorldRays
+
+.. autoclass:: LidarPoints
+
+Frames
+------
 
 .. autoclass:: ImageFrame
    :members:
 
-.. autodata:: splatax.sensors.models.cameras.image_frame.ImageFrameGroup
-
-.. py:module:: splatax.sensors.models.cameras
-
-.. autodata:: splatax.sensors.models.cameras.types.FTHETA_MAX_POLYNOMIAL_TERMS
-
-.. autodata:: splatax.sensors.models.cameras.types.FISHEYE_MAX_FORWARD_POLY_TERMS
-
-.. autodata:: splatax.sensors.models.cameras.windshield.MAX_H_POLYNOMIAL_TERMS
-
-.. autodata:: splatax.sensors.models.cameras.windshield.MAX_V_POLYNOMIAL_TERMS
-
-.. autodata:: splatax.sensors.models.cameras.types.REGISTERED_CAMERA_PROJECTIONS
-
-.. autodata:: splatax.sensors.models.cameras.types.REGISTERED_CAMERA_PROJECTION_NAMES
-
-.. autodata:: splatax.sensors.models.cameras.types.REGISTERED_DISTORTIONS
-
-.. autodata:: splatax.sensors.models.cameras.types.REGISTERED_DISTORTION_NAMES
-
-.. autofunction:: script_class_name
-
-LiDAR Models
-------------
-
-.. currentmodule:: splatax.sensors.models
-
-.. autoclass:: LidarModel
-   :members:
-
-.. autoclass:: RowOffsetStructuredSpinningLidarProjection
-   :members:
-
-.. autoclass:: SpinningDirection
-
 .. autoclass:: LidarFrame
    :members:
 
-.. autodata:: splatax.sensors.models.lidars.lidar_frame.LidarFrameSet
-
-.. py:module:: splatax.sensors.models.lidars
-
-.. autodata:: splatax.sensors.models.lidars.types.REGISTERED_LIDAR_PROJECTIONS
-
-.. autodata:: splatax.sensors.models.lidars.types.REGISTERED_LIDAR_PROJECTION_NAMES
-
-.. autofunction:: script_class_name
-
-Poses & Frames
---------------
-
-.. currentmodule:: splatax.sensors.models
-
-.. autoclass:: Pose
-   :members:
-
-.. autoclass:: DynamicPose
-   :members:
-
-.. autoclass:: Trajectory
-   :members:
-
-.. autoclass:: Frame
-   :members:
-
-.. autoclass:: splatax.sensors.models.common.frame.FrameId
-
-.. py:module:: splatax.sensors.models.common
-
-.. autofunction:: poses_to_matrix
-
-.. autofunction:: xyzw_to_wxyz
-
-.. autofunction:: wxyz_to_xyzw
-
-.. autofunction:: compute_scaled_resolution
-
-.. autofunction:: filter_by_validity
-
-.. autofunction:: valid_flags_to_indices
+.. autofunction:: interpolate_timestamps

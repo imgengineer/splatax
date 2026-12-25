@@ -3,24 +3,24 @@
 
 .. currentmodule:: splatax
 
-``splatax`` 基于 **3DGUT / Eval3D** :cite:p:`wu20253dgut` 原生支持多相机自动驾驶采集数据，涵盖非针孔镜头（F-Theta、鱼眼、OpenCV 畸变）、卷帘快门补偿以及旋转式激光雷达（Spinning LiDAR）监督训练。
+``splatax`` 可以用车载多相机与激光雷达的采集数据训练。F-Theta、鱼眼与带畸变的相机、卷帘快门以及旋转式激光雷达都用 **3DGUT** :cite:p:`wu20253dgut` 渲染。
 
-安装可选 NCore 依赖
--------------------
+安装可选的 NCore 依赖
+---------------------
 
 .. code-block:: bash
 
    uv sync --extra ncore
-   # 或：pip install -e ".[ncore]"
+   # 或者：pip install -e ".[ncore]"
 
 使用 ``examples/av_trainer.py`` 训练
 ------------------------------------
 
-``examples/av_trainer.py`` 支持多相机 F-Theta 3DGUT 与原生卷帘快门激光雷达渲染联合监督（``--lidar-render``）、天空与动态目标掩码、3DGS-MCMC 以及 PandaSet NPZ 数据格式：
+``examples/av_trainer.py`` 在 NCore v4 多相机序列或 ``.npz`` 格式的 PandaSet 场景上训练，可以用旋转式激光雷达的距离作监督（``--lidar-render``），并用掩码排除天空与移动物体：
 
 .. code-block:: bash
 
-   # NCore v4 序列：多相机 F-Theta + 旋转式激光雷达渲染监督 + MCMC
+   # NCore v4 序列：多相机 F-Theta + 旋转式激光雷达监督 + MCMC
    uv run python examples/av_trainer.py \
        --scene /path/to/ncore_scene/meta.json \
        --downscale 4 --max-steps 30000 \
@@ -28,15 +28,15 @@
        --lidar-render --lidar-render-subsample 16 --lidar-render-weight 0.5 \
        --result-dir results/av_ncore
 
-   # 评估已保存的检查点（--ckpt 目前仅支持 PandaSet NPZ 场景）
+   # 评估保存的检查点（--ckpt 目前仅支持 PandaSet NPZ 场景）
    uv run python examples/av_trainer.py \
        --scene /path/to/pandaset_scene.npz \
        --ckpt results/av_pandaset/ckpts/ckpt_30000.npz
 
-使用 ``examples/simple_trainer.py`` 训练 NCore v4
--------------------------------------------------
+使用 ``examples/simple_trainer.py`` 训练 NCore v4 场景
+------------------------------------------------------
 
-``examples/simple_trainer.py`` 同样支持 ``--data_type ncore``\ （对 F-Theta 与畸变相机自动启用 3DGUT / Eval3D）：
+``examples/simple_trainer.py`` 也支持 ``--data_type ncore``，遇到带畸变或卷帘快门的相机时会选择 ``--method 3dgut``：
 
 .. code-block:: bash
 
@@ -44,41 +44,29 @@
        --data_type ncore \
        --data_dir /path/to/ncore_scene/meta.json \
        --ncore_camera_ids camera_front \
-       --with_ut --with_eval3d \
        --ncore_rolling_shutter \
        --max_steps 30000
 
-原生旋转式激光雷达渲染 API
---------------------------
+渲染旋转式激光雷达
+------------------
 
-在 :func:`rasterization` 中指定 ``camera_model="lidar"`` 并传入 :class:`RowOffsetStructuredSpinningLidarModelParametersExt`，即可渲染行偏移结构化旋转式激光雷达扫描：
+:meth:`Cameras.from_lidar` 由旋转式激光雷达构造一个相机，图像的每一行对应一束激光，每一列对应一次发射。扫描开始与结束时的两个位姿给出车辆的运动：
 
 .. code-block:: python
 
-   from splatax import (
-       FOV,
-       RowOffsetStructuredSpinningLidarModelParameters,
-       RowOffsetStructuredSpinningLidarModelParametersExt,
-       SpinningDirection,
-       compute_lidar_tiling,
-       rasterization,
-   )
+   from splatax import Cameras, RenderConfig, render
+   from splatax.cameras import ShutterType, SpinningDirection, SpinningLidar
    from splatax.losses import lidar_distance_loss
 
-   renders, alphas, info = rasterization(
-       means=means,
-       quats=quats,
-       scales=scales,
-       opacities=opacities,
-       colors=colors,
-       viewmats=viewmats,
-       Ks=Ks,
-       width=lidar_width,
-       height=lidar_height,
-       camera_model="lidar",
-       lidar_coeffs=lidar_params_ext,
-       with_ut=True,
-       with_eval3d=True,
-       packed=False,
-       render_mode="RGB-Ed",  # 沿光线的距离，用于 lidar_distance_loss
+   lidar = SpinningLidar.create(
+       row_elevations_rad, column_azimuths_rad, row_azimuth_offsets_rad, SpinningDirection.CLOCKWISE
    )
+   cameras = Cameras.from_lidar(
+       viewmats, lidar, shutter=ShutterType.ROLLING_LEFT_TO_RIGHT, viewmats_end=viewmats_end
+   )
+   config = RenderConfig(method="3dgut", depth="expected", ray_depth=True)
+
+   out = render(gaussians, cameras, config)
+   loss = lidar_distance_loss(out.depth[..., 0], distances, valid)  # (C, rows, columns)
+
+:func:`splatax.data.load_ncore_lidar_gt` 为 NCore 序列返回这样的相机与距离，:mod:`splatax.sensors` 提供各测量单元的射线与角度。

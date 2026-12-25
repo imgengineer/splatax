@@ -3,18 +3,15 @@ Fit a COLMAP Capture
 
 .. currentmodule:: splatax
 
-``splatax`` provides both a standalone training script designed for easy modification and
-extension (``examples/simple_trainer.py``) and the fused zero-copy CLI trainer
-(``splatax-train``) for reconstructing 3DGS, 2DGS, and 3DGUT scenes from COLMAP
-captures.
+``splatax-train`` trains 3DGS, 2DGS, and 3DGUT scenes from COLMAP captures with the compiled step of
+:mod:`splatax.train`. ``examples/simple_trainer.py`` is a training loop to modify.
 
 Quick Training with ``splatax-train``
 -------------------------------------
 
-``splatax-train`` runs the full compiled :class:`splatax.training.Trainer` with fused
-6-tensor :class:`SelectiveAdam`, exponential ``means_lr`` decay (to ``1.6e-6``, see
-``--means-lr-final``), capacity bucketing, and 4-worker Grain streaming. Orbax checkpoints
-(``--checkpoint-dir``) are optional:
+``splatax-train`` streams the images with four worker processes, lets the learning rate of the
+positions decay to ``1.6e-6`` (``--means-lr-final``), and pads the Gaussians to capacity buckets.
+Checkpoints (``--checkpoint-dir``) are optional:
 
 .. code-block:: bash
 
@@ -46,12 +43,12 @@ Quick Training with ``splatax-train``
 ``--strategy mcmc`` also applies the initialization and regularization of 3DGS-MCMC
 (``--init-opacity 0.5 --init-scale 0.1 --opacity-reg 0.01 --scale-reg 0.01``) and adds
 Gaussians up to ``--cap-max`` (default ``1000000``). Options given on the command line take
-precedence. In Python, set these fields of :class:`splatax.training.TrainConfig` yourself, since
-they do not depend on ``strategy``.
+precedence. In Python, initial opacity and scale are arguments of
+:meth:`splatax.Gaussians.from_points`, and ``opacity_reg`` and ``scale_reg`` fields of
+:class:`splatax.train.TrainConfig`. They do not depend on its ``strategy``.
 
-``--seed``, ``--sh-degree``, ``--antialiased`` (3DGS only), ``--absgrad``, ``--grow-grad2d``, and
-``--prune-opa`` set the fields of :class:`splatax.training.TrainConfig` with the same names.
-``--absgrad`` also raises the default of ``--grow-grad2d`` from 0.0002 to 0.0006, and
+``--absgrad``, ``--grow-grad2d``, and ``--prune-opa`` set the fields of
+:class:`splatax.densify.DefaultStrategy`. ``--absgrad`` also raises the default of ``--grow-grad2d`` from 0.0002 to 0.0006, and
 ``--mode 2dgs`` that of ``--prune-opa`` from 0.005 to 0.05, as in gsplat. With
 ``--mode 2dgs``, ``--normal-loss-weight 0.05`` and ``--dist-loss-weight 0.01`` enable the
 regularization of 2DGS, by default after steps 7000 and 3000 (``--normal-start-iter`` and
@@ -73,11 +70,12 @@ supported yet, and ``--depth-loss`` additionally requires
 ``XLA_FLAGS=--xla_gpu_deterministic_ops=true``. :ref:`deterministic-gradients` describes
 its scope.
 
-Standalone ``examples/simple_trainer.py``
------------------------------------------
+A Loop of Your Own: ``examples/simple_trainer.py``
+--------------------------------------------------
 
-For research prototyping, run ``examples/simple_trainer.py``. Omitting
-``--data_dir`` runs a self-contained synthetic multi-view scene:
+``examples/simple_trainer.py`` writes the training step with :func:`splatax.render`, an Optax optimizer
+and the strategies of :mod:`splatax.densify`, to change the loss, the data, or what is trained.
+Without ``--data_dir``, it trains on a small scene that it renders itself:
 
 .. code-block:: bash
 
@@ -88,22 +86,22 @@ For research prototyping, run ``examples/simple_trainer.py``. Omitting
        --means_lr_final 1.6e-6 --use_bilateral_grid \
        --result_dir results/garden --save_ply
 
-   # 3DGS-MCMC + PNG compression export + Orbax checkpoint save
+   # 3DGS-MCMC, saved as compressed PNG files, with checkpoints
    uv run python examples/simple_trainer.py \
        --data_dir /path/to/360_v2/garden --resolution 4 \
        --strategy mcmc --normalize --test_every 8 --max_steps 30000 \
        --checkpoint_dir results/garden/ckpts --compress_png
 
-   # Resume from an Orbax checkpoint: the original command plus --resume_from
+   # Resume from a checkpoint: the original command plus --resume_from
    uv run python examples/simple_trainer.py \
        --data_dir /path/to/360_v2/garden --resolution 4 \
        --strategy mcmc --normalize --test_every 8 --max_steps 30000 \
        --checkpoint_dir results/garden/ckpts --compress_png \
-       --resume_from results/garden/ckpts/step_007000
+       --resume_from results/garden/ckpts/step_007000.msgpack
 
-   # 2DGS standalone script. Normal consistency and distortion regularization start after
-   # steps 7000 and 3000 by default, so a short run has to start them earlier
-   uv run python examples/simple_trainer_2dgs.py --max_steps 500 \
+   # 2DGS. Normal consistency and distortion regularization start after steps 7000 and 3000 by
+   # default, so a short run has to start them earlier
+   uv run python examples/simple_trainer.py --method 2dgs --max_steps 500 \
        --normal_start_iter 50 --dist_start_iter 50
 
 Data Loading Options (Grain 4-Worker Streaming vs. Host Cache)
@@ -118,7 +116,7 @@ workers** that stream and decode images without caching them in Host RAM or GPU 
 * ``--cache-images true`` / ``--cache_images true``: Pre-decodes compact ``uint8`` RGB
   images into CUDA ``pinned_host`` memory (no GPU VRAM usage) for repeated multi-epoch runs.
 * ``--cache-images auto``: Automatically caches in ``pinned_host`` when estimated decoded
-  size fits under ``DEFAULT_AUTO_CACHE_MAX_BYTES`` (4 GiB), otherwise streams from disk.
+  size fits under :data:`splatax.data.DEFAULT_AUTO_CACHE_MAX_BYTES` (4 GiB), otherwise streams from disk.
 
 Reducing JIT compilation during densification
 ---------------------------------------------
@@ -133,8 +131,8 @@ with bucketing (both without the LPIPS network).
 
 For scenes expected to grow to several million Gaussians, both commands accept
 ``--bucket-step 1048576``. Larger fixed steps reduce recompilation but increase padding and VRAM
-usage. Prefer geometric buckets for small scenes or tight memory budgets. From Python, bucketing is
-off by default. ``TrainConfig(use_bucketing=True)`` enables it, and ``bucket_step`` sets the step.
+usage. Prefer geometric buckets for small scenes or tight memory budgets.
+:class:`splatax.train.TrainConfig` has the same settings, ``use_bucketing`` and ``bucket_step``.
 
 ``splatax-train`` and ``examples/benchmarks/eval_m360.py`` keep the JAX persistent compilation
 cache in ``~/.cache/splatax/jax`` (``$XDG_CACHE_HOME/splatax/jax``), so repeated runs on the same
@@ -143,15 +141,14 @@ machine load the kernels compiled for each capacity bucket instead of compiling 
 The first run still compiles. Pass ``--no-compilation-cache`` or set
 ``SPLATAX_COMPILATION_CACHE=0`` to turn it off; set ``JAX_COMPILATION_CACHE_DIR`` to use another
 directory. Only allow trusted users to write to the cache directory. From Python, call
-:func:`splatax.utils.enable_compilation_cache` before training.
+:func:`splatax.train.enable_compilation_cache` before training.
 
 Higher-Order SH Optimizer Moment Compression (``--shN-moment-dtype``)
 ---------------------------------------------------------------------
 
 Higher-order spherical harmonics (``shN``, 45 float32 values per Gaussian at ``sh_degree=3``)
-dominate SelectiveAdam memory footprint and bandwidth. Configure ``TrainConfig.shN_moment_dtype``
-or pass ``--shN-moment-dtype`` to ``splatax-train`` (also forwarded by
-``examples/benchmarks/eval_m360.py``):
+dominate the memory of the optimizer. Set ``TrainConfig.shN_moments`` or pass
+``--shN-moment-dtype`` to ``splatax-train`` or ``examples/benchmarks/eval_m360.py``:
 
 * ``float32`` *(default)*: Exact per-element FP32 first and second moments.
 * ``bfloat16_row``: Recommended lossless default for 3DGS ``default`` training; stores ``m`` in
@@ -172,16 +169,16 @@ Optional Training Speed and Memory Controls
 -------------------------------------------
 
 The algorithmic speedups below are disabled by default (leaving baseline quality and Gaussian
-counts unchanged) and are exposed uniformly on ``TrainConfig``, ``splatax-train``, and
-``examples/benchmarks/eval_m360.py``:
+counts unchanged). ``splatax-train`` and ``examples/benchmarks/eval_m360.py`` have them as options,
+and :class:`splatax.train.TrainConfig` and :class:`splatax.densify.DefaultStrategy` as fields:
 
 * **Dynamic ``v_row`` Fisher-gated ``shN`` skip**: ``--shn-active-ratio`` (default ``1.0``, in
   ``(0, 1]``), ``--shn-active-start-iter`` (default ``15000``), and
   ``--shn-active-update-every`` (default ``500``). Values below ``1.0`` require
   ``--shN-moment-dtype bfloat16_row`` or ``rmsprop_row``. Reuses the per-Gaussian scalar second
   moment ``v_row`` to skip higher-order SH reads and weight updates for low-sensitivity diffuse
-  Gaussians while still updating ``v_row`` so newly glossy Gaussians revive. ``evaluate()``,
-  ``export()``, and ``eval_m360.py`` snapshots zero out inactive ``shN`` rows to match training.
+  Gaussians while still updating ``v_row`` so newly glossy Gaussians revive. Evaluation and
+  ``state.gaussians`` set the skipped rows to zero as the training does.
   Only the Pallas backend supports it. The others warn and train ``shN`` of all Gaussians.
 * **Importance-sampled tile backward**: ``--tile-bwd-keep-ratio`` (default ``1.0``, in
   ``(0, 1]``), ``--tile-bwd-start-iter`` (default ``0``), and ``--tile-bwd-stop-iter`` (default
@@ -195,8 +192,7 @@ counts unchanged) and are exposed uniformly on ``TrainConfig``, ``splatax-train`
   Gaussian budget ceiling for ``DefaultStrategy`` enforced via on-device top-k
   ``grad2d / count``), ``--post-prune-every`` (default ``0``, disabled),
   ``--post-prune-stop-iter`` (default ``0``; must be ``> 0`` when pruning is enabled, typically
-  ``24000``), and ``--post-prune-opa`` (default ``0.015``). Requires ``--strategy default`` and
-  bucketing (``use_bucketing=True`` in Python).
+  ``24000``), and ``--post-prune-opa`` (default ``0.015``). Requires ``--strategy default``.
 
 .. code-block:: bash
 

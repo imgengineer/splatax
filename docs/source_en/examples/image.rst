@@ -3,9 +3,8 @@ Fit a Single Image
 
 .. currentmodule:: splatax
 
-``examples/image_fitting.py`` demonstrates the minimal end-to-end differentiable rendering
-and optimization loop in ``splatax`` by fitting a set of 3D or 2D Gaussians to a single
-2D target image.
+``examples/image_fitting.py`` fits random 3D or 2D Gaussians to an image. It is the smallest complete
+optimization with ``splatax``.
 
 Running the Example
 -------------------
@@ -22,42 +21,36 @@ Running the Example
    uv run python examples/image_fitting.py \
        --img_path /path/to/image.png --num_points 50000 --iterations 1000
 
-What It Demonstrates
---------------------
+The Core of the Program
+-----------------------
 
-* Constructing Gaussian parameters (``means``, ``quats``, ``scales``, ``opacities``,
-  ``rgbs``) as JAX arrays.
-* Calling :func:`rasterization` (or :func:`rasterization_2dgs`) inside ``@jax.jit`` +
-  ``jax.value_and_grad``.
-* Optimizing with ``optax.adam`` and saving rendered snapshots / animated GIFs.
-
-Minimal Code Pattern
---------------------
+:class:`Gaussians` and Optax are all that is needed: gradients, updates and the state of the
+optimizer are pytrees of the same structure.
 
 .. code-block:: python
 
    import jax
    import jax.numpy as jnp
    import optax
-   from splatax import rasterization
+   from splatax import Cameras, RenderConfig, render
+
+   optimizer = optax.adam(1e-2)
+   config = RenderConfig(max_intersections=1 << 20)
 
    @jax.jit
-   def step(params, opt_state, viewmat, K, gt_image):
-       def loss_fn(p):
-           renders, _, _ = rasterization(
-               means=p["means"],
-               quats=p["quats"],
-               scales=jnp.exp(p["scales"]),
-               opacities=jax.nn.sigmoid(p["opacities"]),
-               colors=jax.nn.sigmoid(p["rgbs"]),
-               viewmats=viewmat[None],
-               Ks=K[None],
-               width=gt_image.shape[1],
-               height=gt_image.shape[0],
-               packed=False,
-           )
-           return jnp.mean((renders[0] - gt_image) ** 2)
+   def step(gaussians, opt_state, cameras, image):
+       def loss_fn(gaussians):
+           out = render(gaussians, cameras, config)
+           return jnp.mean((out.rgb[0] - image) ** 2), out.overflow
 
-       loss, grads = jax.value_and_grad(loss_fn)(params)
-       updates, opt_state = optimizer.update(grads, opt_state, params)
-       return optax.apply_updates(params, updates), opt_state, loss
+       (loss, overflow), grads = jax.value_and_grad(loss_fn, has_aux=True)(gaussians)
+       updates, opt_state = optimizer.update(grads, opt_state)
+       return optax.apply_updates(gaussians, updates), opt_state, loss, overflow
+
+   cameras = Cameras(viewmat[None], K[None], image.shape[1], image.shape[0])
+   opt_state = optimizer.init(gaussians)
+   for _ in range(1000):
+       gaussians, opt_state, loss, overflow = step(gaussians, opt_state, cameras, image)
+
+If ``overflow`` is true, the image needs a larger ``max_intersections``, see :ref:`jit-contract`.
+Without ``jax.jit`` around the step, :func:`render` compiles itself and finds the size.

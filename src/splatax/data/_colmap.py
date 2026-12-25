@@ -712,7 +712,7 @@ class ColmapParser:
     - All standard camera models: ``SIMPLE_PINHOLE``, ``PINHOLE``, ``SIMPLE_RADIAL``,
       ``RADIAL``, ``OPENCV``, ``OPENCV_FISHEYE``, ``FULL_OPENCV``.
     - Optional undistortion (``undistort=True`` for classic 3DGS/2DGS) or native
-      distortion coefficient retention (``undistort=False`` for 3DGUT/Eval3D).
+      distortion coefficient retention (``undistort=False`` for 3DGUT).
     - Optional world-space normalization (camera similarity + PCA + Z-up orientation).
     - Sparse 3D point cloud + per-image visible 3D point index mapping for depth supervision.
     """

@@ -8,12 +8,12 @@ license: Apache-2.0
 repository-code: "https://github.com/imgengineer/splatax"
 url: "https://imgengineer.github.io/splatax/"
 abstract: >-
-  splatax is an open-source differentiable Gaussian splatting library for JAX and
-  Flax NNX supporting 3DGS, 2DGS, 3DGUT / Eval3D, dynamic 4DGS, and spinning
-  LiDAR. Its public API is compatible with gsplat 1.6.0, and every operator runs
-  under jax.jit across three mutually independent backends: Pallas Mosaic GPU
-  (Hopper/Blackwell), NVIDIA CUTLASS CuTe DSL (pre-Hopper NVIDIA GPUs), and a
-  portable Pure JAX reference backend for CPU and float64 execution.
+  splatax is an open-source differentiable Gaussian splatting library for JAX
+  supporting 3DGS, 2DGS, 3DGUT, dynamic 4DGS, and spinning LiDAR. Its API of
+  immutable pytrees and pure functions follows JAX and Flax, and every operator
+  runs under jax.jit across three mutually independent backends: Pallas Mosaic
+  GPU (Hopper/Blackwell), NVIDIA CUTLASS CuTe DSL (pre-Hopper NVIDIA GPUs), and
+  a portable Pure JAX reference backend for CPU and float64 execution.
 authors:
   - name: "splatax contributors"
     alias: "ImgEngineer"

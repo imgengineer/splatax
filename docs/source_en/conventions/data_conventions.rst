@@ -3,15 +3,14 @@ Data Conventions
 
 .. currentmodule:: splatax
 
-This page documents the coordinate, tensor layout, backend dispatch, and data-loading
-conventions used throughout ``splatax``.
+Coordinate systems, array layouts and backends are the same throughout ``splatax``.
 
 Rotation Convention
 -------------------
 
-Rotations are represented as 4-element unit quaternions in scalar-first order
-:math:`q = (w, x, y, z)` (unnormalized inputs are normalized internally by projection
-kernels). The corresponding :math:`3 \times 3` :math:`SO(3)` rotation matrix is:
+Rotations are unit quaternions :math:`q = (w, x, y, z)` with the real part first, also in
+:mod:`splatax.geometry` and :mod:`splatax.sensors`. Rendering normalizes the quaternions of the
+Gaussians. The corresponding :math:`3 \times 3` :math:`SO(3)` rotation matrix is:
 
 .. math::
 
@@ -33,8 +32,8 @@ The **view matrix** ``viewmats`` (:math:`W \in \mathbb{R}^{4 \times 4}`) is the
 * :math:`+Y` points **down**,
 * :math:`+Z` points **forward** (positive depth in front of the camera).
 
-Note that :class:`splatax.io_manager.ColmapDataset` exposes both ``viewmat`` (``w2c``)
-and ``camtoworld`` (``c2w = inv(w2c)``) on every sample.
+The poses of :mod:`splatax.sensors` map from the sensor to the world instead.
+``pose.inverse().matrix()`` is the view matrix of a camera.
 
 Camera Intrinsics & Pixel Centers
 ---------------------------------
@@ -51,49 +50,70 @@ convention:
    \end{bmatrix}
 
 Pixel centers sit at half-integer coordinates :math:`(u + 0.5, v + 0.5)` (standard
-OpenCV / 3DGS convention). Supported camera models include:
+OpenCV / 3DGS convention). ``Cameras.model`` selects the projection:
 
-* ``"pinhole"`` (standard perspective + optional OpenCV radial/tangential distortion under 3DGUT),
-* ``"ortho"`` (orthographic projection),
-* ``"fisheye"`` (OpenCV equidistant fisheye),
-* ``"ftheta"`` (NVIDIA F-Theta polynomial distortion for autonomous driving),
-* ``"lidar"`` (row-offset structured spinning LiDAR with per-ray rolling shutter).
+* ``"pinhole"``: perspective, optionally with the radial and tangential distortion of OpenCV,
+* ``"ortho"``: orthographic,
+* ``"fisheye"``: equidistant fisheye of OpenCV,
+* ``"ftheta"``: NVIDIA F-Theta polynomial,
+* ``"lidar"``: spinning LiDAR, see :meth:`Cameras.from_lidar`.
 
-Tensor Shapes: Unpacked vs. Packed
-----------------------------------
+Lens distortion, rolling shutters and LiDARs need ``RenderConfig(method="3dgut")``.
 
-* **Unpacked** (``packed=False``, the default of :func:`rasterization_2dgs` and
-  :class:`splatax.training.TrainConfig`): Intermediate projection outputs have dense
-  shape ``[..., C, N, ...]`` (camera batch :math:`C`, total Gaussians :math:`N`). This
-  layout suits single-view or small-batch training under ``@jax.jit`` with static shapes.
-* **Packed** (``packed=True``, the default of :func:`rasterization`): Projection outputs are
-  compacted to ``[nnz, ...]`` visible ``(camera, gaussian)`` pairs indexed by ``camera_ids``
-  and ``gaussian_ids``, significantly reducing intermediate memory for large multi-camera
-  batches.
-* **Colors & Spherical Harmonics**:
+Array Shapes
+------------
 
-  * Direct RGB / N-D features (``sh_degree=None``): ``[N, D]`` or ``[C, N, D]``.
-  * Spherical harmonics (``sh_degree=0..4``): ``[N, K, 3]`` with
-    :math:`K \ge (\text{sh\_degree} + 1)^2`, or a split tuple
-    ``(sh0, shN)`` where ``sh0`` is ``[N, 1, 3]`` and ``shN`` is ``[N, K-1, 3]``
-    (zero concatenation copy on the Pallas Mosaic GPU and CuTe DSL fast paths).
+``N`` is the number of Gaussians and ``C`` the number of cameras. Leading dimensions ``...`` of the
+Gaussians and cameras are batches of scenes.
 
-* **Splats Parameter Dictionary**: Strategies (:class:`DefaultStrategy`,
-  :class:`MCMCStrategy`), :class:`splatax.training.Trainer`, and :class:`PngCompression`
-  operate on a mapping of ``flax.nnx.Param`` (or JAX ``Array``) with keys:
+.. list-table::
+   :header-rows: 1
+   :widths: 34 26 40
 
-  * ``means``: ``[N, 3]`` float32 3D centers,
-  * ``scales``: ``[N, 3]`` float32 **log-scales** (activated via ``jnp.exp`` before rendering),
-  * ``quats``: ``[N, 4]`` float32 ``wxyz`` quaternions,
-  * ``opacities``: ``[N]`` float32 **logit-opacities** (activated via ``jax.nn.sigmoid``),
-  * ``sh0``: ``[N, 1, 3]`` float32 DC SH coefficients,
-  * ``shN``: ``[N, (D+1)^2 - 1, 3]`` float32 higher-order SH coefficients.
+   * - Array
+     - Shape
+     - Meaning
+   * - ``Gaussians.means``
+     - ``(..., N, 3)``
+     - Centers
+   * - ``Gaussians.quats``
+     - ``(..., N, 4)``
+     - Rotations ``(w, x, y, z)``
+   * - ``Gaussians.log_scales``
+     - ``(..., N, 3)``
+     - Logarithms of the standard deviations
+   * - ``Gaussians.logit_opacities``
+     - ``(..., N)``
+     - Opacities before the sigmoid
+   * - ``Gaussians.sh0``
+     - ``(..., N, 1, 3)``
+     - Constant spherical harmonics coefficients
+   * - ``Gaussians.shN``
+     - ``(..., N, K, 3)``
+     - The other ones, with ``K = (degree + 1)**2 - 1``
+   * - ``Cameras.viewmats``
+     - ``(..., C, 4, 4)``
+     - World-to-camera transforms
+   * - ``Cameras.Ks``
+     - ``(..., C, 3, 3)``
+     - Intrinsics
+   * - ``RenderOutput.rgb``
+     - ``(..., C, H, W, 3)``
+     - Colors
+   * - ``RenderOutput.alpha``, ``depth``
+     - ``(..., C, H, W, 1)``
+     - Opacities and depths
 
-Three-Tier Execution Backend
-----------------------------
+:class:`Gaussians` stores the trained parameters, before their activations. :class:`ActivatedGaussians`
+takes scales, opacities and colors as they are, for models with other parameterizations. Images have
+the channels last everywhere, and colors are in ``[0, 1]``.
 
-``splatax`` dispatches every differentiable operator through a three-tier backend stack
-controlled by the ``SPLATAX_BACKEND`` environment variable:
+.. _backends:
+
+Backends
+--------
+
+The environment variable ``SPLATAX_BACKEND`` selects the implementation of all operators:
 
 .. list-table::
    :header-rows: 1
@@ -103,26 +123,30 @@ controlled by the ``SPLATAX_BACKEND`` environment variable:
      - Backend
      - Behavior
    * - ``auto`` *(default)*
-     - Pallas → CuTe DSL → JAX
-     - Uses Pallas Mosaic GPU exclusively on Hopper/Blackwell (``sm_90+``) GPUs, CuTe DSL exclusively on pre-Hopper NVIDIA GPUs, and Pure JAX on CPU or ``float64`` (no per-op cross-GPU fallback; both GPU backends cover the complete operator set).
+     - Chosen by the device
+     - Pallas on Hopper and Blackwell GPUs (``sm_90+``), CuTe on older NVIDIA GPUs from Ampere
+       (``sm_80``) on, and pure JAX on CPUs and for ``float64``. Operators of the two GPU backends
+       are never mixed.
    * - ``pallas``
-     - JAX Pallas Mosaic GPU
-     - Forces Pallas Mosaic GPU kernels (``splatax.pallas``).
+     - Pallas Mosaic GPU
+     - Kernels for ``sm_90+``, part of JAX.
    * - ``cute``
      - NVIDIA CUTLASS CuTe DSL
-     - Forces CuTe DSL kernels (``splatax.kernels``) on CUDA GPUs.
+     - Kernels for ``sm_80+``. They need the optional dependency ``cute``.
    * - ``jax``
-     - Pure JAX Reference
-     - Portable XLA reference (``splatax._impl``), supports CPU and ``float64``.
+     - Pure JAX
+     - Reference for CPUs, GPUs and ``float64``.
 
-Grain Data Loading & Memory Placement
--------------------------------------
+The kernels compute in ``float32`` and cover tiles of up to 16 pixels and images of up to 64 channels.
+Other calls take the pure JAX implementation. A function that ``jax.jit`` has compiled keeps the
+backend it was compiled with.
 
-Training data pipelines across :func:`splatax.data.training_frame_dataloader`,
-:meth:`splatax.io_manager.ColmapDataset.to_grain_dataloader`, ``Trainer``,
-``simple_trainer.py``, and ``eval_m360.py`` combine ``grain.samplers.IndexSampler``
-(wrapped with :class:`splatax.data.OffsetIndexSampler` for exact ``start_step`` resume)
-and ``grain.DataLoader``:
+Data Loading
+------------
+
+The images of a data set come through ``grain.samplers.IndexSampler``, wrapped in
+:class:`splatax.data.OffsetIndexSampler` to continue at any step, and ``grain.DataLoader``.
+:func:`splatax.data.training_frame_dataloader`, ``splatax-train`` and the examples share this:
 
 * **Default streaming** (``cache_images=False``, ``worker_count=4``): Decodes images
   asynchronously across 4 worker processes via zero-copy shared memory, bypassing the
