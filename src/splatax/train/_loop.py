@@ -14,13 +14,7 @@ import numpy as np
 from jax import Array
 
 from .. import io
-from ..data._loading import (
-    Frame,
-    close_dataloader_iterator,
-    make_u8_to_f32_transfer,
-    prefetch_to_device,
-    training_frame_dataloader,
-)
+from ..data._loading import Frame, training_images
 from ..gaussians import Gaussians
 from ._batch import Batch
 from ._checkpoint import load_checkpoint, save_checkpoint
@@ -127,30 +121,22 @@ def _batches(frames: list[Frame], config: TrainConfig, start: int) -> Generator[
     ]
     depths = _depth_samples(frames) if config.depth_loss else None
     masks = _packed_masks(frames)
-    as_float = make_u8_to_f32_transfer()
-    loader = iter(
-        training_frame_dataloader(
-            frames,
-            steps=config.max_steps,
-            seed=config.seed,
-            start_step=start,
-            cache_images=config.cache_images,
-            worker_count=config.num_workers,
-        )
-    )
-    loader.start_prefetch()
-    try:
-        for index, rgb in prefetch_to_device(loader):
-            i = int(index)
-            batch = Batch(cameras[i], as_float(rgb), *ids[i])
+    with training_images(
+        frames,
+        steps=config.max_steps,
+        seed=config.seed,
+        start_step=start,
+        cache_images=config.cache_images,
+        num_workers=config.num_workers,
+    ) as images:
+        for i, image in images:
+            batch = Batch(cameras[i], jnp.asarray(image), *ids[i])
             if depths is not None:
                 batch = batch._replace(depth_points=depths[i][0], depth_values=depths[i][1])
             if masks is not None:
                 bits, width = masks[i]
                 batch = batch._replace(mask=jnp.unpackbits(bits, axis=-1, count=width))
             yield batch
-    finally:
-        close_dataloader_iterator(loader)
 
 
 def _depth_samples(frames: list[Frame]) -> list[tuple[Array, Array]]:

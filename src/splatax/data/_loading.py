@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.util
 import functools
 import math
 import struct
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace as _dc_replace
 from pathlib import Path
@@ -32,6 +33,7 @@ DEFAULT_AUTO_CACHE_MAX_BYTES = 4 * 1024**3  # 4 GiB decoded uint8 Host RAM cap f
 #: Default ``worker_count`` of the Grain data loaders, i.e. the number of worker processes
 #: that decode images streamed from disk.
 DEFAULT_NUM_WORKERS = 4
+_NUM_THREADS = 4  # of each worker
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_SKIP_FAST_CHUNKS = frozenset(
@@ -421,70 +423,6 @@ def pinned_host_sharding(
         return None, None
 
 
-def make_u8_to_f32_transfer(
-    device: jax.Device | None = None,
-) -> Callable[[np.ndarray | Array], Array]:
-    """Build a fast GPU converter mapping ``(H, W, 3)`` uint8 to ``(1, H, W, 3)`` float32 in [0, 1].
-
-    Uses a single fused ``pinned_host -> device`` XLA JIT op (~0.09 ms/frame at 1237x822)
-    when given a ``pinned_host`` JAX array, and compact ``uint8`` H2D transfer + GPU cast
-    for regular NumPy arrays.
-    """
-    pin_s, dev_s = pinned_host_sharding(device)
-    inv_255 = np.float32(1.0 / 255.0)
-
-    @jax.jit
-    def _u8_dev_to_f32(img_u8: Array) -> Array:
-        return img_u8.astype(jnp.float32)[None] * inv_255
-
-    if pin_s is not None and dev_s is not None:
-        _u8_pinned_to_f32 = jax.jit(
-            lambda x: jax.device_put(x, dev_s).astype(jnp.float32)[None] * inv_255,
-            in_shardings=pin_s,
-            out_shardings=dev_s,
-        )
-
-        def _transfer(img_u8: np.ndarray | Array) -> Array:
-            if (
-                isinstance(img_u8, jax.Array)
-                and getattr(img_u8.sharding, "memory_kind", None) == "pinned_host"
-            ):
-                return _u8_pinned_to_f32(img_u8)
-            return _u8_dev_to_f32(jax.device_put(img_u8, dev_s))
-
-        return _transfer
-
-    def _transfer_fallback(img_u8: np.ndarray | Array) -> Array:
-        return _u8_dev_to_f32(jnp.asarray(img_u8, dtype=jnp.uint8))
-
-    return _transfer_fallback
-
-
-def prefetch_to_device(
-    items: Iterable[tuple[Any, np.ndarray | Array]],
-    device: jax.Device | None = None,
-) -> Iterator[tuple[Any, np.ndarray | Array]]:
-    """Yield ``(index, image)`` items with each image's copy to the GPU issued one item early.
-
-    XLA starts a host-to-device copy only after the work already queued on the device. Issued
-    right before the training step that uses the image, the copy runs between two steps while
-    the GPU computes nothing; issued one step earlier, it runs during the step in between.
-    The images come out as device arrays, which :func:`make_u8_to_f32_transfer` accepts.
-    Without a CUDA GPU the items pass through unchanged.
-    """
-    _, dev_s = pinned_host_sharding(device)
-    if dev_s is None:
-        yield from items
-        return
-    ahead = None
-    for index, image in items:
-        current, ahead = ahead, (index, jax.device_put(image, dev_s))
-        if current is not None:
-            yield current
-    if ahead is not None:
-        yield ahead
-
-
 def estimate_frames_cache_bytes(frames: list[Frame]) -> int:
     """Estimate Host RAM bytes required to cache decoded ``uint8`` RGB frames."""
     return sum(int(f.camera.width) * int(f.camera.height) * 3 for f in frames)
@@ -655,22 +593,14 @@ class _FrameRgbDataSource:
 class _CachedRgbDataSource:
     """In-process Grain ``RandomAccessDataSource`` backed by pre-decoded ``uint8`` buffers."""
 
-    def __init__(
-        self,
-        images: list[np.ndarray | Array],
-        *,
-        include_index: bool = True,
-    ) -> None:
+    def __init__(self, images: list[np.ndarray | Array]) -> None:
         self._images = images
-        self._include_index = bool(include_index)
 
     def __len__(self) -> int:
         return len(self._images)
 
-    def __getitem__(self, record_key: int) -> Any:
-        idx = int(record_key)
-        img = self._images[idx]
-        return (idx, img) if self._include_index else img
+    def __getitem__(self, record_key: int) -> np.ndarray | Array:
+        return self._images[int(record_key)]
 
 
 def close_dataloader_iterator(iterator: Any) -> None:
@@ -720,7 +650,7 @@ def image_dataset(
             pin_memory=pin_memory,
         )
         return grain.DataLoader(
-            data_source=_CachedRgbDataSource(cached, include_index=False),
+            data_source=_CachedRgbDataSource(cached),
             sampler=sampler,
             worker_count=0,
             shard_options=eff_shard,
@@ -738,75 +668,115 @@ def image_dataset(
     )
 
 
-def training_frame_dataloader(
+@contextlib.contextmanager
+def training_images(
     frames: list[Frame],
     *,
     steps: int,
     seed: int = 42,
     start_step: int = 0,
     shuffle: bool = True,
-    cache_images: bool | Literal["auto"] = False,
-    pin_memory: bool = True,
-    worker_count: int = DEFAULT_NUM_WORKERS,
-    worker_buffer_size: int = 4,
-    num_threads: int = 4,
-    prefetch_buffer_size: int = 12,
-    shard_options: grain.sharding.ShardOptions | None = None,
-    cached_images: list[np.ndarray | Array] | None = None,
-) -> grain.DataLoader:
-    """Unified Grain ``IndexSampler + DataLoader`` training pipeline yielding ``(idx, rgb_u8)``.
+    cache_images: bool | Literal["auto"] = "auto",
+    num_workers: int = DEFAULT_NUM_WORKERS,
+    device: jax.Device | None = None,
+) -> Iterator[Iterator[tuple[int, np.ndarray | Array]]]:
+    """The index of a frame and its image for each step from ``start_step`` to ``steps``.
 
-    - With ``cache_images=False`` (default): streams from disk across ``worker_count`` (default
-      ``4``) multiprocessing workers with bounded shared-memory prefetch, bypassing the Python GIL
-      while keeping Host RAM and GPU VRAM free of cached dataset images.
-    - With ``cache_images=True`` (or ``"auto"`` when under ``DEFAULT_AUTO_CACHE_MAX_BYTES``, or
-      pre-decoded ``cached_images``): runs in-process (``worker_count=0``) over compact ``uint8``
-      Host RAM / ``pinned_host`` buffers (~0.075 ms/frame on GPU, zero GPU VRAM, zero IPC copy).
+    A context manager, which starts the threads or processes that decode the images and ends them::
+
+        with training_images(frames, steps=30_000) as images:
+            for index, image in images:
+                state, metrics = train_step(state, Batch(cameras[index], image))
+
+    The images are ``uint8`` arrays ``(1, H, W, 3)``. On a GPU, the copy of an image starts one step
+    early, so that it runs while the GPU computes the step before.
+
+    Args:
+        frames: Images to train on.
+        steps: Number of steps of the training.
+        seed: Seed of the order.
+        start_step: First step, to resume a training. Its image is the one it would have been.
+        shuffle: Whether each pass over the frames has another random order.
+        cache_images: Whether to keep the decoded images in the memory of the host, so that each
+            is decoded only once. ``"auto"`` does so if they take up to 4 GiB.
+        num_workers: Number of processes that decode the images otherwise. They import the main
+            module again, so a script needs its code under ``if __name__ == "__main__":``. With 0,
+            and for images that stay in memory, threads decode them.
+        device: Device for the images. ``None`` selects the first one.
     """
     if not frames:
         raise ValueError("frames must be non-empty")
-    sampler, total_items, eff_shard = build_index_sampler(
-        len(frames),
-        steps=steps,
-        start_step=start_step,
-        shuffle=shuffle,
-        seed=seed,
-        shard_options=shard_options,
-    )
-    use_cache = (cached_images is not None) or resolve_cache_images(
-        cache_images, estimate_frames_cache_bytes(frames)
-    )
-    read_opts = grain.ReadOptions(
-        num_threads=max(int(num_threads), 1),
-        prefetch_buffer_size=max(int(prefetch_buffer_size), 1),
-    )
-    if use_cache:
-        bufs = (
-            cached_images
-            if cached_images is not None
-            else preload_frames_rgb(
-                frames,
-                num_workers=max(int(worker_count), int(num_threads), 1),
-                pin_memory=pin_memory,
-            )
-        )
-        return grain.DataLoader(
-            data_source=_CachedRgbDataSource(bufs, include_index=True),
-            sampler=sampler,
-            worker_count=0,
-            shard_options=eff_shard,
-            read_options=read_opts,
-        )
+    order = _frame_order(len(frames), steps, seed=seed, shuffle=shuffle)[start_step:].tolist()
+    pinned, on_device = pinned_host_sharding(device)
+    if resolve_cache_images(cache_images, estimate_frames_cache_bytes(frames)):
 
-    eff_workers = min(max(int(worker_count), 0), total_items)
-    return grain.DataLoader(
-        data_source=_FrameRgbDataSource(frames, include_index=True),
-        sampler=sampler,
-        worker_count=eff_workers,
-        worker_buffer_size=max(int(worker_buffer_size), 1),
-        shard_options=eff_shard,
-        read_options=read_opts,
+        def load(index: int) -> np.ndarray | Array:
+            image = frames[index].load_rgb()[None]
+            return image if pinned is None else jax.device_put(image, pinned)
+
+        pool = ThreadPoolExecutor(_NUM_THREADS * max(num_workers, 1), "splatax-images")
+        loaded = {index: pool.submit(load, index) for index in dict.fromkeys(order)}
+        try:
+            yield _copied_early(((index, loaded[index].result()) for index in order), on_device)
+        finally:
+            pool.shutdown(cancel_futures=True)
+        return
+    loader = iter(
+        grain.DataLoader(
+            data_source=_FrameRgbDataSource(frames),
+            sampler=_FixedOrder(order),
+            worker_count=min(max(num_workers, 0), len(order)),
+            worker_buffer_size=4,
+            shard_options=grain.sharding.NoSharding(),
+            read_options=grain.ReadOptions(num_threads=_NUM_THREADS, prefetch_buffer_size=12),
+        )
     )
+    loader.start_prefetch()
+    try:
+        yield _copied_early(((index, image[None]) for index, image in loader), on_device)
+    finally:
+        close_dataloader_iterator(loader)
+
+
+def _frame_order(num_frames: int, steps: int, *, seed: int, shuffle: bool) -> np.ndarray:
+    """Frame of each step. The first steps do not depend on ``steps``."""
+    order = np.tile(np.arange(num_frames), (-(-steps // num_frames), 1))
+    if shuffle:
+        order = np.random.default_rng(seed).permuted(order, axis=1)
+    return order.reshape(-1)[:steps]
+
+
+class _FixedOrder:
+    """Sampler that makes a Grain ``DataLoader`` read the frames in this order."""
+
+    def __init__(self, order: list[int]) -> None:
+        self._order = order
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+    def __getitem__(self, index: int) -> grain.RecordMetadata:
+        return grain.RecordMetadata(index=index, record_key=self._order[index])
+
+
+def _copied_early(
+    items: Iterable[tuple[int, np.ndarray | Array]], sharding: jax.sharding.Sharding | None
+) -> Iterator[tuple[int, np.ndarray | Array]]:
+    """The items with their images on the GPU, each copied while the one before is in use.
+
+    XLA starts a copy only after the work that is already queued. Right before the step that needs
+    the image, it would run while the GPU computes nothing.
+    """
+    if sharding is None:
+        yield from items
+        return
+    ahead = None
+    for index, image in items:
+        current, ahead = ahead, (index, jax.device_put(image, sharding))
+        if current is not None:
+            yield current
+    if ahead is not None:
+        yield ahead
 
 
 __all__ = [
@@ -820,12 +790,10 @@ __all__ = [
     "close_dataloader_iterator",
     "estimate_frames_cache_bytes",
     "image_dataset",
-    "make_u8_to_f32_transfer",
     "parse_cache_images_arg",
     "pinned_host_sharding",
-    "prefetch_to_device",
     "preload_frames_rgb",
     "remap_image_bilinear",
     "resolve_cache_images",
-    "training_frame_dataloader",
+    "training_images",
 ]

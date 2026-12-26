@@ -8,6 +8,7 @@ from __future__ import annotations
 import builtins
 import json
 import sys
+import threading
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -401,24 +402,24 @@ def test_loop_passes_on_the_frames_and_closes_the_loader(tmp_path: Path, monkeyp
         num_workers=0,
         cache_images=True,
     )
-    closed, batches = [], []
-    close = _loop.close_dataloader_iterator
-    monkeypatch.setattr(
-        _loop, "close_dataloader_iterator", lambda loader: closed.append(close(loader))
-    )
+    batches = []
+
+    def is_loading() -> bool:
+        return any(t.name.startswith("splatax-images") for t in threading.enumerate())
 
     def train_step(state, batch):
+        assert is_loading()
         batches.append(batch)
         return state.replace(step=state.step + 1), Metrics(jnp.float32(0.1), 4)
 
     monkeypatch.setattr(_loop, "train_step", train_step)
     out_ply = tmp_path / "out.ply"
     train_and_evaluate(frames, points, jnp.full((4, 3), 0.5), config, output_ply=out_ply)
-    assert len(batches) == 2 and len(closed) == 1
+    assert len(batches) == 2 and not is_loading()
     cameras = batches[0].cameras
     assert cameras.model == "fisheye" and cameras.radial_coeffs[0, 0] == jnp.float32(0.1)
     assert batches[0].image_ids.tolist() == batches[0].camera_ids.tolist() == [0]
-    np.testing.assert_allclose(batches[0].target_rgb, 127 / 255, rtol=1e-6)
+    assert batches[0].target_rgb.dtype == jnp.uint8 and jnp.all(batches[0].target_rgb == 127)
     np.testing.assert_array_equal(io.load_ply(out_ply).means, points)
 
     def failing_step(state, batch):
@@ -427,7 +428,7 @@ def test_loop_passes_on_the_frames_and_closes_the_loader(tmp_path: Path, monkeyp
     monkeypatch.setattr(_loop, "train_step", failing_step)
     with pytest.raises(RuntimeError, match="boom"):
         train_and_evaluate(frames, points, points, config)
-    assert len(closed) == 2
+    assert not is_loading()
 
 
 def test_training_with_a_fisheye_camera(tmp_path: Path):

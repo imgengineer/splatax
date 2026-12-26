@@ -87,14 +87,15 @@ EndoNeRF
 Loading Images
 --------------
 
-The loaders combine ``grain.samplers.IndexSampler``, wrapped in :class:`OffsetIndexSampler` for
-arbitrary numbers of steps and exact resumption, with ``grain.DataLoader``. By default
-(``cache_images=False``, ``worker_count=4``), four worker processes decode the images and pass them on
-through shared memory. The workers import the main module again, so a script that uses them needs
-its code under ``if __name__ == "__main__":``. ``cache_images=True`` or ``"auto"`` decodes the images
-once to ``uint8`` arrays in CUDA ``pinned_host`` memory, which takes no GPU memory.
+The images of a training come from :func:`training_images`. Each one is decoded once, by threads and
+in the order of its first use, and stays in the memory of the host as a ``uint8`` array: in CUDA
+``pinned_host`` memory, which takes no GPU memory. Images that would take more than 4 GiB are decoded
+again for each use by four worker processes, which pass them on through shared memory.
 
-.. autofunction:: training_frame_dataloader
+.. autofunction:: training_images
+
+The other loaders combine ``grain.samplers.IndexSampler``, wrapped in :class:`OffsetIndexSampler` for
+arbitrary numbers of steps and exact resumption, with ``grain.DataLoader``.
 
 .. autofunction:: image_dataset
 
@@ -106,10 +107,6 @@ once to ``uint8`` arrays in CUDA ``pinned_host`` memory, which takes no GPU memo
 .. autofunction:: close_dataloader_iterator
 
 .. autofunction:: preload_frames_rgb
-
-.. autofunction:: make_u8_to_f32_transfer
-
-.. autofunction:: prefetch_to_device
 
 .. autofunction:: pinned_host_sharding
 

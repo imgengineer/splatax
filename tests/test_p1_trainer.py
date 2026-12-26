@@ -11,11 +11,11 @@ import inspect
 import math
 import os
 import re
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import grain
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -31,13 +31,12 @@ from splatax.data import (
     ColmapDataset,
     ColmapParser,
     Frame,
-    make_u8_to_f32_transfer,
     parse_cache_images_arg,
     pinned_host_sharding,
-    prefetch_to_device,
     resolve_cache_images,
-    training_frame_dataloader,
+    training_images,
 )
+from splatax.data._loading import _copied_early
 from splatax.densify import DefaultStats, DefaultStrategy, MCMCStrategy, add_noise
 from splatax.nn import apply_ppisp
 from splatax.train import (
@@ -491,70 +490,77 @@ def _make_tiny_frames(
     return frames
 
 
-def test_grain_index_sampler_dataloader_parity_resume_and_cache(tmp_path: Path):
-    """IndexSampler + DataLoader matches raw IndexSampler across w=4 disk, cache=True, and resume."""
-    assert DEFAULT_NUM_WORKERS == 4
-    assert TrainConfig().num_workers == 4
+def test_options_for_the_loading_of_images():
+    assert DEFAULT_NUM_WORKERS == TrainConfig().num_workers == 4
+    assert TrainConfig().cache_images == "auto"
     assert parse_cache_images_arg("true") is True
     assert parse_cache_images_arg("false") is False
     assert parse_cache_images_arg("auto") == "auto"
     assert resolve_cache_images("auto", 1024, auto_max_bytes=2048) is True
     assert resolve_cache_images("auto", 4096, auto_max_bytes=2048) is False
 
+
+def test_training_images(tmp_path: Path):
+    """The images are the same from memory, worker processes and threads, and when resumed."""
     frames = _make_tiny_frames(tmp_path, count=7)
-    steps = 17
-    start_step = 9
-    raw_sampler = grain.samplers.IndexSampler(
-        num_records=len(frames), shuffle=True, seed=123, num_epochs=3
-    )
-    expected_idxs = [int(raw_sampler[i].record_key) for i in range(steps)]
-    u8_to_f32 = make_u8_to_f32_transfer()
 
-    # 1. Default streaming mode (cache_images=False, worker_count=4 multiprocessing)
-    dl_mp = training_frame_dataloader(frames, steps=steps, seed=123, cache_images=False)
-    assert dl_mp._multiprocessing_options.num_workers == 4
-    mp_items = list(dl_mp)
-    assert [idx for idx, _ in mp_items] == expected_idxs
+    def loaded(**options) -> list[tuple[int, np.ndarray]]:
+        with training_images(frames, seed=123, **options) as images:
+            return [(index, np.asarray(image)) for index, image in images]
 
-    # Exact resume parity with worker_count=4
-    dl_mp_res = training_frame_dataloader(
-        frames, steps=steps, start_step=start_step, seed=123, cache_images=False
-    )
-    res_mp_items = list(dl_mp_res)
-    assert [idx for idx, _ in res_mp_items] == expected_idxs[start_step:]
+    expected = loaded(steps=17, cache_images=True)
+    order = [index for index, _ in expected]
+    # Every pass over the frames has another order.
+    assert len(order) == 17 and sorted(order[:7]) == sorted(order[7:14]) == list(range(7))
+    assert order[:7] != order[7:14]
+    for index, image in expected:
+        assert type(index) is int and image.dtype == np.uint8
+        np.testing.assert_array_equal(image, frames[index].load_rgb()[None])
 
-    # 2. Cached Host RAM / pinned_host mode (in-process worker_count=0, zero IPC copy)
-    dl_cache = training_frame_dataloader(
-        frames, steps=steps, seed=123, cache_images=True, pin_memory=True
-    )
-    assert dl_cache._multiprocessing_options.num_workers == 0
-    cache_items = list(dl_cache)
-    assert [idx for idx, _ in cache_items] == expected_idxs
-
-    # Verify pixel & GPU u8->f32 transfer parity between disk mp and pinned_host cached modes
-    for (idx_mp, img_mp), (idx_c, img_c) in zip(mp_items, cache_items, strict=True):
-        assert idx_mp == idx_c
-        np.testing.assert_array_equal(np.asarray(img_mp), np.asarray(img_c))
-        np.testing.assert_allclose(
-            np.asarray(u8_to_f32(img_mp)),
-            np.asarray(u8_to_f32(img_c)),
-            atol=1e-6,
-            rtol=1e-6,
-        )
-
-    # Exact resume parity in cached mode
-    dl_cache_res = training_frame_dataloader(
-        frames, steps=steps, start_step=start_step, seed=123, cache_images="auto"
-    )
-    assert [idx for idx, _ in dl_cache_res] == expected_idxs[start_step:]
+    for start, options in (
+        (0, {"cache_images": False}),
+        (0, {"cache_images": False, "num_workers": 0}),
+        (9, {"cache_images": "auto"}),
+        (9, {"cache_images": False, "num_workers": 2}),
+        (17, {"cache_images": True}),
+    ):
+        got = loaded(steps=17, start_step=start, **options)
+        assert [index for index, _ in got] == order[start:]
+        for (_, image), (_, want) in zip(got, expected[start:], strict=True):
+            np.testing.assert_array_equal(image, want)
+    # A longer training starts with the same images.
+    assert [index for index, _ in loaded(steps=40)][:17] == order
+    assert [index for index, _ in loaded(steps=9, shuffle=False)] == [*range(7), 0, 1]
+    with pytest.raises(ValueError, match="non-empty"), training_images([], steps=1):
+        pass
 
 
-def test_prefetch_to_device_keeps_the_items_and_uploads_one_item_early():
-    """The loop gets the same images in the same order; on a GPU each one is uploaded, and
-    taken from the loader, one item before the loop asks for it."""
-    ahead = 0 if pinned_host_sharding()[1] is None else 1
+def test_training_images_decode_each_frame_once(tmp_path: Path, monkeypatch):
+    frames = _make_tiny_frames(tmp_path, count=5)
+    decoded = []
+    load_rgb = Frame.load_rgb
+
+    def counted(self: Frame) -> np.ndarray:
+        decoded.append(self.image_id)
+        return load_rgb(self)
+
+    monkeypatch.setattr(Frame, "load_rgb", counted)
+    with training_images(frames, steps=50) as images:
+        for _ in images:
+            pass
+    assert sorted(decoded) == list(range(5))
+    # The threads end with the training, also if it stops early.
+    with training_images(frames, steps=50) as images:
+        next(images)
+    assert not any(t.name.startswith("splatax-images") for t in threading.enumerate())
+
+
+def test_images_are_copied_to_the_gpu_one_step_early():
+    """The loop gets the same images in the same order; on a GPU each one is copied, and taken from
+    the loader, one item before the loop asks for it."""
+    sharding = pinned_host_sharding()[1]
+    ahead = 0 if sharding is None else 1
     rng = np.random.default_rng(0)
-    u8_to_f32 = make_u8_to_f32_transfer()
 
     def counted(items, taken):
         for item in items:
@@ -562,19 +568,45 @@ def test_prefetch_to_device_keeps_the_items_and_uploads_one_item_early():
             yield item
 
     for count in (0, 1, 2, 5):
-        items = [(7 * i + 3, rng.integers(0, 256, (4, 6, 3), dtype=np.uint8)) for i in range(count)]
+        images = rng.integers(0, 256, (count, 1, 4, 6, 3), dtype=np.uint8)
+        items = [(7 * i + 3, image) for i, image in enumerate(images)]
         taken: list[int] = []
-        out = prefetch_to_device(counted(items, taken))
+        out = _copied_early(counted(items, taken), sharding)
         for position, (src_index, src_image) in enumerate(items, start=1):
             index, image = next(out)
             assert index == src_index
             assert len(taken) == min(position + ahead, count)
             assert isinstance(image, jax.Array) == bool(ahead)
             np.testing.assert_array_equal(np.asarray(image), src_image)
-            np.testing.assert_array_equal(
-                np.asarray(u8_to_f32(image)), np.asarray(u8_to_f32(src_image))
-            )
         assert next(out, None) is None
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"mask": True},
+        {"resolution_schedule": ((10, 2),)},
+        {"post_processing": "ppisp"},
+        {"tile_bwd_keep_ratio": 0.5},
+    ],
+    ids=["plain", "mask", "resolution", "ppisp", "tiles"],
+)
+def test_training_takes_8_bit_images(options):
+    gaussians, batch = small_scene(60, sh_degree=1)
+    options = dict(options)
+    if options.pop("mask", False):
+        batch = batch._replace(mask=jnp.asarray(np.arange(48 * 40).reshape(1, 40, 48) % 7 > 0))
+    image = jnp.round(255 * batch.target_rgb).astype(jnp.uint8)
+    config = TrainConfig(sh_degree=1, shN_update_every=2, **options)
+    states = []
+    for target in (image, image.astype(jnp.float32) / 255.0):
+        state, losses = run_steps(
+            create_state(gaussians, config), batch._replace(target_rgb=target), range(3)
+        )
+        states.append(state_arrays(state) | {"losses": np.asarray(losses)})
+    for name, x in states[1].items():
+        np.testing.assert_allclose(states[0][name], x, rtol=2e-3, atol=2e-5, err_msg=name)
 
 
 def test_colmap_dataset_preload_images_and_grain_dataloader(tmp_path: Path):

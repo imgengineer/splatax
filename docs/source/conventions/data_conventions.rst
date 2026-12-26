@@ -129,9 +129,9 @@
 数据加载
 --------
 
-数据集的图像由 ``grain.samplers.IndexSampler``\ （外面包一层 :class:`splatax.data.OffsetIndexSampler`，可从任意步继续）和 ``grain.DataLoader`` 提供。:func:`splatax.data.training_frame_dataloader`、``splatax-train`` 与各示例共用这一方式：
+``splatax-train`` 与各示例都通过 :func:`splatax.data.training_images` 读取训练图像：
 
-* **默认流式加载**\ （``cache_images=False``，``worker_count=4``）：4 个工作进程异步解码图像，通过共享内存零拷贝传递，不受 Python GIL 限制，**不在主机内存中缓存图像**，**也不占用显存**。
-* **可选的主机缓存**\ （``cache_images=True`` 或 ``"auto"``）：把图像预先解码为 ``uint8`` 数组，存入 ``pinned_host`` 内存（不占用显存），并在进程内读取（``worker_count=0``）。
+* **留在内存中**\ （默认 ``cache_images="auto"``）：线程把每张图像解码一次，以 ``uint8`` 数组存入 ``pinned_host`` 内存，总计不超过 4 GiB。``cache_images=True`` 不限制大小。图像不占用显存。
+* **流式加载**\ （``cache_images=False``，以及更大的数据集）：4 个工作进程（``num_workers``）在每次使用时重新解码图像，并通过共享内存传递。主机内存不保留图像。
 
-两种方式下，图像都以 ``uint8`` 传到 GPU，在那里转换为 ``float32 / 255``\ （:func:`splatax.data.make_u8_to_f32_transfer`）。训练循环通过 :func:`splatax.data.prefetch_to_device` 读取加载器，它提前一步开始每张图像的拷贝，使拷贝与 GPU 计算上一步同时进行，而不是夹在两步之间。
+两种方式下，图像都以 ``uint8`` 传到 GPU，损失函数直接读取这种格式。每张图像的拷贝提前一步开始，与 GPU 计算上一步同时进行，而不是夹在两步之间。

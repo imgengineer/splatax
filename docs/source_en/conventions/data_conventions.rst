@@ -144,19 +144,16 @@ backend it was compiled with.
 Data Loading
 ------------
 
-The images of a data set come through ``grain.samplers.IndexSampler``, wrapped in
-:class:`splatax.data.OffsetIndexSampler` to continue at any step, and ``grain.DataLoader``.
-:func:`splatax.data.training_frame_dataloader`, ``splatax-train`` and the examples share this:
+``splatax-train`` and the examples take the images of a training from
+:func:`splatax.data.training_images`:
 
-* **Default streaming** (``cache_images=False``, ``worker_count=4``): Decodes images
-  asynchronously across 4 worker processes via zero-copy shared memory, bypassing the
-  Python GIL with **zero Host RAM image cache** and **zero GPU VRAM** spent storing
-  dataset images.
-* **Optional host caching** (``cache_images=True`` or ``"auto"``): Pre-decodes compact
-  ``uint8`` RGB buffers into ``pinned_host`` memory (zero GPU VRAM) and serves them
-  in-process (``worker_count=0``).
+* **In memory** (``cache_images="auto"``, the default): threads decode each image once and keep it as a
+  ``uint8`` array in ``pinned_host`` memory, up to 4 GiB in total. ``cache_images=True`` does so for
+  any size. The images take no GPU memory.
+* **Streaming** (``cache_images=False``, and for larger data sets): four worker processes
+  (``num_workers``) decode each image again whenever it is used, and pass it on through shared
+  memory. The host keeps no images.
 
-In both modes the image reaches the GPU as ``uint8`` and becomes ``float32 / 255`` there
-(:func:`splatax.data.make_u8_to_f32_transfer`). The training loops read the loader through
-:func:`splatax.data.prefetch_to_device`, which issues each image's copy one step early: the
-copy then runs while the GPU computes the previous step instead of between two steps.
+In both modes, the images reach the GPU as ``uint8``, and the loss reads them in this form. The copy
+of an image starts one step early, so that it runs while the GPU computes the step before instead of
+between two steps.

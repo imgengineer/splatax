@@ -85,9 +85,11 @@ EndoNeRF
 图像加载
 --------
 
-加载器由 ``grain.samplers.IndexSampler``\ （外面包一层 :class:`OffsetIndexSampler`，支持任意步数和精确续训）与 ``grain.DataLoader`` 组成。默认设置（``cache_images=False``、``worker_count=4``）下，4 个工作进程解码图像，并通过共享内存传递。工作进程会重新导入主模块，因此使用它们的脚本要把代码放在 ``if __name__ == "__main__":`` 之下。``cache_images=True`` 或 ``"auto"`` 会一次性把图像解码成 ``uint8`` 数组，存放在 CUDA ``pinned_host`` 内存中，不占用显存。
+训练图像由 :func:`training_images` 提供。每张图像只解码一次，由线程按首次使用的顺序解码，之后以 ``uint8`` 数组留在主机内存：存放在 CUDA ``pinned_host`` 内存中，不占用显存。如果全部图像超过 4 GiB，则由 4 个工作进程在每次使用时重新解码，并通过共享内存传递。
 
-.. autofunction:: training_frame_dataloader
+.. autofunction:: training_images
+
+其他加载器由 ``grain.samplers.IndexSampler``\ （外面包一层 :class:`OffsetIndexSampler`，支持任意步数和精确续训）与 ``grain.DataLoader`` 组成。
 
 .. autofunction:: image_dataset
 
@@ -99,10 +101,6 @@ EndoNeRF
 .. autofunction:: close_dataloader_iterator
 
 .. autofunction:: preload_frames_rgb
-
-.. autofunction:: make_u8_to_f32_transfer
-
-.. autofunction:: prefetch_to_device
 
 .. autofunction:: pinned_host_sharding
 

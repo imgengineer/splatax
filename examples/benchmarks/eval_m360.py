@@ -13,6 +13,7 @@ Runs isolated train and eval subprocesses per scene across:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -685,7 +686,7 @@ def run_train(
     *,
     max_steps: int = 30_000,
     seed: int = 42,
-    cache_images: bool | Literal["auto"] = False,
+    cache_images: bool | Literal["auto"] = "auto",
     num_workers: int = 4,
     prefer_png: bool = True,
     shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
@@ -708,13 +709,7 @@ def run_train(
     import jax
 
     from splatax import Gaussians
-    from splatax.data import (
-        ColmapDataset,
-        ColmapParser,
-        close_dataloader_iterator,
-        make_u8_to_f32_transfer,
-        prefetch_to_device,
-    )
+    from splatax.data import ColmapDataset, ColmapParser, training_images
     from splatax.densify import DefaultStrategy, MCMCStrategy
     from splatax.train import Batch, TrainConfig, create_state, train_step
 
@@ -752,18 +747,16 @@ def run_train(
     train_cameras = [f.camera.to_cameras() for f in train_frames]
     h, w = int(train_frames[0].camera.height), int(train_frames[0].camera.width)
 
-    loader = train_ds.to_grain_dataloader(
-        shuffle=True,
-        seed=seed,
-        steps=stop_step or max_steps,
-        cache_images=cache_images,
-        pin_memory=True,
-        worker_count=num_workers,
-        include_metadata=False,
+    resources = contextlib.ExitStack()
+    images = resources.enter_context(
+        training_images(
+            train_frames,
+            steps=stop_step or max_steps,
+            seed=seed,
+            cache_images=cache_images,
+            num_workers=num_workers,
+        )
     )
-    data_iter = iter(loader)
-    data_iter.start_prefetch()
-    u8_to_f32 = make_u8_to_f32_transfer()
     load_s = time.perf_counter() - t_load0
 
     scene_scale = float(parser.scene_scale) * 1.1
@@ -831,10 +824,9 @@ def run_train(
 
     t0 = time.perf_counter()
     paused_s = 0.0
-    completed = False
-    try:
-        for step, (idx, rgb_u8) in enumerate(prefetch_to_device(data_iter)):
-            state, metrics = train_step(state, Batch(train_cameras[idx], u8_to_f32(rgb_u8)))
+    with resources:
+        for step, (idx, image) in enumerate(images):
+            state, metrics = train_step(state, Batch(train_cameras[idx], image))
 
             if step in save_targets:
                 target_step = save_targets[step]
@@ -876,10 +868,6 @@ def run_train(
                     f"loss={float(metrics.loss):.4f}",
                     flush=True,
                 )
-        completed = True
-    finally:
-        if not completed:
-            close_dataloader_iterator(data_iter)
 
     train_stats = {
         "config": config_name,
@@ -1263,14 +1251,14 @@ def main() -> None:
         "--cache-images",
         nargs="?",
         const="true",
-        default="false",
-        help="Cache decoded uint8 images in Host RAM / pinned_host (true/false/auto)",
+        default="auto",
+        help="Keep the decoded images in host memory (true/false; default: auto, up to 4 GiB)",
     )
     ap.add_argument(
         "--num-workers",
         type=int,
         default=4,
-        help="Number of Grain DataLoader worker processes when streaming from disk (default: 4)",
+        help="Number of processes that decode images that do not stay in memory (default: 4)",
     )
     ap.add_argument(
         "--lpips-backend", choices=["pretrained", "auto", "gabor"], default="pretrained"

@@ -53,10 +53,8 @@ from splatax.data import (
     Frame,
     NCoreDataset,
     NCoreParser,
-    close_dataloader_iterator,
-    make_u8_to_f32_transfer,
     parse_cache_images_arg,
-    prefetch_to_device,
+    training_images,
 )
 from splatax.densify import (
     DefaultStats,
@@ -124,7 +122,7 @@ class Config:
     save_ply: bool = False
     log_every: int = 25
     seed: int = 42
-    cache_images: bool | Literal["auto"] = False
+    cache_images: bool | Literal["auto"] = "auto"
     num_workers: int = DEFAULT_NUM_WORKERS
 
 
@@ -134,7 +132,10 @@ class Config:
 
 
 class View(NamedTuple):
-    """A training image ``(1, H, W, 3)``. The loss leaves out pixels where ``mask`` is false."""
+    """A training image ``(1, H, W, 3)`` with values from 0 to 1, or a ``uint8`` image.
+
+    The loss leaves out pixels where ``mask`` is false.
+    """
 
     index: int
     cameras: Cameras
@@ -198,33 +199,26 @@ def colmap_dataset(cfg: Config) -> Dataset:
     )
     has_val = cfg.test_every > 0 and len(parser.image_names) > 1
     trainset = ColmapDataset(parser, split="train" if has_val else "all")
+    frames = trainset.to_frames(load_depths=False)
     views = [
         (f.camera.to_cameras(), None if f.mask is None else jnp.asarray(f.mask[None]))
-        for f in trainset.to_frames(load_depths=False)
+        for f in frames
     ]
 
     def loaded(start: int):
         if start >= cfg.max_steps:
             return
-        loader = iter(
-            trainset.to_grain_dataloader(
-                shuffle=True,
-                seed=cfg.seed,
-                steps=cfg.max_steps,
-                start_step=start,
-                cache_images=cfg.cache_images,
-                worker_count=cfg.num_workers,
-                include_metadata=False,
-            )
-        )
-        loader.start_prefetch()
-        as_float = make_u8_to_f32_transfer()
-        try:
-            for index, rgb in prefetch_to_device(loader):
-                cameras, mask = views[int(index)]
-                yield View(int(index), cameras, as_float(rgb), mask)
-        finally:
-            close_dataloader_iterator(loader)
+        with training_images(
+            frames,
+            steps=cfg.max_steps,
+            seed=cfg.seed,
+            start_step=start,
+            cache_images=cfg.cache_images,
+            num_workers=cfg.num_workers,
+        ) as images:
+            for index, rgb in images:
+                cameras, mask = views[index]
+                yield View(index, cameras, jnp.asarray(rgb), mask)
 
     # Cameras at a single position have no extent.
     extent = float(parser.scene_scale)
@@ -242,7 +236,7 @@ def colmap_dataset(cfg: Config) -> Dataset:
 
 def ncore_dataset(cfg: Config) -> Dataset:
     """The images of an NCore v4 capture in their order."""
-    if cfg.cache_images is not False:
+    if cfg.cache_images is True:
         raise ValueError("cache_images is not supported for data_type='ncore'.")
     parser = NCoreParser(
         meta_json_path=cfg.data_dir,
@@ -361,8 +355,8 @@ def make_train_step(cfg: Config, strategy: DefaultStrategy | MCMCStrategy, scene
             rgb = apply_bilateral_grid(grids, rgb, jnp.asarray(view.index)[None])
             loss = cfg.bilateral_grid_tv_weight * total_variation_loss(grids)
         if view.mask is not None:
-            rgb = jnp.where(view.mask[..., None], rgb, 0.0)
-            target = jnp.where(view.mask[..., None], target, 0.0)
+            rgb = jnp.where(view.mask[..., None], rgb, 0)
+            target = jnp.where(view.mask[..., None], target, 0)
         loss += fused_l1_ssim_loss(rgb, target, ssim_lambda=cfg.ssim_lambda)
         if config.normals:
             # Only alpha is a constant. The gradient also flows through the normals of the depth.
@@ -528,11 +522,13 @@ def run_training(cfg: Config) -> dict[str, float]:
 
             is_last = step + 1 == cfg.max_steps
             if (step + 1) % max(cfg.log_every, 1) == 0 or step == start or is_last:
-                rgb = jnp.clip(metrics.rgb, 0.0, 1.0)
+                rgb, target = jnp.clip(metrics.rgb, 0.0, 1.0), view.rgb
+                if target.dtype == jnp.uint8:
+                    target = target / 255.0
                 result = {
                     "loss": float(metrics.loss),
-                    "psnr": float(psnr(rgb, view.rgb)),
-                    "ssim": float(ssim(rgb, view.rgb)),
+                    "psnr": float(psnr(rgb, target)),
+                    "ssim": float(ssim(rgb, target)),
                 }
                 print(
                     f"Step {step + 1:5d}/{cfg.max_steps} | N={n:7d} | Loss={result['loss']:.4f} | "
@@ -660,14 +656,14 @@ def main() -> None:
         "--cache_images",
         nargs="?",
         const="true",
-        default="false",
-        help="Cache decoded uint8 training images in Host RAM / pinned_host (true/false/auto)",
+        default="auto",
+        help="Keep the decoded images in host memory (true/false; default: auto, up to 4 GiB)",
     )
     parser.add_argument(
         "--num_workers",
         type=int,
         default=DEFAULT_NUM_WORKERS,
-        help="Number of Grain DataLoader worker processes when streaming from disk (default: 4)",
+        help="Number of processes that decode images that do not stay in memory (default: 4)",
     )
     args = parser.parse_args()
     if args.strategy == "mcmc":

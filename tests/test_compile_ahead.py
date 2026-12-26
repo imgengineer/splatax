@@ -24,6 +24,7 @@ from splatax.densify import DefaultStrategy, MCMCStrategy, bucket_capacity
 from splatax.train import TrainConfig, TrainState, _ahead, create_state, train_step
 from splatax.train._pairs import PairBuffer, PairLimits, check_pairs, expected_size
 from splatax.train._state import first_capacity, training_capacity
+from splatax.train._step import StepSpec
 
 _BACKENDS = [
     pytest.param("jax"),
@@ -198,8 +199,14 @@ def test_training_does_not_wait_for_changes_of_the_step(compiled_here, monkeypat
         "splatax.train._train_step.refines_at", lambda config, step: step in (2, 5, 11)
     )
     with _backend_env("jax"):
-        _, _, compiled = _train(create_state(gaussians, config), batch, 15, compiled_here)
-    assert [i for i, names in enumerate(compiled) if names] == [0]
+        state, _, compiled = _train(create_state(gaussians, config), batch, 15, compiled_here)
+    assert not any(compiled[1:]) and state.stats.count.shape == (1,)
+    specs = [key for key in compilation._jobs if isinstance(key, StepSpec)]
+    assert {(spec.has_stats, spec.render.sh_degree) for spec in specs} == {
+        (True, 0),
+        (False, 0),
+        (False, 1),
+    }
 
 
 @pytest.mark.parametrize(

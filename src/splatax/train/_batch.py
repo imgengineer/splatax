@@ -24,7 +24,7 @@ class Batch(NamedTuple):
 
     Attributes:
         cameras: ``C`` cameras.
-        target_rgb: Images with values from 0 to 1, ``(C, H, W, 3)``.
+        target_rgb: Images with values from 0 to 1, or ``uint8`` images, ``(C, H, W, 3)``.
         image_ids: Which training image each one is, ``(C,)``, for ``TrainConfig.pose_opt`` and
             ``TrainConfig.post_processing``. ``None`` stands for image 0.
         camera_ids: Which camera took each image, ``(C,)``, for ``post_processing="ppisp"``.
@@ -106,6 +106,8 @@ def _downsample(rgb: Array, Ks: Array, factor: int) -> tuple[Array, Array]:
     """Average blocks of ``factor`` times ``factor`` pixels, and adapt the intrinsics."""
     cameras, height, width = rgb.shape[0], rgb.shape[1] // factor, rgb.shape[2] // factor
     cropped = rgb[:, : height * factor, : width * factor].astype(jnp.float32)
+    if rgb.dtype == jnp.uint8:
+        cropped = cropped / 255.0
     blocks = cropped.reshape(cameras, height, factor, width, factor, rgb.shape[-1])
     return blocks.mean(axis=(2, 4)), Ks.at[..., :2, :].divide(jnp.float32(factor))
 

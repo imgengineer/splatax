@@ -281,14 +281,14 @@ def main(argv: list[str] | None = None) -> None:
         "--cache-images",
         nargs="?",
         const="true",
-        default="false",
-        help="Cache decoded uint8 training images in Host RAM / pinned_host (true/false/auto)",
+        default="auto",
+        help="Keep the decoded images in host memory (true/false; default: auto, up to 4 GiB)",
     )
     parser.add_argument(
         "--num-workers",
         type=int,
         default=DEFAULT_NUM_WORKERS,
-        help="Number of Grain DataLoader worker processes when streaming from disk (default: 4)",
+        help="Number of processes that decode images that do not stay in memory (default: 4)",
     )
     parser.add_argument("--checkpoint-dir", type=Path, default=None)
     parser.add_argument(

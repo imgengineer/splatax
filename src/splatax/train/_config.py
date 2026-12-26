@@ -218,7 +218,7 @@ class TrainConfig:
     use_bucketing: bool = True
     bucket_min_size: int = 1024
     bucket_step: int | None = None
-    cache_images: bool | Literal["auto"] = False
+    cache_images: bool | Literal["auto"] = "auto"
     num_workers: int = DEFAULT_NUM_WORKERS
     normalize: bool | None = None
 

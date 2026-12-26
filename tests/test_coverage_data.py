@@ -57,7 +57,7 @@ def test_data_helpers_and_simulated_pinned_transfer(tmp_path, monkeypatch):
     assert len(list(sdata.image_dataset([fr], steps=1, cache_images=True, worker_count=0))) == 1
     assert len(list(sdata.image_dataset([fr], steps=1, cache_images=False, worker_count=0))) == 1
 
-    # Simulated GPU sharding branches for pinned_host_sharding / transfer / prefetch / preload.
+    # Simulated GPU sharding branches for pinned_host_sharding and preload.
     monkeypatch.setattr(sdata.jax.sharding, "Mesh", lambda devs, axes: ("mesh", axes))
     monkeypatch.setattr(
         sdata.jax,
@@ -77,17 +77,4 @@ def test_data_helpers_and_simulated_pinned_transfer(tmp_path, monkeypatch):
         sdata, "pinned_host_sharding", lambda dev=None: (cpu_sharding, cpu_sharding)
     )
     monkeypatch.setattr(sdata.jax, "device_put", lambda x, s=None: jnp.asarray(x))
-    monkeypatch.setattr(sdata.jax, "jit", lambda fn, **kw: fn)
-    xfer = sdata.make_u8_to_f32_transfer()
-    assert xfer(np.zeros((2, 2, 3), dtype=np.uint8)).shape == (1, 2, 2, 3)
-    assert (
-        len(
-            list(
-                sdata.prefetch_to_device(
-                    [(0, np.zeros((2, 2, 3), np.uint8)), (1, np.ones((2, 2, 3), np.uint8))]
-                )
-            )
-        )
-        == 2
-    )
     assert len(sdata.preload_frames_rgb([fr], num_workers=1, pin_memory=True)) == 1
