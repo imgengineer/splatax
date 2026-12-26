@@ -13,7 +13,6 @@ import os
 import re
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import jax
@@ -22,7 +21,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from _training import record_compiled_steps, run_steps, small_scene, state_arrays
+from _training import (
+    held_out_frame,
+    record_compiled_steps,
+    run_steps,
+    small_scene,
+    state_arrays,
+)
 from splatax import Cameras, Gaussians, render
 from splatax._src.numerics import _quat_to_rotmat
 from splatax.data import (
@@ -444,9 +449,7 @@ def test_training_and_evaluation_hold_the_model_once(monkeypatch, strategy):
     capacity = 2048
     assert state.params.means.shape[0] == capacity and len(steps) == 2
     camera = ColmapCamera(np.eye(4), 64.0, 64.0, 24.0, 20.0, 48, 40)
-    frame = SimpleNamespace(
-        camera=camera, camera_idx=0, mask=None, load_image=lambda: batch.target_rgb[0]
-    )
+    frame = held_out_frame(camera, batch.target_rgb[0])
     evaluate(state, [frame], lpips_fn=recorded(lambda *_: jnp.float32(0.0)))
     model = 3 * sum(x.nbytes for x in jax.tree.leaves(state.params))  # with both moments
     assert len(live) >= 4 + 10 + 1 and max(live) < 1.2 * model, (live, model)
@@ -913,8 +916,6 @@ def test_evaluation_applies_the_isp_of_the_camera_but_not_of_training_images():
         2: jnp.clip(raw, 0.0, 1.0),  # a camera without training images
     }
     for camera_idx, image in images.items():
-        frame = SimpleNamespace(
-            camera=camera, camera_idx=camera_idx, mask=None, load_image=lambda image=image: image[0]
-        )
+        frame = held_out_frame(camera, image[0], camera_idx)
         metrics = evaluate(state, [frame], lpips_fn=lambda a, b: jnp.float32(0.0))
-        assert metrics["psnr"] > 80.0, camera_idx
+        assert metrics["psnr"] > 55.0, camera_idx  # Only the rounding to 8 bits differs.

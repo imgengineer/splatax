@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from ..data._loading import Frame
+from ..data._loading import Frame, training_images
 from ..metrics import LPIPS, compute_image_metrics
 from ..nn import apply_ppisp
 from ..rendering import render
@@ -23,12 +23,17 @@ from ._state import TrainState, rendered_gaussians
 
 
 @jax.jit
-def _final_image(rgb: Array, isp: tuple[dict[str, Array], Array] | None) -> Array:
-    """Apply the camera's part of the PPISP, if any, to one render and clip it, as in training."""
+def _final_images(
+    rgb: Array, image: Array, isp: tuple[dict[str, Array], Array] | None
+) -> tuple[Array, Array]:
+    """One render and the ``uint8`` image that it is compared with, both from 0 to 1.
+
+    The render goes through the camera's part of the PPISP, if any, as in training.
+    """
     if isp is not None:
         params, camera_ids = isp
         rgb = apply_ppisp(params, rgb, jnp.zeros_like(camera_ids), camera_ids)
-    return jnp.clip(rgb[0], 0.0, 1.0)
+    return jnp.clip(rgb[0], 0.0, 1.0), image[0].astype(jnp.float32) / 255.0
 
 
 def evaluate(
@@ -83,26 +88,28 @@ def evaluate(
 
     totals: dict[str, float] = {}
     render_times: list[float] = []
-    for frame in frames:
-        isp = None
-        if frame.camera_idx < num_cameras:
-            isp = (isp_params, jnp.asarray([frame.camera_idx], dtype=jnp.int32))
-        cameras = frame.camera.to_cameras()
-        start = time.perf_counter()
-        out = render(gaussians, cameras, render_config(config, cameras, sh_degree))
-        jax.block_until_ready(out)
-        render_times.append((time.perf_counter() - start) * 1000.0)
+    # Threads decode the next images meanwhile.
+    with training_images(list(frames), steps=len(frames), shuffle=False, num_workers=0) as images:
+        for index, image in images:
+            frame, isp = frames[index], None
+            if frame.camera_idx < num_cameras:
+                isp = (isp_params, jnp.asarray([frame.camera_idx], dtype=jnp.int32))
+            cameras = frame.camera.to_cameras()
+            start = time.perf_counter()
+            out = render(gaussians, cameras, render_config(config, cameras, sh_degree))
+            jax.block_until_ready(out)
+            render_times.append((time.perf_counter() - start) * 1000.0)
 
-        assert out.rgb is not None
-        pred, target = _final_image(out.rgb, isp), frame.load_image()
-        if frame.mask is not None:  # As in the training loss.
-            mask = jnp.asarray(frame.mask[..., None])
-            pred, target = jnp.where(mask, pred, 0), jnp.where(mask, target, 0)
-        metrics = compute_image_metrics(
-            pred, target, color_correct=color_correct, lpips_fn=lpips_fn
-        )
-        for name, value in metrics.items():
-            totals[name] = totals.get(name, 0.0) + value
+            assert out.rgb is not None
+            pred, target = _final_images(out.rgb, image, isp)
+            if frame.mask is not None:  # As in the training loss.
+                mask = jnp.asarray(frame.mask[..., None])
+                pred, target = jnp.where(mask, pred, 0), jnp.where(mask, target, 0)
+            metrics = compute_image_metrics(
+                pred, target, color_correct=color_correct, lpips_fn=lpips_fn
+            )
+            for name, value in metrics.items():
+                totals[name] = totals.get(name, 0.0) + value
 
     means = {name: total / len(frames) for name, total in totals.items()}
     return {

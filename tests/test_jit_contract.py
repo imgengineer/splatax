@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import dataclasses
 import warnings
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from _training import held_out_frame
 from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, inference, render
 from splatax._src.backend import cute_available, pallas_available
 from splatax._src.ops.intersection import intersect_tiles
@@ -362,9 +362,9 @@ def test_evaluation_retries_truncated_views(monkeypatch, method):
     state = _huge_state(40, method=method)
     camera = ColmapCamera(np.eye(4, dtype=np.float32), FOCAL, FOCAL, W / 2, H / 2, W, H)
     image = render(state.gaussians, camera.to_cameras(), RenderConfig(method=method)).rgb[0]
-    frame = SimpleNamespace(camera=camera, camera_idx=0, mask=None, load_image=lambda: image)
+    frame = held_out_frame(camera, image)
     scores = evaluate(state, [frame, frame], lpips_fn=lambda x, y: jnp.mean(jnp.abs(x - y)))
-    assert scores["psnr"] > 90
+    assert scores["psnr"] > 55  # Only the rounding to 8 bits differs.
 
 
 def _train_twice_expecting_one_overflow_warning(state: TrainState) -> None:

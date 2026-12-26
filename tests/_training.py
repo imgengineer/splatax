@@ -6,15 +6,18 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from types import SimpleNamespace
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax import Array
 
 from splatax import Cameras, Gaussians
 from splatax._src import compilation
+from splatax.data import ColmapCamera
 from splatax.densify import unpad
 from splatax.train import Batch, TrainState, _step, _train_step, train_step
 from splatax.train._state import up_to_date
@@ -52,6 +55,12 @@ def small_scene(
     cameras = Cameras(jnp.eye(4)[None], jnp.array([K], dtype=jnp.float32), width, height)
     image = rng.uniform(size=(1, height, width, 3))
     return gaussians, Batch(cameras, jnp.asarray(image, dtype=jnp.float32))
+
+
+def held_out_frame(camera: ColmapCamera, image: Array, camera_idx: int = 0) -> Any:
+    """A frame for ``evaluate`` whose 8-bit image is ``image``, ``(H, W, 3)``, without a file."""
+    pixels = np.rint(255 * np.clip(np.asarray(image), 0, 1)).astype(np.uint8)
+    return SimpleNamespace(camera=camera, camera_idx=camera_idx, mask=None, load_rgb=lambda: pixels)
 
 
 def run_steps(
