@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env
-from _training import small_scene, state_arrays
+from _training import finish_compilations, small_scene, state_arrays
 from splatax._src import compilation
 from splatax._src.compilation import compile_soon, jit, shapes, zeros
 from splatax.densify import DefaultStrategy, MCMCStrategy, bucket_capacity
@@ -54,8 +54,8 @@ def no_earlier_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _wait_for_other_threads() -> None:
-    for job in list(compilation._jobs.values()):
-        job.result()
+    finish_compilations()
+    assert not [job for job in compilation._jobs.values() if job.exception() is not None]
 
 
 def test_functions_find_the_programs_of_other_threads(compiled_here):

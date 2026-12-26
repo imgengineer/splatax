@@ -14,10 +14,17 @@ import numpy as np
 import pytest
 
 from splatax import Cameras, Gaussians
+from splatax._src import compilation
 from splatax.densify import unpad
 from splatax.train import Batch, TrainState, _step, _train_step, train_step
 from splatax.train._state import up_to_date
 from splatax.train._step import StepSpec
+
+
+def finish_compilations() -> None:
+    """Wait for the threads that compile ahead. They use the back end of the moment."""
+    for job in list(compilation._jobs.values()):
+        job.exception()
 
 
 def small_scene(

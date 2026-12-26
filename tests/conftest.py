@@ -13,6 +13,15 @@ import pytest
 os.environ.setdefault("SPLATAX_COMPILATION_CACHE", "0")
 
 
+@pytest.fixture(autouse=True)
+def compilations_end_with_the_test(monkeypatch):
+    """Before ``monkeypatch`` restores the environment variable that selects the back end."""
+    yield
+    from _training import finish_compilations
+
+    finish_compilations()
+
+
 @pytest.fixture
 def no_other_threads(monkeypatch):
     """Training on a GPU without other threads that compile, as on the CPU."""

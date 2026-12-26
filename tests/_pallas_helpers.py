@@ -13,7 +13,7 @@ from collections.abc import Iterable
 import jax.numpy as jnp
 import numpy as np
 
-from _training import run_steps, state_arrays
+from _training import finish_compilations, run_steps, state_arrays
 from splatax import Gaussians
 from splatax.train import Batch, TrainConfig, create_state
 
@@ -28,6 +28,7 @@ def _backend_env(value: str | None):
     try:
         yield
     finally:
+        finish_compilations()
         if old is None:
             os.environ.pop("SPLATAX_BACKEND", None)
         else:
