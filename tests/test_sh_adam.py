@@ -180,7 +180,12 @@ def test_waiting_updates_belong_to_the_model(tmp_path: Path):
     """``TrainState.gaussians`` and checkpoints include them, and leave the state as it is."""
     gaussians, batch = small_scene(40, sh_degree=2)
     config = TrainConfig(
-        sh_degree=2, sh_degree_interval=5, shN_lr=0.01, shN_update_every=4, bucket_min_size=64
+        sh_degree=2,
+        sh_degree_interval=5,
+        shN_lr=0.01,
+        shN_moments="float32",
+        shN_update_every=4,
+        bucket_min_size=64,
     )
     state = _state_with_waiting_updates(gaussians, config)
     waiting = state.pending
@@ -235,6 +240,9 @@ def _states(config: TrainConfig) -> tuple[TrainState, TrainState]:
     gaussians, _ = small_scene(60, sh_degree=2)
     gaussians = gaussians.replace(shN=0.1 * jax.random.normal(jax.random.key(0), (60, 8, 3)))
     config = dataclasses.replace(config, sh_degree=2, means_lr=0.0, shN_lr=0.0, bucket_min_size=64)
+    if config.shN_moments == "bfloat16":
+        # The moments would be rounded more often if they do not wait.
+        config = dataclasses.replace(config, shN_moments="float32")
     single, merged = (
         create_state(gaussians, dataclasses.replace(config, shN_update_every=k)) for k in (1, 5)
     )

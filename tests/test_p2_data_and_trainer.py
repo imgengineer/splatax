@@ -812,10 +812,9 @@ def test_checkpoint_restores_every_array(tmp_path: Path, shN_moments):
 @pytest.mark.parametrize("before", ["float32", "bfloat16_row", "rmsprop_row"])
 def test_checkpoint_converts_the_moments(tmp_path: Path, before, after):
     gaussians, batch = small_scene(12)
-    # Two steps with degree 1 and none with degree 2.
-    config = TrainConfig(sh_degree=2, sh_degree_interval=1, shN_moments=before)
-    state, _ = run_steps(create_state(gaussians, config), batch, (0, 1, 1))
-    assert state.step == 2
+    # Two steps with degree 0, two with degree 1, and none with degree 2.
+    config = TrainConfig(sh_degree=2, sh_degree_interval=2, shN_moments=before)
+    state, _ = run_steps(create_state(gaussians, config), batch, range(4))
     other = create_state(gaussians, dataclasses.replace(config, shN_moments=after))
     resumed = load_checkpoint(save_checkpoint(tmp_path / "ckpt", state), other)
     old, new = (

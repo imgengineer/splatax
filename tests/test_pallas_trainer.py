@@ -104,6 +104,28 @@ def test_geometry_losses_and_learned_poses_agree(pose_opt, depth):
 @pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas
+@pytest.mark.parametrize("storage", ["float32", "bfloat16", "bfloat16_row", "rmsprop_row"])
+def test_learned_poses_with_every_storage_of_the_moments(storage):
+    """These steps update the parameters after the backward pass. The kernel for that only knows
+    float32, and leaves ``shN`` to JAX otherwise."""
+    gaussians, batch = small_scene(96, seed=203, sh_degree=2, size=(80, 64), focal=120.0)
+    config = TrainConfig(
+        sh_degree=2,
+        sh_degree_interval=1,
+        shN_moments=storage,
+        pose_opt=True,
+        pose_opt_lr=1e-3,
+        use_bucketing=False,
+    )
+    results = {b: _train_on(b, gaussians, batch, config, range(3)) for b in _BACKENDS}
+    assert np.any(results["jax"][1]["params.shN"] != np.asarray(gaussians.shN))
+    _assert_training_close(results["jax"], results["cute"], rel_tol=1e-3)
+    _assert_training_close(results["jax"], results["pallas"], rel_tol=1e-3)
+
+
+@pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_trainer_multistep_mcmc():
     """The back ends agree without the noise of MCMC, and the kernels also with it."""
     gaussians, batch = small_scene(96, seed=202, sh_degree=3, size=(80, 64), focal=120.0)

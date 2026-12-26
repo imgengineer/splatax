@@ -88,7 +88,7 @@ class TrainConfig:
         quats_lr: Learning rate of the quaternions.
         sh0_lr: Learning rate of the SH coefficients of degree 0.
         shN_lr: Learning rate of the SH coefficients of higher degrees, ``shN``.
-        shN_moments: Storage of the Adam moments of ``shN``: ``"float32"``, ``"bfloat16"``,
+        shN_moments: Storage of the Adam moments of ``shN``: ``"bfloat16"``, ``"float32"``,
             ``"bfloat16_row"`` (bfloat16 first moments and one second moment per Gaussian) or
             ``"rmsprop_row"`` (only the second moment per Gaussian).
         shN_update_every: Number of steps after which the GPU back ends update ``shN``, from 1 to
@@ -178,7 +178,7 @@ class TrainConfig:
     quats_lr: float = 1e-3
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
-    shN_moments: MomentStorage = "float32"
+    shN_moments: MomentStorage = "bfloat16"
     shN_update_every: int = 10
     shn_active_ratio: float = 1.0
     shn_active_start_iter: int = 15_000

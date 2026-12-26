@@ -689,7 +689,7 @@ def run_train(
     cache_images: bool | Literal["auto"] = "auto",
     num_workers: int = 4,
     prefer_png: bool = True,
-    shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
+    shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "bfloat16",
     shN_update_every: int = 10,
     shn_active_ratio: float = 1.0,
     shn_active_start_iter: int = 15_000,
@@ -1269,8 +1269,8 @@ def main() -> None:
         "--shN-moment-dtype",
         dest="shN_moment_dtype",
         choices=["float32", "bfloat16", "bfloat16_row", "rmsprop_row"],
-        default="float32",
-        help="shN SelectiveAdam moment storage mode (default: float32)",
+        default="bfloat16",
+        help="shN SelectiveAdam moment storage mode (default: bfloat16)",
     )
     ap.add_argument(
         "--shN-update-every",

@@ -586,29 +586,28 @@ def _optimized(
     """New parameters and moments of the visible Gaussians."""
     # The regularization also moves the Gaussians that no camera sees.
     is_dense = {"scales": spec.loss.scale_reg > 0, "opacities": spec.loss.opacity_reg > 0}
-    if spec.backend != "jax" and spec.shN_moments == "float32" and not any(is_dense.values()):
+    new: tuple[_Params, _Params, _Params] = ({}, {}, {})
+    names = list(NAMES)
+    if spec.backend != "jax" and not any(is_dense.values()):
         if spec.backend == "cute":
             from .._src.cute.selective_adam import selective_adam_fused6_cute as fused_adam
         else:
             from .._src.pallas.selective_adam import selective_adam_fused6_pallas as fused_adam
 
-        new_params, new_avgs, new_avg_sqs = fused_adam(
-            _in_order(state.params),
-            _in_order(grads),
-            _in_order(state.exp_avgs),
-            _in_order(state.exp_avg_sqs),
-            is_visible,
-            inputs.learning_rates,
-            B1,
-            B2,
-            EPS,
+        groups, names = [state.params, grads, state.exp_avgs, state.exp_avg_sqs], []
+        if spec.shN_moments != "float32":
+            # The kernel does not know this storage, and only updates the other parameters.
+            empty = jnp.zeros((spec.capacity, 0, 3), dtype=jnp.float32)
+            groups, names = [group | {"shN": empty} for group in groups], ["shN"]
+        params, gradients, avgs, avg_sqs = map(_in_order, groups)
+        updated = fused_adam(
+            params, gradients, avgs, avg_sqs, is_visible, inputs.learning_rates, B1, B2, EPS
         )
-        return _named(new_params), _named(new_avgs), _named(new_avg_sqs)
+        new = _named(updated[0]), _named(updated[1]), _named(updated[2])
 
-    params, exp_avgs, exp_avg_sqs = {}, {}, {}
-    for i, name in enumerate(NAMES):
+    for name in names:
         rows = is_active if is_dense.get(name) else is_visible
-        rate = inputs.learning_rates[i]
+        rate = inputs.learning_rates[NAMES.index(name)]
         param, grad = state.params[name], grads[name]
         m, v = state.exp_avgs[name], state.exp_avg_sqs[name]
         if name == "shN" and spec.shN_moments in ("bfloat16_row", "rmsprop_row"):
@@ -624,5 +623,6 @@ def _optimized(
                 assert inputs.rounding_seed is not None
                 v32 = _f32_to_bf16_sr(v32, inputs.rounding_seed)
             m, v = m32.astype(m.dtype), v32
-        params[name], exp_avgs[name], exp_avg_sqs[name] = param, m, v
-    return params, exp_avgs, exp_avg_sqs
+        for group, x in zip(new, (param, m, v), strict=True):
+            group[name] = x
+    return new

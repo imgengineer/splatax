@@ -82,9 +82,10 @@ def _train_on(
 
 
 def _assert_training_close(
-    ref, cand, rel_tol: float = 5e-5, loss_tol: float = 1e-5, shN_tol: float = 3e-3
+    ref, cand, rel_tol: float = 5e-5, loss_tol: float = 1e-5, shN_tol: float = 5e-3
 ):
-    """The kernels keep the gradients of the colors for ``shN`` only with the 8 bits of bfloat16."""
+    """The kernels keep the gradients of the colors for ``shN`` only with the 8 bits of bfloat16,
+    and the moments of ``shN`` have no more."""
     (ref_losses, ref_arrays), (losses, arrays) = ref, cand
     np.testing.assert_allclose(losses, ref_losses, rtol=0.0, atol=loss_tol)
     assert arrays.keys() == ref_arrays.keys()

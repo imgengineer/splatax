@@ -153,10 +153,10 @@ def main(argv: list[str] | None = None) -> None:
         "--shN-moment-dtype",
         dest="shN_moment_dtype",
         choices=("float32", "bfloat16", "bfloat16_row", "rmsprop_row"),
-        default="float32",
+        default="bfloat16",
         help=(
-            "Storage of the Adam moments of the higher-order SH (shN): float32 (default), "
-            "bfloat16 (BF16 m + stochastic-rounded BF16 v), bfloat16_row "
+            "Storage of the Adam moments of the higher-order SH (shN): bfloat16 (default, BF16 m + "
+            "stochastic-rounded BF16 v), float32, bfloat16_row "
             "(BF16 m + per-Gaussian FP32 scalar v), or rmsprop_row "
             "(drop m, keep per-Gaussian FP32 scalar v and skip zero-grad shN updates)."
         ),
