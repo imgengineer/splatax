@@ -48,7 +48,6 @@ _RADIUS = 5
 _TAPS = 2 * _RADIUS + 1  # 11
 _TILE_W = 32
 _STEP_H = 16  # Steady-state vertical step (26-row rings = 47.2 KB <= 48 KB -> 2 CTAs/SM)
-_MAX_TILE_H = 112  # 7 * 16 rows -> 328 CTAs on 840x1297 (fits in 1 wave at 2 CTAs/SM on 170 SMs!)
 _RING_H = _STEP_H + 2 * _RADIUS  # 26
 _STAT_W = _TILE_W + 2 * _RADIUS  # 42
 _IMAGE_W = _STAT_W + 2 * _RADIUS  # 52
@@ -120,6 +119,21 @@ def _fixed_order_sum_pallas(vals_1d: Array) -> Array:
     )(vals_1d)
 
 
+def _tile_height(height: int, num_columns: int) -> int:
+    """Height of the tiles, a multiple of 16, with which the kernel should end first.
+
+    The shared memory of an SM has room for two blocks, so the tiles run in waves of twice the
+    number of SMs. The rows above a tile take about as long as 32 rows more.
+    """
+    wave = 2 * int(getattr(jax.devices()[0], "core_count", 0) or 128)
+    steps = cdiv(height, _STEP_H)
+
+    def duration(n: int) -> int:
+        return cdiv(num_columns * cdiv(steps, n), wave) * (n + 2)
+
+    return _STEP_H * min(range(1, steps + 1), key=duration)
+
+
 def _single_pass_fused_loss_pallas(
     pred_1d: Array,
     tgt_1d: Array,
@@ -130,14 +144,14 @@ def _single_pass_fused_loss_pallas(
 ) -> tuple[Array, Array]:
     """Single-pass 256-thread multi-output sliding-register streaming L1+SSIM loss & grad.
 
-    Streams ``32 x tile_h`` (up to ``32 x 112``) vertical strips in 16-row blocks through
-    26-row SMEM ring buffers (47.2 KB <= 48 KB -> 2 CTAs/SM, single wave on 170 SMs) while
-    preserving multi-output sliding-register reuse across all four 11-tap stages (3x / 4x / 2x / 2x),
-    cutting vertical halo redundancy by ~38% without increasing SMEM LDS pressure.
+    Streams ``32 x tile_h`` vertical strips in 16-row blocks through 26-row SMEM ring buffers
+    (47.2 KB <= 48 KB -> 2 CTAs/SM) while preserving multi-output sliding-register reuse across
+    all four 11-tap stages (3x / 4x / 2x / 2x), cutting vertical halo redundancy without
+    increasing SMEM LDS pressure.
     """
-    tile_h = min(_MAX_TILE_H, max(_STEP_H, cdiv(height, _STEP_H) * _STEP_H))
-    n_blocks = tile_h // _STEP_H
     gx_tiles = cdiv(width, _TILE_W)
+    tile_h = _tile_height(height, gx_tiles)
+    n_blocks = tile_h // _STEP_H
     gy_tiles = cdiv(height, tile_h)
 
     # Single packed 47.2 KB SMEM workspace (47,200 B <= 49,152 B -> 2 CTAs/SM on 100 KB SMEM):

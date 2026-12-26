@@ -328,3 +328,19 @@ def test_pallas_fused_loss_shapes_and_uint8(monkeypatch):
             np.testing.assert_allclose(float(lp), float(lj), atol=1e-5, rtol=1e-5)
             np.testing.assert_allclose(np.asarray(gp), np.asarray(gc), atol=1e-5, rtol=1e-5)
             np.testing.assert_allclose(np.asarray(gp), np.asarray(gj), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_pallas_fused_loss_does_not_depend_on_the_tiles(monkeypatch):
+    from splatax._src.pallas import fused_loss
+
+    rng = np.random.default_rng(703)
+    pred = jnp.asarray(rng.uniform(size=(250, 100, 3)), dtype=jnp.float32)
+    target = jnp.asarray(rng.integers(0, 256, size=(250, 100, 3)), dtype=jnp.uint8)
+    loss, grad = fused_loss.fused_loss_and_grad_pallas(pred, target)
+    for tile_height in (16, 48, 112, 256):
+        monkeypatch.setattr(fused_loss, "_tile_height", lambda *_, size=tile_height: size)
+        other_loss, other_grad = fused_loss.fused_loss_and_grad_pallas(pred, target)
+        np.testing.assert_allclose(other_loss, loss, rtol=1e-6)
+        np.testing.assert_array_equal(other_grad, grad)
