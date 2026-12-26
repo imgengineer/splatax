@@ -274,8 +274,8 @@ def test_settings_in_checkpoints():
 @pytest.mark.parametrize("method", ["3dgs", "2dgs"])
 def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, has_aux):
     """With stand-ins for the renderer and the kernels, so that it runs without a GPU."""
-    names = ("means", "scales", "quats", "opacities", "sh0", "shN")
-    weights = dict(zip(names, (1.0, 2.0, 3.0, 4.0, 5.0, 6.0), strict=True))
+    names = ("means", "scales", "quats", "opacities", "sh0")
+    weights = dict(zip(names, (1.0, 2.0, 3.0, 4.0, 5.0), strict=True))
     activated = []
 
     def activate(scales, opacities):
@@ -286,7 +286,10 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
         assert options["fuse_stats"] and options["need_radii_stat"] and options["is_bucketed"]
         assert (options["scales_act"] is None) == (options["opacities_act"] is None) != has_aux
         params = tuple(p - lrs[i] * g for i, (p, g) in enumerate(zip(params, grads, strict=True)))
-        return params, m, v, grad2d + 1.0, count + n_active, radii_stat + options["inv_max_wh"]
+        color_grads, visible, slot = options["pending"]
+        pending = color_grads.at[slot].set(grads[4][:, 0]), visible.at[slot].set(3)
+        radii_stat = radii_stat + options["inv_max_wh"]
+        return params, m, v, grad2d + 1.0, count + n_active, radii_stat, pending
 
     kernels = types.ModuleType("stand-in")
     kernels.prep_scales_opacities_pallas = activate
@@ -303,7 +306,6 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
             gaussians.quats,
             gaussians.opacities,
             gaussians.sh0,
-            gaussians.shN,
         )
         total = sum(w * jnp.sum(x) for w, x in zip(weights.values(), arrays, strict=True))
         return Rendered(
@@ -330,22 +332,26 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
         has_radii=True,
         dynamic_sh_degree=True,
     )
-    shapes = ((2, 3), (2, 3), (2, 4), (2,), (2, 1, 3), (2, 3, 3))
+    shapes = ((2, 3), (2, 3), (2, 4), (2,), (2, 1, 3))
 
     def zeros():
-        return {name: jnp.zeros(shape) for name, shape in zip(names, shapes, strict=True)}
+        arrays = {name: jnp.zeros(shape) for name, shape in zip(names, shapes, strict=True)}
+        return arrays | {"shN": jnp.zeros((2, 3, 3))}
 
-    cameras = Cameras(jnp.eye(4)[None], jnp.eye(3)[None], 16, 16)
+    pending = jnp.zeros((4, 2, 3), jnp.bfloat16), jnp.zeros((4, 1), jnp.int32), jnp.zeros((4, 3))
+    viewmats = jnp.eye(4).at[:3, 3].set(jnp.asarray([1.0, 2.0, 3.0]))[None]
+    cameras = Cameras(viewmats, jnp.eye(3)[None], 16, 16)
     rates = np.array([1.0, 0.5, 2.0, 0.25, 4.0, 8.0], dtype=np.float32)
     values = dict.fromkeys(StepInputs._fields) | {
         "learning_rates": rates,
         "num_gaussians": jnp.int32(2),
+        "slot": jnp.int32(1),
         "sh_degree": jnp.int32(0),
         "aux": AuxState(),
         "record": empty_record(jax.devices()[0]),
     }
     out = _step.compiled_step.__wrapped__(spec)(
-        StepState(zeros(), zeros(), zeros(), *(jnp.zeros(2) for _ in range(3))),
+        StepState(zeros(), zeros(), zeros(), pending, *(jnp.zeros(2) for _ in range(3))),
         Batch(cameras, jnp.zeros((1, 16, 16, 3))),
         StepInputs(**values),
     )
@@ -355,10 +361,15 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
     assert out.state.radii.tolist() == [1 / 16, 1 / 16]
     steps = [
         -np.unique(out.state.params[name]) / (rate * weights[name])
-        for name, rate in zip(names, rates, strict=True)
+        for name, rate in zip(names, rates, strict=False)
     ]
     np.testing.assert_allclose(np.concatenate(steps), steps[0][0], rtol=1e-5)
     assert steps[0][0] > 0.0
+    # The higher coefficients wait for a later step.
+    color_grads, visible, offsets = out.state.pending
+    np.testing.assert_allclose(color_grads[1], weights["sh0"] * steps[0][0], rtol=2**-8)
+    assert visible[:, 0].tolist() == [0, 3, 0, 0] and offsets[1].tolist() == [1.0, 2.0, 3.0]
+    assert not jnp.any(out.state.params["shN"])
 
 
 def _fisheye_frame(tmp_path: Path) -> Frame:

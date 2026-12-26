@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
 from collections.abc import Iterable
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -72,24 +72,22 @@ def _train_on(
     batch: Batch,
     config: TrainConfig,
     steps: Iterable[int],
-    shN_moments: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[list[float], dict[str, np.ndarray]]:
-    """Losses, and the arrays of ``state_arrays`` after the steps."""
+    """Losses, and the arrays of ``state_arrays`` after the steps, which do not defer updates."""
+    config = dataclasses.replace(config, shN_update_every=1)
     with _backend_env(backend):
-        state = create_state(gaussians, config)
-        if shN_moments is not None:
-            first, second = (jnp.array(x) for x in shN_moments)  # The step overwrites the copies.
-            state = state.replace(
-                exp_avg=state.exp_avg.replace(shN=first),
-                exp_avg_sq=state.exp_avg_sq.replace(shN=second),
-            )
-        state, losses = run_steps(state, batch, steps)
+        state, losses = run_steps(create_state(gaussians, config), batch, steps)
     return losses, state_arrays(state)
 
 
-def _assert_training_close(ref, cand, rel_tol: float = 5e-5, loss_tol: float = 1e-5):
+def _assert_training_close(
+    ref, cand, rel_tol: float = 5e-5, loss_tol: float = 1e-5, shN_tol: float = 3e-3
+):
+    """The kernels keep the gradients of the colors for ``shN`` only with the 8 bits of bfloat16."""
     (ref_losses, ref_arrays), (losses, arrays) = ref, cand
     np.testing.assert_allclose(losses, ref_losses, rtol=0.0, atol=loss_tol)
     assert arrays.keys() == ref_arrays.keys()
     for name, x in arrays.items():
-        assert _rel_l2(x, ref_arrays[name]) < rel_tol, name
+        tol = shN_tol if name.endswith("shN") else rel_tol
+        error = _rel_l2(x, ref_arrays[name])
+        assert error < tol, f"{name}: {error}"

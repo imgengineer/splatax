@@ -16,6 +16,7 @@ import pytest
 from splatax import Cameras, Gaussians
 from splatax.densify import unpad
 from splatax.train import Batch, TrainState, _step, _train_step, train_step
+from splatax.train._state import up_to_date
 from splatax.train._step import StepSpec
 
 
@@ -60,8 +61,9 @@ def run_steps(
 def state_arrays(state: TrainState) -> dict[str, np.ndarray]:
     """Parameters, moments, statistics and extras as NumPy arrays without the padding.
 
-    Their names are such as ``"params.means"``.
+    Their names are such as ``"params.means"``. They include the updates that wait in the state.
     """
+    state = up_to_date(state)
     names = ("params", "exp_avg", "exp_avg_sq", "stats", "extras")
     trees = {name: getattr(state, name) for name in names}
     leaves = jax.tree_util.tree_leaves_with_path(unpad(trees, state.num_gaussians))

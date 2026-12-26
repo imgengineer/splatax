@@ -22,6 +22,7 @@ from ..densify import DefaultStrategy
 from ..densify._padding import resized
 from ._config import TrainConfig
 from ._pairs import PairBuffer, empty_record
+from ._pending import PendingUpdates
 from ._state import (
     AuxState,
     TrainState,
@@ -32,6 +33,7 @@ from ._state import (
     place_state,
     to_dict,
     training_capacity,
+    up_to_date,
     uses_radii,
     uses_stats,
 )
@@ -54,6 +56,7 @@ def save_checkpoint(path: str | Path, state: TrainState, *, overwrite: bool = Tr
     """
     directory = Path(path).absolute()
     _check_checkpoint_target(directory, overwrite)
+    state = up_to_date(state)
     config, step, n = state.config, int(state.step), int(state.num_gaussians)
 
     def unpadded(arrays: Mapping[str, Any]) -> dict[str, np.ndarray]:
@@ -199,6 +202,7 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
             params=params,
             exp_avg=moments[0],
             exp_avg_sq=moments[1],
+            pending=PendingUpdates(),
             stats=stats,
             key=key,
             aux=_restored_aux(state, aux),

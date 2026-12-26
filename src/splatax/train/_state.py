@@ -24,6 +24,7 @@ from ..nn import PPISP, BilateralGrid, PoseCorrection
 from ..optim._selective_adam import MomentStorage, moment_specs
 from ._config import TrainConfig
 from ._pairs import PairBuffer, empty_record
+from ._pending import PendingUpdates, apply_updates
 
 
 class AuxState(NamedTuple):
@@ -58,6 +59,8 @@ class TrainState(struct.PyTreeNode):
         params: Trained parameters, padded.
         exp_avg: First moments of Adam, padded.
         exp_avg_sq: Second moments of Adam, padded.
+        pending: Gradients of the last steps that are missing in ``shN`` and its moments, see
+            ``TrainConfig.shN_update_every``. :attr:`gaussians` includes them.
         stats: Statistics of :class:`~splatax.densify.DefaultStrategy`, padded. Arrays that are not
             in use have one element.
         key: Random key of the strategy.
@@ -79,6 +82,7 @@ class TrainState(struct.PyTreeNode):
     params: Gaussians
     exp_avg: Gaussians
     exp_avg_sq: Gaussians
+    pending: PendingUpdates
     stats: DefaultStats
     key: Array
     aux: AuxState
@@ -125,8 +129,35 @@ def array_device(x: Array) -> jax.Device:
     return next(iter(x.devices()))
 
 
+def up_to_date(state: TrainState, *, donate: bool = False) -> TrainState:
+    """``state`` after the updates of ``shN`` that wait in ``state.pending``.
+
+    With ``donate``, the new state takes over the memory of the old one.
+    """
+    if state.pending.num_steps == 0:
+        return state
+    params, exp_avgs, exp_avg_sqs = map(to_dict, (state.params, state.exp_avg, state.exp_avg_sq))
+    apply_updates(
+        state.pending,
+        state.config,
+        state.step,
+        params,
+        exp_avgs,
+        exp_avg_sqs,
+        state.shn_threshold,
+        donate=donate,
+    )
+    return state.replace(
+        params=from_dict(params),
+        exp_avg=from_dict(exp_avgs),
+        exp_avg_sq=from_dict(exp_avg_sqs),
+        pending=state.pending._replace(num_steps=0) if donate else PendingUpdates(),
+    )
+
+
 def rendered_gaussians(state: TrainState) -> Gaussians:
-    """``state.params`` without the rows of ``shN`` that ``shn_active_ratio`` leaves out."""
+    """The parameters without the rows of ``shN`` that ``shn_active_ratio`` leaves out."""
+    state = up_to_date(state)
     params = state.params
     if state.shn_threshold >= 0.0:
         assert state.exp_avg_sq.shN is not None
@@ -278,6 +309,7 @@ def create_state(
             params=params,
             exp_avg=moments[0],
             exp_avg_sq=moments[1],
+            pending=PendingUpdates(),
             stats=empty_stats(config, 0, capacity, device, n),
             # The default seed (42) gives key(0).
             key=jax.random.key(config.seed ^ 42),

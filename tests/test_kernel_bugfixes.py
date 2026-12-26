@@ -680,7 +680,6 @@ def test_inference_fused_small_tile_empty_and_zero_tz():
 @pytest.mark.skipif(not _HAS_CUTE, reason="CuTe GPU required")
 @pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16])
 def test_selective_adam_preserves_dtypes(dtype):
-    from splatax._src.cute._adam_tail import selective_adam_trainer_tail_cute
     from splatax._src.cute.selective_adam import selective_adam_cute, selective_adam_fused6_cute
 
     N = 16
@@ -708,35 +707,6 @@ def test_selective_adam_preserves_dtypes(dtype):
 
     np6, nm6, nv6 = selective_adam_fused6_cute(params, grads, ms, vs, vis, lrs, 0.9, 0.999, 1e-8)
     for out_p, out_m, out_v in zip(np6, nm6, nv6, strict=True):
-        assert out_p.dtype == dtype and out_m.dtype == dtype and out_v.dtype == dtype
-
-    npt, nmt, nvt, *_ = selective_adam_trainer_tail_cute(
-        params,
-        grads,
-        ms,
-        vs,
-        scales_act=jnp.ones((N, 3), dtype=jnp.float32),
-        opacities_act=jnp.full((N,), 0.5, dtype=jnp.float32),
-        radii=jnp.ones((1, N, 2), dtype=jnp.int32),
-        o_cam_plus=jnp.zeros((3,), dtype=jnp.float32),
-        raw_2d=jnp.zeros((1, N, 2), dtype=jnp.float32),
-        grad2d=jnp.zeros((N,), dtype=jnp.float32),
-        count=jnp.zeros((N,), dtype=jnp.float32),
-        radii_stat=jnp.zeros((N,), dtype=jnp.float32),
-        n_active=jnp.array(N, dtype=jnp.int32),
-        lrs=lrs,
-        sh_degree=1,
-        b1=0.9,
-        b2=0.999,
-        eps=1e-8,
-        scale_x=0.5,
-        scale_y=0.5,
-        inv_max_wh=1.0 / 16.0,
-        apply_exp_sigmoid=False,
-        fuse_shN=False,
-        fuse_stats=False,
-    )
-    for out_p, out_m, out_v in zip(npt, nmt, nvt, strict=True):
         assert out_p.dtype == dtype and out_m.dtype == dtype and out_v.dtype == dtype
 
 

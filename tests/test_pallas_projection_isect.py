@@ -19,6 +19,7 @@ from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.train import AuxState, Batch, TrainConfig, _step, _train_step, create_state, train_step
 from splatax.train._loss import loss_config
 from splatax.train._pairs import empty_record
+from splatax.train._pending import empty_updates
 from splatax.train._render import render_config
 
 
@@ -536,11 +537,13 @@ def _projection_adam_step(params, m, v, rates, n: int, vm, ks, config: TrainConf
     inputs = _step.StepInputs(*[None] * len(_step.StepInputs._fields))._replace(
         learning_rates=rates,
         num_gaussians=jnp.int32(n),
+        slot=jnp.int32(0),
         aux=AuxState(),
         record=empty_record(jax.devices()[0]),
     )
+    pending = empty_updates(config, cap, jax.devices()[0])[1:]
     return _step.compiled_step.__wrapped__(spec)(
-        _step.StepState(*jax.tree.map(jnp.copy, (params, m, v)), *stats),
+        _step.StepState(*jax.tree.map(jnp.copy, (params, m, v)), pending, *stats),
         Batch(cameras, target),
         inputs,
     )
@@ -597,7 +600,7 @@ def test_trainer_projection_adam(monkeypatch):
         expected, actual = run(without_carriers), run(render_3d)
     assert calls == [False, True]
     for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-        np.testing.assert_array_equal(np.asarray(x).view(np.uint32), np.asarray(y).view(np.uint32))
+        assert np.asarray(x).tobytes() == np.asarray(y).tobytes()
     for k in ("scales", "quats"):
         assert jnp.any(actual.state.params[k][1] != params[k][1])
         for old, new in zip(

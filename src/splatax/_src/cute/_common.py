@@ -270,6 +270,62 @@ def _f32_as_i32(val, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _ld_global_bf16(ptr, *, loc=None, ip=None):
+    """Load a bfloat16 from global memory as the same float32."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 bits; ld.global.u16 bits, [$1]; shl.b32 $0, bits, 16; }",
+            "=f,l",
+            has_side_effects=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_high_u16(ptr, bits, *, loc=None, ip=None):
+    """Store the upper half of 32 bits, which are the bfloat16 of a truncated float32."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(bits).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .b32 high; shr.u32 high, $1, 16; st.global.u16 [$0], high; }",
+        "l,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def _st_global_bf16(ptr, val: cute.Float32):
+    """Store a float32 as the nearest bfloat16. The last bit of a tie becomes 0."""
+    bits = cutlass.Uint32(_f32_as_i32(val))
+    is_odd = (bits >> cutlass.Uint32(16)) & cutlass.Uint32(1)
+    _st_global_high_u16(ptr, bits + cutlass.Uint32(0x7FFF) + is_odd)
+
+
+@cute.jit
+def _st_global_bf16_sr(ptr, val: cute.Float32, index: cutlass.Int32, seed: cutlass.Int32):
+    """Store a float32 as bfloat16 with the stochastic rounding of ``numerics._f32_to_bf16_sr``."""
+    h = cutlass.Uint32(index) ^ (cutlass.Uint32(seed) * cutlass.Uint32(0x9E3779B9))
+    h = h ^ (h >> cutlass.Uint32(16))
+    h = h * cutlass.Uint32(0x85EBCA6B)
+    h = h ^ (h >> cutlass.Uint32(13))
+    h = h * cutlass.Uint32(0xC2B2AE35)
+    h = h ^ (h >> cutlass.Uint32(16))
+    bits = cutlass.Uint32(_f32_as_i32(val))
+    if (bits & cutlass.Uint32(0x7FFFFFFF)) < cutlass.Uint32(0x7F7F0000):
+        bits = bits + (h & cutlass.Uint32(0xFFFF))
+    _st_global_high_u16(ptr, bits)
+
+
 @cute.jit
 def _sigmoid(x):
     """Numerically stable float32 sigmoid matching ``jax.nn.sigmoid``."""

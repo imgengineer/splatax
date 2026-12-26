@@ -162,6 +162,16 @@ def main(argv: list[str] | None = None) -> None:
         ),
     )
     parser.add_argument(
+        "--shN-update-every",
+        dest="shN_update_every",
+        type=int,
+        default=10,
+        help=(
+            "Number of steps whose updates of the higher-order SH the GPU backends apply together, "
+            "from 1 (update in every step) to 32 (default: 10)."
+        ),
+    )
+    parser.add_argument(
         "--shn-active-ratio",
         type=float,
         default=1.0,
@@ -407,6 +417,7 @@ def _config(args: argparse.Namespace) -> TrainConfig:
         dist_start_iter=args.dist_start_iter,
         means_lr_final=args.means_lr_final,
         shN_moments=args.shN_moment_dtype,
+        shN_update_every=args.shN_update_every,
         shn_active_ratio=args.shn_active_ratio,
         shn_active_start_iter=args.shn_active_start_iter,
         shn_active_update_every=args.shn_active_update_every,

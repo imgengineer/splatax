@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from typing import NamedTuple
 
+import jax
 import jax.numpy as jnp
 from jax import Array
 
@@ -23,6 +24,8 @@ class StepOptions(NamedTuple):
 
     Attributes:
         camera_grad: Compute the gradients of the cameras.
+        direction_grad: Compute the gradient of the means through the viewing direction of the
+            spherical harmonics.
         alpha_grad: Compute the gradient of the alpha.
         raw_activations: ``scales`` and ``opacities`` are log scales and logits, which the
             projection kernel activates.
@@ -40,6 +43,7 @@ class StepOptions(NamedTuple):
     """
 
     camera_grad: bool = True
+    direction_grad: bool = True
     alpha_grad: bool = True
     raw_activations: bool = False
     visible_only: bool = False
@@ -134,6 +138,8 @@ def evaluate_colors(
     visible_only: bool,
 ) -> Array:
     """Evaluate spherical harmonics colors ``[..., C, N, 3]``."""
+    if not options.direction_grad:
+        means = jax.lax.stop_gradient(means)
     return spherical_harmonics(
         sh_degree,
         means,

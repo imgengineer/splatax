@@ -699,7 +699,7 @@ def test_fused_selective_adam_kernels_match_jax(backend, shN_tail, vis_mode):
 
 def test_bf16_moments_stochastic_rounding_unbiased():
     """Stochastic rounding prevents b2=0.999 second-moment stalling in bfloat16."""
-    from splatax.optim._selective_adam import _f32_to_bf16_sr
+    from splatax._src.numerics import _f32_to_bf16_sr
 
     v = jnp.full((8192,), 1e-8, dtype=jnp.bfloat16)
     v0 = float(v[0].astype(jnp.float32))

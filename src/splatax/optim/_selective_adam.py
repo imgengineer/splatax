@@ -13,6 +13,8 @@ import jax.numpy as jnp
 import optax
 from jax import Array
 
+from .._src.numerics import _f32_to_bf16_sr
+
 #: Storage of the moments, see :func:`selective_adam`.
 MomentStorage = Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"]
 
@@ -113,24 +115,6 @@ def selective_adam(
         return out, SelectiveAdamState(m_out, v_out, state.step + jnp.int32(1))
 
     return optax.GradientTransformationExtraArgs(init_fn, update_fn)
-
-
-def _f32_to_bf16_sr(val: Array, seed: Array) -> Array:
-    """Unbiased stochastic rounding from ``float32`` to ``bfloat16`` matching the Pallas fmix32 hash."""
-    flat = val.astype(jnp.float32).reshape(-1)
-    idx = jnp.arange(flat.size, dtype=jnp.uint32)
-    h = idx ^ (jnp.asarray(seed, dtype=jnp.uint32) * jnp.uint32(0x9E3779B9))
-    h = h ^ (h >> jnp.uint32(16))
-    h = h * jnp.uint32(0x85EBCA6B)
-    h = h ^ (h >> jnp.uint32(13))
-    h = h * jnp.uint32(0xC2B2AE35)
-    h = h ^ (h >> jnp.uint32(16))
-    rand16 = h & jnp.uint32(0xFFFF)
-    bits = jax.lax.bitcast_convert_type(flat, jnp.uint32)
-    safe = (bits & jnp.uint32(0x7FFFFFFF)) < jnp.uint32(0x7F7F0000)
-    rounded = jnp.where(safe, bits + rand16, bits)
-    hi16 = (rounded >> jnp.uint32(16)).astype(jnp.uint16)
-    return jax.lax.bitcast_convert_type(hi16, jnp.bfloat16).reshape(val.shape)
 
 
 def _selective_adam_row_v_jax(

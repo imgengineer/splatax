@@ -9,12 +9,17 @@ import dataclasses
 import math
 from typing import Any, Literal, get_args
 
+import numpy as np
+
 from ..data._loading import DEFAULT_NUM_WORKERS
 from ..densify import DefaultStrategy, MCMCStrategy
 from ..optim._selective_adam import MomentStorage
 from ..rendering._config import DepthMode, RenderMethod
 
 PostProcessing = Literal["none", "bilateral_grid", "ppisp"]
+
+#: Decay rates of the two Adam moments, and what is added to the root of the second one.
+B1, B2, EPS = 0.9, 0.999, 1e-15
 
 
 def parse_resolution_schedule_arg(spec: str) -> tuple[tuple[int, int], ...]:
@@ -86,6 +91,11 @@ class TrainConfig:
         shN_moments: Storage of the Adam moments of ``shN``: ``"float32"``, ``"bfloat16"``,
             ``"bfloat16_row"`` (bfloat16 first moments and one second moment per Gaussian) or
             ``"rmsprop_row"`` (only the second moment per Gaussian).
+        shN_update_every: Number of steps after which the GPU back ends update ``shN``, from 1 to
+            32. They then apply the updates of all these steps in one pass over the memory, which
+            is much faster. The images in between show coefficients that are up to this number of
+            steps old. The gradients that wait take 6 bytes per Gaussian and step. Steps with
+            several cameras or ``pose_opt`` always update ``shN`` themselves.
         shn_active_ratio: Fraction of the Gaussians whose ``shN`` is rendered and trained: those
             with the largest second moments. Values below 1 require ``"bfloat16_row"`` or
             ``"rmsprop_row"`` moments and have an effect only on the Pallas backend with one
@@ -169,6 +179,7 @@ class TrainConfig:
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
     shN_moments: MomentStorage = "float32"
+    shN_update_every: int = 10
     shn_active_ratio: float = 1.0
     shn_active_start_iter: int = 15_000
     shn_active_update_every: int = 500
@@ -237,6 +248,8 @@ class TrainConfig:
                     "resolution_schedule entries must be (until_step >= 0, factor >= 1), "
                     f"got {(until, factor)}"
                 )
+        if not 1 <= self.shN_update_every <= 32:
+            raise ValueError(f"shN_update_every must be in [1, 32], got {self.shN_update_every}")
         for name in ("shn_active_ratio", "tile_bwd_keep_ratio"):
             if not 0.0 < getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} must be in (0, 1], got {getattr(self, name)}")
@@ -267,6 +280,35 @@ def means_learning_rate(config: TrainConfig, scene_scale: float, step: int) -> f
     return delay * math.exp(
         math.log(max(first, 1e-30)) * (1.0 - t) + math.log(max(last, 1e-30)) * t
     )
+
+
+def learning_rates(config: TrainConfig, means_lr: float, step: int) -> np.ndarray:
+    """Learning rates of the parameters in the order of ``NAMES``, with the bias correction."""
+    rates = [
+        means_lr,
+        config.scales_lr,
+        config.quats_lr,
+        config.opacities_lr,
+        config.sh0_lr,
+        config.shN_lr,
+    ]
+    if config.adam_bias_correction:
+        second = math.sqrt(1.0 - B2 ** (step + 1))
+        first = [1.0 - B1 ** (step + 1)] * len(rates)
+        if config.shN_moments == "rmsprop_row" and config.sh_degree > 0:
+            first[-1] = 1.0  # There are no first moments.
+        rates = [rate * (second / f) for rate, f in zip(rates, first, strict=True)]
+    return np.asarray(rates, dtype=np.float32)
+
+
+def current_sh_degree(config: TrainConfig, step: int) -> int:
+    """Degree of the spherical harmonics at step ``step``."""
+    return min(step // max(config.sh_degree_interval, 1), config.sh_degree)
+
+
+def random_seed(config: TrainConfig, step: int, factor: int) -> np.int32:
+    """Another seed for each step."""
+    return np.uint32((step ^ (config.seed * factor)) & 0xFFFFFFFF).astype(np.int32)
 
 
 def geometry_weights(config: TrainConfig, step: int) -> tuple[float, float]:

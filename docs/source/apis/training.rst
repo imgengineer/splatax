@@ -45,6 +45,8 @@
 
 .. autoclass:: PairBuffer
 
+.. autoclass:: PendingUpdates
+
 设置
 ----
 

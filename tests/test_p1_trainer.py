@@ -45,6 +45,7 @@ from splatax.train import (
     Batch,
     Metrics,
     PairBuffer,
+    PendingUpdates,
     TrainConfig,
     TrainState,
     _refine,
@@ -434,7 +435,8 @@ def test_training_and_evaluation_hold_the_model_once(monkeypatch, strategy):
     ):
         monkeypatch.setattr(_refine, name, recorded(getattr(_refine, name)))
 
-    config = TrainConfig(strategy=strategy, sh_degree=2)
+    # No updates of `shN` wait after four steps. The evaluation would have to copy the arrays.
+    config = TrainConfig(strategy=strategy, sh_degree=2, shN_update_every=2)
     state, _ = run_steps(create_state(gaussians, config), batch, range(4))
     capacity = 2048
     assert state.params.means.shape[0] == capacity and len(steps) == 2
@@ -808,6 +810,7 @@ def test_options_that_need_the_pallas_backend_warn(monkeypatch):
         MCMCStrategy,
         Metrics,
         PairBuffer,
+        PendingUpdates,
         TrainConfig,
         TrainState,
     ],

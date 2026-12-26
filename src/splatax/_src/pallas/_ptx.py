@@ -479,29 +479,6 @@ def _ptx_ld_global_cs_f32(g_ir: ir.Value, g_off_idx: ir.Value) -> ir.Value:
     )
 
 
-def _ptx_ld_global_l2_last_f32(g_ir: ir.Value, g_off_idx: ir.Value) -> ir.Value:
-    """Hint that a scalar FP32 load should be evicted from L2 last."""
-    f32 = ir.F32Type.get()
-    g_base = mgpu.utils.memref_ptr(g_ir)
-    g_ptr = llvm.getelementptr(
-        g_base.type,
-        g_base,
-        [arith.index_cast(ir.IntegerType.get_signless(64), g_off_idx)],
-        [-2147483648],
-        f32,
-        llvm.GEPNoWrapFlags.none,
-    )
-    return llvm.inline_asm(
-        f32,
-        [g_ptr],
-        "{ .reg .b64 policy; "
-        "createpolicy.fractional.L2::evict_last.b64 policy, 1.0; "
-        "ld.global.L2::cache_hint.f32 $0, [$1], policy; }",
-        "=f,l",
-        has_side_effects=True,
-    )
-
-
 def _ptx_st_global_cs_f32(val: ir.Value, g_ir: ir.Value, g_off_idx: ir.Value) -> None:
     """Emit streaming (evict-first) ``st.global.cs.f32`` store."""
     i64 = ir.IntegerType.get_signless(64)

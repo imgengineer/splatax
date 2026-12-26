@@ -51,6 +51,8 @@ State and Steps
 
 .. autoclass:: PairBuffer
 
+.. autoclass:: PendingUpdates
+
 Settings
 --------
 

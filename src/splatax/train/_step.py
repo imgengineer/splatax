@@ -15,21 +15,21 @@ import numpy as np
 import optax
 from jax import Array
 
-from .._src.numerics import REPRODUCIBLE
+from .._src.numerics import REPRODUCIBLE, _f32_to_bf16_sr
 from .._src.ops.adam import adam
+from .._src.pure_jax.sh import _camera_offsets
 from ..densify._ops_mcmc import _inject_noise_means
 from ..gaussians import ActivatedGaussians
 from ..nn import correct_poses
-from ..optim._selective_adam import MomentStorage, _f32_to_bf16_sr, _selective_adam_row_v_jax
+from ..optim._selective_adam import MomentStorage, _selective_adam_row_v_jax
 from ..rendering._common import Rendered, StepOptions
 from ..rendering._config import RenderConfig
 from ..rendering._gaussians_2d import render_2d
 from ..rendering._gaussians_3d import render_3d
 from ._batch import Batch
+from ._config import B1, B2, EPS
 from ._loss import LossConfig, image_loss, regularization
 from ._state import NAMES, AuxState, pose_optimizer, post_optimizer
-
-_B1, _B2, _EPS = 0.9, 0.999, 1e-15
 
 _Params = dict[str, Array]
 
@@ -82,10 +82,12 @@ class StepSpec(NamedTuple):
     @property
     def fuses_optimizer(self) -> bool:
         """Whether one kernel computes the last part of the gradients and updates the parameters."""
-        has_kernel = self.backend == "pallas" or (
-            self.backend == "cute" and self.shN_moments == "float32"
-        )
-        return has_kernel and self.num_cameras == 1 and self.pose_opt is None
+        return self.backend != "jax" and self.num_cameras == 1 and self.pose_opt is None
+
+    @property
+    def defers_shN(self) -> bool:
+        """Whether the step leaves the update of ``shN`` to a later one, see ``PendingUpdates``."""
+        return self.fuses_optimizer and bool(self.render.sh_degree)
 
     @property
     def fuses_projection(self) -> bool:
@@ -95,14 +97,16 @@ class StepSpec(NamedTuple):
 
 
 class StepState(NamedTuple):
-    """Arrays with one row per Gaussian, whose memory the step takes over for the new ones.
+    """Arrays whose memory the step takes over for the new ones.
 
-    The statistics have one element if they are not in use.
+    ``pending`` holds the arrays of ``PendingUpdates`` with ``StepSpec.defers_shN``. The statistics
+    have one element if they are not in use.
     """
 
     params: _Params
     exp_avgs: _Params
     exp_avg_sqs: _Params
+    pending: tuple[Array, Array, Array] | None
     grad2d: Array
     count: Array
     radii: Array
@@ -113,6 +117,7 @@ class StepInputs(NamedTuple):
 
     learning_rates: np.ndarray
     num_gaussians: Array
+    slot: np.int32 | None
     noise_scale: np.ndarray | None
     key: Array | None
     aux: AuxState
@@ -215,6 +220,8 @@ def _options(spec: StepSpec) -> StepOptions:
     has_geometry = is_2dgs and spec.render.normals
     return StepOptions(
         camera_grad=has_poses,
+        # This part of the gradient is below 1 %, and the kernels would need `shN` once more.
+        direction_grad=False,
         alpha_grad=False,
         # Regularized scales have a gradient even if the Gaussian is not visible. Only the kernels
         # that update them together with the projection take care of that.
@@ -319,8 +326,7 @@ def _fused_update(
     scales, opacities = params["scales"], params["opacities"]
     if not raw:
         scales, opacities = activate(scales, opacities)
-    # The optimizer kernel loads every coefficient that it updates, so it can also do the backward
-    # pass of the spherical harmonics, whose own kernel would load them once more.
+    # The optimizer kernel only needs the gradient of the colors.
     fuses_sh = params["shN"].size > 0
     options = _options(spec)._replace(
         raw_activations=raw,
@@ -373,10 +379,6 @@ def _fused_update(
     )(args)
     g_params, g_opacities = grads.params, grads.opacities
 
-    viewmat = cameras.viewmats[0]
-    camera_position = jnp.einsum(
-        "ji,j->i", viewmat[:3, :3], viewmat[:3, 3], precision=jax.lax.Precision.HIGHEST
-    )
     num_gaussians = inputs.num_gaussians
     if projected is not None:
         # The renderer did not go back through the projection. This kernel does, and updates the
@@ -385,9 +387,9 @@ def _fused_update(
         common: dict[str, Any] = {
             "n_active": rows,
             "lrs": inputs.learning_rates,
-            "b1": _B1,
-            "b2": _B2,
-            "eps": _EPS,
+            "b1": B1,
+            "b2": B2,
+            "eps": EPS,
             "scale_reg": spec.loss.scale_reg,
             "vis_words": vis_words,
         }
@@ -433,38 +435,34 @@ def _fused_update(
                 **common,
             )
 
+    pending = None
+    if state.pending is not None:
+        assert inputs.slot is not None
+        color_grads, visible, offsets = state.pending
+        pending = (color_grads, visible, inputs.slot)
+        offset = _camera_offsets(cameras.viewmats, cameras.viewmats_end)[0]
+        offsets = offsets.at[inputs.slot].set(offset)
     gradients = {**g_params, "scales": grads.scales, "opacities": g_opacities}
-    only_pallas: dict[str, Any] = {}
-    if spec.backend == "pallas":
-        only_pallas = {
-            "active_sh_degree": inputs.sh_degree,
-            "sr_seed": inputs.rounding_seed,
-            "shn_v_thr": inputs.shn_threshold,
-        }
-    scale_reg = spec.loss.scale_reg if projected is None else 0.0
-    new_params, new_avgs, new_avg_sqs, grad2d, count, max_radii = optimizer(
-        _in_order(params),
-        _in_order(gradients),
-        _in_order(exp_avgs),
-        _in_order(exp_avg_sqs),
+    new_params, new_avgs, new_avg_sqs, grad2d, count, max_radii, new_pending = optimizer(
+        _in_order(params)[:5],
+        _in_order(gradients)[:5],
+        _in_order(exp_avgs)[:5],
+        _in_order(exp_avg_sqs)[:5],
         scales_act=None if raw else scales,
         opacities_act=None if raw else opacities,
         radii=radii,
-        o_cam_plus=camera_position,
         raw_2d=grads.means2d if spec.has_stats else jnp.zeros((1,), dtype=jnp.float32),
         grad2d=state.grad2d,
         count=state.count,
         radii_stat=state.radii,
         n_active=num_gaussians,
         lrs=inputs.learning_rates,
-        sh_degree=config.sh_degree,
-        b1=_B1,
-        b2=_B2,
-        eps=_EPS,
+        b1=B1,
+        b2=B2,
+        eps=EPS,
         scale_x=spec.width / 2.0,
         scale_y=spec.height / 2.0,
         inv_max_wh=1.0 / max(spec.width, spec.height),
-        fuse_shN=fuses_sh,
         fuse_stats=spec.has_stats,
         need_radii_stat=spec.has_radii,
         is_bucketed=spec.is_padded,
@@ -472,15 +470,19 @@ def _fused_update(
         # Without the colors, the rasterizer has applied the derivative of their clamping.
         sh_grad_masked=fuses_sh and sh_colors is None,
         projection_updated=projected is not None,
-        dense_scales=scale_reg > 0.0,
-        dense_opacities=spec.loss.opacity_reg > 0.0,
-        scale_reg=scale_reg,
+        scale_reg=spec.loss.scale_reg if projected is None else 0.0,
         opacity_reg=spec.loss.opacity_reg,
         vis_words=vis_words,
-        **only_pallas,
+        pending=pending,
     )
     state = StepState(
-        _named(new_params), _named(new_avgs), _named(new_avg_sqs), grad2d, count, max_radii
+        _named((*new_params, params["shN"])),
+        _named((*new_avgs, exp_avgs["shN"])),
+        _named((*new_avg_sqs, exp_avg_sqs["shN"])),
+        None if new_pending is None else (*new_pending, offsets),
+        grad2d,
+        count,
+        max_radii,
     )
     return loss, state, record, _AuxGrads(None, grads.post_params)
 
@@ -568,7 +570,7 @@ def _update(
             largest = jnp.where(is_visible, jnp.max(radii, axis=-1), 0.0)
             fraction = jnp.max(largest, axis=0) * (1.0 / max(spec.width, spec.height))
             max_radii = jnp.maximum(max_radii, fraction)
-    state = StepState(params, exp_avgs, exp_avg_sqs, grad2d, count, max_radii)
+    state = StepState(params, exp_avgs, exp_avg_sqs, None, grad2d, count, max_radii)
     return loss, state, record, _AuxGrads(grads.pose_embeds, grads.post_params)
 
 
@@ -596,9 +598,9 @@ def _optimized(
             _in_order(state.exp_avg_sqs),
             is_visible,
             inputs.learning_rates,
-            _B1,
-            _B2,
-            _EPS,
+            B1,
+            B2,
+            EPS,
         )
         return _named(new_params), _named(new_avgs), _named(new_avg_sqs)
 
@@ -612,11 +614,11 @@ def _optimized(
             assert spec.render.sh_degree is not None
             active = max(3 * ((spec.render.sh_degree + 1) ** 2 - 1), 1)
             param, m, v = _selective_adam_row_v_jax(
-                param, grad, m, v, rows, rate, _B1, _B2, _EPS, active_elems=active
+                param, grad, m, v, rows, rate, B1, B2, EPS, active_elems=active
             )
         else:
             m32, v32 = m.astype(jnp.float32), v.astype(jnp.float32)
-            param, m32, v32 = adam(param, grad, m32, v32, rows, rate, _B1, _B2, _EPS)
+            param, m32, v32 = adam(param, grad, m32, v32, rows, rate, B1, B2, EPS)
             if v.dtype == jnp.bfloat16:
                 assert inputs.rounding_seed is not None
                 v32 = _f32_to_bf16_sr(v32, inputs.rounding_seed)

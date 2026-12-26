@@ -689,6 +689,7 @@ def run_train(
     num_workers: int = 4,
     prefer_png: bool = True,
     shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "float32",
+    shN_update_every: int = 10,
     shn_active_ratio: float = 1.0,
     shn_active_start_iter: int = 15_000,
     shn_active_update_every: int = 500,
@@ -801,6 +802,7 @@ def run_train(
         sh0_lr=2.5e-3,
         shN_lr=2.5e-3 / 20.0,
         shN_moments=shN_moment_dtype,
+        shN_update_every=shN_update_every,
         shn_active_ratio=shn_active_ratio,
         shn_active_start_iter=shn_active_start_iter,
         shn_active_update_every=shn_active_update_every,
@@ -906,6 +908,7 @@ def run_train(
         "num_workers": num_workers,
         "prefer_png": prefer_png,
         "shN_moment_dtype": shN_moment_dtype,
+        "shN_update_every": shN_update_every,
         "shn_active_ratio": shn_active_ratio,
         "shn_active_start_iter": shn_active_start_iter,
         "shn_active_update_every": shn_active_update_every,
@@ -1292,6 +1295,16 @@ def main() -> None:
         help="shN SelectiveAdam moment storage mode (default: float32)",
     )
     ap.add_argument(
+        "--shN-update-every",
+        dest="shN_update_every",
+        type=int,
+        default=10,
+        help=(
+            "Number of steps whose updates of the higher-order SH the GPU backends apply together, "
+            "from 1 (update in every step) to 32 (default: 10)."
+        ),
+    )
+    ap.add_argument(
         "--shn-active-ratio",
         type=float,
         default=1.0,
@@ -1406,6 +1419,7 @@ def main() -> None:
             num_workers=args.num_workers,
             prefer_png=not args.no_prefer_png,
             shN_moment_dtype=args.shN_moment_dtype,
+            shN_update_every=args.shN_update_every,
             shn_active_ratio=args.shn_active_ratio,
             shn_active_start_iter=args.shn_active_start_iter,
             shn_active_update_every=args.shn_active_update_every,
@@ -1468,6 +1482,8 @@ def main() -> None:
                         str(args.num_workers),
                         "--shN-moment-dtype",
                         str(args.shN_moment_dtype),
+                        "--shN-update-every",
+                        str(args.shN_update_every),
                         "--shn-active-ratio",
                         str(args.shn_active_ratio),
                         "--shn-active-start-iter",

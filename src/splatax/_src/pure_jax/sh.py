@@ -68,6 +68,20 @@ def _eval_sh_bases(degree: int, dirs: Array) -> Array:
     return jnp.stack(bases, axis=-1)
 
 
+def _camera_offsets(viewmats: Array, viewmats_rs: Array | None = None) -> Array:
+    """Minus the camera positions ``R^T t``, ``(..., C, 3)``, in the middle of a rolling shutter."""
+    p = jax.lax.Precision.HIGHEST
+    R0 = viewmats[..., :3, :3]
+    t0 = viewmats[..., :3, 3]
+    o_cam = jnp.einsum("...ji,...j->...i", R0, t0, precision=p)
+    if viewmats_rs is not None:
+        R1 = viewmats_rs[..., :3, :3]
+        t1 = viewmats_rs[..., :3, 3]
+        o_cam1 = jnp.einsum("...ji,...j->...i", R1, t1, precision=p)
+        o_cam = 0.5 * (o_cam + o_cam1)
+    return o_cam
+
+
 def _sh_view_dirs(
     means: Array,
     viewmats: Array,
@@ -75,17 +89,7 @@ def _sh_view_dirs(
 ) -> Array:
     """Normalized view directions ``mu_w + R^T t``, ``(..., C, N, 3)``."""
     # Camera offset o_cam = R^T t, so viewdir = mu_w - (-R^T t) = mu_w + R^T t
-    p = jax.lax.Precision.HIGHEST
-    R0 = viewmats[..., :3, :3]
-    t0 = viewmats[..., :3, 3]
-    o_cam = jnp.einsum("...ji,...j->...i", R0, t0, precision=p)  # [..., C, 3]
-    if viewmats_rs is not None:
-        R1 = viewmats_rs[..., :3, :3]
-        t1 = viewmats_rs[..., :3, 3]
-        o_cam1 = jnp.einsum("...ji,...j->...i", R1, t1, precision=p)
-        o_cam = 0.5 * (o_cam + o_cam1)
-
-    dirs = means[..., None, :, :] + o_cam[..., :, None, :]
+    dirs = means[..., None, :, :] + _camera_offsets(viewmats, viewmats_rs)[..., :, None, :]
     # A mean that is not finite must not make the gradients of the cameras NaN.
     dirs = jnp.where(jnp.isfinite(dirs), dirs, 0.0)
     return safe_normalize(dirs)

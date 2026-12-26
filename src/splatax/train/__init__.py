@@ -11,6 +11,7 @@ from ._config import TrainConfig, parse_resolution_schedule_arg
 from ._eval import evaluate
 from ._loop import train_and_evaluate
 from ._pairs import PairBuffer
+from ._pending import PendingUpdates
 from ._schedulers import TwoStageScheduler, TwoStageScheduleStep
 from ._state import AuxState, TrainState, create_state
 from ._train_step import Metrics, train_step
@@ -20,6 +21,7 @@ __all__ = [
     "Batch",
     "Metrics",
     "PairBuffer",
+    "PendingUpdates",
     "TrainConfig",
     "TrainState",
     "TwoStageScheduleStep",
