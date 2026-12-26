@@ -19,7 +19,7 @@ from jax import Array
 from ._adam_common import _compute_sh_bases_from_unit_dir, _has
 from ._common import _load_as_f32, _store_f32
 
-_WAVES = 3  # Elements that a thread loads before it waits for the first of them.
+_WAVES = 6  # Elements that a thread loads before it waits for the first of them.
 
 
 @cute.jit

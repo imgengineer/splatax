@@ -29,7 +29,7 @@ from ._sh_common import _mlir_sh_bases_eval
 _ROWS = 32
 _THREADS = 256
 _WARPS = _THREADS // 32
-_WAVES = 3  # Elements that a thread loads before it waits for the first of them.
+_WAVES = 6  # Elements that a thread loads before it waits for the first of them.
 
 
 def merged_sh_adam_pallas(

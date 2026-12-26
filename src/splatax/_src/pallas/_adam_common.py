@@ -60,15 +60,16 @@ def _mlir_adam_elem(
     *coeffs: ir.Value,
     seed: ir.Value,
     p: ir.Value | None = None,
+    moments: tuple[ir.Value, ir.Value] | None = None,
 ) -> None:
     """Update one element with the gradient ``g``. ``coeffs`` are b1, 1 - b1, b2, 1 - b2 and eps.
 
     The moments are float32 or bfloat16. ``seed`` (int32) is for the rounding of the second ones:
-    to the nearest value, their decay would stop. ``p`` is the value of the element if the kernel
-    has already loaded it together with others. It saves waiting for the memory once more where the
-    update almost always runs.
+    to the nearest value, their decay would stop. ``p`` and ``moments`` are the old values if the
+    kernel has already loaded them together with others. It then does not have to wait for the memory
+    once more.
     """
-    m, v = (_load_as_f32(ref, index) for ref in (m_ref, v_ref))
+    m, v = moments or (_load_as_f32(m_ref, index), _load_as_f32(v_ref, index))
     if_nonzero = scf.IfOp(_is_nonzero(g, m, v))
     with ir.InsertionPoint(if_nonzero.then_block):
         p = memref_d.load(p_ref, [index]) if p is None else p

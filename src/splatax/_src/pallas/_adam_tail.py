@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
 from jax import Array
@@ -17,13 +19,15 @@ from ._adam_common import _mlir_adam_elem
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets
 from ._ptx import (
+    _load_as_f32,
     _mlir_sigmoid,
     _ptx_rcp_approx,
     _ptx_vote_ballot,
     _store_f32,
 )
 
-_ROWS = 32
+#: A block updates this many times 32 rows. With one, most of the time would be waiting for the memory.
+_WORDS = 4
 
 
 def selective_adam_trainer_tail_pallas(
@@ -85,6 +89,7 @@ def selective_adam_trainer_tail_pallas(
     Moments in bfloat16 need ``rounding_seed``.
     """
     n = params[0].shape[0]
+    num_words = cdiv(n, 32)
     if n == 0:
         return (
             params, exp_avgs, exp_avg_sqs, grad2d, count, radii_stat,
@@ -159,29 +164,70 @@ def selective_adam_trainer_tail_pallas(
             betas = tuple(cf(x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps))
             tid = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
             block = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
-            first = arith.muli(block, ci(_ROWS))
+            words = [arith.addi(arith.muli(block, ci(_WORDS)), ci(w)) for w in range(_WORDS)]
+            firsts = [arith.muli(word, ci(32)) for word in words]
+            seed = load("seed", zero)
 
             # Bits of the rows of this block that hold Gaussians, and of the visible ones.
             num_rows = ci(n)
             if is_bucketed:
                 num_rows = arith.minsi(num_rows, load("n_active", zero))
-            left = arith.maxsi(arith.subi(num_rows, first), zero)
-            partial = arith.subi(arith.shli(one, arith.andi(left, ci(31))), one)
-            active = arith.select(is_("sge", left, ci(_ROWS)), ci(-1), partial)
+            active = []
+            for first in firsts:
+                left = arith.maxsi(arith.subi(num_rows, first), zero)
+                partial = arith.subi(arith.shli(one, arith.andi(left, ci(31))), one)
+                active.append(arith.select(is_("sge", left, ci(32)), ci(-1), partial))
             if has_words:
-                seen = load("words", block)
+                # The last block can have less words, whose rows are not active.
+                seen = [load("words", arith.minsi(word, ci(num_words - 1))) for word in words]
             else:
-                row = arith.andi(tid, ci(31))
-                if_row = scf.IfOp(has(active, row), [i1], has_else=True)
-                with ir.InsertionPoint(if_row.then_block):
-                    i = arith.muli(arith.addi(first, row), ci(2))
-                    radius_x, radius_y = load("radii", i), load("radii", arith.addi(i, one))
-                    is_seen = arith.andi(is_("sgt", radius_x, zero), is_("sgt", radius_y, zero))
-                    scf.yield_([is_seen])
-                with ir.InsertionPoint(if_row.else_block):
-                    scf.yield_([arith.constant(i1, 0)])
-                seen = _ptx_vote_ballot(if_row.results[0])
-            seen = arith.andi(seen, active)
+                row, are_seen = arith.andi(tid, ci(31)), []
+                for first, rows in zip(firsts, active, strict=True):
+                    if_row = scf.IfOp(has(rows, row), [i1], has_else=True)
+                    with ir.InsertionPoint(if_row.then_block):
+                        i = arith.muli(arith.addi(first, row), ci(2))
+                        x, y = load("radii", i), load("radii", arith.addi(i, one))
+                        scf.yield_([is_("sgt", arith.minsi(x, y), zero)])
+                    with ir.InsertionPoint(if_row.else_block):
+                        scf.yield_([arith.constant(i1, 0)])
+                    are_seen.append(if_row.results[0])
+                seen = [_ptx_vote_ballot(x) for x in are_seen]
+            seen = [arith.andi(x, y) for x, y in zip(seen, active, strict=True)]
+
+            def value(name: str, i: ir.Value) -> ir.Value:
+                """Element ``i`` of an array, or with a name like "radii.1" one of its rows."""
+                name, _, column = name.partition(".")
+                if column:
+                    i = arith.addi(arith.muli(i, ci(2)), ci(int(column)))
+                x = _load_as_f32(ref[name], arith.index_cast(index, i))
+                return arith.sitofp(f32, x) if x.type == i32 else x
+
+            def for_elements(
+                thread: int, columns: int, rows: list[ir.Value], names: list[str], emit
+            ) -> None:
+                """Run ``emit(i, *values)`` for the elements ``i`` in ``rows`` of these arrays.
+
+                Each element of 32 rows has its own thread, starting with ``thread``. It loads the
+                values for all words before it waits for those of the first one.
+                """
+                element = arith.subi(tid, ci(thread))
+                if_mine = scf.IfOp(is_("ult", element, ci(32 * columns)))
+                with ir.InsertionPoint(if_mine.then_block):
+                    row, loaded = arith.divui(element, ci(columns)), []
+                    for first, word in zip(firsts, rows, strict=True):
+                        i = arith.addi(arith.muli(first, ci(columns)), element)
+                        if_row = scf.IfOp(has(word, row), [f32] * len(names), has_else=True)
+                        with ir.InsertionPoint(if_row.then_block):
+                            scf.yield_([value(name, i) for name in names])
+                        with ir.InsertionPoint(if_row.else_block):
+                            scf.yield_([cf(0.0)] * len(names))
+                        loaded.append((has(word, row), i, if_row.results))
+                    for is_on, i, values in loaded:
+                        if_row = scf.IfOp(is_on)
+                        with ir.InsertionPoint(if_row.then_block):
+                            emit(i, *values)
+                            scf.yield_([])
+                    scf.yield_([])
 
             def regularized(g: ir.Value, weight: float, values_per_row: float) -> ir.Value:
                 if weight == 0.0:
@@ -190,85 +236,81 @@ def selective_adam_trainer_tail_pallas(
                 size = arith.maximumf(arith.mulf(cf(values_per_row), size), cf(1.0))
                 return arith.addf(g, arith.mulf(cf(weight), _ptx_rcp_approx(size)))
 
-            def update(k: int, i: ir.Value, g: ir.Value, p: ir.Value | None = None) -> None:
-                _mlir_adam_elem(
-                    *(ref[f"{kind}{k}"] for kind in "pmv"),
-                    arith.index_cast(index, i),
-                    g,
-                    load("lrs", ci(k)),
-                    *betas,
-                    seed=load("seed", zero),
-                    p=load(f"p{k}", i) if p is None else p,
-                )
+            def update(k: int, thread: int, rows: list[ir.Value], gradient, *others: str) -> None:
+                """Adam for ``params[k]``. ``gradient`` gets the index, value, gradient and others."""
 
-            def for_elements(thread: int, columns: int, rows: ir.Value, emit) -> None:
-                """Run ``emit(i)`` for all elements ``i`` in ``rows`` of an array with ``columns``.
+                def emit(i, p, m, v, g, *values) -> None:
+                    _mlir_adam_elem(
+                        *(ref[f"{kind}{k}"] for kind in "pmv"),
+                        arith.index_cast(index, i),
+                        gradient(i, p, g, *values),
+                        load("lrs", ci(k)),
+                        *betas,
+                        seed=seed,
+                        p=p,
+                        moments=(m, v),
+                    )
 
-                Each has its own thread, starting with ``thread``.
-                """
-                element = arith.subi(tid, ci(thread))
-                if_mine = scf.IfOp(is_("ult", element, ci(_ROWS * columns)))
-                with ir.InsertionPoint(if_mine.then_block):
-                    if_row = scf.IfOp(has(rows, arith.divui(element, ci(columns))))
-                    with ir.InsertionPoint(if_row.then_block):
-                        emit(arith.addi(arith.muli(first, ci(columns)), element))
-                        scf.yield_([])
-                    scf.yield_([])
+                loaded = [f"p{k}", f"m{k}", f"v{k}", f"g{k}", *others]
+                for_elements(thread, params[k].size // n, rows, loaded, emit)
 
-            def update_opacity(i: ir.Value) -> None:
-                g = regularized(load("g3", i), opacity_reg, 1.0)
-                p = load("p3", i)
-                a = load("opacities", i) if "opacities" in arrays else _mlir_sigmoid(p)
-                update(3, i, arith.mulf(g, arith.mulf(a, arith.subf(cf(1.0), a))), p)
+            def of_opacity(i, p, g, a=None) -> ir.Value:
+                a = _mlir_sigmoid(p) if a is None else a
+                g = regularized(g, opacity_reg, 1.0)
+                return arith.mulf(g, arith.mulf(a, arith.subf(cf(1.0), a)))
 
-            def update_scale(i: ir.Value) -> None:
-                g = regularized(load("g1", i), scale_reg, 3.0)
-                p = load("p1", i)
-                a = load("scales", i) if "scales" in arrays else math_d.exp(p)
-                update(1, i, arith.mulf(g, a), p)
+            def of_scale(i, p, g, a=None) -> ir.Value:
+                g = regularized(g, scale_reg, 3.0)
+                return arith.mulf(g, math_d.exp(p) if a is None else a)
 
-            def update_color(i: ir.Value) -> None:
-                g = load("g4", i)
-                if sh_colors is not None:
-                    is_kept = arith.cmpf(arith.CmpFPredicate.OGT, load("colors", i), cf(0.0))
+            def of_color(i, p, g, color=None) -> ir.Value:
+                if color is not None:
+                    is_kept = arith.cmpf(arith.CmpFPredicate.OGT, color, cf(0.0))
                     g = arith.select(is_kept, g, cf(0.0))
                 if pending is not None:
                     at = arith.addi(arith.muli(load("slot", zero), ci(3 * n)), i)
                     _store_f32(g, ref["color_grads"], arith.index_cast(index, at))
-                if has_color_grad:
-                    g = arith.mulf(g, cf(SH_C0))
-                update(4, i, g)
+                return arith.mulf(g, cf(SH_C0)) if has_color_grad else g
 
-            def update_stats(i: ir.Value) -> None:
-                x, y = arith.muli(i, ci(2)), arith.addi(arith.muli(i, ci(2)), one)
-                gx = arith.mulf(load("raw_2d", x), cf(scale_x))
-                gy = arith.mulf(load("raw_2d", y), cf(scale_y))
+            def update_stats(i, gx, gy, old_grad2d, old_count, *radii) -> None:
+                gx, gy = arith.mulf(gx, cf(scale_x)), arith.mulf(gy, cf(scale_y))
                 norm = math_d.sqrt(math_d.fma(gy, gy, arith.mulf(gx, gx)))
-                store(arith.addf(load("grad2d", i), norm), "grad2d", i)
-                store(arith.addf(load("count", i), cf(1.0)), "count", i)
+                store(arith.addf(old_grad2d, norm), "grad2d", i)
+                store(arith.addf(old_count, cf(1.0)), "count", i)
                 if need_radii_stat:
-                    radius = arith.sitofp(f32, arith.maxsi(load("radii", x), load("radii", y)))
-                    radius = arith.mulf(radius, cf(inv_max_wh))
-                    store(arith.maximumf(load("max_radii", i), radius), "max_radii", i)
+                    x, y, old_radius = radii
+                    radius = arith.mulf(arith.maximumf(x, y), cf(inv_max_wh))
+                    store(arith.maximumf(old_radius, radius), "max_radii", i)
 
             if pending is not None:
-                if_zero = scf.IfOp(is_("eq", tid, zero))
-                with ir.InsertionPoint(if_zero.then_block):
-                    at = arith.muli(load("slot", zero), ci(pending[1].shape[-1]))
-                    store(seen, "visible", arith.addi(at, block))
+                if_writes = scf.IfOp(is_("ult", tid, ci(_WORDS)))
+                with ir.InsertionPoint(if_writes.then_block):
+                    word, bits = arith.addi(words[0], tid), seen[0]
+                    for w in range(1, _WORDS):
+                        bits = arith.select(is_("eq", tid, ci(w)), seen[w], bits)
+                    if_exists = scf.IfOp(is_("slt", word, ci(num_words)))
+                    with ir.InsertionPoint(if_exists.then_block):
+                        at = arith.muli(load("slot", zero), ci(num_words))
+                        store(bits, "visible", arith.addi(at, word))
+                        scf.yield_([])
                     scf.yield_([])
 
             # No two threads write to the same element, so there are no barriers.
-            if_any = scf.IfOp(is_("ne", active if has_reg else seen, zero))
+            any_row = functools.reduce(arith.ori, active if has_reg else seen)
+            if_any = scf.IfOp(is_("ne", any_row, zero))
             with ir.InsertionPoint(if_any.then_block):
                 if not projection_updated:
-                    for_elements(0, 4, seen, lambda i: update(2, i, load("g2", i)))
-                    for_elements(128, 3, active if scale_reg > 0.0 else seen, update_scale)
-                for_elements(224, 1, active if opacity_reg > 0.0 else seen, update_opacity)
-                for_elements(0, 3, seen, update_color)
+                    update(2, 0, seen, lambda i, p, g: g)
+                    rows = active if scale_reg > 0.0 else seen
+                    update(1, 128, rows, of_scale, *(["scales"] if "scales" in arrays else []))
+                rows = active if opacity_reg > 0.0 else seen
+                update(3, 224, rows, of_opacity, *(["opacities"] if "opacities" in arrays else []))
+                update(4, 0, seen, of_color, *(["colors"] if "colors" in arrays else []))
                 if fuse_stats:
-                    for_elements(96, 1, seen, update_stats)
-                for_elements(128, 3, seen, lambda i: update(0, i, load("g0", i)))
+                    loaded = ["raw_2d.0", "raw_2d.1", "grad2d", "count"]
+                    loaded += ["radii.0", "radii.1", "max_radii"] if need_radii_stat else []
+                    for_elements(96, 1, seen, loaded, update_stats)
+                update(0, 128, seen, lambda i, p, g: g)
                 scf.yield_([])
 
         body(*refs[: len(names)])
@@ -276,7 +318,7 @@ def selective_adam_trainer_tail_pallas(
     outputs = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((x.size,), x.dtype) for x in updated.values()),
-        grid=(cdiv(n, _ROWS),),
+        grid=(cdiv(n, 32 * _WORDS),),
         input_output_aliases={i: i for i in range(len(updated))},
         num_threads=2,
         pdl_wait=True,

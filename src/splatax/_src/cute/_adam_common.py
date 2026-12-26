@@ -54,13 +54,36 @@ def _adam_update_elem(
     eps: float,
     seed: cutlass.Int32,
 ):
-    """Update element ``idx``, whose value is ``pv``, with the gradient ``gv``.
+    """Update element ``idx``, whose value is ``pv``, with the gradient ``gv``."""
+    mv, vv = _load_as_f32(m, idx), _load_as_f32(v, idx)
+    _adam_update_loaded(p, m, v, idx, pv, mv, vv, gv, lr_val, b1, b2, one_m_b1, one_m_b2, eps, seed)
+
+
+@cute.jit
+def _adam_update_loaded(
+    p: cute.Tensor,
+    m: cute.Tensor,
+    v: cute.Tensor,
+    idx,
+    pv: cute.Float32,
+    mv: cute.Float32,
+    vv: cute.Float32,
+    gv: cute.Float32,
+    lr_val: cute.Float32,
+    b1: float,
+    b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
+    eps: float,
+    seed: cutlass.Int32,
+):
+    """Update element ``idx``, whose value and moments are ``pv``, ``mv`` and ``vv``.
 
     The moments are float32 or bfloat16. ``seed`` is for the rounding of the second ones: to the
     nearest value, their decay would stop.
     """
-    mv = b1 * _load_as_f32(m, idx) + one_m_b1 * gv
-    vv = b2 * _load_as_f32(v, idx) + one_m_b2 * gv * gv
+    mv = b1 * mv + one_m_b1 * gv
+    vv = b2 * vv + one_m_b2 * gv * gv
     p[idx] = pv - lr_val * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
     _store_f32(m, idx, mv, seed, False)
     _store_f32(v, idx, vv, seed, True)

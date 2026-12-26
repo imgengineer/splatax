@@ -15,8 +15,87 @@ import jax.numpy as jnp
 from jax import Array
 
 from ..constants import SH_C0
-from ._adam_common import _adam_update_elem, _has
-from ._common import _ld_global_v4_f32, _sigmoid, _store_f32
+from ._adam_common import _adam_update_loaded, _has
+from ._common import _ld_global_v4_f32, _load_as_f32, _sigmoid, _store_f32
+
+#: A block updates this many times 32 rows. With one, most of the time would be waiting for the memory.
+_WORDS = 4
+
+
+@cute.jit
+def _update_rows(
+    p: cute.Tensor,
+    m: cute.Tensor,
+    v: cute.Tensor,
+    g: cute.Tensor,
+    other: cute.Tensor,
+    color_grads: cute.Tensor,
+    first_color: cutlass.Int32,
+    rows: cute.Tensor,
+    first_row: cutlass.Int32,
+    element: cutlass.Int32,
+    added: cute.Float32,
+    lr: cute.Float32,
+    b1: float,
+    b2: float,
+    one_m_b1: float,
+    one_m_b2: float,
+    eps: float,
+    seed: cutlass.Int32,
+    columns: cutlass.Constexpr,
+    kind: cutlass.Constexpr,
+    has_other: cutlass.Constexpr,
+    has_pending: cutlass.Constexpr,
+    has_color_grad: cutlass.Constexpr,
+):
+    """Adam for one element of 32 rows of an array, for each word of ``rows``.
+
+    It loads the values for all words before it waits for those of the first one. ``kind`` tells
+    how to get the gradient from ``g`` and ``other``.
+    """
+    row = element // columns
+    old_p = cute.make_rmem_tensor(_WORDS, cutlass.Float32)
+    old_m = cute.make_rmem_tensor(_WORDS, cutlass.Float32)
+    old_v = cute.make_rmem_tensor(_WORDS, cutlass.Float32)
+    grad = cute.make_rmem_tensor(_WORDS, cutlass.Float32)
+    others = cute.make_rmem_tensor(_WORDS, cutlass.Float32)
+    zero = cute.Float32(0.0)
+    for w in cutlass.range_constexpr(_WORDS):
+        old_p[w] = zero
+        old_m[w] = zero
+        old_v[w] = zero
+        grad[w] = zero
+        others[w] = zero
+        if _has(rows[w], row):
+            i = (first_row + 32 * w) * columns + element
+            old_p[w] = p[i]
+            old_m[w] = _load_as_f32(m, i)
+            old_v[w] = _load_as_f32(v, i)
+            grad[w] = g[i]
+            if cutlass.const_expr(has_other):
+                others[w] = other[i]
+    for w in cutlass.range_constexpr(_WORDS):
+        if _has(rows[w], row):
+            i = (first_row + 32 * w) * columns + element
+            pv = old_p[w]
+            gv = grad[w]
+            if cutlass.const_expr(kind == "opacity"):
+                a = others[w] if cutlass.const_expr(has_other) else _sigmoid(pv)
+                gv = (gv + added) * a * (cute.Float32(1.0) - a)
+            elif cutlass.const_expr(kind == "scale"):
+                a = others[w] if cutlass.const_expr(has_other) else cute.exp(pv)
+                gv = (gv + added) * a
+            elif cutlass.const_expr(kind == "color"):
+                if cutlass.const_expr(has_other):
+                    if others[w] <= zero:
+                        gv = zero
+                if cutlass.const_expr(has_pending):
+                    _store_f32(color_grads, first_color + i, gv, seed, False)
+                if cutlass.const_expr(has_color_grad):
+                    gv = gv * cute.Float32(SH_C0)
+            _adam_update_loaded(
+                p, m, v, i, pv, old_m[w], old_v[w], gv, lr, b1, b2, one_m_b1, one_m_b2, eps, seed
+            )
 
 
 @cute.kernel
@@ -82,152 +161,203 @@ def _selective_adam_trainer_tail_kernel(
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     lane = tid & 31
-    g_base = bidx * 32
+    first_word = bidx * _WORDS
+    first_row = first_word * 32
+    num_words = (n_rows + 31) // 32
     seed = rounding_seed[0]
+    zero = cute.Float32(0.0)
 
     # Bits of the rows of this block that hold Gaussians, and of the visible ones.
-    g_l = g_base + lane
     num_rows = cutlass.Int32(n_rows)
     if cutlass.const_expr(is_bucketed):
         num_rows = cute.min(num_rows, n_active[0])
-    in_act_l = g_l < num_rows
-    rx_l = cutlass.Int32(0)
-    ry_l = cutlass.Int32(0)
-    vis_l = False
-    if in_act_l:
+    active = cute.make_rmem_tensor(_WORDS, cutlass.Uint32)
+    seen = cute.make_rmem_tensor(_WORDS, cutlass.Uint32)
+    is_seen = cute.make_rmem_tensor(_WORDS, cutlass.Boolean)
+    for w in cutlass.range_constexpr(_WORDS):
+        left = cute.max(num_rows - (first_row + 32 * w), cutlass.Int32(0))
+        active[w] = cutlass.Uint32(0xFFFFFFFF)
+        if left < 32:
+            active[w] = (cutlass.Uint32(1) << cutlass.Uint32(left)) - cutlass.Uint32(1)
+        is_seen[w] = False
         if cutlass.const_expr(has_vis_words):
-            vis_l = _has(cutlass.Uint32(radii[bidx]), lane)
-        else:
-            rx_l = radii[g_l * 2]
-            ry_l = radii[g_l * 2 + 1]
-            vis_l = (rx_l > 0) and (ry_l > 0)
-    vis_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(vis_l))
-    act_mask = vis_mask
-    if cutlass.const_expr(has_scale_reg or has_opacity_reg):
-        act_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(in_act_l))
+            # The last block can have less words, whose rows are not active.
+            seen[w] = cutlass.Uint32(radii[cute.min(first_word + w, num_words - 1)])
+        elif _has(active[w], lane):
+            i = first_row + 32 * w + lane
+            is_seen[w] = radii[i * 2] > 0 and radii[i * 2 + 1] > 0
+    any_row = cutlass.Uint32(0)
+    for w in cutlass.range_constexpr(_WORDS):
+        if cutlass.const_expr(not has_vis_words):
+            seen[w] = cutlass.Uint32(cute.arch.vote_ballot_sync(is_seen[w]))
+        seen[w] = seen[w] & active[w]
+        any_row = any_row | seen[w]
+        if cutlass.const_expr(has_scale_reg or has_opacity_reg):
+            any_row = any_row | active[w]
 
     if cutlass.const_expr(has_pending):
-        if tid == 0:
-            visible[slot[0] * ((n_rows + 31) // 32) + bidx] = cutlass.Int32(vis_mask)
+        for w in cutlass.range_constexpr(_WORDS):
+            if tid == w and first_word + w < num_words:
+                visible[slot[0] * num_words + first_word + w] = cutlass.Int32(seen[w])
 
     # No two threads write to the same element, so there are no barriers.
-    if act_mask != cutlass.Uint32(0):
+    if any_row != cutlass.Uint32(0):
         if tid >= 224:
-            if _has(act_mask if cutlass.const_expr(has_opacity_reg) else vis_mask, lane):
-                gv = g_opa[g_l]
-                if cutlass.const_expr(has_opacity_reg):
-                    gv = gv + cute.Float32(opacity_reg) * cute.arch.rcp_approx(
-                        cute.max(cute.Float32(num_rows), cute.Float32(1.0))
-                    )
-                pv = p_opa[g_l]
-                oa = opa_act[g_l] if cutlass.const_expr(load_opa_act) else _sigmoid(pv)
-                gv = gv * oa * (cute.Float32(1.0) - oa)
-                _adam_update_elem(
-                    p_opa, m_opa, v_opa, g_l, pv, gv, lrs[3], b1, b2, one_m_b1, one_m_b2, eps, seed
+            added = zero
+            if cutlass.const_expr(has_opacity_reg):
+                added = cute.Float32(opacity_reg) * cute.arch.rcp_approx(
+                    cute.max(cute.Float32(num_rows), cute.Float32(1.0))
                 )
+            _update_rows(
+                p_opa,
+                m_opa,
+                v_opa,
+                g_opa,
+                opa_act,
+                color_grads,
+                cutlass.Int32(0),
+                active if cutlass.const_expr(has_opacity_reg) else seen,
+                first_row,
+                tid - 224,
+                added,
+                lrs[3],
+                b1,
+                b2,
+                one_m_b1,
+                one_m_b2,
+                eps,
+                seed,
+                columns=1,
+                kind="opacity",
+                has_other=load_opa_act,
+                has_pending=False,
+                has_color_grad=False,
+            )
         elif cutlass.const_expr(not projection_updated):
             if tid < 128:
-                if _has(vis_mask, tid >> 2):
-                    idx = g_base * 4 + tid
-                    _adam_update_elem(
-                        p_quats,
-                        m_quats,
-                        v_quats,
-                        idx,
-                        p_quats[idx],
-                        g_quats[idx],
-                        lrs[2],
-                        b1,
-                        b2,
-                        one_m_b1,
-                        one_m_b2,
-                        eps,
-                        seed,
-                    )
+                _update_rows(
+                    p_quats,
+                    m_quats,
+                    v_quats,
+                    g_quats,
+                    g_quats,
+                    color_grads,
+                    cutlass.Int32(0),
+                    seen,
+                    first_row,
+                    tid,
+                    zero,
+                    lrs[2],
+                    b1,
+                    b2,
+                    one_m_b1,
+                    one_m_b2,
+                    eps,
+                    seed,
+                    columns=4,
+                    kind="",
+                    has_other=False,
+                    has_pending=False,
+                    has_color_grad=False,
+                )
             else:
-                t = tid - 128
-                if _has(act_mask if cutlass.const_expr(has_scale_reg) else vis_mask, t // 3):
-                    idx = g_base * 3 + t
-                    gv = g_scales[idx]
-                    if cutlass.const_expr(has_scale_reg):
-                        gv = gv + cute.Float32(scale_reg) * cute.arch.rcp_approx(
-                            cute.max(cute.Float32(3.0) * cute.Float32(num_rows), cute.Float32(1.0))
-                        )
-                    pv = p_scales[idx]
-                    gv = gv * (
-                        scales_act[idx] if cutlass.const_expr(load_scales_act) else cute.exp(pv)
+                added = zero
+                if cutlass.const_expr(has_scale_reg):
+                    added = cute.Float32(scale_reg) * cute.arch.rcp_approx(
+                        cute.max(cute.Float32(3.0) * cute.Float32(num_rows), cute.Float32(1.0))
                     )
-                    _adam_update_elem(
-                        p_scales,
-                        m_scales,
-                        v_scales,
-                        idx,
-                        pv,
-                        gv,
-                        lrs[1],
-                        b1,
-                        b2,
-                        one_m_b1,
-                        one_m_b2,
-                        eps,
-                        seed,
-                    )
+                _update_rows(
+                    p_scales,
+                    m_scales,
+                    v_scales,
+                    g_scales,
+                    scales_act,
+                    color_grads,
+                    cutlass.Int32(0),
+                    active if cutlass.const_expr(has_scale_reg) else seen,
+                    first_row,
+                    tid - 128,
+                    added,
+                    lrs[1],
+                    b1,
+                    b2,
+                    one_m_b1,
+                    one_m_b2,
+                    eps,
+                    seed,
+                    columns=3,
+                    kind="scale",
+                    has_other=load_scales_act,
+                    has_pending=False,
+                    has_color_grad=False,
+                )
 
         if tid < 96:
-            if _has(vis_mask, tid // 3):
-                idx = g_base * 3 + tid
-                gv = g_sh0[idx]
-                if cutlass.const_expr(load_sh_colors):
-                    if sh_colors[idx] <= cute.Float32(0.0):
-                        gv = cute.Float32(0.0)
-                if cutlass.const_expr(has_pending):
-                    _store_f32(color_grads, slot[0] * (3 * n_rows) + idx, gv, seed, False)
-                if cutlass.const_expr(has_color_grad):
-                    gv = gv * cute.Float32(SH_C0)
-                _adam_update_elem(
-                    p_sh0,
-                    m_sh0,
-                    v_sh0,
-                    idx,
-                    p_sh0[idx],
-                    gv,
-                    lrs[4],
-                    b1,
-                    b2,
-                    one_m_b1,
-                    one_m_b2,
-                    eps,
-                    seed,
-                )
+            _update_rows(
+                p_sh0,
+                m_sh0,
+                v_sh0,
+                g_sh0,
+                sh_colors,
+                color_grads,
+                slot[0] * (3 * n_rows) if cutlass.const_expr(has_pending) else cutlass.Int32(0),
+                seen,
+                first_row,
+                tid,
+                zero,
+                lrs[4],
+                b1,
+                b2,
+                one_m_b1,
+                one_m_b2,
+                eps,
+                seed,
+                columns=3,
+                kind="color",
+                has_other=load_sh_colors,
+                has_pending=has_pending,
+                has_color_grad=has_color_grad,
+            )
         elif tid < 128:
             if cutlass.const_expr(fuse_stats):
-                if vis_l:
-                    gx = raw_2d[g_l * 2] * scale_x
-                    gy = raw_2d[g_l * 2 + 1] * scale_y
-                    grad2d[g_l] = grad2d[g_l] + cute.sqrt(gx * gx + gy * gy)
-                    count[g_l] = count[g_l] + cute.Float32(1.0)
-                    if cutlass.const_expr(need_radii_stat):
-                        rmax = cute.Float32(cute.max(rx_l, ry_l)) * inv_max_wh
-                        radii_stat[g_l] = cute.max(radii_stat[g_l], rmax)
+                for w in cutlass.range_constexpr(_WORDS):
+                    if _has(seen[w], lane):
+                        i = first_row + 32 * w + lane
+                        gx = raw_2d[i * 2] * scale_x
+                        gy = raw_2d[i * 2 + 1] * scale_y
+                        grad2d[i] = grad2d[i] + cute.sqrt(gx * gx + gy * gy)
+                        count[i] = count[i] + cute.Float32(1.0)
+                        if cutlass.const_expr(need_radii_stat):
+                            radius = cute.max(radii[i * 2], radii[i * 2 + 1])
+                            radii_stat[i] = cute.max(
+                                radii_stat[i], cute.Float32(radius) * inv_max_wh
+                            )
         elif tid < 224:
-            t = tid - 128
-            if _has(vis_mask, t // 3):
-                idx = g_base * 3 + t
-                _adam_update_elem(
-                    p_means,
-                    m_means,
-                    v_means,
-                    idx,
-                    p_means[idx],
-                    g_means[idx],
-                    lrs[0],
-                    b1,
-                    b2,
-                    one_m_b1,
-                    one_m_b2,
-                    eps,
-                    seed,
-                )
+            _update_rows(
+                p_means,
+                m_means,
+                v_means,
+                g_means,
+                g_means,
+                color_grads,
+                cutlass.Int32(0),
+                seen,
+                first_row,
+                tid - 128,
+                zero,
+                lrs[0],
+                b1,
+                b2,
+                one_m_b1,
+                one_m_b2,
+                eps,
+                seed,
+                columns=3,
+                kind="",
+                has_other=False,
+                has_pending=False,
+                has_color_grad=False,
+            )
 
 
 @cute.jit
@@ -350,7 +480,9 @@ def launch_selective_adam_trainer_tail(
         need_radii_stat,
         is_bucketed,
         projection_updated,
-    ).launch(grid=[(n_rows + 31) // 32, 1, 1], block=[256, 1, 1], stream=stream)
+    ).launch(
+        grid=[(n_rows + 32 * _WORDS - 1) // (32 * _WORDS), 1, 1], block=[256, 1, 1], stream=stream
+    )
 
 
 @functools.lru_cache(maxsize=256)
