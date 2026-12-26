@@ -8,7 +8,7 @@
 
 ## [Unreleased]
 
-到 0.1.10 为止，接口沿用 `gsplat`。现在改为 JAX 与 Flax 的风格：高斯、相机与训练状态都是不可变的 pytree，由纯函数返回新的值。旧名字已全部删除，需要它们的程序可以继续使用 0.1.10。[迁移指南](docs/source/migration/migration_v02.rst)列出每个旧名字对应的新名字。`splatax-train` 与 `splatax-view` 的选项、PLY 文件以及 `splatax-train` 0.1 的检查点照常可用；反过来，0.1.10 不能读取新的检查点。
+到 0.1.10 为止，接口沿用 `gsplat`。现在改为 JAX 与 Flax 的风格：高斯、相机与训练状态都是不可变的 pytree，由纯函数返回新的值。旧名字已全部删除，需要它们的程序可以继续使用 0.1.10。[迁移指南](docs/source/migration/migration_v02.rst)列出每个旧名字对应的新名字。`splatax-train` 与 `splatax-view` 的选项（`--shN-moment-dtype` 除外，它改为 `--storage`）、PLY 文件以及 `splatax-train` 0.1 的检查点照常可用；反过来，0.1.10 不能读取新的检查点。
 
 ### 变更
 - **渲染**：`splatax.render(gaussians, cameras, config)` 取代 `rasterization` 与 `rasterization_2dgs`。`RenderConfig` 选择 3DGS、2DGS 或 3DGUT 以及要计算的图像，结果按名字取用，例如 `out.rgb` 与 `out.depth`。互相冲突的设置会报错。
@@ -16,6 +16,8 @@
 - **致密化与优化器**：`DefaultStrategy` 与 `MCMCStrategy` 不可变，它们的函数接收并返回高斯、任意 Optax 优化器的状态与统计量。`selective_adam` 是 Optax 变换。
 - **可学习的模块**：`splatax.nn` 的 Flax NNX 模块遵循 `flax.nnx` 的惯例。`PoseCorrection` 取代 `CameraOptModule`，直接移动 `Cameras`；`HexPlaneField` 用参数设置大小；`DeformNetwork` 接收并返回高斯。
 - **损失**接收通道在最后一维的图像，与 `render` 的输出一致。
+- **图像加载**：`splatax.data.training_images` 取代 `training_frame_dataloader`、`prefetch_to_device` 与 `make_u8_to_f32_transfer`。
+- 训练不再计算位置与相机经由球谐视线方向的那部分梯度，对位置来说不到其梯度的 0.5%。对 `render` 使用 `jax.grad` 仍包含这一部分。
 - **传感器与几何**：四元数一律为 `(w, x, y, z)`，LiDAR 角度一律为 `(方位角, 仰角)`。LiDAR 按距离排序与剔除，此前默认会丢掉传感器下方的全部内容。
 - 用 `method="2dgs"` 训练带畸变的相机会报错，此前忽略畸变。
 - 指标 `render_time_ms` 改为所有图像的中位数，不再包含编译、图像的截断与颜色校正，也不再包含 GPU 上尚未完成的其他工作。
@@ -23,7 +25,8 @@
 - 环境变量 `GSPLAT_INPUT_CAPTURE_*` 改为 `SPLATAX_CAPTURE_RENDER` 与 `SPLATAX_CAPTURE_DIR`。
 
 ### 新增
-- `train_step` 支持所有相机模型，包括镜头畸变、卷帘快门与 LiDAR。
+- `train_step` 支持所有相机模型，包括镜头畸变、卷帘快门与 LiDAR；图像可以是 `uint8` 或浮点数。
+- 检查点中参数与动量的类型与 `TrainConfig.storage` 不同时，`load_checkpoint` 会自动转换。
 - 每个高斯一行的其他数组（例如标签）可以随高斯一起致密化：`create_state(extras=...)`，或把任意 pytree 传给 `splatax.densify` 的函数。
 - `splatax.densify` 的 `pad`、`unpad` 与 `bucket_capacity` 让自己写的训练循环也能使用容量分桶。
 - `grow_budget_max` 与 `post_prune_every` 在不分桶时也有效。
@@ -35,14 +38,20 @@
 
 ### 性能优化
 - 在 `jax.jit` 之外，`render` 运行编译好的函数，并按视图所需的 1.5 倍为瓦片与高斯的配对预留显存。在一块同时运行其他程序的 RTX 5090 上，渲染 Counter（`--factor 4`，120 万个高斯）的一个视图由 28 ms 降至 3 ms，模型之外的显存由 0.69 GB 降至 0.11 GB；连同梯度由 48 ms 降至 7 ms。首次调用由 17 至 26 秒降至 2 至 5 秒。
-- 训练步的耗时与 0.1.10 相同，因为编译出的程序相同。
-- 图像指标改为编译后运行，XLA 不再为其中的卷积比较各种实现。在 Counter（1558 × 1038 像素）上，评测每张图由 80 ms 降至 43 ms；指标的首次调用由 8 秒降至 0.4 秒，显存峰值由 0.8 GB 降至 0.2 GB。
+- **整个训练**：在没有其他负载的 RTX 5090 上，编译缓存为空时，Mip-NeRF 360 七个场景的 30,000 步训练平均由 76 秒降至 45 秒（Garden 由 108 秒降至 57 秒，Counter 由 55 秒降至 38 秒），Garden 的 `mcmc_1m` 由 47 秒降至 29 秒。显存峰值平均由 3.0 GB 降至 2.1 GB（Garden 由 4.8 GB 降至 3.2 GB）。PSNR、SSIM 与 LPIPS 的差别不超过两次重复训练之间的差别。以下各项共同带来这些变化。
+- **减少显存遍历**：高阶球谐系数占每个高斯 59 个数值中的 45 个。它们的更新改为每 10 步在一次遍历中完成，每次更新仍使用各自那一步的梯度与学习率（`TrainConfig.shN_update_every`、`--shN-update-every`，设为 1 则每步更新）。与每步更新相比，Garden（430 万个高斯）每个训练步的核函数由 2.09 ms 降至 1.66 ms，Counter（120 万个高斯）由 1.02 ms 降至 0.91 ms。两次遍历之间的图像使用最多 9 步之前的系数，等待中的梯度占每个高斯 61 字节。在 Mip-NeRF 360 的七个场景上训练 30,000 步，PSNR、SSIM 与 LPIPS 的差别不超过两次重复训练之间的差别。
+- **两步之间使用更短的数**：`TrainConfig.storage`（`--storage`）选择两步之间保存的数组的类型，训练步仍以 float32 计算。默认的 `"compact"` 把高阶球谐系数存为 float16，全部 Adam 动量存为 bfloat16，并做无偏的随机舍入，使很小的更新也不会丢失。每个高斯的参数与动量由 708 字节降至 382 字节，训练步的核函数比保持原类型的 `"float32"` 少用 17%（Garden）与 7%（Counter）的时间。两种策略的画质都不变。
+- 优化器的核函数一次发出更多行的读取，减少等待显存的时间；损失核函数的瓦片高度改为适应图像尺寸。
+- **各种训练步**：带位姿学习、颜色校正或多个相机的训练步改用与其他训练步相同的优化器核函数。在一块共享的 RTX 5090 上，Counter（120 万个高斯）的训练步：`pose_opt` 由 6.1 ms 降至 3.8 ms，两个相机由 12.6 ms 降至 8.1 ms，PPISP 由 4.7 ms 降至 3.4 ms，显存少用 21% 至 30%。
+- **不再等待编译**：在 GPU 上，其他线程一边训练一边编译更大的容量、即将开始的损失项等变化所需的程序，只有第一步需要等待。编译缓存为空时，`splatax-train` 在 Garden 上的前 5,000 步由 55 秒降至 23 秒。容量改为跟随场景的增长；使用 `MCMCStrategy` 时，数组从一开始就容得下全部高斯。
+- **图像**：全部训练图像不超过 4 GiB 时，每张图像只解码一次，以 `uint8` 留在主机的固定内存中（新的默认值 `cache_images="auto"`）。每秒有 6,000 至 7,000 张 1558 × 1038 像素的图像到达 GPU。此前每次使用都要重新解码，4 个进程满负荷时每秒 400 至 560 张。
+- 图像指标改为编译后运行，XLA 不再为其中的卷积比较各种实现。验证图像由线程提前解码。在 Counter（1558 × 1038 像素）上，评测每张图由 80 ms 降至 16 ms；指标的首次调用由 8 秒降至 0.4 秒，显存峰值由 0.8 GB 降至 0.2 GB。
 - 评测、保存检查点或导出之后，训练可以立即继续。此前下一步要重新上传模型，210 万个高斯时需要 0.4 秒。
 - `examples/simple_trainer.py` 与 `splatax-train` 一样把高斯填充到容量分桶，需要编译的训练步更少。在 Garden（`--resolution 4`）上训练 3,000 步，3DGS 由 97 秒降至 49 秒，MCMC 由 91 秒降至 31 秒，3DGUT 由 78 秒降至 27 秒，PSNR 不变。
 - `examples/av_trainer.py` 此前的训练没有编译。现在每步 22 毫秒，此前是 2.9 秒。
 
 ### 修复
-- 在繁忙的 GPU 上，两次 `--deterministic` 训练的模型可能在最后几位上不同，因为 XLA 在编译时通过计时选择小规模求和的实现。现在编译训练步时不再计时。对 0.1.10，设置 `XLA_FLAGS=--xla_gpu_autotune_level=0` 有同样的效果，此时两个版本的模型逐位相同。
+- 在繁忙的 GPU 上，两次 `--deterministic` 训练的模型可能在最后几位上不同，因为 XLA 在编译时通过计时选择小规模求和的实现。现在编译训练步时不再计时。对 0.1.10，设置 `XLA_FLAGS=--xla_gpu_autotune_level=0` 有同样的效果。
 - 在 GPU 上，`spherical_harmonics` 遇到一部分需要广播的系数形状会越界读取，例如批次为 `(2, 3)` 时的 `(2, 1, N, K, 3)`。`splatax.ops.spherical_harmonics` 改由纯 JAX 计算这些形状。
 - 一批场景共用带镜头畸变的相机时，无迹变换（3DGUT）会得到错误的图像。
 - 在 Hopper 与 Blackwell GPU 上，如果一步只有一个相机，2DGS 的相机梯度会叠加在显存原有的内容上（0.1.2 至 0.1.10），因此用 `pose_opt` 训练可能学到错误的位姿。在 Counter 上的一次训练没有受到影响。

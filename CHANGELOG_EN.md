@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians, cameras, and the state of a training are immutable pytrees, and pure functions map them to new ones. The old names are gone, and programs that need them can stay on 0.1.10. The [migration guide](docs/source_en/migration/migration_v02.rst) lists the new name for each old one. The options of `splatax-train` and `splatax-view`, PLY files, and the checkpoints of `splatax-train` 0.1 still work. In the other direction, 0.1.10 cannot read new checkpoints.
+Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians, cameras, and the state of a training are immutable pytrees, and pure functions map them to new ones. The old names are gone, and programs that need them can stay on 0.1.10. The [migration guide](docs/source_en/migration/migration_v02.rst) lists the new name for each old one. The options of `splatax-train` and `splatax-view` still work, except for `--shN-moment-dtype`, which is now `--storage`, and so do PLY files and the checkpoints of `splatax-train` 0.1. In the other direction, 0.1.10 cannot read new checkpoints.
 
 ### Changed
 - **Rendering**: `splatax.render(gaussians, cameras, config)` replaces `rasterization` and `rasterization_2dgs`. `RenderConfig` selects 3DGS, 2DGS, or 3DGUT and the images to compute, and the result has them by name, such as `out.rgb` and `out.depth`. Settings that do not go together raise an error.
@@ -16,6 +16,8 @@ Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians,
 - **Densification and optimizers**: `DefaultStrategy` and `MCMCStrategy` are immutable, and their functions take and return the Gaussians, the state of any Optax optimizer, and the statistics. `selective_adam` is an Optax transformation.
 - **Learned modules** in `splatax.nn` are Flax NNX modules with the conventions of `flax.nnx`. `PoseCorrection` replaces `CameraOptModule` and moves `Cameras`, `HexPlaneField` takes its sizes as arguments, and `DeformNetwork` maps Gaussians to Gaussians.
 - **Losses** take images with the channels last, as `render` returns them.
+- **Loading of images**: `splatax.data.training_images` replaces `training_frame_dataloader`, `prefetch_to_device`, and `make_u8_to_f32_transfer`.
+- Trainings leave out the gradients of the positions and the cameras through the viewing direction of the spherical harmonics. For the positions, this is below 0.5 % of the gradient. `jax.grad` of `render` contains it.
 - **Sensors and geometry**: quaternions are `(w, x, y, z)` and LiDAR angles `(azimuth, elevation)` everywhere. LiDARs are sorted and culled by distance. The default used to drop everything below the sensor.
 - Training with `method="2dgs"` and distorted cameras raises an error. The distortion used to be ignored.
 - The metric `render_time_ms` is the median over the images. It no longer contains compilations, the clipping and the color correction of the image, or earlier work that is still running on the GPU.
@@ -23,7 +25,8 @@ Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians,
 - The environment variables `GSPLAT_INPUT_CAPTURE_*` are now `SPLATAX_CAPTURE_RENDER` and `SPLATAX_CAPTURE_DIR`.
 
 ### Added
-- `train_step` takes cameras of every model, also with lens distortion, a rolling shutter, or as a LiDAR.
+- `train_step` takes cameras of every model, also with lens distortion, a rolling shutter, or as a LiDAR, and `uint8` images as well as floating-point ones.
+- `load_checkpoint` converts the parameters and moments if the checkpoint has other types than `TrainConfig.storage`.
 - Further arrays with one row per Gaussian, such as labels, follow the Gaussians through the densification: `create_state(extras=...)`, and any pytree in the functions of `splatax.densify`.
 - `splatax.densify.pad`, `unpad`, and `bucket_capacity` bring the capacity buckets of the training to other training loops.
 - `grow_budget_max` and `post_prune_every` also work without buckets.
@@ -35,14 +38,20 @@ Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians,
 
 ### Performance
 - Outside `jax.jit`, `render` runs a compiled function and reserves memory for 1.5 times the pairs of tiles and Gaussians that the view needs. On an RTX 5090 that other programs used as well, a view of Counter (`--factor 4`, 1.2M Gaussians) takes 3 ms instead of 28 ms and needs 0.11 GB instead of 0.69 GB besides the model. With its gradient, it takes 7 ms instead of 48 ms. The first call takes 2 to 5 s instead of 17 to 26 s.
-- Training steps take as long as in 0.1.10, because the compiled programs are the same.
-- The image metrics are compiled, and XLA no longer compares implementations of their convolutions. An evaluation on Counter (1558 × 1038 pixels) takes 43 ms per image instead of 80 ms. The first call of the metrics takes 0.4 s instead of 8 s, and their peak memory is 0.2 GB instead of 0.8 GB.
+- **Whole trainings**: on an otherwise idle RTX 5090 and with an empty compilation cache, 30,000 steps on the seven Mip-NeRF 360 scenes take 45 s on average instead of 76 s (Garden 57 s instead of 108 s, Counter 38 s instead of 55 s), and `mcmc_1m` on Garden takes 29 s instead of 47 s. The peak memory falls from 3.0 to 2.1 GB on average (Garden from 4.8 to 3.2 GB). PSNR, SSIM, and LPIPS are the same within the differences between two runs. The following points contribute.
+- **Fewer passes over the memory**: the updates of the higher spherical harmonics, 45 of the 59 values of a Gaussian, are applied every 10 steps in one pass, each with the gradient and the learning rate of its step (`TrainConfig.shN_update_every`, `--shN-update-every`; 1 updates in every step). The kernels of a step on Garden (4.3M Gaussians) take 1.66 ms instead of 2.09 ms with an update in every step, and those on Counter (1.2M) 0.91 ms instead of 1.02 ms. In between, the images show coefficients that are up to 9 steps old, and the waiting gradients take 61 bytes per Gaussian. PSNR, SSIM, and LPIPS after 30,000 steps on the seven Mip-NeRF 360 scenes differ by no more than between two runs.
+- **Shorter numbers between the steps**: `TrainConfig.storage` (`--storage`) selects the types of the arrays that wait between two steps, which still compute with float32. The default `"compact"` keeps the coefficients of the higher spherical harmonics as float16 and all Adam moments as bfloat16, and rounds them at random without a bias, so that small updates count. The parameters and moments of a Gaussian take 382 bytes instead of 708, and the kernels of a step take 17 % (Garden) and 7 % (Counter) less time than with `"float32"`, which keeps the former types. The quality is the same with both strategies.
+- The kernels of the optimizer ask for more rows at once, so that they wait less for the memory, and the tiles of the loss kernel fit the size of the image.
+- **All kinds of steps**: steps with learned poses, color corrections, or several cameras now use the same optimizer kernels as the others. On Counter (1.2M Gaussians) and a shared RTX 5090, a step takes 3.8 ms instead of 6.1 ms with `pose_opt`, 8.1 ms instead of 12.6 ms with two cameras, and 3.4 ms instead of 4.7 ms with PPISP. They need 21 to 30 % less memory.
+- **No waiting for compilations**: on a GPU, other threads compile the programs for a larger capacity, the start of a loss term, and similar changes while the training goes on. Only the first step waits. With an empty compilation cache, the first 5,000 steps of `splatax-train` on Garden take 23 s instead of 55 s. The capacity now follows the growth of the scene, and with `MCMCStrategy`, the arrays have room for all Gaussians from the start.
+- **Images**: each training image is decoded once and stays in pinned host memory as `uint8`, if all of them fit into 4 GiB (`cache_images="auto"`, the new default). 6,000 to 7,000 images of 1558 × 1038 pixels per second reach the GPU. Decoding them again for each use, as before, kept four processes busy and delivered 400 to 560.
+- The image metrics are compiled, and XLA no longer compares implementations of their convolutions. Threads decode the held-out images in advance. An evaluation on Counter (1558 × 1038 pixels) takes 16 ms per image instead of 80 ms. The first call of the metrics takes 0.4 s instead of 8 s, and their peak memory is 0.2 GB instead of 0.8 GB.
 - After an evaluation, a checkpoint, or an export, the training goes on at once. The next step used to upload the model again, which took 0.4 s with 2.1M Gaussians.
 - `examples/simple_trainer.py` pads the Gaussians to capacity buckets like `splatax-train`, so that it compiles fewer steps. 3,000 steps on Garden (`--resolution 4`) take 49 s instead of 97 s with 3DGS, 31 s instead of 91 s with MCMC, and 27 s instead of 78 s with 3DGUT, at the same PSNR.
 - `examples/av_trainer.py` trained without compilation. A step now takes 22 ms instead of 2.9 s.
 
 ### Fixed
-- The model of a `--deterministic` run could differ in its last bits between two runs on a busy GPU, because XLA measures while it compiles which implementation of a small sum is faster. The steps are now compiled without these measurements. For 0.1.10, `XLA_FLAGS=--xla_gpu_autotune_level=0` has the same effect, and the models of the two versions are then bitwise equal.
+- The model of a `--deterministic` run could differ in its last bits between two runs on a busy GPU, because XLA measures while it compiles which implementation of a small sum is faster. The steps are now compiled without these measurements. For 0.1.10, `XLA_FLAGS=--xla_gpu_autotune_level=0` has the same effect.
 - On a GPU, `spherical_harmonics` read beyond the end of the coefficients for some shapes that need broadcasting, such as `(2, 1, N, K, 3)` with a batch of `(2, 3)` scenes. `splatax.ops.spherical_harmonics` evaluates these shapes in pure JAX.
 - A batch of scenes that share cameras with lens distortion got wrong images from the unscented transform (3DGUT).
 - On Hopper and Blackwell GPUs, the gradient of the camera in 2DGS was added to whatever was in memory if a step had one camera (0.1.2 to 0.1.10). Trainings with `pose_opt` could therefore learn wrong poses. A training on Counter was not affected.
