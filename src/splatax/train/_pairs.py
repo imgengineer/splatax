@@ -28,11 +28,13 @@ class PairBuffer(NamedTuple):
         size: Buffer that leaves room for the largest known number of pairs, 0 if the initial size
             does.
         demand: Buffer that an overflow asked for, 0 if there was none.
+        required: Largest number of pairs before the last :func:`check_pairs`.
     """
 
     record: Array
     size: int = 0
     demand: int = 0
+    required: int = 0
 
 
 class PairLimits(NamedTuple):
@@ -89,10 +91,20 @@ def check_pairs(buffer: PairBuffer, limits: PairLimits) -> PairBuffer:
             RuntimeWarning,
             stacklevel=3,
         )
-    if (
-        limits.reserved is not None
-        and limits.reserved < limits.default
-        and required >= int(0.75 * limits.reserved)
-    ):
-        size = min(round_up_isects(max(2 * required, int(1.5 * limits.reserved))), limits.default)
-    return PairBuffer(empty_record(next(iter(buffer.record.devices()))), size, demand)
+    if limits.reserved is not None:
+        enlarged = _with_room(limits, required)
+        size = enlarged if enlarged > limits.reserved else size
+    return PairBuffer(empty_record(next(iter(buffer.record.devices()))), size, demand, required)
+
+
+def expected_size(buffer: PairBuffer, limits: PairLimits) -> int | None:
+    """``RenderConfig.max_intersections`` when there are 25 % more pairs than now."""
+    return None if limits.reserved is None else _with_room(limits, int(1.25 * buffer.required))
+
+
+def _with_room(limits: PairLimits, required: int) -> int:
+    """The reserved size, or the first larger one of which ``required`` pairs fill less than 75 %."""
+    size = limits.reserved or 0
+    while size < limits.default and required >= 0.75 * size:
+        size = min(round_up_isects(size + 1), limits.default)
+    return size

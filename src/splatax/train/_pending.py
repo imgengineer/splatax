@@ -13,6 +13,7 @@ import numpy as np
 from jax import Array
 
 from .._src.backend import use_cute, use_pallas
+from .._src.compilation import jit, zeros
 from .._src.ops.adam import merged_sh_adam
 from ._config import B1, B2, EPS, TrainConfig, current_sh_degree, learning_rates, random_seed
 
@@ -44,12 +45,10 @@ class PendingUpdates(NamedTuple):
 def empty_updates(config: TrainConfig, capacity: int, device: jax.Device) -> PendingUpdates:
     """Memory for the gradients of ``config.shN_update_every`` steps."""
     k = config.shN_update_every
-    return PendingUpdates(
-        0,
-        jnp.zeros((k, capacity, 3), dtype=jnp.bfloat16, device=device),
-        jnp.zeros((k, -(-capacity // 32)), dtype=jnp.int32, device=device),
-        jnp.zeros((k, 3), dtype=jnp.float32, device=device),
-    )
+    color_grads = (k, capacity, 3), jnp.bfloat16
+    visible = (k, -(-capacity // 32)), jnp.int32
+    offsets = (k, 3), jnp.float32
+    return PendingUpdates(0, *zeros(device, color_grads, visible, offsets))
 
 
 def apply_updates(
@@ -109,5 +108,5 @@ def _update(
     return update(*old, *args, b1=B1, b2=B2, eps=EPS)
 
 
-_updated = jax.jit(_update, static_argnums=0)
-_updated_in_place = jax.jit(_update, static_argnums=0, donate_argnums=1)
+_updated = jit(_update, static_argnames=("backend",))
+_updated_in_place = jit(_update, static_argnames=("backend",), donate_argnums=1)

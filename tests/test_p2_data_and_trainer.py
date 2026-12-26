@@ -594,7 +594,7 @@ def test_images_with_and_without_a_mask_share_a_training_step(tmp_path: Path, mo
     points = jnp.array([[0.0, 0.0, 2.0], [0.1, 0.0, 3.0]])
     config = TrainConfig(max_steps=6, sh_degree=0, num_workers=0)
     train_and_evaluate(frames, points, points, config)
-    assert [step._cache_size() for step in steps.values()] == [1]
+    assert [step._jitted._cache_size() for step in steps.values()] == [1]
 
 
 def test_view_command_starts_at_the_first_camera_of_a_normalized_model(tmp_path: Path):
@@ -710,7 +710,7 @@ def test_learning_rate_of_the_positions_decays_without_a_compilation(monkeypatch
     # The first update of Adam is 0.1 / sqrt(0.001) times the learning rate and this correction.
     want = np.multiply(rates[:2], bias) * 0.1 / 0.001**0.5
     np.testing.assert_allclose(changes, want, rtol=5e-3)
-    assert [step._cache_size() for step in steps.values()] == [1]
+    assert [step._jitted._cache_size() for step in steps.values()] == [1]
 
 
 def test_checkpoint_overwrite_protects_unrelated_files(tmp_path: Path):
@@ -852,7 +852,7 @@ def test_checkpoints_of_older_versions(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(_checkpoint, "_read", lambda directory: file | {"aux": dict(file["aux"])})
     resumed = load_checkpoint(tmp_path, create_state(gaussians, config))
     assert (resumed.step, resumed.scene_scale, resumed.stats.num_initial) == (1, 2.0, 8)
-    assert resumed.shn_threshold == -1.0 and resumed.pairs[1:] == (0, 0)
+    assert resumed.shn_threshold == -1.0 and resumed.pairs[1:] == (0, 0, 0)
     arrays = state_arrays(resumed)
     np.testing.assert_array_equal(arrays["extras.component_index"], tags // 4)
     np.testing.assert_array_equal(arrays["extras.tag"], tags)

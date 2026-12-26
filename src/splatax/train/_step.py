@@ -15,6 +15,7 @@ import numpy as np
 import optax
 from jax import Array
 
+from .._src.compilation import jit
 from .._src.numerics import REPRODUCIBLE, _f32_to_bf16_sr
 from .._src.ops.adam import adam
 from .._src.pure_jax.sh import _camera_offsets
@@ -140,10 +141,10 @@ class StepOutput(NamedTuple):
 
 @functools.lru_cache(maxsize=32)
 def compiled_step(spec: StepSpec) -> Callable[[StepState, Batch, StepInputs], StepOutput]:
-    """The step for ``spec``, which JAX compiles at the first call."""
+    """The step for ``spec``, which JAX compiles at the first call or in ``compile_soon``."""
     options = REPRODUCIBLE if spec.render.deterministic else None
     step = functools.partial(_compiled_step, spec)
-    return jax.jit(step, donate_argnums=(0,), compiler_options=options)
+    return jit(step, donate_argnums=(0,), compiler_options=options)
 
 
 def _compiled_step(

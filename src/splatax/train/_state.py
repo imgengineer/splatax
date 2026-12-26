@@ -17,7 +17,9 @@ from flax import nnx, struct
 from jax import Array
 
 from .._src.backend import use_pallas
-from ..densify import DefaultStats, DefaultStrategy, bucket_capacity
+from .._src.compilation import zeros
+from ..densify import DefaultStats, DefaultStrategy, MCMCStrategy, bucket_capacity
+from ..densify._ops_mcmc import num_new_gaussians
 from ..densify._padding import resized, resized_gaussians
 from ..gaussians import Gaussians
 from ..nn import PPISP, BilateralGrid, PoseCorrection
@@ -71,6 +73,8 @@ class TrainState(struct.PyTreeNode):
             ``TrainConfig.shn_active_ratio``. Negative if all are in use.
         sorted_at: Step after which the Gaussians were last sorted along a space-filling curve, or
             -1. This speeds up the rendering of large scenes.
+        planned_capacity: Number of rows that the arrays get when they are full, or 0 if there is
+            no plan yet. On a GPU, other threads already compile for it.
         pairs: Memory for the (tile, Gaussian) pairs.
         config: Settings.
         scene_scale: Size of the scene, which multiplies the learning rate of the positions and the
@@ -89,6 +93,7 @@ class TrainState(struct.PyTreeNode):
     extras: dict[str, Array]
     shn_threshold: float
     sorted_at: int
+    planned_capacity: int
     pairs: PairBuffer
     config: TrainConfig = struct.field(pytree_node=False)
     scene_scale: float = struct.field(pytree_node=False)
@@ -126,7 +131,7 @@ def from_dict(arrays: Mapping[str, Array]) -> Gaussians:
 
 def array_device(x: Array) -> jax.Device:
     """The device of an array that is not sharded."""
-    return next(iter(x.devices()))
+    return next(iter(x.sharding.device_set))
 
 
 def up_to_date(state: TrainState, *, donate: bool = False) -> TrainState:
@@ -166,12 +171,38 @@ def rendered_gaussians(state: TrainState) -> Gaussians:
     return params
 
 
+def first_capacity(config: TrainConfig, n: int, step: int, device: jax.Device) -> int:
+    """Number of rows for the ``n`` Gaussians before step ``step`` of a training.
+
+    On a GPU, where unused rows take almost no time, it leaves room for the Gaussians that the
+    strategy will add, so that the arrays do not have to grow at once.
+    """
+    strategy, stop = config.strategy, min(config.strategy.refine_stop_iter, config.max_steps)
+    if config.use_bucketing and device.platform == "gpu":
+        if isinstance(strategy, MCMCStrategy):
+            for s in range(step, stop):
+                if strategy.refines_at(s):
+                    n += num_new_gaussians(n, strategy.cap_max)
+            return max(-(-n // 1024) * 1024, config.bucket_min_size)
+        if max(step, strategy.refine_start_iter) < stop:
+            n = max(n, min(4 * n, 1 << 20, most_gaussians(strategy)))
+    return training_capacity(config, n)
+
+
+def most_gaussians(strategy: DefaultStrategy | MCMCStrategy) -> int:
+    """Number of Gaussians up to which the strategy adds more."""
+    if isinstance(strategy, MCMCStrategy):
+        return strategy.cap_max
+    return 1 << 31 if strategy.grow_budget_max is None else strategy.grow_budget_max
+
+
 def training_capacity(config: TrainConfig, n: int, previous: int = 0) -> int:
-    """Number of rows for ``n`` Gaussians. ``previous`` stays while more than half of it is used."""
+    """Number of rows for ``n`` Gaussians. ``previous`` stays while more than 1/16 of it is used."""
     if not config.use_bucketing:
         return n
-    capacity = bucket_capacity(n, min_size=config.bucket_min_size, step=config.bucket_step)
-    return previous if capacity < previous and n > previous // 2 else capacity
+    if previous // 16 < n <= previous:
+        return previous
+    return bucket_capacity(n, min_size=config.bucket_min_size, step=config.bucket_step)
 
 
 def uses_stats(config: TrainConfig, step: int) -> bool:
@@ -195,13 +226,10 @@ def empty_stats(
 ) -> DefaultStats:
     """Statistics of no steps, for step ``step``."""
 
-    def zeros(is_used: bool) -> Array:
-        return jnp.zeros(capacity if is_used else 1, dtype=jnp.float32, device=device)
-
     has_stats = uses_stats(config, step)
-    return DefaultStats(
-        zeros(has_stats), zeros(has_stats), zeros(uses_radii(config, step)), num_initial
-    )
+    is_used = (has_stats, has_stats, uses_radii(config, step))
+    specs = [((capacity if used else 1,), jnp.float32) for used in is_used]
+    return DefaultStats(*zeros(device, *specs), num_initial)
 
 
 def pose_optimizer(learning_rate: float, weight_decay: float) -> optax.GradientTransformation:
@@ -301,7 +329,7 @@ def create_state(
         for specs in moment_shapes(params, config.shN_moments)
     ]
     device = array_device(jnp.asarray(gaussians.means))
-    capacity = training_capacity(config, n)
+    capacity = first_capacity(config, n, 0, device)
     return place_state(
         TrainState(
             step=0,
@@ -317,6 +345,7 @@ def create_state(
             extras={name: np.asarray(x) for name, x in (extras or {}).items()},
             shn_threshold=-1.0,
             sorted_at=-1,
+            planned_capacity=0,
             pairs=PairBuffer(empty_record(device)),
             config=config,
             scene_scale=float(scene_scale),
@@ -344,7 +373,7 @@ def place_state(state: TrainState, device: jax.Device) -> TrainState:
     JAX would compile it again for the second step otherwise.
     """
     n = state.num_gaussians
-    capacity = training_capacity(state.config, n)
+    capacity = first_capacity(state.config, n, state.step, device)
     for name, x in state.extras.items():
         if x.shape[:1] != (n,):
             raise ValueError(f"extras[{name!r}] needs {n} rows, one per Gaussian, got {x.shape}")

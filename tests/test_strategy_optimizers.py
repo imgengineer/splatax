@@ -227,10 +227,12 @@ def test_default_refine_device_plan_matches_host_refine(request, step, options):
         (*refined[:2], parents, keys.key),
         scene_scale=1.3,
     )
-    # The old capacity stays while more than half of it is used, except after a mere pruning.
+    # The old capacity stays if it suffices, except after a mere pruning.
     n_new = refined[0].num_gaussians
-    fits = 37 * math.ceil(n_new / 37)
-    assert capacity == (max(fits, 1024) if case != "post_prune" and n_new > 512 else fits)
+    if case == "post_prune" or n_new > 1024:
+        assert capacity == 37 * math.ceil(n_new / 37)
+    else:
+        assert capacity == 1024
 
 
 @pytest.mark.parametrize(

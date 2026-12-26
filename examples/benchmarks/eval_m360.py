@@ -715,7 +715,7 @@ def run_train(
         make_u8_to_f32_transfer,
         prefetch_to_device,
     )
-    from splatax.densify import DefaultStrategy, MCMCStrategy, bucket_capacity
+    from splatax.densify import DefaultStrategy, MCMCStrategy
     from splatax.train import Batch, TrainConfig, create_state, train_step
 
     spec = CONFIGS[config_name]
@@ -774,20 +774,10 @@ def run_train(
         opacity=float(spec["init_opacity"]),
         scale=float(spec["init_scale"]),
     )
-    # Every change of capacity bucket recompiles the CuTe kernels (~2.5 s), so skip the early ones
-    # where that leaves the reported peak memory alone. MCMC grows to exactly cap_max: start one
-    # bucket below the final one (for 1M/2M/3M that is the bucket holding 85% of cap_max). Starting
-    # in the final bucket saves one more change, but then every growth refine reallocates
-    # full-capacity arrays and the allocator's peak rises (1.30 -> 1.34 GB on garden at 1M). 3DGS
-    # default densification reaches the 2**20 bucket on every scene (smallest measured: absgrad
-    # counter, 1.05M), so that floor leaves the final bucket unchanged. 2DGS scenes can end below
-    # it (counter: 0.74M) and keep the default.
-    if spec["strategy"] == "mcmc":
-        bucket_min_size = bucket_capacity(int(0.85 * spec["cap_max"]))
-    elif spec["mode"] == "3dgs":
-        bucket_min_size = 1 << 20
-    else:
-        bucket_min_size = 1024
+    # The default densification of 3DGS ends above 2**20 Gaussians on every scene (smallest measured:
+    # absgrad on counter, 1.05M), so this floor only skips smaller capacities on the way. 2DGS scenes
+    # can end below it (counter: 0.74M). MCMC starts with its final capacity on a GPU.
+    bucket_min_size = 1 << 20 if (spec["strategy"], spec["mode"]) == ("default", "3dgs") else 1024
     cfg = TrainConfig(
         method=spec["mode"],
         strategy=strategy,

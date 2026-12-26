@@ -159,7 +159,11 @@ def _assert_same_arrays(a: TrainState, b: TrainState) -> None:
     expected = state_arrays(b)
     for name, x in state_arrays(a).items():
         scale = np.abs(expected[name]).max(initial=0.0)
-        np.testing.assert_allclose(x, expected[name], rtol=1e-4, atol=1e-5 * scale, err_msg=name)
+        if name in ("exp_avg.shN", "exp_avg_sq.shN"):
+            # With another order, a color gradient can round to the other neighbor in bfloat16.
+            scale = scale + 1e3 * np.abs(expected[name]).max(axis=(1, 2), keepdims=True)
+        error = np.abs(x - expected[name])
+        assert np.all(error <= 1e-4 * np.abs(expected[name]) + 1e-5 * scale), (name, error.max())
 
 
 def _state_with_waiting_updates(gaussians: Gaussians, config: TrainConfig) -> TrainState:
@@ -171,6 +175,7 @@ def _state_with_waiting_updates(gaussians: Gaussians, config: TrainConfig) -> Tr
     return state.replace(step=7, pending=pending)
 
 
+@pytest.mark.usefixtures("tight_capacities")
 def test_waiting_updates_belong_to_the_model(tmp_path: Path):
     """``TrainState.gaussians`` and checkpoints include them, and leave the state as it is."""
     gaussians, batch = small_scene(40, sh_degree=2)

@@ -13,12 +13,13 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from .._src.compilation import jit
 from ..gaussians import Gaussians
 
 _Params = TypeVar("_Params")
 
 
-@jax.jit
+@jit
 def _split_rng_key_jit(cur: Array) -> tuple[Array, Array]:
     k1, k2 = jax.random.split(cur)
     return k1, k2
@@ -285,14 +286,14 @@ def _quat_rotate_vec(quats: Array, vecs: Array) -> Array:
     return vecs + q_w * t + jnp.cross(q_xyz, t)
 
 
-@functools.partial(jax.jit, donate_argnums=(0,))
+@functools.partial(jit, donate_argnums=(0,))
 def _gpu_reset_bucket_opacity(opas: Array, n: Array, max_logit: Array) -> Array:
     """Clamp active opacity logits to ``<= max_logit`` and keep inactive tail at ``-100`` on GPU."""
     active = jnp.arange(opas.shape[0], dtype=jnp.int32) < n
     return jnp.where(active, jnp.minimum(opas, max_logit), jnp.asarray(-100.0, dtype=opas.dtype))
 
 
-@functools.partial(jax.jit, static_argnames=("pad_kind",))
+@functools.partial(jit, static_argnames=("pad_kind",))
 def _gpu_gather_bucket_param_special(
     arr: Array, src_idx: Array, valid: Array, *, pad_kind: str
 ) -> Array:
@@ -317,7 +318,7 @@ def _gpu_gather_bucket_param(arr: Array, src_idx: Array, valid: Array, *, pad_ki
     return _gpu_gather_bucket_moment(arr, src_idx, valid)
 
 
-@jax.jit
+@jit
 def _gpu_gather_bucket_moment_jit(arr: Array, src_idx: Array, keep_mom: Array) -> Array:
     """Gather a non-empty Adam moment tensor along axis 0 on GPU and zero new/inactive slots."""
     gathered = arr[src_idx]
@@ -345,7 +346,7 @@ def _morton_part1by2_u32(v: Array) -> Array:
     return v
 
 
-@jax.jit
+@jit
 def _gpu_morton_order_bucket(means: Array, n: Array) -> Array:
     """Compute a stable 30-bit 3D Morton permutation keeping padded tail slots fixed.
 
@@ -379,13 +380,13 @@ def _gpu_morton_order_bucket(means: Array, n: Array) -> Array:
     return jnp.argsort(code, stable=True).astype(jnp.int32)
 
 
-@jax.jit
+@jit
 def _gpu_permute_axis0(arr: Array, order: Array) -> Array:
     """Gather ``arr`` along axis 0 using static-shape permutation indices."""
     return arr[order]
 
 
-@functools.partial(jax.jit, static_argnames=("chunk",), donate_argnums=(0,))
+@functools.partial(jit, static_argnames=("chunk",), donate_argnums=(0,))
 def _gpu_permute_axis1_chunk(arr: Array, order: Array, start: Array, *, chunk: int) -> Array:
     """Permute a slice along axis 1 of a 3D bucket tensor in place to bound peak VRAM."""
     sl = jax.lax.dynamic_slice_in_dim(arr, start, chunk, axis=1)

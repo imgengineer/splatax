@@ -13,6 +13,26 @@ import pytest
 os.environ.setdefault("SPLATAX_COMPILATION_CACHE", "0")
 
 
+@pytest.fixture
+def no_other_threads(monkeypatch):
+    """Training on a GPU without other threads that compile, as on the CPU."""
+    from splatax.train import _ahead
+
+    monkeypatch.setattr(_ahead, "_PLATFORMS", ())
+
+
+@pytest.fixture
+def tight_capacities(monkeypatch, no_other_threads):
+    """Training arrays without room for further Gaussians on a GPU, as on the CPU."""
+    from splatax.train import _checkpoint, _state
+
+    def first_capacity(config, n, step, device):
+        return _state.training_capacity(config, n)
+
+    for module in (_state, _checkpoint):
+        monkeypatch.setattr(module, "first_capacity", first_capacity)
+
+
 def pytest_collection_modifyitems(items):
     """Skip optional backend tests once, after pytest has collected them."""
     from splatax._src.backend import cute_available, pallas_available

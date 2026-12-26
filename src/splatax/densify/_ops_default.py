@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from .._src.numerics import NO_AUTOTUNING
+from .._src.compilation import jit
 from ..gaussians import Gaussians
 from ._ops_common import (
     PaddedChange,
@@ -215,7 +215,7 @@ def _revised_split_opacity(opacities: Array) -> Array:
     return jnp.log(alpha_new / (1.0 - alpha_new))
 
 
-@functools.partial(jax.jit, static_argnames=("revised_opacity",))
+@functools.partial(jit, static_argnames=("revised_opacity",))
 def _gpu_default_refine_code(
     scales: Array,
     opacities: Array,
@@ -289,9 +289,7 @@ def _gpu_default_refine_code(
     return code.astype(jnp.uint8), jnp.stack([n_dupli, n_split, n_prune])
 
 
-@functools.partial(
-    jax.jit, static_argnames=("next_cap", "revised_opacity"), compiler_options=NO_AUTOTUNING
-)
+@functools.partial(jit, static_argnames=("next_cap", "revised_opacity"))
 def _gpu_default_refine_layout(
     code: Array,
     means: Array,
@@ -364,27 +362,68 @@ def plan_refinement_on_device(
     ``max_logit`` limits the opacities afterwards. Returns ``None`` if nothing changes, and the new
     number of Gaussians.
     """
-    scales, opacities = params["scales"], params["opacities"]
-    if limits.max_gaussians is not None:
-        limits = limits._replace(max_gaussians=jnp.asarray(limits.max_gaussians, dtype=jnp.int32))
-    code, counts = _gpu_default_refine_code(
-        scales, opacities, grad2d, count, radii, n, limits, revised_opacity=revised_opacity
-    )
+    code, counts = _codes(params, grad2d, count, radii, n, limits, revised_opacity)
     n_dupli, n_split, n_prune = np.asarray(counts).tolist()
     n_new = n + n_dupli + n_split - n_prune
     next_cap = capacity(n_new)
-    if n_dupli == n_split == n_prune == 0 and max_logit is None and next_cap == scales.shape[0]:
+    is_unchanged = n_dupli == n_split == n_prune == 0 and next_cap == params["means"].shape[0]
+    if is_unchanged and max_logit is None:
         return None, n
+    return _laid_out(params, code, next_cap, key, max_logit, revised_opacity), n_new
+
+
+def compile_refinement_plan(
+    params: Mapping[str, Array],
+    grad2d: Array,
+    count: Array,
+    radii: Array | None,
+    n: int,
+    capacity: int,
+    limits: RefinementLimits,
+    key: Array,
+    *,
+    revised_opacity: bool,
+) -> PaddedChange:
+    """Compile :func:`plan_refinement_on_device` for a new capacity, in ``compile_soon``."""
+    code, _ = _codes(params, grad2d, count, radii, n, limits, revised_opacity)
+    return _laid_out(params, code, capacity, key, None, revised_opacity)
+
+
+def _codes(
+    params: Mapping[str, Array],
+    grad2d: Array,
+    count: Array,
+    radii: Array | None,
+    n: int,
+    limits: RefinementLimits,
+    revised_opacity: bool,
+) -> tuple[Array, Array]:
+    scales, opacities = params["scales"], params["opacities"]
+    if limits.max_gaussians is not None:
+        limits = limits._replace(max_gaussians=jnp.asarray(limits.max_gaussians, dtype=jnp.int32))
+    return _gpu_default_refine_code(
+        scales, opacities, grad2d, count, radii, n, limits, revised_opacity=revised_opacity
+    )
+
+
+def _laid_out(
+    params: Mapping[str, Array],
+    code: Array,
+    next_cap: int,
+    key: Array,
+    max_logit: float | None,
+    revised_opacity: bool,
+) -> PaddedChange:
     means, scales, opacities, rows, valid, keep_moments = _gpu_default_refine_layout(
         code,
         params["means"],
-        scales,
+        params["scales"],
         params["quats"],
-        opacities,
+        params["opacities"],
         key,
         np.inf if max_logit is None else max_logit,
         next_cap=next_cap,
         revised_opacity=revised_opacity,
     )
     values = {"means": means, "scales": scales, "opacities": opacities}
-    return PaddedChange(values, rows, rows, valid, keep_moments), n_new
+    return PaddedChange(values, rows, rows, valid, keep_moments)

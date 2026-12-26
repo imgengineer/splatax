@@ -166,6 +166,7 @@ def test_custom_loop_collects_the_statistics_of_the_training(absgrad):
         np.testing.assert_allclose(got, getattr(stats, name), rtol=1e-3, atol=1e-7, err_msg=name)
 
 
+@pytest.mark.usefixtures("tight_capacities")
 def test_the_end_of_the_densification_frees_statistics_and_padding():
     gaussians, batch = small_scene(40)
     faint = jnp.arange(40) >= 30
@@ -562,4 +563,4 @@ def test_pallas_schedules_share_one_compiled_step(monkeypatch, options, schedule
     K = jnp.array([[[40.0, 0.0, 16.0], [0.0, 40.0, 16.0], [0.0, 0.0, 1.0]]], jnp.float32)
     batch = Batch(Cameras(jnp.eye(4)[None], K, 16, 16), jnp.full((1, 16, 16, 3), 0.5))
     run_steps(create_state(gaussians, config), batch, schedule)
-    assert [step._cache_size() for step in steps.values()] == [1]
+    assert [step._jitted._cache_size() for step in steps.values()] == [1]

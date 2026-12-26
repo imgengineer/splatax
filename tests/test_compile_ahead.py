@@ -1,0 +1,280 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for the compilation in other threads, before the training needs a program."""
+
+from __future__ import annotations
+
+import functools
+import threading
+import time
+from collections.abc import Iterator
+from types import SimpleNamespace
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from _pallas_helpers import _backend_env
+from _training import small_scene, state_arrays
+from splatax._src import compilation
+from splatax._src.compilation import compile_soon, jit, shapes, zeros
+from splatax.densify import DefaultStrategy, MCMCStrategy, bucket_capacity
+from splatax.train import TrainConfig, TrainState, _ahead, create_state, train_step
+from splatax.train._pairs import PairBuffer, PairLimits, check_pairs, expected_size
+from splatax.train._state import first_capacity, training_capacity
+
+_BACKENDS = [
+    pytest.param("jax"),
+    pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
+    pytest.param("cute", marks=pytest.mark.cute),
+]
+
+
+@pytest.fixture
+def compiled_here() -> Iterator[list[str]]:
+    """Names of the functions that the thread of the test compiles."""
+    names, thread = [], threading.get_ident()
+
+    def listener(event: str, duration: float, **kwargs: str) -> None:
+        is_here = threading.get_ident() == thread
+        if is_here and event == "/jax/core/compile/backend_compile_duration":
+            names.append(kwargs["fun_name"])
+
+    jax.monitoring.register_event_duration_secs_listener(listener)
+    yield names
+    jax.monitoring.unregister_event_duration_listener(listener)
+
+
+@pytest.fixture(autouse=True)
+def no_earlier_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(compilation, "_jobs", {})
+
+
+def _wait_for_other_threads() -> None:
+    for job in list(compilation._jobs.values()):
+        job.result()
+
+
+def test_functions_find_the_programs_of_other_threads(compiled_here):
+    @jit
+    def split(key):
+        return tuple(jax.random.split(key))
+
+    @functools.partial(jit, static_argnames=("m",))
+    def chosen(tree, key, n, limits, *, m):
+        rows = jax.random.permutation(key, tree["x"].shape[0])[:m]
+        return {"x": tree["x"][rows] * n + limits[0]}, rows
+
+    @functools.partial(jit, donate_argnums=(0,))
+    def doubled(tree):
+        return jax.tree.map(lambda x: 2 * x, tree)
+
+    def both(key, tree, n):
+        key, rest = split(key)
+        tree, rows = chosen(tree, key, n, (0.5, True), m=5)
+        return rest, doubled(tree), rows
+
+    device = jax.devices()[0]
+    key = jax.device_put(jax.random.key(1), device)
+    tree = {"x": jax.device_put(np.arange(12, dtype=np.float32).reshape(6, 2), device)}
+    compile_soon(object(), both, *shapes((key, tree)), 3)
+    job = next(reversed(compilation._jobs.values()))
+    rest, result, rows = job.result()
+    assert rest.dtype == key.dtype and rows.shape == (5,)
+    assert (result["x"].shape, result["x"].dtype) == ((5, 2), jnp.float32)
+
+    compiled_here.clear()
+    _, result, rows = both(key, tree, 7)
+    assert compiled_here == []
+    # Another static argument is another program.
+    chosen(tree, key, 3, (0.5, True), m=4)
+    assert compiled_here == ["jit(chosen)"]
+    np.testing.assert_allclose(result["x"][:, 0], 2 * (np.asarray(rows) * 2 * 7 + 0.5))
+
+
+def test_a_call_waits_for_the_thread_that_compiles_the_same_program():
+    threads, started = [], threading.Event()
+
+    @jit
+    def slow(x):
+        threads.append(threading.current_thread().name)
+        started.set()
+        time.sleep(0.2)
+        return x + 1
+
+    compile_soon(object(), slow, jax.ShapeDtypeStruct((3,), jnp.float32))
+    assert started.wait(30)
+    np.testing.assert_array_equal(slow(jnp.zeros(3, jnp.float32)), 1.0)
+    assert len(threads) == 1 and threads[0].startswith("splatax-compile")
+
+
+def test_errors_of_other_threads_occur_again():
+    @jit
+    def wrong(x):
+        raise ValueError("wrong shape")
+
+    compile_soon(object(), wrong, jax.ShapeDtypeStruct((3,), jnp.float32))
+    job = next(reversed(compilation._jobs.values()))
+    assert isinstance(job.exception(), ValueError)
+    with pytest.raises(ValueError, match="wrong shape"):
+        wrong(jnp.zeros(3))
+
+
+def test_zeros_are_like_the_results_of_a_step():
+    device = jax.devices()[0]
+    a, b = zeros(device, ((3, 2), jnp.float32), ((5,), jnp.bfloat16))
+    assert (a.shape, a.dtype, b.shape, b.dtype) == ((3, 2), jnp.float32, (5,), jnp.bfloat16)
+    # Another placement of the same array would compile the step again.
+    placed = jax.device_put(np.zeros(1), device)
+    assert a.committed and b.committed and a.sharding == placed.sharding
+    assert not np.any(a) and not np.any(np.asarray(b, np.float32))
+
+
+def _strategy(name: str):
+    if name == "mcmc":
+        return MCMCStrategy(cap_max=300, refine_start_iter=2, refine_every=3, refine_stop_iter=40)
+    return DefaultStrategy(
+        grow_grad2d=2e-3, refine_start_iter=2, refine_every=3, refine_stop_iter=40, reset_every=99
+    )
+
+
+def _train(state: TrainState, batch, num_steps: int, compiled_here: list[str]):
+    """The state after ``num_steps`` steps, the capacities, and what each step had to compile."""
+    capacities, compiled = [], []
+    for _ in range(num_steps):
+        _wait_for_other_threads()
+        compiled_here.clear()
+        state, _ = train_step(state, batch)
+        capacities.append(state.params.means.shape[0])
+        compiled.append(list(compiled_here))
+    return state, capacities, compiled
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize("name", ["default", "mcmc"])
+def test_training_does_not_wait_for_larger_arrays(name, backend, compiled_here, monkeypatch):
+    gaussians, batch = small_scene(120, sh_degree=1)
+    config = TrainConfig(
+        sh_degree=1,
+        sh_degree_interval=1000,
+        max_steps=60,
+        strategy=_strategy(name),
+        bucket_min_size=64,
+        shN_update_every=4,
+    )
+
+    def run(platforms: tuple[str, ...]):
+        monkeypatch.setattr(_ahead, "_PLATFORMS", platforms)
+        state = create_state(gaussians, config)
+        return _train(state, batch, 45, compiled_here)
+
+    with _backend_env(backend):
+        state, capacities, compiled = run(("cpu", "gpu"))
+        assert [i for i, names in enumerate(compiled) if names and i > 6] == []
+        reference, tight, _ = run(())
+    assert capacities[-1] >= state.num_gaussians > 200
+    if name == "default":
+        # A plan can skip a capacity.
+        assert 1 < len(set(capacities)) <= len(set(tight))
+    if jax.default_backend() == "cpu":
+        # The programs are the same, and sums over more rows of zeros only round differently.
+        assert state.num_gaussians == reference.num_gaussians
+        actual, expected = state_arrays(state), state_arrays(reference)
+        for key, x in expected.items():
+            np.testing.assert_allclose(actual[key], x, rtol=2e-3, atol=1e-5, err_msg=key)
+
+
+def test_training_does_not_wait_for_changes_of_the_step(compiled_here, monkeypatch):
+    monkeypatch.setattr(_ahead, "_PLATFORMS", ("cpu", "gpu"))
+    monkeypatch.setattr(_ahead, "_NUM_STEPS", 5)
+    gaussians, batch = small_scene(120, sh_degree=2)
+    # Statistics until step 6, which only refinements before step 6 need, and degree 1 at step 9.
+    strategy = DefaultStrategy(refine_start_iter=99, refine_every=1, refine_stop_iter=6)
+    config = TrainConfig(sh_degree=2, sh_degree_interval=9, max_steps=20, strategy=strategy)
+    # The training looks ahead after refinements and every 100 steps.
+    monkeypatch.setattr(
+        "splatax.train._train_step.refines_at", lambda config, step: step in (2, 5, 11)
+    )
+    with _backend_env("jax"):
+        _, _, compiled = _train(create_state(gaussians, config), batch, 15, compiled_here)
+    assert [i for i, names in enumerate(compiled) if names] == [0]
+
+
+@pytest.mark.parametrize(
+    "growth, planned, max_steps, expected",
+    [
+        (1, 0, 30_000, 0),  # 1,010 of 1,024 rows in 1,000 steps
+        (10, 0, 30_000, 2048),  # 1,100, and 1,200 in 2,000 steps
+        (200, 0, 30_000, 8192),  # 3,000, and 5,000 in 2,000 steps
+        (200, 0, 601, 4096),  # No refinements after step 600
+        (-50, 0, 30_000, 0),
+        (1, 4096, 30_000, 4096),  # The plan stays until the arrays are full
+        (10, 1024, 30_000, 2048),
+    ],
+)
+def test_planned_capacity(growth, planned, max_steps, expected, monkeypatch):
+    gaussians, _ = small_scene(1000, sh_degree=0)
+    strategy = DefaultStrategy(refine_start_iter=0, refine_every=100, refine_stop_iter=25_000)
+    config = TrainConfig(sh_degree=0, max_steps=max_steps, strategy=strategy)
+    monkeypatch.setattr(_ahead, "_PLATFORMS", ())
+    state = create_state(gaussians, config).replace(step=1, planned_capacity=planned)
+    state = state.replace(params=jax.tree.map(lambda x: x[:1024], state.params))
+    assert _ahead.planned_capacity(state, growth) == planned
+    monkeypatch.setattr(_ahead, "_PLATFORMS", ("cpu", "gpu"))
+    assert _ahead.planned_capacity(state, growth) == expected
+    # MCMC knows its last number.
+    config = TrainConfig(sh_degree=0, max_steps=max_steps, strategy=MCMCStrategy(cap_max=1020))
+    assert _ahead.planned_capacity(state.replace(config=config), growth) in (0, planned)
+
+
+def test_first_capacity_has_room_for_the_gaussians_of_the_strategy():
+    gpu, cpu = (SimpleNamespace(platform=name) for name in ("gpu", "cpu"))
+    strategy = MCMCStrategy(cap_max=5000, refine_stop_iter=2500)
+    config = TrainConfig(strategy=strategy, max_steps=3000)
+    # The numbers of the 19 refinements between steps 600 and 2,400
+    n = numbers = 1000
+    numbers = [n := min(5000, int(1.05 * n)) for _ in range(19)]
+    assert first_capacity(config, 1000, 0, gpu) == -(-numbers[-1] // 1024) * 1024
+    # A resumed training gets the same capacity.
+    assert first_capacity(config, numbers[4], 1050, gpu) == first_capacity(config, 1000, 0, gpu)
+    assert first_capacity(config, 5000, 0, gpu) == 5120
+    assert first_capacity(config, 1000, 0, cpu) == bucket_capacity(1000)
+
+    config = TrainConfig()
+    assert first_capacity(config, 1000, 0, gpu) == 4096
+    assert first_capacity(config, 400_000, 0, gpu) == 1 << 20
+    assert first_capacity(config, 1_500_000, 0, gpu) == bucket_capacity(1_500_000)
+    assert first_capacity(config, 1000, 15_000, gpu) == bucket_capacity(1000)
+    assert first_capacity(TrainConfig(max_steps=500), 1000, 0, gpu) == bucket_capacity(1000)
+    assert first_capacity(TrainConfig(use_bucketing=False), 1000, 0, gpu) == 1000
+    budget = TrainConfig(strategy=DefaultStrategy(grow_budget_max=1500))
+    assert first_capacity(budget, 1000, 0, gpu) == 2048
+
+
+def test_capacity_stays_while_it_suffices():
+    config = TrainConfig()
+    assert training_capacity(config, 900, 1000) == 1000
+    assert training_capacity(config, 1000, 1000) == 1000
+    assert training_capacity(config, 1001, 1000) == 1024
+    assert training_capacity(config, 5000, 80_000) == 8192
+    assert training_capacity(config, 5001, 80_000) == 80_000
+
+
+def test_pair_buffer_grows_in_steps_that_are_known_before():
+    record = jnp.zeros(2, jnp.int32)
+    limits = PairLimits(1 << 20, 1 << 23, 1 << 30)
+
+    def checked(required: int) -> PairBuffer:
+        return check_pairs(PairBuffer(record.at[0].set(required), size=7), limits)
+
+    buffer = checked(600_000)
+    assert (buffer.size, buffer.required) == (7, 600_000)
+    assert expected_size(buffer, limits) == 1 << 20
+    buffer = checked(700_000)
+    assert buffer.size == 7 and expected_size(buffer, limits) == 3 << 19
+    assert checked(800_000).size == 3 << 19
+    assert checked(1_500_000).size == 1 << 21
+    assert checked(100_000_000).size == limits.default
+    assert expected_size(buffer, PairLimits(None, 8192, 8192)) is None

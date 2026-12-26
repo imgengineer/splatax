@@ -151,7 +151,7 @@ def test_each_learning_rate_changes_only_its_parameters(monkeypatch, bias_correc
         state, _ = run_steps(create_state(gaussians, changed), batch, [2])
         new = vars(state.gaussians)
         assert {f for f, x in new.items() if jnp.any(x != getattr(gaussians, f))} == {field}
-    assert [step._cache_size() for step in steps.values()] == [1]
+    assert [step._jitted._cache_size() for step in steps.values()] == [1]
 
 
 @pytest.mark.parametrize("options", [{}, {"strategy": MCMCStrategy(), "pose_opt": True}])
@@ -167,7 +167,7 @@ def test_training_step_compiles_once_per_shape(monkeypatch, bucket, committed, o
         batch = batch._replace(target_rgb=jax.device_put(batch.target_rgb, sharding))
     config = TrainConfig(sh_degree=2, use_bucketing=bucket, **options)
     run_steps(create_state(gaussians, config), batch, (0, 21, 22, 23))  # only step 0 is checked
-    assert [step._cache_size() for step in steps.values()] == [1]
+    assert [step._jitted._cache_size() for step in steps.values()] == [1]
 
 
 def test_optional_inputs_share_one_compiled_step(monkeypatch):
@@ -189,7 +189,7 @@ def test_optional_inputs_share_one_compiled_step(monkeypatch):
     )
     state, losses = run_steps(create_state(gaussians, config), batch, range(2))
     assert np.all(np.isfinite(losses))
-    assert [step._cache_size() for step in steps.values()] == [1]
+    assert [step._jitted._cache_size() for step in steps.values()] == [1]
     assert state.exp_avg_sq.shN.dtype == jnp.bfloat16
     assert jnp.any(state.aux.pose_embeds != 0)
     assert jnp.any(state.aux.post_params["exposure"] != 0)
@@ -265,6 +265,7 @@ def _padded_and_plain(
     return create_state(gaussians, config, **options), create_state(gaussians, plain, **options)
 
 
+@pytest.mark.usefixtures("tight_capacities")
 @pytest.mark.parametrize("method", ["3dgs", "3dgut"])
 def test_mcmc_trains_the_same_with_padding(method):
     gaussians, batch = small_scene(73, seed=505)
@@ -289,6 +290,7 @@ def test_mcmc_trains_the_same_with_padding(method):
     _assert_same_training(padded, plain)
 
 
+@pytest.mark.usefixtures("tight_capacities")
 def test_mcmc_relocates_in_exactly_full_arrays():
     """A number of Gaussians that is equal to the capacity needs no larger arrays."""
     n, capacity = 61, 64
@@ -325,6 +327,7 @@ def test_mcmc_relocates_in_exactly_full_arrays():
     _assert_same_training(padded, plain)
 
 
+@pytest.mark.usefixtures("tight_capacities")
 def test_default_strategy_grows_out_of_exactly_full_arrays():
     n = 64
     gaussians, batch = small_scene(n, seed=616)
@@ -403,6 +406,7 @@ def _live_bytes() -> int:
     return sum(x.nbytes for x in jax.live_arrays())
 
 
+@pytest.mark.usefixtures("tight_capacities")
 @pytest.mark.parametrize(
     "strategy",
     [
@@ -760,7 +764,7 @@ def test_images_with_different_numbers_of_depth_samples_share_a_step(tmp_path: P
     points = np.random.default_rng(0).uniform(-0.7, 0.7, (24, 3)) + [0.0, 0.0, 3.5]
     config = TrainConfig(max_steps=8, sh_degree=1, depth_loss=True, num_workers=0)
     train_and_evaluate(frames, points, np.full((24, 3), 0.5), config)
-    assert [step._cache_size() for step in steps.values()] == [1]
+    assert [step._jitted._cache_size() for step in steps.values()] == [1]
 
 
 def test_checkpoint_restores_the_shn_threshold(tmp_path: Path):

@@ -14,7 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from .._src.numerics import NO_AUTOTUNING, _quat_to_rotmat
+from .._src.compilation import jit
+from .._src.numerics import _quat_to_rotmat
 from ..gaussians import Gaussians
 from ._ops_common import (
     KeySequence,
@@ -139,7 +140,7 @@ def plan_mcmc_refinement(
     if 0 < dead.size < n:
         change = _relocation(gaussians, dead, keys.next(), min_opacity)
         gaussians = gaussians.replace(**change.values)
-    n_add = _num_new(n, cap_max)
+    n_add = num_new_gaussians(n, cap_max)
     if n_add > 0:
         added = _addition(gaussians, n_add, keys.next(), min_opacity)
         if change is not None:
@@ -153,7 +154,8 @@ def plan_mcmc_refinement(
     return change
 
 
-def _num_new(n: int, cap_max: int) -> int:
+def num_new_gaussians(n: int, cap_max: int) -> int:
+    """How many Gaussians a refinement adds to ``n``: 5 %, up to ``cap_max`` in total."""
     return max(0, min(int(cap_max), int(1.05 * n)) - n)
 
 
@@ -223,7 +225,7 @@ def _multinomial_sample_2level_host(
     return np.asarray(idx)[:n_items].astype(np.int32, copy=False)
 
 
-@jax.jit
+@jit
 def _gpu_mcmc_dead_counts(opacities: Array, n: Array, min_opacity: Array) -> Array:
     """Return ``[n_dead, n_alive]`` on device (8B D2H)."""
     active = jnp.arange(opacities.shape[0], dtype=jnp.int32) < n
@@ -304,12 +306,10 @@ def _added(
     return scales, opacities, sampled_idx, new_scales, new_opas
 
 
-_gpu_mcmc_reloc_inplace = functools.partial(
-    jax.jit, static_argnames=("k_reloc",), donate_argnums=(0, 1)
-)(_relocated)
+_gpu_mcmc_reloc_inplace = jit(_relocated, static_argnames=("k_reloc",), donate_argnums=(0, 1))
 
 
-@functools.partial(jax.jit, static_argnames=("k_add",), donate_argnums=(0, 1))
+@functools.partial(jit, static_argnames=("k_add",), donate_argnums=(0, 1))
 def _gpu_mcmc_add_inplace(
     scales: Array,
     opacities: Array,
@@ -332,7 +332,7 @@ def _gpu_mcmc_add_inplace(
     return scales, opacities, new_idx, sampled_idx
 
 
-@functools.partial(jax.jit, static_argnames=("k_reloc", "k_add", "next_cap"))
+@functools.partial(jit, static_argnames=("k_reloc", "k_add", "next_cap"))
 def _gpu_mcmc_plan_grow(
     scales: Array,
     opacities: Array,
@@ -412,9 +412,39 @@ def plan_mcmc_refinement_on_device(
     """
     n_dead, n_alive = np.asarray(_gpu_mcmc_dead_counts(opacities, n, min_opacity)).tolist()
     n_reloc = n_dead if n_alive > 0 else 0
-    n_add = _num_new(n, cap_max)
+    n_new = n + num_new_gaussians(n, cap_max)
+    change = _planned(scales, opacities, n, n_reloc, n_new, capacity(n_new), keys, min_opacity)
+    return change, n_new
+
+
+def compile_mcmc_plan(
+    scales: Array,
+    opacities: Array,
+    n: int,
+    capacity: int,
+    keys: KeySequence,
+    *,
+    cap_max: int,
+    min_opacity: float,
+) -> PaddedChange | InPlaceChange | None:
+    """Compile :func:`plan_mcmc_refinement_on_device` for a new capacity, in ``compile_soon``."""
+    _gpu_mcmc_dead_counts(opacities, n, min_opacity)
+    n_new = n + num_new_gaussians(n, cap_max)
+    return _planned(scales, opacities, n, 1, n_new, capacity, keys, min_opacity)
+
+
+def _planned(
+    scales: Array,
+    opacities: Array,
+    n: int,
+    n_reloc: int,
+    n_new: int,
+    next_cap: int,
+    keys: KeySequence,
+    min_opacity: float,
+) -> PaddedChange | InPlaceChange | None:
+    n_add = n_new - n
     k_reloc, k_add = _pad_mcmc_k(n_reloc), _pad_mcmc_k(n_add)
-    next_cap = capacity(n + n_add)
     if next_cap != scales.shape[0]:
         unused = jax.random.key(0)
         scales, opacities, *rows = _gpu_mcmc_plan_grow(
@@ -429,7 +459,7 @@ def plan_mcmc_refinement_on_device(
             k_add=k_add,
             next_cap=next_cap,
         )
-        return PaddedChange({"scales": scales, "opacities": opacities}, *rows), n + n_add
+        return PaddedChange({"scales": scales, "opacities": opacities}, *rows)
 
     change = None
     if n_reloc > 0:
@@ -445,16 +475,16 @@ def plan_mcmc_refinement_on_device(
         change = (change or InPlaceChange(values))._replace(
             values=values, added=new, added_from=sampled
         )
-    return change, n + n_add
+    return change
 
 
-@functools.partial(jax.jit, donate_argnums=(0,))
+@functools.partial(jit, donate_argnums=(0,))
 def _gpu_scatter_copy_inplace(arr: Array, dst_idx: Array, src_idx: Array) -> Array:
     """In-place sparse row copy ``arr[dst_idx] = arr[src_idx]`` (out-of-bounds dropped)."""
     return arr.at[dst_idx].set(arr.at[src_idx].get(mode="clip"), mode="drop")
 
 
-@functools.partial(jax.jit, donate_argnums=(0,))
+@functools.partial(jit, donate_argnums=(0,))
 def _gpu_scatter_zero_inplace(arr: Array, dst_idx: Array) -> Array:
     """In-place sparse row zeroing ``arr[dst_idx] = 0`` (out-of-bounds dropped)."""
     return arr.at[dst_idx].set(jnp.zeros((), dtype=arr.dtype), mode="drop")
@@ -538,7 +568,7 @@ def _inject_noise_means(
     return means + delta
 
 
-@functools.partial(jax.jit, static_argnames=("t", "k"), compiler_options=NO_AUTOTUNING)
+@functools.partial(jit, static_argnames=("t", "k"))
 def _inject_noise_means_bucket_jit(
     means: Array,
     log_scales: Array,

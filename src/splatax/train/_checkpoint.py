@@ -28,11 +28,11 @@ from ._state import (
     TrainState,
     array_device,
     empty_stats,
+    first_capacity,
     from_dict,
     moment_shapes,
     place_state,
     to_dict,
-    training_capacity,
     up_to_date,
     uses_radii,
     uses_stats,
@@ -176,7 +176,7 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
 
     step = file["step"] + 1
     device = array_device(state.params.means)
-    capacity = training_capacity(config, n)
+    capacity = first_capacity(config, n, step, device)
     strategy_arrays = file.get("strategy_arrays", {})
     stats = empty_stats(config, step, capacity, device, int(scalars.get("_budget_init_n", n)))
     for name in _used_stats(config, step):
@@ -209,6 +209,7 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
             extras=extras,
             shn_threshold=float(metadata.get("shn_v_thr", -1.0)),
             sorted_at=-1,
+            planned_capacity=0,
             pairs=PairBuffer(empty_record(device), size, demand),
             scene_scale=float(
                 metadata.get("scene_scale", scalars.get("scene_scale", state.scene_scale))

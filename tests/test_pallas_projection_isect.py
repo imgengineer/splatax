@@ -185,6 +185,7 @@ def _train_two_steps(monkeypatch, config: TrainConfig, seed: int):
 
 @pytest.mark.gpu
 @pytest.mark.pallas
+@pytest.mark.usefixtures("tight_capacities")
 def test_trainer_visible_only_projection(monkeypatch):
     """Poison culled rows: neither compact rasterization nor the Adam tail may use them."""
     from splatax._src.pallas import _mgpu, isect, projection, rasterize, sh
@@ -297,6 +298,7 @@ def _unpack_vis_words(words: jax.Array, n_rows: int) -> jax.Array:
 
 @pytest.mark.gpu
 @pytest.mark.pallas
+@pytest.mark.usefixtures("tight_capacities")
 def test_trainer_visible_only_projection_2dgs(monkeypatch):
     """2DGS: poison the culled rows of the projection and SH outputs and of the projection
     gradients; the compact trainer path must not read them."""

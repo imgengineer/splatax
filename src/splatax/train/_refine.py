@@ -26,12 +26,17 @@ from ..densify._ops_common import (
     _gpu_reset_bucket_opacity,
     max_logit,
 )
-from ..densify._ops_default import plan_refinement, plan_refinement_on_device
+from ..densify._ops_default import (
+    compile_refinement_plan,
+    plan_refinement,
+    plan_refinement_on_device,
+)
 from ..densify._ops_mcmc import (
     InPlaceChange,
     _gpu_mcmc_inplace_moment,
     _gpu_mcmc_inplace_param,
     _inject_noise_means_bucket_jit,
+    compile_mcmc_plan,
     plan_mcmc_refinement,
     plan_mcmc_refinement_on_device,
 )
@@ -81,18 +86,22 @@ def refine(
     *,
     scene_scale: float,
     means_lr: float,
+    planned_capacity: int = 0,
 ) -> tuple[DefaultStats, int, Array]:
     """Change the Gaussians as the strategy asks for after step ``step``.
 
-    Returns the new statistics, the new number of Gaussians and the next random key.
+    Arrays that are full get ``planned_capacity`` rows if that is enough. Returns the new
+    statistics, the new number of Gaussians and the next random key.
     """
     keys = KeySequence(key)
     if isinstance(config.strategy, MCMCStrategy):
         if config.strategy.refines_at(step):
-            n = _refine_mcmc(config, config.strategy, step, arrays, n, keys, means_lr)
+            n = _refine_mcmc(
+                config, config.strategy, step, arrays, n, keys, means_lr, planned_capacity
+            )
     else:
         stats, n = _refine_default(
-            config, config.strategy, step, arrays, stats, n, keys, scene_scale
+            config, config.strategy, step, arrays, stats, n, keys, scene_scale, planned_capacity
         )
     return stats, n, keys.key
 
@@ -106,6 +115,7 @@ def _refine_default(
     n: int,
     keys: KeySequence,
     scene_scale: float,
+    planned_capacity: int,
 ) -> tuple[DefaultStats, int]:
     params, capacity = arrays.params, arrays.capacity
     device = array_device(params["means"])
@@ -127,7 +137,9 @@ def _refine_default(
                 radii,
                 n,
                 # A smaller capacity would soon have to grow again, except when only pruning.
-                lambda size: training_capacity(config, size, 0 if only_prunes else capacity),
+                lambda size: _next_capacity(
+                    config, size, 0 if only_prunes else capacity, planned_capacity
+                ),
                 limits,
                 keys.next(),
                 max_logit=float(largest) if resets else None,
@@ -160,6 +172,12 @@ def _refine_default(
     return stats, n
 
 
+def _next_capacity(config: TrainConfig, n: int, previous: int, planned: int) -> int:
+    if previous < n <= planned:
+        return planned
+    return training_capacity(config, n, previous)
+
+
 def _refine_mcmc(
     config: TrainConfig,
     strategy: MCMCStrategy,
@@ -168,15 +186,16 @@ def _refine_mcmc(
     n: int,
     keys: KeySequence,
     means_lr: float,
+    planned_capacity: int,
 ) -> int:
-    params = arrays.params
+    params, capacity = arrays.params, arrays.capacity
     change: PaddedChange | InPlaceChange | RowChange | None
     if config.use_bucketing:
         change, n = plan_mcmc_refinement_on_device(
             params["scales"],
             params["opacities"],
             n,
-            lambda size: training_capacity(config, size),
+            lambda size: _next_capacity(config, size, capacity, planned_capacity),
             keys,
             cap_max=strategy.cap_max,
             min_opacity=strategy.min_opacity,
@@ -188,29 +207,88 @@ def _refine_mcmc(
     if isinstance(change, PaddedChange):
         _gather(arrays, change)
     elif isinstance(change, InPlaceChange):
-        params.update(change.values)
-        for group in (params, arrays.extras):
-            for name in group:
-                if group is not params or name not in change.values:
-                    group[name] = _gpu_mcmc_inplace_param(group[name], change)
-        for moments, name in arrays.moments():
-            moments[name] = _gpu_mcmc_inplace_moment(moments[name], change)
+        _overwrite(arrays, change)
     elif change is not None:
         _take_rows(arrays, change)
         n = change.parents.size
     if strategy.adds_noise_at(step):
-        params["means"] = _inject_noise_means_bucket_jit(
-            params["means"],
-            params["scales"],
-            params["quats"],
-            params["opacities"],
-            keys.next(),
-            jnp.asarray(means_lr * strategy.noise_lr, dtype=jnp.float32),
-            jnp.asarray(n, dtype=jnp.int32),
-            t=strategy.noise_opacity_t,
-            k=strategy.noise_opacity_k,
-        )
+        _add_noise(arrays, strategy, n, keys.next(), means_lr)
     return n
+
+
+def _add_noise(arrays: Arrays, strategy: MCMCStrategy, n: int, key: Array, means_lr: float) -> None:
+    params = arrays.params
+    params["means"] = _inject_noise_means_bucket_jit(
+        params["means"],
+        params["scales"],
+        params["quats"],
+        params["opacities"],
+        key,
+        jnp.asarray(means_lr * strategy.noise_lr, dtype=jnp.float32),
+        jnp.asarray(n, dtype=jnp.int32),
+        t=strategy.noise_opacity_t,
+        k=strategy.noise_opacity_k,
+    )
+
+
+def compile_refinement(
+    config: TrainConfig,
+    step: int,
+    arrays: Arrays,
+    stats: DefaultStats,
+    n: int,
+    key: Array,
+    capacity: int,
+    *,
+    scene_scale: float,
+) -> None:
+    """Compile what :func:`refine` and :func:`sort` do when the arrays get ``capacity`` rows.
+
+    For ``compile_soon``. ``arrays``, ``stats`` and ``key`` consist of ``jax.ShapeDtypeStruct``,
+    and those of the new arrays replace those in ``arrays``.
+    """
+    params, strategy, keys = arrays.params, config.strategy, KeySequence(key)
+    if isinstance(strategy, MCMCStrategy):
+        change = compile_mcmc_plan(
+            params["scales"],
+            params["opacities"],
+            n,
+            capacity,
+            keys,
+            cap_max=strategy.cap_max,
+            min_opacity=strategy.min_opacity,
+        )
+        if isinstance(change, InPlaceChange):
+            _overwrite(arrays, change)
+        elif change is not None:
+            _gather(arrays, change)
+        _add_noise(arrays, strategy, n, keys.next(), 0.0)
+    else:
+        change = compile_refinement_plan(
+            params,
+            stats.grad2d,
+            stats.count,
+            stats.radii if step < strategy.refine_scale2d_stop_iter else None,
+            n,
+            capacity,
+            refinement_limits(strategy, step, scene_scale, stats.num_initial),
+            keys.next(),
+            revised_opacity=strategy.revised_opacity,
+        )
+        _gather(arrays, change)
+    if not config.deterministic:
+        sort(arrays, stats, n)
+
+
+def _overwrite(arrays: Arrays, change: InPlaceChange) -> None:
+    params = arrays.params
+    params.update(change.values)
+    for group in (params, arrays.extras):
+        for name in group:
+            if group is not params or name not in change.values:
+                group[name] = _gpu_mcmc_inplace_param(group[name], change)
+    for moments, name in arrays.moments():
+        moments[name] = _gpu_mcmc_inplace_moment(moments[name], change)
 
 
 def _gather(arrays: Arrays, change: PaddedChange, zero_moments: tuple[str, ...] = ()) -> None:
@@ -282,7 +360,8 @@ def sorts_at(
     if array_device(arrays.params["means"]).platform != "gpu":
         return False
     return (
-        sorted_at < 0
+        # Not at once, because other threads still compile for it.
+        (sorted_at < 0 and step % 100 == 99)
         or (refined and step - sorted_at >= 500)
         or sorted_at < config.strategy.refine_stop_iter <= step
     )
