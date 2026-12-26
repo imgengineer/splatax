@@ -5,7 +5,8 @@ Up to v0.1.10, the API of ``splatax`` was that of ``gsplat``. Version 0.2.0 repl
 and pure functions in the style of JAX and Flax, and the old names are gone. Programs that need them
 can stay on v0.1.10. These parts work as before:
 
-- the options of ``splatax-train`` and ``splatax-view``,
+- the options of ``splatax-train`` and ``splatax-view``, except for ``--shN-moment-dtype``, which is now
+  ``--storage``,
 - PLY files, and the checkpoints of ``splatax-train``, from which v0.2 continues a training,
 - the environment variable ``SPLATAX_BACKEND``.
 
@@ -106,7 +107,7 @@ Training
    * - ``trainer.pose_module``, ``bilateral_grid``, ``ppisp``
      - ``state.aux``
    * - ``TrainConfig(mode, near_plane, far_plane, shN_moment_dtype)``
-     - ``TrainConfig(method, near, far, shN_moments)``
+     - ``TrainConfig(method, near, far, storage)``
    * - ``TrainConfig(strategy="mcmc", cap_max=...)``
      - ``TrainConfig(strategy=MCMCStrategy(cap_max=...))``
    * - ``TrainConfig(use_jit, packed, adaptive_max_isects, jit_cache_maxsize)``
@@ -118,6 +119,8 @@ Training
    * - ``GaussianScene`` with components or further signals
      - One :class:`splatax.Gaussians`. ``create_state(..., extras=...)`` carries further arrays
        through the densification.
+   * - ``training_frame_dataloader``, ``prefetch_to_device``, ``make_u8_to_f32_transfer``
+     - :func:`splatax.data.training_images`. The images stay ``uint8``.
    * - ``load_ply_to_splats``, ``PngCompression``
      - :func:`splatax.io.load_ply`, :func:`splatax.io.save_png`, :func:`splatax.io.load_png`
 
@@ -322,6 +325,16 @@ Changed Behavior
   need an earlier one.
 - ``TrainConfig`` rounds the number of Gaussians up to capacity buckets by default, as
   ``splatax-train`` did already in v0.1.10.
+- The coefficients of the higher spherical harmonics are updated every 10 steps, with the updates of
+  all these steps. ``TrainConfig(shN_update_every=1)`` updates them in every step.
+- These coefficients are stored as float16 and all Adam moments as bfloat16.
+  ``TrainConfig(storage="float32")`` keeps the former types. ``load_checkpoint`` converts the arrays of
+  a checkpoint. With ``--shN-moment-dtype`` values other than ``float32``, use ``--storage``:
+  ``bfloat16`` is now ``compact``, ``bfloat16_row`` is ``compact_row``, and ``rmsprop_row`` has kept its name.
+- The training leaves out the gradients of the positions and the cameras through the viewing direction
+  of the spherical harmonics. ``jax.grad`` of ``render`` contains them.
+- Decoded training images stay in the memory of the host if they fit into 4 GiB.
+  ``cache_images=False`` decodes them again for every use, as before.
 - Checkpoints of v0.2 can not be read by v0.1. The other direction works.
 - After ``load_checkpoint``, the learning rates are those of the new ``TrainConfig``, not those of the
   checkpoint.

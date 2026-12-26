@@ -103,30 +103,45 @@ Without ``--data_dir``, it trains on a small scene that it renders itself:
    uv run python examples/simple_trainer.py --method 2dgs --max_steps 500 \
        --normal_start_iter 50 --dist_start_iter 50
 
-Data Loading Options (Grain 4-Worker Streaming vs. Host Cache)
---------------------------------------------------------------
+Loading Images (``--cache-images``)
+-----------------------------------
 
-``splatax-train`` and ``examples/simple_trainer.py`` both use
-``grain.samplers.IndexSampler`` + ``grain.DataLoader`` and default to **4 multiprocessing
-workers** that stream and decode images without caching them in Host RAM or GPU VRAM:
+``splatax-train`` and ``examples/simple_trainer.py`` decode each training image once and keep it in the
+memory of the host, up to :data:`splatax.data.DEFAULT_AUTO_CACHE_MAX_BYTES` (4 GiB) in total. A
+training of 30,000 steps uses each image of a Mip-NeRF 360 scene more than 100 times, and decoding
+it again takes longer than a training step of a small scene. On an AMD Ryzen 9 9950X3D that other
+programs used as well, four worker processes decode about 500 images of 1558 × 1038 pixels per
+second, while about 7,000 per second can be copied from memory.
 
-* ``--num-workers 4`` / ``--num_workers 4`` *(default)*: Streams and decodes images from
-  disk across 4 worker processes in parallel with GPU training.
-* ``--cache-images true`` / ``--cache_images true``: Pre-decodes compact ``uint8`` RGB
-  images into CUDA ``pinned_host`` memory (no GPU VRAM usage) for repeated multi-epoch runs.
-* ``--cache-images auto``: Automatically caches in ``pinned_host`` when estimated decoded
-  size fits under :data:`splatax.data.DEFAULT_AUTO_CACHE_MAX_BYTES` (4 GiB), otherwise streams from disk.
+* ``--cache-images auto`` / ``--cache_images auto`` *(default)*: Keeps the images if they fit into
+  4 GiB, and streams them from disk otherwise.
+* ``--cache-images true``: Keeps the images whatever their size.
+* ``--cache-images false``: Streams the images from disk with ``--num-workers`` (4) processes.
+
+The images are ``uint8`` arrays in CUDA ``pinned_host`` memory and take no GPU memory.
 
 Reducing JIT compilation during densification
 ---------------------------------------------
 
-``splatax-train`` and ``examples/benchmarks/eval_m360.py`` round the Gaussian count up to
-geometric capacity buckets and compile the training step again only when the capacity changes.
-``splatax-train --no-use-bucketing`` turns this off, and every change of the Gaussian count then
-needs a new compilation. Without a compilation cache, compiling takes 209 s of the first 15,000
-steps on Room (``--factor 4``), and 21 s with bucketing. Turning bucketing off does not save memory:
-at 2.1M Gaussians on Garden (``--factor 4``), training reaches a peak of 3.29 GiB, and 2.67 GiB
-with bucketing (both without the LPIPS network).
+``splatax-train`` and ``examples/benchmarks/eval_m360.py`` pad the arrays to a capacity, which more
+Gaussians can fill without another compilation. On a GPU, the training does not have to wait for the
+compilations of a larger capacity either:
+
+* From the growth in the last refinement, the training estimates when the arrays will be full. If
+  that is within 1,000 steps, other threads compile for the next capacity while the training goes
+  on. It has room for the growth of 2,000 steps.
+* The number of Gaussians that :class:`splatax.densify.MCMCStrategy` will add is known, so its arrays
+  have room for all of them from the start.
+* The same threads compile for other changes of the step, such as the start of a loss term, up to
+  1,000 steps early.
+
+Only the first step waits for its compilation. On Garden (``--factor 4``) with an empty compilation
+cache, the first 5,000 steps take 23 s instead of 55 s, 31 s of which were compilations (on an RTX
+5090 that other programs used as well).
+
+``splatax-train --no-use-bucketing`` turns the padding off, and every change of the Gaussian count
+then needs a new compilation. This does not save memory: at 2.1M Gaussians on Garden, training
+reached a peak of 3.29 GiB without padding, and 2.67 GiB with it (both without the LPIPS network).
 
 For scenes expected to grow to several million Gaussians, both commands accept
 ``--bucket-step 1048576``. Larger fixed steps reduce recompilation but increase padding and VRAM
@@ -135,34 +150,56 @@ usage. Prefer geometric buckets for small scenes or tight memory budgets.
 
 ``splatax-train`` and ``examples/benchmarks/eval_m360.py`` keep the JAX persistent compilation
 cache in ``~/.cache/splatax/jax`` (``$XDG_CACHE_HOME/splatax/jax``), so repeated runs on the same
-machine load the kernels compiled for each capacity bucket instead of compiling them again
-(garden ``default``: 30k steps in 89 s instead of 107 s, the first 7k in 17 s instead of 31 s).
-The first run still compiles. Pass ``--no-compilation-cache`` or set
+machine load the compiled programs instead of compiling them again. The first step on Garden then
+takes 0.9 s instead of 2.1 s. Pass ``--no-compilation-cache`` or set
 ``SPLATAX_COMPILATION_CACHE=0`` to turn it off; set ``JAX_COMPILATION_CACHE_DIR`` to use another
 directory. Only allow trusted users to write to the cache directory. From Python, call
 :func:`splatax.train.enable_compilation_cache` before training.
 
-Higher-Order SH Optimizer Moment Compression (``--shN-moment-dtype``)
----------------------------------------------------------------------
+Merged Updates of the Higher-Order SH (``--shN-update-every``)
+--------------------------------------------------------------
 
-Higher-order spherical harmonics (``shN``, 45 float32 values per Gaussian at ``sh_degree=3``)
-dominate the memory of the optimizer. Set ``TrainConfig.shN_moments`` or pass
-``--shN-moment-dtype`` to ``splatax-train`` or ``examples/benchmarks/eval_m360.py``:
+The spherical harmonics coefficients of degree 1 and above (``shN``) are 45 of the 59 values of a
+Gaussian. Updating them and their two moments in every step took most of its memory traffic. Their
+gradient is the product of the three color gradients and the basis functions in the viewing
+direction, so a step only stores the color gradients. Every 10 steps, one pass over the memory
+applies the 10 Adam updates in their order, each with its own learning rate. On an RTX 5090, the
+kernels of a step on Garden (4.3M Gaussians) take 1.66 ms instead of 2.09 ms, and those of a step
+on Counter (1.2M) 0.91 ms instead of 1.02 ms. PSNR, SSIM, and LPIPS after 30,000 steps on the seven
+Mip-NeRF 360 scenes differ by no more than between two runs.
 
-* ``float32`` *(default)*: Exact per-element FP32 first and second moments.
-* ``bfloat16_row``: Recommended lossless default for 3DGS ``default`` training; stores ``m`` in
-  BF16 (round-to-nearest-even) and exploits the rank-1 SH gradient outer product to keep a
-  single FP32 scalar second moment ``v`` per Gaussian with shape ``(N, 1, 1)`` (no stochastic
-  rounding required), preserving momentum smoothing on specular indoor scenes.
-* ``rmsprop_row``: Lowest-VRAM option and best suited for tight memory budgets or heavy
-  fixed-count runs (e.g. ``mcmc_3m``); drops the first moment ``m`` (zero-byte placeholder
-  shape ``(N, 0, 1)``), keeps one FP32 scalar second moment ``v`` per Gaussian ``(N, 1, 1)``,
-  and skips reading/writing ``shN`` weights for occluded/zero-gradient Gaussians (~12%–15%
-  lower VRAM than ``bfloat16_row``, with ~0.1 dB lower mean PSNR on specular indoor scenes
-  under ``default``).
-* ``bfloat16``: Keeps per-element adaptive scaling with both ``m`` and ``v`` stored in BF16,
-  using deterministic ``fmix32`` unbiased stochastic rounding on ``v`` to avoid ``beta2=0.999``
-  decay stalling.
+* The steps in between render coefficients that are up to 9 steps old.
+* The gradients that wait take 61 bytes per Gaussian, in addition to 382 bytes for the parameters and
+  their moments.
+* Evaluations, checkpoints, and ``state.gaussians`` include the updates that wait. For this, they need
+  a copy of ``shN`` and its moments, except after a multiple of 10 steps, when nothing waits.
+* ``--shN-update-every N`` or ``TrainConfig.shN_update_every`` sets another number of steps up to 32, and
+  1 updates the coefficients in every step. With ``C`` images per step, the gradients of each have to
+  wait, so that ``N // C`` steps share an update. Steps on the CPU always update the coefficients.
+
+Storage of the Model (``--storage``)
+------------------------------------
+
+The steps compute with float32, but the arrays that wait between them can be shorter. On a large
+scene, the GPU spends more than half of a step on reading and writing the model, so this also makes
+the training faster. ``--storage`` of ``splatax-train`` and ``examples/benchmarks/eval_m360.py``, or
+``TrainConfig.storage``, selects the types. The sizes are those of a Gaussian with harmonics of degree
+3 and its two Adam moments:
+
+* ``compact`` *(default, 382 bytes)*: The 45 coefficients of ``shN`` as float16, the other 14
+  parameters as float32, and all moments as bfloat16.
+* ``float32`` *(708 bytes)*: Rounds nothing. The quality is the same.
+* ``compact_row`` *(296 bytes)*: As ``compact``, with one float32 second moment of ``shN`` per
+  Gaussian. With the ``default`` strategy, the quality on Mip-NeRF 360 is the same; with ``mcmc_1m``,
+  SSIM was 0.0005 to 0.001 lower on three scenes.
+* ``rmsprop_row`` *(206 bytes)*: As ``compact_row``, without first moments of ``shN``. It suits tight
+  memory budgets and heavy fixed-count runs (e.g. ``mcmc_3m``). The mean PSNR on specular indoor
+  scenes is about 0.1 dB lower under ``default``.
+
+An update can be smaller than the distance of two neighbors in the shorter type. The coefficients
+and the second moments are therefore rounded up or down at random, with the probabilities that keep
+their mean, by a hash (``fmix32``) of the seed and the step. ``state.gaussians`` and exported files are
+always float32. A checkpoint can be resumed with another storage, which converts its arrays.
 
 Optional Training Speed and Memory Controls
 -------------------------------------------
@@ -174,7 +211,7 @@ and :class:`splatax.train.TrainConfig` and :class:`splatax.densify.DefaultStrate
 * **Dynamic ``v_row`` Fisher-gated ``shN`` skip**: ``--shn-active-ratio`` (default ``1.0``, in
   ``(0, 1]``), ``--shn-active-start-iter`` (default ``15000``), and
   ``--shn-active-update-every`` (default ``500``). Values below ``1.0`` require
-  ``--shN-moment-dtype bfloat16_row`` or ``rmsprop_row``. Reuses the per-Gaussian scalar second
+  ``--storage compact_row`` or ``rmsprop_row``. Reuses the per-Gaussian scalar second
   moment ``v_row`` to skip higher-order SH reads and weight updates for low-sensitivity diffuse
   Gaussians while still updating ``v_row`` so newly glossy Gaussians revive. Evaluation and
   ``state.gaussians`` set the skipped rows to zero as the training does.
@@ -195,16 +232,16 @@ and :class:`splatax.train.TrainConfig` and :class:`splatax.densify.DefaultStrate
 
 .. code-block:: bash
 
-   # Recommended balanced recipe (bfloat16_row + multi-resolution schedule + light post-pruning)
+   # Recommended balanced recipe (compact_row + multi-resolution schedule + light post-pruning)
    uv run splatax-train /path/to/360_v2/garden --factor 4 --normalize --test-every 8 \
-     --shN-moment-dtype bfloat16_row \
+     --storage compact_row \
      --resolution-schedule 4000:4,10000:2 \
      --post-prune-every 3000 --post-prune-stop-iter 24000 --post-prune-opa 0.015 \
      --output results/garden_fast/splats.ply
 
    # Tightest VRAM with 70% exact shN sparsity (switch to rmsprop_row + 2.5M Gaussian cap)
    uv run splatax-train /path/to/360_v2/bicycle --factor 4 --normalize --test-every 8 \
-     --shN-moment-dtype rmsprop_row --shn-active-ratio 0.30 \
+     --storage rmsprop_row --shn-active-ratio 0.30 \
      --resolution-schedule 4000:4,10000:2 --grow-budget-max 2500000 \
      --post-prune-every 3000 --post-prune-stop-iter 24000 \
      --output results/bicycle_compact/splats.ply

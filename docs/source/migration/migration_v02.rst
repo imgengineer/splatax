@@ -3,7 +3,7 @@
 
 到 v0.1.10 为止，``splatax`` 的 API 与 ``gsplat`` 相同。0.2.0 版换成 JAX 与 Flax 风格的 pytree 和纯函数，旧的名称已删除；仍需要它们的程序可以继续使用 v0.1.10。以下部分保持不变：
 
-- ``splatax-train`` 与 ``splatax-view`` 的选项，
+- ``splatax-train`` 与 ``splatax-view`` 的选项（``--shN-moment-dtype`` 除外，它改为 ``--storage``），
 - PLY 文件，以及 ``splatax-train`` 的检查点（v0.2 可以从中续训），
 - 环境变量 ``SPLATAX_BACKEND``。
 
@@ -103,7 +103,7 @@
    * - ``trainer.pose_module``, ``bilateral_grid``, ``ppisp``
      - ``state.aux``
    * - ``TrainConfig(mode, near_plane, far_plane, shN_moment_dtype)``
-     - ``TrainConfig(method, near, far, shN_moments)``
+     - ``TrainConfig(method, near, far, storage)``
    * - ``TrainConfig(strategy="mcmc", cap_max=...)``
      - ``TrainConfig(strategy=MCMCStrategy(cap_max=...))``
    * - ``TrainConfig(use_jit, packed, adaptive_max_isects, jit_cache_maxsize)``
@@ -114,6 +114,8 @@
      - :meth:`splatax.Gaussians.from_points`
    * - 含多个组件或额外信号的 ``GaussianScene``
      - 单个 :class:`splatax.Gaussians`。``create_state(..., extras=...)`` 让其他数组随致密化一起增删。
+   * - ``training_frame_dataloader``, ``prefetch_to_device``, ``make_u8_to_f32_transfer``
+     - :func:`splatax.data.training_images`。图像保持 ``uint8``。
    * - ``load_ply_to_splats``, ``PngCompression``
      - :func:`splatax.io.load_ply`, :func:`splatax.io.save_png`, :func:`splatax.io.load_png`
 
@@ -312,6 +314,10 @@
 
 - ``train_step`` 会接管旧状态的数组。需要保留较早的状态时，请保存 ``state.gaussians`` 或检查点。
 - ``TrainConfig`` 默认把高斯数量向上取整到容量桶；``splatax-train`` 从 v0.1.10 起就是如此。
+- 高阶球谐系数每 10 步更新一次，一次完成这些步的全部更新。``TrainConfig(shN_update_every=1)`` 改为每一步更新。
+- 这些系数存为 float16，全部 Adam 动量存为 bfloat16。``TrainConfig(storage="float32")`` 保持原来的类型，``load_checkpoint`` 会转换检查点中的数组。``--shN-moment-dtype`` 改为 ``--storage``：原来的 ``bfloat16`` 对应 ``compact``，``bfloat16_row`` 对应 ``compact_row``，``rmsprop_row`` 名称不变。
+- 训练不再计算位置与相机经由球谐视线方向的那部分梯度。对 ``render`` 使用 ``jax.grad`` 仍包含这一部分。
+- 解码后的训练图像不超过 4 GiB 时留在主机内存中。``cache_images=False`` 像以前一样在每次使用时重新解码。
 - v0.1 不能读取 v0.2 的检查点，反过来可以。
 - ``load_checkpoint`` 之后，学习率取自新的 ``TrainConfig``，不取自检查点。
 - 环境变量 ``GSPLAT_INPUT_CAPTURE_*`` 改为 ``SPLATAX_CAPTURE_RENDER`` 与 ``SPLATAX_CAPTURE_DIR``。``splatax-profile`` 去掉了选项 ``--2dgs`` 与 ``--jit``，因为捕获的文件已包含渲染设置，且 ``render`` 总是编译后运行。它不能读取 v0.1 捕获的文件。
