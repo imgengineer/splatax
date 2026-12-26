@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from ..numerics import _f32_to_bf16_sr, safe_normalize
+from ..numerics import _f32_to_bf16_sr, _f32_to_f16_sr, safe_normalize
 from ..pure_jax.sh import _eval_sh_bases
 
 
@@ -67,7 +67,7 @@ def merged_sh_adam(
     once for all steps, instead of once for each.
 
     Args:
-        shN: Coefficients ``(N, B, 3)``.
+        shN: Coefficients ``(N, B, 3)``, as float32 or float16.
         exp_avg: First moments, or an empty array for updates without them.
         exp_avg_sq: Second moments of the coefficients, or one for each Gaussian ``(N, 1, 1)``.
         means: Positions ``(N, 3)``. The gradients use the present ones for all steps.
@@ -79,8 +79,8 @@ def merged_sh_adam(
             highest one stay as they are, together with their moments.
         rates: Learning rate of each step ``(K,)``.
         count: Number of steps to apply. The arrays above can hold more.
-        rounding_seed: Seed of the stochastic rounding of bfloat16 second moments. The updates
-            themselves are computed in float32, and rounded once.
+        rounding_seed: Seed of the stochastic rounding of float16 coefficients and bfloat16 second
+            moments. The updates themselves are computed in float32, and rounded once.
         threshold: Gaussians whose second moment does not exceed this only update that.
         b1: Decay of the first moments.
         b2: Decay of the second moments.
@@ -103,7 +103,7 @@ def merged_sh_adam(
 
     def update(t: Array, old: tuple[Array, Array, Array]) -> tuple[Array, Array, Array]:
         p, m, v = old
-        grads = jnp.zeros_like(p)
+        grads = jnp.zeros(shN.shape, dtype=jnp.float32)
         for c in range(visible.shape[1]):
             bases = _eval_sh_bases(math.isqrt(bands), safe_normalize(means + offsets[t, c]))
             products = bases[:, 1:, None] * color_grads[t, c].astype(jnp.float32)[:, None, :]
@@ -121,7 +121,7 @@ def merged_sh_adam(
         p, m, v = (jnp.where(is_visible, x, y) for x, y in zip((p, m, v), old, strict=True))
         return p, m, v
 
-    first = (shN, exp_avg.astype(jnp.float32), exp_avg_sq.astype(jnp.float32))
+    first = tuple(x.astype(jnp.float32) for x in (shN, exp_avg, exp_avg_sq))
     p, m, v = (
         jnp.where(is_used, x, y) if x.shape == shN.shape else x
         for x, y in zip(jax.lax.fori_loop(0, count, update, first), first, strict=True)
@@ -129,6 +129,8 @@ def merged_sh_adam(
     if threshold is not None:
         is_kept = first[2] > threshold
         p, m = (jnp.where(is_kept, x, y) for x, y in zip((p, m), first[:2], strict=True))
+    if shN.dtype == jnp.float16:
+        p = _f32_to_f16_sr(p, rounding_seed)
     if exp_avg_sq.dtype == jnp.bfloat16:
         v = _f32_to_bf16_sr(v, rounding_seed)
     return p, m.astype(exp_avg.dtype), v

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -74,7 +75,8 @@ def _proj_3dgs_bwd_pallas(
     has_cmp_grad: bool = True,
     visible_only: bool = False,
     fuse_activations: bool = False,
-    adam: tuple[tuple[Array, Array, Array, Array], Array, Array, float, float, float] | None = None,
+    adam: tuple[tuple[Array, Array, Array, Array], Array, Array, Array, float, float, float]
+    | None = None,
     opa_1d: Array | None = None,
     scale_reg: float = 0.0,
     vis_words_1d: Array | None = None,
@@ -101,6 +103,7 @@ def _proj_3dgs_bwd_pallas(
         out_specs.append(("gvm", bc_count * nb_count * 12))
 
     fuse_adam = adam is not None
+    moment_types: dict[str, Any] = {}
     fuse_comp_opa = bool(calc_comp and fuse_activations and has_cmp_grad)
     if fuse_comp_opa:
         assert opa_1d is not None and single_cam
@@ -109,7 +112,8 @@ def _proj_3dgs_bwd_pallas(
     if adam is not None:
         assert B == 1 and single_cam and visible_only and fuse_activations
         assert not (compute_cam_grad or use_covars or is_ortho)
-        moments, lrs, n_active, b1, b2, eps = adam
+        moments, lrs, n_active, rounding_seed, b1, b2, eps = adam
+        moment_types = dict(zip(("mq", "vq", "ms", "vs"), (x.dtype for x in moments), strict=True))
         out_specs.extend(
             (name, int(x.size)) for name, x in zip(("mq", "vq", "ms", "vs"), moments, strict=True)
         )
@@ -127,7 +131,7 @@ def _proj_3dgs_bwd_pallas(
         if fuse_comp_opa:
             v_cmp_1d = jnp.zeros((1,), jnp.float32)
         alias_indices = list(range(len(out_specs)))
-        adam_inputs: tuple[Array, ...] = (lrs, n_active.reshape(1))
+        adam_inputs: tuple[Array, ...] = (lrs, jnp.stack([n_active, rounding_seed]))
     else:
         adam_inputs = ()
         # Non-empty grids unconditionally overwrite every CTA's 12 gvm slots.
@@ -246,6 +250,7 @@ def _proj_3dgs_bwd_pallas(
             s_reg_c: ir.Value | None = None
             if fuse_adam:
                 n_act = memref_d.load(active_ir, [arith.constant(idx_ty, 0)])
+                seed = memref_d.load(active_ir, [c1_idx])
                 in_b = arith.andi(in_b, arith.cmpi(arith.CmpIPredicate.slt, elem_i32, n_act))
                 if scale_reg > 0.0:
                     denom_s = arith.maximumf(
@@ -1144,6 +1149,7 @@ def _proj_3dgs_bwd_pallas(
                                     gv_s,
                                     lr_s,
                                     *coeffs,
+                                    seed=seed,
                                     p=log_s,
                                 )
                             else:
@@ -1155,6 +1161,7 @@ def _proj_3dgs_bwd_pallas(
                                     g,
                                     lr_s,
                                     *coeffs,
+                                    seed=seed,
                                 )
 
                     # Even zero cotangents can move visible rows via historical moments.
@@ -1169,6 +1176,7 @@ def _proj_3dgs_bwd_pallas(
                             grads[:4],
                             memref_d.load(lr_ir, [c2_idx]),
                             *coeffs,
+                            seed=seed,
                         )
                         scf.yield_([])
                     if scale_reg > 0.0:
@@ -1242,7 +1250,10 @@ def _proj_3dgs_bwd_pallas(
 
     res = mgpu_call(
         kernel,
-        out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
+        out_shape=tuple(
+            jax.ShapeDtypeStruct((sz,), moment_types.get(name, jnp.float32))
+            for name, sz in out_specs
+        ),
         grid=(B * C, cdiv(N, block)),
         input_output_aliases=aliases,
         scratch_types=(plgpu.SMEM((8 * 12,), jnp.float32),) if compute_cam_grad else (),

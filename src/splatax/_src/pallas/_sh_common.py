@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-import math
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +18,7 @@ from jaxlib.mlir.dialects import (
     llvm,
     math as math_d,
     memref as memref_d,
+    scf,
 )
 
 from ..constants import (
@@ -42,7 +43,7 @@ from ..constants import (
     SH_C4_4A as _C4_4A,
     SH_C4_4B as _C4_4B,
 )
-from ._ptx import _memref_ptr, _ptx_rsqrt_approx
+from ._ptx import _load_as_f32, _memref_ptr, _ptx_rsqrt_approx
 
 
 def _sh_bases_and_derivs(x, y, z, deg: int):
@@ -419,13 +420,10 @@ def _mlir_view_sh_bases(
     bc_r: ir.Value,
     inline_vm: bool,
     deg: int,
-    adegr: ir.Value | None,
 ) -> list[ir.Value]:
-    """Normalized view direction and active SH bases for both dense and compact RGB."""
+    """SH bases in the normalized view direction for both dense and compact RGB."""
     idx_ty = ir.IndexType.get()
-    i32 = ir.IntegerType.get_signless(32)
     f32 = ir.F32Type.get()
-    c0_idx = arith.constant(idx_ty, 0)
     c1_idx = arith.constant(idx_ty, 1)
     c2_idx = arith.constant(idx_ty, 2)
     c0_f32 = arith.constant(f32, 0.0)
@@ -440,20 +438,51 @@ def _mlir_view_sh_bases(
     x = arith.mulf(dx, inv_n)
     y = arith.mulf(dy, inv_n)
     z = arith.mulf(dz, inv_n)
-    bvs = _mlir_sh_bases_eval(x, y, z, deg)
-    if adegr is not None:
-        act_deg_v = memref_d.load(adegr, [c0_idx])
-        for kb in range(1, len(bvs)):
-            bvs[kb] = arith.select(
-                arith.cmpi(
-                    arith.CmpIPredicate.sge,
-                    act_deg_v,
-                    arith.constant(i32, math.isqrt(kb)),
-                ),
-                bvs[kb],
-                c0_f32,
-            )
-    return bvs
+    return _mlir_sh_bases_eval(x, y, z, deg)
+
+
+def _mlir_sh_color(
+    sh0: list[ir.Value],
+    shN_r: ir.Value,
+    row: ir.Value,
+    view_bases: Callable[[], list[ir.Value]],
+    bands: int,
+    degree: ir.Value,
+) -> list[ir.Value]:
+    """Color of Gaussian ``row`` (index), clamped to at least 0.
+
+    ``sh0`` are its loaded coefficients of degree 0. The other ``bands`` coefficients, float32 or
+    float16, are loaded only up to ``degree`` (int32), which may be smaller than the degree that
+    they are for. ``view_bases`` loads the position and evaluates the basis functions.
+    """
+    index, i32 = ir.IndexType.get(), ir.IntegerType.get_signless(32)
+    f32 = ir.F32Type.get()
+    zero, half = arith.constant(f32, 0.0), arith.constant(f32, 0.5)
+    first = arith.muli(row, arith.constant(index, 3 * bands))
+    bases: list[ir.Value] = []
+
+    def add_degree(d: int, color: list[ir.Value]) -> list[ir.Value]:
+        """``color`` with the degrees from ``d`` on."""
+        if (d + 1) ** 2 - 1 > bands:
+            return color
+        is_on = arith.cmpi(arith.CmpIPredicate.sge, degree, arith.constant(i32, d))
+        if_on = scf.IfOp(is_on, [f32] * 3, has_else=True)
+        with ir.InsertionPoint(if_on.then_block):
+            if d == 1:
+                bases.extend(view_bases())
+            new = list(color)
+            for k in range(d * d, (d + 1) ** 2):
+                for c in range(3):
+                    at = arith.addi(first, arith.constant(index, 3 * (k - 1) + c))
+                    new[c] = math_d.fma(bases[k], _load_as_f32(shN_r, at), new[c])
+            scf.yield_(add_degree(d + 1, new))
+        with ir.InsertionPoint(if_on.else_block):
+            scf.yield_(color)
+        return list(if_on.results)
+
+    color = add_degree(1, [arith.mulf(arith.constant(f32, SH_C0), x) for x in sh0])
+    shifted = [arith.addf(x, half) for x in color]
+    return [arith.select(arith.cmpf(arith.CmpFPredicate.OGT, x, zero), x, zero) for x in shifted]
 
 
 def _mlir_ptr_aligned_16(m_ref: ir.Value, align_bytes: int = 16) -> ir.Value:

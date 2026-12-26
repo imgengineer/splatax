@@ -395,6 +395,7 @@ def _projection_adam_pallas(
     width: int,
     height: int,
     n_active: Array,
+    rounding_seed: Array,
     lrs: Array,
     b1: float,
     b2: float,
@@ -410,6 +411,9 @@ def _projection_adam_pallas(
     """
     n = params["means"].shape[0]
     moments = (exp_avgs["quats"], exp_avg_sqs["quats"], exp_avgs["scales"], exp_avg_sqs["scales"])
+    n_active, rounding_seed = (
+        jnp.asarray(x, jnp.int32).reshape(()) for x in (n_active, rounding_seed)
+    )
     dummy = jnp.zeros((1,), jnp.float32)
     res_t = _proj_3dgs_bwd_pallas(
         params["means"].reshape(-1),
@@ -439,7 +443,7 @@ def _projection_adam_pallas(
         has_cmp_grad=bool(calc_comp and g_opacities is not None),
         visible_only=True,
         fuse_activations=True,
-        adam=(moments, lrs.astype(jnp.float32), jnp.asarray(n_active, jnp.int32), b1, b2, eps),
+        adam=(moments, lrs, n_active, rounding_seed, b1, b2, eps),
         opa_1d=params["opacities"].reshape(-1) if calc_comp else None,
         scale_reg=scale_reg,
         vis_words_1d=None if vis_words is None else vis_words.reshape(-1),

@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env
-from _training import finish_compilations, small_scene, state_arrays
+from _training import finish_compilations, seen_from, small_scene, state_arrays
 from splatax._src import compilation
 from splatax._src.compilation import compile_soon, jit, shapes, zeros
 from splatax.densify import DefaultStrategy, MCMCStrategy, bucket_capacity
@@ -154,9 +154,12 @@ def _train(state: TrainState, batch, num_steps: int, compiled_here: list[str]):
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
-@pytest.mark.parametrize("name", ["default", "mcmc"])
-def test_training_does_not_wait_for_larger_arrays(name, backend, compiled_here, monkeypatch):
+@pytest.mark.parametrize("name, cameras", [("default", 1), ("default", 2), ("mcmc", 1)])
+def test_training_does_not_wait_for_larger_arrays(
+    name, cameras, backend, compiled_here, monkeypatch
+):
     gaussians, batch = small_scene(120, sh_degree=1)
+    batch = seen_from(batch, *np.linspace(0.0, 0.2, cameras))
     config = TrainConfig(
         sh_degree=1,
         sh_degree_interval=1000,

@@ -34,6 +34,7 @@ def _projection_2dgs_adam_pallas(
     g_normals: Array,
     *,
     n_active: Array,
+    rounding_seed: Array,
     lrs: Array,
     b1: float,
     b2: float,
@@ -46,6 +47,9 @@ def _projection_2dgs_adam_pallas(
     """Trainer-only 2DGS projection pullback with fused quats/scales Adam."""
     n = params["means"].shape[0]
     moments = (exp_avgs["quats"], exp_avg_sqs["quats"], exp_avgs["scales"], exp_avg_sqs["scales"])
+    n_active, rounding_seed = (
+        jnp.asarray(x, jnp.int32).reshape(()) for x in (n_active, rounding_seed)
+    )
     dummy = jnp.zeros((1,), jnp.float32)
     gm, q, s, mq, vq, ms, vs = _proj_2dgs_bwd_pallas(
         params["means"].reshape(-1),
@@ -71,7 +75,7 @@ def _projection_2dgs_adam_pallas(
         vis_words_1d=None if vis_words is None else vis_words.reshape(-1),
         visible_only=True,
         fuse_activations=True,
-        adam=(moments, lrs.astype(jnp.float32), jnp.asarray(n_active, jnp.int32), b1, b2, eps),
+        adam=(moments, lrs, n_active, rounding_seed, b1, b2, eps),
         scale_reg=scale_reg,
     )
     return (

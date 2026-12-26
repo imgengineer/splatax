@@ -649,7 +649,7 @@ def rasterize_3dgs_cute(
                 vis_count_1d,
                 jax.lax.stop_gradient(sh3[0].astype(jnp.float32).reshape(-1)),
                 jax.lax.stop_gradient(sh3[1].astype(jnp.float32).reshape(-1)),
-                jax.lax.stop_gradient(sh3[2].astype(jnp.float32).reshape(-1)),
+                jax.lax.stop_gradient(sh3[2].reshape(-1)),
                 sh3[3].astype(jnp.int32).reshape(1),
             )
         else:

@@ -104,13 +104,13 @@ def test_geometry_losses_and_learned_poses_agree(pose_opt, depth):
 @pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas
-@pytest.mark.parametrize("storage", ["float32", "bfloat16", "bfloat16_row", "rmsprop_row"])
+@pytest.mark.parametrize("storage", ["float32", "compact", "compact_row", "rmsprop_row"])
 def test_learned_poses_with_every_storage_of_the_moments(storage):
     gaussians, batch = small_scene(96, seed=203, sh_degree=2, size=(80, 64), focal=120.0)
     config = TrainConfig(
         sh_degree=2,
         sh_degree_interval=1,
-        shN_moments=storage,
+        storage=storage,
         pose_opt=True,
         pose_opt_lr=1e-3,
         use_bucketing=False,
@@ -128,10 +128,10 @@ def test_learned_poses_with_every_storage_of_the_moments(storage):
 @pytest.mark.parametrize(
     "options",
     [
-        {"shN_moments": "float32"},
-        {"shN_moments": "bfloat16"},
-        {"shN_moments": "bfloat16_row"},
-        {"shN_moments": "rmsprop_row"},
+        {"storage": "float32"},
+        {"storage": "compact"},
+        {"storage": "compact_row"},
+        {"storage": "rmsprop_row"},
         {"method": "2dgs", "normal_loss_weight": 0.05, "normal_start_iter": 0},
         {"method": "3dgut"},
         {"opacity_reg": 0.01, "scale_reg": 0.01},

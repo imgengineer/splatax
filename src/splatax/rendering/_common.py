@@ -15,6 +15,8 @@ import jax.numpy as jnp
 from jax import Array
 
 from .._src.ops.projection import spherical_harmonics
+from .._src.ops.sh_colors import sh_colors
+from .._src.pure_jax.sh import _camera_offsets
 from ..gaussians import ActivatedGaussians
 from ._config import RenderConfig, RenderInfo
 
@@ -32,13 +34,13 @@ class StepOptions(NamedTuple):
         visible_only: Write projected values for visible Gaussians only, where possible.
         projection_carriers: Zeros added to the projected values. Their gradients are those of
             the projection, which the optimizer kernel then pulls back itself.
-        defer_sh_grad: Return the evaluated colors, whose gradient the optimizer kernel pulls
-            back to the coefficients. Only for one camera.
-        color_carrier: Zeros ``(C, N, 3)`` added to the evaluated colors, which are returned. Their
-            gradient is that of the colors, and the coefficients have none.
-        active_sh_degree: Current degree as an array, to change it without recompiling.
-        shN_gate: Second moments of ``shN`` and the threshold below which its gradient is
-            skipped.
+        color_carrier: Zeros ``(C, N, 3)`` added to the colors from the spherical harmonics. Their
+            gradient is that of the colors, which the optimizer kernels pull back to the
+            coefficients. The renderer then only computes the colors of visible Gaussians.
+        active_sh_degree: Current degree as an array, to change it without recompiling. Only with
+            ``color_carrier``.
+        shN_gate: Second moments of ``shN`` and the threshold up to which it is left out. Only with
+            ``color_carrier``.
         camera_space_normals: Leave normals in camera space.
         depth_normals: Return the normals of the rendered depth.
         raw_depth: Return the accumulated depth even for ``depth="expected"``.
@@ -50,7 +52,6 @@ class StepOptions(NamedTuple):
     raw_activations: bool = False
     visible_only: bool = False
     projection_carriers: tuple[Array, ...] | None = None
-    defer_sh_grad: bool = False
     color_carrier: Array | None = None
     active_sh_degree: Array | None = None
     shN_gate: tuple[Array, Array] | None = None
@@ -73,8 +74,8 @@ class Rendered(NamedTuple):
         depth_normals: Normals of the rendered depth.
         distortion: Depth distortion.
         median_depth: Median depth.
-        sh_colors: Evaluated colors for ``StepOptions.defer_sh_grad`` and ``color_carrier``.
-            ``None`` if their gradient includes the derivative of the clamping.
+        sh_colors: Evaluated colors for ``StepOptions.color_carrier``. ``None`` if their gradient
+            includes the derivative of the clamping.
         projected: Projected values that ``StepOptions.projection_carriers`` were added to.
         vis_words: Visibility of the Gaussians, one bit each.
         info: Projected Gaussians and tile lists.
@@ -138,9 +139,16 @@ def evaluate_colors(
     radii: Array,
     visible: Array,
     options: StepOptions,
-    visible_only: bool,
+    color_carrier: Array | None,
 ) -> Array:
     """Evaluate spherical harmonics colors ``[..., C, N, 3]``."""
+    if color_carrier is not None:
+        centers = -_camera_offsets(viewmats, viewmats_end)
+        means, centers, sh0, shN = jax.lax.stop_gradient((means, centers, *coeffs))
+        degree = options.active_sh_degree
+        degree = jnp.int32(sh_degree) if degree is None else degree
+        colors = sh_colors(means, centers, sh0, shN, radii, degree, options.shN_gate)
+        return colors + color_carrier
     if not options.direction_grad:
         means, viewmats, viewmats_end = jax.lax.stop_gradient((means, viewmats, viewmats_end))
     return spherical_harmonics(
@@ -151,13 +159,8 @@ def evaluate_colors(
         masks=visible,
         viewmats_rs=viewmats_end,
         clamp_rgb=True,
-        _skip_shN_grad=options.defer_sh_grad,
         _compute_cam_grad=options.camera_grad and options.direction_grad,
-        _defer_bwd=options.defer_sh_grad,
-        _visible_only=visible_only,
         _radii_mask=radii,
-        _active_sh_degree=options.active_sh_degree,
-        _shn_v_gate=options.shN_gate,
     )
 
 
@@ -177,7 +180,7 @@ def pack_sh3_inputs(
         and coeffs is not None
         and coeffs[0].shape == (n, 1, 3)
         and coeffs[1].shape == (n, 15, 3)
-        and means.dtype == coeffs[0].dtype == coeffs[1].dtype == jnp.float32
+        and means.dtype == coeffs[0].dtype == jnp.float32
     ):
         return None
     if pallas:

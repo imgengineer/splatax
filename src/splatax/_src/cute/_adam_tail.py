@@ -15,8 +15,8 @@ import jax.numpy as jnp
 from jax import Array
 
 from ..constants import SH_C0
-from ._adam_common import _adam_update_elem, _adam_update_elem_pv, _has
-from ._common import _ld_global_v4_f32, _sigmoid, _st_global_bf16
+from ._adam_common import _adam_update_elem, _has
+from ._common import _ld_global_v4_f32, _sigmoid, _store_f32
 
 
 @cute.kernel
@@ -53,6 +53,7 @@ def _selective_adam_trainer_tail_kernel(
     sh_colors: cute.Tensor,
     n_active: cute.Tensor,
     slot: cute.Tensor,
+    rounding_seed: cute.Tensor,
     lrs: cute.Tensor,
     n_rows: int,
     b1: float,
@@ -82,6 +83,7 @@ def _selective_adam_trainer_tail_kernel(
     bidx, _, _ = cute.arch.block_idx()
     lane = tid & 31
     g_base = bidx * 32
+    seed = rounding_seed[0]
 
     # Bits of the rows of this block that hold Gaussians, and of the visible ones.
     g_l = g_base + lane
@@ -120,16 +122,27 @@ def _selective_adam_trainer_tail_kernel(
                 pv = p_opa[g_l]
                 oa = opa_act[g_l] if cutlass.const_expr(load_opa_act) else _sigmoid(pv)
                 gv = gv * oa * (cute.Float32(1.0) - oa)
-                _adam_update_elem_pv(
-                    p_opa, m_opa, v_opa, g_l, pv, gv, lrs[3], b1, b2, one_m_b1, one_m_b2, eps
+                _adam_update_elem(
+                    p_opa, m_opa, v_opa, g_l, pv, gv, lrs[3], b1, b2, one_m_b1, one_m_b2, eps, seed
                 )
         elif cutlass.const_expr(not projection_updated):
             if tid < 128:
                 if _has(vis_mask, tid >> 2):
                     idx = g_base * 4 + tid
-                    gv = g_quats[idx]
                     _adam_update_elem(
-                        p_quats, m_quats, v_quats, idx, gv, lrs[2], b1, b2, one_m_b1, one_m_b2, eps
+                        p_quats,
+                        m_quats,
+                        v_quats,
+                        idx,
+                        p_quats[idx],
+                        g_quats[idx],
+                        lrs[2],
+                        b1,
+                        b2,
+                        one_m_b1,
+                        one_m_b2,
+                        eps,
+                        seed,
                     )
             else:
                 t = tid - 128
@@ -144,7 +157,7 @@ def _selective_adam_trainer_tail_kernel(
                     gv = gv * (
                         scales_act[idx] if cutlass.const_expr(load_scales_act) else cute.exp(pv)
                     )
-                    _adam_update_elem_pv(
+                    _adam_update_elem(
                         p_scales,
                         m_scales,
                         v_scales,
@@ -157,6 +170,7 @@ def _selective_adam_trainer_tail_kernel(
                         one_m_b1,
                         one_m_b2,
                         eps,
+                        seed,
                     )
 
         if tid < 96:
@@ -167,11 +181,23 @@ def _selective_adam_trainer_tail_kernel(
                     if sh_colors[idx] <= cute.Float32(0.0):
                         gv = cute.Float32(0.0)
                 if cutlass.const_expr(has_pending):
-                    _st_global_bf16(color_grads.iterator + (slot[0] * (3 * n_rows) + idx), gv)
+                    _store_f32(color_grads, slot[0] * (3 * n_rows) + idx, gv, seed, False)
                 if cutlass.const_expr(has_color_grad):
                     gv = gv * cute.Float32(SH_C0)
                 _adam_update_elem(
-                    p_sh0, m_sh0, v_sh0, idx, gv, lrs[4], b1, b2, one_m_b1, one_m_b2, eps
+                    p_sh0,
+                    m_sh0,
+                    v_sh0,
+                    idx,
+                    p_sh0[idx],
+                    gv,
+                    lrs[4],
+                    b1,
+                    b2,
+                    one_m_b1,
+                    one_m_b2,
+                    eps,
+                    seed,
                 )
         elif tid < 128:
             if cutlass.const_expr(fuse_stats):
@@ -187,9 +213,20 @@ def _selective_adam_trainer_tail_kernel(
             t = tid - 128
             if _has(vis_mask, t // 3):
                 idx = g_base * 3 + t
-                gv = g_means[idx]
                 _adam_update_elem(
-                    p_means, m_means, v_means, idx, gv, lrs[0], b1, b2, one_m_b1, one_m_b2, eps
+                    p_means,
+                    m_means,
+                    v_means,
+                    idx,
+                    p_means[idx],
+                    g_means[idx],
+                    lrs[0],
+                    b1,
+                    b2,
+                    one_m_b1,
+                    one_m_b2,
+                    eps,
+                    seed,
                 )
 
 
@@ -228,6 +265,7 @@ def launch_selective_adam_trainer_tail(
     sh_colors: cute.Tensor,
     n_active: cute.Tensor,
     slot: cute.Tensor,
+    rounding_seed: cute.Tensor,
     lrs: cute.Tensor,
     *,
     n_rows: int,
@@ -287,6 +325,7 @@ def launch_selective_adam_trainer_tail(
         sh_colors,
         n_active,
         slot,
+        rounding_seed,
         lrs,
         n_rows,
         b1,
@@ -361,6 +400,7 @@ def selective_adam_trainer_tail_cute(
     opacity_reg: float = 0.0,
     vis_words: Array | None = None,
     pending: tuple[Array, Array, Array] | None = None,
+    rounding_seed: Array | None = None,
 ) -> tuple[
     tuple[Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array],
@@ -398,6 +438,7 @@ def selective_adam_trainer_tail_cute(
         unused if sh_colors is None else sh_colors,
         jnp.asarray(n_active, dtype=jnp.int32),
         jnp.asarray(0 if pending is None else pending[2], dtype=jnp.int32),
+        jnp.asarray(0 if rounding_seed is None else rounding_seed, dtype=jnp.int32),
         jnp.asarray(lrs, dtype=jnp.float32),
     ]
     call = _get_trainer_tail_call(

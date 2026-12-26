@@ -84,12 +84,13 @@ def _train_on(
 def _assert_training_close(
     ref, cand, rel_tol: float = 5e-5, loss_tol: float = 1e-5, shN_tol: float = 5e-3
 ):
-    """The kernels keep the gradients of the colors for ``shN`` only with the 8 bits of bfloat16,
-    and the moments of ``shN`` have no more."""
+    """The kernels keep the gradients of the colors for ``shN`` only with the 8 bits of bfloat16.
+    Arrays with fewer bits than float32 can round to the other neighbor."""
     (ref_losses, ref_arrays), (losses, arrays) = ref, cand
     np.testing.assert_allclose(losses, ref_losses, rtol=0.0, atol=loss_tol)
     assert arrays.keys() == ref_arrays.keys()
     for name, x in arrays.items():
-        tol = shN_tol if name.endswith("shN") else rel_tol
+        tol = {jnp.bfloat16: 5e-3, jnp.float16: 1e-3}.get(x.dtype.type, 0.0)
+        tol = max(tol, shN_tol if name.endswith("shN") else rel_tol)
         error = _rel_l2(x, ref_arrays[name])
         assert error < tol, f"{name}: {error}"

@@ -88,7 +88,7 @@ def step_spec(state: TrainState, batch: Batch, max_intersections: int | None) ->
         else None,
         pose_opt=(config.pose_opt_lr, config.pose_opt_reg) if config.pose_opt else None,
         post_opt=post_learning_rate(config) if has_post else None,
-        shN_moments=config.shN_moments if has_shN else "float32",
+        storage=config.storage,
         dynamic_sh_degree=is_dynamic,
         shn_gate=config.shn_active_ratio < 1.0
         and has_shN
@@ -131,9 +131,7 @@ def step_arguments(
         sh_degree=scalar(current_sh_degree(config, step), "int32")
         if spec.dynamic_sh_degree
         else None,
-        rounding_seed=random_seed(config, step, 0x9E3779B9)
-        if spec.shN_moments == "bfloat16"
-        else None,
+        rounding_seed=random_seed(config, step, 0x9E3779B9) if spec.storage != "float32" else None,
         tile_keep_ratio=scalar(_tile_keep_ratio(config, step)) if spec.tile_sampling else None,
         tile_seed=random_seed(config, step, 0x85EBCA6B) if spec.tile_sampling else None,
         shn_threshold=scalar(state.shn_threshold) if spec.shn_gate else None,

@@ -19,8 +19,8 @@ from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets
 from ._ptx import (
     _mlir_sigmoid,
     _ptx_rcp_approx,
-    _ptx_st_global_f32_as_bf16,
     _ptx_vote_ballot,
+    _store_f32,
 )
 
 _ROWS = 32
@@ -57,6 +57,7 @@ def selective_adam_trainer_tail_pallas(
     opacity_reg: float = 0.0,
     vis_words: Array | None = None,
     pending: tuple[Array, Array, Array] | None = None,
+    rounding_seed: Array | None = None,
 ) -> tuple[
     tuple[Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array],
@@ -81,6 +82,7 @@ def selective_adam_trainer_tail_pallas(
 
     With ``projection_updated``, the scales and quaternions stay as they are. ``vis_words`` (one
     ``int32`` per 32 rows, bit ``j`` = ``radii[32 * w + j] > 0``) replaces reading the radii.
+    Moments in bfloat16 need ``rounding_seed``.
     """
     n = params[0].shape[0]
     if n == 0:
@@ -103,6 +105,7 @@ def selective_adam_trainer_tail_pallas(
             updated["max_radii"] = radii_stat
     arrays = {f"g{i}": grads[i] for i in indices}
     arrays |= {"lrs": jnp.asarray(lrs, jnp.float32), "n_active": jnp.reshape(n_active, (1,))}
+    arrays["seed"] = jnp.reshape(0 if rounding_seed is None else rounding_seed, (1,))
     if has_words:
         assert vis_words is not None
         arrays["words"] = vis_words.astype(jnp.int32)
@@ -194,6 +197,7 @@ def selective_adam_trainer_tail_pallas(
                     g,
                     load("lrs", ci(k)),
                     *betas,
+                    seed=load("seed", zero),
                     p=load(f"p{k}", i) if p is None else p,
                 )
 
@@ -230,9 +234,7 @@ def selective_adam_trainer_tail_pallas(
                     g = arith.select(is_kept, g, cf(0.0))
                 if pending is not None:
                     at = arith.addi(arith.muli(load("slot", zero), ci(3 * n)), i)
-                    _ptx_st_global_f32_as_bf16(
-                        g, ref["color_grads"], arith.index_cast(index, at), cop_cs=False
-                    )
+                    _store_f32(g, ref["color_grads"], arith.index_cast(index, at))
                 if has_color_grad:
                     g = arith.mulf(g, cf(SH_C0))
                 update(4, i, g)

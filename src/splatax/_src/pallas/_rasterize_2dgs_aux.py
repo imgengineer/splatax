@@ -23,7 +23,7 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
-from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, SH_C0, TRANSMITTANCE_THRESHOLD
+from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, TRANSMITTANCE_THRESHOLD
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
 from ._ptx import (
@@ -39,7 +39,7 @@ from ._ptx import (
     _ptx_st_global_v4_f32,
     _ptx_st_global_v8_f32,
 )
-from ._sh_common import _mlir_view_sh_bases
+from ._sh_common import _mlir_sh_color, _mlir_view_sh_bases
 from ._splitk import _mlir_splitk_load_planes, _mlir_splitk_store_planes
 
 _NEG_LOG2E: float = -1.4426950408889634
@@ -452,70 +452,14 @@ def _pack_aos_2dgs_pallas(
                         ]
                         if sh_refs:
                             means_ir, vm_ir, shn_ir, degree_ir = sh_refs
-                            cols = [arith.mulf(arith.constant(f32, float(SH_C0)), v) for v in cols]
-                            act_deg = memref_d.load(degree_ir, [arith.constant(idx_ty, 0)])
-                            if_d1 = scf.IfOp(
-                                arith.cmpi(
-                                    arith.CmpIPredicate.sge, act_deg, arith.constant(i32, 1)
-                                ),
-                                [f32, f32, f32],
-                                has_else=True,
+                            cols = _mlir_sh_color(
+                                cols,
+                                shn_ir,
+                                gi,
+                                lambda: _mlir_view_sh_bases(means_ir, g3, vm_ir, c0_i32, True, 3),
+                                bands=15,
+                                degree=memref_d.load(degree_ir, [arith.constant(idx_ty, 0)]),
                             )
-                            with ir.InsertionPoint(if_d1.then_block):
-                                bases = _mlir_view_sh_bases(
-                                    means_ir, g3, vm_ir, c0_i32, True, 3, None
-                                )
-                                shn_base = arith.muli(gi, arith.constant(idx_ty, 45))
-
-                                def _accum_band(
-                                    cur: list[ir.Value], k_lo: int, k_hi: int
-                                ) -> list[ir.Value]:
-                                    out_c = list(cur)
-                                    for k in range(k_lo, k_hi):
-                                        basis = bases[1 + k]
-                                        for ch in range(3):
-                                            off = arith.addi(
-                                                shn_base, arith.constant(idx_ty, 3 * k + ch)
-                                            )
-                                            coeff = memref_d.load(shn_ir, [off])
-                                            out_c[ch] = math_d.fma(basis, coeff, out_c[ch])
-                                    return out_c
-
-                                c_d1 = _accum_band(cols, 0, 3)
-                                if_d2 = scf.IfOp(
-                                    arith.cmpi(
-                                        arith.CmpIPredicate.sge, act_deg, arith.constant(i32, 2)
-                                    ),
-                                    [f32, f32, f32],
-                                    has_else=True,
-                                )
-                                with ir.InsertionPoint(if_d2.then_block):
-                                    c_d2 = _accum_band(c_d1, 3, 8)
-                                    if_d3 = scf.IfOp(
-                                        arith.cmpi(
-                                            arith.CmpIPredicate.sge, act_deg, arith.constant(i32, 3)
-                                        ),
-                                        [f32, f32, f32],
-                                        has_else=True,
-                                    )
-                                    with ir.InsertionPoint(if_d3.then_block):
-                                        scf.yield_(_accum_band(c_d2, 8, 15))
-                                    with ir.InsertionPoint(if_d3.else_block):
-                                        scf.yield_(c_d2)
-                                    scf.yield_(list(if_d3.results))
-                                with ir.InsertionPoint(if_d2.else_block):
-                                    scf.yield_(c_d1)
-                                scf.yield_(list(if_d2.results))
-                            with ir.InsertionPoint(if_d1.else_block):
-                                scf.yield_(cols)
-                            cols = list(if_d1.results)
-                            for ch, val in enumerate(cols):
-                                shifted = arith.addf(val, arith.constant(f32, 0.5))
-                                cols[ch] = arith.select(
-                                    arith.cmpf(arith.CmpFPredicate.OGT, shifted, c0_f32),
-                                    shifted,
-                                    c0_f32,
-                                )
                         vals.extend(
                             (
                                 memref_d.load(nor_ir, [g3]),

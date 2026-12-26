@@ -543,6 +543,7 @@ def _get_proj_3dgs_adam_call(
     b1: float,
     b2: float,
     eps: float,
+    moment_types: tuple[str, str, str, str],
 ):
     from cutlass.jax import cutlass_call
 
@@ -554,10 +555,10 @@ def _get_proj_3dgs_adam_call(
             jax.ShapeDtypeStruct((n_gauss if calc_comp else 1,), jnp.float32),
             jax.ShapeDtypeStruct((n_gauss * 4,), jnp.float32),
             jax.ShapeDtypeStruct((n_gauss * 3,), jnp.float32),
-            jax.ShapeDtypeStruct((n_gauss * 4,), jnp.float32),
-            jax.ShapeDtypeStruct((n_gauss * 4,), jnp.float32),
-            jax.ShapeDtypeStruct((n_gauss * 3,), jnp.float32),
-            jax.ShapeDtypeStruct((n_gauss * 3,), jnp.float32),
+            *(
+                jax.ShapeDtypeStruct((n_gauss * k,), dtype)
+                for k, dtype in zip((4, 4, 3, 3), moment_types, strict=True)
+            ),
         ),
         input_output_aliases={1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7},
         use_static_tensors=True,
@@ -593,6 +594,7 @@ def _projection_adam_cute(
     width: int,
     height: int,
     n_active: Array,
+    rounding_seed: Array,
     lrs: Array,
     b1: float,
     b2: float,
@@ -614,6 +616,7 @@ def _projection_adam_cute(
         if (use_words and vis_words is not None)
         else radii.astype(jnp.int32).reshape(-1)
     )
+    moments = [x[name] for name in ("quats", "scales") for x in (exp_avgs, exp_avg_sqs)]
     call = _get_proj_3dgs_adam_call(
         n,
         int(width),
@@ -625,15 +628,13 @@ def _projection_adam_cute(
         float(b1),
         float(b2),
         float(eps),
+        tuple(x.dtype.name for x in moments),
     )
     gm, gop, q_new, s_new, mq_new, vq_new, ms_new, vs_new = call(
         params["means"].astype(jnp.float32).reshape(-1),
         params["quats"].astype(jnp.float32).reshape(-1),
         params["scales"].astype(jnp.float32).reshape(-1),
-        exp_avgs["quats"].astype(jnp.float32).reshape(-1),
-        exp_avg_sqs["quats"].astype(jnp.float32).reshape(-1),
-        exp_avgs["scales"].astype(jnp.float32).reshape(-1),
-        exp_avg_sqs["scales"].astype(jnp.float32).reshape(-1),
+        *(x.reshape(-1) for x in moments),
         viewmats.astype(jnp.float32).reshape(-1),
         Ks.astype(jnp.float32).reshape(-1),
         params["opacities"].astype(jnp.float32).reshape(-1) if eff_comp else dummy,
@@ -645,7 +646,7 @@ def _projection_adam_cute(
         if (eff_comp and g_opacities is not None)
         else dummy,
         lrs.astype(jnp.float32).reshape(6),
-        jnp.asarray(n_active, dtype=jnp.int32).reshape(1),
+        jnp.stack([jnp.asarray(x, jnp.int32).reshape(()) for x in (n_active, rounding_seed)]),
     )
     g_op_out = (
         gop.reshape(g_opacities.shape) if (eff_comp and g_opacities is not None) else g_opacities

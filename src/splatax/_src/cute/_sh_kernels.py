@@ -52,7 +52,6 @@ def _sh_dense_fwd_kernel(
     coeff_mode: cutlass.Constexpr,  # 0: per-entry [M], 1: [B, N], 2: [N]
     has_mask: cutlass.Constexpr,
     mask_is_radii: cutlass.Constexpr,
-    visible_only: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
     clamp_rgb: cutlass.Constexpr,
 ):
@@ -66,10 +65,9 @@ def _sh_dense_fwd_kernel(
         elif cutlass.const_expr(has_mask):
             active = masks[idx] != 0
         if not active:
-            if cutlass.const_expr(not visible_only):
-                fill_val = cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
-                for d in cutlass.range_constexpr(cdim):
-                    out[idx * cdim + d] = fill_val
+            fill_val = cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
+            for d in cutlass.range_constexpr(cdim):
+                out[idx * cdim + d] = fill_val
         else:
             bc = idx // n_gauss
             n = idx - bc * n_gauss
@@ -186,11 +184,9 @@ def _sh_dense_bwd_kernel(
     single_cam: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
     clamp_rgb: cutlass.Constexpr,
-    skip_shN_grad: cutlass.Constexpr,
     need_means_grad: cutlass.Constexpr,
     zero_direct_means: cutlass.Constexpr,
     zero_direct_c0: cutlass.Constexpr,
-    zero_direct_cN: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
@@ -222,7 +218,7 @@ def _sh_dense_bwd_kernel(
         if cutlass.const_expr(not need_means_grad):
             if bidx == 0 and tid == 0:
                 g_means[0] = cute.Float32(0.0)
-        if cutlass.const_expr(zero_direct_cN):
+        if cutlass.const_expr(not split_sh):
             if idx == 0:
                 g_cN[0] = cute.Float32(0.0)
         gm_x = cute.Float32(0.0)
@@ -293,10 +289,9 @@ def _sh_dense_bwd_kernel(
                     x = vx_r * inv_n
                     y = vy_r * inv_n
                     z = vz_r * inv_n
-                    if cutlass.const_expr(not (split_sh and skip_shN_grad)):
-                        bv[1] = cute.Float32(-_C1) * y
-                        bv[2] = cute.Float32(_C1) * z
-                        bv[3] = cute.Float32(-_C1) * x
+                    bv[1] = cute.Float32(-_C1) * y
+                    bv[2] = cute.Float32(_C1) * z
+                    bv[3] = cute.Float32(-_C1) * x
                     if cutlass.const_expr(degree >= 2):
                         xx = x * x
                         yy = y * y
@@ -306,40 +301,35 @@ def _sh_dense_bwd_kernel(
                         xz = x * z
                         c1 = xx - yy
                         s1 = cute.Float32(2.0) * xy
-                        if cutlass.const_expr(not (split_sh and skip_shN_grad)):
-                            bv[4] = cute.Float32(_C2_0) * xy
-                            bv[5] = cute.Float32(-_C2_0) * yz
-                            bv[6] = cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B)
-                            bv[7] = cute.Float32(-_C2_0) * xz
-                            bv[8] = cute.Float32(_C2_4) * c1
+                        bv[4] = cute.Float32(_C2_0) * xy
+                        bv[5] = cute.Float32(-_C2_0) * yz
+                        bv[6] = cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B)
+                        bv[7] = cute.Float32(-_C2_0) * xz
+                        bv[8] = cute.Float32(_C2_4) * c1
                     if cutlass.const_expr(degree >= 3):
                         c2 = x * c1 - y * s1
                         s2 = x * s1 + y * c1
-                        if cutlass.const_expr(not (split_sh and skip_shN_grad)):
-                            bv[9] = cute.Float32(_C3_0) * s2
-                            bv[10] = cute.Float32(_C3_1) * z * s1
-                            bv[11] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * y
-                            bv[12] = z * (cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B))
-                            bv[13] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * x
-                            bv[14] = cute.Float32(_C3_1) * z * c1
-                            bv[15] = cute.Float32(_C3_0) * c2
+                        bv[9] = cute.Float32(_C3_0) * s2
+                        bv[10] = cute.Float32(_C3_1) * z * s1
+                        bv[11] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * y
+                        bv[12] = z * (cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B))
+                        bv[13] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * x
+                        bv[14] = cute.Float32(_C3_1) * z * c1
+                        bv[15] = cute.Float32(_C3_0) * c2
                     if cutlass.const_expr(degree >= 4):
-                        if cutlass.const_expr(not (split_sh and skip_shN_grad)):
-                            c3 = x * c2 - y * s2
-                            s3 = x * s2 + y * c2
-                            bv[16] = cute.Float32(_C4_0) * s3
-                            bv[17] = cute.Float32(_C4_1) * z * s2
-                            bv[18] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * s1
-                            bv[19] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * y
-                            bv[20] = cute.Float32(_C4_4A) * zz * (
-                                cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B)
-                            ) - cute.Float32(_C4_4B) * (
-                                cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B)
-                            )
-                            bv[21] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * x
-                            bv[22] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * c1
-                            bv[23] = cute.Float32(_C4_1) * z * c2
-                            bv[24] = cute.Float32(_C4_0) * c3
+                        c3 = x * c2 - y * s2
+                        s3 = x * s2 + y * c2
+                        bv[16] = cute.Float32(_C4_0) * s3
+                        bv[17] = cute.Float32(_C4_1) * z * s2
+                        bv[18] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * s1
+                        bv[19] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * y
+                        bv[20] = cute.Float32(_C4_4A) * zz * (
+                            cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B)
+                        ) - cute.Float32(_C4_4B) * (cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B))
+                        bv[21] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * x
+                        bv[22] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * c1
+                        bv[23] = cute.Float32(_C4_1) * z * c2
+                        bv[24] = cute.Float32(_C4_0) * c3
 
                 if cutlass.const_expr(split_sh):
                     base_0 = c_idx * cdim
@@ -364,13 +354,12 @@ def _sh_dense_bwd_kernel(
                             for d in cutlass.range_constexpr(cdim):
                                 vo = vo_reg[d]
                                 s_vb = s_vb + vo * cute.Float32(cN[off_k + d])
-                                if cutlass.const_expr(not skip_shN_grad):
-                                    gc_val = vo * bv[k]
-                                    if cutlass.const_expr(direct_coeff_store):
-                                        g_cN[off_k + d] = gc_val
-                                    else:
-                                        if gc_val != 0.0:
-                                            cute.arch.atomic_add(g_cN.iterator + off_k + d, gc_val)
+                                gc_val = vo * bv[k]
+                                if cutlass.const_expr(direct_coeff_store):
+                                    g_cN[off_k + d] = gc_val
+                                else:
+                                    if gc_val != 0.0:
+                                        cute.arch.atomic_add(g_cN.iterator + off_k + d, gc_val)
                             vb[k] = s_vb
                 else:
                     base_c = c_idx * k_stride * cdim
@@ -525,7 +514,6 @@ def _sh_dense_fwd_coalesced_kernel(
     cdim: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
     mask_is_radii: cutlass.Constexpr,
-    visible_only: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
     clamp_rgb: cutlass.Constexpr,
 ):
@@ -560,11 +548,10 @@ def _sh_dense_fwd_coalesced_kernel(
     n_act = cutlass.Int32(cute.arch.popc(act_mask))
 
     if n_act == 0:
-        if cutlass.const_expr(not visible_only):
-            if tid < block_rows * cdim:
-                out[g_base * cdim + tid] = (
-                    cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
-                )
+        if tid < block_rows * cdim:
+            out[g_base * cdim + tid] = (
+                cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
+            )
     else:
         # Overlap Warp 0 SH basis computation with Warps 1..7 streaming coefficient loads
         if warp == 0:
@@ -713,7 +700,7 @@ def _sh_dense_fwd_coalesced_kernel(
                 if cutlass.const_expr(clamp_rgb):
                     acc = cute.arch.fmax(acc + cute.Float32(0.5), cute.Float32(0.0))
                 out[g_base * cdim + tid] = acc
-            elif cutlass.const_expr(not visible_only):
+            else:
                 out[g_base * cdim + tid] = (
                     cute.Float32(0.5) if cutlass.const_expr(clamp_rgb) else cute.Float32(0.0)
                 )
@@ -741,7 +728,6 @@ def _sh_dense_bwd_coalesced_kernel(
     mask_is_radii: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
     clamp_rgb: cutlass.Constexpr,
-    skip_shN_grad: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
 ):
     """Coalesced 32-row SMEM SH backward avoiding strided DRAM coeff reads/writes."""
@@ -754,20 +740,17 @@ def _sh_dense_bwd_coalesced_kernel(
     row_elems: cutlass.Constexpr = k_stride * cdim
     active_elems: cutlass.Constexpr = ((num_bases - 1) if split_sh else num_bases) * cdim
     sm_stride: cutlass.Constexpr = active_elems | 1
-    need_bv: cutlass.Constexpr = not (split_sh and skip_shN_grad)
 
     smem = SmemAllocator()
     s_has_vo = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32))
-    s_vo_rows = smem.allocate_tensor(cutlass.Int32, cute.make_layout(32))
-    s_nvo = smem.allocate_tensor(cutlass.Int32, cute.make_layout(1))
-    s_vo = smem.allocate_tensor(cutlass.Float32, cute.make_layout(32 * cdim if need_bv else 1))
-    s_bv = smem.allocate_tensor(cutlass.Float32, cute.make_layout(32 * num_bases if need_bv else 1))
+    s_vo = smem.allocate_tensor(cutlass.Float32, cute.make_layout(32 * cdim))
+    s_bv = smem.allocate_tensor(cutlass.Float32, cute.make_layout(32 * num_bases))
     s_c = smem.allocate_tensor(cutlass.Float32, cute.make_layout(32 * sm_stride), byte_alignment=16)
 
     if bidx == 0 and tid == 0:
         if cutlass.const_expr(not compute_cam_grad):
             g_o_cam[0] = cute.Float32(0.0)
-        if cutlass.const_expr((not split_sh) or skip_shN_grad):
+        if cutlass.const_expr(not split_sh):
             g_cN[0] = cute.Float32(0.0)
 
     r = tid
@@ -817,9 +800,8 @@ def _sh_dense_bwd_coalesced_kernel(
                 for d in cutlass.range_constexpr(cdim):
                     g_c0[idx * cdim + d] = vo_reg[d] * cute.Float32(SH_C0)
         if has_vo:
-            if cutlass.const_expr(need_bv):
-                for d in cutlass.range_constexpr(cdim):
-                    s_vo[r * cdim + d] = vo_reg[d]
+            for d in cutlass.range_constexpr(cdim):
+                s_vo[r * cdim + d] = vo_reg[d]
             my_bc = idx // n_gauss
             vx_r = means[idx * 3] + o_cam[my_bc * 3]
             vy_r = means[idx * 3 + 1] + o_cam[my_bc * 3 + 1]
@@ -841,135 +823,67 @@ def _sh_dense_bwd_coalesced_kernel(
             if cutlass.const_expr(degree >= 3):
                 c2 = x * c1 - y * s1
                 s2 = x * s1 + y * c1
-            if cutlass.const_expr(need_bv):
-                bv_b = r * num_bases
-                s_bv[bv_b] = cute.Float32(SH_C0)
-                s_bv[bv_b + 1] = cute.Float32(-_C1) * y
-                s_bv[bv_b + 2] = cute.Float32(_C1) * z
-                s_bv[bv_b + 3] = cute.Float32(-_C1) * x
-                if cutlass.const_expr(degree >= 2):
-                    s_bv[bv_b + 4] = cute.Float32(_C2_0) * xy
-                    s_bv[bv_b + 5] = cute.Float32(-_C2_0) * yz
-                    s_bv[bv_b + 6] = cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B)
-                    s_bv[bv_b + 7] = cute.Float32(-_C2_0) * xz
-                    s_bv[bv_b + 8] = cute.Float32(_C2_4) * c1
-                if cutlass.const_expr(degree >= 3):
-                    s_bv[bv_b + 9] = cute.Float32(_C3_0) * s2
-                    s_bv[bv_b + 10] = cute.Float32(_C3_1) * z * s1
-                    s_bv[bv_b + 11] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * y
-                    s_bv[bv_b + 12] = z * (cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B))
-                    s_bv[bv_b + 13] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * x
-                    s_bv[bv_b + 14] = cute.Float32(_C3_1) * z * c1
-                    s_bv[bv_b + 15] = cute.Float32(_C3_0) * c2
-                if cutlass.const_expr(degree >= 4):
-                    c3 = x * c2 - y * s2
-                    s3 = x * s2 + y * c2
-                    s_bv[bv_b + 16] = cute.Float32(_C4_0) * s3
-                    s_bv[bv_b + 17] = cute.Float32(_C4_1) * z * s2
-                    s_bv[bv_b + 18] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * s1
-                    s_bv[bv_b + 19] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * y
-                    s_bv[bv_b + 20] = cute.Float32(_C4_4A) * zz * (
-                        cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B)
-                    ) - cute.Float32(_C4_4B) * (cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B))
-                    s_bv[bv_b + 21] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * x
-                    s_bv[bv_b + 22] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * c1
-                    s_bv[bv_b + 23] = cute.Float32(_C4_1) * z * c2
-                    s_bv[bv_b + 24] = cute.Float32(_C4_0) * c3
-        vo_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(has_vo))
-        if has_vo:
-            rank = cutlass.Int32(cute.arch.popc(vo_mask & cute.arch.lanemask_lt()))
-            s_vo_rows[rank] = r
-        if tid == 0:
-            s_nvo[0] = cutlass.Int32(cute.arch.popc(vo_mask))
+            bv_b = r * num_bases
+            s_bv[bv_b] = cute.Float32(SH_C0)
+            s_bv[bv_b + 1] = cute.Float32(-_C1) * y
+            s_bv[bv_b + 2] = cute.Float32(_C1) * z
+            s_bv[bv_b + 3] = cute.Float32(-_C1) * x
+            if cutlass.const_expr(degree >= 2):
+                s_bv[bv_b + 4] = cute.Float32(_C2_0) * xy
+                s_bv[bv_b + 5] = cute.Float32(-_C2_0) * yz
+                s_bv[bv_b + 6] = cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B)
+                s_bv[bv_b + 7] = cute.Float32(-_C2_0) * xz
+                s_bv[bv_b + 8] = cute.Float32(_C2_4) * c1
+            if cutlass.const_expr(degree >= 3):
+                s_bv[bv_b + 9] = cute.Float32(_C3_0) * s2
+                s_bv[bv_b + 10] = cute.Float32(_C3_1) * z * s1
+                s_bv[bv_b + 11] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * y
+                s_bv[bv_b + 12] = z * (cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B))
+                s_bv[bv_b + 13] = (cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)) * x
+                s_bv[bv_b + 14] = cute.Float32(_C3_1) * z * c1
+                s_bv[bv_b + 15] = cute.Float32(_C3_0) * c2
+            if cutlass.const_expr(degree >= 4):
+                c3 = x * c2 - y * s2
+                s3 = x * s2 + y * c2
+                s_bv[bv_b + 16] = cute.Float32(_C4_0) * s3
+                s_bv[bv_b + 17] = cute.Float32(_C4_1) * z * s2
+                s_bv[bv_b + 18] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * s1
+                s_bv[bv_b + 19] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * y
+                s_bv[bv_b + 20] = cute.Float32(_C4_4A) * zz * (
+                    cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B)
+                ) - cute.Float32(_C4_4B) * (cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B))
+                s_bv[bv_b + 21] = z * (cute.Float32(_C4_3A) * zz + cute.Float32(_C4_3B)) * x
+                s_bv[bv_b + 22] = (cute.Float32(_C4_2A) * zz - cute.Float32(_C4_2B)) * c1
+                s_bv[bv_b + 23] = cute.Float32(_C4_1) * z * c2
+                s_bv[bv_b + 24] = cute.Float32(_C4_0) * c3
     cute.arch.sync_threads()
 
-    n_vo = s_nvo[0]
-    if cutlass.const_expr(not need_bv):
-        if n_vo != 0:
-            base_e = g_base * row_elems
-            if (
-                cutlass.const_expr(
-                    c0.element_type == cutlass.Float32
-                    and active_elems == row_elems
-                    and row_elems >= 4
-                )
-                and block_rows == 32
-                and n_vo >= 24
-            ):
+    total_e = block_rows * row_elems
+    base_e = g_base * row_elems
+    k = tid
+    while k < total_e:
+        r_k = k // row_elems
+        col = k - r_k * row_elems
+        if s_has_vo[r_k] != 0 and col < active_elems:
+            if cutlass.const_expr(c0.element_type == cutlass.Float32):
                 src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
-                block_vecs: cutlass.Constexpr = (32 * row_elems) // 4
-                v_i = tid
-                while v_i < block_vecs:
-                    k0 = v_i * 4
-                    x0, x1, x2, x3 = _ld_global_v4_f32_cs(src_ptr + base_e + k0)
-                    if cutlass.const_expr(sm_stride == row_elems):
-                        s_c[k0] = x0
-                        s_c[k0 + 1] = x1
-                        s_c[k0 + 2] = x2
-                        s_c[k0 + 3] = x3
-                    else:
-                        r0 = k0 // row_elems
-                        c0_k = k0 - r0 * row_elems
-                        s_c[r0 * sm_stride + c0_k] = x0
-                        c1_raw = c0_k + 1
-                        r1 = r0 + 1 if c1_raw >= row_elems else r0
-                        c1_k = c1_raw - row_elems if c1_raw >= row_elems else c1_raw
-                        s_c[r1 * sm_stride + c1_k] = x1
-                        c2_raw = c0_k + 2
-                        r2 = r0 + 1 if c2_raw >= row_elems else r0
-                        c2_k = c2_raw - row_elems if c2_raw >= row_elems else c2_raw
-                        s_c[r2 * sm_stride + c2_k] = x2
-                        c3_raw = c0_k + 3
-                        r3 = r0 + 1 if c3_raw >= row_elems else r0
-                        c3_k = c3_raw - row_elems if c3_raw >= row_elems else c3_raw
-                        s_c[r3 * sm_stride + c3_k] = x3
-                    v_i += 256
+                s_c[r_k * sm_stride + col] = cute.arch.load(
+                    src_ptr + base_e + k, cutlass.Float32, cop="cs"
+                )
             else:
-                total_vo = n_vo * active_elems
-                k = tid
-                while k < total_vo:
-                    vr = k // active_elems
-                    col = k - vr * active_elems
-                    r_k = s_vo_rows[vr]
-                    g_off = base_e + r_k * row_elems + col
-                    if cutlass.const_expr(c0.element_type == cutlass.Float32):
-                        src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
-                        s_c[r_k * sm_stride + col] = cute.arch.load(
-                            src_ptr + g_off, cutlass.Float32, cop="cs"
-                        )
-                    else:
-                        s_c[r_k * sm_stride + col] = cute.Float32(
-                            cN[g_off] if cutlass.const_expr(split_sh) else c0[g_off]
-                        )
-                    k += 256
-            cute.arch.sync_threads()
-    else:
-        total_e = block_rows * row_elems
-        base_e = g_base * row_elems
-        k = tid
-        while k < total_e:
-            r_k = k // row_elems
-            col = k - r_k * row_elems
-            if s_has_vo[r_k] != 0 and col < active_elems:
-                if cutlass.const_expr(c0.element_type == cutlass.Float32):
-                    src_ptr = cN.iterator if cutlass.const_expr(split_sh) else c0.iterator
-                    s_c[r_k * sm_stride + col] = cute.arch.load(
-                        src_ptr + base_e + k, cutlass.Float32, cop="cs"
-                    )
-                else:
-                    s_c[r_k * sm_stride + col] = cute.Float32(
-                        cN[base_e + k] if cutlass.const_expr(split_sh) else c0[base_e + k]
-                    )
-                band = col // cdim
-                d_k = col - band * cdim
-                bk = (band + 1) if cutlass.const_expr(split_sh) else band
-                dst = g_cN if cutlass.const_expr(split_sh) else g_c0
-                dst[base_e + k] = s_vo[r_k * cdim + d_k] * s_bv[r_k * num_bases + bk]
-            else:
-                dst = g_cN if cutlass.const_expr(split_sh) else g_c0
-                dst[base_e + k] = cute.Float32(0.0)
-            k += 256
-        cute.arch.sync_threads()
+                s_c[r_k * sm_stride + col] = cute.Float32(
+                    cN[base_e + k] if cutlass.const_expr(split_sh) else c0[base_e + k]
+                )
+            band = col // cdim
+            d_k = col - band * cdim
+            bk = (band + 1) if cutlass.const_expr(split_sh) else band
+            dst = g_cN if cutlass.const_expr(split_sh) else g_c0
+            dst[base_e + k] = s_vo[r_k * cdim + d_k] * s_bv[r_k * num_bases + bk]
+        else:
+            dst = g_cN if cutlass.const_expr(split_sh) else g_c0
+            dst[base_e + k] = cute.Float32(0.0)
+        k += 256
+    cute.arch.sync_threads()
 
     if tid < 32:
         gm_x = cute.Float32(0.0)
@@ -1096,7 +1010,6 @@ def launch_sh_dense_fwd(
     coeff_mode: cutlass.Constexpr,
     has_mask: cutlass.Constexpr,
     mask_is_radii: cutlass.Constexpr,
-    visible_only: cutlass.Constexpr,
     direct_coeff_store: cutlass.Constexpr,
     single_cam: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
@@ -1120,7 +1033,6 @@ def launch_sh_dense_fwd(
                 cdim,
                 has_mask,
                 mask_is_radii,
-                visible_only,
                 split_sh,
                 clamp_rgb,
             ).launch(grid=[(m_count + 31) // 32, 1, 1], block=[256, 1, 1], stream=stream)
@@ -1141,7 +1053,6 @@ def launch_sh_dense_fwd(
                 coeff_mode,
                 has_mask,
                 mask_is_radii,
-                visible_only,
                 split_sh,
                 clamp_rgb,
             ).launch(grid=[(m_count + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
@@ -1208,18 +1119,16 @@ def launch_sh_dense_bwd(
     single_cam: cutlass.Constexpr,
     split_sh: cutlass.Constexpr,
     clamp_rgb: cutlass.Constexpr,
-    skip_shN_grad: cutlass.Constexpr,
     need_means_grad: cutlass.Constexpr,
     zero_direct_means: cutlass.Constexpr,
     zero_direct_c0: cutlass.Constexpr,
-    zero_direct_cN: cutlass.Constexpr,
     compute_cam_grad: cutlass.Constexpr,
 ):
     need_goc: cutlass.Constexpr = degree >= 1 and compute_cam_grad
     if m_count == 0:
         gm_z = bn_elems if cutlass.const_expr(need_means_grad) else 1
         goc_z = bc_elems if cutlass.const_expr(need_goc) else 1
-        cn_z = cn_elems if cutlass.const_expr(split_sh and not skip_shN_grad) else 1
+        cn_z = cn_elems if cutlass.const_expr(split_sh) else 1
         max_n = max(gm_z, goc_z, c0_elems, cn_z)
         n_v4 = (max_n + 3) // 4
         _zero_sh_dense_bwd_kernel(
@@ -1278,14 +1187,13 @@ def launch_sh_dense_bwd(
                 mask_is_radii,
                 split_sh,
                 clamp_rgb,
-                skip_shN_grad,
                 compute_cam_grad,
             ).launch(grid=[(m_count + 31) // 32, 1, 1], block=[256, 1, 1], stream=stream)
         else:
             zm: cutlass.Constexpr = need_means_grad and not zero_direct_means
             zo: cutlass.Constexpr = need_goc
             zc0: cutlass.Constexpr = not zero_direct_c0
-            zcn: cutlass.Constexpr = not zero_direct_cN
+            zcn: cutlass.Constexpr = split_sh
             if cutlass.const_expr(zm or zo or zc0 or zcn):
                 max_n = max(
                     bn_elems if cutlass.const_expr(zm) else 0,
@@ -1334,10 +1242,8 @@ def launch_sh_dense_bwd(
                 single_cam,
                 split_sh,
                 clamp_rgb,
-                skip_shN_grad,
                 need_means_grad,
                 zero_direct_means,
                 zero_direct_c0,
-                zero_direct_cN,
                 compute_cam_grad,
             ).launch(grid=[(m_count + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)

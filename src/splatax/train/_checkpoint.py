@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import shutil
 import tempfile
 from collections.abc import Mapping
@@ -30,8 +31,8 @@ from ._state import (
     empty_stats,
     first_capacity,
     from_dict,
-    moment_shapes,
     place_state,
+    stored_shapes,
     to_dict,
     up_to_date,
     uses_radii,
@@ -128,8 +129,8 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
         path: Directory of the checkpoint.
         state: State of :func:`create_state` for this training. The result has its settings, which
             may differ from the saved ones, except for those that decide which arrays there are.
-            Moments in another storage (``TrainConfig.shN_moments``) are converted. Its arrays only
-            tell the expected shapes and the device.
+            Arrays in another ``TrainConfig.storage`` are converted. Its own arrays only tell the
+            expected shapes and the device.
 
     Returns:
         The saved state, including the size of the scene.
@@ -151,31 +152,28 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
         )
 
     # Every array needs the shape and type that the compiled step expects.
-    n, splats = file["num_gaussians"], file["splats"]
-    _check_arrays(
-        "parameters",
-        splats,
-        {
-            name: jax.ShapeDtypeStruct((n, *x.shape[1:]), x.dtype)
-            for name, x in to_dict(state.params).items()
-        },
-    )
-    params = from_dict(splats)
-    moments = []
-    for key, shapes in zip(
-        ("opt_exp_avg", "opt_exp_avg_sq"), moment_shapes(params, config.shN_moments), strict=True
+    n, sh_degree = file["num_gaussians"], current_sh_degree(config, file["step"])
+    rows = jax.tree.map(lambda x: jax.ShapeDtypeStruct((n, *x.shape[1:]), x.dtype), state.params)
+    trees = []
+    for what, key, shapes in zip(
+        ("parameters", "optimizer moments", "optimizer moments"),
+        ("splats", "opt_exp_avg", "opt_exp_avg_sq"),
+        stored_shapes(rows, config.storage),
+        strict=True,
     ):
         saved, expected = file.get(key, {}), to_dict(shapes)
-        # Parameters that were not trained have no moments, and those of an empty array hold
-        # nothing that could be incompatible.
-        saved = {
-            name: saved[name] if name in saved and x.size > 0 else np.zeros(x.shape, x.dtype)
-            for name, x in expected.items()
-        }
-        sh_degree = current_sh_degree(config, file["step"])
-        saved["shN"] = _stored_as(saved["shN"], expected["shN"], sh_degree)
-        _check_arrays("optimizer moments", saved, expected)
-        moments.append(from_dict(saved))
+        if key != "splats":
+            # Parameters that were not trained have no moments, and those of an empty array hold
+            # nothing that could be incompatible.
+            saved = {
+                name: saved[name] if name in saved and x.size > 0 else np.zeros(x.shape, x.dtype)
+                for name, x in expected.items()
+            }
+            saved["shN"] = _with_rows_as(saved["shN"], expected["shN"].shape, sh_degree)
+        types = {name: x.dtype for name, x in expected.items()}
+        saved = {name: x.astype(types.get(name, x.dtype)) for name, x in saved.items()}
+        _check_arrays(what, saved, expected)
+        trees.append(from_dict(saved))
 
     step = file["step"] + 1
     device = array_device(state.params.means)
@@ -202,9 +200,9 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
         state.replace(
             step=step,
             num_gaussians=n,
-            params=params,
-            exp_avg=moments[0],
-            exp_avg_sq=moments[1],
+            params=trees[0],
+            exp_avg=trees[1],
+            exp_avg_sq=trees[2],
             pending=PendingUpdates(),
             stats=stats,
             key=key,
@@ -222,21 +220,19 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
     )
 
 
-def _stored_as(x: np.ndarray, spec: jax.ShapeDtypeStruct, sh_degree: int) -> np.ndarray:
-    """Moments of ``shN`` in the storage of ``spec``, see ``TrainConfig.shN_moments``.
+def _with_rows_as(x: np.ndarray, shape: tuple[int, ...], sh_degree: int) -> np.ndarray:
+    """Moments of ``shN`` with the shape of another ``TrainConfig.storage``.
 
     The coefficients above ``sh_degree`` had no gradients so far.
     """
-    if (x.shape, x.dtype) == (spec.shape, spec.dtype):
+    if x.shape == shape:
         return x
-    if x.size == 0 or spec.size == 0:  # first moments of "rmsprop_row"
-        return np.zeros(spec.shape, spec.dtype)
-    x = x.astype(np.float32)
-    if spec.shape[1:] == (1, 1):
-        x = x[:, : max((sh_degree + 1) ** 2 - 1, 1)].mean(axis=(1, 2), keepdims=True)
-    elif x.shape[1:] == (1, 1):
-        x = np.broadcast_to(x, spec.shape)
-    return x.astype(spec.dtype)
+    if x.size == 0 or math.prod(shape) == 0:  # first moments of "rmsprop_row"
+        return np.zeros(shape, dtype=np.float32)
+    if shape[1:] == (1, 1):
+        x = x[:, : max((sh_degree + 1) ** 2 - 1, 1)].astype(np.float32)
+        return x.mean(axis=(1, 2), keepdims=True)
+    return np.broadcast_to(x, shape) if x.shape[1:] == (1, 1) else x
 
 
 def _strategy_name(state: TrainState) -> str:

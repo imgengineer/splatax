@@ -13,6 +13,7 @@ from jaxlib.mlir.dialects import (
     arith,
     llvm,
     math as math_d,
+    memref as memref_d,
 )
 
 _inline_ptx = mgpu.utils.inline_ptx
@@ -491,80 +492,144 @@ def _ptx_st_global_cs_f32(val: ir.Value, g_ir: ir.Value, g_off_idx: ir.Value) ->
     )
 
 
-def _ptx_ld_global_bf16_as_f32(g_ir: ir.Value, g_off_idx: ir.Value, *, cop_cs: bool) -> ir.Value:
-    """Load a ``bfloat16`` element as exact ``float32`` via raw 16-bit PTX load + shift."""
-    i16 = ir.IntegerType.get_signless(16)
+def _global_address(ref: ir.Value, index: ir.Value, element: ir.Type) -> ir.Value:
+    """Address of element ``index`` (index or int64) of ``ref``."""
+    base = mgpu.utils.memref_ptr(ref)
+    if isinstance(index.type, ir.IndexType):
+        index = arith.index_cast(ir.IntegerType.get_signless(64), index)
+    return llvm.getelementptr(
+        base.type, base, [index], [-2147483648], element, llvm.GEPNoWrapFlags.none
+    )
+
+
+def _load_as_f32(ref: ir.Value, index: ir.Value) -> ir.Value:
+    """Load a float32, bfloat16 or float16 from global memory as float32."""
+    kind = ir.MemRefType(ref.type).element_type
+    if kind not in (ir.BF16Type.get(), ir.F16Type.get()):
+        return memref_d.load(ref, [index])
+    i16, f32 = ir.IntegerType.get_signless(16), ir.F32Type.get()
+    # The upper half of a float32 is the same number as bfloat16.
+    asm = "{ .reg .b32 b; ld.global.u16 b, [$1]; shl.b32 $0, b, 16; }"
+    if kind == ir.F16Type.get():
+        asm = "{ .reg .b16 h; ld.global.b16 h, [$1]; cvt.f32.f16 $0, h; }"
+    return llvm.inline_asm(
+        f32, [_global_address(ref, index, i16)], asm, "=f,l", has_side_effects=True
+    )
+
+
+def _random_bits(index: ir.Value, seed: ir.Value) -> ir.Value:
+    """The int32 of ``numerics._random_bits`` for element ``index`` (int32)."""
     i32 = ir.IntegerType.get_signless(32)
-    i64 = ir.IntegerType.get_signless(64)
-    f32 = ir.F32Type.get()
-    g_base = mgpu.utils.memref_ptr(g_ir)
-    g_ptr = llvm.getelementptr(
-        g_base.type,
-        g_base,
-        [arith.index_cast(i64, g_off_idx)],
-        [-2147483648],
-        i16,
-        llvm.GEPNoWrapFlags.none,
-    )
-    asm = "ld.global.cs.u16 $0, [$1];" if cop_cs else "ld.global.u16 $0, [$1];"
-    raw_u16 = llvm.inline_asm(i16, [g_ptr], asm, "=h,l", has_side_effects=True)
-    return arith.bitcast(f32, arith.shli(arith.extui(i32, raw_u16), arith.constant(i32, 16)))
+
+    def shifted(h: ir.Value, bits: int) -> ir.Value:
+        return arith.xori(h, arith.shrui(h, arith.constant(i32, bits)))
+
+    h = shifted(arith.xori(index, arith.muli(seed, arith.constant(i32, -0x61C88647))), 16)
+    h = shifted(arith.muli(h, arith.constant(i32, -0x7A143595)), 13)
+    return shifted(arith.muli(h, arith.constant(i32, -0x3D4D51CB)), 16)
 
 
-def _ptx_st_global_u16(
-    raw_u16: ir.Value, g_ir: ir.Value, g_off_idx: ir.Value, *, cop_cs: bool
-) -> None:
-    """Store a raw 16-bit payload (e.g. encoded ``bfloat16``) to global memory."""
-    i16 = ir.IntegerType.get_signless(16)
-    i64 = ir.IntegerType.get_signless(64)
-    g_base = mgpu.utils.memref_ptr(g_ir)
-    g_ptr = llvm.getelementptr(
-        g_base.type,
-        g_base,
-        [arith.index_cast(i64, g_off_idx)],
-        [-2147483648],
-        i16,
-        llvm.GEPNoWrapFlags.none,
-    )
-    asm = "st.global.cs.u16 [$0], $1;" if cop_cs else "st.global.u16 [$0], $1;"
-    llvm.inline_asm(
-        ir.Type.parse("!llvm.void"),
-        [g_ptr, raw_u16],
-        asm,
-        "l,h",
+def _bf16_in_upper_half(x: ir.Value, random: ir.Value | None) -> ir.Value:
+    """The int32 whose upper half is ``x`` as bfloat16, as ``numerics._f32_to_bf16_sr`` rounds it.
+
+    Without random bits, it is the nearest one, or that with an even last bit in between.
+    """
+    i32 = ir.IntegerType.get_signless(32)
+
+    def c(v: int) -> ir.Value:
+        return arith.constant(i32, v)
+
+    bits = arith.bitcast(i32, x)
+    if random is None:
+        is_odd = arith.andi(arith.shrui(bits, c(16)), c(1))
+        added = arith.addi(is_odd, c(0x7FFF))
+    else:
+        added = arith.andi(random, c(0xFFFF))
+    # The largest numbers would become infinite, and the NaN of a GPU, 0x7fffffff, a zero.
+    magnitude = arith.andi(bits, c(0x7FFFFFFF))
+    is_safe = arith.cmpi(arith.CmpIPredicate.ult, magnitude, c(0x7F7F0000))
+    return arith.select(is_safe, arith.addi(bits, added), bits)
+
+
+def _store_f32(x: ir.Value, ref: ir.Value, index: ir.Value, seed: ir.Value | None = None) -> None:
+    """Store float32 to global memory in the type of ``ref``: float32, bfloat16 or float16.
+
+    With ``seed``, a shorter type is rounded at random as in ``numerics._f32_to_bf16_sr`` and
+    ``_f32_to_f16_sr``, and to the nearest value otherwise.
+    """
+    kind = ir.MemRefType(ref.type).element_type
+    if kind not in (ir.BF16Type.get(), ir.F16Type.get()):
+        memref_d.store(x, ref, [index])
+        return
+    i16, i32 = (ir.IntegerType.get_signless(bits) for bits in (16, 32))
+    random = None if seed is None else _random_bits(arith.index_cast(i32, index), seed)
+    address = _global_address(ref, index, i16)
+    if kind == ir.BF16Type.get():
+        value = _bf16_in_upper_half(x, random)
+        asm, kinds = "{ .reg .b32 h; shr.u32 h, $1, 16; st.global.u16 [$0], h; }", "l,r"
+    else:
+        value = x
+        if random is not None:
+            bits = arith.bitcast(i32, x)
+            magnitude = arith.andi(bits, arith.constant(i32, 0x7FFFFFFF))
+            is_safe = arith.cmpi(
+                arith.CmpIPredicate.ult, magnitude, arith.constant(i32, 0x477FE000)
+            )
+            bits = arith.addi(bits, arith.shrui(random, arith.constant(i32, 19)))
+            cut = arith.bitcast(x.type, arith.andi(bits, arith.constant(i32, -0x2000)))
+            value = arith.select(is_safe, cut, x)
+        asm, kinds = "{ .reg .b16 h; cvt.rn.f16.f32 h, $1; st.global.b16 [$0], h; }", "l,f"
+    void = ir.Type.parse("!llvm.void")
+    llvm.inline_asm(void, [address, value], asm, kinds, has_side_effects=True)
+
+
+def _load_v4_as_f32(ref: ir.Value, index: ir.Value) -> tuple[ir.Value, ...]:
+    """Four float32 or bfloat16 values from ``index`` (int64, a multiple of 4) on, as float32."""
+    if ir.MemRefType(ref.type).element_type != ir.BF16Type.get():
+        return _ptx_ld_global_v4_f32(ref, index)
+    i16, i32 = (ir.IntegerType.get_signless(bits) for bits in (16, 32))
+    words = llvm.inline_asm(
+        ir.Type.parse("!llvm.struct<(i32, i32)>"),
+        [_global_address(ref, index, i16)],
+        "ld.global.v2.b32 {$0, $1}, [$2];",
+        "=r,=r,l",
         has_side_effects=True,
     )
+    values = []
+    for k in range(2):
+        word = llvm.extractvalue(i32, words, [k])
+        lower = arith.shli(word, arith.constant(i32, 16))
+        upper = arith.andi(word, arith.constant(i32, -0x10000))
+        values += [arith.bitcast(ir.F32Type.get(), x) for x in (lower, upper)]
+    return tuple(values)
 
 
-def _ptx_st_global_f32_as_bf16(
-    val: ir.Value,
-    g_ir: ir.Value,
-    g_off_idx: ir.Value,
-    *,
-    cop_cs: bool,
-    sr_seed_i32: ir.Value | None = None,
+def _store_v4_f32(
+    values: tuple[ir.Value, ...], ref: ir.Value, index: ir.Value, seed: ir.Value | None = None
 ) -> None:
-    """Store ``float32`` as ``bfloat16`` (RNE by default, or unbiased Murmur3-fmix32 SR)."""
-    i16 = ir.IntegerType.get_signless(16)
-    if sr_seed_i32 is None:
-        raw_u16 = arith.bitcast(i16, arith.truncf(ir.BF16Type.get(), val))
-    else:
-        i32 = ir.IntegerType.get_signless(32)
-        elem_i32 = arith.index_cast(i32, g_off_idx)
-        h = arith.xori(elem_i32, arith.muli(sr_seed_i32, arith.constant(i32, -0x61C88647)))
-        c16 = arith.constant(i32, 16)
-        h = arith.xori(h, arith.shrui(h, c16))
-        h = arith.muli(h, arith.constant(i32, -0x7A143595))
-        h = arith.xori(h, arith.shrui(h, arith.constant(i32, 13)))
-        h = arith.muli(h, arith.constant(i32, -0x3D4D51CB))
-        h = arith.xori(h, arith.shrui(h, c16))
-        rand16 = arith.andi(h, arith.constant(i32, 0xFFFF))
-        bits = arith.bitcast(i32, val)
-        abs_bits = arith.andi(bits, arith.constant(i32, 0x7FFFFFFF))
-        safe = arith.cmpi(arith.CmpIPredicate.ult, abs_bits, arith.constant(i32, 0x7F7F0000))
-        rounded = arith.select(safe, arith.addi(bits, rand16), bits)
-        raw_u16 = arith.trunci(i16, arith.shrui(rounded, c16))
-    _ptx_st_global_u16(raw_u16, g_ir, g_off_idx, cop_cs=cop_cs)
+    """Store four values as float32 or bfloat16, like four calls of :func:`_store_f32`."""
+    if ir.MemRefType(ref.type).element_type != ir.BF16Type.get():
+        _ptx_st_global_v4_f32(*values, ref, index)
+        return
+    i16, i32 = (ir.IntegerType.get_signless(bits) for bits in (16, 32))
+    first, bits = arith.trunci(i32, index), []
+    for k, x in enumerate(values):
+        at = arith.addi(first, arith.constant(i32, k))
+        bits.append(_bf16_in_upper_half(x, None if seed is None else _random_bits(at, seed)))
+    words = [
+        arith.ori(
+            arith.andi(bits[k + 1], arith.constant(i32, -0x10000)),
+            arith.shrui(bits[k], arith.constant(i32, 16)),
+        )
+        for k in (0, 2)
+    ]
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [_global_address(ref, index, i16), *words],
+        "st.global.v2.b32 [$0], {$1, $2};",
+        "l,r,r",
+        has_side_effects=True,
+    )
 
 
 def _ptx_st_global_v4_f32(

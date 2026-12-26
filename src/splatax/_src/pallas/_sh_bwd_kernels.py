@@ -81,7 +81,6 @@ def _sh_dense_bwd_coalesced_pallas(
     has_mask: bool,
     is_split: bool,
     clamp_rgb: bool,
-    skip_cn: bool,
     compute_cam_grad: bool,
     inline_vm: bool = False,
 ) -> tuple[Array, Array, Array, Array]:
@@ -93,8 +92,7 @@ def _sh_dense_bwd_coalesced_pallas(
     active_elems = ((num_bases - 1) if is_split else num_bases) * cdim
     sm_stride = active_elems | 1
     need_goc = bool(compute_cam_grad)
-    need_gcN = bool(is_split and (not skip_cn) and (k_stride > 1))
-    need_bv = not (is_split and skip_cn)
+    need_gcN = is_split and k_stride > 1
     exact_row_match_py = row_elems == active_elems
     flat_smem_py = exact_row_match_py and (sm_stride == row_elems)
 
@@ -271,10 +269,9 @@ def _sh_dense_bwd_coalesced_pallas(
 
                 if_hvo = scf.IfOp(has_vo, [i32, f32, f32, f32, f32], has_else=True)
                 with ir.InsertionPoint(if_hvo.then_block):
-                    if need_bv:
-                        sv_u32 = _smem_addr_u32(b_svo, arith.muli(tid_i32, c_cdim))
-                        for d in range(cdim):
-                            _ptx_st_shared_f32(vo_vals[d], sv_u32, d * 4)
+                    sv_u32 = _smem_addr_u32(b_svo, arith.muli(tid_i32, c_cdim))
+                    for d in range(cdim):
+                        _ptx_st_shared_f32(vo_vals[d], sv_u32, d * 4)
                     bc_r = c0_i32 if B == 1 else arith.divui(idx_r, c_N)
                     m_b = arith.index_cast(idx_ty, arith.muli(idx_r, c3_i32))
                     oc0, oc1, oc2 = _mlir_load_ocam(ocr, bc_r, inline_vm)
@@ -289,13 +286,12 @@ def _sh_dense_bwd_coalesced_pallas(
                     x = arith.mulf(dx, inv_n)
                     y = arith.mulf(dy, inv_n)
                     z = arith.mulf(dz, inv_n)
-                    if need_bv:
-                        bvs = _mlir_sh_bases_eval(x, y, z, deg)
-                        bv_u32 = _smem_addr_u32(
-                            b_sbv, arith.muli(tid_i32, arith.constant(i32, num_bases))
-                        )
-                        for kb in range(num_bases):
-                            _ptx_st_shared_f32(bvs[kb], bv_u32, kb * 4)
+                    bvs = _mlir_sh_bases_eval(x, y, z, deg)
+                    bv_u32 = _smem_addr_u32(
+                        b_sbv, arith.muli(tid_i32, arith.constant(i32, num_bases))
+                    )
+                    for kb in range(num_bases):
+                        _ptx_st_shared_f32(bvs[kb], bv_u32, kb * 4)
                     scf.yield_([bc_r, inv_n, x, y, z])
                 with ir.InsertionPoint(if_hvo.else_block):
                     scf.yield_([c0_i32, c0_f32, c0_f32, c0_f32, c0_f32])
@@ -314,153 +310,120 @@ def _sh_dense_bwd_coalesced_pallas(
             # of gc_dst (keeps all 256 threads active and avoids evicting shN from L2).
             vis_mask = memref_d.load(sany, [c0_idx])
             any_v = arith.cmpi(arith.CmpIPredicate.ne, vis_mask, c0_i32)
-            need_p2 = arith.constant(i1, 1) if need_bv else any_v
             c_src = cnr if is_split else c0r
             gc_dst = gcnr if is_split else gc0r
 
-            if_p2 = scf.IfOp(need_p2)
-            with ir.InsertionPoint(if_p2.then_block):
-                total_e = arith.muli(block_rows, c_row_e)
-                # 64-bit: rows x coefficients passes 2**31 at 44.7 million degree-3 Gaussians.
-                base_e = arith.muli(
-                    arith.index_cast(idx_ty, g_base), arith.constant(idx_ty, row_elems)
-                )
+            total_e = arith.muli(block_rows, c_row_e)
+            # 64-bit: rows x coefficients passes 2**31 at 44.7 million degree-3 Gaussians.
+            base_e = arith.muli(arith.index_cast(idx_ty, g_base), arith.constant(idx_ty, row_elems))
 
-                def _emit_p2_active() -> None:
-                    w_st = scf.WhileOp([i32], [tid_i32])
-                    wb = w_st.before.blocks.append(i32)
-                    wa = w_st.after.blocks.append(i32)
-                    with ir.InsertionPoint(wb):
-                        k_v = wb.arguments[0]
-                        scf.ConditionOp(arith.cmpi(arith.CmpIPredicate.slt, k_v, total_e), [k_v])
-                    with ir.InsertionPoint(wa):
-                        k_v = wa.arguments[0]
-                        r_k = arith.divui(k_v, c_row_e)
-                        col_k = arith.subi(k_v, arith.muli(r_k, c_row_e))
-                        g_off = arith.addi(base_e, arith.index_cast(idx_ty, k_v))
-                        row_act = arith.cmpi(
-                            arith.CmpIPredicate.ne,
-                            arith.andi(arith.shrui(vis_mask, r_k), c1_i32),
-                            c0_i32,
+            def _emit_p2_active() -> None:
+                w_st = scf.WhileOp([i32], [tid_i32])
+                wb = w_st.before.blocks.append(i32)
+                wa = w_st.after.blocks.append(i32)
+                with ir.InsertionPoint(wb):
+                    k_v = wb.arguments[0]
+                    scf.ConditionOp(arith.cmpi(arith.CmpIPredicate.slt, k_v, total_e), [k_v])
+                with ir.InsertionPoint(wa):
+                    k_v = wa.arguments[0]
+                    r_k = arith.divui(k_v, c_row_e)
+                    col_k = arith.subi(k_v, arith.muli(r_k, c_row_e))
+                    g_off = arith.addi(base_e, arith.index_cast(idx_ty, k_v))
+                    row_act = arith.cmpi(
+                        arith.CmpIPredicate.ne,
+                        arith.andi(arith.shrui(vis_mask, r_k), c1_i32),
+                        c0_i32,
+                    )
+                    act_elem = (
+                        row_act
+                        if exact_row_match
+                        else arith.andi(
+                            row_act, arith.cmpi(arith.CmpIPredicate.slt, col_k, c_act_e)
                         )
-                        act_elem = (
-                            row_act
-                            if exact_row_match
-                            else arith.andi(
-                                row_act, arith.cmpi(arith.CmpIPredicate.slt, col_k, c_act_e)
-                            )
-                        )
-                        if need_bv:
-                            assert gc_dst is not None
-                            if_ae = scf.IfOp(act_elem, [f32], has_else=True)
-                            with ir.InsertionPoint(if_ae.then_block):
-                                val_c = _ptx_ld_global_cs_f32(c_src, g_off)
-                                s_off_i32 = (
-                                    k_v
-                                    if flat_smem_b
-                                    else arith.addi(arith.muli(r_k, c_sms_i32), col_k)
-                                )
-                                _ptx_st_shared_f32(val_c, _smem_addr_u32(b_sc, s_off_i32))
-                                kb_raw = col_k if cdim == 1 else arith.divui(col_k, c_cdim)
-                                d_k = (
-                                    c0_i32
-                                    if cdim == 1
-                                    else arith.subi(col_k, arith.muli(kb_raw, c_cdim))
-                                )
-                                kb_i = arith.addi(kb_raw, c1_i32) if is_split else kb_raw
-                                bv_i = arith.addi(
-                                    arith.muli(r_k, arith.constant(i32, num_bases)), kb_i
-                                )
-                                vo_i = arith.addi(arith.muli(r_k, c_cdim), d_k)
-                                scf.yield_(
-                                    [
-                                        arith.mulf(
-                                            _ptx_ld_shared_f32(_smem_addr_u32(b_sbv, bv_i)),
-                                            _ptx_ld_shared_f32(_smem_addr_u32(b_svo, vo_i)),
-                                        )
-                                    ]
-                                )
-                            with ir.InsertionPoint(if_ae.else_block):
-                                scf.yield_([c0_f32])
-                            _ptx_st_global_cs_f32(if_ae.results[0], gc_dst, g_off)
-                        else:
-                            if_ae = scf.IfOp(act_elem)
-                            with ir.InsertionPoint(if_ae.then_block):
-                                val_c = _ptx_ld_global_cs_f32(c_src, g_off)
-                                s_off_i32 = (
-                                    k_v
-                                    if flat_smem_b
-                                    else arith.addi(arith.muli(r_k, c_sms_i32), col_k)
-                                )
-                                _ptx_st_shared_f32(val_c, _smem_addr_u32(b_sc, s_off_i32))
-                                scf.yield_([])
-                        scf.yield_([arith.addi(k_v, arith.constant(i32, 256))])
-
-                if need_bv:
+                    )
                     assert gc_dst is not None
-                    if_av2 = scf.IfOp(any_v, has_else=True)
-                    with ir.InsertionPoint(if_av2.then_block):
-                        _emit_p2_active()
-                        scf.yield_([])
-                    with ir.InsertionPoint(if_av2.else_block):
-                        # Fast vectorized zero-fill when all 32 rows in the CTA are inactive.
-                        i64 = ir.IntegerType.get_signless(64)
-                        base_e_i64 = arith.index_cast(i64, base_e)
-                        al_ok = arith.andi(
-                            arith.cmpi(
-                                arith.CmpIPredicate.eq,
-                                arith.andi(base_e_i64, arith.constant(i64, 3)),
-                                arith.constant(i64, 0),
-                            ),
-                            _mlir_ptr_aligned_16(gc_dst),
+                    if_ae = scf.IfOp(act_elem, [f32], has_else=True)
+                    with ir.InsertionPoint(if_ae.then_block):
+                        val_c = _ptx_ld_global_cs_f32(c_src, g_off)
+                        s_off_i32 = (
+                            k_v if flat_smem_b else arith.addi(arith.muli(r_k, c_sms_i32), col_k)
                         )
-                        if_al = scf.IfOp(al_ok, has_else=True)
-                        with ir.InsertionPoint(if_al.then_block):
-                            tot4 = arith.shrui(total_e, arith.constant(i32, 2))
-                            wz = scf.WhileOp([i32], [tid_i32])
-                            wzb = wz.before.blocks.append(i32)
-                            wza = wz.after.blocks.append(i32)
-                            with ir.InsertionPoint(wzb):
-                                kv = wzb.arguments[0]
-                                scf.ConditionOp(arith.cmpi(arith.CmpIPredicate.slt, kv, tot4), [kv])
-                            with ir.InsertionPoint(wza):
-                                kv = wza.arguments[0]
-                                off64 = arith.addi(
-                                    base_e_i64,
-                                    arith.shli(arith.extsi(i64, kv), arith.constant(i64, 2)),
+                        _ptx_st_shared_f32(val_c, _smem_addr_u32(b_sc, s_off_i32))
+                        kb_raw = col_k if cdim == 1 else arith.divui(col_k, c_cdim)
+                        d_k = c0_i32 if cdim == 1 else arith.subi(col_k, arith.muli(kb_raw, c_cdim))
+                        kb_i = arith.addi(kb_raw, c1_i32) if is_split else kb_raw
+                        bv_i = arith.addi(arith.muli(r_k, arith.constant(i32, num_bases)), kb_i)
+                        vo_i = arith.addi(arith.muli(r_k, c_cdim), d_k)
+                        scf.yield_(
+                            [
+                                arith.mulf(
+                                    _ptx_ld_shared_f32(_smem_addr_u32(b_sbv, bv_i)),
+                                    _ptx_ld_shared_f32(_smem_addr_u32(b_svo, vo_i)),
                                 )
-                                _ptx_st_global_cs_v4_f32(
-                                    c0_f32, c0_f32, c0_f32, c0_f32, gc_dst, off64
-                                )
-                                scf.yield_([arith.addi(kv, arith.constant(i32, 256))])
-                            tail0 = arith.shli(tot4, arith.constant(i32, 2))
-                            tk = arith.addi(tail0, tid_i32)
-                            if_tk = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tk, total_e))
-                            with ir.InsertionPoint(if_tk.then_block):
-                                _ptx_st_global_cs_f32(
-                                    c0_f32, gc_dst, arith.addi(base_e, arith.index_cast(idx_ty, tk))
-                                )
-                                scf.yield_([])
-                            scf.yield_([])
-                        with ir.InsertionPoint(if_al.else_block):
-                            wzs = scf.WhileOp([i32], [tid_i32])
-                            wzsb = wzs.before.blocks.append(i32)
-                            wzsa = wzs.after.blocks.append(i32)
-                            with ir.InsertionPoint(wzsb):
-                                kv = wzsb.arguments[0]
-                                scf.ConditionOp(
-                                    arith.cmpi(arith.CmpIPredicate.slt, kv, total_e), [kv]
-                                )
-                            with ir.InsertionPoint(wzsa):
-                                kv = wzsa.arguments[0]
-                                _ptx_st_global_cs_f32(
-                                    c0_f32, gc_dst, arith.addi(base_e, arith.index_cast(idx_ty, kv))
-                                )
-                                scf.yield_([arith.addi(kv, arith.constant(i32, 256))])
-                            scf.yield_([])
+                            ]
+                        )
+                    with ir.InsertionPoint(if_ae.else_block):
+                        scf.yield_([c0_f32])
+                    _ptx_st_global_cs_f32(if_ae.results[0], gc_dst, g_off)
+                    scf.yield_([arith.addi(k_v, arith.constant(i32, 256))])
+
+            assert gc_dst is not None
+            if_av2 = scf.IfOp(any_v, has_else=True)
+            with ir.InsertionPoint(if_av2.then_block):
+                _emit_p2_active()
+                scf.yield_([])
+            with ir.InsertionPoint(if_av2.else_block):
+                # Fast vectorized zero-fill when all 32 rows in the CTA are inactive.
+                i64 = ir.IntegerType.get_signless(64)
+                base_e_i64 = arith.index_cast(i64, base_e)
+                al_ok = arith.andi(
+                    arith.cmpi(
+                        arith.CmpIPredicate.eq,
+                        arith.andi(base_e_i64, arith.constant(i64, 3)),
+                        arith.constant(i64, 0),
+                    ),
+                    _mlir_ptr_aligned_16(gc_dst),
+                )
+                if_al = scf.IfOp(al_ok, has_else=True)
+                with ir.InsertionPoint(if_al.then_block):
+                    tot4 = arith.shrui(total_e, arith.constant(i32, 2))
+                    wz = scf.WhileOp([i32], [tid_i32])
+                    wzb = wz.before.blocks.append(i32)
+                    wza = wz.after.blocks.append(i32)
+                    with ir.InsertionPoint(wzb):
+                        kv = wzb.arguments[0]
+                        scf.ConditionOp(arith.cmpi(arith.CmpIPredicate.slt, kv, tot4), [kv])
+                    with ir.InsertionPoint(wza):
+                        kv = wza.arguments[0]
+                        off64 = arith.addi(
+                            base_e_i64,
+                            arith.shli(arith.extsi(i64, kv), arith.constant(i64, 2)),
+                        )
+                        _ptx_st_global_cs_v4_f32(c0_f32, c0_f32, c0_f32, c0_f32, gc_dst, off64)
+                        scf.yield_([arith.addi(kv, arith.constant(i32, 256))])
+                    tail0 = arith.shli(tot4, arith.constant(i32, 2))
+                    tk = arith.addi(tail0, tid_i32)
+                    if_tk = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tk, total_e))
+                    with ir.InsertionPoint(if_tk.then_block):
+                        _ptx_st_global_cs_f32(
+                            c0_f32, gc_dst, arith.addi(base_e, arith.index_cast(idx_ty, tk))
+                        )
                         scf.yield_([])
-                else:
-                    _emit_p2_active()
+                    scf.yield_([])
+                with ir.InsertionPoint(if_al.else_block):
+                    wzs = scf.WhileOp([i32], [tid_i32])
+                    wzsb = wzs.before.blocks.append(i32)
+                    wzsa = wzs.after.blocks.append(i32)
+                    with ir.InsertionPoint(wzsb):
+                        kv = wzsb.arguments[0]
+                        scf.ConditionOp(arith.cmpi(arith.CmpIPredicate.slt, kv, total_e), [kv])
+                    with ir.InsertionPoint(wzsa):
+                        kv = wzsa.arguments[0]
+                        _ptx_st_global_cs_f32(
+                            c0_f32, gc_dst, arith.addi(base_e, arith.index_cast(idx_ty, kv))
+                        )
+                        scf.yield_([arith.addi(kv, arith.constant(i32, 256))])
+                    scf.yield_([])
                 scf.yield_([])
             # Sync only needed before warp 0 reads s_c when any row was active.
             if_sync = scf.IfOp(any_v)
@@ -589,8 +552,8 @@ def _sh_dense_bwd_coalesced_pallas(
         scratch_types=(
             plgpu.SMEM((32,), jnp.int32),
             plgpu.SMEM((1,), jnp.int32),
-            plgpu.SMEM((32 * cdim if need_bv else 1,), jnp.float32),
-            plgpu.SMEM((32 * num_bases if need_bv else 1,), jnp.float32),
+            plgpu.SMEM((32 * cdim,), jnp.float32),
+            plgpu.SMEM((32 * num_bases,), jnp.float32),
             plgpu.SMEM((32 * sm_stride,), jnp.float32),
         ),
         num_threads=2,
@@ -634,11 +597,9 @@ def _sh_dense_bwd_pallas(
     single_cam: bool,
     is_split: bool,
     clamp_rgb: bool,
-    skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
     inline_vm: bool = False,
 ) -> tuple[Array, Array, Array, Array]:
-    skip_cn = bool(skip_shN_grad and is_split)
     if deg >= 1 and cdim <= 4 and k_stride <= 25 and direct_coeff_store and single_cam:
         return _sh_dense_bwd_coalesced_pallas(
             means_1d,
@@ -661,7 +622,6 @@ def _sh_dense_bwd_pallas(
             has_mask=has_mask,
             is_split=is_split,
             clamp_rgb=clamp_rgb,
-            skip_cn=skip_cn,
             compute_cam_grad=compute_cam_grad,
             inline_vm=inline_vm,
         )
@@ -671,7 +631,7 @@ def _sh_dense_bwd_pallas(
     n_blocks = cdiv(N, block)
     need_gm = deg > 0
     need_goc = bool(deg > 0 and compute_cam_grad)
-    need_gcN = bool(is_split and (not skip_cn) and (k_stride > 1))
+    need_gcN = is_split and k_stride > 1
 
     out_specs: list[tuple[str, int]] = [("gc0", c0_elems)]
     if need_gm:

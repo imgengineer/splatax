@@ -172,7 +172,7 @@ def project_3d(
     projection_backend = tile_backend(means)
     visible_only = (
         options.visible_only
-        and options.defer_sh_grad
+        and options.color_carrier is not None
         and compact_layout
         and C == 1
         and axis_name is None
@@ -311,8 +311,8 @@ def project_3d(
     ) -> tuple[Array, int, int]:
         """Concatenate color, extras and depth to ``[..., C, N, D]``."""
         if pack_sh3 is not None:
-            assert coeffs is not None
-            return coeffs[0].reshape(1, N, 3), 3, 0
+            assert coeffs is not None and color_carrier is not None
+            return jax.lax.stop_gradient(coeffs[0]).reshape(1, N, 3) + color_carrier, 3, 0
         visible = (
             jnp.all(proj.radii > 0, axis=-1)
             if coeffs is not None or config.extras_sh_degree is not None
@@ -332,10 +332,8 @@ def project_3d(
                     proj.radii,
                     visible,
                     options,
-                    visible_only,
+                    color_carrier,
                 )
-                if color_carrier is not None:
-                    rgb = jax.lax.stop_gradient(rgb) + color_carrier
             else:
                 assert colors is not None
                 rgb = per_camera(colors, batch_shape, cams.num_cameras, N)
@@ -584,7 +582,7 @@ def render_3d(
                 _mask_sh_grad=p.visible_only,
                 _pack_sh3=p.pack_sh3,
                 _skip_invisible_zero=bool(
-                    options.defer_sh_grad
+                    options.color_carrier is not None
                     and splats.means.ndim == 2
                     and proj.radii.shape[0] == 1
                     and config.color
@@ -627,7 +625,7 @@ def render_3d(
     # Compact RGB training already has the clamped colors in rasterizer shared memory.
     # Apply their derivative there so the dense RGB array can die after packing.
     sh_colors = None
-    if options.color_carrier is not None or (options.defer_sh_grad and not p.visible_only):
+    if options.color_carrier is not None and not p.visible_only:
         sh_colors = features if n_color == total_ch else features[..., :n_color]
     return Rendered(
         image=jnp.concatenate(parts, axis=-1) if len(parts) > 1 else parts[0],

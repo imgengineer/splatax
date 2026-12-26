@@ -71,7 +71,7 @@ def _make_lidar() -> SpinningLidar:
 
 
 # ---------------------------------------------------------------------------
-# 1. Spherical Harmonics: origin r2==0 guard, broadcasted coeffs, skip_shN_grad
+# 1. Spherical Harmonics: origin r2==0 guard, broadcasted coeffs
 # ---------------------------------------------------------------------------
 
 
@@ -141,30 +141,6 @@ def test_sh_broadcasted_coeffs_fwd_bwd(backend: str):
     np.testing.assert_allclose(gc_got, gc_ref, rtol=1e-3, atol=1e-4)
     for got, ref in zip(gs_got, gs_ref, strict=True):
         np.testing.assert_allclose(got, ref, rtol=1e-3, atol=1e-4)
-
-
-@pytest.mark.parametrize("backend", ["cute", "pallas"])
-def test_sh_skip_shN_grad(backend: str):
-    if backend == "cute" and not _HAS_CUTE:
-        pytest.skip("CuTe GPU required")
-    if backend == "pallas" and not _HAS_PALLAS:
-        pytest.skip("Pallas GPU required")
-
-    rng = np.random.default_rng(3)
-    means = jnp.asarray(rng.normal(size=(12, 3)), dtype=jnp.float32)
-    viewmats = jnp.eye(4, dtype=jnp.float32)[None]
-    sh0 = jnp.asarray(rng.normal(size=(12, 1, 3)), dtype=jnp.float32)
-    shN = jnp.asarray(rng.normal(size=(12, 15, 3)), dtype=jnp.float32)
-
-    def loss(c0, cN):
-        out = spherical_harmonics(0, means, viewmats, (c0, cN), _skip_shN_grad=True)
-        return jnp.sum(out**2)
-
-    with backend_override(backend):
-        g0, gN = jax.grad(loss, argnums=(0, 1))(sh0, shN)
-
-    assert float(jnp.max(jnp.abs(g0))) > 1e-4
-    np.testing.assert_allclose(gN, 0.0, atol=0.0)
 
 
 # ---------------------------------------------------------------------------

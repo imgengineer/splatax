@@ -31,7 +31,6 @@ def _get_sh_dense_fwd_call(
     coeff_mode: int,
     has_mask: bool,
     mask_is_radii: bool,
-    visible_only: bool,
     direct_coeff_store: bool,
     single_cam: bool,
     split_sh: bool,
@@ -54,7 +53,6 @@ def _get_sh_dense_fwd_call(
         coeff_mode=coeff_mode,
         has_mask=has_mask,
         mask_is_radii=mask_is_radii,
-        visible_only=visible_only,
         direct_coeff_store=direct_coeff_store,
         single_cam=single_cam,
         split_sh=split_sh,
@@ -81,7 +79,6 @@ def _get_sh_dense_bwd_call(
     single_cam: bool,
     split_sh: bool,
     clamp_rgb: bool,
-    skip_shN_grad: bool,
     compute_cam_grad: bool,
 ):
     from cutlass.jax import cutlass_call
@@ -95,9 +92,7 @@ def _get_sh_dense_bwd_call(
             jax.ShapeDtypeStruct((bn_elems if need_means_grad else 1,), jnp.float32),
             jax.ShapeDtypeStruct((goc_elems,), jnp.float32),
             jax.ShapeDtypeStruct((c0_elems,), jnp.float32),
-            jax.ShapeDtypeStruct(
-                (cn_elems if (split_sh and not skip_shN_grad) else 1,), jnp.float32
-            ),
+            jax.ShapeDtypeStruct((cn_elems if split_sh else 1,), jnp.float32),
         ),
         use_static_tensors=True,
         vmap_method="sequential",
@@ -118,7 +113,6 @@ def _get_sh_dense_bwd_call(
         single_cam=single_cam,
         split_sh=split_sh,
         clamp_rgb=clamp_rgb,
-        skip_shN_grad=skip_shN_grad,
         need_means_grad=need_means_grad,
         zero_direct_means=bool(
             need_means_grad and single_cam and m_count > 0 and bn_elems == m_count * 3
@@ -126,14 +120,13 @@ def _get_sh_dense_bwd_call(
         zero_direct_c0=bool(
             direct_coeff_store and split_sh and m_count > 0 and c0_elems == m_count * cdim
         ),
-        zero_direct_cN=bool((not split_sh) or skip_shN_grad),
         compute_cam_grad=compute_cam_grad,
     )
 
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(5, 26)),
+    nondiff_argnums=tuple(range(5, 23)),
 )
 @vary_outputs
 def _sh_dense_cute_op(
@@ -155,23 +148,18 @@ def _sh_dense_cute_op(
     coeff_mode: int,
     has_mask: bool,
     mask_is_radii: bool,
-    visible_only: bool,
     direct_coeff_store: bool,
     single_cam: bool,
     split_sh: bool,
     clamp_rgb: bool,
-    skip_shN_grad: bool,
     compute_cam_grad: bool,
-    defer_bwd: bool,
 ):
     del (
         bn_elems,
         bc_elems,
         c0_elems,
         cn_elems,
-        skip_shN_grad,
         compute_cam_grad,
-        defer_bwd,
     )
     fwd = _get_sh_dense_fwd_call(
         m_count,
@@ -183,7 +171,6 @@ def _sh_dense_cute_op(
         coeff_mode,
         has_mask,
         mask_is_radii,
-        visible_only,
         direct_coeff_store,
         single_cam,
         split_sh,
@@ -211,14 +198,11 @@ def _sh_dense_cute_fwd(
     coeff_mode,
     has_mask,
     mask_is_radii,
-    visible_only,
     direct_coeff_store,
     single_cam,
     split_sh,
     clamp_rgb,
-    skip_shN_grad,
     compute_cam_grad,
-    defer_bwd,
 ):
     out = _sh_dense_cute_op(
         m_flat,
@@ -239,14 +223,11 @@ def _sh_dense_cute_fwd(
         coeff_mode,
         has_mask,
         mask_is_radii,
-        visible_only,
         direct_coeff_store,
         single_cam,
         split_sh,
         clamp_rgb,
-        skip_shN_grad,
         compute_cam_grad,
-        defer_bwd,
     )
     saved_out = out if clamp_rgb else jnp.zeros((1,), dtype=jnp.float32)
     return out, (m_flat, ocam_flat, c0_flat, cn_flat, m_arg, saved_out)
@@ -266,23 +247,15 @@ def _sh_dense_cute_bwd(
     coeff_mode,
     has_mask,
     mask_is_radii,
-    visible_only,
     direct_coeff_store,
     single_cam,
     split_sh,
     clamp_rgb,
-    skip_shN_grad,
     compute_cam_grad,
-    defer_bwd,
     res,
     v_out,
 ):
-    del visible_only
     m_flat, ocam_flat, c0_flat, cn_flat, m_arg, saved_out = res
-    if defer_bwd:
-        # The caller does the backward pass itself (the trainer's fused tail kernel, which loads
-        # the coefficients anyway). It gets dL/dcolors in the place of the sh0 gradient.
-        return None, None, v_out.astype(c0_flat.dtype).reshape(c0_flat.shape), None, None
     bwd = _get_sh_dense_bwd_call(
         m_count,
         bn_elems,
@@ -301,7 +274,6 @@ def _sh_dense_cute_bwd(
         single_cam,
         split_sh,
         clamp_rgb,
-        skip_shN_grad,
         compute_cam_grad,
     )
     gm, go, gc0, gcn = bwd(
@@ -315,9 +287,7 @@ def _sh_dense_cute_bwd(
     )
     gm_ret = gm if degree >= 1 else jnp.zeros_like(m_flat)
     go_ret = go if (degree >= 1 and compute_cam_grad) else jnp.zeros_like(ocam_flat)
-    gcn_ret = (
-        gcn.astype(cn_flat.dtype) if (split_sh and not skip_shN_grad) else jnp.zeros_like(cn_flat)
-    )
+    gcn_ret = gcn.astype(cn_flat.dtype) if split_sh else jnp.zeros_like(cn_flat)
     return gm_ret, go_ret, gc0.astype(c0_flat.dtype), gcn_ret, None
 
 
@@ -345,18 +315,10 @@ def spherical_harmonics_cute(
     viewmats_rs: Array | None = None,
     *,
     clamp_rgb: bool = False,
-    skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
-    defer_bwd: bool = False,
-    visible_only: bool = False,
     radii_mask: Array | None = None,
 ) -> Array:
-    """CuTe GPU Spherical Harmonics evaluation with fused view-dir & optional split (sh0, shN).
-
-    ``defer_bwd`` is for a caller that does the backward pass itself: the gradient w.r.t. ``sh0``
-    is then ``dL/dcolors`` as it arrives (no clamp mask, no SH factor), and the gradients w.r.t.
-    the means, the cameras and ``shN`` are zero. Only for split float32 coefficients of one camera.
-    """
+    """CuTe GPU Spherical Harmonics evaluation with fused view-dir & optional split (sh0, shN)."""
     if not 0 <= degrees_to_use <= 4:
         raise ValueError(f"degrees_to_use must be in [0, 4], got {degrees_to_use}")
     num_bases = (degrees_to_use + 1) ** 2
@@ -444,14 +406,6 @@ def spherical_harmonics_cute(
         cn_flat = jnp.zeros((1,), dtype=c_dtype)
         c0_elems = max(int(c0_flat.size), 1)
         cn_elems = 1
-    if defer_bwd and not (
-        is_split
-        and c_dtype == jnp.float32
-        and n_cams == 1
-        and direct_coeff_store
-        and int(c0_flat.size) == m_count * cdim
-    ):
-        raise ValueError("defer_bwd needs split float32 coefficients (sh0, shN) of a single camera")
 
     out_flat = _sh_dense_cute_op(
         m_flat,
@@ -472,13 +426,10 @@ def spherical_harmonics_cute(
         coeff_mode,
         has_mask,
         use_radii_mask,
-        bool(visible_only and has_mask),
         direct_coeff_store,
         n_cams == 1,
         is_split,
         clamp_rgb,
-        bool(skip_shN_grad and is_split),
         bool(compute_cam_grad),
-        bool(defer_bwd),
     )
     return out_flat.reshape(*out_batch_shape, cdim)

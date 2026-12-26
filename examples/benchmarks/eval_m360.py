@@ -663,7 +663,7 @@ def _save_gaussians(state: Any, out_path: Path) -> None:
     from splatax.densify import unpad
 
     params, moments = unpad((state.params, state.exp_avg_sq.shN), state.num_gaussians)
-    shN = params.shN
+    shN = params.shN.astype(np.float32)  # The training can store shorter numbers.
     if state.shn_threshold >= 0.0:  # The training renders without the other rows.
         shN = np.where(moments > np.float32(state.shn_threshold), shN, np.float32(0.0))
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -689,7 +689,7 @@ def run_train(
     cache_images: bool | Literal["auto"] = "auto",
     num_workers: int = 4,
     prefer_png: bool = True,
-    shN_moment_dtype: Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"] = "bfloat16",
+    storage: Literal["compact", "float32", "compact_row", "rmsprop_row"] = "compact",
     shN_update_every: int = 10,
     shn_active_ratio: float = 1.0,
     shn_active_start_iter: int = 15_000,
@@ -784,7 +784,7 @@ def run_train(
         quats_lr=1e-3,
         sh0_lr=2.5e-3,
         shN_lr=2.5e-3 / 20.0,
-        shN_moments=shN_moment_dtype,
+        storage=storage,
         shN_update_every=shN_update_every,
         shn_active_ratio=shn_active_ratio,
         shn_active_start_iter=shn_active_start_iter,
@@ -885,7 +885,7 @@ def run_train(
         "cache_images": cache_images,
         "num_workers": num_workers,
         "prefer_png": prefer_png,
-        "shN_moment_dtype": shN_moment_dtype,
+        "storage": storage,
         "shN_update_every": shN_update_every,
         "shn_active_ratio": shn_active_ratio,
         "shn_active_start_iter": shn_active_start_iter,
@@ -1266,11 +1266,10 @@ def main() -> None:
     ap.add_argument("--keep-ckpts", action="store_true")
     ap.add_argument("--skip-existing", action="store_true")
     ap.add_argument(
-        "--shN-moment-dtype",
-        dest="shN_moment_dtype",
-        choices=["float32", "bfloat16", "bfloat16_row", "rmsprop_row"],
-        default="bfloat16",
-        help="shN SelectiveAdam moment storage mode (default: bfloat16)",
+        "--storage",
+        choices=["compact", "float32", "compact_row", "rmsprop_row"],
+        default="compact",
+        help="Types of the parameters and Adam moments between two steps (default: compact)",
     )
     ap.add_argument(
         "--shN-update-every",
@@ -1396,7 +1395,7 @@ def main() -> None:
             cache_images=cache_images_val,
             num_workers=args.num_workers,
             prefer_png=not args.no_prefer_png,
-            shN_moment_dtype=args.shN_moment_dtype,
+            storage=args.storage,
             shN_update_every=args.shN_update_every,
             shn_active_ratio=args.shn_active_ratio,
             shn_active_start_iter=args.shn_active_start_iter,
@@ -1458,8 +1457,8 @@ def main() -> None:
                         str(args.cache_images),
                         "--num-workers",
                         str(args.num_workers),
-                        "--shN-moment-dtype",
-                        str(args.shN_moment_dtype),
+                        "--storage",
+                        args.storage,
                         "--shN-update-every",
                         str(args.shN_update_every),
                         "--shn-active-ratio",

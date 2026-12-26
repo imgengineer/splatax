@@ -13,7 +13,13 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
-from ._ptx import _ptx_ld_global_v4_f32, _ptx_rcp_approx, _ptx_st_global_v4_f32
+from ._ptx import (
+    _load_as_f32,
+    _load_v4_as_f32,
+    _ptx_rcp_approx,
+    _store_f32,
+    _store_v4_f32,
+)
 
 
 def _updated(
@@ -52,19 +58,24 @@ def _mlir_adam_elem(
     g: ir.Value,
     lr: ir.Value,
     *coeffs: ir.Value,
+    seed: ir.Value,
     p: ir.Value | None = None,
 ) -> None:
     """Update one element with the gradient ``g``. ``coeffs`` are b1, 1 - b1, b2, 1 - b2 and eps.
 
-    ``p`` is its value if the kernel has already loaded it together with others. It saves waiting
-    for the memory once more where the update almost always runs.
+    The moments are float32 or bfloat16. ``seed`` (int32) is for the rounding of the second ones:
+    to the nearest value, their decay would stop. ``p`` is the value of the element if the kernel
+    has already loaded it together with others. It saves waiting for the memory once more where the
+    update almost always runs.
     """
-    m, v = (memref_d.load(ref, [index]) for ref in (m_ref, v_ref))
+    m, v = (_load_as_f32(ref, index) for ref in (m_ref, v_ref))
     if_nonzero = scf.IfOp(_is_nonzero(g, m, v))
     with ir.InsertionPoint(if_nonzero.then_block):
         p = memref_d.load(p_ref, [index]) if p is None else p
-        for x, ref in zip(_updated(p, m, v, g, lr, *coeffs), (p_ref, m_ref, v_ref), strict=True):
-            memref_d.store(x, ref, [index])
+        p, m, v = _updated(p, m, v, g, lr, *coeffs)
+        memref_d.store(p, p_ref, [index])
+        _store_f32(m, m_ref, index)
+        _store_f32(v, v_ref, index, seed)
         scf.yield_([])
 
 
@@ -76,14 +87,17 @@ def _mlir_adam_vec4(
     grads: tuple[ir.Value, ...],
     lr: ir.Value,
     *coeffs: ir.Value,
+    seed: ir.Value,
 ) -> None:
     """Update four elements from ``index`` (int64, a multiple of 4) on, such as a quaternion."""
     # The parameters are loaded together with the moments, instead of staying in registers during
     # the computation of the gradient.
-    old = [_ptx_ld_global_v4_f32(ref, index) for ref in (p_ref, m_ref, v_ref)]
+    old = [_load_v4_as_f32(ref, index) for ref in (p_ref, m_ref, v_ref)]
     if_nonzero = scf.IfOp(_is_nonzero(*grads, *old[1], *old[2]))
     with ir.InsertionPoint(if_nonzero.then_block):
         new = [_updated(*x, g, lr, *coeffs) for *x, g in zip(*old, grads, strict=True)]
-        for values, ref in zip(zip(*new, strict=True), (p_ref, m_ref, v_ref), strict=True):
-            _ptx_st_global_v4_f32(*values, ref, index)
+        p, m, v = zip(*new, strict=True)
+        _store_v4_f32(p, p_ref, index)
+        _store_v4_f32(m, m_ref, index)
+        _store_v4_f32(v, v_ref, index, seed)
         scf.yield_([])

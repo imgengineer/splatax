@@ -16,17 +16,6 @@ from ..constants import (
     ALPHA_THRESHOLD,
     MAX_ALPHA,
     SH_C0,
-    SH_C1 as _C1,
-    SH_C2_0 as _C2_0,
-    SH_C2_2 as _C2_2,
-    SH_C2_2B as _C2_2B,
-    SH_C2_4 as _C2_4,
-    SH_C3_0 as _C3_0,
-    SH_C3_1 as _C3_1,
-    SH_C3_2A as _C3_2A,
-    SH_C3_2B as _C3_2B,
-    SH_C3_3A as _C3_3A,
-    SH_C3_3B as _C3_3B,
     TRANSMITTANCE_THRESHOLD,
 )
 from ._common import (
@@ -39,6 +28,7 @@ from ._common import (
     _st_global_v4_f32,
     _syncthreads_or,
 )
+from ._sh_colors import _add_harmonics
 
 _LPT_WARPS = 32
 
@@ -319,93 +309,18 @@ def _pack_aos_3dgs_sh3_kernel(
                 ocx = viewmat[0] * viewmat[3] + viewmat[4] * viewmat[7] + viewmat[8] * viewmat[11]
                 ocy = viewmat[1] * viewmat[3] + viewmat[5] * viewmat[7] + viewmat[9] * viewmat[11]
                 ocz = viewmat[2] * viewmat[3] + viewmat[6] * viewmat[7] + viewmat[10] * viewmat[11]
-                vx = means[g3] + ocx
-                vy = means[g3 + 1] + ocy
-                vz = means[g3 + 2] + ocz
-                n2 = vx * vx + vy * vy + vz * vz
-                inv_n = cute.rsqrt(n2) if n2 > cute.Float32(1e-24) else cute.Float32(0.0)
-                x = vx * inv_n
-                y = vy * inv_n
-                z = vz * inv_n
-                shb = gid * 45
-
-                bk = cute.Float32(-_C1) * y
-                r0 = r0 + bk * shN[shb]
-                r1 = r1 + bk * shN[shb + 1]
-                r2 = r2 + bk * shN[shb + 2]
-                bk = cute.Float32(_C1) * z
-                r0 = r0 + bk * shN[shb + 3]
-                r1 = r1 + bk * shN[shb + 4]
-                r2 = r2 + bk * shN[shb + 5]
-                bk = cute.Float32(-_C1) * x
-                r0 = r0 + bk * shN[shb + 6]
-                r1 = r1 + bk * shN[shb + 7]
-                r2 = r2 + bk * shN[shb + 8]
-
-                if act_deg >= 2:
-                    xx = x * x
-                    yy = y * y
-                    zz = z * z
-                    xy = x * y
-                    yz = y * z
-                    xz = x * z
-                    c1_b = xx - yy
-
-                    bk = cute.Float32(_C2_0) * xy
-                    r0 = r0 + bk * shN[shb + 9]
-                    r1 = r1 + bk * shN[shb + 10]
-                    r2 = r2 + bk * shN[shb + 11]
-                    bk = cute.Float32(-_C2_0) * yz
-                    r0 = r0 + bk * shN[shb + 12]
-                    r1 = r1 + bk * shN[shb + 13]
-                    r2 = r2 + bk * shN[shb + 14]
-                    bk = cute.Float32(_C2_2) * zz - cute.Float32(_C2_2B)
-                    r0 = r0 + bk * shN[shb + 15]
-                    r1 = r1 + bk * shN[shb + 16]
-                    r2 = r2 + bk * shN[shb + 17]
-                    bk = cute.Float32(-_C2_0) * xz
-                    r0 = r0 + bk * shN[shb + 18]
-                    r1 = r1 + bk * shN[shb + 19]
-                    r2 = r2 + bk * shN[shb + 20]
-                    bk = cute.Float32(_C2_4) * c1_b
-                    r0 = r0 + bk * shN[shb + 21]
-                    r1 = r1 + bk * shN[shb + 22]
-                    r2 = r2 + bk * shN[shb + 23]
-
-                    if act_deg >= 3:
-                        s1_b = cute.Float32(2.0) * xy
-                        c2_b = x * c1_b - y * s1_b
-                        s2_b = x * s1_b + y * c1_b
-                        z_t = cute.Float32(_C3_2A) * zz + cute.Float32(_C3_2B)
-
-                        bk = cute.Float32(_C3_0) * s2_b
-                        r0 = r0 + bk * shN[shb + 24]
-                        r1 = r1 + bk * shN[shb + 25]
-                        r2 = r2 + bk * shN[shb + 26]
-                        bk = cute.Float32(_C3_1) * z * s1_b
-                        r0 = r0 + bk * shN[shb + 27]
-                        r1 = r1 + bk * shN[shb + 28]
-                        r2 = r2 + bk * shN[shb + 29]
-                        bk = z_t * y
-                        r0 = r0 + bk * shN[shb + 30]
-                        r1 = r1 + bk * shN[shb + 31]
-                        r2 = r2 + bk * shN[shb + 32]
-                        bk = z * (cute.Float32(_C3_3A) * zz - cute.Float32(_C3_3B))
-                        r0 = r0 + bk * shN[shb + 33]
-                        r1 = r1 + bk * shN[shb + 34]
-                        r2 = r2 + bk * shN[shb + 35]
-                        bk = z_t * x
-                        r0 = r0 + bk * shN[shb + 36]
-                        r1 = r1 + bk * shN[shb + 37]
-                        r2 = r2 + bk * shN[shb + 38]
-                        bk = cute.Float32(_C3_1) * z * c1_b
-                        r0 = r0 + bk * shN[shb + 39]
-                        r1 = r1 + bk * shN[shb + 40]
-                        r2 = r2 + bk * shN[shb + 41]
-                        bk = cute.Float32(_C3_0) * c2_b
-                        r0 = r0 + bk * shN[shb + 42]
-                        r1 = r1 + bk * shN[shb + 43]
-                        r2 = r2 + bk * shN[shb + 44]
+                r0, r1, r2 = _add_harmonics(
+                    r0,
+                    r1,
+                    r2,
+                    means[g3] + ocx,
+                    means[g3 + 1] + ocy,
+                    means[g3 + 2] + ocz,
+                    shN,
+                    gid,
+                    act_deg,
+                    3,
+                )
 
             r0 = cute.arch.fmax(r0 + cute.Float32(0.5), cute.Float32(0.0))
             r1 = cute.arch.fmax(r1 + cute.Float32(0.5), cute.Float32(0.0))

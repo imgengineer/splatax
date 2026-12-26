@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 from jax import Array
@@ -60,7 +62,8 @@ def _proj_2dgs_bwd_pallas(
     vis_words_1d: Array | None = None,
     visible_only: bool = False,
     fuse_activations: bool = False,
-    adam: tuple[tuple[Array, Array, Array, Array], Array, Array, float, float, float] | None = None,
+    adam: tuple[tuple[Array, Array, Array, Array], Array, Array, Array, float, float, float]
+    | None = None,
     scale_reg: float = 0.0,
 ):
     """2DGS projection pullback to means, quaternions, scales (and optionally the viewmats).
@@ -68,9 +71,9 @@ def _proj_2dgs_bwd_pallas(
     ``vis_words_1d`` (the projection's visibility words) replaces the radii read.
     ``visible_only`` (one camera) leaves the gradients of culled rows unwritten, for a consumer
     that reads only visible rows.
-    With ``adam = (moments, lrs, n_active, b1, b2, eps)`` (one camera, ``visible_only``,
-    ``fuse_activations``), updates ``quats`` and ``scales`` and their moments in place instead
-    of writing ``gq`` and ``gs``.
+    With ``adam = (moments, lrs, n_active, rounding_seed, b1, b2, eps)`` (one camera,
+    ``visible_only``, ``fuse_activations``), updates ``quats`` and ``scales`` and their moments in
+    place instead of writing ``gq`` and ``gs``.
     """
     bn_count = max(B * N, 1)
     bc_count = max(B * C, 1)
@@ -83,6 +86,7 @@ def _proj_2dgs_bwd_pallas(
     block = 128
 
     fuse_adam = adam is not None
+    moment_types: dict[str, Any] = {}
     out_specs: list[tuple[str, int]] = [
         ("gm", bn_count * 3),
         ("gq", bn_count * 4),
@@ -93,7 +97,8 @@ def _proj_2dgs_bwd_pallas(
     alias_gm_vnor = bool(fuse_adam and has_nor_grad and int(v_nor_f.size) == bn_count * 3)
     if adam is not None:
         assert B == 1 and single_cam and visible_only and fuse_activations and not compute_cam_grad
-        moments, lrs, n_active, b1, b2, eps = adam
+        moments, lrs, n_active, rounding_seed, b1, b2, eps = adam
+        moment_types = dict(zip(("mq", "vq", "ms", "vs"), (x.dtype for x in moments), strict=True))
         out_specs.extend(
             (name, int(x.size)) for name, x in zip(("mq", "vq", "ms", "vs"), moments, strict=True)
         )
@@ -115,7 +120,7 @@ def _proj_2dgs_bwd_pallas(
             )
             alias_indices = list(range(1, len(out_specs)))
         q_f = s_f = jnp.zeros((1,), dtype=jnp.float32)
-        adam_inputs: tuple[Array, ...] = (lrs, n_active.reshape(1))
+        adam_inputs: tuple[Array, ...] = (lrs, jnp.stack([n_active, rounding_seed]))
     else:
         adam_inputs = ()
         # All blocks of a camera add to its gvm, and all cameras to the rows of the other outputs.
@@ -225,6 +230,7 @@ def _proj_2dgs_bwd_pallas(
             n_i32 = arith.addi(arith.muli(nb_blk, arith.constant(i32, block)), tid_i32)
             if fuse_adam:
                 n_act_v = memref_d.load(active_ir, [arith.constant(idx_ty, 0)])
+                seed = memref_d.load(active_ir, [c1_idx])
                 n_lim = arith.minsi(n_act_v, c_N)
                 s_reg_c = (
                     arith.mulf(
@@ -661,6 +667,7 @@ def _proj_2dgs_bwd_pallas(
                                 gv_s,
                                 lr_s,
                                 *coeffs,
+                                seed=seed,
                                 p=log_s,
                             )
                         else:
@@ -672,6 +679,7 @@ def _proj_2dgs_bwd_pallas(
                                 g,
                                 lr_s,
                                 *coeffs,
+                                seed=seed,
                             )
 
                 if_uq = scf.IfOp(vis_row)
@@ -685,6 +693,7 @@ def _proj_2dgs_bwd_pallas(
                         grads[:4],
                         memref_d.load(lr_ir, [c2_idx]),
                         *coeffs,
+                        seed=seed,
                     )
                     if scale_reg == 0.0:
                         _emit_scales_adam()
@@ -758,7 +767,10 @@ def _proj_2dgs_bwd_pallas(
 
     res = mgpu_call(
         kernel,
-        out_shape=tuple(jax.ShapeDtypeStruct((sz,), jnp.float32) for _, sz in out_specs),
+        out_shape=tuple(
+            jax.ShapeDtypeStruct((sz,), moment_types.get(name, jnp.float32))
+            for name, sz in out_specs
+        ),
         grid=(B * C, cdiv(N, block)),
         input_output_aliases=aliases,
         scratch_types=(plgpu.SMEM((4 * 12,), jnp.float32),) if compute_cam_grad else (),

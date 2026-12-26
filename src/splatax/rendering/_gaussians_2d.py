@@ -128,7 +128,7 @@ def project_2d(
     visible_only = (
         options.visible_only
         and fuse_ellipses
-        and options.defer_sh_grad
+        and options.color_carrier is not None
         and C == 1
         and not options.camera_grad
         and has_color
@@ -236,7 +236,8 @@ def project_2d(
         assert colors is not None
         features = per_camera(colors, batch_shape, C, N)
     elif pack_sh3 is not None:
-        features = coeffs[0].reshape(1, N, 3)
+        assert options.color_carrier is not None
+        features = jax.lax.stop_gradient(coeffs[0]).reshape(1, N, 3) + options.color_carrier
     else:
         assert sh_degree is not None and visible is not None
         features = evaluate_colors(
@@ -248,10 +249,8 @@ def project_2d(
             radii,
             visible,
             options,
-            visible_only,
+            options.color_carrier,
         )
-        if options.color_carrier is not None:
-            features = jax.lax.stop_gradient(features) + options.color_carrier
     depth_feature = depths if has_color and has_depth else None
 
     n_channels = int(features.shape[-1]) + (0 if depth_feature is None else 1)
@@ -351,7 +350,10 @@ def render_2d(
         _compact_vis=tiles.compact_vis,
         _radii=p.radii,
         _skip_invisible_zero=bool(
-            options.defer_sh_grad and image_shape == [1] and config.color and colors is None
+            options.color_carrier is not None
+            and image_shape == [1]
+            and config.color
+            and colors is None
         ),
         _skip_aux_outputs=not (config.normals or has_depth),
         _skip_median=not config.median_depth,
@@ -419,9 +421,7 @@ def render_2d(
         depth_normals=depth_normals,
         distortion=distortion if config.distortion else None,
         median_depth=median if config.median_depth else None,
-        sh_colors=features
-        if options.color_carrier is not None or (options.defer_sh_grad and not p.mask_sh_grad)
-        else None,
+        sh_colors=features if options.color_carrier is not None and not p.mask_sh_grad else None,
         projected=p.carried,
         vis_words=p.vis_words,
         info=info,

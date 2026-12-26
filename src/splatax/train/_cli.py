@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import get_args
 
 import jax.numpy as jnp
 
@@ -20,7 +21,7 @@ from ..data._colmap import (
 from ..data._loading import DEFAULT_NUM_WORKERS, Frame, parse_cache_images_arg
 from ..densify import DefaultStrategy, MCMCStrategy
 from ._compilation_cache import enable_compilation_cache
-from ._config import TrainConfig, parse_resolution_schedule_arg
+from ._config import Storage, TrainConfig, parse_resolution_schedule_arg
 from ._loop import train_and_evaluate
 
 
@@ -150,15 +151,14 @@ def main(argv: list[str] | None = None) -> None:
         "1.6e-4 (default: 1.6e-6)",
     )
     parser.add_argument(
-        "--shN-moment-dtype",
-        dest="shN_moment_dtype",
-        choices=("float32", "bfloat16", "bfloat16_row", "rmsprop_row"),
-        default="bfloat16",
+        "--storage",
+        choices=get_args(Storage),
+        default="compact",
         help=(
-            "Storage of the Adam moments of the higher-order SH (shN): bfloat16 (default, BF16 m + "
-            "stochastic-rounded BF16 v), float32, bfloat16_row "
-            "(BF16 m + per-Gaussian FP32 scalar v), or rmsprop_row "
-            "(drop m, keep per-Gaussian FP32 scalar v and skip zero-grad shN updates)."
+            "Types of the parameters and Adam moments between two steps: compact (higher-order SH "
+            "as float16, moments as bfloat16), float32, compact_row (one second moment of the "
+            "higher-order SH per Gaussian), or rmsprop_row (no first moments of them in addition) "
+            "(default: compact)."
         ),
     )
     parser.add_argument(
@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> None:
         default=1.0,
         help=(
             "Fraction of Gaussians keeping active higher-order SH via v_row Fisher gating "
-            "in (0, 1]; requires bfloat16_row or rmsprop_row when < 1.0 (default: 1.0)."
+            "in (0, 1]; requires --storage compact_row or rmsprop_row when < 1.0 (default: 1.0)."
         ),
     )
     parser.add_argument(
@@ -416,7 +416,7 @@ def _config(args: argparse.Namespace) -> TrainConfig:
         dist_loss_weight=args.dist_loss_weight,
         dist_start_iter=args.dist_start_iter,
         means_lr_final=args.means_lr_final,
-        shN_moments=args.shN_moment_dtype,
+        storage=args.storage,
         shN_update_every=args.shN_update_every,
         shn_active_ratio=args.shn_active_ratio,
         shn_active_start_iter=args.shn_active_start_iter,

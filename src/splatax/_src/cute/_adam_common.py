@@ -29,6 +29,7 @@ from ..constants import (
     SH_C4_4A as _C4_4A,
     SH_C4_4B as _C4_4B,
 )
+from ._common import _load_as_f32, _store_f32
 
 
 @cute.jit
@@ -43,27 +44,6 @@ def _adam_update_elem(
     m: cute.Tensor,
     v: cute.Tensor,
     idx,
-    gv: cute.Float32,
-    lr_val: cute.Float32,
-    b1: float,
-    b2: float,
-    one_m_b1: float,
-    one_m_b2: float,
-    eps: float,
-):
-    mv = b1 * m[idx] + one_m_b1 * gv
-    vv = b2 * v[idx] + one_m_b2 * gv * gv
-    p[idx] = p[idx] - lr_val * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-    m[idx] = mv
-    v[idx] = vv
-
-
-@cute.jit
-def _adam_update_elem_pv(
-    p: cute.Tensor,
-    m: cute.Tensor,
-    v: cute.Tensor,
-    idx,
     pv: cute.Float32,
     gv: cute.Float32,
     lr_val: cute.Float32,
@@ -72,12 +52,18 @@ def _adam_update_elem_pv(
     one_m_b1: float,
     one_m_b2: float,
     eps: float,
+    seed: cutlass.Int32,
 ):
-    mv = b1 * m[idx] + one_m_b1 * gv
-    vv = b2 * v[idx] + one_m_b2 * gv * gv
+    """Update element ``idx``, whose value is ``pv``, with the gradient ``gv``.
+
+    The moments are float32 or bfloat16. ``seed`` is for the rounding of the second ones: to the
+    nearest value, their decay would stop.
+    """
+    mv = b1 * _load_as_f32(m, idx) + one_m_b1 * gv
+    vv = b2 * _load_as_f32(v, idx) + one_m_b2 * gv * gv
     p[idx] = pv - lr_val * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-    m[idx] = mv
-    v[idx] = vv
+    _store_f32(m, idx, mv, seed, False)
+    _store_f32(v, idx, vv, seed, True)
 
 
 @cute.jit

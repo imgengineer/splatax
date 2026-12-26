@@ -183,17 +183,24 @@ def _train_two_steps(monkeypatch, config: TrainConfig, seed: int):
     return losses, state.params, state.exp_avg, state.exp_avg_sq, state.stats
 
 
+def _assert_leaves_close(actual, expected):
+    """Equal up to the order of the atomic additions, which can round to the next short number."""
+    for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        rtol = {jnp.bfloat16: 2**-7, jnp.float16: 2**-10}.get(x.dtype.type, 2e-4)
+        np.testing.assert_allclose(x, y, rtol=rtol, atol=2e-6, equal_nan=False)
+
+
 @pytest.mark.gpu
 @pytest.mark.pallas
 @pytest.mark.usefixtures("tight_capacities")
 def test_trainer_visible_only_projection(monkeypatch):
     """Poison culled rows: neither compact rasterization nor the Adam tail may use them."""
-    from splatax._src.pallas import _mgpu, isect, projection, rasterize, sh
+    from splatax._src.pallas import _mgpu, _sh_colors, isect, projection, rasterize
 
     orig_fwd = projection._proj_3dgs_fwd_pallas
     orig_bwd = projection._proj_3dgs_bwd_pallas
     calls = []
-    orig_sh = sh._sh_dense_fwd_coalesced_pallas
+    orig_sh = _sh_colors.sh_colors_pallas
     orig_pack = rasterize._pack_aos_3dgs_pallas
     orig_raster = rasterize._backward_3dgs_pallas
     fused = []
@@ -224,11 +231,11 @@ def test_trainer_visible_only_projection(monkeypatch):
             return poison(gm, rad), poison(gq, rad), poison(gs, rad), gcov, gvm, *rest
         return gm, gq, gs, gcov, gvm, *rest
 
-    def sh_fwd(*args, **kwargs):
-        rgb = orig_sh(*args, **kwargs)
-        if kwargs["visible_only"]:
+    def sh_fwd(*args):
+        rgb = orig_sh(*args)
+        if isect._COMPACT_VIS_IDS_MIN == 65_536:
             calls.append("sh")
-            return poison(rgb, args[4])
+            return poison(rgb, args[4]).reshape(rgb.shape)
         return rgb
 
     def pack(*args, **kwargs):
@@ -251,7 +258,7 @@ def test_trainer_visible_only_projection(monkeypatch):
     with _backend_env("pallas"):
         monkeypatch.setattr(projection, "_proj_3dgs_fwd_pallas", fwd)
         monkeypatch.setattr(projection, "_proj_3dgs_bwd_pallas", bwd)
-        monkeypatch.setattr(sh, "_sh_dense_fwd_coalesced_pallas", sh_fwd)
+        monkeypatch.setattr(_sh_colors, "sh_colors_pallas", sh_fwd)
         monkeypatch.setattr(rasterize, "_pack_aos_3dgs_pallas", pack)
         monkeypatch.setattr(rasterize, "_backward_3dgs_pallas", raster_bwd)
         absgrad = DefaultStrategy(absgrad=True)
@@ -276,17 +283,13 @@ def test_trainer_visible_only_projection(monkeypatch):
                     m.setattr(_mgpu, "_is_blackwell", lambda: False)
                 out = run()
             assert set(calls) == {"fwd", "adam", path, "mask"}
-            for actual, expected in zip(
-                jax.tree.leaves(out), jax.tree.leaves(refs[0]), strict=True
-            ):
-                np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-6, equal_nan=False)
+            _assert_leaves_close(out, refs[0])
             calls.clear()
         expected_path = "pack_sh3" if _mgpu._is_blackwell() else "sh"
         for kw, ref in zip(cases[1:], refs[1:], strict=True):
             out = run(**kw)
             assert set(calls) == {"fwd", "adam", expected_path, "mask"}
-            for actual, expected in zip(jax.tree.leaves(out), jax.tree.leaves(ref), strict=True):
-                np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-6, equal_nan=False)
+            _assert_leaves_close(out, ref)
             calls.clear()
 
 
@@ -302,11 +305,11 @@ def _unpack_vis_words(words: jax.Array, n_rows: int) -> jax.Array:
 def test_trainer_visible_only_projection_2dgs(monkeypatch):
     """2DGS: poison the culled rows of the projection and SH outputs and of the projection
     gradients; the compact trainer path must not read them."""
-    from splatax._src.pallas import _mgpu, isect, projection_2dgs, rasterize_2dgs, sh
+    from splatax._src.pallas import _mgpu, _sh_colors, isect, projection_2dgs, rasterize_2dgs
 
     orig_fwd = projection_2dgs._proj_2dgs_fwd_pallas
     orig_bwd = projection_2dgs._proj_2dgs_bwd_pallas
-    orig_sh = sh._sh_dense_fwd_coalesced_pallas
+    orig_sh = _sh_colors.sh_colors_pallas
     orig_pack = rasterize_2dgs._pack_aos_2dgs_pallas
     orig_raster_bwd = rasterize_2dgs._backward_2dgs_pallas
     calls = []
@@ -342,12 +345,12 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         vis = _unpack_vis_words(kwargs["vis_words_1d"], int(gm.size) // 3)
         return poison(gm, vis), poison(gq, vis), poison(gs, vis), gvm
 
-    def sh_fwd(*args, **kwargs):
-        rgb = orig_sh(*args, **kwargs)
-        if not kwargs["visible_only"]:
+    def sh_fwd(*args):
+        rgb = orig_sh(*args)
+        if isect._COMPACT_VIS_IDS_MIN != 65_536:
             return rgb
         calls.append("sh")
-        return poison(rgb, jnp.all(args[4].reshape(-1, 2) > 0, axis=1))
+        return poison(rgb, jnp.all(args[4].reshape(-1, 2) > 0, axis=1)).reshape(rgb.shape)
 
     def pack(*args, **kwargs):
         if kwargs.get("sh3") is not None:
@@ -368,7 +371,7 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
     with _backend_env("pallas"):
         monkeypatch.setattr(projection_2dgs, "_proj_2dgs_fwd_pallas", fwd)
         monkeypatch.setattr(projection_2dgs, "_proj_2dgs_bwd_pallas", bwd)
-        monkeypatch.setattr(sh, "_sh_dense_fwd_coalesced_pallas", sh_fwd)
+        monkeypatch.setattr(_sh_colors, "sh_colors_pallas", sh_fwd)
         monkeypatch.setattr(rasterize_2dgs, "_pack_aos_2dgs_pallas", pack)
         monkeypatch.setattr(rasterize_2dgs, "_backward_2dgs_pallas", raster_bwd)
         geometry = dict(normal_loss_weight=0.05, dist_loss_weight=0.01)
@@ -391,10 +394,7 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
                 out = run(**cases[1])
             assert set(calls) == {"fwd", "adam", path, "mask", "zero_words"}
             (loss_a, p_a, *rest_a), (loss_r, p_r, *rest_r) = out, refs[1]
-            for actual, expected in zip(
-                jax.tree.leaves((loss_a, rest_a)), jax.tree.leaves((loss_r, rest_r)), strict=True
-            ):
-                np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-6, equal_nan=False)
+            _assert_leaves_close((loss_a, rest_a), (loss_r, rest_r))
             for actual, expected in zip(jax.tree.leaves(p_a), jax.tree.leaves(p_r), strict=True):
                 np.testing.assert_allclose(actual, expected, rtol=0, atol=3.5e-3, equal_nan=False)
             calls.clear()
@@ -407,10 +407,7 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
             # 1.7e-3 either way (also between two reference runs). The moments and statistics hold
             # the gradients linearly.
             (loss_a, p_a, *rest_a), (loss_r, p_r, *rest_r) = out, ref
-            for actual, expected in zip(
-                jax.tree.leaves((loss_a, rest_a)), jax.tree.leaves((loss_r, rest_r)), strict=True
-            ):
-                np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-6, equal_nan=False)
+            _assert_leaves_close((loss_a, rest_a), (loss_r, rest_r))
             for actual, expected in zip(jax.tree.leaves(p_a), jax.tree.leaves(p_r), strict=True):
                 np.testing.assert_allclose(actual, expected, rtol=0, atol=3.5e-3, equal_nan=False)
             calls.clear()
@@ -466,9 +463,9 @@ def test_trainer_compact_sh3_records():
     def run(degree, count):
         ids = jnp.arange(n - 1, -1, -1, dtype=jnp.int32)
         ids = jnp.where(jnp.arange(n) < count, ids, -1)
-        rgb = ops.spherical_harmonics(
-            3, xyz, vm, (sh0, shn), clamp_rgb=True, _defer_bwd=True, _active_sh_degree=degree
-        )
+        used = jnp.arange(15)[:, None] < (degree + 1) ** 2 - 1
+        coeffs = sh0, jnp.where(used, shn, 0.0)
+        rgb = ops.spherical_harmonics(3, xyz, vm, coeffs, clamp_rgb=True)
 
         def pack(colors, sh3=None):
             return _pack_aos_3dgs_pallas(

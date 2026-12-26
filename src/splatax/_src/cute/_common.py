@@ -303,27 +303,177 @@ def _st_global_high_u16(ptr, bits, *, loc=None, ip=None):
     )
 
 
-@cute.jit
-def _st_global_bf16(ptr, val: cute.Float32):
-    """Store a float32 as the nearest bfloat16. The last bit of a tie becomes 0."""
-    bits = cutlass.Uint32(_f32_as_i32(val))
-    is_odd = (bits >> cutlass.Uint32(16)) & cutlass.Uint32(1)
-    _st_global_high_u16(ptr, bits + cutlass.Uint32(0x7FFF) + is_odd)
+@dsl_user_op
+def _ld_global_f16(ptr, *, loc=None, ip=None):
+    """Load a float16 from global memory as the same float32."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 h; ld.global.b16 h, [$1]; cvt.f32.f16 $0, h; }",
+            "=f,l",
+            has_side_effects=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_f16(ptr, val, *, loc=None, ip=None):
+    """Store a float32 as the nearest float16."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .b16 h; cvt.rn.f16.f32 h, $1; st.global.b16 [$0], h; }",
+        "l,f",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_v2_u32(ptr, *, loc=None, ip=None):
+    """Load two uint32 (8 bytes, 8-byte aligned) from global memory."""
+    u32 = cutlass.Uint32.mlir_type
+    pair = llvm.inline_asm(
+        ir.Type.parse("!llvm.struct<(i32, i32)>"),
+        [cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+        "ld.global.v2.b32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        cutlass.Uint32(llvm.extractvalue(u32, pair, [k], loc=loc, ip=ip)) for k in range(2)
+    )
+
+
+@dsl_user_op
+def _st_global_v2_u32(ptr, a, b, *, loc=None, ip=None):
+    """Store two uint32 (8 bytes, 8-byte aligned) to global memory."""
+    values = [cutlass.Uint32(x).ir_value(loc=loc, ip=ip) for x in (a, b)]
+    llvm.inline_asm(
+        None,
+        [cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip), *values],
+        "st.global.v2.b32 [$0], {$1, $2};",
+        "l,r,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @cute.jit
-def _st_global_bf16_sr(ptr, val: cute.Float32, index: cutlass.Int32, seed: cutlass.Int32):
-    """Store a float32 as bfloat16 with the stochastic rounding of ``numerics._f32_to_bf16_sr``."""
+def _random_bits(index: cutlass.Int32, seed: cutlass.Int32) -> cutlass.Uint32:
+    """The uint32 of ``numerics._random_bits`` for element ``index``."""
     h = cutlass.Uint32(index) ^ (cutlass.Uint32(seed) * cutlass.Uint32(0x9E3779B9))
     h = h ^ (h >> cutlass.Uint32(16))
     h = h * cutlass.Uint32(0x85EBCA6B)
     h = h ^ (h >> cutlass.Uint32(13))
     h = h * cutlass.Uint32(0xC2B2AE35)
-    h = h ^ (h >> cutlass.Uint32(16))
+    return h ^ (h >> cutlass.Uint32(16))
+
+
+@cute.jit
+def _bf16_in_upper_half(
+    val: cute.Float32, index: cutlass.Int32, seed: cutlass.Int32, is_random: cutlass.Constexpr
+) -> cutlass.Uint32:
+    """The uint32 whose upper half is a float32 as bfloat16, see :func:`_store_f32`."""
     bits = cutlass.Uint32(_f32_as_i32(val))
+    # The largest numbers would become infinite, and the NaN of a GPU, 0x7fffffff, a zero.
     if (bits & cutlass.Uint32(0x7FFFFFFF)) < cutlass.Uint32(0x7F7F0000):
-        bits = bits + (h & cutlass.Uint32(0xFFFF))
-    _st_global_high_u16(ptr, bits)
+        if cutlass.const_expr(is_random):
+            bits = bits + (_random_bits(index, seed) & cutlass.Uint32(0xFFFF))
+        else:
+            is_odd = (bits >> cutlass.Uint32(16)) & cutlass.Uint32(1)
+            bits = bits + cutlass.Uint32(0x7FFF) + is_odd
+    return bits
+
+
+@cute.jit
+def _load_as_f32(x: cute.Tensor, i) -> cute.Float32:
+    """Element ``i`` of a float32, bfloat16 or float16 tensor in global memory as float32."""
+    if cutlass.const_expr(x.element_type == cutlass.BFloat16):
+        return _ld_global_bf16(x.iterator + i)
+    elif cutlass.const_expr(x.element_type == cutlass.Float16):
+        return _ld_global_f16(x.iterator + i)
+    else:
+        return x[i]
+
+
+@cute.jit
+def _store_f32(
+    x: cute.Tensor,
+    i,
+    val: cute.Float32,
+    seed: cutlass.Int32,
+    is_random: cutlass.Constexpr,
+):
+    """Store float32 to global memory in the type of ``x``: float32, bfloat16 or float16.
+
+    A shorter type is rounded to the nearest value, or at random as in ``numerics._f32_to_bf16_sr``
+    and ``_f32_to_f16_sr``.
+    """
+    if cutlass.const_expr(x.element_type == cutlass.BFloat16):
+        _st_global_high_u16(x.iterator + i, _bf16_in_upper_half(val, i, seed, is_random))
+    elif cutlass.const_expr(x.element_type == cutlass.Float16):
+        if cutlass.const_expr(is_random):
+            bits = cutlass.Uint32(_f32_as_i32(val))
+            if (bits & cutlass.Uint32(0x7FFFFFFF)) < cutlass.Uint32(0x477FE000):
+                bits = bits + (_random_bits(i, seed) >> cutlass.Uint32(19))
+                val = _i32_as_f32(cutlass.Int32(bits & cutlass.Uint32(0xFFFFE000)))
+        _st_global_f16(x.iterator + i, val)
+    else:
+        x[i] = val
+
+
+@cute.jit
+def _load_v4_as_f32(x: cute.Tensor, i):
+    """Four float32 or bfloat16 values from ``i``, a multiple of 4, on as float32."""
+    if cutlass.const_expr(x.element_type == cutlass.BFloat16):
+        a, b = _ld_global_v2_u32(x.iterator + i)
+        high = cutlass.Uint32(0xFFFF0000)
+        return (
+            _i32_as_f32(cutlass.Int32(a << cutlass.Uint32(16))),
+            _i32_as_f32(cutlass.Int32(a & high)),
+            _i32_as_f32(cutlass.Int32(b << cutlass.Uint32(16))),
+            _i32_as_f32(cutlass.Int32(b & high)),
+        )
+    else:
+        return _ld_global_v4_f32(x.iterator + i)
+
+
+@cute.jit
+def _store_v4_f32(
+    x: cute.Tensor,
+    i,
+    v0: cute.Float32,
+    v1: cute.Float32,
+    v2: cute.Float32,
+    v3: cute.Float32,
+    seed: cutlass.Int32,
+    is_random: cutlass.Constexpr,
+):
+    """Store four values as float32 or bfloat16, like four calls of :func:`_store_f32`."""
+    if cutlass.const_expr(x.element_type == cutlass.BFloat16):
+        high = cutlass.Uint32(0xFFFF0000)
+        b0 = _bf16_in_upper_half(v0, i, seed, is_random)
+        b1 = _bf16_in_upper_half(v1, i + 1, seed, is_random)
+        b2 = _bf16_in_upper_half(v2, i + 2, seed, is_random)
+        b3 = _bf16_in_upper_half(v3, i + 3, seed, is_random)
+        _st_global_v2_u32(
+            x.iterator + i,
+            (b1 & high) | (b0 >> cutlass.Uint32(16)),
+            (b3 & high) | (b2 >> cutlass.Uint32(16)),
+        )
+    else:
+        _st_global_v4_f32(x.iterator + i, v0, v1, v2, v3)
 
 
 @cute.jit

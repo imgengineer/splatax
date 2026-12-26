@@ -13,16 +13,16 @@ import jax.numpy as jnp
 from jax import Array
 from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, scf
 
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets
 from ._ptx import (
-    _ptx_ld_global_bf16_as_f32,
+    _load_as_f32,
     _ptx_rcp_approx,
     _ptx_rsqrt_approx,
-    _ptx_st_global_f32_as_bf16,
     _ptx_vote_ballot,
+    _store_f32,
 )
 from ._sh_common import _mlir_sh_bases_eval
 
@@ -82,7 +82,7 @@ def merged_sh_adam_pallas(
             state_r, (s_bases, s_colors, *rows_r) = writable[:num_state], writable[num_state:]
             index = ir.IndexType.get()
             i1, i32 = (ir.IntegerType.get_signless(bits) for bits in (1, 32))
-            f32, bf16 = ir.F32Type.get(), ir.BF16Type.get()
+            f32 = ir.F32Type.get()
 
             def ci(v: int) -> ir.Value:
                 return arith.constant(i32, v)
@@ -97,19 +97,12 @@ def merged_sh_adam_pallas(
                 return arith.muli(a, ci(b))
 
             def load(ref: ir.Value, i: ir.Value) -> ir.Value:
-                at = arith.index_cast(index, i)
-                if ir.MemRefType(ref.type).element_type == bf16:
-                    return _ptx_ld_global_bf16_as_f32(ref, at, cop_cs=False)
-                return memref_d.load(ref, [at])
+                return _load_as_f32(ref, arith.index_cast(index, i))
 
             def store(
                 x: ir.Value, ref: ir.Value, i: ir.Value, seed: ir.Value | None = None
             ) -> None:
-                at = arith.index_cast(index, i)
-                if ir.MemRefType(ref.type).element_type == bf16:
-                    _ptx_st_global_f32_as_bf16(x, ref, at, cop_cs=False, sr_seed_i32=seed)
-                else:
-                    memref_d.store(x, ref, [at])
+                _store_f32(x, ref, arith.index_cast(index, i), seed)
 
             def is_(relation: str, a: ir.Value, b: ir.Value) -> ir.Value:
                 return arith.cmpi(getattr(arith.CmpIPredicate, relation), a, b)
@@ -339,9 +332,9 @@ def merged_sh_adam_pallas(
                                     scf.yield_(values)
                                 values = list(if_seen.results)
                             for i, ref in enumerate(elements_r):
-                                # Rounding to the nearest value would stop the decay of the second
-                                # moments, which changes them by less than half of a step.
-                                store(values[i], ref, at_e, seed if i == 2 else None)
+                                # Rounding to the nearest value would undo small updates, such as
+                                # the decay of the second moments. The first moments change more.
+                                store(values[i], ref, at_e, None if i == 1 else seed)
                             scf.yield_([])
                 scf.yield_([])
 

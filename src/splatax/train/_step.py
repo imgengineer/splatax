@@ -16,19 +16,19 @@ import optax
 from jax import Array
 
 from .._src.compilation import jit
-from .._src.numerics import REPRODUCIBLE, _f32_to_bf16_sr
+from .._src.numerics import REPRODUCIBLE, _f32_to_bf16_sr, _f32_to_f16_sr
 from .._src.ops.adam import adam
 from .._src.pure_jax.sh import _camera_offsets
 from ..densify._ops_mcmc import _inject_noise_means
 from ..gaussians import ActivatedGaussians
 from ..nn import correct_poses
-from ..optim._selective_adam import MomentStorage, _selective_adam_row_v_jax
+from ..optim._selective_adam import _selective_adam_row_v_jax
 from ..rendering._common import Rendered, StepOptions
 from ..rendering._config import RenderConfig
 from ..rendering._gaussians_2d import render_2d
 from ..rendering._gaussians_3d import render_3d
 from ._batch import Batch
-from ._config import B1, B2, EPS
+from ._config import B1, B2, EPS, Storage
 from ._loss import LossConfig, image_loss, regularization
 from ._state import NAMES, AuxState, pose_optimizer, post_optimizer
 
@@ -54,7 +54,7 @@ class StepSpec(NamedTuple):
         noise: Opacity parameters ``(t, k)`` of the exploration noise.
         pose_opt: Learning rate and weight decay of the pose corrections.
         post_opt: Learning rate of the color corrections.
-        shN_moments: Storage of the moments of ``shN``.
+        storage: Types of the parameters and moments, see ``TrainConfig.storage``.
         dynamic_sh_degree: Whether ``StepInputs.sh_degree`` lowers the degree of ``render``.
         shn_gate: Whether to leave out rows of ``shN`` with small second moments.
         tile_sampling: Whether only some tiles pass on their gradient.
@@ -75,7 +75,7 @@ class StepSpec(NamedTuple):
     noise: tuple[float, float] | None = None
     pose_opt: tuple[float, float] | None = None
     post_opt: float | None = None
-    shN_moments: MomentStorage = "float32"
+    storage: Storage = "float32"
     dynamic_sh_degree: bool = False
     shn_gate: bool = False
     tile_sampling: bool = False
@@ -329,7 +329,6 @@ def _fused_update(
     has_one_camera, size = spec.num_cameras == 1, (spec.num_cameras, spec.capacity)
     options = _options(spec)._replace(
         raw_activations=raw,
-        defer_sh_grad=fuses_sh and has_one_camera,
         active_sh_degree=inputs.sh_degree,
         shN_gate=None
         if inputs.shn_threshold is None
@@ -340,13 +339,14 @@ def _fused_update(
         cameras = batch.cameras
         if spec.pose_opt is not None:
             cameras = correct_poses(args.pose_embeds, cameras, batch.image_ids)
+        arrays = params | args.params
         gaussians = ActivatedGaussians(
-            args.params["means"],
-            args.params["quats"],
+            arrays["means"],
+            arrays["quats"],
             args.scales,
             args.opacities,
-            args.params["sh0"],
-            args.params["shN"],
+            arrays["sh0"],
+            arrays["shN"],
         )
         out = render(
             gaussians,
@@ -372,11 +372,11 @@ def _fused_update(
         return loss, (record, offsets, out.radii, out.sh_colors, out.projected, out.vis_words)
 
     args = _FusedInputs(
-        params={name: params[name] for name in ("means", "quats", "sh0", "shN")},
+        params={name: params[name] for name in ("means", "quats", *(() if fuses_sh else ("sh0",)))},
         scales=scales,
         opacities=opacities,
         means2d=jnp.zeros((*size, 2), dtype=jnp.float32),
-        colors=None if has_one_camera or not fuses_sh else jnp.zeros((*size, 3), dtype=jnp.float32),
+        colors=jnp.zeros((*size, 3), dtype=jnp.float32) if fuses_sh else None,
         pose_embeds=inputs.aux.pose_embeds,
         post_params=inputs.aux.post_params,
         projection=_projection_zeros(spec) if raw and fuses_sh else None,
@@ -384,8 +384,12 @@ def _fused_update(
     (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(args)
     record, offsets, radii, sh_colors, projected, vis_words = aux
     g_params, g_opacities = grads.params, grads.opacities
+    if fuses_sh:
+        # The optimizer kernel adds the constant factor.
+        g_params["sh0"] = grads.colors
 
     num_gaussians = inputs.num_gaussians
+    seed = jnp.int32(0) if inputs.rounding_seed is None else inputs.rounding_seed
     if projected is not None:
         # The renderer did not go back through the projection. This kernel does, and updates the
         # quaternions and scales.
@@ -393,6 +397,7 @@ def _fused_update(
         rows = num_gaussians if spec.is_padded else jnp.int32(spec.capacity)
         common: dict[str, Any] = {
             "n_active": rows,
+            "rounding_seed": seed,
             "lrs": inputs.learning_rates,
             "b1": B1,
             "b2": B2,
@@ -465,10 +470,7 @@ def _fused_update(
     fuses_stats = spec.has_stats and has_one_camera
     gradients = {**g_params, "scales": grads.scales, "opacities": g_opacities}
     new_params, new_avgs, new_avg_sqs, grad2d, count, max_radii, new_pending = optimizer(
-        _in_order(params)[:5],
-        _in_order(gradients)[:5],
-        _in_order(exp_avgs)[:5],
-        _in_order(exp_avg_sqs)[:5],
+        *map(_without_shN, (params, gradients, exp_avgs, exp_avg_sqs)),
         scales_act=None if raw else scales,
         opacities_act=None if raw else opacities,
         radii=radii,
@@ -495,6 +497,7 @@ def _fused_update(
         opacity_reg=spec.loss.opacity_reg,
         vis_words=vis_words,
         pending=pending,
+        rounding_seed=seed,
     )
     if new_pending is not None:
         color_grads, visible = new_pending
@@ -510,10 +513,10 @@ def _fused_update(
     return loss, state, record, _AuxGrads(grads.pose_embeds, grads.post_params)
 
 
-def _in_order(arrays: _Params) -> tuple[Array, Array, Array, Array, Array, Array]:
-    """The arrays as the kernels take them."""
-    means, scales, quats, opacities, sh0, shN = (arrays[name] for name in NAMES)
-    return means, scales, quats, opacities, sh0, shN
+def _without_shN(arrays: _Params) -> tuple[Array, Array, Array, Array, Array]:
+    """The arrays that the kernel at the end of the step takes, in its order."""
+    means, scales, quats, opacities, sh0 = (arrays[name] for name in NAMES[:5])
+    return means, scales, quats, opacities, sh0
 
 
 def _named(arrays: tuple[Array, ...]) -> _Params:
@@ -568,6 +571,7 @@ def _update(
 ) -> tuple[Array, StepState, Array, _AuxGrads]:
     """Update the parameters without the kernels of a GPU."""
     render: Any = render_2d if spec.render.method == "2dgs" else render_3d
+    old_params = {name: x.astype(jnp.float32) for name, x in state.params.items()}
 
     def loss_fn(args: _Inputs):
         params, cameras = args.params, batch.cameras
@@ -600,7 +604,7 @@ def _update(
         return loss, (out.radii, _pair_record(out, inputs.record))
 
     args = _Inputs(
-        params=state.params,
+        params=old_params,
         means2d=jnp.zeros((spec.num_cameras, spec.capacity, 2), dtype=jnp.float32),
         pose_embeds=inputs.aux.pose_embeds,
         post_params=inputs.aux.post_params,
@@ -613,9 +617,9 @@ def _update(
     params, exp_avgs, exp_avg_sqs = {}, {}, {}
     for i, name in enumerate(NAMES):
         rows = is_active if is_dense.get(name) else jnp.any(is_visible, axis=0)
-        param, grad, rate = state.params[name], grads.params[name], inputs.learning_rates[i]
+        param, grad, rate = old_params[name], grads.params[name], inputs.learning_rates[i]
         m, v = state.exp_avgs[name], state.exp_avg_sqs[name]
-        if name == "shN" and spec.shN_moments in ("bfloat16_row", "rmsprop_row"):
+        if v.shape != param.shape:
             assert spec.render.sh_degree is not None
             active = max(3 * ((spec.render.sh_degree + 1) ** 2 - 1), 1)
             param, m, v = _selective_adam_row_v_jax(
@@ -627,6 +631,9 @@ def _update(
             if dtype == jnp.bfloat16:
                 assert inputs.rounding_seed is not None
                 m, v = m.astype(dtype), _f32_to_bf16_sr(v, inputs.rounding_seed)
+        if state.params[name].dtype == jnp.float16:
+            assert inputs.rounding_seed is not None
+            param = _f32_to_f16_sr(param, inputs.rounding_seed)
         params[name], exp_avgs[name], exp_avg_sqs[name] = param, m, v
 
     stats = state.grad2d, state.count, state.radii

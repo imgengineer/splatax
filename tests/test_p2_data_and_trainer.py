@@ -784,13 +784,13 @@ def test_checkpoint_of_other_settings_is_rejected(tmp_path: Path):
     assert jnp.isfinite(metrics.loss)
 
 
-@pytest.mark.parametrize("shN_moments", ["float32", "bfloat16", "bfloat16_row", "rmsprop_row"])
-def test_checkpoint_restores_every_array(tmp_path: Path, shN_moments):
+@pytest.mark.parametrize("storage", ["float32", "compact", "compact_row", "rmsprop_row"])
+def test_checkpoint_restores_every_array(tmp_path: Path, storage):
     gaussians, batch = small_scene(12)
     config = TrainConfig(
         sh_degree=2,
         sh_degree_interval=1,
-        shN_moments=shN_moments,
+        storage=storage,
         strategy=DefaultStrategy(refine_scale2d_stop_iter=100),
     )
     extras = {"label": jnp.arange(12), "feature": jnp.ones((12, 2))}
@@ -808,22 +808,26 @@ def test_checkpoint_restores_every_array(tmp_path: Path, shN_moments):
         np.testing.assert_array_equal(got[name], x, err_msg=name)
 
 
-@pytest.mark.parametrize("after", ["float32", "bfloat16", "bfloat16_row", "rmsprop_row"])
-@pytest.mark.parametrize("before", ["float32", "bfloat16_row", "rmsprop_row"])
-def test_checkpoint_converts_the_moments(tmp_path: Path, before, after):
+@pytest.mark.parametrize("after", ["float32", "compact", "compact_row", "rmsprop_row"])
+@pytest.mark.parametrize("before", ["float32", "compact_row", "rmsprop_row"])
+def test_checkpoint_converts_the_storage(tmp_path: Path, before, after):
     gaussians, batch = small_scene(12)
     # Two steps with degree 0, two with degree 1, and none with degree 2.
-    config = TrainConfig(sh_degree=2, sh_degree_interval=2, shN_moments=before)
+    config = TrainConfig(sh_degree=2, sh_degree_interval=2, storage=before)
     state, _ = run_steps(create_state(gaussians, config), batch, range(4))
-    other = create_state(gaussians, dataclasses.replace(config, shN_moments=after))
+    other = create_state(gaussians, dataclasses.replace(config, storage=after))
     resumed = load_checkpoint(save_checkpoint(tmp_path / "ckpt", state), other)
+    arrays = [state_arrays(s) for s in (state, resumed)]
+    assert {x.dtype for x in jax.tree.leaves(resumed.gaussians)} == {np.dtype("float32")}
+    types = {name: x.dtype for name, x in state_arrays(other).items()}
+    assert {name: x.dtype for name, x in arrays[1].items()} == types
     old, new = (
-        [
-            np.asarray(state_arrays(s)[f"{name}.shN"], np.float32)
-            for name in ("exp_avg", "exp_avg_sq")
-        ]
-        for s in (state, resumed)
+        [a.pop(f"{x}.shN").astype(np.float32) for x in ("exp_avg", "exp_avg_sq")] for a in arrays
     )
+    for name, x in arrays[1].items():
+        # A bfloat16 has 8 bits.
+        want = arrays[0][name].astype(np.float32)
+        np.testing.assert_allclose(x.astype(np.float32), want, rtol=4e-3, err_msg=name)
     if after == "rmsprop_row":
         assert new[0].size == 0
     elif before == "rmsprop_row":
@@ -835,9 +839,6 @@ def test_checkpoint_converts_the_moments(tmp_path: Path, before, after):
         assert np.any(want[:, :3]) and not np.any(want[:, 3:])
         want = want[:, :3].mean(axis=(1, 2), keepdims=True)
     np.testing.assert_allclose(new[1], np.broadcast_to(want, new[1].shape), rtol=4e-3)
-    assert [x.dtype for x in (resumed.exp_avg.shN, resumed.exp_avg_sq.shN)] == [
-        x.dtype for x in (other.exp_avg.shN, other.exp_avg_sq.shN)
-    ]
     _, metrics = train_step(resumed, batch)
     assert jnp.isfinite(metrics.loss)
 

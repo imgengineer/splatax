@@ -17,6 +17,7 @@ import optax
 import pytest
 
 from splatax import Cameras, Gaussians, render
+from splatax._src.numerics import _f32_to_bf16_sr, _f32_to_f16_sr
 from splatax.densify import (
     DefaultStats,
     DefaultStrategy,
@@ -597,8 +598,6 @@ def test_selective_adam_updates_only_the_visible_rows(bias):
 
 def test_bf16_moments_stochastic_rounding_unbiased():
     """Stochastic rounding prevents b2=0.999 second-moment stalling in bfloat16."""
-    from splatax._src.numerics import _f32_to_bf16_sr
-
     v = jnp.full((8192,), 1e-8, dtype=jnp.bfloat16)
     v0 = float(v[0].astype(jnp.float32))
     for step in range(200):
@@ -615,6 +614,18 @@ def test_bf16_moments_stochastic_rounding_unbiased():
     updates, state = tx.update(jnp.full((16, 3), 0.1, jnp.float32), tx.init(params), params)
     assert updates.dtype == jnp.float32 and jnp.all(updates < 0.0)
     assert state.exp_avg.dtype == state.exp_avg_sq.dtype == jnp.bfloat16
+
+
+def test_random_rounding_to_float16():
+    """It keeps the mean, and the numbers that a float16 can hold."""
+    x = jnp.asarray([0.1234567, -3e-3])[:, None]
+    rounded = _f32_to_f16_sr(jnp.broadcast_to(x, (2, 1 << 16)), jnp.int32(3))
+    assert rounded.dtype == jnp.float16 and all(len(np.unique(row)) == 2 for row in rounded)
+    np.testing.assert_allclose(rounded.astype(jnp.float32).mean(axis=1), x[:, 0], rtol=1e-5)
+    numbers = [0.0, -0.0, 1.0, -0.333, 65504.0, 1e-7, 6e-8, np.inf, np.nan]
+    exact = jnp.asarray(numbers, dtype=jnp.float16)
+    got = _f32_to_f16_sr(exact.astype(jnp.float32), jnp.int32(7))
+    np.testing.assert_array_equal(got, exact)
 
 
 def test_bf16_row_second_moment_optimizer():
@@ -727,7 +738,7 @@ def test_command_line_options_reach_the_settings(tmp_path, monkeypatch):
         return captured.pop()
 
     cfg = config_of(
-        *("--steps", "1000", "--bucket-step", "1048576", "--shN-moment-dtype", "rmsprop_row"),
+        *("--steps", "1000", "--bucket-step", "1048576", "--storage", "rmsprop_row"),
         *("--shn-active-ratio", "0.3", "--shn-active-start-iter", "500"),
         *("--shn-active-update-every", "100", "--tile-bwd-keep-ratio", "0.5"),
         *("--tile-bwd-start-iter", "400", "--tile-bwd-stop-iter", "900"),
@@ -737,7 +748,7 @@ def test_command_line_options_reach_the_settings(tmp_path, monkeypatch):
     )
     assert cfg.max_steps == 1000
     assert cfg.use_bucketing is True and cfg.bucket_step == 1 << 20
-    assert cfg.shN_moments == "rmsprop_row"
+    assert cfg.storage == "rmsprop_row"
     assert cfg.shn_active_ratio == pytest.approx(0.3)
     assert (cfg.shn_active_start_iter, cfg.shn_active_update_every) == (500, 100)
     assert cfg.tile_bwd_keep_ratio == pytest.approx(0.5)
@@ -774,7 +785,7 @@ def test_benchmark_saves_the_gaussians_that_the_training_renders(tmp_path):
     spec.loader.exec_module(eval_m360)
     gaussians, _ = _random_arrays(np.random.default_rng(7), 3)
     gaussians = gaussians.replace(shN=jnp.ones((3, 3, 3)))
-    config = TrainConfig(sh_degree=1, shN_moments="rmsprop_row", bucket_min_size=4)
+    config = TrainConfig(sh_degree=1, storage="rmsprop_row", bucket_min_size=4)
     state = create_state(gaussians, config)
     moments = jnp.array([0.1, 0.6, 0.5, 0.9]).reshape(4, 1, 1)
     state = state.replace(shn_threshold=0.5, exp_avg_sq=state.exp_avg_sq.replace(shN=moments))

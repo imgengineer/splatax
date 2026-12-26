@@ -12,13 +12,16 @@ from cutlass.memory import SmemAllocator
 
 from ..constants import MIN_COMPENSATION
 from . import half2
+from ._adam_common import _adam_update_elem
 from ._common import (
     _ld_global_v2_f32,
     _ld_global_v2_i32,
     _ld_global_v4_f32,
+    _load_v4_as_f32,
     _rcp_rn,
     _sigmoid,
     _st_global_v4_f32,
+    _store_v4_f32,
     _warp_sum,
     _zero_vec4,
 )
@@ -718,7 +721,7 @@ def _proj_3dgs_adam_kernel(
     v_conics: cute.Tensor,
     v_opacities: cute.Tensor,
     lrs: cute.Tensor,
-    n_active: cute.Tensor,
+    n_active: cute.Tensor,  # and the seed of the rounding
     g_means: cute.Tensor,
     g_opa: cute.Tensor,
     n_gauss: int,
@@ -740,6 +743,7 @@ def _proj_3dgs_adam_kernel(
     bidx, _, _ = cute.arch.block_idx()
     i = bidx * 256 + tid
     n_act = cute.min(cute.max(n_active[0], cutlass.Int32(0)), cutlass.Int32(n_gauss))
+    seed = n_active[1]
     if i < n_act:
         vis = False
         if cutlass.const_expr(has_vis_words):
@@ -1021,8 +1025,8 @@ def _proj_3dgs_adam_kernel(
             # 5. In-place vectorized Adam update for quats on visible rows
             i4 = i * 4
             pq0, pq1, pq2, pq3 = _ld_global_v4_f32(p_quats.iterator + i4)
-            mq0, mq1, mq2, mq3 = _ld_global_v4_f32(m_quats.iterator + i4)
-            vq0, vq1, vq2, vq3 = _ld_global_v4_f32(v_quats.iterator + i4)
+            mq0, mq1, mq2, mq3 = _load_v4_as_f32(m_quats, i4)
+            vq0, vq1, vq2, vq3 = _load_v4_as_f32(v_quats, i4)
             lr_q = lrs[2]
             mq0 = b1 * mq0 + one_m_b1 * gqw
             mq1 = b1 * mq1 + one_m_b1 * gqx
@@ -1037,20 +1041,29 @@ def _proj_3dgs_adam_kernel(
             pq2 = pq2 - lr_q * mq2 * cute.arch.rcp_approx(cute.sqrt(vq2) + eps)
             pq3 = pq3 - lr_q * mq3 * cute.arch.rcp_approx(cute.sqrt(vq3) + eps)
             _st_global_v4_f32(p_quats.iterator + i4, pq0, pq1, pq2, pq3)
-            _st_global_v4_f32(m_quats.iterator + i4, mq0, mq1, mq2, mq3)
-            _st_global_v4_f32(v_quats.iterator + i4, vq0, vq1, vq2, vq3)
+            _store_v4_f32(m_quats, i4, mq0, mq1, mq2, mq3, seed, False)
+            _store_v4_f32(v_quats, i4, vq0, vq1, vq2, vq3, seed, True)
 
             if cutlass.const_expr(not has_scale_reg):
                 lr_s = lrs[1]
                 for k_s, g_sk in ((0, gsx), (1, gsy), (2, gsz)):
                     idx_s = i3 + k_s
                     ls = p_scales[idx_s]
-                    gv_s = g_sk * cute.exp(ls)
-                    mv_s = b1 * m_scales[idx_s] + one_m_b1 * gv_s
-                    vv_s = b2 * v_scales[idx_s] + one_m_b2 * gv_s * gv_s
-                    p_scales[idx_s] = ls - lr_s * mv_s * cute.arch.rcp_approx(cute.sqrt(vv_s) + eps)
-                    m_scales[idx_s] = mv_s
-                    v_scales[idx_s] = vv_s
+                    _adam_update_elem(
+                        p_scales,
+                        m_scales,
+                        v_scales,
+                        idx_s,
+                        ls,
+                        g_sk * cute.exp(ls),
+                        lr_s,
+                        b1,
+                        b2,
+                        one_m_b1,
+                        one_m_b2,
+                        eps,
+                        seed,
+                    )
 
         if cutlass.const_expr(has_scale_reg):
             lr_s = lrs[1]
@@ -1061,12 +1074,21 @@ def _proj_3dgs_adam_kernel(
             for k_s, g_sk in ((0, gsx), (1, gsy), (2, gsz)):
                 idx_s = i3_s + k_s
                 ls = p_scales[idx_s]
-                gv_s = (g_sk + s_reg_v) * cute.exp(ls)
-                mv_s = b1 * m_scales[idx_s] + one_m_b1 * gv_s
-                vv_s = b2 * v_scales[idx_s] + one_m_b2 * gv_s * gv_s
-                p_scales[idx_s] = ls - lr_s * mv_s * cute.arch.rcp_approx(cute.sqrt(vv_s) + eps)
-                m_scales[idx_s] = mv_s
-                v_scales[idx_s] = vv_s
+                _adam_update_elem(
+                    p_scales,
+                    m_scales,
+                    v_scales,
+                    idx_s,
+                    ls,
+                    (g_sk + s_reg_v) * cute.exp(ls),
+                    lr_s,
+                    b1,
+                    b2,
+                    one_m_b1,
+                    one_m_b2,
+                    eps,
+                    seed,
+                )
 
 
 @cute.jit

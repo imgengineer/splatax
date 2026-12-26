@@ -24,7 +24,7 @@ from ..densify._padding import resized, resized_gaussians
 from ..gaussians import Gaussians
 from ..nn import PPISP, BilateralGrid, PoseCorrection
 from ..optim._selective_adam import MomentStorage, moment_specs
-from ._config import TrainConfig
+from ._config import Storage, TrainConfig
 from ._pairs import PairBuffer, empty_record
 from ._pending import PendingUpdates, apply_updates
 
@@ -58,7 +58,7 @@ class TrainState(struct.PyTreeNode):
     Attributes:
         step: Number of steps so far.
         num_gaussians: Number of Gaussians.
-        params: Trained parameters, padded.
+        params: Trained parameters, padded, in the types of ``TrainConfig.storage``.
         exp_avg: First moments of Adam, padded.
         exp_avg_sq: Second moments of Adam, padded.
         pending: Gradients of the last steps that are missing in ``shN`` and its moments, see
@@ -100,7 +100,7 @@ class TrainState(struct.PyTreeNode):
 
     @property
     def gaussians(self) -> Gaussians:
-        """The trained Gaussians, in new arrays that later training steps leave alone."""
+        """The trained Gaussians, in new float32 arrays that later training steps leave alone."""
         device = array_device(self.params.means)
         return jax.tree.map(
             lambda x: jax.device_put(resized(np.asarray(x), self.num_gaussians), device),
@@ -161,9 +161,10 @@ def up_to_date(state: TrainState, *, donate: bool = False) -> TrainState:
 
 
 def rendered_gaussians(state: TrainState) -> Gaussians:
-    """The parameters without the rows of ``shN`` that ``shn_active_ratio`` leaves out."""
-    state = up_to_date(state)
-    params = state.params
+    """The float32 parameters without the rows of ``shN`` that ``shn_active_ratio`` leaves out."""
+    params = (state := up_to_date(state)).params
+    assert params.shN is not None
+    params = params.replace(shN=params.shN.astype(jnp.float32))
     if state.shn_threshold >= 0.0:
         assert state.exp_avg_sq.shN is not None
         active = state.exp_avg_sq.shN > jnp.float32(state.shn_threshold)
@@ -323,11 +324,9 @@ def create_state(
         )
     if gaussians.shN is None:
         gaussians = gaussians.replace(shN=np.zeros((n, 0, 3), dtype=np.float32))
-    params = jax.tree.map(lambda x: np.asarray(x, dtype=np.float32), gaussians)
-    moments = [
-        jax.tree.map(lambda s: np.zeros(s.shape, s.dtype), specs)
-        for specs in moment_shapes(params, config.shN_moments)
-    ]
+    specs, *moments = stored_shapes(gaussians, config.storage)
+    params = jax.tree.map(lambda x, s: np.asarray(x, dtype=s.dtype), gaussians, specs)
+    moments = jax.tree.map(lambda s: np.zeros(s.shape, s.dtype), moments)
     device = array_device(jnp.asarray(gaussians.means))
     capacity = first_capacity(config, n, 0, device)
     return place_state(
@@ -354,15 +353,24 @@ def create_state(
     )
 
 
-def moment_shapes(params: Gaussians, storage: MomentStorage) -> tuple[Gaussians, Gaussians]:
-    """Shapes and types of the first and the second moments of ``params``."""
-    specs = {
-        # The kernels expect plain moments of the empty array for degree 0.
-        name: moment_specs(x, storage if name == "shN" and x.size > 0 else "float32")
-        for name, x in vars(params).items()
+def stored_shapes(params: Gaussians, storage: Storage) -> tuple[Gaussians, Gaussians, Gaussians]:
+    """Shapes and types of the parameters and of their first and second moments."""
+    others: MomentStorage = "float32" if storage == "float32" else "bfloat16"
+    of_shN: dict[Storage, MomentStorage] = {
+        "compact_row": "bfloat16_row",
+        "rmsprop_row": "rmsprop_row",
     }
-    first, second = (Gaussians(**{name: s[i] for name, s in specs.items()}) for i in range(2))
-    return first, second
+    specs = {}
+    for name, x in vars(params).items():
+        spec = jax.ShapeDtypeStruct(x.shape, jnp.float32)
+        if name != "shN":
+            specs[name] = spec, *moment_specs(spec, others)
+            continue
+        dtype = jnp.float32 if storage == "float32" else jnp.float16
+        moments = moment_specs(spec, of_shN.get(storage, others))
+        specs[name] = jax.ShapeDtypeStruct(x.shape, dtype), *moments
+    first, second, third = (Gaussians(**{k: s[i] for k, s in specs.items()}) for i in range(3))
+    return first, second, third
 
 
 def place_state(state: TrainState, device: jax.Device) -> TrainState:

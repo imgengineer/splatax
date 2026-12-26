@@ -188,7 +188,7 @@ def test_optional_inputs_share_one_compiled_step(monkeypatch):
         pose_opt=True,
         post_processing="ppisp",
         depth_loss=True,
-        shN_moments="bfloat16",
+        storage="compact",
         tile_bwd_keep_ratio=0.75,
         tile_bwd_start_iter=1,
     )
@@ -452,8 +452,12 @@ def test_training_and_evaluation_hold_the_model_once(monkeypatch, strategy):
     camera = ColmapCamera(np.eye(4), 64.0, 64.0, 24.0, 20.0, 48, 40)
     frame = held_out_frame(camera, batch.target_rgb[0])
     evaluate(state, [frame], lpips_fn=recorded(lambda *_: jnp.float32(0.0)))
-    model = 3 * sum(x.nbytes for x in jax.tree.leaves(state.params))  # with both moments
-    assert len(live) >= 4 + 10 + 1 and max(live) < 1.2 * model, (live, model)
+    arrays = state.params, state.exp_avg, state.exp_avg_sq
+    model = sum(x.nbytes for x in jax.tree.leaves(arrays))
+    assert len(live) >= 4 + 10 + 1 and max(live[:-1]) < 1.2 * model, (live, model)
+    # The evaluation needs the coefficients as float32, and some images.
+    more = 4 * state.params.shN.size + 8 * batch.target_rgb.nbytes
+    assert live[-1] < model + more, (live, model, more)
 
 
 def test_train_and_evaluate_prints_some_losses(tmp_path: Path, capsys):
@@ -837,7 +841,7 @@ def test_checkpoint_directory_follows_the_umask(tmp_path: Path, umask: int):
 
 def test_options_that_need_the_pallas_backend_warn(monkeypatch):
     monkeypatch.setattr("splatax.train._state.use_pallas", lambda dtype: False)
-    config = TrainConfig(sh_degree=2, shN_moments="rmsprop_row", shn_active_ratio=0.5)
+    config = TrainConfig(sh_degree=2, storage="rmsprop_row", shn_active_ratio=0.5)
     with pytest.warns(UserWarning, match="shn_active_ratio"):
         create_state(small_scene(8)[0], config)
 

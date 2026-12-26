@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -37,7 +38,7 @@ _BACKENDS = [
     pytest.param("pallas", marks=pytest.mark.pallas),
     pytest.param("cute", marks=pytest.mark.cute),
 ]
-_STORAGES = ("float32", "bfloat16", "bfloat16_row", "rmsprop_row")
+_STORAGES = ("float32", "bfloat16", "bfloat16_row", "rmsprop_row")  # of the moments
 _ADAM = {"b1": 0.9, "b2": 0.999, "eps": 1e-15}
 
 
@@ -51,7 +52,14 @@ def _packed(is_visible: np.ndarray) -> jax.Array:
 
 
 def _inputs(
-    storage: str, n: int, steps: int, degree: int, *, cameras: int = 1, seed: int = 0
+    storage: str,
+    n: int,
+    steps: int,
+    degree: int,
+    *,
+    cameras: int = 1,
+    seed: int = 0,
+    dtype: Any = jnp.float32,
 ) -> tuple[dict, np.ndarray]:
     """Random arguments of ``merged_sh_adam``, and the bits as booleans ``(steps, cameras, n)``."""
     rng = np.random.default_rng(seed)
@@ -65,7 +73,7 @@ def _inputs(
     is_visible = rng.random((*slots, n)) < 0.4
     is_visible[..., 40:75] = False  # A whole block of the kernels
     return {
-        "shN": shN,
+        "shN": shN.astype(dtype),
         "exp_avg": normal(*m_spec.shape, scale=1e-3).astype(m_spec.dtype),
         "exp_avg_sq": (normal(*v_spec.shape, scale=1e-3) ** 2).astype(v_spec.dtype),
         "means": normal(n, 3),
@@ -146,9 +154,9 @@ def _kernel(backend: str):
 @pytest.mark.parametrize("backend", _BACKENDS)
 def test_kernels_match_the_reference(backend, storage, degree, cameras):
     """All rows, more steps than warps, and unused steps with bits of an earlier use."""
-    args, is_visible = _inputs(
-        storage, n=1003, steps=11, degree=degree, cameras=cameras, seed=degree
-    )
+    dtype = jnp.float32 if storage == "float32" else jnp.float16
+    options = {"cameras": cameras, "seed": degree, "dtype": dtype}
+    args, is_visible = _inputs(storage, n=1003, steps=11, degree=degree, **options)
     args["count"] = jnp.int32(9)
     degrees = np.minimum([1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4], degree)
     if degree == 2:
@@ -166,8 +174,8 @@ def test_kernels_match_the_reference(backend, storage, degree, cameras):
         for name, x, y in zip(("shN", "exp_avg", "exp_avg_sq"), got, expected, strict=True):
             assert x.shape == y.shape and x.dtype == y.dtype, name
             np.testing.assert_array_equal(x[~is_visible], args[name][~is_visible])
-            # A bfloat16 moment can round to the other neighbor.
-            tolerance = 8e-3 if x.dtype == jnp.bfloat16 else 2e-6
+            # A shorter number can round to the other neighbor.
+            tolerance = {jnp.dtype("bfloat16"): 8e-3, jnp.dtype("float16"): 1e-3}.get(x.dtype, 2e-6)
             x, y = (np.asarray(a, dtype=np.float32) for a in (x, y))
             assert np.abs(x - y).max(initial=0.0) <= tolerance * np.abs(y).max(initial=0.0), name
         if threshold is not None:
@@ -206,7 +214,7 @@ def test_waiting_updates_belong_to_the_model(tmp_path: Path):
         sh_degree=2,
         sh_degree_interval=5,
         shN_lr=0.01,
-        shN_moments="float32",
+        storage="float32",
         shN_update_every=4,
         bucket_min_size=64,
     )
@@ -248,9 +256,9 @@ def _states(config: TrainConfig) -> tuple[TrainState, TrainState]:
     gaussians, _ = small_scene(60, sh_degree=2)
     gaussians = gaussians.replace(shN=0.1 * jax.random.normal(jax.random.key(0), (60, 8, 3)))
     config = dataclasses.replace(config, sh_degree=2, means_lr=0.0, shN_lr=0.0, bucket_min_size=64)
-    if config.shN_moments == "bfloat16":
+    if config.storage == "compact":
         # The moments would be rounded more often if they do not wait.
-        config = dataclasses.replace(config, shN_moments="float32")
+        config = dataclasses.replace(config, storage="float32")
     single, merged = (
         create_state(gaussians, dataclasses.replace(config, shN_update_every=k)) for k in (1, 5)
     )
@@ -320,7 +328,7 @@ def test_threshold_includes_the_waiting_updates():
     """A new threshold for ``shn_active_ratio`` is a quantile of the second moments."""
     config = TrainConfig(
         sh_degree_interval=1,
-        shN_moments="rmsprop_row",
+        storage="rmsprop_row",
         shn_active_ratio=0.5,
         shn_active_start_iter=7,
     )

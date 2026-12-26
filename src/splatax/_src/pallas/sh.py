@@ -34,7 +34,7 @@ from ._sh_fwd_kernels import (
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(7, 30)),
+    nondiff_argnums=tuple(range(5, 23)),
 )
 @vary_outputs
 def _sh_dense_pallas_op(
@@ -43,8 +43,6 @@ def _sh_dense_pallas_op(
     c0_flat,
     cN_flat,
     msk_flat,
-    act_deg_flat,
-    v_gate_flat,
     B: int,
     C: int,
     N: int,
@@ -61,13 +59,8 @@ def _sh_dense_pallas_op(
     single_cam: bool,
     is_split: bool,
     clamp_rgb: bool,
-    skip_shN_grad: bool,
     compute_cam_grad: bool,
-    defer_bwd: bool,
-    visible_only: bool,
     inline_vm: bool,
-    has_act_deg: bool,
-    has_v_gate: bool,
 ):
     del (
         m_elems,
@@ -76,10 +69,7 @@ def _sh_dense_pallas_op(
         cN_elems,
         direct_coeff_store,
         single_cam,
-        skip_shN_grad,
         compute_cam_grad,
-        defer_bwd,
-        visible_only,
     )
     return _sh_dense_fwd_pallas(
         m_flat,
@@ -98,8 +88,6 @@ def _sh_dense_pallas_op(
         is_split=is_split,
         clamp_rgb=clamp_rgb,
         inline_vm=inline_vm,
-        active_deg_1d=act_deg_flat if (has_act_deg or has_v_gate) else None,
-        v_gate_1d=v_gate_flat if has_v_gate else None,
     )
 
 
@@ -109,8 +97,6 @@ def _sh_dense_pallas_fwd(
     c0_flat,
     cN_flat,
     msk_flat,
-    act_deg_flat,
-    v_gate_flat,
     B,
     C,
     N,
@@ -127,13 +113,8 @@ def _sh_dense_pallas_fwd(
     single_cam,
     is_split,
     clamp_rgb,
-    skip_shN_grad,
     compute_cam_grad,
-    defer_bwd,
-    visible_only,
     inline_vm,
-    has_act_deg,
-    has_v_gate,
 ):
     del (
         m_elems,
@@ -142,7 +123,6 @@ def _sh_dense_pallas_fwd(
         cN_elems,
         direct_coeff_store,
         single_cam,
-        skip_shN_grad,
         compute_cam_grad,
     )
     out = _sh_dense_fwd_pallas(
@@ -162,13 +142,7 @@ def _sh_dense_pallas_fwd(
         is_split=is_split,
         clamp_rgb=clamp_rgb,
         inline_vm=inline_vm,
-        active_deg_1d=act_deg_flat if (has_act_deg or has_v_gate) else None,
-        v_gate_1d=v_gate_flat if has_v_gate else None,
-        visible_only=visible_only,
     )
-    if defer_bwd:
-        z1 = jnp.zeros((1,), dtype=jnp.float32)
-        return out, (z1, z1, z1, z1, z1, z1)
     return out, (
         m_flat,
         oc_flat,
@@ -196,27 +170,11 @@ def _sh_dense_pallas_bwd(
     single_cam,
     is_split,
     clamp_rgb,
-    skip_shN_grad,
     compute_cam_grad,
-    defer_bwd,
-    visible_only,
     inline_vm,
-    has_act_deg,
-    has_v_gate,
     res,
     v_out,
 ):
-    del has_act_deg, has_v_gate, visible_only
-    if defer_bwd:
-        return (
-            jnp.broadcast_to(jnp.float32(0.0), (m_elems,)),
-            jnp.broadcast_to(jnp.float32(0.0), (max(B * C * 16, 1) if inline_vm else oc_elems,)),
-            v_out.astype(jnp.float32).reshape(-1),
-            jnp.broadcast_to(jnp.float32(0.0), (cN_elems,)),
-            None,
-            None,
-            None,
-        )
     m_flat, oc_flat, c0_flat, cN_flat, msk_flat, fwd_out = res
     gm, goc, gc0, gcN = _sh_dense_bwd_pallas(
         m_flat,
@@ -242,7 +200,6 @@ def _sh_dense_pallas_bwd(
         single_cam=single_cam,
         is_split=is_split,
         clamp_rgb=clamp_rgb,
-        skip_shN_grad=skip_shN_grad,
         compute_cam_grad=compute_cam_grad,
         inline_vm=inline_vm,
     )
@@ -260,10 +217,7 @@ def _sh_dense_pallas_bwd(
         goc_ret = g_vm.reshape(-1)
     else:
         goc_ret = goc
-    gcN_ret = (
-        jnp.broadcast_to(jnp.float32(0.0), cN_flat.shape) if (skip_shN_grad and is_split) else gcN
-    )
-    return gm, goc_ret, gc0, gcN_ret, None, None, None
+    return gm, goc_ret, gc0, gcN, None
 
 
 _sh_dense_pallas_op.defvjp(vma_fwd(_sh_dense_pallas_fwd), vma_bwd(_sh_dense_pallas_bwd))
@@ -278,13 +232,8 @@ def spherical_harmonics_pallas(
     viewmats_rs: Array | None = None,
     *,
     clamp_rgb: bool = False,
-    skip_shN_grad: bool = False,
     compute_cam_grad: bool = True,
-    defer_bwd: bool = False,
-    visible_only: bool = False,
     radii_mask: Array | None = None,
-    active_degree: Array | None = None,
-    shn_v_gate: tuple[Array, Array] | None = None,
 ) -> Array:
     """Pallas Mosaic GPU spherical harmonics (degrees 0..4, FP32/FP16/BF16)."""
     if not 0 <= degrees_to_use <= 4:
@@ -302,12 +251,10 @@ def spherical_harmonics_pallas(
         k_stride = int(sh0.shape[-2]) + int(shN.shape[-2])
         cdim = int(sh0.shape[-1])
         c_lead = sh0.shape[:-2]
-        c_dtype = sh0.dtype
     else:
         k_stride = int(coeffs.shape[-2])
         cdim = int(coeffs.shape[-1])
         c_lead = coeffs.shape[:-2]
-        c_dtype = coeffs.dtype
     if k_stride < num_bases:
         raise ValueError(
             f"coeffs needs at least {num_bases} bases for degree {degrees_to_use}, got {k_stride}"
@@ -374,45 +321,12 @@ def spherical_harmonics_pallas(
         cN_flat = jnp.zeros((1,), dtype=jnp.float32)
         c0_elems = max(int(c0_flat.size), 1)
         cN_elems = 1
-    if defer_bwd and not (
-        is_split
-        and c_dtype == jnp.float32
-        and n_cams == 1
-        and direct_coeff_store
-        and int(c0_flat.size) == B * n_cams * n_gauss * cdim
-    ):
-        raise ValueError("defer_bwd needs split float32 coefficients (sh0, shN) of a single camera")
-
-    if active_degree is not None and not defer_bwd:
-        raise ValueError("active_degree requires defer_bwd=True")
-    has_act_deg = active_degree is not None
-    has_v_gate = shn_v_gate is not None
-    if has_v_gate and not (defer_bwd and has_mask and is_split and B * n_cams == 1):
-        raise ValueError("shn_v_gate requires single-camera masked split SH with defer_bwd=True")
-    meta_deg: list[Array] = []
-    if active_degree is not None:
-        meta_deg.append(jnp.asarray(active_degree, dtype=jnp.int32).reshape(1))
-    if shn_v_gate is not None:
-        vg_arr, vg_thr = shn_v_gate
-        meta_deg.append(
-            jax.lax.bitcast_convert_type(
-                jnp.asarray(vg_thr, dtype=jnp.float32).reshape(1), jnp.int32
-            )
-        )
-        v_gate_arg = jnp.asarray(vg_arr, dtype=jnp.float32).reshape(-1)
-    else:
-        v_gate_arg = jnp.zeros((1,), dtype=jnp.float32)
-    act_deg_arg = (
-        jnp.concatenate(meta_deg, axis=0) if meta_deg else jnp.zeros((1,), dtype=jnp.int32)
-    )
     out_flat = _sh_dense_pallas_op(
         m_flat,
         oc_flat,
         c0_flat,
         cN_flat,
         mask_arg,
-        act_deg_arg,
-        v_gate_arg,
         B,
         n_cams,
         n_gauss,
@@ -429,13 +343,8 @@ def spherical_harmonics_pallas(
         n_cams == 1,
         is_split,
         clamp_rgb,
-        bool(skip_shN_grad and is_split),
         bool(compute_cam_grad),
-        bool(defer_bwd),
-        bool(visible_only and defer_bwd and use_rad_mask),
         inline_vm,
-        has_act_deg,
-        has_v_gate,
     )
     return out_flat.reshape(*out_batch_shape, cdim)
 
@@ -458,9 +367,6 @@ def _sh_dense_fwd_pallas(
     is_split: bool,
     clamp_rgb: bool,
     inline_vm: bool = False,
-    active_deg_1d: Array | None = None,
-    v_gate_1d: Array | None = None,
-    visible_only: bool = False,
 ) -> Array:
     if (
         deg >= 1
@@ -484,12 +390,7 @@ def _sh_dense_fwd_pallas(
             is_split=is_split,
             clamp_rgb=clamp_rgb,
             inline_vm=inline_vm,
-            active_deg_1d=active_deg_1d,
-            v_gate_1d=v_gate_1d,
-            visible_only=visible_only,
         )
-    if active_deg_1d is not None:
-        raise ValueError("active_degree requires the coalesced dense Pallas SH forward path")
     num_bases = (deg + 1) ** 2
     block = 128
     bc_total = B * C

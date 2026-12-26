@@ -287,9 +287,12 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
     def optimizer(params, grads, m, v, *, lrs, n_active, grad2d, count, radii_stat, **options):
         assert options["fuse_stats"] and options["need_radii_stat"] and options["is_bucketed"]
         assert (options["scales_act"] is None) == (options["opacities_act"] is None) != has_aux
-        params = tuple(p - lrs[i] * g for i, (p, g) in enumerate(zip(params, grads, strict=True)))
+        params = tuple(
+            p - lrs[i] * g.reshape(p.shape)
+            for i, (p, g) in enumerate(zip(params, grads, strict=True))
+        )
         color_grads, visible, slot = options["pending"]
-        pending = color_grads.at[slot].set(grads[4][:, 0]), visible.at[slot].set(3)
+        pending = color_grads.at[slot].set(grads[4]), visible.at[slot].set(3)
         radii_stat = radii_stat + options["inv_max_wh"]
         return params, m, v, grad2d + 1.0, count + n_active, radii_stat, pending
 
@@ -300,14 +303,14 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
         monkeypatch.setitem(sys.modules, f"splatax._src.pallas.{module}", kernels)
 
     def renderer(gaussians, cameras, config, *, means2d_perturbation, options):
-        assert options.defer_sh_grad and options.active_sh_degree is not None
+        assert options.color_carrier is not None and options.active_sh_degree is not None
         assert options.raw_activations != has_aux
         arrays = (
             gaussians.means,
             gaussians.scales,
             gaussians.quats,
             gaussians.opacities,
-            gaussians.sh0,
+            options.color_carrier,
         )
         total = sum(w * jnp.sum(x) for w, x in zip(weights.values(), arrays, strict=True))
         return Rendered(
@@ -479,7 +482,6 @@ def test_training_step_with_other_sensors(kind):
 @pytest.mark.skipif(not _has_cuda_sm90(), reason="Requires sm_90+ CUDA GPU for Pallas Mosaic GPU")
 def test_pallas_conics_and_active_degree(monkeypatch):
     from splatax._src.pallas._conics import conics_from_3dgut_pinhole_pallas
-    from splatax._src.pallas.sh import spherical_harmonics_pallas
 
     monkeypatch.setenv("SPLATAX_BACKEND", "pallas")
 
@@ -525,18 +527,6 @@ def test_pallas_conics_and_active_degree(monkeypatch):
     opa = jnp.broadcast_to(jnp.array([0.8, 0.8, 1.4, 0.8], jnp.float32), (2, 2, 4))
     um, uc = conics_from_3dgut_pinhole_pallas(means, quats, scales, vm, Ks, m2d, rad, opa)
     assert um.shape == (2, 2, 4, 2) and uc.shape == (2, 2, 4, 3)
-
-    # active_degree validation requires defer_bwd=True.
-    with pytest.raises(ValueError, match="defer_bwd=True"):
-        spherical_harmonics_pallas(
-            1,
-            means[0],
-            vm[0, :1],
-            (jnp.zeros((4, 1, 3)), jnp.zeros((4, 3, 3))),
-            radii_mask=rad[0, :1],
-            active_degree=jnp.int32(0),
-            defer_bwd=False,
-        )
 
 
 @pytest.mark.gpu

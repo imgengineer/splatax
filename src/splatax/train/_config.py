@@ -13,10 +13,10 @@ import numpy as np
 
 from ..data._loading import DEFAULT_NUM_WORKERS
 from ..densify import DefaultStrategy, MCMCStrategy
-from ..optim._selective_adam import MomentStorage
 from ..rendering._config import DepthMode, RenderMethod
 
 PostProcessing = Literal["none", "bilateral_grid", "ppisp"]
+Storage = Literal["compact", "float32", "compact_row", "rmsprop_row"]
 
 #: Decay rates of the two Adam moments, and what is added to the root of the second one.
 B1, B2, EPS = 0.9, 0.999, 1e-15
@@ -88,18 +88,21 @@ class TrainConfig:
         quats_lr: Learning rate of the quaternions.
         sh0_lr: Learning rate of the SH coefficients of degree 0.
         shN_lr: Learning rate of the SH coefficients of higher degrees, ``shN``.
-        shN_moments: Storage of the Adam moments of ``shN``: ``"bfloat16"``, ``"float32"``,
-            ``"bfloat16_row"`` (bfloat16 first moments and one second moment per Gaussian) or
-            ``"rmsprop_row"`` (only the second moment per Gaussian).
+        storage: Types of the arrays between two steps. The steps compute with float32.
+            ``"compact"`` keeps ``shN`` as float16 and the Adam moments as bfloat16. Values that
+            change little in a step are rounded up or down at random, so that they do not stop.
+            ``"float32"`` rounds nothing and takes 1.9 times the memory for degree 3. The other two
+            are more compact: ``"compact_row"`` has one second moment of ``shN`` per Gaussian, and
+            ``"rmsprop_row"`` no first moments of ``shN`` in addition.
         shN_update_every: Number of steps after which the GPU back ends update ``shN``, from 1 to
             32. They then apply the updates of all these steps in one pass over the memory, which
             is much faster. The images in between show coefficients that are up to this number of
             steps old. The gradients that wait take 6 bytes per Gaussian and image. With ``C``
             images per step, the number of steps is therefore ``shN_update_every // C``, at least 1.
         shn_active_ratio: Fraction of the Gaussians whose ``shN`` is rendered and trained: those
-            with the largest second moments. Values below 1 require ``"bfloat16_row"`` or
-            ``"rmsprop_row"`` moments and have an effect only on the Pallas backend with one
-            camera per step.
+            with the largest second moments. Values below 1 require the storage ``"compact_row"``
+            or ``"rmsprop_row"`` and have an effect only on the Pallas backend with one camera per
+            step.
         shn_active_start_iter: First step with this selection.
         shn_active_update_every: Steps between two updates of its threshold.
         resolution_schedule: Pairs ``(until_step, factor)``. The images are downsampled by the
@@ -144,7 +147,7 @@ class TrainConfig:
         antialiased: Whether to use the antialiasing of Mip-Splatting. ``"3dgs"`` only.
         tile_size: Side length of the screen tiles in pixels.
         seed: Seed of the image order in :func:`train_and_evaluate` and of the random numbers of
-            the strategy, the tile sampling and the rounding of bfloat16 second moments.
+            the strategy, the tile sampling and the rounding of ``storage``.
         deterministic: Whether to use bitwise-reproducible gradients. ``"3dgs"`` only, see
             :class:`~splatax.RenderConfig`.
         use_bucketing: Whether to pad the arrays to a capacity (see
@@ -178,7 +181,7 @@ class TrainConfig:
     quats_lr: float = 1e-3
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
-    shN_moments: MomentStorage = "bfloat16"
+    storage: Storage = "compact"
     shN_update_every: int = 10
     shn_active_ratio: float = 1.0
     shn_active_start_iter: int = 15_000
@@ -230,7 +233,7 @@ class TrainConfig:
 
         choices: dict[str, tuple[Any, ...]] = {
             "method": get_args(RenderMethod),
-            "shN_moments": get_args(MomentStorage),
+            "storage": get_args(Storage),
             "normal_loss_depth": get_args(DepthMode),
             "post_processing": get_args(PostProcessing),
             "sh_degree": (0, 1, 2, 3, 4),
@@ -253,10 +256,8 @@ class TrainConfig:
         for name in ("shn_active_ratio", "tile_bwd_keep_ratio"):
             if not 0.0 < getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} must be in (0, 1], got {getattr(self, name)}")
-        if self.shn_active_ratio < 1.0 and self.shN_moments not in ("bfloat16_row", "rmsprop_row"):
-            raise ValueError(
-                "shn_active_ratio < 1 requires shN_moments='bfloat16_row' or 'rmsprop_row'"
-            )
+        if self.shn_active_ratio < 1.0 and self.storage not in ("compact_row", "rmsprop_row"):
+            raise ValueError("shn_active_ratio < 1 requires storage='compact_row' or 'rmsprop_row'")
         if self.normal_loss_depth == "accumulated" and self.depth_loss:
             raise ValueError("depth_loss=True requires normal_loss_depth='expected'")
         if self.antialiased and self.method != "3dgs":
@@ -295,7 +296,7 @@ def learning_rates(config: TrainConfig, means_lr: float, step: int) -> np.ndarra
     if config.adam_bias_correction:
         second = math.sqrt(1.0 - B2 ** (step + 1))
         first = [1.0 - B1 ** (step + 1)] * len(rates)
-        if config.shN_moments == "rmsprop_row" and config.sh_degree > 0:
+        if config.storage == "rmsprop_row":
             first[-1] = 1.0  # There are no first moments.
         rates = [rate * (second / f) for rate, f in zip(rates, first, strict=True)]
     return np.asarray(rates, dtype=np.float32)

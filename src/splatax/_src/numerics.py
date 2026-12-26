@@ -131,22 +131,36 @@ def _safe_normalize_bwd(res, g: Array):
 safe_normalize.defvjp(_safe_normalize_fwd, _safe_normalize_bwd)
 
 
-def _f32_to_bf16_sr(val: Array, seed: Array) -> Array:
-    """Unbiased stochastic rounding from ``float32`` to ``bfloat16`` matching the Pallas fmix32 hash."""
-    flat = val.astype(jnp.float32).reshape(-1)
-    idx = jnp.arange(flat.size, dtype=jnp.uint32)
-    h = idx ^ (jnp.asarray(seed, dtype=jnp.uint32) * jnp.uint32(0x9E3779B9))
+def _random_bits(n: int, seed: Array) -> Array:
+    """A uint32 for each of ``n`` elements, from the hash (fmix32) that the kernels use as well."""
+    h = jnp.arange(n, dtype=jnp.uint32) ^ (seed.astype(jnp.uint32) * jnp.uint32(0x9E3779B9))
     h = h ^ (h >> jnp.uint32(16))
     h = h * jnp.uint32(0x85EBCA6B)
     h = h ^ (h >> jnp.uint32(13))
     h = h * jnp.uint32(0xC2B2AE35)
-    h = h ^ (h >> jnp.uint32(16))
-    rand16 = h & jnp.uint32(0xFFFF)
+    return h ^ (h >> jnp.uint32(16))
+
+
+def _f32_to_bf16_sr(val: Array, seed: Array) -> Array:
+    """Round float32 to one of the two nearest bfloat16 values at random, without a bias."""
+    flat = val.astype(jnp.float32).reshape(-1)
     bits = jax.lax.bitcast_convert_type(flat, jnp.uint32)
     safe = (bits & jnp.uint32(0x7FFFFFFF)) < jnp.uint32(0x7F7F0000)
-    rounded = jnp.where(safe, bits + rand16, bits)
+    random = _random_bits(flat.size, jnp.asarray(seed)) & jnp.uint32(0xFFFF)
+    rounded = jnp.where(safe, bits + random, bits)
     hi16 = (rounded >> jnp.uint32(16)).astype(jnp.uint16)
     return jax.lax.bitcast_convert_type(hi16, jnp.bfloat16).reshape(val.shape)
+
+
+def _f32_to_f16_sr(val: Array, seed: Array) -> Array:
+    """Round float32 to one of the two nearest float16 values at random, without a bias."""
+    flat = val.astype(jnp.float32).reshape(-1)
+    bits = jax.lax.bitcast_convert_type(flat, jnp.uint32)
+    safe = (bits & jnp.uint32(0x7FFFFFFF)) < jnp.uint32(0x477FE000)  # the largest float16
+    # Other bits than those for a bfloat16 with the same seed.
+    random = _random_bits(flat.size, jnp.asarray(seed)) >> jnp.uint32(19)
+    rounded = jnp.where(safe, (bits + random) & jnp.uint32(0xFFFFE000), bits)
+    return jax.lax.bitcast_convert_type(rounded, jnp.float32).astype(jnp.float16).reshape(val.shape)
 
 
 def _horner(coeffs: Array, x: Array) -> Array:

@@ -31,13 +31,8 @@ def spherical_harmonics(
     viewmats_rs: Array | None = None,
     *,
     clamp_rgb: bool = False,
-    _skip_shN_grad: bool = False,
     _compute_cam_grad: bool = True,
-    _defer_bwd: bool = False,
-    _visible_only: bool = False,
     _radii_mask: Array | None = None,
-    _active_sh_degree: Array | None = None,
-    _shn_v_gate: tuple[Array, Array] | None = None,
 ) -> Array:
     """Evaluate spherical harmonics (SH) colors for every camera and Gaussian.
 
@@ -60,22 +55,10 @@ def spherical_harmonics(
             exposure, ``(..., C, 4, 4)``; when given, the camera center is the mean of the
             centers of ``viewmats`` and ``viewmats_rs``.
         clamp_rgb: When ``True``, add ``0.5`` to the result and clamp it below at zero.
-        _skip_shN_grad: Internal. When ``True`` and ``coeffs`` is a ``(sh0, shN)`` tuple, the
-            Pallas and CuTe backends return a zero gradient for ``shN``; the pure JAX backend
-            ignores it.
         _compute_cam_grad: Internal. When ``False``, no gradient is propagated to ``viewmats``
             or ``viewmats_rs``.
-        _defer_bwd: Internal. When ``True``, the gradient of ``sh0`` is the incoming cotangent
-            of the result and all other gradients are zero, so that the caller can perform the
-            SH backward pass itself. Only the Pallas and CuTe backends implement it, for split
-            ``float32`` coefficients of a single camera; otherwise ``ValueError`` is raised.
-        _visible_only: Internal. During differentiation let the Pallas trainer leave culled
-            SH rows unwritten when rasterization and the deferred backward ignore them.
         _radii_mask: Internal. Optional ``int32`` projected radii ``(..., C, N, 2)`` consumed
             directly by the Pallas SH kernel to avoid materializing a boolean mask buffer.
-        _active_sh_degree: Internal. Optional runtime ``int32`` scalar masking SH bases above the
-            given degree on the deferred-backward coalesced Pallas forward path so progressive SH
-            warmup reuses a single compiled step.
 
     Returns:
         The evaluated colors, ``(..., C, N, D)``.
@@ -115,13 +98,8 @@ def spherical_harmonics(
             masks=masks,
             viewmats_rs=viewmats_rs,
             clamp_rgb=clamp_rgb,
-            skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
-            defer_bwd=_defer_bwd,
-            visible_only=_visible_only,
             radii_mask=_radii_mask,
-            active_degree=_active_sh_degree,
-            shn_v_gate=_shn_v_gate,
         )
     if use_cute(means.dtype) and sh_supported:
         from ..cute.sh import spherical_harmonics_cute
@@ -134,14 +112,9 @@ def spherical_harmonics(
             masks=masks,
             viewmats_rs=viewmats_rs,
             clamp_rgb=clamp_rgb,
-            skip_shN_grad=_skip_shN_grad,
             compute_cam_grad=_compute_cam_grad,
-            defer_bwd=_defer_bwd,
-            visible_only=_visible_only,
             radii_mask=_radii_mask,
         )
-    if _defer_bwd:
-        raise ValueError("_defer_bwd is only implemented by the CuTe and Pallas backends")
     coeffs_flat = jnp.concatenate(parts, axis=-2) if len(parts) == 2 else parts[0]
     vm_fb = viewmats if _compute_cam_grad else jax.lax.stop_gradient(viewmats)
     vm_rs_fb = (

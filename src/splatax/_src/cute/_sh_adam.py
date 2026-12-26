@@ -17,16 +17,9 @@ from cutlass.memory import SmemAllocator
 from jax import Array
 
 from ._adam_common import _compute_sh_bases_from_unit_dir, _has
-from ._common import _ld_global_bf16, _st_global_bf16, _st_global_bf16_sr
+from ._common import _load_as_f32, _store_f32
 
 _WAVES = 3  # Elements that a thread loads before it waits for the first of them.
-
-
-@cute.jit
-def _load(x: cute.Tensor, i, is_bf16: cutlass.Constexpr) -> cute.Float32:
-    if cutlass.const_expr(is_bf16):
-        return _ld_global_bf16(x.iterator + i)
-    return x[i]
 
 
 @cute.jit
@@ -87,8 +80,6 @@ def _merged_sh_adam_kernel(
     has_m: cutlass.Constexpr,
     has_row_v: cutlass.Constexpr,
     has_threshold: cutlass.Constexpr,
-    is_m_bf16: cutlass.Constexpr,
-    is_v_bf16: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     block, _, _ = cute.arch.block_idx()
@@ -161,7 +152,7 @@ def _merged_sh_adam_kernel(
                     s_bases[cell * stride + j - 1] = basis
                     bases_2 = bases_2 + basis * basis
                 for c in cutlass.range_constexpr(3):
-                    color = _ld_global_bf16(color_grads.iterator + (camera * n * 3 + xyz + c))
+                    color = _load_as_f32(color_grads, camera * n * 3 + xyz + c)
                     s_colors[cell * 3 + c] = color
                     colors_2 = colors_2 + color * color
                 if cutlass.const_expr(has_row_v and not has_pairs):
@@ -223,11 +214,11 @@ def _merged_sh_adam_kernel(
                 old_v[w] = zero
                 if is_mine[w]:
                     at = first_row * width + e
-                    old_p[w] = params[at]
+                    old_p[w] = _load_as_f32(params, at)
                     if cutlass.const_expr(has_m):
-                        old_m[w] = _load(exp_avg, at, is_m_bf16)
+                        old_m[w] = _load_as_f32(exp_avg, at)
                     if cutlass.const_expr(not has_row_v):
-                        old_v[w] = _load(exp_avg_sq, at, is_v_bf16)
+                        old_v[w] = _load_as_f32(exp_avg_sq, at)
             for w in cutlass.range_constexpr(waves):
                 if is_mine[w]:
                     e = tid + (start + w) * 256
@@ -267,19 +258,13 @@ def _merged_sh_adam_kernel(
                                 p = p - scale * m
                             else:
                                 p = p - scale * g
-                    params[at] = p
+                    # Rounding to the nearest value would undo small updates, such as the decay of
+                    # the second moments. The first moments change more.
+                    _store_f32(params, at, p, rounding_seed[0], True)
                     if cutlass.const_expr(has_m):
-                        if cutlass.const_expr(is_m_bf16):
-                            _st_global_bf16(exp_avg.iterator + at, m)
-                        else:
-                            exp_avg[at] = m
+                        _store_f32(exp_avg, at, m, rounding_seed[0], False)
                     if cutlass.const_expr(not has_row_v):
-                        if cutlass.const_expr(is_v_bf16):
-                            # Rounding to the nearest value would stop the decay of the second
-                            # moments, which changes them by less than half of a step.
-                            _st_global_bf16_sr(exp_avg_sq.iterator + at, v, at, rounding_seed[0])
-                        else:
-                            exp_avg_sq[at] = v
+                        _store_f32(exp_avg_sq, at, v, rounding_seed[0], True)
 
 
 @cute.jit
@@ -310,8 +295,6 @@ def launch_merged_sh_adam(
     has_m: cutlass.Constexpr,
     has_row_v: cutlass.Constexpr,
     has_threshold: cutlass.Constexpr,
-    is_m_bf16: cutlass.Constexpr,
-    is_v_bf16: cutlass.Constexpr,
 ):
     _merged_sh_adam_kernel(
         params,
@@ -338,8 +321,6 @@ def launch_merged_sh_adam(
         has_m,
         has_row_v,
         has_threshold,
-        is_m_bf16,
-        is_v_bf16,
     ).launch(grid=[(n + 31) // 32, 1, 1], block=[256, 1, 1], stream=stream)
 
 
@@ -398,8 +379,6 @@ def merged_sh_adam_cute(
         has_m=exp_avg.size > 0,
         has_row_v=exp_avg_sq.size != shN.size,
         has_threshold=threshold is not None,
-        is_m_bf16=exp_avg.dtype == jnp.bfloat16,
-        is_v_bf16=exp_avg_sq.dtype == jnp.bfloat16,
     )
     outputs = call(
         *(x.reshape(-1) if x.size > 0 else jnp.zeros(1, dtype=x.dtype) for x in old),

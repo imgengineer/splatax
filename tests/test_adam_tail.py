@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from splatax._src.constants import SH_C0
+from splatax._src.numerics import _f32_to_bf16_sr
 
 _N, _NUM_GAUSSIANS, _K, _SLOT = 200, 145, 3, 1
 _ADAM = {"b1": 0.9, "b2": 0.999, "eps": 1e-15}
@@ -91,6 +92,7 @@ _CASES = {
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("is_compact", [False, True], ids=["float32", "bfloat16"])
 @pytest.mark.parametrize("case", _CASES)
 @pytest.mark.parametrize(
     "backend",
@@ -99,7 +101,7 @@ _CASES = {
         pytest.param("cute", marks=pytest.mark.cute),
     ],
 )
-def test_kernels_match_the_reference(backend, case):
+def test_kernels_match_the_reference(backend, case, is_compact):
     """Rows of padding, Gaussians that are not visible, and a block of 32 rows without any."""
     options = {"is_bucketed": True, "fuse_stats": True, **_CASES[case]}
     rng = np.random.default_rng(len(case))
@@ -110,6 +112,11 @@ def test_kernels_match_the_reference(backend, case):
 
     params, grads, exp_avgs = ([normal(s, x) for s in shapes] for x in (1.0, 0.1, 0.05))
     exp_avg_sqs = [normal(s, 0.1) ** 2 for s in shapes]
+    if is_compact:
+        exp_avgs, exp_avg_sqs = (
+            [np.asarray(jnp.asarray(x, jnp.bfloat16)) for x in moments]
+            for moments in (exp_avgs, exp_avg_sqs)
+        )
     radii = rng.integers(0, 5, size=(_N, 2)).astype(np.int32)
     radii[32:64] = 0
     args = {
@@ -139,8 +146,8 @@ def test_kernels_match_the_reference(backend, case):
     words = _bits(is_active & np.all(radii > 0, axis=-1)) if args.pop("vis_words", False) else None
     pending = None
     if args.pop("pending", False):
-        old_grads = jnp.asarray(normal((_K, _N, 3)), jnp.bfloat16)
-        old_bits = rng.integers(-(2**31), 2**31, size=(_K, -(-_N // 32))).astype(np.int32)
+        old_grads = jnp.asarray(normal((_K, 1, _N, 3)), jnp.bfloat16)
+        old_bits = rng.integers(-(2**31), 2**31, size=(_K, 1, -(-_N // 32))).astype(np.int32)
         pending = (old_grads, jnp.asarray(old_bits), jnp.int32(_SLOT))
 
     groups = (params, grads, exp_avgs, exp_avg_sqs)
@@ -150,21 +157,33 @@ def test_kernels_match_the_reference(backend, case):
         **{k: jnp.asarray(x) if isinstance(x, np.ndarray) else x for k, x in args.items()},
         vis_words=None if words is None else jnp.asarray(words),
         pending=pending,
+        rounding_seed=jnp.int32(7),
     )
     assert 0.2 < is_visible.mean() < 0.8
     old = (params, exp_avgs, exp_avg_sqs, args["grad2d"], args["count"], args["radii_stat"])
-    for x, y, before in zip(*map(jax.tree.leaves, (got[:6], expected, old)), strict=True):
-        np.testing.assert_allclose(x, y, rtol=2e-5, atol=1e-6)
-        np.testing.assert_array_equal(x[~is_active], before[~is_active])
+    for i, group in enumerate(zip(got[:6], expected, old, strict=True)):
+        for x, y, before in zip(*map(jax.tree.leaves, group), strict=True):
+            assert x.dtype == before.dtype
+            np.testing.assert_array_equal(x[~is_active], before[~is_active])
+            if x.dtype == jnp.bfloat16:
+                # The kernels round as JAX, unless their results are close to the next step.
+                want = jnp.asarray(y, jnp.float32)
+                want = want.astype(x.dtype) if i == 1 else _f32_to_bf16_sr(want, jnp.int32(7))
+                assert np.mean(x == want) > 0.97
+                x, y = x.astype(np.float32), want.astype(np.float32)
+                np.testing.assert_allclose(x, y, rtol=2**-7)
+            else:
+                np.testing.assert_allclose(x, y, rtol=2e-5, atol=1e-6)
     if pending is None:
         assert got[6] is None
         return
     new_grads, new_bits = got[6]
-    np.testing.assert_array_equal(new_bits[_SLOT], _bits(is_visible))
+    np.testing.assert_array_equal(new_bits[_SLOT, 0], _bits(is_visible))
     np.testing.assert_allclose(
-        new_grads[_SLOT, is_visible].astype(np.float32), color_grads[is_visible, 0], rtol=2**-8
+        new_grads[_SLOT, 0, is_visible].astype(np.float32), color_grads[is_visible, 0], rtol=2**-8
     )
     others = np.arange(_K) != _SLOT
     np.testing.assert_array_equal(new_bits[others], old_bits[others])
     np.testing.assert_array_equal(new_grads[others], old_grads[others])
-    np.testing.assert_array_equal(new_grads[_SLOT, ~is_visible], old_grads[_SLOT, ~is_visible])
+    unseen = _SLOT, 0, ~is_visible
+    np.testing.assert_array_equal(new_grads[unseen], old_grads[unseen])
