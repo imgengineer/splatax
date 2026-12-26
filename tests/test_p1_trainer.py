@@ -15,6 +15,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import grain
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -516,6 +517,8 @@ def test_training_images(tmp_path: Path):
     # Every pass over the frames has another order.
     assert len(order) == 17 and sorted(order[:7]) == sorted(order[7:14]) == list(range(7))
     assert order[:7] != order[7:14]
+    sampler = grain.samplers.IndexSampler(num_records=7, shuffle=True, seed=123)
+    assert order == [sampler[i].record_key for i in range(17)]
     for index, image in expected:
         assert type(index) is int and image.dtype == np.uint8
         np.testing.assert_array_equal(image, frames[index].load_rgb()[None])

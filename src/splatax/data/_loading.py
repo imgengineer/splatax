@@ -694,7 +694,7 @@ def training_images(
     Args:
         frames: Images to train on.
         steps: Number of steps of the training.
-        seed: Seed of the order.
+        seed: Seed of the order, which is that of ``grain.samplers.IndexSampler``.
         start_step: First step, to resume a training. Its image is the one it would have been.
         shuffle: Whether each pass over the frames has another random order.
         cache_images: Whether to keep the decoded images in the memory of the host, so that each
@@ -706,7 +706,9 @@ def training_images(
     """
     if not frames:
         raise ValueError("frames must be non-empty")
-    order = _frame_order(len(frames), steps, seed=seed, shuffle=shuffle)[start_step:].tolist()
+    sampler, num_images, shard_options = build_index_sampler(
+        len(frames), steps=steps, start_step=start_step, shuffle=shuffle, seed=seed
+    )
     pinned, on_device = pinned_host_sharding(device)
     if resolve_cache_images(cache_images, estimate_frames_cache_bytes(frames)):
 
@@ -715,7 +717,11 @@ def training_images(
             return image if pinned is None else jax.device_put(image, pinned)
 
         pool = ThreadPoolExecutor(_NUM_THREADS * max(num_workers, 1), "splatax-images")
-        loaded = {index: pool.submit(load, index) for index in dict.fromkeys(order)}
+        # After the rest of a pass, the next one uses every frame.
+        num_first = min(num_images, -start_step % len(frames) + len(frames))
+        first = dict.fromkeys(sampler[i].record_key for i in range(num_first))
+        loaded = {index: pool.submit(load, index) for index in first}
+        order = (sampler[i].record_key for i in range(num_images))
         try:
             yield _copied_early(((index, loaded[index].result()) for index in order), on_device)
         finally:
@@ -724,10 +730,10 @@ def training_images(
     loader = iter(
         grain.DataLoader(
             data_source=_FrameRgbDataSource(frames),
-            sampler=_FixedOrder(order),
-            worker_count=min(max(num_workers, 0), len(order)),
+            sampler=sampler,
+            worker_count=min(max(num_workers, 0), num_images),
             worker_buffer_size=4,
-            shard_options=grain.sharding.NoSharding(),
+            shard_options=shard_options,
             read_options=grain.ReadOptions(num_threads=_NUM_THREADS, prefetch_buffer_size=12),
         )
     )
@@ -736,27 +742,6 @@ def training_images(
         yield _copied_early(((index, image[None]) for index, image in loader), on_device)
     finally:
         close_dataloader_iterator(loader)
-
-
-def _frame_order(num_frames: int, steps: int, *, seed: int, shuffle: bool) -> np.ndarray:
-    """Frame of each step. The first steps do not depend on ``steps``."""
-    order = np.tile(np.arange(num_frames), (-(-steps // num_frames), 1))
-    if shuffle:
-        order = np.random.default_rng(seed).permuted(order, axis=1)
-    return order.reshape(-1)[:steps]
-
-
-class _FixedOrder:
-    """Sampler that makes a Grain ``DataLoader`` read the frames in this order."""
-
-    def __init__(self, order: list[int]) -> None:
-        self._order = order
-
-    def __len__(self) -> int:
-        return len(self._order)
-
-    def __getitem__(self, index: int) -> grain.RecordMetadata:
-        return grain.RecordMetadata(index=index, record_key=self._order[index])
 
 
 def _copied_early(
