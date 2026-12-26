@@ -766,7 +766,6 @@ def test_checkpoint_of_other_settings_is_rejected(tmp_path: Path):
     state, _ = train_step(create_state(gaussians, config), batch)
     for name, options, message in (
         ("mcmc", {"strategy": MCMCStrategy()}, "strategy 'mcmc', not 'default'"),
-        ("moments", {"shN_moments": "bfloat16_row"}, "optimizer moments of the checkpoint"),
         ("corrections", {"pose_opt": True}, "corrections"),
         ("normalize", {"normalize": True}, "normalize=True"),
     ):
@@ -807,6 +806,41 @@ def test_checkpoint_restores_every_array(tmp_path: Path, shN_moments):
     for name, x in want.items():
         assert got[name].dtype == x.dtype, name
         np.testing.assert_array_equal(got[name], x, err_msg=name)
+
+
+@pytest.mark.parametrize("after", ["float32", "bfloat16", "bfloat16_row", "rmsprop_row"])
+@pytest.mark.parametrize("before", ["float32", "bfloat16_row", "rmsprop_row"])
+def test_checkpoint_converts_the_moments(tmp_path: Path, before, after):
+    gaussians, batch = small_scene(12)
+    # Two steps with degree 1 and none with degree 2.
+    config = TrainConfig(sh_degree=2, sh_degree_interval=1, shN_moments=before)
+    state, _ = run_steps(create_state(gaussians, config), batch, (0, 1, 1))
+    assert state.step == 2
+    other = create_state(gaussians, dataclasses.replace(config, shN_moments=after))
+    resumed = load_checkpoint(save_checkpoint(tmp_path / "ckpt", state), other)
+    old, new = (
+        [
+            np.asarray(state_arrays(s)[f"{name}.shN"], np.float32)
+            for name in ("exp_avg", "exp_avg_sq")
+        ]
+        for s in (state, resumed)
+    )
+    if after == "rmsprop_row":
+        assert new[0].size == 0
+    elif before == "rmsprop_row":
+        assert new[0].shape == gaussians.shN.shape and not np.any(new[0])
+    else:
+        np.testing.assert_allclose(new[0], old[0], rtol=4e-3)
+    want = old[1]
+    if after.endswith("_row") and before == "float32":
+        assert np.any(want[:, :3]) and not np.any(want[:, 3:])
+        want = want[:, :3].mean(axis=(1, 2), keepdims=True)
+    np.testing.assert_allclose(new[1], np.broadcast_to(want, new[1].shape), rtol=4e-3)
+    assert [x.dtype for x in (resumed.exp_avg.shN, resumed.exp_avg_sq.shN)] == [
+        x.dtype for x in (other.exp_avg.shN, other.exp_avg_sq.shN)
+    ]
+    _, metrics = train_step(resumed, batch)
+    assert jnp.isfinite(metrics.loss)
 
 
 def test_checkpoint_loads_without_the_device_that_saved_it(tmp_path: Path):

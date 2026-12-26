@@ -20,7 +20,7 @@ import orbax.checkpoint as ocp
 
 from ..densify import DefaultStrategy
 from ..densify._padding import resized
-from ._config import TrainConfig
+from ._config import TrainConfig, current_sh_degree
 from ._pairs import PairBuffer, empty_record
 from ._pending import PendingUpdates
 from ._state import (
@@ -128,7 +128,8 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
         path: Directory of the checkpoint.
         state: State of :func:`create_state` for this training. The result has its settings, which
             may differ from the saved ones, except for those that decide which arrays there are.
-            Its arrays only tell the expected shapes and the device.
+            Moments in another storage (``TrainConfig.shN_moments``) are converted. Its arrays only
+            tell the expected shapes and the device.
 
     Returns:
         The saved state, including the size of the scene.
@@ -171,6 +172,8 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
             name: saved[name] if name in saved and x.size > 0 else np.zeros(x.shape, x.dtype)
             for name, x in expected.items()
         }
+        sh_degree = current_sh_degree(config, file["step"])
+        saved["shN"] = _stored_as(saved["shN"], expected["shN"], sh_degree)
         _check_arrays("optimizer moments", saved, expected)
         moments.append(from_dict(saved))
 
@@ -217,6 +220,23 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
         ),
         device,
     )
+
+
+def _stored_as(x: np.ndarray, spec: jax.ShapeDtypeStruct, sh_degree: int) -> np.ndarray:
+    """Moments of ``shN`` in the storage of ``spec``, see ``TrainConfig.shN_moments``.
+
+    The coefficients above ``sh_degree`` had no gradients so far.
+    """
+    if (x.shape, x.dtype) == (spec.shape, spec.dtype):
+        return x
+    if x.size == 0 or spec.size == 0:  # first moments of "rmsprop_row"
+        return np.zeros(spec.shape, spec.dtype)
+    x = x.astype(np.float32)
+    if spec.shape[1:] == (1, 1):
+        x = x[:, : max((sh_degree + 1) ** 2 - 1, 1)].mean(axis=(1, 2), keepdims=True)
+    elif x.shape[1:] == (1, 1):
+        x = np.broadcast_to(x, spec.shape)
+    return x.astype(spec.dtype)
 
 
 def _strategy_name(state: TrainState) -> str:
