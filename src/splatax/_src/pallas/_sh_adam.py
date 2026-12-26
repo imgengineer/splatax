@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 
 import jax
@@ -54,15 +55,18 @@ def merged_sh_adam_pallas(
     A block updates 32 rows. It first prepares the two factors of each gradient, a basis function
     and the gradient of a color, and then loads and stores every coefficient and its moments once.
     """
-    k, n = color_grads.shape[:2]
+    num_steps, num_cameras, n = color_grads.shape[:3]
+    k = num_steps * num_cameras
     bands = shN.shape[1]
     width = 3 * bands
     max_degree = math.isqrt(bands + 1) - 1
     stride = bands | 1  # With an odd stride, the rows start in different banks of the memory.
-    num_words = visible.shape[1]
+    num_words = visible.shape[-1]
     num_waves = cdiv(_ROWS * width, _THREADS)
     has_m, has_row_v = exp_avg.size > 0, exp_avg_sq.size != shN.size
     has_threshold = threshold is not None
+    # The mean squared gradient of a row then needs the products of all pairs of its cameras.
+    has_pairs = has_row_v and num_cameras > 1
     _check_i32_offsets(color_grads.size, shN.size)
 
     state = [shN, exp_avg, exp_avg_sq] if has_m else [shN, exp_avg_sq]
@@ -120,9 +124,14 @@ def merged_sh_adam_pallas(
             def updated_v(v: ir.Value, g2: ir.Value) -> ir.Value:
                 return math_d.fma(rest_b2, g2, arith.mulf(b2_c, v))
 
-            def scale_of(t: int, v: ir.Value) -> ir.Value:
+            def scale_of(s: int, v: ir.Value) -> ir.Value:
                 """Learning rate over the root of the second moment."""
-                return arith.mulf(rates_v[t], _ptx_rcp_approx(arith.addf(math_d.sqrt(v), eps_c)))
+                return arith.mulf(rates_v[s], _ptx_rcp_approx(arith.addf(math_d.sqrt(v), eps_c)))
+
+            def is_seen_in(s: int, row: ir.Value) -> ir.Value:
+                """Whether a camera of step ``s`` sees the row."""
+                words = seen[s * num_cameras : (s + 1) * num_cameras]
+                return has(functools.reduce(arith.ori, words), row)
 
             zero, one, zero_f = ci(0), ci(1), cf(0.0)
             b1_c, b2_c, eps_c = cf(b1), cf(b2), cf(eps)
@@ -131,7 +140,7 @@ def merged_sh_adam_pallas(
             block = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
             first_row = mul(block, _ROWS)
 
-            # Bits of the rows that each step updates.
+            # Bits of the rows that each camera sees. `t` counts the cameras of all steps.
             count_v = load(ints_r, ci(k))
             in_use = [is_("slt", ci(t), count_v) for t in range(k)]
             seen, any_seen = [], zero
@@ -142,20 +151,30 @@ def merged_sh_adam_pallas(
 
             if_any = scf.IfOp(is_("ne", any_seen, zero))
             with ir.InsertionPoint(if_any.then_block):
-                # Each thread prepares the factors for one row and one step.
+                # Each thread prepares the factors for one row and one camera.
                 row, warp = arith.andi(tid, ci(31)), arith.shrui(tid, ci(5))
                 for start in range(0, k, _WARPS):
                     word = zero
                     for t in range(start, min(start + _WARPS, k)):
                         word = arith.select(is_("eq", warp, ci(t - start)), seen[t], word)
-                    if_seen = scf.IfOp(has(word, row))
+                    camera = add(warp, start)
+                    cell = add(mul(camera, _ROWS), row)
+                    if_seen = scf.IfOp(has(word, row), has_else=has_pairs)
+                    if has_pairs:
+                        with ir.InsertionPoint(if_seen.else_block):
+                            if_step = scf.IfOp(is_("slt", warp, ci(min(_WARPS, k - start))))
+                            with ir.InsertionPoint(if_step.then_block):
+                                for j in range(bands):
+                                    store(zero_f, s_bases, add(mul(cell, stride), j))
+                                for c in range(3):
+                                    store(zero_f, s_colors, add(mul(cell, 3), c))
+                                scf.yield_([])
+                            scf.yield_([])
                     with ir.InsertionPoint(if_seen.then_block):
-                        step = add(warp, start)
-                        cell = add(mul(step, _ROWS), row)
                         xyz = mul(add(first_row, row), 3)
                         dirs = [
                             arith.addf(
-                                load(means_r, add(xyz, i)), load(floats_r, add(mul(step, 3), i))
+                                load(means_r, add(xyz, i)), load(floats_r, add(mul(camera, 3), i))
                             )
                             for i in range(3)
                         ]
@@ -171,7 +190,7 @@ def merged_sh_adam_pallas(
                         bases = _mlir_sh_bases_eval(
                             *(arith.mulf(x, inverse) for x in dirs), max_degree
                         )
-                        degree = load(ints_r, step)
+                        degree = load(ints_r, camera)
                         bases_2 = colors_2 = zero_f
                         for j in range(bands):
                             is_on = is_("sge", degree, ci(math.isqrt(j + 1)))
@@ -179,10 +198,10 @@ def merged_sh_adam_pallas(
                             store(x, s_bases, add(mul(cell, stride), j))
                             bases_2 = math_d.fma(x, x, bases_2)
                         for c in range(3):
-                            x = load(colors_r, add(add(mul(step, 3 * n), xyz), c))
+                            x = load(colors_r, add(add(mul(camera, 3 * n), xyz), c))
                             store(x, s_colors, add(mul(cell, 3), c))
                             colors_2 = math_d.fma(x, x, colors_2)
-                        if has_row_v:
+                        if has_row_v and not has_pairs:
                             # The mean over the active coefficients of the squared gradient.
                             size = arith.sitofp(f32, arith.maxsi(num_coefficients(degree), one))
                             mean = arith.mulf(arith.mulf(bases_2, colors_2), _ptx_rcp_approx(size))
@@ -190,8 +209,32 @@ def merged_sh_adam_pallas(
                         scf.yield_([])
                 gpu_d.barrier()
 
-                rates_v = [load(floats_r, ci(3 * k + t)) for t in range(k)]
+                rates_v = [load(floats_r, ci(3 * k + s)) for s in range(num_steps)]
                 updated = any_seen
+
+                def mean_of_pairs(s: int) -> ir.Value:
+                    """Mean squared gradient of row ``tid`` in step ``s``."""
+                    end = ci((s + 1) * num_cameras)
+                    outer = scf.ForOp(ci(s * num_cameras), end, one, [zero_f])
+                    with ir.InsertionPoint(outer.body):
+                        a = outer.induction_variable
+                        inner = scf.ForOp(a, end, one, [outer.inner_iter_args[0]])
+                        with ir.InsertionPoint(inner.body):
+                            b = inner.induction_variable
+                            product = arith.select(is_("eq", a, b), cf(1.0), cf(2.0))
+                            for ref, width_, size in ((s_bases, stride, bands), (s_colors, 3, 3)):
+                                at = [mul(add(mul(t, _ROWS), tid), width_) for t in (a, b)]
+                                total = zero_f
+                                for j in range(size):
+                                    x, y = (load(ref, add(i, j)) for i in at)
+                                    total = math_d.fma(x, y, total)
+                                product = arith.mulf(product, total)
+                            scf.yield_([arith.addf(inner.inner_iter_args[0], product)])
+                        scf.yield_([inner.results[0]])
+                    degree = load(ints_r, ci(s * num_cameras))
+                    size_f = arith.sitofp(f32, arith.maxsi(num_coefficients(degree), one))
+                    return arith.mulf(outer.results[0], _ptx_rcp_approx(size_f))
+
                 if has_row_v:
                     # One thread per row updates its second moment for all steps.
                     s_scales, s_updated = rows_r
@@ -201,20 +244,21 @@ def merged_sh_adam_pallas(
                         if_seen = scf.IfOp(has(any_seen, tid), [i1], has_else=True)
                         with ir.InsertionPoint(if_seen.then_block):
                             first_v = v = load(state_r[-1], at_v)
-                            for t in range(k):
-                                if_t = scf.IfOp(has(seen[t], tid), [f32], has_else=True)
-                                with ir.InsertionPoint(if_t.then_block):
-                                    cell = add(tid, t * _ROWS)
-                                    new_v = updated_v(v, load(s_scales, cell))
-                                    store(scale_of(t, new_v), s_scales, cell)
+                            for s in range(num_steps):
+                                if_s = scf.IfOp(is_seen_in(s, tid), [f32], has_else=True)
+                                with ir.InsertionPoint(if_s.then_block):
+                                    cell = add(tid, s * _ROWS)
+                                    mean = mean_of_pairs(s) if has_pairs else load(s_scales, cell)
+                                    new_v = updated_v(v, mean)
+                                    store(scale_of(s, new_v), s_scales, cell)
                                     scf.yield_([new_v])
-                                with ir.InsertionPoint(if_t.else_block):
+                                with ir.InsertionPoint(if_s.else_block):
                                     scf.yield_([v])
-                                v = if_t.results[0]
+                                v = if_s.results[0]
                             store(v, state_r[-1], at_v)
                             is_kept = arith.constant(i1, 1)
                             if has_threshold:
-                                limit = load(floats_r, ci(4 * k))
+                                limit = load(floats_r, ci(3 * k + num_steps))
                                 is_kept = arith.cmpf(arith.CmpFPredicate.OGT, first_v, limit)
                             scf.yield_([is_kept])
                         with ir.InsertionPoint(if_seen.else_block):
@@ -262,28 +306,38 @@ def merged_sh_adam_pallas(
                             band = arith.divui(column, ci(3))
                             at_basis = add(mul(e_row, stride), band)
                             at_color = add(mul(e_row, 3), arith.subi(column, mul(band, 3)))
-                            for t in range(k):
-                                if_t = scf.IfOp(has(seen[t], e_row), types, has_else=True)
-                                with ir.InsertionPoint(if_t.then_block):
-                                    g = m = arith.mulf(
-                                        load(s_bases, add(at_basis, t * _ROWS * stride)),
-                                        load(s_colors, add(at_color, t * _ROWS * 3)),
-                                    )
+                            for s in range(num_steps):
+                                cameras = range(s * num_cameras, (s + 1) * num_cameras)
+                                if_seen = scf.IfOp(is_seen_in(s, e_row), types, has_else=True)
+                                with ir.InsertionPoint(if_seen.then_block):
+                                    products = [
+                                        arith.mulf(
+                                            load(s_bases, add(at_basis, t * _ROWS * stride)),
+                                            load(s_colors, add(at_color, t * _ROWS * 3)),
+                                        )
+                                        for t in cameras
+                                    ]
+                                    if num_cameras > 1:
+                                        products = [
+                                            arith.select(has(seen[t], e_row), x, zero_f)
+                                            for t, x in zip(cameras, products, strict=True)
+                                        ]
+                                    g = m = functools.reduce(arith.addf, products)
                                     new = []
                                     if has_m:
                                         m = math_d.fma(rest_b1, g, arith.mulf(b1_c, values[1]))
                                         new.append(m)
                                     if has_row_v:
-                                        scale = load(s_scales, add(e_row, t * _ROWS))
+                                        scale = load(s_scales, add(e_row, s * _ROWS))
                                     else:
                                         v = updated_v(values[2], arith.mulf(g, g))
-                                        scale = scale_of(t, v)
+                                        scale = scale_of(s, v)
                                         new.append(v)
                                     p = math_d.fma(arith.negf(scale), m, values[0])
                                     scf.yield_([p, *new])
-                                with ir.InsertionPoint(if_t.else_block):
+                                with ir.InsertionPoint(if_seen.else_block):
                                     scf.yield_(values)
-                                values = list(if_t.results)
+                                values = list(if_seen.results)
                             for i, ref in enumerate(elements_r):
                                 # Rounding to the nearest value would stop the decay of the second
                                 # moments, which changes them by less than half of a step.
@@ -296,10 +350,14 @@ def merged_sh_adam_pallas(
     floats = [offsets.reshape(-1), rates.reshape(-1)]
     if has_threshold:
         floats.append(jnp.reshape(threshold, (1,)))
-    ints = [degrees.reshape(-1), jnp.reshape(count, (1,)), jnp.reshape(rounding_seed, (1,))]
+    ints = [
+        jnp.repeat(jnp.asarray(degrees), num_cameras),
+        jnp.reshape(count * num_cameras, (1,)),
+        jnp.reshape(rounding_seed, (1,)),
+    ]
     scratch = [(k * _ROWS * stride, jnp.float32), (k * _ROWS * 3, jnp.float32)]
     if has_row_v:
-        scratch += [(k * _ROWS, jnp.float32), (1, jnp.int32)]
+        scratch += [(num_steps * _ROWS, jnp.float32), (1, jnp.int32)]
     outputs = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((x.size,), x.dtype) for x in state),

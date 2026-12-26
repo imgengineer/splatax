@@ -75,9 +75,9 @@ def selective_adam_trainer_tail_pallas(
 
     With ``sh_colors`` or ``sh_grad_masked``, ``grads[4]`` is the gradient of the colors instead of
     ``sh0``. It then still lacks the derivative of the clamping of ``sh_colors``, or includes it.
-    ``pending`` holds the gradients of the colors of several steps ``(K, N, 3)`` and the bits of the
-    visible Gaussians ``(K, ceil(N / 32))`` for :func:`merged_sh_adam_pallas`, and the row to which
-    this step writes its own.
+    ``pending`` holds the gradients of the colors of several steps ``(K, 1, N, 3)`` and the bits of
+    the visible Gaussians ``(K, 1, ceil(N / 32))`` for :func:`merged_sh_adam_pallas`, and the row to
+    which this step writes its own.
 
     With ``projection_updated``, the scales and quaternions stay as they are. ``vis_words`` (one
     ``int32`` per 32 rows, bit ``j`` = ``radii[32 * w + j] > 0``) replaces reading the radii.
@@ -194,7 +194,7 @@ def selective_adam_trainer_tail_pallas(
                     g,
                     load("lrs", ci(k)),
                     *betas,
-                    pv_pre_val=load(f"p{k}", i) if p is None else p,
+                    p=load(f"p{k}", i) if p is None else p,
                 )
 
             def for_elements(thread: int, columns: int, rows: ir.Value, emit) -> None:
@@ -252,7 +252,7 @@ def selective_adam_trainer_tail_pallas(
             if pending is not None:
                 if_zero = scf.IfOp(is_("eq", tid, zero))
                 with ir.InsertionPoint(if_zero.then_block):
-                    at = arith.muli(load("slot", zero), ci(pending[1].shape[1]))
+                    at = arith.muli(load("slot", zero), ci(pending[1].shape[-1]))
                     store(seen, "visible", arith.addi(at, block))
                     scf.yield_([])
 

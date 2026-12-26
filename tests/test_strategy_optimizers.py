@@ -17,7 +17,6 @@ import optax
 import pytest
 
 from splatax import Cameras, Gaussians, render
-from splatax._src.ops.adam import adam
 from splatax.densify import (
     DefaultStats,
     DefaultStrategy,
@@ -594,109 +593,6 @@ def test_selective_adam_updates_only_the_visible_rows(bias):
         for got, expected in zip((params, state.exp_avg, state.exp_avg_sq), want, strict=True):
             for x, y in zip(jax.tree.leaves(got), jax.tree.leaves(expected), strict=True):
                 np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-6)
-
-
-@pytest.mark.gpu
-@pytest.mark.cute
-def test_selective_adam_cute_vs_jax(monkeypatch):
-    k1, k2 = jax.random.split(jax.random.key(50))
-    p0 = jax.random.normal(k1, (64, 3), dtype=jnp.float32)
-    g = jax.random.normal(k2, (64, 3), dtype=jnp.float32)
-    vis = jnp.arange(64) % 2 == 0
-    m0 = jnp.zeros_like(p0)
-    v0 = jnp.zeros_like(p0)
-
-    monkeypatch.setenv("SPLATAX_BACKEND", "jax")
-    p_jax, m_jax, v_jax = adam(p0, g, m0, v0, vis, lr=1e-2, b1=0.9, b2=0.999, eps=1e-8)
-
-    monkeypatch.setenv("SPLATAX_BACKEND", "cute")
-    p_cute, m_cute, v_cute = adam(p0, g, m0, v0, vis, lr=1e-2, b1=0.9, b2=0.999, eps=1e-8)
-
-    assert jnp.allclose(p_cute, p_jax, atol=1e-5)
-    assert jnp.allclose(m_cute, m_jax, atol=1e-5)
-    assert jnp.allclose(v_cute, v_jax, atol=1e-5)
-    # Invisible rows must remain untouched
-    assert jnp.allclose(p_cute[~vis], p0[~vis])
-
-
-_KERNELS = [
-    pytest.param("cute", marks=pytest.mark.cute),
-    pytest.param("pallas", marks=pytest.mark.pallas),
-]
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("backend", _KERNELS)
-@pytest.mark.parametrize("shape_tail", [(), (3,), (4,), (15, 3), (24, 3)])
-def test_selective_adam_kernels_for_short_and_long_rows(backend, shape_tail):
-    """The kernels match pure JAX for rows below and above 16 values, with and without a mask."""
-    module = importlib.import_module(f"splatax._src.{backend}.selective_adam")
-    selective_adam_kernel = getattr(module, f"selective_adam_{backend}")
-
-    rng = np.random.default_rng(7 + len(shape_tail) + (shape_tail[0] if shape_tail else 1))
-    n = 259
-    shape = (n,) + shape_tail
-    p0 = jnp.asarray(rng.standard_normal(shape), dtype=jnp.float32)
-    g = jnp.asarray(rng.standard_normal(shape) * 0.1, dtype=jnp.float32)
-    m0 = jnp.asarray(rng.standard_normal(shape) * 0.05, dtype=jnp.float32)
-    v0 = jnp.asarray(rng.uniform(0.0, 0.02, size=shape), dtype=jnp.float32)
-    lr, b1, b2, eps = 2e-3, 0.9, 0.999, 1e-8
-
-    vis_half = jnp.asarray(rng.uniform(0.0, 1.0, size=(n,)) > 0.5, dtype=jnp.bool_)
-    vis_none = jnp.zeros((n,), dtype=jnp.bool_)
-    vis_all = jnp.ones((n,), dtype=jnp.bool_)
-
-    for valid in (vis_half, vis_none, vis_all, None):
-        pc, mc, vc = selective_adam_kernel(p0, g, m0, v0, valid, lr, b1, b2, eps)
-        pr, mr, vr = _jax_selective_adam_ref(p0, g, m0, v0, valid, lr, b1, b2, eps)
-        assert float(jnp.max(jnp.abs(pc - pr))) < 1e-5
-        assert float(jnp.max(jnp.abs(mc - mr))) < 1e-5
-        assert float(jnp.max(jnp.abs(vc - vr))) < 1e-5
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("backend", _KERNELS)
-@pytest.mark.parametrize("shN_tail", [(0, 3), (3,), (15, 3), (24, 3)])
-@pytest.mark.parametrize("vis_mode", ["half", "zero", "all"])
-def test_fused_selective_adam_kernels_match_jax(backend, shN_tail, vis_mode):
-    """One kernel updates all six arrays, also with an empty ``shN``."""
-    module = importlib.import_module(f"splatax._src.{backend}.selective_adam")
-    selective_adam_fused6 = getattr(module, f"selective_adam_fused6_{backend}")
-
-    rng = np.random.default_rng(19 + (shN_tail[0] if shN_tail else 0))
-    n = 261
-    shapes = (
-        (n, 3),
-        (n, 3),
-        (n, 4),
-        (n, 3),
-        (n, 3),
-        (n,) + shN_tail,
-    )
-    params = tuple(jnp.asarray(rng.standard_normal(s), dtype=jnp.float32) for s in shapes)
-    grads = tuple(jnp.asarray(rng.standard_normal(s) * 0.1, dtype=jnp.float32) for s in shapes)
-    ms = tuple(jnp.asarray(rng.standard_normal(s) * 0.05, dtype=jnp.float32) for s in shapes)
-    vs = tuple(jnp.asarray(rng.uniform(0.0, 0.02, size=s), dtype=jnp.float32) for s in shapes)
-    lrs = jnp.array([1.6e-4, 5e-3, 5e-2, 1e-3, 2.5e-3, 1.25e-4], dtype=jnp.float32)
-    b1, b2, eps = 0.9, 0.999, 1e-15
-
-    if vis_mode == "half":
-        valid = jnp.asarray(rng.uniform(0.0, 1.0, size=(n,)) > 0.5, dtype=jnp.bool_)
-    elif vis_mode == "zero":
-        valid = jnp.zeros((n,), dtype=jnp.bool_)
-    else:
-        valid = jnp.ones((n,), dtype=jnp.bool_)
-
-    p_c, m_c, v_c = selective_adam_fused6(params, grads, ms, vs, valid, lrs, b1, b2, eps)
-    for k in range(6):
-        pr, mr, vr = _jax_selective_adam_ref(
-            params[k], grads[k], ms[k], vs[k], valid, float(lrs[k]), b1, b2, eps
-        )
-        assert p_c[k].shape == pr.shape
-        if pr.size > 0:
-            assert float(jnp.max(jnp.abs(p_c[k] - pr))) < 1e-5
-            assert float(jnp.max(jnp.abs(m_c[k] - mr))) < 1e-5
-            assert float(jnp.max(jnp.abs(v_c[k] - vr))) < 1e-5
 
 
 def test_bf16_moments_stochastic_rounding_unbiased():

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -18,7 +20,6 @@ from splatax._src.constants import (
     ANGLE_TO_PIXEL_SCALING_FACTOR,
     GAUSSIAN_EXTEND,
 )
-from splatax._src.ops.adam import adam
 from splatax._src.ops.intersection import (
     encode_tile_offsets,
     intersect_tiles,
@@ -673,45 +674,7 @@ def test_inference_fused_small_tile_empty_and_zero_tz():
 
 
 # ---------------------------------------------------------------------------
-# 8. CuTe SelectiveAdam preserves float16 / bfloat16 dtypes
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(not _HAS_CUTE, reason="CuTe GPU required")
-@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16])
-def test_selective_adam_preserves_dtypes(dtype):
-    from splatax._src.cute.selective_adam import selective_adam_cute, selective_adam_fused6_cute
-
-    N = 16
-    p = jnp.ones((N, 3), dtype=dtype)
-    g = jnp.full((N, 3), 0.01, dtype=dtype)
-    m = jnp.zeros((N, 3), dtype=dtype)
-    v = jnp.zeros((N, 3), dtype=dtype)
-    vis = jnp.ones((N,), dtype=jnp.bool_)
-
-    p1, m1, v1 = selective_adam_cute(p, g, m, v, vis, 1e-3, 0.9, 0.999, 1e-8)
-    assert p1.dtype == dtype and m1.dtype == dtype and v1.dtype == dtype
-
-    params = (
-        jnp.ones((N, 3), dtype=dtype),
-        jnp.ones((N, 3), dtype=dtype),
-        jnp.ones((N, 4), dtype=dtype),
-        jnp.ones((N,), dtype=dtype),
-        jnp.ones((N, 1, 3), dtype=dtype),
-        jnp.ones((N, 3, 3), dtype=dtype),
-    )
-    grads = tuple(jnp.full_like(x, 0.01) for x in params)
-    ms = tuple(jnp.zeros_like(x) for x in params)
-    vs = tuple(jnp.zeros_like(x) for x in params)
-    lrs = jnp.full((6,), 1e-3, dtype=jnp.float32)
-
-    np6, nm6, nv6 = selective_adam_fused6_cute(params, grads, ms, vs, vis, lrs, 0.9, 0.999, 1e-8)
-    for out_p, out_m, out_v in zip(np6, nm6, nv6, strict=True):
-        assert out_p.dtype == dtype and out_m.dtype == dtype and out_v.dtype == dtype
-
-
-# ---------------------------------------------------------------------------
-# 9. CuTe LiDAR bugfixes: masked/invalid ray g_bg, negative depths, clamped pair_count, wrap
+# 8. CuTe LiDAR bugfixes: masked/invalid ray g_bg, negative depths, clamped pair_count, wrap
 # ---------------------------------------------------------------------------
 
 
@@ -800,7 +763,7 @@ def test_lidar_bugfixes():
 
 
 # ---------------------------------------------------------------------------
-# 10. CuTe Sparse bugfixes: shared bg/masks, M=0/AT=0, duplicate pixels, negative depth, jit guard
+# 9. CuTe Sparse bugfixes: shared bg/masks, M=0/AT=0, duplicate pixels, negative depth, jit guard
 # ---------------------------------------------------------------------------
 
 
@@ -1066,8 +1029,20 @@ def test_arrays_beyond_32bit_offsets_raise(backend: str, case: str):
                 spec(1000, dtype=jnp.int32),
             )
         else:
-            x = spec(n, 15, 3)
-            jax.eval_shape(lambda *a: adam(*a, None, 1e-3, 0.9, 0.999, 1e-15), x, x, x, x)
+            if backend == "pallas":
+                from splatax._src.pallas._sh_adam import merged_sh_adam_pallas as merged_sh_adam
+            else:
+                from splatax._src.cute._sh_adam import merged_sh_adam_cute as merged_sh_adam
+            jax.eval_shape(
+                functools.partial(merged_sh_adam, threshold=None, b1=0.9, b2=0.999, eps=1e-15),
+                *[spec(n, 15, 3)] * 3,
+                spec(n, 3),
+                spec(1, 1, n, 3, dtype=jnp.bfloat16),
+                spec(1, 1, -(-n // 32), dtype=jnp.int32),
+                spec(1, 1, 3),
+                *(spec(1, dtype=dtype) for dtype in (jnp.int32, jnp.float32)),
+                *[spec(dtype=jnp.int32)] * 2,
+            )
 
 
 @pytest.mark.gpu

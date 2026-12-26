@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _assert_training_close, _backend_env, _rel_l2, _train_on
-from _training import run_steps, small_scene, state_arrays
+from _training import run_steps, seen_from, small_scene, state_arrays
 from splatax.densify import MCMCStrategy
 from splatax.train import TrainConfig, create_state
 
@@ -106,8 +106,6 @@ def test_geometry_losses_and_learned_poses_agree(pose_opt, depth):
 @pytest.mark.pallas
 @pytest.mark.parametrize("storage", ["float32", "bfloat16", "bfloat16_row", "rmsprop_row"])
 def test_learned_poses_with_every_storage_of_the_moments(storage):
-    """These steps update the parameters after the backward pass. The kernel for that only knows
-    float32, and leaves ``shN`` to JAX otherwise."""
     gaussians, batch = small_scene(96, seed=203, sh_degree=2, size=(80, 64), focal=120.0)
     config = TrainConfig(
         sh_degree=2,
@@ -121,6 +119,39 @@ def test_learned_poses_with_every_storage_of_the_moments(storage):
     assert np.any(results["jax"][1]["params.shN"] != np.asarray(gaussians.shN))
     _assert_training_close(results["jax"], results["cute"], rel_tol=1e-3)
     _assert_training_close(results["jax"], results["pallas"], rel_tol=1e-3)
+
+
+@pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
+@pytest.mark.filterwarnings("ignore:DefaultStrategy does not add Gaussians")
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"shN_moments": "float32"},
+        {"shN_moments": "bfloat16"},
+        {"shN_moments": "bfloat16_row"},
+        {"shN_moments": "rmsprop_row"},
+        {"method": "2dgs", "normal_loss_weight": 0.05, "normal_start_iter": 0},
+        {"method": "3dgut"},
+        {"opacity_reg": 0.01, "scale_reg": 0.01},
+    ],
+    ids=lambda options: "-".join(map(str, options.values())),
+)
+def test_several_cameras_agree(options):
+    gaussians, batch = small_scene(96, seed=204, sh_degree=2, size=(80, 64), focal=120.0)
+    config = TrainConfig(
+        sh_degree=2, sh_degree_interval=1, means_lr=1e-7, use_bucketing=False, **options
+    )
+    views = seen_from(batch, 0.1, -0.2, 0.3)
+    results = {b: _train_on(b, gaussians, views, config, range(4)) for b in _BACKENDS}
+    # If the gradients of the cameras cancel, the sign of the sum can depend on the rounding of
+    # those of the colors. The first updates of Adam only depend on this sign.
+    shN = {b: arrays.pop("params.shN") for b, (_, arrays) in results.items()}
+    assert np.any(shN["jax"])
+    for backend in ("cute", "pallas"):
+        _assert_training_close(results["jax"], results[backend], rel_tol=2e-4)
+        assert _rel_l2(shN[backend], shN["jax"]) < 2e-2
 
 
 @pytest.mark.gpu

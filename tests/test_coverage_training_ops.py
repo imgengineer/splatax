@@ -296,7 +296,7 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
     kernels = types.ModuleType("stand-in")
     kernels.prep_scales_opacities_pallas = activate
     kernels.selective_adam_trainer_tail_pallas = optimizer
-    for module in ("selective_adam", "_adam_tail"):
+    for module in ("_activations", "_adam_tail"):
         monkeypatch.setitem(sys.modules, f"splatax._src.pallas.{module}", kernels)
 
     def renderer(gaussians, cameras, config, *, means2d_perturbation, options):
@@ -340,7 +340,11 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
         arrays = {name: jnp.zeros(shape) for name, shape in zip(names, shapes, strict=True)}
         return arrays | {"shN": jnp.zeros((2, 3, 3))}
 
-    pending = jnp.zeros((4, 2, 3), jnp.bfloat16), jnp.zeros((4, 1), jnp.int32), jnp.zeros((4, 3))
+    pending = (
+        jnp.zeros((4, 1, 2, 3), jnp.bfloat16),
+        jnp.zeros((4, 1, 1), jnp.int32),
+        jnp.zeros((4, 1, 3)),
+    )
     viewmats = jnp.eye(4).at[:3, 3].set(jnp.asarray([1.0, 2.0, 3.0]))[None]
     cameras = Cameras(viewmats, jnp.eye(3)[None], 16, 16)
     rates = np.array([1.0, 0.5, 2.0, 0.25, 4.0, 8.0], dtype=np.float32)
@@ -370,7 +374,8 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
     # The higher coefficients wait for a later step.
     color_grads, visible, offsets = out.state.pending
     np.testing.assert_allclose(color_grads[1], weights["sh0"] * steps[0][0], rtol=2**-8)
-    assert visible[:, 0].tolist() == [0, 3, 0, 0] and offsets[1].tolist() == [1.0, 2.0, 3.0]
+    assert visible.flatten().tolist() == [0, 3, 0, 0]
+    assert offsets[1].tolist() == [[1.0, 2.0, 3.0]] and not jnp.any(offsets[0])
     assert not jnp.any(out.state.params["shN"])
 
 

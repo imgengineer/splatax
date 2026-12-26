@@ -24,8 +24,8 @@ class StepOptions(NamedTuple):
 
     Attributes:
         camera_grad: Compute the gradients of the cameras.
-        direction_grad: Compute the gradient of the means through the viewing direction of the
-            spherical harmonics.
+        direction_grad: Compute the gradients of the means and the cameras through the viewing
+            direction of the spherical harmonics.
         alpha_grad: Compute the gradient of the alpha.
         raw_activations: ``scales`` and ``opacities`` are log scales and logits, which the
             projection kernel activates.
@@ -33,7 +33,9 @@ class StepOptions(NamedTuple):
         projection_carriers: Zeros added to the projected values. Their gradients are those of
             the projection, which the optimizer kernel then pulls back itself.
         defer_sh_grad: Return the evaluated colors, whose gradient the optimizer kernel pulls
-            back to the coefficients.
+            back to the coefficients. Only for one camera.
+        color_carrier: Zeros ``(C, N, 3)`` added to the evaluated colors, which are returned. Their
+            gradient is that of the colors, and the coefficients have none.
         active_sh_degree: Current degree as an array, to change it without recompiling.
         shN_gate: Second moments of ``shN`` and the threshold below which its gradient is
             skipped.
@@ -49,6 +51,7 @@ class StepOptions(NamedTuple):
     visible_only: bool = False
     projection_carriers: tuple[Array, ...] | None = None
     defer_sh_grad: bool = False
+    color_carrier: Array | None = None
     active_sh_degree: Array | None = None
     shN_gate: tuple[Array, Array] | None = None
     camera_space_normals: bool = False
@@ -70,8 +73,8 @@ class Rendered(NamedTuple):
         depth_normals: Normals of the rendered depth.
         distortion: Depth distortion.
         median_depth: Median depth.
-        sh_colors: Evaluated colors for ``StepOptions.defer_sh_grad``. ``None`` if the gradient
-            is zero for invisible Gaussians.
+        sh_colors: Evaluated colors for ``StepOptions.defer_sh_grad`` and ``color_carrier``.
+            ``None`` if their gradient includes the derivative of the clamping.
         projected: Projected values that ``StepOptions.projection_carriers`` were added to.
         vis_words: Visibility of the Gaussians, one bit each.
         info: Projected Gaussians and tile lists.
@@ -139,7 +142,7 @@ def evaluate_colors(
 ) -> Array:
     """Evaluate spherical harmonics colors ``[..., C, N, 3]``."""
     if not options.direction_grad:
-        means = jax.lax.stop_gradient(means)
+        means, viewmats, viewmats_end = jax.lax.stop_gradient((means, viewmats, viewmats_end))
     return spherical_harmonics(
         sh_degree,
         means,
@@ -149,7 +152,7 @@ def evaluate_colors(
         viewmats_rs=viewmats_end,
         clamp_rgb=True,
         _skip_shN_grad=options.defer_sh_grad,
-        _compute_cam_grad=options.camera_grad,
+        _compute_cam_grad=options.camera_grad and options.direction_grad,
         _defer_bwd=options.defer_sh_grad,
         _visible_only=visible_only,
         _radii_mask=radii,

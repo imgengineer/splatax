@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal, NamedTuple
 
 import jax
@@ -17,18 +18,22 @@ from .._src.compilation import jit, zeros
 from .._src.ops.adam import merged_sh_adam
 from ._config import B1, B2, EPS, TrainConfig, current_sh_degree, learning_rates, random_seed
 
+#: The kernels keep the factors of the gradients of all images in shared memory.
+_MAX_IMAGES = 32
+
 
 class PendingUpdates(NamedTuple):
     """Gradients of ``shN`` that the optimizer has not used yet.
 
     The gradient of a coefficient is the product of its basis function in the viewing direction and
     the gradient of the color, so it is enough to keep the latter and the position of the camera.
+    The arrays have room for ``K`` steps with ``C`` cameras.
 
     Attributes:
         num_steps: Number of steps that they come from, which are the last ones.
-        color_grads: Gradients of the colors in each step, ``(K, N, 3)`` as bfloat16.
-        visible: Bits of the visible Gaussians in each step, ``(K, ceil(N / 32))`` as int32.
-        offsets: Minus the camera position of each step, ``(K, 3)``.
+        color_grads: Gradients of the colors, ``(K, C, N, 3)`` as bfloat16.
+        visible: Bits of the Gaussians that each camera sees, ``(K, C, ceil(N / 32))`` as int32.
+        offsets: Minus the camera positions, ``(K, C, 3)``.
     """
 
     num_steps: int = 0
@@ -37,17 +42,24 @@ class PendingUpdates(NamedTuple):
     offsets: Array | None = None
 
     @property
-    def num_slots(self) -> int:
-        """Number of steps that the arrays have memory for."""
-        return 0 if self.color_grads is None else self.color_grads.shape[0]
+    def slots(self) -> tuple[int, int]:
+        """Number of steps, and of cameras in each, that the arrays have room for."""
+        return (0, 0) if self.offsets is None else self.offsets.shape[:2]
 
 
-def empty_updates(config: TrainConfig, capacity: int, device: jax.Device) -> PendingUpdates:
-    """Memory for the gradients of ``config.shN_update_every`` steps."""
-    k = config.shN_update_every
-    color_grads = (k, capacity, 3), jnp.bfloat16
-    visible = (k, -(-capacity // 32)), jnp.int32
-    offsets = (k, 3), jnp.float32
+def num_merged_steps(config: TrainConfig, num_cameras: int) -> int:
+    """Number of steps with ``num_cameras`` cameras that share one update of ``shN``."""
+    return max(config.shN_update_every // num_cameras, 1)
+
+
+def empty_updates(
+    config: TrainConfig, capacity: int, num_cameras: int, device: jax.Device
+) -> PendingUpdates:
+    """Memory for the gradients of the steps that share an update."""
+    slots = num_merged_steps(config, num_cameras), num_cameras
+    color_grads = (*slots, capacity, 3), jnp.bfloat16
+    visible = (*slots, -(-capacity // 32)), jnp.int32
+    offsets = (*slots, 3), jnp.float32
     return PendingUpdates(0, *zeros(device, color_grads, visible, offsets))
 
 
@@ -70,9 +82,9 @@ def apply_updates(
     if pending.num_steps == 0:
         return
     steps = range(step - pending.num_steps, step)
-    rates = np.zeros(pending.num_slots, dtype=np.float32)
+    rates = np.zeros(pending.slots[0], dtype=np.float32)
     rates[: pending.num_steps] = [learning_rates(config, 0.0, s)[-1] for s in steps]
-    degrees = np.zeros(pending.num_slots, dtype=np.int32)
+    degrees = np.zeros(pending.slots[0], dtype=np.int32)
     degrees[: pending.num_steps] = [current_sh_degree(config, s) for s in steps]
     backend: Literal["pallas", "cute", "jax"] = "jax"
     if use_pallas(jnp.float32):
@@ -98,14 +110,20 @@ def apply_updates(
 
 
 def _update(
-    backend: Literal["pallas", "cute", "jax"], old: tuple[Array, Array, Array], *args: Any
+    backend: Literal["pallas", "cute", "jax"],
+    old: tuple[Array, Array, Array],
+    means: Array,
+    color_grads: Array,
+    *args: Any,
 ) -> tuple[Array, Array, Array]:
     update: Any = merged_sh_adam
+    if math.prod(color_grads.shape[:2]) > _MAX_IMAGES:
+        backend = "jax"
     if backend == "pallas":
         from .._src.pallas._sh_adam import merged_sh_adam_pallas as update
     elif backend == "cute":
         from .._src.cute._sh_adam import merged_sh_adam_cute as update
-    return update(*old, *args, b1=B1, b2=B2, eps=EPS)
+    return update(*old, means, color_grads, *args, b1=B1, b2=B2, eps=EPS)
 
 
 _updated = jit(_update, static_argnames=("backend",))

@@ -250,6 +250,8 @@ def project_2d(
             options,
             visible_only,
         )
+        if options.color_carrier is not None:
+            features = jax.lax.stop_gradient(features) + options.color_carrier
     depth_feature = depths if has_color and has_depth else None
 
     n_channels = int(features.shape[-1]) + (0 if depth_feature is None else 1)
@@ -417,7 +419,9 @@ def render_2d(
         depth_normals=depth_normals,
         distortion=distortion if config.distortion else None,
         median_depth=median if config.median_depth else None,
-        sh_colors=features if options.defer_sh_grad and not p.mask_sh_grad else None,
+        sh_colors=features
+        if options.color_carrier is not None or (options.defer_sh_grad and not p.mask_sh_grad)
+        else None,
         projected=p.carried,
         vis_words=p.vis_words,
         info=info,

@@ -20,11 +20,9 @@ def enable_compilation_cache(
 ) -> str | None:
     """Turn on JAX's persistent compilation cache for this process.
 
-    A training run compiles splatax's fused kernels again for every capacity bucket it passes
-    through (about ten in a 30k-step run, about 1.5 s each). With the cache, later runs on the
-    same machine load those executables from disk instead: on Mip-NeRF 360 garden the
-    ``default`` configuration took 88 s instead of 107 s for 30k steps with a warm cache. The
-    ``splatax-train`` command calls this at startup.
+    Later runs on the same machine then load the compiled programs from disk. On a GPU, only the
+    first step of a training waits for its compilation: on Mip-NeRF 360 garden, it takes 0.9 s
+    instead of 2.1 s with a filled cache. The ``splatax-train`` command calls this at startup.
 
     Returns the cache directory in use, or ``None`` when the cache stays off. It stays off when
     the environment variable ``SPLATAX_COMPILATION_CACHE`` is ``0``, ``false``, ``off`` or

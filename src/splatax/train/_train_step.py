@@ -16,7 +16,7 @@ from ._batch import Batch, prepared
 from ._config import TrainConfig, means_learning_rate
 from ._inputs import step_arguments, step_spec
 from ._pairs import check_pairs, pair_limits
-from ._pending import PendingUpdates, apply_updates, empty_updates
+from ._pending import PendingUpdates, apply_updates, empty_updates, num_merged_steps
 from ._refine import Arrays, refine, refines_at, shrink, sort, sorts_at
 from ._state import (
     TrainState,
@@ -69,13 +69,14 @@ def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
     capacity, device = state.params.means.shape[0], array_device(state.params.means)
     limits = pair_limits(state.pairs, config, images.cameras, capacity)
     spec = step_spec(state, images, limits.reserved)
-    has_slots = state.pending.num_slots == config.shN_update_every
+    num_merged = num_merged_steps(config, spec.num_cameras)
+    has_slots = state.pending.slots == (num_merged, spec.num_cameras)
     if not (spec.defers_shN and has_slots) or _updates_threshold(state, spec, step):
         state = up_to_date(state, donate=True)
     threshold = _shn_threshold(state, spec, step, n)
     pending = state.pending
     if spec.defers_shN and not has_slots:
-        pending = empty_updates(config, capacity, device)
+        pending = empty_updates(config, capacity, spec.num_cameras, device)
     state = state.replace(pending=pending, shn_threshold=threshold)
     loss, new, key, record, aux = compiled_step(spec)(*step_arguments(state, images, spec))
 
@@ -88,7 +89,7 @@ def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
     moves_rows = (
         refines or ends_stats or sorts_at(config, step, arrays, n, state.sorted_at, refined=False)
     )
-    if moves_rows or (step + 1) % config.shN_update_every == 0 or step + 1 == config.max_steps:
+    if moves_rows or (step + 1) % num_merged == 0 or step + 1 == config.max_steps:
         apply_updates(pending, config, step + 1, *arrays[:3], threshold, donate=True)
         # A refinement can make the arrays larger, so it should not find the old ones.
         pending = PendingUpdates() if moves_rows else pending._replace(num_steps=0)

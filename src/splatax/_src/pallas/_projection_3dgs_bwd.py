@@ -1121,8 +1121,7 @@ def _proj_3dgs_bwd_pallas(
                                 )
                                 _ptx_st_global_v4_f32(c0_f, c0_f, c0_f, c0_f, gq_ir, bn4_i64)
                 if fuse_adam:
-                    from ._adam_common import _mlir_adam_elem
-                    from .selective_adam import _mlir_adam_vec
+                    from ._adam_common import _mlir_adam_elem, _mlir_adam_vec4
 
                     coeffs = tuple(
                         arith.constant(f32, x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps)
@@ -1145,7 +1144,7 @@ def _proj_3dgs_bwd_pallas(
                                     gv_s,
                                     lr_s,
                                     *coeffs,
-                                    pv_pre_val=log_s,
+                                    p=log_s,
                                 )
                             else:
                                 _mlir_adam_elem(
@@ -1162,7 +1161,7 @@ def _proj_3dgs_bwd_pallas(
                     update = scf.IfOp(vis)
                     with ir.InsertionPoint(update.then_block):
                         bn4_i64 = arith.muli(arith.extsi(i64, bn_i32), arith.constant(i64, 4))
-                        _mlir_adam_vec(
+                        _mlir_adam_vec4(
                             q_ir,
                             out_map["mq"],
                             out_map["vq"],

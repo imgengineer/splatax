@@ -69,8 +69,8 @@ def test_trainer_conic_vjp_thin_gaussian():
 @pytest.mark.pallas
 def test_trainer_projection_activations():
     """The fused projection must hand the same values and activated-space VJP to Adam."""
+    from splatax._src.pallas._activations import prep_scales_opacities_pallas
     from splatax._src.pallas.projection import fully_fused_projection_pallas
-    from splatax._src.pallas.selective_adam import prep_scales_opacities_pallas
 
     means, quats, scales, _, _, vm, ks, _ = _make_scene(seed=83, n=131, c=1)
     means = means.at[::7, 2].set(-1.0)
@@ -543,7 +543,7 @@ def _projection_adam_step(params, m, v, rates, n: int, vm, ks, config: TrainConf
         aux=AuxState(),
         record=empty_record(jax.devices()[0]),
     )
-    pending = empty_updates(config, cap, jax.devices()[0])[1:]
+    pending = empty_updates(config, cap, 1, jax.devices()[0])[1:]
     return _step.compiled_step.__wrapped__(spec)(
         _step.StepState(*jax.tree.map(jnp.copy, (params, m, v)), pending, *stats),
         Batch(cameras, target),

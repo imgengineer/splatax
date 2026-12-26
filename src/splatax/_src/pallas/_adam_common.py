@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared scalar MLIR element updater of SelectiveAdam."""
+"""Adam updates inside of kernels."""
 
 from __future__ import annotations
 
@@ -13,66 +13,77 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
-from ._ptx import _ptx_ld_global_cs_f32, _ptx_rcp_approx, _ptx_st_global_cs_f32
+from ._ptx import _ptx_ld_global_v4_f32, _ptx_rcp_approx, _ptx_st_global_v4_f32
+
+
+def _updated(
+    p: ir.Value,
+    m: ir.Value,
+    v: ir.Value,
+    g: ir.Value,
+    lr: ir.Value,
+    b1: ir.Value,
+    rest_b1: ir.Value,
+    b2: ir.Value,
+    rest_b2: ir.Value,
+    eps: ir.Value,
+) -> tuple[ir.Value, ir.Value, ir.Value]:
+    """Parameter and moments after one update."""
+    m = math_d.fma(rest_b1, g, arith.mulf(b1, m))
+    v = math_d.fma(rest_b2, arith.mulf(g, g), arith.mulf(b2, v))
+    inverse = _ptx_rcp_approx(arith.addf(math_d.sqrt(v), eps))
+    return math_d.fma(arith.negf(arith.mulf(lr, m)), inverse, p), m, v
+
+
+def _is_nonzero(*values: ir.Value) -> ir.Value:
+    """Whether any of the values is not zero. The update changes nothing otherwise."""
+    zero = arith.constant(ir.F32Type.get(), 0.0)
+    result = arith.cmpf(arith.CmpFPredicate.UNE, values[0], zero)
+    for x in values[1:]:
+        result = arith.ori(result, arith.cmpf(arith.CmpFPredicate.UNE, x, zero))
+    return result
 
 
 def _mlir_adam_elem(
-    op_r: ir.Value,
-    om_r: ir.Value,
-    ov_r: ir.Value,
-    idx_v: ir.Value,
-    gv: ir.Value,
-    lr_val: ir.Value,
-    b1_c: ir.Value,
-    omb1_c: ir.Value,
-    b2_c: ir.Value,
-    omb2_c: ir.Value,
-    eps_c: ir.Value,
-    *,
-    cop_cs: bool = False,
-    skip_zero_state: bool = True,
-    pv_pre_val: ir.Value | None = None,
+    p_ref: ir.Value,
+    m_ref: ir.Value,
+    v_ref: ir.Value,
+    index: ir.Value,
+    g: ir.Value,
+    lr: ir.Value,
+    *coeffs: ir.Value,
+    p: ir.Value | None = None,
 ) -> None:
-    """In-place Adam step with fast ``rcp.approx``, FMA, streaming ``cs`` & exact zero-state skip.
+    """Update one element with the gradient ``g``. ``coeffs`` are b1, 1 - b1, b2, 1 - b2 and eps.
 
-    By default the parameter is loaded inside the zero-state branch, so elements whose gradient
-    and moments are all zero cost no parameter read. ``pv_pre_val`` supplies a value that was
-    already loaded together with the moments, which removes a dependent global round trip where the
-    update almost always runs (visibility-gated rows).
+    ``p`` is its value if the kernel has already loaded it together with others. It saves waiting
+    for the memory once more where the update almost always runs.
     """
-    f32 = ir.F32Type.get()
-    c0_f32 = arith.constant(f32, 0.0)
+    m, v = (memref_d.load(ref, [index]) for ref in (m_ref, v_ref))
+    if_nonzero = scf.IfOp(_is_nonzero(g, m, v))
+    with ir.InsertionPoint(if_nonzero.then_block):
+        p = memref_d.load(p_ref, [index]) if p is None else p
+        for x, ref in zip(_updated(p, m, v, g, lr, *coeffs), (p_ref, m_ref, v_ref), strict=True):
+            memref_d.store(x, ref, [index])
+        scf.yield_([])
 
-    def _ld(r: ir.Value) -> ir.Value:
-        return _ptx_ld_global_cs_f32(r, idx_v) if cop_cs else memref_d.load(r, [idx_v])
 
-    def _st(v: ir.Value, r: ir.Value) -> None:
-        if cop_cs:
-            _ptx_st_global_cs_f32(v, r, idx_v)
-        else:
-            memref_d.store(v, r, [idx_v])
-
-    mv_old, vv_old = _ld(om_r), _ld(ov_r)
-
-    def _emit_update() -> None:
-        pv = pv_pre_val if pv_pre_val is not None else _ld(op_r)
-        m_new = math_d.fma(omb1_c, gv, arith.mulf(b1_c, mv_old))
-        v_new = math_d.fma(omb2_c, arith.mulf(gv, gv), arith.mulf(b2_c, vv_old))
-        inv_den = _ptx_rcp_approx(arith.addf(math_d.sqrt(v_new), eps_c))
-        p_new = math_d.fma(arith.negf(arith.mulf(lr_val, m_new)), inv_den, pv)
-        _st(p_new, op_r)
-        _st(m_new, om_r)
-        _st(v_new, ov_r)
-
-    if skip_zero_state:
-        nz = arith.ori(
-            arith.cmpf(arith.CmpFPredicate.UNE, gv, c0_f32),
-            arith.cmpf(arith.CmpFPredicate.UNE, mv_old, c0_f32),
-        )
-        nz = arith.ori(nz, arith.cmpf(arith.CmpFPredicate.UNE, vv_old, c0_f32))
-        if_nz = scf.IfOp(nz)
-        with ir.InsertionPoint(if_nz.then_block):
-            _emit_update()
-            scf.yield_([])
-    else:
-        _emit_update()
+def _mlir_adam_vec4(
+    p_ref: ir.Value,
+    m_ref: ir.Value,
+    v_ref: ir.Value,
+    index: ir.Value,
+    grads: tuple[ir.Value, ...],
+    lr: ir.Value,
+    *coeffs: ir.Value,
+) -> None:
+    """Update four elements from ``index`` (int64, a multiple of 4) on, such as a quaternion."""
+    # The parameters are loaded together with the moments, instead of staying in registers during
+    # the computation of the gradient.
+    old = [_ptx_ld_global_v4_f32(ref, index) for ref in (p_ref, m_ref, v_ref)]
+    if_nonzero = scf.IfOp(_is_nonzero(*grads, *old[1], *old[2]))
+    with ir.InsertionPoint(if_nonzero.then_block):
+        new = [_updated(*x, g, lr, *coeffs) for *x, g in zip(*old, grads, strict=True)]
+        for values, ref in zip(zip(*new, strict=True), (p_ref, m_ref, v_ref), strict=True):
+            _ptx_st_global_v4_f32(*values, ref, index)
+        scf.yield_([])

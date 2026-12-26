@@ -640,8 +640,7 @@ def _proj_2dgs_bwd_pallas(
                     scf.yield_([c0_f] * len(act_tys))
 
             if fuse_adam:
-                from ._adam_common import _mlir_adam_elem
-                from .selective_adam import _mlir_adam_vec
+                from ._adam_common import _mlir_adam_elem, _mlir_adam_vec4
 
                 coeffs = tuple(arith.constant(f32, x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps))
                 grads = tuple(if_act.results)
@@ -662,7 +661,7 @@ def _proj_2dgs_bwd_pallas(
                                 gv_s,
                                 lr_s,
                                 *coeffs,
-                                pv_pre_val=log_s,
+                                p=log_s,
                             )
                         else:
                             _mlir_adam_elem(
@@ -678,7 +677,7 @@ def _proj_2dgs_bwd_pallas(
                 if_uq = scf.IfOp(vis_row)
                 with ir.InsertionPoint(if_uq.then_block):
                     q_a_i64 = arith.shli(arith.extsi(i64, bn_i32), arith.constant(i64, 2))
-                    _mlir_adam_vec(
+                    _mlir_adam_vec4(
                         q_ir,
                         out_map["mq"],
                         out_map["vq"],

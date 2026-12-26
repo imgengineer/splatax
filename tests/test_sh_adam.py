@@ -15,7 +15,7 @@ import optax
 import pytest
 
 from _pallas_helpers import _backend_env
-from _training import small_scene, state_arrays
+from _training import seen_from, small_scene, state_arrays
 from splatax import Gaussians
 from splatax._src.ops import spherical_harmonics
 from splatax._src.ops.adam import merged_sh_adam
@@ -23,7 +23,6 @@ from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.optim import selective_adam
 from splatax.optim._selective_adam import moment_specs
 from splatax.train import (
-    Batch,
     PendingUpdates,
     TrainConfig,
     TrainState,
@@ -42,8 +41,19 @@ _STORAGES = ("float32", "bfloat16", "bfloat16_row", "rmsprop_row")
 _ADAM = {"b1": 0.9, "b2": 0.999, "eps": 1e-15}
 
 
-def _inputs(storage: str, n: int, steps: int, degree: int, *, seed: int = 0) -> dict:
-    """Random arguments of ``merged_sh_adam`` for ``steps`` steps, and the bits as booleans."""
+def _packed(is_visible: np.ndarray) -> jax.Array:
+    """Booleans ``(..., n)`` as the bits of int32, ``(..., ceil(n / 32))``."""
+    *slots, n = is_visible.shape
+    padded = np.zeros((*slots, -(-n // 32) * 32), dtype=np.bool_)
+    padded[..., :n] = is_visible
+    bits = np.packbits(padded, axis=-1, bitorder="little")
+    return jnp.asarray(np.ascontiguousarray(bits).view(np.int32))
+
+
+def _inputs(
+    storage: str, n: int, steps: int, degree: int, *, cameras: int = 1, seed: int = 0
+) -> tuple[dict, np.ndarray]:
+    """Random arguments of ``merged_sh_adam``, and the bits as booleans ``(steps, cameras, n)``."""
     rng = np.random.default_rng(seed)
 
     def normal(*shape: int, scale: float = 1.0) -> jax.Array:
@@ -51,19 +61,17 @@ def _inputs(storage: str, n: int, steps: int, degree: int, *, seed: int = 0) -> 
 
     shN = normal(n, (degree + 1) ** 2 - 1, 3)
     m_spec, v_spec = moment_specs(shN, storage)
-    is_visible = rng.random((steps, n)) < 0.4
-    is_visible[:, 40:75] = False  # A whole block of the kernels
-    padded = np.zeros((steps, -(-n // 32) * 32), dtype=np.bool_)
-    padded[:, :n] = is_visible
-    bits = np.packbits(padded.reshape(steps, -1, 32), axis=-1, bitorder="little")
+    slots = steps, cameras
+    is_visible = rng.random((*slots, n)) < 0.4
+    is_visible[..., 40:75] = False  # A whole block of the kernels
     return {
         "shN": shN,
         "exp_avg": normal(*m_spec.shape, scale=1e-3).astype(m_spec.dtype),
         "exp_avg_sq": (normal(*v_spec.shape, scale=1e-3) ** 2).astype(v_spec.dtype),
         "means": normal(n, 3),
-        "color_grads": normal(steps, n, 3, scale=1e-3).astype(jnp.bfloat16),
-        "visible": jnp.asarray(bits.view(np.int32).reshape(steps, -1)),
-        "offsets": normal(steps, 3, scale=3.0),
+        "color_grads": normal(*slots, n, 3, scale=1e-3).astype(jnp.bfloat16),
+        "visible": _packed(is_visible),
+        "offsets": normal(*slots, 3, scale=3.0),
         "degrees": jnp.full(steps, degree, jnp.int32),
         "rates": jnp.asarray(rng.uniform(1e-4, 1e-3, steps), jnp.float32),
         "count": jnp.int32(steps),
@@ -72,27 +80,30 @@ def _inputs(storage: str, n: int, steps: int, degree: int, *, seed: int = 0) -> 
     }, is_visible
 
 
+@pytest.mark.parametrize("cameras", [1, 3])
 @pytest.mark.parametrize("storage", _STORAGES)
-def test_merged_updates_match_single_ones(storage):
+def test_merged_updates_match_single_ones(storage, cameras):
     """The updates are those of ``selective_adam`` with the gradients of ``spherical_harmonics``."""
     # Moments in bfloat16 are rounded after each single step, but only once after merged ones.
     steps = 1 if storage.startswith("bfloat16") else 4
-    args, is_visible = _inputs(storage, n=100, steps=steps, degree=2)
+    args, is_visible = _inputs(storage, n=100, steps=steps, degree=2, cameras=cameras)
     params, moments = args["shN"], (args["exp_avg"], args["exp_avg_sq"])
     for t in range(steps):
-        viewmats = jnp.eye(4).at[:3, 3].set(args["offsets"][t])[None]
+        viewmats = jnp.tile(jnp.eye(4), (cameras, 1, 1)).at[:, :3, 3].set(args["offsets"][t])
 
         def colors(shN, viewmats=viewmats):
             sh0 = jnp.zeros((shN.shape[0], 1, 3))
-            return spherical_harmonics(2, args["means"], viewmats, (sh0, shN))[0]
+            return spherical_harmonics(2, args["means"], viewmats, (sh0, shN))
 
         with _backend_env("jax"):
-            grads = jax.vjp(colors, params)[1](args["color_grads"][t].astype(jnp.float32))[0]
+            color_grads = args["color_grads"][t].astype(jnp.float32) * is_visible[t, ..., None]
+            grads = jax.vjp(colors, params)[1](color_grads)[0]
         optimizer = selective_adam(float(args["rates"][t]), moments=storage, **_ADAM)
         state = optimizer.init(params)._replace(
             exp_avg=moments[0], exp_avg_sq=moments[1], step=args["rounding_seed"]
         )
-        updates, state = optimizer.update(grads, state, visibility=jnp.asarray(is_visible[t]))
+        visibility = jnp.asarray(is_visible[t].any(axis=0))
+        updates, state = optimizer.update(grads, state, visibility=visibility)
         params, moments = optax.apply_updates(params, updates), (state.exp_avg, state.exp_avg_sq)
 
     for got, expected in zip(merged_sh_adam(**args, **_ADAM), (params, *moments), strict=True):
@@ -124,18 +135,30 @@ def _kernel(backend: str):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("degree", [1, 2, 3, 4])
-@pytest.mark.parametrize("storage", _STORAGES)
+@pytest.mark.parametrize(
+    "storage,degree,cameras",
+    [
+        *((storage, degree, 1) for storage in _STORAGES for degree in (1, 2, 3, 4)),
+        *(("bfloat16", degree, cameras) for degree, cameras in ((1, 2), (3, 3))),
+        *((storage, 3, 2) for storage in _STORAGES),
+    ],
+)
 @pytest.mark.parametrize("backend", _BACKENDS)
-def test_kernels_match_the_reference(backend, storage, degree):
+def test_kernels_match_the_reference(backend, storage, degree, cameras):
     """All rows, more steps than warps, and unused steps with bits of an earlier use."""
-    args, is_visible = _inputs(storage, n=1003, steps=11, degree=degree, seed=degree)
+    args, is_visible = _inputs(
+        storage, n=1003, steps=11, degree=degree, cameras=cameras, seed=degree
+    )
     args["count"] = jnp.int32(9)
     degrees = np.minimum([1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4], degree)
     if degree == 2:
         degrees[:9] = 1  # The kernels then leave out some coefficients.
     args["degrees"] = jnp.asarray(degrees, jnp.int32)
-    is_visible = is_visible[:9].any(axis=0)
+    if cameras > 1:
+        # Some rows of a step are not seen by any camera, and others by some of them.
+        is_visible[3, :, 100:600] = False
+        args["visible"] = _packed(is_visible)
+    is_visible = is_visible[:9].any(axis=(0, 1))
     for threshold in (None, 5e-7) if storage.endswith("_row") else (None,):
         args["threshold"] = None if threshold is None else jnp.float32(threshold)
         expected = merged_sh_adam(**args, **_ADAM)
@@ -220,21 +243,6 @@ def test_waiting_updates_belong_to_the_model(tmp_path: Path):
     _assert_same_arrays(after, after_resume)
 
 
-def _moving_camera(batch: Batch, step: int) -> Batch:
-    """Another camera in each step, and two in step 9."""
-    angles = [0.1 * step, -0.2] if step == 9 else [0.1 * step]
-    viewmats = np.tile(np.eye(4, dtype=np.float32), (len(angles), 1, 1))
-    for viewmat, a in zip(viewmats, angles, strict=True):
-        viewmat[:3, :3] = [[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]]
-        viewmat[:3, 3] = [-3 * np.sin(a), 0.1 * a, 3 - 3 * np.cos(a)]
-    cameras = dataclasses.replace(
-        batch.cameras,
-        viewmats=jnp.asarray(viewmats),
-        Ks=jnp.repeat(batch.cameras.Ks, len(angles), axis=0),
-    )
-    return Batch(cameras, jnp.repeat(batch.target_rgb, len(angles), axis=0))
-
-
 def _states(config: TrainConfig) -> tuple[TrainState, TrainState]:
     """Two states of constant coefficients, whose updates wait for one and for five steps."""
     gaussians, _ = small_scene(60, sh_degree=2)
@@ -255,8 +263,8 @@ def _states(config: TrainConfig) -> tuple[TrainState, TrainState]:
 def test_updates_can_wait(monkeypatch, backend, strategy):
     """If the coefficients stay as they are, the moments do not depend on the time of the updates.
 
-    The steps in between sort, refine and shrink the arrays, use several cameras, and wait for
-    another number of steps.
+    The steps in between sort, refine and shrink the arrays, use another number of cameras, and wait
+    for another number of steps.
     """
     schedule = {"refine_start_iter": 1, "refine_every": 7, "refine_stop_iter": 12}
     options = {"strategy": DefaultStrategy(grow_grad2d=1e-6, **schedule)}
@@ -272,7 +280,7 @@ def test_updates_can_wait(monkeypatch, backend, strategy):
             if step == 13:
                 config = dataclasses.replace(merged.config, shN_update_every=3)
                 merged = merged.replace(config=config)
-            views = _moving_camera(batch, step)
+            views = seen_from(batch, 0.1 * step, *([-0.2] if step == 9 else []))
             single, metrics = train_step(single, views)
             merged, merged_metrics = train_step(merged, views)
             np.testing.assert_allclose(merged_metrics.loss, metrics.loss, rtol=1e-6)
@@ -290,6 +298,23 @@ def test_updates_can_wait(monkeypatch, backend, strategy):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_updates_of_several_cameras_can_wait(backend):
+    """With two cameras, half as many steps wait."""
+    batch = small_scene(60)[1]
+    num_waiting = []
+    with _backend_env(backend):
+        single, merged = _states(TrainConfig(sh_degree_interval=1))
+        for step in range(5):
+            views = seen_from(batch, 0.1 * step, -0.2)
+            (single, _), (merged, _) = (train_step(s, views) for s in (single, merged))
+            _assert_same_arrays(merged, single)
+            num_waiting.append(merged.pending.num_steps)
+    assert num_waiting == [0, 0, 1, 0, 1]
+    assert merged.pending.slots == (2, 2) and jnp.any(single.exp_avg_sq.shN > 0)
+
+
+@pytest.mark.gpu
 @pytest.mark.pallas
 def test_threshold_includes_the_waiting_updates():
     """A new threshold for ``shn_active_ratio`` is a quantile of the second moments."""
@@ -303,7 +328,7 @@ def test_threshold_includes_the_waiting_updates():
     with _backend_env("pallas"):
         single, merged = _states(config)
         for step in range(8):
-            views = _moving_camera(batch, step)
+            views = seen_from(batch, 0.1 * step)
             (single, _), (merged, _) = (train_step(s, views) for s in (single, merged))
     assert merged.pending.num_steps == 1 and single.shn_threshold > 0
     np.testing.assert_allclose(merged.shn_threshold, single.shn_threshold, rtol=1e-5)

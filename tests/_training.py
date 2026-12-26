@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import Any
@@ -55,6 +56,20 @@ def small_scene(
     cameras = Cameras(jnp.eye(4)[None], jnp.array([K], dtype=jnp.float32), width, height)
     image = rng.uniform(size=(1, height, width, 3))
     return gaussians, Batch(cameras, jnp.asarray(image, dtype=jnp.float32))
+
+
+def seen_from(batch: Batch, *angles: float) -> Batch:
+    """The same image from cameras that turned around the scene by these angles."""
+    viewmats = np.tile(np.eye(4, dtype=np.float32), (len(angles), 1, 1))
+    for viewmat, a in zip(viewmats, angles, strict=True):
+        viewmat[:3, :3] = [[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]]
+        viewmat[:3, 3] = [-3 * np.sin(a), 0.1 * a, 3 - 3 * np.cos(a)]
+    cameras = dataclasses.replace(
+        batch.cameras,
+        viewmats=jnp.asarray(viewmats),
+        Ks=jnp.repeat(batch.cameras.Ks, len(angles), axis=0),
+    )
+    return Batch(cameras, jnp.repeat(batch.target_rgb, len(angles), axis=0))
 
 
 def held_out_frame(camera: ColmapCamera, image: Array, camera_idx: int = 0) -> Any:

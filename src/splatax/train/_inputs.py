@@ -59,7 +59,6 @@ def step_spec(state: TrainState, batch: Batch, max_intersections: int | None) ->
         backend == "pallas"
         and has_shN
         and cameras.num_cameras == 1
-        and not config.pose_opt
         and not jax.config.jax_enable_x64
     )
     return StepSpec(
@@ -94,8 +93,7 @@ def step_spec(state: TrainState, batch: Batch, max_intersections: int | None) ->
         shn_gate=config.shn_active_ratio < 1.0
         and has_shN
         and backend == "pallas"
-        and cameras.num_cameras == 1
-        and not config.pose_opt,
+        and cameras.num_cameras == 1,
         tile_sampling=config.tile_bwd_keep_ratio < 1.0,
     )
 

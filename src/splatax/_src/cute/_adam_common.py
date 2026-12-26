@@ -81,32 +81,6 @@ def _adam_update_elem_pv(
 
 
 @cute.jit
-def _adam_update_elem_cs(
-    p: cute.Tensor,
-    m: cute.Tensor,
-    v: cute.Tensor,
-    idx,
-    gv: cute.Float32,
-    lr_val: cute.Float32,
-    b1: float,
-    b2: float,
-    one_m_b1: float,
-    one_m_b2: float,
-    eps: float,
-):
-    m_old = cute.arch.load(m.iterator + idx, cutlass.Float32, cop="cs")
-    v_old = cute.arch.load(v.iterator + idx, cutlass.Float32, cop="cs")
-    if gv != cute.Float32(0.0) or m_old != cute.Float32(0.0) or v_old != cute.Float32(0.0):
-        pv = cute.arch.load(p.iterator + idx, cutlass.Float32, cop="cs")
-        mv = b1 * m_old + one_m_b1 * gv
-        vv = b2 * v_old + one_m_b2 * gv * gv
-        pv_new = pv - lr_val * mv * cute.arch.rcp_approx(cute.sqrt(vv) + eps)
-        cute.arch.store(p.iterator + idx, pv_new, cop="cs")
-        cute.arch.store(m.iterator + idx, mv, cop="cs")
-        cute.arch.store(v.iterator + idx, vv, cop="cs")
-
-
-@cute.jit
 def _compute_sh_bases_from_unit_dir(
     x: cute.Float32,
     y: cute.Float32,

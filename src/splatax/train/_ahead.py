@@ -66,7 +66,8 @@ def compile_ahead(state: TrainState, batch: Batch) -> None:
     for size in sizes:
         spec = _compile_step_soon(state, batch, step, size)
         if spec.defers_shN:
-            compile_soon(("updates", config, size), _compile_updates, _shapes_at(state, step, size))
+            key = ("updates", config, size, spec.num_cameras)
+            compile_soon(key, _compile_updates, _shapes_at(state, step, size), spec.num_cameras)
     if any(refines_at(config, s) for s in range(step, last + 1)):
         for size in sizes:
             key = ("refinement", config, capacity, size)
@@ -110,15 +111,17 @@ def _compile_step(state: TrainState, batch: Batch, spec: StepSpec) -> None:
     config, device = state.config, array_device(state.params.means)
     stats = empty_stats(config, state.step, spec.capacity, device, state.stats.num_initial)
     if spec.defers_shN:
-        state = state.replace(pending=empty_updates(config, spec.capacity, device))
+        pending = empty_updates(config, spec.capacity, spec.num_cameras, device)
+        state = state.replace(pending=pending)
     compiled_step(spec)(*step_arguments(state.replace(stats=stats), batch, spec))
 
 
-def _compile_updates(state: TrainState) -> None:
-    config, device = state.config, array_device(state.params.means)
-    pending = empty_updates(config, state.params.means.shape[0], device)
-    pending = pending._replace(num_steps=pending.num_slots)
-    up_to_date(state.replace(step=pending.num_slots, pending=pending), donate=True)
+def _compile_updates(state: TrainState, num_cameras: int) -> None:
+    device, capacity = array_device(state.params.means), state.params.means.shape[0]
+    pending = empty_updates(state.config, capacity, num_cameras, device)
+    num_steps = pending.slots[0]
+    state = state.replace(step=num_steps, pending=pending._replace(num_steps=num_steps))
+    up_to_date(state, donate=True)
 
 
 def _compile_refinements(state: TrainState, capacity: int) -> None:

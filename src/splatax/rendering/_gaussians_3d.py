@@ -307,6 +307,7 @@ def project_3d(
         coeffs: tuple[Array, Array] | None,
         colors: Array | None,
         extras: Array | None,
+        color_carrier: Array | None,
     ) -> tuple[Array, int, int]:
         """Concatenate color, extras and depth to ``[..., C, N, D]``."""
         if pack_sh3 is not None:
@@ -333,6 +334,8 @@ def project_3d(
                     options,
                     visible_only,
                 )
+                if color_carrier is not None:
+                    rgb = jax.lax.stop_gradient(rgb) + color_carrier
             else:
                 assert colors is not None
                 rgb = per_camera(colors, batch_shape, cams.num_cameras, N)
@@ -401,6 +404,7 @@ def project_3d(
                     else (one(coeffs[0], c, cam_ax + 4), one(coeffs[1], c, cam_ax + 4)),
                     one(colors, c, cam_ax + 3),
                     one(extras, c, extras_ndim),
+                    one(options.color_carrier, c, cam_ax + 3),
                 )
             )
         local = _map_projections(lambda *xs: jnp.concatenate(xs, axis=cam_ax), *projections)
@@ -408,7 +412,9 @@ def project_3d(
         color_dim, extra_dim = shaded[0][1:]
     else:
         local = project(cameras, means2d_perturbation)
-        features, color_dim, extra_dim = shade(cameras, local, coeffs, colors, extras)
+        features, color_dim, extra_dim = shade(
+            cameras, local, coeffs, colors, extras, options.color_carrier
+        )
 
     # Every device receives the Gaussians of all devices for its own cameras.
     shared = local
@@ -621,7 +627,7 @@ def render_3d(
     # Compact RGB training already has the clamped colors in rasterizer shared memory.
     # Apply their derivative there so the dense RGB array can die after packing.
     sh_colors = None
-    if options.defer_sh_grad and not p.visible_only:
+    if options.color_carrier is not None or (options.defer_sh_grad and not p.visible_only):
         sh_colors = features if n_color == total_ch else features[..., :n_color]
     return Rendered(
         image=jnp.concatenate(parts, axis=-1) if len(parts) > 1 else parts[0],

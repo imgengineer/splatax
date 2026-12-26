@@ -94,8 +94,8 @@ class TrainConfig:
         shN_update_every: Number of steps after which the GPU back ends update ``shN``, from 1 to
             32. They then apply the updates of all these steps in one pass over the memory, which
             is much faster. The images in between show coefficients that are up to this number of
-            steps old. The gradients that wait take 6 bytes per Gaussian and step. Steps with
-            several cameras or ``pose_opt`` always update ``shN`` themselves.
+            steps old. The gradients that wait take 6 bytes per Gaussian and image. With ``C``
+            images per step, the number of steps is therefore ``shN_update_every // C``, at least 1.
         shn_active_ratio: Fraction of the Gaussians whose ``shN`` is rendered and trained: those
             with the largest second moments. Values below 1 require ``"bfloat16_row"`` or
             ``"rmsprop_row"`` moments and have an effect only on the Pallas backend with one

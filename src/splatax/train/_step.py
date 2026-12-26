@@ -81,20 +81,15 @@ class StepSpec(NamedTuple):
     tile_sampling: bool = False
 
     @property
-    def fuses_optimizer(self) -> bool:
-        """Whether one kernel computes the last part of the gradients and updates the parameters."""
-        return self.backend != "jax" and self.num_cameras == 1 and self.pose_opt is None
-
-    @property
     def defers_shN(self) -> bool:
         """Whether the step leaves the update of ``shN`` to a later one, see ``PendingUpdates``."""
-        return self.fuses_optimizer and bool(self.render.sh_degree)
+        return self.backend != "jax" and bool(self.render.sh_degree)
 
     @property
     def fuses_projection(self) -> bool:
         """Whether the projection kernel takes logarithmic scales and opacity logits."""
         methods = {"pallas": ("3dgs", "2dgs"), "cute": ("3dgs",), "jax": ()}[self.backend]
-        return self.render.method in methods and not self.has_aux
+        return self.render.method in methods and self.num_cameras == 1 and not self.has_aux
 
 
 class StepState(NamedTuple):
@@ -153,7 +148,7 @@ def _compiled_step(
     is_active = None
     if spec.is_padded:
         is_active = jnp.arange(spec.capacity, dtype=jnp.int32) < inputs.num_gaussians
-    update = _fused_update if spec.fuses_optimizer else _update
+    update = _update if spec.backend == "jax" else _fused_update
     loss, state, record, aux_grads = update(spec, state, batch, inputs, is_active)
     aux = _updated_aux(spec, inputs.aux, aux_grads)
     key = None
@@ -290,6 +285,8 @@ class _FusedInputs(NamedTuple):
     scales: Array
     opacities: Array
     means2d: Array
+    colors: Array | None
+    pose_embeds: Array | None
     post_params: Any
     projection: tuple[Array, ...] | None
 
@@ -307,18 +304,18 @@ def _projection_zeros(spec: StepSpec) -> tuple[Array, ...]:
 def _fused_update(
     spec: StepSpec, state: StepState, batch: Batch, inputs: StepInputs, is_active: Array | None
 ) -> tuple[Array, StepState, Array, _AuxGrads]:
-    """Update the parameters with a kernel that also ends the backward pass."""
+    """Update the parameters with the kernels of a GPU, which also end the backward pass."""
     if spec.backend == "cute":
+        from .._src.cute._activations import prep_scales_opacities_cute as activate
         from .._src.cute._adam_tail import selective_adam_trainer_tail_cute as optimizer
         from .._src.cute.projection import _projection_adam_cute as projection_optimizer
-        from .._src.cute.selective_adam import prep_scales_opacities_cute as activate
     else:
+        from .._src.pallas._activations import prep_scales_opacities_pallas as activate
         from .._src.pallas._adam_tail import selective_adam_trainer_tail_pallas as optimizer
         from .._src.pallas.projection import _projection_adam_pallas as projection_optimizer
-        from .._src.pallas.selective_adam import prep_scales_opacities_pallas as activate
 
     params, exp_avgs, exp_avg_sqs = state.params, state.exp_avgs, state.exp_avg_sqs
-    config, cameras = spec.render, batch.cameras
+    config = spec.render
     is_2dgs = config.method == "2dgs"
     render: Any = render_2d if is_2dgs else render_3d
     assert config.sh_degree is not None
@@ -327,11 +324,12 @@ def _fused_update(
     scales, opacities = params["scales"], params["opacities"]
     if not raw:
         scales, opacities = activate(scales, opacities)
-    # The optimizer kernel only needs the gradient of the colors.
+    # The optimizer kernels only need the gradients of the colors.
     fuses_sh = params["shN"].size > 0
+    has_one_camera, size = spec.num_cameras == 1, (spec.num_cameras, spec.capacity)
     options = _options(spec)._replace(
         raw_activations=raw,
-        defer_sh_grad=fuses_sh,
+        defer_sh_grad=fuses_sh and has_one_camera,
         active_sh_degree=inputs.sh_degree,
         shN_gate=None
         if inputs.shn_threshold is None
@@ -339,6 +337,9 @@ def _fused_update(
     )
 
     def loss_fn(args: _FusedInputs):
+        cameras = batch.cameras
+        if spec.pose_opt is not None:
+            cameras = correct_poses(args.pose_embeds, cameras, batch.image_ids)
         gaussians = ActivatedGaussians(
             args.params["means"],
             args.params["quats"],
@@ -352,7 +353,9 @@ def _fused_update(
             cameras,
             config,
             means2d_perturbation=args.means2d,
-            options=options._replace(projection_carriers=args.projection),
+            options=options._replace(
+                projection_carriers=args.projection, color_carrier=args.colors
+            ),
         )
         # The optimizer kernel adds the gradients of the regularization.
         loss = regularization(
@@ -365,25 +368,28 @@ def _fused_update(
             num_gaussians=inputs.num_gaussians,
         )
         record = _pair_record(out, inputs.record)
-        return loss, (out.radii, record, out.sh_colors, out.projected, out.vis_words)
+        offsets = _camera_offsets(cameras.viewmats, cameras.viewmats_end)
+        return loss, (record, offsets, out.radii, out.sh_colors, out.projected, out.vis_words)
 
     args = _FusedInputs(
         params={name: params[name] for name in ("means", "quats", "sh0", "shN")},
         scales=scales,
         opacities=opacities,
-        means2d=jnp.zeros((1, spec.capacity, 2), dtype=jnp.float32),
+        means2d=jnp.zeros((*size, 2), dtype=jnp.float32),
+        colors=None if has_one_camera or not fuses_sh else jnp.zeros((*size, 3), dtype=jnp.float32),
+        pose_embeds=inputs.aux.pose_embeds,
         post_params=inputs.aux.post_params,
         projection=_projection_zeros(spec) if raw and fuses_sh else None,
     )
-    (loss, (radii, record, sh_colors, projected, vis_words)), grads = jax.value_and_grad(
-        loss_fn, has_aux=True
-    )(args)
+    (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(args)
+    record, offsets, radii, sh_colors, projected, vis_words = aux
     g_params, g_opacities = grads.params, grads.opacities
 
     num_gaussians = inputs.num_gaussians
     if projected is not None:
         # The renderer did not go back through the projection. This kernel does, and updates the
         # quaternions and scales.
+        cameras = batch.cameras
         rows = num_gaussians if spec.is_padded else jnp.int32(spec.capacity)
         common: dict[str, Any] = {
             "n_active": rows,
@@ -436,13 +442,27 @@ def _fused_update(
                 **common,
             )
 
-    pending = None
+    stats = state.grad2d, state.count, state.radii
+    color_grads = visible = pending = None
     if state.pending is not None:
-        assert inputs.slot is not None
-        color_grads, visible, offsets = state.pending
-        pending = (color_grads, visible, inputs.slot)
-        offset = _camera_offsets(cameras.viewmats, cameras.viewmats_end)[0]
-        offsets = offsets.at[inputs.slot].set(offset)
+        color_grads, visible, old_offsets = state.pending
+        offsets = old_offsets.at[inputs.slot].set(offsets)
+    if has_one_camera:
+        pending = None if color_grads is None else (color_grads, visible, inputs.slot)
+    else:
+        # The kernel does the following itself for one camera.
+        is_visible = _is_visible(radii, is_active)
+        bits = _packed_bits(is_visible)
+        vis_words = jnp.bitwise_or.reduce(bits, axis=0)
+        if fuses_sh:
+            g_colors = jnp.where(sh_colors > 0.0, grads.colors, 0.0)
+            g_params["sh0"], sh_colors = jnp.sum(g_colors, axis=0)[:, None], None
+            if color_grads is not None and visible is not None:
+                color_grads = color_grads.at[inputs.slot].set(g_colors.astype(jnp.bfloat16))
+                visible = visible.at[inputs.slot].set(bits)
+        if spec.has_stats:
+            stats = _accumulated(spec, stats, grads.means2d, radii, is_visible)
+    fuses_stats = spec.has_stats and has_one_camera
     gradients = {**g_params, "scales": grads.scales, "opacities": g_opacities}
     new_params, new_avgs, new_avg_sqs, grad2d, count, max_radii, new_pending = optimizer(
         _in_order(params)[:5],
@@ -452,10 +472,10 @@ def _fused_update(
         scales_act=None if raw else scales,
         opacities_act=None if raw else opacities,
         radii=radii,
-        raw_2d=grads.means2d if spec.has_stats else jnp.zeros((1,), dtype=jnp.float32),
-        grad2d=state.grad2d,
-        count=state.count,
-        radii_stat=state.radii,
+        raw_2d=grads.means2d if fuses_stats else jnp.zeros((1,), dtype=jnp.float32),
+        grad2d=stats[0],
+        count=stats[1],
+        radii_stat=stats[2],
         n_active=num_gaussians,
         lrs=inputs.learning_rates,
         b1=B1,
@@ -464,8 +484,8 @@ def _fused_update(
         scale_x=spec.width / 2.0,
         scale_y=spec.height / 2.0,
         inv_max_wh=1.0 / max(spec.width, spec.height),
-        fuse_stats=spec.has_stats,
-        need_radii_stat=spec.has_radii,
+        fuse_stats=fuses_stats,
+        need_radii_stat=spec.has_radii and has_one_camera,
         is_bucketed=spec.is_padded,
         sh_colors=sh_colors,
         # Without the colors, the rasterizer has applied the derivative of their clamping.
@@ -476,16 +496,18 @@ def _fused_update(
         vis_words=vis_words,
         pending=pending,
     )
+    if new_pending is not None:
+        color_grads, visible = new_pending
     state = StepState(
         _named((*new_params, params["shN"])),
         _named((*new_avgs, exp_avgs["shN"])),
         _named((*new_avg_sqs, exp_avg_sqs["shN"])),
-        None if new_pending is None else (*new_pending, offsets),
+        None if color_grads is None or visible is None else (color_grads, visible, offsets),
         grad2d,
         count,
         max_radii,
     )
-    return loss, state, record, _AuxGrads(None, grads.post_params)
+    return loss, state, record, _AuxGrads(grads.pose_embeds, grads.post_params)
 
 
 def _in_order(arrays: _Params) -> tuple[Array, Array, Array, Array, Array, Array]:
@@ -496,6 +518,40 @@ def _in_order(arrays: _Params) -> tuple[Array, Array, Array, Array, Array, Array
 
 def _named(arrays: tuple[Array, ...]) -> _Params:
     return dict(zip(NAMES, arrays, strict=True))
+
+
+def _is_visible(radii: Array, is_active: Array | None) -> Array:
+    """Whether each camera sees each Gaussian, ``(C, N)``."""
+    is_visible = jnp.all(radii > 0, axis=-1)
+    return is_visible if is_active is None else is_visible & is_active
+
+
+def _packed_bits(x: Array) -> Array:
+    """Booleans ``(C, N)`` as the bits of int32, ``(C, ceil(N / 32))``."""
+    padded = jnp.pad(x, ((0, 0), (0, -x.shape[1] % 32))).reshape(x.shape[0], -1, 32)
+    bits = padded.astype(jnp.uint32) << jnp.arange(32, dtype=jnp.uint32)
+    return jax.lax.bitcast_convert_type(jnp.sum(bits, axis=-1, dtype=jnp.uint32), jnp.int32)
+
+
+def _accumulated(
+    spec: StepSpec,
+    stats: tuple[Array, Array, Array],
+    g_means2d: Array,
+    radii: Array,
+    is_visible: Array,
+) -> tuple[Array, Array, Array]:
+    """The statistics after a step, as in ``DefaultStrategy.accumulate``."""
+    grad2d, count, max_radii = stats
+    size = np.array([spec.width, spec.height], dtype=np.float32)
+    scaled = g_means2d * jnp.asarray(size / 2.0 * spec.num_cameras)
+    norms = jnp.where(is_visible, jnp.linalg.norm(scaled, axis=-1), 0.0)
+    grad2d = grad2d + jnp.sum(norms, axis=0)
+    count = count + jnp.sum(is_visible.astype(jnp.float32), axis=0)
+    if spec.has_radii:
+        largest = jnp.max(jnp.where(is_visible, jnp.max(radii, axis=-1), 0), axis=0)
+        fraction = largest.astype(jnp.float32) * (1.0 / max(spec.width, spec.height))
+        max_radii = jnp.maximum(max_radii, fraction)
+    return grad2d, count, max_radii
 
 
 class _Inputs(NamedTuple):
@@ -510,7 +566,7 @@ class _Inputs(NamedTuple):
 def _update(
     spec: StepSpec, state: StepState, batch: Batch, inputs: StepInputs, is_active: Array | None
 ) -> tuple[Array, StepState, Array, _AuxGrads]:
-    """Update the parameters after the backward pass."""
+    """Update the parameters without the kernels of a GPU."""
     render: Any = render_2d if spec.render.method == "2dgs" else render_3d
 
     def loss_fn(args: _Inputs):
@@ -551,64 +607,13 @@ def _update(
     )
     (loss, (radii, record)), grads = jax.value_and_grad(loss_fn, has_aux=True)(args)
 
-    radii = radii.astype(jnp.float32)
-    is_visible = jnp.all(radii > 0.0, axis=-1)
-    if is_active is not None:
-        is_visible = is_visible & is_active
-    params, exp_avgs, exp_avg_sqs = _optimized(
-        spec, state, grads.params, inputs, jnp.any(is_visible, axis=0), is_active
-    )
-
-    grad2d, count, max_radii = state.grad2d, state.count, state.radii
-    if spec.has_stats:
-        # As in `DefaultStrategy.accumulate`.
-        size = np.array([spec.width, spec.height], dtype=np.float32)
-        scaled = grads.means2d * jnp.asarray(size / 2.0 * spec.num_cameras)
-        norms = jnp.where(is_visible, jnp.linalg.norm(scaled, axis=-1), 0.0)
-        grad2d = grad2d + jnp.sum(norms, axis=0)
-        count = count + jnp.sum(is_visible.astype(jnp.float32), axis=0)
-        if spec.has_radii:
-            largest = jnp.where(is_visible, jnp.max(radii, axis=-1), 0.0)
-            fraction = jnp.max(largest, axis=0) * (1.0 / max(spec.width, spec.height))
-            max_radii = jnp.maximum(max_radii, fraction)
-    state = StepState(params, exp_avgs, exp_avg_sqs, None, grad2d, count, max_radii)
-    return loss, state, record, _AuxGrads(grads.pose_embeds, grads.post_params)
-
-
-def _optimized(
-    spec: StepSpec,
-    state: StepState,
-    grads: _Params,
-    inputs: StepInputs,
-    is_visible: Array,
-    is_active: Array | None,
-) -> tuple[_Params, _Params, _Params]:
-    """New parameters and moments of the visible Gaussians."""
+    is_visible = _is_visible(radii, is_active)
     # The regularization also moves the Gaussians that no camera sees.
     is_dense = {"scales": spec.loss.scale_reg > 0, "opacities": spec.loss.opacity_reg > 0}
-    new: tuple[_Params, _Params, _Params] = ({}, {}, {})
-    names = list(NAMES)
-    if spec.backend != "jax" and not any(is_dense.values()):
-        if spec.backend == "cute":
-            from .._src.cute.selective_adam import selective_adam_fused6_cute as fused_adam
-        else:
-            from .._src.pallas.selective_adam import selective_adam_fused6_pallas as fused_adam
-
-        groups, names = [state.params, grads, state.exp_avgs, state.exp_avg_sqs], []
-        if spec.shN_moments != "float32":
-            # The kernel does not know this storage, and only updates the other parameters.
-            empty = jnp.zeros((spec.capacity, 0, 3), dtype=jnp.float32)
-            groups, names = [group | {"shN": empty} for group in groups], ["shN"]
-        params, gradients, avgs, avg_sqs = map(_in_order, groups)
-        updated = fused_adam(
-            params, gradients, avgs, avg_sqs, is_visible, inputs.learning_rates, B1, B2, EPS
-        )
-        new = _named(updated[0]), _named(updated[1]), _named(updated[2])
-
-    for name in names:
-        rows = is_active if is_dense.get(name) else is_visible
-        rate = inputs.learning_rates[NAMES.index(name)]
-        param, grad = state.params[name], grads[name]
+    params, exp_avgs, exp_avg_sqs = {}, {}, {}
+    for i, name in enumerate(NAMES):
+        rows = is_active if is_dense.get(name) else jnp.any(is_visible, axis=0)
+        param, grad, rate = state.params[name], grads.params[name], inputs.learning_rates[i]
         m, v = state.exp_avgs[name], state.exp_avg_sqs[name]
         if name == "shN" and spec.shN_moments in ("bfloat16_row", "rmsprop_row"):
             assert spec.render.sh_degree is not None
@@ -617,12 +622,15 @@ def _optimized(
                 param, grad, m, v, rows, rate, B1, B2, EPS, active_elems=active
             )
         else:
-            m32, v32 = m.astype(jnp.float32), v.astype(jnp.float32)
-            param, m32, v32 = adam(param, grad, m32, v32, rows, rate, B1, B2, EPS)
-            if v.dtype == jnp.bfloat16:
+            dtype = v.dtype
+            param, m, v = adam(param, grad, m, v, rows, rate, B1, B2, EPS)
+            if dtype == jnp.bfloat16:
                 assert inputs.rounding_seed is not None
-                v32 = _f32_to_bf16_sr(v32, inputs.rounding_seed)
-            m, v = m32.astype(m.dtype), v32
-        for group, x in zip(new, (param, m, v), strict=True):
-            group[name] = x
-    return new
+                m, v = m.astype(dtype), _f32_to_bf16_sr(v, inputs.rounding_seed)
+        params[name], exp_avgs[name], exp_avg_sqs[name] = param, m, v
+
+    stats = state.grad2d, state.count, state.radii
+    if spec.has_stats:
+        stats = _accumulated(spec, stats, grads.means2d, radii, is_visible)
+    state = StepState(params, exp_avgs, exp_avg_sqs, None, *stats)
+    return loss, state, record, _AuxGrads(grads.pose_embeds, grads.post_params)
