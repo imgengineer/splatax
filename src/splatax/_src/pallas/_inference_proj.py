@@ -40,7 +40,6 @@ from ..constants import (
     SH_C3_3B as _C3_3B,
 )
 from ._inference_common import (
-    _NEG_HALF_LOG2E,
     _NEG_LOG2E,
     _fmax,
     _fmin,
@@ -52,6 +51,7 @@ from ._inference_common import (
     _ptx_ld_global_v2_f16_as_i32,
     _ptx_ld_global_v4_f16_as_i32,
 )
+from ._isect_accutile import _mlir_row_conic
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat
 from ._ptx import (
@@ -120,7 +120,7 @@ def infer_proj_sh_pallas(
     omit_rad = bool(omit_soa and has_tc)
     n_out = 7 if has_tc else 6
     if has_tc:
-        from ._isect_accutile import _mlir_accutile_count_3dgs
+        from ._isect_accutile import _mlir_accutile_count_3dgs, _mlir_conic_of_row
 
     means_1d = means_planar.astype(jnp.float32).reshape(-1)
     qso_1d = qso_packed.astype(jnp.float16).reshape(-1)
@@ -942,13 +942,9 @@ def infer_proj_sh_pallas(
                         if write_aos:
                             aos_base = arith.muli(i_i64, arith.constant(i64, 8))
                             rg_f = arith.bitcast(f32, _ptx_half2_pack(rgb_r, rgb_g))
-                            c_neg_half_l2e = arith.constant(f32, float(_NEG_HALF_LOG2E))
-                            c_neg_l2e = arith.constant(f32, float(_NEG_LOG2E))
                             cull_lim = _mlir_cull_limit_f16_safe(con0, con1, con2, opac)
-                            s0_aos = arith.mulf(con0, c_neg_half_l2e)
-                            s1_aos = arith.mulf(con1, c_neg_l2e)
-                            s2_aos = arith.mulf(con2, c_neg_half_l2e)
-                            lim_e = arith.mulf(cull_lim, c_neg_l2e)
+                            s0_aos, s1_aos, s2_aos = _mlir_row_conic((con0, con1, con2))
+                            lim_e = arith.mulf(cull_lim, arith.constant(f32, float(_NEG_LOG2E)))
                             b0_f = arith.bitcast(f32, _ptx_half2_pack(rgb_b, lim_e))
                             if use_bw_v8:
                                 _ptx_st_global_v8_f32(
@@ -994,6 +990,9 @@ def infer_proj_sh_pallas(
                                 arith.cmpi(arith.CmpIPredicate.sgt, rx_i, c0_i32),
                                 arith.cmpi(arith.CmpIPredicate.sgt, ry_i, c0_i32),
                             )
+                            conic: tuple[ir.Value, ...] = (con0, con1, con2)
+                            if write_aos:
+                                conic = _mlir_conic_of_row(_mlir_row_conic(conic))
                             if_tc = scf.IfOp(tc_vis, [i32], has_else=True)
                             with ir.InsertionPoint(if_tc.then_block):
                                 scf.yield_(
@@ -1001,9 +1000,7 @@ def infer_proj_sh_pallas(
                                         _mlir_accutile_count_3dgs(
                                             u2d,
                                             v2d,
-                                            con0,
-                                            con1,
-                                            con2,
+                                            *conic,
                                             opac,
                                             tile_size=tc_ts,
                                             tile_width=tc_tw,

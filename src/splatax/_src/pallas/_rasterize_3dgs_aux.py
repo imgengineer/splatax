@@ -25,6 +25,7 @@ from jaxlib.mlir.dialects import (
 )
 
 from ..constants import ALPHA_THRESHOLD, TRANSMITTANCE_THRESHOLD
+from ._isect_accutile import _mlir_row_conic
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
 from ._ptx import (
@@ -358,6 +359,34 @@ _L2_RADII_SKIP_MAX_BYTES: int = 32_000_000
 
 
 _L2_RADII_SKIP_MAX_BYTES_BLACKWELL: int = 96_000_000
+
+
+def _mlir_row_3dgs(
+    mx: ir.Value,
+    my: ir.Value,
+    conic: tuple[ir.Value, ir.Value, ir.Value],
+    opacity: ir.Value,
+    colors: list[ir.Value],
+    tile_size: int,
+) -> list[ir.Value]:
+    """Row of a Gaussian for the rasterizers: 2D mean, conic, opacity and colors.
+
+    If it has room, limits for the culling are at its end, and the conic for tiles of 16 pixels is
+    that of :func:`_mlir_row_conic`.
+    """
+    f32 = ir.F32Type.get()
+    stride = _aos_stride_3dgs(len(colors))
+    cull_slot = _aos_cull_slot_3dgs(len(colors), stride)
+    is_scaled = tile_size == 16 and cull_slot is not None
+    row = [mx, my, *(_mlir_row_conic(conic) if is_scaled else conic), opacity, *colors]
+    row += [arith.constant(f32, 0.0)] * (stride - len(row))
+    if cull_slot is not None:
+        if tile_size == 8:
+            row[cull_slot : cull_slot + 2] = _mlir_cull_extents(*conic, opacity)
+        else:
+            limit = _mlir_cull_limit(*conic, opacity)
+            row[cull_slot] = arith.mulf(limit, arith.constant(f32, float(_NEG_LOG2E)))
+    return row
 
 
 def _aos_cull_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
@@ -982,7 +1011,6 @@ def _pack_aos_3dgs_pallas(
     cnt_arg = vis_count_1d if use_compact else jnp.zeros((1,), dtype=jnp.int32)
     rad_arg = radii_1d if use_radii else jnp.zeros((1,), dtype=jnp.int32)
     use_bw_v8 = bool(_is_blackwell() and aos_stride % 8 == 0)
-    cull_slot = _aos_cull_slot_3dgs(cdim, aos_stride)
 
     sh_args = () if sh3 is None else sh3
     n_inputs = 7 + len(sh_args)
@@ -1016,7 +1044,6 @@ def _pack_aos_3dgs_pallas(
             with ir.InsertionPoint(if_cta.then_block):
                 tid = gpu_d.thread_id(gpu_d.Dimension.x)
                 out_i32 = arith.addi(cta_base, arith.index_cast(i32, tid))
-                c0_f32 = arith.constant(f32, 0.0)
                 if_in = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, out_i32, lim))
                 with ir.InsertionPoint(if_in.then_block):
                     src_i32 = (
@@ -1056,29 +1083,10 @@ def _pack_aos_3dgs_pallas(
                                 bands=15,
                                 degree=memref_d.load(degree_ir, [arith.constant(idx_ty, 0)]),
                             )
-                        scale_aos = tile_size == 16 and cull_slot is not None
-                        if scale_aos:
-                            assert cull_slot is not None
-                            c_nh = arith.constant(f32, float(_NEG_HALF_LOG2E))
-                            c_nl = arith.constant(f32, float(_NEG_LOG2E))
-                            cull_e = arith.mulf(_mlir_cull_limit(c0, c1, c2, op), c_nl)
-                            s0 = arith.mulf(c0, c_nh)
-                            s1 = arith.mulf(c1, c_nl)
-                            s2 = arith.mulf(c2, c_nh)
-                            vals: list[ir.Value] = [mx, my, s0, s1, s2, op, *cols]
-                        else:
-                            vals = [mx, my, c0, c1, c2, op, *cols]
-                        while len(vals) < aos_stride:
-                            vals.append(c0_f32)
+                        vals = _mlir_row_3dgs(mx, my, (c0, c1, c2), op, cols, tile_size)
+                        assert len(vals) == aos_stride
                         if use_compact and gid_slot is not None:
                             vals[gid_slot] = arith.bitcast(f32, src_i32)
-                        if cull_slot is not None:
-                            if tile_size == 8:
-                                vals[cull_slot], vals[cull_slot + 1] = _mlir_cull_extents(
-                                    c0, c1, c2, op
-                                )
-                            else:
-                                vals[cull_slot] = cull_e
                         if use_bw_v8:
                             for v_i in range(aos_stride // 8):
                                 off_i64 = (

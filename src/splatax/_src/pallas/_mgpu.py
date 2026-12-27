@@ -488,6 +488,19 @@ def mgpu_zero_buffers_warp32(
     return (res,) if not isinstance(res, tuple) else tuple(res)
 
 
+def mgpu_empty(
+    shape: tuple[int, ...], dtype: Any, after: Sequence[Array], number: int = 0
+) -> Array:
+    """Array without values, like ``jax.lax.empty``, that XLA allocates when ``after`` are ready.
+
+    If it depended on nothing, XLA would reserve it from the start of the program on, however late
+    its first use is. ``number`` keeps arrays with the same shape and ``after`` apart.
+    """
+    out = jax.ShapeDtypeStruct(shape, dtype)
+    allocate = jax.ffi.ffi_call("AllocateBuffer", out, vmap_method="broadcast_all")
+    return allocate(*after, number=number)
+
+
 def mgpu_call(
     kernel_fn: Callable[..., None],
     *,
@@ -564,9 +577,11 @@ def mgpu_call(
         ro_indices = [i for i in range(len(args)) if i not in aliases]
         unaliased_out_indices = [j for j in range(len(out_specs)) if j not in alias_out_to_in]
 
-        alloc_fn = jax.lax.empty if uninit_outputs else jnp.zeros
         state_init = [args[i] for i in alias_in_indices] + [
-            alloc_fn(out_specs[j].shape, dtype=out_specs[j].dtype) for j in unaliased_out_indices
+            mgpu_empty(out_specs[j].shape, out_specs[j].dtype, args, j)
+            if uninit_outputs
+            else jnp.zeros(out_specs[j].shape, dtype=out_specs[j].dtype)
+            for j in unaliased_out_indices
         ]
         n_alias = len(alias_in_indices)
         alias_pos = {in_idx: pos for pos, in_idx in enumerate(alias_in_indices)}

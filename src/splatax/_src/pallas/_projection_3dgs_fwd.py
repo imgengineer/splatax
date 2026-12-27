@@ -24,6 +24,7 @@ from jaxlib.mlir.dialects import (
 )
 
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
+from ._isect_accutile import _mlir_accutile_count_3dgs, _mlir_conic_of_row, _mlir_row_conic
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat
 from ._projection_common import _LN2, _mlir_rot_spec2_bound, _mlir_row_words
@@ -35,8 +36,11 @@ from ._ptx import (
     _ptx_rcp_rn,
     _ptx_rsqrt_approx,
     _ptx_sqrt_approx,
+    _ptx_st_global_v4_f32,
     _ptx_vote_ballot_masked,
 )
+from ._rasterize_3dgs_aux import _aos_stride_3dgs, _mlir_row_3dgs
+from ._sh_common import _mlir_sh_color, _mlir_view_sh_bases
 
 
 def _proj_3dgs_fwd_pallas(
@@ -64,37 +68,50 @@ def _proj_3dgs_fwd_pallas(
     visible_only: bool = False,
     fuse_activations: bool = False,
     tile_count_spec: tuple[int, int, int, bool] | None = None,
-    num_gaussians: Array | None = None,
+    row_inputs: tuple[Array, Array, Array, Array] | None = None,
 ):
     """Project the Gaussians to each camera. See ``fully_fused_projection_pallas``.
 
-    With ``num_gaussians``, for one camera of a training, only the visibility words tell which
-    Gaussians are visible. The rows from ``num_gaussians`` on are not read, the other outputs of 32
-    rows without a visible one are not written, the radii are left out, and a word for each 32 rows
-    is added to the outputs that tells which of them touch a tile.
+    With ``row_inputs``, it also evaluates the colors, as :func:`.projection.project_rows_pallas`
+    describes. They are the number of Gaussians, the coefficients of degree 0 and those of the
+    higher degrees, and the degree in use.
     """
     n_total = B * C * N
     block = 128
     has_tc = bool(has_opa and tile_count_spec is not None)
-    words_only = num_gaussians is not None
-    assert not words_only or (visible_only and has_tc and B * C == 1)
+    has_rows = row_inputs is not None
+    assert not has_rows or (has_tc and fuse_activations and B * C == 1)
+    inputs = (means_1d, quats_1d, scales_1d, covars_1d, vm_1d, k_1d, opa_1d, *(row_inputs or ()))
+    n_in = len(inputs)
     # The tile-count (trainer) mode also writes one visibility word per 32 rows of each camera:
     # bit j of word w is ``radii[32 * w + j] > 0`` (both axes), so the backward zero fill,
     # projection pullback and Adam tail read 4 bytes per 32 rows instead of 8 bytes per row.
-    n_vis_words = cdiv(N, 32)
-    if has_tc:
-        from ._isect_accutile import _mlir_accutile_count_3dgs
+    words = jax.ShapeDtypeStruct((B * C * cdiv(N, 32),), jnp.int32)
+    counts = jax.ShapeDtypeStruct((n_total,), jnp.int32)
+    depths = jax.ShapeDtypeStruct((n_total,), jnp.float32)
+    row_size = _aos_stride_3dgs(3)
+    out_shape: tuple[jax.ShapeDtypeStruct, ...]
+    if has_rows:
+        rows = jax.ShapeDtypeStruct((n_total * row_size,), jnp.float32)
+        out_shape = (rows, depths, counts, words, words)
+    else:
+        out_shape = (
+            jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
+            jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
+            depths,
+            jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
+            jax.ShapeDtypeStruct((n_total if calc_comp or fuse_activations else 1,), jnp.float32),
+            *((counts, words) if has_tc else ()),
+        )
 
     def kernel(*k_args):
-        m_ref, q_ref, s_ref, cov_ref, vm_ref, k_ref, op_ref, num_ref = k_args[:8]
-        out_refs = k_args[8:]
         bc_arg = mgpu_program_id(0)
         nb_arg = mgpu_program_id(1)
 
         @plgpu.inline_mgpu(
             arg_types=(
-                *((_REF_RO,) * 8),
-                *((_REF_WO,) * len(out_refs)),
+                *((_REF_RO,) * n_in),
+                *((_REF_WO,) * len(out_shape)),
                 plgpu.Layout.WG_SPLAT,
                 plgpu.Layout.WG_SPLAT,
             ),
@@ -102,9 +119,8 @@ def _proj_3dgs_fwd_pallas(
         )
         def _run_fwd(ctx, *ir_args):
             del ctx
-            m_ir, q_ir, s_ir, cov_ir, vm_ir, k_ir, op_ir, num_ir = ir_args[:8]
-            o_irs = ir_args[8:-2]
-            bc_fa, nb_fa = ir_args[-2], ir_args[-1]
+            m_ir, q_ir, s_ir, cov_ir, vm_ir, k_ir, op_ir, *row_irs = ir_args[:n_in]
+            *o_irs, bc_fa, nb_fa = ir_args[n_in:]
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
             i32 = ir.IntegerType.get_signless(32)
@@ -135,14 +151,16 @@ def _proj_3dgs_fwd_pallas(
 
                 if has_tc:
                     w_row0, member, store_word = _mlir_row_words(n_i32, N, bc)
-                if words_only:
+                if has_rows:
+                    rows_o, dep_o, cnt_o, bits_o, tile_bits_o = o_irs
+                    num_ir, sh0_ir, shn_ir, degree_ir = row_irs
                     num = memref_d.load(num_ir, [arith.constant(idx_ty, 0)])
                     if_used = scf.IfOp(
                         arith.cmpi(arith.CmpIPredicate.slt, w_row0, num), has_else=True
                     )
                     with ir.InsertionPoint(if_used.else_block):
-                        store_word(c0_i32, o_irs[6])
-                        store_word(c0_i32, o_irs[7])
+                        store_word(c0_i32, bits_o)
+                        store_word(c0_i32, tile_bits_o)
                         scf.yield_([])
                     in_stack.enter_context(ir.InsertionPoint(if_used.then_block))
                     in_stack.callback(scf.yield_, [])
@@ -549,41 +567,97 @@ def _proj_3dgs_fwd_pallas(
 
                 rv = list(if_v0.results)
                 v_ok = rv[0]
-                rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs[:5]
                 idx2 = arith.muli(idx_i, c2_idx)
                 idx3 = arith.muli(idx_i, c3_idx)
-                if not words_only:
-                    memref_d.store(arith.select(v_ok, rv[1], c0_i32), rad_o, [idx2])
-                    memref_d.store(
-                        arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(idx2, c1_idx)]
-                    )
+                if fuse_activations:
+                    # Classic training uses the fifth output for rasterization opacity
+                    # (including antialiased compensation when calc_comp=True).
+                    out_opac = arith.mulf(raw_opac, rv[8]) if calc_comp else raw_opac
                 if has_tc:
-                    cnt_o, bits_o, *tile_bits_o = o_irs[5:]
                     # Same test the consumers applied to the stored radii. Every lane with
                     # n < N reaches this point (rows are warp-aligned: block % 32 == 0).
-                    bit_v = arith.andi(
+                    is_visible = arith.andi(
                         v_ok,
                         arith.andi(
                             arith.cmpi(arith.CmpIPredicate.sgt, rv[1], c0_i32),
                             arith.cmpi(arith.CmpIPredicate.sgt, rv[2], c0_i32),
                         ),
                     )
-                    word = _ptx_vote_ballot_masked(bit_v, member)
-                    store_word(word, bits_o)
-                if visible_only:
-                    if words_only:
+
+                    def _num_tiles(conic) -> ir.Value:
+                        assert tile_count_spec is not None
+                        tc_ts, tc_tw, tc_th, tc_inl = tile_count_spec
+                        if_tc = scf.IfOp(is_visible, [i32], has_else=True)
+                        with ir.InsertionPoint(if_tc.then_block):
+                            tc_opa = (
+                                out_opac
+                                if fuse_activations
+                                else (arith.mulf(raw_opac, rv[8]) if calc_comp else raw_opac)
+                            )
+                            count = _mlir_accutile_count_3dgs(
+                                rv[3],
+                                rv[4],
+                                *conic,
+                                tc_opa,
+                                tile_size=tc_ts,
+                                tile_width=tc_tw,
+                                tile_height=tc_th,
+                                inline_meta=tc_inl,
+                            )
+                            scf.yield_([count])
+                        with ir.InsertionPoint(if_tc.else_block):
+                            scf.yield_([c0_i32])
+                        return if_tc.results[0]
+
+                if has_rows:
+                    store_word(_ptx_vote_ballot_masked(is_visible, member), bits_o)
+                    # The tile lists are computed from the rows.
+                    count = _num_tiles(_mlir_conic_of_row(_mlir_row_conic(rv[5:8])))
+                    has_tiles = arith.cmpi(arith.CmpIPredicate.ne, count, c0_i32)
+                    word = _ptx_vote_ballot_masked(has_tiles, member)
+                    store_word(word, tile_bits_o)
+                    if_any = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, word, c0_i32))
+                    with ir.InsertionPoint(if_any.then_block):
                         # Writing the other rows of a word as well fills the sectors of the memory.
-                        any_visible = arith.cmpi(arith.CmpIPredicate.ne, word, c0_i32)
-                        if_vis = scf.IfOp(any_visible, has_else=True)
-                    else:
-                        # Radii (and fused tile counts) are always initialized, including culled rows.
-                        if_vis = scf.IfOp(v_ok, has_else=has_tc)
+                        memref_d.store(arith.select(v_ok, tz, c0_f), dep_o, [idx_i])
+                        memref_d.store(count, cnt_o, [idx_i])
+                        if_row = scf.IfOp(has_tiles, [f32] * row_size, has_else=True)
+                        with ir.InsertionPoint(if_row.then_block):
+                            sh0 = [
+                                memref_d.load(sh0_ir, [arith.addi(idx3, arith.constant(idx_ty, c))])
+                                for c in range(3)
+                            ]
+                            colors = _mlir_sh_color(
+                                sh0,
+                                shn_ir,
+                                idx_i,
+                                lambda: _mlir_view_sh_bases(m_ir, idx3, vm_ir, c0_i32, True, 3),
+                                bands=15,
+                                degree=memref_d.load(degree_ir, [arith.constant(idx_ty, 0)]),
+                            )
+                            conic = (rv[5], rv[6], rv[7])
+                            scf.yield_(_mlir_row_3dgs(rv[3], rv[4], conic, out_opac, colors, 16))
+                        with ir.InsertionPoint(if_row.else_block):
+                            scf.yield_([c0_f] * row_size)
+                        first = arith.muli(arith.extsi(i64, idx_i32), arith.constant(i64, row_size))
+                        for i in range(0, row_size, 4):
+                            at = arith.addi(first, arith.constant(i64, i))
+                            _ptx_st_global_v4_f32(*if_row.results[i : i + 4], rows_o, at)
+                        scf.yield_([])
+                    return
+
+                rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs[:5]
+                memref_d.store(arith.select(v_ok, rv[1], c0_i32), rad_o, [idx2])
+                memref_d.store(arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(idx2, c1_idx)])
+                if has_tc:
+                    cnt_o, bits_o = o_irs[5:]
+                    store_word(_ptx_vote_ballot_masked(is_visible, member), bits_o)
+                if visible_only:
+                    # Radii (and fused tile counts) are always initialized, including culled rows.
+                    if_vis = scf.IfOp(v_ok, has_else=has_tc)
                     if has_tc:
                         with ir.InsertionPoint(if_vis.else_block):
-                            if words_only:
-                                store_word(c0_i32, tile_bits_o[0])
-                            else:
-                                memref_d.store(c0_i32, cnt_o, [idx_i])
+                            memref_d.store(c0_i32, cnt_o, [idx_i])
                             scf.yield_([])
                     in_stack.enter_context(ir.InsertionPoint(if_vis.then_block))
                     in_stack.callback(scf.yield_, [])
@@ -594,77 +668,13 @@ def _proj_3dgs_fwd_pallas(
                 memref_d.store(arith.select(v_ok, rv[6], c0_f), con_o, [arith.addi(idx3, c1_idx)])
                 memref_d.store(arith.select(v_ok, rv[7], c0_f), con_o, [arith.addi(idx3, c2_idx)])
                 if fuse_activations:
-                    # Classic training uses the fifth output for rasterization opacity
-                    # (including antialiased compensation when calc_comp=True).
-                    out_opac = arith.mulf(raw_opac, rv[8]) if calc_comp else raw_opac
                     memref_d.store(arith.select(v_ok, out_opac, c0_f), cmp_o, [idx_i])
                 elif calc_comp:
                     memref_d.store(arith.select(v_ok, rv[8], c0_f), cmp_o, [idx_i])
                 if has_tc:
-                    assert tile_count_spec is not None
-                    tc_ts, tc_tw, tc_th, tc_inl = tile_count_spec
-                    tc_rad_pos = arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sgt, rv[1], c0_i32),
-                        arith.cmpi(arith.CmpIPredicate.sgt, rv[2], c0_i32),
-                    )
-                    tc_vis = arith.andi(v_ok, tc_rad_pos)
-                    if_tc = scf.IfOp(tc_vis, [i32], has_else=True)
-                    with ir.InsertionPoint(if_tc.then_block):
-                        tc_opa = (
-                            out_opac
-                            if fuse_activations
-                            else (arith.mulf(raw_opac, rv[8]) if calc_comp else raw_opac)
-                        )
-                        scf.yield_(
-                            [
-                                _mlir_accutile_count_3dgs(
-                                    rv[3],
-                                    rv[4],
-                                    rv[5],
-                                    rv[6],
-                                    rv[7],
-                                    tc_opa,
-                                    tile_size=tc_ts,
-                                    tile_width=tc_tw,
-                                    tile_height=tc_th,
-                                    inline_meta=tc_inl,
-                                )
-                            ]
-                        )
-                    with ir.InsertionPoint(if_tc.else_block):
-                        scf.yield_([c0_i32])
-                    memref_d.store(if_tc.results[0], cnt_o, [idx_i])
-                    if words_only:
-                        has_tiles = arith.cmpi(arith.CmpIPredicate.ne, if_tc.results[0], c0_i32)
-                        store_word(_ptx_vote_ballot_masked(has_tiles, member), tile_bits_o[0])
+                    memref_d.store(_num_tiles(rv[5:8]), cnt_o, [idx_i])
 
-        _run_fwd(
-            m_ref,
-            q_ref,
-            s_ref,
-            cov_ref,
-            vm_ref,
-            k_ref,
-            op_ref,
-            num_ref,
-            *out_refs,
-            bc_arg,
-            nb_arg,
-        )
-
-    out_shape = (
-        jax.ShapeDtypeStruct((1 if words_only else n_total * 2,), jnp.int32),
-        jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
-        jax.ShapeDtypeStruct((n_total,), jnp.float32),
-        jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
-        jax.ShapeDtypeStruct((n_total if calc_comp or fuse_activations else 1,), jnp.float32),
-    )
-    if has_tc:
-        out_shape = (
-            *out_shape,
-            jax.ShapeDtypeStruct((n_total,), jnp.int32),
-            *(jax.ShapeDtypeStruct((B * C * n_vis_words,), jnp.int32),) * (2 if words_only else 1),
-        )
+        _run_fwd(*k_args, bc_arg, nb_arg)
 
     return mgpu_call(
         kernel,
@@ -673,7 +683,4 @@ def _proj_3dgs_fwd_pallas(
         num_threads=1,
         pdl_wait=True,
         pdl_launch=True,
-    )(
-        *(means_1d, quats_1d, scales_1d, covars_1d, vm_1d, k_1d, opa_1d),
-        jnp.asarray(N if num_gaussians is None else num_gaussians, jnp.int32).reshape(1),
-    )
+    )(*inputs)

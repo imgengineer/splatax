@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
     arith,
@@ -15,9 +17,46 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND
 from ..kernel_utils import _accutile_tsm1
-from ._ptx import _ptx_popc, _ptx_rcp_approx, _ptx_sqrt_approx
+from ._ptx import (
+    _ptx_ld_global_v2_f32,
+    _ptx_ld_global_v4_f32,
+    _ptx_popc,
+    _ptx_rcp_approx,
+    _ptx_sqrt_approx,
+)
 
 _EMIT_WCAP = 256
+
+_LOG2E = 1.4426950408889634
+
+
+def _mlir_row_conic(conic: Sequence[ir.Value]) -> tuple[ir.Value, ...]:
+    """Conic as in the rows of the rasterizers, where 2 to its quadratic form is the fall-off."""
+    f32 = ir.F32Type.get()
+    factors = (-0.5 * _LOG2E, -_LOG2E, -0.5 * _LOG2E)
+    return tuple(arith.mulf(x, arith.constant(f32, k)) for x, k in zip(conic, factors, strict=True))
+
+
+def _mlir_conic_of_row(scaled: Sequence[ir.Value]) -> tuple[ir.Value, ...]:
+    """Conic from :func:`_mlir_row_conic`, which can differ from the original in the last bit.
+
+    If the tile lists are computed from the rows, the numbers of tiles need this conic, too. The
+    last bit can decide whether an ellipse reaches a tile.
+    """
+    f32 = ir.F32Type.get()
+    factors = (-2.0 / _LOG2E, -1.0 / _LOG2E, -2.0 / _LOG2E)
+    return tuple(
+        arith.mulf(x, arith.constant(f32, k)) for x, k in zip(scaled, factors, strict=True)
+    )
+
+
+def _mlir_load_row_geometry(rows: ir.Value, i: ir.Value, stride: int) -> tuple[ir.Value, ...]:
+    """2D mean, conic and opacity of Gaussian ``i`` from the rows of the rasterizers."""
+    i64 = ir.IntegerType.get_signless(64)
+    first = arith.muli(arith.extsi(i64, i), arith.constant(i64, stride))
+    mx, my, s0, s1 = _ptx_ld_global_v4_f32(rows, first)
+    s2, opacity = _ptx_ld_global_v2_f32(rows, arith.addi(first, arith.constant(i64, 4)))
+    return mx, my, *_mlir_conic_of_row((s0, s1, s2)), opacity
 
 
 def _mlir_accutile_span_bounds(

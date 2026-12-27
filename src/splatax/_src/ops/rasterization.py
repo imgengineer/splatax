@@ -45,6 +45,7 @@ def rasterize_3dgs(
     _skip_invisible_zero: bool = False,
     _mask_sh_grad: bool = False,
     _pack_sh3: tuple[Array, Array, Array, Array] | None = None,
+    _rows: Array | None = None,
 ) -> tuple[Array, Array]:
     """Rasterize projected 3D Gaussians into images by tile-based alpha compositing.
 
@@ -105,6 +106,8 @@ def rasterize_3dgs(
             backward pass, before the color gradient atomics.
         _pack_sh3: Internal. In compact Pallas training, evaluate RGB from SH0 in ``colors``
             and the flattened (means, view matrix, SHN, active degree) during AoS packing.
+        _rows: Internal. Rows of :func:`project_rows_pallas`, which the Pallas backend reads
+            instead of the first four arguments. These then only take the gradients.
 
     Returns:
         ``(render_colors, render_alphas)`` of shapes ``(..., C, image_height, image_width, D)``
@@ -142,6 +145,7 @@ def rasterize_3dgs(
             skip_invisible_zero=_skip_invisible_zero,
             mask_sh_grad=_mask_sh_grad,
             sh3=_pack_sh3,
+            rows=_rows,
         )
     if deterministic:
         require_deterministic_fallback("rasterize_3dgs")

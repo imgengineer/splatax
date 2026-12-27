@@ -56,7 +56,7 @@ def _bwd_split_max_ckpts(
     )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(16, 37)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(16, 38)))
 @vary_outputs
 def _rast3d_pallas_op(
     m2d,
@@ -73,7 +73,7 @@ def _rast3d_pallas_op(
     dp_ends,
     dp_seg,
     dp_lim,
-    compact_aos,
+    rows,
     rad_a,
     m_count: int,
     n_imgs: int,
@@ -91,22 +91,27 @@ def _rast3d_pallas_op(
     has_alpha_grad: bool,
     deterministic: bool,
     has_det_perm: bool,
-    has_compact_vis: bool,
+    has_rows: bool,
+    gid_slot: int | None,
     has_radii: bool,
     has_zero_radii: bool,
     mask_sh_grad: bool,
     zero_words: bool,
 ):
     del carrier, has_carrier, has_alpha_grad, deterministic, has_det_perm, has_zero_radii
-    del dp_rows, dp_ends, dp_seg, dp_lim, mask_sh_grad, zero_words
+    del dp_rows, dp_ends, dp_seg, dp_lim, gid_slot, mask_sh_grad, zero_words
     m2d_1d = m2d.reshape(-1)
     con_1d = con.reshape(-1)
     col_1d = col.reshape(-1)
     opa_1d = opa.reshape(-1)
     aos_stride = _aos_stride_3dgs(cdim)
-    use_aos = has_compact_vis or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, False)
-    packed_1d = compact_aos
-    if use_aos and not has_compact_vis:
+    use_aos = has_rows or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, False)
+    packed_1d = rows
+    if has_rows:
+        # The kernel only reads the rows. If the other arrays only take gradients, they are zeros,
+        # which XLA would write to the memory first.
+        m2d_1d = con_1d = col_1d = opa_1d = jnp.zeros((1,), dtype=jnp.float32)
+    elif use_aos:
         packed_1d = _pack_aos_3dgs_pallas(
             m2d_1d,
             con_1d,
@@ -181,7 +186,7 @@ def _rast3d_pallas_fwd(
     dp_ends,
     dp_seg,
     dp_lim,
-    compact_aos,
+    rows,
     rad_a,
     m_count,
     n_imgs,
@@ -199,13 +204,14 @@ def _rast3d_pallas_fwd(
     has_alpha_grad,
     deterministic,
     has_det_perm,
-    has_compact_vis,
+    has_rows,
+    gid_slot,
     has_radii,
     has_zero_radii,
     mask_sh_grad,
     zero_words,
 ):
-    del has_det_perm, zero_words
+    del has_det_perm, gid_slot, zero_words
     m2d = m2d.value
     con = con.value
     col = col.value
@@ -224,12 +230,14 @@ def _rast3d_pallas_fwd(
     opa_1d = opa.reshape(-1)
     aos_stride = _aos_stride_3dgs(cdim)
     use_aos = (
-        has_compact_vis
-        or mask_sh_grad
-        or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
+        has_rows or mask_sh_grad or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
     )
-    packed_1d = compact_aos.value
-    if use_aos and not has_compact_vis:
+    packed_1d = rows.value
+    if has_rows:
+        # The kernel only reads the rows. If the other arrays only take gradients, they are zeros,
+        # which XLA would write to the memory first.
+        m2d_1d = con_1d = col_1d = opa_1d = jnp.zeros((1,), dtype=jnp.float32)
+    elif use_aos:
         packed_1d = _pack_aos_3dgs_pallas(
             m2d_1d,
             con_1d,
@@ -343,7 +351,8 @@ def _rast3d_pallas_bwd(
     has_alpha_grad,
     deterministic,
     has_det_perm,
-    has_compact_vis,
+    has_rows,
+    gid_slot,
     has_radii,
     has_zero_radii,
     mask_sh_grad,
@@ -358,11 +367,8 @@ def _rast3d_pallas_bwd(
     zero_rad_v = res[22]
     use_lpt = _should_use_lpt_3dgs(tile_size, cdim, n_imgs * tw * th, n_isects)
     aos_stride = _aos_stride_3dgs(cdim)
-    gid_slot = _aos_gid_slot_3dgs(cdim, aos_stride) if has_compact_vis else None
     use_aos = (
-        has_compact_vis
-        or mask_sh_grad
-        or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
+        has_rows or mask_sh_grad or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
     )
     split_max_ckpts = _bwd_split_max_ckpts(tile_size, cdim, use_aos, deterministic, n_isects)
     v_rgb, v_alpha = cotangents
@@ -469,6 +475,7 @@ def rasterize_3dgs_pallas(
     skip_invisible_zero: bool = False,
     mask_sh_grad: bool = False,
     sh3: tuple[Array, Array, Array, Array] | None = None,
+    rows: Array | None = None,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU 3DGS tile-sorted rasterizer with exact custom_vjp.
 
@@ -477,7 +484,8 @@ def rasterize_3dgs_pallas(
     layout returned by ``isect_tiles_pallas(..., return_det_perm=True)`` for these
     ``flatten_ids``, saves building it here. ``vis_words`` (one bit per row of ``radii``, as
     returned by the projection with a tile-count spec) lets the backward zero fill skip
-    reading ``radii``, which can be ``None`` then.
+    reading ``radii``, which can be ``None`` then. ``rows`` are those of
+    ``project_rows_pallas``. The first four arguments then only take the gradients.
     """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
@@ -552,6 +560,7 @@ def rasterize_3dgs_pallas(
         dp_args = (jnp.zeros((1,), dtype=jnp.int32),) * 4
 
     has_compact_vis = compact_vis is not None and n_isects > 0 and M > 0
+    gid_slot = None
     aos_stride_req = _aos_stride_3dgs(D)
     if sh3 is not None and not (has_compact_vis and mask_sh_grad and n_imgs == 1):
         raise ValueError("SH3 packing requires compact single-camera RGB with deferred gradients")
@@ -569,7 +578,8 @@ def rasterize_3dgs_pallas(
         assert compact_vis is not None
         # Compact IDs always require AoS. Pack once, keeping AD on the original inputs:
         # the raster VJP scatters by gid, and the trainer's SH0 carries dL/dRGB.
-        compact_aos = _pack_aos_3dgs_pallas(
+        gid_slot = _aos_gid_slot_3dgs(D, aos_stride_req)
+        rows = _pack_aos_3dgs_pallas(
             lax.stop_gradient(m2d_flat.reshape(-1)),
             lax.stop_gradient(con_flat.reshape(-1)),
             lax.stop_gradient(col_flat.reshape(-1)),
@@ -580,19 +590,15 @@ def rasterize_3dgs_pallas(
             tile_size=tile_size,
             vis_order_1d=compact_vis[0].astype(jnp.int32).reshape(-1),
             vis_count_1d=jnp.asarray(compact_vis[1], dtype=jnp.int32).reshape(1),
-            gid_slot=_aos_gid_slot_3dgs(D, aos_stride_req),
+            gid_slot=gid_slot,
             sh3=lax.stop_gradient(sh3),
         )
-    else:
-        compact_aos = jnp.zeros((1,), dtype=jnp.float32)
+    has_rows = rows is not None
     l2_radii_max = (
         _L2_RADII_SKIP_MAX_BYTES_BLACKWELL if _is_blackwell() else _L2_RADII_SKIP_MAX_BYTES
     )
     has_radii = (
-        (not has_compact_vis)
-        and radii is not None
-        and M > 0
-        and M * aos_stride_req * 4 <= l2_radii_max
+        (not has_rows) and radii is not None and M > 0 and M * aos_stride_req * 4 <= l2_radii_max
     )
     # The zero fill reads one visibility word per 32 rows when the words follow the flat row
     # order: one camera, or whole words per camera.
@@ -632,7 +638,7 @@ def rasterize_3dgs_pallas(
         mask_arg,
         pc_arg,
         *dp_args,
-        compact_aos,
+        jnp.zeros((1,), dtype=jnp.float32) if rows is None else rows.reshape(-1),
         rad_arg,
         M,
         n_imgs,
@@ -650,7 +656,8 @@ def rasterize_3dgs_pallas(
         bool(has_alpha_grad),
         bool(deterministic),
         has_det_perm,
-        has_compact_vis,
+        has_rows,
+        gid_slot,
         has_radii,
         has_zero_radii,
         mask_sh_grad,

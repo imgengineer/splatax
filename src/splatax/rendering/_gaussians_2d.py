@@ -144,20 +144,7 @@ def project_2d(
     )
     tile_count_spec: tuple[int, int, int, bool] | None = None
     if fuse_ellipses and projection_backend == "pallas" and grid.size <= 16:
-        n_color = 0
-        if coeffs is not None:
-            n_color = int(coeffs[0].shape[-1])
-        elif has_color and colors is not None:
-            n_color = int(colors.shape[-1])
-        tile_count_spec = grid.projection_counts(
-            means,
-            viewmats,
-            B * C,
-            pallas=True,
-            max_isects=max_isects,
-            compact=grid.size == 16 and n_color + int(has_depth) in (2, 3, 4),
-            low_pass=True,
-        )
+        tile_count_spec = grid.projection_counts(means, B * C, pallas=True)
     mask_sh_grad = (
         visible_only
         and coeffs is not None

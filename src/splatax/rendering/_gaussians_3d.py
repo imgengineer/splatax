@@ -65,6 +65,7 @@ class _Projection(NamedTuple):
     tile_counts: Array | None
     vis_words: Array | None
     tile_words: Array | None
+    rows: Array | None
 
 
 class Projected3D(NamedTuple):
@@ -224,29 +225,52 @@ def project_3d(
         and means.shape[:-2] == cameras.viewmats.shape[:-3] == cameras.Ks.shape[:-3]
     ):
         tile_count_spec = grid.projection_counts(
-            means,
-            cameras.viewmats,
-            B * C,
-            pallas=projection_backend == "pallas",
-            max_isects=max_isects,
-            compact=compact_layout,
-            deterministic=config.deterministic,
+            means, B * C, pallas=projection_backend == "pallas"
         )
 
-    # All kernels of such a step can read the visibility words instead of the radii.
-    num_gaussians = None
-    if (
+    # The projection kernel of such a step writes the rows of the rasterizer, and all other kernels
+    # read the visibility words instead of the radii.
+    projects_rows = (
         projection_backend == "pallas"
         and carriers is not None
         and pack_sh3 is not None
         and tile_count_spec is not None
-    ):
-        num_gaussians = options.num_gaussians
+        and options.num_gaussians is not None
+    )
 
     def project(cams: Cameras, perturbation: Array | None) -> _Projection:
         cam_shape = (*batch_shape, cams.num_cameras, N)
-        tile_counts = vis_words = tile_words = None
-        if ut:
+        tile_counts = vis_words = tile_words = raster_rows = None
+        radii: Array | None
+        if projects_rows:
+            from .._src.pallas.projection import project_rows_pallas
+
+            assert coeffs is not None and pack_sh3 is not None and tile_count_spec is not None
+            assert carriers is not None and options.num_gaussians is not None
+            raster_rows, depths, tile_counts, vis_words, tile_words = project_rows_pallas(
+                means,
+                quats,
+                scales,
+                opacities,
+                *coeffs,
+                pack_sh3[3],
+                cams.viewmats,
+                cams.Ks,
+                width,
+                height,
+                num_gaussians=options.num_gaussians,
+                tile_count_spec=tile_count_spec,
+                eps2d=config.eps2d,
+                near_plane=config.near,
+                far_plane=config.far,
+                radius_clip=config.radius_clip,
+                calc_compensations=calc_comp,
+            )
+            radii = compensations = None
+            # The rasterizer reads the rows. Its other inputs only carry the gradients.
+            conics, proj_opacities = carriers[:2]
+            means2d = carriers[2] if len(carriers) == 3 else jnp.zeros((*cam_shape, 2))
+        elif ut:
             radii, means2d, depths, conics, compensations = project_3dgut(
                 means,
                 quats,
@@ -286,10 +310,7 @@ def project_3d(
                 _visible_only=visible_only,
                 _defer_activation_bwd=options.raw_activations,
                 _tile_count_spec=tile_count_spec,
-                _num_gaussians=num_gaussians,
             )
-            if num_gaussians is not None:
-                *projected, tile_words = projected
             if tile_count_spec is not None:
                 *projected, tile_counts, vis_words = projected
             radii, means2d, depths, conics, compensations = projected
@@ -321,6 +342,7 @@ def project_3d(
             tile_counts,
             vis_words,
             tile_words,
+            raster_rows,
         )
 
     def shade(
@@ -334,6 +356,8 @@ def project_3d(
         """Concatenate color, extras and depth to ``[..., C, N, D]``."""
         if pack_sh3 is not None:
             assert coeffs is not None and color_carrier is not None
+            if proj.rows is not None:
+                return color_carrier, 3, 0
             return jax.lax.stop_gradient(coeffs[0]).reshape(1, N, 3) + color_carrier, 3, 0
         assert proj.radii is not None
         visible = (
@@ -463,6 +487,7 @@ def project_3d(
         compact = (
             tail_unfilled
             and compact_layout
+            and shared.rows is None
             and total_ch <= channel_chunk
             and (
                 (backend == "pallas" and total_ch in (1, 3, 5, 6, 7))
@@ -491,7 +516,7 @@ def project_3d(
                 jax.lax.stop_gradient(shared.opacities),
             )
             ellipse_opacities = jax.lax.stop_gradient(shared.opacities)
-        elif not ut:
+        elif not ut and shared.rows is None:
             ellipse_conics = jax.lax.stop_gradient(shared.conics)
             ellipse_opacities = jax.lax.stop_gradient(shared.opacities)
     tiles = intersect_grid(
@@ -510,6 +535,7 @@ def project_3d(
         tile_counts=local.tile_counts,
         count_spec=tile_count_spec,
         tile_words=local.tile_words,
+        rows=shared.rows,
         near=0.0 if ut else config.near,
     )
     return Projected3D(
@@ -605,7 +631,8 @@ def render_3d(
                 _radii=proj.radii,
                 _vis_words=proj.vis_words,
                 _mask_sh_grad=p.visible_only,
-                _pack_sh3=p.pack_sh3,
+                _pack_sh3=None if proj.rows is not None else p.pack_sh3,
+                _rows=proj.rows,
                 _skip_invisible_zero=bool(
                     options.color_carrier is not None
                     and splats.means.ndim == 2

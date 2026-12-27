@@ -122,7 +122,7 @@ def _project(x: _Inputs, config: RenderConfig, dtype: Any) -> _Projected:
         from .._src.pallas.isect import should_use_inline_meta_3dgs
 
         options["block_aabb"] = g.block_bounds
-        inline = should_use_inline_meta_3dgs(n, 1, cols, rows, x64=x64, is_padded_call=True)
+        inline = should_use_inline_meta_3dgs(n, 1, cols, rows, x64=x64)
     else:
         from .._src.cute._inference_proj import infer_proj_sh_cute as project
         from .._src.cute.isect import should_use_inline_meta_3dgs_cute

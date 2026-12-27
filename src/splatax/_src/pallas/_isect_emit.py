@@ -65,7 +65,7 @@ def _emit_tiles_pallas(
     ell_m2d_1d: Array | None = None,
     lp_filter_inv_sq: float | None = None,
     inline_meta: bool = False,
-    aos_geom: bool = False,
+    row_stride: int = 0,
 ) -> tuple[Array, Array]:
     block = 256
     warps = block // 32
@@ -97,7 +97,7 @@ def _emit_tiles_pallas(
     )
 
     _make_emit_helpers = _make_emit_helpers_for_config(
-        aos_geom=aos_geom,
+        row_stride=row_stride,
         coalesced_emit=coalesced_emit,
         has_ell=has_ell,
         has_lp=has_lp,

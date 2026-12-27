@@ -154,7 +154,6 @@ def project_3dgs(
     _visible_only: bool = False,
     _defer_activation_bwd: bool = False,
     _tile_count_spec: tuple[int, int, int, bool] | None = None,
-    _num_gaussians: Array | None = None,
 ):
     """Project 3D Gaussians onto the image plane of every camera (EWA splatting).
 
@@ -194,8 +193,6 @@ def project_3dgs(
             of invisible rows are unspecified and must not be consumed.
         _defer_activation_bwd: Pallas trainer only. Take raw scales/logits, return opacity in
             the compensation slot and defer both activation derivatives to SelectiveAdam.
-        _num_gaussians: Pallas trainer only. Number of rows that are in use. Only the visibility
-            words then tell which Gaussians are visible, and the radii are ``None``.
 
     Returns:
         The tuple ``(radii, means2d, depths, conics, compensations)``.
@@ -251,10 +248,7 @@ def project_3dgs(
             visible_only=_visible_only,
             defer_activation_bwd=_defer_activation_bwd,
             tile_count_spec=_tile_count_spec,
-            num_gaussians=_num_gaussians,
         )
-    if _num_gaussians is not None:
-        raise ValueError("_num_gaussians is only supported on the Pallas backend")
     if use_cute(means.dtype) and proj_base_supported:
         from ..cute.projection import fully_fused_projection_cute
 

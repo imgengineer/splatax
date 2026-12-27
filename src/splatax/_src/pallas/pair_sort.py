@@ -22,7 +22,7 @@ from jaxlib.mlir.dialects import (
 )
 
 from ..vma import vary_like
-from ._mgpu import _is_blackwell, mgpu_call
+from ._mgpu import _is_blackwell, mgpu_call, mgpu_empty
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
 from ._mlir_math import _mlir_lanes_with_same
 from ._pair_sort_onesweep import (
@@ -829,8 +829,9 @@ def _radix_sort_pairs_pallas(
         out = scatter_fn(k0, v0, k1, v1, blk_offs, digit_totals, pc_arr, p_arr)
         return vary_like(out, k0, v0, k1, v1, pc_arr)
 
-    k_tmp = jax.lax.empty((alloc_pairs,), key_dtype)
-    v_tmp = jax.lax.empty((alloc_pairs,), jnp.int32)
+    pairs = tile_keys, flatten_ids
+    k_tmp = mgpu_empty((alloc_pairs,), key_dtype, pairs)
+    v_tmp = mgpu_empty((alloc_pairs,), jnp.int32, pairs, 1)
     carry: tuple[Array, Array, Array, Array] = (tile_keys, flatten_ids, k_tmp, v_tmp)
     # Unroll across the small fixed pass count (1..2) so XLA fuses the entire
     # training step into one CUDA Graph with zero while-loop D2H syncs.

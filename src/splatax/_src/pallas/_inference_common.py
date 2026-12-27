@@ -50,9 +50,6 @@ _LN2: float = 0.6931471805599453
 _NEG_LOG2E: float = -1.4426950408889634
 
 
-_NEG_HALF_LOG2E: float = -0.5 * 1.4426950408889634
-
-
 # Conservative float32 rounding margins for 8x4 warp-rect culling (matching rasterize.py / CuTe)
 _CULL_Q_MAX: float = 1.0e4
 

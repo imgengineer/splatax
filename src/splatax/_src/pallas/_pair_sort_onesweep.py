@@ -22,7 +22,7 @@ from jaxlib.mlir.dialects import (
 )
 
 from ..vma import vary_like
-from ._mgpu import _is_blackwell, mgpu_call
+from ._mgpu import _is_blackwell, mgpu_call, mgpu_empty
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
 from ._mlir_math import _mlir_lanes_with_same
 from ._pair_sort_scan import _mlir_dual_exclusive_scan_256_u32
@@ -1158,8 +1158,8 @@ def _radix_sort_pairs_onesweep_pallas(
     meta, ts = _make_multi_hist_fn()(tile_keys, pc_arr, meta_init)
 
     k_cur, v_cur = tile_keys, flatten_ids
-    k_alt = jax.lax.empty((alloc_pairs,), key_dtype)
-    v_alt = jax.lax.empty((alloc_pairs,), jnp.int32)
+    k_alt = mgpu_empty((alloc_pairs,), key_dtype, (tile_keys, flatten_ids))
+    v_alt = mgpu_empty((alloc_pairs,), jnp.int32, (tile_keys, flatten_ids), 1)
 
     # Unroll across the small fixed pass count (1..4) so XLA emits a single CUDA Graph
     # for the entire step with zero per-pass while-loop D2H syncs and zero buffer copies.

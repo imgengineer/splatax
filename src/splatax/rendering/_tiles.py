@@ -72,42 +72,15 @@ class TileGrid(NamedTuple):
         return means.shape[-2] >= _COMPACT_VIS_IDS_MIN
 
     def projection_counts(
-        self,
-        means: Array,
-        viewmats: Array,
-        n_images: int,
-        *,
-        pallas: bool,
-        max_isects: int | None,
-        compact: bool,
-        deterministic: bool = False,
-        low_pass: bool = False,
+        self, means: Array, n_images: int, *, pallas: bool
     ) -> tuple[int, int, int, bool]:
         """Choose the same count encoding for fused projection and tile emission."""
         entries = n_images * int(means.shape[-2])
         if pallas:
-            from .._src.pallas.isect import should_use_inline_meta_3dgs
-
-            padded = (
-                max_isects is not None
-                or isinstance(means, jax.core.Tracer)
-                or isinstance(viewmats, jax.core.Tracer)
-            )
-            inline = should_use_inline_meta_3dgs(
-                entries,
-                n_images,
-                self.cols,
-                self.rows,
-                has_lp=low_pass,
-                is_padded_call=padded,
-                return_det_perm=deterministic,
-                return_compact_vis=compact and (padded or not low_pass),
-            )
+            from .._src.pallas.isect import should_use_inline_meta_3dgs as is_inline
         else:
-            from .._src.cute.isect import should_use_inline_meta_3dgs_cute
-
-            inline = should_use_inline_meta_3dgs_cute(entries, n_images, self.cols, self.rows)
-        return self.size, self.cols, self.rows, inline
+            from .._src.cute.isect import should_use_inline_meta_3dgs_cute as is_inline
+        return self.size, self.cols, self.rows, is_inline(entries, n_images, self.cols, self.rows)
 
 
 class RawTiles(NamedTuple):
@@ -168,12 +141,14 @@ def intersect_grid(
     tile_counts: Array | None = None,
     count_spec: tuple[int, int, int, bool] | None = None,
     tile_words: Array | None = None,
+    rows: Array | None = None,
     near: float = 0.0,
     lidar: SpinningLidar | None = None,
 ) -> RawTiles:
     """Intersect Gaussians projected to ``[..., C, N]`` with the tiles of their images.
 
-    ``near`` is the smallest depth of a visible Gaussian, or 0 if it is not known.
+    ``near`` is the smallest depth of a visible Gaussian, or 0 if it is not known. The ``rows`` of
+    the rasterizer replace ``means2d``, ``conics`` and ``opacities``.
     """
     image_shape = depths.shape[:-1]
     n_images = math.prod(image_shape)
@@ -215,6 +190,7 @@ def intersect_grid(
             if tile_counts is not None and count_spec is not None
             else None,
             _tile_words=tile_words,
+            _packed_aos=rows,
             _min_depth=near if near >= 1e-30 else None,
         )
         if compact:

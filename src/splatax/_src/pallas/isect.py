@@ -30,6 +30,7 @@ from ._isect_accutile import (
     _mlir_accutile_count_3dgs,
     _mlir_accutile_setup,
     _mlir_accutile_span_bounds,
+    _mlir_load_row_geometry,
     _mlir_lp_disk_setup,
     _mlir_lp_disk_span,
     _mlir_union_spans,
@@ -41,20 +42,13 @@ from ._isect_compact import (
     _gather_scan_counts_pallas,
 )
 from ._isect_emit import _emit_tiles_pallas
-from ._mgpu import mgpu_call
+from ._mgpu import mgpu_call, mgpu_empty
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
-from ._ptx import (
-    _ptx_ld_global_v2_f32,
-    _ptx_ld_global_v4_f32,
-    _ptx_popc,
-    _ptx_vote_ballot,
-)
+from ._ptx import _ptx_popc, _ptx_vote_ballot
 from ._rasterize_3dgs_aux import DetPerm
 from .pair_sort import _radix_sort_pairs_pallas
 
-_COMPACT_DEPTH_MIN = 1_000_000
-
-
+#: With fewer Gaussians, they are sorted by depth without leaving out those that touch no tile.
 _COMPACT_VIS_IDS_MIN = 1_000_000
 
 
@@ -67,34 +61,19 @@ def should_use_inline_meta_3dgs(
     sort: bool = True,
     x64: bool = False,
     use_accutile: bool = True,
-    has_lp: bool = False,
-    is_padded_call: bool = False,
-    return_det_perm: bool = False,
-    return_compact_vis: bool = False,
     coalesced_emit: bool | None = None,
 ) -> bool:
     """Return whether ``isect_tiles_pallas`` packs 3x3 inline tile bitmasks into ``counts``."""
     tile_n_bits = bits_for_count(tile_width * tile_height)
     num_tile_keys = max(n_imgs_total << tile_n_bits, 1)
-    use_depth_first = sort and num_tile_keys <= (1 << 24)
-    want_compact_emit = (
-        return_compact_vis
-        and is_padded_call
-        and use_depth_first
-        and not return_det_perm
-        and not x64
-    )
-    eff_coalesced = (not use_accutile) if coalesced_emit is None else bool(coalesced_emit)
-    compact_thresh = _COMPACT_VIS_IDS_MIN if want_compact_emit else _COMPACT_DEPTH_MIN
-    del has_lp  # Both 3DGS and 2DGS (with low-pass disk union) support 3x3 inline bitmasks.
     return (
         use_accutile
         and not x64
         and n_imgs_total == 1
         and num_tile_keys <= 65534
-        and use_depth_first
-        and n_entries >= compact_thresh
-        and not eff_coalesced
+        and sort
+        and n_entries >= _COMPACT_VIS_IDS_MIN
+        and not coalesced_emit
     )
 
 
@@ -112,7 +91,7 @@ def _count_tiles_pallas(
     ell_m2d_1d: Array | None = None,
     lp_filter_inv_sq: float | None = None,
     inline_meta: bool = False,
-    aos_geom: bool = False,
+    row_stride: int = 0,
 ) -> Array:
     block = 256
     has_ell = bool(use_accutile and ell_m2d_1d is not None)
@@ -131,7 +110,6 @@ def _count_tiles_pallas(
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
-            i64 = ir.IntegerType.get_signless(64)
             f32 = ir.F32Type.get()
             tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
             bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
@@ -156,23 +134,14 @@ def _count_tiles_pallas(
                 )
                 if_vis = scf.IfOp(vis, [i32], has_else=True)
                 with ir.InsertionPoint(if_vis.then_block):
-                    if aos_geom:
-                        aos_base = arith.shli(arith.extsi(i64, g_i32), arith.constant(i64, 3))
-                        mx, my, a_s, b_s = _ptx_ld_global_v4_f32(m2r, aos_base)
-                        c_s, opa = _ptx_ld_global_v2_f32(
-                            m2r, arith.addi(aos_base, arith.constant(i64, 4))
-                        )
-                        c_un2 = arith.constant(f32, -1.3862943611198906)
-                        c_un1 = arith.constant(f32, -0.6931471805599453)
-                        a = arith.mulf(a_s, c_un2)
-                        b = arith.mulf(b_s, c_un1)
-                        c = arith.mulf(c_s, c_un2)
+                    if row_stride:
+                        mx, my, a, b, c, opa = _mlir_load_row_geometry(m2r, g_i32, row_stride)
                     else:
                         mx = memref_d.load(m2r, [g2])
                         my = memref_d.load(m2r, [arith.addi(g2, c1_idx)])
                     c_inv_ts = arith.constant(f32, float(1.0 / tile_size))
                     if use_accutile:
-                        if not aos_geom:
+                        if not row_stride:
                             g3 = arith.muli(g_idx, c3_idx)
                             a = memref_d.load(conr, [g3])
                             b = memref_d.load(conr, [arith.addi(g3, c1_idx)])
@@ -707,8 +676,11 @@ def isect_tiles_pallas(
     indices in ``[0, vis_count)`` directly into ``flatten_ids`` and appends ``(vis_ids, vis_count)``
     (or ``None`` if compaction was not activated).
 
-    ``tile_words`` tells which ``precomputed_counts`` are above 0, one bit each. The radii and the
-    other counts are then not used. It needs the compacted depth-first sort.
+    ``tile_words`` tells which ``precomputed_counts`` are above 0, one bit each. The radii, the
+    other counts and their depths are then not used. It needs the depth-first sort.
+
+    ``packed_aos`` holds the rows of the rasterizers, ``(..., N, stride)``, and replaces
+    ``means2d``, ``conics`` and ``opacities``.
 
     ``min_depth``, above 0 and not above the depth of any visible Gaussian, makes the depth sort
     faster, whose keys then need fewer bits.
@@ -743,12 +715,14 @@ def isect_tiles_pallas(
 
     n_gauss_per_img = int(depths.shape[-1])
     n_imgs_total = max(n_entries // max(n_gauss_per_img, 1), 1)
-    use_aos_geom = bool(packed_aos is not None and ell_means2d is None)
-    use_accutile = (conics is not None and opacities is not None) or use_aos_geom
+    row_stride = 0
+    if packed_aos is not None and ell_means2d is None:
+        row_stride = int(packed_aos.shape[-1])
+    use_accutile = (conics is not None and opacities is not None) or row_stride > 0
     tile_n_bits = bits_for_count(tile_width * tile_height)
     num_tile_keys = max(n_imgs_total << tile_n_bits, 1)
 
-    if use_aos_geom:
+    if row_stride:
         assert packed_aos is not None
         m2d_1d = packed_aos.astype(jnp.float32).reshape(-1)
         con_1d = jnp.zeros((1,), jnp.float32)
@@ -781,7 +755,6 @@ def isect_tiles_pallas(
         and not x64
     )
     eff_coalesced = (not use_accutile) if coalesced_emit is None else bool(coalesced_emit)
-    compact_thresh = _COMPACT_VIS_IDS_MIN if want_compact_emit else _COMPACT_DEPTH_MIN
     has_lp = bool(use_accutile and lp_filter_inv_sq is not None and lp_filter_inv_sq > 0.0)
     use_inline_meta = should_use_inline_meta_3dgs(
         n_entries,
@@ -791,10 +764,6 @@ def isect_tiles_pallas(
         sort=sort,
         x64=x64,
         use_accutile=use_accutile,
-        has_lp=has_lp,
-        is_padded_call=is_padded_call,
-        return_det_perm=return_det_perm,
-        return_compact_vis=return_compact_vis,
         coalesced_emit=coalesced_emit,
     )
     if (
@@ -820,7 +789,7 @@ def isect_tiles_pallas(
             ell_m2d_1d=ell_m2d_1d,
             lp_filter_inv_sq=lp_filter_inv_sq,
             inline_meta=use_inline_meta,
-            aos_geom=use_aos_geom,
+            row_stride=row_stride,
         )
 
     def _plain_counts() -> Array:
@@ -833,9 +802,10 @@ def isect_tiles_pallas(
     active_count: Array | None = None
     emit_vis_ids: Array | None = None
     stored_count: Array | None = None
-    assert tile_words is None or (use_depth_first and n_entries >= compact_thresh)
+    assert tile_words is None or use_depth_first
+    words = None if tile_words is None else tile_words.reshape(-1)
     depth_passes = (4, 8 if min_depth is None else DEPTH_KEY_BITS // 4)
-    if use_depth_first and n_entries >= compact_thresh:
+    if use_depth_first and (words is not None or n_entries >= _COMPACT_VIS_IDS_MIN):
         if want_compact_emit:
             vis_keys, vis_ids, vis_cnts, vis_count = _compact_vis_depth_pallas(
                 counts,
@@ -843,12 +813,12 @@ def isect_tiles_pallas(
                 n_entries,
                 emit_compact_meta=True,
                 inline_meta=use_inline_meta,
-                words=None if tile_words is None else tile_words.reshape(-1),
+                words=words,
                 min_depth=min_depth,
             )
             _, order = _radix_sort_pairs_pallas(
                 vis_keys,
-                jax.lax.empty((n_entries,), jnp.int32),
+                mgpu_empty((n_entries,), jnp.int32, (vis_keys,)),
                 vis_count,
                 n_entries,
                 num_tile_keys=0,
@@ -866,9 +836,13 @@ def isect_tiles_pallas(
             )
             emit_vis_ids = vis_ids
         else:
-            assert tile_words is None
             vis_keys, vis_ids, vis_count = _compact_vis_depth_pallas(
-                counts, dep_1d, n_entries, inline_meta=use_inline_meta, min_depth=min_depth
+                counts,
+                dep_1d,
+                n_entries,
+                inline_meta=use_inline_meta,
+                words=words,
+                min_depth=min_depth,
             )
             _, order = _radix_sort_pairs_pallas(
                 vis_keys,
@@ -987,7 +961,7 @@ def isect_tiles_pallas(
         ell_m2d_1d=ell_m2d_1d,
         lp_filter_inv_sq=lp_filter_inv_sq,
         inline_meta=use_inline_meta,
-        aos_geom=use_aos_geom,
+        row_stride=row_stride,
     )
 
     want_perm = return_det_perm and use_depth_first
@@ -997,7 +971,7 @@ def isect_tiles_pallas(
             presort_fids = flatten_ids
             tile_keys, p_sorted = _radix_sort_pairs_pallas(
                 tile_keys,
-                jax.lax.empty((alloc_pairs,), jnp.int32),
+                mgpu_empty((alloc_pairs,), jnp.int32, (tile_keys,)),
                 clamped_pair_count,
                 alloc_pairs,
                 num_tile_keys,

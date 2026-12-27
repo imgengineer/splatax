@@ -22,6 +22,7 @@ from ._isect_accutile import (
     _mlir_accutile_chord,
     _mlir_accutile_setup,
     _mlir_accutile_span_bounds,
+    _mlir_load_row_geometry,
     _mlir_lp_disk_setup,
     _mlir_lp_disk_span,
     _mlir_union_spans,
@@ -29,8 +30,6 @@ from ._isect_accutile import (
 from ._pair_sort_scan import _mlir_warp_scan_inc
 from ._ptx import (
     _ptx_bar_warp_sync,
-    _ptx_ld_global_v2_f32,
-    _ptx_ld_global_v4_f32,
     _ptx_ld_shared_i32,
     _ptx_ld_shared_u16_as_i32,
     _ptx_shfl_idx_i32,
@@ -43,7 +42,7 @@ from ._ptx import (
 
 def _make_emit_helpers_for_config(
     *,
-    aos_geom,
+    row_stride,
     coalesced_emit,
     has_ell,
     has_lp,
@@ -74,7 +73,6 @@ def _make_emit_helpers_for_config(
         idx_ty = ir.IndexType.get()
         i16 = ir.IntegerType.get_signless(16)
         i32 = ir.IntegerType.get_signless(32)
-        i64 = ir.IntegerType.get_signless(64)
         f32 = ir.F32Type.get()
         c0_i32 = arith.constant(i32, 0)
         c1_i32 = arith.constant(i32, 1)
@@ -150,20 +148,13 @@ def _make_emit_helpers_for_config(
             prefix = _prefix_for_fid(flat_id)
             flat_idx = arith.index_cast(idx_ty, flat_id)
             f2 = arith.muli(flat_idx, c2_idx)
-            if aos_geom:
-                aos_base = arith.shli(arith.extsi(i64, flat_id), arith.constant(i64, 3))
-                mx, my, a_s, b_s = _ptx_ld_global_v4_f32(m2r, aos_base)
-                c_s, opa = _ptx_ld_global_v2_f32(m2r, arith.addi(aos_base, arith.constant(i64, 4)))
-                c_un2 = arith.constant(f32, -1.3862943611198906)
-                c_un1 = arith.constant(f32, -0.6931471805599453)
-                a = arith.mulf(a_s, c_un2)
-                b = arith.mulf(b_s, c_un1)
-                c = arith.mulf(c_s, c_un2)
+            if row_stride:
+                mx, my, a, b, c, opa = _mlir_load_row_geometry(m2r, flat_id, row_stride)
             else:
                 mx = memref_d.load(m2r, [f2])
                 my = memref_d.load(m2r, [arith.addi(f2, c1_idx)])
             if use_accutile:
-                if not aos_geom:
+                if not row_stride:
                     f3 = arith.muli(flat_idx, c3_idx)
                     a = memref_d.load(conr, [f3])
                     b = memref_d.load(conr, [arith.addi(f3, c1_idx)])
@@ -383,22 +374,15 @@ def _make_emit_helpers_for_config(
                 b_pref = _prefix_for_fid(b_fid)
                 b_fidx = arith.index_cast(idx_ty, b_fid)
                 b_f2 = arith.muli(b_fidx, c2_idx)
-                if aos_geom:
-                    b_aos = arith.shli(arith.extsi(i64, b_fid), arith.constant(i64, 3))
-                    b_mx, b_my, b_as, b_bs = _ptx_ld_global_v4_f32(m2r, b_aos)
-                    b_cs, b_opa = _ptx_ld_global_v2_f32(
-                        m2r, arith.addi(b_aos, arith.constant(i64, 4))
+                if row_stride:
+                    b_mx, b_my, b_a, b_b, b_c, b_opa = _mlir_load_row_geometry(
+                        m2r, b_fid, row_stride
                     )
-                    c_un2 = arith.constant(f32, -1.3862943611198906)
-                    c_un1 = arith.constant(f32, -0.6931471805599453)
-                    b_a = arith.mulf(b_as, c_un2)
-                    b_b = arith.mulf(b_bs, c_un1)
-                    b_c = arith.mulf(b_cs, c_un2)
                 else:
                     b_mx = memref_d.load(m2r, [b_f2])
                     b_my = memref_d.load(m2r, [arith.addi(b_f2, c1_idx)])
                 if use_accutile:
-                    if not aos_geom:
+                    if not row_stride:
                         b_f3 = arith.muli(b_fidx, c3_idx)
                         b_a = memref_d.load(conr, [b_f3])
                         b_b = memref_d.load(conr, [arith.addi(b_f3, c1_idx)])
