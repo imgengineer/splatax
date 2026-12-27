@@ -13,7 +13,7 @@ import pytest
 from splatax._src.constants import SH_C0
 from splatax._src.numerics import _f32_to_bf16_sr
 
-_N, _NUM_GAUSSIANS, _K, _SLOT = 200, 145, 3, 1
+_N, _NUM_GAUSSIANS, _K, _SLOT = 400, 290, 3, 1
 _ADAM = {"b1": 0.9, "b2": 0.999, "eps": 1e-15}
 _SIZE = {"scale_x": 40.0, "scale_y": 32.0, "inv_max_wh": 1 / 80}
 
@@ -56,7 +56,7 @@ def _expected(params, grads, exp_avgs, exp_avg_sqs, args: dict) -> tuple:
         p, m, v = (np.asarray(x, dtype=np.float64) for x in old)
         is_dense = args[{1: "scale_reg", 3: "opacity_reg"}.get(i, "none")] > 0
         rows = is_active if is_dense else is_visible
-        if args["projection_updated"] and i in (1, 2):
+        if (args["projection_updated"] and i in (1, 2)) or (args["means_updated"] and i == 0):
             rows = np.zeros(_N, dtype=np.bool_)
         m = args["b1"] * m + (1 - args["b1"]) * g[i]
         v = args["b2"] * v + (1 - args["b2"]) * g[i] ** 2
@@ -78,6 +78,16 @@ def _expected(params, grads, exp_avgs, exp_avg_sqs, args: dict) -> tuple:
 _CASES = {
     "default strategy": dict(
         vis_words=True, sh_grad_masked=True, projection_updated=True, pending=True
+    ),
+    "updated means": dict(
+        vis_words=True,
+        sh_grad_masked=True,
+        projection_updated=True,
+        means_updated=True,
+        pending=True,
+    ),
+    "updated means and regularization": dict(
+        opacity_reg=5.0, projection_updated=True, means_updated=True, need_radii_stat=True
     ),
     "largest radii": dict(vis_words=True, need_radii_stat=True, sh_grad_masked=True, pending=True),
     "regularization": dict(
@@ -103,7 +113,9 @@ _CASES = {
 )
 def test_kernels_match_the_reference(backend, case, is_compact):
     """Rows of padding, Gaussians that are not visible, and a block of 32 rows without any."""
-    options = {"is_bucketed": True, "fuse_stats": True, **_CASES[case]}
+    options = {"is_bucketed": True, "fuse_stats": True, "means_updated": False, **_CASES[case]}
+    if options["means_updated"] and backend == "cute":
+        pytest.skip("CuTe updates the means at the end of the step")
     rng = np.random.default_rng(len(case))
     shapes = ((_N, 3), (_N, 3), (_N, 4), (_N,), (_N, 1, 3))
 
@@ -152,8 +164,13 @@ def test_kernels_match_the_reference(backend, case, is_compact):
 
     groups = (params, grads, exp_avgs, exp_avg_sqs)
     expected, color_grads, is_visible = _expected(*groups, {**args, "none": 0.0})
+    params, grads, *moments = (tuple(map(jnp.asarray, group)) for group in groups)
+    if args.pop("means_updated"):
+        grads = (None, *grads[1:])
     got = _kernel(backend)(
-        *(tuple(map(jnp.asarray, group)) for group in groups),
+        params,
+        grads,
+        *moments,
         **{k: jnp.asarray(x) if isinstance(x, np.ndarray) else x for k, x in args.items()},
         vis_words=None if words is None else jnp.asarray(words),
         pending=pending,

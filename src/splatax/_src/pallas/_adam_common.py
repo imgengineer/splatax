@@ -89,11 +89,15 @@ def _mlir_adam_vec4(
     lr: ir.Value,
     *coeffs: ir.Value,
     seed: ir.Value,
+    old: list[tuple[ir.Value, ...]] | None = None,
 ) -> None:
-    """Update four elements from ``index`` (int64, a multiple of 4) on, such as a quaternion."""
+    """Update four elements from ``index`` (int64, a multiple of 4) on, such as a quaternion.
+
+    ``old`` are the parameters and moments if the kernel has loaded them together with others.
+    """
     # The parameters are loaded together with the moments, instead of staying in registers during
     # the computation of the gradient.
-    old = [_load_v4_as_f32(ref, index) for ref in (p_ref, m_ref, v_ref)]
+    old = old or [_load_v4_as_f32(ref, index) for ref in (p_ref, m_ref, v_ref)]
     if_nonzero = scf.IfOp(_is_nonzero(*grads, *old[1], *old[2]))
     with ir.InsertionPoint(if_nonzero.then_block):
         new = [_updated(*x, g, lr, *coeffs) for *x, g in zip(*old, grads, strict=True)]

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -26,13 +27,13 @@ from ._ptx import (
     _store_f32,
 )
 
-#: A block updates this many times 32 rows. With one, most of the time would be waiting for the memory.
-_WORDS = 4
+#: Names of arrays, and a function of the index of an element and its values in these arrays.
+_Job = tuple[list[str], Callable[..., None]]
 
 
 def selective_adam_trainer_tail_pallas(
     params: tuple[Array, Array, Array, Array, Array],
-    grads: tuple[Array, Array, Array, Array, Array],
+    grads: tuple[Array | None, Array, Array, Array, Array],
     exp_avgs: tuple[Array, Array, Array, Array, Array],
     exp_avg_sqs: tuple[Array, Array, Array, Array, Array],
     *,
@@ -84,9 +85,9 @@ def selective_adam_trainer_tail_pallas(
     the visible Gaussians ``(K, 1, ceil(N / 32))`` for :func:`merged_sh_adam_pallas`, and the row to
     which this step writes its own.
 
-    With ``projection_updated``, the scales and quaternions stay as they are. ``vis_words`` (one
-    ``int32`` per 32 rows, bit ``j`` = ``radii[32 * w + j] > 0``) replaces reading the radii.
-    Moments in bfloat16 need ``rounding_seed``.
+    With ``projection_updated``, the scales and quaternions stay as they are, and without a gradient
+    also the means. ``vis_words`` (one ``int32`` per 32 rows, bit ``j`` = ``radii[32 * w + j] > 0``)
+    replaces reading the radii. Moments in bfloat16 need ``rounding_seed``.
     """
     n = params[0].shape[0]
     num_words = cdiv(n, 32)
@@ -98,7 +99,12 @@ def selective_adam_trainer_tail_pallas(
     has_color_grad = sh_grad_masked or sh_colors is not None
     has_words = vis_words is not None and not need_radii_stat
     has_reg = scale_reg > 0.0 or opacity_reg > 0.0
-    indices = [i for i in range(5) if not (projection_updated and i in (1, 2))]
+    has_means = grads[0] is not None
+    assert has_means or projection_updated
+    indices = [*([0] if has_means else []), *([] if projection_updated else [1, 2]), 3, 4]
+    # Each block updates several times 32 rows. Otherwise it would mostly wait for the memory.
+    # Without the means, half of the threads are enough, and each has registers for more rows.
+    words_per_block, num_threads = (4, 2) if has_means else (8, 1)
 
     # Arrays that the kernel overwrites, and those that it only reads.
     updated: dict[str, Array] = {}
@@ -108,7 +114,7 @@ def selective_adam_trainer_tail_pallas(
         updated |= {"grad2d": grad2d, "count": count}
         if need_radii_stat:
             updated["max_radii"] = radii_stat
-    arrays = {f"g{i}": grads[i] for i in indices}
+    arrays = {f"g{i}": g for i, g in enumerate(grads) if i in indices and g is not None}
     arrays |= {"lrs": jnp.asarray(lrs, jnp.float32), "n_active": jnp.reshape(n_active, (1,))}
     arrays["seed"] = jnp.reshape(0 if rounding_seed is None else rounding_seed, (1,))
     if has_words:
@@ -164,7 +170,10 @@ def selective_adam_trainer_tail_pallas(
             betas = tuple(cf(x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps))
             tid = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
             block = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
-            words = [arith.addi(arith.muli(block, ci(_WORDS)), ci(w)) for w in range(_WORDS)]
+            words = [
+                arith.addi(arith.muli(block, ci(words_per_block)), ci(w))
+                for w in range(words_per_block)
+            ]
             firsts = [arith.muli(word, ci(32)) for word in words]
             seed = load("seed", zero)
 
@@ -202,14 +211,13 @@ def selective_adam_trainer_tail_pallas(
                 x = _load_as_f32(ref[name], arith.index_cast(index, i))
                 return arith.sitofp(f32, x) if x.type == i32 else x
 
-            def for_elements(
-                thread: int, columns: int, rows: list[ir.Value], names: list[str], emit
-            ) -> None:
-                """Run ``emit(i, *values)`` for the elements ``i`` in ``rows`` of these arrays.
+            def for_elements(thread: int, columns: int, rows: list[ir.Value], job: _Job) -> None:
+                """Run ``emit(i, *values)`` for the elements ``i`` in ``rows`` of the named arrays.
 
                 Each element of 32 rows has its own thread, starting with ``thread``. It loads the
                 values for all words before it waits for those of the first one.
                 """
+                names, emit = job
                 element = arith.subi(tid, ci(thread))
                 if_mine = scf.IfOp(is_("ult", element, ci(32 * columns)))
                 with ir.InsertionPoint(if_mine.then_block):
@@ -236,7 +244,16 @@ def selective_adam_trainer_tail_pallas(
                 size = arith.maximumf(arith.mulf(cf(values_per_row), size), cf(1.0))
                 return arith.addf(g, arith.mulf(cf(weight), _ptx_rcp_approx(size)))
 
-            def update(k: int, thread: int, rows: list[ir.Value], gradient, *others: str) -> None:
+            def both(a: _Job, b: _Job) -> _Job:
+                """One job that loads the values of two before it waits."""
+
+                def emit(i, *values) -> None:
+                    a[1](i, *values[: len(a[0])])
+                    b[1](i, *values[len(a[0]) :])
+
+                return [*a[0], *b[0]], emit
+
+            def adam(k: int, gradient, *others: str) -> _Job:
                 """Adam for ``params[k]``. ``gradient`` gets the index, value, gradient and others."""
 
                 def emit(i, p, m, v, g, *values) -> None:
@@ -251,8 +268,7 @@ def selective_adam_trainer_tail_pallas(
                         moments=(m, v),
                     )
 
-                loaded = [f"p{k}", f"m{k}", f"v{k}", f"g{k}", *others]
-                for_elements(thread, params[k].size // n, rows, loaded, emit)
+                return [f"p{k}", f"m{k}", f"v{k}", f"g{k}", *others], emit
 
             def of_opacity(i, p, g, a=None) -> ir.Value:
                 a = _mlir_sigmoid(p) if a is None else a
@@ -283,10 +299,10 @@ def selective_adam_trainer_tail_pallas(
                     store(arith.maximumf(old_radius, radius), "max_radii", i)
 
             if pending is not None:
-                if_writes = scf.IfOp(is_("ult", tid, ci(_WORDS)))
+                if_writes = scf.IfOp(is_("ult", tid, ci(words_per_block)))
                 with ir.InsertionPoint(if_writes.then_block):
                     word, bits = arith.addi(words[0], tid), seen[0]
-                    for w in range(1, _WORDS):
+                    for w in range(1, words_per_block):
                         bits = arith.select(is_("eq", tid, ci(w)), seen[w], bits)
                     if_exists = scf.IfOp(is_("slt", word, ci(num_words)))
                     with ir.InsertionPoint(if_exists.then_block):
@@ -300,17 +316,26 @@ def selective_adam_trainer_tail_pallas(
             if_any = scf.IfOp(is_("ne", any_row, zero))
             with ir.InsertionPoint(if_any.then_block):
                 if not projection_updated:
-                    update(2, 0, seen, lambda i, p, g: g)
+                    for_elements(0, 4, seen, adam(2, lambda i, p, g: g))
                     rows = active if scale_reg > 0.0 else seen
-                    update(1, 128, rows, of_scale, *(["scales"] if "scales" in arrays else []))
-                rows = active if opacity_reg > 0.0 else seen
-                update(3, 224, rows, of_opacity, *(["opacities"] if "opacities" in arrays else []))
-                update(4, 0, seen, of_color, *(["colors"] if "colors" in arrays else []))
+                    others = ["scales"] if "scales" in arrays else []
+                    for_elements(128, 3, rows, adam(1, of_scale, *others))
+                others = ["colors"] if "colors" in arrays else []
+                for_elements(0, 3, seen, adam(4, of_color, *others))
+                if has_means:
+                    for_elements(128, 3, seen, adam(0, lambda i, p, g: g))
+                others = ["opacities"] if "opacities" in arrays else []
+                opacity: _Job | None = adam(3, of_opacity, *others)
                 if fuse_stats:
                     loaded = ["raw_2d.0", "raw_2d.1", "grad2d", "count"]
                     loaded += ["radii.0", "radii.1", "max_radii"] if need_radii_stat else []
-                    for_elements(96, 1, seen, loaded, update_stats)
-                update(0, 128, seen, lambda i, p, g: g)
+                    stats: _Job = loaded, update_stats
+                    if not has_means and opacity_reg == 0.0:
+                        stats, opacity = both(stats, opacity), None
+                    for_elements(96, 1, seen, stats)
+                if opacity is not None:
+                    rows = active if opacity_reg > 0.0 else seen
+                    for_elements(224 if has_means else 96, 1, rows, opacity)
                 scf.yield_([])
 
         body(*refs[: len(names)])
@@ -318,9 +343,9 @@ def selective_adam_trainer_tail_pallas(
     outputs = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((x.size,), x.dtype) for x in updated.values()),
-        grid=(cdiv(n, 32 * _WORDS),),
+        grid=(cdiv(n, 32 * words_per_block),),
         input_output_aliases={i: i for i in range(len(updated))},
-        num_threads=2,
+        num_threads=num_threads,
         pdl_wait=True,
         pdl_launch=True,
     )(*(x.reshape(-1) for x in (*updated.values(), *arrays.values())))

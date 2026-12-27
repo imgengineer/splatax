@@ -305,6 +305,7 @@ def _fused_update(
     spec: StepSpec, state: StepState, batch: Batch, inputs: StepInputs, is_active: Array | None
 ) -> tuple[Array, StepState, Array, _AuxGrads]:
     """Update the parameters with the kernels of a GPU, which also end the backward pass."""
+    projection_optimizer: Any
     if spec.backend == "cute":
         from .._src.cute._activations import prep_scales_opacities_cute as activate
         from .._src.cute._adam_tail import selective_adam_trainer_tail_cute as optimizer
@@ -394,7 +395,7 @@ def _fused_update(
     seed = jnp.int32(0) if inputs.rounding_seed is None else inputs.rounding_seed
     if projected is not None:
         # The renderer did not go back through the projection. This kernel does, and updates the
-        # quaternions and scales.
+        # quaternions and scales, and that of Pallas for 3DGS also the means.
         cameras = batch.cameras
         rows = num_gaussians if spec.is_padded else jnp.int32(spec.capacity)
         common: dict[str, Any] = {
@@ -430,8 +431,9 @@ def _fused_update(
                 **common,
             )
         else:
-            (conics,) = projected
             g_conics, g_opacities = grads.projection[:2]
+            if spec.backend == "cute":
+                (common["conics"],) = projected
             g_params["means"], g_opacities, params, exp_avgs, exp_avg_sqs = projection_optimizer(
                 params,
                 exp_avgs,
@@ -439,13 +441,13 @@ def _fused_update(
                 cameras.viewmats,
                 cameras.Ks,
                 radii,
-                conics,
-                grads.projection[2] if config.absgrad else grads.means2d,
-                g_conics,
+                g_means2d=grads.projection[2] if config.absgrad else grads.means2d,
+                g_conics=g_conics,
                 g_opacities=g_opacities,
                 width=spec.width,
                 height=spec.height,
                 calc_comp=config.antialiased,
+                eps2d=config.eps2d,
                 **common,
             )
 

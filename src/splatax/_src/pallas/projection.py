@@ -145,9 +145,9 @@ def _proj_3dgs_pallas_fwd(
         tile_count_spec=tile_count_spec,
         num_gaussians=num_gaussians.value if words_only else None,
     )
-    rad, _m2d, _dep, con, cmp_ = out[:5]
+    rad, cmp_ = out[0], out[4]
     words = out[6] if words_only else None
-    return out, (m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, con, cmp_, words)
+    return out, (m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, cmp_, words)
 
 
 def _proj_3dgs_pallas_bwd(
@@ -173,7 +173,7 @@ def _proj_3dgs_pallas_bwd(
     cotangents,
 ):
     del near_plane, far_plane, radius_clip, has_opa, tile_count_spec, words_only
-    m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, con, cmp_, words = res
+    m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, cmp_, words = res
     _, v_m2d, v_dep, v_con, v_cmp = cotangents[:5]
     hm2d, vm2d_a = _unpack_cot_f32(v_m2d)
     hdep, vdep_a = _unpack_cot_f32(v_dep)
@@ -196,7 +196,6 @@ def _proj_3dgs_pallas_bwd(
         vm_f,
         k_f,
         rad,
-        con,
         cmp_,
         vm2d_a,
         vdep_a,
@@ -405,13 +404,13 @@ def _projection_adam_pallas(
     viewmats: Array,
     Ks: Array,
     radii: Array | None,
-    conics: Array,
     g_means2d: Array,
     g_conics: Array,
     *,
     g_opacities: Array | None = None,
     width: int,
     height: int,
+    eps2d: float,
     n_active: Array,
     rounding_seed: Array,
     lrs: Array,
@@ -419,16 +418,17 @@ def _projection_adam_pallas(
     b2: float,
     eps: float,
     calc_comp: bool = False,
-    eps2d: float = 0.3,
     scale_reg: float = 0.0,
     vis_words: Array | None = None,
 ):
-    """Trainer-only RGB pullback. Leave means for the SH direction gradient in the tail.
+    """Trainer-only RGB pullback, which updates the means, quaternions and scales.
 
+    The first result is ``None``: no gradient of the means is left for the rest of the update.
     ``vis_words`` (the projection's visibility words of ``radii``) replaces the radii read.
     """
     n = params["means"].shape[0]
-    moments = (exp_avgs["quats"], exp_avg_sqs["quats"], exp_avgs["scales"], exp_avg_sqs["scales"])
+    updated = ("quats", "scales", "means")
+    moments = tuple(group[name] for name in updated for group in (exp_avgs, exp_avg_sqs))
     n_active, rounding_seed = (
         jnp.asarray(x, jnp.int32).reshape(1) for x in (n_active, rounding_seed)
     )
@@ -441,7 +441,6 @@ def _projection_adam_pallas(
         viewmats.astype(jnp.float32).reshape(-1),
         Ks.astype(jnp.float32).reshape(-1),
         None if radii is None else radii.reshape(-1),
-        conics.reshape(-1),
         dummy,
         g_means2d.reshape(-1),
         dummy,
@@ -467,15 +466,20 @@ def _projection_adam_pallas(
         vis_words_1d=None if vis_words is None else vis_words.reshape(-1),
     )
     if calc_comp and g_opacities is not None:
-        gm, q, s, gop, mq, vq, ms, vs = res_t
+        means, q, s, gop, mq, vq, ms, vs, mm, vm = res_t
         g_op_out: Array | None = gop.reshape(g_opacities.shape)
     else:
-        gm, q, s, mq, vq, ms, vs = res_t
+        means, q, s, mq, vq, ms, vs, mm, vm = res_t
         g_op_out = g_opacities
+
+    def replaced(group: dict[str, Array], *new: Array) -> dict[str, Array]:
+        arrays = zip(updated, new, strict=True)
+        return {**group, **{name: x.reshape(group[name].shape) for name, x in arrays}}
+
     return (
-        gm.reshape(n, 3),
+        None,
         g_op_out,
-        {**params, "quats": q.reshape(n, 4), "scales": s.reshape(n, 3)},
-        {**exp_avgs, "quats": mq.reshape(n, 4), "scales": ms.reshape(n, 3)},
-        {**exp_avg_sqs, "quats": vq.reshape(n, 4), "scales": vs.reshape(n, 3)},
+        replaced(params, q, s, means),
+        replaced(exp_avgs, mq, ms, mm),
+        replaced(exp_avg_sqs, vq, vs, vm),
     )

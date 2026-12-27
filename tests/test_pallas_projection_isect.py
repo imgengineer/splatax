@@ -233,9 +233,7 @@ def test_trainer_visible_only_projection(monkeypatch):
         fused.append(kwargs["fuse_activations"])
         if kwargs.get("adam") is not None:
             calls.append("adam")
-            # Only d(means) is a partially written gradient; the rest is live state.
-            visible = _unpack_vis_words(kwargs["vis_words_1d"], kwargs["N"])
-            return poison(result[0], visible), *result[1:]
+            return result  # the new state
         gm, gq, gs, gcov, gvm, *rest = result
         if kwargs.get("visible_only"):
             calls.append("bwd")
