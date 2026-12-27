@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+import re
 import threading
 import time
 from collections.abc import Iterator
@@ -18,6 +19,7 @@ import pytest
 
 from _pallas_helpers import _backend_env
 from _training import finish_compilations, seen_from, small_scene, state_arrays
+from splatax import RenderConfig, render
 from splatax._src import compilation
 from splatax._src.compilation import compile_soon, jit, shapes, zeros
 from splatax.densify import DefaultStrategy, MCMCStrategy, bucket_capacity
@@ -124,6 +126,45 @@ def test_errors_of_other_threads_occur_again():
     assert isinstance(job.exception(), ValueError)
     with pytest.raises(ValueError, match="wrong shape"):
         wrong(jnp.zeros(3))
+
+
+def test_programs_without_kernels_compile_as_usual():
+    lowered = jax.jit(lambda x: jnp.sort(2 * x)).lower(jnp.arange(4.0))
+    assert compilation._kernel_modules(lowered) == []
+    np.testing.assert_array_equal(
+        compilation._compiled(lowered)(jnp.array([3.0, 1, 2, 0])), [0, 2, 4, 6]
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_xla_finds_the_kernels_that_other_threads_compile():
+    """Without them, a program would only take longer to compile, which no other test shows."""
+    gaussians, batch = small_scene(120, sh_degree=1)
+
+    def gradient(gaussians, max_intersections):
+        config = RenderConfig(max_intersections=max_intersections)
+        return jax.grad(lambda g: render(g, batch.cameras, config).rgb.sum())(gaussians)
+
+    def seconds(function, *args):
+        start = time.perf_counter()
+        function(*args)
+        return time.perf_counter() - start
+
+    with _backend_env("pallas"):
+        first, second, third = (
+            jax.jit(gradient, static_argnums=1).lower(gaussians, n) for n in (4096, 4128, 4160)
+        )
+        modules = compilation._kernel_modules(first)
+        assert len(modules) == len(set(re.findall(r'kernel_hash = "(.*?)"', first.as_text()))) > 5
+        for module in modules:
+            compilation._compile_module(module)
+        assert 2 * seconds(first.compile) < seconds(second.compile)
+        actual, expected = compilation._compiled(third)(gaussians), gradient(gaussians, 4160)
+    assert compilation._kernel_modules(third)
+    jax.tree.map(
+        functools.partial(np.testing.assert_allclose, rtol=1e-4, atol=1e-4), actual, expected
+    )
 
 
 def test_zeros_are_like_the_results_of_a_step():

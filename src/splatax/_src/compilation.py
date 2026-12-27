@@ -8,6 +8,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import io
+import os
 import threading
 from collections.abc import Callable, Hashable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -16,6 +18,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import Array
+from jax.extend.backend import get_backend
+from jaxlib import xla_client
+from jaxlib.mlir import ir
+from jaxlib.mlir.dialects import func
 
 from .numerics import NO_AUTOTUNING
 
@@ -54,7 +60,7 @@ class _Jitted:
                 self._was_called = True
                 return self._jitted(*args, **kwargs)
             lowered = self._jitted.lower(*args, **kwargs)
-            shardings = lowered.compile().output_shardings
+            shardings = _compiled(lowered).output_shardings
         return jax.tree.map(
             lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s),
             lowered.out_info,
@@ -75,6 +81,70 @@ class _Jitted:
         finally:
             del self._running[program]
             done.set()
+
+
+def _compiled(lowered: jax.stages.Lowered) -> jax.stages.Compiled:
+    """``lowered.compile()``, while other threads compile the Pallas kernels of the program.
+
+    XLA compiles the kernels of a program one after the other, which takes most of its time, but it
+    looks each of them up in a table of all kernels that the process has compiled.
+    """
+    jobs = [_kernel_executor().submit(_compile_module, x) for x in _kernel_modules(lowered)]
+    try:
+        return lowered.compile()
+    finally:
+        for job in jobs:  # The program may come from the persistent cache.
+            job.cancel()
+
+
+def _kernel_modules(lowered: jax.stages.Lowered) -> list[bytes]:
+    """A program for each of the Pallas kernels in ``lowered``, the last kernel first.
+
+    XLA starts with the first ones itself.
+    """
+    module, modules = lowered.compiler_ir("stablehlo"), {}
+    for op in _operations(module.operation):
+        names = op.attributes
+        if op.name != "stablehlo.custom_call" or "mosaic_gpu" not in str(names["call_target_name"]):
+            continue
+        inputs, results = ([x.type for x in values] for values in (op.operands, op.results))
+        with module.context, ir.Location.unknown():
+            program = ir.Module.create()
+            with ir.InsertionPoint(program.body):
+                main = func.FuncOp("main", (inputs, results), visibility="public")
+            with ir.InsertionPoint(main.add_entry_block()):
+                attributes = {name: names[name] for name in names}
+                kernel = ir.Operation.create(
+                    op.name,
+                    results=results,
+                    operands=list(main.entry_block.arguments),
+                    attributes=attributes,
+                )
+                func.ReturnOp(kernel.results)
+            code = io.BytesIO()
+            program.operation.write_bytecode(code)
+        modules[str(names["mhlo.backend_config"]["kernel_hash"])] = code.getvalue()
+    return list(modules.values())[::-1]
+
+
+def _operations(op: Any) -> Iterator[Any]:
+    for region in op.regions:
+        for block in region:
+            for inner in block:
+                yield inner.operation
+                yield from _operations(inner.operation)
+
+
+def _compile_module(code: bytes) -> None:
+    client = get_backend()
+    devices = xla_client.DeviceList(tuple(client.local_devices()[:1]))
+    client.compile_and_load(code, devices, xla_client.CompileOptions())
+
+
+@functools.lru_cache(maxsize=1)
+def _kernel_executor() -> ThreadPoolExecutor:
+    # More than 16 threads do not make it faster.
+    return ThreadPoolExecutor(min(max((os.cpu_count() or 1) // 2, 1), 16), "splatax-kernels")
 
 
 def compile_soon(key: Hashable, function: Callable[..., Any], *args: Any) -> None:
