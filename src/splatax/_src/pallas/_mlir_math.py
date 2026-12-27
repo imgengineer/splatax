@@ -8,7 +8,7 @@ from __future__ import annotations
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, math as math_d
 
-from ._ptx import _ptx_rsqrt_approx, _ptx_shfl_bfly_i32, _shfl_bfly
+from ._ptx import _ptx_rsqrt_approx, _ptx_shfl_bfly_i32, _ptx_vote_ballot, _shfl_bfly
 
 
 def _subtile_shape(tile_size: int, target_h: int, target_w: int) -> tuple[int, int, int, int]:
@@ -21,6 +21,24 @@ def _subtile_shape(tile_size: int, target_h: int, target_w: int) -> tuple[int, i
         (tile_size + sub_h - 1) // sub_h,
         (tile_size + sub_w - 1) // sub_w,
     )
+
+
+def _mlir_lanes_with_same(value: ir.Value, num_bits: int, counts: ir.Value) -> ir.Value:
+    """Mask of the lanes with the same ``value`` below ``2**num_bits``, of those where ``counts``.
+
+    Takes one vote per bit. The time of ``match.any.sync`` grows with the number of different
+    values in the warp. It is shorter for a few of them, and several times longer for the low digits
+    of a radix sort.
+    """
+    i32 = ir.IntegerType.get_signless(32)
+    zero, all_lanes = arith.constant(i32, 0), arith.constant(i32, -1)
+    same = _ptx_vote_ballot(counts)
+    for bit in range(num_bits):
+        digit = arith.andi(value, arith.constant(i32, 1 << bit))
+        is_set = arith.cmpi(arith.CmpIPredicate.ne, digit, zero)
+        lanes = _ptx_vote_ballot(is_set)
+        same = arith.andi(same, arith.select(is_set, lanes, arith.xori(lanes, all_lanes)))
+    return same
 
 
 def _mlir_warp_sum_f32(val: ir.Value) -> ir.Value:

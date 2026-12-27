@@ -168,9 +168,13 @@ def intersect_grid(
     tile_counts: Array | None = None,
     count_spec: tuple[int, int, int, bool] | None = None,
     tile_words: Array | None = None,
+    near: float = 0.0,
     lidar: SpinningLidar | None = None,
 ) -> RawTiles:
-    """Intersect Gaussians projected to ``[..., C, N]`` with the tiles of their images."""
+    """Intersect Gaussians projected to ``[..., C, N]`` with the tiles of their images.
+
+    ``near`` is the smallest depth of a visible Gaussian, or 0 if it is not known.
+    """
     image_shape = depths.shape[:-1]
     n_images = math.prod(image_shape)
     xy = jax.lax.stop_gradient(means2d)
@@ -211,6 +215,7 @@ def intersect_grid(
             if tile_counts is not None and count_spec is not None
             else None,
             _tile_words=tile_words,
+            _min_depth=near if near >= 1e-30 else None,
         )
         if compact:
             *result, compact_vis = result

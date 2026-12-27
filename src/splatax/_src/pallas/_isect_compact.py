@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import math
+
 import jax
 import jax.numpy as jnp
 from jax import Array
@@ -39,6 +41,9 @@ from ._ptx import (
     _smem_addr_u32,
     _smem_base_u32,
 )
+
+#: Bits of the keys of depths with a known minimum: five of the exponent and the mantissa.
+DEPTH_KEY_BITS = 28
 
 
 def _count_bits_pallas(words: Array, group: int, n_groups: int) -> Array:
@@ -98,11 +103,15 @@ def _compact_vis_depth_pallas(
     emit_compact_meta: bool = False,
     inline_meta: bool = False,
     words: Array | None = None,
+    min_depth: float | None = None,
 ) -> tuple[Array, ...]:
     """Deterministically compact visible entries (``counts != 0``) via 2048/CTA v4 & single-CTA scan.
 
     ``words`` tells instead which entries are visible, one bit each. The counts of the others do not
     have to be defined then.
+
+    The keys have the order of the depths. With ``min_depth``, the smallest possible depth, they are
+    below ``2**DEPTH_KEY_BITS``. Only depths above ``2**31 * min_depth`` can then have equal keys.
     """
     vis_pred = arith.CmpIPredicate.ne if inline_meta else arith.CmpIPredicate.sgt
     block = 256
@@ -326,8 +335,16 @@ def _compact_vis_depth_pallas(
                     if_v = scf.IfOp(has_s, [i32], has_else=True)
                     with ir.InsertionPoint(if_v.then_block):
                         d_i = arith.bitcast(i32, arith.addf(depth, c0_f32))
-                        mask = arith.ori(arith.shrsi(d_i, c31_i32), c_sign)
-                        key_i = arith.xori(d_i, mask)
+                        if min_depth is None:
+                            mask = arith.ori(arith.shrsi(d_i, c31_i32), c_sign)
+                            key_i = arith.xori(d_i, mask)
+                        else:
+                            # Start at the power of two below ``min_depth``.
+                            first_key = (math.frexp(min_depth)[1] + 126) << 23
+                            key_i = arith.subi(d_i, arith.constant(i32, first_key))
+                            key_i = arith.minui(
+                                key_i, arith.constant(i32, (1 << DEPTH_KEY_BITS) - 1)
+                            )
                         _ptx_st_shared_i32(key_i, _smem_addr_u32(sk_base, loc, 2))
                         _ptx_st_shared_i32(idx_v, _smem_addr_u32(sid_base, loc, 2))
                         if emit_compact_meta:

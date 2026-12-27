@@ -24,6 +24,7 @@ from jaxlib.mlir.dialects import (
 from ..vma import vary_like
 from ._mgpu import _is_blackwell, mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mlir_math import _mlir_lanes_with_same
 from ._pair_sort_scan import _mlir_dual_exclusive_scan_256_u32
 from ._ptx import (
     _inline_ptx,
@@ -50,6 +51,10 @@ from ._ptx import (
     _smem_base_u32,
     _warp_barrier,
 )
+
+#: Partitions whose counts a thread loads together when it adds up those before its own. A warp
+#: loads 128 bytes for each of them. More of them save steps, but the loads then take longer.
+_LOOKBACK_ROWS = 4
 
 
 def _radix_sort_pairs_onesweep_pallas(
@@ -393,7 +398,7 @@ def _radix_sort_pairs_onesweep_pallas(
         *,
         is_iota_pass: bool,
         write_keys: bool,
-        const_pass: int | None,
+        pass_index: int,
     ):
         # Single packed SMEM buffer: shrinks u32 R=256 from 25.6 KB -> 22.9 KB (4 CTAs/SM = 66.7% occ)
         # and replaces 7 SMEM base regs with 1 base + PTX immediate byte offsets.
@@ -436,7 +441,7 @@ def _radix_sort_pairs_onesweep_pallas(
         out_shapes_list.append(jax.ShapeDtypeStruct((n_passes * pass_stride,), jnp.int32))
         in_idx += 1
         out_idx += 1
-        n_in = in_idx + (1 if const_pass is not None else 2)  # + pc_ref [, p_ref]
+        n_in = in_idx + 1  # + pc_ref
         n_out = out_idx
 
         def kernel(*all_refs):
@@ -454,7 +459,6 @@ def _radix_sort_pairs_onesweep_pallas(
             # Skip aliased inputs (read/write through out_refs).
             cur_in += n_out
             pc_r = in_refs[cur_in]
-            p_r = None if const_pass is not None else in_refs[cur_in + 1]
 
             cur_out = 0
             k_dst_ref = None
@@ -475,9 +479,6 @@ def _radix_sort_pairs_onesweep_pallas(
                 mgpu_types.append(_REF_WO)
             mgpu_args.extend([v_dst_ref, meta_ref, ts_ref, pc_r])
             mgpu_types.extend([_REF_WO, _REF_RW, _REF_RW, _REF_RO])
-            if p_r is not None:
-                mgpu_args.append(p_r)
-                mgpu_types.append(_REF_RO)
             mgpu_args.append(s_buf_ref)
             mgpu_types.append(_REF_RW)
 
@@ -499,12 +500,7 @@ def _radix_sort_pairs_onesweep_pallas(
                 metar = ir_args[ai + 1]
                 tsr = ir_args[ai + 2]
                 pcr = ir_args[ai + 3]
-                ai += 4
-                pr = None
-                if const_pass is None:
-                    pr = ir_args[ai]
-                    ai += 1
-                sbuf = ir_args[ai]
+                sbuf = ir_args[ai + 4]
 
                 idx_ty = ir.IndexType.get()
                 i1 = ir.IntegerType.get_signless(1)
@@ -525,16 +521,7 @@ def _radix_sort_pairs_onesweep_pallas(
                 c_mask_i32 = arith.constant(i32, radix_r - 1)
                 c_alloc = arith.constant(i32, alloc_pairs)
 
-                if const_pass is not None:
-                    p_val = arith.constant(i32, const_pass)
-                    const_shift = const_pass * digit_bits
-                    c_shift = arith.constant(i32, const_shift)
-                else:
-                    assert pr is not None
-                    p_val = memref_d.load(pr, [c0_idx])
-                    const_shift = None
-                    c_shift = arith.muli(p_val, arith.constant(i32, digit_bits))
-
+                c_shift = arith.constant(i32, pass_index * digit_bits)
                 warp_rad_i32 = arith.muli(warp_i32, c_rad_i32)
                 in_rad = (
                     None
@@ -555,11 +542,7 @@ def _radix_sort_pairs_onesweep_pallas(
                 if_cta = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, bid_i32, active_blocks))
                 with ir.InsertionPoint(if_cta.then_block):
                     # Dynamic partition ticket in SM residency order guarantees deadlock-free lookback.
-                    tc_off = (
-                        arith.constant(i64, total_hist + const_pass)
-                        if const_pass is not None
-                        else arith.extsi(i64, arith.addi(arith.constant(i32, total_hist), p_val))
-                    )
+                    tc_off = arith.constant(i64, total_hist + pass_index)
                     if_t0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
                     with ir.InsertionPoint(if_t0.then_block):
                         pid_0 = _ptx_atom_global_add_u32(metar, tc_off, c1_i32)
@@ -594,7 +577,7 @@ def _radix_sort_pairs_onesweep_pallas(
                     )
 
                     # 1. Zero s_wc in parallel with 1D TMA bulk-loading all 2048 keys into s_sv
-                    #    (free during Steps 1-5A -> zero GMEM stalls inside match.any loop!).
+                    #    (free during Steps 1-5A -> zero GMEM stalls inside the ranking loop!).
                     def _zero_swc() -> None:
                         if use_bw_v8 and wc_bytes % 8 == 0:
                             _ptx_st_bulk_shared_zero(
@@ -694,7 +677,7 @@ def _radix_sort_pairs_onesweep_pallas(
                     )
 
                     def _dig_from_key(kv_v: ir.Value) -> ir.Value:
-                        if const_shift == 0:
+                        if pass_index == 0:
                             return arith.andi(kv_v, c_mask_i32)
                         return arith.andi(arith.shrui(kv_v, c_shift), c_mask_i32)
 
@@ -725,13 +708,7 @@ def _radix_sort_pairs_onesweep_pallas(
                             scf.yield_([c_neg1])
                         dig_r = if_ldk.results[0]
 
-                        peers = _inline_ptx(
-                            "match.any.sync.b32 $0, $1, 0xffffffff;",
-                            dig_r,
-                            result_types=i32,
-                            has_side_effects=True,
-                            convergent=True,
-                        )
+                        peers = _mlir_lanes_with_same(dig_r, digit_bits, dig_ok)
                         lt_mask = arith.andi(peers, below)
                         wc_addr = _smem_addr_u32(swc_warp_base, dig_r, 1)
                         if_rk = scf.IfOp(dig_ok, [i32, i32], has_else=True)
@@ -765,30 +742,22 @@ def _radix_sort_pairs_onesweep_pallas(
                     #    early so subsequent partitions can poll while we run the dual scan.
                     smem_tid_u16 = _smem_addr_u32(smem_base, tid_i32, 1)
                     smem_tid_u32 = _smem_addr_u32(smem_base, tid_i32, 2)
-                    gh_base_i32 = (
-                        arith.constant(i32, const_pass * radix_r)
-                        if const_pass is not None
-                        else arith.muli(p_val, c_rad_i32)
-                    )
+                    gh_base_i32 = arith.constant(i32, pass_index * radix_r)
                     c_flag_agg = arith.constant(i32, 0x40000000)
                     c_flag_inc = arith.constant(i32, -0x80000000)
                     c_payload_mask = arith.constant(i32, 0x3FFFFFFF)
                     c2_i32 = arith.constant(i32, 2)
                     c30_i32 = arith.constant(i32, 30)
                     is_part0 = arith.cmpi(arith.CmpIPredicate.eq, part_i32, c0_i32)
-                    pass_ts_base = (
-                        arith.constant(i64, const_pass * pass_stride)
-                        if const_pass is not None
-                        else arith.muli(arith.extsi(i64, p_val), arith.constant(i64, pass_stride))
-                    )
-                    row_stride_i64 = arith.constant(i64, radix_r)
-                    my_ts_off = arith.addi(
-                        pass_ts_base,
-                        arith.addi(
-                            arith.muli(arith.extsi(i64, part_i32), row_stride_i64),
-                            arith.extsi(i64, tid_i32),
-                        ),
-                    )
+
+                    def _status_offset(row: ir.Value) -> ir.Value:
+                        """Where partition ``row`` publishes its count of the digit of this thread."""
+                        at = arith.addi(arith.muli(row, c_rad_i32), tid_i32)
+                        return arith.addi(
+                            arith.constant(i64, pass_index * pass_stride), arith.extsi(i64, at)
+                        )
+
+                    my_ts_off = _status_offset(part_i32)
                     pub_tag = arith.select(is_part0, c_flag_inc, c_flag_agg)
 
                     def _sum_and_publish() -> tuple[ir.Value, ir.Value]:
@@ -835,30 +804,47 @@ def _radix_sort_pairs_onesweep_pallas(
                         with ir.InsertionPoint(if_p0.then_block):
                             scf.yield_([c0_i32])
                         with ir.InsertionPoint(if_p0.else_block):
-                            init_lb_off = arith.subi(my_ts_off, row_stride_i64)
-                            lb_loop = scf.WhileOp(
-                                [i1, i64, i32], [arith.constant(i1, 1), init_lb_off, c0_i32]
-                            )
-                            lb_before = lb_loop.before.blocks.append(i1, i64, i32)
+                            # ``excl`` still lacks the partitions before ``pos``. Several are loaded
+                            # at once, which takes no longer than one. The first partition always
+                            # ends the search, so what is loaded beyond it does not count.
+                            lb_loop = scf.WhileOp([i32, i32], [part_i32, c0_i32])
+                            lb_before = lb_loop.before.blocks.append(i32, i32)
                             with ir.InsertionPoint(lb_before):
-                                scf.condition(lb_before.arguments[0], list(lb_before.arguments))
-                            lb_after = lb_loop.after.blocks.append(i1, i64, i32)
+                                scf.condition(
+                                    arith.cmpi(
+                                        arith.CmpIPredicate.sgt, lb_before.arguments[0], c0_i32
+                                    ),
+                                    list(lb_before.arguments),
+                                )
+                            lb_after = lb_loop.after.blocks.append(i32, i32)
                             with ir.InsertionPoint(lb_after):
-                                _, cur_lb_off, cur_excl = lb_after.arguments
-                                word = _ptx_ld_global_relaxed_u32(tsr, cur_lb_off)
-                                flag = arith.shrui(word, c30_i32)
-                                payload = arith.andi(word, c_payload_mask)
-                                is_ready = arith.cmpi(arith.CmpIPredicate.ne, flag, c0_i32)
-                                is_inc = arith.cmpi(arith.CmpIPredicate.eq, flag, c2_i32)
-                                next_excl = arith.select(
-                                    is_ready, arith.addi(cur_excl, payload), cur_excl
-                                )
-                                next_lb_off = arith.select(
-                                    is_ready, arith.subi(cur_lb_off, row_stride_i64), cur_lb_off
-                                )
-                                cont = arith.xori(is_inc, arith.constant(i1, 1))
-                                scf.yield_([cont, next_lb_off, next_excl])
-                            excl_v = lb_loop.results[2]
+                                pos, excl = lb_after.arguments
+                                rows = [
+                                    arith.subi(pos, arith.constant(i32, j))
+                                    for j in range(1, _LOOKBACK_ROWS + 1)
+                                ]
+                                words = [
+                                    _ptx_ld_global_relaxed_u32(
+                                        tsr, _status_offset(arith.maxsi(row, c0_i32))
+                                    )
+                                    for row in rows
+                                ]
+                                going = arith.constant(i1, 1)
+                                for row, word in zip(rows, words, strict=True):
+                                    flag = arith.shrui(word, c30_i32)
+                                    is_ready = arith.cmpi(arith.CmpIPredicate.ne, flag, c0_i32)
+                                    is_inc = arith.cmpi(arith.CmpIPredicate.eq, flag, c2_i32)
+                                    takes = arith.andi(going, is_ready)
+                                    added = arith.addi(excl, arith.andi(word, c_payload_mask))
+                                    excl = arith.select(takes, added, excl)
+                                    pos = arith.select(
+                                        takes, arith.select(is_inc, c0_i32, row), pos
+                                    )
+                                    going = arith.andi(
+                                        takes, arith.xori(is_inc, arith.constant(i1, 1))
+                                    )
+                                scf.yield_([pos, excl])
+                            excl_v = lb_loop.results[1]
                             _ptx_st_global_relaxed_u32(
                                 arith.ori(c_flag_inc, arith.addi(excl_v, val_blk)), tsr, my_ts_off
                             )
@@ -1116,10 +1102,8 @@ def _radix_sort_pairs_onesweep_pallas(
                         val_v = _ptx_ld_shared_i32(sv_a, byte_off=l_off_sv)
                         if not write_keys:
                             dig_w = key_v
-                        elif const_shift == 0:
-                            dig_w = arith.andi(key_v, c_mask_i32)
                         else:
-                            dig_w = arith.andi(arith.shrui(key_v, c_shift), c_mask_i32)
+                            dig_w = _dig_from_key(key_v)
                         pos = arith.addi(
                             _ptx_ld_shared_i32(
                                 _smem_addr_u32(smem_base, dig_w, 2), byte_off=l_off_om
@@ -1170,23 +1154,8 @@ def _radix_sort_pairs_onesweep_pallas(
             pdl_launch=True,
         )
 
-    mhist_fn = _make_multi_hist_fn()
-    scatter_cache: dict[tuple[bool, bool, int | None], object] = {}
-
-    def _get_scatter(is_iota_pass: bool, write_keys: bool, const_pass: int | None):
-        key = (is_iota_pass, write_keys, const_pass)
-        fn = scatter_cache.get(key)
-        if fn is None:
-            fn = _make_os_scatter_fn(
-                is_iota_pass=is_iota_pass,
-                write_keys=write_keys,
-                const_pass=const_pass,
-            )
-            scatter_cache[key] = fn
-        return fn
-
     meta_init = jnp.zeros((total_meta,), jnp.int32)
-    meta, ts = mhist_fn(tile_keys, pc_arr, meta_init)
+    meta, ts = _make_multi_hist_fn()(tile_keys, pc_arr, meta_init)
 
     k_cur, v_cur = tile_keys, flatten_ids
     k_alt = jax.lax.empty((alloc_pairs,), key_dtype)
@@ -1197,16 +1166,13 @@ def _radix_sort_pairs_onesweep_pallas(
     for p in range(n_passes):
         is_iota = implicit_iota_vals and (p == 0)
         write_k = return_keys or (p < n_passes - 1)
-        const_p = p if (is_iota or not write_k) else None
-        sfn = _get_scatter(is_iota, write_k, const_p)
+        sfn = _make_os_scatter_fn(is_iota_pass=is_iota, write_keys=write_k, pass_index=p)
         call_args: list[Array] = [k_cur]
         if not is_iota:
             call_args.append(v_cur)
         if write_k:
             call_args.append(k_alt)
         call_args.extend([v_alt, meta, ts, pc_arr])
-        if const_p is None:
-            call_args.append(jnp.asarray(p, dtype=jnp.int32).reshape(1))
         out = sfn(*call_args)
         out = vary_like(out, *call_args)
         if write_k:

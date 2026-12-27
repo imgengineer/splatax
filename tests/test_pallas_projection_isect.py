@@ -977,7 +977,10 @@ def test_isect_inline_footprint_parity(monkeypatch):
             return_det_perm=det_perm,
         )
         # Default uses inline_meta=True; coalesced_emit=True disables inline_meta as reference.
-        out_inl = jax.jit(lambda: isect.isect_tiles_pallas(m2d_j, rad_j, dep_j, ts, tw, th, **kw))()
+        # The bound of the depths must not change the order.
+        out_inl = jax.jit(
+            lambda: isect.isect_tiles_pallas(m2d_j, rad_j, dep_j, ts, tw, th, min_depth=0.5, **kw)
+        )()
         out_ref = jax.jit(
             lambda: isect.isect_tiles_pallas(
                 m2d_j, rad_j, dep_j, ts, tw, th, coalesced_emit=True, **kw
@@ -1097,6 +1100,10 @@ def test_compaction_with_words(n):
     np.testing.assert_array_equal(expected[1][:num], np.flatnonzero(has_tiles))
     for x, y in zip(actual, expected, strict=True):
         np.testing.assert_array_equal(x[:num], y[:num])
+    # With a bound for the depths, the keys are the distances to the power of two below it.
+    keys = _compact_vis_depth_pallas(jnp.asarray(counts), depths, n, min_depth=0.4)[0]
+    from_bound = np.asarray(depths).view(np.uint32) - np.float32(0.25).view(np.uint32)
+    np.testing.assert_array_equal(keys, from_bound)
 
 
 @pytest.mark.gpu
@@ -1428,6 +1435,30 @@ def test_fused_projection_3dgs_count_tiles_parity():
         np.testing.assert_allclose(np.asarray(p_alp), np.asarray(c_alp), rtol=1e-5, atol=1e-5)
         assert _rel_l2(p_rgb, j_rgb) < 5e-5
         assert _rel_l2(p_alp, j_alp) < 5e-5
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_radix_sort_with_more_partitions_than_blocks():
+    """The blocks take several partitions, and add up the counts of more than a thousand others."""
+    from splatax._src.pallas._pair_sort_onesweep import _radix_sort_pairs_onesweep_pallas
+
+    n, capacity = 2_500_000, 2_621_440
+    rng = np.random.default_rng(1203)
+    keys = np.zeros(capacity, np.uint32)
+    keys[:n] = rng.integers(0, 1 << 28, n, dtype=np.uint32)
+    keys[: n // 2] &= 0xFFFF  # with equal keys
+    _, order = _radix_sort_pairs_onesweep_pallas(
+        jnp.asarray(keys),
+        jnp.zeros(capacity, jnp.int32),
+        jnp.array([n], jnp.int32),
+        capacity,
+        4,
+        7,
+        implicit_iota_vals=True,
+        return_keys=False,
+    )
+    np.testing.assert_array_equal(order[:n], np.argsort(keys[:n], kind="stable"))
 
 
 @pytest.mark.gpu

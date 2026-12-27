@@ -510,6 +510,7 @@ def project_3d(
         tile_counts=local.tile_counts,
         count_spec=tile_count_spec,
         tile_words=local.tile_words,
+        near=0.0 if ut else config.near,
     )
     return Projected3D(
         local=local,

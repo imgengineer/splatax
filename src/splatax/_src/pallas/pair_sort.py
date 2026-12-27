@@ -24,6 +24,7 @@ from jaxlib.mlir.dialects import (
 from ..vma import vary_like
 from ._mgpu import _is_blackwell, mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mlir_math import _mlir_lanes_with_same
 from ._pair_sort_onesweep import (
     _radix_sort_pairs_onesweep_pallas,
 )
@@ -33,7 +34,6 @@ from ._pair_sort_scan import (
     _mlir_exclusive_scan_256,
 )
 from ._ptx import (
-    _inline_ptx,
     _ptx_lanemask_lt,
     _ptx_ld_global_v4_i32,
     _ptx_ld_global_v4_u16_as_i32,
@@ -520,7 +520,7 @@ def _radix_sort_pairs_pallas(
                                     scf.yield_([])
 
                     # 1. Hopper/Blackwell 1D TMA bulk-loads keys+vals into s_sk/s_sv in parallel
-                    #    with zeroing s_wc (zero extra SMEM, zero GMEM stalls in match.any loop!).
+                    #    with zeroing s_wc (zero extra SMEM, zero GMEM stalls in the ranking loop!).
                     if_full_tma = scf.IfOp(is_full, has_else=True)
                     with ir.InsertionPoint(if_full_tma.then_block):
                         first_i64 = arith.extsi(i64, first)
@@ -600,15 +600,9 @@ def _radix_sort_pairs_pallas(
                             scf.yield_([c0_i32, c_neg1])
                         kv_r, dig_r = if_ld.results[0], if_ld.results[1]
 
-                        peers = _inline_ptx(
-                            "match.any.sync.b32 $0, $1, 0xffffffff;",
-                            dig_r,
-                            result_types=i32,
-                            has_side_effects=True,
-                            convergent=True,
-                        )
-                        lt_mask = arith.andi(peers, below)
                         dig_ok = arith.cmpi(arith.CmpIPredicate.sge, dig_r, c0_i32)
+                        peers = _mlir_lanes_with_same(dig_r, digit_bits, dig_ok)
+                        lt_mask = arith.andi(peers, below)
                         wc_addr = _smem_addr_u32(swc_warp_base, dig_r, 1)
 
                         if r == 0:

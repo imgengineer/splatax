@@ -43,6 +43,7 @@ def intersect_tiles(
     _lp_filter_inv_sq: float | None = None,
     _precomputed_counts: tuple[Array, bool] | None = None,
     _tile_words: Array | None = None,
+    _min_depth: float | None = None,
     _packed_aos: Array | None = None,
 ):
     """Find the tiles overlapped by each projected Gaussian and sort the intersections.
@@ -91,6 +92,8 @@ def intersect_tiles(
         _tile_words: Internal, Pallas only. Last output of the projection with
             ``_num_gaussians``: which ``_precomputed_counts`` are above 0. The others do not have to
             be defined then, and ``radii`` can be ``None``.
+        _min_depth: Internal. A bound above 0 for the depths of the visible Gaussians, which makes
+            the depth sort of the Pallas backend faster.
 
     Returns:
         The tuple ``(tiles_per_gauss, isect_ids, flatten_ids)``, extended as requested by the
@@ -147,6 +150,7 @@ def intersect_tiles(
             lp_filter_inv_sq=_lp_filter_inv_sq,
             precomputed_counts=_precomputed_counts,
             tile_words=_tile_words,
+            min_depth=_min_depth,
             packed_aos=_packed_aos,
         )
         comp = None

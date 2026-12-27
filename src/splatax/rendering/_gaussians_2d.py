@@ -287,6 +287,7 @@ def project_2d(
         tile_counts=tile_counts,
         count_spec=tile_count_spec,
         tile_words=tile_words,
+        near=config.near,
     )
     return Projected2D(
         radii=radii,

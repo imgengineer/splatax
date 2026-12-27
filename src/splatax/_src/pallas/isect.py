@@ -35,6 +35,7 @@ from ._isect_accutile import (
     _mlir_union_spans,
 )
 from ._isect_compact import (
+    DEPTH_KEY_BITS,
     _compact_vis_depth_pallas,
     _fill_tail_pallas,
     _gather_scan_counts_pallas,
@@ -672,6 +673,7 @@ def isect_tiles_pallas(
     lp_filter_inv_sq: float | None = None,
     precomputed_counts: tuple[Array, bool] | None = None,
     tile_words: Array | None = None,
+    min_depth: float | None = None,
     packed_aos: Array | None = None,
 ):
     """Pallas Mosaic GPU tile intersection matching isect_tiles_cute semantics 1:1.
@@ -688,6 +690,9 @@ def isect_tiles_pallas(
 
     ``tile_words`` tells which ``precomputed_counts`` are above 0, one bit each. The radii and the
     other counts are then not used. It needs the compacted depth-first sort.
+
+    ``min_depth``, above 0 and not above the depth of any visible Gaussian, makes the depth sort
+    faster, whose keys then need fewer bits.
     """
 
     def _out(
@@ -809,6 +814,7 @@ def isect_tiles_pallas(
     active_count: Array | None = None
     emit_vis_ids: Array | None = None
     assert tile_words is None or (use_depth_first and n_entries >= compact_thresh)
+    depth_passes = (4, 8 if min_depth is None else DEPTH_KEY_BITS // 4)
     if use_depth_first and n_entries >= compact_thresh:
         if want_compact_emit:
             vis_keys, vis_ids, vis_cnts, vis_count = _compact_vis_depth_pallas(
@@ -818,6 +824,7 @@ def isect_tiles_pallas(
                 emit_compact_meta=True,
                 inline_meta=use_inline_meta,
                 words=None if tile_words is None else tile_words.reshape(-1),
+                min_depth=min_depth,
             )
             _, order = _radix_sort_pairs_pallas(
                 vis_keys,
@@ -825,7 +832,7 @@ def isect_tiles_pallas(
                 vis_count,
                 n_entries,
                 num_tile_keys=0,
-                force_passes=(4, 8),
+                force_passes=depth_passes,
                 implicit_iota_vals=True,
                 return_keys=False,
             )
@@ -836,7 +843,7 @@ def isect_tiles_pallas(
         else:
             assert tile_words is None
             vis_keys, vis_ids, vis_count = _compact_vis_depth_pallas(
-                counts, dep_1d, n_entries, inline_meta=use_inline_meta
+                counts, dep_1d, n_entries, inline_meta=use_inline_meta, min_depth=min_depth
             )
             _, order = _radix_sort_pairs_pallas(
                 vis_keys,
@@ -844,7 +851,7 @@ def isect_tiles_pallas(
                 vis_count,
                 n_entries,
                 num_tile_keys=0,
-                force_passes=(4, 8),
+                force_passes=depth_passes,
                 return_keys=False,
             )
             counts_ord, end_offsets_ord, pair_count = _gather_scan_counts_pallas(
