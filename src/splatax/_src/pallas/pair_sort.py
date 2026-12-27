@@ -385,6 +385,7 @@ def _radix_sort_pairs_pallas(
             ),
             grid=(radix_r,),
             input_output_aliases={0: 0},
+            uninit_outputs=True,
             scratch_types=(plgpu.SMEM((warps,), jnp.int32),),
             num_threads=2,
             pdl_wait=True,

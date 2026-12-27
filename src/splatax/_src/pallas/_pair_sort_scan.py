@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 from jax import Array
@@ -18,12 +20,14 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
+from ..constants import MAX_ISECTS
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
 from ._ptx import (
     _inline_ptx,
     _ptx_ld_global_v4_i32,
     _ptx_ld_shared_i32,
+    _ptx_shfl_idx_i32,
     _ptx_st_global_v4_i32,
     _ptx_st_shared_i32,
     _smem_addr_u32,
@@ -37,7 +41,18 @@ def _digit_plan(num_tiles: int) -> tuple[int, int]:
     return passes, -(-bits // passes)
 
 
-def _mlir_warp_scan_inc(val_i32: ir.Value, lane_i32: ir.Value, levels: int = 5) -> ir.Value:
+def _mlir_held_add(a: ir.Value, b: ir.Value) -> ir.Value:
+    """Sum of two numbers up to ``MAX_ISECTS + 1``, held at that number."""
+    i32 = ir.IntegerType.get_signless(32)
+    return arith.minui(arith.addi(a, b), arith.constant(i32, MAX_ISECTS + 1))
+
+
+def _mlir_warp_scan_inc(
+    val_i32: ir.Value,
+    lane_i32: ir.Value,
+    levels: int = 5,
+    add: Callable[[ir.Value, ir.Value], ir.Value] = arith.addi,
+) -> ir.Value:
     i32 = ir.IntegerType.get_signless(32)
     inc = val_i32
     for level in range(levels):
@@ -50,7 +65,7 @@ def _mlir_warp_scan_inc(val_i32: ir.Value, lane_i32: ir.Value, levels: int = 5) 
             convergent=True,
         )
         ge = arith.cmpi(arith.CmpIPredicate.sge, lane_i32, arith.constant(i32, delta))
-        inc = arith.select(ge, arith.addi(inc, nbr), inc)
+        inc = arith.select(ge, add(inc, nbr), inc)
     return inc
 
 
@@ -99,6 +114,31 @@ def _mlir_exclusive_scan_256(
     if trailing_barrier:
         gpu_d.barrier()
     return prefix, total
+
+
+def _mlir_held_exclusive_scan_256(
+    value: ir.Value, s_scan: ir.Value, lane: ir.Value, warp: ir.Value
+) -> tuple[ir.Value, ir.Value]:
+    """:func:`_mlir_exclusive_scan_256` with :func:`_mlir_held_add`, so without subtractions."""
+    idx_ty = ir.IndexType.get()
+    i32 = ir.IntegerType.get_signless(32)
+    c0, c1, c7 = (arith.constant(i32, x) for x in (0, 1, 7))
+    inc = _mlir_warp_scan_inc(value, lane, 5, _mlir_held_add)
+    if_last = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, lane, arith.constant(i32, 31)))
+    with ir.InsertionPoint(if_last.then_block):
+        memref_d.store(inc, s_scan, [arith.index_cast(idx_ty, warp)])
+        scf.yield_([])
+    gpu_d.barrier()
+
+    sums = memref_d.load(s_scan, [arith.index_cast(idx_ty, arith.andi(lane, c7))])
+    sums = _mlir_warp_scan_inc(sums, lane, 3, _mlir_held_add)
+    total = _ptx_shfl_idx_i32(sums, c7)
+    base = _ptx_shfl_idx_i32(sums, arith.maxsi(arith.subi(warp, c1), c0))
+    base = arith.select(arith.cmpi(arith.CmpIPredicate.eq, warp, c0), c0, base)
+    before = _ptx_shfl_idx_i32(inc, arith.maxsi(arith.subi(lane, c1), c0))
+    before = arith.select(arith.cmpi(arith.CmpIPredicate.eq, lane, c0), c0, before)
+    gpu_d.barrier()
+    return _mlir_held_add(base, before), total
 
 
 def _mlir_dual_exclusive_scan_256(
@@ -175,14 +215,18 @@ def _mlir_dual_exclusive_scan_256_u32(
 
 
 def _scan_block_sums_pallas(
-    blk_arr: Array, eff_n_arr: Array, n_entries: int, chunk: int
-) -> tuple[Array, Array]:
-    """Single-CTA 4-wide v4 in-place exclusive prefix sum over block totals (zero XLA cumsum)."""
+    blk_arr: Array, eff_n_arr: Array, n_entries: int, chunk: int, capacity: int | None = None
+) -> tuple[Array, Array, Array]:
+    """Single-CTA 4-wide v4 in-place exclusive prefix sum over block totals (zero XLA cumsum).
+
+    The sums are held as in :func:`~splatax._src.kernel_utils._hold_isect_offsets`. Also returns the
+    total, and the total or ``capacity``, whichever is smaller.
+    """
     block = 256
     warps = block // 32
     arr_len = int(blk_arr.shape[0])  # n_blocks + 1
 
-    def kernel(a_in_ref, n_ref, a_out_ref, tot_out_ref, s_scan_ref):
+    def kernel(a_in_ref, n_ref, a_out_ref, tot_out_ref, stored_out_ref, s_scan_ref):
         del a_in_ref
 
         @plgpu.inline_mgpu(
@@ -190,11 +234,12 @@ def _scan_block_sums_pallas(
                 _REF_RO,
                 _REF_RW,
                 _REF_WO,
+                _REF_WO,
                 _REF_RW,
             ),
             return_type=(),
         )
-        def _run_sbs(ctx, nr, ar, tr, sscan):
+        def _run_sbs(ctx, nr, ar, tr, sr, sscan):
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
@@ -246,19 +291,14 @@ def _scan_block_sums_pallas(
                         vs.append(if_k.results[0])
                     scf.yield_(vs)
                 v0, v1, v2, v3 = (
-                    if_ld.results[0],
-                    if_ld.results[1],
-                    if_ld.results[2],
-                    if_ld.results[3],
+                    arith.minui(v, arith.constant(i32, MAX_ISECTS + 1)) for v in if_ld.results
                 )
-                sum4 = arith.addi(arith.addi(v0, v1), arith.addi(v2, v3))
-                pref, tot = _mlir_exclusive_scan_256(
-                    sum4, sscan, lane_i32, warp_i32, trailing_barrier=True
-                )
-                p0 = arith.addi(carry_v, pref)
-                p1 = arith.addi(p0, v0)
-                p2 = arith.addi(p1, v1)
-                p3 = arith.addi(p2, v2)
+                sum4 = _mlir_held_add(_mlir_held_add(v0, v1), _mlir_held_add(v2, v3))
+                pref, tot = _mlir_held_exclusive_scan_256(sum4, sscan, lane_i32, warp_i32)
+                p0 = _mlir_held_add(carry_v, pref)
+                p1 = _mlir_held_add(p0, v0)
+                p2 = _mlir_held_add(p1, v1)
+                p3 = _mlir_held_add(p2, v2)
                 if_st = scf.IfOp(full_v4, has_else=True)
                 with ir.InsertionPoint(if_st.then_block):
                     _ptx_st_global_v4_i32(p0, p1, p2, p3, ar, b_i64)
@@ -271,28 +311,32 @@ def _scan_block_sums_pallas(
                             memref_d.store(pk, ar, [arith.index_cast(idx_ty, bk)])
                             scf.yield_([])
                     scf.yield_([])
-                scf.yield_([arith.addi(st_v, c_step), arith.addi(carry_v, tot)])
+                scf.yield_([arith.addi(st_v, c_step), _mlir_held_add(carry_v, tot)])
 
             if_t0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
             with ir.InsertionPoint(if_t0.then_block):
                 tot_all = w_op.results[1]
                 memref_d.store(tot_all, tr, [c0_idx])
+                limit = arith.constant(i32, MAX_ISECTS + 1 if capacity is None else capacity)
+                memref_d.store(arith.minsi(tot_all, limit), sr, [c0_idx])
                 memref_d.store(tot_all, ar, [arith.index_cast(idx_ty, n_blks)])
                 scf.yield_([])
 
-        _run_sbs(n_ref, a_out_ref, tot_out_ref, s_scan_ref)
+        _run_sbs(n_ref, a_out_ref, tot_out_ref, stored_out_ref, s_scan_ref)
 
-    blk_offs, total_1 = mgpu_call(
+    blk_offs, total_1, stored_1 = mgpu_call(
         kernel,
         out_shape=(
             jax.ShapeDtypeStruct((arr_len,), jnp.int32),
             jax.ShapeDtypeStruct((1,), jnp.int32),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
         ),
         grid=(1,),
         input_output_aliases={0: 0},
+        uninit_outputs=True,
         scratch_types=(plgpu.SMEM((warps,), jnp.int32),),
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
     )(blk_arr, eff_n_arr)
-    return blk_offs, total_1[0]
+    return blk_offs, total_1[0], stored_1[0]

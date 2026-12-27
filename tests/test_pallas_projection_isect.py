@@ -1504,13 +1504,33 @@ def test_isect_block_scan_partial_and_reused_scratch():
 
     @jax.jit
     def scan(x, n):
-        return _scan_block_sums_pallas(x, n, n_blocks * chunk, chunk)
+        return _scan_block_sums_pallas(x, n, n_blocks * chunk, chunk, capacity=7_000_000)
 
     for blocks in (0, 1, 127, 128, 129, 1023, 1024, 1025, n_blocks):
         active = max(0, blocks * chunk - 7)
-        prefix, total = scan(jnp.asarray(sums), jnp.array([active], dtype=jnp.int32))
+        prefix, total, stored = scan(jnp.asarray(sums), jnp.array([active], dtype=jnp.int32))
         np.testing.assert_array_equal(np.asarray(prefix)[: blocks + 1], expected[: blocks + 1])
         assert int(total) == expected[blocks]
+        assert int(stored) == min(expected[blocks], 7_000_000)
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize("first", [0, 5, 33, 700, 1030])
+def test_block_scan_holds_large_sums(first):
+    """From ``first`` on, the sums would wrap around at ``2**31`` and again at ``2**32``."""
+    from splatax._src.constants import MAX_ISECTS
+    from splatax._src.pallas._pair_sort_scan import _scan_block_sums_pallas
+
+    n_blocks, chunk = 1500, 2048
+    sums = np.random.default_rng(first).integers(0, 1000, n_blocks + 1)
+    sums[first::7] = [3 << 30, 1 << 29, MAX_ISECTS] + [1 << 27] * (len(sums[first::7]) - 3)
+    expected = np.minimum(np.r_[0, np.cumsum(sums[:-1])], MAX_ISECTS + 1)
+    blocks = jnp.asarray(sums.astype(np.uint32).view(np.int32))
+    count = jnp.array([n_blocks * chunk], jnp.int32)
+    prefix, total, stored = _scan_block_sums_pallas(blocks, count, n_blocks * chunk, chunk)
+    np.testing.assert_array_equal(prefix, expected)
+    assert int(total) == int(stored) == MAX_ISECTS + 1
 
 
 @pytest.mark.gpu

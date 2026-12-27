@@ -120,10 +120,10 @@ def _forward_2dgs_pallas(
         )
         fs_max_tiles = min(fs_tiles_cap, total_tiles_f)
         fs_max_tasks = min(fs_tasks_cap, max(cdiv(n_isects, fwd_seg_f), 1))
-        fs_meta = fs_tinfo = fs_task = fs_flag = None
+        fs_meta = fs_tinfo = fs_task = fs_flag = fs_zero = None
         if use_fwd_split:
             assert tile_order_1d is not None
-            fs_meta, fs_tinfo, fs_task, fs_flag = _plan_fwd_split_2dgs(
+            fs_meta, fs_tinfo, fs_task, fs_flag, fs_zero = _plan_fwd_split_2dgs(
                 off_1d,
                 pc_1d,
                 tile_order_1d,
@@ -168,6 +168,7 @@ def _forward_2dgs_pallas(
             compute_aux=compute_aux,
             skip_median=skip_median,
             fwd_split_plan=(fs_meta, fs_task, fs_flag) if use_fwd_split else None,  # type: ignore[arg-type]
+            zero_count=fs_zero,
             fwd_split_max_tasks=fs_max_tasks if use_fwd_split else 0,
             fwd_split_seg=fwd_seg_f,
         )

@@ -430,7 +430,7 @@ def _projection_adam_pallas(
     n = params["means"].shape[0]
     moments = (exp_avgs["quats"], exp_avg_sqs["quats"], exp_avgs["scales"], exp_avg_sqs["scales"])
     n_active, rounding_seed = (
-        jnp.asarray(x, jnp.int32).reshape(()) for x in (n_active, rounding_seed)
+        jnp.asarray(x, jnp.int32).reshape(1) for x in (n_active, rounding_seed)
     )
     dummy = jnp.zeros((1,), jnp.float32)
     res_t = _proj_3dgs_bwd_pallas(

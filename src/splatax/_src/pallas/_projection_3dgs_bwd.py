@@ -131,7 +131,7 @@ def _proj_3dgs_bwd_pallas(
         if fuse_comp_opa:
             v_cmp_1d = jnp.zeros((1,), jnp.float32)
         alias_indices = list(range(len(out_specs)))
-        adam_inputs: tuple[Array, ...] = (lrs, jnp.stack([n_active, rounding_seed]))
+        adam_inputs: tuple[Array, ...] = (lrs, n_active, rounding_seed)
     else:
         adam_inputs = ()
         # Non-empty grids unconditionally overwrite every CTA's 12 gvm slots.
@@ -211,7 +211,7 @@ def _proj_3dgs_bwd_pallas(
             gs_ir = out_map.get("gs")
             gop_ir = out_map.get("gop")
             if fuse_adam:
-                lr_ir, active_ir = adam_refs
+                lr_ir, active_ir, seed_ir = adam_refs
                 q_ir, s_ir, vcon_ir = gq_ir, gs_ir, gm_ir
                 if fuse_comp_opa:
                     vcmp_ir = gop_ir
@@ -250,7 +250,7 @@ def _proj_3dgs_bwd_pallas(
             s_reg_c: ir.Value | None = None
             if fuse_adam:
                 n_act = memref_d.load(active_ir, [arith.constant(idx_ty, 0)])
-                seed = memref_d.load(active_ir, [c1_idx])
+                seed = memref_d.load(seed_ir, [arith.constant(idx_ty, 0)])
                 in_b = arith.andi(in_b, arith.cmpi(arith.CmpIPredicate.slt, elem_i32, n_act))
                 if scale_reg > 0.0:
                     denom_s = arith.maximumf(

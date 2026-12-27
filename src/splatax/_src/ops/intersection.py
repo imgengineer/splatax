@@ -119,7 +119,7 @@ def intersect_tiles(
     means2d = jnp.asarray(means2d)
     if radii is None:
         assert _tile_words is not None
-        radii = jnp.zeros((1, 2), dtype=jnp.int32)
+        radii = jnp.zeros((1,), dtype=jnp.int32)
     radii = jnp.asarray(radii)
     depths = jnp.asarray(depths)
     # The outputs are integers, and the GPU kernels have no differentiation rule.

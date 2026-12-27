@@ -563,23 +563,28 @@ def _plan_fwd_split_2dgs(
     min_len: int = _FWD_SPLIT_MIN_LEN_2DGS,
     max_tiles: int = _FWD_SPLIT_MAX_TILES_2DGS,
     max_tasks: int = _FWD_SPLIT_MAX_TASKS_2DGS,
-) -> tuple[Array, Array, Array, Array]:
+) -> tuple[Array, Array, Array, Array, Array]:
     """Single-CTA planner splitting only extreme-depth LPT prefix tiles into ``fwd_seg`` chunks.
 
     Uses an adaptive length threshold ``max(min_len, 1.5 * mean_tile_len)`` so balanced frames
     emit zero split tasks while outlier depth spikes parallelize across idle SMs.
+
+    The last output is a zero, from which the rasterizer counts its checkpoints. A kernel of XLA
+    would take longer to provide it.
     """
     eff_max_tiles = min(int(max_tiles), int(total_tiles), 256)
     eff_max_tasks = int(max_tasks)
     eff_seg = int(fwd_seg)
     eff_min = max(int(min_len), eff_seg * 2)
 
-    def kernel(off_ref, pc_ref, to_ref, meta_ref, tinfo_ref, task_ref, flag_ref, s_wsum_ref):
+    def kernel(
+        off_ref, pc_ref, to_ref, meta_ref, tinfo_ref, task_ref, flag_ref, zero_ref, s_wsum_ref
+    ):
         @plgpu.inline_mgpu(
-            arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_WO, _REF_WO, _REF_WO, _REF_WO, _REF_RW),
+            arg_types=(*(_REF_RO,) * 3, *(_REF_WO,) * 5, _REF_RW),
             return_type=(),
         )
-        def _plan(ctx, off_ir, pc_ir, to_ir, meta_ir, tinfo_ir, task_ir, flag_ir, sw_ir):
+        def _plan(ctx, off_ir, pc_ir, to_ir, meta_ir, tinfo_ir, task_ir, flag_ir, zero_ir, sw_ir):
             del ctx
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
@@ -762,6 +767,7 @@ def _plan_fwd_split_2dgs(
 
             if_t0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0))
             with ir.InsertionPoint(if_t0.then_block):
+                memref_d.store(c0, zero_ir, [c0_idx])
                 memref_d.store(n_split_tiles, meta_ir, [c0_idx])
                 if_z = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, n_split_tiles, c0))
                 with ir.InsertionPoint(if_z.then_block):
@@ -769,7 +775,10 @@ def _plan_fwd_split_2dgs(
                     scf.yield_([])
                 scf.yield_([])
 
-        _plan(off_ref, pc_ref, to_ref, meta_ref, tinfo_ref, task_ref, flag_ref, s_wsum_ref)
+        _plan(
+            *(off_ref, pc_ref, to_ref, meta_ref, tinfo_ref, task_ref, flag_ref, zero_ref),
+            s_wsum_ref,
+        )
 
     return mgpu_call(
         kernel,
@@ -778,6 +787,7 @@ def _plan_fwd_split_2dgs(
             jax.ShapeDtypeStruct((eff_max_tiles * 3,), jnp.int32),
             jax.ShapeDtypeStruct((eff_max_tasks * 2,), jnp.int32),
             jax.ShapeDtypeStruct((int(total_tiles),), jnp.int32),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
         ),
         grid=(1,),
         scratch_types=(plgpu.SMEM((9,), jnp.int32),),

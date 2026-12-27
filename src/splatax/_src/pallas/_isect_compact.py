@@ -23,7 +23,6 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
-from ..kernel_utils import _hold_isect_offsets
 from ._isect_accutile import _mlir_decode_inline_count
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
@@ -198,7 +197,7 @@ def _compact_vis_depth_pallas(
             pdl_wait=True,
             pdl_launch=True,
         )(counts)
-    blk_vis_offs, vis_count = _scan_block_sums_pallas(
+    blk_vis_offs, vis_count, _ = _scan_block_sums_pallas(
         blk_vis, jnp.array([n_entries], dtype=jnp.int32), n_entries, chunk
     )
 
@@ -433,8 +432,12 @@ def _gather_scan_counts_pallas(
     n_entries: int,
     *,
     inline_meta: bool = False,
-) -> tuple[Array, Array, Array]:
-    """Gather ``counts[order[0..lim]]`` and inclusive scan via 2048/CTA v4 & single-CTA block scan."""
+    capacity: int | None = None,
+) -> tuple[Array, Array, Array, Array]:
+    """Gather ``counts[order[0..lim]]`` and inclusive scan via 2048/CTA v4 & single-CTA block scan.
+
+    Also returns the sum of all counts, and that sum or ``capacity``, whichever is smaller.
+    """
     block = 256
     items = 8
     chunk = block * items  # 2048 entries per CTA
@@ -554,9 +557,9 @@ def _gather_scan_counts_pallas(
         pdl_wait=True,
         pdl_launch=True,
     )(counts, order, vc_arr)
-    blk_offs, _ = _scan_block_sums_pallas(blk_sum, vc_arr, n_entries, chunk)
-    blk_offs = _hold_isect_offsets(blk_offs)
-    pair_count = blk_offs[cdiv(vc_arr[0], chunk)]
+    blk_offs, pair_count, stored_count = _scan_block_sums_pallas(
+        blk_sum, vc_arr, n_entries, chunk, capacity
+    )
 
     def scan_active_kernel(cnt_ord_ref, blk_off_ref, vc_ref, end_off_out, s_scan_ref):
         @plgpu.inline_mgpu(
@@ -666,7 +669,7 @@ def _gather_scan_counts_pallas(
         pdl_wait=True,
         pdl_launch=True,
     )(counts_ord, blk_offs, vc_arr)
-    return counts_ord, end_offsets_ord, pair_count
+    return counts_ord, end_offsets_ord, pair_count, stored_count
 
 
 def _fill_tail_pallas(

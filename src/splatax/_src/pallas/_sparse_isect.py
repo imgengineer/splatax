@@ -347,7 +347,7 @@ def isect_tiles_sparse_pallas(
 
     _, order = jax.lax.sort((dep, jnp.arange(M, dtype=jnp.int32)), num_keys=1, is_stable=True)
     if M >= 16384:
-        counts_ord, end_offsets_ord, pair_count = _gather_scan_counts_pallas(
+        counts_ord, end_offsets_ord, pair_count, _ = _gather_scan_counts_pallas(
             counts, order, jnp.int32(M), M
         )
         offsets_ord = end_offsets_ord - counts_ord

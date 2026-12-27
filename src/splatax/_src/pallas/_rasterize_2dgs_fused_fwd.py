@@ -93,6 +93,7 @@ def _forward_2dgs_pallas_fused(
     compute_aux: bool = True,
     skip_median: bool = False,
     fwd_split_plan: tuple[Array, Array, Array] | None = None,
+    zero_count: Array | None = None,
     fwd_split_max_tasks: int = 0,
     fwd_split_seg: int = _BWD_SPLIT_STRIDE,
 ) -> tuple[Array, ...]:
@@ -108,6 +109,8 @@ def _forward_2dgs_pallas_fused(
     use_split = split_max_ckpts > 0 and use_aos and save_bwd_state and n_isects > 0
     if use_split and (split_stride < chunk_sz or (split_stride & (split_stride - 1)) != 0):
         raise ValueError(f"split_stride must be a power of two >= {chunk_sz}, got {split_stride}")
+    if zero_count is None:  # The kernel counts its checkpoints from zero.
+        zero_count = lax.optimization_barrier(jnp.zeros((1,), dtype=jnp.int32))
     use_fwd_split = (
         fwd_split_plan is not None
         and fwd_split_max_tasks > 0
@@ -1337,5 +1340,5 @@ def _forward_2dgs_pallas_fused(
         packed_1d,
         *([tile_order_1d] if tile_order_1d is not None else ()),
         *(fwd_split_plan if (use_fwd_split and fwd_split_plan is not None) else ()),
-        *([lax.optimization_barrier(jnp.zeros((1,), dtype=jnp.int32))] if use_split else ()),
+        *([zero_count] if use_split else ()),
     )

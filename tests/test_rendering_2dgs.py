@@ -277,13 +277,13 @@ def test_2dgs_sparse_fwd_split_planner_and_parity():
     to = mgpu_build_tile_order_lpt(
         offs, pc, n_imgs=1, th=16, tw=16, n_isects=tot, has_pair_count=True
     )
-    meta, _, _, flag = _plan_fwd_split_2dgs(
+    meta, _, _, flag, _ = _plan_fwd_split_2dgs(
         offs, pc, to, total_tiles=256, n_isects=tot, has_pair_count=True, fwd_seg=512
     )
     assert tuple(map(int, np.asarray(meta))) == (3, 16)
     assert set(np.nonzero(np.asarray(flag))[0].tolist()) == {17, 99, 203}
 
-    meta_cap, _, _, flag_cap = _plan_fwd_split_2dgs(
+    meta_cap, _, _, flag_cap, _ = _plan_fwd_split_2dgs(
         offs, pc, to, total_tiles=256, n_isects=tot, has_pair_count=True, fwd_seg=512, max_tasks=10
     )
     assert tuple(map(int, np.asarray(meta_cap))) == (1, 7)

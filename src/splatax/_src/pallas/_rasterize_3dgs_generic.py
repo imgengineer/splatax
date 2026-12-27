@@ -100,7 +100,7 @@ def _forward_3dgs_pallas(
         if use_fwd_split:
             assert tile_order_1d is not None
             fs_seg = 2 * int(split_stride)
-            fs_meta, fs_tinfo, fs_task, fs_flag = _plan_fwd_split_3dgs(
+            fs_meta, fs_tinfo, fs_task, fs_flag, fs_zero = _plan_fwd_split_3dgs(
                 off_1d,
                 pc_1d,
                 tile_order_1d,
@@ -141,6 +141,7 @@ def _forward_3dgs_pallas(
                 split_stride=split_stride,
                 adaptive_split=adaptive_split,
                 fwd_split_plan=(fs_meta, fs_task, fs_flag),
+                zero_count=fs_zero,
                 fwd_split_max_tasks=_FWD_SPLIT_MAX_TASKS_3DGS,
                 fwd_split_seg=fs_seg,
             )

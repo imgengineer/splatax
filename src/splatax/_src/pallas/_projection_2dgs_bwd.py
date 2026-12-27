@@ -120,7 +120,7 @@ def _proj_2dgs_bwd_pallas(
             )
             alias_indices = list(range(1, len(out_specs)))
         q_f = s_f = jnp.zeros((1,), dtype=jnp.float32)
-        adam_inputs: tuple[Array, ...] = (lrs, jnp.stack([n_active, rounding_seed]))
+        adam_inputs: tuple[Array, ...] = (lrs, n_active, rounding_seed)
     else:
         adam_inputs = ()
         # All blocks of a camera add to its gvm, and all cameras to the rows of the other outputs.
@@ -192,7 +192,7 @@ def _proj_2dgs_bwd_pallas(
             gm_ir, gq_ir, gs_ir = out_map["gm"], out_map["gq"], out_map["gs"]
             gvm_ir = out_map.get("gvm")
             if fuse_adam:
-                lr_ir, active_ir = adam_refs
+                lr_ir, active_ir, seed_ir = adam_refs
                 q_ir, s_ir = gq_ir, gs_ir
                 if alias_gm_vnor:
                     vnor_ir = gm_ir
@@ -230,7 +230,7 @@ def _proj_2dgs_bwd_pallas(
             n_i32 = arith.addi(arith.muli(nb_blk, arith.constant(i32, block)), tid_i32)
             if fuse_adam:
                 n_act_v = memref_d.load(active_ir, [arith.constant(idx_ty, 0)])
-                seed = memref_d.load(active_ir, [c1_idx])
+                seed = memref_d.load(seed_ir, [arith.constant(idx_ty, 0)])
                 n_lim = arith.minsi(n_act_v, c_N)
                 s_reg_c = (
                     arith.mulf(

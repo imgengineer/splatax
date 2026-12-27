@@ -832,6 +832,7 @@ def isect_tiles_pallas(
 
     active_count: Array | None = None
     emit_vis_ids: Array | None = None
+    stored_count: Array | None = None
     assert tile_words is None or (use_depth_first and n_entries >= compact_thresh)
     depth_passes = (4, 8 if min_depth is None else DEPTH_KEY_BITS // 4)
     if use_depth_first and n_entries >= compact_thresh:
@@ -855,8 +856,13 @@ def isect_tiles_pallas(
                 implicit_iota_vals=True,
                 return_keys=False,
             )
-            counts_ord, end_offsets_ord, pair_count = _gather_scan_counts_pallas(
-                vis_cnts, order, vis_count, n_entries, inline_meta=use_inline_meta
+            counts_ord, end_offsets_ord, pair_count, stored_count = _gather_scan_counts_pallas(
+                vis_cnts,
+                order,
+                vis_count,
+                n_entries,
+                inline_meta=use_inline_meta,
+                capacity=max_isects,
             )
             emit_vis_ids = vis_ids
         else:
@@ -873,8 +879,13 @@ def isect_tiles_pallas(
                 force_passes=depth_passes,
                 return_keys=False,
             )
-            counts_ord, end_offsets_ord, pair_count = _gather_scan_counts_pallas(
-                counts, order, vis_count, n_entries, inline_meta=use_inline_meta
+            counts_ord, end_offsets_ord, pair_count, stored_count = _gather_scan_counts_pallas(
+                counts,
+                order,
+                vis_count,
+                n_entries,
+                inline_meta=use_inline_meta,
+                capacity=max_isects,
             )
         active_count = vis_count
     elif use_depth_first:
@@ -882,8 +893,8 @@ def isect_tiles_pallas(
             (dep_1d, jnp.arange(n_entries, dtype=jnp.int32)), num_keys=1, is_stable=True
         )
         if n_entries >= 16384:
-            counts_ord, end_offsets_ord, pair_count = _gather_scan_counts_pallas(
-                counts, order, None, n_entries
+            counts_ord, end_offsets_ord, pair_count, stored_count = _gather_scan_counts_pallas(
+                counts, order, None, n_entries, capacity=max_isects
             )
         else:
             counts_ord = counts[order]
@@ -940,7 +951,9 @@ def isect_tiles_pallas(
                 return _out((*res_empty, jnp.zeros((1,), dtype=jnp.int32)))
             return _out(res_empty)
 
-    clamped_pair_count = jnp.minimum(pair_count, jnp.int32(alloc_pairs))
+    clamped_pair_count = stored_count
+    if clamped_pair_count is None or max_isects is None:
+        clamped_pair_count = jnp.minimum(pair_count, jnp.int32(alloc_pairs))
     use_dynamic_radix = use_depth_first and alloc_pairs >= 16384 and num_tile_keys <= (1 << 24)
     use_u16_keys = (
         (not x64)
