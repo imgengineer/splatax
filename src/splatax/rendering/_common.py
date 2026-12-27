@@ -69,8 +69,8 @@ class Rendered(NamedTuple):
     Attributes:
         image: Color channels, followed by the depth if it is rendered, ``(..., C, H, W, D)``.
         alpha: Alpha, ``(..., C, H, W, 1)``.
-        radii: ``int32`` radii of the projected Gaussians, ``(..., C, N, 2)``, or ``None`` if
-            ``StepOptions.num_gaussians`` made that possible.
+        radii: ``int32`` radii of the projected Gaussians, ``(..., C, N, 2)``. Can be ``None`` or
+            undefined for invisible Gaussians with ``StepOptions.num_gaussians``.
         required: Number of (tile, Gaussian) pairs, ``()``.
         overflow: Whether pairs were dropped, ``()``.
         extras: Rendered extra channels.

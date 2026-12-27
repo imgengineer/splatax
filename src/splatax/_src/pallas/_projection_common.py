@@ -5,15 +5,50 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
+from jax.pallas import cdiv
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
     arith,
     math as math_d,
+    memref as memref_d,
+    scf,
 )
 
 from ._ptx import _ptx_abs
 
 _LN2: float = 0.6931471805599453
+
+
+def _mlir_row_words(
+    row: ir.Value, n: int, camera: ir.Value
+) -> tuple[ir.Value, ir.Value, Callable[[ir.Value, ir.Value], None]]:
+    """For words with one bit for each of the 32 rows of a warp, of ``n`` rows per camera.
+
+    Returns the first of the rows, the mask of the lanes that have one, and a function that stores
+    the word of these rows in an array with ``ceil(n / 32)`` words per camera.
+    """
+    i32 = ir.IntegerType.get_signless(32)
+
+    def ci(v: int) -> ir.Value:
+        return arith.constant(i32, v)
+
+    first, lane, member = arith.andi(row, ci(~31)), arith.andi(row, ci(31)), ci(-1)
+    if n % 32 != 0:
+        left = arith.subi(ci(n), first)
+        partial = arith.subi(arith.shli(ci(1), arith.andi(left, ci(31))), ci(1))
+        is_full = arith.cmpi(arith.CmpIPredicate.sge, left, ci(32))
+        member = arith.select(is_full, member, partial)
+
+    def store_word(word: ir.Value, ref: ir.Value) -> None:
+        if_first = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, lane, ci(0)))
+        with ir.InsertionPoint(if_first.then_block):
+            at = arith.addi(arith.muli(camera, ci(cdiv(n, 32))), arith.shrui(first, ci(5)))
+            memref_d.store(word, ref, [arith.index_cast(ir.IndexType.get(), at)])
+            scf.yield_([])
+
+    return first, member, store_word
 
 
 def _mlir_rot_spec2_bound(

@@ -26,7 +26,7 @@ from jaxlib.mlir.dialects import (
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat
-from ._projection_common import _LN2, _mlir_rot_spec2_bound
+from ._projection_common import _LN2, _mlir_rot_spec2_bound, _mlir_row_words
 from ._ptx import (
     _mlir_sigmoid,
     _ptx_abs,
@@ -134,38 +134,7 @@ def _proj_3dgs_fwd_pallas(
                 idx_i = arith.index_cast(idx_ty, idx_i32)
 
                 if has_tc:
-                    c31_i32 = arith.constant(i32, 31)
-                    w_row0 = arith.andi(n_i32, arith.constant(i32, ~31))
-                    if N % 32 == 0:
-                        member = arith.constant(i32, -1)
-                    else:
-                        n_valid = arith.subi(arith.constant(i32, N), w_row0)
-                        full_w = arith.cmpi(
-                            arith.CmpIPredicate.sge, n_valid, arith.constant(i32, 32)
-                        )
-                        sh_v = arith.select(full_w, c0_i32, n_valid)
-                        member = arith.select(
-                            full_w,
-                            arith.constant(i32, -1),
-                            arith.subi(
-                                arith.shli(arith.constant(i32, 1), sh_v),
-                                arith.constant(i32, 1),
-                            ),
-                        )
-
-                    def store_word(word: ir.Value, ref: ir.Value) -> None:
-                        """Store the word of these 32 rows."""
-                        if_l0 = scf.IfOp(
-                            arith.cmpi(arith.CmpIPredicate.eq, arith.andi(tid_i32, c31_i32), c0_i32)
-                        )
-                        with ir.InsertionPoint(if_l0.then_block):
-                            w_idx = arith.addi(
-                                arith.muli(bc, arith.constant(i32, n_vis_words)),
-                                arith.shrui(w_row0, arith.constant(i32, 5)),
-                            )
-                            memref_d.store(word, ref, [arith.index_cast(idx_ty, w_idx)])
-                            scf.yield_([])
-
+                    w_row0, member, store_word = _mlir_row_words(n_i32, N, bc)
                 if words_only:
                     num = memref_d.load(num_ir, [arith.constant(idx_ty, 0)])
                     if_used = scf.IfOp(

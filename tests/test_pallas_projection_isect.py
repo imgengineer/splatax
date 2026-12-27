@@ -298,10 +298,10 @@ def test_trainer_visible_only_projection(monkeypatch):
             assert set(calls) == {"fwd", "adam", path, "mask"} | words
             _assert_leaves_close(out, refs[0])
             calls.clear()
-        expected = {"pack_sh3", "words"} if _mgpu._is_blackwell() else {"sh"}
+        of_path = {"pack_sh3", "words"} if _mgpu._is_blackwell() else {"sh"}
         for kw, ref in zip(cases[1:], refs[1:], strict=True):
             out = run(**kw)
-            assert set(calls) == {"fwd", "adam", "mask"} | expected
+            assert set(calls) == {"fwd", "adam", "mask"} | of_path
             _assert_leaves_close(out, ref)
             calls.clear()
         # The statistics of the radii need the radii.
@@ -347,6 +347,13 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         if not kwargs.get("visible_only"):
             return out
         calls.append("fwd")
+        if kwargs.get("num_gaussians") is not None:
+            calls.append("words")
+            rad, *values, counts, words, tile_words = out
+            vis, has_tiles = (_unpack_vis_words(x, kwargs["N"]) for x in (words, tile_words))
+            rad = jnp.where(vis[:, None], rad.reshape(-1, 2), 0x7654321).reshape(-1)
+            counts = jnp.where(has_tiles, counts, 0x7654321)
+            return rad, *(poison(x, vis) for x in values), counts, words, tile_words
         rad = out[0]
         words = out[-1]
         has_tc = kwargs.get("tile_count_spec") is not None
@@ -417,16 +424,17 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
                 if path == "sh":
                     m.setattr(_mgpu, "_is_blackwell", lambda: False)
                 out = run(**cases[1])
-            assert set(calls) == {"fwd", "adam", path, "mask", "zero_words"}
+            words = {"words"} if path == "pack_sh3" else set()
+            assert set(calls) == {"fwd", "adam", path, "mask", "zero_words"} | words
             (loss_a, p_a, *rest_a), (loss_r, p_r, *rest_r) = out, refs[1]
             _assert_leaves_close((loss_a, rest_a), (loss_r, rest_r))
             for actual, expected in zip(jax.tree.leaves(p_a), jax.tree.leaves(p_r), strict=True):
                 np.testing.assert_allclose(actual, expected, rtol=0, atol=3.5e-3, equal_nan=False)
             calls.clear()
-        expected_path = "pack_sh3" if _mgpu._is_blackwell() else "sh"
+        of_path = {"pack_sh3", "words"} if _mgpu._is_blackwell() else {"sh"}
         for kw, ref in zip(cases, refs, strict=True):
             out = run(**kw)
-            assert set(calls) == {"fwd", "adam", expected_path, "mask", "zero_words"}
+            assert set(calls) == {"fwd", "adam", "mask", "zero_words"} | of_path
             # Atomic summation order can flip the sign of a near-zero quaternion gradient (turning
             # an isotropic surfel in its plane has none), and Adam's two steps then move it by
             # 1.7e-3 either way (also between two reference runs). The moments and statistics hold
@@ -1160,6 +1168,32 @@ def test_projection_2dgs_vis_words_and_visible_only(n, c):
             rtol=0 if c == 1 else 1e-5,
             atol=0 if c == 1 else 1e-6 * float(np.abs(b_rows).max()),
         )
+    if c > 1:
+        return
+
+    # A training step only needs the words, and leaves out the padding after ``num`` rows.
+    num, counts = n - 9, dict(tile_count_spec=(16, 6, 4, False))
+    args = (quats, scales, jnp.asarray(vms), Ks, w_px, h_px)
+    full = fully_fused_projection_2dgs_pallas(means, *args, ell_opacities=opacities, **counts)
+    padded = means.at[num:].set(means[jnp.argmax(vis[0])])
+    *actual, seen, has_tiles = fully_fused_projection_2dgs_pallas(
+        padded,
+        *args,
+        ell_opacities=opacities,
+        visible_only=True,
+        vis_words=True,
+        num_gaussians=jnp.int32(num),
+        **counts,
+    )
+    last = -(-num // 32) * 32  # The rows of the last word are read.
+    seen_rows = np.asarray(_unpack_vis_words(seen, n))
+    np.testing.assert_array_equal(seen_rows[:num], vis[0, :num])
+    assert not seen_rows[last:].any()
+    rows = seen_rows & (np.arange(n) < num)
+    has_tiles = np.asarray(_unpack_vis_words(has_tiles, n))
+    np.testing.assert_array_equal(has_tiles[:num], (rows & (np.asarray(full[7][0]) > 0))[:num])
+    for a, b in zip(actual, full, strict=True):
+        np.testing.assert_array_equal(np.asarray(a[0])[rows], np.asarray(b[0])[rows])
 
 
 @pytest.mark.gpu

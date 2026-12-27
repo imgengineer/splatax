@@ -158,6 +158,26 @@ def project_2d(
             compact=grid.size == 16 and n_color + int(has_depth) in (2, 3, 4),
             low_pass=True,
         )
+    mask_sh_grad = (
+        visible_only
+        and coeffs is not None
+        and projection_backend == "pallas"
+        and use_pallas(means.dtype)
+    )
+    pack_sh3 = None
+    if mask_sh_grad and options.shN_gate is None:
+        pack_sh3 = pack_sh3_inputs(
+            means,
+            viewmats,
+            coeffs,
+            sh_degree,
+            options.active_sh_degree,
+            pallas=True,
+        )
+    # All kernels of such a step can read the visibility words instead of the radii.
+    num_gaussians = None
+    if raw_activations and pack_sh3 is not None and tile_count_spec is not None:
+        num_gaussians = options.num_gaussians
     projected = project_2dgs(
         means,
         quats,
@@ -178,8 +198,11 @@ def project_2d(
         _vis_words=visible_only,
         _defer_activation_bwd=raw_activations,
         _tile_count_spec=tile_count_spec,
+        _num_gaussians=num_gaussians,
     )
-    vis_words = tile_counts = ellipse_means = ellipse_conics = None
+    vis_words = tile_words = tile_counts = ellipse_means = ellipse_conics = None
+    if num_gaussians is not None:
+        *projected, tile_words = projected
     if visible_only:
         *projected, vis_words = projected
     if tile_count_spec is not None:
@@ -211,22 +234,6 @@ def project_2d(
         perturbation = jnp.zeros_like(means2d)
 
     visible = jnp.all(radii > 0, axis=-1) if coeffs is not None else None
-    mask_sh_grad = (
-        visible_only
-        and coeffs is not None
-        and projection_backend == "pallas"
-        and use_pallas(depths.dtype)
-    )
-    pack_sh3 = None
-    if mask_sh_grad and options.shN_gate is None:
-        pack_sh3 = pack_sh3_inputs(
-            means,
-            viewmats,
-            coeffs,
-            sh_degree,
-            options.active_sh_degree,
-            pallas=True,
-        )
     # The rasterizer renders depth as one more channel after the colors. It takes the depth
     # values separately so the concatenated features (and the split of their gradient) need not
     # be materialized.
@@ -279,6 +286,7 @@ def project_2d(
         low_pass_inv_sq=low_pass,
         tile_counts=tile_counts,
         count_spec=tile_count_spec,
+        tile_words=tile_words,
     )
     return Projected2D(
         radii=radii,

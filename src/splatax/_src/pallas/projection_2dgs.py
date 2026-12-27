@@ -87,7 +87,7 @@ def _projection_2dgs_adam_pallas(
 
 
 @functools.partial(
-    jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+    jax.custom_vjp, nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22)
 )
 @vary_outputs
 def _proj_2dgs_pallas_op(
@@ -97,6 +97,7 @@ def _proj_2dgs_pallas_op(
     vm_f,
     k_f,
     op_f,
+    num_gaussians,
     B: int,
     C: int,
     N: int,
@@ -112,6 +113,7 @@ def _proj_2dgs_pallas_op(
     emit_words: bool,
     defer_activation_bwd: bool,
     tile_count_spec: tuple[int, int, int] | tuple[int, int, int, bool] | None,
+    words_only: bool,
 ):
     del compute_cam_grad
     return _proj_2dgs_fwd_pallas(
@@ -134,6 +136,7 @@ def _proj_2dgs_pallas_op(
         emit_words=emit_words,
         fuse_activations=defer_activation_bwd,
         tile_count_spec=tile_count_spec,
+        num_gaussians=num_gaussians if words_only else None,
     )
 
 
@@ -144,6 +147,7 @@ def _proj_2dgs_pallas_fwd(
     vm_f,
     k_f,
     op_f,
+    num_gaussians,
     B,
     C,
     N,
@@ -159,6 +163,7 @@ def _proj_2dgs_pallas_fwd(
     emit_words,
     defer_activation_bwd,
     tile_count_spec,
+    words_only,
 ):
     del compute_cam_grad
     m_f, q_f, s_f, vm_f, k_f, op_f = (
@@ -189,10 +194,12 @@ def _proj_2dgs_pallas_fwd(
         emit_words=emit_words,
         fuse_activations=defer_activation_bwd,
         tile_count_spec=tile_count_spec,
+        num_gaussians=num_gaussians.value if words_only else None,
     )
     rad, m2d, _dep, rt, _nor = out[:5]
     # With words the backward reads its visibility from them, not from the radii.
-    return out, (m_f, q_f, s_f, vm_f, k_f, out[-1] if emit_words else rad, rt, m2d)
+    seen = out[-2 if words_only else -1] if emit_words else rad
+    return out, (m_f, q_f, s_f, vm_f, k_f, seen, rt, m2d)
 
 
 def _proj_2dgs_pallas_bwd(
@@ -211,10 +218,12 @@ def _proj_2dgs_pallas_bwd(
     emit_words,
     defer_activation_bwd,
     tile_count_spec,
+    words_only,
     res,
     cotangents,
 ):
     del width, height, near_plane, far_plane, radius_clip, ell_include_lp_pad, tile_count_spec
+    del words_only
     m_f, q_f, s_f, vm_f, k_f, rad, rt, m2d = res
     _, v_m2d, v_dep, v_rt, v_nor = cotangents[:5]
     hm2d, vm2d_a = _unpack_cot_f32(v_m2d)
@@ -258,6 +267,7 @@ def _proj_2dgs_pallas_bwd(
         gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_f.shape),
         jnp.broadcast_to(jnp.float32(0.0), k_f.shape),
         g_op,
+        None,
     )
 
 
@@ -284,6 +294,7 @@ def fully_fused_projection_2dgs_pallas(
     vis_words: bool = False,
     defer_activation_bwd: bool = False,
     tile_count_spec: tuple[int, int, int] | tuple[int, int, int, bool] | None = None,
+    num_gaussians: Array | None = None,
 ):
     """Pallas Mosaic GPU fused 2DGS projection matching fully_fused_projection_2dgs_cute.
 
@@ -293,6 +304,11 @@ def fully_fused_projection_2dgs_pallas(
     ``defer_activation_bwd`` fuses ``exp(scales)`` and ``sigmoid(ell_opacities)`` and appends
     the activated opacities; ``tile_count_spec = (tile_size, tile_width, tile_height)`` appends
     inline 2DGS AccuTile tile counts.
+
+    ``num_gaussians``, for ``visible_only`` with one camera, ``tile_count_spec`` and ``vis_words``,
+    leaves out the rows of the padding. Only the visibility words then tell which rows are visible:
+    nothing else, also no radii and tile counts, is written for the others. Words in the same
+    layout for the surfels with a tile count above 0 are appended.
     """
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
@@ -346,6 +362,7 @@ def fully_fused_projection_2dgs_pallas(
         vm_f,
         k_f,
         op_f,
+        jnp.asarray(N if num_gaussians is None else num_gaussians, jnp.int32).reshape(1),
         B,
         C,
         N,
@@ -361,6 +378,7 @@ def fully_fused_projection_2dgs_pallas(
         bool(vis_words),
         bool(defer_activation_bwd),
         tile_count_spec,
+        num_gaussians is not None,
     )
     rad, m2d, dep, rt, nor = out[:5]
     base_out = (
@@ -384,6 +402,5 @@ def fully_fused_projection_2dgs_pallas(
     if tile_count_spec is not None:
         base_out = (*base_out, jax.lax.stop_gradient(out[o_idx].reshape(*out_prefix)))
         o_idx += 1
-    if vis_words:
-        base_out = (*base_out, out[-1].reshape(*out_prefix[:-1], cdiv(N, 32)))
-    return base_out
+    # The visibility words, and with ``num_gaussians`` those of the surfels that touch a tile.
+    return *base_out, *(words.reshape(*out_prefix[:-1], cdiv(N, 32)) for words in out[o_idx:])
