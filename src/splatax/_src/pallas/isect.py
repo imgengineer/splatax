@@ -42,8 +42,13 @@ from ._isect_compact import (
 )
 from ._isect_emit import _emit_tiles_pallas
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_WO
-from ._ptx import _ptx_ld_global_v2_f32, _ptx_ld_global_v4_f32
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._ptx import (
+    _ptx_ld_global_v2_f32,
+    _ptx_ld_global_v4_f32,
+    _ptx_popc,
+    _ptx_vote_ballot,
+)
 from ._rasterize_3dgs_aux import DetPerm
 from .pair_sort import _radix_sort_pairs_pallas
 
@@ -544,7 +549,12 @@ def isect_offset_encode_pallas(
     *,
     pair_count: Array | None = None,
 ) -> Array:
-    """Pallas Mosaic GPU barrier-free 256-thread tile offset encoder."""
+    """Find the first of the sorted ``isect_ids`` of each tile, or of the next tile that has any.
+
+    The time of a search is that of the loads that wait for each other. So each thread of a block
+    loads a key first, and then the eight lanes that look for a tile load one each in every round,
+    after which a ninth of the keys is left.
+    """
     num_tiles = tile_width * tile_height
     total_tiles = n_images * num_tiles
     tile_n_bits = bits_for_count(num_tiles)
@@ -560,91 +570,100 @@ def isect_offset_encode_pallas(
         if is_i64
         else (isect_ids.reshape(-1) if is_u16 else isect_ids.astype(jnp.uint32).reshape(-1))
     )
-    has_pc = pair_count is not None
-    pc_in = (
-        jnp.asarray(pair_count, dtype=jnp.int32).reshape(1)
-        if has_pc
-        else jnp.zeros((1,), dtype=jnp.int32)
-    )
-    block = 256
+    pc_in = jnp.asarray(n_isects if pair_count is None else pair_count, jnp.int32).reshape(1)
+    block, lanes = 128, 8
+    tiles_per_block = block // lanes
 
-    def kernel(ids_ref, pc_ref, out_ref):
-        @plgpu.inline_mgpu(
-            arg_types=(
-                _REF_RO,
-                _REF_RO,
-                _REF_WO,
-            ),
-            return_type=(),
-        )
-        def _run_enc(ctx, idsr, pcr, outr):
+    def kernel(ids_ref, pc_ref, out_ref, s_ref):
+        @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_RO, _REF_WO, _REF_RW), return_type=())
+        def _run_enc(ctx, idsr, pcr, outr, sr):
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
-            tid_i32 = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
-            bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
-            t = arith.addi(arith.muli(bid_i32, arith.constant(i32, block)), tid_i32)
-            c0_i32 = arith.constant(i32, 0)
-            c1_i32 = arith.constant(i32, 1)
-            c_ntiles = arith.constant(i32, num_tiles)
-            c_nis = arith.constant(i32, n_isects)
+            less = arith.CmpIPredicate.ult
 
-            if_in = scf.IfOp(
-                arith.cmpi(arith.CmpIPredicate.slt, t, arith.constant(i32, total_tiles))
+            def c(value: int) -> ir.Value:
+                return arith.constant(i32, value)
+
+            tid = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            bid = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
+            member = arith.andi(tid, c(lanes - 1))
+            group_shift = arith.andi(tid, c(32 - lanes))
+            t = arith.addi(
+                arith.muli(bid, c(tiles_per_block)), arith.shrui(tid, c(lanes.bit_length() - 1))
             )
-            with ir.InsertionPoint(if_in.then_block):
-                if n_images == 1:
-                    qkey = t
-                else:
-                    img_id = arith.divui(t, c_ntiles)
-                    tile_id = arith.subi(t, arith.muli(img_id, c_ntiles))
-                    qkey = arith.ori(
-                        img_id
-                        if tile_n_bits == 0
-                        else arith.shli(img_id, arith.constant(i32, tile_n_bits)),
-                        tile_id,
-                    )
-                hi0 = (
-                    arith.minsi(
-                        arith.maxsi(memref_d.load(pcr, [arith.constant(idx_ty, 0)]), c0_i32), c_nis
-                    )
-                    if has_pc
-                    else c_nis
-                )
-                # Independent per-thread binary search — ZERO CTA barriers!
-                w_bs = scf.WhileOp([i32, i32], [c0_i32, hi0])
-                wb = w_bs.before.blocks.append(i32, i32)
-                wa = w_bs.after.blocks.append(i32, i32)
-                with ir.InsertionPoint(wb):
-                    scf.ConditionOp(
-                        arith.cmpi(arith.CmpIPredicate.slt, wb.arguments[0], wb.arguments[1]),
-                        list(wb.arguments),
-                    )
-                with ir.InsertionPoint(wa):
-                    lo_v, hi_v = wa.arguments
-                    mid = arith.shrui(arith.addi(lo_v, hi_v), c1_i32)
-                    if is_i64:
-                        m_idx = arith.index_cast(
-                            idx_ty, arith.addi(arith.shli(mid, c1_i32), c1_i32)
-                        )
-                    else:
-                        m_idx = arith.index_cast(idx_ty, mid)
-                    raw_k = memref_d.load(idsr, [m_idx])
-                    k_mid = arith.extui(i32, raw_k) if is_u16 else raw_k
-                    go_r = arith.cmpi(arith.CmpIPredicate.ult, k_mid, qkey)
-                    lo_n = arith.select(go_r, arith.addi(mid, c1_i32), lo_v)
-                    hi_n = arith.select(go_r, hi_v, mid)
-                    scf.yield_([lo_n, hi_n])
-                memref_d.store(w_bs.results[0], outr, [arith.index_cast(idx_ty, t)])
+            if n_images == 1:
+                qkey = t
+            else:
+                img = arith.divui(t, c(num_tiles))
+                tile = arith.subi(t, arith.muli(img, c(num_tiles)))
+                qkey = arith.ori(arith.shli(img, c(tile_n_bits)), tile)
+            count = memref_d.load(pcr, [arith.constant(idx_ty, 0)])
+            count = arith.minsi(arith.maxsi(count, c(0)), c(n_isects))
+            last = arith.maxsi(arith.subi(count, c(1)), c(0))
+
+            def key_at(at: ir.Value) -> ir.Value:
+                """The key, or the largest number after the last one."""
+                row = arith.minui(at, last)
+                if is_i64:
+                    row = arith.addi(arith.shli(row, c(1)), c(1))
+                key = memref_d.load(idsr, [arith.index_castui(idx_ty, row)])
+                if is_u16:
+                    key = arith.extui(i32, key)
+                return arith.select(arith.cmpi(less, at, count), key, c(-1))
+
+            def narrow(load, first: ir.Value, step: ir.Value) -> ir.Value:
+                """Add ``step`` for each of eight keys at that distance that is below ``qkey``."""
+                end = arith.addi(first, arith.muli(step, arith.addi(member, c(1))))
+                key = load(arith.subi(end, c(1)))
+                found = _ptx_vote_ballot(arith.cmpi(less, key, qkey))
+                found = arith.andi(arith.shrui(found, group_shift), c((1 << lanes) - 1))
+                return arith.addi(first, arith.muli(step, _ptx_popc(found)))
+
+            # Each thread loads the last key of an interval of ``width`` keys.
+            width = arith.addi(arith.divui(count, c(block)), c(1))
+            key = key_at(arith.subi(arith.muli(arith.addi(tid, c(1)), width), c(1)))
+            memref_d.store(key, sr, [arith.index_cast(idx_ty, tid)])
+            gpu_d.barrier()
+
+            def last_of_interval(at: ir.Value) -> ir.Value:
+                row = arith.index_cast(idx_ty, arith.minui(at, c(block - 1)))
+                key = memref_d.load(sr, [row])
+                return arith.select(arith.cmpi(less, at, c(block)), key, c(-1))
+
+            interval, step = c(0), block + 1
+            while step > 1:
+                step = cdiv(step, lanes + 1)
+                interval = narrow(last_of_interval, interval, c(step))
+
+            loop = scf.WhileOp([i32, i32], [arith.muli(interval, width), width])
+            before = loop.before.blocks.append(i32, i32)
+            with ir.InsertionPoint(before):
+                more = arith.cmpi(arith.CmpIPredicate.ugt, before.arguments[1], c(1))
+                scf.ConditionOp(more, list(before.arguments))
+            after = loop.after.blocks.append(i32, i32)
+            with ir.InsertionPoint(after):
+                first, left = after.arguments
+                step_v = arith.divui(arith.addi(left, c(lanes)), c(lanes + 1))
+                scf.yield_([narrow(key_at, first, step_v), step_v])
+
+            writes = arith.andi(
+                arith.cmpi(arith.CmpIPredicate.eq, member, c(0)),
+                arith.cmpi(less, t, c(total_tiles)),
+            )
+            if_out = scf.IfOp(writes)
+            with ir.InsertionPoint(if_out.then_block):
+                memref_d.store(loop.results[0], outr, [arith.index_cast(idx_ty, t)])
                 scf.yield_([])
 
-        _run_enc(ids_ref, pc_ref, out_ref)
+        _run_enc(ids_ref, pc_ref, out_ref, s_ref)
 
     offsets = mgpu_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((total_tiles,), jnp.int32),
-        grid=(cdiv(total_tiles, block),),
-        num_threads=2,
+        grid=(cdiv(total_tiles, tiles_per_block),),
+        scratch_types=(plgpu.SMEM((block,), jnp.int32),),
+        num_threads=1,
         pdl_wait=True,
         pdl_launch=True,
     )(ids_in, pc_in)

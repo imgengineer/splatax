@@ -1463,6 +1463,34 @@ def test_radix_sort_with_more_partitions_than_blocks():
 
 @pytest.mark.gpu
 @pytest.mark.pallas
+@pytest.mark.parametrize("dtype", [jnp.uint16, jnp.uint32, jnp.int64])
+@pytest.mark.parametrize("n", [0, 1, 127, 128, 1151, 1152, 10_495, 10_496, 200_000])
+def test_tile_offsets(n, dtype):
+    """A tile starts at its first pair, and one without pairs where the next tile does."""
+    from splatax._src.pallas.isect import isect_offset_encode_pallas
+
+    images, th, tw = 2, 21, 37
+    n_tiles = images * th * tw
+    rng = np.random.default_rng(n)
+    tiles = np.sort(rng.choice(rng.choice(n_tiles, n_tiles // 2, replace=False), n))
+    expected = np.searchsorted(tiles, np.arange(n_tiles)).reshape(images, th, tw)
+    keys = (tiles // (th * tw) << (th * tw - 1).bit_length()) | tiles % (th * tw)
+    # The keys after the pairs do not count.
+    padded = np.concatenate([keys, rng.integers(0, 1 << 11, 300)])
+    if dtype == jnp.int64:  # The depth is in the lower half.
+        padded = (padded << 32) | rng.integers(0, 1 << 32, padded.size)
+    with jax.enable_x64(dtype == jnp.int64):
+        padded = jnp.asarray(padded, dtype)
+        count = jnp.array([n], jnp.int32)
+        offsets = isect_offset_encode_pallas(padded, images, tw, th, pair_count=count)
+        np.testing.assert_array_equal(offsets, expected)
+        if n > 0:
+            offsets = isect_offset_encode_pallas(padded[:n], images, tw, th)
+            np.testing.assert_array_equal(offsets, expected)
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
 def test_isect_block_scan_partial_and_reused_scratch():
     """Exercise the carry and shared-memory reuse across 1024-block scan iterations."""
     from splatax._src.pallas._pair_sort_scan import _scan_block_sums_pallas
