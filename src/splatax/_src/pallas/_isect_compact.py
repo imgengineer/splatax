@@ -25,7 +25,11 @@ from ..kernel_utils import _hold_isect_offsets
 from ._isect_accutile import _mlir_decode_inline_count
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
-from ._pair_sort_scan import _mlir_exclusive_scan_256, _scan_block_sums_pallas
+from ._pair_sort_scan import (
+    _mlir_exclusive_scan_256,
+    _scan_block_sums_pallas,
+    _warp_sum_i32,
+)
 from ._ptx import (
     _ptx_ld_global_v4_i32,
     _ptx_ld_shared_i32,
@@ -37,6 +41,55 @@ from ._ptx import (
 )
 
 
+def _count_bits_pallas(words: Array, group: int, n_groups: int) -> Array:
+    """Number of bits set in each ``group`` words, a multiple of 32, and room for one more number."""
+    n_words, per_thread = int(words.size), group // 32
+
+    def kernel(words_ref, sums_ref):
+        @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_WO), return_type=())
+        def body(ctx, words_r, sums_r):
+            del ctx
+            index, i32 = ir.IndexType.get(), ir.IntegerType.get_signless(32)
+
+            def ci(v: int) -> ir.Value:
+                return arith.constant(i32, v)
+
+            tid = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            lane, warp = arith.andi(tid, ci(31)), arith.shrui(tid, ci(5))
+            block = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
+            at = arith.addi(arith.muli(block, ci(8)), warp)
+            first = arith.addi(arith.muli(at, ci(group)), arith.muli(lane, ci(per_thread)))
+            total = ci(0)
+            for k in range(per_thread):
+                i = arith.addi(first, ci(k))
+                if_in = scf.IfOp(
+                    arith.cmpi(arith.CmpIPredicate.slt, i, ci(n_words)), [i32], has_else=True
+                )
+                with ir.InsertionPoint(if_in.then_block):
+                    scf.yield_([memref_d.load(words_r, [arith.index_cast(index, i)])])
+                with ir.InsertionPoint(if_in.else_block):
+                    scf.yield_([ci(0)])
+                total = arith.addi(total, _ptx_popc(if_in.results[0]))
+            total = _warp_sum_i32(total)
+            is_first = arith.cmpi(arith.CmpIPredicate.eq, lane, ci(0))
+            exists = arith.cmpi(arith.CmpIPredicate.slt, at, ci(n_groups))
+            if_first = scf.IfOp(arith.andi(is_first, exists))
+            with ir.InsertionPoint(if_first.then_block):
+                memref_d.store(total, sums_r, [arith.index_cast(index, at)])
+                scf.yield_([])
+
+        body(words_ref, sums_ref)
+
+    return mgpu_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((n_groups + 1,), jnp.int32),
+        grid=(cdiv(n_groups, 8),),
+        num_threads=2,
+        pdl_wait=True,
+        pdl_launch=True,
+    )(words)
+
+
 def _compact_vis_depth_pallas(
     counts: Array,
     dep_1d: Array,
@@ -44,8 +97,13 @@ def _compact_vis_depth_pallas(
     *,
     emit_compact_meta: bool = False,
     inline_meta: bool = False,
+    words: Array | None = None,
 ) -> tuple[Array, ...]:
-    """Deterministically compact visible entries (``counts != 0``) via 2048/CTA v4 & single-CTA scan."""
+    """Deterministically compact visible entries (``counts != 0``) via 2048/CTA v4 & single-CTA scan.
+
+    ``words`` tells instead which entries are visible, one bit each. The counts of the others do not
+    have to be defined then.
+    """
     vis_pred = arith.CmpIPredicate.ne if inline_meta else arith.CmpIPredicate.sgt
     block = 256
     items = 8
@@ -119,20 +177,23 @@ def _compact_vis_depth_pallas(
 
         _run_c(cnt_ref, blk_vis_ref, s_scan_ref)
 
-    blk_vis = mgpu_call(
-        count_kernel,
-        out_shape=jax.ShapeDtypeStruct((n_blocks + 1,), jnp.int32),
-        grid=(n_blocks,),
-        scratch_types=(plgpu.SMEM((8,), jnp.int32),),
-        num_threads=2,
-        pdl_wait=True,
-        pdl_launch=True,
-    )(counts)
+    if words is not None:
+        blk_vis = _count_bits_pallas(words, chunk // 32, n_blocks)
+    else:
+        blk_vis = mgpu_call(
+            count_kernel,
+            out_shape=jax.ShapeDtypeStruct((n_blocks + 1,), jnp.int32),
+            grid=(n_blocks,),
+            scratch_types=(plgpu.SMEM((8,), jnp.int32),),
+            num_threads=2,
+            pdl_wait=True,
+            pdl_launch=True,
+        )(counts)
     blk_vis_offs, vis_count = _scan_block_sums_pallas(
         blk_vis, jnp.array([n_entries], dtype=jnp.int32), n_entries, chunk
     )
 
-    def scatter_kernel(cnt_ref, dep_ref, bvo_ref, keys_out, ids_out, *rest):
+    def scatter_kernel(word_ref, cnt_ref, dep_ref, bvo_ref, keys_out, ids_out, *rest):
         if emit_compact_meta:
             vcnts_out, s_scan_ref, s_k_ref, s_id_ref, s_cnt_ref = rest
         else:
@@ -144,13 +205,13 @@ def _compact_vis_depth_pallas(
 
         @plgpu.inline_mgpu(
             arg_types=(
-                *(_REF_RO,) * 3,
+                *(_REF_RO,) * 4,
                 *(_REF_WO,) * n_out,
                 *(_REF_RW,) * n_sm,
             ),
             return_type=(),
         )
-        def _run_s(ctx, cntr, depr, bvor, kout, iout, *s_rest):
+        def _run_s(ctx, wordr, cntr, depr, bvor, kout, iout, *s_rest):
             del ctx
             if emit_compact_meta:
                 vcout, sscan, sk, sid, scnt = s_rest
@@ -224,7 +285,35 @@ def _compact_vis_depth_pallas(
                     scf.yield_([mask_v, *c_all_t] if emit_compact_meta else [mask_v])
                 vis_mask = if_full.results[0]
                 c_reg = list(if_full.results[1:]) if emit_compact_meta else []
+                if words is not None:
+                    if_word = scf.IfOp(
+                        arith.cmpi(arith.CmpIPredicate.slt, base, c_nent), [i32], has_else=True
+                    )
+                    with ir.InsertionPoint(if_word.then_block):
+                        word = arith.shrui(base, arith.constant(i32, 5))
+                        word = memref_d.load(wordr, [arith.index_cast(idx_ty, word)])
+                        word = arith.shrui(word, arith.andi(base, c31_i32))
+                        scf.yield_([arith.andi(word, arith.constant(i32, (1 << items) - 1))])
+                    with ir.InsertionPoint(if_word.else_block):
+                        scf.yield_([c0_i32])
+                    vis_mask = if_word.results[0]
                 acc = _ptx_popc(vis_mask)
+
+                # All loads start before the first one is needed.
+                rows = []
+                for s in range(items):
+                    has_s = arith.cmpi(
+                        arith.CmpIPredicate.ne,
+                        arith.andi(vis_mask, arith.constant(i32, 1 << s)),
+                        c0_i32,
+                    )
+                    idx_v = base if s == 0 else arith.addi(base, arith.constant(i32, s))
+                    if_v = scf.IfOp(has_s, [f32], has_else=True)
+                    with ir.InsertionPoint(if_v.then_block):
+                        scf.yield_([memref_d.load(depr, [arith.index_cast(idx_ty, idx_v)])])
+                    with ir.InsertionPoint(if_v.else_block):
+                        scf.yield_([c0_f32])
+                    rows.append((has_s, idx_v, if_v.results[0]))
 
                 pref, _ = _mlir_exclusive_scan_256(
                     acc, sscan, lane_i32, warp_i32, trailing_barrier=False
@@ -233,19 +322,10 @@ def _compact_vis_depth_pallas(
                 sid_base = _smem_base_u32(sid)
                 scnt_base = _smem_base_u32(scnt) if emit_compact_meta else None
                 loc = pref
-                for s in range(items):
-                    has_s = arith.cmpi(
-                        arith.CmpIPredicate.ne,
-                        arith.andi(vis_mask, arith.constant(i32, 1 << s)),
-                        c0_i32,
-                    )
+                for s, (has_s, idx_v, depth) in enumerate(rows):
                     if_v = scf.IfOp(has_s, [i32], has_else=True)
                     with ir.InsertionPoint(if_v.then_block):
-                        idx_v = base if s == 0 else arith.addi(base, arith.constant(i32, s))
-                        d_f = arith.addf(
-                            memref_d.load(depr, [arith.index_cast(idx_ty, idx_v)]), c0_f32
-                        )
-                        d_i = arith.bitcast(i32, d_f)
+                        d_i = arith.bitcast(i32, arith.addf(depth, c0_f32))
                         mask = arith.ori(arith.shrsi(d_i, c31_i32), c_sign)
                         key_i = arith.xori(d_i, mask)
                         _ptx_st_shared_i32(key_i, _smem_addr_u32(sk_base, loc, 2))
@@ -283,6 +363,7 @@ def _compact_vis_depth_pallas(
         if emit_compact_meta:
             assert vcnts_out is not None and s_cnt_ref is not None
             _run_s(
+                word_ref,
                 cnt_ref,
                 dep_ref,
                 bvo_ref,
@@ -295,7 +376,17 @@ def _compact_vis_depth_pallas(
                 s_cnt_ref,
             )
         else:
-            _run_s(cnt_ref, dep_ref, bvo_ref, keys_out, ids_out, s_scan_ref, s_k_ref, s_id_ref)
+            _run_s(
+                word_ref,
+                cnt_ref,
+                dep_ref,
+                bvo_ref,
+                keys_out,
+                ids_out,
+                s_scan_ref,
+                s_k_ref,
+                s_id_ref,
+            )
 
     out_shapes = (
         jax.ShapeDtypeStruct((n_entries,), jnp.uint32),
@@ -314,7 +405,7 @@ def _compact_vis_depth_pallas(
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
-    )(counts, dep_1d, blk_vis_offs)
+    )(jnp.zeros((1,), jnp.int32) if words is None else words, counts, dep_1d, blk_vis_offs)
     return (*outs, vis_count)
 
 

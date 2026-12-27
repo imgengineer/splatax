@@ -23,7 +23,7 @@ from ..pure_jax.lidar import _isect_tiles_lidar
 
 def intersect_tiles(
     means2d: Array,
-    radii: Array,
+    radii: Array | None,
     depths: Array,
     tile_size: int,
     tile_width: int,
@@ -42,6 +42,7 @@ def intersect_tiles(
     _ell_means2d: Array | None = None,
     _lp_filter_inv_sq: float | None = None,
     _precomputed_counts: tuple[Array, bool] | None = None,
+    _tile_words: Array | None = None,
     _packed_aos: Array | None = None,
 ):
     """Find the tiles overlapped by each projected Gaussian and sort the intersections.
@@ -87,6 +88,9 @@ def intersect_tiles(
             ``(vis_ids, vis_count)``, or ``None`` when compaction is inactive.
         _ell_means2d: Internal. Optional shifted ellipse center array matching ``means2d`` shape
             for Pallas AccuTile bounds clipped to the ``(means2d, radii)`` projection AABB.
+        _tile_words: Internal, Pallas only. Last output of the projection with
+            ``_num_gaussians``: which ``_precomputed_counts`` are above 0. The others do not have to
+            be defined then, and ``radii`` can be ``None``.
 
     Returns:
         The tuple ``(tiles_per_gauss, isect_ids, flatten_ids)``, extended as requested by the
@@ -110,6 +114,9 @@ def intersect_tiles(
     # ``rasterize_3dgs(deterministic=True)``, or ``None`` when the backend has none.
     _check_isects(max_isects or 0)
     means2d = jnp.asarray(means2d)
+    if radii is None:
+        assert _tile_words is not None
+        radii = jnp.zeros((1, 2), dtype=jnp.int32)
     radii = jnp.asarray(radii)
     depths = jnp.asarray(depths)
     # The outputs are integers, and the GPU kernels have no differentiation rule.
@@ -139,6 +146,7 @@ def intersect_tiles(
             ell_means2d=_ell_means2d,
             lp_filter_inv_sq=_lp_filter_inv_sq,
             precomputed_counts=_precomputed_counts,
+            tile_words=_tile_words,
             packed_aos=_packed_aos,
         )
         comp = None

@@ -38,7 +38,7 @@ def selective_adam_trainer_tail_pallas(
     *,
     scales_act: Array | None,
     opacities_act: Array | None,
-    radii: Array,
+    radii: Array | None,
     raw_2d: Array,
     grad2d: Array,
     count: Array,

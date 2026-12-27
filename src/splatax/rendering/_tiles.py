@@ -154,7 +154,7 @@ class RawTiles(NamedTuple):
 def intersect_grid(
     grid: TileGrid,
     means2d: Array,
-    radii: Array,
+    radii: Array | None,
     depths: Array,
     *,
     max_isects: int | None,
@@ -167,6 +167,7 @@ def intersect_grid(
     low_pass_inv_sq: float | None = None,
     tile_counts: Array | None = None,
     count_spec: tuple[int, int, int, bool] | None = None,
+    tile_words: Array | None = None,
     lidar: SpinningLidar | None = None,
 ) -> RawTiles:
     """Intersect Gaussians projected to ``[..., C, N]`` with the tiles of their images."""
@@ -176,6 +177,7 @@ def intersect_grid(
     z = jax.lax.stop_gradient(depths)
     det_perm = compact_vis = None
     if lidar is not None:
+        assert radii is not None
         result = intersect_tiles_lidar(
             lidar,
             xy,
@@ -208,6 +210,7 @@ def intersect_grid(
             _precomputed_counts=(tile_counts, count_spec[3])
             if tile_counts is not None and count_spec is not None
             else None,
+            _tile_words=tile_words,
         )
         if compact:
             *result, compact_vis = result

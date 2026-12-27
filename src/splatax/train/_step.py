@@ -329,6 +329,8 @@ def _fused_update(
     has_one_camera, size = spec.num_cameras == 1, (spec.num_cameras, spec.capacity)
     options = _options(spec)._replace(
         raw_activations=raw,
+        # Only the statistics of the strategy can need the radii.
+        num_gaussians=None if spec.has_radii else inputs.num_gaussians,
         active_sh_degree=inputs.sh_degree,
         shN_gate=None
         if inputs.shn_threshold is None

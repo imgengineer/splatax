@@ -205,17 +205,28 @@ def test_trainer_visible_only_projection(monkeypatch):
     orig_raster = rasterize._backward_3dgs_pallas
     fused = []
 
-    def poison(x, radii):
-        visible = jnp.all(radii.reshape(-1, 2) > 0, axis=1)
+    def is_visible(radii):
+        return jnp.all(radii.reshape(-1, 2) > 0, axis=1)
+
+    def poison(x, visible):
         return jnp.where(visible[:, None], x.reshape(len(visible), -1), jnp.nan).reshape(-1)
 
     def fwd(*args, **kwargs):
-        rad, xy, z, con, comp, *rest = orig_fwd(*args, **kwargs)
+        rad, *values = orig_fwd(*args, **kwargs)
         fused.append(kwargs["fuse_activations"])
-        if kwargs.get("visible_only"):
-            calls.append("fwd")
-            return rad, poison(xy, rad), poison(z, rad), poison(con, rad), poison(comp, rad), *rest
-        return rad, xy, z, con, comp, *rest
+        if not kwargs.get("visible_only"):
+            return rad, *values
+        calls.append("fwd")
+        *values, counts, words = values
+        if kwargs.get("num_gaussians") is None:
+            visible, rest = is_visible(rad), (counts, words)
+        else:
+            calls.append("words")
+            *values, counts, words, tile_words = *values, counts, words
+            visible = _unpack_vis_words(words, kwargs["N"])
+            counts = jnp.where(_unpack_vis_words(tile_words, kwargs["N"]), counts, 0x7654321)
+            rest = counts, words, tile_words
+        return rad, *(poison(x, visible) for x in values), *rest
 
     def bwd(*args, **kwargs):
         result = orig_bwd(*args, **kwargs)
@@ -223,19 +234,20 @@ def test_trainer_visible_only_projection(monkeypatch):
         if kwargs.get("adam") is not None:
             calls.append("adam")
             # Only d(means) is a partially written gradient; the rest is live state.
-            return poison(result[0], args[6]), *result[1:]
+            visible = _unpack_vis_words(kwargs["vis_words_1d"], kwargs["N"])
+            return poison(result[0], visible), *result[1:]
         gm, gq, gs, gcov, gvm, *rest = result
         if kwargs.get("visible_only"):
             calls.append("bwd")
-            rad = args[6]
-            return poison(gm, rad), poison(gq, rad), poison(gs, rad), gcov, gvm, *rest
+            visible = is_visible(args[6])
+            return *(poison(x, visible) for x in (gm, gq, gs)), gcov, gvm, *rest
         return gm, gq, gs, gcov, gvm, *rest
 
     def sh_fwd(*args):
         rgb = orig_sh(*args)
         if isect._COMPACT_VIS_IDS_MIN == 65_536:
             calls.append("sh")
-            return poison(rgb, args[4]).reshape(rgb.shape)
+            return poison(rgb, is_visible(args[4])).reshape(rgb.shape)
         return rgb
 
     def pack(*args, **kwargs):
@@ -282,15 +294,28 @@ def test_trainer_visible_only_projection(monkeypatch):
                 if path == "sh":
                     m.setattr(_mgpu, "_is_blackwell", lambda: False)
                 out = run()
-            assert set(calls) == {"fwd", "adam", path, "mask"}
+            words = {"words"} if path == "pack_sh3" else set()
+            assert set(calls) == {"fwd", "adam", path, "mask"} | words
             _assert_leaves_close(out, refs[0])
             calls.clear()
-        expected_path = "pack_sh3" if _mgpu._is_blackwell() else "sh"
+        expected = {"pack_sh3", "words"} if _mgpu._is_blackwell() else {"sh"}
         for kw, ref in zip(cases[1:], refs[1:], strict=True):
             out = run(**kw)
-            assert set(calls) == {"fwd", "adam", expected_path, "mask"}
+            assert set(calls) == {"fwd", "adam", "mask"} | expected
             _assert_leaves_close(out, ref)
             calls.clear()
+        # The statistics of the radii need the radii.
+        sizes = dict(strategy=DefaultStrategy(refine_scale2d_stop_iter=100))
+        out = run(**sizes)
+        assert "words" not in calls
+        monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1_000_000)
+        _assert_leaves_close(out, run(**sizes))
+
+
+def _pack_vis_words(visible: np.ndarray) -> np.ndarray:
+    """Inverse of :func:`_unpack_vis_words`, as int32."""
+    bits = np.packbits(visible, bitorder="little")
+    return np.pad(bits, (0, -len(bits) % 4)).view(np.int32)
 
 
 def _unpack_vis_words(words: jax.Array, n_rows: int) -> jax.Array:
@@ -1012,6 +1037,58 @@ def test_projection_vis_words_partial_warp():
         bits[:, :n] = vis
         words = (bits.reshape(3, -1, 32) << np.arange(32, dtype=np.uint64)).sum(-1)
         np.testing.assert_array_equal(np.asarray(out[6]).view(np.uint32), words.astype(np.uint32))
+
+        # A training step only needs the words, and leaves out the padding after ``num`` rows.
+        num = n - 9
+        radii, *actual, seen, has_tiles = fully_fused_projection_pallas(
+            means.at[num:].set(means[jnp.argmax(vis[0])]),
+            None,
+            quats,
+            scales,
+            jnp.asarray(vms[:1]),
+            Ks[:1],
+            w_px,
+            h_px,
+            opacities=opacities.at[num:].set(0.0),
+            visible_only=True,
+            tile_count_spec=(16, 6, 4, False),
+            num_gaussians=jnp.int32(num),
+        )
+        assert radii is None
+        vis, counts = vis[0] & (np.arange(n) < num), np.asarray(out[5][0])
+        np.testing.assert_array_equal(seen[0], _pack_vis_words(vis))
+        np.testing.assert_array_equal(has_tiles[0], _pack_vis_words(vis & (counts > 0)))
+        for i in (1, 2, 3, 5):
+            np.testing.assert_array_equal(actual[i - 1][0][vis], out[i][0][vis])
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize("n", [1, 2048, 40_001])
+def test_compaction_with_words(n):
+    """With words, the counts of entries without tiles are not used."""
+    from splatax._src.pallas._isect_compact import _compact_vis_depth_pallas
+
+    rng = np.random.default_rng(n)
+    has_tiles = rng.random(n) < 0.3
+    has_tiles[0] = True
+    counts = rng.integers(1, 9, n).astype(np.int32)
+    depths = jnp.asarray(rng.uniform(0.5, 25.0, n), jnp.float32)
+    *expected, num = _compact_vis_depth_pallas(
+        jnp.asarray(np.where(has_tiles, counts, 0)), depths, n, emit_compact_meta=True
+    )
+    *actual, num_with_words = _compact_vis_depth_pallas(
+        jnp.asarray(counts),
+        depths,
+        n,
+        emit_compact_meta=True,
+        words=jnp.asarray(_pack_vis_words(has_tiles)),
+    )
+    num = int(num.reshape(()))
+    assert num == int(num_with_words.reshape(())) == has_tiles.sum()
+    np.testing.assert_array_equal(expected[1][:num], np.flatnonzero(has_tiles))
+    for x, y in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(x[:num], y[:num])
 
 
 @pytest.mark.gpu

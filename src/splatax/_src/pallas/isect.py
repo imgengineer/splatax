@@ -671,6 +671,7 @@ def isect_tiles_pallas(
     ell_means2d: Array | None = None,
     lp_filter_inv_sq: float | None = None,
     precomputed_counts: tuple[Array, bool] | None = None,
+    tile_words: Array | None = None,
     packed_aos: Array | None = None,
 ):
     """Pallas Mosaic GPU tile intersection matching isect_tiles_cute semantics 1:1.
@@ -684,6 +685,9 @@ def isect_tiles_pallas(
     padded arena, and ``return_det_perm=False``) emits monotonically ascending compact visible
     indices in ``[0, vis_count)`` directly into ``flatten_ids`` and appends ``(vis_ids, vis_count)``
     (or ``None`` if compaction was not activated).
+
+    ``tile_words`` tells which ``precomputed_counts`` are above 0, one bit each. The radii and the
+    other counts are then not used. It needs the compacted depth-first sort.
     """
 
     def _out(
@@ -778,6 +782,7 @@ def isect_tiles_pallas(
     ):
         counts = jax.lax.stop_gradient(precomputed_counts[0]).astype(jnp.int32).reshape(-1)
     else:
+        assert tile_words is None
         counts = _count_tiles_pallas(
             m2d_1d,
             rad_1d,
@@ -803,10 +808,16 @@ def isect_tiles_pallas(
 
     active_count: Array | None = None
     emit_vis_ids: Array | None = None
+    assert tile_words is None or (use_depth_first and n_entries >= compact_thresh)
     if use_depth_first and n_entries >= compact_thresh:
         if want_compact_emit:
             vis_keys, vis_ids, vis_cnts, vis_count = _compact_vis_depth_pallas(
-                counts, dep_1d, n_entries, emit_compact_meta=True, inline_meta=use_inline_meta
+                counts,
+                dep_1d,
+                n_entries,
+                emit_compact_meta=True,
+                inline_meta=use_inline_meta,
+                words=None if tile_words is None else tile_words.reshape(-1),
             )
             _, order = _radix_sort_pairs_pallas(
                 vis_keys,
@@ -823,6 +834,7 @@ def isect_tiles_pallas(
             )
             emit_vis_ids = vis_ids
         else:
+            assert tile_words is None
             vis_keys, vis_ids, vis_count = _compact_vis_depth_pallas(
                 counts, dep_1d, n_entries, inline_meta=use_inline_meta
             )

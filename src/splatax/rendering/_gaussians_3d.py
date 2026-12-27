@@ -56,7 +56,7 @@ _warn_ut_gradient.defvjp(_warn_ut_gradient_fwd, lambda _, g: (g,))
 class _Projection(NamedTuple):
     """Gaussians projected to ``C`` cameras, ``[..., C, N]``."""
 
-    radii: Array
+    radii: Array | None
     means2d: Array
     depths: Array
     conics: Array
@@ -64,6 +64,7 @@ class _Projection(NamedTuple):
     abs_perturbation: Array | None
     tile_counts: Array | None
     vis_words: Array | None
+    tile_words: Array | None
 
 
 class Projected3D(NamedTuple):
@@ -232,9 +233,19 @@ def project_3d(
             deterministic=config.deterministic,
         )
 
+    # All kernels of such a step can read the visibility words instead of the radii.
+    num_gaussians = None
+    if (
+        projection_backend == "pallas"
+        and carriers is not None
+        and pack_sh3 is not None
+        and tile_count_spec is not None
+    ):
+        num_gaussians = options.num_gaussians
+
     def project(cams: Cameras, perturbation: Array | None) -> _Projection:
         cam_shape = (*batch_shape, cams.num_cameras, N)
-        tile_counts = vis_words = None
+        tile_counts = vis_words = tile_words = None
         if ut:
             radii, means2d, depths, conics, compensations = project_3dgut(
                 means,
@@ -275,7 +286,10 @@ def project_3d(
                 _visible_only=visible_only,
                 _defer_activation_bwd=options.raw_activations,
                 _tile_count_spec=tile_count_spec,
+                _num_gaussians=num_gaussians,
             )
+            if num_gaussians is not None:
+                *projected, tile_words = projected
             if tile_count_spec is not None:
                 *projected, tile_counts, vis_words = projected
             radii, means2d, depths, conics, compensations = projected
@@ -298,7 +312,15 @@ def project_3d(
         if perturbation is not None and not config.absgrad:
             means2d, perturbation = means2d + perturbation, None
         return _Projection(
-            radii, means2d, depths, conics, proj_opacities, perturbation, tile_counts, vis_words
+            radii,
+            means2d,
+            depths,
+            conics,
+            proj_opacities,
+            perturbation,
+            tile_counts,
+            vis_words,
+            tile_words,
         )
 
     def shade(
@@ -313,6 +335,7 @@ def project_3d(
         if pack_sh3 is not None:
             assert coeffs is not None and color_carrier is not None
             return jax.lax.stop_gradient(coeffs[0]).reshape(1, N, 3) + color_carrier, 3, 0
+        assert proj.radii is not None
         visible = (
             jnp.all(proj.radii > 0, axis=-1)
             if coeffs is not None or config.extras_sh_degree is not None
@@ -486,6 +509,7 @@ def project_3d(
         ellipse_means=ellipse_means,
         tile_counts=local.tile_counts,
         count_spec=tile_count_spec,
+        tile_words=local.tile_words,
     )
     return Projected3D(
         local=local,
@@ -584,7 +608,7 @@ def render_3d(
                 _skip_invisible_zero=bool(
                     options.color_carrier is not None
                     and splats.means.ndim == 2
-                    and proj.radii.shape[0] == 1
+                    and proj.depths.shape[0] == 1
                     and config.color
                     and colors is None
                     and not config.deterministic
@@ -612,6 +636,7 @@ def render_3d(
 
     info = None
     if config.info:
+        assert p.local.radii is not None
         info = RenderInfo(
             means2d=p.local.means2d,
             radii=p.local.radii,

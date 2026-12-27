@@ -51,7 +51,7 @@ def _proj_3dgs_bwd_pallas(
     covars_1d: Array,
     vm_1d: Array,
     k_1d: Array,
-    radii_1d: Array,
+    radii_1d: Array | None,
     conics_1d: Array,
     comps_1d: Array,
     v_m2d_1d: Array,

@@ -41,6 +41,8 @@ class StepOptions(NamedTuple):
             ``color_carrier``.
         shN_gate: Second moments of ``shN`` and the threshold up to which it is left out. Only with
             ``color_carrier``.
+        num_gaussians: Number of rows in use, given if ``Rendered.radii`` is not needed. Where
+            possible, only ``Rendered.vis_words`` then tells which Gaussians are visible.
         camera_space_normals: Leave normals in camera space.
         depth_normals: Return the normals of the rendered depth.
         raw_depth: Return the accumulated depth even for ``depth="expected"``.
@@ -55,6 +57,7 @@ class StepOptions(NamedTuple):
     color_carrier: Array | None = None
     active_sh_degree: Array | None = None
     shN_gate: tuple[Array, Array] | None = None
+    num_gaussians: Array | None = None
     camera_space_normals: bool = False
     depth_normals: bool = False
     raw_depth: bool = False
@@ -66,7 +69,8 @@ class Rendered(NamedTuple):
     Attributes:
         image: Color channels, followed by the depth if it is rendered, ``(..., C, H, W, D)``.
         alpha: Alpha, ``(..., C, H, W, 1)``.
-        radii: ``int32`` radii of the projected Gaussians, ``(..., C, N, 2)``.
+        radii: ``int32`` radii of the projected Gaussians, ``(..., C, N, 2)``, or ``None`` if
+            ``StepOptions.num_gaussians`` made that possible.
         required: Number of (tile, Gaussian) pairs, ``()``.
         overflow: Whether pairs were dropped, ``()``.
         extras: Rendered extra channels.
@@ -83,7 +87,7 @@ class Rendered(NamedTuple):
 
     image: Array
     alpha: Array
-    radii: Array
+    radii: Array | None
     required: Array
     overflow: Array
     extras: Array | None = None

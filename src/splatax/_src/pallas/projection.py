@@ -21,7 +21,7 @@ from ._projection_3dgs_fwd import _proj_3dgs_fwd_pallas
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23),
+    nondiff_argnums=(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25),
 )
 @vary_outputs
 def _proj_3dgs_pallas_op(
@@ -32,6 +32,7 @@ def _proj_3dgs_pallas_op(
     vm_f,
     k_f,
     op_f,
+    num_gaussians,
     B: int,
     C: int,
     N: int,
@@ -49,6 +50,7 @@ def _proj_3dgs_pallas_op(
     visible_only: bool,
     defer_activation_bwd: bool,
     tile_count_spec: tuple[int, int, int, bool] | None,
+    words_only: bool,
 ):
     del compute_cam_grad, visible_only
     return _proj_3dgs_fwd_pallas(
@@ -72,8 +74,10 @@ def _proj_3dgs_pallas_op(
         calc_comp=calc_comp,
         has_opa=has_opa,
         is_ortho=is_ortho,
+        visible_only=words_only,
         fuse_activations=defer_activation_bwd,
         tile_count_spec=tile_count_spec,
+        num_gaussians=num_gaussians if words_only else None,
     )
 
 
@@ -85,6 +89,7 @@ def _proj_3dgs_pallas_fwd(
     vm_f,
     k_f,
     op_f,
+    num_gaussians,
     B,
     C,
     N,
@@ -102,6 +107,7 @@ def _proj_3dgs_pallas_fwd(
     visible_only,
     defer_activation_bwd,
     tile_count_spec,
+    words_only,
 ):
     del compute_cam_grad
     m_f, q_f, s_f, cov_f, vm_f, k_f, op_f = (
@@ -137,9 +143,11 @@ def _proj_3dgs_pallas_fwd(
         visible_only=visible_only,
         fuse_activations=defer_activation_bwd,
         tile_count_spec=tile_count_spec,
+        num_gaussians=num_gaussians.value if words_only else None,
     )
     rad, _m2d, _dep, con, cmp_ = out[:5]
-    return out, (m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, con, cmp_)
+    words = out[6] if words_only else None
+    return out, (m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, con, cmp_, words)
 
 
 def _proj_3dgs_pallas_bwd(
@@ -160,11 +168,12 @@ def _proj_3dgs_pallas_bwd(
     visible_only,
     defer_activation_bwd,
     tile_count_spec,
+    words_only,
     res,
     cotangents,
 ):
-    del near_plane, far_plane, radius_clip, has_opa, tile_count_spec
-    m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, con, cmp_ = res
+    del near_plane, far_plane, radius_clip, has_opa, tile_count_spec, words_only
+    m_f, q_f, s_f, cov_f, vm_f, k_f, op_f, rad, con, cmp_, words = res
     _, v_m2d, v_dep, v_con, v_cmp = cotangents[:5]
     hm2d, vm2d_a = _unpack_cot_f32(v_m2d)
     hdep, vdep_a = _unpack_cot_f32(v_dep)
@@ -210,6 +219,7 @@ def _proj_3dgs_pallas_bwd(
         visible_only=visible_only,
         fuse_activations=defer_activation_bwd,
         opa_1d=op_f if fuse_comp_opa else None,
+        vis_words_1d=words,
     )
     if fuse_comp_opa:
         gm, gq, gs, gcov, gvm, g_op = bwd_out
@@ -223,6 +233,7 @@ def _proj_3dgs_pallas_bwd(
         gvm if compute_cam_grad else jnp.broadcast_to(jnp.float32(0.0), vm_f.shape),
         jnp.broadcast_to(jnp.float32(0.0), k_f.shape),
         g_op,
+        None,
     )
 
 
@@ -251,6 +262,7 @@ def fully_fused_projection_pallas(
     visible_only: bool = False,
     defer_activation_bwd: bool = False,
     tile_count_spec: tuple[int, int, int, bool] | None = None,
+    num_gaussians: Array | None = None,
 ):
     """Pallas Mosaic GPU fused 3DGS projection matching fully_fused_projection_cute.
 
@@ -267,6 +279,11 @@ def fully_fused_projection_pallas(
     appends ``tile_counts`` (``int32``, shape ``(*batch_shape, C, N)``) to the returned tuple,
     followed by visibility words (``int32``, shape ``(*batch_shape, C, ceil(N / 32))``): bit
     ``j`` of word ``w`` is set when both radii of Gaussian ``32 * w + j`` are positive.
+
+    ``num_gaussians``, for ``visible_only`` with one camera and ``tile_count_spec``, leaves out the
+    radii (``None``) and the rows of the padding. Only the visibility words then tell which rows
+    are visible: where a word is 0, the other outputs, also the tile counts, are not written. A
+    further output has words in the same layout for the Gaussians with a tile count above 0.
     """
     batch_shape = means.shape[:-2]
     B = int(math.prod(batch_shape)) if batch_shape else 1
@@ -344,6 +361,7 @@ def fully_fused_projection_pallas(
         vm_f,
         k_f,
         op_f,
+        jnp.asarray(N if num_gaussians is None else num_gaussians, jnp.int32).reshape(1),
         B,
         C,
         N,
@@ -361,21 +379,21 @@ def fully_fused_projection_pallas(
         visible_only,
         defer_activation_bwd,
         tile_count_spec,
+        num_gaussians is not None,
     )
     rad, m2d, dep, con, cmp_ = op_out[:5]
     dense_out = (
-        rad.reshape(*out_prefix, 2),
+        None if num_gaussians is not None else rad.reshape(*out_prefix, 2),
         m2d.reshape(*out_prefix, 2),
         dep.reshape(*out_prefix),
         con.reshape(*out_prefix, 3),
         cmp_.reshape(*out_prefix) if calc_compensations or defer_activation_bwd else None,
     )
     if tile_count_spec is not None:
-        # (..., tile counts, visibility words): see ``_proj_3dgs_fwd_pallas``.
         return (
             *dense_out,
             op_out[5].reshape(*out_prefix),
-            op_out[6].reshape(*out_prefix[:-1], cdiv(N, 32)),
+            *(words.reshape(*out_prefix[:-1], cdiv(N, 32)) for words in op_out[6:]),
         )
     return dense_out
 
@@ -386,7 +404,7 @@ def _projection_adam_pallas(
     exp_avg_sqs: dict[str, Array],
     viewmats: Array,
     Ks: Array,
-    radii: Array,
+    radii: Array | None,
     conics: Array,
     g_means2d: Array,
     g_conics: Array,
@@ -422,7 +440,7 @@ def _projection_adam_pallas(
         dummy,
         viewmats.astype(jnp.float32).reshape(-1),
         Ks.astype(jnp.float32).reshape(-1),
-        radii.reshape(-1),
+        None if radii is None else radii.reshape(-1),
         conics.reshape(-1),
         dummy,
         g_means2d.reshape(-1),

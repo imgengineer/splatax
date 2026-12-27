@@ -64,10 +64,20 @@ def _proj_3dgs_fwd_pallas(
     visible_only: bool = False,
     fuse_activations: bool = False,
     tile_count_spec: tuple[int, int, int, bool] | None = None,
+    num_gaussians: Array | None = None,
 ):
+    """Project the Gaussians to each camera. See ``fully_fused_projection_pallas``.
+
+    With ``num_gaussians``, for one camera of a training, only the visibility words tell which
+    Gaussians are visible. The rows from ``num_gaussians`` on are not read, the other outputs of 32
+    rows without a visible one are not written, the radii are left out, and a word for each 32 rows
+    is added to the outputs that tells which of them touch a tile.
+    """
     n_total = B * C * N
     block = 128
     has_tc = bool(has_opa and tile_count_spec is not None)
+    words_only = num_gaussians is not None
+    assert not words_only or (visible_only and has_tc and B * C == 1)
     # The tile-count (trainer) mode also writes one visibility word per 32 rows of each camera:
     # bit j of word w is ``radii[32 * w + j] > 0`` (both axes), so the backward zero fill,
     # projection pullback and Adam tail read 4 bytes per 32 rows instead of 8 bytes per row.
@@ -76,14 +86,14 @@ def _proj_3dgs_fwd_pallas(
         from ._isect_accutile import _mlir_accutile_count_3dgs
 
     def kernel(*k_args):
-        m_ref, q_ref, s_ref, cov_ref, vm_ref, k_ref, op_ref = k_args[:7]
-        out_refs = k_args[7:]
+        m_ref, q_ref, s_ref, cov_ref, vm_ref, k_ref, op_ref, num_ref = k_args[:8]
+        out_refs = k_args[8:]
         bc_arg = mgpu_program_id(0)
         nb_arg = mgpu_program_id(1)
 
         @plgpu.inline_mgpu(
             arg_types=(
-                *((_REF_RO,) * 7),
+                *((_REF_RO,) * 8),
                 *((_REF_WO,) * len(out_refs)),
                 plgpu.Layout.WG_SPLAT,
                 plgpu.Layout.WG_SPLAT,
@@ -92,8 +102,8 @@ def _proj_3dgs_fwd_pallas(
         )
         def _run_fwd(ctx, *ir_args):
             del ctx
-            m_ir, q_ir, s_ir, cov_ir, vm_ir, k_ir, op_ir = ir_args[:7]
-            o_irs = ir_args[7:-2]
+            m_ir, q_ir, s_ir, cov_ir, vm_ir, k_ir, op_ir, num_ir = ir_args[:8]
+            o_irs = ir_args[8:-2]
             bc_fa, nb_fa = ir_args[-2], ir_args[-1]
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
@@ -122,6 +132,51 @@ def _proj_3dgs_fwd_pallas(
 
                 idx_i32 = arith.addi(arith.muli(bc, arith.constant(i32, N)), n_i32)
                 idx_i = arith.index_cast(idx_ty, idx_i32)
+
+                if has_tc:
+                    c31_i32 = arith.constant(i32, 31)
+                    w_row0 = arith.andi(n_i32, arith.constant(i32, ~31))
+                    if N % 32 == 0:
+                        member = arith.constant(i32, -1)
+                    else:
+                        n_valid = arith.subi(arith.constant(i32, N), w_row0)
+                        full_w = arith.cmpi(
+                            arith.CmpIPredicate.sge, n_valid, arith.constant(i32, 32)
+                        )
+                        sh_v = arith.select(full_w, c0_i32, n_valid)
+                        member = arith.select(
+                            full_w,
+                            arith.constant(i32, -1),
+                            arith.subi(
+                                arith.shli(arith.constant(i32, 1), sh_v),
+                                arith.constant(i32, 1),
+                            ),
+                        )
+
+                    def store_word(word: ir.Value, ref: ir.Value) -> None:
+                        """Store the word of these 32 rows."""
+                        if_l0 = scf.IfOp(
+                            arith.cmpi(arith.CmpIPredicate.eq, arith.andi(tid_i32, c31_i32), c0_i32)
+                        )
+                        with ir.InsertionPoint(if_l0.then_block):
+                            w_idx = arith.addi(
+                                arith.muli(bc, arith.constant(i32, n_vis_words)),
+                                arith.shrui(w_row0, arith.constant(i32, 5)),
+                            )
+                            memref_d.store(word, ref, [arith.index_cast(idx_ty, w_idx)])
+                            scf.yield_([])
+
+                if words_only:
+                    num = memref_d.load(num_ir, [arith.constant(idx_ty, 0)])
+                    if_used = scf.IfOp(
+                        arith.cmpi(arith.CmpIPredicate.slt, w_row0, num), has_else=True
+                    )
+                    with ir.InsertionPoint(if_used.else_block):
+                        store_word(c0_i32, o_irs[6])
+                        store_word(c0_i32, o_irs[7])
+                        scf.yield_([])
+                    in_stack.enter_context(ir.InsertionPoint(if_used.then_block))
+                    in_stack.callback(scf.yield_, [])
 
                 b_idx = arith.divui(bc, arith.constant(i32, C))
                 bn_i32 = arith.addi(arith.muli(b_idx, arith.constant(i32, N)), n_i32)
@@ -525,15 +580,16 @@ def _proj_3dgs_fwd_pallas(
 
                 rv = list(if_v0.results)
                 v_ok = rv[0]
-                if has_tc:
-                    rad_o, m2d_o, dep_o, con_o, cmp_o, cnt_o, bits_o = o_irs
-                else:
-                    rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs
+                rad_o, m2d_o, dep_o, con_o, cmp_o = o_irs[:5]
                 idx2 = arith.muli(idx_i, c2_idx)
                 idx3 = arith.muli(idx_i, c3_idx)
-                memref_d.store(arith.select(v_ok, rv[1], c0_i32), rad_o, [idx2])
-                memref_d.store(arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(idx2, c1_idx)])
+                if not words_only:
+                    memref_d.store(arith.select(v_ok, rv[1], c0_i32), rad_o, [idx2])
+                    memref_d.store(
+                        arith.select(v_ok, rv[2], c0_i32), rad_o, [arith.addi(idx2, c1_idx)]
+                    )
                 if has_tc:
+                    cnt_o, bits_o, *tile_bits_o = o_irs[5:]
                     # Same test the consumers applied to the stored radii. Every lane with
                     # n < N reaches this point (rows are warp-aligned: block % 32 == 0).
                     bit_v = arith.andi(
@@ -543,41 +599,22 @@ def _proj_3dgs_fwd_pallas(
                             arith.cmpi(arith.CmpIPredicate.sgt, rv[2], c0_i32),
                         ),
                     )
-                    c31_i32 = arith.constant(i32, 31)
-                    w_row0 = arith.andi(n_i32, arith.constant(i32, ~31))
-                    if N % 32 == 0:
-                        member = arith.constant(i32, -1)
-                    else:
-                        n_valid = arith.subi(arith.constant(i32, N), w_row0)
-                        full_w = arith.cmpi(
-                            arith.CmpIPredicate.sge, n_valid, arith.constant(i32, 32)
-                        )
-                        sh_v = arith.select(full_w, c0_i32, n_valid)
-                        member = arith.select(
-                            full_w,
-                            arith.constant(i32, -1),
-                            arith.subi(
-                                arith.shli(arith.constant(i32, 1), sh_v),
-                                arith.constant(i32, 1),
-                            ),
-                        )
                     word = _ptx_vote_ballot_masked(bit_v, member)
-                    if_l0 = scf.IfOp(
-                        arith.cmpi(arith.CmpIPredicate.eq, arith.andi(tid_i32, c31_i32), c0_i32)
-                    )
-                    with ir.InsertionPoint(if_l0.then_block):
-                        w_idx = arith.addi(
-                            arith.muli(bc, arith.constant(i32, n_vis_words)),
-                            arith.shrui(w_row0, arith.constant(i32, 5)),
-                        )
-                        memref_d.store(word, bits_o, [arith.index_cast(idx_ty, w_idx)])
-                        scf.yield_([])
+                    store_word(word, bits_o)
                 if visible_only:
-                    # Radii (and fused tile counts) are always initialized, including culled rows.
-                    if_vis = scf.IfOp(v_ok, has_else=has_tc)
+                    if words_only:
+                        # Writing the other rows of a word as well fills the sectors of the memory.
+                        any_visible = arith.cmpi(arith.CmpIPredicate.ne, word, c0_i32)
+                        if_vis = scf.IfOp(any_visible, has_else=True)
+                    else:
+                        # Radii (and fused tile counts) are always initialized, including culled rows.
+                        if_vis = scf.IfOp(v_ok, has_else=has_tc)
                     if has_tc:
                         with ir.InsertionPoint(if_vis.else_block):
-                            memref_d.store(c0_i32, cnt_o, [idx_i])
+                            if words_only:
+                                store_word(c0_i32, tile_bits_o[0])
+                            else:
+                                memref_d.store(c0_i32, cnt_o, [idx_i])
                             scf.yield_([])
                     in_stack.enter_context(ir.InsertionPoint(if_vis.then_block))
                     in_stack.callback(scf.yield_, [])
@@ -601,7 +638,7 @@ def _proj_3dgs_fwd_pallas(
                         arith.cmpi(arith.CmpIPredicate.sgt, rv[1], c0_i32),
                         arith.cmpi(arith.CmpIPredicate.sgt, rv[2], c0_i32),
                     )
-                    tc_vis = tc_rad_pos if visible_only else arith.andi(v_ok, tc_rad_pos)
+                    tc_vis = arith.andi(v_ok, tc_rad_pos)
                     if_tc = scf.IfOp(tc_vis, [i32], has_else=True)
                     with ir.InsertionPoint(if_tc.then_block):
                         tc_opa = (
@@ -628,6 +665,9 @@ def _proj_3dgs_fwd_pallas(
                     with ir.InsertionPoint(if_tc.else_block):
                         scf.yield_([c0_i32])
                     memref_d.store(if_tc.results[0], cnt_o, [idx_i])
+                    if words_only:
+                        has_tiles = arith.cmpi(arith.CmpIPredicate.ne, if_tc.results[0], c0_i32)
+                        store_word(_ptx_vote_ballot_masked(has_tiles, member), tile_bits_o[0])
 
         _run_fwd(
             m_ref,
@@ -637,13 +677,14 @@ def _proj_3dgs_fwd_pallas(
             vm_ref,
             k_ref,
             op_ref,
+            num_ref,
             *out_refs,
             bc_arg,
             nb_arg,
         )
 
     out_shape = (
-        jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
+        jax.ShapeDtypeStruct((1 if words_only else n_total * 2,), jnp.int32),
         jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
         jax.ShapeDtypeStruct((n_total,), jnp.float32),
         jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
@@ -653,7 +694,7 @@ def _proj_3dgs_fwd_pallas(
         out_shape = (
             *out_shape,
             jax.ShapeDtypeStruct((n_total,), jnp.int32),
-            jax.ShapeDtypeStruct((B * C * n_vis_words,), jnp.int32),
+            *(jax.ShapeDtypeStruct((B * C * n_vis_words,), jnp.int32),) * (2 if words_only else 1),
         )
 
     return mgpu_call(
@@ -663,4 +704,7 @@ def _proj_3dgs_fwd_pallas(
         num_threads=1,
         pdl_wait=True,
         pdl_launch=True,
-    )(means_1d, quats_1d, scales_1d, covars_1d, vm_1d, k_1d, opa_1d)
+    )(
+        *(means_1d, quats_1d, scales_1d, covars_1d, vm_1d, k_1d, opa_1d),
+        jnp.asarray(N if num_gaussians is None else num_gaussians, jnp.int32).reshape(1),
+    )

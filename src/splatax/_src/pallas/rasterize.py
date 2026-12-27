@@ -477,7 +477,7 @@ def rasterize_3dgs_pallas(
     layout returned by ``isect_tiles_pallas(..., return_det_perm=True)`` for these
     ``flatten_ids``, saves building it here. ``vis_words`` (one bit per row of ``radii``, as
     returned by the projection with a tile-count spec) lets the backward zero fill skip
-    reading ``radii``.
+    reading ``radii``, which can be ``None`` then.
     """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
@@ -594,25 +594,23 @@ def rasterize_3dgs_pallas(
         and M > 0
         and M * aos_stride_req * 4 <= l2_radii_max
     )
-    has_zero_radii = bool(
-        skip_invisible_zero
-        and (not deterministic)
-        and radii is not None
-        and M >= 65_536
-        and int(radii.size) == 2 * M
-    )
     # The zero fill reads one visibility word per 32 rows when the words follow the flat row
     # order: one camera, or whole words per camera.
-    zero_words = bool(
-        has_zero_radii
-        and (not has_radii)
-        and vis_words is not None
+    has_words = (
+        vis_words is not None
         and vis_words.ndim >= 1
         and (
             int(vis_words.size) * 32 == M
             or int(vis_words.size) == int(vis_words.shape[-1]) == -(-M // 32)
         )
     )
+    has_zero_radii = bool(
+        skip_invisible_zero
+        and (not deterministic)
+        and M >= 65_536
+        and (has_words if radii is None else int(radii.size) == 2 * M)
+    )
+    zero_words = has_zero_radii and (not has_radii) and has_words
     if zero_words:
         assert vis_words is not None
         rad_arg = vis_words.astype(jnp.int32).reshape(-1)
