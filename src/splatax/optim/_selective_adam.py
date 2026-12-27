@@ -13,10 +13,10 @@ import jax.numpy as jnp
 import optax
 from jax import Array
 
-from .._src.numerics import _f32_to_bf16_sr
+from .._src.numerics import _f32_to_bf16_sr, pack_moments, unpack_moments
 
 #: Storage of the moments, see :func:`selective_adam`.
-MomentStorage = Literal["float32", "bfloat16", "bfloat16_row", "rmsprop_row"]
+MomentStorage = Literal["float32", "bfloat16", "packed", "bfloat16_row", "rmsprop_row"]
 
 
 class SelectiveAdamState(NamedTuple):
@@ -39,8 +39,11 @@ def moment_specs(
     """Shapes and types of the first and second moments of ``param``."""
     shape, dtype = param.shape, param.dtype
     m_dtype = jnp.bfloat16 if storage in ("bfloat16", "bfloat16_row") else dtype
+    empty = (shape[0], 0) + (1,) * (len(shape) - 2)
+    if storage == "packed":  # The second array holds both moments.
+        return jax.ShapeDtypeStruct(empty, dtype), jax.ShapeDtypeStruct(shape, jnp.uint16)
     if storage in ("bfloat16_row", "rmsprop_row") and math.prod(shape[1:]) > 1:
-        m_shape = (shape[0], 0) + (1,) * (len(shape) - 2) if storage == "rmsprop_row" else shape
+        m_shape = empty if storage == "rmsprop_row" else shape
         v_shape = (shape[0],) + (1,) * (len(shape) - 1)
         return jax.ShapeDtypeStruct(m_shape, m_dtype), jax.ShapeDtypeStruct(v_shape, dtype)
     return jax.ShapeDtypeStruct(shape, m_dtype), jax.ShapeDtypeStruct(shape, m_dtype)
@@ -67,10 +70,12 @@ def selective_adam(
         b2: Decay of the second moments.
         eps: Added to the square root of the second moments.
         moments: Storage of the moments. ``"bfloat16"`` halves the memory, with stochastically
-            rounded second moments. ``"bfloat16_row"`` stores ``bfloat16`` first moments and one
-            ``float32`` second moment per Gaussian, ``"rmsprop_row"`` only the latter. They are
-            meant for the higher spherical harmonics coefficients, which :func:`optax.partition`
-            can give an optimizer of their own.
+            rounded second moments. ``"packed"`` halves it again: ``exp_avg_sq`` holds both moments
+            as one ``uint16``, also stochastically rounded. It is meant for small learning rates and
+            for gradients of about ``1e-12`` to ``1e-3``. ``"bfloat16_row"`` stores ``bfloat16``
+            first moments and one ``float32`` second moment per Gaussian, ``"rmsprop_row"`` only the
+            latter. The last three are meant for the higher spherical harmonics coefficients, which
+            :func:`optax.partition` can give an optimizer of their own.
     """
 
     def init_fn(params):
@@ -85,10 +90,14 @@ def selective_adam(
         lr = rate(step) if callable(rate) else rate
         if v.shape != g.shape:
             return _selective_adam_row_v_jax(jnp.zeros_like(g), g, m, v, mask, lr, b1, b2, eps)
-        m_new = b1 * m.astype(g.dtype) + (1.0 - b1) * g
-        v_new = b2 * v.astype(g.dtype) + (1.0 - b2) * (g * g)
+        is_packed = v.dtype == jnp.uint16
+        m_old, v_old = unpack_moments(v) if is_packed else (m, v)
+        m_new = b1 * m_old.astype(g.dtype) + (1.0 - b1) * g
+        v_new = b2 * v_old.astype(g.dtype) + (1.0 - b2) * (g * g)
         update = -lr * m_new / (jnp.sqrt(v_new) + eps)
-        if v.dtype == jnp.bfloat16 and g.dtype != jnp.bfloat16:
+        if is_packed:
+            m_new, v_new = m, pack_moments(*(x.astype(jnp.float32) for x in (m_new, v_new)), step)
+        elif v.dtype == jnp.bfloat16 and g.dtype != jnp.bfloat16:
             m_new, v_new = m_new.astype(m.dtype), _f32_to_bf16_sr(v_new, step)
         if mask is None:
             return update, m_new, v_new

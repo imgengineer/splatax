@@ -89,11 +89,12 @@ class TrainConfig:
         sh0_lr: Learning rate of the SH coefficients of degree 0.
         shN_lr: Learning rate of the SH coefficients of higher degrees, ``shN``.
         storage: Types of the arrays between two steps. The steps compute with float32.
-            ``"compact"`` keeps ``shN`` as float16 and the Adam moments as bfloat16. Values that
-            change little in a step are rounded up or down at random, so that they do not stop.
-            ``"float32"`` rounds nothing and takes 1.9 times the memory for degree 3. The other two
-            are more compact: ``"compact_row"`` has one second moment of ``shN`` per Gaussian, and
-            ``"rmsprop_row"`` no first moments of ``shN`` in addition.
+            ``"compact"`` keeps ``shN`` as float16 with both Adam moments together in 16 bits, and
+            the other moments as bfloat16. Values that change little in a step are rounded up or
+            down at random, so that they do not stop. ``"float32"`` rounds nothing and takes 2.4
+            times the memory for degree 3. ``"compact_row"`` has one second moment of ``shN`` per
+            Gaussian, for ``shn_active_ratio``, and ``"rmsprop_row"`` no first moments of ``shN`` in
+            addition, which takes the least memory.
         shN_update_every: Number of steps after which the GPU back ends update ``shN``, from 1 to
             32. They then apply the updates of all these steps in one pass over the memory, which
             is much faster. The images in between show coefficients that are up to this number of

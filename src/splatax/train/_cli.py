@@ -156,8 +156,9 @@ def main(argv: list[str] | None = None) -> None:
         default="compact",
         help=(
             "Types of the parameters and Adam moments between two steps: compact (higher-order SH "
-            "as float16, moments as bfloat16), float32, compact_row (one second moment of the "
-            "higher-order SH per Gaussian), or rmsprop_row (no first moments of them in addition) "
+            "as float16 with both moments in 16 bits, other moments as bfloat16), float32, "
+            "compact_row (one second moment of the higher-order SH per Gaussian), or rmsprop_row "
+            "(no first moments of them in addition) "
             "(default: compact)."
         ),
     )

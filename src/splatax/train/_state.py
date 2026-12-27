@@ -60,7 +60,8 @@ class TrainState(struct.PyTreeNode):
         num_gaussians: Number of Gaussians.
         params: Trained parameters, padded, in the types of ``TrainConfig.storage``.
         exp_avg: First moments of Adam, padded.
-        exp_avg_sq: Second moments of Adam, padded.
+        exp_avg_sq: Second moments of Adam, padded. With the storage ``"compact"``, those of ``shN``
+            are codes for both moments, and ``exp_avg`` has none for it.
         pending: Gradients of the last steps that are missing in ``shN`` and its moments, see
             ``TrainConfig.shN_update_every``. :attr:`gaussians` includes them.
         stats: Statistics of :class:`~splatax.densify.DefaultStrategy`, padded. Arrays that are not
@@ -357,6 +358,7 @@ def stored_shapes(params: Gaussians, storage: Storage) -> tuple[Gaussians, Gauss
     """Shapes and types of the parameters and of their first and second moments."""
     others: MomentStorage = "float32" if storage == "float32" else "bfloat16"
     of_shN: dict[Storage, MomentStorage] = {
+        "compact": "packed",
         "compact_row": "bfloat16_row",
         "rmsprop_row": "rmsprop_row",
     }

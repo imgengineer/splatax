@@ -315,7 +315,7 @@
 - ``train_step`` 会接管旧状态的数组。需要保留较早的状态时，请保存 ``state.gaussians`` 或检查点。
 - ``TrainConfig`` 默认把高斯数量向上取整到容量桶；``splatax-train`` 从 v0.1.10 起就是如此。
 - 高阶球谐系数每 10 步更新一次，一次完成这些步的全部更新。``TrainConfig(shN_update_every=1)`` 改为每一步更新。
-- 这些系数存为 float16，全部 Adam 动量存为 bfloat16。``TrainConfig(storage="float32")`` 保持原来的类型，``load_checkpoint`` 会转换检查点中的数组。``--shN-moment-dtype`` 改为 ``--storage``：原来的 ``bfloat16`` 对应 ``compact``，``bfloat16_row`` 对应 ``compact_row``，``rmsprop_row`` 名称不变。
+- 这些系数存为 float16，它们的两个 Adam 动量合用 16 位，其余动量存为 bfloat16。``TrainConfig(storage="float32")`` 保持原来的类型，``load_checkpoint`` 会转换检查点中的数组。``--shN-moment-dtype`` 改为 ``--storage``：原来的 ``bfloat16`` 对应 ``compact``，``bfloat16_row`` 对应 ``compact_row``，``rmsprop_row`` 名称不变。
 - 训练不再计算位置与相机经由球谐视线方向的那部分梯度。对 ``render`` 使用 ``jax.grad`` 仍包含这一部分。
 - 解码后的训练图像不超过 4 GiB 时留在主机内存中。``cache_images=False`` 像以前一样在每次使用时重新解码。
 - v0.1 不能读取 v0.2 的检查点，反过来可以。

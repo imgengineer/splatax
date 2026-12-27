@@ -36,7 +36,7 @@ def test_trainer_multistep_sh_ramp_and_sh0():
     _assert_training_close(results["jax"], results["pallas"])
     # Steps 0..2 reach active_sh_degree=2 -> bands 3,4 (shN[:, 8:]) must stay untouched zeros
     for _, arrays in results.values():
-        for name in ("params.shN", "exp_avg.shN", "exp_avg_sq.shN"):
+        for name in ("params.shN", "exp_avg_sq.shN"):
             assert not np.any(arrays[name][:, 8:]) and np.any(arrays[name][:, :8]), name
 
     # Continue full ramp through active degree 3 and 4 for cute vs pallas

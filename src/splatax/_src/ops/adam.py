@@ -11,7 +11,13 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from ..numerics import _f32_to_bf16_sr, _f32_to_f16_sr, safe_normalize
+from ..numerics import (
+    _f32_to_bf16_sr,
+    _f32_to_f16_sr,
+    pack_moments,
+    safe_normalize,
+    unpack_moments,
+)
 from ..pure_jax.sh import _eval_sh_bases
 
 
@@ -69,7 +75,8 @@ def merged_sh_adam(
     Args:
         shN: Coefficients ``(N, B, 3)``, as float32 or float16.
         exp_avg: First moments, or an empty array for updates without them.
-        exp_avg_sq: Second moments of the coefficients, or one for each Gaussian ``(N, 1, 1)``.
+        exp_avg_sq: Second moments of the coefficients, or one for each Gaussian ``(N, 1, 1)``. An
+            array of uint16 holds both moments, see :func:`splatax._src.numerics.pack_moments`.
         means: Positions ``(N, 3)``. The gradients use the present ones for all steps.
         color_grads: Gradients of the colors for each step and camera ``(K, C, N, 3)``, as bfloat16.
         visible: Bits of the Gaussians that each camera sees, ``(K, C, ceil(N / 32))`` as int32. A
@@ -79,8 +86,9 @@ def merged_sh_adam(
             highest one stay as they are, together with their moments.
         rates: Learning rate of each step ``(K,)``.
         count: Number of steps to apply. The arrays above can hold more.
-        rounding_seed: Seed of the stochastic rounding of float16 coefficients and bfloat16 second
-            moments. The updates themselves are computed in float32, and rounded once.
+        rounding_seed: Seed of the stochastic rounding of float16 coefficients, bfloat16 second
+            moments and packed moments. The updates themselves are computed in float32, and rounded
+            once.
         threshold: Gaussians whose second moment does not exceed this only update that.
         b1: Decay of the first moments.
         b2: Decay of the second moments.
@@ -93,7 +101,9 @@ def merged_sh_adam(
     band_degrees = jnp.asarray([math.isqrt(j) for j in range(1, bands + 1)])[:, None]
     is_counted = jnp.arange(degrees.shape[0]) < count
     is_used = band_degrees <= jnp.max(jnp.where(is_counted, degrees, 0))
-    has_m, has_row_v = exp_avg.size > 0, exp_avg_sq.size != shN.size
+    is_packed = exp_avg_sq.dtype == jnp.uint16
+    m, v = unpack_moments(exp_avg_sq) if is_packed else (exp_avg, exp_avg_sq)
+    has_m, has_row_v = m.size > 0, v.size != shN.size
     bits = jnp.unpackbits(
         jax.lax.bitcast_convert_type(visible, jnp.uint8).reshape(*visible.shape[:2], -1),
         axis=-1,
@@ -121,7 +131,7 @@ def merged_sh_adam(
         p, m, v = (jnp.where(is_visible, x, y) for x, y in zip((p, m, v), old, strict=True))
         return p, m, v
 
-    first = tuple(x.astype(jnp.float32) for x in (shN, exp_avg, exp_avg_sq))
+    first = tuple(x.astype(jnp.float32) for x in (shN, m, v))
     p, m, v = (
         jnp.where(is_used, x, y) if x.shape == shN.shape else x
         for x, y in zip(jax.lax.fori_loop(0, count, update, first), first, strict=True)
@@ -131,6 +141,10 @@ def merged_sh_adam(
         p, m = (jnp.where(is_kept, x, y) for x, y in zip((p, m), first[:2], strict=True))
     if shN.dtype == jnp.float16:
         p = _f32_to_f16_sr(p, rounding_seed)
+    if is_packed:
+        is_seen = jnp.any(bits & is_counted[:, None, None], axis=(0, 1))[:, None, None]
+        packed = pack_moments(m, v, rounding_seed)
+        return p, exp_avg, jnp.where(is_seen & is_used, packed, exp_avg_sq)
     if exp_avg_sq.dtype == jnp.bfloat16:
         v = _f32_to_bf16_sr(v, rounding_seed)
     return p, m.astype(exp_avg.dtype), v

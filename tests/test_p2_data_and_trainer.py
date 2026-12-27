@@ -26,6 +26,7 @@ from PIL import Image
 from _training import record_compiled_steps, run_steps, small_scene, state_arrays
 from splatax import Cameras, Gaussians, render
 from splatax._src.constants import SH_C0
+from splatax._src.numerics import unpack_moments
 from splatax.data import (
     ColmapCamera,
     ColmapDataset,
@@ -809,8 +810,14 @@ def test_checkpoint_restores_every_array(tmp_path: Path, storage):
 
 
 @pytest.mark.parametrize("after", ["float32", "compact", "compact_row", "rmsprop_row"])
-@pytest.mark.parametrize("before", ["float32", "compact_row", "rmsprop_row"])
+@pytest.mark.parametrize("before", ["float32", "compact", "compact_row", "rmsprop_row"])
 def test_checkpoint_converts_the_storage(tmp_path: Path, before, after):
+    def moments_of_shN(arrays):
+        m, v = (arrays.pop(f"{x}.shN") for x in ("exp_avg", "exp_avg_sq"))
+        if v.dtype == np.uint16:
+            m, v = unpack_moments(v)
+        return np.asarray(m, np.float32), np.asarray(v, np.float32)
+
     gaussians, batch = small_scene(12)
     # Two steps with degree 0, two with degree 1, and none with degree 2.
     config = TrainConfig(sh_degree=2, sh_degree_interval=2, storage=before)
@@ -821,9 +828,7 @@ def test_checkpoint_converts_the_storage(tmp_path: Path, before, after):
     assert {x.dtype for x in jax.tree.leaves(resumed.gaussians)} == {np.dtype("float32")}
     types = {name: x.dtype for name, x in state_arrays(other).items()}
     assert {name: x.dtype for name, x in arrays[1].items()} == types
-    old, new = (
-        [a.pop(f"{x}.shN").astype(np.float32) for x in ("exp_avg", "exp_avg_sq")] for a in arrays
-    )
+    old, new = map(moments_of_shN, arrays)
     for name, x in arrays[1].items():
         # A bfloat16 has 8 bits.
         want = arrays[0][name].astype(np.float32)
@@ -833,12 +838,16 @@ def test_checkpoint_converts_the_storage(tmp_path: Path, before, after):
     elif before == "rmsprop_row":
         assert new[0].shape == gaussians.shN.shape and not np.any(new[0])
     else:
-        np.testing.assert_allclose(new[0], old[0], rtol=4e-3)
+        # The codes of "compact" have 4 steps for each octave.
+        rtol, atol = (0.3, 0.01) if after == "compact" != before else (4e-3, 0.0)
+        atol *= np.sqrt(old[1]).max()
+        np.testing.assert_allclose(new[0], old[0], rtol=rtol, atol=atol)
     want = old[1]
-    if after.endswith("_row") and before == "float32":
+    if after.endswith("_row") and before in ("float32", "compact"):
         assert np.any(want[:, :3]) and not np.any(want[:, 3:])
         want = want[:, :3].mean(axis=(1, 2), keepdims=True)
-    np.testing.assert_allclose(new[1], np.broadcast_to(want, new[1].shape), rtol=4e-3)
+    rtol = 0.07 if after == "compact" != before else 4e-3
+    np.testing.assert_allclose(new[1], np.broadcast_to(want, new[1].shape), rtol=rtol)
     _, metrics = train_step(resumed, batch)
     assert jnp.isfinite(metrics.loss)
 

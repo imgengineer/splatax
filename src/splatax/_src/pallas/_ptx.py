@@ -16,6 +16,8 @@ from jaxlib.mlir.dialects import (
     memref as memref_d,
 )
 
+from ..numerics import RATIO_CODE, V_CODE, CodeFormat
+
 _inline_ptx = mgpu.utils.inline_ptx
 
 
@@ -560,6 +562,19 @@ def _bf16_in_upper_half(x: ir.Value, random: ir.Value | None) -> ir.Value:
     return arith.select(is_safe, arith.addi(bits, added), bits)
 
 
+def _as_f16(x: ir.Value, random: ir.Value | None) -> ir.Value:
+    """``x``, or with random bits one of its two neighbors among the float16, as float32."""
+    if random is None:
+        return x
+    i32 = ir.IntegerType.get_signless(32)
+    bits = arith.bitcast(i32, x)
+    magnitude = arith.andi(bits, arith.constant(i32, 0x7FFFFFFF))
+    is_safe = arith.cmpi(arith.CmpIPredicate.ult, magnitude, arith.constant(i32, 0x477FE000))
+    bits = arith.addi(bits, arith.shrui(random, arith.constant(i32, 19)))
+    cut = arith.bitcast(x.type, arith.andi(bits, arith.constant(i32, -0x2000)))
+    return arith.select(is_safe, cut, x)
+
+
 def _store_f32(x: ir.Value, ref: ir.Value, index: ir.Value, seed: ir.Value | None = None) -> None:
     """Store float32 to global memory in the type of ``ref``: float32, bfloat16 or float16.
 
@@ -577,19 +592,126 @@ def _store_f32(x: ir.Value, ref: ir.Value, index: ir.Value, seed: ir.Value | Non
         value = _bf16_in_upper_half(x, random)
         asm, kinds = "{ .reg .b32 h; shr.u32 h, $1, 16; st.global.u16 [$0], h; }", "l,r"
     else:
-        value = x
-        if random is not None:
-            bits = arith.bitcast(i32, x)
-            magnitude = arith.andi(bits, arith.constant(i32, 0x7FFFFFFF))
-            is_safe = arith.cmpi(
-                arith.CmpIPredicate.ult, magnitude, arith.constant(i32, 0x477FE000)
-            )
-            bits = arith.addi(bits, arith.shrui(random, arith.constant(i32, 19)))
-            cut = arith.bitcast(x.type, arith.andi(bits, arith.constant(i32, -0x2000)))
-            value = arith.select(is_safe, cut, x)
+        value = _as_f16(x, random)
         asm, kinds = "{ .reg .b16 h; cvt.rn.f16.f32 h, $1; st.global.b16 [$0], h; }", "l,f"
     void = ir.Type.parse("!llvm.void")
     llvm.inline_asm(void, [address, value], asm, kinds, has_side_effects=True)
+
+
+def _encoded(x: ir.Value, random: ir.Value, code: CodeFormat) -> ir.Value:
+    """See ``numerics._encoded``."""
+    i32 = ir.IntegerType.get_signless(32)
+
+    def c(v: int) -> ir.Value:
+        return arith.constant(i32, v)
+
+    bits = arith.bitcast(i32, arith.addf(x, arith.constant(x.type, code.low)))
+    bits = arith.addi(bits, arith.andi(random, c((1 << code.shift) - 1)))
+    steps = arith.subi(arith.shrui(bits, c(code.shift)), c(code.first))
+    return arith.minsi(steps, c(code.largest))
+
+
+def _decoded(steps: ir.Value, code: CodeFormat) -> ir.Value:
+    """See ``numerics._decoded``."""
+    f32 = ir.F32Type.get()
+    bits = arith.addi(steps, arith.constant(steps.type, code.first))
+    bits = arith.shli(bits, arith.constant(steps.type, code.shift))
+    return arith.subf(arith.bitcast(f32, bits), arith.constant(f32, code.low))
+
+
+def _unpacked_moments(packed: ir.Value) -> tuple[ir.Value, ir.Value]:
+    """Both moments for a code (int32) of ``numerics.pack_moments``."""
+    i32 = packed.type
+
+    def c(v: int) -> ir.Value:
+        return arith.constant(i32, v)
+
+    v = _decoded(arith.shrui(packed, c(6)), V_CODE)
+    ratio = _decoded(arith.andi(packed, c(31)), RATIO_CODE)
+    magnitude = arith.bitcast(i32, arith.mulf(ratio, _ptx_sqrt_approx(v)))
+    sign = arith.shli(arith.andi(packed, c(32)), c(26))
+    return arith.bitcast(v.type, arith.ori(magnitude, sign)), v
+
+
+def _packed_moments(m: ir.Value, v: ir.Value, random: ir.Value) -> ir.Value:
+    """The code (int32) of ``numerics.pack_moments``."""
+    i32 = random.type
+
+    def c(v: int) -> ir.Value:
+        return arith.constant(i32, v)
+
+    v_steps = _encoded(v, random, V_CODE)
+    ratio = arith.mulf(_ptx_abs(m), _ptx_rsqrt_approx(_decoded(v_steps, V_CODE)))
+    is_zero = arith.cmpi(arith.CmpIPredicate.eq, v_steps, c(0))
+    ratio = arith.select(is_zero, arith.constant(m.type, 0.0), ratio)
+    ratio_steps = _encoded(ratio, arith.shrui(random, c(6)), RATIO_CODE)
+    sign = arith.andi(arith.shrui(arith.bitcast(i32, m), c(26)), c(32))
+    return arith.ori(arith.shli(v_steps, c(6)), arith.ori(sign, ratio_steps))
+
+
+def _from_bits(bits: ir.Value, kind: ir.Type) -> ir.Value:
+    """The float32 for the bits (int32) of a float32, bfloat16 or float16."""
+    f32, i16 = ir.F32Type.get(), ir.IntegerType.get_signless(16)
+    if kind == f32:
+        return arith.bitcast(f32, bits)
+    if kind == ir.BF16Type.get():
+        return arith.bitcast(f32, arith.shli(bits, arith.constant(bits.type, 16)))
+    return arith.extf(f32, arith.bitcast(kind, arith.trunci(i16, bits)))
+
+
+def _to_bits(x: ir.Value, kind: ir.Type, random: ir.Value | None) -> ir.Value:
+    """The bits (int32) of float32 ``x`` as ``kind``, rounded as by :func:`_store_f32`."""
+    i16, i32 = (ir.IntegerType.get_signless(bits) for bits in (16, 32))
+    if kind == x.type:
+        return arith.bitcast(i32, x)
+    if kind == ir.BF16Type.get():
+        return arith.shrui(_bf16_in_upper_half(x, random), arith.constant(i32, 16))
+    return arith.extui(i32, arith.bitcast(i16, arith.truncf(kind, _as_f16(x, random))))
+
+
+def _load_four_bits(ref: ir.Value, index: ir.Value) -> list[ir.Value]:
+    """Bits of the four values from ``index``, a multiple of 4, on, as int32.
+
+    Two values share an int32 if they have 16 bits. :func:`_bits_of` separates them, which can wait
+    until they are needed.
+    """
+    i32, width = ir.IntegerType.get_signless(32), ir.MemRefType(ref.type).element_type.width
+    count = width // 8
+    names = ", ".join(f"${i}" for i in range(count))
+    words = llvm.inline_asm(
+        ir.Type.parse(f"!llvm.struct<({', '.join(['i32'] * count)})>"),
+        [_global_address(ref, index, ir.IntegerType.get_signless(width))],
+        f"ld.global.v{count}.b32 {{{names}}}, [${count}];",
+        "=r," * count + "l",
+        has_side_effects=True,
+    )
+    return [llvm.extractvalue(i32, words, [i]) for i in range(count)]
+
+
+def _bits_of(words: list[ir.Value], j: int) -> ir.Value:
+    """Bits of value ``j`` of :func:`_load_four_bits`."""
+    if len(words) == 4:
+        return words[j]
+    word, i32 = words[j // 2], words[0].type
+    if j % 2:
+        return arith.shrui(word, arith.constant(i32, 16))
+    return arith.andi(word, arith.constant(i32, 0xFFFF))
+
+
+def _store_four_bits(bits: list[ir.Value], ref: ir.Value, index: ir.Value) -> None:
+    """Store four values from ``index``, a multiple of 4, on, from their bits (int32)."""
+    width = ir.MemRefType(ref.type).element_type.width
+    if width == 16:
+        upper = arith.constant(bits[0].type, 16)
+        bits = [arith.ori(bits[j], arith.shli(bits[j + 1], upper)) for j in (0, 2)]
+    names = ", ".join(f"${i + 1}" for i in range(len(bits)))
+    llvm.inline_asm(
+        ir.Type.parse("!llvm.void"),
+        [_global_address(ref, index, ir.IntegerType.get_signless(width)), *bits],
+        f"st.global.v{len(bits)}.b32 [$0], {{{names}}};",
+        "l" + ",r" * len(bits),
+        has_side_effects=True,
+    )
 
 
 def _load_v4_as_f32(ref: ir.Value, index: ir.Value) -> tuple[ir.Value, ...]:

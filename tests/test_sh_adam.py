@@ -18,6 +18,7 @@ import pytest
 from _pallas_helpers import _backend_env
 from _training import seen_from, small_scene, state_arrays
 from splatax import Gaussians
+from splatax._src.numerics import pack_moments
 from splatax._src.ops import spherical_harmonics
 from splatax._src.ops.adam import merged_sh_adam
 from splatax.densify import DefaultStrategy, MCMCStrategy
@@ -38,11 +39,11 @@ _BACKENDS = [
     pytest.param("pallas", marks=pytest.mark.pallas),
     pytest.param("cute", marks=pytest.mark.cute),
 ]
-_STORAGES = ("float32", "bfloat16", "bfloat16_row", "rmsprop_row")  # of the moments
+_STORAGES = ("float32", "bfloat16", "packed", "bfloat16_row", "rmsprop_row")  # of the moments
 _ADAM = {"b1": 0.9, "b2": 0.999, "eps": 1e-15}
 
 
-def _packed(is_visible: np.ndarray) -> jax.Array:
+def _packed_bits(is_visible: np.ndarray) -> jax.Array:
     """Booleans ``(..., n)`` as the bits of int32, ``(..., ceil(n / 32))``."""
     *slots, n = is_visible.shape
     padded = np.zeros((*slots, -(-n // 32) * 32), dtype=np.bool_)
@@ -72,13 +73,18 @@ def _inputs(
     slots = steps, cameras
     is_visible = rng.random((*slots, n)) < 0.4
     is_visible[..., 40:75] = False  # A whole block of the kernels
+    exp_avg = normal(*m_spec.shape, scale=1e-3)
+    exp_avg_sq = normal(*v_spec.shape, scale=1e-3) ** 2
+    if storage == "packed":
+        moments = normal(*shN.shape, scale=1e-3) * jnp.sqrt(exp_avg_sq) * 300.0, exp_avg_sq
+        exp_avg_sq = pack_moments(*moments, jnp.int32(1))
     return {
         "shN": shN.astype(dtype),
-        "exp_avg": normal(*m_spec.shape, scale=1e-3).astype(m_spec.dtype),
-        "exp_avg_sq": (normal(*v_spec.shape, scale=1e-3) ** 2).astype(v_spec.dtype),
+        "exp_avg": exp_avg.astype(m_spec.dtype),
+        "exp_avg_sq": exp_avg_sq.astype(v_spec.dtype),
         "means": normal(n, 3),
         "color_grads": normal(*slots, n, 3, scale=1e-3).astype(jnp.bfloat16),
-        "visible": _packed(is_visible),
+        "visible": _packed_bits(is_visible),
         "offsets": normal(*slots, 3, scale=3.0),
         "degrees": jnp.full(steps, degree, jnp.int32),
         "rates": jnp.asarray(rng.uniform(1e-4, 1e-3, steps), jnp.float32),
@@ -92,8 +98,8 @@ def _inputs(
 @pytest.mark.parametrize("storage", _STORAGES)
 def test_merged_updates_match_single_ones(storage, cameras):
     """The updates are those of ``selective_adam`` with the gradients of ``spherical_harmonics``."""
-    # Moments in bfloat16 are rounded after each single step, but only once after merged ones.
-    steps = 1 if storage.startswith("bfloat16") else 4
+    # Shorter moments are rounded after each single step, but only once after merged ones.
+    steps = 1 if storage in ("bfloat16", "packed", "bfloat16_row") else 4
     args, is_visible = _inputs(storage, n=100, steps=steps, degree=2, cameras=cameras)
     params, moments = args["shN"], (args["exp_avg"], args["exp_avg_sq"])
     for t in range(steps):
@@ -165,7 +171,7 @@ def test_kernels_match_the_reference(backend, storage, degree, cameras):
     if cameras > 1:
         # Some rows of a step are not seen by any camera, and others by some of them.
         is_visible[3, :, 100:600] = False
-        args["visible"] = _packed(is_visible)
+        args["visible"] = _packed_bits(is_visible)
     is_visible = is_visible[:9].any(axis=(0, 1))
     for threshold in (None, 5e-7) if storage.endswith("_row") else (None,):
         args["threshold"] = None if threshold is None else jnp.float32(threshold)
@@ -175,6 +181,9 @@ def test_kernels_match_the_reference(backend, storage, degree, cameras):
             assert x.shape == y.shape and x.dtype == y.dtype, name
             np.testing.assert_array_equal(x[~is_visible], args[name][~is_visible])
             # A shorter number can round to the other neighbor.
+            if x.dtype == jnp.uint16:
+                assert np.mean(x != y) < 1e-3
+                continue
             tolerance = {jnp.dtype("bfloat16"): 8e-3, jnp.dtype("float16"): 1e-3}.get(x.dtype, 2e-6)
             x, y = (np.asarray(a, dtype=np.float32) for a in (x, y))
             assert np.abs(x - y).max(initial=0.0) <= tolerance * np.abs(y).max(initial=0.0), name

@@ -169,7 +169,7 @@ on Counter (1.2M) 0.91 ms instead of 1.02 ms. PSNR, SSIM, and LPIPS after 30,000
 Mip-NeRF 360 scenes differ by no more than between two runs.
 
 * The steps in between render coefficients that are up to 9 steps old.
-* The gradients that wait take 61 bytes per Gaussian, in addition to 382 bytes for the parameters and
+* The gradients that wait take 61 bytes per Gaussian, in addition to 292 bytes for the parameters and
   their moments.
 * Evaluations, checkpoints, and ``state.gaussians`` include the updates that wait. For this, they need
   a copy of ``shN`` and its moments, except after a multiple of 10 steps, when nothing waits.
@@ -186,20 +186,24 @@ the training faster. ``--storage`` of ``splatax-train`` and ``examples/benchmark
 ``TrainConfig.storage``, selects the types. The sizes are those of a Gaussian with harmonics of degree
 3 and its two Adam moments:
 
-* ``compact`` *(default, 382 bytes)*: The 45 coefficients of ``shN`` as float16, the other 14
-  parameters as float32, and all moments as bfloat16.
+* ``compact`` *(default, 292 bytes)*: The 45 coefficients of ``shN`` as float16, each with both
+  moments together in 16 bits, the other 14 parameters as float32, and their moments as bfloat16.
 * ``float32`` *(708 bytes)*: Rounds nothing. The quality is the same.
-* ``compact_row`` *(296 bytes)*: As ``compact``, with one float32 second moment of ``shN`` per
-  Gaussian. With the ``default`` strategy, the quality on Mip-NeRF 360 is the same; with ``mcmc_1m``,
-  SSIM was 0.0005 to 0.001 lower on three scenes.
+* ``compact_row`` *(296 bytes)*: The first moments of ``shN`` as bfloat16, and one float32 second
+  moment of ``shN`` per Gaussian, which ``--shn-active-ratio`` below needs. ``compact`` is the better
+  choice without this option. With the ``default`` strategy, the quality on Mip-NeRF 360 is the same;
+  with ``mcmc_1m``, SSIM was 0.0005 to 0.001 lower on three scenes.
 * ``rmsprop_row`` *(206 bytes)*: As ``compact_row``, without first moments of ``shN``. It suits tight
   memory budgets and heavy fixed-count runs (e.g. ``mcmc_3m``). The mean PSNR on specular indoor
   scenes is about 0.1 dB lower under ``default``.
 
-An update can be smaller than the distance of two neighbors in the shorter type. The coefficients
-and the second moments are therefore rounded up or down at random, with the probabilities that keep
-their mean, by a hash (``fmix32``) of the seed and the step. ``state.gaussians`` and exported files are
-always float32. A checkpoint can be resumed with another storage, which converts its arrays.
+Of the 16 bits for both moments, 10 are for the second one, with 16 steps for each factor of two, and
+6 for the ratio of the first one to the root of the second, which is the size of a step of Adam.
+
+An update can be smaller than the distance of two neighbors in the shorter type. The coefficients,
+the second moments, and the ratios are therefore rounded up or down at random, with the probabilities
+that keep their mean, by a hash (``fmix32``) of the seed and the step. ``state.gaussians`` and exported
+files are always float32. A checkpoint can be resumed with another storage, which converts its arrays.
 
 Optional Training Speed and Memory Controls
 -------------------------------------------
@@ -232,9 +236,8 @@ and :class:`splatax.train.TrainConfig` and :class:`splatax.densify.DefaultStrate
 
 .. code-block:: bash
 
-   # Recommended balanced recipe (compact_row + multi-resolution schedule + light post-pruning)
+   # Recommended balanced recipe (multi-resolution schedule + light post-pruning)
    uv run splatax-train /path/to/360_v2/garden --factor 4 --normalize --test-every 8 \
-     --storage compact_row \
      --resolution-schedule 4000:4,10000:2 \
      --post-prune-every 3000 --post-prune-stop-iter 24000 --post-prune-opa 0.015 \
      --output results/garden_fast/splats.ply

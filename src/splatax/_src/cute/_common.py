@@ -13,6 +13,8 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
+from ..numerics import RATIO_CODE, V_CODE
+
 # Fast exp2-based Gaussian evaluation constants
 _NEG_LOG2E = -1.4426950408889634
 _NEG_HALF_LOG2E = -0.7213475204444817
@@ -239,6 +241,22 @@ def _rcp_rn(val, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _sqrt_approx(val, *, loc=None, ip=None):
+    """Square root from one instruction, unlike ``cute.sqrt``, which rounds exactly."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "sqrt.approx.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _i32_as_f32(val, *, loc=None, ip=None):
     """Bitcast Int32 to Float32 (PTX mov.b32)."""
     return cutlass.Float32(
@@ -397,6 +415,16 @@ def _bf16_in_upper_half(
 
 
 @cute.jit
+def _random_f16(val: cute.Float32, index: cutlass.Int32, seed: cutlass.Int32) -> cute.Float32:
+    """One of the two neighbors of ``val`` among the float16, see ``numerics._f32_to_f16_sr``."""
+    bits = cutlass.Uint32(_f32_as_i32(val))
+    is_safe = (bits & cutlass.Uint32(0x7FFFFFFF)) < cutlass.Uint32(0x477FE000)
+    bits = bits + (_random_bits(index, seed) >> cutlass.Uint32(19))
+    cut = _i32_as_f32(cutlass.Int32(bits & cutlass.Uint32(0xFFFFE000)))
+    return cutlass.select_(is_safe, cut, val)
+
+
+@cute.jit
 def _load_as_f32(x: cute.Tensor, i) -> cute.Float32:
     """Element ``i`` of a float32, bfloat16 or float16 tensor in global memory as float32."""
     if cutlass.const_expr(x.element_type == cutlass.BFloat16):
@@ -424,13 +452,149 @@ def _store_f32(
         _st_global_high_u16(x.iterator + i, _bf16_in_upper_half(val, i, seed, is_random))
     elif cutlass.const_expr(x.element_type == cutlass.Float16):
         if cutlass.const_expr(is_random):
-            bits = cutlass.Uint32(_f32_as_i32(val))
-            if (bits & cutlass.Uint32(0x7FFFFFFF)) < cutlass.Uint32(0x477FE000):
-                bits = bits + (_random_bits(i, seed) >> cutlass.Uint32(19))
-                val = _i32_as_f32(cutlass.Int32(bits & cutlass.Uint32(0xFFFFE000)))
+            val = _random_f16(val, i, seed)
         _st_global_f16(x.iterator + i, val)
     else:
         x[i] = val
+
+
+@dsl_user_op
+def _f16_bits_as_f32(bits, *, loc=None, ip=None):
+    """The float32 for the bits of a float16, the lower half of a uint32."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Uint32(bits).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 h; cvt.u16.u32 h, $1; cvt.f32.f16 $0, h; }",
+            "=f,r",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _f32_as_f16_bits(val, *, loc=None, ip=None):
+    """The bits of the nearest float16, as uint32."""
+    return cutlass.Uint32(
+        llvm.inline_asm(
+            cutlass.Uint32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 h; cvt.rn.f16.f32 h, $1; cvt.u32.u16 $0, h; }",
+            "=r,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _from_bits(bits: cutlass.Uint32, dtype: cutlass.Constexpr) -> cute.Float32:
+    """The float32 for the bits of a float32, bfloat16 or float16."""
+    if cutlass.const_expr(dtype == cutlass.BFloat16):
+        return _i32_as_f32(cutlass.Int32(bits << cutlass.Uint32(16)))
+    elif cutlass.const_expr(dtype == cutlass.Float16):
+        return _f16_bits_as_f32(bits)
+    else:
+        return _i32_as_f32(cutlass.Int32(bits))
+
+
+@cute.jit
+def _to_bits(
+    val: cute.Float32,
+    dtype: cutlass.Constexpr,
+    index: cutlass.Int32,
+    seed: cutlass.Int32,
+    is_random: cutlass.Constexpr,
+) -> cutlass.Uint32:
+    """The bits of ``val`` as ``dtype``, rounded as by :func:`_store_f32`."""
+    if cutlass.const_expr(dtype == cutlass.BFloat16):
+        return _bf16_in_upper_half(val, index, seed, is_random) >> cutlass.Uint32(16)
+    elif cutlass.const_expr(dtype == cutlass.Float16):
+        return _f32_as_f16_bits(_random_f16(val, index, seed) if is_random else val)
+    else:
+        return cutlass.Uint32(_f32_as_i32(val))
+
+
+@cute.jit
+def _load_four_bits(x: cute.Tensor, i, bits: cute.Tensor, first: cutlass.Constexpr):
+    """Bits of the four values from ``i``, a multiple of 4, on, in ``bits`` from ``first`` on.
+
+    Two values share a uint32 if they have 16 bits. :func:`_bits_of` separates them, which can wait
+    until they are needed.
+    """
+    if cutlass.const_expr(x.element_type == cutlass.Float32):
+        values = _ld_global_v4_f32(x.iterator + i)
+        for j in cutlass.range_constexpr(4):
+            bits[first + j] = cutlass.Uint32(_f32_as_i32(values[j]))
+    else:
+        a, b = _ld_global_v2_u32(x.iterator + i)
+        bits[first] = a
+        bits[first + 1] = b
+
+
+@cute.jit
+def _bits_of(
+    bits: cute.Tensor, first: cutlass.Constexpr, j: cutlass.Constexpr, dtype: cutlass.Constexpr
+) -> cutlass.Uint32:
+    """Bits of value ``j`` of :func:`_load_four_bits`."""
+    if cutlass.const_expr(dtype == cutlass.Float32):
+        return bits[first + j]
+    elif cutlass.const_expr(j % 2 == 1):
+        return bits[first + j // 2] >> cutlass.Uint32(16)
+    else:
+        return bits[first + j // 2] & cutlass.Uint32(0xFFFF)
+
+
+@cute.jit
+def _store_four_bits(x: cute.Tensor, i, bits: cute.Tensor, first: cutlass.Constexpr):
+    """Store four values from ``i``, a multiple of 4, on, from their bits."""
+    if cutlass.const_expr(x.element_type == cutlass.Float32):
+        v0, v1, v2, v3 = (_i32_as_f32(cutlass.Int32(bits[first + j])) for j in range(4))
+        _st_global_v4_f32(x.iterator + i, v0, v1, v2, v3)
+    else:
+        upper = cutlass.Uint32(16)
+        a = bits[first] | (bits[first + 1] << upper)
+        b = bits[first + 2] | (bits[first + 3] << upper)
+        _st_global_v2_u32(x.iterator + i, a, b)
+
+
+@cute.jit
+def _encoded(val: cute.Float32, random: cutlass.Uint32, code: cutlass.Constexpr) -> cutlass.Uint32:
+    """See ``numerics._encoded``."""
+    bits = cutlass.Uint32(_f32_as_i32(val + cute.Float32(code.low)))
+    bits = bits + (random & cutlass.Uint32((1 << code.shift) - 1))
+    steps = (bits >> cutlass.Uint32(code.shift)) - cutlass.Uint32(code.first)
+    return cute.min(steps, cutlass.Uint32(code.largest))
+
+
+@cute.jit
+def _decoded(steps: cutlass.Uint32, code: cutlass.Constexpr) -> cute.Float32:
+    """See ``numerics._decoded``."""
+    bits = (steps + cutlass.Uint32(code.first)) << cutlass.Uint32(code.shift)
+    return _i32_as_f32(cutlass.Int32(bits)) - cute.Float32(code.low)
+
+
+@cute.jit
+def _unpacked_moments(packed: cutlass.Uint32) -> tuple[cute.Float32, cute.Float32]:
+    """Both moments for a code of ``numerics.pack_moments``."""
+    v = _decoded(packed >> cutlass.Uint32(6), V_CODE)
+    magnitude = _decoded(packed & cutlass.Uint32(31), RATIO_CODE) * _sqrt_approx(v)
+    sign = (packed & cutlass.Uint32(32)) << cutlass.Uint32(26)
+    return _i32_as_f32(cutlass.Int32(cutlass.Uint32(_f32_as_i32(magnitude)) | sign)), v
+
+
+@cute.jit
+def _packed_moments(m: cute.Float32, v: cute.Float32, random: cutlass.Uint32) -> cutlass.Uint32:
+    """The code of ``numerics.pack_moments``."""
+    v_steps = _encoded(v, random, V_CODE)
+    ratio = cute.abs(m) * cute.rsqrt(_decoded(v_steps, V_CODE))
+    ratio = cutlass.select_(v_steps != cutlass.Uint32(0), ratio, cute.Float32(0.0))
+    ratio_steps = _encoded(ratio, random >> cutlass.Uint32(6), RATIO_CODE)
+    sign = (cutlass.Uint32(_f32_as_i32(m)) >> cutlass.Uint32(26)) & cutlass.Uint32(32)
+    return (v_steps << cutlass.Uint32(6)) | sign | ratio_steps
 
 
 @cute.jit

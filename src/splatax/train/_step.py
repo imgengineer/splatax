@@ -16,7 +16,13 @@ import optax
 from jax import Array
 
 from .._src.compilation import jit
-from .._src.numerics import REPRODUCIBLE, _f32_to_bf16_sr, _f32_to_f16_sr
+from .._src.numerics import (
+    REPRODUCIBLE,
+    _f32_to_bf16_sr,
+    _f32_to_f16_sr,
+    pack_moments,
+    unpack_moments,
+)
 from .._src.ops.adam import adam
 from .._src.pure_jax.sh import _camera_offsets
 from ..densify._ops_mcmc import _inject_noise_means
@@ -629,6 +635,10 @@ def _update(
             param, m, v = _selective_adam_row_v_jax(
                 param, grad, m, v, rows, rate, B1, B2, EPS, active_elems=active
             )
+        elif v.dtype == jnp.uint16:
+            assert inputs.rounding_seed is not None and rows is not None
+            param, new_m, new_v = adam(param, grad, *unpack_moments(v), rows, rate, B1, B2, EPS)
+            v = jnp.where(rows[:, None, None], pack_moments(new_m, new_v, inputs.rounding_seed), v)
         else:
             dtype = v.dtype
             param, m, v = adam(param, grad, m, v, rows, rate, B1, B2, EPS)

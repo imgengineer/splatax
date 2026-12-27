@@ -19,8 +19,10 @@ import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
 
+from .._src.numerics import pack_moments, unpack_moments
 from ..densify import DefaultStrategy
 from ..densify._padding import resized
+from ..gaussians import Gaussians
 from ._config import TrainConfig, current_sh_degree
 from ._pairs import PairBuffer, empty_record
 from ._pending import PendingUpdates
@@ -154,26 +156,24 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
     # Every array needs the shape and type that the compiled step expects.
     n, sh_degree = file["num_gaussians"], current_sh_degree(config, file["step"])
     rows = jax.tree.map(lambda x: jax.ShapeDtypeStruct((n, *x.shape[1:]), x.dtype), state.params)
-    trees = []
-    for what, key, shapes in zip(
-        ("parameters", "optimizer moments", "optimizer moments"),
-        ("splats", "opt_exp_avg", "opt_exp_avg_sq"),
-        stored_shapes(rows, config.storage),
-        strict=True,
-    ):
-        saved, expected = file.get(key, {}), to_dict(shapes)
-        if key != "splats":
-            # Parameters that were not trained have no moments, and those of an empty array hold
-            # nothing that could be incompatible.
-            saved = {
-                name: saved[name] if name in saved and x.size > 0 else np.zeros(x.shape, x.dtype)
-                for name, x in expected.items()
-            }
-            saved["shN"] = _with_rows_as(saved["shN"], expected["shN"].shape, sh_degree)
-        types = {name: x.dtype for name, x in expected.items()}
-        saved = {name: x.astype(types.get(name, x.dtype)) for name, x in saved.items()}
-        _check_arrays(what, saved, expected)
-        trees.append(from_dict(saved))
+    specs = [to_dict(x) for x in stored_shapes(rows, config.storage)]
+    params = _checked("parameters", file.get("splats", {}), specs[0])
+    groups = [dict(file.get(key, {})) for key in ("opt_exp_avg", "opt_exp_avg_sq")]
+    if all("shN" in group for group in groups):
+        converted = _moments_as(
+            [group["shN"] for group in groups], [spec["shN"] for spec in specs[1:]], sh_degree
+        )
+        for group, x in zip(groups, converted, strict=True):
+            group["shN"] = x
+    moments = []
+    for saved, expected in zip(groups, specs[1:], strict=True):
+        # Parameters that were not trained have no moments, and those of an empty array hold nothing
+        # that could be incompatible.
+        saved = {
+            name: saved[name] if name in saved and x.size > 0 else np.zeros(x.shape, x.dtype)
+            for name, x in expected.items()
+        }
+        moments.append(_checked("optimizer moments", saved, expected))
 
     step = file["step"] + 1
     device = array_device(state.params.means)
@@ -200,9 +200,9 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
         state.replace(
             step=step,
             num_gaussians=n,
-            params=trees[0],
-            exp_avg=trees[1],
-            exp_avg_sq=trees[2],
+            params=params,
+            exp_avg=moments[0],
+            exp_avg_sq=moments[1],
             pending=PendingUpdates(),
             stats=stats,
             key=key,
@@ -220,8 +220,34 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
     )
 
 
+def _checked(
+    what: str, saved: dict[str, np.ndarray], expected: dict[str, jax.ShapeDtypeStruct]
+) -> Gaussians:
+    """The arrays of a checkpoint in the types of ``expected``, if they have its shapes."""
+    types = {name: x.dtype for name, x in expected.items()}
+    saved = {name: x.astype(types.get(name, x.dtype)) for name, x in saved.items()}
+    _check_arrays(what, saved, expected)
+    return from_dict(saved)
+
+
+def _moments_as(
+    moments: list[np.ndarray], specs: list[jax.ShapeDtypeStruct], sh_degree: int
+) -> list[np.ndarray]:
+    """Both moments of ``shN`` as another ``TrainConfig.storage`` keeps them."""
+    packed = np.dtype("uint16")
+    if moments[1].dtype == specs[1].dtype == packed:
+        return moments
+    if moments[1].dtype == packed:
+        moments = [np.asarray(x) for x in unpack_moments(jnp.asarray(moments[1]))]
+    if specs[1].dtype != packed:
+        shapes = [x.shape for x in specs]
+        return [_with_rows_as(x, y, sh_degree) for x, y in zip(moments, shapes, strict=True)]
+    m, v = (jnp.asarray(_with_rows_as(x, specs[1].shape, sh_degree), jnp.float32) for x in moments)
+    return [np.zeros(specs[0].shape), np.asarray(pack_moments(m, v, jnp.int32(0)))]
+
+
 def _with_rows_as(x: np.ndarray, shape: tuple[int, ...], sh_degree: int) -> np.ndarray:
-    """Moments of ``shN`` with the shape of another ``TrainConfig.storage``.
+    """One of the moments with another shape.
 
     The coefficients above ``sh_degree`` had no gradients so far.
     """

@@ -17,7 +17,12 @@ import optax
 import pytest
 
 from splatax import Cameras, Gaussians, render
-from splatax._src.numerics import _f32_to_bf16_sr, _f32_to_f16_sr
+from splatax._src.numerics import (
+    _f32_to_bf16_sr,
+    _f32_to_f16_sr,
+    pack_moments,
+    unpack_moments,
+)
 from splatax.densify import (
     DefaultStats,
     DefaultStrategy,
@@ -626,6 +631,35 @@ def test_random_rounding_to_float16():
     exact = jnp.asarray(numbers, dtype=jnp.float16)
     got = _f32_to_f16_sr(exact.astype(jnp.float32), jnp.int32(7))
     np.testing.assert_array_equal(got, exact)
+
+
+def test_packed_moments():
+    """Each code stands for itself, and the rounding keeps the mean of both moments."""
+    codes = jnp.arange(64, 1 << 16, dtype=jnp.uint16)  # Those below 64 have no second moment.
+    np.testing.assert_array_equal(pack_moments(*unpack_moments(codes), jnp.int32(3)), codes)
+    for x in unpack_moments(jnp.arange(64, dtype=jnp.uint16)):
+        np.testing.assert_array_equal(x, 0.0)
+    np.testing.assert_array_equal(pack_moments(jnp.zeros(64), jnp.zeros(64), jnp.int32(7)), 0)
+
+    root = jnp.asarray([1e-11, 3e-8, 2e-5, 7e-3])[:, None]
+    ratio = jnp.asarray([0.3, -0.01, 6.5, -1.7])[:, None]
+    want = [jnp.broadcast_to(x, (4, 1 << 16)) for x in (ratio * root, root**2)]
+    got = unpack_moments(pack_moments(*want, jnp.int32(5)))
+    for x, y, rtol in zip(got, want, (0.02, 2e-3), strict=True):
+        np.testing.assert_allclose(x.mean(axis=1), y[:, 0], rtol=rtol)
+    np.testing.assert_array_less(jnp.abs(got[1] / want[1] - 1.0), 0.07)
+    # Larger numbers get the largest code.
+    m, v = unpack_moments(pack_moments(jnp.full(4, -9.0), jnp.ones(4), jnp.int32(0)))
+    np.testing.assert_allclose(v, 2.0**-14, rtol=0.04)
+    np.testing.assert_allclose(m / jnp.sqrt(v), -7.0, rtol=0.01)
+
+    tx = selective_adam(1e-3, moments="packed")
+    params, visibility = jnp.ones((16, 15, 3)), jnp.arange(16) < 12
+    grads = jnp.full_like(params, 1e-4)
+    updates, state = tx.update(grads, tx.init(params), params, visibility=visibility)
+    np.testing.assert_allclose(updates[:12], -1e-3 * 0.1 / np.sqrt(1e-3), rtol=1e-4)
+    assert not jnp.any(updates[12:]) and not jnp.any(state.exp_avg_sq[12:])
+    assert state.exp_avg.size == 0 and state.exp_avg_sq.dtype == jnp.uint16
 
 
 def test_bf16_row_second_moment_optimizer():

@@ -15,6 +15,7 @@ import numpy as np
 
 from _training import finish_compilations, run_steps, state_arrays
 from splatax import Gaussians
+from splatax._src.numerics import unpack_moments
 from splatax.train import Batch, TrainConfig, create_state
 
 
@@ -82,15 +83,22 @@ def _train_on(
 
 
 def _assert_training_close(
-    ref, cand, rel_tol: float = 5e-5, loss_tol: float = 1e-5, shN_tol: float = 5e-3
+    ref, cand, rel_tol: float = 5e-5, loss_tol: float = 1e-5, shN_tol: float = 1e-2
 ):
     """The kernels keep the gradients of the colors for ``shN`` only with the 8 bits of bfloat16.
-    Arrays with fewer bits than float32 can round to the other neighbor."""
+    Arrays with fewer bits than float32 can round to the other neighbor. Those of ``shN`` are
+    rounded after each step by the JAX back end, and after all steps by the kernels."""
     (ref_losses, ref_arrays), (losses, arrays) = ref, cand
     np.testing.assert_allclose(losses, ref_losses, rtol=0.0, atol=loss_tol)
     assert arrays.keys() == ref_arrays.keys()
     for name, x in arrays.items():
+        y = ref_arrays[name]
+        if x.dtype == y.dtype == np.uint16:
+            moments = zip(unpack_moments(x), unpack_moments(y), (0.05, 0.02), strict=True)
+            for a, b, tol in moments:
+                assert _rel_l2(a, b) < tol, name
+            continue
         tol = {jnp.bfloat16: 5e-3, jnp.float16: 1e-3}.get(x.dtype.type, 0.0)
         tol = max(tol, shN_tol if name.endswith("shN") else rel_tol)
-        error = _rel_l2(x, ref_arrays[name])
+        error = _rel_l2(x, y)
         assert error < tol, f"{name}: {error}"

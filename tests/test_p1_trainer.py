@@ -195,7 +195,7 @@ def test_optional_inputs_share_one_compiled_step(monkeypatch):
     state, losses = run_steps(create_state(gaussians, config), batch, range(2))
     assert np.all(np.isfinite(losses))
     assert [step._jitted._cache_size() for step in steps.values()] == [1]
-    assert state.exp_avg_sq.shN.dtype == jnp.bfloat16
+    assert state.exp_avg_sq.shN.dtype == jnp.uint16
     assert jnp.any(state.aux.pose_embeds != 0)
     assert jnp.any(state.aux.post_params["exposure"] != 0)
 

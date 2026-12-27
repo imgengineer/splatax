@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 from jax._src import core as _jax_core
 
@@ -161,6 +163,70 @@ def _f32_to_f16_sr(val: Array, seed: Array) -> Array:
     random = _random_bits(flat.size, jnp.asarray(seed)) >> jnp.uint32(19)
     rounded = jnp.where(safe, (bits + random) & jnp.uint32(0xFFFFE000), bits)
     return jax.lax.bitcast_convert_type(rounded, jnp.float32).astype(jnp.float16).reshape(val.shape)
+
+
+class CodeFormat(NamedTuple):
+    """Integers that stand for numbers ``x >= 0``: the upper bits of ``x + low`` as float32.
+
+    Their steps are logarithmic for numbers above ``low`` and linear near zero. The code of zero is
+    0, because those bits of ``low`` are subtracted.
+
+    Attributes:
+        low: Where the scale changes, a power of two.
+        shift: Number of the lower bits of the float32 that are left out.
+        largest: Largest code. It also stands for all larger numbers.
+    """
+
+    low: float
+    shift: int
+    largest: int
+
+    @property
+    def first(self) -> int:
+        """The upper bits of ``low``."""
+        return int(np.float32(self.low).view(np.uint32)) >> self.shift
+
+
+# Both Adam moments m and v of a coefficient fit into 16 bits: 10 bits for v, and a sign and 5 bits
+# for the ratio m / sqrt(v), which stays below 7.3 for the usual decay rates. If the rounding has no
+# bias, 16 steps for each octave of v and 4 for each octave of the ratio are enough. The range of v
+# matters more: training was measurably worse with `low` at 2**-62. In trained scenes, sqrt(v) of the
+# higher spherical harmonics is between 2**-33 and 2**-15 for images of 1.6 million pixels, and
+# inversely proportional to the number of pixels.
+V_CODE = CodeFormat(low=2.0**-78, shift=19, largest=1023)  # up to 2**-14
+RATIO_CODE = CodeFormat(low=2.0**-5, shift=21, largest=31)  # up to 7
+
+
+def _encoded(x: Array, random: Array, code: CodeFormat) -> Array:
+    """The code (uint32) of float32 ``x >= 0``, rounded up or down at random, without a bias."""
+    bits = jax.lax.bitcast_convert_type(x + jnp.float32(code.low), jnp.uint32)
+    bits = bits + (random & jnp.uint32((1 << code.shift) - 1))
+    return jnp.minimum((bits >> code.shift) - jnp.uint32(code.first), jnp.uint32(code.largest))
+
+
+def _decoded(steps: Array, code: CodeFormat) -> Array:
+    bits = (steps + jnp.uint32(code.first)) << code.shift
+    return jax.lax.bitcast_convert_type(bits, jnp.float32) - jnp.float32(code.low)
+
+
+def pack_moments(m: Array, v: Array, seed: Array) -> Array:
+    """Both Adam moments as one uint16 for each element. Zeros become 0."""
+    random = _random_bits(v.size, jnp.asarray(seed)).reshape(v.shape)
+    v_steps = _encoded(v, random, V_CODE)
+    # With the root of the rounded second moment, the first one is right on average.
+    root = jnp.sqrt(_decoded(v_steps, V_CODE))
+    ratio = jnp.where(root > 0.0, jnp.abs(m) / jnp.where(root > 0.0, root, 1.0), 0.0)
+    ratio_steps = _encoded(ratio, random >> jnp.uint32(6), RATIO_CODE)
+    sign = jnp.signbit(m).astype(jnp.uint32)
+    return ((v_steps << 6) | (sign << 5) | ratio_steps).astype(jnp.uint16)
+
+
+def unpack_moments(packed: Array) -> tuple[Array, Array]:
+    """The two moments (float32) of :func:`pack_moments`."""
+    bits = packed.astype(jnp.uint32)
+    v = _decoded(bits >> 6, V_CODE)
+    m = _decoded(bits & jnp.uint32(31), RATIO_CODE) * jnp.sqrt(v)
+    return jnp.where((bits & jnp.uint32(32)) != 0, -m, m), v
 
 
 def _horner(coeffs: Array, x: Array) -> Array:

@@ -13,23 +13,37 @@ import jax.numpy as jnp
 from jax import Array
 from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, scf
+from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets
 from ._ptx import (
+    _bits_of,
+    _from_bits,
     _load_as_f32,
+    _load_four_bits,
+    _packed_moments,
+    _ptx_brev,
+    _ptx_clz,
+    _ptx_ld_shared_f32,
+    _ptx_ld_shared_i32,
     _ptx_rcp_approx,
     _ptx_rsqrt_approx,
-    _ptx_vote_ballot,
-    _store_f32,
+    _ptx_sqrt_approx,
+    _ptx_st_shared_f32,
+    _ptx_st_shared_i32,
+    _random_bits,
+    _smem_base_u32,
+    _store_four_bits,
+    _to_bits,
+    _unpacked_moments,
 )
 from ._sh_common import _mlir_sh_bases_eval
 
 _ROWS = 32
-_THREADS = 256
+_THREADS = 128
 _WARPS = _THREADS // 32
-_WAVES = 6  # Elements that a thread loads before it waits for the first of them.
+_LOADED_WORDS = 12  # Registers that a thread fills with coefficients and moments at once.
 
 
 def merged_sh_adam_pallas(
@@ -52,8 +66,12 @@ def merged_sh_adam_pallas(
 ) -> tuple[Array, Array, Array]:
     """See :func:`splatax._src.ops.adam.merged_sh_adam`.
 
-    A block updates 32 rows. It first prepares the two factors of each gradient, a basis function
-    and the gradient of a color, and then loads and stores every coefficient and its moments once.
+    A block updates 32 rows. It prepares the two factors of each gradient, a basis function and the
+    gradient of a color, and loads and stores every coefficient and its moments once.
+
+    A thread loads groups of four coefficients, which follow each other in the memory, before the
+    block prepares the factors, and updates the four together. Enough loads are then on their way for
+    the full bandwidth of the memory, and the computation does not wait for single results.
     """
     num_steps, num_cameras, n = color_grads.shape[:3]
     k = num_steps * num_cameras
@@ -62,15 +80,26 @@ def merged_sh_adam_pallas(
     max_degree = math.isqrt(bands + 1) - 1
     stride = bands | 1  # With an odd stride, the rows start in different banks of the memory.
     num_words = visible.shape[-1]
-    num_waves = cdiv(_ROWS * width, _THREADS)
-    has_m, has_row_v = exp_avg.size > 0, exp_avg_sq.size != shN.size
-    has_threshold = threshold is not None
+    is_packed = exp_avg_sq.dtype == jnp.uint16  # Both moments are in this array.
+    has_m, has_row_v = is_packed or exp_avg.size > 0, exp_avg_sq.size != shN.size
     # The mean squared gradient of a row then needs the products of all pairs of its cameras.
     has_pairs = has_row_v and num_cameras > 1
     _check_i32_offsets(color_grads.size, shN.size)
 
-    state = [shN, exp_avg, exp_avg_sq] if has_m else [shN, exp_avg_sq]
+    state = [shN, exp_avg, exp_avg_sq] if exp_avg.size > 0 else [shN, exp_avg_sq]
     num_state = len(state)
+    num_arrays = num_state - has_row_v  # Those with a number for each coefficient.
+    words_per_group = sum(x.dtype.itemsize for x in state[:num_arrays])
+    num_waves = cdiv(_ROWS * width, 4 * _THREADS)
+    waves_at_once = max(_LOADED_WORDS // words_per_group, 1)
+
+    # The shared memory has for each step: the basis functions and the color gradients of all rows
+    # for each camera, and the learning rate. With one second moment per row, the latter is divided
+    # by the root of that. After all steps come the bits of the steps that see each row.
+    colors_at = num_cameras * _ROWS * stride
+    rates_at = colors_at + num_cameras * _ROWS * 3
+    step_size = rates_at + (_ROWS if has_row_v else 1)
+    masks_at = num_steps * step_size
 
     def kernel(*refs):
         # The first arguments share their memory with the outputs.
@@ -79,10 +108,10 @@ def merged_sh_adam_pallas(
         @plgpu.inline_mgpu(arg_types=(_REF_RO,) * 5 + (_REF_RW,) * (len(refs) - 5), return_type=())
         def body(ctx, means_r, colors_r, words_r, floats_r, ints_r, *writable):
             del ctx
-            state_r, (s_bases, s_colors, *rows_r) = writable[:num_state], writable[num_state:]
+            *state_r, shared_r = writable
+            kinds = [ir.MemRefType(ref.type).element_type for ref in state_r]
             index = ir.IndexType.get()
-            i1, i32 = (ir.IntegerType.get_signless(bits) for bits in (1, 32))
-            f32 = ir.F32Type.get()
+            i32, f32 = ir.IntegerType.get_signless(32), ir.F32Type.get()
 
             def ci(v: int) -> ir.Value:
                 return arith.constant(i32, v)
@@ -99,11 +128,6 @@ def merged_sh_adam_pallas(
             def load(ref: ir.Value, i: ir.Value) -> ir.Value:
                 return _load_as_f32(ref, arith.index_cast(index, i))
 
-            def store(
-                x: ir.Value, ref: ir.Value, i: ir.Value, seed: ir.Value | None = None
-            ) -> None:
-                _store_f32(x, ref, arith.index_cast(index, i), seed)
-
             def is_(relation: str, a: ir.Value, b: ir.Value) -> ir.Value:
                 return arith.cmpi(getattr(arith.CmpIPredicate, relation), a, b)
 
@@ -117,14 +141,16 @@ def merged_sh_adam_pallas(
             def updated_v(v: ir.Value, g2: ir.Value) -> ir.Value:
                 return math_d.fma(rest_b2, g2, arith.mulf(b2_c, v))
 
-            def scale_of(s: int, v: ir.Value) -> ir.Value:
+            def scale_of(rate: ir.Value, v: ir.Value) -> ir.Value:
                 """Learning rate over the root of the second moment."""
-                return arith.mulf(rates_v[s], _ptx_rcp_approx(arith.addf(math_d.sqrt(v), eps_c)))
+                root = arith.addf(_ptx_sqrt_approx(v), eps_c)
+                return arith.mulf(rate, _ptx_rcp_approx(root))
 
-            def is_seen_in(s: int, row: ir.Value) -> ir.Value:
-                """Whether a camera of step ``s`` sees the row."""
-                words = seen[s * num_cameras : (s + 1) * num_cameras]
-                return has(functools.reduce(arith.ori, words), row)
+            shared = _smem_base_u32(shared_r)
+
+            def address(i: ir.Value) -> ir.Value:
+                """Address of number ``i`` in the shared memory."""
+                return add(shared, mul(i, 4))
 
             zero, one, zero_f = ci(0), ci(1), cf(0.0)
             b1_c, b2_c, eps_c = cf(b1), cf(b2), cf(eps)
@@ -132,45 +158,82 @@ def merged_sh_adam_pallas(
             tid = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
             block = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
             first_row = mul(block, _ROWS)
+            row, warp = arith.andi(tid, ci(31)), arith.shrui(tid, ci(5))
 
             # Bits of the rows that each camera sees. `t` counts the cameras of all steps.
             count_v = load(ints_r, ci(k))
             in_use = [is_("slt", ci(t), count_v) for t in range(k)]
-            seen, any_seen = [], zero
+            seen = []
             for t in range(k):
                 word = load(words_r, add(block, t * num_words))
                 seen.append(arith.select(in_use[t], word, zero))
-                any_seen = arith.ori(any_seen, seen[t])
+            seen_in = [
+                functools.reduce(arith.ori, seen[s * num_cameras : (s + 1) * num_cameras])
+                for s in range(num_steps)
+            ]
+            any_seen = functools.reduce(arith.ori, seen_in)
 
-            if_any = scf.IfOp(is_("ne", any_seen, zero))
-            with ir.InsertionPoint(if_any.then_block):
-                # Each thread prepares the factors for one row and one camera.
-                row, warp = arith.andi(tid, ci(31)), arith.shrui(tid, ci(5))
+            def load_groups(waves: range, *, is_first: bool) -> list:
+                """Bits of four coefficients and their moments per wave, if a row of them is seen.
+
+                The last group can end up to three values behind the array. They belong to it, since
+                XLA aligns all arrays to 64 bytes, and the kernel does not change them.
+                """
+                groups = []
+                for w in waves:
+                    e = mul(add(tid, w * _THREADS), 4)
+                    rows = [arith.andi(arith.divui(add(e, j), ci(width)), ci(31)) for j in (0, 3)]
+                    if is_first:
+                        is_seen = arith.ori(*(has(any_seen, x) for x in rows))
+                    else:
+                        masks = [_ptx_ld_shared_i32(address(add(x, masks_at))) for x in rows]
+                        is_seen = is_("ne", arith.ori(*masks), zero)
+                    is_mine = arith.andi(is_("slt", e, ci(_ROWS * width)), is_seen)
+                    at = arith.index_cast(index, add(mul(first_row, width), e))
+                    if_mine = scf.IfOp(is_mine, [i32] * words_per_group, has_else=True)
+                    with ir.InsertionPoint(if_mine.then_block):
+                        words = [_load_four_bits(ref, at) for ref in state_r[:num_arrays]]
+                        scf.yield_([x for group in words for x in group])
+                    with ir.InsertionPoint(if_mine.else_block):
+                        scf.yield_([zero] * words_per_group)
+                    results = iter(if_mine.results)
+                    groups.append((e, at, is_mine, [[next(results) for _ in x] for x in words]))
+                return groups
+
+            def prepare_factors() -> None:
+                """Each thread does so for one row and some of the cameras."""
+                # It loads all numbers before it uses the first ones.
+                cells, sees_any = [], arith.constant(ir.IntegerType.get_signless(1), 0)
+                position_at = mul(add(first_row, row), 3)
                 for start in range(0, k, _WARPS):
                     word = zero
                     for t in range(start, min(start + _WARPS, k)):
                         word = arith.select(is_("eq", warp, ci(t - start)), seen[t], word)
-                    camera = add(warp, start)
-                    cell = add(mul(camera, _ROWS), row)
-                    if_seen = scf.IfOp(has(word, row), has_else=has_pairs)
-                    if has_pairs:
-                        with ir.InsertionPoint(if_seen.else_block):
-                            if_step = scf.IfOp(is_("slt", warp, ci(min(_WARPS, k - start))))
-                            with ir.InsertionPoint(if_step.then_block):
-                                for j in range(bands):
-                                    store(zero_f, s_bases, add(mul(cell, stride), j))
-                                for c in range(3):
-                                    store(zero_f, s_colors, add(mul(cell, 3), c))
-                                scf.yield_([])
-                            scf.yield_([])
+                    camera, is_seen = add(warp, start), has(word, row)
+                    if_seen = scf.IfOp(is_seen, [f32] * 6, has_else=True)
                     with ir.InsertionPoint(if_seen.then_block):
-                        xyz = mul(add(first_row, row), 3)
-                        dirs = [
-                            arith.addf(
-                                load(means_r, add(xyz, i)), load(floats_r, add(mul(camera, 3), i))
-                            )
-                            for i in range(3)
-                        ]
+                        color_at = add(mul(camera, 3 * n), position_at)
+                        offset = [load(floats_r, add(mul(camera, 3), i)) for i in range(3)]
+                        scf.yield_(offset + [load(colors_r, add(color_at, c)) for c in range(3)])
+                    with ir.InsertionPoint(if_seen.else_block):
+                        scf.yield_([zero_f] * 6)
+                    cells.append((start, camera, is_seen, if_seen.results))
+                    sees_any = arith.ori(sees_any, is_seen)
+                if_any = scf.IfOp(sees_any, [f32] * 3, has_else=True)
+                with ir.InsertionPoint(if_any.then_block):
+                    scf.yield_([load(means_r, add(position_at, i)) for i in range(3)])
+                with ir.InsertionPoint(if_any.else_block):
+                    scf.yield_([zero_f] * 3)
+
+                for start, camera, is_seen, values in cells:
+                    step = arith.divui(camera, ci(num_cameras))
+                    cell = add(mul(arith.subi(camera, mul(step, num_cameras)), _ROWS), row)
+                    step_at = mul(step, step_size)
+                    bases_at = address(add(step_at, mul(cell, stride)))
+                    grads_at = address(add(step_at, add(mul(cell, 3), colors_at)))
+                    if_seen = scf.IfOp(is_seen, has_else=num_cameras > 1)
+                    with ir.InsertionPoint(if_seen.then_block):
+                        dirs = [arith.addf(if_any.results[i], values[i]) for i in range(3)]
                         r2 = math_d.fma(
                             dirs[2],
                             dirs[2],
@@ -183,181 +246,243 @@ def merged_sh_adam_pallas(
                         bases = _mlir_sh_bases_eval(
                             *(arith.mulf(x, inverse) for x in dirs), max_degree
                         )
-                        degree = load(ints_r, camera)
+                        step_degree = load(ints_r, camera)
                         bases_2 = colors_2 = zero_f
                         for j in range(bands):
-                            is_on = is_("sge", degree, ci(math.isqrt(j + 1)))
+                            is_on = is_("sge", step_degree, ci(math.isqrt(j + 1)))
                             x = arith.select(is_on, bases[j + 1], zero_f)
-                            store(x, s_bases, add(mul(cell, stride), j))
+                            _ptx_st_shared_f32(x, bases_at, 4 * j)
                             bases_2 = math_d.fma(x, x, bases_2)
                         for c in range(3):
-                            x = load(colors_r, add(add(mul(camera, 3 * n), xyz), c))
-                            store(x, s_colors, add(mul(cell, 3), c))
+                            x = values[3 + c]
+                            _ptx_st_shared_f32(x, grads_at, 4 * c)
                             colors_2 = math_d.fma(x, x, colors_2)
                         if has_row_v and not has_pairs:
                             # The mean over the active coefficients of the squared gradient.
-                            size = arith.sitofp(f32, arith.maxsi(num_coefficients(degree), one))
+                            size = arith.sitofp(
+                                f32, arith.maxsi(num_coefficients(step_degree), one)
+                            )
                             mean = arith.mulf(arith.mulf(bases_2, colors_2), _ptx_rcp_approx(size))
-                            store(mean, rows_r[0], cell)
+                            _ptx_st_shared_f32(mean, address(add(step_at, add(row, rates_at))))
                         scf.yield_([])
-                gpu_d.barrier()
-
-                rates_v = [load(floats_r, ci(3 * k + s)) for s in range(num_steps)]
-                updated = any_seen
-
-                def mean_of_pairs(s: int) -> ir.Value:
-                    """Mean squared gradient of row ``tid`` in step ``s``."""
-                    end = ci((s + 1) * num_cameras)
-                    outer = scf.ForOp(ci(s * num_cameras), end, one, [zero_f])
-                    with ir.InsertionPoint(outer.body):
-                        a = outer.induction_variable
-                        inner = scf.ForOp(a, end, one, [outer.inner_iter_args[0]])
-                        with ir.InsertionPoint(inner.body):
-                            b = inner.induction_variable
-                            product = arith.select(is_("eq", a, b), cf(1.0), cf(2.0))
-                            for ref, width_, size in ((s_bases, stride, bands), (s_colors, 3, 3)):
-                                at = [mul(add(mul(t, _ROWS), tid), width_) for t in (a, b)]
-                                total = zero_f
-                                for j in range(size):
-                                    x, y = (load(ref, add(i, j)) for i in at)
-                                    total = math_d.fma(x, y, total)
-                                product = arith.mulf(product, total)
-                            scf.yield_([arith.addf(inner.inner_iter_args[0], product)])
-                        scf.yield_([inner.results[0]])
-                    degree = load(ints_r, ci(s * num_cameras))
-                    size_f = arith.sitofp(f32, arith.maxsi(num_coefficients(degree), one))
-                    return arith.mulf(outer.results[0], _ptx_rcp_approx(size_f))
-
-                if has_row_v:
-                    # One thread per row updates its second moment for all steps.
-                    s_scales, s_updated = rows_r
-                    if_row = scf.IfOp(is_("ult", tid, ci(_ROWS)))
-                    with ir.InsertionPoint(if_row.then_block):
-                        at_v = add(first_row, tid)
-                        if_seen = scf.IfOp(has(any_seen, tid), [i1], has_else=True)
-                        with ir.InsertionPoint(if_seen.then_block):
-                            first_v = v = load(state_r[-1], at_v)
-                            for s in range(num_steps):
-                                if_s = scf.IfOp(is_seen_in(s, tid), [f32], has_else=True)
-                                with ir.InsertionPoint(if_s.then_block):
-                                    cell = add(tid, s * _ROWS)
-                                    mean = mean_of_pairs(s) if has_pairs else load(s_scales, cell)
-                                    new_v = updated_v(v, mean)
-                                    store(scale_of(s, new_v), s_scales, cell)
-                                    scf.yield_([new_v])
-                                with ir.InsertionPoint(if_s.else_block):
-                                    scf.yield_([v])
-                                v = if_s.results[0]
-                            store(v, state_r[-1], at_v)
-                            is_kept = arith.constant(i1, 1)
-                            if has_threshold:
-                                limit = load(floats_r, ci(3 * k + num_steps))
-                                is_kept = arith.cmpf(arith.CmpFPredicate.OGT, first_v, limit)
-                            scf.yield_([is_kept])
+                    if num_cameras > 1:
+                        # The gradient of the step is the sum over all of its cameras.
                         with ir.InsertionPoint(if_seen.else_block):
-                            scf.yield_([arith.constant(i1, 0)])
-                        word = _ptx_vote_ballot(if_seen.results[0])
-                        if_zero = scf.IfOp(is_("eq", tid, zero))
-                        with ir.InsertionPoint(if_zero.then_block):
-                            store(word, s_updated, zero)
+                            if_step = scf.IfOp(is_("slt", warp, ci(min(_WARPS, k - start))))
+                            with ir.InsertionPoint(if_step.then_block):
+                                for j in range(bands):
+                                    _ptx_st_shared_f32(zero_f, bases_at, 4 * j)
+                                for c in range(3):
+                                    _ptx_st_shared_f32(zero_f, grads_at, 4 * c)
+                                scf.yield_([])
                             scf.yield_([])
-                        scf.yield_([])
-                    gpu_d.barrier()
-                    updated = load(s_updated, zero)
 
+                if_row = scf.IfOp(is_("ult", tid, ci(_ROWS)))
+                with ir.InsertionPoint(if_row.then_block):
+                    mask = zero
+                    for s, word in enumerate(seen_in):
+                        bit = arith.andi(arith.shrui(word, row), one)
+                        mask = arith.ori(mask, arith.shli(bit, ci(s)))
+                    _ptx_st_shared_i32(mask, address(add(row, masks_at)))
+                    if not has_row_v:
+                        if_step = scf.IfOp(is_("slt", tid, ci(num_steps)))
+                        with ir.InsertionPoint(if_step.then_block):
+                            rate = load(floats_r, add(tid, 3 * k))
+                            _ptx_st_shared_f32(rate, address(add(mul(tid, step_size), rates_at)))
+                            scf.yield_([])
+                    scf.yield_([])
+
+            def mean_of_pairs(s: int, degree: ir.Value) -> ir.Value:
+                """Mean squared gradient of ``row`` in step ``s``, a sum over its cameras."""
+                total = zero_f
+                for a in range(num_cameras):
+                    for b in range(a, num_cameras):
+                        product = cf(1.0 if a == b else 2.0)
+                        for first, size, count_ in ((0, stride, bands), (colors_at, 3, 3)):
+                            at = [
+                                address(add(mul(add(row, t * _ROWS), size), s * step_size + first))
+                                for t in (a, b)
+                            ]
+                            dot = zero_f
+                            for j in range(count_):
+                                x, y = (_ptx_ld_shared_f32(i, 4 * j) for i in at)
+                                dot = math_d.fma(x, y, dot)
+                            product = arith.mulf(product, dot)
+                        total = arith.addf(total, product)
+                size_f = arith.sitofp(f32, arith.maxsi(num_coefficients(degree), one))
+                return arith.mulf(total, _ptx_rcp_approx(size_f))
+
+            def update_row_v() -> None:
+                """One thread per row updates its second moment for all steps."""
+                if_row = scf.IfOp(arith.andi(is_("ult", tid, ci(_ROWS)), has(any_seen, row)))
+                with ir.InsertionPoint(if_row.then_block):
+                    at_v = arith.index_cast(index, add(first_row, row))
+                    first_v = v = _load_as_f32(state_r[-1], at_v)
+                    for s, word in enumerate(seen_in):
+                        rate = load(floats_r, ci(3 * k + s))
+                        if_seen = scf.IfOp(has(word, row), [f32], has_else=True)
+                        with ir.InsertionPoint(if_seen.then_block):
+                            scale_at = address(add(row, s * step_size + rates_at))
+                            if has_pairs:
+                                mean = mean_of_pairs(s, load(ints_r, ci(s * num_cameras)))
+                            else:
+                                mean = _ptx_ld_shared_f32(scale_at)
+                            new_v = updated_v(v, mean)
+                            _ptx_st_shared_f32(scale_of(rate, new_v), scale_at)
+                            scf.yield_([new_v])
+                        with ir.InsertionPoint(if_seen.else_block):
+                            scf.yield_([v])
+                        v = if_seen.results[0]
+                    memref_d.store(v, state_r[-1], [at_v])
+                    if threshold is not None:
+                        limit = load(floats_r, ci(3 * k + num_steps))
+                        is_kept = arith.cmpf(arith.CmpFPredicate.OGT, first_v, limit)
+                        mask_at = address(add(row, masks_at))
+                        mask = arith.select(is_kept, _ptx_ld_shared_i32(mask_at), zero)
+                        _ptx_st_shared_i32(mask, mask_at)
+                    scf.yield_([])
+
+            def updated(steps: list, values: list, bases_at: list, grads_at: list, scales_at: list):
+                """Numbers of four coefficients after the ``steps``, bits for each of them."""
+                size = len(values[0])
+                types = [i32] + [f32] * (4 * size)
+                any_step = arith.ori(steps[0], steps[3])  # They belong to at most two rows.
+                loop = scf.WhileOp(types, [any_step, *(x for value in values for x in value)])
+                before, after = (r.blocks.append(*types) for r in (loop.before, loop.after))
+                with ir.InsertionPoint(before):
+                    rest, *flat = before.arguments
+                    lowest = arith.andi(rest, arith.subi(zero, rest))
+                    step_at = mul(_ptx_clz(_ptx_brev(rest)), 4 * step_size)
+                    if not has_row_v:
+                        rate = _ptx_ld_shared_f32(add(shared, step_at), 4 * rates_at)
+                    grads = []
+                    for i in range(4):
+                        basis_at, grad_at = add(bases_at[i], step_at), add(grads_at[i], step_at)
+                        products = [
+                            arith.mulf(
+                                _ptx_ld_shared_f32(basis_at, 4 * c * _ROWS * stride),
+                                _ptx_ld_shared_f32(grad_at, 4 * c * _ROWS * 3),
+                            )
+                            for c in range(num_cameras)
+                        ]
+                        grads.append(functools.reduce(arith.addf, products))
+                    results = []
+                    for i, g in enumerate(grads):
+                        old = flat[i * size : (i + 1) * size]
+                        m, new = g, []
+                        if has_m:
+                            m = math_d.fma(rest_b1, g, arith.mulf(b1_c, old[1]))
+                            new.append(m)
+                        if has_row_v:
+                            scale = _ptx_ld_shared_f32(add(scales_at[i], step_at))
+                        else:
+                            v = updated_v(old[-1], arith.mulf(g, g))
+                            scale = scale_of(rate, v)
+                            new.append(v)
+                        new.insert(0, math_d.fma(arith.negf(scale), m, old[0]))
+                        is_seen = is_("ne", arith.andi(steps[i], lowest), zero)
+                        results += [
+                            arith.select(is_seen, x, y) for x, y in zip(new, old, strict=True)
+                        ]
+                    rest = arith.xori(rest, lowest)
+                    scf.ConditionOp(is_("ne", rest, zero), [rest, *results])
+                with ir.InsertionPoint(after):
+                    scf.yield_(list(after.arguments))
+                flat = list(loop.results[1:])
+                return [flat[i * size : (i + 1) * size] for i in range(4)]
+
+            def update_group(
+                e: ir.Value, at: ir.Value, words: list, num_active: ir.Value, seed: ir.Value
+            ) -> None:
+                """Update coefficients ``e`` to ``e + 3`` of the block, and store them ``at``."""
+                steps, values, old, bases_at, grads_at, scales_at = [], [], [], [], [], []
+                for i in range(4):
+                    e_row = arith.divui(add(e, i), ci(width))
+                    column = arith.subi(add(e, i), mul(e_row, width))
+                    band = arith.divui(column, ci(3))
+                    color = arith.subi(column, mul(band, 3))
+                    mask = _ptx_ld_shared_i32(address(add(e_row, masks_at)))
+                    steps.append(arith.select(is_("slt", column, num_active), mask, zero))
+                    bases_at.append(address(add(mul(e_row, stride), band)))
+                    grads_at.append(address(add(add(mul(e_row, 3), color), colors_at)))
+                    scales_at.append(address(add(e_row, rates_at)))
+                    bits = [_bits_of(x, i) for x in words]
+                    old.append(bits)
+                    value = [_from_bits(bits[0], kinds[0])]
+                    if is_packed:
+                        value += _unpacked_moments(bits[1])
+                    else:
+                        value += [_from_bits(bits[j], kinds[j]) for j in range(1, num_arrays)]
+                    values.append(value)
+
+                if_seen = scf.IfOp(is_("ne", arith.ori(steps[0], steps[3]), zero))
+                with ir.InsertionPoint(if_seen.then_block):
+                    values = updated(steps, values, bases_at, grads_at, scales_at)
+                    new = []
+                    for i, value in enumerate(values):
+                        random = _random_bits(add(add(mul(first_row, width), e), i), seed)
+                        # Rounding to the nearest value would undo small updates, such as the decay
+                        # of the second moments. The first moments change more.
+                        bits = [_to_bits(value[0], kinds[0], random)]
+                        if is_packed:
+                            bits.append(_packed_moments(*value[1:], random))
+                        else:
+                            for j in range(1, num_arrays):
+                                bits.append(
+                                    _to_bits(value[j], kinds[j], random if j == 2 else None)
+                                )
+                        is_new = is_("ne", steps[i], zero)
+                        new.append(
+                            [arith.select(is_new, x, y) for x, y in zip(bits, old[i], strict=True)]
+                        )
+                    for j, ref in enumerate(state_r[:num_arrays]):
+                        _store_four_bits([bits[j] for bits in new], ref, at)
+                    scf.yield_([])
+
+            if_any = scf.IfOp(is_("ne", any_seen, zero))
+            with ir.InsertionPoint(if_any.then_block):
                 # Coefficients above the highest degree of these steps have no moments yet.
                 degree = zero
                 for t in range(k):
                     step_degree = arith.select(in_use[t], load(ints_r, ci(t)), zero)
                     degree = arith.maxsi(degree, step_degree)
-                num_active = num_coefficients(degree)
-                elements_r = state_r[:-1] if has_row_v else state_r
                 seed = load(ints_r, ci(k + 1))
-                types = [f32] * len(elements_r)
-
-                # Element `tid + 256 w` of the block is coefficient `column` of row `e_row`.
-                for start in range(0, num_waves, _WAVES):
-                    waves = []
-                    for w in range(start, min(start + _WAVES, num_waves)):
-                        e = add(tid, w * _THREADS)
-                        e_row = arith.divui(e, ci(width))
-                        column = arith.subi(e, mul(e_row, width))
-                        is_mine = arith.andi(
-                            is_("slt", e, ci(_ROWS * width)), is_("slt", column, num_active)
-                        )
-                        is_mine = arith.andi(is_mine, has(updated, arith.andi(e_row, ci(31))))
-                        at_e = add(mul(first_row, width), e)
-                        if_mine = scf.IfOp(is_mine, types, has_else=True)
-                        with ir.InsertionPoint(if_mine.then_block):
-                            scf.yield_([load(ref, at_e) for ref in elements_r])
-                        with ir.InsertionPoint(if_mine.else_block):
-                            scf.yield_([zero_f] * len(types))
-                        waves.append((at_e, e_row, column, is_mine, list(if_mine.results)))
-                    for at_e, e_row, column, is_mine, values in waves:
+                waves = [
+                    range(num_waves)[i : i + waves_at_once]
+                    for i in range(0, num_waves, waves_at_once)
+                ]
+                groups = [] if has_row_v else load_groups(waves[0], is_first=True)
+                prepare_factors()
+                gpu_d.barrier()
+                if has_row_v:
+                    update_row_v()
+                    gpu_d.barrier()
+                for i, some in enumerate(waves):
+                    if i or has_row_v:
+                        groups = load_groups(some, is_first=False)
+                    for e, at, is_mine, words in groups:
                         if_mine = scf.IfOp(is_mine)
                         with ir.InsertionPoint(if_mine.then_block):
-                            band = arith.divui(column, ci(3))
-                            at_basis = add(mul(e_row, stride), band)
-                            at_color = add(mul(e_row, 3), arith.subi(column, mul(band, 3)))
-                            for s in range(num_steps):
-                                cameras = range(s * num_cameras, (s + 1) * num_cameras)
-                                if_seen = scf.IfOp(is_seen_in(s, e_row), types, has_else=True)
-                                with ir.InsertionPoint(if_seen.then_block):
-                                    products = [
-                                        arith.mulf(
-                                            load(s_bases, add(at_basis, t * _ROWS * stride)),
-                                            load(s_colors, add(at_color, t * _ROWS * 3)),
-                                        )
-                                        for t in cameras
-                                    ]
-                                    if num_cameras > 1:
-                                        products = [
-                                            arith.select(has(seen[t], e_row), x, zero_f)
-                                            for t, x in zip(cameras, products, strict=True)
-                                        ]
-                                    g = m = functools.reduce(arith.addf, products)
-                                    new = []
-                                    if has_m:
-                                        m = math_d.fma(rest_b1, g, arith.mulf(b1_c, values[1]))
-                                        new.append(m)
-                                    if has_row_v:
-                                        scale = load(s_scales, add(e_row, s * _ROWS))
-                                    else:
-                                        v = updated_v(values[2], arith.mulf(g, g))
-                                        scale = scale_of(s, v)
-                                        new.append(v)
-                                    p = math_d.fma(arith.negf(scale), m, values[0])
-                                    scf.yield_([p, *new])
-                                with ir.InsertionPoint(if_seen.else_block):
-                                    scf.yield_(values)
-                                values = list(if_seen.results)
-                            for i, ref in enumerate(elements_r):
-                                # Rounding to the nearest value would undo small updates, such as
-                                # the decay of the second moments. The first moments change more.
-                                store(values[i], ref, at_e, None if i == 1 else seed)
+                            update_group(e, at, words, num_coefficients(degree), seed)
                             scf.yield_([])
                 scf.yield_([])
 
         body(*refs)
 
     floats = [offsets.reshape(-1), rates.reshape(-1)]
-    if has_threshold:
+    if threshold is not None:
         floats.append(jnp.reshape(threshold, (1,)))
     ints = [
         jnp.repeat(jnp.asarray(degrees), num_cameras),
         jnp.reshape(count * num_cameras, (1,)),
         jnp.reshape(rounding_seed, (1,)),
     ]
-    scratch = [(k * _ROWS * stride, jnp.float32), (k * _ROWS * 3, jnp.float32)]
-    if has_row_v:
-        scratch += [(num_steps * _ROWS, jnp.float32), (1, jnp.int32)]
     outputs = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((x.size,), x.dtype) for x in state),
         grid=(cdiv(n, _ROWS),),
         input_output_aliases={i: i for i in range(num_state)},
-        scratch_types=tuple(plgpu.SMEM((size,), dtype) for size, dtype in scratch),
-        num_threads=2,
+        scratch_types=(plgpu.SMEM((masks_at + _ROWS,), jnp.float32),),
         pdl_wait=True,
         pdl_launch=True,
     )(
@@ -369,4 +494,4 @@ def merged_sh_adam_pallas(
         jnp.concatenate([x.astype(jnp.int32) for x in ints]),
     )
     new_state = [x.reshape(old.shape) for x, old in zip(outputs, state, strict=True)]
-    return new_state[0], new_state[1] if has_m else exp_avg, new_state[-1]
+    return new_state[0], new_state[1] if exp_avg.size > 0 else exp_avg, new_state[-1]
