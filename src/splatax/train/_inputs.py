@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import functools
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -14,6 +14,7 @@ import numpy as np
 from jax import Array
 
 from .._src.backend import use_cute, use_pallas
+from .._src.compilation import jit
 from ..densify import MCMCStrategy
 from ._batch import Batch
 from ._config import (
@@ -36,6 +37,71 @@ from ._state import (
     uses_stats,
 )
 from ._step import StepInputs, StepSpec, StepState
+
+#: Number of steps whose :class:`StepNumbers` are transferred together.
+_NUM_STEPS = 64
+
+
+class StepNumbers(NamedTuple):
+    """The arguments that change in every step."""
+
+    learning_rates: Array
+    noise_scale: Array | None
+    rounding_seed: Array | None
+    tile_seed: Array | None
+
+
+def step_numbers(
+    config: TrainConfig, scene_scale: float, step: int, device: jax.Device
+) -> StepNumbers:
+    """The numbers of step ``step``, which are on the device long before the step starts.
+
+    XLA starts a transfer only after the work that is already queued. If the numbers came in every
+    step, that would be while the image of the next step is copied, and the GPU would wait for them.
+    """
+    part, i = divmod(step, _NUM_STEPS)
+    if i == _NUM_STEPS // 2:
+        _numbers_of_part(config, scene_scale, part + 1, device)
+    return _numbers_of_part(config, scene_scale, part, device)[i]
+
+
+def numbers_shapes(config: TrainConfig, device: jax.Device) -> StepNumbers:
+    """The results of :func:`step_numbers` as ``jax.ShapeDtypeStruct``."""
+    sharding = jax.sharding.make_single_device_sharding(device)
+    return jax.tree.map(
+        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding),
+        _numbers_at(config, 1.0, 0),
+    )
+
+
+@functools.lru_cache(maxsize=16)
+def _numbers_of_part(
+    config: TrainConfig, scene_scale: float, part: int, device: jax.Device
+) -> list[StepNumbers]:
+    steps = range(part * _NUM_STEPS, (part + 1) * _NUM_STEPS)
+    rows = [_numbers_at(config, scene_scale, step) for step in steps]
+    # One transfer and a program that splits it take the host less time than many transfers.
+    return _split(jax.device_put(jax.tree.map(lambda *x: np.stack(x), *rows), device))
+
+
+@jit
+def _split(numbers: StepNumbers) -> list[StepNumbers]:
+    return [jax.tree.map(lambda x: x[i], numbers) for i in range(_NUM_STEPS)]
+
+
+def _numbers_at(config: TrainConfig, scene_scale: float, step: int) -> StepNumbers:
+    means_lr = means_learning_rate(config, scene_scale, step)
+    noise_scale = None
+    if isinstance(config.strategy, MCMCStrategy):
+        # After a refinement, `refine` adds the noise.
+        has_noise = config.strategy.adds_noise_at(step) and not refines_at(config, step)
+        noise_scale = np.float32(means_lr * config.strategy.noise_lr if has_noise else 0.0)
+    return StepNumbers(
+        learning_rates(config, means_lr, step),
+        noise_scale,
+        random_seed(config, step, 0x9E3779B9) if config.storage != "float32" else None,
+        random_seed(config, step, 0x85EBCA6B) if config.tile_bwd_keep_ratio < 1.0 else None,
+    )
 
 
 def step_spec(state: TrainState, batch: Batch, max_intersections: int | None) -> StepSpec:
@@ -99,17 +165,11 @@ def step_spec(state: TrainState, batch: Batch, max_intersections: int | None) ->
 
 
 def step_arguments(
-    state: TrainState, batch: Batch, spec: StepSpec
+    state: TrainState, batch: Batch, spec: StepSpec, numbers: StepNumbers
 ) -> tuple[StepState, Batch, StepInputs]:
     """Arguments of ``compiled_step(spec)`` for the next step of ``state``."""
     config, step = state.config, int(state.step)
     scalar = functools.partial(_scalar, device=array_device(state.params.means))
-    means_lr = means_learning_rate(config, state.scene_scale, step)
-    noise_scale = None
-    if isinstance(config.strategy, MCMCStrategy):
-        # After a refinement, `refine` adds the noise.
-        has_noise = config.strategy.adds_noise_at(step) and not refines_at(config, step)
-        noise_scale = np.float32(means_lr * config.strategy.noise_lr if has_noise else 0.0)
     weights = geometry_weights(config, step)
     arrays = StepState(
         to_dict(state.params),
@@ -121,19 +181,19 @@ def step_arguments(
         state.stats.radii,
     )
     inputs = StepInputs(
-        learning_rates=learning_rates(config, means_lr, step),
+        learning_rates=numbers.learning_rates,
         num_gaussians=scalar(int(state.num_gaussians), "int32"),
         slot=scalar(state.pending.num_steps, "int32") if spec.defers_shN else None,
-        noise_scale=noise_scale,
-        key=None if noise_scale is None else state.key,
+        noise_scale=numbers.noise_scale,
+        key=None if numbers.noise_scale is None else state.key,
         aux=state.aux,
         geometry_weights=(scalar(weights[0]), scalar(weights[1])) if spec.render.normals else None,
         sh_degree=scalar(current_sh_degree(config, step), "int32")
         if spec.dynamic_sh_degree
         else None,
-        rounding_seed=random_seed(config, step, 0x9E3779B9) if spec.storage != "float32" else None,
+        rounding_seed=numbers.rounding_seed,
         tile_keep_ratio=scalar(_tile_keep_ratio(config, step)) if spec.tile_sampling else None,
-        tile_seed=random_seed(config, step, 0x85EBCA6B) if spec.tile_sampling else None,
+        tile_seed=numbers.tile_seed,
         shn_threshold=scalar(state.shn_threshold) if spec.shn_gate else None,
         record=state.pairs.record,
     )

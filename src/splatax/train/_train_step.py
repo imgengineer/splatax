@@ -14,7 +14,7 @@ from ..densify import DefaultStats
 from ._ahead import compile_ahead, planned_capacity
 from ._batch import Batch, prepared
 from ._config import TrainConfig, means_learning_rate
-from ._inputs import step_arguments, step_spec
+from ._inputs import step_arguments, step_numbers, step_spec
 from ._pairs import check_pairs, pair_limits
 from ._pending import PendingUpdates, apply_updates, empty_updates, num_merged_steps
 from ._refine import Arrays, refine, refines_at, shrink, sort, sorts_at
@@ -78,7 +78,8 @@ def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
     if spec.defers_shN and not has_slots:
         pending = empty_updates(config, capacity, spec.num_cameras, device)
     state = state.replace(pending=pending, shn_threshold=threshold)
-    loss, new, key, record, aux = compiled_step(spec)(*step_arguments(state, images, spec))
+    run, numbers = compiled_step(spec), step_numbers(config, state.scene_scale, step, device)
+    loss, new, key, record, aux = run(*step_arguments(state, images, spec, numbers))
 
     stats = DefaultStats(new.grad2d, new.count, new.radii, state.stats.num_initial)
     arrays = Arrays(new.params, new.exp_avgs, new.exp_avg_sqs, dict(state.extras))

@@ -22,7 +22,10 @@ from splatax._src import compilation
 from splatax._src.compilation import compile_soon, jit, shapes, zeros
 from splatax.densify import DefaultStrategy, MCMCStrategy, bucket_capacity
 from splatax.train import TrainConfig, TrainState, _ahead, create_state, train_step
+from splatax.train._config import learning_rates, means_learning_rate, random_seed
+from splatax.train._inputs import numbers_shapes, step_numbers
 from splatax.train._pairs import PairBuffer, PairLimits, check_pairs, expected_size
+from splatax.train._refine import refines_at
 from splatax.train._state import first_capacity, training_capacity
 from splatax.train._step import StepSpec
 
@@ -210,6 +213,44 @@ def test_training_does_not_wait_for_changes_of_the_step(compiled_here, monkeypat
         (False, 0),
         (False, 1),
     }
+
+
+@pytest.mark.parametrize("strategy", [DefaultStrategy(), MCMCStrategy(refine_every=2)])
+def test_numbers_that_come_before_their_steps(strategy):
+    config = TrainConfig(strategy=strategy, tile_bwd_keep_ratio=0.5, seed=7)
+    device = jax.devices()[0]
+    expected_shapes = numbers_shapes(config, device)
+    for step in (0, 63, 64, 1_001, 29_999):
+        numbers = step_numbers(config, 2.5, step, device)
+        assert shapes(numbers) == expected_shapes
+        means_lr = means_learning_rate(config, 2.5, step)
+        rates = learning_rates(config, means_lr, step)
+        np.testing.assert_array_equal(numbers.learning_rates, rates)
+        assert numbers.rounding_seed == random_seed(config, step, 0x9E3779B9)
+        assert numbers.tile_seed == random_seed(config, step, 0x85EBCA6B)
+        if isinstance(strategy, MCMCStrategy):
+            has_noise = strategy.adds_noise_at(step) and not refines_at(config, step)
+            assert numbers.noise_scale == np.float32(means_lr * strategy.noise_lr * has_noise)
+        else:
+            assert numbers.noise_scale is None
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_steps_transfer_nothing_from_the_host(backend):
+    """Small transfers wait behind the copy of the next image, and the step for them."""
+    gaussians, batch = small_scene(120, sh_degree=2)
+    strategy = MCMCStrategy()  # It needs one more number.
+    config = TrainConfig(sh_degree=2, sh_degree_interval=1, strategy=strategy, max_steps=1_000)
+    with _backend_env(backend):
+        state = create_state(gaussians, config)
+        # After step 20, not every step reads the number of pairs. The updates of the higher
+        # harmonics wait for step 30, and the numbers of step 64 and later come in step 32.
+        for _ in range(21):
+            state, _ = train_step(state, batch)
+        with jax.transfer_guard_host_to_device("disallow_explicit"):
+            for _ in range(8):
+                state, metrics = train_step(state, batch)
+    assert state.step == 29 and np.isfinite(float(metrics.loss))
 
 
 @pytest.mark.parametrize(

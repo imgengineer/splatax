@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from .._src.compilation import compile_soon, shapes
 from ._batch import Batch, prepared
-from ._inputs import step_arguments, step_spec
+from ._inputs import numbers_shapes, step_arguments, step_spec
 from ._pairs import expected_size, pair_limits
 from ._pending import PendingUpdates, empty_updates
 from ._refine import Arrays, compile_refinement, refines_at
@@ -113,7 +113,8 @@ def _compile_step(state: TrainState, batch: Batch, spec: StepSpec) -> None:
     if spec.defers_shN:
         pending = empty_updates(config, spec.capacity, spec.num_cameras, device)
         state = state.replace(pending=pending)
-    compiled_step(spec)(*step_arguments(state.replace(stats=stats), batch, spec))
+    numbers = numbers_shapes(config, device)
+    compiled_step(spec)(*step_arguments(state.replace(stats=stats), batch, spec, numbers))
 
 
 def _compile_updates(state: TrainState, num_cameras: int) -> None:
