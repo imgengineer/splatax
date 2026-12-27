@@ -96,6 +96,15 @@ def _ptx_abs(val: ir.Value) -> ir.Value:
     return mgpu.utils.inline_ptx("abs.f32 $0, $1;", val, result_types=ir.F32Type.get())
 
 
+def _ptx_copy_i32(val: ir.Value) -> ir.Value:
+    """Copy an i32 in a way that the compiler does not see through.
+
+    It moves what depends only on ``val`` up to where ``val`` is known, out of loops and next to
+    loads. What depends on the copy stays behind it, and occupies no register before.
+    """
+    return llvm.inline_asm(val.type, [val], "mov.b32 $0, $1;", "=r,r", has_side_effects=True)
+
+
 def _mlir_sigmoid(op: ir.Value) -> ir.Value:
     """Use identical FP32 opacity math in prep, projection and the Adam chain rule."""
     f32 = ir.F32Type.get()

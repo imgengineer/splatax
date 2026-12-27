@@ -23,7 +23,7 @@ from _pallas_helpers import (
 from _training import small_scene
 from splatax import ActivatedGaussians, Cameras, RenderConfig, inference, ops, render
 from splatax._src import backend
-from splatax.losses import fused_l1_ssim_loss
+from splatax.losses import fused_l1_ssim_loss, ssim_loss
 from splatax.train import TrainConfig
 
 
@@ -309,13 +309,13 @@ def test_inference_same_on_both_backends(sh_compression):
 @pytest.mark.cute
 @pytest.mark.pallas
 def test_pallas_fused_loss_shapes_and_uint8(monkeypatch):
-    """Single-pass 2D SMEM Pallas L1+SSIM matches CuTe and pure JAX for float32/uint8 targets."""
+    """Single-pass Pallas L1+SSIM matches CuTe and pure JAX for float32/uint8 targets."""
     from splatax._src.cute.fused_loss import fused_loss_and_grad as fused_loss_cute
     from splatax._src.pallas.fused_loss import fused_loss_and_grad_pallas
     from splatax.losses import fused_l1_ssim_loss
 
     rng = np.random.default_rng(702)
-    for height, width in ((17, 23), (64, 80), (128, 160)):
+    for height, width in ((33, 1), (17, 23), (64, 80), (128, 160)):
         pred = jnp.asarray(rng.uniform(0.0, 1.0, size=(height, width, 3)), dtype=jnp.float32)
         tgt_f32 = jnp.asarray(rng.uniform(0.0, 1.0, size=(height, width, 3)), dtype=jnp.float32)
         tgt_u8 = jnp.asarray(rng.integers(0, 256, size=(height, width, 3)), dtype=jnp.uint8)
@@ -326,8 +326,33 @@ def test_pallas_fused_loss_shapes_and_uint8(monkeypatch):
             lj, gj = jax.jit(lambda x, y: jax.value_and_grad(fused_l1_ssim_loss)(x, y))(pred, tgt)
             np.testing.assert_allclose(float(lp), float(lc), atol=1e-5, rtol=1e-5)
             np.testing.assert_allclose(float(lp), float(lj), atol=1e-5, rtol=1e-5)
-            np.testing.assert_allclose(np.asarray(gp), np.asarray(gc), atol=1e-5, rtol=1e-5)
-            np.testing.assert_allclose(np.asarray(gp), np.asarray(gj), atol=1e-5, rtol=1e-5)
+            assert _rel_l2(gp, gc) < 1e-5
+            assert _rel_l2(gp, gj) < 1e-5
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize("dtype", ["float32", "uint8"])
+def test_pallas_fused_loss_with_a_fourth_channel_and_equal_pixels(dtype):
+    """The fourth channel has no gradient, and equal pixels have none of the L1 loss."""
+    from splatax._src.pallas.fused_loss import fused_loss_and_grad_pallas
+
+    rng = np.random.default_rng(704)
+    target = rng.integers(0, 256, size=(60, 130, 3)).astype(np.uint8)
+    target_f32 = target * np.float32(1 / 255)
+    pred = rng.uniform(size=(60, 130, 4)).astype(np.float32)
+    pred[:30, :, :3] = target_f32[:30]
+    loss, grad = fused_loss_and_grad_pallas(
+        jnp.asarray(pred), jnp.asarray(target if dtype == "uint8" else target_f32)
+    )
+    with _backend_env("jax"):
+        ssim, ssim_grad = jax.value_and_grad(ssim_loss)(pred[..., :3], target_f32)
+    difference = pred[..., :3] - target_f32
+    np.testing.assert_allclose(loss, 0.8 * np.abs(difference).mean() + 0.2 * ssim, rtol=1e-5)
+    # In JAX, the derivative of the absolute value at 0 is 1.
+    expected = 0.8 / difference.size * np.sign(difference) + 0.2 * ssim_grad
+    assert _rel_l2(grad[..., :3], expected) < 1e-5
+    np.testing.assert_array_equal(grad[..., 3], 0)
 
 
 @pytest.mark.gpu
@@ -339,8 +364,8 @@ def test_pallas_fused_loss_does_not_depend_on_the_tiles(monkeypatch):
     pred = jnp.asarray(rng.uniform(size=(250, 100, 3)), dtype=jnp.float32)
     target = jnp.asarray(rng.integers(0, 256, size=(250, 100, 3)), dtype=jnp.uint8)
     loss, grad = fused_loss.fused_loss_and_grad_pallas(pred, target)
-    for tile_height in (16, 48, 112, 256):
-        monkeypatch.setattr(fused_loss, "_tile_height", lambda *_, size=tile_height: size)
+    for tile_size in ((100, 16), (100, 250), (50, 48), (31, 7)):
+        monkeypatch.setattr(fused_loss, "_tile_size", lambda *_, size=tile_size: size)
         other_loss, other_grad = fused_loss.fused_loss_and_grad_pallas(pred, target)
         np.testing.assert_allclose(other_loss, loss, rtol=1e-6)
         np.testing.assert_array_equal(other_grad, grad)
