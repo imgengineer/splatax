@@ -26,9 +26,15 @@
 
 `splatax` 是面向 JAX 生态的高性能可微高斯泼溅（Gaussian Splatting）库，实现了 SIGGRAPH 2023 论文 [3D Gaussian Splatting for Real-Time Radiance Field Rendering](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) 提出的方法及其后续扩展：**3DGS**、**2DGS**、可用于畸变与卷帘快门相机的 **3DGUT**、**动态 4DGS** 与 **旋转式激光雷达（Spinning LiDAR）**。高斯与相机是不可变的 pytree，渲染是纯函数，训练步把一个状态变成下一个状态，因此 `jax.jit`、`jax.grad` 与 Optax 的用法和其他 JAX 程序完全相同。全部算子由三个相互独立的后端实现：**Pallas Mosaic GPU**、**CuTe DSL** 与 **Pure JAX**。
 
-`splatax` 最初移植自 [gsplat](https://github.com/nerfstudio-project/gsplat)。从 `v0.2.0` 起，API 改为遵循 JAX 与 Flax 的惯例，旧名称已删除，替代写法见[从 splatax v0.1 迁移](https://imgengineer.github.io/splatax/migration/migration_v02.html)；仍需要旧名称的程序可以继续使用 `v0.1.10`。
+`splatax` 最初移植自 [gsplat](https://github.com/nerfstudio-project/gsplat)。从 `v0.2.0` 起，API 改为遵循 JAX 与 Flax 的惯例，旧名称已删除，替代写法见[从 splatax v0.1 迁移](https://imgengineer.github.io/splatax/migration/migration_v02.html)；仍需要旧名称的程序可以继续使用 `v0.1.11`。
 
 ## 更新动态
+
+### v0.1.11
+
+- **修正 2DGS 的渲染**：在 GPU 上，`v0.1.1` 至 `v0.1.10` 会把个别紧贴相机的面元画到图像的大片区域，或者漏画。`near_plane` 取默认的 0.01 时，Mip-NeRF 360 的训练好的模型有 28% 的视角画错，测试视角的平均 PSNR 现在由 26.6 dB 升至 28.7 dB。建议所有渲染 2DGS 模型的用户更新。
+
+评测表沿用此前版本的结果。它们使用 0.2 的近平面，在这个设置下结果不变。3DGS 与 3DGUT 和 `v0.1.10` 相同。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### v0.1.10
 
@@ -400,10 +406,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # 安装完整测试依赖（CuTe 及跨后端对照测试需要 cute）
 uv sync --extra cute --group dev
 
-# 完整测试套件（v0.1.10 共 813 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
+# 完整测试套件（v0.1.11 共 815 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU 测试子集（v0.1.10 共 461 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 23 项在 CPU 上自动跳过，主要是 GPU 核函数回归测试）
+# CPU 测试子集（v0.1.11 共 461 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 23 项在 CPU 上自动跳过，主要是 GPU 核函数回归测试）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 完整测试套件的语句与分支覆盖率（CPU 测试子集可附加相同参数）
@@ -413,7 +419,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-b
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
 
-测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在 `v0.1.10` 上，完整测试套件（813 项，其中 2 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 91.59%（语句 93.51%，分支 81.62%）；CPU 测试子集（461 项，其中 438 项通过、23 项自动跳过）的总覆盖率为 34.28%（语句 33.82%，分支 36.71%）。两者的差距主要来自 `splatax._src.pallas` 与 `splatax._src.cute`：这两个包约占全部语句的 64.5%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。
+测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在 `v0.1.11` 上，完整测试套件（815 项，其中 2 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 91.59%（语句 93.50%，分支 81.60%）；CPU 测试子集（461 项，其中 438 项通过、23 项自动跳过）的总覆盖率为 34.28%（语句 33.81%，分支 36.71%）。两者的差距主要来自 `splatax._src.pallas` 与 `splatax._src.cute`：这两个包约占全部语句的 64.5%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。
 
 ## 文档、社区与开源许可
 

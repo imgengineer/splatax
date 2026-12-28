@@ -108,7 +108,7 @@ GitHub Actions CI 会运行 ``uv lock --check``，并检查 ``uv build`` 生成�
 
 .. code-block:: bash
 
-   git archive --format=tar.gz --prefix=splatax-0.1.10/ v0.1.10 -o splatax-0.1.10.tar.gz
+   git archive --format=tar.gz --prefix=splatax-0.1.11/ v0.1.11 -o splatax-0.1.11.tar.gz
 
 引用
 ----

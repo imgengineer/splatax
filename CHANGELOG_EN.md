@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians, cameras, and the state of a training are immutable pytrees, and pure functions map them to new ones. The old names are gone, and programs that need them can stay on 0.1.10. The [migration guide](docs/source_en/migration/migration_v02.rst) lists the new name for each old one. The options of `splatax-train` and `splatax-view` still work, except for `--shN-moment-dtype`, which is now `--storage`, and so do PLY files and the checkpoints of `splatax-train` 0.1. In the other direction, 0.1.10 cannot read new checkpoints.
+Up to 0.1.11, the API followed `gsplat`. It now follows JAX and Flax: Gaussians, cameras, and the state of a training are immutable pytrees, and pure functions map them to new ones. The old names are gone, and programs that need them can stay on 0.1.11. The [migration guide](docs/source_en/migration/migration_v02.rst) lists the new name for each old one. The options of `splatax-train` and `splatax-view` still work, except for `--shN-moment-dtype`, which is now `--storage`, and so do PLY files and the checkpoints of `splatax-train` 0.1. In the other direction, 0.1.11 cannot read new checkpoints.
 
 ### Changed
 - **Rendering**: `splatax.render(gaussians, cameras, config)` replaces `rasterization` and `rasterization_2dgs`. `RenderConfig` selects 3DGS, 2DGS, or 3DGUT and the images to compute, and the result has them by name, such as `out.rgb` and `out.depth`. Settings that do not go together raise an error.
@@ -61,18 +61,25 @@ Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians,
 - `examples/av_trainer.py` trained without compilation. A step now takes 22 ms instead of 2.9 s.
 
 ### Fixed
-- On a GPU, 2DGS drew some surfels over large parts of the image or left them out (0.1.1 to 0.1.10). This happened to surfels next to the camera whose ellipse of one standard deviation almost touches the plane of the camera. The center of their image can be 1e8 pixels away, and the kernels computed everything relative to it. With the default `near` of 0.01, trained models of the seven Mip-NeRF 360 scenes had wrong pixels in 28 % of the views, and the PSNR of the test views is now 28.7 dB on average instead of 26.6 dB. Trainings with 2DGS and their evaluations leave out everything closer than 0.2, so that this was rare there. The published numbers do not change.
-- On a GPU, the tile lists of 2DGS lacked some of the surfels that are seen almost edge-on, which changed one or two pixels of an image by up to 0.04 (0.1.3 to 0.1.10). The rounding errors of the ellipses around these surfels were larger than the surfels are thick. In large images, the lists also had many unnecessary entries for the same reason.
-- The model of a `--deterministic` run could differ in its last bits between two runs on a busy GPU, because XLA measures while it compiles which implementation of a small sum is faster. The steps are now compiled without these measurements. For 0.1.10, `XLA_FLAGS=--xla_gpu_autotune_level=0` has the same effect.
+- On a GPU, the tile lists of 2DGS lacked some of the surfels that are seen almost edge-on, which changed one or two pixels of an image by up to 0.04 (0.1.3 to 0.1.11). The rounding errors of the ellipses around these surfels were larger than the surfels are thick. In large images, the lists also had many unnecessary entries for the same reason.
+- The model of a `--deterministic` run could differ in its last bits between two runs on a busy GPU, because XLA measures while it compiles which implementation of a small sum is faster. The steps are now compiled without these measurements. For 0.1.11, `XLA_FLAGS=--xla_gpu_autotune_level=0` has the same effect.
 - On a GPU, `spherical_harmonics` read beyond the end of the coefficients for some shapes that need broadcasting, such as `(2, 1, N, K, 3)` with a batch of `(2, 3)` scenes. `splatax.ops.spherical_harmonics` evaluates these shapes in pure JAX.
 - A batch of scenes that share cameras with lens distortion got wrong images from the unscented transform (3DGUT).
-- On Hopper and Blackwell GPUs, the gradient of the camera in 2DGS was added to whatever was in memory if a step had one camera (0.1.2 to 0.1.10). Trainings with `pose_opt` could therefore learn wrong poses. A training on Counter was not affected.
+- On Hopper and Blackwell GPUs, the gradient of the camera in 2DGS was added to whatever was in memory if a step had one camera (0.1.2 to 0.1.11). Trainings with `pose_opt` could therefore learn wrong poses. A training on Counter was not affected.
 - The renderer of `splatax.inference` counted the tiles of a Gaussian and listed them with ellipses that could differ in the last bit. With the Pallas backend, one large Gaussian in about every fifth view of Counter therefore got a place too few or too many in the list. A pair of a tile and a Gaussian could be missing, or a place could keep what was in the memory before.
 - On a GPU, the gradient of the depth image of 3DGUT did not contain the depths of the Gaussians. In trainings on Counter with the depth loss, this made no difference to the PSNR and the error of the depths.
 
 ### Documentation & Benchmarks
 - The documentation describes the new API in both languages, and its samples have been run. New sections explain training loops with `splatax.densify` and how to train a Flax NNX network together with Gaussians.
 - The performance and quality numbers of the evaluation page and the READMEs are those of earlier releases and were not measured again.
+
+## [0.1.11] - 2026-12-27
+
+### Fixed
+- On a GPU, 2DGS drew some surfels over large parts of the image or left them out (0.1.1 to 0.1.10). This happened to surfels next to the camera whose ellipse of one standard deviation almost touches the plane of the camera. The center of their image can be 1e8 pixels away, and the kernels computed everything relative to it. With the default `near_plane` of 0.01, trained models of the seven Mip-NeRF 360 scenes had wrong pixels in 28% of the views, and the PSNR of the test views is now 28.7 dB on average instead of 26.6 dB.
+
+### Documentation & Benchmarks
+- The performance and quality numbers of the evaluation page and the READMEs are those of earlier releases and still hold. Training and evaluation of 2DGS leave out everything closer than 0.2. With this setting, the test views of the seven trained models change by at most 0.001 dB. The kernels of 3DGS and 3DGUT are those of `v0.1.10`. The model of a 2DGS training with `--deterministic` differs from that of `v0.1.10`.
 
 ## [0.1.10] - 2026-12-24
 

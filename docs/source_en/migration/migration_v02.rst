@@ -1,9 +1,9 @@
 Migrate from splatax v0.1
 =========================
 
-Up to v0.1.10, the API of ``splatax`` was that of ``gsplat``. Version 0.2.0 replaces it with pytrees
+Up to v0.1.11, the API of ``splatax`` was that of ``gsplat``. Version 0.2.0 replaces it with pytrees
 and pure functions in the style of JAX and Flax, and the old names are gone. Programs that need them
-can stay on v0.1.10. These parts work as before:
+can stay on v0.1.11. These parts work as before:
 
 - the options of ``splatax-train`` and ``splatax-view``, except for ``--shN-moment-dtype``, which is now
   ``--storage``,

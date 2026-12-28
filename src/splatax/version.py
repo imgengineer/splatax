@@ -4,4 +4,4 @@
 """Version of splatax."""
 
 #: Version string of the installed splatax package.
-__version__ = "0.1.10"
+__version__ = "0.1.11"

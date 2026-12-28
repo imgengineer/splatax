@@ -1,7 +1,7 @@
 从 splatax v0.1 迁移
 ====================
 
-到 v0.1.10 为止，``splatax`` 的 API 与 ``gsplat`` 相同。0.2.0 版换成 JAX 与 Flax 风格的 pytree 和纯函数，旧的名称已删除；仍需要它们的程序可以继续使用 v0.1.10。以下部分保持不变：
+到 v0.1.11 为止，``splatax`` 的 API 与 ``gsplat`` 相同。0.2.0 版换成 JAX 与 Flax 风格的 pytree 和纯函数，旧的名称已删除；仍需要它们的程序可以继续使用 v0.1.11。以下部分保持不变：
 
 - ``splatax-train`` 与 ``splatax-view`` 的选项（``--shN-moment-dtype`` 除外，它改为 ``--storage``），
 - PLY 文件，以及 ``splatax-train`` 的检查点（v0.2 可以从中续训），
