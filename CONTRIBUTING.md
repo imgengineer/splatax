@@ -122,7 +122,7 @@ uv lock --check
 uv build
 
 # Create a clean archival source tarball from a release tag (no .git or untracked files)
-git archive --format=tar.gz --prefix=splatax-0.1.10/ v0.1.10 -o splatax-0.1.10.tar.gz
+git archive --format=tar.gz --prefix=splatax-0.1.11/ v0.1.11 -o splatax-0.1.11.tar.gz
 ```
 
 ## Pull Request Process

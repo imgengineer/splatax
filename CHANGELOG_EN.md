@@ -8,6 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-27
+
+### Fixed
+- On a GPU, 2DGS drew some surfels over large parts of the image or left them out (0.1.1 to 0.1.10). This happened to surfels next to the camera whose ellipse of one standard deviation almost touches the plane of the camera. The center of their image can be 1e8 pixels away, and the kernels computed everything relative to it. With the default `near_plane` of 0.01, trained models of the seven Mip-NeRF 360 scenes had wrong pixels in 28% of the views, and the PSNR of the test views is now 28.7 dB on average instead of 26.6 dB.
+
+### Documentation & Benchmarks
+- The performance and quality numbers of the evaluation page and the READMEs are those of earlier releases and still hold. Training and evaluation of 2DGS leave out everything closer than 0.2. With this setting, the test views of the seven trained models change by at most 0.001 dB. The kernels of 3DGS and 3DGUT are those of `v0.1.10`. The model of a 2DGS training with `--deterministic` differs from that of `v0.1.10`.
+
 ## [0.1.10] - 2026-12-24
 
 ### Changed

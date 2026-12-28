@@ -28,6 +28,12 @@
 
 ## News
 
+### v0.1.11
+
+- **Corrected 2DGS Rendering**: On a GPU, `v0.1.1` to `v0.1.10` drew some surfels next to the camera over large parts of the image or left them out. With the default `near_plane` of 0.01, trained Mip-NeRF 360 models had wrong pixels in 28% of the views. The PSNR of their test views is now 28.7 dB on average instead of 26.6 dB. We recommend this update to everyone who renders 2DGS models.
+
+The evaluation tables show the results of earlier releases. They use a near plane of 0.2, with which the results do not change. 3DGS and 3DGUT are the same as in `v0.1.10`. See [CHANGELOG_EN.md](https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md) for all changes.
+
 ### v0.1.10
 
 - **Before You Upgrade**: `splatax-train` uses capacity buckets by default, so the model of a `--deterministic` run differs from that of `v0.1.9`. `--no-use-bucketing` restores the old behavior. `--absgrad` in the two COLMAP examples uses a densification threshold of 0.0006, and `examples/simple_trainer_2dgs.py` undistorts images with lens distortion first.
@@ -405,10 +411,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # Install the full test dependencies (CuTe and cross-backend comparisons need the cute extra)
 uv sync --extra cute --group dev
 
-# Full test suite (813 tests in v0.1.10, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
+# Full test suite (815 tests in v0.1.11, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU test subset (461 tests in v0.1.10, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 23 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
+# CPU test subset (461 tests in v0.1.11, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 23 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # Statement and branch coverage of the full test suite (the same options apply to the CPU test subset)
@@ -418,7 +424,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-b
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
 
-Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. For `v0.1.10`, the full test suite (813 tests: 811 passed, 2 skipped) passes on an RTX 5090 with a total coverage of 91.59% (statements 93.51%, branches 81.62%), and the CPU test subset (461 tests: 438 passed, 23 skipped automatically on CPU) reaches a total of 34.28% (statements 33.82%, branches 36.71%). The gap comes mainly from `splatax.pallas` and `splatax.kernels`: these two packages hold about 64.5% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.
+Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. For `v0.1.11`, the full test suite (815 tests: 813 passed, 2 skipped) passes on an RTX 5090 with a total coverage of 91.59% (statements 93.50%, branches 81.60%), and the CPU test subset (461 tests: 438 passed, 23 skipped automatically on CPU) reaches a total of 34.28% (statements 33.81%, branches 36.71%). The gap comes mainly from `splatax.pallas` and `splatax.kernels`: these two packages hold about 64.5% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.
 
 ## Documentation, Contributing & License
 
