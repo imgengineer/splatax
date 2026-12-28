@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -27,6 +28,7 @@ from ..constants import ALPHA_THRESHOLD, TRANSMITTANCE_THRESHOLD
 from ._isect_accutile import _mlir_row_conic
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mlir_flow import _compare, _float, _int
 from ._ptx import (
     _inline_ptx,
     _ptx_abs,
@@ -34,10 +36,9 @@ from ._ptx import (
     _ptx_ld_global_v2_f32,
     _ptx_ld_global_v2_i32,
     _ptx_ld_global_v4_f32,
-    _ptx_ld_shared_f32,
-    _ptx_ld_shared_v4_f32,
     _ptx_lg2_approx,
     _ptx_rcp_approx,
+    _ptx_rsqrt_approx,
     _ptx_sqrt_approx,
     _ptx_st_global_v2_i32,
     _ptx_st_global_v4_f32,
@@ -176,82 +177,64 @@ def _mlir_ellipse_min_sigma_le(
     return arith.ori(unbounded, arith.cmpf(arith.CmpFPredicate.OLE, s_min, limit))
 
 
-def _mlir_subtile_hits(
-    addr: ir.Value,
-    cull_slot: int,
-    cx: ir.Value,
-    cy: ir.Value,
-    *,
-    split_x: bool,
-    scaled_conic: bool = False,
-) -> tuple[ir.Value, ir.Value]:
-    """Cull two 4x4 forward half-warps or top/bottom 8x4 backward regions sharing rcp & axis."""
-    f32 = ir.F32Type.get()
-    c05_f = arith.constant(f32, 0.5)
-    mx, my, c0, c1 = _ptx_ld_shared_v4_f32(addr, 0)
-    c2 = _ptx_ld_shared_f32(addr, 16)
-    limit = _ptx_ld_shared_f32(addr, cull_slot * 4)
-    hx = 1.5 if split_x else 3.5
-    hy = 1.5
-    c_hx = arith.constant(f32, float(hx + _CULL_EXTENT_ABS))
-    c_hy = arith.constant(f32, float(hy + _CULL_EXTENT_ABS))
+#: Lower bits of a pair with the index of its Gaussian, if the others say which pixels it reaches.
+_INDEX_BITS: int = 24
 
-    def _clamp(v: ir.Value, lo: ir.Value, hi: ir.Value) -> ir.Value:
-        return arith.minnumf(arith.maxnumf(v, lo), hi)
 
-    c1_eff = arith.mulf(c05_f, c1) if scaled_conic else c1
-    c1_inv_c2 = arith.mulf(c1_eff, _ptx_rcp_approx(c2))
-    c1_inv_c0 = arith.mulf(c1_eff, _ptx_rcp_approx(c0))
-    unbounded = arith.cmpf(
-        arith.CmpFPredicate.OEQ,
-        limit,
-        arith.constant(f32, -math.inf if scaled_conic else math.inf),
-    )
+def _pairs_have_groups(n_rows: int) -> bool:
+    """Whether the forward kernel for tiles of 16 pixels leaves its groups of pixels in the pairs.
 
-    def _eval_hit(dx: ir.Value, dy: ir.Value) -> ir.Value:
-        if scaled_conic:
-            e_min = math_d.fma(
-                dx,
-                math_d.fma(c0, dx, arith.mulf(c1, dy)),
-                arith.mulf(arith.mulf(c2, dy), dy),
-            )
-            return arith.ori(unbounded, arith.cmpf(arith.CmpFPredicate.OGE, e_min, limit))
-        diag = math_d.fma(c0, arith.mulf(dx, dx), arith.mulf(c2, arith.mulf(dy, dy)))
-        s_min = math_d.fma(c1, arith.mulf(dx, dy), arith.mulf(c05_f, diag))
-        return arith.ori(unbounded, arith.cmpf(arith.CmpFPredicate.OLE, s_min, limit))
+    The 8 upper bits of a pair say which of the 8 groups of 8 x 4 pixels of the tile the Gaussian
+    reaches. With more rows of Gaussians, their indices need these bits, and the groups an array.
+    """
+    return n_rows <= 1 << _INDEX_BITS
 
-    if split_x:
-        y_min = arith.subf(cy, c_hy)
-        y_max = arith.addf(cy, c_hy)
-        ye = _clamp(my, y_min, y_max)
-        px_h_base = math_d.fma(c1_inv_c0, arith.subf(my, ye), mx)
 
-        def _hit_x(offset: float) -> ir.Value:
-            cx_h = arith.addf(cx, arith.constant(f32, offset))
-            x_min = arith.subf(cx_h, c_hx)
-            x_max = arith.addf(cx_h, c_hx)
-            xe = _clamp(mx, x_min, x_max)
-            py_v = _clamp(math_d.fma(c1_inv_c2, arith.subf(mx, xe), my), y_min, y_max)
-            px_h = _clamp(px_h_base, x_min, x_max)
-            return _eval_hit(arith.subf(mx, px_h), arith.subf(my, py_v))
+def _mlir_blocks_of_tile(
+    mean: Sequence[ir.Value], conic: Sequence[ir.Value], limit: ir.Value
+) -> ir.Value:
+    """Which blocks of 4 x 4 pixels of a tile a Gaussian reaches: 16 bits, from left to right first.
 
-        return _hit_x(-2.0), _hit_x(2.0)
+    The mean is relative to the corner of the tile, and the conic that of ``_mlir_row_conic``, whose
+    quadratic form ``c0 dx^2 + c1 dx dy + c2 dy^2`` is at least ``limit`` where a pixel can see the
+    Gaussian. That is the ellipse ``|dx + s dy| <= sqrt(size - k dy^2)``. For each row of blocks,
+    this function finds its range of ``x`` between the centers of the first and the last pixels.
+    """
+    add, sub, mul, fma = arith.addf, arith.subf, arith.mulf, math_d.fma
+    (mx, my), (c0, c1, c2) = mean, conic
+    inverse = _ptx_rcp_approx(c0)
+    s = mul(_float(0.5), mul(c1, inverse))
+    k = fma(arith.negf(s), s, mul(c2, inverse))
+    size = mul(limit, inverse)
+    # ``dy`` at the end of the ellipse with the largest ``x``. At the other end, it is the negative.
+    ratio = mul(size, _ptx_rcp_approx(k))
+    farthest = mul(mul(s, ratio), _ptx_rsqrt_approx(fma(mul(s, s), ratio, size)))
+    blocks = _int(0)
+    for row in range(4):
+        low = sub(my, _float(4 * row + 3.5 + _CULL_EXTENT_ABS))
+        high = sub(my, _float(4 * row + 0.5 - _CULL_EXTENT_ABS))
 
-    x_min = arith.subf(cx, c_hx)
-    x_max = arith.addf(cx, c_hx)
-    xe = _clamp(mx, x_min, x_max)
-    py_v_base = math_d.fma(c1_inv_c2, arith.subf(mx, xe), my)
+        def end_of_range(dy: ir.Value, combine: Callable[..., ir.Value]) -> ir.Value:
+            """Least or largest ``x`` in this row, NaN if the ellipse does not reach it."""
+            dy = arith.minnumf(arith.maxnumf(dy, low), high)
+            width = _ptx_sqrt_approx(fma(mul(arith.negf(k), dy), dy, size))
+            return combine(fma(s, dy, mx), width)
 
-    def _hit_y(offset: float) -> ir.Value:
-        cy_h = arith.addf(cy, arith.constant(f32, offset))
-        y_min = arith.subf(cy_h, c_hy)
-        y_max = arith.addf(cy_h, c_hy)
-        ye = _clamp(my, y_min, y_max)
-        px_h = _clamp(math_d.fma(c1_inv_c0, arith.subf(my, ye), mx), x_min, x_max)
-        py_v = _clamp(py_v_base, y_min, y_max)
-        return _eval_hit(arith.subf(mx, px_h), arith.subf(my, py_v))
-
-    return _hit_y(-2.0), _hit_y(2.0)
+        left = end_of_range(arith.negf(farthest), sub)
+        right = end_of_range(farthest, add)
+        # Columns of blocks, none if they are NaN
+        quarter, edge = _float(0.25), _CULL_EXTENT_ABS
+        first = arith.minnumf(fma(left, quarter, _float(-(3.5 + edge) / 4)), _float(8.0))
+        last = arith.maxnumf(fma(right, quarter, _float(-(0.5 - edge) / 4)), _float(-8.0))
+        i32 = blocks.type
+        first = arith.maxsi(arith.fptosi(i32, math_d.ceil(first)), _int(0))
+        last = arith.minsi(arith.fptosi(i32, math_d.floor(last)), _int(3))
+        columns = arith.andi(
+            arith.shli(_int(15), first), arith.shrui(_int(15), arith.subi(_int(3), last))
+        )
+        blocks = arith.ori(blocks, arith.shli(columns, _int(4 * row)))
+    is_unsafe = _compare("OEQ", limit, _float(-math.inf))
+    return arith.select(is_unsafe, _int((1 << 16) - 1), blocks)
 
 
 def _mlir_reaches_rect(

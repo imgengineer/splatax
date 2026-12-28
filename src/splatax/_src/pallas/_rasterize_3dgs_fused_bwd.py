@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import itertools
-import math
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -273,6 +272,7 @@ def _backward_3dgs_pallas_fused(
     v_rgb_1d: Array,
     v_alpha_1d: Array,
     tails_1d: Array,
+    groups_1d: Array,
     *,
     m_count: int,
     n_imgs: int,
@@ -301,16 +301,18 @@ def _backward_3dgs_pallas_fused(
     with 8 x 16 pixels for one segment of its list, and goes through the segment from the back, in
     chunks of 32 Gaussians:
 
-    1. Each lane loads one Gaussian and tests which of the four groups of 8 x 4 pixels it reaches.
+    1. Each lane loads one Gaussian if it reaches one of the four groups of 8 x 4 pixels.
     2. For each Gaussian that reaches any, each lane evaluates its pixel in these groups and undoes
        the blending. The state of a pixel is the transmittance and the color behind the Gaussian
        times the cotangents.
     3. The lanes add up the numbers of the Gaussian, see ``_plan_sums``. With one atomic
        instruction, each lane then adds one of them to the gradients.
 
-    ``tails_1d`` has the first step and the end of the last segment of each list. Behind it, the
-    state is that of the final pixel. ``split_state`` has the colors of the images, and the number,
-    the tiles with steps, and the state of the checkpoints that end the other segments.
+    ``fid_1d`` and ``groups_1d`` are the pairs and their groups of pixels as the forward kernel
+    returns them. ``tails_1d`` has the first step and the end of the last segment of each list.
+    Behind it, the state is that of the final pixel. ``split_state`` has the colors of the images,
+    and the number, the tiles with steps, and the state of the checkpoints that end the other
+    segments.
 
     With ``mask_sh_grad``, the gradients of colors that are 0 are left out. With ``gid_slot``, this
     number of a row is the index of the Gaussian in the gradients. With ``as_rows``, the gradients
@@ -370,6 +372,9 @@ def _backward_3dgs_pallas_fused(
         "v_rgb": v_rgb_1d,
         "gaussians": packed_1d,
     }
+    in_pairs = aux._pairs_have_groups(packed_1d.size // aos_stride)
+    if not in_pairs:
+        arrays["groups"] = groups_1d
     if has_bg:
         arrays["bg"] = bg_1d
     if has_alpha_grad:
@@ -602,49 +607,30 @@ def _backward_3dgs_pallas_fused(
                 top = arith.maxsi(top, last)
             step_max = arith.minsi(top, arith.subi(step_end, _int(1)))
 
-            def load_ids(top: ir.Value) -> ir.Value:
-                """Rows of the Gaussians of a chunk, for steps before the segment its first one."""
+            def load_pairs(top: ir.Value) -> list[ir.Value]:
+                """Row of the Gaussian and groups of pixels of each pair of a chunk.
+
+                Steps before the segment have those of its first one.
+                """
                 step = arith.addi(arith.subi(top, _int(_CHUNK - 1)), lane_here())
-                at = arith.addi(list_start, arith.maxsi(step, step_min))
-                return memref_d.load(ref["fid"], [arith.index_cast(index, at)])
+                at = arith.index_cast(index, arith.addi(list_start, arith.maxsi(step, step_min)))
+                pair = memref_d.load(ref["fid"], [at])
+                if in_pairs:
+                    bits = arith.shrui(pair, _int(aux._INDEX_BITS))
+                    pair = arith.andi(pair, _int((1 << aux._INDEX_BITS) - 1))
+                else:
+                    bits = arith.extui(i32, memref_d.load(ref["groups"], [at]))
+                return [pair, arith.shrui(bits, half)]
 
-            def reaches(
-                mean: Sequence[ir.Value], conic: Sequence[ir.Value], limit: ir.Value, lane: ir.Value
+            def chunk(
+                top: ir.Value, ids: ir.Value, bits: ir.Value, *state: ir.Value
             ) -> list[ir.Value]:
-                """Whether a Gaussian reaches each group of pixels, see ``_mlir_subtile_hits``."""
-                (mx, my), (c0, c1, c2) = mean, conic
-                cx = add(px, sub(_float(3.5), arith.sitofp(f32, arith.andi(lane, _int(7)))))
-                cy = add(py, sub(_float(1.5), arith.sitofp(f32, arith.shrui(lane, _int(3)))))
-                half_w = _float(3.5 + aux._CULL_EXTENT_ABS)
-                half_h = _float(1.5 + aux._CULL_EXTENT_ABS)
-
-                def clamp(v: ir.Value, low: ir.Value, high: ir.Value) -> ir.Value:
-                    return arith.minnumf(arith.maxnumf(v, low), high)
-
-                half_c1 = mul(_float(0.5), c1)
-                by_c2 = mul(half_c1, _ptx_rcp_approx(c2))
-                by_c0 = mul(half_c1, _ptx_rcp_approx(c0))
-                always = _compare("OEQ", limit, _float(-math.inf))
-                left, right = sub(cx, half_w), add(cx, half_w)
-                y_at = fma(by_c2, sub(mx, clamp(mx, left, right)), my)
-                hits = []
-                for j in range(_GROUPS):
-                    center = add(cy, _float(4.0 * j)) if j else cy
-                    upper, lower = sub(center, half_h), add(center, half_h)
-                    x_at = fma(by_c0, sub(my, clamp(my, upper, lower)), mx)
-                    dx = sub(mx, clamp(x_at, left, right))
-                    dy = sub(my, clamp(y_at, upper, lower))
-                    e = fma(dx, fma(c0, dx, mul(c1, dy)), mul(mul(c2, dy), dy))
-                    hits.append(arith.ori(always, _compare("OGE", e, limit)))
-                return hits
-
-            def chunk(top: ir.Value, ids: ir.Value, *state: ir.Value) -> list[ir.Value]:
                 lane = lane_here()
                 first = arith.subi(top, _int(_CHUNK - 1))
                 step = arith.addi(first, lane)
-                next_ids = load_ids(arith.subi(top, _int(_CHUNK)))
+                next_pairs = load_pairs(arith.subi(top, _int(_CHUNK)))
 
-                def test() -> list[ir.Value]:
+                def load_row() -> None:
                     at = arith.muli(arith.extsi(i64, ids), arith.constant(i64, aos_stride))
                     row = [
                         x
@@ -654,17 +640,12 @@ def _backward_3dgs_pallas_fused(
                         )
                     ]
                     mean, conic, opacity, colors = row[:2], row[2:5], row[5], row[6 : 6 + cdim]
-                    if cull_slot is None:
-                        limit = mul(aux._mlir_cull_limit(*conic, opacity), _float(aux._NEG_LOG2E))
-                        conic = _mlir_row_conic(conic)
-                    else:
+                    if cull_slot is not None:
                         limit = row[cull_slot]
-                    hits = [
-                        arith.andi(hit, _compare("sle", step, last))
-                        for hit, last in zip(
-                            reaches(mean, conic, limit, lane), lasts_of_warp, strict=True
-                        )
-                    ]
+                    elif is_deterministic:
+                        limit = mul(aux._mlir_cull_limit(*conic, opacity), _float(aux._NEG_LOG2E))
+                    if cull_slot is None:
+                        conic = _mlir_row_conic(conic)
                     adding = _int(sum(bit for k, bit in bit_of.items() if not 6 <= k < 6 + cdim))
                     for c, color in enumerate(colors):
                         bit = _int(bit_of[6 + c])
@@ -681,10 +662,16 @@ def _backward_3dgs_pallas_fused(
                     to = _smem_addr_u32(slots, arith.muli(lane, _int(slot)))
                     for j in range(0, slot, 4):
                         _ptx_st_shared_v4_f32(*values[j : j + 4], to, 4 * j)
-                    return hits
 
-                is_step = _compare("sge", step, step_min)
-                hits = _if(is_step, test, [false] * _GROUPS, [i1] * _GROUPS)
+                # In a half of a tile, every second bit belongs to its groups.
+                is_step, is_any = _compare("sge", step, step_min), false
+                hits = []
+                for j, last in enumerate(lasts_of_warp):
+                    is_hit = _compare("ne", arith.andi(bits, _int(1 << 2 * j)), none)
+                    is_hit = arith.andi(is_hit, _compare("sle", step, last))
+                    hits.append(arith.andi(is_hit, is_step))
+                    is_any = arith.ori(is_any, hits[-1])
+                _if(is_any, load_row)
                 masks = [_ptx_vote_ballot(hit) for hit in hits]
                 bits = masks[0]
                 for mask in masks[1:]:
@@ -706,7 +693,7 @@ def _backward_3dgs_pallas_fused(
                     lambda bits, *_: _compare("ne", bits, none),
                     next_gaussian,
                 )
-                return [arith.subi(top, _int(_CHUNK)), next_ids, *state]
+                return [arith.subi(top, _int(_CHUNK)), *next_pairs, *state]
 
             def blend(
                 step: ir.Value,
@@ -793,8 +780,8 @@ def _backward_3dgs_pallas_fused(
                 return new_state
 
             _while(
-                [i32, i32, *([f32] * len(state))],
-                [step_max, load_ids(step_max), *state],
+                [i32, i32, i32, *([f32] * len(state))],
+                [step_max, *load_pairs(step_max), *state],
                 lambda top, *_: _compare("sge", top, step_min),
                 chunk,
             )

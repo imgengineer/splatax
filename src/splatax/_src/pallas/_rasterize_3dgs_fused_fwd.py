@@ -23,12 +23,14 @@ from jaxlib.mlir.dialects import (
 )
 
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, TRANSMITTANCE_THRESHOLD
+from ._isect_accutile import _mlir_row_conic
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mlir_flow import _compare, _float, _if, _int, _while
 from ._ptx import (
     _ptx_bar_red_or_cta,
-    _ptx_brev,
-    _ptx_clz,
+    _ptx_bfind,
+    _ptx_bit,
     _ptx_cp_async_16_u32,
     _ptx_cp_async_commit,
     _ptx_cp_async_wait_all,
@@ -50,14 +52,20 @@ from ._rasterize_3dgs_aux import (
     _BWD_SPLIT_STRIDE,
     _FWD_FUSED_AOS_CHUNK,
     _FWD_FUSED_SOA_CHUNK,
-    _NEG_HALF_LOG2E,
+    _INDEX_BITS,
     _NEG_LOG2E,
     _aos_cull_slot_3dgs,
+    _mlir_blocks_of_tile,
+    _mlir_cull_limit,
     _mlir_reaches_rect,
-    _mlir_subtile_hits,
+    _pairs_have_groups,
 )
 from ._splitk import _mlir_ckpt_doublings, _mlir_splitk_store_planes
 from ._worklist import mgpu_planar_snake_2d
+
+#: Bits of the float that a pixel has as its ``y`` once it is opaque, about 1e18, plus the slot of
+#: the Gaussian that ended it.
+_DEAD: int = 0x5D800000
 
 
 def _forward_3dgs_pallas_fused(
@@ -100,6 +108,9 @@ def _forward_3dgs_pallas_fused(
     transmittance and the last step of each pixel, and for each tile the first step after its last
     checkpoint and the number of steps until all pixels were opaque (both only if there are pairs).
     With ``split_max_ckpts``, the checkpoints follow: their number, tiles and steps, and planes.
+    With ``use_aos``, the last ones are the pairs and the groups of 8 x 4 pixels that they reach, a
+    bit for each group from left to right first, for the steps until all pixels were opaque. If
+    ``_pairs_have_groups``, these are in the pairs, and otherwise in an array of bytes.
     """
     pixels = n_imgs * height * width
     bwd_pixels = pixels if save_bwd_state else 1
@@ -121,18 +132,23 @@ def _forward_3dgs_pallas_fused(
     )
     n_ck_ch = 1 + cdim
     n_attr = 6 + cdim
+    # A warp evaluates two Gaussians at once, so that it waits less for the results.
+    at_once = 2 if cdim <= 4 else 1
     n_vecs = aos_stride // 4
     cull_slot = _aos_cull_slot_3dgs(cdim, aos_stride) if use_aos else None
     has_to = tile_order_1d is not None
     n_ro = 10 + int(has_to) + (3 if use_fwd_split else 0)
     n_alias = 1 if use_split else 0
     has_tails = save_bwd_state and n_isects > 0
-    n_wo = 4 + int(has_tails) + (3 if use_split else 0) + (2 if use_fwd_split else 0)
+    has_groups = has_tails and use_aos
+    in_pairs = has_groups and _pairs_have_groups(packed_1d.size // aos_stride)
+    n_wo = 4 + int(has_tails) + (3 if use_split else 0)
+    n_wo += (2 if use_fwd_split else 0) + int(has_groups and not in_pairs)
 
     def kernel(*k_args):
         ro_refs = k_args[:n_ro]
         out_refs = k_args[n_ro + n_alias : n_ro + n_alias + n_wo]
-        scratch_refs = k_args[n_ro + n_alias + n_wo :]
+        scratch_refs = k_args[n_ro + n_alias + n_wo + int(in_pairs) :]
         if has_to:
             tile_global_arg = jnp.int32(0)
         else:
@@ -151,9 +167,12 @@ def _forward_3dgs_pallas_fused(
             *((_REF_WO,) if has_tails else ()),
             *((_REF_RW, _REF_WO, _REF_WO) if use_split else ()),
             *((_REF_WO, _REF_WO) if use_fwd_split else ()),
+            *((_REF_WO,) if has_groups and not in_pairs else ()),
         )
         arg_types: tuple[object, ...] = (
-            *((_REF_RO,) * n_ro),
+            *((_REF_RO,) * 5),
+            _REF_RW if in_pairs else _REF_RO,
+            *((_REF_RO,) * (n_ro - 6)),
             *out_arg_types,
             *((_REF_RW,) * len(scratch_refs)),
             plgpu.Layout.WG_SPLAT,
@@ -180,7 +199,8 @@ def _forward_3dgs_pallas_fused(
                 fs_meta_ir, fs_task_ir, fs_flag_ir = ir_args[fs_base : fs_base + 3]
             else:
                 fs_meta_ir = fs_task_ir = fs_flag_ir = None
-            out_ir = ir_args[n_ro : n_ro + n_wo]
+            out_ir = list(ir_args[n_ro : n_ro + n_wo])
+            groups_ir = fid_ir if in_pairs else out_ir.pop() if has_groups else None
             out_rgb_ir, out_alpha_ir, out_ft_ir, out_ll_ir = out_ir[:4]
             tails_ir = out_ir[4] if has_tails else None
             if use_split:
@@ -276,7 +296,6 @@ def _forward_3dgs_pallas_fused(
             c0_f32 = arith.constant(f32, 0.0)
             c05_f32 = arith.constant(f32, 0.5)
             c1_f32 = arith.constant(f32, 1.0)
-            c_neg_log2e = arith.constant(f32, float(_NEG_LOG2E))
             c_max_alpha = arith.constant(f32, float(MAX_ALPHA))
             c_alpha_thr = arith.constant(f32, float(ALPHA_THRESHOLD))
             c_t_thr = arith.constant(f32, float(TRANSMITTANCE_THRESHOLD))
@@ -317,11 +336,13 @@ def _forward_3dgs_pallas_fused(
                 b_idx_init = _smem_base_u32(s_idx_ir)
                 b_aos_f = _smem_base_u32(s_aos_ir) if use_aos else None
                 b_attr_f = _smem_base_u32(s_attr_ir) if not use_aos else None
-                if_l0_meta = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, lane, c0_i32))
-                with ir.InsertionPoint(if_l0_meta.then_block):
-                    _ptx_st_shared_f32(w_cx, _smem_addr_u32(b_meta_f, warp), 32)
-                    _ptx_st_shared_f32(w_cy, _smem_addr_u32(b_meta_f, warp), 64)
-                    scf.yield_([])
+                if not use_aos:
+
+                    def _store_center() -> None:
+                        _ptx_st_shared_f32(w_cx, _smem_addr_u32(b_meta_f, warp), 32)
+                        _ptx_st_shared_f32(w_cy, _smem_addr_u32(b_meta_f, warp), 64)
+
+                    _if(_compare("eq", lane, c0_i32), _store_center)
                 tile_idx = arith.index_cast(idx_ty, tile_global)
                 start = memref_d.load(off_ir, [tile_idx])
                 next_t = arith.addi(tile_global, c1_i32)
@@ -369,6 +390,10 @@ def _forward_3dgs_pallas_fused(
                         memref_d.store(c0_i32, s_ckpt_ir, [arith.constant(idx_ty, 1)])
                         _ptx_st_shared_i32(c0_i32, b_meta_f, 100)
                     _ptx_st_shared_i32(tile_global, b_meta_f, 8)
+                    if use_aos:  # The corner of the tile
+                        for i, first in enumerate((tx, ty)):
+                            corner = arith.sitofp(f32, arith.shli(first, _int(4)))
+                            _ptx_st_shared_f32(corner, b_meta_f, 32 + 4 * i)
                     _ptx_st_shared_i32(start, b_meta_f, 12)
                     _ptx_st_shared_i32(end_rel, b_meta_f, 16)
                     # The last segment needs no checkpoint, but takes more time the longer it is.
@@ -417,7 +442,9 @@ def _forward_3dgs_pallas_fused(
                             with ir.InsertionPoint(if_pv.else_block):
                                 scf.yield_([cm1_i32])
                             p_gid = if_pv.results[0]
-                            s_idx_off = arith.addi(buf_off, tid_i32)
+                            # The first of 32 Gaussians has the last slot, so that its bit is the
+                            # highest one.
+                            s_idx_off = arith.addi(buf_off, arith.xori(tid_i32, _int(31)))
                             _ptx_st_shared_i32(p_gid, _smem_addr_u32(b_idx_s, s_idx_off))
                             if_pg = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, p_gid, c0_i32))
                             with ir.InsertionPoint(if_pg.then_block):
@@ -434,12 +461,66 @@ def _forward_3dgs_pallas_fused(
                             scf.yield_([])
                         _ptx_cp_async_commit()
 
+                    def _find_blocks(buf_off: ir.Value, rel_base_v: ir.Value) -> None:
+                        """Replace the indices of a chunk by the blocks that the Gaussians reach.
+
+                        The lanes that have loaded the chunk do this for all warps.
+                        """
+                        slot = arith.addi(buf_off, tid_i32)
+                        place = _smem_addr_u32(_ptx_ld_shared_i32(b_meta_f, 24), slot)
+
+                        def find() -> list[ir.Value]:
+                            assert b_aos_f is not None
+                            row = _smem_addr_u32(b_aos_f, arith.muli(slot, _int(aos_stride)))
+                            mx, my, *conic = _ptx_ld_shared_v4_f32(row, 0)
+                            c2, opacity = _ptx_ld_shared_v2_f32(row, 16)
+                            conic.append(c2)
+                            if cull_slot is not None:
+                                limit = _ptx_ld_shared_f32(row, cull_slot * 4)
+                            else:
+                                limit = _mlir_cull_limit(*conic, opacity)
+                                limit = arith.mulf(limit, _float(_NEG_LOG2E))
+                                conic = _mlir_row_conic(conic)
+                            left, top = _ptx_ld_shared_v2_f32(b_meta_f, 32)
+                            mean = arith.subf(mx, left), arith.subf(my, top)
+                            return [_mlir_blocks_of_tile(mean, conic, limit)]
+
+                        def save_groups(gid: ir.Value, blocks: ir.Value) -> None:
+                            """Join the blocks that are next to each other, and then their bits."""
+                            assert groups_ir is not None
+                            bits = blocks
+                            for shift, mask in ((1, 0x5555), (1, 0x3333), (2, 0x0F0F), (4, 0x00FF)):
+                                bits = arith.ori(bits, arith.shrui(bits, _int(shift)))
+                                bits = arith.andi(bits, _int(mask))
+                            step = arith.addi(rel_base_v, arith.xori(tid_i32, _int(31)))
+                            pair = arith.addi(_ptx_ld_shared_i32(b_meta_f, 12), step)
+                            if in_pairs:
+                                bits = arith.ori(gid, arith.shli(bits, _int(_INDEX_BITS)))
+                            else:
+                                bits = arith.trunci(ir.IntegerType.get_signless(8), bits)
+                            memref_d.store(bits, groups_ir, [arith.index_cast(idx_ty, pair)])
+
+                        def replace() -> None:
+                            gid = _ptx_ld_shared_i32(place)
+
+                            def find_and_save() -> list[ir.Value]:
+                                (blocks,) = find()
+                                if has_groups:
+                                    save_groups(gid, blocks)
+                                return [blocks]
+
+                            is_there = _compare("sge", gid, c0_i32)
+                            (blocks,) = _if(is_there, find_and_save, [c0_i32], [i32])
+                            _ptx_st_shared_i32(blocks, place)
+
+                        _if(_compare("slt", tid_i32, c_chunk_i32), replace)
+
                     def _load_fwd_soa_chunk(rel_base_v: ir.Value) -> None:
                         assert s_idx_ir is not None and s_attr_ir is not None
                         start_s = _ptx_ld_shared_i32(b_meta_f, 12)
                         end_rel_s = _ptx_ld_shared_i32(b_meta_f, 16)
                         k_off = arith.andi(tid_i32, arith.constant(i32, chunk_sz - 1))
-                        k_off_idx = arith.index_cast(idx_ty, k_off)
+                        k_off_idx = arith.index_cast(idx_ty, arith.xori(k_off, _int(31)))
                         grp = arith.shrui(tid_i32, arith.constant(i32, 6))
                         rel_pos = arith.addi(rel_base_v, k_off)
                         p_valid = arith.cmpi(arith.CmpIPredicate.slt, rel_pos, end_rel_s)
@@ -561,10 +642,159 @@ def _forward_3dgs_pallas_fused(
                                 scf.yield_([])
                         gpu_d.barrier()
 
+                    def _hits(slot: ir.Value) -> list[ir.Value]:
+                        """Whether the Gaussian in a slot reaches the left and the right block."""
+                        place = _smem_addr_u32(_ptx_ld_shared_i32(b_meta_f, 24), slot)
+                        found = _ptx_ld_shared_i32(place)
+                        if use_aos:
+                            blocks = arith.shrui(found, arith.shli(warp, c1_i32))
+                            return [
+                                _compare("ne", arith.andi(blocks, _int(1 << k)), c0_i32)
+                                for k in range(2)
+                            ]
+
+                        def test() -> list[ir.Value]:
+                            at = _smem_addr_u32(b_attr_f, slot)
+                            numbers = [_ptx_ld_shared_f32(at, k * chunk_sz * 4) for k in range(6)]
+                            of_warp = _smem_addr_u32(b_meta_f, warp)
+                            center = [_ptx_ld_shared_f32(of_warp, k) for k in (32, 64)]
+                            return [_mlir_reaches_rect(*numbers, *center, 3.5, 1.5)]
+
+                        (hit,) = _if(_compare("sge", found, c0_i32), test, [c0_i1], [i1])
+                        return [hit, hit]
+
+                    def _load_gaussian(base: ir.Value, slot: ir.Value) -> list[ir.Value]:
+                        """Mean, conic of ``_mlir_row_conic``, opacity and colors."""
+                        if use_aos:
+                            at = _smem_addr_u32(base, arith.muli(slot, _int(aos_stride)))
+                            row = [*_ptx_ld_shared_v4_f32(at, 0), *_ptx_ld_shared_v4_f32(at, 16)]
+                            while len(row) < n_attr:
+                                rest, offset = n_attr - len(row), 4 * len(row)
+                                if rest > 2:
+                                    row += _ptx_ld_shared_v4_f32(at, offset)
+                                elif rest == 2:
+                                    row += _ptx_ld_shared_v2_f32(at, offset)
+                                else:
+                                    row.append(_ptx_ld_shared_f32(at, offset))
+                        else:
+                            at = _smem_addr_u32(base, slot)
+                            row = [_ptx_ld_shared_f32(at, k * chunk_sz * 4) for k in range(n_attr)]
+                        if cull_slot is None:
+                            row[2:5] = _mlir_row_conic(row[2:5])
+                        return row[:n_attr]
+
+                    def _shade_32(
+                        first_step: ir.Value, first_slot: ir.Value, state: list[ir.Value]
+                    ) -> list[ir.Value]:
+                        """Blend the Gaussians in 32 slots, the last one first."""
+                        alive_bal = _ptx_vote_ballot(state[0])
+                        return _if(
+                            _compare("ne", alive_bal, c0_i32),
+                            lambda: _shade(alive_bal, first_step, first_slot, state),
+                            state,
+                            [i1, *ep_tys],
+                        )
+
+                    def _shade(
+                        alive_bal: ir.Value,
+                        first_step: ir.Value,
+                        first_slot: ir.Value,
+                        state: list[ir.Value],
+                    ) -> list[ir.Value]:
+                        was_alive, t_0, last_0, *acc_0 = state
+                        # The Gaussians that reach the block of a lane, if one of its pixels lives
+                        bits = c0_i32
+                        lanes = (0xFFFF, -0x10000)
+                        for k, hit in enumerate(_hits(arith.addi(first_slot, lane))):
+                            of_block = _compare("ne", arith.andi(alive_bal, _int(lanes[k])), c0_i32)
+                            found = arith.select(of_block, _ptx_vote_ballot(hit), c0_i32)
+                            is_mine = _compare("sge", lane, _int(16)) if k else None
+                            bits = found if is_mine is None else arith.select(is_mine, found, bits)
+
+                        stride = aos_stride if use_aos else 1
+                        base = b_aos_f if use_aos else b_attr_f
+                        assert base is not None
+                        base = _smem_addr_u32(base, arith.muli(first_slot, _int(stride)))
+
+                        def lives(y: ir.Value) -> ir.Value:
+                            return _compare("slt", arith.bitcast(i32, y), _int(_DEAD))
+
+                        def alpha_at(
+                            gaussian: list[ir.Value], y: ir.Value
+                        ) -> tuple[ir.Value, ir.Value]:
+                            """Alpha of a Gaussian at the pixel, and whether it is visible."""
+                            mx, my, c0, c1, c2, opacity = gaussian[:6]
+                            dx, dy = arith.subf(mx, px_f), arith.subf(my, y)
+                            # The backward pass undoes the blending, so its exponents have to
+                            # round in the same way.
+                            e = math_d.fma(
+                                dy,
+                                math_d.fma(c2, dy, arith.mulf(c1, dx)),
+                                arith.mulf(c0, arith.mulf(dx, dx)),
+                            )
+                            alpha = arith.minnumf(
+                                arith.mulf(opacity, _ptx_ex2_approx(e)), c_max_alpha
+                            )
+                            seen = arith.andi(
+                                _compare("OLE", e, c0_f32), _compare("OGE", alpha, c_alpha_thr)
+                            )
+                            return alpha, seen
+
+                        def visit(bits: ir.Value, *old: ir.Value) -> list[ir.Value]:
+                            """Blend the next Gaussians. All but the first one can be missing."""
+                            t, y, *acc = old
+                            found, k = [], c0_i32
+                            for i in range(at_once):
+                                is_there = _compare("ne", bits, c0_i32) if i else None
+                                place = _ptx_bfind(bits)
+                                k = place if is_there is None else arith.select(is_there, place, k)
+                                bits = arith.xori(bits, _ptx_bit(place))
+                                gaussian = _load_gaussian(base, k)
+                                alpha, seen = alpha_at(gaussian, y)
+                                if is_there is not None:
+                                    seen = arith.andi(seen, is_there)
+                                found.append((k, gaussian[6:], alpha, seen))
+                            dies = c0_i1
+                            for i, (k, colors, alpha, seen) in enumerate(found):
+                                if i:
+                                    seen = arith.andi(seen, arith.xori(dies, c1_i1))
+                                weight = arith.mulf(alpha, t)
+                                rest = arith.subf(t, weight)
+                                is_open = _compare("OGT", rest, c_t_thr)
+                                blends = arith.andi(seen, is_open)
+                                dies = arith.andi(seen, arith.xori(is_open, c1_i1))
+                                t = arith.select(blends, rest, t)
+                                acc = [
+                                    arith.select(blends, math_d.fma(weight, c, a), a)
+                                    for c, a in zip(colors, acc, strict=True)
+                                ]
+                                death = arith.bitcast(f32, arith.addi(k, _int(_DEAD)))
+                                y = arith.select(dies, death, y)
+                            return [bits, t, y, *acc]
+
+                        # No collectives of the warp in the loop: each lane stops at its own death
+                        # or without a further Gaussian.
+                        y_0 = arith.select(was_alive, py_f, arith.bitcast(f32, _int(_DEAD)))
+                        _, t, y, *acc = _while(
+                            [i32, *([f32] * (2 + cdim))],
+                            [bits, t_0, y_0, *acc_0],
+                            lambda bits, _, y, *__: arith.andi(
+                                _compare("ne", bits, c0_i32), lives(y)
+                            ),
+                            visit,
+                        )
+                        is_alive = lives(y)
+                        has_died = arith.andi(was_alive, arith.xori(is_alive, c1_i1))
+                        # Slot k has step 31 - k. The step before the death can be the last one.
+                        slot = arith.subi(arith.bitcast(i32, y), _int(_DEAD))
+                        before = arith.addi(first_step, arith.subi(_int(30), slot))
+                        return [is_alive, t, arith.select(has_died, before, last_0), *acc]
+
                     init_any = _ptx_bar_red_or_cta(in_p)
                     if use_aos:
                         _issue_fwd_aos_chunk(c0_i32, c0_i32)
                         _ptx_cp_async_wait_all()
+                        _find_blocks(c0_i32, c0_i32)
                         gpu_d.barrier()
                         outer_tys = [i32, i32, i1, i1, *ep_tys]
                         outer_init = [
@@ -630,217 +860,13 @@ def _forward_3dgs_pallas_fused(
                         else:
                             _load_fwd_soa_chunk(rel_w)
 
-                        k_state_tys = [i1, *ep_tys]
-                        k_tys = [i32, *k_state_tys]
-                        cur_state: list[ir.Value] = [a_w, t_w, last_w, *acc_w]
-                        c_aos_str_i32 = arith.constant(i32, aos_stride)
-                        for half_i in range(2):
-                            h_off_i32 = arith.constant(i32, half_i * 32)
-                            alive_bal = _ptx_vote_ballot(cur_state[0])
-                            if_wa_h = scf.IfOp(
-                                arith.cmpi(arith.CmpIPredicate.ne, alive_bal, c0_i32),
-                                k_state_tys,
-                                has_else=True,
+                        k_res: list[ir.Value] = [a_w, t_w, last_w, *acc_w]
+                        for first in range(0, chunk_sz, 32):
+                            k_res = _shade_32(
+                                arith.addi(rel_w, _int(first)) if first else rel_w,
+                                arith.addi(cur_off_i32_f, _int(first)) if first else cur_off_i32_f,
+                                k_res,
                             )
-                            with ir.InsertionPoint(if_wa_h.then_block):
-                                k_l_i32 = lane if half_i == 0 else arith.addi(h_off_i32, lane)
-                                slot_l_i32 = (
-                                    arith.addi(cur_off_i32_f, k_l_i32) if use_aos else k_l_i32
-                                )
-                                b_idx_c = _ptx_ld_shared_i32(b_meta_f, 24)
-                                g_l = _ptx_ld_shared_i32(_smem_addr_u32(b_idx_c, slot_l_i32))
-                                if_gl = scf.IfOp(
-                                    arith.cmpi(arith.CmpIPredicate.sge, g_l, c0_i32),
-                                    [i1, i1],
-                                    has_else=True,
-                                )
-                                with ir.InsertionPoint(if_gl.then_block):
-                                    w_cx_c = _ptx_ld_shared_f32(_smem_addr_u32(b_meta_f, warp), 32)
-                                    w_cy_c = _ptx_ld_shared_f32(_smem_addr_u32(b_meta_f, warp), 64)
-                                    if cull_slot is not None:
-                                        assert b_aos_f is not None
-                                        sb_l_u32 = _smem_addr_u32(
-                                            b_aos_f, arith.muli(slot_l_i32, c_aos_str_i32)
-                                        )
-                                        rl_l, rr_l = _mlir_subtile_hits(
-                                            sb_l_u32,
-                                            cull_slot,
-                                            w_cx_c,
-                                            w_cy_c,
-                                            split_x=True,
-                                            scaled_conic=True,
-                                        )
-                                    elif use_aos:
-                                        assert b_aos_f is not None
-                                        sb_l_u32 = _smem_addr_u32(
-                                            b_aos_f, arith.muli(slot_l_i32, c_aos_str_i32)
-                                        )
-                                        mx_l, my_l, c0_l, c1_l = _ptx_ld_shared_v4_f32(sb_l_u32, 0)
-                                        c2_l, op_l = _ptx_ld_shared_v2_f32(sb_l_u32, 16)
-                                    else:
-                                        assert b_attr_f is not None
-                                        sa_l_u32 = _smem_addr_u32(b_attr_f, k_l_i32)
-                                        mx_l = _ptx_ld_shared_f32(sa_l_u32, 0)
-                                        my_l = _ptx_ld_shared_f32(sa_l_u32, chunk_sz * 4)
-                                        c0_l = _ptx_ld_shared_f32(sa_l_u32, 2 * chunk_sz * 4)
-                                        c1_l = _ptx_ld_shared_f32(sa_l_u32, 3 * chunk_sz * 4)
-                                        c2_l = _ptx_ld_shared_f32(sa_l_u32, 4 * chunk_sz * 4)
-                                        op_l = _ptx_ld_shared_f32(sa_l_u32, 5 * chunk_sz * 4)
-                                    if cull_slot is None:
-                                        reach_l = _mlir_reaches_rect(
-                                            mx_l,
-                                            my_l,
-                                            c0_l,
-                                            c1_l,
-                                            c2_l,
-                                            op_l,
-                                            w_cx_c,
-                                            w_cy_c,
-                                            3.5,
-                                            1.5,
-                                        )
-                                        rl_l = reach_l
-                                        rr_l = reach_l
-                                    scf.yield_([rl_l, rr_l])
-                                with ir.InsertionPoint(if_gl.else_block):
-                                    scf.yield_([c0_i1, c0_i1])
-                                alive_l = arith.cmpi(
-                                    arith.CmpIPredicate.ne,
-                                    arith.andi(alive_bal, arith.constant(i32, 0xFFFF)),
-                                    c0_i32,
-                                )
-                                alive_r = arith.cmpi(
-                                    arith.CmpIPredicate.ne,
-                                    arith.shrui(alive_bal, arith.constant(i32, 16)),
-                                    c0_i32,
-                                )
-                                mask_l = arith.select(
-                                    alive_l, _ptx_vote_ballot(if_gl.results[0]), c0_i32
-                                )
-                                mask_r = arith.select(
-                                    alive_r, _ptx_vote_ballot(if_gl.results[1]), c0_i32
-                                )
-                                hit_mask0 = arith.select(
-                                    arith.cmpi(
-                                        arith.CmpIPredicate.sge, lane, arith.constant(i32, 16)
-                                    ),
-                                    mask_r,
-                                    mask_l,
-                                )
-
-                                b_aos_h = (
-                                    _smem_addr_u32(
-                                        b_aos_f,
-                                        arith.muli(
-                                            arith.addi(cur_off_i32_f, h_off_i32)
-                                            if half_i == 1
-                                            else cur_off_i32_f,
-                                            c_aos_str_i32,
-                                        ),
-                                    )
-                                    if use_aos
-                                    else None
-                                )
-                                rel_h = rel_w if half_i == 0 else arith.addi(rel_w, h_off_i32)
-                                k_loop = scf.WhileOp(k_tys, [hit_mask0, *cur_state])
-                                k_before = k_loop.before.blocks.append(*k_tys)
-                                with ir.InsertionPoint(k_before):
-                                    m_cur = k_before.arguments[0]
-                                    ka = k_before.arguments[1]
-                                    my_act = arith.andi(
-                                        ka, arith.cmpi(arith.CmpIPredicate.ne, m_cur, c0_i32)
-                                    )
-                                    # No warp collectives in the loop. Each pixel can stop
-                                    # at its own transmittance cutoff or an empty mask.
-                                    scf.condition(my_act, list(k_before.arguments))
-                                k_after = k_loop.after.blocks.append(*k_tys)
-                                with ir.InsertionPoint(k_after):
-                                    m_v = k_after.arguments[0]
-                                    k_rel = _ptx_clz(_ptx_brev(m_v))
-                                    next_m = arith.andi(m_v, arith.subi(m_v, c1_i32))
-                                    cur_t = k_after.arguments[2]
-                                    cur_last = k_after.arguments[3]
-                                    cur_acc = list(k_after.arguments[4 : 4 + cdim])
-                                    if use_aos:
-                                        assert b_aos_h is not None
-                                        sb_k_u32 = _smem_addr_u32(
-                                            b_aos_h, arith.muli(k_rel, c_aos_str_i32)
-                                        )
-                                        mx_k, my_k, c0_attr, c1_attr = _ptx_ld_shared_v4_f32(
-                                            sb_k_u32, 0
-                                        )
-                                        c2_attr, op_attr = _ptx_ld_shared_v2_f32(sb_k_u32, 16)
-
-                                        def _ld_col(c_i: int) -> ir.Value:
-                                            return _ptx_ld_shared_f32(sb_k_u32, (6 + c_i) * 4)
-                                    else:
-                                        assert b_attr_f is not None
-                                        k_i32 = (
-                                            k_rel if half_i == 0 else arith.addi(h_off_i32, k_rel)
-                                        )
-                                        sa_k_u32 = _smem_addr_u32(b_attr_f, k_i32)
-                                        mx_k = _ptx_ld_shared_f32(sa_k_u32, 0)
-                                        my_k = _ptx_ld_shared_f32(sa_k_u32, chunk_sz * 4)
-                                        c0_attr = _ptx_ld_shared_f32(sa_k_u32, 2 * chunk_sz * 4)
-                                        c1_attr = _ptx_ld_shared_f32(sa_k_u32, 3 * chunk_sz * 4)
-                                        c2_attr = _ptx_ld_shared_f32(sa_k_u32, 4 * chunk_sz * 4)
-                                        op_attr = _ptx_ld_shared_f32(sa_k_u32, 5 * chunk_sz * 4)
-
-                                        def _ld_col(c_i: int) -> ir.Value:
-                                            return _ptx_ld_shared_f32(
-                                                sa_k_u32, (6 + c_i) * chunk_sz * 4
-                                            )
-
-                                    cols = [_ld_col(c) for c in range(cdim)] if cdim == 3 else None
-                                    dx = arith.subf(mx_k, px_f)
-                                    dy = arith.subf(my_k, py_f)
-                                    if use_aos and cull_slot is not None:
-                                        s0_k, s1_k, s2_k = c0_attr, c1_attr, c2_attr
-                                    else:
-                                        c_nh = arith.constant(f32, float(_NEG_HALF_LOG2E))
-                                        s0_k = arith.mulf(c0_attr, c_nh)
-                                        s1_k = arith.mulf(c1_attr, c_neg_log2e)
-                                        s2_k = arith.mulf(c2_attr, c_nh)
-                                    # The backward pass undoes the blending, so its exponents have
-                                    # to round in the same way.
-                                    e_p = math_d.fma(
-                                        dy,
-                                        math_d.fma(s2_k, dy, arith.mulf(s1_k, dx)),
-                                        arith.mulf(s0_k, arith.mulf(dx, dx)),
-                                    )
-                                    ok_p = arith.cmpf(arith.CmpFPredicate.OLE, e_p, c0_f32)
-                                    ra_p = arith.mulf(op_attr, _ptx_ex2_approx(e_p))
-                                    a_p = arith.minnumf(ra_p, c_max_alpha)
-                                    hit_p = arith.andi(
-                                        ok_p, arith.cmpf(arith.CmpFPredicate.OGE, a_p, c_alpha_thr)
-                                    )
-                                    fac = arith.mulf(a_p, cur_t)
-                                    next_t = arith.subf(cur_t, fac)
-                                    keep_p = arith.andi(
-                                        hit_p, arith.cmpf(arith.CmpFPredicate.OGT, next_t, c_t_thr)
-                                    )
-                                    n_alive = arith.select(hit_p, keep_p, arith.constant(i1, 1))
-                                    if_keep = scf.IfOp(keep_p, ep_tys, has_else=True)
-                                    with ir.InsertionPoint(if_keep.then_block):
-                                        new_acc = [
-                                            math_d.fma(
-                                                fac,
-                                                cols[c] if cols is not None else _ld_col(c),
-                                                cur_acc[c],
-                                            )
-                                            for c in range(cdim)
-                                        ]
-                                        cur_step = arith.addi(rel_h, k_rel)
-                                        scf.yield_([next_t, cur_step, *new_acc])
-                                    with ir.InsertionPoint(if_keep.else_block):
-                                        scf.yield_([cur_t, cur_last, *cur_acc])
-                                    scf.yield_([next_m, n_alive, *list(if_keep.results)])
-                                scf.yield_(list(k_loop.results[1:]))
-                            with ir.InsertionPoint(if_wa_h.else_block):
-                                scf.yield_(cur_state)
-                            cur_state = list(if_wa_h.results)
-
-                        k_res = cur_state
                         next_alive = k_res[0]
                         rel_next = arith.addi(rel_w, c_chunk_i32)
                         if use_aos:
@@ -849,6 +875,7 @@ def _forward_3dgs_pallas_fused(
                             if_wait = scf.IfOp(has_next_e)
                             with ir.InsertionPoint(if_wait.then_block):
                                 _ptx_cp_async_wait_all()
+                                _find_blocks(arith.xori(cur_off_i32_f, c_chunk_i32), rel_next)
                                 scf.yield_([])
                             next_any = _ptx_bar_red_or_cta(next_alive)
                             if use_split:
@@ -913,8 +940,11 @@ def _forward_3dgs_pallas_fused(
                         with ir.InsertionPoint(if_steps.then_block):
                             _ptx_st_shared_i32(chunk_loop.results[0], b_meta_f, 100)
                             scf.yield_([])
-                    ep_start = (3 if use_fwd_split else 4) if use_aos else 3
-                    scf.yield_(list(chunk_loop.results[ep_start:]))
+                    alive_e, t_e, last_e, *acc_e = chunk_loop.results[3 if use_aos else 2 :]
+                    # A pixel that is still alive can have been blended up to the end.
+                    final = arith.subi(_ptx_ld_shared_i32(b_meta_f, 16), c1_i32)
+                    last_e = arith.select(alive_e, final, last_e)
+                    scf.yield_([*([alive_e] if use_fwd_split else []), t_e, last_e, *acc_e])
                 with ir.InsertionPoint(if_work.else_block):
                     if use_fwd_split:
                         scf.yield_([in_p, c1_f32, cm1_i32, *([c0_f32] * cdim)])
@@ -1118,15 +1148,29 @@ def _forward_3dgs_pallas_fused(
             if use_fwd_split
             else ()
         ),
+        *(
+            (jax.ShapeDtypeStruct((n_isects,), jnp.int32 if in_pairs else jnp.uint8),)
+            if has_groups
+            else ()
+        ),
     )
-    return mgpu_call(
+    aliases = {n_ro: 5} if use_split else {}
+    if in_pairs:
+        aliases[5] = len(out_shapes) - 1
+    outputs = mgpu_call(
         kernel,
         out_shape=out_shapes,
         grid=(total_tiles + (int(fwd_split_max_tasks) if use_fwd_split else 0),),
-        input_output_aliases={n_ro: 5} if use_split else {},
+        input_output_aliases=aliases,
         scratch_types=scratch_types,
-        uninit_outputs=(use_split or use_fwd_split),
+        uninit_outputs=(use_split or use_fwd_split or has_groups),
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
     )(*fwd_call_args)
+    if not has_groups:
+        return outputs
+    *outputs, groups = outputs
+    if in_pairs:
+        return *outputs, groups, jnp.zeros((1,), jnp.uint8)
+    return *outputs, fid_1d, groups

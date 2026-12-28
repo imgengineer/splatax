@@ -1001,6 +1001,74 @@ def test_3dgs_aos_forward_culling_is_exact(
         np.testing.assert_array_equal(alpha_aos, alpha_all)
 
 
+def _blocks_of_tile(gaussians: np.ndarray) -> np.ndarray:
+    """``_mlir_blocks_of_tile`` in a thread for each row: mean, conic, and opacity."""
+    from jax.pallas import mosaic_gpu as plgpu
+    from jaxlib.mlir import ir
+    from jaxlib.mlir.dialects import arith, gpu as gpu_d, memref as memref_d
+
+    from splatax._src.pallas import _rasterize_3dgs_aux as aux
+    from splatax._src.pallas._isect_accutile import _mlir_row_conic
+    from splatax._src.pallas._mgpu import mgpu_call
+    from splatax._src.pallas._mgpu_mem import _REF_RO, _REF_WO
+
+    def kernel(*refs):
+        @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_WO), return_type=())
+        def run(ctx, rows, out):
+            del ctx
+            index = ir.IndexType.get()
+            block, lane = gpu_d.block_id(gpu_d.Dimension.x), gpu_d.thread_id(gpu_d.Dimension.x)
+            at = arith.addi(arith.muli(block, arith.constant(index, 32)), lane)
+            first = arith.muli(at, arith.constant(index, 6))
+            mx, my, *conic, opacity = (
+                memref_d.load(rows, [arith.addi(first, arith.constant(index, k))]) for k in range(6)
+            )
+            limit = aux._mlir_cull_limit(*conic, opacity)
+            limit = arith.mulf(limit, arith.constant(ir.F32Type.get(), aux._NEG_LOG2E))
+            blocks = aux._mlir_blocks_of_tile((mx, my), _mlir_row_conic(conic), limit)
+            memref_d.store(blocks, out, [at])
+
+        run(*refs)
+
+    shape = jax.ShapeDtypeStruct((len(gaussians),), jnp.int32)
+    call = mgpu_call(kernel, out_shape=shape, grid=(len(gaussians) // 32,))
+    return np.asarray(call(jnp.asarray(gaussians.ravel(), jnp.float32)))
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_3dgs_blocks_of_tile():
+    """The blocks of 4 x 4 pixels for a Gaussian have all pixels that see it, and few others."""
+    rng = np.random.default_rng(0)
+    n = 32 * 1024
+    # From a twentieth of a pixel to several tiles, up to a thousand times longer than wide
+    means = rng.uniform(-40.0, 56.0, (n, 2))
+    snap = rng.random(n) < 0.3  # to centers and borders of pixels
+    means[snap] = np.round(2.0 * means[snap]) / 2.0
+    major = np.exp(rng.uniform(np.log(0.05), np.log(60.0), n))
+    minor = np.maximum(major * np.exp(-rng.uniform(0.0, 7.0, n)), 1e-3)
+    angle = np.where(rng.random(n) < 0.1, np.pi / 2 * rng.integers(0, 4, n), rng.uniform(0, 7, n))
+    c, s = np.cos(angle), np.sin(angle)
+    a, b = major**-2.0, minor**-2.0
+    conics = np.stack([c * c * a + s * s * b, c * s * (a - b), s * s * a + c * c * b], axis=-1)
+    opacities = np.where(rng.random(n) < 0.5, rng.uniform(0.8, 3.0, n) / 255, rng.random(n))
+    gaussians = np.concatenate([means, conics, opacities[:, None]], axis=-1).astype(np.float32)
+    found = (_blocks_of_tile(gaussians)[:, None] >> np.arange(16)) & 1
+
+    mx, my, a, b, c, opacity = gaussians.astype(float).T[..., None, None]
+    dx, dy = mx - (np.arange(16) + 0.5), my - (np.arange(16)[:, None] + 0.5)
+    alpha = opacity * np.exp(-0.5 * (a * dx * dx + 2 * b * dx * dy + c * dy * dy))
+    is_seen = (alpha > (1 - 1e-6) / 255).reshape(n, 4, 4, 4, 4).any(axis=(2, 4)).reshape(n, 16)
+    assert is_seen.sum() > 10_000
+    assert not np.any(is_seen & (found == 0))
+    # The rounding of very thin ones is not known, so they get all blocks.
+    a, b, c = conics.T
+    is_safe = a * c < 9e3 * (a * c - b * b)
+    assert found[is_safe].sum() < 1.05 * is_seen[is_safe].sum()
+    is_wide = is_safe & (minor > 1.0)
+    assert found[is_wide].sum() < 1.01 * is_seen[is_wide].sum()
+
+
 @pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas

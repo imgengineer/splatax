@@ -295,8 +295,11 @@ def _rast3d_pallas_fwd(
     rgb, alpha, final_t, last_local = fwd_out[:4]
     placeholder = jnp.zeros((1,), dtype=jnp.float32)
     i32_dummy = jnp.zeros((1,), dtype=jnp.int32)
-    # The fused kernel for tiles of 16 pixels also returns the ends of the tile lists.
-    tails = fwd_out[4] if len(fwd_out) > 4 else i32_dummy
+    tails = groups = i32_dummy
+    if use_aos and len(fwd_out) > 4:
+        # The fused kernel for tiles of 16 pixels also returns the ends of the tile lists, and which
+        # pixels the Gaussian of each pair reaches.
+        tails, (fid_a, groups) = fwd_out[4], fwd_out[-2:]
     split_res = (placeholder, i32_dummy, i32_dummy, placeholder)
     if split_max_ckpts > 0:
         split_res = (rgb, *fwd_out[5:8])
@@ -321,6 +324,7 @@ def _rast3d_pallas_fwd(
         final_t,
         last_local,
         tails,
+        groups,
         brightest,
         *split_res,
         rad_v if has_zero_radii else i32_dummy,
@@ -356,9 +360,9 @@ def _rast3d_pallas_bwd(
 ):
     del has_radii, has_colors, has_pair_count
     m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local = res[:11]
-    tails, brightest = res[11:13]
-    split_res = res[13:17]
-    zero_rad_v = res[17]
+    tails, groups, brightest = res[11:14]
+    split_res = res[14:18]
+    zero_rad_v = res[18]
     aos_stride = _aos_stride_3dgs(cdim)
     use_aos = (
         has_rows or mask_sh_grad or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
@@ -417,6 +421,7 @@ def _rast3d_pallas_bwd(
         mask_sh_grad=mask_sh_grad and use_aos,
         zero_words=zero_words,
         tails_1d=tails,
+        groups_1d=groups,
         as_rows=has_grad_rows,
     )
     gbg = gbg if has_bg else jnp.zeros_like(bg)

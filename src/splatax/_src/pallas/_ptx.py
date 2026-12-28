@@ -193,6 +193,20 @@ def _ptx_clz(val: ir.Value) -> ir.Value:
     )
 
 
+def _ptx_bfind(val: ir.Value) -> ir.Value:
+    """Place of the highest bit that is set, -1 if there is none."""
+    return mgpu.utils.inline_ptx(
+        "bfind.u32 $0, $1;", val, result_types=ir.IntegerType.get_signless(32)
+    )
+
+
+def _ptx_bit(place: ir.Value) -> ir.Value:
+    """Number with only the bit at ``place``, 0 for the place -1."""
+    return mgpu.utils.inline_ptx(
+        "bmsk.clamp.b32 $0, $1, 1;", place, result_types=ir.IntegerType.get_signless(32)
+    )
+
+
 def _ptx_brev(val: ir.Value) -> ir.Value:
     """Emit hardware 32-bit bit reverse ``brev.b32``."""
     return mgpu.utils.inline_ptx(

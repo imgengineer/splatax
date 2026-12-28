@@ -208,6 +208,67 @@ def test_gradient_rows(absgrad, deterministic):
         np.testing.assert_allclose(x, y, rtol=1e-3, atol=1e-5 * float(jnp.abs(y).max(initial=1e-9)))
 
 
+def test_long_lists(monkeypatch):
+    """The forward kernel goes through long lists in segments, and saves the groups of each pair."""
+    from splatax._src.pallas import _rasterize_3dgs_aux as aux, _rasterize_3dgs_generic as generic
+    from splatax._src.pallas._rasterize_3dgs_fused_bwd import gradient_row
+    from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
+
+    n, tiles = 6000, 16
+    size = 16 * tiles
+    rng = np.random.default_rng(0)
+    axes = rng.normal(size=(n, 2, 2)) * np.exp(rng.normal(1.0, 0.8, (n, 1, 1)))
+    conics = np.linalg.inv(axes @ axes.transpose(0, 2, 1) + 0.2 * np.eye(2))
+    arrays = (
+        rng.uniform(70, 110, (1, n, 2)),
+        np.stack([conics[:, 0, 0], conics[:, 0, 1], conics[:, 1, 1]], axis=-1)[None],
+        rng.random((1, n, 3)),
+        rng.uniform(0.003, 0.045, (1, n)),
+    )
+    # Two tiles have long lists, and the pixels in the middle become opaque.
+    lists = [np.sort(rng.choice(n, 100, replace=False)) for _ in range(tiles * tiles)]
+    lists[5 * tiles + 5], lists[5 * tiles + 6] = np.arange(n), np.arange(4000)
+    offsets = np.cumsum([0, *map(len, lists)])[:-1].reshape(1, tiles, tiles)
+    v_rgb = jnp.asarray(rng.normal(size=(1, size, size, 3)), jnp.float32)
+
+    def run():
+        def loss(rows):
+            rgb, alpha = rasterize_3dgs_pallas(
+                *(jnp.asarray(x, jnp.float32) for x in arrays),
+                size,
+                size,
+                16,
+                jnp.asarray(offsets, jnp.int32),
+                jnp.asarray(np.concatenate(lists), jnp.int32),
+                has_alpha_grad=False,
+                deterministic=True,
+                grad_rows=rows,
+            )
+            return jnp.sum(rgb * v_rgb), (rgb, alpha)
+
+        zeros = jnp.zeros((1, n, gradient_row(3, False, True)))
+        rows, images = jax.jit(jax.grad(loss, has_aux=True))(zeros)
+        return *images, _as_floats(rows)
+
+    join, joined = generic._combine_fwd_split_3dgs, []
+    monkeypatch.setattr(
+        generic, "_combine_fwd_split_3dgs", lambda *a, **k: joined.append(1) or join(*a, **k)
+    )
+    rgb, alpha, grads = run()
+    is_opaque = alpha[0, 80:96, 80:112] > 1 - 2e-4
+    assert joined and 0.1 < jnp.mean(is_opaque) < 0.9
+    with monkeypatch.context() as patch:
+        # More Gaussians need all bits of a pair, and the groups go to an array of their own.
+        patch.setattr(aux, "_INDEX_BITS", 0)
+        for x, y in zip(run(), (rgb, alpha, grads), strict=True):
+            np.testing.assert_array_equal(x, y)
+    joined.clear()
+    monkeypatch.setattr(generic, "_FWD_SPLIT_MIN_LEN_3DGS", 1 << 30)
+    for x, y, atol in zip(run(), (rgb, alpha, grads), (5e-6, 1e-6, 1e-3), strict=True):
+        np.testing.assert_allclose(x, y, rtol=1e-4, atol=atol)
+    assert not joined
+
+
 @pytest.mark.parametrize("opacity", [0.05, 0.98])
 def test_integer_sums_have_room(opacity):
     """Black Gaussians before a bright background: the largest gradients for the light that is left."""

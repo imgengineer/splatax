@@ -148,10 +148,13 @@ def _forward_3dgs_pallas(
                 fwd_split_max_tasks=_FWD_SPLIT_MAX_TASKS_3DGS,
                 fwd_split_seg=split_stride,
             )
+            pairs = ()
+            if save_bwd_state:
+                raw_fwd, pairs = raw_fwd[:-2], raw_fwd[-2:]
             part_buf, part_last = raw_fwd[-2:]
             dummy_i32 = jnp.zeros((1,), dtype=jnp.int32)
             dummy_f32 = jnp.zeros((1,), dtype=jnp.float32)
-            return _combine_fwd_split_3dgs(
+            joined = _combine_fwd_split_3dgs(
                 fs_meta,
                 fs_tinfo,
                 part_buf,
@@ -179,6 +182,7 @@ def _forward_3dgs_pallas(
                 max_tiles=_FWD_SPLIT_MAX_TILES_3DGS,
                 adaptive_split=adaptive_split,
             )
+            return *joined, *pairs
         return _forward_3dgs_pallas_fused(
             m2d_1d,
             con_1d,
@@ -469,14 +473,15 @@ def _backward_3dgs_pallas(
     mask_sh_grad: bool = False,
     zero_words: bool = False,
     tails_1d: Array | None = None,
+    groups_1d: Array | None = None,
     as_rows: bool = False,
     brightest: Array | None = None,
 ) -> tuple[GaussianGradients, Array]:
     """Gradients of the Gaussians and of the background.
 
-    ``tails_1d`` and ``split_state`` are what the fused forward kernel saves for tiles of 16
-    pixels. With ``as_rows``, the first result has ``rows``, otherwise the other gradients.
-    ``deterministic`` ones need the argument ``brightest`` of the fused backward kernel.
+    ``tails_1d``, ``groups_1d`` and ``split_state`` are what the fused forward kernel saves for
+    tiles of 16 pixels. With ``as_rows``, the first result has ``rows``, otherwise the other
+    gradients. ``deterministic`` ones need the argument ``brightest`` of the fused backward kernel.
     """
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
@@ -502,7 +507,7 @@ def _backward_3dgs_pallas(
                 sizes = [m_alloc * gradient_row(cdim, compute_absgrad, deterministic)]
             zeros = [jnp.zeros((size,), dtype=jnp.float32) for size in sizes]
             return GaussianGradients(*zeros) if as_rows else GaussianGradients(None, *zeros), g_bg
-        assert packed_1d is not None and tails_1d is not None
+        assert packed_1d is not None and tails_1d is not None and groups_1d is not None
         grads = _backward_3dgs_pallas_fused(
             packed_1d,
             off_1d,
@@ -513,6 +518,7 @@ def _backward_3dgs_pallas(
             v_rgb_1d,
             v_alpha_1d,
             tails_1d,
+            groups_1d,
             m_count=m_count,
             n_imgs=n_imgs,
             width=width,
