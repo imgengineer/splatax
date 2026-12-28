@@ -16,7 +16,7 @@ from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
-from jax import Array, lax, pallas as pl
+from jax import Array, pallas as pl
 from jax.pallas import mosaic_gpu as plgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
@@ -24,17 +24,17 @@ from jaxlib.mlir.dialects import (
     gpu as gpu_d,
     llvm,
     math as math_d,
-    memref as memref_d,
 )
 
 from ..constants import MAX_ALPHA
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_WO
 from ._mlir_flow import _compare, _float, _if, _int, _pointer
 from ._ptx import (
     _ptx_abs,
-    _ptx_ld_global_v4_i32,
+    _ptx_ld_global_v2_i32,
     _ptx_rcp_approx,
+    _ptx_rcp_rn,
     _ptx_rsqrt_approx,
     _ptx_sqrt_approx,
 )
@@ -48,12 +48,12 @@ _BITS = 62
 
 
 def integer_row(n: int) -> int:
-    """32-bit words of a row with ``n`` sums and the extents behind them."""
+    """32-bit words of a row: ``n`` sums, the extents, and the factor of the cotangents."""
     return 4 * pl.cdiv(n + 1, 2)
 
 
-def units_for(v_rgb: Array, v_alpha: Array, brightest: Array, cdim: int) -> Array:
-    """Factor for the cotangents of the images, its inverse, and ``brightest``.
+def factor_for(v_rgb: Array, v_alpha: Array, brightest: Array, cdim: int) -> Array:
+    """Factor for the cotangents of the images, as an array with one element.
 
     With the factor, a Gaussian of full opacity as bright as ``brightest`` changes the loss at a
     pixel by at most 1. The factor is a power of two, and NaN if a cotangent is.
@@ -62,7 +62,7 @@ def units_for(v_rgb: Array, v_alpha: Array, brightest: Array, cdim: int) -> Arra
     limit = jnp.maximum(cdim * brightest * largest + jnp.max(jnp.abs(v_alpha)), largest)
     unit = jnp.ldexp(jnp.float32(1.0), jnp.frexp(limit)[1])
     unit = jnp.where(jnp.isfinite(limit), unit, jnp.nan)
-    return jnp.stack([1.0 / unit, unit, jnp.maximum(brightest, 1e-30)])
+    return (1.0 / unit).reshape(1)
 
 
 def _mlir_extents(
@@ -150,89 +150,69 @@ def _add_integer_if(condition: ir.Value, address: ir.Value, x: ir.Value) -> None
     )
 
 
-def mgpu_integers_to_floats(
-    words: Array,
-    units: Array,
-    scales: Sequence[Scale],
-    n_rows: int,
-    *,
-    columns: Sequence[range] | None = None,
-    vis_words: Array | None = None,
-) -> tuple[Array, ...]:
-    """Turn the rows of ``integer_row(len(scales))`` words into floats.
+def _mlir_load_sums(
+    rows: ir.Value,
+    row: ir.Value,
+    n: int,
+    scales: dict[int, Scale],
+    offset: ir.Value | None = None,
+) -> list[ir.Value]:
+    """Some of the ``n`` sums in a row of integers as floats, those with a scale.
 
-    The sums, whose cotangents had the factor ``units[0]``, take the first places of their rows. With
-    ``columns``, they go to an array for each range of them instead. ``vis_words``, one bit for each
-    row, allows to leave out groups of 32 rows without a bit.
+    ``offset`` is added to their numbers.
     """
-    n, n_words = len(scales), integer_row(len(scales))
-    in_place = columns is None
-    n_in, n_out = 1 + int(vis_words is not None), 1 if columns is None else len(columns)
+    i64, f32 = ir.IntegerType.get_signless(64), _float(0.0).type
+    first = arith.muli(row, _int(integer_row(n)))
+    end = arith.extsi(i64, arith.addi(first, _int(2 * n)))
+    extents, factor = _ptx_ld_global_v2_i32(rows, end)
+    factor = arith.bitcast(f32, factor)
+    # No warp has added to a row without a factor.
+    is_used = _compare("UNE", factor, _float(0.0))
+    unit = arith.select(is_used, _ptx_rcp_rn(factor), _float(0.0))
+    if offset is not None:
+        first = arith.addi(first, arith.shli(offset, _int(1)))
+    sums = []
+    for k, scale in scales.items():
+        x = llvm.load(i64, _pointer(rows, arith.addi(first, _int(2 * k))))
+        limit = _mlir_limit(extents, _int(_packed(scale)), _int(scale[4]))
+        bits = arith.shli(arith.addi(limit, _int(127 - _BITS)), _int(23))
+        sums.append(arith.mulf(arith.mulf(arith.sitofp(f32, x), arith.bitcast(f32, bits)), unit))
+    return sums
+
+
+def mgpu_integers_to_floats(
+    rows: Array, scales: Sequence[Scale], n_rows: int, columns: Sequence[range]
+) -> tuple[Array, ...]:
+    """Turn rows with ``len(scales)`` integers into an array of floats for each range of them."""
 
     def kernel(*refs):
-        types = [_REF_RO] * n_in
-        types += [_REF_RW] if in_place else [_REF_RO, *[_REF_WO] * n_out]
+        types = _REF_RO, *(_REF_WO for _ in columns)
 
-        @plgpu.inline_mgpu(arg_types=tuple(types), return_type=())
-        def _run(ctx, *ir_args):
+        @plgpu.inline_mgpu(arg_types=types, return_type=())
+        def _run(ctx, rows, *outputs):
             del ctx
-            _emit(ir_args[:n_in], ir_args[n_in], ir_args[n_in + 1 :])
+            i32 = _int(0).type
+            thread = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
+            block = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
+            row = arith.addi(arith.muli(block, _int(256)), thread)
 
-        # The output shares the memory of the words.
-        _run(*refs[:n_in], *refs[n_in + int(in_place) :])
+            def convert() -> None:
+                sums = _mlir_load_sums(rows, row, len(scales), dict(enumerate(scales)))
+                for output, numbers in zip(outputs, columns, strict=True):
+                    first = arith.muli(row, _int(len(numbers)))
+                    for j, k in enumerate(numbers):
+                        llvm.store(sums[k], _pointer(output, arith.addi(first, _int(j))))
 
-    def _emit(inputs, rows: ir.Value, outputs) -> None:
-        index, i64 = ir.IndexType.get(), ir.IntegerType.get_signless(64)
-        i32, f32 = _int(0).type, _float(0.0).type
-        thread = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
-        block = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
-        row = arith.addi(arith.muli(block, _int(256)), thread)
-        is_row = _compare("slt", row, _int(n_rows))
-        if vis_words is not None:
+            _if(_compare("slt", row, _int(n_rows)), convert)
 
-            def word() -> list[ir.Value]:
-                at = arith.index_cast(index, arith.shrui(row, _int(5)))
-                return [memref_d.load(inputs[1], [at])]
+        _run(*refs)
 
-            (seen,) = _if(is_row, word, [_int(0)], [i32])
-            is_row = _compare("ne", seen, _int(0))
-
-        def convert() -> None:
-            at = arith.muli(arith.extsi(i64, row), arith.constant(i64, n_words))
-            loaded = [
-                x
-                for j in range(0, n_words, 4)
-                for x in _ptx_ld_global_v4_i32(rows, arith.addi(at, arith.constant(i64, j)))
-            ]
-            unit = memref_d.load(inputs[0], [arith.constant(index, 1)])
-            floats = []
-            for k, scale in enumerate(scales):
-                low, high = (arith.extui(i64, x) for x in loaded[2 * k : 2 * k + 2])
-                x = arith.ori(low, arith.shli(high, arith.constant(i64, 32)))
-                limit = _mlir_limit(loaded[2 * n], _int(_packed(scale)), _int(scale[4]))
-                factor = arith.bitcast(
-                    f32, arith.shli(arith.addi(limit, _int(127 - _BITS)), _int(23))
-                )
-                floats.append(arith.mulf(arith.mulf(arith.sitofp(f32, x), factor), unit))
-            targets = [(rows, n_words, range(n))]
-            if columns is not None:
-                targets = [(x, len(c), c) for x, c in zip(outputs, columns, strict=True)]
-            for ref, stride, numbers in targets:
-                first = arith.muli(row, _int(stride))
-                for j, k in enumerate(numbers):
-                    llvm.store(floats[k], _pointer(ref, arith.addi(first, _int(j))))
-
-        _if(is_row, convert)
-
-    sizes = [n_rows * n_words] if columns is None else [n_rows * len(c) for c in columns]
-    found = mgpu_call(
+    return mgpu_call(
         kernel,
-        out_shape=tuple(jax.ShapeDtypeStruct((size,), jnp.float32) for size in sizes),
+        out_shape=tuple(jax.ShapeDtypeStruct((n_rows * len(c),), jnp.float32) for c in columns),
         grid=(pl.cdiv(n_rows, 256),),
-        input_output_aliases={n_in: 0} if in_place else {},
         uninit_outputs=True,
         num_threads=2,
         pdl_wait=True,
         pdl_launch=True,
-    )(units, *(() if vis_words is None else (lax.stop_gradient(vis_words),)), words)
-    return tuple(found)
+    )(rows)

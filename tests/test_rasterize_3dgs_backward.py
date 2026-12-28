@@ -141,6 +141,20 @@ def test_gradients_match_float64(monkeypatch, n, cdim, room, deterministic):
         np.testing.assert_allclose(x, y, rtol=2e-2, atol=2e-4 * np.abs(y).max())
 
 
+def _as_floats(rows, absgrad=False):
+    """The numbers in the rows of deterministic gradients."""
+    from splatax._src.pallas._integer_sums import _BITS
+    from splatax._src.pallas._rasterize_3dgs_fused_bwd import _scales, gradient_row
+
+    rows, n = np.array(rows), gradient_row(3, absgrad)
+    sums = rows[..., : 2 * n].copy().view(np.int64).astype(np.float64)
+    extents = rows[..., 2 * n : 2 * n + 1].copy().view(np.int8).astype(np.int64)
+    scales = np.array(_scales(3, absgrad, as_rows=True))
+    exponents = extents @ scales[:, :4].T + scales[:, 4] - _BITS
+    factor = rows[..., 2 * n + 1 : 2 * n + 2].astype(np.float64)
+    return sums * 2.0**exponents / np.where(factor == 0.0, np.inf, factor)
+
+
 @pytest.mark.parametrize("deterministic", [False, True], ids=["atomic", "deterministic"])
 @pytest.mark.parametrize("absgrad", [False, True])
 def test_gradient_rows(absgrad, deterministic):
@@ -178,7 +192,7 @@ def test_gradient_rows(absgrad, deterministic):
     )
     rows = jax.jit(jax.grad(loss, argnums=2))(arrays, None, jnp.zeros((IMAGES, n, size)))
     assert rows.shape == (IMAGES, n, size)
-    rows = rows[..., : gradient_row(3, absgrad)]
+    rows = _as_floats(rows, absgrad) if deterministic else rows
     a, b, c = jnp.moveaxis(arrays[1], -1, 0)
     x, y = rows[..., 0], rows[..., 1]
     found = [
@@ -235,7 +249,7 @@ def test_integer_sums_have_room(opacity):
 
     expected = gradients(False)[0]
     assert expected[0, 5] == pytest.approx(3 * 50 * opacity * size**2, rel=1e-2)
-    np.testing.assert_allclose(gradients(True)[0, :, :9], expected, rtol=1e-4)
+    np.testing.assert_allclose(_as_floats(gradients(True))[0], expected, rtol=1e-4)
 
 
 def test_nan_cotangents_stay_visible():

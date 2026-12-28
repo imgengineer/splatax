@@ -26,6 +26,7 @@ from ._ptx import (
     _ptx_vote_ballot,
     _store_f32,
 )
+from ._rasterize_3dgs_fused_bwd import _mlir_load_numbers
 
 #: Names of arrays, and a function of the index of an element and its values in these arrays.
 _Job = tuple[list[str], Callable[..., None]]
@@ -130,7 +131,7 @@ def selective_adam_trainer_tail_pallas(
         arrays["radii"] = radii.astype(jnp.int32)
     if fuse_stats and grad_rows is None:
         arrays["raw_2d"] = raw_2d
-    # Places of the numbers of the rows
+    # Numbers of the rows
     in_rows, row_size = {}, 0
     if grad_rows is not None:
         arrays["rows"], row_size = grad_rows, grad_rows.size // n
@@ -218,14 +219,17 @@ def selective_adam_trainer_tail_pallas(
 
             def value(name: str, i: ir.Value) -> ir.Value:
                 """Element ``i`` of an array, or with a name like "radii.1" one of its rows."""
-                name, _, column = name.partition(".")
-                if name in in_rows or f"{name}.{column}" in in_rows:
-                    place = ci(in_rows.get(name, in_rows.get(f"{name}.{column}")))
+                if name in in_rows:
+                    number, color = in_rows[name], None
                     if name == "g4":  # Three elements for each row.
                         row = arith.divui(i, ci(3))
-                        i, place = row, arith.addi(place, arith.subi(i, arith.muli(row, ci(3))))
-                    name, i = "rows", arith.addi(arith.muli(i, ci(row_size)), place)
-                elif column:
+                        i, color = row, arith.subi(i, arith.muli(row, ci(3)))
+                    if number > 1:
+                        return _mlir_load_numbers(ref["rows"], i, row_size, [number], color)[0]
+                    # The projection has written floats there.
+                    return load("rows", arith.addi(arith.muli(i, ci(row_size)), ci(number)))
+                name, _, column = name.partition(".")
+                if column:
                     i = arith.addi(arith.muli(i, ci(2)), ci(int(column)))
                 x = _load_as_f32(ref[name], arith.index_cast(index, i))
                 return arith.sitofp(f32, x) if x.type == i32 else x

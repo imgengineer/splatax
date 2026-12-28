@@ -32,11 +32,12 @@ from ._integer_sums import (
     _add_integer_if,
     _mlir_extents,
     _mlir_limit,
+    _mlir_load_sums,
     _mlir_scaled,
     _packed,
+    factor_for,
     integer_row,
     mgpu_integers_to_floats,
-    units_for,
 )
 from ._isect_accutile import _mlir_row_conic
 from ._mgpu import mgpu_call, mgpu_zero_buffers, mgpu_zero_buffers_warp32
@@ -87,8 +88,8 @@ class GaussianGradients(NamedTuple):
             conic ``C`` and the distance ``d = (dx, dy)`` of the mean from the pixel, the first
             numbers are the sums over the pixels of ``v dx``, ``v dy``, ``v dx^2``, ``v dx dy``,
             ``v dy^2`` and ``v``. The gradients of the colors follow. With ``absgrad``, the last
-            two numbers are the sums of the absolute gradients of the mean. The rows of
-            deterministic gradients are longer, see ``integer_row``.
+            two numbers are the sums of the absolute gradients of the mean. Those of deterministic
+            gradients are integers. ``_mlir_load_numbers`` reads both.
         means2d: ``(N, 2)``. This and the others are ``None`` if there are rows.
         conics: ``(N, 3)``.
         colors: ``(N, cdim)``.
@@ -136,6 +137,29 @@ def _scales(cdim: int, absgrad: bool, as_rows: bool) -> list[Scale]:
         *([(1, 0, 0, 0, 0)] * cdim),
         *([(1, 0, 0, 1, 0)] * (2 if absgrad else 0)),
     ]
+
+
+def _mlir_load_numbers(
+    rows: ir.Value,
+    row: ir.Value,
+    row_size: int,
+    numbers: Sequence[int],
+    color: ir.Value | None = None,
+) -> list[ir.Value]:
+    """Numbers of a row of ``GaussianGradients`` for three colors, as floats.
+
+    ``row_size`` is that of ``gradient_row``. ``color`` is added to the numbers, for the gradient of
+    any of the colors instead of the first one.
+    """
+    for absgrad in (False, True):
+        n = gradient_row(3, absgrad)
+        if row_size == gradient_row(3, absgrad, deterministic=True):
+            scales = _scales(3, absgrad, as_rows=True)
+            return _mlir_load_sums(rows, row, n, {k: scales[k] for k in numbers}, color)
+    first, f32 = arith.muli(row, _int(row_size)), _float(0.0).type
+    if color is not None:
+        first = arith.addi(first, color)
+    return [llvm.load(f32, _pointer(rows, arith.addi(first, _int(k)))) for k in numbers]
 
 
 def _plan_sums(n_others: int) -> _Sums:
@@ -293,9 +317,9 @@ def _backward_3dgs_pallas_fused(
     are those of ``GaussianGradients.rows``.
 
     With ``brightest``, the gradients do not depend on the order in which the warps run. The lanes
-    then add integers, see ``_integer_sums``, and another kernel turns the sums into floats. No
-    color of the Gaussians and the background may have a larger absolute value. If no color is
-    negative, the one of the brightest pixel is enough.
+    then add integers, see ``_integer_sums``. Without ``as_rows``, another kernel turns the sums
+    into floats. No color of the Gaussians and the background may have a larger absolute value. If
+    no color is negative, the one of the brightest pixel is enough.
     """
     use_split = split_state is not None and split_max_ckpts > 0
     is_deterministic = brightest is not None
@@ -351,7 +375,9 @@ def _backward_3dgs_pallas_fused(
     if has_alpha_grad:
         arrays["v_alpha"] = v_alpha_1d
     if brightest is not None:
-        arrays["units"] = units_for(v_rgb_1d, v_alpha_1d, brightest, cdim)
+        # One array for both would let XLA find the largest cotangent in a single thread.
+        arrays["factor"] = factor_for(v_rgb_1d, v_alpha_1d, brightest, cdim)
+        arrays["brightest"] = brightest.reshape(1)
     ck_count = ck_meta = None
     if use_split:
         assert split_state is not None
@@ -448,7 +474,10 @@ def _backward_3dgs_pallas_fused(
         bit_of = {k: 1 << lane for k, lane in plan.lane_of.items()}
         my_factor = None if as_rows else of_lane({plan.lane_of[k]: 0.5 for k in (2, 4)}, 1.0)
         if is_deterministic:
-            unit, _, light = load("units", arith.constant(index, 0), 3)
+            (factor,), (light,) = (
+                load(name, arith.constant(index, 0)) for name in ("factor", "brightest")
+            )
+            light = arith.maxnumf(light, _float(1e-30))
             of_number = {plan.lane_of[k]: scale for k, scale in enumerate(scales)}
             my_scale = of_lane({lane: _packed(x) for lane, x in of_number.items()}, 1)
             my_constant = of_lane({lane: x[4] for lane, x in of_number.items() if x[4]}, 0)
@@ -520,10 +549,10 @@ def _backward_3dgs_pallas_fused(
                         (v_alpha,) = load("v_alpha", at)
                         has_grad = arith.ori(has_grad, _compare("UNE", v_alpha, zero))
                         if is_deterministic:
-                            v_alpha = mul(v_alpha, unit)
+                            v_alpha = mul(v_alpha, factor)
                         behind = neg(v_alpha)
                     if is_deterministic:
-                        cot = [mul(v, unit) for v in cot]
+                        cot = [mul(v, factor) for v in cot]
                     if has_bg:
                         for a, b in zip(bg, cot, strict=True):
                             behind = fma(a, b, behind)
@@ -758,7 +787,7 @@ def _backward_3dgs_pallas_fused(
                     value = _mlir_scaled(value, _mlir_limit(extents, my_scale, my_constant))
                     _add_integer_if(is_mine, place, value)
                     is_free = _compare("eq", lane_here(), _int(extents_lane))
-                    _store_if(is_free, place, row[index_at + 2])
+                    _store_v2_if(is_free, place, row[index_at + 2], factor)
                 else:
                     _add_if(is_mine, place, value)
                 return new_state
@@ -814,21 +843,12 @@ def _backward_3dgs_pallas_fused(
         pdl_launch=True,
     )(*arrays.values(), *zeros)
     found = dict(zip(outputs, results, strict=True))
-    if is_deterministic:
-        columns = None
-        if not as_rows:
-            ends = {"means2d": 2, "conics": 5, "opacities": 6, "colors": 6 + cdim, "screen": n_row}
-            pairs = itertools.pairwise([0, *ends.values()])
-            columns = {k: range(*pair) for k, pair in zip(ends, pairs, strict=True) if range(*pair)}
-        floats = mgpu_integers_to_floats(
-            found["rows"],
-            arrays["units"],
-            scales,
-            m_count,
-            columns=None if columns is None else [*columns.values()],
-            vis_words=zero_radii_1d if as_rows and zero_words else None,
-        )
-        found = dict(zip(columns or ["rows"], floats, strict=True))
+    if is_deterministic and not as_rows:
+        ends = {"means2d": 2, "conics": 5, "opacities": 6, "colors": 6 + cdim, "screen": n_row}
+        pairs = itertools.pairwise([0, *ends.values()])
+        columns = {k: range(*pair) for k, pair in zip(ends, pairs, strict=True) if range(*pair)}
+        floats = mgpu_integers_to_floats(found["rows"], scales, m_count, [*columns.values()])
+        found = dict(zip(columns, floats, strict=True))
     return GaussianGradients(
         found.get("rows"),
         *(found.get(name) for name in ("means2d", "conics", "colors", "opacities", "screen")),
@@ -841,15 +861,16 @@ def _place_of(first: ir.Value, gid: ir.Value, stride: ir.Value) -> ir.Value:
     return llvm.inline_asm(i64, [first, gid, stride], "mad.wide.s32 $0, $2, $3, $1;", "=l,l,r,r")
 
 
-def _store_if(condition: ir.Value, address: ir.Value, x: ir.Value) -> None:
-    _run_if(condition, "st.global.f32 [$0], $1;", address, x)
+def _store_v2_if(condition: ir.Value, address: ir.Value, x: ir.Value, y: ir.Value) -> None:
+    _run_if(condition, "st.global.v2.f32 [$0], {$1, $2};", address, x, y)
 
 
 def _add_if(condition: ir.Value, address: ir.Value, x: ir.Value) -> None:
     _run_if(condition, "red.relaxed.gpu.global.add.f32 [$0], $1;", address, x)
 
 
-def _run_if(condition: ir.Value, ptx: str, address: ir.Value, x: ir.Value) -> None:
+def _run_if(condition: ir.Value, ptx: str, address: ir.Value, *numbers: ir.Value) -> None:
     """Run an instruction that writes to the global memory, without a branch."""
-    void = ir.Type.parse("!llvm.void")
-    llvm.inline_asm(void, [address, x, condition], "@$2 " + ptx, "l,f,b", has_side_effects=True)
+    void, kinds = ir.Type.parse("!llvm.void"), ",".join(["l", *["f" for _ in numbers], "b"])
+    ptx = f"@${1 + len(numbers)} {ptx}"
+    llvm.inline_asm(void, [address, *numbers, condition], ptx, kinds, has_side_effects=True)

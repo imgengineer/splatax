@@ -42,6 +42,7 @@ from ._ptx import (
     _ptx_st_global_v4_f32,
     _shfl_bfly,
 )
+from ._rasterize_3dgs_fused_bwd import _mlir_load_numbers
 
 
 def _proj_3dgs_bwd_pallas(
@@ -355,11 +356,9 @@ def _proj_3dgs_bwd_pallas(
                 with ir.InsertionPoint(if_vis.then_block):
                     eff_cmp = calc_comp and has_cmp_grad
                     if has_rows:
-                        at = arith.muli(idx_i, arith.constant(idx_ty, row_size))
                         # Half of the sums of v dx^2 and v dx dy, ... are the gradient of the conic.
-                        vu, vv, vc0, vc1, vc2, *more = (
-                            memref_d.load(rows_ir, [arith.addi(at, arith.constant(idx_ty, i))])
-                            for i in range(6 if eff_cmp else 5)
+                        vu, vv, vc0, vc1, vc2, *more = _mlir_load_numbers(
+                            rows_ir, idx_i32, row_size, range(6 if eff_cmp else 5)
                         )
                         vc0, vc1, vc2 = (arith.mulf(c05_f, x) for x in (vc0, vc1, vc2))
                     elif has_con_grad:
@@ -393,8 +392,9 @@ def _proj_3dgs_bwd_pallas(
                     scf.yield_([c0_i1, c0_f, c0_f, c0_f, c0_f, c0_f, c0_f, c0_f])
 
                 act, vc0, vc1, vc2, vu, vv, vtz_in, v_comp = if_vis.results
-                # Return the ten gradients in registers to a common Adam epilogue.
-                act_tys = [f32] * 10 if fuse_adam else cam_res_tys
+                # Return the ten gradients in registers to a common Adam epilogue, and with
+                # ``needs_screen_grad`` also that of the 2D mean.
+                act_tys = [f32] * (10 + 2 * needs_screen_grad) if fuse_adam else cam_res_tys
                 if_act = scf.IfOp(act, act_tys, has_else=(single_cam or compute_cam_grad))
                 with ir.InsertionPoint(if_act.then_block):
                     camera = _load_cam_rot_f(bc) if u_cam is None else u_cam
@@ -525,10 +525,6 @@ def _proj_3dgs_bwd_pallas(
                             math_d.fma(c0, vu, arith.mulf(c1, vv)),
                             math_d.fma(c1, vu, arith.mulf(c2, vv)),
                         )
-                        if needs_screen_grad:
-                            at = arith.muli(idx_i, arith.constant(idx_ty, row_size))
-                            memref_d.store(vu, rows_ir, [at])
-                            memref_d.store(vv, rows_ir, [arith.addi(at, c1_idx)])
 
                     if calc_comp and has_cmp_grad:
                         det_o = math_d.fma(v00, v11, arith.negf(arith.mulf(v01, v01)))
@@ -761,7 +757,8 @@ def _proj_3dgs_bwd_pallas(
                             cam12_vals += [*_combined(vt, (mx, my, mz), c2_f, row), vt]
                         scf.yield_(cam12_vals)
                     elif fuse_adam:
-                        scf.yield_([gqw, gqx, gqy, gqz, gsx, gsy, gsz, vmx, vmy, vmz])
+                        screen = [vu, vv] if needs_screen_grad else []
+                        scf.yield_([gqw, gqx, gqy, gqz, gsx, gsy, gsz, vmx, vmy, vmz, *screen])
                     else:
                         scf.yield_([])
                 if single_cam or compute_cam_grad:
@@ -813,7 +810,7 @@ def _proj_3dgs_bwd_pallas(
                             "means": (m_ir, out_map["mm"], out_map["vm"]),
                         },
                         bn_i32,
-                        tuple(if_act.results),
+                        tuple(if_act.results[:10]),
                         vis,
                         lr_ir,
                         *(arith.constant(f32, x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps)),
@@ -821,6 +818,16 @@ def _proj_3dgs_bwd_pallas(
                         # Every row before ``n_act`` has a gradient from the regularization.
                         scale_reg=s_reg_c,
                     )
+                    if needs_screen_grad:
+                        # Even if it is zero, because integers can have been in the rows.
+                        if_seen = scf.IfOp(vis)
+                        with ir.InsertionPoint(if_seen.then_block):
+                            at = arith.muli(idx_i, arith.constant(idx_ty, row_size))
+                            for i, x in enumerate(if_act.results[10:]):
+                                memref_d.store(
+                                    x, rows_ir, [arith.addi(at, arith.constant(idx_ty, i))]
+                                )
+                            scf.yield_([])
                 scf.yield_(list(if_act.results) if compute_cam_grad else [])
             if compute_cam_grad:
                 with ir.InsertionPoint(if_in.else_block):

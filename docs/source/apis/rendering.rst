@@ -190,7 +190,7 @@
 - 需要 ``method="3dgs"`` 和默认的投影方式，且不能与 ``axis_name`` 同时使用。
 - 在 GPU 上，``tile_size`` 须为 16。通道较多的图像按每次 8 个通道分批渲染，:func:`splatax.ops.rasterize_3dgs` 每次调用最多接受 8 个通道。
 
-训练时，该模式为每个高斯额外占用 44 字节显存，使用 ``absgrad`` 时为 52 字节。在 RTX 5090 上，它使训练步的耗时在 Mip-NeRF 360 的 Counter（120 万个高斯）上增加约 15%，在 Garden（430 万个高斯）上增加约 22%。
+训练时，该模式为每个高斯额外占用 44 字节显存，使用 ``absgrad`` 时为 52 字节。在 RTX 5090 上，它使训练步的耗时在 Mip-NeRF 360 的 Counter（120 万个高斯）上增加约 9%，在 Garden（430 万个高斯）上增加约 13%。
 
 :class:`splatax.train.TrainConfig` 以 ``deterministic=True`` 提供该模式。训练时该模式覆盖相机位姿优化（``pose_opt``）、PPISP 色彩校正、深度损失（``depth_loss``）、``absgrad`` 以及每步多个相机的训练；相机梯度与融合 L1+SSIM 损失值在两种模式下均按固定顺序求和。双边网格（``post_processing="bilateral_grid"``）暂不支持。
 

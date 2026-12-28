@@ -234,8 +234,8 @@ the pure JAX backend on CPU. Its scope is as follows:
   channels, and :func:`splatax.ops.rasterize_3dgs` accepts at most 8 channels per call.
 
 In training, the mode needs 44 bytes of additional GPU memory for each Gaussian, or 52 bytes with
-``absgrad``. On an RTX 5090, a training step takes about 15% longer on Counter (1.2M Gaussians) and
-22% longer on Garden (4.3M Gaussians) of Mip-NeRF 360.
+``absgrad``. On an RTX 5090, a training step takes about 9% longer on Counter (1.2M Gaussians) and
+13% longer on Garden (4.3M Gaussians) of Mip-NeRF 360.
 
 :class:`splatax.train.TrainConfig` exposes the mode as ``deterministic=True``. Training with
 it covers camera pose optimization (``pose_opt``), the PPISP color correction, the depth loss
