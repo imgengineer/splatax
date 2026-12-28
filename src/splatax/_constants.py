@@ -12,6 +12,12 @@ MIN_COMPENSATION: float = 0.005
 MIN_ONE_MINUS_ALPHA: float = 1e-6
 GAUSSIAN_EXTEND: float = 3.33
 FILTER_INV_SQUARE_2DGS: float = 2.0
+# The fast kernels for surfels compute the intersections relative to the 2D mean. That of a surfel
+# next to the plane of the camera can be 1e8 pixels away, where rounding errors would decide which
+# pixels it covers. The kernels then take the nearest point that is at most this many pixels outside
+# of the image. The low-pass filter around the mean, with a radius below 3 pixels, does not reach
+# the image from there either.
+REFERENCE_MARGIN_2DGS: float = 16.0
 ANGLE_TO_PIXEL_SCALING_FACTOR: float = 1024.0
 SH_C0: float = 0.28209479177387814
 # Real spherical harmonics (SH) basis constants (degrees 1..4)

@@ -1391,6 +1391,78 @@ def test_2dgs_warp_culling_is_exact(seed: int, backend: str, monkeypatch: pytest
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("pallas", marks=pytest.mark.pallas),
+        pytest.param("cute", marks=pytest.mark.cute),
+    ],
+)
+def test_2dgs_center_far_outside_of_the_image(backend: str):
+    """The image of a surfel is right if its center is up to 1e8 pixels away.
+
+    This happens if the ellipse of one standard deviation almost touches the plane of the camera.
+    """
+    from splatax._impl.rasterize_2dgs import _rasterize_to_pixels_2dgs
+
+    if backend == "cute":
+        from splatax.kernels.rasterize_2dgs import rasterize_2dgs_cute as rasterize
+    else:
+        from splatax.pallas.rasterize_2dgs import rasterize_2dgs_pallas as rasterize
+
+    # One surfel in each image
+    rng = np.random.default_rng(0)
+    n, w_px, h_px, ts = 48, 96, 64, 16
+    tiles = (h_px // ts) * (w_px // ts)
+    k_mat = np.array([[70.0, 0.0, w_px / 2.0], [0.0, 70.0, h_px / 2.0], [0.0, 0.0, 1.0]])
+    depth = np.exp(rng.uniform(np.log(0.01), np.log(2.0), n))
+    u, v, mean = rng.uniform(-0.8, 0.8, size=(3, n, 3))
+    gap = np.exp(rng.uniform(np.log(1e-6), np.log(1e-2), n)) * rng.choice([-1.0, 1.0], n)
+    u[:, 2], v[:, 2], mean[:, 2] = 1.0 + gap, 0.0, 1.0
+    transforms = k_mat @ (np.stack([u, v, mean], axis=-1) * depth[:, None, None])
+    m0, m1, m2 = np.moveaxis(transforms.astype(np.float32).astype(np.float64), 1, 0)
+    form = m2 * [1.0, 1.0, -1.0]
+    means2d = (
+        np.stack([np.sum(m * form, -1) for m in (m0, m1)], -1) / np.sum(m2 * form, -1)[:, None]
+    )
+    assert np.abs(means2d).max() > 1e7
+    surfels = (
+        means2d,
+        transforms,
+        rng.uniform(0.1, 1.0, size=(n, 3)),
+        rng.uniform(0.2, 0.9, n),
+        rng.normal(size=(n, 3)),
+        np.zeros((n, 2)),
+    )
+    cotangents = [rng.normal(size=(n, h_px, w_px, c)) for c in (3, 1, 3, 1)]
+
+    def run(function, dtype) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        offsets = jnp.arange(n * tiles, dtype=jnp.int32).reshape(n, h_px // ts, w_px // ts)
+        ids = jnp.repeat(jnp.arange(n, dtype=jnp.int32), tiles)
+
+        def images(*args):
+            return function(*args, w_px, h_px, ts, offsets, ids)[:4]
+
+        args = [jnp.asarray(x.astype(np.float32), dtype)[:, None] for x in surfels]
+        out, pullback = jax.vjp(images, *args)
+        grads = pullback(tuple(jnp.asarray(x, dtype) for x in cotangents))
+        # With as many surfels as pairs, the forward pass of Pallas reads them without packing.
+        unlisted = [jnp.concatenate([x, jnp.zeros((n * tiles, *x.shape[1:]), dtype)]) for x in args]
+        out = [*out, *images(*unlisted)]
+        return [np.asarray(x) for x in out], [np.asarray(x[:, 0]) for x in grads[:5]]
+
+    with jax.enable_x64(True):
+        expected, expected_grads = run(_rasterize_to_pixels_2dgs, jnp.float64)
+    out, grads = run(rasterize, jnp.float32)
+    assert np.mean(expected[1] > 0.0) > 0.2
+    for x, y in zip(out, expected, strict=True):
+        np.testing.assert_allclose(x, y, atol=1e-4)
+    for x, y in zip(grads, expected_grads, strict=True):
+        x, y = x.reshape(n, -1), y.reshape(n, -1)
+        assert np.all(np.abs(x - y) <= 1e-4 * np.abs(y).max(axis=1, keepdims=True))
+
+
+@pytest.mark.gpu
 @pytest.mark.pallas
 @pytest.mark.parametrize("pinhole", [True, False])
 @pytest.mark.parametrize("ts", [8, 16])

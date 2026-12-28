@@ -26,6 +26,7 @@ from jaxlib.mlir.dialects import (
 from .._constants import (
     ALPHA_THRESHOLD,
     FILTER_INV_SQUARE_2DGS,
+    REFERENCE_MARGIN_2DGS,
     SH_C0,
     TRANSMITTANCE_THRESHOLD,
 )
@@ -65,6 +66,20 @@ _FWD_FUSED_SOA_CHUNK_2DGS: int = 64
 _BWD_CHUNK_2DGS: int = 32
 
 
+def _mlir_reference_point(
+    mx: ir.Value, my: ir.Value, width: int, height: int
+) -> tuple[ir.Value, ir.Value]:
+    """The 2D mean of a surfel, or the nearest point at most ``REFERENCE_MARGIN_2DGS`` outside."""
+    f32 = ir.F32Type.get()
+    lowest = arith.constant(f32, -REFERENCE_MARGIN_2DGS)
+
+    def clamped(x: ir.Value, size: int) -> ir.Value:
+        highest = arith.constant(f32, size + REFERENCE_MARGIN_2DGS)
+        return arith.minnumf(arith.maxnumf(x, lowest), highest)
+
+    return clamped(mx, width), clamped(my, height)
+
+
 def _mlir_compute_cofactors(
     m00: ir.Value,
     m01: ir.Value,
@@ -78,7 +93,10 @@ def _mlir_compute_cofactors(
     mx: ir.Value,
     my: ir.Value,
 ) -> tuple[ir.Value, ...]:
-    """Compute (mx, my)-centered 2DGS cofactors so z(px,py) = c0 + dx*c1 - dy*c2."""
+    """Compute (mx, my)-centered 2DGS cofactors so z(px,py) = c0 + dx*c1 - dy*c2.
+
+    The point (mx, my) is that of :func:`_mlir_reference_point`.
+    """
     hu0 = math_d.fma(mx, m20, arith.negf(m00))
     hu1 = math_d.fma(mx, m21, arith.negf(m01))
     hu2 = math_d.fma(mx, m22, arith.negf(m02))
@@ -308,6 +326,8 @@ def _pack_aos_2dgs_pallas(
     nor_1d: Array,
     *,
     m_count: int,
+    width: int,
+    height: int,
     cdim: int,
     aos_stride: int,
     precompute_cofactors: bool = False,
@@ -320,6 +340,7 @@ def _pack_aos_2dgs_pallas(
 ) -> Array:
     """Pack SoA 2DGS attributes into 16B-aligned AoS tuples (16 or 20 f32s) via v4/v8 stores.
 
+    The points of :func:`_mlir_reference_point` take the place of the 2D means.
     With ``dep_1d``, ``col_1d`` holds the first ``cdim - 1`` channels and ``dep_1d`` the last.
     With ``sh3 = (means_1d, viewmat_1d, shn_1d, act_deg_1)``, evaluates degree-<=3 SH inline
     from ``col_1d`` (SH0) without a separate dense SH kernel.
@@ -410,7 +431,9 @@ def _pack_aos_2dgs_pallas(
                                 )
                                 for j in range(9)
                             ]
-                            mx_v, my_v = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
+                            mx_v, my_v = _mlir_reference_point(
+                                *_ptx_ld_global_v2_f32(m2d_ir, g2_i64), width, height
+                            )
                             opa_v = memref_d.load(opa_ir, [gi])
                             _ptx_st_global_v4_f32(
                                 rt_vals[0], rt_vals[1], rt_vals[2], rt_vals[3], out_ir, gb_i64
@@ -442,7 +465,9 @@ def _pack_aos_2dgs_pallas(
                                 )
                                 for j in range(9)
                             ]
-                            mx_v, my_v = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
+                            mx_v, my_v = _mlir_reference_point(
+                                *_ptx_ld_global_v2_f32(m2d_ir, g2_i64), width, height
+                            )
                             vals = (
                                 list(_mlir_compute_cofactors(*rt_vals, mx_v, my_v))
                                 if precompute_cofactors

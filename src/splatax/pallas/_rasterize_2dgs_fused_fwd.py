@@ -65,6 +65,7 @@ from ._rasterize_2dgs_aux import (
     _NEG_LOG2E,
     _mlir_2dgs_reaches_rect,
     _mlir_compute_cofactors,
+    _mlir_reference_point,
 )
 
 
@@ -607,12 +608,15 @@ def _forward_2dgs_pallas_fused(
                             with ir.InsertionPoint(if_ld2.then_block):
                                 g2 = arith.muli(p_gid_idx, arith.constant(idx_ty, 2))
                                 g3 = arith.muli(p_gid_idx, arith.constant(idx_ty, 3))
+                                mean = (
+                                    memref_d.load(m2d_ir, [g2]),
+                                    memref_d.load(
+                                        m2d_ir, [arith.addi(g2, arith.constant(idx_ty, 1))]
+                                    ),
+                                )
                                 scf.yield_(
                                     [
-                                        memref_d.load(m2d_ir, [g2]),
-                                        memref_d.load(
-                                            m2d_ir, [arith.addi(g2, arith.constant(idx_ty, 1))]
-                                        ),
+                                        *_mlir_reference_point(*mean, width, height),
                                         memref_d.load(nor_ir, [g3]),
                                         memref_d.load(
                                             nor_ir, [arith.addi(g3, arith.constant(idx_ty, 1))]

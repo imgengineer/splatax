@@ -16,6 +16,7 @@ from .._constants import (
     ALPHA_THRESHOLD,
     FILTER_INV_SQUARE_2DGS,
     MAX_ALPHA,
+    REFERENCE_MARGIN_2DGS,
     TRANSMITTANCE_THRESHOLD,
 )
 from ._common import (
@@ -239,6 +240,13 @@ def _compute_cofactors_to_smem_v4(s_aos: cute.Tensor, sb, s_cof: cute.Tensor, cb
     s_cof[cb + 8] = hu0 * m21 - hu1 * m20
 
 
+@cute.jit
+def _reference_coordinate(x, size):
+    """Coordinate of a 2D mean, at most ``REFERENCE_MARGIN_2DGS`` outside of an image of this size."""
+    margin = cute.Float32(REFERENCE_MARGIN_2DGS)
+    return cute.arch.fmin(cute.arch.fmax(x, -margin), cute.Float32(size) + margin)
+
+
 @cute.kernel
 def _pack_aos_2dgs_kernel(
     means2d: cute.Tensor,
@@ -252,6 +260,8 @@ def _pack_aos_2dgs_kernel(
     radii: cute.Tensor,
     packed_attrs: cute.Tensor,
     n_gauss: int,
+    width: int,
+    height: int,
     cdim: cutlass.Constexpr,
     aos_stride: cutlass.Constexpr,
     precompute_cofactors: cutlass.Constexpr,
@@ -283,8 +293,8 @@ def _pack_aos_2dgs_kernel(
                 sb = tid * aos_stride
                 gm_b = src_i * 9
                 gc_b = src_i * col_dim
-                mx = means2d[src_i * 2]
-                my = means2d[src_i * 2 + 1]
+                mx = _reference_coordinate(means2d[src_i * 2], width)
+                my = _reference_coordinate(means2d[src_i * 2 + 1], height)
                 if cutlass.const_expr(precompute_cofactors):
                     m00 = ray_transforms[gm_b]
                     m01 = ray_transforms[gm_b + 1]
@@ -347,8 +357,8 @@ def _pack_aos_2dgs_kernel(
                     base = out_i * aos_stride
                     gm_b = out_i * 9
                     gc_b = out_i * col_dim
-                    mx = means2d[out_i * 2]
-                    my = means2d[out_i * 2 + 1]
+                    mx = _reference_coordinate(means2d[out_i * 2], width)
+                    my = _reference_coordinate(means2d[out_i * 2 + 1], height)
                     if cutlass.const_expr(precompute_cofactors):
                         m00 = ray_transforms[gm_b]
                         m01 = ray_transforms[gm_b + 1]
@@ -1123,6 +1133,8 @@ def launch_forward_2dgs(
             radii,
             out_packed,
             n_gauss,
+            width,
+            height,
             cdim,
             aos_stride,
             not save_bwd_state,
