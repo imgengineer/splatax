@@ -38,7 +38,6 @@ def rasterize_3dgs(
     deterministic: bool = False,
     _pair_count: Array | None = None,
     _has_alpha_grad: bool = True,
-    _det_perm: Any = None,
     _compact_vis: tuple[Array, Array] | None = None,
     _radii: Array | None = None,
     _vis_words: Array | None = None,
@@ -46,6 +45,7 @@ def rasterize_3dgs(
     _mask_sh_grad: bool = False,
     _pack_sh3: tuple[Array, Array, Array, Array] | None = None,
     _rows: Array | None = None,
+    _grad_rows: Array | None = None,
 ) -> tuple[Array, Array]:
     """Rasterize projected 3D Gaussians into images by tile-based alpha compositing.
 
@@ -78,19 +78,16 @@ def rasterize_3dgs(
         absgrad_carrier: Optional array with the shape of ``means2d`` whose values are not
             read. With ``absgrad=True``, its gradient receives, for each Gaussian, the sum
             over pixels of the component-wise absolute values of the ``means2d`` gradients.
-        deterministic: When ``True``, make the backward pass bitwise reproducible by summing
-            the per-tile gradients of each Gaussian in a fixed order. Supported by the Pallas
-            backend for ``tile_size=16`` and at most 8 channels, and by the pure JAX backend on
-            CPU; other configurations raise ``NotImplementedError``.
+        deterministic: When ``True``, make the backward pass bitwise reproducible: the sums of
+            the gradients do not depend on the order in which the threads add to them. Supported
+            by the Pallas backend for ``tile_size=16`` and at most 8 channels, and by the pure
+            JAX backend on CPU; other configurations raise ``NotImplementedError``.
         _pair_count: Internal. Optional ``(1,)`` number of valid entries of a padded
             ``flatten_ids``, as returned by ``intersect_tiles(..., _return_pair_count=True)``; the
             Pallas and CuTe backends read no entries past it, and the pure JAX backend ignores
             it.
         _has_alpha_grad: Internal. When ``False``, the Pallas and CuTe backward passes treat
             the cotangent of ``render_alphas`` as zero; the pure JAX backend ignores it.
-        _det_perm: Internal. Row layout returned by ``intersect_tiles(..., _return_det_perm=True)``
-            for these ``flatten_ids``; with ``deterministic=True``, the Pallas backend uses it
-            instead of rebuilding it, and the other backends ignore it.
         _compact_vis: Internal. Optional ``(vis_ids, vis_count)`` pair returned by
             ``intersect_tiles(..., _return_compact_vis=True)`` on the Pallas backend when
             ``flatten_ids`` stores ascending compact visible indices.
@@ -108,6 +105,8 @@ def rasterize_3dgs(
             and the flattened (means, view matrix, SHN, active degree) during AoS packing.
         _rows: Internal. Rows of :func:`project_rows_pallas`, which the Pallas backend reads
             instead of the first four arguments. These then only take the gradients.
+        _grad_rows: Internal, Pallas only. Zeros for each Gaussian, which take the gradients of the
+            first four arguments together, as ``GaussianGradients.rows``.
 
     Returns:
         ``(render_colors, render_alphas)`` of shapes ``(..., C, image_height, image_width, D)``
@@ -138,7 +137,6 @@ def rasterize_3dgs(
             pair_count=_pair_count,
             has_alpha_grad=_has_alpha_grad,
             deterministic=deterministic,
-            det_perm=_det_perm,
             compact_vis=_compact_vis,
             radii=_radii,
             vis_words=_vis_words,
@@ -146,6 +144,7 @@ def rasterize_3dgs(
             mask_sh_grad=_mask_sh_grad,
             sh3=_pack_sh3,
             rows=_rows,
+            grad_rows=_grad_rows,
         )
     if deterministic:
         require_deterministic_fallback("rasterize_3dgs")

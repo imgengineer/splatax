@@ -22,10 +22,8 @@ from ._rasterize_3dgs_aux import (
     _BWD_SPLIT_STRIDE,
     _L2_RADII_SKIP_MAX_BYTES,
     _L2_RADII_SKIP_MAX_BYTES_BLACKWELL,
-    DetPerm,
     _aos_gid_slot_3dgs,
     _aos_stride_3dgs,
-    _det_perm_from_ids,
     _pack_aos_3dgs_pallas,
     _should_use_aos_3dgs,
     _should_use_lpt_3dgs,
@@ -40,23 +38,20 @@ from ._worklist import mgpu_build_tile_order_lpt
 _BWD_MAX_CKPTS_CAP: int = 16_384
 
 
-def _bwd_split_max_ckpts(
-    tile_size: int, cdim: int, use_aos: bool, deterministic: bool, n_isects: int
-) -> int:
+def _bwd_split_max_ckpts(tile_size: int, cdim: int, use_aos: bool, n_isects: int) -> int:
     """Return bounded interior checkpoint slot capacity for Split-K 3DGS backward (0 = disabled)."""
     return _compute_bwd_split_max_ckpts(
         stride=_BWD_SPLIT_STRIDE,
         max_ckpts_cap=_BWD_MAX_CKPTS_CAP,
-        min_pairs_mult=64,
+        min_pairs_mult=32,
         tile_size=tile_size,
         cdim=cdim,
         use_aos=use_aos,
         n_isects=n_isects,
-        disabled=deterministic,
     )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(16, 38)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(13, 36)))
 @vary_outputs
 def _rast3d_pallas_op(
     m2d,
@@ -69,12 +64,9 @@ def _rast3d_pallas_op(
     fid_a,
     msk_a,
     pc_a,
-    dp_rows,
-    dp_ends,
-    dp_seg,
-    dp_lim,
     rows,
     rad_a,
+    grad_rows,
     m_count: int,
     n_imgs: int,
     width: int,
@@ -90,16 +82,17 @@ def _rast3d_pallas_op(
     has_pair_count: bool,
     has_alpha_grad: bool,
     deterministic: bool,
-    has_det_perm: bool,
+    has_colors: bool,
     has_rows: bool,
     gid_slot: int | None,
     has_radii: bool,
     has_zero_radii: bool,
     mask_sh_grad: bool,
     zero_words: bool,
+    has_grad_rows: bool,
 ):
-    del carrier, has_carrier, has_alpha_grad, deterministic, has_det_perm, has_zero_radii
-    del dp_rows, dp_ends, dp_seg, dp_lim, gid_slot, mask_sh_grad, zero_words
+    del carrier, has_carrier, has_alpha_grad, deterministic, has_colors, has_zero_radii
+    del gid_slot, mask_sh_grad, zero_words, grad_rows, has_grad_rows
     m2d_1d = m2d.reshape(-1)
     con_1d = con.reshape(-1)
     col_1d = col.reshape(-1)
@@ -182,12 +175,9 @@ def _rast3d_pallas_fwd(
     fid_a,
     msk_a,
     pc_a,
-    dp_rows,
-    dp_ends,
-    dp_seg,
-    dp_lim,
     rows,
     rad_a,
+    grad_rows,
     m_count,
     n_imgs,
     width,
@@ -203,15 +193,16 @@ def _rast3d_pallas_fwd(
     has_pair_count,
     has_alpha_grad,
     deterministic,
-    has_det_perm,
+    has_colors,
     has_rows,
     gid_slot,
     has_radii,
     has_zero_radii,
     mask_sh_grad,
     zero_words,
+    has_grad_rows,
 ):
-    del has_det_perm, gid_slot, zero_words
+    del gid_slot, zero_words, grad_rows, has_grad_rows
     m2d = m2d.value
     con = con.value
     col = col.value
@@ -222,7 +213,6 @@ def _rast3d_pallas_fwd(
     fid_a = fid_a.value
     msk_a = msk_a.value
     pc_a = pc_a.value
-    dp = (dp_rows.value, dp_ends.value, dp_seg.value, dp_lim.value)
     rad_v = rad_a.value
     m2d_1d = m2d.reshape(-1)
     con_1d = con.reshape(-1)
@@ -264,7 +254,7 @@ def _rast3d_pallas_fwd(
         if use_lpt
         else None
     )
-    split_max_ckpts = _bwd_split_max_ckpts(tile_size, cdim, use_aos, deterministic, n_isects)
+    split_max_ckpts = _bwd_split_max_ckpts(tile_size, cdim, use_aos, n_isects)
     fwd_out = _forward_3dgs_pallas(
         m2d_1d,
         con_1d,
@@ -305,12 +295,16 @@ def _rast3d_pallas_fwd(
     rgb, alpha, final_t, last_local = fwd_out[:4]
     placeholder = jnp.zeros((1,), dtype=jnp.float32)
     i32_dummy = jnp.zeros((1,), dtype=jnp.int32)
-    to_res = tile_order_1d if tile_order_1d is not None else i32_dummy
+    # The fused kernel for tiles of 16 pixels also returns the ends of the tile lists.
+    tails = fwd_out[4] if len(fwd_out) > 4 else i32_dummy
+    split_res = (placeholder, i32_dummy, i32_dummy, placeholder)
     if split_max_ckpts > 0:
-        ckpt_cnt, ckpt_meta, ckpt_buf, tile_lseg = fwd_out[4:8]
-        split_res = (rgb, ckpt_cnt, ckpt_meta, ckpt_buf, tile_lseg)
-    else:
-        split_res = (placeholder, i32_dummy, i32_dummy, placeholder, i32_dummy)
+        split_res = (rgb, *fwd_out[5:8])
+    brightest = placeholder
+    if deterministic:
+        # The colors of other rows are not known here, but they are not negative.
+        limits = [jnp.max(jnp.abs(x)) for x in ((col, bg) if has_colors else (rgb,))]
+        brightest = functools.reduce(jnp.maximum, limits)
     return (
         rgb.reshape(n_imgs, height, width, cdim),
         alpha.reshape(n_imgs, height, width, 1),
@@ -326,9 +320,8 @@ def _rast3d_pallas_fwd(
         msk_a,
         final_t,
         last_local,
-        pc_a,
-        *dp,
-        to_res,
+        tails,
+        brightest,
         *split_res,
         rad_v if has_zero_radii else i32_dummy,
     )
@@ -350,27 +343,27 @@ def _rast3d_pallas_bwd(
     has_pair_count,
     has_alpha_grad,
     deterministic,
-    has_det_perm,
+    has_colors,
     has_rows,
     gid_slot,
     has_radii,
     has_zero_radii,
     mask_sh_grad,
     zero_words,
+    has_grad_rows,
     res,
     cotangents,
 ):
-    del has_radii
-    m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local, pc_a = res[:12]
-    dp_rows, dp_ends, dp_seg, dp_lim, to_v = res[12:17]
-    split_res = res[17:22]
-    zero_rad_v = res[22]
-    use_lpt = _should_use_lpt_3dgs(tile_size, cdim, n_imgs * tw * th, n_isects)
+    del has_radii, has_colors, has_pair_count
+    m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local = res[:11]
+    tails, brightest = res[11:13]
+    split_res = res[13:17]
+    zero_rad_v = res[17]
     aos_stride = _aos_stride_3dgs(cdim)
     use_aos = (
         has_rows or mask_sh_grad or _should_use_aos_3dgs(tile_size, cdim, m_count, n_isects, True)
     )
-    split_max_ckpts = _bwd_split_max_ckpts(tile_size, cdim, use_aos, deterministic, n_isects)
+    split_max_ckpts = _bwd_split_max_ckpts(tile_size, cdim, use_aos, n_isects)
     v_rgb, v_alpha = cotangents
     SymZero = jax.custom_derivatives.SymbolicZero
     eff_alpha_grad = bool(has_alpha_grad) and (not isinstance(v_alpha, SymZero))
@@ -385,16 +378,7 @@ def _rast3d_pallas_bwd(
         else jnp.zeros((1,), dtype=jnp.float32)
     )
     m_alloc = max(m_count, 1)
-    det_perm: DetPerm | None = None
-    if deterministic and use_aos:  # ``use_aos`` implies pairs and Gaussians to sum over
-        det_perm = (
-            DetPerm(rows=dp_rows, ends=dp_ends, seg=dp_seg, limits=dp_lim)
-            if has_det_perm
-            else _det_perm_from_ids(
-                fid_a, pc_a if has_pair_count else None, n_isects=n_isects, m_count=m_count
-            )
-        )
-    gm, gc, gcol, gop, gbg, gabs = _backward_3dgs_pallas(
+    grads, gbg = _backward_3dgs_pallas(
         m2d.reshape(-1),
         con.reshape(-1),
         col.reshape(-1),
@@ -424,24 +408,35 @@ def _rast3d_pallas_bwd(
         compute_absgrad=has_carrier,
         has_alpha_grad=eff_alpha_grad,
         deterministic=deterministic,
-        det_perm=det_perm,
+        brightest=brightest,
         gid_slot=gid_slot,
-        tile_order_1d=to_v if use_lpt else None,
         split_state=split_res if split_max_ckpts > 0 else None,
         split_max_ckpts=split_max_ckpts,
         split_stride=_BWD_SPLIT_STRIDE,
         zero_radii_1d=zero_rad_v if has_zero_radii else None,
         mask_sh_grad=mask_sh_grad and use_aos,
         zero_words=zero_words,
+        tails_1d=tails,
+        as_rows=has_grad_rows,
     )
+    gbg = gbg if has_bg else jnp.zeros_like(bg)
+    if has_grad_rows:
+        assert grads.rows is not None
+        return *((None,) * 4), gbg, *((None,) * 7), grads.rows
+    assert grads.means2d is not None and grads.conics is not None
+    assert grads.colors is not None and grads.opacities is not None
+    g_abs = jnp.zeros((m_alloc, 2), dtype=jnp.float32)
+    if has_carrier:
+        assert grads.screen is not None
+        g_abs = grads.screen.reshape(m_alloc, 2)
     return (
-        gm.reshape(m_alloc, 2),
-        gc.reshape(m_alloc, 3),
-        gcol.reshape(m_alloc, cdim),
-        gop.reshape(m_alloc),
-        gbg if has_bg else jnp.zeros_like(bg),
-        gabs.reshape(m_alloc, 2) if has_carrier else jnp.zeros((m_alloc, 2), dtype=jnp.float32),
-        *((None,) * 10),
+        grads.means2d.reshape(m_alloc, 2),
+        grads.conics.reshape(m_alloc, 3),
+        grads.colors.reshape(m_alloc, cdim),
+        grads.opacities.reshape(m_alloc),
+        gbg,
+        g_abs,
+        *((None,) * 7),
     )
 
 
@@ -468,7 +463,6 @@ def rasterize_3dgs_pallas(
     pair_count: Array | None = None,
     has_alpha_grad: bool = True,
     deterministic: bool = False,
-    det_perm: DetPerm | None = None,
     compact_vis: tuple[Array, Array] | None = None,
     radii: Array | None = None,
     vis_words: Array | None = None,
@@ -476,16 +470,17 @@ def rasterize_3dgs_pallas(
     mask_sh_grad: bool = False,
     sh3: tuple[Array, Array, Array, Array] | None = None,
     rows: Array | None = None,
+    grad_rows: Array | None = None,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU 3DGS tile-sorted rasterizer with exact custom_vjp.
 
-    ``deterministic=True`` makes the backward bitwise reproducible: it sums each Gaussian's
-    per-tile gradients in a fixed order instead of adding them atomically. ``det_perm``, the
-    layout returned by ``isect_tiles_pallas(..., return_det_perm=True)`` for these
-    ``flatten_ids``, saves building it here. ``vis_words`` (one bit per row of ``radii``, as
+    ``deterministic=True`` makes the backward bitwise reproducible: it adds up integers, whose
+    sum does not depend on their order. ``vis_words`` (one bit per row of ``radii``, as
     returned by the projection with a tile-count spec) lets the backward zero fill skip
     reading ``radii``, which can be ``None`` then. ``rows`` are those of
-    ``project_rows_pallas``. The first four arguments then only take the gradients.
+    ``project_rows_pallas``. The first four arguments then only take the gradients. ``grad_rows``,
+    zeros for each Gaussian, take the gradients of these arguments instead, as
+    ``GaussianGradients.rows``. Their size is that of ``gradient_row``.
     """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
@@ -493,8 +488,8 @@ def rasterize_3dgs_pallas(
     D = int(colors.shape[-1])
     M = int(opacities.size)
     n_isects = int(flatten_ids.shape[0])
-    if mask_sh_grad and (tile_size != 16 or D != 3 or deterministic):
-        raise ValueError("mask_sh_grad requires non-deterministic 16x16 RGB tiles")
+    if mask_sh_grad and (tile_size != 16 or D != 3):
+        raise ValueError("mask_sh_grad requires 16x16 RGB tiles")
     if deterministic and (tile_size != 16 or D > 8):
         raise NotImplementedError(
             "rasterize_3dgs(deterministic=True) on the Pallas backend supports "
@@ -536,13 +531,16 @@ def rasterize_3dgs_pallas(
         if not has_mask
         else _normalize_tile_masks(masks, batch_img_shape, n_imgs, TH, TW, jnp.int8).reshape(-1)
     )
-    has_carrier = absgrad and absgrad_carrier is not None
+    has_grad_rows = grad_rows is not None
+    if has_grad_rows and (tile_size != 16 or D > 8):
+        raise ValueError("grad_rows for 3DGS require tile_size=16 and at most 8 channels")
+    has_carrier = absgrad and (absgrad_carrier is not None or has_grad_rows)
     carrier_arg = (
         jnp.zeros((1, 2), dtype=jnp.float32)
         if M == 0
         else (
             jnp.zeros_like(m2d_safe)
-            if not has_carrier
+            if absgrad_carrier is None or not has_carrier
             else absgrad_carrier.astype(jnp.float32).reshape(-1, 2)
         )
     )
@@ -552,28 +550,17 @@ def rasterize_3dgs_pallas(
         if has_pc
         else jnp.zeros((1,), dtype=jnp.int32)
     )
-    has_det_perm = deterministic and det_perm is not None and n_isects > 0 and M > 0
-    if has_det_perm:
-        assert det_perm is not None and det_perm.seg is not None
-        dp_args = (det_perm.rows, det_perm.ends, det_perm.seg, det_perm.limits)
-    else:
-        dp_args = (jnp.zeros((1,), dtype=jnp.int32),) * 4
-
+    has_colors = rows is None and sh3 is None
     has_compact_vis = compact_vis is not None and n_isects > 0 and M > 0
     gid_slot = None
     aos_stride_req = _aos_stride_3dgs(D)
     if sh3 is not None and not (has_compact_vis and mask_sh_grad and n_imgs == 1):
         raise ValueError("SH3 packing requires compact single-camera RGB with deferred gradients")
     if has_compact_vis:
-        if (
-            tile_size != 16
-            or D > 8
-            or deterministic
-            or _aos_gid_slot_3dgs(D, aos_stride_req) is None
-        ):
+        if tile_size != 16 or D > 8 or _aos_gid_slot_3dgs(D, aos_stride_req) is None:
             raise ValueError(
-                "compact_vis requires non-deterministic tile_size=16 with a free "
-                "AoS index slot (channels in {1, 3, 5, 6, 7})"
+                "compact_vis requires tile_size=16 with a free AoS index slot "
+                "(channels in {1, 3, 5, 6, 7})"
             )
         assert compact_vis is not None
         # Compact IDs always require AoS. Pack once, keeping AD on the original inputs:
@@ -612,7 +599,6 @@ def rasterize_3dgs_pallas(
     )
     has_zero_radii = bool(
         skip_invisible_zero
-        and (not deterministic)
         and M >= 65_536
         and (has_words if radii is None else int(radii.size) == 2 * M)
     )
@@ -637,9 +623,9 @@ def rasterize_3dgs_pallas(
         fids_safe,
         mask_arg,
         pc_arg,
-        *dp_args,
         jnp.zeros((1,), dtype=jnp.float32) if rows is None else rows.reshape(-1),
         rad_arg,
+        jnp.zeros((1,), dtype=jnp.float32) if grad_rows is None else grad_rows.reshape(-1),
         M,
         n_imgs,
         image_width,
@@ -655,13 +641,14 @@ def rasterize_3dgs_pallas(
         has_pc,
         bool(has_alpha_grad),
         bool(deterministic),
-        has_det_perm,
+        has_colors,
         has_rows,
         gid_slot,
         has_radii,
         has_zero_radii,
         mask_sh_grad,
         zero_words,
+        has_grad_rows,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),

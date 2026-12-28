@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import jax
@@ -27,6 +27,7 @@ from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, MAX_ALPHA, MIN_
 from . import _rasterize_2dgs_aux as aux
 from ._mgpu import mgpu_call, mgpu_zero_buffers, mgpu_zero_buffers_warp32
 from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets
+from ._mlir_flow import _compare, _float, _if, _int, _pointer, _while
 from ._mlir_math import _mlir_warp_sum_f32
 from ._ptx import (
     _ptx_abs,
@@ -93,51 +94,6 @@ class SurfelGradients(NamedTuple):
     background: Array | None
 
 
-def _int(x: int) -> ir.Value:
-    return arith.constant(ir.IntegerType.get_signless(32), x)
-
-
-def _float(x: float) -> ir.Value:
-    return arith.constant(ir.F32Type.get(), float(x))
-
-
-def _compare(kind: str, a: ir.Value, b: ir.Value) -> ir.Value:
-    """Compare two integers (``"slt"``, ...) or two floats (``"OLT"``, ...)."""
-    if kind.islower():
-        return arith.cmpi(getattr(arith.CmpIPredicate, kind), a, b)
-    return arith.cmpf(getattr(arith.CmpFPredicate, kind), a, b)
-
-
-def _if(
-    condition: ir.Value,
-    then: Callable[[], Sequence[ir.Value] | None],
-    otherwise: Callable[[], Sequence[ir.Value]] | Sequence[ir.Value] = (),
-    types: Sequence[ir.Type] = (),
-) -> list[ir.Value]:
-    op = scf.IfOp(condition, list(types), has_else=bool(types))
-    with ir.InsertionPoint(op.then_block):
-        scf.yield_(list(then() or ()))
-    if types:
-        with ir.InsertionPoint(op.else_block):
-            scf.yield_(list(otherwise() if callable(otherwise) else otherwise))
-    return list(op.results)
-
-
-def _while(
-    types: Sequence[ir.Type],
-    initial: Sequence[ir.Value],
-    condition: Callable[..., ir.Value],
-    body: Callable[..., Sequence[ir.Value]],
-) -> list[ir.Value]:
-    op = scf.WhileOp(list(types), list(initial))
-    before, after = op.before.blocks.append(*types), op.after.blocks.append(*types)
-    with ir.InsertionPoint(before):
-        scf.condition(condition(*before.arguments), list(before.arguments))
-    with ir.InsertionPoint(after):
-        scf.yield_(list(body(*after.arguments)))
-    return list(op.results)
-
-
 def _store_v4_if(
     condition: ir.Value, values: Sequence[ir.Value], address: ir.Value, offset: int
 ) -> None:
@@ -149,14 +105,6 @@ def _store_v4_if(
         "r,f,f,f,f,b",
         has_side_effects=True,
     )
-
-
-def _pointer(ref: ir.Value, index: ir.Value) -> ir.Value:
-    """Address of an element of an array of ``float32``."""
-    i64, f32 = ir.IntegerType.get_signless(64), ir.F32Type.get()
-    base, no_flags = mgpu.utils.memref_ptr(ref), llvm.GEPNoWrapFlags.none
-    index = arith.extsi(i64, index)
-    return llvm.getelementptr(base.type, base, [index], [-2147483648], f32, no_flags)
 
 
 def _atomic_add_if(condition: ir.Value, pointer: ir.Value, value: ir.Value) -> None:

@@ -17,6 +17,7 @@ from jax.pallas import (
 )
 
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, MIN_ONE_MINUS_ALPHA, TRANSMITTANCE_THRESHOLD
+from ..numerics import _fixed_order_sum
 from ._mgpu import (
     mgpu_arange,
     mgpu_call,
@@ -45,11 +46,14 @@ from ._rasterize_3dgs_aux import (
     _FWD_SPLIT_MAX_TILES_3DGS,
     _FWD_SPLIT_MIN_LEN_3DGS,
     _NEG_LOG2E,
-    DetPerm,
     _combine_fwd_split_3dgs,
     _plan_fwd_split_3dgs,
 )
-from ._rasterize_3dgs_fused_bwd import _backward_3dgs_pallas_fused
+from ._rasterize_3dgs_fused_bwd import (
+    GaussianGradients,
+    _backward_3dgs_pallas_fused,
+    gradient_row,
+)
 from ._rasterize_3dgs_fused_fwd import _forward_3dgs_pallas_fused
 from ._rasterize_3dgs_t8 import _backward_3dgs_pallas_t8, _forward_3dgs_pallas_t8
 
@@ -99,7 +103,6 @@ def _forward_3dgs_pallas(
         )
         if use_fwd_split:
             assert tile_order_1d is not None
-            fs_seg = 2 * int(split_stride)
             fs_meta, fs_tinfo, fs_task, fs_flag, fs_zero = _plan_fwd_split_3dgs(
                 off_1d,
                 pc_1d,
@@ -107,7 +110,7 @@ def _forward_3dgs_pallas(
                 total_tiles=total_tiles_f,
                 n_isects=n_isects,
                 has_pair_count=has_pair_count,
-                fwd_seg=fs_seg,
+                fwd_seg=split_stride,
                 min_len=_FWD_SPLIT_MIN_LEN_3DGS,
                 max_tiles=_FWD_SPLIT_MAX_TILES_3DGS,
                 max_tasks=_FWD_SPLIT_MAX_TASKS_3DGS,
@@ -143,10 +146,9 @@ def _forward_3dgs_pallas(
                 fwd_split_plan=(fs_meta, fs_task, fs_flag),
                 zero_count=fs_zero,
                 fwd_split_max_tasks=_FWD_SPLIT_MAX_TASKS_3DGS,
-                fwd_split_seg=fs_seg,
+                fwd_split_seg=split_stride,
             )
-            n_base = 8 if use_bwd_split_f else 4
-            part_buf, part_last = raw_fwd[n_base], raw_fwd[n_base + 1]
+            part_buf, part_last = raw_fwd[-2:]
             dummy_i32 = jnp.zeros((1,), dtype=jnp.int32)
             dummy_f32 = jnp.zeros((1,), dtype=jnp.float32)
             return _combine_fwd_split_3dgs(
@@ -159,10 +161,10 @@ def _forward_3dgs_pallas(
                 raw_fwd[1],
                 raw_fwd[2],
                 raw_fwd[3],
-                raw_fwd[4] if use_bwd_split_f else dummy_i32,
+                raw_fwd[4] if save_bwd_state else dummy_i32,
                 raw_fwd[5] if use_bwd_split_f else dummy_i32,
-                raw_fwd[6] if use_bwd_split_f else dummy_f32,
-                raw_fwd[7] if use_bwd_split_f else dummy_i32,
+                raw_fwd[6] if use_bwd_split_f else dummy_i32,
+                raw_fwd[7] if use_bwd_split_f else dummy_f32,
                 n_imgs=n_imgs,
                 width=width,
                 height=height,
@@ -173,10 +175,9 @@ def _forward_3dgs_pallas(
                 save_bwd_state=save_bwd_state,
                 use_split=use_bwd_split_f,
                 split_max_ckpts=split_max_ckpts,
-                fwd_seg=fs_seg,
+                fwd_seg=split_stride,
                 max_tiles=_FWD_SPLIT_MAX_TILES_3DGS,
                 adaptive_split=adaptive_split,
-                double_stride_tag=True,
             )
         return _forward_3dgs_pallas_fused(
             m2d_1d,
@@ -460,19 +461,28 @@ def _backward_3dgs_pallas(
     compute_absgrad: bool,
     has_alpha_grad: bool = True,
     deterministic: bool = False,
-    det_perm: DetPerm | None = None,
     gid_slot: int | None = None,
-    tile_order_1d: Array | None = None,
-    split_state: tuple[Array, Array, Array, Array, Array] | None = None,
+    split_state: tuple[Array, Array, Array, Array] | None = None,
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
     zero_radii_1d: Array | None = None,
     mask_sh_grad: bool = False,
     zero_words: bool = False,
-) -> tuple[Array, Array, Array, Array, Array, Array]:
+    tails_1d: Array | None = None,
+    as_rows: bool = False,
+    brightest: Array | None = None,
+) -> tuple[GaussianGradients, Array]:
+    """Gradients of the Gaussians and of the background.
+
+    ``tails_1d`` and ``split_state`` are what the fused forward kernel saves for tiles of 16
+    pixels. With ``as_rows``, the first result has ``rows``, otherwise the other gradients.
+    ``deterministic`` ones need the argument ``brightest`` of the fused backward kernel.
+    """
     m_alloc = max(m_count, 1)
     bg_alloc = n_imgs * cdim if has_bg else 1
     abs_alloc = m_alloc * 2 if compute_absgrad else 1
+    zero_sizes = [m_alloc * 2, m_alloc * 3, m_alloc * cdim, m_alloc]
+    row_mults = [2, 3, cdim, -1]
     fused = tile_size == 16 and cdim <= 8
     if deterministic and not fused:
         raise NotImplementedError(
@@ -480,84 +490,68 @@ def _backward_3dgs_pallas(
             f"got tile_size={tile_size}, channels={cdim}"
         )
 
-    if n_isects == 0 and not has_bg:
-        return (
-            jnp.zeros((m_alloc * 2,), dtype=jnp.float32),
-            jnp.zeros((m_alloc * 3,), dtype=jnp.float32),
-            jnp.zeros((m_alloc * cdim,), dtype=jnp.float32),
-            jnp.zeros((m_alloc,), dtype=jnp.float32),
-            jnp.zeros((bg_alloc,), dtype=jnp.float32),
-            jnp.zeros((abs_alloc,), dtype=jnp.float32),
+    if n_isects == 0 or m_count == 0 or fused:
+        g_bg = jnp.zeros((1,), dtype=jnp.float32)
+        if has_bg:
+            weighted = final_t_1d.reshape(n_imgs, -1, 1) * v_rgb_1d.reshape(n_imgs, -1, cdim)
+            sum_pixels = _fixed_order_sum if deterministic else jnp.sum
+            g_bg = sum_pixels(weighted, axis=1).reshape(-1)
+        if n_isects == 0 or m_count == 0:
+            sizes = [*zero_sizes, abs_alloc]
+            if as_rows:
+                sizes = [m_alloc * gradient_row(cdim, compute_absgrad, deterministic)]
+            zeros = [jnp.zeros((size,), dtype=jnp.float32) for size in sizes]
+            return GaussianGradients(*zeros) if as_rows else GaussianGradients(None, *zeros), g_bg
+        assert packed_1d is not None and tails_1d is not None
+        grads = _backward_3dgs_pallas_fused(
+            packed_1d,
+            off_1d,
+            fid_1d,
+            bg_1d,
+            final_t_1d,
+            last_local_1d,
+            v_rgb_1d,
+            v_alpha_1d,
+            tails_1d,
+            m_count=m_count,
+            n_imgs=n_imgs,
+            width=width,
+            height=height,
+            tw=tw,
+            th=th,
+            cdim=cdim,
+            has_bg=has_bg,
+            compute_absgrad=compute_absgrad,
+            has_alpha_grad=has_alpha_grad,
+            aos_stride=aos_stride,
+            gid_slot=gid_slot,
+            split_state=split_state,
+            split_max_ckpts=split_max_ckpts,
+            split_stride=split_stride,
+            zero_radii_1d=zero_radii_1d,
+            zero_words=zero_words,
+            mask_sh_grad=mask_sh_grad,
+            as_rows=as_rows,
+            brightest=brightest if deterministic else None,
         )
+        return grads, g_bg
 
-    zero_sizes = [m_alloc * 2, m_alloc * 3, m_alloc * cdim, m_alloc]
-    row_mults = [2, 3, cdim, -1]
     if has_bg:
         zero_sizes.append(bg_alloc)
         row_mults.append(0)
     if compute_absgrad:
         zero_sizes.append(abs_alloc)
         row_mults.append(2)
-    if deterministic and has_bg:
-        zero_sizes.append(n_imgs * tw * th * cdim)  # per-tile background partial sums
-    if det_perm is not None:
-        zero_sizes.append(n_isects)  # row flags
-    if mask_sh_grad and zero_radii_1d is not None:
-        # Keep the four gradient buffers out of the forward sort/pack live set.
-        # Otherwise XLA can schedule their zero fill as early as projection.
-        zero_radii_1d, v_rgb_1d = jax.lax.optimization_barrier((zero_radii_1d, v_rgb_1d))
     zero_bufs = (
         mgpu_zero_buffers_warp32(
             zero_sizes, row_mults, zero_radii_1d, m_count, vis_words=zero_words
         )
-        if zero_radii_1d is not None and m_count > 0 and (not deterministic) and det_perm is None
+        if zero_radii_1d is not None
         else mgpu_zero_buffers(zero_sizes)
     )
-
-    if fused:
-        packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
-        return _backward_3dgs_pallas_fused(
-            m2d_1d,
-            con_1d,
-            col_1d,
-            opa_1d,
-            off_1d,
-            fid_1d,
-            bg_1d,
-            msk_1d,
-            final_t_1d,
-            last_local_1d,
-            v_rgb_1d,
-            v_alpha_1d,
-            packed_arg,
-            zero_bufs,
-            zero_sizes=zero_sizes,
-            n_imgs=n_imgs,
-            width=width,
-            height=height,
-            tw=tw,
-            th=th,
-            n_isects=n_isects,
-            cdim=cdim,
-            has_bg=has_bg,
-            has_mask=has_mask,
-            compute_absgrad=compute_absgrad,
-            has_alpha_grad=has_alpha_grad,
-            use_aos=use_aos,
-            aos_stride=aos_stride,
-            deterministic=deterministic,
-            det_perm=det_perm,
-            gid_slot=gid_slot,
-            tile_order_1d=tile_order_1d,
-            split_state=split_state,
-            split_max_ckpts=split_max_ckpts,
-            split_stride=split_stride,
-            zero_radii_1d=zero_radii_1d,
-            mask_sh_grad=mask_sh_grad,
-        )
     if tile_size == 8 and cdim <= 8:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
-        return _backward_3dgs_pallas_t8(
+        found = _backward_3dgs_pallas_t8(
             m2d_1d,
             con_1d,
             col_1d,
@@ -588,6 +582,7 @@ def _backward_3dgs_pallas(
             aos_stride=aos_stride,
             gid_slot=gid_slot,
         )
+        return GaussianGradients(None, *found[:4], found[5]), found[4]
 
     num_tiles_per_img = tw * th
     total_tiles = n_imgs * num_tiles_per_img
@@ -890,4 +885,4 @@ def _backward_3dgs_pallas(
     if has_bg:
         cur_r += 1
     gabs = res[cur_r] if compute_absgrad else jnp.zeros((1,), dtype=jnp.float32)
-    return gm, gc, gcol, gop, gbg, gabs
+    return GaussianGradients(None, gm, gc, gcol, gop, gabs), gbg

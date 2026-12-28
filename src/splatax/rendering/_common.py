@@ -33,9 +33,11 @@ class StepOptions(NamedTuple):
             projection kernel activates.
         visible_only: Write projected values for visible Gaussians only, where possible.
         projection_carriers: Zeros added to the projected values. Their gradients are those of
-            the projection, which the optimizer kernel then pulls back itself. For 2DGS, they are
-            the rows ``(C, N, 12)`` or ``(C, N, 16)`` for the gradients of all other projected
-            values together, which are not added to anything, and those of the opacities.
+            the projection, which the optimizer kernel then pulls back itself. On Pallas, rows
+            that are not added to anything take the gradients of several values together. For
+            3DGS, ``(C, N, 9)``, or ``(C, N, 11)`` with ``absgrad``, are for all values and the
+            colors. For 2DGS, ``(C, N, 12)`` or ``(C, N, 16)`` are for all values but the
+            opacities, which have their own zeros.
         color_carrier: Zeros ``(C, N, 3)`` added to the colors from the spherical harmonics. Their
             gradient is that of the colors, which the optimizer kernels pull back to the
             coefficients. The renderer then only computes the colors of visible Gaussians.

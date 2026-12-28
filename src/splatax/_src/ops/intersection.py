@@ -37,7 +37,6 @@ def intersect_tiles(
     _return_pair_count: bool = False,
     _return_overflow: bool = False,
     _coalesced_emit: bool | None = None,
-    _return_det_perm: bool = False,
     _return_compact_vis: bool = False,
     _ell_means2d: Array | None = None,
     _lp_filter_inv_sq: float | None = None,
@@ -82,9 +81,6 @@ def intersect_tiles(
             intersections were dropped. It takes precedence over ``_return_pair_count``.
         _coalesced_emit: Internal tuning switch of the Pallas and CuTe kernels; ``None``
             selects the default, and the pure JAX backend ignores it.
-        _return_det_perm: Internal. When ``True``, append the row layout that
-            ``rasterize_3dgs(..., deterministic=True)`` accepts as ``_det_perm``, or
-            ``None`` when the active backend does not provide one.
         _return_compact_vis: Internal. When ``True`` on eligible Pallas depth-first calls, emit
             ascending compact visible indices in ``flatten_ids`` and append
             ``(vis_ids, vis_count)``, or ``None`` when compaction is inactive.
@@ -117,8 +113,6 @@ def intersect_tiles(
     # required, overflow)``: ``required`` is the ``max_isects`` that holds every intersection of
     # this input on the active backend (``MAX_ISECTS + 1`` if that is too large), ``overflow``
     # whether the arena in use was smaller.
-    # ``_return_det_perm=True`` appends the ``DetPerm`` row layout for
-    # ``rasterize_3dgs(deterministic=True)``, or ``None`` when the backend has none.
     _check_isects(max_isects or 0)
     means2d = jnp.asarray(means2d)
     if radii is None:
@@ -148,7 +142,6 @@ def intersect_tiles(
             return_pair_count=_return_pair_count,
             return_required=_return_overflow,
             coalesced_emit=_coalesced_emit,
-            return_det_perm=_return_det_perm,
             return_compact_vis=_return_compact_vis,
             ell_means2d=_ell_means2d,
             lp_filter_inv_sq=_lp_filter_inv_sq,
@@ -161,11 +154,7 @@ def intersect_tiles(
         comp = None
         if _return_compact_vis:
             *res, comp = res
-        if _return_det_perm:
-            *res, perm = res
         out = (*res, res[4] > res[3]) if _return_overflow else tuple(res)
-        if _return_det_perm:
-            out = (*out, perm)
         return (*out, comp) if _return_compact_vis else out
     if use_cute(depths.dtype):
         from ..cute.isect import isect_tiles_cute
@@ -195,8 +184,6 @@ def intersect_tiles(
         if _return_compact_vis:
             *res, comp = res
         out = (*res, res[4] > res[3]) if _return_overflow else tuple(res)
-        if _return_det_perm:
-            out = (*out, None)
         return (*out, comp) if _return_compact_vis else out
     res = _isect_tiles(
         means2d,
@@ -219,8 +206,6 @@ def intersect_tiles(
         out = (*res, pair_count)
     else:
         out = res
-    if _return_det_perm:
-        out = (*out, None)
     return (*out, None) if _return_compact_vis else out
 
 

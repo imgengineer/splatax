@@ -459,20 +459,22 @@ def test_pallas_trainer_rgb_backward(slots):
     for i, (actual, expected) in enumerate(zip(masked_grads, grads, strict=True)):
         if i == 2:
             expected = jnp.where(col > 0, expected, 0.0)
-        np.testing.assert_array_equal(actual, expected)
+            np.testing.assert_array_equal(np.asarray(actual)[np.asarray(col <= 0)], 0.0)
+        # Several warps add to a gradient, in any order.
+        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-7, equal_nan=False)
 
 
 @pytest.mark.gpu
 @pytest.mark.pallas
-@pytest.mark.parametrize("max_ckpts", [1, 512], ids=["overflow", "spare-slots"])
-def test_trainer_split_k_short_tail_and_overflow(monkeypatch, max_ckpts):
-    """Reserve slots for long tiles; an overflowing tail still produces all gradients."""
+@pytest.mark.parametrize("max_ckpts, count", [(1, 0), (128, 1), (512, 4)])
+def test_trainer_split_k_short_tail_and_room(monkeypatch, max_ckpts, count):
+    """Short tails need no checkpoint, and with less room there are more steps between them."""
     from splatax._src.pallas import rasterize as rast
 
     # 65,536 live pairs (twice that allocated) give a tail budget of 32. Tile 0
-    # has 32 entries after its first boundary, tile 1 has 33 after its second.
+    # has 32 entries after its first boundary, tile 1 has 33 after its last.
     n, tw, th = 65_536, 32, 16
-    first, active = 128 + 32, (128 + 32) + (256 + 33)
+    first, active = 256 + 32, (256 + 32) + (1024 + 33)
     offsets = np.empty(tw * th, np.int32)
     offsets[:2] = [0, first]
     offsets[2:] = np.linspace(active, n, offsets.size - 2, endpoint=False, dtype=np.int32)
@@ -509,15 +511,15 @@ def test_trainer_split_k_short_tail_and_overflow(monkeypatch, max_ckpts):
 
     def capture(*args, **kwargs):
         out = forward(*args, **kwargs)
-        saved.append((out[4], out[7]))
+        saved.append((out[5], out[4].reshape(-1, 2)[:, 0]))
         return out
 
     monkeypatch.setattr(rast, "_BWD_MAX_CKPTS_CAP", max_ckpts)
     monkeypatch.setattr(rast, "_forward_3dgs_pallas", capture)
     actual, grads = run(xy, con, rgb, opa)
     requests, tail_start = saved[0]
-    np.testing.assert_array_equal(requests, [2])
-    np.testing.assert_array_equal(tail_start[:2], [0, 128 * min(2, max_ckpts)])
+    np.testing.assert_array_equal(requests, [count])
+    np.testing.assert_array_equal(tail_start[:2], [0, 1024 if count else 0])
     np.testing.assert_array_equal(actual, ref)
     assert np.all(np.asarray(grads[2]) > 0)
     for g, expected in zip(grads, ref_grads, strict=True):

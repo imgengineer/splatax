@@ -45,7 +45,6 @@ from ._isect_emit import _emit_tiles_pallas
 from ._mgpu import mgpu_call, mgpu_empty
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
 from ._ptx import _ptx_popc, _ptx_vote_ballot
-from ._rasterize_3dgs_aux import DetPerm
 from .pair_sort import _radix_sort_pairs_pallas
 
 #: With fewer Gaussians, they are sorted by depth without leaving out those that touch no tile.
@@ -655,7 +654,6 @@ def isect_tiles_pallas(
     return_pair_count: bool = False,
     return_required: bool = False,
     coalesced_emit: bool | None = None,
-    return_det_perm: bool = False,
     return_compact_vis: bool = False,
     ell_means2d: Array | None = None,
     lp_filter_inv_sq: float | None = None,
@@ -667,13 +665,8 @@ def isect_tiles_pallas(
 ):
     """Pallas Mosaic GPU tile intersection matching isect_tiles_cute semantics 1:1.
 
-    ``return_det_perm=True`` appends the ``DetPerm`` row layout of the sorted pairs for the
-    deterministic rasterizer backward, or ``None`` without pairs or without a depth-first sort.
-    The pairs are emitted Gaussian-major in depth order before the stable sort by tile, so
-    sorting the pre-sort index as the payload gives the layout at the cost of one gather.
-
-    ``return_compact_vis=True`` (when eligible: compacted depth-first sort, non-x64,
-    padded arena, and ``return_det_perm=False``) emits monotonically ascending compact visible
+    ``return_compact_vis=True`` (when eligible: compacted depth-first sort, non-x64, and
+    padded arena) emits monotonically ascending compact visible
     indices in ``[0, vis_count)`` directly into ``flatten_ids`` and appends ``(vis_ids, vis_count)``
     (or ``None`` if compaction was not activated).
 
@@ -689,14 +682,8 @@ def isect_tiles_pallas(
     faster, whose keys then need fewer bits.
     """
 
-    def _out(
-        res: tuple, perm: DetPerm | None = None, comp: tuple[Array, Array] | None = None
-    ) -> tuple:
-        if return_det_perm:
-            res = (*res, perm)
-        if return_compact_vis:
-            res = (*res, comp)
-        return res
+    def _out(res: tuple, comp: tuple[Array, Array] | None = None) -> tuple:
+        return (*res, comp) if return_compact_vis else res
 
     x64 = bool(jax.config.jax_enable_x64)
     key_dtype = jnp.int64 if x64 else jnp.uint32
@@ -751,13 +738,7 @@ def isect_tiles_pallas(
         ell_m2d_1d = jnp.zeros((1,), jnp.float32)  # The kernels read the ellipses instead.
     use_depth_first = sort and num_tile_keys <= (1 << 24)
     is_padded_call = max_isects is not None or isinstance(depths, jax.core.Tracer)
-    want_compact_emit = (
-        return_compact_vis
-        and is_padded_call
-        and use_depth_first
-        and not return_det_perm
-        and not x64
-    )
+    want_compact_emit = return_compact_vis and is_padded_call and use_depth_first and not x64
     eff_coalesced = (not use_accutile) if coalesced_emit is None else bool(coalesced_emit)
     has_lp = bool(use_accutile and lp_filter_inv_sq is not None and lp_filter_inv_sq > 0.0)
     use_inline_meta = should_use_inline_meta_3dgs(
@@ -968,28 +949,10 @@ def isect_tiles_pallas(
         row_stride=row_stride,
     )
 
-    want_perm = return_det_perm and use_depth_first
-    p_sorted: Array | None = None  # pre-sort (Gaussian-major) index of each sorted pair
     if use_dynamic_radix:
-        if want_perm:
-            presort_fids = flatten_ids
-            tile_keys, p_sorted = _radix_sort_pairs_pallas(
-                tile_keys,
-                mgpu_empty((alloc_pairs,), jnp.int32, (tile_keys,)),
-                clamped_pair_count,
-                alloc_pairs,
-                num_tile_keys,
-                implicit_iota_vals=True,
-            )
-            flatten_ids = jnp.where(
-                jnp.arange(alloc_pairs, dtype=jnp.int32) < clamped_pair_count,
-                presort_fids[jnp.clip(p_sorted, 0, alloc_pairs - 1)],
-                -1,
-            )
-        else:
-            tile_keys, flatten_ids = _radix_sort_pairs_pallas(
-                tile_keys, flatten_ids, clamped_pair_count, alloc_pairs, num_tile_keys
-            )
+        tile_keys, flatten_ids = _radix_sort_pairs_pallas(
+            tile_keys, flatten_ids, clamped_pair_count, alloc_pairs, num_tile_keys
+        )
         if is_padded and not skip_tail:
             tile_keys, flatten_ids = _fill_tail_pallas(
                 tile_keys, flatten_ids, clamped_pair_count, alloc_pairs
@@ -1000,12 +963,7 @@ def isect_tiles_pallas(
                 tile_keys, flatten_ids, clamped_pair_count, alloc_pairs
             )
 
-        if want_perm:
-            presort = jnp.arange(tile_keys.shape[0], dtype=jnp.int32)
-            tile_keys, flatten_ids, p_sorted = jax.lax.sort(
-                (tile_keys, flatten_ids, presort), num_keys=1, is_stable=True
-            )
-        elif use_depth_first:
+        if use_depth_first:
             tile_keys, flatten_ids = jax.lax.sort(
                 (tile_keys, flatten_ids), num_keys=1, is_stable=True
             )
@@ -1025,24 +983,6 @@ def isect_tiles_pallas(
     if slice_exact is not None:
         tile_keys = tile_keys[:slice_exact]
         flatten_ids = flatten_ids[:slice_exact]
-        if p_sorted is not None:
-            p_sorted = p_sorted[:slice_exact]
-
-    det_perm: DetPerm | None = None
-    if p_sorted is not None:
-        # Depth-ordered entry ``i`` emitted its pairs at ``[end_offsets_ord[i-1], end_offsets_ord[i])``
-        # (only the first ``active_count`` entries when compacted); pairs past the arena are dropped.
-        n_active = (
-            jnp.asarray(active_count, dtype=jnp.int32).reshape(1)
-            if active_count is not None
-            else jnp.full((1,), n_entries, dtype=jnp.int32)
-        )
-        det_perm = DetPerm(
-            rows=p_sorted,
-            ends=end_offsets_ord.astype(jnp.int32).reshape(-1),
-            seg=order.astype(jnp.int32).reshape(-1),
-            limits=jnp.concatenate([n_active, clamped_pair_count.astype(jnp.int32).reshape(1)]),
-        )
 
     if x64:
         depth_keys = jax.lax.bitcast_convert_type(dep_1d[jnp.maximum(flatten_ids, 0)], jnp.uint32)
@@ -1060,9 +1000,7 @@ def isect_tiles_pallas(
     base = (_plain_counts().reshape(orig_shape), isect_ids, flatten_ids)
     if return_required:
         # Unclamped pair count == the ``max_isects`` this input needs to avoid truncation.
-        return _out(
-            (*base, clamped_pair_count.reshape(1), pair_count.reshape(1)), det_perm, compact_vis
-        )
+        return _out((*base, clamped_pair_count.reshape(1), pair_count.reshape(1)), compact_vis)
     if return_pair_count:
-        return _out((*base, clamped_pair_count.reshape(1)), det_perm, compact_vis)
-    return _out(base, det_perm, compact_vis)
+        return _out((*base, clamped_pair_count.reshape(1)), compact_vis)
+    return _out(base, compact_vis)

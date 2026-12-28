@@ -38,6 +38,7 @@ from ._ptx import (
     _ptx_ld_shared_i32,
     _ptx_ld_shared_v2_f32,
     _ptx_ld_shared_v4_f32,
+    _ptx_st_global_v2_i32,
     _ptx_st_global_v4_f32,
     _ptx_st_shared_f32,
     _ptx_st_shared_i32,
@@ -55,7 +56,7 @@ from ._rasterize_3dgs_aux import (
     _mlir_reaches_rect,
     _mlir_subtile_hits,
 )
-from ._splitk import _mlir_splitk_store_planes
+from ._splitk import _mlir_ckpt_doublings, _mlir_splitk_store_planes
 from ._worklist import mgpu_planar_snake_2d
 
 
@@ -93,7 +94,13 @@ def _forward_3dgs_pallas_fused(
     fwd_split_max_tasks: int = 0,
     fwd_split_seg: int = _BWD_SPLIT_STRIDE,
 ) -> tuple[Array, ...]:
-    """Fused 256-thread (1 pix/thread, 8x4 warp tile) forward kernel with cp.async AoS."""
+    """Fused 256-thread (1 pix/thread, 8x4 warp tile) forward kernel with cp.async AoS.
+
+    Returns the colors, alphas, and with ``save_bwd_state`` what the backward pass needs: the
+    transmittance and the last step of each pixel, and for each tile the first step after its last
+    checkpoint and the number of steps until all pixels were opaque (both only if there are pairs).
+    With ``split_max_ckpts``, the checkpoints follow: their number, tiles and steps, and planes.
+    """
     pixels = n_imgs * height * width
     bwd_pixels = pixels if save_bwd_state else 1
     num_tiles_per_img = tw * th
@@ -119,7 +126,8 @@ def _forward_3dgs_pallas_fused(
     has_to = tile_order_1d is not None
     n_ro = 10 + int(has_to) + (3 if use_fwd_split else 0)
     n_alias = 1 if use_split else 0
-    n_wo = 4 + (4 if use_split else 0) + (2 if use_fwd_split else 0)
+    has_tails = save_bwd_state and n_isects > 0
+    n_wo = 4 + int(has_tails) + (3 if use_split else 0) + (2 if use_fwd_split else 0)
 
     def kernel(*k_args):
         ro_refs = k_args[:n_ro]
@@ -140,7 +148,8 @@ def _forward_3dgs_pallas_fused(
 
         out_arg_types: tuple[object, ...] = (
             *((_REF_WO,) * 4),
-            *((_REF_RW, _REF_WO, _REF_WO, _REF_WO) if use_split else ()),
+            *((_REF_WO,) if has_tails else ()),
+            *((_REF_RW, _REF_WO, _REF_WO) if use_split else ()),
             *((_REF_WO, _REF_WO) if use_fwd_split else ()),
         )
         arg_types: tuple[object, ...] = (
@@ -173,13 +182,13 @@ def _forward_3dgs_pallas_fused(
                 fs_meta_ir = fs_task_ir = fs_flag_ir = None
             out_ir = ir_args[n_ro : n_ro + n_wo]
             out_rgb_ir, out_alpha_ir, out_ft_ir, out_ll_ir = out_ir[:4]
+            tails_ir = out_ir[4] if has_tails else None
             if use_split:
-                ckpt_cnt_ir, ckpt_meta_ir, ckpt_buf_ir, tile_lseg_ir = out_ir[4:8]
+                ckpt_cnt_ir, ckpt_meta_ir, ckpt_buf_ir = out_ir[5:8]
             else:
-                ckpt_cnt_ir = ckpt_meta_ir = ckpt_buf_ir = tile_lseg_ir = None
+                ckpt_cnt_ir = ckpt_meta_ir = ckpt_buf_ir = None
             if use_fwd_split:
-                pb_base = 4 + (4 if use_split else 0)
-                part_buf_ir, part_last_ir = out_ir[pb_base : pb_base + 2]
+                part_buf_ir, part_last_ir = out_ir[-2:]
             else:
                 part_buf_ir = part_last_ir = None
             smem_ir = ir_args[n_ro + n_wo : -1]
@@ -355,21 +364,29 @@ def _forward_3dgs_pallas_fused(
                     end_rel = arith.subi(end, start)
                 if_t0_meta = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
                 with ir.InsertionPoint(if_t0_meta.then_block):
-                    if use_split:
+                    if has_tails:
+                        # The first step after the last checkpoint, and the steps so far
                         memref_d.store(c0_i32, s_ckpt_ir, [arith.constant(idx_ty, 1)])
+                        _ptx_st_shared_i32(c0_i32, b_meta_f, 100)
                     _ptx_st_shared_i32(tile_global, b_meta_f, 8)
                     _ptx_st_shared_i32(start, b_meta_f, 12)
                     _ptx_st_shared_i32(end_rel, b_meta_f, 16)
+                    # The last segment needs no checkpoint, but takes more time the longer it is.
                     cutoff_v = (
                         arith.minui(
                             arith.shrui(last_end, arith.constant(i32, 11)),
-                            arith.constant(i32, 6 * split_stride),
+                            arith.constant(i32, 3 * split_stride // 2),
                         )
                         if (use_split and adaptive_split)
                         else c0_i32
                     )
                     _ptx_st_shared_i32(cutoff_v, b_meta_f, 20)
                     _ptx_st_shared_i32(b_idx_init, b_meta_f, 24)
+                    if use_split:
+                        doublings = _mlir_ckpt_doublings(
+                            last_end, split_stride, split_max_ckpts, n_isects
+                        )
+                        _ptx_st_shared_i32(doublings, b_meta_f, 104)
                     if use_fwd_split:
                         _ptx_st_shared_i32(arith.extui(i32, is_split_task), b_meta_f, 28)
                         _ptx_st_shared_i32(raw_bid_i32, b_meta_f, 96)
@@ -784,10 +801,12 @@ def _forward_3dgs_pallas_fused(
                                         s0_k = arith.mulf(c0_attr, c_nh)
                                         s1_k = arith.mulf(c1_attr, c_neg_log2e)
                                         s2_k = arith.mulf(c2_attr, c_nh)
+                                    # The backward pass undoes the blending, so its exponents have
+                                    # to round in the same way.
                                     e_p = math_d.fma(
-                                        dx,
-                                        math_d.fma(s0_k, dx, arith.mulf(s1_k, dy)),
-                                        arith.mulf(arith.mulf(s2_k, dy), dy),
+                                        dy,
+                                        math_d.fma(s2_k, dy, arith.mulf(s1_k, dx)),
+                                        arith.mulf(s0_k, arith.mulf(dx, dx)),
                                     )
                                     ok_p = arith.cmpf(arith.CmpFPredicate.OLE, e_p, c0_f32)
                                     ra_p = arith.mulf(op_attr, _ptx_ex2_approx(e_p))
@@ -839,9 +858,11 @@ def _forward_3dgs_pallas_fused(
                                     and ckpt_buf_ir is not None
                                     and s_ckpt_ir is not None
                                 )
+                                doublings = _ptx_ld_shared_i32(b_meta_f, 104)
+                                stride = arith.shli(arith.constant(i32, split_stride), doublings)
                                 at_bnd = arith.cmpi(
                                     arith.CmpIPredicate.eq,
-                                    arith.andi(rel_next, arith.constant(i32, split_stride - 1)),
+                                    arith.andi(rel_next, arith.subi(stride, c1_i32)),
                                     c0_i32,
                                 )
                                 split_next = has_next_e
@@ -878,6 +899,7 @@ def _forward_3dgs_pallas_fused(
                                     lane,
                                     split_max_ckpts,
                                     half_warp_4x4=True,
+                                    doublings=doublings,
                                 )
                             scf.yield_(
                                 [rel_next, arith.xori(cur_off_i32_f, c_chunk_i32), next_any, *k_res]
@@ -886,6 +908,11 @@ def _forward_3dgs_pallas_fused(
                             next_any = _ptx_bar_red_or_cta(next_alive)
                             scf.yield_([rel_next, next_any, *k_res])
 
+                    if has_tails:
+                        if_steps = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
+                        with ir.InsertionPoint(if_steps.then_block):
+                            _ptx_st_shared_i32(chunk_loop.results[0], b_meta_f, 100)
+                            scf.yield_([])
                     ep_start = (3 if use_fwd_split else 4) if use_aos else 3
                     scf.yield_(list(chunk_loop.results[ep_start:]))
                 with ir.InsertionPoint(if_work.else_block):
@@ -970,12 +997,18 @@ def _forward_3dgs_pallas_fused(
                         memref_d.store(t_out, out_ft_ir, [pix_idx_ep])
                         memref_d.store(last_out, out_ll_ir, [pix_idx_ep])
                     scf.yield_([])
-                if use_split:
-                    assert tile_lseg_ir is not None and s_ckpt_ir is not None
-                    if_lseg = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
-                    with ir.InsertionPoint(if_lseg.then_block):
-                        final_lseg = memref_d.load(s_ckpt_ir, [arith.constant(idx_ty, 1)])
-                        memref_d.store(final_lseg, tile_lseg_ir, [arith.index_cast(idx_ty, tg_ep)])
+                if tails_ir is not None:
+                    if_tail = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
+                    with ir.InsertionPoint(if_tail.then_block):
+                        end = arith.minsi(
+                            _ptx_ld_shared_i32(b_meta_f, 100), _ptx_ld_shared_i32(b_meta_f, 16)
+                        )
+                        _ptx_st_global_v2_i32(
+                            _ptx_ld_shared_i32(b_meta_f, 4),
+                            end,
+                            tails_ir,
+                            arith.shli(arith.extui(i64, tg_ep), arith.constant(i64, 1)),
+                        )
                         scf.yield_([])
 
             if use_fwd_split:
@@ -1036,13 +1069,13 @@ def _forward_3dgs_pallas_fused(
             scratch_types: tuple[object, ...] = (
                 plgpu.SMEM((2 * chunk_sz * aos_stride,), jnp.float32),
                 plgpu.SMEM((2 * chunk_sz,), jnp.int32),
-                plgpu.SMEM((28 if use_fwd_split else 24,), jnp.int32),
+                plgpu.SMEM((28,), jnp.int32),
             )
         else:
             scratch_types = (
                 plgpu.SMEM((chunk_sz,), jnp.int32),
                 plgpu.SMEM((n_attr * chunk_sz,), jnp.float32),
-                plgpu.SMEM((24,), jnp.int32),
+                plgpu.SMEM((28,), jnp.int32),
             )
     else:
         scratch_types = ()
@@ -1067,12 +1100,12 @@ def _forward_3dgs_pallas_fused(
         jax.ShapeDtypeStruct((pixels,), jnp.float32),
         jax.ShapeDtypeStruct((bwd_pixels,), jnp.float32),
         jax.ShapeDtypeStruct((bwd_pixels,), jnp.int32),
+        *((jax.ShapeDtypeStruct((total_tiles * 2,), jnp.int32),) if has_tails else ()),
         *(
             (
                 jax.ShapeDtypeStruct((1,), jnp.int32),
                 jax.ShapeDtypeStruct((split_max_ckpts * 2,), jnp.int32),
                 jax.ShapeDtypeStruct((split_max_ckpts * n_ck_ch * 256,), jnp.float32),
-                jax.ShapeDtypeStruct((total_tiles,), jnp.int32),
             )
             if use_split
             else ()
@@ -1090,7 +1123,7 @@ def _forward_3dgs_pallas_fused(
         kernel,
         out_shape=out_shapes,
         grid=(total_tiles + (int(fwd_split_max_tasks) if use_fwd_split else 0),),
-        input_output_aliases={n_ro: 4} if use_split else {},
+        input_output_aliases={n_ro: 5} if use_split else {},
         scratch_types=scratch_types,
         uninit_outputs=(use_split or use_fwd_split),
         num_threads=2,

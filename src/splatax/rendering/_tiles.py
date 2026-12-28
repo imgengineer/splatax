@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Literal, NamedTuple
+from typing import Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -93,7 +93,6 @@ class RawTiles(NamedTuple):
     required: Array
     overflow: Array
     offsets: Array
-    det_perm: Any
     compact_vis: tuple[Array, Array] | None
 
     def public(
@@ -132,7 +131,6 @@ def intersect_grid(
     *,
     max_isects: int | None,
     skip_tail: bool = False,
-    deterministic: bool = False,
     compact: bool = False,
     conics: Array | None = None,
     opacities: Array | None = None,
@@ -156,7 +154,7 @@ def intersect_grid(
     n_images = math.prod(image_shape)
     xy = jax.lax.stop_gradient(means2d)
     z = jax.lax.stop_gradient(depths)
-    det_perm = compact_vis = None
+    compact_vis = None
     if lidar is not None:
         assert radii is not None
         result = intersect_tiles_lidar(
@@ -184,7 +182,6 @@ def intersect_grid(
             _skip_tail=skip_tail,
             _return_pair_count=True,
             _return_overflow=True,
-            _return_det_perm=deterministic,
             _return_compact_vis=compact,
             _ell_means2d=ellipse_means,
             _lp_filter_inv_sq=low_pass_inv_sq,
@@ -198,8 +195,6 @@ def intersect_grid(
         )
         if compact:
             *result, compact_vis = result
-        if deterministic:
-            *result, det_perm = result
     per_gauss, ids, flat, count, required, overflow = result
     offsets = encode_tile_offsets(ids, n_images, grid.cols, grid.rows, _pair_count=count)
     return RawTiles(
@@ -210,6 +205,5 @@ def intersect_grid(
         required,
         overflow,
         offsets.reshape(*image_shape, grid.rows, grid.cols),
-        det_perm,
         compact_vis,
     )

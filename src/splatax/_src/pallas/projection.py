@@ -448,10 +448,8 @@ def _projection_adam_pallas(
     viewmats: Array,
     Ks: Array,
     radii: Array | None,
-    g_means2d: Array,
-    g_conics: Array,
+    grad_rows: Array,
     *,
-    g_opacities: Array | None = None,
     width: int,
     height: int,
     eps2d: float,
@@ -464,10 +462,12 @@ def _projection_adam_pallas(
     calc_comp: bool = False,
     scale_reg: float = 0.0,
     vis_words: Array | None = None,
+    needs_screen_grad: bool = False,
 ):
     """Trainer-only RGB pullback, which updates the means, quaternions and scales.
 
-    The first result is ``None``: no gradient of the means is left for the rest of the update.
+    ``grad_rows`` are those of ``GaussianGradients``. They are the first result, in which the
+    gradients of the 2D means replace the first two numbers with ``needs_screen_grad``.
     ``vis_words`` (the projection's visibility words of ``radii``) replaces the radii read.
     """
     n = params["means"].shape[0]
@@ -486,10 +486,10 @@ def _projection_adam_pallas(
         Ks.astype(jnp.float32).reshape(-1),
         None if radii is None else radii.reshape(-1),
         dummy,
-        g_means2d.reshape(-1),
         dummy,
-        g_conics.reshape(-1),
-        g_opacities.reshape(-1) if (calc_comp and g_opacities is not None) else dummy,
+        dummy,
+        dummy,
+        dummy,
         B=1,
         C=1,
         N=n,
@@ -501,28 +501,23 @@ def _projection_adam_pallas(
         is_ortho=False,
         compute_cam_grad=False,
         has_dep_grad=False,
-        has_cmp_grad=bool(calc_comp and g_opacities is not None),
+        has_cmp_grad=calc_comp,
         visible_only=True,
         fuse_activations=True,
         adam=(moments, lrs, n_active, rounding_seed, b1, b2, eps),
-        opa_1d=params["opacities"].reshape(-1) if calc_comp else None,
         scale_reg=scale_reg,
         vis_words_1d=None if vis_words is None else vis_words.reshape(-1),
+        grad_rows=grad_rows,
+        needs_screen_grad=needs_screen_grad,
     )
-    if calc_comp and g_opacities is not None:
-        means, q, s, gop, mq, vq, ms, vs, mm, vm = res_t
-        g_op_out: Array | None = gop.reshape(g_opacities.shape)
-    else:
-        means, q, s, mq, vq, ms, vs, mm, vm = res_t
-        g_op_out = g_opacities
+    means, q, s, mq, vq, ms, vs, mm, vm, *rows = res_t
 
     def replaced(group: dict[str, Array], *new: Array) -> dict[str, Array]:
         arrays = zip(updated, new, strict=True)
         return {**group, **{name: x.reshape(group[name].shape) for name, x in arrays}}
 
     return (
-        None,
-        g_op_out,
+        rows[0] if needs_screen_grad else grad_rows,
         replaced(params, q, s, means),
         replaced(exp_avgs, mq, ms, mm),
         replaced(exp_avg_sqs, vq, vs, vm),

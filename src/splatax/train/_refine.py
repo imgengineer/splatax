@@ -276,8 +276,7 @@ def compile_refinement(
             revised_opacity=strategy.revised_opacity,
         )
         _gather(arrays, change)
-    if not config.deterministic:
-        sort(arrays, stats, n)
+    sort(arrays, stats, n)
 
 
 def _overwrite(arrays: Arrays, change: InPlaceChange) -> None:
@@ -355,7 +354,7 @@ def sorts_at(
     Neighbors in the arrays that are also neighbors in space make the kernels faster. New
     Gaussians, which are appended, gradually undo that.
     """
-    if not config.use_bucketing or config.deterministic or n < 65_536:
+    if not config.use_bucketing or n < 65_536:
         return False
     if array_device(arrays.params["means"]).platform != "gpu":
         return False

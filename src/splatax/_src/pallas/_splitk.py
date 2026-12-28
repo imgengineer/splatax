@@ -22,9 +22,8 @@ from jaxlib.mlir.dialects import (
 from ._ptx import (
     _emit_atomic_add_elem,
     _ptx_atom_global_add_u32,
+    _ptx_clz,
     _ptx_ld_global_v2_i32,
-    _ptx_ld_shared_f32,
-    _ptx_ld_shared_i32,
     _ptx_redux_max_s32,
     _ptx_st_global_v2_i32,
     _ptx_st_shared_f32,
@@ -157,6 +156,25 @@ def _mlir_reduce_bg_and_last(
     return bg_dots, warp_max, block_max_last
 
 
+def _mlir_ckpt_doublings(pairs: ir.Value, stride: int, max_ckpts: int, n_isects: int) -> ir.Value:
+    """How often to double the ``stride`` between the checkpoints, so that all have room.
+
+    Otherwise, those of the longest lists would be missing, which come last, and the order of the
+    tiles would decide which ones. A 16th of the room remains for those that do not depend on this.
+    """
+    i32 = ir.IntegerType.get_signless(32)
+    if n_isects // stride <= max_ckpts:
+        return arith.constant(i32, 0)
+    steps = stride * max_ckpts
+    assert steps & (steps - 1) == 0
+    most = arith.addi(pairs, arith.shrui(pairs, arith.constant(i32, 4)))
+    rest = arith.shrui(
+        arith.subi(arith.maxsi(most, arith.constant(i32, 1)), arith.constant(i32, 1)),
+        arith.constant(i32, steps.bit_length() - 1),
+    )
+    return arith.subi(arith.constant(i32, 32), _ptx_clz(rest))
+
+
 def _mlir_splitk_store_planes(
     want_ckpt: ir.Value,
     tile_global: ir.Value,
@@ -172,9 +190,12 @@ def _mlir_splitk_store_planes(
     split_max_ckpts: int,
     *,
     half_warp_4x4: bool = False,
-    double_stride_tag: bool = False,
+    doublings: ir.Value | None = None,
 ) -> None:
-    """Append a row-major 16x16 checkpoint slice for a 256-thread (8x4-warp) forward CTA."""
+    """Append a row-major 16x16 checkpoint slice for a 256-thread (8x4-warp) forward CTA.
+
+    ``doublings`` take the lowest bits of the step, see ``_mlir_ckpt_doublings``.
+    """
     idx_ty = ir.IndexType.get()
     i32 = ir.IntegerType.get_signless(32)
     i64 = ir.IntegerType.get_signless(64)
@@ -197,14 +218,9 @@ def _mlir_splitk_store_planes(
             ci64 = arith.extui(i64, ci)
             if_m0 = scf.IfOp(is_t0)
             with ir.InsertionPoint(if_m0.then_block):
-                se_meta = (
-                    arith.ori(rel_next, arith.constant(i32, -2147483648))
-                    if double_stride_tag
-                    else rel_next
-                )
                 _ptx_st_global_v2_i32(
                     tile_global,
-                    se_meta,
+                    rel_next if doublings is None else arith.ori(rel_next, doublings),
                     ckpt_meta_ir,
                     arith.shli(ci64, arith.constant(i64, 1)),
                 )
@@ -251,8 +267,6 @@ def _mlir_splitk_dispatch_bwd(
     split_stride: int,
     n_isects: int,
     total_tiles: int,
-    *,
-    allow_double_stride: bool = False,
 ) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value, ir.Value]:
     """Dispatch variable-length LPT tile tails ahead of fixed-length interior checkpoint segments.
 
@@ -284,39 +298,16 @@ def _mlir_splitk_dispatch_bwd(
         ck_id = arith.subi(raw_bid_i32, c_ntiles)
         ck_tot = arith.minui(memref_d.load(ckpt_cnt_ro_ir, [arith.constant(idx_ty, 0)]), c_max_ck)
         ck_ok = arith.cmpi(arith.CmpIPredicate.ult, ck_id, ck_tot)
-        if allow_double_stride:
-            # Schedule trailing checkpoints appended by combine_fwd_split (2x stride) first so
-            # heavy 2x segments never land in the tail wave of backward.
-            r_head = arith.minui(ck_tot, arith.constant(i32, 512))
-            in_head = arith.cmpi(arith.CmpIPredicate.ult, ck_id, r_head)
-            eff_ck = arith.select(
-                in_head,
-                arith.subi(arith.subi(ck_tot, arith.constant(i32, 1)), ck_id),
-                arith.subi(ck_id, r_head),
-            )
-        else:
-            eff_ck = ck_id
         if_cok = scf.IfOp(ck_ok, [i32, i32], has_else=True)
         with ir.InsertionPoint(if_cok.then_block):
-            ci2_i64 = arith.shli(arith.extui(i64, eff_ck), arith.constant(i64, 1))
+            ci2_i64 = arith.shli(arith.extui(i64, ck_id), arith.constant(i64, 1))
             tg_c, se_c = _ptx_ld_global_v2_i32(ckpt_meta_ro_ir, ci2_i64)
             scf.yield_([tg_c, se_c])
         with ir.InsertionPoint(if_cok.else_block):
             scf.yield_([c0_i32, c0_i32])
-        tg_ci, se_raw = if_cok.results[0], if_cok.results[1]
-        if allow_double_stride:
-            is_2x = arith.cmpi(arith.CmpIPredicate.slt, se_raw, c0_i32)
-            se_ci = arith.andi(se_raw, arith.constant(i32, 0x7FFFFFFF))
-            stride_ci = arith.select(
-                is_2x,
-                arith.constant(i32, 2 * split_stride),
-                arith.constant(i32, split_stride),
-            )
-            ss_ci = arith.subi(se_ci, stride_ci)
-        else:
-            se_ci = se_raw
-            ss_ci = arith.subi(se_ci, arith.constant(i32, split_stride))
-        scf.yield_([ck_ok, tg_ci, ss_ci, se_ci, eff_ck])
+        tg_ci, se_ci = if_cok.results[0], if_cok.results[1]
+        ss_ci = arith.subi(se_ci, arith.constant(i32, split_stride))
+        scf.yield_([ck_ok, tg_ci, ss_ci, se_ci, ck_id])
     r = list(if_tail.results)
     return r[0], r[1], r[2], r[3], r[4]
 
@@ -451,155 +442,3 @@ def _mlir_warp_reduce_store_packed(
             _ptx_st_shared_i32(c1_i32, _smem_addr_u32(sw_base, wh_i32, 2))
             scf.yield_([])
         scf.yield_([])
-
-
-def _mlir_flush_chunk_grads_packed(
-    s_idx_ir: ir.Value,
-    s_grad_ir: ir.Value,
-    s_whit_ir: ir.Value,
-    flush_targets: Sequence[tuple[bool, ir.Value, int, int]],
-    warp: ir.Value,
-    lane_idx: ir.Value,
-    chunk_sz: int,
-    grad_stride: int,
-    *,
-    idx_slot_base: ir.Value | None = None,
-    whit_base: ir.Value | None = None,
-    need_idx2: bool = False,
-    idx2_stride: int | None = None,
-    trailing_barrier: bool = True,
-    s_idx_u32: ir.Value | None = None,
-    s_grad_u32: ir.Value | None = None,
-    s_whit_u32: ir.Value | None = None,
-    det_rows: tuple[ir.Value, ir.Value, Callable[[], ir.Value]] | None = None,
-    gid_slot: int | None = None,
-    s_aos_u32: ir.Value | None = None,
-    aos_stride: int = 0,
-    mask_sh_grad_ref: ir.Value | None = None,
-) -> None:
-    """Barrier, merge warp SMEM gradients from packed ``[4, chunk_sz, grad_stride]``, flush atomics.
-
-    With ``det_rows = (rows, flags, row_fn)`` nothing is added atomically: field ``f`` of the
-    lane's Gaussian is stored at ``rows[row * len(flush_targets) + f]``, where ``row = row_fn()``
-    (evaluated only for valid slots), and warp 0 sets ``flags[row]``. The deterministic rasterizer
-    backward then sums the rows in a fixed order.
-    """
-    gpu_d.barrier()
-    i32 = ir.IntegerType.get_signless(32)
-    f32 = ir.F32Type.get()
-    c0_i32 = arith.constant(i32, 0)
-    c0_f32 = arith.constant(f32, 0.0)
-    n_fields = len(flush_targets)
-
-    si_base = s_idx_u32 if s_idx_u32 is not None else _smem_base_u32(s_idx_ir)
-    sg_base = s_grad_u32 if s_grad_u32 is not None else _smem_base_u32(s_grad_ir)
-    sw_base = s_whit_u32 if s_whit_u32 is not None else _smem_base_u32(s_whit_ir)
-
-    lane_i32 = (
-        lane_idx if isinstance(lane_idx.type, ir.IntegerType) else arith.index_cast(i32, lane_idx)
-    )
-    if idx_slot_base is None:
-        idx_slot = lane_i32
-    else:
-        ib_i32 = (
-            idx_slot_base
-            if isinstance(idx_slot_base.type, ir.IntegerType)
-            else arith.index_cast(i32, idx_slot_base)
-        )
-        idx_slot = arith.addi(ib_i32, lane_i32)
-
-    si_addr = _smem_addr_u32(si_base, idx_slot, 2)
-    g_flush = _ptx_ld_shared_i32(si_addr)
-    if_gfl = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sge, g_flush, c0_i32))
-    with ir.InsertionPoint(if_gfl.then_block):
-        idx2_off = chunk_sz if idx2_stride is None else idx2_stride
-        g_idx2 = _ptx_ld_shared_i32(si_addr, byte_off=idx2_off * 4) if need_idx2 else g_flush
-        if whit_base is None:
-            wh_lane = lane_i32
-        else:
-            wb_i32 = (
-                whit_base
-                if isinstance(whit_base.type, ir.IntegerType)
-                else arith.index_cast(i32, whit_base)
-            )
-            wh_lane = arith.addi(wb_i32, lane_i32)
-        sw_addr = _smem_addr_u32(sw_base, wh_lane, 2)
-        hs = [_ptx_ld_shared_i32(sw_addr, byte_off=w * chunk_sz * 4) for w in range(4)]
-        any_h = arith.ori(arith.ori(hs[0], hs[1]), arith.ori(hs[2], hs[3]))
-        if_any_h = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, any_h, c0_i32))
-        with ir.InsertionPoint(if_any_h.then_block):
-            idx_ty = ir.IndexType.get()
-            sb_fl: ir.Value | None = None
-            if s_aos_u32 is not None and (gid_slot is not None or mask_sh_grad_ref is not None):
-                sb_fl = _smem_addr_u32(
-                    s_aos_u32, arith.muli(idx_slot, arith.constant(i32, aos_stride))
-                )
-                if gid_slot is not None and det_rows is None:
-                    g_flush = _ptx_ld_shared_i32(sb_fl, gid_slot * 4)
-            row_i32 = row_base = None
-            if det_rows is not None:
-                row_i32 = det_rows[2]()
-                row_base = arith.muli(row_i32, arith.constant(i32, n_fields))
-            h_bools = [arith.cmpi(arith.CmpIPredicate.ne, h_w, c0_i32) for h_w in hs]
-            sg_lane_addr = _smem_addr_u32(
-                sg_base, arith.muli(lane_i32, arith.constant(i32, grad_stride)), 2
-            )
-            w_byte_stride = chunk_sz * grad_stride * 4
-            for grp in range(4):
-                fields_grp = list(range(grp, n_fields, 4))
-                if not fields_grp:
-                    continue
-                if_grp = scf.IfOp(
-                    arith.cmpi(arith.CmpIPredicate.eq, warp, arith.constant(i32, grp))
-                )
-                with ir.InsertionPoint(if_grp.then_block):
-                    for f_idx in fields_grp:
-                        use_idx2, t_ref, stride, offset = flush_targets[f_idx]
-                        acc = c0_f32
-                        for w in range(4):
-                            if_hw = scf.IfOp(h_bools[w], [f32], has_else=True)
-                            with ir.InsertionPoint(if_hw.then_block):
-                                v_w = _ptx_ld_shared_f32(
-                                    sg_lane_addr, byte_off=w * w_byte_stride + f_idx * 4
-                                )
-                                scf.yield_([arith.addf(acc, v_w)])
-                            with ir.InsertionPoint(if_hw.else_block):
-                                scf.yield_([acc])
-                            acc = if_hw.results[0]
-                        if det_rows is not None:
-                            assert row_base is not None
-                            slot = arith.addi(row_base, arith.constant(i32, f_idx))
-                            memref_d.store(acc, det_rows[0], [arith.index_cast(idx_ty, slot)])
-                            continue
-                        nz = arith.cmpf(arith.CmpFPredicate.ONE, acc, c0_f32)
-                        if mask_sh_grad_ref is not None and t_ref is mask_sh_grad_ref:
-                            assert sb_fl is not None
-                            rgb = _ptx_ld_shared_f32(sb_fl, (6 + offset) * 4)
-                            nz = arith.andi(nz, arith.cmpf(arith.CmpFPredicate.OGT, rgb, c0_f32))
-                        if_nz = scf.IfOp(nz)
-                        with ir.InsertionPoint(if_nz.then_block):
-                            g_base = g_idx2 if use_idx2 else g_flush
-                            base_i32 = (
-                                g_base
-                                if stride == 1
-                                else arith.muli(g_base, arith.constant(i32, stride))
-                            )
-                            out_i32 = (
-                                base_i32
-                                if offset == 0
-                                else arith.addi(base_i32, arith.constant(i32, offset))
-                            )
-                            _emit_atomic_add_elem(t_ref, out_i32, acc, True)
-                            scf.yield_([])
-                    if det_rows is not None and grp == 0:
-                        assert row_i32 is not None
-                        memref_d.store(
-                            arith.constant(f32, 1.0),
-                            det_rows[1],
-                            [arith.index_cast(idx_ty, row_i32)],
-                        )
-                    scf.yield_([])
-            scf.yield_([])
-        scf.yield_([])
-    if trailing_barrier:
-        gpu_d.barrier()

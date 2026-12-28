@@ -78,9 +78,14 @@ def _proj_3dgs_bwd_pallas(
     opa_1d: Array | None = None,
     scale_reg: float = 0.0,
     vis_words_1d: Array | None = None,
+    grad_rows: Array | None = None,
+    needs_screen_grad: bool = False,
 ):
     # With ``adam = (moments, lrs, n_active, rounding_seed, b1, b2, eps)``, the kernel updates the
     # quaternions, scales and means itself. ``moments`` are the first and second ones of each.
+    # ``grad_rows``, those of ``GaussianGradients``, then replace the four cotangents. With
+    # ``needs_screen_grad``, the gradients of the 2D means take the place of their first two
+    # numbers, and the rows are the last output.
     # ``vis_words_1d`` (the projection's visibility words: bit ``n % 32`` of word
     # ``bc * ceil(N / 32) + n // 32``) replaces the radii read.
     vis_words = vis_words_1d is not None
@@ -104,33 +109,37 @@ def _proj_3dgs_bwd_pallas(
 
     fuse_adam = adam is not None
     moment_types: dict[str, Any] = {}
-    fuse_comp_opa = bool(calc_comp and fuse_activations and has_cmp_grad)
+    has_rows = grad_rows is not None
+    row_size = 0 if grad_rows is None else grad_rows.size // bn_count
+    # The kernel with ``adam`` leaves the gradient of the opacities to the end of the step.
+    fuse_comp_opa = bool(calc_comp and fuse_activations and has_cmp_grad and adam is None)
     if fuse_comp_opa:
         assert opa_1d is not None and single_cam
         out_specs.append(("gop", bn_count))
     opa_inputs = (opa_1d,) if fuse_comp_opa else ()
     if adam is not None:
         assert B == 1 and single_cam and visible_only and fuse_activations
-        assert not (compute_cam_grad or use_covars or is_ortho)
+        assert not (compute_cam_grad or use_covars or is_ortho) and grad_rows is not None
         moments, lrs, n_active, rounding_seed, b1, b2, eps = adam
         names = ("mq", "vq", "ms", "vs", "mm", "vm")
         moment_types = dict(zip(names, (x.dtype for x in moments), strict=True))
         out_specs.extend((name, int(x.size)) for name, x in zip(names, moments, strict=True))
-        # One thread owns each row. It consumes d(proj_opac) before writing d(sig_opac) to the same
-        # place when calc_comp. Read the aliased parameters only via the RW refs. The new means
+        # One thread owns each row. Read the aliased parameters only via the RW refs. The new means
         # take the place of their gradient.
         state_inputs: tuple[Array, ...] = (
             means_1d,
             quats_1d,
             scales_1d,
-            *((v_cmp_1d,) if fuse_comp_opa else ()),
             *(x.reshape(-1) for x in moments),
         )
         means_1d = quats_1d = scales_1d = jnp.zeros((1,), jnp.float32)
-        if fuse_comp_opa:
-            v_cmp_1d = jnp.zeros((1,), jnp.float32)
-        alias_indices = list(range(len(out_specs)))
         adam_inputs: tuple[Array, ...] = (lrs, n_active, rounding_seed)
+        if needs_screen_grad:
+            out_specs.append(("rows", int(grad_rows.size)))
+            state_inputs += (grad_rows.reshape(-1),)
+        else:
+            adam_inputs += (grad_rows.reshape(-1),)
+        alias_indices = list(range(len(out_specs)))
     else:
         adam_inputs = ()
         # Non-empty grids unconditionally overwrite every CTA's 12 gvm slots.
@@ -208,10 +217,9 @@ def _proj_3dgs_bwd_pallas(
             gs_ir = out_map.get("gs")
             gop_ir = out_map.get("gop")
             if fuse_adam:
-                lr_ir, active_ir, seed_ir = adam_refs
+                lr_ir, active_ir, seed_ir = adam_refs[:3]
+                rows_ir = out_map.get("rows", adam_refs[-1])
                 q_ir, s_ir, m_ir = gq_ir, gs_ir, gm_ir
-                if fuse_comp_opa:
-                    vcmp_ir = gop_ir
             gcov_ir = out_map.get("gcov")
             gvm_ir = out_map.get("gvm")
             s_cam_ir = ir_args[n_ro + n_out] if compute_cam_grad else None
@@ -346,20 +354,30 @@ def _proj_3dgs_bwd_pallas(
                 if_vis = scf.IfOp(vis, cot_tys, has_else=True)
                 with ir.InsertionPoint(if_vis.then_block):
                     eff_cmp = calc_comp and has_cmp_grad
-                    if has_con_grad:
+                    if has_rows:
+                        at = arith.muli(idx_i, arith.constant(idx_ty, row_size))
+                        # Half of the sums of v dx^2 and v dx dy, ... are the gradient of the conic.
+                        vu, vv, vc0, vc1, vc2, *more = (
+                            memref_d.load(rows_ir, [arith.addi(at, arith.constant(idx_ty, i))])
+                            for i in range(6 if eff_cmp else 5)
+                        )
+                        vc0, vc1, vc2 = (arith.mulf(c05_f, x) for x in (vc0, vc1, vc2))
+                    elif has_con_grad:
                         idx3 = arith.muli(idx_i, c3_idx)
                         vc0 = memref_d.load(vcon_ir, [idx3])
                         vc1 = arith.mulf(c05_f, memref_d.load(vcon_ir, [arith.addi(idx3, c1_idx)]))
                         vc2 = memref_d.load(vcon_ir, [arith.addi(idx3, c2_idx)])
                     else:
                         vc0 = vc1 = vc2 = c0_f
-                    if has_m2d_grad:
+                    if has_m2d_grad and not has_rows:
                         idx2_i64 = arith.shli(arith.extsi(i64, idx_i32), arith.constant(i64, 1))
                         vu, vv = _ptx_ld_global_v2_f32(vm2d_ir, idx2_i64)
-                    else:
+                    elif not has_rows:
                         vu = vv = c0_f
                     vtz_in = memref_d.load(vdep_ir, [idx_i]) if has_dep_grad else c0_f
-                    v_comp = memref_d.load(vcmp_ir, [idx_i]) if eff_cmp else c0_f
+                    v_comp = c0_f
+                    if eff_cmp:
+                        v_comp = more[0] if has_rows else memref_d.load(vcmp_ir, [idx_i])
                     cmag = c0_f
                     if has_con_grad:
                         cmag = arith.addf(_ptx_abs(vc0), arith.addf(_ptx_abs(vc1), _ptx_abs(vc2)))
@@ -501,6 +519,16 @@ def _proj_3dgs_bwd_pallas(
                         v_cov2d_00 = arith.negf(_conic_dot(t00, c0, t01, c1))
                         v_cov2d_01 = arith.negf(_conic_dot(t00, c1, t01, c2))
                         v_cov2d_11 = arith.negf(_conic_dot(t10, c1, t11, c2))
+                    if has_rows:
+                        # The gradient of the 2D mean is the conic times the sums of v dx and v dy.
+                        vu, vv = (
+                            math_d.fma(c0, vu, arith.mulf(c1, vv)),
+                            math_d.fma(c1, vu, arith.mulf(c2, vv)),
+                        )
+                        if needs_screen_grad:
+                            at = arith.muli(idx_i, arith.constant(idx_ty, row_size))
+                            memref_d.store(vu, rows_ir, [at])
+                            memref_d.store(vv, rows_ir, [arith.addi(at, c1_idx)])
 
                     if calc_comp and has_cmp_grad:
                         det_o = math_d.fma(v00, v11, arith.negf(arith.mulf(v01, v01)))
@@ -510,13 +538,17 @@ def _proj_3dgs_bwd_pallas(
                         )
                         ratio = arith.divf(det_o, safe_db)
                         c_mc2 = arith.constant(f32, float(MIN_COMPENSATION * MIN_COMPENSATION))
-                        if fuse_comp_opa:
-                            assert opa_ir is not None and gop_ir is not None
+                        if fuse_comp_opa or has_rows:
                             comp_v = math_d.sqrt(
                                 arith.select(
                                     arith.cmpf(arith.CmpFPredicate.OGT, ratio, c_mc2), ratio, c_mc2
                                 )
                             )
+                        if has_rows:
+                            # The sum of v is the negative gradient times the compensated opacity.
+                            v_comp_eff = arith.negf(arith.divf(v_comp, comp_v))
+                        elif fuse_comp_opa:
+                            assert opa_ir is not None and gop_ir is not None
                             sig_op = _mlir_sigmoid(memref_d.load(opa_ir, [bn_i]))
                             v_comp_eff = arith.mulf(v_comp, sig_op)
                             memref_d.store(arith.mulf(v_comp, comp_v), gop_ir, [bn_i])

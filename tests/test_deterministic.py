@@ -23,7 +23,7 @@ from splatax._src.ops.rasterization import rasterize_3dgs
 from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.losses import fused_l1_ssim_loss
 from splatax.rendering import _capacity
-from splatax.train import Batch, TrainConfig, _step, create_state
+from splatax.train import Batch, TrainConfig, _step, _train_step, create_state
 
 requires_pallas = pytest.mark.skipif(
     not use_pallas(jnp.float32), reason="deterministic GPU backward is Pallas-only"
@@ -125,38 +125,6 @@ def test_rasterize_to_pixels_deterministic_backward(absgrad: bool):
         rasterize_3dgs(m2d, conics, colors, opas, w, h, 8, offsets, fids, deterministic=True)
 
 
-@pytest.mark.gpu
-@requires_pallas
-@pytest.mark.parametrize("n_entries", [20_000, 3_000_000])
-def test_isect_det_perm_layout(n_entries: int):
-    """Each sorted pair's row lies in the segment of its own Gaussian (3M entries compact)."""
-    rng = np.random.default_rng(n_entries % 97)
-    w, h = 1280, 720
-    tw, th = w // 16, h // 16
-    m2d = jnp.asarray(rng.uniform(0.0, [w, h], size=(1, n_entries, 2)), jnp.float32)
-    radii_np = rng.integers(1, 12, size=(1, n_entries, 2)).astype(np.int32)
-    radii_np[rng.random((1, n_entries)) < 0.1] = 0  # invisible entries
-    depths = jnp.asarray(rng.uniform(1.0, 9.0, size=(1, n_entries)), jnp.float32)
-    res = ops.intersect_tiles(
-        m2d,
-        jnp.asarray(radii_np),
-        depths,
-        16,
-        tw,
-        th,
-        _return_pair_count=True,
-        _return_det_perm=True,
-    )
-    fids, pc, perm = np.asarray(res[2]), int(np.asarray(res[3])[0]), res[-1]
-    n_act, n_rows = (int(v) for v in np.asarray(perm.limits))
-    ends = np.minimum(np.asarray(perm.ends)[:n_act], n_rows)
-    rows, seg = np.asarray(perm.rows)[:pc], np.asarray(perm.seg)
-    assert 0 < pc == n_rows == ends[-1] and np.all(np.diff(ends) >= 0)
-    np.testing.assert_array_equal(np.sort(rows), np.arange(pc))
-    owner = np.searchsorted(ends, rows, side="right")  # segment ``i`` is [ends[i-1], ends[i])
-    np.testing.assert_array_equal(seg[owner], fids[:pc])
-
-
 def _gaussians(means, quats, scales, logit_opa, sh) -> ActivatedGaussians:
     return ActivatedGaussians(
         means, quats, scales, jax.nn.sigmoid(logit_opa), sh[..., :1, :], sh[..., 1:, :]
@@ -247,15 +215,15 @@ def test_deterministic_rejects_unsupported_configurations():
     make(depth_loss=True)
 
 
-def _train_twice(options: dict, steps: int = 12, cams: int = 1):
+def _train_twice(options: dict, steps: int = 12, cams: int = 1, n: int = 256):
     """Train twice for ``steps`` steps; return the final arrays of both runs.
 
     Each step renders ``cams`` images of one physical camera from nearby positions.
     """
     rng = np.random.default_rng(123)
-    pts = rng.uniform(-0.5, 0.5, size=(256, 3)).astype(np.float32)
-    pts[:, 2] = rng.uniform(2.5, 4.0, size=256)
-    cols = rng.uniform(0.1, 0.9, size=(256, 3)).astype(np.float32)
+    pts = rng.uniform(-0.5, 0.5, size=(n, 3)).astype(np.float32)
+    pts[:, 2] = rng.uniform(2.5, 4.0, size=n)
+    cols = rng.uniform(0.1, 0.9, size=(n, 3)).astype(np.float32)
     vm = jnp.tile(jnp.eye(4, dtype=jnp.float32), (cams, 1, 1))
     vm = vm.at[:, 0, 3].set((jnp.arange(cams) - (cams - 1) / 2) * 0.05)
     K = jnp.tile(jnp.array([[64.0, 0.0, 24.0], [0.0, 64.0, 24.0], [0.0, 0.0, 1.0]]), (cams, 1, 1))
@@ -304,6 +272,24 @@ def test_trainer_deterministic_runs_are_bitwise_identical(options: dict, cams: i
     """Two runs of the same steps end with bit-identical arrays, through refinement."""
     a, b = _train_twice(options, cams=cams)
     assert a["params.means"].shape[0] != 256, "the strategy did not change the Gaussians"
+    for k in a:
+        np.testing.assert_array_equal(_bits(a[k]), _bits(b[k]), err_msg=k)
+
+
+@pytest.mark.gpu
+@requires_pallas
+def test_large_deterministic_runs_are_bitwise_identical(monkeypatch):
+    """So many Gaussians are also sorted along a space-filling curve."""
+    sort, sorted_numbers = _train_step.sort, []
+
+    def recorded_sort(arrays, stats, n):
+        sorted_numbers.append(n)
+        return sort(arrays, stats, n)
+
+    monkeypatch.setattr(_train_step, "sort", recorded_sort)
+    strategy = DefaultStrategy(refine_start_iter=4, refine_every=4, refine_stop_iter=8)
+    a, b = _train_twice({"strategy": strategy}, n=70_000)
+    assert len(sorted_numbers) == 2 and min(sorted_numbers) > 65_536
     for k in a:
         np.testing.assert_array_equal(_bits(a[k]), _bits(b[k]), err_msg=k)
 

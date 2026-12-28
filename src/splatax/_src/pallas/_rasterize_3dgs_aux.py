@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared 3DGS Pallas culling, AoS packing, Split-K planning, and deterministic helpers."""
+"""Shared 3DGS Pallas culling, AoS packing, and Split-K planning."""
 
 from __future__ import annotations
 
 import math
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -43,9 +42,6 @@ from ._ptx import (
     _ptx_st_global_v2_i32,
     _ptx_st_global_v4_f32,
     _ptx_st_global_v8_f32,
-    _ptx_st_shared_f32,
-    _shfl_bfly,
-    _smem_addr_u32,
 )
 from ._sh_common import _mlir_sh_color, _mlir_view_sh_bases
 from ._splitk import _mlir_splitk_load_planes, _mlir_splitk_store_planes
@@ -72,25 +68,6 @@ _FWD_FUSED_SOA_CHUNK: int = 64
 
 
 _BWD_CHUNK: int = 32
-
-
-# Lanes that share one segment in the deterministic row reduction (a power of two <= 32).
-_DET_GROUP: int = 8
-
-
-class DetPerm(NamedTuple):
-    """Gaussian-major layout of the (tile, Gaussian) pairs for the deterministic backward.
-
-    Instead of adding each pair's gradients atomically, the backward writes them to row
-    ``rows[pos]`` of a buffer and sums every segment of rows in a fixed order: segment ``i`` is
-    ``[ends[i - 1], ends[i])`` (from 0 for ``i == 0``), both ends clamped to ``limits[1]``.
-    ``isect_tiles_pallas`` returns this layout for free; ``_det_perm_from_ids`` builds it.
-    """
-
-    rows: Array  # int32[n_isects]: row of the pair at sorted position ``pos``
-    ends: Array  # int32[n_seg]: inclusive prefix sum of the segment lengths
-    seg: Array | None  # int32[n_seg]: Gaussian of segment ``i``; ``None`` means Gaussian ``i``
-    limits: Array  # int32[2]: (active segments, rows); later segments and rows are ignored
 
 
 # Margins keeping `_mlir_reaches_rect` strictly conservative in float32 (matching CuTe).
@@ -403,7 +380,7 @@ def _aos_gid_slot_3dgs(cdim: int, aos_stride: int) -> int | None:
     return used if used < limit else None
 
 
-_BWD_SPLIT_STRIDE: int = 128
+_BWD_SPLIT_STRIDE: int = 256
 
 
 _FWD_SPLIT_MIN_LEN_3DGS: int = 3584
@@ -671,10 +648,10 @@ def _combine_fwd_split_3dgs(
     out_alpha: Array,
     out_ft: Array,
     out_ll: Array,
+    tails: Array,
     ckpt_cnt: Array,
     ckpt_meta: Array,
     ckpt_buf: Array,
-    tile_lseg: Array,
     *,
     n_imgs: int,
     width: int,
@@ -689,7 +666,6 @@ def _combine_fwd_split_3dgs(
     fwd_seg: int,
     max_tiles: int,
     adaptive_split: bool = False,
-    double_stride_tag: bool = False,
 ) -> tuple[Array, ...]:
     """Associative front-to-back merge of sparse Split-K 3DGS forward partial tile segments."""
     num_tiles_per_img = tw * th
@@ -700,7 +676,8 @@ def _combine_fwd_split_3dgs(
         out_alpha,
         out_ft,
         out_ll,
-        *((ckpt_cnt, ckpt_meta, ckpt_buf, tile_lseg) if use_split else ()),
+        *((tails,) if save_bwd_state else ()),
+        *((ckpt_cnt, ckpt_meta, ckpt_buf) if use_split else ()),
     )
     n_rw = len(rw_in)
     out_specs = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in rw_in)
@@ -723,10 +700,10 @@ def _combine_fwd_split_3dgs(
             o_ir = ir_args[n_ro : n_ro + n_rw]
             rgb_ir, alp_ir, ft_ir, ll_ir = o_ir[:4]
             if use_split:
-                ck_cnt_ir, ck_meta_ir, ck_buf_ir, tlseg_ir = o_ir[4:8]
+                ck_cnt_ir, ck_meta_ir, ck_buf_ir = o_ir[5:8]
                 s_ckpt_ir = ir_args[n_ro + n_rw]
             else:
-                ck_cnt_ir = ck_meta_ir = ck_buf_ir = tlseg_ir = s_ckpt_ir = None
+                ck_cnt_ir = ck_meta_ir = ck_buf_ir = s_ckpt_ir = None
 
             idx_ty = ir.IndexType.get()
             i1 = ir.IntegerType.get_signless(1)
@@ -865,7 +842,7 @@ def _combine_fwd_split_3dgs(
                             and s_ckpt_ir is not None
                         )
                         ck_end_tasks = (
-                            arith.subi(n_tasks, arith.constant(i32, 3))
+                            arith.subi(n_tasks, arith.constant(i32, 2))
                             if adaptive_split
                             else n_tasks
                         )
@@ -885,7 +862,6 @@ def _combine_fwd_split_3dgs(
                             warp,
                             lane,
                             split_max_ckpts,
-                            double_stride_tag=double_stride_tag,
                         )
                     scf.yield_([s_nxt, next_cta, t_nxt, last_nxt, alive_nxt, *acc_nxt])
 
@@ -926,14 +902,14 @@ def _combine_fwd_split_3dgs(
                         memref_d.store(t_f, ft_ir, [pix_idx])
                         memref_d.store(last_f, ll_ir, [pix_idx])
                     scf.yield_([])
-                if use_split:
-                    assert tlseg_ir is not None and s_ckpt_ir is not None
-                    if_ls = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0))
-                    with ir.InsertionPoint(if_ls.then_block):
-                        memref_d.store(
-                            memref_d.load(s_ckpt_ir, [c1_idx]),
-                            tlseg_ir,
-                            [arith.index_cast(idx_ty, tg)],
+                if save_bwd_state:
+                    if_tail = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0))
+                    with ir.InsertionPoint(if_tail.then_block):
+                        _ptx_st_global_v2_i32(
+                            c0 if s_ckpt_ir is None else memref_d.load(s_ckpt_ir, [c1_idx]),
+                            arith.muli(wl.results[0], c_seg),
+                            o_ir[4],
+                            arith.shli(arith.extui(i64, tg), arith.constant(i64, 1)),
                         )
                         scf.yield_([])
                 scf.yield_([])
@@ -1136,256 +1112,3 @@ def _pack_aos_3dgs_pallas(
         pdl_wait=True,
         pdl_launch=True,
     )(m2d_1d, con_1d, col_1d, opa_1d, ord_arg, cnt_arg, rad_arg, *sh_args)
-
-
-def _store_rgb_warp_grads(
-    grads: list[ir.Value], lane: ir.Value, row_base_u32: ir.Value, warp: ir.Value
-) -> None:
-    """Reduce 9 (RGB) or 11 (RGB+absgrad) warp fields and store ``[k, field, warp]``.
-
-    Fields ``>= 8`` rotate their warp slot by ``(warp + 1) & 3`` so field 8/9/10 never
-    collide on the same SMEM bank as field 0/1/2 (eliminates 2-way STS bank conflicts).
-    """
-    n_f = len(grads)
-    assert n_f in (9, 11)
-    i32 = ir.IntegerType.get_signless(32)
-    zero = arith.constant(i32, 0)
-    one = arith.constant(i32, 1)
-    two = arith.constant(i32, 2)
-    three = arith.constant(i32, 3)
-    # Pair fields by lane bit at each step. For 9 fields: 9→5→3→2→1 (12 shfl).
-    # For 11 fields: 11→6→3→2→1 (13 shfl).
-    level = grads
-    for delta in (16, 8, 4, 2):
-        upper = arith.cmpi(
-            arith.CmpIPredicate.ne, arith.andi(lane, arith.constant(i32, delta)), zero
-        )
-        half = len(level) // 2
-        merged = []
-        for j in range(half):
-            a, b = level[j], level[j + half]
-            keep = arith.select(upper, b, a)
-            send = arith.select(upper, a, b)
-            merged.append(arith.addf(keep, _shfl_bfly(send, delta)))
-        if len(level) % 2:
-            tail = level[-1]
-            merged.append(arith.addf(tail, _shfl_bfly(tail, delta)))
-        level = merged
-    value = arith.addf(level[0], _shfl_bfly(level[0], 1))
-
-    first = arith.cmpi(arith.CmpIPredicate.eq, arith.andi(lane, three), zero)
-    w_rot = arith.andi(arith.addi(warp, one), three)
-    if n_f == 9:
-        # Lanes 0,4,...,28 write fields 0..7. Only lane 2 writes the replicated tail (field 8).
-        extra = arith.cmpi(arith.CmpIPredicate.eq, lane, two)
-        if_st = scf.IfOp(arith.ori(first, extra))
-        with ir.InsertionPoint(if_st.then_block):
-            field = arith.select(extra, arith.constant(i32, 8), arith.shrui(lane, two))
-            w_slot = arith.select(extra, w_rot, warp)
-            slot_i32 = arith.ori(arith.shli(field, two), w_slot)
-            _ptx_st_shared_f32(value, _smem_addr_u32(row_base_u32, slot_i32))
-            scf.yield_([])
-    else:
-        # Lanes 0,4,...,28 hold fields {0,1,3,4,5,6,8,9} = q + (q>>2) + ((q>>1)&1).
-        # Lanes 2, 18, 10 hold the three tail fields 2, 7, 10 respectively.
-        l2 = arith.cmpi(arith.CmpIPredicate.eq, lane, two)
-        l10 = arith.cmpi(arith.CmpIPredicate.eq, lane, arith.constant(i32, 10))
-        l18 = arith.cmpi(arith.CmpIPredicate.eq, lane, arith.constant(i32, 18))
-        extra = arith.ori(arith.ori(l2, l10), l18)
-        if_st = scf.IfOp(arith.ori(first, extra))
-        with ir.InsertionPoint(if_st.then_block):
-            q = arith.shrui(lane, two)
-            b4 = arith.shrui(q, two)
-            b3 = arith.andi(arith.shrui(q, one), one)
-            f_first = arith.addi(arith.addi(q, b4), b3)
-            f_extra = arith.select(
-                l10,
-                arith.constant(i32, 10),
-                arith.select(l18, arith.constant(i32, 7), two),
-            )
-            field = arith.select(first, f_first, f_extra)
-            is_hi = arith.cmpi(arith.CmpIPredicate.uge, field, arith.constant(i32, 8))
-            w_slot = arith.select(is_hi, w_rot, warp)
-            slot_i32 = arith.ori(arith.shli(field, two), w_slot)
-            _ptx_st_shared_f32(value, _smem_addr_u32(row_base_u32, slot_i32))
-            scf.yield_([])
-
-
-def _det_reduce_rows_pallas(
-    rows_1d: Array,
-    flags_1d: Array,
-    perm: DetPerm,
-    outs: list[Array],
-    cols: list[tuple[int, int, int]],
-) -> list[Array]:
-    """Add each segment's flagged rows, in a fixed order, into the zero-initialized gradients.
-
-    A row holds ``len(cols)`` values. Column ``k``, with ``(i, stride, off) = cols[k]``, is added
-    into ``outs[i][g * stride + off]`` for the segment's Gaussian ``g``. ``_DET_GROUP`` lanes own
-    one segment: lane ``s`` adds the segment's rows ``s``, ``s + _DET_GROUP``, ... in order, and
-    a fixed ``shfl.sync.down`` tree combines the lanes, so the sums do not depend on scheduling.
-    A row whose flag is zero was never written and is skipped. Gaussians without a non-empty
-    active segment keep their zero gradient.
-    """
-    n_row, n_out = len(cols), len(outs)
-    n_seg = int(perm.ends.shape[0])
-    if n_seg <= 0:
-        return list(outs)
-    has_seg = perm.seg is not None
-    group = _DET_GROUP
-    segs_per_block = 256 // group
-    shfl_c = ((32 - group) << 8) | 31  # shuffle within aligned groups of ``group`` lanes
-    in_arrays = [rows_1d, flags_1d, perm.ends, *([perm.seg] if has_seg else []), perm.limits]
-    n_in = len(in_arrays)
-
-    def kernel(*refs):
-        in_refs, out_refs = refs[:n_in], refs[n_in + n_out : n_in + 2 * n_out]
-        bid_arg = mgpu_program_id(0)
-
-        @plgpu.inline_mgpu(
-            arg_types=(*((_REF_RO,) * n_in), *((_REF_RW,) * n_out), plgpu.Layout.WG_SPLAT),
-            return_type=(),
-        )
-        def _red(ctx, *ir_args):
-            del ctx
-            rows_ir, flags_ir, ends_ir = ir_args[:3]
-            seg_ir = ir_args[3] if has_seg else None
-            lim_ir = ir_args[n_in - 1]
-            out_irs = ir_args[n_in : n_in + n_out]
-            idx_ty = ir.IndexType.get()
-            i32 = ir.IntegerType.get_signless(32)
-            f32 = ir.F32Type.get()
-            c0_i32 = arith.constant(i32, 0)
-            c1_i32 = arith.constant(i32, 1)
-            c0_f32 = arith.constant(f32, 0.0)
-            tid = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
-            sub = arith.andi(tid, arith.constant(i32, group - 1))
-            seg_i = arith.addi(
-                arith.muli(_extract_splat(ir_args[-1]), arith.constant(i32, segs_per_block)),
-                arith.shrui(tid, arith.constant(i32, group.bit_length() - 1)),
-            )
-            n_act = arith.minsi(
-                memref_d.load(lim_ir, [arith.constant(idx_ty, 0)]), arith.constant(i32, n_seg)
-            )
-            n_rows = memref_d.load(lim_ir, [arith.constant(idx_ty, 1)])
-            active = arith.cmpi(arith.CmpIPredicate.slt, seg_i, n_act)
-            seg_ci = arith.minsi(seg_i, arith.constant(i32, n_seg - 1))
-            seg_c = arith.index_cast(idx_ty, seg_ci)
-            prev_c = arith.index_cast(idx_ty, arith.maxsi(arith.subi(seg_ci, c1_i32), c0_i32))
-            has_prev = arith.andi(active, arith.cmpi(arith.CmpIPredicate.sgt, seg_i, c0_i32))
-            seg_s = arith.select(
-                has_prev, arith.minsi(memref_d.load(ends_ir, [prev_c]), n_rows), c0_i32
-            )
-            seg_e = arith.select(
-                active, arith.minsi(memref_d.load(ends_ir, [seg_c]), n_rows), c0_i32
-            )
-
-            loop = scf.ForOp(
-                arith.index_cast(idx_ty, arith.addi(seg_s, sub)),
-                arith.index_cast(idx_ty, seg_e),
-                arith.constant(idx_ty, group),
-                [c0_f32] * n_row,
-            )
-            with ir.InsertionPoint(loop.body):
-                r = loop.induction_variable
-                acc_in = list(loop.inner_iter_args)
-                written = arith.cmpf(arith.CmpFPredicate.ONE, memref_d.load(flags_ir, [r]), c0_f32)
-                if_w = scf.IfOp(written, [f32] * n_row, has_else=True)
-                with ir.InsertionPoint(if_w.then_block):
-                    base = arith.muli(r, arith.constant(idx_ty, n_row))
-                    scf.yield_(
-                        [
-                            arith.addf(
-                                acc_in[f],
-                                memref_d.load(
-                                    rows_ir,
-                                    [
-                                        base
-                                        if f == 0
-                                        else arith.addi(base, arith.constant(idx_ty, f))
-                                    ],
-                                ),
-                            )
-                            for f in range(n_row)
-                        ]
-                    )
-                with ir.InsertionPoint(if_w.else_block):
-                    scf.yield_(acc_in)
-                scf.yield_(list(if_w.results))
-            acc = list(loop.results)
-            delta = group // 2
-            while delta >= 1:
-                acc = [
-                    arith.addf(
-                        a,
-                        _inline_ptx(
-                            f"shfl.sync.down.b32 $0, $1, {delta}, {shfl_c}, 0xffffffff;",
-                            a,
-                            result_types=f32,
-                            has_side_effects=True,
-                            convergent=True,
-                        ),
-                    )
-                    for a in acc
-                ]
-                delta //= 2
-
-            do_store = arith.andi(
-                arith.cmpi(arith.CmpIPredicate.eq, sub, c0_i32),
-                arith.cmpi(arith.CmpIPredicate.slt, seg_s, seg_e),
-            )
-            if_st = scf.IfOp(do_store)
-            with ir.InsertionPoint(if_st.then_block):
-                g = memref_d.load(seg_ir, [seg_c]) if seg_ir is not None else seg_c
-                gi = arith.index_cast(idx_ty, g) if seg_ir is not None else seg_c
-
-                for val, (i, stride, off) in zip(acc, cols, strict=True):
-                    ix = arith.muli(gi, arith.constant(idx_ty, stride)) if stride != 1 else gi
-                    if off:
-                        ix = arith.addi(ix, arith.constant(idx_ty, off))
-                    memref_d.store(val, out_irs[i], [ix])
-                scf.yield_([])
-
-        _red(*in_refs, *out_refs, bid_arg)
-
-    return list(
-        mgpu_call(
-            kernel,
-            out_shape=tuple(jax.ShapeDtypeStruct(a.shape, jnp.float32) for a in outs),
-            grid=(cdiv(n_seg, segs_per_block),),
-            num_threads=2,
-            input_output_aliases={n_in + i: i for i in range(n_out)},
-            pdl_wait=True,
-            pdl_launch=True,
-        )(*in_arrays, *outs)
-    )
-
-
-def _det_perm_from_ids(
-    fid_1d: Array, pc_1d: Array | None, *, n_isects: int, m_count: int
-) -> DetPerm:
-    """Build the deterministic row layout from sorted ``flatten_ids`` with XLA.
-
-    Segments follow Gaussian ids, and each segment keeps its pairs in sorted (tile) order. Used
-    when the caller has no layout from ``isect_tiles_pallas``. Pairs at or after ``pair_count``
-    (the unsorted tail of a padded arena) and negative ids are left out.
-    """
-    m_alloc = max(m_count, 1)
-    valid = fid_1d >= 0
-    if pc_1d is not None:
-        pc = jnp.clip(pc_1d.reshape(-1)[0], 0, n_isects)
-        valid = valid & (jnp.arange(n_isects, dtype=jnp.int32) < pc)
-    key = jnp.where(valid, fid_1d, m_alloc).astype(jnp.int32)
-    order = jnp.argsort(key, stable=True).astype(jnp.int32)
-    rows = (
-        jnp.zeros((n_isects,), jnp.int32)
-        .at[order]
-        .set(jnp.arange(n_isects, dtype=jnp.int32), unique_indices=True)
-    )
-    counts = jnp.zeros((m_alloc,), jnp.int32).at[key].add(1, mode="drop")
-    return DetPerm(
-        rows=rows,
-        ends=jnp.cumsum(counts, dtype=jnp.int32),
-        seg=None,
-        limits=jnp.array([m_alloc, n_isects], jnp.int32),
-    )

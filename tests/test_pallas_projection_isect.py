@@ -585,68 +585,28 @@ def _projection_adam_step(params, m, v, rates, n: int, vm, ks, config: TrainConf
     )
 
 
-@pytest.mark.gpu
-@pytest.mark.pallas
-def test_trainer_projection_adam(monkeypatch):
-    """Compare both complete steps on identical raster cotangents, including visible padding."""
-    from splatax._src.pallas import isect, projection, rasterize
+def _raster_gradients(rows, kw):
+    """What ``_backward_3dgs_pallas`` returns: these rows of ``GaussianGradients``, or the arrays."""
+    from splatax._src.pallas._rasterize_3dgs_fused_bwd import GaussianGradients
 
-    n, cap = 259, 269  # partial last CTA; even the padding projects into the image
-    xyz, q, s, _, sh, vm, ks, _ = _make_scene(seed=119, n=cap, c=1)
-    params = {
-        "quats": q,
-        "shN": sh[:, 1:],
-        "opacities": jnp.zeros((cap,), jnp.float32),
-        "scales": jnp.log(s),
-        "sh0": sh[:, :1],
-        "means": xyz.at[:n:7, 2].set(-1.0),
-    }
-    m = {k: jnp.full_like(x, 0.03).at[2].set(0.0) for k, x in params.items()}
-    v = {k: jnp.full_like(x, 0.01).at[2].set(0.0) for k, x in params.items()}
-    # A single zero-state component in an otherwise nonzero vector must stay untouched.
-    for state in (m, v):
-        state["quats"] = state["quats"].at[1, 0].set(0.0)
-    rates = np.array([0.007, 0.001, 0.05, 0.003, 0.002, 0.0001], np.float32)
-    calls = []
-    orig_bwd = projection._proj_3dgs_bwd_pallas
+    g_bg = jnp.zeros((1,), jnp.float32)
+    if kw["as_rows"]:
+        return GaussianGradients(rows.reshape(-1)), g_bg
+    packed = kw["packed_1d"].reshape(len(rows), -1)
+    factors = -jnp.log(2.0) * jnp.array([2.0, 1.0, 2.0], jnp.float32)
+    c0, c1, c2 = (packed[:, 2:5] * factors).T
+    x, y = rows[:, 0], rows[:, 1]
+    means2d = jnp.stack([c0 * x + c1 * y, c1 * x + c2 * y], axis=1)
+    conics = rows[:, 2:5] * jnp.array([0.5, 1.0, 0.5], jnp.float32)
+    # Regularized opacities need a zero for Gaussians that are not visible.
+    opacities = jnp.where(rows[:, 5] == 0.0, 0.0, -rows[:, 5] / packed[:, 5])
+    arrays = (x.reshape(-1) for x in (means2d, conics, rows[:, 6:9], opacities, rows[:, 9:]))
+    return GaussianGradients(None, *arrays), g_bg
 
-    def bwd(*args, **kw):
-        calls.append(kw.get("adam") is not None)
-        return orig_bwd(*args, **kw)
 
-    def raster_grads(*args, **kw):
-        # Avoid the order dependence of FP32 atomics; rows 1 and 2 have no cotangents.
-        assert kw["mask_sh_grad"]
-        g = jnp.linspace(-0.03, 0.03, cap * 3, dtype=jnp.float32).at[3:9].set(0.0)
-        return g[: cap * 2].at[2:6].set(0.0), g, g, g[:cap], g[:1], g[:1]
-
-    monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1)
-    monkeypatch.setattr(projection, "_proj_3dgs_bwd_pallas", bwd)
-    monkeypatch.setattr(rasterize, "_backward_3dgs_pallas", raster_grads)
-    render_3d = _step.render_3d
-
-    def without_carriers(*args, options, **kw):
-        return render_3d(*args, options=options._replace(projection_carriers=None), **kw)
-
-    def run(fn):
-        monkeypatch.setattr(_step, "render_3d", fn)
-        return _projection_adam_step(params, m, v, rates, n, vm, ks, TrainConfig())
-
-    with _backend_env("pallas"):
-        expected, actual = run(without_carriers), run(render_3d)
-    assert calls == [False, True]
-    for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-        assert np.asarray(x).tobytes() == np.asarray(y).tobytes()
-    for k in ("scales", "quats"):
-        assert jnp.any(actual.state.params[k][1] != params[k][1])
-        for old, new in zip(
-            (params, m, v),
-            (actual.state.params, actual.state.exp_avgs, actual.state.exp_avg_sqs),
-            strict=True,
-        ):
-            np.testing.assert_array_equal(new[k][2], old[k][2])
-            np.testing.assert_array_equal(new[k][:n:7], old[k][:n:7])
-            np.testing.assert_array_equal(new[k][n:], old[k][n:])
+def _some_rows(n: int, n_row: int) -> jax.Array:
+    """Rows without a gradient for the Gaussians 1 and 2."""
+    return jnp.linspace(-0.03, 0.03, n * n_row, dtype=jnp.float32).reshape(n, -1).at[1:3].set(0.0)
 
 
 @pytest.mark.gpu
@@ -654,17 +614,16 @@ def test_trainer_projection_adam(monkeypatch):
 @pytest.mark.parametrize(
     "scale_reg,opacity_reg,antialiased,absgrad",
     [
+        (0.0, 0.0, False, False),
         (0.01, 0.01, False, False),
         (0.01, 0.01, True, False),
         (0.0, 0.0, False, True),
         (0.01, 0.01, True, True),
     ],
-    ids=["reg", "reg+aa", "absgrad", "reg+aa+absgrad"],
+    ids=["plain", "reg", "reg+aa", "absgrad", "reg+aa+absgrad"],
 )
-def test_trainer_projection_adam_extended(
-    monkeypatch, scale_reg, opacity_reg, antialiased, absgrad
-):
-    """Verify fused projection Adam + compact_vis + mask_sh_grad across reg, AA, and absgrad."""
+def test_trainer_projection_adam(monkeypatch, scale_reg, opacity_reg, antialiased, absgrad):
+    """Compare both complete steps on the same gradients of the rasterizer."""
     from splatax._src.pallas import isect, projection, rasterize
 
     n, cap = 259, 269
@@ -688,14 +647,10 @@ def test_trainer_projection_adam_extended(
         return orig_bwd(*args, **kw)
 
     def raster_grads(*args, **kw):
-        g = jnp.linspace(-0.03, 0.03, cap * 3, dtype=jnp.float32).at[3:9].set(0.0)
-        gm = g[: cap * 2].at[2:6].set(0.0)
-        gop = g[:cap].at[1:3].set(0.0)
-        # Keep invisible rows strictly zero on gop, matching dense rasterizer zeroing.
-        gop = jnp.where(jnp.arange(cap) % 7 == 0, 0.0, gop)
-        gop = jnp.where(jnp.arange(cap) >= n, 0.0, gop)
-        gabs = jnp.abs(gm) * 1.5 if kw["compute_absgrad"] else g[:1]
-        return gm, g, g, gop, g[:1], gabs
+        rows = _some_rows(cap, 11 if kw["compute_absgrad"] else 9)
+        # Without a gradient of the opacity if they are not visible or not in use, like the kernel
+        unused = (jnp.arange(cap) % 7 == 0) | (jnp.arange(cap) >= n)
+        return _raster_gradients(rows.at[:, 5].set(jnp.where(unused, 0.0, rows[:, 5])), kw)
 
     monkeypatch.setattr(projection, "_proj_3dgs_bwd_pallas", bwd)
     monkeypatch.setattr(rasterize, "_backward_3dgs_pallas", raster_grads)
@@ -729,6 +684,11 @@ def test_trainer_projection_adam_extended(
             strict=True,
         ):
             np.testing.assert_array_equal(new[k][n:], old[k][n:])
+            if scale_reg == 0.0:
+                # Gaussian 1 still has moments, Gaussian 2 has nothing that could move it.
+                assert jnp.any(new[k][1] != old[k][1])
+                np.testing.assert_array_equal(new[k][2], old[k][2])
+                np.testing.assert_array_equal(new[k][:n:7], old[k][:n:7])
     if scale_reg > 0.0:
         # Invisible active rows (:n:7) must still move for scales due to scale_reg.
         assert jnp.any(actual.state.params["scales"][:n:7] != params["scales"][:n:7])
@@ -969,7 +929,7 @@ def test_isect_inline_footprint_parity(monkeypatch):
     monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1024)
     max_isects = 65_536
 
-    for compact_vis, det_perm in ((True, False), (False, False), (False, True)):
+    for compact_vis in (True, False):
         kw = dict(
             conics=con_j,
             opacities=opa_j,
@@ -977,7 +937,6 @@ def test_isect_inline_footprint_parity(monkeypatch):
             skip_tail=True,
             return_pair_count=True,
             return_compact_vis=compact_vis,
-            return_det_perm=det_perm,
         )
         # Default uses inline_meta=True; coalesced_emit=True disables inline_meta as reference.
         # The bound of the depths must not change the order.

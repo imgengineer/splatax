@@ -63,9 +63,9 @@ With ``--checkpoint-dir``, checkpoints are saved after the steps listed in ``--s
 the original command, because the cameras would then not match the Gaussians.
 
 With ``--deterministic``, which ``examples/simple_trainer.py`` also accepts, two runs on the
-same data write bit-identical splats, at the cost of more GPU time per training step (about 29%
-with 300,000 Gaussians at 1280×720 on an RTX 5090). The option supports 3DGS training, including
-``--pose-opt``, ``--post-processing ppisp`` and ``--depth-loss``;
+same data write bit-identical splats, at the cost of more GPU time per training step (about 15% to
+22% on an RTX 5090). The option supports 3DGS training, including ``--pose-opt``,
+``--post-processing ppisp`` and ``--depth-loss``;
 ``--post-processing bilateral_grid`` is not supported yet. :ref:`deterministic-gradients` describes
 its scope.
 

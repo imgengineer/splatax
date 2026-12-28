@@ -299,13 +299,15 @@ class _FusedInputs(NamedTuple):
 
 def _projection_zeros(spec: StepSpec) -> tuple[Array, ...]:
     """Zeros for ``StepOptions.projection_carriers``."""
-    trailing: tuple[tuple[int, ...], ...] = ((3,), ())
+    trailing: tuple[tuple[int, ...], ...] = ((3,), (), *(((2,),) if spec.render.absgrad else ()))
     if spec.render.method == "2dgs":
         from .._src.pallas._rasterize_2dgs_fused_bwd import gradient_row
 
         trailing = ((gradient_row(spec.render.depth is not None),), ())
-    elif spec.render.absgrad:
-        trailing = ((3,), (), (2,))
+    elif spec.backend == "pallas":
+        from .._src.pallas._rasterize_3dgs_fused_bwd import gradient_row as gaussian_row
+
+        trailing = ((gaussian_row(3, spec.render.absgrad, spec.render.deterministic),),)
     return tuple(jnp.zeros((1, spec.capacity, *shape), dtype=jnp.float32) for shape in trailing)
 
 
@@ -401,7 +403,7 @@ def _fused_update(
 
     num_gaussians = inputs.num_gaussians
     seed = jnp.int32(0) if inputs.rounding_seed is None else inputs.rounding_seed
-    g_means2d = grads.means2d
+    g_means2d, grad_rows = grads.means2d, None
     if projected is not None:
         # The renderer did not go back through the projection. This kernel does, and updates the
         # quaternions and scales, and that of Pallas also the means.
@@ -420,7 +422,7 @@ def _fused_update(
         if is_2dgs:
             from .._src.pallas.projection_2dgs import _projection_2dgs_adam_pallas
 
-            grad_rows, g_opacities = grads.projection
+            surfel_rows, g_opacities = grads.projection
             # The rasterizer already has the absolute gradients.
             needs_screen_grad = spec.has_stats and not config.absgrad
             screen, params, exp_avgs, exp_avg_sqs = _projection_2dgs_adam_pallas(
@@ -430,7 +432,7 @@ def _fused_update(
                 cameras.viewmats,
                 cameras.Ks,
                 radii,
-                grad_rows,
+                surfel_rows,
                 width=spec.width,
                 height=spec.height,
                 has_geometry_grad=config.depth is not None,
@@ -441,25 +443,41 @@ def _fused_update(
             if screen is not None:
                 g_means2d = screen
         else:
-            g_conics, g_opacities = grads.projection[:2]
-            if spec.backend == "cute":
-                (common["conics"],) = projected
-            g_params["means"], g_opacities, params, exp_avgs, exp_avg_sqs = projection_optimizer(
+            common |= {
+                "width": spec.width,
+                "height": spec.height,
+                "calc_comp": config.antialiased,
+                "eps2d": config.eps2d,
+            }
+            state_and_camera = (
                 params,
                 exp_avgs,
                 exp_avg_sqs,
                 cameras.viewmats,
                 cameras.Ks,
                 radii,
-                g_means2d=grads.projection[2] if config.absgrad else g_means2d,
-                g_conics=g_conics,
-                g_opacities=g_opacities,
-                width=spec.width,
-                height=spec.height,
-                calc_comp=config.antialiased,
-                eps2d=config.eps2d,
-                **common,
             )
+            if spec.backend == "cute":
+                g_conics, g_opacities = grads.projection[:2]
+                g_params["means"], g_opacities, params, exp_avgs, exp_avg_sqs = (
+                    projection_optimizer(
+                        *state_and_camera,
+                        g_means2d=grads.projection[2] if config.absgrad else g_means2d,
+                        g_conics=g_conics,
+                        g_opacities=g_opacities,
+                        conics=projected[0],
+                        **common,
+                    )
+                )
+            else:
+                # The kernel at the end of the step reads the other gradients from the rows.
+                grad_rows, params, exp_avgs, exp_avg_sqs = projection_optimizer(
+                    *state_and_camera,
+                    grads.projection[0],
+                    needs_screen_grad=spec.has_stats and not config.absgrad,
+                    **common,
+                )
+                g_params["means"] = g_params["sh0"] = g_opacities = None
 
     stats = state.grad2d, state.count, state.radii
     color_grads = visible = pending = None
@@ -512,6 +530,7 @@ def _fused_update(
         vis_words=vis_words,
         pending=pending,
         rounding_seed=seed,
+        **({} if grad_rows is None else {"grad_rows": grad_rows, "absgrad": config.absgrad}),
     )
     if new_pending is not None:
         color_grads, visible = new_pending

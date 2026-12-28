@@ -249,27 +249,6 @@ def mgpu_store(ref: Any, idx: Array, val: Array, mask: Array | None = None) -> N
         op(ref, idx_c, val_c)
 
 
-def _emit_atomic_add_v2_f32(m_ref: ir.Value, idx_i32: ir.Value, v0: ir.Value, v1: ir.Value) -> None:
-    """Emit Hopper/Blackwell 64-bit vector ``red.relaxed.gpu.global.add.v2.f32``.
-
-    Caller MUST guarantee ``idx_i32`` is even (8-byte aligned in ``m_ref``).
-    """
-    i64 = ir.IntegerType.get_signless(64)
-    f32 = ir.F32Type.get()
-    base_ptr = mgpu.utils.memref_ptr(m_ref)
-    idx64 = arith.extsi(i64, idx_i32)
-    ptr = llvm.getelementptr(
-        base_ptr.type, base_ptr, [idx64], [-2147483648], f32, llvm.GEPNoWrapFlags.none
-    )
-    llvm.inline_asm(
-        ir.Type.parse("!llvm.void"),
-        [ptr, v0, v1],
-        "red.relaxed.gpu.global.add.v2.f32 [$0], {$1, $2};",
-        "l,f,f",
-        has_side_effects=True,
-    )
-
-
 def _emit_atomic_add_v4_f32(
     m_ref: ir.Value,
     idx_i32: ir.Value,

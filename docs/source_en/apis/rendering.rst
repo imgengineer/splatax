@@ -217,10 +217,10 @@ Reproducible Gradients
 By default, the 3DGS backward pass adds each Gaussian's per-tile gradient contributions with
 floating-point atomics. The order of these additions depends on GPU scheduling, so two runs on
 identical inputs return gradients that differ in the last bits, and optimizers such as Adam
-amplify the differences over the course of training. With ``RenderConfig(deterministic=True)``, each
-tile writes its contribution to a row of its own and the rows of each Gaussian are summed in a
-fixed order, so repeated runs return bitwise-identical gradients. The forward pass is deterministic
-in both modes, and the gradients of the two modes agree to within float32 rounding.
+amplify the differences over the course of training. With ``RenderConfig(deterministic=True)``, the
+GPU adds 64-bit integers, whose sum does not depend on the order, so repeated runs return
+bitwise-identical gradients. The forward pass is deterministic in both modes, and the gradients of
+the two modes agree to within float32 rounding.
 
 The mode runs on the Pallas backend (float32 on GPUs of compute capability 9.0 or higher) and on
 the pure JAX backend on CPU. Its scope is as follows:
@@ -233,10 +233,9 @@ the pure JAX backend on CPU. Its scope is as follows:
 - On the GPU, ``tile_size`` must be 16. Images with many channels are rendered in passes of 8
   channels, and :func:`splatax.ops.rasterize_3dgs` accepts at most 8 channels per call.
 
-For C channels, the mode needs (8 + C) × 4 bytes of additional GPU memory per tile-Gaussian
-intersection, 44 bytes for RGB, and 8 bytes more with ``absgrad=True``. On an RTX 5090, it adds
-about 29% to a training step with 300,000 Gaussians at 1280×720 (1.14 ms to 1.47 ms). Training
-Garden of Mip-NeRF 360 for 30k steps takes 172.8 s instead of 89.3 s.
+In training, the mode needs 44 bytes of additional GPU memory for each Gaussian, or 52 bytes with
+``absgrad``. On an RTX 5090, a training step takes about 15% longer on Counter (1.2M Gaussians) and
+22% longer on Garden (4.3M Gaussians) of Mip-NeRF 360.
 
 :class:`splatax.train.TrainConfig` exposes the mode as ``deterministic=True``. Training with
 it covers camera pose optimization (``pose_opt``), the PPISP color correction, the depth loss

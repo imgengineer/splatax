@@ -33,7 +33,7 @@ _Job = tuple[list[str], Callable[..., None]]
 
 def selective_adam_trainer_tail_pallas(
     params: tuple[Array, Array, Array, Array, Array],
-    grads: tuple[Array | None, Array, Array, Array, Array],
+    grads: tuple[Array | None, Array | None, Array | None, Array | None, Array | None],
     exp_avgs: tuple[Array, Array, Array, Array, Array],
     exp_avg_sqs: tuple[Array, Array, Array, Array, Array],
     *,
@@ -63,6 +63,8 @@ def selective_adam_trainer_tail_pallas(
     vis_words: Array | None = None,
     pending: tuple[Array, Array, Array] | None = None,
     rounding_seed: Array | None = None,
+    grad_rows: Array | None = None,
+    absgrad: bool = False,
 ) -> tuple[
     tuple[Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array],
@@ -88,6 +90,10 @@ def selective_adam_trainer_tail_pallas(
     With ``projection_updated``, the scales and quaternions stay as they are, and without a gradient
     also the means. ``vis_words`` (one ``int32`` per 32 rows, bit ``j`` = ``radii[32 * w + j] > 0``)
     replaces reading the radii. Moments in bfloat16 need ``rounding_seed``.
+
+    ``grad_rows``, those of ``GaussianGradients`` for three colors, replace the gradients of the
+    opacities and colors and ``raw_2d``. The backward projection has written the gradients of the 2D
+    means to the first two numbers, unless the last two are the sums for ``absgrad``.
     """
     n = params[0].shape[0]
     num_words = cdiv(n, 32)
@@ -122,8 +128,15 @@ def selective_adam_trainer_tail_pallas(
         arrays["words"] = vis_words.astype(jnp.int32)
     else:
         arrays["radii"] = radii.astype(jnp.int32)
-    if fuse_stats:
+    if fuse_stats and grad_rows is None:
         arrays["raw_2d"] = raw_2d
+    # Places of the numbers of the rows
+    in_rows, row_size = {}, 0
+    if grad_rows is not None:
+        arrays["rows"], row_size = grad_rows, grad_rows.size // n
+        in_rows = {"g3": 5, "g4": 6, "raw_2d.0": 0, "raw_2d.1": 1}
+        if absgrad:
+            in_rows |= {"raw_2d.0": 9, "raw_2d.1": 10}
     if scales_act is not None and not projection_updated:
         arrays["scales"] = scales_act
     if opacities_act is not None:
@@ -206,7 +219,13 @@ def selective_adam_trainer_tail_pallas(
             def value(name: str, i: ir.Value) -> ir.Value:
                 """Element ``i`` of an array, or with a name like "radii.1" one of its rows."""
                 name, _, column = name.partition(".")
-                if column:
+                if name in in_rows or f"{name}.{column}" in in_rows:
+                    place = ci(in_rows.get(name, in_rows.get(f"{name}.{column}")))
+                    if name == "g4":  # Three elements for each row.
+                        row = arith.divui(i, ci(3))
+                        i, place = row, arith.addi(place, arith.subi(i, arith.muli(row, ci(3))))
+                    name, i = "rows", arith.addi(arith.muli(i, ci(row_size)), place)
+                elif column:
                     i = arith.addi(arith.muli(i, ci(2)), ci(int(column)))
                 x = _load_as_f32(ref[name], arith.index_cast(index, i))
                 return arith.sitofp(f32, x) if x.type == i32 else x
@@ -222,11 +241,20 @@ def selective_adam_trainer_tail_pallas(
                 if_mine = scf.IfOp(is_("ult", element, ci(32 * columns)))
                 with ir.InsertionPoint(if_mine.then_block):
                     row, loaded = arith.divui(element, ci(columns)), []
-                    for first, word in zip(firsts, rows, strict=True):
+                    for first, word, visible in zip(firsts, rows, seen, strict=True):
                         i = arith.addi(arith.muli(first, ci(columns)), element)
                         if_row = scf.IfOp(has(word, row), [f32] * len(names), has_else=True)
                         with ir.InsertionPoint(if_row.then_block):
-                            scf.yield_([value(name, i) for name in names])
+                            values = [value(name, i) for name in names]
+                            if rows is not seen and in_rows:
+                                # Only the rows of visible Gaussians start with zeros.
+                                values = [
+                                    arith.select(has(visible, row), x, cf(0.0))
+                                    if name in in_rows
+                                    else x
+                                    for name, x in zip(names, values, strict=True)
+                                ]
+                            scf.yield_(values)
                         with ir.InsertionPoint(if_row.else_block):
                             scf.yield_([cf(0.0)] * len(names))
                         loaded.append((has(word, row), i, if_row.results))
@@ -272,8 +300,15 @@ def selective_adam_trainer_tail_pallas(
 
             def of_opacity(i, p, g, a=None) -> ir.Value:
                 a = _mlir_sigmoid(p) if a is None else a
+                rest = arith.subf(cf(1.0), a)
+                if in_rows:
+                    # The sum of v is the negative gradient times the opacity.
+                    total = arith.negf(g)
+                    if opacity_reg != 0.0:
+                        total = math_d.fma(regularized(cf(0.0), opacity_reg, 1.0), a, total)
+                    return arith.mulf(total, rest)
                 g = regularized(g, opacity_reg, 1.0)
-                return arith.mulf(g, arith.mulf(a, arith.subf(cf(1.0), a)))
+                return arith.mulf(g, arith.mulf(a, rest))
 
             def of_scale(i, p, g, a=None) -> ir.Value:
                 g = regularized(g, scale_reg, 3.0)

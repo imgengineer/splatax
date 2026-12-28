@@ -84,7 +84,8 @@ class Projected3D(NamedTuple):
     tiles: RawTiles
     tail_unfilled: bool
     visible_only: bool
-    projection_carriers: tuple[Array, ...] | None
+    ends_autodiff: bool
+    grad_rows: Array | None
     pack_sh3: tuple[Array, Array, Array, Array] | None
 
 
@@ -170,7 +171,7 @@ def project_3d(
         )
         C = cameras.num_cameras
 
-    compact_layout = grid.size == 16 and not (ut or eval3d or config.deterministic)
+    compact_layout = grid.size == 16 and not (ut or eval3d)
     projection_backend = tile_backend(means)
     visible_only = (
         options.visible_only
@@ -193,9 +194,12 @@ def project_3d(
         and options.raw_activations
         and means2d_perturbation is not None
         and cameras.model == "pinhole"
-        and (not config.absgrad or (carriers is not None and len(carriers) == 3))
     ):
         carriers = None
+    # The rasterizer of Pallas writes all gradients of a Gaussian to one row.
+    grad_rows = None
+    if carriers is not None and projection_backend == "pallas":
+        (grad_rows,) = carriers
 
     # Only the fused trainer can consume dL/dRGB directly through SH0. Defer the
     # SH3 forward until the tile scan has identified the rows needed by the rasterizer.
@@ -267,9 +271,9 @@ def project_3d(
                 calc_compensations=calc_comp,
             )
             radii = compensations = None
-            # The rasterizer reads the rows. Its other inputs only carry the gradients.
-            conics, proj_opacities = carriers[:2]
-            means2d = carriers[2] if len(carriers) == 3 else jnp.zeros((*cam_shape, 2))
+            # The rasterizer reads the rows. Its other inputs only have a shape.
+            conics, proj_opacities = jnp.zeros((*cam_shape, 3)), jnp.zeros(cam_shape)
+            means2d = jnp.zeros((*cam_shape, 2))
         elif ut:
             radii, means2d, depths, conics, compensations = project_3dgut(
                 means,
@@ -320,11 +324,14 @@ def project_3d(
                 if carriers is not None:
                     # End autodiff at the raster inputs. The trainer runs the projection
                     # pullback once, with Adam state, outside the differentiated loss.
-                    means2d = jax.lax.stop_gradient(means2d)
-                    if len(carriers) == 3:
-                        means2d = means2d + carriers[2]
-                    conics = jax.lax.stop_gradient(conics) + carriers[0]
-                    proj_opacities = jax.lax.stop_gradient(proj_opacities) + carriers[1]
+                    means2d, conics, proj_opacities = jax.lax.stop_gradient(
+                        (means2d, conics, proj_opacities)
+                    )
+                    if grad_rows is None:
+                        conics = conics + carriers[0]
+                        proj_opacities = proj_opacities + carriers[1]
+                        if config.absgrad:
+                            means2d = means2d + carriers[2]
             else:
                 proj_opacities = jnp.broadcast_to(opacities[..., None, :], cam_shape)
 
@@ -527,7 +534,6 @@ def project_3d(
         max_isects=max_isects,
         lidar=lidar,
         skip_tail=tail_unfilled,
-        deterministic=config.deterministic,
         compact=compact,
         conics=ellipse_conics,
         opacities=ellipse_opacities,
@@ -547,7 +553,8 @@ def project_3d(
         tiles=tiles,
         tail_unfilled=tail_unfilled,
         visible_only=visible_only,
-        projection_carriers=carriers,
+        ends_autodiff=carriers is not None,
+        grad_rows=grad_rows,
         pack_sh3=pack_sh3,
     )
 
@@ -626,20 +633,19 @@ def render_3d(
                 deterministic=config.deterministic,
                 _pair_count=tiles.pair_count,
                 _has_alpha_grad=(options.alpha_grad or config.depth == "expected") and first,
-                _det_perm=tiles.det_perm,
                 _compact_vis=tiles.compact_vis,
                 _radii=proj.radii,
                 _vis_words=proj.vis_words,
                 _mask_sh_grad=p.visible_only,
                 _pack_sh3=None if proj.rows is not None else p.pack_sh3,
                 _rows=proj.rows,
+                _grad_rows=p.grad_rows,
                 _skip_invisible_zero=bool(
                     options.color_carrier is not None
                     and splats.means.ndim == 2
                     and proj.depths.shape[0] == 1
                     and config.color
                     and colors is None
-                    and not config.deterministic
                     and first
                     and last
                 ),
@@ -689,7 +695,7 @@ def render_3d(
         extras=extras_out,
         normals=normals,
         sh_colors=sh_colors,
-        projected=None if p.projection_carriers is None else (proj.conics,),
+        projected=(proj.conics,) if p.ends_autodiff else None,
         vis_words=proj.vis_words,
         info=info,
     )
