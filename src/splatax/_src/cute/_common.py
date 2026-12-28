@@ -492,10 +492,8 @@ def _f32_as_f16_bits(val, *, loc=None, ip=None):
 
 @cute.jit
 def _from_bits(bits: cutlass.Uint32, dtype: cutlass.Constexpr) -> cute.Float32:
-    """The float32 for the bits of a float32, bfloat16 or float16."""
-    if cutlass.const_expr(dtype == cutlass.BFloat16):
-        return _i32_as_f32(cutlass.Int32(bits << cutlass.Uint32(16)))
-    elif cutlass.const_expr(dtype == cutlass.Float16):
+    """The float32 for the bits of a float32 or float16."""
+    if cutlass.const_expr(dtype == cutlass.Float16):
         return _f16_bits_as_f32(bits)
     else:
         return _i32_as_f32(cutlass.Int32(bits))
@@ -503,17 +501,11 @@ def _from_bits(bits: cutlass.Uint32, dtype: cutlass.Constexpr) -> cute.Float32:
 
 @cute.jit
 def _to_bits(
-    val: cute.Float32,
-    dtype: cutlass.Constexpr,
-    index: cutlass.Int32,
-    seed: cutlass.Int32,
-    is_random: cutlass.Constexpr,
+    val: cute.Float32, dtype: cutlass.Constexpr, index: cutlass.Int32, seed: cutlass.Int32
 ) -> cutlass.Uint32:
-    """The bits of ``val`` as ``dtype``, rounded as by :func:`_store_f32`."""
-    if cutlass.const_expr(dtype == cutlass.BFloat16):
-        return _bf16_in_upper_half(val, index, seed, is_random) >> cutlass.Uint32(16)
-    elif cutlass.const_expr(dtype == cutlass.Float16):
-        return _f32_as_f16_bits(_random_f16(val, index, seed) if is_random else val)
+    """The bits of ``val`` as float32, or as float16 with the random rounding of `_store_f32`."""
+    if cutlass.const_expr(dtype == cutlass.Float16):
+        return _f32_as_f16_bits(_random_f16(val, index, seed))
     else:
         return cutlass.Uint32(_f32_as_i32(val))
 

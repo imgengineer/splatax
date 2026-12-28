@@ -34,6 +34,7 @@
 
 ### 移除
 - 投影结果的压缩布局（`packed=True`）。所有测量中，它都比稠密布局慢或一样快，也不省显存。
+- `--shN-moment-dtype` 的取值 `bfloat16_row`。`--storage compact` 占用的显存更少，也更接近 Adam；`--shn-active-ratio` 需要 `--storage rmsprop_row`。使用该取值保存的检查点仍可读取。
 - Inria 接口的包装函数、`splatax.distributed`（`jax.lax` 有相同的集合通信）、`splatax.trace` 与 `splatax.cuda`。各后端的核函数改为私有，由 `splatax.ops` 调用所选后端的核函数。
 
 ### 性能优化

@@ -16,7 +16,7 @@ from ..densify import DefaultStrategy, MCMCStrategy
 from ..rendering._config import DepthMode, RenderMethod
 
 PostProcessing = Literal["none", "bilateral_grid", "ppisp"]
-Storage = Literal["compact", "float32", "compact_row", "rmsprop_row"]
+Storage = Literal["compact", "float32", "rmsprop_row"]
 
 #: Decay rates of the two Adam moments, and what is added to the root of the second one.
 B1, B2, EPS = 0.9, 0.999, 1e-15
@@ -92,18 +92,16 @@ class TrainConfig:
             ``"compact"`` keeps ``shN`` as float16 with both Adam moments together in 16 bits, and
             the other moments as bfloat16. Values that change little in a step are rounded up or
             down at random, so that they do not stop. ``"float32"`` rounds nothing and takes 2.4
-            times the memory for degree 3. ``"compact_row"`` has one second moment of ``shN`` per
-            Gaussian, for ``shn_active_ratio``, and ``"rmsprop_row"`` no first moments of ``shN`` in
-            addition, which takes the least memory.
+            times the memory for degree 3. ``"rmsprop_row"`` has only one second moment per Gaussian
+            for all of ``shN``, which takes the least memory.
         shN_update_every: Number of steps after which the GPU back ends update ``shN``, from 1 to
             32. They then apply the updates of all these steps in one pass over the memory, which
             is much faster. The images in between show coefficients that are up to this number of
             steps old. The gradients that wait take 6 bytes per Gaussian and image. With ``C``
             images per step, the number of steps is therefore ``shN_update_every // C``, at least 1.
         shn_active_ratio: Fraction of the Gaussians whose ``shN`` is rendered and trained: those
-            with the largest second moments. Values below 1 require the storage ``"compact_row"``
-            or ``"rmsprop_row"`` and have an effect only on the Pallas backend with one camera per
-            step.
+            with the largest second moments. Values below 1 require the storage ``"rmsprop_row"``
+            and have an effect only on the Pallas backend with one camera per step.
         shn_active_start_iter: First step with this selection.
         shn_active_update_every: Steps between two updates of its threshold.
         resolution_schedule: Pairs ``(until_step, factor)``. The images are downsampled by the
@@ -257,8 +255,8 @@ class TrainConfig:
         for name in ("shn_active_ratio", "tile_bwd_keep_ratio"):
             if not 0.0 < getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} must be in (0, 1], got {getattr(self, name)}")
-        if self.shn_active_ratio < 1.0 and self.storage not in ("compact_row", "rmsprop_row"):
-            raise ValueError("shn_active_ratio < 1 requires storage='compact_row' or 'rmsprop_row'")
+        if self.shn_active_ratio < 1.0 and self.storage != "rmsprop_row":
+            raise ValueError("shn_active_ratio < 1 requires storage='rmsprop_row'")
         if self.normal_loss_depth == "accumulated" and self.depth_loss:
             raise ValueError("depth_loss=True requires normal_loss_depth='expected'")
         if self.antialiased and self.method != "3dgs":

@@ -689,7 +689,7 @@ def run_train(
     cache_images: bool | Literal["auto"] = "auto",
     num_workers: int = 4,
     prefer_png: bool = True,
-    storage: Literal["compact", "float32", "compact_row", "rmsprop_row"] = "compact",
+    storage: Literal["compact", "float32", "rmsprop_row"] = "compact",
     shN_update_every: int = 10,
     shn_active_ratio: float = 1.0,
     shn_active_start_iter: int = 15_000,
@@ -1267,7 +1267,7 @@ def main() -> None:
     ap.add_argument("--skip-existing", action="store_true")
     ap.add_argument(
         "--storage",
-        choices=["compact", "float32", "compact_row", "rmsprop_row"],
+        choices=["compact", "float32", "rmsprop_row"],
         default="compact",
         help="Types of the parameters and Adam moments between two steps (default: compact)",
     )

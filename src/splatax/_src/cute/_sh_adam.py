@@ -120,7 +120,6 @@ def _update_group(
     rest_b2: cutlass.Constexpr,
     eps: cutlass.Constexpr,
     is_packed: cutlass.Constexpr,
-    has_m: cutlass.Constexpr,
     has_row_v: cutlass.Constexpr,
 ):
     """Update coefficients ``e`` to ``e + 3`` of the block, for all steps, and store them."""
@@ -149,13 +148,9 @@ def _update_group(
         v[i] = cute.Float32(0.0)
         if cutlass.const_expr(is_packed):
             m[i], v[i] = _unpacked_moments(_bits_of(bits, base + 4, i, cutlass.Int16))
-        else:
-            if cutlass.const_expr(has_m):
-                m_type: cutlass.Constexpr = arrays[1].element_type
-                m[i] = _from_bits(_bits_of(bits, base + 4, i, m_type), m_type)
-            if cutlass.const_expr(not has_row_v):
-                v_type: cutlass.Constexpr = arrays[2].element_type
-                v[i] = _from_bits(_bits_of(bits, base + 8, i, v_type), v_type)
+        elif cutlass.const_expr(not has_row_v):
+            m[i] = _from_bits(bits[base + 4 + i], cutlass.Float32)
+            v[i] = _from_bits(bits[base + 8 + i], cutlass.Float32)
 
     rest = steps[0] | steps[3]  # The coefficients belong to at most two rows.
     if rest != none:
@@ -171,32 +166,28 @@ def _update_group(
                     g[i] = g[i] + basis * s_colors[cell * 3 + colors_at[i]]
             for i in cutlass.range_constexpr(4):
                 is_seen = (steps[i] & lowest) != none
-                step = g[i]
-                if cutlass.const_expr(has_m):
-                    step = b1 * m[i] + rest_b1 * g[i]
-                    m[i] = cutlass.select_(is_seen, step, m[i])
                 if cutlass.const_expr(has_row_v):
+                    step = g[i]
                     scale = s_scales[s * 32 + rows[i]]
                 else:
+                    step = b1 * m[i] + rest_b1 * g[i]
                     new_v = b2 * v[i] + rest_b2 * (g[i] * g[i])
                     scale = s_scales[s] * cute.arch.rcp_approx(_sqrt_approx(new_v) + eps)
+                    m[i] = cutlass.select_(is_seen, step, m[i])
                     v[i] = cutlass.select_(is_seen, new_v, v[i])
                 p[i] = cutlass.select_(is_seen, p[i] - scale * step, p[i])
             rest = rest ^ lowest
 
-        # Rounding to the nearest value would undo small updates, such as the decay of the second
-        # moments. The first moments change more.
+        # Rounding to the nearest value would undo small updates.
         new = cute.make_rmem_tensor(4 * num_arrays, cutlass.Uint32)
         for i in cutlass.range_constexpr(4):
             at = first + e + i
-            new[i] = _to_bits(p[i], arrays[0].element_type, at, seed, True)
+            new[i] = _to_bits(p[i], arrays[0].element_type, at, seed)
             if cutlass.const_expr(is_packed):
                 new[4 + i] = _packed_moments(m[i], v[i], _random_bits(at, seed))
-            else:
-                if cutlass.const_expr(has_m):
-                    new[4 + i] = _to_bits(m[i], arrays[1].element_type, at, seed, False)
-                if cutlass.const_expr(not has_row_v):
-                    new[8 + i] = _to_bits(v[i], arrays[2].element_type, at, seed, True)
+            elif cutlass.const_expr(not has_row_v):
+                new[4 + i] = _to_bits(m[i], cutlass.Float32, at, seed)
+                new[8 + i] = _to_bits(v[i], cutlass.Float32, at, seed)
             for j in cutlass.range_constexpr(num_arrays):
                 old = _bits_of(bits, base + 4 * j, i, arrays[j].element_type)
                 new[4 * j + i] = cutlass.select_(steps[i] != none, new[4 * j + i], old)
@@ -227,16 +218,18 @@ def _merged_sh_adam_kernel(
     rest_b1: cutlass.Constexpr,
     rest_b2: cutlass.Constexpr,
     eps: cutlass.Constexpr,
-    has_m: cutlass.Constexpr,
     has_row_v: cutlass.Constexpr,
     has_threshold: cutlass.Constexpr,
 ):
-    # An array of uint16, which CuTe takes for int16, holds both moments.
+    # An array of uint16, which CuTe takes for int16, holds both moments. With one second moment for
+    # each row, there are no first moments.
     is_packed: cutlass.Constexpr = exp_avg_sq.element_type == cutlass.Int16
     arrays: cutlass.Constexpr = (
         (params, exp_avg_sq)
         if is_packed
-        else (params, exp_avg, exp_avg_sq)[: 1 + has_m + (not has_row_v)]
+        else (params,)
+        if has_row_v
+        else (params, exp_avg, exp_avg_sq)
     )
     tid, _, _ = cute.arch.thread_idx()
     block, _, _ = cute.arch.block_idx()
@@ -427,7 +420,6 @@ def _merged_sh_adam_kernel(
                         rest_b2,
                         eps,
                         is_packed,
-                        has_m,
                         has_row_v,
                     )
 
@@ -457,7 +449,6 @@ def launch_merged_sh_adam(
     rest_b1: cutlass.Constexpr,
     rest_b2: cutlass.Constexpr,
     eps: cutlass.Constexpr,
-    has_m: cutlass.Constexpr,
     has_row_v: cutlass.Constexpr,
     has_threshold: cutlass.Constexpr,
 ):
@@ -483,7 +474,6 @@ def launch_merged_sh_adam(
         rest_b1,
         rest_b2,
         eps,
-        has_m,
         has_row_v,
         has_threshold,
     ).launch(grid=[(n + 31) // 32, 1, 1], block=[_THREADS, 1, 1], stream=stream)
@@ -540,7 +530,6 @@ def merged_sh_adam_cute(
         rest_b1=1.0 - b1,
         rest_b2=1.0 - b2,
         eps=eps,
-        has_m=exp_avg.size > 0 or exp_avg_sq.dtype == jnp.uint16,
         has_row_v=exp_avg_sq.size != shN.size,
         has_threshold=threshold is not None,
     )

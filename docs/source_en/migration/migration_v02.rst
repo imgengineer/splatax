@@ -330,8 +330,8 @@ Changed Behavior
 - These coefficients are stored as float16, both of their Adam moments together in 16 bits, and the
   other moments as bfloat16. ``TrainConfig(storage="float32")`` keeps the former types.
   ``load_checkpoint`` converts the arrays of a checkpoint. With ``--shN-moment-dtype`` values other
-  than ``float32``, use ``--storage``: ``bfloat16`` is now ``compact``, ``bfloat16_row`` is
-  ``compact_row``, and ``rmsprop_row`` has kept its name.
+  than ``float32``, use ``--storage``: ``bfloat16`` and ``bfloat16_row`` are now ``compact``, and
+  ``rmsprop_row`` has kept its name. ``--shn-active-ratio`` needs ``rmsprop_row``.
 - The training leaves out the gradients of the positions and the cameras through the viewing direction
   of the spherical harmonics. ``jax.grad`` of ``render`` contains them.
 - Decoded training images stay in the memory of the host if they fit into 4 GiB.

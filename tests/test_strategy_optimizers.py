@@ -662,31 +662,16 @@ def test_packed_moments():
     assert state.exp_avg.size == 0 and state.exp_avg_sq.dtype == jnp.uint16
 
 
-def test_bf16_row_second_moment_optimizer():
-    """Row-wise FP32 second moment with BF16 first moment keeps (N, 1, 1) state & exact FP32 decay."""
-    tx = selective_adam(1e-3, moments="bfloat16_row")
-    params = jnp.ones((16, 15, 3), dtype=jnp.float32)
-    vis = jnp.arange(16) < 12
-    g = jnp.full((16, 15, 3), 0.1, dtype=jnp.float32)
-    updates, st = tx.update(g, tx.init(params), params, visibility=vis)
-    assert updates.dtype == jnp.float32 and not jnp.any(updates[12:])
-    assert st.exp_avg.dtype == jnp.bfloat16 and st.exp_avg.shape == (16, 15, 3)
-    assert st.exp_avg_sq.dtype == jnp.float32 and st.exp_avg_sq.shape == (16, 1, 1)
-    np.testing.assert_allclose(st.exp_avg_sq[:12], 0.001 * 0.01, rtol=1e-6)
-    np.testing.assert_array_equal(st.exp_avg_sq[12:], 0.0)
-    # Zero-grad step decays FP32 scalar second moment without stalling
-    _, new = tx.update(jnp.zeros_like(g), st, params, visibility=vis)
-    np.testing.assert_allclose(new.exp_avg_sq[:12], st.exp_avg_sq[:12] * 0.999, rtol=1e-6)
-
-
 def test_rmsprop_row_second_moment_optimizer():
-    """Dropped first moment + row-wise FP32 second moment skips param writes when grad is zero."""
+    """One float32 second moment per row, which also decays without gradients."""
     tx = selective_adam(1e-3, moments="rmsprop_row")
     params = jnp.ones((16, 15, 3), dtype=jnp.float32)
     vis = jnp.arange(16) < 12
     g = jnp.full((16, 15, 3), 0.1, dtype=jnp.float32)
     updates, st = tx.update(g, tx.init(params), params, visibility=vis)
-    assert jnp.all(updates[:12] < 0.0) and not jnp.any(updates[12:])
+    np.testing.assert_allclose(updates[:12], -1e-3 / np.sqrt(1e-3), rtol=1e-6)
+    np.testing.assert_allclose(st.exp_avg_sq[:12], 0.001 * 0.01, rtol=1e-6)
+    assert not jnp.any(updates[12:]) and not jnp.any(st.exp_avg_sq[12:])
     assert st.exp_avg.shape == (16, 0, 1) and st.exp_avg.size == 0
     assert st.exp_avg_sq.dtype == jnp.float32 and st.exp_avg_sq.shape == (16, 1, 1)
     updates, new = tx.update(jnp.zeros_like(g), st, params, visibility=vis)

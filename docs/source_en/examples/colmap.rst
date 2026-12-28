@@ -189,13 +189,10 @@ the training faster. ``--storage`` of ``splatax-train`` and ``examples/benchmark
 * ``compact`` *(default, 292 bytes)*: The 45 coefficients of ``shN`` as float16, each with both
   moments together in 16 bits, the other 14 parameters as float32, and their moments as bfloat16.
 * ``float32`` *(708 bytes)*: Rounds nothing. The quality is the same.
-* ``compact_row`` *(296 bytes)*: The first moments of ``shN`` as bfloat16, and one float32 second
-  moment of ``shN`` per Gaussian, which ``--shn-active-ratio`` below needs. ``compact`` is the better
-  choice without this option. With the ``default`` strategy, the quality on Mip-NeRF 360 is the same;
-  with ``mcmc_1m``, SSIM was 0.0005 to 0.001 lower on three scenes.
-* ``rmsprop_row`` *(206 bytes)*: As ``compact_row``, without first moments of ``shN``. It suits tight
-  memory budgets and heavy fixed-count runs (e.g. ``mcmc_3m``). The mean PSNR on specular indoor
-  scenes is about 0.1 dB lower under ``default``.
+* ``rmsprop_row`` *(206 bytes)*: As ``compact``, but ``shN`` has only one float32 second moment per
+  Gaussian and no first moments. It suits tight memory budgets and heavy fixed-count runs (e.g.
+  ``mcmc_3m``), and ``--shn-active-ratio`` below needs it. The mean PSNR on specular indoor scenes is
+  about 0.1 dB lower under ``default``.
 
 Of the 16 bits for both moments, 10 are for the second one, with 16 steps for each factor of two, and
 6 for the ratio of the first one to the root of the second, which is the size of a step of Adam.
@@ -215,7 +212,7 @@ and :class:`splatax.train.TrainConfig` and :class:`splatax.densify.DefaultStrate
 * **Dynamic ``v_row`` Fisher-gated ``shN`` skip**: ``--shn-active-ratio`` (default ``1.0``, in
   ``(0, 1]``), ``--shn-active-start-iter`` (default ``15000``), and
   ``--shn-active-update-every`` (default ``500``). Values below ``1.0`` require
-  ``--storage compact_row`` or ``rmsprop_row``. Reuses the per-Gaussian scalar second
+  ``--storage rmsprop_row``. Reuses the per-Gaussian scalar second
   moment ``v_row`` to skip higher-order SH reads and weight updates for low-sensitivity diffuse
   Gaussians while still updating ``v_row`` so newly glossy Gaussians revive. Evaluation and
   ``state.gaussians`` set the skipped rows to zero as the training does.

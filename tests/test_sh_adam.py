@@ -39,7 +39,7 @@ _BACKENDS = [
     pytest.param("pallas", marks=pytest.mark.pallas),
     pytest.param("cute", marks=pytest.mark.cute),
 ]
-_STORAGES = ("float32", "bfloat16", "packed", "bfloat16_row", "rmsprop_row")  # of the moments
+_STORAGES = ("float32", "packed", "rmsprop_row")  # of the moments
 _ADAM = {"b1": 0.9, "b2": 0.999, "eps": 1e-15}
 
 
@@ -98,8 +98,8 @@ def _inputs(
 @pytest.mark.parametrize("storage", _STORAGES)
 def test_merged_updates_match_single_ones(storage, cameras):
     """The updates are those of ``selective_adam`` with the gradients of ``spherical_harmonics``."""
-    # Shorter moments are rounded after each single step, but only once after merged ones.
-    steps = 1 if storage in ("bfloat16", "packed", "bfloat16_row") else 4
+    # Packed moments are rounded after each single step, but only once after merged ones.
+    steps = 1 if storage == "packed" else 4
     args, is_visible = _inputs(storage, n=100, steps=steps, degree=2, cameras=cameras)
     params, moments = args["shN"], (args["exp_avg"], args["exp_avg_sq"])
     for t in range(steps):
@@ -153,7 +153,7 @@ def _kernel(backend: str):
     "storage,degree,cameras",
     [
         *((storage, degree, 1) for storage in _STORAGES for degree in (1, 2, 3, 4)),
-        *(("bfloat16", degree, cameras) for degree, cameras in ((1, 2), (3, 3))),
+        *(("packed", degree, cameras) for degree, cameras in ((1, 2), (3, 3))),
         *((storage, 3, 2) for storage in _STORAGES),
     ],
 )
@@ -173,7 +173,7 @@ def test_kernels_match_the_reference(backend, storage, degree, cameras):
         is_visible[3, :, 100:600] = False
         args["visible"] = _packed_bits(is_visible)
     is_visible = is_visible[:9].any(axis=(0, 1))
-    for threshold in (None, 5e-7) if storage.endswith("_row") else (None,):
+    for threshold in (None, 5e-7) if storage == "rmsprop_row" else (None,):
         args["threshold"] = None if threshold is None else jnp.float32(threshold)
         expected = merged_sh_adam(**args, **_ADAM)
         got = _kernel(backend)(**args, **_ADAM)
@@ -184,7 +184,7 @@ def test_kernels_match_the_reference(backend, storage, degree, cameras):
             if x.dtype == jnp.uint16:
                 assert np.mean(x != y) < 1e-3
                 continue
-            tolerance = {jnp.dtype("bfloat16"): 8e-3, jnp.dtype("float16"): 1e-3}.get(x.dtype, 2e-6)
+            tolerance = 1e-3 if x.dtype == jnp.float16 else 2e-6
             x, y = (np.asarray(a, dtype=np.float32) for a in (x, y))
             assert np.abs(x - y).max(initial=0.0) <= tolerance * np.abs(y).max(initial=0.0), name
         if threshold is not None:

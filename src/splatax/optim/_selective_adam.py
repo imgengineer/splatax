@@ -16,7 +16,7 @@ from jax import Array
 from .._src.numerics import _f32_to_bf16_sr, pack_moments, unpack_moments
 
 #: Storage of the moments, see :func:`selective_adam`.
-MomentStorage = Literal["float32", "bfloat16", "packed", "bfloat16_row", "rmsprop_row"]
+MomentStorage = Literal["float32", "bfloat16", "packed", "rmsprop_row"]
 
 
 class SelectiveAdamState(NamedTuple):
@@ -38,15 +38,13 @@ def moment_specs(
 ) -> tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct]:
     """Shapes and types of the first and second moments of ``param``."""
     shape, dtype = param.shape, param.dtype
-    m_dtype = jnp.bfloat16 if storage in ("bfloat16", "bfloat16_row") else dtype
-    empty = (shape[0], 0) + (1,) * (len(shape) - 2)
+    empty = jax.ShapeDtypeStruct((shape[0], 0) + (1,) * (len(shape) - 2), dtype)
     if storage == "packed":  # The second array holds both moments.
-        return jax.ShapeDtypeStruct(empty, dtype), jax.ShapeDtypeStruct(shape, jnp.uint16)
-    if storage in ("bfloat16_row", "rmsprop_row") and math.prod(shape[1:]) > 1:
-        m_shape = empty if storage == "rmsprop_row" else shape
-        v_shape = (shape[0],) + (1,) * (len(shape) - 1)
-        return jax.ShapeDtypeStruct(m_shape, m_dtype), jax.ShapeDtypeStruct(v_shape, dtype)
-    return jax.ShapeDtypeStruct(shape, m_dtype), jax.ShapeDtypeStruct(shape, m_dtype)
+        return empty, jax.ShapeDtypeStruct(shape, jnp.uint16)
+    if storage == "rmsprop_row" and math.prod(shape[1:]) > 1:
+        return empty, jax.ShapeDtypeStruct((shape[0],) + (1,) * (len(shape) - 1), dtype)
+    moments = jax.ShapeDtypeStruct(shape, jnp.bfloat16 if storage == "bfloat16" else dtype)
+    return moments, moments
 
 
 def selective_adam(
@@ -72,10 +70,9 @@ def selective_adam(
         moments: Storage of the moments. ``"bfloat16"`` halves the memory, with stochastically
             rounded second moments. ``"packed"`` halves it again: ``exp_avg_sq`` holds both moments
             as one ``uint16``, also stochastically rounded. It is meant for small learning rates and
-            for gradients of about ``1e-12`` to ``1e-3``. ``"bfloat16_row"`` stores ``bfloat16``
-            first moments and one ``float32`` second moment per Gaussian, ``"rmsprop_row"`` only the
-            latter. The last three are meant for the higher spherical harmonics coefficients, which
-            :func:`optax.partition` can give an optimizer of their own.
+            for gradients of about ``1e-12`` to ``1e-3``. ``"rmsprop_row"`` stores only one second
+            moment per Gaussian. The last two are meant for the higher spherical harmonics
+            coefficients, which :func:`optax.partition` can give an optimizer of their own.
     """
 
     def init_fn(params):
@@ -89,7 +86,8 @@ def selective_adam(
     def update_leaf(g, m, v, rate, step, mask):
         lr = rate(step) if callable(rate) else rate
         if v.shape != g.shape:
-            return _selective_adam_row_v_jax(jnp.zeros_like(g), g, m, v, mask, lr, b1, b2, eps)
+            update, v_new = _rmsprop_row(jnp.zeros_like(g), g, v, mask, lr, b2, eps)
+            return update, m, v_new
         is_packed = v.dtype == jnp.uint16
         m_old, v_old = unpack_moments(v) if is_packed else (m, v)
         m_new = b1 * m_old.astype(g.dtype) + (1.0 - b1) * g
@@ -126,61 +124,30 @@ def selective_adam(
     return optax.GradientTransformationExtraArgs(init_fn, update_fn)
 
 
-def _selective_adam_row_v_jax(
+def _rmsprop_row(
     param: Array,
     grad: Array,
-    exp_avg: Array,
-    exp_avg_sq_row: Array,
+    exp_avg_sq: Array,
     visibility: Array | None,
     lr: float | Array,
-    b1: float,
     b2: float,
     eps: float,
-    active_elems: int | Array | None = None,
-) -> tuple[Array, Array, Array]:
-    """Pure-JAX SelectiveAdam with BF16 RNE (or dropped) ``m`` and per-row FP32 scalar ``v``."""
-    p_f32 = param.astype(jnp.float32)
-    g_f32 = grad.astype(jnp.float32)
-    v_f32 = exp_avg_sq_row.astype(jnp.float32)
-    drop_m = exp_avg.size == 0 and param.size > 0
-    reduce_axes = tuple(range(1, g_f32.ndim))
-    denom = (
-        jnp.maximum(jnp.asarray(active_elems, dtype=jnp.float32), jnp.float32(1.0))
-        if active_elems is not None
-        else jnp.float32(max(math.prod(g_f32.shape[1:]), 1))
-    )
-    mean_g2 = jnp.sum(g_f32 * g_f32, axis=reduce_axes, keepdims=True) / denom
-    nz_v = (mean_g2 != 0.0) | (v_f32 != 0.0)
-    v_upd = jnp.where(nz_v, b2 * v_f32 + (1.0 - b2) * mean_g2, v_f32)
-    inv_den = jnp.float32(1.0) / (jnp.sqrt(v_upd) + jnp.float32(eps))
-    if drop_m:
-        nz_m = g_f32 != 0.0
-        p_upd = p_f32 - jnp.asarray(lr, dtype=jnp.float32) * g_f32 * inv_den
-        if visibility is not None:
-            vis_mask = jnp.asarray(visibility, dtype=jnp.bool_).reshape(
-                (-1,) + (1,) * (g_f32.ndim - 1)
-            )
-            upd_m_mask = vis_mask & nz_m
-            v_out = jnp.where(vis_mask, v_upd, v_f32)
-        else:
-            upd_m_mask = nz_m
-            v_out = v_upd
-        p_out = jnp.where(upd_m_mask, p_upd, p_f32).astype(param.dtype)
-        return p_out, exp_avg, v_out.astype(exp_avg_sq_row.dtype)
-    m_f32 = exp_avg.astype(jnp.float32)
-    nz_m = (g_f32 != 0.0) | (m_f32 != 0.0)
-    m_upd = b1 * m_f32 + (1.0 - b1) * g_f32
-    p_upd = p_f32 - jnp.asarray(lr, dtype=jnp.float32) * m_upd * inv_den
-    if visibility is not None:
-        vis_mask = jnp.asarray(visibility, dtype=jnp.bool_).reshape((-1,) + (1,) * (g_f32.ndim - 1))
-        upd_m_mask = vis_mask & nz_m
-        v_out = jnp.where(vis_mask, v_upd, v_f32)
-    else:
-        upd_m_mask = nz_m
-        v_out = v_upd
-    p_out = jnp.where(upd_m_mask, p_upd, p_f32).astype(param.dtype)
-    m_out = jnp.where(upd_m_mask, m_upd, m_f32).astype(exp_avg.dtype)
-    return p_out, m_out, v_out.astype(exp_avg_sq_row.dtype)
+    num_active: int | None = None,
+) -> tuple[Array, Array]:
+    """Parameters and second moments ``(N, 1, ...)`` after an update without first moments.
+
+    The second moment of a row follows the mean square of the gradients of its ``num_active``
+    trained elements, by default all of them.
+    """
+    if num_active is None:
+        num_active = max(math.prod(grad.shape[1:]), 1)
+    squares = jnp.sum(grad * grad, axis=tuple(range(1, grad.ndim)), keepdims=True) / num_active
+    v_new = b2 * exp_avg_sq + (1.0 - b2) * squares
+    p_new = param - lr * grad / (jnp.sqrt(v_new) + eps)
+    if visibility is None:
+        return p_new, v_new
+    rows = visibility.reshape((-1,) + (1,) * (grad.ndim - 1))
+    return jnp.where(rows, p_new, param), jnp.where(rows, v_new, exp_avg_sq)
 
 
 __all__ = ["SelectiveAdamState", "selective_adam"]

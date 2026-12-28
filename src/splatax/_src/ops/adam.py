@@ -11,13 +11,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from ..numerics import (
-    _f32_to_bf16_sr,
-    _f32_to_f16_sr,
-    pack_moments,
-    safe_normalize,
-    unpack_moments,
-)
+from ..numerics import _f32_to_f16_sr, pack_moments, safe_normalize, unpack_moments
 from ..pure_jax.sh import _eval_sh_bases
 
 
@@ -74,9 +68,10 @@ def merged_sh_adam(
 
     Args:
         shN: Coefficients ``(N, B, 3)``, as float32 or float16.
-        exp_avg: First moments, or an empty array for updates without them.
-        exp_avg_sq: Second moments of the coefficients, or one for each Gaussian ``(N, 1, 1)``. An
-            array of uint16 holds both moments, see :func:`splatax._src.numerics.pack_moments`.
+        exp_avg: First moments of the coefficients, or an empty array.
+        exp_avg_sq: Second moments of the coefficients. Without ``exp_avg``, this is an array of
+            uint16 with both moments, see :func:`splatax._src.numerics.pack_moments`, or one second
+            moment for each Gaussian ``(N, 1, 1)`` for updates without first moments.
         means: Positions ``(N, 3)``. The gradients use the present ones for all steps.
         color_grads: Gradients of the colors for each step and camera ``(K, C, N, 3)``, as bfloat16.
         visible: Bits of the Gaussians that each camera sees, ``(K, C, ceil(N / 32))`` as int32. A
@@ -86,9 +81,8 @@ def merged_sh_adam(
             highest one stay as they are, together with their moments.
         rates: Learning rate of each step ``(K,)``.
         count: Number of steps to apply. The arrays above can hold more.
-        rounding_seed: Seed of the stochastic rounding of float16 coefficients, bfloat16 second
-            moments and packed moments. The updates themselves are computed in float32, and rounded
-            once.
+        rounding_seed: Seed of the stochastic rounding of float16 coefficients and packed moments.
+            The updates themselves are computed in float32, and rounded once.
         threshold: Gaussians whose second moment does not exceed this only update that.
         b1: Decay of the first moments.
         b2: Decay of the second moments.
@@ -102,8 +96,8 @@ def merged_sh_adam(
     is_counted = jnp.arange(degrees.shape[0]) < count
     is_used = band_degrees <= jnp.max(jnp.where(is_counted, degrees, 0))
     is_packed = exp_avg_sq.dtype == jnp.uint16
-    m, v = unpack_moments(exp_avg_sq) if is_packed else (exp_avg, exp_avg_sq)
-    has_m, has_row_v = m.size > 0, v.size != shN.size
+    first_m, first_v = unpack_moments(exp_avg_sq) if is_packed else (exp_avg, exp_avg_sq)
+    has_row_v = first_v.size != shN.size
     bits = jnp.unpackbits(
         jax.lax.bitcast_convert_type(visible, jnp.uint8).reshape(*visible.shape[:2], -1),
         axis=-1,
@@ -124,27 +118,24 @@ def merged_sh_adam(
             num_active = jnp.maximum(3 * ((degrees[t] + 1) ** 2 - 1), 1)
             squares = jnp.sum(squares, axis=(1, 2), keepdims=True) / num_active
         v = b2 * v + (1.0 - b2) * squares
-        if has_m:
+        if not has_row_v:
             grads = m = b1 * m + (1.0 - b1) * grads
         p = p - rates[t] * grads / (jnp.sqrt(v) + eps)
         is_visible = jnp.any(bits[t], axis=0)[:, None, None]
         p, m, v = (jnp.where(is_visible, x, y) for x, y in zip((p, m, v), old, strict=True))
         return p, m, v
 
-    first = tuple(x.astype(jnp.float32) for x in (shN, m, v))
-    p, m, v = (
-        jnp.where(is_used, x, y) if x.shape == shN.shape else x
-        for x, y in zip(jax.lax.fori_loop(0, count, update, first), first, strict=True)
-    )
+    first = shN.astype(jnp.float32), first_m, first_v
+    p, m, v = jax.lax.fori_loop(0, count, update, first)
+    p = jnp.where(is_used, p, first[0])
     if threshold is not None:
-        is_kept = first[2] > threshold
-        p, m = (jnp.where(is_kept, x, y) for x, y in zip((p, m), first[:2], strict=True))
+        p = jnp.where(first_v > threshold, p, first[0])
     if shN.dtype == jnp.float16:
         p = _f32_to_f16_sr(p, rounding_seed)
     if is_packed:
         is_seen = jnp.any(bits & is_counted[:, None, None], axis=(0, 1))[:, None, None]
         packed = pack_moments(m, v, rounding_seed)
         return p, exp_avg, jnp.where(is_seen & is_used, packed, exp_avg_sq)
-    if exp_avg_sq.dtype == jnp.bfloat16:
-        v = _f32_to_bf16_sr(v, rounding_seed)
-    return p, m.astype(exp_avg.dtype), v
+    if has_row_v:
+        return p, exp_avg, v
+    return p, jnp.where(is_used, m, exp_avg), jnp.where(is_used, v, exp_avg_sq)

@@ -58,6 +58,7 @@ from splatax.train import (
     train_step,
 )
 from splatax.train._config import means_learning_rate
+from splatax.train._state import up_to_date
 
 _EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
 _BENCH_DIR = _EXAMPLES_DIR / "benchmarks"
@@ -785,7 +786,7 @@ def test_checkpoint_of_other_settings_is_rejected(tmp_path: Path):
     assert jnp.isfinite(metrics.loss)
 
 
-@pytest.mark.parametrize("storage", ["float32", "compact", "compact_row", "rmsprop_row"])
+@pytest.mark.parametrize("storage", ["float32", "compact", "rmsprop_row"])
 def test_checkpoint_restores_every_array(tmp_path: Path, storage):
     gaussians, batch = small_scene(12)
     config = TrainConfig(
@@ -809,9 +810,11 @@ def test_checkpoint_restores_every_array(tmp_path: Path, storage):
         np.testing.assert_array_equal(got[name], x, err_msg=name)
 
 
-@pytest.mark.parametrize("after", ["float32", "compact", "compact_row", "rmsprop_row"])
-@pytest.mark.parametrize("before", ["float32", "compact", "compact_row", "rmsprop_row"])
+@pytest.mark.parametrize("after", ["float32", "compact", "rmsprop_row"])
+@pytest.mark.parametrize("before", ["float32", "compact", "rmsprop_row", "v0.1"])
 def test_checkpoint_converts_the_storage(tmp_path: Path, before, after):
+    """In v0.1, there was also a storage with first moments and one second moment per Gaussian."""
+
     def moments_of_shN(arrays):
         m, v = (arrays.pop(f"{x}.shN") for x in ("exp_avg", "exp_avg_sq"))
         if v.dtype == np.uint16:
@@ -820,8 +823,18 @@ def test_checkpoint_converts_the_storage(tmp_path: Path, before, after):
 
     gaussians, batch = small_scene(12)
     # Two steps with degree 0, two with degree 1, and none with degree 2.
-    config = TrainConfig(sh_degree=2, sh_degree_interval=2, storage=before)
+    config = TrainConfig(
+        sh_degree=2, sh_degree_interval=2, storage="float32" if before == "v0.1" else before
+    )
     state, _ = run_steps(create_state(gaussians, config), batch, range(4))
+    if before == "v0.1":
+        state = up_to_date(state)
+        first = state.exp_avg.shN.astype(jnp.bfloat16)
+        second = state.exp_avg_sq.shN[:, :3].mean(axis=(1, 2), keepdims=True)
+        state = state.replace(
+            exp_avg=state.exp_avg.replace(shN=first),
+            exp_avg_sq=state.exp_avg_sq.replace(shN=second),
+        )
     other = create_state(gaussians, dataclasses.replace(config, storage=after))
     resumed = load_checkpoint(save_checkpoint(tmp_path / "ckpt", state), other)
     arrays = [state_arrays(s) for s in (state, resumed)]
@@ -843,7 +856,7 @@ def test_checkpoint_converts_the_storage(tmp_path: Path, before, after):
         atol *= np.sqrt(old[1]).max()
         np.testing.assert_allclose(new[0], old[0], rtol=rtol, atol=atol)
     want = old[1]
-    if after.endswith("_row") and before in ("float32", "compact"):
+    if after == "rmsprop_row" and before in ("float32", "compact"):
         assert np.any(want[:, :3]) and not np.any(want[:, 3:])
         want = want[:, :3].mean(axis=(1, 2), keepdims=True)
     rtol = 0.07 if after == "compact" != before else 4e-3

@@ -650,22 +650,19 @@ def _packed_moments(m: ir.Value, v: ir.Value, random: ir.Value) -> ir.Value:
 
 
 def _from_bits(bits: ir.Value, kind: ir.Type) -> ir.Value:
-    """The float32 for the bits (int32) of a float32, bfloat16 or float16."""
-    f32, i16 = ir.F32Type.get(), ir.IntegerType.get_signless(16)
+    """The float32 for the bits (int32) of a float32 or float16."""
+    f32 = ir.F32Type.get()
     if kind == f32:
         return arith.bitcast(f32, bits)
-    if kind == ir.BF16Type.get():
-        return arith.bitcast(f32, arith.shli(bits, arith.constant(bits.type, 16)))
-    return arith.extf(f32, arith.bitcast(kind, arith.trunci(i16, bits)))
+    half = arith.trunci(ir.IntegerType.get_signless(16), bits)
+    return arith.extf(f32, arith.bitcast(kind, half))
 
 
-def _to_bits(x: ir.Value, kind: ir.Type, random: ir.Value | None) -> ir.Value:
-    """The bits (int32) of float32 ``x`` as ``kind``, rounded as by :func:`_store_f32`."""
+def _to_bits(x: ir.Value, kind: ir.Type, random: ir.Value) -> ir.Value:
+    """The bits (int32) of float32 ``x`` as float32, or as float16 like :func:`_store_f32`."""
     i16, i32 = (ir.IntegerType.get_signless(bits) for bits in (16, 32))
     if kind == x.type:
         return arith.bitcast(i32, x)
-    if kind == ir.BF16Type.get():
-        return arith.shrui(_bf16_in_upper_half(x, random), arith.constant(i32, 16))
     return arith.extui(i32, arith.bitcast(i16, arith.truncf(kind, _as_f16(x, random))))
 
 

@@ -28,7 +28,7 @@ from .._src.pure_jax.sh import _camera_offsets
 from ..densify._ops_mcmc import _inject_noise_means
 from ..gaussians import ActivatedGaussians
 from ..nn import correct_poses
-from ..optim._selective_adam import _selective_adam_row_v_jax
+from ..optim._selective_adam import _rmsprop_row
 from ..rendering._common import Rendered, StepOptions
 from ..rendering._config import RenderConfig
 from ..rendering._gaussians_2d import render_2d
@@ -632,9 +632,7 @@ def _update(
         if v.shape != param.shape:
             assert spec.render.sh_degree is not None
             active = max(3 * ((spec.render.sh_degree + 1) ** 2 - 1), 1)
-            param, m, v = _selective_adam_row_v_jax(
-                param, grad, m, v, rows, rate, B1, B2, EPS, active_elems=active
-            )
+            param, v = _rmsprop_row(param, grad, v, rows, rate, B2, EPS, active)
         elif v.dtype == jnp.uint16:
             assert inputs.rounding_seed is not None and rows is not None
             param, new_m, new_v = adam(param, grad, *unpack_moments(v), rows, rate, B1, B2, EPS)

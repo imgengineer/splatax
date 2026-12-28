@@ -104,7 +104,7 @@ def test_geometry_losses_and_learned_poses_agree(pose_opt, depth):
 @pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas
-@pytest.mark.parametrize("storage", ["float32", "compact", "compact_row", "rmsprop_row"])
+@pytest.mark.parametrize("storage", ["float32", "compact", "rmsprop_row"])
 def test_learned_poses_with_every_storage_of_the_moments(storage):
     gaussians, batch = small_scene(96, seed=203, sh_degree=2, size=(80, 64), focal=120.0)
     config = TrainConfig(
@@ -130,7 +130,6 @@ def test_learned_poses_with_every_storage_of_the_moments(storage):
     [
         {"storage": "float32"},
         {"storage": "compact"},
-        {"storage": "compact_row"},
         {"storage": "rmsprop_row"},
         {"method": "2dgs", "normal_loss_weight": 0.05, "normal_start_iter": 0},
         {"method": "3dgut"},

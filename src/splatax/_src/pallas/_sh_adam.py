@@ -81,12 +81,12 @@ def merged_sh_adam_pallas(
     stride = bands | 1  # With an odd stride, the rows start in different banks of the memory.
     num_words = visible.shape[-1]
     is_packed = exp_avg_sq.dtype == jnp.uint16  # Both moments are in this array.
-    has_m, has_row_v = is_packed or exp_avg.size > 0, exp_avg_sq.size != shN.size
+    has_row_v = exp_avg_sq.size != shN.size  # There are no first moments then.
     # The mean squared gradient of a row then needs the products of all pairs of its cameras.
     has_pairs = has_row_v and num_cameras > 1
     _check_i32_offsets(color_grads.size, shN.size)
 
-    state = [shN, exp_avg, exp_avg_sq] if exp_avg.size > 0 else [shN, exp_avg_sq]
+    state = [x for x in (shN, exp_avg, exp_avg_sq) if x.size > 0]
     num_state = len(state)
     num_arrays = num_state - has_row_v  # Those with a number for each coefficient.
     words_per_group = sum(x.dtype.itemsize for x in state[:num_arrays])
@@ -109,7 +109,7 @@ def merged_sh_adam_pallas(
         def body(ctx, means_r, colors_r, words_r, floats_r, ints_r, *writable):
             del ctx
             *state_r, shared_r = writable
-            kinds = [ir.MemRefType(ref.type).element_type for ref in state_r]
+            kind = ir.MemRefType(state_r[0].type).element_type
             index = ir.IndexType.get()
             i32, f32 = ir.IntegerType.get_signless(32), ir.F32Type.get()
 
@@ -369,17 +369,15 @@ def merged_sh_adam_pallas(
                     results = []
                     for i, g in enumerate(grads):
                         old = flat[i * size : (i + 1) * size]
-                        m, new = g, []
-                        if has_m:
-                            m = math_d.fma(rest_b1, g, arith.mulf(b1_c, old[1]))
-                            new.append(m)
                         if has_row_v:
-                            scale = _ptx_ld_shared_f32(add(scales_at[i], step_at))
+                            m, scale = g, _ptx_ld_shared_f32(add(scales_at[i], step_at))
+                            moments = []
                         else:
-                            v = updated_v(old[-1], arith.mulf(g, g))
+                            m = math_d.fma(rest_b1, g, arith.mulf(b1_c, old[1]))
+                            v = updated_v(old[2], arith.mulf(g, g))
                             scale = scale_of(rate, v)
-                            new.append(v)
-                        new.insert(0, math_d.fma(arith.negf(scale), m, old[0]))
+                            moments = [m, v]
+                        new = [math_d.fma(arith.negf(scale), m, old[0]), *moments]
                         is_seen = is_("ne", arith.andi(steps[i], lowest), zero)
                         results += [
                             arith.select(is_seen, x, y) for x, y in zip(new, old, strict=True)
@@ -408,29 +406,23 @@ def merged_sh_adam_pallas(
                     scales_at.append(address(add(e_row, rates_at)))
                     bits = [_bits_of(x, i) for x in words]
                     old.append(bits)
-                    value = [_from_bits(bits[0], kinds[0])]
+                    moments = [arith.bitcast(f32, x) for x in bits[1:]]
                     if is_packed:
-                        value += _unpacked_moments(bits[1])
-                    else:
-                        value += [_from_bits(bits[j], kinds[j]) for j in range(1, num_arrays)]
-                    values.append(value)
+                        moments = _unpacked_moments(bits[1])
+                    values.append([_from_bits(bits[0], kind), *moments])
 
                 if_seen = scf.IfOp(is_("ne", arith.ori(steps[0], steps[3]), zero))
                 with ir.InsertionPoint(if_seen.then_block):
                     values = updated(steps, values, bases_at, grads_at, scales_at)
                     new = []
-                    for i, value in enumerate(values):
+                    for i, (p, *moments) in enumerate(values):
+                        # Rounding to the nearest value would undo small updates.
                         random = _random_bits(add(add(mul(first_row, width), e), i), seed)
-                        # Rounding to the nearest value would undo small updates, such as the decay
-                        # of the second moments. The first moments change more.
-                        bits = [_to_bits(value[0], kinds[0], random)]
+                        bits = [_to_bits(p, kind, random)]
                         if is_packed:
-                            bits.append(_packed_moments(*value[1:], random))
+                            bits.append(_packed_moments(*moments, random))
                         else:
-                            for j in range(1, num_arrays):
-                                bits.append(
-                                    _to_bits(value[j], kinds[j], random if j == 2 else None)
-                                )
+                            bits += [arith.bitcast(i32, x) for x in moments]
                         is_new = is_("ne", steps[i], zero)
                         new.append(
                             [arith.select(is_new, x, y) for x, y in zip(bits, old[i], strict=True)]
@@ -493,5 +485,5 @@ def merged_sh_adam_pallas(
         jnp.concatenate([x.astype(jnp.float32) for x in floats]),
         jnp.concatenate([x.astype(jnp.int32) for x in ints]),
     )
-    new_state = [x.reshape(old.shape) for x, old in zip(outputs, state, strict=True)]
-    return new_state[0], new_state[1] if exp_avg.size > 0 else exp_avg, new_state[-1]
+    new_shN, *new_m, new_v = (x.reshape(old.shape) for x, old in zip(outputs, state, strict=True))
+    return new_shN, new_m[0] if new_m else exp_avg, new_v

@@ -34,6 +34,7 @@ Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians,
 
 ### Removed
 - The packed layout (`packed=True`) of the projected Gaussians. In all measurements, it was slower than the dense layout or equally fast, and it did not need less memory.
+- The value `bfloat16_row` of `--shN-moment-dtype`. `--storage compact` takes less memory and is closer to Adam, and `--shn-active-ratio` needs `--storage rmsprop_row`. Checkpoints with it can still be loaded.
 - The wrappers with the interface of the Inria code, `splatax.distributed` (`jax.lax` has the same collectives), `splatax.trace`, and `splatax.cuda`. The kernels of the back ends are private, and `splatax.ops` runs those of the selected one.
 
 ### Performance

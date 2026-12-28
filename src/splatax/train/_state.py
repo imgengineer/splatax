@@ -359,7 +359,6 @@ def stored_shapes(params: Gaussians, storage: Storage) -> tuple[Gaussians, Gauss
     others: MomentStorage = "float32" if storage == "float32" else "bfloat16"
     of_shN: dict[Storage, MomentStorage] = {
         "compact": "packed",
-        "compact_row": "bfloat16_row",
         "rmsprop_row": "rmsprop_row",
     }
     specs = {}

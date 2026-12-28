@@ -123,8 +123,7 @@
 
 * ``compact`` *（默认，292 字节）*：``shN`` 的 45 个系数存为 float16，每个系数的两个动量合用 16 位；其余 14 个参数存为 float32，动量存为 bfloat16。
 * ``float32`` *（708 字节）*：不做任何舍入，画质相同。
-* ``compact_row`` *（296 字节）*：``shN`` 的一阶矩存为 bfloat16，二阶矩每个高斯只有 1 个 float32，供下文的 ``--shn-active-ratio`` 使用；不用该选项时应选 ``compact``。使用 ``default`` 策略时，Mip-NeRF 360 上的画质相同；使用 ``mcmc_1m`` 时，三个场景的 SSIM 低 0.0005 至 0.001。
-* ``rmsprop_row`` *（206 字节）*：在 ``compact_row`` 的基础上去掉 ``shN`` 的一阶矩，适合显存紧张或高斯数量固定的大型训练（如 ``mcmc_3m``）。在 ``default`` 策略的室内高光场景上，平均 PSNR 约低 0.1 dB。
+* ``rmsprop_row`` *（206 字节）*：在 ``compact`` 的基础上，``shN`` 每个高斯只有 1 个 float32 二阶矩，没有一阶矩。适合显存紧张或高斯数量固定的大型训练（如 ``mcmc_3m``），下文的 ``--shn-active-ratio`` 也需要它。在 ``default`` 策略的室内高光场景上，平均 PSNR 约低 0.1 dB。
 
 两个动量合用的 16 位中，10 位给二阶矩（每两倍之间分 16 级），6 位给一阶矩与二阶矩平方根的比值，也就是 Adam 每一步的步长。
 
@@ -135,7 +134,7 @@
 
 以下算法层面的优化默认关闭，不影响默认的画质与高斯数量。它们是 ``splatax-train`` 与 ``examples/benchmarks/eval_m360.py`` 的选项，也是 :class:`splatax.train.TrainConfig` 与 :class:`splatax.densify.DefaultStrategy` 的字段：
 
-* **按二阶矩跳过低敏感度的 ``shN``**：``--shn-active-ratio``\ （默认 ``1.0``，范围 ``(0, 1]``）、``--shn-active-start-iter``\ （默认 ``15000``）、``--shn-active-update-every``\ （默认 ``500``）。小于 ``1.0`` 时需搭配 ``--storage compact_row`` 或 ``rmsprop_row``。它利用每个高斯的标量二阶矩 ``v_row``，对低敏感度的漫反射高斯跳过高阶 SH 的读取与更新，但仍更新 ``v_row``，使后来变得有光泽的高斯能够恢复。评估与 ``state.gaussians`` 和训练时一样，把被跳过的行置零。仅 Pallas 后端支持该选项，其他后端会给出警告，并训练全部高斯的 ``shN``。
+* **按二阶矩跳过低敏感度的 ``shN``**：``--shn-active-ratio``\ （默认 ``1.0``，范围 ``(0, 1]``）、``--shn-active-start-iter``\ （默认 ``15000``）、``--shn-active-update-every``\ （默认 ``500``）。小于 ``1.0`` 时需搭配 ``--storage rmsprop_row``。它利用每个高斯的标量二阶矩 ``v_row``，对低敏感度的漫反射高斯跳过高阶 SH 的读取与更新，但仍更新 ``v_row``，使后来变得有光泽的高斯能够恢复。评估与 ``state.gaussians`` 和训练时一样，把被跳过的行置零。仅 Pallas 后端支持该选项，其他后端会给出警告，并训练全部高斯的 ``shN``。
 * **按重要性抽样瓦片做反向传播**：``--tile-bwd-keep-ratio``\ （默认 ``1.0``，范围 ``(0, 1]``）、``--tile-bwd-start-iter``\ （默认 ``0``）、``--tile-bwd-stop-iter``\ （默认不停止，例如设为 ``28000`` 可留出末尾的全图微调阶段）。按梯度的 L2 范数保留 16×16 瓦片（3DGS/2DGS 反向传播始终会精确地跳过梯度为零的部分）。使用 ``default`` 策略时，在致密化结束（第 ``15000`` 步）之后再开始，可避免高斯数量变化。
 * **离散的多分辨率调度**：``--resolution-schedule``\ （默认为空，格式为 ``until_step:factor,...``，如 ``4000:4,10000:2``）。对目标图像做盒式下采样，并同步缩放相机内参（以及稀疏深度点的坐标）。
 * **限制高斯数量与致密化之后的剪枝**：``--grow-budget-max``\ （``DefaultStrategy`` 高斯数量的二次增长上限，按 ``grad2d / count`` 取前 k 个）、``--post-prune-every``\ （默认 ``0``，即关闭）、``--post-prune-stop-iter``\ （默认 ``0``；启用剪枝时必须大于 ``0``，通常设为 ``24000``）与 ``--post-prune-opa``\ （默认 ``0.015``）。需要 ``--strategy default``。

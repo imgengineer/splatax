@@ -156,9 +156,8 @@ def main(argv: list[str] | None = None) -> None:
         default="compact",
         help=(
             "Types of the parameters and Adam moments between two steps: compact (higher-order SH "
-            "as float16 with both moments in 16 bits, other moments as bfloat16), float32, "
-            "compact_row (one second moment of the higher-order SH per Gaussian), or rmsprop_row "
-            "(no first moments of them in addition) "
+            "as float16 with both moments in 16 bits, other moments as bfloat16), float32, or "
+            "rmsprop_row (for the higher-order SH only one second moment per Gaussian) "
             "(default: compact)."
         ),
     )
@@ -178,7 +177,7 @@ def main(argv: list[str] | None = None) -> None:
         default=1.0,
         help=(
             "Fraction of Gaussians keeping active higher-order SH via v_row Fisher gating "
-            "in (0, 1]; requires --storage compact_row or rmsprop_row when < 1.0 (default: 1.0)."
+            "in (0, 1]; requires --storage rmsprop_row when < 1.0 (default: 1.0)."
         ),
     )
     parser.add_argument(
