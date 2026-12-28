@@ -323,15 +323,15 @@ def _unpack_vis_words(words: jax.Array, n_rows: int) -> jax.Array:
 @pytest.mark.pallas
 @pytest.mark.usefixtures("tight_capacities")
 def test_trainer_visible_only_projection_2dgs(monkeypatch):
-    """2DGS: poison the culled rows of the projection and SH outputs and of the projection
-    gradients; the compact trainer path must not read them."""
+    """2DGS: poison the culled rows of the projection and SH outputs and of the gradients; the
+    compact trainer path must not read them."""
     from splatax._src.pallas import _mgpu, _sh_colors, isect, projection_2dgs, rasterize_2dgs
 
     orig_fwd = projection_2dgs._proj_2dgs_fwd_pallas
     orig_bwd = projection_2dgs._proj_2dgs_bwd_pallas
     orig_sh = _sh_colors.sh_colors_pallas
     orig_pack = rasterize_2dgs._pack_aos_2dgs_pallas
-    orig_raster_bwd = rasterize_2dgs._backward_2dgs_pallas
+    orig_raster_bwd = rasterize_2dgs._backward_2dgs_pallas_fused
     calls = []
 
     def poison(x, vis):
@@ -363,8 +363,10 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         result = orig_bwd(*args, **kwargs)
         if kwargs.get("adam") is not None:
             calls.append("adam")
-            vis = _unpack_vis_words(kwargs["vis_words_1d"], int(result[0].size) // 3)
-            return poison(result[0], vis), *result[1:]
+            if not kwargs["needs_screen_grad"]:
+                return result
+            *state, screen = result
+            return *state, poison(screen, _unpack_vis_words(kwargs["vis_words_1d"], kwargs["N"]))
         gm, gq, gs, gvm = result
         if not kwargs.get("visible_only"):
             return gm, gq, gs, gvm
@@ -385,11 +387,14 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         return orig_pack(*args, **kwargs)
 
     def raster_bwd(*args, **kwargs):
-        if kwargs.get("zero_words"):
-            calls.append("zero_words")
+        grads = orig_raster_bwd(*args, **kwargs)
         if kwargs.get("mask_sh_grad"):
             calls.append("mask")
-        return orig_raster_bwd(*args, **kwargs)
+        if not kwargs.get("zero_words"):
+            return grads
+        calls.append("zero_words")
+        vis = _unpack_vis_words(kwargs["zero_radii_1d"], kwargs["m_count"])
+        return grads._replace(rows=poison(grads.rows, vis), colors=poison(grads.colors, vis))
 
     def run(**settings):
         config = TrainConfig(method="2dgs", bucket_min_size=65_536, **settings)
@@ -400,13 +405,14 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         monkeypatch.setattr(projection_2dgs, "_proj_2dgs_bwd_pallas", bwd)
         monkeypatch.setattr(_sh_colors, "sh_colors_pallas", sh_fwd)
         monkeypatch.setattr(rasterize_2dgs, "_pack_aos_2dgs_pallas", pack)
-        monkeypatch.setattr(rasterize_2dgs, "_backward_2dgs_pallas", raster_bwd)
+        monkeypatch.setattr(rasterize_2dgs, "_backward_2dgs_pallas_fused", raster_bwd)
         geometry = dict(normal_loss_weight=0.05, dist_loss_weight=0.01)
         sizes = dict(strategy=DefaultStrategy(refine_scale2d_stop_iter=100))
         cases = [
             dict(),
             geometry,
             dict(strategy=MCMCStrategy(), **geometry),
+            dict(strategy=DefaultStrategy(absgrad=True), **geometry),
             dict(scale_reg=0.01),
             sizes,
         ]

@@ -106,3 +106,52 @@ def _mlir_adam_vec4(
         _store_v4_f32(m, m_ref, index)
         _store_v4_f32(v, v_ref, index, seed)
         scf.yield_([])
+
+
+def _mlir_update_gaussian(
+    refs: dict[str, tuple[ir.Value, ir.Value, ir.Value]],
+    row: ir.Value,
+    grads: tuple[ir.Value, ...],
+    is_visible: ir.Value,
+    lrs_ref: ir.Value,
+    *coeffs: ir.Value,
+    seed: ir.Value,
+    scale_reg: ir.Value | None,
+) -> None:
+    """Update the quaternion, position, and logarithmic scales of a Gaussian if it is visible.
+
+    ``refs`` holds the parameters and both moments of ``quats``, ``means``, and ``scales``, and
+    ``grads`` the gradients of the quaternion (4), the scales (3), and the position (3). With
+    ``scale_reg``, it is the gradient of the regularization, which the invisible Gaussians have as
+    well, and the gradients of the scales are those of their exponentials.
+    """
+    index, i64 = ir.IndexType.get(), ir.IntegerType.get_signless(64)
+    four = arith.muli(arith.extsi(i64, row), arith.constant(i64, 4))
+    first = arith.muli(arith.index_cast(index, row), arith.constant(index, 3))
+    at = [arith.addi(first, arith.constant(index, i)) for i in range(3)]
+
+    def load(name: str) -> list[list[ir.Value]]:
+        return [[_load_as_f32(ref, i) for ref in refs[name]] for i in at]
+
+    def update(name: str, old: list[list[ir.Value]], lr: ir.Value) -> None:
+        gradient = grads[4:7] if name == "scales" else grads[7:]
+        for i, (p, m, v), g in zip(at, old, gradient, strict=True):
+            if name == "scales" and scale_reg is not None:
+                g = arith.mulf(arith.addf(g, scale_reg), math_d.exp(p))
+            _mlir_adam_elem(*refs[name], i, g, lr, *coeffs, seed=seed, p=p, moments=(m, v))
+
+    lr_m, lr_s, lr_q = (memref_d.load(lrs_ref, [arith.constant(index, i)]) for i in range(3))
+    # Even without a gradient, the moments can move a visible Gaussian. All old values are loaded
+    # before the first of them is needed.
+    if_visible = scf.IfOp(is_visible)
+    with ir.InsertionPoint(if_visible.then_block):
+        old_q = [_load_v4_as_f32(ref, four) for ref in refs["quats"]]
+        old_m = load("means")
+        old_s = load("scales") if scale_reg is None else None
+        _mlir_adam_vec4(*refs["quats"], four, grads[:4], lr_q, *coeffs, seed=seed, old=old_q)
+        update("means", old_m, lr_m)
+        if old_s is not None:
+            update("scales", old_s, lr_s)
+        scf.yield_([])
+    if scale_reg is not None:
+        update("scales", load("scales"), lr_s)

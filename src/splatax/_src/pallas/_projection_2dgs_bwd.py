@@ -23,6 +23,7 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
+from ._adam_common import _mlir_update_gaussian
 from ._mgpu import mgpu_call, mgpu_program_id, mgpu_zero_buffers
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
 from ._ptx import (
@@ -32,9 +33,12 @@ from ._ptx import (
     _ptx_ld_global_v4_f32,
     _ptx_rcp_rn,
     _ptx_rsqrt_approx,
+    _ptx_st_global_v2_f32,
     _ptx_st_global_v4_f32,
     _shfl_bfly,
 )
+from ._rasterize_2dgs_aux import _mlir_reference_point
+from ._rasterize_2dgs_fused_bwd import gradient_row
 
 
 def _proj_2dgs_bwd_pallas(
@@ -60,8 +64,10 @@ def _proj_2dgs_bwd_pallas(
     vis_words_1d: Array | None = None,
     visible_only: bool = False,
     fuse_activations: bool = False,
-    adam: tuple[tuple[Array, Array, Array, Array], Array, Array, Array, float, float, float]
-    | None = None,
+    adam: tuple[tuple[Array, ...], Array, Array, Array, float, float, float] | None = None,
+    grad_rows: Array | None = None,
+    size: tuple[int, int] = (0, 0),
+    needs_screen_grad: bool = False,
     scale_reg: float = 0.0,
 ):
     """2DGS projection pullback to means, quaternions, scales (and optionally the viewmats).
@@ -70,8 +76,11 @@ def _proj_2dgs_bwd_pallas(
     ``visible_only`` (one camera) leaves the gradients of culled rows unwritten, for a consumer
     that reads only visible rows.
     With ``adam = (moments, lrs, n_active, rounding_seed, b1, b2, eps)`` (one camera,
-    ``visible_only``, ``fuse_activations``), updates ``quats`` and ``scales`` and their moments in
-    place instead of writing ``gq`` and ``gs``.
+    ``visible_only``, ``fuse_activations``), it updates the quaternions, scales, and means and their
+    moments (first and second ones of each) in place instead of writing gradients. ``grad_rows``,
+    those of ``SurfelGradients`` for an image with the width and height ``size``, then replace the
+    four cotangents. With ``needs_screen_grad``, the last output has the gradients of the positions
+    on the screen, as ``_from_gradient_rows``.
     """
     bn_count = max(B * N, 1)
     bc_count = max(B * C, 1)
@@ -92,33 +101,21 @@ def _proj_2dgs_bwd_pallas(
     ]
     if compute_cam_grad:
         out_specs.append(("gvm", bc_count * 16))
-    alias_gm_vnor = bool(fuse_adam and has_nor_grad and int(v_nor_f.size) == bn_count * 3)
     if adam is not None:
         assert B == 1 and single_cam and visible_only and fuse_activations and not compute_cam_grad
+        assert grad_rows is not None
         moments, lrs, n_active, rounding_seed, b1, b2, eps = adam
-        moment_types = dict(zip(("mq", "vq", "ms", "vs"), (x.dtype for x in moments), strict=True))
-        out_specs.extend(
-            (name, int(x.size)) for name, x in zip(("mq", "vq", "ms", "vs"), moments, strict=True)
-        )
-        # One thread owns each row. Read aliased parameters/v_nor only via the RW refs.
-        if alias_gm_vnor:
-            state_inputs: tuple[Array, ...] = (
-                v_nor_f,
-                q_f,
-                s_f,
-                *(x.reshape(-1) for x in moments),
-            )
-            alias_indices = list(range(len(out_specs)))
-            v_nor_f = jnp.zeros((1,), dtype=jnp.float32)
-        else:
-            state_inputs = (
-                q_f,
-                s_f,
-                *(x.reshape(-1) for x in moments),
-            )
-            alias_indices = list(range(1, len(out_specs)))
-        q_f = s_f = jnp.zeros((1,), dtype=jnp.float32)
-        adam_inputs: tuple[Array, ...] = (lrs, n_active, rounding_seed)
+        names = ("mq", "vq", "ms", "vs", "mm", "vm")
+        moment_types = dict(zip(names, (x.dtype for x in moments), strict=True))
+        out_specs.extend((name, int(x.size)) for name, x in zip(names, moments, strict=True))
+        # One thread owns each row. The new values take the place of the old ones, which are only
+        # read via the RW refs.
+        state_inputs: tuple[Array, ...] = (m_f, q_f, s_f, *(x.reshape(-1) for x in moments))
+        alias_indices = list(range(len(out_specs)))
+        m_f = q_f = s_f = jnp.zeros((1,), dtype=jnp.float32)
+        if needs_screen_grad:
+            out_specs.append(("screen", bn_count * 2))
+        adam_inputs: tuple[Array, ...] = (lrs, n_active, rounding_seed, grad_rows)
     else:
         adam_inputs = ()
         # All blocks of a camera add to its gvm, and all cameras to the rows of the other outputs.
@@ -186,10 +183,8 @@ def _proj_2dgs_bwd_pallas(
             gm_ir, gq_ir, gs_ir = out_map["gm"], out_map["gq"], out_map["gs"]
             gvm_ir = out_map.get("gvm")
             if fuse_adam:
-                lr_ir, active_ir, seed_ir = adam_refs
-                q_ir, s_ir = gq_ir, gs_ir
-                if alias_gm_vnor:
-                    vnor_ir = gm_ir
+                lr_ir, active_ir, seed_ir, rows_ir = adam_refs
+                m_ir, q_ir, s_ir = gm_ir, gq_ir, gs_ir
             scam_ir = ir_args[n_ro + n_out] if compute_cam_grad else None
             bc_blk = _extract_splat(ir_args[-2])
             nb_blk = _extract_splat(ir_args[-1])
@@ -279,7 +274,18 @@ def _proj_2dgs_bwd_pallas(
             cot2_tys = [i1] + [f32] * 15
             if_c2 = scf.IfOp(act_v, cot2_tys, has_else=True)
             with ir.InsertionPoint(if_c2.then_block):
-                if has_rt_grad:
+                if fuse_adam:
+                    n_row = gradient_row(has_nor_grad)
+                    row_c = arith.muli(arith.extsi(i64, n_i32), arith.constant(i64, n_row))
+                    row = [
+                        x
+                        for j in range(0, n_row, 4)
+                        for x in _ptx_ld_global_v4_f32(
+                            rows_ir, arith.addi(row_c, arith.constant(i64, j))
+                        )
+                    ]
+                    vMs_c = row[:9]
+                elif has_rt_grad:
                     rb_c = arith.index_cast(idx_ty, arith.muli(idx_i32, c9_i32))
                     vMs_c = [
                         memref_d.load(
@@ -290,13 +296,20 @@ def _proj_2dgs_bwd_pallas(
                     ]
                 else:
                     vMs_c = [c0_f] * 9
-                if has_m2d_grad:
+                if fuse_adam:
+                    vmx_c, vmy_c = row[9:11]
+                elif has_m2d_grad:
                     i2_c = arith.shli(arith.extsi(i64, idx_i32), arith.constant(i64, 1))
                     vmx_c, vmy_c = _ptx_ld_global_v2_f32(vm2d_ir, i2_c)
                 else:
                     vmx_c = vmy_c = c0_f
-                vdep_c = memref_d.load(vdep_ir, [idx_v]) if has_dep_grad else c0_f
-                if has_nor_grad:
+                if not has_dep_grad:
+                    vdep_c = c0_f
+                else:
+                    vdep_c = row[11] if fuse_adam else memref_d.load(vdep_ir, [idx_v])
+                if fuse_adam and has_nor_grad:
+                    vn0_c, vn1_c, vn2_c = row[12:15]
+                elif has_nor_grad:
                     i3_c = arith.index_cast(idx_ty, arith.muli(idx_i32, c3_i32))
                     vn0_c = memref_d.load(vnor_ir, [i3_c])
                     vn1_c = memref_d.load(vnor_ir, [arith.addi(i3_c, c1_idx)])
@@ -325,7 +338,7 @@ def _proj_2dgs_bwd_pallas(
             vM00, vM01, vM02, vM10, vM11, vM12, vM20, vM21, vM22 = c2_res[1:10]
             vmx, vmy, vdep_in, vn0_in, vn1_in, vn2_in = c2_res[10:16]
 
-            act_tys = [f32] * 12 if compute_cam_grad else ([f32] * 7 if fuse_adam else [])
+            act_tys = [f32] * 12 if compute_cam_grad else ([f32] * 10 if fuse_adam else [])
             if_act = scf.IfOp(act_v, act_tys, has_else=(single_cam or compute_cam_grad))
             with ir.InsertionPoint(if_act.then_block):
                 vb_i32 = arith.shli(bc_v, c4_i32)
@@ -415,6 +428,39 @@ def _proj_2dgs_bwd_pallas(
                     )
                     for a, b, c in ((M00, M01, M02), (M10, M11, M12))
                 )
+                if fuse_adam:
+                    # The derivatives of the cofactors, see ``_from_gradient_rows``
+                    m2 = (M20, M21, M22)
+                    point = _mlir_reference_point(mean_x, mean_y, *size)
+                    a, b = (
+                        [math_d.fma(p, x, arith.negf(y)) for x, y in zip(m2, other, strict=True)]
+                        for p, other in zip(point, ((M00, M01, M02), (M10, M11, M12)), strict=True)
+                    )
+                    g0, g1 = (vM00, vM01, vM02), (vM10, vM11, vM12)
+                    g2 = (vM20, vM21, vM22)
+
+                    def _cross(p, q, s=(c0_f, c0_f, c0_f)):
+                        """``p x q + s``"""
+                        return [
+                            math_d.fma(p[i], q[j], math_d.fma(arith.negf(p[j]), q[i], s[k]))
+                            for k, (i, j) in enumerate(((1, 2), (2, 0), (0, 1)))
+                        ]
+
+                    g_a = _cross(b, g0, _cross(m2, g2))
+                    g_b = _cross(g0, a, _cross(m2, g1))
+                    vM00, vM01, vM02 = (arith.negf(x) for x in g_a)
+                    vM10, vM11, vM12 = (arith.negf(x) for x in g_b)
+                    vM20, vM21, vM22 = (
+                        math_d.fma(point[0], x, math_d.fma(point[1], y, z))
+                        for x, y, z in zip(g_a, g_b, _cross(g1, b, _cross(g2, a)), strict=True)
+                    )
+                    if needs_screen_grad:
+                        _ptx_st_global_v2_f32(
+                            arith.mulf(vM02, M22),
+                            arith.mulf(vM12, M22),
+                            out_map["screen"],
+                            arith.shli(arith.extsi(i64, n_i32), arith.constant(i64, 1)),
+                        )
                 ninv_d = arith.negf(inv_d)
                 vmx_id = arith.mulf(vmx, inv_d)
                 vmy_id = arith.mulf(vmy, inv_d)
@@ -554,16 +600,15 @@ def _proj_2dgs_bwd_pallas(
                 gqy = arith.mulf(math_d.fma(q_dot, y, vy_q), q_inv)
                 gqz = arith.mulf(math_d.fma(q_dot, z, vz_q), q_inv)
 
-                if single_cam:
+                if single_cam and not fuse_adam:
                     memref_d.store(gmx, gm_ir, [bn3])
                     memref_d.store(gmy, gm_ir, [arith.addi(bn3, c1_idx)])
                     memref_d.store(gmz, gm_ir, [arith.addi(bn3, c2_idx)])
-                    if not fuse_adam:
-                        _ptx_st_global_v4_f32(gqw, gqx, gqy, gqz, gq_ir, q_off_i64)
-                        memref_d.store(gsx, gs_ir, [bn3])
-                        memref_d.store(gsy, gs_ir, [arith.addi(bn3, c1_idx)])
-                        memref_d.store(c0_f, gs_ir, [arith.addi(bn3, c2_idx)])
-                else:
+                    _ptx_st_global_v4_f32(gqw, gqx, gqy, gqz, gq_ir, q_off_i64)
+                    memref_d.store(gsx, gs_ir, [bn3])
+                    memref_d.store(gsy, gs_ir, [arith.addi(bn3, c1_idx)])
+                    memref_d.store(c0_f, gs_ir, [arith.addi(bn3, c2_idx)])
+                elif not single_cam:
                     bn4_i32 = arith.shli(bn_i32, arith.constant(i32, 2))
                     _emit_atomic_add_elem(gm_ir, bn3_i32, gmx, True)
                     _emit_atomic_add_elem(gm_ir, arith.addi(bn3_i32, c1_i32), gmy, True)
@@ -608,35 +653,26 @@ def _proj_2dgs_bwd_pallas(
                     scf.yield_(vr_vals)
                 elif fuse_adam:
                     if scale_reg == 0.0:
-                        # Pass dL/d(log_s) directly so _emit_scales_adam skips exp(log_s).
-                        scf.yield_(
-                            [
-                                gqw,
-                                gqx,
-                                gqy,
-                                gqz,
-                                arith.mulf(gsx, sx),
-                                arith.mulf(gsy, sy),
-                                c0_f,
-                            ]
-                        )
-                    else:
-                        scf.yield_([gqw, gqx, gqy, gqz, gsx, gsy, c0_f])
+                        gsx, gsy = arith.mulf(gsx, sx), arith.mulf(gsy, sy)  # of the logarithms
+                    scf.yield_([gqw, gqx, gqy, gqz, gsx, gsy, c0_f, gmx, gmy, gmz])
                 else:
                     scf.yield_([])
 
             if single_cam or compute_cam_grad:
                 with ir.InsertionPoint(if_act.else_block):
-                    if single_cam:
+                    if single_cam and (needs_screen_grad or not fuse_adam):
                         # Visible rows without cotangents still need zeros: SelectiveAdam can
                         # update them from historical moments.
                         if_zst = scf.IfOp(vis_row if visible_only else in_b)
                         with ir.InsertionPoint(if_zst.then_block):
-                            bn3_z = arith.index_cast(idx_ty, arith.muli(bn_i32, c3_i32))
-                            memref_d.store(c0_f, gm_ir, [bn3_z])
-                            memref_d.store(c0_f, gm_ir, [arith.addi(bn3_z, c1_idx)])
-                            memref_d.store(c0_f, gm_ir, [arith.addi(bn3_z, c2_idx)])
-                            if not fuse_adam:
+                            if fuse_adam:
+                                at_z = arith.shli(arith.extsi(i64, n_i32), arith.constant(i64, 1))
+                                _ptx_st_global_v2_f32(c0_f, c0_f, out_map["screen"], at_z)
+                            else:
+                                bn3_z = arith.index_cast(idx_ty, arith.muli(bn_i32, c3_i32))
+                                memref_d.store(c0_f, gm_ir, [bn3_z])
+                                memref_d.store(c0_f, gm_ir, [arith.addi(bn3_z, c1_idx)])
+                                memref_d.store(c0_f, gm_ir, [arith.addi(bn3_z, c2_idx)])
                                 q_z_i64 = arith.shli(
                                     arith.extsi(i64, bn_i32), arith.constant(i64, 2)
                                 )
@@ -648,63 +684,23 @@ def _proj_2dgs_bwd_pallas(
                     scf.yield_([c0_f] * len(act_tys))
 
             if fuse_adam:
-                from ._adam_common import _mlir_adam_elem, _mlir_adam_vec4
-
-                coeffs = tuple(arith.constant(f32, x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps))
-                grads = tuple(if_act.results)
-
-                def _emit_scales_adam() -> None:
-                    lr_s = memref_d.load(lr_ir, [c1_idx])
-                    bn3_a = arith.index_cast(idx_ty, arith.muli(bn_i32, c3_i32))
-                    for i, g in enumerate(grads[4:]):
-                        idx_s = bn3_a if i == 0 else arith.addi(bn3_a, arith.constant(idx_ty, i))
-                        if s_reg_c is not None:
-                            log_s = memref_d.load(s_ir, [idx_s])
-                            gv_s = arith.mulf(arith.addf(g, s_reg_c), math_d.exp(log_s))
-                            _mlir_adam_elem(
-                                s_ir,
-                                out_map["ms"],
-                                out_map["vs"],
-                                idx_s,
-                                gv_s,
-                                lr_s,
-                                *coeffs,
-                                seed=seed,
-                                p=log_s,
-                            )
-                        else:
-                            _mlir_adam_elem(
-                                s_ir,
-                                out_map["ms"],
-                                out_map["vs"],
-                                idx_s,
-                                g,
-                                lr_s,
-                                *coeffs,
-                                seed=seed,
-                            )
-
-                if_uq = scf.IfOp(vis_row)
-                with ir.InsertionPoint(if_uq.then_block):
-                    q_a_i64 = arith.shli(arith.extsi(i64, bn_i32), arith.constant(i64, 2))
-                    _mlir_adam_vec4(
-                        q_ir,
-                        out_map["mq"],
-                        out_map["vq"],
-                        q_a_i64,
-                        grads[:4],
-                        memref_d.load(lr_ir, [c2_idx]),
-                        *coeffs,
+                if_row = scf.IfOp(in_b)
+                with ir.InsertionPoint(if_row.then_block):
+                    _mlir_update_gaussian(
+                        {
+                            "quats": (q_ir, out_map["mq"], out_map["vq"]),
+                            "scales": (s_ir, out_map["ms"], out_map["vs"]),
+                            "means": (m_ir, out_map["mm"], out_map["vm"]),
+                        },
+                        n_i32,
+                        tuple(if_act.results),
+                        vis_row,
+                        lr_ir,
+                        *(arith.constant(f32, x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps)),
                         seed=seed,
+                        scale_reg=s_reg_c,
                     )
-                    if scale_reg == 0.0:
-                        _emit_scales_adam()
                     scf.yield_([])
-                if scale_reg > 0.0:
-                    if_us = scf.IfOp(in_b)
-                    with ir.InsertionPoint(if_us.then_block):
-                        _emit_scales_adam()
-                        scf.yield_([])
 
             if compute_cam_grad:
                 assert scam_ir is not None and gvm_ir is not None

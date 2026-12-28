@@ -81,7 +81,7 @@ class Projected2D(NamedTuple):
     tail_unfilled: bool
     pallas: bool
     vis_words: Array | None
-    is_projection_carried: bool
+    grad_rows: Array | None
     mask_sh_grad: bool
     pack_sh3: tuple[Array, Array, Array, Array] | None
     rows: Array | None
@@ -164,13 +164,14 @@ def project_2d(
         )
     # The projection kernel of such a step writes the rows of the rasterizer, and all other kernels
     # read the visibility words instead of the radii.
-    carriers = options.projection_carriers if visible_only and raw_activations else None
-    assert carriers is None or len(carriers) == 5
+    grad_rows = opacity_carrier = None
+    if options.projection_carriers is not None and visible_only and raw_activations:
+        grad_rows, opacity_carrier = options.projection_carriers
     vis_words = tile_words = tile_counts = ellipse_means = ellipse_conics = None
     rows = ellipses = None
     radii: Array | None
     if (
-        carriers is not None
+        opacity_carrier is not None
         and pack_sh3 is not None
         and tile_count_spec is not None
         and options.num_gaussians is not None
@@ -197,9 +198,10 @@ def project_2d(
             has_depth=has_depth,
         )
         radii = pack_sh3 = None
-        # The rasterizer reads the rows. Its other inputs only carry the gradients.
-        means2d, ray_transforms, proj_opacities, feature_depths, normals = carriers
-        features = options.color_carrier
+        # The rasterizer reads the rows. Its other inputs only have a shape, and these two gradients.
+        proj_opacities, features = opacity_carrier, options.color_carrier
+        means2d, normals = jnp.zeros((1, N, 2)), jnp.zeros((1, N, 3))
+        ray_transforms, feature_depths = jnp.zeros((1, N, 3, 3)), jnp.zeros((1, N))
     else:
         projected = project_2dgs(
             means,
@@ -234,18 +236,13 @@ def project_2d(
             *projected, ellipse_means, ellipse_conics = projected
         radii, means2d, depths, ray_transforms, normals = projected
 
-        if carriers is not None:
+        if opacity_carrier is not None:
             # End autodiff at the raster inputs. The trainer runs the projection pullback once,
             # with Adam state, outside the differentiated loss.
-            means2d = jax.lax.stop_gradient(means2d) + carriers[0]
-            ray_transforms = jax.lax.stop_gradient(ray_transforms) + carriers[1]
-            proj_opacities = jax.lax.stop_gradient(proj_opacities) + carriers[2]
-            depths = jax.lax.stop_gradient(depths)
-            if has_depth:
-                depths = depths + carriers[3]
-            normals = jax.lax.stop_gradient(normals)
-            if config.normals or has_depth:
-                normals = normals + carriers[4]
+            means2d, depths, ray_transforms, normals, proj_opacities = jax.lax.stop_gradient(
+                (means2d, depths, ray_transforms, normals, proj_opacities)
+            )
+            proj_opacities = proj_opacities + opacity_carrier
         feature_depths = depths
 
         visible = jnp.all(radii > 0, axis=-1) if coeffs is not None else None
@@ -326,7 +323,7 @@ def project_2d(
         tail_unfilled=tail_unfilled,
         pallas=backend == "pallas",
         vis_words=vis_words,
-        is_projection_carried=carriers is not None,
+        grad_rows=grad_rows,
         mask_sh_grad=mask_sh_grad,
         pack_sh3=pack_sh3,
         rows=rows,
@@ -395,6 +392,7 @@ def render_2d(
         _mask_sh_grad=p.mask_sh_grad,
         _pack_sh3=p.pack_sh3,
         _rows=p.rows,
+        _grad_rows=p.grad_rows,
     )
     if config.median_depth and N > 0:
         n_images = math.prod(image_shape)
@@ -456,7 +454,7 @@ def render_2d(
         distortion=distortion if config.distortion else None,
         median_depth=median if config.median_depth else None,
         sh_colors=features if options.color_carrier is not None and not p.mask_sh_grad else None,
-        projected=() if p.is_projection_carried else None,
+        projected=None if p.grad_rows is None else (),
         vis_words=p.vis_words,
         info=info,
     )

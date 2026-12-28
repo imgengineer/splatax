@@ -40,7 +40,6 @@ from ._ptx import (
     _ptx_ld_shared_i32,
     _ptx_ld_shared_v4_f32,
     _ptx_rcp_approx,
-    _ptx_st_shared_f32,
     _ptx_st_shared_v4_f32,
     _ptx_vote_any,
     _ptx_vote_ballot,
@@ -506,15 +505,13 @@ def _forward_2dgs_pallas_fused(
                                 sb_c = _smem_addr_u32(
                                     b_aos_f, arith.muli(slot_i32, arith.constant(i32, aos_stride))
                                 )
-                                m_vals = [
-                                    *_ptx_ld_shared_v4_f32(sb_c, 0),
-                                    *_ptx_ld_shared_v4_f32(sb_c, 16),
-                                    *_ptx_ld_shared_v4_f32(sb_c, 32)[:3],
-                                ]
-                                cofs = _mlir_compute_cofactors(*m_vals)
-                                _ptx_st_shared_v4_f32(cofs[0], cofs[1], cofs[2], cofs[3], sb_c, 0)
-                                _ptx_st_shared_v4_f32(cofs[4], cofs[5], cofs[6], cofs[7], sb_c, 16)
-                                _ptx_st_shared_f32(cofs[8], sb_c, 32)
+                                *m_vals, opacity = (
+                                    x for j in (0, 16, 32) for x in _ptx_ld_shared_v4_f32(sb_c, j)
+                                )
+                                cofs = _mlir_compute_cofactors(*m_vals, width=width, height=height)
+                                for j in (0, 4, 8):
+                                    four = (*cofs, opacity)[j : j + 4]
+                                    _ptx_st_shared_v4_f32(*four, sb_c, 4 * j)
                                 scf.yield_([])
                             scf.yield_([])
 
@@ -668,8 +665,8 @@ def _forward_2dgs_pallas_fused(
                                     )
                                     for j in range(11)
                                 ]
-                                cofs = _mlir_compute_cofactors(*m_vals)
-                                for j in range(9):
+                                cofs = _mlir_compute_cofactors(*m_vals, width=width, height=height)
+                                for j in range(11):
                                     memref_d.store(
                                         cofs[j],
                                         s_attr_ir,
@@ -914,9 +911,11 @@ def _forward_2dgs_pallas_fused(
                                     dx = arith.subf(mx, px_f)
                                     dy = arith.subf(my, py_f)
                                     neg_dy = arith.negf(dy)
-                                    zx = math_d.fma(dx, c10, math_d.fma(neg_dy, c20, c00))
-                                    zy = math_d.fma(dx, c11, math_d.fma(neg_dy, c21, c01))
-                                    zz = math_d.fma(dx, c12, math_d.fma(neg_dy, c22, c02))
+                                    # In this order, two pixels of a column share the inner sum in
+                                    # the backward kernel, which has to find the same pixels.
+                                    zx = math_d.fma(neg_dy, c20, math_d.fma(dx, c10, c00))
+                                    zy = math_d.fma(neg_dy, c21, math_d.fma(dx, c11, c01))
+                                    zz = math_d.fma(neg_dy, c22, math_d.fma(dx, c12, c02))
                                     if_zz = scf.IfOp(
                                         arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(zz), c_zz_eps),
                                         pix_state_tys,
@@ -928,7 +927,7 @@ def _forward_2dgs_pallas_fused(
                                         v = arith.mulf(zy, inv_zz)
                                         gw_3d = math_d.fma(u, u, arith.mulf(v, v))
                                         gw_2d = arith.mulf(
-                                            c_flt_inv2, math_d.fma(dx, dx, arith.mulf(dy, dy))
+                                            c_flt_inv2, math_d.fma(dy, dy, arith.mulf(dx, dx))
                                         )
                                         gw_min = arith.select(
                                             arith.cmpf(arith.CmpFPredicate.OLT, gw_3d, gw_2d),

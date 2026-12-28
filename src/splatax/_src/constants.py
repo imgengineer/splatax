@@ -33,6 +33,13 @@ SH_C4_3B: float = 2.007139630671868
 SH_C4_4A: float = 1.984313483298443
 SH_C4_4B: float = 1.006230589874905
 
+# The fast kernels for surfels compute the intersections relative to the 2D mean. That of a surfel
+# next to the plane of the camera can be 1e8 pixels away, where rounding errors would decide which
+# pixels it covers. The kernels then take the nearest point that is at most this many pixels outside
+# of the image. The low-pass filter around the mean, with a radius below 3 pixels, does not reach
+# the image from there either.
+REFERENCE_MARGIN_2DGS: float = 16.0
+
 # The ellipse around a surfel for the tile lists gets this part of its squared extents as additional
 # squared thickness. Otherwise, float32 cannot represent the conic of a surfel seen edge-on.
 ELLIPSE_PADDING_2DGS: float = 3e-5

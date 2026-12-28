@@ -24,7 +24,12 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
-from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, TRANSMITTANCE_THRESHOLD
+from ..constants import (
+    ALPHA_THRESHOLD,
+    FILTER_INV_SQUARE_2DGS,
+    REFERENCE_MARGIN_2DGS,
+    TRANSMITTANCE_THRESHOLD,
+)
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
 from ._ptx import (
@@ -55,6 +60,20 @@ _FWD_FUSED_SOA_CHUNK_2DGS: int = 64
 _BWD_CHUNK_2DGS: int = 32
 
 
+def _mlir_reference_point(
+    mx: ir.Value, my: ir.Value, width: int, height: int
+) -> tuple[ir.Value, ir.Value]:
+    """The 2D mean of a surfel, or the nearest point at most ``REFERENCE_MARGIN_2DGS`` outside."""
+    f32 = ir.F32Type.get()
+    lowest = arith.constant(f32, -REFERENCE_MARGIN_2DGS)
+
+    def clamped(x: ir.Value, size: int) -> ir.Value:
+        highest = arith.constant(f32, size + REFERENCE_MARGIN_2DGS)
+        return arith.minnumf(arith.maxnumf(x, lowest), highest)
+
+    return clamped(mx, width), clamped(my, height)
+
+
 def _mlir_compute_cofactors(
     m00: ir.Value,
     m01: ir.Value,
@@ -67,8 +86,17 @@ def _mlir_compute_cofactors(
     m22: ir.Value,
     mx: ir.Value,
     my: ir.Value,
+    *,
+    width: int,
+    height: int,
 ) -> tuple[ir.Value, ...]:
-    """Compute (mx, my)-centered 2DGS cofactors so z(px,py) = c0 + dx*c1 - dy*c2."""
+    """Compute 2DGS cofactors so z(px,py) = c0 + dx*c1 - dy*c2 with (dx,dy) = (mx-px,my-py).
+
+    Returns c0, c1, and c2 (3 numbers each), and the point (mx, my) that belongs to them, which is
+    that of :func:`_mlir_reference_point` for the given 2D mean. They take the place of the first 11
+    numbers of the row of a surfel.
+    """
+    mx, my = _mlir_reference_point(mx, my, width, height)
     hu0 = math_d.fma(mx, m20, arith.negf(m00))
     hu1 = math_d.fma(mx, m21, arith.negf(m01))
     hu2 = math_d.fma(mx, m22, arith.negf(m02))
@@ -85,6 +113,8 @@ def _mlir_compute_cofactors(
         math_d.fma(hu1, m22, arith.negf(arith.mulf(hu2, m21))),
         math_d.fma(hu2, m20, arith.negf(arith.mulf(hu0, m22))),
         math_d.fma(hu0, m21, arith.negf(arith.mulf(hu1, m20))),
+        mx,
+        my,
     )
 
 
@@ -112,8 +142,6 @@ def _mlir_2dgs_reaches_rect(
     cy: ir.Value,
     hx: float,
     hy: float,
-    *,
-    s2_hi: ir.Value | None = None,
 ) -> ir.Value:
     """Return ``i1``: False only if a surfel cannot reach ``alpha >= ALPHA_THRESHOLD`` at any pixel
     centre in ``(cx +- hx, cy +- hy)``.
@@ -158,16 +186,15 @@ def _mlir_2dgs_reaches_rect(
     lb_x = _clamp0(arith.subf(zx_a, rx))
     lb_y = _clamp0(arith.subf(zy_a, ry))
     ub_z = arith.addf(zz_a, rz)
-    if s2_hi is None:
-        s2 = arith.mulf(
-            arith.constant(f32, float(2.0 * math.log(2.0))),
-            _ptx_lg2_approx(arith.mulf(op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD)))),
-        )
-        s2_hi = math_d.fma(
-            s2,
-            arith.constant(f32, float(1.0 + _CULL2D_S2_REL)),
-            arith.constant(f32, float(_CULL2D_S2_ABS)),
-        )
+    s2 = arith.mulf(
+        arith.constant(f32, float(2.0 * math.log(2.0))),
+        _ptx_lg2_approx(arith.mulf(op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD)))),
+    )
+    s2_hi = math_d.fma(
+        s2,
+        arith.constant(f32, float(1.0 + _CULL2D_S2_REL)),
+        arith.constant(f32, float(_CULL2D_S2_ABS)),
+    )
     miss_3d = arith.cmpf(
         arith.CmpFPredicate.OGT,
         math_d.fma(lb_x, lb_x, arith.mulf(lb_y, lb_y)),
@@ -322,7 +349,7 @@ def _pack_aos_2dgs_pallas(
     m_count: int,
     cdim: int,
     aos_stride: int,
-    precompute_cofactors: bool = False,
+    cofactor_size: tuple[int, int] | None = None,
     vis_order_1d: Array | None = None,
     vis_count_1d: Array | None = None,
     radii_1d: Array | None = None,
@@ -332,6 +359,8 @@ def _pack_aos_2dgs_pallas(
 ) -> Array:
     """Pack SoA 2DGS attributes into 16B-aligned AoS tuples (16 or 20 f32s) via v4/v8 stores.
 
+    With ``cofactor_size``, the width and height of the images, the rows have the results of
+    :func:`_mlir_compute_cofactors` instead of the ray transforms and 2D means.
     With ``dep_1d``, ``col_1d`` holds the first ``cdim - 1`` channels and ``dep_1d`` the last.
     With ``sh3 = (means_1d, viewmat_1d, shn_1d, act_deg_1)``, evaluates degree-<=3 SH inline
     from ``col_1d`` (SH0) without a separate dense SH kernel.
@@ -427,8 +456,10 @@ def _pack_aos_2dgs_pallas(
                             for j in range(9)
                         ]
                         mean = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
-                        if precompute_cofactors:
-                            transform = _mlir_compute_cofactors(*transform, *mean)
+                        if cofactor_size is not None:
+                            w, h = cofactor_size
+                            values = _mlir_compute_cofactors(*transform, *mean, width=w, height=h)
+                            transform, mean = values[:9], values[9:]
                         row = _mlir_row_2dgs(transform, mean, memref_d.load(opa_ir, [gi]))
                         # These numbers do not have to stay in registers while the basis functions
                         # of the spherical harmonics are evaluated.

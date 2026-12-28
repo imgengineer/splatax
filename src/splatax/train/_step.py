@@ -301,7 +301,9 @@ def _projection_zeros(spec: StepSpec) -> tuple[Array, ...]:
     """Zeros for ``StepOptions.projection_carriers``."""
     trailing: tuple[tuple[int, ...], ...] = ((3,), ())
     if spec.render.method == "2dgs":
-        trailing = ((2,), (3, 3), (), (), (3,))
+        from .._src.pallas._rasterize_2dgs_fused_bwd import gradient_row
+
+        trailing = ((gradient_row(spec.render.depth is not None),), ())
     elif spec.render.absgrad:
         trailing = ((3,), (), (2,))
     return tuple(jnp.zeros((1, spec.capacity, *shape), dtype=jnp.float32) for shape in trailing)
@@ -399,9 +401,10 @@ def _fused_update(
 
     num_gaussians = inputs.num_gaussians
     seed = jnp.int32(0) if inputs.rounding_seed is None else inputs.rounding_seed
+    g_means2d = grads.means2d
     if projected is not None:
         # The renderer did not go back through the projection. This kernel does, and updates the
-        # quaternions and scales, and that of Pallas for 3DGS also the means.
+        # quaternions and scales, and that of Pallas also the means.
         cameras = batch.cameras
         rows = num_gaussians if spec.is_padded else jnp.int32(spec.capacity)
         common: dict[str, Any] = {
@@ -417,22 +420,26 @@ def _fused_update(
         if is_2dgs:
             from .._src.pallas.projection_2dgs import _projection_2dgs_adam_pallas
 
-            g_means2d, g_transforms, g_opacities, g_depths, g_normals = grads.projection
-            g_params["means"], params, exp_avgs, exp_avg_sqs = _projection_2dgs_adam_pallas(
+            grad_rows, g_opacities = grads.projection
+            # The rasterizer already has the absolute gradients.
+            needs_screen_grad = spec.has_stats and not config.absgrad
+            screen, params, exp_avgs, exp_avg_sqs = _projection_2dgs_adam_pallas(
                 params,
                 exp_avgs,
                 exp_avg_sqs,
                 cameras.viewmats,
                 cameras.Ks,
                 radii,
-                g_means2d,
-                g_depths,
-                g_transforms,
-                g_normals,
-                has_dep_grad=config.depth is not None,
-                has_nor_grad=config.depth is not None,
+                grad_rows,
+                width=spec.width,
+                height=spec.height,
+                has_geometry_grad=config.depth is not None,
+                needs_screen_grad=needs_screen_grad,
                 **common,
             )
+            g_params["means"] = None
+            if screen is not None:
+                g_means2d = screen
         else:
             g_conics, g_opacities = grads.projection[:2]
             if spec.backend == "cute":
@@ -444,7 +451,7 @@ def _fused_update(
                 cameras.viewmats,
                 cameras.Ks,
                 radii,
-                g_means2d=grads.projection[2] if config.absgrad else grads.means2d,
+                g_means2d=grads.projection[2] if config.absgrad else g_means2d,
                 g_conics=g_conics,
                 g_opacities=g_opacities,
                 width=spec.width,
@@ -473,7 +480,7 @@ def _fused_update(
                 color_grads = color_grads.at[inputs.slot].set(g_colors.astype(jnp.bfloat16))
                 visible = visible.at[inputs.slot].set(bits)
         if spec.has_stats:
-            stats = _accumulated(spec, stats, grads.means2d, radii, is_visible)
+            stats = _accumulated(spec, stats, g_means2d, radii, is_visible)
     fuses_stats = spec.has_stats and has_one_camera
     gradients = {**g_params, "scales": grads.scales, "opacities": g_opacities}
     new_params, new_avgs, new_avg_sqs, grad2d, count, max_radii, new_pending = optimizer(
@@ -481,7 +488,7 @@ def _fused_update(
         scales_act=None if raw else scales,
         opacities_act=None if raw else opacities,
         radii=radii,
-        raw_2d=grads.means2d if fuses_stats else jnp.zeros((1,), dtype=jnp.float32),
+        raw_2d=g_means2d if fuses_stats else jnp.zeros((1,), dtype=jnp.float32),
         grad2d=stats[0],
         count=stats[1],
         radii_stat=stats[2],

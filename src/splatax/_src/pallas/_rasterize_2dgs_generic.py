@@ -58,7 +58,6 @@ from ._rasterize_2dgs_aux import (
     _combine_fwd_split_2dgs,
     _plan_fwd_split_2dgs,
 )
-from ._rasterize_2dgs_fused_bwd import _backward_2dgs_pallas_fused
 from ._rasterize_2dgs_fused_fwd import _forward_2dgs_pallas_fused
 
 
@@ -518,9 +517,6 @@ def _backward_2dgs_pallas(
     v_rnor_1d: Array,
     v_dist_1d: Array,
     *,
-    packed_1d: Array | None = None,
-    use_aos: bool = False,
-    aos_stride: int = 20,
     m_count: int,
     n_imgs: int,
     width: int,
@@ -534,61 +530,20 @@ def _backward_2dgs_pallas(
     has_mask: bool,
     distloss: bool,
     absgrad: bool,
-    has_normal_grad: bool = True,
-    has_alpha_grad: bool = True,
-    gid_slot: int | None = None,
-    tile_order_1d: Array | None = None,
-    split_state: tuple[Array, Array, Array, Array, Array, Array, Array] | None = None,
-    split_max_ckpts: int = 0,
-    split_stride: int = _BWD_SPLIT_STRIDE,
-    ckpt_has_dist: bool = False,
-    ckpt_has_nor: bool = True,
     zero_radii_1d: Array | None = None,
     zero_words: bool = False,
-    dep_split: bool = False,
-    mask_sh_grad: bool = False,
 ):
-    """2DGS backward. ``dep_split`` (fused 16x16 AoS path only) returns the last feature
-    channel's gradient as an eighth output and the other channels in the color gradient.
+    """2DGS backward for any tile size and number of channels.
+
     With ``zero_words``, ``zero_radii_1d`` holds visibility words (one per 32 rows)."""
     m_alloc = max(m_count, 1)
-    bg_alloc = n_imgs * cdim if has_bg else 1
-    fused_16 = tile_size == 16 and cdim <= 4
-    assert not dep_split or (fused_16 and use_aos)
-    col_dim = cdim - 1 if dep_split else cdim
-    alloc_nor = has_normal_grad or not fused_16
-    nor_alloc = m_alloc * 3 if alloc_nor else 1
-
+    row_mults = [2, 9, cdim, -1, 3, 2]
+    zero_sizes = [m_alloc * abs(x) for x in row_mults]
     if n_isects == 0 and not has_bg:
-        empty = (
-            jnp.zeros((m_alloc * 2,), dtype=jnp.float32),
-            jnp.zeros((m_alloc * 9,), dtype=jnp.float32),
-            jnp.zeros((m_alloc * col_dim,), dtype=jnp.float32),
-            jnp.zeros((m_alloc,), dtype=jnp.float32),
-            jnp.zeros((m_alloc * 3,), dtype=jnp.float32),
-            jnp.zeros((m_alloc * 2,), dtype=jnp.float32),
-            jnp.zeros((bg_alloc,), dtype=jnp.float32),
-        )
-        return (*empty, jnp.zeros((m_alloc,), dtype=jnp.float32)) if dep_split else empty
-
-    zero_sizes = [
-        m_alloc * 2,
-        m_alloc * 9,
-        m_alloc * col_dim,
-        m_alloc,
-        nor_alloc,
-        m_alloc * 2,
-    ]
-    row_mults = [2, 9, col_dim, -1, 3 if alloc_nor else 0, 2]
+        return tuple(jnp.zeros((x,), dtype=jnp.float32) for x in (*zero_sizes, 1))
     if has_bg:
-        zero_sizes.append(bg_alloc)
+        zero_sizes.append(n_imgs * cdim)
         row_mults.append(0)
-    if dep_split:
-        zero_sizes.append(m_alloc)
-        row_mults.append(1)
-    if mask_sh_grad and zero_radii_1d is not None:
-        # Keep gradient buffers out of the forward sort/pack live set.
-        zero_radii_1d, v_rgb_1d = jax.lax.optimization_barrier((zero_radii_1d, v_rgb_1d))
     zero_bufs = (
         mgpu_zero_buffers_warp32(
             zero_sizes, row_mults, zero_radii_1d, m_count, vis_words=zero_words
@@ -596,54 +551,6 @@ def _backward_2dgs_pallas(
         if zero_radii_1d is not None and m_count > 0
         else mgpu_zero_buffers(zero_sizes)
     )
-
-    if tile_size == 16 and cdim <= 4:
-        packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
-        return _backward_2dgs_pallas_fused(
-            m2d_1d,
-            rt_1d,
-            col_1d,
-            opa_1d,
-            nor_1d,
-            off_1d,
-            fid_1d,
-            bg_1d,
-            msk_1d,
-            ft_1d,
-            awz_1d,
-            ll_1d,
-            v_rgb_1d,
-            v_alpha_1d,
-            v_rnor_1d,
-            v_dist_1d,
-            packed_arg,
-            zero_bufs,
-            zero_sizes=zero_sizes,
-            n_imgs=n_imgs,
-            width=width,
-            height=height,
-            tw=tw,
-            th=th,
-            n_isects=n_isects,
-            cdim=cdim,
-            has_bg=has_bg,
-            has_mask=has_mask,
-            distloss=distloss,
-            absgrad=absgrad,
-            use_aos=use_aos,
-            aos_stride=aos_stride,
-            has_normal_grad=has_normal_grad,
-            has_alpha_grad=has_alpha_grad,
-            gid_slot=gid_slot,
-            tile_order_1d=tile_order_1d,
-            split_state=split_state,
-            split_max_ckpts=split_max_ckpts,
-            split_stride=split_stride,
-            ckpt_has_dist=ckpt_has_dist,
-            ckpt_has_nor=ckpt_has_nor,
-            dep_split=dep_split,
-            mask_sh_grad=mask_sh_grad,
-        )
 
     num_tiles_per_img = tw * th
     total_tiles = n_imgs * num_tiles_per_img

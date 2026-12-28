@@ -15,6 +15,7 @@ from jax import (
     lax,
 )
 
+from ..constants import REFERENCE_MARGIN_2DGS
 from ..kernel_utils import _should_use_aos_2dgs
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
@@ -27,6 +28,7 @@ from ._rasterize_2dgs_aux import (
     _aos_stride_2dgs,
     _pack_aos_2dgs_pallas,
 )
+from ._rasterize_2dgs_fused_bwd import _backward_2dgs_pallas_fused
 from ._rasterize_2dgs_generic import (
     _backward_2dgs_pallas,
     _forward_2dgs_pallas,
@@ -50,9 +52,39 @@ def _bwd_split_max_ckpts(tile_size: int, cdim: int, use_aos: bool, n_isects: int
     )
 
 
+def _from_gradient_rows(
+    rows: Array, transforms: Array, means2d: Array, width: int, height: int
+) -> tuple[Array, Array]:
+    """Gradients of the ray transforms ``(N, 3, 3)`` and of the positions on the screen ``(N, 2)``.
+
+    ``rows`` are those of ``SurfelGradients``, with the gradients ``g0``, ``g1``, and ``g2`` of
+    ``c0 = a x b``, ``c1 = b x m2``, and ``c2 = a x m2``. Here, ``m0`` to ``m2`` are the rows of the
+    transform, ``a = mx m2 - m0`` and ``b = my m2 - m1``, and ``(mx, my)`` is the reference point of
+    the kernel, see ``REFERENCE_MARGIN_2DGS``.
+    """
+    g0, g1, g2 = rows[:, 0:3], rows[:, 3:6], rows[:, 6:9]
+    m0, m1, m2 = transforms[:, 0], transforms[:, 1], transforms[:, 2]
+    mx, my = (
+        jnp.clip(means2d[:, i : i + 1], -REFERENCE_MARGIN_2DGS, size + REFERENCE_MARGIN_2DGS)
+        for i, size in enumerate((width, height))
+    )
+    a, b = mx * m2 - m0, my * m2 - m1
+    g_a = jnp.cross(b, g0) + jnp.cross(m2, g2)
+    g_b = jnp.cross(g0, a) + jnp.cross(m2, g1)
+    g_m2 = jnp.cross(g1, b) + jnp.cross(g2, a) + mx * g_a + my * g_b
+    screen = -jnp.stack([g_a[:, 2], g_b[:, 2]], axis=1) * m2[:, 2:3]
+    # A surfel without a gradient can have a transform that is not finite.
+    has_grad = jnp.any(rows[:, :9] != 0.0, axis=1)
+    transforms = jnp.stack([-g_a, -g_b, g_m2], axis=1)
+    return (
+        jnp.where(has_grad[:, None, None], transforms, 0.0),
+        jnp.where(has_grad[:, None], screen, 0.0),
+    )
+
+
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(16, 39)),
+    nondiff_argnums=tuple(range(17, 41)),
 )
 @vary_outputs
 def _rast2d_pallas_op(
@@ -63,6 +95,7 @@ def _rast2d_pallas_op(
     opa,
     nor,
     den,
+    grad_rows,
     bg,
     off_a,
     fid_a,
@@ -95,8 +128,9 @@ def _rast2d_pallas_op(
     mask_sh_grad: bool,
     dep_split: bool,
     zero_words: bool,
+    has_grad_rows: bool,
 ):
-    del den, absgrad, has_zero_radii, zero_words, mask_sh_grad
+    del den, grad_rows, absgrad, has_zero_radii, zero_words, mask_sh_grad, has_grad_rows
     if has_rows:
         # The kernel only reads the rows. If the other arrays only take gradients, they are zeros,
         # which XLA would write to the memory first.
@@ -125,7 +159,7 @@ def _rast2d_pallas_op(
                 m_count=m_count,
                 cdim=cdim,
                 aos_stride=aos_stride,
-                precompute_cofactors=True,
+                cofactor_size=(width, height),
                 vis_order_1d=vis_ord if has_compact_vis else None,
                 vis_count_1d=vis_cnt if has_compact_vis else None,
                 radii_1d=rad_a if has_radii else None,
@@ -211,6 +245,7 @@ def _rast2d_pallas_fwd(
     opa,
     nor,
     den,
+    grad_rows,
     bg,
     off_a,
     fid_a,
@@ -243,8 +278,9 @@ def _rast2d_pallas_fwd(
     mask_sh_grad,
     dep_split,
     zero_words,
+    has_grad_rows,
 ):
-    del den, absgrad, zero_words
+    del den, grad_rows, absgrad, zero_words
     m2d = m2d.value
     rt = rt.value
     col = col.value
@@ -259,6 +295,12 @@ def _rast2d_pallas_fwd(
     vis_ord_v = vis_ord.value
     vis_cnt_v = vis_cnt.value
     rad_v = rad_a.value
+    fused_16 = tile_size == 16 and cdim <= 4
+    placeholder = jnp.zeros((1,), dtype=jnp.float32)
+    # The kernel for these tiles only reads the rows, but its gradients still lack the derivatives
+    # of the cofactors.
+    needs_transforms = fused_16 and not has_grad_rows
+    kept = (m2d, rt) if needs_transforms else (placeholder, placeholder)
     if has_rows:
         # The kernel only reads the rows. If the other arrays only take gradients, they are zeros,
         # which XLA would write to the memory first.
@@ -289,7 +331,6 @@ def _rast2d_pallas_fwd(
                 m_count=m_count,
                 cdim=cdim,
                 aos_stride=aos_stride,
-                precompute_cofactors=False,
                 vis_order_1d=vis_ord_v if has_compact_vis else None,
                 vis_count_1d=vis_cnt_v if has_compact_vis else None,
                 radii_1d=rad_v if has_radii else None,
@@ -359,7 +400,6 @@ def _rast2d_pallas_fwd(
     eff_aux = compute_aux or not (tile_size == 16 and cdim <= 4)
     eff_med = (compute_aux and not skip_median) or not (tile_size == 16 and cdim <= 4)
     z0_f32 = jnp.zeros((), dtype=jnp.float32)
-    placeholder = jnp.zeros((1,), dtype=jnp.float32)
     i32_dummy = jnp.zeros((1,), dtype=jnp.int32)
     to_res = tile_order_1d if tile_order_1d is not None else i32_dummy
     if split_max_ckpts > 0:
@@ -394,8 +434,7 @@ def _rast2d_pallas_fwd(
         if eff_med
         else jnp.broadcast_to(z0_f32, (n_imgs, height, width, 1)),
     ), (
-        placeholder if use_aos else m2d,
-        placeholder if use_aos else rt,
+        *(kept if use_aos else (m2d, rt)),
         placeholder if use_aos else col,
         placeholder if use_aos else opa,
         placeholder if use_aos else nor,
@@ -439,6 +478,7 @@ def _rast2d_pallas_bwd(
     mask_sh_grad,
     dep_split,
     zero_words,
+    has_grad_rows,
     res,
     cotangents,
 ):
@@ -509,7 +549,82 @@ def _rast2d_pallas_bwd(
         else v_dist.astype(jnp.float32).reshape(-1)
     )
     m_alloc = max(m_count, 1)
-    bwd_out = _backward_2dgs_pallas(
+    col_dim = cdim - 1 if dep_split else cdim
+    max_ckpts = _bwd_split_max_ckpts(tile_size, cdim, use_aos, n_isects)
+    options = dict(
+        n_imgs=n_imgs,
+        width=width,
+        height=height,
+        tw=tw,
+        th=th,
+        n_isects=n_isects,
+        cdim=cdim,
+        has_bg=has_bg,
+        has_mask=has_mask,
+        distloss=eff_distloss,
+        absgrad=absgrad,
+    )
+    if fused_16:
+        assert use_aos or m_count * n_isects == 0
+        grads = _backward_2dgs_pallas_fused(
+            packed_1d,
+            off_a,
+            fid_a,
+            bg,
+            msk_a,
+            final_t,
+            accum_wz,
+            last_local,
+            v_rgb_arr,
+            v_alpha_arr,
+            v_rnor_arr,
+            v_dist_arr,
+            m_count=m_alloc,
+            aos_stride=aos_stride,
+            has_normal_grad=has_normal_grad,
+            has_alpha_grad=has_alpha_grad,
+            gid_slot=gid_slot,
+            tile_order_1d=to_v if use_lpt else None,
+            split_state=split_res if max_ckpts > 0 else None,
+            split_max_ckpts=max_ckpts,
+            split_stride=_BWD_SPLIT_STRIDE,
+            ckpt_has_dist=distloss,
+            ckpt_has_nor=compute_aux,
+            zero_radii_1d=zero_rad_v if has_zero_radii else None,
+            zero_words=zero_words,
+            mask_sh_grad=mask_sh_grad and use_aos,
+            **options,
+        )
+        rows = grads.rows.reshape(m_alloc, -1)
+        gcol = grads.colors.reshape(m_alloc, 3)
+        gdep = None
+        if dep_split:
+            gdep = gcol[:, cdim - 1] if cdim < 4 else rows[:, 11]
+        elif cdim == 4:
+            gcol = jnp.concatenate([gcol, rows[:, 11:12]], axis=1)
+        gcol = gcol[:, :col_dim]
+        gden = None if grads.screen is None else grads.screen.reshape(m_alloc, 2)
+        if has_grad_rows:
+            gm = grt = gnor = gdep = None
+        else:
+            grt, screen = _from_gradient_rows(
+                rows, rt.reshape(-1, 3, 3), m2d.reshape(-1, 2), width, height
+            )
+            gden = screen if gden is None else gden
+            gm, gnor = rows[:, 9:11], rows[:, 12:15] if has_normal_grad else None
+        return (
+            gm,
+            grt,
+            gcol,
+            gdep,
+            grads.opacities.reshape(m_alloc),
+            gnor,
+            gden,
+            rows.reshape(-1) if has_grad_rows else None,
+            grads.background,
+            *((None,) * 8),
+        )
+    gm, grt, gcol, gop, gnor, gden, gbg = _backward_2dgs_pallas(
         m2d.reshape(-1),
         rt.reshape(-1),
         col.reshape(-1),
@@ -526,51 +641,22 @@ def _rast2d_pallas_bwd(
         v_alpha_arr,
         v_rnor_arr,
         v_dist_arr,
-        packed_1d=packed_1d,
-        use_aos=use_aos,
-        aos_stride=aos_stride,
         m_count=m_count,
-        n_imgs=n_imgs,
-        width=width,
-        height=height,
         tile_size=tile_size,
-        tw=tw,
-        th=th,
-        n_isects=n_isects,
-        cdim=cdim,
-        has_bg=has_bg,
-        has_mask=has_mask,
-        distloss=eff_distloss,
-        absgrad=absgrad,
-        has_normal_grad=has_normal_grad,
-        has_alpha_grad=has_alpha_grad,
-        gid_slot=gid_slot,
-        tile_order_1d=to_v if use_lpt else None,
-        split_state=split_res
-        if _bwd_split_max_ckpts(tile_size, cdim, use_aos, n_isects) > 0
-        else None,
-        split_max_ckpts=_bwd_split_max_ckpts(tile_size, cdim, use_aos, n_isects),
-        split_stride=_BWD_SPLIT_STRIDE,
-        ckpt_has_dist=distloss,
-        ckpt_has_nor=compute_aux,
         zero_radii_1d=zero_rad_v if has_zero_radii else None,
         zero_words=zero_words,
-        dep_split=dep_split,
-        mask_sh_grad=mask_sh_grad and use_aos,
+        **options,
     )
-    gm, grt, gcol, gop, gnor, gden, gbg = bwd_out[:7]
-    col_dim = cdim - 1 if dep_split else cdim
     return (
         gm.reshape(m_alloc, 2),
         grt.reshape(m_alloc, 3, 3),
         gcol.reshape(m_alloc, col_dim),
-        bwd_out[7].reshape(m_alloc) if dep_split else jnp.zeros((1,), dtype=jnp.float32),
+        None,
         gop.reshape(m_alloc),
-        gnor.reshape(m_alloc, 3)
-        if (has_normal_grad or not fused_16)
-        else jnp.broadcast_to(jnp.zeros((), dtype=jnp.float32), (m_alloc, 3)),
+        gnor.reshape(m_alloc, 3),
         gden.reshape(m_alloc, 2),
-        gbg if has_bg else jnp.zeros_like(bg),
+        None,
+        gbg if has_bg else None,
         *((None,) * 8),
     )
 
@@ -608,6 +694,7 @@ def rasterize_2dgs_pallas(
     mask_sh_grad: bool = False,
     sh3: tuple[Array, Array, Array, Array] | None = None,
     rows: Array | None = None,
+    grad_rows: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Pallas Mosaic GPU 2DGS surfel rasterizer with exact custom_vjp.
 
@@ -619,6 +706,8 @@ def rasterize_2dgs_pallas(
     backward zero fill read one word per 32 rows instead of the radii, which can be ``None`` then.
     ``rows`` are those of ``project_rows_2dgs_pallas``. The first five arguments and
     ``depth_feature`` then only take the gradients.
+    ``grad_rows``, zeros for each surfel, take the gradients of all arguments but the colors and
+    opacities instead, as ``SurfelGradients.rows``.
     """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
@@ -721,14 +810,15 @@ def rasterize_2dgs_pallas(
             m_count=M,
             cdim=D_tot,
             aos_stride=aos_stride_req,
-            precompute_cofactors=False,
             vis_order_1d=vis_ord_arg,
             vis_count_1d=vis_cnt_arg,
             gid_slot=_aos_gid_slot_2dgs(D_tot, aos_stride_req),
             dep_1d=lax.stop_gradient(dep_arg) if dep_split else None,
             sh3=lax.stop_gradient(sh3),
         )
-    has_rows = rows is not None
+    has_rows, has_grad_rows = rows is not None, grad_rows is not None
+    if has_grad_rows and (tile_size != 16 or D != 3 or D_tot > 4):
+        raise ValueError("grad_rows for 2DGS require tile_size=16 and 3 color channels")
     l2_radii_max = (
         _L2_RADII_SKIP_MAX_BYTES_BLACKWELL if _is_blackwell() else _L2_RADII_SKIP_MAX_BYTES
     )
@@ -772,6 +862,7 @@ def rasterize_2dgs_pallas(
         opa_safe,
         nor_safe,
         den_safe,
+        jnp.zeros((1,), dtype=jnp.float32) if grad_rows is None else grad_rows.reshape(-1),
         bg_arg,
         offsets_1d,
         fids_safe,
@@ -804,6 +895,7 @@ def rasterize_2dgs_pallas(
         mask_sh_grad,
         dep_split,
         zero_words,
+        has_grad_rows,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D_tot),

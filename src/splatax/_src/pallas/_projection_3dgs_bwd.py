@@ -26,13 +26,12 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import MIN_COMPENSATION
 from ..numerics import _fixed_order_sum
+from ._adam_common import _mlir_update_gaussian
 from ._mgpu import mgpu_call, mgpu_program_id, mgpu_zero_buffers
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
 from ._mlir_math import _mlir_quat_to_rot_unit as _mlir_quat_to_rot
 from ._ptx import (
     _emit_atomic_add_elem,
-    _load_as_f32,
-    _load_v4_as_f32,
     _mlir_sigmoid,
     _ptx_abs,
     _ptx_ld_global_v2_f32,
@@ -775,53 +774,21 @@ def _proj_3dgs_bwd_pallas(
                                 )
                                 _ptx_st_global_v4_f32(c0_f, c0_f, c0_f, c0_f, gq_ir, bn4_i64)
                 if fuse_adam:
-                    from ._adam_common import _mlir_adam_elem, _mlir_adam_vec4
-
-                    coeffs = tuple(
-                        arith.constant(f32, x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps)
+                    _mlir_update_gaussian(
+                        {
+                            "quats": (q_ir, out_map["mq"], out_map["vq"]),
+                            "scales": (s_ir, out_map["ms"], out_map["vs"]),
+                            "means": (m_ir, out_map["mm"], out_map["vm"]),
+                        },
+                        bn_i32,
+                        tuple(if_act.results),
+                        vis,
+                        lr_ir,
+                        *(arith.constant(f32, x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps)),
+                        seed=seed,
+                        # Every row before ``n_act`` has a gradient from the regularization.
+                        scale_reg=s_reg_c,
                     )
-                    grads = tuple(if_act.results)
-                    refs = {
-                        "quats": (q_ir, out_map["mq"], out_map["vq"]),
-                        "scales": (s_ir, out_map["ms"], out_map["vs"]),
-                        "means": (m_ir, out_map["mm"], out_map["vm"]),
-                    }
-                    bn4_i64 = arith.muli(arith.extsi(i64, bn_i32), arith.constant(i64, 4))
-                    bn3 = arith.muli(bn_i, c3_idx)
-                    at = [arith.addi(bn3, arith.constant(idx_ty, i)) for i in range(3)]
-
-                    def _load_three(name: str) -> list[list[ir.Value]]:
-                        return [[_load_as_f32(ref, i) for ref in refs[name]] for i in at]
-
-                    def _update_three(name: str, old: list[list[ir.Value]], lr: ir.Value) -> None:
-                        gradient = grads[4:7] if name == "scales" else grads[7:]
-                        for i, (p, m, v), g in zip(at, old, gradient, strict=True):
-                            if name == "scales" and s_reg_c is not None:
-                                g = arith.mulf(arith.addf(g, s_reg_c), math_d.exp(p))
-                            _mlir_adam_elem(
-                                *refs[name], i, g, lr, *coeffs, seed=seed, p=p, moments=(m, v)
-                            )
-
-                    lr_m, lr_s, lr_q = (
-                        memref_d.load(lr_ir, [arith.constant(idx_ty, i)]) for i in range(3)
-                    )
-                    # Even zero cotangents can move visible rows via historical moments. All old
-                    # values are loaded before the first of them is needed.
-                    update = scf.IfOp(vis)
-                    with ir.InsertionPoint(update.then_block):
-                        old_q = [_load_v4_as_f32(ref, bn4_i64) for ref in refs["quats"]]
-                        old_m = _load_three("means")
-                        old_s = _load_three("scales") if scale_reg == 0.0 else None
-                        _mlir_adam_vec4(
-                            *refs["quats"], bn4_i64, grads[:4], lr_q, *coeffs, seed=seed, old=old_q
-                        )
-                        _update_three("means", old_m, lr_m)
-                        if old_s is not None:
-                            _update_three("scales", old_s, lr_s)
-                        scf.yield_([])
-                    if scale_reg > 0.0:
-                        # Scale regularization updates every active row (in_b checks elem_i32 < n_act).
-                        _update_three("scales", _load_three("scales"), lr_s)
                 scf.yield_(list(if_act.results) if compute_cam_grad else [])
             if compute_cam_grad:
                 with ir.InsertionPoint(if_in.else_block):

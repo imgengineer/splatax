@@ -26,11 +26,10 @@ def _projection_2dgs_adam_pallas(
     viewmats: Array,
     Ks: Array,
     radii: Array | None,
-    g_means2d: Array,
-    g_depths: Array,
-    g_ray_transforms: Array,
-    g_normals: Array,
+    grad_rows: Array,
     *,
+    width: int,
+    height: int,
     n_active: Array,
     rounding_seed: Array,
     lrs: Array,
@@ -39,46 +38,56 @@ def _projection_2dgs_adam_pallas(
     eps: float,
     scale_reg: float = 0.0,
     vis_words: Array | None = None,
-    has_dep_grad: bool = True,
-    has_nor_grad: bool = True,
-):
-    """Trainer-only 2DGS projection pullback with fused quats/scales Adam."""
+    has_geometry_grad: bool = True,
+    needs_screen_grad: bool = False,
+) -> tuple[Array | None, dict[str, Array], dict[str, Array], dict[str, Array]]:
+    """Trainer-only 2DGS projection pullback, which updates the means, quaternions and scales.
+
+    ``grad_rows`` are those of ``SurfelGradients`` for an image of this size. Without
+    ``has_geometry_grad``, the depths and normals have no gradient. The first result has the
+    gradients of the positions on the screen ``(1, N, 2)`` of the visible surfels with
+    ``needs_screen_grad``, otherwise it is ``None``.
+    """
     n = params["means"].shape[0]
-    moments = (exp_avgs["quats"], exp_avg_sqs["quats"], exp_avgs["scales"], exp_avg_sqs["scales"])
+    updated = ("quats", "scales", "means")
+    moments = tuple(group[name] for name in updated for group in (exp_avgs, exp_avg_sqs))
     n_active, rounding_seed = (
         jnp.asarray(x, jnp.int32).reshape(1) for x in (n_active, rounding_seed)
     )
     dummy = jnp.zeros((1,), jnp.float32)
-    gm, q, s, mq, vq, ms, vs = _proj_2dgs_bwd_pallas(
+    means, q, s, mq, vq, ms, vs, mm, vm, *screen = _proj_2dgs_bwd_pallas(
         params["means"].reshape(-1),
         params["quats"].reshape(-1),
         params["scales"].reshape(-1),
         viewmats.astype(jnp.float32).reshape(-1),
         Ks.astype(jnp.float32).reshape(-1),
         dummy if radii is None else radii.reshape(-1),
-        g_means2d.reshape(-1),
-        g_depths.reshape(-1) if has_dep_grad else dummy,
-        g_ray_transforms.reshape(-1),
-        g_normals.reshape(-1) if has_nor_grad else dummy,
+        *(dummy,) * 4,
         B=1,
         C=1,
         N=n,
         compute_cam_grad=False,
-        has_m2d_grad=True,
-        has_dep_grad=has_dep_grad,
-        has_rt_grad=True,
-        has_nor_grad=has_nor_grad,
+        has_dep_grad=has_geometry_grad,
+        has_nor_grad=has_geometry_grad,
         vis_words_1d=None if vis_words is None else vis_words.reshape(-1),
         visible_only=True,
         fuse_activations=True,
         adam=(moments, lrs, n_active, rounding_seed, b1, b2, eps),
+        grad_rows=grad_rows.reshape(-1),
+        size=(width, height),
+        needs_screen_grad=needs_screen_grad,
         scale_reg=scale_reg,
     )
+
+    def replaced(group: dict[str, Array], *new: Array) -> dict[str, Array]:
+        arrays = zip(updated, new, strict=True)
+        return {**group, **{name: x.reshape(group[name].shape) for name, x in arrays}}
+
     return (
-        gm.reshape(n, 3),
-        {**params, "quats": q.reshape(n, 4), "scales": s.reshape(n, 3)},
-        {**exp_avgs, "quats": mq.reshape(n, 4), "scales": ms.reshape(n, 3)},
-        {**exp_avg_sqs, "quats": vq.reshape(n, 4), "scales": vs.reshape(n, 3)},
+        screen[0].reshape(1, n, 2) if needs_screen_grad else None,
+        replaced(params, q, s, means),
+        replaced(exp_avgs, mq, ms, mm),
+        replaced(exp_avg_sqs, vq, vs, vm),
     )
 
 

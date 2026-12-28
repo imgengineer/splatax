@@ -412,6 +412,7 @@ def rasterize_2dgs(
     _mask_sh_grad: bool = False,
     _pack_sh3: tuple[Array, Array, Array, Array] | None = None,
     _rows: Array | None = None,
+    _grad_rows: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Rasterize 2D Gaussian surfels (2DGS) into images by tile-based alpha compositing.
 
@@ -465,6 +466,8 @@ def rasterize_2dgs(
         _rows: Internal. Rows of :func:`project_rows_2dgs_pallas`, which the Pallas backend reads
             instead of the first five arguments and ``_depth_feature``. These then only take the
             gradients.
+        _grad_rows: Internal, Pallas only. Zeros for each surfel, which take the gradients of all
+            other arguments but the colors and opacities as ``SurfelGradients.rows``.
 
     Returns:
         ``(render_colors, render_alphas, render_normals, render_distort, render_median)`` with
@@ -509,6 +512,7 @@ def rasterize_2dgs(
             mask_sh_grad=_mask_sh_grad,
             sh3=_pack_sh3,
             rows=_rows,
+            grad_rows=_grad_rows,
         )
     if _pack_sh3 is not None:
         raise ValueError("_pack_sh3 for 2DGS is only supported on the Pallas backend")

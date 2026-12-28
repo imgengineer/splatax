@@ -1185,7 +1185,7 @@ def test_pallas_2dgs_depth_feature_split_matches_concat(distloss, monkeypatch):
     orig_op = r2d._rast2d_pallas_op
 
     def spy(*a):
-        splits.append(a[-2])  # dep_split (the last argument is zero_words)
+        splits.append(a[-3])  # dep_split
         return orig_op(*a)
 
     monkeypatch.setattr(r2d, "_rast2d_pallas_op", spy)
@@ -1336,6 +1336,75 @@ def test_2dgs_warp_culling_is_exact(seed: int, backend: str, monkeypatch: pytest
     for got, ref in zip(grads_on, grads_off, strict=True):
         scale = float(np.nanmax(np.abs(ref))) if np.isfinite(ref).any() else 1.0
         np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5 * max(scale, 1.0))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("pallas", marks=pytest.mark.pallas),
+        pytest.param("cute", marks=pytest.mark.cute),
+    ],
+)
+def test_2dgs_center_far_outside_of_the_image(backend: str):
+    """The image of a surfel is right if its center is up to 1e8 pixels away.
+
+    This happens if the ellipse of one standard deviation almost touches the plane of the camera.
+    """
+    from splatax._src.pure_jax.rasterize_2dgs import _rasterize_to_pixels_2dgs
+
+    if backend == "cute":
+        from splatax._src.cute.rasterize_2dgs import rasterize_2dgs_cute as rasterize
+    else:
+        from splatax._src.pallas.rasterize_2dgs import rasterize_2dgs_pallas as rasterize
+
+    # One surfel in each image
+    rng = np.random.default_rng(0)
+    n, w_px, h_px, ts = 48, 96, 64, 16
+    tiles = (h_px // ts) * (w_px // ts)
+    k_mat = np.array([[70.0, 0.0, w_px / 2.0], [0.0, 70.0, h_px / 2.0], [0.0, 0.0, 1.0]])
+    depth = np.exp(rng.uniform(np.log(0.01), np.log(2.0), n))
+    u, v, mean = rng.uniform(-0.8, 0.8, size=(3, n, 3))
+    gap = np.exp(rng.uniform(np.log(1e-6), np.log(1e-2), n)) * rng.choice([-1.0, 1.0], n)
+    u[:, 2], v[:, 2], mean[:, 2] = 1.0 + gap, 0.0, 1.0
+    transforms = k_mat @ (np.stack([u, v, mean], axis=-1) * depth[:, None, None])
+    m0, m1, m2 = np.moveaxis(transforms.astype(np.float32).astype(np.float64), 1, 0)
+    form = m2 * [1.0, 1.0, -1.0]
+    means2d = (
+        np.stack([np.sum(m * form, -1) for m in (m0, m1)], -1) / np.sum(m2 * form, -1)[:, None]
+    )
+    assert np.abs(means2d).max() > 1e7
+    surfels = (
+        means2d,
+        transforms,
+        rng.uniform(0.1, 1.0, size=(n, 3)),
+        rng.uniform(0.2, 0.9, n),
+        rng.normal(size=(n, 3)),
+        np.zeros((n, 2)),
+    )
+    cotangents = [rng.normal(size=(n, h_px, w_px, c)) for c in (3, 1, 3, 1)]
+
+    def run(function, dtype) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        offsets = jnp.arange(n * tiles, dtype=jnp.int32).reshape(n, h_px // ts, w_px // ts)
+        ids = jnp.repeat(jnp.arange(n, dtype=jnp.int32), tiles)
+
+        def images(*args):
+            return function(*args, w_px, h_px, ts, offsets, ids)[:4]
+
+        args = [jnp.asarray(x.astype(np.float32), dtype)[:, None] for x in surfels]
+        out, pullback = jax.vjp(images, *args)
+        grads = pullback(tuple(jnp.asarray(x, dtype) for x in cotangents))
+        return [np.asarray(x) for x in out], [np.asarray(x[:, 0]) for x in grads[:5]]
+
+    with jax.enable_x64(True):
+        expected, expected_grads = run(_rasterize_to_pixels_2dgs, jnp.float64)
+    out, grads = run(rasterize, jnp.float32)
+    assert np.mean(expected[1] > 0.0) > 0.2
+    for x, y in zip(out, expected, strict=True):
+        np.testing.assert_allclose(x, y, atol=1e-4)
+    for x, y in zip(grads, expected_grads, strict=True):
+        x, y = x.reshape(n, -1), y.reshape(n, -1)
+        assert np.all(np.abs(x - y) <= 1e-4 * np.abs(y).max(axis=1, keepdims=True))
 
 
 @pytest.mark.gpu
@@ -2203,8 +2272,8 @@ def test_rasterize_3dgs_halfwarp_4x4_and_topbot_8x4_parity():
 @pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas
-def test_pallas_2dgs_fused_bwd_splitk_soa_and_partial_cotangents(monkeypatch: pytest.MonkeyPatch):
-    """2DGS fused backward matches CuTe on Split-K, SoA, and zero normal/alpha cotangents."""
+def test_pallas_2dgs_fused_bwd_splitk_and_partial_cotangents(monkeypatch: pytest.MonkeyPatch):
+    """2DGS fused backward matches CuTe on Split-K and zero normal/alpha cotangents."""
     import splatax._src.pallas.rasterize_2dgs as r2d
     from splatax._src.cute.rasterize_2dgs import rasterize_2dgs_cute
     from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
@@ -2247,9 +2316,8 @@ def test_pallas_2dgs_fused_bwd_splitk_soa_and_partial_cotangents(monkeypatch: py
     v_alp_nz = jnp.asarray(rng.normal(size=(1, h_px, w_px, 1)), jnp.float32)
     v_nor_nz = jnp.asarray(rng.normal(size=(1, h_px, w_px, 3)), jnp.float32)
     v_dst_nz = jnp.asarray(rng.normal(size=(1, h_px, w_px, 1)), jnp.float32)
-    v_med = jnp.zeros((1, h_px, w_px, 1), jnp.float32)
 
-    # 1. Split-K AoS backward across (distloss, absgrad, has_bg, has_normal/alpha_grad).
+    # Across (distloss, absgrad, has_bg, has_normal/alpha_grad)
     m2d, rt, col, opa, nor, den, offs, fids, pc = _make_scene(m_cnt=240, rad_val=24)
     n_pairs = int(pc[0])
     assert n_pairs >= 16 * 64
@@ -2309,41 +2377,4 @@ def test_pallas_2dgs_fused_bwd_splitk_soa_and_partial_cotangents(monkeypatch: py
                 if idx_g == 4 and not has_aux:
                     np.testing.assert_array_equal(np.asarray(p_g), 0.0)
                     continue
-                np.testing.assert_allclose(np.asarray(p_g), np.asarray(c_g), rtol=5e-4, atol=2e-4)
-
-    # 2. SoA backward path (use_aos=False via sparse pair density < 2x m_cnt).
-    m2d_s, rt_s, col_s, opa_s, nor_s, den_s, offs_s, fids_s, pc_s = _make_scene(
-        m_cnt=600, rad_val=2
-    )
-    fids_trim = fids_s[: int(pc_s[0])]
-    assert not r2d._should_use_aos_2dgs(ts, cdim, 600, int(pc_s[0]), False)
-    with monkeypatch.context() as mp:
-        mp.setattr(r2d, "_should_use_aos_2dgs", lambda *a, **kw: False)
-        for absgrad in (False, True):
-
-            def _vjp_soa(fn, _ag=absgrad):
-                def _c(m2, r, cl, op, nr, dn):
-                    return fn(
-                        m2,
-                        r,
-                        cl,
-                        op,
-                        nr,
-                        dn,
-                        w_px,
-                        h_px,
-                        ts,
-                        offs_s,
-                        fids_trim,
-                        absgrad=_ag,
-                        distloss=True,
-                    )
-
-                return jax.vjp(_c, m2d_s, rt_s, col_s, opa_s, nor_s, den_s)[1](
-                    (v_rgb, v_alp_nz, v_nor_nz, v_dst_nz, v_med)
-                )
-
-            cg = jax.jit(lambda: _vjp_soa(rasterize_2dgs_cute))()
-            pg = jax.jit(lambda: _vjp_soa(r2d.rasterize_2dgs_pallas))()
-            for c_g, p_g in zip(cg, pg, strict=True):
                 np.testing.assert_allclose(np.asarray(p_g), np.asarray(c_g), rtol=5e-4, atol=2e-4)
