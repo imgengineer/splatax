@@ -417,7 +417,6 @@ def _fused_update(
         if is_2dgs:
             from .._src.pallas.projection_2dgs import _projection_2dgs_adam_pallas
 
-            ray_transforms, means2d = projected
             g_means2d, g_transforms, g_opacities, g_depths, g_normals = grads.projection
             g_params["means"], params, exp_avgs, exp_avg_sqs = _projection_2dgs_adam_pallas(
                 params,
@@ -426,8 +425,6 @@ def _fused_update(
                 cameras.viewmats,
                 cameras.Ks,
                 radii,
-                ray_transforms,
-                means2d,
                 g_means2d,
                 g_depths,
                 g_transforms,

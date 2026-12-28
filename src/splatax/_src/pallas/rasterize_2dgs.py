@@ -71,7 +71,7 @@ def _rast2d_pallas_op(
     vis_ord,
     vis_cnt,
     rad_a,
-    compact_aos,
+    rows_1d,
     m_count: int,
     n_imgs: int,
     width: int,
@@ -91,12 +91,16 @@ def _rast2d_pallas_op(
     has_zero_radii: bool,
     compute_aux: bool,
     skip_median: bool,
-    has_prepacked_aos: bool,
+    has_rows: bool,
     mask_sh_grad: bool,
     dep_split: bool,
     zero_words: bool,
 ):
     del den, absgrad, has_zero_radii, zero_words, mask_sh_grad
+    if has_rows:
+        # The kernel only reads the rows. If the other arrays only take gradients, they are zeros,
+        # which XLA would write to the memory first.
+        m2d = rt = col = opa = nor = jnp.zeros((1,), dtype=jnp.float32)
     m2d_1d = m2d.reshape(-1)
     rt_1d = rt.reshape(-1)
     col_1d = col.reshape(-1)
@@ -105,12 +109,12 @@ def _rast2d_pallas_op(
     aos_stride = _aos_stride_2dgs(cdim)
     use_aos = (
         has_compact_vis
-        or has_prepacked_aos
+        or has_rows
         or _should_use_aos_2dgs(tile_size, cdim, m_count, n_isects, False)
     )
     packed_1d = (
-        compact_aos
-        if has_prepacked_aos
+        rows_1d
+        if has_rows
         else (
             _pack_aos_2dgs_pallas(
                 m2d_1d,
@@ -178,7 +182,7 @@ def _rast2d_pallas_op(
         distloss=distloss,
         has_pair_count=has_pair_count,
         save_bwd_state=False,
-        precomputed_cofactors=use_aos and not has_prepacked_aos,
+        precomputed_cofactors=use_aos and not has_rows,
         tile_order_1d=tile_order_1d,
         compute_aux=compute_aux,
         skip_median=skip_median,
@@ -215,7 +219,7 @@ def _rast2d_pallas_fwd(
     vis_ord,
     vis_cnt,
     rad_a,
-    compact_aos,
+    rows_1d,
     m_count,
     n_imgs,
     width,
@@ -235,7 +239,7 @@ def _rast2d_pallas_fwd(
     has_zero_radii,
     compute_aux,
     skip_median,
-    has_prepacked_aos,
+    has_rows,
     mask_sh_grad,
     dep_split,
     zero_words,
@@ -255,6 +259,10 @@ def _rast2d_pallas_fwd(
     vis_ord_v = vis_ord.value
     vis_cnt_v = vis_cnt.value
     rad_v = rad_a.value
+    if has_rows:
+        # The kernel only reads the rows. If the other arrays only take gradients, they are zeros,
+        # which XLA would write to the memory first.
+        m2d = rt = col = opa = nor = jnp.zeros((1,), dtype=jnp.float32)
     m2d_1d = m2d.reshape(-1)
     rt_1d = rt.reshape(-1)
     col_1d = col.reshape(-1)
@@ -263,14 +271,14 @@ def _rast2d_pallas_fwd(
     aos_stride = _aos_stride_2dgs(cdim)
     use_aos = (
         has_compact_vis
-        or has_prepacked_aos
+        or has_rows
         or mask_sh_grad
         or _should_use_aos_2dgs(tile_size, cdim, m_count, n_isects, True)
     )
     gid_slot = _aos_gid_slot_2dgs(cdim, aos_stride) if has_compact_vis else None
     packed_1d = (
-        compact_aos.value
-        if has_prepacked_aos
+        rows_1d.value
+        if has_rows
         else (
             _pack_aos_2dgs_pallas(
                 m2d_1d,
@@ -427,7 +435,7 @@ def _rast2d_pallas_bwd(
     has_zero_radii,
     compute_aux,
     skip_median,
-    has_prepacked_aos,
+    has_rows,
     mask_sh_grad,
     dep_split,
     zero_words,
@@ -467,7 +475,7 @@ def _rast2d_pallas_bwd(
     gid_slot = _aos_gid_slot_2dgs(cdim, aos_stride) if has_compact_vis else None
     use_aos = (
         has_compact_vis
-        or has_prepacked_aos
+        or has_rows
         or mask_sh_grad
         or _should_use_aos_2dgs(tile_size, cdim, m_count, n_isects, True)
     )
@@ -599,6 +607,7 @@ def rasterize_2dgs_pallas(
     vis_words: Array | None = None,
     mask_sh_grad: bool = False,
     sh3: tuple[Array, Array, Array, Array] | None = None,
+    rows: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Pallas Mosaic GPU 2DGS surfel rasterizer with exact custom_vjp.
 
@@ -607,7 +616,9 @@ def rasterize_2dgs_pallas(
     16x16 AoS path it is packed from its own array and gets its own gradient buffer, which
     avoids materializing the concatenated features and slicing their gradient apart.
     ``vis_words`` (one bit per row of ``radii``, as returned by the projection) lets the
-    backward zero fill read one word per 32 rows instead of the radii.
+    backward zero fill read one word per 32 rows instead of the radii, which can be ``None`` then.
+    ``rows`` are those of ``project_rows_2dgs_pallas``. The first five arguments and
+    ``depth_feature`` then only take the gradients.
     """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
@@ -617,7 +628,7 @@ def rasterize_2dgs_pallas(
     n_isects = int(flatten_ids.shape[0])
     dep_split = bool(
         depth_feature is not None
-        and compact_vis is not None
+        and (compact_vis is not None or rows is not None)
         and n_isects > 0
         and M > 0
         and tile_size == 16
@@ -700,9 +711,8 @@ def rasterize_2dgs_pallas(
     else:
         vis_ord_arg = jnp.zeros((1,), dtype=jnp.int32)
         vis_cnt_arg = jnp.zeros((1,), dtype=jnp.int32)
-    has_prepacked_aos = sh3 is not None
-    if has_prepacked_aos:
-        compact_aos = _pack_aos_2dgs_pallas(
+    if sh3 is not None:
+        rows = _pack_aos_2dgs_pallas(
             lax.stop_gradient(m2d_flat.reshape(-1)),
             lax.stop_gradient(rt_flat.reshape(-1)),
             lax.stop_gradient(col_flat.reshape(-1)),
@@ -718,32 +728,33 @@ def rasterize_2dgs_pallas(
             dep_1d=lax.stop_gradient(dep_arg) if dep_split else None,
             sh3=lax.stop_gradient(sh3),
         )
-    else:
-        compact_aos = jnp.zeros((1,), dtype=jnp.float32)
+    has_rows = rows is not None
     l2_radii_max = (
         _L2_RADII_SKIP_MAX_BYTES_BLACKWELL if _is_blackwell() else _L2_RADII_SKIP_MAX_BYTES
     )
     has_radii = (
         (not has_compact_vis)
+        and (not has_rows)
         and radii is not None
         and M > 0
         and M * aos_stride_req * 4 <= l2_radii_max
     )
-    has_zero_radii = bool(
-        skip_invisible_zero and radii is not None and M >= 65_536 and int(radii.size) == 2 * M
-    )
     # The zero fill reads one visibility word per 32 rows when the words follow the flat row
     # order: one camera, or whole words per camera.
-    zero_words = bool(
-        has_zero_radii
-        and (not has_radii)
-        and vis_words is not None
+    has_words = (
+        vis_words is not None
         and vis_words.ndim >= 1
         and (
             int(vis_words.size) * 32 == M
             or int(vis_words.size) == int(vis_words.shape[-1]) == -(-M // 32)
         )
     )
+    has_zero_radii = bool(
+        skip_invisible_zero
+        and M >= 65_536
+        and (has_words if radii is None else int(radii.size) == 2 * M)
+    )
+    zero_words = has_zero_radii and (not has_radii) and has_words
     if zero_words:
         assert vis_words is not None
         rad_arg = vis_words.astype(jnp.int32).reshape(-1)
@@ -769,7 +780,7 @@ def rasterize_2dgs_pallas(
         vis_ord_arg,
         vis_cnt_arg,
         rad_arg,
-        compact_aos,
+        jnp.zeros((1,), dtype=jnp.float32) if rows is None else rows.reshape(-1),
         M,
         n_imgs,
         image_width,
@@ -789,7 +800,7 @@ def rasterize_2dgs_pallas(
         has_zero_radii,
         not skip_aux_outputs,
         skip_median,
-        has_prepacked_aos,
+        has_rows,
         mask_sh_grad,
         dep_split,
         zero_words,

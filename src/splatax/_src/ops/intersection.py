@@ -45,6 +45,7 @@ def intersect_tiles(
     _tile_words: Array | None = None,
     _min_depth: float | None = None,
     _packed_aos: Array | None = None,
+    _ellipses: Array | None = None,
 ):
     """Find the tiles overlapped by each projected Gaussian and sort the intersections.
 
@@ -89,11 +90,14 @@ def intersect_tiles(
             ``(vis_ids, vis_count)``, or ``None`` when compaction is inactive.
         _ell_means2d: Internal. Optional shifted ellipse center array matching ``means2d`` shape
             for Pallas AccuTile bounds clipped to the ``(means2d, radii)`` projection AABB.
-        _tile_words: Internal, Pallas only. Last output of the projection with
-            ``_num_gaussians``: which ``_precomputed_counts`` are above 0. The others do not have to
-            be defined then, and ``radii`` can be ``None``.
+        _tile_words: Internal, Pallas only. Which ``_precomputed_counts`` are above 0, one bit each.
+            The others do not have to be defined then, and ``radii`` can be ``None``.
         _min_depth: Internal. A bound above 0 for the depths of the visible Gaussians, which makes
             the depth sort of the Pallas backend faster.
+        _packed_aos: Internal, Pallas only. Rows of the rasterizer, which replace ``means2d``,
+            ``conics`` and ``opacities``.
+        _ellipses: Internal, Pallas only. Ellipses of :func:`project_rows_2dgs_pallas`, which belong
+            to the rows of surfels.
 
     Returns:
         The tuple ``(tiles_per_gauss, isect_ids, flatten_ids)``, extended as requested by the
@@ -152,6 +156,7 @@ def intersect_tiles(
             tile_words=_tile_words,
             min_depth=_min_depth,
             packed_aos=_packed_aos,
+            ellipses=_ellipses,
         )
         comp = None
         if _return_compact_vis:

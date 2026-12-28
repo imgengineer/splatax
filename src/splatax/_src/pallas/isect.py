@@ -663,6 +663,7 @@ def isect_tiles_pallas(
     tile_words: Array | None = None,
     min_depth: float | None = None,
     packed_aos: Array | None = None,
+    ellipses: Array | None = None,
 ):
     """Pallas Mosaic GPU tile intersection matching isect_tiles_cute semantics 1:1.
 
@@ -680,7 +681,9 @@ def isect_tiles_pallas(
     other counts and their depths are then not used. It needs the depth-first sort.
 
     ``packed_aos`` holds the rows of the rasterizers, ``(..., N, stride)``, and replaces
-    ``means2d``, ``conics`` and ``opacities``.
+    ``means2d``, ``conics`` and ``opacities``. With the rows of surfels, ``ellipses`` are those of
+    ``project_rows_2dgs_pallas`` and also replace the radii and ``ell_means2d``. This needs the
+    ``precomputed_counts``.
 
     ``min_depth``, above 0 and not above the depth of any visible Gaussian, makes the depth sort
     faster, whose keys then need fewer bits.
@@ -718,6 +721,7 @@ def isect_tiles_pallas(
     row_stride = 0
     if packed_aos is not None and ell_means2d is None:
         row_stride = int(packed_aos.shape[-1])
+    assert ellipses is None or (row_stride > 0 and precomputed_counts is not None)
     use_accutile = (conics is not None and opacities is not None) or row_stride > 0
     tile_n_bits = bits_for_count(tile_width * tile_height)
     num_tile_keys = max(n_imgs_total << tile_n_bits, 1)
@@ -725,7 +729,7 @@ def isect_tiles_pallas(
     if row_stride:
         assert packed_aos is not None
         m2d_1d = packed_aos.astype(jnp.float32).reshape(-1)
-        con_1d = jnp.zeros((1,), jnp.float32)
+        con_1d = jnp.zeros((1,), jnp.float32) if ellipses is None else ellipses.reshape(-1)
         opa_1d = jnp.zeros((1,), jnp.float32)
     else:
         m2d_1d = means2d.astype(jnp.float32).reshape(-1)
@@ -740,11 +744,11 @@ def isect_tiles_pallas(
     rad_1d = radii.astype(jnp.int32).reshape(-1)
     dep_1d = depths.astype(jnp.float32).reshape(-1)
 
-    ell_m2d_1d = (
-        ell_means2d.astype(jnp.float32).reshape(-1)
-        if (use_accutile and ell_means2d is not None)
-        else None
-    )
+    ell_m2d_1d = None
+    if use_accutile and ell_means2d is not None:
+        ell_m2d_1d = ell_means2d.astype(jnp.float32).reshape(-1)
+    elif ellipses is not None:
+        ell_m2d_1d = jnp.zeros((1,), jnp.float32)  # The kernels read the ellipses instead.
     use_depth_first = sort and num_tile_keys <= (1 << 24)
     is_padded_call = max_isects is not None or isinstance(depths, jax.core.Tracer)
     want_compact_emit = (
@@ -775,7 +779,7 @@ def isect_tiles_pallas(
     ):
         counts = jax.lax.stop_gradient(precomputed_counts[0]).astype(jnp.int32).reshape(-1)
     else:
-        assert tile_words is None
+        assert tile_words is None and ellipses is None
         counts = _count_tiles_pallas(
             m2d_1d,
             rad_1d,

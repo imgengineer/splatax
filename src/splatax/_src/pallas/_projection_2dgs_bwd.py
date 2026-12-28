@@ -44,8 +44,6 @@ def _proj_2dgs_bwd_pallas(
     vm_f: Array,
     k_f: Array,
     rad_f: Array,
-    rt_f: Array,
-    m2d_f: Array,
     v_m2d_f: Array,
     v_dep_f: Array,
     v_rt_f: Array,
@@ -137,8 +135,6 @@ def _proj_2dgs_bwd_pallas(
         vm_f,
         k_f,
         rad_f,
-        rt_f,
-        m2d_f,
         v_m2d_f,
         v_dep_f,
         v_rt_f,
@@ -179,8 +175,6 @@ def _proj_2dgs_bwd_pallas(
                 vm_ir,
                 k_ir,
                 rad_ir,
-                rt_ir,
-                m2d_ir,
                 vm2d_ir,
                 vdep_ir,
                 vrt_ir,
@@ -387,21 +381,40 @@ def _proj_2dgs_bwd_pallas(
                 dot_view = arith.negf(_dot3(n0, n1, n2, mc0, mc1, mc2))
                 sgn = arith.select(arith.cmpf(arith.CmpFPredicate.OLE, dot_view, c0_f), cm1_f, c1_f)
 
-                rb = arith.index_cast(idx_ty, arith.muli(idx_i32, c9_i32))
-                Ms = [
-                    memref_d.load(
-                        rt_ir, [rb if j == 0 else arith.addi(rb, arith.constant(idx_ty, j))]
-                    )
-                    for j in range(9)
-                ]
-                M00, M01, M02, M10, M11, M12, M20, M21, M22 = Ms
+                kb = arith.index_cast(idx_ty, arith.muli(bc_v, c9_i32))
 
-                i2_i64 = arith.shli(arith.extsi(i64, idx_i32), arith.constant(i64, 1))
-                mean_x, mean_y = _ptx_ld_global_v2_f32(m2d_ir, i2_i64)
+                def _lk(j: int) -> ir.Value:
+                    return memref_d.load(
+                        k_ir, [kb if j == 0 else arith.addi(kb, arith.constant(idx_ty, j))]
+                    )
+
+                k00, k01, k02 = _lk(0), _lk(1), _lk(2)
+                k10, k11, k12 = _lk(3), _lk(4), _lk(5)
+                k20, k21, k22 = _lk(6), _lk(7), _lk(8)
+
+                # The ray transform and the 2D mean as in the forward projection.
+                w0 = [arith.mulf(r, sx) for r in (rq00, rq10, rq20)]
+                w1 = [arith.mulf(r, sy) for r in (rq01, rq11, rq21)]
+                axis_u, axis_v = (
+                    [_dot3(*row, *w) for row in ((R00, R01, R02), (R10, R11, R12), (R20, R21, R22))]
+                    for w in (w0, w1)
+                )
+                columns = (axis_u, axis_v, (mc0, mc1, mc2))
+                (M00, M01, M02), (M10, M11, M12), (M20, M21, M22) = (
+                    [_dot3(*row, *column) for column in columns]
+                    for row in ((k00, k01, k02), (k10, k11, k12), (k20, k21, k22))
+                )
 
                 d = math_d.fma(M20, M20, math_d.fma(M21, M21, arith.negf(arith.mulf(M22, M22))))
                 d_ok = arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(d), c_eps)
                 inv_d = arith.select(d_ok, _ptx_rcp_rn(arith.select(d_ok, d, c1_f)), c0_f)
+                mean_x, mean_y = (
+                    arith.mulf(
+                        inv_d,
+                        math_d.fma(a, M20, math_d.fma(b, M21, arith.negf(arith.mulf(c, M22)))),
+                    )
+                    for a, b, c in ((M00, M01, M02), (M10, M11, M12))
+                )
                 ninv_d = arith.negf(inv_d)
                 vmx_id = arith.mulf(vmx, inv_d)
                 vmy_id = arith.mulf(vmy, inv_d)
@@ -440,17 +453,6 @@ def _proj_2dgs_bwd_pallas(
                     ),
                     vM22,
                 )
-
-                kb = arith.index_cast(idx_ty, arith.muli(bc_v, c9_i32))
-
-                def _lk(j: int) -> ir.Value:
-                    return memref_d.load(
-                        k_ir, [kb if j == 0 else arith.addi(kb, arith.constant(idx_ty, j))]
-                    )
-
-                k00, k01, k02 = _lk(0), _lk(1), _lk(2)
-                k10, k11, k12 = _lk(3), _lk(4), _lk(5)
-                k20, k21, k22 = _lk(6), _lk(7), _lk(8)
 
                 vu0 = _dot3(k00, k10, k20, vM00, vM10, vM20)
                 vu1 = _dot3(k01, k11, k21, vM00, vM10, vM20)

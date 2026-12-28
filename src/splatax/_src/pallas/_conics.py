@@ -140,91 +140,69 @@ def _mlir_eval_2dgs_ell_conic(
     )
 
 
-def _mlir_store_2dgs_ell_conic(
+def _mlir_2dgs_ellipse(
     mx: ir.Value,
     my: ir.Value,
     rx: ir.Value,
     ry: ir.Value,
     ms: Sequence[ir.Value],
     opa: ir.Value,
-    om2_ir: ir.Value,
-    ocon_ir: ir.Value,
-    g2_i64: ir.Value,
-    g3_idx: ir.Value,
     *,
     include_lp_pad: bool = True,
-    tile_count_spec: tuple[int, int, int, float] | tuple[int, int, int, float, bool] | None = None,
-) -> ir.Value | None:
-    """Compute and store ``(ell_m2d, ell_con)`` for a visible 2DGS surfel when above alpha cutoff.
+    tile_count_spec: tuple[int, int, int, float, bool] | None = None,
+) -> tuple[list[ir.Value], ir.Value | None]:
+    """Center and conic of the ellipse around a visible surfel, or zeros below the alpha cutoff.
 
-    When ``tile_count_spec = (tile_size, tile_width, tile_height, lp_filter_inv_sq[, inline_meta])``
-    is given, also returns the inline AccuTile + low-pass disk tile count (``i32``).
+    With ``tile_count_spec = (tile_size, tile_width, tile_height, lp_filter_inv_sq, inline_meta)``,
+    also the number of tiles (``int32``) that the ellipse or the low-pass disk touches.
     """
-    idx_ty = ir.IndexType.get()
     i32 = ir.IntegerType.get_signless(32)
     f32 = ir.F32Type.get()
-    c0_i32 = arith.constant(i32, 0)
     c0_f = arith.constant(f32, 0.0)
-    c2_f = arith.constant(f32, 2.0)
-    c_athr = arith.constant(f32, float(ALPHA_THRESHOLD))
     c_inv_athr = arith.constant(f32, float(1.0 / ALPHA_THRESHOLD))
     c_ext2 = arith.constant(f32, float(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND))
-    want_cnt = tile_count_spec is not None
-    if_op = scf.IfOp(
-        arith.cmpf(arith.CmpFPredicate.OGE, opa, c_athr),
-        [i32] if want_cnt else [],
-        has_else=want_cnt,
+    types = [f32] * 5 + ([] if tile_count_spec is None else [i32])
+
+    def nothing() -> list[ir.Value]:
+        return [c0_f] * 5 + ([] if tile_count_spec is None else [arith.constant(i32, 0)])
+
+    is_opaque = arith.cmpf(
+        arith.CmpFPredicate.OGE, opa, arith.constant(f32, float(ALPHA_THRESHOLD))
     )
+    if_op = scf.IfOp(is_opaque, types, has_else=True)
     with ir.InsertionPoint(if_op.then_block):
-        t_raw = arith.mulf(c2_f, math_d.log(arith.mulf(opa, c_inv_athr)))
+        t_raw = arith.mulf(arith.constant(f32, 2.0), math_d.log(arith.mulf(opa, c_inv_athr)))
         t = arith.select(arith.cmpf(arith.CmpFPredicate.OLT, t_raw, c_ext2), t_raw, c_ext2)
-        if_t = scf.IfOp(
-            arith.cmpf(arith.CmpFPredicate.OGT, t, c0_f),
-            [i32] if want_cnt else [],
-            has_else=want_cnt,
-        )
+        if_t = scf.IfOp(arith.cmpf(arith.CmpFPredicate.OGT, t, c0_f), types, has_else=True)
         with ir.InsertionPoint(if_t.then_block):
-            omx, omy, oa, ob, oc = _mlir_eval_2dgs_ell_conic(
+            ellipse = _mlir_eval_2dgs_ell_conic(
                 mx, my, rx, ry, ms, t, include_lp_pad=include_lp_pad
             )
-            _ptx_st_global_v2_f32(omx, omy, om2_ir, g2_i64)
-            memref_d.store(oa, ocon_ir, [g3_idx])
-            memref_d.store(ob, ocon_ir, [arith.addi(g3_idx, arith.constant(idx_ty, 1))])
-            memref_d.store(oc, ocon_ir, [arith.addi(g3_idx, arith.constant(idx_ty, 2))])
+            results = list(ellipse)
             if tile_count_spec is not None:
-                tc_ts, tc_tw, tc_th, lp_inv_sq = tile_count_spec[:4]
-                tc_inl = bool(tile_count_spec[4]) if len(tile_count_spec) > 4 else False
-                cnt_v = _mlir_accutile_count_2dgs(
+                tile_size, tile_width, tile_height, lp_inv_sq, inline_meta = tile_count_spec
+                count = _mlir_accutile_count_2dgs(
                     mx,
                     my,
                     rx,
                     ry,
-                    omx,
-                    omy,
-                    oa,
-                    ob,
-                    oc,
+                    *ellipse,
                     opa,
-                    tile_size=tc_ts,
-                    tile_width=tc_tw,
-                    tile_height=tc_th,
+                    tile_size=tile_size,
+                    tile_width=tile_width,
+                    tile_height=tile_height,
                     lp_filter_inv_sq=lp_inv_sq,
-                    inline_meta=tc_inl,
+                    inline_meta=inline_meta,
                 )
-                scf.yield_([cnt_v])
-            else:
-                scf.yield_([])
-        if want_cnt:
-            with ir.InsertionPoint(if_t.else_block):
-                scf.yield_([c0_i32])
-            scf.yield_([if_t.results[0]])
-        else:
-            scf.yield_([])
-    if want_cnt:
-        with ir.InsertionPoint(if_op.else_block):
-            scf.yield_([c0_i32])
-        return if_op.results[0]
-    return None
+                results.append(count)
+            scf.yield_(results)
+        with ir.InsertionPoint(if_t.else_block):
+            scf.yield_(nothing())
+        scf.yield_(list(if_t.results))
+    with ir.InsertionPoint(if_op.else_block):
+        scf.yield_(nothing())
+    results = list(if_op.results)
+    return results[:5], None if tile_count_spec is None else results[5]
 
 
 def conics_from_3dgut_pinhole_pallas(

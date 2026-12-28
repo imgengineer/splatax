@@ -23,6 +23,7 @@ from ._isect_accutile import (
     _mlir_accutile_setup,
     _mlir_accutile_span_bounds,
     _mlir_load_row_geometry,
+    _mlir_load_surfel_geometry,
     _mlir_lp_disk_setup,
     _mlir_lp_disk_span,
     _mlir_union_spans,
@@ -77,6 +78,7 @@ def _make_emit_helpers_for_config(
         c0_i32 = arith.constant(i32, 0)
         c1_i32 = arith.constant(i32, 1)
         c32_i32 = arith.constant(i32, 32)
+        c0_idx = arith.constant(idx_ty, 0)
         c1_idx = arith.constant(idx_ty, 1)
         c2_idx = arith.constant(idx_ty, 2)
         c3_idx = arith.constant(idx_ty, 3)
@@ -148,7 +150,11 @@ def _make_emit_helpers_for_config(
             prefix = _prefix_for_fid(flat_id)
             flat_idx = arith.index_cast(idx_ty, flat_id)
             f2 = arith.muli(flat_idx, c2_idx)
-            if row_stride:
+            if row_stride and has_ell:
+                mx, my, opa, emx, emy, a, b, c, *radii = _mlir_load_surfel_geometry(
+                    m2r, conr, flat_id, row_stride
+                )
+            elif row_stride:
                 mx, my, a, b, c, opa = _mlir_load_row_geometry(m2r, flat_id, row_stride)
             else:
                 mx = memref_d.load(m2r, [f2])
@@ -160,21 +166,17 @@ def _make_emit_helpers_for_config(
                     b = memref_d.load(conr, [arith.addi(f3, c1_idx)])
                     c = memref_d.load(conr, [arith.addi(f3, c2_idx)])
                     opa = memref_d.load(opar, [flat_idx])
-                emx = memref_d.load(em2r, [f2]) if has_ell else mx
-                emy = memref_d.load(em2r, [arith.addi(f2, c1_idx)]) if has_ell else my
-                clip_b = (
-                    _mlir_aabb_tile_bounds(
-                        mx,
-                        my,
-                        memref_d.load(radr, [f2]),
-                        memref_d.load(radr, [arith.addi(f2, c1_idx)]),
-                        tile_size,
-                        tile_width,
-                        tile_height,
+                    if has_ell:
+                        emx, emy = (
+                            memref_d.load(em2r, [arith.addi(f2, i)]) for i in (c0_idx, c1_idx)
+                        )
+                        radii = [memref_d.load(radr, [arith.addi(f2, i)]) for i in (c0_idx, c1_idx)]
+                if has_ell:
+                    clip_b = _mlir_aabb_tile_bounds(
+                        mx, my, *radii, tile_size, tile_width, tile_height
                     )
-                    if has_ell
-                    else None
-                )
+                else:
+                    emx, emy, clip_b = mx, my, None
                 (
                     valid,
                     px,
@@ -374,7 +376,11 @@ def _make_emit_helpers_for_config(
                 b_pref = _prefix_for_fid(b_fid)
                 b_fidx = arith.index_cast(idx_ty, b_fid)
                 b_f2 = arith.muli(b_fidx, c2_idx)
-                if row_stride:
+                if row_stride and has_ell:
+                    b_mx, b_my, b_opa, b_emx, b_emy, b_a, b_b, b_c, *b_radii = (
+                        _mlir_load_surfel_geometry(m2r, conr, b_fid, row_stride)
+                    )
+                elif row_stride:
                     b_mx, b_my, b_a, b_b, b_c, b_opa = _mlir_load_row_geometry(
                         m2r, b_fid, row_stride
                     )
@@ -388,21 +394,19 @@ def _make_emit_helpers_for_config(
                         b_b = memref_d.load(conr, [arith.addi(b_f3, c1_idx)])
                         b_c = memref_d.load(conr, [arith.addi(b_f3, c2_idx)])
                         b_opa = memref_d.load(opar, [b_fidx])
-                    b_emx = memref_d.load(em2r, [b_f2]) if has_ell else b_mx
-                    b_emy = memref_d.load(em2r, [arith.addi(b_f2, c1_idx)]) if has_ell else b_my
-                    b_clip = (
-                        _mlir_aabb_tile_bounds(
-                            b_mx,
-                            b_my,
-                            memref_d.load(radr, [b_f2]),
-                            memref_d.load(radr, [arith.addi(b_f2, c1_idx)]),
-                            tile_size,
-                            tile_width,
-                            tile_height,
+                        if has_ell:
+                            b_emx, b_emy = (
+                                memref_d.load(em2r, [arith.addi(b_f2, i)]) for i in (c0_idx, c1_idx)
+                            )
+                            b_radii = [
+                                memref_d.load(radr, [arith.addi(b_f2, i)]) for i in (c0_idx, c1_idx)
+                            ]
+                    if has_ell:
+                        b_clip = _mlir_aabb_tile_bounds(
+                            b_mx, b_my, *b_radii, tile_size, tile_width, tile_height
                         )
-                        if has_ell
-                        else None
-                    )
+                    else:
+                        b_emx, b_emy, b_clip = b_mx, b_my, None
                     (
                         valid,
                         px,

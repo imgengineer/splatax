@@ -142,13 +142,15 @@ def intersect_grid(
     count_spec: tuple[int, int, int, bool] | None = None,
     tile_words: Array | None = None,
     rows: Array | None = None,
+    ellipses: Array | None = None,
     near: float = 0.0,
     lidar: SpinningLidar | None = None,
 ) -> RawTiles:
     """Intersect Gaussians projected to ``[..., C, N]`` with the tiles of their images.
 
     ``near`` is the smallest depth of a visible Gaussian, or 0 if it is not known. The ``rows`` of
-    the rasterizer replace ``means2d``, ``conics`` and ``opacities``.
+    the rasterizer replace ``means2d``, ``conics`` and ``opacities``. Those of surfels come with
+    their ``ellipses``, which replace ``ellipse_means`` and the radii.
     """
     image_shape = depths.shape[:-1]
     n_images = math.prod(image_shape)
@@ -191,6 +193,7 @@ def intersect_grid(
             else None,
             _tile_words=tile_words,
             _packed_aos=rows,
+            _ellipses=ellipses,
             _min_depth=near if near >= 1e-30 else None,
         )
         if compact:

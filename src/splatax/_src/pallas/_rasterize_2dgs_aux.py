@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -293,6 +294,24 @@ def _aos_gid_slot_2dgs(cdim: int, aos_stride: int) -> int | None:
     return aos_stride - 1 if 15 + cdim < aos_stride else None
 
 
+def _mlir_row_2dgs(
+    transform: Sequence[ir.Value], mean: Sequence[ir.Value], opacity: ir.Value
+) -> list[ir.Value]:
+    """First 12 numbers of the row of a surfel for the rasterizers.
+
+    They are the 9 of its ray transform (or of the cofactors of that), the 2D mean and the opacity.
+    The others are those of :func:`_mlir_row_end_2dgs`.
+    """
+    return [*transform, *mean, opacity]
+
+
+def _mlir_row_end_2dgs(normal: Sequence[ir.Value], features: Sequence[ir.Value]) -> list[ir.Value]:
+    """Numbers from the 12th on of the row of a surfel: normal, colors or other features, zeros."""
+    end = [*normal, *features]
+    padding = _aos_stride_2dgs(len(features)) - 12 - len(end)
+    return end + [arith.constant(ir.F32Type.get(), 0.0)] * padding
+
+
 def _pack_aos_2dgs_pallas(
     m2d_1d: Array,
     rt_1d: Array,
@@ -374,7 +393,6 @@ def _pack_aos_2dgs_pallas(
             with ir.InsertionPoint(if_cta.then_block):
                 tid = gpu_d.thread_id(gpu_d.Dimension.x)
                 out_i32 = arith.addi(cta_base, arith.index_cast(i32, tid))
-                c0_f32 = arith.constant(f32, 0.0)
                 if_in = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, out_i32, lim))
                 with ir.InsertionPoint(if_in.then_block):
                     src_i32 = (
@@ -393,55 +411,30 @@ def _pack_aos_2dgs_pallas(
                         g3 = arith.muli(gi, arith.constant(idx_ty, 3))
                         gc = gi if col_dim == 1 else arith.muli(gi, arith.constant(idx_ty, col_dim))
 
-                        if sh_refs and not precompute_cofactors and not use_bw_v8:
-                            # Emit slots 0..11 (rt[0..8], m2d, opa) before SH3 evaluation so
-                            # those 12 registers do not stay live across the 16 SH basis terms.
-                            rt_vals = [
-                                memref_d.load(
-                                    rt_ir,
-                                    [g9 if j == 0 else arith.addi(g9, arith.constant(idx_ty, j))],
-                                )
-                                for j in range(9)
-                            ]
-                            mx_v, my_v = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
-                            opa_v = memref_d.load(opa_ir, [gi])
-                            _ptx_st_global_v4_f32(
-                                rt_vals[0], rt_vals[1], rt_vals[2], rt_vals[3], out_ir, gb_i64
+                        def _store(vals: list[ir.Value], first: int) -> None:
+                            """Store consecutive numbers of the row from ``first`` on."""
+                            size = 8 if use_bw_v8 else 4
+                            write = _ptx_st_global_v8_f32 if use_bw_v8 else _ptx_st_global_v4_f32
+                            for i in range(0, len(vals), size):
+                                at = arith.addi(gb_i64, arith.constant(i64, first + i))
+                                write(*vals[i : i + size], out_ir, at)
+
+                        transform = [
+                            memref_d.load(
+                                rt_ir,
+                                [g9 if j == 0 else arith.addi(g9, arith.constant(idx_ty, j))],
                             )
-                            _ptx_st_global_v4_f32(
-                                rt_vals[4],
-                                rt_vals[5],
-                                rt_vals[6],
-                                rt_vals[7],
-                                out_ir,
-                                arith.addi(gb_i64, arith.constant(i64, 4)),
-                            )
-                            _ptx_st_global_v4_f32(
-                                rt_vals[8],
-                                mx_v,
-                                my_v,
-                                opa_v,
-                                out_ir,
-                                arith.addi(gb_i64, arith.constant(i64, 8)),
-                            )
-                            vals_tail_only = True
-                            vals: list[ir.Value] = []
-                        else:
-                            vals_tail_only = False
-                            rt_vals = [
-                                memref_d.load(
-                                    rt_ir,
-                                    [g9 if j == 0 else arith.addi(g9, arith.constant(idx_ty, j))],
-                                )
-                                for j in range(9)
-                            ]
-                            mx_v, my_v = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
-                            vals = (
-                                list(_mlir_compute_cofactors(*rt_vals, mx_v, my_v))
-                                if precompute_cofactors
-                                else rt_vals
-                            )
-                            vals.extend((mx_v, my_v, memref_d.load(opa_ir, [gi])))
+                            for j in range(9)
+                        ]
+                        mean = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
+                        if precompute_cofactors:
+                            transform = _mlir_compute_cofactors(*transform, *mean)
+                        row = _mlir_row_2dgs(transform, mean, memref_d.load(opa_ir, [gi]))
+                        # These numbers do not have to stay in registers while the basis functions
+                        # of the spherical harmonics are evaluated.
+                        stores_early = bool(sh_refs) and not use_bw_v8
+                        if stores_early:
+                            _store(row, 0)
 
                         cols = [
                             memref_d.load(
@@ -460,45 +453,19 @@ def _pack_aos_2dgs_pallas(
                                 bands=15,
                                 degree=memref_d.load(degree_ir, [arith.constant(idx_ty, 0)]),
                             )
-                        vals.extend(
-                            (
-                                memref_d.load(nor_ir, [g3]),
-                                memref_d.load(nor_ir, [arith.addi(g3, arith.constant(idx_ty, 1))]),
-                                memref_d.load(nor_ir, [arith.addi(g3, arith.constant(idx_ty, 2))]),
-                                *cols,
-                            )
-                        )
                         if dep_split:
-                            vals.append(memref_d.load(dep_ir, [gi]))
-                        base_slot = 12 if vals_tail_only else 0
-                        while base_slot + len(vals) < aos_stride:
-                            vals.append(c0_f32)
+                            cols.append(memref_d.load(dep_ir, [gi]))
+                        normal = [
+                            memref_d.load(nor_ir, [arith.addi(g3, arith.constant(idx_ty, i))])
+                            for i in range(3)
+                        ]
+                        end = _mlir_row_end_2dgs(normal, cols)
                         if use_compact and gid_slot is not None:
-                            vals[gid_slot - base_slot] = arith.bitcast(f32, src_i32)
-                        if use_bw_v8:
-                            for v_i in range(aos_stride // 8):
-                                off_i64 = (
-                                    gb_i64
-                                    if v_i == 0
-                                    else arith.addi(gb_i64, arith.constant(i64, v_i * 8))
-                                )
-                                _ptx_st_global_v8_f32(*vals[v_i * 8 : v_i * 8 + 8], out_ir, off_i64)
+                            end[gid_slot - 12] = arith.bitcast(f32, src_i32)
+                        if stores_early:
+                            _store(end, 12)
                         else:
-                            for v_i in range(len(vals) // 4):
-                                s_off = base_slot + v_i * 4
-                                off_i64 = (
-                                    gb_i64
-                                    if s_off == 0
-                                    else arith.addi(gb_i64, arith.constant(i64, s_off))
-                                )
-                                _ptx_st_global_v4_f32(
-                                    vals[v_i * 4],
-                                    vals[v_i * 4 + 1],
-                                    vals[v_i * 4 + 2],
-                                    vals[v_i * 4 + 3],
-                                    out_ir,
-                                    off_i64,
-                                )
+                            _store([*row, *end], 0)
 
                     if use_radii:
                         rx, ry = _ptx_ld_global_v2_i32(rad_ir, g2_i64)

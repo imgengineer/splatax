@@ -68,7 +68,7 @@ _median_of_depths.defvjp(vma_fwd(_median_of_depths_fwd), vma_bwd(_median_of_dept
 class Projected2D(NamedTuple):
     """Inputs of the rasterizer."""
 
-    radii: Array
+    radii: Array | None
     means2d: Array
     depths: Array
     ray_transforms: Array
@@ -81,9 +81,10 @@ class Projected2D(NamedTuple):
     tail_unfilled: bool
     pallas: bool
     vis_words: Array | None
-    carried: tuple[Array, Array] | None
+    is_projection_carried: bool
     mask_sh_grad: bool
     pack_sh3: tuple[Array, Array, Array, Array] | None
+    rows: Array | None
 
 
 def _needs_depth(config: RenderConfig) -> bool:
@@ -161,91 +162,122 @@ def project_2d(
             options.active_sh_degree,
             pallas=True,
         )
-    # All kernels of such a step can read the visibility words instead of the radii.
-    num_gaussians = None
-    if raw_activations and pack_sh3 is not None and tile_count_spec is not None:
-        num_gaussians = options.num_gaussians
-    projected = project_2dgs(
-        means,
-        quats,
-        scales,
-        viewmats,
-        Ks,
-        width,
-        height,
-        near_plane=config.near,
-        far_plane=config.far,
-        radius_clip=config.radius_clip,
-        _compute_cam_grad=options.camera_grad,
-        _ell_opacities=(opacities if raw_activations else jax.lax.stop_gradient(opacities))
-        if fuse_ellipses
-        else None,
-        _ell_include_lp_pad=False,
-        _visible_only=visible_only,
-        _vis_words=visible_only,
-        _defer_activation_bwd=raw_activations,
-        _tile_count_spec=tile_count_spec,
-        _num_gaussians=num_gaussians,
-    )
+    # The projection kernel of such a step writes the rows of the rasterizer, and all other kernels
+    # read the visibility words instead of the radii.
+    carriers = options.projection_carriers if visible_only and raw_activations else None
+    assert carriers is None or len(carriers) == 5
     vis_words = tile_words = tile_counts = ellipse_means = ellipse_conics = None
-    if num_gaussians is not None:
-        *projected, tile_words = projected
-    if visible_only:
-        *projected, vis_words = projected
-    if tile_count_spec is not None:
-        *projected, tile_counts = projected
-    if raw_activations:
-        *projected, proj_opacities = projected
-    else:
-        proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
-    if fuse_ellipses:
-        *projected, ellipse_means, ellipse_conics = projected
-    radii, means2d, depths, ray_transforms, normals = projected
+    rows = ellipses = None
+    radii: Array | None
+    if (
+        carriers is not None
+        and pack_sh3 is not None
+        and tile_count_spec is not None
+        and options.num_gaussians is not None
+    ):
+        from .._src.pallas.projection_2dgs import project_rows_2dgs_pallas
 
-    carried: tuple[Array, Array] | None = None
-    carriers = options.projection_carriers
-    if carriers is not None and len(carriers) == 5 and visible_only and raw_activations:
-        carried = (jax.lax.stop_gradient(ray_transforms), jax.lax.stop_gradient(means2d))
-        means2d = jax.lax.stop_gradient(means2d) + carriers[0]
-        ray_transforms = jax.lax.stop_gradient(ray_transforms) + carriers[1]
-        proj_opacities = jax.lax.stop_gradient(proj_opacities) + carriers[2]
-        depths = jax.lax.stop_gradient(depths)
-        if has_depth:
-            depths = depths + carriers[3]
-        normals = jax.lax.stop_gradient(normals)
-        if config.normals or has_depth:
-            normals = normals + carriers[4]
+        assert coeffs is not None and options.color_carrier is not None
+        rows, depths, tile_counts, ellipses, vis_words, tile_words = project_rows_2dgs_pallas(
+            means,
+            quats,
+            scales,
+            opacities,
+            *coeffs,
+            pack_sh3[3],
+            viewmats,
+            Ks,
+            width,
+            height,
+            num_gaussians=options.num_gaussians,
+            tile_count_spec=tile_count_spec,
+            near_plane=config.near,
+            far_plane=config.far,
+            radius_clip=config.radius_clip,
+            has_depth=has_depth,
+        )
+        radii = pack_sh3 = None
+        # The rasterizer reads the rows. Its other inputs only carry the gradients.
+        means2d, ray_transforms, proj_opacities, feature_depths, normals = carriers
+        features = options.color_carrier
+    else:
+        projected = project_2dgs(
+            means,
+            quats,
+            scales,
+            viewmats,
+            Ks,
+            width,
+            height,
+            near_plane=config.near,
+            far_plane=config.far,
+            radius_clip=config.radius_clip,
+            _compute_cam_grad=options.camera_grad,
+            _ell_opacities=(opacities if raw_activations else jax.lax.stop_gradient(opacities))
+            if fuse_ellipses
+            else None,
+            _ell_include_lp_pad=False,
+            _visible_only=visible_only,
+            _vis_words=visible_only,
+            _defer_activation_bwd=raw_activations,
+            _tile_count_spec=tile_count_spec,
+        )
+        if visible_only:
+            *projected, vis_words = projected
+        if tile_count_spec is not None:
+            *projected, tile_counts = projected
+        if raw_activations:
+            *projected, proj_opacities = projected
+        else:
+            proj_opacities = jnp.broadcast_to(opacities[..., None, :], (*batch_shape, C, N))
+        if fuse_ellipses:
+            *projected, ellipse_means, ellipse_conics = projected
+        radii, means2d, depths, ray_transforms, normals = projected
+
+        if carriers is not None:
+            # End autodiff at the raster inputs. The trainer runs the projection pullback once,
+            # with Adam state, outside the differentiated loss.
+            means2d = jax.lax.stop_gradient(means2d) + carriers[0]
+            ray_transforms = jax.lax.stop_gradient(ray_transforms) + carriers[1]
+            proj_opacities = jax.lax.stop_gradient(proj_opacities) + carriers[2]
+            depths = jax.lax.stop_gradient(depths)
+            if has_depth:
+                depths = depths + carriers[3]
+            normals = jax.lax.stop_gradient(normals)
+            if config.normals or has_depth:
+                normals = normals + carriers[4]
+        feature_depths = depths
+
+        visible = jnp.all(radii > 0, axis=-1) if coeffs is not None else None
+        # The rasterizer renders depth as one more channel after the colors. It takes the depth
+        # values separately so the concatenated features (and the split of their gradient) need not
+        # be materialized.
+        if not has_color:
+            features = depths[..., None]
+        elif coeffs is None:
+            assert colors is not None
+            features = per_camera(colors, batch_shape, C, N)
+        elif pack_sh3 is not None:
+            assert options.color_carrier is not None
+            features = jax.lax.stop_gradient(coeffs[0]).reshape(1, N, 3) + options.color_carrier
+        else:
+            assert sh_degree is not None and visible is not None
+            features = evaluate_colors(
+                coeffs,
+                sh_degree,
+                means,
+                viewmats,
+                None,
+                radii,
+                visible,
+                options,
+                options.color_carrier,
+            )
 
     perturbation = means2d_perturbation
     if perturbation is None:
         perturbation = jnp.zeros_like(means2d)
-
-    visible = jnp.all(radii > 0, axis=-1) if coeffs is not None else None
-    # The rasterizer renders depth as one more channel after the colors. It takes the depth
-    # values separately so the concatenated features (and the split of their gradient) need not
-    # be materialized.
-    if not has_color:
-        features = depths[..., None]
-    elif coeffs is None:
-        assert colors is not None
-        features = per_camera(colors, batch_shape, C, N)
-    elif pack_sh3 is not None:
-        assert options.color_carrier is not None
-        features = jax.lax.stop_gradient(coeffs[0]).reshape(1, N, 3) + options.color_carrier
-    else:
-        assert sh_degree is not None and visible is not None
-        features = evaluate_colors(
-            coeffs,
-            sh_degree,
-            means,
-            viewmats,
-            None,
-            radii,
-            visible,
-            options,
-            options.color_carrier,
-        )
-    depth_feature = depths if has_color and has_depth else None
+    depth_feature = feature_depths if has_color and has_depth else None
 
     n_channels = int(features.shape[-1]) + (0 if depth_feature is None else 1)
     backend = tile_backend(features, depths)
@@ -254,11 +286,13 @@ def project_2d(
     ellipse_opacities: Array | None = None
     if backend is None:
         ellipse_means = ellipse_conics = None
-    elif ellipse_means is not None:
+    elif ellipse_means is not None or ellipses is not None:
         low_pass = float(FILTER_INV_SQUARE_2DGS)
         ellipse_opacities = jax.lax.stop_gradient(proj_opacities)
     compact = tail_unfilled and grid.size == 16 and n_channels in (2, 3, 4)
     assert compact or not visible_only
+    # The lists hold the positions of the surfels in the rows, which are all of them.
+    compact = compact and rows is None
     tiles = intersect_grid(
         grid,
         means2d,
@@ -274,6 +308,8 @@ def project_2d(
         tile_counts=tile_counts,
         count_spec=tile_count_spec,
         tile_words=tile_words,
+        rows=rows,
+        ellipses=ellipses,
         near=config.near,
     )
     return Projected2D(
@@ -290,9 +326,10 @@ def project_2d(
         tail_unfilled=tail_unfilled,
         pallas=backend == "pallas",
         vis_words=vis_words,
-        carried=carried,
+        is_projection_carried=carriers is not None,
         mask_sh_grad=mask_sh_grad,
         pack_sh3=pack_sh3,
+        rows=rows,
     )
 
 
@@ -357,6 +394,7 @@ def render_2d(
         _vis_words=p.vis_words,
         _mask_sh_grad=p.mask_sh_grad,
         _pack_sh3=p.pack_sh3,
+        _rows=p.rows,
     )
     if config.median_depth and N > 0:
         n_images = math.prod(image_shape)
@@ -418,7 +456,7 @@ def render_2d(
         distortion=distortion if config.distortion else None,
         median_depth=median if config.median_depth else None,
         sh_colors=features if options.color_carrier is not None and not p.mask_sh_grad else None,
-        projected=p.carried,
+        projected=() if p.is_projection_carried else None,
         vis_words=p.vis_words,
         info=info,
     )

@@ -24,6 +24,7 @@ from jaxlib.mlir.dialects import (
 )
 
 from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, GAUSSIAN_EXTEND
+from ._conics import _mlir_2dgs_ellipse
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_WO, _check_i32_offsets, _extract_splat
 from ._projection_common import _mlir_rot_spec2_bound, _mlir_row_words
@@ -36,8 +37,11 @@ from ._ptx import (
     _ptx_sqrt_approx,
     _ptx_st_global_v2_f32,
     _ptx_st_global_v2_i32,
+    _ptx_st_global_v4_f32,
     _ptx_vote_ballot_masked,
 )
+from ._rasterize_2dgs_aux import _aos_stride_2dgs, _mlir_row_2dgs, _mlir_row_end_2dgs
+from ._sh_common import _mlir_sh_color, _mlir_view_sh_bases
 
 
 def _proj_2dgs_fwd_pallas(
@@ -61,7 +65,8 @@ def _proj_2dgs_fwd_pallas(
     emit_words: bool = False,
     fuse_activations: bool = False,
     tile_count_spec: tuple[int, int, int] | tuple[int, int, int, bool] | None = None,
-    num_gaussians: Array | None = None,
+    row_inputs: tuple[Array, Array, Array, Array] | None = None,
+    row_has_depth: bool = False,
 ):
     """2DGS projection.
 
@@ -71,44 +76,58 @@ def _proj_2dgs_fwd_pallas(
     activated opacities, and ``tile_count_spec = (tile_size, tile_width, tile_height)`` fuses
     2DGS AccuTile + low-pass disk tile counting.
 
-    With ``num_gaussians``, for one camera of a training, only the visibility words tell which
-    surfels are visible. The rows from ``num_gaussians`` on are not read, the radii and tile counts
-    of culled rows are not written either, and a further output has a word for each 32 rows that
-    tells which of them touch a tile.
+    With ``row_inputs``, it also evaluates the colors, as
+    :func:`.projection_2dgs.project_rows_2dgs_pallas` describes. They are the number of surfels, the
+    coefficients of degree 0 and those of the higher degrees, and the degree in use.
     """
     n_total = B * C * N
     block = 128
     has_ell_opa = ell_opa_1d is not None
     assert has_ell_opa or not (fuse_activations or tile_count_spec)
     has_tc = tile_count_spec is not None
-    words_only = num_gaussians is not None
-    assert not words_only or (visible_only and emit_words and has_tc and B * C == 1)
+    has_rows = row_inputs is not None
+    assert not has_rows or (visible_only and emit_words and has_tc and B * C == 1)
+    assert not has_rows or fuse_activations
     eopa_arg = ell_opa_1d if has_ell_opa else jnp.zeros((1,), dtype=jnp.float32)
-    store_ell_fn = None
-    if has_ell_opa:
-        from ._conics import _mlir_store_2dgs_ell_conic as store_ell_fn
-    tc_spec_4 = (
-        (
-            tile_count_spec[0],
-            tile_count_spec[1],
-            tile_count_spec[2],
-            float(FILTER_INV_SQUARE_2DGS),
-            bool(tile_count_spec[3]) if len(tile_count_spec) > 3 else False,
+    count_spec = None
+    if tile_count_spec is not None:
+        is_inline = bool(tile_count_spec[3]) if len(tile_count_spec) > 3 else False
+        count_spec = (*tile_count_spec[:3], float(FILTER_INV_SQUARE_2DGS), is_inline)
+    inputs = (m_f, q_f, s_f, vm_f, k_f, eopa_arg, *(row_inputs or ()))
+    n_in = len(inputs)
+    row_size = _aos_stride_2dgs(3 + row_has_depth)
+
+    words = jax.ShapeDtypeStruct((B * C * cdiv(N, 32),), jnp.int32)
+    counts = jax.ShapeDtypeStruct((n_total,), jnp.int32)
+    depths = jax.ShapeDtypeStruct((n_total,), jnp.float32)
+
+    def floats(size: int) -> jax.ShapeDtypeStruct:
+        return jax.ShapeDtypeStruct((n_total * size,), jnp.float32)
+
+    out_shape: tuple[jax.ShapeDtypeStruct, ...]
+    if has_rows:
+        out_shape = (floats(row_size), depths, counts, floats(8), words, words)
+    else:
+        out_shape = (
+            jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
+            floats(2),
+            depths,
+            floats(9),
+            floats(3),
+            *((floats(2), floats(3)) if has_ell_opa else ()),
+            *((floats(1),) if fuse_activations else ()),
+            *((counts,) if has_tc else ()),
+            *((words,) if emit_words else ()),
         )
-        if tile_count_spec is not None
-        else None
-    )
 
     def kernel(*k_args):
-        m_ref, q_ref, s_ref, vm_ref, k_ref, eop_ref, num_ref = k_args[:7]
-        out_refs = k_args[7:]
         bc_arg = mgpu_program_id(0)
         nb_arg = mgpu_program_id(1)
 
         @plgpu.inline_mgpu(
             arg_types=(
-                *((_REF_RO,) * 7),
-                *((_REF_WO,) * len(out_refs)),
+                *((_REF_RO,) * n_in),
+                *((_REF_WO,) * len(out_shape)),
                 plgpu.Layout.WG_SPLAT,
                 plgpu.Layout.WG_SPLAT,
             ),
@@ -116,11 +135,12 @@ def _proj_2dgs_fwd_pallas(
         )
         def _run_fwd_2dgs_proj(ctx, *ir_args):
             del ctx
-            m_ir, q_ir, s_ir, vm_ir, k_ir, eop_ir, num_ir = ir_args[:7]
-            o_irs = ir_args[7:-2]
-            if words_only:
-                *o_irs, o_tile_words = o_irs
-            if emit_words:
+            m_ir, q_ir, s_ir, vm_ir, k_ir, eop_ir, *row_irs = ir_args[:n_in]
+            o_irs = ir_args[n_in:-2]
+            if has_rows:
+                num_ir, sh0_ir, shn_ir, degree_ir = row_irs
+                o_rows, o_dep, o_cnt, o_ell, o_words, o_tile_words = o_irs
+            elif emit_words:
                 *o_irs, o_words = o_irs
             bc = _extract_splat(ir_args[-2])
             nb = _extract_splat(ir_args[-1])
@@ -159,7 +179,7 @@ def _proj_2dgs_fwd_pallas(
 
                 if emit_words:
                     w_row0, member, store_word = _mlir_row_words(n_i32, N, bc)
-                if words_only:
+                if has_rows:
                     num = memref_d.load(num_ir, [arith.constant(idx_ty, 0)])
                     if_used = scf.IfOp(
                         arith.cmpi(arith.CmpIPredicate.slt, w_row0, num), has_else=True
@@ -539,6 +559,74 @@ def _proj_2dgs_fwd_pallas(
                 ms_v = r_vals[5:14]
                 nor0_v, nor1_v, nor2_v, opa_v = r_vals[14:18]
 
+                if has_rows:
+                    assert count_spec is not None
+                    store_word(_ptx_vote_ballot_masked(valid_v, member), o_words)
+                    if_count = scf.IfOp(valid_v, [*([f32] * 5), i32], has_else=True)
+                    with ir.InsertionPoint(if_count.then_block):
+                        ellipse, count = _mlir_2dgs_ellipse(
+                            mean_x_v,
+                            mean_y_v,
+                            rx_i,
+                            ry_i,
+                            ms_v,
+                            opa_v,
+                            include_lp_pad=ell_include_lp_pad,
+                            tile_count_spec=count_spec,
+                        )
+                        assert count is not None
+                        scf.yield_([*ellipse, count])
+                    with ir.InsertionPoint(if_count.else_block):
+                        scf.yield_([*([c0_f] * 5), c0_i32])
+                    *ellipse, count = if_count.results
+                    has_tiles = arith.cmpi(arith.CmpIPredicate.ne, count, c0_i32)
+                    word = _ptx_vote_ballot_masked(has_tiles, member)
+                    store_word(word, o_tile_words)
+                    if_any = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, word, c0_i32))
+                    with ir.InsertionPoint(if_any.then_block):
+                        # Writing the other rows of a word as well fills the sectors of the memory.
+                        memref_d.store(arith.select(valid_v, mc2, c0_f), o_dep, [idx_v])
+                        memref_d.store(count, o_cnt, [idx_v])
+                        if_row = scf.IfOp(has_tiles)
+                        with ir.InsertionPoint(if_row.then_block):
+                            radii = [arith.bitcast(f32, x) for x in (rx_i, ry_i)]
+
+                            def _store(values: list[ir.Value], ref: ir.Value, first: int) -> None:
+                                """Store numbers of this surfel in an array of rows of numbers."""
+                                size = 8 if ref is o_ell else row_size
+                                at = arith.muli(
+                                    arith.extsi(i64, idx_i32), arith.constant(i64, size)
+                                )
+                                for i in range(0, len(values), 4):
+                                    _ptx_st_global_v4_f32(
+                                        *values[i : i + 4],
+                                        ref,
+                                        arith.addi(at, arith.constant(i64, first + i)),
+                                    )
+
+                            _store([*ellipse, *radii, c0_f], o_ell, 0)
+                            # These numbers do not have to stay in registers while the basis
+                            # functions of the spherical harmonics are evaluated.
+                            _store(_mlir_row_2dgs(ms_v, (mean_x_v, mean_y_v), opa_v), o_rows, 0)
+                            sh0 = [
+                                memref_d.load(sh0_ir, [arith.addi(m_b, arith.constant(idx_ty, c))])
+                                for c in range(3)
+                            ]
+                            colors = _mlir_sh_color(
+                                sh0,
+                                shn_ir,
+                                idx_v,
+                                lambda: _mlir_view_sh_bases(m_ir, m_b, vm_ir, c0_i32, True, 3),
+                                bands=15,
+                                degree=memref_d.load(degree_ir, [arith.constant(idx_ty, 0)]),
+                            )
+                            features = [*colors, mc2] if row_has_depth else colors
+                            end = _mlir_row_end_2dgs((nor0_v, nor1_v, nor2_v), features)
+                            _store(end, o_rows, 12)
+                            scf.yield_([])
+                        scf.yield_([])
+                    return
+
                 o_rad, o_m2d, o_dep, o_rt, o_nor = o_irs[:5]
                 o_idx = 5
                 if has_ell_opa:
@@ -562,7 +650,7 @@ def _proj_2dgs_fwd_pallas(
                 i2_i64 = arith.shli(arith.extsi(i64, idx_i32), arith.constant(i64, 1))
                 i9 = arith.index_cast(idx_ty, arith.muli(idx_i32, arith.constant(i32, 9)))
                 i3 = arith.index_cast(idx_ty, arith.muli(idx_i32, c3_i32))
-                if_st = scf.IfOp(valid_v, [i32] if words_only else [], has_else=True)
+                if_st = scf.IfOp(valid_v, has_else=True)
                 with ir.InsertionPoint(if_st.then_block):
                     _ptx_st_global_v2_i32(rx_i, ry_i, o_rad, i2_i64)
                     _ptx_st_global_v2_f32(mean_x_v, mean_y_v, o_m2d, i2_i64)
@@ -580,31 +668,30 @@ def _proj_2dgs_fwd_pallas(
                         assert o_opa is not None
                         memref_d.store(opa_v, o_opa, [idx_v])
                     if has_ell_opa:
-                        assert store_ell_fn is not None and o_em2 is not None and o_econ is not None
-                        tc_val = store_ell_fn(
+                        assert o_em2 is not None and o_econ is not None
+                        ellipse, count = _mlir_2dgs_ellipse(
                             mean_x_v,
                             mean_y_v,
                             rx_i,
                             ry_i,
                             ms_v,
                             opa_v,
-                            o_em2,
-                            o_econ,
-                            i2_i64,
-                            i3,
                             include_lp_pad=ell_include_lp_pad,
-                            tile_count_spec=tc_spec_4,
+                            tile_count_spec=count_spec,
                         )
+                        _ptx_st_global_v2_f32(ellipse[0], ellipse[1], o_em2, i2_i64)
+                        for j in range(3):
+                            at = arith.addi(i3, arith.constant(idx_ty, j))
+                            memref_d.store(ellipse[2 + j], o_econ, [at])
                         if has_tc:
-                            assert o_cnt is not None and tc_val is not None
-                            memref_d.store(tc_val, o_cnt, [idx_v])
-                    scf.yield_([tc_val] if words_only else [])
+                            assert o_cnt is not None and count is not None
+                            memref_d.store(count, o_cnt, [idx_v])
+                    scf.yield_([])
                 with ir.InsertionPoint(if_st.else_block):
-                    if not words_only:
-                        _ptx_st_global_v2_i32(c0_i32, c0_i32, o_rad, i2_i64)
-                        if has_tc:
-                            assert o_cnt is not None
-                            memref_d.store(c0_i32, o_cnt, [idx_v])
+                    _ptx_st_global_v2_i32(c0_i32, c0_i32, o_rad, i2_i64)
+                    if has_tc:
+                        assert o_cnt is not None
+                        memref_d.store(c0_i32, o_cnt, [idx_v])
                     if not visible_only:
                         _ptx_st_global_v2_f32(c0_f, c0_f, o_m2d, i2_i64)
                         memref_d.store(c0_f, o_dep, [idx_v])
@@ -626,35 +713,9 @@ def _proj_2dgs_fwd_pallas(
                             memref_d.store(c0_f, o_econ, [i3])
                             memref_d.store(c0_f, o_econ, [arith.addi(i3, c1_idx)])
                             memref_d.store(c0_f, o_econ, [arith.addi(i3, c2_idx)])
-                    scf.yield_([c0_i32] if words_only else [])
-                if words_only:
-                    has_tiles = arith.cmpi(arith.CmpIPredicate.ne, if_st.results[0], c0_i32)
-                    store_word(_ptx_vote_ballot_masked(has_tiles, member), o_tile_words)
+                    scf.yield_([])
 
-        _run_fwd_2dgs_proj(
-            m_ref, q_ref, s_ref, vm_ref, k_ref, eop_ref, num_ref, *out_refs, bc_arg, nb_arg
-        )
-
-    out_shape = (
-        jax.ShapeDtypeStruct((n_total * 2,), jnp.int32),
-        jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
-        jax.ShapeDtypeStruct((n_total,), jnp.float32),
-        jax.ShapeDtypeStruct((n_total * 9,), jnp.float32),
-        jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
-    ) + (
-        (
-            jax.ShapeDtypeStruct((n_total * 2,), jnp.float32),
-            jax.ShapeDtypeStruct((n_total * 3,), jnp.float32),
-        )
-        if has_ell_opa
-        else ()
-    )
-    if fuse_activations:
-        out_shape += (jax.ShapeDtypeStruct((n_total,), jnp.float32),)
-    if has_tc:
-        out_shape += (jax.ShapeDtypeStruct((n_total,), jnp.int32),)
-    words = jax.ShapeDtypeStruct((B * C * cdiv(N, 32),), jnp.int32)
-    out_shape += (words,) * (emit_words + words_only)
+        _run_fwd_2dgs_proj(*k_args, bc_arg, nb_arg)
 
     _check_i32_offsets(*(spec.size for spec in jax.tree.leaves(out_shape)))
     return mgpu_call(
@@ -663,7 +724,4 @@ def _proj_2dgs_fwd_pallas(
         grid=(B * C, cdiv(N, block)),
         pdl_wait=True,
         pdl_launch=True,
-    )(
-        *(m_f, q_f, s_f, vm_f, k_f, eopa_arg),
-        jnp.asarray(N if num_gaussians is None else num_gaussians, jnp.int32).reshape(1),
-    )
+    )(*inputs)

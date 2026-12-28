@@ -339,16 +339,16 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
 
     def fwd(*args, **kwargs):
         out = orig_fwd(*args, **kwargs)
+        if kwargs.get("row_inputs") is not None:
+            calls.append("rows")
+            rows, depths, counts, ellipses, words, tile_words = out
+            has_tiles = _unpack_vis_words(tile_words, kwargs["N"])
+            rows, depths, ellipses = (poison(x, has_tiles) for x in (rows, depths, ellipses))
+            counts = jnp.where(has_tiles, counts, 0x7654321)
+            return rows, depths, counts, ellipses, words, tile_words
         if not kwargs.get("visible_only"):
             return out
         calls.append("fwd")
-        if kwargs.get("num_gaussians") is not None:
-            calls.append("words")
-            rad, *values, counts, words, tile_words = out
-            vis, has_tiles = (_unpack_vis_words(x, kwargs["N"]) for x in (words, tile_words))
-            rad = jnp.where(vis[:, None], rad.reshape(-1, 2), 0x7654321).reshape(-1)
-            counts = jnp.where(has_tiles, counts, 0x7654321)
-            return rad, *(poison(x, vis) for x in values), counts, words, tile_words
         rad = out[0]
         words = out[-1]
         has_tc = kwargs.get("tile_count_spec") is not None
@@ -402,34 +402,37 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
         monkeypatch.setattr(rasterize_2dgs, "_pack_aos_2dgs_pallas", pack)
         monkeypatch.setattr(rasterize_2dgs, "_backward_2dgs_pallas", raster_bwd)
         geometry = dict(normal_loss_weight=0.05, dist_loss_weight=0.01)
+        sizes = dict(strategy=DefaultStrategy(refine_scale2d_stop_iter=100))
         cases = [
             dict(),
             geometry,
             dict(strategy=MCMCStrategy(), **geometry),
             dict(scale_reg=0.01),
+            sizes,
         ]
         refs = []
         for kw in cases:
             refs.append(run(**kw))
             assert not calls  # dense depth sort below _COMPACT_VIS_IDS_MIN rows
         monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 65_536)
-        paths = ("pack_sh3", "sh") if _mgpu._is_blackwell() else ("sh",)
-        for path in paths:
+        # Without Blackwell instructions, other kernels evaluate the colors and pack the rows.
+        for is_blackwell in {_mgpu._is_blackwell(), False}:
             with monkeypatch.context() as m:
-                if path == "sh":
-                    m.setattr(_mgpu, "_is_blackwell", lambda: False)
+                m.setattr(_mgpu, "_is_blackwell", lambda x=is_blackwell: x)
                 out = run(**cases[1])
-            words = {"words"} if path == "pack_sh3" else set()
-            assert set(calls) == {"fwd", "adam", path, "mask", "zero_words"} | words
+            project = {"rows"} if is_blackwell else {"fwd", "sh"}
+            assert set(calls) == {"adam", "mask", "zero_words"} | project
             (loss_a, p_a, *rest_a), (loss_r, p_r, *rest_r) = out, refs[1]
             _assert_leaves_close((loss_a, rest_a), (loss_r, rest_r))
             for actual, expected in zip(jax.tree.leaves(p_a), jax.tree.leaves(p_r), strict=True):
                 np.testing.assert_allclose(actual, expected, rtol=0, atol=3.5e-3, equal_nan=False)
             calls.clear()
-        of_path = {"pack_sh3", "words"} if _mgpu._is_blackwell() else {"sh"}
+        project = {"rows"} if _mgpu._is_blackwell() else {"fwd", "sh"}
         for kw, ref in zip(cases, refs, strict=True):
             out = run(**kw)
-            assert set(calls) == {"fwd", "adam", "mask", "zero_words"} | of_path
+            if kw is sizes and _mgpu._is_blackwell():
+                project = {"fwd", "pack_sh3"}  # The statistics of the radii need the radii.
+            assert set(calls) == {"adam", "mask", "zero_words"} | project
             # Atomic summation order can flip the sign of a near-zero quaternion gradient (turning
             # an isotropic surfel in its plane has none), and Adam's two steps then move it by
             # 1.7e-3 either way (also between two reference runs). The moments and statistics hold
@@ -1091,6 +1094,38 @@ def _raw_gaussians(n: int, seed: int):
     return *(jnp.asarray(x, jnp.float32) for x in values), jnp.asarray(view), jnp.asarray(K)
 
 
+def _raw_colors(n: int, degree: int):
+    """Trainable coefficients, and all of degree 3 with zeros above ``degree``."""
+    rng = np.random.default_rng(degree)
+    sh0 = jnp.asarray(rng.normal(size=(n, 1, 3)), jnp.float32)
+    shN = jnp.asarray(0.3 * rng.normal(size=(n, 15, 3)), jnp.float16)
+    used = jnp.arange(15)[:, None] < (degree + 1) ** 2 - 1
+    return sh0, shN, (sh0, jnp.where(used, shN.astype(jnp.float32), 0.0))
+
+
+def _with_padding(means, logits, seen: np.ndarray, num: int):
+    """Replace the Gaussians after the first ``num`` ones by those of a padding.
+
+    A projection to rows does not read the groups of 32 Gaussians after the first ``num``, which
+    would be visible here. The other ones are transparent, as in the padding of a training.
+    """
+    index = jnp.arange(len(means))
+    hidden, is_last_group = index >= num, index // 32 == (num - 1) // 32
+    logits = jnp.where(hidden, jnp.where(is_last_group, -20.0, 1.0), logits)
+    means = jnp.where(hidden[:, None], means[int(np.argmax(seen))], means)
+    return means, logits, seen & ~np.asarray(hidden)
+
+
+def _in_groups(rows: np.ndarray) -> np.ndarray:
+    """All rows of the groups of 32 in which one is set."""
+    return np.repeat(np.bitwise_or.reduceat(rows, np.arange(0, len(rows), 32)), 32)[: len(rows)]
+
+
+def _assert_same_bits(actual, expected):
+    actual, expected = (np.asarray(x, np.float32).view(np.uint32) for x in (actual, expected))
+    np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.gpu
 @pytest.mark.pallas
 @pytest.mark.parametrize("degree", [0, 2, 3])
@@ -1101,17 +1136,13 @@ def test_projection_to_rows(n, antialiased, degree):
     from splatax._src.pallas.projection import fully_fused_projection_pallas, project_rows_pallas
 
     means, quats, log_scales, logits, view, K = _raw_gaussians(n, seed=n)
-    rng = np.random.default_rng(degree)
-    sh0 = jnp.asarray(rng.normal(size=(n, 1, 3)), jnp.float32)
-    shN = jnp.asarray(0.3 * rng.normal(size=(n, 15, 3)), jnp.float16)
+    sh0, shN, coeffs = _raw_colors(n, degree)
     num, spec = n - 40, (16, 6, 4, False)
     options = dict(calc_compensations=antialiased, tile_count_spec=spec)
     radii, means2d, depths, conics, opacities, _, _ = fully_fused_projection_pallas(
         means, None, quats, log_scales, view[None], K[None], 96, 64,
         opacities=logits, defer_activation_bwd=True, compute_cam_grad=False, **options,
     )  # fmt: skip
-    used = jnp.arange(15)[:, None] < (degree + 1) ** 2 - 1
-    coeffs = sh0, jnp.where(used, shN.astype(jnp.float32), 0.0)
     with _backend_env("pallas"):
         colors = ops.spherical_harmonics(3, means, view[None], coeffs, clamp_rgb=True)
     expected = _pack_aos_3dgs_pallas(
@@ -1121,46 +1152,112 @@ def test_projection_to_rows(n, antialiased, degree):
         aos_stride=12,
     ).reshape(n, 12)
 
-    # The kernel does not read the groups of 32 Gaussians after the first ``num``. The other ones
-    # after these are transparent, as in the padding of a training.
     seen = np.asarray(jnp.all(radii[0] > 0, axis=-1))
-    hidden = jnp.arange(n) >= num
-    is_last_group = jnp.arange(n) // 32 == (num - 1) // 32
-    logits = jnp.where(hidden, jnp.where(is_last_group, -20.0, 1.0), logits)
+    means, logits, seen = _with_padding(means, logits, seen, num)
     rows, z, counts, vis_words, tile_words = project_rows_pallas(
-        jnp.where(hidden[:, None], means[jnp.argmax(seen)], means),
-        quats, log_scales, logits, sh0, shN, jnp.int32(degree), view[None], K[None], 96, 64,
+        means, quats, log_scales, logits, sh0, shN, jnp.int32(degree), view[None], K[None], 96, 64,
         num_gaussians=jnp.int32(num), eps2d=0.3, near_plane=0.01, far_plane=1e10,
         radius_clip=0.0, **options,
     )  # fmt: skip
-    seen = seen & ~np.asarray(hidden)
     has_tiles = np.asarray(_unpack_vis_words(tile_words, n))
     np.testing.assert_array_equal(vis_words[0], _pack_vis_words(seen))
     assert 0.1 * n < has_tiles.sum() <= seen.sum() < n and not np.any(has_tiles & ~seen)
-    written = has_tiles.copy()
-    for i in range(0, n, 32):
-        written[i : i + 32] = has_tiles[i : i + 32].any()
+    written = _in_groups(has_tiles)
     np.testing.assert_array_equal(counts[0][written] > 0, has_tiles[written])
     np.testing.assert_array_equal(z[0][has_tiles], depths[0][has_tiles])
-    np.testing.assert_array_equal(
-        np.asarray(rows[0][has_tiles]).view(np.uint32),
-        np.asarray(expected[has_tiles]).view(np.uint32),
-    )
+    _assert_same_bits(rows[0][has_tiles], expected[has_tiles])
     np.testing.assert_array_equal(rows[0][written & ~has_tiles], 0.0)
 
 
 @pytest.mark.gpu
 @pytest.mark.pallas
-@pytest.mark.parametrize("is_inference", [False, True])
-def test_projected_tile_counts_match_the_rows(is_inference):
+@pytest.mark.parametrize("n,degree,has_depth", [(77, 3, False), (333, 0, True), (4321, 2, True)])
+def test_projection_to_rows_2dgs(monkeypatch, n, degree, has_depth):
+    """The rows, ellipses and tile lists of surfels equal those of separate kernels."""
+    from splatax._src.constants import FILTER_INV_SQUARE_2DGS
+    from splatax._src.pallas import isect
+    from splatax._src.pallas.projection_2dgs import (
+        fully_fused_projection_2dgs_pallas,
+        project_rows_2dgs_pallas,
+    )
+
+    monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1024)
+    means, quats, log_scales, logits, view, K = _raw_gaussians(n, seed=n)
+    sh0, shN, coeffs = _raw_colors(n, degree)
+    num = n - 40
+    is_inline = isect.should_use_inline_meta_3dgs(n, 1, 6, 4)
+    assert is_inline == (n > 1024)
+    options = dict(tile_count_spec=(16, 6, 4, is_inline))
+    outputs = fully_fused_projection_2dgs_pallas(
+        means, quats, log_scales, view[None], K[None], 96, 64, ell_opacities=logits,
+        ell_include_lp_pad=False, defer_activation_bwd=True, **options,
+    )  # fmt: skip
+    seen = np.asarray(jnp.all(outputs[0][0] > 0, axis=-1))
+    with _backend_env("pallas"):
+        colors = ops.spherical_harmonics(3, means, view[None], coeffs, clamp_rgb=True)[0]
+    means, logits, seen = _with_padding(means, logits, seen, num)
+    rows, z, counts, ellipses, vis_words, tile_words = project_rows_2dgs_pallas(
+        means, quats, log_scales, logits, sh0, shN, jnp.int32(degree), view[None], K[None], 96, 64,
+        num_gaussians=jnp.int32(num), near_plane=0.01, far_plane=1e10, radius_clip=0.0,
+        has_depth=has_depth, **options,
+    )  # fmt: skip
+
+    radii, means2d, depths, transforms, normals, centers, conics, opacities, all_counts = (
+        np.asarray(x[0]) for x in outputs
+    )
+    has_tiles = seen & (all_counts != 0)
+    np.testing.assert_array_equal(vis_words[0], _pack_vis_words(seen))
+    np.testing.assert_array_equal(tile_words[0], _pack_vis_words(has_tiles))
+    assert 0.1 * n < has_tiles.sum() <= seen.sum() < n
+    np.testing.assert_array_equal(z[0][has_tiles], depths[has_tiles])
+    written = _in_groups(has_tiles)
+    np.testing.assert_array_equal(counts[0][written], np.where(has_tiles, all_counts, 0)[written])
+    values = [transforms.reshape(n, 9), means2d, opacities[:, None], normals, colors]
+    if has_depth:
+        values.append(depths[:, None])
+    expected = np.concatenate(values, axis=1)
+    expected = np.pad(expected, ((0, 0), (0, rows.shape[-1] - expected.shape[1])))
+    _assert_same_bits(rows[0][has_tiles], expected[has_tiles])
+    expected = np.concatenate([centers, conics, radii.view(np.float32)], axis=1)
+    _assert_same_bits(ellipses[0][has_tiles][:, :7], expected[has_tiles])
+
+    # The lists only hold the surfels with tiles. What the kernel does not write is not used.
+    options = dict(
+        max_isects=65_536, skip_tail=True, return_pair_count=True,
+        lp_filter_inv_sq=FILTER_INV_SQUARE_2DGS,
+    )  # fmt: skip
+    lists = isect.isect_tiles_pallas(
+        *(jnp.asarray(x)[None] for x in (means2d, radii * seen[:, None], depths)), 16, 6, 4,
+        conics=jnp.asarray(conics)[None], opacities=jnp.asarray(opacities)[None],
+        ell_means2d=jnp.asarray(centers)[None], **options,
+    )  # fmt: skip
+    from_rows = isect.isect_tiles_pallas(
+        jnp.zeros((1, n, 2)), jnp.zeros(1, jnp.int32), jnp.where(has_tiles, z, jnp.nan), 16, 6, 4,
+        packed_aos=jnp.where(has_tiles[:, None], rows, jnp.nan),
+        ellipses=jnp.where(has_tiles[:, None], ellipses, jnp.nan),
+        precomputed_counts=(jnp.where(has_tiles, counts, 0x7654321), is_inline),
+        tile_words=tile_words, min_depth=0.01, **options,
+    )  # fmt: skip
+    num_pairs = int(lists[3][0])
+    assert int(from_rows[3][0]) == num_pairs > has_tiles.sum()
+    for x, y in zip(from_rows[1:3], lists[1:3], strict=True):
+        np.testing.assert_array_equal(x[:num_pairs], y[:num_pairs])
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize("kind", ["3dgs", "2dgs", "inference"])
+def test_projected_tile_counts_match_the_rows(kind):
     """The tile lists are computed from the rows, whose conics are rounded once more.
 
     The search ends at neighboring positions between which a Gaussian reaches one more tile, or one
     less. There, the last bit of the conic can decide.
     """
+    from splatax._src.constants import FILTER_INV_SQUARE_2DGS
     from splatax._src.pallas._inference_proj import infer_proj_sh_pallas
     from splatax._src.pallas.isect import _count_tiles_pallas
     from splatax._src.pallas.projection import project_rows_pallas
+    from splatax._src.pallas.projection_2dgs import project_rows_2dgs_pallas
 
     sizes, num_x, spec = np.linspace(4.0, 40.0, 150), 401, (16, 32, 32, False)
     n, unused = len(sizes) * num_x, jnp.zeros((1,), jnp.float32)
@@ -1173,7 +1270,24 @@ def test_projected_tile_counts_match_the_rows(is_inference):
     def count(x):
         """Numbers of tiles from the projection and from its rows."""
         means = jnp.stack([x, jnp.zeros(n), jnp.ones(n)], axis=-1)
-        if is_inference:
+        splats = means, quats, jnp.log(scales), jnp.zeros(n), jnp.zeros((n, 1, 3))
+        camera = jnp.zeros((n, 15, 3), jnp.float16), jnp.int32(0), view[None], K[None], 512, 512
+        planes = dict(near_plane=0.01, far_plane=1e10, radius_clip=0.0)
+        grid = dict(n_entries=n, tile_size=16, tile_width=32, tile_height=32, use_accutile=True)
+        if kind == "2dgs":
+            rows, _, counts, ellipses, *_ = project_rows_2dgs_pallas(
+                *splats, *camera, num_gaussians=jnp.int32(n), tile_count_spec=spec,
+                has_depth=False, **planes,
+            )  # fmt: skip
+            means2d, opacities = rows[0, :, 9:11], rows[0, :, 11]
+            centers, conics, radii = jnp.split(ellipses[0, :, :7], (2, 5), axis=1)
+            of_rows = _count_tiles_pallas(
+                means2d.reshape(-1), radii.reshape(-1).view(jnp.int32), conics.reshape(-1),
+                opacities, ell_m2d_1d=centers.reshape(-1), lp_filter_inv_sq=FILTER_INV_SQUARE_2DGS,
+                **grid,
+            )  # fmt: skip
+            return counts.reshape(-1), of_rows
+        if kind == "inference":
             packed = jnp.concatenate([quats, scales, jnp.full((n, 1), 0.5)], axis=-1)
             radii, *_, rows, counts = infer_proj_sh_pallas(
                 means.T, packed.astype(jnp.float16), jnp.zeros((n, 3), jnp.float16), view, K, 512,
@@ -1182,16 +1296,13 @@ def test_projected_tile_counts_match_the_rows(is_inference):
             )  # fmt: skip
         else:
             rows, _, counts, *_ = project_rows_pallas(
-                means, quats, jnp.log(scales), jnp.zeros(n), jnp.zeros((n, 1, 3)),
-                jnp.zeros((n, 15, 3), jnp.float16), jnp.int32(0), view[None], K[None], 512, 512,
-                num_gaussians=jnp.int32(n), tile_count_spec=spec, eps2d=0.3, near_plane=0.01,
-                far_plane=1e10, radius_clip=0.0, calc_compensations=False,
+                *splats, *camera, num_gaussians=jnp.int32(n), tile_count_spec=spec, eps2d=0.3,
+                calc_compensations=False, **planes,
             )  # fmt: skip
             radii = jnp.ones((n, 2), jnp.int32)
         of_rows = _count_tiles_pallas(
-            rows.reshape(-1), radii.reshape(-1), unused, unused, n_entries=n, tile_size=16,
-            tile_width=32, tile_height=32, use_accutile=True, row_stride=rows.shape[-1],
-        )  # fmt: skip
+            rows.reshape(-1), radii.reshape(-1), unused, unused, row_stride=rows.shape[-1], **grid
+        )
         return counts.reshape(-1), of_rows
 
     # Positions as the integers of their bits, first over the width of one tile.
@@ -1311,32 +1422,6 @@ def test_projection_2dgs_vis_words_and_visible_only(n, c):
             rtol=0 if c == 1 else 1e-5,
             atol=0 if c == 1 else 1e-6 * float(np.abs(b_rows).max()),
         )
-    if c > 1:
-        return
-
-    # A training step only needs the words, and leaves out the padding after ``num`` rows.
-    num, counts = n - 9, dict(tile_count_spec=(16, 6, 4, False))
-    args = (quats, scales, jnp.asarray(vms), Ks, w_px, h_px)
-    full = fully_fused_projection_2dgs_pallas(means, *args, ell_opacities=opacities, **counts)
-    padded = means.at[num:].set(means[jnp.argmax(vis[0])])
-    *actual, seen, has_tiles = fully_fused_projection_2dgs_pallas(
-        padded,
-        *args,
-        ell_opacities=opacities,
-        visible_only=True,
-        vis_words=True,
-        num_gaussians=jnp.int32(num),
-        **counts,
-    )
-    last = -(-num // 32) * 32  # The rows of the last word are read.
-    seen_rows = np.asarray(_unpack_vis_words(seen, n))
-    np.testing.assert_array_equal(seen_rows[:num], vis[0, :num])
-    assert not seen_rows[last:].any()
-    rows = seen_rows & (np.arange(n) < num)
-    has_tiles = np.asarray(_unpack_vis_words(has_tiles, n))
-    np.testing.assert_array_equal(has_tiles[:num], (rows & (np.asarray(full[7][0]) > 0))[:num])
-    for a, b in zip(actual, full, strict=True):
-        np.testing.assert_array_equal(np.asarray(a[0])[rows], np.asarray(b[0])[rows])
 
 
 @pytest.mark.gpu

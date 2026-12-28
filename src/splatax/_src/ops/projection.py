@@ -411,7 +411,6 @@ def project_2dgs(
     _vis_words: bool = False,
     _defer_activation_bwd: bool = False,
     _tile_count_spec: tuple[int, int, int] | tuple[int, int, int, bool] | None = None,
-    _num_gaussians: Array | None = None,
 ):
     """Project 2D Gaussian surfels (2DGS) onto the image plane of every camera.
 
@@ -442,8 +441,6 @@ def project_2dgs(
         _vis_words: Internal (Pallas and CuTe). Append visibility words, ``int32``
             ``(..., C, ceil(N / 32))``: bit ``j`` of word ``w`` is set when both radii of
             surfel ``32 * w + j`` are positive.
-        _num_gaussians: Pallas trainer only. Number of rows that are in use. Only the visibility
-            words then tell which surfels are visible, and nothing is written for the others.
 
     Returns:
         The tuple ``(radii, means2d, depths, ray_transforms, normals)``.
@@ -487,14 +484,11 @@ def project_2dgs(
             vis_words=_vis_words,
             defer_activation_bwd=_defer_activation_bwd,
             tile_count_spec=_tile_count_spec,
-            num_gaussians=_num_gaussians,
         )
     if _defer_activation_bwd:
         raise ValueError("_defer_activation_bwd for 2DGS is only supported on the Pallas backend")
     if _tile_count_spec is not None:
         raise ValueError("_tile_count_spec for 2DGS is only supported on the Pallas backend")
-    if _num_gaussians is not None:
-        raise ValueError("_num_gaussians is only supported on the Pallas backend")
     if use_cute(means.dtype) and proj2d_base_supported:
         from ..cute.projection_2dgs import fully_fused_projection_2dgs_cute
 

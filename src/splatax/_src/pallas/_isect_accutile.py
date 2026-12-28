@@ -59,6 +59,23 @@ def _mlir_load_row_geometry(rows: ir.Value, i: ir.Value, stride: int) -> tuple[i
     return mx, my, *_mlir_conic_of_row((s0, s1, s2)), opacity
 
 
+def _mlir_load_surfel_geometry(
+    rows: ir.Value, ellipses: ir.Value, i: ir.Value, stride: int
+) -> tuple[ir.Value, ...]:
+    """2D mean, opacity, center and conic of the ellipse, and radii (int32) of surfel ``i``.
+
+    They come from two results of :func:`.projection_2dgs.project_rows_2dgs_pallas`.
+    """
+    i32, i64 = (ir.IntegerType.get_signless(bits) for bits in (32, 64))
+    i = arith.extsi(i64, i)
+    first = arith.muli(i, arith.constant(i64, stride))
+    _, mx, my, opacity = _ptx_ld_global_v4_f32(rows, arith.addi(first, arith.constant(i64, 8)))
+    first = arith.muli(i, arith.constant(i64, 8))
+    ex, ey, a, b = _ptx_ld_global_v4_f32(ellipses, first)
+    c, rx, ry, _ = _ptx_ld_global_v4_f32(ellipses, arith.addi(first, arith.constant(i64, 4)))
+    return mx, my, opacity, ex, ey, a, b, c, *(arith.bitcast(i32, x) for x in (rx, ry))
+
+
 def _mlir_accutile_span_bounds(
     emin: ir.Value,
     emax: ir.Value,
