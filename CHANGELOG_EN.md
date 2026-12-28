@@ -60,6 +60,7 @@ Up to 0.1.10, the API followed `gsplat`. It now follows JAX and Flax: Gaussians,
 - `examples/av_trainer.py` trained without compilation. A step now takes 22 ms instead of 2.9 s.
 
 ### Fixed
+- On a GPU, the tile lists of 2DGS lacked some of the surfels that are seen almost edge-on, which changed one or two pixels of an image by up to 0.04 (0.1.3 to 0.1.10). The rounding errors of the ellipses around these surfels were larger than the surfels are thick. In large images, the lists also had many unnecessary entries for the same reason.
 - The model of a `--deterministic` run could differ in its last bits between two runs on a busy GPU, because XLA measures while it compiles which implementation of a small sum is faster. The steps are now compiled without these measurements. For 0.1.10, `XLA_FLAGS=--xla_gpu_autotune_level=0` has the same effect.
 - On a GPU, `spherical_harmonics` read beyond the end of the coefficients for some shapes that need broadcasting, such as `(2, 1, N, K, 3)` with a batch of `(2, 3)` scenes. `splatax.ops.spherical_harmonics` evaluates these shapes in pure JAX.
 - A batch of scenes that share cameras with lens distortion got wrong images from the unscented transform (3DGUT).

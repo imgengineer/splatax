@@ -24,7 +24,12 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
-from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, GAUSSIAN_EXTEND
+from ..constants import (
+    ALPHA_THRESHOLD,
+    ELLIPSE_PADDING_2DGS,
+    FILTER_INV_SQUARE_2DGS,
+    GAUSSIAN_EXTEND,
+)
 from ._isect_accutile import _mlir_accutile_count_2dgs
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_WO
@@ -67,6 +72,10 @@ def _mlir_eval_2dgs_ell_conic(
         inv_dt,
         math_d.fma(t, math_d.fma(M10, M20, arith.mulf(M11, M21)), arith.negf(arith.mulf(M12, M22))),
     )
+    # From here on relative to the center. The rounding errors of squared pixel coordinates can be
+    # larger than the thickness of a surfel that is seen almost edge-on.
+    M00, M01, M02 = (math_d.fma(arith.negf(ex), z, x) for x, z in zip(ms[:3], ms[6:], strict=True))
+    M10, M11, M12 = (math_d.fma(arith.negf(ey), z, y) for y, z in zip(ms[3:6], ms[6:], strict=True))
     q00 = math_d.fma(
         t, math_d.fma(M00, M00, arith.mulf(M01, M01)), arith.negf(arith.mulf(M02, M02))
     )
@@ -76,18 +85,17 @@ def _mlir_eval_2dgs_ell_conic(
     q11 = math_d.fma(
         t, math_d.fma(M10, M10, arith.mulf(M11, M11)), arith.negf(arith.mulf(M12, M12))
     )
-    s00 = math_d.fma(ex, ex, arith.negf(arith.mulf(inv_dt, q00)))
-    s01 = math_d.fma(ex, ey, arith.negf(arith.mulf(inv_dt, q01)))
-    s11 = math_d.fma(ey, ey, arith.negf(arith.mulf(inv_dt, q11)))
+    s00, s01, s11 = (arith.negf(arith.mulf(inv_dt, q)) for q in (q00, q01, q11))
+    pad = math_d.fma(
+        arith.constant(f32, ELLIPSE_PADDING_2DGS), arith.addf(s00, s11), arith.constant(f32, 1e-4)
+    )
     if include_lp_pad:
         ddx = arith.subf(ex, mx)
         ddy = arith.subf(ey, my)
         dm = _ptx_sqrt_approx(math_d.fma(ddx, ddx, arith.mulf(ddy, ddy)))
         r_lp = _ptx_sqrt_approx(arith.mulf(t, c_inv_flt))
         r2 = arith.addf(r_lp, dm)
-        pad = math_d.fma(r2, r2, arith.constant(f32, 1e-4))
-    else:
-        pad = arith.constant(f32, 1e-4)
+        pad = math_d.fma(r2, r2, pad)
     inv_t = arith.divf(arith.constant(f32, 1.005), t)
     e00 = arith.addf(s00, pad)
     e11 = arith.addf(s11, pad)

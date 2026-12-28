@@ -10,7 +10,12 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.memory import SmemAllocator
 
-from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, GAUSSIAN_EXTEND
+from ..constants import (
+    ALPHA_THRESHOLD,
+    ELLIPSE_PADDING_2DGS,
+    FILTER_INV_SQUARE_2DGS,
+    GAUSSIAN_EXTEND,
+)
 from ._common import _ld_global_v4_f32, _st_global_v4_f32, _warp_sum, _zero_vec4
 
 
@@ -40,20 +45,25 @@ def _eval_2dgs_ell_conic(
     inv_dt = cute.Float32(1.0) / safe_dt
     ex = inv_dt * (t * (M00 * M20 + M01 * M21) - M02 * M22)
     ey = inv_dt * (t * (M10 * M20 + M11 * M21) - M12 * M22)
-    q00 = t * (M00 * M00 + M01 * M01) - M02 * M02
-    q01 = t * (M00 * M10 + M01 * M11) - M02 * M12
-    q11 = t * (M10 * M10 + M11 * M11) - M12 * M12
-    s00 = ex * ex - inv_dt * q00
-    s01 = ex * ey - inv_dt * q01
-    s11 = ey * ey - inv_dt * q11
-    pad = cute.Float32(1e-4)
+    # From here on relative to the center. The rounding errors of squared pixel coordinates can be
+    # larger than the thickness of a surfel that is seen almost edge-on.
+    u0 = M00 - ex * M20
+    u1 = M01 - ex * M21
+    u2 = M02 - ex * M22
+    v0 = M10 - ey * M20
+    v1 = M11 - ey * M21
+    v2 = M12 - ey * M22
+    s00 = -inv_dt * (t * (u0 * u0 + u1 * u1) - u2 * u2)
+    s01 = -inv_dt * (t * (u0 * v0 + u1 * v1) - u2 * v2)
+    s11 = -inv_dt * (t * (v0 * v0 + v1 * v1) - v2 * v2)
+    pad = cute.Float32(ELLIPSE_PADDING_2DGS) * (s00 + s11) + cute.Float32(1e-4)
     if cutlass.const_expr(include_lp_pad):
         ddx = ex - mx
         ddy = ey - my
         dm = cute.sqrt(ddx * ddx + ddy * ddy)
         r_lp = cute.sqrt(t * cute.Float32(1.0 / FILTER_INV_SQUARE_2DGS))
         r2 = r_lp + dm
-        pad = r2 * r2 + cute.Float32(1e-4)
+        pad = r2 * r2 + pad
     inv_t = cute.Float32(1.005) / t
     e00 = s00 + pad
     e11 = s11 + pad

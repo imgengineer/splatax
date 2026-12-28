@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 import splatax._src.ops as ops
 from _pallas_helpers import (
@@ -1335,6 +1336,75 @@ def test_2dgs_warp_culling_is_exact(seed: int, backend: str, monkeypatch: pytest
     for got, ref in zip(grads_on, grads_off, strict=True):
         scale = float(np.nanmax(np.abs(ref))) if np.isfinite(ref).any() else 1.0
         np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5 * max(scale, 1.0))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("pallas", marks=pytest.mark.pallas),
+        pytest.param("cute", marks=pytest.mark.cute),
+    ],
+)
+def test_2dgs_tile_lists_of_surfels_seen_edge_on(backend: str):
+    """A tile lists each surfel that covers one of its pixels, and not many others.
+
+    This only holds for the tiles that the box of ``radii`` touches, like in gsplat.
+    """
+    rng = np.random.default_rng(0)
+    n, width, height, focal, ts = 60_000, 4096, 2048, 3600.0, 16
+    quats = rng.normal(size=(n, 4)).astype(np.float32)
+    axes = Rotation.from_quat(quats, scalar_first=True).as_matrix()
+    # Positions from which the camera is almost in the plane of the surfel
+    tilt = np.exp(rng.uniform(np.log(1e-5), np.log(0.1), n)) * rng.choice([-1.0, 1.0], n)
+    u = rng.uniform(-0.5, 0.5, n) * width / focal
+    v = (tilt - axes[:, 2, 2] - axes[:, 0, 2] * u) / axes[:, 1, 2]
+    kept = np.abs(v) < 0.45 * height / focal
+    quats, axes, u, v = quats[kept], axes[kept], u[kept], v[kept]
+    n = len(u)
+    depth = rng.uniform(1.0, 8.0, n)[:, None]
+    means = (np.stack([u, v, np.ones(n)], axis=1) * depth).astype(np.float32)
+    # One standard deviation is 0.5 to 30 pixels long.
+    sizes = np.exp(rng.uniform(np.log(0.5), np.log(30.0), size=(n, 3)))
+    scales = (sizes * depth / focal).astype(np.float32)
+    opacities = rng.uniform(0.02, 0.99, n).astype(np.float32)
+    k_mat = np.array([[focal, 0.0, width / 2], [0.0, focal, height / 2], [0.0, 0.0, 1.0]])
+    with _backend_env(backend):
+        info = render(
+            ActivatedGaussians(
+                *(jnp.asarray(a) for a in (means, quats, scales, opacities)),
+                jnp.zeros((n, 1, 3)),
+                jnp.zeros((n, 0, 3)),
+            ),
+            Cameras(jnp.eye(4)[None], jnp.asarray(k_mat[None], jnp.float32), width, height),
+            RenderConfig(method="2dgs", info=True),
+        ).info
+    num_pairs, size = int(info.tiles.num_pairs), np.array([width, height]) // ts
+    first = np.append(np.asarray(info.tiles.offsets).reshape(-1), num_pairs)
+    tiles = [[] for _ in range(n)]
+    listed = np.repeat(np.arange(size.prod()), np.diff(first))
+    for i, tile in zip(np.asarray(info.tiles.gaussian_ids)[:num_pairs], listed, strict=True):
+        tiles[i].append(tile)
+
+    transforms = k_mat @ np.concatenate(
+        [axes[:, :, :2] * scales[:, None, :2], means[:, :, None]], 2
+    )
+    means2d, radii = (np.asarray(a).reshape(n, 2) for a in (info.means2d, info.radii))
+    low = np.clip(np.floor((means2d - radii) / ts), 0, size).astype(int) * ts
+    high = np.clip(np.ceil((means2d + radii) / ts), 0, size).astype(int) * ts
+    num_covered = 0
+    for i in np.flatnonzero(np.all(radii > 0, axis=1)):
+        m0, m1, m2 = transforms[i]
+        py, px = np.mgrid[low[i, 1] : high[i, 1], low[i, 0] : high[i, 0]]
+        ray = np.cross((px[..., None] + 0.5) * m2 - m0, (py[..., None] + 0.5) * m2 - m1)
+        alpha = opacities[i] * np.exp(
+            -0.5 * (ray[..., 0] ** 2 + ray[..., 1] ** 2) / ray[..., 2] ** 2
+        )
+        covered = np.unique((py // ts * size[0] + px // ts)[alpha > 1.001 / 255.0])
+        assert set(covered) <= set(tiles[i])
+        num_covered += len(covered)
+    # If rounding errors decide about the ellipse of a surfel, its list has all tiles of the box.
+    assert num_pairs < 3.5 * num_covered
 
 
 @pytest.mark.gpu

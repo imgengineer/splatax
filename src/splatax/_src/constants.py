@@ -33,6 +33,10 @@ SH_C4_3B: float = 2.007139630671868
 SH_C4_4A: float = 1.984313483298443
 SH_C4_4B: float = 1.006230589874905
 
+# The ellipse around a surfel for the tile lists gets this part of its squared extents as additional
+# squared thickness. Otherwise, float32 cannot represent the conic of a surfel seen edge-on.
+ELLIPSE_PADDING_2DGS: float = 3e-5
+
 # Largest capacity of the tile-Gaussian intersection buffer: its offsets are int32, and it grows
 # in powers of two.
 MAX_ISECTS: int = 1 << 30
