@@ -90,7 +90,7 @@ def mgpu_build_tile_order_lpt(
     block = warps * 32
     # Rows of 32 tiles on the path for each warp.
     steps = pl.cdiv(total_tiles, block)
-    in_smem = total_tiles <= 1 << 15
+    in_smem = total_tiles <= 1 << 14  # A block of a GeForce has less than 100 KB.
 
     from ._mgpu import mgpu_call
     from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO

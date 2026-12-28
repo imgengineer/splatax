@@ -23,11 +23,14 @@ from splatax.cameras import UnscentedTransform
 
 @pytest.mark.gpu
 @pytest.mark.pallas
-@pytest.mark.parametrize("images, th, tw", [(2, 33, 83), (1, 90, 100), (3, 104, 107)])
+@pytest.mark.parametrize(
+    "images, th, tw", [(2, 33, 83), (1, 90, 100), (1, 128, 128), (1, 135, 240), (3, 104, 107)]
+)
 def test_lpt_stable_snake_order(images, th, tw):
     """Include equal buckets across warps, multiple cameras and a short last band.
 
-    The last size has too many tiles for the shared memory.
+    The last two sizes, one of them an image of 3840 x 2160 pixels, have too many tiles for the
+    shared memory.
     """
     from splatax._src.pallas._worklist import mgpu_build_tile_order_lpt
 
