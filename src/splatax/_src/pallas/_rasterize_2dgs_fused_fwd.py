@@ -469,10 +469,12 @@ def _forward_2dgs_pallas_fused(
                     def _prepare_chunk(buf_slot: ir.Value, rel_base: ir.Value) -> None:
                         """Turn the transforms of a chunk into cofactors, its indices into blocks.
 
-                        The lanes that have loaded the chunk find for all warps which blocks of
-                        4 x 4 pixels each surfel reaches.
+                        Each lane finds for all warps which blocks of 4 x 4 pixels the surfel that it
+                        has loaded itself reaches.
                         """
-                        slot = arith.addi(arith.muli(buf_slot, c_chunk_i32), tid_i32)
+                        slot = arith.addi(
+                            arith.muli(buf_slot, c_chunk_i32), arith.xori(tid_i32, _int(31))
+                        )
                         place = _smem_addr_u32(b_idx_f, slot)
 
                         def prepare() -> list[ir.Value]:
@@ -506,7 +508,7 @@ def _forward_2dgs_pallas_fused(
                             is_there = _compare("sge", gid, c0_i32)
                             (blocks,) = _if(is_there, prepare, [c0_i32], [i32])
                             _ptx_st_shared_i32(blocks, place)
-                            step = arith.addi(rel_base, arith.xori(tid_i32, _int(31)))
+                            step = arith.addi(rel_base, tid_i32)
 
                             def save_groups() -> None:
                                 assert groups_ir is not None

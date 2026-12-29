@@ -463,9 +463,9 @@ def _forward_3dgs_pallas_fused(
                     def _find_blocks(buf_off: ir.Value, rel_base_v: ir.Value) -> None:
                         """Replace the indices of a chunk by the blocks that the Gaussians reach.
 
-                        The lanes that have loaded the chunk do this for all warps.
+                        Each lane does this for all warps with the row that it has loaded itself.
                         """
-                        slot = arith.addi(buf_off, tid_i32)
+                        slot = arith.addi(buf_off, arith.xori(tid_i32, _int(31)))
                         place = _smem_addr_u32(_ptx_ld_shared_i32(b_meta_f, 24), slot)
 
                         def find() -> list[ir.Value]:
@@ -488,7 +488,7 @@ def _forward_3dgs_pallas_fused(
                             gid = _ptx_ld_shared_i32(place)
                             (blocks,) = _if(_compare("sge", gid, c0_i32), find, [c0_i32], [i32])
                             _ptx_st_shared_i32(blocks, place)
-                            step = arith.addi(rel_base_v, arith.xori(tid_i32, _int(31)))
+                            step = arith.addi(rel_base_v, tid_i32)
 
                             def save_groups() -> None:
                                 assert groups_ir is not None

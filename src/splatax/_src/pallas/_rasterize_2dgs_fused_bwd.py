@@ -32,6 +32,7 @@ from ._mlir_math import _mlir_warp_sum_f32
 from ._ptx import (
     _ptx_abs,
     _ptx_atom_global_add_u32,
+    _ptx_bar_warp_sync,
     _ptx_clz,
     _ptx_copy_i32,
     _ptx_ex2_approx,
@@ -552,6 +553,7 @@ def _backward_2dgs_pallas_fused(
                         _ptx_st_shared_v4_f32(*w[j : j + 4], to, 48 + 4 * j)
 
                 _if(arith.ori(*hits), load_surfel)
+                _ptx_bar_warp_sync()  # Every lane reads the rows of the others.
                 masks = [_ptx_vote_ballot(hit) for hit in hits]
 
                 def next_surfel(bits: ir.Value, *state: ir.Value) -> list[ir.Value]:
@@ -744,7 +746,10 @@ def _backward_2dgs_pallas_fused(
                     """Sum over the columns from ``first`` on."""
                     rest = arith.subi(end, _int(first)) if first else end
                     stop = arith.minsi(rest, _int(_COLUMNS))
+                    # Every lane reads the columns of the others, before and after they change.
+                    _ptx_bar_warp_sync()
                     fill(first, stop)
+                    _ptx_bar_warp_sync()
                     x = total(stop)
                     first += _COLUMNS
                     if first >= 32:

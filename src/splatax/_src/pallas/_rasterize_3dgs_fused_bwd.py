@@ -45,6 +45,7 @@ from ._mlir_flow import _compare, _float, _if, _int, _pointer, _while
 from ._ptx import (
     _ptx_abs,
     _ptx_atom_global_add_u32,
+    _ptx_bar_warp_sync,
     _ptx_clz,
     _ptx_copy_i32,
     _ptx_ex2_approx,
@@ -673,6 +674,7 @@ def _backward_3dgs_pallas_fused(
                     hits.append(arith.andi(is_hit, is_step))
                     is_any = arith.ori(is_any, hits[-1])
                 _if(is_any, load_row)
+                _ptx_bar_warp_sync()  # Every lane reads the rows of the others.
                 masks = [_ptx_vote_ballot(hit) for hit in hits]
                 bits = masks[0]
                 for mask in masks[1:]:
