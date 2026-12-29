@@ -26,7 +26,6 @@ import grain
 import jax.numpy as jnp
 import numpy as np
 from PIL import Image
-from scipy import ndimage
 
 from .._src.cameras import Cameras, FThetaLens, FThetaPolynomialType, ShutterType
 from .._src.lidar import SpinningDirection, SpinningLidar
@@ -163,6 +162,8 @@ def _load_ego_mask(sensor: Any, n_dilation: int) -> np.ndarray | None:
         if mask.ndim == 3:
             mask = mask[..., 0]
     if n_dilation > 0:
+        from scipy import ndimage
+
         return ndimage.binary_dilation(mask, iterations=n_dilation).astype(bool)
     return mask.astype(bool)
 

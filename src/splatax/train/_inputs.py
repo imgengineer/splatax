@@ -75,6 +75,12 @@ def numbers_shapes(config: TrainConfig, device: jax.Device) -> StepNumbers:
     )
 
 
+def compile_numbers(config: TrainConfig, device: jax.Device) -> None:
+    """Compile what :func:`step_numbers` needs, in ``compile_soon``."""
+    numbers = numbers_shapes(config, device)
+    _split(jax.tree.map(lambda x: x.update(shape=(_NUM_STEPS, *x.shape)), numbers))
+
+
 @functools.lru_cache(maxsize=16)
 def _numbers_of_part(
     config: TrainConfig, scene_scale: float, part: int, device: jax.Device

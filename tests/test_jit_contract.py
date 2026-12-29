@@ -20,6 +20,7 @@ from splatax._src.ops.intersection import intersect_tiles
 from splatax.cameras import SpinningDirection, SpinningLidar
 from splatax.data import ColmapCamera
 from splatax.densify import DefaultStrategy, MCMCStrategy
+from splatax.metrics import LPIPS
 from splatax.train import (
     Batch,
     PairBuffer,
@@ -363,7 +364,7 @@ def test_evaluation_retries_truncated_views(monkeypatch, method):
     camera = ColmapCamera(np.eye(4, dtype=np.float32), FOCAL, FOCAL, W / 2, H / 2, W, H)
     image = render(state.gaussians, camera.to_cameras(), RenderConfig(method=method)).rgb[0]
     frame = held_out_frame(camera, image)
-    scores = evaluate(state, [frame, frame], lpips_fn=lambda x, y: jnp.mean(jnp.abs(x - y)))
+    scores = evaluate(state, [frame, frame], lpips_fn=LPIPS(backend="gabor"))
     assert scores["psnr"] > 55  # Only the rounding to 8 bits differs.
 
 

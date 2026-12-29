@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
@@ -18,6 +19,8 @@ from jax import Array
 from ..gaussians import Gaussians
 
 FileFormat = Literal["ply", "ply_compressed", "splat"]
+
+_ROWS_PER_PART = 1 << 13
 
 
 def _to_numpy(x: Any, dtype=np.float32) -> np.ndarray:
@@ -258,47 +261,44 @@ def splat2ply_bytes_compressed(
     return buffer.getvalue()
 
 
-def splat2ply_bytes(
-    means: Array | np.ndarray,
-    scales: Array | np.ndarray,
-    quats: Array | np.ndarray,
-    opacities: Array | np.ndarray,
-    sh0: Array | np.ndarray,
-    shN: Array | np.ndarray,
-) -> bytes:
-    """Return standard binary little-endian 3DGS PLY bytes."""
-    means_np = _to_numpy(means, np.float32)
-    scales_np = _to_numpy(scales, np.float32)
-    quats_np = _to_numpy(quats, np.float32)
-    opacities_np = _to_numpy(opacities, np.float32)
-    sh0_np = _to_numpy(sh0, np.float32)
-    shN_np = _to_numpy(shN, np.float32)
+def _ply_parts(
+    means: np.ndarray,
+    scales: np.ndarray,
+    quats: np.ndarray,
+    opacities: np.ndarray,
+    sh0: np.ndarray,
+    shN: np.ndarray,
+) -> Iterator[bytes | np.ndarray]:
+    """Header and rows of a PLY file in the standard binary format of 3D Gaussian Splatting."""
+    n = means.shape[0]
+    names = [
+        *"xyz",
+        *(f"f_dc_{i}" for i in range(3)),
+        *(f"f_rest_{i}" for i in range(3 * shN.shape[1])),
+        "opacity",
+        *(f"scale_{i}" for i in range(3)),
+        *(f"rot_{i}" for i in range(4)),
+    ]
+    properties = "".join(f"property float {name}\n" for name in names)
+    header = f"ply\nformat binary_little_endian 1.0\nelement vertex {n}\n{properties}end_header\n"
+    yield header.encode()
+    for rows in _slices(n):
+        colors = [sh0[rows], _by_channel(shN[rows])]
+        columns = [means[rows], *colors, opacities[rows, None], scales[rows], quats[rows]]
+        yield np.concatenate(columns, axis=1).astype("<f4", copy=False)
 
-    num_splats = means_np.shape[0]
-    buffer = BytesIO()
-    buffer.write(b"ply\n")
-    buffer.write(b"format binary_little_endian 1.0\n")
-    buffer.write(f"element vertex {num_splats}\n".encode())
-    buffer.write(b"property float x\n")
-    buffer.write(b"property float y\n")
-    buffer.write(b"property float z\n")
-    for i, data in enumerate((sh0_np, shN_np)):
-        prefix = "f_dc" if i == 0 else "f_rest"
-        for j in range(data.shape[1]):
-            buffer.write(f"property float {prefix}_{j}\n".encode())
-    buffer.write(b"property float opacity\n")
-    for i in range(scales_np.shape[1]):
-        buffer.write(f"property float scale_{i}\n".encode())
-    for i in range(quats_np.shape[1]):
-        buffer.write(f"property float rot_{i}\n".encode())
-    buffer.write(b"end_header\n")
 
-    splat_data = np.concatenate(
-        [means_np, sh0_np, shN_np, opacities_np[:, None], scales_np, quats_np], axis=1
-    )
-    float_dtype = np.dtype(np.float32).newbyteorder("<")
-    buffer.write(splat_data.astype(float_dtype).tobytes())
-    return buffer.getvalue()
+def _slices(n: int) -> list[slice]:
+    """``n`` rows in parts that fit into the cache.
+
+    It can take Linux a second to provide the memory for copies of all rows of a large scene.
+    """
+    return [slice(i, i + _ROWS_PER_PART) for i in range(0, n, _ROWS_PER_PART)]
+
+
+def _by_channel(shN: np.ndarray) -> np.ndarray:
+    """Coefficients ``(N, K, 3)`` as ``(N, 3 * K)`` with the color channel first, as in the files."""
+    return np.swapaxes(shN, 1, 2).reshape(shN.shape[0], 3 * shN.shape[1])
 
 
 def unpack_111011(packed: np.ndarray) -> np.ndarray:
@@ -567,6 +567,10 @@ def to_bytes(gaussians: Gaussians, format: FileFormat = "ply") -> bytes:
             for the quantized one of PlayCanvas and SuperSplat, or ``"splat"`` for the format of
             the antimatter15 viewer, which has no higher spherical harmonics coefficients.
     """
+    return b"".join(_parts(gaussians, format))
+
+
+def _parts(gaussians: Gaussians, format: FileFormat) -> Iterator[bytes | np.ndarray]:
     n = gaussians.num_gaussians
     if gaussians.means.shape != (n, 3):
         raise ValueError(
@@ -574,27 +578,29 @@ def to_bytes(gaussians: Gaussians, format: FileFormat = "ply") -> bytes:
         )
     if gaussians.sh0 is None:
         raise ValueError("The file formats need Gaussians with colors, but sh0 is None")
-    shN = np.zeros((n, 0, 3), np.float32) if gaussians.shN is None else _to_numpy(gaussians.shN)
-    # Coefficients by color channel first, as in the files.
-    shN = np.swapaxes(shN, 1, 2).reshape(n, 3 * shN.shape[1])
     arrays: list[Any] = [
         _to_numpy(gaussians.means),
         _to_numpy(gaussians.log_scales),
         _to_numpy(gaussians.quats),
         _to_numpy(gaussians.logit_opacities),
         _to_numpy(gaussians.sh0)[:, 0, :],
-        shN,
+        np.zeros((n, 0, 3), np.float32) if gaussians.shN is None else _to_numpy(gaussians.shN),
     ]
-    valid = np.ones(n, dtype=np.bool_)
+    is_finite = np.ones(n, dtype=np.bool_)
     for x in arrays:
-        valid &= np.isfinite(x).reshape(n, math.prod(x.shape[1:])).all(axis=1)
-    arrays = [x[valid] for x in arrays]
+        for rows in _slices(n):
+            part = np.isfinite(x[rows])
+            if not part.all():
+                is_finite[rows] &= part.reshape(part.shape[0], -1).all(axis=1)
+    if not is_finite.all():
+        arrays = [x[is_finite] for x in arrays]
     if format == "ply":
-        return splat2ply_bytes(*arrays)
+        return _ply_parts(*arrays)
     if format == "ply_compressed":
-        return splat2ply_bytes_compressed(*arrays)
+        arrays[5] = _by_channel(arrays[5])
+        return iter([splat2ply_bytes_compressed(*arrays)])
     if format == "splat":
-        return splat2splat_bytes(*arrays[:5])
+        return iter([splat2splat_bytes(*arrays[:5])])
     raise ValueError(f"Unsupported format {format!r}")
 
 
@@ -603,9 +609,10 @@ def save(path: str | Path, gaussians: Gaussians, format: FileFormat = "ply") -> 
 
     The formats are those of :func:`to_bytes`.
     """
-    data = to_bytes(gaussians, format)
+    parts = _parts(gaussians, format)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_bytes(data)
+    with Path(path).open("wb") as file:
+        file.writelines(parts)
 
 
 __all__ = [
@@ -619,7 +626,6 @@ __all__ = [
     "part1by2_vec",
     "save",
     "sort_centers",
-    "splat2ply_bytes",
     "splat2ply_bytes_compressed",
     "splat2splat_bytes",
     "to_bytes",

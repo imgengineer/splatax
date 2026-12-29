@@ -7,6 +7,7 @@ the training images, and benchmarks."""
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import math
 import os
@@ -188,6 +189,48 @@ def test_colmap_all_camera_models_txt_and_bin_and_undistort(
     assert roi == (0, 0, w, h) and mask is None
     np.testing.assert_allclose(K_u, frames_bin[0].camera.K, atol=1e-6)
     assert mapx.shape == (h, w) and mapy.shape == (h, w)
+
+
+def test_colmap_points_and_the_images_that_see_them(tmp_path: Path):
+    tracks = {12: [(2, 0), (5, 1)], 7: [(5, 0)], 30: [], 9: [(5, 2), (2, 3), (5, 4)]}
+    rng = np.random.default_rng(3)
+    xyz, rgb = rng.normal(size=(4, 3)), rng.integers(0, 256, (4, 3))
+    points = [(p, xyz[i], rgb[i], track) for i, (p, track) in enumerate(tracks.items())]
+    names = {2: "a.png", 5: "b.png", 8: "c.png"}
+    pose = (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 3.0)
+    _write_colmap_binary_scene(
+        tmp_path,
+        [(1, 1, 48, 32, (48.0, 50.0, 24.0, 16.0))],
+        [(i, *pose, 1, name) for i, name in names.items()],
+        points,
+    )
+    for name in names.values():
+        _write_dummy_rgb(tmp_path / "images" / name, 48, 32, seed=0)
+    sparse = tmp_path / "sparse" / "0"
+
+    def check() -> None:
+        parser = ColmapParser(tmp_path, normalize=False)
+        np.testing.assert_allclose(parser.points, xyz, rtol=1e-6)
+        np.testing.assert_array_equal(parser.points_rgb, rgb)
+        np.testing.assert_allclose(parser.points_err, 0.25)
+        seen = {name: x.tolist() for name, x in parser.point_indices.items()}
+        assert seen == {"a.png": [0, 3], "b.png": [0, 1, 3, 3], "c.png": []}
+
+    check()
+    data = (sparse / "points3D.bin").read_bytes()
+    for size in (4, 30, len(data) - 1):
+        (sparse / "points3D.bin").write_bytes(data[:size])
+        with pytest.raises(ValueError, match="truncated COLMAP points3D.bin"):
+            ColmapParser(tmp_path)
+    (sparse / "points3D.bin").unlink()
+    lines = [
+        " ".join(map(str, (p, *x.tolist(), *c.tolist(), 0.25, *itertools.chain(*track))))
+        for p, x, c, track in points
+    ]
+    (sparse / "points3D.txt").write_text("\n".join(["# comment", *lines]))
+    check()
+    (sparse / "points3D.txt").unlink()
+    assert ColmapParser(tmp_path).points.shape == (0, 3)
 
 
 @pytest.mark.parametrize(

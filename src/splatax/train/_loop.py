@@ -6,21 +6,24 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
+from typing import Literal
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
 from .. import io
-from ..data._loading import Frame, training_images
+from ..data._loading import Frame, image_shape, training_images
 from ..gaussians import Gaussians
+from ._ahead import compile_evaluations, compile_first_steps
 from ._batch import Batch
 from ._checkpoint import load_checkpoint, save_checkpoint
 from ._config import TrainConfig
 from ._eval import evaluate
-from ._state import TrainState, create_state
+from ._state import TrainState, create_state, rendered_gaussians
 from ._train_step import train_step
 
 
@@ -66,6 +69,22 @@ def train_and_evaluate(
         raise ValueError("frames must not be empty")
     centers = np.stack([f.camera.center for f in frames])
     extent = float(np.linalg.norm(centers - centers.mean(axis=0), axis=-1).max())
+    # Cameras at a single position have no extent.
+    scene_scale = 1.1 * extent if extent > 0.0 else 1.0
+    num_views, num_cameras = len(frames), max(f.camera_idx for f in frames) + 1
+    to_batch = _batch_maker(frames, config)
+    if resume_from is None and not config.resolution_schedule:
+        # Other threads do that while this one prepares the Gaussians.
+        kind = _memory_kind(config)
+        image = image_shape(frames, cache_images=config.cache_images, memory_kind=kind)
+        compile_first_steps(
+            config,
+            len(points),
+            to_batch(0, image),
+            scene_scale=scene_scale,
+            num_views=num_views,
+            num_cameras=num_cameras,
+        )
     gaussians = Gaussians.from_points(
         points,
         rgb,
@@ -76,19 +95,19 @@ def train_and_evaluate(
     state = create_state(
         gaussians,
         config,
-        # Cameras at a single position have no extent.
-        scene_scale=1.1 * extent if extent > 0.0 else 1.0,
-        num_views=len(frames),
-        num_cameras=max(f.camera_idx for f in frames) + 1,
+        scene_scale=scene_scale,
+        num_views=num_views,
+        num_cameras=num_cameras,
     )
     del gaussians
     if resume_from is not None:
         state = load_checkpoint(resume_from, state)
 
     evaluations = {}
-    with contextlib.closing(_batches(frames, config, state.step)) as batches:
+    with contextlib.closing(_batches(frames, config, state.step, to_batch)) as batches:
         for batch in batches:
             state, metrics = train_step(state, batch)
+            compile_evaluations(state, val_frames, eval_steps)
             step = state.step
             if (log_every > 0 and (step - 1) % log_every == 0) or step == config.max_steps:
                 print(
@@ -106,21 +125,17 @@ def train_and_evaluate(
                     flush=True,
                 )
     if output_ply is not None:
-        io.save(output_ply, state.gaussians)
+        gaussians, n = rendered_gaussians(state), int(state.num_gaussians)
+        io.save(output_ply, jax.tree.map(lambda x: np.asarray(x)[:n], gaussians))
     return state, evaluations
 
 
-def _batches(frames: list[Frame], config: TrainConfig, start: int) -> Generator[Batch, None, None]:
+def _batches(
+    frames: list[Frame], config: TrainConfig, start: int, to_batch: Callable[[int, Array], Batch]
+) -> Generator[Batch, None, None]:
     """The training images of the steps from ``start`` to ``config.max_steps``, in random order."""
     if start >= config.max_steps:
         return
-    cameras = [f.camera.to_cameras() for f in frames]
-    ids = [
-        (jnp.asarray([i], dtype=jnp.int32), jnp.asarray([f.camera_idx], dtype=jnp.int32))
-        for i, f in enumerate(frames)
-    ]
-    depths = _depth_samples(frames) if config.depth_loss else None
-    masks = _packed_masks(frames)
     with training_images(
         frames,
         steps=config.max_steps,
@@ -128,17 +143,37 @@ def _batches(frames: list[Frame], config: TrainConfig, start: int) -> Generator[
         start_step=start,
         cache_images=config.cache_images,
         num_workers=config.num_workers,
-        # Images of a lower resolution are computed on the GPU, before the step.
-        memory_kind="device" if config.resolution_schedule else None,
+        memory_kind=_memory_kind(config),
     ) as images:
         for i, image in images:
-            batch = Batch(cameras[i], jnp.asarray(image), *ids[i])
-            if depths is not None:
-                batch = batch._replace(depth_points=depths[i][0], depth_values=depths[i][1])
-            if masks is not None:
-                bits, width = masks[i]
-                batch = batch._replace(mask=jnp.unpackbits(bits, axis=-1, count=width))
-            yield batch
+            yield to_batch(i, jnp.asarray(image))
+
+
+def _memory_kind(config: TrainConfig) -> Literal["device"] | None:
+    # Images of a lower resolution are computed on the GPU, before the step.
+    return "device" if config.resolution_schedule else None
+
+
+def _batch_maker(frames: list[Frame], config: TrainConfig) -> Callable[[int, Array], Batch]:
+    """A function that combines the image of a frame with everything else that a step needs."""
+    cameras = [f.camera.to_cameras() for f in frames]
+    ids: list[tuple[Array | None, Array | None]] = [(None, None)] * len(frames)
+    if config.pose_opt or config.post_processing != "none":
+        numbers = [np.array([[i], [f.camera_idx]], np.int32) for i, f in enumerate(frames)]
+        ids = [(jnp.asarray(x[0]), jnp.asarray(x[1])) for x in numbers]
+    depths = _depth_samples(frames) if config.depth_loss else None
+    masks = _packed_masks(frames)
+
+    def to_batch(i: int, image: Array) -> Batch:
+        batch = Batch(cameras[i], image, *ids[i])
+        if depths is not None:
+            batch = batch._replace(depth_points=depths[i][0], depth_values=depths[i][1])
+        if masks is not None:
+            bits, width = masks[i]
+            batch = batch._replace(mask=jnp.unpackbits(bits, axis=-1, count=width))
+        return batch
+
+    return to_batch
 
 
 def _depth_samples(frames: list[Frame]) -> list[tuple[Array, Array]]:

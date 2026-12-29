@@ -5,16 +5,29 @@
 
 from __future__ import annotations
 
+import dataclasses
+import warnings
+from collections.abc import Sequence
+
+import jax
+import numpy as np
+
 from .._src.compilation import compile_soon, shapes
+from ..data._loading import Frame
+from ..gaussians import Gaussians
 from ._batch import Batch, prepared
-from ._inputs import numbers_shapes, step_arguments, step_spec
+from ._config import TrainConfig
+from ._eval import compile_evaluation
+from ._inputs import compile_numbers, numbers_shapes, step_arguments, step_spec
 from ._pairs import expected_size, pair_limits
 from ._pending import PendingUpdates, empty_updates
 from ._refine import Arrays, compile_refinement, refines_at
 from ._state import (
     TrainState,
     array_device,
+    create_state,
     empty_stats,
+    first_capacity,
     most_gaussians,
     to_dict,
     training_capacity,
@@ -29,9 +42,8 @@ _NUM_STEPS = 1000
 _PLATFORMS = ("gpu",)
 
 
-def _looks_ahead(state: TrainState) -> bool:
-    platform = array_device(state.params.means).platform
-    return state.config.use_bucketing and platform in _PLATFORMS
+def _looks_ahead(config: TrainConfig, device: jax.Device) -> bool:
+    return config.use_bucketing and device.platform in _PLATFORMS
 
 
 def planned_capacity(state: TrainState, growth: int) -> int:
@@ -42,7 +54,8 @@ def planned_capacity(state: TrainState, growth: int) -> int:
     """
     config, step, n = state.config, int(state.step), int(state.num_gaussians)
     capacity = state.params.means.shape[0]
-    if not _looks_ahead(state) or state.planned_capacity > capacity:
+    device = array_device(state.params.means)
+    if not _looks_ahead(config, device) or state.planned_capacity > capacity:
         return state.planned_capacity
 
     def expected(num_steps: int) -> int:
@@ -56,11 +69,44 @@ def planned_capacity(state: TrainState, growth: int) -> int:
     return training_capacity(config, expected(2 * _NUM_STEPS))
 
 
+def compile_first_steps(
+    config: TrainConfig,
+    n: int,
+    batch: Batch,
+    *,
+    scene_scale: float,
+    num_views: int,
+    num_cameras: int,
+) -> None:
+    """Compile what a training that starts with ``n`` points will need, before its state exists.
+
+    ``batch`` has the shapes of the training images. The other arguments are those of
+    :func:`create_state`.
+    """
+    device, point = jax.devices()[0], np.zeros((1, 3), dtype=np.float32)
+    if not _looks_ahead(config, device):
+        return
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # They come again with the real state.
+        # Apart from the number of rows, any state has the right shapes.
+        state = create_state(
+            Gaussians.from_points(point, point, sh_degree=config.sh_degree),
+            dataclasses.replace(config, bucket_min_size=1),
+            scene_scale=scene_scale,
+            num_views=num_views,
+            num_cameras=num_cameras,
+        )
+    state = _shapes_at(state, 0, first_capacity(config, n, 0, device))
+    stats = state.stats.replace(num_initial=n)
+    compile_ahead(state.replace(config=config, num_gaussians=n, stats=stats), batch)
+    compile_soon(("numbers", config), compile_numbers, config, device)
+
+
 def compile_ahead(state: TrainState, batch: Batch) -> None:
     """Compile what the next 1,000 steps after ``state`` will probably need, in other threads."""
     config, step, n = state.config, int(state.step), int(state.num_gaussians)
     last = min(step + _NUM_STEPS, config.max_steps - 1)
-    if not _looks_ahead(state) or step > last:
+    if not _looks_ahead(config, array_device(state.params.means)) or step > last:
         return
     capacity, planned = state.params.means.shape[0], int(state.planned_capacity)
     sizes = [capacity, planned] if planned > capacity else [capacity]
@@ -77,6 +123,17 @@ def compile_ahead(state: TrainState, batch: Batch) -> None:
     ends_stats = uses_stats(config, step) and not uses_stats(config, last)
     size = min(training_capacity(config, n), capacity) if ends_stats else capacity
     _compile_step_soon(state, batch, last, size)
+
+
+def compile_evaluations(state: TrainState, frames: Sequence[Frame], steps: Sequence[int]) -> None:
+    """Compile what an evaluation with ``frames`` after one of ``steps`` in the next 1,000 needs."""
+    step, means = int(state.step), state.params.means
+    if step % 100 != 0 or not frames or not any(step < s <= step + _NUM_STEPS for s in steps):
+        return
+    if state.pairs.required > 0 and _looks_ahead(state.config, array_device(means)):
+        # The other images usually have the same size.
+        key = ("evaluation", state.config, means.shape[0])
+        compile_soon(key, compile_evaluation, _shapes_at(state, step, means.shape[0]), frames[0])
 
 
 def _compile_step_soon(state: TrainState, batch: Batch, step: int, capacity: int) -> StepSpec:

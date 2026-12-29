@@ -14,7 +14,7 @@ from jax import Array
 from .._src.cameras import Cameras
 from ..gaussians import ActivatedGaussians, Gaussians
 from ..profile import capture_inputs
-from ._capacity import render_compiled
+from ._capacity import compile_render, render_compiled
 from ._config import RenderConfig, RenderOutput
 from ._gaussians_2d import render_2d
 from ._gaussians_3d import render_3d
@@ -164,6 +164,17 @@ def render(
     """
     x = _Inputs(gaussians, cameras, colors, extras, covariances, background, means2d_perturbation)
     return render_compiled(_render, x, config)
+
+
+def compile_view(
+    gaussians: Gaussians, cameras: Cameras, config: RenderConfig, required: int
+) -> RenderOutput:
+    """Compile :func:`render` for views with about ``required`` (tile, Gaussian) pairs.
+
+    For the threads of ``compile_soon``. The arrays are ``jax.ShapeDtypeStruct``.
+    """
+    x = _Inputs(gaussians, cameras, None, None, None, None, None)
+    return compile_render(_render, x, config, required)
 
 
 __all__ = ["render"]

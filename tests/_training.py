@@ -27,8 +27,9 @@ from splatax.train._step import StepSpec
 
 def finish_compilations() -> None:
     """Wait for the threads that compile ahead. They use the back end of the moment."""
-    for job in list(compilation._jobs.values()):
-        job.exception()
+    for jobs in (compilation._jobs.values(), compilation._compilations):
+        for job in list(jobs):
+            job.exception()
 
 
 def small_scene(

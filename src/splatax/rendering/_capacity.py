@@ -14,7 +14,7 @@ import jax
 from jax import Array
 
 from .._src.backend import get_backend
-from .._src.compilation import compile_in_threads
+from .._src.compilation import compile_in_threads, jit
 from .._src.kernel_utils import _check_isects, round_up_isects
 from .._src.numerics import REPRODUCIBLE
 from ._config import RenderConfig
@@ -36,10 +36,10 @@ def _compiled(
 
     call.__name__ = "count" if count else "render"
     options = REPRODUCIBLE if deterministic else None
-    return jax.jit(call, static_argnums=(1, 2, 3), compiler_options=options)
+    return jit(call, static_argnames=("config", "static", "backend"), compiler_options=options)
 
 
-def _with_room(config: RenderConfig, required: Array) -> RenderConfig:
+def _with_room(config: RenderConfig, required: Array | int) -> RenderConfig:
     """Reserve memory for half as many pairs again, enough for almost all other views of a scene."""
     capacity = round_up_isects(max(_check_isects(int(required)) * 3 // 2, 4096))
     return dataclasses.replace(config, max_intersections=capacity)
@@ -98,4 +98,24 @@ def render_compiled(
         _configs[key] = enough
 
 
-__all__ = ["render_compiled"]
+def compile_render(
+    render: Callable[..., Any],
+    inputs: Any,
+    config: RenderConfig,
+    required: int,
+    *static: Hashable,
+) -> Any:
+    """Compile :func:`render_compiled` for views with about ``required`` pairs.
+
+    For the threads of ``compile_soon``. ``inputs`` consists of ``jax.ShapeDtypeStruct``. Returns
+    those of the results.
+    """
+    leaves, treedef = jax.tree.flatten(inputs)
+    backend = get_backend()
+    key = (render, config, static, backend, treedef, *map(jax.typeof, leaves))
+    enough = _configs.setdefault(key, _with_room(config, required))
+    compiled = _compiled(render, deterministic=config.deterministic)
+    return compiled(inputs, enough, static, backend)
+
+
+__all__ = ["compile_render", "render_compiled"]

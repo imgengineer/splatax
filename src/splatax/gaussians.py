@@ -9,6 +9,7 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import struct
 from jax import Array
 
@@ -121,23 +122,23 @@ class Gaussians(struct.PyTreeNode):
             opacity: Opacity of all Gaussians.
             scale: Factor of the standard deviations.
         """
-        means = jnp.asarray(points, dtype=jnp.float32)
-        rgb = jnp.clip(jnp.asarray(rgb, dtype=jnp.float32), 0.0, 1.0)
-        n = int(means.shape[0])
+        # With NumPy, which has nothing to compile for each number of points.
+        means = np.asarray(points, dtype=np.float32)
+        rgb = np.clip(np.asarray(rgb, dtype=np.float32), 0.0, 1.0)
+        n = means.shape[0]
+        log_scales = np.full(n, math.log(max(scale * 0.1, 1e-4)), dtype=np.float32)
         if n >= 4:
-            log_scales = (knn_scale_init(means, k=3) + math.log(max(scale, 1e-6)))[:, None]
-            log_scales = jnp.broadcast_to(log_scales, (n, 3))
-        else:
-            log_scales = jnp.full((n, 3), math.log(max(scale * 0.1, 1e-4)), dtype=jnp.float32)
+            log_scales = np.asarray(knn_scale_init(means, k=3)) + math.log(max(scale, 1e-6))
         opacity = max(1e-6, min(1.0 - 1e-6, float(opacity)))
-        return cls(
-            means=means,
-            quats=jnp.zeros((n, 4), dtype=jnp.float32).at[:, 0].set(1.0),
-            log_scales=log_scales,
-            logit_opacities=jnp.full((n,), math.log(opacity / (1.0 - opacity)), dtype=jnp.float32),
-            sh0=((rgb - 0.5) / _SH_C0)[:, None, :],
-            shN=jnp.zeros((n, (sh_degree + 1) ** 2 - 1, 3), dtype=jnp.float32),
-        )
+        arrays = {
+            "means": means,
+            "quats": np.broadcast_to(np.array([1.0, 0.0, 0.0, 0.0]), (n, 4)),
+            "log_scales": np.broadcast_to(log_scales[:, None], (n, 3)),
+            "logit_opacities": np.full(n, math.log(opacity / (1.0 - opacity))),
+            "sh0": ((rgb - 0.5) / _SH_C0)[:, None, :],
+            "shN": np.zeros((n, (sh_degree + 1) ** 2 - 1, 3), dtype=np.float32),
+        }
+        return cls(**{name: jnp.asarray(x, dtype=jnp.float32) for name, x in arrays.items()})
 
     @property
     def scales(self) -> Array:

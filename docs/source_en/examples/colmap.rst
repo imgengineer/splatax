@@ -132,8 +132,9 @@ compilations of a larger capacity either:
   on. It has room for the growth of 2,000 steps.
 * The number of Gaussians that :class:`splatax.densify.MCMCStrategy` will add is known, so its arrays
   have room for all of them from the start.
-* The same threads compile for other changes of the step, such as the start of a loss term, up to
-  1,000 steps early.
+* The same threads compile for other changes of the step, such as the start of a loss term, and for
+  the next evaluation, up to 1,000 steps early.
+* The compilation of the first step begins while the initial Gaussians are prepared.
 
 Only the first step waits for its compilation. On Garden (``--factor 4``) with an empty compilation
 cache, the first 5,000 steps take 23 s instead of 55 s, 31 s of which were compilations (on an RTX

@@ -461,14 +461,19 @@ def sort(arrays: Arrays, stats: DefaultStats, n: int) -> DefaultStats:
         for name in ("grad2d", "count", "radii")
         if (x := getattr(stats, name)) is not None and x.shape[0] == arrays.capacity
     }
-    new, used = _sorted(arrays, used, jnp.asarray(n, dtype=jnp.int32))
+    new, order = _sorted(arrays, jnp.asarray(n, dtype=jnp.int32))
     for group, x in zip(arrays, new, strict=True):
         group.update(x)
-    return stats.replace(**used)
+    return stats.replace(**_rows(used, order)) if used else stats
 
 
-@functools.partial(jit, donate_argnums=(0, 1))
-def _sorted(arrays: Arrays, stats: dict[str, Array], n: Array) -> tuple[Arrays, dict[str, Array]]:
-    """``arrays`` and ``stats`` after :func:`sort`, in the memory of the old ones."""
+@functools.partial(jit, donate_argnums=(0,))
+def _sorted(arrays: Arrays, n: Array) -> tuple[Arrays, Array]:
+    """``arrays`` after :func:`sort`, in the memory of the old ones, and the old rows."""
     order = morton_order(arrays.params["means"], n)
-    return jax.tree.map(lambda x: x[order], (arrays, stats))
+    return jax.tree.map(lambda x: x[order], arrays), order
+
+
+@jit
+def _rows(arrays: dict[str, Array], rows: Array) -> dict[str, Array]:
+    return jax.tree.map(lambda x: x[rows], arrays)

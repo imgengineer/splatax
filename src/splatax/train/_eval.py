@@ -14,26 +14,48 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from ..data._loading import Frame, training_images
+from .._src.compilation import jit, shapes
+from ..data._loading import Frame, image_shape, training_images
 from ..metrics import LPIPS, compute_image_metrics
+from ..metrics._metrics import image_metrics, lpips_shapes
 from ..nn import apply_ppisp
 from ..rendering import render
+from ..rendering._render import compile_view
 from ._render import render_config
 from ._state import TrainState, rendered_gaussians
 
 
-@jax.jit
+@jit
 def _final_images(
-    rgb: Array, image: Array, isp: tuple[dict[str, Array], Array] | None
+    rgb: Array, image: Array, mask: Array | None, isp: tuple[dict[str, Array], Array] | None
 ) -> tuple[Array, Array]:
     """One render and the ``uint8`` image that it is compared with, both from 0 to 1.
 
-    The render goes through the camera's part of the PPISP, if any, as in training.
+    The render goes through the camera's part of the PPISP, if any, as in training. The pixels
+    where ``mask`` is false are black in both images.
     """
     if isp is not None:
         params, camera_ids = isp
         rgb = apply_ppisp(params, rgb, jnp.zeros_like(camera_ids), camera_ids)
-    return jnp.clip(rgb[0], 0.0, 1.0), image[0].astype(jnp.float32) / 255.0
+    images = jnp.clip(rgb[0], 0.0, 1.0), image[0].astype(jnp.float32) / 255.0
+    if mask is not None:
+        images = jnp.where(mask, images[0], 0.0), jnp.where(mask, images[1], 0.0)
+    return images
+
+
+def compile_evaluation(state: TrainState, frame: Frame) -> None:
+    """Compile what :func:`evaluate` needs for images like ``frame``, in ``compile_soon``.
+
+    The arrays of ``state`` are ``jax.ShapeDtypeStruct``. ``PairBuffer.required`` tells how many
+    pairs the views of the training need.
+    """
+    config, cameras = state.config, frame.camera.to_cameras()
+    gaussians = jax.tree.map(lambda x: x.update(dtype=jnp.float32), state.params)
+    settings = render_config(config, cameras, config.sh_degree)
+    out = compile_view(gaussians, cameras, settings, state.pairs.required)
+    mask = None if frame.mask is None else shapes(jnp.asarray(frame.mask[..., None]))
+    pred, target = _final_images(out.rgb, image_shape([frame]), mask, None)
+    image_metrics(pred, target, lpips_shapes(config.lpips_net), config.eval_color_correct)
 
 
 def evaluate(
@@ -101,10 +123,8 @@ def evaluate(
             render_times.append((time.perf_counter() - start) * 1000.0)
 
             assert out.rgb is not None
-            pred, target = _final_images(out.rgb, image, isp)
-            if frame.mask is not None:  # As in the training loss.
-                mask = jnp.asarray(frame.mask[..., None])
-                pred, target = jnp.where(mask, pred, 0), jnp.where(mask, target, 0)
+            mask = None if frame.mask is None else jnp.asarray(frame.mask[..., None])
+            pred, target = _final_images(out.rgb, image, mask, isp)
             metrics = compute_image_metrics(
                 pred, target, color_correct=color_correct, lpips_fn=lpips_fn
             )

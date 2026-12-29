@@ -35,6 +35,8 @@ CONCURRENT = {"xla_gpu_command_buffer_scheduling_mode": "CONCURRENT"}
 
 _thread = threading.local()
 _jobs: dict[Hashable, Future[Any]] = {}
+#: Compilations of the programs that these jobs have traced
+_compilations: deque[Future[Any]] = deque(maxlen=64)
 #: For the threads of :func:`compile_soon`. Only one thread can run Python at a time, and each one
 #: that traces leaves less time for the training loop.
 _tracing = threading.Lock()
@@ -48,10 +50,11 @@ _compiling_lock = threading.Lock()
 def jit(function: Callable[..., Any] | None = None, **options: Any) -> Callable[..., Any]:
     """``jax.jit``, but in the threads of :func:`compile_soon`, a call only compiles the function.
 
-    It then takes ``jax.ShapeDtypeStruct`` instead of arrays and returns those of the results. A
-    later call with such arrays finds the program, and waits for it if it is being compiled.
+    It then takes ``jax.ShapeDtypeStruct`` instead of arrays and returns those of the results,
+    without waiting for the compilation, so that a job can go on with the next function. A later
+    call with such arrays finds the program, and waits for it if it is being compiled.
     ``compiler_options`` are ``NO_AUTOTUNING`` unless they are given. Static arguments need
-    ``static_argnames``.
+    ``static_argnames``. The arrays of such a call have to be on a single device.
     """
     if function is None:
         return functools.partial(jit, **options)
@@ -64,6 +67,8 @@ class _Jitted:
         self._jitted = jax.jit(function, **options)
         self._signature = inspect.signature(function)
         self._static_argnames = options.get("static_argnames", ())
+        self._out_sharding = options.get("out_shardings")
+        #: Programs that some thread traces or compiles
         self._running: dict[Hashable, threading.Event] = {}
         #: What the calls in the threads of :func:`compile_soon` have returned
         self._results: dict[Hashable, Any] = {}
@@ -77,40 +82,50 @@ class _Jitted:
         static = tuple(arguments[name] for name in self._static_argnames)
         leaves, structure = jax.tree.flatten((args, kwargs))
         # Static arguments can contain types, which have only one of the two.
-        arrays = [(x.shape, x.dtype) for x in leaves if hasattr(x, "shape") and hasattr(x, "dtype")]
-        program = static, structure, *arrays
-        with self._no_other_thread_compiling(program):
+        arrays = [x for x in leaves if hasattr(x, "shape") and hasattr(x, "dtype")]
+        program = static, structure, *((x.shape, x.dtype) for x in arrays)
+        done = threading.Event()
+        while (other := self._running.setdefault(program, done)) is not done:
+            if only_compiles and program in self._results:
+                return self._results[program]
+            other.wait()
+        if only_compiles and program not in self._results:
+            return self._compile(program, arrays, args, kwargs)
+        try:
             if only_compiles:
-                if program not in self._results:
-                    self._results[program] = self._compile(args, kwargs)
                 return self._results[program]
             self._was_called = True
             with _paused_collector():
                 return self._jitted(*args, **kwargs)
-
-    def _compile(self, args: Any, kwargs: Any) -> Any:
-        with _tracing, _paused_collector():
-            lowered = self._jitted.lower(*args, **kwargs)
-        return jax.tree.map(
-            lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s),
-            lowered.out_info,
-            _compiled(lowered).output_shardings,
-        )
-
-    @contextlib.contextmanager
-    def _no_other_thread_compiling(self, program: Hashable) -> Iterator[None]:
-        """Let only one thread at a time work on ``program``, until it is compiled."""
-        done = threading.Event()
-        while program not in self._results:
-            if (other := self._running.setdefault(program, done)) is done:
-                break
-            other.wait()
-        try:
-            yield
         finally:
-            if self._running.get(program) is done:
-                del self._running[program]
-                done.set()
+            self._finish(program)
+
+    def _compile(self, program: Hashable, arrays: list[Any], args: Any, kwargs: Any) -> Any:
+        """Trace the function and let another thread compile it. Returns the shapes of the results."""
+        try:
+            sharding = self._out_sharding
+            for x in arrays:
+                if getattr(x, "sharding", None) is not None:
+                    (device,) = x.sharding.device_set
+                    sharding = jax.sharding.make_single_device_sharding(device)
+                    break
+            with _tracing, _paused_collector():
+                lowered = self._jitted.lower(*args, **kwargs)
+            self._results[program] = results = jax.tree.map(
+                lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding),
+                lowered.out_info,
+            )
+            compilation = _compilers().submit(_compiled, lowered)
+        except BaseException:
+            self._finish(program)
+            raise
+        _compilations.append(compilation)
+        compilation.add_done_callback(lambda _: self._finish(program))
+        return results
+
+    def _finish(self, program: Hashable) -> None:
+        """Let the threads go on that wait for ``program``."""
+        self._running.pop(program).set()
 
 
 @contextlib.contextmanager
@@ -156,9 +171,9 @@ def let_loop_go_on() -> None:
 
 
 def compile_in_threads(jitted: Any, *args: Any) -> None:
-    """Compile a function of ``jax.jit`` faster than its first call with these arguments would."""
+    """Compile a function of :func:`jit` faster than its first call with these arguments would."""
     with _paused_collector():
-        lowered = jitted.lower(*args)
+        lowered = jitted._jitted.lower(*args)
     _compiled(lowered)
 
 
@@ -224,6 +239,12 @@ def _compile_module(code: bytes) -> None:
 def _kernel_executor() -> ThreadPoolExecutor:
     # More than 16 threads do not make it faster.
     return ThreadPoolExecutor(min(max((os.cpu_count() or 1) // 2, 1), 16), "splatax-kernels")
+
+
+@functools.lru_cache(maxsize=1)
+def _compilers() -> ThreadPoolExecutor:
+    # The kernels of a program get threads of their own. More programs at a time delay the first one.
+    return ThreadPoolExecutor(2, "splatax-xla")
 
 
 def compile_soon(key: Hashable, function: Callable[..., Any], *args: Any) -> None:

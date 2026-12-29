@@ -11,13 +11,15 @@ zero ``pycolmap`` or OpenCV dependencies across all standard camera models:
 
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import struct
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, BinaryIO, Literal
+from typing import Any, BinaryIO, Literal, NamedTuple
 
 import grain
 import jax
@@ -304,7 +306,7 @@ def _read_cameras_binary(path: Path, downsample: float = 1.0) -> dict[int, _Pars
 
 def _read_images_text(
     path: Path,
-) -> list[tuple[int, str, np.ndarray, np.ndarray, int, list[int]]]:
+) -> list[tuple[int, str, np.ndarray, np.ndarray, int, np.ndarray]]:
     """Return list of ``(image_id, name, qvec, tvec, camera_id, point3d_ids)``."""
     lines = [
         line.strip() for line in path.read_text().splitlines() if not line.lstrip().startswith("#")
@@ -313,7 +315,7 @@ def _read_images_text(
         lines.append("")  # the last image has no points, and its blank line is missing
     if len(lines) % 2:
         raise ValueError("COLMAP images.txt must contain two lines per image")
-    out: list[tuple[int, str, np.ndarray, np.ndarray, int, list[int]]] = []
+    out: list[tuple[int, str, np.ndarray, np.ndarray, int, np.ndarray]] = []
     for i in range(0, len(lines), 2):
         header = lines[i]
         if not header:
@@ -325,21 +327,17 @@ def _read_images_text(
         camera_id = int(parts[8])
         name = parts[9]
         p2d_tokens = lines[i + 1].split() if i + 1 < len(lines) else []
-        p3d_ids: list[int] = []
-        for k in range(2, len(p2d_tokens), 3):
-            pid = int(p2d_tokens[k])
-            if pid >= 0:
-                p3d_ids.append(pid)
-        out.append((image_id, name, qvec, tvec, camera_id, p3d_ids))
+        p3d_ids = np.array(p2d_tokens[2::3], dtype=np.int64)
+        out.append((image_id, name, qvec, tvec, camera_id, p3d_ids[p3d_ids >= 0]))
     return out
 
 
 def _read_images_binary(
     path: Path,
-) -> list[tuple[int, str, np.ndarray, np.ndarray, int, list[int]]]:
+) -> list[tuple[int, str, np.ndarray, np.ndarray, int, np.ndarray]]:
     """Return list of ``(image_id, name, qvec, tvec, camera_id, point3d_ids)``."""
-    out: list[tuple[int, str, np.ndarray, np.ndarray, int, list[int]]] = []
-    p2d_struct = struct.Struct("<ddq")
+    out: list[tuple[int, str, np.ndarray, np.ndarray, int, np.ndarray]] = []
+    point2d = np.dtype([("xy", "<f8", 2), ("point3d_id", "<i8")])
     with path.open("rb") as fid:
         for _ in range(_read(fid, "Q")[0]):
             record = _read(fid, "idddddddi")
@@ -352,68 +350,84 @@ def _read_images_binary(
             raw_pts = fid.read(24 * n_pts2d)
             if len(raw_pts) != 24 * n_pts2d:
                 raise ValueError("truncated COLMAP images.bin point2D records")
-            p3d_ids: list[int] = []
-            for _, _, pid in p2d_struct.iter_unpack(raw_pts):
-                if pid >= 0:
-                    p3d_ids.append(int(pid))
-            out.append((image_id, name, qvec, tvec, camera_id, p3d_ids))
+            p3d_ids = np.frombuffer(raw_pts, dtype=point2d)["point3d_id"]
+            out.append((image_id, name, qvec, tvec, camera_id, p3d_ids[p3d_ids >= 0]))
     return out
 
 
-def _read_points3d_full(
-    sparse: Path,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, list[int]]]:
-    """Read ``(point_ids, xyz, rgb_u8, errors, image_id -> [point_idx])`` from points3D."""
+class _Points3D(NamedTuple):
+    """Points of a COLMAP model.
+
+    ``tracks`` returns the indices of the points that each image sees, by the ID of the image.
+    """
+
+    ids: np.ndarray
+    xyz: np.ndarray
+    rgb: np.ndarray
+    errors: np.ndarray
+    tracks: Callable[[], dict[int, np.ndarray]]
+
+
+#: What ``points3D.bin`` says about a point before the elements of its track
+_POINT3D = np.dtype(
+    [("id", "<i8"), ("xyz", "<f8", 3), ("rgb", "u1", 3), ("error", "<f8"), ("length", "<i8")]
+)
+
+
+def _read_points3d(sparse: Path) -> _Points3D:
+    """The points of ``points3D.bin`` or ``points3D.txt``, or none if both files are missing."""
     binary = sparse / "points3D.bin"
     text = sparse / "points3D.txt"
-    image_to_pt_indices: dict[int, list[int]] = {}
     if binary.exists():
-        track_struct = struct.Struct("<ii")
-        with binary.open("rb") as fid:
-            count = int(_read(fid, "Q")[0])
-            point_ids = np.empty((count,), dtype=np.int64)
-            xyz = np.empty((count, 3), dtype=np.float32)
-            rgb = np.empty((count, 3), dtype=np.uint8)
-            errs = np.empty((count,), dtype=np.float32)
-            for idx in range(count):
-                rec = _read(fid, "QdddBBBd")
-                point_ids[idx] = int(rec[0])
-                xyz[idx] = rec[1:4]
-                rgb[idx] = rec[4:7]
-                errs[idx] = float(rec[7])
-                track_len = int(_read(fid, "Q")[0])
-                raw_track = fid.read(8 * track_len)
-                if len(raw_track) != 8 * track_len:
-                    raise ValueError("truncated COLMAP points3D.bin track")
-                for img_id, _ in track_struct.iter_unpack(raw_track):
-                    image_to_pt_indices.setdefault(int(img_id), []).append(idx)
-        return point_ids, xyz, rgb, errs, image_to_pt_indices
+        data = binary.read_bytes()
+        # The size of a record depends on the length of the track.
+        length_at = struct.Struct("<q").unpack_from
+        starts, end, size = [], 8, _POINT3D.itemsize
+        try:
+            for _ in range(length_at(data)[0]):
+                starts.append(end)
+                end += size + 8 * length_at(data, end + size - 8)[0]
+        except struct.error:
+            end = len(data) + 1
+        if end > len(data):
+            raise ValueError("truncated COLMAP points3D.bin")
+        first = np.array(starts, dtype=np.int64)
+        points = _records_at(data, first, _POINT3D)
+        tracks = functools.partial(_tracks, data, first + size, points["length"])
+        xyz, errors = (points[name].astype(np.float32) for name in ("xyz", "error"))
+        return _Points3D(points["id"], xyz, points["rgb"], errors, tracks)
 
-    if text.exists():
-        records = _records(text)
-        count = len(records)
-        point_ids = np.empty((count,), dtype=np.int64)
-        xyz = np.empty((count, 3), dtype=np.float32)
-        rgb = np.empty((count, 3), dtype=np.uint8)
-        errs = np.empty((count,), dtype=np.float32)
-        for idx, line in enumerate(records):
-            parts = line.split()
-            point_ids[idx] = int(parts[0])
-            xyz[idx] = (float(parts[1]), float(parts[2]), float(parts[3]))
-            rgb[idx] = (int(parts[4]), int(parts[5]), int(parts[6]))
-            errs[idx] = float(parts[7])
-            for k in range(8, len(parts) - 1, 2):
-                img_id = int(parts[k])
-                image_to_pt_indices.setdefault(img_id, []).append(idx)
-        return point_ids, xyz, rgb, errs, image_to_pt_indices
-
-    return (
-        np.zeros((0,), dtype=np.int64),
-        np.zeros((0, 3), dtype=np.float32),
-        np.zeros((0, 3), dtype=np.uint8),
-        np.zeros((0,), dtype=np.float32),
-        {},
+    records = [line.split() for line in _records(text)] if text.exists() else []
+    images: dict[int, list[int]] = {}
+    for i, parts in enumerate(records):
+        for image_id in parts[8:-1:2]:
+            images.setdefault(int(image_id), []).append(i)
+    return _Points3D(
+        np.array([parts[0] for parts in records], dtype=np.int64),
+        np.array([parts[1:4] for parts in records], dtype=np.float32).reshape(-1, 3),
+        np.array([parts[4:7] for parts in records], dtype=np.uint8).reshape(-1, 3),
+        np.array([parts[7] for parts in records], dtype=np.float32),
+        lambda: {image_id: np.array(points) for image_id, points in images.items()},
     )
+
+
+def _records_at(data: bytes, starts: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    """The records of type ``dtype`` that start at the bytes ``starts`` of ``data``."""
+    if starts.size == 0:
+        return np.zeros(0, dtype=dtype)
+    raw = np.frombuffer(data, dtype=np.uint8)
+    windows = np.lib.stride_tricks.sliding_window_view(raw, dtype.itemsize)
+    return windows[starts].view(dtype)[:, 0]
+
+
+def _tracks(data: bytes, starts: np.ndarray, lengths: np.ndarray) -> dict[int, np.ndarray]:
+    """Indices of the points that each image sees, from the tracks of ``points3D.bin``."""
+    points = np.repeat(np.arange(starts.size), lengths)
+    position = np.arange(points.size) - np.repeat(np.cumsum(lengths) - lengths, lengths)
+    images = _records_at(data, starts[points] + 8 * position, np.dtype("<i4"))
+    order = np.argsort(images, kind="stable")
+    image_ids, begins = np.unique(images[order], return_index=True)
+    return dict(zip(image_ids.tolist(), np.split(points[order], begins[1:]), strict=True))
 
 
 def _parsed_cam_to_frame(
@@ -667,10 +681,8 @@ def load_colmap_points(scene_dir: str | Path) -> tuple[jnp.ndarray, jnp.ndarray]
     """
     scene_dir = Path(scene_dir)
     sparse = _sparse_dir(scene_dir)
-    _, xyz, rgb_u8, _, _ = _read_points3d_full(sparse)
-    return jnp.asarray(xyz, dtype=jnp.float32), jnp.asarray(
-        rgb_u8.astype(np.float32) / 255.0, dtype=jnp.float32
-    )
+    points = _read_points3d(sparse)
+    return jnp.asarray(points.xyz), jnp.asarray(points.rgb.astype(np.float32) / 255.0)
 
 
 def _resize_image_folder_png(src_dir: Path, dst_dir: Path, factor: int) -> Path:
@@ -759,7 +771,7 @@ class ColmapParser:
         image_names: list[str] = []
         camera_ids: list[int] = []
         w2c_list: list[np.ndarray] = []
-        img_p3d_fallback: dict[int, list[int]] = {}
+        self._seen_point_ids: list[np.ndarray] = []
         for img_id, name, qvec, tvec, cam_id, p3d_ids in raw_images:
             if cam_id not in cameras:
                 raise KeyError(f"Image {name!r} references missing camera_id={cam_id}")
@@ -770,7 +782,7 @@ class ColmapParser:
             image_ids_colmap.append(img_id)
             image_names.append(name)
             camera_ids.append(cam_id)
-            img_p3d_fallback[img_id] = p3d_ids
+            self._seen_point_ids.append(p3d_ids)
 
         w2c_mats = np.stack(w2c_list, axis=0)
         camtoworlds = np.linalg.inv(w2c_mats)
@@ -869,17 +881,8 @@ class ColmapParser:
                 mask_dict[cid] = None
                 undistort_maps_dict[cid] = None
 
-        # Read sparse 3D points & per-image visibility indices.
-        point_ids, points, points_rgb, points_err, img_to_pt_idx = _read_points3d_full(sparse)
-        pid_to_idx = {int(pid): idx for idx, pid in enumerate(point_ids.tolist())}
-        point_indices: dict[str, np.ndarray] = {}
-        for img_id, name in zip(image_ids_colmap, image_names, strict=True):
-            idxs = img_to_pt_idx.get(img_id)
-            if not idxs:
-                idxs = [
-                    pid_to_idx[pid] for pid in img_p3d_fallback.get(img_id, []) if pid in pid_to_idx
-                ]
-            point_indices[name] = np.asarray(idxs, dtype=np.int32)
+        self._points3d = _read_points3d(sparse)
+        points = self._points3d.xyz
 
         # World-space normalization (matches gsplat/examples/datasets/colmap.py).
         if self.normalize:
@@ -916,6 +919,7 @@ class ColmapParser:
         scene_scale = max(float(np.max(dists)), 1e-6) if len(dists) > 1 else 1.0
 
         self.image_names = image_names
+        self._image_ids_colmap = image_ids_colmap
         self.image_paths = image_paths
         self.camtoworlds = camtoworlds_f32
         self.worldtocams = worldtocams_f32
@@ -932,11 +936,26 @@ class ColmapParser:
         self.mask_dict = mask_dict
         self.undistort_maps_dict = undistort_maps_dict
         self.points = points
-        self.points_rgb = points_rgb
-        self.points_err = points_err
-        self.point_indices = point_indices
+        self.points_rgb = self._points3d.rgb
+        self.points_err = self._points3d.errors
         self.transform = transform
         self.scene_scale = scene_scale
+
+    @functools.cached_property
+    def point_indices(self) -> dict[str, np.ndarray]:
+        """Indices of the points that each image sees, by the name of the image."""
+        tracks = self._points3d.tracks()
+        index_of: dict[int, int] = {}
+        found = {}
+        for image_id, name, point_ids in zip(
+            self._image_ids_colmap, self.image_names, self._seen_point_ids, strict=True
+        ):
+            if image_id not in tracks:  # Without tracks, the images still list their points.
+                index_of = index_of or {x: i for i, x in enumerate(self._points3d.ids.tolist())}
+                known = [index_of[x] for x in point_ids.tolist() if x in index_of]
+                tracks[image_id] = np.array(known, dtype=np.int32)
+            found[name] = tracks[image_id].astype(np.int32)
+        return found
 
     def project_sparse_depths(self, index: int) -> tuple[np.ndarray, np.ndarray]:
         """Project visible 3D SfM points into image ``index`` -> ``(points_2d [M,2], depths [M])``."""

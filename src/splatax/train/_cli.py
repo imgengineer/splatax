@@ -6,11 +6,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import threading
 from pathlib import Path
 from typing import get_args
 
 import jax.numpy as jnp
+import numpy as np
 
+from .._src.backend import use_pallas
 from ..data._colmap import (
     ColmapDataset,
     ColmapParser,
@@ -340,6 +344,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(str(exc))
     if not args.no_compilation_cache:
         enable_compilation_cache()
+    # The GPU gets ready while this thread reads the scene.
+    threading.Thread(target=_start_gpu).start()
 
     val_frames: list[Frame] = []
     if args.factor is not None or args.normalize or args.test_every > 0 or args.depth_loss:
@@ -361,8 +367,8 @@ def main(argv: list[str] | None = None) -> None:
         if args.factor is None:
             frames = _resize_training_frames(frames, args.resolution)
             val_frames = _resize_training_frames(val_frames, args.resolution)
-        points = jnp.asarray(colmap.points, dtype=jnp.float32)
-        rgb = jnp.asarray(colmap.points_rgb, dtype=jnp.float32) / 255.0
+        points = jnp.asarray(colmap.points)
+        rgb = jnp.asarray(colmap.points_rgb.astype(np.float32) / 255.0)
     else:
         frames = load_colmap_images(
             args.scene,
@@ -384,6 +390,11 @@ def main(argv: list[str] | None = None) -> None:
         save_steps=(*args.save_steps, args.steps),
         eval_steps=(*args.eval_steps, args.steps),
     )
+
+
+def _start_gpu() -> None:
+    with contextlib.suppress(Exception):  # It occurs again when the training starts.
+        use_pallas()
 
 
 def _config(args: argparse.Namespace) -> TrainConfig:

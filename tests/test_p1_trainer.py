@@ -45,6 +45,7 @@ from splatax.data import (
 )
 from splatax.data._loading import _copied_early
 from splatax.densify import DefaultStats, DefaultStrategy, MCMCStrategy, add_noise
+from splatax.metrics import LPIPS
 from splatax.nn import apply_ppisp
 from splatax.train import (
     AuxState,
@@ -54,6 +55,7 @@ from splatax.train import (
     PendingUpdates,
     TrainConfig,
     TrainState,
+    _eval,
     _refine,
     _train_step,
     create_state,
@@ -447,7 +449,9 @@ def test_training_and_evaluation_hold_the_model_once(monkeypatch, strategy):
     assert state.params.means.shape[0] == capacity and len(steps) == 2
     camera = ColmapCamera(np.eye(4), 64.0, 64.0, 24.0, 20.0, 48, 40)
     frame = held_out_frame(camera, batch.target_rgb[0])
-    evaluate(state, [frame], lpips_fn=recorded(lambda *_: jnp.float32(0.0)))
+    metrics = recorded(lambda *_, **__: {"psnr": 0.0, "ssim": 0.0, "lpips": 0.0})
+    monkeypatch.setattr(_eval, "compute_image_metrics", metrics)
+    evaluate(state, [frame], lpips_fn=object())
     arrays = state.params, state.exp_avg, state.exp_avg_sq
     model = sum(x.nbytes for x in jax.tree.leaves(arrays))
     # Four steps, the three passes of a refinement, and the evaluation
@@ -946,5 +950,5 @@ def test_evaluation_applies_the_isp_of_the_camera_but_not_of_training_images():
     }
     for camera_idx, image in images.items():
         frame = held_out_frame(camera, image[0], camera_idx)
-        metrics = evaluate(state, [frame], lpips_fn=lambda a, b: jnp.float32(0.0))
+        metrics = evaluate(state, [frame], lpips_fn=LPIPS(backend="gabor"))
         assert metrics["psnr"] > 55.0, camera_idx  # Only the rounding to 8 bits differs.

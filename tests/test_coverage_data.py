@@ -64,6 +64,11 @@ def test_data_helpers_and_simulated_pinned_transfer(tmp_path, monkeypatch):
         "NamedSharding",
         lambda mesh, pspec, memory_kind="device": SimpleNamespace(memory_kind=memory_kind),
     )
+    monkeypatch.setattr(
+        sdata.jax.sharding,
+        "make_single_device_sharding",
+        lambda device: SimpleNamespace(memory_kind="device"),
+    )
     fake_gpu = SimpleNamespace(platform="gpu")
     pin_s, dev_s = sdata.pinned_host_sharding(fake_gpu)
     assert pin_s.memory_kind == "pinned_host" and dev_s.memory_kind == "device"

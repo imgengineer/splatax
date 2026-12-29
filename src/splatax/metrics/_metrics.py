@@ -31,6 +31,7 @@ import numpy as np
 from flax import struct
 from jax import Array
 
+from .._src.compilation import jit
 from .._src.numerics import NO_AUTOTUNING
 from ._color_correct import color_correct_quadratic
 
@@ -658,21 +659,32 @@ class LPIPS:
 
     def __call__(self, pred: Array, target: Array) -> Array:
         """Compute scalar perceptual distance on ``[H, W, 3]`` or ``[B, H, W, 3]`` in ``[0, 1]``."""
-        p = jnp.asarray(pred, dtype=jnp.float32)
-        t = jnp.asarray(target, dtype=jnp.float32)
-        if p.shape != t.shape:
-            raise ValueError(f"pred and target shapes must match, got {p.shape} vs {t.shape}")
-        if p.ndim == 3:
-            p_nchw = jnp.moveaxis(p, -1, 0)[None]
-            t_nchw = jnp.moveaxis(t, -1, 0)[None]
-        elif p.ndim == 4:
-            p_nchw = jnp.moveaxis(p, -1, 1)
-            t_nchw = jnp.moveaxis(t, -1, 1)
-        else:
-            raise ValueError(f"Expected 3D [H,W,3] or 4D [B,H,W,3] image, got shape {p.shape}")
-        if p_nchw.shape[1] != 3:
-            raise ValueError(f"LPIPS expects 3-channel RGB images, got {p_nchw.shape[1]} channels")
-        return _lpips_forward(p_nchw, t_nchw, self._stages)
+        return _lpips(pred, target, self._stages)
+
+
+def _lpips(pred: Array, target: Array, stages: tuple[_LPIPSStage, ...]) -> Array:
+    p = jnp.asarray(pred, dtype=jnp.float32)
+    t = jnp.asarray(target, dtype=jnp.float32)
+    if p.shape != t.shape:
+        raise ValueError(f"pred and target shapes must match, got {p.shape} vs {t.shape}")
+    if p.ndim == 3:
+        p_nchw = jnp.moveaxis(p, -1, 0)[None]
+        t_nchw = jnp.moveaxis(t, -1, 0)[None]
+    elif p.ndim == 4:
+        p_nchw = jnp.moveaxis(p, -1, 1)
+        t_nchw = jnp.moveaxis(t, -1, 1)
+    else:
+        raise ValueError(f"Expected 3D [H,W,3] or 4D [B,H,W,3] image, got shape {p.shape}")
+    if p_nchw.shape[1] != 3:
+        raise ValueError(f"LPIPS expects 3-channel RGB images, got {p_nchw.shape[1]} channels")
+    return _lpips_forward(p_nchw, t_nchw, stages)
+
+
+def lpips_shapes(net: LPIPSNet) -> tuple[_LPIPSStage, ...]:
+    """The weights of ``LPIPS(net)`` as ``jax.ShapeDtypeStruct``."""
+    path = _resolve_weights_path(net, None)
+    stages, _ = _load_lpips_stages(net, None if path is None else str(path))
+    return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), stages)
 
 
 def lpips(
@@ -693,7 +705,20 @@ def lpips(
     )(pred, target)
 
 
-_color_corrected = _compiled_outside_jit(color_correct_quadratic)
+@functools.partial(jit, static_argnames=("color_correct",))
+def image_metrics(
+    pred: Array, target: Array, stages: tuple[_LPIPSStage, ...], color_correct: bool
+) -> dict[str, Array]:
+    """The metrics of :func:`compute_image_metrics` in one program."""
+    p = jnp.clip(jnp.asarray(pred, dtype=jnp.float32), 0.0, 1.0)
+    t = jnp.clip(jnp.asarray(target, dtype=jnp.float32), 0.0, 1.0)
+
+    def metrics(p: Array, prefix: str) -> dict[str, Array]:
+        values = {"psnr": psnr(p, t), "ssim": ssim(p, t), "lpips": _lpips(p, t, stages)}
+        return {prefix + name: value for name, value in values.items()}
+
+    out = metrics(p, "")
+    return out | metrics(color_correct_quadratic(p, t), "cc_") if color_correct else out
 
 
 def compute_image_metrics(
@@ -705,13 +730,8 @@ def compute_image_metrics(
     lpips_fn: LPIPS | None = None,
 ) -> dict[str, float]:
     """Compute ``psnr``, ``ssim``, ``lpips`` (and optional color-corrected ``cc_*`` metrics)."""
-    p = jnp.clip(jnp.asarray(pred, dtype=jnp.float32), 0.0, 1.0)
-    t = jnp.clip(jnp.asarray(target, dtype=jnp.float32), 0.0, 1.0)
     lp = lpips_fn if lpips_fn is not None else LPIPS(net=lpips_net)
-    out = {"psnr": psnr(p, t), "ssim": ssim(p, t), "lpips": lp(p, t)}
-    if color_correct:
-        p_cc = _color_corrected(p, t)
-        out |= {"cc_psnr": psnr(p_cc, t), "cc_ssim": ssim(p_cc, t), "cc_lpips": lp(p_cc, t)}
+    out = image_metrics(pred, target, lp._stages, color_correct)
     return {name: float(value) for name, value in jax.device_get(out).items()}
 
 

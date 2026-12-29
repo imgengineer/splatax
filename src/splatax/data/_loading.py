@@ -23,7 +23,6 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from PIL import Image
-from scipy.ndimage import map_coordinates
 
 from .._src.backend import use_pallas
 from .._src.cameras import CameraModel, Cameras
@@ -160,6 +159,8 @@ def remap_image_bilinear(
     roi: tuple[int, int, int, int] | None = None,
 ) -> np.ndarray:
     """Bilinearly remap an ``(H, W, C)`` image with ``(mapx, mapy)`` and optional ROI crop."""
+    from scipy.ndimage import map_coordinates  # Takes 0.1 s, and few data sets need it.
+
     img_f = image.astype(np.float32, copy=False)
     coords = np.stack([mapy, mapx], axis=0)
     if img_f.ndim == 2:
@@ -415,11 +416,10 @@ def pinned_host_sharding(
         dev = device if device is not None else jax.devices()[0]
         if getattr(dev, "platform", "") != "gpu":
             return None, None
-        mesh = jax.sharding.Mesh(np.array([dev]), ("_splatax_host",))
-        pspec = jax.sharding.PartitionSpec()
-        pin_s = jax.NamedSharding(mesh, pspec, memory_kind="pinned_host")
-        dev_s = jax.NamedSharding(mesh, pspec, memory_kind="device")
-        return pin_s, dev_s
+        # JAX only looks at the memory of a `jax.ShapeDtypeStruct` if its sharding has a mesh.
+        mesh, spec = jax.sharding.Mesh(np.array([dev]), ("host",)), jax.sharding.PartitionSpec()
+        pinned = jax.NamedSharding(mesh, spec, memory_kind="pinned_host")
+        return pinned, jax.sharding.make_single_device_sharding(dev)
     except Exception:
         return None, None
 
@@ -717,12 +717,7 @@ def training_images(
     sampler, num_images, shard_options = build_index_sampler(
         len(frames), steps=steps, start_step=start_step, shuffle=shuffle, seed=seed
     )
-    pinned, on_device = pinned_host_sharding(device)
-    keeps_images = resolve_cache_images(cache_images, estimate_frames_cache_bytes(frames))
-    if memory_kind is None:
-        # Without threads that put the images there, `pinned_host` would delay the training loop.
-        memory_kind = "pinned_host" if keeps_images and use_pallas(jnp.float32) else "device"
-    sharding = pinned if memory_kind == "pinned_host" else on_device
+    keeps_images, pinned, sharding = _image_memory(frames, cache_images, device, memory_kind)
     if keeps_images:
 
         def load(index: int) -> np.ndarray | Array:
@@ -755,6 +750,38 @@ def training_images(
         yield _copied_early(((index, image[None]) for index, image in loader), sharding)
     finally:
         close_dataloader_iterator(loader)
+
+
+def _image_memory(
+    frames: list[Frame],
+    cache_images: bool | Literal["auto"],
+    device: jax.Device | None,
+    memory_kind: Literal["device", "pinned_host"] | None,
+) -> tuple[bool, jax.sharding.Sharding | None, jax.sharding.Sharding | None]:
+    """Whether :func:`training_images` keeps the images, and the shardings of ``pinned_host`` memory
+    and of the images that it yields, if they are not NumPy arrays."""
+    pinned, on_device = pinned_host_sharding(device)
+    keeps_images = resolve_cache_images(cache_images, estimate_frames_cache_bytes(frames))
+    if memory_kind is None:
+        # Without threads that put the images there, `pinned_host` would delay the training loop.
+        memory_kind = "pinned_host" if keeps_images and use_pallas(jnp.float32) else "device"
+    return keeps_images, pinned, pinned if memory_kind == "pinned_host" else on_device
+
+
+def image_shape(
+    frames: list[Frame],
+    *,
+    cache_images: bool | Literal["auto"] = "auto",
+    device: jax.Device | None = None,
+    memory_kind: Literal["device", "pinned_host"] | None = "device",
+) -> jax.ShapeDtypeStruct:
+    """Shape of the first of the :func:`training_images` with these arguments."""
+    camera, (_, _, sharding) = (
+        frames[0].camera,
+        _image_memory(frames, cache_images, device, memory_kind),
+    )
+    shape = (1, camera.height, camera.width, 3)
+    return jax.ShapeDtypeStruct(shape, np.uint8, sharding=sharding)
 
 
 def _copied_early(
