@@ -14,9 +14,10 @@ import numpy as np
 from jax import Array
 
 from .._src.backend import use_cute, use_pallas
-from .._src.compilation import jit
+from .._src.compilation import CONCURRENT, jit
+from .._src.numerics import NO_AUTOTUNING
 from ..densify import MCMCStrategy
-from ._batch import Batch
+from ._batch import Batch, is_on_host
 from ._config import (
     TrainConfig,
     current_sh_degree,
@@ -84,7 +85,7 @@ def _numbers_of_part(
     return _split(jax.device_put(jax.tree.map(lambda *x: np.stack(x), *rows), device))
 
 
-@jit
+@functools.partial(jit, compiler_options=NO_AUTOTUNING | CONCURRENT)
 def _split(numbers: StepNumbers) -> list[StepNumbers]:
     return [jax.tree.map(lambda x: x[i], numbers) for i in range(_NUM_STEPS)]
 
@@ -146,6 +147,7 @@ def step_spec(state: TrainState, batch: Batch, max_intersections: int | None) ->
         height=cameras.height,
         width=cameras.width,
         num_depths=num_depths,
+        copies_images=is_on_host(batch.target_rgb),
         has_aux=config.pose_opt or has_post or num_depths > 0 or not cameras.is_plain_pinhole,
         has_stats=has_stats,
         has_radii=uses_radii(config, step),

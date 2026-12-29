@@ -211,9 +211,13 @@ def _backward_2dgs_pallas_fused(
     _check_i32_offsets(*sizes.values())
     if zero_radii_1d is not None:
         # The memory of the gradients is not needed before those of the image are known.
-        zero_radii_1d, v_rgb_1d = jax.lax.optimization_barrier((zero_radii_1d, v_rgb_1d))
         zeros = mgpu_zero_buffers_warp32(
-            [*sizes.values()], row_mults, zero_radii_1d, m_count, vis_words=zero_words
+            [*sizes.values()],
+            row_mults,
+            zero_radii_1d,
+            m_count,
+            vis_words=zero_words,
+            after=v_rgb_1d,
         )
     else:
         zeros = mgpu_zero_buffers([*sizes.values()])

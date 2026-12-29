@@ -20,6 +20,7 @@ from splatax._src.backend import use_pallas
 from splatax._src.numerics import REPRODUCIBLE, _take_fixed_order
 from splatax._src.ops.projection import project_3dgs
 from splatax._src.ops.rasterization import rasterize_3dgs
+from splatax.data import pinned_host_sharding
 from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.losses import fused_l1_ssim_loss
 from splatax.rendering import _capacity
@@ -215,10 +216,13 @@ def test_deterministic_rejects_unsupported_configurations():
     make(depth_loss=True)
 
 
-def _train_twice(options: dict, steps: int = 12, cams: int = 1, n: int = 256):
+def _train_twice(
+    options: dict, steps: int = 12, cams: int = 1, n: int = 256, *, second_on_host: bool = False
+):
     """Train twice for ``steps`` steps; return the final arrays of both runs.
 
-    Each step renders ``cams`` images of one physical camera from nearby positions.
+    Each step renders ``cams`` images of one physical camera from nearby positions. The images of
+    the second run can be in the memory of the host.
     """
     rng = np.random.default_rng(123)
     pts = rng.uniform(-0.5, 0.5, size=(n, 3)).astype(np.float32)
@@ -242,8 +246,15 @@ def _train_twice(options: dict, steps: int = 12, cams: int = 1, n: int = 256):
         bucket_min_size=64,
     )
     gaussians = Gaussians.from_points(pts, cols, sh_degree=1)
-    states = [create_state(gaussians, config, num_views=cams) for _ in range(2)]
-    return [state_arrays(run_steps(state, batch, range(steps))[0]) for state in states]
+    batches = [batch, batch]
+    if second_on_host:
+        images = jax.device_put(batch.target_rgb, pinned_host_sharding()[0])
+        batches[1] = batch._replace(target_rgb=images)
+    states = [create_state(gaussians, config, num_views=cams) for _ in batches]
+    return [
+        state_arrays(run_steps(state, images, range(steps))[0])
+        for state, images in zip(states, batches, strict=True)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -272,6 +283,28 @@ def test_trainer_deterministic_runs_are_bitwise_identical(options: dict, cams: i
     """Two runs of the same steps end with bit-identical arrays, through refinement."""
     a, b = _train_twice(options, cams=cams)
     assert a["params.means"].shape[0] != 256, "the strategy did not change the Gaussians"
+    for k in a:
+        np.testing.assert_array_equal(_bits(a[k]), _bits(b[k]), err_msg=k)
+
+
+@pytest.mark.gpu
+@requires_pallas
+@pytest.mark.parametrize(
+    ("options", "cams"),
+    [
+        pytest.param({}, 1, id="default"),
+        pytest.param(
+            {"strategy": MCMCStrategy(cap_max=320, refine_start_iter=4, refine_every=4)},
+            1,
+            id="mcmc",
+        ),
+        pytest.param({"depth_loss": True}, 1, id="depth_loss"),
+        pytest.param({"pose_opt": True, "post_processing": "ppisp"}, 3, id="3cams-all"),
+    ],
+)
+def test_kernels_that_run_at_the_same_time_give_the_same_bits(options: dict, cams: int):
+    """With images on the host, a kernel waits only for those whose results it needs."""
+    a, b = _train_twice(options, cams=cams, second_on_host=True)
     for k in a:
         np.testing.assert_array_equal(_bits(a[k]), _bits(b[k]), err_msg=k)
 

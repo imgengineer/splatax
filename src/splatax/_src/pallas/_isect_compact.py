@@ -103,6 +103,7 @@ def _compact_vis_depth_pallas(
     inline_meta: bool = False,
     words: Array | None = None,
     min_depth: float | None = None,
+    num_zeros: int = 0,
 ) -> tuple[Array, ...]:
     """Deterministically compact visible entries (``counts != 0``) via 2048/CTA v4 & single-CTA scan.
 
@@ -111,6 +112,8 @@ def _compact_vis_depth_pallas(
 
     The keys have the order of the depths. With ``min_depth``, the smallest possible depth, they are
     below ``2**DEPTH_KEY_BITS``. Only depths above ``2**31 * min_depth`` can then have equal keys.
+
+    With ``num_zeros``, an array of as many zeros comes last.
     """
     vis_pred = arith.CmpIPredicate.ne if inline_meta else arith.CmpIPredicate.sgt
     block = 256
@@ -197,8 +200,8 @@ def _compact_vis_depth_pallas(
             pdl_wait=True,
             pdl_launch=True,
         )(counts)
-    blk_vis_offs, vis_count, _ = _scan_block_sums_pallas(
-        blk_vis, jnp.array([n_entries], dtype=jnp.int32), n_entries, chunk
+    blk_vis_offs, vis_count, _, *zeros = _scan_block_sums_pallas(
+        blk_vis, jnp.array([n_entries], dtype=jnp.int32), n_entries, chunk, num_zeros=num_zeros
     )
 
     def scatter_kernel(word_ref, cnt_ref, dep_ref, bvo_ref, keys_out, ids_out, *rest):
@@ -422,7 +425,7 @@ def _compact_vis_depth_pallas(
         pdl_wait=True,
         pdl_launch=True,
     )(jnp.zeros((1,), jnp.int32) if words is None else words, counts, dep_1d, blk_vis_offs)
-    return (*outs, vis_count)
+    return (*outs, vis_count, *zeros)
 
 
 def _gather_scan_counts_pallas(

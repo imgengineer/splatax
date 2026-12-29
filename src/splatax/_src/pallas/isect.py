@@ -44,6 +44,7 @@ from ._isect_compact import (
 from ._isect_emit import _emit_tiles_pallas
 from ._mgpu import mgpu_call, mgpu_empty
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
+from ._pair_sort_onesweep import num_counters
 from ._ptx import _ptx_popc, _ptx_vote_ballot
 from .pair_sort import _radix_sort_pairs_pallas
 
@@ -792,7 +793,7 @@ def isect_tiles_pallas(
     depth_passes = (4, 8 if min_depth is None else DEPTH_KEY_BITS // 4)
     if use_depth_first and (words is not None or n_entries >= _COMPACT_VIS_IDS_MIN):
         if want_compact_emit:
-            vis_keys, vis_ids, vis_cnts, vis_count = _compact_vis_depth_pallas(
+            vis_keys, vis_ids, vis_cnts, vis_count, counters = _compact_vis_depth_pallas(
                 counts,
                 dep_1d,
                 n_entries,
@@ -800,6 +801,7 @@ def isect_tiles_pallas(
                 inline_meta=use_inline_meta,
                 words=words,
                 min_depth=min_depth,
+                num_zeros=num_counters(*depth_passes),
             )
             _, order = _radix_sort_pairs_pallas(
                 vis_keys,
@@ -810,6 +812,7 @@ def isect_tiles_pallas(
                 force_passes=depth_passes,
                 implicit_iota_vals=True,
                 return_keys=False,
+                counters=counters,
             )
             counts_ord, end_offsets_ord, pair_count, stored_count = _gather_scan_counts_pallas(
                 vis_cnts,
@@ -821,13 +824,14 @@ def isect_tiles_pallas(
             )
             emit_vis_ids = vis_ids
         else:
-            vis_keys, vis_ids, vis_count = _compact_vis_depth_pallas(
+            vis_keys, vis_ids, vis_count, counters = _compact_vis_depth_pallas(
                 counts,
                 dep_1d,
                 n_entries,
                 inline_meta=use_inline_meta,
                 words=words,
                 min_depth=min_depth,
+                num_zeros=num_counters(*depth_passes),
             )
             _, order = _radix_sort_pairs_pallas(
                 vis_keys,
@@ -837,6 +841,7 @@ def isect_tiles_pallas(
                 num_tile_keys=0,
                 force_passes=depth_passes,
                 return_keys=False,
+                counters=counters,
             )
             counts_ord, end_offsets_ord, pair_count, stored_count = _gather_scan_counts_pallas(
                 counts,

@@ -755,6 +755,7 @@ def run_train(
             seed=seed,
             cache_images=cache_images,
             num_workers=num_workers,
+            memory_kind="device" if resolution_schedule else None,
         )
     )
     load_s = time.perf_counter() - t_load0

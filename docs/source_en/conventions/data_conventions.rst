@@ -154,6 +154,7 @@ Data Loading
   (``num_workers``) decode each image again whenever it is used, and pass it on through shared
   memory. The host keeps no images.
 
-In both modes, the images reach the GPU as ``uint8``, and the loss reads them in this form. The copy
-of an image starts one step early, so that it runs while the GPU computes the step before instead of
-between two steps.
+In both modes, the images reach the GPU as ``uint8``, and the loss reads them in this form. With the
+Pallas backend, a small kernel of the training step copies an image that is in memory while other
+kernels render. In all other cases, the copy starts one step early, so that it runs while the GPU
+computes the step before instead of between two steps.

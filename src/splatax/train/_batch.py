@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from .._src.backend import use_pallas
 from .._src.cameras import Cameras
 from .._src.numerics import NO_AUTOTUNING
 from ._config import TrainConfig
@@ -24,7 +25,8 @@ class Batch(NamedTuple):
 
     Attributes:
         cameras: ``C`` cameras.
-        target_rgb: Images with values from 0 to 1, or ``uint8`` images, ``(C, H, W, 3)``.
+        target_rgb: Images with values from 0 to 1, or ``uint8`` images, ``(C, H, W, 3)``. They can
+            be in ``pinned_host`` memory, see :func:`splatax.data.training_images`.
         image_ids: Which training image each one is, ``(C,)``, for ``TrainConfig.pose_opt`` and
             ``TrainConfig.post_processing``. ``None`` stands for image 0.
         camera_ids: Which camera took each image, ``(C,)``, for ``post_processing="ppisp"``.
@@ -44,6 +46,16 @@ class Batch(NamedTuple):
     depth_points: Array | None = None
     depth_values: Array | None = None
     mask: Array | None = None
+
+
+def is_on_host(images: Array) -> bool:
+    """Whether the images are in ``pinned_host`` memory."""
+    sharding = getattr(images, "sharding", None)
+    return getattr(sharding, "memory_kind", None) == "pinned_host"
+
+
+def _on_device(images: Array) -> Array:
+    return jax.device_put(images, jax.memory.Space.Device) if is_on_host(images) else images
 
 
 def prepared(batch: Batch, config: TrainConfig, step: int) -> Batch:
@@ -85,12 +97,15 @@ def prepared(batch: Batch, config: TrainConfig, step: int) -> Batch:
                 "resolution_schedule needs cameras whose Ks describe the size of the pixels, not "
                 "a LiDAR, an 'ftheta' camera or rays"
             )
-        rgb, Ks = _downsample(rgb, cameras.Ks, factor)
+        rgb, Ks = _downsample(_on_device(rgb), cameras.Ks, factor)
         cameras = cameras.replace(Ks=Ks, height=rgb.shape[1], width=rgb.shape[2])
         if mask is not None:
             mask = _downsample_mask(mask, factor)
         if points is not None:
             points = points / jnp.float32(factor)
+
+    if not use_pallas(jnp.float32):
+        rgb = _on_device(rgb)
 
     image_ids = camera_ids = None
     if config.pose_opt or config.post_processing != "none":

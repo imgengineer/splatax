@@ -57,6 +57,11 @@ from ._ptx import (
 _LOOKBACK_ROWS = 4
 
 
+def num_counters(n_passes: int, digit_bits: int) -> int:
+    """Number of counters of a sort: one for each digit, and one for the blocks, of each pass."""
+    return n_passes * ((1 << digit_bits) + 1)
+
+
 def _radix_sort_pairs_onesweep_pallas(
     tile_keys: Array,
     flatten_ids: Array,
@@ -67,8 +72,12 @@ def _radix_sort_pairs_onesweep_pallas(
     *,
     implicit_iota_vals: bool = False,
     return_keys: bool = True,
+    counters: Array | None = None,
 ) -> tuple[Array, Array]:
-    """Stable OneSweep LSD radix sort: 1 fused multi-pass global histogram + decoupled-lookback scatter."""
+    """Stable OneSweep LSD radix sort: 1 fused multi-pass global histogram + decoupled-lookback scatter.
+
+    ``counters`` are :func:`num_counters` zeros as ``int32``.
+    """
     key_u16 = tile_keys.dtype == jnp.uint16
     key_dtype = jnp.uint16 if key_u16 else jnp.uint32
     key_shift = 1 if key_u16 else 2
@@ -84,7 +93,7 @@ def _radix_sort_pairs_onesweep_pallas(
     scatter_grid = min(max_blocks, 4 * sm_count)
     use_persistent_scatter = max_blocks > scatter_grid
     total_hist = n_passes * radix_r
-    total_meta = total_hist + n_passes
+    total_meta = num_counters(n_passes, digit_bits)
     pass_stride = max_blocks * radix_r
     use_bw_v8 = _is_blackwell()
     pc_arr = jnp.asarray(pair_count, dtype=jnp.int32).reshape(1)
@@ -1154,8 +1163,9 @@ def _radix_sort_pairs_onesweep_pallas(
             pdl_launch=True,
         )
 
-    meta_init = jnp.zeros((total_meta,), jnp.int32)
-    meta, ts = _make_multi_hist_fn()(tile_keys, pc_arr, meta_init)
+    if counters is None:
+        counters = jnp.zeros((total_meta,), jnp.int32)
+    meta, ts = _make_multi_hist_fn()(tile_keys, pc_arr, counters)
 
     k_cur, v_cur = tile_keys, flatten_ids
     k_alt = mgpu_empty((alloc_pairs,), key_dtype, (tile_keys, flatten_ids))

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Any, Literal, NamedTuple
 
@@ -81,11 +82,10 @@ def apply_updates(
     """
     if pending.num_steps == 0:
         return
-    steps = range(step - pending.num_steps, step)
-    rates = np.zeros(pending.slots[0], dtype=np.float32)
-    rates[: pending.num_steps] = [learning_rates(config, 0.0, s)[-1] for s in steps]
-    degrees = np.zeros(pending.slots[0], dtype=np.int32)
-    degrees[: pending.num_steps] = [current_sh_degree(config, s) for s in steps]
+    num_steps, num_slots, sharding = pending.num_steps, pending.slots[0], params["means"].sharding
+    numbers = _numbers(config, step - num_steps, num_steps, num_slots, sharding)
+    # The next update then finds its numbers on the device, see `step_numbers`.
+    _numbers(config, step, num_slots, num_slots, sharding)
     backend: Literal["pallas", "cute", "jax"] = "jax"
     if use_pallas(jnp.float32):
         backend = "pallas"
@@ -99,14 +99,24 @@ def apply_updates(
         pending.color_grads,
         pending.visible,
         pending.offsets,
-        degrees,
-        rates,
-        np.int32(pending.num_steps),
-        random_seed(config, step - 1, 0x9E3779B9),
+        *numbers,
         np.float32(threshold) if threshold >= 0.0 else None,
     )
     for group, x in zip(groups, updated, strict=True):
         group["shN"] = x
+
+
+@functools.lru_cache(maxsize=16)
+def _numbers(
+    config: TrainConfig, start: int, num_steps: int, num_slots: int, sharding: jax.sharding.Sharding
+) -> tuple[Array, Array, Array, Array]:
+    """Degrees and learning rates of the steps from ``start`` on, their number, and a seed."""
+    steps = range(start, start + num_steps)
+    degrees, rates = np.zeros(num_slots, dtype=np.int32), np.zeros(num_slots, dtype=np.float32)
+    degrees[:num_steps] = [current_sh_degree(config, s) for s in steps]
+    rates[:num_steps] = [learning_rates(config, 0.0, s)[-1] for s in steps]
+    seed = random_seed(config, steps[-1], 0x9E3779B9)
+    return jax.device_put((degrees, rates, np.int32(num_steps), seed), sharding)
 
 
 def _update(

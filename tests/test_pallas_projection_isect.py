@@ -1315,7 +1315,10 @@ def test_compaction_with_words(n):
     for x, y in zip(actual, expected, strict=True):
         np.testing.assert_array_equal(x[:num], y[:num])
     # With a bound for the depths, the keys are the distances to the power of two below it.
-    keys = _compact_vis_depth_pallas(jnp.asarray(counts), depths, n, min_depth=0.4)[0]
+    keys, *_, zeros = _compact_vis_depth_pallas(
+        jnp.asarray(counts), depths, n, min_depth=0.4, num_zeros=516
+    )
+    np.testing.assert_array_equal(zeros, np.zeros(516, dtype=np.int32))
     from_bound = np.asarray(depths).view(np.uint32) - np.float32(0.25).view(np.uint32)
     np.testing.assert_array_equal(keys, from_bound)
 

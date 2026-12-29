@@ -128,6 +128,8 @@ def _batches(frames: list[Frame], config: TrainConfig, start: int) -> Generator[
         start_step=start,
         cache_images=config.cache_images,
         num_workers=config.num_workers,
+        # Images of a lower resolution are computed on the GPU, before the step.
+        memory_kind="device" if config.resolution_schedule else None,
     ) as images:
         for i, image in images:
             batch = Batch(cameras[i], jnp.asarray(image), *ids[i])

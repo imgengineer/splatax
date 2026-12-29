@@ -15,7 +15,7 @@ import numpy as np
 import optax
 from jax import Array
 
-from .._src.compilation import jit
+from .._src.compilation import CONCURRENT, jit
 from .._src.numerics import (
     REPRODUCIBLE,
     _f32_to_bf16_sr,
@@ -54,6 +54,7 @@ class StepSpec(NamedTuple):
         height: Height of the images.
         width: Width of the images.
         num_depths: Number of depth samples of each image.
+        copies_images: Whether the images are in ``pinned_host`` memory, and a kernel copies them.
         has_aux: Whether the images need more than a pinhole camera and the image loss.
         has_stats: Whether to update the statistics of the default strategy,
         has_radii: and the largest radii among them.
@@ -75,6 +76,7 @@ class StepSpec(NamedTuple):
     height: int
     width: int
     num_depths: int = 0
+    copies_images: bool = False
     has_aux: bool = False
     has_stats: bool = False
     has_radii: bool = False
@@ -130,6 +132,7 @@ class StepInputs(NamedTuple):
     tile_seed: Array | None
     shn_threshold: Array | None
     record: Array
+    image_memory: Array | None = None
 
 
 class StepOutput(NamedTuple):
@@ -143,9 +146,11 @@ class StepOutput(NamedTuple):
 @functools.lru_cache(maxsize=32)
 def compiled_step(spec: StepSpec) -> Callable[[StepState, Batch, StepInputs], StepOutput]:
     """The step for ``spec``, which JAX compiles at the first call or in ``compile_soon``."""
-    options = REPRODUCIBLE if spec.render.deterministic else None
+    options: dict[str, Any] = dict(REPRODUCIBLE) if spec.render.deterministic else {}
+    if spec.copies_images:
+        options |= CONCURRENT  # The copy runs next to other kernels.
     step = functools.partial(_compiled_step, spec)
-    return jit(step, donate_argnums=(0,), compiler_options=options)
+    return jit(step, donate_argnums=(0,), compiler_options=options or None)
 
 
 def _compiled_step(
@@ -154,6 +159,8 @@ def _compiled_step(
     is_active = None
     if spec.is_padded:
         is_active = jnp.arange(spec.capacity, dtype=jnp.int32) < inputs.num_gaussians
+    if spec.copies_images:
+        batch, inputs = _with_image_memory(batch, inputs)
     update = _update if spec.backend == "jax" else _fused_update
     loss, state, record, aux_grads = update(spec, state, batch, inputs, is_active)
     aux = _updated_aux(spec, inputs.aux, aux_grads)
@@ -161,6 +168,18 @@ def _compiled_step(
     if spec.noise is not None:
         state.params["means"], key = _noisy_means(spec, state.params, inputs, is_active)
     return StepOutput(loss, state, key, record, aux)
+
+
+def _with_image_memory(batch: Batch, inputs: StepInputs) -> tuple[Batch, StepInputs]:
+    """Reserve memory for the images, which nothing else uses until the loss is computed."""
+    from .._src.pallas._mgpu import mgpu_empty
+
+    images, cameras = batch.target_rgb, batch.cameras
+    memory = mgpu_empty(images.shape, images.dtype, after=())
+    # XLA allocates it before the first kernel, which needs the cameras.
+    memory, viewmats = jax.lax.optimization_barrier((memory, cameras.viewmats))
+    batch = batch._replace(cameras=cameras.replace(viewmats=viewmats))
+    return batch, inputs._replace(image_memory=memory)
 
 
 class _AuxGrads(NamedTuple):
@@ -250,6 +269,15 @@ def _fuses_geometry_loss(spec: StepSpec) -> bool:
 def _loss(
     spec: StepSpec, out: Rendered, batch: Batch, inputs: StepInputs, post_params: Any
 ) -> Array:
+    if inputs.image_memory is not None:
+        from .._src.pallas._host_copy import copy_from_host_pallas
+
+        # The projection needs the whole bandwidth of the memory, so the copy starts later, when the
+        # number of pairs is known. The kernels after that wait more for each other than for memory.
+        images = copy_from_host_pallas(
+            batch.target_rgb, inputs.image_memory, after=out.required.reshape(1)
+        )
+        batch = batch._replace(target_rgb=images)
     tile_sampling = None
     if spec.tile_sampling:
         assert inputs.tile_keep_ratio is not None and inputs.tile_seed is not None

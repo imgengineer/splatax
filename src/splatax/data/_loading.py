@@ -25,6 +25,7 @@ from jax import Array
 from PIL import Image
 from scipy.ndimage import map_coordinates
 
+from .._src.backend import use_pallas
 from .._src.cameras import CameraModel, Cameras
 
 #: Byte budget of ``cache_images="auto"`` (4 GiB). Decoded ``uint8`` images are cached in host
@@ -679,17 +680,17 @@ def training_images(
     cache_images: bool | Literal["auto"] = "auto",
     num_workers: int = DEFAULT_NUM_WORKERS,
     device: jax.Device | None = None,
+    memory_kind: Literal["device", "pinned_host"] | None = "device",
 ) -> Iterator[Iterator[tuple[int, np.ndarray | Array]]]:
     """The index of a frame and its image for each step from ``start_step`` to ``steps``.
 
     A context manager, which starts the threads or processes that decode the images and ends them::
 
-        with training_images(frames, steps=30_000) as images:
+        with training_images(frames, steps=30_000, memory_kind=None) as images:
             for index, image in images:
                 state, metrics = train_step(state, Batch(cameras[index], image))
 
-    The images are ``uint8`` arrays ``(1, H, W, 3)``. On a GPU, the copy of an image starts one step
-    early, so that it runs while the GPU computes the step before.
+    The images are ``uint8`` arrays ``(1, H, W, 3)``.
 
     Args:
         frames: Images to train on.
@@ -703,6 +704,13 @@ def training_images(
             module again, so a script needs its code under ``if __name__ == "__main__":``. With 0,
             and for images that stay in memory, threads decode them.
         device: Device for the images. ``None`` selects the first one.
+        memory_kind: Memory for the images on a GPU. ``"device"`` is its own. The copy of an image
+            to it starts one step early, so that it runs while the GPU computes the step before.
+            ``"pinned_host"`` is memory of the host, from where the Pallas kernels of
+            :func:`splatax.train.train_step` copy the images while they render. This saves time and
+            memory of the GPU. ``None`` selects what is fastest with ``train_step`` unless
+            ``TrainConfig.resolution_schedule`` lowers the resolution. Other functions need
+            ``"device"``, because JAX does not combine arrays of both kinds.
     """
     if not frames:
         raise ValueError("frames must be non-empty")
@@ -710,7 +718,12 @@ def training_images(
         len(frames), steps=steps, start_step=start_step, shuffle=shuffle, seed=seed
     )
     pinned, on_device = pinned_host_sharding(device)
-    if resolve_cache_images(cache_images, estimate_frames_cache_bytes(frames)):
+    keeps_images = resolve_cache_images(cache_images, estimate_frames_cache_bytes(frames))
+    if memory_kind is None:
+        # Without threads that put the images there, `pinned_host` would delay the training loop.
+        memory_kind = "pinned_host" if keeps_images and use_pallas(jnp.float32) else "device"
+    sharding = pinned if memory_kind == "pinned_host" else on_device
+    if keeps_images:
 
         def load(index: int) -> np.ndarray | Array:
             image = frames[index].load_rgb()[None]
@@ -723,7 +736,7 @@ def training_images(
         loaded = {index: pool.submit(load, index) for index in first}
         order = (sampler[i].record_key for i in range(num_images))
         try:
-            yield _copied_early(((index, loaded[index].result()) for index in order), on_device)
+            yield _copied_early(((index, loaded[index].result()) for index in order), sharding)
         finally:
             pool.shutdown(cancel_futures=True)
         return
@@ -739,7 +752,7 @@ def training_images(
     )
     loader.start_prefetch()
     try:
-        yield _copied_early(((index, image[None]) for index, image in loader), on_device)
+        yield _copied_early(((index, image[None]) for index, image in loader), sharding)
     finally:
         close_dataloader_iterator(loader)
 
@@ -747,10 +760,10 @@ def training_images(
 def _copied_early(
     items: Iterable[tuple[int, np.ndarray | Array]], sharding: jax.sharding.Sharding | None
 ) -> Iterator[tuple[int, np.ndarray | Array]]:
-    """The items with their images on the GPU, each copied while the one before is in use.
+    """The items with their images in the memory of ``sharding``, each copied one step early.
 
-    XLA starts a copy only after the work that is already queued. Right before the step that needs
-    the image, it would run while the GPU computes nothing.
+    XLA starts a copy to the GPU only after the work that is already queued. Right before the step
+    that needs the image, it would run while the GPU computes nothing.
     """
     if sharding is None:
         yield from items

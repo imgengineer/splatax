@@ -65,8 +65,13 @@ def _radix_sort_pairs_pallas(
     force_passes: tuple[int, int] | None = None,
     implicit_iota_vals: bool = False,
     return_keys: bool = True,
+    counters: Array | None = None,
 ) -> tuple[Array, Array]:
-    """Stable 256-thread / 2048-pair LSD radix sort with u16 keys/SMEM, v4 in-place scan & u32 SMEM."""
+    """Stable 256-thread / 2048-pair LSD radix sort with u16 keys/SMEM, v4 in-place scan & u32 SMEM.
+
+    With at least three passes, the sort needs :func:`num_counters` zeros. XLA starts a kernel for
+    them unless they are given as ``counters``.
+    """
     if alloc_pairs <= 0:
         return tile_keys, flatten_ids
     if force_passes is not None:
@@ -90,6 +95,7 @@ def _radix_sort_pairs_pallas(
             digit_bits,
             implicit_iota_vals=implicit_iota_vals,
             return_keys=return_keys,
+            counters=counters,
         )
     if implicit_iota_vals:
         flatten_ids = jnp.arange(alloc_pairs, dtype=jnp.int32)

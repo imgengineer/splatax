@@ -294,6 +294,7 @@ def mgpu_zero_buffers_warp32(
     n_rows: int,
     *,
     vis_words: bool = False,
+    after: Array | None = None,
 ) -> tuple[Array, ...]:
     """Zero 1D ``float32`` buffers using warp-level 32-row visibility gating (0 SMEM, 0 barriers).
 
@@ -307,6 +308,8 @@ def mgpu_zero_buffers_warp32(
     - ``< 0``: per-row buffer of ``n_rows * (-m)`` floats; always zeroed densely.
     - ``== 0``: small auxiliary buffer (e.g. background gradients or size-1 placeholder); zeroed by
       CTA 0.
+
+    The kernel does not read ``after``, but it starts only when this array is ready.
     """
     sizes_t = tuple(int(s) for s in sizes)
     mults_t = tuple(int(m) for m in row_mults)
@@ -317,7 +320,9 @@ def mgpu_zero_buffers_warp32(
     vec_shift = 3 if use_v8 else 2
     has_tail_rows = (n_rows % 32) != 0
 
-    def kernel(rad_ref, *out_refs):
+    def kernel(rad_ref, *refs):
+        out_refs = refs[-len(sizes_t) :]
+
         @inline_mgpu(
             arg_types=(_REF_RO, *(_REF_WO for _ in sizes_t)),
             return_type=(),
@@ -485,7 +490,7 @@ def mgpu_zero_buffers_warp32(
         grid=(max(pl.cdiv(n_rows, 256), 1),),
         num_threads=2,
         pdl_launch=True,
-    )(radii_1d)
+    )(radii_1d, *(() if after is None else (after,)))
     return (res,) if not isinstance(res, tuple) else tuple(res)
 
 

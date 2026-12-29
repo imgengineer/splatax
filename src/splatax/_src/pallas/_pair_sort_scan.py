@@ -215,19 +215,26 @@ def _mlir_dual_exclusive_scan_256_u32(
 
 
 def _scan_block_sums_pallas(
-    blk_arr: Array, eff_n_arr: Array, n_entries: int, chunk: int, capacity: int | None = None
-) -> tuple[Array, Array, Array]:
+    blk_arr: Array,
+    eff_n_arr: Array,
+    n_entries: int,
+    chunk: int,
+    capacity: int | None = None,
+    num_zeros: int = 0,
+) -> tuple[Array, ...]:
     """Single-CTA 4-wide v4 in-place exclusive prefix sum over block totals (zero XLA cumsum).
 
     The sums are held as in :func:`~splatax._src.kernel_utils._hold_isect_offsets`. Also returns the
-    total, and the total or ``capacity``, whichever is smaller.
+    total, and the total or ``capacity``, whichever is smaller. With ``num_zeros``, an array of as
+    many zeros comes last.
     """
     block = 256
     warps = block // 32
     arr_len = int(blk_arr.shape[0])  # n_blocks + 1
 
-    def kernel(a_in_ref, n_ref, a_out_ref, tot_out_ref, stored_out_ref, s_scan_ref):
+    def kernel(a_in_ref, n_ref, a_out_ref, tot_out_ref, stored_out_ref, *rest):
         del a_in_ref
+        *zeros_ref, s_scan_ref = rest
 
         @inline_mgpu(
             arg_types=(
@@ -236,10 +243,11 @@ def _scan_block_sums_pallas(
                 _REF_WO,
                 _REF_WO,
                 _REF_RW,
+                *(_REF_WO for _ in zeros_ref),
             ),
             return_type=(),
         )
-        def _run_sbs(ctx, nr, ar, tr, sr, sscan):
+        def _run_sbs(ctx, nr, ar, tr, sr, sscan, *zeros):
             del ctx
             idx_ty = ir.IndexType.get()
             i32 = ir.IntegerType.get_signless(32)
@@ -313,6 +321,17 @@ def _scan_block_sums_pallas(
                     scf.yield_([])
                 scf.yield_([arith.addi(st_v, c_step), _mlir_held_add(carry_v, tot)])
 
+            for zr in zeros:
+                for start in range(0, num_zeros, block):
+                    z_i32 = arith.addi(tid_i32, arith.constant(i32, start))
+                    in_z = arith.cmpi(
+                        arith.CmpIPredicate.slt, z_i32, arith.constant(i32, num_zeros)
+                    )
+                    if_z = scf.IfOp(in_z)
+                    with ir.InsertionPoint(if_z.then_block):
+                        memref_d.store(c0_i32, zr, [arith.index_cast(idx_ty, z_i32)])
+                        scf.yield_([])
+
             if_t0 = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, tid_i32, c0_i32))
             with ir.InsertionPoint(if_t0.then_block):
                 tot_all = w_op.results[1]
@@ -322,14 +341,16 @@ def _scan_block_sums_pallas(
                 memref_d.store(tot_all, ar, [arith.index_cast(idx_ty, n_blks)])
                 scf.yield_([])
 
-        _run_sbs(n_ref, a_out_ref, tot_out_ref, stored_out_ref, s_scan_ref)
+        _run_sbs(n_ref, a_out_ref, tot_out_ref, stored_out_ref, s_scan_ref, *zeros_ref)
 
-    blk_offs, total_1, stored_1 = mgpu_call(
+    zeros_shape = [jax.ShapeDtypeStruct((num_zeros,), jnp.int32)] if num_zeros else []
+    blk_offs, total_1, stored_1, *zeros = mgpu_call(
         kernel,
         out_shape=(
             jax.ShapeDtypeStruct((arr_len,), jnp.int32),
             jax.ShapeDtypeStruct((1,), jnp.int32),
             jax.ShapeDtypeStruct((1,), jnp.int32),
+            *zeros_shape,
         ),
         grid=(1,),
         input_output_aliases={0: 0},
@@ -339,4 +360,4 @@ def _scan_block_sums_pallas(
         pdl_wait=True,
         pdl_launch=True,
     )(blk_arr, eff_n_arr)
-    return blk_offs, total_1[0], stored_1[0]
+    return blk_offs, total_1[0], stored_1[0], *zeros

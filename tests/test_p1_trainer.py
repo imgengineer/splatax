@@ -30,6 +30,7 @@ from _training import (
     state_arrays,
 )
 from splatax import Cameras, Gaussians, render
+from splatax._src.backend import use_pallas
 from splatax._src.numerics import _quat_to_rotmat
 from splatax.data import (
     DEFAULT_NUM_WORKERS,
@@ -532,6 +533,8 @@ def test_training_images(tmp_path: Path):
         (0, {"cache_images": False, "num_workers": 0}),
         (9, {"cache_images": "auto"}),
         (9, {"cache_images": False, "num_workers": 2}),
+        (9, {"cache_images": False, "num_workers": 0, "memory_kind": "pinned_host"}),
+        (0, {"cache_images": True, "memory_kind": "pinned_host"}),
         (17, {"cache_images": True}),
     ):
         got = loaded(steps=17, start_step=start, **options)
@@ -543,6 +546,29 @@ def test_training_images(tmp_path: Path):
     assert [index for index, _ in loaded(steps=9, shuffle=False)] == [*range(7), 0, 1]
     with pytest.raises(ValueError, match="non-empty"), training_images([], steps=1):
         pass
+
+
+def test_memory_of_training_images(tmp_path: Path):
+    frames = _make_tiny_frames(tmp_path, count=3)
+
+    def kinds(cache_images: bool, **options) -> set[str | None]:
+        with training_images(
+            frames, steps=4, cache_images=cache_images, num_workers=0, **options
+        ) as images:
+            # Without a GPU, the images are NumPy arrays.
+            arrays = [image if isinstance(image, jax.Array) else None for _, image in images]
+        return {None if image is None else image.sharding.memory_kind for image in arrays}
+
+    if pinned_host_sharding()[0] is None:
+        assert kinds(True) == kinds(False, memory_kind="pinned_host") == {None}
+        return
+    for cache_images in (False, True):
+        assert kinds(cache_images) == {"device"}
+        assert kinds(cache_images, memory_kind="pinned_host") == {"pinned_host"}
+    assert kinds(False, memory_kind=None) == {"device"}
+    # The kernels of CuTe do not read images from the host.
+    fastest = "pinned_host" if use_pallas(jnp.float32) else "device"
+    assert kinds(True, memory_kind=None) == {fastest}
 
 
 def test_training_images_decode_each_frame_once(tmp_path: Path, monkeypatch):

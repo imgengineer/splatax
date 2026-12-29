@@ -24,8 +24,17 @@ from _training import finish_compilations, seen_from, small_scene, state_arrays
 from splatax import RenderConfig, render
 from splatax._src import compilation
 from splatax._src.compilation import compile_soon, jit, shapes, zeros
+from splatax.data import pinned_host_sharding
 from splatax.densify import DefaultStrategy, MCMCStrategy, bucket_capacity
-from splatax.train import TrainConfig, TrainState, _ahead, create_state, train_step
+from splatax.train import (
+    Batch,
+    TrainConfig,
+    TrainState,
+    _ahead,
+    _pending,
+    create_state,
+    train_step,
+)
 from splatax.train._config import learning_rates, means_learning_rate, random_seed
 from splatax.train._inputs import numbers_shapes, step_numbers
 from splatax.train._pairs import PairBuffer, PairLimits, check_pairs, expected_size
@@ -38,6 +47,20 @@ _BACKENDS = [
     pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
     pytest.param("cute", marks=pytest.mark.cute),
 ]
+
+
+_BACKENDS_AND_IMAGES = [
+    *_BACKENDS,
+    pytest.param("pallas-host", marks=[pytest.mark.gpu, pytest.mark.pallas]),
+]
+
+
+def _batch_for(batch: Batch, backend: str) -> tuple[Batch, str]:
+    """``batch`` with its images where the training expects them, and the name of the back end."""
+    if backend != "pallas-host":
+        return batch, backend
+    images = jax.device_put(batch.target_rgb, pinned_host_sharding()[0])
+    return batch._replace(target_rgb=images), "pallas"
 
 
 @pytest.fixture
@@ -326,13 +349,14 @@ def _train(state: TrainState, batch, num_steps: int, compiled_here: list[str]):
     return state, capacities, compiled
 
 
-@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize("backend", _BACKENDS_AND_IMAGES)
 @pytest.mark.parametrize("name, cameras", [("default", 1), ("default", 2), ("mcmc", 1)])
 def test_training_does_not_wait_for_larger_arrays(
     name, cameras, backend, compiled_here, monkeypatch
 ):
     gaussians, batch = small_scene(120, sh_degree=1)
     batch = seen_from(batch, *np.linspace(0.0, 0.2, cameras))
+    batch, backend = _batch_for(batch, backend)
     config = TrainConfig(
         sh_degree=1,
         sh_degree_interval=1000,
@@ -405,10 +429,11 @@ def test_numbers_that_come_before_their_steps(strategy):
             assert numbers.noise_scale is None
 
 
-@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize("backend", _BACKENDS_AND_IMAGES)
 def test_steps_transfer_nothing_from_the_host(backend):
     """Small transfers wait behind the copy of the next image, and the step for them."""
     gaussians, batch = small_scene(120, sh_degree=2)
+    batch, backend = _batch_for(batch, backend)
     strategy = MCMCStrategy()  # It needs one more number.
     config = TrainConfig(sh_degree=2, sh_degree_interval=1, strategy=strategy, max_steps=1_000)
     with _backend_env(backend):
@@ -421,6 +446,21 @@ def test_steps_transfer_nothing_from_the_host(backend):
             for _ in range(8):
                 state, metrics = train_step(state, batch)
     assert state.step == 29 and np.isfinite(float(metrics.loss))
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_numbers_of_merged_updates_come_one_update_early():
+    gaussians, batch = small_scene(120, sh_degree=2)
+    transfers = []
+    with _backend_env("pallas"):
+        state = create_state(gaussians, TrainConfig(sh_degree=2, shN_update_every=4))
+        for _ in range(3):
+            for _ in range(4):
+                state, _ = train_step(state, batch)
+            transfers.append(_pending._numbers.cache_info().misses)
+    # Each update finds its own numbers and only asks for the next ones.
+    assert np.diff(transfers).tolist() == [1, 1]
 
 
 @pytest.mark.parametrize(

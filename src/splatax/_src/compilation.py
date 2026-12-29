@@ -28,6 +28,11 @@ from jaxlib.mlir.dialects import func
 
 from .numerics import NO_AUTOTUNING
 
+#: Compiler option for programs whose kernels can run at the same time. In a CUDA graph, each kernel
+#: otherwise waits for the one before. With it, a kernel waits for those that write what it reads,
+#: and for those that have used its memory before.
+CONCURRENT = {"xla_gpu_command_buffer_scheduling_mode": "CONCURRENT"}
+
 _thread = threading.local()
 _jobs: dict[Hashable, Future[Any]] = {}
 #: For the threads of :func:`compile_soon`. Only one thread can run Python at a time, and each one
