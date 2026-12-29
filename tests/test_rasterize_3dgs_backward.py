@@ -269,6 +269,30 @@ def test_long_lists(monkeypatch):
     assert not joined
 
 
+@pytest.mark.parametrize("bits", [24, 0], ids=["in_pairs", "in_array"])
+def test_pairs_without_a_gaussian(monkeypatch, bits):
+    """The list of the last tile can end with -1 if nobody counts the pairs."""
+    from splatax._src.pallas import _rasterize_3dgs_aux as aux
+    from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
+
+    monkeypatch.setattr(aux, "_INDEX_BITS", bits)
+    arrays = [jnp.asarray(x[:1]) for x in _gaussians(100, 3)]
+    offsets = jnp.arange(TH * TW, dtype=jnp.int32).reshape(1, TH, TW) * 100
+    ids = np.tile(np.arange(100, dtype=np.int32), TH * TW)
+
+    def run(ids):
+        def loss(arrays):
+            images = rasterize_3dgs_pallas(
+                *arrays, WIDTH, HEIGHT, 16, offsets, jnp.asarray(ids), deterministic=True
+            )
+            return jnp.sum(images[0]) + jnp.sum(images[1] ** 2)
+
+        return jax.jit(jax.grad(loss))(arrays)
+
+    for x, y in zip(run(np.pad(ids, (0, 700), constant_values=-1)), run(ids), strict=True):
+        np.testing.assert_array_equal(x, y)
+
+
 @pytest.mark.parametrize("opacity", [0.05, 0.98])
 def test_integer_sums_have_room(opacity):
     """Black Gaussians before a bright background: the largest gradients for the light that is left."""

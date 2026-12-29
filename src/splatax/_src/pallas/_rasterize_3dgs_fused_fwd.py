@@ -485,33 +485,36 @@ def _forward_3dgs_pallas_fused(
                             mean = arith.subf(mx, left), arith.subf(my, top)
                             return [_mlir_blocks_of_tile(mean, conic, limit)]
 
-                        def save_groups(gid: ir.Value, blocks: ir.Value) -> None:
-                            """Join the blocks that are next to each other, and then their bits."""
-                            assert groups_ir is not None
-                            bits = blocks
-                            for shift, mask in ((1, 0x5555), (1, 0x3333), (2, 0x0F0F), (4, 0x00FF)):
-                                bits = arith.ori(bits, arith.shrui(bits, _int(shift)))
-                                bits = arith.andi(bits, _int(mask))
-                            step = arith.addi(rel_base_v, arith.xori(tid_i32, _int(31)))
-                            pair = arith.addi(_ptx_ld_shared_i32(b_meta_f, 12), step)
-                            if in_pairs:
-                                bits = arith.ori(gid, arith.shli(bits, _int(_INDEX_BITS)))
-                            else:
-                                bits = arith.trunci(ir.IntegerType.get_signless(8), bits)
-                            memref_d.store(bits, groups_ir, [arith.index_cast(idx_ty, pair)])
-
                         def replace() -> None:
                             gid = _ptx_ld_shared_i32(place)
-
-                            def find_and_save() -> list[ir.Value]:
-                                (blocks,) = find()
-                                if has_groups:
-                                    save_groups(gid, blocks)
-                                return [blocks]
-
-                            is_there = _compare("sge", gid, c0_i32)
-                            (blocks,) = _if(is_there, find_and_save, [c0_i32], [i32])
+                            (blocks,) = _if(_compare("sge", gid, c0_i32), find, [c0_i32], [i32])
                             _ptx_st_shared_i32(blocks, place)
+                            step = arith.addi(rel_base_v, arith.xori(tid_i32, _int(31)))
+
+                            def save_groups() -> None:
+                                """Join the blocks that are next to each other, and then their bits."""
+                                assert groups_ir is not None
+                                bits = blocks
+                                for shift, mask in (
+                                    (1, 0x5555),
+                                    (1, 0x3333),
+                                    (2, 0x0F0F),
+                                    (4, 0x00FF),
+                                ):
+                                    bits = arith.ori(bits, arith.shrui(bits, _int(shift)))
+                                    bits = arith.andi(bits, _int(mask))
+                                if in_pairs:
+                                    # Pairs without a Gaussian, which have -1, reach no pixel.
+                                    bits = arith.shli(bits, _int(_INDEX_BITS))
+                                    bits = arith.ori(arith.maxsi(gid, c0_i32), bits)
+                                else:
+                                    bits = arith.trunci(ir.IntegerType.get_signless(8), bits)
+                                pair = arith.addi(_ptx_ld_shared_i32(b_meta_f, 12), step)
+                                memref_d.store(bits, groups_ir, [arith.index_cast(idx_ty, pair)])
+
+                            if has_groups:
+                                is_pair = _compare("slt", step, _ptx_ld_shared_i32(b_meta_f, 16))
+                                _if(is_pair, save_groups)
 
                         _if(_compare("slt", tid_i32, c_chunk_i32), replace)
 
