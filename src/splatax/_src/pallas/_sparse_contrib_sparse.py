@@ -21,7 +21,7 @@ from jaxlib.mlir.dialects import (
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, TRANSMITTANCE_THRESHOLD
 from ..kernel_utils import _safe_contrib_inputs
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW
+from ._mgpu_mem import _REF_RO, _REF_RW, inline_mgpu
 from ._ptx import _ptx_bar_red_or_cta, _ptx_ex2_approx, _ptx_ld_global_v2_f32
 from ._sparse_common import _NEG_LOG2E, _mlir_decode_active_tile_pits, _tpm_to_u32
 from ._sparse_contrib_dense import _mlir_contrib_epilogue, _mlir_contrib_inner_step
@@ -88,7 +88,7 @@ def _contrib_sparse_pallas(
     ):
         del _ic_in, _ia_in, _ii_in, _iw_in
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(*(_REF_RO,) * 9, *(_REF_RW,) * 4, *(_REF_RW,) * 4),
             return_type=(),
         )

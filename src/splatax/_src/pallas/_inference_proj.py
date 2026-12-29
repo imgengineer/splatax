@@ -53,7 +53,7 @@ from ._inference_common import (
 )
 from ._isect_accutile import _mlir_row_conic
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat, inline_mgpu
 from ._ptx import (
     _ptx_abs,
     _ptx_ld_global_v4_f32,
@@ -168,7 +168,7 @@ def infer_proj_sh_pallas(
         out_refs = k_refs[n_in:]
         bid_arg = mgpu_program_id(0)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *((_REF_RO,) * n_in),
                 *((_REF_WO,) * n_out),

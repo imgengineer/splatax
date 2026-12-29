@@ -23,7 +23,7 @@ from jaxlib.mlir.dialects import (
 
 from ..vma import vary_like
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_empty
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._mlir_math import _mlir_lanes_with_same
 from ._pair_sort_scan import _mlir_dual_exclusive_scan_256_u32
 from ._ptx import (
@@ -100,7 +100,7 @@ def _radix_sort_pairs_onesweep_pallas(
         def kernel(k0_ref, pc_ref, meta_in_ref, meta_out_ref, ts_out_ref, s_gh_ref):
             del meta_in_ref
 
-            @plgpu.inline_mgpu(
+            @inline_mgpu(
                 arg_types=(
                     _REF_RO,
                     _REF_RO,
@@ -482,7 +482,7 @@ def _radix_sort_pairs_onesweep_pallas(
             mgpu_args.append(s_buf_ref)
             mgpu_types.append(_REF_RW)
 
-            @plgpu.inline_mgpu(arg_types=tuple(mgpu_types), return_type=())
+            @inline_mgpu(arg_types=tuple(mgpu_types), return_type=())
             def _run_os_scatter(ctx, *ir_args):
                 del ctx
                 ai = 0

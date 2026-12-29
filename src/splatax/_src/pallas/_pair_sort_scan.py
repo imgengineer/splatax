@@ -22,7 +22,7 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import MAX_ISECTS
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._ptx import (
     _inline_ptx,
     _ptx_ld_global_v4_i32,
@@ -229,7 +229,7 @@ def _scan_block_sums_pallas(
     def kernel(a_in_ref, n_ref, a_out_ref, tot_out_ref, stored_out_ref, s_scan_ref):
         del a_in_ref
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 _REF_RO,
                 _REF_RW,

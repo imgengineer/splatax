@@ -31,6 +31,7 @@ from ._mgpu_mem import (
     _REF_RO,
     _REF_RW,
     _REF_WO,
+    inline_mgpu,
     mgpu_any_cta,
     mgpu_atomic_add,
     mgpu_load,
@@ -163,7 +164,7 @@ def _sh_dense_bwd_coalesced_pallas(
         ref_list.extend(s_refs)
         ref_types.extend(_REF_RW for _ in s_refs)
 
-        @plgpu.inline_mgpu(arg_types=tuple(ref_types), return_type=())
+        @inline_mgpu(arg_types=tuple(ref_types), return_type=())
         def _run_bwd(ctx, *ir_args):
             del ctx
             mr, ocr, c0r, cnr, mskr, foutr, voutr, gc0r, gmr = ir_args[:9]

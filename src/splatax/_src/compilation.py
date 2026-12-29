@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import gc
 import inspect
 import io
 import os
@@ -27,6 +28,12 @@ from .numerics import NO_AUTOTUNING
 
 _thread = threading.local()
 _jobs: dict[Hashable, Future[Any]] = {}
+#: For the threads of :func:`compile_soon`. Only one thread can run Python at a time, and each one
+#: that traces leaves less time for the training loop.
+_tracing = threading.Lock()
+#: Number of threads that compile, and whether the garbage collector ran before.
+_compiling = [0, False]
+_compiling_lock = threading.Lock()
 
 
 def jit(function: Callable[..., Any] | None = None, **options: Any) -> Callable[..., Any]:
@@ -58,8 +65,10 @@ class _Jitted:
         with self._no_other_thread_compiling(args, kwargs):
             if not only_compiles:
                 self._was_called = True
-                return self._jitted(*args, **kwargs)
-            lowered = self._jitted.lower(*args, **kwargs)
+                with _paused_collector():
+                    return self._jitted(*args, **kwargs)
+            with _tracing, _paused_collector():
+                lowered = self._jitted.lower(*args, **kwargs)
             shardings = _compiled(lowered).output_shardings
         return jax.tree.map(
             lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s),
@@ -81,6 +90,34 @@ class _Jitted:
         finally:
             del self._running[program]
             done.set()
+
+
+@contextlib.contextmanager
+def _paused_collector() -> Iterator[None]:
+    """Without the garbage collector of Python.
+
+    Tracing makes so many objects that the collector would look at all those of the process several
+    times. This takes about 0.1 s each time, in which no other thread can go on.
+    """
+    with _compiling_lock:
+        if _compiling[0] == 0:
+            _compiling[1] = gc.isenabled()
+            gc.disable()
+        _compiling[0] += 1
+    try:
+        yield
+    finally:
+        with _compiling_lock:
+            _compiling[0] -= 1
+            if _compiling[0] == 0 and _compiling[1]:
+                gc.enable()
+
+
+def compile_in_threads(jitted: Any, *args: Any) -> None:
+    """Compile a function of ``jax.jit`` faster than its first call with these arguments would."""
+    with _paused_collector():
+        lowered = jitted.lower(*args)
+    _compiled(lowered)
 
 
 def _compiled(lowered: jax.stages.Lowered) -> jax.stages.Compiled:

@@ -27,7 +27,7 @@ from jaxlib.mlir.dialects import (
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, TRANSMITTANCE_THRESHOLD
 from . import _rasterize_eval3d_aux as aux
 from ._mgpu import mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
 from ._mlir_math import _mlir_quat_to_rot
 from ._ptx import (
     _ptx_bar_red_or_cta,
@@ -167,7 +167,7 @@ def _forward_eval3d_pallas_fused(
             plgpu.Layout.WG_SPLAT,
         )
 
-        @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+        @inline_mgpu(arg_types=arg_types, return_type=())
         def _run_fwd_eval3d(ctx, *ir_args):
             del ctx
             if use_aos:

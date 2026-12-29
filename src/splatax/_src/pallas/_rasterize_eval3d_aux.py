@@ -28,7 +28,7 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import ALPHA_THRESHOLD
 from ._mgpu import mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat, mgpu_load
+from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat, inline_mgpu, mgpu_load
 from ._mlir_math import _mlir_quat_to_rot
 from ._ptx import _ptx_abs, _ptx_lg2_approx, _ptx_rcp_approx, _ptx_st_global_v4_f32, _shfl_bfly
 
@@ -73,7 +73,7 @@ def _pack_aos_eval3d_pallas(
     def kernel(m_ref, q_ref, s_ref, col_ref, opa_ref, ro_ref, pf_ref, pb_ref):
         bid_arg = mgpu_program_id(0)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 _REF_RO,
                 _REF_RO,

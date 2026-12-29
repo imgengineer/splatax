@@ -24,7 +24,7 @@ from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, MIN_ONE_MINUS_ALPHA
 from ._lidar_eval3d_fwd import _NEG_HALF_LOG2E
 from ._lidar_isect import _mlir_fmax_f32, _mlir_fmin_f32
 from ._mgpu import mgpu_call, mgpu_program_id, mgpu_zero_buffers
-from ._mgpu_mem import _REF_RO, _REF_RW, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_RW, _extract_splat, inline_mgpu
 from ._mlir_math import _mlir_gq_from_vr, _mlir_quat_to_rot, _mlir_warp_max_i32, _mlir_warp_sum_f32
 from ._ptx import (
     _emit_atomic_add_elem,
@@ -194,7 +194,7 @@ def _eval3d_lidar_bwd_pallas(
         s_fgid_ref, s_wmax_ref, s_attr_ref = k_args[n_ro + 2 * n_out :]
         tile_global_arg = mgpu_program_id(0)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *((_REF_RO,) * n_ro),
                 *((_REF_RW,) * n_out),

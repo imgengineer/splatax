@@ -23,7 +23,7 @@ from jaxlib.mlir.dialects import (
 
 from ..vma import vary_like
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_empty
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._mlir_math import _mlir_lanes_with_same
 from ._pair_sort_onesweep import (
     _radix_sort_pairs_onesweep_pallas,
@@ -108,7 +108,7 @@ def _radix_sort_pairs_pallas(
 
     def _make_hist_fn():
         def kernel(k0_ref, k1_ref, pc_ref, p_ref, h_ref, s_cnt_ref):
-            @plgpu.inline_mgpu(
+            @inline_mgpu(
                 arg_types=(
                     _REF_RO,
                     _REF_RO,
@@ -252,7 +252,7 @@ def _radix_sort_pairs_pallas(
         def kernel(h_in_ref, pc_ref, h_out_ref, dt_ref, s_scan_ref):
             del h_in_ref
 
-            @plgpu.inline_mgpu(
+            @inline_mgpu(
                 arg_types=(
                     _REF_RO,
                     _REF_RW,
@@ -416,7 +416,7 @@ def _radix_sort_pairs_pallas(
         ):
             del k0_in, v0_in, k1_in, v1_in
 
-            @plgpu.inline_mgpu(
+            @inline_mgpu(
                 arg_types=(
                     *(_REF_RW,) * 4,
                     *(_REF_RO,) * 4,

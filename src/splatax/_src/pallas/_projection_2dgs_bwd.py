@@ -25,7 +25,7 @@ from jaxlib.mlir.dialects import (
 
 from ._adam_common import _mlir_update_gaussian
 from ._mgpu import mgpu_call, mgpu_program_id, mgpu_zero_buffers
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
 from ._ptx import (
     _emit_atomic_add_elem,
     _ptx_abs,
@@ -153,7 +153,7 @@ def _proj_2dgs_bwd_pallas(
         nb_arg = mgpu_program_id(1)
         out_arg_types = tuple(_REF_RW if i in aliased_out_set else _REF_WO for i in range(n_out))
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *((_REF_RO,) * n_ro),
                 *out_arg_types,

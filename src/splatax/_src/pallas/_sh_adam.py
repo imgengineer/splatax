@@ -16,7 +16,7 @@ from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets
+from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets, inline_mgpu
 from ._ptx import (
     _bits_of,
     _from_bits,
@@ -105,7 +105,7 @@ def merged_sh_adam_pallas(
         # The first arguments share their memory with the outputs.
         refs = refs[num_state:]
 
-        @plgpu.inline_mgpu(arg_types=(_REF_RO,) * 5 + (_REF_RW,) * (len(refs) - 5), return_type=())
+        @inline_mgpu(arg_types=(_REF_RO,) * 5 + (_REF_RW,) * (len(refs) - 5), return_type=())
         def body(ctx, means_r, colors_r, words_r, floats_r, ints_r, *writable):
             del ctx
             *state_r, shared_r = writable

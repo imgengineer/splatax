@@ -24,7 +24,7 @@ from jaxlib.mlir.dialects import (
 from ._isect_accutile import _EMIT_WCAP
 from ._isect_emit_helpers import _make_emit_helpers_for_config
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._ptx import (
     _ptx_atom_global_add_u32,
     _ptx_bar_warp_sync,
@@ -564,7 +564,7 @@ def _emit_tiles_pallas(
         ):
             del _ok_in_ref, _of_in_ref
 
-            @plgpu.inline_mgpu(
+            @inline_mgpu(
                 arg_types=(*(_REF_RO,) * 11, _REF_RW, _REF_RW),
                 return_type=(),
             )
@@ -689,7 +689,7 @@ def _emit_tiles_pallas(
             ):
                 del _bst_in_ref
 
-                @plgpu.inline_mgpu(
+                @inline_mgpu(
                     arg_types=(
                         *(_REF_RO,) * 10,
                         _REF_WO,
@@ -808,7 +808,7 @@ def _emit_tiles_pallas(
             s_keys_ref,
             s_fids_ref,
         ):
-            @plgpu.inline_mgpu(
+            @inline_mgpu(
                 arg_types=(
                     *(_REF_RO,) * 10,
                     _REF_WO,
@@ -918,7 +918,7 @@ def _emit_tiles_pallas(
         ):
             del _bst_in_ref
 
-            @plgpu.inline_mgpu(
+            @inline_mgpu(
                 arg_types=(
                     *(_REF_RO,) * 10,
                     _REF_WO,
@@ -1025,7 +1025,7 @@ def _emit_tiles_pallas(
         out_keys_ref,
         out_fids_ref,
     ):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 10,
                 _REF_WO,

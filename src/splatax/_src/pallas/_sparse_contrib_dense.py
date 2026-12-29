@@ -23,7 +23,7 @@ from jaxlib.mlir.dialects import (
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, TRANSMITTANCE_THRESHOLD
 from ..kernel_utils import _safe_contrib_inputs
 from ._mgpu import mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
 from ._ptx import _ptx_bar_red_or_cta, _ptx_ex2_approx, _ptx_ld_global_v2_f32
 from ._sparse_common import _NEG_LOG2E
 from ._worklist import mgpu_planar_snake_2d
@@ -254,7 +254,7 @@ def _contrib_dense_pallas(
             ty_s, tx_s = mgpu_planar_snake_2d(raw_tg % ntpi_c, tiles_y, tiles_x, tile_width=8)
             tile_global_arg = img_s * ntpi_c + ty_s * jnp.int32(tiles_x) + tx_s
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 5,
                 _REF_WO,

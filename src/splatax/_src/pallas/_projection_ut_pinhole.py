@@ -26,7 +26,7 @@ from jaxlib.mlir.dialects import (
 from ..cameras import Cameras, UnscentedTransform
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ._mgpu import mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat, inline_mgpu
 from ._mlir_math import _mlir_quat_to_rot_unit as _mlir_quat_to_rot
 from ._projection_ut_math import _LN2
 from ._ptx import _ptx_ld_global_v4_f32, _ptx_st_global_v2_f32, _ptx_st_global_v2_i32
@@ -82,7 +82,7 @@ def fully_fused_projection_ut_pinhole_pallas(
         bc_arg = mgpu_program_id(0)
         nb_arg = mgpu_program_id(1)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 _REF_RO,
                 _REF_RO,

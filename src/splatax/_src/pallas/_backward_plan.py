@@ -14,7 +14,7 @@ from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, gpu as gpu_d, llvm, memref as memref_d, scf
 
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._mlir_flow import _compare, _if, _int, _pointer
 from ._mlir_math import _mlir_lanes_with_same
 from ._ptx import (
@@ -69,9 +69,7 @@ def mgpu_plan_backward(
     n_in = len(in_arrays)
 
     def kernel(*refs):
-        @plgpu.inline_mgpu(
-            arg_types=(*((_REF_RO,) * n_in), _REF_WO, _REF_WO, _REF_RW), return_type=()
-        )
+        @inline_mgpu(arg_types=(*((_REF_RO,) * n_in), _REF_WO, _REF_WO, _REF_RW), return_type=())
         def _run(ctx, *ir_args):
             del ctx
             _emit(ir_args[:n_in], *ir_args[n_in:])

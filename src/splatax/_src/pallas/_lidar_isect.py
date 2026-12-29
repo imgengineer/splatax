@@ -12,7 +12,6 @@ import jax.numpy as jnp
 from jax import Array
 from jax.pallas import (
     cdiv,
-    mosaic_gpu as plgpu,
 )
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
@@ -28,7 +27,7 @@ from ..kernel_utils import _bucket_pairs, _check_isects, _isect_end_offsets
 from ..lidar import SpinningDirection, SpinningLidar
 from ._isect_compact import _fill_tail_pallas
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_WO, inline_mgpu
 from .pair_sort import _radix_sort_pairs_pallas
 
 _TWO_PI: float = 6.283185307179586
@@ -158,7 +157,7 @@ def _count_lidar_tiles_pallas(
     block = 256
 
     def kernel(m2d_ref, rad_ref, cdf_el_ref, cdf_mask_ref, out_cnt_ref, out_bnd_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_RO, _REF_WO, _REF_WO),
             return_type=(),
         )
@@ -405,7 +404,7 @@ def _emit_lidar_tiles_pallas(
     block = 256
 
     def kernel(bnd_ref, ord_ref, cnt_ref, end_ref, out_keys_ref, out_fids_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_RO, _REF_WO, _REF_WO),
             return_type=(),
         )

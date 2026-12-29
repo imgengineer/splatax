@@ -20,7 +20,7 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, MIN_ONE_MINUS_ALPHA, TRANSMITTANCE_THRESHOLD
 from ._mgpu import mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
 from ._mlir_math import _mlir_warp_sum_f32
 from ._ptx import (
     _emit_atomic_add_elem,
@@ -204,7 +204,7 @@ def _forward_3dgs_pallas_t8(
         out_refs = k_args[10:14]
         group_id_arg = _t8_group_id_arg(n_imgs, th, tw)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(*(_REF_RO,) * 10, *(_REF_WO,) * 4, plgpu.Layout.WG_SPLAT),
             return_type=(),
         )
@@ -557,7 +557,7 @@ def _backward_3dgs_pallas_t8(
         out_refs = k_args[n_ro + n_grad_bufs : n_ro + 2 * n_grad_bufs]
         group_id_arg = _t8_group_id_arg(n_imgs, th, tw)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(*(_REF_RO,) * n_ro, *(_REF_RW,) * n_grad_bufs, plgpu.Layout.WG_SPLAT),
             return_type=(),
         )

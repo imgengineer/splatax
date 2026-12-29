@@ -25,7 +25,7 @@ from jaxlib.mlir.dialects import (
 
 from ._isect_accutile import _mlir_decode_inline_count
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._pair_sort_scan import (
     _mlir_exclusive_scan_256,
     _scan_block_sums_pallas,
@@ -50,7 +50,7 @@ def _count_bits_pallas(words: Array, group: int, n_groups: int) -> Array:
     n_words, per_thread = int(words.size), group // 32
 
     def kernel(words_ref, sums_ref):
-        @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_WO), return_type=())
+        @inline_mgpu(arg_types=(_REF_RO, _REF_WO), return_type=())
         def body(ctx, words_r, sums_r):
             del ctx
             index, i32 = ir.IndexType.get(), ir.IntegerType.get_signless(32)
@@ -119,7 +119,7 @@ def _compact_vis_depth_pallas(
     n_blocks = cdiv(n_entries, chunk)
 
     def count_kernel(cnt_ref, blk_vis_ref, s_scan_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 _REF_RO,
                 _REF_WO,
@@ -211,7 +211,7 @@ def _compact_vis_depth_pallas(
         n_out = 3 if emit_compact_meta else 2
         n_sm = 4 if emit_compact_meta else 3
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 4,
                 *(_REF_WO,) * n_out,
@@ -450,7 +450,7 @@ def _gather_scan_counts_pallas(
     )
 
     def gather_sum_kernel(cnt_ref, ord_ref, vc_ref, cnt_ord_out, blk_sum_out, s_scan_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 3,
                 _REF_WO,
@@ -562,7 +562,7 @@ def _gather_scan_counts_pallas(
     )
 
     def scan_active_kernel(cnt_ord_ref, blk_off_ref, vc_ref, end_off_out, s_scan_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 3,
                 _REF_WO,
@@ -682,7 +682,7 @@ def _fill_tail_pallas(
     def kernel(keys_in_ref, fids_in_ref, pc_ref, keys_out_ref, fids_out_ref):
         del keys_in_ref, fids_in_ref
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 _REF_RO,
                 _REF_WO,

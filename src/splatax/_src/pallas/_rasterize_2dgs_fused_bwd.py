@@ -26,7 +26,7 @@ from jaxlib.mlir.dialects import (
 from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, MAX_ALPHA, MIN_ONE_MINUS_ALPHA
 from . import _rasterize_2dgs_aux as aux
 from ._mgpu import mgpu_call, mgpu_zero_buffers, mgpu_zero_buffers_warp32
-from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets
+from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets, inline_mgpu
 from ._mlir_flow import _compare, _float, _if, _int, _pointer, _while
 from ._mlir_math import _mlir_warp_sum_f32
 from ._ptx import (
@@ -272,9 +272,7 @@ def _backward_2dgs_pallas_fused(
     names, n_ro, n_out = list(arrays), len(arrays), len(sizes)
 
     def kernel(*k_args):
-        @plgpu.inline_mgpu(
-            arg_types=(*((_REF_RO,) * n_ro), *((_REF_RW,) * (n_out + 1))), return_type=()
-        )
+        @inline_mgpu(arg_types=(*((_REF_RO,) * n_ro), *((_REF_RW,) * (n_out + 1))), return_type=())
         def _run(ctx, *ir_args):
             del ctx
             ref = dict(zip(names, ir_args[:n_ro], strict=True))

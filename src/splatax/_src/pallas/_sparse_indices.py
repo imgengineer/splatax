@@ -23,7 +23,7 @@ from jaxlib.mlir.dialects import (
 from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, MAX_ALPHA, TRANSMITTANCE_THRESHOLD
 from ..kernel_utils import _bucket_pairs
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._ptx import (
     _ptx_bar_red_or_cta,
     _ptx_bar_warp_sync,
@@ -85,7 +85,7 @@ def _indices_in_range_pass_pallas(
         s_geom_ref,
         s_buf_ref,
     ):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(*(_REF_RO,) * 7, *(_REF_WO,) * 4, *(_REF_RW,) * 4),
             return_type=(),
         )

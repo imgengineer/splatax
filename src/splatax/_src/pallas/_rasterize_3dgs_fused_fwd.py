@@ -25,7 +25,7 @@ from jaxlib.mlir.dialects import (
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, TRANSMITTANCE_THRESHOLD
 from ._isect_accutile import _mlir_row_conic
 from ._mgpu import mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
 from ._mlir_flow import _compare, _float, _if, _int, _while
 from ._ptx import (
     _ptx_bar_red_or_cta,
@@ -177,7 +177,7 @@ def _forward_3dgs_pallas_fused(
             plgpu.Layout.WG_SPLAT,
         )
 
-        @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+        @inline_mgpu(arg_types=arg_types, return_type=())
         def _run_fwd(ctx, *ir_args):
             del ctx
             (

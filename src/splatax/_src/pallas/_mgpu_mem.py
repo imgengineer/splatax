@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+import functools
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import jax.numpy as jnp
@@ -33,6 +34,23 @@ _REF_WO = plgpu.RefType(read=False)
 
 
 _REF_RW = plgpu.RefType()
+
+
+def inline_mgpu(*, arg_types: Any, return_type: Any) -> Callable[..., Callable[..., Any]]:
+    """``plgpu.inline_mgpu`` for functions without a ``return`` as well.
+
+    With ``LoweringSemantics.Lane``, those have to return an empty tuple.
+    """
+
+    def decorate(function: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(function)
+        def body(ctx: Any, *args: Any) -> Any:
+            result = function(ctx, *args)
+            return () if result is None else result
+
+        return plgpu.inline_mgpu(arg_types=arg_types, return_type=return_type)(body)
+
+    return decorate
 
 
 def _check_i32_offsets(*sizes: int) -> None:
@@ -114,7 +132,7 @@ def mgpu_load(
                 v = if_op.results[0]
             return mgpu.FragmentedArray.splat(v, shape=(), is_signed=_is_signed_dtype(out_dtype))
 
-        op = plgpu.inline_mgpu(
+        op = inline_mgpu(
             arg_types=arg_types,
             return_type=plgpu.ShapeDtypeStruct((), out_dtype, plgpu.Layout.WG_SPLAT),
         )(_sload)
@@ -167,7 +185,7 @@ def mgpu_load(
             _is_signed=_is_signed_dtype(out_dtype),
         )
 
-    op = plgpu.inline_mgpu(
+    op = inline_mgpu(
         arg_types=arg_types,
         return_type=plgpu.ShapeDtypeStruct(shape, out_dtype, layout),
     )(_vload)
@@ -204,7 +222,7 @@ def mgpu_store(ref: Any, idx: Array, val: Array, mask: Array | None = None) -> N
                 memref_d.store(_maybe_trunc(_extract_splat(val_fa), m_ref), m_ref, [i_val])
                 scf.yield_([])
 
-        op = plgpu.inline_mgpu(arg_types=arg_types, return_type=())(_sstore)
+        op = inline_mgpu(arg_types=arg_types, return_type=())(_sstore)
         if mask is None:
             op(ref, idx, val_arr)
         else:
@@ -242,7 +260,7 @@ def mgpu_store(ref: Any, idx: Array, val: Array, mask: Array | None = None) -> N
                     )
                     scf.yield_([])
 
-    op = plgpu.inline_mgpu(arg_types=arg_types, return_type=())(_vstore)
+    op = inline_mgpu(arg_types=arg_types, return_type=())(_vstore)
     if has_mask:
         op(ref, idx_c, val_c, mask_c)
     else:
@@ -300,7 +318,7 @@ def mgpu_atomic_add(ref: Any, idx: Array, val: Array, mask: Array | None = None)
                 _emit_atomic_add_elem(m_ref, _extract_splat(idx_fa), _extract_splat(val_fa), is_f32)
                 scf.yield_([])
 
-        op = plgpu.inline_mgpu(arg_types=arg_types, return_type=())(_satomic)
+        op = inline_mgpu(arg_types=arg_types, return_type=())(_satomic)
         if mask is None:
             op(ref, idx, val_arr)
         else:
@@ -343,7 +361,7 @@ def mgpu_atomic_add(ref: Any, idx: Array, val: Array, mask: Array | None = None)
                     )
                     scf.yield_([])
 
-    op = plgpu.inline_mgpu(arg_types=arg_types, return_type=())(_vatomic)
+    op = inline_mgpu(arg_types=arg_types, return_type=())(_vatomic)
     if has_mask:
         op(ref, idx_c, val_c, mask_c)
     else:
@@ -355,7 +373,7 @@ def mgpu_smem_load_scalar(s_ref: Any, idx: Any) -> Array:
     out_dtype = s_ref.dtype
     idx_arr = jnp.asarray(idx, dtype=jnp.int32)
 
-    @plgpu.inline_mgpu(
+    @inline_mgpu(
         arg_types=(_REF_RO, plgpu.Layout.WG_SPLAT),
         return_type=plgpu.ShapeDtypeStruct((), out_dtype, plgpu.Layout.WG_SPLAT),
     )
@@ -429,7 +447,7 @@ def mgpu_prefetch_chunk_to_smem(
         *((plgpu.Layout.WG_SPLAT,) * len(scalar_args)),
     )
 
-    @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+    @inline_mgpu(arg_types=arg_types, return_type=())
     def _prefetch(ctx, *ir_args):
         del ctx
         n_refs = len(ref_args)
@@ -574,7 +592,7 @@ def mgpu_flush_smem_atomics(
     need_idx2 = any(sp[1] for sp in flush_specs)
     ref_args: list[Any] = [s_idx, s_grad, *unique_refs]
 
-    @plgpu.inline_mgpu(
+    @inline_mgpu(
         arg_types=(_REF_RO, _REF_RO, *([_REF_RW] * len(unique_refs))),
         return_type=(),
     )
@@ -688,7 +706,7 @@ def mgpu_any_cta(cond: Array) -> Array:
     layout = plgpu.Layout.WG_STRIDED(cond_b.shape, vec_size=1)
     cond_c = plgpu.layout_cast(cond_b, layout)
 
-    @plgpu.inline_mgpu(
+    @inline_mgpu(
         arg_types=(layout,),
         return_type=plgpu.ShapeDtypeStruct((), jnp.bool_, plgpu.Layout.WG_SPLAT),
     )
@@ -740,7 +758,7 @@ def mgpu_warp_reduce_store_pack(
             *((layout,) * len(val_arrs)),
         )
 
-    @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+    @inline_mgpu(arg_types=arg_types, return_type=())
     def _wpack(ctx, sg_ir, slot_fa, *rest_fas):
         del ctx
         if has_mask:

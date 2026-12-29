@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+import gc
 import re
 import threading
 import time
@@ -128,6 +129,54 @@ def test_errors_of_other_threads_occur_again():
         wrong(jnp.zeros(3))
 
 
+def test_the_garbage_collector_pauses_while_a_function_is_traced():
+    ran = []
+
+    def compiled(fails=False):
+        @jit
+        def traced(x):
+            ran.append(gc.isenabled())
+            if fails:
+                raise ValueError("wrong shape")
+            return x + 1
+
+        return traced
+
+    assert gc.isenabled()
+    compiled()(jnp.zeros(3))
+    compile_soon(object(), compiled(), jax.ShapeDtypeStruct((3,), jnp.float32))
+    next(reversed(compilation._jobs.values())).result()
+    with pytest.raises(ValueError, match="wrong shape"):
+        compiled(fails=True)(jnp.zeros(3))
+    assert ran == [False] * 3 and gc.isenabled()
+    gc.disable()
+    try:
+        compiled()(jnp.zeros(3))
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize("method", ["3dgs", "2dgs"])
+def test_the_kernels_of_a_step_have_no_layouts(monkeypatch, method):
+    """To infer them, JAX looks at all operations of a kernel in Python, which takes the most time."""
+    from jax.experimental.mosaic.gpu import layout_inference
+
+    def infer_layout(module, **kwargs):
+        raise AssertionError(f"{module.operation.attributes['sym_name']} has layouts")
+
+    monkeypatch.setattr(layout_inference, "infer_layout", infer_layout)
+    with _backend_env("pallas"):
+        # A size for which no other test compiles anything
+        gaussians, batch = small_scene(130, sh_degree=3, size=(88, 56))
+        state = create_state(gaussians, TrainConfig(method=method), scene_scale=1.0)
+        state, metrics = train_step(state, batch)
+        _wait_for_other_threads()
+    assert np.isfinite(float(metrics.loss))
+
+
 def test_programs_without_kernels_compile_as_usual():
     lowered = jax.jit(lambda x: jnp.sort(2 * x)).lower(jnp.arange(4.0))
     assert compilation._kernel_modules(lowered) == []
@@ -165,6 +214,19 @@ def test_xla_finds_the_kernels_that_other_threads_compile():
     jax.tree.map(
         functools.partial(np.testing.assert_allclose, rtol=1e-4, atol=1e-4), actual, expected
     )
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_the_first_render_compiles_each_program_once(backend, compiled_here):
+    """It does so in advance, with several threads for the kernels, and then finds the programs."""
+    gaussians, batch = small_scene(140, size=(56, 88))
+    with _backend_env(backend):
+        first, second = (render(gaussians, batch.cameras).rgb for _ in range(2))
+    assert [name for name in compiled_here if name in ("jit(count)", "jit(render)")] == [
+        "jit(count)",
+        "jit(render)",
+    ]
+    np.testing.assert_array_equal(first, second)
 
 
 def test_zeros_are_like_the_results_of_a_step():

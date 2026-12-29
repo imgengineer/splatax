@@ -14,6 +14,7 @@ import jax
 from jax import Array
 
 from .._src.backend import get_backend
+from .._src.compilation import compile_in_threads
 from .._src.kernel_utils import _check_isects, round_up_isects
 from .._src.numerics import REPRODUCIBLE
 from ._config import RenderConfig
@@ -78,16 +79,23 @@ def render_compiled(
 
     key = (render, config, static, backend, treedef, *map(jax.typeof, known))
     enough = _configs.get(key)
+    is_new = enough is None
     if enough is None:
         one_pair = dataclasses.replace(config, max_intersections=1)
         count = _compiled(render, count=True)
-        required = count(jax.tree.unflatten(treedef, known), one_pair, static, backend)
-        enough = _configs[key] = _with_room(config, required)
+        arguments = jax.tree.unflatten(treedef, known), one_pair, static, backend
+        compile_in_threads(count, *arguments)
+        enough = _configs[key] = _with_room(config, count(*arguments))
+    # Under differentiation, JAX compiles other programs.
+    has_tracers = any(isinstance(x, jax.core.Tracer) for x in leaves)
     while True:
+        if is_new and not has_tracers:
+            compile_in_threads(compiled, inputs, enough, static, backend)
         out = compiled(inputs, enough, static, backend)
         if not bool(out.overflow):
             return out
-        enough = _configs[key] = _with_room(config, out.required_intersections)
+        enough, is_new = _with_room(config, out.required_intersections), True
+        _configs[key] = enough
 
 
 __all__ = ["render_compiled"]

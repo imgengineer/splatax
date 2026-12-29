@@ -13,7 +13,6 @@ import jax.numpy as jnp
 from jax import Array
 from jax.pallas import (
     cdiv,
-    mosaic_gpu as plgpu,
 )
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
@@ -26,7 +25,7 @@ from jaxlib.mlir.dialects import (
 
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_WO, inline_mgpu
 from ._ptx import _ptx_rcp_approx, _ptx_rsqrt_approx
 
 
@@ -48,7 +47,7 @@ def _depth_to_normal_fwd_kernel(
     hw = h_img * w_img
 
     def kernel(d_ref, a_ref, c2w_ref, k_ref, out_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_RO, _REF_WO),
             return_type=(),
         )

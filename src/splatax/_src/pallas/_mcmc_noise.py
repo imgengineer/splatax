@@ -12,7 +12,6 @@ import jax.numpy as jnp
 from jax import Array
 from jax.pallas import (
     cdiv,
-    mosaic_gpu as plgpu,
 )
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
@@ -24,7 +23,7 @@ from jaxlib.mlir.dialects import (
 )
 
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW
+from ._mgpu_mem import _REF_RO, _REF_RW, inline_mgpu
 from ._ptx import (
     _inline_ptx,
     _ptx_ex2_approx,
@@ -75,7 +74,7 @@ def mcmc_inject_noise_pallas(
     def kernel(m_in, s_in, q_in, o_in, sd_in, ns_in, na_in, m_out):
         del m_in
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(_REF_RO,) * 6 + (_REF_RW,),
             return_type=(),
         )

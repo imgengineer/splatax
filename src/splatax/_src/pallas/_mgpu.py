@@ -34,11 +34,7 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
-from ._mgpu_mem import (
-    _REF_RO,
-    _REF_WO,
-    _check_i32_offsets,
-)
+from ._mgpu_mem import _REF_RO, _REF_WO, _check_i32_offsets, inline_mgpu
 from ._ptx import (
     _ptx_ld_global_v2_i32,
     _ptx_st_global_cs_v4_f32,
@@ -49,7 +45,11 @@ from ._ptx import (
 _GRID_AXIS_NAMES = ("gx", "gy", "gz")
 
 
-_NO_REDUCE = plgpu.CompilerParams(reduction_scratch_bytes=0)
+# The kernels consist of MLIR operations for each thread. ``LoweringSemantics.Warpgroup``, the
+# default, would search each of these operations for vectors and their layouts, in Python.
+_LANES = plgpu.CompilerParams(
+    reduction_scratch_bytes=0, lowering_semantics=plgpu.LoweringSemantics.Lane
+)
 
 
 _UNCACHEABLE = object()
@@ -221,7 +221,7 @@ def mgpu_zero_buffers(sizes: Sequence[int]) -> tuple[Array, ...]:
     step = threads * unroll * vec
 
     def kernel(*out_refs):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=tuple(_REF_WO for _ in sizes_t),
             return_type=(),
         )
@@ -317,7 +317,7 @@ def mgpu_zero_buffers_warp32(
     has_tail_rows = (n_rows % 32) != 0
 
     def kernel(rad_ref, *out_refs):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(_REF_RO, *(_REF_WO for _ in sizes_t)),
             return_type=(),
         )
@@ -510,7 +510,7 @@ def mgpu_call(
     scratch_types: Sequence[Any] | tuple[Any, ...] = (),
     num_threads: int = 1,
     uninit_outputs: bool = False,
-    compiler_params: Any = _NO_REDUCE,
+    compiler_params: Any = _LANES,
     pdl_wait: bool = False,
     pdl_launch: bool = False,
 ) -> Callable[..., Any]:

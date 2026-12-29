@@ -27,7 +27,7 @@ from jaxlib.mlir.dialects import (
 from ..constants import ALPHA_THRESHOLD, TRANSMITTANCE_THRESHOLD
 from ._isect_accutile import _mlir_row_conic
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
 from ._mlir_flow import _compare, _float, _int
 from ._ptx import (
     _inline_ptx,
@@ -364,7 +364,7 @@ def _plan_fwd_split_3dgs(
     def kernel(
         off_ref, pc_ref, to_ref, meta_ref, tinfo_ref, task_ref, flag_ref, zero_ref, s_wsum_ref
     ):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(*(_REF_RO,) * 3, *(_REF_WO,) * 5, _REF_RW),
             return_type=(),
         )
@@ -633,7 +633,7 @@ def _combine_fwd_split_3dgs(
         out_refs = k_refs[n_ro + n_rw : n_ro + 2 * n_rw]
         sc_refs = k_refs[n_ro + 2 * n_rw :]
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(*((_REF_RO,) * n_ro), *((_REF_RW,) * n_rw), *(_REF_RW for _ in sc_refs)),
             return_type=(),
         )
@@ -937,7 +937,7 @@ def _pack_aos_3dgs_pallas(
     def kernel(*refs):
         block_id_arg = mgpu_program_id(0)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(*(_REF_RO,) * n_inputs, _REF_WO, plgpu.Layout.WG_SPLAT),
             return_type=(),
         )

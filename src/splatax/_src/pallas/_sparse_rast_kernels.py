@@ -20,7 +20,7 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import ALPHA_THRESHOLD, MAX_ALPHA, MIN_ONE_MINUS_ALPHA, TRANSMITTANCE_THRESHOLD
 from ._mgpu import mgpu_call, mgpu_zero_buffers
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._mlir_math import _mlir_warp_max_i32, _mlir_warp_sum_f32
 from ._ptx import (
     _emit_atomic_add_elem,
@@ -97,7 +97,7 @@ def _sparse_rast_fwd_pallas(
     ):
         del _z_rgb_in, _z_alp_in
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 12,
                 _REF_RW,
@@ -677,7 +677,7 @@ def _sparse_rast_bwd_pallas(
         out_refs = k_args[21:26]
         scratch_refs = k_args[26:]
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(*(_REF_RO,) * 16, *(_REF_RW,) * 5, *(_REF_RW,) * 6),
             return_type=(),
         )

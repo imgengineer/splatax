@@ -28,7 +28,7 @@ from ._lidar_isect import (
     _mlir_fmin_f32,
 )
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
 from ._mlir_math import _mlir_quat_to_rot
 from ._ptx import (
     _ptx_bar_red_or_cta,
@@ -70,7 +70,7 @@ def _init_lidar_fwd_pallas(
     )
 
     def kernel(rgb_r, alpha_r, nor_r, ft_r, ll_r, cnt_r):
-        @plgpu.inline_mgpu(arg_types=(_REF_WO,) * 6, return_type=())
+        @inline_mgpu(arg_types=(_REF_WO,) * 6, return_type=())
         def _run_init(ctx, *refs_ir):
             del ctx
             idx_ty = ir.IndexType.get()
@@ -208,7 +208,7 @@ def _eval3d_lidar_fwd_pallas(
         s_fgid_ref, s_attr_ref = k_args[n_ro + 2 * n_out :]
         tile_global_arg = mgpu_program_id(0)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *((_REF_RO,) * n_ro),
                 *((_REF_RW,) * n_out),

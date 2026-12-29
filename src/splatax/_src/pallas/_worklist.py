@@ -22,6 +22,7 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
+from ._mgpu_mem import inline_mgpu
 from ._ptx import (
     _ptx_bar_warp_sync,
     _ptx_brev,
@@ -96,7 +97,7 @@ def mgpu_build_tile_order_lpt(
     from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
 
     def kernel(off_ref, pc_ref, path_ref, out_ref, *refs):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_WO, _REF_RW, _REF_RW, _REF_RW),
             return_type=(),
         )
@@ -298,7 +299,7 @@ def mgpu_build_tile_worklist_splitk(
     def kernel(
         off_ref, pc_ref, tord_ref, sinfo_ref, cdesc_ref, tmeta_ref, s_off_ref, s_wcnt_ref, s_top_ref
     ):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 _REF_RO,
                 _REF_RO,

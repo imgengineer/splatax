@@ -28,7 +28,7 @@ from ..constants import MIN_COMPENSATION
 from ..numerics import _fixed_order_sum
 from ._adam_common import _mlir_update_gaussian
 from ._mgpu import mgpu_call, mgpu_program_id, mgpu_zero_buffers
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
 from ._mlir_math import _mlir_quat_to_rot_unit as _mlir_quat_to_rot
 from ._ptx import (
     _emit_atomic_add_elem,
@@ -191,7 +191,7 @@ def _proj_3dgs_bwd_pallas(
             plgpu.Layout.WG_SPLAT,
         )
 
-        @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+        @inline_mgpu(arg_types=arg_types, return_type=())
         def _run_bwd(ctx, *ir_args):
             del ctx
             (

@@ -10,7 +10,6 @@ import jax.numpy as jnp
 from jax import Array
 from jax.pallas import (
     cdiv,
-    mosaic_gpu as plgpu,
 )
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
@@ -24,7 +23,7 @@ from jaxlib.mlir.dialects import (
 from ..kernel_utils import _bucket_pairs, _check_isects, _isect_end_offsets
 from ._isect_compact import _fill_tail_pallas, _gather_scan_counts_pallas
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_WO, inline_mgpu
 from .isect import isect_offset_encode_pallas
 from .pair_sort import _radix_sort_pairs_pallas
 
@@ -45,7 +44,7 @@ def _isect_sparse_count_pallas(
     tiles_per_img = tile_width * tile_height
 
     def kernel(m2d_ref, rad_ref, t2a_ref, out_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_WO),
             return_type=(),
         )
@@ -175,7 +174,7 @@ def _isect_sparse_emit_pallas(
     tiles_per_img = tile_width * tile_height
 
     def kernel(m2d_ref, rad_ref, t2a_ref, ord_ref, off_ref, ok_ref, of_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(*(_REF_RO,) * 5, _REF_WO, _REF_WO),
             return_type=(),
         )

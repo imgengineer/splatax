@@ -26,7 +26,7 @@ from jaxlib.mlir.dialects import (
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ._isect_accutile import _mlir_accutile_count_3dgs, _mlir_conic_of_row, _mlir_row_conic
 from ._mgpu import mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat, inline_mgpu
 from ._projection_common import _LN2, _mlir_rot_spec2_bound, _mlir_row_words
 from ._ptx import (
     _mlir_sigmoid,
@@ -108,7 +108,7 @@ def _proj_3dgs_fwd_pallas(
         bc_arg = mgpu_program_id(0)
         nb_arg = mgpu_program_id(1)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *((_REF_RO,) * n_in),
                 *((_REF_WO,) * len(out_shape)),

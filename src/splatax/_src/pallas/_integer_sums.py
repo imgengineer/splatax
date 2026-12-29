@@ -17,7 +17,6 @@ from collections.abc import Sequence
 import jax
 import jax.numpy as jnp
 from jax import Array, pallas as pl
-from jax.pallas import mosaic_gpu as plgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
     arith,
@@ -28,7 +27,7 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import MAX_ALPHA
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_WO, inline_mgpu
 from ._mlir_flow import _compare, _float, _if, _int, _pointer
 from ._ptx import (
     _ptx_abs,
@@ -188,7 +187,7 @@ def mgpu_integers_to_floats(
     def kernel(*refs):
         types = _REF_RO, *(_REF_WO for _ in columns)
 
-        @plgpu.inline_mgpu(arg_types=types, return_type=())
+        @inline_mgpu(arg_types=types, return_type=())
         def _run(ctx, rows, *outputs):
             del ctx
             i32 = _int(0).type

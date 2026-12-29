@@ -15,7 +15,7 @@ from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, gpu as gpu_d, memref as memref_d, scf
 
 from ._mgpu import mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_WO, _check_i32_offsets, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_WO, _check_i32_offsets, _extract_splat, inline_mgpu
 from ._ptx import _ptx_ld_global_v2_i32
 from ._sh_common import _mlir_sh_color, _mlir_view_sh_bases
 
@@ -39,7 +39,7 @@ def sh_colors_pallas(
     arrays = (means, centers, sh0, shN, radii.astype(jnp.int32), degree, *gates)
 
     def kernel(*refs):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * len(arrays),
                 _REF_WO,

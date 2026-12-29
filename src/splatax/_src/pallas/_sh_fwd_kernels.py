@@ -28,7 +28,7 @@ from ._mgpu import (
     _is_hopper_or_newer,
     mgpu_call,
 )
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._ptx import (
     _ptx_cp_async_4_u32,
     _ptx_cp_async_commit,
@@ -62,7 +62,7 @@ def _sh_rgb3_masked_pallas(
     block = 256
 
     def kernel(m_ref, oc_ref, c_ref, rad_ref, out_ref):
-        @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_RO, _REF_WO), return_type=())
+        @inline_mgpu(arg_types=(_REF_RO, _REF_RO, _REF_RO, _REF_RO, _REF_WO), return_type=())
         def _run(ctx, mr, ocr, cr, rr, outr):
             del ctx
             idx = ir.IndexType.get()
@@ -183,7 +183,7 @@ def _sh_dense_fwd_coalesced_pallas(
         s_c,
         s_mbar,
     ):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 5,
                 _REF_WO,

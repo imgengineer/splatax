@@ -17,7 +17,7 @@ from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from ._mgpu import mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
 from ._mlir_math import _mlir_warp_sum_f32
 from ._ptx import (
     _ptx_abs,
@@ -65,7 +65,7 @@ def _fixed_order_sum_pallas(vals_1d: Array) -> Array:
         return vals_1d.reshape(1) if n == 1 else jnp.zeros((1,), dtype=jnp.float32)
 
     def kernel(in_ref, out_ref, wsum_sm):
-        @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_WO, _REF_RW), return_type=())
+        @inline_mgpu(arg_types=(_REF_RO, _REF_WO, _REF_RW), return_type=())
         def _run_sum(ctx, ir_in, ir_out, s_w):
             del ctx
             idx_ty = ir.IndexType.get()
@@ -169,7 +169,7 @@ def _single_pass_fused_loss_pallas(
     def kernel(pred_ref, target_ref, loss_ref, grad_ref, scratch):
         tile_y, tile_x = mgpu_planar_snake_2d(mgpu_program_id(0), rows, columns, tile_width=8)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO, _REF_RO, _REF_WO, _REF_WO, _REF_RW),
                 *(plgpu.Layout.WG_SPLAT, plgpu.Layout.WG_SPLAT),
@@ -545,7 +545,7 @@ def fused_2dgs_geom_loss_and_grad_pallas(
     ):
         bx_arg, by_arg = mgpu_planar_snake_2d(mgpu_program_id(0), gx_tiles, gy_tiles)
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 6,
                 *(_REF_WO,) * 4,

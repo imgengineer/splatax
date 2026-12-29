@@ -40,7 +40,7 @@ from ._integer_sums import (
 )
 from ._isect_accutile import _mlir_row_conic
 from ._mgpu import mgpu_call, mgpu_zero_buffers, mgpu_zero_buffers_warp32
-from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets
+from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets, inline_mgpu
 from ._mlir_flow import _compare, _float, _if, _int, _pointer, _while
 from ._ptx import (
     _ptx_abs,
@@ -414,7 +414,7 @@ def _backward_3dgs_pallas_fused(
     def kernel(*k_args):
         types = [_REF_RO] * n_ro + [_REF_RW] * (n_out + 1)
 
-        @plgpu.inline_mgpu(arg_types=tuple(types), return_type=())
+        @inline_mgpu(arg_types=tuple(types), return_type=())
         def _run(ctx, *ir_args):
             del ctx
             ref = dict(zip(names, ir_args[:n_ro], strict=True))

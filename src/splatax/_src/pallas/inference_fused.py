@@ -23,7 +23,7 @@ from ._inference_common import (
     _ptx_st_global_u64_f16,
 )
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._mlir_flow import _compare, _float, _if, _int, _while
 from ._ptx import (
     _ptx_bar_red_or_cta,
@@ -184,7 +184,7 @@ def infer_rasterize_pallas(
     def kernel(*refs):
         types = [_REF_RO] * n_ro + [_REF_WO] * n_out + [_REF_RW]
 
-        @plgpu.inline_mgpu(arg_types=tuple(types), return_type=())
+        @inline_mgpu(arg_types=tuple(types), return_type=())
         def _run(ctx, *ir_args):
             del ctx
             _emit(dict(zip(names, ir_args[:n_ro], strict=True)), ir_args[n_ro:-1], ir_args[-1])
@@ -434,7 +434,7 @@ def _join_segments(
     n_ro = len(arrays)
 
     def kernel(*refs):
-        @plgpu.inline_mgpu(arg_types=(*((_REF_RO,) * n_ro), _REF_RW), return_type=())
+        @inline_mgpu(arg_types=(*((_REF_RO,) * n_ro), _REF_RW), return_type=())
         def _run(ctx, info, tiles, partial, *rest):
             del ctx
             *has_background, image = rest

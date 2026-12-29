@@ -26,7 +26,7 @@ from jaxlib.mlir.dialects import (
 
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._mgpu import _is_blackwell, mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._mlir_math import _mlir_warp_sum_f32
 from ._post_process_common import (
     _BLOCK,
@@ -95,7 +95,7 @@ def _bg_fwd_kernel_call(
     v_stride = 12 * lyx
 
     def kernel(g_ref, rgb_ref, idx_ref, out_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 _REF_RO,
                 _REF_RO,
@@ -285,7 +285,7 @@ def _bg_bwd_kernel_call(
     ):
         del gs_in_ref
 
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 4,
                 _REF_WO,

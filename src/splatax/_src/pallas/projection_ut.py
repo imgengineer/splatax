@@ -35,7 +35,7 @@ from ..cameras import (
 )
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND, MIN_COMPENSATION
 from ._mgpu import mgpu_call, mgpu_program_id
-from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat
+from ._mgpu_mem import _REF_RO, _REF_WO, _extract_splat, inline_mgpu
 from ._projection_ut_math import (
     _EPS_F32,
     _LN2,
@@ -129,7 +129,7 @@ def _proj_ut_general_pallas(
             plgpu.Layout.WG_SPLAT,
         )
 
-        @plgpu.inline_mgpu(arg_types=arg_types, return_type=())
+        @inline_mgpu(arg_types=arg_types, return_type=())
         def _run_ut(
             ctx,
             m_ir,

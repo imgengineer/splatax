@@ -1003,17 +1003,16 @@ def test_3dgs_aos_forward_culling_is_exact(
 
 def _bits_of_rows(rows: np.ndarray, emit) -> np.ndarray:
     """The ``int32`` that ``emit`` computes from the numbers of each row, in one thread per row."""
-    from jax.pallas import mosaic_gpu as plgpu
     from jaxlib.mlir import ir
     from jaxlib.mlir.dialects import arith, gpu as gpu_d, memref as memref_d
 
     from splatax._src.pallas._mgpu import mgpu_call
-    from splatax._src.pallas._mgpu_mem import _REF_RO, _REF_WO
+    from splatax._src.pallas._mgpu_mem import _REF_RO, _REF_WO, inline_mgpu
 
     n, size = rows.shape
 
     def kernel(*refs):
-        @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_WO), return_type=())
+        @inline_mgpu(arg_types=(_REF_RO, _REF_WO), return_type=())
         def run(ctx, rows, out):
             del ctx
             index = ir.IndexType.get()

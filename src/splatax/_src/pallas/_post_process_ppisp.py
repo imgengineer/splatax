@@ -27,7 +27,7 @@ from jaxlib.mlir.dialects import (
 from ..numerics import _fixed_order_sum, _take_fixed_order
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._mlir_math import _mlir_warp_sum_f32
 from ._post_process_common import _BLOCK, _WARPS, _clamp_f32, _make_while
 from ._ptx import _ptx_ld_shared_f32, _ptx_st_shared_f32, _smem_addr_u32, _smem_base_u32
@@ -117,7 +117,7 @@ def _ppisp_fwd_kernel_call(
     total_px = b_cnt * hw
 
     def kernel(rgb_ref, p19_ref, out_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 _REF_RO,
                 _REF_RO,
@@ -215,7 +215,7 @@ def _ppisp_bwd_kernel_call(
     stride = n_ctas * _BLOCK
 
     def kernel(rgb_ref, p19_ref, dout_ref, drgb_ref, part_ref, s_red_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 3,
                 _REF_WO,

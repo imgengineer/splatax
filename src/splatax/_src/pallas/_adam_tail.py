@@ -11,14 +11,14 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jax.pallas import cdiv, mosaic_gpu as plgpu
+from jax.pallas import cdiv
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from ..constants import SH_C0
 from ._adam_common import _mlir_adam_elem
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets
+from ._mgpu_mem import _REF_RO, _REF_RW, _check_i32_offsets, inline_mgpu
 from ._ptx import (
     _load_as_f32,
     _mlir_sigmoid,
@@ -152,9 +152,7 @@ def selective_adam_trainer_tail_pallas(
 
     def kernel(*refs):
         # The outputs share the memory of the first arguments.
-        @plgpu.inline_mgpu(
-            arg_types=(_REF_RW,) * len(updated) + (_REF_RO,) * len(arrays), return_type=()
-        )
+        @inline_mgpu(arg_types=(_REF_RW,) * len(updated) + (_REF_RO,) * len(arrays), return_type=())
         def body(ctx, *refs_ir):
             del ctx
             ref = dict(zip(names, refs_ir, strict=True))

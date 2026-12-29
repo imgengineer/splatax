@@ -13,7 +13,6 @@ import jax.numpy as jnp
 from jax import Array
 from jax.pallas import (
     cdiv,
-    mosaic_gpu as plgpu,
 )
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
@@ -32,7 +31,7 @@ from ..constants import (
 )
 from ._isect_accutile import _mlir_accutile_count_2dgs
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_WO, inline_mgpu
 from ._mlir_flow import _compare, _float, _if
 from ._ptx import (
     _ptx_ld_global_v2_f32,
@@ -302,7 +301,7 @@ def conics_from_3dgut_pinhole_pallas(
     block = 256
 
     def kernel(mr, qr, sr, vmr, kr, m2r, radr, opar, om2r, oconr):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 8,
                 *(_REF_WO,) * 2,

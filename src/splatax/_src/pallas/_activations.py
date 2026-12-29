@@ -10,7 +10,6 @@ import jax.numpy as jnp
 from jax import Array
 from jax.pallas import (
     cdiv,
-    mosaic_gpu as plgpu,
 )
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import (
@@ -22,7 +21,7 @@ from jaxlib.mlir.dialects import (
 )
 
 from ._mgpu import mgpu_call
-from ._mgpu_mem import _REF_RO, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_WO, inline_mgpu
 from ._ptx import (
     _mlir_sigmoid,
     _ptx_ld_global_v4_f32,
@@ -46,7 +45,7 @@ def prep_scales_opacities_pallas(scales_raw: Array, opacities_raw: Array) -> tup
     block = 256
 
     def kernel(sc_ref, op_ref, osc_ref, oop_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 _REF_RO,
                 _REF_RO,

@@ -43,7 +43,7 @@ from ._isect_compact import (
 )
 from ._isect_emit import _emit_tiles_pallas
 from ._mgpu import mgpu_call, mgpu_empty
-from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO
+from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, inline_mgpu
 from ._ptx import _ptx_popc, _ptx_vote_ballot
 from .pair_sort import _radix_sort_pairs_pallas
 
@@ -98,7 +98,7 @@ def _count_tiles_pallas(
     em2_in = ell_m2d_1d if has_ell else jnp.zeros((1,), dtype=jnp.float32)
 
     def kernel(m2d_ref, rad_ref, con_ref, opa_ref, em2_ref, out_ref):
-        @plgpu.inline_mgpu(
+        @inline_mgpu(
             arg_types=(
                 *(_REF_RO,) * 5,
                 _REF_WO,
@@ -543,7 +543,7 @@ def isect_offset_encode_pallas(
     tiles_per_block = block // lanes
 
     def kernel(ids_ref, pc_ref, out_ref, s_ref):
-        @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_RO, _REF_WO, _REF_RW), return_type=())
+        @inline_mgpu(arg_types=(_REF_RO, _REF_RO, _REF_WO, _REF_RW), return_type=())
         def _run_enc(ctx, idsr, pcr, outr, sr):
             del ctx
             idx_ty = ir.IndexType.get()
